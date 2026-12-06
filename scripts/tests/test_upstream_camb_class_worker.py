@@ -23,7 +23,12 @@ def _load_module(name: str, path: Path) -> Any:
     spec = importlib.util.spec_from_file_location(name, path)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    sys.modules[name] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except Exception:
+        sys.modules.pop(name, None)
+        raise
     return mod
 
 
@@ -361,6 +366,16 @@ def test_backends_probe_detects_classy_when_camb_absent(monkeypatch: pytest.Monk
     out = probe.probe_spec(spec)
     assert out["installed"] is True
     assert out["effective_mode"] == "upstream"
+
+
+def test_load_module_registers_sys_modules_before_exec_for_dataclasses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression: Python 3.12 @dataclass with __future__ annotations requires sys.modules registration."""
+    monkeypatch.delitem(sys.modules, "cgs_backends_probe", raising=False)
+    probe = _load_module("cgs_backends_probe", PROBE_PATH)
+    assert sys.modules["cgs_backends_probe"] is probe
+    assert any(s.id == "camb-class" for s in probe.BACKEND_CATALOG)
 
 
 def test_run_camb_class_missing_package_fails_honestly() -> None:

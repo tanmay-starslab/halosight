@@ -14,8 +14,9 @@ use axum::{
 use cgs_core::{
     io::ifu::IfuCube,
     regions::{
-        compute_auto_contour_levels, compute_region_stats, extract_iso_contours, extract_pv_slice,
-        format_ds9_regions, parse_ds9_regions, wcs_scale_info, IsoContourLevel, PvSliceResult,
+        compute_auto_contour_levels, compute_region_stats, extract_iso_contours,
+        extract_pv_slice_with_distance, format_ds9_regions_with_meta, parse_ds9_regions,
+        slit_position_angle_deg, wcs_scale_info, Ds9RegionMeta, IsoContourLevel, PvSliceResult,
         PvSlit, Region2D, RegionStats, WcsScaleInfo,
     },
 };
@@ -157,6 +158,8 @@ pub struct PvSliceRequest {
     #[serde(default)]
     pub redshift: Option<f64>,
     #[serde(default)]
+    pub distance_mpc: Option<f64>,
+    #[serde(default)]
     pub ch_min: Option<usize>,
     #[serde(default)]
     pub ch_max: Option<usize>,
@@ -192,6 +195,106 @@ pub struct PvSliceResponse {
     pub elapsed_ms: f64,
 }
 
+fn resolve_ifu_pixel_scale_kpc(
+    cube: &cgs_core::io::fits_loader::FitsCube3D,
+    redshift: f64,
+    distance_mpc: f64,
+) -> f64 {
+    let ctype1 = cube.ctype[0].trim().to_ascii_uppercase();
+    let ctype2 = cube.ctype[1].trim().to_ascii_uppercase();
+    let cunit1 = cube.cunit[0].trim().to_ascii_lowercase();
+    let cunit2 = cube.cunit[1].trim().to_ascii_lowercase();
+
+    let physical_kpc_factor = |u: &str| -> Option<f64> {
+        match u {
+            "kpc" => Some(1.0),
+            "pc" => Some(1e-3),
+            "mpc" => Some(1e3),
+            _ => None,
+        }
+    };
+    let angular_deg_factor = |u: &str| -> Option<f64> {
+        match u {
+            "arcsec" | "arcsecond" | "arcseconds" | "\"" => Some(1.0 / 3600.0),
+            "arcmin" | "arcminute" | "arcminutes" | "'" => Some(1.0 / 60.0),
+            "mas" => Some(1.0 / 3_600_000.0),
+            "rad" | "radian" | "radians" => Some(180.0 / std::f64::consts::PI),
+            "deg" | "degree" | "degrees" => Some(1.0),
+            _ => None,
+        }
+    };
+
+    let kpc1 = physical_kpc_factor(&cunit1);
+    let kpc2 = physical_kpc_factor(&cunit2);
+    let is_physical = kpc1.is_some()
+        || kpc2.is_some()
+        || ctype1.starts_with("OFFSET")
+        || ctype2.starts_with("OFFSET")
+        || ctype1.starts_with("LINEAR")
+        || ctype2.starts_with("LINEAR");
+
+    if is_physical {
+        let f1 = kpc1.or(kpc2).unwrap_or(1.0);
+        let f2 = kpc2.or(kpc1).unwrap_or(1.0);
+        let dx = if cube.cdelt[0].is_finite() {
+            (cube.cdelt[0] * f1).abs()
+        } else {
+            0.0
+        };
+        let dy = if cube.cdelt[1].is_finite() {
+            (cube.cdelt[1] * f2).abs()
+        } else {
+            0.0
+        };
+        let pix = if dx > 0.0 && dy > 0.0 {
+            (dx * dy).sqrt()
+        } else {
+            dx.max(dy)
+        };
+        return if pix > 0.0 { pix } else { 0.25 };
+    }
+
+    let cdelt1 = cube.cdelt[0];
+    let cdelt2 = cube.cdelt[1];
+    let explicit_ang1 = angular_deg_factor(&cunit1);
+    let explicit_ang2 = angular_deg_factor(&cunit2);
+    let has_explicit_unit = explicit_ang1.is_some() || explicit_ang2.is_some();
+    let cd1_deg = if cdelt1.is_finite() && cdelt1 != 0.0 {
+        let factor = explicit_ang1
+            .or(explicit_ang2)
+            .unwrap_or(1.0);
+        Some((cdelt1 * factor).abs())
+    } else {
+        None
+    };
+    let cd2_deg = if cdelt2.is_finite() && cdelt2 != 0.0 {
+        let factor = explicit_ang2
+            .or(explicit_ang1)
+            .unwrap_or(1.0);
+        Some((cdelt2 * factor).abs())
+    } else {
+        None
+    };
+
+    let deg_per_px = match (cd1_deg, cd2_deg) {
+        (Some(d1), Some(d2)) => (d1 * d2).sqrt(),
+        (Some(d1), None) => d1,
+        (None, Some(d2)) => d2,
+        (None, None) => 0.0,
+    };
+
+    // Guard against uncalibrated default headers (CUNIT="", CDELT=1.0)
+    if deg_per_px > 0.0 && (has_explicit_unit || deg_per_px < 1.0) {
+        let arcsec_per_px = deg_per_px * 3600.0;
+        let kpc_per_arcsec =
+            cgs_core::regions::wcs_kpc_per_arcsec_or_distance(redshift, distance_mpc);
+        (arcsec_per_px * kpc_per_arcsec).max(1e-6)
+    } else {
+        0.25
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn extract_snapshot_pv_slice(
     snap: &cgs_core::snapshot::GasSnapshot,
     camera: &cgs_core::projections::ProjectionCamera,
@@ -200,7 +303,14 @@ fn extract_snapshot_pv_slice(
     map_h: usize,
     half_extent_kpc: f64,
     redshift: f64,
+    fallback_distance_mpc: f64,
 ) -> Result<PvSliceResult, String> {
+    if !slit.x0.is_finite() || !slit.y0.is_finite() || !slit.x1.is_finite() || !slit.y1.is_finite() {
+        return Err("PV slit coordinates must be finite".to_string());
+    }
+    if !half_extent_kpc.is_finite() || half_extent_kpc <= 0.0 {
+        return Err("PV half_extent_kpc must be finite and > 0".to_string());
+    }
     let mw = map_w.max(1) as f64;
     let mh = map_h.max(1) as f64;
     let dx_px = slit.x1 - slit.x0;
@@ -209,11 +319,10 @@ fn extract_snapshot_pv_slice(
     if !length_px.is_finite() || length_px < 1e-3 {
         return Err("PV slit length must be > 0 pixels".to_string());
     }
-    let width_px = if slit.width_px.is_finite() {
-        slit.width_px.clamp(1.0, 32.0)
-    } else {
-        3.0
-    };
+    if !slit.width_px.is_finite() || slit.width_px <= 0.0 {
+        return Err("PV slit width_px must be finite and > 0".to_string());
+    }
+    let width_px = slit.width_px.min(256.0);
 
     // Map [0, map_w] x [0, map_h] (y-up) onto [-half_extent_kpc, +half_extent_kpc]^2
     let px_to_u = |x: f64| ((x / mw) * 2.0 - 1.0) * half_extent_kpc;
@@ -300,6 +409,8 @@ fn extract_snapshot_pv_slice(
         .collect();
 
     let half_slit_kpc = (0.5 * width_px * pix_kpc).max(0.75 * pix_kpc);
+    let h_max_kpc = 0.12 * half_extent_kpc;
+    let h_min_kpc = pix_kpc.min(h_max_kpc);
     let grid_len = n_vel * n_pos;
 
     // Parallel cell deposition using separable 1D Gaussian weight stack buffers
@@ -324,8 +435,16 @@ fn extract_snapshot_pv_slice(
                 let dv_c = v - v0;
                 let s_kpc = du_c * tx + dv_c * ty;
                 let d_perp = (du_c * nx_perp + dv_c * ny_perp).abs();
+                if !s_kpc.is_finite() || !d_perp.is_finite() {
+                    return acc;
+                }
 
-                let h_kpc = (snap.hsml_kpc[i] as f64).clamp(pix_kpc, 0.12 * half_extent_kpc);
+                let raw_hsml = snap.hsml_kpc[i] as f64;
+                let h_kpc = if raw_hsml.is_finite() {
+                    raw_hsml.clamp(h_min_kpc, h_max_kpc)
+                } else {
+                    h_min_kpc
+                };
                 let sigma_perp = half_slit_kpc.max(0.5 * h_kpc);
                 if d_perp > 3.0 * sigma_perp {
                     return acc;
@@ -435,7 +554,9 @@ fn extract_snapshot_pv_slice(
         });
     }
 
-    let kpc_per_arcsec = cgs_core::regions::wcs_kpc_per_arcsec_or_distance(redshift, 20.0).max(1e-6);
+    let kpc_per_arcsec =
+        cgs_core::regions::wcs_kpc_per_arcsec_or_distance(redshift, fallback_distance_mpc)
+            .max(1e-6);
     let offset_px: Vec<f64> = (0..n_pos)
         .map(|ip| ((ip as f64) / ((n_pos - 1) as f64) - 0.5) * length_px)
         .collect();
@@ -443,7 +564,7 @@ fn extract_snapshot_pv_slice(
         .map(|ip| ((ip as f64) / ((n_pos - 1) as f64) - 0.5) * length_kpc)
         .collect();
     let offset_arcsec: Vec<f64> = offset_kpc.iter().map(|&k| k / kpc_per_arcsec).collect();
-    let slit_pa_deg = dx_px.atan2(dy_px).to_degrees().rem_euclid(360.0);
+    let slit_pa_deg = slit_position_angle_deg(slit.x0, slit.y0, slit.x1, slit.y1);
 
     Ok(PvSliceResult {
         n_pos,
@@ -510,8 +631,12 @@ pub async fn regions_pv_slice_handler(
             let map_h = req.map_height.filter(|&h| h > 0).unwrap_or(256);
             let z = req
                 .redshift
-                .filter(|z| z.is_finite())
+                .filter(|z| z.is_finite() && *z >= 0.0)
                 .unwrap_or(loaded.snapshot.meta.redshift);
+            let distance_mpc = req
+                .distance_mpc
+                .filter(|d| d.is_finite() && *d > 0.0)
+                .unwrap_or(20.0);
             let pv = extract_snapshot_pv_slice(
                 &loaded.snapshot,
                 &camera,
@@ -520,6 +645,7 @@ pub async fn regions_pv_slice_handler(
                 map_h,
                 half_kpc,
                 z,
+                distance_mpc,
             )?;
             Ok(PvSliceResponse {
                 status: "ok",
@@ -602,35 +728,55 @@ pub async fn regions_pv_slice_handler(
             .get(c0..=c1)
             .ok_or_else(|| "IFU datacube velocity axis shorter than declared channels".to_string())?;
 
-        let z = req.redshift.unwrap_or(0.05);
+        let z = req
+            .redshift
+            .filter(|z| z.is_finite() && *z >= 0.0)
+            .or_else(|| cube.redshift.filter(|z| z.is_finite() && *z >= 0.0))
+            .unwrap_or(0.05);
+        let distance_mpc = req
+            .distance_mpc
+            .filter(|d| d.is_finite() && *d > 0.0)
+            .unwrap_or(20.0);
         // Rescale slit coordinates if the 2D map dimensions differ from the IFU cube spatial grid
         let slit = match (req.map_width.filter(|&w| w > 0), req.map_height.filter(|&h| h > 0)) {
             (Some(mw), Some(mh)) if mw != nx || mh != ny => {
                 let sx = (nx as f64) / (mw as f64);
                 let sy = (ny as f64) / (mh as f64);
+                let dx_m = req.slit.x1 - req.slit.x0;
+                let dy_m = req.slit.y1 - req.slit.y0;
+                let len_m = (dx_m * dx_m + dy_m * dy_m).sqrt();
+                let perp_scale = if len_m > 1e-9 {
+                    ((-dy_m / len_m) * sx).hypot((dx_m / len_m) * sy)
+                } else {
+                    (sx * sy).sqrt()
+                };
                 PvSlit {
                     x0: req.slit.x0 * sx,
                     y0: req.slit.y0 * sy,
                     x1: req.slit.x1 * sx,
                     y1: req.slit.y1 * sy,
-                    width_px: req.slit.width_px * (sx * sy).sqrt(),
+                    width_px: req.slit.width_px * perp_scale,
                 }
             }
             _ => req.slit,
         };
-        // Derive physical pixel scale from FITS CDELT if available, otherwise requested or 0.25 kpc/px
-        let pix_kpc = req.pixel_scale_kpc.filter(|v| v.is_finite() && *v > 0.0).unwrap_or_else(|| {
-            let deg_per_px = cube.cube.cdelt[0].abs();
-            if deg_per_px > 0.0 && deg_per_px < 1.0 {
-                let arcsec_per_px = deg_per_px * 3600.0;
-                let kpc_per_arcsec = cgs_core::regions::wcs_kpc_per_arcsec_or_distance(z, 20.0);
-                (arcsec_per_px * kpc_per_arcsec).max(0.01)
-            } else {
-                0.25
-            }
-        });
+        // Derive physical pixel scale from FITS CUNIT/CTYPE/CDELT if available, otherwise requested or 0.25 kpc/px
+        let pix_kpc = req
+            .pixel_scale_kpc
+            .filter(|v| v.is_finite() && *v > 0.0)
+            .unwrap_or_else(|| resolve_ifu_pixel_scale_kpc(&cube.cube, z, distance_mpc));
 
-        let pv = extract_pv_slice(data_slice, nx, ny, nz_slice, v_slice, &slit, pix_kpc, z)?;
+        let pv = extract_pv_slice_with_distance(
+            data_slice,
+            nx,
+            ny,
+            nz_slice,
+            v_slice,
+            &slit,
+            pix_kpc,
+            z,
+            distance_mpc,
+        )?;
         Ok(PvSliceResponse {
             status: "ok",
             cube_name: cube.name.clone(),
@@ -670,6 +816,8 @@ pub struct Ds9IoRequest {
     #[serde(default)]
     pub regions: Option<Vec<Region2D>>,
     #[serde(default)]
+    pub metadata: Vec<Ds9RegionMeta>,
+    #[serde(default)]
     pub coord_frame: Option<String>,
 }
 
@@ -679,6 +827,8 @@ pub struct Ds9IoResponse {
     pub action: String,
     pub coord_frame: String,
     pub regions: Vec<Region2D>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub metadata: Vec<Ds9RegionMeta>,
     pub ds9_text: String,
 }
 
@@ -720,7 +870,11 @@ pub async fn regions_ds9_io_handler(Json(req): Json<Ds9IoRequest>) -> Response {
         };
         match parse_ds9_regions(raw) {
             Ok(parsed) => {
-                let canonical = format_ds9_regions(&parsed.regions, &parsed.coord_frame);
+                let canonical = format_ds9_regions_with_meta(
+                    &parsed.regions,
+                    &parsed.metadata,
+                    &parsed.coord_frame,
+                );
                 (
                     StatusCode::OK,
                     Json(Ds9IoResponse {
@@ -728,6 +882,7 @@ pub async fn regions_ds9_io_handler(Json(req): Json<Ds9IoRequest>) -> Response {
                         action: "parse".to_string(),
                         coord_frame: parsed.coord_frame,
                         regions: parsed.regions,
+                        metadata: parsed.metadata,
                         ds9_text: canonical,
                     }),
                 )
@@ -741,13 +896,14 @@ pub async fn regions_ds9_io_handler(Json(req): Json<Ds9IoRequest>) -> Response {
         }
     } else {
         let regions = req.regions.unwrap_or_default();
+        let metadata = req.metadata;
         let frame = req
             .coord_frame
             .as_deref()
             .unwrap_or("image")
             .trim()
             .to_ascii_lowercase();
-        let ds9_text = format_ds9_regions(&regions, &frame);
+        let ds9_text = format_ds9_regions_with_meta(&regions, &metadata, &frame);
         (
             StatusCode::OK,
             Json(Ds9IoResponse {
@@ -759,6 +915,7 @@ pub async fn regions_ds9_io_handler(Json(req): Json<Ds9IoRequest>) -> Response {
                     frame
                 },
                 regions,
+                metadata,
                 ds9_text,
             }),
         )
@@ -1325,6 +1482,7 @@ mod tests {
             map_h,
             half_extent_kpc,
             0.1,
+            20.0,
         )
         .expect("PV slice extraction");
 
@@ -1516,5 +1674,306 @@ mod tests {
         assert_eq!(resp2.status(), StatusCode::BAD_REQUEST);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_api_pv_slice_ifu_non_degree_cunit_and_cube_redshift() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-pv-slice-units-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let state = crate::AppState::new(&tmp, &tmp);
+
+        // 1. CUNIT1 = 'arcsec', CDELT1 = 0.2, cube.redshift = Some(0.5), req.redshift omitted
+        let mut arcsec_cube = super::IfuCube::demo_muse_halpha();
+        arcsec_cube.cube.cunit[0] = "arcsec".to_string();
+        arcsec_cube.cube.cunit[1] = "arcsec".to_string();
+        arcsec_cube.cube.cdelt[0] = -0.2;
+        arcsec_cube.cube.cdelt[1] = 0.2;
+        arcsec_cube.redshift = Some(0.5);
+        *state.active_ifu.write().unwrap() = Some(std::sync::Arc::new(arcsec_cube));
+
+        let app = crate::build_router(state.clone());
+        let body = serde_json::json!({
+            "slit": { "x0": 12.0, "y0": 32.0, "x1": 52.0, "y1": 32.0, "width_px": 2.0 }
+        });
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/regions/pv-slice")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let json: serde_json::Value = serde_json::from_slice(
+            &resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        let expected_kpc_per_px = 0.2 * cgs_core::regions::wcs_kpc_per_arcsec(0.5);
+        let got_len_kpc = json["pv"]["slit_length_kpc"].as_f64().unwrap();
+        assert!(
+            (got_len_kpc - 40.0 * expected_kpc_per_px).abs() < 1e-3,
+            "CUNIT1='arcsec' with cube.redshift=0.5 must yield {:.4} kpc, got {got_len_kpc:.4}",
+            40.0 * expected_kpc_per_px
+        );
+
+        // 2. CUNIT1 = 'arcsec', CDELT1 = 1.5 (>= 1.0) must NOT fall back to 0.25 kpc/px
+        let mut coarse_arcsec = super::IfuCube::demo_muse_halpha();
+        coarse_arcsec.cube.cunit[0] = "arcsec".to_string();
+        coarse_arcsec.cube.cunit[1] = "arcsec".to_string();
+        coarse_arcsec.cube.cdelt[0] = -1.5;
+        coarse_arcsec.cube.cdelt[1] = 1.5;
+        coarse_arcsec.redshift = Some(0.05);
+        *state.active_ifu.write().unwrap() = Some(std::sync::Arc::new(coarse_arcsec));
+        let app2 = crate::build_router(state.clone());
+        let resp2 = app2
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/regions/pv-slice")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp2.status(), StatusCode::OK);
+        let json2: serde_json::Value = serde_json::from_slice(
+            &resp2.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        let expected_coarse_kpc = 40.0 * 1.5 * cgs_core::regions::wcs_kpc_per_arcsec(0.05);
+        assert!(
+            (json2["pv"]["slit_length_kpc"].as_f64().unwrap() - expected_coarse_kpc).abs() < 1e-3
+        );
+
+        // 3. CUNIT1 = 'kpc', CDELT1 = 0.5 must use physical 0.5 kpc/px directly
+        let mut kpc_cube = super::IfuCube::demo_muse_halpha();
+        kpc_cube.cube.cunit[0] = "kpc".to_string();
+        kpc_cube.cube.cunit[1] = "kpc".to_string();
+        kpc_cube.cube.cdelt[0] = 0.5;
+        kpc_cube.cube.cdelt[1] = 0.5;
+        *state.active_ifu.write().unwrap() = Some(std::sync::Arc::new(kpc_cube));
+        let app3 = crate::build_router(state.clone());
+        let resp3 = app3
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/regions/pv-slice")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp3.status(), StatusCode::OK);
+        let json3: serde_json::Value = serde_json::from_slice(
+            &resp3.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert!((json3["pv"]["slit_length_kpc"].as_f64().unwrap() - 20.0).abs() < 1e-6);
+
+        // 4. Rescaled 256x256 map width_px = 3.0 on 64x64 cube preserves 0.75 cube px without inflating to 1.0
+        let rescale_body = serde_json::json!({
+            "slit": { "x0": 64.0, "y0": 128.0, "x1": 192.0, "y1": 128.0, "width_px": 3.0 },
+            "map_width": 256,
+            "map_height": 256
+        });
+        let app4 = crate::build_router(state);
+        let resp4 = app4
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/regions/pv-slice")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(rescale_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp4.status(), StatusCode::OK);
+        let json4: serde_json::Value = serde_json::from_slice(
+            &resp4.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert!((json4["pv"]["width_px"].as_f64().unwrap() - 0.75).abs() < 1e-6);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_api_pv_slice_ifu_vs_snapshot_pa_parity_and_snapshot_validation() {
+        let app = test_router();
+        for slit in [
+            serde_json::json!({ "x0": 32.0, "y0": 10.0, "x1": 32.0, "y1": 54.0, "width_px": 2.0 }),
+            serde_json::json!({ "x0": 10.0, "y0": 32.0, "x1": 54.0, "y1": 32.0, "width_px": 2.0 }),
+            serde_json::json!({ "x0": 10.0, "y0": 20.0, "x1": 54.0, "y1": 44.0, "width_px": 3.0 }),
+            serde_json::json!({ "x0": 54.0, "y0": 44.0, "x1": 10.0, "y1": 20.0, "width_px": 3.0 }),
+        ] {
+            let ifu_body = serde_json::json!({
+                "slit": slit,
+                "use_demo_if_unloaded": true,
+                "map_width": 64,
+                "map_height": 64
+            });
+            let snap_body = serde_json::json!({
+                "slit": slit,
+                "source_mode": "snapshot",
+                "view": "xz",
+                "demo_scale": "cgm",
+                "map_width": 64,
+                "map_height": 64,
+                "half_extent_kpc": 200.0
+            });
+            let r_ifu = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/regions/pv-slice")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(ifu_body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let r_snap = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/regions/pv-slice")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(snap_body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r_ifu.status(), StatusCode::OK);
+            assert_eq!(r_snap.status(), StatusCode::OK);
+            let j_ifu: serde_json::Value =
+                serde_json::from_slice(&r_ifu.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            let j_snap: serde_json::Value =
+                serde_json::from_slice(&r_snap.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            let pa_ifu = j_ifu["pv"]["slit_pa_deg"].as_f64().unwrap();
+            let pa_snap = j_snap["pv"]["slit_pa_deg"].as_f64().unwrap();
+            assert!(
+                (pa_ifu - pa_snap).abs() < 1e-9,
+                "IFU PA ({pa_ifu}) and snapshot PA ({pa_snap}) must match for slit {slit}"
+            );
+        }
+
+        // Snapshot invalid slits (zero-length, width_px=0) must return 400 BAD_REQUEST
+        for bad_slit in [
+            serde_json::json!({ "x0": 32.0, "y0": 32.0, "x1": 32.0, "y1": 32.0, "width_px": 2.0 }),
+            serde_json::json!({ "x0": 10.0, "y0": 20.0, "x1": 50.0, "y1": 40.0, "width_px": 0.0 }),
+        ] {
+            let bad_body = serde_json::json!({
+                "slit": bad_slit,
+                "source_mode": "snapshot",
+                "view": "xz",
+                "demo_scale": "cgm",
+                "map_width": 64,
+                "map_height": 64
+            });
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/regions/pv-slice")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(bad_body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_api_ds9_io_preserves_exclude_color_text_and_sexagesimal() {
+        let app = test_router();
+        let ds9_input = "\
+# Region file format: DS9 version 4.1
+fk5
+-line(12:21:54.900,+04:28:25.10,12:21:55.100,+04:28:27.30) # line=0 0 width=4.50 color=cyan text={MajorAxis}
+";
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/regions/ds9-io")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "action": "parse", "ds9_text": ds9_input }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let json: serde_json::Value = serde_json::from_slice(
+            &resp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(json["regions"].as_array().unwrap().len(), 1);
+        assert_eq!(json["metadata"][0]["exclude"], true);
+        assert_eq!(json["metadata"][0]["color"], "cyan");
+        assert_eq!(json["metadata"][0]["text"], "MajorAxis");
+        assert!(json["ds9_text"].as_str().unwrap().contains("-line("));
+    }
+
+    #[tokio::test]
+    async fn pv_slice_snapshot_mode_handles_small_map_dimensions_without_clamp_panic() {
+        let app = test_router();
+        for (mw, mh) in [(1usize, 1usize), (8, 8), (16, 16), (16, 8)] {
+            let body = serde_json::json!({
+                "source_mode": "snapshot",
+                "slit": { "x0": 0.0, "y0": 0.0, "x1": mw as f64, "y1": mh as f64, "width_px": 2.0 },
+                "map_width": mw,
+                "map_height": mh,
+                "half_extent_kpc": 200.0
+            });
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/regions/pv-slice")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::OK,
+                "POST /api/regions/pv-slice with map_width={mw}, map_height={mh} must not panic"
+            );
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(json["status"], "ok");
+            let n_pos = json["pv"]["n_pos"].as_u64().unwrap() as usize;
+            let n_vel = json["pv"]["n_vel"].as_u64().unwrap() as usize;
+            let vals = json["pv"]["values"].as_array().unwrap();
+            assert_eq!(vals.len(), n_pos * n_vel);
+            assert!(
+                vals.iter().all(|v| v.as_f64().is_some_and(f64::is_finite)),
+                "PV values must all be finite for map_width={mw}, map_height={mh}"
+            );
+        }
     }
 }

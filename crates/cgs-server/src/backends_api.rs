@@ -60,6 +60,7 @@ pub const UPSTREAM_EXEC_BACKENDS: &[&str] = &[
     "colossus",
     "halox",
     "halotools",
+    "halomod",
     "pyigm",
     "camb-class",
     "cigale",
@@ -69,6 +70,7 @@ pub const UPSTREAM_EXEC_BACKENDS: &[&str] = &[
     "swift",
     "enzo-grackle",
     "smart",
+    "gizmo-fire",
     "emcee",
     "dynesty",
     "astropy",
@@ -130,6 +132,7 @@ pub const KNOWN_BACKEND_IDS: &[&str] = &[
     "colossus",
     "camb-class",
     "halotools",
+    "halomod",
     "rebound",
     "smart",
     "thor",
@@ -536,7 +539,7 @@ fn canonical_import_name(id: &str) -> &'static str {
         "cigale" => "pcigale",
         "skirt" => "pts",
         "radmc3d" => "radmc3dPy",
-        "radex" => "spectralradex",
+        "radex" => "pythonradex",
         "eazy-sextractor" => "eazy",
         "mesa" => "mesa_reader",
         "camb-class" => "camb",
@@ -545,7 +548,7 @@ fn canonical_import_name(id: &str) -> &'static str {
         "enzo-grackle" => "pygrackle",
         "gizmo-fire" => "gizmo_analysis",
         "pynbody-tangos" => "pynbody",
-        "ramses" => "pymses",
+        "ramses" => "osyris",
         "swift" => "swiftsimio",
         _ => "",
     }
@@ -560,18 +563,17 @@ fn canonical_pip_package(id: &str) -> &'static str {
         "galapy" => "galapy-fit",
         "skirt" => "skirt-pts",
         "radmc3d" => "radmc3dPy",
-        "radex" => "spectralradex",
+        "radex" => "pythonradex",
         "eazy-sextractor" => "eazy",
         "mesa" => "mesa_reader",
         "xspec" => "pyxspec",
         "camb-class" => "camb",
-        "smart" => "smart-astro",
         "arepo-sublink" => "illustris_python",
         "athena" => "athena-read",
         "enzo-grackle" => "pygrackle",
         "gizmo-fire" => "gizmo_analysis",
         "pynbody-tangos" => "pynbody",
-        "ramses" => "pymses",
+        "ramses" => "osyris",
         "swift" => "swiftsimio",
         _ => "",
     }
@@ -649,7 +651,14 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
                     | "rascas"
                     | "thor"
             );
+            let binary_name = if is_binary { Some((*id).to_string()) } else { None };
+            let resolved_pip = if *id == "cloudy" { String::new() } else { pip_package.clone() };
             let (install_cmd, upgrade_cmd, mamba_cmd) = match *id {
+                "cloudy" => (
+                    "mamba install -c conda-forge cloudy".to_string(),
+                    "mamba update -c conda-forge cloudy".to_string(),
+                    "mamba install -c conda-forge cloudy".to_string(),
+                ),
                 "rockstar" => (
                     "mamba install -c conda-forge rockstar".to_string(),
                     "mamba update -c conda-forge rockstar".to_string(),
@@ -683,6 +692,11 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
                     format!("pip install --upgrade {pip_package}"),
                     format!("mamba install -c conda-forge {pip_package}"),
                 ),
+                "halotools" | "halomod" => (
+                    "pip install halotools halomod".to_string(),
+                    "pip install --upgrade halotools halomod".to_string(),
+                    format!("mamba install -c conda-forge {pip_package}"),
+                ),
                 "thor" => (
                     "No pip package: build THOR from source (https://github.com/cbyrohl/thor)"
                         .to_string(),
@@ -713,6 +727,7 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
                     "yt" | "trident" => "trident-yt".to_string(),
                     "gala" | "galpy" => "galpy-gala".to_string(),
                     "emcee" | "dynesty" => "emcee-dynesty".to_string(),
+                    "halomod" => "halotools".to_string(),
                     "ytree" => "rockstar".to_string(),
                     "radmc3d" => "skirt".to_string(),
                     "astropy" | "scipy" => "core".to_string(),
@@ -726,8 +741,8 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
                     "python".to_string()
                 },
                 import_name,
-                pip_package: pip_package.clone(),
-                binary_name: if is_binary { Some((*id).to_string()) } else { None },
+                pip_package: resolved_pip,
+                binary_name,
                 binary_path: None,
                 installed: false,
                 version: None,
@@ -1570,6 +1585,10 @@ mod tests {
 
         let swift = fb.packages.iter().find(|p| p.id == "swift").unwrap();
         assert_eq!(swift.import_name, "swiftsimio");
+
+        let radex = fb.packages.iter().find(|p| p.id == "radex").unwrap();
+        assert_eq!(radex.import_name, "pythonradex");
+        assert_eq!(radex.pip_package, "pythonradex");
 
         // Verify engine provenance flips cleanly with apply_modes_overlay
         let mut resp = fb;

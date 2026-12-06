@@ -8,6 +8,8 @@
  * 4. WCAG 2.1 focus restoration to the invoking outside trigger element when the last modal closes.
  */
 
+import { isElementFocusable, resolveModalOpenerElement } from '../lib/modalFocusTrap';
+
 let labModalScrollabilityCssLoaded = false;
 function ensureLabModalScrollabilityStyles(): void {
   if (labModalScrollabilityCssLoaded) return;
@@ -71,18 +73,13 @@ function captureOutsideFocus(openModals: Iterable<ManagedModal>): HTMLElement | 
       return null;
     }
   }
-  const menuWrap = active.closest<HTMLElement>('.menu-item-wrap');
-  if (menuWrap && active.closest('.menu-dropdown')) {
-    const trigger = menuWrap.querySelector<HTMLElement>('.menu-trigger');
-    if (trigger && trigger.isConnected) return trigger;
-  }
-  return active;
+  return resolveModalOpenerElement(active);
 }
 
 function restoreElementFocus(target: HTMLElement | null): void {
   if (!target || typeof document === 'undefined' || !target.isConnected) return;
   const apply = () => {
-    if (!target.isConnected || target.hidden) return;
+    if (!target.isConnected || !isElementFocusable(target)) return;
     try {
       target.focus({ preventScroll: true });
     } catch {
@@ -167,6 +164,7 @@ export class ModalManager {
       this.closeAll({ except: id, silent: true });
     }
     this.pushToStackTop(id);
+    this.notifyModalOpened(id);
   }
 
   /**
@@ -184,8 +182,15 @@ export class ModalManager {
     if (triggerFocus || !this.returnFocusTargets.has(id)) {
       this.returnFocusTargets.set(id, triggerFocus);
     }
-    openAction();
     this.pushToStackTop(id);
+    openAction();
+    this.notifyModalOpened(id);
+  }
+
+  private notifyModalOpened(id: string): void {
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+      window.dispatchEvent(new CustomEvent('cgs:modal-opened', { detail: { id } }));
+    }
   }
 
   /**

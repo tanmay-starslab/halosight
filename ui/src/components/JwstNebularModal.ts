@@ -6,7 +6,7 @@ import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { downloadTextFile } from '../lib/exportUtils';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 export type JwstDiagramTab = 'bpt_nii' | 'vo87_sii' | 'vo87_oi' | 'whan';
 export type DustLawId = 'cardelli89' | 'calzetti00';
 export type JwstPresetId =
@@ -662,10 +662,10 @@ export class JwstNebularModal {
           </div>
           <div class="jwst-neb-main">
             <div class="jwst-neb-tabs" role="tablist" aria-label="Diagnostic diagram views">
-              <button type="button" class="jwst-neb-tab active" role="tab" aria-selected="true" data-tab="bpt_nii">BPT [N II]</button>
-              <button type="button" class="jwst-neb-tab" role="tab" aria-selected="false" data-tab="vo87_sii">VO87 [S II]</button>
-              <button type="button" class="jwst-neb-tab" role="tab" aria-selected="false" data-tab="vo87_oi">VO87 [O I]</button>
-              <button type="button" class="jwst-neb-tab" role="tab" aria-selected="false" data-tab="whan">WHAN</button>
+              <button type="button" class="jwst-neb-tab active" role="tab" aria-selected="true" tabindex="0" data-tab="bpt_nii">BPT [N II]</button>
+              <button type="button" class="jwst-neb-tab" role="tab" aria-selected="false" tabindex="-1" data-tab="vo87_sii">VO87 [S II]</button>
+              <button type="button" class="jwst-neb-tab" role="tab" aria-selected="false" tabindex="-1" data-tab="vo87_oi">VO87 [O I]</button>
+              <button type="button" class="jwst-neb-tab" role="tab" aria-selected="false" tabindex="-1" data-tab="whan">WHAN</button>
             </div>
             <div class="jwst-neb-canvas-wrap">
               <canvas class="jwst-neb-canvas" role="img" aria-label="Classic BPT ([N II]) Diagram"></canvas>
@@ -730,11 +730,7 @@ export class JwstNebularModal {
         const tab = btn.dataset.tab as JwstDiagramTab | undefined;
         if (!tab) return;
         this.activeTab = tab;
-        this.el.querySelectorAll<HTMLButtonElement>('.jwst-neb-tab').forEach((b) => {
-          const isSelected = b === btn;
-          b.classList.toggle('active', isSelected);
-          b.setAttribute('aria-selected', isSelected ? 'true' : 'false');
-        });
+        syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('.jwst-neb-tab')), (b) => b === btn);
         this.renderCanvas();
       });
     });

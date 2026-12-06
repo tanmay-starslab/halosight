@@ -511,18 +511,23 @@ def test_discover_shards_and_athena_options_reject_escaping_symlinks(tmp_path: P
     allowed.mkdir()
     outside.mkdir()
 
-    # 1. Symlinked shard inside snapdir escaping to outside/
+    # 1. Symlinked shard inside snapdir escaping to outside/ is excluded during directory/sibling scan,
+    #    and rejected with PermissionError if passed directly.
     snapdir = allowed / "snapdir_001"
     snapdir.mkdir()
-    fx.write_fixture(str(snapdir / "snap_001.0.hdf5"), "tng")
+    s0 = snapdir / "snap_001.0.hdf5"
+    fx.write_fixture(str(s0), "tng")
     secret_h5 = outside / "secret.hdf5"
     fx.write_fixture(str(secret_h5), "tng")
-    (snapdir / "snap_001.1.hdf5").symlink_to(secret_h5)
+    esc_shard = snapdir / "snap_001.1.hdf5"
+    esc_shard.symlink_to(secret_h5)
 
+    shards_dir, _ = br.discover_hdf5_shards(str(snapdir))
+    assert shards_dir == [str(s0)]
+    shards_file, _ = br.discover_hdf5_shards(str(s0))
+    assert shards_file == [str(s0)]
     with pytest.raises(PermissionError, match="escaping snapshot directory"):
-        br.discover_hdf5_shards(str(snapdir))
-    with pytest.raises(PermissionError, match="escaping snapshot directory"):
-        br.discover_hdf5_shards(str(snapdir / "snap_001.0.hdf5"))
+        br.discover_hdf5_shards(str(esc_shard))
 
     # 2. Symlinked athena_units.json escaping to outside/
     athena_dir = allowed / "athena_run"
@@ -535,3 +540,57 @@ def test_discover_shards_and_athena_options_reject_escaping_symlinks(tmp_path: P
 
     with pytest.raises(PermissionError, match="escaping snapshot directory"):
         br._athena_options(str(dump))
+
+
+def test_discover_hdf5_shards_rejects_gaps_duplicates_and_matches_rust_rules(tmp_path: Path) -> None:
+    """discover_hdf5_shards enforces missing/duplicate shard checks, merges .hdf5/.h5, and confines symlinks."""
+    import os
+    import pytest
+
+    br = _load_bridge()
+
+    # 1. Interior missing shard [0, 1, 3] rejected for both directory and file path
+    gappy = tmp_path / "gappy"
+    gappy.mkdir()
+    for idx in (0, 1, 3):
+        (gappy / f"snap_099.{idx}.hdf5").write_bytes(b"\x89HDF\r\n\x1a\n" + b"\x00" * 32)
+    with pytest.raises(ValueError, match="missing shard"):
+        br.discover_hdf5_shards(str(gappy))
+    with pytest.raises(ValueError, match="missing shard"):
+        br.discover_hdf5_shards(str(gappy / "snap_099.0.hdf5"))
+
+    # 2. Duplicate shard index (.1.hdf5 + .01.hdf5) rejected
+    duped = tmp_path / "duped"
+    duped.mkdir()
+    for name in ("snap_099.0.hdf5", "snap_099.1.hdf5", "snap_099.01.hdf5"):
+        (duped / name).write_bytes(b"\x89HDF\r\n\x1a\n" + b"\x00" * 32)
+    with pytest.raises(ValueError, match="two files for shard 1"):
+        br.discover_hdf5_shards(str(duped))
+
+    # 3. Leading missing shard [1, 2] rejected
+    no_zero = tmp_path / "no_zero"
+    no_zero.mkdir()
+    for idx in (1, 2):
+        (no_zero / f"snap_099.{idx}.hdf5").write_bytes(b"\x89HDF\r\n\x1a\n" + b"\x00" * 32)
+    with pytest.raises(ValueError, match="missing shard"):
+        br.discover_hdf5_shards(str(no_zero))
+
+    # 4. Mixed .hdf5/.h5 merged, dotfiles and escaping symlinks ignored
+    mixed = tmp_path / "mixed"
+    outside = tmp_path / "outside"
+    mixed.mkdir()
+    outside.mkdir()
+    s0 = mixed / "snap_050.0.hdf5"
+    s1 = mixed / "snap_050.1.h5"
+    s0.write_bytes(b"\x89HDF\r\n\x1a\n" + b"\x00" * 32)
+    s1.write_bytes(b"\x89HDF\r\n\x1a\n" + b"\x00" * 32)
+    (mixed / ".hidden.0.hdf5").write_bytes(b"\x89HDF\r\n\x1a\n" + b"\x00" * 32)
+    (mixed / ".hidden.1.hdf5").write_bytes(b"\x89HDF\r\n\x1a\n" + b"\x00" * 32)
+    ext = outside / "secret.hdf5"
+    ext.write_bytes(b"\x89HDF\r\n\x1a\n" + b"\x00" * 32)
+    os.symlink(ext, mixed / "snap_050.2.hdf5")
+
+    shards_dir, _ = br.discover_hdf5_shards(str(mixed))
+    shards_file, _ = br.discover_hdf5_shards(str(s0))
+    assert shards_dir == [str(s0), str(s1)]
+    assert shards_file == [str(s0), str(s1)]

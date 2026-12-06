@@ -1,7 +1,7 @@
 import '../styles/palette-card-shell.css';
 import '../styles/hdf5-modal.css';
 import '../styles/local-survey-control.css';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import {
   API_BASE,
   clearSupplementaryCatalogs,
@@ -1074,10 +1074,9 @@ export class Hdf5Modal {
     this.localPanelEl.hidden = tab !== 'local';
     this.tngTab.el.hidden = tab !== 'tng';
     this.catalogsPaneEl.hidden = tab !== 'catalogs';
+    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-sim-tab]')), (btn) => btn.dataset.simTab === tab);
     this.el.querySelectorAll<HTMLButtonElement>('[data-sim-tab]').forEach((btn) => {
-      const active = btn.dataset.simTab === tab;
-      btn.classList.toggle('is-active', active);
-      btn.setAttribute('aria-selected', String(active));
+      btn.classList.toggle('is-active', ((btn) => btn.dataset.simTab === tab)(btn));
     });
     if (tab === 'catalogs') {
       void this.refreshAttachedCatalogs();
@@ -1131,6 +1130,7 @@ export class Hdf5Modal {
             class="sim-modal-tab is-active"
             id="sim-tab-local"
             role="tab"
+            tabindex="0"
             aria-selected="true"
             aria-controls="sim-panel-local"
             data-sim-tab="local"
@@ -1143,6 +1143,7 @@ export class Hdf5Modal {
             class="sim-modal-tab"
             id="sim-tab-tng"
             role="tab"
+            tabindex="-1"
             aria-selected="false"
             aria-controls="sim-panel-tng"
             data-sim-tab="tng"
@@ -1155,6 +1156,7 @@ export class Hdf5Modal {
             class="sim-modal-tab"
             id="sim-tab-catalogs"
             role="tab"
+            tabindex="-1"
             aria-selected="false"
             aria-controls="sim-panel-catalogs"
             data-sim-tab="catalogs"

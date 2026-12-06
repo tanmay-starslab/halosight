@@ -11,7 +11,7 @@ import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
 import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS } from '../utils/typography';
 import { getPlotTheme } from '../utils/plotTheme';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 export type ProtoDiskTabId = 'continuum' | 'kinematics' | 'snowlines' | 'drift';
 export type ProtoDiskPresetId = 'hl_tau' | 'as_209' | 'hd_163296' | 'tw_hya' | 'elias_24';
 export type AlmaBandId = 'band6' | 'band7';
@@ -474,16 +474,16 @@ export class ProtoDiskModal {
         </header>
 
         <nav class="pdisk-tabs" role="tablist" aria-label="Protoplanetary Disk Studio Views">
-          <button type="button" class="pdisk-tab-btn active" role="tab" aria-selected="true" data-tab="continuum">
+          <button type="button" class="pdisk-tab-btn active" role="tab" tabindex="0" aria-selected="true" data-tab="continuum">
             ${formatMathHtml('1. ALMA 1.3 mm Continuum Rings & Planet Gaps')}
           </button>
-          <button type="button" class="pdisk-tab-btn" role="tab" aria-selected="false" data-tab="kinematics">
+          <button type="button" class="pdisk-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="kinematics">
             ${formatMathHtml('2. CO Keplerian Kinematics & Pinte+18 Velocity Kink')}
           </button>
-          <button type="button" class="pdisk-tab-btn" role="tab" aria-selected="false" data-tab="snowlines">
+          <button type="button" class="pdisk-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="snowlines">
             ${formatMathHtml('3. Snowlines, C/O Ratio & Toomre $Q(r)$')}
           </button>
-          <button type="button" class="pdisk-tab-btn" role="tab" aria-selected="false" data-tab="drift">
+          <button type="button" class="pdisk-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="drift">
             ${formatMathHtml('4. Dust Radial Drift, Stokes $\\mathrm{St}$ & DSHARP Benchmarks')}
           </button>
         </nav>
@@ -604,7 +604,7 @@ export class ProtoDiskModal {
                     <span class="pdisk-card-meta mono" data-slot="cont-badge">FWHM 0.042"</span>
                   </div>
                   <div class="pdisk-canvas-wrap">
-                    <canvas data-canvas="continuum"></canvas>
+                    <canvas role="img" data-canvas="continuum" aria-label="Proto Disk continuum plot"></canvas>
                   </div>
                 </div>
                 <div class="pdisk-canvas-card pdisk-canvas-tall">
@@ -613,7 +613,7 @@ export class ProtoDiskModal {
                     <span class="pdisk-card-meta mono">0.1–300 AU</span>
                   </div>
                   <div class="pdisk-canvas-wrap">
-                    <canvas data-canvas="radial-sigma"></canvas>
+                    <canvas role="img" data-canvas="radial-sigma" aria-label="Proto Disk radial profile sigma plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -653,7 +653,7 @@ export class ProtoDiskModal {
                     <span class="pdisk-card-meta mono" data-slot="mom1-badge">km/s</span>
                   </div>
                   <div class="pdisk-canvas-wrap">
-                    <canvas data-canvas="co-mom1"></canvas>
+                    <canvas role="img" data-canvas="co-mom1" aria-label="Proto Disk co mom1 plot"></canvas>
                   </div>
                 </div>
                 <div class="pdisk-canvas-card pdisk-canvas-tall">
@@ -662,7 +662,7 @@ export class ProtoDiskModal {
                     <span class="pdisk-card-meta mono" data-slot="co-right-badge">v_ch</span>
                   </div>
                   <div class="pdisk-canvas-wrap">
-                    <canvas data-canvas="co-right"></canvas>
+                    <canvas role="img" data-canvas="co-right" aria-label="Proto Disk co right plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -673,7 +673,7 @@ export class ProtoDiskModal {
                   <span class="pdisk-card-meta mono" data-slot="kink-cut-badge">Pinte+18</span>
                 </div>
                 <div class="pdisk-canvas-wrap">
-                  <canvas data-canvas="kink-cut"></canvas>
+                  <canvas role="img" data-canvas="kink-cut" aria-label="Proto Disk kink cut plot"></canvas>
                 </div>
               </div>
             </section>
@@ -687,7 +687,7 @@ export class ProtoDiskModal {
                     <span class="pdisk-card-meta mono">H<sub>2</sub>O | CO<sub>2</sub> | CO | N<sub>2</sub></span>
                   </div>
                   <div class="pdisk-canvas-wrap">
-                    <canvas data-canvas="snowlines"></canvas>
+                    <canvas role="img" data-canvas="snowlines" aria-label="Proto Disk snowlines plot"></canvas>
                   </div>
                 </div>
                 <div class="pdisk-canvas-card pdisk-canvas-tall">
@@ -696,7 +696,7 @@ export class ProtoDiskModal {
                     <span class="pdisk-card-meta mono" data-slot="toomre-badge">Q_min</span>
                   </div>
                   <div class="pdisk-canvas-wrap">
-                    <canvas data-canvas="toomre"></canvas>
+                    <canvas role="img" data-canvas="toomre" aria-label="Proto Disk toomre plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -734,7 +734,7 @@ export class ProtoDiskModal {
                     <span class="pdisk-card-meta mono">St = 1 Drift Barrier</span>
                   </div>
                   <div class="pdisk-canvas-wrap">
-                    <canvas data-canvas="stokes"></canvas>
+                    <canvas role="img" data-canvas="stokes" aria-label="Proto Disk stokes plot"></canvas>
                   </div>
                 </div>
                 <div class="pdisk-canvas-card pdisk-canvas-tall">
@@ -743,7 +743,7 @@ export class ProtoDiskModal {
                     <span class="pdisk-card-meta mono">m/s (Outward > 0)</span>
                   </div>
                   <div class="pdisk-canvas-wrap">
-                    <canvas data-canvas="drift"></canvas>
+                    <canvas role="img" data-canvas="drift" aria-label="Proto Disk drift plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -931,11 +931,7 @@ export class ProtoDiskModal {
   }
 
   private syncTabButtons(): void {
-    this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
-      const active = btn.dataset.tab === this.activeTab;
-      btn.classList.toggle('active', active);
-      btn.setAttribute('aria-selected', String(active));
-    });
+    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]')), (btn) => btn.dataset.tab === this.activeTab);
     this.el.querySelectorAll<HTMLElement>('[data-panel]').forEach((panel) => {
       panel.classList.toggle('active', panel.dataset.panel === this.activeTab);
     });

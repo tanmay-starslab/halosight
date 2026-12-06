@@ -198,8 +198,8 @@ describe('YtWorkbenchModal configuration, hover readout, registration, and UI in
     assert.match(modalSrc, /browseAbort/);
   });
 
-  it('mounts in happy-dom with cgm env install button, extended plot inputs, and ModalFocusTrap Escape stacking', async () => {
-    await withDom(async () => {
+  it('runtime DOM: manages ModalFocusTrap open/close focus restoration, Escape, and roving tablist ARIA', async () => {
+    await withDom(async ({ window, document }) => {
       const origFetch = globalThis.fetch;
       globalThis.fetch = (async (input: RequestInfo | URL) => {
         const url = String(input);
@@ -225,9 +225,16 @@ describe('YtWorkbenchModal configuration, hover readout, registration, and UI in
       }) as typeof fetch;
 
       try {
+        const opener = document.createElement('button');
+        opener.textContent = 'Open yt';
+        document.body.appendChild(opener);
+        opener.focus();
+        assert.equal(document.activeElement, opener);
+
         const modal = new YtWorkbenchModal();
         modal.open();
         assert.equal(modal.isOpen(), true);
+        assert.ok(document.getElementById('yt-workbench-modal-styles'));
         assert.ok(
           modal.el.querySelector('[data-action="install-cgm-env"]'),
           '1-click managed cgm env install button must exist',
@@ -237,6 +244,30 @@ describe('YtWorkbenchModal configuration, hover readout, registration, and UI in
         assert.ok(modal.el.querySelector('[data-input="plot-nbins"]'), 'plot-nbins input must exist');
         assert.ok(modal.el.querySelector('[data-input="plot-ptype"]'), 'plot-ptype input must exist');
 
+        const tabs = Array.from(modal.el.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+        const panels = Array.from(modal.el.querySelectorAll<HTMLElement>('[role="tabpanel"]'));
+        assert.equal(tabs.length, 5);
+        assert.equal(panels.length, 5);
+        for (let i = 0; i < tabs.length; i++) {
+          const tabId = tabs[i].getAttribute('id');
+          const controls = tabs[i].getAttribute('aria-controls');
+          assert.ok(tabId);
+          assert.ok(controls);
+          assert.equal(panels[i].getAttribute('id'), controls);
+          assert.equal(panels[i].getAttribute('aria-labelledby'), tabId);
+          assert.equal(tabs[i].getAttribute('tabindex'), i === 0 ? '0' : '-1');
+        }
+
+        // Click second tab -> syncs roving tabindex and panel visibility
+        tabs[1].click();
+        assert.equal(tabs[0].getAttribute('aria-selected'), 'false');
+        assert.equal(tabs[0].getAttribute('tabindex'), '-1');
+        assert.equal(tabs[1].getAttribute('aria-selected'), 'true');
+        assert.equal(tabs[1].getAttribute('tabindex'), '0');
+        assert.equal(panels[0].hidden, true);
+        assert.equal(panels[1].hidden, false);
+
+        // Nested child ModalFocusTrap handles Escape first; then topmost yt modal closes and restores focus
         const childEl = document.createElement('div');
         const childBtn = document.createElement('button');
         childEl.appendChild(childBtn);
@@ -249,15 +280,183 @@ describe('YtWorkbenchModal configuration, hover readout, registration, and UI in
           },
         });
         childTrap.activate();
-        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        document.dispatchEvent(
+          new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }) as unknown as Event,
+        );
         assert.equal(childClosed, true);
         assert.equal(modal.isOpen(), true, 'yt modal must remain open when topmost child handles Escape');
 
-        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
-        assert.equal(modal.isOpen(), false, 'yt modal must close on Escape when topmost');
-
+        // Escape closes modal via ModalFocusTrap onEscape and restores focus to opener
+        document.dispatchEvent(
+          new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }) as unknown as Event,
+        );
+        assert.equal(modal.isOpen(), false);
+        assert.equal(document.activeElement, opener);
         childTrap.destroy();
         childEl.remove();
+        modal.destroy();
+      } finally {
+        globalThis.fetch = origFetch;
+      }
+    });
+  });
+
+  it('runtime DOM: wires container geometry, profile_1d/particle plot controls, and resets stale state on loadDataset', async () => {
+    await withDom(async () => {
+      const origFetch = globalThis.fetch;
+      let loadCount = 0;
+      let lastExecuteBody: {
+        container: Record<string, unknown>;
+        plot: Record<string, unknown>;
+      } | null = null;
+
+      globalThis.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        if (url.includes('/api/yt-workbench/status')) {
+          return new Response(
+            JSON.stringify({
+              yt_available: true,
+              unyt_available: true,
+              yt_version: '4.4.0',
+              unyt_version: '3.0.2',
+              python_executable: 'python3',
+              worker_script_available: true,
+              supported_frontends: [],
+              install_command: 'pip install yt unyt',
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.includes('/api/yt-workbench/browse')) {
+          return new Response(
+            JSON.stringify({ current_path: '/data', parent_path: null, roots: ['/data'], entries: [] }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.includes('/api/yt-workbench/load')) {
+          loadCount += 1;
+          return new Response(
+            JSON.stringify({
+              dataset_id: `ds-${loadCount}`,
+              basename: `sim_${loadCount}.h5`,
+              frontend: 'FLASHDataset',
+              sim_code_label: 'FLASH',
+              dimensionality: 3,
+              geometry: 'cartesian',
+              cosmological_simulation: false,
+              current_redshift: null,
+              current_time: { value: 1.0, units: 'Myr' },
+              domain_left_edge: { values: [0, 0, 0], units: 'kpc' },
+              domain_right_edge: { values: [80, 80, 80], units: 'kpc' },
+              domain_width_kpc: [80, 80, 80],
+              domain_center_kpc: [40, 40, 40],
+              field_list: [['gas', 'density']],
+              derived_field_list: [['gas', 'density']],
+              field_catalog: [],
+              particle_types: ['io'],
+              particle_counts: { io: 10 },
+              amr_stats: { max_level: 0, num_grids: 1 },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.includes('/api/yt-workbench/execute')) {
+          lastExecuteBody = JSON.parse(String(init?.body ?? '{}')) as {
+            container: Record<string, unknown>;
+            plot: Record<string, unknown>;
+          };
+          return new Response(
+            JSON.stringify({
+              dataset_id: 'ds-1',
+              mode: 'volume_stats',
+              field: ['gas', 'density'],
+              registered_derived_fields: [],
+              png_base64: null,
+              frb: null,
+              profile_1d: null,
+              volume_stats: {
+                cell_count: 512,
+                total_mass_msun: 1e10,
+                volume_kpc3: 512000,
+                field_min: 1e-27,
+                field_max: 1e-25,
+                field_mean: 1e-26,
+                field_median: 1e-26,
+                field_std: 1e-27,
+                field_units: 'g/cm**3',
+                histogram_edges: [1e-27, 1e-25],
+                histogram_counts: [512],
+              },
+              python_script: 'import yt\nds = yt.load("/data/sim_1.h5")\n',
+              notebook_json: { cells: [] },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response('{}', { status: 404 });
+      }) as typeof fetch;
+
+      try {
+        const modal = new YtWorkbenchModal();
+        modal.open();
+
+        // 1. Load dataset 1
+        const pathInput = modal.el.querySelector<HTMLInputElement>('[data-input="dataset-path"]')!;
+        pathInput.value = '/data/sim_1.h5';
+        modal.el.querySelector<HTMLButtonElement>('[data-action="load-dataset"]')!.click();
+        await new Promise((r) => setTimeout(r, 15));
+
+        // 2. Configure sphere container with physical center + profile_1d with custom bins/ptype
+        const kindSel = modal.el.querySelector<HTMLSelectElement>('[data-input="container-kind"]')!;
+        kindSel.value = 'sphere';
+        kindSel.dispatchEvent(new Event('change'));
+        const centerMode = modal.el.querySelector<HTMLSelectElement>('[data-input="container-center-mode"]')!;
+        centerMode.value = 'coords';
+        centerMode.dispatchEvent(new Event('change'));
+        modal.el.querySelector<HTMLInputElement>('[data-input="container-cx"]')!.value = '40';
+        modal.el.querySelector<HTMLInputElement>('[data-input="container-cy"]')!.value = '40';
+        modal.el.querySelector<HTMLInputElement>('[data-input="container-cz"]')!.value = '40';
+        const cu = modal.el.querySelector<HTMLInputElement>('[data-input="container-center-units"]')!;
+        cu.value = 'kpc';
+        cu.dispatchEvent(new Event('input'));
+
+        const modeSel = modal.el.querySelector<HTMLSelectElement>('[data-input="plot-mode"]')!;
+        modeSel.value = 'profile_1d';
+        modeSel.dispatchEvent(new Event('change'));
+        modal.el.querySelector<HTMLInputElement>('[data-input="plot-nbins"]')!.value = '32';
+        modal.el.querySelector<HTMLInputElement>('[data-input="plot-ptype"]')!.value = 'io';
+
+        modal.el.querySelector<HTMLButtonElement>('[data-action="execute-yt"]')!.click();
+        await new Promise((r) => setTimeout(r, 15));
+
+        assert.ok(lastExecuteBody);
+        const execBody = lastExecuteBody as {
+          container: Record<string, unknown>;
+          plot: Record<string, unknown>;
+        };
+        const cont = execBody.container;
+        assert.equal(cont.kind, 'sphere');
+        assert.deepEqual(cont.center, [40, 40, 40]);
+        assert.equal(cont.center_units, 'kpc');
+        const plot = execBody.plot;
+        assert.equal(plot.mode, 'profile_1d');
+        assert.deepEqual(plot.x_field, ['index', 'radius']);
+        assert.equal(plot.n_bins, 32);
+        assert.equal(plot.ptype, 'io');
+
+        const scriptPre = modal.el.querySelector<HTMLPreElement>('[data-slot="script-preview"]')!;
+        const statsGrid = modal.el.querySelector<HTMLDivElement>('[data-slot="volume-stats-grid"]')!;
+        assert.match(scriptPre.textContent ?? '', /sim_1\.h5/);
+        assert.equal(statsGrid.style.display, 'grid');
+
+        // 3. Load dataset 2 -> stale script preview and stats grid must be cleared!
+        pathInput.value = '/data/sim_2.h5';
+        modal.el.querySelector<HTMLButtonElement>('[data-action="load-dataset"]')!.click();
+        await new Promise((r) => setTimeout(r, 15));
+        assert.doesNotMatch(scriptPre.textContent ?? '', /sim_1\.h5/);
+        assert.equal(statsGrid.style.display, 'none');
+        assert.equal(statsGrid.innerHTML, '');
+
         modal.destroy();
       } finally {
         globalThis.fetch = origFetch;

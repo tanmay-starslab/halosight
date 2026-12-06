@@ -10,7 +10,7 @@ import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
 import { downloadTextFile } from '../lib/exportUtils';
 import { getPlotTheme } from '../utils/plotTheme';
 import { fmtSci } from '../utils/safeFormat';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 export type TransientsTabId = 'lightcurves' | 'kilonova' | 'tde' | 'snr';
 export type TransientKindId = 'sn_ia' | 'sn_iip' | 'sn_ibc' | 'kilonova' | 'tde';
 
@@ -468,22 +468,22 @@ export class TransientsModal {
         </header>
 
         <nav class="trn-tabs" role="tablist" aria-label="Time-Domain Multi-Messenger Views">
-          <button type="button" class="trn-tab-btn active" role="tab" aria-selected="true" data-tab="lightcurves"
+          <button type="button" class="trn-tab-btn active" role="tab" tabindex="0" aria-selected="true" data-tab="lightcurves"
             data-tip-title="Multiband ugrizy Light Curves"
             data-tip="Arnett (1982) and Popov (1993) SN, kilonova, and TDE ugrizy AB light curves against Rubin LSST and ZTF 5-sigma depths.">
             ${formatMathHtml('1. Multiband $ugrizy$ Light Curves (SN / Kilonova / TDE)')}
           </button>
-          <button type="button" class="trn-tab-btn" role="tab" aria-selected="false" data-tab="kilonova"
+          <button type="button" class="trn-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="kilonova"
             data-tip-title="AT2017gfo / GW170817 Kilonova Lab"
             data-tip="Metzger (2019) blue + red lanthanide two-component r-process kilonova compared against digitized AT2017gfo photometry at 40 Mpc.">
             ${formatMathHtml('2. AT2017gfo / GW170817 $r$-Process Kilonova Lab')}
           </button>
-          <button type="button" class="trn-tab-btn" role="tab" aria-selected="false" data-tab="tde"
+          <button type="button" class="trn-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="tde"
             data-tip-title="TDE Fallback & Hills Mass Plane"
             data-tip="Exact tidal radius vs. Schwarzschild/Kerr capture Hills mass and t⁻⁵/³ fallback luminosity against Eddington limit.">
             ${formatMathHtml('3. TDE Fallback & Hills Mass Plane')}
           </button>
-          <button type="button" class="trn-tab-btn" role="tab" aria-selected="false" data-tab="snr"
+          <button type="button" class="trn-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="snr"
             data-tip-title="Sedov-Taylor / Snowplow SNR ISM Feedback"
             data-tip="Free expansion, Sedov-Taylor t^(2/5), shell cooling t_sf, and Kim & Ostriker (2015) terminal radial momentum from active snapshot ISM.">
             ${formatMathHtml('4. Sedov-Taylor / Snowplow SNR ISM Feedback')}
@@ -612,7 +612,7 @@ export class TransientsModal {
                   <span class="trn-badge mono" data-slot="lc-badge">LSST r-band</span>
                 </div>
                 <div class="trn-canvas-wrap trn-hero-wrap">
-                  <canvas class="trn-canvas" data-canvas="lc-mag"></canvas>
+                  <canvas role="img" class="trn-canvas" data-canvas="lc-mag" aria-label="Transients light curve mag plot"></canvas>
                 </div>
               </div>
               <div class="trn-grid-2">
@@ -622,7 +622,7 @@ export class TransientsModal {
                     <span class="trn-badge mono" data-slot="bol-badge">Arnett Rule</span>
                   </div>
                   <div class="trn-canvas-wrap trn-sub-wrap">
-                    <canvas class="trn-canvas" data-canvas="lc-bol"></canvas>
+                    <canvas role="img" class="trn-canvas" data-canvas="lc-bol" aria-label="Transients light curve bol plot"></canvas>
                   </div>
                 </div>
                 <div class="trn-table-card">
@@ -655,7 +655,7 @@ export class TransientsModal {
                     <span class="trn-badge mono" data-slot="kn-chi2-badge">chi2 --</span>
                   </div>
                   <div class="trn-canvas-wrap trn-tall-wrap">
-                    <canvas class="trn-canvas" data-canvas="kn-fit"></canvas>
+                    <canvas role="img" class="trn-canvas" data-canvas="kn-fit" aria-label="Transients kn fit plot"></canvas>
                   </div>
                 </div>
                 <div class="trn-canvas-card">
@@ -664,7 +664,7 @@ export class TransientsModal {
                     <span class="trn-badge mono" data-slot="kn-color-badge">g - Ks</span>
                   </div>
                   <div class="trn-canvas-wrap trn-tall-wrap">
-                    <canvas class="trn-canvas" data-canvas="kn-color"></canvas>
+                    <canvas role="img" class="trn-canvas" data-canvas="kn-color" aria-label="Transients kn color plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -696,7 +696,7 @@ export class TransientsModal {
                     <span class="trn-badge mono" data-slot="tde-hills-badge">Disruptable</span>
                   </div>
                   <div class="trn-canvas-wrap trn-tall-wrap">
-                    <canvas class="trn-canvas" data-canvas="tde-hills"></canvas>
+                    <canvas role="img" class="trn-canvas" data-canvas="tde-hills" aria-label="Transients tde hills plot"></canvas>
                   </div>
                 </div>
                 <div class="trn-canvas-card">
@@ -705,7 +705,7 @@ export class TransientsModal {
                     <span class="trn-badge mono" data-slot="tde-edd-badge">Eddington</span>
                   </div>
                   <div class="trn-canvas-wrap trn-tall-wrap">
-                    <canvas class="trn-canvas" data-canvas="tde-fallback"></canvas>
+                    <canvas role="img" class="trn-canvas" data-canvas="tde-fallback" aria-label="Transients tde fallback plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -737,7 +737,7 @@ export class TransientsModal {
                     <span class="trn-badge mono" data-slot="snr-phase-badge">t_sf --</span>
                   </div>
                   <div class="trn-canvas-wrap trn-tall-wrap">
-                    <canvas class="trn-canvas" data-canvas="snr-radius"></canvas>
+                    <canvas role="img" class="trn-canvas" data-canvas="snr-radius" aria-label="Transients snr radius plot"></canvas>
                   </div>
                 </div>
                 <div class="trn-canvas-card">
@@ -746,7 +746,7 @@ export class TransientsModal {
                     <span class="trn-badge mono" data-slot="snr-snap-badge">ISM</span>
                   </div>
                   <div class="trn-canvas-wrap trn-tall-wrap">
-                    <canvas class="trn-canvas" data-canvas="snr-momentum"></canvas>
+                    <canvas role="img" class="trn-canvas" data-canvas="snr-momentum" aria-label="Transients snr momentum plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -925,11 +925,7 @@ export class TransientsModal {
   }
 
   private syncTabButtons(): void {
-    this.el.querySelectorAll<HTMLButtonElement>('.trn-tab-btn').forEach((btn) => {
-      const active = btn.dataset.tab === this.activeTab;
-      btn.classList.toggle('active', active);
-      btn.setAttribute('aria-selected', String(active));
-    });
+    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('.trn-tab-btn')), (btn) => btn.dataset.tab === this.activeTab);
     this.el.querySelectorAll<HTMLElement>('.trn-panel').forEach((panel) => {
       panel.classList.toggle('active', panel.dataset.panel === this.activeTab);
     });

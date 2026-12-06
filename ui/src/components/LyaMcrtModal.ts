@@ -22,7 +22,7 @@ import { iconSvg } from './IconSprite';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { downloadTextFile as triggerDownload } from '../lib/exportUtils';
 import { UI_SANS, UI_MONO } from '../utils/typography';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 export type LyaMcrtTabId = 'profile' | 'lyc' | 'halo' | 'diagnostics';
 export type LyaPresetId =
   | 'outflow_starburst'
@@ -608,6 +608,8 @@ export class LyaMcrtModal {
   private benchmarks: LyaBenchmarksBundle | null = null;
   private runSeq = 0;
   private debounceTimer: number | null = null;
+  private runAbort: AbortController | null = null;
+  private benchmarksAbort: AbortController | null = null;
 
   private presetSelect!: HTMLSelectElement;
   private kpiGridEl!: HTMLElement;
@@ -652,6 +654,11 @@ export class LyaMcrtModal {
       window.clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
     }
+    this.runSeq += 1;
+    this.runAbort?.abort();
+    this.runAbort = null;
+    this.benchmarksAbort?.abort();
+    this.benchmarksAbort = null;
     this.el.setAttribute('aria-hidden', 'true');
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
@@ -675,10 +682,10 @@ export class LyaMcrtModal {
           </div>
           <div class="lya-header-right">
             <div class="lya-tabs" role="tablist" aria-label="Ly-alpha MCRT views">
-              <button type="button" class="lya-tab-btn active" role="tab" data-tab="profile" aria-selected="true">${formatMathHtml('1. Emergent Lyα Profile')}</button>
-              <button type="button" class="lya-tab-btn" role="tab" data-tab="lyc" aria-selected="false">2. LyC Leakage Plane</button>
-              <button type="button" class="lya-tab-btn" role="tab" data-tab="halo" aria-selected="false">${formatMathHtml('3. Extended Lyα SB Halo')}</button>
-              <button type="button" class="lya-tab-btn" role="tab" data-tab="diagnostics" aria-selected="false">4. Scattering Diagnostics</button>
+              <button type="button" class="lya-tab-btn active" role="tab" tabindex="0" data-tab="profile" aria-selected="true">${formatMathHtml('1. Emergent Lyα Profile')}</button>
+              <button type="button" class="lya-tab-btn" role="tab" tabindex="-1" data-tab="lyc" aria-selected="false">2. LyC Leakage Plane</button>
+              <button type="button" class="lya-tab-btn" role="tab" tabindex="-1" data-tab="halo" aria-selected="false">${formatMathHtml('3. Extended Lyα SB Halo')}</button>
+              <button type="button" class="lya-tab-btn" role="tab" tabindex="-1" data-tab="diagnostics" aria-selected="false">4. Scattering Diagnostics</button>
             </div>
             <button type="button" class="icon-btn" data-action="close" aria-label="Close Ly-alpha MCRT Studio" data-tip-title="Close" data-tip="Close Ly-alpha MCRT Studio (Esc).">
               ${iconSvg('close', 14)}
@@ -848,11 +855,7 @@ export class LyaMcrtModal {
   }
 
   private syncTabs(): void {
-    this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
-      const active = btn.dataset.tab === this.activeTab;
-      btn.classList.toggle('active', active);
-      btn.setAttribute('aria-selected', String(active));
-    });
+    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]')), (btn) => btn.dataset.tab === this.activeTab);
   }
 
   private syncControlInputs(): void {
@@ -891,17 +894,24 @@ export class LyaMcrtModal {
   }
 
   private async ensureBenchmarksAndRun(): Promise<void> {
-    const benchPromise = this.benchmarks
-      ? Promise.resolve()
-      : fetch(`${API_BASE}/api/lya-mcrt/benchmarks`)
-          .then(async (res) => {
-            if (res.ok) {
-              this.benchmarks = (await res.json()) as LyaBenchmarksBundle;
-            }
-          })
-          .catch(() => {
-            // tolerate offline start
-          });
+    let benchPromise: Promise<void> = Promise.resolve();
+    if (!this.benchmarks) {
+      this.benchmarksAbort?.abort();
+      const ctrl = new AbortController();
+      this.benchmarksAbort = ctrl;
+      benchPromise = fetch(`${API_BASE}/api/lya-mcrt/benchmarks`, { signal: ctrl.signal })
+        .then(async (res) => {
+          if (ctrl.signal.aborted || !this.openState) return;
+          if (res.ok) {
+            const bundle = (await res.json()) as LyaBenchmarksBundle;
+            if (ctrl.signal.aborted || !this.openState) return;
+            this.benchmarks = bundle;
+          }
+        })
+        .catch(() => {
+          // tolerate offline start / close abort
+        });
+    }
     await Promise.all([benchPromise, this.runSimulation()]);
     if (this.openState && this.result) {
       this.renderActiveTab();
@@ -909,6 +919,9 @@ export class LyaMcrtModal {
   }
 
   private async runSimulation(): Promise<void> {
+    this.runAbort?.abort();
+    const ctrl = new AbortController();
+    this.runAbort = ctrl;
     const seq = ++this.runSeq;
     this.statusEl.textContent = 'Running rayon-parallelized Ly-alpha MCRT...';
 
@@ -919,6 +932,7 @@ export class LyaMcrtModal {
         resp = await fetch(`${API_BASE}/api/lya-mcrt/run-snapshot`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          signal: ctrl.signal,
           body: JSON.stringify({
             object_id: active.id,
             scale: active.scale,
@@ -932,6 +946,7 @@ export class LyaMcrtModal {
         resp = await fetch(`${API_BASE}/api/lya-mcrt/run-shell`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          signal: ctrl.signal,
           body: JSON.stringify({
             preset: this.params.preset,
             log_nhi: this.params.log_nhi,
@@ -946,18 +961,20 @@ export class LyaMcrtModal {
         });
       }
 
-      if (seq !== this.runSeq) return;
+      if (seq !== this.runSeq || !this.openState || ctrl.signal.aborted) return;
       if (!resp.ok) {
         throw new Error(`HTTP ${resp.status}`);
       }
       const data = (await resp.json()) as LyaMcrtResult;
+      if (seq !== this.runSeq || !this.openState || ctrl.signal.aborted) return;
       this.result = data;
       this.runtimeBadgeEl.textContent = `${data.n_photons.toLocaleString()} ph | ${data.elapsed_ms.toFixed(1)} ms`;
       this.statusEl.textContent = `${data.source_label} | tau_0 = ${data.tau0_line_center.toExponential(2)} | x_crit = ${data.x_crit.toFixed(2)}`;
       this.renderKpis();
       this.renderActiveTab();
     } catch (err) {
-      if (seq !== this.runSeq) return;
+      if (ctrl.signal.aborted || (err as Error)?.name === 'AbortError') return;
+      if (seq !== this.runSeq || !this.openState) return;
       const msg = err instanceof Error ? err.message : String(err);
       this.statusEl.textContent = `MCRT error: ${msg}`;
     }
@@ -1012,7 +1029,7 @@ export class LyaMcrtModal {
             <span>${formatMathHtml('Emergent Double-Peaked Lyα Line Profile F(v)')}</span>
             <span class="lya-canvas-meta">v_blue = ${r.v_blue_kms.toFixed(0)} km/s | v_red = ${r.v_red_kms >= 0 ? '+' : ''}${r.v_red_kms.toFixed(0)} km/s | FWHM = ${r.fwhm_kms.toFixed(0)} km/s</span>
           </div>
-          <canvas class="lya-canvas" data-canvas="profile"></canvas>
+          <canvas role="img" class="lya-canvas" data-canvas="profile" aria-label="Lya Mcrt profile plot"></canvas>
         </div>
       `;
       const canvas = this.tabStageEl.querySelector<HTMLCanvasElement>('[data-canvas="profile"]')!;
@@ -1027,7 +1044,7 @@ export class LyaMcrtModal {
             <span>${formatMathHtml('LyC Leakage Diagnostic Plane: f_esc(LyC) vs. Δv_peak (Verhamme+15 / Izotov+18 / LzLCS)')}</span>
             <span class="lya-canvas-meta">${escapeHtml(r.lyc_regime)}</span>
           </div>
-          <canvas class="lya-canvas" data-canvas="lyc"></canvas>
+          <canvas role="img" class="lya-canvas" data-canvas="lyc" aria-label="Lya Mcrt lyc plot"></canvas>
         </div>
       `;
       const canvas = this.tabStageEl.querySelector<HTMLCanvasElement>('[data-canvas="lyc"]')!;
@@ -1042,7 +1059,7 @@ export class LyaMcrtModal {
             <span>${formatMathHtml('Extended Fluorescent Lyα Surface Brightness Halo SB_Lyα(r) vs. VLT/MUSE & Keck/KCWI')}</span>
             <span class="lya-canvas-meta">Fitted r_h = ${r.halo_scale_length_kpc.toFixed(2)} kpc | MUSE Leclercq+17 median = 5.4 kpc | KCWI = 11.2 kpc</span>
           </div>
-          <canvas class="lya-canvas" data-canvas="halo"></canvas>
+          <canvas role="img" class="lya-canvas" data-canvas="halo" aria-label="Lya Mcrt halo plot"></canvas>
         </div>
       `;
       const canvas = this.tabStageEl.querySelector<HTMLCanvasElement>('[data-canvas="halo"]')!;
@@ -1070,14 +1087,14 @@ export class LyaMcrtModal {
             <span>${formatMathHtml('Resonant Scattering Histogram log_10(1 + N_scat)')}</span>
             <span class="lya-canvas-meta">median = ${Math.round(r.median_n_scat).toLocaleString()}</span>
           </div>
-          <canvas class="lya-diag-canvas" data-canvas="hist"></canvas>
+          <canvas role="img" class="lya-diag-canvas" data-canvas="hist" aria-label="Lya Mcrt histogram plot"></canvas>
         </div>
         <div class="lya-canvas-card" style="min-height:290px;">
           <div class="lya-canvas-head">
             <span>Frequency-Redistribution Photon Random Walks</span>
             <span class="lya-canvas-meta">x_crit = ${r.x_crit.toFixed(2)} | a_V = ${r.voigt_a.toExponential(2)}</span>
           </div>
-          <canvas class="lya-diag-canvas" data-canvas="traj"></canvas>
+          <canvas role="img" class="lya-diag-canvas" data-canvas="traj" aria-label="Lya Mcrt traj plot"></canvas>
         </div>
       </div>
     `;

@@ -5,12 +5,13 @@
  *  1. An instant native Rust/WASM interactive engine inside HaloSight, and
  *  2. A canonical external code bridge (install command, deck filename, citation/BibTeX).
  *
- * Pre-populated with the flagship 6 toolkits and cleanly extensible to all 38 planned toolkits.
+ * Pre-populated with all 47 built-in Dual-Engine toolkits and cleanly extensible to 48 planned toolkits.
  */
 
 import {
-  TOOLKIT_ID_ALIASES,
+  normalizeToolkitId as normalizeKnownToolkitId,
   registerKnownToolkitId,
+  resetKnownToolkitIds,
   unregisterKnownToolkitId,
 } from './toolkitIds';
 
@@ -34,8 +35,10 @@ export type ToolkitDomain =
 export type FlagshipToolkitId =
   | 'prospector'
   | 'cloudy'
-  | 'trident'
+  | 'trident-yt'
+  | 'yt-workbench'
   | 'galfit'
+  | 'voigtfit'
   | 'vpfit'
   | 'ppxf'
   | 'radex'
@@ -111,7 +114,7 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     upstreamImportProbe: 'prospect',
     minUpstreamVersion: '1.3.0',
     supportedInputExtensions: ['.fits', '.hdf5', '.h5', '.dat', '.csv'],
-    installCmd: 'pip install astro-prospector python-fsps',
+    installCmd: "pip install 'astro-prospector<2' fsps 'dynesty<3' astro-sedpy",
     canonicalDeckFilename: 'prospector_params.py',
     supportsPopout: true,
     deepLinkLabId: 'prospector',
@@ -146,7 +149,7 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     keywords: ['photoionization', 'ionization', 'metallicity', 'nebular', 'uvb', 'mcmc'],
   },
   {
-    id: 'trident',
+    id: 'trident-yt',
     name: 'Trident',
     domain: 'synthetic-spectra',
     domainLabel: 'Synthetic Absorption Spectra',
@@ -488,12 +491,12 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   doi     = {10.1051/0004-6361:20011817}
 }`,
     nativeEngineLabel: 'Instant Rust AMR Octree Solver',
-    externalCodeName: 'RAMSES / Pymses / yt',
-    upstreamPackage: 'pymses',
-    upstreamImportProbe: 'pymses',
-    minUpstreamVersion: '4.1.0',
+    externalCodeName: 'RAMSES / Osyris / yt / Pymses',
+    upstreamPackage: 'osyris',
+    upstreamImportProbe: 'osyris',
+    minUpstreamVersion: '3.0.0',
     supportedInputExtensions: ['.hdf5', '.h5', '.dat', '.csv'],
-    installCmd: 'pip install yt',
+    installCmd: 'pip install osyris yt',
     canonicalDeckFilename: 'ramses.nml',
     supportsPopout: true,
     deepLinkLabId: 'ramses-toolkit',
@@ -1092,7 +1095,7 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     upstreamPackage: 'athena-read',
     upstreamImportProbe: 'athena_read',
     minUpstreamVersion: '0.1.0',
-    supportedInputExtensions: ['.hdf5', '.h5', '.dat', '.csv'],
+    supportedInputExtensions: ['.athdf', '.hdf5', '.h5', '.dat', '.csv'],
     installCmd: 'git clone https://github.com/PrincetonUniversity/athena.git',
     canonicalDeckFilename: 'athinput.mhd',
     supportsPopout: true,
@@ -1180,7 +1183,7 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     upstreamImportProbe: 'mesa_reader',
     minUpstreamVersion: '0.3.0',
     supportedInputExtensions: ['.dat', '.csv', '.hdf5'],
-    installCmd: 'pip install mesa-reader',
+    installCmd: 'pip install mesa_reader',
     canonicalDeckFilename: 'inlist_project',
     supportsPopout: true,
     deepLinkLabId: 'mesa',
@@ -1577,7 +1580,7 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
 }`,
     nativeEngineLabel: 'Instant Rust RT-SED + Ensemble MCMC Core',
     externalCodeName: 'ch-var/SMART + emcee',
-    upstreamPackage: 'smart-astro',
+    upstreamPackage: 'smart',
     upstreamImportProbe: 'smart',
     minUpstreamVersion: '1.0.0',
     supportedInputExtensions: ['.fits', '.dat', '.csv'],
@@ -1704,11 +1707,8 @@ seedFlagshipToolkits();
 
 
 export function normalizeToolkitId(raw: string | null | undefined): string | null {
-  if (!raw) return null;
-  const cleaned = raw.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '');
-  if (!cleaned) return null;
-  const canonical = TOOLKIT_ID_ALIASES[cleaned] ?? cleaned;
-  return registryMap.has(canonical) ? canonical : null;
+  const canonical = normalizeKnownToolkitId(raw);
+  return canonical && registryMap.has(canonical) ? canonical : null;
 }
 
 export function getToolkitRegistry(): readonly ExternalToolkitSpec[] {
@@ -1743,6 +1743,7 @@ export function unregisterToolkitSpec(id: string): boolean {
 
 export function resetToolkitRegistry(): void {
   registryMap.clear();
+  resetKnownToolkitIds();
   seedFlagshipToolkits();
 }
 
@@ -1864,6 +1865,7 @@ export function generateCanonicalDeckPreview(
         `save ionization means "${targetStem}.ion" last`,
       ].join('\n');
 
+    case 'trident-yt':
     case 'trident':
       return [
         `# ${deckHeaderName} (HaloSight Dual-Engine Bridge)`,

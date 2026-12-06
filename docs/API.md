@@ -4,7 +4,7 @@
 
 Default bind address: `http://127.0.0.1:8790` (override with `CGS_BIND` or `--host` / `--port`).
 
-Requests whose `Origin` is not loopback, Tauri or listed in `CGS_CORS_ORIGINS` get `403`, and on a loopback bind so do requests whose `Host` is not a loopback IP, `localhost`, `tauri.localhost` or a `CGS_CORS_ORIGINS` host (DNS-rebinding guard). A browser opening a non-loopback bind (`--host 0.0.0.0`) directly must list that origin in `CGS_CORS_ORIGINS` for POSTs and WebSockets.
+Requests whose `Origin` is not loopback, Tauri (`tauri://localhost`, `http://tauri.localhost`, `https://tauri.localhost`) or listed in `CGS_CORS_ORIGINS` get `403`, and on a loopback bind so do requests whose `Host` is not a loopback IP, `localhost`, `tauri.localhost` or a `CGS_CORS_ORIGINS` host (DNS-rebinding guard). On a non-loopback bind (`--host 0.0.0.0`), `is_cors_origin_allowed_for_bind` also rejects loopback `Origin`s (`http://127.0.0.1[:port]`, `http://localhost[:port]`, `http://[::1][:port]`) on `POST`s and WebSockets with `403` unless `CGS_CORS_ALLOW_LOCALHOST=1` is set or the origin is explicitly listed in `CGS_CORS_ORIGINS`.
 
 ---
 
@@ -21,7 +21,7 @@ Requests whose `Origin` is not loopback, Tauri or listed in `CGS_CORS_ORIGINS` g
 
 ---
 
-## 2. Physics, CLOUDY c17.03 & Kinematics Endpoints
+## 2. Physics, CLOUDY (c17.03 / c23.01) & Kinematics Endpoints
 
 | Endpoint | Method | Description |
 | :--- | :---: | :--- |
@@ -30,8 +30,8 @@ Requests whose `Origin` is not loopback, Tauri or listed in `CGS_CORS_ORIGINS` g
 | `/api/cloudy/models` | `GET` | Lists available ionization grids (`c17-fg11`: CLOUDY c17.03 / FG11 default; `c23-fg20`: CLOUDY c23.01 / FG20, same deck and axes) with provenance metadata. |
 | `/api/cloudy/ion-locus` | `GET` | Exact CLOUDY 2D `(log T, log nH)` ionization fraction slice (`?ion=OVI&z=0.0&model=c17-fg11\|c23-fg20`) returning `model`, `model_label`, `log_nh_axis`, `log_t_axis`, `grid`, `f_max`, `cie_peak_log_t`, and `pie_peak_log_nh`. |
 | `/api/cloudy/ion-ratio` | `GET` | Exact CLOUDY CIE &amp; PIE ion-to-ion ratio bands (`?ion_num=OVI&ion_den=HI&z=0.0&log_z=-0.5&model=c17-fg11\|c23-fg20`) with Asplund (2009) solar abundances, returning `[min, max, peak]` bands and peak loci. |
-| `/api/cloudy/ion-fractions` | `GET` | Exact CLOUDY c17.03 16-ion ionization fraction vector at any `(log_nh, log_t, z)` point (`?log_nh=-3.8&log_t=5.45&z=0.0`) via trilinear interpolation with bounds clamping and finite-parameter validation, returning `{ log_nh, log_t, z, fractions: [{ ion, f_ion, log_f_ion }] }`. |
-| `/api/cloudy/emissivities` | `GET` | Exact CLOUDY c17.03 12-line volume emissivities &amp; projected surface brightnesses (`?log_nh=-2.5&log_t=4.5&log_z=-0.5&path_kpc=15.0`) with reference facility `5σ` detectability limits (`MUSE`, `KCWI`, `Aspera`, `Athena X-IFU`). |
+| `/api/cloudy/ion-fractions` | `GET` | Exact CLOUDY 16-ion ionization fraction vector (`?log_nh=-3.8&log_t=5.45&log_z=0.0&z=0.0&model=c17-fg11\|c23-fg20`, `c17-fg11` default, aliases `log_z_sun`, `redshift`) via quadrilinear interpolation with bounds clamping and finite-parameter validation, returning `{ model, model_label, log_nh, log_t, log_z, z, fractions: [{ ion, f_ion, log_f_ion }] }`. |
+| `/api/cloudy/emissivities` | `GET` | Exact CLOUDY 12-line volume emissivities &amp; projected surface brightnesses (`?log_nh=-2.5&log_t=4.5&log_z=-0.5&path_kpc=15.0&z=0.0&model=c17-fg11\|c23-fg20`, `c17-fg11` default, aliases `log_z_sun`, `redshift`) with reference facility `5σ` detectability limits (`MUSE`, `KCWI`, `Aspera`, `Athena X-IFU`). |
 | `/api/science/ppv/fits` | `POST` | Mock emission PPV cube of the active snapshot for one single-transition CLOUDY line (`{ line, instrument?, view?, width_rvir?, n_pix?, n_chan?, dv_kms? }`) as FITS with `RA---TAN`/`DEC--TAN`/vacuum `WAVE` WCS, in `10**(-20) erg / (Angstrom arcsec2 cm2 s)`. Summed over wavelength it equals the `SB_<line>` column map with the default `fast` deposition; summed doublets are refused. The same body under `ppv` in `POST /api/ifu/load` opens the cube in the IFU viewer. |
 | `/api/kinematics/cog` | `GET` | Exact adaptive-quadrature Voigt Curve of Growth (`?ion=OVI&b=10,25,50`) across $\log_{10} N \in [11.5, 21.5]$ (`61` points) returning `{ ion, lambda0_a, f_osc, gamma_s, log_n_grid, curves }`. |
 | `/api/kinematics/xcorr` | `POST` | Zero-mean normalized multi-ion velocity cross-correlation $\xi(\Delta v)$ on absorption decrements $d(v) = \max(0, 1 - F(v))$ with parabolic sub-pixel peak interpolation (`{ vel_kms, flux_a, flux_b, max_lag_kms }`) returning `{ dv_peak_kms, r_max, fwhm_kms, lags_kms, xi, aligned }`. |
@@ -55,7 +55,7 @@ Requests whose `Origin` is not loopback, Tauri or listed in `CGS_CORS_ORIGINS` g
 | `/api/simulation/cast-survey` | `POST` | `rayon`-parallel stratified quasi-random sightline survey generator (`{ n_rays?: 8..=256, b_min_kpc?, b_max_kpc?, seed?, model?: "c17-fg11" \| "c23-fg20" }`) casting exact SALSA Voronoi bisector rays in the loaded local snapshot's disk frame `(xhat, yhat, Lhat)` and returning `{ entries, n_rays, elapsed_ms, b_min_kpc, b_max_kpc, model }` with 16-ion `logN`, exact `[p0, p1]` endpoints, and peak `(n_H, T)` directly compatible with Analysis View, Smart Sightline Finder (`⌘J`), Halo Ensemble export, and 3D viewport selection. |
 | `/api/snapshot/open` | `POST` | Load a built-in synthetic benchmark preset (`demo-cgm`, `demo-icm`, `demo-ism`, `demo-igm`) or local snapshot path, accepting the same optional `center_kpc`, `radius_kpc`, `max_cells` subvolume crop parameters and returning `streaming_stats`. |
 | `/api/volume` | `GET` / `POST` | Return active volume cube metadata or raw binary payload. |
-| `/api/volume/voxelize` | `POST` | On-demand $N^3$ (`128^3` / `256^3`) binary `f32`/`u8` cube for base fields, TEMET thermodynamics (`Pth`, `K`, `EM`, `tcool`, `Mach`), 7 ion densities, or 12 CLOUDY `SB_<line_id>` fields. Ion fields take `model` (`c17-fg11` default, `c23-fg20`); every voxel response from `/api/volume*` carries `x-cgs-ionization-model` and `x-cgs-hi-source`. `deposition`: `fast` (default), `exact_cubic` or `exact_wendland` (mass-conservative, see [SPH_DEPOSITION.md](SPH_DEPOSITION.md)); cubes report it in `x-cgs-deposition`. |
+| `/api/volume/voxelize` | `POST` | On-demand $N^3$ (`128^3` / `256^3`) binary `f32`/`u8` cube for base fields, TEMET thermodynamics (`Pth`, `K`, `EM`, `tcool`, `Mach`), all 16 ion densities (`HI`..`FeXVII`), or 12 CLOUDY `SB_<line_id>` fields. Ion fields take `model` (`c17-fg11` default, `c23-fg20`); every voxel response from `/api/volume*` carries `x-cgs-ionization-model` and `x-cgs-hi-source`. `deposition`: `fast` (default), `exact_cubic` or `exact_wendland` (mass-conservative, see [SPH_DEPOSITION.md](SPH_DEPOSITION.md)); cubes report it in `x-cgs-deposition`. |
 | `/api/volume/multilevel` | `GET` / `POST` | Multi-level nested volume generator (`L0–L4`). Accepts `model` like `/api/volume/voxelize`. |
 | `/api/maps/render`, `/api/maps/panel-grid` | `POST` | temet-style field maps. Ion fields take `model` (`c17-fg11` default, `c23-fg20`); each map returns `model`, `model_label` and `hi_source`. `/api/maps/render`, `/api/maps/fits`, `/api/maps/panel-grid`, `/api/projections/map` and `/api/projections/fits` all take `deposition` (`fast`, `exact_cubic`, `exact_wendland`, subject to the exact evaluation budget); exact FITS exports record `DEPOSIT` in the primary header. |
 | `/api/local-viz/manifest_v2.json` | `GET` | Live `tng50-viz/2` manifest exposing local snapshots to `/portals/unified3d/`. |
@@ -102,17 +102,18 @@ Requests whose `Origin` is not loopback, Tauri or listed in `CGS_CORS_ORIGINS` g
 
 ## 3C. Dual-Engine Astronomy Toolkits (`/api/toolkits/*`)
 
-`cgs-server` exposes **107 HTTP routes** covering all **46 Dual-Engine Astronomy Toolkits** (92 standard `/status` and `/run` routes plus 15 additional alias, `/upstream`, and `/upload` routes). Every canonical slug runs a deterministic pure-Rust engine in `cgs-core` and returns a reproducible upstream script; `pyneb`, `rbcodes`, `lenstronomy`, `ppxf`, `radex`, and `phoebe` can also hand a run to the upstream package itself on `/api/toolkits/<slug>/run`. The upstream workbenches (`/api/upstream-spec|sed|rt|dynamics/*`) call an installed package where they have a run path for it and report which engine ran in `engine_mode`. [TOOLKIT_UPSTREAM_MATRIX.md](TOOLKIT_UPSTREAM_MATRIX.md) lists, per toolkit, which engine was observed to run:
+`cgs-server` exposes **108 HTTP routes** covering all **46 Dual-Engine Astronomy Toolkits** (92 standard `/status` and `/run` routes plus 16 additional alias, `/upstream`, and `/upload` routes). Every canonical slug runs a deterministic pure-Rust engine in `cgs-core` (`Analytical Preview` fallback when optional Python packages are absent) and returns a reproducible upstream script; `pyneb`, `rbcodes`, `lenstronomy`, `ppxf`, `radex`, `phoebe`, `colossus`, `pyigm`, `rebound`, `grizli`, `powderday`, `camb-class`, and `rockstar` (plus `rascas` when an external `RASCAS` / `COLT` binary is configured) can also hand a run to the upstream package directly on `POST /api/toolkits/<slug>/run` using either the server Python environment or one of the 7 managed `uv` environment groups (`toolkits/envs/`: `cgm`, `sed`, `dyn`, `jax`, `ppxf`, `radex`, `cigale`). The upstream workbenches (`/api/upstream-spec|sed|rt|dynamics/*`) call an installed package where they have a run path for it and report which engine ran in `engine_mode`. [TOOLKIT_UPSTREAM_MATRIX.md](TOOLKIT_UPSTREAM_MATRIX.md) lists, per toolkit, which engine was observed to run:
 
 - **`GET /api/toolkits/<slug>/status`**: Returns native engine readiness, whether the upstream package is installed (cached 60 s, bounded probe timeout, zero host-path leakage), and supported presets.
-- **`POST /api/toolkits/<slug>/run`**: Validates JSON request parameters and presets, executes the native Rust solver (or the installed upstream package for `pyneb`, `rbcodes`, `lenstronomy`, `ppxf`, `radex`, and `phoebe`), and returns structured scientific arrays, derived metrics, and reproducible Python scripts. Every successful response carries a top-level `engine_used` string: `external_pyneb` (`pyneb`), `python_rbcodes_bridge` (`rbcodes`), `upstream` (`lenstronomy`), `upstream_pythonradex` (`radex`), or `upstream_phoebe` (`phoebe`) indicate upstream execution (`ppxf` reports `"upstream"` in `engine_mode`); `builtin_rust` or `analytical_preview` indicates the built-in Rust engine.
+- **`POST /api/toolkits/<slug>/run`**: Validates JSON request parameters and presets, executes the native Rust solver (or the installed upstream package for `pyneb`, `rbcodes`, `lenstronomy`, `ppxf`, `radex`, `phoebe`, `colossus`, `pyigm`, `rebound`, `grizli`, `powderday`, `camb-class`, `rockstar`, and `rascas`), and returns structured scientific arrays, derived metrics, and reproducible Python scripts. Every successful response carries a top-level `engine_used` string: `external_pyneb` (`pyneb`), `python_rbcodes_bridge` (`rbcodes`), `upstream` (`lenstronomy`, `rockstar`), `upstream_pythonradex` (`radex`), `upstream_phoebe` (`phoebe`), `upstream_colossus (<ver>)` (`colossus`), `upstream_pyigm (<ver>)` (`pyigm`), or `upstream_rascas` / `upstream_colt` (`rascas`) indicate upstream execution (`ppxf`, `camb-class`, and `grizli` report `engine_mode = "upstream"`; `rebound` reports `execution_mode = "upstream"` and `external_bridge.engine_mode = "Upstream (rebound v<ver>)"`; `powderday` reports `bridge.bridge_mode = "upstream_powderday"`); built-in Rust responses report `builtin_rust`, `native_rust` (`pyneb`, `pyigm`), `native_rust_rbcodes` (`rbcodes`), `native_rust_preview` (`phoebe`), `analytical_preview`, `rust_native_rascas_colt_mcrt` (`rascas`), `rust-msaexp-native` (`msaexp`), `halosight-rust-thor-mcrt` (`thor`), or `cgs-core native Rust analytical panchromatic SED preview` (`galapy`) (with `analytical_preview` / `synthetic_forward_model` in `engine_mode` / `execution_mode` where present).
 
-**Additional Legacy / Engine Alias, Upstream & Upload Routes (15):**
+**Additional Legacy / Engine Alias, Upstream & Upload Routes (16):**
 
 - `GET /api/toolkits/eazy-sextractor/engines`
 - `GET /api/toolkits/prospector/bridge`
 - `GET /api/toolkits/skirt/engines`
 - `GET /api/toolkits/vpfit/bridge`
+- `POST /api/toolkits/athena/upstream`
 - `POST /api/toolkits/camb-class/upstream`
 - `POST /api/toolkits/cigale/upstream`
 - `POST /api/toolkits/colossus/upstream`
@@ -156,7 +157,7 @@ Requests whose `Origin` is not loopback, Tauri or listed in `CGS_CORS_ORIGINS` g
 
 Drive an open HaloSight session from Python, Jupyter, or MCP agents using `scripts/cgs_live_client.py` (`HaloSightLiveClient` / `CgsClient`, also aliased as `CosmicGasLiveClient` for backward compatibility) or the zero-dependency `cgs_client` Python SDK (see [`python/cgs_client/README.md`](../python/cgs_client/README.md)).
 
-- **Authentication:** Loopback open by default; set `CGS_LIVE_TOKEN=<secret>` to require `Authorization: Bearer <secret>` or `?token=<secret>`.
+- **Authentication:** Loopback open by default when neither `CGS_LIVE_TOKEN` nor `CGS_AUTH_TOKEN` is set. Set `CGS_LIVE_TOKEN=<secret>` for a dedicated `/ws/live` secret; when `CGS_LIVE_TOKEN` is unset, `CGS_AUTH_TOKEN` also gates `/ws/live`. Accepts `Authorization: Bearer <secret>`, `?token=<secret>`, or an `HttpOnly` `cgs_token` cookie (including scoped `/auth/embed` session cookies when `CGS_LIVE_TOKEN` is unset or matches `CGS_AUTH_TOKEN`).
 - **Concurrency:** Up to 16 simultaneous clients with `tokio::sync::broadcast` state fan-out.
 - **Methods:**
   - `get_state` — returns active camera, depth-slab bounds, capabilities, and engine version.

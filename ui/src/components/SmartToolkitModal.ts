@@ -394,7 +394,7 @@ export class SmartToolkitModal {
     closeBtn?.focus();
   }
 
-  public close(): void {
+  public close(opts?: { silent?: boolean }): void {
     if (!this.isOpenState) return;
     this.isOpenState = false;
     this._unbindRovingTablists();
@@ -406,6 +406,7 @@ export class SmartToolkitModal {
     }
     this.focusTrap?.deactivate({ restoreFocus: false });
     if (
+      !opts?.silent &&
       this.previousFocus &&
       this.previousFocus !== document.body &&
       this.previousFocus !== document.documentElement &&
@@ -414,7 +415,7 @@ export class SmartToolkitModal {
       this.previousFocus.focus();
     }
     this.previousFocus = null;
-    uisfx.play('popover-close');
+    if (!opts?.silent) uisfx.play('popover-close');
   }
 
   public destroy(): void {
@@ -752,8 +753,8 @@ export class SmartToolkitModal {
           <div class="sm-tk-panel" data-slot="panel">
             <div data-slot="error-box"></div>
             <div data-slot="upstream-banner"></div>
-            <div id="sm-tk-panel-sed" role="tabpanel" aria-labelledby="sm-tk-tab-sed" tabindex="0" class="sm-tk-canvas-wrap" data-view="sed"><canvas class="sm-tk-canvas" data-canvas="sed"></canvas></div>
-            <div id="sm-tk-panel-corner" role="tabpanel" aria-labelledby="sm-tk-tab-corner" tabindex="0" class="sm-tk-canvas-wrap" data-view="corner" style="display:none"><canvas class="sm-tk-canvas" data-canvas="corner"></canvas></div>
+            <div id="sm-tk-panel-sed" role="tabpanel" aria-labelledby="sm-tk-tab-sed" tabindex="0" class="sm-tk-canvas-wrap" data-view="sed"><canvas role="img" class="sm-tk-canvas" data-canvas="sed" aria-label="Smart SED plot"></canvas></div>
+            <div id="sm-tk-panel-corner" role="tabpanel" aria-labelledby="sm-tk-tab-corner" tabindex="0" class="sm-tk-canvas-wrap" data-view="corner" style="display:none"><canvas role="img" class="sm-tk-canvas" data-canvas="corner" aria-label="Smart corner posterior plot"></canvas></div>
             <div id="sm-tk-panel-tables" role="tabpanel" aria-labelledby="sm-tk-tab-tables" tabindex="0" data-view="tables" style="display:none"></div>
             <div id="sm-tk-panel-export" role="tabpanel" aria-labelledby="sm-tk-tab-export" tabindex="0" data-view="export" style="display:none"></div>
           </div>

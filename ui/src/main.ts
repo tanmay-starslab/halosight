@@ -83,7 +83,6 @@ import {
   createResilientAsyncCache,
   disposeTauriListenerBag,
   findButtonByDataset,
-  hasModalRelevantMutation,
   isCgmShortcutWorkspace,
   isTrustedViewportKeydownMessage,
   shouldAllowKeyInToolkitPopout,
@@ -98,9 +97,11 @@ import {
   hasExplicitWorkspaceInSearch,
   isPopoutSearch,
   isSplitViewActive,
+  parsePopoutWindowFromSearch,
   parseToolkitFromSearch,
   parseWorkspaceFromSearch,
   resolveEffectiveSplitLayout,
+  resolvePopoutWindowRoute,
   type WorkspaceId,
   workspaceRouter,
 } from './state/workspaceRouter';
@@ -125,7 +126,12 @@ import { macroStore, type MacroStep } from './state/macroStore';
 import { ModalManager } from './state/modalManager';
 import { createLazyBgActivityController } from './lib/bgActivityLazy';
 import { createToastController } from './lib/toastController';
-import { consumeEscapeEvent, isInteractiveSpaceTarget } from './lib/modalOverlayGuard';
+import {
+  consumeEscapeEvent,
+  hasOpenMenuOverlay,
+  hasOpenModalOverlay,
+  isInteractiveSpaceTarget,
+} from './lib/modalOverlayGuard';
 import { settingsStore } from './state/settings';
 import { parseWorkspaceHash, store } from './state/store';
 import {
@@ -139,7 +145,6 @@ import type {
   WorkflowContextSnapshot,
 } from './state/workflowEngine';
 import {
-  getActiveWorkspacePresetId,
   getWorkspacePresetById,
   saveCustomWorkspacePreset,
   setActiveWorkspacePresetId,
@@ -154,6 +159,7 @@ import type {
   UiMode,
 } from './types';
 import { installDelegatedRovingTablist } from './lib/rovingTablist';
+import { installDocumentModalFocusTrap } from './lib/modalFocusTrap';
 import { uisfx } from './utils/uisfx';
 import {
   isMacPlatform,
@@ -168,18 +174,11 @@ const OPEN_MODAL_DIALOG_SELECTOR = '[role="dialog"][aria-modal="true"]';
 const MODAL_WATCH_SELECTOR =
   '.modal-backdrop, .vo-backdrop, .ion-zoom-backdrop, .palette-backdrop, .obs2d-ds9-overlay, [role="dialog"]';
 
-const FOCUSABLE_SELECTOR = [
-  'a[href]',
-  'button:not([disabled])',
-  'input:not([disabled]):not([type="hidden"])',
-  'select:not([disabled])',
-  'textarea:not([disabled])',
-  '[tabindex]:not([tabindex="-1"])',
-].join(', ');
-
 function isElementVisible(el: HTMLElement): boolean {
   if (!el.isConnected || el.hidden) return false;
-  if (el.closest('[hidden]')) return false;
+  if ('inert' in el && Boolean((el as HTMLElement & { inert?: boolean }).inert)) return false;
+  if (el.hasAttribute('inert')) return false;
+  if (el.closest('[hidden], [inert]')) return false;
   if (el.getAttribute('aria-hidden') === 'true' || el.closest('[aria-hidden="true"]')) {
     return false;
   }
@@ -210,33 +209,6 @@ export function getOpenModalBackdrops(): HTMLElement[] {
   return open;
 }
 
-function getModalDialogContainer(backdrop: HTMLElement): HTMLElement {
-  return backdrop.querySelector<HTMLElement>('[role="dialog"]') ?? backdrop;
-}
-
-function getFocusableElements(container: HTMLElement): HTMLElement[] {
-  return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
-    (el) => isElementVisible(el) && el.tabIndex >= 0,
-  );
-}
-
-function resolveReturnFocusTarget(el: HTMLElement | null): HTMLElement | null {
-  if (!el || !el.isConnected || el === document.body || el === document.documentElement) {
-    return null;
-  }
-  const menuWrap = el.closest<HTMLElement>('.menu-item-wrap');
-  if (menuWrap && el.closest('.menu-dropdown')) {
-    const trigger = menuWrap.querySelector<HTMLElement>('.menu-trigger');
-    if (trigger && trigger.isConnected) return trigger;
-  }
-  return el;
-}
-
-interface ActiveModalEntry {
-  backdrop: HTMLElement;
-  returnFocusTo: HTMLElement | null;
-}
-
 /**
  * Reusable keyboard focus-trap & ARIA focus-restoration manager for all open dialogs
  * (`.modal-backdrop.open`, `.ion-zoom-backdrop.open`, `.palette-backdrop.open`).
@@ -244,205 +216,14 @@ interface ActiveModalEntry {
  * the triggering control when the modal closes via `Esc`, backdrop click, or close button.
  */
 export function installModalFocusTrap(): () => void {
-  const stack: ActiveModalEntry[] = [];
-  let lastOutsideTrigger: HTMLElement | null = null;
-
-  const isInsideAnyOpenModal = (el: HTMLElement | null): boolean => {
-    if (!el) return false;
-    return stack.some((entry) => entry.backdrop.contains(el));
-  };
-
-  const trackTrigger = (candidate: EventTarget | null) => {
-    if (!(candidate instanceof HTMLElement)) return;
-    const interactive = candidate.closest<HTMLElement>(
-      'button, a[href], [role="button"], [role="menuitem"], [tabindex]:not([tabindex="-1"]), input, select, textarea',
-    );
-    const target = resolveReturnFocusTarget(interactive ?? candidate);
-    if (
-      target &&
-      !isInsideAnyOpenModal(target) &&
-      !target.closest(OPEN_MODAL_SELECTOR) &&
-      !target.closest(OPEN_MODAL_DIALOG_SELECTOR)
-    ) {
-      lastOutsideTrigger = target;
-    }
-  };
-
-  const syncOpenModals = () => {
-    const openNow = getOpenModalBackdrops();
-    const openSet = new Set(openNow);
-
-    // Pop any modals that closed and restore focus if none remain above them
-    let restoreTarget: HTMLElement | null = null;
-    for (let i = stack.length - 1; i >= 0; i--) {
-      if (!openSet.has(stack[i].backdrop)) {
-        const [removed] = stack.splice(i, 1);
-        if (!restoreTarget && removed.returnFocusTo) {
-          restoreTarget = removed.returnFocusTo;
-        }
-      }
-    }
-
-    // Push newly opened modals
-    for (const backdrop of openNow) {
-      if (stack.some((entry) => entry.backdrop === backdrop)) continue;
-      const dialog = getModalDialogContainer(backdrop);
-      if (!dialog.hasAttribute('role')) dialog.setAttribute('role', 'dialog');
-      if (!dialog.hasAttribute('aria-modal')) dialog.setAttribute('aria-modal', 'true');
-      if (!dialog.hasAttribute('tabindex')) dialog.setAttribute('tabindex', '-1');
-
-      const activeEl =
-        document.activeElement instanceof HTMLElement ? document.activeElement : null;
-      const captured =
-        activeEl && !backdrop.contains(activeEl)
-          ? resolveReturnFocusTarget(activeEl) ?? lastOutsideTrigger
-          : lastOutsideTrigger;
-
-      stack.push({ backdrop, returnFocusTo: captured });
-
-      requestAnimationFrame(() => {
-        if (!isElementVisible(backdrop)) return;
-        const cur = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-        if (cur && backdrop.contains(cur)) return;
-        const focusables = getFocusableElements(dialog);
-        (focusables[0] ?? dialog).focus({ preventScroll: true });
-      });
-    }
-
-    if (restoreTarget && stack.length === 0) {
-      const target = restoreTarget;
-      requestAnimationFrame(() => {
-        if (getOpenModalBackdrops().length > 0) return;
-        if (target.isConnected && isElementVisible(target)) {
-          target.focus({ preventScroll: true });
-        }
-      });
-    } else if (restoreTarget && stack.length > 0) {
-      const top = stack[stack.length - 1];
-      requestAnimationFrame(() => {
-        if (!isElementVisible(top.backdrop)) return;
-        const cur = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-        if (cur && top.backdrop.contains(cur)) return;
-        const dialog = getModalDialogContainer(top.backdrop);
-        const focusables = getFocusableElements(dialog);
-        (focusables[0] ?? dialog).focus({ preventScroll: true });
-      });
-    }
-  };
-
-  const hasAnyPotentialOpenModal = (): boolean =>
-    document.querySelector(OPEN_MODAL_SELECTOR) !== null ||
-    document.querySelector(OPEN_MODAL_DIALOG_SELECTOR) !== null;
-
-  let syncRafId: number | null = null;
-  const scheduleSyncOpenModals = () => {
-    if (syncRafId !== null) return;
-    syncRafId = requestAnimationFrame(() => {
-      syncRafId = null;
-      syncOpenModals();
-    });
-  };
-
-  const onPointerDown = (e: PointerEvent) => {
-    trackTrigger(e.target);
-  };
-
-  const onFocusIn = (e: FocusEvent) => {
-    const target = e.target instanceof HTMLElement ? e.target : null;
-    if (stack.length === 0 && !hasAnyPotentialOpenModal()) {
-      trackTrigger(target);
-      return;
-    }
-    syncOpenModals();
-    if (stack.length === 0) {
-      trackTrigger(target);
-      return;
-    }
-    const top = stack[stack.length - 1];
-    if (target && !top.backdrop.contains(target) && !target.closest('[data-workflow-stepper]')) {
-      const dialog = getModalDialogContainer(top.backdrop);
-      const focusables = getFocusableElements(dialog);
-      (focusables[0] ?? dialog).focus({ preventScroll: true });
-    }
-  };
-
-  const onKeyDown = (e: KeyboardEvent) => {
-    if (e.key !== 'Tab' && e.key !== 'Escape') return;
-    if (stack.length === 0 && !hasAnyPotentialOpenModal()) return;
-    syncOpenModals();
-    if (stack.length === 0) return;
-
-    const top = stack[stack.length - 1];
-    if (e.key === 'Tab') {
-      const dialog = getModalDialogContainer(top.backdrop);
-      const focusables = getFocusableElements(dialog);
-      if (focusables.length === 0) {
-        e.preventDefault();
-        dialog.focus({ preventScroll: true });
-        return;
-      }
-
-      const first = focusables[0];
-      const last = focusables[focusables.length - 1];
-      const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-
-      if (!active || !dialog.contains(active)) {
-        e.preventDefault();
-        (e.shiftKey ? last : first).focus();
-        return;
-      }
-
-      if (focusables.length === 1) {
-        e.preventDefault();
-        first.focus();
-        return;
-      }
-
-      if (e.shiftKey && active === first) {
-        e.preventDefault();
-        last.focus();
-      } else if (!e.shiftKey && active === last) {
-        e.preventDefault();
-        first.focus();
-      }
-    } else if (e.key === 'Escape') {
-      // Ensure return-focus runs even if a modal closes asynchronously on Escape
-      scheduleSyncOpenModals();
-    }
-  };
-
-  const mo = new MutationObserver((records) => {
-    if (
-      hasModalRelevantMutation(
-        records,
-        MODAL_WATCH_SELECTOR,
-        stack.map((entry) => entry.backdrop),
-      )
-    ) {
-      scheduleSyncOpenModals();
-    }
-  });
-  mo.observe(document.body, {
-    subtree: true,
-    childList: true,
-    attributes: true,
+  return installDocumentModalFocusTrap({
+    getOpenModalBackdrops,
+    isElementVisible,
+    openModalSelector: OPEN_MODAL_SELECTOR,
+    openModalDialogSelector: OPEN_MODAL_DIALOG_SELECTOR,
+    modalWatchSelector: MODAL_WATCH_SELECTOR,
     attributeFilter: ['class', 'hidden', 'style', 'aria-hidden'],
   });
-
-  document.addEventListener('pointerdown', onPointerDown, true);
-  document.addEventListener('focusin', onFocusIn, true);
-  document.addEventListener('keydown', onKeyDown, true);
-
-  return () => {
-    mo.disconnect();
-    if (syncRafId !== null) {
-      cancelAnimationFrame(syncRafId);
-      syncRafId = null;
-    }
-    document.removeEventListener('pointerdown', onPointerDown, true);
-    document.removeEventListener('focusin', onFocusIn, true);
-    document.removeEventListener('keydown', onKeyDown, true);
-  };
 }
 
 async function copyTextReliable(text: string): Promise<boolean> {
@@ -1028,72 +809,14 @@ function bootstrap(): () => void {
     onOpenSettings: () => openSettingsModal(),
     onOpenDocs: () => openDocsPortal(),
     onOpenExplainer: () => openSpectrumExplainer(),
-    onOpenScalingExplorer: () => openScalingExplorer(),
-    onOpenDiskIsm: () => openDiskIsmLab(),
-    onOpenMergerHistory: () => openMergerHistory(),
     onOpenFigureComposer: () => openFigureComposer(),
-    onApplyWorkspacePreset: (presetId) => applyWorkspacePreset(presetId),
-    onSaveWorkspacePreset: () => saveCurrentWorkspaceLayout(),
-    onUndo: () => performUndo(),
-    onRedo: () => performRedo(),
-    onOpenIfuViewer: () => openIfuViewer(),
-    onOpenMorphEnv: () => openMorphEnv(),
-    onOpenMultiMessenger: () => openMultiMessenger(),
-    onOpenXrismSz: () => openXrismSz(),
-    onOpenGwSmbh: () => openGwSmbh(),
-    onOpenTransients: () => openTransients(),
-    onOpenShocksCavities: () => openShocksCavities(),
-    onOpenTimeSeries: () => openTimeSeries(),
-    onOpenRadioObservatory: () => openRadioObservatory(),
-    onOpenMhdTopology: () => openMhdTopology(),
-    onOpenDustPolarization: () => openDustPolarization(),
-    onOpenFrbTomography: () => openFrbTomography(),
-    onOpenMultiSimCompare: () => openMultiSimCompare(),
-    onOpenVoigtLab: () => openVoigtLab(),
-    onOpenUpstreamSpecPipeline: () => openUpstreamSpecPipeline(),
-    onOpenBlindFinder: () => openBlindFinder(),
-    onOpenBayesianLab: () => openBayesianLab(),
     onOpenVoInterop: (tab) => openVoInterop(tab),
-    onOpenLensingPhaseSpace: () => openLensingPhaseSpace(),
-    onOpenJwstAlma: () => openJwstAlma(),
-    onOpenMockSps: () => openMockSps(),
-    onOpenSubstructureLab: () => openSubstructureLab(),
-    onOpenDmHaloLab: () => openDmHaloLab(),
-    onOpenIgmEor: () => openIgmEor(),
-    onOpenReionization: () => openReionization(),
-    onOpenNeutronStar: () => openNeutronStar(),
-    onOpenXrayBinary: () => openXrayBinary(),
-    onOpenGrbAfterglow: () => openGrbAfterglow(),
-    onOpenBlazarNeutrino: () => openBlazarNeutrino(),
-    onOpenPdrAstrochem: () => openPdrAstrochem(),
-    onOpenHabitabilityEbm: () => openHabitabilityEbm(),
-    onOpenStellarEvo: () => openStellarEvo(),
-    onOpenStellarWind: () => openStellarWind(),
-    onOpenCosmoEvolution: () => openCosmoEvolution(),
-    onOpenGalacticDynamics: () => openGalacticDynamics(),
-    onOpenOutflowsLab: () => openOutflowsLab(),
-    onOpenMlPhaseSpace: () => openMlPhaseSpace(),
-    onOpenAgnSmbh: () => openAgnSmbh(),
-    onOpenStarforgeGmc: () => openStarforgeGmc(),
-    onOpenProtoDisk: () => openProtoDisk(),
-    onOpenExoplanetSpec: () => openExoplanetSpec(),
-    onOpenLssBao: () => openLssBao(),
-    onOpenCmbSpectra: () => openCmbSpectra(),
-    onOpenCosmicRays: () => openCosmicRays(),
-    onOpenChemEvo: () => openChemEvo(),
     onOpenRemoteCompute: () => openRemoteCompute(),
     onOpenUniversalImporter: () => openUniversalImporter(),
-    onOpenAdaptiveLod: () => openAdaptiveLod(),
     onToggleNotebookConsole: () => toggleNotebookConsole(),
-    onOpenLyaMcrt: () => openLyaMcrt(),
-    onOpenPerfProfiler: () => openPerfProfiler(),
-    onOpenArchiveCollector: () => openArchiveCollector(),
     onOpenMacroRecorder: (tab) => openMacroRecorder(tab),
-    onOpenWorkflowWorkbench: () => openWorkflowWorkbench(),
-    onOpenScaleLadder: () => openScaleLadder(),
     onOpenProjectBundler: () => openProjectBundler(),
     onOpenLabsHub: () => openLabsHub(),
-    onOpenIonZoom: () => openIonZoomFromHub(),
     onSetUiMode: (mode) => setUiMode(mode),
     onResetSplitRatio: () => split.resetRatio(),
     onToggleSplitView: () => {
@@ -1493,7 +1216,7 @@ function bootstrap(): () => void {
     (m) =>
       new m.TridentYtToolkitModal({
         onNotify: (msg, sub) => showToast(msg, sub),
-        onPopOut: () => popOutToolkit('trident'),
+        onPopOut: () => popOutToolkit('trident-yt'),
       }),
     lazyModalBase,
   );
@@ -2301,7 +2024,6 @@ function bootstrap(): () => void {
       splitMode: initialSt.layoutMode,
     });
   }
-  header.syncActivePreset(getActiveWorkspacePresetId());
 
   const handleImportSession = async (session: Record<string, unknown>): Promise<void> => {
     const { handleImportSessionAction } = await import('./lib/sessionBundleDispatcher');
@@ -3112,9 +2834,14 @@ function bootstrap(): () => void {
       case 'athena':
       case 'athena-toolkit':
       case 'athena-pluto':
-      case 'pluto':
-        openAthenaToolkit({ presetId: presetId ?? null });
+      case 'pluto': {
+        const params = new URLSearchParams(window.location.search);
+        openAthenaToolkit({
+          presetId: presetId ?? null,
+          popout: params.get('popout') === '1',
+        });
         return true;
+      }
       case 'phoebe':
       case 'phoebe-toolkit':
         openPhoebeToolkit({ presetId: presetId ?? null });
@@ -4487,7 +4214,6 @@ function bootstrap(): () => void {
         lastCameraPreset = preset.cameraPreset;
         viewport.setCameraPreset(preset.cameraPreset);
         setActiveWorkspacePresetId(preset.id);
-        header.syncActivePreset(preset.id);
       })
       .then(() => {
         pushCurrentUndoSnapshot({
@@ -4518,7 +4244,6 @@ function bootstrap(): () => void {
       railCollapsed: st.railCollapsed,
       autoOrbit: st.autoOrbit,
     });
-    header.syncActivePreset(saved.id);
     paletteInstance?.refreshPresets();
     uisfx.play('select');
     showToast('Saved workspace preset', saved.name);
@@ -5688,6 +5413,9 @@ function bootstrap(): () => void {
               void copyTextReliable(text);
               showToast(`Copied ${label}`, 'Ready to paste');
             },
+            onOpenBackendSettings: () => {
+              openSettingsModal('scientific_backends');
+            },
           });
           toolkitPopoutInstance = view;
           root.appendChild(view.el);
@@ -5963,7 +5691,9 @@ function bootstrap(): () => void {
   disposers.push(() => unifiedTooltip.dispose());
   disposers.push(installModalFocusTrap());
   disposers.push(installDelegatedRovingTablist());
-  disposers.push(initLiveRpcSync());
+  if (!isTauriRuntime() || (!getDesktopBackendError() && Boolean(API_BASE))) {
+    disposers.push(initLiveRpcSync());
+  }
   if (
     initialPopoutMode ||
     Boolean(window.opener) ||
@@ -6269,6 +5999,7 @@ function bootstrap(): () => void {
   const tauriListen = (window as unknown as { __TAURI__?: TauriGlobalLike }).__TAURI__?.event?.listen;
   if (typeof tauriListen === 'function') {
     const handleNativeMenuAction = (actionId: string) => {
+      header.closeMenu(false);
       const cur = store.get();
       switch (actionId) {
         case 'menu:open-hdf5':
@@ -6487,6 +6218,11 @@ function bootstrap(): () => void {
         consumeEscapeEvent(e);
         return;
       }
+      if (header.hasOpenMenu() && !hasOpenModalOverlay()) {
+        consumeEscapeEvent(e);
+        header.closeMenuAndRestoreFocus();
+        return;
+      }
       if (e.fromIframe) {
         const zoomClose = document.querySelector<HTMLButtonElement>(
           '.ion-zoom-backdrop.open [data-action="close"]',
@@ -6506,10 +6242,14 @@ function bootstrap(): () => void {
     }
 
     const st = store.get();
+    const menuOpen =
+      header.hasOpenMenu() ||
+      hasOpenMenuOverlay() ||
+      Boolean(!e.fromIframe && target?.closest('[role="menu"]'));
     const noCommandMods = !e.metaKey && !e.ctrlKey && !e.altKey;
     // Typed key only: on QWERTZ Shift+Slash types '_'.
     const isQuestionKey = noCommandMods && e.key === '?';
-    if (isQuestionKey && !isInput) {
+    if (isQuestionKey && !isInput && !menuOpen) {
       const otherModalOpen =
         modalManager.shouldSuppressGlobalShortcuts({ except: 'shortcuts' }) ||
         getOpenModalBackdrops().some((el) => el !== shortcutsModal.getInstance()?.el);
@@ -6526,6 +6266,7 @@ function bootstrap(): () => void {
       isEditableShortcutTarget(e.target) ||
       modalManager.shouldSuppressGlobalShortcuts() ||
       hasOpenOverlay ||
+      menuOpen ||
       Boolean(!e.fromIframe && target?.closest('[role="dialog"]'))
     ) {
       return;
@@ -6936,10 +6677,37 @@ function bootstrap(): () => void {
     syncViewportActiveState('cgm');
   }
 
-  // Activate URL-selected Dual-Engine Toolkit pop-out (?toolkit=<id>) on boot
+  // Activate URL-selected Dual-Engine Toolkit pop-out (?toolkit=<id>) or ?popout=1&window=<id> on boot
   const initialToolkit = workspaceRouter.getActiveToolkit();
+  let routedPopoutToolkit = false;
   if (initialToolkit) {
     activateToolkitPopout(initialToolkit, { updateUrl: false });
+  } else if (initialPopoutMode) {
+    const initialPopoutWindow = parsePopoutWindowFromSearch(window.location.search);
+    if (initialPopoutWindow) {
+      const route = resolvePopoutWindowRoute(initialPopoutWindow);
+      if (route.kind === 'toolkit') {
+        routedPopoutToolkit = true;
+        activateToolkitPopout(route.toolkitId, { updateUrl: false });
+      } else if (route.kind === 'docs') {
+        requestAnimationFrame(() => openDocsPortal());
+      } else if (route.kind === 'terminal') {
+        requestAnimationFrame(() => toggleTerminalDrawer());
+      } else if (route.kind === 'agent-dashboard') {
+        requestAnimationFrame(() => {
+          void agentDashboardModal.open();
+        });
+      } else if (route.kind === 'labs-hub') {
+        requestAnimationFrame(() => openLabsHub());
+      } else if (route.kind === 'settings') {
+        requestAnimationFrame(() => openSettingsModal());
+      } else if (route.kind === 'lab') {
+        const dlPreset = new URLSearchParams(window.location.search).get('preset')?.trim() || null;
+        requestAnimationFrame(() => {
+          openLabByDeepLinkId(route.labId, dlPreset);
+        });
+      }
+    }
   }
 
   // Auto-activate URL deep-linked Guided Science Workflow (?workflow=<id>&step=<n> or #workflow=...)
@@ -6953,8 +6721,9 @@ function bootstrap(): () => void {
     };
     hasDeepLinkedWorkflow =
       !initialToolkit &&
+      !routedPopoutToolkit &&
       (hasWfParam(window.location.search) || hasWfParam(window.location.hash));
-    if (!initialToolkit && !hasDeepLinkedWorkflow && typeof localStorage !== 'undefined') {
+    if (!initialToolkit && !routedPopoutToolkit && !hasDeepLinkedWorkflow && typeof localStorage !== 'undefined') {
       const raw = localStorage.getItem('cgs.activeWorkflow');
       if (raw) {
         const parsed = JSON.parse(raw) as { activeWorkflowId?: unknown } | null;
@@ -7055,7 +6824,7 @@ function bootstrap(): () => void {
         ...(deep.ot !== undefined ? { orthoTop: deep.ot } : {}),
       });
     }
-    if (deep.lab && !hasDeepLinkedWorkflow && !initialToolkit) {
+    if (deep.lab && !hasDeepLinkedWorkflow && !initialToolkit && !routedPopoutToolkit) {
       const dlLab = deep.lab;
       const dlPreset = deep.preset ?? null;
       requestAnimationFrame(() => {
@@ -7151,32 +6920,34 @@ function showDesktopStatusBanner(level: 'error' | 'warning', message: string): v
   document.body.appendChild(banner);
 }
 
-if (isTauriRuntime()) {
-  installDesktopLinkRouting();
-  void initDesktopBackend().then((cfg) => {
-    bootstrap();
-    const startupError = getDesktopBackendError();
-    if (startupError) {
-      showDesktopStatusBanner(
-        'error',
-        `HaloSight embedded server failed to start: ${startupError}`,
-      );
-      return;
-    }
-    if (cfg) {
-      const missing: string[] = [];
-      if (cfg.portals_ready === false) missing.push('portals');
-      if (cfg.docs_ready === false) missing.push('docs-site');
-      if (cfg.toolkits_ready === false) missing.push('toolkits');
-      if (cfg.scripts_ready === false) missing.push('scripts');
-      if (missing.length > 0) {
+if (typeof document !== 'undefined') {
+  if (isTauriRuntime()) {
+    installDesktopLinkRouting();
+    void initDesktopBackend().then((cfg) => {
+      bootstrap();
+      const startupError = getDesktopBackendError();
+      if (startupError) {
         showDesktopStatusBanner(
-          'warning',
-          `HaloSight desktop bundle is incomplete (missing: ${missing.join(', ')}). Offline portals, docs, or upstream labs may be unavailable.`,
+          'error',
+          `HaloSight embedded server failed to start: ${startupError}`,
         );
+        return;
       }
-    }
-  });
-} else {
-  bootstrap();
+      if (cfg) {
+        const missing: string[] = [];
+        if (cfg.portals_ready === false) missing.push('portals');
+        if (cfg.docs_ready === false) missing.push('docs-site');
+        if (cfg.toolkits_ready === false) missing.push('toolkits');
+        if (cfg.scripts_ready === false) missing.push('scripts');
+        if (missing.length > 0) {
+          showDesktopStatusBanner(
+            'warning',
+            `HaloSight desktop bundle is incomplete (missing: ${missing.join(', ')}). Offline portals, docs, or upstream labs may be unavailable.`,
+          );
+        }
+      }
+    });
+  } else {
+    bootstrap();
+  }
 }

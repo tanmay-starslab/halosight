@@ -8,18 +8,28 @@
 //!   local upstream Python `VoigtFit` on the exact same data, LSF kernels, and atomic data.
 
 use axum::{
+    extract::State,
     http::StatusCode,
     response::{IntoResponse, Response},
     Json,
 };
 use cgs_core::voigtfit_toolkit::{
-    detect_local_voigtfit_bridge, run_upstream_voigtfit_comparison, run_voigtfit_toolkit,
-    VoigtfitToolkitRequest, VoigtfitToolkitResult,
+    detect_local_voigtfit_bridge_with_python, run_upstream_voigtfit_comparison,
+    run_voigtfit_toolkit, VoigtfitToolkitRequest, VoigtfitToolkitResult,
 };
 
+use crate::AppState;
+
 /// `GET /api/toolkits/voigtfit/status`
-pub async fn voigtfit_status_handler() -> Response {
-    let res = tokio::task::spawn_blocking(detect_local_voigtfit_bridge).await;
+pub async fn voigtfit_status_handler(State(state): State<AppState>) -> Response {
+    let managed_py = state
+        .envs
+        .managed_python_for_toolkit("voigtfit")
+        .map(|(_, p)| p.to_string_lossy().into_owned());
+    let res = tokio::task::spawn_blocking(move || {
+        detect_local_voigtfit_bridge_with_python(managed_py.as_deref())
+    })
+    .await;
     match res {
         Ok(status) => (StatusCode::OK, Json(status)).into_response(),
         Err(e) => (

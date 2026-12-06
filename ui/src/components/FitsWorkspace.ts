@@ -57,7 +57,7 @@ import {
   disposeVolume2DProjection,
   projectVolume2DOffThread,
 } from '../workers/volume2dProjectionClient';
-import { syncSwipePillIndicator } from '../lib/swipePill';
+import { disconnectSwipePillIndicator, syncSwipePillIndicator } from '../lib/swipePill';
 import { gateControl } from '../lib/controlGate';
 import { FIELDS } from '../data/catalog';
 import {
@@ -537,7 +537,7 @@ function ensureFitsWorkspaceStyles(): void {
     }
     .cgs-fits-slice-slider {
       width: 78px;
-      height: 4px;
+      height: 24px;
       accent-color: var(--accent, #38bdf8);
       cursor: pointer;
     }
@@ -1274,6 +1274,7 @@ export class FitsWorkspace {
   }
 
   private syncToolbarUi(): void {
+    if (this.destroyed) return;
     const snap = this.syncCtrl.getSnapshot();
     const obj = store.get().activeObject;
     const isSynced = this.syncCtrl.isLiveSynced();
@@ -2848,6 +2849,7 @@ export class FitsWorkspace {
     this.fetchAbort = null;
     this.detachCanvas?.();
     this.ro?.disconnect();
+    disconnectSwipePillIndicator(this.axisGroupEl);
     this.unsubStore?.();
     this.inspector.destroy();
   }

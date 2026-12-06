@@ -30,8 +30,8 @@ import {
 import { generateCanonicalDeckPreview, getToolkitById } from '../lib/toolkitRegistry';
 import { settingsStore } from '../state/settings';
 import { isValidScale, store } from '../state/store';
-import { workspaceRouter } from '../state/workspaceRouter';
-import type { ColormapId, RayGeometry, ScaleId, ThemeMode } from '../types';
+import { sanitizeNativeSnapshot, workspaceRouter } from '../state/workspaceRouter';
+import type { ColormapId, CosmicObject, RayGeometry, ScaleId, ThemeMode } from '../types';
 import { safeFixed } from '../utils/safeFormat';
 
 export const WINDOW_SYNC_CHANNEL = 'halosight-window-sync' as const;
@@ -86,6 +86,7 @@ export interface ViewportBounds {
 
 export interface WindowSyncState {
   objectId: string;
+  nativeSnapshot?: CosmicObject;
   objectName?: string;
   scale?: ScaleId;
   redshift?: number;
@@ -518,6 +519,23 @@ export function computeCascadeRect(
   return clampWindowRect({ x, y, width, height }, vp);
 }
 
+const STRIPPED_POPOUT_QUERY_PARAMS = [
+  'live_token',
+  'code',
+  'token',
+  'lab',
+  'preset',
+  'workflow',
+  'step',
+  'workspace',
+  'ws',
+  'tab',
+  'popout',
+  'window',
+  'toolkit',
+  'tk',
+] as const;
+
 /**
  * Build a synchronized companion window URL for `window.open`.
  */
@@ -547,9 +565,10 @@ export function buildPopOutUrl(
   }
   try {
     const url = new URL(baseHref);
+    for (const key of STRIPPED_POPOUT_QUERY_PARAMS) {
+      url.searchParams.delete(key);
+    }
     if (opts.toolkitId) {
-      url.searchParams.delete('workspace');
-      url.searchParams.delete('ws');
       url.searchParams.set('toolkit', opts.toolkitId.trim().toLowerCase());
     } else {
       url.searchParams.set('popout', '1');
@@ -564,7 +583,7 @@ export function buildPopOutUrl(
     return url.toString();
   } catch {
     const query = opts.toolkitId
-      ? `toolkit=${encodeURIComponent(opts.toolkitId)}`
+      ? `toolkit=${encodeURIComponent(opts.toolkitId.trim().toLowerCase())}`
       : `popout=1&window=${encodeURIComponent(opts.windowId)}`;
     return `?${query}`;
   }
@@ -572,8 +591,10 @@ export function buildPopOutUrl(
 
 function captureStoreSyncState(): WindowSyncState {
   const st = store.get();
+  const activeIsNative = st.nativeSnapshots.some((o) => o.id === st.activeObject.id);
   return {
     objectId: st.activeObject.id,
+    ...(activeIsNative ? { nativeSnapshot: { ...st.activeObject } } : {}),
     objectName: st.activeObject.name,
     scale: st.activeScale,
     redshift: st.activeObject.redshift,
@@ -613,9 +634,17 @@ function applyIncomingSyncStateToStore(
     }
   };
 
+  const cleanSnapshot = state.nativeSnapshot ? sanitizeNativeSnapshot(state.nativeSnapshot) : undefined;
+  if (cleanSnapshot) {
+    const existing = store
+      .get()
+      .nativeSnapshots.filter((o) => o.id !== cleanSnapshot.id);
+    store.patch({ nativeSnapshots: [{ ...cleanSnapshot }, ...existing] });
+  }
+
   const current = store.get();
-  if (state.objectId && state.objectId !== current.activeObject.id) {
-    const targetId = state.objectId;
+  const targetId = state.objectId || cleanSnapshot?.id;
+  if (targetId && targetId !== current.activeObject.id) {
     const allObjs = [...current.nativeSnapshots, ...CATALOG_OBJECTS];
     const match = allObjs.find((o) => o.id === targetId);
     if (match) {
@@ -842,6 +871,7 @@ export class FloatingWindowManager {
         if (
           changed.has('activeObject') ||
           changed.has('activeScale') ||
+          changed.has('nativeSnapshots') ||
           changed.has('ray') ||
           changed.has('transfer') ||
           changed.has('theme') ||
@@ -925,10 +955,25 @@ export class FloatingWindowManager {
       this.startSync();
     }
     if (!this.channel) return false;
+    const captured = captureStoreSyncState();
     const state: WindowSyncState = {
-      ...captureStoreSyncState(),
+      ...captured,
       ...(partial ?? {}),
     };
+    if (partial?.nativeSnapshot && !partial.objectId) {
+      state.objectId = partial.nativeSnapshot.id;
+    }
+    if (partial?.objectId && partial.objectId !== captured.objectId && !partial.nativeSnapshot) {
+      delete state.nativeSnapshot;
+    }
+    if (state.nativeSnapshot !== undefined) {
+      const cleanSnapshot = sanitizeNativeSnapshot(state.nativeSnapshot);
+      if (cleanSnapshot) {
+        state.nativeSnapshot = cleanSnapshot;
+      } else {
+        delete state.nativeSnapshot;
+      }
+    }
     const msg: WindowSyncMessage = {
       channel: WINDOW_SYNC_CHANNEL,
       senderId: this.senderId,
@@ -1696,6 +1741,10 @@ export class FloatingWindowManager {
       this.transferDomFocusToWindow(win);
     }
 
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+      window.dispatchEvent(new CustomEvent('cgs:floating-window-activated', { detail: { id } }));
+    }
+
     win.onFocus?.(id);
     return true;
   }
@@ -1739,7 +1788,10 @@ export class FloatingWindowManager {
     const width = Math.max(640, Math.round(opts.width ?? Math.max(win.rect.width, 960)));
     const height = Math.max(480, Math.round(opts.height ?? Math.max(win.rect.height, 720)));
     const target = `halosight-popout-${win.toolkitId ?? win.id}`;
-    const features = `popup=yes,noopener,width=${width},height=${height},resizable=yes,scrollbars=yes`;
+    // Omit `noopener` from features so popup blockers returning `null` are
+    // distinguishable from opened windows and `popupRef.closed` works; sever
+    // `popup.opener = null` immediately after opening (matching WorkspaceRouter).
+    const features = `popup=yes,width=${width},height=${height},resizable=yes,scrollbars=yes`;
 
     let opened = false;
     let popup: Window | null = null;
@@ -1749,11 +1801,18 @@ export class FloatingWindowManager {
     ) {
       try {
         popup = this.windowOpener(url, target, features);
-        // Per the HTML spec, `window.open(..., '...,noopener,...')` always returns
-        // `null` even when the popup opens successfully, so a non-throwing call
-        // must be treated as opened rather than gating on a non-null Window handle.
-        opened = true;
+        if (popup) {
+          try {
+            popup.opener = null;
+          } catch {
+            // Ignore restricted opener setter errors
+          }
+          opened = true;
+        } else {
+          opened = false;
+        }
       } catch {
+        popup = null;
         opened = false;
       }
     }

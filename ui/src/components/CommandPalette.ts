@@ -1569,9 +1569,9 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
-      'RAMSES AMR + RASCAS Radiative Transfer Toolkit',
-      'Dual-Engine Toolkit — Octree AMR refinement, MHD/RT namelists & Lyman-alpha RASCAS diagnostics',
-      'ramses rascas toolkit dual engine amr octree radiative transfer namelist lya',
+      'RAMSES / Pymses AMR Octree Hydrodynamics Toolkit',
+      'Dual-Engine Toolkit — Octree AMR refinement, Truelove Jeans floor, RT/MHD star formation & ramses.nml export',
+      'ramses pymses osyris yt toolkit dual engine amr octree truelove jeans mhd rt namelist',
       31,
       () => this.extraActions.onOpenRamsesToolkit?.(),
     );
@@ -2449,7 +2449,7 @@ export class CommandPalette {
     this.resultsEl.innerHTML = '';
     if (this.filtered.length === 0) {
       this.input.removeAttribute('aria-activedescendant');
-      this.resultsEl.innerHTML = `<div class="palette-empty">No results</div>`;
+      this.resultsEl.innerHTML = `<div role="presentation" class="palette-empty">No results</div>`;
       return;
     }
 
@@ -2460,6 +2460,7 @@ export class CommandPalette {
         lastGroup = item.group;
         const header = document.createElement('div');
         header.className = 'palette-group-title';
+        header.setAttribute('role', 'presentation');
         header.textContent = item.group;
         frag.appendChild(header);
       }

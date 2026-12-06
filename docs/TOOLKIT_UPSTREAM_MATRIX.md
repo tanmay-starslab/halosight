@@ -8,7 +8,7 @@ error on this host), pyigm, pyxspec and sherpa (no distribution); rbcodes came f
 Two surfaces run a toolkit:
 
 - **Toolkit endpoint** (`/api/toolkits/<id>/run` and siblings, the toolkit window): native Rust in `crates/cgs-core`.
-  Only `camb-class`, `pyneb`, `rbcodes`, `lenstronomy`, `ppxf`, `radex`, `pyigm`, and `phoebe` can hand the computation to the upstream package directly.
+  Only `camb-class`, `pyneb`, `rbcodes`, `lenstronomy`, `ppxf`, `radex`, `phoebe`, `pyigm`, `colossus`, `grizli`, `halotools`, `rebound`, and `rockstar` can hand the computation to the upstream package directly.
 - **Workbench route** (`scripts/upstream_*_worker.py`, the Upstream workbenches): calls the upstream
   package when it is importable and reports `engine_mode` (`upstream` or `builtin_preview`).
 
@@ -27,21 +27,21 @@ installed and are not verified.
 | arepo-sublink | not installed | native Rust | none | - |
 | athena | not installed | native Rust | none | - |
 | bagpipes | bagpipes 1.4.1 | native Rust | sed bagpipes | builtin_preview |
-| camb-class | camb 2.0.5 | native Rust / upstream via POST /api/toolkits/camb-class/upstream | cosmo_igm camb-class | upstream (2.0.5) |
+| camb-class | camb 2.0.5 | native Rust or upstream (when backend mode is `Upstream`, JSON `prefer_upstream=true` / `engine_mode="upstream"`, or `/upstream`) | cosmo_igm camb-class | upstream (2.0.5) |
 | cigale | not installed | native Rust | none | - |
 | cloudy | not installed | native Rust | rt cloudy | builtin_preview |
-| colossus | colossus 1.4.0 | native Rust | dynamics colossus hmf | upstream (1.4.0) |
+| colossus | colossus 1.4.0 | native Rust or upstream (JSON `prefer_upstream=true` / `engine_mode="upstream"`, or `/upstream`) | dynamics colossus hmf | upstream (1.4.0) |
 | dsps | dsps 0.4.8 | native Rust | sed dsps | builtin_preview |
 | eazy-sextractor | eazy 0.8.7 | native Rust | none | - |
 | emcee-dynesty | emcee 3.1.6, dynesty 3.2.0 | native Rust | sed sampler emcee<br>sed sampler dynesty | upstream (3.1.6)<br>upstream (3.2.0) |
-| enzo-grackle | not installed | native Rust | none | - |
+| enzo-grackle | not installed | native Rust | mcmc-sim enzo-grackle | analytical_preview |
 | galapy | galapy-fit 0.6.2 | native Rust | sed galapy | builtin_preview |
 | galax | galax 0.1.0 | native Rust | dynamics galax potential | builtin_preview |
 | galfit | not installed | native Rust | mcmc-sim galfit | analytical_preview |
 | galpy-gala | gala 1.13.0, galpy 1.12.2 | native Rust | dynamics galpy orbit<br>dynamics gala orbit | upstream (1.12.2)<br>upstream (1.13.0) |
 | gizmo-fire | not installed | native Rust | none | - |
-| grizli | grizli 1.14.3 | native Rust | sed grizli | builtin_preview |
-| halotools | halotools 0.9.5 | native Rust | none | - |
+| grizli | grizli 1.14.3 | native Rust or upstream (when `beams_fits_path` `*.beams.fits` is supplied) | sed grizli | builtin_preview |
+| halotools | halotools 0.9.5 | native Rust / upstream via POST /api/toolkits/halotools/upstream | cosmo_igm halotools | analytical_preview |
 | halox | halox 2.1.1 | native Rust | dynamics halox hmf | upstream (2.1.1) |
 | lenstronomy | lenstronomy 1.14.3 | upstream (1.14.3) / analytical_preview | none | - |
 | linetools | linetools 0.3.2 | native Rust | spec line_id | upstream (0.3.2) |
@@ -52,20 +52,20 @@ installed and are not verified.
 | powderday | not installed | native Rust | rt powderday | builtin_preview |
 | ppxf | ppxf 9.6.2 | upstream (9.6.2) / analytical_preview | sed ppxf | upstream (9.6.2)<br>builtin_preview |
 | prospector | astro-prospector 1.4.1 | native Rust | sed prospector | builtin_preview |
-| pyigm | not installed | native Rust / upstream via POST /api/toolkits/pyigm/upstream | cosmo_igm pyigm | analytical_preview |
+| pyigm | not installed | native Rust or upstream (JSON `prefer_upstream=true` / `engine_mode="upstream"`, or `/upstream`) | cosmo_igm pyigm | analytical_preview |
 | pynbody-tangos | pynbody 2.8.0 | native Rust | none | - |
 | pyneb | PyNeb 1.1.32 | native Rust or upstream (observed `external_pyneb`) | rt pyneb | upstream (1.1.32) |
 | radex | pythonradex 3.0.2 | upstream (3.0.2) / analytical_preview | none | - |
 | ramses | not installed | native Rust | none | - |
 | rascas | not installed | native Rust | rt rascas | builtin_preview |
 | rbcodes | rbcodes 3.1.0 | native Rust or upstream (observed `python_rbcodes_bridge`) | spec aodm | builtin_preview |
-| rebound | rebound 5.2.3 | native Rust | none | - |
-| rockstar | not installed | native Rust | none | - |
+| rebound | rebound 5.2.3 | native Rust or upstream (`execution_mode="upstream"` in auto/upstream mode) | none | - |
+| rockstar | not installed | native Rust or upstream (`engine_used="upstream"` via `prefer_upstream=true` or `/upstream`) | none | - |
 | skirt | not installed | native Rust | none | - |
 | smart | not installed | native Rust | rt smart | builtin_preview |
 | swift | not installed | native Rust | mcmc-sim swift | analytical_preview |
 | thor | not installed | native Rust | rt thor | builtin_preview |
-| trident | yt 4.4.4, trident 1.4.2 | native Rust | spec trident_ray | upstream (1.4.2) |
+| trident-yt | yt 4.4.4, trident 1.4.2 | native Rust | spec trident_ray | upstream (1.4.2) |
 | voigtfit | VoigtFit 3.23.2 | native Rust | spec voigt_fit | builtin_preview |
 | vpfit | not installed | native Rust | none | - |
 | xspec | not installed | native Rust | none | - |
@@ -84,5 +84,16 @@ Installed here but the workbench route did not execute it:
 
 Endpoint upstream conditions:
 
-- pyneb: external_pyneb when PyNeb is installed and mode is Upstream (crates/cgs-server/src/pyneb_toolkit_api.rs)
-- rbcodes: python bridge when prefer_python_bridge, Legendre continuum, rbcodes is installed and its line list has the requested line within one pixel; its log N is used only when rbcodes' own f-value equals the request f_osc and it is a detection (crates/cgs-core/src/rbcodes_toolkit.rs)
+- camb-class: `engine_mode="upstream"` via `POST /api/toolkits/camb-class/upstream` or `POST /api/toolkits/camb-class/run` when backend mode is `Upstream` or JSON `prefer_upstream=true` / `engine_mode="upstream"` (`crates/cgs-server/src/camb_class_toolkit_api.rs`)
+- colossus: `upstream_colossus (<ver>)` via `POST /api/toolkits/colossus/upstream` or `POST /api/toolkits/colossus/run` with JSON `prefer_upstream=true` or `engine_mode="upstream"` (`crates/cgs-server/src/colossus_toolkit_api.rs`)
+- grizli: `engine_mode="upstream"` via `POST /api/toolkits/grizli/run` when `beams_fits_path` (`*.beams.fits`) is supplied and backend mode is not `preview` (`crates/cgs-server/src/grizli_toolkit_api.rs`)
+- halotools: upstream halomod/halotools via `POST /api/toolkits/halotools/upstream` or `POST /api/toolkits/halotools/run?prefer_upstream=true` (`scripts/upstream_cosmo_igm_worker.py`)
+- lenstronomy: `engine_used="upstream"` / `engine_mode="upstream"` via `POST /api/toolkits/lenstronomy/run` when `lenstronomy` is installed and `engine_mode` is `auto` or `upstream` (`crates/cgs-server/src/lenstronomy_toolkit_api.rs`)
+- phoebe: `engine_used="upstream_phoebe"` / `engine_mode="upstream"` via `POST /api/toolkits/phoebe/run` when `phoebe` is installed and `engine_mode` is `auto` or `upstream` (`crates/cgs-server/src/phoebe_toolkit_api.rs`)
+- ppxf: `engine_mode="upstream"` via `POST /api/toolkits/ppxf/run` when `ppxf` is installed and `engine_mode` is `auto` or `upstream` (`crates/cgs-server/src/lib.rs`)
+- pyigm: `upstream_pyigm (<ver>)` via `POST /api/toolkits/pyigm/upstream` or `POST /api/toolkits/pyigm/run` with JSON `prefer_upstream=true` or `engine_mode="upstream"` (`crates/cgs-server/src/pyigm_toolkit_api.rs`)
+- pyneb: `external_pyneb` when PyNeb is installed and mode is `external_pyneb` / `Upstream` (`crates/cgs-server/src/pyneb_toolkit_api.rs`)
+- radex: `engine_used="upstream_pythonradex"` / `engine_mode="upstream"` via `POST /api/toolkits/radex/run` when `pythonradex` is installed and `engine_mode` is `auto` or `upstream` (`crates/cgs-server/src/radex_toolkit_api.rs`)
+- rbcodes: `python_rbcodes_bridge` when `prefer_python_bridge`, Legendre continuum, `rbcodes` is installed and its line list has the requested line within one pixel; its `log N` is used only when `rbcodes`' own `f`-value equals the request `f_osc` and it is a detection (`crates/cgs-core/src/rbcodes_toolkit.rs`)
+- rebound: `execution_mode="upstream"` via `POST /api/toolkits/rebound/run` when `rebound` is installed and `engine_mode` is `auto` or `upstream` (`crates/cgs-server/src/rebound_toolkit_api.rs`)
+- rockstar: `engine_used="upstream"` via `POST /api/toolkits/rockstar/upstream` or `POST /api/toolkits/rockstar/run` when backend mode is `Upstream` or `prefer_upstream=true` (`crates/cgs-server/src/rockstar_toolkit_api.rs`)
