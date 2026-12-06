@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1120 430" width="1120" height="430" role="img" aria-labelledby="arch-title arch-desc">
   <title id="arch-title">HaloSight System Architecture</title>
-  <desc id="arch-desc">Four-tier architecture showing Tauri and Browser UI, cgs-server Tokio and Axum HTTP/WebSocket layer, pure-Rust cgs-core astrophysical compute engine, and local HDF5/FITS/NPZ plus Hugging Face SSD cache storage.</desc>
+  <desc id="arch-desc">Four-tier architecture showing Tauri and Browser UI, cgs-server Tokio and Axum HTTP/WebSocket layer, pure-Rust cgs-core astrophysical compute engine with embedded CLOUDY c17.03/c23.01 LUTs and COS LSF tables, and local HDF5/FITS/NPZ plus Hugging Face SSD cache storage.</desc>
   <defs>
     <marker id="arr-gold" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
       <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#d9a441"/>
@@ -80,11 +80,11 @@
 
     <rect x="14" y="98" width="240" height="52" rx="7" fill="#15151a" stroke="#2a2a30" stroke-width="1"/>
     <text x="26" y="117" fill="#f5efe6" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="12.5" font-weight="600">FP64 Weideman Voigt + CoG</text>
-    <text x="26" y="134" fill="#a1a1aa" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.8">16 ions | W_r, dv_90, N_AOD, LSF</text>
+    <text x="26" y="134" fill="#a1a1aa" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.8">16 ions | W_r, dv_90, COS LSF</text>
 
     <rect x="14" y="158" width="240" height="52" rx="7" fill="#15151a" stroke="#2a2a30" stroke-width="1"/>
-    <text x="26" y="177" fill="#f5efe6" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="12.5" font-weight="600">Embedded CLOUDY c17.03 LUTs</text>
-    <text x="26" y="194" fill="#a1a1aa" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.8">cloudy_ions_16 + emissivity_z0.bin</text>
+    <text x="26" y="177" fill="#f5efe6" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="12.5" font-weight="600">Embedded CLOUDY + COS LSF</text>
+    <text x="26" y="194" fill="#a1a1aa" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.8">c17/c23 ions + emiss + cos_lsf</text>
 
     <rect x="14" y="218" width="240" height="52" rx="7" fill="#15151a" stroke="#2a2a30" stroke-width="1"/>
     <text x="26" y="237" fill="#f5efe6" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="12.5" font-weight="600">TEMET Voxelizer + 3D ROI</text>
