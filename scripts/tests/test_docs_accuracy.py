@@ -6,11 +6,14 @@ from __future__ import annotations
 import ast
 import json
 import re
+import tempfile
+import textwrap
 import unittest
 from collections import Counter
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
+SKIP_WALK_DIRS = {".git", "node_modules", "target", ".pytest_cache", "__pycache__", "dist"}
 
 
 def _strip_ts_comments(source: str) -> str:
@@ -34,11 +37,111 @@ def _mcp_tools() -> list[str]:
     return list(dict.fromkeys(re.findall(r'"name"\s*:\s*"(halosight_[^"]+)"', mcp_py)))
 
 
-def _server_toolkit_routes() -> list[str]:
-    lib_rs = (ROOT / "crates" / "cgs-server" / "src" / "lib.rs").read_text(encoding="utf-8")
+def _server_toolkit_routes(lib_rs_text: str | None = None) -> list[str]:
+    lib_rs = (ROOT / "crates" / "cgs-server" / "src" / "lib.rs").read_text(encoding="utf-8") if lib_rs_text is None else lib_rs_text
     m_router = re.search(r"pub fn build_router_with_cors_origins.*?\n\}", lib_rs, re.S)
     assert m_router is not None, "build_router_with_cors_origins not found in cgs-server/src/lib.rs"
     return re.findall(r'\.route\(\s*"(/api/toolkits/[^"]+)"', m_router.group(0))
+
+
+def _server_toolkit_slugs(lib_rs_text: str | None = None) -> set[str]:
+    slugs: set[str] = set()
+    for route in _server_toolkit_routes(lib_rs_text):
+        m = re.match(r"^/api/toolkits/([a-z0-9_-]+)/", route)
+        if m:
+            slugs.add(m.group(1))
+    return slugs
+
+
+def _canonical_toolkit_slugs() -> list[str]:
+    sdk_py = (ROOT / "python" / "cgs_client" / "cgs_client" / "client.py").read_text(encoding="utf-8")
+    slugs_m = re.search(r"CANONICAL_TOOLKIT_SLUGS.*?=\s*[\(\[](.*?)[\)\]]", sdk_py, re.S)
+    assert slugs_m is not None, "CANONICAL_TOOLKIT_SLUGS not found"
+    return [a or b for a, b in re.findall(r'"([^"]+)"|\'([^\']+)\'', slugs_m.group(1))]
+
+
+def _sdk_public_method_count() -> int:
+    client_src = (ROOT / "python" / "cgs_client" / "cgs_client" / "client.py").read_text(encoding="utf-8")
+    client_cls = next(
+        n for n in ast.parse(client_src).body if isinstance(n, ast.ClassDef) and n.name == "CgsClient"
+    )
+    return sum(
+        isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef)) and not f.name.startswith("_")
+        for f in client_cls.body
+    )
+
+
+def _heading_to_github_slug(heading: str) -> str:
+    s = re.sub(r"`([^`]*)`", r"\1", heading)
+    s = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", s)
+    s = s.lower()
+    s = re.sub(r"[^\w\s-]", "", s)
+    return s.replace(" ", "-")
+
+
+def _markdown_anchors(text: str) -> set[str]:
+    no_code = re.sub(r"```.*?```", "", text, flags=re.DOTALL)
+    slugs: set[str] = set()
+    counts: dict[str, int] = {}
+    for m in re.finditer(r"^#{1,6}\s+(.+?)\s*$", no_code, re.MULTILINE):
+        base = _heading_to_github_slug(m.group(1))
+        idx = counts.get(base, 0)
+        counts[base] = idx + 1
+        slugs.add(base if idx == 0 else f"{base}-{idx}")
+    for m in re.finditer(r"""\bid=["']([^"']+)["']""", no_code):
+        slugs.add(m.group(1))
+    return slugs
+
+
+def _find_broken_markdown_and_docs_site_links(root: Path) -> list[str]:
+    md_link_re = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)")
+    html_link_re = re.compile(r"""(?:src|srcset|href)=["']([^"']+)["']""")
+    docs = sorted(
+        p
+        for p in root.rglob("*.md")
+        if p.is_file() and not any(part in SKIP_WALK_DIRS for part in p.parts)
+    )
+    anchors_cache: dict[Path, set[str]] = {}
+    broken: list[str] = []
+
+    def _anchors_for(md_path: Path) -> set[str]:
+        resolved = md_path.resolve()
+        if resolved not in anchors_cache:
+            anchors_cache[resolved] = _markdown_anchors(resolved.read_text(encoding="utf-8", errors="replace"))
+        return anchors_cache[resolved]
+
+    for doc in docs:
+        text = doc.read_text(encoding="utf-8", errors="replace")
+        no_code = re.sub(r"```.*?```", "", text, flags=re.DOTALL)
+        for link in md_link_re.findall(no_code) + html_link_re.findall(no_code):
+            if link.startswith(("http://", "https://", "mailto:", "data:")):
+                continue
+            path_part, _, frag = link.partition("#")
+            clean = path_part.split("?", 1)[0].strip()
+            frag = frag.split("?", 1)[0].strip()
+            if not clean:
+                if frag and frag not in _anchors_for(doc):
+                    broken.append(f"{doc.relative_to(root)}: broken anchor '{link}'")
+                continue
+            target = (doc.parent / clean).resolve()
+            if not target.exists():
+                broken.append(f"{doc.relative_to(root)}: broken link '{link}'")
+                continue
+            if frag and target.is_file() and target.suffix == ".md":
+                if frag not in _anchors_for(target):
+                    broken.append(f"{doc.relative_to(root)}: broken anchor '{link}'")
+
+    docs_site_index = root / "docs-site" / "index.html"
+    if docs_site_index.is_file():
+        html = docs_site_index.read_text(encoding="utf-8", errors="replace")
+        for link in html_link_re.findall(html):
+            if link.startswith(("http://", "https://", "mailto:", "data:", "#")):
+                continue
+            clean = link.split("#", 1)[0].split("?", 1)[0].strip()
+            if clean and not (docs_site_index.parent / clean).resolve().exists():
+                broken.append(f"docs-site/index.html: broken local asset '{link}'")
+
+    return broken
 
 
 def _ui_audit_invariant_count() -> int:
@@ -72,6 +175,19 @@ class TestDocsAccuracy(unittest.TestCase):
         server_rs_count = len(list((ROOT / "crates" / "cgs-server" / "src").rglob("*.rs")))
         self.assertIn(f"{server_rs_count}-file Tokio/Axum", paper)
 
+        tk_routes = _server_toolkit_routes()
+        self.assertIn(f"{len(tk_routes)} `/api/toolkits/*` dual-engine routes", paper)
+        self.assertIn(f"{len(tk_routes)} `/api/toolkits/<slug>/*` REST routes", paper)
+
+        cli_names = _cli_subcommands()
+        canonical = set(_canonical_toolkit_slugs())
+        dedicated_cli = sum(1 for c in cli_names if c in canonical)
+        core_cli = len(cli_names) - dedicated_cli
+        self.assertIn(
+            f"{len(cli_names)} scriptable subcommands ({core_cli} core/workflow commands plus {dedicated_cli} dedicated Dual-Engine toolkit subcommands)",
+            paper,
+        )
+
         rust_tests = 0
         for rs in (ROOT / "crates").rglob("*.rs"):
             rust_tests += len(re.findall(r"#\[(?:tokio::)?test\]", rs.read_text(encoding="utf-8", errors="replace")))
@@ -80,6 +196,8 @@ class TestDocsAccuracy(unittest.TestCase):
 
         ts_tests = 0
         for ts in (ROOT / "ui" / "src").rglob("*.test.ts"):
+            if "__tests__" not in ts.parts:
+                continue
             cleaned = _strip_ts_comments(ts.read_text(encoding="utf-8", errors="replace"))
             ts_tests += len(re.findall(r"^\s*(?:await\s+)?(?:it|test)\s*\(", cleaned, re.MULTILINE))
         self.assertGreaterEqual(ts_tests, 900)
@@ -126,11 +244,7 @@ class TestDocsAccuracy(unittest.TestCase):
         self.assertIn(f"Cosmology &amp; Exoplanets (`{cats['cosmology-exoplanets']}` tools)", guide)
         self.assertIn(f"Data &amp; Compute (`{cats['data-compute']}` tools)", guide)
 
-        server_slugs = {
-            m.group(1)
-            for p in (ROOT / "crates" / "cgs-server" / "src").rglob("*.rs")
-            for m in re.finditer(r"/api/toolkits/([a-z0-9_-]+)/", p.read_text(encoding="utf-8", errors="replace"))
-        }
+        server_slugs = _server_toolkit_slugs()
         self.assertEqual(len(server_slugs), 46)
         self.assertIn("46/46 Dual-Engine", guide)
         self.assertNotIn("47/47 Dual-Engine", guide)
@@ -185,8 +299,14 @@ class TestDocsAccuracy(unittest.TestCase):
         labs_ts = (ROOT / "ui" / "src" / "data" / "labsHubCatalog.ts").read_text(encoding="utf-8")
         total_tools = sum(Counter(re.findall(r"category:\s*['\"]([^'\"]+)['\"]", labs_ts)).values())
 
-        self.assertIn(f"{pub_mod_count} public modules", citation)
-        self.assertIn(f"{server_rs_count}-file Tokio/Axum", citation)
+        tk_routes = _server_toolkit_routes()
+        cli_names = _cli_subcommands()
+
+        citation_norm = re.sub(r"\s+", " ", citation)
+        self.assertIn(f"{pub_mod_count} public modules", citation_norm)
+        self.assertIn(f"{server_rs_count}-file Tokio/Axum", citation_norm)
+        self.assertIn(f"{len(tk_routes)} /api/toolkits/* dual-engine routes", citation_norm)
+        self.assertIn(f"{len(cli_names)}-subcommand headless CLI (cgs-cli)", citation_norm)
         self.assertIn(f"{lazy_modal_count} registered lazy-split modals", citation)
         self.assertIn("46 Dual-Engine Astronomy Toolkits", citation)
         self.assertNotIn("47 Dual-Engine Astronomy Toolkits", citation)
@@ -194,14 +314,14 @@ class TestDocsAccuracy(unittest.TestCase):
         self.assertIn("6-Tab Pro 3D Render Studio", citation)
         self.assertIn("7-Style live-switchable Icon System", citation)
 
+        zenodo = json.loads((ROOT / ".zenodo.json").read_text(encoding="utf-8"))
+        self.assertIn(f"{pub_mod_count} public modules", zenodo["description"])
+        self.assertIn(f"{len(cli_names)}-subcommand headless CLI (cgs-cli)", zenodo["description"])
+
     def test_cross_doc_toolkit_and_labs_hub_count_parity(self) -> None:
         labs_ts = (ROOT / "ui" / "src" / "data" / "labsHubCatalog.ts").read_text(encoding="utf-8")
         total_tools = sum(Counter(re.findall(r"category:\s*['\"]([^'\"]+)['\"]", labs_ts)).values())
-        server_slugs = {
-            m.group(1)
-            for p in (ROOT / "crates" / "cgs-server" / "src").rglob("*.rs")
-            for m in re.finditer(r"/api/toolkits/([a-z0-9_-]+)/", p.read_text(encoding="utf-8", errors="replace"))
-        }
+        server_slugs = _server_toolkit_slugs()
         toolkit_count = len(server_slugs)
         self.assertEqual(toolkit_count, 46)
 
@@ -234,13 +354,12 @@ class TestDocsAccuracy(unittest.TestCase):
         api_md = (ROOT / "docs" / "API.md").read_text(encoding="utf-8")
 
         # 1. All 46 canonical toolkit slugs from Python SDK
-        sdk_py = (ROOT / "python" / "cgs_client" / "cgs_client" / "client.py").read_text(encoding="utf-8")
-        slugs_m = re.search(r"CANONICAL_TOOLKIT_SLUGS.*?=\s*[\(\[](.*?)[\)\]]", sdk_py, re.S)
-        self.assertIsNotNone(slugs_m)
-        slugs = [a or b for a, b in re.findall(r'"([^"]+)"|\'([^\']+)\'', slugs_m.group(1))]
+        slugs = _canonical_toolkit_slugs()
         self.assertEqual(len(slugs), 46)
+        docs_html = (ROOT / "docs-site" / "index.html").read_text(encoding="utf-8")
         for slug in slugs:
             self.assertIn(f"`{slug}`", api_md, f"Missing toolkit slug '{slug}' in docs/API.md")
+            self.assertIn(f"<code>{slug}</code>", docs_html, f"Missing toolkit slug '{slug}' in docs-site/index.html")
 
         # 2. All 31 cgs-cli Commands variants
         cli_names = _cli_subcommands()
@@ -256,10 +375,10 @@ class TestDocsAccuracy(unittest.TestCase):
 
         # 4. All mounted /api/toolkits/* routes and 6 upstream-capable toolkit endpoints
         tk_routes = _server_toolkit_routes()
-        self.assertEqual(len(tk_routes), 106)
+        self.assertEqual(len(tk_routes), 107)
         self.assertIn(f"**{len(tk_routes)} HTTP routes**", api_md)
         extra_routes = [r for r in tk_routes if not r.endswith("/status") and not r.endswith("/run")]
-        self.assertEqual(len(extra_routes), 14)
+        self.assertEqual(len(extra_routes), 15)
         for route in extra_routes:
             self.assertIn(route, api_md, f"Missing toolkit route '{route}' in docs/API.md")
 
@@ -345,26 +464,48 @@ class TestDocsAccuracy(unittest.TestCase):
             self.assertLessEqual(p.stat().st_size, 10 * 1024 * 1024, f"{rel} is over 10 MB")
 
     def test_all_relative_markdown_links_resolve(self) -> None:
-        md_link_re = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)")
-        html_link_re = re.compile(r"""(?:src|srcset|href)=["']([^"']+)["']""")
-        docs = sorted(
-            list(ROOT.glob("*.md"))
-            + list((ROOT / "docs").glob("*.md"))
-            + list((ROOT / "paper").glob("*.md"))
-        )
-        broken: list[str] = []
-        for doc in docs:
-            text = doc.read_text(encoding="utf-8")
-            for link in md_link_re.findall(text) + html_link_re.findall(text):
-                if link.startswith(("http://", "https://", "mailto:", "data:", "#")):
-                    continue
-                clean = link.split("#", 1)[0].split("?", 1)[0].strip()
-                if not clean:
-                    continue
-                target = (doc.parent / clean).resolve()
-                if not target.exists():
-                    broken.append(f"{doc.relative_to(ROOT)}: broken link '{link}'")
+        broken = _find_broken_markdown_and_docs_site_links(ROOT)
         self.assertEqual(broken, [], "\n".join(broken))
+
+    def test_link_and_anchor_checker_catches_subdir_broken_links_and_bad_anchors(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            (tmp / "paper/ac_astro3dgs").mkdir(parents=True)
+            (tmp / "docs").mkdir(parents=True)
+            (tmp / "docs-site").mkdir(parents=True)
+            (tmp / "docs/target.md").write_text("# Valid Heading\n\nBody.\n", encoding="utf-8")
+            (tmp / "paper/ac_astro3dgs/README.md").write_text(
+                "[ok](../../docs/target.md#valid-heading)\n"
+                "[missing-file](../../docs/nope.md)\n"
+                "[missing-anchor](../../docs/target.md#nonexistent)\n",
+                encoding="utf-8",
+            )
+            (tmp / "docs-site/index.html").write_text(
+                '<link rel="stylesheet" href="missing.css">\n',
+                encoding="utf-8",
+            )
+            broken = _find_broken_markdown_and_docs_site_links(tmp)
+            joined = "\n".join(broken)
+            self.assertIn("paper/ac_astro3dgs/README.md: broken link '../../docs/nope.md'", joined)
+            self.assertIn("paper/ac_astro3dgs/README.md: broken anchor '../../docs/target.md#nonexistent'", joined)
+            self.assertIn("docs-site/index.html: broken local asset 'missing.css'", joined)
+
+    def test_server_toolkit_slugs_ignore_comments_and_tests(self) -> None:
+        fake_lib_rs = textwrap.dedent("""\
+            // .route("/api/toolkits/commented-out/status", get(foo))
+            pub fn build_router_with_cors_origins() -> Router {
+                Router::new()
+                    .route("/api/toolkits/real-tk/status", get(a))
+                    .route("/api/toolkits/real-tk/run", post(b))
+            }
+            #[cfg(test)]
+            mod tests {
+                fn dummy() {
+                    let _ = ".route(\\"/api/toolkits/fake-test/status\\", get(c))";
+                }
+            }
+        """)
+        self.assertEqual(_server_toolkit_slugs(fake_lib_rs), {"real-tk"})
 
     def test_docs_site_completeness_and_zero_cdn(self) -> None:
         docs_dir = ROOT / "docs-site"
@@ -484,6 +625,11 @@ class TestDocsAccuracy(unittest.TestCase):
         id_set = set(ids)
         missing_anchors = [h for h in re.findall(r'href="#([^"]+)"', index_html) if h not in id_set]
         self.assertEqual(missing_anchors, [], f"Unresolved #anchor links in docs-site/index.html: {missing_anchors}")
+
+        tk_routes = _server_toolkit_routes()
+        self.assertIn(f"<strong>{len(tk_routes)} <code>/api/toolkits/*</code> routes</strong>", index_html)
+        sdk_count = _sdk_public_method_count()
+        self.assertIn(f"<strong>{sdk_count} public methods</strong>", index_html)
 
         paper_pkg_block = index_html.split('id="paper-packages"', 1)[1].split('id="golden-benchmarks"', 1)[0]
         self.assertIn("halosight.workspace-session", paper_pkg_block)
