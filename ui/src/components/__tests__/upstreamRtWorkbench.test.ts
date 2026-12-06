@@ -3,6 +3,9 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import { LABS_HUB_CATALOG } from '../LabsHubModal';
+import { UpstreamRtWorkbenchModal } from '../UpstreamRtWorkbenchModal';
+import { ModalFocusTrap } from '../../lib/modalFocusTrap';
+import { withDom } from '../../test/domHarness';
 
 const readUi = (rel: string): string => readFileSync(resolve(process.cwd(), 'src', rel), 'utf8');
 
@@ -70,5 +73,70 @@ describe('UpstreamRtWorkbenchModal registration, API wiring, and WCAG 2.2 AA inv
     assert.match(src, /this\.runAbortController\?\.abort\(\)/);
     assert.match(src, /public close\([\s\S]*?this\.busy = false;/);
     assert.match(src, /err\.name === 'AbortError'[\s\S]*?if \(gen === this\.runRequestGen\) \{\s*this\.busy = false;/);
+  });
+
+  it('mounts in happy-dom with CLOUDY c25, RADMC-3D subtitle, and ModalFocusTrap Escape stacking', async () => {
+    await withDom(async () => {
+      const origFetch = globalThis.fetch;
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/api/upstream-rt/status')) {
+          return new Response(
+            JSON.stringify({ engines: [], any_upstream_available: false, python_version: '3.12.0' }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(
+          JSON.stringify({
+            engine: 'cloudy',
+            filename: 'model.in',
+            format: 'cloudy',
+            deck_text: 'title test',
+            reproducible_script: '# ok',
+            bibtex: '',
+            summary: '',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }) as typeof fetch;
+
+      try {
+        const modal = new UpstreamRtWorkbenchModal();
+        modal.open();
+        assert.equal(modal.isOpen(), true);
+        assert.ok(modal.el.textContent?.includes('RADMC-3D'), 'subtitle must include RADMC-3D');
+
+        const cloudySel = modal.el.querySelector<HTMLSelectElement>('#urt-cloudy-ver');
+        assert.ok(
+          cloudySel && Array.from(cloudySel.options).some((o) => o.value === 'c25'),
+          'CLOUDY version select must include c25',
+        );
+
+        const childEl = document.createElement('div');
+        const childBtn = document.createElement('button');
+        childEl.appendChild(childBtn);
+        document.body.appendChild(childEl);
+        let childClosed = false;
+        const childTrap = new ModalFocusTrap(childEl, {
+          onEscape: () => {
+            childClosed = true;
+            childTrap.deactivate();
+          },
+        });
+        childTrap.activate();
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        assert.equal(childClosed, true);
+        assert.equal(modal.isOpen(), true, 'RT modal must stay open when topmost child handles Escape');
+
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        assert.equal(modal.isOpen(), false, 'RT modal must close on Escape when topmost');
+
+        childTrap.destroy();
+        childEl.remove();
+        modal.destroy();
+      } finally {
+        globalThis.fetch = origFetch;
+      }
+    });
   });
 });

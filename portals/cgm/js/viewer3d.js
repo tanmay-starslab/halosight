@@ -53,6 +53,7 @@ import {preset as tfPreset, encodeTF, decodeTF, sanitizeTF, buildTF, tfUniforms,
 import {createTfEditor, histCodes, histWindow} from "./tfeditor.js";
 import {installUnifiedTooltip} from "./unifiedTooltip.js";
 import {sfx} from "./uisound.js";
+import {buildExportCube} from "./renderStudioCompat.js";
 
 export {VOL_KEYS, decodeU8, gunzipIfNeeded, speciesList, velocityList, TEMET_KEYS, temetList, computeTemetCube,
   CLOUDY_LINES, cloudyLineMeta, cloudySbOffset, computeCloudyEmissivityCube,
@@ -913,7 +914,11 @@ float starDustVal(vec3 p, int l) {
   vec3 cLo = min(cA, cB), cHi = max(cA, cB);
   float t0 = max(max(tb.x, max(max(cLo.x, cLo.y), cLo.z)), 0.0), t1 = min(tb.y, min(min(cHi.x, cHi.y), cHi.z));`).src;
   const half = lv => manifest?.levels?.[lv]?.half_kpc ?? ({L0: 400, L1: 100, L2: 25, L3: 6.25, L4: 1.5, S0: 400, S1: 100, S2: 25, S3: 6.25, S4: 1.5}[lv] * boxScale);
-  U.uHalf.value.set(half("L0"), half("L1"), half("L2")); U.uBoxHalf.value = half("L0"); U.uL1Half.value = half("L1"); U.uMask0.value = manifest?.levels?.L0?.r_mask_kpc ?? 400;
+  const mask0 = () => {
+    const m = manifest?.levels?.L0?.r_mask_kpc;
+    return m === null ? 1e9 : (Number.isFinite(m) && m > 0 ? m : (half("L0") === 400 && m === undefined ? 400 : 1e9));
+  };
+  U.uHalf.value.set(half("L0"), half("L1"), half("L2")); U.uBoxHalf.value = half("L0"); U.uL1Half.value = half("L1"); U.uMask0.value = mask0();
   U.uBg.value.set(5 / 255, 7 / 255, 11 / 255);
   const volMesh = new T.Mesh(new T.BoxGeometry(2 * half("L0"), 2 * half("L0"), 2 * half("L0")), RM.material);
   volMesh.matrixAutoUpdate = false; volMesh.matrix.makeBasis(Xv, Yv, Lv); volMesh.updateMatrixWorld(true); volMesh.renderOrder = 0; volMesh.frustumCulled = false;
@@ -1586,7 +1591,7 @@ void main() {
     const gWin = lodWindow(winIdx, mode !== "volume"), sWin = lodWindow(winIdx, mode !== "volume", "S");
     const winChanged = gWin.join() !== curWin; curWin = gWin.join();
     U.uHalf.value.set(half(gWin[0]), half(gWin[1]), half(gWin[2]));
-    U.uMask0.value = gWin[0] === "L0" ? (manifest?.levels?.L0?.r_mask_kpc ?? 400) : 1e9;
+    U.uMask0.value = gWin[0] === "L0" ? mask0() : 1e9;
     if (U.uGasIsNH) U.uGasIsNH.value = (species === "nH" && mode !== "emission") ? 1 : 0;
     const now = performance.now(), fade = (slot, i, tex, ok) => { const cur = U[slot[i]].value;
       const haveVec = haveOf(slot), comp = ["x", "y", "z"][i];
@@ -1711,7 +1716,7 @@ void main() {
     for (const [key, it] of [...TEX]) if (!it.tex.image?.data) TEX.delete(key);
     for (const sl of [...SLOT.gas, ...SLOT.w]) U[sl].value = RM.empty1; for (const sl of [...SLOT.stars, ...SLOT.vel]) U[sl].value = RM.empty4;
     U.uGasHave.value.set(0, 0, 0); U.uWHave.value.set(0, 0, 0); U.uStarHave.value.set(0, 0, 0); U.uVelHave.value.set(0, 0, 0); FADE.clear();
-    lastCmap = null; calibrated = ""; accK = 0;
+    lastCmap = null; lastCmapSpecies = null; calibrated = ""; accK = 0;
     if (!manifest || !species) { say(""); render(); return; }
     bindAll(); applyTf();
     ensure().then(() => { bindAll(); say(""); }).catch(x => { if (x instanceof HostError) hostMessage(x); else say(`Could not restore the 3D view: ${x.message}`, true); }); };
@@ -1918,7 +1923,7 @@ void main() {
     q("#v3-lo").value = s.lo; q("#v3-hi").value = s.hi; q("#v3-op").value = s.opacity; q("#v3-cmap").value = s.cmap;
     q("#v3-lo-o").textContent = (+s.lo).toFixed(1); q("#v3-hi-o").textContent = (+s.hi).toFixed(1); q("#v3-op-o").textContent = (+s.opacity).toFixed(2);
     q("#v3-op").disabled = mode !== "volume"; fillRanges(); syncTfCard(); }
-  let lastCmap = null;
+  let lastCmap = null, lastCmapSpecies = null;
   function applyTf() { if (!manifest || (!species && mode !== "emission")) return; const emis = mode === "emission", s = fieldTf(species);
     U.uWin.value.set(s.lo, s.hi); U.uOpacity.value = +s.opacity; U.uMode.value = mode === "volume" ? 1 : emis ? 2 : 0; U.uKind.value = emis ? 0 : weighted(species) ? 1 : 0;
     if (emis && U.uEmisOffset) U.uEmisOffset.value = cloudySbOffset((app.config?.galaxy || G)?.redshift ?? 0);
@@ -1928,7 +1933,9 @@ void main() {
     const v = emis ? null : velView(species); U.uVq.value = v ? v.q : 0;
     if (v) { const f = fld(boundW); U.uKind.value = 0; U.uFadeDex.value = fadeDex(boundW); U.uVolGain.value = 1;   // gain 1: the velocity LUT is already light; 1.8 clipped its hues toward white
       if (mode === "volume") U.uWWin.value.set(...f.vol_window); else { const lo = WIN_DEFAULT[boundW]?.lo ?? f.proj.vmin; U.uWWin.value.set(lo, Math.max(lo + 1, WIN_DEFAULT[boundW]?.hi ?? f.proj.vmax)); } }
+    if (species !== lastCmapSpecies && lastCmap === "__studio_custom__") lastCmap = null;
     if (s.cmap !== lastCmap && (lastCmap !== "__studio_custom__" || !!v)) { RM.lutTex.image.data.set(lut(s.cmap)); RM.lutTex.needsUpdate = true; lastCmap = s.cmap; }
+    lastCmapSpecies = species;
     applyTfMode(); legend(); aria(); render(); }
   /* ---- tf3d: transfer-function volume mode ----
      uTF = tf.js buildTF(state, colour map, state.win) (256 values x 64 gradient rows); the other uniforms from tfUniforms.
@@ -3269,7 +3276,7 @@ void main() {
     const winIdx = calcWinIdx(); curWinIdx = winIdx;
     const gWin = lodWindow(winIdx, mode !== "volume"), sWin = lodWindow(winIdx, mode !== "volume", "S"); curWin = gWin.join();
     U.uHalf.value.set(half(gWin[0]), half(gWin[1]), half(gWin[2]));
-    U.uMask0.value = gWin[0] === "L0" ? (manifest?.levels?.L0?.r_mask_kpc ?? 400) : 1e9;
+    U.uMask0.value = gWin[0] === "L0" ? mask0() : 1e9;
     const setSlot = (slot, i, tex, ok) => {
       const haveVec = haveOf(slot), comp = ["x", "y", "z"][i];
       FADE.delete(slot[i]);
@@ -3404,6 +3411,7 @@ void main() {
       species = savedSpecies;
       emisLine = savedEmis;
       lastCmap = null;
+      lastCmapSpecies = null;
       bindCompareInstant(specA, loA, hiA, tfA.cmap);
       accK = 0;
       if (!isSoftGL) draw(true, false);
@@ -3503,27 +3511,37 @@ void main() {
      reduced further only by stride-2 point sampling like half2 (codes are log-encoded, never averaged), with the
      field's encoding range, volume window, colour map and the camera in the disk frame the cube is stored in */
   function getExportCube(maxN = 128) {
-    const k = species;
-    if (!manifest || !k || mode === "emission" || isVel(k) || !fld(k)) return {error: "No gas cube for this view"};
-    /* the finer L1 box when it holds the framed view (seen half-width at the target), else the whole L0 box */
-    const seen = camera.position.distanceTo(controls.target) * Math.tan(perspCam.fov * Math.PI / 360) * Math.max(1, perspCam.aspect || 1);
-    const L = (seen <= half("L1") ? ["L1", "L0"] : ["L0", "L1"]).find(l => { const it = TEX.get(keyOf("gas", k, l)), m = (manifest?.levels?.[l]?.n || 256) >> 1;
-      return it?.sub && it.sub.length === m * m * m; });
-    if (!L) return {error: "The cube is still loading"};
-    const it = TEX.get(keyOf("gas", k, L)), src = it.sub;
-    let data = src, n = Math.round(Math.cbrt(src.length));
-    while (n > maxN) { data = half2(data, n); n >>= 1; }
-    if (data === src) data = src.slice();   // a copy: the histogram and picking keep using the original
-    const f = fld(k), s = fieldTf(k, "volume"), g = app?.config?.galaxy || manifest?.galaxy || {};
-    /* stride: full-level voxels per exported voxel (half2 keeps voxel 2j, so the exported centre sits 0.5/stride voxel in);
-       mask: the L0 sphere the live raymarcher zeroes gas beyond (gasVal, uMask0) */
-    return {n, half: half(L), level: L, data, stride: Math.max(1, Math.round((it.n || 2 * n) / n)),
-      mask: L === "L0" ? (manifest?.levels?.L0?.r_mask_kpc ?? 400) : 0,
-      field: k, label: lab(k), units: f.units || "", vmin: f.vmin, vmax: f.vmax,
-      lo: +s.lo, hi: +s.hi, opacity: +s.opacity, volK: VOL.k, volGain: VOL.gain, cmap: s.cmap,
-      lut: (lastCmap === "__studio_custom__" && RM?.lutTex?.image?.data?.length === 1024) ? RM.lutTex.image.data.slice() : lut(s.cmap),
-      camera: {pos: toDisk(camera.position), target: toDisk(controls.target), up: toDisk(camera.up), fov: perspCam.fov},
-      galaxy: {sim: g.sim || "", id: g.subhalo_id ?? g.id ?? "", z: g.redshift ?? null}};
+    const g = app?.config?.galaxy || manifest?.galaxy || {};
+    return buildExportCube({
+      maxN,
+      manifest,
+      species,
+      mode,
+      isVel,
+      fld,
+      TEX,
+      keyOf,
+      half,
+      half2,
+      mask0,
+      fieldTf,
+      lab,
+      VOL,
+      boxScale: 1,
+      lut,
+      RM,
+      lastCmap,
+      customLutSpecies: lastCmap === "__studio_custom__" ? lastCmapSpecies : null,
+      projMode,
+      hVis,
+      camera,
+      controls,
+      perspCam,
+      orthoCam,
+      curFov,
+      toDisk,
+      galaxy: { sim: g.sim || "", id: g.subhalo_id ?? g.id ?? "", z: g.redshift ?? null },
+    });
   }
 
   function sampleRayVelocityProfile(p0, p1, nSamples = 72) {
@@ -3881,6 +3899,7 @@ void main() {
         RM.lutTex.image.data.set(lutBytes);
         RM.lutTex.needsUpdate = true;
         lastCmap = hasCustomTransform ? "__studio_custom__" : resolvedCmap;
+        lastCmapSpecies = species;
       }
       if (studioTf2d?.enabled) applyStudioTf2dUniforms();
       else if (U.uShade) U.uShade.value = v.isoEnabled ? 0.55 : 0.0;
