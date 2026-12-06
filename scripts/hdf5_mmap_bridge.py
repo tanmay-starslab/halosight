@@ -27,6 +27,8 @@ from __future__ import annotations
 
 import argparse
 import ast
+import ctypes
+import gc
 import json
 import math
 import os
@@ -3203,6 +3205,288 @@ def _dumps_strict_json(obj: Any) -> str:
     return json.dumps(_sanitize_json(obj), allow_nan=False)
 
 
+BRIDGE_WORKER_CHUNK_MAX_BYTES = 16 * 1024 * 1024
+BRIDGE_WORKER_DEFAULT_MAX_IDLE_RSS_MB = 256.0
+
+
+def _current_rss_mb() -> Optional[float]:
+    """Return current resident set size in MiB on Linux, or None when unavailable."""
+    try:
+        with open("/proc/self/statm", "r", encoding="utf-8") as fh:
+            parts = fh.read().split()
+        if len(parts) < 2:
+            return None
+        pages = int(parts[1])
+        page_size = os.sysconf("SC_PAGE_SIZE")
+        return (pages * page_size) / (1024.0 * 1024.0)
+    except Exception:
+        return None
+
+
+def _trim_memory() -> None:
+    """Reclaim Python objects and ask glibc to return free arenas to the OS."""
+    gc.collect()
+    if sys.platform.startswith("linux"):
+        try:
+            ctypes.CDLL("libc.so.6").malloc_trim(0)
+        except Exception:
+            pass
+
+
+class _ChunkedFrameWriter:
+    """Binary stream wrapper emitting `[u32 LE len][bytes]` chunks, terminated by `0u32`."""
+
+    def __init__(self, stream: Any) -> None:
+        self._stream = stream
+
+    def write(self, data: bytes | bytearray | memoryview) -> int:
+        mv = memoryview(data)
+        total = len(mv)
+        if total == 0:
+            return 0
+        offset = 0
+        while offset < total:
+            end = min(offset + BRIDGE_WORKER_CHUNK_MAX_BYTES, total)
+            chunk = mv[offset:end]
+            self._stream.write(struct.pack("<I", len(chunk)))
+            self._stream.write(chunk)
+            offset = end
+        return total
+
+    def flush(self) -> None:
+        self._stream.flush()
+
+    def finish(self) -> None:
+        self._stream.write(struct.pack("<I", 0))
+
+
+def _resolve_max_idle_rss_mb(cli_value: Optional[float]) -> float:
+    if cli_value is not None:
+        return max(0.0, float(cli_value))
+    env_val = os.environ.get("CGS_BRIDGE_WORKER_MAX_IDLE_RSS_MB", "").strip()
+    if env_val:
+        try:
+            return max(0.0, float(env_val))
+        except ValueError:
+            pass
+    return BRIDGE_WORKER_DEFAULT_MAX_IDLE_RSS_MB
+
+
+def _run_bridge_worker(max_idle_rss_mb: float) -> int:
+    """Persistent stdin/stdout framed binary worker for HDF5 loads and deferred star hsml."""
+    # Isolate binary framing on a duplicated fd so stray prints or C-library stdout logs
+    # go to stderr instead of corrupting the chunked protocol.
+    proto_fd = os.dup(1)
+    os.dup2(2, 1)
+    proto_out = os.fdopen(proto_fd, "wb", buffering=65536)
+    sys.stdout = sys.stderr
+
+    # Warm the heavy scientific imports once per worker lifetime.
+    for mod_name in ("numpy", "h5py", "scipy.spatial"):
+        try:
+            __import__(mod_name)
+        except Exception:
+            pass
+
+    def write_json_line(obj: dict[str, Any]) -> None:
+        proto_out.write((_dumps_strict_json(obj) + "\n").encode("utf-8"))
+
+    def post_request_cleanup() -> tuple[Optional[float], bool]:
+        _trim_memory()
+        rss_mb = _current_rss_mb()
+        recycle = bool(
+            max_idle_rss_mb > 0.0
+            and rss_mb is not None
+            and rss_mb > max_idle_rss_mb
+        )
+        return rss_mb, recycle
+
+    try:
+        for raw_line in sys.stdin:
+            line = raw_line.strip()
+            if not line:
+                continue
+            try:
+                req = json.loads(line)
+            except Exception as exc:
+                write_json_line({
+                    "ok": False,
+                    "error": f"invalid bridge worker request JSON: {exc}",
+                    "rss_mb": _current_rss_mb(),
+                    "recycle": False,
+                })
+                proto_out.flush()
+                continue
+
+            if not isinstance(req, dict):
+                write_json_line({
+                    "ok": False,
+                    "error": "bridge worker request must be a JSON object",
+                    "rss_mb": _current_rss_mb(),
+                    "recycle": False,
+                })
+                proto_out.flush()
+                continue
+
+            op = str(req.get("op") or "")
+            if op == "ping":
+                write_json_line({"ok": True, "stream": "chunked"})
+                proto_out.write(struct.pack("<I", 0))
+                write_json_line({"ok": True, "rss_mb": _current_rss_mb(), "recycle": False})
+                proto_out.flush()
+                continue
+
+            if op == "shutdown":
+                write_json_line({"ok": True, "stream": "chunked"})
+                proto_out.write(struct.pack("<I", 0))
+                write_json_line({"ok": True, "rss_mb": _current_rss_mb(), "recycle": True})
+                proto_out.flush()
+                break
+
+            if op == "star_hsml":
+                npy_path = str(req.get("path") or "")
+                coords_rel = None
+                hsml = None
+                try:
+                    import numpy as np
+
+                    coords_rel = np.load(npy_path, allow_pickle=False)
+                    hsml = _compute_adaptive_stellar_hsml(coords_rel)
+                except Exception as exc:
+                    coords_rel = None
+                    hsml = None
+                    rss_mb, recycle = post_request_cleanup()
+                    write_json_line({
+                        "ok": False,
+                        "error": f"ERROR: deferred star hsml failed for {npy_path}: {exc}",
+                        "rss_mb": rss_mb,
+                        "recycle": recycle,
+                    })
+                    proto_out.flush()
+                    if recycle:
+                        break
+                    continue
+
+                write_json_line({"ok": True, "stream": "chunked"})
+                writer = _ChunkedFrameWriter(proto_out)
+                writer.write(np.ascontiguousarray(hsml, dtype="<f4").tobytes())
+                coords_rel = None
+                hsml = None
+                rss_mb, recycle = post_request_cleanup()
+                writer.finish()
+                write_json_line({"ok": True, "rss_mb": rss_mb, "recycle": recycle})
+                proto_out.flush()
+                if recycle:
+                    break
+                continue
+
+            if op == "load":
+                target = str(req.get("snapshot") or "")
+                if not target:
+                    write_json_line({
+                        "ok": False,
+                        "error": "ERROR: missing snapshot path",
+                        "rss_mb": _current_rss_mb(),
+                        "recycle": False,
+                    })
+                    proto_out.flush()
+                    continue
+                if not os.path.exists(target):
+                    write_json_line({
+                        "ok": False,
+                        "error": f"ERROR: snapshot not found: {target}",
+                        "rss_mb": _current_rss_mb(),
+                        "recycle": False,
+                    })
+                    proto_out.flush()
+                    continue
+
+                meta = arrays = stars = stats = None
+                try:
+                    max_cells = req.get("max_cells")
+                    if max_cells is not None:
+                        max_cells = int(max_cells)
+                    bbox = _parse_bbox(req.get("bbox"))
+                    center_kpc = _parse_center(req.get("center"))
+                    radius = req.get("radius")
+                    if radius is not None:
+                        radius = float(radius)
+                    selected_shards = _parse_shards(req.get("shards"))
+                    brick_ranges = _parse_brick_ranges(req.get("brick_ranges"))
+                    chunk_rows_val = req.get("chunk_rows")
+                    chunk_rows = int(chunk_rows_val) if chunk_rows_val is not None else SLAB_ROWS
+                    emit_stats = bool(req.get("emit_stats", True))
+                    defer_star_hsml = req.get("defer_star_hsml")
+                    athena_units = req.get("athena_units")
+
+                    amr_target = _find_yt_output(target)
+                    if amr_target:
+                        meta, arrays, stars, stats = load_amr_via_yt(
+                            amr_target,
+                            athena_units=athena_units,
+                            max_cells=max_cells,
+                            bbox=bbox,
+                            center_kpc=center_kpc,
+                            radius_kpc=radius,
+                        )
+                    else:
+                        meta, arrays, stars, stats = load_parttype0_multifile(
+                            target,
+                            max_cells=max_cells,
+                            bbox=bbox,
+                            center_kpc=center_kpc,
+                            radius_kpc=radius,
+                            selected_shards=selected_shards,
+                            brick_ranges=brick_ranges,
+                            chunk_rows=chunk_rows,
+                            defer_star_hsml_path=defer_star_hsml,
+                        )
+                except Exception as exc:
+                    meta = arrays = stars = stats = None
+                    rss_mb, recycle = post_request_cleanup()
+                    write_json_line({
+                        "ok": False,
+                        "error": f"ERROR: failed to load snapshot {target}: {_describe_error(exc, target)}",
+                        "rss_mb": rss_mb,
+                        "recycle": recycle,
+                    })
+                    proto_out.flush()
+                    if recycle:
+                        break
+                    continue
+
+                header: dict[str, Any] = {"ok": True, "stream": "chunked"}
+                if emit_stats:
+                    header["stats"] = stats
+                write_json_line(header)
+                writer = _ChunkedFrameWriter(proto_out)
+                write_cgs1(writer, meta, arrays, stars)
+                meta = arrays = stars = stats = None
+                rss_mb, recycle = post_request_cleanup()
+                writer.finish()
+                write_json_line({"ok": True, "rss_mb": rss_mb, "recycle": recycle})
+                proto_out.flush()
+                if recycle:
+                    break
+                continue
+
+            write_json_line({
+                "ok": False,
+                "error": f"unknown bridge worker op: {op}",
+                "rss_mb": _current_rss_mb(),
+                "recycle": False,
+            })
+            proto_out.flush()
+    except BrokenPipeError:
+        return 0
+    finally:
+        try:
+            proto_out.close()
+        except Exception:
+            pass
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="HaloSight zero-copy multi-file HDF5/NPZ simulation bridge"
@@ -3224,6 +3508,17 @@ def main() -> int:
         "--inspect-daemon",
         action="store_true",
         help="Persistent line-delimited JSON-RPC stdin/stdout header inspection worker",
+    )
+    parser.add_argument(
+        "--bridge-worker",
+        action="store_true",
+        help="Persistent framed binary stdin/stdout worker for HDF5 loads and deferred star hsml",
+    )
+    parser.add_argument(
+        "--max-idle-rss-mb",
+        type=float,
+        default=None,
+        help="Recycle --bridge-worker after a request if post-GC idle RSS exceeds this MiB ceiling (0 disables)",
     )
     parser.add_argument(
         "--max-cells",
@@ -3302,6 +3597,9 @@ def main() -> int:
         help="Optional Unix domain socket path for binary CGS1 v2 streaming",
     )
     args = parser.parse_args(_attach_signed_lists(sys.argv[1:], ("--center", "--bbox")))
+
+    if args.bridge_worker:
+        return _run_bridge_worker(_resolve_max_idle_rss_mb(args.max_idle_rss_mb))
 
     if args.inspect_daemon:
         try:

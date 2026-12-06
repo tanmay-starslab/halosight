@@ -17,6 +17,9 @@
 //!   updates on its own.
 //! - Progress is reported as real phases (step k of n) plus uv's own output lines. The op log is
 //!   kept on disk (`<root>/ops/<op>.ndjson`), so a client that reconnects resumes the stream.
+//! - Each group takes an exclusive advisory lock (`<root>/locks/<group>.lock`) for the lifetime
+//!   of an operation, so `status` sweeps, `remove`, `clear_cache` and competing `start` calls in
+//!   other processes (or racing within this process) never delete an active staging dir.
 
 use crate::AppState;
 use axum::{
@@ -688,6 +691,39 @@ pub enum NetCheck {
     Fixed(Result<(), String>),
 }
 
+enum LockError {
+    Busy,
+    Io(std::io::Error),
+}
+
+struct GroupLock {
+    file: std::fs::File,
+}
+
+impl Drop for GroupLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+fn try_lock_file(path: &Path) -> Result<GroupLock, LockError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(LockError::Io)?;
+    }
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(path)
+        .map_err(LockError::Io)?;
+    match file.try_lock() {
+        Ok(()) => Ok(GroupLock { file }),
+        Err(std::fs::TryLockError::WouldBlock) => Err(LockError::Busy),
+        Err(std::fs::TryLockError::Error(e)) => Err(LockError::Io(e)),
+    }
+}
+
 pub struct Op {
     pub id: String,
     pub group: String,
@@ -778,6 +814,41 @@ impl EnvsManager {
 
     fn group_dir(&self, id: &str) -> Option<PathBuf> {
         Some(self.root.as_ref()?.join("envs").join(id))
+    }
+
+    fn lock_path(&self, id: &str) -> Option<PathBuf> {
+        Some(self.root.as_ref()?.join("locks").join(format!("{id}.lock")))
+    }
+
+    fn try_lock_group(&self, group: &str) -> Result<GroupLock, LockError> {
+        let Some(path) = self.lock_path(group) else {
+            return Err(LockError::Io(std::io::Error::other("no root")));
+        };
+        try_lock_file(&path)
+    }
+
+    fn try_lock_all_groups(&self) -> Result<Vec<GroupLock>, LockError> {
+        let Some(root) = self.root.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let mut paths: std::collections::BTreeSet<PathBuf> = self
+            .groups
+            .iter()
+            .filter_map(|g| self.lock_path(&g.id))
+            .collect();
+        if let Ok(rd) = std::fs::read_dir(root.join("locks")) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if p.extension().and_then(|s| s.to_str()) == Some("lock") && p.is_file() {
+                    paths.insert(p);
+                }
+            }
+        }
+        let mut locks = Vec::with_capacity(paths.len());
+        for p in paths {
+            locks.push(try_lock_file(&p)?);
+        }
+        Ok(locks)
     }
 
     fn read_pointer(&self, id: &str, file: &str) -> Option<String> {
@@ -1068,14 +1139,25 @@ impl EnvsManager {
 
     /// Delete env dirs that neither `current` nor `previous` names (leftovers of a crash).
     fn sweep(&self, group: &str) {
-        let Some(gdir) = self.group_dir(group) else {
+        let Some(gdir) = self.group_dir(group).filter(|d| d.is_dir()) else {
             return;
         };
+        let Ok(_lock) = self.try_lock_group(group) else {
+            return;
+        };
+        if self.active_op(group).is_some() {
+            return;
+        }
+        self.sweep_locked(&gdir, group);
+    }
+
+    /// Inner sweep; caller must hold the group lock (and know no op is running on `group`).
+    fn sweep_locked(&self, gdir: &Path, group: &str) {
         let keep = [
             self.read_pointer(group, "current"),
             self.read_pointer(group, "previous"),
         ];
-        let Ok(rd) = std::fs::read_dir(&gdir) else {
+        let Ok(rd) = std::fs::read_dir(gdir) else {
             return;
         };
         for e in rd.flatten() {
@@ -1092,6 +1174,8 @@ impl EnvsManager {
             .clone()
             .ok_or("No app data directory: set CGS_ENVS_DIR")?;
         std::fs::create_dir_all(root.join("ops"))
+            .map_err(|e| format!("Cannot create {}: {e}", root.display()))?;
+        std::fs::create_dir_all(root.join("locks"))
             .map_err(|e| format!("Cannot create {}: {e}", root.display()))?;
         #[cfg(unix)]
         {
@@ -1268,7 +1352,7 @@ impl EnvsManager {
             .await
             .map_err(|e| (StatusCode::SERVICE_UNAVAILABLE, e))?;
 
-        let op = {
+        let (op, group_lock) = {
             let mut ops = self
                 .ops
                 .lock()
@@ -1289,6 +1373,21 @@ impl EnvsManager {
                     "Two environment operations are already running.".into(),
                 ));
             }
+            let group_lock = match self.try_lock_group(group) {
+                Ok(l) => l,
+                Err(LockError::Busy) => {
+                    return Err((
+                        StatusCode::CONFLICT,
+                        format!("An operation on {group} is already running."),
+                    ));
+                }
+                Err(LockError::Io(e)) => {
+                    return Err((
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("Cannot lock environment {group}: {e}"),
+                    ));
+                }
+            };
             ops.retain(|_, o| !o.finished.load(Ordering::SeqCst));
             let op = Arc::new(Op {
                 id: self.new_op_id(),
@@ -1298,7 +1397,7 @@ impl EnvsManager {
                 finished: AtomicBool::new(false),
             });
             ops.insert(op.id.clone(), op.clone());
-            op
+            (op, group_lock)
         };
         let log_path = root.join("ops").join(format!("{}.ndjson", op.id));
         let log = std::fs::OpenOptions::new()
@@ -1314,7 +1413,7 @@ impl EnvsManager {
             })?;
         let mgr = self.clone();
         let op_id = op.id.clone();
-        tokio::spawn(async move { mgr.run_op(op, spec, uv, bootstrap, log).await });
+        tokio::spawn(async move { mgr.run_op(op, spec, uv, bootstrap, log, group_lock).await });
         Ok(op_id)
     }
 
@@ -1325,6 +1424,7 @@ impl EnvsManager {
         uv: Option<PathBuf>,
         bootstrap: Option<UvPin>,
         mut log: std::fs::File,
+        group_lock: GroupLock,
     ) {
         let mut frame = |v: Value| {
             let _ = writeln!(log, "{v}");
@@ -1416,6 +1516,7 @@ impl EnvsManager {
                 frame(json!({ "t": "done", "ok": false, "cancelled": cancelled, "error": err }));
             }
         }
+        drop(group_lock);
         op.finished.store(true, Ordering::SeqCst);
     }
 
@@ -1431,7 +1532,7 @@ impl EnvsManager {
         if let Some(old) = old.filter(|o| o != dir_name) {
             std::fs::write(gdir.join("previous"), old)?;
         }
-        self.sweep(group);
+        self.sweep_locked(&gdir, group);
         Ok(())
     }
 
@@ -1458,6 +1559,24 @@ impl EnvsManager {
                 format!("An operation on {group} is running."),
             ));
         }
+        let has_dir = self.group_dir(group).is_some_and(|d| d.is_dir());
+        let has_lock = self.lock_path(group).is_some_and(|p| p.exists());
+        if !has_dir && !has_lock {
+            return Ok(0);
+        }
+        let _lock = self.try_lock_group(group).map_err(|e| match e {
+            LockError::Busy => (
+                StatusCode::CONFLICT,
+                format!("An operation on {group} is running."),
+            ),
+            LockError::Io(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+        })?;
+        if self.active_op(group).is_some() {
+            return Err((
+                StatusCode::CONFLICT,
+                format!("An operation on {group} is running."),
+            ));
+        }
         let Some(gdir) = self.group_dir(group).filter(|d| d.is_dir()) else {
             return Ok(0);
         };
@@ -1469,25 +1588,40 @@ impl EnvsManager {
 
     /// Clear uv's download cache (never the managed Python or the envs).
     pub fn clear_cache(&self) -> Result<u64, (StatusCode, String)> {
-        if self
-            .ops
-            .lock()
-            .map(|o| o.values().any(|o| !o.finished.load(Ordering::SeqCst)))
-            .unwrap_or(true)
-        {
+        let has_running = |ops: &Mutex<HashMap<String, Arc<Op>>>| {
+            ops.lock()
+                .map(|o| o.values().any(|o| !o.finished.load(Ordering::SeqCst)))
+                .unwrap_or(true)
+        };
+        if has_running(&self.ops) {
             return Err((
                 StatusCode::CONFLICT,
                 "An environment operation is running.".into(),
             ));
         }
-        let Some(cache) = self
-            .root
-            .as_ref()
-            .map(|r| r.join("cache"))
-            .filter(|d| d.is_dir())
-        else {
+        let Some(root) = self.root.as_ref().filter(|r| r.is_dir()) else {
             return Ok(0);
         };
+        if !root.join("cache").is_dir() && !root.join("locks").is_dir() {
+            return Ok(0);
+        }
+        let _locks = self.try_lock_all_groups().map_err(|e| match e {
+            LockError::Busy => (
+                StatusCode::CONFLICT,
+                "An environment operation is running.".into(),
+            ),
+            LockError::Io(err) => (StatusCode::INTERNAL_SERVER_ERROR, err.to_string()),
+        })?;
+        if has_running(&self.ops) {
+            return Err((
+                StatusCode::CONFLICT,
+                "An environment operation is running.".into(),
+            ));
+        }
+        let cache = root.join("cache");
+        if !cache.is_dir() {
+            return Ok(0);
+        }
         let freed = dir_size(&cache);
         std::fs::remove_dir_all(&cache)
             .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, e.to_string()))?;
