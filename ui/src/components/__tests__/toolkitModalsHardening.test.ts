@@ -178,14 +178,13 @@ describe('Wave 48E Toolkit Modals — Race Guards, Leak Cleanup, and WCAG 2.2 A1
         /setAttribute\('aria-hidden',\s*'false'\)/,
         `${file} must set aria-hidden="false" when open`,
       );
-      assert.match(
-        src,
-        /document\.activeElement|new ModalFocusTrap/,
-        `${file} must capture document.activeElement (directly or via ModalFocusTrap) before opening`,
+      const usesFocusTrap = /new ModalFocusTrap/.test(src) && /focusTrap\?\.deactivate/.test(src);
+      assert.ok(
+        usesFocusTrap || /document\.activeElement/.test(src),
+        `${file} must capture document.activeElement before opening (directly or via ModalFocusTrap)`,
       );
-      assert.match(
-        src,
-        /\.focus\(\)|new ModalFocusTrap/,
+      assert.ok(
+        usesFocusTrap || /\.focus\(\)/.test(src),
         `${file} must move focus into the dialog and restore focus on close (directly or via ModalFocusTrap)`,
       );
     }
