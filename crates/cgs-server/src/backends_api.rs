@@ -53,6 +53,7 @@ pub const UPSTREAM_EXEC_BACKENDS: &[&str] = &[
     "powderday",
     "radmc3d",
     "radex",
+    "rockstar",
     "agama",
     "gala",
     "galpy",
@@ -139,6 +140,7 @@ pub const KNOWN_BACKEND_IDS: &[&str] = &[
     "pynbody-tangos",
     "ramses",
     "rockstar",
+    "ytree",
     "swift",
     "emcee",
     "dynesty",
@@ -647,96 +649,70 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
                     | "rascas"
                     | "thor"
             );
-            let (binary_name, resolved_pip, install_cmd, upgrade_cmd, mamba_cmd) = if is_binary {
-                match *id {
-                    "cloudy" => (
-                        Some("cloudy".to_string()),
-                        String::new(),
-                        "mamba install -c conda-forge cloudy".to_string(),
-                        "mamba update -c conda-forge cloudy".to_string(),
-                        "mamba install -c conda-forge cloudy".to_string(),
-                    ),
-                    "skirt" => (
-                        Some("skirt".to_string()),
-                        String::new(),
-                        "mamba install -c conda-forge skirt".to_string(),
-                        "mamba update -c conda-forge skirt".to_string(),
-                        "mamba install -c conda-forge skirt".to_string(),
-                    ),
-                    "radmc3d" => (
-                        Some("radmc3d".to_string()),
-                        String::new(),
-                        "mamba install -c conda-forge radmc3d".to_string(),
-                        "mamba update -c conda-forge radmc3d".to_string(),
-                        "mamba install -c conda-forge radmc3d".to_string(),
-                    ),
-                    "vpfit" => (
-                        Some("vpfit".to_string()),
-                        String::new(),
-                        "No conda/pip package: build VPFIT v12+ from source (https://people.ast.cam.ac.uk/~rfc/vpfit.html)".to_string(),
-                        "No conda/pip package: build VPFIT v12+ from source (https://people.ast.cam.ac.uk/~rfc/vpfit.html)".to_string(),
-                        "No conda/pip package: build VPFIT v12+ from source (https://people.ast.cam.ac.uk/~rfc/vpfit.html)".to_string(),
-                    ),
-                    "galfit" => (
-                        Some("galfit".to_string()),
-                        String::new(),
-                        "Install GALFIT binary (https://users.obs.carnegiescience.edu/peng/work/galfit/galfit.html)".to_string(),
-                        "Install GALFIT binary (https://users.obs.carnegiescience.edu/peng/work/galfit/galfit.html)".to_string(),
-                        "Install GALFIT binary (https://users.obs.carnegiescience.edu/peng/work/galfit/galfit.html)".to_string(),
-                    ),
-                    "xspec" => (
-                        Some("xspec".to_string()),
-                        String::new(),
-                        "Install HEASoft / XSPEC (https://heasarc.gsfc.nasa.gov/lheasoft/)".to_string(),
-                        "Install HEASoft / XSPEC (https://heasarc.gsfc.nasa.gov/lheasoft/)".to_string(),
-                        "Install HEASoft / XSPEC (https://heasarc.gsfc.nasa.gov/lheasoft/)".to_string(),
-                    ),
-                    "rascas" => (
-                        Some("rascas".to_string()),
-                        String::new(),
-                        "No pip package: build RASCAS from source".to_string(),
-                        "No pip package: build RASCAS from source".to_string(),
-                        "No pip package: build RASCAS from source".to_string(),
-                    ),
-                    "thor" => (
-                        Some("thor".to_string()),
-                        String::new(),
-                        "No pip package: build THOR from source (https://github.com/cbyrohl/thor)".to_string(),
-                        "No pip package: build THOR from source (https://github.com/cbyrohl/thor)".to_string(),
-                        "No pip package: build THOR from source (https://github.com/cbyrohl/thor)".to_string(),
-                    ),
-                    _ => (
-                        Some((*id).to_string()),
-                        String::new(),
-                        format!("Build {id} binary from upstream source"),
-                        format!("Build {id} binary from upstream source"),
-                        format!("Build {id} binary from upstream source"),
-                    ),
-                }
-            } else if *id == "powderday" {
-                (
-                    None,
-                    pip_package.clone(),
-                    "pip install git+https://github.com/dnarayanan/powderday.git fsps hyperion".to_string(),
-                    "pip install --upgrade git+https://github.com/dnarayanan/powderday.git fsps hyperion".to_string(),
-                    "pip install git+https://github.com/dnarayanan/powderday.git fsps hyperion".to_string(),
-                )
-            } else if *id == "smart" {
-                (
-                    None,
-                    pip_package.clone(),
+            let binary_name = if is_binary { Some((*id).to_string()) } else { None };
+            let resolved_pip = if is_binary { String::new() } else { pip_package.clone() };
+            let (install_cmd, upgrade_cmd, mamba_cmd) = match *id {
+                "cloudy" => (
+                    "mamba install -c conda-forge cloudy".to_string(),
+                    "mamba update -c conda-forge cloudy".to_string(),
+                    "mamba install -c conda-forge cloudy".to_string(),
+                ),
+                "rockstar" => (
+                    "mamba install -c conda-forge rockstar".to_string(),
+                    "mamba update -c conda-forge rockstar".to_string(),
+                    "mamba install -c conda-forge rockstar".to_string(),
+                ),
+                "vpfit" => (
+                    "No conda/pip package: build VPFIT v12+ from source (https://people.ast.cam.ac.uk/~rfc/vpfit.html)".to_string(),
+                    "No conda/pip package: build VPFIT v12+ from source (https://people.ast.cam.ac.uk/~rfc/vpfit.html)".to_string(),
+                    format!("mamba install -c conda-forge {pip_package}"),
+                ),
+                "powderday" => (
+                    "pip install git+https://github.com/dnarayanan/powderday.git fsps hyperion"
+                        .to_string(),
+                    "pip install --upgrade git+https://github.com/dnarayanan/powderday.git fsps hyperion"
+                        .to_string(),
+                    "pip install git+https://github.com/dnarayanan/powderday.git fsps hyperion"
+                        .to_string(),
+                ),
+                "skirt" => (
+                    "mamba install -c conda-forge skirt".to_string(),
+                    "mamba update -c conda-forge skirt".to_string(),
+                    "mamba install -c conda-forge skirt".to_string(),
+                ),
+                "radmc3d" => (
+                    "mamba install -c conda-forge radmc3d".to_string(),
+                    "mamba update -c conda-forge radmc3d".to_string(),
+                    "mamba install -c conda-forge radmc3d".to_string(),
+                ),
+                "rascas" => (
+                    "No pip package: build RASCAS from source".to_string(),
+                    format!("pip install --upgrade {pip_package}"),
+                    format!("mamba install -c conda-forge {pip_package}"),
+                ),
+                "thor" => (
+                    "No pip package: build THOR from source (https://github.com/cbyrohl/thor)"
+                        .to_string(),
+                    "No pip package: build THOR from source (https://github.com/cbyrohl/thor)"
+                        .to_string(),
+                    "No pip package: build THOR from source (https://github.com/cbyrohl/thor)"
+                        .to_string(),
+                ),
+                "smart" => (
                     "No pip package: install SMART from https://github.com/ch-var/SMART (not distributed on PyPI)".to_string(),
                     "No pip package: update SMART from https://github.com/ch-var/SMART".to_string(),
                     "No pip package: install SMART from https://github.com/ch-var/SMART".to_string(),
-                )
-            } else {
-                (
-                    None,
-                    pip_package.clone(),
+                ),
+                _ if is_binary => (
+                    format!("mamba install -c conda-forge {pip_package}"),
+                    format!("mamba update -c conda-forge {pip_package}"),
+                    format!("mamba install -c conda-forge {pip_package}"),
+                ),
+                _ => (
                     format!("pip install {pip_package}"),
                     format!("pip install --upgrade {pip_package}"),
                     format!("mamba install -c conda-forge {pip_package}"),
-                )
+                ),
             };
             BackendPackageStatus {
                 id: (*id).to_string(),
@@ -744,6 +720,7 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
                     "yt" | "trident" => "trident-yt".to_string(),
                     "gala" | "galpy" => "galpy-gala".to_string(),
                     "emcee" | "dynesty" => "emcee-dynesty".to_string(),
+                    "ytree" => "rockstar".to_string(),
                     "radmc3d" => "skirt".to_string(),
                     "astropy" | "scipy" => "core".to_string(),
                     other => other.to_string(),

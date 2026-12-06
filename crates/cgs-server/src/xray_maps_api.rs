@@ -148,6 +148,32 @@ pub(crate) fn resolve_camera(
     }
 }
 
+fn bad_request(msg: impl Into<String>) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(serde_json::json!({ "error": msg.into() })),
+    )
+        .into_response()
+}
+
+fn validate_opt_positive(name: &str, v: Option<f64>) -> Result<(), Response> {
+    if let Some(val) = v {
+        if !val.is_finite() || val <= 0.0 {
+            return Err(bad_request(format!("{name} must be a finite positive number")));
+        }
+    }
+    Ok(())
+}
+
+fn validate_opt_finite(name: &str, v: Option<f64>) -> Result<(), Response> {
+    if let Some(val) = v {
+        if !val.is_finite() {
+            return Err(bad_request(format!("{name} must be a finite number")));
+        }
+    }
+    Ok(())
+}
+
 fn resolve_half_extent(snapshot: &GasSnapshot, req_half: Option<f64>) -> f64 {
     if let Some(h) = req_half {
         if h.is_finite() && h > 0.0 {
@@ -339,14 +365,13 @@ pub async fn projections_map_handler(
     let size = req.size.unwrap_or(256).clamp(32, 512);
     let dep_name = req.deposition.as_deref().unwrap_or("fast");
     let Some(deposition) = Deposition::from_name(dep_name) else {
-        return (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({
-                "error": format!("Unsupported deposition '{dep_name}' (fast, exact_cubic, exact_wendland)")
-            })),
-        )
-            .into_response();
+        return bad_request(format!(
+            "Unsupported deposition '{dep_name}' (fast, exact_cubic, exact_wendland)"
+        ));
     };
+    if let Err(resp) = validate_opt_positive("half_extent_kpc", req.half_extent_kpc) {
+        return resp;
+    }
     let requested_active = req
         .demo_scale
         .as_deref()
@@ -441,15 +466,27 @@ pub async fn projections_fits_handler(
     let size = req.size.unwrap_or(256).clamp(32, 512);
     let dep_name = req.deposition.as_deref().unwrap_or("fast");
     let Some(deposition) = Deposition::from_name(dep_name) else {
+        return bad_request(format!(
+            "Unsupported deposition '{dep_name}' (fast, exact_cubic, exact_wendland)"
+        ));
+    };
+    if let Err(resp) = validate_opt_positive("half_extent_kpc", req.half_extent_kpc) {
+        return resp;
+    }
+    let requested_active = req
+        .demo_scale
+        .as_deref()
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("active"));
+    let (loaded, source) = resolve_target_snapshot(&state, req.demo_scale.as_deref());
+    if requested_active && source != "active" {
         return (
-            StatusCode::BAD_REQUEST,
+            StatusCode::CONFLICT,
             Json(serde_json::json!({
-                "error": format!("Unsupported deposition '{dep_name}' (fast, exact_cubic, exact_wendland)")
+                "error": "No active snapshot loaded; load a snapshot or select a demo halo (icm / cgm)"
             })),
         )
             .into_response();
-    };
-    let (loaded, _source) = resolve_target_snapshot(&state, req.demo_scale.as_deref());
+    }
     let view = req.view.clone();
     let half_req = req.half_extent_kpc;
     let right = req.right;
@@ -722,6 +759,18 @@ pub async fn xray_microcalorimeter_handler(
         _ => XrayLineComplex::FeXXV,
     };
 
+    if let Err(resp) = validate_opt_finite("x_kpc", req.x_kpc) {
+        return resp;
+    }
+    if let Err(resp) = validate_opt_finite("y_kpc", req.y_kpc) {
+        return resp;
+    }
+    if let Err(resp) = validate_opt_positive("half_extent_kpc", req.half_extent_kpc) {
+        return resp;
+    }
+    if let Err(resp) = validate_opt_positive("aperture_kpc", req.aperture_kpc) {
+        return resp;
+    }
     let requested_active = req
         .demo_scale
         .as_deref()
@@ -736,8 +785,8 @@ pub async fn xray_microcalorimeter_handler(
         )
             .into_response();
     }
-    let x_kpc = req.x_kpc.filter(|v| v.is_finite()).unwrap_or(0.0);
-    let y_kpc = req.y_kpc.filter(|v| v.is_finite()).unwrap_or(0.0);
+    let x_kpc = req.x_kpc.unwrap_or(0.0);
+    let y_kpc = req.y_kpc.unwrap_or(0.0);
     let view = req.view.clone();
     let half_req = req.half_extent_kpc;
     let aperture_req = req.aperture_kpc;
@@ -776,7 +825,7 @@ pub async fn xray_microcalorimeter_handler(
             center[1] + x_kpc * camera.right[1] + y_kpc * camera.up[1] - half_extent * camera.los[1],
             center[2] + x_kpc * camera.right[2] + y_kpc * camera.up[2] - half_extent * camera.los[2],
         ];
-        let ray_res = loaded.index.cast_ray(
+        let ray_res = loaded.index.cast_ray_periodic(
             snap,
             &RaySpec {
                 origin_kpc: ray_origin,
@@ -1233,6 +1282,306 @@ mod tests {
         assert!(
             (r_outer_kpc - half_extent).abs() < 1e-6,
             "r_rvir_edges * rvir_kpc ({r_outer_kpc}) should recover half_extent_kpc ({half_extent})"
+        );
+    }
+
+    async fn post_json(
+        router: axum::Router,
+        uri: &str,
+        body: serde_json::Value,
+        accept: Option<&str>,
+    ) -> (StatusCode, axum::http::HeaderMap, axum::body::Bytes) {
+        let mut builder = Request::builder()
+            .method("POST")
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json");
+        if let Some(a) = accept {
+            builder = builder.header(header::ACCEPT, a);
+        }
+        let resp = router
+            .oneshot(builder.body(Body::from(body.to_string())).unwrap())
+            .await
+            .unwrap();
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, headers, bytes)
+    }
+
+    #[tokio::test]
+    async fn test_api_projections_map_all_kinds_exact_deposition_binary_and_errors() {
+        // 1. Every ProjectionMapKind including xray_sb alias, xray_hard, t_sl, ksz, hi_column, hi_moment1, n_ovi
+        let (st, _, bytes) = post_json(
+            test_router(),
+            "/api/projections/map",
+            serde_json::json!({
+                "maps": [
+                    "xray_sb", "xray_hard", "t_sl", "compton_y",
+                    "ksz", "frb_dm", "faraday_rm", "hi_column",
+                    "hi_moment1", "n_ovi"
+                ],
+                "size": 32,
+                "view": "face",
+                "demo_scale": "cgm",
+                "deposition": "exact_cubic"
+            }),
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["deposition"], "exact_cubic");
+        let maps = json["maps"].as_array().unwrap();
+        assert_eq!(maps.len(), 10);
+        let kinds: Vec<&str> = maps.iter().map(|m| m["kind"].as_str().unwrap()).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                "xray_soft",
+                "xray_hard",
+                "t_sl",
+                "compton_y",
+                "ksz",
+                "frb_dm",
+                "faraday_rm",
+                "hi_column",
+                "hi_moment1",
+                "n_ovi",
+            ]
+        );
+
+        // 2. exact_wendland deposition + Accept: application/x-cgs-bin binary parity
+        let bin_req = serde_json::json!({
+            "maps": ["xray_sb", "xray_hard", "hi_column"],
+            "size": 32,
+            "view": "face",
+            "demo_scale": "icm",
+            "deposition": "exact_wendland"
+        });
+        let (st_json, _, b_json) =
+            post_json(test_router(), "/api/projections/map", bin_req.clone(), None).await;
+        let (st_bin, hdr_bin, b_bin) = post_json(
+            test_router(),
+            "/api/projections/map",
+            bin_req,
+            Some("application/x-cgs-bin"),
+        )
+        .await;
+        assert_eq!(st_json, StatusCode::OK);
+        assert_eq!(st_bin, StatusCode::OK);
+        assert_eq!(
+            hdr_bin.get(header::CONTENT_TYPE).unwrap(),
+            "application/x-cgs-bin"
+        );
+        let v_json: serde_json::Value = serde_json::from_slice(&b_json).unwrap();
+        let v_bin = crate::binary_payload::tests::decode(&b_bin);
+        assert_eq!(v_json["deposition"], "exact_wendland");
+        assert_eq!(v_bin["deposition"], "exact_wendland");
+        assert_eq!(v_json["maps"].as_array().unwrap().len(), 3);
+        assert_eq!(v_bin["maps"].as_array().unwrap().len(), 3);
+        let arr_j = v_json["maps"][0]["values"].as_array().unwrap();
+        let arr_b = v_bin["maps"][0]["values"].as_array().unwrap();
+        assert_eq!(arr_j.len(), arr_b.len());
+        for (a, b) in arr_j.iter().zip(arr_b.iter()) {
+            let fa = a.as_f64().unwrap();
+            let fb = b.as_f64().unwrap();
+            assert!(((fa - fb) / fa.abs().max(1e-38)).abs() < 1e-6);
+        }
+
+        // 3. 409 Conflict when demo_scale == "active" with no loaded snapshot
+        let (st_409, _, _) = post_json(
+            test_router(),
+            "/api/projections/map",
+            serde_json::json!({ "maps": ["xray_sb"], "demo_scale": "active" }),
+            None,
+        )
+        .await;
+        assert_eq!(st_409, StatusCode::CONFLICT);
+
+        // 4. 400 Bad Request validation paths
+        let too_many: Vec<String> = vec![
+            "xray_soft", "xray_hard", "t_sl", "compton_y", "ksz", "frb_dm",
+            "faraday_rm", "hi_column", "hi_moment1", "n_ovi", "n_civ", "n_mgii",
+            "n_nv",
+        ]
+        .into_iter()
+        .map(String::from)
+        .collect();
+        for bad_body in [
+            serde_json::json!({ "maps": ["nonexistent_map"], "demo_scale": "icm" }),
+            serde_json::json!({ "maps": too_many, "demo_scale": "icm" }),
+            serde_json::json!({ "maps": ["xray_soft"], "deposition": "bogus", "demo_scale": "icm" }),
+            serde_json::json!({ "maps": ["xray_soft"], "model": "bogus-model", "demo_scale": "icm" }),
+            serde_json::json!({ "maps": ["xray_soft"], "half_extent_kpc": 0.0, "demo_scale": "icm" }),
+            serde_json::json!({ "maps": ["xray_soft"], "half_extent_kpc": -10.0, "demo_scale": "icm" }),
+        ] {
+            let (st_bad, _, _) =
+                post_json(test_router(), "/api/projections/map", bad_body, None).await;
+            assert_eq!(st_bad, StatusCode::BAD_REQUEST);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_api_projections_fits_xray_sb_hard_active_conflict_and_validation() {
+        // 1. 409 Conflict on demo_scale="active" with no active snapshot loaded
+        let (st_409, _, _) = post_json(
+            test_router(),
+            "/api/projections/fits",
+            serde_json::json!({
+                "map": "xray_soft",
+                "size": 32,
+                "demo_scale": "active"
+            }),
+            None,
+        )
+        .await;
+        assert_eq!(st_409, StatusCode::CONFLICT);
+
+        // 2. xray_sb, xray_soft, and xray_hard FITS export roundtrip with proper BUNIT
+        for (req_name, canon_id) in [
+            ("xray_sb", "xray_soft"),
+            ("xray_soft", "xray_soft"),
+            ("xray_hard", "xray_hard"),
+        ] {
+            let (st, hdrs, bytes) = post_json(
+                test_router(),
+                "/api/projections/fits",
+                serde_json::json!({
+                    "map": req_name,
+                    "size": 32,
+                    "view": "face",
+                    "demo_scale": "icm"
+                }),
+                None,
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "failed for {req_name}");
+            let disp = hdrs
+                .get(header::CONTENT_DISPOSITION)
+                .unwrap()
+                .to_str()
+                .unwrap();
+            assert!(disp.contains(&format!("cgs_{canon_id}.fits")), "{disp}");
+            let summary = cgs_core::fits_export::inspect_fits_header(&bytes).unwrap();
+            assert_eq!(summary.bunit, "erg s^-1 cm^-2 arcmin^-2");
+            assert_eq!(summary.axes, vec![32, 32]);
+            let cube = parse_fits_cube_from_bytes(&bytes).unwrap();
+            assert_eq!((cube.nx, cube.ny, cube.nz), (32, 32, 1));
+            assert!(cube.vmax > 0.0);
+        }
+
+        // 3. 400 Bad Request validation paths
+        for bad_body in [
+            serde_json::json!({ "map": "bogus_map", "demo_scale": "icm" }),
+            serde_json::json!({ "map": "xray_soft", "deposition": "bogus", "demo_scale": "icm" }),
+            serde_json::json!({ "map": "xray_soft", "model": "bogus", "demo_scale": "icm" }),
+            serde_json::json!({ "map": "xray_soft", "half_extent_kpc": 0.0, "demo_scale": "icm" }),
+            serde_json::json!({ "map": "xray_soft", "half_extent_kpc": -5.0, "demo_scale": "icm" }),
+        ] {
+            let (st_bad, _, _) =
+                post_json(test_router(), "/api/projections/fits", bad_body, None).await;
+            assert_eq!(st_bad, StatusCode::BAD_REQUEST);
+        }
+    }
+
+    #[tokio::test]
+    async fn test_api_xray_microcalorimeter_geometry_validation_fe_k_and_periodic_beam() {
+        // 1. 400 Bad Request on non-positive half_extent_kpc or aperture_kpc
+        for bad_body in [
+            serde_json::json!({ "half_extent_kpc": 0.0, "demo_scale": "icm" }),
+            serde_json::json!({ "half_extent_kpc": -10.0, "demo_scale": "icm" }),
+            serde_json::json!({ "aperture_kpc": 0.0, "demo_scale": "icm" }),
+            serde_json::json!({ "aperture_kpc": -2.5, "demo_scale": "icm" }),
+        ] {
+            let (st, _, _) =
+                post_json(test_router(), "/api/xray/microcalorimeter", bad_body, None).await;
+            assert_eq!(st, StatusCode::BAD_REQUEST);
+        }
+
+        // 2. "fe_k" alias accepted and mapped to FeXXV
+        let (st_fek, _, b_fek) = post_json(
+            test_router(),
+            "/api/xray/microcalorimeter",
+            serde_json::json!({
+                "instrument": "XRISM",
+                "line_complex": "fe_k",
+                "demo_scale": "icm"
+            }),
+            None,
+        )
+        .await;
+        assert_eq!(st_fek, StatusCode::OK);
+        let j_fek: serde_json::Value = serde_json::from_slice(&b_fek).unwrap();
+        assert_eq!(j_fek["line_complex"], "FeXXV");
+
+        // 3. Periodic seam invariance for both beam extraction and multi-messenger SALSA sightline
+        let box_l = 100.0_f64;
+        let build_periodic = |center: [f64; 3]| {
+            let mut snap = cgs_core::snapshot::GasSnapshot::generate_synthetic_icm(4 * 4 * 4, 55);
+            snap.meta.periodic = true;
+            snap.meta.box_size_kpc = box_l;
+            snap.meta.center_kpc = center;
+            snap.meta.rvir_kpc = 20.0;
+            snap.sfr_msun_yr.fill(0.0);
+            for i in 0..snap.len() {
+                let lx = ((i % 4) as f64 - 1.5) * 25.0;
+                let ly = (((i / 4) % 4) as f64 - 1.5) * 25.0;
+                let lz = ((i / 16) as f64 - 1.5) * 25.0;
+                snap.x_kpc[i] = (lx + center[0]).rem_euclid(box_l) as f32;
+                snap.y_kpc[i] = (ly + center[1]).rem_euclid(box_l) as f32;
+                snap.z_kpc[i] = (lz + center[2]).rem_euclid(box_l) as f32;
+                snap.nh_cm3[i] = 1.0e-3;
+                snap.ne_cm3[i] = 1.16e-3;
+                snap.temp_k[i] = 3.0e7;
+                snap.metallicity_zsun[i] = 0.5;
+            }
+            snap
+        };
+        let state_c = AppState::new(
+            "nonexistent-ui-dir",
+            crate::test_temp::unique_test_dir("cgs-periodic-xray-c"),
+        );
+        state_c.load_snapshot_blocking(build_periodic([50.0, 50.0, 50.0]), "centered".into());
+        let state_s = AppState::new(
+            "nonexistent-ui-dir",
+            crate::test_temp::unique_test_dir("cgs-periodic-xray-s"),
+        );
+        state_s.load_snapshot_blocking(build_periodic([2.0, 98.0, 2.0]), "seam".into());
+
+        let req_body = serde_json::json!({
+            "instrument": "xrism_resolve",
+            "line_complex": "FeXXV",
+            "view": "xy",
+            "half_extent_kpc": 25.0,
+            "aperture_kpc": 20.0,
+            "demo_scale": "active"
+        });
+        let (st_c, _, b_c) = post_json(
+            build_router(state_c),
+            "/api/xray/microcalorimeter",
+            req_body.clone(),
+            None,
+        )
+        .await;
+        let (st_s, _, b_s) =
+            post_json(build_router(state_s), "/api/xray/microcalorimeter", req_body, None).await;
+        assert_eq!(st_c, StatusCode::OK);
+        assert_eq!(st_s, StatusCode::OK);
+        let jc: serde_json::Value = serde_json::from_slice(&b_c).unwrap();
+        let js: serde_json::Value = serde_json::from_slice(&b_s).unwrap();
+        let dm_c = jc["beam_dm_pc_cm3"].as_f64().unwrap();
+        let dm_s = js["beam_dm_pc_cm3"].as_f64().unwrap();
+        assert!(dm_c > 0.0);
+        assert!(
+            ((dm_c - dm_s) / dm_c).abs() < 1e-6,
+            "periodic seam beam_dm mismatch: {dm_c} vs {dm_s}"
+        );
+        let lx_c = jc["lx_soft_erg_s"].as_f64().unwrap();
+        let lx_s = js["lx_soft_erg_s"].as_f64().unwrap();
+        assert!(lx_c > 0.0);
+        assert!(
+            ((lx_c - lx_s) / lx_c).abs() < 1e-6,
+            "periodic seam lx_soft mismatch: {lx_c} vs {lx_s}"
         );
     }
 }

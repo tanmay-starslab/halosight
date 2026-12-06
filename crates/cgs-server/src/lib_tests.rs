@@ -11281,6 +11281,7 @@ with h5py.File(path, "w") as f:
 
         // Authenticated GET / returns 404 Not Found (no static ui_dir mounted).
         let auth_resp = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .uri("/")
@@ -11292,6 +11293,31 @@ with h5py.File(path, "w") as f:
             .await
             .unwrap();
         assert_eq!(auth_resp.status(), StatusCode::NOT_FOUND);
+
+        // /docs and /docs/ still serve the documentation portal on the UI-less embedded server
+        // and inject cgs-workbench-available=0 so standalone pop-out windows never link to 404 /.
+        for uri in ["/docs", "/docs/"] {
+            let docs_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header("host", "127.0.0.1:8790")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(docs_resp.status(), StatusCode::OK, "GET {uri} must succeed");
+            let body = axum::body::to_bytes(docs_resp.into_body(), 1024 * 512)
+                .await
+                .unwrap();
+            let html = String::from_utf8(body.to_vec()).unwrap();
+            assert!(
+                html.contains(r#"<meta name="cgs-workbench-available" content="0">"#),
+                "GET {uri} on UI-less server must mark workbench unavailable"
+            );
+        }
     }
 
     #[tokio::test]
