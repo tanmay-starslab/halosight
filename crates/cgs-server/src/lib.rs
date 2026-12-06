@@ -2658,6 +2658,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             post(upstream_runner::upstream_job_cancel_handler),
         )
         .route(
+            "/api/upstream/jobs/{id}/artifacts/{filename}",
+            get(upstream_runner::upstream_job_artifact_handler),
+        )
+        .route(
             "/api/upstream/inspect",
             get(upstream_runner::upstream_inspect_handler),
         )
@@ -5621,7 +5625,7 @@ pub mod ppxf_toolkit_api {
     use std::path::PathBuf;
     use std::process::Stdio;
     use std::time::Duration;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
     use tokio::process::Command;
 
     use crate::{resolve_python_executable, AppState};
@@ -5739,6 +5743,7 @@ pub mod ppxf_toolkit_api {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        crate::security::prepare_isolated_subprocess(&mut cmd);
 
         let mut child = cmd.spawn().map_err(|e| {
             (
@@ -5746,51 +5751,61 @@ pub mod ppxf_toolkit_api {
                 format!("failed to spawn upstream ppxf worker: {e}"),
             )
         })?;
+        let mut pg_guard = crate::security::ChildProcessGroupGuard::new(child.id());
 
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(stdin_json.as_bytes())
-                .await
-                .map_err(|e| {
-                    (
-                        StatusCode::BAD_GATEWAY,
-                        format!("failed to write upstream ppxf stdin: {e}"),
-                    )
-                })?;
-        }
-
-        let mut stdout_pipe = child.stdout.take();
-        let mut stderr_pipe = child.stderr.take();
+        let stdin_pipe = child.stdin.take();
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
         let wait_res = tokio::time::timeout(Duration::from_secs(UPSTREAM_PPXF_TIMEOUT_SECS), async {
-            let mut out_buf = Vec::new();
-            let mut err_buf = Vec::new();
+            let write_fut = async {
+                if let Some(mut stdin) = stdin_pipe {
+                    let _ = stdin.write_all(stdin_json.as_bytes()).await;
+                    let _ = stdin.shutdown().await;
+                }
+            };
             let read_out = async {
-                if let Some(ref mut s) = stdout_pipe {
-                    let mut limited = s.take((MAX_WORKER_STDOUT_BYTES + 1) as u64);
-                    let _ = limited.read_to_end(&mut out_buf).await;
+                match stdout_pipe {
+                    Some(s) => crate::upstream_runner::read_bounded_and_drain(
+                        s,
+                        MAX_WORKER_STDOUT_BYTES,
+                    )
+                    .await
+                    .unwrap_or_else(|_| (Vec::new(), false)),
+                    None => (Vec::new(), false),
                 }
             };
             let read_err = async {
-                if let Some(ref mut s) = stderr_pipe {
-                    let mut limited = s.take(64 * 1024);
-                    let _ = limited.read_to_end(&mut err_buf).await;
+                match stderr_pipe {
+                    Some(s) => crate::upstream_runner::read_bounded_and_drain(s, 64 * 1024)
+                        .await
+                        .map(|(b, _)| b)
+                        .unwrap_or_default(),
+                    None => Vec::new(),
                 }
             };
-            tokio::join!(read_out, read_err);
-            let status = child.wait().await;
-            (status, out_buf, err_buf)
+            let (_, (out_buf, out_truncated), err_buf, status) =
+                tokio::join!(write_fut, read_out, read_err, child.wait());
+            (status, out_buf, out_truncated, err_buf)
         })
         .await;
 
-        let (status, out_buf, err_buf) = match wait_res {
-            Ok((Ok(status), out_buf, err_buf)) => (status, out_buf, err_buf),
-            Ok((Err(e), _, _)) => {
+        let (status, out_buf, out_truncated, err_buf) = match wait_res {
+            Ok((Ok(status), out_buf, out_truncated, err_buf)) => {
+                pg_guard.disarm();
+                (status, out_buf, out_truncated, err_buf)
+            }
+            Ok((Err(e), _, _, _)) => {
+                pg_guard.disarm();
                 return Err((
                     StatusCode::BAD_GATEWAY,
                     format!("upstream ppxf worker wait failed: {e}"),
                 ));
             }
             Err(_) => {
+                pg_guard.kill_now();
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout(Duration::from_millis(300), child.wait()).await;
+                pg_guard.disarm();
                 return Err((
                     StatusCode::GATEWAY_TIMEOUT,
                     "upstream ppxf worker timed out".to_string(),
@@ -5798,7 +5813,7 @@ pub mod ppxf_toolkit_api {
             }
         };
 
-        if out_buf.len() > MAX_WORKER_STDOUT_BYTES {
+        if out_truncated || out_buf.len() > MAX_WORKER_STDOUT_BYTES {
             return Err((
                 StatusCode::BAD_GATEWAY,
                 "upstream ppxf worker output exceeded 8 MiB".to_string(),
@@ -5850,6 +5865,8 @@ pub mod ppxf_toolkit_api {
             engine_label: parsed.engine_label,
             upstream_version: parsed.upstream_version,
             env_group: env_group.map(str::to_string),
+            fallback_reason: None,
+            warnings: Vec::new(),
             preset_id: prepared.preset.id().to_string(),
             preset_label: prepared.preset.label().to_string(),
             velscale_kms: parsed.velscale_kms,
@@ -5931,7 +5948,17 @@ pub mod ppxf_toolkit_api {
             }
         };
 
-        let want_upstream = match prepared.engine_mode.as_str() {
+        let effective_mode = if prepared.engine_mode == "auto" {
+            match state.backends.mode_for("ppxf") {
+                crate::backends_api::BackendExecutionMode::Upstream => "upstream",
+                crate::backends_api::BackendExecutionMode::Preview => "preview",
+                crate::backends_api::BackendExecutionMode::Auto => "auto",
+            }
+        } else {
+            prepared.engine_mode.as_str()
+        };
+
+        let want_upstream = match effective_mode {
             "upstream" => true,
             "preview" => false,
             _ => {
@@ -5949,22 +5976,32 @@ pub mod ppxf_toolkit_api {
             }
         };
 
+        let mut fallback_reason: Option<String> = None;
         if want_upstream {
             match run_upstream_ppxf_worker(&state, &prepared).await {
                 Ok(result) => return (StatusCode::OK, Json(result)).into_response(),
                 Err((code, msg)) => {
-                    if prepared.engine_mode == "upstream" {
+                    if effective_mode == "upstream" {
                         return (code, Json(serde_json::json!({ "error": msg }))).into_response();
                     }
                     tracing::warn!(
                         "upstream ppxf execution failed in auto mode, falling back to Analytical Preview: {msg}"
                     );
+                    fallback_reason = Some(msg);
                 }
             }
         }
 
         match tokio::task::spawn_blocking(move || run_ppxf_fit(&req)).await {
-            Ok(Ok(result)) => (StatusCode::OK, Json(result)).into_response(),
+            Ok(Ok(mut result)) => {
+                if let Some(reason) = fallback_reason {
+                    result.warnings.push(format!(
+                        "Upstream pPXF execution failed ({reason}); showing Analytical Preview instead."
+                    ));
+                    result.fallback_reason = Some(reason);
+                }
+                (StatusCode::OK, Json(result)).into_response()
+            }
             Ok(Err(msg)) => (
                 StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({ "error": msg })),
@@ -6062,6 +6099,87 @@ pub mod ppxf_toolkit_api {
                 .as_str()
                 .unwrap()
                 .contains("Analytical Preview"));
+
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+
+        #[tokio::test]
+        async fn r13_backends_mode_override_honored_by_dual_engine_toolkits() {
+            let tmp = std::env::temp_dir().join(format!(
+                "cgs-r13-mode-override-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::create_dir_all(&tmp);
+            let state = AppState::new(tmp.clone(), tmp.clone());
+            let app = build_router(state.clone());
+
+            for tk in ["ppxf", "rebound", "lenstronomy", "grizli"] {
+                let mode_resp = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/api/backends/mode")
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(Body::from(
+                                serde_json::json!({ "toolkit": tk, "mode": "preview" }).to_string(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(mode_resp.status(), StatusCode::OK);
+            }
+
+            let ppxf_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/toolkits/ppxf/run")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(r#"{"preset":"star_forming_spiral","snr":40.0}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(ppxf_resp.status(), StatusCode::OK);
+            let ppxf_bytes = ppxf_resp.into_body().collect().await.unwrap().to_bytes();
+            let ppxf_json: serde_json::Value = serde_json::from_slice(&ppxf_bytes).unwrap();
+            assert_eq!(ppxf_json["engine_mode"], "analytical_preview");
+
+            let reb_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/toolkits/rebound/run")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(r#"{"preset":"kozai_lidov_triple","n_samples":32}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(reb_resp.status(), StatusCode::OK);
+            let reb_bytes = reb_resp.into_body().collect().await.unwrap().to_bytes();
+            let reb_json: serde_json::Value = serde_json::from_slice(&reb_bytes).unwrap();
+            assert_eq!(reb_json["execution_mode"], "analytical_preview");
+
+            let lens_resp = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/toolkits/lenstronomy/run")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(r#"{"preset":"rxj1131_quad","grid_size":32}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(lens_resp.status(), StatusCode::OK);
+            let lens_bytes = lens_resp.into_body().collect().await.unwrap().to_bytes();
+            let lens_json: serde_json::Value = serde_json::from_slice(&lens_bytes).unwrap();
+            assert_eq!(lens_json["engine_mode"], "analytical_preview");
 
             let _ = std::fs::remove_dir_all(&tmp);
         }

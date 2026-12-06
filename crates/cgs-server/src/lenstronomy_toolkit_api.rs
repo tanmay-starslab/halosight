@@ -32,7 +32,7 @@ use serde_json::{Map, Value};
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 const UPSTREAM_LENSTRONOMY_TIMEOUT_SECS: u64 = 60;
@@ -165,6 +165,7 @@ async fn invoke_lenstronomy_worker(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    crate::security::prepare_isolated_subprocess(&mut cmd);
 
     let mut child = cmd.spawn().map_err(|e| {
         (
@@ -172,54 +173,64 @@ async fn invoke_lenstronomy_worker(
             format!("failed to spawn upstream lenstronomy worker: {e}"),
         )
     })?;
+    let mut pg_guard = crate::security::ChildProcessGroupGuard::new(child.id());
 
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(stdin_json.as_bytes())
-            .await
-            .map_err(|e| {
-                (
-                    StatusCode::BAD_GATEWAY,
-                    format!("failed to write upstream lenstronomy stdin: {e}"),
-                )
-            })?;
-    }
-
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
+    let stdin_pipe = child.stdin.take();
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
     let wait_res = tokio::time::timeout(
         Duration::from_secs(UPSTREAM_LENSTRONOMY_TIMEOUT_SECS),
         async {
-            let mut out_buf = Vec::new();
-            let mut err_buf = Vec::new();
+            let write_fut = async {
+                if let Some(mut stdin) = stdin_pipe {
+                    let _ = stdin.write_all(stdin_json.as_bytes()).await;
+                    let _ = stdin.shutdown().await;
+                }
+            };
             let read_out = async {
-                if let Some(ref mut s) = stdout_pipe {
-                    let mut limited = s.take((MAX_WORKER_STDOUT_BYTES + 1) as u64);
-                    let _ = limited.read_to_end(&mut out_buf).await;
+                match stdout_pipe {
+                    Some(s) => crate::upstream_runner::read_bounded_and_drain(
+                        s,
+                        MAX_WORKER_STDOUT_BYTES,
+                    )
+                    .await
+                    .unwrap_or_else(|_| (Vec::new(), false)),
+                    None => (Vec::new(), false),
                 }
             };
             let read_err = async {
-                if let Some(ref mut s) = stderr_pipe {
-                    let mut limited = s.take(64 * 1024);
-                    let _ = limited.read_to_end(&mut err_buf).await;
+                match stderr_pipe {
+                    Some(s) => crate::upstream_runner::read_bounded_and_drain(s, 64 * 1024)
+                        .await
+                        .map(|(b, _)| b)
+                        .unwrap_or_default(),
+                    None => Vec::new(),
                 }
             };
-            tokio::join!(read_out, read_err);
-            let status = child.wait().await;
-            (status, out_buf, err_buf)
+            let (_, (out_buf, out_truncated), err_buf, status) =
+                tokio::join!(write_fut, read_out, read_err, child.wait());
+            (status, out_buf, out_truncated, err_buf)
         },
     )
     .await;
 
-    let (status, out_buf, err_buf) = match wait_res {
-        Ok((Ok(status), out_buf, err_buf)) => (status, out_buf, err_buf),
-        Ok((Err(e), _, _)) => {
+    let (status, out_buf, out_truncated, err_buf) = match wait_res {
+        Ok((Ok(status), out_buf, out_truncated, err_buf)) => {
+            pg_guard.disarm();
+            (status, out_buf, out_truncated, err_buf)
+        }
+        Ok((Err(e), _, _, _)) => {
+            pg_guard.disarm();
             return Err((
                 StatusCode::BAD_GATEWAY,
                 format!("upstream lenstronomy worker wait failed: {e}"),
             ));
         }
         Err(_) => {
+            pg_guard.kill_now();
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_millis(300), child.wait()).await;
+            pg_guard.disarm();
             return Err((
                 StatusCode::GATEWAY_TIMEOUT,
                 "upstream lenstronomy worker timed out".to_string(),
@@ -227,7 +238,7 @@ async fn invoke_lenstronomy_worker(
         }
     };
 
-    if out_buf.len() > MAX_WORKER_STDOUT_BYTES {
+    if out_truncated || out_buf.len() > MAX_WORKER_STDOUT_BYTES {
         return Err((
             StatusCode::BAD_GATEWAY,
             "upstream lenstronomy worker output exceeded 8 MiB".to_string(),
@@ -414,12 +425,21 @@ pub async fn lenstronomy_toolkit_run_handler(
         .unwrap_or("auto")
         .trim()
         .to_ascii_lowercase();
+    let effective_mode = if requested_mode == "auto" {
+        match state.backends.mode_for("lenstronomy") {
+            crate::backends_api::BackendExecutionMode::Upstream => "upstream".to_string(),
+            crate::backends_api::BackendExecutionMode::Preview => "preview".to_string(),
+            crate::backends_api::BackendExecutionMode::Auto => "auto".to_string(),
+        }
+    } else {
+        requested_mode
+    };
 
-    if requested_mode != "preview" {
+    if effective_mode != "preview" {
         match run_upstream_lenstronomy_worker(&state, resolved_preset, &validated_req).await {
             Ok(resp) => return Json(resp).into_response(),
             Err((code, msg)) => {
-                if requested_mode == "upstream" {
+                if effective_mode == "upstream" {
                     return (
                         if code == StatusCode::BAD_GATEWAY {
                             StatusCode::SERVICE_UNAVAILABLE

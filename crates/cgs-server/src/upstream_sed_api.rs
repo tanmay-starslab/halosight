@@ -24,7 +24,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::OnceLock;
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::sync::Semaphore;
 
@@ -404,13 +404,13 @@ async fn invoke_worker(
     let mut pg_guard = crate::security::ChildProcessGroupGuard::new(child.id());
 
     let stdin_handle = child.stdin.take();
-    let mut stdout_handle = child.stdout.take().ok_or_else(|| {
+    let stdout_handle = child.stdout.take().ok_or_else(|| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             "Upstream SED worker stdout pipe unavailable".to_string(),
         )
     })?;
-    let mut stderr_handle = child.stderr.take().ok_or_else(|| {
+    let stderr_handle = child.stderr.take().ok_or_else(|| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             "Upstream SED worker stderr pipe unavailable".to_string(),
@@ -428,20 +428,21 @@ async fn invoke_worker(
                 Ok(())
             }
         };
-        let mut out_buf = Vec::new();
-        let mut err_buf = Vec::new();
-        let mut limited_out = (&mut stdout_handle).take((MAX_WORKER_STDOUT_BYTES + 1) as u64);
-        let mut limited_err = (&mut stderr_handle).take(64 * 1024);
         let (w_res, o_res, e_res, status_res) = tokio::join!(
             write_fut,
-            limited_out.read_to_end(&mut out_buf),
-            limited_err.read_to_end(&mut err_buf),
+            crate::upstream_runner::read_bounded_and_drain(stdout_handle, MAX_WORKER_STDOUT_BYTES),
+            crate::upstream_runner::read_bounded_and_drain(stderr_handle, 64 * 1024),
             child.wait()
         );
-        (w_res, o_res, e_res, status_res, out_buf, err_buf)
+        let (out_buf, out_truncated) = match o_res {
+            Ok(pair) => (Ok(pair.0), pair.1),
+            Err(e) => (Err(e), false),
+        };
+        let err_buf = e_res.map(|(b, _)| b).unwrap_or_default();
+        (w_res, out_buf, out_truncated, status_res, err_buf)
     };
 
-    let (w_res, o_res, _e_res, status_res, out_buf, err_buf) =
+    let (w_res, o_res, out_truncated, status_res, err_buf) =
         match tokio::time::timeout(Duration::from_secs(timeout_secs), io_fut).await {
             Ok(tuple) => {
                 pg_guard.disarm();
@@ -468,15 +469,13 @@ async fn invoke_worker(
             ));
         }
     }
-
-    o_res.map_err(|e| {
+    let out_buf = o_res.map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
-            format!("Failed reading worker stdout: {e}"),
+            format!("Failed reading upstream SED worker stdout: {e}"),
         )
     })?;
-
-    if out_buf.len() > MAX_WORKER_STDOUT_BYTES {
+    if out_truncated || out_buf.len() > MAX_WORKER_STDOUT_BYTES {
         return Err((
             StatusCode::PAYLOAD_TOO_LARGE,
             "Upstream SED worker output exceeded 8 MiB safety cap".to_string(),
