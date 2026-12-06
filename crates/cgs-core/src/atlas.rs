@@ -26,6 +26,27 @@ pub const DEFAULT_DISK_CACHE_BINARY_TTL: Duration = Duration::from_secs(30 * 24 
 /// Minimum interval between automatic throttled disk-quota prune sweeps (10 minutes).
 pub const DEFAULT_DISK_CACHE_PRUNE_INTERVAL: Duration = Duration::from_secs(10 * 60);
 
+/// Explicit allowlist of cache-only subdirectories under `DiskCache::root()`.
+///
+/// Persistent user and job state that shares `cache_dir` (such as `remote_profiles.json`,
+/// `backends_modes.json`, `cgs_backends_probe.py`, `orchestrator_dags.json`, `slurm_jobs/`,
+/// `labs/`, and `worker_runtime/`) is never pruned, cleared, or evicted.
+pub const DISK_CACHE_SUBDIRS: &[&str] = &[
+    "hf",
+    "ism",
+    "cgm",
+    "icm",
+    "igm",
+    "portals-fallback",
+    "derived",
+    "snapcache",
+    "tng",
+    "tng-spectra",
+    "obs_archive",
+    "tap",
+    "zoom_multifile",
+];
+
 static DISK_CACHE_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -257,6 +278,7 @@ pub struct DiskCache {
     binary_ttl: Duration,
     prune_interval: Duration,
     last_prune: Arc<Mutex<Option<Instant>>>,
+    bytes_written_since_prune: Arc<AtomicU64>,
     pinned: Arc<Mutex<HashMap<PathBuf, usize>>>,
 }
 
@@ -269,8 +291,18 @@ impl DiskCache {
             binary_ttl: DEFAULT_DISK_CACHE_BINARY_TTL,
             prune_interval: DEFAULT_DISK_CACHE_PRUNE_INTERVAL,
             last_prune: Arc::new(Mutex::new(None)),
+            bytes_written_since_prune: Arc::new(AtomicU64::new(0)),
             pinned: Arc::new(Mutex::new(HashMap::new())),
         }
+    }
+
+    /// Record incremental bytes written into the disk cache since the last prune sweep.
+    ///
+    /// When cumulative written bytes reach `max_bytes / 8`, [`Self::prune_if_due_excluding`]
+    /// bypasses `prune_interval` so burst downloads cannot grow disk usage arbitrarily.
+    pub fn record_bytes_written(&self, bytes: u64) {
+        self.bytes_written_since_prune
+            .fetch_add(bytes, Ordering::Relaxed);
     }
 
     /// Pin `path` so concurrent TTL/LRU prune sweeps will not delete it until the returned
@@ -405,6 +437,7 @@ impl DiskCache {
             return Err(err);
         }
 
+        self.record_bytes_written(bytes.len() as u64);
         let _ = self.prune_if_due_excluding(Some(path));
         Ok(())
     }
@@ -425,16 +458,23 @@ impl DiskCache {
 
     /// Run a throttled quota + TTL prune sweep while excluding `protected` (in addition to any
     /// paths currently pinned via [`Self::pin_path`]).
+    ///
+    /// The time throttle (`prune_interval`) is bypassed whenever incremental bytes written
+    /// since the last prune reach at least `max_bytes / 8`.
     pub fn prune_if_due_excluding(&self, protected: Option<&Path>) -> Option<DiskPruneReport> {
         let now = Instant::now();
+        let written = self.bytes_written_since_prune.load(Ordering::Relaxed);
+        let byte_threshold = (self.max_bytes / 8).max(1);
+        let bytes_exceeded = written >= byte_threshold;
         {
             let mut guard = self.last_prune.lock().ok()?;
             if let Some(prev) = *guard {
-                if now.saturating_duration_since(prev) < self.prune_interval {
+                if !bytes_exceeded && now.saturating_duration_since(prev) < self.prune_interval {
                     return None;
                 }
             }
             *guard = Some(now);
+            self.bytes_written_since_prune.store(0, Ordering::Relaxed);
         }
         Some(self.prune_at_excluding(SystemTime::now(), protected))
     }
@@ -452,7 +492,11 @@ impl DiskCache {
     }
 
     /// Clock-injectable prune sweep that never deletes `protected` or any pinned path.
+    ///
+    /// Scoped strictly to [`DISK_CACHE_SUBDIRS`] under `self.root` so persistent user/lab
+    /// state stored in the shared root directory is never pruned.
     pub fn prune_at_excluding(&self, now: SystemTime, protected: Option<&Path>) -> DiskPruneReport {
+        self.bytes_written_since_prune.store(0, Ordering::Relaxed);
         let mut report = DiskPruneReport::default();
         if !self.root.is_dir() {
             return report;
@@ -484,9 +528,21 @@ impl DiskCache {
             lru_time: SystemTime,
         }
 
-        let mut stack = vec![self.root.clone()];
+        let mut stack = Vec::new();
         let mut dirs: Vec<PathBuf> = Vec::new();
         let mut live: Vec<Candidate> = Vec::new();
+
+        for sub in DISK_CACHE_SUBDIRS {
+            let sub_path = self.root.join(sub);
+            let Ok(meta) = fs::symlink_metadata(&sub_path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                continue;
+            }
+            dirs.push(sub_path.clone());
+            stack.push(sub_path);
+        }
 
         while let Some(dir) = stack.pop() {
             let Ok(entries) = fs::read_dir(&dir) else {
@@ -677,7 +733,7 @@ mod tests {
             .with_ttls(Duration::from_secs(60), Duration::from_secs(3600))
             .with_prune_interval(Duration::from_secs(600));
 
-        // Write 3 binary cubes (1000 bytes each) with deterministically ordered mtimes + 1 mutable catalog JSON
+        // Seed 3 binary cubes (1000 bytes each) with deterministically ordered mtimes + 1 mutable catalog JSON
         let now = SystemTime::now();
         let set_mtime = |path: &Path, ts: SystemTime| {
             fs::File::options()
@@ -687,18 +743,16 @@ mod tests {
                 .set_modified(ts)
                 .unwrap();
         };
-        let old_path = cache
-            .write_cached(AtlasScale::Cgm, "old.bin", &[1u8; 1000])
-            .unwrap();
-        let mid_path = cache
-            .write_cached(AtlasScale::Cgm, "mid.bin", &[2u8; 1000])
-            .unwrap();
-        let new_path = cache
-            .write_cached(AtlasScale::Cgm, "new.bin", &[3u8; 1000])
-            .unwrap();
-        let cat_path = cache
-            .write_cached(AtlasScale::Cgm, "catalog.json", &[b'{'; 200])
-            .unwrap();
+        let cgm_dir = dir.join("cgm");
+        fs::create_dir_all(&cgm_dir).unwrap();
+        let old_path = cgm_dir.join("old.bin");
+        let mid_path = cgm_dir.join("mid.bin");
+        let new_path = cgm_dir.join("new.bin");
+        let cat_path = cgm_dir.join("catalog.json");
+        fs::write(&old_path, [1u8; 1000]).unwrap();
+        fs::write(&mid_path, [2u8; 1000]).unwrap();
+        fs::write(&new_path, [3u8; 1000]).unwrap();
+        fs::write(&cat_path, [b'{'; 200]).unwrap();
         set_mtime(&old_path, now - Duration::from_secs(30));
         set_mtime(&mid_path, now - Duration::from_secs(20));
         set_mtime(&new_path, now - Duration::from_secs(10));
@@ -722,8 +776,113 @@ mod tests {
         assert!(cache.read_cached(AtlasScale::Cgm, "mid.bin").is_some());
         assert!(cache.read_cached(AtlasScale::Cgm, "new.bin").is_some());
 
-        // 3. Throttle check: prune_if_due was already triggered by write_cached, so immediate call returns None
+        // 3. Throttle check: first prune_if_due arms last_prune, immediate second call returns None
+        assert!(cache.prune_if_due().is_some());
         assert!(cache.prune_if_due().is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_disk_cache_prune_preserves_persistent_state() {
+        let dir = std::env::temp_dir().join(format!(
+            "cgs-diskcache-persistent-{}-{}",
+            std::process::id(),
+            DISK_CACHE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("labs/jobs/lab-1")).unwrap();
+        fs::create_dir_all(dir.join("slurm_jobs")).unwrap();
+        fs::create_dir_all(dir.join("hf/test")).unwrap();
+
+        let old_ts = SystemTime::now() - Duration::from_secs(48 * 3600);
+        let set_old_mtime = |p: &Path| {
+            fs::File::options()
+                .write(true)
+                .open(p)
+                .unwrap()
+                .set_modified(old_ts)
+                .unwrap();
+        };
+
+        let persistent_files = [
+            dir.join("remote_profiles.json"),
+            dir.join("backends_modes.json"),
+            dir.join("orchestrator_dags.json"),
+            dir.join("slurm_jobs/job-1.json"),
+            dir.join("labs/jobs/lab-1/state.json"),
+        ];
+        for p in &persistent_files {
+            fs::write(p, br#"{"persistent":true}"#).unwrap();
+            set_old_mtime(p);
+        }
+
+        let expired_hf = dir.join("hf/test/catalog.json");
+        fs::write(&expired_hf, br#"{"stale":true}"#).unwrap();
+        set_old_mtime(&expired_hf);
+
+        let cache = DiskCache::new(&dir).with_max_bytes(16);
+        let report = cache.prune_now();
+        assert_eq!(report.expired_removed, 1);
+        assert!(!expired_hf.exists(), "expired hf/ cache entry must be pruned");
+
+        for p in &persistent_files {
+            assert!(
+                p.is_file(),
+                "persistent state file must survive DiskCache::prune_now: {}",
+                p.display()
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_disk_cache_burst_writes_bypass_10m_prune_throttle() {
+        let dir = std::env::temp_dir().join(format!(
+            "cgs-diskcache-burst-{}-{}",
+            std::process::id(),
+            DISK_CACHE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+
+        let max_bytes = 16 * 1024;
+        let cache = DiskCache::new(&dir)
+            .with_max_bytes(max_bytes)
+            .with_prune_interval(Duration::from_secs(600));
+
+        // First write arms last_prune.
+        cache
+            .write_cached(AtlasScale::Cgm, "seed.bin", &vec![1u8; 1024])
+            .unwrap();
+
+        // Burst of ten 4 KiB files (40 KiB total) within the 600s window must bypass the
+        // time throttle via bytes_written_since_prune and keep total bytes <= max_bytes.
+        for i in 0..10 {
+            cache
+                .write_cached(AtlasScale::Cgm, &format!("burst_{i}.bin"), &vec![i as u8; 4096])
+                .unwrap();
+        }
+
+        let mut remaining_bytes = 0u64;
+        let cgm_dir = dir.join("cgm");
+        if let Ok(entries) = fs::read_dir(&cgm_dir) {
+            for entry in entries.flatten() {
+                if let Ok(meta) = entry.metadata() {
+                    if meta.is_file() {
+                        remaining_bytes += meta.len();
+                    }
+                }
+            }
+        }
+        assert!(
+            remaining_bytes <= max_bytes,
+            "burst writes bypassed 16 KiB quota: remaining_bytes={remaining_bytes}"
+        );
+        assert!(
+            remaining_bytes > 0,
+            "most recent burst files should remain cached"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }
