@@ -469,7 +469,7 @@ fn start_embedded_server(
                 let state = AppState::new(ui_dir, cache_dir)
                     .with_portals_dir(portals_dir)
                     .with_docs_dir(docs_dir)
-                    .with_auth_token(&launch_token)
+                    .with_desktop_launch_token(&launch_token)
                     .with_live_token(&launch_token);
                 state.notebook.set_bind_addr(&bind_addr);
                 if let Some(cells) = demo_cells {
@@ -806,6 +806,49 @@ mod tests {
         assert!(
             docs_resp.starts_with("HTTP/1.1 200"),
             "expected 200 on public /docs/ without bearer token, got: {docs_resp}"
+        );
+
+        // Unauthenticated POST /api/labs/run must still be rejected with 401
+        let body = r#"{"toolkit":"pyneb","action":"diagnostics","inputs":{},"options":{}}"#;
+        let mut unauth_lab = TcpStream::connect(("127.0.0.1", h1.config.port)).expect("connect");
+        unauth_lab
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        write!(
+            unauth_lab,
+            "POST /api/labs/run HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            h1.config.port,
+            body.len(),
+            body
+        )
+        .unwrap();
+        let mut unauth_lab_resp = String::new();
+        unauth_lab.read_to_string(&mut unauth_lab_resp).unwrap();
+        assert!(
+            unauth_lab_resp.starts_with("HTTP/1.1 401"),
+            "expected 401 on unauthenticated /api/labs/run, got: {unauth_lab_resp}"
+        );
+
+        // Authenticated POST /api/labs/run on the embedded desktop server must pass the
+        // remote-worker execution policy gate (never 403)
+        let mut auth_lab = TcpStream::connect(("127.0.0.1", h1.config.port)).expect("connect");
+        auth_lab
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        write!(
+            auth_lab,
+            "POST /api/labs/run HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            h1.config.port,
+            h1.config.token,
+            body.len(),
+            body
+        )
+        .unwrap();
+        let mut auth_lab_resp = String::new();
+        auth_lab.read_to_string(&mut auth_lab_resp).unwrap();
+        assert!(
+            !auth_lab_resp.starts_with("HTTP/1.1 403"),
+            "embedded desktop server must not refuse /api/labs/run with 403, got: {auth_lab_resp}"
         );
 
         h1.shutdown();

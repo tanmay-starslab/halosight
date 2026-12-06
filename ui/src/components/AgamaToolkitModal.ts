@@ -360,7 +360,7 @@ function ensureStyles(): void {
 }
 .hs-agama-backdrop.is-popout .hs-agama-modal {
   width: 100vw;
-  height: 100vh;
+  height: var(--vh, 100vh);
   border-radius: 0;
   border: none;
 }

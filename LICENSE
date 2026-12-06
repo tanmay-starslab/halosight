@@ -19,23 +19,3 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
-
----
-
-Data Attribution & Third-Party Simulation Notice
-
-The MIT License above applies exclusively to the first-party source code,
-documentation, and vector brand assets of HaloSight.
-
-Hosted volumetric cubes, sightline catalogs, photoionization/emission tables,
-and any locally loaded simulation snapshots remain the scientific intellectual
-property of their respective collaborations and authors, including:
-IllustrisTNG (TNG50-1, TNG100-1, TNG300-1) & TNG-Cluster, Illustris-1, FIRE-2,
-SIMBA, EAGLE / Swift-EAGLE, Auriga, CAMELS, AGORA, TIGRESS, STARFORGE / SILCC,
-Enzo / FOGGIE, Athena++, RAMSES, and CLOUDY c17.03 (Ferland et al. 2017; FG11
-UVB; GASS10 / Asplund et al. 2009 solar abundances; Morton 2003 & Verner et al.
-1996 atomic data).
-
-Publications using derived visualizations, column densities, equivalent widths,
-or synthetic spectra produced with HaloSight must cite the relevant
-upstream simulation papers and CLOUDY release listed in USEOFDATA.md.

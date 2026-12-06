@@ -3131,9 +3131,14 @@ pub fn apply_inferred_units_from_strings(
     for (col_name, raw_unit) in col_units {
         let u = raw_unit.trim().to_ascii_lowercase().replace(' ', "");
         let cl = col_name.to_ascii_lowercase();
-        if cl == "x"
-            || cl == "y"
-            || cl == "z"
+        let is_length_unit = matches!(
+            u.as_str(),
+            "mpc" | "megaparsec" | "kpc" | "kiloparsec" | "pc" | "parsec" | "cm"
+        );
+        if col_name == "x"
+            || col_name == "y"
+            || col_name == "z"
+            || ((cl == "x" || cl == "y" || cl == "z") && is_length_unit)
             || cl.contains("pos")
             || cl.contains("coord")
             || cl.ends_with("_kpc")
@@ -3190,7 +3195,7 @@ pub fn apply_inferred_units_from_strings(
             } else if u.contains("msun") || u.contains("solmass") || u.contains("m_sun") {
                 units.mass_unit = MassUnit::Msun;
             }
-        } else if cl == "z" || cl.contains("metal") {
+        } else if col_name == "Z" || cl.contains("metal") || cl == "z_sun" || cl == "z_solar" {
             if u.contains("zsun") || u.contains("z_sun") || u.contains("solar") {
                 units.metallicity_unit = MetallicityUnit::ZSolar;
             } else if u.contains("dex") || u.contains("log") {
@@ -3210,13 +3215,33 @@ pub fn apply_inferred_units_from_strings(
 
 /// Automatically suggest a [`SchemaMapping`] from discovered column names.
 pub fn suggest_schema_mapping(column_names: &[String]) -> SchemaMapping {
+    let pick_exact = |aliases: &[&str]| -> Option<String> {
+        for &alias in aliases {
+            if let Some(hit) = column_names.iter().find(|c| c.as_str() == alias) {
+                return Some(hit.clone());
+            }
+        }
+        // Secondary pass: exact leaf name after '/'
+        for &alias in aliases {
+            if let Some(hit) = column_names.iter().find(|c| {
+                let leaf = c.rsplit('/').next().unwrap_or(c);
+                leaf == alias
+            }) {
+                return Some(hit.clone());
+            }
+        }
+        None
+    };
     let pick = |aliases: &[&str]| -> Option<String> {
+        if let Some(hit) = pick_exact(aliases) {
+            return Some(hit);
+        }
         for &alias in aliases {
             if let Some(hit) = column_names.iter().find(|c| c.eq_ignore_ascii_case(alias)) {
                 return Some(hit.clone());
             }
         }
-        // Secondary pass: leaf name after '/'
+        // Secondary pass: case-insensitive leaf name after '/'
         for &alias in aliases {
             if let Some(hit) = column_names.iter().find(|c| {
                 let leaf = c.rsplit('/').next().unwrap_or(c);
@@ -3227,6 +3252,33 @@ pub fn suggest_schema_mapping(column_names: &[String]) -> SchemaMapping {
         }
         None
     };
+
+    let z = pick(&[
+        "PartType0/Coordinates[z]",
+        "Coordinates[z]",
+        "z_kpc",
+        "z_mpc",
+        "z_code",
+        "pos_z",
+        "rz",
+        "z",
+    ]);
+    let metallicity = pick(&[
+        "PartType0/SmoothedMetalMassFractions",
+        "PartType0/MetalMassFractions",
+        "PartType0/GFM_Metallicity",
+        "PartType0/Metallicity",
+        "metallicity_zsun",
+        "z_solar",
+        "metallicity",
+        "metals",
+        "Z_sun",
+    ])
+    .or_else(|| {
+        // Single-letter "Z" must match case-sensitively so lowercase "z" coordinates are never
+        // mapped to metallicity, and must not reuse a column already mapped to coordinate z.
+        pick_exact(&["Z"]).filter(|col| z.as_deref() != Some(col.as_str()))
+    });
 
     SchemaMapping {
         x: pick(&[
@@ -3249,16 +3301,7 @@ pub fn suggest_schema_mapping(column_names: &[String]) -> SchemaMapping {
             "ry",
             "y",
         ]),
-        z: pick(&[
-            "PartType0/Coordinates[z]",
-            "Coordinates[z]",
-            "z_kpc",
-            "z_mpc",
-            "z_code",
-            "pos_z",
-            "rz",
-            "z",
-        ]),
+        z,
         vx: pick(&[
             "PartType0/Velocities[x]",
             "Velocities[x]",
@@ -3324,18 +3367,7 @@ pub fn suggest_schema_mapping(column_names: &[String]) -> SchemaMapping {
             "mass",
             "m",
         ]),
-        metallicity: pick(&[
-            "PartType0/SmoothedMetalMassFractions",
-            "PartType0/MetalMassFractions",
-            "PartType0/GFM_Metallicity",
-            "PartType0/Metallicity",
-            "metallicity_zsun",
-            "z_solar",
-            "metallicity",
-            "metals",
-            "Z_sun",
-            "Z",
-        ]),
+        metallicity,
         hsml: pick(&[
             "PartType0/SmoothingLengths",
             "PartType0/SmoothingLength",
@@ -5360,6 +5392,7 @@ x,y,z,vx,vy,vz,rho,T,mass,Z
 
         assert_rel_close(snap.x_kpc[0] as f64, -50.0, 1e-5, "ecsv Mpc->kpc");
         assert_rel_close(snap.y_kpc[0] as f64, 120.0, 1e-5, "ecsv Mpc->kpc");
+        assert_rel_close(snap.z_kpc[0] as f64, -80.0, 1e-5, "ecsv Mpc->kpc");
         assert_rel_close(snap.vx_kms[0] as f64, 120.0, 1e-5, "ecsv cm/s->km/s");
         assert_rel_close(snap.nh_cm3[0] as f64, 0.01, 1e-5, "ecsv rho->n_H");
         assert_rel_close(snap.temp_k[0] as f64, 10.0 * KELVIN_PER_EV, 1e-5, "ecsv eV->K");
@@ -6413,5 +6446,93 @@ x,y,z,vx,vy,vz,rho,T,mass,Z
         assert!(err.to_string().contains("outside roots"));
         assert_eq!(seen.borrow().as_slice(), ["hydro_cells.csv"]);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_suggest_schema_mapping_disambiguates_z_coordinate_and_metallicity_z() {
+        // BTreeMap key order puts uppercase "Z" before lowercase "z".
+        let csv = "x,y,z,n_H,T_K,Z\n\
+                   -12.0,8.5,-42.5,0.02,15000,0.75\n\
+                   18.0,-4.0,31.25,0.005,350000,1.40\n";
+        let raw = parse_dataset_bytes(csv.as_bytes(), Some("z_vs_Z.csv")).unwrap();
+        let cols: Vec<String> = raw.columns.keys().cloned().collect();
+        assert!(cols.iter().position(|c| c == "Z") < cols.iter().position(|c| c == "z"));
+
+        let mapping = suggest_schema_mapping(&cols);
+        assert_eq!(mapping.x.as_deref(), Some("x"));
+        assert_eq!(mapping.y.as_deref(), Some("y"));
+        assert_eq!(mapping.z.as_deref(), Some("z"));
+        assert_eq!(mapping.metallicity.as_deref(), Some("Z"));
+
+        let (snap, diag) =
+            convert_to_gas_snapshot(&raw, &mapping, &raw.inferred_units, None).unwrap();
+        assert!(diag.has_metallicity);
+        assert_rel_close(snap.z_kpc[0] as f64, -42.5, 1e-6, "row 0 z_kpc");
+        assert_rel_close(snap.z_kpc[1] as f64, 31.25, 1e-6, "row 1 z_kpc");
+        assert_rel_close(snap.metallicity_zsun[0] as f64, 0.75, 1e-6, "row 0 Z_sun");
+        assert_rel_close(snap.metallicity_zsun[1] as f64, 1.40, 1e-6, "row 1 Z_sun");
+
+        // Without a metallicity column, lowercase "z" must not be mapped to metallicity.
+        let no_met_cols: Vec<String> = ["T_K", "n_H", "x", "y", "z"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let no_met_map = suggest_schema_mapping(&no_met_cols);
+        assert_eq!(no_met_map.z.as_deref(), Some("z"));
+        assert_eq!(no_met_map.metallicity, None);
+
+        // Uppercase coordinates (X, Y, Z) fall back case-insensitively and are not double-mapped.
+        let upper_coord_cols: Vec<String> = ["T_K", "X", "Y", "Z", "n_H"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let upper_map = suggest_schema_mapping(&upper_coord_cols);
+        assert_eq!(upper_map.x.as_deref(), Some("X"));
+        assert_eq!(upper_map.y.as_deref(), Some("Y"));
+        assert_eq!(upper_map.z.as_deref(), Some("Z"));
+        assert_eq!(upper_map.metallicity, None);
+
+        // Path-prefixed leaf names also prefer exact case-sensitive matches.
+        let prefixed_cols: Vec<String> = ["gas/Z", "gas/n_H", "gas/T_K", "gas/x", "gas/y", "gas/z"]
+            .into_iter()
+            .map(String::from)
+            .collect();
+        let prefixed_map = suggest_schema_mapping(&prefixed_cols);
+        assert_eq!(prefixed_map.z.as_deref(), Some("gas/z"));
+        assert_eq!(prefixed_map.metallicity.as_deref(), Some("gas/Z"));
+    }
+
+    #[test]
+    fn test_ecsv_inferred_units_disambiguate_z_length_and_metallicity_z() {
+        let ecsv = "\
+# %ECSV 1.0
+# ---
+# datatype:
+# - {name: x, unit: Mpc, datatype: float64}
+# - {name: y, unit: Mpc, datatype: float64}
+# - {name: z, unit: Mpc, datatype: float64}
+# - {name: n_H, unit: cm**-3, datatype: float64}
+# - {name: T_K, unit: K, datatype: float64}
+# - {name: Z, unit: mass_fraction, datatype: float64}
+x,y,z,n_H,T_K,Z
+0.01,-0.02,0.03,0.01,1e4,0.0134
+";
+        let raw = parse_dataset_bytes(ecsv.as_bytes(), Some("z_units.ecsv")).unwrap();
+        let rep = inspect_parsed_dataset(&raw, None, None).unwrap();
+        assert_eq!(rep.suggested_mapping.z.as_deref(), Some("z"));
+        assert_eq!(rep.suggested_mapping.metallicity.as_deref(), Some("Z"));
+        assert_eq!(rep.suggested_units.length_unit, LengthUnit::Mpc);
+        assert_eq!(rep.suggested_units.metallicity_unit, MetallicityUnit::MassFraction);
+
+        let (snap, _) =
+            convert_to_gas_snapshot(&raw, &rep.suggested_mapping, &rep.suggested_units, None)
+                .unwrap();
+        assert_rel_close(snap.z_kpc[0] as f64, 30.0, 1e-5, "z Mpc->kpc");
+        assert_rel_close(
+            snap.metallicity_zsun[0] as f64,
+            0.0134 / DEFAULT_SOLAR_Z,
+            1e-5,
+            "Z mass_fraction->Z_sun",
+        );
     }
 }

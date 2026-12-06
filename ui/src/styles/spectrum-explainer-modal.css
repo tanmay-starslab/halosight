@@ -30,9 +30,9 @@
 #spectrum-explainer-modal.is-fullscreen .explainer-card,
 #spectrum-explainer-modal:fullscreen .explainer-card {
   width: 100vw;
-  height: 100vh;
+  height: var(--vh, 100vh);
   max-width: 100vw;
-  max-height: 100vh;
+  max-height: var(--vh, 100vh);
   border-radius: 0;
   border: 0;
   box-shadow: none;
@@ -41,7 +41,7 @@
 @media (max-width: 1180px) {
   #spectrum-explainer-modal:not(.is-fullscreen) .explainer-card {
     width: calc(100vw - 18px);
-    height: calc(100vh - 20px);
-    max-height: calc(100vh - 20px);
+    height: calc(var(--vh, 100vh) - 20px);
+    max-height: calc(var(--vh, 100vh) - 20px);
   }
 }

@@ -231,8 +231,8 @@ function ensureStyles(): void {
     }
     .frb-card {
       width: min(1340px, calc(100vw - 24px));
-      height: min(820px, calc(100vh - 24px));
-      max-height: calc(100vh - 24px);
+      height: min(820px, calc(var(--vh, 100vh) - 24px));
+      max-height: calc(var(--vh, 100vh) - 24px);
       background: rgba(12, 16, 24, 0.985);
       border: 1px solid var(--border-strong);
       border-radius: 14px;

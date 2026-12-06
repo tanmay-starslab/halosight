@@ -296,8 +296,8 @@ export class ThorToolkitModal {
       }
       .thor-modal-popout .thor-shell {
         width: 100vw;
-        max-height: 100vh;
-        height: 100vh;
+        max-height: var(--vh, 100vh);
+        height: var(--vh, 100vh);
         border-radius: 0;
         border: none;
       }
