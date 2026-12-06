@@ -195,6 +195,10 @@ export interface ProjectBundleDispatcherHost {
   applyPaletteFromParam: (rawPalette: string) => void;
   openLabByDeepLinkId: (rawLabId: string, presetId?: string | null) => boolean;
   activateWorkspace: (ws: WorkspaceId, opts?: { updateUrl?: boolean }) => void;
+  getTransferFunction2dPreset?: () => import('./transferFunction2d').TransferFunction2DPresetId | null;
+  setTransferFunction2dPreset?: (presetId: import('./transferFunction2d').TransferFunction2DPresetId | null) => void;
+  getEncodedTfs?: () => Record<string, string>;
+  setEncodedTfs?: (tfs: Record<string, string>) => void;
 }
 
 export function createProjectBundleHandlers(host: ProjectBundleDispatcherHost): {
@@ -354,6 +358,10 @@ export function createProjectBundleHandlers(host: ProjectBundleDispatcherHost): 
       ray: st.ray,
       colormap: st.transfer.colormap,
       activeField: st.activeField,
+      ...(host.getTransferFunction2dPreset
+        ? { transferFunction2dPreset: host.getTransferFunction2dPreset() }
+        : {}),
+      ...(host.getEncodedTfs ? { tfs: host.getEncodedTfs() } : {}),
       backendModeByToolkit: s.backendModeByToolkit,
     });
   };
@@ -433,6 +441,12 @@ export function createProjectBundleHandlers(host: ProjectBundleDispatcherHost): 
           host.applyLayerFromParam(activeField);
         }
         host.applyPaletteFromParam(colormap);
+      },
+      setTransferFunction2dPreset: (presetId) => {
+        host.setTransferFunction2dPreset?.(presetId);
+      },
+      setTfs: (tfs) => {
+        host.setEncodedTfs?.(tfs);
       },
       setBackendModeOverrides: (overrides) => {
         settingsStore.update({ backendModeByToolkit: overrides });

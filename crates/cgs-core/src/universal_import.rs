@@ -93,8 +93,10 @@ impl DatasetFormat {
 
     pub fn from_id(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "swift" | "swift_hdf5" | "swift_eagle" | "eagle" => Some(Self::SwiftHdf5),
-            "gadget" | "gadget4" | "gadget4_arepo" | "arepo" | "gizmo" => Some(Self::Gadget4Arepo),
+            "swift" | "swift_hdf5" | "swift_eagle" => Some(Self::SwiftHdf5),
+            "gadget" | "gadget4" | "gadget4_arepo" | "arepo" | "gizmo" | "eagle" => {
+                Some(Self::Gadget4Arepo)
+            }
             "ramses" | "ramses_amr" | "ramses_disk" => Some(Self::RamsesAmr),
             "enzo" | "enzo_amr" | "enzo_filament" => Some(Self::EnzoAmr),
             "tipsy" | "tipsy_binary" | "changa" | "gasoline" | "tipsy_changa" => {
@@ -1191,13 +1193,20 @@ pub fn detect_dataset_format(filename: Option<&str>, head_bytes: &[u8]) -> Forma
     if head_bytes.len() >= 8 && &head_bytes[..8] == HDF5_MAGIC {
         evidence.push("HDF5 8-byte superblock magic detected".into());
         let ascii = String::from_utf8_lossy(head_bytes);
+        let has_eagle_only_tokens = ascii.contains("SmoothedElementAbundance")
+            || ascii.contains("ElementAbundance")
+            || ascii.contains("SmoothedMetallicity");
         if ascii.contains("InternalEnergies")
             || ascii.contains("MetalMassFractions")
-            || (ascii.contains("Units") && ascii.contains("Cosmology"))
+            || ascii.contains("SmoothedMetalMassFractions")
+            || ascii.contains("SmoothingLengths")
+            || (ascii.contains("Units")
+                && ascii.contains("Cosmology")
+                && !has_eagle_only_tokens
+                && (ascii.contains("HydroScheme") || ascii.contains("SWIFT")))
             || fname_lower.contains("swift")
-            || fname_lower.contains("eagle")
         {
-            evidence.push("SWIFT/EAGLE schema tokens or filename match".into());
+            evidence.push("SWIFT schema tokens or filename match".into());
             return FormatDetectionResult {
                 format: DatasetFormat::SwiftHdf5,
                 format_id: DatasetFormat::SwiftHdf5.id().into(),
@@ -1267,19 +1276,7 @@ pub fn detect_dataset_format(filename: Option<&str>, head_bytes: &[u8]) -> Forma
         // 3a. Structured JSON payload for SWIFT or Gadget-4 / AREPO schema ingestion
         if trimmed.starts_with('{') {
             if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
-                let code_hint = val
-                    .get("sim_code")
-                    .or_else(|| val.get("code"))
-                    .or_else(|| val.get("format"))
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                let has_swift_groups = val.get("Units").is_some() && val.get("Cosmology").is_some();
-                if code_hint.contains("swift")
-                    || code_hint.contains("eagle")
-                    || has_swift_groups
-                    || fname_lower.contains("swift")
-                {
+                if is_swift_json_payload(&val, &fname_lower) {
                     evidence.push("SWIFT Units/Cosmology JSON schema header detected".into());
                     return FormatDetectionResult {
                         format: DatasetFormat::SwiftHdf5,
@@ -1291,13 +1288,22 @@ pub fn detect_dataset_format(filename: Option<&str>, head_bytes: &[u8]) -> Forma
                         delimiter: None,
                     };
                 }
+                let code_hint = val
+                    .get("sim_code")
+                    .or_else(|| val.get("code"))
+                    .or_else(|| val.get("format"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
                 if code_hint.contains("gadget")
                     || code_hint.contains("arepo")
                     || code_hint.contains("gizmo")
+                    || code_hint.contains("eagle")
                     || val.get("Header").is_some()
                     || val.get("PartType0").is_some()
                     || fname_lower.contains("gadget")
                     || fname_lower.contains("arepo")
+                    || fname_lower.contains("eagle")
                 {
                     evidence.push("Gadget-4 / AREPO PartType0 JSON schema detected".into());
                     return FormatDetectionResult {
@@ -2618,6 +2624,59 @@ pub fn parse_astropy_ecsv(
     })
 }
 
+/// Returns `true` if a structured JSON snapshot schema payload represents SWIFT rather than
+/// classic EAGLE or Gadget-4/AREPO (classic EAGLE also carries `Units` and `Cosmology` groups).
+fn is_swift_json_payload(val: &serde_json::Value, fname_lower: &str) -> bool {
+    let code_hint = val
+        .get("sim_code")
+        .or_else(|| val.get("code"))
+        .or_else(|| val.get("format"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if code_hint.contains("swift") {
+        return true;
+    }
+    if code_hint.contains("eagle") {
+        return false;
+    }
+    if val
+        .get("Code")
+        .and_then(|c| c.get("Code"))
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| s.to_ascii_lowercase().contains("swift"))
+    {
+        return true;
+    }
+    if let Some(pt0) = val.get("PartType0").and_then(|v| v.as_object()) {
+        if pt0.contains_key("SmoothingLengths")
+            || pt0.contains_key("InternalEnergies")
+            || pt0.contains_key("MetalMassFractions")
+            || pt0.contains_key("SmoothedMetalMassFractions")
+            || pt0.contains_key("ElementMassFractions")
+            || pt0.contains_key("SmoothedElementMassFractions")
+        {
+            return true;
+        }
+        if pt0.contains_key("SmoothedMetallicity")
+            || pt0.contains_key("ElementAbundance")
+            || pt0.contains_key("SmoothedElementAbundance")
+        {
+            return false;
+        }
+    }
+    if val.get("Units").is_some() && val.get("Cosmology").is_some() {
+        let has_swift_units = val
+            .get("Units")
+            .and_then(|u| u.as_object())
+            .is_some_and(|u| u.contains_key("Unit length in cgs (U_L)"));
+        if has_swift_units || val.get("HydroScheme").is_some() {
+            return true;
+        }
+    }
+    fname_lower.contains("swift")
+}
+
 /// Parse a structured Gadget-4 / AREPO or SWIFT JSON schema payload (used for both
 /// built-in interactive fixtures and exported HDF5 header+sample bundles).
 pub fn parse_gadget_swift_json(
@@ -2627,11 +2686,7 @@ pub fn parse_gadget_swift_json(
     let val: serde_json::Value = serde_json::from_str(text)
         .map_err(|e| UniversalImportError::InvalidFormat(format!("Invalid JSON schema payload: {e}")))?;
 
-    let is_swift = val
-        .get("sim_code")
-        .and_then(|v| v.as_str())
-        .is_some_and(|s| s.to_ascii_lowercase().contains("swift"))
-        || (val.get("Units").is_some() && val.get("Cosmology").is_some());
+    let is_swift = is_swift_json_payload(&val, &name.to_ascii_lowercase());
 
     let format = if is_swift {
         DatasetFormat::SwiftHdf5
@@ -4542,20 +4597,14 @@ pub fn convert_to_gas_snapshot(
             .and_then(positive_finite_f32);
         mass_msun.push(m_raw.unwrap_or(0.0));
 
+        // Leave unmapped/non-finite x_HI at 0.0 (matching `hdf5_mmap_bridge.py` and `snapshot.rs`)
+        // so `GasSnapshot::snapshot_x_hi` delegates to CLOUDY ionization equilibrium rather than
+        // treating synthetic fallback values as real tracked neutral hydrogen.
         let xhi = col_xhi
             .and_then(|c| c.get(i).copied())
             .filter(|v| v.is_finite())
             .map(|v| v.clamp(0.0, 1.0))
-            .unwrap_or_else(|| {
-                // Smooth physical CIE neutral-fraction fallback
-                if t < 1.5e4 && nh > 1.0e-2 {
-                    0.85
-                } else if t < 3.0e4 {
-                    0.05
-                } else {
-                    1.0e-5
-                }
-            });
+            .unwrap_or(0.0);
         x_hi.push(xhi as f32);
 
         if col_xe.is_some() {

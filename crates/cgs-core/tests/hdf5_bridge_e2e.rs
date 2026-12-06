@@ -22,12 +22,12 @@ const FIRE_HELIUM: f64 = 0.25;
 /// App-wide solar metallicity convention, applied to every code (Asplund et al. 2009, as adopted
 /// by Pillepich et al. 2018 for TNG). FIRE-2 papers normalise to 0.02 (Hopkins et al. 2018).
 const Z_SUN: f64 = 0.0127;
-const UNIT_LENGTH_CM: f64 = 3.085_678e21;
+const UNIT_LENGTH_CM: f64 = 3.085_677_581_491_367e21;
 // Mass and velocity units are 2x the Gadget defaults on purpose (see hdf5_fixture.py).
-const UNIT_MASS_G: f64 = 2.0 * 1.989e43;
+const UNIT_MASS_G: f64 = 2.0 * 1.988_409_870_698_051e43;
 const UNIT_VEL_CMS: f64 = 2.0e5;
 // The SIMBA fixture has no Unit* attributes, like real SIMBA snapshots: GIZMO defaults apply.
-const GIZMO_UNIT_MASS_G: f64 = 1.989e43;
+const GIZMO_UNIT_MASS_G: f64 = 1.988_409_870_698_051e43;
 const GIZMO_UNIT_VEL_CMS: f64 = 1.0e5;
 const SWIFT_KERNEL_GAMMA_M4: f64 = 1.825_741_858_350_553_8; // sqrt(10 / 3)
 const A: f64 = 0.5; // Redshift = 1
@@ -96,7 +96,7 @@ fn check_flavor(flavor: &str, format_ok: fn(&SimFormat) -> bool) {
     assert_eq!((cosmo.h0_kms_mpc, cosmo.omega_m), (100.0 * H, 0.3089));
 
     let rel = |got: f32, want: f64| ((got as f64 - want) / want).abs();
-    let has_elem_block = matches!(flavor, "fire" | "simba" | "eagle");
+    let has_elem_block = matches!(flavor, "fire" | "simba" | "eagle" | "swift");
     let has_per_cell_xh = matches!(flavor, "fire" | "simba" | "eagle" | "swift");
     // GIZMO/EAGLE element fractions carry the per-cell X_H block (CGS1 flag 1 << 7, #1448); the
     // trailer after it (disk frame, star count) must still decode.
@@ -201,7 +201,7 @@ fn check_flavor(flavor: &str, format_ok: fn(&SimFormat) -> bool) {
                 rel(snap.x_hi[i], 0.01 * (1.0 + fi)) < 1e-6,
                 "simba cell {i}: x_HI"
             );
-            let dust = 1e-7 * GIZMO_UNIT_MASS_G / 1.98847e33 / H;
+            let dust = 1e-7 * GIZMO_UNIT_MASS_G / cgs_core::universal_import::MSUN_G / H;
             assert!(rel(snap.dust_msun[i], dust) < 1e-5, "simba cell {i}: dust");
         }
 

@@ -27,7 +27,8 @@ use crate::cos_lsf::CosLsf;
 use crate::io::fits_loader::{FITS_BLOCK_BYTES, FITS_CARD_BYTES};
 use crate::kinematics::{AOD_CONST, C_KMS};
 use crate::voigt::{
-    apply_photon_noise, voigt_profile_slice, LsfPlan, MAX_FIT_PIXELS, SQRT_PI_E2_OVER_MEC,
+    apply_photon_noise, build_padded_vel_grid, voigt_profile_slice, LsfPlan, MAX_FIT_PIXELS,
+    SQRT_PI_E2_OVER_MEC,
 };
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
@@ -1103,6 +1104,9 @@ struct ResolvedTransition {
     f_osc: f64,
     gamma_s: f64,
     vel_kms: Vec<f64>,
+    /// Padded velocity grid (`vel_kms.len() + 2 * lsf_plan.pad_radius()`) so optical depth
+    /// is evaluated beyond the window edges before LSF convolution.
+    vel_model: Vec<f64>,
     flux: Vec<f64>,
     flux_err: Vec<f64>,
     lsf_plan: LsfPlan,
@@ -1142,7 +1146,7 @@ pub struct VoigtLmRequest {
     #[serde(default)]
     pub lsf: Option<CosLsf>,
     /// Optional global absorber redshift `z` used for observed-frame COS LSF gating (default `0.0`).
-    #[serde(default)]
+    #[serde(default, alias = "z_obs")]
     pub redshift: Option<f64>,
     #[serde(default)]
     pub initial_components: Vec<VoigtComponentGuess>,
@@ -1326,6 +1330,7 @@ fn resolve_transition(
         }
     });
     let lsf_plan = LsfPlan::build(n, dv_kms, lambda_obs_a, r, cos_lsf);
+    let vel_model = build_padded_vel_grid(&vel_kms, dv_kms, lsf_plan.pad_radius());
 
     let mask: Vec<bool> = vel_kms
         .iter()
@@ -1346,6 +1351,7 @@ fn resolve_transition(
         f_osc,
         gamma_s,
         vel_kms,
+        vel_model,
         flux,
         flux_err,
         lsf_plan,
@@ -1416,11 +1422,22 @@ pub fn evaluate_voigt_transition_flux_with_lsf_at_z(
     if n == 0 {
         return Vec::new();
     }
+    let (plan, vel_model) = if n >= 3 {
+        let dv = ((vel_kms[n - 1] - vel_kms[0]).abs() / ((n - 1) as f64)).max(1e-3);
+        let z_eff = if redshift.is_finite() { redshift.max(0.0) } else { 0.0 };
+        let lambda_obs_a = lambda_rest_a * (1.0 + z_eff);
+        let plan = LsfPlan::build(n, dv, lambda_obs_a, resolving_power, lsf);
+        let vel_model = build_padded_vel_grid(vel_kms, dv, plan.pad_radius());
+        (plan, vel_model)
+    } else {
+        (LsfPlan::None, vel_kms.to_vec())
+    };
+    let n_m = vel_model.len();
     let lambda_cm = lambda_rest_a * 1e-8;
     let coeff_tau = SQRT_PI_E2_OVER_MEC * f_osc * lambda_cm;
-    let mut tau = vec![0.0_f64; n];
-    let mut u_buf = vec![0.0_f64; n];
-    let mut h_buf = vec![0.0_f64; n];
+    let mut tau = vec![0.0_f64; n_m];
+    let mut u_buf = vec![0.0_f64; n_m];
+    let mut h_buf = vec![0.0_f64; n_m];
 
     for &(vc, log_n, b_in) in components {
         let b_kms = b_in.clamp(B_KMS_MIN, B_KMS_MAX);
@@ -1429,23 +1446,19 @@ pub fn evaluate_voigt_transition_flux_with_lsf_at_z(
         let n_col = 10.0_f64.powf(log_n.clamp(LOG_N_MIN, LOG_N_MAX));
         let a_damp = (gamma_s * lambda_cm) / (4.0 * PI * b_cms);
         let tau_0 = coeff_tau * n_col / b_cms;
-        for i in 0..n {
-            u_buf[i] = (vel_kms[i] - vc) * inv_b;
+        for i in 0..n_m {
+            u_buf[i] = (vel_model[i] - vc) * inv_b;
         }
         voigt_profile_slice(&u_buf, a_damp, &mut h_buf);
-        for i in 0..n {
+        for i in 0..n_m {
             tau[i] += tau_0 * h_buf[i];
         }
     }
 
     let flux: Vec<f64> = tau.into_iter().map(|t| (-t.min(500.0)).exp()).collect();
     if n >= 3 {
-        let dv = ((vel_kms[n - 1] - vel_kms[0]).abs() / ((n - 1) as f64)).max(1e-3);
-        let z_eff = if redshift.is_finite() { redshift.max(0.0) } else { 0.0 };
-        let lambda_obs_a = lambda_rest_a * (1.0 + z_eff);
-        let plan = LsfPlan::build(n, dv, lambda_obs_a, resolving_power, lsf);
         let mut out = vec![0.0_f64; n];
-        plan.convolve_into(&flux, &mut out);
+        plan.convolve_padded_into(&flux, &mut out);
         return out;
     }
     flux
@@ -1460,18 +1473,18 @@ fn eval_single_component_tau_into(
     h_buf: &mut [f64],
     tau_out: &mut [f64],
 ) {
-    let n = tr.vel_kms.len();
+    let n_m = tr.vel_model.len();
     let b_kms = c.b.clamp(B_KMS_MIN, B_KMS_MAX);
     let inv_b = 1.0 / b_kms;
     let inv_b_cms = inv_b * 1e-5;
     let n_col = 10.0_f64.powf(c.log_n.clamp(LOG_N_MIN, LOG_N_MAX));
     let a_damp = (tr.gamma_s * lambda_cm * (0.25 * std::f64::consts::FRAC_1_PI)) * inv_b_cms;
     let tau_0 = coeff_tau * n_col * inv_b_cms;
-    for i in 0..n {
-        u_buf[i] = (tr.vel_kms[i] - c.v) * inv_b;
+    for i in 0..n_m {
+        u_buf[i] = (tr.vel_model[i] - c.v) * inv_b;
     }
-    voigt_profile_slice(&u_buf[..n], a_damp, &mut h_buf[..n]);
-    for i in 0..n {
+    voigt_profile_slice(&u_buf[..n_m], a_damp, &mut h_buf[..n_m]);
+    for i in 0..n_m {
         tau_out[i] = tau_0 * h_buf[i];
     }
 }
@@ -1485,18 +1498,18 @@ fn add_single_component_tau_into(
     h_buf: &mut [f64],
     tau_acc: &mut [f64],
 ) {
-    let n = tr.vel_kms.len();
+    let n_m = tr.vel_model.len();
     let b_kms = c.b.clamp(B_KMS_MIN, B_KMS_MAX);
     let inv_b = 1.0 / b_kms;
     let inv_b_cms = inv_b * 1e-5;
     let n_col = 10.0_f64.powf(c.log_n.clamp(LOG_N_MIN, LOG_N_MAX));
     let a_damp = (tr.gamma_s * lambda_cm * (0.25 * std::f64::consts::FRAC_1_PI)) * inv_b_cms;
     let tau_0 = coeff_tau * n_col * inv_b_cms;
-    for i in 0..n {
-        u_buf[i] = (tr.vel_kms[i] - c.v) * inv_b;
+    for i in 0..n_m {
+        u_buf[i] = (tr.vel_model[i] - c.v) * inv_b;
     }
-    voigt_profile_slice(&u_buf[..n], a_damp, &mut h_buf[..n]);
-    for i in 0..n {
+    voigt_profile_slice(&u_buf[..n_m], a_damp, &mut h_buf[..n_m]);
+    for i in 0..n_m {
         tau_acc[i] += tau_0 * h_buf[i];
     }
 }
@@ -1511,7 +1524,8 @@ fn eval_transition_model_into(
     out_buf: &mut [f64],
 ) {
     let n = tr.vel_kms.len();
-    tau_buf[..n].fill(0.0);
+    let n_m = tr.vel_model.len();
+    tau_buf[..n_m].fill(0.0);
     let lambda_cm = tr.lambda_rest_a * 1e-8;
     let coeff_tau = SQRT_PI_E2_OVER_MEC * tr.f_osc * lambda_cm;
 
@@ -1519,10 +1533,10 @@ fn eval_transition_model_into(
         add_single_component_tau_into(tr, c, lambda_cm, coeff_tau, u_buf, h_buf, tau_buf);
     }
 
-    for i in 0..n {
+    for i in 0..n_m {
         flux_buf[i] = (-tau_buf[i].min(500.0)).exp();
     }
-    tr.lsf_plan.convolve_into(&flux_buf[..n], &mut out_buf[..n]);
+    tr.lsf_plan.convolve_padded_into(&flux_buf[..n_m], &mut out_buf[..n]);
 }
 
 /// Auto-seed 1..=4 initial Voigt components from apparent optical depth peaks when none are provided.
@@ -1857,7 +1871,7 @@ pub fn fit_voigt_lm(req: &VoigtLmRequest) -> Result<VoigtLmResult, String> {
 
     let max_pix = transitions
         .iter()
-        .map(|t| t.vel_kms.len())
+        .map(|t| t.vel_model.len())
         .max()
         .unwrap_or(16);
     let mut u_buf = vec![0.0_f64; max_pix];
@@ -1955,19 +1969,20 @@ pub fn fit_voigt_lm(req: &VoigtLmRequest) -> Result<VoigtLmResult, String> {
 
         for (tr, masked_px) in transitions.iter().zip(masked_pixels_per_tr.iter()) {
             let n_tr = tr.vel_kms.len();
+            let n_m = tr.vel_model.len();
             let n_tr_masked = masked_px.len();
             let lambda_cm = tr.lambda_rest_a * 1e-8;
             let coeff_tau = SQRT_PI_E2_OVER_MEC * tr.f_osc * lambda_cm;
 
-            tau_total[..n_tr].fill(0.0);
+            tau_total[..n_m].fill(0.0);
             for (ci, &c) in c_state.iter().enumerate() {
-                let ct = &mut comp_taus[ci * max_pix..ci * max_pix + n_tr];
+                let ct = &mut comp_taus[ci * max_pix..ci * max_pix + n_m];
                 eval_single_component_tau_into(tr, c, lambda_cm, coeff_tau, u, h, ct);
-                for i in 0..n_tr {
+                for i in 0..n_m {
                     tau_total[i] += ct[i];
                 }
             }
-            for i in 0..n_tr {
+            for i in 0..n_m {
                 flux_total[i] = (-tau_total[i].min(500.0)).exp();
             }
 
@@ -1975,8 +1990,8 @@ pub fn fit_voigt_lm(req: &VoigtLmRequest) -> Result<VoigtLmResult, String> {
                 match slot {
                     ParamSlot::LogN(idx) => {
                         // Exact analytic derivative: d(exp(-tau_tot))/d(log10 N_k) = -ln(10) * tau_k * exp(-tau_tot)
-                        let ct_idx = &comp_taus[idx * max_pix..idx * max_pix + n_tr];
-                        for i in 0..n_tr {
+                        let ct_idx = &comp_taus[idx * max_pix..idx * max_pix + n_m];
+                        for i in 0..n_m {
                             flux_diff[i] = if tau_total[i] < 500.0 {
                                 -std::f64::consts::LN_10 * ct_idx[i] * flux_total[i]
                             } else {
@@ -1984,7 +1999,7 @@ pub fn fit_voigt_lm(req: &VoigtLmRequest) -> Result<VoigtLmResult, String> {
                             };
                         }
                         tr.lsf_plan
-                            .convolve_into(&flux_diff[..n_tr], &mut m_diff[..n_tr]);
+                            .convolve_padded_into(&flux_diff[..n_m], &mut m_diff[..n_tr]);
 
                         let jac_row = &mut jac[p * n_data..(p + 1) * n_data];
                         for (k, &(i, inv_err)) in masked_px.iter().enumerate() {
@@ -2018,20 +2033,20 @@ pub fn fit_voigt_lm(req: &VoigtLmRequest) -> Result<VoigtLmResult, String> {
                         }
                         let inv_step = 1.0 / step;
 
-                        tau_plus[..n_tr].copy_from_slice(&tau_total[..n_tr]);
+                        tau_plus[..n_m].copy_from_slice(&tau_total[..n_m]);
                         for ci in 0..c_state.len() {
                             let changed = c_p[ci].v != c_state[ci].v
                                 || c_p[ci].b != c_state[ci].b
                                 || c_m[ci].v != c_state[ci].v
                                 || c_m[ci].b != c_state[ci].b;
                             if changed {
-                                let ct = &comp_taus[ci * max_pix..ci * max_pix + n_tr];
-                                for i in 0..n_tr {
+                                let ct = &comp_taus[ci * max_pix..ci * max_pix + n_m];
+                                for i in 0..n_m {
                                     tau_plus[i] = (tau_plus[i] - ct[i]).max(0.0);
                                 }
                             }
                         }
-                        tau_minus[..n_tr].copy_from_slice(&tau_plus[..n_tr]);
+                        tau_minus[..n_m].copy_from_slice(&tau_plus[..n_m]);
                         for ci in 0..c_state.len() {
                             let changed = c_p[ci].v != c_state[ci].v
                                 || c_p[ci].b != c_state[ci].b
@@ -2045,7 +2060,7 @@ pub fn fit_voigt_lm(req: &VoigtLmRequest) -> Result<VoigtLmResult, String> {
                                     coeff_tau,
                                     u,
                                     h,
-                                    &mut tau_plus[..n_tr],
+                                    &mut tau_plus[..n_m],
                                 );
                                 add_single_component_tau_into(
                                     tr,
@@ -2054,17 +2069,17 @@ pub fn fit_voigt_lm(req: &VoigtLmRequest) -> Result<VoigtLmResult, String> {
                                     coeff_tau,
                                     u,
                                     h,
-                                    &mut tau_minus[..n_tr],
+                                    &mut tau_minus[..n_m],
                                 );
                             }
                         }
 
-                        for i in 0..n_tr {
+                        for i in 0..n_m {
                             flux_diff[i] =
                                 (-tau_plus[i].min(500.0)).exp() - (-tau_minus[i].min(500.0)).exp();
                         }
                         tr.lsf_plan
-                            .convolve_into(&flux_diff[..n_tr], &mut m_diff[..n_tr]);
+                            .convolve_padded_into(&flux_diff[..n_m], &mut m_diff[..n_tr]);
 
                         let jac_row = &mut jac[p * n_data..(p + 1) * n_data];
                         for (k, &(i, inv_err)) in masked_px.iter().enumerate() {
@@ -3205,6 +3220,7 @@ fn finalize_parsed_spectrum(
         f_osc,
         gamma_s,
         vel_kms: vel_kms.clone(),
+        vel_model: vel_kms.clone(),
         flux: flux_norm.clone(),
         flux_err: flux_err.clone(),
         lsf_plan: LsfPlan::None,
@@ -5345,7 +5361,11 @@ mod tests {
                 .collect();
             apply_ties(&mut c_state, &guesses);
 
-            let max_pix = vel.len();
+            let max_pix = transitions
+                .iter()
+                .map(|t| t.vel_model.len())
+                .max()
+                .unwrap_or(vel.len());
             let n_data: usize = transitions
                 .iter()
                 .map(|t| t.mask.iter().filter(|&&m| m).count())
@@ -5408,11 +5428,12 @@ mod tests {
             let mut d_offset = 0usize;
             for tr in &transitions {
                 let n_tr = tr.vel_kms.len();
+                let n_m = tr.vel_model.len();
                 let n_tr_masked = tr.mask.iter().filter(|&&m| m).count();
                 let lambda_cm = tr.lambda_rest_a * 1e-8;
                 let coeff_tau = SQRT_PI_E2_OVER_MEC * tr.f_osc * lambda_cm;
                 for (ci, &c) in c_state.iter().enumerate() {
-                    eval_single_component_tau_into(tr, c, lambda_cm, coeff_tau, &mut u, &mut h, &mut comp_taus[ci][..n_tr]);
+                    eval_single_component_tau_into(tr, c, lambda_cm, coeff_tau, &mut u, &mut h, &mut comp_taus[ci][..n_m]);
                 }
                 for (p, &slot) in slots.iter().enumerate() {
                     c_plus.copy_from_slice(&c_state);
@@ -5440,12 +5461,12 @@ mod tests {
                         }
                     };
                     let inv_step = 1.0 / step;
-                    tau_p[..n_tr].fill(0.0);
+                    tau_p[..n_m].fill(0.0);
                     match slot {
                         ParamSlot::LogN(idx) => {
                             for (ci, ct) in comp_taus.iter().enumerate() {
                                 if ci != idx {
-                                    for i in 0..n_tr {
+                                    for i in 0..n_m {
                                         tau_p[i] += ct[i];
                                     }
                                 }
@@ -5453,7 +5474,7 @@ mod tests {
                             let base_n = 10.0_f64.powf(c_state[idx].log_n.clamp(LOG_N_MIN, LOG_N_MAX));
                             let sp = 10.0_f64.powf(c_plus[idx].log_n.clamp(LOG_N_MIN, LOG_N_MAX)) / base_n;
                             let sm = 10.0_f64.powf(c_minus[idx].log_n.clamp(LOG_N_MIN, LOG_N_MAX)) / base_n;
-                            for i in 0..n_tr {
+                            for i in 0..n_m {
                                 let base = tau_p[i];
                                 tau_p[i] = base + comp_taus[idx][i] * sp;
                                 tau_m[i] = base + comp_taus[idx][i] * sm;
@@ -5462,24 +5483,24 @@ mod tests {
                         ParamSlot::V(_) | ParamSlot::B(_) => {
                             for (ci, ct) in comp_taus.iter().enumerate() {
                                 if c_plus[ci].v == c_state[ci].v && c_plus[ci].b == c_state[ci].b && c_minus[ci].v == c_state[ci].v && c_minus[ci].b == c_state[ci].b {
-                                    for i in 0..n_tr {
+                                    for i in 0..n_m {
                                         tau_p[i] += ct[i];
                                     }
                                 }
                             }
-                            tau_m[..n_tr].copy_from_slice(&tau_p[..n_tr]);
+                            tau_m[..n_m].copy_from_slice(&tau_p[..n_m]);
                             for ci in 0..c_state.len() {
                                 if c_plus[ci].v != c_state[ci].v || c_plus[ci].b != c_state[ci].b || c_minus[ci].v != c_state[ci].v || c_minus[ci].b != c_state[ci].b {
-                                    add_single_component_tau_into(tr, c_plus[ci], lambda_cm, coeff_tau, &mut u, &mut h, &mut tau_p[..n_tr]);
-                                    add_single_component_tau_into(tr, c_minus[ci], lambda_cm, coeff_tau, &mut u, &mut h, &mut tau_m[..n_tr]);
+                                    add_single_component_tau_into(tr, c_plus[ci], lambda_cm, coeff_tau, &mut u, &mut h, &mut tau_p[..n_m]);
+                                    add_single_component_tau_into(tr, c_minus[ci], lambda_cm, coeff_tau, &mut u, &mut h, &mut tau_m[..n_m]);
                                 }
                             }
                         }
                     }
-                    for i in 0..n_tr {
+                    for i in 0..n_m {
                         flux_b[i] = (-tau_p[i].min(500.0)).exp() - (-tau_m[i].min(500.0)).exp();
                     }
-                    tr.lsf_plan.convolve_into(&flux_b[..n_tr], &mut m_p[..n_tr]);
+                    tr.lsf_plan.convolve_padded_into(&flux_b[..n_m], &mut m_p[..n_tr]);
                     let mut d_idx = d_offset;
                     for i in 0..n_tr {
                         if tr.mask[i] {
@@ -6251,27 +6272,31 @@ mod tests {
         let lam = 1031.9261_f64; // O VI 1032
         let f_osc = 0.1325_f64;
         let gamma = 4.17e8_f64;
+        let lsf_plan = LsfPlan::build(n_pix, 2.0, lam, Some(20_000.0), None);
+        let vel_model = build_padded_vel_grid(&vel, 2.0, lsf_plan.pad_radius());
+        let n_m = vel_model.len();
         let tr_state = ResolvedTransition {
             line_id: "OVI_1032".to_string(),
             label: "O VI 1032".to_string(),
             vel_kms: vel.clone(),
+            vel_model,
             flux: vec![1.0; n_pix],
             flux_err: vec![0.02; n_pix],
             mask: vec![true; n_pix],
             lambda_rest_a: lam,
             f_osc,
             gamma_s: gamma,
-            lsf_plan: LsfPlan::build(n_pix, 2.0, lam, Some(20_000.0), None),
+            lsf_plan,
             lsf_warning: None,
         };
         let comp_states = [
             CompState { v: -18.0, log_n: 14.1, b: 16.0 },
             CompState { v: 22.0, log_n: 13.7, b: 24.0 },
         ];
-        let mut u = vec![0.0; n_pix];
-        let mut h = vec![0.0; n_pix];
-        let mut tau = vec![0.0; n_pix];
-        let mut flux = vec![0.0; n_pix];
+        let mut u = vec![0.0; n_m];
+        let mut h = vec![0.0; n_m];
+        let mut tau = vec![0.0; n_m];
+        let mut flux = vec![0.0; n_m];
         let mut synth_flux = vec![0.0; n_pix];
         eval_transition_model_into(
             &tr_state,
@@ -6295,18 +6320,18 @@ mod tests {
         eval_transition_model_into(&tr_state, &c_m, &mut u, &mut h, &mut tau, &mut flux, &mut m_m);
         let lambda_cm = lam * 1e-8;
         let coeff_tau = SQRT_PI_E2_OVER_MEC * f_osc * lambda_cm;
-        let mut tau0 = vec![0.0; n_pix];
-        let mut tau1 = vec![0.0; n_pix];
+        let mut tau0 = vec![0.0; n_m];
+        let mut tau1 = vec![0.0; n_m];
         eval_single_component_tau_into(&tr_state, comp_states[0], lambda_cm, coeff_tau, &mut u, &mut h, &mut tau0);
         eval_single_component_tau_into(&tr_state, comp_states[1], lambda_cm, coeff_tau, &mut u, &mut h, &mut tau1);
-        let raw_deriv: Vec<f64> = (0..n_pix)
+        let raw_deriv: Vec<f64> = (0..n_m)
             .map(|i| {
                 let tt = tau0[i] + tau1[i];
                 -std::f64::consts::LN_10 * tau0[i] * (-tt).exp()
             })
             .collect();
         let mut analytic_deriv = vec![0.0; n_pix];
-        tr_state.lsf_plan.convolve_into(&raw_deriv, &mut analytic_deriv);
+        tr_state.lsf_plan.convolve_padded_into(&raw_deriv, &mut analytic_deriv);
         for i in 0..n_pix {
             let fd_deriv = (m_p[i] - m_m[i]) / (2.0 * h_fd);
             assert!(
@@ -6788,5 +6813,69 @@ mod tests {
         }
         let rel = (prof.n_a_total - ref_na_tot).abs() / ref_na_tot.abs().max(1.0);
         assert!(rel <= 1e-12, "AOD parity mismatch: rel={rel:.3e}");
+    }
+
+    #[test]
+    fn r13_voigt_fit_narrow_window_edge_component_recovery_cos_g130m() {
+        let dv = 2.0_f64;
+        let vel_wide: Vec<f64> = (-450..=450).map(|i| i as f64 * dv).collect();
+        let true_v = -160.0;
+        let true_log_n = 14.15;
+        let true_b = 18.0;
+        let lam = 1215.6701;
+        let f_osc = 0.4164;
+        let gamma = 6.265e8;
+        let flux_wide = evaluate_voigt_transition_flux_with_lsf_at_z(
+            lam,
+            f_osc,
+            gamma,
+            &vel_wide,
+            &[(true_v, true_log_n, true_b)],
+            None,
+            Some(CosLsf::CosG130mLp4),
+            0.0,
+        );
+        let vel_win: Vec<f64> = vel_wide[350..=550].to_vec();
+        let flux_win: Vec<f64> = flux_wide[350..=550].to_vec();
+        assert!((vel_win[0] - (-200.0)).abs() < 1e-9 && (vel_win[vel_win.len() - 1] - 200.0).abs() < 1e-9);
+
+        let req = VoigtLmRequest {
+            transitions: vec![TransitionSpectrumInput {
+                line_id: Some("HI_1216".into()),
+                label: Some("H I 1216".into()),
+                lambda_rest_a: Some(lam),
+                f_osc: Some(f_osc),
+                gamma_s: Some(gamma),
+                vel_kms: vel_win.clone(),
+                flux: flux_win,
+                flux_err: vec![0.005; vel_win.len()],
+                resolving_power: None,
+                lsf: Some(CosLsf::CosG130mLp4),
+                redshift: None,
+            }],
+            resolving_power: None,
+            lsf: Some(CosLsf::CosG130mLp4),
+            redshift: Some(0.0),
+            initial_components: vec![VoigtComponentGuess {
+                v_center_kms: -156.0,
+                log10_n_cm2: 13.9,
+                b_kms: 22.0,
+                fixed: false,
+                fix_v: false,
+                fix_log_n: false,
+                fix_b: false,
+                tie_v_to: None,
+                tie_b_to: None,
+            }],
+            max_iterations: Some(80),
+            v_fit_min_kms: None,
+            v_fit_max_kms: None,
+            object_name: Some("EdgeCOS".into()),
+        };
+        let res = fit_voigt_lm(&req).expect("narrow-window edge COS fit must converge");
+        let c = &res.components[0];
+        assert!((c.v_center_kms - true_v).abs() < 0.2, "v_center: {}", c.v_center_kms);
+        assert!((c.log10_n_cm2 - true_log_n).abs() < 0.01, "logN: {}", c.log10_n_cm2);
+        assert!((c.b_kms - true_b).abs() < 0.3, "b: {}", c.b_kms);
     }
 }

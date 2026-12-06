@@ -15,8 +15,8 @@ use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
-use std::time::UNIX_EPOCH;
+use std::sync::{Mutex, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Default persistent derived cache budget (`512 MB`), overridable via `CGS_DERIVED_CACHE_MAX_MB`.
 pub const DEFAULT_DERIVED_CACHE_MAX_MB: u64 = 512;
@@ -120,6 +120,9 @@ pub struct DerivedDiskCache {
     lru_lock: Mutex<std::collections::HashMap<String, u64>>,
     /// Serializes disk eviction sweeps without blocking concurrent `get()`/`record_access()` calls.
     evict_lock: Mutex<()>,
+    /// Coordinates `clear()` (exclusive write lock) against concurrent `put_parts()` (shared read lock)
+    /// so writes cannot race with directory removal or survive `clear()`.
+    clear_lock: RwLock<()>,
 }
 
 impl DerivedDiskCache {
@@ -136,6 +139,7 @@ impl DerivedDiskCache {
             access_seq: AtomicU64::new(1),
             lru_lock: Mutex::new(std::collections::HashMap::new()),
             evict_lock: Mutex::new(()),
+            clear_lock: RwLock::new(()),
         }
     }
 
@@ -191,7 +195,8 @@ impl DerivedDiskCache {
         }
     }
 
-    /// Look up raw cached bytes for `key`. Updates LRU recency on hit.
+    /// Look up raw cached bytes for `key`. Updates LRU recency and file mtime on hit so LRU
+    /// ordering survives across process restarts.
     pub fn get(&self, key: &DerivedCacheKey) -> Option<Vec<u8>> {
         let digest = key.digest_hex();
         let path = self.entry_path(&digest);
@@ -199,6 +204,10 @@ impl DerivedDiskCache {
             Ok(bytes) => {
                 self.hits.fetch_add(1, Ordering::Relaxed);
                 self.record_access(&digest);
+                // Best-effort mtime touch so cross-restart LRU eviction reflects recent hits.
+                if let Ok(file) = fs::OpenOptions::new().write(true).open(&path) {
+                    let _ = file.set_modified(SystemTime::now());
+                }
                 Some(bytes)
             }
             Err(_) => {
@@ -224,6 +233,7 @@ impl DerivedDiskCache {
 
     /// Like [`Self::put`], but writes the concatenation of `parts` without building it in memory.
     pub fn put_parts(&self, key: &DerivedCacheKey, parts: &[&[u8]]) -> io::Result<()> {
+        let _clear_guard = self.clear_lock.read().unwrap_or_else(|e| e.into_inner());
         let digest = key.digest_hex();
         let target = self.entry_path(&digest);
         if let Some(parent) = target.parent() {
@@ -271,10 +281,17 @@ impl DerivedDiskCache {
         self.put(key, &bytes)
     }
 
-    /// Remove all entries from `<cache_root>/derived`.
+    /// Remove all entries from `<cache_root>/derived`, synchronized against concurrent
+    /// `put_parts()` writes and LRU eviction sweeps.
     pub fn clear(&self) -> io::Result<()> {
+        let _clear_guard = self.clear_lock.write().unwrap_or_else(|e| e.into_inner());
+        let _evict_guard = self.evict_lock.lock().unwrap_or_else(|e| e.into_inner());
         if self.dir.exists() {
-            fs::remove_dir_all(&self.dir)?;
+            if let Err(err) = fs::remove_dir_all(&self.dir) {
+                if err.kind() != io::ErrorKind::NotFound {
+                    return Err(err);
+                }
+            }
         }
         if let Ok(mut map) = self.lru_lock.lock() {
             map.clear();
@@ -828,6 +845,68 @@ mod tests {
         assert!(cache.get(&k_a).is_some());
         assert!(cache.get(&k_c).is_some());
         assert!(cache.get(&k_b).is_none());
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_derived_cache_get_updates_mtime_for_cross_restart_lru() {
+        let root = unique_temp_dir("mtime-lru");
+        let k_a = DerivedCacheKey::from_parts("snap.h5", 10, 1, "a");
+        let k_b = DerivedCacheKey::from_parts("snap.h5", 10, 1, "b");
+        let k_c = DerivedCacheKey::from_parts("snap.h5", 10, 1, "c");
+
+        {
+            let cache = DerivedDiskCache::new(&root).with_max_bytes(3200);
+            cache.put(&k_a, &[1u8; 1200]).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            cache.put(&k_b, &[2u8; 1200]).unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            // Touch k_a via get() so its mtime becomes newer than k_b
+            assert!(cache.get(&k_a).is_some());
+        }
+
+        // Simulate restart with a fresh DerivedDiskCache (empty in-memory lru_lock)
+        {
+            let restarted = DerivedDiskCache::new(&root).with_max_bytes(3200);
+            restarted.put(&k_c, &[3u8; 1200]).unwrap();
+            assert!(
+                restarted.get(&k_a).is_some(),
+                "k_a was touched via get() before restart and must survive LRU eviction"
+            );
+            assert!(
+                restarted.get(&k_b).is_none(),
+                "k_b had older mtime and should be evicted after restart"
+            );
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_derived_cache_clear_synchronized_with_concurrent_puts() {
+        use std::sync::Arc;
+        let root = unique_temp_dir("clear-race");
+        let cache = Arc::new(DerivedDiskCache::new(&root).with_max_bytes(64 * 1024));
+
+        let mut handles = Vec::new();
+        for t in 0..4 {
+            let c = Arc::clone(&cache);
+            handles.push(std::thread::spawn(move || {
+                for i in 0..25 {
+                    let k = DerivedCacheKey::from_parts("snap.h5", 10, 1, format!("t{t}-{i}"));
+                    c.put(&k, &[t as u8; 256]).expect("put_parts must not fail with ENOENT during clear()");
+                }
+            }));
+        }
+        for _ in 0..8 {
+            cache.clear().expect("clear must succeed");
+            std::thread::sleep(std::time::Duration::from_millis(2));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        // Final clear leaves zero entries
+        cache.clear().unwrap();
+        assert_eq!(cache.stats().entry_count, 0);
         let _ = fs::remove_dir_all(&root);
     }
 }

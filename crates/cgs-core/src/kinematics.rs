@@ -69,6 +69,14 @@ const GL8_WEIGHTS: [f64; 8] = [
 /// Minimum normalized flux floor used when computing apparent optical depth $\tau_a = -\ln F$.
 const FLUX_TAU_FLOOR: f64 = 1e-4;
 
+/// Minimum normalized flux floor used when propagating statistical flux noise into $\sigma(\tau_a)$
+/// (aligned with `voigt_fit::AOD_FLUX_FLOOR`).
+const AOD_ERR_FLUX_FLOOR: f64 = 0.005;
+
+/// Upper cap [dex] on reported $\sigma(\log_{10} N_{\mathrm{AOD}})$ (aligned with `voigt_fit.rs`)
+/// so near-zero absorption in noisy spectra cannot blow up to unphysical values.
+const MAX_LOG_N_AOD_ERR_DEX: f64 = 2.0;
+
 /// Normalized flux threshold below which a transition is flagged as saturated.
 const SATURATION_FLUX_THRESHOLD: f64 = 0.05;
 
@@ -177,38 +185,55 @@ pub fn compute_kinematics_with_continuum_err(
         return SpectrumKinematics::default();
     }
 
-    // Filter out any non-finite velocity coordinates so NaN/Inf cannot poison quadrature weights,
-    // centroids, or v05/v95 percentiles. Fast path avoids allocation when all v_kms are finite.
-    let mut filtered_v: Vec<f64> = Vec::new();
-    let mut filtered_f: Vec<f64> = Vec::new();
-    let mut filtered_ce: Vec<f64> = Vec::new();
-    let (v_kms, flux, continuum_err): (&[f64], &[f64], Option<&[f64]>) =
-        if v_kms[..raw_n].iter().all(|v| v.is_finite()) {
-            (&v_kms[..raw_n], &flux[..raw_n], continuum_err)
-        } else {
-            filtered_v.reserve(raw_n);
-            filtered_f.reserve(raw_n);
+    // Filter out any non-finite velocity coordinates and ensure ascending velocity order so
+    // NaN/Inf cannot poison quadrature weights, centroids, or v05/v95 percentiles, and descending
+    // or non-monotonic grids never swap v05_kms / v95_kms. Fast path avoids allocation when all
+    // v_kms are finite and already ascending.
+    let mut owned_v: Vec<f64> = Vec::new();
+    let mut owned_f: Vec<f64> = Vec::new();
+    let mut owned_ce: Vec<f64> = Vec::new();
+    let all_finite = v_kms[..raw_n].iter().all(|v| v.is_finite());
+    let already_ascending = all_finite && v_kms[..raw_n].windows(2).all(|w| w[0] <= w[1]);
+    let (v_kms, flux, continuum_err): (&[f64], &[f64], Option<&[f64]>) = if already_ascending {
+        (&v_kms[..raw_n], &flux[..raw_n], continuum_err)
+    } else {
+        let mut triples: Vec<(f64, f64, f64)> = Vec::with_capacity(raw_n);
+        for i in 0..raw_n {
+            if v_kms[i].is_finite() {
+                let ce_val = continuum_err
+                    .and_then(|ce| ce.get(i).copied())
+                    .unwrap_or(0.0);
+                triples.push((v_kms[i], flux[i], ce_val));
+            }
+        }
+        if triples.len() < 2 {
+            return SpectrumKinematics::default();
+        }
+        if !triples.windows(2).all(|w| w[0].0 <= w[1].0) {
+            if triples.windows(2).all(|w| w[0].0 >= w[1].0) {
+                triples.reverse();
+            } else {
+                triples.sort_by(|a, b| a.0.total_cmp(&b.0));
+            }
+        }
+        owned_v.reserve(triples.len());
+        owned_f.reserve(triples.len());
+        if continuum_err.is_some() {
+            owned_ce.reserve(triples.len());
+        }
+        for (v, f, ce_val) in triples {
+            owned_v.push(v);
+            owned_f.push(f);
             if continuum_err.is_some() {
-                filtered_ce.reserve(raw_n);
+                owned_ce.push(ce_val);
             }
-            for i in 0..raw_n {
-                if v_kms[i].is_finite() {
-                    filtered_v.push(v_kms[i]);
-                    filtered_f.push(flux[i]);
-                    if let Some(ce) = continuum_err {
-                        filtered_ce.push(ce.get(i).copied().unwrap_or(0.0));
-                    }
-                }
-            }
-            if filtered_v.len() < 2 {
-                return SpectrumKinematics::default();
-            }
-            (
-                &filtered_v,
-                &filtered_f,
-                continuum_err.map(|_| filtered_ce.as_slice()),
-            )
-        };
+        }
+        (
+            &owned_v,
+            &owned_f,
+            continuum_err.map(|_| owned_ce.as_slice()),
+        )
+    };
     let n = v_kms.len();
 
     // Trapezoidal quadrature pixel widths w_i [km/s] supporting arbitrary monotonic grids:
@@ -259,7 +284,7 @@ pub fn compute_kinematics_with_continuum_err(
         }
 
         if sigma_f > 0.0 {
-            let f_eff = f.max(SATURATION_FLUX_THRESHOLD);
+            let f_eff = f.max(AOD_ERR_FLUX_FLOOR);
             let d_tau = (sigma_f / f_eff) * w;
             tau_stat_var += d_tau * d_tau;
         }
@@ -326,12 +351,14 @@ pub fn compute_kinematics_with_continuum_err(
         if f_osc.is_finite() && f_osc > 0.0 {
             let k_aod = AOD_CONST / (f_osc * lambda0_a);
             let n_aod = k_aod * total_tau_dv;
-            if n_aod > 0.0 && n_aod.is_finite() {
+            if n_aod > 1.0 && n_aod.is_finite() {
                 let ln10 = std::f64::consts::LN_10;
                 // sigma(log10 N_a) = sigma(N_a) / (N_a * ln 10) = sigma(int tau dv) / (int tau dv * ln 10)
-                let err_stat = tau_stat_var.sqrt() / (total_tau_dv * ln10);
-                let err_cont = tau_cont_dv / (total_tau_dv * ln10);
-                let err_tot = err_stat.hypot(err_cont);
+                let err_stat =
+                    (tau_stat_var.sqrt() / (total_tau_dv * ln10)).min(MAX_LOG_N_AOD_ERR_DEX);
+                let err_cont =
+                    (tau_cont_dv / (total_tau_dv * ln10)).min(MAX_LOG_N_AOD_ERR_DEX);
+                let err_tot = err_stat.hypot(err_cont).min(MAX_LOG_N_AOD_ERR_DEX);
                 (n_aod.log10(), err_tot, err_stat, err_cont)
             } else {
                 (0.0, 0.0, 0.0, 0.0)
@@ -454,8 +481,12 @@ pub fn compute_windowed_kinematics(
     if pairs.len() < 2 {
         return SpectrumKinematics::default();
     }
-    if pairs[0].0 > pairs[pairs.len() - 1].0 {
-        pairs.reverse();
+    if !pairs.windows(2).all(|w| w[0].0 <= w[1].0) {
+        if pairs.windows(2).all(|w| w[0].0 >= w[1].0) {
+            pairs.reverse();
+        } else {
+            pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
+        }
     }
 
     let grid_min = pairs[0].0;
@@ -1454,8 +1485,12 @@ pub fn compute_velocity_xcorr(
     if samples.len() < 3 {
         return VelocityXcorrResult::default();
     }
-    if samples[0].0 > samples[samples.len() - 1].0 {
-        samples.reverse();
+    if !samples.windows(2).all(|w| w[0].0 <= w[1].0) {
+        if samples.windows(2).all(|w| w[0].0 >= w[1].0) {
+            samples.reverse();
+        } else {
+            samples.sort_by(|a, b| a.0.total_cmp(&b.0));
+        }
     }
 
     let n = samples.len();
@@ -1484,7 +1519,6 @@ pub fn compute_velocity_xcorr(
             samples.iter().map(|s| s.2).collect(),
         )
     } else {
-        samples.sort_by(|a, b| a.0.total_cmp(&b.0));
         let xs: Vec<f64> = samples.iter().map(|s| s.0).collect();
         let ya: Vec<f64> = samples.iter().map(|s| s.1).collect();
         let yb: Vec<f64> = samples.iter().map(|s| s.2).collect();
@@ -1620,11 +1654,15 @@ pub fn compute_velocity_xcorr(
         (lags_kms[best_idx], xi[best_idx].clamp(-1.0, 1.0))
     };
 
-    // Full-width at half-maximum around the primary correlation peak
+    // Full-width at half-maximum around the primary correlation peak.
+    // Guard against lag-window truncation: if neither side drops to 0.5 * r_max within
+    // [-eff_max_lag, +eff_max_lag], report 0.0 (unresolved FWHM) rather than saturating
+    // at 2 * eff_max_lag; if only one side crosses, mirror the resolved HWHM symmetrically.
     let fwhm_kms = if r_max > 1e-9 && xi.len() >= 3 {
         let half = 0.5 * r_max;
 
         let mut v_left = lags_kms[0];
+        let mut left_crossed = false;
         let mut i = best_idx;
         while i > 0 {
             if xi[i - 1] <= half {
@@ -1636,12 +1674,14 @@ pub fn compute_velocity_xcorr(
                     0.5
                 };
                 v_left = lags_kms[i] - frac * (lags_kms[i] - lags_kms[i - 1]);
+                left_crossed = true;
                 break;
             }
             i -= 1;
         }
 
         let mut v_right = lags_kms[xi.len() - 1];
+        let mut right_crossed = false;
         let mut j = best_idx;
         while j + 1 < xi.len() {
             if xi[j + 1] <= half {
@@ -1653,12 +1693,18 @@ pub fn compute_velocity_xcorr(
                     0.5
                 };
                 v_right = lags_kms[j] + frac * (lags_kms[j + 1] - lags_kms[j]);
+                right_crossed = true;
                 break;
             }
             j += 1;
         }
 
-        (v_right - v_left).max(0.0)
+        match (left_crossed, right_crossed) {
+            (true, true) => (v_right - v_left).max(0.0),
+            (true, false) => (2.0 * (dv_peak_kms - v_left)).max(0.0),
+            (false, true) => (2.0 * (v_right - dv_peak_kms)).max(0.0),
+            (false, false) => 0.0,
+        }
     } else {
         0.0
     };
@@ -2255,7 +2301,9 @@ fn mann_whitney_minor_vs_major(minor: &[f64], major: &[f64]) -> (f64, f64, f64) 
     let mut i = 0usize;
     while i < n_total {
         let mut j = i + 1;
-        while j < n_total && (combined[j].0 - combined[i].0).abs() <= 1e-12 {
+        while j < n_total
+            && (combined[j].0 == combined[i].0 || (combined[j].0 - combined[i].0).abs() <= 1e-12)
+        {
             j += 1;
         }
         let avg_rank = 0.5 * (((i + 1) + j) as f64);
@@ -2318,7 +2366,9 @@ pub fn compute_azimuthal_profile(
     for i in 0..n_pairs {
         let az = az_deg[i];
         let ln = log_n[i];
-        if az.is_finite() && ln.is_finite() {
+        // Retain zero-column sightlines encoded as -Infinity as non-detections (matching
+        // `compute_radial_ensemble_stats`), dropping only NaN and +Infinity.
+        if az.is_finite() && (ln.is_finite() || ln == f64::NEG_INFINITY) {
             folded_samples.push((fold_azimuth_deg(az), ln));
         }
     }
@@ -2350,12 +2400,12 @@ pub fn compute_azimuthal_profile(
         let n_rays = vals.len();
         let (median_log_n, p25_log_n, p75_log_n, fc, fc_lo68, fc_hi68) = if n_rays > 0 {
             vals.sort_by(|a, b| a.total_cmp(b));
-            let p25 = linear_sorted_quantile(&vals, 0.25);
-            let med = linear_sorted_quantile(&vals, 0.50);
-            let p75 = linear_sorted_quantile(&vals, 0.75);
+            let p25 = censored_sorted_quantile(&vals, 0.25);
+            let med = censored_sorted_quantile(&vals, 0.50);
+            let p75 = censored_sorted_quantile(&vals, 0.75);
             let fc_val = (n_det as f64) / (n_rays as f64);
             let (lo, hi) = wilson_ci68(n_det, n_rays);
-            (Some(med), Some(p25), Some(p75), fc_val, lo, hi)
+            (med, p25, p75, fc_val, lo, hi)
         } else {
             (None, None, None, 0.0, 0.0, 0.0)
         };
@@ -2400,10 +2450,10 @@ pub fn compute_azimuthal_profile(
     let (major_median, major_fc, major_fc_lo68, major_fc_hi68) = if major_n_rays > 0 {
         let mut s = major_vals.clone();
         s.sort_by(|a, b| a.total_cmp(b));
-        let med = linear_sorted_quantile(&s, 0.50);
+        let med = censored_sorted_quantile(&s, 0.50);
         let fc_val = (major_det as f64) / (major_n_rays as f64);
         let (lo, hi) = wilson_ci68(major_det, major_n_rays);
-        (Some(med), fc_val, lo, hi)
+        (med, fc_val, lo, hi)
     } else {
         (None, 0.0, 0.0, 0.0)
     };
@@ -2411,10 +2461,10 @@ pub fn compute_azimuthal_profile(
     let (minor_median, minor_fc, minor_fc_lo68, minor_fc_hi68) = if minor_n_rays > 0 {
         let mut s = minor_vals.clone();
         s.sort_by(|a, b| a.total_cmp(b));
-        let med = linear_sorted_quantile(&s, 0.50);
+        let med = censored_sorted_quantile(&s, 0.50);
         let fc_val = (minor_det as f64) / (minor_n_rays as f64);
         let (lo, hi) = wilson_ci68(minor_det, minor_n_rays);
-        (Some(med), fc_val, lo, hi)
+        (med, fc_val, lo, hi)
     } else {
         (None, 0.0, 0.0, 0.0)
     };
@@ -4615,5 +4665,223 @@ mod tests {
                 xcorr.xi[idx]
             );
         }
+    }
+
+    #[test]
+    fn test_compute_kinematics_descending_and_non_monotonic_parity() {
+        // Asymmetric double-component profile so v05 and v95 are distinct and asymmetric around 0.
+        let v_asc: Vec<f64> = (-200..=200).map(|i| i as f64).collect();
+        let f_asc: Vec<f64> = v_asc
+            .iter()
+            .map(|&v| {
+                let tau = 0.8 * (-((v + 35.0) / 14.0).powi(2)).exp()
+                    + 0.35 * (-((v - 55.0) / 22.0).powi(2)).exp();
+                (-tau).exp()
+            })
+            .collect();
+        let ce_asc: Vec<f64> = v_asc.iter().map(|&v| 0.015 + 0.00002 * v.abs()).collect();
+
+        let v_desc: Vec<f64> = v_asc.iter().copied().rev().collect();
+        let f_desc: Vec<f64> = f_asc.iter().copied().rev().collect();
+        let ce_desc: Vec<f64> = ce_asc.iter().copied().rev().collect();
+
+        let k_asc = compute_kinematics_with_continuum_err(
+            &v_asc,
+            &f_asc,
+            1031.9261,
+            0.1325,
+            30.0,
+            Some(&ce_asc),
+        );
+        let k_desc = compute_kinematics_with_continuum_err(
+            &v_desc,
+            &f_desc,
+            1031.9261,
+            0.1325,
+            30.0,
+            Some(&ce_desc),
+        );
+
+        assert!(k_asc.v05_kms < k_asc.v95_kms);
+        assert!(k_desc.v05_kms < k_desc.v95_kms);
+        assert!((k_asc.v05_kms - k_desc.v05_kms).abs() < 1e-11);
+        assert!((k_asc.v95_kms - k_desc.v95_kms).abs() < 1e-11);
+        assert!((k_asc.dv90_kms - k_desc.dv90_kms).abs() < 1e-11);
+        assert!((k_asc.v_centroid_kms - k_desc.v_centroid_kms).abs() < 1e-11);
+        assert!((k_asc.ew_ma - k_desc.ew_ma).abs() < 1e-11);
+        assert!((k_asc.log_n_aod - k_desc.log_n_aod).abs() < 1e-11);
+        assert!((k_asc.log_n_aod_err - k_desc.log_n_aod_err).abs() < 1e-11);
+
+        // Non-monotonic interior permutation must also match ascending exactly.
+        let mut v_shuf = v_asc.clone();
+        let mut f_shuf = f_asc.clone();
+        let mut ce_shuf = ce_asc.clone();
+        for i in (10..390).step_by(7) {
+            v_shuf.swap(i, i + 3);
+            f_shuf.swap(i, i + 3);
+            ce_shuf.swap(i, i + 3);
+        }
+        let k_shuf = compute_kinematics_with_continuum_err(
+            &v_shuf,
+            &f_shuf,
+            1031.9261,
+            0.1325,
+            30.0,
+            Some(&ce_shuf),
+        );
+        assert!((k_asc.v05_kms - k_shuf.v05_kms).abs() < 1e-11);
+        assert!((k_asc.v95_kms - k_shuf.v95_kms).abs() < 1e-11);
+        assert!((k_asc.ew_ma - k_shuf.ew_ma).abs() < 1e-11);
+
+        // Windowed kinematics on non-monotonic interior grid with NaN endpoints
+        let w_asc = compute_windowed_kinematics(
+            &v_asc,
+            &f_asc,
+            -90.0,
+            90.0,
+            1031.9261,
+            0.1325,
+            30.0,
+            Some(&ce_asc),
+        );
+        let mut v_nan = vec![f64::NAN];
+        v_nan.extend_from_slice(&v_shuf);
+        v_nan.push(f64::NAN);
+        let mut f_nan = vec![1.0];
+        f_nan.extend_from_slice(&f_shuf);
+        f_nan.push(1.0);
+        let mut ce_nan = vec![0.0];
+        ce_nan.extend_from_slice(&ce_shuf);
+        ce_nan.push(0.0);
+        let w_shuf = compute_windowed_kinematics(
+            &v_nan,
+            &f_nan,
+            -90.0,
+            90.0,
+            1031.9261,
+            0.1325,
+            30.0,
+            Some(&ce_nan),
+        );
+        assert!((w_asc.ew_ma - w_shuf.ew_ma).abs() < 1e-11);
+        assert!((w_asc.v05_kms - w_shuf.v05_kms).abs() < 1e-11);
+        assert!((w_asc.v95_kms - w_shuf.v95_kms).abs() < 1e-11);
+        assert!((w_asc.log_n_aod - w_shuf.log_n_aod).abs() < 1e-11);
+    }
+
+    #[test]
+    fn test_weak_and_negative_flux_bounded_log_n_aod_err_and_nonnegative_sentinel() {
+        // 1. Weak fluctuation near total_tau_dv ~ 1.1e-12 on HI 1216 (N_AOD < 1 cm^-2):
+        // must report sentinel log_n_aod == 0.0 (never negative) and zero errors.
+        let v: Vec<f64> = (-500..=500).map(|i| i as f64).collect();
+        let mut f_tiny = vec![1.0; v.len()];
+        f_tiny[500] = 1.0 - 1.1e-12;
+        let k_tiny = compute_kinematics(&v, &f_tiny, 1215.6701, 0.4164, 30.0);
+        assert!(k_tiny.log_n_aod >= 0.0, "log_n_aod must never be negative: {}", k_tiny.log_n_aod);
+        assert_eq!(k_tiny.log_n_aod, 0.0);
+        assert_eq!(k_tiny.log_n_aod_err_stat, 0.0);
+        assert_eq!(k_tiny.log_n_aod_err, 0.0);
+
+        // 2. Weak noisy absorption (total_tau_dv ~ 1e-4) across 1000 km/s at S/N=30:
+        // log_n_aod_err_stat must be capped at MAX_LOG_N_AOD_ERR_DEX (2.0 dex), never >10^3 dex.
+        let mut f_weak = vec![1.0; v.len()];
+        f_weak[500] = (-1e-4_f64).exp();
+        let k_weak = compute_kinematics(&v, &f_weak, 1215.6701, 0.4164, 30.0);
+        assert!(k_weak.log_n_aod > 0.0);
+        assert!(
+            k_weak.log_n_aod_err_stat <= MAX_LOG_N_AOD_ERR_DEX + 1e-12,
+            "err_stat blew up: {}",
+            k_weak.log_n_aod_err_stat
+        );
+        assert!(k_weak.log_n_aod_err <= MAX_LOG_N_AOD_ERR_DEX + 1e-12);
+
+        // 3. Negative noisy core pixels (f < 0): must stay finite, saturated, and bounded.
+        let mut f_neg = vec![1.0; v.len()];
+        f_neg[495..=505].fill(-0.05);
+        let k_neg = compute_kinematics(&v, &f_neg, 1215.6701, 0.4164, 20.0);
+        assert!(k_neg.saturated);
+        assert!(k_neg.ew_ma.is_finite() && k_neg.ew_ma > 0.0);
+        assert!(k_neg.log_n_aod.is_finite() && k_neg.log_n_aod > 0.0);
+        assert!(k_neg.log_n_aod_err_stat.is_finite() && k_neg.log_n_aod_err_stat <= MAX_LOG_N_AOD_ERR_DEX);
+    }
+
+    #[test]
+    fn test_azimuthal_profile_zero_column_rays_are_non_detections() {
+        // Major axis (0-30 deg): 3 zero-column (-inf) rays + 1 detection (14.5) => fc = 0.25, median = None
+        // Minor axis (60-90 deg): 1 zero-column (-inf) ray + 3 detections (14.2, 14.6, 15.0) => fc = 0.75, median = 14.4
+        // Also include NaN and +inf which must be dropped.
+        let az = vec![10.0, 15.0, 20.0, 25.0, 70.0, 75.0, 80.0, 85.0, 12.0, 78.0];
+        let log_n = vec![
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+            f64::NEG_INFINITY,
+            14.5,
+            f64::NEG_INFINITY,
+            14.2,
+            14.6,
+            15.0,
+            f64::NAN,
+            f64::INFINITY,
+        ];
+        let prof = compute_azimuthal_profile(&az, &log_n, 13.5, 3);
+        assert_eq!(prof.total_rays, 8);
+        assert_eq!(prof.major_n_rays, 4);
+        assert_eq!(prof.minor_n_rays, 4);
+        assert!((prof.major_fc - 0.25).abs() < 1e-12);
+        assert!((prof.minor_fc - 0.75).abs() < 1e-12);
+        assert_eq!(prof.major_median, None, "major median falls on -inf => censored None");
+        assert!(
+            prof.minor_median.is_some_and(|m| (m - 14.4).abs() < 1e-12),
+            "minor median should be 14.4, got {:?}",
+            prof.minor_median
+        );
+        assert_eq!(prof.delta_log_n, None);
+        // Minor has higher columns than major => mann_whitney_z > 0 and finite p-value
+        assert!(prof.mann_whitney_z > 0.0 && prof.mann_whitney_z.is_finite());
+        assert!(prof.p_value.is_finite() && prof.p_value >= 0.0 && prof.p_value <= 1.0);
+    }
+
+    #[test]
+    fn test_velocity_xcorr_descending_non_uniform_and_narrow_lag_fwhm() {
+        // Non-uniform velocity grid with known +16 km/s shift
+        let mut v_nonunif: Vec<f64> = Vec::new();
+        let mut v = -200.0_f64;
+        let mut step = 1.5_f64;
+        while v <= 200.0 {
+            v_nonunif.push(v);
+            v += step;
+            step = if step < 2.5 { 2.8 } else { 1.4 };
+        }
+        let fa: Vec<f64> = v_nonunif
+            .iter()
+            .map(|&x| 1.0 - 0.75 * (-(x / 20.0).powi(2)).exp())
+            .collect();
+        let fb: Vec<f64> = v_nonunif
+            .iter()
+            .map(|&x| 1.0 - 0.75 * (-((x - 16.0) / 20.0).powi(2)).exp())
+            .collect();
+
+        let res_asc = compute_velocity_xcorr(&v_nonunif, &fa, &fb, 100.0);
+        assert!((res_asc.dv_peak_kms - 16.0).abs() < 0.6, "dv_peak = {}", res_asc.dv_peak_kms);
+        assert!(res_asc.r_max > 0.98);
+
+        // Descending non-uniform grid must match ascending
+        let v_desc: Vec<f64> = v_nonunif.iter().copied().rev().collect();
+        let fa_desc: Vec<f64> = fa.iter().copied().rev().collect();
+        let fb_desc: Vec<f64> = fb.iter().copied().rev().collect();
+        let res_desc = compute_velocity_xcorr(&v_desc, &fa_desc, &fb_desc, 100.0);
+        assert!((res_asc.dv_peak_kms - res_desc.dv_peak_kms).abs() < 1e-9);
+        assert!((res_asc.r_max - res_desc.r_max).abs() < 1e-9);
+        assert!((res_asc.fwhm_kms - res_desc.fwhm_kms).abs() < 1e-9);
+
+        // Narrow max_lag_kms where xi never drops below 0.5 * r_max: fwhm_kms must be 0.0 (unresolved),
+        // not saturated at 2 * max_lag_kms.
+        let v_u: Vec<f64> = (-200..=200).map(|i| i as f64).collect();
+        let f_broad: Vec<f64> = v_u
+            .iter()
+            .map(|&x| 1.0 - 0.7 * (-(x / 60.0).powi(2)).exp())
+            .collect();
+        let res_narrow = compute_velocity_xcorr(&v_u, &f_broad, &f_broad, 10.0);
+        assert_eq!(res_narrow.fwhm_kms, 0.0, "unresolved FWHM must return 0.0, got {}", res_narrow.fwhm_kms);
     }
 }
