@@ -340,6 +340,7 @@ def test_backends_upstream_exec_list_matches_matrix() -> None:
         "eazy-sextractor",
         "swift",
         "enzo-grackle",
+        "gizmo-fire",
     }
     assert (REPO_ROOT / "scripts/upstream_rebound_worker.py").is_file()
     assert (REPO_ROOT / "scripts/upstream_grizli_worker.py").is_file()

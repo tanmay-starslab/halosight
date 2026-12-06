@@ -9,6 +9,22 @@ resolution-markers = [
 ]
 
 [[package]]
+name = "abg-python"
+version = "1.1.5"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "h5py" },
+    { name = "matplotlib" },
+    { name = "numpy" },
+    { name = "pandas" },
+    { name = "scipy" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/0f/cf/a2fa418b0c4d97ed5960587f9bcac9fb279af0503d94ce322c5d6421136c/abg_python-1.1.5.tar.gz", hash = "sha256:940a2570a6a962786131a9c35d5a2b0050d8b10ddba1566e413a0f2734b0db36", size = 129422, upload-time = "2024-01-28T19:25:45.141Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/9f/b3/00a176c0fa09cd85ffdf40d562f2a80858e2eb425affddbf9406eba37c3a/abg_python-1.1.5-py2.py3-none-any.whl", hash = "sha256:ca2f766437fdb6899c3959fc82fb99a60a7aef5229d3e796139c0812829312df", size = 138487, upload-time = "2024-01-28T19:25:43.509Z" },
+]
+
+[[package]]
 name = "asdf"
 version = "6.0.0"
 source = { registry = "https://pypi.org/simple" }
@@ -379,6 +395,21 @@ wheels = [
 ]
 
 [[package]]
+name = "firestudio"
+version = "2.1.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "abg-python" },
+    { name = "matplotlib" },
+    { name = "numpy" },
+    { name = "scipy" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/46/35/56d15cb0f090adc3625a342979a5bb8477900bb4cf2cd791849e3578e0cc/firestudio-2.1.0.tar.gz", hash = "sha256:075985d1f9f064351913cf7152967c5554e4aefe4c18eb91c1600893a7bce2ed", size = 18750678, upload-time = "2022-08-26T19:17:02.845Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/06/91/031087572110ba95ed71d49b15636028f4e1d672fb91293513a9cf4c457a/firestudio-2.1.0-py3-none-any.whl", hash = "sha256:f09076e8b1433d2fe2afba1f122f472c02f9dc0e8ffc92437713c8c63401c6c7", size = 18764296, upload-time = "2022-08-26T19:16:53.908Z" },
+]
+
+[[package]]
 name = "flexcache"
 version = "0.3"
 source = { registry = "https://pypi.org/simple" }
@@ -430,6 +461,22 @@ wheels = [
 ]
 
 [[package]]
+name = "gizmo-analysis"
+version = "1.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "h5py" },
+    { name = "matplotlib" },
+    { name = "numpy" },
+    { name = "scipy" },
+    { name = "utilities-awetzel" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/84/fc/0cdff9ab49f871d1fd17470be7aaef10a2fe5684e1690fce88d8ea68e098/gizmo_analysis-1.1.tar.gz", hash = "sha256:ae430ebb6a48934c578d84078988259918add82e0dce047668ba7c97740da447", size = 172166, upload-time = "2026-09-01T21:25:50.897Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/f4/c6/75929582e46a0794277d294d28e2f417ac209a6eea2b059f07f5cc14118b/gizmo_analysis-1.1-py3-none-any.whl", hash = "sha256:4f1b4f53c974697062f111b53350addd8339626db5cbe89f3436d4dc87397f0a", size = 177836, upload-time = "2026-09-01T21:25:49.508Z" },
+]
+
+[[package]]
 name = "gwcs"
 version = "1.0.3"
 source = { registry = "https://pypi.org/simple" }
@@ -466,6 +513,22 @@ wheels = [
 ]
 
 [[package]]
+name = "halo-analysis"
+version = "1.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "h5py" },
+    { name = "matplotlib" },
+    { name = "numpy" },
+    { name = "scipy" },
+    { name = "utilities-awetzel" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/e1/dd/cedcdc3579001f07fb1de31c0983906d265b40e1fbd2b0d71fb23a647791/halo_analysis-1.1.tar.gz", hash = "sha256:b15cd59fc7ac55b3a307ed762195a0fd33484434e92bdc812522252cb5744c16", size = 72611, upload-time = "2026-09-01T21:26:40.344Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/b6/0c/b7c1e20f9053f765b4b7d15e1b10fcf4311c31917112f7f49e72da99d3fc/halo_analysis-1.1-py3-none-any.whl", hash = "sha256:a21e8cd745f32bf16c5947cf0b56c90612bd47f9914f1433db30b0071406ff4a", size = 73637, upload-time = "2026-09-01T21:26:38.94Z" },
+]
+
+[[package]]
 name = "halosight-env-cgm"
 version = "0"
 source = { virtual = "." }
@@ -474,6 +537,9 @@ dependencies = [
     { name = "colossus" },
     { name = "dynesty" },
     { name = "emcee" },
+    { name = "firestudio" },
+    { name = "gizmo-analysis" },
+    { name = "halo-analysis" },
     { name = "impi-rt", marker = "sys_platform == 'win32'" },
     { name = "linetools" },
     { name = "mpich", marker = "sys_platform != 'win32'" },
@@ -496,6 +562,9 @@ requires-dist = [
     { name = "colossus" },
     { name = "dynesty" },
     { name = "emcee" },
+    { name = "firestudio" },
+    { name = "gizmo-analysis" },
+    { name = "halo-analysis" },
     { name = "impi-rt", marker = "sys_platform == 'win32'" },
     { name = "linetools" },
     { name = "mpich", marker = "sys_platform != 'win32'" },
@@ -1762,6 +1831,21 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/e3/05/b17359e1cefb4f909b5e40b1b90a496d987258916dbbf88e842c729f510e/urllib3-2.8.0.tar.gz", hash = "sha256:63bf2ead4c879426ebf22ef2a781eeb4aa3b4ae798a0435506f8687fd5bb9b63", size = 458972, upload-time = "2026-09-15T19:29:36.253Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/92/9d/c4e665119135114480843e7ab388fa94d8480650450e6f8e26b70d323a4c/urllib3-2.8.0-py3-none-any.whl", hash = "sha256:0cf3cae568d36aa9576b28dfb35f11328f1cb974ca7647d9475ebb86c75ac6e3", size = 135717, upload-time = "2026-09-15T19:29:34.577Z" },
+]
+
+[[package]]
+name = "utilities-awetzel"
+version = "1.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "h5py" },
+    { name = "matplotlib" },
+    { name = "numpy" },
+    { name = "scipy" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/f7/64/90b682429066949d23e69e6d5904b6547f7c3afe37b6b4f57396aec0a409/utilities_awetzel-1.1.tar.gz", hash = "sha256:bb4080ef3dc86b303673602dfef29424211db6075df07bf99c962aed14997449", size = 107937, upload-time = "2026-09-01T21:23:44.227Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/1b/03/c43fb130926e8e7730f98a5aa09a1ce9ffed3ad6caa1b221ce6f7d9b3be1/utilities_awetzel-1.1-py3-none-any.whl", hash = "sha256:de9df723b39c254fea6f5455ba219e0396810447ec161cb64fef0ebabfbe5999", size = 112244, upload-time = "2026-09-01T21:23:43.026Z" },
 ]
 
 [[package]]

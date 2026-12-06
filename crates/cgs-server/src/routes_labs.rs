@@ -1960,9 +1960,66 @@ pub mod toolkit_upload_api {
                 .body(Body::from("a,b\n1,2\n"))
                 .unwrap();
             assert_eq!(
-                app.oneshot(bad_tk).await.unwrap().status(),
+                app.clone().oneshot(bad_tk).await.unwrap().status(),
                 StatusCode::BAD_REQUEST
             );
+
+            // 6. Positive gizmo-fire uploads: CSV table, FITS header, and valid HDF5 signature
+            let csv_req = Request::builder()
+                .method("POST")
+                .uri("/api/toolkit-upload/inspect?toolkit=gizmo-fire&filename=fire2_halos.csv")
+                .body(Body::from("halo_id,redshift,mvir\nm12i,0.0,1.1e12\nm12f,2.0,2.5e11\n"))
+                .unwrap();
+            let csv_resp = app.clone().oneshot(csv_req).await.unwrap();
+            assert_eq!(csv_resp.status(), StatusCode::OK);
+            let csv_val: Value = serde_json::from_slice(
+                &csv_resp.into_body().collect().await.unwrap().to_bytes(),
+            )
+            .unwrap();
+            assert_eq!(csv_val["toolkit"], "gizmo-fire");
+            assert_eq!(csv_val["format"], "csv");
+            assert_eq!(csv_val["row_count"], 2);
+            assert_eq!(
+                csv_val["table_columns"],
+                serde_json::json!(["halo_id", "redshift", "mvir"])
+            );
+
+            let gf_fits = make_minimal_fits(128, 128, "FIRE2_M12F_Z2");
+            let gf_fits_req = Request::builder()
+                .method("POST")
+                .uri("/api/toolkit-upload/inspect?toolkit=gizmo-fire&filename=fire2_proj.fits")
+                .body(Body::from(gf_fits))
+                .unwrap();
+            let gf_fits_resp = app.clone().oneshot(gf_fits_req).await.unwrap();
+            assert_eq!(gf_fits_resp.status(), StatusCode::OK);
+            let gf_fits_val: Value = serde_json::from_slice(
+                &gf_fits_resp.into_body().collect().await.unwrap().to_bytes(),
+            )
+            .unwrap();
+            assert_eq!(gf_fits_val["toolkit"], "gizmo-fire");
+            assert_eq!(gf_fits_val["format"], "fits");
+            assert_eq!(gf_fits_val["detected_params"]["redshift"], 2.35);
+
+            let mut valid_h5 = b"\x89HDF\r\n\x1a\n".to_vec();
+            valid_h5.extend_from_slice(&[0u8; 64]);
+            let h5_req = Request::builder()
+                .method("POST")
+                .uri("/api/toolkit-upload/inspect?toolkit=gizmo-fire&filename=snapshot_600.hdf5")
+                .body(Body::from(valid_h5))
+                .unwrap();
+            let h5_resp = app.oneshot(h5_req).await.unwrap();
+            assert_eq!(h5_resp.status(), StatusCode::OK);
+            let h5_val: Value = serde_json::from_slice(
+                &h5_resp.into_body().collect().await.unwrap().to_bytes(),
+            )
+            .unwrap();
+            assert_eq!(h5_val["toolkit"], "gizmo-fire");
+            assert_eq!(h5_val["format"], "hdf5");
+            assert_eq!(h5_val["sha256"].as_str().unwrap().len(), 64);
+            assert!(h5_val["upload_ref"]
+                .as_str()
+                .unwrap()
+                .starts_with("upload://gizmo-fire/"));
         }
     }
 }
