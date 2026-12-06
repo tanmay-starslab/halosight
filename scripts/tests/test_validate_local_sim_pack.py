@@ -6,6 +6,7 @@ import json
 import os
 import shlex
 import sys
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -255,6 +256,72 @@ def test_pack_symlink_escape_rejected(tmp_path: Path) -> None:
     report = validator.validate_local_sim_dir(sim_dir)
     assert report.valid is False
     assert any(e.code == "PACK_SYMLINK_ESCAPE" for e in report.errors)
+
+
+def test_intra_directory_symlink_and_directory_pack_rejected(tmp_path: Path) -> None:
+    sim_dir = tmp_path / "intra_symlink_sim"
+    sim_dir.mkdir()
+    (sim_dir / "catalog.json").write_text(json.dumps(make_valid_catalog()), encoding="utf-8")
+    nested = sim_dir / "nested"
+    nested.mkdir()
+    target = nested / "real.cgs-pack"
+    write_valid_pack(target)
+    os.symlink(target, sim_dir / "intra_alias.cgs-pack")
+    (sim_dir / "bad_dir.cgs-pack").mkdir()
+
+    report = validator.validate_local_sim_dir(sim_dir, lookup_iterations=5)
+    assert report.valid is False
+    assert report.launch_command is None
+    codes = {e.code for e in report.errors}
+    assert "PACK_SYMLINK_REJECTED" in codes
+    assert "INVALID_PACK_FILE_TYPE" in codes
+
+
+@pytest.mark.parametrize(
+    "dtype_id,np_dtype,bad_val",
+    [
+        (packlib.DTYPE_F32_LE, "<f4", np.float32("nan")),
+        (packlib.DTYPE_F64_LE, "<f8", np.float64("inf")),
+    ],
+)
+def test_non_finite_float_pack_entries_rejected(
+    tmp_path: Path, dtype_id: int, np_dtype: str, bad_val: Any
+) -> None:
+    sim_dir = tmp_path / f"nonfinite_{dtype_id}"
+    sim_dir.mkdir()
+    (sim_dir / "catalog.json").write_text(json.dumps(make_valid_catalog()), encoding="utf-8")
+
+    arr = np.ones((2, 2, 2), dtype=np_dtype)
+    arr[0, 1, 0] = bad_val
+    raw = arr.tobytes(order="C")
+    entry = packlib.TocEntry(
+        object_id="halo-000",
+        level=0,
+        field="nH",
+        codec=packlib.CODEC_NONE,
+        dtype=dtype_id,
+        dims=(2, 2, 2),
+        payload_offset=packlib.HEADER_SIZE,
+        compressed_len=len(raw),
+        raw_len=len(raw),
+        raw_crc32=zlib.crc32(raw) & 0xFFFFFFFF,
+    )
+    toc = packlib.serialize_toc([entry])
+    header = packlib.HEADER_STRUCT.pack(
+        packlib.MAGIC,
+        packlib.FORMAT_VERSION,
+        0,
+        1,
+        packlib.HEADER_SIZE + len(raw),
+        len(toc),
+        zlib.crc32(toc) & 0xFFFFFFFF,
+        0,
+    )
+    (sim_dir / "nonfinite.cgs-pack").write_bytes(header + raw + toc)
+
+    report = validator.validate_local_sim_dir(sim_dir, lookup_iterations=5)
+    assert report.valid is False
+    assert any(e.code == "CORRUPT_PACKFILE" and "non-finite" in e.message for e in report.errors)
 
 
 @pytest.mark.parametrize(

@@ -8,10 +8,14 @@ import {
   formatIon2DProvenanceTag,
   isIon2DField,
 } from '../lib/fitsWorkspaceSync';
-import { clearClientDatasetCache, fetchVolumeCube } from '../api/coreClient';
+import { pathToFileURL } from 'node:url';
+import {
+  clearClientDatasetCache,
+  fetchLocalPackfileVolumeCube,
+  fetchVolumeCube,
+} from '../api/coreClient';
 import { computeVolumeSlice2D } from '../lib/volume2dProjection';
-import { CATALOG_OBJECTS } from '../data/catalog';
-import { FIELD_MAP } from '../data/catalog';
+import { CATALOG_OBJECTS, EMISSION_LINE_MAP, FIELD_MAP } from '../data/catalog';
 
 const uiSrc = (rel: string) => readFileSync(resolve(process.cwd(), 'src', rel), 'utf8');
 const repoFile = (rel: string) => readFileSync(resolve(process.cwd(), '..', rel), 'utf8');
@@ -353,6 +357,210 @@ describe('CLOUDY ionization grid parity across 2D Maps, 3D View, and coreClient 
           assert.ok(Math.abs(sl.values[0] - nhMeta.logMax) < 1e-4);
         }
       }
+    } finally {
+      clearClientDatasetCache();
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('scales u8 SB_OVI with surface-brightness bounds, discovers intermediate LODs past index 128 via ?object_id=, and wires 3D vizload CGSPACK1', async () => {
+    const origFetch = globalThis.fetch;
+    const tngObj = {
+      ...CATALOG_OBJECTS[2],
+      id: 'cgm-488530',
+      rawId: '488530',
+      suite: 'TNG50-1',
+    };
+
+    try {
+      // 1. u8 SB_OVI packfile entry must use surface-brightness bounds (erg s^-1 cm^-2 arcsec^-2),
+      // never FIELD_MAP['OVI'] cm^-3 number density bounds.
+      clearClientDatasetCache();
+      const sbU8 = new Uint8Array([0, 64, 128, 192, 255, 10, 20, 30]);
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const u = String(input);
+        if (u.includes('/api/packfile/status')) {
+          return new Response(
+            JSON.stringify({
+              offline_ready: true,
+              files: [
+                {
+                  filename: 'sb_only.cgs-pack',
+                  valid: true,
+                  entry_count: 1,
+                  entries: [{ object_id: tngObj.id, level: 2, field: 'SB_OVI', dims: [2, 2, 2], dtype: 'u8' }],
+                },
+              ],
+            }),
+            { status: 200 },
+          );
+        }
+        if (u.includes('/api/packfile/entry')) {
+          return new Response(sbU8.buffer, {
+            status: 200,
+            headers: {
+              'content-type': 'application/octet-stream',
+              'x-cgs-pack-dims': '2x2x2',
+              'x-cgs-pack-dtype': 'u8',
+            },
+          });
+        }
+        return new Response('not found', { status: 404 });
+      }) as typeof fetch;
+
+      const sbCube = await fetchVolumeCube({
+        engineMode: 'hf-cloud',
+        object: tngObj,
+        field: 'OVI',
+        center: [0, 0, 0],
+        halfExtent: 100,
+        lodLevel: 2,
+      });
+      assert.equal(sbCube.isPhysicalEmission, true);
+      assert.equal(sbCube.field, 'SB_OVI');
+      assert.equal(sbCube.minVal, EMISSION_LINE_MAP.OVI_1032.sb_min);
+      assert.equal(sbCube.maxVal, EMISSION_LINE_MAP.OVI_1032.sb_max);
+      assert.notEqual(sbCube.minVal, FIELD_MAP.OVI.logMin);
+
+      // 2. Truncated >128-entry packfile discovery must query ?object_id= and discover intermediate level=2
+      // past index 128 when lodLevel=4 is requested, without firing blind 404 /api/packfile/entry probes.
+      clearClientDatasetCache();
+      const requestedUrls: string[] = [];
+      const f32Vals = Array.from({ length: 8 }, (_, i) => -5.5 + i * 0.5);
+      const f32Buf = new Float32Array(f32Vals).buffer;
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const u = String(input);
+        requestedUrls.push(u);
+        if (u.includes('/api/packfile/status')) {
+          const parsed = new URL(u, 'http://127.0.0.1');
+          const objFilter = parsed.searchParams.get('object_id');
+          if (objFilter === 'TNG50-1/488530') {
+            return new Response(
+              JSON.stringify({
+                offline_ready: true,
+                files: [
+                  {
+                    filename: 'big_200.cgs-pack',
+                    valid: true,
+                    entry_count: 200,
+                    entries_truncated: false,
+                    entries: [
+                      { object_id: 'TNG50-1/488530', level: 0, field: 'nH', dims: [2, 2, 2], dtype: 'f32' },
+                      { object_id: 'TNG50-1/488530', level: 2, field: 'nH', dims: [2, 2, 2], dtype: 'f32' },
+                    ],
+                  },
+                ],
+              }),
+              { status: 200 },
+            );
+          }
+          if (objFilter) {
+            return new Response(
+              JSON.stringify({
+                offline_ready: true,
+                files: [{ filename: 'big_200.cgs-pack', valid: true, entry_count: 200, entries_truncated: false, entries: [] }],
+              }),
+              { status: 200 },
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              offline_ready: true,
+              files: [
+                {
+                  filename: 'big_200.cgs-pack',
+                  valid: true,
+                  entry_count: 200,
+                  entries_truncated: true,
+                  entries: [{ object_id: 'other-halo', level: 0, field: 'nH', dims: [2, 2, 2], dtype: 'f32' }],
+                },
+              ],
+            }),
+            { status: 200 },
+          );
+        }
+        if (u.includes('/api/packfile/entry')) {
+          return new Response(f32Buf, {
+            status: 200,
+            headers: {
+              'content-type': 'application/octet-stream',
+              'x-cgs-pack-dims': '2x2x2',
+              'x-cgs-pack-dtype': 'f32',
+            },
+          });
+        }
+        return new Response('not found', { status: 404 });
+      }) as typeof fetch;
+
+      const lod2Cube = await fetchLocalPackfileVolumeCube({
+        engineMode: 'hf-cloud',
+        object: tngObj,
+        field: 'nH',
+        center: [0, 0, 0],
+        halfExtent: 100,
+        lodLevel: 4,
+      });
+      assert.ok(lod2Cube, 'must resolve intermediate level=2 from truncated >128-entry pack via ?object_id=');
+      assert.equal(lod2Cube.lodLevel, 2, 'must pick level=2 (closest to lodLevel=4), not level=0');
+      const entryCalls = requestedUrls.filter((u) => u.includes('/api/packfile/entry'));
+      assert.equal(entryCalls.length, 1, 'must fetch /api/packfile/entry exactly once without blind 404 probes');
+      assert.match(entryCalls[0], /lod=2/);
+
+      // 3. portals/shared/js/vizload.js makeLoader must resolve local CGSPACK1 entries before contacting viz.base
+      const vizdataUrl = pathToFileURL(resolve(process.cwd(), '..', 'portals/cgm/js/vizdata.js')).href;
+      const vizloadSrc = repoFile('portals/shared/js/vizload.js').replace(
+        './vizdata.js?v=20261124c',
+        vizdataUrl,
+      );
+      const vizloadMod = (await import(
+        `data:text/javascript;base64,${Buffer.from(vizloadSrc, 'utf8').toString('base64')}`
+      )) as {
+        makeLoader: (opts: {
+          manifest: unknown;
+          base: string;
+          packfile?: unknown;
+        }) => { load: (kind: string, key: string | null, level: string) => Promise<{ data: Uint8Array; n: number; format: string }> };
+      };
+
+      const vizUrls: string[] = [];
+      const u8Payload = new Uint8Array(8).fill(77);
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const u = String(input);
+        vizUrls.push(u);
+        if (u.includes('/api/packfile/entry')) {
+          return new Response(u8Payload.buffer, {
+            status: 200,
+            headers: {
+              'content-type': 'application/octet-stream',
+              'x-cgs-pack-dims': '2x2x2',
+              'x-cgs-pack-dtype': 'u8',
+            },
+          });
+        }
+        throw new Error(`Unexpected remote fetch: ${u}`);
+      }) as typeof fetch;
+
+      const loader = vizloadMod.makeLoader({
+        manifest: {
+          levels: { L0: { half_kpc: 200, n: 2, voxel_kpc: 200 } },
+          gas: {
+            levels: ['L0'],
+            fields: {
+              nH: { vmin: -6, vmax: 0.5, cubes: { L0: { vmin: -6, vmax: 0.5, raw_bytes: 8, gz: { path: 'gas/L0/nH.u8.gz' } } } },
+            },
+          },
+          stars: { levels: [], cubes: {} },
+        },
+        base: tngObj.vizBaseUrl!,
+        packfile: {
+          entries: [{ pack: 'local.cgs-pack', object_id: tngObj.id, level: 0, field: 'nH', dims: [2, 2, 2], dtype: 'u8' }],
+        },
+      });
+      const loaded3d = await loader.load('gas', 'nH', 'L0');
+      assert.equal(loaded3d.format, 'cgspack');
+      assert.equal(loaded3d.n, 2);
+      assert.equal(loaded3d.data[0], 77);
+      assert.equal(vizUrls.some((u) => u.includes('huggingface.co') || u.includes('gas/L0/nH.u8.gz')), false);
     } finally {
       clearClientDatasetCache();
       globalThis.fetch = origFetch;

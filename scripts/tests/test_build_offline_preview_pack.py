@@ -536,3 +536,117 @@ def test_reader_roundtrips_u16_and_f64_payloads(tmp_path: Path) -> None:
         got_f64 = np.frombuffer(reader.read_bytes("TNG50-1/099/L0/f64_val"), dtype="<f8").reshape((2, 3, 2))
         np.testing.assert_array_equal(got_u16, u16_arr)
         np.testing.assert_array_equal(got_f64, f64_arr)
+
+
+def test_non_power_of_two_downsampling_exact_half_up_u8_and_rgba() -> None:
+    # Factor=3 downsampling (12^3 -> 4^3) for both 1-channel and 4-channel RGBA cubes
+    src_1ch = np.full((12, 12, 12), 10, dtype=np.uint8)
+    # In block (0, 0, 0), 14 of 27 voxels = 11 -> sum = 27*10 + 14 = 284; (284 + 13) // 27 = 11
+    src_1ch[:3, :3, :3].flat[:14] = 11
+    # In block (0, 0, 1), 13 of 27 voxels = 11 -> sum = 27*10 + 13 = 283; (283 + 13) // 27 = 10
+    src_1ch[:3, :3, 3:6].flat[:13] = 11
+    out_1ch = pack.downsample_volume(src_1ch, target_dim=4)
+    assert out_1ch.shape == (4, 4, 4)
+    assert out_1ch.dtype == np.uint8
+    assert out_1ch[0, 0, 0] == 11
+    assert out_1ch[0, 0, 1] == 10
+    assert np.all(out_1ch[1:, :, :] == 10)
+
+    src_rgba = np.zeros((12, 12, 12, 4), dtype=np.uint8)
+    src_rgba[..., 0] = 27
+    src_rgba[..., 1] = 54
+    src_rgba[..., 2] = 81
+    src_rgba[..., 3] = 255
+    out_rgba = pack.downsample_volume(src_rgba, target_dim=4)
+    assert out_rgba.shape == (4, 4, 4, 4)
+    assert np.all(out_rgba[..., 0] == 27)
+    assert np.all(out_rgba[..., 1] == 54)
+    assert np.all(out_rgba[..., 2] == 81)
+    assert np.all(out_rgba[..., 3] == 255)
+
+
+def test_cli_manifest_directory_input_and_npz_loading(tmp_path: Path) -> None:
+    in_dir = tmp_path / "inputs"
+    in_dir.mkdir()
+    cube_a = np.full((8, 8, 8), 42, dtype=np.uint8)
+    cube_b = np.full((8, 8, 8), 99, dtype=np.uint8)
+    np.savez(in_dir / "bundle.npz", nH=cube_a, T=cube_b)
+    np.save(in_dir / "solo.npy", np.full((8, 8, 8), 7, dtype=np.uint8))
+
+    manifest_path = tmp_path / "manifest.json"
+    manifest_path.write_text(
+        json.dumps([{"object_id": "cgm-custom", "path": "inputs/solo.npy", "level": 2, "field": "Z"}]),
+        encoding="utf-8",
+    )
+    out_pack = tmp_path / "combined.cgspack"
+    rc = pack.main(
+        [
+            "--manifest",
+            str(manifest_path),
+            "--input",
+            str(in_dir),
+            "--target-dim",
+            "4",
+            "--lod-level",
+            "1",
+            "-o",
+            str(out_pack),
+        ]
+    )
+    assert rc == 0
+    assert pack.verify_pack(out_pack, lookup_iterations=5).valid is True
+    with pack.PackReader(out_pack) as r:
+        assert r.lookup("cgm-custom/L2/Z") is not None
+        assert r.lookup("bundle/L1/nH") is not None
+        assert r.lookup("bundle/L1/T") is not None
+        assert r.lookup("solo/L1/density") is not None
+        assert int(r.read_cube("bundle/L1/nH")[0, 0, 0]) == 42
+        assert int(r.read_cube("bundle/L1/T")[0, 0, 0]) == 99
+
+
+def test_decompress_payload_rejects_decompression_bomb_and_reader_rejects_nul_and_bytes_zero_dims(
+    tmp_path: Path,
+) -> None:
+    bomb = zlib.compress(b"\x00" * 4096, level=9)
+    with pytest.raises(pack.PackFormatError, match="expanded beyond declared raw_len"):
+        pack.decompress_payload(bomb, pack.CODEC_ZLIB, expected_raw_len=32)
+
+    def write_crafted(name: str, entry: pack.TocEntry, payload: bytes) -> Path:
+        toc_bytes = pack.serialize_toc([entry])
+        header = pack.HEADER_STRUCT.pack(
+            pack.MAGIC,
+            pack.FORMAT_VERSION,
+            0,
+            1,
+            pack.HEADER_SIZE + len(payload),
+            len(toc_bytes),
+            zlib.crc32(toc_bytes) & 0xFFFFFFFF,
+            0,
+        )
+        p = tmp_path / name
+        p.write_bytes(header + payload + toc_bytes)
+        return p
+
+    nul_obj = write_crafted(
+        "nul_obj.cgspack",
+        pack.TocEntry("bad\x00id", 0, "nH", pack.CODEC_NONE, pack.DTYPE_U8, (1, 1, 1), pack.HEADER_SIZE, 1, 1, zlib.crc32(b"\x01")),
+        b"\x01",
+    )
+    with pytest.raises(pack.PackFormatError, match="NUL byte"):
+        pack.PackReader(nul_obj)
+
+    nul_fld = write_crafted(
+        "nul_fld.cgspack",
+        pack.TocEntry("halo-1", 0, "n\x00H", pack.CODEC_NONE, pack.DTYPE_U8, (1, 1, 1), pack.HEADER_SIZE, 1, 1, zlib.crc32(b"\x01")),
+        b"\x01",
+    )
+    with pytest.raises(pack.PackFormatError, match="NUL byte"):
+        pack.PackReader(nul_fld)
+
+    zero_bytes = write_crafted(
+        "zero_bytes.cgspack",
+        pack.TocEntry("halo-1", 0, "rgba", pack.CODEC_NONE, pack.DTYPE_BYTES, (0, 2, 2), pack.HEADER_SIZE, 4, 4, zlib.crc32(b"\x01\x02\x03\x04")),
+        b"\x01\x02\x03\x04",
+    )
+    with pytest.raises(pack.PackFormatError, match="non-zero dims"):
+        pack.PackReader(zero_bytes)

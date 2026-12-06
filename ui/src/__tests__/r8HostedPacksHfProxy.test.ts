@@ -20,6 +20,7 @@ import {
   gasAtlasToRaw,
   gunzipIfNeeded,
 } from '../lib/hostedVizCube';
+import { computeVolumeProjection2D } from '../lib/volume2dProjection';
 import { CATALOG_OBJECTS } from '../data/catalog';
 
 function buildTngsV2Buffer(ions: readonly string[]): ArrayBuffer {
@@ -395,5 +396,58 @@ describe('Issue #1729: Hosted packs & HF proxy security/reliability fixes', () =
       'https://huggingface.co/datasets/tanmay-starslab/test/resolve/main/',
     );
     assert.equal(customProv, 'SALSA Voronoi (HF SSD)');
+  });
+
+  it('decodePackfileVolumeBytes preserves NaN for non-finite f32/f64 voxels and avoids fabricating [0,1] bounds when empty', () => {
+    // 1. f32 with NaN, +Infinity, -Infinity mixed with finite voxels [1, 3]
+    const f32Buf = new ArrayBuffer(5 * 4);
+    const f32Dv = new DataView(f32Buf);
+    f32Dv.setFloat32(0, 1.0, true);
+    f32Dv.setFloat32(4, Number.NaN, true);
+    f32Dv.setFloat32(8, Number.POSITIVE_INFINITY, true);
+    f32Dv.setFloat32(12, Number.NEGATIVE_INFINITY, true);
+    f32Dv.setFloat32(16, 3.0, true);
+    const decF32 = decodePackfileVolumeBytes(f32Buf, '5x1x1', 'f32');
+    assert.ok(decF32);
+    assert.equal(decF32.minVal, 1.0);
+    assert.equal(decF32.maxVal, 3.0);
+    assert.equal(decF32.data[0], 0);
+    assert.ok(Number.isNaN(decF32.data[1]), 'NaN voxel must remain NaN, not 0');
+    assert.ok(Number.isNaN(decF32.data[2]), '+Infinity voxel must become NaN, not 0');
+    assert.ok(Number.isNaN(decF32.data[3]), '-Infinity voxel must become NaN, not 0');
+    assert.equal(decF32.data[4], 1);
+
+    // 2. f64 with all non-finite voxels: must preserve NaN and avoid fabricating [0, 1] bounds
+    const allNanF64Buf = new ArrayBuffer(4 * 8);
+    const f64Dv = new DataView(allNanF64Buf);
+    [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY, Number.NaN].forEach((v, i) =>
+      f64Dv.setFloat64(i * 8, v, true),
+    );
+    const decAllNan = decodePackfileVolumeBytes(allNanF64Buf, '2x2x1', 'f64');
+    assert.ok(decAllNan);
+    assert.equal(decAllNan.minVal, undefined);
+    assert.equal(decAllNan.maxVal, undefined);
+    for (let i = 0; i < 4; i++) {
+      assert.ok(Number.isNaN(decAllNan.data[i]));
+    }
+
+    // 3. Downstream 2D projection must skip NaN exterior voxels instead of integrating 10^minVal gas
+    const f32CubeBuf = new ArrayBuffer(2 * 2 * 2 * 4);
+    const cubeDv = new DataView(f32CubeBuf);
+    // z=0 column (0,0) = NaN, z=1 column (0,0) = NaN -> empty sightline must yield NaN
+    // z=0 column (1,0) = -4.0, z=1 column (1,0) = -2.0 -> finite column
+    const cubeVals = [
+      Number.NaN, -4.0, -4.0, -4.0,
+      Number.NaN, -2.0, -2.0, -2.0,
+    ];
+    cubeVals.forEach((v, i) => cubeDv.setFloat32(i * 4, v, true));
+    const decCube = decodePackfileVolumeBytes(f32CubeBuf, '2x2x2', 'f32');
+    assert.ok(decCube);
+    const proj = computeVolumeProjection2D(decCube.data, 2, 2, 2, 'xy', 'column', 1.0, [
+      decCube.minVal!,
+      decCube.maxVal!,
+    ]);
+    assert.ok(Number.isNaN(proj.values[0]), 'all-NaN sightline must project to NaN, not 10^minVal');
+    assert.ok(Number.isFinite(proj.values[1]), 'finite sightline must project to finite column density');
   });
 });
