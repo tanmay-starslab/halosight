@@ -19,6 +19,16 @@ const SIMBA_GAS_FIELDS: [&str; 5] = [
     "DelayTime",
 ];
 
+/// Root attributes written by Athena++ HDF5 outputs (`src/outputs/athena_hdf5.cpp`),
+/// matching `ATHENA_ROOT_ATTRS` in `scripts/hdf5_mmap_bridge.py`. All five must be present.
+const ATHENA_ROOT_ATTRS: [&str; 5] = [
+    "RootGridX1",
+    "RootGridSize",
+    "MeshBlockSize",
+    "DatasetNames",
+    "VariableNames",
+];
+
 /// Canonical simulation family or dataset container kind.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SimCodeKind {
@@ -140,11 +150,9 @@ impl SimCodeKind {
             return Self::ArepoTng;
         }
 
-        // Athena++ uniform / MeshBlock grid HDF5
-        if has_group("MeshBlock")
-            || has_group("prim")
-            || (!has_group("PartType0") && (has_field("rho") || has_attr("MeshBlockSize")))
-        {
+        // Athena++ uniform / MeshBlock grid HDF5: require all five root attributes,
+        // matching `ATHENA_ROOT_ATTRS` in `scripts/hdf5_mmap_bridge.py`.
+        if ATHENA_ROOT_ATTRS.iter().all(|a| has_attr(a)) {
             return Self::AthenaGrid;
         }
 
@@ -834,6 +842,47 @@ mod tests {
         );
         assert_eq!(
             SimCodeKind::detect_from_hdf5_schema(&[], &["Grid", "GridData", "Grid0001_meta"], &[]),
+            SimCodeKind::GenericHdf5
+        );
+    }
+
+    #[test]
+    fn test_athena_pp_detection_requires_all_root_attrs() {
+        let full_attrs = [
+            "RootGridX1",
+            "RootGridSize",
+            "MeshBlockSize",
+            "DatasetNames",
+            "VariableNames",
+        ];
+        assert_eq!(
+            SimCodeKind::detect_from_hdf5_schema(&["rho", "press"], &[], &full_attrs),
+            SimCodeKind::AthenaGrid
+        );
+
+        // Missing any one required root attribute must not classify as Athena++.
+        for drop_idx in 0..full_attrs.len() {
+            let partial: Vec<&str> = full_attrs
+                .iter()
+                .enumerate()
+                .filter_map(|(i, &a)| (i != drop_idx).then_some(a))
+                .collect();
+            assert_eq!(
+                SimCodeKind::detect_from_hdf5_schema(&["rho", "press"], &[], &partial),
+                SimCodeKind::GenericHdf5,
+                "dropping {} must not classify as Athena++",
+                full_attrs[drop_idx]
+            );
+        }
+
+        // Legacy broad heuristics (MeshBlock/prim groups, bare rho field, bare MeshBlockSize attr)
+        // must not false-positive as Athena++.
+        assert_eq!(
+            SimCodeKind::detect_from_hdf5_schema(&["rho"], &["MeshBlock", "prim"], &[]),
+            SimCodeKind::GenericHdf5
+        );
+        assert_eq!(
+            SimCodeKind::detect_from_hdf5_schema(&["rho"], &[], &["MeshBlockSize"]),
             SimCodeKind::GenericHdf5
         );
     }

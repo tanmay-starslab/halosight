@@ -116,9 +116,35 @@ pub struct SimulationInspectResponse {
     pub bh_fields: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub arrays: Option<serde_json::Value>,
-    /// Problems found during inspection (bridge failure, missing shards, no gas).
+    /// Problems found during inspection (bridge failure, missing shards, no gas, missing units).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub warnings: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coordinates: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub time_code: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cycle: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain_left_code: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain_right_code: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_grid_size: Option<[usize; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub root_grid_ratio: Option<[f64; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meshblock_size: Option<[usize; 3]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub num_meshblocks: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_level: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub datasets: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code_units: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub units_error: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -515,6 +541,7 @@ fn inspect_daemon_slot() -> &'static Mutex<Option<InspectDaemon>> {
 struct CachedBridgeInspect {
     mtime_ns: u128,
     size_bytes: u64,
+    sidecar_stamp: Option<(u128, u64)>,
     payload: Arc<serde_json::Value>,
 }
 
@@ -708,16 +735,29 @@ where
     }
 }
 
+fn athena_units_sidecar_stamp(path: &std::path::Path) -> Option<(u128, u64)> {
+    let dir = if path.is_dir() {
+        Some(path)
+    } else {
+        path.parent()
+    }?;
+    file_mtime_and_size(&dir.join("athena_units.json"))
+}
+
 fn run_bridge_inspect(
     path: &std::path::Path,
     primary_only: bool,
 ) -> Result<Arc<serde_json::Value>, String> {
     let cache_key = path.to_path_buf();
     let stamp = file_mtime_and_size(path);
+    let sidecar_stamp = athena_units_sidecar_stamp(path);
     if let Some((mtime_ns, size_bytes)) = stamp {
         if let Ok(cache) = bridge_inspect_cache().lock() {
             if let Some(hit) = cache.get(&cache_key) {
-                if hit.mtime_ns == mtime_ns && hit.size_bytes == size_bytes {
+                if hit.mtime_ns == mtime_ns
+                    && hit.size_bytes == size_bytes
+                    && hit.sidecar_stamp == sidecar_stamp
+                {
                     return Ok(Arc::clone(&hit.payload));
                 }
             }
@@ -747,6 +787,7 @@ fn run_bridge_inspect(
                 CachedBridgeInspect {
                     mtime_ns,
                     size_bytes,
+                    sidecar_stamp,
                     payload: Arc::clone(&payload),
                 },
             );
@@ -1052,6 +1093,54 @@ fn map_sim_code_label(label: &str) -> SimCodeKind {
     }
 }
 
+fn is_hdf5_or_athdf_target(path: &std::path::Path) -> bool {
+    if path.is_dir() {
+        return std::fs::read_dir(path)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| {
+                e.path()
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .is_some_and(|s| s.eq_ignore_ascii_case("athdf"))
+            });
+    }
+    if path
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|s| s.eq_ignore_ascii_case("athdf"))
+    {
+        return true;
+    }
+    let mut magic = [0u8; 8];
+    std::fs::File::open(path)
+        .and_then(|mut f| std::io::Read::read_exact(&mut f, &mut magic))
+        .is_ok()
+        && &magic == b"\x89HDF\r\n\x1a\n"
+}
+
+fn json_f64_3(val: Option<&serde_json::Value>) -> Option<[f64; 3]> {
+    let arr = val?.as_array()?;
+    if arr.len() != 3 {
+        return None;
+    }
+    Some([arr[0].as_f64()?, arr[1].as_f64()?, arr[2].as_f64()?])
+}
+
+fn json_usize_3(val: Option<&serde_json::Value>) -> Option<[usize; 3]> {
+    let arr = val?.as_array()?;
+    if arr.len() != 3 {
+        return None;
+    }
+    Some([
+        arr[0].as_u64()? as usize,
+        arr[1].as_u64()? as usize,
+        arr[2].as_u64()? as usize,
+    ])
+}
+
 fn inspect_simulation_blocking(
     raw_path: &str,
     cache_root: &std::path::Path,
@@ -1079,125 +1168,191 @@ fn inspect_simulation_blocking(
     let mut bh_fields: Vec<String> = Vec::new();
     let mut arrays: Option<serde_json::Value> = None;
     let mut warnings: Vec<String> = Vec::new();
+    let mut coordinates: Option<String> = None;
+    let mut time_code: Option<f64> = None;
+    let mut cycle: Option<u64> = None;
+    let mut domain_left_code: Option<[f64; 3]> = None;
+    let mut domain_right_code: Option<[f64; 3]> = None;
+    let mut root_grid_size: Option<[usize; 3]> = None;
+    let mut root_grid_ratio: Option<[f64; 3]> = None;
+    let mut meshblock_size: Option<[usize; 3]> = None;
+    let mut num_meshblocks: Option<usize> = None;
+    let mut max_level: Option<u32> = None;
+    let mut datasets: Option<Vec<String>> = None;
+    let mut code_units: Option<serde_json::Value> = None;
+    let mut units_error: Option<String> = None;
 
     match manifest.format {
         FileFormat::Fits => {
             // Pure-Rust FITS header inspection is already complete (< 1 ms)
             gas_fields.push("flux".to_string());
         }
-        FileFormat::Hdf5 => {
-            // Enrich pure-Rust shard topology with fast header-only HDF5 attribute metadata
-            // Pass the already-resolved primary shard with `primary_only = true` so Python
-            // skips redundant directory scans and shares cache entries between dir and shard-0.
-            let inspect_target = manifest
-                .shards
-                .first()
-                .map(PathBuf::from)
-                .unwrap_or_else(|| path.clone());
-            if let Some(reason) = resolve_snapshot_shards(&path)
-                .ok()
-                .and_then(|set| set.incomplete_reason())
-            {
-                warnings.push(reason);
-            }
-            let bridge = run_bridge_inspect(&inspect_target, true);
-            if let Err(e) = &bridge {
-                warnings.push(format!("Header inspection failed: {e}"));
-            }
-            if let Ok(bridge_json) = bridge {
-                if let Some(z) = bridge_json.get("redshift").and_then(|v| v.as_f64()) {
-                    manifest.redshift = Some(z);
-                }
-                if let Some(bx) = bridge_json.get("box_size_kpc").and_then(|v| v.as_f64()) {
-                    manifest.box_size_kpc = Some(bx);
-                }
-                hubble = bridge_json.get("hubble").and_then(|v| v.as_f64());
-                is_cutout = bridge_json
-                    .get("is_cutout")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-
-                let str_vec = |key: &str| -> Vec<String> {
-                    bridge_json
-                        .get(key)
-                        .and_then(|v| v.as_array())
-                        .map(|arr| {
-                            arr.iter()
-                                .filter_map(|x| x.as_str().map(String::from))
-                                .collect()
-                        })
-                        .unwrap_or_default()
-                };
-                gas_fields = str_vec("gas_fields");
-                star_fields = str_vec("star_fields");
-                dm_fields = str_vec("dm_fields");
-                bh_fields = str_vec("bh_fields");
-                let top_groups = str_vec("top_groups");
-                let header_attrs = str_vec("header_attrs");
-
-                if let Some(pc_obj) = bridge_json.get("part_counts").and_then(|v| v.as_object()) {
-                    for (k, v) in pc_obj {
-                        if let Some(n) = v.as_u64() {
-                            part_counts.insert(k.clone(), n);
-                        }
+        FileFormat::Hdf5 | FileFormat::AmrYt => {
+            // Skip bridge inspect for pure-Rust-identified non-HDF5 AMR outputs (RAMSES / Enzo).
+            let skip_bridge = manifest.format == FileFormat::AmrYt
+                && matches!(manifest.sim_code, SimCodeKind::RamsesAmr | SimCodeKind::EnzoGrid);
+            if !skip_bridge {
+                // Enrich pure-Rust shard topology with fast header-only HDF5/Athena++ metadata.
+                // Pass the already-resolved primary shard with `primary_only = true` so Python
+                // skips redundant directory scans and shares cache entries between dir and shard-0.
+                let inspect_target = manifest
+                    .shards
+                    .first()
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| path.clone());
+                if manifest.format == FileFormat::Hdf5 {
+                    if let Some(reason) = resolve_snapshot_shards(&path)
+                        .ok()
+                        .and_then(|set| set.incomplete_reason())
+                    {
+                        warnings.push(reason);
                     }
                 }
-                manifest.part_types = PartTypeCounts {
-                    gas: bridge_json
-                        .get("gas_count")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or_else(|| *part_counts.get("PartType0").unwrap_or(&0)),
-                    dm: bridge_json
-                        .get("dm_count")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or_else(|| *part_counts.get("PartType1").unwrap_or(&0)),
-                    stars: bridge_json
-                        .get("stars_count")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or_else(|| *part_counts.get("PartType4").unwrap_or(&0)),
-                    bh: bridge_json
-                        .get("bh_count")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or_else(|| *part_counts.get("PartType5").unwrap_or(&0)),
-                };
+                let bridge = run_bridge_inspect(&inspect_target, true);
+                if let Err(e) = &bridge {
+                    if manifest.format == FileFormat::Hdf5
+                        || is_hdf5_or_athdf_target(&inspect_target)
+                    {
+                        warnings.push(format!("Header inspection failed: {e}"));
+                    }
+                }
+                if let Ok(bridge_json) = bridge {
+                    if let Some(z) = bridge_json.get("redshift").and_then(|v| v.as_f64()) {
+                        manifest.redshift = Some(z);
+                    }
+                    if let Some(bx) = bridge_json.get("box_size_kpc").and_then(|v| v.as_f64()) {
+                        manifest.box_size_kpc = Some(bx);
+                    }
+                    hubble = bridge_json.get("hubble").and_then(|v| v.as_f64());
+                    is_cutout = bridge_json
+                        .get("is_cutout")
+                        .and_then(|v| v.as_bool())
+                        .unwrap_or(false);
 
-                let gas_refs: Vec<&str> = gas_fields.iter().map(String::as_str).collect();
-                let group_refs: Vec<&str> = top_groups.iter().map(String::as_str).collect();
-                let attr_refs: Vec<&str> = header_attrs.iter().map(String::as_str).collect();
-                let detected =
-                    SimCodeKind::detect_from_hdf5_schema(&gas_refs, &group_refs, &attr_refs);
-                let bridge_code = bridge_json
-                    .get("sim_code")
-                    .and_then(|v| v.as_str())
-                    .map(map_sim_code_label);
-                // The bridge also reads SimulationName/ReadMe ("SIMBA", "MUFASA") and drives the
-                // unit conversion, so its SIMBA verdict wins over the field-only Rust rule.
-                manifest.sim_code = if bridge_code == Some(SimCodeKind::Simba) {
-                    SimCodeKind::Simba
-                } else if detected != SimCodeKind::GenericHdf5 {
-                    detected
-                } else {
-                    bridge_code.unwrap_or(SimCodeKind::GenericHdf5)
-                };
-                if !gas_refs.is_empty() {
-                    static ALIAS_TABLE: OnceLock<FieldAliasTable> = OnceLock::new();
-                    let table = ALIAS_TABLE.get_or_init(FieldAliasTable::new);
-                    manifest.fields = table.discover_fields(&gas_refs);
-                }
-                if manifest.part_types.gas == 0 {
-                    warnings.push(format!(
-                        "No gas (PartType0) found; top-level groups: {top_groups:?}"
-                    ));
-                }
-                let num_files_header = bridge_json
-                    .get("num_files_header")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0) as usize;
-                if num_files_header > manifest.shard_count {
-                    warnings.push(format!(
-                        "Header expects {num_files_header} files but only {} found",
-                        manifest.shard_count
-                    ));
+                    let str_vec = |key: &str| -> Vec<String> {
+                        bridge_json
+                            .get(key)
+                            .and_then(|v| v.as_array())
+                            .map(|arr| {
+                                arr.iter()
+                                    .filter_map(|x| x.as_str().map(String::from))
+                                    .collect()
+                            })
+                            .unwrap_or_default()
+                    };
+                    gas_fields = str_vec("gas_fields");
+                    star_fields = str_vec("star_fields");
+                    dm_fields = str_vec("dm_fields");
+                    bh_fields = str_vec("bh_fields");
+                    let top_groups = str_vec("top_groups");
+                    let header_attrs = str_vec("header_attrs");
+
+                    if let Some(pc_obj) = bridge_json.get("part_counts").and_then(|v| v.as_object())
+                    {
+                        for (k, v) in pc_obj {
+                            if let Some(n) = v.as_u64() {
+                                part_counts.insert(k.clone(), n);
+                            }
+                        }
+                    }
+                    manifest.part_types = PartTypeCounts {
+                        gas: bridge_json
+                            .get("gas_count")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or_else(|| *part_counts.get("PartType0").unwrap_or(&0)),
+                        dm: bridge_json
+                            .get("dm_count")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or_else(|| *part_counts.get("PartType1").unwrap_or(&0)),
+                        stars: bridge_json
+                            .get("stars_count")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or_else(|| *part_counts.get("PartType4").unwrap_or(&0)),
+                        bh: bridge_json
+                            .get("bh_count")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or_else(|| *part_counts.get("PartType5").unwrap_or(&0)),
+                    };
+
+                    // Athena++ mesh, code-unit domain, and unit-configuration fields (when present).
+                    coordinates = bridge_json
+                        .get("coordinates")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(String::from);
+                    time_code = bridge_json.get("time_code").and_then(|v| v.as_f64());
+                    cycle = bridge_json.get("cycle").and_then(|v| v.as_u64());
+                    domain_left_code = json_f64_3(bridge_json.get("domain_left_code"));
+                    domain_right_code = json_f64_3(bridge_json.get("domain_right_code"));
+                    root_grid_size = json_usize_3(bridge_json.get("root_grid_size"));
+                    if manifest.grid_dims.is_none() {
+                        manifest.grid_dims = root_grid_size;
+                    }
+                    root_grid_ratio = json_f64_3(bridge_json.get("root_grid_ratio"));
+                    meshblock_size = json_usize_3(bridge_json.get("meshblock_size"));
+                    num_meshblocks = bridge_json
+                        .get("num_meshblocks")
+                        .and_then(|v| v.as_u64())
+                        .map(|v| v as usize);
+                    max_level = bridge_json
+                        .get("max_level")
+                        .and_then(|v| v.as_u64())
+                        .map(|v| v as u32);
+                    let ds_list = str_vec("datasets");
+                    if !ds_list.is_empty() {
+                        datasets = Some(ds_list);
+                    }
+                    code_units = bridge_json
+                        .get("code_units")
+                        .filter(|v| !v.is_null())
+                        .cloned();
+                    units_error = bridge_json
+                        .get("units_error")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.is_empty())
+                        .map(String::from);
+                    if let Some(err) = &units_error {
+                        warnings.push(err.clone());
+                    }
+
+                    let gas_refs: Vec<&str> = gas_fields.iter().map(String::as_str).collect();
+                    let group_refs: Vec<&str> = top_groups.iter().map(String::as_str).collect();
+                    let attr_refs: Vec<&str> = header_attrs.iter().map(String::as_str).collect();
+                    let detected =
+                        SimCodeKind::detect_from_hdf5_schema(&gas_refs, &group_refs, &attr_refs);
+                    let bridge_code = bridge_json
+                        .get("sim_code")
+                        .and_then(|v| v.as_str())
+                        .map(map_sim_code_label);
+                    // The bridge also reads SimulationName/ReadMe ("SIMBA", "MUFASA") and drives the
+                    // unit conversion, so its SIMBA verdict wins over the field-only Rust rule.
+                    manifest.sim_code = if bridge_code == Some(SimCodeKind::Simba) {
+                        SimCodeKind::Simba
+                    } else if detected != SimCodeKind::GenericHdf5 {
+                        detected
+                    } else {
+                        bridge_code.unwrap_or(SimCodeKind::GenericHdf5)
+                    };
+                    if !gas_refs.is_empty() {
+                        static ALIAS_TABLE: OnceLock<FieldAliasTable> = OnceLock::new();
+                        let table = ALIAS_TABLE.get_or_init(FieldAliasTable::new);
+                        manifest.fields = table.discover_fields(&gas_refs);
+                    }
+                    if manifest.part_types.gas == 0 {
+                        warnings.push(format!(
+                            "No gas (PartType0) found; top-level groups: {top_groups:?}"
+                        ));
+                    }
+                    let num_files_header = bridge_json
+                        .get("num_files_header")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0) as usize;
+                    if num_files_header > manifest.shard_count {
+                        warnings.push(format!(
+                            "Header expects {num_files_header} files but only {} found",
+                            manifest.shard_count
+                        ));
+                    }
                 }
             }
         }
@@ -1216,7 +1371,7 @@ fn inspect_simulation_blocking(
                 }
             }
         }
-        FileFormat::CgsSnap | FileFormat::AmrYt | FileFormat::Unknown => {}
+        FileFormat::CgsSnap | FileFormat::Unknown => {}
     }
 
     manifest.inspect_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1231,6 +1386,19 @@ fn inspect_simulation_blocking(
         bh_fields,
         arrays,
         warnings,
+        coordinates,
+        time_code,
+        cycle,
+        domain_left_code,
+        domain_right_code,
+        root_grid_size,
+        root_grid_ratio,
+        meshblock_size,
+        num_meshblocks,
+        max_level,
+        datasets,
+        code_units,
+        units_error,
     })
 }
 
