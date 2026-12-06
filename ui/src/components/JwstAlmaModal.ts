@@ -729,6 +729,12 @@ export class JwstAlmaModal {
       this.zDebounceTimer = null;
       this.pendingSedRefresh = true;
     }
+    this.reqSeq += 1;
+    this.sedReqSeq += 1;
+    this.abortCtrl?.abort();
+    this.abortCtrl = null;
+    this.sedAbortCtrl?.abort();
+    this.sedAbortCtrl = null;
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
     this.openState = false;
@@ -840,12 +846,13 @@ export class JwstAlmaModal {
         }),
         signal: ctrl.signal,
       });
+      if (seq !== this.reqSeq || !this.openState || ctrl.signal.aborted) return;
       if (!resp.ok) {
         const err = await resp.json().catch(() => ({ error: resp.statusText }));
         throw new Error(err.error || `HTTP ${resp.status}`);
       }
       const json = (await resp.json()) as NebularSedApiResponse;
-      if (seq !== this.reqSeq) return;
+      if (seq !== this.reqSeq || !this.openState || ctrl.signal.aborted) return;
       this.data = json;
       this.cachedMapKey = '';
       this.linkedSpaxel = null;
@@ -855,7 +862,8 @@ export class JwstAlmaModal {
       this.renderPhotometryTable();
       this.redrawAll();
     } catch (e) {
-      if ((e as Error)?.name === 'AbortError') return;
+      if (ctrl.signal.aborted || (e as Error)?.name === 'AbortError') return;
+      if (seq !== this.reqSeq || !this.openState) return;
       this.statusEl.textContent = `Error: ${(e as Error).message}`;
     }
   }
@@ -882,9 +890,10 @@ export class JwstAlmaModal {
         }),
         signal: ctrl.signal,
       });
+      if (seq !== this.sedReqSeq || !this.openState || ctrl.signal.aborted) return;
       if (!resp.ok) return;
       const sed = (await resp.json()) as SedResult & { source?: string };
-      if (seq !== this.sedReqSeq || !this.data) return;
+      if (seq !== this.sedReqSeq || !this.openState || ctrl.signal.aborted || !this.data) return;
       this.data.sed = sed;
       this.renderKpis();
       this.renderPhotometryTable();

@@ -707,6 +707,7 @@ export class GrizliToolkitModal {
   private runSeq = 0;
   private activeAbortController: AbortController | null = null;
   private resizeObserver: ResizeObserver | null = null;
+  private openState = false;
   private previouslyFocused: HTMLElement | null = null;
   private readonly focusTrap: ModalFocusTrap;
   private unbindTablist: (() => void) | null = null;
@@ -725,6 +726,10 @@ export class GrizliToolkitModal {
     this.focusTrap = new ModalFocusTrap(backdrop, { onEscape: () => this.close() });
   }
 
+  public isOpen(): boolean {
+    return this.openState;
+  }
+
   public async open(opts?: { preset?: string }): Promise<void> {
     ensureStyles();
     this.previouslyFocused =
@@ -738,6 +743,7 @@ export class GrizliToolkitModal {
       };
     }
     this.mountIfNeeded();
+    this.openState = true;
     if (this.backdrop) {
       this.backdrop.hidden = false;
       this.backdrop.setAttribute('aria-hidden', 'false');
@@ -748,11 +754,7 @@ export class GrizliToolkitModal {
     await this.runSolver();
   }
 
-  public close(): void {
-    if (this.backdrop) {
-      this.backdrop.hidden = true;
-      this.backdrop.setAttribute('aria-hidden', 'true');
-    }
+  public close(opts?: { silent?: boolean }): void {
     if (this.activeAbortController) {
       this.activeAbortController.abort();
       this.activeAbortController = null;
@@ -761,12 +763,23 @@ export class GrizliToolkitModal {
       this.resizeObserver.disconnect();
       this.resizeObserver = null;
     }
-    this.focusTrap.deactivate({ restoreFocus: false });
-    uisfx.play('popover-close');
-    if (this.previouslyFocused && typeof this.previouslyFocused.focus === 'function') {
-      this.previouslyFocused.focus();
-      this.previouslyFocused = null;
+    if (!this.openState) {
+      this.focusTrap.deactivate({ restoreFocus: false });
+      return;
     }
+    this.openState = false;
+    if (this.backdrop) {
+      this.backdrop.hidden = true;
+      this.backdrop.setAttribute('aria-hidden', 'true');
+    }
+    this.focusTrap.deactivate({ restoreFocus: false });
+    if (!opts?.silent) {
+      uisfx.play('popover-close');
+      if (this.previouslyFocused && typeof this.previouslyFocused.focus === 'function') {
+        this.previouslyFocused.focus();
+      }
+    }
+    this.previouslyFocused = null;
   }
 
   public destroy(): void {

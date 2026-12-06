@@ -511,6 +511,10 @@ export class UpstreamSedWorkbenchModal {
     return this.isOpen;
   }
 
+  public isModalOpen(): boolean {
+    return this.isOpen;
+  }
+
   public open(options?: { skipAutoRun?: boolean }): void {
     if (this.isOpen) return;
     this.isOpen = true;
@@ -575,12 +579,12 @@ export class UpstreamSedWorkbenchModal {
     this.renderBody();
   }
 
-  public close(): void {
+  public close(opts?: { silent?: boolean }): void {
     if (!this.isOpen) return;
     this.isOpen = false;
     this.abortPendingRequests();
     this.teardownResizeObservers();
-    this.focusTrap.deactivate();
+    this.focusTrap.deactivate({ restoreFocus: !opts?.silent });
     this.el.style.display = 'none';
     this.el.setAttribute('aria-hidden', 'true');
   }

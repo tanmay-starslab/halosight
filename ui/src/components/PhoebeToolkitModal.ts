@@ -625,9 +625,14 @@ export class PhoebeToolkitModal {
       this._bindRovingTablists();
   }
 
-  public close(): void {
+  public isModalOpen(): boolean {
+    return this.isOpen;
+  }
+
+  public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
+    if (!this.isOpen) return;
     this.isOpen = false;
     this.clearPendingTimersAndRequests();
     this.detachKeyHandler();
@@ -636,7 +641,7 @@ export class PhoebeToolkitModal {
       this.overlay.classList.remove('open');
       this.overlay.setAttribute('aria-hidden', 'true');
     }
-    if (this.previouslyFocused && document.contains(this.previouslyFocused)) {
+    if (!opts?.silent && this.previouslyFocused && document.contains(this.previouslyFocused)) {
       this.previouslyFocused.focus();
     }
     this.previouslyFocused = null;

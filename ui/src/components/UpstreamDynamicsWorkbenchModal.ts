@@ -470,6 +470,8 @@ export class UpstreamDynamicsWorkbenchModal {
   private runReqId = 0;
   private icAbort: AbortController | null = null;
   private icReqId = 0;
+  private statusAbort: AbortController | null = null;
+  private statusReqId = 0;
   private errorBanner: string | null = null;
   private resizeObserver: ResizeObserver | null = null;
 
@@ -522,8 +524,19 @@ export class UpstreamDynamicsWorkbenchModal {
     });
   }
 
-  public close(): void {
-    this.focusTrap?.deactivate();
+  public close(opts?: { silent?: boolean }): void {
+    this.runReqId += 1;
+    this.runAbort?.abort();
+    this.runAbort = null;
+    this.icReqId += 1;
+    this.icAbort?.abort();
+    this.icAbort = null;
+    this.statusReqId += 1;
+    this.statusAbort?.abort();
+    this.statusAbort = null;
+    this.isRunning = false;
+    this.isLoadingIc = false;
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (this.overlay) {
       this.overlay.style.display = 'none';
       this.overlay.setAttribute('aria-hidden', 'true');
@@ -544,6 +557,8 @@ export class UpstreamDynamicsWorkbenchModal {
     this.runAbort = null;
     this.icAbort?.abort();
     this.icAbort = null;
+    this.statusAbort?.abort();
+    this.statusAbort = null;
     if (this.resizeObserver) {
       this.resizeObserver.disconnect();
       this.resizeObserver = null;
@@ -602,13 +617,22 @@ export class UpstreamDynamicsWorkbenchModal {
   }
 
   private async fetchStatus(): Promise<void> {
+    this.statusAbort?.abort();
+    const ctrl = new AbortController();
+    this.statusAbort = ctrl;
+    const reqId = ++this.statusReqId;
     try {
-      const resp = await fetch(`${API_BASE}/api/upstream-dynamics/status`);
+      const resp = await fetch(`${API_BASE}/api/upstream-dynamics/status`, { signal: ctrl.signal });
+      if (ctrl.signal.aborted || reqId !== this.statusReqId || !this.isOpen()) return;
       if (!resp.ok) return;
-      this.statusData = (await resp.json()) as UpstreamDynamicsStatusResponse;
+      const data = (await resp.json()) as UpstreamDynamicsStatusResponse;
+      if (ctrl.signal.aborted || reqId !== this.statusReqId || !this.isOpen()) return;
+      this.statusData = data;
       this.renderShell();
     } catch {
       // Non-fatal: status strip shows unavailable state
+    } finally {
+      if (this.statusAbort === ctrl) this.statusAbort = null;
     }
   }
 
@@ -636,7 +660,7 @@ export class UpstreamDynamicsWorkbenchModal {
         signal: ctrl.signal,
       });
       const data = await resp.json();
-      if (ctrl.signal.aborted || reqId !== this.icReqId) return false;
+      if (ctrl.signal.aborted || reqId !== this.icReqId || !this.isOpen()) return false;
       if (!resp.ok) {
         throw new Error(data.error || `HTTP ${resp.status}`);
       }
@@ -660,14 +684,14 @@ export class UpstreamDynamicsWorkbenchModal {
       this.opts.onNotify?.('Initial conditions loaded', this.icLoadSummary);
       ok = true;
     } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') return false;
-      if (reqId !== this.icReqId) return false;
+      if (ctrl.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) return false;
+      if (reqId !== this.icReqId || !this.isOpen()) return false;
       this.errorBanner = err instanceof Error ? err.message : String(err);
     } finally {
       if (reqId === this.icReqId) {
         if (this.icAbort === ctrl) this.icAbort = null;
         this.isLoadingIc = false;
-        this.renderShell();
+        if (this.isOpen()) this.renderShell();
       }
     }
     return ok;
@@ -749,7 +773,7 @@ export class UpstreamDynamicsWorkbenchModal {
         signal: ctrl.signal,
       });
       const data = await resp.json();
-      if (ctrl.signal.aborted || reqId !== this.runReqId) return;
+      if (ctrl.signal.aborted || reqId !== this.runReqId || !this.isOpen()) return;
       if (!resp.ok) {
         throw new Error(data.error || `HTTP ${resp.status}`);
       }
@@ -764,15 +788,17 @@ export class UpstreamDynamicsWorkbenchModal {
         this.activeTab = 'orbit';
       }
     } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') return;
-      if (reqId !== this.runReqId) return;
+      if (ctrl.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) return;
+      if (reqId !== this.runReqId || !this.isOpen()) return;
       this.errorBanner = err instanceof Error ? err.message : String(err);
     } finally {
       if (reqId === this.runReqId) {
         if (this.runAbort === ctrl) this.runAbort = null;
         this.isRunning = false;
-        this.renderShell();
-        this.renderCanvas();
+        if (this.isOpen()) {
+          this.renderShell();
+          this.renderCanvas();
+        }
       }
     }
   }

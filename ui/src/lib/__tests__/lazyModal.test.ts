@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { ModalManager } from '../../state/modalManager';
+import { withDom } from '../../test/domHarness';
 import { createLazyModal, type ModalHandle } from '../lazyModal';
 
 interface FakeElement {
   isConnected: boolean;
   classList: { contains: (cls: string) => boolean };
   children: FakeElement[];
+  contains: (other: unknown) => boolean;
   appendChild: (child: FakeElement) => FakeElement;
 }
 
@@ -15,6 +17,7 @@ function makeFakeElement(): FakeElement {
     isConnected: false,
     children: [],
     classList: { contains: () => false },
+    contains: () => false,
     appendChild(child: FakeElement) {
       child.isConnected = true;
       this.children.push(child);
@@ -339,5 +342,140 @@ describe('createLazyModal + ModalManager', () => {
     const okResult = await okPromise;
     assert.ok(okResult !== null);
     assert.equal(errors.length, 2);
+  });
+
+  it('cleans ModalManager openStack and restores trigger focus on chunk-404 failure', async () => {
+    await withDom(async ({ document }) => {
+      const trigger = document.createElement('button');
+      trigger.textContent = 'Launch Lab';
+      document.body.appendChild(trigger);
+      trigger.focus();
+      assert.equal(document.activeElement, trigger);
+
+      const otherFocusTarget = document.createElement('button');
+      document.body.appendChild(otherFocusTarget);
+
+      const manager = new ModalManager();
+      const errors: Array<{ err: unknown; id: string }> = [];
+
+      const failedLab = createLazyModal(
+        'offlineLab',
+        async () => {
+          throw new Error('404 Not Found');
+        },
+        (m: { StubModal: typeof StubModal }) => new m.StubModal(),
+        {
+          modalManager: manager,
+          mountRoot: document.body,
+          onError: (err, id) => errors.push({ err, id }),
+        },
+      );
+
+      // Simulate focus moving away (e.g. body) right after opening while chunk is pending
+      const pending = failedLab.open('preset');
+      otherFocusTarget.focus();
+      otherFocusTarget.blur();
+
+      const res = await pending;
+      assert.equal(res, null);
+      assert.equal(errors.length, 1);
+      assert.equal(failedLab.isOpen(), false);
+      assert.deepEqual(manager.getOpenIds(), [], 'failed chunk load must remove id from ModalManager.openStack');
+      assert.equal(manager.shouldSuppressGlobalShortcuts(), false);
+
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(document.activeElement, trigger, 'trigger focus must be restored after chunk 404');
+    });
+  });
+
+  it('suppresses onError when a failing chunk load was already cancelled by close()', async () => {
+    const manager = new ModalManager();
+    const mountRoot = makeFakeElement() as unknown as HTMLElement;
+    const errors: Array<{ err: unknown; id: string }> = [];
+    let rejectChunk!: (err: unknown) => void;
+
+    const modal = createLazyModal(
+      'cancelled404',
+      async () =>
+        new Promise<{ StubModal: typeof StubModal }>((_res, rej) => {
+          rejectChunk = rej;
+        }),
+      (m) => new m.StubModal(),
+      {
+        modalManager: manager,
+        mountRoot,
+        onError: (err, id) => errors.push({ err, id }),
+      },
+    );
+
+    const pending = modal.open('init');
+    assert.equal(modal.isOpen(), true);
+    assert.deepEqual(manager.getOpenIds(), ['cancelled404']);
+
+    modal.close({ silent: true });
+    assert.equal(modal.isOpen(), false);
+    assert.deepEqual(manager.getOpenIds(), []);
+
+    rejectChunk(new Error('network abort after cancel'));
+    const res = await pending;
+    assert.equal(res, null);
+    assert.equal(errors.length, 0, 'cancelled open must not invoke opts.onError');
+  });
+
+  it('closes half-open modals and pops ModalManager stack when invoke() throws or rejects', async () => {
+    await withDom(async ({ document }) => {
+      const trigger = document.createElement('button');
+      document.body.appendChild(trigger);
+      trigger.focus();
+
+      const manager = new ModalManager();
+      const errors: Array<{ err: unknown; id: string }> = [];
+      let failAsync = true;
+      let failSync = false;
+
+      class HalfOpenModal extends StubModal {
+        async open(...args: unknown[]): Promise<void> {
+          super.open(...args);
+          if (failSync) {
+            throw new Error('sync boom');
+          }
+          if (failAsync) {
+            throw new Error('async boom');
+          }
+        }
+      }
+
+      const modal = createLazyModal(
+        'halfOpenLab',
+        async () => ({ HalfOpenModal }),
+        (m) => new m.HalfOpenModal(),
+        {
+          modalManager: manager,
+          mountRoot: document.body,
+          onError: (err, id) => errors.push({ err, id }),
+        },
+      );
+
+      // Lazy load + async rejection after super.open() set openFlag = true
+      const res1 = await modal.open('first');
+      assert.equal(res1, null);
+      assert.equal(modal.isOpen(), false, 'half-open modal must be closed after invoke rejects');
+      assert.deepEqual(manager.getOpenIds(), [], 'openStack must be empty after invoke rejection');
+      assert.equal(errors.length, 1);
+
+      // Cached instance + synchronous throw via openWith
+      failAsync = false;
+      failSync = true;
+      const res2 = await modal.openWith(() => {
+        throw new Error('sync throw inside cached invoke');
+      });
+      assert.equal(res2, null);
+      assert.equal(modal.isOpen(), false);
+      assert.deepEqual(manager.getOpenIds(), [], 'openStack must stay clean after synchronous throw in cached invoke');
+      assert.equal(errors.length, 2);
+
+      await new Promise((r) => setTimeout(r, 15));
+      assert.equal(document.activeElement, trigger);
+    });
   });
 });

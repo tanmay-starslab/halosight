@@ -936,16 +936,23 @@ export class LinetoolsToolkitModal {
       this._bindRovingTablists();
   }
 
+  public isModalOpen(): boolean {
+    return this.isOpen;
+  }
+
   public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     this.abortPendingRequests();
+    if (!this.isOpen) return;
     this.isOpen = false;
     this.el.style.display = 'none';
     this.el.setAttribute('aria-hidden', 'true');
-    if (!opts?.silent) uisfx.play('popover-close');
-    if (this.previouslyFocused && typeof this.previouslyFocused.focus === 'function') {
-      this.previouslyFocused.focus();
+    if (!opts?.silent) {
+      uisfx.play('popover-close');
+      if (this.previouslyFocused && typeof this.previouslyFocused.focus === 'function') {
+        this.previouslyFocused.focus();
+      }
     }
     this.previouslyFocused = null;
   }

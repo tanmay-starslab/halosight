@@ -213,6 +213,7 @@ export class ThorToolkitModal {
   private presets: ThorPreset[] = [];
   private runAbortController: AbortController | null = null;
   private statusAbortController: AbortController | null = null;
+  private upstreamAbortController: AbortController | null = null;
   private errorMsg: string | null = null;
   private activeDiagTab: 'summary' | 'voronoi' | 'script' = 'summary';
   private resizeObservers: ResizeObserver[] = [];
@@ -251,19 +252,30 @@ export class ThorToolkitModal {
     }
   }
 
+  public isModalOpen(): boolean {
+    return this.isOpen;
+  }
+
   public close(opts?: { silent?: boolean }): void {
+    this.runAbortController?.abort();
+    this.runAbortController = null;
+    this.statusAbortController?.abort();
+    this.statusAbortController = null;
+    this.upstreamAbortController?.abort();
+    this.upstreamAbortController = null;
     if (!this.isOpen) {
-      this.focusTrap?.deactivate();
+      this.focusTrap?.deactivate({ restoreFocus: false });
       return;
     }
     this.el.hidden = true;
     this.el.setAttribute('aria-hidden', 'true');
     this.isOpen = false;
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!opts?.silent) uisfx.play('popover-close');
     const prev = this.previouslyFocused;
     this.previouslyFocused = null;
     if (
+      !opts?.silent &&
       prev &&
       prev !== document.body &&
       prev !== document.documentElement &&
@@ -282,6 +294,8 @@ export class ThorToolkitModal {
     this.runAbortController = null;
     this.statusAbortController?.abort();
     this.statusAbortController = null;
+    this.upstreamAbortController?.abort();
+    this.upstreamAbortController = null;
     for (const ro of this.resizeObservers) {
       ro.disconnect();
     }
@@ -1247,12 +1261,16 @@ export class ThorToolkitModal {
   }
 
   private async runUpstreamThor(): Promise<void> {
+    this.upstreamAbortController?.abort();
+    const ctrl = new AbortController();
+    this.upstreamAbortController = ctrl;
     this.errorMsg = null;
     this.renderError();
     try {
       const resp = await fetch(`${API_BASE}/api/upstream-rt/run`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
         body: JSON.stringify({
           engine: 'thor',
           prefer_upstream: true,
@@ -1270,6 +1288,7 @@ export class ThorToolkitModal {
         }),
       });
       const out = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
+      if (ctrl.signal.aborted || !this.isOpen) return;
       if (resp.ok && out.engine_mode === 'upstream') {
         this.upstreamResult = out;
         this.activeEngineMode = 'upstream';
@@ -1287,10 +1306,12 @@ export class ThorToolkitModal {
       this.renderError();
       this.opts.onNotify?.('THOR Upstream Unavailable', detail);
     } catch (err) {
+      if (ctrl.signal.aborted || !this.isOpen) return;
       const msg = err instanceof Error ? err.message : String(err);
       this.errorMsg = `Upstream THOR request failed: ${msg}`;
       this.renderError();
     }
+    if (!this.isOpen) return;
     this.activeEngineMode = 'analytical_preview';
     this.renderEngineBadge();
   }
@@ -1304,7 +1325,7 @@ export class ThorToolkitModal {
         fetch(`${API_BASE}/api/toolkits/thor/status`, { signal: ctrl.signal }),
         fetch(`${API_BASE}/api/upstream-rt/status`, { signal: ctrl.signal }).catch(() => null),
       ]);
-      if (ctrl.signal.aborted) return;
+      if (ctrl.signal.aborted || !this.isOpen) return;
       if (resp.ok) {
         this.status = (await resp.json()) as ThorBridgeStatus;
       }
@@ -1312,6 +1333,7 @@ export class ThorToolkitModal {
         const rt = (await rtResp.json().catch(() => null)) as {
           engines?: Array<{ id: string; available: boolean; version?: string | null }>;
         } | null;
+        if (ctrl.signal.aborted || !this.isOpen) return;
         const thorEng = rt?.engines?.find((e) => e.id === 'thor');
         if (thorEng) {
           this.rtUpstreamAvailable = thorEng.available;
@@ -1320,6 +1342,7 @@ export class ThorToolkitModal {
       }
       this.renderEngineBadge();
     } catch {
+      if (ctrl.signal.aborted || !this.isOpen) return;
       // Status badge stays on Analytical Preview
       this.renderEngineBadge();
     }
@@ -1349,7 +1372,7 @@ export class ThorToolkitModal {
         throw new Error(errPayload.error || `HTTP ${resp.status}`);
       }
       const data = (await resp.json()) as ThorToolkitResult;
-      if (this.runAbortController !== controller) return;
+      if (this.runAbortController !== controller || controller.signal.aborted || !this.isOpen) return;
       this.result = data;
       if (Array.isArray(data.presets) && data.presets.length > 0) {
         this.presets = data.presets;
@@ -1359,7 +1382,7 @@ export class ThorToolkitModal {
       this.drawSpectrumCanvas();
       this.drawSbCanvas();
     } catch (err) {
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || !this.isOpen) return;
       this.errorMsg = err instanceof Error ? err.message : 'Failed to run THOR MCRT simulation';
       this.renderError();
     } finally {

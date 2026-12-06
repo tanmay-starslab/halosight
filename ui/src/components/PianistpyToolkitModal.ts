@@ -1040,9 +1040,9 @@ export class PianistpyToolkitModal {
       this._bindRovingTablists();
   }
 
-  close(): void {
+  close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.isOpen) return;
     this.isOpen = false;
     this.activeController?.abort();
@@ -1052,10 +1052,12 @@ export class PianistpyToolkitModal {
     document.removeEventListener('keydown', this.handleKeyDown);
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
-    uisfx.play('popover-close');
+    if (!opts?.silent) {
+      uisfx.play('popover-close');
+    }
     const prev = this.previouslyFocused;
     this.previouslyFocused = null;
-    if (prev && prev.isConnected) {
+    if (!opts?.silent && prev && prev.isConnected) {
       prev.focus();
     }
   }
@@ -1072,6 +1074,10 @@ export class PianistpyToolkitModal {
   }
 
   isVisible(): boolean {
+    return this.isOpen;
+  }
+
+  public isModalOpen(): boolean {
     return this.isOpen;
   }
 

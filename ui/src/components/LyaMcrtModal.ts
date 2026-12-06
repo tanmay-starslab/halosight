@@ -608,6 +608,8 @@ export class LyaMcrtModal {
   private benchmarks: LyaBenchmarksBundle | null = null;
   private runSeq = 0;
   private debounceTimer: number | null = null;
+  private runAbort: AbortController | null = null;
+  private benchmarksAbort: AbortController | null = null;
 
   private presetSelect!: HTMLSelectElement;
   private kpiGridEl!: HTMLElement;
@@ -652,6 +654,11 @@ export class LyaMcrtModal {
       window.clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
     }
+    this.runSeq += 1;
+    this.runAbort?.abort();
+    this.runAbort = null;
+    this.benchmarksAbort?.abort();
+    this.benchmarksAbort = null;
     this.el.setAttribute('aria-hidden', 'true');
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
@@ -891,17 +898,24 @@ export class LyaMcrtModal {
   }
 
   private async ensureBenchmarksAndRun(): Promise<void> {
-    const benchPromise = this.benchmarks
-      ? Promise.resolve()
-      : fetch(`${API_BASE}/api/lya-mcrt/benchmarks`)
-          .then(async (res) => {
-            if (res.ok) {
-              this.benchmarks = (await res.json()) as LyaBenchmarksBundle;
-            }
-          })
-          .catch(() => {
-            // tolerate offline start
-          });
+    let benchPromise: Promise<void> = Promise.resolve();
+    if (!this.benchmarks) {
+      this.benchmarksAbort?.abort();
+      const ctrl = new AbortController();
+      this.benchmarksAbort = ctrl;
+      benchPromise = fetch(`${API_BASE}/api/lya-mcrt/benchmarks`, { signal: ctrl.signal })
+        .then(async (res) => {
+          if (ctrl.signal.aborted || !this.openState) return;
+          if (res.ok) {
+            const bundle = (await res.json()) as LyaBenchmarksBundle;
+            if (ctrl.signal.aborted || !this.openState) return;
+            this.benchmarks = bundle;
+          }
+        })
+        .catch(() => {
+          // tolerate offline start / close abort
+        });
+    }
     await Promise.all([benchPromise, this.runSimulation()]);
     if (this.openState && this.result) {
       this.renderActiveTab();
@@ -909,6 +923,9 @@ export class LyaMcrtModal {
   }
 
   private async runSimulation(): Promise<void> {
+    this.runAbort?.abort();
+    const ctrl = new AbortController();
+    this.runAbort = ctrl;
     const seq = ++this.runSeq;
     this.statusEl.textContent = 'Running rayon-parallelized Ly-alpha MCRT...';
 
@@ -919,6 +936,7 @@ export class LyaMcrtModal {
         resp = await fetch(`${API_BASE}/api/lya-mcrt/run-snapshot`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          signal: ctrl.signal,
           body: JSON.stringify({
             object_id: active.id,
             scale: active.scale,
@@ -932,6 +950,7 @@ export class LyaMcrtModal {
         resp = await fetch(`${API_BASE}/api/lya-mcrt/run-shell`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
+          signal: ctrl.signal,
           body: JSON.stringify({
             preset: this.params.preset,
             log_nhi: this.params.log_nhi,
@@ -946,18 +965,20 @@ export class LyaMcrtModal {
         });
       }
 
-      if (seq !== this.runSeq) return;
+      if (seq !== this.runSeq || !this.openState || ctrl.signal.aborted) return;
       if (!resp.ok) {
         throw new Error(`HTTP ${resp.status}`);
       }
       const data = (await resp.json()) as LyaMcrtResult;
+      if (seq !== this.runSeq || !this.openState || ctrl.signal.aborted) return;
       this.result = data;
       this.runtimeBadgeEl.textContent = `${data.n_photons.toLocaleString()} ph | ${data.elapsed_ms.toFixed(1)} ms`;
       this.statusEl.textContent = `${data.source_label} | tau_0 = ${data.tau0_line_center.toExponential(2)} | x_crit = ${data.x_crit.toFixed(2)}`;
       this.renderKpis();
       this.renderActiveTab();
     } catch (err) {
-      if (seq !== this.runSeq) return;
+      if (ctrl.signal.aborted || (err as Error)?.name === 'AbortError') return;
+      if (seq !== this.runSeq || !this.openState) return;
       const msg = err instanceof Error ? err.message : String(err);
       this.statusEl.textContent = `MCRT error: ${msg}`;
     }

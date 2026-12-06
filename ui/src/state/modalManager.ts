@@ -184,8 +184,8 @@ export class ModalManager {
     if (triggerFocus || !this.returnFocusTargets.has(id)) {
       this.returnFocusTargets.set(id, triggerFocus);
     }
-    openAction();
     this.pushToStackTop(id);
+    openAction();
   }
 
   /**

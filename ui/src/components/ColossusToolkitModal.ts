@@ -588,9 +588,13 @@ export class ColossusToolkitModal {
       this._bindRovingTablists();
   }
 
-  public close(): void {
+  public isModalOpen(): boolean {
+    return this.isOpen;
+  }
+
+  public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     this.clearDebounceTimer();
     this.abortCtrl?.abort();
     this.abortCtrl = null;
@@ -602,7 +606,7 @@ export class ColossusToolkitModal {
     }
     if (this.isOpen) {
       this.isOpen = false;
-      uisfx.play('popover-close');
+      if (!opts?.silent) uisfx.play('popover-close');
       this.opts.onClose?.();
     }
   }

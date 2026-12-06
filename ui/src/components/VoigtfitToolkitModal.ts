@@ -1119,16 +1119,23 @@ export class VoigtfitToolkitModal {
       this._bindRovingTablists();
   }
 
+  public isModalOpen(): boolean {
+    return this.isOpen;
+  }
+
   public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     this.abortPendingRequests();
     this.el.setAttribute('aria-hidden', 'true');
     this.el.style.display = 'none';
+    if (!this.isOpen) return;
     this.isOpen = false;
-    if (!opts?.silent) uisfx.play('popover-close');
-    if (this.previouslyFocused && typeof this.previouslyFocused.focus === 'function') {
-      this.previouslyFocused.focus();
+    if (!opts?.silent) {
+      uisfx.play('popover-close');
+      if (this.previouslyFocused && typeof this.previouslyFocused.focus === 'function') {
+        this.previouslyFocused.focus();
+      }
     }
     this.previouslyFocused = null;
   }
