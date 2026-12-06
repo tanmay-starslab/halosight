@@ -2723,7 +2723,7 @@ const CITATION_DB: &[StaticCitation] = &[
         category: "Simulation",
         short_label: "Guszejnov et al. (2022)",
         bibcode: "2022MNRAS.515.4929G",
-        bibtex: "@ARTICLE{Guszejnov2022,\n  author = {{Guszejnov}, D{\\'a}vid and {Grudi{\\'c}}, Michael Y. and {Offner}, Stella S.~R. and {Faucher-Gigu{\\`e}re}, Claude-Andr{\\'e} and {Hopkins}, Philip F. and {Rosen}, Anna L.},\n  title = \"{Effects of the environment and initial conditions on the star formation in turbulent, magnetized molecular clouds}\",\n  journal = {\\mnras},\n  year = 2022,\n  month = oct,\n  volume = {515},\n  number = {4},\n  pages = {4929-4952},\n  doi = {10.1093/mnras/stac2060},\n  adsurl = {https://ui.adsabs.harvard.edu/abs/2022MNRAS.515.4929G}\n}",
+        bibtex: "@ARTICLE{Guszejnov2022,\n  author = {{Guszejnov}, D{\\'a}vid and {Grudi{\\'c}}, Michael Y. and {Offner}, Stella S.~R. and {Faucher-Gigu{\\`e}re}, Claude-Andr{\\'e} and {Hopkins}, Philip F. and {Rosen}, Anna L.},\n  title = \"{Effects of the environment and feedback physics on the initial mass function of stars in the STARFORGE simulations}\",\n  journal = {\\mnras},\n  year = 2022,\n  month = oct,\n  volume = {515},\n  number = {4},\n  pages = {4929-4952},\n  doi = {10.1093/mnras/stac2060},\n  adsurl = {https://ui.adsabs.harvard.edu/abs/2022MNRAS.515.4929G}\n}",
     },
     // --- Radiative Transfer, Ionization & Synthetic Spectroscopy ---
     StaticCitation {
@@ -2755,18 +2755,25 @@ const CITATION_DB: &[StaticCitation] = &[
         bibtex: "@ARTICLE{Hummels2017,\n  author = {{Hummels}, Cameron B. and {Smith}, Britton D. and {Silvia}, Devin W.},\n  title = \"{Trident: A Universal Tool for Generating Synthetic Absorption Spectra from Astrophysical Simulations}\",\n  journal = {\\apj},\n  year = 2017,\n  month = sep,\n  volume = {847},\n  number = {1},\n  eid = {59},\n  pages = {59},\n  doi = {10.3847/1538-4357/aa7e2d},\n  adsurl = {https://ui.adsabs.harvard.edu/abs/2017ApJ...847...59H}\n}",
     },
     StaticCitation {
-        key: "Boyd2023",
+        key: "Boyd2020",
         category: "Synthetic Spectra",
-        short_label: "Boyd et al. (2023)",
-        bibcode: "2023ApJ...956..124B",
-        bibtex: "@ARTICLE{Boyd2023,\n  author = {{Boyd}, Brendan M. and {O'Shea}, Brian W. and {Peeples}, Molly S. and {Tumlinson}, Jason and {Simons}, Raymond C. and {Lochhaas}, Cassandra and {Augustin}, Ramona and {Wright}, Anna C.},\n  title = \"{SALSA: Synthetic Absorption Line Surveyor Application}\",\n  journal = {\\apj},\n  year = 2023,\n  month = oct,\n  volume = {956},\n  number = {2},\n  eid = {124},\n  pages = {124},\n  doi = {10.3847/1538-4357/acf4fb},\n  adsurl = {https://ui.adsabs.harvard.edu/abs/2023ApJ...956..124B}\n}",
+        short_label: "Boyd et al. (2020)",
+        bibcode: "2020JOSS....5.2581B",
+        bibtex: "@ARTICLE{Boyd2020,\n  author = {{Boyd}, Brendan and {Silvia}, Devin and {O'Shea}, Brian and {Tumlinson}, Jason and {Peeples}, Molly and {Earl}, Nicholas},\n  title = \"{SALSA: A Python Package for Constructing Synthetic Quasar Absorption Line Catalogs from Astrophysical Hydrodynamic Simulations}\",\n  journal = {Journal of Open Source Software},\n  year = 2020,\n  month = aug,\n  volume = {5},\n  number = {52},\n  eid = {2581},\n  pages = {2581},\n  doi = {10.21105/joss.02581},\n  adsurl = {https://ui.adsabs.harvard.edu/abs/2020JOSS....5.2581B}\n}",
     },
     StaticCitation {
-        key: "Byrohl2025",
-        category: "Visualization & RT",
-        short_label: "Byrohl et al. (2025)",
-        bibcode: "2025A&C....5100938B",
-        bibtex: "@ARTICLE{Byrohl2025,\n  author = {{Byrohl}, Chris and {Nelson}, Dylan},\n  title = \"{THOR: Real-time volumetric rendering of unstructured Voronoi meshes in astrophysical simulations}\",\n  journal = {Astronomy and Computing},\n  year = 2025,\n  volume = {51},\n  eid = {100938},\n  pages = {100938},\n  adsurl = {https://ui.adsabs.harvard.edu/abs/2025A&C....5100938B}\n}",
+        key: "Nelson2026salsa",
+        category: "Synthetic Spectra",
+        short_label: "Nelson et al. (2026)",
+        bibcode: "2025arXiv251019904N",
+        bibtex: "@ARTICLE{Nelson2026salsa,\n  author = {{Nelson}, Dylan and {Peroux}, Celine and {Richter}, Philipp and {Pieri}, Matthew M. and {Lopez}, Sebastian and {Bordoloi}, Rongmon and {Zou}, Siwei and {Burchett}, Joseph N. and {Davies}, Rebecca L. and {Ramesh}, Rahul and {Smith}, Matthew C. and {Borthakur}, Sanchayeeta and {Churchill}, Christopher W.},\n  title = \"{The Synthetic Absorption Line Spectral Almanac (SALSA)}\",\n  journal = {The Open Journal of Astrophysics},\n  year = 2026,\n  volume = {9},\n  pages = {175274},\n  doi = {10.33232/001c.175274},\n  eprint = {2510.19904},\n  adsurl = {https://ui.adsabs.harvard.edu/abs/2025arXiv251019904N}\n}",
+    },
+    StaticCitation {
+        key: "Byrohl2026",
+        category: "Radiative Transfer",
+        short_label: "Byrohl & Nelson (2026)",
+        bibcode: "2025arXiv250711603B",
+        bibtex: "@ARTICLE{Byrohl2026,\n  author = {{Byrohl}, Chris and {Nelson}, Dylan},\n  title = \"{THOR: A GPU-accelerated and MPI-parallel radiative transfer code}\",\n  journal = {\\aap},\n  year = 2026,\n  doi = {10.1051/0004-6361/202556517},\n  eprint = {2507.11603},\n  adsurl = {https://ui.adsabs.harvard.edu/abs/2025arXiv250711603B}\n}",
     },
     StaticCitation {
         key: "Morton2003",
@@ -2795,7 +2802,7 @@ const CITATION_DB: &[StaticCitation] = &[
         category: "Observational Survey",
         short_label: "Wilde et al. (2021)",
         bibcode: "2021ApJ...912....9W",
-        bibtex: "@ARTICLE{Wilde2021,\n  author = {{Wilde}, Matthew C. and {Werk}, Jessica K. and {Burchett}, Joseph N. and {Prochaska}, J. Xavier and {Tchernyshyov}, Kirill and {Tripp}, Todd M. and {Tejos}, Nicolas and {Lehner}, Nicolas and {Bordoloi}, Rongmon and {O'Meara}, John M. and {Tumlinson}, Jason},\n  title = \"{CGM$^2$. I. The Extent of the Circumgalactic Medium Around Star-forming Dwarf Galaxies}\",\n  journal = {\\apj},\n  year = 2021,\n  month = may,\n  volume = {912},\n  number = {1},\n  eid = {9},\n  pages = {9},\n  doi = {10.3847/1538-4357/abea14},\n  adsurl = {https://ui.adsabs.harvard.edu/abs/2021ApJ...912....9W}\n}",
+        bibtex: "@ARTICLE{Wilde2021,\n  author = {{Wilde}, Matthew C. and {Werk}, Jessica K. and {Burchett}, Joseph N. and {Prochaska}, J. Xavier and {Tchernyshyov}, Kirill and {Tripp}, Todd M. and {Tejos}, Nicolas and {Lehner}, Nicolas and {Bordoloi}, Rongmon and {O'Meara}, John M. and {Tumlinson}, Jason},\n  title = \"{CGM$^2$ I: The Extent of the Circumgalactic Medium Traced by Neutral Hydrogen}\",\n  journal = {\\apj},\n  year = 2021,\n  month = may,\n  volume = {912},\n  number = {1},\n  eid = {9},\n  pages = {9},\n  doi = {10.3847/1538-4357/abea14},\n  adsurl = {https://ui.adsabs.harvard.edu/abs/2021ApJ...912....9W}\n}",
     },
     StaticCitation {
         key: "Chen2020",
@@ -2988,7 +2995,8 @@ pub fn generate_citations(ctx: &CitationContext) -> CitationsBundle {
         "CLOUDY c17.03 \\citep{Ferland2017}"
     };
     add("Hummels2017", "Synthetic absorption-line modeling framework (Trident)");
-    add("Boyd2023", "Sightline absorber decomposition methodology (SALSA)");
+    add("Boyd2020", "SALSA synthetic quasar absorption line catalog methodology");
+    add("Nelson2026salsa", "SALSA-style Voronoi sightline ray-stepping & almanac");
     add("Morton2003", "UV resonance line wavelengths and oscillator strengths");
 
     let mut software_items: Vec<String> = vec![
@@ -2999,7 +3007,7 @@ pub fn generate_citations(ctx: &CitationContext) -> CitationsBundle {
             "CLOUDY c17.03 \\citep{Ferland2017}".into()
         },
         "Trident \\citep{Hummels2017}".into(),
-        "SALSA \\citep{Boyd2023}".into(),
+        "SALSA \\citep{Boyd2020,Nelson2026salsa}".into(),
     ];
 
     // 3. Observational overlays (strictly active overlays only)
@@ -3037,9 +3045,13 @@ pub fn generate_citations(ctx: &CitationContext) -> CitationsBundle {
     let mut mod_phrases: Vec<&str> = Vec::new();
     for m in &ctx.active_modules {
         let low = m.to_ascii_lowercase();
-        if low.contains("voronoi") || low.contains("thor") || low.contains("superres") {
-            add("Byrohl2025", "Active real-time Voronoi volumetric renderer (THOR-inspired)");
-            mod_phrases.push("unstructured Voronoi ray rendering \\citep{Byrohl2025}");
+        if low.contains("thor") {
+            add("Byrohl2026", "Active THOR GPU/MPI radiative-transfer code");
+            mod_phrases.push("GPU/MPI Monte Carlo radiative transfer \\citep{Byrohl2026}");
+        }
+        if low.contains("voronoi") || low.contains("superres") {
+            add("Nelson2026salsa", "SALSA-style unstructured Voronoi ray-stepping");
+            mod_phrases.push("SALSA-style unstructured Voronoi ray-stepping \\citep{Nelson2026salsa}");
         }
         if low.contains("radial") || low.contains("profile") || low.contains("cool") || low.contains("icm") {
             add("Voit2015", "Active t_cool/t_ff precipitation instability diagnostic");
@@ -3142,7 +3154,7 @@ pub fn generate_citations(ctx: &CitationContext) -> CitationsBundle {
     };
 
     let rt_sentence = format!(
-        "Ionic number densities and multi-ion absorption spectra are synthesized along exact 3D sightlines using {rt_phrase} with atomic transition parameters from \\citet{{Morton2003}}, following the synthetic absorption-line and component-identification methodology of \\citet{{Hummels2017}} and \\citet{{Boyd2023}}."
+        "Ionic number densities and multi-ion absorption spectra are synthesized along exact 3D sightlines using {rt_phrase} with atomic transition parameters from \\citet{{Morton2003}}, following the synthetic absorption-line and SALSA-style Voronoi sightline methodology of \\citet{{Hummels2017}}, \\citet{{Boyd2020}}, and \\citet{{Nelson2026salsa}}."
     );
 
     let mut sentences = vec![sim_sentence, rt_sentence];
@@ -3409,7 +3421,9 @@ mod tests {
         assert!(auriga_keys.contains("Grand2017"));
         assert!(auriga_keys.contains("Wilde2021"));
         assert!(auriga_keys.contains("Chen2020"));
-        assert!(auriga_keys.contains("Byrohl2025"));
+        assert!(auriga_keys.contains("Byrohl2026"));
+        assert!(auriga_keys.contains("Boyd2020"));
+        assert!(auriga_keys.contains("Nelson2026salsa"));
         assert!(!auriga_keys.contains("Pillepich2019"));
 
         // Case 4: STARFORGE Sub-pc GMC auto-BibTeX + CC-BY 4.0 attribution
@@ -3640,5 +3654,62 @@ mod tests {
         assert_eq!(parsed.rows, doc.rows);
         assert_eq!(parsed.params.len(), 1);
         assert_eq!(parsed.params[0].value, "TNG50-1 & EAGLE");
+    }
+
+    #[test]
+    fn inapp_vo_citations_guard_against_wrong_dois_and_bibcodes() {
+        const FORBIDDEN: &[&str] = &[
+            "10.3847/1538-4357/acf4fb",
+            "10.1016/j.ascom.2025.100938",
+            "10.1051/0004-6361/202348241",
+            "10.1051/0004-6361/202348400",
+            "10.1093/mnras/stae419",
+            "10.1093/mnras/stae372",
+            "10.1093/mnras/stad118",
+            "10.1086/338699",
+            "10.3847/1538-4365/abbc19",
+            "10.5281/zenodo.10887574",
+            "Boyd2023",
+            "Byrohl2025",
+            "Byrohl2023THOR",
+            "2023ApJ...956..124B",
+            "2025A&C....5100938B",
+        ];
+
+        for cit in CITATION_DB {
+            for bad in FORBIDDEN {
+                assert!(
+                    !cit.key.contains(bad)
+                        && !cit.bibcode.contains(bad)
+                        && !cit.bibtex.contains(bad),
+                    "Forbidden stale citation token {bad:?} found in CITATION_DB entry {}",
+                    cit.key
+                );
+            }
+        }
+
+        let ctx = CitationContext {
+            suite: "TNG50-1".into(),
+            scale: "CGM".into(),
+            galaxy_label: "TNG50-1 #472".into(),
+            redshift: 0.0,
+            cloudy_model: "c17-fg11".into(),
+            render_mode: "absorption".into(),
+            active_overlays: vec![],
+            active_modules: vec!["thor".into(), "voronoi".into()],
+            include_vo_interop: true,
+        };
+        let bundle = generate_citations(&ctx);
+        for bad in FORBIDDEN {
+            assert!(
+                !bundle.bibtex.contains(bad) && !bundle.methods_latex.contains(bad),
+                "Forbidden stale citation token {bad:?} emitted in CitationBundle"
+            );
+        }
+        assert!(bundle.bibtex.contains("10.21105/joss.02581"));
+        assert!(bundle.bibtex.contains("10.33232/001c.175274"));
+        assert!(bundle.bibtex.contains("10.1051/0004-6361/202556517"));
+        assert!(bundle.methods_latex.contains("SALSA-style unstructured Voronoi ray-stepping \\citep{Nelson2026salsa}"));
+        assert!(bundle.methods_latex.contains("\\citep{Byrohl2026}"));
     }
 }

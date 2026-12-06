@@ -402,6 +402,29 @@ class TestDocsAccuracy(unittest.TestCase):
         self.assertIn("normalizeSearchText", docs_js)
         self.assertIn("search: (query) => searchEntries(query, searchIndex)", docs_js)
 
+    def test_useofdata_and_license_cloudy_provenance(self) -> None:
+        lic = (ROOT / "LICENSE").read_text(encoding="utf-8")
+        self.assertIn("MIT License", lic)
+        self.assertLessEqual(len(lic.splitlines()), 25, "LICENSE should stay pure MIT so GitHub detects MIT")
+
+        meta = json.loads(
+            (ROOT / "crates" / "cgs-core" / "data" / "cloudy_ions_c23_fg20_meta.json").read_text(encoding="utf-8")
+        )
+        c23_ver = meta["provenance"]["cloudy_version"]
+        self.assertEqual(c23_ver, "c23.01")
+
+        useofdata = (ROOT / "USEOFDATA.md").read_text(encoding="utf-8")
+        for marker in (
+            "c17.03",
+            "c23.01",
+            "Chatzikos",
+            "FG11",
+            "FG20",
+            "cloudy_ions_16_c23_fg20.bin",
+            "10.1093/mnras/staa302",
+        ):
+            self.assertIn(marker, useofdata, f"Missing '{marker}' in USEOFDATA.md")
+
 
 if __name__ == "__main__":
     unittest.main()

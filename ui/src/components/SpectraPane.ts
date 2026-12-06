@@ -2313,6 +2313,9 @@ export class SpectraPane {
       this.syncInspector();
       this.syncSalsaBanner();
       this.draw();
+      if (converted.length > 0) {
+        this.emitSpectraCast(st.activeObject.id, null, { losProfile: null, hostedImpactKpc: null });
+      }
       return;
     }
 
@@ -2377,6 +2380,7 @@ export class SpectraPane {
     this.syncInspector();
     this.syncSalsaBanner();
     this.draw();
+    this.emitSpectraCast(st.activeObject.id, null, { losProfile: null, hostedImpactKpc: null });
     return spec;
   }
 
@@ -2433,6 +2437,7 @@ export class SpectraPane {
     this.syncInspector();
     this.syncSalsaBanner();
     this.draw();
+    this.emitSpectraCast(st.activeObject.id, null, { losProfile: null, hostedImpactKpc: null });
     return spec;
   }
 
@@ -3126,7 +3131,7 @@ export class SpectraPane {
   }
 
   /** Re-convolve server spectra for the current R and S/N without another raycast. */
-  private reconvolveSpectra(st: StudioState): void {
+  private reconvolveSpectra(st: StudioState, opts?: { emit?: boolean }): void {
     const c = st.spectraControls;
     const bypassLsf = settingsStore.get().lsfMode === 'none';
     this.spectra = this.spectra.map((sp, i) => {
@@ -3135,6 +3140,33 @@ export class SpectraPane {
       return reconvolveServerSpectrum(sp, idx >= 0 ? idx : i, r, c.snr, this.lastNoiseSeed);
     });
     if (this.anomaliesDerived) this.lastAnomalies = this.deriveClientAnomalies(this.spectra);
+    if (opts?.emit !== false) {
+      this.emitSpectraCast(st.activeObject.id);
+    }
+  }
+
+  private emitSpectraCast(
+    objectId: string,
+    error: string | null = null,
+    overrides?: { losProfile?: LosProfileSample[] | null; hostedImpactKpc?: number | null },
+  ): void {
+    const hostedImpactKpc =
+      overrides && 'hostedImpactKpc' in overrides
+        ? (overrides.hostedImpactKpc ?? null)
+        : this.activeHosted && Number.isFinite(this.activeHosted.bKpc)
+          ? this.activeHosted.bKpc
+          : null;
+    const losProfile =
+      overrides && 'losProfile' in overrides ? (overrides.losProfile ?? null) : this.lastLosProfile;
+    dispatchSpectraCast({
+      objectId,
+      source: this.lastSource,
+      procedural: this.lastServerSynthetic,
+      spectra: this.spectra,
+      losProfile,
+      hostedImpactKpc,
+      error,
+    });
   }
 
   private render(): void {
@@ -7467,7 +7499,7 @@ export class SpectraPane {
       if (this.buildLsfKey(curSt) !== sentLsfKey) {
         const hasTabulatedUvLsf = Boolean(this.castUvLsf(curSt));
         if (res.source === 'rust-local' && !hasTabulatedUvLsf) {
-          this.reconvolveSpectra(curSt);
+          this.reconvolveSpectra(curSt, { emit: false });
         } else {
           this.scheduleCast();
         }
@@ -7517,15 +7549,7 @@ export class SpectraPane {
       this.canvasWrap?.removeAttribute('aria-busy');
       this.draw();
       this.settleCustomRay(st.activeObject.id, selectedSid, res);
-      dispatchSpectraCast({
-        objectId: st.activeObject.id,
-        source: res.source,
-        procedural: Boolean(res.serverSynthetic),
-        spectra: res.spectra,
-        losProfile: this.lastLosProfile,
-        hostedImpactKpc: res.hosted && Number.isFinite(res.hosted.bKpc) ? res.hosted.bKpc : null,
-        error: res.error ?? null,
-      });
+      this.emitSpectraCast(st.activeObject.id, res.error ?? null);
     } catch (err) {
       if (ctrl.signal.aborted) return;
       this.settleCustomRay(st.activeObject.id, store.getSelectedSightlineId(), {

@@ -109,7 +109,9 @@ describe('Verified NASA ADS Literature Registry', () => {
 
   it('resolves every citation label referenced in AskChatDrawer.ts including composite labels', () => {
     const sampleLabels = [
-      'Byrohl & Nelson (2025) THOR',
+      'Nelson et al. (2026) SALSA',
+      'Boyd et al. (2020)',
+      'Byrohl & Nelson (2026) THOR',
       'Hummels et al. (2017) Trident',
       'Ferland et al. (2017) CLOUDY c17.03',
       'Haardt & Madau (2012)',
@@ -217,5 +219,36 @@ describe('Verified NASA ADS Literature Registry', () => {
       const text = readSrc(rel);
       assert.ok(!/[\u00b7\u2022]/.test(text), `forbidden middle dot or bullet found in ui/src/${rel}`);
     }
+  });
+
+  it('guards LITERATURE_REGISTRY and TOOLKIT_REGISTRY against known wrong DOIs and bibcodes', () => {
+    const forbiddenTokens = [
+      '10.3847/1538-4357/acf4fb',
+      '10.1016/j.ascom.2025.100938',
+      '10.1051/0004-6361/202348241',
+      '10.1051/0004-6361/202348400',
+      '10.1093/mnras/stae419',
+      '10.1093/mnras/stae372',
+      '10.1093/mnras/stad118',
+      '10.1086/338699',
+      '10.3847/1538-4365/abbc19',
+      '10.5281/zenodo.10887574',
+      'Boyd2023',
+      'Byrohl2025',
+      'Byrohl2023THOR',
+      '2023ApJ...956..124B',
+      '2025A&C....5100938B',
+      '2025A%26C....5100938B',
+    ];
+    for (const rel of ['data/literatureRegistry.ts', 'lib/toolkitRegistry.ts']) {
+      const text = readSrc(rel);
+      for (const bad of forbiddenTokens) {
+        assert.equal(text.includes(bad), false, `stale DOI/bibcode ${bad} found in ui/src/${rel}`);
+      }
+    }
+
+    assert.equal(getLiteratureById('Boyd2020')?.doi, '10.21105/joss.02581');
+    assert.equal(getLiteratureById('Nelson2026salsa')?.doi, '10.33232/001c.175274');
+    assert.equal(getLiteratureById('Byrohl2026')?.doi, '10.1051/0004-6361/202556517');
   });
 });

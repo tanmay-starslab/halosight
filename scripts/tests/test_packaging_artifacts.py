@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
 import subprocess
@@ -286,6 +287,62 @@ class TestPackagingArtifacts(unittest.TestCase):
 
         self.assertTrue((ROOT / "python" / "cgs_client" / "cgs_client" / "__init__.py").is_file())
         self.assertTrue((ROOT / "python" / "cgs_client" / "cgs_client" / "client.py").is_file())
+
+    def test_third_party_licenses_bundled_and_portal_links_local(self) -> None:
+        notices_path = ROOT / "THIRD_PARTY_LICENSES.md"
+        self.assertTrue(notices_path.is_file(), "Missing root THIRD_PARTY_LICENSES.md")
+        notices = notices_path.read_text(encoding="utf-8")
+        for token in ("KaTeX", "Three.js", "uisfx", "OFL", "xterm", "uv"):
+            self.assertIn(token, notices, f"THIRD_PARTY_LICENSES.md missing '{token}' notice")
+
+        three_lic = ROOT / "portals" / "learn" / "how-a-spectrum-is-made" / "vendor" / "three" / "LICENSE"
+        self.assertTrue(three_lic.is_file(), "Missing MIT LICENSE alongside vendored Three.js")
+
+        tauri_conf = json.loads((ROOT / "src-tauri" / "tauri.conf.json").read_text(encoding="utf-8"))
+        resources = tauri_conf.get("bundle", {}).get("resources", {})
+        if isinstance(resources, dict):
+            self.assertIn("../THIRD_PARTY_LICENSES.md", resources)
+        else:
+            self.assertIn("../THIRD_PARTY_LICENSES.md", resources)
+
+        dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("THIRD_PARTY_LICENSES.md", dockerfile)
+        halosight_def = (ROOT / "packaging" / "halosight.def").read_text(encoding="utf-8")
+        self.assertIn("THIRD_PARTY_LICENSES.md", halosight_def)
+
+        # No portal HTML or JS may link to external THIRD_PARTY_LICENSES outside tanmay-starslab/halosight
+        bad_links: list[str] = []
+        for path in (ROOT / "portals").rglob("*"):
+            if path.suffix not in (".html", ".js") or not path.is_file():
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+            for url in re.findall(r"https?://[^\s\"'<>`]+THIRD_PARTY_LICENSES[^\s\"'<>`]*", text):
+                if not url.startswith("https://github.com/tanmay-starslab/halosight/"):
+                    bad_links.append(f"{path.relative_to(ROOT)}: {url}")
+        self.assertEqual(bad_links, [], f"Cross-repo THIRD_PARTY_LICENSES links found: {bad_links}")
+
+    def test_story_media_has_no_proprietary_audio_and_npm_licenses_permissive(self) -> None:
+        media_dir = ROOT / "portals" / "learn" / "how-a-spectrum-is-made" / "media"
+        m4a_files = sorted(p.name for p in media_dir.glob("*.m4a"))
+        self.assertEqual(m4a_files, [], f"Unexpected .m4a audio files in media/: {m4a_files}")
+
+        music_json = json.loads((media_dir / "music.json").read_text(encoding="utf-8"))
+        music_lic = (media_dir / "MUSIC_LICENSE.txt").read_text(encoding="utf-8")
+        allowed_spdx = {"CC0-1.0", "CC-BY-4.0"}
+        for track in music_json.get("tracks", []):
+            spdx = track.get("license")
+            self.assertIn(spdx, allowed_spdx, f"Track {track.get('id')} missing open SPDX license")
+            self.assertIn(spdx, music_lic, f"MUSIC_LICENSE.txt missing {spdx}")
+            self.assertNotIn(".m4a", track.get("file", ""))
+
+        lock = json.loads((ROOT / "ui" / "package-lock.json").read_text(encoding="utf-8"))
+        approved = {"MIT", "ISC", "BSD-3-Clause", "BSD-2-Clause", "Apache-2.0"}
+        bad_npm = [
+            (pkg, info.get("license"))
+            for pkg, info in lock.get("packages", {}).items()
+            if pkg and info.get("license") not in approved
+        ]
+        self.assertEqual(bad_npm, [], f"Unapproved npm package licenses: {bad_npm}")
 
 
 if __name__ == "__main__":

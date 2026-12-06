@@ -582,7 +582,7 @@ const SURVEY_TOGGLES = [
 
 const MODULE_TOGGLES = [
   { id: 'radial', label: 'Radial Profiles (Voit+15 / Mazzotta+04)' },
-  { id: 'voronoi', label: 'Voronoi Render (Byrohl+25)' },
+  { id: 'voronoi', label: 'Voronoi Ray-Stepping (Nelson+26)' },
   { id: 'radio', label: 'Radio Faraday (Burn 1966)' },
   { id: 'shocks', label: 'Mach Shocks (Kang+07)' },
   { id: 'rps', label: 'Ram Pressure (Gunn & Gott 1972)' },
@@ -1101,6 +1101,7 @@ export class VoInteropModal {
     const dropzone = this.el.querySelector<HTMLElement>('[data-session-dropzone]')!;
     dropzone.addEventListener('dragover', (e) => {
       e.preventDefault();
+      e.stopPropagation();
       dropzone.classList.add('dragover');
     });
     dropzone.addEventListener('dragleave', () => {
@@ -1108,6 +1109,7 @@ export class VoInteropModal {
     });
     dropzone.addEventListener('drop', (e) => {
       e.preventDefault();
+      e.stopPropagation();
       dropzone.classList.remove('dragover');
       const f = e.dataTransfer?.files?.[0];
       if (f) void this.restoreFromFile(f);

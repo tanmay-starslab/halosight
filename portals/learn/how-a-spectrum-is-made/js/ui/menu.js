@@ -2,7 +2,7 @@
 // A 44 px icon button in the HUD (in the rail in phone landscape) opening a sheet on the modal layer (z 60). Esc or a click
 // outside closes it and returns focus to the button. Each entry calls a hook; entries without a hook are not shown. An entry
 // with "stay" keeps the menu open and takes its label and hint from hooks[id + "Label"]() -> {label, hint} (the music track:
-// "Music: Day One", "switch to Beethoven"; refresh(id) repaints it).
+// "Music: Nebula Pad", "switch to Harmonic Drift"; refresh(id) repaints it).
 //
 // Keys (DESIGN §9.3): U_motion's bindInput owns Space-hold, arrows, Shift+arrows, PageUp/PageDown, Home/End; the shell
 // claims the rest through bindInput({onKey}) with keyAction (pure): ? help, F formula trail, T colour preset, R / N focus
@@ -145,12 +145,11 @@ export function creditSections(galaxy) {
       `(Byrohl &amp; Nelson 2025, ${A("https://arxiv.org/abs/2507.11603", "arXiv:2507.11603")}), ion fractions from CLOUDY (Ferland et al. 2017) with the FG11 UV background ` +
       "(Faucher-Giguère et al. 2009) and Rahmati et al. (2013) H I self-shielding."]},
     {h: "Music", p: [
-      "Hans Zimmer, Day One (Interstellar, 2014); excerpted and looped.",
-      "Beethoven, Symphony No. 7 in A major, Op. 92, II. Allegretto (orchestral recording); excerpted, faded and looped.",
+      "Optional procedural Web Audio ambient pads (Nebula Pad and Harmonic Drift, CC0-1.0), synthesized locally in the browser.",
       "Off by default; choose the track in the menu."]},
     {h: "Code", p: [
-      `MIT, ${A("https://github.com/tanmay-starslab/cgm-absorber-requirements", "github.com/tanmay-starslab/cgm-absorber-requirements")}; ` +
-      `third-party licences: ${A("https://github.com/tanmay-starslab/cgm-absorber-requirements/blob/main/THIRD_PARTY_LICENSES", "THIRD_PARTY_LICENSES")}`]},
+      `MIT, ${A("https://github.com/tanmay-starslab/halosight", "github.com/tanmay-starslab/halosight")}; ` +
+      `third-party licences: ${A("https://github.com/tanmay-starslab/halosight/blob/main/THIRD_PARTY_LICENSES.md", "THIRD_PARTY_LICENSES.md")}`]},
   ];
 }
 export function createCredits(host, opts = {}) {

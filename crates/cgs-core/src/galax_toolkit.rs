@@ -1679,17 +1679,18 @@ pub fn generate_galax_bibtex() -> String {
   title        = {{galax: Galactic Dynamics in JAX}},
   year         = 2024,
   publisher    = {Zenodo},
-  doi          = {10.5281/zenodo.10887574},
+  doi          = {10.5281/zenodo.11553485},
   url          = {https://github.com/GalacticDynamics/galax}
 }
 
 @article{Chen2025StreamSpray,
-  author       = {{Chen}, Yingtian and {Valluri}, Monica and {Nibauer}, Jacob and {Gnedin}, Oleg Y.},
-  title        = {{An Improved Particle-Spray Model for Stellar Streams}},
+  author       = {{Chen}, Yingtian and {Valluri}, Monica and {Gnedin}, Oleg Y. and {Ash}, Neil},
+  title        = {{Improved Particle Spray Algorithm for Modeling Globular Cluster Streams}},
   journal      = {\apjs},
   year         = 2025,
   volume       = {276},
-  pages        = {32}
+  pages        = {32},
+  doi          = {10.3847/1538-4365/ad9904}
 }
 
 @article{Fardal2015StreamSpray,

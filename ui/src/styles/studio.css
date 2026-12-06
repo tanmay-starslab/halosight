@@ -1158,7 +1158,8 @@ button {
   transition: flex-basis 160ms var(--ease-crisp), flex-grow 160ms var(--ease-crisp);
 }
 
-.split-workspace.is-dragging iframe {
+.split-workspace.is-dragging iframe,
+.cgs-dnd-active iframe {
   pointer-events: none;
 }
 

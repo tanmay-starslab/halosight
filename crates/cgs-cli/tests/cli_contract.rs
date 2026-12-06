@@ -245,3 +245,197 @@ fn every_untested_subcommand_runs_with_defaults_and_emits_json() {
             .unwrap_or_else(|e| panic!("{args:?}: stdout is not JSON: {e}"));
     }
 }
+
+#[test]
+fn toolkit_payload_rejects_unknown_keys_with_exit_2() {
+    let out = cgs(&["toolkit", "grizli", "--payload", r#"{"zmin":1.0}"#]);
+    assert_eq!(code(&out), 2, "{}", text(&out.stderr));
+    let err = text(&out.stderr);
+    assert!(err.contains("zmin") && err.contains("grizli"), "{err}");
+
+    let out_json = cgs(&[
+        "toolkit",
+        "grizli",
+        "--payload",
+        r#"{"zmin":1.0}"#,
+        "--json",
+    ]);
+    assert_eq!(code(&out_json), 2, "{}", text(&out_json.stderr));
+    let env: serde_json::Value =
+        serde_json::from_slice(&out_json.stderr).expect("json error envelope");
+    assert_eq!(env["ok"], false);
+    assert_eq!(env["exit_code"], 2);
+}
+
+#[test]
+fn maps_text_mode_prints_min_max_and_writes_out_fits() {
+    let tmp = std::env::temp_dir().join(format!(
+        "cgs-cli-maps-contract-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp);
+    let fits_path = tmp.join("map.fits");
+
+    let out = cgs(&[
+        "maps",
+        "--demo-cells",
+        "500",
+        "--model",
+        "c23-fg20",
+        "--half-extent-kpc",
+        "150",
+        "--depth-fac",
+        "1.5",
+        "--scale",
+        "CGM",
+        "--right",
+        "1,0,0",
+        "--up",
+        "0,1,0",
+        "--los",
+        "0,0,1",
+        "--out",
+        fits_path.to_str().unwrap(),
+    ]);
+    assert_eq!(code(&out), 0, "{}", text(&out.stderr));
+    let stdout = text(&out.stdout);
+    assert!(stdout.contains("model=c23-fg20"), "{stdout}");
+    assert!(stdout.contains("min=") && stdout.contains("max="), "{stdout}");
+    assert!(stdout.contains("Wrote:"), "{stdout}");
+    let fits_bytes = std::fs::read(&fits_path).expect("read fits output");
+    assert!(fits_bytes.starts_with(b"SIMPLE  =                    T"));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn raycast_empty_sightline_json_nulls_zero_column_and_hubble_flow_flag_works() {
+    let empty = cgs(&[
+        "raycast",
+        "--demo-cells",
+        "500",
+        "--origin",
+        "5000,5000,5000",
+        "--json",
+    ]);
+    assert_eq!(code(&empty), 0, "{}", text(&empty.stderr));
+    let v: serde_json::Value = serde_json::from_slice(&empty.stdout).expect("raycast json");
+    for sp in v["spectra"].as_array().expect("spectra") {
+        assert!(sp["log10_n_cm2"].is_null(), "expected null log10_n_cm2: {sp}");
+    }
+    for kin in v["kinematics"].as_array().expect("kinematics") {
+        assert!(kin["log_n_aod"].is_null(), "expected null log_n_aod: {kin}");
+    }
+    for col in v["column_densities_cm2"].as_array().expect("column_densities_cm2") {
+        assert_eq!(col.as_f64(), Some(0.0));
+    }
+
+    let no_hf = cgs(&[
+        "raycast",
+        "--demo-cells",
+        "2000",
+        "--origin",
+        "25,0,0",
+        "--length",
+        "400",
+        "--num-samples",
+        "256",
+        "--json",
+    ]);
+    let with_hf = cgs(&[
+        "raycast",
+        "--demo-cells",
+        "2000",
+        "--origin",
+        "25,0,0",
+        "--length",
+        "400",
+        "--num-samples",
+        "256",
+        "--hubble-flow",
+        "--json",
+    ]);
+    assert_eq!(code(&no_hf), 0, "{}", text(&no_hf.stderr));
+    assert_eq!(code(&with_hf), 0, "{}", text(&with_hf.stderr));
+    let j0: serde_json::Value = serde_json::from_slice(&no_hf.stdout).expect("no_hf json");
+    let j1: serde_json::Value = serde_json::from_slice(&with_hf.stdout).expect("with_hf json");
+    let v0 = j0["kinematics"][0]["v_centroid_kms"].as_f64().unwrap();
+    let v1 = j1["kinematics"][0]["v_centroid_kms"].as_f64().unwrap();
+    assert!(
+        (v1 - v0).abs() > 0.2,
+        "expected --hubble-flow to shift HI v_centroid_kms: {v0} vs {v1}"
+    );
+}
+
+#[test]
+fn cgs_cache_dir_is_honored_by_non_serve_subcommands() {
+    let base = std::env::temp_dir().join(format!(
+        "cgs-cli-cache-dir-contract-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&base);
+    let cache_dir = base.join("cache");
+    std::fs::create_dir_all(&cache_dir).expect("create cache dir");
+    std::fs::write(
+        cache_dir.join("backends_modes.json"),
+        r#"{"modes":{"pyneb":"preview"}}"#,
+    )
+    .expect("write backends_modes.json");
+
+    let out = Command::new(env!("CARGO_BIN_EXE_cgs"))
+        .args(["backends", "--json"])
+        .env("CGS_CACHE_DIR", &cache_dir)
+        .env("HOME", "/nonexistent-home-for-cgs-cache-test")
+        .env_remove("XDG_CACHE_HOME")
+        .output()
+        .expect("run cgs backends");
+    assert_eq!(code(&out), 0, "{}", text(&out.stderr));
+    let body: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("backends json");
+    assert_eq!(
+        body["modes"]["pyneb"], "preview",
+        "expected CGS_CACHE_DIR modes to be loaded: {body}"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn serve_warns_on_missing_ui_dir_and_non_loopback_without_token_and_names_bind_addr() {
+    let listener = std::net::TcpListener::bind("0.0.0.0:0").expect("bind ephemeral port");
+    let port = listener.local_addr().expect("local addr").port();
+
+    let tmp_cache = std::env::temp_dir().join(format!(
+        "cgs-cli-serve-warn-contract-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::create_dir_all(&tmp_cache);
+
+    let out = Command::new(env!("CARGO_BIN_EXE_cgs"))
+        .args([
+            "serve",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            &port.to_string(),
+            "--ui-dir",
+            "/nonexistent-cgs-ui-dir-contract",
+            "--cache-dir",
+            tmp_cache.to_str().unwrap(),
+        ])
+        .env_remove("CGS_AUTH_TOKEN")
+        .output()
+        .expect("run cgs serve");
+
+    drop(listener);
+    let _ = std::fs::remove_dir_all(&tmp_cache);
+
+    assert_eq!(code(&out), 1, "{}", text(&out.stderr));
+    let stderr = text(&out.stderr);
+    assert!(stderr.contains("--ui-dir"), "missing ui-dir warning: {stderr}");
+    assert!(stderr.contains("CGS_AUTH_TOKEN"), "missing auth token warning: {stderr}");
+    assert!(
+        stderr.contains(&format!("0.0.0.0:{port}")),
+        "bind error should name address 0.0.0.0:{port}: {stderr}"
+    );
+}

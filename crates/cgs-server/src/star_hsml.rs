@@ -15,7 +15,7 @@ use crate::{AppState, LoadedSnapshot};
 use axum::{http::StatusCode, response::IntoResponse, response::Response, Json};
 use cgs_core::derived_cache::DerivedCacheKey;
 use cgs_core::io::multifile::{
-    compute_deferred_star_hsml, store_deferred_star_hsml, DEFERRED_STAR_HSML_PLACEHOLDER_KPC,
+    store_deferred_star_hsml, DEFERRED_STAR_HSML_PLACEHOLDER_KPC,
 };
 use cgs_core::raycast::SpatialIndex;
 use cgs_core::snapshot::GasSnapshot;
@@ -215,7 +215,12 @@ pub fn ensure_blocking(state: &AppState, version: u64) -> Result<(), String> {
         return Ok(());
     }
     drop(current);
-    let hsml = compute_deferred_star_hsml(&coords, num_stars).map_err(|e| e.to_string())?;
+    let bridge = crate::routes_simulation::locate_hdf5_bridge_script().ok_or_else(|| {
+        "Could not locate scripts/hdf5_mmap_bridge.py; set CGS_HDF5_BRIDGE".to_string()
+    })?;
+    let hsml = crate::bridge_worker::compute_deferred_star_hsml_via_worker(
+        &bridge, &coords, num_stars,
+    )?;
     me.fills.fetch_add(1, Ordering::Relaxed);
     if let (Some(cache), Some(slot)) = (state.snap_cache.as_deref(), cache_slot.as_ref()) {
         // Best effort: a failed write only means the next open fills again.
