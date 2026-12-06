@@ -652,7 +652,7 @@ export class ThorToolkitModal {
         <header class="thor-header">
           <div style="display:flex;align-items:center;gap:10px;min-width:0;"><span aria-hidden="true" style="flex-shrink:0;display:inline-flex;">${getToolkitGlassIcon('thor', 30)}</span><div class="thor-title-group">
             <h2 class="thor-title">THOR Voronoi Monte Carlo Radiative Transfer</h2>
-            <p class="thor-subtitle">Byrohl &amp; Nelson (2023) resonant-line MCRT across unstructured 3D Voronoi CGM halos (Ly-α, Mg II, C IV)</p>
+            <p class="thor-subtitle">Byrohl &amp; Nelson (2026) resonant-line MCRT across unstructured 3D Voronoi CGM halos (Ly-α, Mg II, C IV)</p>
           </div></div>
           <div class="thor-header-actions">
             <span class="thor-badge" data-thor-badge data-tooltip="Dual-Engine THOR bridge readiness">Native Rust MCRT</span>
