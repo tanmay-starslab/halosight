@@ -1,6 +1,6 @@
 # Use of Data, Scientific Provenance & Attribution
 
-Every volumetric cube, sightline spectrum, ionization fraction, and line surface brightness map in **HaloSight** traces back to a documented cosmological/hydrodynamical simulation suite, an embedded CLOUDY c17.03 lookup table, or an explicitly labeled synthetic benchmark preset. This document records all upstream data sources, DOIs, physical transformations, and scientific limitations for ApJ, MNRAS, A&A, NASA, and JOSS reproducibility.
+Every volumetric cube, sightline spectrum, ionization fraction, and line surface brightness map in **HaloSight** traces back to a documented cosmological/hydrodynamical simulation suite, an embedded CLOUDY c17.03 / c23.01 lookup table, or an explicitly labeled synthetic benchmark preset. This document records all upstream data sources, DOIs, physical transformations, and scientific limitations for ApJ, MNRAS, A&A, NASA, and JOSS reproducibility.
 
 ---
 
@@ -32,8 +32,8 @@ All hosted volumetric cubes (`5-level 256^3`), sightline catalogs (`catalog.json
 
 | Component | Source &amp; Specification | Reference &amp; DOI |
 | :--- | :--- | :--- |
-| **Photoionization &amp; Emission Tables** | **CLOUDY c17.03** (`cloudy_ions_16.bin`, `cloudy_emissivity_z0.bin`) | Ferland et al. (2017), *RMxAA*, 53, 385 — arXiv:[1705.10877](https://arxiv.org/abs/1705.10877) |
-| **UV Background (UVB)** | **FG11** metagalactic UV/X-ray background (with `temet` `hydrogen.uvbPhotoionAtten` self-shielding) | Faucher-Giguère et al. (2009), *ApJ*, 703, 1416 (2011 update) — DOI [`10.1088/0004-637X/703/2/1416`](https://doi.org/10.1088/0004-637X/703/2/1416); Rahmati et al. (2013), *MNRAS*, 430, 2427 — DOI [`10.1093/mnras/stt066`](https://doi.org/10.1093/mnras/stt066) |
+| **Photoionization &amp; Emission Tables** | **CLOUDY c17.03** (`cloudy_ions_16.bin`, `cloudy_emissivity_z0.bin`) and **CLOUDY c23.01** (`cloudy_ions_16_c23_fg20.bin`) | Ferland et al. (2017), *RMxAA*, 53, 385 — arXiv:[1705.10877](https://arxiv.org/abs/1705.10877); Chatzikos et al. (2023), *RMxAA*, 59, 327 — DOI [`10.22201/ia.01851101p.2023.59.02.12`](https://doi.org/10.22201/ia.01851101p.2023.59.02.12) |
+| **UV Background (UVB)** | **FG11** (for `cloudy_ions_16.bin` / `cloudy_emissivity_z0.bin`) and **FG20** (for `cloudy_ions_16_c23_fg20.bin`) metagalactic UV/X-ray backgrounds (with `temet` `hydrogen.uvbPhotoionAtten` self-shielding) | Faucher-Giguère et al. (2009), *ApJ*, 703, 1416 (2011 update) — DOI [`10.1088/0004-637X/703/2/1416`](https://doi.org/10.1088/0004-637X/703/2/1416); Faucher-Giguère (2020), *MNRAS*, 493, 1614 — DOI [`10.1093/mnras/staa302`](https://doi.org/10.1093/mnras/staa302); Rahmati et al. (2013), *MNRAS*, 430, 2427 — DOI [`10.1093/mnras/stt066`](https://doi.org/10.1093/mnras/stt066) |
 | **Solar Abundances** | **GASS10** (Grevesse et al. 2010 in CLOUDY grids) and **Asplund et al. (2009)** $(X/\mathrm{H})_\odot$ scaling for ion densities and ion-ratio bands | Grevesse et al. (2010), *Ap&amp;SS*, 328, 179 — DOI [`10.1007/s10509-010-0288-z`](https://doi.org/10.1007/s10509-010-0288-z); Asplund et al. (2009), *ARA&amp;A*, 47, 481 — DOI [`10.1146/annurev.astro.46.060407.145222`](https://doi.org/10.1146/annurev.astro.46.060407.145222) |
 | **Atomic Transition Data** | Rest wavelengths $\lambda_0$, oscillator strengths $f_{\mathrm{osc}}$, and damping constants $\Gamma$ for all 16 UV/EUV/X-ray resonance transitions (`HI`–`FeXVII`) | Morton (2003), *ApJS*, 149, 205 — DOI [`10.1086/377639`](https://doi.org/10.1086/377639); Verner, Verner &amp; Ferland (1996), *ADNDT*, 64, 1 — DOI [`10.1006/adnd.1996.0018`](https://doi.org/10.1006/adnd.1996.0018); `FeXVII` 15.01 from the NIST Atomic Spectra Database (see [docs/VALIDATION_THOR_SALSA.md](docs/VALIDATION_THOR_SALSA.md)) |
 | **Voronoi Ray-Tracing &amp; 3D Phases** | Exact SALSA Voronoi bisector ray-stepping (Appendix A) and THOR multiphase transfer function | Nelson et al. (2025), arXiv:[2510.19904](https://arxiv.org/abs/2510.19904); Byrohl &amp; Nelson (2025), THOR Live Display |
@@ -48,9 +48,9 @@ All hosted volumetric cubes (`5-level 256^3`), sightline catalogs (`catalog.json
 
 To keep desktop downloads compact and real-time GPU raymarching smooth without sacrificing quantitative accuracy, HaloSight applies the following documented transformations:
 
-1. **CLOUDY Ionization LUT Quantization (`cloudy_ions_16.bin`):**
+1. **CLOUDY Ionization LUT Quantization (`cloudy_ions_16.bin` [c17.03 / FG11] and `cloudy_ions_16_c23_fg20.bin` [c23.01 / FG20]):**
    - Grid axes: $z \in \{0.0, 0.5, 1.0, 2.0, 3.0\}$, $\log_{10}(n_{\mathrm{H}}/\mathrm{cm}^{-3}) \in [-7, +4]$ (56 points), $\log_{10}(Z/Z_\odot) \in [-3, +1]$ (6 points), $\log_{10}(T/\mathrm{K}) \in [3, 9]$ (61 points).
-   - Quantized to `u8` over $\log_{10} f_{\mathrm{ion}} \in [-12.0, 0.0]$ (`0.047 dex` step), evaluated with quadrilinear interpolation. Validated at **`< 0.02 dex` median $|\Delta \log_{10} f_{\mathrm{ion}}|$** against full-precision FP32 `grid_ions.hdf5` across all 16 ions. Queries outside the grid domain clamp strictly to boundary axes.
+   - Quantized to `u8` over $\log_{10} f_{\mathrm{ion}} \in [-12.0, 0.0]$ (`0.047 dex` step), evaluated with quadrilinear interpolation. Validated at **`< 0.02 dex` median $|\Delta \log_{10} f_{\mathrm{ion}}|$** against full-precision FP32 `grid_ions.hdf5` across all 16 ions (`cloudy_ions_c23_fg20_meta.json` documents the c23.01 / FG20 grid provenance and generator `scripts/cloudy_c23_fg20_grid.py`). Queries outside the grid domain clamp strictly to boundary axes.
 2. **CLOUDY Emission LUT Quantization (`cloudy_emissivity_z0.bin`):**
    - 12 lines at $z = 0$ over `(56 nH × 6 Z × 61 T)` quantized to `u8` over $\log_{10} \epsilon \in [-48.0, -12.0]$ (`q == 0` maps to `-60.0` negligible). Surface brightness applies exact solid-angle conversion and cosmological dimming $(1+z)^{-4}$:
      $$\mathrm{SB} = \frac{1}{4\pi (1+z)^4 \cdot 4.254517\times 10^{10}} \int \epsilon\,ds_{\mathrm{cm}} \quad [\mathrm{erg\,s^{-1}\,cm^{-2}\,arcsec^{-2}}]$$
@@ -82,7 +82,7 @@ The PyNeb lab ships one synthetic line file, `toolkits/pyneb/examples/demo-synth
 
 Researchers citing quantitative measurements from HaloSight should note the following physical scope boundaries:
 
-- **Ionization Equilibrium (CIE + PIE Only):** Embedded CLOUDY c17.03 tables assume steady-state collisional and photoionization equilibrium under a spatially uniform FG11 UVB (with `temet` density self-shielding). Non-equilibrium ionization (NEI) in rapid shocks/cooling flows, local ionizing radiation from young star clusters or AGN proximity zones, and cosmic-ray ionization are not modeled.
+- **Ionization Equilibrium (CIE + PIE Only):** Embedded CLOUDY c17.03 / FG11 and CLOUDY c23.01 / FG20 tables assume steady-state collisional and photoionization equilibrium under a spatially uniform FG11 or FG20 UVB (with `temet` density self-shielding). Non-equilibrium ionization (NEI) in rapid shocks/cooling flows, local ionizing radiation from young star clusters or AGN proximity zones, and cosmic-ray ionization are not modeled.
 - **Optically Thin Line Emission:** The 12-line CLOUDY surface brightness engine integrates volume emissivity $\epsilon$ in the optically thin limit. Resonance scattering and radiative transfer effects — particularly for **Ly$\alpha$ 1216 Å** (and to a lesser extent Mg II / C IV in dense disks) — are not modeled; Ly$\alpha$ SB maps represent intrinsic unscattered emission only.
 - **Mock Emission PPV Cubes:** `cgs-core::ppv` spreads each cell's CLOUDY emissivity over velocity with its thermal Doppler profile ($\sigma^2 = k_B T / m$), the relativistic Doppler factor $\gamma (1 + \beta_{\mathrm{LOS}})$ in the halo frame for an observer at $-\hat{l}$ ($\gamma$ from the full speed, so the transverse Doppler shift is kept), and an optional Gaussian instrument LSF; the deposition is the SB map's, so the cube summed over wavelength reproduces it. Same optically thin limit as above (Ly$\alpha$ profiles are intrinsic, not radiatively transferred). Lines tabulated as summed doublets ([O II], Mg II, C IV, O VI, O VIII) are refused because the table has no component ratio. H$\alpha$ and Ly$\alpha$ fine-structure components are not split. No PSF, spaxel resampling, noise or Hubble flow is applied. Air table wavelengths above 2000 Å are converted to vacuum. The relativistic shift sits $\beta^2 c/2$ ($\beta$ the full speed; 1.7 km/s at 1000 km/s) redward of the absorption spectra, whose velocity axis is $v_{\mathrm{LOS}}$ itself. Doppler boosting of the intensity (first order in $\beta$) is not applied, as in the SB maps. The FITS celestial WCS has the sky parity of that observer (East along camera right, so `CDELT1 > 0`), whereas the 2D map FITS export writes `CDELT1 < 0`, so the two are mirror images under a WCS match. When no channel width is given, channels widen from 10 km/s until the window holds 99.9% of the flux.
 - **Emission Table Redshift Baseline:** `cloudy_emissivity_z0.bin` stores emissivities tabulated at $z = 0$ UVB while scaling surface brightness by cosmological $(1+z)^{-4}$; high-redshift ($z > 1$) photoionized emission lines should therefore be interpreted with caution when the UVB intensity differs significantly from $z = 0$.
@@ -101,8 +101,9 @@ and any locally loaded simulation snapshots remain the scientific intellectual
 property of their respective collaborations and authors, including:
 IllustrisTNG (TNG50-1, TNG100-1, TNG300-1) & TNG-Cluster, Illustris-1, FIRE-2,
 SIMBA, EAGLE / Swift-EAGLE, Auriga, CAMELS, AGORA, TIGRESS, STARFORGE / SILCC,
-Enzo / FOGGIE, Athena++, RAMSES, and CLOUDY c17.03 (Ferland et al. 2017; FG11
-UVB; GASS10 / Asplund et al. 2009 solar abundances; Morton 2003 & Verner et al.
+Enzo / FOGGIE, Athena++, RAMSES, CLOUDY c17.03 (Ferland et al. 2017; FG11
+UVB), and CLOUDY c23.01 (Chatzikos et al. 2023; FG20 UVB, Faucher-Giguère 2020;
+GASS10 / Asplund et al. 2009 solar abundances; Morton 2003 & Verner et al.
 1996 atomic data).
 
 Publications using derived visualizations, column densities, equivalent widths,
