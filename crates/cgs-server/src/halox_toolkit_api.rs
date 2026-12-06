@@ -6,15 +6,23 @@
 //!   bias `b(M, z)`, Eisenstein-Hu `P(k)` & `sigma(M, z)`, Diemer-Joyce / Dutton-Maccio `c(M, z)`,
 //!   and analytic forward-mode sensitivities `d(ln dn/dlnM)/d(sigma8, Omega_m)` mirroring JAX autodiff.
 
+use crate::AppState;
 use axum::{
+    extract::{Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     Json,
 };
 use cgs_core::halox_toolkit::{
-    detect_local_halox_bridge, halox_presets, run_halox_toolkit, HaloxToolkitRequest,
+    detect_local_halox_bridge_with_options, halox_presets, run_halox_toolkit, HaloxToolkitRequest,
     HaloxToolkitResult,
 };
+use serde::Deserialize;
+
+#[derive(Debug, Default, Deserialize)]
+pub struct HaloxStatusQuery {
+    pub refresh: Option<String>,
+}
 
 fn merge_json_objects(base: &mut serde_json::Value, overlay: serde_json::Value) {
     match (base, overlay) {
@@ -58,9 +66,28 @@ fn resolve_halox_request(raw: serde_json::Value) -> Result<HaloxToolkitRequest, 
         .map_err(|e| format!("invalid halox request payload: {e}"))
 }
 
-/// `GET /api/toolkits/halox/status`
-pub async fn halox_status_handler() -> Response {
-    let res = tokio::task::spawn_blocking(detect_local_halox_bridge).await;
+/// `GET /api/toolkits/halox/status` (supports `?refresh=1` to bypass the 60s probe cache).
+pub async fn halox_status_handler(
+    State(state): State<AppState>,
+    Query(query): Query<HaloxStatusQuery>,
+) -> Response {
+    let force_refresh = matches!(
+        query.refresh.as_deref().map(str::trim),
+        Some("1" | "true" | "TRUE" | "yes" | "YES")
+    );
+    let managed_py = state
+        .envs
+        .managed_python_for_toolkit("halox")
+        .map(|(_, p)| p.to_string_lossy().into_owned());
+    let isolate_managed = managed_py.is_some();
+    let res = tokio::task::spawn_blocking(move || {
+        detect_local_halox_bridge_with_options(
+            managed_py.as_deref(),
+            isolate_managed,
+            force_refresh,
+        )
+    })
+    .await;
     match res {
         Ok(status) => (StatusCode::OK, Json(status)).into_response(),
         Err(e) => (
@@ -182,12 +209,51 @@ mod tests {
         assert!((po_val["request"]["redshift"].as_f64().unwrap() - 0.5).abs() < 1e-6);
         assert_eq!(po_val["request"]["mdef"], "500c");
 
-        // 2. Invalid out-of-bounds and unsafe preset_id return 400 BAD_REQUEST
+        // 1c. Exercise all remaining presets, models, mass definitions, and include_bao=false
+        for (preset_id, mdef, hmf_model, conc_model, include_bao) in [
+            ("planck18_z0", "200m", "tinker08", "diemer19", true),
+            ("highz_jwst_z6", "200c", "tinker08", "dutton14", false),
+            ("des_y3_low_s8", "vir", "tinker10", "dutton14", true),
+        ] {
+            let p_req = Request::builder()
+                .method("POST")
+                .uri("/api/toolkits/halox/run")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({
+                        "preset_id": preset_id,
+                        "mdef": mdef,
+                        "hmf_model": hmf_model,
+                        "conc_model": conc_model,
+                        "include_bao": include_bao,
+                        "n_mass_bins": 24
+                    })
+                    .to_string(),
+                ))
+                .unwrap();
+            let p_resp = app.clone().oneshot(p_req).await.unwrap();
+            assert_eq!(p_resp.status(), StatusCode::OK, "preset {preset_id} failed");
+            let p_bytes = p_resp.into_body().collect().await.unwrap().to_bytes();
+            let p_val: serde_json::Value = serde_json::from_slice(&p_bytes).unwrap();
+            assert_eq!(p_val["preset_id"], preset_id);
+            assert_eq!(p_val["request"]["mdef"], mdef);
+            assert_eq!(p_val["request"]["hmf_model"], hmf_model);
+            assert_eq!(p_val["request"]["conc_model"], conc_model);
+            assert_eq!(p_val["request"]["include_bao"], include_bao);
+            assert_eq!(p_val["mass_points"].as_array().unwrap().len(), 24);
+        }
+
+        // 2. Invalid out-of-bounds, wrong-type JSON fields, non-object JSON, and unsafe preset_id return 400 BAD_REQUEST
         for invalid_body in [
             serde_json::json!({ "sigma8": 9.9 }),
             serde_json::json!({ "omega_m": 0.04, "omega_b": 0.05 }),
             serde_json::json!({ "preset_id": "bad\"\"\"\nimport os" }),
             serde_json::json!({ "log10_m_min": 14.0, "log10_m_max": 14.1 }),
+            serde_json::json!({ "omega_m": "abc" }),
+            serde_json::json!({ "n_mass_bins": -1 }),
+            serde_json::json!({ "n_mass_bins": 129 }),
+            serde_json::json!([1, 2, 3]),
+            serde_json::json!("not_an_object"),
         ] {
             let bad_req = Request::builder()
                 .method("POST")
@@ -196,25 +262,111 @@ mod tests {
                 .body(Body::from(invalid_body.to_string()))
                 .unwrap();
             let bad_resp = app.clone().oneshot(bad_req).await.unwrap();
-            assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+            assert_eq!(
+                bad_resp.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 for {invalid_body}"
+            );
         }
 
-        // 3. GET /api/toolkits/halox/status returns native + optional bridge status without raw host paths
+        // 3. GET /api/toolkits/halox/status and ?refresh=1 return native + optional bridge status without raw host paths
+        for uri in [
+            "/api/toolkits/halox/status",
+            "/api/toolkits/halox/status?refresh=1",
+        ] {
+            let status_req = Request::builder()
+                .method("GET")
+                .uri(uri)
+                .body(Body::empty())
+                .unwrap();
+            let status_resp = app.clone().oneshot(status_req).await.unwrap();
+            assert_eq!(status_resp.status(), StatusCode::OK);
+            let status_bytes = status_resp.into_body().collect().await.unwrap().to_bytes();
+            let status_val: serde_json::Value = serde_json::from_slice(&status_bytes).unwrap();
+            assert_eq!(status_val["native_available"], true);
+            assert!(status_val.get("python_executable").is_none());
+            assert!(status_val["install_command"]
+                .as_str()
+                .unwrap()
+                .contains("halox"));
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn api_toolkits_halox_status_probes_managed_jax_env_and_refresh() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-halox-managed-env-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let envs_root = tmp.join("envs_root");
+        let env_dir_name = "0123456789abcdef-fedcba9876543210";
+        let venv_bin = envs_root
+            .join("envs")
+            .join("jax")
+            .join(env_dir_name)
+            .join("venv")
+            .join("bin");
+        std::fs::create_dir_all(&venv_bin).unwrap();
+        std::fs::write(
+            envs_root.join("envs").join("jax").join("current"),
+            format!("{env_dir_name}\n"),
+        )
+        .unwrap();
+        let mock_py = venv_bin.join("python");
+        std::fs::write(
+            &mock_py,
+            "#!/bin/sh\necho '{\"py\":\"3.12.9\",\"jax\":\"0.12.1\",\"halox\":\"2.1.1\"}'\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&mock_py).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&mock_py, perms).unwrap();
+
+        let mut state = AppState::new(tmp.clone(), tmp.join("ui"));
+        state.envs = std::sync::Arc::new(crate::envs::EnvsManager::new(
+            Some(envs_root),
+            crate::envs::bundled_groups(),
+        ));
+        let app = build_router(state);
+
         let status_req = Request::builder()
             .method("GET")
-            .uri("/api/toolkits/halox/status")
+            .uri("/api/toolkits/halox/status?refresh=1")
             .body(Body::empty())
             .unwrap();
-        let status_resp = app.oneshot(status_req).await.unwrap();
+        let status_resp = app.clone().oneshot(status_req).await.unwrap();
         assert_eq!(status_resp.status(), StatusCode::OK);
         let status_bytes = status_resp.into_body().collect().await.unwrap().to_bytes();
         let status_val: serde_json::Value = serde_json::from_slice(&status_bytes).unwrap();
-        assert_eq!(status_val["native_available"], true);
+        assert_eq!(status_val["halox_available"], true);
+        assert_eq!(status_val["halox_version"], "2.1.1");
+        assert_eq!(status_val["jax_available"], true);
         assert!(status_val.get("python_executable").is_none());
-        assert!(status_val["install_command"]
-            .as_str()
-            .unwrap()
-            .contains("halox"));
+
+        // Update mock script and verify ?refresh=1 bypasses the 60s cache
+        std::fs::write(
+            &mock_py,
+            "#!/bin/sh\necho '{\"py\":\"3.12.9\",\"jax\":\"0.12.2\",\"halox\":\"2.1.2\"}'\n",
+        )
+        .unwrap();
+        let refresh_req = Request::builder()
+            .method("GET")
+            .uri("/api/toolkits/halox/status?refresh=1")
+            .body(Body::empty())
+            .unwrap();
+        let refresh_resp = app.oneshot(refresh_req).await.unwrap();
+        assert_eq!(refresh_resp.status(), StatusCode::OK);
+        let refresh_bytes = refresh_resp.into_body().collect().await.unwrap().to_bytes();
+        let refresh_val: serde_json::Value = serde_json::from_slice(&refresh_bytes).unwrap();
+        assert_eq!(refresh_val["halox_version"], "2.1.2");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -8,7 +8,9 @@
 use std::collections::BTreeMap;
 
 use cgs_core::colossus_toolkit::{
-    c200c_dutton14, f_sigma_tinker08, planck18_sigma8_and_growth, splashback_ratio_r_sp_over_r200m,
+    c200c_diemer19, c200c_dutton14, c200c_ishiyama21, f_sigma_despali16, f_sigma_tinker08,
+    planck18_sigma8_and_growth, run_colossus_toolkit, splashback_ratio_r_sp_over_r200m,
+    ColossusToolkitRequest,
 };
 use cgs_core::cos_lsf::CosLsf;
 use cgs_core::cosmology::{FlatLcdmCosmology, C_KMS};
@@ -776,6 +778,57 @@ fn golden_22_colossus_more15_splashback_ratio() {
         splashback_ratio_r_sp_over_r200m(4.0, 0.3153),
         0.86017,
         5.0e-3,
+    );
+}
+
+#[test]
+fn golden_22b_colossus_despali16_dj19_ishiyama21_and_hmf_pk_parity() {
+    // Despali et al. (2016) Table 2 exact formula at Delta_m = Delta_vir (x = 0 => A=0.3292, a=0.7665, p=0.2488)
+    let f_vir = f_sigma_despali16(1.0, 1.686, 330.0, 330.0);
+    assert_rel_close("Despali16 f(sigma=1.0, vir)", f_vir, 0.237875, 1.0e-4);
+
+    // At 200m with Planck18 Om0=0.3153 (Delta_vir_m ~ 327.0 => x = log10(200/327) = -0.2135)
+    let f_200m = f_sigma_despali16(1.0, 1.686, 200.0, 327.0);
+    assert!(f_200m > 0.20 && f_200m < 0.32, "Despali16 200m f(1.0) out of range: {f_200m}");
+
+    // Diemer & Joyce (2019) and Ishiyama et al. (2021) concentration-mass benchmarks
+    // At nu=1.0, n_eff=-2.2, alpha_eff=0.529 (Planck18 z=0): c200c should lie in physical ~[5.5, 9.0]
+    let c_dj19_mw = c200c_diemer19(0.75, -2.35, 0.5293);
+    let c_dj19_cl = c200c_diemer19(1.80, -1.85, 0.5293);
+    let c_dj19_up = c200c_diemer19(5.00, -1.40, 0.90);
+    assert!(c_dj19_mw > c_dj19_cl && c_dj19_mw > 7.0 && c_dj19_mw < 12.0, "DJ19 MW c={c_dj19_mw}");
+    assert!(c_dj19_cl > 3.5 && c_dj19_cl < 6.5, "DJ19 cluster c={c_dj19_cl}");
+    assert!(c_dj19_up > c_dj19_cl * 0.7, "DJ19 high-nu upturn c={c_dj19_up}");
+
+    let c_ish_mw = c200c_ishiyama21(0.75, -2.35, 0.5293);
+    let c_ish_cl = c200c_ishiyama21(1.80, -1.85, 0.5293);
+    assert!(c_ish_mw > c_ish_cl && c_ish_mw > 6.5 && c_ish_mw < 11.5, "Ishiyama21 MW c={c_ish_mw}");
+    assert!(c_ish_cl > 3.2 && c_ish_cl < 6.2, "Ishiyama21 cluster c={c_ish_cl}");
+
+    // Full Planck18 run: check P(k) peak & turnover, HMF dn/dlnM decline, and smooth n(>M) tail
+    let res = run_colossus_toolkit(&ColossusToolkitRequest {
+        grid_points: 64,
+        ..ColossusToolkitRequest::default()
+    })
+    .expect("Planck18 colossus run");
+    let pk_peak = res
+        .power_spectrum
+        .iter()
+        .max_by(|a, b| a.pk_z.total_cmp(&b.pk_z))
+        .expect("non-empty P(k)");
+    assert!(
+        pk_peak.k_h_mpc > 0.01 && pk_peak.k_h_mpc < 0.04 && pk_peak.pk_z > 1.5e4 && pk_peak.pk_z < 5.0e4,
+        "Planck18 P(k) peak k={}, Pk={}",
+        pk_peak.k_h_mpc,
+        pk_peak.pk_z
+    );
+    let hmf_10 = res.hmf_curve.first().unwrap().dn_dlnm_tinker08;
+    let hmf_155 = res.hmf_curve.last().unwrap().dn_dlnm_tinker08;
+    assert!(hmf_10 > 0.1 && hmf_10 < 10.0, "dn/dlnM(10^10)={hmf_10}");
+    assert!(hmf_155 > 1e-12 && hmf_155 < 1e-6, "dn/dlnM(10^15.5)={hmf_155}");
+    assert!(
+        res.hmf_curve.last().unwrap().n_gt_m_primary > 1e-12,
+        "n(>10^15.5) must reflect integrated high-mass tail"
     );
 }
 

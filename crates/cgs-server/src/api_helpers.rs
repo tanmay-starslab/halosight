@@ -489,13 +489,11 @@ print(json.dumps({{"python_version": ver, "packages": out}}))"#
         }
 
         let stderr_tail = String::from_utf8_lossy(&output.stderr);
-        let err_msg = if stderr_tail.trim().is_empty() {
+        let sanitized_stderr = sanitize_worker_stderr(&stderr_tail);
+        let err_msg = if sanitized_stderr.is_empty() {
             format!("Upstream {toolkit_id} package is not installed in the managed environment")
         } else {
-            format!(
-                "Upstream {toolkit_id} worker failed: {}",
-                stderr_tail.trim().chars().take(400).collect::<String>()
-            )
+            format!("Upstream {toolkit_id} worker failed: {sanitized_stderr}")
         };
         (
             StatusCode::BAD_REQUEST,
@@ -506,6 +504,67 @@ print(json.dumps({{"python_version": ver, "packages": out}}))"#
                 "error": err_msg
             }),
         )
+    }
+
+    /// Sanitize Python worker stderr so raw host filesystem paths from tracebacks
+    /// are never returned in HTTP error payloads.
+    pub(crate) fn sanitize_worker_stderr(raw: &str) -> String {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        // If stderr is a Python traceback, keep only the final exception line (skipping File "..." frames).
+        let candidate = if trimmed.contains("Traceback (most recent call last):") {
+            trimmed
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty() && !l.trim_start().starts_with("File "))
+                .unwrap_or(trimmed)
+                .trim()
+        } else {
+            trimmed
+        };
+        let mut out = String::with_capacity(candidate.len().min(400));
+        let mut i = 0;
+        let bytes = candidate.as_bytes();
+        while i < bytes.len() && out.chars().count() < 400 {
+            let ch = candidate[i..].chars().next().unwrap();
+            let prev_is_delim = i == 0
+                || matches!(
+                    bytes[i - 1],
+                    b' ' | b'\t' | b'\n' | b'"' | b'\'' | b'(' | b'=' | b':'
+                );
+            if prev_is_delim && ch == '/' {
+                let end = candidate[i..]
+                    .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ',' | ';'))
+                    .map(|off| i + off)
+                    .unwrap_or(candidate.len());
+                let token = &candidate[i..end];
+                if token.matches('/').count() >= 2 {
+                    let base = token.rsplit('/').find(|s| !s.is_empty()).unwrap_or("file");
+                    out.push_str(base);
+                    i = end;
+                    continue;
+                }
+            }
+            if prev_is_delim
+                && ch.is_ascii_alphabetic()
+                && candidate[i..].get(1..3) == Some(":\\")
+            {
+                let end = candidate[i..]
+                    .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ',' | ';'))
+                    .map(|off| i + off)
+                    .unwrap_or(candidate.len());
+                let token = &candidate[i..end];
+                let base = token.rsplit('\\').find(|s| !s.is_empty()).unwrap_or("file");
+                out.push_str(base);
+                i = end;
+                continue;
+            }
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        out.chars().take(400).collect()
     }
 
     /// Execute the real upstream Python worker for one of the Wave 3a toolkits.
@@ -651,6 +710,21 @@ print(json.dumps({{"python_version": ver, "packages": out}}))"#
                 "nonexistent package must probe as None"
             );
             let _ = std::fs::remove_dir_all(&tmp);
+        }
+
+        #[test]
+        fn sanitize_worker_stderr_strips_traceback_and_host_paths() {
+            let tb = concat!(
+                "Traceback (most recent call last):\n",
+                "  File \"/home/alice/repos/halosight/scripts/upstream_cosmo_igm_worker.py\", line 103, in run_colossus\n",
+                "    r_sp = splashback.splashbackRadius(z)\n",
+                "ValueError: Either R or M must be passed in /var/tmp/cgs/run/cache.hdf5\n",
+            );
+            let cleaned = super::sanitize_worker_stderr(tb);
+            assert!(!cleaned.contains("/home/alice"));
+            assert!(!cleaned.contains("/var/tmp/cgs"));
+            assert!(cleaned.contains("ValueError: Either R or M must be passed"));
+            assert!(cleaned.contains("cache.hdf5"));
         }
     }
 }

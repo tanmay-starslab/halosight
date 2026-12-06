@@ -64,29 +64,97 @@ def fail(toolkit: str, error: str, code: int = 2) -> None:
     sys.exit(code)
 
 
+def _parse_bounded_float(
+    toolkit: str,
+    req: dict[str, Any],
+    key: str,
+    default: float,
+    lo: float,
+    hi: float,
+) -> float:
+    raw = req.get(key, default)
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        fail(toolkit, f"Parameter '{key}' must be a finite number")
+    try:
+        val = float(raw)
+    except (TypeError, ValueError):
+        fail(toolkit, f"Parameter '{key}' must be a finite number")
+    if not math.isfinite(val):
+        fail(toolkit, f"Parameter '{key}' must be a finite number")
+    if val < lo or val > hi:
+        fail(toolkit, f"Parameter '{key}'={val} is out of valid range [{lo}, {hi}]")
+    return val
+
+
+def _parse_bounded_int(
+    toolkit: str,
+    req: dict[str, Any],
+    key: str,
+    default: int,
+    lo: int,
+    hi: int,
+) -> int:
+    raw = req.get(key, default)
+    if raw is None:
+        return default
+    if isinstance(raw, bool):
+        fail(toolkit, f"Parameter '{key}' must be an integer")
+    try:
+        fval = float(raw)
+    except (TypeError, ValueError):
+        fail(toolkit, f"Parameter '{key}' must be an integer")
+    if not math.isfinite(fval):
+        fail(toolkit, f"Parameter '{key}' must be an integer")
+    ival = int(round(fval))
+    if ival < lo or ival > hi:
+        fail(toolkit, f"Parameter '{key}'={ival} is out of valid range [{lo}, {hi}]")
+    return ival
+
+
 def run_colossus(req: dict[str, Any]) -> dict[str, Any]:
     try:
+        import numpy as np
         import colossus
         from colossus.cosmology import cosmology
-        from colossus.lss import mass_function
-        from colossus.halo import concentration, splashback
+        from colossus.lss import mass_function, peaks
+        from colossus.halo import (
+            concentration,
+            mass_adv,
+            mass_defs,
+            profile_dk14,
+            profile_einasto,
+            profile_nfw,
+            splashback,
+        )
     except Exception as exc:
         fail(
             "colossus",
             f"Upstream colossus is not available in this environment: {exc}",
         )
 
-    om0 = float(req.get("omega_m", 0.3111))
-    ob0 = float(req.get("omega_b", 0.04897))
-    h = float(req.get("h", 0.6766))
-    sigma8 = float(req.get("sigma8", 0.8102))
-    ns = float(req.get("n_s", 0.9665))
-    z = float(req.get("redshift", 0.0))
-    log_m = float(req.get("log10_halo_mass", 14.0))
-    gamma = float(req.get("gamma_accretion", 2.0))
-    mdef = str(req.get("mdef", "200m"))
-    hmf_model = str(req.get("hmf_model", "tinker08"))
-    conc_model = str(req.get("conc_model", "diemer19"))
+    om0 = _parse_bounded_float("colossus", req, "omega_m", 0.3153, 0.08, 0.95)
+    max_ob = max(0.01, om0 * 0.45)
+    ob0 = _parse_bounded_float("colossus", req, "omega_b", min(0.0493, max_ob), 0.005, max_ob)
+    h = _parse_bounded_float("colossus", req, "h", 0.6736, 0.45, 0.95)
+    sigma8 = _parse_bounded_float("colossus", req, "sigma8", 0.8111, 0.40, 1.30)
+    ns = _parse_bounded_float("colossus", req, "n_s", 0.9649, 0.80, 1.15)
+    z = _parse_bounded_float("colossus", req, "redshift", 0.0, 0.0, 10.0)
+    log_m = _parse_bounded_float("colossus", req, "log10_halo_mass", 14.0, 9.0, 15.8)
+    gamma = _parse_bounded_float("colossus", req, "gamma_accretion", 2.0, 0.1, 6.0)
+    n_pts = _parse_bounded_int("colossus", req, "grid_points", 72, 24, 160)
+
+    mdef = str(req.get("mdef", "200m")).strip()
+    if mdef not in ("200m", "200c", "vir"):
+        fail("colossus", f"Unsupported mass definition '{mdef}'; expected one of 200m, 200c, vir")
+    hmf_model = str(req.get("hmf_model", "tinker08")).strip()
+    if hmf_model not in ("tinker08", "despali16"):
+        fail("colossus", f"Unsupported HMF model '{hmf_model}'; expected one of tinker08, despali16")
+    conc_model = str(req.get("conc_model", "diemer19")).strip()
+    if conc_model not in ("diemer19", "dutton14", "ishiyama21"):
+        fail("colossus", f"Unsupported concentration model '{conc_model}'; expected one of diemer19, dutton14, ishiyama21")
+    include_bao = bool(req.get("include_bao", True))
 
     cosmo_params = {
         "flat": True,
@@ -99,15 +167,202 @@ def run_colossus(req: dict[str, Any]) -> dict[str, Any]:
     cosmo = cosmology.setCosmology("halosight_custom", cosmo_params)
     m_target = 10.0**log_m
     d_z = float(cosmo.growthFactor(z))
+    try:
+        d_dz = float(cosmo.growthFactor(z, derivative=1))
+        f_z = -(1.0 + z) * d_dz / max(d_z, 1e-12)
+    except TypeError:
+        dz = 1e-4
+        z_hi = z + dz
+        z_lo = max(0.0, z - dz)
+        d_hi = float(cosmo.growthFactor(z_hi))
+        d_lo = float(cosmo.growthFactor(z_lo))
+        f_z = -(1.0 + z) * ((d_hi - d_lo) / max(z_hi - z_lo, 1e-12)) / max(d_z, 1e-12)
+
     c_val = float(concentration.concentration(m_target, mdef, z, model=conc_model))
-    r_sp_over_r200m, _ = splashback.splashbackRadius(
-        z, mdef="200m", Gamma=gamma, model="diemer20"
+    rsp_res = splashback.splashbackModel(
+        "RspR200m", Gamma=gamma, z=z, model="diemer20", statistic="median"
+    )
+    r_sp_over_r200m = float(
+        np.asarray(rsp_res[0] if isinstance(rsp_res, (tuple, list)) else rsp_res).item()
     )
     dn_dlnm = float(
         mass_function.massFunction(
             m_target, z, mdef=mdef, model=hmf_model, q_out="dndlnM"
         )
     )
+
+    # 1. Power spectrum P(k, z)
+    k_grid = np.logspace(-3.0, 1.5, n_pts)
+    ps_model = "eisenstein98" if include_bao else "eisenstein98_zb"
+    pk_z = np.maximum(
+        np.asarray(cosmo.matterPowerSpectrum(k_grid, model=ps_model), dtype=float) * (d_z**2),
+        1e-30,
+    )
+    pk_nw_z = np.maximum(
+        np.asarray(cosmo.matterPowerSpectrum(k_grid, model="eisenstein98_zb"), dtype=float) * (d_z**2),
+        1e-30,
+    )
+    inv_2pi2 = 1.0 / (2.0 * math.pi * math.pi)
+    power_spectrum = [
+        {
+            "k_h_mpc": float(k_val),
+            "log10_k": float(math.log10(k_val)),
+            "pk_z": float(pk_val),
+            "log10_pk_z": float(math.log10(pk_val)),
+            "pk_no_wiggle_z": float(pk_nw_val),
+            "delta2_k": float((k_val**3) * pk_val * inv_2pi2),
+        }
+        for k_val, pk_val, pk_nw_val in zip(k_grid, pk_z, pk_nw_z)
+    ]
+
+    # 2. Halo Mass Function & Concentration-Mass curves
+    m_grid = np.logspace(10.0, 15.5, n_pts)
+    logm_grid = np.linspace(10.0, 15.5, n_pts)
+    r_l_grid = np.asarray(peaks.lagrangianR(m_grid), dtype=float)
+    sigma_grid = np.maximum(np.asarray(cosmo.sigma(r_l_grid, z=z), dtype=float), 1e-6)
+    nu_grid = np.clip(np.asarray(peaks.peakHeight(m_grid, z), dtype=float), 0.1, 20.0)
+    dn_t08 = np.maximum(
+        np.asarray(
+            mass_function.massFunction(m_grid, z, mdef=mdef, model="tinker08", q_out="dndlnM"),
+            dtype=float,
+        ),
+        1e-30,
+    )
+    dn_d16 = np.maximum(
+        np.asarray(
+            mass_function.massFunction(m_grid, z, mdef=mdef, model="despali16", q_out="dndlnM"),
+            dtype=float,
+        ),
+        1e-30,
+    )
+    dn_primary = dn_t08 if hmf_model == "tinker08" else dn_d16
+
+    # Integrate high-mass tail [15.5, 17.0] so n(>M) does not plunge artificially at 10^15.5
+    tail_m = np.logspace(15.5, 17.0, 25)
+    tail_dn = np.maximum(
+        np.asarray(
+            mass_function.massFunction(tail_m, z, mdef=mdef, model=hmf_model, q_out="dndlnM"),
+            dtype=float,
+        ),
+        1e-30,
+    )
+    trapz = getattr(np, "trapezoid", None) or getattr(np, "trapz")
+    cum = float(trapz(tail_dn, np.log(tail_m)))
+    dlnm = ((15.5 - 10.0) / max(n_pts - 1, 1)) * math.log(10.0)
+    n_gt_m = np.zeros(n_pts, dtype=float)
+    for idx in range(n_pts - 1, -1, -1):
+        if idx + 1 < n_pts:
+            cum += 0.5 * float(dn_primary[idx] + dn_primary[idx + 1]) * dlnm
+        n_gt_m[idx] = max(cum, 1e-30)
+
+    hmf_curve = [
+        {
+            "log10_mass": float(lm),
+            "r_lagrangian_mpc_h": float(rl),
+            "sigma_m": float(sig),
+            "nu": float(nu),
+            "dn_dlnm_tinker08": float(dt),
+            "dn_dlnm_despali16": float(dd),
+            "log10_dn_dlnm_primary": float(math.log10(dp)),
+            "n_gt_m_primary": float(ngt),
+        }
+        for lm, rl, sig, nu, dt, dd, dp, ngt in zip(
+            logm_grid, r_l_grid, sigma_grid, nu_grid, dn_t08, dn_d16, dn_primary, n_gt_m
+        )
+    ]
+
+    r_kappa = 0.41 * r_l_grid
+    sig_hi = np.maximum(np.asarray(cosmo.sigma(r_kappa * 1.02, z=0.0), dtype=float), 1e-12)
+    sig_lo = np.maximum(np.asarray(cosmo.sigma(r_kappa * 0.98, z=0.0), dtype=float), 1e-12)
+    n_eff_grid = np.clip(-2.0 * (np.log(sig_hi / sig_lo) / math.log(1.02 / 0.98)) - 3.0, -2.95, 0.5)
+    c_dj19 = np.asarray(concentration.concentration(m_grid, "200c", z, model="diemer19"), dtype=float)
+    c_dut14 = np.asarray(concentration.concentration(m_grid, "200c", z, model="dutton14"), dtype=float)
+    c_ish21 = np.asarray(concentration.concentration(m_grid, "200c", z, model="ishiyama21"), dtype=float)
+    concentration_curve = [
+        {
+            "log10_mass": float(lm),
+            "nu": float(nu),
+            "n_eff": float(neff),
+            "c_diemer19": float(cdj),
+            "c_dutton14": float(cdut),
+            "c_ishiyama21": float(cish),
+        }
+        for lm, nu, neff, cdj, cdut, cish in zip(
+            logm_grid, nu_grid, n_eff_grid, c_dj19, c_dut14, c_ish21
+        )
+    ]
+
+    # 3. Target halo mass conversion and NFW / Einasto / DK14 radial profiles
+    target_nu = float(np.clip(np.asarray(peaks.peakHeight(m_target, z), dtype=float).item(), 0.1, 20.0))
+    if mdef == "200c":
+        m200c = m_target
+        c200c = float(concentration.concentration(m200c, "200c", z, model=conc_model))
+    else:
+        m200c_raw, _, c200c_raw = mass_adv.changeMassDefinitionCModel(
+            m_target, z, mdef, "200c", c_model=conc_model
+        )
+        m200c = float(m200c_raw)
+        c200c = float(c200c_raw)
+    _, r200c_kpc, _ = mass_defs.changeMassDefinition(m200c, c200c, z, "200c", "200c")
+    _, r200m_kpc, c200m = mass_defs.changeMassDefinition(m200c, c200c, z, "200c", "200m")
+    r200c_kpc_f = float(r200c_kpc)
+    r200m_kpc_f = float(r200m_kpc)
+    c200m_f = float(c200m)
+    rs_kpc_f = r200c_kpc_f / max(c200c, 0.5)
+    r_sp_kpc_f = r_sp_over_r200m * r200m_kpc_f
+
+    p_nfw = profile_nfw.NFWProfile(M=m200c, c=c200c, z=z, mdef="200c")
+    p_ein = profile_einasto.EinastoProfile(M=m200c, c=c200c, z=z, mdef="200c")
+    p_dk14 = profile_dk14.getDK14ProfileWithOuterTerms(
+        M=m200c, c=c200c, z=z, mdef="200c", outer_terms=["pl"]
+    )
+    r_ratios = np.geomspace(0.02, 4.0, n_pts)
+    r_kpc = r_ratios * r200m_kpc_f
+    eps = 0.015
+    inv_dl = 1.0 / math.log((1.0 + eps) / (1.0 - eps))
+
+    rho_nfw = np.maximum(np.asarray(p_nfw.density(r_kpc), dtype=float), 1e-30)
+    rho_ein = np.maximum(np.asarray(p_ein.density(r_kpc), dtype=float), 1e-30)
+    rho_dk14 = np.maximum(np.asarray(p_dk14.density(r_kpc), dtype=float), 1e-30)
+
+    rho_nfw_hi = np.maximum(np.asarray(p_nfw.density(r_kpc * (1.0 + eps)), dtype=float), 1e-30)
+    rho_nfw_lo = np.maximum(np.asarray(p_nfw.density(r_kpc * (1.0 - eps)), dtype=float), 1e-30)
+    slope_nfw = np.log(rho_nfw_hi / rho_nfw_lo) * inv_dl
+
+    rho_ein_hi = np.maximum(np.asarray(p_ein.density(r_kpc * (1.0 + eps)), dtype=float), 1e-30)
+    rho_ein_lo = np.maximum(np.asarray(p_ein.density(r_kpc * (1.0 - eps)), dtype=float), 1e-30)
+    slope_ein = np.log(rho_ein_hi / rho_ein_lo) * inv_dl
+
+    rho_dk14_hi = np.maximum(np.asarray(p_dk14.density(r_kpc * (1.0 + eps)), dtype=float), 1e-30)
+    rho_dk14_lo = np.maximum(np.asarray(p_dk14.density(r_kpc * (1.0 - eps)), dtype=float), 1e-30)
+    slope_dk14 = np.log(rho_dk14_hi / rho_dk14_lo) * inv_dl
+
+    min_dk14_slope = 0.0
+    r_steep_over_r200m = r_sp_over_r200m
+    profile_curve = []
+    for rr, rk, rn, re, rd, sn, se, sd in zip(
+        r_ratios, r_kpc, rho_nfw, rho_ein, rho_dk14, slope_nfw, slope_ein, slope_dk14
+    ):
+        rr_f = float(rr)
+        sd_f = float(sd)
+        if 0.35 <= rr_f <= 2.8 and sd_f < min_dk14_slope:
+            min_dk14_slope = sd_f
+            r_steep_over_r200m = rr_f
+        profile_curve.append(
+            {
+                "r_over_r200m": rr_f,
+                "r_kpc_h": float(rk),
+                "rho_nfw": float(rn),
+                "rho_einasto": float(re),
+                "rho_dk14": float(rd),
+                "log10_rho_nfw": float(math.log10(rn)),
+                "log10_rho_einasto": float(math.log10(re)),
+                "log10_rho_dk14": float(math.log10(rd)),
+                "slope_nfw": float(sn),
+                "slope_einasto": float(se),
+                "slope_dk14": sd_f,
+            }
+        )
 
     uploaded_rows = req.get("uploaded_rows") or []
     uploaded_results: list[dict[str, Any]] = []
@@ -118,13 +373,18 @@ def run_colossus(req: dict[str, Any]) -> dict[str, Any]:
             raw_m = None
             for key in ("log10_mass", "log_m", "logM", "log10_m200m", "log10_m200c", "M_halo", "mass"):
                 if key in row and isinstance(row[key], (int, float)) and math.isfinite(row[key]):
-                    raw_m = float(row[key])
-                    if raw_m > 30.0:
-                        raw_m = math.log10(raw_m)
+                    cand = float(row[key])
+                    if cand > 30.0:
+                        cand = math.log10(cand)
+                    elif cand <= 0.0:
+                        continue
+                    if 6.0 <= cand <= 18.0:
+                        raw_m = cand
                     break
             if raw_m is None:
                 continue
-            row_z = float(row.get("z", row.get("redshift", z))) if isinstance(row.get("z", row.get("redshift", z)), (int, float)) else z
+            raw_z = row.get("z", row.get("redshift", z))
+            row_z = float(raw_z) if isinstance(raw_z, (int, float)) and math.isfinite(raw_z) and 0.0 <= float(raw_z) <= 15.0 else z
             m_val = 10.0**raw_m
             c_row = float(concentration.concentration(m_val, mdef, row_z, model=conc_model))
             hmf_row = float(
@@ -138,7 +398,7 @@ def run_colossus(req: dict[str, Any]) -> dict[str, Any]:
                     "z": row_z,
                     "concentration": c_row,
                     "dn_dlnm": hmf_row,
-                    "r_sp_over_r200m": float(r_sp_over_r200m),
+                    "r_sp_over_r200m": r_sp_over_r200m,
                 }
             )
 
@@ -150,11 +410,25 @@ def run_colossus(req: dict[str, Any]) -> dict[str, Any]:
         "version": pkg_version("colossus", colossus),
         "summary": {
             "growth_factor_d": d_z,
+            "growth_rate_f": f_z,
+            "target_nu": target_nu,
+            "target_c200c": c200c,
+            "target_c200m": c200m_f,
+            "target_r200c_kpc_h": r200c_kpc_f,
+            "target_r200m_kpc_h": r200m_kpc_f,
+            "target_rs_kpc_h": rs_kpc_f,
+            "target_r_sp_kpc_h": r_sp_kpc_f,
             "concentration": c_val,
-            "r_sp_over_r200m": float(r_sp_over_r200m),
+            "r_sp_over_r200m": r_sp_over_r200m,
+            "r_steep_over_r200m": r_steep_over_r200m,
+            "min_dk14_slope": min_dk14_slope,
             "dn_dlnm": dn_dlnm,
             "uploaded_evaluated": len(uploaded_results),
         },
+        "power_spectrum": power_spectrum,
+        "hmf_curve": hmf_curve,
+        "concentration_curve": concentration_curve,
+        "profile_curve": profile_curve,
         "uploaded_results": uploaded_results,
     }
 

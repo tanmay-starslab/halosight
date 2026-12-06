@@ -788,5 +788,40 @@ async fn toolkits_auth_middleware_enforces_bearer_token_when_configured() {
         );
     }
 
+    // Also verify /api/toolkits/colossus/upstream auth + structured provenance + no host path leak
+    let (status_unauth, _) = send_raw_request(
+        &app,
+        Method::POST,
+        "/api/toolkits/colossus/upstream",
+        Some("application/json"),
+        None,
+        Body::from("{}"),
+    )
+    .await;
+    assert_eq!(status_unauth, StatusCode::UNAUTHORIZED);
+
+    let (status_up, raw_up) = send_raw_request(
+        &app,
+        Method::POST,
+        "/api/toolkits/colossus/upstream",
+        Some("application/json"),
+        Some(&valid_bearer),
+        Body::from(r#"{"omega_m":0.3153,"redshift":0.2}"#),
+    )
+    .await;
+    assert!(
+        status_up == StatusCode::OK || status_up == StatusCode::BAD_REQUEST,
+        "unexpected status from /api/toolkits/colossus/upstream: {status_up} {raw_up}"
+    );
+    let parsed_up: Value = serde_json::from_str(&raw_up).expect("upstream JSON response");
+    assert_eq!(parsed_up["toolkit"], "colossus");
+    assert!(
+        parsed_up["engine_mode"] == "upstream" || parsed_up["engine_mode"] == "analytical_preview"
+    );
+    assert!(
+        !raw_up.contains(&cache_dir.to_string_lossy().to_string()),
+        "upstream response must never leak cache_dir host paths"
+    );
+
     let _ = std::fs::remove_dir_all(&cache_dir);
 }
