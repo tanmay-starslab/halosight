@@ -1680,13 +1680,19 @@ pub fn generate_galax_python_script(req: &GalaxToolkitRequest) -> String {
     )
     ts_stream = u.Quantity(jnp.linspace(0.0, {t_tot:?}, {n_release}), "Gyr")
     gen = gd.MockStreamGenerator(gd.{spray_class}(), pot)
-    stream, prog = gen.run(
-        jax.random.key({seed}),
-        ts_stream,
-        w0,
-        u.Quantity({m_prog:?}, "Msun"),
-    )
-    print("Mock stream particles generated:", int(stream.q.x.shape[0]))"#,
+    try:
+        stream, prog = gen.run(
+            jax.random.key({seed}),
+            ts_stream,
+            w0,
+            u.Quantity({m_prog:?}, "Msun"),
+        )
+        print("Mock stream particles generated:", int(stream.q.x.shape[0]))
+    except TypeError as exc:
+        print(
+            "Note: galax.dynamics.MockStreamGenerator requires xmmutablemap<0.3 or galax>=0.2 "
+            f"(upstream CompositePhaseSpaceCoordinate incompatibility: {{exc}})"
+        )"#,
             spray_class = spray_class,
             x = ic.x_kpc,
             y = ic.y_kpc,
