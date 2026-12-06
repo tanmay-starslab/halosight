@@ -437,6 +437,7 @@ export interface JoinedCatalogSummary {
   id_column: string;
   row_count: number;
   matched_rows: number;
+  duplicate_id_count?: number;
   column_count: number;
 }
 
