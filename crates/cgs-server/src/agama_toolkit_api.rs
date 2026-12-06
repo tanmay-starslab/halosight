@@ -8,17 +8,31 @@
 //!   seeded mock phase-space samples, and canonical `run_agama.py` + BibTeX.
 
 use axum::{
+    extract::Query,
     http::StatusCode,
     response::{IntoResponse, Response},
     Json,
 };
 use cgs_core::agama_toolkit::{
-    detect_local_agama_bridge, run_agama_toolkit, AgamaToolkitRequest, AgamaToolkitResult,
+    detect_local_agama_bridge_with_refresh, run_agama_toolkit, AgamaToolkitRequest,
+    AgamaToolkitResult,
 };
 
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct AgamaStatusQuery {
+    pub refresh: Option<String>,
+}
+
 /// `GET /api/toolkits/agama/status`
-pub async fn agama_status_handler() -> Response {
-    let res = tokio::task::spawn_blocking(detect_local_agama_bridge).await;
+pub async fn agama_status_handler(Query(query): Query<AgamaStatusQuery>) -> Response {
+    let force_refresh = matches!(
+        query.refresh.as_deref().map(str::trim),
+        Some("1" | "true" | "TRUE" | "yes" | "YES")
+    );
+    let res = tokio::task::spawn_blocking(move || {
+        detect_local_agama_bridge_with_refresh(force_refresh)
+    })
+    .await;
     match res {
         Ok(status) => (StatusCode::OK, Json(status)).into_response(),
         Err(e) => (
@@ -147,6 +161,74 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("agama"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn api_toolkits_agama_quasi_isothermal_run_and_status_refresh_succeed() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-agama-api-qiso-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let state = AppState::new(tmp.clone(), tmp.join("ui"));
+        let app = build_router(state);
+
+        // 1. POST /api/toolkits/agama/run with QuasiIsothermal model
+        let body_json = serde_json::json!({
+            "preset_id": "mw_mcmillan_qiso",
+            "df_kind": "quasi_isothermal",
+            "bulge_mass_msun": 9.0e9,
+            "bulge_scale_kpc": 0.7,
+            "disk_mass_msun": 5.5e10,
+            "disk_scale_r_kpc": 3.0,
+            "disk_scale_z_kpc": 0.35,
+            "halo_mass_msun": 1.1e12,
+            "halo_scale_kpc": 18.0,
+            "sigma_r0_kms": 95.0,
+            "sigma_z0_kms": 55.0,
+            "r_sigma_kpc": 7.5,
+            "r_min_kpc": 0.5,
+            "r_max_kpc": 30.0,
+            "n_iterations": 4,
+            "n_radial": 32,
+            "n_particles": 128,
+            "seed": 42
+        });
+
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/toolkits/agama/run")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body_json.to_string()))
+            .unwrap();
+
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let val: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(val["df_kind"], "quasi_isothermal");
+        assert_eq!(val["radial_profile"].as_array().unwrap().len(), 32);
+        assert_eq!(val["iterations"].as_array().unwrap().len(), 4);
+        assert_eq!(val["particles"].as_array().unwrap().len(), 128);
+        assert!(val["summary"]["v_circ_solar_kms"].as_f64().unwrap() > 150.0);
+
+        // 2. GET /api/toolkits/agama/status?refresh=1 bypasses cache and succeeds
+        let refresh_req = Request::builder()
+            .method("GET")
+            .uri("/api/toolkits/agama/status?refresh=1")
+            .body(Body::empty())
+            .unwrap();
+        let refresh_resp = app.oneshot(refresh_req).await.unwrap();
+        assert_eq!(refresh_resp.status(), StatusCode::OK);
+        let refresh_bytes = refresh_resp.into_body().collect().await.unwrap().to_bytes();
+        let refresh_val: serde_json::Value = serde_json::from_slice(&refresh_bytes).unwrap();
+        assert_eq!(refresh_val["native_available"], true);
+        assert!(refresh_val.get("python_executable").is_none());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

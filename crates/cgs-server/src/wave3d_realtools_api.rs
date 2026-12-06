@@ -711,13 +711,51 @@ mod tests {
                 .to_string(),
             ))
             .unwrap();
-        let run_resp = app.oneshot(run_req).await.unwrap();
+        let run_resp = app.clone().oneshot(run_req).await.unwrap();
         assert_eq!(run_resp.status(), StatusCode::OK);
         let run_body = run_resp.into_body().collect().await.unwrap().to_bytes();
         let run_val: Value = serde_json::from_slice(&run_body).unwrap();
         let mode = run_val["engine_mode"].as_str().unwrap();
         assert!(mode == "upstream" || mode == "analytical_preview");
         assert_eq!(run_val["env_group"], "cgm");
+
+        // 5. Upstream run on galpy with Cartesian ICs and include_bar returns honest dyn provenance
+        let galpy_req = Request::builder()
+            .method("POST")
+            .uri("/api/wave3d/upstream-run")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "toolkit": "galpy",
+                    "params": {
+                        "preset_id": "pal5_bar",
+                        "t_max_gyr": 1.0,
+                        "n_steps": 128,
+                        "include_bar": true,
+                        "bar_omega_kms_kpc": 40.0,
+                        "ic": {
+                            "x_kpc": 8.1,
+                            "y_kpc": 0.2,
+                            "z_kpc": 16.5,
+                            "vx_kms": -48.0,
+                            "vy_kms": -115.0,
+                            "vz_kms": -12.0
+                        }
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let galpy_resp = app.oneshot(galpy_req).await.unwrap();
+        assert_eq!(galpy_resp.status(), StatusCode::OK);
+        let galpy_body = galpy_resp.into_body().collect().await.unwrap().to_bytes();
+        let galpy_val: Value = serde_json::from_slice(&galpy_body).unwrap();
+        let galpy_mode = galpy_val["engine_mode"].as_str().unwrap();
+        assert!(galpy_mode == "upstream" || galpy_mode == "analytical_preview");
+        assert_eq!(galpy_val["env_group"], "dyn");
+        if galpy_mode == "upstream" {
+            assert_eq!(galpy_val["result"]["engine"], "galpy");
+        }
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

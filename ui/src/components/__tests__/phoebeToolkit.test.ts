@@ -5,8 +5,12 @@ import { describe, it } from 'node:test';
 import {
   PHOEBE_PRESETS,
   PhoebeToolkitModal,
+  buildPhoebeLcRvCsv,
+  buildPhoebeRocheCsv,
   formatFiniteKpi,
+  parsePhoebePopoutConfig,
   resolvePhoebePresetId,
+  serializePhoebePopoutConfig,
 } from '../PhoebeToolkitModal';
 import { generateCanonicalDeckPreview, getToolkitById } from '../../lib/toolkitRegistry';
 
@@ -213,5 +217,134 @@ describe('PhoebeToolkitModal (Dual-Engine Eclipsing Binary Studio)', () => {
       );
       assert.ok(src.includes('.catch('), `${file} must attach a .catch() handler for clipboard writes`);
     }
+  });
+
+  it('serializes and restores full config for popout URLs and builds valid LC/RV and Roche CSV exports', () => {
+    const custom = {
+      ...PHOEBE_PRESETS.eccentric_eb.config,
+      inclination_deg: 87.3,
+      mass_ratio_q: 0.42,
+      engine_mode: 'preview' as const,
+      include_beaming: false,
+    };
+    const encoded = serializePhoebePopoutConfig(custom);
+    const decoded = parsePhoebePopoutConfig(encoded);
+    assert.ok(decoded);
+    assert.equal(decoded.inclination_deg, 87.3);
+    assert.equal(decoded.mass_ratio_q, 0.42);
+    assert.equal(decoded.engine_mode, 'preview');
+    assert.equal(decoded.include_beaming, false);
+    assert.equal(parsePhoebePopoutConfig('not-json'), null);
+
+    const mockResp = {
+      toolkit_id: 'phoebe',
+      engine_mode: 'analytical_preview',
+      engine_used: 'native_rust_preview',
+      engine_label: 'Analytical Preview (Native Rust)',
+      upstream_version: null,
+      fallback_reason: null,
+      env_group: null,
+      config: custom,
+      roche: {
+        morphology: 'detached' as const,
+        x_l1: 0.52,
+        x_l2: 1.25,
+        omega_l1: 3.5,
+        omega_l2: 3.1,
+        omega1: 4.2,
+        omega2: 4.1,
+        r_lobe1_a: 0.4,
+        r_lobe2_a: 0.35,
+        r1_eff_rsun: 1.9,
+        r2_eff_rsun: 1.6,
+        r1_over_rl1: 0.5,
+        r2_over_rl2: 0.5,
+        fillout_factor: -1.0,
+        primary_contour: [{ x: 0.1, y: 0.0 }],
+        secondary_contour: [{ x: 1.1, y: 0.0 }],
+        lobe1_contour: [{ x: 0.52, y: 0.0 }],
+        lobe2_contour: [{ x: 1.25, y: 0.0 }],
+      },
+      derived: {
+        semi_major_axis_rsun: 20.0,
+        semi_major_axis_au: 0.09,
+        m1_msun: 2.2,
+        m2_msun: 0.92,
+        total_mass_msun: 3.12,
+        k1_kms: 50.0,
+        k2_kms: 119.0,
+        mass_function_msun: 0.1,
+        m1_sin3i_msun: 2.2,
+        m2_sin3i_msun: 0.92,
+        l1_lsun: 20.0,
+        l2_lsun: 10.0,
+        flux_ratio_j: 0.7,
+        primary_eclipse_depth: 0.2,
+        secondary_eclipse_depth: 0.1,
+        primary_eclipse_mag: 0.24,
+        secondary_eclipse_mag: 0.11,
+        secondary_eclipse_phase: 0.5,
+        ellipsoidal_amp_ppm: 500,
+        reflection_amp_ppm: 200,
+        beaming_amp_ppm: 50,
+        is_eclipsing: true,
+        is_total_eclipse: false,
+        lc_reduced_chi2: 1.0,
+        rv_reduced_chi2: 1.0,
+      },
+      light_curve: [
+        {
+          phase: 0.0,
+          flux_norm: 0.8,
+          flux_eclipse_only: 0.79,
+          delta_ellipsoidal: 0.005,
+          delta_reflection: 0.004,
+          delta_beaming: 0.001,
+          delta_mag: 0.242275,
+          obs_flux: 0.801,
+          obs_err: 0.001,
+          sky_sep_rsun: 0.5,
+        },
+      ],
+      rv_curve: [
+        {
+          phase: 0.0,
+          rv1_kms: 15.0,
+          rv2_kms: 15.0,
+          obs_rv1_kms: 15.1,
+          obs_rv2_kms: 14.9,
+          rv_err_kms: 1.8,
+        },
+      ],
+      observed_comparison: null,
+      run_phoebe_py: '',
+      bibtex: '',
+    };
+
+    const lcRvCsv = buildPhoebeLcRvCsv(mockResp);
+    assert.ok(lcRvCsv.startsWith('phase,flux_norm,flux_eclipse_only,'));
+    assert.ok(lcRvCsv.includes('0.000000,0.800000,0.790000,'));
+    assert.ok(lcRvCsv.includes(',15.0000,15.0000,'));
+
+    const rocheCsv = buildPhoebeRocheCsv(mockResp);
+    assert.ok(rocheCsv.startsWith('contour,x_a,y_a\n'));
+    assert.ok(rocheCsv.includes('primary,0.100000,0.000000'));
+    assert.ok(rocheCsv.includes('lobe2,1.250000,0.000000'));
+  });
+
+  it('enforces honest engine label, upload/export controls, morphology disabling, error clearing, and full scatter rendering', () => {
+    const code = readSrc('components/PhoebeToolkitModal.ts');
+    assert.ok(!code.includes('PHOEBE detected'), 'must not claim PHOEBE detected when native Rust ran');
+    assert.ok(code.includes('/api/toolkits/phoebe/upload'));
+    assert.ok(code.includes('phoebe-engine-mode'));
+    assert.ok(code.includes('phoebe-export-lc-rv-csv'));
+    assert.ok(code.includes('phoebe-export-roche-csv'));
+    assert.ok(code.includes('phoebe-export-json'));
+    assert.ok(code.includes("setDisabled('#phoebe-r1', isContact)"));
+    assert.ok(code.includes("setDisabled('#phoebe-r2', isSemiDetached || isContact)"));
+    assert.ok(code.includes("setDisabled('#phoebe-ecc', isContact)"));
+    assert.ok(code.includes('this.clearResultsOnError('));
+    assert.ok(code.includes("url.searchParams.set('phoebe_cfg'"));
+    assert.ok(!code.includes('i += 2'), 'drawLightCurveAndRv must not skip half the observation points');
   });
 });
