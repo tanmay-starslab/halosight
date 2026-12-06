@@ -21,6 +21,7 @@ const INTERACTIVE_SPACE_SELECTOR = [
   '[role="checkbox"]',
   '[role="radio"]',
   '[role="menuitem"]',
+  '[role="menuitemcheckbox"]',
   '[role="option"]',
   '[role="combobox"]',
   '[role="slider"]',
@@ -68,6 +69,19 @@ export function hasOpenModalOverlay(excludeEl?: HTMLElement | null): boolean {
     if (isOverlayVisible(dialog)) return true;
   }
 
+  return false;
+}
+
+/**
+ * Returns true if any application menu dropdown (`[role="menu"].open`) or expanded menu trigger is visible.
+ */
+export function hasOpenMenuOverlay(): boolean {
+  if (typeof document === 'undefined') return false;
+  for (const el of document.querySelectorAll<HTMLElement>(
+    '[role="menu"].open, .menu-trigger[aria-expanded="true"], [data-menu][aria-expanded="true"]',
+  )) {
+    if (isOverlayVisible(el)) return true;
+  }
   return false;
 }
 

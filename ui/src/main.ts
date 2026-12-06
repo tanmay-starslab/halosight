@@ -113,7 +113,12 @@ import {
 import { NavigationHistory, type NavHistoryEntry } from './state/history';
 import { macroStore, type MacroStep } from './state/macroStore';
 import { ModalManager } from './state/modalManager';
-import { consumeEscapeEvent, isInteractiveSpaceTarget } from './lib/modalOverlayGuard';
+import {
+  consumeEscapeEvent,
+  hasOpenMenuOverlay,
+  hasOpenModalOverlay,
+  isInteractiveSpaceTarget,
+} from './lib/modalOverlayGuard';
 import { settingsStore } from './state/settings';
 import { parseWorkspaceHash, store } from './state/store';
 import {
@@ -127,7 +132,6 @@ import type {
   WorkflowContextSnapshot,
 } from './state/workflowEngine';
 import {
-  getActiveWorkspacePresetId,
   getWorkspacePresetById,
   saveCustomWorkspacePreset,
   setActiveWorkspacePresetId,
@@ -1007,72 +1011,14 @@ function bootstrap(): void {
     onOpenSettings: () => openSettingsModal(),
     onOpenDocs: () => openDocsPortal(),
     onOpenExplainer: () => openSpectrumExplainer(),
-    onOpenScalingExplorer: () => openScalingExplorer(),
-    onOpenDiskIsm: () => openDiskIsmLab(),
-    onOpenMergerHistory: () => openMergerHistory(),
     onOpenFigureComposer: () => openFigureComposer(),
-    onApplyWorkspacePreset: (presetId) => applyWorkspacePreset(presetId),
-    onSaveWorkspacePreset: () => saveCurrentWorkspaceLayout(),
-    onUndo: () => performUndo(),
-    onRedo: () => performRedo(),
-    onOpenIfuViewer: () => openIfuViewer(),
-    onOpenMorphEnv: () => openMorphEnv(),
-    onOpenMultiMessenger: () => openMultiMessenger(),
-    onOpenXrismSz: () => openXrismSz(),
-    onOpenGwSmbh: () => openGwSmbh(),
-    onOpenTransients: () => openTransients(),
-    onOpenShocksCavities: () => openShocksCavities(),
-    onOpenTimeSeries: () => openTimeSeries(),
-    onOpenRadioObservatory: () => openRadioObservatory(),
-    onOpenMhdTopology: () => openMhdTopology(),
-    onOpenDustPolarization: () => openDustPolarization(),
-    onOpenFrbTomography: () => openFrbTomography(),
-    onOpenMultiSimCompare: () => openMultiSimCompare(),
-    onOpenVoigtLab: () => openVoigtLab(),
-    onOpenUpstreamSpecPipeline: () => openUpstreamSpecPipeline(),
-    onOpenBlindFinder: () => openBlindFinder(),
-    onOpenBayesianLab: () => openBayesianLab(),
     onOpenVoInterop: (tab) => openVoInterop(tab),
-    onOpenLensingPhaseSpace: () => openLensingPhaseSpace(),
-    onOpenJwstAlma: () => openJwstAlma(),
-    onOpenMockSps: () => openMockSps(),
-    onOpenSubstructureLab: () => openSubstructureLab(),
-    onOpenDmHaloLab: () => openDmHaloLab(),
-    onOpenIgmEor: () => openIgmEor(),
-    onOpenReionization: () => openReionization(),
-    onOpenNeutronStar: () => openNeutronStar(),
-    onOpenXrayBinary: () => openXrayBinary(),
-    onOpenGrbAfterglow: () => openGrbAfterglow(),
-    onOpenBlazarNeutrino: () => openBlazarNeutrino(),
-    onOpenPdrAstrochem: () => openPdrAstrochem(),
-    onOpenHabitabilityEbm: () => openHabitabilityEbm(),
-    onOpenStellarEvo: () => openStellarEvo(),
-    onOpenStellarWind: () => openStellarWind(),
-    onOpenCosmoEvolution: () => openCosmoEvolution(),
-    onOpenGalacticDynamics: () => openGalacticDynamics(),
-    onOpenOutflowsLab: () => openOutflowsLab(),
-    onOpenMlPhaseSpace: () => openMlPhaseSpace(),
-    onOpenAgnSmbh: () => openAgnSmbh(),
-    onOpenStarforgeGmc: () => openStarforgeGmc(),
-    onOpenProtoDisk: () => openProtoDisk(),
-    onOpenExoplanetSpec: () => openExoplanetSpec(),
-    onOpenLssBao: () => openLssBao(),
-    onOpenCmbSpectra: () => openCmbSpectra(),
-    onOpenCosmicRays: () => openCosmicRays(),
-    onOpenChemEvo: () => openChemEvo(),
     onOpenRemoteCompute: () => openRemoteCompute(),
     onOpenUniversalImporter: () => openUniversalImporter(),
-    onOpenAdaptiveLod: () => openAdaptiveLod(),
     onToggleNotebookConsole: () => toggleNotebookConsole(),
-    onOpenLyaMcrt: () => openLyaMcrt(),
-    onOpenPerfProfiler: () => openPerfProfiler(),
-    onOpenArchiveCollector: () => openArchiveCollector(),
     onOpenMacroRecorder: (tab) => openMacroRecorder(tab),
-    onOpenWorkflowWorkbench: () => openWorkflowWorkbench(),
-    onOpenScaleLadder: () => openScaleLadder(),
     onOpenProjectBundler: () => openProjectBundler(),
     onOpenLabsHub: () => openLabsHub(),
-    onOpenIonZoom: () => openIonZoomFromHub(),
     onSetUiMode: (mode) => setUiMode(mode),
     onResetSplitRatio: () => split.resetRatio(),
     onToggleSplitView: () => {
@@ -2271,7 +2217,6 @@ function bootstrap(): void {
       splitMode: initialSt.layoutMode,
     });
   }
-  header.syncActivePreset(getActiveWorkspacePresetId());
 
   const handleImportSession = async (session: Record<string, unknown>): Promise<void> => {
     const { handleImportSessionAction } = await import('./lib/sessionBundleDispatcher');
@@ -4405,7 +4350,6 @@ function bootstrap(): void {
         lastCameraPreset = preset.cameraPreset;
         viewport.setCameraPreset(preset.cameraPreset);
         setActiveWorkspacePresetId(preset.id);
-        header.syncActivePreset(preset.id);
       })
       .then(() => {
         pushCurrentUndoSnapshot({
@@ -4436,7 +4380,6 @@ function bootstrap(): void {
       railCollapsed: st.railCollapsed,
       autoOrbit: st.autoOrbit,
     });
-    header.syncActivePreset(saved.id);
     paletteInstance?.refreshPresets();
     uisfx.play('select');
     showToast('Saved workspace preset', saved.name);
@@ -6062,6 +6005,7 @@ function bootstrap(): void {
   const tauriListen = (window as unknown as { __TAURI__?: TauriGlobalLike }).__TAURI__?.event?.listen;
   if (typeof tauriListen === 'function') {
     const handleNativeMenuAction = (actionId: string) => {
+      header.closeMenu(false);
       const cur = store.get();
       switch (actionId) {
         case 'menu:open-hdf5':
@@ -6278,6 +6222,11 @@ function bootstrap(): void {
         consumeEscapeEvent(e);
         return;
       }
+      if (header.hasOpenMenu() && !hasOpenModalOverlay()) {
+        consumeEscapeEvent(e);
+        header.closeMenuAndRestoreFocus();
+        return;
+      }
       if (e.fromIframe) {
         const zoomClose = document.querySelector<HTMLButtonElement>(
           '.ion-zoom-backdrop.open [data-action="close"]',
@@ -6292,10 +6241,14 @@ function bootstrap(): void {
     }
 
     const st = store.get();
+    const menuOpen =
+      header.hasOpenMenu() ||
+      hasOpenMenuOverlay() ||
+      Boolean(!e.fromIframe && target?.closest('[role="menu"]'));
     const noCommandMods = !e.metaKey && !e.ctrlKey && !e.altKey;
     // Typed key only: on QWERTZ Shift+Slash types '_'.
     const isQuestionKey = noCommandMods && e.key === '?';
-    if (isQuestionKey && !isInput) {
+    if (isQuestionKey && !isInput && !menuOpen) {
       const otherModalOpen =
         modalManager.shouldSuppressGlobalShortcuts({ except: 'shortcuts' }) ||
         getOpenModalBackdrops().some((el) => el !== shortcutsModal.getInstance()?.el);
@@ -6312,6 +6265,7 @@ function bootstrap(): void {
       isEditableShortcutTarget(e.target) ||
       modalManager.shouldSuppressGlobalShortcuts() ||
       hasOpenOverlay ||
+      menuOpen ||
       Boolean(!e.fromIframe && target?.closest('[role="dialog"]'))
     ) {
       return;

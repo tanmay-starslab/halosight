@@ -4,8 +4,10 @@
   position: absolute;
   top: 34px;
   left: 0;
-  min-width: 244px;
+  min-width: min(244px, calc(100vw - 16px));
+  max-width: calc(100vw - 16px);
   max-height: calc(var(--vh, 100vh) - 56px);
+  overflow-x: hidden;
   overflow-y: auto;
   padding: 5px;
   background: var(--bg-glass-strong);
@@ -29,10 +31,12 @@
   opacity: 1;
   transform: translateY(0) scale(1);
   pointer-events: auto;
+  z-index: var(--z-floating-dock, 180);
 }
 
 .menu-option {
   width: 100%;
+  min-width: 0;
   height: 30px;
   flex-shrink: 0;
   padding: 0 10px;
@@ -40,7 +44,7 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 16px;
+  gap: 12px;
   font-size: 13px;
   color: var(--text-primary);
   text-align: left;
@@ -51,6 +55,12 @@
     color 150ms ease,
     box-shadow 180ms var(--ease-flow),
     opacity 150ms ease;
+}
+
+.menu-option > span:first-child {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .menu-option:hover {
@@ -66,6 +76,7 @@
   font-family: var(--font-mono);
   font-size: 11.5px;
   color: var(--text-muted);
+  flex-shrink: 0;
 }
 
 .menu-check {
@@ -74,12 +85,14 @@
   width: 15px;
   text-align: right;
   font-weight: 600;
+  flex-shrink: 0;
 }
 
 .menu-meta {
   display: inline-flex;
   align-items: center;
   gap: 6px;
+  flex-shrink: 0;
 }
 
 .menu-divider {

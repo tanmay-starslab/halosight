@@ -1479,6 +1479,10 @@ export class FloatingWindowManager {
       this.transferDomFocusToWindow(win);
     }
 
+    if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+      window.dispatchEvent(new CustomEvent('cgs:floating-window-activated', { detail: { id } }));
+    }
+
     win.onFocus?.(id);
     return true;
   }
