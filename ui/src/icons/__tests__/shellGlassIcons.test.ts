@@ -144,6 +144,46 @@ describe('HaloSight Glossy Prismatic-Glass Icon System (Pack I1)', () => {
     for (const ref of second.matchAll(/url\(#([^)]+)\)/g)) {
       assert.ok(secondIds.has(ref[1]), `second render url(#${ref[1]}) missing local def`);
     }
+
+    // Simulate hidden mount (e.g. display:none popout header or [hidden] modal) + visible mount
+    const hiddenContainer = `<div style="display:none">${renderShellGlassIcon('tab-3d', 20)}</div>`;
+    const visibleContainer = `<div class="visible">${renderShellGlassIcon('tab-3d', 20)}</div>`;
+    const hiddenIds = new Set([...hiddenContainer.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]));
+    const visibleIds = new Set([...visibleContainer.matchAll(/\bid="([^"]+)"/g)].map((m) => m[1]));
+    assert.ok(hiddenIds.size >= 4 && visibleIds.size >= 4);
+    for (const id of hiddenIds) {
+      assert.ok(!visibleIds.has(id), `Hidden + visible mount collided on gradient ID "${id}"`);
+    }
+  });
+
+  it('hides -aura, -halo, -glow, and -bounce layers without stroke bleed in monochrome-integrated mode', () => {
+    const css = uiSrc('styles/glass-icons.css');
+    const hideBlockMatch = css.match(
+      /\[data-icon-style='monochrome-integrated'\][\s\S]*?opacity:\s*0;\s*fill:\s*none;\s*stroke:\s*none;\s*\}/,
+    );
+    assert.ok(hideBlockMatch, 'Expected monochrome-integrated hide block in glass-icons.css');
+    const hideBlock = hideBlockMatch[0];
+    for (const iconCls of ['.hs-glass-icon', '.hs-lab-glass-icon', '.hs-tk-glass-svg']) {
+      assert.ok(hideBlock.includes(iconCls), `monochrome-integrated hide block must cover ${iconCls}`);
+    }
+    for (const suffix of ['-glow', '-aura', '-halo', '-bounce']) {
+      assert.ok(
+        hideBlock.includes(`[fill*='${suffix}']`),
+        `monochrome-integrated hide block must suppress ${suffix} fill layers`,
+      );
+    }
+
+    const strokeBlockMatch = css.match(
+      /\[data-icon-style='monochrome-integrated'\]\s+\.hs-glass-icon\s+:is\([\s\S]*?stroke:\s*currentColor;[\s\S]*?\}/,
+    );
+    assert.ok(strokeBlockMatch, 'Expected monochrome-integrated stroke block in glass-icons.css');
+    const strokeBlock = strokeBlockMatch[0];
+    for (const suffix of ['-glow', '-aura', '-halo', '-bounce']) {
+      assert.ok(
+        strokeBlock.includes(`:not([fill*='${suffix}'])`),
+        `monochrome-integrated stroke block must exclude ${suffix} layers from currentColor stroke`,
+      );
+    }
   });
 
   it('defines Dark & Light theme rules, tactile hover/active feedback, and prefers-reduced-motion in glass-icons.css', () => {

@@ -30,13 +30,23 @@ describe('IconSprite #cgs-settings cogwheel glyph', () => {
     const sunPath = extractPathD(sunSymbol);
 
     assert.match(
+      settingsSymbol,
+      /viewBox="0 0 16 16"/,
+      '#cgs-settings must align to canonical 16x16 viewBox',
+    );
+    assert.match(
+      settingsSymbol,
+      /stroke-width="1\.5"/,
+      '#cgs-settings must match canonical 1.5 stroke-width',
+    );
+    assert.match(
       settingsPath,
       /[zZ]\s*$/,
       '#cgs-settings should use a closed gear outline path ending in z/Z',
     );
     assert.ok(
-      settingsSymbol.includes('<circle cx="12" cy="12" r="3"'),
-      '#cgs-settings should include a center gear bore circle',
+      settingsSymbol.includes('<circle cx="8" cy="8" r="2"'),
+      '#cgs-settings should include a center gear bore circle in 16x16 coordinates',
     );
     assert.notEqual(
       settingsPath,
@@ -47,5 +57,11 @@ describe('IconSprite #cgs-settings cogwheel glyph', () => {
       !sunPath.endsWith('z') && !sunPath.endsWith('Z'),
       '#cgs-sun uses open radial rays, visually distinct from the closed gear',
     );
+
+    const symbols = [...spriteSource.matchAll(/<symbol\s+id="([^"]+)"([^>]*)>/g)];
+    assert.ok(symbols.length >= 40, 'Expected >= 40 symbols in IconSprite');
+    for (const [, id, attrs] of symbols) {
+      assert.match(attrs, /viewBox="0 0 16 16"/, `Symbol #${id} must use viewBox="0 0 16 16"`);
+    }
   });
 });
