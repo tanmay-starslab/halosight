@@ -43,8 +43,10 @@ pub const UPSTREAM_EXEC_BACKENDS: &[&str] = &[
     "linetools",
     "rbcodes",
     "msaexp",
+    "grizli",
     "ppxf",
     "lenstronomy",
+    "rebound",
     "cloudy",
     "pyneb",
     "radex",
@@ -52,6 +54,14 @@ pub const UPSTREAM_EXEC_BACKENDS: &[&str] = &[
     "gala",
     "galpy",
     "colossus",
+    "halotools",
+    "pyigm",
+    "camb-class",
+    "cigale",
+    "galfit",
+    "eazy-sextractor",
+    "swift",
+    "enzo-grackle",
     "emcee",
     "dynesty",
     "astropy",
@@ -404,20 +414,28 @@ pub fn is_known_backend_id(id: &str) -> bool {
 }
 
 /// Pure helper for resolving the active Python executable from environment variables.
-pub fn resolve_python_from_env(
+/// Precedence: `CGS_PYTHON` -> `CGS_PYTHON_ENV` -> `VIRTUAL_ENV` -> `CONDA_PREFIX` -> `"python3"`.
+pub fn resolve_python_from_env_full(
     cgs_python: Option<&str>,
+    cgs_python_env: Option<&str>,
     virtual_env: Option<&str>,
     conda_prefix: Option<&str>,
 ) -> String {
     if let Some(py) = cgs_python.map(str::trim).filter(|s| !s.is_empty()) {
         return py.to_string();
     }
-    for env_root in [virtual_env, conda_prefix].into_iter().flatten() {
+    for env_root in [cgs_python_env, virtual_env, conda_prefix]
+        .into_iter()
+        .flatten()
+    {
         let trimmed = env_root.trim();
         if trimmed.is_empty() {
             continue;
         }
         let base = Path::new(trimmed);
+        if base.is_file() {
+            return base.to_string_lossy().into_owned();
+        }
         for rel in ["bin/python3", "bin/python", "Scripts/python.exe"] {
             let candidate = base.join(rel);
             if candidate.is_file() {
@@ -428,11 +446,26 @@ pub fn resolve_python_from_env(
     "python3".to_string()
 }
 
+/// Pure helper for resolving the active Python executable from environment variables.
+pub fn resolve_python_from_env(
+    cgs_python: Option<&str>,
+    virtual_env: Option<&str>,
+    conda_prefix: Option<&str>,
+) -> String {
+    resolve_python_from_env_full(cgs_python, None, virtual_env, conda_prefix)
+}
+
 pub fn resolve_python_executable() -> String {
     let cgs_py = std::env::var("CGS_PYTHON").ok();
+    let cgs_py_env = std::env::var("CGS_PYTHON_ENV").ok();
     let venv = std::env::var("VIRTUAL_ENV").ok();
     let conda = std::env::var("CONDA_PREFIX").ok();
-    resolve_python_from_env(cgs_py.as_deref(), venv.as_deref(), conda.as_deref())
+    resolve_python_from_env_full(
+        cgs_py.as_deref(),
+        cgs_py_env.as_deref(),
+        venv.as_deref(),
+        conda.as_deref(),
+    )
 }
 
 fn materialize_embedded_probe(cache_dir: &Path) -> Option<PathBuf> {
@@ -648,14 +681,10 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
     }
 }
 
-/// Env group a catalog row is probed in. The samplers stay on the server's interpreter: SED
-/// workbench runs use them from there (or from their engine's env), so their row and its pip
-/// install keep describing that interpreter.
+/// Env group a catalog row is probed in, matching `envs::group_for_toolkit`.
 fn package_group(p: &BackendPackageStatus) -> Option<&'static str> {
-    if matches!(p.id.as_str(), "emcee" | "dynesty") {
-        return None;
-    }
     crate::envs::group_for_toolkit(&p.import_name)
+        .or_else(|| crate::envs::group_for_toolkit(&p.id))
 }
 
 /// Replace `installed`/`version` of the rows in `group` with that group interpreter's probe.
@@ -1107,7 +1136,10 @@ mod tests {
         assert_eq!(r("linetools").env_group.as_deref(), Some("cgm"));
         assert!(!r("trident").installed, "absent from the cgm probe");
         assert_eq!(r("trident").env_group.as_deref(), Some("cgm"));
-        for id in ["emcee", "dynesty", "agama", "galpy"] {
+        for id in ["emcee", "dynesty"] {
+            assert_eq!(r(id).env_group.as_deref(), Some("cgm"), "{id} runs in cgm managed env");
+        }
+        for id in ["agama", "galpy"] {
             assert!(r(id).installed, "{id} keeps the server interpreter's answer");
             assert_eq!(r(id).env_group, None, "{id}");
         }
@@ -1555,5 +1587,57 @@ mod tests {
             state.backends.mode_for("yt-workbench"),
             BackendExecutionMode::Preview
         );
+    }
+
+    #[test]
+    fn r13_resolve_python_from_env_full_honors_cgs_python_env_and_trims_whitespace() {
+        let dir_env = crate::test_temp::unique_test_dir("cgs_r13_py_env");
+        let dir_venv = crate::test_temp::unique_test_dir("cgs_r13_venv");
+        let dir_conda = crate::test_temp::unique_test_dir("cgs_r13_conda");
+        for d in [&dir_env, &dir_venv, &dir_conda] {
+            std::fs::create_dir_all(d.join("bin")).unwrap();
+            std::fs::write(d.join("bin/python3"), "#!/bin/sh\n").unwrap();
+        }
+        let s_env = dir_env.to_string_lossy().into_owned();
+        let s_venv = dir_venv.to_string_lossy().into_owned();
+        let s_conda = dir_conda.to_string_lossy().into_owned();
+
+        // Whitespace-only CGS_PYTHON falls through to CGS_PYTHON_ENV
+        assert_eq!(
+            resolve_python_from_env_full(Some("   "), Some(&s_env), Some(&s_venv), Some(&s_conda)),
+            dir_env.join("bin/python3").to_string_lossy()
+        );
+        // CGS_PYTHON_ENV omitted -> VIRTUAL_ENV beats CONDA_PREFIX
+        assert_eq!(
+            resolve_python_from_env_full(None, Some("  "), Some(&s_venv), Some(&s_conda)),
+            dir_venv.join("bin/python3").to_string_lossy()
+        );
+        // Only CONDA_PREFIX set
+        assert_eq!(
+            resolve_python_from_env_full(None, None, None, Some(&s_conda)),
+            dir_conda.join("bin/python3").to_string_lossy()
+        );
+        let _ = std::fs::remove_dir_all(&dir_env);
+        let _ = std::fs::remove_dir_all(&dir_venv);
+        let _ = std::fs::remove_dir_all(&dir_conda);
+    }
+
+    #[test]
+    fn r13_package_group_maps_emcee_dynesty_to_cgm_and_upstream_exec_synced() {
+        for id in ["rebound", "grizli", "halotools", "pyigm", "camb-class", "cigale"] {
+            assert!(
+                UPSTREAM_EXEC_BACKENDS.contains(&id),
+                "{id} should be in UPSTREAM_EXEC_BACKENDS"
+            );
+        }
+        let fb = fallback_status("python3", "offline".to_string());
+        for sampler in ["emcee", "dynesty"] {
+            let pkg = fb
+                .packages
+                .iter()
+                .find(|p| p.id == sampler)
+                .unwrap_or_else(|| panic!("{sampler} missing from catalog"));
+            assert_eq!(package_group(pkg), Some("cgm"));
+        }
     }
 }
