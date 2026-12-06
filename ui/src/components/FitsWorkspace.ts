@@ -2642,22 +2642,19 @@ export class FitsWorkspace {
     // Compact physical impact-parameter tag (show projected b when foreshortened on this plane)
     const foreshortened = proj.bNorm > 1e-4 && Math.abs(proj.bProjNorm - proj.bNorm) > 0.02;
     const tagName = rayLabels(store.get().activeObject.scale).mapTag;
-    const baseTag = foreshortened ? `${tagName} = ${bText} (b_{proj} = ${bProjText})` : `${tagName} = ${bText}`;
-    const tag = proj.inBounds ? baseTag : `${baseTag} (off-map)`;
     ctx.font = '600 10.5px ui-monospace, SFMono-Regular, Menlo, monospace';
-    const textW = measureMathText(ctx, tag).width;
-    const padX = 6;
-    const boxW = textW + padX * 2;
-    const boxH = 18;
-    let tx = proj.inBounds ? rx + 12 : mapRect.x + 8;
-    let ty = proj.inBounds ? ry - 22 : mapRect.y + 8;
-    if (tx + boxW > mapRect.x + mapRect.w - 6) tx = rx - boxW - 12;
-    if (tx < mapRect.x + 6) tx = mapRect.x + 6;
-    if (ty < mapRect.y + 6) ty = proj.inBounds ? ry + 10 : mapRect.y + 8;
-    const bottomReserve = tx < mapRect.x + mapRect.w * 0.52 ? 36 : 6;
-    if (ty + boxH > mapRect.y + mapRect.h - bottomReserve) {
-      ty = Math.max(mapRect.y + 6, mapRect.y + mapRect.h - boxH - bottomReserve);
-    }
+    const layout = layoutSightlineTag({
+      tagName,
+      bText,
+      bProjText,
+      foreshortened,
+      inBounds: proj.inBounds,
+      rx,
+      ry,
+      mapRect,
+      measureWidth: (text) => measureMathText(ctx, text).width,
+    });
+    const { lines, tx, ty, boxW, boxH, padX, lineH } = layout;
 
     const isLight = st.theme === 'light';
     ctx.fillStyle = isLight ? 'rgba(255, 255, 255, 0.92)' : 'rgba(23, 23, 23, 0.88)';
@@ -2670,7 +2667,16 @@ export class FitsWorkspace {
 
     ctx.fillStyle = isLight ? '#171717' : '#ececec';
     ctx.textAlign = 'left';
-    drawMathText(ctx, tag, tx + padX, ty + boxH * 0.5, { align: 'left', baseline: 'middle' });
+    if (lines.length === 1) {
+      drawMathText(ctx, lines[0], tx + padX, ty + boxH * 0.5, { align: 'left', baseline: 'middle' });
+    } else {
+      for (let i = 0; i < lines.length; i++) {
+        drawMathText(ctx, lines[i], tx + padX, ty + 3 + lineH * (i + 0.5), {
+          align: 'left',
+          baseline: 'middle',
+        });
+      }
+    }
     ctx.restore();
   }
 
@@ -2853,4 +2859,87 @@ export class FitsWorkspace {
     this.unsubStore?.();
     this.inspector.destroy();
   }
+}
+
+export interface SightlineTagLayout {
+  lines: string[];
+  tx: number;
+  ty: number;
+  boxW: number;
+  boxH: number;
+  padX: number;
+  lineH: number;
+}
+
+/**
+ * Compute sightline impact-parameter tag text and box geometry strictly inside `mapRect`.
+ * Compacts the leading "Sightline " prefix or wraps to two lines on narrow (e.g. 390px phone)
+ * maps so the tag is never clipped at the map edge.
+ */
+export function layoutSightlineTag(params: {
+  tagName: string;
+  bText: string;
+  bProjText: string;
+  foreshortened: boolean;
+  inBounds: boolean;
+  rx: number;
+  ry: number;
+  mapRect: { x: number; y: number; w: number; h: number };
+  measureWidth: (text: string) => number;
+}): SightlineTagLayout {
+  const { tagName, bText, bProjText, foreshortened, inBounds, rx, ry, mapRect, measureWidth } = params;
+  const padX = 6;
+  const lineH = 14;
+  const margin = 6;
+  const maxBoxW = Math.max(40, mapRect.w - margin * 2);
+  const maxTextW = Math.max(20, maxBoxW - padX * 2);
+
+  const baseFull = foreshortened
+    ? `${tagName} = ${bText} (b_{proj} = ${bProjText})`
+    : `${tagName} = ${bText}`;
+  const fullTag = inBounds ? baseFull : `${baseFull} (off-map)`;
+
+  const compactPrefix = tagName.replace(/^Sightline\s+/i, '').trim() || 'b';
+  const baseCompact = foreshortened
+    ? `${compactPrefix} = ${bText} (b_{proj} = ${bProjText})`
+    : `${compactPrefix} = ${bText}`;
+  const compactTag = inBounds ? baseCompact : `${baseCompact} (off-map)`;
+
+  let lines: string[];
+  if (measureWidth(fullTag) <= maxTextW) {
+    lines = [fullTag];
+  } else if (measureWidth(compactTag) <= maxTextW) {
+    lines = [compactTag];
+  } else if (foreshortened) {
+    lines = [
+      `${compactPrefix} = ${bText}`,
+      inBounds ? `b_{proj} = ${bProjText}` : `b_{proj} = ${bProjText} (off-map)`,
+    ];
+  } else if (!inBounds) {
+    lines = [`${compactPrefix} = ${bText}`, '(off-map)'];
+  } else {
+    lines = [compactTag];
+  }
+
+  const widest = Math.max(...lines.map((line) => measureWidth(line)));
+  const boxW = Math.min(maxBoxW, widest + padX * 2);
+  const boxH = lines.length === 1 ? 18 : lines.length * lineH + 6;
+
+  const minX = mapRect.x + margin;
+  const maxX = Math.max(minX, mapRect.x + mapRect.w - margin - boxW);
+  let tx = inBounds ? rx + 12 : mapRect.x + 8;
+  if (tx > maxX) {
+    const leftCandidate = rx - boxW - 12;
+    tx = inBounds && leftCandidate >= minX && leftCandidate <= maxX ? leftCandidate : maxX;
+  }
+  if (tx < minX) tx = minX;
+
+  let ty = inBounds ? ry - boxH - 4 : mapRect.y + 8;
+  if (ty < mapRect.y + margin) ty = inBounds ? ry + 10 : mapRect.y + 8;
+  const bottomReserve = tx < mapRect.x + mapRect.w * 0.52 ? 36 : margin;
+  if (ty + boxH > mapRect.y + mapRect.h - bottomReserve) {
+    ty = Math.max(mapRect.y + margin, mapRect.y + mapRect.h - boxH - bottomReserve);
+  }
+
+  return { lines, tx, ty, boxW, boxH, padX, lineH };
 }
