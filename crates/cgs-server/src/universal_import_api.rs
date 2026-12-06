@@ -1608,4 +1608,175 @@ mod tests {
         let bytes = resp_demo.into_body().collect().await.unwrap().to_bytes();
         assert!(bytes.starts_with(b"CGSARROW"));
     }
+
+    #[tokio::test]
+    async fn test_api_import_inspect_and_load_npz_cgs1_bin_and_remapped_cgs_snap() {
+        use std::io::Write as _;
+
+        let state = AppState::new(
+            "nonexistent-ui-dir",
+            crate::test_temp::unique_test_dir("cgs-r24-import-api"),
+        );
+        let app = build_router(state.clone());
+
+        let dir = std::env::temp_dir().join(format!("cgs-r24-import-api-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut snap = cgs_core::GasSnapshot::load_preset("demo-cgm", Some(64)).unwrap();
+        let n = snap.len();
+        snap.meta.format = cgs_core::snapshot::SimFormat::CgsBinary;
+        snap.meta.periodic = true;
+        snap.meta.cosmology =
+            cgs_core::cosmology::FlatLcdmCosmology::from_header(0.6774, 0.3089, 0.6911);
+        snap.meta.xhat = [0.0, 1.0, 0.0];
+        snap.meta.yhat = [0.0, 0.0, 1.0];
+        snap.meta.lhat = [1.0, 0.0, 0.0];
+        snap.meta.vsys_kms = Some([15.0, -7.5, 3.25]);
+        snap.meta.file_to_local_basis = Some([
+            [0.8, 0.6, 0.0],
+            [-0.6, 0.8, 0.0],
+            [0.0, 0.0, 1.0],
+        ]);
+        snap.nh_cm3 = vec![1.0e-3; n];
+        snap.ne_cm3 = vec![0.025; n];
+        snap.sfr_msun_yr = vec![0.12; n];
+        snap.dust_msun = vec![42.0; n];
+        snap.black_holes = Some(cgs_core::snapshot::BlackHoleParticles {
+            x_kpc: vec![0.5],
+            y_kpc: vec![-0.5],
+            z_kpc: vec![0.25],
+            vx_kms: vec![5.0],
+            vy_kms: vec![-3.0],
+            vz_kms: vec![1.0],
+            mass_msun: vec![2.5e6],
+            mdot_msun_yr: vec![0.01],
+            cum_egy_therm: vec![1.0],
+            cum_egy_kin: vec![0.5],
+            eddington_ratio: vec![0.03],
+        });
+        snap.element_abundances = Some(cgs_core::snapshot::ElementAbundances {
+            c_frac: vec![2.0e-3; n],
+            n_frac: vec![6.0e-4; n],
+            o_frac: vec![5.0e-3; n],
+            ne_frac: vec![1.1e-3; n],
+            mg_frac: vec![6.5e-4; n],
+            si_frac: vec![6.2e-4; n],
+            fe_frac: vec![1.0e-3; n],
+            h_frac: vec![0.75; n],
+        });
+
+        let cgs_path = dir.join("rich.cgs-snap");
+        let bin_path = dir.join("rich_cgs1.bin");
+        let cgs_bytes = snap.to_cgs1_bytes().unwrap();
+        std::fs::write(&cgs_path, &cgs_bytes).unwrap();
+        std::fs::write(&bin_path, &cgs_bytes).unwrap();
+
+        // 1. /api/import/inspect and /api/import/load on CGS1 .bin
+        let (st, bin_insp) = post_json(
+            &app,
+            "/api/import/inspect",
+            serde_json::json!({ "path": bin_path.to_string_lossy() }).to_string(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{bin_insp}");
+        assert_eq!(bin_insp["row_count"].as_u64(), Some(n as u64));
+
+        let (st, bin_load) = post_json(
+            &app,
+            "/api/import/load",
+            serde_json::json!({ "path": bin_path.to_string_lossy() }).to_string(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{bin_load}");
+        assert_eq!(bin_load["meta"]["num_cells"].as_u64(), Some(n as u64));
+
+        // 2. /api/import/load on .cgs-snap with non-default mapping (electron_abundance = "ne_cm3", vx = "vy_kms")
+        let mut mapping = bin_insp["suggested_mapping"].clone();
+        mapping["electron_abundance"] = serde_json::json!("ne_cm3");
+        mapping["vx"] = serde_json::json!("vy_kms");
+        let (st, remap_load) = post_json(
+            &app,
+            "/api/import/load",
+            serde_json::json!({
+                "path": cgs_path.to_string_lossy(),
+                "mapping": mapping
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{remap_load}");
+        {
+            let guard = state.loaded.read().unwrap();
+            let loaded = &guard.as_ref().unwrap().snapshot;
+            assert_eq!(loaded.meta.format, cgs_core::snapshot::SimFormat::CgsBinary);
+            assert_eq!(loaded.meta.cosmology, snap.meta.cosmology);
+            assert_eq!(loaded.meta.xhat, snap.meta.xhat);
+            assert_eq!(loaded.meta.yhat, snap.meta.yhat);
+            assert_eq!(loaded.meta.lhat, snap.meta.lhat);
+            assert_eq!(loaded.meta.vsys_kms, snap.meta.vsys_kms);
+            assert_eq!(loaded.meta.file_to_local_basis, snap.meta.file_to_local_basis);
+            assert!((loaded.ne_cm3[0] - 0.025).abs() < 1e-6, "ne_cm3 corrupted: {}", loaded.ne_cm3[0]);
+            assert!((loaded.dust_msun[0] - 42.0).abs() < 1e-5);
+            assert_eq!(loaded.black_holes.as_ref().map(|b| b.len()), Some(1));
+            assert!(loaded.element_abundances.as_ref().is_some_and(|e| e.len() == n));
+        }
+
+        // 3. /api/import/inspect and /api/import/load on .npz
+        let make_npy_f32 = |vals: &[f32]| -> Vec<u8> {
+            let mut hdr = format!(
+                "{{'descr': '<f4', 'fortran_order': False, 'shape': ({},), }}",
+                vals.len()
+            );
+            while !(10 + hdr.len() + 1).is_multiple_of(16) {
+                hdr.push(' ');
+            }
+            hdr.push('\n');
+            let mut out = Vec::with_capacity(10 + hdr.len() + vals.len() * 4);
+            out.extend_from_slice(b"\x93NUMPY\x01\x00");
+            out.extend_from_slice(&(hdr.len() as u16).to_le_bytes());
+            out.extend_from_slice(hdr.as_bytes());
+            for v in vals {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            out
+        };
+        let npz_path = dir.join("import_test.npz");
+        {
+            let f = std::fs::File::create(&npz_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            for (name, data) in [
+                ("x_kpc.npy", make_npy_f32(&snap.x_kpc)),
+                ("y_kpc.npy", make_npy_f32(&snap.y_kpc)),
+                ("z_kpc.npy", make_npy_f32(&snap.z_kpc)),
+                ("nh_cm3.npy", make_npy_f32(&snap.nh_cm3)),
+                ("temp_k.npy", make_npy_f32(&snap.temp_k)),
+            ] {
+                zw.start_file(name, opts).unwrap();
+                zw.write_all(&data).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        let (st, npz_insp) = post_json(
+            &app,
+            "/api/import/inspect",
+            serde_json::json!({ "path": npz_path.to_string_lossy() }).to_string(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{npz_insp}");
+        assert_eq!(npz_insp["row_count"].as_u64(), Some(n as u64));
+
+        let (st, npz_load) = post_json(
+            &app,
+            "/api/import/load",
+            serde_json::json!({ "path": npz_path.to_string_lossy() }).to_string(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{npz_load}");
+        assert_eq!(npz_load["meta"]["num_cells"].as_u64(), Some(n as u64));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

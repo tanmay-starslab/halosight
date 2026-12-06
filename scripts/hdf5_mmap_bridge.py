@@ -548,7 +548,16 @@ def inspect_npz_or_npy(path: str, t0: float) -> dict[str, Any]:
     gas_count = 0
     for candidate in ("Coordinates", "pos", "positions", "x_kpc", "x", "Density", "nH", "nh_cm3"):
         if candidate in arrays_meta and arrays_meta[candidate].get("shape"):
-            gas_count = int(arrays_meta[candidate]["shape"][0])
+            shape = arrays_meta[candidate]["shape"]
+            if candidate in ("Coordinates", "pos", "positions") and len(shape) == 2:
+                if shape[1] == 3:
+                    gas_count = int(shape[0])
+                elif shape[0] == 3:
+                    gas_count = int(shape[1])
+                else:
+                    gas_count = int(shape[0])
+            else:
+                gas_count = int(shape[0])
             break
     if gas_count == 0 and len(arrays_meta) == 1:
         only = next(iter(arrays_meta.values()))
@@ -2799,6 +2808,15 @@ def load_parttype0_multifile(
         "vsys_kms": (0.0, 0.0, 0.0),
         "file_to_local_basis": file_to_local_basis,
     }
+    if (
+        units_info["comoving"]
+        and units_info["h_from_header"]
+        and omega_m is not None
+        and omega_lambda is not None
+    ):
+        cosmo = _validated_cgs1_cosmology(float(h) * 100.0, float(omega_m), float(omega_lambda))
+        if cosmo is not None:
+            meta["cosmology"] = (cosmo[0], cosmo[1], 1.0 - cosmo[1])
     arrays = {
         "x_kpc": np.ascontiguousarray(coords[:, 0], dtype="<f4"),
         "y_kpc": np.ascontiguousarray(coords[:, 1], dtype="<f4"),
@@ -3432,13 +3450,55 @@ def amr_cells_from_yt(
     }
     if getattr(ds, "cosmological_simulation", False):
         # Snapshot cosmology for z(s) and the Hubble flow, as the HDF5 path reports it.
+        h_val = float(ds.hubble_constant)
+        om_val = float(ds.omega_matter)
+        ol_val = float(ds.omega_lambda)
         stats.update(
             comoving=True,
-            hubble=float(ds.hubble_constant),
-            omega_m=float(ds.omega_matter),
-            omega_lambda=float(ds.omega_lambda),
+            hubble=h_val,
+            omega_m=om_val,
+            omega_lambda=ol_val,
         )
+        cosmo = _validated_cgs1_cosmology(h_val * 100.0, om_val, ol_val)
+        if cosmo is not None:
+            meta["cosmology"] = (cosmo[0], cosmo[1], 1.0 - cosmo[1])
     return meta, arrays, None, stats
+
+
+def _validated_cgs1_cosmology(
+    h0_kms_mpc: float, omega_m: float, omega_l: float
+) -> Optional[tuple[float, float, float]]:
+    if (
+        math.isfinite(h0_kms_mpc)
+        and 0.0 < h0_kms_mpc < 200.0
+        and math.isfinite(omega_m)
+        and 0.0 < omega_m <= 1.0
+        and math.isfinite(omega_l)
+        and omega_l >= 0.0
+        and abs(omega_m + omega_l - 1.0) <= 1.0e-3
+    ):
+        return (float(h0_kms_mpc), float(omega_m), float(omega_l))
+    return None
+
+
+def _extract_cgs1_cosmology(raw: Any) -> Optional[tuple[float, float, float]]:
+    if raw is None:
+        return None
+    if isinstance(raw, dict):
+        try:
+            h0 = float(raw["h0_kms_mpc"])
+            om = float(raw["omega_m"])
+            ol = float(raw["omega_l"])
+        except (KeyError, TypeError, ValueError):
+            return None
+        return _validated_cgs1_cosmology(h0, om, ol)
+    if isinstance(raw, (tuple, list)) and len(raw) == 3:
+        try:
+            h0, om, ol = float(raw[0]), float(raw[1]), float(raw[2])
+        except (TypeError, ValueError):
+            return None
+        return _validated_cgs1_cosmology(h0, om, ol)
+    return None
 
 
 def write_cgs1(
@@ -3473,6 +3533,9 @@ def write_cgs1(
         flags |= CGS1_FLAG_BLACK_HOLES
     if meta.get("periodic"):
         flags |= CGS1_FLAG_PERIODIC
+    cosmology = _extract_cgs1_cosmology(meta.get("cosmology"))
+    if cosmology is not None:
+        flags |= CGS1_FLAG_COSMOLOGY
     if meta.get("vsys_kms") is not None:
         flags |= CGS1_FLAG_VSYS
     if meta.get("file_to_local_basis") is not None:
@@ -3568,6 +3631,8 @@ def write_cgs1(
                 stream.write(memoryview(black_holes[key]).tobytes())
 
     # Optional CGS1 v4 metadata trailers
+    if flags & CGS1_FLAG_COSMOLOGY and cosmology is not None:
+        stream.write(struct.pack("<3d", cosmology[0], cosmology[1], cosmology[2]))
     if flags & CGS1_FLAG_VSYS:
         vs = meta["vsys_kms"]
         stream.write(struct.pack("<3d", float(vs[0]), float(vs[1]), float(vs[2])))

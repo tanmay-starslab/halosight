@@ -117,6 +117,14 @@ pub fn periodic_displacement(pos: [f64; 3], center: [f64; 3], box_size_kpc: f64)
     ]
 }
 
+fn has_cgs1_magic(path: &Path) -> bool {
+    let Ok(mut f) = fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    std::io::Read::read_exact(&mut f, &mut magic).is_ok() && &magic == b"CGS1"
+}
+
 /// Squared minimum-image 3D Euclidean distance between `pos` and `center`.
 #[inline]
 pub fn periodic_dist_sq(pos: [f64; 3], center: [f64; 3], box_size_kpc: f64) -> f64 {
@@ -139,7 +147,8 @@ pub enum FileFormat {
 }
 
 impl FileFormat {
-    /// Detect file format from a path's final extension (case-insensitive).
+    /// Detect file format from a path's final extension (case-insensitive),
+    /// verifying `b"CGS1"` magic bytes for `.bin` files so non-CGS1 binaries are not hijacked.
     pub fn from_path(path: &Path) -> Self {
         let ext = path
             .extension()
@@ -150,7 +159,14 @@ impl FileFormat {
             Some("fits" | "fit" | "fts") => Self::Fits,
             Some("npz") => Self::Npz,
             Some("npy") => Self::Npy,
-            Some("cgs-snap" | "bin") => Self::CgsSnap,
+            Some("cgs-snap") => Self::CgsSnap,
+            Some("bin") => {
+                if has_cgs1_magic(path) {
+                    Self::CgsSnap
+                } else {
+                    Self::Unknown
+                }
+            }
             _ => Self::Unknown,
         }
     }
@@ -2620,7 +2636,7 @@ fn load_hdf5_subvolume_impl(
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let (mut snap, stderr_text, star_hsml_slot) =
         bridge_snapshot_via_cache_slot(cache, cmd, &shard_set, &bridge_script, run)?;
-    snap.meta.cosmology = bridge_header_cosmology(&stderr_text);
+    snap.meta.cosmology = bridge_header_cosmology(&stderr_text).or(snap.meta.cosmology);
     apply_eeos_unless_grid_code(&mut snap);
 
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -4052,6 +4068,87 @@ mod tests {
             None,
         )
         .expect("fresh .cgs-idx should be used for bbox culling");
+        assert_eq!(plan.selected_shards, vec![0]);
+        assert!(!plan.matching_bricks.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_file_format_from_path_requires_cgs1_magic_for_bin() {
+        let dir = make_temp_dir("bin_magic");
+        let non_cgs1 = dir.join("tipsy_or_raw.bin");
+        fs::write(&non_cgs1, b"\x00\x01\x02\x03not_cgs1_binary_payload").unwrap();
+        assert_eq!(FileFormat::from_path(&non_cgs1), FileFormat::Unknown);
+        let shard_set = resolve_snapshot_shards(&non_cgs1).unwrap();
+        assert_eq!(shard_set.format, FileFormat::AmrYt);
+
+        let snap = GasSnapshot::generate_synthetic_cgm(8, 77);
+        let valid_cgs1 = dir.join("valid_cgs1.bin");
+        fs::write(&valid_cgs1, snap.to_cgs1_bytes().unwrap()).unwrap();
+        assert_eq!(FileFormat::from_path(&valid_cgs1), FileFormat::CgsSnap);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_build_sidecar_index_npz_roundtrip_and_bbox_cull() {
+        use std::io::Write as _;
+
+        let dir = make_temp_dir("build_npz_idx");
+        let snap = GasSnapshot::generate_synthetic_cgm(64, 321);
+        let npz_path = dir.join("halo.npz");
+
+        let make_npy_f32 = |vals: &[f32]| -> Vec<u8> {
+            let mut hdr = format!(
+                "{{'descr': '<f4', 'fortran_order': False, 'shape': ({},), }}",
+                vals.len()
+            );
+            while !(10 + hdr.len() + 1).is_multiple_of(16) {
+                hdr.push(' ');
+            }
+            hdr.push('\n');
+            let mut out = Vec::with_capacity(10 + hdr.len() + vals.len() * 4);
+            out.extend_from_slice(b"\x93NUMPY\x01\x00");
+            out.extend_from_slice(&(hdr.len() as u16).to_le_bytes());
+            out.extend_from_slice(hdr.as_bytes());
+            for v in vals {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            out
+        };
+
+        {
+            let f = std::fs::File::create(&npz_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            for (name, data) in [
+                ("x_kpc.npy", make_npy_f32(&snap.x_kpc)),
+                ("y_kpc.npy", make_npy_f32(&snap.y_kpc)),
+                ("z_kpc.npy", make_npy_f32(&snap.z_kpc)),
+                ("nh_cm3.npy", make_npy_f32(&snap.nh_cm3)),
+                ("temp_k.npy", make_npy_f32(&snap.temp_k)),
+            ] {
+                zw.start_file(name, opts).unwrap();
+                zw.write_all(&data).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+
+        let (idx_path, bdir) = build_sidecar_index(&npz_path, 16).unwrap();
+        assert!(idx_path.is_file());
+        assert_eq!(bdir.total_cells, 64);
+        assert_eq!(bdir.shard_count, 1);
+        assert_eq!(bdir.len(), 4);
+
+        let shard_set = resolve_snapshot_shards(&npz_path).unwrap();
+        let plan = plan_brick_index_culling_for_bbox(
+            &shard_set,
+            [-500.0, -500.0, -500.0, 500.0, 500.0, 500.0],
+            None,
+        )
+        .expect("fresh .cgs-idx should be used for .npz bbox culling");
         assert_eq!(plan.selected_shards, vec![0]);
         assert!(!plan.matching_bricks.is_empty());
 
