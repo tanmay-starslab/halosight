@@ -616,16 +616,19 @@ fn sol_multisim_real_cross_code_tng50_fire2_simba_audit() {
         // FIRE-2 has no effective equation of state (Hopkins et al. 2018, MNRAS 480, 800).
         assert_eq!(s.meta.eeos_reconstructed_cells, 0, "FIRE-2 gas must not get the SH03 clamp");
         assert_radial_profiles_sane(&s, "sol_fire2_m12i");
-        if let Some(stars) = s.stars.as_ref() {
-            assert_eq!(stars.hsml_kpc.len(), stars.len());
-            assert!(
-                stars
-                    .hsml_kpc
-                    .iter()
-                    .all(|h| h.is_finite() && *h >= 0.01 && *h <= 50.0),
-                "FIRE-2 m12i PartType4 adaptive 16-NN hsml out of bounds"
-            );
-        }
+        let stars = s
+            .stars
+            .as_ref()
+            .expect("FIRE-2 m12i slim cutout must populate PartType4 stars");
+        assert!(!stars.is_empty(), "FIRE-2 m12i PartType4 stars must be non-empty");
+        assert_eq!(stars.hsml_kpc.len(), stars.len());
+        assert!(
+            stars
+                .hsml_kpc
+                .iter()
+                .all(|h| h.is_finite() && *h >= 0.01 && *h <= 50.0),
+            "FIRE-2 m12i PartType4 adaptive 16-NN hsml out of bounds"
+        );
         eprintln!(
             "[sol_multisim] FIRE-2 m12i: loaded {}/{} cells (stars={}) in {:.1} ms",
             st.cells_loaded,
