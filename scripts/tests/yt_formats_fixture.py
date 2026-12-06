@@ -572,7 +572,7 @@ def write_ramses_binary(out_dir: str, box_kpc: float = 80.0) -> str:
             f"unit_l      = {unit_l:.12e}\n"
             f"unit_d      = {unit_d:.12e}\n"
             f"unit_t      = {unit_t:.12e}\n"
-            "ordering type= ksection\n"
+            "ordering type= hilbert\n"
         )
     with open(os.path.join(out, "amr_00001.out00001"), "wb") as f:
         f.write(frec(struct.pack("<i", 1)))
@@ -599,7 +599,7 @@ def write_ramses_binary(out_dir: str, box_kpc: float = 80.0) -> str:
         f.write(frec(struct.pack("<i", 1)))
         f.write(frec(struct.pack("<i", 0)))
         f.write(frec(struct.pack("<5i", 0, 0, 0, 0, 0)))
-        f.write(frec(b"ksection"))
+        f.write(frec(b"hilbert"))
         for _ in range(4):
             f.write(frec(struct.pack("<i", 0)))
         f.write(frec(struct.pack("<i", 1)))
