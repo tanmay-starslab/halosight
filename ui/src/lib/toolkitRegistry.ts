@@ -1210,7 +1210,7 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     upstreamImportProbe: 'swiftsimio',
     minUpstreamVersion: '9.0.0',
     supportedInputExtensions: ['.hdf5', '.h5', '.dat', '.csv'],
-    installCmd: 'pip install swiftsimio velociraptor unyt',
+    installCmd: 'pip install swiftsimio',
     canonicalDeckFilename: 'run_swiftsimio.py',
     supportsPopout: true,
     deepLinkLabId: 'swift',

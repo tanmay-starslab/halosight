@@ -63,7 +63,7 @@ installed and are not verified.
 | rockstar | not installed | native Rust | none | - |
 | skirt | not installed | native Rust | none | - |
 | smart | not installed | native Rust | rt smart | builtin_preview |
-| swift | not installed | native Rust | none | - |
+| swift | not installed | native Rust | mcmc-sim swift | analytical_preview |
 | thor | not installed | native Rust | rt thor | builtin_preview |
 | trident | yt 4.4.4, trident 1.4.2 | native Rust | spec trident_ray | upstream (1.4.2) |
 | voigtfit | VoigtFit 3.23.2 | native Rust | spec voigt_fit | builtin_preview |
