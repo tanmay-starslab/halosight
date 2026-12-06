@@ -63,6 +63,7 @@ pub const UPSTREAM_EXEC_BACKENDS: &[&str] = &[
     "sep",
     "swift",
     "enzo-grackle",
+    "smart",
     "emcee",
     "dynesty",
     "astropy",
@@ -659,9 +660,21 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
                 effective_mode: "preview".to_string(),
                 engine: "builtin_rust".to_string(),
                 upstream_exec: false,
-                install_cmd: format!("pip install {pip_package}"),
-                upgrade_cmd: format!("pip install --upgrade {pip_package}"),
-                mamba_cmd: format!("mamba install -c conda-forge {pip_package}"),
+                install_cmd: if *id == "smart" {
+                    "No pip package: install SMART from https://github.com/ch-var/SMART (not distributed on PyPI)".to_string()
+                } else {
+                    format!("pip install {pip_package}")
+                },
+                upgrade_cmd: if *id == "smart" {
+                    "No pip package: update SMART from https://github.com/ch-var/SMART".to_string()
+                } else {
+                    format!("pip install --upgrade {pip_package}")
+                },
+                mamba_cmd: if *id == "smart" {
+                    "No pip package: install SMART from https://github.com/ch-var/SMART".to_string()
+                } else {
+                    format!("mamba install -c conda-forge {pip_package}")
+                },
                 env_group: None,
             }
         })

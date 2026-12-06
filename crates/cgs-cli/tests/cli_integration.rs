@@ -334,3 +334,58 @@ fn test_cli_completions_bash_zsh_fish_include_all_core_and_toolkit_subcommands()
         "invalid shell must exit non-zero"
     );
 }
+
+#[test]
+fn cgs_smart_flags_status_python_and_error_exit() {
+    // 1. --status --json
+    let st_out = Command::new(cgs_bin())
+        .args(["smart", "--status", "--json"])
+        .output()
+        .expect("run cgs smart --status --json");
+    assert!(
+        st_out.status.success(),
+        "cgs smart --status --json failed: {}",
+        String::from_utf8_lossy(&st_out.stderr)
+    );
+    let st_val: serde_json::Value =
+        serde_json::from_slice(&st_out.stdout).expect("valid status JSON");
+    assert_eq!(st_val["toolkit_id"], "smart");
+    assert_eq!(st_val["native_available"], true);
+
+    // 2. --python with explicit preset/z/walkers/steps/seed
+    let py_out = Command::new(cgs_bin())
+        .args([
+            "smart",
+            "--preset",
+            "local_ulirg_arp220",
+            "--z",
+            "0.018",
+            "--walkers",
+            "8",
+            "--steps",
+            "100",
+            "--seed",
+            "77",
+            "--python",
+        ])
+        .output()
+        .expect("run cgs smart --python");
+    assert!(
+        py_out.status.success(),
+        "cgs smart --python failed: {}",
+        String::from_utf8_lossy(&py_out.stderr)
+    );
+    let py_src = String::from_utf8_lossy(&py_out.stdout);
+    assert!(py_src.contains("PRESET_ID = \"local_ulirg_arp220\""));
+    assert!(py_src.contains("SEED = 77"));
+
+    // 3. Invalid preset returns non-zero exit code
+    let bad_out = Command::new(cgs_bin())
+        .args(["smart", "--preset", "nonexistent_preset"])
+        .output()
+        .expect("run cgs smart with invalid preset");
+    assert!(
+        !bad_out.status.success(),
+        "expected non-zero exit for unknown SMART preset"
+    );
+}

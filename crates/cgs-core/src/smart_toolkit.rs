@@ -8,7 +8,7 @@
 //! safe, cached, bounded-timeout local Python `SMART` bridge probe via `subprocess_probe`:
 //!
 //! - **Radiative-Transfer Template Library Synthesis**:
-//!   Three physical components on a log-spaced rest-frame grid (`0.09..1200 um`) shifted
+//!   Three physical components on a log-spaced rest-frame grid (`0.09..2500 um`) shifted
 //!   to observed frame `lambda_obs = lambda_rest * (1 + z)` with flat LambdaCDM luminosity
 //!   distance `d_L(z)` and Madau (1995) IGM Lyman-forest attenuation:
 //!   1. **Starburst (SB) RT**: Young dusty molecular-cloud continuum, Calzetti/Charlot-Fall
@@ -60,7 +60,9 @@ const OMEGA_M: f64 = 0.315;
 const OMEGA_L: f64 = 0.685;
 const C_KMS: f64 = 299_792.458;
 
-static BRIDGE_CACHE: OnceLock<Mutex<Option<(Instant, SmartBridgeStatus)>>> = OnceLock::new();
+static BRIDGE_CACHE: OnceLock<
+    Mutex<std::collections::HashMap<String, (Instant, SmartBridgeStatus)>>,
+> = OnceLock::new();
 
 /// Built-in photometric filter definition.
 #[derive(Debug, Clone, Copy)]
@@ -611,7 +613,7 @@ fn normalized_modified_blackbody_nu(lambda_rest_um: f64, temp_k: f64, beta: f64)
 }
 
 /// Exact frequency integral `int_0^inf pah_emission_template(nu) d(nu / nu_ref)` over the 7 Drude bands.
-const PAH_INTEGRAL_NORM: f64 = 2.352;
+const PAH_INTEGRAL_NORM: f64 = 2.43196;
 
 /// Modified blackbody B_nu(lambda_um, T_K) * (lambda_0 / lambda)^beta in arbitrary units
 /// normalized cleanly so numerical overflow/underflow never occurs.
@@ -1019,8 +1021,16 @@ fn validate_request(req: &SmartToolkitRequest) -> Result<(), String> {
         ));
     }
     for (idx, band) in req.photometry.iter().enumerate() {
-        if band.band.trim().is_empty() || band.band.len() > 32 {
-            return Err(format!("photometry[{idx}].band must be 1..=32 characters"));
+        if band.band.trim().is_empty()
+            || band.band.len() > 32
+            || !band
+                .band
+                .bytes()
+                .all(|b| b.is_ascii_graphic() || b == b' ')
+        {
+            return Err(format!(
+                "photometry[{idx}].band must be 1..=32 printable ASCII characters"
+            ));
         }
         if !band.flux_ujy.is_finite() || band.flux_ujy <= 0.0 || band.flux_ujy > 1.0e12 {
             return Err(format!(
@@ -1157,7 +1167,7 @@ fn log_posterior_prepared(
     if !chi2.is_finite() {
         return f64::NEG_INFINITY;
     }
-    // Weakly informative physical priors (soft star-forming main sequence regularization)
+    // Weakly informative Gaussian inclination prior centered at 52 deg (sigma = 38 deg)
     let d_inc = (theta[4] - 52.0) * (1.0 / 38.0);
     let log_prior = -0.5 * d_inc * d_inc;
     -0.5 * chi2 + log_prior
@@ -1494,9 +1504,9 @@ pub fn run_smart_toolkit(req: &SmartToolkitRequest) -> Result<SmartToolkitResult
     let aic = chi2 + 2.0 * (k_params as f64);
     let bic = chi2 + (k_params as f64) * (n_obs as f64).ln();
 
-    // 6. High-resolution RT-SED curve (rest-frame 0.09..1200 um)
+    // 6. High-resolution RT-SED curve (rest-frame 0.09..2500 um so low-z ALMA B6/B4 lie on curve)
     let log_lmin = 0.09_f64.ln();
-    let log_lmax = 1200.0_f64.ln();
+    let log_lmax = 2500.0_f64.ln();
     let d_log_l = (log_lmax - log_lmin) / ((N_SED_GRID - 1) as f64);
     let one_p_z = 1.0 + z;
     let mut sed_curve = Vec::with_capacity(N_SED_GRID);
@@ -1521,11 +1531,13 @@ pub fn run_smart_toolkit(req: &SmartToolkitRequest) -> Result<SmartToolkitResult
     let l_agn_lsun = (l_sb_lsun + l_host_lsun)
         * (best_fit.f_agn / (1.0 - best_fit.f_agn).max(0.02));
     let dust_frac = (1.0 - (-0.55 * best_fit.tau_v).exp()).clamp(0.08, 0.99);
-    let best_sin_i = best_fit.inclination_deg.clamp(0.0, 90.0).to_radians().sin();
+    let (best_sin_i, best_cos_i) = best_fit.inclination_deg.clamp(0.0, 90.0).to_radians().sin_cos();
     let host_tau_eff_best = 0.22 * best_fit.tau_v * (0.6 + 0.4 * best_sin_i);
     let host_dust_frac = (-(-host_tau_eff_best).exp_m1()).clamp(0.0, 1.0);
+    // Match agn_shape torus bolometric weight: 0.75 (warm/cool) + 0.25 * (0.35 + 0.65 * cos_i) (hot)
+    let agn_ir_frac = (0.75 + 0.25 * (0.35 + 0.65 * best_cos_i)).clamp(0.0, 1.0);
     let l_ir_lsun =
-        (l_sb_lsun * dust_frac + 0.65 * l_agn_lsun + host_dust_frac * l_host_lsun).max(1.0);
+        (l_sb_lsun * dust_frac + agn_ir_frac * l_agn_lsun + host_dust_frac * l_host_lsun).max(1.0);
 
     let f_7p0 = evaluate_prepared_ujy(&PreparedWavelength::new_with_ctx(7.0, &ctx), &best_pp).0;
     let f_14p0 = evaluate_prepared_ujy(&PreparedWavelength::new_with_ctx(14.0, &ctx), &best_pp).0;
@@ -1585,10 +1597,12 @@ fn generate_run_smart_py(
     use std::fmt::Write;
     let mut rows = String::with_capacity(phot.len() * 64);
     for p in phot {
+        let band_lit =
+            serde_json::to_string(&p.band).unwrap_or_else(|_| "\"BAND\"".to_string());
         let _ = writeln!(
             rows,
-            "    ({:?}, {:.4}, {:.5e}, {:.5e}),",
-            p.band, p.wavelength_um, p.obs_flux_ujy, p.obs_err_ujy
+            "    ({}, {:.4}, {:.5e}, {:.5e}),",
+            band_lit, p.wavelength_um, p.obs_flux_ujy, p.obs_err_ujy
         );
     }
     format!(
@@ -1745,24 +1759,71 @@ pub fn smart_bibtex() -> &'static str {
 // Bounded, Cached Local Python Bridge Probe (via subprocess_probe)
 // ---------------------------------------------------------------------------
 
+fn resolve_default_python_candidates() -> Vec<String> {
+    if let Ok(explicit) = std::env::var("CGS_PYTHON") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return vec![trimmed.to_string()];
+        }
+    }
+    for env_var in ["CGS_PYTHON_ENV", "VIRTUAL_ENV", "CONDA_PREFIX"] {
+        if let Ok(prefix) = std::env::var(env_var) {
+            let trimmed = prefix.trim();
+            if !trimmed.is_empty() {
+                let p = std::path::Path::new(trimmed);
+                let candidate = if p.is_file() {
+                    p.to_path_buf()
+                } else {
+                    #[cfg(windows)]
+                    let bin = p.join("Scripts").join("python.exe");
+                    #[cfg(not(windows))]
+                    let bin = p.join("bin").join("python");
+                    bin
+                };
+                if candidate.is_file() {
+                    return vec![candidate.to_string_lossy().into_owned()];
+                }
+            }
+        }
+    }
+    vec!["python3".to_string(), "python".to_string()]
+}
+
 pub fn detect_local_smart_bridge() -> SmartBridgeStatus {
-    let cache = BRIDGE_CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = cache.lock() {
-        if let Some((ts, ref cached)) = *guard {
-            if ts.elapsed() < BRIDGE_CACHE_TTL {
-                return cached.clone();
+    detect_local_smart_bridge_for_python(None, false)
+}
+
+pub fn detect_local_smart_bridge_for_python(
+    python_override: Option<&str>,
+    refresh: bool,
+) -> SmartBridgeStatus {
+    let candidates: Vec<String> = match python_override.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(py) => vec![py.to_string()],
+        None => resolve_default_python_candidates(),
+    };
+    let cache_key = candidates.join("|");
+    let cache = BRIDGE_CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    if !refresh {
+        if let Ok(guard) = cache.lock() {
+            if let Some((ts, cached)) = guard.get(&cache_key) {
+                if ts.elapsed() < BRIDGE_CACHE_TTL {
+                    return cached.clone();
+                }
             }
         }
     }
 
-    let status = probe_local_smart_bridge_uncached();
+    let status = probe_local_smart_bridge_uncached(&candidates);
     if let Ok(mut guard) = cache.lock() {
-        *guard = Some((Instant::now(), status.clone()));
+        if guard.len() >= 16 && !guard.contains_key(&cache_key) {
+            guard.clear();
+        }
+        guard.insert(cache_key, (Instant::now(), status.clone()));
     }
     status
 }
 
-fn probe_local_smart_bridge_uncached() -> SmartBridgeStatus {
+fn probe_local_smart_bridge_uncached(candidates: &[String]) -> SmartBridgeStatus {
     let probe_code = r#"import json
 out = {"smart": False, "emcee": False, "astropy": False, "version": None}
 for mod in ("SMART", "smart"):
@@ -1791,7 +1852,7 @@ print(json.dumps(out))
     let mut astropy_installed = false;
     let mut smart_version: Option<String> = None;
 
-    for py in ["python3", "python"] {
+    for py in candidates {
         let mut cmd = Command::new(py);
         cmd.args(["-c", probe_code]);
         if let Ok(out) = run_bounded_command_timeout(
@@ -1828,7 +1889,7 @@ print(json.dumps(out))
         emcee_installed,
         astropy_installed,
         smart_version,
-        install_command: "pip install git+https://github.com/ch-var/SMART.git emcee astropy"
+        install_command: "No pip package: install SMART from https://github.com/ch-var/SMART (not distributed on PyPI) with emcee and astropy"
             .to_string(),
         probe_note,
     }
@@ -2307,5 +2368,196 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn pah_integral_norm_matches_numerical_integration() {
+        let n = 20_000usize;
+        let ln_min = 2.5_f64.ln();
+        let ln_max = 22.0_f64.ln();
+        let d_ln = (ln_max - ln_min) / (n as f64);
+        let mut integral = 0.0;
+        for i in 0..n {
+            let l0 = (ln_min + (i as f64) * d_ln).exp();
+            let l1 = (ln_min + ((i + 1) as f64) * d_ln).exp();
+            let f0 = pah_emission_template(l0) * (30.0 / l0);
+            let f1 = pah_emission_template(l1) * (30.0 / l1);
+            integral += 0.5 * (f0 + f1) * d_ln;
+        }
+        let rel = (integral - PAH_INTEGRAL_NORM).abs() / integral;
+        assert!(
+            rel < 1.0e-4,
+            "PAH_INTEGRAL_NORM ({PAH_INTEGRAL_NORM}) differs from numerical integral ({integral:.6}) by {:.4}%",
+            rel * 100.0
+        );
+    }
+
+    #[test]
+    fn local_ulirg_arp220_sed_curve_covers_alma_bands() {
+        let preset = smart_presets()
+            .into_iter()
+            .find(|p| p.id == "local_ulirg_arp220")
+            .expect("local_ulirg_arp220 preset");
+        let res = run_smart_toolkit(&preset.request).expect("local_ulirg_arp220 run");
+        let max_obs_um = res
+            .sed_curve
+            .iter()
+            .map(|pt| pt.wavelength_obs_um)
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_obs_um >= 2000.0,
+            "Expected Arp 220 sed_curve to reach ALMA_B4 (2000 um), got {max_obs_um}"
+        );
+    }
+
+    #[test]
+    fn validate_request_rejects_out_of_range_and_control_char_inputs() {
+        let base = SmartToolkitRequest::default();
+
+        let mut bad_mstar = base.clone();
+        bad_mstar.initial_params.log10_m_star = 15.0;
+        assert!(validate_request(&bad_mstar).is_err());
+
+        let mut bad_sfr = base.clone();
+        bad_sfr.initial_params.log10_sfr = -5.0;
+        assert!(validate_request(&bad_sfr).is_err());
+
+        let mut bad_fagn = base.clone();
+        bad_fagn.initial_params.f_agn = 0.995;
+        assert!(validate_request(&bad_fagn).is_err());
+
+        let mut bad_inc = base.clone();
+        bad_inc.initial_params.inclination_deg = 95.0;
+        assert!(validate_request(&bad_inc).is_err());
+
+        let mut bad_snr = base.clone();
+        bad_snr.snr_synth = 1.0;
+        assert!(validate_request(&bad_snr).is_err());
+
+        let mut bad_burn = base.clone();
+        bad_burn.burn_in_frac = 0.8;
+        assert!(validate_request(&bad_burn).is_err());
+
+        let mut bad_steps = base.clone();
+        bad_steps.n_steps = 50;
+        assert!(validate_request(&bad_steps).is_err());
+
+        let mut too_many = base.clone();
+        too_many.photometry = (0..33)
+            .map(|i| SmartPhotometryInput {
+                band: format!("B{i}"),
+                flux_ujy: 1.0,
+                err_ujy: 0.1,
+                wavelength_um: Some(1.0 + i as f64),
+                instrument: None,
+            })
+            .collect();
+        assert!(validate_request(&too_many).is_err());
+
+        let mut bad_band = base.clone();
+        bad_band.photometry = (0..6)
+            .map(|i| SmartPhotometryInput {
+                band: if i == 0 {
+                    "F444W\nimport os".to_string()
+                } else {
+                    format!("B{i}")
+                },
+                flux_ujy: 1.0,
+                err_ujy: 0.1,
+                wavelength_um: Some(1.0 + i as f64),
+                instrument: None,
+            })
+            .collect();
+        assert!(validate_request(&bad_band).is_err());
+    }
+
+    #[test]
+    fn generate_run_smart_py_parses_in_python_with_edge_case_bands() {
+        let mut req = SmartToolkitRequest::default();
+        req.n_walkers = 8;
+        req.n_steps = 100;
+        req.photometry = [
+            ("F090W", 0.902),
+            ("F150W", 1.501),
+            ("F277W", 2.762),
+            ("F444W", 4.421),
+            ("F770W", 7.639),
+            ("BAND \"quoted\" 'test'", 15.0),
+        ]
+        .iter()
+        .map(|(b, w)| SmartPhotometryInput {
+            band: (*b).to_string(),
+            flux_ujy: 10.0,
+            err_ujy: 1.0,
+            wavelength_um: Some(*w),
+            instrument: Some("Custom".to_string()),
+        })
+        .collect();
+        let res = run_smart_toolkit(&req).expect("smart run with quoted band");
+        let py_check = Command::new("python3")
+            .args([
+                "-c",
+                "import ast, sys; ast.parse(sys.stdin.read())",
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn();
+        if let Ok(mut child) = py_check {
+            use std::io::Write;
+            if let Some(mut stdin) = child.stdin.take() {
+                stdin.write_all(res.run_smart_py.as_bytes()).unwrap();
+            }
+            let out = child.wait_with_output().unwrap();
+            assert!(
+                out.status.success(),
+                "run_smart.py failed Python ast.parse: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn detect_local_smart_bridge_for_python_respects_override_and_refresh() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "cgs-smart-bridge-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let fake_py = dir.join("fake_python.sh");
+        std::fs::write(
+            &fake_py,
+            "#!/bin/sh\necho '{\"smart\": true, \"emcee\": true, \"astropy\": true, \"version\": \"1.2.3\"}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_py, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let py_str = fake_py.to_string_lossy().into_owned();
+        let st = detect_local_smart_bridge_for_python(Some(&py_str), true);
+        assert!(st.smart_installed);
+        assert!(st.python_bridge_available);
+        assert!(st.emcee_installed);
+        assert!(st.astropy_installed);
+        assert_eq!(st.smart_version.as_deref(), Some("1.2.3"));
+        assert!(st.install_command.contains("https://github.com/ch-var/SMART"));
+
+        // Update fake script and verify refresh=true picks up new state immediately
+        std::fs::write(
+            &fake_py,
+            "#!/bin/sh\necho '{\"smart\": false, \"emcee\": false, \"astropy\": true, \"version\": null}'\n",
+        )
+        .unwrap();
+        let st_cached = detect_local_smart_bridge_for_python(Some(&py_str), false);
+        assert!(st_cached.smart_installed, "expected cached result without refresh");
+        let st_refreshed = detect_local_smart_bridge_for_python(Some(&py_str), true);
+        assert!(!st_refreshed.smart_installed, "expected refreshed result with refresh=true");
+        assert!(st_refreshed.astropy_installed);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
