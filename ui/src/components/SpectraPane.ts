@@ -95,7 +95,7 @@ import {
   type PinnedComparisonRef,
 } from '../state/comparison';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
-import { syncSwipePillIndicator } from '../lib/swipePill';
+import { disconnectSwipePillIndicator, syncSwipePillIndicator } from '../lib/swipePill';
 import {
   computeKinematics,
   getIonAtomicLine,
@@ -1471,6 +1471,9 @@ export class SpectraPane {
   private destroyed = false;
   private resizeRafId: number | null = null;
   private analysisResizeRafId: number | null = null;
+  private viewSwipePillRafId: number | null = null;
+  private sightlineFinderRafId: number | null = null;
+  private viewTablistEl: HTMLElement | null = null;
   private snapHostedBtn!: HTMLButtonElement;
   private comparePinBtn!: HTMLButtonElement;
   private compareClearBtn!: HTMLButtonElement;
@@ -4682,8 +4685,13 @@ export class SpectraPane {
     this.syncFinderControlsUi();
     this.recomputeSightlineFinder();
     void this.ensureFinderCatalogLoaded();
-    requestAnimationFrame(() => {
-      if (this.sightlineFinderOpen) {
+    if (this.sightlineFinderRafId !== null) {
+      cancelAnimationFrame(this.sightlineFinderRafId);
+      this.sightlineFinderRafId = null;
+    }
+    this.sightlineFinderRafId = requestAnimationFrame(() => {
+      this.sightlineFinderRafId = null;
+      if (!this.destroyed && this.sightlineFinderOpen) {
         this.sightlineFinderPopover.focus({ preventScroll: true });
       }
     });
@@ -5511,14 +5519,14 @@ export class SpectraPane {
     const wasHidden = this.inspectorEl.hidden;
     if (this.viewMode === 'analysis' || !this.selectedIonId) {
       this.inspectorEl.hidden = true;
-      if (!wasHidden) requestAnimationFrame(() => this.resize());
+      if (!wasHidden) this.scheduleResize();
       return;
     }
     const visible = this.getVisibleSpectra();
     const spec = visible.find((s) => s.ionId === this.selectedIonId);
     if (!spec) {
       this.inspectorEl.hidden = true;
-      if (!wasHidden) requestAnimationFrame(() => this.resize());
+      if (!wasHidden) this.scheduleResize();
       return;
     }
 
@@ -5684,7 +5692,7 @@ export class SpectraPane {
     });
 
     if (wasHidden) {
-      requestAnimationFrame(() => this.resize());
+      this.scheduleResize();
     }
   }
 
@@ -5966,14 +5974,22 @@ export class SpectraPane {
       void this.copyCaliperLatexTable();
     });
 
-    const viewTablistEl = this.el.querySelector<HTMLElement>('[data-slot="spectra-view-tablist"]');
+    this.viewTablistEl = this.el.querySelector<HTMLElement>('[data-slot="spectra-view-tablist"]');
     const syncViewSwipePill = () => {
-      const activeViewBtn = viewTablistEl?.querySelector<HTMLButtonElement>(`[data-view="${this.viewMode}"]`);
-      syncSwipePillIndicator(viewTablistEl, activeViewBtn);
+      if (this.destroyed) return;
+      const activeViewBtn = this.viewTablistEl?.querySelector<HTMLButtonElement>(`[data-view="${this.viewMode}"]`);
+      syncSwipePillIndicator(this.viewTablistEl, activeViewBtn);
     };
-    bindRovingTablist(viewTablistEl, '[data-view]');
+    bindRovingTablist(this.viewTablistEl, '[data-view]');
     if (typeof requestAnimationFrame === 'function') {
-      requestAnimationFrame(syncViewSwipePill);
+      if (this.viewSwipePillRafId !== null) {
+        cancelAnimationFrame(this.viewSwipePillRafId);
+        this.viewSwipePillRafId = null;
+      }
+      this.viewSwipePillRafId = requestAnimationFrame(() => {
+        this.viewSwipePillRafId = null;
+        syncViewSwipePill();
+      });
     } else {
       syncViewSwipePill();
     }
@@ -7341,9 +7357,11 @@ export class SpectraPane {
   }
 
   private scheduleCast(): void {
+    if (this.destroyed) return;
     if (this.pendingFrame) cancelAnimationFrame(this.pendingFrame);
     this.pendingFrame = requestAnimationFrame(() => {
       this.pendingFrame = 0;
+      if (this.destroyed) return;
       void this.castRay();
     });
   }
@@ -7863,6 +7881,7 @@ export class SpectraPane {
   }
 
   resize(): void {
+    if (this.destroyed) return;
     if (this.viewMode === 'analysis') {
       this.analysisView?.resize();
       return;
@@ -8734,6 +8753,15 @@ export class SpectraPane {
       cancelAnimationFrame(this.analysisResizeRafId);
       this.analysisResizeRafId = null;
     }
+    if (this.viewSwipePillRafId !== null) {
+      cancelAnimationFrame(this.viewSwipePillRafId);
+      this.viewSwipePillRafId = null;
+    }
+    if (this.sightlineFinderRafId !== null) {
+      cancelAnimationFrame(this.sightlineFinderRafId);
+      this.sightlineFinderRafId = null;
+    }
+    disconnectSwipePillIndicator(this.viewTablistEl);
     this.abortCtrl?.abort();
     this.abortCtrl = null;
     this.localSurveyAbort?.abort();
