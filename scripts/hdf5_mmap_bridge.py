@@ -1109,14 +1109,14 @@ def _bbox_mask(coords, bbox, periodic_box: float):
 
 
 def _estimate_r200c_kpc(
-    r_gas_kpc: "np.ndarray",
-    m_gas_msun: "np.ndarray",
+    r_gas_kpc,
+    m_gas_msun,
     gas_stride_scale: float,
     shards: list[str],
     active_shard_indices: list[int],
     coord_scale: float,
     mass_scale_msun: float,
-    center: "np.ndarray",
+    center,
     periodic_box: Optional[float],
     a: float,
     h: float,
