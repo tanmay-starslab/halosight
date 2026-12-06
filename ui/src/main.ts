@@ -6912,13 +6912,29 @@ function bootstrap(): () => void {
     activateToolkitPopout(initialToolkit, { updateUrl: false });
   }
 
-  // Auto-activate URL deep-linked Guided Science Workflow (?workflow=<id>&step=<n>)
+  // Auto-activate URL deep-linked Guided Science Workflow (?workflow=<id>&step=<n> or #workflow=...)
+  // or passively remount the active workflow stepper from persisted localStorage state.
   let hasDeepLinkedWorkflow = false;
+  let hasPersistedWorkflow = false;
   try {
+    const hasWfParam = (raw: string): boolean => {
+      const cleaned = raw.replace(/^[?#]/, '').trim();
+      return cleaned ? Boolean(new URLSearchParams(cleaned).get('workflow')?.trim()) : false;
+    };
     hasDeepLinkedWorkflow =
-      !initialToolkit && Boolean(new URLSearchParams(window.location.search).get('workflow')?.trim());
+      !initialToolkit &&
+      (hasWfParam(window.location.search) || hasWfParam(window.location.hash));
+    if (!initialToolkit && !hasDeepLinkedWorkflow && typeof localStorage !== 'undefined') {
+      const raw = localStorage.getItem('cgs.activeWorkflow');
+      if (raw) {
+        const parsed = JSON.parse(raw) as { activeWorkflowId?: unknown } | null;
+        hasPersistedWorkflow =
+          typeof parsed?.activeWorkflowId === 'string' && parsed.activeWorkflowId.trim().length > 0;
+      }
+    }
   } catch {
     hasDeepLinkedWorkflow = false;
+    hasPersistedWorkflow = false;
   }
   if (hasDeepLinkedWorkflow) {
     void import('./state/workflowEngine')
@@ -6931,11 +6947,24 @@ function bootstrap(): () => void {
           requestAnimationFrame(() => {
             launchWorkflowStep(deepLinkedWorkflow.workflow, deepLinkedWorkflow.stepIndex);
           });
+          return;
+        }
+        if (workflowEngine.getActiveWorkflow()) {
+          return ensureWorkflowStepperMounted();
         }
       })
       .catch((err: unknown) => {
         const msg = err instanceof Error ? err.message : String(err);
         showToast('Failed to load science workflow', msg);
+      });
+  } else if (hasPersistedWorkflow) {
+    void import('./state/workflowEngine')
+      .then(({ workflowEngine }) => {
+        if (!workflowEngine.getActiveWorkflow()) return;
+        return ensureWorkflowStepperMounted();
+      })
+      .catch(() => {
+        // Non-fatal: stepper mounts on demand when opening Guided Science Workflows
       });
   }
 

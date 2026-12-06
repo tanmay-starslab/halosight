@@ -35,7 +35,7 @@ var DEFAULTS = {
   tooltipsEnabled: true,
   tooltipDelayMs: 350,
   tooltipShowShortcuts: true,
-  tooltipShowPhysics: true,
+  tooltipShowPhysics: false,
   tooltipShowDetails: false,
   reducedMotion: false,
   mathTypography: "latex"
@@ -832,18 +832,9 @@ var TAURI_ORIGINS = /* @__PURE__ */ new Set([
 function isLoopbackHost(hostname) {
   return hostname === "127.0.0.1" || hostname === "localhost" || hostname === "::1" || hostname === "[::1]";
 }
-function isAllowedTooltipMessageOrigin(origin, ev) {
-  if (typeof window === "undefined" || !window.location) {
-    if (typeof origin === "string" && origin.length > 0) return false;
-    return true;
-  }
+function isAllowedTooltipOrigin(origin) {
+  if (typeof window === "undefined" || !window.location) return false;
   const expected = window.location.origin;
-  if (typeof origin !== "string" || origin.length === 0) {
-    if (typeof window.MessageEvent === "function" && ev instanceof window.MessageEvent) {
-      return false;
-    }
-    return origin === void 0;
-  }
   if (expected === "null") return origin === "null";
   if (origin === expected) return true;
   if (isLoopbackHost(window.location.hostname) && TAURI_ORIGINS.has(origin)) {
@@ -858,6 +849,19 @@ function isAllowedTooltipMessageOrigin(origin, ev) {
     }
   }
   return false;
+}
+function isAllowedTooltipMessageOrigin(origin, ev) {
+  if (typeof window === "undefined" || !window.location) {
+    if (typeof origin === "string" && origin.length > 0) return false;
+    return true;
+  }
+  if (typeof origin !== "string" || origin.length === 0) {
+    if (typeof window.MessageEvent === "function" && ev instanceof window.MessageEvent) {
+      return false;
+    }
+    return origin === void 0;
+  }
+  return isAllowedTooltipOrigin(origin);
 }
 function resolveSafePostTargetOrigin(targetUrl) {
   if (typeof window === "undefined" || !window.location) return "/";
@@ -977,17 +981,25 @@ function promoteAncestorTitles(el) {
     cur = cur.parentElement;
   }
 }
+var SINGLE_KEY_RE = /^[A-Za-z0-9?\\/\[\],.;'=`~+\-←→↑↓]$/;
+var NAMED_KEY_RE = /^(?:Esc|Escape|Space|Enter|Return|Tab|Backspace|Delete|Del|Insert|Home|End|PageUp|PageDown|Up|Down|Left|Right|ArrowUp|ArrowDown|ArrowLeft|ArrowRight|F(?:[1-9]|1[0-2]))$/i;
+var MODIFIER_PREFIX_RE = /^(?:(?:[⌘⌥⇧⌃]+|(?:Cmd|Ctrl|Control|Alt|Opt|Option|Shift|Meta|Mod|Super)\+)+)(.+)$/i;
+function isShortcutToken(token) {
+  const t = token.trim();
+  if (!t || t.length > 16) return false;
+  if (SINGLE_KEY_RE.test(t) || NAMED_KEY_RE.test(t)) return true;
+  const modMatch = t.match(MODIFIER_PREFIX_RE);
+  if (!modMatch) return false;
+  const baseKey = modMatch[1].trim();
+  return SINGLE_KEY_RE.test(baseKey) || NAMED_KEY_RE.test(baseKey);
+}
 function extractLegacyShortcut(raw) {
-  const m = raw.match(
-    /\s*\(([⌘⌥⇧⌃]?[A-Za-z0-9?\\/+,←→-]+(?:\s*(?:or|\/)\s*[⌘⌥⇧⌃]?[A-Za-z0-9?\\/+,←→-]+)?)\)\s*$/
-  );
+  const m = raw.match(/\s+\(([^()]{1,32})\)\s*$/);
   if (!m) return { text: raw, shortcut: "" };
   const candidate = m[1].trim();
   if (candidate.length > 16) return { text: raw, shortcut: "" };
-  if (/^(?:kpc|pc|Mpc|AU|dex|km\/s|CSV|PNG|UV|EUV|X-ray|HF|SSD)$/i.test(candidate)) {
-    return { text: raw, shortcut: "" };
-  }
-  if (/\d+\s+[a-z]/i.test(candidate)) {
+  const parts = candidate.split(/\s+(?:or|\/)\s+/i);
+  if (parts.length > 2 || !parts.every(isShortcutToken)) {
     return { text: raw, shortcut: "" };
   }
   const stripped = raw.slice(0, m.index).trim();
@@ -1001,16 +1013,6 @@ function parseSingleLineOrMultiline(raw, explicitPhysics, explicitShortcut, plac
     const first = lines[0];
     const parsed = explicitShortcut ? { text: first, shortcut: explicitShortcut } : extractLegacyShortcut(first);
     const shortcut = parsed.shortcut;
-    const colonMatch = parsed.text.match(/^([^:—]{2,44})(?::|\s+—\s+)\s*(.{4,})$/);
-    if (colonMatch) {
-      return {
-        title: colonMatch[1].trim(),
-        body: colonMatch[2].trim(),
-        physics: explicitPhysics,
-        shortcut,
-        placement
-      };
-    }
     if (parsed.text.length <= 54) {
       return {
         title: parsed.text,
@@ -1174,6 +1176,7 @@ var UnifiedTooltipController = class _UnifiedTooltipController {
   onBlurBound;
   onMessageBound;
   installedDoc = null;
+  verifiedParentOrigin = null;
   constructor() {
     this.onPointerEnterBound = (e) => {
       if (isElementLike(e.target)) {
@@ -1198,7 +1201,9 @@ var UnifiedTooltipController = class _UnifiedTooltipController {
     this.onMessageBound = (e) => {
       const msgEv = e;
       const data = msgEv?.data;
-      if (!data || typeof data !== "object" || data.type !== CROSS_FRAME_HIDE_MSG_TYPE) {
+      if (!data || typeof data !== "object") return;
+      const msgType = data.type;
+      if (msgType !== CROSS_FRAME_HIDE_MSG_TYPE && msgType !== "cgs-settings-sync") {
         return;
       }
       if (typeof window !== "undefined") {
@@ -1210,7 +1215,7 @@ var UnifiedTooltipController = class _UnifiedTooltipController {
         if (src) {
           const isParentOrSelf = src === window.parent || src === window;
           let isChildFrame = false;
-          if (!isParentOrSelf && typeof document !== "undefined" && typeof document.querySelectorAll === "function") {
+          if (!isParentOrSelf && msgType === CROSS_FRAME_HIDE_MSG_TYPE && typeof document !== "undefined" && typeof document.querySelectorAll === "function") {
             const frames = document.querySelectorAll("iframe");
             for (let i = 0; i < frames.length; i++) {
               if (frames[i].contentWindow === src) {
@@ -1222,16 +1227,45 @@ var UnifiedTooltipController = class _UnifiedTooltipController {
           if (!isParentOrSelf && !isChildFrame) {
             return;
           }
+          if (src === window.parent && window.parent !== window && typeof origin === "string" && origin.length > 0) {
+            this.verifiedParentOrigin = origin;
+          }
         }
       }
+      if (msgType !== CROSS_FRAME_HIDE_MSG_TYPE) return;
       this.hide();
     };
+  }
+  resolveParentPostTargetOrigin() {
+    if (typeof window !== "undefined" && window.location) {
+      try {
+        const loc = window.location;
+        const ancestorOrigin = loc.ancestorOrigins?.[0];
+        if (ancestorOrigin) {
+          const resolved = resolveSafePostTargetOrigin(ancestorOrigin);
+          if (isAllowedTooltipOrigin(resolved)) {
+            return resolved;
+          }
+        }
+      } catch {
+      }
+    }
+    const referrer = typeof document !== "undefined" ? document.referrer : "";
+    if (referrer) {
+      const resolved = resolveSafePostTargetOrigin(referrer);
+      if (isAllowedTooltipOrigin(resolved)) {
+        return resolved;
+      }
+    }
+    if (this.verifiedParentOrigin && isAllowedTooltipOrigin(this.verifiedParentOrigin)) {
+      return this.verifiedParentOrigin;
+    }
+    return resolveSafePostTargetOrigin(null);
   }
   broadcastHideToChildFrames() {
     if (typeof window !== "undefined" && window.parent && window.parent !== window) {
       try {
-        const referrer = typeof document !== "undefined" ? document.referrer : "";
-        const parentOrigin = resolveSafePostTargetOrigin(referrer || null);
+        const parentOrigin = this.resolveParentPostTargetOrigin();
         window.parent.postMessage({ type: CROSS_FRAME_HIDE_MSG_TYPE }, parentOrigin);
       } catch {
       }
@@ -1327,9 +1361,35 @@ var UnifiedTooltipController = class _UnifiedTooltipController {
             if (this.visible && this.activeAnchor === rec.target) {
               this.renderForAnchor(this.activeAnchor);
             }
+          } else if (rec.type === "attributes" && (rec.attributeName === "disabled" || rec.attributeName === "hidden" || rec.attributeName === "data-tip-ignore") && isElementLike(rec.target)) {
+            const affectsActive = this.activeAnchor !== null && (this.activeAnchor === rec.target || typeof rec.target.contains === "function" && rec.target.contains(this.activeAnchor));
+            if (affectsActive && this.activeAnchor) {
+              const target = rec.target;
+              const anchor = this.activeAnchor;
+              if (rec.attributeName === "data-tip-ignore" && (target.hasAttribute("data-tip-ignore") || anchor.hasAttribute("data-tip-ignore"))) {
+                this.hide();
+              } else if (rec.attributeName === "hidden" && (target.hasAttribute("hidden") || target.hidden === true || anchor.hasAttribute("hidden") || anchor.hidden === true)) {
+                this.hide();
+              } else if (rec.attributeName === "disabled" && (rec.target === this.activeAnchor || rec.target.tagName.toUpperCase() === "FIELDSET") && (target.hasAttribute("disabled") || target.disabled === true || anchor.hasAttribute("disabled") || anchor.disabled === true)) {
+                this.hide();
+              }
+            }
           } else if (rec.type === "attributes" && rec.attributeName === "aria-expanded" && isElementLike(rec.target)) {
             if (this.visible && this.activeAnchor === rec.target && anchorPopupOpen(this.activeAnchor)) {
               this.hide();
+            }
+          } else if (rec.type === "attributes" && (rec.attributeName === "disabled" || rec.attributeName === "hidden" || rec.attributeName === "data-tip-ignore") && isElementLike(rec.target)) {
+            const affectsActive = this.activeAnchor !== null && (this.activeAnchor === rec.target || typeof rec.target.contains === "function" && rec.target.contains(this.activeAnchor));
+            if (affectsActive && this.activeAnchor) {
+              const target = rec.target;
+              const anchor = this.activeAnchor;
+              if (rec.attributeName === "data-tip-ignore" && (target.hasAttribute("data-tip-ignore") || anchor.hasAttribute("data-tip-ignore"))) {
+                this.hide();
+              } else if (rec.attributeName === "hidden" && (target.hasAttribute("hidden") || target.hidden === true || anchor.hasAttribute("hidden") || anchor.hidden === true)) {
+                this.hide();
+              } else if (rec.attributeName === "disabled" && (rec.target === this.activeAnchor || rec.target.tagName.toUpperCase() === "FIELDSET") && (target.hasAttribute("disabled") || target.disabled === true || anchor.hasAttribute("disabled") || anchor.disabled === true)) {
+                this.hide();
+              }
             }
           } else if (rec.type === "attributes" && (rec.attributeName === "data-tooltip" || rec.attributeName === "data-tip" || rec.attributeName === "data-tip-title" || rec.attributeName === "data-tip-physics" || rec.attributeName === "data-tip-shortcut" || rec.attributeName === "data-tip-placement") && isElementLike(rec.target)) {
             if (rec.attributeName === "data-tooltip") {
@@ -1363,7 +1423,10 @@ var UnifiedTooltipController = class _UnifiedTooltipController {
           "data-tip-physics",
           "data-tip-shortcut",
           "data-tip-placement",
-          "aria-expanded"
+          "data-tip-ignore",
+          "aria-expanded",
+          "disabled",
+          "hidden"
         ]
       });
     }
@@ -1515,8 +1578,14 @@ var UnifiedTooltipController = class _UnifiedTooltipController {
   }
   handleFocusOut(e) {
     if (!this.activeAnchor) return;
+    const target = e.target;
+    const fromAnchor = !target || target === this.activeAnchor || typeof this.activeAnchor.contains === "function" && this.activeAnchor.contains(target) || findTooltipAnchor(target) === this.activeAnchor;
+    const fromTooltip = Boolean(
+      this.el && target && (target === this.el || typeof this.el.contains === "function" && this.el.contains(target))
+    );
+    if (!fromAnchor && !fromTooltip) return;
     const related = e.relatedTarget;
-    if (related && typeof this.activeAnchor.contains === "function" && this.activeAnchor.contains(related)) {
+    if (related && (typeof this.activeAnchor.contains === "function" && this.activeAnchor.contains(related) || findTooltipAnchor(related) === this.activeAnchor || this.el && typeof this.el.contains === "function" && this.el.contains(related))) {
       return;
     }
     this.hide();
@@ -1632,17 +1701,14 @@ var UnifiedTooltipController = class _UnifiedTooltipController {
         break;
       }
     }
-    let clampedLeft = Math.max(
-      VIEWPORT_MARGIN,
-      Math.min(vw - tipW - VIEWPORT_MARGIN, Math.round(pos.left))
-    );
+    const maxLeft = Math.max(VIEWPORT_MARGIN, vw - tipW - VIEWPORT_MARGIN);
+    const maxTop = Math.max(VIEWPORT_MARGIN, vh - tipH - VIEWPORT_MARGIN);
+    let clampedLeft = Math.max(VIEWPORT_MARGIN, Math.min(maxLeft, Math.round(pos.left)));
     if (chosenSide === "right") {
-      clampedLeft = Math.max(rect.right + 6, Math.min(vw - tipW - VIEWPORT_MARGIN, Math.round(pos.left)));
+      clampedLeft = Math.max(rect.right + 6, Math.min(maxLeft, Math.round(pos.left)));
+      clampedLeft = Math.min(maxLeft, clampedLeft);
     }
-    const clampedTop = Math.max(
-      VIEWPORT_MARGIN,
-      Math.min(vh - tipH - VIEWPORT_MARGIN, Math.round(pos.top))
-    );
+    const clampedTop = Math.max(VIEWPORT_MARGIN, Math.min(maxTop, Math.round(pos.top)));
     this.el.setAttribute("data-placement", chosenSide);
     this.el.style.left = `${Math.round(clampedLeft / zoom)}px`;
     this.el.style.top = `${Math.round(clampedTop / zoom)}px`;
@@ -1698,6 +1764,7 @@ var UnifiedTooltipController = class _UnifiedTooltipController {
       }
     }
     this.installedDoc = null;
+    this.verifiedParentOrigin = null;
     this.installed = false;
   }
 };

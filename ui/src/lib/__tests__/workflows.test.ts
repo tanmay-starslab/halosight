@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { readFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
+import { readdirSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import {
@@ -11,8 +12,10 @@ import {
   SCIENCE_WORKFLOWS,
   SUPPORTED_WORKFLOW_ACTION_IDS,
   WORKFLOW_CATEGORIES,
+  WORKFLOW_STORAGE_KEY,
   WorkflowEngine,
 } from '../../state/workflowEngine';
+import { setupDom } from '../../test/domHarness';
 
 const FORBIDDEN_MIDDLE_DOTS = /[\u00b7\u2022]/;
 const RAW_LATEX_DOLLAR_RE = /\$[^$\n]+\$/;
@@ -185,7 +188,11 @@ describe('Guided Science Workflows v2 — 10 Scale-Ladder Pipelines & Integrity 
       });
 
       assert.ok(py.startsWith('#!/usr/bin/env python3\n'));
-      assert.ok(py.includes('from cgs_client import StudioClient'));
+      assert.ok(py.includes('from cgs_client import CgsClient'));
+      assert.ok(py.includes('with CgsClient(base_url=API_BASE) as client:'));
+      assert.equal(py.includes('StudioClient'), false, `${wf.id} must not reference non-existent StudioClient`);
+      assert.equal(py.includes('client.get('), false, `${wf.id} must not call non-existent client.get()`);
+      assert.equal(py.includes('client.post('), false, `${wf.id} must not call non-existent client.post()`);
       assert.ok(py.includes(`Workflow  : ${wf.title} (${wf.id})`));
       assert.ok(py.includes(`References: ${wf.citations.join('; ')}`));
       assert.ok(py.includes(`def run_workflow() -> None:`));
@@ -200,6 +207,82 @@ describe('Guided Science Workflows v2 — 10 Scale-Ladder Pipelines & Integrity 
         );
       });
     }
+  });
+
+  it('validates exported Python syntax, real CgsClient signatures, cgs-server routes, and /docs SDK snippet', () => {
+    const repoRoot = resolve(process.cwd(), '..');
+    const serverDir = resolve(repoRoot, 'crates', 'cgs-server', 'src');
+    const serverRoutes = new Set<string>();
+    for (const file of readdirSync(serverDir)) {
+      if (!file.endsWith('.rs')) continue;
+      const src = readFileSync(resolve(serverDir, file), 'utf8');
+      for (const m of src.matchAll(/"(\/api\/[a-zA-Z0-9/_:{}-]+)"/g)) {
+        serverRoutes.add(m[1]);
+      }
+    }
+
+    const scripts = SCIENCE_WORKFLOWS.map((wf) => ({
+      id: wf.id,
+      code: exportWorkflowPython(wf.id, {
+        objectId: 'tng50-488530',
+        objectName: 'TNG50-1 #488530',
+        scale: wf.targetScale,
+        suite: 'IllustrisTNG',
+        redshift: 0.25,
+        bKpc: 55.0,
+        activeField: 'OVI',
+        apiBase: 'http://127.0.0.1:8795',
+      }),
+    }));
+
+    for (const { id, code } of scripts) {
+      const apiRoutes = Array.from(code.matchAll(/api_(?:get|post)\(\s*"([^"]+)"/g), (m) => m[1]);
+      for (const route of apiRoutes) {
+        assert.ok(
+          serverRoutes.has(route),
+          `workflow ${id} references unknown cgs-server route '${route}'`,
+        );
+      }
+    }
+
+    const pyCheck = `
+import ast, inspect, json, sys
+from cgs_client import CgsClient
+
+payload = json.loads(sys.stdin.read())
+client_methods = {name for name, _ in inspect.getmembers(CgsClient, predicate=callable)}
+
+for item in payload:
+    wf_id = item["id"]
+    tree = ast.parse(item["code"], filename=f"{wf_id}.py")
+    for node in ast.walk(tree):
+        if isinstance(node, ast.ImportFrom) and node.module == "cgs_client":
+            for alias in node.names:
+                assert alias.name == "CgsClient", f"{wf_id}: unexpected import {alias.name}"
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute):
+            if isinstance(node.func.value, ast.Name) and node.func.value.id == "client":
+                method = node.func.attr
+                assert method in client_methods, f"{wf_id}: missing CgsClient.{method}"
+                sig = inspect.signature(getattr(CgsClient, method))
+                params = sig.parameters
+                has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+                if not has_varkw:
+                    for kw in node.keywords:
+                        if kw.arg is not None:
+                            assert kw.arg in params, f"{wf_id}: CgsClient.{method} has no kwarg {kw.arg}"
+`;
+    execFileSync('python3', ['-c', pyCheck], {
+      cwd: repoRoot,
+      env: { ...process.env, PYTHONPATH: resolve(repoRoot, 'python', 'cgs_client') },
+      input: JSON.stringify(scripts),
+      encoding: 'utf8',
+    });
+
+    const docsHtml = readFileSync(resolve(repoRoot, 'docs-site', 'index.html'), 'utf8');
+    assert.ok(docsHtml.includes('cgs.toolkit_run("voigtfit"'));
+    assert.ok(docsHtml.includes('cgs.embed(height=640)'));
+    assert.equal(docsHtml.includes('run_toolkit('), false);
+    assert.equal(docsHtml.includes('jupyter_widget('), false);
   });
 
   it('resolves deep-link ?workflow=<id> and ?workflow=<id>&step=<n> cleanly for all 10 IDs', () => {
@@ -314,5 +397,65 @@ describe('Guided Science Workflows v2 — 10 Scale-Ladder Pipelines & Integrity 
     ] as const) {
       assert.ok(allActions.has(requiredAction), `expected action '${requiredAction}' to be covered by a workflow`);
     }
+  });
+
+  it('preserves saved step progress on ?workflow=<id> without &step=, supports #workflow= deep-links, and preserves history.state', () => {
+    const ctx = setupDom({ url: 'http://127.0.0.1:8790/?workflow=cgm-absorber-paper' });
+    try {
+      const historyState = { customScroll: 42 };
+      let replacedState: unknown = Symbol('unset');
+      ctx.window.history.replaceState = ((state: unknown, _title: string, url?: string | URL | null) => {
+        replacedState = state;
+        if (typeof url === 'string') {
+          ctx.window.location.href = url;
+        }
+      }) as History['replaceState'];
+      Object.defineProperty(ctx.window.history, 'state', {
+        configurable: true,
+        get: () => historyState,
+      });
+
+      // 1. Persisted active workflow at stepIndex 2 must be preserved when &step= is omitted
+      ctx.window.localStorage.setItem(
+        WORKFLOW_STORAGE_KEY,
+        JSON.stringify({
+          activeWorkflowId: 'cgm-absorber-paper',
+          currentStepIndex: 2,
+          completedStepsByWorkflow: { 'cgm-absorber-paper': ['cast-spectra'] },
+          updatedAt: Date.now(),
+        }),
+      );
+      const engine = new WorkflowEngine();
+      const resumed = engine.applyUrlDeepLink('?workflow=cgm-absorber-paper', '');
+      assert.ok(resumed);
+      assert.equal(resumed.explicitStep, false);
+      assert.equal(resumed.stepIndex, 2);
+      assert.equal(engine.getState().currentStepIndex, 2);
+      assert.deepEqual(replacedState, historyState, 'syncWorkflowUrl must preserve window.history.state');
+
+      // 2. When workflow is not currently active, ?workflow=<id> without &step= resumes at first incomplete step
+      engine.closeActiveWorkflow();
+      const fromCompleted = engine.applyUrlDeepLink('?workflow=cgm-absorber-paper', '');
+      assert.ok(fromCompleted);
+      assert.equal(fromCompleted.explicitStep, false);
+      assert.equal(fromCompleted.stepIndex, 1);
+
+      // 3. Explicit &step= overrides saved step index, and #workflow= hash deep-links work
+      const explicitHash = engine.applyUrlDeepLink('', '#workflow=highz-igm-eor-frb&step=2');
+      assert.ok(explicitHash);
+      assert.equal(explicitHash.workflow.id, 'highz-igm-eor-frb');
+      assert.equal(explicitHash.explicitStep, true);
+      assert.equal(explicitHash.stepIndex, 1);
+      assert.equal(engine.getState().currentStepIndex, 1);
+    } finally {
+      ctx.teardown();
+    }
+  });
+
+  it('hydrates both ?workflow=/#workflow= deep-links and persisted cgs.activeWorkflow stepper on boot in main.ts', () => {
+    const mainSrc = readFileSync(resolve(process.cwd(), 'src', 'main.ts'), 'utf8');
+    assert.match(mainSrc, /hasWfParam\(window\.location\.search\)\s*\|\|\s*hasWfParam\(window\.location\.hash\)/);
+    assert.match(mainSrc, /localStorage\.getItem\('cgs\.activeWorkflow'\)/);
+    assert.match(mainSrc, /ensureWorkflowStepperMounted\(\)/);
   });
 });

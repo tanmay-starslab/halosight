@@ -1,6 +1,7 @@
 import {
   API_BASE,
   fetchHostedCatalog,
+  isPreferLocalOfflinePacksEnabled,
   selectHostedSightlineEntry,
   toServerAssetUrl,
   type HostedSightlineEntry,
@@ -1250,6 +1251,8 @@ export class Viewport3D {
       catalog_url: obj.baseUrl ? `${obj.baseUrl}catalog.json` : null,
       galaxy_name: obj.name,
       object_id: obj.id,
+      raw_id: obj.rawId ?? null,
+      prefer_local: isPreferLocalOfflinePacksEnabled() ? '1' : '0',
       scale: obj.scale,
       suite: obj.suite,
       box_size: obj.boxSize,
