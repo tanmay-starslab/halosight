@@ -27,11 +27,11 @@
 
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/readme/hero-dark.jpg">
-    <img src="docs/readme/hero-light.jpg" alt="HaloSight 3D View: FIRE-2 halo m12f face-on, hydrogen column density with g, r, i stars" width="960">
+    <source srcset="docs/readme/hero-gas-orbit.webp" type="image/webp">
+    <img src="docs/readme/hero-gas-orbit-poster.jpg" alt="HaloSight 3D View: orbiting FIRE-2 halo m12f, hydrogen column density with resolved g, r, i stars and dust" width="960">
   </picture>
   <br>
-  <sub>FIRE-2 m12f, face-on. Hydrogen column density with resolved stars, rendered in the app.</sub>
+  <sub>FIRE-2 m12f, 3D orbit. Hydrogen column density with resolved stars and dust.</sub>
 </p>
 
 <p align="center"><em>Under active development. Feedback and pull requests are welcome.</em></p>
