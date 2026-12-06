@@ -144,14 +144,22 @@ against the public key built into the app before it is installed. Builds without
 builds, or releases made before the key was set) show a download link to the installer for your
 OS and CPU instead.
 
-The release workflow (`.github/workflows/release.yml`) turns on signed updater artifacts only when
-both of these are set in the repository settings:
+The release workflow (`.github/workflows/release.yml`) **requires** signed updater artifacts by
+default and **fails closed** when `TAURI_SIGNING_PRIVATE_KEY` or `TAURI_UPDATER_PUBKEY` is
+missing, empty, or partially configured (only one set):
 
 | Name | Kind | Value |
 | :--- | :--- | :--- |
 | `TAURI_SIGNING_PRIVATE_KEY` | Actions secret | Contents of the private key file |
 | `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` | Actions secret | Its password (leave unset if none) |
 | `TAURI_UPDATER_PUBKEY` | Actions variable | Contents of the `.pub` file |
+| `TAURI_ALLOW_UNSIGNED_RELEASE` | Actions variable | Optional (`true`) to allow unsigned builds when both signing keys are intentionally unset |
+
+To build installers without signed updater artifacts (`latest.json`/`.sig`) when both signing
+keys are unset, opt out explicitly by dispatching `.github/workflows/release.yml` with
+`allow_unsigned: true` or setting repository variable `TAURI_ALLOW_UNSIGNED_RELEASE=true`. Partial
+signing configuration (one key set without the other) always fails even when `allow_unsigned` is
+enabled.
 
 Generate the key pair once, on your own machine, and never commit it:
 
@@ -172,11 +180,17 @@ updates in place.
 macOS builds are ad-hoc signed, so a manual install still needs `xattr -cr /Applications/HaloSight.app`.
 Removing that step requires a paid Apple Developer ID certificate and notarization
 (`APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_ID`,
-`APPLE_PASSWORD`, `APPLE_TEAM_ID` passed to `tauri-action`). This is not set up.
+`APPLE_PASSWORD`, `APPLE_TEAM_ID` passed to `tauri-action`). Windows Authenticode signing
+(`bundle.windows.certificateThumbprint` / signing secrets) is likewise not yet configured.
 
 ### Release checks
 
 `release.yml` runs only for a `v*` tag that equals `v` plus the `src-tauri/tauri.conf.json` version,
-or for a manual run from `main`. It runs the full CI suite first, refuses to rebuild a release that
-is already published (bump the version instead), keeps the release as a draft until every platform
-has built, and uploads `SHA256SUMS` before publishing. The guards live in `scripts/release_checks.py`.
+or for a manual run from `main` (failing if an existing tag points to a different commit). It runs
+the full CI suite first, refuses to rebuild a release that is already published (bump the version
+instead), prunes any stale assets when re-running on an existing draft, checks the Linux binary
+`glibc` floor before upload and over extracted packages, validates standalone platform installers,
+updater signatures, and `python/cgs_client` distributions, keeps the release as a draft until
+every platform has built, and emits `SHA256SUMS`, an SPDX SBOM, and SLSA build provenance
+attestations before publishing. The guards live in `scripts/release_checks.py` and
+`scripts/verify_release_readiness.py`.
