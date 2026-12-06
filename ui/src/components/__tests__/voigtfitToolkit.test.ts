@@ -3,9 +3,11 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import {
+  DEFAULT_VOIGTFIT_LINES,
   VOIGTFIT_PRESET_IDS,
   defaultVoigtfitRequest,
   fmtFinite,
+  parseVoigtfitObservedLines,
 } from '../VoigtfitToolkitModal';
 import { LABS_HUB_CATALOG } from '../LabsHubModal';
 import { getToolkitById, normalizeToolkitId } from '../../lib/toolkitRegistry';
@@ -53,14 +55,60 @@ describe('VoigtfitToolkitModal configuration, registration, icon, and UI invaria
   it('shows bound and fixed values without error bars, exports CSV, and does not claim a Python run', () => {
     const modalSrc = src('components/VoigtfitToolkitModal.ts');
     assert.match(modalSrc, /c\.at_bound\?\.includes\(name\)/);
+    assert.match(modalSrc, /pm\(c,\s*'b_turb_kms',\s*c\.b_turb_kms,\s*c\.b_turb_err_kms\)/);
     assert.match(modalSrc, /c\.log_t_fixed === true/);
     assert.match(modalSrc, /termination === 'stalled'/);
     assert.match(modalSrc, /data-vf-tab="csv"/);
     assert.match(modalSrc, /exportTab === 'csv'\) return this\.lastResult\.csv_table/);
     assert.match(modalSrc, /voigtfit_components\.csv/);
+    assert.match(modalSrc, /\/api\/toolkits\/voigtfit\/upstream/);
+    assert.match(modalSrc, /id="vf-line-picker"/);
+    assert.match(modalSrc, /id="vf-upload-btn"/);
+    assert.match(modalSrc, /id="vf-run-upstream"/);
+    assert.match(modalSrc, /id="vf-upstream-card"/);
     assert.ok(!modalSrc.includes('Rust + Python VoigtFit'), 'badge must not claim the fit ran in Python');
     // The results column is a flex column; without flex-shrink: 0 the table collapsed to 2px.
     assert.match(modalSrc, /\.vf-tk-table-wrap \{[^}]*flex-shrink: 0;/);
+  });
+
+  it('parses observed wavelength and velocity spectra into uniform observed_lines windows', () => {
+    // 1. Wavelength-axis spectrum covering CIV 1548 and CIV 1550 at z = 0.13
+    const z = 0.13;
+    const rows: string[] = ['# wavelength_A flux err'];
+    for (let lam = 1746.0; lam <= 1756.0; lam += 0.05) {
+      rows.push(`${lam.toFixed(4)} 0.95 0.03`);
+    }
+    const parsedWl = parseVoigtfitObservedLines(
+      rows.join('\n'),
+      ['CIV_1548', 'CIV_1550', 'HI_1215'],
+      DEFAULT_VOIGTFIT_LINES,
+      z,
+      200,
+    );
+    assert.equal(parsedWl.isWavelength, true);
+    assert.deepEqual(parsedWl.matchedTags, ['CIV_1548', 'CIV_1550']);
+    assert.equal(parsedWl.observed.length, 2);
+    for (const obs of parsedWl.observed) {
+      assert.ok(obs.vel_kms.length >= 40 && obs.vel_kms.length <= 1200);
+      const dv0 = obs.vel_kms[1] - obs.vel_kms[0];
+      assert.ok(dv0 > 0);
+      for (let i = 2; i < obs.vel_kms.length; i++) {
+        assert.ok(Math.abs(obs.vel_kms[i] - obs.vel_kms[i - 1] - dv0) < 1e-6);
+      }
+    }
+
+    // 2. Velocity-axis CSV spectrum maps to the first selected transition
+    const velRows = Array.from({ length: 60 }, (_, i) => `${-150 + i * 5},0.92,0.04`).join('\n');
+    const parsedVel = parseVoigtfitObservedLines(
+      velRows,
+      ['HI_1215'],
+      DEFAULT_VOIGTFIT_LINES,
+      0.0,
+      200,
+    );
+    assert.equal(parsedVel.isWavelength, false);
+    assert.deepEqual(parsedVel.matchedTags, ['HI_1215']);
+    assert.equal(parsedVel.observed[0].vel_kms.length, 60);
   });
 
   it('formats finite and non-finite KPI values safely', () => {

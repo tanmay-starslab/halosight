@@ -45,7 +45,7 @@ import {lodWindow, strictPatch} from "../../cgm/js/raymarch.js";
 import {makeLoader, HostError, fetchText} from "./vizload.js?v=20261124c";
 import {preset as tfPreset, encodeTF, decodeTF, buildTF, tfUniforms, defaultWRef, histogram2D, GMAX_DEFAULT, THOR, NELSON16, TF_W, TF_H} from "./tf.js?v=20261124c";
 import {createTfEditor, histCodes, histWindow} from "./tfeditor.js?v=20261124c";
-import {initTips} from "./tips.js?v=20261124c";
+import {installUnifiedTooltip} from "./unifiedTooltip.js?v=20261124c";
 import {sfx} from "./uisound.js?v=20261124c";
 import {attachRenderStudioParity} from "../../cgm/js/renderStudioCompat.js";
 
@@ -519,7 +519,7 @@ let ENGINE = null;   // Promise<viewer>: the one engine of this page (see the AP
 export function current() { return ENGINE; }
 function engine(app, opts) { if (!ENGINE) ENGINE = create(app, opts).catch(x => { ENGINE = null; throw x; }); return ENGINE; }
 export async function mount(root, app, opts = {}) {
-  initTips(); const v = await engine(app, opts); v._attachFull(root, opts); await v._start(opts.species); return v;
+  installUnifiedTooltip(); const v = await engine(app, opts); v._attachFull(root, opts); await v._start(opts.species); return v;
 }
 export async function mountThumb(host, app, opts = {}) {
   const v = await engine(app, opts), t = v._attachThumb(host, opts); v._start(opts.species).catch(() => {}); return t;

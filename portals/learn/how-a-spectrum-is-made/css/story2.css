@@ -108,8 +108,6 @@ html:not(.no-gl-scrim) #stage>.scrim-top,html:not(.no-gl-scrim) #stage>.scrim-bo
 .rail-tip{position:absolute;bottom:100%;transform:translateX(-50%);margin-bottom:6px;padding:6px 9px;border-radius:8px;white-space:nowrap;
   font:400 12px/1.2 var(--mono);color:var(--sky-ink);background:var(--glass-solid);border:1px solid var(--glass-edge);pointer-events:none}
 .rail-odo{font:400 var(--mono-px,12px)/1.5 var(--mono);color:var(--sky-muted);white-space:nowrap;text-align:right;font-variant-numeric:tabular-nums}
-.rail-odo[data-tooltip]:focus-visible::after,.rail-odo[data-tooltip]:hover::after{content:attr(data-tooltip);position:absolute;right:0;bottom:100%;margin-bottom:6px;padding:6px 9px;border-radius:8px;
-  white-space:nowrap;background:var(--glass-solid);border:1px solid var(--glass-edge);color:var(--sky-ink)}
 
 /* ---- plaque: moving label, so no glass (DESIGN §8.4) ---- */
 .plaque{padding:5px 10px 6px;border-left:2px solid var(--phase-hue);background:rgba(4,5,10,.72);border-radius:0 8px 8px 0;
