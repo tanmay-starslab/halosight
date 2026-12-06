@@ -566,7 +566,6 @@ fn canonical_pip_package(id: &str) -> &'static str {
         "xspec" => "pyxspec",
         "camb-class" => "camb",
         "smart" => "smart-astro",
-        "thor" => "thor-orbit",
         "arepo-sublink" => "illustris_python",
         "athena" => "athena-read",
         "enzo-grackle" => "pygrackle",
@@ -640,7 +639,15 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
             };
             let is_binary = matches!(
                 *id,
-                "cloudy" | "vpfit" | "skirt" | "radmc3d" | "galfit" | "xspec" | "rockstar" | "rascas"
+                "cloudy"
+                    | "vpfit"
+                    | "skirt"
+                    | "radmc3d"
+                    | "galfit"
+                    | "xspec"
+                    | "rockstar"
+                    | "rascas"
+                    | "thor"
             );
             let (install_cmd, upgrade_cmd, mamba_cmd) = match *id {
                 "powderday" => (
@@ -670,6 +677,14 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
                     "pip install halotools halomod".to_string(),
                     "pip install --upgrade halotools halomod".to_string(),
                     format!("mamba install -c conda-forge {pip_package}"),
+                ),
+                "thor" => (
+                    "No pip package: build THOR from source (https://github.com/cbyrohl/thor)"
+                        .to_string(),
+                    "No pip package: build THOR from source (https://github.com/cbyrohl/thor)"
+                        .to_string(),
+                    "No pip package: build THOR from source (https://github.com/cbyrohl/thor)"
+                        .to_string(),
                 ),
                 "smart" => (
                     "No pip package: install SMART from https://github.com/ch-var/SMART (not distributed on PyPI)".to_string(),
@@ -1697,5 +1712,22 @@ mod tests {
                 .unwrap_or_else(|| panic!("{sampler} missing from catalog"));
             assert_eq!(package_group(pkg), Some("cgm"));
         }
+    }
+
+    #[test]
+    fn r27_thor_fallback_status_is_binary_without_thor_orbit() {
+        let fb = fallback_status("python3", "offline".to_string());
+        let thor = fb
+            .packages
+            .iter()
+            .find(|p| p.id == "thor")
+            .expect("thor missing from fallback catalog");
+        assert_eq!(thor.kind, "binary");
+        assert_eq!(thor.pip_package, "thor");
+        assert_eq!(thor.binary_name.as_deref(), Some("thor"));
+        assert!(!thor.install_cmd.contains("thor-orbit"));
+        assert!(!thor.upgrade_cmd.contains("thor-orbit"));
+        assert!(!thor.mamba_cmd.contains("thor-orbit"));
+        assert!(thor.install_cmd.contains("cbyrohl/thor"));
     }
 }
