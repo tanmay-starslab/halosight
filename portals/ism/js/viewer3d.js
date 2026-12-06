@@ -680,7 +680,7 @@ async function create(app, opts = {}) {
      and on a DPR ≥ 1.5 screen its multisampled backbuffer is large while the aliasing is hardly visible); the pixel ratio
      is re-read on resize / DPR change, and exact frames drop to exactPR when they measure slower than EXACT_MS */
   const AA = (devicePixelRatio || 1) < 1.5;
-  const renderer = new T.WebGLRenderer({canvas, antialias: AA, alpha: false, powerPreference: "high-performance"});
+  const renderer = new T.WebGLRenderer({canvas, antialias: AA, alpha: false, preserveDrawingBuffer: true, powerPreference: "high-performance"});
   renderer.outputColorSpace = T.LinearSRGBColorSpace; renderer.setClearColor(new T.Color(BG), 1);
   const gl0 = renderer.getContext?.(), dbg0 = gl0?.getExtension?.("WEBGL_debug_renderer_info");
   const isSoftGL = /SwiftShader|llvmpipe|softpipe|lavapipe|Software|Basic Render Driver/i.test(String((dbg0 ? gl0.getParameter(dbg0.UNMASKED_RENDERER_WEBGL) : gl0?.getParameter?.(gl0.RENDERER)) || ""));

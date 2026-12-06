@@ -686,6 +686,8 @@ export function attachRenderStudioParity(ctx) {
     buildStudioLutBytes,
     setStudioOverlays,
     compositePostFxToCanvas,
+    blitMat,
+    getPostFxState: () => ({ ...studioPostFx }),
     setStars: setStarsCompat,
     hasShaderPostFx,
     renderWithPostFx,
