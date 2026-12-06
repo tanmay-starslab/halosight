@@ -86,6 +86,7 @@ export function attachRenderStudioParity(ctx) {
     getDiskBasis,
     getStageEl,
     syncNearPlane,
+    adaptiveCtl = null,
   } = ctx;
 
   // 1. Add uClipMin/uClipMax and uStarCrisp/uStarBloom uniforms & shader patches
@@ -605,7 +606,9 @@ export function attachRenderStudioParity(ctx) {
       if (v.quality === "draft") studioQualitySpv = 0.65;
       else if (v.quality === "ultra") studioQualitySpv = 2.2;
       else if (v.quality === "balanced") studioQualitySpv = null;
-      if (studioQualitySpv !== null && U?.uSpv) U.uSpv.value = studioQualitySpv;
+      if (studioQualitySpv !== null && U?.uSpv) {
+        U.uSpv.value = adaptiveCtl ? adaptiveCtl.clampExactSpv(studioQualitySpv) : studioQualitySpv;
+      }
       if (RM?.lutTex?.image?.data && typeof lut === "function") {
         const curLast = getLastCmap ? getLastCmap() : null;
         const hasCustomTransform =
@@ -794,6 +797,7 @@ export function createViewerParityMethods(ctx) {
     emission,
     studioParity,
     getCamera,
+    onMovieActiveChange,
   } = ctx;
 
   function compareUnitFamily(key, isEmis) {
@@ -1157,6 +1161,7 @@ export function createViewerParityMethods(ctx) {
     const apply = () => {
       if (getSpinRaf()) { cancelAnimationFrame(getSpinRaf()); clearSpinRaf(); }
       studioParity?.setMovieQualitySuspend?.(true);
+      onMovieActiveChange?.(true);
       setMovieH(h);
       renderer.setPixelRatio(1);
       renderer.setSize(w, h, false);
@@ -1215,6 +1220,7 @@ export function createViewerParityMethods(ctx) {
     movieGen++;
     setMovieH(0);
     studioParity?.setMovieQualitySuspend?.(false);
+    onMovieActiveChange?.(false);
     if (!movieSaved || getDisposed()) {
       movieSaved = null;
       return;

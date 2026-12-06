@@ -116,6 +116,7 @@ impl SimCodeKind {
         // two groups alone must not match SWIFT).
         if has_prov_word("swift")
             || (has_group("Units") && has_group("Cosmology") && has_field("SmoothingLengths"))
+            || (has_field("Densities") && has_field("SmoothingLengths"))
             || has_field("InternalEnergies")
             || has_field("MetalMassFractions")
             || has_field("SmoothedMetalMassFractions")
@@ -465,8 +466,6 @@ impl FieldAliasTable {
             vec![
                 "PartType0/ElectronAbundance",
                 "ElectronAbundance",
-                "PartType0/ElectronNumberDensities",
-                "ElectronNumberDensities",
                 "ElectronFraction",
                 "ne",
                 "xe",
@@ -1117,5 +1116,43 @@ mod tests {
             assert!(!aliases.contains(&"PartType0/ElementAbundance/Hydrogen"));
             assert!(!aliases.contains(&"ElementAbundance/Hydrogen"));
         }
+    }
+
+    #[test]
+    fn test_swift_excludes_dimensional_electron_number_densities_from_abundance() {
+        let swift_fields = [
+            "PartType0/Coordinates",
+            "PartType0/Densities",
+            "PartType0/Temperatures",
+            "PartType0/SmoothingLengths",
+            "PartType0/ElectronNumberDensities",
+            "ElectronNumberDensities",
+        ];
+        for table in [FieldAliasTable::new(), FieldAliasTable::for_code(SimCodeKind::Swift)] {
+            let resolved = table.resolve_all(&swift_fields);
+            assert_eq!(resolved.electron_abundance, None);
+            let aliases = table.aliases_for(CanonicalField::ElectronAbundance);
+            assert!(!aliases.contains(&"PartType0/ElectronNumberDensities"));
+            assert!(!aliases.contains(&"ElectronNumberDensities"));
+        }
+
+        // SWIFT detection without Cosmology group using Densities + SmoothingLengths or Code provenance
+        assert_eq!(
+            SimCodeKind::detect_from_hdf5_schema(
+                &["Coordinates", "Densities", "Temperatures", "SmoothingLengths"],
+                &["Header", "PartType0"],
+                &[],
+            ),
+            SimCodeKind::Swift
+        );
+        assert_eq!(
+            SimCodeKind::detect_from_hdf5_schema_with_provenance(
+                &["Coordinates", "Densities", "Temperatures"],
+                &["Header", "Code", "PartType0"],
+                &[],
+                &["SWIFT"],
+            ),
+            SimCodeKind::Swift
+        );
     }
 }

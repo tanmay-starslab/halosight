@@ -2704,7 +2704,10 @@ pub fn run_emcee_dynesty_toolkit(
 // Cached, Shared-Deadline (<= 2.5s), Path-Free Local Python Bridge Probe
 // ---------------------------------------------------------------------------
 
-static BRIDGE_CACHE: OnceLock<Mutex<Option<(Instant, EmceeDynestyBridgeStatus)>>> = OnceLock::new();
+#[allow(clippy::type_complexity)]
+static BRIDGE_CACHE: OnceLock<
+    Mutex<Option<(Instant, Option<String>, EmceeDynestyBridgeStatus)>>,
+> = OnceLock::new();
 
 fn sanitize_version_string(raw: &str) -> Option<String> {
     let cleaned: String = raw
@@ -2721,24 +2724,45 @@ fn sanitize_version_string(raw: &str) -> Option<String> {
 }
 
 /// Run a single candidate Python binary with a remaining deadline, killing and reaping on timeout.
-fn probe_candidate_with_deadline(bin: &str, deadline: Instant) -> Option<(Option<String>, Option<String>)> {
+/// Uses `importlib.util.find_spec` + `importlib.metadata.version` without eager `__import__`.
+fn probe_candidate_with_deadline(
+    bin: &str,
+    isolate_managed: bool,
+    deadline: Instant,
+) -> Option<(Option<String>, Option<String>)> {
     if Instant::now() >= deadline {
         return None;
     }
     let code = concat!(
-        "import importlib.util, sys\n",
+        "import importlib.metadata, importlib.util, sys\n",
         "_out = sys.stdout\n",
         "sys.stdout = sys.stderr\n",
         "def v(name):\n",
-        "    if importlib.util.find_spec(name) is None: return ''\n",
-        "    m = __import__(name)\n",
-        "    return str(getattr(m, '__version__', 'installed'))\n",
+        "    try:\n",
+        "        if importlib.util.find_spec(name) is None: return ''\n",
+        "    except Exception:\n",
+        "        return ''\n",
+        "    try:\n",
+        "        return str(importlib.metadata.version(name))\n",
+        "    except Exception:\n",
+        "        return 'installed'\n",
         "_out.write(v('emcee') + '|' + v('dynesty') + '\\n')\n",
         "_out.flush()\n"
     );
 
     let mut cmd = Command::new(bin);
     cmd.args(["-c", code]);
+    if isolate_managed {
+        for var in [
+            "PYTHONPATH",
+            "PYTHONHOME",
+            "PYTHONSTARTUP",
+            "PYTHONUSERBASE",
+        ] {
+            cmd.env_remove(var);
+        }
+        cmd.env("PYTHONNOUSERSITE", "1");
+    }
     let out = crate::subprocess_probe::run_bounded_command_until(
         &mut cmd,
         deadline,
@@ -2757,38 +2781,32 @@ fn probe_candidate_with_deadline(bin: &str, deadline: Instant) -> Option<(Option
     Some((emcee_ver, dynesty_ver))
 }
 
-fn probe_emcee_dynesty_uncached() -> EmceeDynestyBridgeStatus {
-    let deadline = Instant::now() + PROBE_SHARED_DEADLINE;
-    let mut candidates: Vec<String> = Vec::new();
-    if let Ok(py) = std::env::var("CGS_PYTHON") {
-        let trimmed = py.trim();
-        if !trimmed.is_empty() {
-            candidates.push(trimmed.to_string());
+fn push_env_root_candidates(candidates: &mut Vec<(String, bool)>, env_var: &str) {
+    let Ok(raw) = std::env::var(env_var) else {
+        return;
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let base = std::path::Path::new(trimmed);
+    if base.is_file() {
+        candidates.push((base.to_string_lossy().into_owned(), false));
+        return;
+    }
+    for rel in ["bin/python3", "bin/python", "Scripts/python.exe"] {
+        let candidate = base.join(rel);
+        if candidate.is_file() {
+            candidates.push((candidate.to_string_lossy().into_owned(), false));
+            return;
         }
     }
-    candidates.push("python3".to_string());
-    candidates.push("python".to_string());
+}
 
-    let mut emcee_version: Option<String> = None;
-    let mut dynesty_version: Option<String> = None;
-
-    for bin in &candidates {
-        if Instant::now() >= deadline {
-            break;
-        }
-        if let Some((ev, dv)) = probe_candidate_with_deadline(bin, deadline) {
-            if emcee_version.is_none() {
-                emcee_version = ev;
-            }
-            if dynesty_version.is_none() {
-                dynesty_version = dv;
-            }
-            if emcee_version.is_some() && dynesty_version.is_some() {
-                break;
-            }
-        }
-    }
-
+fn build_bridge_status(
+    emcee_version: Option<String>,
+    dynesty_version: Option<String>,
+) -> EmceeDynestyBridgeStatus {
     let emcee_available = emcee_version.is_some();
     let dynesty_available = dynesty_version.is_some();
     let external_available = emcee_available || dynesty_available;
@@ -2832,22 +2850,85 @@ fn probe_emcee_dynesty_uncached() -> EmceeDynestyBridgeStatus {
     }
 }
 
-/// Cached (`OnceLock`, 60s TTL), shared-deadline (<= 2.5s), path-free probe for local
-/// `emcee` and `dynesty` Python packages. Never exposes `sys.executable` or host paths.
-pub fn probe_emcee_dynesty_bridge() -> EmceeDynestyBridgeStatus {
+fn probe_emcee_dynesty_uncached(preferred: Option<(&str, bool)>) -> EmceeDynestyBridgeStatus {
+    let deadline = Instant::now() + PROBE_SHARED_DEADLINE;
+    let mut candidates: Vec<(String, bool)> = Vec::new();
+    if let Some((bin, isolate_managed)) = preferred {
+        let trimmed = bin.trim();
+        if !trimmed.is_empty() {
+            candidates.push((trimmed.to_string(), isolate_managed));
+        }
+    }
+    if let Ok(py) = std::env::var("CGS_PYTHON") {
+        let trimmed = py.trim();
+        if !trimmed.is_empty() {
+            candidates.push((trimmed.to_string(), false));
+        }
+    }
+    push_env_root_candidates(&mut candidates, "CGS_PYTHON_ENV");
+    push_env_root_candidates(&mut candidates, "VIRTUAL_ENV");
+    push_env_root_candidates(&mut candidates, "CONDA_PREFIX");
+    candidates.push(("python3".to_string(), false));
+    candidates.push(("python".to_string(), false));
+
+    // Deduplicate consecutive/repeated interpreter paths while keeping isolation preference.
+    let mut seen: Vec<(String, bool)> = Vec::with_capacity(candidates.len());
+    for entry in candidates {
+        if !seen.iter().any(|s| s == &entry) {
+            seen.push(entry);
+        }
+    }
+
+    let mut emcee_version: Option<String> = None;
+    let mut dynesty_version: Option<String> = None;
+
+    for (bin, isolate_managed) in &seen {
+        if Instant::now() >= deadline {
+            break;
+        }
+        if let Some((ev, dv)) = probe_candidate_with_deadline(bin, *isolate_managed, deadline) {
+            if emcee_version.is_none() {
+                emcee_version = ev;
+            }
+            if dynesty_version.is_none() {
+                dynesty_version = dv;
+            }
+            if emcee_version.is_some() && dynesty_version.is_some() {
+                break;
+            }
+        }
+    }
+
+    build_bridge_status(emcee_version, dynesty_version)
+}
+
+/// Cached (`OnceLock`, 60s TTL, invalidated when `cache_key` changes), shared-deadline (<= 2.5s),
+/// path-free probe for `emcee` and `dynesty` Python packages using an optional preferred
+/// interpreter (such as the managed `cgm` uv environment). Never exposes `sys.executable` or host paths.
+pub fn probe_emcee_dynesty_bridge_for_python(
+    preferred: Option<(&str, bool)>,
+    cache_key: Option<&str>,
+) -> EmceeDynestyBridgeStatus {
+    let key_owned = cache_key.map(str::to_string);
     let cache = BRIDGE_CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(guard) = cache.lock() {
-        if let Some((captured_at, ref status)) = *guard {
-            if captured_at.elapsed() < PROBE_CACHE_TTL {
+        if let Some((captured_at, ref cached_key, ref status)) = *guard {
+            if captured_at.elapsed() < PROBE_CACHE_TTL && cached_key == &key_owned {
                 return status.clone();
             }
         }
     }
-    let fresh = probe_emcee_dynesty_uncached();
+    let fresh = probe_emcee_dynesty_uncached(preferred);
     if let Ok(mut guard) = cache.lock() {
-        *guard = Some((Instant::now(), fresh.clone()));
+        *guard = Some((Instant::now(), key_owned, fresh.clone()));
     }
     fresh
+}
+
+/// Cached (`OnceLock`, 60s TTL), shared-deadline (<= 2.5s), path-free probe for local
+/// `emcee` and `dynesty` Python packages. Never exposes `sys.executable` or host paths.
+pub fn probe_emcee_dynesty_bridge() -> EmceeDynestyBridgeStatus {
+    probe_emcee_dynesty_bridge_for_python(None, None)
 }
 
 // ---------------------------------------------------------------------------
@@ -3139,6 +3220,76 @@ mod tests {
             resp.summary.bic_null,
             expected_bic_null
         );
+
+        // GalaxyRotation analytical 1D Gaussian check on baryonic-disk-only null model:
+        // y(r) = v_disk * disk_shape(r), prior v_disk in [60, 210] (span = 150).
+        // Construct noiseless data at v_disk = 135.0 with sigma = 1.0 so posterior is sharply
+        // peaked well inside [60, 210] and exact Laplace integral matches to < 1e-6.
+        let disk_shape = |r_kpc: f64| -> f64 {
+            let r = r_kpc.max(0.2);
+            let y = r / 3.2;
+            let s = (1.0 + 0.55 * y * y).sqrt();
+            (y / (s * s.sqrt())) * 1.48
+        };
+        let rot_data: Vec<DataPoint> = (0..22)
+            .map(|i| {
+                let r = 1.0 + (i as f64) * (27.0 / 21.0);
+                let y = 135.0 * disk_shape(r);
+                DataPoint {
+                    x: r,
+                    y_obs: y,
+                    y_err: 1.0,
+                    y_true: y,
+                }
+            })
+            .collect();
+        let rot_null = compute_null_log_evidence(EmceeDynestyPreset::GalaxyRotation, &rot_data);
+        let a_rot: f64 = rot_data.iter().map(|p| disk_shape(p.x).powi(2)).sum();
+        let max_ll_rot = -0.5 * (rot_data.len() as f64) * (2.0 * PI).ln();
+        let expected_rot_log_z =
+            max_ll_rot + 0.5 * (2.0 * PI / a_rot).ln() - (210.0_f64 - 60.0).ln();
+        assert_eq!(rot_null.n_params, 1);
+        assert!(
+            (rot_null.log_z - expected_rot_log_z).abs() < 1e-6,
+            "GalaxyRotation null_log_z {} != analytical {}",
+            rot_null.log_z,
+            expected_rot_log_z
+        );
+        assert!(rot_null.log_z < max_ll_rot);
+
+        // PowerlawSed analytical 1D Gaussian check on pure power-law null model:
+        // y(x) = log10(1.2) + alpha_pl * x, prior alpha_pl in [-2.0, 0.2] (span = 2.2).
+        // Construct noiseless data at alpha_pl = -0.9 with sigma = 0.02 so posterior is
+        // sharply peaked well inside [-2.0, 0.2].
+        let sed_offset = 1.2_f64.log10();
+        let sed_data: Vec<DataPoint> = (0..24)
+            .map(|i| {
+                let x = -0.5 + (i as f64) * (3.0 / 23.0);
+                let y = sed_offset - 0.9 * x;
+                DataPoint {
+                    x,
+                    y_obs: y,
+                    y_err: 0.02,
+                    y_true: y,
+                }
+            })
+            .collect();
+        let sed_null = compute_null_log_evidence(EmceeDynestyPreset::PowerlawSed, &sed_data);
+        let a_sed: f64 = sed_data
+            .iter()
+            .map(|p| (p.x / p.y_err).powi(2))
+            .sum();
+        let max_ll_sed = -0.5 * (sed_data.len() as f64) * (2.0 * PI * 0.02_f64 * 0.02).ln();
+        let expected_sed_log_z =
+            max_ll_sed + 0.5 * (2.0 * PI / a_sed).ln() - (0.2_f64 - (-2.0)).ln();
+        assert_eq!(sed_null.n_params, 1);
+        assert!(
+            (sed_null.log_z - expected_sed_log_z).abs() < 1e-6,
+            "PowerlawSed null_log_z {} != analytical {}",
+            sed_null.log_z,
+            expected_sed_log_z
+        );
+        assert!(sed_null.log_z < max_ll_sed);
     }
 
     #[test]

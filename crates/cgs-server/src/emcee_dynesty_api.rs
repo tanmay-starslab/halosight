@@ -15,7 +15,8 @@ use axum::{
     Json,
 };
 use cgs_core::emcee_dynesty_toolkit::{
-    probe_emcee_dynesty_bridge, run_emcee_dynesty_toolkit, EmceeDynestyPreset, EmceeDynestyRequest,
+    probe_emcee_dynesty_bridge_for_python, run_emcee_dynesty_toolkit, EmceeDynestyPreset,
+    EmceeDynestyRequest,
 };
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
@@ -26,8 +27,21 @@ use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 /// `GET /api/toolkits/emcee-dynesty/status`
-pub async fn emcee_dynesty_status_handler() -> Response {
-    match tokio::task::spawn_blocking(probe_emcee_dynesty_bridge).await {
+pub async fn emcee_dynesty_status_handler(State(state): State<AppState>) -> Response {
+    let (python, group) = state
+        .envs
+        .toolkit_python("emcee-dynesty", resolve_python_executable);
+    let installed = state.envs.installed_envs();
+    let isolate_managed = group.is_some();
+    let cache_key = format!("{python}|{isolate_managed}|{installed:?}");
+    match tokio::task::spawn_blocking(move || {
+        probe_emcee_dynesty_bridge_for_python(
+            Some((python.as_str(), isolate_managed)),
+            Some(cache_key.as_str()),
+        )
+    })
+    .await
+    {
         Ok(status) => (StatusCode::OK, Json(status)).into_response(),
         Err(err) => internal_error(format!("emcee/dynesty status probe worker failed: {err}")),
     }
@@ -696,6 +710,12 @@ mod tests {
     use tower::ServiceExt;
 
     fn test_router() -> Router {
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-emcee-dynesty-router-test-{}",
+            TEMP_UPLOAD_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let state = AppState::new(tmp.clone(), tmp.join("ui"));
         Router::new()
             .route(
                 "/api/toolkits/emcee-dynesty/status",
@@ -705,6 +725,7 @@ mod tests {
                 "/api/toolkits/emcee-dynesty/run",
                 post(emcee_dynesty_run_handler),
             )
+            .with_state(state)
     }
 
     #[tokio::test]
@@ -951,6 +972,212 @@ mod tests {
             Some("upstream") | Some("analytical_preview")
         ));
         assert_eq!(gf_run_val["env_group"], "sed");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn mcmc_sim_upstream_run_accepts_valid_emcee_dynesty_with_staged_csv() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-mcmc-sim-valid-run-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let state = AppState::new(tmp.clone(), tmp.join("ui"));
+        let app = crate::build_router(state);
+
+        // 5 rows of (x, y, yerr) CSV in base64:
+        // "x,y,yerr\n1,3.1,0.1\n2,5.0,0.1\n3,7.1,0.1\n4,8.9,0.1\n5,11.0,0.1\n"
+        let csv_b64 = "eCx5LHllcnIKMSwzLjEsMC4xCjIsNS4wLDAuMQozLDcuMSwwLjEKNCw4LjksMC4xCjUsMTEuMCwwLjEK";
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/mcmc-sim/upstream-run")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "toolkit": "emcee-dynesty",
+                    "filename": "linear.csv",
+                    "content_base64": csv_b64,
+                    "params": {
+                        "n_walkers": 12,
+                        "n_steps": 80,
+                        "n_live": 25,
+                        "stretch_a": 2.0,
+                        "dynamic_nested": false,
+                        "seed": 42
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let val: Value = serde_json::from_slice(&body).unwrap();
+        assert!(
+            matches!(
+                val["engine_mode"].as_str(),
+                Some("upstream") | Some("analytical_preview")
+            ),
+            "unexpected engine_mode: {val}"
+        );
+        assert_eq!(val["env_group"], "cgm");
+        assert!(val["packages"].is_array());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn mcmc_sim_endpoints_enforce_auth_middleware() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-mcmc-sim-auth-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let token = "test-secret-bearer-token-1865";
+        let state = AppState::new(tmp.clone(), tmp.join("ui")).with_auth_token(token);
+        let app = crate::build_router(state);
+
+        let inspect_body = json!({
+            "toolkit": "emcee-dynesty",
+            "filename": "rv.csv",
+            "content_base64": "eCx5LHllcnIKMS4wLDIuNSwwLjEKMi4wLDQuNSwwLjIK"
+        })
+        .to_string();
+
+        // Unauthenticated inspect-upload -> 401
+        let unauth_inspect = Request::builder()
+            .method("POST")
+            .uri("/api/mcmc-sim/inspect-upload")
+            .header("content-type", "application/json")
+            .body(Body::from(inspect_body.clone()))
+            .unwrap();
+        let r1 = app.clone().oneshot(unauth_inspect).await.unwrap();
+        assert_eq!(r1.status(), StatusCode::UNAUTHORIZED);
+
+        // Authenticated inspect-upload -> 200
+        let auth_inspect = Request::builder()
+            .method("POST")
+            .uri("/api/mcmc-sim/inspect-upload")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::from(inspect_body))
+            .unwrap();
+        let r2 = app.clone().oneshot(auth_inspect).await.unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+
+        // Unauthenticated upstream-run -> 401
+        let unauth_run = Request::builder()
+            .method("POST")
+            .uri("/api/mcmc-sim/upstream-run")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({ "toolkit": "emcee-dynesty", "params": {} }).to_string(),
+            ))
+            .unwrap();
+        let r3 = app.clone().oneshot(unauth_run).await.unwrap();
+        assert_eq!(r3.status(), StatusCode::UNAUTHORIZED);
+
+        // Authenticated upstream-run -> 200
+        let auth_run = Request::builder()
+            .method("POST")
+            .uri("/api/mcmc-sim/upstream-run")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::from(
+                json!({ "toolkit": "emcee-dynesty", "params": {} }).to_string(),
+            ))
+            .unwrap();
+        let r4 = app.oneshot(auth_run).await.unwrap();
+        assert_eq!(r4.status(), StatusCode::OK);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn status_endpoint_uses_managed_cgm_env_and_refreshes_on_install() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-emcee-managed-status-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let envs_root = tmp.join("managed_envs");
+        std::fs::create_dir_all(&envs_root).unwrap();
+        std::fs::set_permissions(&envs_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let mut state = AppState::new(tmp.clone(), tmp.join("ui"));
+        state.envs = std::sync::Arc::new(crate::envs::EnvsManager::new(
+            Some(envs_root.clone()),
+            crate::envs::bundled_groups(),
+        ));
+        let app = Router::new()
+            .route(
+                "/api/toolkits/emcee-dynesty/status",
+                get(emcee_dynesty_status_handler),
+            )
+            .with_state(state);
+
+        // 1. Before installing managed cgm env, status responds cleanly
+        let r_before = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/toolkits/emcee-dynesty/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_before.status(), StatusCode::OK);
+
+        // 2. Simulate installing the managed `cgm` env with a fake python executable
+        // that prints emcee 3.1.6 and dynesty 3.2.0 when probed.
+        let env_dir_name = "0123456789abcdef-0123456789abcdef";
+        let cgm_group_dir = envs_root.join("envs").join("cgm");
+        let cgm_bin_dir = cgm_group_dir.join(env_dir_name).join("venv").join("bin");
+        std::fs::create_dir_all(&cgm_bin_dir).unwrap();
+        let fake_py = cgm_bin_dir.join("python");
+        std::fs::write(&fake_py, "#!/bin/sh\nprintf '3.1.6|3.2.0\\n'\n").unwrap();
+        std::fs::set_permissions(&fake_py, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(cgm_group_dir.join("current"), format!("{env_dir_name}\n")).unwrap();
+
+        // 3. Status endpoint must immediately invalidate cache and detect managed cgm packages
+        let r_after = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/toolkits/emcee-dynesty/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_after.status(), StatusCode::OK);
+        let body = r_after.into_body().collect().await.unwrap().to_bytes();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        // If CGS_PYTHON is set in the ambient test runner env, managed_python_for_group yields None;
+        // otherwise it must resolve our managed cgm python immediately.
+        if std::env::var_os("CGS_PYTHON")
+            .map(|v| v.to_string_lossy().trim().is_empty())
+            .unwrap_or(true)
+        {
+            assert_eq!(json["emcee_available"], true);
+            assert_eq!(json["dynesty_available"], true);
+            assert_eq!(json["emcee_version"], "3.1.6");
+            assert_eq!(json["dynesty_version"], "3.2.0");
+            assert_eq!(json["mode"], "dual_engine_ready");
+        }
+        assert!(json.get("python_executable").is_none());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
