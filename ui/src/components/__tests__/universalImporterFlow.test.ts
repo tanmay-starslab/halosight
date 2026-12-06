@@ -238,9 +238,12 @@ describe('UniversalImporterModal flow', () => {
     const keys = [
       'presetSelectEl',
       'lengthUnitEl',
+      'massUnitEl',
+      'velocityUnitEl',
       'densityUnitEl',
       'thermalUnitEl',
       'metUnitEl',
+      'bfieldUnitEl',
       'scaleFactorEl',
       'hubbleEl',
       'comovingAEl',
@@ -254,5 +257,94 @@ describe('UniversalImporterModal flow', () => {
     modal.applyUnitsLock(false);
     for (const k of keys) assert.equal((modal[k] as { disabled: boolean }).disabled, false, k);
     assert.equal((modal.unitsNoteEl as { hidden: boolean }).hidden, true);
+  });
+
+  it('syncs mass, velocity, and bfield unit controls and renders report notes', () => {
+    const { modal } = makeModal();
+    const realRenderReport = UniversalImporterModal.prototype['renderReport'] as (rep: unknown) => void;
+    const realSyncUnits = UniversalImporterModal.prototype['syncUnitInputsFromSpec'] as (u: unknown) => void;
+    modal.renderReport = realRenderReport;
+    modal.syncUnitInputsFromSpec = realSyncUnits;
+    modal.applyUnitsLock = () => {};
+    modal.drawHistograms = () => {};
+
+    const origRaf = (globalThis as { requestAnimationFrame?: unknown }).requestAnimationFrame;
+    (globalThis as { requestAnimationFrame?: unknown }).requestAnimationFrame = () => 0;
+    try {
+      modal.formatBadgeEl = { textContent: '' };
+      modal.presetSelectEl = { value: '' };
+      modal.lengthUnitEl = { value: '' };
+      modal.massUnitEl = { value: '' };
+      modal.velocityUnitEl = { value: '' };
+      modal.densityUnitEl = { value: '' };
+      modal.thermalUnitEl = { value: '' };
+      modal.metUnitEl = { value: '' };
+      modal.bfieldUnitEl = { value: '' };
+      modal.scaleFactorEl = { value: '' };
+      modal.hubbleEl = { value: '' };
+      modal.comovingAEl = { checked: false };
+      modal.littleHEl = { checked: false };
+      modal.mappingBodyEl = { innerHTML: '', querySelectorAll: () => [] };
+      modal.kpiStripEl = { innerHTML: '' };
+      modal.metaBoxEl = { innerHTML: '' };
+      modal.warningsEl = { innerHTML: '' };
+
+      const rep = {
+        detection: {
+          display_name: 'Astropy ECSV (YAML Units)',
+          confidence: 0.99,
+          evidence: ['Parsed 5 columns'],
+        },
+        dataset_name: 'clouds.ecsv',
+        row_count: 2,
+        discovered_columns: [],
+        suggested_mapping: REQUIRED_MAPPING,
+        suggested_units: {
+          preset: 'astro_kpc_msun_kms',
+          length_unit: 'kpc',
+          mass_unit: 'msun1e10',
+          velocity_unit: 'cm_per_s',
+          density_unit: 'nh_cm3',
+          thermal_unit: 'kelvin',
+          metallicity_unit: 'z_solar',
+          bfield_unit: 'gauss',
+          scale_factor_a: 0.5,
+          hubble_h: 0.7,
+          comoving_a_scaling: false,
+          little_h_scaling: false,
+        },
+        diagnostics: {
+          num_gas_cells: 2,
+          num_dm_particles: 0,
+          num_star_particles: 0,
+          redshift: 0.0,
+          box_size_kpc: 50.0,
+          rvir_kpc: 20.0,
+          inferred_scale: 'CGM',
+          bbox_min_kpc: [-10, -10, -10],
+          bbox_max_kpc: [10, 10, 10],
+          total_gas_mass_msun: 1e6,
+          has_velocities: false,
+          has_metallicity: true,
+          has_bfield: false,
+          log_nh_hist: { p50: -2.0 },
+          log_temp_hist: { p50: 4.5 },
+          warnings: [],
+        },
+        notes: ['Warning: skipped 1 truncated ECSV row(s) with fewer than 5 columns.'],
+      };
+
+      realRenderReport.call(modal, rep);
+      assert.equal((modal.massUnitEl as { value: string }).value, 'msun1e10');
+      assert.equal((modal.velocityUnitEl as { value: string }).value, 'cm_per_s');
+      assert.equal((modal.bfieldUnitEl as { value: string }).value, 'gauss');
+      assert.match(
+        (modal.metaBoxEl as { innerHTML: string }).innerHTML,
+        /skipped 1 truncated ECSV row/,
+      );
+      assert.match((modal.metaBoxEl as { innerHTML: string }).innerHTML, /uimp-note-item is-warning/);
+    } finally {
+      (globalThis as { requestAnimationFrame?: unknown }).requestAnimationFrame = origRaf;
+    }
   });
 });

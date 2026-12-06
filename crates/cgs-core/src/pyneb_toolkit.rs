@@ -757,56 +757,114 @@ fn sanitize_preset_label(raw: &str) -> String {
 }
 
 /// Request payload for `POST /api/toolkits/pyneb/run`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct PynebToolkitRequest {
     /// Optional preset name (`orion`, `izw18`, `ngc7027`, `m101_ngc5471`, `custom`).
-    #[serde(default = "default_preset")]
     pub preset: String,
     /// Execution engine preference (`native_rust` or `external_pyneb`).
-    #[serde(default)]
     pub engine_mode: PynebEngineMode,
     /// Primary temperature diagnostic for cross-intersection.
-    #[serde(default = "default_temp_diag")]
     pub primary_temp_diag: TempDiagnostic,
     /// Primary density diagnostic for cross-intersection.
-    #[serde(default = "default_density_diag")]
     pub primary_density_diag: DensityDiagnostic,
     /// Observed de-reddened diagnostic line ratios.
-    #[serde(default = "default_r_o3")]
     pub ratio_o3_4363_5007: f64,
-    #[serde(default = "default_r_n2")]
     pub ratio_n2_5755_6584: f64,
-    #[serde(default = "default_r_s2")]
     pub ratio_s2_6716_6731: f64,
-    #[serde(default = "default_r_o2")]
     pub ratio_o2_3729_3726: f64,
-    #[serde(default = "default_r_ar4")]
     pub ratio_ar4_4711_4740: f64,
     /// De-reddened line intensities normalized to H-beta = 1.0.
-    #[serde(default = "default_i_o3_5007")]
     pub flux_o3_5007_hb: f64,
-    #[serde(default = "default_i_o2_3727")]
     pub flux_o2_3727_hb: f64,
-    #[serde(default = "default_i_n2_6584")]
     pub flux_n2_6584_hb: f64,
-    #[serde(default = "default_i_s2_6724")]
     pub flux_s2_6724_hb: f64,
     /// Optional He II 4686 / H-beta ratio for high-excitation O ICF correction (default 0.0).
-    #[serde(default)]
     pub flux_he2_4686_hb: f64,
     /// Grid resolution for contour curves (clamped 16..=64).
-    #[serde(default = "default_grid_points")]
     pub grid_points: usize,
+}
+
+/// Known preset names accepted by `PynebToolkitRequest`.
+pub const PYNEB_KNOWN_PRESETS: &[&str] = &["orion", "izw18", "ngc7027", "m101_ngc5471", "custom"];
+
+#[derive(Deserialize)]
+struct PynebToolkitRequestPartial {
+    preset: Option<String>,
+    engine_mode: Option<PynebEngineMode>,
+    primary_temp_diag: Option<TempDiagnostic>,
+    primary_density_diag: Option<DensityDiagnostic>,
+    ratio_o3_4363_5007: Option<f64>,
+    ratio_n2_5755_6584: Option<f64>,
+    ratio_s2_6716_6731: Option<f64>,
+    ratio_o2_3729_3726: Option<f64>,
+    ratio_ar4_4711_4740: Option<f64>,
+    flux_o3_5007_hb: Option<f64>,
+    flux_o2_3727_hb: Option<f64>,
+    flux_n2_6584_hb: Option<f64>,
+    flux_s2_6724_hb: Option<f64>,
+    flux_he2_4686_hb: Option<f64>,
+    grid_points: Option<usize>,
+}
+
+impl<'de> Deserialize<'de> for PynebToolkitRequest {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        let p = PynebToolkitRequestPartial::deserialize(deserializer)?;
+        let preset_id = p.preset.unwrap_or_else(default_preset);
+        let mut req = Self::preset(&preset_id);
+        // Preserve caller-supplied preset string (including "custom" or unknown names so server
+        // validation can reject invalid preset IDs cleanly).
+        req.preset = preset_id;
+        if let Some(v) = p.engine_mode {
+            req.engine_mode = v;
+        }
+        if let Some(v) = p.primary_temp_diag {
+            req.primary_temp_diag = v;
+        }
+        if let Some(v) = p.primary_density_diag {
+            req.primary_density_diag = v;
+        }
+        if let Some(v) = p.ratio_o3_4363_5007 {
+            req.ratio_o3_4363_5007 = v;
+        }
+        if let Some(v) = p.ratio_n2_5755_6584 {
+            req.ratio_n2_5755_6584 = v;
+        }
+        if let Some(v) = p.ratio_s2_6716_6731 {
+            req.ratio_s2_6716_6731 = v;
+        }
+        if let Some(v) = p.ratio_o2_3729_3726 {
+            req.ratio_o2_3729_3726 = v;
+        }
+        if let Some(v) = p.ratio_ar4_4711_4740 {
+            req.ratio_ar4_4711_4740 = v;
+        }
+        if let Some(v) = p.flux_o3_5007_hb {
+            req.flux_o3_5007_hb = v;
+        }
+        if let Some(v) = p.flux_o2_3727_hb {
+            req.flux_o2_3727_hb = v;
+        }
+        if let Some(v) = p.flux_n2_6584_hb {
+            req.flux_n2_6584_hb = v;
+        }
+        if let Some(v) = p.flux_s2_6724_hb {
+            req.flux_s2_6724_hb = v;
+        }
+        if let Some(v) = p.flux_he2_4686_hb {
+            req.flux_he2_4686_hb = v;
+        }
+        if let Some(v) = p.grid_points {
+            req.grid_points = v;
+        }
+        Ok(req)
+    }
 }
 
 fn default_preset() -> String {
     "orion".to_string()
-}
-fn default_temp_diag() -> TempDiagnostic {
-    TempDiagnostic::Oiii4363_5007
-}
-fn default_density_diag() -> DensityDiagnostic {
-    DensityDiagnostic::Sii6716_6731
 }
 fn default_r_o3() -> f64 {
     0.0036
@@ -835,9 +893,6 @@ fn default_i_n2_6584() -> f64 {
 fn default_i_s2_6724() -> f64 {
     0.11
 }
-fn default_grid_points() -> usize {
-    36
-}
 
 impl Default for PynebToolkitRequest {
     fn default() -> Self {
@@ -846,6 +901,11 @@ impl Default for PynebToolkitRequest {
 }
 
 impl PynebToolkitRequest {
+    /// Returns true if `id` is a supported benchmark preset or `"custom"`.
+    pub fn is_known_preset(id: &str) -> bool {
+        PYNEB_KNOWN_PRESETS.contains(&id)
+    }
+
     /// Construct a validated astrophysical benchmark preset.
     pub fn preset(id: &str) -> Self {
         match id {
@@ -1075,10 +1135,10 @@ print(f"T_e([O III]) = {{te_o3:.1f}} K | T_e([N II]) = {{te_n2:.1f}} K | n_e([O 
 # 4. Two-zone ionic abundances relative to H+ (de-reddened fluxes normalized to Hbeta = 100)
 te_high = {te_high_expr}
 te_low = {te_low_expr}
-ab_O2p = O3.getIonAbundance(int_ratio={i_o3:.4} * 100.0, tem=te_high, den=den, wave=5007)
-ab_Op = O2.getIonAbundance(int_ratio={i_o2:.4} * 100.0, tem=te_low, den=den, to_eval="L(3726)+L(3729)")
-ab_Np = N2.getIonAbundance(int_ratio={i_n2:.4} * 100.0, tem=te_low, den=den, wave=6584)
-ab_Sp = S2.getIonAbundance(int_ratio={i_s2:.4} * 100.0, tem=te_low, den=den, to_eval="L(6716)+L(6731)")
+ab_O2p = O3.getIonAbundance(int_ratio={i_o3:.6e} * 100.0, tem=te_high, den=den, wave=5007)
+ab_Op = O2.getIonAbundance(int_ratio={i_o2:.6e} * 100.0, tem=te_low, den=den, to_eval="L(3726)+L(3729)")
+ab_Np = N2.getIonAbundance(int_ratio={i_n2:.6e} * 100.0, tem=te_low, den=den, wave=6584)
+ab_Sp = S2.getIonAbundance(int_ratio={i_s2:.6e} * 100.0, tem=te_low, den=den, to_eval="L(6716)+L(6731)")
 
 # 5. Total elemental abundances with Ionization Correction Factors (ICFs)
 # Delgado-Inglada et al. (2014) / Peimbert & Costero (1969); S+-only scaling when [S III] is absent
@@ -1091,14 +1151,21 @@ icf_n = float(np.clip(o_h / ab_Op, 1.0, 50.0)) if ab_Op > 0 else 1.0
 n_h = ab_Np * icf_n
 icf_s = float(np.clip((o_h / ab_Op) ** 0.85, 1.0, 50.0)) if ab_Op > 0 else 1.0
 s_h = ab_Sp * icf_s
-print(f"O+/H+  = {{ab_Op:.3e}} | 12+log10(O+/H+)  = {{12.0 + np.log10(ab_Op):.3f}}")
-print(f"O2+/H+ = {{ab_O2p:.3e}} | 12+log10(O2+/H+) = {{12.0 + np.log10(ab_O2p):.3f}}")
-print(f"N+/H+  = {{ab_Np:.3e}} | 12+log10(N+/H+)  = {{12.0 + np.log10(ab_Np):.3f}}")
-print(f"S+/H+  = {{ab_Sp:.3e}} | 12+log10(S+/H+)  = {{12.0 + np.log10(ab_Sp):.3f}}")
+
+def _fmt_log12(val):
+    return f"{{12.0 + np.log10(val):.3f}}" if (np.isfinite(val) and val > 0) else "nan"
+
+def _fmt_log10_ratio(num, denom):
+    return f"{{np.log10(num / denom):.3f}}" if (np.isfinite(num) and np.isfinite(denom) and num > 0 and denom > 0) else "nan"
+
+print(f"O+/H+  = {{ab_Op:.3e}} | 12+log10(O+/H+)  = {{_fmt_log12(ab_Op)}}")
+print(f"O2+/H+ = {{ab_O2p:.3e}} | 12+log10(O2+/H+) = {{_fmt_log12(ab_O2p)}}")
+print(f"N+/H+  = {{ab_Np:.3e}} | 12+log10(N+/H+)  = {{_fmt_log12(ab_Np)}}")
+print(f"S+/H+  = {{ab_Sp:.3e}} | 12+log10(S+/H+)  = {{_fmt_log12(ab_Sp)}}")
 print(f"ICF(O) = {{icf_o:.3f}} | ICF(N) = {{icf_n:.3f}} | ICF(S) = {{icf_s:.3f}}")
-print(f"Total 12 + log10(O/H) = {{12.0 + np.log10(o_h):.3f}}")
-print(f"Total 12 + log10(N/H) = {{12.0 + np.log10(n_h):.3f}} | log10(N/O) = {{np.log10(n_h / o_h):.3f}}")
-print(f"Total 12 + log10(S/H) = {{12.0 + np.log10(s_h):.3f}}")
+print(f"Total 12 + log10(O/H) = {{_fmt_log12(o_h)}}")
+print(f"Total 12 + log10(N/H) = {{_fmt_log12(n_h)}} | log10(N/O) = {{_fmt_log10_ratio(n_h, o_h)}}")
+print(f"Total 12 + log10(S/H) = {{_fmt_log12(s_h)}}")
 "#,
         preset = preset,
         t_key = t_key,
@@ -1773,5 +1840,71 @@ mod tests {
                 diag
             );
         }
+    }
+
+    #[test]
+    fn partial_json_preset_deserialization_uses_preset_defaults_and_preserves_overrides() {
+        let izw18_partial: PynebToolkitRequest =
+            serde_json::from_str(r#"{"preset": "izw18"}"#).expect("izw18 partial JSON");
+        assert_eq!(izw18_partial.preset, "izw18");
+        assert!((izw18_partial.ratio_o3_4363_5007 - 0.0285).abs() < 1e-12);
+        assert!((izw18_partial.flux_n2_6584_hb - 0.012).abs() < 1e-12);
+        let res = run_pyneb_toolkit(&izw18_partial);
+        assert!(
+            res.te_primary_k > 15_000.0,
+            "I Zw 18 partial preset must yield hot Te > 15,000 K, got {}",
+            res.te_primary_k
+        );
+        assert!(
+            res.total_abundances.log12_o_h < 7.6,
+            "I Zw 18 partial preset must yield low metallicity < 7.6, got {}",
+            res.total_abundances.log12_o_h
+        );
+
+        // Partial preset with explicit field override preserves NGC 7027 base + override
+        let ngc_override: PynebToolkitRequest =
+            serde_json::from_str(r#"{"preset": "ngc7027", "ratio_o3_4363_5007": 0.021}"#)
+                .expect("ngc7027 partial override JSON");
+        assert_eq!(ngc_override.preset, "ngc7027");
+        assert_eq!(ngc_override.primary_density_diag, DensityDiagnostic::Ariv4711_4740);
+        assert!((ngc_override.flux_he2_4686_hb - 0.42).abs() < 1e-12);
+        assert!((ngc_override.ratio_o3_4363_5007 - 0.021).abs() < 1e-12);
+
+        // Unknown preset string is preserved so server validation can reject it with HTTP 400
+        let unknown: PynebToolkitRequest =
+            serde_json::from_str(r#"{"preset": "bogus_nebula"}"#).expect("unknown preset JSON");
+        assert_eq!(unknown.preset, "bogus_nebula");
+        assert!(!PynebToolkitRequest::is_known_preset(&unknown.preset));
+        for valid in PYNEB_KNOWN_PRESETS {
+            assert!(PynebToolkitRequest::is_known_preset(valid));
+        }
+    }
+
+    #[test]
+    fn generate_run_pyneb_script_preserves_tiny_fluxes_and_guards_log10() {
+        let mut req = PynebToolkitRequest::preset("izw18");
+        req.flux_n2_6584_hb = 0.0;
+        req.flux_s2_6724_hb = 1.0e-5;
+        let script = generate_run_pyneb_script(&req, 19_000.0, 100.0);
+        assert!(
+            !script.contains("int_ratio=0.0000"),
+            "zero/tiny fluxes must not be truncated to 0.0000 in run_pyneb.py"
+        );
+        assert!(
+            script.contains("int_ratio=1.000000e-6 * 100.0"),
+            "clamped zero flux should be formatted in scientific notation"
+        );
+        assert!(
+            script.contains("int_ratio=1.000000e-5 * 100.0"),
+            "tiny flux 1e-5 should be formatted in scientific notation"
+        );
+        assert!(
+            script.contains("def _fmt_log12(val):"),
+            "generated script must guard np.log10 against non-positive values"
+        );
+        assert!(
+            script.contains("def _fmt_log10_ratio(num, denom):"),
+            "generated script must guard log10(n_h / o_h) against non-positive values"
+        );
     }
 }
