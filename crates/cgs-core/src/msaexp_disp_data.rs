@@ -11,6 +11,9 @@
 //! - `r_fwhm`: spectral resolving power `R = lambda / FWHM_LSF` for uniform shutter illumination
 //! - `dlds_um_per_pix`: spectral dispersion `dlambda / dpix` in microns per pixel
 
+// Tabulated wavelength knots include 3.14 um, which is a wavelength in microns, not PI.
+#![allow(clippy::approx_constant)]
+
 /// Tabulated from STScI `jwst_nirspec_prism_disp.fits` (251 knots; max linear-interp error vs full table: R <= 1.57e-03, DLDS <= 1.20e-03).
 pub(crate) const PRISM_DISP: &[(f64, f64, f64)] = &[
     (0.5, 90.97, 0.002498275),
