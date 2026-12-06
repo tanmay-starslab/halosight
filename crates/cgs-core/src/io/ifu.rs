@@ -837,23 +837,38 @@ impl IfuCube {
         let stride_z = nx * ny;
 
         let mut flux = vec![0.0_f64; nspec];
+        let mut counts = vec![0usize; nspec];
         let mut npix_box = 0usize;
+        let dq = self
+            .cube
+            .dq_data
+            .as_deref()
+            .filter(|d| d.len() == stride_z.saturating_mul(nspec));
         for py in y0..=y1 {
             for px in x0..=x1 {
                 npix_box += 1;
                 let xy = px + nx * py;
-                for (z, f_slot) in flux.iter_mut().enumerate() {
-                    let v = self.cube.data[xy + z * stride_z] as f64;
+                for (z, (f_slot, c_slot)) in flux.iter_mut().zip(counts.iter_mut()).enumerate() {
+                    let idx = xy + z * stride_z;
+                    if dq.is_some_and(|d| d[idx] != 0) {
+                        continue;
+                    }
+                    let v = self.cube.data[idx] as f64;
                     if v.is_finite() {
                         *f_slot += v;
+                        *c_slot += 1;
                     }
                 }
             }
         }
-        let inv_n = 1.0 / (npix_box.max(1) as f64);
-        for f in &mut flux {
-            *f *= inv_n;
+        for (f, &cnt) in flux.iter_mut().zip(counts.iter()) {
+            if cnt > 0 {
+                *f /= cnt as f64;
+            } else {
+                *f = 0.0;
+            }
         }
+        let inv_n = 1.0 / (npix_box.max(1) as f64);
 
         let c0 = ch_min.unwrap_or(self.default_ch_min).min(nspec.saturating_sub(1));
         let c1 = ch_max
@@ -955,6 +970,43 @@ fn is_spectral_ctype(ctype: &str) -> bool {
         || u.starts_with("FELO")
         || u.starts_with("ENER")
         || u.starts_with("WAVN")
+        || u.starts_with("ZOPT")
+}
+
+/// Extract FITS WCS Paper III spectral algorithm code (e.g. `WAVE-LOG` -> `Some("LOG")`,
+/// `VOPT-F2W` -> `Some("F2W")`).
+fn spectral_wcs_algorithm(ctype_upper: &str) -> Option<&str> {
+    let dash = ctype_upper.find('-')?;
+    let algo = ctype_upper[dash + 1..].trim_matches('-').trim();
+    if algo.is_empty() {
+        None
+    } else {
+        Some(algo)
+    }
+}
+
+/// Compute the median absolute step between adjacent finite coordinates, falling back to `fallback`.
+fn median_abs_step(vals: &[f64], fallback: f64) -> f64 {
+    if vals.len() < 2 {
+        return fallback;
+    }
+    let mut diffs: Vec<f64> = vals
+        .windows(2)
+        .filter_map(|w| {
+            let d = (w[1] - w[0]).abs();
+            (d.is_finite() && d > 0.0).then_some(d)
+        })
+        .collect();
+    if diffs.is_empty() {
+        return fallback;
+    }
+    diffs.sort_by(|a, b| a.total_cmp(b));
+    let mid = diffs.len() / 2;
+    if diffs.len() % 2 == 1 {
+        diffs[mid]
+    } else {
+        0.5 * (diffs[mid - 1] + diffs[mid])
+    }
 }
 
 /// Detect which axis (`0`, `1`, or `2`) is the spectral axis of a 3D FITS cube.
@@ -1128,19 +1180,79 @@ fn derive_spectral_axis(cube: &FitsCube3D) -> SpectralAxis {
         1.0
     };
 
-    let raw_coord = |ch: usize| -> f64 { crval3 + ((ch as f64) + 1.0 - crpix3) * cdelt3 };
+    const C_MS: f64 = 299_792_458.0;
+    let algo = spectral_wcs_algorithm(&ctype_u);
+    let is_log_unit = cunit_l.contains("log") || cunit_l.contains("dex");
+    let stripped_unit = if is_log_unit {
+        cunit_l
+            .replace("log10", "")
+            .replace("log", "")
+            .replace("dex", "")
+            .replace(['(', ')', '[', ']'], "")
+            .trim()
+            .to_string()
+    } else {
+        cunit_l.clone()
+    };
+
+    let raw_offset = |ch: usize| -> f64 { ((ch as f64) + 1.0 - crpix3) * cdelt3 };
+    let raw_coord = |ch: usize| -> f64 { crval3 + raw_offset(ch) };
+    let eval_log_coord = |ch: usize| -> f64 {
+        if is_log_unit || crval3 <= 0.0 {
+            10.0_f64.powf(raw_coord(ch))
+        } else {
+            // FITS WCS Paper III §5.1 Eq. 58: S(k) = CRVAL * exp((CDELT / CRVAL) * (k + 1 - CRPIX))
+            // (matches MaNGA WAVE-LOG where CD3_3 = CRVAL3 * ln(10) * dlog10)
+            crval3 * ((cdelt3 / crval3) * ((ch as f64) + 1.0 - crpix3)).exp()
+        }
+    };
 
     let mut rest_wav_a = cube
         .rest_wav_m
         .filter(|m| m.is_finite() && *m > 0.0)
         .map(|m| {
-            if m < 1e-2 {
+            // Standard FITS RESTWAV is in meters (including cm/21cm radio lines up to ~100 m);
+            // only treat clearly non-standard values >= 100 as already in Angstroms.
+            if m < 100.0 {
                 m * 1e10 // meters -> Angstrom
             } else {
                 m // already Angstrom in some non-standard FITS headers
             }
         });
     let safe_rest_freq_hz = cube.rest_freq_hz.filter(|f| f.is_finite() && *f > 0.0);
+
+    if ctype_u.starts_with("ZOPT") {
+        let z_vals: Vec<f64> = (0..nspec)
+            .map(|k| match algo {
+                Some("LOG") => eval_log_coord(k),
+                Some("F2W") => {
+                    // WCS Paper III Eq. 54 in redshift form: 1 + z = (1 + z_r) / (1 - x / (1 + z_r))
+                    let x = raw_offset(k);
+                    let one_plus_zr = 1.0 + crval3;
+                    let denom = one_plus_zr - x;
+                    if denom.abs() > 1e-12 {
+                        crval3 + (one_plus_zr * x) / denom
+                    } else {
+                        raw_coord(k)
+                    }
+                }
+                _ => raw_coord(k),
+            })
+            .collect();
+        let lam_ref = rest_wav_a.or_else(|| safe_rest_freq_hz.map(|f| (C_MS * 1e10) / f));
+        let wavelength_a = lam_ref.map(|l0| z_vals.iter().map(|&z| l0 * (1.0 + z)).collect());
+        let velocity_kms: Vec<f64> = z_vals.iter().map(|&z| C_KMS * z).collect();
+        let dv_kms = median_abs_step(&velocity_kms, (cdelt3 * C_KMS).abs().max(1.0));
+        return SpectralAxis {
+            velocity_kms,
+            wavelength_a,
+            dv_kms,
+            ctype3,
+            cunit3,
+            rest_freq_hz: safe_rest_freq_hz,
+            rest_wav_a: lam_ref,
+        };
+    }
 
     if ctype_u.starts_with("VOPT")
         || ctype_u.starts_with("VRAD")
@@ -1162,12 +1274,52 @@ fn derive_spectral_axis(cube: &FitsCube3D) -> SpectralAxis {
         } else {
             1e-3
         };
-        let velocity_kms: Vec<f64> = (0..nspec).map(|k| raw_coord(k) * scale_to_kms).collect();
-        let dv_kms = if nspec > 1 {
-            (velocity_kms[1] - velocity_kms[0]).abs()
-        } else {
-            (cdelt3 * scale_to_kms).abs().max(1.0)
-        };
+        let c_native = C_KMS / scale_to_kms;
+        let velocity_kms: Vec<f64> = (0..nspec)
+            .map(|k| {
+                let v_native = match algo {
+                    Some("LOG") => eval_log_coord(k),
+                    Some("F2W") => {
+                        // WCS Paper III Eq. 54 (optical velocity linear in frequency)
+                        let x = raw_offset(k);
+                        let c_plus_vr = c_native + crval3;
+                        let denom = c_plus_vr - x;
+                        if denom.abs() > 1e-12 {
+                            crval3 + (c_plus_vr * x) / denom
+                        } else {
+                            raw_coord(k)
+                        }
+                    }
+                    Some("W2F") => {
+                        // WCS Paper III radio velocity linear in wavelength
+                        let x = raw_offset(k);
+                        let c_minus_vr = c_native - crval3;
+                        let denom = c_minus_vr + x;
+                        if denom.abs() > 1e-12 {
+                            crval3 + (c_minus_vr * x) / denom
+                        } else {
+                            raw_coord(k)
+                        }
+                    }
+                    Some("W2V") => {
+                        // WCS Paper III Eq. 57 (relativistic velocity linear in wavelength)
+                        let x = raw_offset(k);
+                        let beta_r = (crval3 / c_native).clamp(-0.999_999, 0.999_999);
+                        let ratio_r = ((1.0 + beta_r) / (1.0 - beta_r)).sqrt();
+                        let ratio = ratio_r * (1.0 + (x / c_native) / (1.0 - beta_r * beta_r));
+                        if ratio > 0.0 {
+                            let r2 = ratio * ratio;
+                            c_native * (r2 - 1.0) / (r2 + 1.0)
+                        } else {
+                            raw_coord(k)
+                        }
+                    }
+                    _ => raw_coord(k),
+                };
+                v_native * scale_to_kms
+            })
+            .collect();
+        let dv_kms = median_abs_step(&velocity_kms, (cdelt3 * scale_to_kms).abs().max(1.0));
         return SpectralAxis {
             velocity_kms,
             wavelength_a: None,
@@ -1181,7 +1333,7 @@ fn derive_spectral_axis(cube: &FitsCube3D) -> SpectralAxis {
 
     if ctype_u.starts_with("WAVE") || ctype_u.starts_with("AWAV") {
         let is_air = ctype_u.starts_with("AWAV");
-        let to_angstrom = match cunit_l.as_str() {
+        let to_angstrom = match stripped_unit.as_str() {
             "m" | "meter" | "meters" | "metre" | "metres" => 1e10,
             "cm" => 1e8,
             "mm" => 1e7,
@@ -1194,7 +1346,13 @@ fn derive_spectral_axis(cube: &FitsCube3D) -> SpectralAxis {
                     .wcs_tab_wave
                     .as_ref()
                     .and_then(|t| t.first().copied())
-                    .unwrap_or(crval3);
+                    .unwrap_or_else(|| {
+                        if algo == Some("LOG") && is_log_unit {
+                            10.0_f64.powf(crval3)
+                        } else {
+                            crval3
+                        }
+                    });
                 if probe.abs() > 0.0 && probe.abs() < 1e-2 {
                     1e10
                 } else {
@@ -1202,6 +1360,9 @@ fn derive_spectral_axis(cube: &FitsCube3D) -> SpectralAxis {
                 }
             }
         };
+        let lam0_native = rest_wav_a
+            .or_else(|| safe_rest_freq_hz.map(|f| (C_MS * 1e10) / f))
+            .map(|l_a| l_a / to_angstrom);
         let mut wavelength_a: Vec<f64> = if let Some(ref tab) = cube.wcs_tab_wave {
             if tab.len() == nspec {
                 tab.iter().map(|&v| v * to_angstrom).collect()
@@ -1209,7 +1370,38 @@ fn derive_spectral_axis(cube: &FitsCube3D) -> SpectralAxis {
                 (0..nspec).map(|k| raw_coord(k) * to_angstrom).collect()
             }
         } else {
-            (0..nspec).map(|k| raw_coord(k) * to_angstrom).collect()
+            (0..nspec)
+                .map(|k| {
+                    let native_lam = match algo {
+                        Some("LOG") => eval_log_coord(k),
+                        Some("F2W") => {
+                            // WCS Paper III Eq. 53: wavelength linear in frequency
+                            let x = raw_offset(k);
+                            let denom = crval3 - x;
+                            if crval3 > 0.0 && denom > 1e-18 {
+                                (crval3 * crval3) / denom
+                            } else {
+                                raw_coord(k)
+                            }
+                        }
+                        Some("V2W") => {
+                            // WCS Paper III Eq. 56: wavelength linear in relativistic velocity
+                            if let Some(l0) = lam0_native.filter(|&l| l > 0.0 && crval3 > 0.0) {
+                                let x = raw_offset(k);
+                                let r2 = (crval3 / l0).powi(2);
+                                let beta_r = (r2 - 1.0) / (r2 + 1.0);
+                                let beta = (beta_r + ((1.0 - beta_r * beta_r) / crval3) * x)
+                                    .clamp(-0.999_999, 0.999_999);
+                                l0 * ((1.0 + beta) / (1.0 - beta)).sqrt()
+                            } else {
+                                raw_coord(k)
+                            }
+                        }
+                        _ => raw_coord(k),
+                    };
+                    native_lam * to_angstrom
+                })
+                .collect()
         };
         // Convert AWAV (air wavelengths, e.g. MUSE & KCWI) to vacuum frame via IAU Morton (2000)
         // so velocity comparisons against FITS standard vacuum RESTWAV have zero +82.7 km/s bias.
@@ -1218,24 +1410,22 @@ fn derive_spectral_axis(cube: &FitsCube3D) -> SpectralAxis {
                 *lam = air_to_vacuum_angstrom(*lam);
             }
         }
-        let lam_ref = rest_wav_a.unwrap_or_else(|| {
-            let mid = wavelength_a[nspec / 2];
-            if mid.is_finite() && mid > 0.0 {
-                mid
-            } else {
-                HA_REST_VAC_A
-            }
-        });
+        let lam_ref = rest_wav_a
+            .or_else(|| safe_rest_freq_hz.map(|f| (C_MS * 1e10) / f))
+            .unwrap_or_else(|| {
+                let mid = wavelength_a[nspec / 2];
+                if mid.is_finite() && mid > 0.0 {
+                    mid
+                } else {
+                    HA_REST_VAC_A
+                }
+            });
         rest_wav_a = Some(lam_ref);
         let velocity_kms: Vec<f64> = wavelength_a
             .iter()
             .map(|&lam| C_KMS * (lam - lam_ref) / lam_ref)
             .collect();
-        let dv_kms = if nspec > 1 {
-            (velocity_kms[1] - velocity_kms[0]).abs()
-        } else {
-            1.0
-        };
+        let dv_kms = median_abs_step(&velocity_kms, 1.0);
         return SpectralAxis {
             velocity_kms,
             wavelength_a: Some(wavelength_a),
@@ -1249,18 +1439,35 @@ fn derive_spectral_axis(cube: &FitsCube3D) -> SpectralAxis {
 
     if ctype_u.starts_with("FREQ") || ctype_u.starts_with("ENER") || ctype_u.starts_with("WAVN") {
         const H_PLANCK_J_S: f64 = 6.626_070_15e-34;
-        const C_MS: f64 = 299_792_458.0;
+
+        let eval_freq_native = |k: usize| -> f64 {
+            match algo {
+                Some("LOG") => eval_log_coord(k),
+                Some("W2F") => {
+                    // WCS Paper III Eq. 55: frequency linear in wavelength
+                    let x = raw_offset(k);
+                    let denom = crval3 - x;
+                    if crval3 > 0.0 && denom > 1e-18 {
+                        (crval3 * crval3) / denom
+                    } else {
+                        raw_coord(k)
+                    }
+                }
+                _ => raw_coord(k),
+            }
+        };
 
         let freqs_hz: Vec<f64> = if ctype_u.starts_with("FREQ") {
-            let to_hz = match cunit_l.as_str() {
+            let to_hz = match stripped_unit.as_str() {
+                "thz" => 1e12,
                 "ghz" => 1e9,
                 "mhz" => 1e6,
                 "khz" => 1e3,
                 _ => 1.0,
             };
-            (0..nspec).map(|k| raw_coord(k) * to_hz).collect()
+            (0..nspec).map(|k| eval_freq_native(k) * to_hz).collect()
         } else if ctype_u.starts_with("ENER") {
-            let to_joules = match cunit_l.as_str() {
+            let to_joules = match stripped_unit.as_str() {
                 "j" | "joule" | "joules" | "" => 1.0,
                 "erg" | "ergs" => 1e-7,
                 "ev" => 1.602_176_634e-19,
@@ -1270,11 +1477,11 @@ fn derive_spectral_axis(cube: &FitsCube3D) -> SpectralAxis {
                 _ => 1.0,
             };
             (0..nspec)
-                .map(|k| raw_coord(k) * to_joules / H_PLANCK_J_S)
+                .map(|k| eval_freq_native(k) * to_joules / H_PLANCK_J_S)
                 .collect()
         } else {
             // WAVN: wavenumber (1/lambda) -> frequency nu = c * wavenumber
-            let to_inv_m = match cunit_l.as_str() {
+            let to_inv_m = match stripped_unit.as_str() {
                 "m-1" | "1/m" | "m^-1" | "" => 1.0,
                 "cm-1" | "1/cm" | "cm^-1" => 1e2,
                 "mm-1" | "1/mm" | "mm^-1" => 1e3,
@@ -1282,7 +1489,9 @@ fn derive_spectral_axis(cube: &FitsCube3D) -> SpectralAxis {
                 "nm-1" | "1/nm" | "nm^-1" => 1e9,
                 _ => 1.0,
             };
-            (0..nspec).map(|k| raw_coord(k) * to_inv_m * C_MS).collect()
+            (0..nspec)
+                .map(|k| eval_freq_native(k) * to_inv_m * C_MS)
+                .collect()
         };
 
         let f_rest = safe_rest_freq_hz
@@ -1304,11 +1513,7 @@ fn derive_spectral_axis(cube: &FitsCube3D) -> SpectralAxis {
             .iter()
             .map(|&f| C_KMS * (f_rest - f) / f_rest)
             .collect();
-        let dv_kms = if nspec > 1 {
-            (velocity_kms[1] - velocity_kms[0]).abs()
-        } else {
-            1.0
-        };
+        let dv_kms = median_abs_step(&velocity_kms, 1.0);
         return SpectralAxis {
             velocity_kms,
             wavelength_a: None,
@@ -2177,6 +2382,233 @@ mod tests {
         assert!(
             m0_spaxel < 1000.0,
             "DQ mask must align with transposed spike voxel, got m0={m0_spaxel}"
+        );
+    }
+
+    #[test]
+    fn test_wave_log_manga_and_log10_unit_spectral_axis() {
+        // MaNGA-style WAVE-LOG (WCS Paper III Eq. 58): CRVAL3 = 3621.59598486 A,
+        // CD3_3 = CRVAL3 * ln(10) * 1e-4 => lambda(k) = CRVAL3 * 10^(1e-4 * k)
+        let crval = 3621.59598486_f64;
+        let dlog10 = 1e-4_f64;
+        let cdelt = crval * 10.0_f64.ln() * dlog10;
+        let nz = 50usize;
+        let cube = FitsCube3D {
+            nx: 2,
+            ny: 2,
+            nz,
+            data: vec![1.0; 4 * nz],
+            vmin: 1.0,
+            vmax: 1.0,
+            finite_count: 4 * nz,
+            ctype: ["RA---TAN".into(), "DEC--TAN".into(), "WAVE-LOG".into()],
+            cunit: ["deg".into(), "deg".into(), "Angstrom".into()],
+            crval: [180.0, 0.0, crval],
+            cdelt: [-0.0001, 0.0001, cdelt],
+            crpix: [1.0, 1.0, 1.0],
+            cd_matrix: [[-0.0001, 0.0, 0.0], [0.0, 0.0001, 0.0], [0.0, 0.0, cdelt]],
+            unit: "1e-17 erg/s/cm2/A".into(),
+            object: "MaNGA-LOG".into(),
+            telescope: "SDSS".into(),
+            rest_freq_hz: None,
+            rest_wav_m: Some(crval * 1e-10),
+            err_data: None,
+            dq_data: None,
+            wcs_tab_wave: None,
+        };
+        let ifu = IfuCube::from_fits_cube(cube, "M".into(), "test".into());
+        let wav = ifu.spectral_axis.wavelength_a.as_ref().expect("wavelength_a");
+        for (k, &w) in wav.iter().enumerate() {
+            let expected = crval * 10.0_f64.powf(dlog10 * (k as f64));
+            assert!(
+                (w - expected).abs() < 1e-6,
+                "ch {k}: expected {expected}, got {w}"
+            );
+        }
+        // Also verify explicit log10 unit (`log10(Angstrom)`) evaluates 10^coord directly
+        let cube_log10 = FitsCube3D {
+            nx: 1,
+            ny: 1,
+            nz: 5,
+            data: vec![1.0; 5],
+            vmin: 1.0,
+            vmax: 1.0,
+            finite_count: 5,
+            ctype: ["RA---TAN".into(), "DEC--TAN".into(), "WAVE-LOG".into()],
+            cunit: ["deg".into(), "deg".into(), "log10(Angstrom)".into()],
+            crval: [180.0, 0.0, 3.8],
+            cdelt: [-0.001, 0.001, 0.01],
+            crpix: [1.0, 1.0, 1.0],
+            cd_matrix: [[-0.001, 0.0, 0.0], [0.0, 0.001, 0.0], [0.0, 0.0, 0.01]],
+            unit: "flux".into(),
+            object: "Log10Cube".into(),
+            telescope: "SDSS".into(),
+            rest_freq_hz: None,
+            rest_wav_m: None,
+            err_data: None,
+            dq_data: None,
+            wcs_tab_wave: None,
+        };
+        let ifu_log10 = IfuCube::from_fits_cube(cube_log10, "L".into(), "test".into());
+        let wav_log10 = ifu_log10.spectral_axis.wavelength_a.as_ref().expect("wavelength_a");
+        assert!((wav_log10[0] - 10.0_f64.powf(3.8)).abs() < 1e-6);
+        assert!((wav_log10[4] - 10.0_f64.powf(3.84)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_zopt_and_f2w_w2f_spectral_axes() {
+        // ZOPT axis: v = c * z, lambda = lambda_0 * (1 + z)
+        let z_cube = FitsCube3D {
+            nx: 1,
+            ny: 1,
+            nz: 4,
+            data: vec![1.0; 4],
+            vmin: 1.0,
+            vmax: 1.0,
+            finite_count: 4,
+            ctype: ["RA---TAN".into(), "DEC--TAN".into(), "ZOPT".into()],
+            cunit: ["deg".into(), "deg".into(), "".into()],
+            crval: [10.0, 20.0, 0.01],
+            cdelt: [-0.001, 0.001, 0.001],
+            crpix: [1.0, 1.0, 1.0],
+            cd_matrix: [[-0.001, 0.0, 0.0], [0.0, 0.001, 0.0], [0.0, 0.0, 0.001]],
+            unit: "flux".into(),
+            object: "ZoptObj".into(),
+            telescope: "Test".into(),
+            rest_freq_hz: None,
+            rest_wav_m: Some(6564.614e-10),
+            err_data: None,
+            dq_data: None,
+            wcs_tab_wave: None,
+        };
+        assert!(is_spectral_ctype("ZOPT"));
+        let z_ifu = IfuCube::from_fits_cube(z_cube, "Z".into(), "test".into());
+        assert!((z_ifu.spectral_axis.velocity_kms[0] - C_KMS * 0.01).abs() < 1e-6);
+        assert!((z_ifu.spectral_axis.velocity_kms[3] - C_KMS * 0.013).abs() < 1e-6);
+        let z_wav = z_ifu.spectral_axis.wavelength_a.as_ref().expect("wavelength_a");
+        assert!((z_wav[0] - 6564.614 * 1.01).abs() < 1e-6);
+
+        // WAVE-F2W: lambda(x) = lambda_r^2 / (lambda_r - x)
+        let f2w_cube = FitsCube3D {
+            nx: 1,
+            ny: 1,
+            nz: 3,
+            data: vec![1.0; 3],
+            vmin: 1.0,
+            vmax: 1.0,
+            finite_count: 3,
+            ctype: ["RA---TAN".into(), "DEC--TAN".into(), "WAVE-F2W".into()],
+            cunit: ["deg".into(), "deg".into(), "Angstrom".into()],
+            crval: [0.0, 0.0, 5000.0],
+            cdelt: [-0.001, 0.001, 100.0],
+            crpix: [1.0, 1.0, 1.0],
+            cd_matrix: [[-0.001, 0.0, 0.0], [0.0, 0.001, 0.0], [0.0, 0.0, 100.0]],
+            unit: "flux".into(),
+            object: "F2W".into(),
+            telescope: "Test".into(),
+            rest_freq_hz: None,
+            rest_wav_m: Some(5000e-10),
+            err_data: None,
+            dq_data: None,
+            wcs_tab_wave: None,
+        };
+        let f2w_ifu = IfuCube::from_fits_cube(f2w_cube, "F".into(), "test".into());
+        let f2w_wav = f2w_ifu.spectral_axis.wavelength_a.as_ref().unwrap();
+        assert!((f2w_wav[0] - 5000.0).abs() < 1e-9);
+        assert!((f2w_wav[1] - (5000.0 * 5000.0 / 4900.0)).abs() < 1e-6);
+        assert!((f2w_wav[2] - (5000.0 * 5000.0 / 4800.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_extract_spaxel_masks_dq_and_nan_and_thz_restwav_restfrq() {
+        // 3x3 spatial box, 2 channels. Center (1,1) with box_radius=1 covers 9 spaxels.
+        // Put 2 valid spaxels with flux=10.0, 3 NaN spaxels, and 4 DQ!=0 spaxels with flux=1e6.
+        // Mean must be exactly 10.0 (not 10.0 * 2 / 9 and not corrupted by DQ spike).
+        let (nx, ny, nz) = (3usize, 3usize, 2usize);
+        let mut data = vec![f32::NAN; nx * ny * nz];
+        let mut dq = vec![0_u32; nx * ny * nz];
+        for z in 0..nz {
+            let base = z * nx * ny;
+            data[base] = 10.0;
+            data[base + 4] = 10.0;
+            for i in 5..9 {
+                data[base + i] = 1.0e6;
+                dq[base + i] = 1;
+            }
+        }
+        let cube = FitsCube3D {
+            nx,
+            ny,
+            nz,
+            data,
+            vmin: 10.0,
+            vmax: 1.0e6,
+            finite_count: 12,
+            ctype: ["RA---TAN".into(), "DEC--TAN".into(), "FREQ".into()],
+            cunit: ["deg".into(), "deg".into(), "THz".into()],
+            crval: [0.0, 0.0, 1.9],
+            cdelt: [-0.001, 0.001, 0.001],
+            crpix: [1.0, 1.0, 1.0],
+            cd_matrix: [[-0.001, 0.0, 0.0], [0.0, 0.001, 0.0], [0.0, 0.0, 0.001]],
+            unit: "Jy".into(),
+            object: "THzObj".into(),
+            telescope: "SOFIA".into(),
+            rest_freq_hz: Some(1.900_536_9e12), // [C II] 158 um in Hz
+            rest_wav_m: Some(0.211_061_14),    // 21cm in meters (must NOT be treated as Angstroms)
+            err_data: None,
+            dq_data: Some(dq),
+            wcs_tab_wave: None,
+        };
+        let ifu = IfuCube::from_fits_cube(cube, "CII".into(), "test".into());
+        // Verify THz frequency conversion: v(0) = c * (1.9005369 - 1.9) / 1.9005369 ~= +84.68 km/s
+        let expected_v0 = C_KMS * (1.900_536_9e12 - 1.9e12) / 1.900_536_9e12;
+        assert!(
+            (ifu.spectral_axis.velocity_kms[0] - expected_v0).abs() < 1e-3,
+            "expected THz v0={expected_v0}, got {}",
+            ifu.spectral_axis.velocity_kms[0]
+        );
+        // Verify RESTWAV = 0.211 m converted to Angstroms (2.11e9 A), not 0.211 A
+        assert!(
+            ifu.spectral_axis.rest_wav_a.unwrap() > 1e9,
+            "RESTWAV=0.211 m must be converted to Angstroms, got {:?}",
+            ifu.spectral_axis.rest_wav_a
+        );
+        let sp = ifu.extract_spaxel(1, 1, 1, None, None).unwrap();
+        assert!(
+            (sp.flux[0] - 10.0).abs() < 1e-6 && (sp.flux[1] - 10.0).abs() < 1e-6,
+            "extract_spaxel must mask DQ!=0 and average over finite unmasked spaxels only, got {:?}",
+            sp.flux
+        );
+
+        // Verify RESTFRQ is used on WAVE cubes when RESTWAV is absent
+        let wave_restfrq_cube = FitsCube3D {
+            nx: 1,
+            ny: 1,
+            nz: 2,
+            data: vec![1.0, 1.0],
+            vmin: 1.0,
+            vmax: 1.0,
+            finite_count: 2,
+            ctype: ["RA---TAN".into(), "DEC--TAN".into(), "WAVE".into()],
+            cunit: ["deg".into(), "deg".into(), "um".into()],
+            crval: [0.0, 0.0, 157.7409],
+            cdelt: [-0.001, 0.001, 0.1],
+            crpix: [1.0, 1.0, 1.0],
+            cd_matrix: [[-0.001, 0.0, 0.0], [0.0, 0.001, 0.0], [0.0, 0.0, 0.1]],
+            unit: "Jy".into(),
+            object: "WaveRestFrq".into(),
+            telescope: "JWST".into(),
+            rest_freq_hz: Some(299_792_458.0 / 157.7409e-6),
+            rest_wav_m: None,
+            err_data: None,
+            dq_data: None,
+            wcs_tab_wave: None,
+        };
+        let wave_ifu = IfuCube::from_fits_cube(wave_restfrq_cube, "W".into(), "test".into());
+        assert!(
+            wave_ifu.spectral_axis.velocity_kms[0].abs() < 1e-3,
+            "RESTFRQ should anchor velocity=0 at 157.7409 um, got {}",
+            wave_ifu.spectral_axis.velocity_kms[0]
         );
     }
 }

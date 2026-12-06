@@ -319,6 +319,7 @@ fn compare_line(
         b_turb_kms: 0.0, // SALSA adds no sub-grid turbulence
         resolving_power: None,
         lsf: None,
+        redshift: 0.0,
         resolving_power_euv: None,
         resolving_power_xray: None,
         snr: None,

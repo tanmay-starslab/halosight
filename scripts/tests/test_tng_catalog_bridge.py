@@ -509,3 +509,186 @@ def test_malformed_lightray_missing_required_datasets_or_empty_exits_1(tmp_path:
     proc3 = _run_bridge("--extract-lightray", str(empty_ray))
     assert proc3.returncode == 1
     assert "0 parcels" in proc3.stderr
+
+
+# ---------------------------------------------------------------------------
+# 7. R15 fixes: missing Header units, new TNG fields, ID safety, CLI errors, family parity
+# ---------------------------------------------------------------------------
+
+
+def test_stellar_assembly_without_header_preserves_explicit_code_units(tmp_path: Path) -> None:
+    p = tmp_path / "stellar_assembly.hdf5"
+    with h5py.File(p, "w") as f:
+        g = f.create_group("Snapshot_99")
+        g.create_dataset("SubfindID", data=np.array([10, 20], dtype=np.int64))
+        g.create_dataset("StellarMassInSitu", data=np.array([1.5, 2.5], dtype=np.float64))
+        g.create_dataset("StellarMassExSitu", data=np.array([0.5, 0.5], dtype=np.float64))
+
+    proc = _run_bridge("--extract", str(p))
+    assert proc.returncode == 0, proc.stderr
+    payload = _strict_json_loads(proc.stdout)
+    assert payload["family"] == "TngStellarAssembly"
+    cols = {c["key"]: c for c in payload["columns"]}
+    assert cols["StellarMassInSitu"]["unit"] == "1e10 Msun/h"
+    assert cols["StellarMassInSitu"]["values"] == pytest.approx([1.5, 2.5])
+    assert cols["StellarMassExSitu"]["unit"] == "1e10 Msun/h"
+    assert cols["StellarMassExSitu"]["values"] == pytest.approx([0.5, 0.5])
+    assert cols["ExSituFrac"]["unit"] == "fraction"
+    assert cols["ExSituFrac"]["values"] == pytest.approx([0.25, 1.0 / 6.0])
+
+
+def test_tng_group_catalog_scales_inrad_bhmdot_radii_and_missing_time_fallback(tmp_path: Path) -> None:
+    h = 0.6774
+    a = 0.5
+    p_full = tmp_path / "fof_subhalo_tab_067.0.hdf5"
+    with h5py.File(p_full, "w") as f:
+        hdr = f.create_group("Header")
+        hdr.attrs["HubbleParam"] = h
+        hdr.attrs["Time"] = a
+        sub = f.create_group("Subhalo")
+        sub.create_dataset("SubfindID", data=np.array([1, 2], dtype=np.int64))
+        sub.create_dataset("SubhaloHalfmassRadStars", data=np.array([10.0, 20.0], dtype=np.float64))
+        sub.create_dataset("SubhaloMassInRad", data=np.array([2.0, 4.0], dtype=np.float64))
+        m_in_rad = np.zeros((2, 6), dtype=np.float64)
+        m_in_rad[:, 0] = [0.4, 0.8]
+        m_in_rad[:, 1] = [1.2, 2.4]
+        m_in_rad[:, 4] = [0.3, 0.6]
+        m_in_rad[:, 5] = [0.01, 0.02]
+        sub.create_dataset("SubhaloMassInRadType", data=m_in_rad)
+        sub.create_dataset("SubhaloBHMdot", data=np.array([0.001, 0.002], dtype=np.float64))
+        grp = f.create_group("Group")
+        grp.create_dataset("GroupID", data=np.array([10, 20], dtype=np.int64))
+        grp.create_dataset("Group_R_Mean200", data=np.array([100.0, 200.0], dtype=np.float64))
+        grp.create_dataset("Group_R_TopHat200", data=np.array([120.0, 240.0], dtype=np.float64))
+
+    proc_sub = _run_bridge("--extract", str(p_full), "--group", "Subhalo")
+    assert proc_sub.returncode == 0, proc_sub.stderr
+    sub_out = _strict_json_loads(proc_sub.stdout)
+    sub_cols = {c["key"]: c for c in sub_out["columns"]}
+    assert sub_cols["SubhaloHalfmassRadStars"]["unit"] == "kpc"
+    assert sub_cols["SubhaloHalfmassRadStars"]["values"] == pytest.approx([10.0 * a / h, 20.0 * a / h])
+    assert sub_cols["SubhaloMassInRad"]["unit"] == "Msun"
+    assert sub_cols["SubhaloMassInRad"]["values"] == pytest.approx([2.0 * 1e10 / h, 4.0 * 1e10 / h])
+    assert sub_cols["M_star_in_rad"]["unit"] == "Msun"
+    assert sub_cols["M_star_in_rad"]["values"] == pytest.approx([0.3 * 1e10 / h, 0.6 * 1e10 / h])
+    assert sub_cols["M_bh_in_rad"]["unit"] == "Msun"
+    assert sub_cols["SubhaloBHMdot"]["unit"] == "Msun/yr"
+    assert sub_cols["SubhaloBHMdot"]["values"] == pytest.approx([0.001 * 10.2271216505, 0.002 * 10.2271216505])
+
+    proc_grp = _run_bridge("--extract", str(p_full), "--group", "Group")
+    assert proc_grp.returncode == 0, proc_grp.stderr
+    grp_out = _strict_json_loads(proc_grp.stdout)
+    grp_cols = {c["key"]: c for c in grp_out["columns"]}
+    assert grp_cols["Group_R_Mean200"]["unit"] == "kpc"
+    assert grp_cols["Group_R_Mean200"]["values"] == pytest.approx([100.0 * a / h, 200.0 * a / h])
+    assert grp_cols["Group_R_TopHat200"]["unit"] == "kpc"
+    assert grp_cols["Group_R_TopHat200"]["values"] == pytest.approx([120.0 * a / h, 240.0 * a / h])
+
+    # Missing Time in Header -> lengths preserve explicit ckpc/h instead of empty unit
+    p_notime = tmp_path / "fof_subhalo_tab_099.0.hdf5"
+    with h5py.File(p_notime, "w") as f:
+        hdr = f.create_group("Header")
+        hdr.attrs["HubbleParam"] = h
+        sub = f.create_group("Subhalo")
+        sub.create_dataset("SubfindID", data=np.array([1], dtype=np.int64))
+        sub.create_dataset("SubhaloHalfmassRadStars", data=np.array([5.0], dtype=np.float64))
+        sub.create_dataset("SubhaloMassInRad", data=np.array([3.0], dtype=np.float64))
+
+    proc_nt = _run_bridge("--extract", str(p_notime))
+    assert proc_nt.returncode == 0, proc_nt.stderr
+    nt_cols = {c["key"]: c for c in _strict_json_loads(proc_nt.stdout)["columns"]}
+    assert nt_cols["SubhaloHalfmassRadStars"]["unit"] == "ckpc/h"
+    assert nt_cols["SubhaloHalfmassRadStars"]["values"] == pytest.approx([5.0])
+    assert nt_cols["SubhaloMassInRad"]["unit"] == "Msun"
+    assert nt_cols["SubhaloMassInRad"]["values"] == pytest.approx([3.0 * 1e10 / h])
+
+
+def test_extract_rejects_nan_fractional_overflow_ids_and_eagle_groupnumber(tmp_path: Path) -> None:
+    for name, arr in (
+        ("nan_ids.hdf5", np.array([1.0, np.nan], dtype=np.float64)),
+        ("frac_ids.hdf5", np.array([1.0, 1.5], dtype=np.float64)),
+        ("overflow_ids.hdf5", np.array([1.0, 1e20], dtype=np.float64)),
+    ):
+        p = tmp_path / name
+        with h5py.File(p, "w") as f:
+            f.create_dataset("SubfindID", data=arr)
+            f.create_dataset("SubhaloSFR", data=np.array([1.0, 2.0], dtype=np.float64))
+        proc = _run_bridge("--extract", str(p))
+        assert proc.returncode == 1, f"{name} should fail"
+        assert "ERROR:" in proc.stderr
+
+    # EAGLE GroupNumber is non-unique per subhalo and must not be picked as ID column
+    eagle = tmp_path / "eagle_subfind.hdf5"
+    with h5py.File(eagle, "w") as f:
+        f.create_dataset("GroupNumber", data=np.array([1, 1, 2], dtype=np.int64))
+        f.create_dataset("SubGroupNumber", data=np.array([0, 1, 0], dtype=np.int64))
+    proc_eagle = _run_bridge("--extract", str(eagle))
+    assert proc_eagle.returncode == 0, proc_eagle.stderr
+    eagle_out = _strict_json_loads(proc_eagle.stdout)
+    assert eagle_out["family"] == "EagleSubfind"
+    assert eagle_out["id_column"] == "row_index"
+    assert eagle_out["row_ids"] == [0, 1, 2]
+
+
+def test_shard_fallback_ids_and_missing_shard_error(tmp_path: Path) -> None:
+    s1 = tmp_path / "fof_subhalo_tab_099.1.hdf5"
+    with h5py.File(s1, "w") as f:
+        sub = f.create_group("Subhalo")
+        sub.create_dataset("SubhaloSFR", data=np.array([1.0, 2.0], dtype=np.float64))
+
+    # Shard 1 without shard 0 must error instead of colliding on 0..2
+    proc_missing = _run_bridge("--extract", str(s1))
+    assert proc_missing.returncode == 1
+    assert "preceding shard" in proc_missing.stderr
+
+    # With shard 0 present (3 rows), shard 1 receives global IDs [3, 4]
+    s0 = tmp_path / "fof_subhalo_tab_099.0.hdf5"
+    with h5py.File(s0, "w") as f:
+        sub = f.create_group("Subhalo")
+        sub.create_dataset("SubhaloSFR", data=np.array([0.1, 0.2, 0.3], dtype=np.float64))
+
+    proc_ok = _run_bridge("--extract", str(s1))
+    assert proc_ok.returncode == 0, proc_ok.stderr
+    out = _strict_json_loads(proc_ok.stdout)
+    assert out["id_column"] == "SubfindID"
+    assert out["row_ids"] == [3, 4]
+
+
+def test_invalid_group_snapshot_errors_and_no_duplicate_f_h2(tmp_path: Path) -> None:
+    p = tmp_path / "stellar_circs_snaps.hdf5"
+    with h5py.File(p, "w") as f:
+        g99 = f.create_group("Snapshot_99")
+        g99.create_dataset("SubfindID", data=np.array([1, 2], dtype=np.int64))
+        g99.create_dataset("CircAbove07Frac", data=np.array([0.4, 0.7], dtype=np.float64))
+
+    bad_grp = _run_bridge("--extract", str(p), "--group", "DoesNotExist")
+    assert bad_grp.returncode == 1
+    assert "not found" in bad_grp.stderr
+
+    bad_snap = _run_bridge("--extract", str(p), "--snapshot", "50")
+    assert bad_snap.returncode == 1
+    assert "not found" in bad_snap.stderr
+
+    hih2 = tmp_path / "hih2_with_fh2.hdf5"
+    with h5py.File(hih2, "w") as f:
+        f.create_dataset("id_subhalo", data=np.array([1, 2], dtype=np.int64))
+        f.create_dataset("m_hi", data=np.array([1e9, 2e9], dtype=np.float64))
+        f.create_dataset("m_h2_GK11", data=np.array([1e9, 4e9], dtype=np.float64))
+        f.create_dataset("f_h2", data=np.array([0.5, 0.666], dtype=np.float64))
+
+    proc_hi = _run_bridge("--extract", str(hih2))
+    assert proc_hi.returncode == 0, proc_hi.stderr
+    hi_out = _strict_json_loads(proc_hi.stdout)
+    keys = [c["key"] for c in hi_out["columns"]]
+    assert keys.count("f_h2") == 1
+    assert keys.count("log_mh2_mhi") == 1
+
+
+def test_detect_family_rejects_generic_substring_collisions_and_supports_camels() -> None:
+    mod = _load_bridge_module()
+    assert mod._detect_family("generic.hdf5", ["part_type", "mask_0", "valid_out"]) == "GenericTabular"
+    assert mod._detect_family("camels_lh_0001.hdf5", ["Omega_m", "A_SN1", "A_AGN1"]) == "CamelsCatalog"
+    assert mod._detect_family("custom.hdf5", ["SubhaloGasMetallicity"]) == "TngGroupCatalog"
+    assert mod._detect_family("custom.hdf5", ["k_0"]) == "TngClusterCoolCore"
+    assert mod._detect_family("custom.hdf5", ["formed_mass_Msun", "mean_SFR_Msun_per_yr"]) == "Fire2Catalog"
+    assert mod._detect_family("custom.hdf5", ["caesar_galaxy_index"]) == "CaesarSimba"

@@ -3309,8 +3309,10 @@ pub struct LineEmissivityEvaluation {
     pub uvb_model: String,
 }
 
-/// Partition the non-OI / non-high-ion oxygen reservoir into `f(O II)` and `f(O III)` using
-/// the exact CLOUDY table's `O I, C II, C III, C IV, O VI, O VII, O VIII` ionization balance.
+/// Analytical proxy partitioning the non-OI / non-high-ion oxygen reservoir into `f(O II)` and
+/// `f(O III)` from the 16-ion CLOUDY table's `O I, C II, C III, C IV, O VI, O VII, O VIII`
+/// fractions and Gaussian CIE temperature envelopes (O II and O III are not directly tabulated in
+/// the 16-ion LUT).
 #[allow(clippy::too_many_arguments)]
 fn estimate_oii_oiii_fractions(
     f_oi: f64,

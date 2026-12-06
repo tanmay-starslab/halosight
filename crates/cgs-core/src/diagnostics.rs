@@ -626,6 +626,7 @@ mod tests {
                 model_flux: vec![1.0, (-tau_peak).exp(), 1.0],
                 reduced_chi2: c,
             }),
+            lsf_warning: None,
         }
     }
 

@@ -690,3 +690,167 @@ async fn test_splats_range_enforces_the_response_cap_where_prefix_returns_413() 
     let (status, _, _) = get_range(&app, &over).await;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
 }
+
+#[tokio::test]
+async fn test_splats_status_discovers_pack_behind_more_than_256_non_splat_files() {
+    let tmp = TempDirGuard::new("splats-status-clutter");
+    let splat_dir = tmp.path().join("splats");
+    std::fs::create_dir_all(&splat_dir).unwrap();
+
+    // Populate >256 unrelated non-.cgs-splat files before writing the real pack.
+    for i in 0..300usize {
+        std::fs::write(splat_dir.join(format!("unrelated_{i:04}.txt")), b"noise").unwrap();
+    }
+    let pack_bytes = write_splat_pack_to_bytes(&sample_splats(6)).unwrap();
+    std::fs::write(splat_dir.join("zzz_hidden.cgs-splat"), &pack_bytes).unwrap();
+
+    let app = router_with_splat_dir(tmp.path(), Some(splat_dir));
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/splats/status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let parsed: SplatsStatusResponse = serde_json::from_slice(&body).unwrap();
+    assert!(parsed.ready, "pack behind >256 non-splat files must be discovered");
+    assert_eq!(parsed.file_count, 1);
+    assert_eq!(parsed.total_splats, 6);
+    assert_eq!(parsed.files[0].filename, "zzz_hidden.cgs-splat");
+    assert!(parsed.files[0].valid);
+}
+
+#[tokio::test]
+async fn test_splats_status_invalidates_cache_on_same_size_inode_replacement() {
+    let tmp = TempDirGuard::new("splats-cache-inode");
+    let splat_dir = tmp.path().join("splats");
+    std::fs::create_dir_all(&splat_dir).unwrap();
+
+    let pack_a = write_splat_pack_to_bytes(&[AstroGaussianSplat::isotropic(
+        [1.0, 0.0, 0.0],
+        0.5,
+        100.0,
+        1.0e4,
+        0.3,
+        0.0,
+        SplatPhase::Gas,
+    )])
+    .unwrap();
+    let pack_b = write_splat_pack_to_bytes(&[AstroGaussianSplat::isotropic(
+        [9.0, 0.0, 0.0],
+        0.5,
+        9999.0,
+        2.0e4,
+        0.5,
+        0.0,
+        SplatPhase::Gas,
+    )])
+    .unwrap();
+    assert_eq!(pack_a.len(), pack_b.len(), "test requires identical file sizes");
+
+    let target_path = splat_dir.join("swap.cgs-splat");
+    std::fs::write(&target_path, &pack_a).unwrap();
+
+    let app = router_with_splat_dir(tmp.path(), Some(splat_dir.clone()));
+
+    // First status call populates SplatStatusCache for pack_a.
+    let resp1 = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/splats/status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp1.status(), StatusCode::OK);
+    let body1 = resp1.into_body().collect().await.unwrap().to_bytes();
+    let st1: SplatsStatusResponse = serde_json::from_slice(&body1).unwrap();
+    assert_eq!(st1.file_count, 1);
+    assert!((st1.files[0].total_weight - 100.0).abs() < 1e-6);
+
+    // Atomically replace with a different inode of identical size (within the same mtime tick).
+    let staged_path = splat_dir.join(".swap.tmp");
+    std::fs::write(&staged_path, &pack_b).unwrap();
+    std::fs::rename(&staged_path, &target_path).unwrap();
+
+    let resp2 = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/splats/status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), StatusCode::OK);
+    let body2 = resp2.into_body().collect().await.unwrap().to_bytes();
+    let st2: SplatsStatusResponse = serde_json::from_slice(&body2).unwrap();
+    assert_eq!(st2.file_count, 1);
+    assert!(
+        (st2.files[0].total_weight - 9999.0).abs() < 1e-6,
+        "cache must invalidate on same-size atomic inode replacement, got {}",
+        st2.files[0].total_weight
+    );
+}
+
+#[tokio::test]
+async fn test_splats_zero_splat_pack_status_prefix_and_range() {
+    let tmp = TempDirGuard::new("splats-zero-pack");
+    let splat_dir = tmp.path().join("splats");
+    std::fs::create_dir_all(&splat_dir).unwrap();
+
+    let empty_bytes = write_splat_pack_to_bytes(&[]).unwrap();
+    assert_eq!(empty_bytes.len(), SPLAT_PACK_HEADER_SIZE);
+    std::fs::write(splat_dir.join("empty.cgs-splat"), &empty_bytes).unwrap();
+
+    let app = router_with_splat_dir(tmp.path(), Some(splat_dir));
+
+    // 1. /api/splats/status sees valid 0-splat pack (ready: false since splat_count == 0)
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/api/splats/status")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = resp.into_body().collect().await.unwrap().to_bytes();
+    let st: SplatsStatusResponse = serde_json::from_slice(&body).unwrap();
+    assert_eq!(st.file_count, 1);
+    assert_eq!(st.total_splats, 0);
+    assert!(!st.ready);
+    assert!(st.files[0].valid);
+    assert_eq!(st.files[0].splat_count, 0);
+
+    // 2. /api/splats/prefix returns the 40-byte header with 0 records
+    let (status, headers, body) =
+        get_range(&app, "/api/splats/prefix?pack=empty.cgs-splat&fraction=1.0").await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(body.len(), SPLAT_PACK_HEADER_SIZE);
+    assert_eq!(headers.get(HEADER_SPLAT_TOTAL).unwrap(), "0");
+    assert_eq!(headers.get(HEADER_SPLAT_RETURNED).unwrap(), "0");
+    let (hdr, splats) = read_splat_pack(&mut Cursor::new(&body)).unwrap();
+    assert_eq!(hdr.splat_count, 0);
+    assert!(splats.is_empty());
+
+    // 3. /api/splats/range start=0&count=0 and start=0&count=10 both return 40-byte header
+    for uri in [
+        "/api/splats/range?pack=empty.cgs-splat&start=0&count=0",
+        "/api/splats/range?pack=empty.cgs-splat&start=0&count=10",
+    ] {
+        let (status, headers, body) = get_range(&app, uri).await;
+        assert_eq!(status, StatusCode::OK, "{uri}");
+        assert_eq!(body, empty_bytes);
+        assert_eq!(headers.get(HEADER_SPLAT_TOTAL).unwrap(), "0");
+        assert_eq!(headers.get(HEADER_SPLAT_RETURNED).unwrap(), "0");
+    }
+}
