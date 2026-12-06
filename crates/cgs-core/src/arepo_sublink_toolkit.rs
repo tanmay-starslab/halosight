@@ -1373,8 +1373,8 @@ pub fn resolve_python_from_env(
         if base.is_file() {
             return base.to_string_lossy().into_owned();
         }
-        for rel in ["bin/python3", "bin/python", "Scripts/python.exe"] {
-            let candidate = base.join(rel);
+        for (dir, exe) in [("bin", "python3"), ("bin", "python"), ("Scripts", "python.exe")] {
+            let candidate = base.join(dir).join(exe);
             if candidate.is_file() {
                 return candidate.to_string_lossy().into_owned();
             }
