@@ -141,6 +141,10 @@ export interface GalapyToolkitResult {
 
 export interface GalapyToolkitModalOptions {
   onPopOut?: () => void;
+  onRunUpstream?: (handoff: {
+    redshift: number;
+    points: Array<{ label: string; wave_um: number; flux_ujy: number; err_ujy: number }>;
+  }) => void;
 }
 
 export const GALAPY_PRESET_IDS = [
@@ -926,6 +930,11 @@ export class GalapyToolkitModal {
           </div></div>
           <div class="gp-tk-header-actions">
             ${
+              this.options.onRunUpstream
+                ? `<button type="button" class="gp-tk-btn" data-action="run-upstream" data-tooltip="Hand off photometry and redshift to the real upstream GalaPy Python runner">Run Upstream</button>`
+                : ''
+            }
+            ${
               this.options.onPopOut
                 ? `<button type="button" class="gp-tk-btn" data-action="popout" data-tooltip="Open GalaPy Studio in a dedicated window">Pop Out</button>`
                 : ''
@@ -1091,6 +1100,21 @@ export class GalapyToolkitModal {
   private bindStaticControls(): void {
     const closeBtn = this.backdrop.querySelector<HTMLButtonElement>('[data-action="close"]');
     closeBtn?.addEventListener('click', () => this.close());
+
+    const runUpstreamBtn = this.backdrop.querySelector<HTMLButtonElement>('[data-action="run-upstream"]');
+    runUpstreamBtn?.addEventListener('click', () => {
+      if (!this.options.onRunUpstream) return;
+      const pts = (this.result?.photometry ?? [])
+        .filter((p) => p.fnu_mjy > 0)
+        .map((p) => ({
+          label: p.band,
+          wave_um: p.lambda_eff_um,
+          flux_ujy: p.fnu_mjy * 1e3,
+          err_ujy: Math.max(p.fnu_mjy * 1e3 * 0.08, 1e-4),
+        }));
+      this.close();
+      this.options.onRunUpstream({ redshift: this.req.redshift, points: pts });
+    });
 
     const popOutBtn = this.backdrop.querySelector<HTMLButtonElement>('[data-action="popout"]');
     popOutBtn?.addEventListener('click', () => {

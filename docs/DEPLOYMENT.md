@@ -131,6 +131,8 @@ with CgsClient("http://127.0.0.1:8790") as cgs:
 | `CGS_URL_FILE` | *(auto)* | Optional mode-`0600` file path for the off-loopback access URL (defaults to `~/.halosight/session-<job>.url`) |
 | `CGS_DOCS_DIR` | `docs-site` | Offline documentation served at `/docs` (`/app/docs-site` in Docker, `/opt/halosight/docs-site` in Apptainer) |
 | `CGS_PYTHON` | `python3` | Interpreter for the HDF5/yt bridges (`/opt/halosight/venv/bin/python` in both images) |
+| `CGS_ENVS_DIR` | OS app data dir | Root directory for app-managed toolkit environments (forced to `0700` on Unix by default) |
+| `CGS_ENVS_SHARED` | *(unset)* | Set to `1` to opt into shared group-readable (`0750`, preserving `2750` setgid) permissions on `CGS_ENVS_DIR`; refuses group- or world-writable roots |
 
 ---
 

@@ -303,7 +303,7 @@ def test_matrix_upstream_claims_have_versions_and_endpoint_markers() -> None:
                 assert re.fullmatch(r"upstream \(v?\d[\w.+-]*\)", mode), f"{tid}: upstream without version: {mode}"
                 assert installed != "not installed", f"{tid}: upstream run but package not installed"
         if endpoint != "native Rust":
-            assert tid in ("pyneb", "rbcodes"), f"{tid}: only pyneb and rbcodes endpoints can run upstream"
+            assert tid in ("pyneb", "rbcodes", "ppxf"), f"{tid}: only pyneb, rbcodes, and ppxf endpoints can run upstream"
     # The two endpoint upstream paths exist in code, and the rbcodes bridge uses the rbcodes 3.x API.
     assert '"external_pyneb"' in (REPO_ROOT / "crates/cgs-server/src/pyneb_toolkit_api.rs").read_text(encoding="utf-8")
     rb_src = (CORE_SRC / "rbcodes_toolkit.rs").read_text(encoding="utf-8")

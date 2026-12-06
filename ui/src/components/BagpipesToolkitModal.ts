@@ -116,6 +116,10 @@ interface BagpipesEngineStatus {
 export interface BagpipesToolkitModalOptions {
   onClose?: () => void;
   onNotify?: (msg: string, sub?: string) => void;
+  onRunUpstream?: (handoff: {
+    redshift: number;
+    points: Array<{ label: string; wave_um: number; flux_ujy: number; err_ujy: number }>;
+  }) => void;
 }
 
 interface PresetDefaults {
@@ -444,6 +448,7 @@ export class BagpipesToolkitModal {
                 <option value="jwst_highz_z6">JWST High-z LBG (z = 6.20)</option>
               </select>
             </label>
+            ${this.opts.onRunUpstream ? '<button type="button" class="sps-btn" data-action="run-upstream" data-tooltip="Hand off photometry and redshift to the real upstream BAGPIPES Python runner in the managed sed env">Run Upstream</button>' : ''}
             <button type="button" class="sps-btn" data-action="export-python">run_bagpipes.py</button>
             <button type="button" class="sps-btn" data-action="export-bibtex">BibTeX</button>
             <button type="button" class="sps-close-btn" data-action="close" aria-label="Close Bagpipes Studio">
@@ -720,6 +725,18 @@ export class BagpipesToolkitModal {
       switch (btn.dataset.action) {
         case 'close':
           this.close();
+          break;
+        case 'run-upstream':
+          if (this.opts.onRunUpstream) {
+            const pts = (this.data?.photometry ?? []).map((p) => ({
+              label: p.band,
+              wave_um: p.lambda_eff_um,
+              flux_ujy: p.flux_obs_ujy,
+              err_ujy: Math.max(p.flux_err_ujy, 1e-4),
+            }));
+            this.close({ silent: true });
+            this.opts.onRunUpstream({ redshift: this.params.redshift, points: pts });
+          }
           break;
         case 'export-python':
           this.downloadTextFile('run_bagpipes.py', this.data?.python_script ?? '', 'text/x-python');

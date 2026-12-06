@@ -80,7 +80,11 @@ pub struct ColumnStats {
 }
 
 /// Absorption path length per proper kpc at `redshift`, `dX/dl = (H0 / c) (1 + z)^3`.
+/// Returns `0.0` if `h0_kms_mpc` is non-finite or `<= 0`, or if `redshift` is non-finite.
 pub fn absorption_path_per_kpc(h0_kms_mpc: f64, redshift: f64) -> f64 {
+    if !h0_kms_mpc.is_finite() || h0_kms_mpc <= 0.0 || !redshift.is_finite() {
+        return 0.0;
+    }
     let a_inv = 1.0 + redshift.max(0.0);
     h0_kms_mpc / C_KMS / KPC_PER_MPC * a_inv * a_inv * a_inv
 }
@@ -116,36 +120,56 @@ pub fn column_statistics(
     cfg: &ColumnStatsConfig,
 ) -> ColumnStats {
     let n_pix = (width * height).min(values.len());
+    // Finite pixels with N > 1 cm^-2 store log10(N); finite pixels with N <= 1 cm^-2 are
+    // censored (NEG_INFINITY so quantiles landing on censored pixels return None rather than
+    // a fabricated 0.0); non-finite pixels (NaN/Inf) are marked NaN and excluded from all counts.
     let log_n: Vec<f64> = values[..n_pix]
         .par_iter()
         .map(|&v| {
             let v = v as f64;
-            if v.is_finite() && v > 1.0 {
+            if !v.is_finite() {
+                f64::NAN
+            } else if v > 1.0 {
                 v.log10()
             } else {
-                LOG_N_FLOOR
+                f64::NEG_INFINITY
             }
         })
         .collect();
 
-    // (1) CDDF over all pixels: f = count / (N_pix dX dN).
+    // (1) CDDF over all valid (finite) pixels: f = count / (N_valid dX dN).
     let n_cddf = ((CDDF_LOG_N_MAX - CDDF_LOG_N_MIN) * CDDF_BINS_PER_DEX) as usize;
     let lo_idx = (CDDF_LOG_N_MIN * CDDF_BINS_PER_DEX) as i64;
     let mut counts = vec![0u64; n_cddf];
+    let mut valid_n_pix = 0usize;
     for &l in &log_n {
-        let b = (l * CDDF_BINS_PER_DEX).floor() as i64 - lo_idx;
-        if (0..n_cddf as i64).contains(&b) {
-            counts[b as usize] += 1;
+        if l.is_nan() {
+            continue;
+        }
+        valid_n_pix += 1;
+        if l.is_finite() {
+            let b = (l * CDDF_BINS_PER_DEX).floor() as i64 - lo_idx;
+            if (0..n_cddf as i64).contains(&b) {
+                counts[b as usize] += 1;
+            }
         }
     }
-    let dx_per_pixel =
-        if cfg.redshift.is_finite() && cfg.depth_kpc.is_finite() && cfg.depth_kpc > 0.0 {
-            let dx = absorption_path_per_kpc(cfg.h0_kms_mpc, cfg.redshift) * cfg.depth_kpc;
-            if dx.is_finite() { dx } else { 0.0 }
+    let dx_per_pixel = if cfg.h0_kms_mpc.is_finite()
+        && cfg.h0_kms_mpc > 0.0
+        && cfg.redshift.is_finite()
+        && cfg.depth_kpc.is_finite()
+        && cfg.depth_kpc > 0.0
+    {
+        let dx = absorption_path_per_kpc(cfg.h0_kms_mpc, cfg.redshift) * cfg.depth_kpc;
+        if dx.is_finite() && dx > 0.0 {
+            dx
         } else {
             0.0
-        };
-    let path_total = n_pix as f64 * dx_per_pixel;
+        }
+    } else {
+        0.0
+    };
+    let path_total = valid_n_pix as f64 * dx_per_pixel;
     let (mut cddf_log_n, mut cddf, mut cddf_count) = (Vec::new(), Vec::new(), Vec::new());
     if let (Some(first), Some(last)) = (
         counts.iter().position(|&c| c > 0),
@@ -217,7 +241,10 @@ pub fn column_statistics(
                 if r2 < nb_sq {
                     let b = r2.sqrt() as usize;
                     if b < nb {
-                        bins[b].push(log_n[p + x]);
+                        let val = log_n[p + x];
+                        if !val.is_nan() {
+                            bins[b].push(val);
+                        }
                     }
                 }
             }
@@ -264,7 +291,7 @@ pub fn column_statistics(
         .collect();
 
     ColumnStats {
-        n_pixels: n_pix,
+        n_pixels: valid_n_pix,
         dx_per_pixel,
         cddf_log_n,
         cddf,
@@ -434,6 +461,14 @@ mod tests {
             assert_eq!(s.dx_per_pixel, 0.0);
             assert!(s.cddf.iter().all(Option::is_none));
         }
+        for bad_h0 in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -67.36] {
+            assert_eq!(absorption_path_per_kpc(bad_h0, 0.0), 0.0);
+            let mut c = cfg(vec![13.5]);
+            c.h0_kms_mpc = bad_h0;
+            let s = column_statistics(&vals, 8, 8, &c);
+            assert_eq!(s.dx_per_pixel, 0.0);
+            assert!(s.cddf.iter().all(Option::is_none));
+        }
 
         // Non-finite or non-positive pix_kpc -> finite edges, no pixels binned
         for bad_pix in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -1.0] {
@@ -530,5 +565,50 @@ mod tests {
             }
         }
         assert_eq!(s.pixels_per_bin, ref_counts);
+    }
+
+    #[test]
+    fn censored_and_nan_pixels_handle_percentiles_and_counts_accurately() {
+        // 10x10 map with 1 radial bin covering the inscribed circle (R < 5 kpc).
+        // Put 80% 0.0 (censored) pixels, 20% 1e14 pixels, and 1 NaN + 1 Inf pixel inside the bin.
+        let (w, h) = (10, 10);
+        let mut c = cfg(vec![13.5]);
+        c.rvir_kpc = 10.0;
+        c.n_radial_bins = 1;
+        let half = w as f64 * 0.5;
+
+        let mut inside_indices = Vec::new();
+        for y in 0..h {
+            for x in 0..w {
+                let u = x as f64 + 0.5 - half;
+                let v = y as f64 + 0.5 - half;
+                if u.hypot(v) < 5.0 {
+                    inside_indices.push(y * w + x);
+                }
+            }
+        }
+        // Leave 2 pixels inside for NaN and +Inf; split the remaining finite pixels 80% / 20%.
+        let total_inside = inside_indices.len();
+        let n_finite_inside = total_inside - 2;
+        let n_detected = (n_finite_inside as f64 * 0.20).round() as usize;
+        let mut vals = vec![0.0_f32; w * h];
+        vals[inside_indices[0]] = f32::NAN;
+        vals[inside_indices[1]] = f32::INFINITY;
+        for &idx in &inside_indices[2..2 + n_detected] {
+            vals[idx] = 1.0e14_f32;
+        }
+
+        let s = column_statistics(&vals, w, h, &c);
+        // NaN and Inf are excluded from both n_pixels and pixels_per_bin.
+        assert_eq!(s.n_pixels, w * h - 2);
+        assert_eq!(s.pixels_per_bin[0], n_finite_inside);
+        // 80% censored -> p16 and p50 are censored (None), while p84 hits the 1e14 pixels.
+        assert_eq!(s.log_n_p16[0], None);
+        assert_eq!(s.log_n_p50[0], None);
+        let p84 = s.log_n_p84[0].expect("p84 should fall in the top 20% detected pixels");
+        assert!((p84 - 14.0).abs() < 1e-5, "p84={p84}");
+        // Covering fraction uses only finite pixels in the denominator.
+        let expected_fc = n_detected as f64 / n_finite_inside as f64;
+        assert!((s.covering[0].f_c[0].unwrap() - expected_fc).abs() < 1e-12);
     }
 }
