@@ -4,38 +4,48 @@
 //!   halo mass function, Diemer & Joyce (2019) concentration-mass relation, NFW/Einasto/DK14
 //!   density profiles with splashback radius R_sp, and exports `run_colossus.py` + BibTeX.
 
+use crate::cosmo_igm_upstream::probe_managed_packages;
+use crate::AppState;
 use axum::{
+    extract::State,
     http::StatusCode,
     response::{IntoResponse, Response},
     Json,
 };
 use cgs_core::colossus_toolkit::{
-    detect_local_colossus_bridge, run_colossus_toolkit, ColossusExternalBridgeStatus,
-    ColossusToolkitRequest, ColossusToolkitResponse,
+    run_colossus_toolkit, ColossusToolkitRequest, ColossusToolkitResponse,
 };
 
 /// `GET /api/toolkits/colossus/status`
-pub async fn colossus_status_handler() -> Response {
-    let res = tokio::task::spawn_blocking(detect_local_colossus_bridge).await;
-    match res {
-        Ok(status) => (StatusCode::OK, Json(status)).into_response(),
-        Err(_) => (
-            StatusCode::OK,
-            Json(ColossusExternalBridgeStatus {
-                native_engine: "cgs-core::colossus_toolkit (Rust)".to_string(),
-                native_available: true,
-                python_version: None,
-                colossus_available: false,
-                colossus_version: None,
-                numpy_available: false,
-                scipy_available: false,
-                external_bridge_ready: false,
-                engine_mode: "native_rust".to_string(),
-                install_command: "pip install colossus numpy scipy".to_string(),
-            }),
-        )
-            .into_response(),
-    }
+pub async fn colossus_status_handler(State(state): State<AppState>) -> Response {
+    let probe = probe_managed_packages(&state, "colossus", &["colossus", "numpy", "scipy"]).await;
+    let colossus_version = probe.packages.get("colossus").cloned().flatten();
+    let colossus_available = colossus_version.is_some();
+    let numpy_available = probe.packages.get("numpy").and_then(|v| v.as_ref()).is_some();
+    let scipy_available = probe.packages.get("scipy").and_then(|v| v.as_ref()).is_some();
+    let external_bridge_ready = colossus_available && numpy_available && scipy_available;
+    let engine_mode = if colossus_available {
+        "upstream_ready"
+    } else {
+        "analytical_preview"
+    };
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "native_engine": "cgs-core::colossus_toolkit (Rust Analytical Preview)",
+            "native_available": true,
+            "python_version": probe.python_version,
+            "colossus_available": colossus_available,
+            "colossus_version": colossus_version,
+            "numpy_available": numpy_available,
+            "scipy_available": scipy_available,
+            "external_bridge_ready": external_bridge_ready,
+            "engine_mode": engine_mode,
+            "env_group": probe.env_group,
+            "install_command": "pip install colossus numpy scipy",
+        })),
+    )
+        .into_response()
 }
 
 /// `POST /api/toolkits/colossus/run`

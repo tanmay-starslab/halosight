@@ -7,10 +7,13 @@
 //       ASTRO_SPLAT_PROJECT_WGSL
 //       ASTRO_SPLAT_BITONIC_SORT_WGSL
 //       ASTRO_SPLAT_RENDER_WGSL
+//       ASTRO_SPLAT_TONEMAP_WGSL
 //   - Pure-JS Compute & Packing Helpers (runnable in Node without WebGPU):
 //       nextPowerOfTwo(n)
 //       computeBitonicSortSchedule(splatCount)
 //       packSplatsToWebGPUStorageBuffer(splatData)
+//       computeCalibratedDimmingFactor(totalWeight, splatCount)
+//       validateWebGPUSplatLimits(deviceLimits, splatCount)
 //       probeWebGPUCapability(options)
 //   - Renderers & Unified Backend:
 //       createAstroSplatWebGPURenderer(device, options)
@@ -32,17 +35,22 @@ export {
 };
 
 export const ASTRO_SPLAT_WORKGROUP_SIZE = 256;
-export const ASTRO_SPLAT_STORAGE_STRIDE_BYTES = CGS_SPLAT_RECORD_STRIDE_F32; // 64 bytes (16 x f32)
-export const ASTRO_SPLAT_PROJECTED_STRIDE_BYTES = 64; // 4 x vec4<f32>
+export const ASTRO_SPLAT_STORAGE_STRIDE_F32 = 20; // 20 x f32 (80 bytes, 16-byte aligned; includes phase)
+export const ASTRO_SPLAT_STORAGE_STRIDE_BYTES = ASTRO_SPLAT_STORAGE_STRIDE_F32 * 4; // 80 bytes
+export const ASTRO_SPLAT_PROJECTED_STRIDE_BYTES = 80; // 5 x vec4<f32> (includes tauFlux + phase)
 export const ASTRO_SPLAT_SORT_ENTRY_STRIDE_BYTES = 8; // 2 x u32
 export const ASTRO_SPLAT_PROJECT_UNIFORMS_BYTES = 176;
 export const ASTRO_SPLAT_RENDER_UNIFORMS_BYTES = 32;
+export const ASTRO_SPLAT_TONEMAP_UNIFORMS_BYTES = 32;
 export const ASTRO_SPLAT_BITONIC_UNIFORM_STRIDE_BYTES = 256; // WebGPU minUniformBufferOffsetAlignment
+export const ASTRO_SPLAT_HDR_FORMAT = "rgba16float";
 
-// Standard WebGPU GPUBufferUsage bitflags (defined locally for headless Node compatibility)
+// Standard WebGPU GPUBufferUsage & GPUTextureUsage bitflags (defined locally for headless Node compatibility)
 const GPU_USAGE_UNIFORM = 0x0040;
 const GPU_USAGE_STORAGE = 0x0080;
 const GPU_USAGE_COPY_DST = 0x0008;
+const GPU_TEX_USAGE_TEXTURE_BINDING = 0x0004;
+const GPU_TEX_USAGE_RENDER_ATTACHMENT = 0x0010;
 
 // ---------------------------------------------------------------------------
 // 1. WGSL Compute Shader: 3D->2D EWA Projection, Frustum Culling & Flux Renorm
@@ -56,9 +64,9 @@ const MIN_EIGENVALUE: f32 = 1e-8;
 const INVALID_SORT_KEY: u32 = 0xffffffffu;
 const INVALID_SPLAT_INDEX: u32 = 0xffffffffu;
 
-// 64-byte aligned 3D Gaussian GPU record (16 x f32 scalars avoid WGSL vec3
-// 16-byte alignment padding drift). Carries physical weight and opacityKappa
-// for exact Beer-Lambert optical depth tau = kappa * w * G.
+// 80-byte aligned 3D Gaussian GPU record (20 x f32 scalars avoid WGSL vec3
+// 16-byte alignment padding drift). Carries physical weight, opacityKappa,
+// and phase (0=Gas, 1=Star, 2=Dust, 3=Filament) for exact Beer-Lambert RT.
 struct AstroGaussianSplat {
   px: f32,
   py: f32,
@@ -76,14 +84,19 @@ struct AstroGaussianSplat {
   a: f32,
   weight: f32,
   opacityKappa: f32,
+  phase: f32,
+  _pad0: f32,
+  _pad1: f32,
+  _pad2: f32,
 };
 
-// 64-byte aligned projected 2D EWA splat consumed by ASTRO_SPLAT_RENDER_WGSL.
+// 80-byte aligned projected 2D EWA splat consumed by ASTRO_SPLAT_RENDER_WGSL.
 struct ProjectedSplat {
   ndcCenter: vec4<f32>,    // xy: NDC center, z: NDC depth, w: visible flag (1.0 or 0.0)
   axesPx: vec4<f32>,       // xy: majorAxis (px), zw: minorAxis (px)
-  conicAndFlux: vec4<f32>, // xyz: conic (invCov2D), w: retainedMass-renormalized flux weight
+  conicAndFlux: vec4<f32>, // xyz: conic (invCov2D), w: retainedMass-renormalized emission flux weight
   color: vec4<f32>,        // rgba
+  radiative: vec4<f32>,    // x: renormalized tau flux (kappa * w * truncNorm), y: phase, zw: reserved
 };
 
 struct SortEntry {
@@ -100,10 +113,10 @@ struct ProjectUniforms {
   lowPassVar: f32,
   splatCount: u32,
   paddedCount: u32,
-  sortOrder: u32,      // 0u = back-to-front (ascending zCam), 1u = front-to-back
+  sortOrder: u32,        // 0u = back-to-front (ascending zCam), 1u = front-to-back
   dimmingFactor: f32,
-  mode: u32,           // 0u = optically-thin, 1u = beer-lambert
-  _pad0: u32,
+  mode: u32,             // 0u = optically-thin, 1u = beer-lambert
+  writeSortEntries: u32, // 1u = write sortEntries[idx], 0u = preserve cached sortEntries
 };
 
 @group(0) @binding(0) var<uniform> u: ProjectUniforms;
@@ -154,9 +167,12 @@ fn writeCulledSplat(idx: u32) {
     vec4<f32>(0.0, 0.0, 2.0, 0.0),
     vec4<f32>(0.0, 0.0, 0.0, 0.0),
     vec4<f32>(1.0, 0.0, 1.0, 0.0),
+    vec4<f32>(0.0, 0.0, 0.0, 0.0),
     vec4<f32>(0.0, 0.0, 0.0, 0.0)
   );
-  sortEntries[idx] = SortEntry(INVALID_SORT_KEY, idx);
+  if (u.writeSortEntries != 0u) {
+    sortEntries[idx] = SortEntry(INVALID_SORT_KEY, idx);
+  }
 }
 
 @compute @workgroup_size(256, 1, 1)
@@ -168,7 +184,9 @@ fn main(@builtin(global_invocation_id) globalId: vec3<u32>) {
 
   // Pad trailing slots up to power-of-two size for bitonic sort
   if (idx >= u.splatCount) {
-    sortEntries[idx] = SortEntry(INVALID_SORT_KEY, INVALID_SPLAT_INDEX);
+    if (u.writeSortEntries != 0u) {
+      sortEntries[idx] = SortEntry(INVALID_SORT_KEY, INVALID_SPLAT_INDEX);
+    }
     return;
   }
 
@@ -182,17 +200,24 @@ fn main(@builtin(global_invocation_id) globalId: vec3<u32>) {
     !isFiniteF32(s.qy) ||
     !isFiniteF32(s.qz) ||
     !isFiniteF32(s.qw) ||
+    !isFiniteF32(s.r) ||
+    !isFiniteF32(s.g) ||
+    !isFiniteF32(s.b) ||
+    !isFiniteF32(s.a) ||
     !isFiniteF32(s.weight) ||
-    !isFiniteF32(s.opacityKappa)
+    !isFiniteF32(s.opacityKappa) ||
+    !isFiniteF32(s.phase)
   ) {
     writeCulledSplat(idx);
     return;
   }
 
+  let isOrtho = abs(u.projMatrix[2][3]) < 1e-6 && u.projMatrix[3][3] > 0.5;
   let camPos = u.viewMatrix * vec4<f32>(pos, 1.0);
 
-  // Near-plane culling (camera looks along -Z); negated comparison rejects NaN
-  if (!(camPos.z < -1e-4) || !isFiniteVec3(camPos.xyz)) {
+  // Near-plane culling for perspective cameras (camera looks along -Z);
+  // orthographic cameras allow splats at camPos.z >= 0 within [near, far].
+  if ((!isOrtho && !(camPos.z < -1e-4)) || !isFiniteVec3(camPos.xyz)) {
     writeCulledSplat(idx);
     return;
   }
@@ -226,14 +251,26 @@ fn main(@builtin(global_invocation_id) globalId: vec3<u32>) {
   );
   let covCam = W * cov3d * transpose(W);
 
-  // Local affine perspective EWA Jacobian J at camera-space center
-  let z = max(1e-4, -camPos.z);
-  let invZ = 1.0 / z;
-  let invZ2 = invZ * invZ;
-  let j00 = u.focal.x * invZ;
-  let j02 = u.focal.x * camPos.x * invZ2;
-  let j11 = u.focal.y * invZ;
-  let j12 = u.focal.y * camPos.y * invZ2;
+  // Local affine EWA Jacobian J at camera-space center (branching on orthographic vs perspective)
+  var j00: f32;
+  var j02: f32;
+  var j11: f32;
+  var j12: f32;
+  if (isOrtho) {
+    // Exact orthographic line-of-sight marginalization Jacobian (no 1/z scaling or shear)
+    j00 = u.focal.x;
+    j02 = 0.0;
+    j11 = u.focal.y;
+    j12 = 0.0;
+  } else {
+    let z = max(1e-4, -camPos.z);
+    let invZ = 1.0 / z;
+    let invZ2 = invZ * invZ;
+    j00 = u.focal.x * invZ;
+    j02 = u.focal.x * camPos.x * invZ2;
+    j11 = u.focal.y * invZ;
+    j12 = u.focal.y * camPos.y * invZ2;
+  }
 
   let c00 = covCam[0][0];
   let c01 = covCam[1][0];
@@ -296,18 +333,19 @@ fn main(@builtin(global_invocation_id) globalId: vec3<u32>) {
   }
 
   // Exact retained-mass renormalization inside sigmaRadius truncation disk.
-  // In optically-thin mode (u.mode == 0u): flux = w * truncNorm * G.
-  // In Beer-Lambert mode (u.mode != 0u): optical depth tau = kappa * w * truncNorm * G.
+  // Carry separate emission flux (w * truncNorm) and optical depth flux
+  // (kappa * w * truncNorm) plus phase so zero-kappa Gas/Star/Filament emitters
+  // render behind Dust absorbers in Beer-Lambert mode.
   let r2 = sigmaRadius * sigmaRadius;
   let retainedMass = max(1e-6, 1.0 - exp(-0.5 * r2));
   let norm2D = 1.0 / (TWO_PI * sqrt(det));
   let truncNorm = norm2D / retainedMass;
-  let effectiveWeight = select(
-    max(0.0, s.weight),
-    max(0.0, s.weight) * max(0.0, s.opacityKappa),
+  let emissionFluxWeight = max(0.0, s.weight) * truncNorm;
+  let tauFluxWeight = select(
+    0.0,
+    max(0.0, s.weight) * max(0.0, s.opacityKappa) * truncNorm,
     u.mode != 0u
   );
-  let renormalizedFluxWeight = effectiveWeight * truncNorm;
 
   // Remap OpenGL/WebGL [-1, 1] NDC depth to WebGPU [0, 1] clip-space depth so
   // shared projection matrices never clip near-half splats where z_ndc < 0.
@@ -316,14 +354,17 @@ fn main(@builtin(global_invocation_id) globalId: vec3<u32>) {
   projectedSplats[idx] = ProjectedSplat(
     vec4<f32>(ndcCenter.x, ndcCenter.y, webgpuDepth, 1.0),
     vec4<f32>(majorAxis.x, majorAxis.y, minorAxis.x, minorAxis.y),
-    vec4<f32>(conic.x, conic.y, conic.z, renormalizedFluxWeight),
-    vec4<f32>(s.r, s.g, s.b, s.a)
+    vec4<f32>(conic.x, conic.y, conic.z, emissionFluxWeight),
+    vec4<f32>(s.r, s.g, s.b, s.a),
+    vec4<f32>(tauFluxWeight, s.phase, 0.0, 0.0)
   );
 
   // Order-preserving uint32 depth key for Beer-Lambert bitonic sort
-  let baseKey = floatToSortableU32(camPos.z);
-  let sortKey = select(baseKey, ~baseKey, u.sortOrder != 0u);
-  sortEntries[idx] = SortEntry(sortKey, idx);
+  if (u.writeSortEntries != 0u) {
+    let baseKey = floatToSortableU32(camPos.z);
+    let sortKey = select(baseKey, ~baseKey, u.sortOrder != 0u);
+    sortEntries[idx] = SortEntry(sortKey, idx);
+  }
 }
 `;
 
@@ -378,6 +419,7 @@ struct ProjectedSplat {
   axesPx: vec4<f32>,
   conicAndFlux: vec4<f32>,
   color: vec4<f32>,
+  radiative: vec4<f32>,
 };
 
 struct SortEntry {
@@ -392,7 +434,7 @@ struct RenderUniforms {
   splatCount: u32,
   mode: u32,             // 0u = optically-thin (additive), 1u = beer-lambert (alpha-blended)
   useSortedIndices: u32, // 0u = direct instanceIndex, 1u = sortEntries[instanceIndex].index
-  _pad0: u32,
+  hybridAdditive: u32,   // 1u = output alpha 0 in optically-thin so premultiplied canvas adds over WebGL2 volume
 };
 
 @group(0) @binding(0) var<uniform> u: RenderUniforms;
@@ -405,6 +447,8 @@ struct VertexOut {
   @location(1) conic: vec3<f32>,
   @location(2) renormalizedFluxWeight: f32,
   @location(3) color: vec4<f32>,
+  @location(4) tauFlux: f32,
+  @location(5) phase: f32,
 };
 
 @vertex
@@ -421,6 +465,8 @@ fn vs_main(
     out.conic = vec3<f32>(1.0, 0.0, 1.0);
     out.renormalizedFluxWeight = 0.0;
     out.color = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    out.tauFlux = 0.0;
+    out.phase = 0.0;
     return out;
   }
 
@@ -431,6 +477,8 @@ fn vs_main(
     out.conic = vec3<f32>(1.0, 0.0, 1.0);
     out.renormalizedFluxWeight = 0.0;
     out.color = vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    out.tauFlux = 0.0;
+    out.phase = 0.0;
     return out;
   }
 
@@ -453,6 +501,8 @@ fn vs_main(
   out.conic = proj.conicAndFlux.xyz;
   out.renormalizedFluxWeight = proj.conicAndFlux.w;
   out.color = proj.color;
+  out.tauFlux = proj.radiative.x;
+  out.phase = proj.radiative.y;
   return out;
 }
 
@@ -476,16 +526,93 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     if (!(intensity >= 0.0 && intensity <= 3.4e38)) {
       discard;
     }
-    return vec4<f32>(in.color.rgb * intensity, intensity);
+    let outAlpha = select(intensity, 0.0, u.hybridAdditive != 0u);
+    return vec4<f32>(in.color.rgb * intensity, outAlpha);
   } else {
-    // Beer-Lambert dust/star radiative transfer: alpha = 1 - exp(-tau)
-    let tau = max(0.0, in.renormalizedFluxWeight) * g;
-    let alpha = clamp(1.0 - exp(-tau), 0.0, 0.9999) * clamp(in.color.a, 0.0, 1.0);
-    if (!(alpha > 1e-5)) {
-      discard;
+    // Beer-Lambert radiative transfer matching Rust render_beer_lambert_map:
+    //   - Dust (phase == 2): pure absorber with rgb = 0, alpha = 1 - exp(-tau)
+    //   - Zero-kappa Gas/Star/Filament (phase != 2, tau == 0): additive emitter behind dust (alpha = 0)
+    //   - Self-absorbing emitter (phase != 2, tau > 0): Delta I = sigma * (1 - exp(-tau)) / tau, alpha = 1 - exp(-tau)
+    // Transmittance is never multiplied by display color.a.
+    let sigma = max(0.0, in.renormalizedFluxWeight) * g;
+    let tau = max(0.0, in.tauFlux) * g;
+    let isDust = abs(in.phase - 2.0) < 0.5;
+    if (isDust) {
+      let alpha = clamp(1.0 - exp(-tau), 0.0, 0.9999);
+      if (!(alpha > 1e-5)) {
+        discard;
+      }
+      return vec4<f32>(0.0, 0.0, 0.0, alpha);
+    } else if (!(tau > 1e-7)) {
+      let emission = sigma * u.dimmingFactor;
+      if (!(emission > 0.0 && emission <= 3.4e38)) {
+        discard;
+      }
+      return vec4<f32>(in.color.rgb * emission, 0.0);
+    } else {
+      let oneMinusExp = 1.0 - exp(-tau);
+      let alpha = clamp(oneMinusExp, 0.0, 0.9999);
+      let selfAbs = select(oneMinusExp / tau, 1.0 - 0.5 * tau, tau < 1e-4);
+      let emission = sigma * selfAbs * u.dimmingFactor;
+      if (!(alpha >= 0.0 && alpha <= 1.0) || !(emission >= 0.0 && emission <= 3.4e38)) {
+        discard;
+      }
+      return vec4<f32>(in.color.rgb * emission, alpha);
     }
-    return vec4<f32>(in.color.rgb * alpha * u.dimmingFactor, alpha);
   }
+}
+`;
+
+// ---------------------------------------------------------------------------
+// 3b. WGSL Fullscreen Asinh Tone-Mapping Shader (rgba16float HDR -> Swapchain)
+// ---------------------------------------------------------------------------
+
+export const ASTRO_SPLAT_TONEMAP_WGSL = /* wgsl */ `
+struct ToneMapUniforms {
+  clearColor: vec4<f32>,
+  exposure: f32,
+  softening: f32,
+  hybridAdditive: u32,
+  _pad0: u32,
+};
+
+@group(0) @binding(0) var<uniform> u: ToneMapUniforms;
+@group(0) @binding(1) var hdrTex: texture_2d<f32>;
+
+@vertex
+fn vs_tonemap(@builtin(vertex_index) vertexIndex: u32) -> @builtin(position) vec4<f32> {
+  var positions = array<vec2<f32>, 3>(
+    vec2<f32>(-1.0, -1.0),
+    vec2<f32>(3.0, -1.0),
+    vec2<f32>(-1.0, 3.0)
+  );
+  let p = positions[vertexIndex % 3u];
+  return vec4<f32>(p, 0.0, 1.0);
+}
+
+@fragment
+fn fs_tonemap(@builtin(position) fragPos: vec4<f32>) -> @location(0) vec4<f32> {
+  let dims = textureDimensions(hdrTex, 0);
+  let maxCoord = max(vec2<i32>(dims) - vec2<i32>(1, 1), vec2<i32>(0, 0));
+  let coord = clamp(vec2<i32>(fragPos.xy), vec2<i32>(0, 0), maxCoord);
+  let hdr = textureLoad(hdrTex, coord, 0);
+  let rgb = max(hdr.rgb, vec3<f32>(0.0, 0.0, 0.0));
+  let lum = max(max(rgb.r, rgb.g), rgb.b);
+  var mapped = vec3<f32>(0.0, 0.0, 0.0);
+  if (lum > 1e-12) {
+    let scaled = lum * max(1e-12, u.exposure);
+    let soft = max(1e-6, u.softening);
+    let stretched = asinh(scaled / soft);
+    let tone = stretched / (1.0 + stretched);
+    mapped = (rgb / lum) * tone;
+  }
+  if (u.hybridAdditive != 0u) {
+    // Premultiplied alpha = 0 adds tone-mapped splats over the underlying WebGL2 volume without occluding it
+    return vec4<f32>(mapped, 0.0);
+  }
+  let outRgb = clamp(u.clearColor.rgb + mapped, vec3<f32>(0.0, 0.0, 0.0), vec3<f32>(1.0, 1.0, 1.0));
+  let outA = clamp(max(u.clearColor.a, max(max(mapped.r, mapped.g), mapped.b)), 0.0, 1.0);
+  return vec4<f32>(outRgb, outA);
 }
 `;
 
@@ -560,12 +687,95 @@ export function computeBitonicSortSchedule(splatCount, workgroupSize = ASTRO_SPL
 }
 
 /**
+ * Compute a calibrated dimming factor from physical total weight (`M_sun`) and
+ * splat count so accumulated `rgba16float` intensities stay well-conditioned
+ * (preventing fp16 overflow at 65504 and 8-bit UNORM clipping on 10^4..10^10 M_sun packs).
+ *
+ * @param {number} totalWeight
+ * @param {number} splatCount
+ * @returns {number}
+ */
+export function computeCalibratedDimmingFactor(totalWeight, splatCount) {
+  const n = Math.max(0, Math.floor(Number(splatCount) || 0));
+  const tw = Number(totalWeight);
+  if (n <= 0 || !Number.isFinite(tw) || tw <= 0) {
+    return 1.0;
+  }
+  const meanWeight = tw / n;
+  if (!Number.isFinite(meanWeight) || meanWeight <= 1.0) {
+    return 1.0;
+  }
+  return 1.0 / meanWeight;
+}
+
+/**
+ * Validate WebGPU storage buffer sizes and compute dispatch dimensions against
+ * `device.limits` before allocating buffers or submitting compute passes.
+ *
+ * @param {Record<string, number>|null|undefined} deviceLimits
+ * @param {number} splatCount
+ * @returns {{ ok: boolean, reason: string | null, required: { rawBytes: number, projectedBytes: number, sortBytes: number, bitonicUniformBytes: number, workgroups: number } }}
+ */
+export function validateWebGPUSplatLimits(deviceLimits, splatCount) {
+  const count = Math.max(0, Math.floor(Number(splatCount) || 0));
+  const schedule = computeBitonicSortSchedule(count);
+  const paddedCount = count > 0 ? Math.max(1, schedule.paddedCount) : 0;
+  const rawBytes = count * ASTRO_SPLAT_STORAGE_STRIDE_BYTES;
+  const projectedBytes = count * ASTRO_SPLAT_PROJECTED_STRIDE_BYTES;
+  const sortBytes = paddedCount * ASTRO_SPLAT_SORT_ENTRY_STRIDE_BYTES;
+  const bitonicUniformBytes =
+    count > 0 ? Math.max(1, schedule.passCount) * ASTRO_SPLAT_BITONIC_UNIFORM_STRIDE_BYTES : 0;
+  const workgroups =
+    count > 0 ? Math.ceil(Math.max(count, paddedCount) / ASTRO_SPLAT_WORKGROUP_SIZE) : 0;
+  const required = { rawBytes, projectedBytes, sortBytes, bitonicUniformBytes, workgroups };
+
+  if (count === 0 || !deviceLimits || typeof deviceLimits !== "object") {
+    return { ok: true, reason: null, required };
+  }
+
+  const maxStorage = Number(deviceLimits.maxStorageBufferBindingSize);
+  if (Number.isFinite(maxStorage) && maxStorage > 0) {
+    const peakStorage = Math.max(rawBytes, projectedBytes, sortBytes);
+    if (peakStorage > maxStorage) {
+      return {
+        ok: false,
+        reason: `WebGPU maxStorageBufferBindingSize limit exceeded: need ${peakStorage} bytes for ${count} splats, limit is ${maxStorage} bytes`,
+        required,
+      };
+    }
+  }
+
+  const maxBuffer = Number(deviceLimits.maxBufferSize);
+  if (Number.isFinite(maxBuffer) && maxBuffer > 0) {
+    const peakBuffer = Math.max(rawBytes, projectedBytes, sortBytes, bitonicUniformBytes);
+    if (peakBuffer > maxBuffer) {
+      return {
+        ok: false,
+        reason: `WebGPU maxBufferSize limit exceeded: need ${peakBuffer} bytes for ${count} splats, limit is ${maxBuffer} bytes`,
+        required,
+      };
+    }
+  }
+
+  const maxWorkgroups = Number(deviceLimits.maxComputeWorkgroupsPerDimension);
+  if (Number.isFinite(maxWorkgroups) && maxWorkgroups > 0 && workgroups > maxWorkgroups) {
+    return {
+      ok: false,
+      reason: `WebGPU maxComputeWorkgroupsPerDimension limit exceeded: need ${workgroups} workgroups for ${count} splats, limit is ${maxWorkgroups}`,
+      required,
+    };
+  }
+
+  return { ok: true, reason: null, required };
+}
+
+/**
  * Pack either a decoded SoA splat object or a raw `CGSSPLT1` binary buffer
- * into a 64-byte-strided `Float32Array` matching `AstroGaussianSplat` in WGSL
- * and `CGSSPLT1` payload records byte-for-byte.
+ * into an 80-byte-strided `Float32Array` matching `AstroGaussianSplat` in WGSL
+ * (preserving `phase` and exact zero scales).
  *
  * @param {object|ArrayBuffer|ArrayBufferView} splatData
- * @returns {{ count: number, buffer: Float32Array, byteLength: number }}
+ * @returns {{ count: number, buffer: Float32Array, byteLength: number, totalWeight: number }}
  */
 export function packSplatsToWebGPUStorageBuffer(splatData) {
   if (splatData instanceof ArrayBuffer || ArrayBuffer.isView(splatData)) {
@@ -583,9 +793,9 @@ export function packSplatsToWebGPUStorageBuffer(splatData) {
         : (splatData?.positions?.length || 0) / 3,
     ),
   );
-  const out = new Float32Array(count * 16);
+  const out = new Float32Array(count * ASTRO_SPLAT_STORAGE_STRIDE_F32);
   if (count === 0) {
-    return { count: 0, buffer: out, byteLength: 0 };
+    return { count: 0, buffer: out, byteLength: 0, totalWeight: 0 };
   }
 
   const positions = splatData.positions;
@@ -594,35 +804,46 @@ export function packSplatsToWebGPUStorageBuffer(splatData) {
   const colors = splatData.colors;
   const weights = splatData.weights;
   const opacityKappas = splatData.opacityKappas;
+  const phases = splatData.phases;
+
+  let totalWeight = 0;
 
   for (let i = 0; i < count; i++) {
-    const fOff = i * 16;
+    const fOff = i * ASTRO_SPLAT_STORAGE_STRIDE_F32;
     const p3 = i * 3;
     const p4 = i * 4;
 
-    out[fOff + 0] = positions ? Number(positions[p3 + 0]) || 0 : 0;
-    out[fOff + 1] = positions ? Number(positions[p3 + 1]) || 0 : 0;
-    out[fOff + 2] = positions ? Number(positions[p3 + 2]) || 0 : 0;
+    out[fOff + 0] = positions && positions[p3 + 0] !== undefined ? Number(positions[p3 + 0]) : 0;
+    out[fOff + 1] = positions && positions[p3 + 1] !== undefined ? Number(positions[p3 + 1]) : 0;
+    out[fOff + 2] = positions && positions[p3 + 2] !== undefined ? Number(positions[p3 + 2]) : 0;
 
-    out[fOff + 3] = scales ? Number(scales[p3 + 0]) || 1 : 1;
-    out[fOff + 4] = scales ? Number(scales[p3 + 1]) || 1 : 1;
-    out[fOff + 5] = scales ? Number(scales[p3 + 2]) || 1 : 1;
+    out[fOff + 3] = scales && scales[p3 + 0] !== undefined ? Number(scales[p3 + 0]) : 1;
+    out[fOff + 4] = scales && scales[p3 + 1] !== undefined ? Number(scales[p3 + 1]) : 1;
+    out[fOff + 5] = scales && scales[p3 + 2] !== undefined ? Number(scales[p3 + 2]) : 1;
 
-    out[fOff + 6] = quaternions ? Number(quaternions[p4 + 0]) || 0 : 0;
-    out[fOff + 7] = quaternions ? Number(quaternions[p4 + 1]) || 0 : 0;
-    out[fOff + 8] = quaternions ? Number(quaternions[p4 + 2]) || 0 : 0;
-    out[fOff + 9] = quaternions ? Number(quaternions[p4 + 3]) : 1;
+    out[fOff + 6] = quaternions && quaternions[p4 + 0] !== undefined ? Number(quaternions[p4 + 0]) : 0;
+    out[fOff + 7] = quaternions && quaternions[p4 + 1] !== undefined ? Number(quaternions[p4 + 1]) : 0;
+    out[fOff + 8] = quaternions && quaternions[p4 + 2] !== undefined ? Number(quaternions[p4 + 2]) : 0;
+    out[fOff + 9] = quaternions && quaternions[p4 + 3] !== undefined ? Number(quaternions[p4 + 3]) : 1;
 
-    out[fOff + 10] = colors ? Number(colors[p4 + 0]) : 1;
-    out[fOff + 11] = colors ? Number(colors[p4 + 1]) : 1;
-    out[fOff + 12] = colors ? Number(colors[p4 + 2]) : 1;
-    out[fOff + 13] = colors ? Number(colors[p4 + 3]) : 1;
+    out[fOff + 10] = colors && colors[p4 + 0] !== undefined ? Number(colors[p4 + 0]) : 1;
+    out[fOff + 11] = colors && colors[p4 + 1] !== undefined ? Number(colors[p4 + 1]) : 1;
+    out[fOff + 12] = colors && colors[p4 + 2] !== undefined ? Number(colors[p4 + 2]) : 1;
+    out[fOff + 13] = colors && colors[p4 + 3] !== undefined ? Number(colors[p4 + 3]) : 1;
 
-    out[fOff + 14] = weights ? Number(weights[i]) : 1;
-    out[fOff + 15] = opacityKappas != null ? Number(opacityKappas[i]) : 1;
+    const w = weights && weights[i] !== undefined ? Number(weights[i]) : 1;
+    out[fOff + 14] = w;
+    if (Number.isFinite(w) && w > 0) {
+      totalWeight += w;
+    }
+    out[fOff + 15] = opacityKappas != null && opacityKappas[i] !== undefined ? Number(opacityKappas[i]) : 1;
+    out[fOff + 16] = phases != null && phases[i] !== undefined ? Number(phases[i]) : 0;
+    out[fOff + 17] = 0;
+    out[fOff + 18] = 0;
+    out[fOff + 19] = 0;
   }
 
-  return { count, buffer: out, byteLength: out.byteLength };
+  return { count, buffer: out, byteLength: out.byteLength, totalWeight };
 }
 
 // ---------------------------------------------------------------------------
@@ -724,9 +945,15 @@ export function createAstroSplatWebGPURenderer(device, options = {}) {
   let deviceLost = false;
   let splatCount = 0;
   let paddedSortCount = 0;
+  let uploadedTotalWeight = 0;
+  let uploadGeneration = 0;
+  let lastSortState = null;
 
-  // Track every allocated GPUBuffer for deterministic zero-leak disposal
+  const hasHdrTarget = typeof device.createTexture === "function";
+
+  // Track every allocated GPUBuffer and GPUTexture for deterministic zero-leak disposal
   const activeBuffers = new Set();
+  const activeTextures = new Set();
 
   function trackBuffer(descriptor) {
     const buf = device.createBuffer(descriptor);
@@ -741,6 +968,16 @@ export function createAstroSplatWebGPURenderer(device, options = {}) {
     }
     if (typeof buf.destroy === "function") {
       buf.destroy();
+    }
+  }
+
+  function releaseTexture(tex) {
+    if (!tex) return;
+    if (activeTextures.has(tex)) {
+      activeTextures.delete(tex);
+    }
+    if (typeof tex.destroy === "function") {
+      tex.destroy();
     }
   }
 
@@ -765,6 +1002,17 @@ export function createAstroSplatWebGPURenderer(device, options = {}) {
     });
   }
 
+  // Listen to uncaptured WebGPU validation / OOM errors so failures never produce a silent blank canvas
+  const uncapturedErrorHandler = (event) => {
+    if (disposed) return;
+    if (typeof options.onUncapturedError === "function") {
+      options.onUncapturedError(event?.error || event);
+    }
+  };
+  if (typeof device.addEventListener === "function") {
+    device.addEventListener("uncapturederror", uncapturedErrorHandler);
+  }
+
   // Compile WGSL shader modules
   const projectModule = device.createShaderModule({
     label: "astro-3dgs-project-wgsl",
@@ -778,6 +1026,12 @@ export function createAstroSplatWebGPURenderer(device, options = {}) {
     label: "astro-3dgs-render-wgsl",
     code: ASTRO_SPLAT_RENDER_WGSL,
   });
+  const toneMapModule = hasHdrTarget
+    ? device.createShaderModule({
+        label: "astro-3dgs-tonemap-wgsl",
+        code: ASTRO_SPLAT_TONEMAP_WGSL,
+      })
+    : null;
 
   // Compute pipelines
   const projectPipeline = device.createComputePipeline({
@@ -823,7 +1077,7 @@ export function createAstroSplatWebGPURenderer(device, options = {}) {
     },
   });
 
-  function makeRenderPipeline(label, blend) {
+  function makeRenderPipeline(label, blend, format = targetFormat) {
     return device.createRenderPipeline({
       label,
       layout: "auto",
@@ -836,7 +1090,7 @@ export function createAstroSplatWebGPURenderer(device, options = {}) {
         entryPoint: "fs_main",
         targets: [
           {
-            format: targetFormat,
+            format,
             blend,
           },
         ],
@@ -847,15 +1101,42 @@ export function createAstroSplatWebGPURenderer(device, options = {}) {
     });
   }
 
-  const thinRenderPipeline = makeRenderPipeline("astro-3dgs-render-thin", {
-    color: { srcFactor: "one", dstFactor: "one", operation: "add" },
-    alpha: { srcFactor: "one", dstFactor: "one", operation: "add" },
-  });
+  const thinRenderPipeline = makeRenderPipeline(
+    "astro-3dgs-render-thin",
+    {
+      color: { srcFactor: "one", dstFactor: "one", operation: "add" },
+      alpha: { srcFactor: "one", dstFactor: "one", operation: "add" },
+    },
+    hasHdrTarget ? ASTRO_SPLAT_HDR_FORMAT : targetFormat,
+  );
 
   const beerLambertRenderPipeline = makeRenderPipeline("astro-3dgs-render-beer-lambert", {
     color: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
     alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha", operation: "add" },
   });
+
+  const toneMapPipeline = hasHdrTarget && toneMapModule
+    ? device.createRenderPipeline({
+        label: "astro-3dgs-tonemap",
+        layout: "auto",
+        vertex: {
+          module: toneMapModule,
+          entryPoint: "vs_tonemap",
+        },
+        fragment: {
+          module: toneMapModule,
+          entryPoint: "fs_tonemap",
+          targets: [
+            {
+              format: targetFormat,
+            },
+          ],
+        },
+        primitive: {
+          topology: "triangle-list",
+        },
+      })
+    : null;
 
   // Persistent uniform buffers
   const projectUniformBuffer = trackBuffer({
@@ -870,12 +1151,27 @@ export function createAstroSplatWebGPURenderer(device, options = {}) {
     usage: GPU_USAGE_UNIFORM | GPU_USAGE_COPY_DST,
   });
 
+  const toneMapUniformBuffer = hasHdrTarget
+    ? trackBuffer({
+        label: "astro-3dgs-tonemap-uniforms",
+        size: ASTRO_SPLAT_TONEMAP_UNIFORMS_BYTES,
+        usage: GPU_USAGE_UNIFORM | GPU_USAGE_COPY_DST,
+      })
+    : null;
+
   // Dynamic storage buffers (reallocated cleanly when splat count grows)
   let splatStorageBuffer = null;
   let projectedBuffer = null;
   let sortBuffer = null;
   let bitonicUniformBuffer = null;
   let bitonicPassCapacity = 0;
+
+  // Dynamic HDR offscreen texture for optically-thin rgba16float accumulation + asinh tone mapping
+  let hdrTexture = null;
+  let hdrTextureView = null;
+  let hdrWidth = 0;
+  let hdrHeight = 0;
+  let toneMapBindGroup = null;
 
   let projectBindGroup = null;
   let bitonicBindGroup = null;
@@ -889,6 +1185,39 @@ export function createAstroSplatWebGPURenderer(device, options = {}) {
   const renderUniformScratch = new ArrayBuffer(ASTRO_SPLAT_RENDER_UNIFORMS_BYTES);
   const renderUniformF32 = new Float32Array(renderUniformScratch);
   const renderUniformU32 = new Uint32Array(renderUniformScratch);
+
+  const toneMapUniformScratch = new ArrayBuffer(ASTRO_SPLAT_TONEMAP_UNIFORMS_BYTES);
+  const toneMapUniformF32 = new Float32Array(toneMapUniformScratch);
+  const toneMapUniformU32 = new Uint32Array(toneMapUniformScratch);
+
+  function ensureHdrTexture(width, height) {
+    if (!hasHdrTarget || !toneMapPipeline || !toneMapUniformBuffer) return null;
+    const w = Math.max(1, Math.floor(Number(width) || 1));
+    const h = Math.max(1, Math.floor(Number(height) || 1));
+    if (hdrTexture && hdrTextureView && hdrWidth === w && hdrHeight === h && toneMapBindGroup) {
+      return { texture: hdrTexture, view: hdrTextureView, bindGroup: toneMapBindGroup };
+    }
+    releaseTexture(hdrTexture);
+    hdrTexture = device.createTexture({
+      label: "astro-3dgs-hdr-accum",
+      size: { width: w, height: h, depthOrArrayLayers: 1 },
+      format: ASTRO_SPLAT_HDR_FORMAT,
+      usage: GPU_TEX_USAGE_RENDER_ATTACHMENT | GPU_TEX_USAGE_TEXTURE_BINDING,
+    });
+    activeTextures.add(hdrTexture);
+    hdrTextureView = hdrTexture.createView();
+    hdrWidth = w;
+    hdrHeight = h;
+    toneMapBindGroup = device.createBindGroup({
+      label: "astro-3dgs-tonemap-bg",
+      layout: toneMapPipeline.getBindGroupLayout(0),
+      entries: [
+        { binding: 0, resource: { buffer: toneMapUniformBuffer } },
+        { binding: 1, resource: hdrTextureView },
+      ],
+    });
+    return { texture: hdrTexture, view: hdrTextureView, bindGroup: toneMapBindGroup };
+  }
 
   function rebuildBindGroups() {
     if (!splatStorageBuffer || !projectedBuffer || !sortBuffer) {
@@ -952,6 +1281,15 @@ export function createAstroSplatWebGPURenderer(device, options = {}) {
   }
 
   function allocateSplatBuffers(count) {
+    if (count > 0) {
+      const limitCheck = validateWebGPUSplatLimits(device.limits, count);
+      if (!limitCheck.ok) {
+        const err = new Error(limitCheck.reason);
+        err.code = "WEBGPU_LIMIT_EXCEEDED";
+        throw err;
+      }
+    }
+
     releaseBuffer(splatStorageBuffer);
     releaseBuffer(projectedBuffer);
     releaseBuffer(sortBuffer);
@@ -968,53 +1306,80 @@ export function createAstroSplatWebGPURenderer(device, options = {}) {
     const schedule = computeBitonicSortSchedule(count);
     paddedSortCount = Math.max(1, schedule.paddedCount);
 
-    splatStorageBuffer = trackBuffer({
-      label: "astro-3dgs-raw-splats",
-      size: count * ASTRO_SPLAT_STORAGE_STRIDE_BYTES,
-      usage: GPU_USAGE_STORAGE | GPU_USAGE_COPY_DST,
-    });
+    const hasErrorScope =
+      typeof device.pushErrorScope === "function" &&
+      typeof device.popErrorScope === "function";
+    if (hasErrorScope) {
+      device.pushErrorScope("out-of-memory");
+      device.pushErrorScope("validation");
+    }
 
-    projectedBuffer = trackBuffer({
-      label: "astro-3dgs-projected-splats",
-      size: count * ASTRO_SPLAT_PROJECTED_STRIDE_BYTES,
-      usage: GPU_USAGE_STORAGE,
-    });
-
-    sortBuffer = trackBuffer({
-      label: "astro-3dgs-sort-entries",
-      size: paddedSortCount * ASTRO_SPLAT_SORT_ENTRY_STRIDE_BYTES,
-      usage: GPU_USAGE_STORAGE,
-    });
-
-    // Allocate or grow the dynamic-offset bitonic uniform buffer cleanly
-    const neededPasses = Math.max(1, schedule.passCount);
-    if (!bitonicUniformBuffer || neededPasses > bitonicPassCapacity) {
-      releaseBuffer(bitonicUniformBuffer);
-      bitonicPassCapacity = neededPasses;
-      bitonicUniformBuffer = trackBuffer({
-        label: "astro-3dgs-bitonic-uniforms",
-        size: bitonicPassCapacity * ASTRO_SPLAT_BITONIC_UNIFORM_STRIDE_BYTES,
-        usage: GPU_USAGE_UNIFORM | GPU_USAGE_COPY_DST,
+    try {
+      splatStorageBuffer = trackBuffer({
+        label: "astro-3dgs-raw-splats",
+        size: count * ASTRO_SPLAT_STORAGE_STRIDE_BYTES,
+        usage: GPU_USAGE_STORAGE | GPU_USAGE_COPY_DST,
       });
-    }
 
-    // Pre-populate bitonic uniform slices for every (stage, step) pass
-    if (schedule.passCount > 0) {
-      const paramTable = new Uint32Array(
-        (schedule.passCount * ASTRO_SPLAT_BITONIC_UNIFORM_STRIDE_BYTES) / 4,
-      );
-      const strideU32 = ASTRO_SPLAT_BITONIC_UNIFORM_STRIDE_BYTES / 4;
-      for (let i = 0; i < schedule.passCount; i++) {
-        const off = i * strideU32;
-        paramTable[off + 0] = schedule.paddedCount;
-        paramTable[off + 1] = schedule.passes[i].stage;
-        paramTable[off + 2] = schedule.passes[i].step;
-        paramTable[off + 3] = 0;
+      projectedBuffer = trackBuffer({
+        label: "astro-3dgs-projected-splats",
+        size: count * ASTRO_SPLAT_PROJECTED_STRIDE_BYTES,
+        usage: GPU_USAGE_STORAGE,
+      });
+
+      sortBuffer = trackBuffer({
+        label: "astro-3dgs-sort-entries",
+        size: paddedSortCount * ASTRO_SPLAT_SORT_ENTRY_STRIDE_BYTES,
+        usage: GPU_USAGE_STORAGE,
+      });
+
+      // Allocate or grow the dynamic-offset bitonic uniform buffer cleanly
+      const neededPasses = Math.max(1, schedule.passCount);
+      if (!bitonicUniformBuffer || neededPasses > bitonicPassCapacity) {
+        releaseBuffer(bitonicUniformBuffer);
+        bitonicPassCapacity = neededPasses;
+        bitonicUniformBuffer = trackBuffer({
+          label: "astro-3dgs-bitonic-uniforms",
+          size: bitonicPassCapacity * ASTRO_SPLAT_BITONIC_UNIFORM_STRIDE_BYTES,
+          usage: GPU_USAGE_UNIFORM | GPU_USAGE_COPY_DST,
+        });
       }
-      device.queue.writeBuffer(bitonicUniformBuffer, 0, paramTable);
-    }
 
-    rebuildBindGroups();
+      // Pre-populate bitonic uniform slices for every (stage, step) pass
+      if (schedule.passCount > 0) {
+        const paramTable = new Uint32Array(
+          (schedule.passCount * ASTRO_SPLAT_BITONIC_UNIFORM_STRIDE_BYTES) / 4,
+        );
+        const strideU32 = ASTRO_SPLAT_BITONIC_UNIFORM_STRIDE_BYTES / 4;
+        for (let i = 0; i < schedule.passCount; i++) {
+          const off = i * strideU32;
+          paramTable[off + 0] = schedule.paddedCount;
+          paramTable[off + 1] = schedule.passes[i].stage;
+          paramTable[off + 2] = schedule.passes[i].step;
+          paramTable[off + 3] = 0;
+        }
+        device.queue.writeBuffer(bitonicUniformBuffer, 0, paramTable);
+      }
+
+      rebuildBindGroups();
+    } finally {
+      if (hasErrorScope) {
+        Promise.resolve(device.popErrorScope())
+          .then((valErr) => {
+            if (valErr && !disposed && typeof options.onUncapturedError === "function") {
+              options.onUncapturedError(valErr);
+            }
+          })
+          .catch(() => {});
+        Promise.resolve(device.popErrorScope())
+          .then((oomErr) => {
+            if (oomErr && !disposed && typeof options.onUncapturedError === "function") {
+              options.onUncapturedError(oomErr);
+            }
+          })
+          .catch(() => {});
+      }
+    }
   }
 
   /**
@@ -1024,14 +1389,18 @@ export function createAstroSplatWebGPURenderer(device, options = {}) {
   function uploadSplats(splatData) {
     ensureUsable();
     const packed = packSplatsToWebGPUStorageBuffer(splatData);
+    allocateSplatBuffers(packed.count);
     splatCount = packed.count;
-    allocateSplatBuffers(splatCount);
+    uploadedTotalWeight = packed.totalWeight;
+    uploadGeneration += 1;
+    lastSortState = null;
     if (splatCount > 0 && splatStorageBuffer) {
       device.queue.writeBuffer(splatStorageBuffer, 0, packed.buffer);
     }
     return {
       count: splatCount,
       paddedSortCount,
+      totalWeight: uploadedTotalWeight,
       preserveViewState: true,
     };
   }
@@ -1056,12 +1425,36 @@ export function createAstroSplatWebGPURenderer(device, options = {}) {
     ensureUsable();
     const activeMode = frame?.mode || mode;
     const isBeerLambert = activeMode === ASTRO_SPLAT_MODE_BEER_LAMBERT;
+    const colorView =
+      frame?.textureView ||
+      (canvasContext && typeof canvasContext.getCurrentTexture === "function"
+        ? canvasContext.getCurrentTexture().createView()
+        : null);
+
     if (splatCount === 0 || !projectBindGroup) {
+      // Clear stale pixels on empty upload so previous splats never linger on screen
+      if (colorView && frame?.loadOp !== "load") {
+        const encoder = device.createCommandEncoder({ label: "astro-3dgs-clear-encoder" });
+        const clearPass = encoder.beginRenderPass({
+          label: "astro-3dgs-clear-pass",
+          colorAttachments: [
+            {
+              view: colorView,
+              loadOp: frame?.loadOp || "clear",
+              storeOp: "store",
+              clearValue: frame?.clearValue || { r: 0, g: 0, b: 0, a: 0 },
+            },
+          ],
+        });
+        clearPass.end();
+        device.queue.submit([encoder.finish()]);
+      }
       return {
         backend: "webgpu",
         mode: activeMode,
         splatCount: 0,
         sorted: false,
+        sortCached: false,
         bitonicPasses: 0,
       };
     }
@@ -1074,8 +1467,33 @@ export function createAstroSplatWebGPURenderer(device, options = {}) {
       0.0,
       Number.isFinite(frame.lowPassVar) ? frame.lowPassVar : lowPassVar,
     );
-    const dimmingFactor = frame.dimmingFactor ?? 1.0;
+    const autoDimming = computeCalibratedDimmingFactor(uploadedTotalWeight, splatCount);
+    const dimmingFactor =
+      Number.isFinite(frame.dimmingFactor) && frame.dimmingFactor > 0
+        ? frame.dimmingFactor
+        : autoDimming;
+    const hybridAdditive = !isBeerLambert && Boolean(frame.hybridAdditive);
     const sortOrder = frame.order === "front-to-back" ? 1 : 0;
+
+    // Determine whether Beer-Lambert bitonic depth sort can reuse cached sortEntries
+    const schedule = isBeerLambert
+      ? computeBitonicSortSchedule(splatCount)
+      : { passCount: 0, dispatchCount: 0, passes: [], paddedCount: paddedSortCount };
+    const useSortedIndices = isBeerLambert && schedule.passCount > 0 ? 1 : 0;
+    const m2 = frame.viewMatrix ? Number(frame.viewMatrix[2]) || 0 : 0;
+    const m6 = frame.viewMatrix ? Number(frame.viewMatrix[6]) || 0 : 0;
+    const m10 = frame.viewMatrix ? Number(frame.viewMatrix[10]) || 0 : 1;
+    const m14 = frame.viewMatrix ? Number(frame.viewMatrix[14]) || 0 : 0;
+    const sortCached =
+      useSortedIndices === 1 &&
+      lastSortState !== null &&
+      lastSortState.generation === uploadGeneration &&
+      lastSortState.sortOrder === sortOrder &&
+      Math.abs(lastSortState.m2 - m2) <= 1e-7 &&
+      Math.abs(lastSortState.m6 - m6) <= 1e-7 &&
+      Math.abs(lastSortState.m10 - m10) <= 1e-7 &&
+      Math.abs(lastSortState.m14 - m14) <= 1e-7;
+    const shouldSort = useSortedIndices === 1 && !sortCached && Boolean(bitonicBindGroup);
 
     // Populate ProjectUniforms (176 bytes)
     projectUniformF32.set(frame.viewMatrix, 0);
@@ -1091,15 +1509,10 @@ export function createAstroSplatWebGPURenderer(device, options = {}) {
     projectUniformU32[40] = sortOrder >>> 0;
     projectUniformF32[41] = dimmingFactor;
     projectUniformU32[42] = isBeerLambert ? 1 : 0;
-    projectUniformU32[43] = 0;
+    projectUniformU32[43] = sortCached ? 0 : 1;
     device.queue.writeBuffer(projectUniformBuffer, 0, projectUniformScratch);
 
     // Populate RenderUniforms (32 bytes)
-    const schedule = isBeerLambert
-      ? computeBitonicSortSchedule(splatCount)
-      : { passCount: 0, dispatchCount: 0, passes: [], paddedCount: paddedSortCount };
-    const useSortedIndices = isBeerLambert && schedule.passCount > 0 ? 1 : 0;
-
     renderUniformF32[0] = frame.viewport[0];
     renderUniformF32[1] = frame.viewport[1];
     renderUniformF32[2] = activeSigmaRadius;
@@ -1107,7 +1520,7 @@ export function createAstroSplatWebGPURenderer(device, options = {}) {
     renderUniformU32[4] = splatCount >>> 0;
     renderUniformU32[5] = isBeerLambert ? 1 : 0;
     renderUniformU32[6] = useSortedIndices >>> 0;
-    renderUniformU32[7] = 0;
+    renderUniformU32[7] = hybridAdditive ? 1 : 0;
     device.queue.writeBuffer(renderUniformBuffer, 0, renderUniformScratch);
 
     const encoder = device.createCommandEncoder({ label: "astro-3dgs-frame-encoder" });
@@ -1122,8 +1535,8 @@ export function createAstroSplatWebGPURenderer(device, options = {}) {
     projectPass.dispatchWorkgroups(projectWorkgroups, 1, 1);
     projectPass.end();
 
-    // Pass 2: Bitonic depth sort (STRICTLY bypassed in optically-thin mode!)
-    if (isBeerLambert && schedule.passCount > 0 && bitonicBindGroup) {
+    // Pass 2: Bitonic depth sort (STRICTLY bypassed in optically-thin mode and on static Beer-Lambert frames)
+    if (shouldSort) {
       const sortPass = encoder.beginComputePass({ label: "astro-3dgs-bitonic-sort-pass" });
       sortPass.setPipeline(bitonicSortPipeline);
       for (let i = 0; i < schedule.passCount; i++) {
@@ -1132,31 +1545,82 @@ export function createAstroSplatWebGPURenderer(device, options = {}) {
         sortPass.dispatchWorkgroups(schedule.dispatchCount, 1, 1);
       }
       sortPass.end();
+      lastSortState = { generation: uploadGeneration, sortOrder, m2, m6, m10, m14 };
     }
 
-    // Pass 3: Instanced EWA Gaussian render pass (if a color target view is available)
-    const colorView =
-      frame.textureView ||
-      (canvasContext && typeof canvasContext.getCurrentTexture === "function"
-        ? canvasContext.getCurrentTexture().createView()
-        : null);
-
+    // Pass 3 (+ Pass 4 HDR asinh tone-map for optically-thin when rgba16float target is available)
+    let hdrToneMapped = false;
     if (colorView) {
-      const renderPass = encoder.beginRenderPass({
-        label: "astro-3dgs-render-pass",
-        colorAttachments: [
-          {
-            view: colorView,
-            loadOp: frame.loadOp || "clear",
-            storeOp: "store",
-            clearValue: frame.clearValue || { r: 0, g: 0, b: 0, a: 0 },
-          },
-        ],
-      });
-      renderPass.setPipeline(isBeerLambert ? beerLambertRenderPipeline : thinRenderPipeline);
-      renderPass.setBindGroup(0, isBeerLambert ? beerLambertRenderBindGroup : thinRenderBindGroup);
-      renderPass.draw(4, splatCount, 0, 0);
-      renderPass.end();
+      const clearColor = frame.clearValue || { r: 0, g: 0, b: 0, a: 0 };
+      if (!isBeerLambert && hasHdrTarget && toneMapPipeline) {
+        const hdr = ensureHdrTexture(frame.viewport[0], frame.viewport[1]);
+        if (hdr) {
+          // Pass 3a: Accumulate optically-thin splats in rgba16float HDR target without 8-bit clipping
+          const accumPass = encoder.beginRenderPass({
+            label: "astro-3dgs-hdr-accum-pass",
+            colorAttachments: [
+              {
+                view: hdr.view,
+                loadOp: "clear",
+                storeOp: "store",
+                clearValue: { r: 0, g: 0, b: 0, a: 0 },
+              },
+            ],
+          });
+          accumPass.setPipeline(thinRenderPipeline);
+          accumPass.setBindGroup(0, thinRenderBindGroup);
+          accumPass.draw(4, splatCount, 0, 0);
+          accumPass.end();
+
+          // Pass 3b: Fullscreen asinh stretch + tone-mapping onto swapchain
+          const exposure = Number.isFinite(frame.exposure) && frame.exposure > 0 ? frame.exposure : 1.0;
+          const softening = Number.isFinite(frame.softening) && frame.softening > 0 ? frame.softening : 1.0;
+          toneMapUniformF32[0] = Number.isFinite(clearColor.r) ? clearColor.r : 0;
+          toneMapUniformF32[1] = Number.isFinite(clearColor.g) ? clearColor.g : 0;
+          toneMapUniformF32[2] = Number.isFinite(clearColor.b) ? clearColor.b : 0;
+          toneMapUniformF32[3] = Number.isFinite(clearColor.a) ? clearColor.a : 0;
+          toneMapUniformF32[4] = exposure;
+          toneMapUniformF32[5] = softening;
+          toneMapUniformU32[6] = hybridAdditive ? 1 : 0;
+          toneMapUniformU32[7] = 0;
+          device.queue.writeBuffer(toneMapUniformBuffer, 0, toneMapUniformScratch);
+
+          const tonePass = encoder.beginRenderPass({
+            label: "astro-3dgs-tonemap-pass",
+            colorAttachments: [
+              {
+                view: colorView,
+                loadOp: frame.loadOp || "clear",
+                storeOp: "store",
+                clearValue: clearColor,
+              },
+            ],
+          });
+          tonePass.setPipeline(toneMapPipeline);
+          tonePass.setBindGroup(0, hdr.bindGroup);
+          tonePass.draw(3, 1, 0, 0);
+          tonePass.end();
+          hdrToneMapped = true;
+        }
+      }
+
+      if (!hdrToneMapped) {
+        const renderPass = encoder.beginRenderPass({
+          label: "astro-3dgs-render-pass",
+          colorAttachments: [
+            {
+              view: colorView,
+              loadOp: frame.loadOp || "clear",
+              storeOp: "store",
+              clearValue: clearColor,
+            },
+          ],
+        });
+        renderPass.setPipeline(isBeerLambert ? beerLambertRenderPipeline : thinRenderPipeline);
+        renderPass.setBindGroup(0, isBeerLambert ? beerLambertRenderBindGroup : thinRenderBindGroup);
+        renderPass.draw(4, splatCount, 0, 0);
+        renderPass.end();
+      }
     }
 
     device.queue.submit([encoder.finish()]);
@@ -1165,8 +1629,12 @@ export function createAstroSplatWebGPURenderer(device, options = {}) {
       backend: "webgpu",
       mode: activeMode,
       splatCount,
-      sorted: useSortedIndices === 1,
-      bitonicPasses: isBeerLambert ? schedule.passCount : 0,
+      sorted: shouldSort,
+      sortCached,
+      bitonicPasses: shouldSort ? schedule.passCount : 0,
+      dimmingFactor,
+      hdrToneMapped,
+      hybridAdditive,
     };
   }
 
@@ -1181,25 +1649,39 @@ export function createAstroSplatWebGPURenderer(device, options = {}) {
   }
 
   /**
-   * Deterministically destroy all allocated GPUBuffers and clear references (idempotent).
+   * Deterministically destroy all allocated GPUBuffers/GPUTextures and clear references (idempotent).
    */
   function dispose() {
     if (disposed) return;
     disposed = true;
+    if (typeof device.removeEventListener === "function") {
+      device.removeEventListener("uncapturederror", uncapturedErrorHandler);
+    }
     for (const buf of Array.from(activeBuffers)) {
       releaseBuffer(buf);
     }
     activeBuffers.clear();
+    for (const tex of Array.from(activeTextures)) {
+      releaseTexture(tex);
+    }
+    activeTextures.clear();
     splatStorageBuffer = null;
     projectedBuffer = null;
     sortBuffer = null;
     bitonicUniformBuffer = null;
+    hdrTexture = null;
+    hdrTextureView = null;
+    hdrWidth = 0;
+    hdrHeight = 0;
+    toneMapBindGroup = null;
     projectBindGroup = null;
     bitonicBindGroup = null;
     thinRenderBindGroup = null;
     beerLambertRenderBindGroup = null;
     splatCount = 0;
     paddedSortCount = 0;
+    uploadedTotalWeight = 0;
+    lastSortState = null;
     bitonicPassCapacity = 0;
   }
 
@@ -1217,12 +1699,14 @@ export function createAstroSplatWebGPURenderer(device, options = {}) {
       project: ASTRO_SPLAT_PROJECT_WGSL,
       bitonicSort: ASTRO_SPLAT_BITONIC_SORT_WGSL,
       render: ASTRO_SPLAT_RENDER_WGSL,
+      toneMap: ASTRO_SPLAT_TONEMAP_WGSL,
     }),
     getStats: () => ({
       backend: "webgpu",
       splatCount,
       paddedSortCount,
       activeBufferCount: activeBuffers.size,
+      activeTextureCount: activeTextures.size,
       disposed,
       deviceLost,
     }),
@@ -1288,6 +1772,18 @@ export async function createAstroSplatBackend(options = {}) {
         if (sourceCanvas.id) replacement.id = sourceCanvas.id;
         if (sourceCanvas.style && replacement.style && typeof sourceCanvas.style.cssText === "string") {
           replacement.style.cssText = sourceCanvas.style.cssText;
+        }
+        if ("hidden" in sourceCanvas && "hidden" in replacement) {
+          replacement.hidden = sourceCanvas.hidden;
+        }
+        if (
+          typeof sourceCanvas.getAttribute === "function" &&
+          typeof replacement.setAttribute === "function"
+        ) {
+          const ariaHidden = sourceCanvas.getAttribute("aria-hidden");
+          if (ariaHidden !== null) {
+            replacement.setAttribute("aria-hidden", ariaHidden);
+          }
         }
       }
       return replacement;
@@ -1406,15 +1902,41 @@ export async function createAstroSplatBackend(options = {}) {
 
     if (probe.available && probe.adapter) {
       try {
-        const device = await probe.adapter.requestDevice();
+        // Request elevated storage/buffer/workgroup limits clamped to adapter.limits
+        // so large >2M splat packs do not silently fail on the 128 MiB default cap.
+        const adapterLimits = probe.adapter.limits;
+        const requiredLimits = {};
+        if (adapterLimits && typeof adapterLimits === "object") {
+          if (Number.isFinite(adapterLimits.maxStorageBufferBindingSize) && adapterLimits.maxStorageBufferBindingSize > 0) {
+            requiredLimits.maxStorageBufferBindingSize = Math.min(
+              adapterLimits.maxStorageBufferBindingSize,
+              1024 * 1024 * 1024,
+            );
+          }
+          if (Number.isFinite(adapterLimits.maxBufferSize) && adapterLimits.maxBufferSize > 0) {
+            requiredLimits.maxBufferSize = Math.min(
+              adapterLimits.maxBufferSize,
+              1024 * 1024 * 1024,
+            );
+          }
+          if (Number.isFinite(adapterLimits.maxComputeWorkgroupsPerDimension) && adapterLimits.maxComputeWorkgroupsPerDimension > 0) {
+            requiredLimits.maxComputeWorkgroupsPerDimension =
+              adapterLimits.maxComputeWorkgroupsPerDimension;
+          }
+        }
+        const device =
+          Object.keys(requiredLimits).length > 0
+            ? await probe.adapter.requestDevice({ requiredLimits })
+            : await probe.adapter.requestDevice();
         ownedDevice = device;
         let context = null;
         if (activeCanvas && typeof activeCanvas.getContext === "function") {
           context = activeCanvas.getContext("webgpu");
-          if (context) {
-            webgpuContextAcquired = true;
+          if (!context) {
+            throw new Error('canvas.getContext("webgpu") returned null');
           }
-          if (context && typeof context.configure === "function") {
+          webgpuContextAcquired = true;
+          if (typeof context.configure === "function") {
             context.configure({
               device,
               format: options.format || probe.preferredFormat,
@@ -1430,6 +1952,25 @@ export async function createAstroSplatBackend(options = {}) {
         if (hasErrorScope) {
           device.pushErrorScope("validation");
         }
+        const handleRuntimeWebGPUFailure = (reason) => {
+          if (disposed) return;
+          const gl = resolveWebGL2Context();
+          if (gl) {
+            initWebGL2Fallback(reason, gl);
+          } else {
+            fallbackReason = `${reason} (WebGL2 fallback unavailable)`;
+            if (activeBackend) {
+              try {
+                activeBackend.dispose();
+              } catch {
+                // ignore secondary teardown error
+              }
+              activeBackend = null;
+            }
+            activeKind = "none";
+            releaseOwnedWebGPU();
+          }
+        };
         try {
           activeBackend = createAstroSplatWebGPURenderer(device, {
             mode: currentMode,
@@ -1438,15 +1979,12 @@ export async function createAstroSplatBackend(options = {}) {
             format: options.format || probe.preferredFormat,
             context,
             onDeviceLost: (info) => {
-              if (disposed) return;
               const lostMsg = info?.message || info?.reason || "WebGPU device lost";
-              const gl = resolveWebGL2Context();
-              if (gl) {
-                initWebGL2Fallback(`WebGPU device lost: ${lostMsg}`, gl);
-              } else if (activeBackend) {
-                activeBackend.dispose();
-                releaseOwnedWebGPU();
-              }
+              handleRuntimeWebGPUFailure(`WebGPU device lost: ${lostMsg}`);
+            },
+            onUncapturedError: (gpuErr) => {
+              const errMsg = gpuErr?.message || String(gpuErr || "WebGPU uncaptured error");
+              handleRuntimeWebGPUFailure(`WebGPU error: ${errMsg}`);
             },
           });
         } catch (initErr) {
@@ -1503,13 +2041,41 @@ export async function createAstroSplatBackend(options = {}) {
         return { count: decoded.count, preserveViewState: true };
       }
       lastUploadedSplats = splatData;
-      return activeBackend.uploadSplats(splatData);
+      try {
+        return activeBackend.uploadSplats(splatData);
+      } catch (err) {
+        if (activeKind === "webgpu" && err && err.code === "WEBGPU_LIMIT_EXCEEDED") {
+          const gl = resolveWebGL2Context();
+          if (gl) {
+            initWebGL2Fallback(err.message, gl);
+            return {
+              count: activeBackend.getSplatCount(),
+              preserveViewState: true,
+              fallback: true,
+            };
+          }
+        }
+        throw err;
+      }
     },
     uploadProgressivePrefix(buffer, fraction = 1.0, decodeOpts = {}) {
       ensureActive();
-      const decoded = activeBackend.uploadProgressivePrefix(buffer, fraction, decodeOpts);
-      lastUploadedSplats = decoded;
-      return decoded;
+      try {
+        const decoded = activeBackend.uploadProgressivePrefix(buffer, fraction, decodeOpts);
+        lastUploadedSplats = decoded;
+        return decoded;
+      } catch (err) {
+        if (activeKind === "webgpu" && err && err.code === "WEBGPU_LIMIT_EXCEEDED") {
+          const decoded = decodeProgressiveSplatPrefix(buffer, fraction, decodeOpts);
+          lastUploadedSplats = decoded;
+          const gl = resolveWebGL2Context();
+          if (gl) {
+            initWebGL2Fallback(err.message, gl);
+            return decoded;
+          }
+        }
+        throw err;
+      }
     },
     render(frame) {
       ensureActive();

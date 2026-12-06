@@ -210,6 +210,7 @@ export class SplitPane {
       window.removeEventListener('pointermove', onMove);
       window.removeEventListener('pointerup', onUp);
       window.removeEventListener('pointercancel', onUp);
+      window.removeEventListener('blur', onUp);
     };
 
     const onUp = () => {
@@ -232,6 +233,7 @@ export class SplitPane {
       window.addEventListener('pointermove', onMove);
       window.addEventListener('pointerup', onUp);
       window.addEventListener('pointercancel', onUp);
+      window.addEventListener('blur', onUp);
     });
 
     this.divider.addEventListener('dblclick', () => {
