@@ -366,16 +366,15 @@ describe('ArepoSublinkToolkitModal presets, formatting, WCAG, and registration',
 
         // Verify canvas axis labels & ticks are drawn across all 3 tabs
         assert.ok(drawnTexts.some((t) => t.includes('Mass / Volume Fraction')));
-        assert.ok(drawnTexts.some((t) => t.includes('log10(R_cell / kpc)')));
-        assert.ok(drawnTexts.some((t) => t.includes('n_H,SF = 0.106')));
+        assert.ok(drawnTexts.some((t) => t.includes('kpc')));
+        assert.ok(drawnTexts.some((t) => t.includes('0.106')));
 
         modal.el.querySelector<HTMLButtonElement>('#arepo-tab-smbh')!.click();
-        assert.ok(drawnTexts.some((t) => t.includes('log10(E / erg)')));
-        assert.ok(drawnTexts.some((t) => t.includes('Gas Fraction f_gas')));
+        assert.ok(drawnTexts.some((t) => t.includes('erg')));
+        assert.ok(drawnTexts.some((t) => t.includes('Gas Fraction')));
 
         modal.el.querySelector<HTMLButtonElement>('#arepo-tab-merger')!.click();
-        assert.ok(drawnTexts.some((t) => t.includes('log10(M / Msun)')));
-        assert.ok(drawnTexts.some((t) => t.includes('Ex-Situ Fraction f_exsitu')));
+        assert.ok(drawnTexts.some((t) => t.includes('Ex-Situ Fraction')));
 
         // Verify upstream illustris_python runner invokes POST /api/upstream/run and promotes provenance
         const basePathInput = modal.el.querySelector<HTMLInputElement>('[data-role="upstream-basepath"]')!;

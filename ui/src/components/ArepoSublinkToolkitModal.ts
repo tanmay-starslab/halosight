@@ -1264,20 +1264,22 @@ export class ArepoSublinkToolkitModal {
     ctx.save();
     ctx.translate(14, pad.top + ph * 0.5);
     ctx.rotate(-Math.PI / 2);
-    ctx.fillStyle = opts.muted;
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(opts.leftLabel, 0, 0);
+    drawMathText(ctx, opts.leftLabel, 0, 0, {
+      color: opts.muted,
+      align: 'center',
+      baseline: 'middle',
+    });
     ctx.restore();
 
     // Rotated right Y-axis label
     ctx.save();
     ctx.translate(pad.left + pw + pad.right - 12, pad.top + ph * 0.5);
     ctx.rotate(Math.PI / 2);
-    ctx.fillStyle = opts.rightColor;
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText(opts.rightLabel, 0, 0);
+    drawMathText(ctx, opts.rightLabel, 0, 0, {
+      color: opts.rightColor,
+      align: 'center',
+      baseline: 'middle',
+    });
     ctx.restore();
 
     ctx.restore();
@@ -1312,9 +1314,11 @@ export class ArepoSublinkToolkitModal {
     ctx.lineTo(sfX, pad.top + ph);
     ctx.stroke();
     ctx.setLineDash([]);
-    ctx.fillStyle = '#f59e0b';
     ctx.font = `10px ${UI_SANS}`;
-    ctx.fillText('n_H,SF = 0.106 cm^-3', Math.min(sfX + 4, pad.left + pw - 110), pad.top + 28);
+    drawMathText(ctx, 'n_{H,SF} = 0.106 cm^{-3}', Math.min(sfX + 4, pad.left + pw - 118), pad.top + 28, {
+      color: '#f59e0b',
+      align: 'left',
+    });
 
     // Mass fraction curve
     ctx.strokeStyle = '#38bdf8';
@@ -1373,7 +1377,7 @@ export class ArepoSublinkToolkitModal {
         label: (rMin + frac * (rMax - rMin)).toFixed(1),
       })),
       leftLabel: 'Mass / Volume Fraction',
-      rightLabel: 'log10(R_cell / kpc)',
+      rightLabel: 'log_{10}(R_{cell} / kpc)',
       muted,
       rightColor: '#34d399',
     });
@@ -1469,8 +1473,8 @@ export class ArepoSublinkToolkitModal {
         frac,
         label: frac.toFixed(2),
       })),
-      leftLabel: 'log10(E / erg)',
-      rightLabel: 'Gas Fraction f_gas',
+      leftLabel: 'log_{10}(E / erg)',
+      rightLabel: 'Gas Fraction f_{gas}',
       muted,
       rightColor: '#22d3ee',
     });
@@ -1574,8 +1578,8 @@ export class ArepoSublinkToolkitModal {
         frac,
         label: frac.toFixed(2),
       })),
-      leftLabel: 'log10(M / Msun)',
-      rightLabel: 'Ex-Situ Fraction f_exsitu',
+      leftLabel: 'log_{10}(M / M_{sun})',
+      rightLabel: 'Ex-Situ Fraction f_{exsitu}',
       muted,
       rightColor: '#f472b6',
     });
