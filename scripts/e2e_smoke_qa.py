@@ -59,57 +59,33 @@ MAX_HEALTH_RESPONSE_BYTES = 1024 * 1024  # 1 MiB
 DEFAULT_SERVER_URL = "http://127.0.0.1:8790"
 
 try:
-    from _cgs_http_common import validate_base_url
+    from _cgs_http_common import (
+        _origin_tuple as _origin_tuple,
+        attach_origin_scoped_auth,
+        is_same_origin as is_same_origin,
+        validate_auth_token,
+        validate_base_url,
+    )
 except ImportError:
     try:
-        from scripts._cgs_http_common import validate_base_url
+        from scripts._cgs_http_common import (
+            _origin_tuple as _origin_tuple,
+            attach_origin_scoped_auth,
+            is_same_origin as is_same_origin,
+            validate_auth_token,
+            validate_base_url,
+        )
     except ImportError:
         _script_dir = str(Path(__file__).resolve().parent)
         if _script_dir not in sys.path:
             sys.path.insert(0, _script_dir)
-        from _cgs_http_common import validate_base_url
-
-
-def _origin_tuple(url: str) -> Optional[Tuple[str, str, int]]:
-    """Return normalized (scheme, hostname, effective_port) for http(s) URLs, else None."""
-    parsed = urllib.parse.urlparse(url)
-    scheme = parsed.scheme.lower()
-    if scheme not in ("http", "https") or not parsed.hostname:
-        return None
-    try:
-        port = parsed.port if parsed.port is not None else (443 if scheme == "https" else 80)
-    except ValueError:
-        return None
-    return (scheme, parsed.hostname.lower(), port)
-
-
-def is_same_origin(request_url: str, base_url: str) -> bool:
-    """Return True iff request_url shares scheme, hostname, and effective port with base_url."""
-    req_origin = _origin_tuple(request_url)
-    base_origin = _origin_tuple(base_url)
-    return req_origin is not None and req_origin == base_origin
-
-
-def attach_origin_scoped_auth(context: object, base_url: str, auth_token: str) -> None:
-    """Attach Authorization: Bearer <token> only to requests matching base_url's origin."""
-    if "\r" in auth_token or "\n" in auth_token:
-        raise ValueError("Invalid CGS_AUTH_TOKEN: CR/LF characters are not allowed")
-    target_origin = _origin_tuple(validate_base_url(base_url))
-    if target_origin is None:
-        raise ValueError(f"Invalid server URL {base_url!r}")
-
-    def _route_handler(route: object) -> None:
-        req = getattr(route, "request")
-        req_url = str(getattr(req, "url", ""))
-        if _origin_tuple(req_url) == target_origin:
-            headers = dict(getattr(req, "headers", {}) or {})
-            if not any(k.lower() == "authorization" for k in headers):
-                headers["Authorization"] = f"Bearer {auth_token}"
-            getattr(route, "continue_")(headers=headers)
-        else:
-            getattr(route, "continue_")()
-
-    getattr(context, "route")("**/*", _route_handler)
+        from _cgs_http_common import (
+            _origin_tuple as _origin_tuple,
+            attach_origin_scoped_auth,
+            is_same_origin as is_same_origin,
+            validate_auth_token,
+            validate_base_url,
+        )
 
 
 @dataclass
@@ -666,9 +642,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parse_args(argv)
     base_url = validate_base_url(args.url)
     timeout_ms = max(3000, int(args.timeout_ms))
-    auth_token = os.environ.get("CGS_AUTH_TOKEN") or None
-    if auth_token and ("\r" in auth_token or "\n" in auth_token):
-        raise ValueError("Invalid CGS_AUTH_TOKEN: CR/LF characters are not allowed")
+    auth_token = validate_auth_token(os.environ.get("CGS_AUTH_TOKEN"))
 
     print(f"=== HaloSight Headless Playwright E2E Smoke QA ({base_url}) ===")
 
