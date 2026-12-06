@@ -2856,9 +2856,15 @@ export class Observatory2DInspector {
     this.exportFitsAbort = exportCtrl;
     try {
       const payloadVals = new Array<number | null>(map.width * map.height);
-      for (let i = 0; i < payloadVals.length; i++) {
-        const v = map.values[i];
-        payloadVals[i] = v !== null && v !== undefined && Number.isFinite(v) ? v : null;
+      for (let iy = 0; iy < map.height; iy++) {
+        const srcRow = map.yUp ? iy : map.height - 1 - iy;
+        const dstBase = iy * map.width;
+        const srcBase = srcRow * map.width;
+        for (let ix = 0; ix < map.width; ix++) {
+          const v = map.values[srcBase + ix];
+          payloadVals[dstBase + ix] =
+            v !== null && v !== undefined && Number.isFinite(v) ? v : null;
+        }
       }
 
       const res = await fetch(`${API_BASE}/api/export/fits-2d`, {
