@@ -9,7 +9,10 @@ export interface ToolkitPopoutActivatorDeps {
   loadRegistry: () => Promise<{ getToolkitById: (id: string) => ExternalToolkitSpec | null }>;
   ensurePopoutView: () => Promise<ToolkitPopoutTargetView>;
   getExistingPopoutView: () => ToolkitPopoutTargetView | null;
-  setActiveToolkit: (toolkitId: string | null, opts?: { updateUrl?: boolean }) => void;
+  setActiveToolkit: (
+    toolkitId: string | null,
+    opts?: { updateUrl?: boolean; pushState?: boolean },
+  ) => void;
   setDatasetToolkit: (toolkitId: string | null) => void;
   setShellVisible: (visible: boolean) => void;
   getActiveFitsPath: () => string | null;
@@ -25,7 +28,10 @@ export interface ToolkitPopoutActivatorDeps {
 export function createToolkitPopoutActivator(deps: ToolkitPopoutActivatorDeps) {
   let activeSeq = 0;
 
-  return (toolkitId: string | null, opts?: { updateUrl?: boolean }): Promise<void> => {
+  return (
+    toolkitId: string | null,
+    opts?: { updateUrl?: boolean; pushState?: boolean },
+  ): Promise<void> => {
     const seq = ++activeSeq;
     if (!toolkitId) {
       deps.setActiveToolkit(null, opts);

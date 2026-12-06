@@ -2672,6 +2672,32 @@ function hostedCatalogRows(raw) {
   return Array.isArray(raw?.sightlines) ? raw.sightlines : [];
 }
 
+// Map a hosted catalog row into a normalized sightline entry without dropping `inclination_deg`
+// or clamping `impactB` into `[0.02, 0.95]` (preserving zero-impact ISM rays and outer IGM rays).
+function mapHostedCatalogRow(row, idx, halfKpc) {
+  const r200 = Number(halfKpc) > 0 ? Number(halfKpc) : 246.4;
+  const id = String(row.id ?? row.sid ?? `s${idx}`);
+  const rawB = Number(row.b_kpc ?? row.b ?? row.impact_kpc ?? 0);
+  const bKpc = Number.isFinite(rawB) && rawB >= 0 ? rawB : 0;
+  const impactB = bKpc / Math.max(1e-6, r200);
+  const rawAz = Number(row.phi_deg ?? row.azimuth_deg ?? ((idx * 47) % 360));
+  const azimuthDeg = Number.isFinite(rawAz) ? rawAz : ((idx * 47) % 360);
+  const rawInc = Number(row.inclination_deg ?? row.inc_deg ?? row.theta_deg ?? 64);
+  const inclinationDeg = Number.isFinite(rawInc) ? rawInc : 64;
+  const geom = Array.isArray(row.p0) && Array.isArray(row.p1)
+    ? { p0: row.p0, p1: row.p1, b_kpc: bKpc }
+    : rayEndpoints(r200, impactB, azimuthDeg, inclinationDeg);
+  return {
+    ...row,
+    id,
+    impactB,
+    azimuthDeg,
+    inclinationDeg,
+    source: "hosted",
+    ...geom,
+  };
+}
+
 // Convert Studio (impactB, azimuthDeg, inclinationDeg) into 3D box endpoints [p0, p1] in kpc
 function rayEndpoints(halfKpc, impactB, azimuthDeg, inclinationDeg) {
   const phi = (azimuthDeg * Math.PI) / 180;
@@ -2760,25 +2786,7 @@ class UnifiedStudioApp extends EventTarget {
       const rows = hostedCatalogRows(raw);
       if (!rows.length) return;
       const r200 = this.halfKpc || 246.4;
-      this.hostedEntries = rows.map((row, idx) => {
-        const id = String(row.id ?? row.sid ?? `s${idx}`);
-        const bKpc = Number(row.b_kpc ?? row.b ?? row.impact_kpc ?? 0);
-        const impactB = Math.max(0.02, Math.min(0.95, bKpc / Math.max(1e-3, r200)));
-        const azimuthDeg = Number(row.phi_deg ?? row.azimuth_deg ?? ((idx * 47) % 360));
-        const inclinationDeg = Number(row.inc_deg ?? row.theta_deg ?? 64);
-        const geom = Array.isArray(row.p0) && Array.isArray(row.p1)
-          ? { p0: row.p0, p1: row.p1, b_kpc: bKpc }
-          : rayEndpoints(this.halfKpc, impactB, azimuthDeg, inclinationDeg);
-        return {
-          ...row,
-          id,
-          impactB,
-          azimuthDeg,
-          inclinationDeg,
-          source: "hosted",
-          ...geom,
-        };
-      });
+      this.hostedEntries = rows.map((row, idx) => mapHostedCatalogRow(row, idx, r200));
     } catch {
       // keep fallback rays (or cancelled)
     }
