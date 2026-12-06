@@ -609,7 +609,7 @@ export class UniversalImporterModal {
         <div class="uimp-footer">
           <div class="uimp-status" data-slot="status" role="status" aria-live="polite">Ready to inspect multi-code simulation snapshots.</div>
           <div class="uimp-footer-actions">
-            <button type="button" class="uimp-btn uimp-btn-secondary" data-action="export-columnar" title="Export active loaded snapshot as CGSARROW Arrow IPC stream">Export Arrow IPC</button>
+            <button type="button" class="uimp-btn uimp-btn-secondary" data-action="export-columnar" data-tooltip="Export active loaded snapshot as CGSARROW Arrow IPC stream">Export Arrow IPC</button>
             <button type="button" class="uimp-btn uimp-btn-secondary" data-action="reset-map">Reset Auto-Map</button>
             <button type="button" class="uimp-btn uimp-btn-primary" data-action="load-studio">Load into 3D Studio</button>
           </div>
