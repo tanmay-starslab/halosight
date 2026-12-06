@@ -624,15 +624,13 @@ pub fn project_multi_messenger_maps_with(
         let mut ions = Vec::new();
         for &kind in &maps_req {
             match kind {
-                ProjectionMapKind::IonColumn(ion) => {
-                    if !ions.contains(&ion) {
-                        ions.push(ion);
-                    }
+                ProjectionMapKind::IonColumn(ion) if !ions.contains(&ion) => {
+                    ions.push(ion);
                 }
-                ProjectionMapKind::HiColumn | ProjectionMapKind::HiMoment1 => {
-                    if !ions.contains(&IonId::HI) {
-                        ions.push(IonId::HI);
-                    }
+                ProjectionMapKind::HiColumn | ProjectionMapKind::HiMoment1
+                    if !ions.contains(&IonId::HI) =>
+                {
+                    ions.push(IonId::HI);
                 }
                 _ => {}
             }
