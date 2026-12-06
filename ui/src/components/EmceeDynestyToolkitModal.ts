@@ -10,6 +10,7 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { setDetectedOnlyBadge } from '../lib/engineLabel';
+import { McmcSimRealToolsBar } from '../lib/mcmcSimRealTools';
 export type EmceeDynestyPresetId =
   | 'exoplanet_rv'
   | 'galaxy_rotation'
@@ -310,6 +311,7 @@ export class EmceeDynestyToolkitModal {
   private resizeHandler: (() => void) | null = null;
   private resizeObserver: ResizeObserver | null = null;
   private unbindTablist: (() => void) | null = null;
+  private realToolsBar: McmcSimRealToolsBar | null = null;
 
   constructor(opts: EmceeDynestyToolkitModalOptions = {}) {
     this.opts = opts;
@@ -349,6 +351,7 @@ export class EmceeDynestyToolkitModal {
     (firstFocusable ?? this.dialog).focus();
 
     void this.fetchStatus();
+    void this.realToolsBar?.refreshEnvStatus();
     void this.runInference();
   }
 
@@ -377,6 +380,8 @@ export class EmceeDynestyToolkitModal {
       this.unbindTablist();
       this.unbindTablist = null;
     }
+    this.realToolsBar?.dispose();
+    this.realToolsBar = null;
     this.el.remove();
     this.dialog = null;
     this.isOpen = false;
@@ -479,10 +484,11 @@ export class EmceeDynestyToolkitModal {
           </div>
         </div>
         <div class="emcee-dynesty-header-actions">
-          <span class="toolkit-status-pill" data-role="bridge-pill">Native Rust Ready</span>
+          <span class="toolkit-status-pill" data-role="bridge-pill">Analytical Preview</span>
           <button type="button" class="btn-icon" data-action="close" aria-label="Close Bayesian Studio">&times;</button>
         </div>
       </div>
+      <div data-role="realtools-slot"></div>
 
       <div class="emcee-dynesty-body">
         <aside class="emcee-dynesty-sidebar" aria-label="Sampler and Model Controls">
@@ -616,6 +622,63 @@ export class EmceeDynestyToolkitModal {
       document.body.appendChild(this.el);
     }
     this.dialog = dialog;
+    const rtSlot = dialog.querySelector<HTMLElement>('[data-role="realtools-slot"]');
+    if (rtSlot) {
+      this.realToolsBar = new McmcSimRealToolsBar({
+        toolkit: 'emcee-dynesty',
+        envGroup: 'cgm',
+        upstreamLabel: 'emcee + dynesty',
+        acceptExtensions: ['.csv', '.tsv', '.txt', '.dat', '.ecsv', '.fits', '.fit', '.hdf5', '.h5'],
+        uploadHint: 'CSV / FITS / HDF5',
+        getParams: () => ({
+          preset: this.params.preset,
+          model: this.params.model,
+          n_walkers: this.params.nWalkers,
+          n_steps: this.params.nSteps,
+          burn_in_frac: this.params.burnInFrac,
+          stretch_a: this.params.stretchA,
+          n_live: this.params.nLive,
+          dlogz_tol: this.params.dlogzTol,
+          dynamic_nested: this.params.dynamicNested,
+          seed: this.params.seed,
+        }),
+        getScriptExport: () =>
+          this.lastResponse
+            ? { filename: 'run_emcee_dynesty.py', content: this.lastResponse.python_script }
+            : null,
+        getJsonExport: () =>
+          this.lastResponse
+            ? { filename: `emcee_dynesty_${this.params.model}.json`, data: this.lastResponse }
+            : null,
+        getCsvExport: () => {
+          if (!this.lastResponse) return null;
+          return {
+            filename: `emcee_dynesty_${this.params.model}_posteriors.csv`,
+            headers: ['parameter', 'symbol', 'unit', 'truth', 'mcmc_median', 'mcmc_err_minus', 'mcmc_err_plus', 'nested_median', 'r_hat', 'ess'],
+            rows: this.lastResponse.parameters.map((p) => [
+              p.name,
+              p.symbol,
+              p.unit,
+              p.truth,
+              p.mcmc_median,
+              p.mcmc_err_minus,
+              p.mcmc_err_plus,
+              p.nested_median,
+              p.r_hat,
+              p.ess,
+            ]),
+          };
+        },
+        onStatusChanged: (mode, label) => {
+          const pill = this.dialog?.querySelector<HTMLElement>('[data-role="bridge-pill"]');
+          if (pill && mode === 'upstream') {
+            pill.textContent = label;
+          }
+        },
+        onNotify: (msg, detail) => this.opts.onNotify?.(msg, detail),
+      });
+      rtSlot.appendChild(this.realToolsBar.el);
+    }
 
     this.bindEvents();
   }
