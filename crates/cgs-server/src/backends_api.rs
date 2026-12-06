@@ -650,7 +650,7 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
                     | "thor"
             );
             let binary_name = if is_binary { Some((*id).to_string()) } else { None };
-            let resolved_pip = if is_binary { String::new() } else { pip_package.clone() };
+            let resolved_pip = if *id == "cloudy" { String::new() } else { pip_package.clone() };
             let (install_cmd, upgrade_cmd, mamba_cmd) = match *id {
                 "cloudy" => (
                     "mamba install -c conda-forge cloudy".to_string(),
