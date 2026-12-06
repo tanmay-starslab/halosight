@@ -3748,16 +3748,15 @@ pub fn toolkit_status_subpath(slug: &str) -> &'static str {
     }
 }
 
-/// Invoke an API route on the in-process Axum router without binding a TCP port.
-///
-/// Used by `cgs-cli` for generic `cgs toolkit <slug>` and offline workflow commands so CLI
-/// execution shares identical validation, serialization, and route parity with `cgs-server`.
-pub async fn invoke_local_api_json(
+/// Invoke an API route on the in-process Axum router without binding a TCP port, returning raw
+/// status code, Content-Type header, and response bytes.
+pub async fn invoke_local_api_raw(
     state: AppState,
     method: &str,
     uri: &str,
-    body: Option<serde_json::Value>,
-) -> Result<(u16, serde_json::Value), String> {
+    content_type: Option<&str>,
+    body: Vec<u8>,
+) -> Result<(u16, String, Vec<u8>), String> {
     use axum::body::Body;
     use axum::http::{header, Request};
     use http_body_util::BodyExt;
@@ -3773,13 +3772,13 @@ pub async fn invoke_local_api_json(
     if let Some(bearer) = auth_header {
         req_builder = req_builder.header(header::AUTHORIZATION, bearer);
     }
-    let req_body = if let Some(val) = body {
-        req_builder = req_builder.header(header::CONTENT_TYPE, "application/json");
-        let bytes =
-            serde_json::to_vec(&val).map_err(|e| format!("Failed to serialize JSON body: {e}"))?;
-        Body::from(bytes)
-    } else {
+    if let Some(ctype) = content_type {
+        req_builder = req_builder.header(header::CONTENT_TYPE, ctype);
+    }
+    let req_body = if body.is_empty() {
         Body::empty()
+    } else {
+        Body::from(body)
     };
     let req = req_builder
         .body(req_body)
@@ -3789,12 +3788,50 @@ pub async fn invoke_local_api_json(
         .await
         .map_err(|e| format!("Local API dispatch error: {e}"))?;
     let status = resp.status().as_u16();
+    let resp_ctype = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
     let raw_bytes = resp
         .into_body()
         .collect()
         .await
         .map_err(|e| format!("Failed to read local API response body: {e}"))?
         .to_bytes();
+    Ok((status, resp_ctype, raw_bytes.to_vec()))
+}
+
+/// Invoke an API route with a JSON request body on the in-process Axum router, returning raw
+/// status code, Content-Type header, and response bytes (e.g., FITS or ZIP exports).
+pub async fn invoke_local_api_bytes(
+    state: AppState,
+    method: &str,
+    uri: &str,
+    body: Option<serde_json::Value>,
+) -> Result<(u16, String, Vec<u8>), String> {
+    let (ctype, bytes) = if let Some(val) = body {
+        let vec =
+            serde_json::to_vec(&val).map_err(|e| format!("Failed to serialize JSON body: {e}"))?;
+        (Some("application/json"), vec)
+    } else {
+        (None, Vec::new())
+    };
+    invoke_local_api_raw(state, method, uri, ctype, bytes).await
+}
+
+/// Invoke an API route on the in-process Axum router without binding a TCP port.
+///
+/// Used by `cgs-cli` for generic `cgs toolkit <slug>` and offline workflow commands so CLI
+/// execution shares identical validation, serialization, and route parity with `cgs-server`.
+pub async fn invoke_local_api_json(
+    state: AppState,
+    method: &str,
+    uri: &str,
+    body: Option<serde_json::Value>,
+) -> Result<(u16, serde_json::Value), String> {
+    let (status, _, raw_bytes) = invoke_local_api_bytes(state, method, uri, body).await?;
     if raw_bytes.is_empty() {
         return Ok((status, serde_json::json!({})));
     }

@@ -163,7 +163,7 @@ pub fn build_tools_manifest() -> AiToolsManifest {
                 category: "spectroscopy".into(),
                 method: "POST".into(),
                 endpoint: "/api/raycast".into(),
-                description: "Cast a physical sightline through the loaded 3D gas snapshot and extract column densities, optical depths, and synthetic absorption spectra.".into(),
+                description: "Cast a physical sightline through the loaded 3D gas snapshot (by impact parameter or explicit 2-point endpoints p0_kpc -> p1_kpc) and extract column densities, optical depths, and synthetic absorption spectra.".into(),
                 read_only: true,
                 requires_confirmation: false,
                 executable: true,
@@ -189,6 +189,35 @@ pub fn build_tools_manifest() -> AiToolsManifest {
                             "maximum": 90.0,
                             "description": "Halo viewing inclination angle in degrees (0 = face-on, 90 = edge-on)."
                         },
+                        "length_kpc": {
+                            "type": "number",
+                            "minimum": 10.0,
+                            "maximum": 20000.0,
+                            "description": "Sightline path length in kpc when using impact_kpc."
+                        },
+                        "p0_kpc": {
+                            "type": "array",
+                            "items": { "type": "number" },
+                            "minItems": 3,
+                            "maxItems": 3,
+                            "description": "Custom 2-point sightline start coordinates [x, y, z] in kpc (requires p1_kpc)."
+                        },
+                        "p1_kpc": {
+                            "type": "array",
+                            "items": { "type": "number" },
+                            "minItems": 3,
+                            "maxItems": 3,
+                            "description": "Custom 2-point sightline end coordinates [x, y, z] in kpc (requires p0_kpc)."
+                        },
+                        "ray": {
+                            "type": "object",
+                            "description": "Optional full RaySpec object (origin_kpc, direction, length_kpc)."
+                        },
+                        "redshift": {
+                            "type": "number",
+                            "minimum": 0.0,
+                            "description": "Optional cosmological redshift override for PIE UV background."
+                        },
                         "ions": {
                             "type": "array",
                             "items": { "type": "string" },
@@ -199,9 +228,25 @@ pub fn build_tools_manifest() -> AiToolsManifest {
                             "minimum": 1.0,
                             "maximum": 1000.0,
                             "description": "Continuum signal-to-noise ratio per resolution element."
-                        }
+                        },
+                        "run_voigt_fit": {
+                            "type": "boolean",
+                            "description": "Whether to run automated multi-component Voigt fitting."
+                        },
+                        "include_samples": {
+                            "type": "boolean",
+                            "description": "Whether to include per-cell sightline samples."
+                        },
+                        "object_id": { "type": "string", "description": "Optional catalog object identifier." },
+                        "scale": { "type": "string", "description": "Optional object scale preset (ISM, CGM, ICM, IGM)." },
+                        "suite": { "type": "string", "description": "Optional simulation suite identifier." },
+                        "model": { "type": "string", "description": "Optional CLOUDY ionization grid (e.g., c17-fg11, c23-fg20)." }
                     },
-                    "required": ["impact_kpc"]
+                    "anyOf": [
+                        { "required": ["impact_kpc"] },
+                        { "required": ["p0_kpc", "p1_kpc"] },
+                        { "required": ["ray"] }
+                    ]
                 }),
             },
             AiToolSpec {
@@ -575,6 +620,270 @@ pub fn build_tools_manifest() -> AiToolsManifest {
                         }
                     },
                     "required": ["name", "format", "content"]
+                }),
+            },
+            AiToolSpec {
+                name: "maps_render".into(),
+                title: "Render 2D Field Map".into(),
+                category: "visualization".into(),
+                method: "POST".into(),
+                endpoint: "/api/maps/render".into(),
+                description: "Render a 2D projected physical field map (nH, T, Z, OVI, Xray, etc.) via HaloSight's built-in SPH/Voronoi kernel.".into(),
+                read_only: true,
+                requires_confirmation: false,
+                executable: true,
+                input_schema: json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "field": { "type": "string", "description": "Physical gas field (e.g., nH, T, Z, OVI, HI, Xray)." },
+                        "weight": { "type": "string", "description": "Projection weight (mass, volume, emission)." },
+                        "method": { "type": "string", "description": "Projection method (column, slice, average)." },
+                        "view": { "type": "string", "description": "Camera view preset (xy, xz, yz, face-on, edge-on)." },
+                        "n_pix": { "type": "integer", "minimum": 16, "maximum": 1024, "description": "Square resolution in pixels." },
+                        "box_rvir": { "type": "number", "minimum": 0.05, "maximum": 20.0, "description": "Full box width in units of R_200c." },
+                        "width_rvir": { "type": "number", "minimum": 0.01, "maximum": 20.0, "description": "Full width in units of virial radius." },
+                        "half_extent_kpc": { "type": "number", "minimum": 0.1, "description": "Explicit half-width in kpc." },
+                        "depth_fac": { "type": "number", "minimum": 0.01, "description": "LOS depth factor relative to width." },
+                        "deposition": { "type": "string", "enum": ["fast", "exact_cubic", "exact_wendland"], "description": "SPH kernel deposition mode." },
+                        "demo_scale": { "type": "string", "description": "Optional demo snapshot scale (cgm or icm)." },
+                        "scale": { "type": "string", "description": "Object scale preset (ISM, CGM, ICM, IGM)." },
+                        "model": { "type": "string", "description": "CLOUDY ionization grid (c17-fg11, c23-fg20)." }
+                    }
+                }),
+            },
+            AiToolSpec {
+                name: "maps_fits".into(),
+                title: "Export 2D Field Map FITS".into(),
+                category: "export".into(),
+                method: "POST".into(),
+                endpoint: "/api/maps/fits".into(),
+                description: "Render a 2D projected physical field map and encode it as a FITS/WCS file (base64-encoded in fits_b64).".into(),
+                read_only: true,
+                requires_confirmation: false,
+                executable: true,
+                input_schema: json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "field": { "type": "string", "description": "Physical gas field (e.g., nH, T, Z, OVI, HI, Xray)." },
+                        "weight": { "type": "string", "description": "Projection weight (mass, volume, emission)." },
+                        "method": { "type": "string", "description": "Projection method (column, slice, average)." },
+                        "view": { "type": "string", "description": "Camera view preset (xy, xz, yz, face-on, edge-on)." },
+                        "n_pix": { "type": "integer", "minimum": 16, "maximum": 1024, "description": "Square resolution in pixels." },
+                        "box_rvir": { "type": "number", "minimum": 0.05, "maximum": 20.0, "description": "Full box width in units of R_200c." },
+                        "width_rvir": { "type": "number", "minimum": 0.01, "maximum": 20.0, "description": "Full width in units of virial radius." },
+                        "half_extent_kpc": { "type": "number", "minimum": 0.1, "description": "Explicit half-width in kpc." },
+                        "depth_fac": { "type": "number", "minimum": 0.01, "description": "LOS depth factor relative to width." },
+                        "deposition": { "type": "string", "enum": ["fast", "exact_cubic", "exact_wendland"], "description": "SPH kernel deposition mode." },
+                        "demo_scale": { "type": "string", "description": "Optional demo snapshot scale (cgm or icm)." },
+                        "scale": { "type": "string", "description": "Object scale preset (ISM, CGM, ICM, IGM)." },
+                        "model": { "type": "string", "description": "CLOUDY ionization grid (c17-fg11, c23-fg20)." }
+                    }
+                }),
+            },
+            AiToolSpec {
+                name: "export_fits_2d".into(),
+                title: "Export 2D FITS 4.0 WCS".into(),
+                category: "export".into(),
+                method: "POST".into(),
+                endpoint: "/api/export/fits-2d".into(),
+                description: "Render or wrap a 2D projected gas/ion/X-ray image as a FITS 4.0 WCS binary (base64-encoded in fits_b64).".into(),
+                read_only: true,
+                requires_confirmation: false,
+                executable: true,
+                input_schema: json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "field": { "type": "string", "description": "Physical field (nH, T, Z, OVI, MgII, HI, CIV, Xray)." },
+                        "axis": { "type": "string", "description": "Projection axis (x, y, z, xy, xz, yz)." },
+                        "nx": { "type": "integer", "minimum": 16, "maximum": 512, "description": "Image width in pixels." },
+                        "ny": { "type": "integer", "minimum": 16, "maximum": 512, "description": "Image height in pixels." },
+                        "size": { "type": "integer", "minimum": 16, "maximum": 512, "description": "Square image size fallback." },
+                        "half_extent_kpc": { "type": "number", "minimum": 0.1, "description": "Half-extent in kpc." },
+                        "center_kpc": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Projection center [x,y,z] in kpc." },
+                        "redshift": { "type": "number", "minimum": 0.0, "description": "Redshift override." },
+                        "ra_deg": { "type": "number", "minimum": -360.0, "maximum": 360.0, "description": "Optional celestial RA in degrees for TAN WCS." },
+                        "dec_deg": { "type": "number", "minimum": -90.0, "maximum": 90.0, "description": "Optional celestial Dec in degrees for TAN WCS." },
+                        "object_id": { "type": "string", "description": "Optional catalog object identifier." },
+                        "scale": { "type": "string", "description": "Optional object scale preset." },
+                        "suite": { "type": "string", "description": "Optional simulation suite." },
+                        "box_size": { "type": "number", "description": "Optional box size override." }
+                    }
+                }),
+            },
+            AiToolSpec {
+                name: "export_fits_cube".into(),
+                title: "Export 3D FITS 4.0 Cube".into(),
+                category: "export".into(),
+                method: "POST".into(),
+                endpoint: "/api/export/fits-cube".into(),
+                description: "Voxelize a 3D physical datacube (NAXIS=3) and encode it as FITS 4.0 WCS (base64-encoded in fits_b64).".into(),
+                read_only: true,
+                requires_confirmation: false,
+                executable: true,
+                input_schema: json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "field": { "type": "string", "description": "Physical field (nH, T, Z, OVI, MgII, HI, CIV, Xray, Pth, K, EM, tcool, Mach)." },
+                        "grid_n": { "type": "integer", "minimum": 16, "maximum": 128, "description": "Cubic voxel resolution N (N^3)." },
+                        "half_extent_kpc": { "type": "number", "minimum": 0.1, "description": "Half-extent in kpc." },
+                        "center_kpc": { "type": "array", "items": { "type": "number" }, "minItems": 3, "maxItems": 3, "description": "Cube center [x,y,z] in kpc." },
+                        "redshift": { "type": "number", "minimum": 0.0, "description": "Redshift override." },
+                        "object_id": { "type": "string", "description": "Optional catalog object identifier." },
+                        "scale": { "type": "string", "description": "Optional object scale preset." },
+                        "suite": { "type": "string", "description": "Optional simulation suite." },
+                        "box_size": { "type": "number", "description": "Optional box size override." }
+                    }
+                }),
+            },
+            AiToolSpec {
+                name: "spectrum_export".into(),
+                title: "Export 1D Spectrum (FITS/ASCII)".into(),
+                category: "export".into(),
+                method: "POST".into(),
+                endpoint: "/api/spectrum/export".into(),
+                description: "Export a 1D absorption spectrum (velocity, flux, optional error and tau) as FITS or ASCII table.".into(),
+                read_only: true,
+                requires_confirmation: false,
+                executable: true,
+                input_schema: json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "format": { "type": "string", "enum": ["fits", "ascii"], "description": "Export format ('fits' or 'ascii')." },
+                        "object": { "type": "string", "description": "Target/sightline label." },
+                        "ion": { "type": "string", "description": "Ion transition label (e.g., OVI_1032)." },
+                        "lambda_rest_a": { "type": "number", "description": "Rest wavelength in Angstrom." },
+                        "redshift": { "type": "number", "description": "Absorber redshift." },
+                        "resolving_power": { "type": "number", "description": "Instrument resolving power R." },
+                        "snr": { "type": "number", "description": "Continuum S/N." },
+                        "vel_kms": { "type": "array", "items": { "type": "number" }, "description": "Velocity grid in km/s." },
+                        "flux": { "type": "array", "items": { "type": "number" }, "description": "Normalized flux array matching vel_kms." },
+                        "error": { "type": "array", "items": { "type": "number" }, "description": "Optional 1-sigma flux error array." },
+                        "tau": { "type": "array", "items": { "type": "number" }, "description": "Optional optical depth array." }
+                    },
+                    "required": ["vel_kms", "flux"]
+                }),
+            },
+            AiToolSpec {
+                name: "envs_status".into(),
+                title: "Managed Environments Status".into(),
+                category: "environments".into(),
+                method: "GET".into(),
+                endpoint: "/api/envs".into(),
+                description: "Inspect app-managed uv Python environments (cgm, sed, dyn, jax), lock hashes, installed package versions, and self-test status.".into(),
+                read_only: true,
+                requires_confirmation: false,
+                executable: true,
+                input_schema: json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "sizes": { "type": "boolean", "description": "Include disk size computation for Python/cache directories." }
+                    }
+                }),
+            },
+            AiToolSpec {
+                name: "envs_action".into(),
+                title: "Manage Python Environment".into(),
+                category: "environments".into(),
+                method: "POST".into(),
+                endpoint: "/api/envs/{group}/{action}".into(),
+                description: "Install, update, repair, or remove a managed uv toolkit environment group (cgm, sed, dyn, jax).".into(),
+                read_only: false,
+                requires_confirmation: true,
+                executable: true,
+                input_schema: json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "group": { "type": "string", "pattern": "^[a-z0-9_-]+$", "description": "Managed environment group ID (e.g., cgm, sed, dyn, jax)." },
+                        "action": { "type": "string", "enum": ["install", "update", "repair", "remove"], "description": "Environment lifecycle action." }
+                    },
+                    "required": ["group", "action"]
+                }),
+            },
+            AiToolSpec {
+                name: "labs_list".into(),
+                title: "List or Inspect Real-Tool Labs".into(),
+                category: "labs".into(),
+                method: "GET".into(),
+                endpoint: "/api/labs".into(),
+                description: "List bundled real-tool lab manifests with live upstream package probe status, or inspect one lab manifest by toolkit id.".into(),
+                read_only: true,
+                requires_confirmation: false,
+                executable: true,
+                input_schema: json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "toolkit": { "type": "string", "pattern": "^[a-z0-9_-]+$", "description": "Optional lab toolkit ID to inspect full manifest (inputs, options, actions, engine probe)." }
+                    }
+                }),
+            },
+            AiToolSpec {
+                name: "labs_run".into(),
+                title: "Run Real-Tool Lab Job".into(),
+                category: "labs".into(),
+                method: "POST".into(),
+                endpoint: "/api/labs/run".into(),
+                description: "Run a manifest-backed real upstream toolkit action in its managed uv environment via POST /api/labs/run, recording provenance.json and run.py.".into(),
+                read_only: false,
+                requires_confirmation: true,
+                executable: true,
+                input_schema: json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "toolkit": { "type": "string", "pattern": "^[a-z0-9_-]+$", "description": "Lab toolkit ID (e.g., pyneb)." },
+                        "action": { "type": "string", "pattern": "^[a-z0-9_-]+$", "description": "Manifest action ID to execute." },
+                        "session_id": { "type": "string", "description": "Optional lab session ID." },
+                        "inputs": { "type": "object", "additionalProperties": { "type": "string" }, "description": "Map of input slot ID to reference ('example', 'session:<sid>/<file>', or confined 'path:<file>')." },
+                        "options": { "type": "object", "description": "Validated lab options map matching the manifest." },
+                        "timeout_s": { "type": "integer", "minimum": 1, "description": "Optional job timeout in seconds (clamped to manifest max)." },
+                        "target": { "type": "string", "enum": ["local"], "description": "Execution target (local)." }
+                    },
+                    "required": ["toolkit", "action"]
+                }),
+            },
+            AiToolSpec {
+                name: "labs_job_status".into(),
+                title: "List or Poll Lab Jobs".into(),
+                category: "labs".into(),
+                method: "GET".into(),
+                endpoint: "/api/labs/jobs".into(),
+                description: "List recent lab jobs or inspect a single lab job's status, progress, engine provenance, artifacts, and log tail.".into(),
+                read_only: true,
+                requires_confirmation: false,
+                executable: true,
+                input_schema: json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "job_id": { "type": "string", "pattern": "^lab-[a-z0-9_-]+$", "description": "Optional lab job ID (omit to list recent jobs)." }
+                    }
+                }),
+            },
+            AiToolSpec {
+                name: "labs_job_cancel".into(),
+                title: "Cancel Lab Job".into(),
+                category: "labs".into(),
+                method: "POST".into(),
+                endpoint: "/api/labs/jobs/{job_id}/cancel".into(),
+                description: "Cancel a running or queued real-tool lab job.".into(),
+                read_only: false,
+                requires_confirmation: true,
+                executable: true,
+                input_schema: json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "job_id": { "type": "string", "pattern": "^lab-[a-z0-9_-]+$", "description": "Lab job ID to cancel." }
+                    },
+                    "required": ["job_id"]
                 }),
             },
         ],
@@ -3572,6 +3881,61 @@ const EXECUTABLE_TOOLS: &[ExecutableToolMeta] = &[
         read_only: false,
         requires_confirmation: false,
     },
+    ExecutableToolMeta {
+        name: "maps_render",
+        read_only: true,
+        requires_confirmation: false,
+    },
+    ExecutableToolMeta {
+        name: "maps_fits",
+        read_only: true,
+        requires_confirmation: false,
+    },
+    ExecutableToolMeta {
+        name: "export_fits_2d",
+        read_only: true,
+        requires_confirmation: false,
+    },
+    ExecutableToolMeta {
+        name: "export_fits_cube",
+        read_only: true,
+        requires_confirmation: false,
+    },
+    ExecutableToolMeta {
+        name: "spectrum_export",
+        read_only: true,
+        requires_confirmation: false,
+    },
+    ExecutableToolMeta {
+        name: "envs_status",
+        read_only: true,
+        requires_confirmation: false,
+    },
+    ExecutableToolMeta {
+        name: "envs_action",
+        read_only: false,
+        requires_confirmation: true,
+    },
+    ExecutableToolMeta {
+        name: "labs_list",
+        read_only: true,
+        requires_confirmation: false,
+    },
+    ExecutableToolMeta {
+        name: "labs_run",
+        read_only: false,
+        requires_confirmation: true,
+    },
+    ExecutableToolMeta {
+        name: "labs_job_status",
+        read_only: true,
+        requires_confirmation: false,
+    },
+    ExecutableToolMeta {
+        name: "labs_job_cancel",
+        read_only: false,
+        requires_confirmation: true,
+    },
 ];
 
 fn lookup_executable_tool(name: &str) -> Option<ExecutableToolMeta> {
@@ -3633,9 +3997,58 @@ pub struct AiExecuteResponse {
     pub result: Value,
 }
 
+fn extract_filename_from_disposition(header_val: &str) -> Option<String> {
+    let idx = header_val.find("filename=")?;
+    let rest = header_val[idx + 9..].trim();
+    let unquoted = rest
+        .strip_prefix('"')
+        .and_then(|s| s.split('"').next())
+        .unwrap_or_else(|| rest.split(';').next().unwrap_or(rest));
+    let trimmed = unquoted.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_string())
+}
+
+fn builtin_engine_meta() -> Value {
+    json!({
+        "kind": "builtin",
+        "package": "halosight-cgs-core",
+        "label": "Built-in (HaloSight)",
+    })
+}
+
+fn attach_builtin_engine(val: &mut Value) {
+    if let Some(obj) = val.as_object_mut() {
+        obj.entry("engine".to_string())
+            .or_insert_with(builtin_engine_meta);
+    }
+}
+
 async fn decode_handler_response(resp: Response) -> (StatusCode, Value) {
     let status = resp.status();
-    let bytes = match axum::body::to_bytes(resp.into_body(), MAX_ARTIFACT_BYTES * 4).await {
+    let content_type = resp
+        .headers()
+        .get(axum::http::header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let content_disposition = resp
+        .headers()
+        .get(axum::http::header::CONTENT_DISPOSITION)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
+    let fits_shape = resp
+        .headers()
+        .get("x-cgs-fits-shape")
+        .and_then(|v| v.to_str().ok())
+        .map(ToString::to_string);
+    let fits_blocks = resp
+        .headers()
+        .get("x-cgs-fits-blocks")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<usize>().ok());
+
+    let bytes = match axum::body::to_bytes(resp.into_body(), MAX_ARTIFACT_BYTES * 8).await {
         Ok(b) => b,
         Err(err) => {
             return (
@@ -3644,9 +4057,35 @@ async fn decode_handler_response(resp: Response) -> (StatusCode, Value) {
             );
         }
     };
+    if status.is_success()
+        && (content_type.contains("application/fits") || bytes.starts_with(b"SIMPLE  ="))
+    {
+        let mut obj = json!({
+            "ok": true,
+            "content_type": if content_type.is_empty() { "application/fits".to_string() } else { content_type },
+            "size_bytes": bytes.len(),
+            "fits_blocks": fits_blocks.unwrap_or(bytes.len() / 2880),
+            "fits_b64": crate::routes_volume::encode_base64(&bytes),
+            "engine": builtin_engine_meta(),
+        });
+        if let Some(fname) = extract_filename_from_disposition(&content_disposition) {
+            obj["filename"] = json!(fname);
+        }
+        if let Some(shape) = fits_shape {
+            obj["shape"] = json!(shape);
+        }
+        return (status, obj);
+    }
     let val = serde_json::from_slice::<Value>(&bytes).unwrap_or_else(|_| {
         let text = String::from_utf8_lossy(&bytes).to_string();
-        json!({ "text": text })
+        let mut obj = json!({ "text": text });
+        if !content_type.is_empty() {
+            obj["content_type"] = json!(content_type);
+        }
+        if let Some(fname) = extract_filename_from_disposition(&content_disposition) {
+            obj["filename"] = json!(fname);
+        }
+        obj
     });
     (status, val)
 }
@@ -3666,44 +4105,95 @@ fn parse_optional_finite_f64(args: &Value, key: &str, default: f64) -> Result<f6
     }
 }
 
+fn parse_vec3_json(args: &Value, key: &str) -> Result<[f64; 3], String> {
+    let arr = args
+        .get(key)
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("{key} must be a 3-element array [x, y, z] in kpc"))?;
+    if arr.len() != 3 {
+        return Err(format!("{key} must have exactly 3 coordinates, got {}", arr.len()));
+    }
+    let mut out = [0.0; 3];
+    for (i, item) in arr.iter().enumerate() {
+        let v = item
+            .as_f64()
+            .filter(|x| x.is_finite())
+            .ok_or_else(|| format!("{key}[{i}] must be a finite number"))?;
+        out[i] = v;
+    }
+    Ok(out)
+}
+
 fn build_raycast_request(args: &Value) -> Result<crate::routes_spectra::RayCastApiRequest, String> {
     if args.get("ray").is_some() {
         return serde_json::from_value(args.clone())
             .map_err(|e| format!("Invalid raycast request payload: {e}"));
     }
-    let impact_kpc = parse_optional_finite_f64(args, "impact_kpc", 50.0)?;
-    if !impact_kpc.is_finite() || !(0.0..=5000.0).contains(&impact_kpc) {
-        return Err("impact_kpc must be a finite number in [0, 5000]".into());
-    }
-    let azimuth_deg = parse_optional_finite_f64(args, "azimuth_deg", 0.0)?;
-    if !azimuth_deg.is_finite() {
-        return Err("azimuth_deg must be a finite number".into());
-    }
-    let inclination_deg = parse_optional_finite_f64(args, "inclination_deg", 0.0)?;
-    if !inclination_deg.is_finite() || !(0.0..=90.0).contains(&inclination_deg) {
-        return Err("inclination_deg must be a finite number in [0, 90]".into());
-    }
-    let length_kpc = parse_optional_finite_f64(args, "length_kpc", 400.0)?.clamp(10.0, 20_000.0);
 
-    // Rotate the observer frame around the y-axis by `inclination_deg`:
-    // - At inclination_deg = 0° (face-on): direction = [0, 0, 1], sky plane = xy.
-    // - At inclination_deg = 90° (edge-on): direction = [1, 0, 0], sky plane = yz.
-    // Closest approach to the halo origin is at s = length_kpc / 2 with exact distance `impact_kpc`.
-    let az = azimuth_deg.to_radians();
-    let inc = inclination_deg.to_radians();
-    let direction = [inc.sin(), 0.0, inc.cos()];
-    let impact_dir = [az.cos() * inc.cos(), az.sin(), -az.cos() * inc.sin()];
-    let half_len = 0.5 * length_kpc;
-    let origin_kpc = [
-        impact_kpc * impact_dir[0] - half_len * direction[0],
-        impact_kpc * impact_dir[1] - half_len * direction[1],
-        impact_kpc * impact_dir[2] - half_len * direction[2],
-    ];
-    let mut ray_obj = json!({
-        "origin_kpc": origin_kpc,
-        "direction": direction,
-        "length_kpc": length_kpc,
-    });
+    let has_p0 = args.get("p0_kpc").is_some_and(|v| !v.is_null());
+    let has_p1 = args.get("p1_kpc").is_some_and(|v| !v.is_null());
+    let mut ray_obj = if has_p0 || has_p1 {
+        if !(has_p0 && has_p1) {
+            return Err("Custom 2-point sightline requires both p0_kpc and p1_kpc".into());
+        }
+        if args.get("impact_kpc").is_some_and(|v| !v.is_null()) {
+            return Err("impact_kpc cannot be combined with p0_kpc/p1_kpc".into());
+        }
+        let p0 = parse_vec3_json(args, "p0_kpc")?;
+        let p1 = parse_vec3_json(args, "p1_kpc")?;
+        let dx = p1[0] - p0[0];
+        let dy = p1[1] - p0[1];
+        let dz = p1[2] - p0[2];
+        let length_kpc = (dx * dx + dy * dy + dz * dz).sqrt();
+        if !length_kpc.is_finite() || length_kpc <= 1e-6 {
+            return Err("p0_kpc and p1_kpc must be distinct points (length > 1e-6 kpc)".into());
+        }
+        if length_kpc > 20_000.0 {
+            return Err(format!(
+                "Custom sightline length {length_kpc:.2} kpc exceeds 20000 kpc maximum"
+            ));
+        }
+        json!({
+            "origin_kpc": p0,
+            "direction": [dx / length_kpc, dy / length_kpc, dz / length_kpc],
+            "length_kpc": length_kpc,
+        })
+    } else {
+        let impact_kpc = parse_optional_finite_f64(args, "impact_kpc", 50.0)?;
+        if !impact_kpc.is_finite() || !(0.0..=5000.0).contains(&impact_kpc) {
+            return Err("impact_kpc must be a finite number in [0, 5000]".into());
+        }
+        let azimuth_deg = parse_optional_finite_f64(args, "azimuth_deg", 0.0)?;
+        if !azimuth_deg.is_finite() {
+            return Err("azimuth_deg must be a finite number".into());
+        }
+        let inclination_deg = parse_optional_finite_f64(args, "inclination_deg", 0.0)?;
+        if !inclination_deg.is_finite() || !(0.0..=90.0).contains(&inclination_deg) {
+            return Err("inclination_deg must be a finite number in [0, 90]".into());
+        }
+        let length_kpc =
+            parse_optional_finite_f64(args, "length_kpc", 400.0)?.clamp(10.0, 20_000.0);
+
+        // Rotate the observer frame around the y-axis by `inclination_deg`:
+        // - At inclination_deg = 0° (face-on): direction = [0, 0, 1], sky plane = xy.
+        // - At inclination_deg = 90° (edge-on): direction = [1, 0, 0], sky plane = yz.
+        // Closest approach to the halo origin is at s = length_kpc / 2 with exact distance `impact_kpc`.
+        let az = azimuth_deg.to_radians();
+        let inc = inclination_deg.to_radians();
+        let direction = [inc.sin(), 0.0, inc.cos()];
+        let impact_dir = [az.cos() * inc.cos(), az.sin(), -az.cos() * inc.sin()];
+        let half_len = 0.5 * length_kpc;
+        let origin_kpc = [
+            impact_kpc * impact_dir[0] - half_len * direction[0],
+            impact_kpc * impact_dir[1] - half_len * direction[1],
+            impact_kpc * impact_dir[2] - half_len * direction[2],
+        ];
+        json!({
+            "origin_kpc": origin_kpc,
+            "direction": direction,
+            "length_kpc": length_kpc,
+        })
+    };
     if let Some(z) = args.get("redshift").and_then(Value::as_f64) {
         ray_obj["redshift"] = json!(z);
     }
@@ -3888,6 +4378,11 @@ pub async fn execute_scientific_tool(
     let (status, result_val): (StatusCode, Value) = match tool {
         "raycast" => match build_raycast_request(args) {
             Ok(ray_req) => {
+                let ray_meta = json!({
+                    "origin_kpc": ray_req.ray.origin_kpc,
+                    "direction": ray_req.ray.direction,
+                    "length_kpc": ray_req.ray.length_kpc,
+                });
                 let query = crate::routes_spectra::RayCastQuery::default();
                 let resp = crate::routes_spectra::ray_cast_handler(
                     State(state.clone()),
@@ -3896,7 +4391,14 @@ pub async fn execute_scientific_tool(
                     Json(ray_req),
                 )
                 .await;
-                decode_handler_response(resp).await
+                let (st, mut val) = decode_handler_response(resp).await;
+                if st.is_success() {
+                    attach_builtin_engine(&mut val);
+                    if let Some(obj) = val.as_object_mut() {
+                        obj.entry("ray".to_string()).or_insert(ray_meta);
+                    }
+                }
+                (st, val)
             }
             Err(msg) => (StatusCode::BAD_REQUEST, json!({ "error": msg })),
         },
@@ -4029,6 +4531,185 @@ pub async fn execute_scientific_tool(
                 json!({ "error": format!("Invalid save_artifact arguments: {err}") }),
             ),
         },
+        "maps_render" => match serde_json::from_value::<crate::maps_api::MapRenderRequest>(args.clone()) {
+            Ok(map_req) => {
+                let resp = crate::maps_api::maps_render_handler(
+                    State(state.clone()),
+                    axum::http::HeaderMap::new(),
+                    Json(map_req),
+                )
+                .await;
+                let (st, mut val) = decode_handler_response(resp).await;
+                if st.is_success() {
+                    attach_builtin_engine(&mut val);
+                }
+                (st, val)
+            }
+            Err(err) => (
+                StatusCode::BAD_REQUEST,
+                json!({ "error": format!("Invalid maps_render arguments: {err}") }),
+            ),
+        },
+        "maps_fits" => match serde_json::from_value::<crate::maps_api::MapRenderRequest>(args.clone()) {
+            Ok(map_req) => {
+                let resp =
+                    crate::maps_api::maps_fits_handler(State(state.clone()), Json(map_req)).await;
+                decode_handler_response(resp).await
+            }
+            Err(err) => (
+                StatusCode::BAD_REQUEST,
+                json!({ "error": format!("Invalid maps_fits arguments: {err}") }),
+            ),
+        },
+        "export_fits_2d" => match serde_json::from_value::<crate::fits_export_api::FitsExport2DRequest>(args.clone()) {
+            Ok(fits_req) => match state.fits_2d_export_sem.clone().try_acquire_owned() {
+                Ok(_permit) => {
+                    let resp = crate::fits_export_api::export_fits_2d_handler(
+                        State(state.clone()),
+                        Json(fits_req),
+                    )
+                    .await;
+                    decode_handler_response(resp).await
+                }
+                Err(_) => (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    json!({ "error": "Too many concurrent direct 2D FITS exports in progress; retry shortly" }),
+                ),
+            },
+            Err(err) => (
+                StatusCode::BAD_REQUEST,
+                json!({ "error": format!("Invalid export_fits_2d arguments: {err}") }),
+            ),
+        },
+        "export_fits_cube" => match serde_json::from_value::<crate::fits_export_api::FitsExportCubeRequest>(args.clone()) {
+            Ok(cube_req) => {
+                let resp = crate::fits_export_api::export_fits_cube_handler(
+                    State(state.clone()),
+                    Json(cube_req),
+                )
+                .await;
+                decode_handler_response(resp).await
+            }
+            Err(err) => (
+                StatusCode::BAD_REQUEST,
+                json!({ "error": format!("Invalid export_fits_cube arguments: {err}") }),
+            ),
+        },
+        "spectrum_export" => match serde_json::from_value::<crate::routes_spectra::SpectrumExportRequest>(args.clone()) {
+            Ok(spec_req) => {
+                let resp = crate::routes_spectra::spectrum_export_handler(Json(spec_req)).await;
+                let (st, mut val) = decode_handler_response(resp).await;
+                if st.is_success() {
+                    attach_builtin_engine(&mut val);
+                }
+                (st, val)
+            }
+            Err(err) => (
+                StatusCode::BAD_REQUEST,
+                json!({ "error": format!("Invalid spectrum_export arguments: {err}") }),
+            ),
+        },
+        "envs_status" => {
+            let sizes = args.get("sizes").and_then(Value::as_bool).map(u8::from);
+            let resp = crate::envs::envs_status_handler(
+                State(state.clone()),
+                Query(crate::envs::StatusQuery { sizes }),
+            )
+            .await;
+            decode_handler_response(resp).await
+        }
+        "envs_action" => {
+            let group = args
+                .get("group")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            let action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if group.is_empty() || action.is_empty() {
+                (
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": "envs_action requires non-empty 'group' and 'action'" }),
+                )
+            } else {
+                let resp = crate::envs::envs_action_handler(
+                    State(state.clone()),
+                    axum::extract::Path((group.to_string(), action.to_string())),
+                )
+                .await;
+                decode_handler_response(resp).await
+            }
+        }
+        "labs_list" => {
+            if let Some(toolkit) = args
+                .get("toolkit")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let resp = crate::labs_api::lab_get_handler(
+                    State(state.clone()),
+                    axum::extract::Path(toolkit.to_string()),
+                )
+                .await;
+                decode_handler_response(resp).await
+            } else {
+                let resp = crate::labs_api::labs_list_handler(State(state.clone())).await;
+                decode_handler_response(resp).await
+            }
+        }
+        "labs_run" => match serde_json::from_value::<crate::labs_api::LabRunRequest>(args.clone()) {
+            Ok(run_req) => {
+                let resp =
+                    crate::labs_api::lab_run_handler(State(state.clone()), Json(run_req)).await;
+                decode_handler_response(resp).await
+            }
+            Err(err) => (
+                StatusCode::BAD_REQUEST,
+                json!({ "error": format!("Invalid labs_run arguments: {err}") }),
+            ),
+        },
+        "labs_job_status" => {
+            if let Some(job_id) = args
+                .get("job_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let resp = crate::labs_api::lab_job_get_handler(
+                    State(state.clone()),
+                    axum::extract::Path(job_id.to_string()),
+                )
+                .await;
+                decode_handler_response(resp).await
+            } else {
+                let resp = crate::labs_api::lab_jobs_list_handler(State(state.clone())).await;
+                decode_handler_response(resp).await
+            }
+        }
+        "labs_job_cancel" => {
+            let job_id = args
+                .get("job_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if job_id.is_empty() {
+                (
+                    StatusCode::BAD_REQUEST,
+                    json!({ "error": "labs_job_cancel requires non-empty 'job_id'" }),
+                )
+            } else {
+                let resp = crate::labs_api::lab_job_cancel_handler(
+                    State(state.clone()),
+                    axum::extract::Path(job_id.to_string()),
+                )
+                .await;
+                decode_handler_response(resp).await
+            }
+        }
         _ => (
             StatusCode::BAD_REQUEST,
             json!({ "error": format!("Unsupported tool '{tool}'") }),
@@ -4251,6 +4932,31 @@ pub async fn execute_post_handler(
             (
                 req.artifact_name.clone().unwrap_or(default_name),
                 norm_fmt.to_string(),
+                content,
+            )
+        } else if let Some(b64) = result_val.get("fits_b64").and_then(Value::as_str) {
+            let default_name = result_val
+                .get("filename")
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+                .unwrap_or_else(|| format!("{tool}.fits"));
+            let (art_fmt, content) = if b64.len() <= MAX_ARTIFACT_BYTES {
+                ("fits".to_string(), b64.to_string())
+            } else {
+                let summary_json = serde_json::to_string_pretty(&json!({
+                    "tool": tool,
+                    "filename": default_name,
+                    "size_bytes": result_val.get("size_bytes"),
+                    "fits_blocks": result_val.get("fits_blocks"),
+                    "shape": result_val.get("shape"),
+                    "note": "Base64 FITS payload exceeded 2 MiB artifact cap; stored metadata summary."
+                }))
+                .unwrap_or_default();
+                ("json".to_string(), summary_json)
+            };
+            (
+                req.artifact_name.clone().unwrap_or(default_name),
+                art_fmt,
                 content,
             )
         } else {
@@ -12278,5 +12984,168 @@ mod tests {
         assert!(sent.get("max_tokens").is_none());
         assert!(sent.get("temperature").is_none());
         handle.abort();
+    }
+
+    #[test]
+    fn build_raycast_request_supports_two_point_endpoints_and_rejects_invalid() {
+        let two_pt = build_raycast_request(&json!({
+            "p0_kpc": [-100.0, 20.0, -50.0],
+            "p1_kpc": [100.0, 20.0, 150.0],
+            "snr": 40.0
+        }))
+        .expect("two-point raycast");
+        let expected_len = (200.0_f64.powi(2) + 200.0_f64.powi(2)).sqrt();
+        assert!((two_pt.ray.origin_kpc[0] + 100.0).abs() < 1e-12);
+        assert!((two_pt.ray.origin_kpc[1] - 20.0).abs() < 1e-12);
+        assert!((two_pt.ray.origin_kpc[2] + 50.0).abs() < 1e-12);
+        assert!((two_pt.ray.length_kpc - expected_len).abs() < 1e-10);
+        let d = two_pt.ray.direction;
+        assert!((d[0] - 200.0 / expected_len).abs() < 1e-12);
+        assert!(d[1].abs() < 1e-12);
+        assert!((d[2] - 200.0 / expected_len).abs() < 1e-12);
+        assert_eq!(two_pt.synthesis.snr, Some(40.0));
+
+        assert!(build_raycast_request(&json!({ "p0_kpc": [0.0, 0.0, 0.0] })).is_err());
+        assert!(build_raycast_request(&json!({
+            "p0_kpc": [1.0, 2.0, 3.0],
+            "p1_kpc": [1.0, 2.0, 3.0]
+        }))
+        .is_err());
+        assert!(build_raycast_request(&json!({
+            "impact_kpc": 30.0,
+            "p0_kpc": [0.0, 0.0, -100.0],
+            "p1_kpc": [0.0, 0.0, 100.0]
+        }))
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn execute_dispatches_two_point_raycast_fits_exports_envs_and_labs() {
+        let app = test_app_with_workspace(AiWorkspaceState::new(temp_skills_dir("exec-parity")));
+
+        // Open demo snapshot for raycast / maps / FITS exports.
+        let open_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/snapshot/open")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "path_or_preset": "demo-cgm", "num_cells": 2000 }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(open_resp.status(), StatusCode::OK);
+
+        // 1. Two-point raycast via /api/ai/execute
+        let ray_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/execute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "tool": "raycast",
+                            "arguments": {
+                                "p0_kpc": [25.0, 0.0, -150.0],
+                                "p1_kpc": [25.0, 0.0, 150.0],
+                                "snr": 25.0
+                            }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ray_resp.status(), StatusCode::OK);
+        let ray_json = read_json(ray_resp).await;
+        assert_eq!(ray_json["ok"], true);
+        assert_eq!(ray_json["result"]["engine"]["kind"], "builtin");
+        assert!((ray_json["result"]["ray"]["length_kpc"].as_f64().unwrap() - 300.0).abs() < 1e-9);
+
+        // 2. 2D map render & FITS exports (maps_fits, export_fits_2d, export_fits_cube, spectrum_export)
+        for (tool, args) in [
+            ("maps_render", json!({ "field": "nH", "n_pix": 16 })),
+            ("maps_fits", json!({ "field": "nH", "n_pix": 16 })),
+            ("export_fits_2d", json!({ "field": "nH", "nx": 16, "ny": 16 })),
+            ("export_fits_cube", json!({ "field": "nH", "grid_n": 16 })),
+            (
+                "spectrum_export",
+                json!({
+                    "format": "fits",
+                    "object": "QSO-Test",
+                    "ion": "OVI_1032",
+                    "vel_kms": [-100.0, 0.0, 100.0],
+                    "flux": [1.0, 0.5, 1.0]
+                }),
+            ),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/ai/execute")
+                        .header("content-type", "application/json")
+                        .body(Body::from(json!({ "tool": tool, "arguments": args }).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "tool {tool} failed");
+            let body = read_json(resp).await;
+            assert_eq!(body["ok"], true);
+            assert_eq!(body["result"]["engine"]["kind"], "builtin");
+            if tool != "maps_render" {
+                let b64 = body["result"]["fits_b64"].as_str().expect("fits_b64");
+                assert!(b64.starts_with("U0lNUExF"), "unexpected FITS base64 prefix for {tool}");
+                assert!(body["result"]["size_bytes"].as_u64().unwrap() >= 2880);
+            }
+        }
+
+        // 3. Managed envs & labs read-only tools succeed, mutating tools require confirmation
+        for ro_tool in ["envs_status", "labs_list", "labs_job_status"] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/ai/execute")
+                        .header("content-type", "application/json")
+                        .body(Body::from(json!({ "tool": ro_tool, "arguments": {} }).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "read-only tool {ro_tool} failed");
+        }
+        for gated_tool in ["envs_action", "labs_run", "labs_job_cancel"] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/ai/execute")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({ "tool": gated_tool, "policy": "auto_readonly", "arguments": {} })
+                                .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::CONFLICT,
+                "mutating tool {gated_tool} must require confirmation"
+            );
+        }
     }
 }

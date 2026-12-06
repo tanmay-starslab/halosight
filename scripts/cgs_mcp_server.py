@@ -1148,6 +1148,218 @@ BRIDGE_TOOL_SPECS: Dict[str, Dict[str, Any]] = {
         "executable": True,
         "input_schema": {"type": "object", "properties": {}},
     },
+    "halosight_envs_status": {
+        "name": "halosight_envs_status",
+        "description": (
+            "Inspect managed uv Python environments (cgm, sed, dyn, jax), lock hashes, "
+            "installed package versions, and self-test status via GET /api/envs."
+        ),
+        "read_only": True,
+        "requires_confirmation": False,
+        "executable": True,
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "sizes": {"type": "boolean", "description": "Include disk size computation."},
+            },
+        },
+    },
+    "halosight_envs_action": {
+        "name": "halosight_envs_action",
+        "description": (
+            "Install, update, repair, or remove a managed uv toolkit environment group "
+            "via POST /api/envs/{group}/{action}."
+        ),
+        "read_only": False,
+        "requires_confirmation": True,
+        "executable": True,
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "group": {"type": "string", "pattern": "^[a-z0-9_-]+$", "description": "Environment group (cgm, sed, dyn, jax)."},
+                "action": {"type": "string", "enum": ["install", "update", "repair", "remove"], "description": "Lifecycle action."},
+            },
+            "required": ["group", "action"],
+        },
+    },
+    "halosight_envs_op_cancel": {
+        "name": "halosight_envs_op_cancel",
+        "description": "Cancel a running managed environment install/update operation via POST /api/envs/ops/{op_id}/cancel.",
+        "read_only": False,
+        "requires_confirmation": True,
+        "executable": True,
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "op_id": {"type": "string", "pattern": "^[A-Za-z0-9._-]+$", "description": "Environment operation ID."},
+            },
+            "required": ["op_id"],
+        },
+    },
+    "halosight_labs_list": {
+        "name": "halosight_labs_list",
+        "description": (
+            "List all manifest-backed real-tool labs with live upstream probe status (GET /api/labs), "
+            "or inspect one lab manifest by toolkit ID (GET /api/labs/{toolkit})."
+        ),
+        "read_only": True,
+        "requires_confirmation": False,
+        "executable": True,
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "toolkit": {"type": "string", "pattern": "^[a-z0-9_-]+$", "description": "Optional lab toolkit ID."},
+            },
+        },
+    },
+    "halosight_lab_run": {
+        "name": "halosight_lab_run",
+        "description": (
+            "Run a manifest-backed real upstream toolkit action in its managed uv environment "
+            "via POST /api/labs/run, recording provenance.json and run.py."
+        ),
+        "read_only": False,
+        "requires_confirmation": True,
+        "executable": True,
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "toolkit": {"type": "string", "pattern": "^[a-z0-9_-]+$", "description": "Lab toolkit ID (e.g. pyneb)."},
+                "action": {"type": "string", "pattern": "^[a-z0-9_-]+$", "description": "Manifest action ID."},
+                "session_id": {"type": "string", "description": "Optional lab session ID."},
+                "inputs": {"type": "object", "additionalProperties": {"type": "string"}, "description": "Slot-to-input reference map."},
+                "options": {"type": "object", "description": "Validated manifest options."},
+                "timeout_s": {"type": "integer", "minimum": 1, "description": "Optional timeout override in seconds."},
+                "target": {"type": "string", "enum": ["local"], "description": "Execution target (local)."},
+            },
+            "required": ["toolkit", "action"],
+        },
+    },
+    "halosight_lab_job_status": {
+        "name": "halosight_lab_job_status",
+        "description": (
+            "List recent real-tool lab jobs (GET /api/labs/jobs) or inspect one job's progress, "
+            "engine provenance, artifacts, and log tail (GET /api/labs/jobs/{job_id})."
+        ),
+        "read_only": True,
+        "requires_confirmation": False,
+        "executable": True,
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "job_id": {"type": "string", "pattern": "^lab-[a-z0-9_-]+$", "description": "Optional lab job ID."},
+            },
+        },
+    },
+    "halosight_lab_job_cancel": {
+        "name": "halosight_lab_job_cancel",
+        "description": "Cancel a queued or running real-tool lab job via POST /api/labs/jobs/{job_id}/cancel.",
+        "read_only": False,
+        "requires_confirmation": True,
+        "executable": True,
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "job_id": {"type": "string", "pattern": "^lab-[a-z0-9_-]+$", "description": "Lab job ID to cancel."},
+            },
+            "required": ["job_id"],
+        },
+    },
+    "halosight_export_fits_2d": {
+        "name": "halosight_export_fits_2d",
+        "description": "Render or wrap a 2D projected gas/ion/X-ray image as FITS 4.0 WCS via POST /api/export/fits-2d.",
+        "read_only": True,
+        "requires_confirmation": False,
+        "executable": True,
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "field": {"type": "string", "description": "Physical field (nH, T, Z, OVI, MgII, HI, CIV, Xray)."},
+                "axis": {"type": "string", "description": "Projection axis (x, y, z, xy, xz, yz)."},
+                "nx": {"type": "integer", "minimum": 16, "maximum": 512},
+                "ny": {"type": "integer", "minimum": 16, "maximum": 512},
+                "size": {"type": "integer", "minimum": 16, "maximum": 512},
+                "half_extent_kpc": {"type": "number"},
+                "center_kpc": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+                "ra_deg": {"type": "number"},
+                "dec_deg": {"type": "number"},
+                "scale": {"type": "string"},
+                "payload": {"type": "object", "description": "Optional full JSON payload forwarded to /api/export/fits-2d."},
+            },
+        },
+    },
+    "halosight_export_fits_cube": {
+        "name": "halosight_export_fits_cube",
+        "description": "Voxelize a 3D physical datacube and export as FITS 4.0 WCS via POST /api/export/fits-cube.",
+        "read_only": True,
+        "requires_confirmation": False,
+        "executable": True,
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "field": {"type": "string", "description": "Physical field (nH, T, Z, OVI, MgII, HI, CIV, Xray, Pth, K, EM, tcool, Mach)."},
+                "grid_n": {"type": "integer", "minimum": 8, "maximum": 128},
+                "half_extent_kpc": {"type": "number"},
+                "center_kpc": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+                "scale": {"type": "string"},
+                "payload": {"type": "object", "description": "Optional full JSON payload forwarded to /api/export/fits-cube."},
+            },
+        },
+    },
+    "halosight_spectrum_export": {
+        "name": "halosight_spectrum_export",
+        "description": "Export a 1D absorption spectrum as FITS or ASCII via POST /api/spectrum/export.",
+        "read_only": True,
+        "requires_confirmation": False,
+        "executable": True,
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "format": {"type": "string", "enum": ["fits", "ascii"], "description": "Export format ('fits' or 'ascii')."},
+                "object": {"type": "string"},
+                "ion": {"type": "string"},
+                "lambda_rest_a": {"type": "number"},
+                "redshift": {"type": "number"},
+                "resolving_power": {"type": "number"},
+                "snr": {"type": "number"},
+                "vel_kms": {"type": "array", "items": {"type": "number"}},
+                "flux": {"type": "array", "items": {"type": "number"}},
+                "error": {"type": "array", "items": {"type": "number"}},
+                "tau": {"type": "array", "items": {"type": "number"}},
+                "payload": {"type": "object", "description": "Optional full JSON payload forwarded to /api/spectrum/export."},
+            },
+            "anyOf": [
+                {"required": ["vel_kms", "flux"]},
+                {"required": ["payload"]},
+            ],
+        },
+    },
+    "halosight_raycast_two_point": {
+        "name": "halosight_raycast_two_point",
+        "description": (
+            "Cast a custom 2-point sightline from p0_kpc to p1_kpc through the loaded 3D gas "
+            "snapshot via POST /api/raycast."
+        ),
+        "read_only": True,
+        "requires_confirmation": False,
+        "executable": True,
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "p0_kpc": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "description": "Start 3D point [x,y,z] in kpc."},
+                "p1_kpc": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "description": "End 3D point [x,y,z] in kpc."},
+                "snr": {"type": "number", "minimum": 1.0, "maximum": 1000.0},
+                "run_voigt_fit": {"type": "boolean"},
+                "include_samples": {"type": "boolean"},
+                "redshift": {"type": "number", "minimum": 0.0},
+                "object_id": {"type": "string"},
+                "scale": {"type": "string"},
+                "suite": {"type": "string"},
+                "model": {"type": "string"},
+            },
+            "required": ["p0_kpc", "p1_kpc"],
+        },
+    },
 }
 
 BRIDGE_TOOL_NAMES = frozenset(BRIDGE_TOOL_SPECS.keys())
@@ -1186,6 +1398,17 @@ EXECUTABLE_TOOL_NAMES = frozenset(
         "export_citations",
         "list_artifacts",
         "save_artifact",
+        "maps_render",
+        "maps_fits",
+        "export_fits_2d",
+        "export_fits_cube",
+        "spectrum_export",
+        "envs_status",
+        "envs_action",
+        "labs_list",
+        "labs_run",
+        "labs_job_status",
+        "labs_job_cancel",
     }
 )
 
@@ -1308,6 +1531,14 @@ def default_http_request(
                     raise RuntimeError(
                         f"Non-UTF-8 HTTP {resp.status} response from HaloSight at {url}: {exc}"
                     ) from exc
+                if content_type.split(";")[0].strip() == "text/plain":
+                    return int(resp.status), {
+                        "ok": True,
+                        "content_type": content_type,
+                        "size_bytes": len(raw_bytes),
+                        "text": raw,
+                        "content_disposition": resp.headers.get("Content-Disposition", ""),
+                    }
                 try:
                     body = (
                         json.loads(raw, parse_constant=_reject_non_finite_json_constant)
@@ -1923,6 +2154,9 @@ class CgsMcpServer:
             "halosight_powderday_run",
             "halosight_grizli_run",
             "halosight_pyigm_run",
+            "halosight_export_fits_2d",
+            "halosight_export_fits_cube",
+            "halosight_spectrum_export",
         ):
             endpoint_map = {
                 "halosight_dsps_run": "/api/toolkits/dsps/run",
@@ -1944,6 +2178,9 @@ class CgsMcpServer:
                 "halosight_maps_fits": "/api/maps/fits",
                 "halosight_maps_panel_grid": "/api/maps/panel-grid",
                 "halosight_pyigm_run": "/api/toolkits/pyigm/run",
+                "halosight_export_fits_2d": "/api/export/fits-2d",
+                "halosight_export_fits_cube": "/api/export/fits-cube",
+                "halosight_spectrum_export": "/api/spectrum/export",
             }
             raw_payload = arguments.get("payload")
             if raw_payload is not None:
@@ -1970,6 +2207,23 @@ class CgsMcpServer:
                             JSONRPC_INVALID_PARAMS,
                             f"halosight_camels_export unsupported format {fmt!r} (expected csv or latex)",
                         )
+            elif tool_name == "halosight_spectrum_export":
+                fmt = payload.get("format")
+                if fmt is not None:
+                    if not isinstance(fmt, str) or fmt.strip().lower() not in ("fits", "ascii"):
+                        return self._err(
+                            req_id,
+                            JSONRPC_INVALID_PARAMS,
+                            f"halosight_spectrum_export unsupported format {fmt!r} (expected fits or ascii)",
+                        )
+                vel = payload.get("vel_kms")
+                flux = payload.get("flux")
+                if not isinstance(vel, list) or not isinstance(flux, list) or len(vel) < 2 or len(vel) != len(flux):
+                    return self._err(
+                        req_id,
+                        JSONRPC_INVALID_PARAMS,
+                        "halosight_spectrum_export requires equal-length 'vel_kms' and 'flux' arrays (len >= 2)",
+                    )
             elif tool_name == "halosight_maps_panel_grid":
                 panels = payload.get("panels")
                 if not isinstance(panels, list) or not panels:
@@ -2044,6 +2298,117 @@ class CgsMcpServer:
             http_method = "POST"
             path = f"/api/ai/tasks/{urllib.parse.quote(task_id, safe='')}/cancel"
             payload = {}
+        elif tool_name == "halosight_envs_status":
+            sizes_val = arguments.get("sizes")
+            if sizes_val is not None and not isinstance(sizes_val, bool):
+                return self._err(req_id, JSONRPC_INVALID_PARAMS, "halosight_envs_status 'sizes' must be a boolean")
+            http_method = "GET"
+            path = "/api/envs?sizes=1" if sizes_val is True else "/api/envs"
+            payload = None
+        elif tool_name == "halosight_envs_action":
+            group = arguments.get("group")
+            action = arguments.get("action")
+            if not isinstance(group, str) or not _TOOLKIT_SLUG_RE.fullmatch(group):
+                return self._err(req_id, JSONRPC_INVALID_PARAMS, f"Invalid environment group {group!r}")
+            if action not in ("install", "update", "repair", "remove"):
+                return self._err(req_id, JSONRPC_INVALID_PARAMS, f"Unsupported envs action {action!r}")
+            http_method = "POST"
+            path = f"/api/envs/{urllib.parse.quote(group, safe='')}/{action}"
+            payload = {}
+        elif tool_name == "halosight_envs_op_cancel":
+            try:
+                op_id = validate_task_id(arguments.get("op_id"))
+            except ValueError as exc:
+                return self._err(req_id, JSONRPC_INVALID_PARAMS, str(exc))
+            http_method = "POST"
+            path = f"/api/envs/ops/{urllib.parse.quote(op_id, safe='')}/cancel"
+            payload = {}
+        elif tool_name == "halosight_labs_list":
+            toolkit = arguments.get("toolkit")
+            http_method = "GET"
+            payload = None
+            if toolkit is not None:
+                if not isinstance(toolkit, str) or not _TOOLKIT_SLUG_RE.fullmatch(toolkit):
+                    return self._err(req_id, JSONRPC_INVALID_PARAMS, f"Invalid lab toolkit {toolkit!r}")
+                path = f"/api/labs/{urllib.parse.quote(toolkit, safe='')}"
+            else:
+                path = "/api/labs"
+        elif tool_name == "halosight_lab_run":
+            toolkit = arguments.get("toolkit")
+            action = arguments.get("action")
+            if not isinstance(toolkit, str) or not _TOOLKIT_SLUG_RE.fullmatch(toolkit):
+                return self._err(req_id, JSONRPC_INVALID_PARAMS, f"Invalid lab toolkit {toolkit!r}")
+            if not isinstance(action, str) or not _TOOLKIT_SLUG_RE.fullmatch(action):
+                return self._err(req_id, JSONRPC_INVALID_PARAMS, f"Invalid lab action {action!r}")
+            http_method = "POST"
+            path = "/api/labs/run"
+            payload = dict(arguments)
+        elif tool_name == "halosight_lab_job_status":
+            job_id = arguments.get("job_id")
+            http_method = "GET"
+            payload = None
+            if job_id is not None:
+                try:
+                    jid = validate_task_id(job_id)
+                except ValueError as exc:
+                    return self._err(req_id, JSONRPC_INVALID_PARAMS, str(exc))
+                if not jid.startswith("lab-"):
+                    return self._err(req_id, JSONRPC_INVALID_PARAMS, f"Invalid lab job_id {job_id!r}")
+                path = f"/api/labs/jobs/{urllib.parse.quote(jid, safe='')}"
+            else:
+                path = "/api/labs/jobs"
+        elif tool_name == "halosight_lab_job_cancel":
+            try:
+                jid = validate_task_id(arguments.get("job_id"))
+            except ValueError as exc:
+                return self._err(req_id, JSONRPC_INVALID_PARAMS, str(exc))
+            if not jid.startswith("lab-"):
+                return self._err(req_id, JSONRPC_INVALID_PARAMS, f"Invalid lab job_id {arguments.get('job_id')!r}")
+            http_method = "POST"
+            path = f"/api/labs/jobs/{urllib.parse.quote(jid, safe='')}/cancel"
+            payload = {}
+        elif tool_name == "halosight_raycast_two_point":
+            p0 = arguments.get("p0_kpc")
+            p1 = arguments.get("p1_kpc")
+            if not (isinstance(p0, list) and len(p0) == 3 and isinstance(p1, list) and len(p1) == 3):
+                return self._err(
+                    req_id,
+                    JSONRPC_INVALID_PARAMS,
+                    "halosight_raycast_two_point requires 3-element arrays 'p0_kpc' and 'p1_kpc'",
+                )
+            try:
+                p0_f = [float(x) for x in p0]
+                p1_f = [float(x) for x in p1]
+            except (TypeError, ValueError):
+                return self._err(req_id, JSONRPC_INVALID_PARAMS, "p0_kpc and p1_kpc must contain finite numbers")
+            if any(isinstance(x, bool) for x in (*p0, *p1)) or not all(math.isfinite(x) for x in (*p0_f, *p1_f)):
+                return self._err(req_id, JSONRPC_INVALID_PARAMS, "p0_kpc and p1_kpc must contain finite numbers")
+            dx, dy, dz = p1_f[0] - p0_f[0], p1_f[1] - p0_f[1], p1_f[2] - p0_f[2]
+            seg_len = math.sqrt(dx * dx + dy * dy + dz * dz)
+            if not math.isfinite(seg_len) or seg_len <= 1e-6:
+                return self._err(req_id, JSONRPC_INVALID_PARAMS, "p0_kpc and p1_kpc must be distinct points (length > 1e-6 kpc)")
+            ray_obj: Dict[str, Any] = {
+                "origin_kpc": p0_f,
+                "direction": [dx / seg_len, dy / seg_len, dz / seg_len],
+                "length_kpc": seg_len,
+            }
+            if "redshift" in arguments:
+                ray_obj["redshift"] = arguments["redshift"]
+            synth: Dict[str, Any] = {}
+            if "snr" in arguments:
+                synth["snr"] = arguments["snr"]
+            if "run_voigt_fit" in arguments:
+                synth["run_voigt_fit"] = bool(arguments["run_voigt_fit"])
+            payload = {
+                "ray": ray_obj,
+                "synthesis": synth,
+                "include_samples": bool(arguments.get("include_samples", False)),
+            }
+            for opt_key in ("object_id", "scale", "suite", "model"):
+                if opt_key in arguments:
+                    payload[opt_key] = arguments[opt_key]
+            http_method = "POST"
+            path = "/api/raycast"
         else:  # pragma: no cover
             return self._err(req_id, JSONRPC_METHOD_NOT_FOUND, f"Unknown bridge tool: {tool_name}")
 
