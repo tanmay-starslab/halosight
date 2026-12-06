@@ -804,7 +804,7 @@ function bootstrap(): () => void {
   let openRbcodesToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
   let openUpstreamSpecPipeline = (): void => {};
   let openGalaxToolkit = (): void => {};
-  let openHaloxToolkit = (): void => {};
+  let openHaloxToolkit = (_opts?: { presetId?: string }): void => {};
   let openDspsToolkit = (_opts?: { preset?: string }): void => {};
   let openPowderdayToolkit = (_presetId?: string): void => {};
   let openGrizliToolkit = (_opts?: { preset?: string }): void => {};
@@ -3192,7 +3192,7 @@ function bootstrap(): () => void {
       case 'halox':
       case 'halox-toolkit':
       case 'halox-jax':
-        openHaloxToolkit();
+        openHaloxToolkit(presetId ? { presetId } : undefined);
         return true;
       case 'dsps':
       case 'dsps-toolkit':
@@ -3842,8 +3842,8 @@ function bootstrap(): () => void {
     void galaxToolkitModal.open();
   };
 
-  openHaloxToolkit = () => {
-    void haloxToolkitModal.open();
+  openHaloxToolkit = (opts?: { presetId?: string }) => {
+    void haloxToolkitModal.open(opts);
   };
 
   openDspsToolkit = (opts?: { preset?: string }) => {
