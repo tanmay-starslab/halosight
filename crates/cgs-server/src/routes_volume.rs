@@ -30,8 +30,71 @@ use cgs_core::{
 };
 use cgs_core::sph_deposit::Deposition;
 use serde::{Deserialize, Serialize};
-use std::sync::{atomic::Ordering, Arc, OnceLock};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, OnceLock,
+};
 use std::time::Instant;
+
+/// Maximum concurrent blocking Voronoi super-resolution workers per server instance.
+pub(crate) const MAX_CONCURRENT_SUPERRES_RENDERS: usize = 4;
+
+/// RAII cancellation guard attached to `local_viz_superres_handler`: if Hyper/Axum drops the
+/// handler future on client disconnect, bumps the stream cancellation token past `seq`
+/// (without clobbering any newer request already in flight) so the blocking/Rayon worker aborts.
+struct CancelSuperresOnDrop {
+    token: Arc<AtomicU64>,
+    seq: u64,
+    armed: bool,
+}
+
+impl CancelSuperresOnDrop {
+    fn new(token: Arc<AtomicU64>, seq: u64) -> Self {
+        Self {
+            token,
+            seq,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CancelSuperresOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.token.compare_exchange(
+                self.seq,
+                self.seq.saturating_add(1),
+                Ordering::SeqCst,
+                Ordering::Relaxed,
+            );
+        }
+    }
+}
+
+/// Test-only one-shot synchronization gate allowing client-abort tests to pause the blocking
+/// superres worker before `render_voronoi_frame`, drop the handler future deterministically,
+/// and assert the worker aborts without running the frame render.
+#[cfg(test)]
+pub(crate) struct SuperresTestGate {
+    pub entered_before_render: Arc<tokio::sync::Notify>,
+    pub release_rx: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    pub worker_done: Arc<tokio::sync::Notify>,
+    pub render_reached: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(test)]
+struct SuperresNotifyOnDrop(Arc<tokio::sync::Notify>);
+
+#[cfg(test)]
+impl Drop for SuperresNotifyOnDrop {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
+}
 
 #[derive(Debug, Deserialize)]
 pub struct VolumeApiRequest {
@@ -1357,6 +1420,9 @@ pub struct LocalVizSuperresRequest {
     pub suite: Option<String>,
     #[serde(default)]
     pub box_size: Option<f64>,
+    /// Optional client/tab identifier scoping camera-drag cancellation to a single viewer stream.
+    #[serde(default)]
+    pub client_id: Option<String>,
 }
 
 /// Compact JSON response for `POST /api/local-viz/superres` with base64 little-endian `f32` plane.
@@ -1434,14 +1500,66 @@ pub(crate) async fn local_viz_superres_handler(
             .into_response();
     }
 
-    let seq = state.next_superres_seq();
-    let cancel_token = Arc::clone(&state.superres_seq);
+    if req.width == 0 || req.height == 0 || req.stride == 0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "width, height, and stride must all be positive integers (>= 1)"
+            })),
+        )
+            .into_response();
+    }
+    if req.fov_deg <= 0.0 || req.fov_deg >= 180.0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "fov_deg must be in (0, 180)"
+            })),
+        )
+            .into_response();
+    }
+    if req.ortho && req.ortho_half_height_kpc <= 0.0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "ortho_half_height_kpc must be positive when ortho is true"
+            })),
+        )
+            .into_response();
+    }
+    if req.depth_start_frac < 0.0
+        || req.depth_start_frac > 1.0
+        || req.depth_end_frac < 0.0
+        || req.depth_end_frac > 1.0
+        || req.depth_end_frac < req.depth_start_frac
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "depth_start_frac and depth_end_frac must satisfy 0.0 <= depth_start_frac <= depth_end_frac <= 1.0"
+            })),
+        )
+            .into_response();
+    }
+    if let Some(h) = req.half_extent_kpc {
+        if !h.is_finite() || h <= 0.0 {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": "half_extent_kpc must be a finite positive number when provided"
+                })),
+            )
+                .into_response();
+        }
+    }
 
-    let has_object_id = req
+    let trimmed_object_id = req
         .object_id
         .as_deref()
         .map(str::trim)
-        .is_some_and(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let has_object_id = trimmed_object_id.is_some();
 
     let loaded = if req.demo_voronoi {
         match tokio::task::spawn_blocking(demo_voronoi_benchmark_snapshot).await {
@@ -1459,7 +1577,7 @@ pub(crate) async fn local_viz_superres_handler(
     } else if has_object_id {
         match resolve_snapshot_for_request(
             &state,
-            req.object_id,
+            trimmed_object_id.clone(),
             req.scale,
             req.suite,
             req.box_size,
@@ -1484,9 +1602,9 @@ pub(crate) async fn local_viz_superres_handler(
     let width = req.width.clamp(1, 2048);
     let height = req.height.clamp(1, 2048);
     let stride = req.stride.clamp(1, 16);
-    let depth_start = req.depth_start_frac.clamp(0.0, 1.0);
-    let depth_end = req.depth_end_frac.clamp(depth_start, 1.0);
-    let half_extent = req.half_extent_kpc.filter(|h| h.is_finite() && *h > 0.0);
+    let depth_start = req.depth_start_frac;
+    let depth_end = req.depth_end_frac;
+    let half_extent = req.half_extent_kpc;
 
     let cam = VoronoiCamera {
         eye_kpc: req.eye_kpc,
@@ -1502,6 +1620,45 @@ pub(crate) async fn local_viz_superres_handler(
         field: voronoi_field,
     };
 
+    // Allocate sequence & per-stream cancellation token ONLY after request validation and
+    // snapshot resolution succeed so 400/412/bad-object_id errors never cancel active renders.
+    let client_scope = req
+        .client_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            req_headers
+                .get("x-cgs-client-id")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("default");
+    let target_scope = if req.demo_voronoi {
+        "demo".to_string()
+    } else if let Some(ref oid) = trimmed_object_id {
+        format!("obj:{oid}")
+    } else {
+        "local".to_string()
+    };
+    let stream_key = format!("{client_scope}:{target_scope}");
+    let seq = state.next_superres_seq();
+    let cancel_token = state.superres_stream_token(&stream_key);
+    cancel_token.fetch_max(seq, Ordering::SeqCst);
+    let mut drop_guard = CancelSuperresOnDrop::new(Arc::clone(&cancel_token), seq);
+
+    let Ok(render_permit) = Arc::clone(&state.superres_render_sem).acquire_owned().await else {
+        drop_guard.disarm();
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "error": "Voronoi super-resolution worker pool unavailable"
+            })),
+        )
+            .into_response();
+    };
+
     let is_demo_origin = req.demo_voronoi
         && half_extent.is_none()
         && cam.target_kpc[0].abs() < 1e-6
@@ -1514,8 +1671,18 @@ pub(crate) async fn local_viz_superres_handler(
         None
     };
     let index_cache = Arc::clone(&state.voronoi_index_cache);
+    let snapshot_version_ref = Arc::clone(&state.snapshot_version);
     let cancel_for_worker = Arc::clone(&cancel_token);
+    #[cfg(test)]
+    let test_gate = state.superres_test_gate.lock().ok().and_then(|mut g| g.take());
+
     let render_res = tokio::task::spawn_blocking(move || {
+        let _permit = render_permit;
+        #[cfg(test)]
+        let _gate_done = test_gate
+            .as_ref()
+            .map(|g| SuperresNotifyOnDrop(Arc::clone(&g.worker_done)));
+
         if cancel_for_worker.load(Ordering::Relaxed) > seq {
             return None;
         }
@@ -1543,19 +1710,31 @@ pub(crate) async fn local_viz_superres_handler(
             None
         };
         let built_idx: Option<Arc<LocalVoronoiIndex>> = if cached_idx.is_none() {
-            let idx = Arc::new(LocalVoronoiIndex::build(
+            let idx = Arc::new(LocalVoronoiIndex::build_cancellable(
                 &loaded.snapshot,
                 cam.target_kpc,
                 half_extent,
-            ));
+                Some(&cancel_for_worker),
+                seq,
+            )?);
             if let Some(ver) = snap_ver {
                 if let Ok(mut guard) = index_cache.write() {
-                    *guard = Some(CachedVoronoiIndex {
-                        snapshot_version: ver,
-                        target_kpc: cam.target_kpc,
-                        half_extent_kpc: half_extent,
-                        index: Arc::clone(&idx),
-                    });
+                    if cancel_for_worker.load(Ordering::Relaxed) > seq {
+                        return None;
+                    }
+                    let same_ver = snapshot_version_ref.load(Ordering::SeqCst) == ver;
+                    let newer_already_cached = guard
+                        .as_ref()
+                        .is_some_and(|e| e.snapshot_version == ver && e.seq >= seq);
+                    if same_ver && !newer_already_cached {
+                        *guard = Some(CachedVoronoiIndex {
+                            snapshot_version: ver,
+                            seq,
+                            target_kpc: cam.target_kpc,
+                            half_extent_kpc: half_extent,
+                            index: Arc::clone(&idx),
+                        });
+                    }
                 }
             }
             Some(idx)
@@ -1563,8 +1742,21 @@ pub(crate) async fn local_viz_superres_handler(
             None
         };
         let local_index: &LocalVoronoiIndex = cached_idx.as_deref().or(built_idx.as_deref())?;
+        #[cfg(test)]
+        if let Some(ref gate) = test_gate {
+            gate.entered_before_render.notify_one();
+            if let Ok(mut rx_slot) = gate.release_rx.lock() {
+                if let Some(rx) = rx_slot.take() {
+                    let _ = rx.recv();
+                }
+            }
+        }
         if cancel_for_worker.load(Ordering::Relaxed) > seq {
             return None;
+        }
+        #[cfg(test)]
+        if let Some(ref gate) = test_gate {
+            gate.render_reached.store(true, Ordering::SeqCst);
         }
         let frame = render_voronoi_frame(
             local_index,
@@ -1620,6 +1812,7 @@ pub(crate) async fn local_viz_superres_handler(
     })
     .await;
 
+    drop_guard.disarm();
     match render_res {
         Ok(Some((payload, raw_bytes))) => {
             let mut headers = HeaderMap::new();
