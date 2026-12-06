@@ -73,6 +73,8 @@ def test_catalog_covers_all_46_canonical_toolkits_and_core_packages() -> None:
         "astropy",
         "scipy",
         "cloudy",
+        "skirt",
+        "radmc3d",
         "eazy-sextractor",
         "sep",
     ):
@@ -85,6 +87,10 @@ def test_catalog_covers_all_46_canonical_toolkits_and_core_packages() -> None:
     cloudy_spec = next(s for s in probe.BACKEND_CATALOG if s.id == "cloudy")
     assert cloudy_spec.kind == "binary"
     assert "cloudy" in cloudy_spec.binary_names
+
+    rascas_spec = next(s for s in probe.BACKEND_CATALOG if s.id == "rascas")
+    assert rascas_spec.kind == "binary"
+    assert "rascas" in rascas_spec.binary_names
 
 
 def test_probe_all_contract_and_filtering() -> None:
@@ -177,3 +183,27 @@ def test_no_install_cmd_names_a_package_missing_from_pypi() -> None:
     for spec in probe.BACKEND_CATALOG:
         for cmd in (spec.install_cmd, spec.upgrade_cmd.replace(" --upgrade", ""), spec.mamba_cmd):
             assert cmd not in missing, f"{spec.id}: {cmd}"
+
+
+def test_skirt_and_radmc3d_env_var_binary_probes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    fake_skirt = tmp_path / "skirt"
+    fake_skirt.write_text("#!/bin/sh\necho 'SKIRT 9.0.1'\n", encoding="utf-8")
+    fake_skirt.chmod(0o755)
+    fake_radmc = tmp_path / "radmc3d"
+    fake_radmc.write_text("#!/bin/sh\necho 'RADMC-3D 2.0.1'\n", encoding="utf-8")
+    fake_radmc.chmod(0o755)
+
+    monkeypatch.setenv("SKIRT_EXE", str(fake_skirt))
+    monkeypatch.setenv("RADMC3D_EXE", str(fake_radmc))
+
+    skirt_spec = next(s for s in probe.BACKEND_CATALOG if s.id == "skirt")
+    radmc_spec = next(s for s in probe.BACKEND_CATALOG if s.id == "radmc3d")
+    assert radmc_spec.toolkit_id == "skirt"
+    assert radmc_spec.kind == "binary"
+
+    skirt_res = probe.probe_spec(skirt_spec)
+    radmc_res = probe.probe_spec(radmc_spec)
+    assert skirt_res["installed"] is True
+    assert skirt_res["binary_path"] == str(fake_skirt)
+    assert radmc_res["installed"] is True
+    assert radmc_res["binary_path"] == str(fake_radmc)

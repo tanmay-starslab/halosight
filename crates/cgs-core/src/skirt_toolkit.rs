@@ -17,7 +17,7 @@
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
-use std::sync::OnceLock;
+use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 /// Canonical BibTeX citations for SKIRT 9 and RADMC-3D.
@@ -197,8 +197,6 @@ impl Default for SkirtExternalEngineStatus {
 /// Bounded wall-clock budget for local `PATH` binary probing (must stay <= 3 s).
 const RT_ENGINE_PROBE_BUDGET: Duration = Duration::from_secs(2);
 
-static RT_ENGINE_STATUS_CACHE: OnceLock<SkirtExternalEngineStatus> = OnceLock::new();
-
 fn has_binary_on_path_bounded(binary_name: &str, deadline: Instant) -> bool {
     let Some(path_var) = std::env::var_os("PATH") else {
         return false;
@@ -222,31 +220,49 @@ fn has_binary_on_path_bounded(binary_name: &str, deadline: Instant) -> bool {
     false
 }
 
-/// Inspect `PATH` once (cached in a `OnceLock` with a bounded <= 2 s budget) for
+fn has_binary_override_or_path(env_var: &str, binary_name: &str, deadline: Instant) -> bool {
+    if let Some(raw) = std::env::var_os(env_var) {
+        let trimmed = raw.to_string_lossy().trim().to_string();
+        if !trimmed.is_empty() {
+            let path = PathBuf::from(&trimmed);
+            if path.is_file() {
+                return true;
+            }
+            if !trimmed.contains(std::path::MAIN_SEPARATOR)
+                && !trimmed.contains('/')
+                && has_binary_on_path_bounded(&trimmed, deadline)
+            {
+                return true;
+            }
+        }
+    }
+    has_binary_on_path_bounded(binary_name, deadline)
+}
+
+/// Inspect `SKIRT_EXE`, `RADMC3D_EXE`, and `PATH` (with a bounded <= 2 s budget) for
 /// local `skirt` (SKIRT 9) and `radmc3d` (RADMC-3D) binaries without spawning
 /// subprocesses or disclosing raw host filesystem paths.
+///
+/// Intentionally uncached at the core level so the HTTP layer's TTL cache (`SKIRT_STATUS_CACHE`)
+/// can detect binaries installed after server startup.
 pub fn detect_local_rt_engines() -> SkirtExternalEngineStatus {
-    RT_ENGINE_STATUS_CACHE
-        .get_or_init(|| {
-            let deadline = Instant::now() + RT_ENGINE_PROBE_BUDGET;
-            let skirt_cli_detected = has_binary_on_path_bounded("skirt", deadline);
-            let radmc3d_cli_detected = has_binary_on_path_bounded("radmc3d", deadline);
-            let dual_engine_mode = if skirt_cli_detected || radmc3d_cli_detected {
-                "native_plus_local_cli"
-            } else {
-                "native_plus_export"
-            };
+    let deadline = Instant::now() + RT_ENGINE_PROBE_BUDGET;
+    let skirt_cli_detected = has_binary_override_or_path("SKIRT_EXE", "skirt", deadline);
+    let radmc3d_cli_detected = has_binary_override_or_path("RADMC3D_EXE", "radmc3d", deadline);
+    let dual_engine_mode = if skirt_cli_detected || radmc3d_cli_detected {
+        "native_plus_local_cli"
+    } else {
+        "native_plus_export"
+    };
 
-            SkirtExternalEngineStatus {
-                active_engine: "native_rust".to_string(),
-                dual_engine_mode: dual_engine_mode.to_string(),
-                skirt_cli_detected,
-                radmc3d_cli_detected,
-                recommended_skirt_command: "skirt halosight.ski".to_string(),
-                recommended_radmc3d_command: "python3 run_radmc3d.py".to_string(),
-            }
-        })
-        .clone()
+    SkirtExternalEngineStatus {
+        active_engine: "native_rust".to_string(),
+        dual_engine_mode: dual_engine_mode.to_string(),
+        skirt_cli_detected,
+        radmc3d_cli_detected,
+        recommended_skirt_command: "skirt halosight.ski".to_string(),
+        recommended_radmc3d_command: "python3 run_radmc3d.py".to_string(),
+    }
 }
 
 fn finite_clamp(val: f64, fallback: f64, lo: f64, hi: f64) -> f64 {
@@ -1258,10 +1274,14 @@ def main() -> None:
         ["radmc3d", "image", "lambda", f"{{OPTICAL_UM:.3f}}", "incl", f"{{INCL_DEG:.2f}}", "npix", str(NPIX)],
         check=True,
     )
+    if os.path.isfile("image.out"):
+        shutil.move("image.out", "image_optical.out")
     subprocess.run(
         ["radmc3d", "image", "lambda", f"{{ALMA_UM:.1f}}", "incl", f"{{INCL_DEG:.2f}}", "npix", str(NPIX)],
         check=True,
     )
+    if os.path.isfile("image.out"):
+        shutil.move("image.out", "image_alma.out")
 
 
 if __name__ == "__main__":
@@ -1424,7 +1444,20 @@ pub fn run_skirt_toolkit(req: &SkirtToolkitRequest) -> SkirtToolkitResponse {
     let mut l_att_vec = Vec::with_capacity(n_sed);
 
     let mut l_bol_stellar = 0.0_f64;
-    let mut l_abs_bol = 0.0_f64;
+    let mut l_abs_bol_3d = 0.0_f64;
+
+    // Precompute 6-point midpoint quadrature over hemisphere mu = cos(i) in (0, 1)
+    // so global dust heating (L_abs_3D, T_dust, L_IR, and optically thin FIR/sub-mm flux)
+    // is an intrinsic 3D galaxy property independent of the observer's viewing angle.
+    const N_MU_QUAD: usize = 6;
+    let mut quad_angles = [(0.0_f64, InclinationSlabCache::new(0.0, zd_over_zstar)); N_MU_QUAD];
+    for (k, slot) in quad_angles.iter_mut().enumerate() {
+        let mu = (k as f64 + 0.5) / (N_MU_QUAD as f64);
+        let inc_deg_k = mu.acos().to_degrees();
+        let tau_v_k = projected_tau_v(tau_v_face_on, inc_deg_k, aspect_ratio);
+        *slot = (tau_v_k, InclinationSlabCache::new(inc_deg_k, zd_over_zstar));
+    }
+    let inv_n_mu = 1.0 / (N_MU_QUAD as f64);
 
     for i in 0..n_sed {
         let lam = (ln_min + i as f64 * d_ln).exp();
@@ -1436,8 +1469,15 @@ pub fn run_skirt_toolkit(req: &SkirtToolkitRequest) -> SkirtToolkitResponse {
         let l_sca = l_star * s_tr;
         let l_att = l_dir + l_sca;
 
+        let mut f_abs_3d_lam = 0.0_f64;
+        for &(tau_v_k, ref slab_k) in &quad_angles {
+            let (dk, sk) = slab_k.eval(tau_v_k * opt.k_ext, opt.albedo, opt.g_hg);
+            f_abs_3d_lam += (1.0 - (dk + sk)).max(0.0);
+        }
+        f_abs_3d_lam *= inv_n_mu;
+
         l_bol_stellar += l_star * w;
-        l_abs_bol += (l_star - l_att).max(0.0) * w;
+        l_abs_bol_3d += l_star * f_abs_3d_lam * w;
 
         lambdas.push(lam);
         k_ratios.push(opt.k_ext);
@@ -1447,6 +1487,8 @@ pub fn run_skirt_toolkit(req: &SkirtToolkitRequest) -> SkirtToolkitResponse {
         l_sca_vec.push(l_sca);
         l_att_vec.push(l_att);
     }
+
+    let l_abs_bol = l_abs_bol_3d;
 
     // Equilibrium cold dust temperature from L_abs / M_dust ~ T_dust^(4 + beta).
     // Anchored at T_dust = 22 K for L_abs = 2e10 Lsun, M_dust = 10^7.85 Msun.
@@ -1679,7 +1721,68 @@ mod tests {
             face_on.tau_v_inclined
         );
         assert!(edge_on.a_v_edge_on_mag > edge_on.a_v_face_on_mag);
-        assert!(edge_on.f_absorbed > face_on.f_absorbed);
+        assert!(edge_on.a_fuv_mag > face_on.a_fuv_mag);
+        assert!(
+            edge_on.inclination_curve.last().unwrap().f_absorbed
+                > edge_on.inclination_curve.first().unwrap().f_absorbed
+        );
+    }
+
+    #[test]
+    fn test_dust_temp_and_submm_flux_inclination_invariant() {
+        let face_on = run_skirt_toolkit(&SkirtToolkitRequest {
+            inclination_deg: 0.0,
+            map_size: 16,
+            ..Default::default()
+        });
+        let mid_inc = run_skirt_toolkit(&SkirtToolkitRequest {
+            inclination_deg: 45.0,
+            map_size: 16,
+            ..Default::default()
+        });
+        let edge_on = run_skirt_toolkit(&SkirtToolkitRequest {
+            inclination_deg: 89.0,
+            map_size: 16,
+            ..Default::default()
+        });
+
+        assert!(
+            (face_on.t_dust_k - edge_on.t_dust_k).abs() < 1e-9,
+            "Intrinsic T_dust must be inclination-invariant: face={} edge={}",
+            face_on.t_dust_k,
+            edge_on.t_dust_k
+        );
+        assert!((face_on.t_dust_k - mid_inc.t_dust_k).abs() < 1e-9);
+        assert!(
+            (face_on.l_ir_lsun - edge_on.l_ir_lsun).abs() / face_on.l_ir_lsun.max(1.0) < 1e-9,
+            "Intrinsic L_IR must be inclination-invariant"
+        );
+        assert!(
+            (face_on.alma_flux_mjy - edge_on.alma_flux_mjy).abs() / face_on.alma_flux_mjy.max(1e-12)
+                < 1e-3,
+            "Optically thin ALMA sub-mm flux must be nearly inclination-invariant: face={} edge={}",
+            face_on.alma_flux_mjy,
+            edge_on.alma_flux_mjy
+        );
+    }
+
+    #[test]
+    fn test_run_radmc3d_py_preserves_optical_and_alma_images() {
+        let resp = run_skirt_toolkit(&SkirtToolkitRequest {
+            map_size: 16,
+            ..Default::default()
+        });
+        let py = &resp.run_radmc3d_py;
+        let opt_pos = py
+            .find("shutil.move(\"image.out\", \"image_optical.out\")")
+            .expect("run_radmc3d.py must preserve optical image.out");
+        let alma_pos = py
+            .find("shutil.move(\"image.out\", \"image_alma.out\")")
+            .expect("run_radmc3d.py must preserve ALMA image.out");
+        assert!(
+            opt_pos < alma_pos,
+            "Optical image.out must be moved before running ALMA image"
+        );
     }
 
     #[test]

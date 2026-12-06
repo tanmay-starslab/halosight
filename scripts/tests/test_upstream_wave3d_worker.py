@@ -99,6 +99,111 @@ def test_pyneb_and_yt_uploaded_tables_when_installed():
             assert out["result"]["te_k"] > 5000.0
             assert out["result"]["ne_cm3"] > 10.0
 
+        # Live check for [OII] 3726/3729 and [ArIV] 4740/4711 diagnostics when PyNeb is installed
+        out_o2 = _run_worker(
+            "run",
+            "pyneb",
+            {
+                "params": {
+                    "primary_temp_diag": "oiii4363_5007",
+                    "primary_density_diag": "oii3729_3726",
+                    "o3_4363_5007": 0.0128,
+                    "ratio_o2_3729_3726": 1.26,
+                }
+            },
+        )
+        assert out_o2["engine_mode"] == "upstream"
+        assert out_o2["result"]["dens_diagnostic"] == "[OII] 3726/3729"
+        assert out_o2["result"]["te_k"] > 8000.0
+        assert out_o2["result"]["ne_cm3"] > 10.0
+
+        out_ar4 = _run_worker(
+            "run",
+            "pyneb",
+            {
+                "params": {
+                    "primary_temp_diag": "oiii4363_5007",
+                    "primary_density_diag": "ariv4711_4740",
+                    "o3_4363_5007": 0.0175,
+                    "ratio_ar4_4711_4740": 0.58,
+                }
+            },
+        )
+        assert out_ar4["engine_mode"] == "upstream"
+        assert out_ar4["result"]["dens_diagnostic"] == "[ArIV] 4740/4711"
+        assert out_ar4["result"]["te_k"] > 10000.0
+        assert out_ar4["result"]["ne_cm3"] > 1000.0
+
+
+def test_pyneb_oii_and_ariv_diagnostics_with_mock_pyneb(monkeypatch):
+    import importlib.util
+    import types
+
+    spec = importlib.util.spec_from_file_location("upstream_wave3d_worker", str(WORKER))
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    calls: list[tuple[str, str, float, float]] = []
+
+    class FakeDiagnostics:
+        def getCrossTemDen(self, t_diag, d_diag, t_val, d_val):
+            calls.append((t_diag, d_diag, float(t_val), float(d_val)))
+            return (12450.0, 320.0)
+
+    class FakeAtom:
+        def __init__(self, elem, ion):
+            self.elem = elem
+            self.ion = ion
+
+        def getEmissivity(self, tem, den, wave):
+            return float(wave) * 1.0e-24
+
+    fake_pn = types.SimpleNamespace(Diagnostics=FakeDiagnostics, Atom=FakeAtom)
+    monkeypatch.setitem(sys.modules, "pyneb", fake_pn)
+
+    # 1. [OII] 3729/3726 -> canonical "[OII] 3726/3729" with inverted ratio 1 / 1.26
+    res_o2 = mod._run_pyneb(
+        {
+            "primary_temp_diag": "oiii4363_5007",
+            "primary_density_diag": "oii3729_3726",
+            "o3_4363_5007": 0.0128,
+            "ratio_o2_3729_3726": 1.26,
+        },
+        None,
+    )
+    assert calls[-1][0] == "[OIII] 4363/5007"
+    assert calls[-1][1] == "[OII] 3726/3729"
+    assert abs(calls[-1][2] - 0.0128) < 1e-9
+    assert abs(calls[-1][3] - (1.0 / 1.26)) < 1e-9
+    assert res_o2["dens_diagnostic"] == "[OII] 3726/3729"
+    assert abs(res_o2["o2_3726_3729_in"] - round(1.0 / 1.26, 6)) < 1e-9
+    assert res_o2["emissivity_oii_3726"] > 0.0
+    assert res_o2["emissivity_oii_3729"] > 0.0
+
+    # 2. [ArIV] 4711/4740 + [NII] 5755/6584 -> canonical "[ArIV] 4740/4711" with inverted ratio 1 / 0.58
+    res_ar4 = mod._run_pyneb(
+        {
+            "primary_temp_diag": "nii5755_6584",
+            "primary_density_diag": "ariv4711_4740",
+            "ratio_n2_5755_6584": 0.0245,
+            "ratio_ar4_4711_4740": 0.58,
+        },
+        None,
+    )
+    assert calls[-1][0] == "[NII] 5755/6584"
+    assert calls[-1][1] == "[ArIV] 4740/4711"
+    assert abs(calls[-1][2] - 0.0245) < 1e-9
+    assert abs(calls[-1][3] - (1.0 / 0.58)) < 1e-9
+    assert res_ar4["temp_diagnostic"] == "[NII] 5755/6584"
+    assert res_ar4["dens_diagnostic"] == "[ArIV] 4740/4711"
+    assert abs(res_ar4["n2_5755_6584_in"] - 0.0245) < 1e-9
+    assert abs(res_ar4["ar4_4740_4711_in"] - round(1.0 / 0.58, 6)) < 1e-9
+    assert res_ar4["emissivity_ariv_4711"] > 0.0
+    assert res_ar4["emissivity_ariv_4740"] > 0.0
+    assert res_ar4["emissivity_nii_5755"] > 0.0
+    assert res_ar4["emissivity_nii_6584"] > 0.0
+
     probe_yt = _run_worker("probe", "trident-yt", {})
     if probe_yt["upstream_available"]:
         with tempfile.TemporaryDirectory() as tmp:

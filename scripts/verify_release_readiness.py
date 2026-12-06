@@ -43,8 +43,10 @@ REQUIRED_PACKAGING_FILES: Tuple[str, ...] = (
     "python/cgs_client/cgs_client/client.py",
     "docs/DEPLOYMENT.md",
     "CITATION.cff",
+    ".zenodo.json",
     "LICENSE",
     "Cargo.toml",
+    "src-tauri/Cargo.toml",
     "ui/package.json",
     "src-tauri/tauri.conf.json",
     "CHANGELOG.md",
@@ -234,49 +236,49 @@ def check_packaging_artifacts(root: Path) -> Tuple[int, List[str]]:
         violations.append("Could not parse workspace version from Cargo.toml")
         return checked, violations
 
-    ui_pkg_path = root / "ui" / "package.json"
-    if ui_pkg_path.is_file():
+    json_version_files = (
+        "ui/package.json",
+        "src-tauri/tauri.conf.json",
+        ".zenodo.json",
+    )
+    for rel in json_version_files:
+        path = root / rel
+        if not path.is_file():
+            continue
         try:
-            ui_ver = json.loads(ui_pkg_path.read_text(encoding="utf-8")).get("version")
-            if ui_ver != ws_version:
-                violations.append(f"ui/package.json version ({ui_ver}) != Cargo.toml ({ws_version})")
+            found_ver = json.loads(path.read_text(encoding="utf-8")).get("version")
+            if found_ver != ws_version:
+                violations.append(f"{rel} version ({found_ver}) != Cargo.toml ({ws_version})")
         except (OSError, json.JSONDecodeError) as exc:
-            violations.append(f"Invalid JSON in ui/package.json: {exc}")
+            violations.append(f"Invalid JSON in {rel}: {exc}")
 
-    tauri_conf_path = root / "src-tauri" / "tauri.conf.json"
-    if tauri_conf_path.is_file():
-        try:
-            tauri_ver = json.loads(tauri_conf_path.read_text(encoding="utf-8")).get("version")
-            if tauri_ver != ws_version:
-                violations.append(f"src-tauri/tauri.conf.json version ({tauri_ver}) != Cargo.toml ({ws_version})")
-        except (OSError, json.JSONDecodeError) as exc:
-            violations.append(f"Invalid JSON in src-tauri/tauri.conf.json: {exc}")
+    regex_version_specs = (
+        ("src-tauri/Cargo.toml", "version", r'(?m)^version\s*=\s*"([^"]+)"'),
+        ("python/cgs_client/pyproject.toml", "version", r'(?m)^version\s*=\s*"([^"]+)"'),
+        ("python/cgs_client/cgs_client/__init__.py", "__version__", r'(?m)^__version__\s*=\s*["\']([^"\']+)["\']'),
+        ("python/cgs_client/cgs_client/mcp.py", "SERVER_VERSION", r'(?m)^SERVER_VERSION\s*=\s*["\']([^"\']+)["\']'),
+        ("scripts/cgs_live_client.py", "SDK_VERSION", r'(?m)^SDK_VERSION\s*=\s*["\']([^"\']+)["\']'),
+        ("CITATION.cff", "version", r'(?m)^version:\s*"([^"]+)"'),
+        ("packaging/halosight.def", "Version label", r'(?m)^\s+Version\s+(\S+)\s*$'),
+        ("ui/src/data/catalog.ts", "APP_VERSION", r'(?m)^export\s+const\s+APP_VERSION\s*=\s*["\']([^"\']+)["\']'),
+        ("docs/GUIDE.md", "title version", r'(?m)^#\s+HaloSight\s+—\s+User\s+Guide\s+\(v([^)]+)\)'),
+    )
+    for rel, field_label, pattern in regex_version_specs:
+        path = root / rel
+        if not path.is_file():
+            continue
+        m_ver = re.search(pattern, path.read_text(encoding="utf-8", errors="replace"))
+        if not m_ver or m_ver.group(1) != ws_version:
+            found = m_ver.group(1) if m_ver else "<missing>"
+            violations.append(f"{rel} {field_label} ({found}) != Cargo.toml ({ws_version})")
 
-    pyproject_path = root / "python" / "cgs_client" / "pyproject.toml"
-    if pyproject_path.is_file():
-        m_py = re.search(r'(?m)^version\s*=\s*"([^"]+)"', pyproject_path.read_text(encoding="utf-8", errors="replace"))
-        if not m_py or m_py.group(1) != ws_version:
-            found = m_py.group(1) if m_py else "<missing>"
-            violations.append(f"python/cgs_client/pyproject.toml version ({found}) != Cargo.toml ({ws_version})")
-
-    py_init_path = root / "python" / "cgs_client" / "cgs_client" / "__init__.py"
-    if py_init_path.is_file():
-        m_py_init = re.search(
-            r'(?m)^__version__\s*=\s*["\']([^"\']+)["\']',
-            py_init_path.read_text(encoding="utf-8", errors="replace"),
-        )
-        if not m_py_init or m_py_init.group(1) != ws_version:
-            found = m_py_init.group(1) if m_py_init else "<missing>"
-            violations.append(
-                f"python/cgs_client/cgs_client/__init__.py __version__ ({found}) != Cargo.toml ({ws_version})"
-            )
-
-    citation_path = root / "CITATION.cff"
-    if citation_path.is_file():
-        m_cit = re.search(r'(?m)^version:\s*"([^"]+)"', citation_path.read_text(encoding="utf-8", errors="replace"))
-        if not m_cit or m_cit.group(1) != ws_version:
-            found = m_cit.group(1) if m_cit else "<missing>"
-            violations.append(f"CITATION.cff version ({found}) != Cargo.toml ({ws_version})")
+    docs_site_path = root / "docs-site" / "index.html"
+    if docs_site_path.is_file():
+        docs_html = docs_site_path.read_text(encoding="utf-8", errors="replace")
+        if f'<span class="brand-badge">v{ws_version}</span>' not in docs_html:
+            violations.append(f"docs-site/index.html missing brand-badge v{ws_version}")
+        if f"HaloSight v{ws_version} |" not in docs_html:
+            violations.append(f"docs-site/index.html missing footer HaloSight v{ws_version}")
 
     return checked, violations
 
