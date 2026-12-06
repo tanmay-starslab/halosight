@@ -68,23 +68,12 @@ import {
   LABS_HUB_PANEL_ID,
   filterLabsHubEntries,
   labsHubTabId,
-  resolveFocusTrapTarget,
   type LabHubActionKey,
   type LabHubScienceCategory,
   type LabsHubActions,
   type LabsHubCategoryId,
   type LabsHubModalOptions,
 } from '../data/labsHubCatalog';
-
-const FOCUSABLE_SELECTOR = [
-  'a[href]',
-  'button:not([disabled])',
-  'input:not([disabled]):not([type="hidden"])',
-  'select:not([disabled])',
-  'textarea:not([disabled])',
-  '[tabindex]:not([tabindex="-1"])',
-].join(', ');
-
 
 export interface FocusRestoreCandidate {
   isConnected: boolean;
@@ -128,11 +117,12 @@ const FLOAT_WINDOW_ICON_SVG =
 
 export class LabsHubModal {
   private _unsubStore: (() => void) | null = null;
+  private _unsubExplainer: (() => void) | null = null;
   private _unsubFavorites: (() => void) | null = null;
   private _unsubBackends: (() => void) | null = null;
   private _unsubSettings: (() => void) | null = null;
+  private openRafId: number | null = null;
   readonly el: HTMLElement;
-  private windowEl!: HTMLElement;
   private searchInput!: HTMLInputElement;
   private tabsWrap!: HTMLElement;
   private bodyEl!: HTMLElement;
@@ -167,26 +157,33 @@ export class LabsHubModal {
     this.el = document.createElement('div');
     this.el.className = 'modal-backdrop labs-hub-backdrop';
     this.el.dataset.labsHubModal = 'true';
+    this.el.setAttribute('aria-hidden', 'true');
     this.keydownHandler = (e: KeyboardEvent) => this.handleKeydown(e);
     this.intuitionCollapsed = readExplainerCollapsed('labs-hub');
     this.renderShell();
     this._unsubStore = store.subscribe((state, changed) => {
-      if (changed.has('uiMode')) {
+      if (changed.has('uiMode') && this.openState) {
         this.syncPhysicalIntuition(state.uiMode);
       }
     });
-    subscribeShowExplanations(() => {
-      this.syncPhysicalIntuition(store.get().uiMode);
+    this._unsubExplainer = subscribeShowExplanations(() => {
+      if (this.openState) {
+        this.syncPhysicalIntuition(store.get().uiMode);
+      }
     });
     this._unsubFavorites = subscribeLabFavorites(() => {
       this.syncStarredFilterBtn();
-      this.renderGrid();
+      if (this.openState) {
+        this.renderGrid();
+      }
     });
     this._unsubBackends = subscribeBackendsStatus(() => {
-      this.renderGrid();
+      if (this.openState) {
+        this.renderGrid();
+      }
     });
     this._unsubSettings = settingsStore.subscribe((_next, changed) => {
-      if (changed.has('backendModeByToolkit')) {
+      if (changed.has('backendModeByToolkit') && this.openState) {
         this.renderGrid();
       }
     });
@@ -198,7 +195,7 @@ export class LabsHubModal {
 
   private openBackendSettings(toolkitId?: string): void {
     uisfx.play('popover-open');
-    this.close({ silent: true });
+    this.close({ silent: true, restoreFocus: false });
     this.actions.onOpenBackendSettings?.(toolkitId);
   }
 
@@ -423,7 +420,6 @@ export class LabsHubModal {
       </div>
     `;
 
-    this.windowEl = this.el.querySelector<HTMLElement>('.labs-hub-window')!;
     this.searchInput = this.el.querySelector<HTMLInputElement>('[data-slot="search"]')!;
     this.tabsWrap = this.el.querySelector<HTMLElement>('[data-slot="tabs"]')!;
     this.bodyEl = this.el.querySelector<HTMLElement>('[data-slot="body"]')!;
@@ -532,7 +528,7 @@ export class LabsHubModal {
         const tkId = floatBtn.dataset.toolkitId;
         if (!tkId) return;
         uisfx.play('popover-open');
-        this.close({ silent: true });
+        this.close({ silent: true, restoreFocus: false });
         if (this.actions.onFloatToolkit) {
           this.actions.onFloatToolkit(tkId);
         } else {
@@ -560,7 +556,7 @@ export class LabsHubModal {
         const tkId = openBtn.dataset.toolkitId;
         if (!tkId) return;
         uisfx.play('popover-open');
-        this.close({ silent: true, restoreFocus: true });
+        this.close({ silent: true, restoreFocus: false });
         if (this.actions.onOpenToolkit) {
           this.actions.onOpenToolkit(tkId);
         } else {
@@ -624,7 +620,7 @@ export class LabsHubModal {
         const tkId = floatBtn.dataset.toolkitId;
         if (!tkId) return;
         uisfx.play('popover-open');
-        this.close({ silent: true });
+        this.close({ silent: true, restoreFocus: false });
         if (this.actions.onFloatToolkit) {
           this.actions.onFloatToolkit(tkId);
         } else {
@@ -656,7 +652,7 @@ export class LabsHubModal {
       if (!actionKey) return;
       const handler = this.actions[actionKey];
       uisfx.play('popover-open');
-      this.close({ silent: true, restoreFocus: true });
+      this.close({ silent: true, restoreFocus: false });
       handler?.();
     });
 
@@ -668,7 +664,7 @@ export class LabsHubModal {
       const handler = (actionKey ? this.actions[actionKey] : undefined) ??
         (fallbackKey ? this.actions[fallbackKey] : undefined);
       uisfx.play('popover-open');
-      this.close({ silent: true, restoreFocus: true });
+      this.close({ silent: true, restoreFocus: false });
       handler?.();
     });
 
@@ -998,41 +994,11 @@ export class LabsHubModal {
     if (e.key === 'Escape' && !e.defaultPrevented) {
       consumeEscapeEvent(e);
       this.close();
-      return;
     }
-
-    if (e.key === 'Tab') {
-      const focusables = this.getFocusableElements();
-      const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-      const target = resolveFocusTrapTarget(
-        focusables,
-        active,
-        active !== null && this.windowEl.contains(active),
-        e.shiftKey,
-      );
-      if (target === 'container') {
-        e.preventDefault();
-        this.windowEl.focus({ preventScroll: true });
-      } else if (target !== null) {
-        e.preventDefault();
-        target.focus();
-      }
-    }
-  }
-
-  private getFocusableElements(): HTMLElement[] {
-    return Array.from(this.windowEl.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
-      (el) => {
-        if (!el.isConnected || el.hidden || el.closest('[hidden]')) return false;
-        const style = window.getComputedStyle(el);
-        return style.display !== 'none' && style.visibility !== 'hidden' && el.tabIndex >= 0;
-      },
-    );
   }
 
   private focusTrap: ModalFocusTrap | null = null;
   private destroyed = false;
-  private openRafId: number | null = null;
 
   open(): void {
     if (this.destroyed) return;
@@ -1055,6 +1021,7 @@ export class LabsHubModal {
 
     this.openState = true;
     this.el.classList.add('open');
+    this.el.setAttribute('aria-hidden', 'false');
     (this.focusTrap ??= new ModalFocusTrap(this.el)).activate({ focusFirst: false });
     document.addEventListener('keydown', this.keydownHandler, true);
     uisfx.play('popover-open');
@@ -1077,26 +1044,30 @@ export class LabsHubModal {
     }
     disconnectSwipePillIndicator(this.tabsWrap);
     if (!this.openState) return;
-    this.focusTrap?.deactivate({ restoreFocus: false });
+    const shouldRestoreFocus = opts?.restoreFocus !== false && !opts?.silent;
+    const fallback = shouldRestoreFocus
+      ? document.querySelector<HTMLElement>('.menu-trigger[data-cmd="open-labs-hub"]')
+      : null;
+    const target = shouldRestoreFocus
+      ? resolveLabsHubRestoreFocusTarget(
+          this.previouslyFocused,
+          fallback,
+          (el) => this.el.contains(el),
+          (el) => {
+            const style = window.getComputedStyle(el);
+            return style.display !== 'none' && style.visibility !== 'hidden';
+          },
+        )
+      : null;
+    this.focusTrap?.deactivate({ restoreFocus: shouldRestoreFocus && !target });
     this.openState = false;
     this.el.classList.remove('open');
+    this.el.setAttribute('aria-hidden', 'true');
     document.removeEventListener('keydown', this.keydownHandler, true);
     if (!opts?.silent) {
       uisfx.play('popover-close');
     }
-    if (opts?.restoreFocus !== false) {
-      const fallback = document.querySelector<HTMLElement>('.menu-trigger[data-cmd="open-labs-hub"]');
-      const target = resolveLabsHubRestoreFocusTarget(
-        this.previouslyFocused,
-        fallback,
-        (el) => this.el.contains(el),
-        (el) => {
-          const style = window.getComputedStyle(el);
-          return style.display !== 'none' && style.visibility !== 'hidden';
-        },
-      );
-      target?.focus();
-    }
+    target?.focus();
     this.previouslyFocused = null;
   }
 
@@ -1106,11 +1077,17 @@ export class LabsHubModal {
 
   destroy(): void {
     this.destroyed = true;
+    if (this.openRafId !== null) {
+      cancelAnimationFrame(this.openRafId);
+      this.openRafId = null;
+    }
     this.focusTrap?.destroy();
     this.close({ silent: true, restoreFocus: false });
     disconnectSwipePillIndicator(this.tabsWrap);
     this._unsubStore?.();
     this._unsubStore = null;
+    this._unsubExplainer?.();
+    this._unsubExplainer = null;
     this._unsubFavorites?.();
     this._unsubFavorites = null;
     this._unsubBackends?.();
