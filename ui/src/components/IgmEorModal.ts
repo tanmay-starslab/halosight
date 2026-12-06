@@ -800,6 +800,9 @@ export class IgmEorModal {
   // Ly-alpha parameters
   private lyaSource: IgmSourceId = 'synthetic_igm';
   private lyaRedshift = 3.0;
+  private lyaSkewers = 64;
+  private kMinSKm: number | null = null;
+  private kMaxSKm: number | null = null;
   private rescaleTau = true;
   private p1dUnit: P1dAxisUnit = 'velocity';
 
@@ -1522,6 +1525,36 @@ export class IgmEorModal {
       this._bindRovingTablists();
   }
 
+  /** Apply recorded macro parameters (redshift, n_skewers, k_min_s_km, k_max_s_km) and recompute. */
+  applyMacroParams(params: {
+    redshift?: number;
+    nSkewers?: number;
+    kMinSKm?: number;
+    kMaxSKm?: number;
+  }): void {
+    this.activeTab = 'lya_p1d';
+    if (typeof params.redshift === 'number' && Number.isFinite(params.redshift) && params.redshift >= 0) {
+      this.lyaRedshift = Number(params.redshift.toFixed(2));
+      const lyaZInput = this.el.querySelector<HTMLInputElement>('[data-igm-lya-z]');
+      const lyaZVal = this.el.querySelector<HTMLElement>('[data-slot="igm-lya-z-val"]');
+      if (lyaZInput) lyaZInput.value = String(this.lyaRedshift);
+      if (lyaZVal) lyaZVal.textContent = this.lyaRedshift.toFixed(1);
+    }
+    if (typeof params.nSkewers === 'number' && Number.isFinite(params.nSkewers) && params.nSkewers > 0) {
+      this.lyaSkewers = Math.max(4, Math.min(512, Math.round(params.nSkewers)));
+    }
+    if (typeof params.kMinSKm === 'number' && Number.isFinite(params.kMinSKm) && params.kMinSKm > 0) {
+      this.kMinSKm = params.kMinSKm;
+    }
+    if (typeof params.kMaxSKm === 'number' && Number.isFinite(params.kMaxSKm) && params.kMaxSKm > 0) {
+      this.kMaxSKm = params.kMaxSKm;
+    }
+    this.syncTabChrome();
+    if (this.openState) {
+      void this.fetchLya();
+    }
+  }
+
   close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
     if (this.debounceTimer !== null) {
@@ -1606,10 +1639,12 @@ export class IgmEorModal {
         body: JSON.stringify({
           source: this.lyaSource,
           redshift: this.lyaRedshift,
-          n_skewers: 64,
+          n_skewers: this.lyaSkewers,
           n_pixels: 512,
           box_length_hmpc: 40.0,
           rescale_tau_eff: this.rescaleTau,
+          ...(this.kMinSKm !== null ? { k_min_s_km: this.kMinSKm } : {}),
+          ...(this.kMaxSKm !== null ? { k_max_s_km: this.kMaxSKm } : {}),
         }),
       });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);

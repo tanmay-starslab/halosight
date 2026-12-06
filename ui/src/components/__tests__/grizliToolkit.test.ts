@@ -19,7 +19,7 @@ import { generateCanonicalDeckPreview, getToolkitRegistry } from '../../lib/tool
 
 const readSrc = (rel: string) => readFileSync(resolve(process.cwd(), 'src', rel), 'utf8');
 
-describe('grizli Dual-Engine Toolkit UI & wiring', () => {
+describe('grizli Toolkit UI & wiring', () => {
   it('registers grizli across toolkitRegistry, toolkitIds, deepLinks, LabsHub, and glass icons', () => {
     const reg = getToolkitRegistry();
     const spec = reg.find((s) => s.id === 'grizli');

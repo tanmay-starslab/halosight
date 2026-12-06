@@ -12,10 +12,14 @@ use std::sync::{Arc, OnceLock};
 /// Returns `true` iff `ip` is a publicly routable global unicast address.
 ///
 /// Rejects loopback, RFC1918 private, link-local (including cloud metadata `169.254.169.254`),
-/// CGNAT (`100.64.0.0/10`), unspecified (`0.0.0.0/8`, `::`), documentation, benchmarking,
-/// multicast, reserved/broadcast, IPv6 ULA (`fc00::/7`), IPv6 link-local (`fe80::/10`),
-/// discard-only (`100::/64`), IPv4-mapped IPv6 (`::ffff:0:0/96` with non-global v4), and
-/// NAT64 (`64:ff9b::/96` with non-global embedded v4).
+/// CGNAT (`100.64.0.0/10`), unspecified (`0.0.0.0/8`, `::`), documentation, benchmarking
+/// (`198.18.0.0/15`, `2001:2::/48`), multicast, reserved/broadcast, IPv6 ULA (`fc00::/7`),
+/// IPv6 link-local (`fe80::/10`), discard-only (`100::/64`), Teredo (`2001::/32`), ORCHID /
+/// ORCHIDv2 (`2001:10::/28`, `2001:20::/28`), deprecated 6bone (`3ffe::/16`), IPv4-mapped IPv6
+/// (`::ffff:0:0/96` with non-global v4), deprecated SIIT IPv4-translated (`::ffff:0:0:0/96`),
+/// NAT64 (`64:ff9b::/96` with non-global embedded v4), 6to4 (`2002::/16` with non-global
+/// embedded v4), and ISATAP (`*::0000:5efe:a.b.c.d` / `*::0200:5efe:a.b.c.d` with non-global
+/// embedded v4).
 pub fn is_global_unicast_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => is_global_unicast_v4(v4),
@@ -81,6 +85,10 @@ fn is_global_unicast_v6(v6: Ipv6Addr) -> bool {
     if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0 {
         return false;
     }
+    // Deprecated SIIT IPv4-translated (::ffff:0:0:0/96, RFC 2765)
+    if s[0] == 0 && s[1] == 0 && s[2] == 0 && s[3] == 0 && s[4] == 0xffff && s[5] == 0 {
+        return false;
+    }
     // NAT64 well-known prefix (64:ff9b::/96)
     if s[0] == 0x0064 && s[1] == 0xff9b && s[2] == 0 && s[3] == 0 && s[4] == 0 && s[5] == 0 {
         let v4 = Ipv4Addr::new(
@@ -104,6 +112,35 @@ fn is_global_unicast_v6(v6: Ipv6Addr) -> bool {
             (s[2] & 0xff) as u8,
         );
         return is_global_unicast_v4(v4);
+    }
+    // Teredo tunneling (2001::/32, RFC 4380)
+    if s[0] == 0x2001 && s[1] == 0 {
+        return false;
+    }
+    // IPv6 Benchmarking (2001:2::/48, RFC 5180)
+    if s[0] == 0x2001 && s[1] == 0x0002 && s[2] == 0 {
+        return false;
+    }
+    // ORCHID (2001:10::/28, RFC 4843) and ORCHIDv2 (2001:20::/28, RFC 7343)
+    if s[0] == 0x2001 && ((s[1] & 0xfff0) == 0x0010 || (s[1] & 0xfff0) == 0x0020) {
+        return false;
+    }
+    // Deprecated 6bone (3ffe::/16, RFC 3701)
+    if s[0] == 0x3ffe {
+        return false;
+    }
+    // ISATAP (RFC 5214): interface identifier 0000:5efe:a.b.c.d or 0200:5efe:a.b.c.d
+    // (u/g bits in s[4], 0x5efe in s[5]) embeds an IPv4 address in s[6..=7].
+    if s[5] == 0x5efe && (s[4] & 0xfcff) == 0 {
+        let v4 = Ipv4Addr::new(
+            (s[6] >> 8) as u8,
+            (s[6] & 0xff) as u8,
+            (s[7] >> 8) as u8,
+            (s[7] & 0xff) as u8,
+        );
+        if !is_global_unicast_v4(v4) {
+            return false;
+        }
     }
     // Unique local (fc00::/7)
     if (s[0] & 0xfe00) == 0xfc00 {
@@ -274,8 +311,50 @@ pub fn is_within_allowed_roots(canonical_path: &Path, allowed_roots: &[PathBuf])
         .any(|root| canonical_path.starts_with(root))
 }
 
+/// Returns `true` if `raw` or `expanded` uses a Windows UNC (`\\server\share`), verbatim
+/// (`\\?\...`), NT object namespace (`\??\...`), or device (`\\.\...`) prefix.
+///
+/// Checked before `std::fs::canonicalize()` so Windows cannot issue an outbound SMB/NTLM
+/// lookup prior to allowed-root confinement.
+fn has_disallowed_windows_prefix(raw: &str, expanded: &Path) -> bool {
+    if raw.starts_with(r"\\")
+        || raw.starts_with(r"\??\")
+        || raw.starts_with("//?/")
+        || raw.starts_with("//./")
+    {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::path::Prefix;
+        if raw.starts_with("//") {
+            return true;
+        }
+        for comp in expanded.components() {
+            if let Component::Prefix(prefix) = comp {
+                if matches!(
+                    prefix.kind(),
+                    Prefix::UNC(..)
+                        | Prefix::VerbatimUNC(..)
+                        | Prefix::DeviceNS(..)
+                        | Prefix::Verbatim(..)
+                        | Prefix::VerbatimDisk(..)
+                ) {
+                    return true;
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = expanded;
+    }
+    false
+}
+
 /// Expand leading `~` or `~/...` against `$HOME`, rejecting empty inputs, NUL bytes,
-/// optional leading `-` (for CLI option-confusion defense), and `..` traversal components.
+/// Windows UNC/verbatim/device prefixes, optional leading `-` (for CLI option-confusion
+/// defense), and `..` traversal components.
 pub fn sanitize_and_expand_local_path(
     raw: &str,
     reject_leading_dash: bool,
@@ -302,6 +381,12 @@ pub fn sanitize_and_expand_local_path(
     } else {
         PathBuf::from(trimmed)
     };
+
+    if has_disallowed_windows_prefix(trimmed, &expanded) {
+        return Err(
+            "Invalid path: Windows UNC, verbatim, or device prefixes are not permitted".to_string(),
+        );
+    }
 
     for comp in expanded.components() {
         if matches!(comp, Component::ParentDir) {
@@ -359,23 +444,208 @@ pub fn scrub_command_secrets(cmd: &mut tokio::process::Command) {
     }
 }
 
-/// Place a child `tokio::process::Command` into its own Unix process group (`pgid == child_pid`)
-/// so timeout, cancellation, or drop cleanup can `SIGKILL` the entire descendant tree (`-pgid`).
+/// Remove sensitive server environment variables (API keys, auth tokens, secrets, passwords,
+/// credentials) from a child `std::process::Command` before spawning.
+pub fn scrub_std_command_secrets(cmd: &mut std::process::Command) {
+    for (k, _) in std::env::vars_os() {
+        let key_str = k.to_string_lossy();
+        if crate::terminal_api::should_redact_env_key(&key_str) {
+            cmd.env_remove(&k);
+        }
+    }
+}
+
+/// Place a child `tokio::process::Command` into its own process group (`pgid == child_pid` on
+/// Unix; `CREATE_NEW_PROCESS_GROUP` on Windows) so timeout, cancellation, or drop cleanup can
+/// terminate the entire descendant tree.
 pub fn configure_isolated_process_group(cmd: &mut tokio::process::Command) {
     #[cfg(unix)]
     {
         cmd.process_group(0);
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = cmd;
     }
 }
 
-/// Apply both secret-env scrubbing and Unix process-group isolation to a subprocess command.
+/// Place a child `std::process::Command` into its own process group (`pgid == child_pid` on
+/// Unix; `CREATE_NEW_PROCESS_GROUP` on Windows) so timeout, cancellation, or drop cleanup can
+/// terminate the entire descendant tree.
+pub fn configure_isolated_std_process_group(cmd: &mut std::process::Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        let _ = cmd;
+    }
+}
+
+/// Apply both secret-env scrubbing and process-group isolation to a `tokio::process::Command`.
 pub fn prepare_isolated_subprocess(cmd: &mut tokio::process::Command) {
     scrub_command_secrets(cmd);
     configure_isolated_process_group(cmd);
+}
+
+/// Apply both secret-env scrubbing and process-group isolation to a `std::process::Command`.
+pub fn prepare_isolated_std_subprocess(cmd: &mut std::process::Command) {
+    scrub_std_command_secrets(cmd);
+    configure_isolated_std_process_group(cmd);
+}
+
+#[cfg(windows)]
+mod windows_job {
+    use std::ffi::c_void;
+
+    const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION: u32 = 9;
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
+    const PROCESS_TERMINATE: u32 = 0x0001;
+    const PROCESS_SET_QUOTA: u32 = 0x0100;
+
+    #[repr(C)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(
+            lp_job_attributes: *const c_void,
+            lp_name: *const u16,
+        ) -> *mut c_void;
+        fn SetInformationJobObject(
+            h_job: *mut c_void,
+            job_object_information_class: u32,
+            lp_job_object_information: *const c_void,
+            cb_job_object_information_length: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(h_job: *mut c_void, h_process: *mut c_void) -> i32;
+        fn TerminateJobObject(h_job: *mut c_void, u_exit_code: u32) -> i32;
+        fn OpenProcess(
+            dw_desired_access: u32,
+            b_inherit_handle: i32,
+            dw_process_id: u32,
+        ) -> *mut c_void;
+        fn TerminateProcess(h_process: *mut c_void, u_exit_code: u32) -> i32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    pub(super) struct WindowsJobObject {
+        handle: *mut c_void,
+    }
+
+    // SAFETY: Win32 Job Object handles are process-wide kernel handles and may be safely
+    // terminated or closed from any thread in the owning process.
+    unsafe impl Send for WindowsJobObject {}
+    unsafe impl Sync for WindowsJobObject {}
+
+    impl WindowsJobObject {
+        pub(super) fn attach_pid(pid: u32) -> Option<Self> {
+            if pid == 0 {
+                return None;
+            }
+            unsafe {
+                let proc_handle = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
+                if proc_handle.is_null() {
+                    return None;
+                }
+                let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+                if job.is_null() {
+                    let _ = CloseHandle(proc_handle);
+                    return None;
+                }
+                let mut info: JobObjectExtendedLimitInformation = std::mem::zeroed();
+                info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let set_ok = SetInformationJobObject(
+                    job,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFORMATION,
+                    (&info as *const JobObjectExtendedLimitInformation).cast::<c_void>(),
+                    std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+                );
+                if set_ok == 0 {
+                    let _ = CloseHandle(job);
+                    let _ = CloseHandle(proc_handle);
+                    return None;
+                }
+                let assign_ok = AssignProcessToJobObject(job, proc_handle);
+                let _ = CloseHandle(proc_handle);
+                if assign_ok == 0 {
+                    let _ = CloseHandle(job);
+                    return None;
+                }
+                Some(Self { handle: job })
+            }
+        }
+
+        pub(super) fn terminate(&self) {
+            unsafe {
+                let _ = TerminateJobObject(self.handle, 1);
+            }
+        }
+    }
+
+    impl Drop for WindowsJobObject {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseHandle(self.handle);
+            }
+        }
+    }
+
+    pub(super) fn terminate_process_by_pid(pid: u32) {
+        if pid == 0 {
+            return;
+        }
+        unsafe {
+            let proc_handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
+            if !proc_handle.is_null() {
+                let _ = TerminateProcess(proc_handle, 1);
+                let _ = CloseHandle(proc_handle);
+            }
+        }
+    }
 }
 
 /// Send `SIGKILL` to the dedicated Unix process group (`-pgid`) created via `process_group(0)`.
@@ -397,22 +667,43 @@ pub fn kill_process_group(pid: u32) {
     }
 }
 
-#[cfg(not(unix))]
+/// Terminate the target process on Windows (fallback when a Job Object handle is unavailable).
+#[cfg(windows)]
+pub fn kill_process_group(pid: u32) {
+    windows_job::terminate_process_by_pid(pid);
+}
+
+#[cfg(not(any(unix, windows)))]
 pub fn kill_process_group(_pid: u32) {}
 
-/// RAII guard that sends `SIGKILL` to the child's entire Unix process group on drop unless
-/// explicitly disarmed after the child has cleanly exited.
+/// RAII guard that terminates the child's entire process tree (Unix process group `-pgid` or
+/// Windows Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) on drop unless explicitly
+/// disarmed after the child has cleanly exited.
 pub struct ChildProcessGroupGuard {
     pgid: Option<u32>,
+    #[cfg(windows)]
+    job: Option<windows_job::WindowsJobObject>,
     active: bool,
 }
 
 impl ChildProcessGroupGuard {
     pub fn new(pgid: Option<u32>) -> Self {
-        Self { pgid, active: true }
+        #[cfg(windows)]
+        let job = pgid.and_then(windows_job::WindowsJobObject::attach_pid);
+        Self {
+            pgid,
+            #[cfg(windows)]
+            job,
+            active: true,
+        }
     }
 
     pub fn kill_now(&self) {
+        #[cfg(windows)]
+        if let Some(ref job) = self.job {
+            job.terminate();
+            return;
+        }
         if let Some(pid) = self.pgid {
             kill_process_group(pid);
         }
@@ -476,17 +767,31 @@ mod tests {
             "::ffff:127.0.0.1",
             "::ffff:10.0.0.5",
             "::ffff:169.254.169.254",
+            "::ffff:0:127.0.0.1",
+            "::ffff:0:169.254.169.254",
+            "::ffff:0:1.1.1.1",
             "fc00::1",
             "fd12:3456:789a::1",
             "fe80::1",
             "ff02::1",
+            "2001::1",
+            "2001::ffff:7f00:1",
+            "2001:2::1",
+            "2001:10::1",
+            "2001:20::1",
+            "2001:2f:ffff::1",
             "2001:db8::1",
+            "3ffe::1",
             "100::1",
             "64:ff9b::127.0.0.1",
             "64:ff9b::169.254.169.254",
             "64:ff9b:1::1",
             "2002:7f00:0001::1",
             "2002:a9fe:a9fe::1",
+            "2000::5efe:127.0.0.1",
+            "2000::5efe:169.254.169.254",
+            "2000::0200:5efe:10.0.0.1",
+            "fc00::5efe:1.1.1.1",
         ] {
             let parsed: IpAddr = ip.parse().unwrap();
             assert!(!is_global_unicast_ip(parsed), "must block {ip}");
@@ -496,8 +801,11 @@ mod tests {
         for ip in [
             "2606:4700:4700::1111",
             "2001:4860:4860::8888",
+            "2001:2:1::1",
+            "2001:30::1",
             "::ffff:1.1.1.1",
             "2002:0101:0101::1",
+            "2000::5efe:1.1.1.1",
         ] {
             let parsed: IpAddr = ip.parse().unwrap();
             assert!(is_global_unicast_ip(parsed), "must allow {ip}");
@@ -944,6 +1252,109 @@ mod tests {
         assert!(
             !alive,
             "grandchild pid {grandchild_pid} must be terminated when ChildProcessGroupGuard drops"
+        );
+    }
+
+    #[test]
+    fn test_sanitize_and_expand_local_path_rejects_windows_unc_and_device_prefixes() {
+        for bad in [
+            r"\\server\share\file.hdf5",
+            r"\\?\C:\file.hdf5",
+            r"\\?\UNC\server\share\file.hdf5",
+            r"\\.\pipe\halosight",
+            r"\??\C:\Windows\System32\drivers\etc\hosts",
+            "//?/C:/file.hdf5",
+            "//./COM1",
+        ] {
+            let err = sanitize_and_expand_local_path(bad, true).unwrap_err();
+            assert!(
+                err.contains("Windows UNC, verbatim, or device prefixes"),
+                "expected UNC/device rejection for {bad}, got: {err}"
+            );
+            // validate_confined_local_path must reject before canonicalize() is ever called
+            let err2 = validate_confined_local_path(bad, &[], true).unwrap_err();
+            assert!(
+                err2.contains("Windows UNC, verbatim, or device prefixes"),
+                "expected pre-canonicalize rejection for {bad}, got: {err2}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_prepare_isolated_std_subprocess_scrubs_secrets_and_kills_group() {
+        use std::io::Read;
+
+        // Set a unique redacted env var in the parent process and verify
+        // prepare_isolated_std_subprocess scrubs it before the child sees it.
+        const TEST_SECRET_KEY: &str = "CGS_R5_STD_SECRET_TOKEN";
+        assert!(crate::terminal_api::should_redact_env_key(TEST_SECRET_KEY));
+        std::env::set_var(TEST_SECRET_KEY, "r5-super-secret");
+        let mut cmd = std::process::Command::new("sh");
+        cmd.arg("-c")
+            .arg("printf '%s' \"${CGS_R5_STD_SECRET_TOKEN:-unset}\"");
+        prepare_isolated_std_subprocess(&mut cmd);
+        let out = cmd.output().unwrap();
+        std::env::remove_var(TEST_SECRET_KEY);
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "unset");
+
+        // Verify process_group(0) + ChildProcessGroupGuard terminates std::process::Child grandchild
+        let mut sleep_cmd = std::process::Command::new("sh");
+        sleep_cmd
+            .arg("-c")
+            .arg("sleep 30 & child=$!; echo $child; wait")
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        prepare_isolated_std_subprocess(&mut sleep_cmd);
+        let mut child = sleep_cmd.spawn().unwrap();
+        let guard = ChildProcessGroupGuard::new(Some(child.id()));
+
+        let mut stdout = child.stdout.take().unwrap();
+        let mut buf = [0u8; 64];
+        let n = stdout.read(&mut buf).unwrap();
+        let grandchild_pid: i32 = String::from_utf8_lossy(&buf[..n])
+            .trim()
+            .parse()
+            .expect("expected numeric grandchild pid");
+
+        drop(guard);
+        let _ = child.wait();
+
+        extern "C" {
+            fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
+        }
+        let mut alive = true;
+        for _ in 0..20 {
+            let rc = unsafe { kill(grandchild_pid, 0) };
+            if rc != 0 {
+                alive = false;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        assert!(
+            !alive,
+            "grandchild pid {grandchild_pid} must be terminated when std ChildProcessGroupGuard drops"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_windows_job_object_guard_terminates_process_tree() {
+        let mut cmd = std::process::Command::new("cmd");
+        cmd.args(["/C", "ping -n 30 127.0.0.1 >NUL"])
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        prepare_isolated_std_subprocess(&mut cmd);
+        let mut child = cmd.spawn().unwrap();
+        let guard = ChildProcessGroupGuard::new(Some(child.id()));
+        drop(guard);
+        let status = child.wait().unwrap();
+        assert!(
+            !status.success(),
+            "child must be terminated when Windows Job Object guard drops"
         );
     }
 }

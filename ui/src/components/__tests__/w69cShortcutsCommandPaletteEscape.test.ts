@@ -10,6 +10,7 @@ import {
 } from '../../lib/modalOverlayGuard';
 import type { CommandPaletteActions } from '../CommandPalette';
 import { SHORTCUT_GROUPS } from '../ShortcutsModal';
+import { renderHelpShortcutsHtml } from '../HelpModal';
 import {
   WorkspaceRouter,
   type BroadcastChannelLike,
@@ -210,9 +211,11 @@ describe('w69c: modalOverlayGuard, Escape stack & Space interactive target guard
 describe('w69c: Keybinding documentation alignment, modal key guards & 3D iframe / BroadcastChannel sync', () => {
   it('aligns HelpModal, CommandPalette, and ShortcutsModal with main.ts bindings', () => {
     const helpSrc = readRepoFile('ui/src/components/HelpModal.ts');
-    assert.ok(!helpSrc.includes('<td><kbd>[</kbd></td><td>Toggle Left Object Rail sidebar</td>'));
-    assert.ok(helpSrc.includes("<kbd>\\\\</kbd> / <kbd>${formatShortcutLabel('Mod+B')}</kbd>"));
-    assert.ok(helpSrc.includes('<kbd>Alt+1</kbd> / <kbd>Alt+2</kbd> / <kbd>Alt+3</kbd>'));
+    assert.ok(helpSrc.includes('SHORTCUT_GROUPS'), 'HelpModal must read SHORTCUT_GROUPS from ShortcutsModal.ts');
+    const helpHtml = renderHelpShortcutsHtml();
+    assert.ok(!helpHtml.includes('<td><kbd>[</kbd></td><td>Toggle Left Object Rail sidebar</td>'));
+    assert.ok(helpHtml.includes('<kbd>\\</kbd> / <kbd>'));
+    assert.ok(helpHtml.includes('<kbd>Alt+1</kbd> / <kbd>Alt+2</kbd> / <kbd>Alt+3</kbd>'));
 
     const paletteSrc = readRepoFile('ui/src/components/CommandPalette.ts');
     assert.ok(!paletteSrc.includes("'⇧⌘J / Ctrl+` — Interactive local Python REPL"));
