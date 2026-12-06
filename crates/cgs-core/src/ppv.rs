@@ -380,12 +380,7 @@ fn render_with_dv(snap: &GasSnapshot, req: &PpvRequest, dv_kms: f64) -> Result<P
     let kpc_per_arcsec = crate::regions::wcs_kpc_per_arcsec_or_distance(z, PPV_LOCAL_DISTANCE_MPC);
     // East x North points away from the observer, i.e. along +los: East is +right when
     // right x up = +los (every right-handed camera), -right otherwise.
-    let cross = [
-        right[1] * up[2] - right[2] * up[1],
-        right[2] * up[0] - right[0] * up[2],
-        right[0] * up[1] - right[1] * up[0],
-    ];
-    let east_is_right = cross[0] * los[0] + cross[1] * los[1] + cross[2] * los[2] > 0.0;
+    let east_is_right = req.camera.east_is_right();
     Ok(PpvCube {
         snapshot_name: snap.meta.name.clone(),
         line_id: line.id.to_string(),
@@ -450,7 +445,7 @@ pub fn ppv_cube_fits(cube: &PpvCube) -> Result<Vec<u8>, String> {
             lsf,
             format!("Pixel {:.4} kpc, {distance}", cube.pixel_scale_kpc),
             "Axis 1 along camera right; sky position arbitrary (RA = Dec = 0)".to_string(),
-            "No intensity Doppler boosting; 2D map FITS use CDELT1 < 0".to_string(),
+            "No intensity Doppler boosting; sky parity matches 2D map FITS".to_string(),
             format!("Flux inside velocity window: {:.6}", cube.flux_in_window),
         ],
         history: vec![format!("HaloSight PPV: {} cells, view {}", cube.cells_used, cube.view)],
