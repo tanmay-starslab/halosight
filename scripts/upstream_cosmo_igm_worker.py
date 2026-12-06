@@ -922,6 +922,161 @@ def run_pyigm(req: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _sample_multipoles(lmax: int) -> list[int]:
+    """Generate a compact, smooth multipole grid from ell=2 to lmax."""
+    ells: set[int] = set(range(2, min(31, lmax + 1)))
+    if lmax > 30:
+        for ell in range(35, min(101, lmax + 1), 5):
+            ells.add(ell)
+    if lmax > 100:
+        for ell in range(110, min(501, lmax + 1), 10):
+            ells.add(ell)
+    if lmax > 500:
+        step = max(20, (lmax - 500) // 100)
+        for ell in range(520, lmax + 1, step):
+            ells.add(ell)
+    ells.add(lmax)
+    return sorted(ells)
+
+
+def _evaluate_camb_class_uploaded_rows(
+    uploaded_rows: Any,
+    cmb: list[dict[str, Any]],
+    matter_pk: list[dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Compare uploaded CMB D(ell) or matter P(k) rows against the upstream spectrum."""
+    if not isinstance(uploaded_rows, list) or not uploaded_rows:
+        return None
+    valid_rows = [r for r in uploaded_rows if isinstance(r, dict)]
+    if not valid_rows:
+        return None
+
+    def _find_key(row: dict[str, Any], candidates: tuple[str, ...]) -> str | None:
+        lower_map = {str(k).strip().lower(): str(k) for k in row.keys()}
+        for cand in candidates:
+            if cand in lower_map:
+                return lower_map[cand]
+        for cand in candidates:
+            if len(cand) < 2:
+                continue
+            for lk, orig in lower_map.items():
+                if cand in lk:
+                    return orig
+        return None
+
+    first = valid_rows[0]
+    ell_key = _find_key(first, ("ell", "multipole", "l"))
+    k_key = _find_key(first, ("k_h_mpc", "k_mpc", "k", "wavenumber"))
+    err_key = _find_key(first, ("err", "sigma", "error", "unc", "d_err", "pk_err"))
+
+    if ell_key is not None and cmb:
+        channel_candidates = (
+            ("tt", ("d_tt_uk2", "d_tt", "tt", "dl_tt", "cl_tt")),
+            ("te", ("d_te_uk2", "d_te", "te", "dl_te")),
+            ("ee", ("d_ee_uk2", "d_ee", "ee", "dl_ee")),
+            ("bb", ("d_bb_uk2", "d_bb", "bb", "dl_bb")),
+            ("phiphi", ("d_phiphi_1e7", "d_phiphi", "phiphi", "pp")),
+        )
+        chosen_ch = "tt"
+        y_key: str | None = None
+        for ch, cands in channel_candidates:
+            k_found = _find_key(first, cands)
+            if k_found is not None and k_found != ell_key:
+                chosen_ch = ch
+                y_key = k_found
+                break
+        if y_key is None:
+            y_key = _find_key(first, ("dl", "d_ell", "cl", "power", "y", "value"))
+        if y_key is None or y_key == ell_key:
+            return None
+
+        import numpy as np
+
+        field_map = {
+            "tt": "d_tt_uk2",
+            "te": "d_te_uk2",
+            "ee": "d_ee_uk2",
+            "bb": "d_bb_uk2",
+            "phiphi": "d_phiphi_1e7",
+        }
+        model_x = np.asarray([float(p["ell"]) for p in cmb], dtype=float)
+        model_y = np.asarray([float(p[field_map[chosen_ch]]) for p in cmb], dtype=float)
+
+        pts: list[dict[str, float]] = []
+        chi2 = 0.0
+        frac_sq: list[float] = []
+        for row in valid_rows[:250]:
+            xv = _finite_or_none(row.get(ell_key))
+            yv = _finite_or_none(row.get(y_key))
+            if xv is None or yv is None or xv < 2.0:
+                continue
+            pred = float(np.interp(xv, model_x, model_y))
+            ev_raw = _finite_or_none(row.get(err_key)) if err_key else None
+            ev = ev_raw if (ev_raw is not None and ev_raw > 0.0) else max(1e-6, abs(yv) * 0.05)
+            resid = yv - pred
+            chi2 += (resid / ev) ** 2
+            frac_sq.append((resid / max(1e-6, abs(pred))) ** 2)
+            pts.append({"x": xv, "y": yv, "err": ev, "model": pred, "residual": resid})
+        if not pts:
+            return None
+        return {
+            "kind": "cmb",
+            "channel": chosen_ch,
+            "n_points": len(pts),
+            "chi2": chi2,
+            "reduced_chi2": chi2 / max(1, len(pts)),
+            "rms_frac_residual": math.sqrt(sum(frac_sq) / len(frac_sq)),
+            "points": pts,
+        }
+
+    if k_key is not None and matter_pk:
+        y_key = _find_key(
+            first,
+            ("p_nl_mpc3_h3", "p_nl", "p_lin_mpc3_h3", "p_lin", "pk", "p_k", "power", "y", "value"),
+        )
+        if y_key is None or y_key == k_key:
+            return None
+        import numpy as np
+
+        use_lin = "lin" in y_key.lower()
+        model_k = np.asarray([float(p["k_h_mpc"]) for p in matter_pk], dtype=float)
+        model_p = np.asarray(
+            [float(p["p_lin_mpc3_h3" if use_lin else "p_nl_mpc3_h3"]) for p in matter_pk],
+            dtype=float,
+        )
+        log_mk = np.log10(np.maximum(model_k, 1e-12))
+        log_mp = np.log10(np.maximum(model_p, 1e-30))
+
+        pts = []
+        chi2 = 0.0
+        frac_sq = []
+        for row in valid_rows[:250]:
+            kv = _finite_or_none(row.get(k_key))
+            pv = _finite_or_none(row.get(y_key))
+            if kv is None or pv is None or kv <= 0.0 or pv <= 0.0:
+                continue
+            pred = float(10.0 ** float(np.interp(math.log10(kv), log_mk, log_mp)))
+            ev_raw = _finite_or_none(row.get(err_key)) if err_key else None
+            ev = ev_raw if (ev_raw is not None and ev_raw > 0.0) else max(1e-6, abs(pv) * 0.05)
+            resid = pv - pred
+            chi2 += (resid / ev) ** 2
+            frac_sq.append((resid / max(1e-6, abs(pred))) ** 2)
+            pts.append({"x": kv, "y": pv, "err": ev, "model": pred, "residual": resid})
+        if not pts:
+            return None
+        return {
+            "kind": "pk",
+            "channel": "linear" if use_lin else "nonlinear",
+            "n_points": len(pts),
+            "chi2": chi2,
+            "reduced_chi2": chi2 / max(1, len(pts)),
+            "rms_frac_residual": math.sqrt(sum(frac_sq) / len(frac_sq)),
+            "points": pts,
+        }
+
+    return None
+
+
 def run_camb_class(req: dict[str, Any]) -> dict[str, Any]:
     target = str(req.get("code_target", "camb")).strip().lower()
     h0 = float(req.get("h0", 67.36))
@@ -931,10 +1086,23 @@ def run_camb_class(req: dict[str, Any]) -> dict[str, Any]:
     ln10_as = float(req.get("ln10_10_as", 3.044))
     a_s = math.exp(ln10_as) * 1e-10
     ns = float(req.get("n_s", 0.9649))
-    mnu = float(req.get("sum_mnu_ev", 0.06))
-    r_tensor = float(req.get("r_tensor", 0.0))
-    z_pk = float(req.get("redshift_pk", 0.0))
+    mnu = max(0.0, float(req.get("sum_mnu_ev", 0.06)))
+    n_eff = float(req.get("n_eff", 3.044))
+    w0 = float(req.get("w0", -1.0))
+    wa = float(req.get("wa", 0.0))
+    r_tensor = max(0.0, float(req.get("r_tensor", 0.0)))
+    z_pk = max(0.0, float(req.get("redshift_pk", 0.0)))
     lmax = int(min(max(int(req.get("l_max", 2500)), 500), 4000))
+    num_k = int(min(max(int(req.get("num_k", 160)), 24), 400))
+    nonlinear_model = str(req.get("nonlinear_model", "halofit_takahashi")).strip().lower()
+    if nonlinear_model not in ("linear", "halofit_takahashi", "hmcode2020"):
+        nonlinear_model = "halofit_takahashi"
+    uploaded_rows = req.get("uploaded_rows")
+
+    h = h0 / 100.0
+    t_cmb_uk = 2.7255e6
+    ells = _sample_multipoles(lmax)
+    k_h_grid = [10.0 ** (-4.0 + 5.0 * i / max(1, num_k - 1)) for i in range(num_k)]
 
     if target == "class":
         try:
@@ -943,40 +1111,167 @@ def run_camb_class(req: dict[str, Any]) -> dict[str, Any]:
         except Exception as exc:
             fail("camb-class", f"Upstream classy (CLASS) is not available: {exc}")
 
+        class_params: dict[str, Any] = {
+            "h": h,
+            "omega_b": ombh2,
+            "omega_cdm": omch2,
+            "tau_reio": tau,
+            "A_s": a_s,
+            "n_s": ns,
+            "output": "tCl,pCl,lCl,mPk",
+            "lensing": "yes",
+            "l_max_scalars": lmax,
+            "P_k_max_h/Mpc": 10.0,
+            "z_max_pk": max(z_pk, 0.5),
+        }
+        if mnu > 0.0:
+            # Preserve requested N_eff even when n_eff < 3.0396 by scaling deg_ncdm
+            # while holding deg_ncdm * m_ncdm = mnu.
+            neff_per_species = 1.0132
+            if n_eff >= 3.0 * neff_per_species:
+                deg_ncdm = 3.0
+                n_ur = max(0.0, n_eff - 3.0 * neff_per_species)
+            else:
+                deg_ncdm = max(0.1, n_eff / neff_per_species)
+                n_ur = 0.0
+            class_params["N_ncdm"] = 1
+            class_params["m_ncdm"] = mnu / deg_ncdm
+            class_params["deg_ncdm"] = deg_ncdm
+            class_params["N_ur"] = n_ur
+        else:
+            class_params["N_ncdm"] = 0
+            class_params["N_ur"] = max(0.0, n_eff)
+
+        if abs(w0 + 1.0) > 1e-6 or abs(wa) > 1e-6:
+            class_params["w0_fld"] = w0
+            class_params["wa_fld"] = wa
+            class_params["Omega_Lambda"] = 0.0
+
+        if r_tensor > 0.0:
+            class_params["modes"] = "s,t"
+            class_params["r"] = r_tensor
+
+        if nonlinear_model == "halofit_takahashi":
+            class_params["non linear"] = "halofit"
+        elif nonlinear_model == "hmcode2020":
+            class_params["non linear"] = "hmcode"
+
         cosmo = Class()
-        cosmo.set(
-            {
-                "h": h0 / 100.0,
-                "omega_b": ombh2,
-                "omega_cdm": omch2,
-                "tau_reio": tau,
-                "A_s": a_s,
-                "n_s": ns,
-                "output": "tCl,pCl,lCl,mPk",
-                "lensing": "yes",
-                "l_max_scalars": lmax,
-                "P_k_max_h/Mpc": 2.0,
-                "z_max_pk": max(z_pk, 0.5),
-            }
-        )
-        cosmo.compute()
-        sigma8 = float(cosmo.sigma8())
-        r_d = float(cosmo.rs_drag())
-        theta_100 = float(cosmo.theta_s_100())
-        cosmo.struct_cleanup()
-        cosmo.empty()
+        try:
+            cosmo.set(class_params)
+            cosmo.compute()
+            sigma8 = float(cosmo.sigma8())
+            r_d = float(cosmo.rs_drag())
+            theta_100 = float(cosmo.theta_s_100())
+            age_gyr = _finite_or_none(cosmo.age()) if hasattr(cosmo, "age") else None
+            omega_m = (
+                _finite_or_none(cosmo.Omega_m())
+                if hasattr(cosmo, "Omega_m")
+                else (ombh2 + omch2 + mnu / 93.14) / (h * h)
+            )
+            s_8 = sigma8 * math.sqrt(omega_m / 0.3) if omega_m and omega_m > 0.0 else None
+
+            cmb_out: list[dict[str, Any]] = []
+            if hasattr(cosmo, "lensed_cl"):
+                cls = cosmo.lensed_cl(lmax)
+                raw_cls = cosmo.raw_cl(lmax) if hasattr(cosmo, "raw_cl") else None
+                for ell in ells:
+                    if ell >= len(cls.get("tt", [])):
+                        continue
+                    fac = ell * (ell + 1.0) / (2.0 * math.pi) * (t_cmb_uk ** 2)
+                    d_tt = float(cls["tt"][ell]) * fac
+                    d_te = float(cls["te"][ell]) * fac if "te" in cls else 0.0
+                    d_ee = float(cls["ee"][ell]) * fac if "ee" in cls else 0.0
+                    d_bb_tot = float(cls["bb"][ell]) * fac if "bb" in cls else 0.0
+                    d_bb_tensor = (
+                        float(raw_cls["bb"][ell]) * fac
+                        if (raw_cls is not None and "bb" in raw_cls and ell < len(raw_cls["bb"]))
+                        else 0.0
+                    )
+                    d_bb_lens = max(0.0, d_bb_tot - d_bb_tensor)
+                    d_pp = (
+                        float(cls["pp"][ell]) * ((ell * (ell + 1.0)) ** 2) / (2.0 * math.pi) * 1e7
+                        if "pp" in cls and ell < len(cls["pp"])
+                        else 0.0
+                    )
+                    cmb_out.append(
+                        {
+                            "ell": int(ell),
+                            "d_tt_uk2": d_tt,
+                            "d_te_uk2": d_te,
+                            "d_ee_uk2": d_ee,
+                            "d_bb_uk2": d_bb_tot,
+                            "d_bb_tensor_uk2": d_bb_tensor,
+                            "d_bb_lensing_uk2": d_bb_lens,
+                            "d_phiphi_1e7": d_pp,
+                        }
+                    )
+
+            pk_out: list[dict[str, Any]] = []
+            if hasattr(cosmo, "pk"):
+                has_pk_lin = hasattr(cosmo, "pk_lin")
+                for k_h in k_h_grid:
+                    k_mpc = float(k_h * h)
+                    p_nl = max(1e-12, float(cosmo.pk(k_mpc, z_pk)) * (h ** 3))
+                    p_lin = (
+                        max(1e-12, float(cosmo.pk_lin(k_mpc, z_pk)) * (h ** 3))
+                        if has_pk_lin
+                        else p_nl
+                    )
+                    if nonlinear_model == "linear":
+                        p_nl = p_lin
+                    pk_out.append(
+                        {
+                            "k_h_mpc": float(k_h),
+                            "k_mpc": k_mpc,
+                            "p_lin_mpc3_h3": p_lin,
+                            "p_nl_mpc3_h3": p_nl,
+                            "p_massless_nu_mpc3_h3": p_lin,
+                            "nu_suppression_ratio": 1.0,
+                            "nl_boost_ratio": p_nl / max(1e-12, p_lin),
+                        }
+                    )
+        finally:
+            cosmo.struct_cleanup()
+            cosmo.empty()
+
+        uploaded_eval = _evaluate_camb_class_uploaded_rows(uploaded_rows, cmb_out, pk_out)
+        summary: dict[str, Any] = {
+            "sigma_8_z0": _finite_or_none(sigma8),
+            "s_8": _finite_or_none(s_8),
+            "r_d_mpc": _finite_or_none(r_d),
+            "theta_star_100": _finite_or_none(theta_100),
+            "age_gyr": age_gyr,
+            "omega_m": omega_m,
+            "code_target": "class",
+            "nonlinear_model": nonlinear_model,
+        }
+        if uploaded_eval is not None:
+            summary["uploaded_evaluated"] = uploaded_eval["n_points"]
+            summary["uploaded_chi2"] = uploaded_eval["chi2"]
+            summary["uploaded_reduced_chi2"] = uploaded_eval["reduced_chi2"]
+
         return {
             "ok": True,
             "toolkit": "camb-class",
             "engine_mode": "upstream",
             "package": "classy",
             "version": pkg_version("classy", classy),
-            "summary": {
-                "sigma_8_z0": sigma8,
-                "r_d_mpc": r_d,
-                "theta_star_100": theta_100,
-                "code_target": "class",
+            "code_target": "class",
+            "nonlinear_model": nonlinear_model,
+            "summary": summary,
+            "derived": {
+                "h": h,
+                "omega_m": omega_m,
+                "r_d_mpc": _finite_or_none(r_d),
+                "theta_star_100": _finite_or_none(theta_100),
+                "sigma_8_z0": _finite_or_none(sigma8),
+                "s_8": _finite_or_none(s_8),
+                "age_gyr": age_gyr,
             },
+            "cmb": cmb_out,
+            "matter_pk": pk_out,
+            "uploaded_evaluation": uploaded_eval,
         }
 
     try:
@@ -984,27 +1279,152 @@ def run_camb_class(req: dict[str, Any]) -> dict[str, Any]:
     except Exception as exc:
         fail("camb-class", f"Upstream camb is not available: {exc}")
 
+    camb_model = getattr(camb, "model", None)
     pars = camb.CAMBparams()
-    pars.set_cosmology(H0=h0, ombh2=ombh2, omch2=omch2, mnu=mnu, tau=tau)
+    pars.set_cosmology(H0=h0, ombh2=ombh2, omch2=omch2, mnu=mnu, nnu=n_eff, tau=tau)
     pars.InitPower.set_params(As=a_s, ns=ns, r=r_tensor)
-    pars.set_for_lmax(lmax, lens_potential_accuracy=0)
-    pars.set_matter_power(redshifts=[z_pk], kmax=2.0)
+    if hasattr(pars, "set_dark_energy"):
+        pars.set_dark_energy(w=w0, wa=wa, dark_energy_model="ppf")
+    pars.set_for_lmax(lmax, lens_potential_accuracy=1 if nonlinear_model != "linear" else 0)
+    pars.WantTensors = r_tensor > 0.0
+    redshifts = sorted({0.0, z_pk}, reverse=True)
+    pars.set_matter_power(redshifts=redshifts, kmax=10.0)
+    if camb_model is not None:
+        pars.NonLinear = (
+            camb_model.NonLinear_none if nonlinear_model == "linear" else camb_model.NonLinear_both
+        )
+    if hasattr(pars, "NonLinearModel") and hasattr(pars.NonLinearModel, "set_params"):
+        halofit_version = "mead2020" if nonlinear_model == "hmcode2020" else "takahashi"
+        pars.NonLinearModel.set_params(halofit_version=halofit_version)
+
     results = camb.get_results(pars)
-    derived = results.get_derived_params()
+    derived_raw = results.get_derived_params() or {}
     sigma8 = float(results.get_sigma8_0())
+    omega_m = (ombh2 + omch2 + mnu / 93.14) / (h * h)
+    s_8 = sigma8 * math.sqrt(omega_m / 0.3)
+
+    cmb_out = []
+    if hasattr(results, "get_cmb_power_spectra"):
+        powers = results.get_cmb_power_spectra(pars, CMB_unit="muK") or {}
+        total = powers.get("total")
+        lensed_scalar = powers.get("lensed_scalar")
+        tensor = powers.get("tensor")
+        lens_pot = powers.get("lens_potential")
+        if total is not None and len(total) > 2:
+            for ell in ells:
+                if ell >= len(total):
+                    continue
+                row_tot = total[ell]
+                d_tt = float(row_tot[0])
+                d_ee = float(row_tot[1])
+                d_bb = float(row_tot[2])
+                d_te = float(row_tot[3])
+                d_bb_lens = (
+                    float(lensed_scalar[ell][2])
+                    if (lensed_scalar is not None and ell < len(lensed_scalar))
+                    else d_bb
+                )
+                d_bb_tensor = (
+                    float(tensor[ell][2])
+                    if (tensor is not None and ell < len(tensor))
+                    else max(0.0, d_bb - d_bb_lens)
+                )
+                d_pp = (
+                    float(lens_pot[ell][0]) * 1e7
+                    if (lens_pot is not None and ell < len(lens_pot))
+                    else 0.0
+                )
+                cmb_out.append(
+                    {
+                        "ell": int(ell),
+                        "d_tt_uk2": d_tt,
+                        "d_te_uk2": d_te,
+                        "d_ee_uk2": d_ee,
+                        "d_bb_uk2": d_bb,
+                        "d_bb_tensor_uk2": d_bb_tensor,
+                        "d_bb_lensing_uk2": d_bb_lens,
+                        "d_phiphi_1e7": d_pp,
+                    }
+                )
+
+    pk_out = []
+    if hasattr(results, "get_matter_power_spectrum"):
+        import numpy as np
+
+        kh, z_arr, pk_lin_arr = results.get_matter_power_spectrum(
+            minkh=1e-4, maxkh=10.0, npoints=num_k
+        )
+        z_idx = int(np.argmin(np.abs(np.asarray(z_arr, dtype=float) - z_pk)))
+        pk_lin_z = np.asarray(pk_lin_arr[z_idx], dtype=float)
+        pk_nl_z = pk_lin_z
+        if nonlinear_model != "linear" and hasattr(results, "get_nonlinear_matter_power_spectrum"):
+            try:
+                _, z_nl, pk_nl_arr = results.get_nonlinear_matter_power_spectrum(
+                    minkh=1e-4, maxkh=10.0, npoints=num_k
+                )
+                z_nl_idx = int(np.argmin(np.abs(np.asarray(z_nl, dtype=float) - z_pk)))
+                pk_nl_z = np.asarray(pk_nl_arr[z_nl_idx], dtype=float)
+            except Exception:
+                pk_nl_z = pk_lin_z
+        for idx, k_h in enumerate(kh):
+            k_h_f = float(k_h)
+            p_lin_f = max(1e-12, float(pk_lin_z[idx]))
+            p_nl_f = max(1e-12, float(pk_nl_z[idx])) if idx < len(pk_nl_z) else p_lin_f
+            pk_out.append(
+                {
+                    "k_h_mpc": k_h_f,
+                    "k_mpc": k_h_f * h,
+                    "p_lin_mpc3_h3": p_lin_f,
+                    "p_nl_mpc3_h3": p_nl_f,
+                    "p_massless_nu_mpc3_h3": p_lin_f,
+                    "nu_suppression_ratio": 1.0,
+                    "nl_boost_ratio": p_nl_f / max(1e-12, p_lin_f),
+                }
+            )
+
+    uploaded_eval = _evaluate_camb_class_uploaded_rows(uploaded_rows, cmb_out, pk_out)
+    r_d_val = _finite_or_none(derived_raw.get("rdrag"))
+    theta_val = _finite_or_none(derived_raw.get("thetastar"))
+    age_val = _finite_or_none(derived_raw.get("age"))
+    summary = {
+        "sigma_8_z0": _finite_or_none(sigma8),
+        "s_8": _finite_or_none(s_8),
+        "r_d_mpc": r_d_val,
+        "theta_star_100": theta_val,
+        "age_gyr": age_val,
+        "omega_m": _finite_or_none(omega_m),
+        "code_target": "camb",
+        "nonlinear_model": nonlinear_model,
+    }
+    if uploaded_eval is not None:
+        summary["uploaded_evaluated"] = uploaded_eval["n_points"]
+        summary["uploaded_chi2"] = uploaded_eval["chi2"]
+        summary["uploaded_reduced_chi2"] = uploaded_eval["reduced_chi2"]
+
     return {
         "ok": True,
         "toolkit": "camb-class",
         "engine_mode": "upstream",
         "package": "camb",
         "version": pkg_version("camb", camb),
-        "summary": {
+        "code_target": "camb",
+        "nonlinear_model": nonlinear_model,
+        "summary": summary,
+        "derived": {
+            "h": h,
+            "omega_m": _finite_or_none(omega_m),
+            "r_d_mpc": r_d_val,
+            "theta_star_100": theta_val,
             "sigma_8_z0": _finite_or_none(sigma8),
-            "r_d_mpc": _finite_or_none(derived.get("rdrag")),
-            "theta_star_100": _finite_or_none(derived.get("thetastar")),
-            "age_gyr": _finite_or_none(derived.get("age")),
-            "code_target": "camb",
+            "s_8": _finite_or_none(s_8),
+            "age_gyr": age_val,
+            "z_star": _finite_or_none(derived_raw.get("zstar")),
+            "z_drag": _finite_or_none(derived_raw.get("zdrag")),
+            "da_star_mpc": _finite_or_none(derived_raw.get("DAstar")),
         },
+        "cmb": cmb_out,
+        "matter_pk": pk_out,
+        "uploaded_evaluation": uploaded_eval,
     }
 
 

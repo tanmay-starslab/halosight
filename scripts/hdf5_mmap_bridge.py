@@ -718,6 +718,7 @@ def _resolve_units_and_cosmology(f, sim_code: str) -> dict[str, Any]:
     params = f["Parameters"].attrs if "Parameters" in f else {}
     units_grp = f["Units"].attrs if "Units" in f else {}
     cosmo = f["Cosmology"].attrs if "Cosmology" in f else {}
+    hydro_attrs = f["hydro"].attrs if (sim_code == "RAMSES" and "hydro" in f) else {}
     warnings: list[str] = []
     notes: list[str] = []
     # GIZMO User Guide, "Snapshot & Initial Condition Files > Units": params.txt defaults are
@@ -737,6 +738,14 @@ def _resolve_units_and_cosmology(f, sim_code: str) -> dict[str, Any]:
             gizmo_default.append(f"{keys[0]} not found, assuming {label}")
             return default
         return _positive_unit(v, keys[0])
+
+    has_gadget_units = lookup("UnitLength_in_cm", "UnitLength_In_CGS") is not None
+    units_from_hydro = (
+        sim_code == "RAMSES"
+        and bool(hydro_attrs)
+        and not has_gadget_units
+        and any(k in hydro_attrs for k in ("unit_l", "unit_d", "unit_t"))
+    )
 
     unit_temp_k = 1.0
     if sim_code == "SWIFT":
@@ -769,6 +778,19 @@ def _resolve_units_and_cosmology(f, sim_code: str) -> dict[str, Any]:
                 warnings.append("Unit time in cgs (U_t) not found, assuming km/s velocities")
         if "Unit temperature in cgs (U_T)" in u_attrs:
             unit_temp_k = _positive_unit(u_attrs["Unit temperature in cgs (U_T)"], "Unit temperature in cgs (U_T)")
+    elif units_from_hydro:
+        def hydro_unit(key, default, label):
+            if key not in hydro_attrs:
+                warnings.append(f"hydro/{key} not found, assuming {label}")
+                return default
+            return _positive_unit(hydro_attrs[key], f"hydro/{key}")
+
+        unit_len_cm = hydro_unit("unit_l", UNIT_LENGTH_CM, "kpc")
+        unit_d_cgs = hydro_unit("unit_d", UNIT_MASS_G / (unit_len_cm ** 3), "1e10 Msun / U_L^3")
+        unit_t_s = hydro_unit("unit_t", unit_len_cm / UNIT_VEL_CMS, "U_L / (km/s)")
+        unit_mass_g = unit_d_cgs * (unit_len_cm ** 3)
+        unit_vel_cms = unit_len_cm / unit_t_s
+        unit_time_s = unit_t_s
     else:
         unit_len_cm = unit(("UnitLength_in_cm", "UnitLength_In_CGS"), UNIT_LENGTH_CM, "kpc/h")
         unit_mass_g = unit(("UnitMass_in_g", "UnitMass_In_CGS"), UNIT_MASS_G, "1e10 Msun/h")
@@ -778,9 +800,15 @@ def _resolve_units_and_cosmology(f, sim_code: str) -> dict[str, Any]:
     h_raw = lookup("HubbleParam")
     if h_raw is None:
         h_raw = cosmo.get("h")
+    h_from_hydro_h0 = False
+    if h_raw is None and units_from_hydro and "H0" in hydro_attrs:
+        h_raw = hydro_attrs["H0"]
+        h_from_hydro_h0 = True
     if h_raw is None:
         warnings.append("HubbleParam not found, assuming h = 0.6774")
     h = _attr_float(h_raw if h_raw is not None else 0.6774, 0.6774)
+    if h_from_hydro_h0 and h > 5.0:
+        h = h / 100.0
     h_from_header = h_raw is not None and h > 0.0
     if h <= 0.0:
         h = 0.6774
@@ -794,13 +822,16 @@ def _resolve_units_and_cosmology(f, sim_code: str) -> dict[str, Any]:
         explicit_z = 0.0
 
     explicit_a = None
-    for src_grp, key in (
+    a_sources = [
         (cosmo, "Scale-factor"),
         (cosmo, "ScaleFactor"),
         (header, "Scale-factor"),
         (header, "ScaleFactor"),
         (header, "ExpansionFactor"),
-    ):
+    ]
+    if units_from_hydro:
+        a_sources.append((hydro_attrs, "aexp"))
+    for src_grp, key in a_sources:
         if key in src_grp:
             cand = _attr_float(src_grp[key], None)
             if cand is not None and cand > 0.0:
@@ -816,9 +847,13 @@ def _resolve_units_and_cosmology(f, sim_code: str) -> dict[str, Any]:
         omega0_raw = lookup("Omega0")
         if omega0_raw is None:
             omega0_raw = cosmo.get("Omega_m")
+        if omega0_raw is None and units_from_hydro:
+            omega0_raw = hydro_attrs.get("omega_m")
         omega_l_raw = lookup("OmegaLambda")
         if omega_l_raw is None:
             omega_l_raw = cosmo.get("Omega_lambda")
+        if omega_l_raw is None and units_from_hydro:
+            omega_l_raw = hydro_attrs.get("omega_l")
         has_nonzero_omega = (
             (omega0_raw is not None and _attr_float(omega0_raw, 0.0) > 0.0)
             or (omega_l_raw is not None and _attr_float(omega_l_raw, 0.0) > 0.0)
@@ -827,7 +862,7 @@ def _resolve_units_and_cosmology(f, sim_code: str) -> dict[str, Any]:
         has_cosmo_scale = explicit_a is not None and abs(explicit_a - 1.0) > 1e-6
         if has_nonzero_omega or (explicit_z is not None and explicit_z > 0.0) or has_cosmo_scale:
             comoving = True
-            if not has_cosmo_group:
+            if not has_cosmo_group and not units_from_hydro:
                 gizmo_default.append(
                     "ComovingIntegrationOn not found; assuming comoving units from header cosmology "
                     "(set ComovingIntegrationOn=0 for isolated runs)"
@@ -856,9 +891,10 @@ def _resolve_units_and_cosmology(f, sim_code: str) -> dict[str, Any]:
 
     return {
         "h": h, "h_from_header": h_from_header, "z": z, "a": a, "comoving": comoving,
+        "units_from_hydro": units_from_hydro,
         "unit_len_cm": unit_len_cm, "unit_mass_g": unit_mass_g, "unit_vel_cms": unit_vel_cms,
         "unit_time_s": unit_time_s, "unit_temp_k": unit_temp_k,
-        "time": _attr_float(header.get("Time", 0.0), 0.0),
+        "time": _attr_float(header.get("Time", hydro_attrs.get("time", 0.0)), 0.0),
         "warnings": warnings,
         "notes": notes,
     }
@@ -892,15 +928,16 @@ def _extract_cosmology_and_box(
     sim_code: str,
     units: Optional[dict[str, Any]] = None,
 ) -> tuple[float, float, float, float, Optional[float], Optional[float]]:
-    """Return `(redshift, a, hubble, box_size_kpc, omega_m, omega_lambda)` from HDF5 Header/Parameters/Cosmology."""
+    """Return `(redshift, a, hubble, box_size_kpc, omega_m, omega_lambda)` from HDF5 Header/Parameters/Cosmology/hydro."""
     header = f["Header"].attrs if "Header" in f else {}
     params = f["Parameters"].attrs if "Parameters" in f else {}
     cosmo = f["Cosmology"].attrs if "Cosmology" in f else {}
+    hydro_attrs = f["hydro"].attrs if (sim_code == "RAMSES" and "hydro" in f) else {}
     if units is None:
         units = _resolve_units_and_cosmology(f, sim_code)
     z, a, h = units["z"], units["a"], units["h"]
-    # Non-comoving (isolated) runs are already physical: no a or 1/h scaling.
-    a_s, h_s = (a, h) if units["comoving"] else (1.0, 1.0)
+    # Non-comoving (isolated) runs and RAMSES physical CGS /hydro runs use no a or 1/h length scaling.
+    a_s, h_s = (a, h) if (units["comoving"] and not units.get("units_from_hydro")) else (1.0, 1.0)
 
     def _first_finite(*candidates: tuple[Any, str]) -> Optional[float]:
         for grp, key in candidates:
@@ -910,18 +947,28 @@ def _extract_cosmology_and_box(
                     return val
         return None
 
-    omega_m = _first_finite(
+    om_cands: list[tuple[Any, str]] = [
         (header, "Omega0"),
         (params, "Omega0"),
         (cosmo, "Omega_m"),
-    )
-    omega_lambda = _first_finite(
+    ]
+    ol_cands: list[tuple[Any, str]] = [
         (header, "OmegaLambda"),
         (params, "OmegaLambda"),
         (cosmo, "Omega_lambda"),
-    )
+    ]
+    if hydro_attrs:
+        om_cands.append((hydro_attrs, "omega_m"))
+        ol_cands.append((hydro_attrs, "omega_l"))
+    omega_m = _first_finite(*om_cands)
+    omega_lambda = _first_finite(*ol_cands)
 
-    box_raw = _attr_float(header.get("BoxSize", 1000.0), 1000.0)
+    if "BoxSize" in header:
+        box_raw = _attr_float(header["BoxSize"], 1000.0)
+    elif units.get("units_from_hydro") and "boxlen" in hydro_attrs:
+        box_raw = _attr_float(hydro_attrs["boxlen"], 1.0)
+    else:
+        box_raw = 1000.0
     unit_len_cm = units["unit_len_cm"]
     unit_kpc = unit_len_cm / UNIT_LENGTH_CM if unit_len_cm > 0 else 1.0
     if sim_code == "SWIFT":
@@ -2947,6 +2994,18 @@ def load_parttype0_multifile(
             unit_time_yr = units_info.get("unit_time_s", unit_len_cm / max(unit_vel_cms, 1.0)) / YR_TO_S
             mdot_scale_msun_yr = mass_scale_msun / max(unit_time_yr, 1e-30)
             egy_scale_erg = (unit_mass_g * (unit_vel_cms ** 2)) / 1.0e53
+        elif units_info.get("units_from_hydro"):
+            # RAMSES /hydro unit_l, unit_d, unit_t are already physical CGS at aexp (no Gadget a/h rescaling).
+            u_scale = unit_vel_cms ** 2
+            coord_scale = unit_len_cm / UNIT_LENGTH_CM
+            mass_scale_msun = unit_mass_g / MSUN_G
+            rho_to_cgs = unit_mass_g / (unit_len_cm ** 3)
+            ne_to_cgs = 1.0 / (unit_len_cm ** 3)
+            vel_scale = vel_unit_kms
+            b_scale_ug = b_unit_ug
+            unit_time_yr = (unit_len_cm / max(unit_vel_cms, 1.0)) / YR_TO_S
+            mdot_scale_msun_yr = mass_scale_msun / max(unit_time_yr, 1e-30)
+            egy_scale_erg = (unit_mass_g * (unit_vel_cms ** 2)) / 1.0e53
         else:
             u_scale = unit_vel_cms ** 2
             coord_scale = (unit_len_cm / UNIT_LENGTH_CM) * (a / h)
@@ -2975,7 +3034,11 @@ def load_parttype0_multifile(
             hdr_n_gas = int(nt[0]) + ((int(nhw[0]) if nhw else 0) << 32)
         # SWIFT stores h; the deposit kernels take the support radius H = kernel_gamma * h.
         hsml_to_support = _swift_kernel_gamma(f0, units_info["warnings"].append) if sim_code == "SWIFT" else 1.0
-        has_box_size = "BoxSize" in header0
+        has_box_size = ("BoxSize" in header0) or (
+            bool(units_info.get("units_from_hydro"))
+            and "hydro" in f0
+            and "boxlen" in f0["hydro"].attrs
+        )
 
     # Every fallback below is recorded once in stats["unit_warnings"] (the bridge's only warning channel).
     load_warnings = units_info["warnings"]
@@ -4365,9 +4428,8 @@ def amr_cells_from_yt(
             specs["hi_raw"] = ("dimensionless", None)
             names["hi_raw"] = hi_field
             present.add("hi_raw")
-    # Cell-centred B in uG. shortcut: only Athena++ (code_type 5) is checked against a known field
-    # (scripts/tests/test_athena_pp_bridge.py); add other yt frontends with their own B test.
-    bfield = code_type == 5 and ptype is None and all(("gas", f"magnetic_field_{ax}") in fields for ax in "xyz")
+    # Cell-centred B in uG for Athena++ (code_type 5) and RAMSES MHD (code_type 6).
+    bfield = code_type in (5, 6) and ptype is None and all(("gas", f"magnetic_field_{ax}") in fields for ax in "xyz")
     if bfield:
         for ax in "xyz":
             specs[f"magnetic_field_{ax}"] = ("uG", None)

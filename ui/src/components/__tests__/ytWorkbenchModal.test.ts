@@ -13,10 +13,11 @@ import {
   sampleFrbAtNormalized,
   type YtFrbPayload,
 } from '../YtWorkbenchModal';
+import { ModalFocusTrap } from '../../lib/modalFocusTrap';
+import { withDom } from '../../test/domHarness';
 import { LABS_HUB_CATALOG } from '../LabsHubModal';
 import { getToolkitById, normalizeToolkitId } from '../../lib/toolkitRegistry';
 import { parseToolkitFromSearch } from '../../state/workspaceRouter';
-import { withDom } from '../../test/domHarness';
 
 const src = (rel: string) => readFileSync(resolve(process.cwd(), 'src', rel), 'utf8');
 
@@ -205,10 +206,10 @@ describe('YtWorkbenchModal configuration, hover readout, registration, and UI in
         if (url.includes('/api/yt-workbench/status')) {
           return new Response(
             JSON.stringify({
-              yt_available: true,
-              unyt_available: true,
-              yt_version: '4.4.0',
-              unyt_version: '3.0.2',
+              yt_available: false,
+              unyt_available: false,
+              yt_version: null,
+              unyt_version: null,
               python_executable: 'python3',
               worker_script_available: true,
               supported_frontends: [],
@@ -218,7 +219,7 @@ describe('YtWorkbenchModal configuration, hover readout, registration, and UI in
           );
         }
         return new Response(
-          JSON.stringify({ current_path: '/tmp', parent_path: null, roots: ['/tmp'], entries: [] }),
+          JSON.stringify({ current_path: '/data', parent_path: null, roots: ['/data'], entries: [] }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         );
       }) as typeof fetch;
@@ -234,6 +235,14 @@ describe('YtWorkbenchModal configuration, hover readout, registration, and UI in
         modal.open();
         assert.equal(modal.isOpen(), true);
         assert.ok(document.getElementById('yt-workbench-modal-styles'));
+        assert.ok(
+          modal.el.querySelector('[data-action="install-cgm-env"]'),
+          '1-click managed cgm env install button must exist',
+        );
+        assert.ok(modal.el.querySelector('[data-input="plot-xfield"]'), 'plot-xfield input must exist');
+        assert.ok(modal.el.querySelector('[data-input="plot-yfield"]'), 'plot-yfield input must exist');
+        assert.ok(modal.el.querySelector('[data-input="plot-nbins"]'), 'plot-nbins input must exist');
+        assert.ok(modal.el.querySelector('[data-input="plot-ptype"]'), 'plot-ptype input must exist');
 
         const tabs = Array.from(modal.el.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
         const panels = Array.from(modal.el.querySelectorAll<HTMLElement>('[role="tabpanel"]'));
@@ -258,12 +267,33 @@ describe('YtWorkbenchModal configuration, hover readout, registration, and UI in
         assert.equal(panels[0].hidden, true);
         assert.equal(panels[1].hidden, false);
 
+        // Nested child ModalFocusTrap handles Escape first; then topmost yt modal closes and restores focus
+        const childEl = document.createElement('div');
+        const childBtn = document.createElement('button');
+        childEl.appendChild(childBtn);
+        document.body.appendChild(childEl);
+        let childClosed = false;
+        const childTrap = new ModalFocusTrap(childEl, {
+          onEscape: () => {
+            childClosed = true;
+            childTrap.deactivate();
+          },
+        });
+        childTrap.activate();
+        document.dispatchEvent(
+          new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }) as unknown as Event,
+        );
+        assert.equal(childClosed, true);
+        assert.equal(modal.isOpen(), true, 'yt modal must remain open when topmost child handles Escape');
+
         // Escape closes modal via ModalFocusTrap onEscape and restores focus to opener
         document.dispatchEvent(
           new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true }) as unknown as Event,
         );
         assert.equal(modal.isOpen(), false);
         assert.equal(document.activeElement, opener);
+        childTrap.destroy();
+        childEl.remove();
         modal.destroy();
       } finally {
         globalThis.fetch = origFetch;

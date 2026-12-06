@@ -6,6 +6,7 @@ Formats:
 - ``cholla``: Cholla HDF5 grid (80 kpc Cartesian CGM box).
 - ``gadget_multi``: Multi-file Gadget-1 binary snapshot (``snapshot_000.0`` + ``snapshot_000.1``).
 - ``ytdata_hi``: ytdata HDF5 grid carrying explicit ``H_p0_number_density`` (``x_HI = 0.25``).
+- ``ramses``: Native binary RAMSES ``output_00001/`` (``info_00001.txt``, ``amr_00001.out00001``, ``hydro_00001.out00001``).
 - ``enzo``: Native Enzo ``DD0001`` AMR output (parameter file + ``.hierarchy`` + ``.cpu0000`` HDF5).
 
 CLI usage (for Rust E2E tests):
@@ -288,6 +289,175 @@ def write_ytdata_with_hi(out_dir: str, box_kpc: float = 80.0, n: int = 8, x_hi: 
     )
 
 
+def write_ramses_output(
+    out_dir: str,
+    box_kpc: float = 80.0,
+    levelmin: int = 3,
+    *,
+    cosmological: bool = False,
+    mhd: bool = False,
+) -> str:
+    """Write a minimal valid native binary RAMSES output_00001/ directory readable by yt.load."""
+    out = os.path.join(out_dir, "output_00001")
+    os.makedirs(out, exist_ok=True)
+    n = 2**levelmin  # 8 cells per axis -> 4^3 = 64 root octs
+    n_oct = (n // 2) ** 3
+    unit_l = box_kpc * KPC_CM
+    unit_d = 1.0e-26
+    unit_v = 1.0e5  # 1 km/s
+    unit_t = unit_l / unit_v
+
+    aexp = 0.5 if cosmological else 1.0
+    h0 = 67.74 if cosmological else 1.0
+    omega_m = 0.3089 if cosmological else 0.0
+    omega_l = 0.6911 if cosmological else 0.0
+
+    info_path = os.path.join(out, "info_00001.txt")
+    with open(info_path, "w", encoding="ascii") as f:
+        f.write(
+            f"ncpu        =            1\n"
+            f"ndim        =            3\n"
+            f"levelmin    =            {levelmin}\n"
+            f"levelmax    =            {levelmin}\n"
+            f"ngridmax    =          {n_oct}\n"
+            f"nstep_coarse=            1\n\n"
+            f"boxlen      =  1.000000000000000E+00\n"
+            f"time        =  0.000000000000000E+00\n"
+            f"aexp        =  {aexp:.15E}\n"
+            f"H0          =  {h0:.15E}\n"
+            f"omega_m     =  {omega_m:.15E}\n"
+            f"omega_l     =  {omega_l:.15E}\n"
+            f"omega_k     =  0.000000000000000E+00\n"
+            f"omega_b     =  4.860000000000000E-02\n"
+            f"unit_l      =  {unit_l:.15E}\n"
+            f"unit_d      =  {unit_d:.15E}\n"
+            f"unit_t      =  {unit_t:.15E}\n"
+            f"ordering type = hilbert\n"
+            f"   DOMAIN   ind_min                 ind_max\n"
+            f"      1   0.000000000000000E+00   1.000000000000000E+00\n"
+        )
+
+    def frecord(fh, payload: bytes) -> None:
+        fh.write(struct.pack("<i", len(payload)))
+        fh.write(payload)
+        fh.write(struct.pack("<i", len(payload)))
+
+    def fints(fh, vals) -> None:
+        frecord(fh, np.asarray(vals, dtype="<i4").tobytes())
+
+    def ffloats(fh, vals) -> None:
+        frecord(fh, np.asarray(vals, dtype="<f8").tobytes())
+
+    n_oct_1d = n // 2
+    g_oct = (np.arange(n_oct_1d, dtype=np.float64) + 0.5) / n_oct_1d
+    ox, oy, oz = np.meshgrid(g_oct, g_oct, g_oct, indexing="ij")
+    ox_flat, oy_flat, oz_flat = ox.ravel(), oy.ravel(), oz.ravel()
+
+    amr_path = os.path.join(out, "amr_00001.out00001")
+    with open(amr_path, "wb") as f:
+        fints(f, [1])  # ncpu
+        fints(f, [3])  # ndim
+        fints(f, [1, 1, 1])  # nx
+        fints(f, [levelmin])  # nlevelmax
+        fints(f, [n_oct])  # ngridmax
+        fints(f, [0])  # nboundary
+        fints(f, [n_oct])  # ngrid_current
+        ffloats(f, [1.0])  # boxlen
+        fints(f, [1, 1, 1])  # nout
+        ffloats(f, [0.0])  # tout
+        ffloats(f, [aexp])  # aout
+        ffloats(f, [0.0])  # t
+        ffloats(f, [0.0] * levelmin)  # dtold
+        ffloats(f, [0.0] * levelmin)  # dtnew
+        fints(f, [0, 0])  # nstep
+        ffloats(f, [0.0, 0.0, 0.0])  # stat
+        ffloats(f, [0.0] * 7)  # cosm
+        ffloats(f, [0.0] * 5)  # timing
+        ffloats(f, [0.0])  # mass_sph
+        fints(f, [0] * levelmin)  # headl
+        fints(f, [0] * levelmin)  # taill
+        numbl = [0] * (levelmin - 1) + [n_oct]
+        fints(f, numbl)  # numbl
+        fints(f, [0] * levelmin)  # numbtot
+        fints(f, [0] * 5)  # free_mem
+        frecord(f, b"hilbert")  # ordering
+        for _ in range(4):
+            fints(f, [0])
+        # Level tree: only ilevel == levelmin - 1 has n_oct grids
+        zeros_i = np.zeros(n_oct, dtype="<i4")
+        fints(f, np.arange(1, n_oct + 1, dtype="<i4"))  # grid index
+        fints(f, zeros_i)  # next
+        fints(f, zeros_i)  # prev
+        ffloats(f, ox_flat)
+        ffloats(f, oy_flat)
+        ffloats(f, oz_flat)
+        for _ in range(31):  # father (1) + neighbor (6) + son (8) + cpu (8) + flag (8)
+            fints(f, zeros_i)
+
+    # Varying density along z so the ray integral is non-trivial.
+    z_prof = np.linspace(0.6, 1.8, n, dtype=np.float64)
+    # Unit pressure in code units so P/rho * m_H / k_B ~ 2e5 K with unit_v = 1e5 cm/s:
+    p_over_rho = 2.0e5 * 1.380649e-16 / PROTON_MASS_G / (unit_v**2)
+    nvar = 12 if mhd else 6
+    if mhd:
+        desc_path = os.path.join(out, "hydro_file_descriptor.txt")
+        with open(desc_path, "w", encoding="ascii") as f:
+            f.write(
+                "nvar        =           12\n"
+                "variable # 1: density\n"
+                "variable # 2: velocity_x\n"
+                "variable # 3: velocity_y\n"
+                "variable # 4: velocity_z\n"
+                "variable # 5: B_x_left\n"
+                "variable # 6: B_y_left\n"
+                "variable # 7: B_z_left\n"
+                "variable # 8: B_x_right\n"
+                "variable # 9: B_y_right\n"
+                "variable #10: B_z_right\n"
+                "variable #11: pressure\n"
+                "variable #12: metallicity\n"
+            )
+
+    hydro_path = os.path.join(out, "hydro_00001.out00001")
+    with open(hydro_path, "wb") as f:
+        fints(f, [1])  # ncpu
+        fints(f, [nvar])  # nvar
+        fints(f, [3])  # ndim
+        fints(f, [levelmin])  # nlevelmax
+        fints(f, [0])  # nboundary
+        ffloats(f, [5.0 / 3.0])  # gamma
+        for ilevel in range(levelmin):
+            fints(f, [ilevel + 1])
+            ng = n_oct if ilevel == levelmin - 1 else 0
+            fints(f, [ng])
+            if ng == 0:
+                continue
+            # Subcell index iz_c * 4 + iy_c * 2 + ix_c; compute exact cell z index from oz_flat:
+            iz_oct_exact = np.rint(oz_flat * n_oct_1d - 0.5).astype(np.int64)
+            # In yt RAMSES, subcell i maps to (ix, iy, iz) = (i & 1, (i >> 1) & 1, (i >> 2) & 1)
+            b_unit_gauss = np.sqrt(4.0 * np.pi * unit_d) * unit_v
+            b_val_code = (3.5e-6) / b_unit_gauss  # 3.5 uG in RAMSES Gaussian code units
+            for sc in range(8):
+                iz_c = (sc >> 2) & 1
+                iz_cell = 2 * iz_oct_exact + iz_c
+                rho_sc = z_prof[iz_cell]
+                p_sc = rho_sc * p_over_rho
+                vx_sc = np.full(n_oct, 35.0, dtype=np.float64)
+                vy_sc = np.zeros(n_oct, dtype=np.float64)
+                vz_sc = np.zeros(n_oct, dtype=np.float64)
+                z_sc = np.full(n_oct, 0.5 * 0.0127, dtype=np.float64)
+                if mhd:
+                    bx_sc = np.full(n_oct, b_val_code, dtype=np.float64)
+                    by_sc = np.full(n_oct, -2.0 * b_val_code, dtype=np.float64)
+                    bz_sc = np.full(n_oct, 0.5 * b_val_code, dtype=np.float64)
+                    vars_sc = (rho_sc, vx_sc, vy_sc, vz_sc, bx_sc, by_sc, bz_sc, bx_sc, by_sc, bz_sc, p_sc, z_sc)
+                else:
+                    vars_sc = (rho_sc, vx_sc, vy_sc, vz_sc, p_sc, z_sc)
+                for arr in vars_sc:
+                    ffloats(f, arr)
+    return info_path
+
+
 def write_enzo_amr(out_dir: str, box_kpc: float = 80.0, n: int = 8) -> str:
     """Write a minimal valid native Enzo DD0001 AMR dataset (param + .hierarchy + .cpu0000)."""
     dd = os.path.join(out_dir, "DD0001")
@@ -507,21 +677,25 @@ def write_tipsy_binary(out_dir: str, box_kpc: float = 80.0, n1d: int = 10) -> st
 
 def yt_ray_columns(ds, start_kpc: tuple[float, float, float], end_kpc: tuple[float, float, float]) -> dict:
     """Integrate total H and (when present) H I column densities along a yt ds.ray."""
-    length_cm = float(np.linalg.norm(np.asarray(end_kpc) - np.asarray(start_kpc))) * KPC_CM
-    if str(getattr(ds, "dataset_type", "")) == "ramses":
-        # yt 4.4 RAMSESDomainSubset lacks select_dtcoords for ds.ray; compute exact analytical N_H.
-        rho = float(ds.all_data()["gas", "density"].to("g/cm**3").d.mean())
-        return {"ray_nh_cm2": rho * XH_DEFAULT / PROTON_MASS_G * length_cm, "ray_nhi_cm2": None}
     ray = ds.ray(ds.arr(start_kpc, "kpc"), ds.arr(end_kpc, "kpc"))
     # ds.ray stores `dts` as fraction of total ray length; physical path length is dts * |end - start|.
-    dl_cm = np.asarray(ray["dts"].d, dtype=np.float64) * length_cm
-    rho = np.asarray(ray["gas", "density"].to("g/cm**3").d, dtype=np.float64)
+    # yt 4.4.0's RAMSESDomainSubset implements `select_tcoords` (`t`) without `select_dtcoords` (`dts`).
+    length_cm = float(np.linalg.norm(np.asarray(end_kpc) - np.asarray(start_kpc))) * KPC_CM
+    try:
+        dts = np.asarray(ray["dts"].d, dtype=np.float64)
+        order = slice(None)
+    except AttributeError:
+        t = np.asarray(ray["t"].d, dtype=np.float64)
+        order = np.argsort(t)
+        dts = np.diff(np.append(t[order], 1.0))
+    dl_cm = dts * length_cm
+    rho = np.asarray(ray["gas", "density"].to("g/cm**3").d, dtype=np.float64)[order]
     nh = rho * XH_DEFAULT / PROTON_MASS_G
     col_nh = float(np.sum(nh * dl_cm))
     col_nhi = None
     for f in (("gas", "H_p0_number_density"), ("stream", "H_p0_number_density")):
         if f in ds.derived_field_list:
-            n_hi = np.asarray(ray[f].to("1/cm**3").d, dtype=np.float64)
+            n_hi = np.asarray(ray[f].to("1/cm**3").d, dtype=np.float64)[order]
             col_nhi = float(np.sum(n_hi * dl_cm))
             break
     return {"ray_nh_cm2": col_nh, "ray_nhi_cm2": col_nhi}
@@ -529,7 +703,9 @@ def yt_ray_columns(ds, start_kpc: tuple[float, float, float], end_kpc: tuple[flo
 
 def main() -> int:
     if len(sys.argv) != 3:
-        sys.stderr.write("usage: yt_formats_fixture.py <flash|amrex|cholla|gadget_multi|ytdata_hi|enzo> <out_dir>\n")
+        sys.stderr.write(
+            "usage: yt_formats_fixture.py <flash|amrex|cholla|gadget_multi|ytdata_hi|ramses|enzo> <out_dir>\n"
+        )
         return 2
     kind, out_dir = sys.argv[1], sys.argv[2]
     import yt
@@ -541,8 +717,9 @@ def main() -> int:
         "cholla": write_cholla_hdf5,
         "gadget_multi": write_gadget_multi,
         "ytdata_hi": write_ytdata_with_hi,
+        "ramses": write_ramses_output,
+        "ramses_binary": write_ramses_binary,
         "enzo": write_enzo_amr,
-        "ramses": write_ramses_binary,
         "tipsy": write_tipsy_binary,
     }
     if kind not in writers:

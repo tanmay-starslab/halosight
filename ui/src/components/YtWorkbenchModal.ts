@@ -362,6 +362,11 @@ export interface YtPlotControlValues {
   xFname?: string;
   yFtype?: string;
   yFname?: string;
+  x_field?: [string, string];
+  y_field?: [string, string];
+  weight_field?: [string, string] | null;
+  n_bins?: number;
+  log_scale?: boolean;
   ptype?: string;
   nBins?: number;
   logScale?: boolean;
@@ -382,9 +387,10 @@ export function applyPlotControlsToSpec(
 ): YtPlotSpec {
   const selectedField: [string, string] = [controls.ftype, controls.fname];
   const explicitX =
-    controls.xFtype && controls.xFname
+    controls.x_field ??
+    (controls.xFtype && controls.xFname
       ? ([controls.xFtype, controls.xFname] as [string, string])
-      : undefined;
+      : undefined);
   let nextXField = explicitX ?? prev.x_field;
   if (controls.mode === 'profile_1d' && !explicitX && !prev.x_field) {
     nextXField = ['index', 'radius'];
@@ -396,15 +402,18 @@ export function applyPlotControlsToSpec(
     nextXField = ['gas', 'density'];
   }
   const nextYField: [string, string] | undefined =
-    controls.yFtype && controls.yFname
+    controls.y_field ??
+    (controls.yFtype && controls.yFname
       ? [controls.yFtype, controls.yFname]
-      : prev.y_field;
+      : prev.y_field);
   const nextWeight: [string, string] | null =
-    controls.weightFtype && controls.weightFname
-      ? [controls.weightFtype, controls.weightFname]
-      : controls.weightFtype === '' || controls.weightFname === ''
-        ? null
-        : (prev.weight_field ?? null);
+    controls.weight_field !== undefined
+      ? controls.weight_field
+      : controls.weightFtype && controls.weightFname
+        ? [controls.weightFtype, controls.weightFname]
+        : controls.weightFtype === '' || controls.weightFname === ''
+          ? null
+          : (prev.weight_field ?? null);
 
   return {
     ...prev,
@@ -413,16 +422,16 @@ export function applyPlotControlsToSpec(
     ...(controls.mode === 'phase_2d' ? { z_field: selectedField } : {}),
     ...(nextXField ? { x_field: nextXField } : {}),
     ...(nextYField ? { y_field: nextYField } : {}),
+    ...(nextWeight !== undefined ? { weight_field: nextWeight } : {}),
     axis: controls.axis,
     method: controls.method,
     colormap: controls.colormap,
     resolution: controls.resolution,
-    n_bins: controls.nBins ?? prev.n_bins,
-    log_scale: controls.logScale ?? prev.log_scale,
+    n_bins: controls.n_bins ?? controls.nBins ?? prev.n_bins,
+    log_scale: controls.log_scale ?? controls.logScale ?? prev.log_scale,
     x_log: controls.xLog ?? prev.x_log,
     y_log: controls.yLog ?? prev.y_log,
     ptype: controls.ptype ?? prev.ptype,
-    weight_field: nextWeight,
     width: controls.width !== undefined ? controls.width : (prev.width ?? null),
     width_units:
       controls.widthUnits !== undefined ? controls.widthUnits : (prev.width_units ?? null),
@@ -851,8 +860,9 @@ export class YtWorkbenchModal {
         </div>
 
         <div class="ytwb-banner" data-slot="missing-yt-banner" role="status">
-          <span data-slot="missing-yt-msg">yt and unyt were not detected in the active Python environment. Install with: <code class="ytwb-mono">pip install yt unyt</code></span>
+          <span data-slot="missing-yt-msg">yt and unyt were not detected in the active Python environment. Install the managed <code class="ytwb-mono">cgm</code> environment or run <code class="ytwb-mono">pip install yt unyt</code>.</span>
           <div class="ytwb-row">
+            <button type="button" class="ytwb-btn ytwb-btn-sm ytwb-btn-primary" data-action="install-cgm-env" data-tooltip="Install the isolated uv-managed cgm toolkit environment (yt + unyt)">Install Managed cgm Env</button>
             <button type="button" class="ytwb-btn ytwb-btn-sm" data-action="copy-install" data-tooltip="Copy pip install command">Copy Install Command</button>
           </div>
         </div>
@@ -1130,35 +1140,30 @@ export class YtWorkbenchModal {
                 <label class="ytwb-field-label">Resolution
                   <input type="number" min="64" max="1024" step="64" class="ytwb-input" data-input="plot-res" value="256" />
                 </label>
+                <label class="ytwb-field-label">X Field (Profile/Phase)
+                  <input type="text" class="ytwb-input ytwb-mono" data-input="plot-xfield" value="index:radius" />
+                </label>
+                <label class="ytwb-field-label">Y Field (Profile/Phase)
+                  <input type="text" class="ytwb-input ytwb-mono" data-input="plot-yfield" value="gas:temperature" />
+                </label>
+                <label class="ytwb-field-label">Weight Field (opt)
+                  <input type="text" class="ytwb-input ytwb-mono" data-input="plot-wfield" placeholder="gas:cell_mass" />
+                </label>
                 <label class="ytwb-field-label">Bins
                   <input type="number" min="8" max="256" step="8" class="ytwb-input" style="width:76px" data-input="plot-nbins" value="64" />
+                </label>
+                <label class="ytwb-field-label">Particle Type
+                  <input type="text" class="ytwb-input ytwb-mono" style="width:90px" data-input="plot-ptype" value="all" />
+                </label>
+                <label class="ytwb-field-label" style="flex-direction:row;align-items:center;gap:6px;align-self:flex-end;">
+                  <input type="checkbox" data-input="plot-logscale" checked />
+                  <span>Log Scale</span>
                 </label>
                 <div style="align-self:flex-end;">
                   <button type="button" class="ytwb-btn ytwb-btn-primary" data-action="execute-yt" data-tooltip="Execute declarative container, derived fields, and plot in persistent yt worker">Execute in yt</button>
                 </div>
               </div>
               <div class="ytwb-row">
-                <label class="ytwb-field-label">X Field Type
-                  <input type="text" class="ytwb-input ytwb-mono" style="width:90px" data-input="plot-x-ftype" value="index" />
-                </label>
-                <label class="ytwb-field-label">X Field Name
-                  <input type="text" class="ytwb-input ytwb-mono" style="width:120px" data-input="plot-x-fname" value="radius" />
-                </label>
-                <label class="ytwb-field-label">Y Field Type
-                  <input type="text" class="ytwb-input ytwb-mono" style="width:90px" data-input="plot-y-ftype" value="gas" />
-                </label>
-                <label class="ytwb-field-label">Y Field Name
-                  <input type="text" class="ytwb-input ytwb-mono" style="width:120px" data-input="plot-y-fname" value="temperature" />
-                </label>
-                <label class="ytwb-field-label">Particle Type
-                  <input type="text" class="ytwb-input ytwb-mono" style="width:90px" data-input="plot-ptype" value="all" />
-                </label>
-                <label class="ytwb-field-label">Weight Field (opt)
-                  <span class="ytwb-row">
-                    <input type="text" class="ytwb-input ytwb-mono" style="width:75px" data-input="plot-weight-ftype" placeholder="ftype" aria-label="Weight field type" />
-                    <input type="text" class="ytwb-input ytwb-mono" style="width:95px" data-input="plot-weight-fname" placeholder="fname" aria-label="Weight field name" />
-                  </span>
-                </label>
                 <label class="ytwb-field-label">Width (opt)
                   <span class="ytwb-row">
                     <input type="number" step="any" class="ytwb-input" style="width:75px" data-input="plot-width" placeholder="auto" aria-label="Plot width" />
@@ -1179,9 +1184,6 @@ export class YtWorkbenchModal {
                   <input type="number" step="any" class="ytwb-input" style="width:65px" data-input="plot-cz" value="0.5" aria-label="Plot center Z" />
                   <input type="text" class="ytwb-input ytwb-mono" style="width:90px" data-input="plot-center-units" value="code_length" aria-label="Plot center units" />
                 </span>
-                <label class="ytwb-row" style="font-size:12px;align-self:flex-end;">
-                  <input type="checkbox" data-input="plot-log" checked /> Log Z/Val
-                </label>
                 <label class="ytwb-row" style="font-size:12px;align-self:flex-end;">
                   <input type="checkbox" data-input="plot-x-log" checked /> X Log
                 </label>
@@ -1271,6 +1273,9 @@ export class YtWorkbenchModal {
     this.q('[data-action="refresh-status"]')?.addEventListener('click', () => {
       void this.refreshStatus(true);
     });
+    this.q('[data-action="install-cgm-env"]')?.addEventListener('click', () => {
+      void this.installManagedCgmEnv();
+    });
     this.q('[data-action="copy-install"]')?.addEventListener('click', () => {
       void this.copyText('pip install yt unyt', 'Install command');
     });
@@ -1327,15 +1332,13 @@ export class YtWorkbenchModal {
     }
     this.q<HTMLSelectElement>('[data-input="plot-mode"]')?.addEventListener('change', (ev) => {
       const m = (ev.target as HTMLSelectElement).value as YtPlotMode;
-      const xFt = this.q<HTMLInputElement>('[data-input="plot-x-ftype"]');
-      const xFn = this.q<HTMLInputElement>('[data-input="plot-x-fname"]');
-      if (xFt && xFn) {
-        if (m === 'profile_1d' && xFt.value.trim() === 'gas' && xFn.value.trim() === 'density') {
-          xFt.value = 'index';
-          xFn.value = 'radius';
-        } else if (m === 'phase_2d' && xFt.value.trim() === 'index' && xFn.value.trim() === 'radius') {
-          xFt.value = 'gas';
-          xFn.value = 'density';
+      const xf = this.q<HTMLInputElement>('[data-input="plot-xfield"]');
+      if (xf) {
+        const cur = xf.value.trim();
+        if (m === 'profile_1d' && (cur === 'gas:density' || cur === '')) {
+          xf.value = 'index:radius';
+        } else if (m === 'phase_2d' && (cur === 'index:radius' || cur === '')) {
+          xf.value = 'gas:density';
         }
       }
     });
@@ -1449,6 +1452,32 @@ export class YtWorkbenchModal {
     this.q('[data-action="copy-bibtex"]')?.addEventListener('click', () => {
       void this.copyText(YT_WORKBENCH_BIBTEX, 'Turk et al. (2011) BibTeX');
     });
+  }
+
+  private async installManagedCgmEnv(): Promise<void> {
+    const btn = this.q<HTMLButtonElement>('[data-action="install-cgm-env"]');
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = 'Installing cgm env...';
+    }
+    try {
+      const resp = await fetch(`${API_BASE}/api/envs/cgm/install`, { method: 'POST' });
+      if (!resp.ok) {
+        const body = (await resp.json().catch(() => ({}))) as { error?: string };
+        this.setError(body.error ?? `Failed to start cgm env install (HTTP ${resp.status})`);
+      } else {
+        this.setError(null);
+        this.opts.onNotify?.('Started managed cgm env install', 'Refresh Status once installation completes');
+        await this.refreshStatus(true);
+      }
+    } catch (err) {
+      this.setError(`Failed to install cgm env: ${(err as Error).message}`);
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = 'Install Managed cgm Env';
+      }
+    }
   }
 
   private async copyText(text: string, label: string): Promise<void> {
@@ -1922,20 +1951,8 @@ export class YtWorkbenchModal {
       64,
       Math.min(1024, Number(this.q<HTMLInputElement>('[data-input="plot-res"]')?.value ?? 256) || 256),
     );
-    const nBins = Math.max(
-      8,
-      Math.min(256, Number(this.q<HTMLInputElement>('[data-input="plot-nbins"]')?.value ?? 64) || 64),
-    );
-    const xFtype = this.q<HTMLInputElement>('[data-input="plot-x-ftype"]')?.value.trim() || 'index';
-    const xFname = this.q<HTMLInputElement>('[data-input="plot-x-fname"]')?.value.trim() || 'radius';
-    const yFtype = this.q<HTMLInputElement>('[data-input="plot-y-ftype"]')?.value.trim() || 'gas';
-    const yFname = this.q<HTMLInputElement>('[data-input="plot-y-fname"]')?.value.trim() || 'temperature';
-    const ptype = this.q<HTMLInputElement>('[data-input="plot-ptype"]')?.value.trim() || 'all';
-    const logScale = this.q<HTMLInputElement>('[data-input="plot-log"]')?.checked ?? true;
     const xLog = this.q<HTMLInputElement>('[data-input="plot-x-log"]')?.checked ?? true;
     const yLog = this.q<HTMLInputElement>('[data-input="plot-y-log"]')?.checked ?? true;
-    const weightFtype = this.q<HTMLInputElement>('[data-input="plot-weight-ftype"]')?.value.trim() ?? '';
-    const weightFname = this.q<HTMLInputElement>('[data-input="plot-weight-fname"]')?.value.trim() ?? '';
     const widthRaw = this.q<HTMLInputElement>('[data-input="plot-width"]')?.value.trim() ?? '';
     const widthVal = widthRaw ? Number(widthRaw) : null;
     const width = widthVal !== null && Number.isFinite(widthVal) && widthVal > 0 ? widthVal : null;
@@ -1959,6 +1976,24 @@ export class YtWorkbenchModal {
         ? this.q<HTMLInputElement>('[data-input="plot-center-units"]')?.value.trim() || 'code_length'
         : null;
 
+    const parseFieldTuple = (raw: string | undefined): [string, string] | null => {
+      const trimmed = (raw ?? '').trim();
+      if (!trimmed) return null;
+      const parts = trimmed.split(':').map((s) => s.trim()).filter(Boolean);
+      if (parts.length === 2) return [parts[0], parts[1]];
+      return [ftype, trimmed];
+    };
+    const xField = parseFieldTuple(this.q<HTMLInputElement>('[data-input="plot-xfield"]')?.value) ?? undefined;
+    const yField = parseFieldTuple(this.q<HTMLInputElement>('[data-input="plot-yfield"]')?.value) ?? undefined;
+    const wRaw = this.q<HTMLInputElement>('[data-input="plot-wfield"]')?.value;
+    const weightField = wRaw && wRaw.trim() ? parseFieldTuple(wRaw) : null;
+    const nBins = Math.max(
+      8,
+      Math.min(256, Number(this.q<HTMLInputElement>('[data-input="plot-nbins"]')?.value ?? 64) || 64),
+    );
+    const ptype = this.q<HTMLInputElement>('[data-input="plot-ptype"]')?.value.trim() || 'all';
+    const logScale = this.q<HTMLInputElement>('[data-input="plot-logscale"]')?.checked ?? true;
+
     this.requestState.plot = applyPlotControlsToSpec(this.requestState.plot, {
       mode,
       ftype,
@@ -1967,17 +2002,14 @@ export class YtWorkbenchModal {
       method,
       colormap,
       resolution,
-      xFtype,
-      xFname,
-      yFtype,
-      yFname,
-      ptype,
-      nBins,
-      logScale,
+      x_field: xField,
+      y_field: yField,
+      weight_field: weightField,
+      n_bins: nBins,
+      log_scale: logScale,
       xLog,
       yLog,
-      weightFtype,
-      weightFname,
+      ptype,
       width,
       widthUnits,
       center: plotCenter,

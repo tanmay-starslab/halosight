@@ -340,5 +340,104 @@ async fn phase_abc_cross_stack_security_and_lifecycle_contracts() {
     assert_eq!(status, StatusCode::OK, "/api/workers/health failed: {health}");
     assert!(health.is_object());
 
+    // Full orchestrator DAG lifecycle: create -> run -> approve -> slurm-status -> reject -> retry -> cancel
+    let (status, created) = post_json(
+        &app,
+        "/api/orchestrator/dags",
+        &serde_json::json!({ "template_id": "jwst-highz-sed-spec" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "create jwst dag: {created}");
+    let dag_id = created["dag"]["id"].as_str().unwrap().to_string();
+
+    let (status, ran) = post_json(
+        &app,
+        &format!("/api/orchestrator/dags/{dag_id}/run"),
+        &serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "run jwst dag: {ran}");
+    assert_eq!(ran["dag"]["status"], "waiting_approval");
+
+    let (status, approved) = post_json(
+        &app,
+        &format!("/api/orchestrator/dags/{dag_id}/nodes/galapy-dsps-sed/approve"),
+        &serde_json::json!({ "approved": true, "auto_resume": true }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "approve galapy-dsps-sed: {approved}");
+    assert_eq!(approved["dag"]["status"], "waiting_approval");
+
+    let (status, slurm_st) = get_json(
+        &app,
+        &format!("/api/orchestrator/dags/{dag_id}/nodes/prospector-posterior/slurm-status"),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "slurm-status: {slurm_st}");
+    assert_eq!(slurm_st["execution_target"], "slurm");
+
+    let (status, rejected) = post_json(
+        &app,
+        &format!("/api/orchestrator/dags/{dag_id}/nodes/prospector-posterior/approve"),
+        &serde_json::json!({ "approved": false, "note": "retry check" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "reject prospector: {rejected}");
+    assert_eq!(rejected["dag"]["status"], "failed");
+
+    let (status, retried) = post_json(
+        &app,
+        &format!("/api/orchestrator/dags/{dag_id}/nodes/prospector-posterior/retry"),
+        &serde_json::json!({ "params": { "sfh_bins": 8 }, "auto_resume": false }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "retry prospector: {retried}");
+    assert_eq!(retried["dag"]["status"], "idle");
+
+    let (status, cancelled) = post_json(
+        &app,
+        &format!("/api/orchestrator/dags/{dag_id}/cancel"),
+        &serde_json::json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "cancel dag: {cancelled}");
+    assert_eq!(cancelled["dag"]["status"], "cancelled");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn orchestrator_mutating_endpoints_enforce_auth_token() {
+    let tmp = make_temp_dir("orch-auth");
+    let ui_dir = tmp.join("ui");
+    let cache_dir = tmp.join("cache");
+    let _ = std::fs::create_dir_all(&ui_dir);
+    let _ = std::fs::create_dir_all(&cache_dir);
+
+    let state = AppState::new(ui_dir, cache_dir).with_auth_token("secret-orchestrator-token");
+    let app = build_router(state);
+
+    // Unauthenticated POST /api/orchestrator/dags must be rejected with 401 Unauthorized.
+    let (status, _body) = post_json(
+        &app,
+        "/api/orchestrator/dags",
+        &serde_json::json!({ "template_id": "cgm-sightline-voigt-cloudy" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Authenticated POST /api/orchestrator/dags succeeds with 201 Created.
+    let req = Request::builder()
+        .method("POST")
+        .uri("/api/orchestrator/dags")
+        .header("content-type", "application/json")
+        .header("authorization", "Bearer secret-orchestrator-token")
+        .body(Body::from(
+            serde_json::json!({ "template_id": "cgm-sightline-voigt-cloudy" }).to_string(),
+        ))
+        .unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::CREATED);
+
     let _ = std::fs::remove_dir_all(&tmp);
 }

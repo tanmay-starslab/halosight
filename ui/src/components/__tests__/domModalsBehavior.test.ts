@@ -534,8 +534,15 @@ describe('Interactive Modal & Drawer DOM behavior (happy-dom)', () => {
       document.body.appendChild(workbench.el);
 
       try {
+        assert.equal(workbench.el.getAttribute('aria-hidden'), 'true');
         workbench.open();
+        await new Promise((r) => setTimeout(r, 25));
         assert.equal(workbench.isOpen(), true);
+        assert.equal(workbench.el.getAttribute('aria-hidden'), 'false');
+        assert.ok(
+          workbench.el.contains(document.activeElement),
+          'WorkflowWorkbenchModal.open() must focus an element inside the dialog after rendering',
+        );
 
         // 1. Category tablist roving tabindex + DOM preservation on ArrowRight / ArrowLeft / End / Home
         const getTabs = () =>
@@ -625,6 +632,13 @@ describe('Interactive Modal & Drawer DOM behavior (happy-dom)', () => {
         resetBtn.click();
         assert.equal(workflowEngine.getCompletedCount('cgm-absorber-paper'), 0);
         assert.ok(notices.some((n) => n.msg === 'Reset workflow progress'));
+
+        // 5. Escape closes WorkflowWorkbenchModal standalone and restores aria-hidden="true"
+        document.dispatchEvent(
+          new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }) as unknown as Event,
+        );
+        assert.equal(workbench.isOpen(), false);
+        assert.equal(workbench.el.getAttribute('aria-hidden'), 'true');
       } finally {
         workflowEngine.closeActiveWorkflow();
         workbench.destroy();

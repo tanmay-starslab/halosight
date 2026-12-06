@@ -12,7 +12,7 @@
 //!   fields, 6 plot/product modes, numeric FRB readout, and PEP 8 `import yt` script export.
 
 use crate::{
-    pyneb_toolkit_api::{run_bounded_command, TOOLKIT_PROBE_MAX_STDOUT_BYTES},
+    pyneb_toolkit_api::TOOLKIT_PROBE_MAX_STDOUT_BYTES,
     resolve_python_executable,
     security::{
         allowed_data_roots, is_within_allowed_roots, sanitized_path_label,
@@ -27,7 +27,7 @@ use axum::{
     Json,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -46,7 +46,8 @@ const MAX_CONTAINER_DEPTH: usize = 6;
 const MAX_CONTAINER_NODES: usize = 16;
 const MAX_DERIVED_FIELDS: usize = 16;
 
-static STATUS_CACHE: OnceLock<Mutex<HashMap<String, (Instant, YtWorkbenchStatus)>>> =
+type StatusCacheKey = (String, Option<String>);
+static STATUS_CACHE: OnceLock<Mutex<Option<(Instant, StatusCacheKey, YtWorkbenchStatus)>>> =
     OnceLock::new();
 static WORKER_MANAGER: OnceLock<Arc<YtWorkerManager>> = OnceLock::new();
 
@@ -64,6 +65,8 @@ pub struct YtWorkbenchStatus {
     pub yt_version: Option<String>,
     pub unyt_version: Option<String>,
     pub python_executable: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub env_group: Option<String>,
     pub worker_script_available: bool,
     pub supported_frontends: Vec<SupportedFrontendInfo>,
     pub install_command: String,
@@ -812,12 +815,12 @@ pub fn validate_execute_request(req: &YtExecuteRequest) -> Result<(), String> {
 // ---------------------------------------------------------------------------
 
 struct WorkerProcess {
-    python_exe: String,
-    isolated: bool,
     child: Child,
     pgid: Option<u32>,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
+    python: String,
+    group: Option<String>,
 }
 
 impl Drop for WorkerProcess {
@@ -841,21 +844,19 @@ impl YtWorkerManager {
         }
     }
 
-    fn spawn_process(python: &str, isolated: bool) -> Result<WorkerProcess, String> {
+    fn spawn_process(python: &str, group: Option<&str>) -> Result<WorkerProcess, String> {
         let script = locate_yt_worker_script().ok_or_else(|| {
             "Could not locate scripts/yt_workbench_worker.py; set CGS_YT_WORKBENCH_WORKER"
                 .to_string()
         })?;
         let mut cmd = Command::new(python);
-        if isolated {
-            cmd.arg("-I");
-        }
         cmd.arg(&script)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true);
         crate::security::prepare_isolated_subprocess(&mut cmd);
+        crate::envs::isolate_managed_python(&mut cmd, group);
         let mut child = cmd
             .spawn()
             .map_err(|e| format!("Failed to spawn yt workbench worker ({python}): {e}"))?;
@@ -869,30 +870,18 @@ impl YtWorkerManager {
             .take()
             .ok_or_else(|| "Worker stdout unavailable".to_string())?;
         Ok(WorkerProcess {
-            python_exe: python.to_string(),
-            isolated,
             child,
             pgid,
             stdin,
             stdout: BufReader::new(stdout),
+            python: python.to_string(),
+            group: group.map(str::to_string),
         })
     }
 
     pub async fn call(
         &self,
-        op: &str,
-        params: serde_json::Value,
-        timeout: Duration,
-    ) -> Result<serde_json::Value, String> {
-        let python = resolve_python_executable();
-        self.call_with_python(&python, false, op, params, timeout)
-            .await
-    }
-
-    pub async fn call_with_python(
-        &self,
-        python_exe: &str,
-        isolated: bool,
+        (python, group): (&str, Option<&str>),
         op: &str,
         params: serde_json::Value,
         timeout: Duration,
@@ -909,16 +898,16 @@ impl YtWorkerManager {
 
         let mut guard = self.inner.lock().await;
 
-        // Check if existing child exited or active Python env changed; recycle if needed
+        // Check if existing child exited or if the resolved interpreter / managed env changed; respawn if needed.
         let need_spawn = match guard.as_mut() {
             None => true,
             Some(proc) => {
-                proc.python_exe != python_exe
-                    || proc.isolated != isolated
+                proc.python != python
+                    || proc.group.as_deref() != group
                     || matches!(proc.child.try_wait(), Ok(Some(_)) | Err(_))
             }
         };
-        let proc = if need_spawn {
+        if need_spawn {
             if let Some(mut old) = guard.take() {
                 if let Some(pid) = old.pgid {
                     crate::security::kill_process_group(pid);
@@ -926,11 +915,11 @@ impl YtWorkerManager {
                 let _ = old.child.kill().await;
                 let _ = old.child.wait().await;
             }
-            guard.insert(Self::spawn_process(python_exe, isolated)?)
-        } else if let Some(existing) = guard.as_mut() {
+        }
+        let proc = if let Some(existing) = guard.as_mut() {
             existing
         } else {
-            guard.insert(Self::spawn_process(python_exe, isolated)?)
+            guard.insert(Self::spawn_process(python, group)?)
         };
 
         let io_fut = async {
@@ -1177,11 +1166,14 @@ struct PyYtProbeOutput {
     unyt: Option<String>,
 }
 
-/// Probe a specific Python environment (`isolated = true` passes `-I` for managed `uv` envs).
-pub async fn probe_yt_environment_for_python(
-    python_exe: &str,
-    isolated: bool,
-) -> YtWorkbenchStatus {
+/// Probe active Python environment (default interpreter, respecting `CGS_PYTHON`, WITHOUT `-I`).
+pub async fn probe_yt_environment() -> YtWorkbenchStatus {
+    let python = resolve_python_executable();
+    probe_yt_environment_for(&python, None).await
+}
+
+/// Probe `yt` and `unyt` availability in a specific Python interpreter (and optional managed env group).
+pub async fn probe_yt_environment_for(python: &str, group: Option<&str>) -> YtWorkbenchStatus {
     const PROBE_CODE: &str = r#"import importlib.metadata as md, importlib.util as iu, json, sys
 def pkg_ver(name):
     if iu.find_spec(name) is None:
@@ -1193,27 +1185,52 @@ def pkg_ver(name):
 print(json.dumps({"python": sys.executable, "yt": pkg_ver("yt"), "unyt": pkg_ver("unyt")}))"#;
 
     let worker_available = locate_yt_worker_script().is_some();
-    let args: &[&str] = if isolated {
-        &["-I", "-c", PROBE_CODE]
-    } else {
-        &["-c", PROBE_CODE]
-    };
-    let probe = run_bounded_command(
-        python_exe,
-        args,
-        PROBE_TIMEOUT,
-        TOOLKIT_PROBE_MAX_STDOUT_BYTES,
-        0,
-    )
-    .await
-    .ok()
-    .and_then(|out| {
-        if out.stdout_truncated || !out.status.success() {
+    let mut cmd = Command::new(python);
+    cmd.args(["-c", PROBE_CODE])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    crate::security::prepare_isolated_subprocess(&mut cmd);
+    crate::envs::isolate_managed_python(&mut cmd, group);
+
+    let probe = async {
+        let mut child = cmd.spawn().ok()?;
+        let mut pg_guard = crate::security::ChildProcessGroupGuard::new(child.id());
+        let stdout_pipe = child.stdout.take()?;
+        let work = async {
+            let (out_res, status_res) = tokio::join!(
+                crate::upstream_runner::read_bounded_and_drain(
+                    stdout_pipe,
+                    TOOLKIT_PROBE_MAX_STDOUT_BYTES
+                ),
+                child.wait()
+            );
+            (out_res, status_res)
+        };
+        let (out_res, status_res) = match tokio::time::timeout(PROBE_TIMEOUT, work).await {
+            Ok(pair) => {
+                pg_guard.disarm();
+                pair
+            }
+            Err(_) => {
+                pg_guard.kill_now();
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout(Duration::from_millis(200), child.wait()).await;
+                pg_guard.disarm();
+                return None;
+            }
+        };
+        let status = status_res.ok()?;
+        let (stdout, truncated) = out_res.ok()?;
+        if truncated || !status.success() {
             return None;
         }
-        serde_json::from_slice::<PyYtProbeOutput>(&out.stdout).ok()
-    });
+        serde_json::from_slice::<PyYtProbeOutput>(&stdout).ok()
+    }
+    .await;
 
+    let env_group = group.map(str::to_string);
     match probe {
         Some(p) => YtWorkbenchStatus {
             yt_available: p.yt.is_some(),
@@ -1221,6 +1238,7 @@ print(json.dumps({"python": sys.executable, "yt": pkg_ver("yt"), "unyt": pkg_ver
             yt_version: p.yt,
             unyt_version: p.unyt,
             python_executable: p.python.as_deref().map(sanitize_executable_label),
+            env_group,
             worker_script_available: worker_available,
             supported_frontends: supported_frontends_catalog(),
             install_command: "pip install yt unyt".to_string(),
@@ -1231,17 +1249,12 @@ print(json.dumps({"python": sys.executable, "yt": pkg_ver("yt"), "unyt": pkg_ver
             yt_version: None,
             unyt_version: None,
             python_executable: None,
+            env_group,
             worker_script_available: worker_available,
             supported_frontends: supported_frontends_catalog(),
             install_command: "pip install yt unyt".to_string(),
         },
     }
-}
-
-/// Probe active host Python environment (respecting `CGS_PYTHON`, WITHOUT `-I`).
-pub async fn probe_yt_environment() -> YtWorkbenchStatus {
-    let python = resolve_python_executable();
-    probe_yt_environment_for_python(&python, false).await
 }
 
 /// `GET /api/yt-workbench/status`
@@ -1257,23 +1270,21 @@ pub async fn yt_workbench_status_handler(
         )
             .into_response();
     }
-    let (python_exe, managed_group) = state
-        .envs
-        .toolkit_python("yt", resolve_python_executable);
-    let isolated = managed_group.is_some();
-    let cache_key = format!("{python_exe}|{}", if isolated { "managed" } else { "host" });
-    let cache = STATUS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let (python, group) = state.envs.toolkit_python("yt", resolve_python_executable);
+    let cache_key: StatusCacheKey = (python.clone(), group.map(str::to_string));
+
+    let cache = STATUS_CACHE.get_or_init(|| Mutex::new(None));
     let mut guard = cache.lock().await;
     let force_refresh = q.refresh.unwrap_or(0) != 0;
     if !force_refresh {
-        if let Some((cached_at, status)) = guard.get(&cache_key) {
-            if cached_at.elapsed() < STATUS_CACHE_TTL {
+        if let Some((cached_at, ref cached_key, ref status)) = *guard {
+            if cached_at.elapsed() < STATUS_CACHE_TTL && *cached_key == cache_key {
                 return (StatusCode::OK, Json(status.clone())).into_response();
             }
         }
     }
-    let status = probe_yt_environment_for_python(&python_exe, isolated).await;
-    guard.insert(cache_key, (Instant::now(), status.clone()));
+    let status = probe_yt_environment_for(&python, group).await;
+    *guard = Some((Instant::now(), cache_key, status.clone()));
     (StatusCode::OK, Json(status)).into_response()
 }
 
@@ -1452,17 +1463,9 @@ pub async fn yt_workbench_load_handler(
         "allowed_roots": allowed_root_strs,
     });
 
-    let (python_exe, managed_group) = state
-        .envs
-        .toolkit_python("yt", resolve_python_executable);
+    let (python, group) = state.envs.toolkit_python("yt", resolve_python_executable);
     match worker_manager()
-        .call_with_python(
-            &python_exe,
-            managed_group.is_some(),
-            "load",
-            params,
-            WORKER_LOAD_TIMEOUT,
-        )
+        .call((&python, group), "load", params, WORKER_LOAD_TIMEOUT)
         .await
     {
         Ok(val) => map_worker_response(val),
@@ -1536,17 +1539,9 @@ pub async fn yt_workbench_execute_handler(
         );
     }
 
-    let (python_exe, managed_group) = state
-        .envs
-        .toolkit_python("yt", resolve_python_executable);
+    let (python, group) = state.envs.toolkit_python("yt", resolve_python_executable);
     match worker_manager()
-        .call_with_python(
-            &python_exe,
-            managed_group.is_some(),
-            "execute",
-            params,
-            WORKER_EXECUTE_TIMEOUT,
-        )
+        .call((&python, group), "execute", params, WORKER_EXECUTE_TIMEOUT)
         .await
     {
         Ok(val) => map_worker_response(val),
@@ -1980,17 +1975,15 @@ mod tests {
         let mgr = YtWorkerManager::new();
         let python = resolve_python_executable();
         let status_val = mgr
-            .call_with_python(&python, false, "status", serde_json::json!({}), PROBE_TIMEOUT)
+            .call((&python, None), "status", serde_json::json!({}), PROBE_TIMEOUT)
             .await
             .expect("worker status call should succeed over stdio IPC");
         assert_eq!(status_val["ok"], serde_json::json!(true));
         assert!(status_val["result"].is_object());
 
-        // Calling with an invalid container triggers structured INVALID_CONTAINER over IPC
         let err_val = mgr
-            .call_with_python(
-                &python,
-                false,
+            .call(
+                (&python, None),
                 "unknown_op",
                 serde_json::json!({}),
                 PROBE_TIMEOUT,
@@ -2000,66 +1993,126 @@ mod tests {
         assert_eq!(err_val["ok"], serde_json::json!(false));
         assert_eq!(err_val["error"]["code"], serde_json::json!("UNKNOWN_OP"));
 
-        // Switching `isolated` or `python_exe` recycles the persistent worker cleanly
+        // Switching group recycles the persistent worker cleanly
         let status_iso = mgr
-            .call_with_python(&python, true, "status", serde_json::json!({}), PROBE_TIMEOUT)
+            .call((&python, Some("cgm")), "status", serde_json::json!({}), PROBE_TIMEOUT)
             .await
-            .expect("worker call after recycling with isolated=true should succeed");
+            .expect("worker call after recycling with group=Some(cgm) should succeed");
         assert_eq!(status_iso["ok"], serde_json::json!(true));
     }
 
     #[cfg(unix)]
     #[tokio::test]
-    async fn yt_workbench_status_selects_state_envs_managed_cgm_python() {
+    async fn status_handler_uses_managed_cgm_env_and_invalidates_cache_on_install() {
         use std::os::unix::fs::PermissionsExt;
 
-        let (tmp, mut state) = make_temp_state();
-        let env_root = tmp.join("managed_envs");
-        let env_dir_name = "0123456789abcdef-0123456789abcdef";
-        let cgm_group_dir = env_root.join("envs").join("cgm");
-        let cgm_bin = cgm_group_dir
-            .join(env_dir_name)
-            .join("venv")
-            .join("bin");
-        std::fs::create_dir_all(&cgm_bin).unwrap();
-        std::fs::write(cgm_group_dir.join("current"), format!("{env_dir_name}\n")).unwrap();
-        let fake_py = cgm_bin.join("python");
-        let script = r#"#!/bin/sh
-echo '{"python":"/managed/cgm/v1/bin/python_cgm_test","yt":"4.4.99","unyt":"3.0.99"}'
-"#;
-        std::fs::write(&fake_py, script).unwrap();
-        let mut perms = std::fs::metadata(&fake_py).unwrap().permissions();
-        perms.set_mode(0o755);
-        std::fs::set_permissions(&fake_py, perms).unwrap();
+        let (tmp, base_state) = make_temp_state();
+        let envs_root = tmp.join("managed_envs");
+        let state = base_state
+            .with_envs_manager(crate::envs::EnvsManager::new(Some(envs_root.clone()), vec![]));
+        let app = build_router(state.clone());
 
-        let envs = crate::envs::EnvsManager::new(Some(env_root), crate::envs::bundled_groups());
-        // Note: if CGS_PYTHON is unset, toolkit_python("yt", ...) resolves to our managed cgm python
-        let prev_cgs_py = std::env::var_os("CGS_PYTHON");
-        if prev_cgs_py.is_none() {
-            let (resolved, group) = envs.toolkit_python("yt", resolve_python_executable);
-            assert_eq!(group, Some("cgm"));
-            assert_eq!(Path::new(&resolved), fake_py.as_path());
+        // 1. Before cgm env is installed, env_group is None.
+        let r1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/yt-workbench/status?refresh=1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::OK);
+        let b1 = r1.into_body().collect().await.unwrap().to_bytes();
+        let s1: YtWorkbenchStatus = serde_json::from_slice(&b1).unwrap();
+        assert_eq!(s1.env_group, None);
 
-            state = state.with_envs_manager(envs);
-            let app = build_router(state);
-            let resp = app
-                .oneshot(
-                    Request::builder()
-                        .method("GET")
-                        .uri("/api/yt-workbench/status?refresh=1")
-                        .body(Body::empty())
-                        .unwrap(),
-                )
-                .await
-                .unwrap();
-            assert_eq!(resp.status(), StatusCode::OK);
-            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
-            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
-            assert_eq!(body["yt_available"], true);
-            assert_eq!(body["yt_version"], "4.4.99");
-            assert_eq!(body["unyt_version"], "3.0.99");
-            assert_eq!(body["python_executable"], "python_cgm_test");
-        }
+        // 2. Install a fake cgm env interpreter that reports managed yt + unyt versions.
+        let env_name = "0123456789abcdef-fedcba9876543210";
+        let py_path = crate::envs::venv_python(&envs_root.join("envs/cgm").join(env_name));
+        std::fs::create_dir_all(py_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &py_path,
+            "#!/bin/sh\necho '{\"python\":\"/managed/cgm/python\",\"yt\":\"4.3.1-managed\",\"unyt\":\"3.0.1-managed\"}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&py_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(envs_root.join("envs/cgm/current"), env_name).unwrap();
+
+        // 3. Call /api/yt-workbench/status WITHOUT refresh=1; cache must invalidate because
+        //    the resolved (python, group) changed to (".../bin/python", Some("cgm")).
+        let r2 = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/yt-workbench/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+        let b2 = r2.into_body().collect().await.unwrap().to_bytes();
+        let s2: YtWorkbenchStatus = serde_json::from_slice(&b2).unwrap();
+        assert!(s2.yt_available);
+        assert!(s2.unyt_available);
+        assert_eq!(s2.yt_version.as_deref(), Some("4.3.1-managed"));
+        assert_eq!(s2.unyt_version.as_deref(), Some("3.0.1-managed"));
+        assert_eq!(s2.env_group.as_deref(), Some("cgm"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn worker_manager_respawns_when_interpreter_changes() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-yt-respawn-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let py_a = tmp.join("py_a.sh");
+        let py_b = tmp.join("py_b.sh");
+        std::fs::write(
+            &py_a,
+            "#!/bin/sh\nwhile read line; do echo '{\"ok\":true,\"result\":{\"interp\":\"A\"}}'; done\n",
+        )
+        .unwrap();
+        std::fs::write(
+            &py_b,
+            "#!/bin/sh\nwhile read line; do echo '{\"ok\":true,\"result\":{\"interp\":\"B\"}}'; done\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&py_a, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::set_permissions(&py_b, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mgr = YtWorkerManager::new();
+        let res_a = mgr
+            .call(
+                (py_a.to_str().unwrap(), None),
+                "ping",
+                serde_json::json!({}),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_a["result"]["interp"], "A");
+
+        let res_b = mgr
+            .call(
+                (py_b.to_str().unwrap(), Some("cgm")),
+                "ping",
+                serde_json::json!({}),
+                Duration::from_secs(5),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_b["result"]["interp"], "B");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
