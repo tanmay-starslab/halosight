@@ -172,18 +172,22 @@ pub struct Absorber {
     pub log_z: f64,
 }
 
+#[cfg(test)]
 fn cell_columns(samples: &[RayCellSample], k: usize) -> Vec<f64> {
-    samples
-        .iter()
-        .map(|s| {
-            let c = s.ion_densities[k] * s.dl_kpc * KPC_TO_CM;
-            if c.is_finite() && c > 0.0 {
-                c
-            } else {
-                0.0
-            }
-        })
-        .collect()
+    cell_columns_and_densities(samples, k).0
+}
+
+fn cell_columns_and_densities(samples: &[RayCellSample], k: usize) -> (Vec<f64>, Vec<f64>) {
+    let n = samples.len();
+    let mut col = Vec::with_capacity(n);
+    let mut dens = Vec::with_capacity(n);
+    for s in samples {
+        let d = s.ion_densities[k];
+        let c = d * s.dl_kpc * KPC_TO_CM;
+        col.push(if c.is_finite() && c > 0.0 { c } else { 0.0 });
+        dens.push(d);
+    }
+    (col, dens)
 }
 
 /// One segment along the ray: (start, end, N, sum of N v over finite-v cells, N of finite-v cells).
@@ -246,44 +250,36 @@ fn combine(old: &[Segment], new: &[Segment], dv: f64, zero_path: &[bool]) -> Vec
     out
 }
 
-/// Column-weighted mean of `f(x(cell))` over cells `a..b` whose raw `x` is finite;
-/// `fallback` when none is.
-fn col_mean(
-    samples: &[RayCellSample],
-    col: &[f64],
-    (a, b): (usize, usize),
-    x: impl Fn(&RayCellSample) -> f64,
-    f: impl Fn(f64) -> f64,
-    fallback: f64,
-) -> f64 {
-    let (mut sum, mut w) = (0.0_f64, 0.0_f64);
-    for i in a..b {
-        let raw = x(&samples[i]);
-        if raw.is_finite() {
-            sum += col[i] * f(raw);
-            w += col[i];
-        }
-    }
-    if w > 0.0 {
-        sum / w
-    } else {
-        fallback
-    }
-}
-
 /// Absorber summary; a non-finite input drops out of that quantity's mean.
+/// Single static-dispatch pass over `a..b`, reusing precomputed `(n, nv, nw)` from `seg`.
 fn summarize(samples: &[RayCellSample], col: &[f64], ion: IonId, seg: &Segment) -> Absorber {
     let &(a, b, n, _, _) = seg;
     // No finite v_los at all: report 0 rather than NaN (JSON has no NaN).
     let v = mean_v(seg).unwrap_or(0.0);
-    let var = col_mean(
-        samples,
-        col,
-        (a, b),
-        |s| s.v_los_kms,
-        |x| (x - v) * (x - v),
-        0.0,
-    );
+    let (mut sum_var, mut w_var) = (0.0_f64, 0.0_f64);
+    let (mut sum_t, mut w_t) = (0.0_f64, 0.0_f64);
+    let (mut sum_nh, mut w_nh) = (0.0_f64, 0.0_f64);
+    let (mut sum_z, mut w_z) = (0.0_f64, 0.0_f64);
+    for (s, &c) in samples[a..b].iter().zip(&col[a..b]) {
+        if s.v_los_kms.is_finite() {
+            let dv = s.v_los_kms - v;
+            sum_var += c * dv * dv;
+            w_var += c;
+        }
+        if s.temp_k.is_finite() {
+            sum_t += c * s.temp_k.max(1.0).log10();
+            w_t += c;
+        }
+        if s.nh_cm3.is_finite() {
+            sum_nh += c * s.nh_cm3.max(1e-30).log10();
+            w_nh += c;
+        }
+        if s.z_zsun.is_finite() {
+            sum_z += c * s.z_zsun.max(1e-10).log10();
+            w_z += c;
+        }
+    }
+    let var = if w_var > 0.0 { sum_var / w_var } else { 0.0 };
     Absorber {
         ion: ion.spec().name.to_string(),
         sample_start: a,
@@ -293,39 +289,20 @@ fn summarize(samples: &[RayCellSample], col: &[f64], ion: IonId, seg: &Segment) 
         log_n: n.log10(),
         v_los_kms: v,
         sigma_v_kms: var.max(0.0).sqrt(),
-        log_t: col_mean(
-            samples,
-            col,
-            (a, b),
-            |s| s.temp_k,
-            |x| x.max(1.0).log10(),
-            0.0,
-        ),
-        log_nh: col_mean(
-            samples,
-            col,
-            (a, b),
-            |s| s.nh_cm3,
-            |x| x.max(1e-30).log10(),
-            -30.0,
-        ),
-        log_z: col_mean(
-            samples,
-            col,
-            (a, b),
-            |s| s.z_zsun,
-            |x| x.max(1e-10).log10(),
-            -10.0,
-        ),
+        log_t: if w_t > 0.0 { sum_t / w_t } else { 0.0 },
+        log_nh: if w_nh > 0.0 { sum_nh / w_nh } else { -30.0 },
+        log_z: if w_z > 0.0 { sum_z / w_z } else { -10.0 },
     }
 }
 
 /// Extract SPICE absorbers of one ion from ordered ray samples.
 pub fn spice_extract(samples: &[RayCellSample], ion: IonId, cfg: &SpiceConfig) -> Vec<Absorber> {
     let n = samples.len();
+    if n == 0 {
+        return Vec::new();
+    }
     let k = ion.index();
-    let col = cell_columns(samples, k);
-    let dens = |i: usize| samples[i].ion_densities[k];
+    let (col, dens) = cell_columns_and_densities(samples, k);
     let n_min = 10f64.powf(cfg.log_n_min_for(ion));
 
     let mut masked: Vec<bool> = col.iter().map(|&c| c <= 0.0).collect();
@@ -333,7 +310,9 @@ pub fn spice_extract(samples: &[RayCellSample], ion: IonId, cfg: &SpiceConfig) -
     let mut absorbers: Vec<Segment> = Vec::new();
     // Sort once, densest first; `retain` keeps the order, so each pass is O(n).
     let mut free: Vec<usize> = (0..n).filter(|&i| !masked[i]).collect();
-    free.sort_unstable_by(|&a, &b| dens(b).total_cmp(&dens(a)));
+    free.sort_unstable_by(|&a, &b| dens[b].total_cmp(&dens[a]));
+    let mut scan_lo = 0usize;
+    let mut scan_hi = n;
     // Every pass masks at least the densest free cell, so n passes always suffice.
     for _ in 0..n {
         let mut remaining = 0.0_f64;
@@ -350,23 +329,29 @@ pub fn spice_extract(samples: &[RayCellSample], ion: IonId, cfg: &SpiceConfig) -
         }
         let target = cfg.frac * remaining;
         let mut acc = 0.0;
-        let mut cutoff = dens(free[0]);
+        let mut cutoff = dens[free[0]];
         for &i in &free {
             acc += col[i];
-            cutoff = dens(i);
+            cutoff = dens[i];
             if acc >= target {
                 break;
             }
         }
+        while scan_lo < scan_hi && masked[scan_lo] {
+            scan_lo += 1;
+        }
+        while scan_hi > scan_lo && masked[scan_hi - 1] {
+            scan_hi -= 1;
+        }
         let mut new: Vec<Segment> = Vec::new();
-        let mut i = 0;
-        while i < n {
-            if masked[i] || dens(i) < cutoff {
+        let mut i = scan_lo;
+        while i < scan_hi {
+            if masked[i] || dens[i] < cutoff {
                 i += 1;
                 continue;
             }
             let start = i;
-            while i < n && !masked[i] && dens(i) >= cutoff {
+            while i < scan_hi && !masked[i] && dens[i] >= cutoff {
                 i += 1;
             }
             new.push(segment(samples, &col, start, i));
@@ -845,6 +830,75 @@ mod tests {
             assert!((a.log_t - log_t).abs() <= 1e-12);
             assert!((a.log_nh - log_nh).abs() <= 1e-12);
             assert!((a.log_z - log_z).abs() <= 1e-12);
+        }
+    }
+
+    #[test]
+    fn test_w146_684_scan_window_and_fused_summarize_nonfinite_parity() {
+        // Ray with leading/trailing masked regions (exercises [scan_lo, scan_hi) narrowing)
+        // plus non-finite T/nH/Z/v_los cells to verify exact fused summarize parity.
+        let mut samples = ray(&[
+            (20, 26, 2.0e-8, -40.0),
+            (26, 30, 3.0e-9, -36.0),
+            (70, 76, 1.0e-8, 85.0),
+        ]);
+        for (i, s) in samples.iter_mut().enumerate() {
+            s.temp_k = 1.0e4 * 10f64.powf(0.02 * (i % 15) as f64);
+            s.nh_cm3 = 1.0e-4 * 10f64.powf(0.08 * (i % 10) as f64);
+            s.z_zsun = 0.05 + 0.03 * (i % 8) as f64;
+        }
+        samples[22].v_los_kms = f64::NAN;
+        samples[23].temp_k = f64::INFINITY;
+        samples[72].nh_cm3 = f64::NAN;
+        samples[73].z_zsun = f64::NEG_INFINITY;
+        samples[3].ion_densities[IonId::HI.index()] = f64::NAN;
+
+        let got = spice_extract(&samples, IonId::HI, &SpiceConfig::default());
+        assert_eq!(got.len(), 2);
+
+        let col = cell_columns(&samples, IonId::HI.index());
+        for a in &got {
+            let (st, en) = (a.sample_start, a.sample_end);
+            let n: f64 = col[st..en].iter().sum();
+            let (nv, nw): (f64, f64) = (st..en)
+                .filter(|&i| samples[i].v_los_kms.is_finite())
+                .fold((0.0, 0.0), |(s, w), i| {
+                    (s + col[i] * samples[i].v_los_kms, w + col[i])
+                });
+            let v = if nw > 0.0 { nv / nw } else { 0.0 };
+            let (sv, wv): (f64, f64) = (st..en)
+                .filter(|&i| samples[i].v_los_kms.is_finite())
+                .fold((0.0, 0.0), |(s, w), i| {
+                    let dv = samples[i].v_los_kms - v;
+                    (s + col[i] * dv * dv, w + col[i])
+                });
+            let (st_sum, wt): (f64, f64) = (st..en)
+                .filter(|&i| samples[i].temp_k.is_finite())
+                .fold((0.0, 0.0), |(s, w), i| {
+                    (s + col[i] * samples[i].temp_k.max(1.0).log10(), w + col[i])
+                });
+            let (snh, wnh): (f64, f64) = (st..en)
+                .filter(|&i| samples[i].nh_cm3.is_finite())
+                .fold((0.0, 0.0), |(s, w), i| {
+                    (
+                        s + col[i] * samples[i].nh_cm3.max(1e-30).log10(),
+                        w + col[i],
+                    )
+                });
+            let (sz, wz): (f64, f64) = (st..en)
+                .filter(|&i| samples[i].z_zsun.is_finite())
+                .fold((0.0, 0.0), |(s, w), i| {
+                    (
+                        s + col[i] * samples[i].z_zsun.max(1e-10).log10(),
+                        w + col[i],
+                    )
+                });
+            assert!((a.log_n - n.log10()).abs() <= 1e-12);
+            assert!((a.v_los_kms - v).abs() <= 1e-12);
+            assert!((a.sigma_v_kms - (sv / wv).max(0.0).sqrt()).abs() <= 1e-12);
+            assert!((a.log_t - (st_sum / wt)).abs() <= 1e-12);
+            assert!((a.log_nh - (snh / wnh)).abs() <= 1e-12);
+            assert!((a.log_z - (sz / wz)).abs() <= 1e-12);
         }
     }
 }

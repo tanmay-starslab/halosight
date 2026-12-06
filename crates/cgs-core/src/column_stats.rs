@@ -119,41 +119,112 @@ pub fn column_statistics(
     height: usize,
     cfg: &ColumnStatsConfig,
 ) -> ColumnStats {
-    let n_pix = (width * height).min(values.len());
-    // Finite pixels with N > 1 cm^-2 store log10(N); finite pixels with N <= 1 cm^-2 are
-    // censored (NEG_INFINITY so quantiles landing on censored pixels return None rather than
-    // a fabricated 0.0); non-finite pixels (NaN/Inf) are marked NaN and excluded from all counts.
-    let log_n: Vec<f64> = values[..n_pix]
-        .par_iter()
-        .map(|&v| {
-            let v = v as f64;
-            if !v.is_finite() {
-                f64::NAN
-            } else if v > 1.0 {
-                v.log10()
-            } else {
-                f64::NEG_INFINITY
-            }
-        })
-        .collect();
-
-    // (1) CDDF over all valid (finite) pixels: f = count / (N_valid dX dN).
+    let n_pix = width.saturating_mul(height).min(values.len());
     let n_cddf = ((CDDF_LOG_N_MAX - CDDF_LOG_N_MIN) * CDDF_BINS_PER_DEX) as usize;
     let lo_idx = (CDDF_LOG_N_MIN * CDDF_BINS_PER_DEX) as i64;
+
+    // (2) + (3) radial profile geometry in R / R_vir.
+    // shortcut: rvir <= 0 falls back to R in kpc rather than failing; callers pass a real R_vir.
+    let rvir = if cfg.rvir_kpc.is_finite() && cfg.rvir_kpc > 0.0 {
+        cfg.rvir_kpc
+    } else {
+        1.0
+    };
+    let pix_kpc = if cfg.pix_kpc.is_finite() && cfg.pix_kpc > 0.0 {
+        cfg.pix_kpc
+    } else {
+        0.0
+    };
+    let (half_w, half_h) = (width as f64 * 0.5, height as f64 * 0.5);
+    let r_max = if cfg.r_max_rvir.is_finite() && cfg.r_max_rvir > 0.0 {
+        cfg.r_max_rvir
+    } else {
+        half_w.min(half_h) * pix_kpc / rvir
+    };
+    let nb = cfg.n_radial_bins.clamp(1, MAX_RADIAL_BINS);
+    let dr = r_max / nb as f64;
+    let do_radial = pix_kpc > 0.0 && dr > 0.0 && dr.is_finite() && width > 0;
+    let scale = if do_radial {
+        pix_kpc / (rvir * dr)
+    } else {
+        0.0
+    };
+    let nb_f = nb as f64;
+    let nb_sq = nb_f * nb_f;
+
+    // Single Rayon-parallel row-chunked pass computing log10(N) on the fly (eliminates the
+    // full-map log_n allocation) for both CDDF counts and radial bins.
+    // Finite pixels with N > 1 cm^-2 store log10(N); finite pixels with N <= 1 cm^-2 are
+    // censored (NEG_INFINITY so quantiles landing on censored pixels return None rather than
+    // a fabricated 0.0); non-finite pixels (NaN/Inf) are excluded from all counts.
     let mut counts = vec![0u64; n_cddf];
     let mut valid_n_pix = 0usize;
-    for &l in &log_n {
-        if l.is_nan() {
-            continue;
-        }
-        valid_n_pix += 1;
-        if l.is_finite() {
-            let b = (l * CDDF_BINS_PER_DEX).floor() as i64 - lo_idx;
-            if (0..n_cddf as i64).contains(&b) {
-                counts[b as usize] += 1;
+    let bins: Vec<Vec<f64>> = if width > 0 && n_pix > 0 {
+        let chunks: Vec<(usize, Vec<u64>, Vec<Vec<f64>>)> = values[..n_pix]
+            .par_chunks(width)
+            .enumerate()
+            .fold(
+                || (0usize, vec![0u64; n_cddf], vec![Vec::new(); nb]),
+                |(mut local_valid, mut local_counts, mut local_bins), (y, row_vals)| {
+                    let v = (y as f64 + 0.5 - half_h) * scale;
+                    let v2 = v * v;
+                    let row_in_radius = do_radial && v2 < nb_sq;
+                    for (x, &raw) in row_vals.iter().enumerate() {
+                        let val = raw as f64;
+                        if !val.is_finite() {
+                            continue;
+                        }
+                        local_valid += 1;
+                        let l = if val > 1.0 {
+                            let lg = val.log10();
+                            let cb = (lg * CDDF_BINS_PER_DEX).floor() as i64 - lo_idx;
+                            if (0..n_cddf as i64).contains(&cb) {
+                                local_counts[cb as usize] += 1;
+                            }
+                            lg
+                        } else {
+                            f64::NEG_INFINITY
+                        };
+                        if row_in_radius {
+                            let u = (x as f64 + 0.5 - half_w) * scale;
+                            let r2 = u * u + v2;
+                            if r2 < nb_sq {
+                                let b = r2.sqrt() as usize;
+                                if b < nb {
+                                    local_bins[b].push(l);
+                                }
+                            }
+                        }
+                    }
+                    (local_valid, local_counts, local_bins)
+                },
+            )
+            .collect();
+
+        for (local_valid, local_counts, _) in &chunks {
+            valid_n_pix += *local_valid;
+            for (dst, &src) in counts.iter_mut().zip(local_counts) {
+                *dst += src;
             }
         }
-    }
+
+        (0..nb)
+            .into_par_iter()
+            .map(|b| {
+                let total_len: usize = chunks.iter().map(|(_, _, lb)| lb[b].len()).sum();
+                let mut merged = Vec::with_capacity(total_len);
+                for (_, _, lb) in &chunks {
+                    merged.extend_from_slice(&lb[b]);
+                }
+                merged.sort_unstable_by(f64::total_cmp);
+                merged
+            })
+            .collect()
+    } else {
+        vec![Vec::new(); nb]
+    };
+
+    // (1) CDDF over all valid (finite) pixels: f = count / (N_valid dX dN).
     let dx_per_pixel = if cfg.h0_kms_mpc.is_finite()
         && cfg.h0_kms_mpc > 0.0
         && cfg.redshift.is_finite()
@@ -181,12 +252,14 @@ pub fn column_statistics(
         cddf_count.reserve(span_bins);
         let inv_bins_per_dex = 1.0 / CDDF_BINS_PER_DEX;
         let half_step = 0.5 * inv_bins_per_dex;
-        let d_n_factor = (inv_bins_per_dex * std::f64::consts::LN_10).exp_m1();
         let path_valid = path_total.is_finite() && path_total > 0.0;
         let inv_path_total = if path_valid { 1.0 / path_total } else { 0.0 };
+        let mut pow_lo = 10f64.powf((lo_idx + first as i64) as f64 * inv_bins_per_dex);
         for (b, &c) in counts.iter().enumerate().take(last + 1).skip(first) {
             let lo = (lo_idx + b as i64) as f64 * inv_bins_per_dex;
-            let d_n = (lo * std::f64::consts::LN_10).exp() * d_n_factor;
+            let pow_hi = 10f64.powf((lo_idx + b as i64 + 1) as f64 * inv_bins_per_dex);
+            let d_n = pow_hi - pow_lo;
+            pow_lo = pow_hi;
             cddf_log_n.push(lo + half_step);
             cddf.push(if path_valid {
                 let v = (c as f64 * inv_path_total) / d_n;
@@ -197,62 +270,6 @@ pub fn column_statistics(
             cddf_count.push(c);
         }
     }
-
-    // (2) + (3) radial profiles in R / R_vir.
-    // shortcut: rvir <= 0 falls back to R in kpc rather than failing; callers pass a real R_vir.
-    let rvir = if cfg.rvir_kpc.is_finite() && cfg.rvir_kpc > 0.0 {
-        cfg.rvir_kpc
-    } else {
-        1.0
-    };
-    let pix_kpc = if cfg.pix_kpc.is_finite() && cfg.pix_kpc > 0.0 {
-        cfg.pix_kpc
-    } else {
-        0.0
-    };
-    let (half_w, half_h) = (width as f64 * 0.5, height as f64 * 0.5);
-    let r_max = if cfg.r_max_rvir.is_finite() && cfg.r_max_rvir > 0.0 {
-        cfg.r_max_rvir
-    } else {
-        half_w.min(half_h) * pix_kpc / rvir
-    };
-    let nb = cfg.n_radial_bins.clamp(1, MAX_RADIAL_BINS);
-    let dr = r_max / nb as f64;
-    let mut bins: Vec<Vec<f64>> = vec![Vec::new(); nb];
-    if pix_kpc > 0.0 && dr > 0.0 && dr.is_finite() && width > 0 {
-        let scale = pix_kpc / (rvir * dr);
-        let nb_f = nb as f64;
-        let nb_sq = nb_f * nb_f;
-        let mut p = 0usize;
-        for y in 0..height {
-            if p >= n_pix {
-                break;
-            }
-            let v = (y as f64 + 0.5 - half_h) * scale;
-            let v2 = v * v;
-            let row_end = width.min(n_pix - p);
-            if v2 >= nb_sq {
-                p += row_end;
-                continue;
-            }
-            for x in 0..row_end {
-                let u = (x as f64 + 0.5 - half_w) * scale;
-                let r2 = u * u + v2;
-                if r2 < nb_sq {
-                    let b = r2.sqrt() as usize;
-                    if b < nb {
-                        let val = log_n[p + x];
-                        if !val.is_nan() {
-                            bins[b].push(val);
-                        }
-                    }
-                }
-            }
-            p += row_end;
-        }
-    }
-    bins.par_iter_mut()
-        .for_each(|b| b.sort_unstable_by(f64::total_cmp));
 
     let thresholds: Vec<f64> = cfg
         .thresholds
@@ -610,5 +627,92 @@ mod tests {
         // Covering fraction uses only finite pixels in the denominator.
         let expected_fc = n_detected as f64 / n_finite_inside as f64;
         assert!((s.covering[0].f_c[0].unwrap() - expected_fc).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_w146_684_parallel_single_pass_matches_sequential_baseline() {
+        // Non-square map with partial final row, censored zeros, NaN/Inf pixels, and multiple thresholds.
+        let (w, h) = (97, 63);
+        let n_pix = w * h - 19;
+        let vals: Vec<f32> = (0..n_pix)
+            .map(|p| match p % 29 {
+                0 => 0.0,
+                1 => f32::NAN,
+                2 => f32::INFINITY,
+                3 => -5.0,
+                _ => {
+                    let x = (p % w) as f64 / w as f64;
+                    let y = (p / w) as f64 / h as f64;
+                    10f64.powf(11.2 + 5.8 * (x - 0.5).hypot(y - 0.5)) as f32
+                }
+            })
+            .collect();
+        let mut c = cfg(vec![12.5, 14.0, 16.0]);
+        c.pix_kpc = 1.75;
+        c.rvir_kpc = 120.0;
+        c.n_radial_bins = 15;
+        c.r_max_rvir = 0.65;
+        c.redshift = 0.35;
+
+        let got = column_statistics(&vals, w, h, &c);
+
+        // Sequential reference baseline.
+        let n_cddf = ((CDDF_LOG_N_MAX - CDDF_LOG_N_MIN) * CDDF_BINS_PER_DEX) as usize;
+        let lo_idx = (CDDF_LOG_N_MIN * CDDF_BINS_PER_DEX) as i64;
+        let mut counts = vec![0u64; n_cddf];
+        let mut valid_n_pix = 0usize;
+        let (half_w, half_h) = (w as f64 * 0.5, h as f64 * 0.5);
+        let dr = c.r_max_rvir / c.n_radial_bins as f64;
+        let mut exp_bins: Vec<Vec<f64>> = vec![Vec::new(); c.n_radial_bins];
+        for (p, &raw) in vals.iter().enumerate() {
+            let v = raw as f64;
+            if !v.is_finite() {
+                continue;
+            }
+            valid_n_pix += 1;
+            let l = if v > 1.0 {
+                let lg = v.log10();
+                let b = (lg * CDDF_BINS_PER_DEX).floor() as i64 - lo_idx;
+                if (0..n_cddf as i64).contains(&b) {
+                    counts[b as usize] += 1;
+                }
+                lg
+            } else {
+                f64::NEG_INFINITY
+            };
+            let u = ((p % w) as f64 + 0.5 - half_w) * c.pix_kpc;
+            let yy = ((p / w) as f64 + 0.5 - half_h) * c.pix_kpc;
+            let rb = (u.hypot(yy) / c.rvir_kpc / dr) as usize;
+            if rb < c.n_radial_bins {
+                exp_bins[rb].push(l);
+            }
+        }
+        assert_eq!(got.n_pixels, valid_n_pix);
+        let first = counts.iter().position(|&x| x > 0).unwrap();
+        let last = counts.iter().rposition(|&x| x > 0).unwrap();
+        assert_eq!(got.cddf_count, counts[first..=last]);
+        let path_total = valid_n_pix as f64 * got.dx_per_pixel;
+        for (i, b) in (first..=last).enumerate() {
+            let lo = (lo_idx + b as i64) as f64 / CDDF_BINS_PER_DEX;
+            let hi = lo + 1.0 / CDDF_BINS_PER_DEX;
+            let d_n = 10f64.powf(hi) - 10f64.powf(lo);
+            let exp_f = counts[b] as f64 / (path_total * d_n);
+            let got_f = got.cddf[i].unwrap();
+            let rel = (got_f - exp_f).abs() / exp_f.max(1e-30);
+            assert!(rel <= 1e-12, "cddf[{i}]: got {got_f} vs {exp_f}");
+        }
+        for (bi, eb) in exp_bins.iter_mut().enumerate() {
+            eb.sort_unstable_by(f64::total_cmp);
+            assert_eq!(got.pixels_per_bin[bi], eb.len(), "bin {bi}");
+            assert_eq!(got.log_n_p16[bi], percentile_sorted(eb, 0.16));
+            assert_eq!(got.log_n_p50[bi], percentile_sorted(eb, 0.50));
+            assert_eq!(got.log_n_p84[bi], percentile_sorted(eb, 0.84));
+        }
+
+        // Edge case: zero-size map must not panic.
+        let empty = column_statistics(&[], 0, 0, &c);
+        assert_eq!(empty.n_pixels, 0);
+        assert!(empty.cddf.is_empty());
+        assert!(empty.pixels_per_bin.iter().all(|&n| n == 0));
     }
 }

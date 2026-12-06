@@ -366,15 +366,20 @@ fn wilson_68(k: usize, n: usize) -> (f64, f64) {
 }
 
 fn median_f64(values: &mut [f64]) -> f64 {
-    if values.is_empty() {
+    let len = values.len();
+    if len == 0 {
         return 0.0;
     }
-    let mid = values.len() / 2;
-    let (_, &mut hi, _) = values.select_nth_unstable_by(mid, f64::total_cmp);
-    if values.len() % 2 == 1 {
+    let mid = len / 2;
+    let (lower, &mut hi, _) = values.select_nth_unstable_by(mid, f64::total_cmp);
+    if len % 2 == 1 {
         hi
     } else {
-        let (_, &mut lo, _) = values[..mid].select_nth_unstable_by(mid - 1, f64::total_cmp);
+        let lo = lower
+            .iter()
+            .copied()
+            .max_by(f64::total_cmp)
+            .unwrap_or(hi);
         0.5 * (lo + hi)
     }
 }
@@ -583,11 +588,10 @@ fn extract_from_session_catalog(
 
     let find_col = |candidates: &[&'static str]| -> Option<(&'static str, &[f64])> {
         for &cand in candidates {
-            let cl = cand.to_ascii_lowercase();
             for col in &store.columns {
-                let kl = col.meta.key.to_ascii_lowercase();
-                let stripped = kl.rsplit('.').next().unwrap_or(&kl);
-                if kl == cl || stripped == cl {
+                let key = col.meta.key.as_str();
+                let stripped = key.rsplit('.').next().unwrap_or(key);
+                if key.eq_ignore_ascii_case(cand) || stripped.eq_ignore_ascii_case(cand) {
                     return Some((cand, &col.values));
                 }
             }
@@ -1512,5 +1516,75 @@ mod tests {
         let expected_r_h73 = (1000.0 / 0.73) / 1500.0;
         assert!((sat_p18.r_over_r200 - expected_r_p18).abs() < 1e-9);
         assert!((sat_h73.r_over_r200 - expected_r_h73).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_w146_684_find_col_case_insensitive_and_median_parity() {
+        use crate::catalog::{CatalogColumn, CatalogFamily, CatalogTable, JoinMode};
+        assert_eq!(median_f64(&mut []), 0.0);
+        assert_eq!(median_f64(&mut [7.0]), 7.0);
+        assert_eq!(median_f64(&mut [10.0, 2.0]), 6.0);
+        assert_eq!(median_f64(&mut [9.0, 1.0, 5.0, 3.0]), 4.0);
+
+        let n = 16usize;
+        let table = CatalogTable {
+            id: "t_case".to_string(),
+            name: "case_test".to_string(),
+            path: "/test".into(),
+            family: CatalogFamily::GenericTabular,
+            snapshot_num: None,
+            id_column: "SubfindID".into(),
+            row_ids: (0..n as i64).collect(),
+            row_count: n,
+            columns: vec![
+                CatalogColumn::from_f64(
+                    "Subhalo.R_OVER_R200",
+                    CatalogFamily::GenericTabular,
+                    (0..n).map(|i| 0.1 + 0.14 * i as f64).collect(),
+                    None,
+                    None,
+                ),
+                CatalogColumn::from_f64(
+                    "Sim.V_LOS_OVER_SIGMA",
+                    CatalogFamily::GenericTabular,
+                    (0..n).map(|i| -1.2 + 0.16 * i as f64).collect(),
+                    None,
+                    None,
+                ),
+                CatalogColumn::from_f64(
+                    "Gal.LOG_MSTAR",
+                    CatalogFamily::GenericTabular,
+                    vec![10.3; n],
+                    None,
+                    None,
+                ),
+                CatalogColumn::from_f64(
+                    "Gal.LOG_SSFR",
+                    CatalogFamily::GenericTabular,
+                    (0..n).map(|i| if i % 2 == 0 { -12.0 } else { -10.0 }).collect(),
+                    None,
+                    None,
+                ),
+                CatalogColumn::from_f64(
+                    "Gas.F_HI",
+                    CatalogFamily::GenericTabular,
+                    (0..n).map(|i| if i % 2 == 0 { 0.01 } else { 0.25 }).collect(),
+                    None,
+                    None,
+                ),
+            ],
+        };
+        let store = JoinedCatalogStore::join_tables(vec![table], JoinMode::Left).unwrap();
+        let res = analyze_phase_space(
+            Some(&store),
+            &PhaseSpaceRequest {
+                preset: Some("session_catalog".to_string()),
+                ..Default::default()
+            },
+        );
+        assert!(res.from_catalog);
+        assert_eq!(res.n_satellites, n);
+        assert!((res.global_f_quenched - 0.5).abs() < 1e-12);
+        assert!((res.global_f_hi_poor - 0.5).abs() < 1e-12);
     }
 }
