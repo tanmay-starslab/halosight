@@ -523,6 +523,26 @@ export interface SimulationInspectResult {
   [key: string]: unknown;
 }
 
+export interface LocalTextFileReadResponse {
+  path: string;
+  filename: string;
+  size_bytes: number;
+  content: string;
+}
+
+/**
+ * Read a confined local astronomy text file (.csv, .tsv, .dat, .ecsv, .reg)
+ * via `GET /api/fs/read` (used by desktop/Tauri native drag-and-drop).
+ */
+export async function readLocalTextFile(filePath: string): Promise<LocalTextFileReadResponse> {
+  const res = await fetch(`${API_BASE}/api/fs/read?path=${encodeURIComponent(filePath)}`);
+  if (!res.ok) {
+    const body = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(body.error ?? `HTTP ${res.status}`);
+  }
+  return (await res.json()) as LocalTextFileReadResponse;
+}
+
 /**
  * Open a local simulation snapshot, multi-file snapdir, FITS 3D cube, or NPZ volume
  * via Rust cgs-server (POST /api/simulation/open with fallback to POST /api/snapshot/open).

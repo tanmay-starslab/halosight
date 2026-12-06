@@ -1139,6 +1139,54 @@ pub(crate) struct FsListQuery {
     dir: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+pub(crate) struct FsReadQuery {
+    path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FsReadResponse {
+    pub path: String,
+    pub filename: String,
+    pub size_bytes: u64,
+    pub content: String,
+}
+
+/// Maximum local text file size (16 MiB) returned by `GET /api/fs/read`,
+/// matching `MAX_DROPPED_TEXT_BYTES` in `ui/src/lib/fileDropRouter.ts`.
+pub(crate) const MAX_FS_READ_BYTES: u64 = 16 * 1024 * 1024;
+const ALLOWED_FS_READ_EXTS: &[&str] = &["csv", "tsv", "dat", "ecsv", "reg"];
+
+fn is_allowed_fs_read_ext(path: &std::path::Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            ALLOWED_FS_READ_EXTS
+                .iter()
+                .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+        })
+}
+
+fn sanitize_confined_fs_error(msg: &str, kind_label: &str) -> String {
+    if msg.contains("Path traversal") {
+        "Path traversal ('..') is not permitted".to_string()
+    } else if msg.contains("outside allowed data roots") {
+        format!("Requested {kind_label} is outside allowed data roots")
+    } else if msg.contains("HOME environment variable") {
+        "HOME directory is not set".to_string()
+    } else if msg.contains("NUL byte") {
+        "Invalid path: contains NUL byte".to_string()
+    } else if msg.contains("cannot be empty") || msg.contains("Path cannot be empty") {
+        "Path cannot be empty".to_string()
+    } else if msg.contains("Permission denied") {
+        format!("Permission denied accessing requested {kind_label}")
+    } else if msg.contains("No such file") || msg.contains("not found") {
+        format!("Requested {kind_label} does not exist")
+    } else {
+        format!("Cannot resolve requested {kind_label}")
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FsEntry {
     pub name: String,
@@ -1332,23 +1380,7 @@ pub(crate) fn list_local_fs_dir_with_roots(
 
     let canonical = match requested_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         Some(raw) => crate::security::validate_confined_local_path(raw, allowed_roots, false)
-            .map_err(|msg| {
-                if msg.contains("Path traversal") {
-                    "Path traversal ('..') is not permitted".to_string()
-                } else if msg.contains("outside allowed data roots") {
-                    "Requested directory is outside allowed data roots".to_string()
-                } else if msg.contains("HOME environment variable") {
-                    "HOME directory is not set".to_string()
-                } else if msg.contains("NUL byte") {
-                    "Invalid path: contains NUL byte".to_string()
-                } else if msg.contains("Permission denied") {
-                    "Permission denied accessing requested directory".to_string()
-                } else if msg.contains("No such file") || msg.contains("not found") {
-                    "Requested directory does not exist".to_string()
-                } else {
-                    "Cannot resolve requested directory".to_string()
-                }
-            })?,
+            .map_err(|msg| sanitize_confined_fs_error(&msg, "directory"))?,
         None => std::env::current_dir()
             .ok()
             .and_then(|p| std::fs::canonicalize(p).ok())
@@ -1554,6 +1586,116 @@ pub(crate) async fn fs_list_handler(Query(query): Query<FsListQuery>) -> Respons
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": format!("Filesystem list worker failed: {e}") })),
+        )
+            .into_response(),
+    }
+}
+
+pub(crate) fn read_local_text_file_with_roots(
+    raw_path: &str,
+    allowed_roots: &[PathBuf],
+) -> Result<FsReadResponse, (StatusCode, String)> {
+    use std::io::Read as _;
+
+    let trimmed = raw_path.trim();
+    if trimmed.is_empty() {
+        return Err((StatusCode::BAD_REQUEST, "Path cannot be empty".to_string()));
+    }
+
+    let raw_as_path = std::path::Path::new(trimmed);
+    if !is_allowed_fs_read_ext(raw_as_path) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Unsupported file type; allowed extensions: .csv, .tsv, .dat, .ecsv, .reg".to_string(),
+        ));
+    }
+
+    let canonical = crate::security::validate_confined_local_path(trimmed, allowed_roots, false)
+        .map_err(|msg| (StatusCode::BAD_REQUEST, sanitize_confined_fs_error(&msg, "file")))?;
+
+    if !is_allowed_fs_read_ext(&canonical) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Unsupported file type; allowed extensions: .csv, .tsv, .dat, .ecsv, .reg".to_string(),
+        ));
+    }
+
+    let meta = std::fs::metadata(&canonical).map_err(|e| {
+        let msg = match e.kind() {
+            std::io::ErrorKind::NotFound => "Requested file does not exist",
+            std::io::ErrorKind::PermissionDenied => "Permission denied reading requested file",
+            _ => "Cannot read requested file",
+        };
+        (StatusCode::BAD_REQUEST, msg.to_string())
+    })?;
+    if !meta.is_file() {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Requested path is not a regular file".to_string(),
+        ));
+    }
+    if meta.len() > MAX_FS_READ_BYTES {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "File exceeds 16 MB local text read limit".to_string(),
+        ));
+    }
+
+    let file = std::fs::File::open(&canonical).map_err(|e| {
+        let msg = match e.kind() {
+            std::io::ErrorKind::NotFound => "Requested file does not exist",
+            std::io::ErrorKind::PermissionDenied => "Permission denied reading requested file",
+            _ => "Cannot read requested file",
+        };
+        (StatusCode::BAD_REQUEST, msg.to_string())
+    })?;
+
+    let mut bytes = Vec::with_capacity((meta.len() as usize).min(64 * 1024));
+    file.take(MAX_FS_READ_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| {
+            (
+                StatusCode::BAD_REQUEST,
+                "Cannot read requested file".to_string(),
+            )
+        })?;
+    if bytes.len() as u64 > MAX_FS_READ_BYTES {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "File exceeds 16 MB local text read limit".to_string(),
+        ));
+    }
+
+    let size_bytes = bytes.len() as u64;
+    let content = String::from_utf8(bytes).map_err(|_| {
+        (
+            StatusCode::BAD_REQUEST,
+            "File is not valid UTF-8 text".to_string(),
+        )
+    })?;
+
+    let filename = crate::security::sanitized_path_label(&canonical);
+    Ok(FsReadResponse {
+        path: canonical.to_string_lossy().into_owned(),
+        filename,
+        size_bytes,
+        content,
+    })
+}
+
+pub(crate) async fn fs_read_handler(Query(query): Query<FsReadQuery>) -> Response {
+    let path = query.path;
+    let res = tokio::task::spawn_blocking(move || {
+        let allowed_roots = crate::security::allowed_data_roots(None, true);
+        read_local_text_file_with_roots(&path, &allowed_roots)
+    })
+    .await;
+    match res {
+        Ok(Ok(payload)) => (StatusCode::OK, Json(payload)).into_response(),
+        Ok(Err((status, msg))) => (status, Json(serde_json::json!({ "error": msg }))).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Filesystem read worker failed: {e}") })),
         )
             .into_response(),
     }

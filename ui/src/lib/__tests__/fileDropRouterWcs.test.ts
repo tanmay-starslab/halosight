@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
-import { parseSimpleFits2D } from '../fileDropRouter';
+import { parseSimpleFits2D, parseSpectrumTableText } from '../fileDropRouter';
 import { pixelToSky } from '../fitsObservatoryMath';
 import {
   buildIfuSpatialWcs,
@@ -161,5 +161,19 @@ describe('IfuViewerModal spatial WCS and redshifted line markers', () => {
     // Without explicit cube redshift, uses supplied fallback (does not invent z from asymmetric MUSE channels)
     assert.equal(resolveIfuCubeRedshift({ redshift: undefined }, 0.0), 0.0);
     assert.equal(resolveIfuCubeRedshift({ redshift: null }, 0.35), 0.35);
+  });
+});
+
+describe('parseSpectrumTableText empty-cell handling', () => {
+  it('skips rows with blank X or Y tokens instead of coercing empty strings to 0', () => {
+    const parsed = parseSpectrumTableText(
+      '4000, 1.0\n, 0.5\n4001, \n4002, 0.9\n4003, 1.0\n4004, 1.0',
+      'gap.csv',
+    );
+    assert.ok(parsed !== null);
+    assert.equal(parsed.rowCount, 4);
+    assert.deepEqual(Array.from(parsed.x), [4000, 4002, 4003, 4004]);
+    assert.ok(Array.from(parsed.x).every((v) => v !== 0));
+    assert.ok(Array.from(parsed.y).every((v) => v !== 0));
   });
 });
