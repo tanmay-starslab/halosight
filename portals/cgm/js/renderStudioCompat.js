@@ -37,7 +37,8 @@ void main() {
   o = vec4(clamp(col, 0.0, 1.0), 1.0);
 }`;
 
-const EXTRA_STUDIO_LUTS = {
+export const EXTRA_STUDIO_LUTS = {
+  plasma: [[13, 8, 135], [126, 3, 168], [204, 71, 120], [248, 149, 64], [240, 249, 33]],
   turbo: [[48, 18, 59], [40, 187, 236], [162, 252, 60], [251, 128, 34], [122, 4, 3]],
   "ice-fire": [[6, 24, 56], [29, 120, 200], [229, 238, 245], [235, 122, 40], [110, 16, 8]],
 };
@@ -72,6 +73,11 @@ export function attachRenderStudioParity(ctx) {
     getOrbitDeg,
     setOrbitDeg,
     getMode,
+    setMode,
+    applyTfMode,
+    invalidateTfBaked,
+    fieldTf,
+    getSpecies,
     render,
   } = ctx;
 
@@ -296,7 +302,15 @@ export function attachRenderStudioParity(ctx) {
     if (!studioTf2d?.enabled || !U) return false;
     if (U.uTFOn) U.uTFOn.value = 1;
     if (U.uTF2D) U.uTF2D.value = 1;
-    if (U.uTFWin && U.uWin?.value) U.uTFWin.value.set(U.uWin.value.x, U.uWin.value.y);
+    const sp = getSpecies?.();
+    const volS = sp && typeof fieldTf === "function" ? fieldTf(sp, "volume") : null;
+    if (U.uTFWin) {
+      if (volS && Number.isFinite(+volS.lo) && Number.isFinite(+volS.hi)) {
+        U.uTFWin.value.set(+volS.lo, +volS.hi);
+      } else if (U.uWin?.value) {
+        U.uTFWin.value.set(U.uWin.value.x, U.uWin.value.y);
+      }
+    }
     if (U.uGradMax) U.uGradMax.value = studioTf2d.gradMax;
     if (U.uShade) U.uShade.value = studioTf2d.shade;
     if (U.uTFW) U.uTFW.value = 0;
@@ -316,9 +330,14 @@ export function attachRenderStudioParity(ctx) {
         studioTf2dTex = null;
         studioTf2dPrevTex = null;
       }
-      if (U?.uTFOn) U.uTFOn.value = 0;
-      if (U?.uTF2D) U.uTF2D.value = 0;
-      if (U?.uShade) U.uShade.value = 0;
+      invalidateTfBaked?.();
+      if (typeof applyTfMode === "function") {
+        applyTfMode();
+      } else {
+        if (U?.uTFOn) U.uTFOn.value = 0;
+        if (U?.uTF2D) U.uTF2D.value = 0;
+        if (U?.uShade) U.uShade.value = 0;
+      }
       render();
       return { enabled: false, presetId: null };
     }
@@ -362,6 +381,9 @@ export function attachRenderStudioParity(ctx) {
       width: w,
       height: h,
     };
+    if (getMode?.() !== "volume" && typeof setMode === "function") {
+      setMode("volume");
+    }
     applyStudioTf2dUniforms();
     render();
     return { enabled: true, presetId: studioTf2d.presetId, width: w, height: h };
@@ -579,6 +601,10 @@ export function attachRenderStudioParity(ctx) {
     setPostFx,
     setClipPlanes,
     setTransferFunction2D,
+    isStudioTf2dActive: () => Boolean(studioTf2d?.enabled),
+    applyStudioTf2dUniforms,
+    getStudioTf2dPresetId: () => (studioTf2d?.enabled ? studioTf2d.presetId : null),
+    buildStudioLutBytes,
     setStudioOverlays,
     compositePostFxToCanvas,
     setStars: setStarsCompat,
@@ -1166,7 +1192,9 @@ export function createViewerParityMethods(ctx) {
       volK: VOL.k / (getBoxScale?.() || 1),
       volGain: VOL.gain,
       cmap: s.cmap,
-      lut: lut(s.cmap),
+      lut: (getLastCmap?.() === "__studio_custom__" && RM?.lutTex?.image?.data?.length === 1024)
+        ? RM.lutTex.image.data.slice()
+        : lut(s.cmap),
       camera: {
         pos: toDisk(camera.position),
         target: toDisk(controls.target),

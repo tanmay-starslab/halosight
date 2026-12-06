@@ -21,6 +21,7 @@ void main() { vPos = position; gl_Position = projectionMatrix * modelViewMatrix 
 export const FRAG = `precision highp float; precision highp int; precision highp sampler3D;
 uniform sampler3D uGas0, uGas1, uGas2, uW0, uW1, uW2, uStar0, uStar1, uStar2;
 uniform vec3 uHalf; uniform float uBoxHalf, uN;
+uniform float uL1Half;
 uniform vec3 uGasHave, uWHave, uStarHave;
 uniform vec2 uGasRange, uWRange, uStarRange0, uStarRange1, uStarRange2;
 uniform float uMask0;
@@ -127,15 +128,16 @@ float velQ(vec3 v, vec3 p, vec3 d) {
   return length(v); }
 
 /* TF mode (THOR §3.5.3): gradient of the colour field's log value by central differences on level l, in dex per L1 voxel
-   (0.78 kpc; disk-frame axes): the difference over one voxel of level l is scaled by hl(1)/hl(l), so the 2D TF rows and
-   the shading classify the same gas alike on every level (no jump at the ±25/±100 kpc faces or on a LOD switch) and match
-   the editor's 2D histogram, which is built on L1. It reads the hardware-interpolated q (6 fetches, LOD/fade/mask not applied): q is linear in log v,
+   (0.78 kpc; disk-frame axes): the difference over one voxel of level l is scaled by uL1Half/hl(l) (never hl(1)/hl(l),
+   because lodWindow() slides uHalf.y to L2/L3 on zoom-in), so the 2D TF rows and the shading classify the same gas alike
+   on every level (no jump at the ±25/±100 kpc faces or on a LOD switch) and match the editor's 2D histogram, which is
+   built on L1. It reads the hardware-interpolated q (6 fetches, LOD/fade/mask not applied): q is linear in log v,
    so the q difference is the log difference. Empty texels (q 0) blend in as low values, so the edge of the deposited
    gas reads as a steep gradient (a real boundary). */
 float qAt(vec3 t, int l) { return (l == 0 ? texture(uGas0, t).r : l == 1 ? texture(uGas1, t).r : texture(uGas2, t).r) * 255.0; }
 vec3 gradAt(vec3 p, int l) {
   vec3 t = p / (2.0 * hl(l)) + 0.5; float e = 1.0 / uN, s = 0.5 * (uGasRange.y - uGasRange.x) / 254.0;
-  s *= hl(1) / hl(l);
+  s *= uL1Half / hl(l);
   return s * vec3(qAt(t + vec3(e, 0.0, 0.0), l) - qAt(t - vec3(e, 0.0, 0.0), l), qAt(t + vec3(0.0, e, 0.0), l) - qAt(t - vec3(0.0, e, 0.0), l),
                   qAt(t + vec3(0.0, 0.0, e), l) - qAt(t - vec3(0.0, 0.0, e), l)); }
 /* TF lookup at normalised value x and gradient magnitude gn (row 0 when the TF is 1D: all rows are equal) */
@@ -405,7 +407,7 @@ export function makeMaterial(T, opts = {}) {
   const u = v => ({value: v}), V2 = (a, b) => new T.Vector2(a, b), V3 = (a, b, c) => new T.Vector3(a, b, c);
   const uniforms = {
     uGas0: u(e1), uGas1: u(e1), uGas2: u(e1), uW0: u(e1), uW1: u(e1), uW2: u(e1), uStar0: u(e4), uStar1: u(e4), uStar2: u(e4),
-    uHalf: u(V3(400, 100, 25)), uBoxHalf: u(400), uN: u(opts.n || 256),
+    uHalf: u(V3(400, 100, 25)), uBoxHalf: u(400), uL1Half: u(100), uN: u(opts.n || 256),
     uGasHave: u(V3(0, 0, 0)), uWHave: u(V3(0, 0, 0)), uStarHave: u(V3(0, 0, 0)),
     uGasRange: u(V2(0, 1)), uWRange: u(V2(0, 1)), uStarRange0: u(V2(0, 1)), uStarRange1: u(V2(0, 1)), uStarRange2: u(V2(0, 1)),
     uMask0: u(400), uRedshift: u(0.0), uCamDisk: u(V3(0, 0, 1000)), uDepthBounds: u(V2(0, 1)), uOrtho: u(0), uCamDir: u(V3(0, 0, -1)), uMode: u(0), uKind: u(0), uWin: u(V2(0, 1)), uLut: u(lutTex),

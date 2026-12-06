@@ -47,7 +47,7 @@ import {makeMaterial, applyEmissionMode, macroMax, packMacro, lodWindow, strictP
 import {makeLoader, HostError, fetchText} from "./vizload.js";
 import {LOD_STAGE_INSTANT_PRIOR, generateInstantHaloPrior, formatLodStatusDescriptor, lodProgressState,
   createLodQueue} from "../../shared/js/progressive_lod.js";
-import {preset as tfPreset, encodeTF, decodeTF, buildTF, tfUniforms, defaultWRef, histogram2D, GMAX_DEFAULT, THOR, NELSON16, TF_W, TF_H} from "./tf.js";
+import {preset as tfPreset, encodeTF, decodeTF, sanitizeTF, buildTF, tfUniforms, defaultWRef, histogram2D, GMAX_DEFAULT, THOR, NELSON16, TF_W, TF_H} from "./tf.js";
 import {createTfEditor, histCodes, histWindow} from "./tfeditor.js";
 import {installUnifiedTooltip} from "./unifiedTooltip.js";
 import {sfx} from "./uisound.js";
@@ -823,10 +823,10 @@ async function create(app, opts = {}) {
   /* every shader patch target must exist, or a patch would be dropped silently */
   const mustHave = t => { if (!RM.material.fragmentShader.includes(t)) throw new Error(`raymarch.js patch target missing: ${t}`); return t; };
   RM.material.fragmentShader = strictPatch(applyEmissionMode(RM.material.fragmentShader))
-    .replace("in vec3 vPos;", "uniform float uDust, uDustScat, uStarCrisp, uStarBloom, uL1Half; uniform int uGasIsNH; uniform vec3 uDustVec; uniform int uDustObj; in vec3 vPos;")
+    .replace("in vec3 vPos;", "uniform float uDust, uDustScat, uStarCrisp, uStarBloom; uniform int uGasIsNH; uniform vec3 uDustVec; uniform int uDustObj; in vec3 vPos;")
     .replace(`vec3 gradAt(vec3 p, int l) {
   vec3 t = p / (2.0 * hl(l)) + 0.5; float e = 1.0 / uN, s = 0.5 * (uGasRange.y - uGasRange.x) / 254.0;
-  s *= hl(1) / hl(l);
+  s *= uL1Half / hl(l);
   return s * vec3(qAt(t + vec3(e, 0.0, 0.0), l) - qAt(t - vec3(e, 0.0, 0.0), l), qAt(t + vec3(0.0, e, 0.0), l) - qAt(t - vec3(0.0, e, 0.0), l),
                   qAt(t + vec3(0.0, 0.0, e), l) - qAt(t - vec3(0.0, 0.0, e), l)); }`,
       `vec3 gradAt(vec3 p, int l) {
@@ -1962,7 +1962,14 @@ void main() {
     if (!studioTf2d?.enabled || !U) return false;
     if (U.uTFOn) U.uTFOn.value = 1;
     if (U.uTF2D) U.uTF2D.value = 1;
-    if (U.uTFWin && U.uWin?.value) U.uTFWin.value.set(U.uWin.value.x, U.uWin.value.y);
+    const volS = species ? fieldTf(species, "volume") : null;
+    if (U.uTFWin) {
+      if (volS && Number.isFinite(+volS.lo) && Number.isFinite(+volS.hi)) {
+        U.uTFWin.value.set(+volS.lo, +volS.hi);
+      } else if (U.uWin?.value) {
+        U.uTFWin.value.set(U.uWin.value.x, U.uWin.value.y);
+      }
+    }
     if (U.uGradMax) U.uGradMax.value = studioTf2d.gradMax;
     if (U.uShade) U.uShade.value = studioTf2d.shade;
     if (U.uTFW) U.uTFW.value = 0;
@@ -2018,6 +2025,9 @@ void main() {
       width: w,
       height: h,
     };
+    if (mode !== "volume" && (!species || modeOk(species, "volume"))) {
+      setMode("volume");
+    }
     applyStudioTf2dUniforms();
     render();
     return { enabled: true, presetId: studioTf2d.presetId, width: w, height: h };
@@ -2113,6 +2123,8 @@ void main() {
     for (const k of ["lo", "hi", "opacity"]) if (o[k] !== undefined && o[k] !== null && Number.isFinite(+o[k])) s[k] = +o[k];
     s.lo = Math.min(Math.max(s.lo, a), b); s.hi = Math.min(Math.max(s.hi, a), b); s.opacity = Math.min(Math.max(s.opacity, 0), 1);
     if (o.cmap && CMAPS.includes(o.cmap)) s.cmap = o.cmap; if (s.lo > s.hi) [s.lo, s.hi] = [s.hi, s.lo];
+    const minSpan = Math.min(0.05, Math.max(0, b - a));
+    if (minSpan > 0 && s.hi - s.lo < minSpan) { s.hi = Math.min(b, s.lo + minSpan); if (s.hi - s.lo < minSpan) s.lo = Math.max(a, s.hi - minSpan); }
     /* tf3d: in volume mode the low / high window also moves the TF ramp (Default ramp, Clouds), so they keep working */
     const ts = mode === "volume" && tfs[species]; if (ts?.ramp) { const was = tfOn(); ts.ramp.lo = s.lo; ts.ramp.hi = s.hi; if (!was && ts.preset !== "ramp") ts.preset = "custom"; }
     syncTfInputs(); applyTf(); }
@@ -2932,7 +2944,8 @@ void main() {
   const onGal = () => idBadge(); addEventListener("tng:galaxy", onGal); idBadge();
   /* tf3d API: setTf("ramp" | "thor" | "nelson16" | "iso" | "clouds" | state) for the current field; tfState() a copy; tfOn() */
   function setTf(x) { if (typeof x === "string") return tfApplyPreset(x); if (!x || !tfOk(species)) return false;
-    onTfEdit({...tfState(species), ...x, preset: x.preset || "custom"}, {commit: true, reason: "api"}); syncTfCard(); return true; }
+    const sanitized = sanitizeTF({...tfState(species), ...x, preset: x.preset || "custom"}, tfCtx(species));
+    onTfEdit(sanitized, {commit: true, reason: "api"}); syncTfCard(); return true; }
   Object.assign(viewer, {setTf, tfState: () => (species && tfs[species] ? JSON.parse(JSON.stringify(tfs[species])) : null), tfOn: () => tfOn(), tfEditor: tfEd});
   /* ux4 pivot API: viewer.pivot -> [x, y, z] kpc; setPivot([x, y, z] | "galaxy" | "ray") -> bool; pickPivot(x, y) -> Vector3 | null
      (CSS px in the canvas, no move) */
@@ -2977,7 +2990,9 @@ void main() {
       weight: velW,
       transfer: tr,
       tf: tfSt,
+      tfs: JSON.parse(JSON.stringify(tfs)),
       tfEncoded: tfEnc,
+      transferFunction2dPreset: studioTf2d?.enabled ? studioTf2d.presetId : null,
       camera: {
         position: camera.position.toArray().map(r2),
         target: controls.target.toArray().map(r2),
@@ -2999,8 +3014,15 @@ void main() {
     if (snap.emissionLine && isCloudyLine(snap.emissionLine)) setEmissionLine(snap.emissionLine);
     if (snap.mode && ["integral", "emission", "volume"].includes(snap.mode)) setMode(snap.mode);
     if (snap.weight) setWeight(snap.weight);
+    if (snap.tfs && typeof snap.tfs === "object") {
+      for (const [fk, fv] of Object.entries(snap.tfs)) {
+        if (tfOk(fk) && fv && typeof fv === "object") tfs[fk] = sanitizeTF(fv, tfCtx(fk));
+      }
+    }
     if (snap.transfer && typeof snap.transfer === "object") setTransfer(snap.transfer);
     if (snap.tf) setTf(snap.tf);
+    else if (snap.tfEncoded && tfOk(species)) { const dec = decodeTF(snap.tfEncoded, tfCtx(species)); if (dec) setTf(dec); }
+    if (snap.transferFunction2dPreset === null && studioTf2d?.enabled) setTransferFunction2D({ enabled: false });
     if (snap.layers && typeof snap.layers === "object") {
       setStars({
         on: snap.layers.stars,
@@ -3434,7 +3456,8 @@ void main() {
     return {n, half: half(L), level: L, data, stride: Math.max(1, Math.round((it.n || 2 * n) / n)),
       mask: L === "L0" ? (manifest?.levels?.L0?.r_mask_kpc ?? 400) : 0,
       field: k, label: lab(k), units: f.units || "", vmin: f.vmin, vmax: f.vmax,
-      lo: +s.lo, hi: +s.hi, opacity: +s.opacity, volK: VOL.k, volGain: VOL.gain, cmap: s.cmap, lut: lut(s.cmap),
+      lo: +s.lo, hi: +s.hi, opacity: +s.opacity, volK: VOL.k, volGain: VOL.gain, cmap: s.cmap,
+      lut: (lastCmap === "__studio_custom__" && RM?.lutTex?.image?.data?.length === 1024) ? RM.lutTex.image.data.slice() : lut(s.cmap),
       camera: {pos: toDisk(camera.position), target: toDisk(controls.target), up: toDisk(camera.up), fov: perspCam.fov},
       galaxy: {sim: g.sim || "", id: g.subhalo_id ?? g.id ?? "", z: g.redshift ?? null}};
   }
@@ -4030,7 +4053,8 @@ void main() {
       if (lineBoot) { emisLine = lineBoot; const sel = q("#v3-emis-line"); if (sel) sel.value = emisLine; }
       /* tf3d: ?tf=<field>~<state> restores volume mode with that field's transfer function */
       if (tfBoot && canShow(tfBoot.k) && modeOk(tfBoot.k, "volume")) { k = tfBoot.k; mode = "volume"; markMode("volume"); speciesUnits();
-        if (tfOk(k) && tfBoot.enc) { const st = decodeTF(tfBoot.enc, tfCtx(k)); if (st) tfs[k] = {...st, preset: st.preset || "custom"}; } }
+        if (tfOk(k) && tfBoot.enc) { const st = decodeTF(tfBoot.enc, tfCtx(k)); if (st) { tfs[k] = {...st, preset: st.preset || "custom"};
+          if (st.ramp) { const s = fieldTf(k, "volume"), f = fld(k); s.lo = Math.max(f.vmin, Math.min(st.ramp.lo, f.vmax)); s.hi = Math.max(s.lo, Math.min(st.ramp.hi, f.vmax)); } } } }
       else if (modeBoot && modeOk(k || "nH", modeBoot)) { mode = modeBoot; markMode(modeBoot); speciesUnits(); }
       return setSpecies(k && canShow(k) ? k : fld("nH") ? "nH" : Object.keys(manifest.gas.fields)[0], {nonBlocking: true});
     })();
