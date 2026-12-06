@@ -2650,8 +2650,10 @@ mod tests {
             "run_rbcodes.py must not emit invalid f0= kwarg to compute_EW"
         );
 
-        let mut cheb_req = RbcodesToolkitRequest::default();
-        cheb_req.continuum_basis = ContinuumBasis::Chebyshev;
+        let cheb_req = RbcodesToolkitRequest {
+            continuum_basis: ContinuumBasis::Chebyshev,
+            ..Default::default()
+        };
         let cheb_script = generate_run_rbcodes_py(&cheb_req);
         assert!(cheb_script.contains("Chebyshev"));
         assert!(cheb_script.contains("Legendre="));
