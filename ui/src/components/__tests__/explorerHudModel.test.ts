@@ -4,17 +4,25 @@ import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import {
   beamCardState,
+  buildActivityChipReadout,
   buildBeamReadout,
+  buildLayerLegendReadout,
   ELEMENT_PLAIN_NAME,
+  EXPLORER_LAYER_FIELDS,
   EXPLORER_LAYER_STORE_FIELD,
   explorerEntryLayer,
   explorerLayerForField,
+  nextPickerOptionIndex,
+  resolveLayerLegend,
   SPECTRA_SOURCE_LABEL,
   wireExplorerEntry,
   type SpectraCastDetail,
 } from '../explorerHudModel';
+import type { ActivitySnapshot } from '../../state/activityStore';
+import { formatPrettyUnits } from '../../utils/mathFormat';
 // @ts-expect-error -- plain JS shared portal module
 import { EXPLORER_LAYERS } from '../../../../portals/shared/js/view3d_rules.js';
+import { cssGradient } from '../../../../portals/shared/js/colormaps.js';
 import type { IonSpectrum, LosProfileSample, UiMode } from '../../types';
 import { IONS_16 } from '../../data/catalog';
 
@@ -238,5 +246,186 @@ describe('Explorer HUD layout and tour', () => {
     assert.match(hud, /if \(!layerGated\) this\.selectLayer\(step\.layer\);/);
     assert.match(hud, /if \(!cameraGated\) \{/);
     assert.match(hud, /Tour the \$\{tourStop\.title\}/);
+  });
+});
+
+describe('Issue #1565 follow-ups: real legend, background jobs chip, picker a11y, non-cast spectra updates', () => {
+  it('derives the Explorer legend gradient, range, and units strictly from the iframe cmap and range', () => {
+    assert.deepEqual(
+      Object.fromEntries(
+        Object.entries(EXPLORER_LAYERS as Record<string, { fields: string[] }>).map(([k, v]) => [k, v.fields]),
+      ),
+      EXPLORER_LAYER_FIELDS,
+    );
+
+    const view = {
+      mode: 'integral',
+      legend: { species: 'nH', mode: 'integral', cmap: 'tng_dusk', lo: 18.4, hi: 21.5, isLog: true, units: 'cm^-2' },
+      explorerLegends: {
+        density: { species: 'nH', mode: 'integral', cmap: 'tng_dusk', lo: 18.4, hi: 21.5, isLog: true, units: 'cm^-2' },
+        metals: { species: 'Z', mode: 'integral', cmap: 'viridis', lo: -1.1, hi: 0.25, isLog: true, units: 'Zsun' },
+        velocity: {
+          species: 'vlos',
+          mode: 'integral',
+          cmap: 'tng_vel',
+          lo: -200,
+          hi: 200,
+          isLog: false,
+          units: 'km/s',
+          signed: true,
+          words: ['toward you', 'away from you'] as [string, string],
+        },
+        magnetic: { species: 'Bmag', mode: 'integral', cmap: 'inferno', lo: -2.0, hi: 1.5, isLog: true, units: 'uG' },
+      },
+    };
+
+    const density = buildLayerLegendReadout('density', view);
+    assert.equal(density.hasData, true);
+    assert.equal(density.gradient, cssGradient('tng_dusk'));
+    assert.equal(density.lowLabel, '18.4');
+    assert.equal(density.highLabel, '21.5');
+    assert.equal(density.unitLabel, 'log₁₀ cm⁻²');
+
+    const metals = buildLayerLegendReadout('metals', view);
+    assert.equal(metals.gradient, cssGradient('viridis'));
+    assert.equal(metals.lowLabel, '−1.1');
+    assert.equal(metals.highLabel, '0.25');
+    assert.equal(metals.unitLabel, 'log₁₀ Z\u2299');
+
+    const velocity = buildLayerLegendReadout('velocity', view);
+    assert.equal(velocity.gradient, cssGradient('tng_vel'));
+    assert.equal(velocity.lowLabel, '−200');
+    assert.equal(velocity.highLabel, '+200');
+    assert.equal(velocity.unitLabel, 'km/s');
+    assert.match(velocity.tooltip, /toward you to away from you/);
+
+    const magnetic = buildLayerLegendReadout('magnetic', view);
+    assert.equal(magnetic.unitLabel, 'log₁₀ μG');
+
+    // Live view.legend overrides per-layer default when the active species belongs to the layer (e.g. auto-range).
+    const liveZoom = resolveLayerLegend('metals', {
+      ...view,
+      legend: { species: 'Z', mode: 'integral', cmap: 'plasma', lo: -0.8, hi: 0.1, isLog: true, units: 'Zsun' },
+    });
+    assert.equal(liveZoom?.lo, -0.8);
+    assert.equal(liveZoom?.hi, 0.1);
+
+    // Before the iframe reports rules, no fake CSS gradient or qualitative labels are invented.
+    const empty = buildLayerLegendReadout('density', null);
+    assert.equal(empty.hasData, false);
+    assert.equal(empty.gradient, '');
+    assert.equal(empty.lowLabel, '—');
+    assert.equal(empty.highLabel, '—');
+    assert.equal(empty.unitLabel, '');
+    assert.equal(formatPrettyUnits('erg s^-1 cm^-2 arcsec^-2'), 'erg s⁻¹ cm⁻² arcsec⁻²');
+
+    const hud = read('components/ExplorerHud.ts');
+    assert.doesNotMatch(hud, /Wispy Outer Halo|Dense Star-Forming Clouds|linear-gradient\(/, 'no hardcoded qualitative legend or CSS gradient');
+    for (const portal of ['cgm', 'icm', 'igm', 'ism']) {
+      const v3d = read(`../../portals/${portal}/js/viewer3d.js`);
+      assert.match(v3d, /function getFieldLegend\(/, `${portal} viewer3d.js must expose getFieldLegend`);
+    }
+    const u3d = read('../../portals/unified3d/index.html');
+    assert.match(u3d, /explorerLegends:/, 'unified3d must include per-layer explorerLegends in cgs:view3d-rules');
+  });
+
+  it('builds a live background-jobs HUD chip when jobs are running or the drawer is open', () => {
+    const baseSnap: Pick<ActivitySnapshot, 'isOpen' | 'totalActiveCount' | 'archiveDownloads' | 'agentTasks'> = {
+      isOpen: false,
+      totalActiveCount: 0,
+      archiveDownloads: [],
+      agentTasks: [],
+    };
+    assert.equal(buildActivityChipReadout(baseSnap).visible, false);
+    assert.deepEqual(
+      {
+        visible: buildActivityChipReadout({ ...baseSnap, isOpen: true }).visible,
+        label: buildActivityChipReadout({ ...baseSnap, isOpen: true }).label,
+      },
+      { visible: true, label: 'Activity' },
+    );
+
+    const oneTask = buildActivityChipReadout({
+      ...baseSnap,
+      totalActiveCount: 1,
+      agentTasks: [
+        {
+          id: 't1',
+          title: 'Voigt batch fit',
+          status: 'running',
+          progress: 64,
+          skillId: null,
+          automationId: null,
+          summary: 'Fitting O VI',
+          updatedAtMs: 1000,
+        },
+      ],
+    });
+    assert.equal(oneTask.visible, true);
+    assert.equal(oneTask.busy, true);
+    assert.equal(oneTask.progressPct, 64);
+    assert.equal(oneTask.label, 'Voigt batch fit (64%)');
+
+    const oneArchive = buildActivityChipReadout({
+      ...baseSnap,
+      totalActiveCount: 1,
+      archiveDownloads: [
+        {
+          jobId: 'a1',
+          filename: 'tng50_snap99.hdf5',
+          sim: 'TNG50-1',
+          snapshot: 99,
+          zTag: null,
+          status: 'downloading',
+          bytesDownloaded: 50,
+          totalBytes: 100,
+          progressPct: 50,
+          cacheHit: false,
+          error: null,
+          updatedAtMs: 1000,
+        },
+      ],
+    });
+    assert.equal(oneArchive.label, 'TNG50-1 (50%)');
+    assert.equal(oneArchive.progressPct, 50);
+
+    const multi = buildActivityChipReadout({ ...baseSnap, totalActiveCount: 2 });
+    assert.equal(multi.label, '2 active jobs');
+
+    const hud = read('components/ExplorerHud.ts');
+    assert.match(hud, /data-action="toggle-activity"/);
+    assert.match(hud, /this\.unsubActivity\s*=\s*activityStore\.subscribe\(/);
+    assert.match(hud, /this\.clearActivityPollTimer\(\)/);
+  });
+
+  it('gives the object picker proper listbox/option ARIA, keyboard navigation, Escape focus return, and shows Settings in explorer header', () => {
+    assert.equal(nextPickerOptionIndex(-1, 6, 'ArrowDown'), 0);
+    assert.equal(nextPickerOptionIndex(5, 6, 'ArrowDown'), 0);
+    assert.equal(nextPickerOptionIndex(0, 6, 'ArrowUp'), 5);
+    assert.equal(nextPickerOptionIndex(2, 6, 'Home'), 0);
+    assert.equal(nextPickerOptionIndex(2, 6, 'End'), 5);
+
+    const hud = read('components/ExplorerHud.ts');
+    assert.match(hud, /id="exp-picker-listbox"[^>]*role="listbox"/);
+    assert.match(hud, /aria-controls="exp-picker-listbox"/);
+    assert.match(hud, /role="option"\s+aria-selected="false"\s+class="exp-picker-item"/);
+    assert.match(hud, /ev\.key !== 'Escape' \|\| !this\.pickerOpen/);
+    assert.match(hud, /this\.setPickerOpen\(false,\s*\{\s*restoreFocus:\s*true\s*\}\)/);
+    assert.match(hud, /this\.pickerTriggerEl\.focus\(\{\s*preventScroll:\s*true\s*\}\)/);
+
+    const header = read('components/TopHeader.ts');
+    assert.match(header, /header-explorer-settings[^>]*data-cmd="open-settings"/);
+    const shellCss = read('styles/explorer-mode-shell.css');
+    assert.match(shellCss, /\[data-ui-mode='explorer'\] \.top-header \.header-explorer-settings\s*\{\s*display:\s*inline-flex !important;/);
+    assert.doesNotMatch(shellCss, /\[data-action='open-settings'\]/);
+  });
+
+  it('dispatches cgs:spectra-cast on reconvolve, SALSA, imported, and archive spectra updates as well as castRay', () => {
+    const pane = read('components/SpectraPane.ts');
+    assert.match(pane, /private emitSpectraCast\(/);
+    assert.match(pane, /private reconvolveSpectra\([\s\S]*?if \(opts\?\.emit !== false\) \{\s*this\.emitSpectraCast\(st\.activeObject\.id\);\s*\}/);
+    assert.match(pane, /loadExternalSalsaSpectrum[\s\S]*?if \(converted\.length > 0\) \{\s*this\.emitSpectraCast\(st\.activeObject\.id/);
+    assert.match(pane, /loadImportedSpectrumTable[\s\S]*?this\.emitSpectraCast\(st\.activeObject\.id/);
+    assert.match(pane, /loadObservedArchiveSpectrum[\s\S]*?this\.emitSpectraCast\(st\.activeObject\.id/);
   });
 });
