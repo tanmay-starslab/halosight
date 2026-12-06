@@ -38,6 +38,11 @@ const FFT_MAX_CACHED_LEN: usize = 1 << 16;
 /// Maximum total bytes of cached FFT kernel spectra retained per thread.
 const FFT_KERNEL_CACHE_MAX_BYTES: usize = 4 * 1024 * 1024;
 
+/// Maximum kernel half-width in grid pixels used by [`CosLsf::convolve_into`] and `LsfPlan`
+/// so narrow windows (`n < radius`) do not drop opposite-edge wing weight while still bounding
+/// memory for pathological `dv_kms`.
+pub(crate) const MAX_CONVOLVE_RADIUS: usize = 1 << 14;
+
 /// Instrument line spread function used in place of the Gaussian `c/R` kernel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -91,9 +96,36 @@ impl CosLsf {
     /// Whether `lambda_a` lies inside this grating's tabulated wavelength columns
     /// (G130M/1291: 1134-1430 A, G160M/1611: 1420-1782 A). Outside, [`Self::kernel`] would
     /// clamp to the edge column, so callers with observed-frame wavelengths should gate on this.
+    ///
+    /// Note that each COS FUV cenwave also has an unilluminated detector segment gap
+    /// ([`Self::segment_gap_a`]: 1274-1310 A for G130M/1291, 1580-1617 A for G160M/1611) across
+    /// which [`Self::kernel`] interpolates linearly; callers can check [`Self::in_segment_gap`]
+    /// to warn when an observed line falls inside the gap.
     pub fn table_covers(self, lambda_a: f64) -> bool {
+        if !lambda_a.is_finite() {
+            return false;
+        }
         let wl = &self.table().wavelengths;
         (wl[0]..=wl[wl.len() - 1]).contains(&lambda_a)
+    }
+
+    /// Observed wavelength range `(lo_a, hi_a)` [A] of the COS FUVB/FUVA detector segment gap
+    /// for this cenwave (G130M/1291: 1274-1310 A, G160M/1611: 1580-1617 A).
+    pub fn segment_gap_a(self) -> (f64, f64) {
+        match self {
+            CosLsf::CosG130mLp4 => (1274.0, 1310.0),
+            CosLsf::CosG160mLp4 => (1580.0, 1617.0),
+        }
+    }
+
+    /// Whether observed wavelength `lambda_a` [A] falls strictly inside the COS FUVB/FUVA
+    /// detector segment gap for this grating/cenwave.
+    pub fn in_segment_gap(self, lambda_a: f64) -> bool {
+        if !lambda_a.is_finite() {
+            return false;
+        }
+        let (lo, hi) = self.segment_gap_a();
+        lambda_a > lo && lambda_a < hi
     }
 
     fn table(self) -> &'static LsfTable {
@@ -119,6 +151,9 @@ impl CosLsf {
     /// The radius is capped at `max_radius` grid pixels (the wings beyond are truncated and the
     /// kernel renormalised), so a tiny `dv_kms` cannot request an unbounded allocation.
     pub fn kernel(self, lambda_a: f64, dv_kms: f64, max_radius: usize) -> Vec<f64> {
+        if !lambda_a.is_finite() || !(dv_kms > 0.0 && dv_kms.is_finite()) {
+            return vec![1.0];
+        }
         let t = self.table();
         let wl = &t.wavelengths;
         let lam = lambda_a.clamp(wl[0], wl[wl.len() - 1]);
@@ -166,6 +201,9 @@ impl CosLsf {
             sum += w;
             prev_area = next_area;
         }
+        if !(sum > 0.0 && sum.is_finite()) {
+            return vec![1.0];
+        }
         let inv_sum = 1.0 / sum;
         for w in &mut kernel {
             *w *= inv_sum;
@@ -175,7 +213,10 @@ impl CosLsf {
 
     /// Kernel half-width in grid pixels for `lambda_a`, `dv_kms`, capped by `max_radius`.
     #[inline]
-    fn kernel_radius(self, lambda_a: f64, dv_kms: f64, max_radius: usize) -> usize {
+    pub(crate) fn kernel_radius(self, lambda_a: f64, dv_kms: f64, max_radius: usize) -> usize {
+        if !lambda_a.is_finite() || !(dv_kms > 0.0 && dv_kms.is_finite()) {
+            return 0;
+        }
         let t = self.table();
         let wl = &t.wavelengths;
         let lam = lambda_a.clamp(wl[0], wl[wl.len() - 1]);
@@ -186,13 +227,13 @@ impl CosLsf {
     }
 
     /// Whether [`Self::convolve`] uses the cached radix-2 FFT path for a grid of `n` pixels
-    /// with spacing `dv_kms` at rest wavelength `lambda_a`.
+    /// with spacing `dv_kms` at observed wavelength `lambda_a`.
     #[inline]
     pub(crate) fn uses_fft(self, n: usize, dv_kms: f64, lambda_a: f64) -> bool {
         if n < 3 || !(dv_kms > 0.0 && dv_kms.is_finite()) || !lambda_a.is_finite() {
             return false;
         }
-        let radius = self.kernel_radius(lambda_a, dv_kms, n);
+        let radius = self.kernel_radius(lambda_a, dv_kms, MAX_CONVOLVE_RADIUS);
         should_use_fft(n, radius)
     }
 
@@ -217,13 +258,16 @@ impl CosLsf {
             out.copy_from_slice(flux);
             return;
         }
-        // Edge padding makes offsets beyond n pixels redundant, so n bounds the kernel.
-        let radius = self.kernel_radius(lambda_a, dv_kms, n);
+        // Keep the full tabulated COS kernel radius (capped only by `MAX_CONVOLVE_RADIUS`)
+        // instead of clamping to `n`, because when `flux[0] != flux[n - 1]` on a narrow
+        // window, offsets `|k| > n` still weight the opposite boundary value rather than
+        // being renormalized onto the core.
+        let radius = self.kernel_radius(lambda_a, dv_kms, MAX_CONVOLVE_RADIUS);
         if should_use_fft(n, radius) && flux.iter().all(|v| v.is_finite()) {
             self.convolve_fft_cached_into(flux, dv_kms, lambda_a, radius, out);
             return;
         }
-        let kernel = self.kernel(lambda_a, dv_kms, n);
+        let kernel = self.kernel(lambda_a, dv_kms, MAX_CONVOLVE_RADIUS);
         let actual_radius = kernel.len() / 2;
         convolve_direct_with_kernel_into(flux, &kernel, actual_radius, out);
     }
@@ -252,7 +296,7 @@ impl CosLsf {
             let mut cache_ref = cell.borrow_mut();
             let cache = &mut *cache_ref;
             let entry = cache.get_or_insert(key, || {
-                let kernel = self.kernel(lambda_a, dv_kms, n);
+                let kernel = self.kernel(lambda_a, dv_kms, MAX_CONVOLVE_RADIUS);
                 let actual_radius = kernel.len() / 2;
                 debug_assert_eq!(actual_radius, radius);
                 let actual_fft_len = (n + 2 * actual_radius).next_power_of_two();
@@ -277,7 +321,7 @@ impl CosLsf {
         out: &mut [f64],
     ) {
         let n = flux.len();
-        let kernel = self.kernel(lambda_a, dv_kms, n);
+        let kernel = self.kernel(lambda_a, dv_kms, MAX_CONVOLVE_RADIUS);
         let actual_radius = kernel.len() / 2;
         debug_assert_eq!(actual_radius, radius);
         let fft_len = (n + 2 * actual_radius).next_power_of_two();
@@ -298,7 +342,11 @@ impl CosLsf {
     }
 
     /// FWHM of the tabulated core [km/s] at `lambda_a` (wings excluded).
+    /// Returns `f64::NAN` if `lambda_a` is non-finite.
     pub fn fwhm_kms(self, lambda_a: f64) -> f64 {
+        if !lambda_a.is_finite() {
+            return f64::NAN;
+        }
         let dv = 0.05;
         let k = self.kernel(lambda_a, dv, 1 << 16);
         let peak = k.iter().cloned().fold(0.0, f64::max);
@@ -892,7 +940,7 @@ mod tests {
 
         for &(lsf, lam, dv, n, expect_fft) in cases {
             let radius = lsf.kernel_radius(lam, dv, n);
-            let kernel = lsf.kernel(lam, dv, n);
+            let kernel = lsf.kernel(lam, dv, MAX_CONVOLVE_RADIUS);
             assert_eq!(radius, kernel.len() / 2, "radius mismatch for {lsf:?} lam={lam} dv={dv}");
             assert_eq!(
                 should_use_fft(n, radius),
@@ -946,7 +994,7 @@ mod tests {
             let lsf = CosLsf::CosG130mLp4;
             let lam = 1260.4;
             let flux = synthetic_asymmetric_flux(n);
-            let kernel = lsf.kernel(lam, dv, n);
+            let kernel = lsf.kernel(lam, dv, MAX_CONVOLVE_RADIUS);
             let ref_out = convolve_reference(&flux, &kernel);
             let got = lsf.convolve(&flux, dv, lam);
 
@@ -1377,6 +1425,75 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn kernel_and_fwhm_guard_non_finite_and_non_positive_inputs() {
+        for lsf in [CosLsf::CosG130mLp4, CosLsf::CosG160mLp4] {
+            assert_eq!(lsf.kernel(f64::NAN, 2.0, 256), vec![1.0]);
+            assert_eq!(lsf.kernel(f64::INFINITY, 2.0, 256), vec![1.0]);
+            assert_eq!(lsf.kernel(1215.67, 0.0, 256), vec![1.0]);
+            assert_eq!(lsf.kernel(1215.67, -2.0, 256), vec![1.0]);
+            assert_eq!(lsf.kernel(1215.67, f64::NAN, 256), vec![1.0]);
+            assert_eq!(lsf.kernel(1215.67, f64::INFINITY, 256), vec![1.0]);
+            assert!(lsf.fwhm_kms(f64::NAN).is_nan());
+            assert!(lsf.fwhm_kms(f64::INFINITY).is_nan());
+            assert!(!lsf.table_covers(f64::NAN));
+            assert!(!lsf.in_segment_gap(f64::NAN));
+        }
+    }
+
+    #[test]
+    fn segment_gap_metadata_matches_cos_fuv_tables() {
+        assert_eq!(CosLsf::CosG130mLp4.segment_gap_a(), (1274.0, 1310.0));
+        assert_eq!(CosLsf::CosG160mLp4.segment_gap_a(), (1580.0, 1617.0));
+
+        // O I 1302.17 A at z = 0 falls inside the G130M/1291 FUVB/FUVA detector gap.
+        assert!(CosLsf::CosG130mLp4.in_segment_gap(1302.1685));
+        assert!(!CosLsf::CosG130mLp4.in_segment_gap(1274.0));
+        assert!(!CosLsf::CosG130mLp4.in_segment_gap(1310.0));
+        assert!(!CosLsf::CosG130mLp4.in_segment_gap(1215.6701));
+
+        // G160M/1611 gap covers 1580..1617 A.
+        assert!(CosLsf::CosG160mLp4.in_segment_gap(1600.0));
+        assert!(!CosLsf::CosG160mLp4.in_segment_gap(1580.0));
+        assert!(!CosLsf::CosG160mLp4.in_segment_gap(1617.0));
+        assert!(!CosLsf::CosG160mLp4.in_segment_gap(1548.2040));
+    }
+
+    #[test]
+    fn narrow_window_preserves_full_opposite_edge_weight_when_edges_differ() {
+        // On a +-100 km/s window (n = 101, dv = 2 km/s), the full COS G130M kernel has
+        // radius ~200 > n. When flux[0] != flux[n - 1], clamping max_radius to n would drop
+        // |k| > n weight on the opposite boundary and bias out[0] by ~0.95%.
+        let lsf = CosLsf::CosG130mLp4;
+        let lam = 1215.67;
+        let dv = 2.0;
+        let n = 101usize;
+        let mut flux = vec![1.0_f64; n];
+        for (i, slot) in flux.iter_mut().enumerate() {
+            if i < 20 {
+                *slot = 0.0;
+            }
+        }
+        let got = lsf.convolve(&flux, dv, lam);
+        let full_k = lsf.kernel(lam, dv, MAX_CONVOLVE_RADIUS);
+        let r = (full_k.len() / 2) as isize;
+        assert!(
+            (r as usize) > n,
+            "test requires full COS kernel radius ({r}) > n ({n})"
+        );
+        for (i, &g) in got.iter().enumerate() {
+            let mut expected = 0.0_f64;
+            for (j, &kw) in full_k.iter().enumerate() {
+                let src = (i as isize - (j as isize - r)).clamp(0, (n - 1) as isize) as usize;
+                expected += flux[src] * kw;
+            }
+            assert!(
+                (g - expected).abs() < 1e-12,
+                "narrow-window pixel {i}: got {g}, expected {expected}"
+            );
         }
     }
 }

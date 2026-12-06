@@ -2745,6 +2745,7 @@ export async function castSightlineRay(params: {
   rayEndpoints?: { p0: [number, number, number]; p1: [number, number, number] } | null;
   model?: 'c17-fg11' | 'c23-fg20';
   bypassLsf?: boolean;
+  zObs?: number;
   signal?: AbortSignal;
 }): Promise<CastSightlineResult> {
   const {
@@ -2758,6 +2759,7 @@ export async function castSightlineRay(params: {
     rayEndpoints,
     model,
     bypassLsf = false,
+    zObs,
     signal,
   } = params;
   const t0 = performance.now();
@@ -2857,6 +2859,12 @@ export async function castSightlineRay(params: {
           ...(!bypassLsf && controls.uvLsf && (controls.bandFilter === 'ALL' || controls.bandFilter === 'UV')
             ? { lsf: controls.uvLsf }
             : {}),
+          redshift:
+            typeof zObs === 'number' && Number.isFinite(zObs) && zObs > 0
+              ? zObs
+              : Number.isFinite(object.redshift) && object.redshift > 0
+                ? object.redshift
+                : 0,
           snr: controls.snr,
           noise_seed: 42,
           run_voigt_fit: false,
