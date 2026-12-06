@@ -69,4 +69,4 @@ abstract: >-
   kinematics, supernova/kilonova/TDE/GRB multi-messenger modeling, pure-Rust
   Arrow IPC columnar catalog streams, tamper-evident .cgsproj.json
   reproducible project bundles, and IVOA VOTable/SAMP interoperability across
-  11 hosted simulation suites (901 objects) and local cosmological snapshots.
+  23 hosted simulation suites (901 objects) and local cosmological snapshots.
