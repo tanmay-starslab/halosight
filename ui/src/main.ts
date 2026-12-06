@@ -2611,7 +2611,11 @@ function bootstrap(): () => void {
       redshift: obj.redshift,
       bKpc,
       activeField: st.renderMode === 'emission' ? `SB_${st.activeEmissionLine}` : st.activeField,
-      apiBase: API_BASE,
+      apiBase:
+        API_BASE ||
+        (typeof window !== 'undefined' && window.location?.origin && window.location.origin !== 'null'
+          ? window.location.origin
+          : 'http://127.0.0.1:8790'),
     };
   };
 

@@ -285,6 +285,249 @@ for item in payload:
     assert.equal(docsHtml.includes('jupyter_widget('), false);
   });
 
+  it('defaults exported Python apiBase to 8790 (never 8795) and matches Rust request/response struct fields across all endpoints', () => {
+    const defaultPy = exportWorkflowPython('cgm-absorber-paper');
+    assert.ok(defaultPy.includes('API_BASE = "http://127.0.0.1:8790"'));
+    assert.equal(defaultPy.includes('8795'), false);
+
+    const repoRoot = resolve(process.cwd(), '..');
+    const mainSrc = readFileSync(resolve(process.cwd(), 'src', 'main.ts'), 'utf8');
+    assert.equal(mainSrc.includes('8795'), false, 'main.ts must not reference stale port 8795');
+
+    // Verify every api_post/api_get request payload key and response .get(...) key against Rust struct definitions
+    const endpointSchemas: Record<
+      string,
+      { reqStruct?: { file: string; name: string }; respStructs: Array<{ file: string; name: string }> }
+    > = {
+      '/api/spectra/blind-find': {
+        reqStruct: { file: 'crates/cgs-core/src/blind_finder.rs', name: 'BlindFindRequest' },
+        respStructs: [
+          { file: 'crates/cgs-core/src/blind_finder.rs', name: 'BlindFindResult' },
+          { file: 'crates/cgs-core/src/blind_finder.rs', name: 'AutoDeblendResult' },
+        ],
+      },
+      '/api/bayesian/infer': {
+        reqStruct: { file: 'crates/cgs-core/src/bayesian_absorber.rs', name: 'BayesianInferRequest' },
+        respStructs: [{ file: 'crates/cgs-core/src/bayesian_absorber.rs', name: 'BayesianInferResult' }],
+      },
+      '/api/vo/votable': {
+        reqStruct: { file: 'crates/cgs-server/src/vo_api.rs', name: 'VotableExportRequest' },
+        respStructs: [{ file: 'crates/cgs-server/src/vo_api.rs', name: 'VotableJsonResponse' }],
+      },
+      '/api/import/formats': {
+        respStructs: [{ file: 'crates/cgs-core/src/universal_import.rs', name: 'ImportFormatsCatalog' }],
+      },
+      '/api/volume/svo-manifest': {
+        reqStruct: { file: 'crates/cgs-server/src/svo_api.rs', name: 'SvoManifestRequest' },
+        respStructs: [{ file: 'crates/cgs-server/src/svo_api.rs', name: 'SvoManifestResponse' }],
+      },
+      '/api/perf/telemetry': {
+        respStructs: [{ file: 'crates/cgs-server/src/perf_api.rs', name: 'PerfTelemetryResponse' }],
+      },
+      '/api/dm-halos/analyze': {
+        reqStruct: { file: 'crates/cgs-server/src/dm_halos_api.rs', name: 'DmHaloApiRequest' },
+        respStructs: [
+          { file: 'crates/cgs-server/src/dm_halos_api.rs', name: 'DmHaloApiResponse' },
+          { file: 'crates/cgs-core/src/dm_halos.rs', name: 'DmHaloAnalysisResult' },
+        ],
+      },
+      '/api/substructure/analyze': {
+        reqStruct: { file: 'crates/cgs-server/src/substructure_api.rs', name: 'SubstructureApiRequest' },
+        respStructs: [
+          { file: 'crates/cgs-core/src/substructure.rs', name: 'SubstructureAnalysisResult' },
+          { file: 'crates/cgs-core/src/substructure.rs', name: 'PlaneOfSatellitesResult' },
+        ],
+      },
+      '/api/chem/evolve': {
+        reqStruct: { file: 'crates/cgs-core/src/chem_evo.rs', name: 'ChemEvoRequest' },
+        respStructs: [
+          { file: 'crates/cgs-core/src/chem_evo.rs', name: 'ChemEvoResult' },
+          { file: 'crates/cgs-core/src/chem_evo.rs', name: 'MetalBudgetResult' },
+        ],
+      },
+      '/api/igm/lya-p1d': {
+        reqStruct: { file: 'crates/cgs-server/src/igm_eor_api.rs', name: 'LyaP1dApiRequest' },
+        respStructs: [{ file: 'crates/cgs-core/src/igm_eor.rs', name: 'LyaForestResult' }],
+      },
+      '/api/lya-mcrt/run-shell': {
+        reqStruct: { file: 'crates/cgs-core/src/lya_mcrt.rs', name: 'LyaShellRequest' },
+        respStructs: [{ file: 'crates/cgs-core/src/lya_mcrt.rs', name: 'LyaMcrtResult' }],
+      },
+      '/api/frb/macquart': {
+        reqStruct: { file: 'crates/cgs-core/src/frb_tomography.rs', name: 'MacquartRequest' },
+        respStructs: [{ file: 'crates/cgs-core/src/frb_tomography.rs', name: 'MacquartAnalysisResult' }],
+      },
+      '/api/xrism/spectrum': {
+        respStructs: [{ file: 'crates/cgs-core/src/xrism_sz.rs', name: 'XrismSpectrumResult' }],
+      },
+      '/api/agn/reverberation': {
+        reqStruct: { file: 'crates/cgs-server/src/agn_smbh_api.rs', name: 'AgnReverberationApiRequest' },
+        respStructs: [{ file: 'crates/cgs-core/src/agn_smbh.rs', name: 'ReverberationResult' }],
+      },
+      '/api/gw/analyze': {
+        reqStruct: { file: 'crates/cgs-server/src/gw_smbh_api.rs', name: 'GwAnalyzeApiRequest' },
+        respStructs: [{ file: 'crates/cgs-core/src/gw_smbh.rs', name: 'GwSmbhAnalysisResult' }],
+      },
+      '/api/starforge/analyze': {
+        reqStruct: { file: 'crates/cgs-core/src/starforge_gmc.rs', name: 'StarforgeAnalyzeRequest' },
+        respStructs: [{ file: 'crates/cgs-core/src/starforge_gmc.rs', name: 'StarforgeAnalyzeResult' }],
+      },
+      '/api/mhd/analyze': {
+        respStructs: [
+          { file: 'crates/cgs-core/src/mhd_topology.rs', name: 'MhdAnalysisResult' },
+          { file: 'crates/cgs-core/src/mhd_topology.rs', name: 'TurbulenceResult' },
+        ],
+      },
+      '/api/outflows/analyze': {
+        respStructs: [
+          { file: 'crates/cgs-core/src/outflows.rs', name: 'OutflowsAnalysisResult' },
+          { file: 'crates/cgs-core/src/outflows.rs', name: 'LoadingProfileResult' },
+        ],
+      },
+      '/api/proto-disk/synthesize': {
+        reqStruct: { file: 'crates/cgs-server/src/proto_disk_api.rs', name: 'ProtoDiskApiRequest' },
+        respStructs: [{ file: 'crates/cgs-core/src/proto_disk.rs', name: 'ProtoDiskResult' }],
+      },
+      '/api/exoplanet/analyze': {
+        reqStruct: { file: 'crates/cgs-server/src/exoplanet_api.rs', name: 'ExoplanetApiRequest' },
+        respStructs: [{ file: 'crates/cgs-core/src/exoplanet_spec.rs', name: 'ExoplanetSpecResult' }],
+      },
+      '/api/project/templates': {
+        respStructs: [{ file: 'crates/cgs-server/src/project_api.rs', name: 'ProjectTemplatesApiResponse' }],
+      },
+      '/api/neutron-star/analyze': {
+        reqStruct: { file: 'crates/cgs-server/src/neutron_star_api.rs', name: 'NeutronStarApiRequest' },
+        respStructs: [{ file: 'crates/cgs-core/src/neutron_star.rs', name: 'NeutronStarResult' }],
+      },
+      '/api/transients/lightcurve': {
+        reqStruct: { file: 'crates/cgs-server/src/transients_api.rs', name: 'TransientsLightcurveApiRequest' },
+        respStructs: [{ file: 'crates/cgs-core/src/transients.rs', name: 'TransientLightcurveResult' }],
+      },
+      '/api/xray-binary/analyze': {
+        reqStruct: { file: 'crates/cgs-server/src/xray_binary_api.rs', name: 'XrayBinaryApiRequest' },
+        respStructs: [{ file: 'crates/cgs-core/src/xray_binary.rs', name: 'XrayBinaryResult' }],
+      },
+      '/api/cmb/analyze': {
+        reqStruct: { file: 'crates/cgs-server/src/cmb_api.rs', name: 'CmbAnalyzeApiRequest' },
+        respStructs: [
+          { file: 'crates/cgs-core/src/cmb_spectra.rs', name: 'CmbSpectraResult' },
+          { file: 'crates/cgs-core/src/cmb_spectra.rs', name: 'CmbAcousticGeometry' },
+        ],
+      },
+      '/api/reionization/analyze': {
+        reqStruct: { file: 'crates/cgs-server/src/reionization_api.rs', name: 'ReionizationApiRequest' },
+        respStructs: [{ file: 'crates/cgs-core/src/reionization.rs', name: 'ReionizationResult' }],
+      },
+      '/api/lss/analyze': {
+        reqStruct: { file: 'crates/cgs-server/src/lss_bao_api.rs', name: 'LssAnalyzeApiRequest' },
+        respStructs: [{ file: 'crates/cgs-core/src/lss_bao.rs', name: 'LssBaoResult' }],
+      },
+      '/api/cosmo-evo/analyze': {
+        reqStruct: { file: 'crates/cgs-server/src/cosmo_evo_api.rs', name: 'CosmoEvoApiRequest' },
+        respStructs: [{ file: 'crates/cgs-core/src/cosmo_evolution.rs', name: 'CosmoEvoResult' }],
+      },
+      '/api/galactic-dynamics/integrate': {
+        reqStruct: { file: 'crates/cgs-server/src/galactic_dynamics_api.rs', name: 'GalacticDynamicsApiRequest' },
+        respStructs: [
+          { file: 'crates/cgs-core/src/galactic_dynamics.rs', name: 'GalacticDynamicsResult' },
+          { file: 'crates/cgs-core/src/galactic_dynamics.rs', name: 'OrbitDiagnostics' },
+        ],
+      },
+      '/api/stellar-evo/analyze': {
+        reqStruct: { file: 'crates/cgs-server/src/stellar_evo_api.rs', name: 'StellarEvoApiRequest' },
+        respStructs: [{ file: 'crates/cgs-core/src/stellar_evo.rs', name: 'StellarEvoResult' }],
+      },
+    };
+
+    const extractStructFields = (relFile: string, structName: string): Set<string> => {
+      const text = readFileSync(resolve(repoRoot, relFile), 'utf8');
+      const m = new RegExp(`pub\\s+struct\\s+${structName}\\s*\\{([\\s\\S]*?)\\n\\}`, 'm').exec(text);
+      assert.ok(m, `Rust struct ${structName} not found in ${relFile}`);
+      const fields = new Set<string>();
+      for (const fm of m[1].matchAll(/pub\s+([a-zA-Z0-9_]+)\s*:/g)) {
+        fields.add(fm[1]);
+      }
+      return fields;
+    };
+
+    const inspectPy = `
+import ast, json, sys
+snippets = json.loads(sys.stdin.read())
+out = []
+for item in snippets:
+    tree = ast.parse(item["code"])
+    var_route = {}
+    calls = []
+    gets = []
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and isinstance(node.value, ast.Call) and isinstance(node.value.func, ast.Name):
+            fn = node.value.func.id
+            if fn in ("api_post", "api_get") and node.value.args and isinstance(node.value.args[0], ast.Constant):
+                route = node.value.args[0].value
+                req_keys = []
+                if fn == "api_post" and len(node.value.args) > 1 and isinstance(node.value.args[1], ast.Dict):
+                    for k in node.value.args[1].keys:
+                        if isinstance(k, ast.Constant) and isinstance(k.value, str):
+                            req_keys.append(k.value)
+                for tgt in node.targets:
+                    if isinstance(tgt, ast.Name):
+                        var_route[tgt.id] = route
+                calls.append({"route": route, "req_keys": req_keys})
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "get":
+            if node.args and isinstance(node.args[0], ast.Constant) and isinstance(node.args[0].value, str):
+                # Find root variable name if chained like x.get("a", {}).get("b")
+                cur = node.func.value
+                while isinstance(cur, ast.Call) and isinstance(cur.func, ast.Attribute):
+                    cur = cur.func.value
+                if isinstance(cur, ast.Name) and cur.id in var_route:
+                    gets.append({"route": var_route[cur.id], "key": node.args[0].value})
+    out.append({"id": item["id"], "calls": calls, "gets": gets})
+print(json.dumps(out))
+`;
+    const snippets = SCIENCE_WORKFLOWS.flatMap((wf) =>
+      wf.steps.map((s) => ({ id: `${wf.id}/${s.id}`, code: s.pythonSnippet })),
+    );
+    const parsedRaw = execFileSync('python3', ['-c', inspectPy], {
+      cwd: repoRoot,
+      input: JSON.stringify(snippets),
+      encoding: 'utf8',
+    });
+    const parsed = JSON.parse(parsedRaw) as Array<{
+      id: string;
+      calls: Array<{ route: string; req_keys: string[] }>;
+      gets: Array<{ route: string; key: string }>;
+    }>;
+
+    for (const item of parsed) {
+      for (const call of item.calls) {
+        const schema = endpointSchemas[call.route];
+        assert.ok(schema, `missing schema mapping in test for ${call.route} (${item.id})`);
+        if (call.req_keys.length > 0) {
+          assert.ok(schema.reqStruct, `missing reqStruct for ${call.route}`);
+          const allowedReq = extractStructFields(schema.reqStruct.file, schema.reqStruct.name);
+          for (const rk of call.req_keys) {
+            assert.ok(allowedReq.has(rk), `${item.id}: request key '${rk}' not in ${schema.reqStruct.name}`);
+          }
+        }
+      }
+      for (const g of item.gets) {
+        const schema = endpointSchemas[g.route];
+        assert.ok(schema, `missing schema mapping in test for ${g.route} (${item.id})`);
+        const allRespFields = new Set<string>();
+        for (const rs of schema.respStructs) {
+          for (const f of extractStructFields(rs.file, rs.name)) {
+            allRespFields.add(f);
+          }
+        }
+        assert.ok(
+          allRespFields.has(g.key),
+          `${item.id}: response key '${g.key}' not found in ${schema.respStructs.map((r) => r.name).join(' / ')}`,
+        );
+      }
+    }
+  });
+
   it('resolves deep-link ?workflow=<id> and ?workflow=<id>&step=<n> cleanly for all 10 IDs', () => {
     for (const wf of SCIENCE_WORKFLOWS) {
       const found = getWorkflowById(wf.id);
