@@ -568,7 +568,7 @@ export class XrismSzModal {
             <!-- Tab 1: XRISM Resolve Fe-K Microcalorimeter -->
             <section id="xrism-panel-spectrum" class="xrism-panel active" role="tabpanel" aria-labelledby="xrism-tab-spectrum" data-panel="spectrum">
               <div class="xrism-canvas-wrap xrism-spec-wrap">
-                <canvas class="xrism-canvas" data-canvas="spectrum"></canvas>
+                <canvas role="img" class="xrism-canvas" data-canvas="spectrum" aria-label="Xrism Sz spectrum plot"></canvas>
               </div>
               <div class="xrism-table-wrap">
                 <table class="xrism-table">
@@ -595,20 +595,20 @@ export class XrismSzModal {
                 <div class="xrism-canvas-card">
                   <div class="xrism-card-title">${formatMathHtml('Thermal SZ Compton-$y$ Map ($\\log_{10} y$)')}</div>
                   <div class="xrism-canvas-wrap xrism-map-wrap">
-                    <canvas class="xrism-canvas" data-canvas="tsz"></canvas>
+                    <canvas role="img" class="xrism-canvas" data-canvas="tsz" aria-label="Xrism Sz tsz plot"></canvas>
                   </div>
                 </div>
                 <div class="xrism-canvas-card">
                   <div class="xrism-card-title">${formatMathHtml('Kinematic SZ $\\Delta T_{\\rm kSZ}$ Map ($\\mu$K)')}</div>
                   <div class="xrism-canvas-wrap xrism-map-wrap">
-                    <canvas class="xrism-canvas" data-canvas="ksz"></canvas>
+                    <canvas role="img" class="xrism-canvas" data-canvas="ksz" aria-label="Xrism Sz ksz plot"></canvas>
                   </div>
                 </div>
               </div>
               <div class="xrism-canvas-card xrism-radial-card">
                 <div class="xrism-card-title">${formatMathHtml('Radial Compton-$y(R)$ vs Analytical $\\beta$-Model & $|\\Delta T_{\\rm kSZ}(R)|$')}</div>
                 <div class="xrism-canvas-wrap xrism-radial-wrap">
-                  <canvas class="xrism-canvas" data-canvas="sz-radial"></canvas>
+                  <canvas role="img" class="xrism-canvas" data-canvas="sz-radial" aria-label="Xrism Sz sz radial profile plot"></canvas>
                 </div>
               </div>
             </section>
@@ -619,13 +619,13 @@ export class XrismSzModal {
                 <div class="xrism-canvas-card">
                   <div class="xrism-card-title">${formatMathHtml('Enclosed Mass $M_{\\rm true}(r)$ vs Hydrostatic $M_{\\rm HSE}(r)$')}</div>
                   <div class="xrism-canvas-wrap xrism-tall-wrap">
-                    <canvas class="xrism-canvas" data-canvas="mass"></canvas>
+                    <canvas role="img" class="xrism-canvas" data-canvas="mass" aria-label="Xrism Sz mass plot"></canvas>
                   </div>
                 </div>
                 <div class="xrism-canvas-card">
                   <div class="xrism-card-title">${formatMathHtml('Hydrostatic Bias $1 - b(r)$ & Non-Thermal Support $P_{\\rm NT}/P_{\\rm tot}(r)$')}</div>
                   <div class="xrism-canvas-wrap xrism-tall-wrap">
-                    <canvas class="xrism-canvas" data-canvas="bias"></canvas>
+                    <canvas role="img" class="xrism-canvas" data-canvas="bias" aria-label="Xrism Sz bias plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -637,13 +637,13 @@ export class XrismSzModal {
                 <div class="xrism-canvas-card">
                   <div class="xrism-card-title">${formatMathHtml('$Y_{500}$–$M_{500}$ Scaling (Planck / ACT / SPT / XRISM)')}</div>
                   <div class="xrism-canvas-wrap xrism-bench-wrap">
-                    <canvas class="xrism-canvas" data-canvas="ym"></canvas>
+                    <canvas role="img" class="xrism-canvas" data-canvas="ym" aria-label="Xrism Sz ym plot"></canvas>
                   </div>
                 </div>
                 <div class="xrism-canvas-card">
                   <div class="xrism-card-title">${formatMathHtml('$L_X$–$T_X$ Scaling (REXCESS / eROSITA / XRISM)')}</div>
                   <div class="xrism-canvas-wrap xrism-bench-wrap">
-                    <canvas class="xrism-canvas" data-canvas="lxt"></canvas>
+                    <canvas role="img" class="xrism-canvas" data-canvas="lxt" aria-label="Xrism Sz lxt plot"></canvas>
                   </div>
                 </div>
               </div>

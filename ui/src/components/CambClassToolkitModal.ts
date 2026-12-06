@@ -618,8 +618,8 @@ export class CambClassToolkitModal {
     void this.runModel();
   }
 
-  public close(): void {
-    this.focusTrap?.deactivate();
+  public close(opts?: { silent?: boolean }): void {
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.isOpenState) return;
     this.isOpenState = false;
     this.cancelPendingWork();
@@ -789,13 +789,13 @@ export class CambClassToolkitModal {
                 <button type="button" class="camb-chip-btn" aria-pressed="false" data-cmb-ch="phiphi">Lensing &phi;&ndash;&phi;</button>
               </div>
               <div class="camb-canvas-wrap">
-                <canvas id="camb-cmb-canvas" class="camb-canvas"></canvas>
+                <canvas role="img" id="camb-cmb-canvas" class="camb-canvas" aria-label="Camb Class camb cmb plot"></canvas>
               </div>
             </div>
 
             <div id="camb-pane-pk" role="tabpanel" aria-labelledby="camb-tab-pk" style="display:none;">
               <div class="camb-canvas-wrap">
-                <canvas id="camb-pk-canvas" class="camb-canvas"></canvas>
+                <canvas role="img" id="camb-pk-canvas" class="camb-canvas" aria-label="Camb Class camb pk plot"></canvas>
               </div>
             </div>
 

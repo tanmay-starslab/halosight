@@ -17,7 +17,7 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { setDetectedOnlyBadge } from '../lib/engineLabel';
 export type GalaxIntegratorKind = 'yoshida4' | 'leapfrog';
 export type GalaxStreamMethod = 'chen25' | 'fardal15';
@@ -1218,9 +1218,9 @@ export class GalaxToolkitModal {
       this._bindRovingTablists();
   }
 
-  public close(): void {
+  public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     this.abortPendingRequests();
     this.openState = false;
     if (typeof document !== 'undefined') {
@@ -1439,21 +1439,21 @@ export class GalaxToolkitModal {
             </div>
 
             <div class="galax-tk-tabs" role="tablist" aria-label="galax views">
-              <button type="button" class="galax-tk-tab" role="tab" aria-selected="true" data-galax-tab="orbits">XY / RZ Orbit &amp; Stream</button>
-              <button type="button" class="galax-tk-tab" role="tab" aria-selected="false" data-galax-tab="conservation">Energy Drift &amp; Rotation Curve</button>
-              <button type="button" class="galax-tk-tab" role="tab" aria-selected="false" data-galax-tab="gradients">Autodiff Gradients</button>
-              <button type="button" class="galax-tk-tab" role="tab" aria-selected="false" data-galax-tab="export">Python / JAX &amp; Export</button>
+              <button type="button" class="galax-tk-tab" role="tab" tabindex="0" aria-selected="true" data-galax-tab="orbits">XY / RZ Orbit &amp; Stream</button>
+              <button type="button" class="galax-tk-tab" role="tab" tabindex="-1" aria-selected="false" data-galax-tab="conservation">Energy Drift &amp; Rotation Curve</button>
+              <button type="button" class="galax-tk-tab" role="tab" tabindex="-1" aria-selected="false" data-galax-tab="gradients">Autodiff Gradients</button>
+              <button type="button" class="galax-tk-tab" role="tab" tabindex="-1" aria-selected="false" data-galax-tab="export">Python / JAX &amp; Export</button>
             </div>
 
             <div class="galax-tk-panel active" data-galax-panel="orbits">
               <div class="galax-tk-canvas-row">
                 <div class="galax-tk-canvas-card">
                   <div class="galax-tk-canvas-title">Galactocentric XY Projection (Orbit + Leading/Trailing Stream)</div>
-                  <div class="galax-tk-canvas-wrap"><canvas class="galax-tk-canvas" data-galax-canvas="xy"></canvas></div>
+                  <div class="galax-tk-canvas-wrap"><canvas role="img" class="galax-tk-canvas" data-galax-canvas="xy" aria-label="Galax diagnostic plot"></canvas></div>
                 </div>
                 <div class="galax-tk-canvas-card">
                   <div class="galax-tk-canvas-title">Meridional RZ Projection (Cylindrical R vs Vertical z)</div>
-                  <div class="galax-tk-canvas-wrap"><canvas class="galax-tk-canvas" data-galax-canvas="rz"></canvas></div>
+                  <div class="galax-tk-canvas-wrap"><canvas role="img" class="galax-tk-canvas" data-galax-canvas="rz" aria-label="Galax diagnostic plot"></canvas></div>
                 </div>
               </div>
             </div>
@@ -1462,11 +1462,11 @@ export class GalaxToolkitModal {
               <div class="galax-tk-canvas-row">
                 <div class="galax-tk-canvas-card">
                   <div class="galax-tk-canvas-title">Symplectic Conservation: log<sub>10</sub>|&Delta;E/E<sub>0</sub>| and log<sub>10</sub>|&Delta;L<sub>z</sub>/L<sub>z,0</sub>|</div>
-                  <div class="galax-tk-canvas-wrap"><canvas class="galax-tk-canvas" data-galax-canvas="drift"></canvas></div>
+                  <div class="galax-tk-canvas-wrap"><canvas role="img" class="galax-tk-canvas" data-galax-canvas="drift" aria-label="Symplectic Conservation: log 10 |ΔE/E 0 | and log 10 |ΔL z /L z,0 | plot"></canvas></div>
                 </div>
                 <div class="galax-tk-canvas-card">
                   <div class="galax-tk-canvas-title">Composite Milky Way Rotation Curve v<sub>c</sub>(R)</div>
-                  <div class="galax-tk-canvas-wrap"><canvas class="galax-tk-canvas" data-galax-canvas="rotcurve"></canvas></div>
+                  <div class="galax-tk-canvas-wrap"><canvas role="img" class="galax-tk-canvas" data-galax-canvas="rotcurve" aria-label="Galax diagnostic plot"></canvas></div>
                 </div>
               </div>
             </div>
@@ -1474,7 +1474,7 @@ export class GalaxToolkitModal {
             <div class="galax-tk-panel" data-galax-panel="gradients">
               <div class="galax-tk-canvas-card">
                 <div class="galax-tk-canvas-title">Forward-Mode Analytic Parameter Sensitivities |&part;r/&part;M<sub>vir</sub>| and |&part;r/&part;R<sub>s</sub>|</div>
-                <div class="galax-tk-canvas-wrap"><canvas class="galax-tk-canvas" data-galax-canvas="grad"></canvas></div>
+                <div class="galax-tk-canvas-wrap"><canvas role="img" class="galax-tk-canvas" data-galax-canvas="grad" aria-label="Galax diagnostic plot"></canvas></div>
               </div>
               <table class="galax-tk-grad-table" data-galax-grad-table>
                 <thead>
@@ -1631,9 +1631,7 @@ export class GalaxToolkitModal {
     this.activeTab = tab;
     const root = this.backdrop;
     if (!root) return;
-    root.querySelectorAll<HTMLButtonElement>('[data-galax-tab]').forEach((btn) => {
-      btn.setAttribute('aria-selected', btn.dataset.galaxTab === tab ? 'true' : 'false');
-    });
+    syncRovingTablistState(Array.from(root.querySelectorAll<HTMLButtonElement>('[data-galax-tab]')), (btn) => btn.dataset.galaxTab === tab);
     root.querySelectorAll<HTMLElement>('[data-galax-panel]').forEach((panel) => {
       panel.classList.toggle('active', panel.dataset.galaxPanel === tab);
     });

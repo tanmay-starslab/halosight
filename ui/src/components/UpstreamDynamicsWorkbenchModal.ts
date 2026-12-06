@@ -522,8 +522,8 @@ export class UpstreamDynamicsWorkbenchModal {
     });
   }
 
-  public close(): void {
-    this.focusTrap?.deactivate();
+  public close(opts?: { silent?: boolean }): void {
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (this.overlay) {
       this.overlay.style.display = 'none';
       this.overlay.setAttribute('aria-hidden', 'true');
@@ -938,7 +938,7 @@ export class UpstreamDynamicsWorkbenchModal {
         ? `<pre style="flex:1;margin:0;padding:14px;border-radius:12px;background:#070c16;border:1px solid rgba(148,163,184,0.2);color:#e2e8f0;font-family:${UI_MONO};font-size:12px;line-height:1.55;overflow:auto;white-space:pre-wrap;">${escapeHtml(this.resultData?.reproducible_script ?? '# Run a workflow to generate the reproducible upstream Python script.')}</pre>`
         : `
       <div id="udw-canvas-wrap" style="position:relative;flex:1;min-height:320px;border-radius:12px;background:#070c16;border:1px solid rgba(148,163,184,0.2);overflow:hidden;">
-        <canvas id="udw-canvas" style="width:100%;height:100%;display:block;"></canvas>
+        <canvas role="img" id="udw-canvas" style="width:100%;height:100%;display:block;" aria-label="Upstream Dynamics Workbench udw plot"></canvas>
         ${
           this.activeTab === 'orbit'
             ? `<div style="position:absolute;top:10px;right:10px;display:flex;gap:6px;">

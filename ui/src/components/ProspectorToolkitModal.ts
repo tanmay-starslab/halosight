@@ -10,7 +10,7 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import {
   TOOLKIT_UPLOAD_WITH_HDF5_ACCEPT,
   exportToolkitCsv,
@@ -458,9 +458,9 @@ export class ProspectorToolkitModal {
     }
   }
 
-  public close(): void {
+  public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
     this.openState = false;
     this.el.hidden = true;
@@ -725,14 +725,14 @@ export class ProspectorToolkitModal {
             <div class="prospector-kpi-strip"></div>
 
             <div class="prospector-tabs" role="tablist" aria-label="Prospector Views">
-              <button type="button" role="tab" class="prospector-tab active" data-tab="sed" aria-selected="true">SED &amp; Residuals</button>
-              <button type="button" role="tab" class="prospector-tab" data-tab="sfh" aria-selected="false">SFH &amp; Posterior</button>
-              <button type="button" role="tab" class="prospector-tab" data-tab="script" aria-selected="false">run_prospector.py</button>
+              <button type="button" role="tab" tabindex="0" class="prospector-tab active" data-tab="sed" aria-selected="true">SED &amp; Residuals</button>
+              <button type="button" role="tab" tabindex="-1" class="prospector-tab" data-tab="sfh" aria-selected="false">SFH &amp; Posterior</button>
+              <button type="button" role="tab" tabindex="-1" class="prospector-tab" data-tab="script" aria-selected="false">run_prospector.py</button>
             </div>
 
             <div class="prospector-panel" data-panel="sed">
               <div class="prospector-canvas-wrap">
-                <canvas class="prospector-sed-canvas"></canvas>
+                <canvas role="img" class="prospector-sed-canvas" aria-label="Prospector diagnostic plot"></canvas>
                 <div class="prospector-hover-readout">Hover SED for wavelength and flux</div>
               </div>
               <div class="prospector-photometry-wrap"></div>
@@ -740,7 +740,7 @@ export class ProspectorToolkitModal {
 
             <div class="prospector-panel" data-panel="sfh" hidden>
               <div class="prospector-canvas-wrap prospector-sfh-wrap">
-                <canvas class="prospector-sfh-canvas"></canvas>
+                <canvas role="img" class="prospector-sfh-canvas" aria-label="Prospector diagnostic plot"></canvas>
               </div>
               <div class="prospector-posterior-wrap"></div>
             </div>
@@ -930,11 +930,7 @@ export class ProspectorToolkitModal {
 
   private setTab(tab: ProspectorTabId): void {
     this.activeTab = tab;
-    this.el.querySelectorAll<HTMLButtonElement>('.prospector-tab').forEach((btn) => {
-      const isActive = btn.dataset.tab === tab;
-      btn.classList.toggle('active', isActive);
-      btn.setAttribute('aria-selected', String(isActive));
-    });
+    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('.prospector-tab')), (btn) => btn.dataset.tab === tab);
     this.el.querySelectorAll<HTMLElement>('.prospector-panel').forEach((panel) => {
       panel.hidden = panel.dataset.panel !== tab;
     });
