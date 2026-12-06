@@ -348,7 +348,7 @@ describe('Wave 92A: Volume-to-2D yt ProjectionPlot & SlicePlot Parity', () => {
     assert.ok(src.includes('data-slot="yt-mode-select"'), 'FitsWorkspace must expose yt mode selector');
     assert.ok(src.includes('data-slot="slice-offset-slider"'), 'FitsWorkspace must expose slice offset slider');
     assert.ok(src.includes("volField === 'nH' ? primaryCube : fetchedWeightCube"), 'nH density_weighted must self-weight with primaryCube');
-    assert.ok(src.includes('this.ytMode,\n      );'), 'backend render fallback must forward this.ytMode');
+    assert.ok(src.includes('this.ytMode,\n        st.cloudyModel,\n      );'), 'backend render fallback must forward this.ytMode and st.cloudyModel');
     assert.ok(!/\btitle="/.test(src), 'FitsWorkspace must not use raw HTML title= attributes');
   });
 });
