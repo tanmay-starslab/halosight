@@ -19,10 +19,12 @@ use cgs_core::{
     ionization::IonId,
     projections::{
         export_projected_map_fits, gas_los_extent_kpc, project_multi_messenger_maps,
-        ProjectedMap, ProjectionCamera, ProjectionConfig, ProjectionMapKind, MAX_PROJECTION_MAPS,
+        try_project_multi_messenger_maps_with, ProjectedMap, ProjectionCamera, ProjectionConfig,
+        ProjectionMapKind, MAX_PROJECTION_MAPS,
     },
     raycast::{RaySpec, SpatialIndex},
     snapshot::GasSnapshot,
+    sph_deposit::Deposition,
     xray::{
         extract_beam_cells, synthesize_xray_microcalorimeter, XrayInstrument, XrayLineComplex,
         XrayLineMarker, XraySynthesisConfig, KPC3_TO_CM3, MSUN_G, M_P_G, X_HYDROGEN,
@@ -172,6 +174,9 @@ pub struct ProjectionMapRequest {
     pub up: Option<[f64; 3]>,
     #[serde(default)]
     pub los: Option<[f64; 3]>,
+    /// Kernel deposition: `fast` (default), `exact_cubic` or `exact_wendland`.
+    #[serde(default)]
+    pub deposition: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -181,6 +186,7 @@ pub struct ProjectionMapResponse {
     pub num_cells: usize,
     pub size: usize,
     pub view: String,
+    pub deposition: String,
     pub half_extent_kpc: f64,
     pub pixel_scale_kpc: f64,
     pub redshift: f64,
@@ -212,6 +218,9 @@ pub struct ProjectionFitsRequest {
     pub up: Option<[f64; 3]>,
     #[serde(default)]
     pub los: Option<[f64; 3]>,
+    /// Kernel deposition: `fast` (default), `exact_cubic` or `exact_wendland`.
+    #[serde(default)]
+    pub deposition: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -313,6 +322,16 @@ pub async fn projections_map_handler(
     };
 
     let size = req.size.unwrap_or(256).clamp(32, 512);
+    let dep_name = req.deposition.as_deref().unwrap_or("fast");
+    let Some(deposition) = Deposition::from_name(dep_name) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("Unsupported deposition '{dep_name}' (fast, exact_cubic, exact_wendland)")
+            })),
+        )
+            .into_response();
+    };
     let (loaded, source) = resolve_target_snapshot(&state, req.demo_scale.as_deref());
     let view = req.view.clone();
     let half_req = req.half_extent_kpc;
@@ -329,12 +348,12 @@ pub async fn projections_map_handler(
             half_extent_kpc,
             camera,
         };
-        project_multi_messenger_maps(&loaded.snapshot, &cfg)
+        try_project_multi_messenger_maps_with(&loaded.snapshot, &cfg, deposition)
     })
     .await;
 
     match res {
-        Ok(bundle) => crate::binary_payload::respond(
+        Ok(Ok(bundle)) => crate::binary_payload::respond(
             &headers,
             ProjectionMapResponse {
                 snapshot_name: bundle.snapshot_name,
@@ -342,6 +361,7 @@ pub async fn projections_map_handler(
                 num_cells: bundle.num_cells,
                 size: bundle.size,
                 view: bundle.view,
+                deposition: bundle.deposition,
                 half_extent_kpc: bundle.half_extent_kpc,
                 pixel_scale_kpc: bundle.pixel_scale_kpc,
                 redshift: bundle.redshift,
@@ -356,6 +376,11 @@ pub async fn projections_map_handler(
                 elapsed_ms: bundle.elapsed_ms,
             },
         ),
+        Ok(Err(msg)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": format!("Projection task failed: {e}") })),
@@ -380,6 +405,16 @@ pub async fn projections_fits_handler(
     };
 
     let size = req.size.unwrap_or(256).clamp(32, 512);
+    let dep_name = req.deposition.as_deref().unwrap_or("fast");
+    let Some(deposition) = Deposition::from_name(dep_name) else {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("Unsupported deposition '{dep_name}' (fast, exact_cubic, exact_wendland)")
+            })),
+        )
+            .into_response();
+    };
     let (loaded, _source) = resolve_target_snapshot(&state, req.demo_scale.as_deref());
     let view = req.view.clone();
     let half_req = req.half_extent_kpc;
@@ -396,13 +431,13 @@ pub async fn projections_fits_handler(
             half_extent_kpc,
             camera,
         };
-        let bundle = project_multi_messenger_maps(&loaded.snapshot, &cfg);
-        export_projected_map_fits(&bundle, &bundle.maps[0])
+        let bundle = try_project_multi_messenger_maps_with(&loaded.snapshot, &cfg, deposition)?;
+        Ok::<Vec<u8>, String>(export_projected_map_fits(&bundle, &bundle.maps[0]))
     })
     .await;
 
     match res {
-        Ok(fits_bytes) => {
+        Ok(Ok(fits_bytes)) => {
             let mut headers = HeaderMap::new();
             headers.insert(
                 header::CONTENT_TYPE,
@@ -414,6 +449,11 @@ pub async fn projections_fits_handler(
             }
             (StatusCode::OK, headers, fits_bytes).into_response()
         }
+        Ok(Err(msg)) => (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": msg })),
+        )
+            .into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": format!("FITS export task failed: {e}") })),
