@@ -2644,7 +2644,7 @@ impl AiWorkspaceState {
         env_override: Option<HashMap<String, String>>,
     ) -> Self {
         let mut proxy_builder = reqwest::Client::builder()
-            .user_agent("cosmic-gas-studio-test")
+            .user_agent("halosight-test")
             .redirect(reqwest::redirect::Policy::none())
             .timeout(timeout);
         if !allow_loopback_for_all {
@@ -2654,9 +2654,9 @@ impl AiWorkspaceState {
             .build()
             .expect("failed to build SSRF-safe AI workspace test proxy client");
         let loopback_proxy_client =
-            build_loopback_proxy_client("cosmic-gas-studio-test", timeout);
+            build_loopback_proxy_client("halosight-test", timeout);
         let loopback_probe_client =
-            build_loopback_probe_client("cosmic-gas-studio-test").map_err(|e| e.to_string());
+            build_loopback_probe_client("halosight-test").map_err(|e| e.to_string());
         let server_env_limiter =
             ServerEnvLimiter::from_env_or_override(env_override.as_ref());
 
@@ -10236,7 +10236,7 @@ mod tests {
             validate_openrouter_exchange_url("http://127.0.0.1:18443/api/v1/auth/keys", false)
                 .is_err()
         );
-        assert!(build_loopback_probe_client("cosmic-gas-studio-test").is_ok());
+        assert!(build_loopback_probe_client("halosight-test").is_ok());
     }
 
     #[tokio::test]
