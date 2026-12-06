@@ -23,7 +23,7 @@ use std::path::PathBuf;
 use std::process::Stdio;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 use tokio::sync::{Mutex, Semaphore};
 
@@ -427,26 +427,6 @@ pub fn validate_run_request(req: &UpstreamDynamicsRunRequest) -> Result<(), Stri
     Ok(())
 }
 
-async fn read_bounded<R: AsyncRead + Unpin>(
-    mut reader: R,
-    max_bytes: usize,
-) -> std::io::Result<Vec<u8>> {
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 8192];
-    loop {
-        let n = reader.read(&mut chunk).await?;
-        if n == 0 {
-            break;
-        }
-        let remaining = max_bytes.saturating_sub(buf.len());
-        if remaining == 0 {
-            break;
-        }
-        buf.extend_from_slice(&chunk[..n.min(remaining)]);
-    }
-    Ok(buf)
-}
-
 /// Toolkit a run uses: `auto` is resolved as the worker does (colossus for HMF, emcee for fit, else agama).
 fn run_toolkit(req: &UpstreamDynamicsRunRequest) -> String {
     let engine = req.engine.trim().to_ascii_lowercase();
@@ -458,10 +438,9 @@ fn run_toolkit(req: &UpstreamDynamicsRunRequest) -> String {
     }
 }
 
-/// Status rows that name a run engine (not the `jax`/`astropy` dependency rows) follow its env.
+/// Status rows that name a run engine (or managed runtime dependency like `jax`) follow its env.
 fn engine_group(name: &str) -> Option<&'static str> {
-    VALID_ENGINES
-        .contains(&name)
+    (VALID_ENGINES.contains(&name) || name == "jax")
         .then(|| crate::envs::group_for_toolkit(name))
         .flatten()
 }
@@ -566,8 +545,8 @@ async fn run_worker_command_with_semaphore(
         };
         let (_, out_res, err_res, status_res) = tokio::join!(
             write_fut,
-            read_bounded(stdout_pipe, MAX_WORKER_STDOUT_BYTES),
-            read_bounded(stderr_pipe, MAX_WORKER_STDERR_BYTES),
+            crate::upstream_runner::read_bounded_and_drain(stdout_pipe, MAX_WORKER_STDOUT_BYTES),
+            crate::upstream_runner::read_bounded_and_drain(stderr_pipe, MAX_WORKER_STDERR_BYTES),
             child.wait()
         );
         (out_res, err_res, status_res)
@@ -597,8 +576,8 @@ async fn run_worker_command_with_semaphore(
             format!("Worker wait error: {e}"),
         )
     })?;
-    let stdout_bytes = out_res.unwrap_or_default();
-    let stderr_bytes = err_res.unwrap_or_default();
+    let (stdout_bytes, stdout_truncated) = out_res.unwrap_or_default();
+    let (stderr_bytes, _) = err_res.unwrap_or_default();
 
     if !status.success() {
         let err_msg = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
@@ -613,6 +592,13 @@ async fn run_worker_command_with_semaphore(
             StatusCode::INTERNAL_SERVER_ERROR
         };
         return Err((code, detail));
+    }
+
+    if stdout_truncated || stdout_bytes.len() > MAX_WORKER_STDOUT_BYTES {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Upstream dynamics worker output exceeded 8 MiB safety cap".to_string(),
+        ));
     }
 
     serde_json::from_slice(&stdout_bytes).map_err(|e| {
@@ -637,7 +623,9 @@ pub async fn status_handler(
             .into_response();
     }
 
-    let groups = state.envs.managed_groups(VALID_ENGINES.iter().copied());
+    let groups = state
+        .envs
+        .managed_groups(VALID_ENGINES.iter().copied().chain(std::iter::once("jax")));
     if !query.refresh {
         let guard = status_cache().lock().await;
         if let Some((ts, g, cached)) = guard.as_ref() {
@@ -1344,5 +1332,20 @@ mod tests {
         assert!(fit_json["engine_label"].is_string());
         assert!(fit_json["engine_steps"].is_array());
         assert!(fit_json["fit_result"]["parameters"].is_array());
+    }
+
+    #[tokio::test]
+    async fn engine_group_overlays_jax_and_drain_reader_reports_truncation() {
+        assert_eq!(engine_group("jax"), Some("jax"));
+        assert_eq!(engine_group("galpy"), Some("dyn"));
+        assert_eq!(engine_group("emcee"), Some("cgm"));
+
+        let oversized = vec![b'x'; 2048];
+        let (buf, truncated) =
+            crate::upstream_runner::read_bounded_and_drain(&oversized[..], 512)
+                .await
+                .unwrap();
+        assert_eq!(buf.len(), 512);
+        assert!(truncated, "overflowing stream must set truncated=true while draining");
     }
 }

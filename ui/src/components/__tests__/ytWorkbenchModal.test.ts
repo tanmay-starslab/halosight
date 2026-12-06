@@ -7,11 +7,14 @@ import {
   YT_CONTAINER_KINDS,
   YT_DERIVED_FIELD_PRESETS,
   YT_PLOT_MODES,
+  YtWorkbenchModal,
   applyPlotControlsToSpec,
   defaultYtExecuteRequest,
   sampleFrbAtNormalized,
   type YtFrbPayload,
 } from '../YtWorkbenchModal';
+import { ModalFocusTrap } from '../../lib/modalFocusTrap';
+import { withDom } from '../../test/domHarness';
 import { LABS_HUB_CATALOG } from '../LabsHubModal';
 import { getToolkitById, normalizeToolkitId } from '../../lib/toolkitRegistry';
 import { parseToolkitFromSearch } from '../../state/workspaceRouter';
@@ -193,5 +196,72 @@ describe('YtWorkbenchModal configuration, hover readout, registration, and UI in
     assert.match(modalSrc, /\[data-theme="light"\]\s+\.ytwb-error/);
     assert.match(modalSrc, /object-fit:\s*contain/);
     assert.match(modalSrc, /browseAbort/);
+  });
+
+  it('mounts in happy-dom with cgm env install button, extended plot inputs, and ModalFocusTrap Escape stacking', async () => {
+    await withDom(async () => {
+      const origFetch = globalThis.fetch;
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/api/yt-workbench/status')) {
+          return new Response(
+            JSON.stringify({
+              yt_available: false,
+              unyt_available: false,
+              yt_version: null,
+              unyt_version: null,
+              python_executable: 'python3',
+              worker_script_available: true,
+              supported_frontends: [],
+              install_command: 'pip install yt unyt',
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(
+          JSON.stringify({ current_path: '/data', parent_path: null, roots: ['/data'], entries: [] }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }) as typeof fetch;
+
+      try {
+        const modal = new YtWorkbenchModal();
+        modal.open();
+        assert.equal(modal.isOpen(), true);
+        assert.ok(
+          modal.el.querySelector('[data-action="install-cgm-env"]'),
+          '1-click managed cgm env install button must exist',
+        );
+        assert.ok(modal.el.querySelector('[data-input="plot-xfield"]'), 'plot-xfield input must exist');
+        assert.ok(modal.el.querySelector('[data-input="plot-yfield"]'), 'plot-yfield input must exist');
+        assert.ok(modal.el.querySelector('[data-input="plot-nbins"]'), 'plot-nbins input must exist');
+        assert.ok(modal.el.querySelector('[data-input="plot-ptype"]'), 'plot-ptype input must exist');
+
+        const childEl = document.createElement('div');
+        const childBtn = document.createElement('button');
+        childEl.appendChild(childBtn);
+        document.body.appendChild(childEl);
+        let childClosed = false;
+        const childTrap = new ModalFocusTrap(childEl, {
+          onEscape: () => {
+            childClosed = true;
+            childTrap.deactivate();
+          },
+        });
+        childTrap.activate();
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        assert.equal(childClosed, true);
+        assert.equal(modal.isOpen(), true, 'yt modal must remain open when topmost child handles Escape');
+
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        assert.equal(modal.isOpen(), false, 'yt modal must close on Escape when topmost');
+
+        childTrap.destroy();
+        childEl.remove();
+        modal.destroy();
+      } finally {
+        globalThis.fetch = origFetch;
+      }
+    });
   });
 });

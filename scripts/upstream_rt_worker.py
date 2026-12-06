@@ -1274,6 +1274,26 @@ def _try_run_real_pyneb(
     j_3729 = float(o2.getEmissivity(te, ne, wave=3729))
 
     denom = max(j_hb, 1.0e-35)
+    # When no observed lines are supplied, apply solar-relative metallicity (log_z_solar)
+    # and ionization-parameter (log_u) ionic-fraction weighting to the metal lines relative to H-beta.
+    if not from_observed:
+        z_scale = 10.0 ** float(p.get("log_z_solar", 0.0))
+        log_u = float(p.get("log_u", -2.5))
+        # High-ionization (O III) rises with log U while low-ionization (O II, N II, S II) decreases.
+        f_high = 1.0 / (1.0 + 10.0 ** (-(log_u + 2.8)))
+        f_low = max(0.05, 1.0 - f_high)
+        # Solar number-density abundance proxies (Asplund+09) scaled by metallicity & ionic fraction.
+        o_ab = 4.9e-4 * z_scale
+        n_ab = 6.8e-5 * z_scale
+        s_ab = 1.3e-5 * z_scale
+        j_3726 *= o_ab * f_low
+        j_3729 *= o_ab * f_low
+        j_4363 *= o_ab * f_high
+        j_5007 *= o_ab * f_high
+        j_5755 *= n_ab * f_low
+        j_6584 *= n_ab * f_low
+        j_6716 *= s_ab * f_low
+        j_6731 *= s_ab * f_low
     raw_lines = [
         ("[O II] 3726", 3726.03, j_3726, 0.01),
         ("[O II] 3729", 3728.82, j_3729, 0.01),
