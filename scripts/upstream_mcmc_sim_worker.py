@@ -41,6 +41,7 @@ TOOLKIT_ENV_GROUPS: dict[str, str | None] = {
     "eazy-sextractor": "sed",
     "swift": "cgm",
     "enzo-grackle": "cgm",
+    "gizmo-fire": "cgm",
 }
 
 TOOLKIT_PACKAGES: dict[str, list[tuple[str, str]]] = {
@@ -55,6 +56,12 @@ TOOLKIT_PACKAGES: dict[str, list[tuple[str, str]]] = {
     "enzo-grackle": [
         ("pygrackle", "gracklepy"),
         ("yt", "yt"),
+        ("h5py", "h5py"),
+    ],
+    "gizmo-fire": [
+        ("gizmo_analysis", "gizmo-analysis"),
+        ("halo_analysis", "halo-analysis"),
+        ("firestudio", "firestudio"),
         ("h5py", "h5py"),
     ],
 }
@@ -103,6 +110,8 @@ def probe_toolkit(toolkit: str) -> dict[str, Any]:
         avail = any(p["installed"] and p["name"] in ("swiftsimio", "h5py") for p in pkgs)
     elif toolkit == "enzo-grackle":
         avail = any(p["installed"] and p["name"] in ("pygrackle", "yt") for p in pkgs)
+    elif toolkit == "gizmo-fire":
+        avail = any(p["installed"] and p["name"] == "gizmo_analysis" for p in pkgs)
     else:
         avail = False
     return {
@@ -1975,6 +1984,168 @@ def run_enzo_grackle(file_path: Path | None, filename: str | None, params: dict[
     }
 
 
+def run_gizmo_fire(file_path: Path | None, filename: str | None, params: dict[str, Any]) -> dict[str, Any]:
+    probe = probe_toolkit("gizmo-fire")
+    gizmo_pkg = next((p for p in probe["packages"] if p["name"] == "gizmo_analysis" and p["installed"]), None)
+    if gizmo_pkg is None:
+        return {
+            "engine_mode": "analytical_preview",
+            "upstream_available": False,
+            "env_group": "cgm",
+            "packages": probe["packages"],
+            "warnings": ["gizmo_analysis is not installed in the managed cgm environment."],
+            "result": None,
+        }
+    if file_path is None or not filename:
+        return {
+            "engine_mode": "analytical_preview",
+            "upstream_available": True,
+            "env_group": "cgm",
+            "packages": probe["packages"],
+            "warnings": ["Upload a GIZMO / FIRE-2 HDF5 snapshot to analyze particles via upstream gizmo_analysis."],
+            "result": None,
+        }
+
+    ext = Path(filename).suffix.lower()
+    if ext not in (".hdf5", ".h5"):
+        return {
+            "engine_mode": "analytical_preview",
+            "upstream_available": True,
+            "env_group": "cgm",
+            "packages": probe["packages"],
+            "warnings": [
+                f"Uploaded file {filename!r} is not an HDF5 snapshot (.hdf5/.h5); using Analytical Preview."
+            ],
+            "result": None,
+        }
+
+    import tempfile
+    import numpy as np  # type: ignore
+    import gizmo_analysis as gizmo  # type: ignore
+
+    with tempfile.TemporaryDirectory(prefix="cgs-gizmo-snap-") as tmp_dir:
+        snap_link = Path(tmp_dir) / "snapshot_000.hdf5"
+        try:
+            snap_link.symlink_to(file_path)
+        except OSError:
+            shutil.copy2(file_path, snap_link)
+
+        header = gizmo.io.Read.read_header(
+            simulation_directory=tmp_dir,
+            snapshot_directory=".",
+            snapshot_value_kind="index",
+            snapshot_value=0,
+            verbose=False,
+        )
+
+        try:
+            part = gizmo.io.Read.read_snapshots(
+                species=["gas", "star"],
+                snapshot_value_kind="index",
+                snapshot_values=0,
+                simulation_directory=tmp_dir,
+                snapshot_directory=".",
+                assign_hosts=True,
+                verbose=False,
+            )
+        except Exception:
+            part = gizmo.io.Read.read_snapshots(
+                species=["gas", "star"],
+                snapshot_value_kind="index",
+                snapshot_values=0,
+                simulation_directory=tmp_dir,
+                snapshot_directory=".",
+                assign_hosts=False,
+                verbose=False,
+            )
+
+    redshift = _safe_float(header.get("redshift"))
+    box_size = _safe_float(header.get("box.length"))
+    hubble_param = _safe_float(header.get("hubble"))
+    p_nums = header.get("particle.numbers.total")
+    n_gas = int(p_nums[0]) if p_nums is not None and len(p_nums) > 0 else 0
+    n_star = int(p_nums[4]) if p_nums is not None and len(p_nums) > 4 else 0
+
+    r_vir_kpc = float(params.get("r_vir_kpc") or 200.0)
+    r_vir_kpc = max(10.0, min(1000.0, r_vir_kpc))
+
+    # Compute center from star median position (else gas median position)
+    center = np.zeros(3, dtype=np.float64)
+    if "star" in part and "position" in part["star"] and len(part["star"]["position"]) > 0:
+        center = np.median(np.asarray(part["star"]["position"], dtype=np.float64), axis=0)
+    elif "gas" in part and "position" in part["gas"] and len(part["gas"]["position"]) > 0:
+        center = np.median(np.asarray(part["gas"]["position"], dtype=np.float64), axis=0)
+
+    sfr_10myr = None
+    sfr_100myr = None
+    stellar_mass_msun = None
+    if "star" in part and "mass" in part["star"] and len(part["star"]["mass"]) > 0:
+        smass = np.asarray(part["star"]["mass"], dtype=np.float64)
+        stellar_mass_msun = _safe_float(np.sum(smass))
+        try:
+            ages_gyr = np.asarray(part["star"].prop("age"), dtype=np.float64)
+            sfr_10myr = _safe_float(np.sum(smass[ages_gyr <= 0.01]) / 1.0e7)
+            sfr_100myr = _safe_float(np.sum(smass[ages_gyr <= 0.10]) / 1.0e8)
+        except Exception:
+            pass
+
+    mdot_out_025 = None
+    v_out_95_025 = None
+    eta_m_025 = None
+    eta_z_025 = None
+    gas_mass_msun = None
+    if "gas" in part and "position" in part["gas"] and len(part["gas"]["position"]) > 0:
+        gpos = np.asarray(part["gas"]["position"], dtype=np.float64) - center
+        gvel = np.asarray(part["gas"]["velocity"], dtype=np.float64)
+        gmass = np.asarray(part["gas"]["mass"], dtype=np.float64)
+        gas_mass_msun = _safe_float(np.sum(gmass))
+        gr = np.linalg.norm(gpos, axis=1)
+        safe_r = np.where(gr > 1e-9, gr, 1.0)
+        gvr = np.sum(gpos * gvel, axis=1) / safe_r
+        shell = (gr >= 0.20 * r_vir_kpc) & (gr <= 0.30 * r_vir_kpc) & (gvr > 0.0)
+        dr_kpc = 0.10 * r_vir_kpc
+        kms_per_kpc_to_yr_inv = 1.0227e-9
+        if np.any(shell):
+            mdot_val = float(np.sum(gmass[shell] * gvr[shell] / dr_kpc) * kms_per_kpc_to_yr_inv)
+            mdot_out_025 = _safe_float(mdot_val)
+            v_out_95_025 = _safe_float(np.percentile(gvr[shell], 95.0))
+            if sfr_10myr is not None and sfr_10myr > 1e-6:
+                eta_m_025 = _safe_float(mdot_val / sfr_10myr)
+                try:
+                    gz = np.asarray(part["gas"].prop("massfraction.metals"), dtype=np.float64)
+                    mdot_z = float(
+                        np.sum(gmass[shell] * gz[shell] * gvr[shell] / dr_kpc) * kms_per_kpc_to_yr_inv
+                    )
+                    eta_z_025 = _safe_float(min(1.0, max(0.0, mdot_z / (0.032 * sfr_10myr))))
+                except Exception:
+                    pass
+
+    return {
+        "engine_mode": "upstream",
+        "upstream_available": True,
+        "env_group": "cgm",
+        "packages": probe["packages"],
+        "warnings": [],
+        "result": {
+            "filename": filename,
+            "gizmo_analysis_version": gizmo_pkg.get("version"),
+            "redshift": redshift,
+            "box_size_kpc_h": box_size,
+            "hubble_param": hubble_param,
+            "n_gas": n_gas,
+            "n_star": n_star,
+            "gas_mass_msun": gas_mass_msun,
+            "stellar_mass_msun": stellar_mass_msun,
+            "sfr_10myr_msun_yr": sfr_10myr,
+            "sfr_100myr_msun_yr": sfr_100myr,
+            "mdot_out_025rvir_msun_yr": mdot_out_025,
+            "v_out_95_025rvir_kms": v_out_95_025,
+            "eta_m_025rvir": eta_m_025,
+            "eta_z_025rvir": eta_z_025,
+        },
+    }
+
+
 def _sanitize_json(obj: Any) -> Any:
     if isinstance(obj, float):
         return obj if math.isfinite(obj) else None
@@ -2021,6 +2192,7 @@ def main() -> int:
         "eazy-sextractor": run_eazy_sextractor,
         "swift": run_swift,
         "enzo-grackle": run_enzo_grackle,
+        "gizmo-fire": run_gizmo_fire,
     }
     try:
         with contextlib.redirect_stdout(sys.stderr):

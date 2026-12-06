@@ -674,6 +674,10 @@ export class MsaexpToolkitModal {
     return this.isOpen;
   }
 
+  public isModalOpen(): boolean {
+    return this.isOpen;
+  }
+
   public getBridgeStatus(): MsaexpBridgeStatus | null {
     return this.bridgeStatus;
   }
@@ -725,8 +729,10 @@ export class MsaexpToolkitModal {
     window.removeEventListener('keydown', this.handleKeyDown);
     this.el.classList.add('hidden');
     this.el.setAttribute('aria-hidden', 'true');
-    uisfx.play('popover-close');
-    this.previouslyFocused?.focus();
+    if (!opts?.silent) {
+      uisfx.play('popover-close');
+      this.previouslyFocused?.focus();
+    }
     this.previouslyFocused = null;
     this.options.onClose?.();
   }

@@ -31,7 +31,6 @@ describe('Cycle 2 GUI / CLI / MCP parity invariants (#2009)', () => {
   it('aligns modal envGroup with envs.rs TOOLKIT_GROUPS', () => {
     const nullEnvCases: Array<{ file: string; forbiddenGroup: string }> = [
       { file: 'components/CloudyToolkitModal.ts', forbiddenGroup: 'cgm' },
-      { file: 'components/GizmoFireToolkitModal.ts', forbiddenGroup: 'cgm' },
       { file: 'components/RascasToolkitModal.ts', forbiddenGroup: 'cgm' },
     ];
     for (const c of nullEnvCases) {
@@ -46,6 +45,18 @@ describe('Cycle 2 GUI / CLI / MCP parity invariants (#2009)', () => {
         `${c.file} must not hardcode mismatched envGroup '${c.forbiddenGroup}'`,
       );
     }
+
+    // GIZMO/FIRE-2 is mapped to 'cgm' in envs.rs (gizmo-analysis + halo-analysis + firestudio)
+    const gizmoSrc = readUi('components/GizmoFireToolkitModal.ts');
+    assert.ok(
+      gizmoSrc.includes("envGroup: 'cgm'"),
+      'GizmoFireToolkitModal must use envGroup: cgm matching envs.rs',
+    );
+    assert.equal(
+      gizmoSrc.includes('envGroup: null'),
+      false,
+      'GizmoFireToolkitModal must not hardcode envGroup: null once cgm env owns gizmo-fire',
+    );
 
     // ROCKSTAR is mapped to 'cgm' in envs.rs (ytree + pynbody) and routes to /api/toolkits/rockstar/upstream
     const rockstarSrc = readUi('components/RockstarToolkitModal.ts');
