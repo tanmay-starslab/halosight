@@ -2241,6 +2241,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             post(upstream_rt_api::upstream_rt_generate_deck_handler),
         )
         .route(
+            "/api/upstream-rt/upload-input",
+            post(upstream_rt_api::upstream_rt_upload_input_handler),
+        )
+        .route(
             "/api/upstream-rt/run",
             post(upstream_rt_api::upstream_rt_run_handler),
         )
@@ -2252,6 +2256,11 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/upstream-dynamics/load-ic",
             post(upstream_dynamics_api::load_ic_handler),
+        )
+        .route(
+            "/api/upstream-dynamics/upload-ic",
+            post(upstream_dynamics_api::upload_ic_handler)
+                .layer(axum::extract::DefaultBodyLimit::max(5 * 1024 * 1024)),
         )
         .route(
             "/api/upstream-dynamics/run",
