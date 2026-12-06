@@ -1008,8 +1008,10 @@ pub mod toolkit_upload_api {
         "skirt",
         "radmc3d",
         "rascas",
+        "powderday",
         "arepo-sublink",
         "gizmo-fire",
+        "colossus",
     ];
 
     const ALLOWED_EXTENSIONS: &[&str] = &[
@@ -2257,7 +2259,23 @@ pub mod toolkit_upload_api {
                     .unwrap();
             assert_eq!(inp_val["detected_params"]["n_photons"], 2_500_000);
 
-            // 8. Athena++ .athdf magic check + athinput / pluto.ini parameter extraction
+            // 8. COLOSSUS HDF5 inspection (valid 8-byte magic header)
+            let mut h5_bytes = b"\x89HDF\r\n\x1a\n".to_vec();
+            h5_bytes.extend_from_slice(&[0u8; 64]);
+            let col_h5_req = Request::builder()
+                .method("POST")
+                .uri("/api/toolkit-upload/inspect?toolkit=colossus&filename=halo_catalog.hdf5")
+                .body(Body::from(h5_bytes))
+                .unwrap();
+            let col_h5_res = app.clone().oneshot(col_h5_req).await.unwrap();
+            assert_eq!(col_h5_res.status(), StatusCode::OK);
+            let col_h5_val: Value =
+                serde_json::from_slice(&col_h5_res.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert_eq!(col_h5_val["toolkit"], "colossus");
+            assert_eq!(col_h5_val["format"], "hdf5");
+
+            // 9. Athena++ .athdf magic check + athinput / pluto.ini parameter extraction
             let mut athdf_bytes = b"\x89HDF\r\n\x1a\n\x00\x00\x00\x00".to_vec();
             athdf_bytes.extend_from_slice(&[0u8; 32]);
             let athdf_req = Request::builder()

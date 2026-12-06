@@ -43,6 +43,7 @@ TOOLKITS = {
 # Toolkit run endpoints that can execute the upstream package (everything else is native Rust;
 # the only other subprocesses in crates/cgs-core/src/*_toolkit.rs are install probes).
 ENDPOINT_UPSTREAM = {
+    "colossus": "upstream colossus via POST /api/toolkits/colossus/upstream or POST /api/toolkits/colossus/run with prefer_upstream=true (scripts/upstream_cosmo_igm_worker.py)",
     "pyigm": "upstream pyigm FNModel via POST /api/toolkits/pyigm/upstream or POST /api/toolkits/pyigm/run?prefer_upstream=true (scripts/upstream_cosmo_igm_worker.py)",
     "pyneb": "external_pyneb when PyNeb is installed and mode is Upstream (crates/cgs-server/src/pyneb_toolkit_api.rs)",
     "rbcodes": "python bridge when prefer_python_bridge, Legendre continuum, rbcodes is installed and its line list has the "
@@ -84,7 +85,10 @@ ROUTES = {
         ("upstream_dynamics_worker.py", ["run"], {"engine": "gala", "workflow": "orbit", "t_max_gyr": 0.5, "n_steps": 64}, "dynamics gala orbit"),
     ],
     "halox": [("upstream_dynamics_worker.py", ["run"], {"engine": "halox", "workflow": "hmf"}, "dynamics halox hmf")],
-    "colossus": [("upstream_dynamics_worker.py", ["run"], {"engine": "colossus", "workflow": "hmf"}, "dynamics colossus hmf")],
+    "colossus": [
+        ("upstream_dynamics_worker.py", ["run"], {"engine": "colossus", "workflow": "hmf"}, "dynamics colossus hmf"),
+        ("upstream_cosmo_igm_worker.py", ["--toolkit", "colossus"], {"redshift": 0.2}, "cosmo_igm colossus"),
+    ],
     "pyigm": [("upstream_cosmo_igm_worker.py", ["--toolkit", "pyigm"], {"cddf_model": "prochaska2014", "redshift": 2.4}, "cosmo_igm pyigm")],
     # msaexp fits 1D spectra, so it gets a NIRSpec G235M spectrum rather than photometry.
     "msaexp": [("upstream_sed_worker.py", ["--mode", "run"], _NIRSPEC, "sed msaexp")],
@@ -96,6 +100,9 @@ ROUTES = {
     ],
     "galfit": [
         ("upstream_mcmc_sim_worker.py", ["--mode", "run", "--toolkit", "galfit"], {"params": {"preset": "exp_disk_n1", "psf_fwhm_px": 2.2, "snr": 80.0}}, "mcmc-sim galfit"),
+    ],
+    "swift": [
+        ("upstream_mcmc_sim_worker.py", ["--mode", "run", "--toolkit", "swift"], {"params": {"preset": "flamingo_l1_m8"}}, "mcmc-sim swift"),
     ],
 }
 # Backend probe toolkit ids that differ from the UI id.
@@ -170,7 +177,37 @@ def _endpoints(server: str) -> dict:
     return out
 
 
+def _write_swift_matrix_fixture(path: Path) -> None:
+    """Create a minimal valid SWIFT HDF5 snapshot when h5py + numpy are available."""
+    import h5py  # type: ignore
+    import numpy as np  # type: ignore
+
+    mpc_cm = 3.0856775814913673e24
+    msun_g = 1.988409870698051e33
+    with h5py.File(path, "w") as f:
+        hdr = f.create_group("Header")
+        hdr.attrs["Redshift"] = 0.0
+        hdr.attrs["Scale-factor"] = 1.0
+        hdr.attrs["BoxSize"] = np.array([25.0, 25.0, 25.0], dtype=np.float64)
+        hdr.attrs["NumPart_ThisFile"] = np.array([8, 0, 0, 0, 0, 0], dtype=np.int64)
+        hdr.attrs["NumPart_Total"] = np.array([8, 0, 0, 0, 0, 0], dtype=np.int64)
+        hdr.attrs["NumFilesPerSnapshot"] = 1
+        hdr.attrs["Cosmological run"] = 1
+        units = f.create_group("Units")
+        units.attrs["Unit length in cgs (U_L)"] = mpc_cm
+        units.attrs["Unit mass in cgs (U_M)"] = 1.0e10 * msun_g
+        units.attrs["Unit time in cgs (U_t)"] = mpc_cm / 1.0e5
+        p0 = f.create_group("PartType0")
+        p0.create_dataset("Coordinates", data=np.zeros((8, 3), dtype=np.float32))
+        p0.create_dataset("Velocities", data=np.zeros((8, 3), dtype=np.float32))
+        p0.create_dataset("Densities", data=np.full(8, 1.0e-5, dtype=np.float32))
+        p0.create_dataset("Temperatures", data=np.full(8, 1.0e5, dtype=np.float32))
+        p0.create_dataset("Masses", data=np.full(8, 1.0e-4, dtype=np.float32))
+
+
 def observe(server: str = "") -> dict:
+    import tempfile
+
     probe = json.loads(subprocess.run(
         [sys.executable, str(SCRIPTS / "cgs_backends_probe.py")], capture_output=True, text=True, timeout=TIMEOUT_S,
     ).stdout)
@@ -181,11 +218,19 @@ def observe(server: str = "") -> dict:
             installed.setdefault(tid, []).append(f"{pkg['pip_package']} {pkg.get('version') or ''}".strip())
     spec = _synthetic_spectrum()
     routes: dict[str, list[dict]] = {}
-    for tid, entries in ROUTES.items():
-        for worker, argv, payload, label in entries:
-            if worker == "upstream_spec_worker.py":
-                payload = {**spec, **payload}
-            routes.setdefault(tid, []).append({"route": label, **_run(worker, argv, payload)})
+    with tempfile.TemporaryDirectory() as tmp_dir:
+        swift_fixture = Path(tmp_dir) / "matrix_swift_snap.hdf5"
+        try:
+            _write_swift_matrix_fixture(swift_fixture)
+        except Exception:
+            swift_fixture = None  # type: ignore[assignment]
+        for tid, entries in ROUTES.items():
+            for worker, argv, payload, label in entries:
+                if worker == "upstream_spec_worker.py":
+                    payload = {**spec, **payload}
+                elif tid == "swift" and swift_fixture is not None and swift_fixture.is_file():
+                    payload = {**payload, "file_path": str(swift_fixture), "filename": swift_fixture.name}
+                routes.setdefault(tid, []).append({"route": label, **_run(worker, argv, payload)})
     endpoints = _endpoints(server) if server else {}
     return {"python": platform.python_version(), "host": platform.node(), "installed": installed,
             "routes": routes, "endpoints": endpoints}
