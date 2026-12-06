@@ -91,4 +91,20 @@ describe('CambClassToolkitModal registration, Dual-Engine wiring, and WCAG 2.2 A
       assert.equal(/\$[^$]+\$/.test(call), false, `Raw LaTeX in fillText: ${call}`);
     }
   });
+
+  it('supports user CSV/FITS/JSON upload, honest provenance with 1-click install, and script/JSON/CSV export', () => {
+    const src = readUi('components/CambClassToolkitModal.ts');
+    assert.match(src, /TOOLKIT_UPLOAD_ACCEPT/);
+    assert.match(src, /parseUploadedToolkitFile/);
+    assert.match(src, /id="camb-upload-btn"/);
+    assert.match(src, /formatEngineProvenance/);
+    assert.match(src, /triggerToolkitEnvInstall/);
+    assert.match(src, /\/api\/toolkits\/camb-class\/upstream/);
+    assert.match(src, /Analytical Preview/);
+    assert.match(src, /id="camb-install-env-btn"/);
+    assert.match(src, /id="camb-export-json-btn"/);
+    assert.match(src, /id="camb-export-csv-btn"/);
+    assert.match(src, /exportToolkitJson/);
+    assert.match(src, /exportToolkitCsv/);
+  });
 });
