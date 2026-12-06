@@ -23,9 +23,11 @@ use cgs_core::io::multifile::apply_eeos_unless_grid_code;
 use cgs_core::snapshot::{GasSnapshot, SnapshotMeta};
 use cgs_core::universal_import::{
     check_required_mapping_for_load, convert_to_gas_snapshot, ignored_units_override_warning,
-    import_formats_catalog, inspect_parsed_dataset, load_demo_raw_dataset, parse_dataset_bytes,
-    parse_dataset_path_with_sibling_check, resolve_units_for_mapping, suggest_schema_mapping,
-    ImportDiagnostics, ParsedRawDataset, SchemaMapping, UnitConversionSpec, UniversalImportError,
+    import_formats_catalog, inspect_parsed_dataset, is_default_native_mapping,
+    is_native_snapshot_path, load_demo_raw_dataset, load_native_snapshot_direct,
+    parse_dataset_bytes, parse_dataset_path_with_options, resolve_units_for_mapping,
+    suggest_schema_mapping, ImportDiagnostics, ParsedRawDataset, SchemaMapping,
+    UnitConversionSpec, UniversalImportError,
 };
 use serde::{Deserialize, Serialize};
 use std::path::{Component, Path, PathBuf};
@@ -74,8 +76,8 @@ fn bail_if_cancelled(cancelled: &AtomicBool) -> Result<(), UniversalImportError>
 
 /// Supported dataset file extensions for local path imports.
 const ALLOWED_IMPORT_EXTS: &[&str] = &[
-    "hdf5", "h5", "json", "snap", "txt", "ramses", "hydro", "enzo", "hierarchy", "tipsy", "std",
-    "bin", "arrow", "ipc", "cgsarrow", "ecsv", "csv", "tsv", "tab", "ipac", "tbl", "dat",
+    "hdf5", "h5", "athdf", "json", "snap", "txt", "ramses", "hydro", "enzo", "hierarchy", "tipsy",
+    "std", "bin", "arrow", "ipc", "cgsarrow", "ecsv", "csv", "tsv", "tab", "ipac", "tbl", "dat",
     "cgs-snap", "npz",
 ];
 
@@ -177,6 +179,37 @@ pub(crate) fn validate_import_path_with_roots(
             sanitized_file_label(&canonical)
         ))
     })?;
+    if meta.is_dir() {
+        // Accept multi-file HDF5 shard directories (e.g. `snapdir_099/`) only when every
+        // resolved shard is a regular file confined within `allowed_roots`.
+        let shard_set = cgs_core::io::resolve_snapshot_shards(&canonical).map_err(|_| {
+            UniversalImportError::InvalidFormat(format!(
+                "Import path '{}' must be a regular file or valid multi-file snapshot directory",
+                sanitized_file_label(&canonical)
+            ))
+        })?;
+        if shard_set.format != cgs_core::io::FileFormat::Hdf5 || shard_set.shards.is_empty() {
+            return Err(UniversalImportError::InvalidFormat(format!(
+                "Import directory '{}' must contain HDF5 snapshot shards",
+                sanitized_file_label(&canonical)
+            )));
+        }
+        for shard in &shard_set.shards {
+            let shard_canon = std::fs::canonicalize(shard).map_err(|e| {
+                UniversalImportError::InvalidFormat(format!(
+                    "Cannot access snapshot shard '{}': {e}",
+                    sanitized_file_label(shard)
+                ))
+            })?;
+            if !crate::security::is_within_allowed_roots(&shard_canon, allowed_roots) {
+                return Err(UniversalImportError::InvalidFormat(format!(
+                    "Snapshot shard '{}' is outside allowed data roots",
+                    sanitized_file_label(shard)
+                )));
+            }
+        }
+        return Ok(canonical);
+    }
     if !meta.is_file() {
         return Err(UniversalImportError::InvalidFormat(format!(
             "Import path '{}' must be a regular file",
@@ -201,7 +234,9 @@ pub(crate) fn validate_import_path_with_roots(
         )));
     }
 
-    if meta.len() > MAX_IMPORT_FILE_BYTES {
+    // Streamed native snapshots (`.hdf5`, `.h5`, `.athdf`, `.cgs-snap`, `.npz`, CGS1 `.bin`)
+    // are read with bounded `max_cells` subvolume filtering rather than `fs::read` into RAM.
+    if !is_native_snapshot_path(&canonical) && meta.len() > MAX_IMPORT_FILE_BYTES {
         return Err(UniversalImportError::InvalidFormat(format!(
             "Import file '{}' exceeds maximum allowed size ({MAX_IMPORT_FILE_BYTES} bytes)",
             sanitized_file_label(&canonical)
@@ -228,6 +263,8 @@ pub struct ImportInspectRequest {
     pub mapping_override: Option<SchemaMapping>,
     #[serde(default)]
     pub units_override: Option<UnitConversionSpec>,
+    #[serde(default)]
+    pub max_cells: Option<usize>,
 }
 
 /// Request payload for `POST /api/import/load`.
@@ -249,6 +286,8 @@ pub struct ImportLoadRequest {
     pub units: Option<UnitConversionSpec>,
     #[serde(default)]
     pub dataset_name: Option<String>,
+    #[serde(default)]
+    pub max_cells: Option<usize>,
 }
 
 /// Response payload returned by `POST /api/import/load`.
@@ -334,6 +373,7 @@ fn resolve_raw_dataset(
     filename: Option<&str>,
     content_text: Option<&str>,
     content_base64: Option<&str>,
+    max_cells: Option<usize>,
 ) -> Result<(ParsedRawDataset, String), UniversalImportError> {
     let allowed_roots = crate::security::allowed_data_roots(None, true);
     resolve_raw_dataset_with_roots(
@@ -342,6 +382,7 @@ fn resolve_raw_dataset(
         filename,
         content_text,
         content_base64,
+        max_cells,
         &allowed_roots,
     )
 }
@@ -352,6 +393,7 @@ fn resolve_raw_dataset_with_roots(
     filename: Option<&str>,
     content_text: Option<&str>,
     content_base64: Option<&str>,
+    max_cells: Option<usize>,
     allowed_roots: &[PathBuf],
 ) -> Result<(ParsedRawDataset, String), UniversalImportError> {
     if let Some(demo) = demo_id.map(str::trim).filter(|s| !s.is_empty()) {
@@ -380,7 +422,7 @@ fn resolve_raw_dataset_with_roots(
     if let Some(p) = path.map(str::trim).filter(|s| !s.is_empty()) {
         let canonical = validate_import_path_with_roots(p, allowed_roots)?;
         // Sibling files (RAMSES hydro table) get the same confinement, file-type and size checks.
-        let raw = parse_dataset_path_with_sibling_check(&canonical, &|sib: &Path| {
+        let raw = parse_dataset_path_with_options(&canonical, max_cells, &|sib: &Path| {
             validate_import_path_with_roots(&sib.to_string_lossy(), allowed_roots)
         })?;
         return Ok((raw, sanitized_file_label(&canonical)));
@@ -413,6 +455,7 @@ pub async fn import_inspect_handler(Json(req): Json<ImportInspectRequest>) -> Re
             req.filename.as_deref(),
             req.content_text.as_deref(),
             req.content_base64.as_deref(),
+            req.max_cells,
         )?;
         bail_if_cancelled(&cancelled)?;
         inspect_parsed_dataset(&raw, req.mapping_override.as_ref(), req.units_override.as_ref())
@@ -480,25 +523,88 @@ fn load_blocking(
     req: ImportLoadRequest,
     cancelled: &AtomicBool,
 ) -> Result<ImportLoadResponse, UniversalImportError> {
-    let (raw, source) = resolve_raw_dataset(
-        req.demo_id.as_deref(),
-        req.path.as_deref(),
-        req.filename.as_deref(),
-        req.content_text.as_deref(),
-        req.content_base64.as_deref(),
-    )?;
-    let mapping = req.mapping.unwrap_or_else(|| {
-        let col_names: Vec<String> = raw.columns.keys().cloned().collect();
-        suggest_schema_mapping(&col_names)
-    });
-    check_required_mapping_for_load(&raw, &mapping)?;
-    let units = resolve_units_for_mapping(&raw, &mapping, req.units.as_ref());
+    let is_direct_path_only = req.demo_id.as_deref().map(str::trim).is_none_or(str::is_empty)
+        && req.content_base64.as_deref().map(str::trim).is_none_or(str::is_empty)
+        && req.content_text.as_deref().map(str::trim).is_none_or(str::is_empty);
 
-    let (mut snapshot, mut diagnostics) =
-        convert_to_gas_snapshot(&raw, &mapping, &units, req.dataset_name.as_deref())?;
-    diagnostics
-        .warnings
-        .extend(ignored_units_override_warning(&raw, req.units.as_ref()));
+    let (mut snapshot, diagnostics, source) = if is_direct_path_only {
+        if let Some(p) = req.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            let allowed_roots = crate::security::allowed_data_roots(None, true);
+            let canonical = validate_import_path_with_roots(p, &allowed_roots)?;
+            if is_native_snapshot_path(&canonical)
+                && req.mapping.as_ref().is_none_or(is_default_native_mapping)
+            {
+                let (snap, mut diag) = load_native_snapshot_direct(
+                    &canonical,
+                    req.max_cells,
+                    req.dataset_name.as_deref(),
+                )?;
+                if let Some(u) = req.units.as_ref() {
+                    let identity = cgs_core::universal_import::UnitConversionSpec::from_preset(
+                        cgs_core::universal_import::UnitPreset::AstroKpcMsunKms,
+                    );
+                    if u.length_unit != identity.length_unit
+                        || u.density_unit != identity.density_unit
+                        || u.thermal_unit != identity.thermal_unit
+                        || u.metallicity_unit != identity.metallicity_unit
+                        || u.comoving_a_scaling
+                        || u.little_h_scaling
+                    {
+                        diag.warnings.push(
+                            "Unit overrides ignored: native snapshots are already loaded in physical units."
+                                .into(),
+                        );
+                    }
+                }
+                (snap, diag, sanitized_file_label(&canonical))
+            } else {
+                let (raw, source) = resolve_raw_dataset_with_roots(
+                    None,
+                    Some(p),
+                    req.filename.as_deref(),
+                    None,
+                    None,
+                    req.max_cells,
+                    &allowed_roots,
+                )?;
+                let mapping = req.mapping.unwrap_or_else(|| {
+                    let col_names: Vec<String> = raw.columns.keys().cloned().collect();
+                    suggest_schema_mapping(&col_names)
+                });
+                check_required_mapping_for_load(&raw, &mapping)?;
+                let units = resolve_units_for_mapping(&raw, &mapping, req.units.as_ref());
+                let (snap, mut diag) =
+                    convert_to_gas_snapshot(&raw, &mapping, &units, req.dataset_name.as_deref())?;
+                diag.warnings
+                    .extend(ignored_units_override_warning(&raw, req.units.as_ref()));
+                (snap, diag, source)
+            }
+        } else {
+            return Err(UniversalImportError::InvalidFormat(
+                "Provide one of demo_id, path, content_text, or content_base64".into(),
+            ));
+        }
+    } else {
+        let (raw, source) = resolve_raw_dataset(
+            req.demo_id.as_deref(),
+            req.path.as_deref(),
+            req.filename.as_deref(),
+            req.content_text.as_deref(),
+            req.content_base64.as_deref(),
+            req.max_cells,
+        )?;
+        let mapping = req.mapping.unwrap_or_else(|| {
+            let col_names: Vec<String> = raw.columns.keys().cloned().collect();
+            suggest_schema_mapping(&col_names)
+        });
+        check_required_mapping_for_load(&raw, &mapping)?;
+        let units = resolve_units_for_mapping(&raw, &mapping, req.units.as_ref());
+        let (snap, mut diag) =
+            convert_to_gas_snapshot(&raw, &mapping, &units, req.dataset_name.as_deref())?;
+        diag.warnings
+            .extend(ignored_units_override_warning(&raw, req.units.as_ref()));
+        (snap, diag, source)
+    };
     apply_eeos_unless_grid_code(&mut snapshot);
 
     bail_if_cancelled(cancelled)?;
@@ -536,6 +642,11 @@ pub struct ColumnarExportRequest {
     pub include_stars: Option<bool>,
     #[serde(default)]
     pub dataset_name: Option<String>,
+    /// Explicit opt-in to synthesize a 512-cell `demo-cgm` snapshot when no snapshot is loaded.
+    /// Defaults to `false` so unloaded sessions return `409 Conflict` rather than silently
+    /// exporting synthetic data.
+    #[serde(default)]
+    pub demo: bool,
 }
 
 /// Optional JSON wrapper accepted by `POST /api/import/columnar/inspect` in addition to raw binary.
@@ -572,13 +683,22 @@ pub async fn columnar_export_handler(
     };
 
     let loaded_opt = state.loaded.read().ok().and_then(|g| g.clone());
+    if loaded_opt.is_none() && !req.demo {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": "No snapshot is currently loaded. Load a simulation snapshot before exporting Arrow IPC (or pass {\"demo\": true} to export a demo-cgm sample)."
+            })),
+        )
+            .into_response();
+    }
     let res = tokio::task::spawn_blocking(move || {
         let fallback_snap;
         let snap: &GasSnapshot = if let Some(loaded) = &loaded_opt {
             &loaded.snapshot
         } else {
             fallback_snap = GasSnapshot::load_preset("demo-cgm", Some(512))
-                .ok_or_else(|| "failed to synthesize fallback snapshot".to_string())?;
+                .ok_or_else(|| "failed to synthesize demo snapshot".to_string())?;
             &fallback_snap
         };
 
@@ -1257,14 +1377,14 @@ mod tests {
         std::os::unix::fs::symlink(outside.join("secret.csv"), allowed.join("hydro_cells.csv")).unwrap();
 
         let p = info_path.to_string_lossy().to_string();
-        let err = super::resolve_raw_dataset_with_roots(None, Some(&p), None, None, None, &roots)
+        let err = super::resolve_raw_dataset_with_roots(None, Some(&p), None, None, None, None, &roots)
             .unwrap_err();
         assert!(err.to_string().contains("outside allowed data roots"), "{err}");
 
         // The same table as a regular file inside the roots is accepted.
         std::fs::remove_file(allowed.join("hydro_cells.csv")).unwrap();
         std::fs::write(allowed.join("hydro_cells.csv"), table.trim_start()).unwrap();
-        let (raw, _) = super::resolve_raw_dataset_with_roots(None, Some(&p), None, None, None, &roots).unwrap();
+        let (raw, _) = super::resolve_raw_dataset_with_roots(None, Some(&p), None, None, None, None, &roots).unwrap();
         assert!(!raw.columns.is_empty());
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -1364,5 +1484,128 @@ mod tests {
         assert!(head.starts_with("HTTP/1.1 200"), "{head}");
         assert!(state.current_snapshot_version() > v0);
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn test_api_import_load_native_preserves_physics_and_enforces_max_cells() {
+        let state = AppState::new(
+            "nonexistent-ui-dir",
+            crate::test_temp::unique_test_dir("cgs-r9-native-api"),
+        );
+        let app = build_router(state.clone());
+
+        let mut snap = cgs_core::GasSnapshot::load_preset("demo-cgm", Some(256)).unwrap();
+        let n = snap.len();
+        snap.meta.periodic = true;
+        snap.meta.cosmology =
+            cgs_core::cosmology::FlatLcdmCosmology::from_header(0.6774, 0.3089, 0.6911);
+        snap.meta.xhat = [0.0, 1.0, 0.0];
+        snap.meta.yhat = [0.0, 0.0, 1.0];
+        snap.meta.lhat = [1.0, 0.0, 0.0];
+        snap.ne_cm3 = vec![0.02; n];
+        snap.sfr_msun_yr = vec![0.1; n];
+        snap.dust_msun = vec![50.0; n];
+        snap.black_holes = Some(cgs_core::snapshot::BlackHoleParticles {
+            x_kpc: vec![0.0],
+            y_kpc: vec![0.0],
+            z_kpc: vec![0.0],
+            vx_kms: vec![0.0],
+            vy_kms: vec![0.0],
+            vz_kms: vec![0.0],
+            mass_msun: vec![1.0e7],
+            mdot_msun_yr: vec![0.01],
+            cum_egy_therm: vec![2.0],
+            cum_egy_kin: vec![1.0],
+            eddington_ratio: vec![0.04],
+        });
+        snap.element_abundances = Some(cgs_core::snapshot::ElementAbundances {
+            c_frac: vec![2.0e-3; n],
+            n_frac: vec![6.0e-4; n],
+            o_frac: vec![5.0e-3; n],
+            ne_frac: vec![1.1e-3; n],
+            mg_frac: vec![6.5e-4; n],
+            si_frac: vec![6.2e-4; n],
+            fe_frac: vec![1.0e-3; n],
+            h_frac: vec![0.75; n],
+        });
+
+        let dir = std::env::temp_dir().join(format!("cgs-r9-native-api-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rich_physics.cgs-snap");
+        std::fs::write(&path, snap.to_cgs1_bytes().unwrap()).unwrap();
+
+        let body = serde_json::json!({
+            "path": path.to_string_lossy(),
+            "max_cells": 64
+        });
+        let (st, json) = post_json(&app, "/api/import/load", body.to_string()).await;
+        assert_eq!(st, StatusCode::OK, "{json}");
+        assert!(json["meta"]["num_cells"].as_u64().unwrap() <= 64);
+
+        let guard = state.loaded.read().unwrap();
+        let loaded = &guard.as_ref().unwrap().snapshot;
+        assert!(loaded.len() <= 64 && !loaded.is_empty());
+        assert_eq!(loaded.ne_cm3.len(), loaded.len());
+        assert_eq!(loaded.sfr_msun_yr.len(), loaded.len());
+        assert_eq!(loaded.dust_msun.len(), loaded.len());
+        assert!(loaded.stars.as_ref().is_some_and(|s| !s.is_empty()));
+        assert_eq!(loaded.black_holes.as_ref().map(|b| b.len()), Some(1));
+        assert!(loaded
+            .element_abundances
+            .as_ref()
+            .is_some_and(|e| e.len() == loaded.len()));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_validate_import_path_accepts_athdf_and_snapdir() {
+        let base = std::env::temp_dir().join(format!("cgs-r9-athdf-snapdir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let allowed = base.join("allowed");
+        let snapdir = allowed.join("snapdir_099");
+        std::fs::create_dir_all(&snapdir).unwrap();
+        let athdf = allowed.join("out.00010.athdf");
+        std::fs::write(&athdf, b"\x89HDF\r\n\x1a\n").unwrap();
+        std::fs::write(snapdir.join("snap_099.0.hdf5"), b"\x89HDF\r\n\x1a\n").unwrap();
+        std::fs::write(snapdir.join("snap_099.1.hdf5"), b"\x89HDF\r\n\x1a\n").unwrap();
+        let roots = vec![std::fs::canonicalize(&allowed).unwrap()];
+
+        assert!(
+            super::validate_import_path_with_roots(&athdf.to_string_lossy(), &roots).is_ok(),
+            ".athdf must be accepted"
+        );
+        assert!(
+            super::validate_import_path_with_roots(&snapdir.to_string_lossy(), &roots).is_ok(),
+            "snapdir_099 with HDF5 shards must be accepted"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn test_columnar_export_returns_conflict_when_unloaded_unless_demo_flag() {
+        let state = AppState::new(
+            "nonexistent-ui-dir",
+            crate::test_temp::unique_test_dir("cgs-r9-columnar-empty"),
+        );
+        let app = build_router(state);
+
+        // 1. Empty AppState without demo flag returns 409 Conflict (not synthetic 200 OK)
+        let (st, json) = post_json(&app, "/api/import/columnar/export", "{}".to_string()).await;
+        assert_eq!(st, StatusCode::CONFLICT, "expected 409 Conflict when unloaded, got {json}");
+        assert!(json["error"].as_str().unwrap_or("").contains("No snapshot"));
+
+        // 2. Explicit {"demo": true} still works when requested
+        let req_demo = Request::builder()
+            .method("POST")
+            .uri("/api/import/columnar/export")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"demo":true,"max_rows":64}"#))
+            .unwrap();
+        let resp_demo = app.oneshot(req_demo).await.unwrap();
+        assert_eq!(resp_demo.status(), StatusCode::OK);
+        let bytes = resp_demo.into_body().collect().await.unwrap().to_bytes();
+        assert!(bytes.starts_with(b"CGSARROW"));
     }
 }

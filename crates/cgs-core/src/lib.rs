@@ -353,10 +353,11 @@ pub use dust_pol::{
     HRO_TRANSITION_LOG10_NH,
 };
 pub use emissivity::{
-    emissivity_cgs, evaluate_all_emissivities, evaluate_all_emissivities_at_z, line_index_by_id,
-    log10_emissivity, log10_surface_brightness, surface_brightness_cgs, CloudyEmissivitiesResponse,
-    EmissionLinePrediction, EmissionLineSpec, CLOUDY_PROVENANCE, CM_PER_KPC, EMISSION_LINES,
-    LOG10_4PI_ARCSEC2_PER_SR,
+    emissivity_cgs, evaluate_all_emissivities, evaluate_all_emissivities_at_z,
+    evaluate_all_emissivities_at_z_with_model, line_index_by_id, log10_emissivity,
+    log10_surface_brightness, surface_brightness_cgs, CloudyEmissivitiesResponse,
+    EmissionLinePrediction, EmissionLineSpec, CLOUDY_C23_EMISSIVITY_PROVENANCE, CLOUDY_PROVENANCE,
+    CM_PER_KPC, EMISSION_LINES, LOG10_4PI_ARCSEC2_PER_SR,
 };
 pub use enzo_grackle_toolkit::{
     detect_local_enzo_grackle_status, evaluate_grackle_rates, free_fall_time_myr,
@@ -534,7 +535,8 @@ pub use nebular_sed::{
 pub use ionization::{
     all_16_ion_densities, all_16_ion_densities_with_model, compute_cloudy_ion_ratio,
     compute_cloudy_ion_ratio_with_model, evaluate_all_ion_fractions,
-    evaluate_all_lines_surface_brightness, evaluate_line_emissivity,
+    evaluate_all_ion_fractions_with_model, evaluate_all_lines_surface_brightness,
+    evaluate_line_emissivity,
     evaluate_line_emissivity_with_table, halpha_case_b_eff_alpha_cgs, hydrogen_case_b_alpha_cgs,
     ion_fraction, ion_fraction_cloudy, ion_fraction_cloudy_with_model, ion_fraction_slice,
     ion_fraction_slice_with_model, ion_fraction_with_model, ion_number_density,
