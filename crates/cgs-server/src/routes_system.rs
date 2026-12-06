@@ -1327,12 +1327,11 @@ pub(crate) fn list_local_fs_dir_with_roots(
     requested_dir: Option<String>,
     allowed_roots: &[PathBuf],
 ) -> Result<FsListResponse, String> {
-    let home_dir = std::env::var("HOME")
-        .ok()
+    let home_dir = crate::security::resolve_user_home_env()
         .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
         .map(PathBuf::from)
         .and_then(|p| std::fs::canonicalize(p).ok())
+        .map(crate::security::strip_windows_verbatim_prefix)
         .filter(|p| p.is_dir() && crate::security::is_within_allowed_roots(p, allowed_roots));
 
     let canonical = match requested_dir.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
@@ -1407,11 +1406,13 @@ pub(crate) fn list_local_fs_dir_with_roots(
 
         let resolved_path = if is_symlink {
             match std::fs::canonicalize(&entry_path) {
-                Ok(p) if crate::security::is_within_allowed_roots(&p, allowed_roots) => p,
+                Ok(p) if crate::security::is_within_allowed_roots(&p, allowed_roots) => {
+                    crate::security::strip_windows_verbatim_prefix(p)
+                }
                 _ => continue,
             }
         } else {
-            canonical.join(&name)
+            crate::security::strip_windows_verbatim_prefix(canonical.clone()).join(&name)
         };
 
         if is_dir {
@@ -1509,10 +1510,15 @@ pub(crate) fn list_local_fs_dir_with_roots(
             .then_with(|| a.name.cmp(&b.name))
     });
 
+    let display_canonical = crate::security::strip_windows_verbatim_prefix(canonical.clone());
     let parent_dir = canonical
         .parent()
         .filter(|p| crate::security::is_within_allowed_roots(p, allowed_roots))
-        .map(|p| p.to_string_lossy().into_owned());
+        .map(|p| {
+            crate::security::strip_windows_verbatim_prefix(p.to_path_buf())
+                .to_string_lossy()
+                .into_owned()
+        });
     let shortcuts: Vec<FsShortcut> = collect_fs_shortcuts(home_dir.as_deref())
         .into_iter()
         .filter(|s| {
@@ -1521,7 +1527,7 @@ pub(crate) fn list_local_fs_dir_with_roots(
         .collect();
 
     Ok(FsListResponse {
-        current_dir: canonical.to_string_lossy().into_owned(),
+        current_dir: display_canonical.to_string_lossy().into_owned(),
         parent_dir,
         entries,
         home_dir: home_dir.map(|p| p.to_string_lossy().into_owned()),

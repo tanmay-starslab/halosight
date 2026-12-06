@@ -1264,7 +1264,9 @@ use std::io::Read;
         std::fs::write(tmp_root.join(".secret.hdf5"), vec![2u8; 64]).unwrap();
         std::fs::write(tmp_root.join("readme.txt"), b"ignore me").unwrap();
 
-        let canon_root = std::fs::canonicalize(&tmp_root).unwrap();
+        let canon_root = crate::security::strip_windows_verbatim_prefix(
+            std::fs::canonicalize(&tmp_root).unwrap(),
+        );
         let state = AppState::new("ui/dist", "/tmp/cgs-server-test-cache-fs");
         let app = build_router(state);
 
@@ -3631,7 +3633,9 @@ use std::io::Read;
         std::fs::write(tmp_root.join("cutout.hdf5"), vec![0u8; 1024]).unwrap();
         std::fs::write(tmp_root.join("notes.txt"), b"skip").unwrap();
 
-        let canon_root = std::fs::canonicalize(&tmp_root).unwrap();
+        let canon_root = crate::security::strip_windows_verbatim_prefix(
+            std::fs::canonicalize(&tmp_root).unwrap(),
+        );
         let app = build_router(AppState::new("ui/dist", "/tmp/cgs-server-test-cache-fs-mf"));
 
         // 1. Listing parent directory tags snapdir_600 & flat_shards as snapshot dirs and recognizes all formats
@@ -3676,7 +3680,9 @@ use std::io::Read;
         assert!(parsed.entries.iter().all(|e| e.name != "notes.txt"));
 
         // 2. Listing inside flat_shards collapses all 16 shard files into ONE single entry pointing to shard 0
-        let canon_flat = std::fs::canonicalize(&flat_dir).unwrap();
+        let canon_flat = crate::security::strip_windows_verbatim_prefix(
+            std::fs::canonicalize(&flat_dir).unwrap(),
+        );
         let resp_flat = app
             .oneshot(
                 Request::builder()
@@ -7505,6 +7511,7 @@ with h5py.File(path, "w") as f:
     #[tokio::test]
     async fn test_auth_token_gates_api_routes_and_disables_python() {
         let tmp = crate::test_temp::unique_test_dir("cgs-auth-token-test");
+        std::fs::create_dir_all(&tmp).unwrap();
         let open = build_router(AppState::new(&tmp, &tmp));
         let gated_state = AppState::new(&tmp, &tmp).with_auth_token("s3cret-token");
         assert!(
@@ -7524,7 +7531,8 @@ with h5py.File(path, "w") as f:
             b.body(Body::empty()).unwrap()
         };
 
-        for uri in ["/api/health", "/api/fs/list?dir=/tmp", "/api/notebook/status"] {
+        let fs_list_uri = format!("/api/fs/list?dir={}", tmp.to_string_lossy());
+        for uri in ["/api/health", fs_list_uri.as_str(), "/api/notebook/status"] {
             let resp = gated.clone().oneshot(get(uri, None, None)).await.unwrap();
             assert_eq!(resp.status(), StatusCode::UNAUTHORIZED, "{uri} without token");
             let resp = gated
@@ -7542,7 +7550,7 @@ with h5py.File(path, "w") as f:
         }
 
         // Right Bearer token returns 200 on both /api/health and /api/fs/list.
-        for uri in ["/api/health", "/api/fs/list?dir=/tmp"] {
+        for uri in ["/api/health", fs_list_uri.as_str()] {
             let resp = gated
                 .clone()
                 .oneshot(get(uri, Some("Bearer s3cret-token"), None))
@@ -7622,10 +7630,11 @@ with h5py.File(path, "w") as f:
         assert_eq!(exec_resp.status(), StatusCode::FORBIDDEN);
 
         // Unset token keeps local development open.
-        for uri in ["/api/health", "/api/fs/list?dir=/tmp"] {
+        for uri in ["/api/health", fs_list_uri.as_str()] {
             let resp = open.clone().oneshot(get(uri, None, None)).await.unwrap();
             assert_eq!(resp.status(), StatusCode::OK, "{uri} when unset");
         }
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[tokio::test]

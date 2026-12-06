@@ -448,8 +448,8 @@ pub fn resolve_python_from_env_full(
         if base.is_file() {
             return base.to_string_lossy().into_owned();
         }
-        for rel in ["bin/python3", "bin/python", "Scripts/python.exe"] {
-            let candidate = base.join(rel);
+        for parts in [["bin", "python3"], ["bin", "python"], ["Scripts", "python.exe"]] {
+            let candidate = base.join(parts[0]).join(parts[1]);
             if candidate.is_file() {
                 return candidate.to_string_lossy().into_owned();
             }
@@ -1680,7 +1680,7 @@ mod tests {
         let dir_conda = crate::test_temp::unique_test_dir("cgs_r13_conda");
         for d in [&dir_env, &dir_venv, &dir_conda] {
             std::fs::create_dir_all(d.join("bin")).unwrap();
-            std::fs::write(d.join("bin/python3"), "#!/bin/sh\n").unwrap();
+            std::fs::write(d.join("bin").join("python3"), "#!/bin/sh\n").unwrap();
         }
         let s_env = dir_env.to_string_lossy().into_owned();
         let s_venv = dir_venv.to_string_lossy().into_owned();
@@ -1689,17 +1689,17 @@ mod tests {
         // Whitespace-only CGS_PYTHON falls through to CGS_PYTHON_ENV
         assert_eq!(
             resolve_python_from_env_full(Some("   "), Some(&s_env), Some(&s_venv), Some(&s_conda)),
-            dir_env.join("bin/python3").to_string_lossy()
+            dir_env.join("bin").join("python3").to_string_lossy()
         );
         // CGS_PYTHON_ENV omitted -> VIRTUAL_ENV beats CONDA_PREFIX
         assert_eq!(
             resolve_python_from_env_full(None, Some("  "), Some(&s_venv), Some(&s_conda)),
-            dir_venv.join("bin/python3").to_string_lossy()
+            dir_venv.join("bin").join("python3").to_string_lossy()
         );
         // Only CONDA_PREFIX set
         assert_eq!(
             resolve_python_from_env_full(None, None, None, Some(&s_conda)),
-            dir_conda.join("bin/python3").to_string_lossy()
+            dir_conda.join("bin").join("python3").to_string_lossy()
         );
         let _ = std::fs::remove_dir_all(&dir_env);
         let _ = std::fs::remove_dir_all(&dir_venv);

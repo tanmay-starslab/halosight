@@ -1079,15 +1079,17 @@ mod tests {
 
     #[test]
     fn catalog_path_redaction_and_paths_cap() {
-        // 1. Missing path under '~/' must not leak expanded $HOME directory
+        // 1. Missing path under '~/' must not leak expanded $HOME / %USERPROFILE% directory
         let err = validate_catalog_path("~/definitely_nonexistent_w57_catalog.csv")
             .expect_err("nonexistent catalog path should fail");
-        if let Ok(home) = std::env::var("HOME") {
-            if !home.is_empty() && home != "/" {
-                assert!(
-                    !err.contains(&home),
-                    "error message must not leak $HOME ({home}): {err}"
-                );
+        for var in ["HOME", "USERPROFILE"] {
+            if let Ok(home) = std::env::var(var) {
+                if !home.is_empty() && home != "/" {
+                    assert!(
+                        !err.contains(&home),
+                        "error message must not leak {var} ({home}): {err}"
+                    );
+                }
             }
         }
         assert!(err.contains("definitely_nonexistent_w57_catalog.csv"));

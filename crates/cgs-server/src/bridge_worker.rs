@@ -1006,6 +1006,12 @@ for raw in sys.stdin:
         };
 
         // Kill ONLY our test's mock worker PID mid-load.
+        #[cfg(windows)]
+        let kill_status = Command::new("taskkill")
+            .args(["/F", "/PID", &killed_pid.to_string()])
+            .status()
+            .expect("taskkill mock worker");
+        #[cfg(not(windows))]
         let kill_status = Command::new("kill")
             .args(["-9", &killed_pid.to_string()])
             .status()

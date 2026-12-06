@@ -13896,25 +13896,42 @@ mod tests {
 
     #[test]
     fn cli_search_path_strips_relative_and_empty_entries() {
-        let raw_path = std::ffi::OsStr::new(".:./bin:relative/dir::/usr/bin:/bin:/usr/bin");
+        let abs_usr_bin = std::path::PathBuf::from(if cfg!(windows) {
+            r"C:\usr\bin"
+        } else {
+            "/usr/bin"
+        });
+        let abs_bin = std::path::PathBuf::from(if cfg!(windows) {
+            r"C:\bin"
+        } else {
+            "/bin"
+        });
+        let abs_local_bin = std::path::PathBuf::from(if cfg!(windows) {
+            r"C:\usr\local\bin"
+        } else {
+            "/usr/local/bin"
+        });
+        let raw_path = std::env::join_paths([
+            std::path::Path::new("."),
+            std::path::Path::new("./bin"),
+            std::path::Path::new("relative/dir"),
+            std::path::Path::new(""),
+            abs_usr_bin.as_path(),
+            abs_bin.as_path(),
+            abs_usr_bin.as_path(),
+        ])
+        .expect("join raw PATH");
         let fallback = vec![
             std::path::PathBuf::from("relative_fallback"),
-            std::path::PathBuf::from("/usr/local/bin"),
+            abs_local_bin.clone(),
         ];
-        let sanitized = cli_search_path(Some(raw_path), &fallback).expect("sanitized PATH");
+        let sanitized = cli_search_path(Some(raw_path.as_os_str()), &fallback).expect("sanitized PATH");
         let entries: Vec<std::path::PathBuf> = std::env::split_paths(&sanitized).collect();
         assert!(
             entries.iter().all(|p| p.is_absolute()),
             "all PATH entries must be absolute, got {entries:?}"
         );
-        assert_eq!(
-            entries,
-            vec![
-                std::path::PathBuf::from("/usr/bin"),
-                std::path::PathBuf::from("/bin"),
-                std::path::PathBuf::from("/usr/local/bin"),
-            ]
-        );
+        assert_eq!(entries, vec![abs_usr_bin, abs_bin, abs_local_bin]);
     }
 
     #[test]
