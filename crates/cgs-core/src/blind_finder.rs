@@ -397,13 +397,16 @@ pub fn estimate_continuum(
     let mut next_kept = vec![false; n];
     let mut deep_dips = vec![false; n];
     let mut iterations = 0usize;
+    let mut needs_refit = false;
 
-    for iter in 0..max_iter {
-        iterations = iter + 1;
+    let fit_chebyshev = |mask: &[bool],
+                         normal_out: &mut [[f64; MAX_CHEB_M]; MAX_CHEB_M],
+                         cont_out: &mut [f64]|
+     -> bool {
         let mut ata = [[0.0_f64; MAX_CHEB_M]; MAX_CHEB_M];
         let mut aty = [0.0_f64; MAX_CHEB_M];
         for i in 0..n {
-            if !kept[i] {
+            if !mask[i] {
                 continue;
             }
             let b_row = &basis_table[i * m..(i + 1) * m];
@@ -423,15 +426,11 @@ pub fn estimate_continuum(
             }
             ata[r][r] += 1e-10;
         }
-
-        let coeffs = if let Some(c_sol) = solve_linear_stack(ata, aty, m) {
-            normal_mat = ata;
-            c_sol
-        } else {
-            break;
+        let Some(coeffs) = solve_linear_stack(ata, aty, m) else {
+            return false;
         };
-
-        for (i, cont_slot) in continuum_s.iter_mut().enumerate().take(n) {
+        *normal_out = ata;
+        for (i, cont_slot) in cont_out.iter_mut().enumerate().take(n) {
             let b_row = &basis_table[i * m..(i + 1) * m];
             let mut val = 0.0;
             for k in 0..m {
@@ -439,6 +438,15 @@ pub fn estimate_continuum(
             }
             *cont_slot = val;
         }
+        true
+    };
+
+    for iter in 0..max_iter {
+        iterations = iter + 1;
+        if !fit_chebyshev(&kept, &mut normal_mat, &mut continuum_s) {
+            break;
+        }
+        needs_refit = false;
 
         // Compute robust residual scatter across currently kept pixels (dimensionless units)
         kept_res.clear();
@@ -506,6 +514,13 @@ pub fn estimate_continuum(
             break;
         }
         std::mem::swap(&mut kept, &mut next_kept);
+        needs_refit = true;
+    }
+
+    // If max_iter exited immediately after swapping `kept`, refit once so `continuum_s`
+    // and `normal_mat` match the final `kept` mask.
+    if needs_refit {
+        let _ = fit_chebyshev(&kept, &mut normal_mat, &mut continuum_s);
     }
 
     // Final continuum statistics & covariance uncertainty
@@ -784,26 +799,30 @@ pub fn detect_absorption_lines(
         }
     }
 
-    // 3-pixel smoothed normalized flux for reliable continuum-recovery detection
+    // 3-pixel smoothed normalized flux for reliable continuum-recovery detection,
+    // skipping non-finite or non-positive-error pixels so a single NaN cannot poison neighbors.
     let mut flux_sm = vec![1.0_f64; n];
     let mut err_sm = vec![0.03_f64; n];
-    {
-        const INV_3: f64 = 1.0 / 3.0;
-        let e0 = flux_norm_err[0];
-        let e1 = flux_norm_err[1];
-        flux_sm[0] = 0.5 * (flux_norm[0] + flux_norm[1]);
-        err_sm[0] = 0.5 * (e0 * e0 + e1 * e1).sqrt();
-        for i in 1..(n - 1) {
-            let em = flux_norm_err[i - 1];
-            let ec = flux_norm_err[i];
-            let ep = flux_norm_err[i + 1];
-            flux_sm[i] = (flux_norm[i - 1] + flux_norm[i] + flux_norm[i + 1]) * INV_3;
-            err_sm[i] = (em * em + ec * ec + ep * ep).sqrt() * INV_3;
+    for i in 0..n {
+        let lo_j = i.saturating_sub(1);
+        let hi_j = (i + 1).min(n - 1);
+        let mut f_sum = 0.0_f64;
+        let mut e2_sum = 0.0_f64;
+        let mut cnt = 0usize;
+        for j in lo_j..=hi_j {
+            let fj = flux_norm[j];
+            let ej = flux_norm_err[j];
+            if fj.is_finite() && ej.is_finite() && ej > 0.0 {
+                f_sum += fj;
+                e2_sum += ej * ej;
+                cnt += 1;
+            }
         }
-        let el0 = flux_norm_err[n - 2];
-        let el1 = flux_norm_err[n - 1];
-        flux_sm[n - 1] = 0.5 * (flux_norm[n - 2] + flux_norm[n - 1]);
-        err_sm[n - 1] = 0.5 * (el0 * el0 + el1 * el1).sqrt();
+        if cnt > 0 {
+            let inv_cnt = 1.0 / (cnt as f64);
+            flux_sm[i] = f_sum * inv_cnt;
+            err_sm[i] = (e2_sum.sqrt() * inv_cnt).max(1e-6);
+        }
     }
 
     // Extract contiguous above-threshold runs, splitting across clear continuum recovery gaps
@@ -923,57 +942,81 @@ pub fn detect_absorption_lines(
     let mut detections: Vec<DetectedLine> = Vec::with_capacity(merged.len());
     for (lo, hi) in merged {
         let mut pk_idx = lo;
-        let mut pk_snr = snr_profile[lo];
-        let mut f_min = flux_norm[lo];
+        let mut pk_snr = f64::NEG_INFINITY;
+        let mut f_min = f64::INFINITY;
         let mut ew = 0.0_f64;
         let mut ew_var = 0.0_f64;
         let mut w_lam_num = 0.0_f64;
         let mut w_lam_den = 0.0_f64;
+        let mut lam_lo = f64::INFINITY;
+        let mut lam_hi = f64::NEG_INFINITY;
 
         for k in lo..=hi {
-            if snr_profile[k] > pk_snr {
+            if snr_profile[k].is_finite() && snr_profile[k] > pk_snr {
                 pk_snr = snr_profile[k];
                 pk_idx = k;
             }
-            if flux_norm[k] < f_min {
-                f_min = flux_norm[k];
+            let wk = wave_a[k];
+            let fk = flux_norm[k];
+            let ek = flux_norm_err[k];
+            if !wk.is_finite() || !fk.is_finite() || !ek.is_finite() || ek <= 0.0 {
+                continue;
             }
-            let def = 1.0 - flux_norm[k];
+            if wk < lam_lo {
+                lam_lo = wk;
+            }
+            if wk > lam_hi {
+                lam_hi = wk;
+            }
+            if fk < f_min {
+                f_min = fk;
+            }
+            let def = 1.0 - fk;
             let dl = dlam[k];
             ew += def * dl;
-            let e_pix = flux_norm_err[k] * dl;
+            let e_pix = ek * dl;
             ew_var += e_pix * e_pix;
 
             let pos_def = def.max(0.0);
             let wt = pos_def * inv_var[k];
-            w_lam_num += wt * wave_a[k];
+            w_lam_num += wt * wk;
             w_lam_den += wt;
         }
 
+        if !f_min.is_finite() || !lam_lo.is_finite() || !lam_hi.is_finite() {
+            continue;
+        }
         let ew_err = ew_var.sqrt().max(1e-6);
         let ew_snr = ew / ew_err;
-        // Require positive absorption EW and genuine matched-filter peak
-        if ew <= 0.0 || pk_snr < sigma_thresh {
+        // Require positive finite absorption EW and genuine matched-filter peak
+        if !ew.is_finite() || ew <= 0.0 || !pk_snr.is_finite() || pk_snr < sigma_thresh {
             continue;
         }
 
-        let lam_obs = if w_lam_den > 0.0 {
+        let lam_obs = if w_lam_den > 0.0 && w_lam_num.is_finite() {
             w_lam_num / w_lam_den
-        } else {
+        } else if wave_a[pk_idx].is_finite() {
             wave_a[pk_idx]
+        } else {
+            0.5 * (lam_lo + lam_hi)
         };
 
         // Centroid variance from weighted second moment / SNR
         let mut m2 = 0.0_f64;
         if w_lam_den > 0.0 {
             for k in lo..=hi {
-                let pos_def = (1.0 - flux_norm[k]).max(0.0);
+                let wk = wave_a[k];
+                let fk = flux_norm[k];
+                if !wk.is_finite() || !fk.is_finite() {
+                    continue;
+                }
+                let pos_def = (1.0 - fk).max(0.0);
                 let wt = pos_def * inv_var[k];
-                let dw = wave_a[k] - lam_obs;
+                let dw = wk - lam_obs;
                 m2 += wt * dw * dw;
             }
         }
-        let rms_w = if w_lam_den > 0.0 {
+        let rms_w = if w_lam_den > 0.0 && m2.is_finite() && m2 >= 0.0 {
             (m2 / w_lam_den).sqrt()
         } else {
             dlam[pk_idx]
@@ -983,35 +1026,38 @@ pub fn detect_absorption_lines(
         // Measure FWHM from half-maximum depth of (1 - F)
         let depth_max = (1.0 - f_min).max(1e-4);
         let half_depth = 0.5 * depth_max;
-        let mut left_w = wave_a[lo];
+        let mut left_w = lam_lo;
         for k in lo..=hi {
-            if 1.0 - flux_norm[k] >= half_depth {
+            if wave_a[k].is_finite() && flux_norm[k].is_finite() && 1.0 - flux_norm[k] >= half_depth
+            {
                 left_w = wave_a[k];
                 break;
             }
         }
-        let mut right_w = wave_a[hi];
+        let mut right_w = lam_hi;
         for k in (lo..=hi).rev() {
-            if 1.0 - flux_norm[k] >= half_depth {
+            if wave_a[k].is_finite() && flux_norm[k].is_finite() && 1.0 - flux_norm[k] >= half_depth
+            {
                 right_w = wave_a[k];
                 break;
             }
         }
         let fwhm_a = (right_w - left_w)
+            .abs()
             .max(2.3548 * rms_w)
             .max(1.5 * dlam[pk_idx]);
         let fwhm_kms = C_KMS * fwhm_a / lam_obs.max(1.0);
 
-        let v_min = C_KMS * (wave_a[lo] - lam_obs) / lam_obs.max(1.0);
-        let v_max = C_KMS * (wave_a[hi] - lam_obs) / lam_obs.max(1.0);
+        let v_min = C_KMS * (lam_lo - lam_obs) / lam_obs.max(1.0);
+        let v_max = C_KMS * (lam_hi - lam_obs) / lam_obs.max(1.0);
         let peak_tau = -(f_min.clamp(0.005, 1.0)).ln();
 
         detections.push(DetectedLine {
             index: detections.len(),
             lambda_obs_a: lam_obs,
             lambda_err_a: lam_err,
-            lambda_min_a: wave_a[lo],
-            lambda_max_a: wave_a[hi],
+            lambda_min_a: lam_lo,
+            lambda_max_a: lam_hi,
             pix_start: lo,
             pix_end: hi,
             significance_sigma: pk_snr.max(ew_snr),
@@ -1909,6 +1955,23 @@ fn find_deepest_residual_velocity(
     best_idx.map(|idx| (primary.vel_kms[idx], deficit[idx].clamp(0.05, 0.95)))
 }
 
+fn sort_spectrum_ascending(
+    x: Vec<f64>,
+    y: Vec<f64>,
+    err: Vec<f64>,
+) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    let n = x.len().min(y.len()).min(err.len());
+    if n <= 1 || x[..n].windows(2).all(|w| w[0] <= w[1]) {
+        return (x, y, err);
+    }
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&a, &b| x[a].total_cmp(&x[b]));
+    let xs = order.iter().map(|&i| x[i]).collect();
+    let ys = order.iter().map(|&i| y[i]).collect();
+    let es = order.iter().map(|&i| err[i]).collect();
+    (xs, ys, es)
+}
+
 /// Automatically fit `1` to `max_components` (up to `6`) Voigt components jointly across
 /// the requested transitions and select the optimal component count via
 /// $\mathrm{BIC}(k) = \chi^2 + 3k \ln N_{\rm pix}$, stopping when $\Delta\mathrm{BIC} > -6$.
@@ -1932,14 +1995,18 @@ pub fn auto_deblend_voigt(req: &AutoDeblendRequest) -> Result<AutoDeblendResult,
     } else if !req.wave_a.is_empty()
         && !req.flux_norm.is_empty()
     {
+        let n = req.wave_a.len().min(req.flux_norm.len());
+        let raw_err = if req.flux_norm_err.len() >= n {
+            req.flux_norm_err[..n].to_vec()
+        } else {
+            vec![0.03; n]
+        };
+        let (ws, fs, es) =
+            sort_spectrum_ascending(req.wave_a[..n].to_vec(), req.flux_norm[..n].to_vec(), raw_err);
         (
-            req.wave_a.clone(),
-            req.flux_norm.clone(),
-            if req.flux_norm_err.len() == req.flux_norm.len() {
-                req.flux_norm_err.clone()
-            } else {
-                vec![0.03; req.flux_norm.len()]
-            },
+            ws,
+            fs,
+            es,
             req.resolving_power,
             req.object_name
                 .clone()
@@ -2003,10 +2070,24 @@ pub fn auto_deblend_voigt(req: &AutoDeblendRequest) -> Result<AutoDeblendResult,
             primary_ion = t.label.clone().unwrap_or_else(|| id.clone());
         }
         resolved_ids.push(id);
+        let n_t = t.vel_kms.len().min(t.flux.len());
+        let raw_t_err = if t.flux_err.len() >= n_t {
+            t.flux_err[..n_t].to_vec()
+        } else {
+            vec![0.03; n_t]
+        };
+        let (vel_s, flux_s, err_s) = sort_spectrum_ascending(
+            t.vel_kms[..n_t].to_vec(),
+            t.flux[..n_t].to_vec(),
+            raw_t_err,
+        );
         transitions.push(TransitionSpectrumInput {
             lambda_rest_a: Some(lambda),
             f_osc: Some(f_osc),
             gamma_s: t.gamma_s.or(cat.map(|c| c.gamma_s)),
+            vel_kms: vel_s,
+            flux: flux_s,
+            flux_err: err_s,
             ..t.clone()
         });
     }
@@ -2713,7 +2794,7 @@ pub fn parse_blind_spectrum_text(text: &str) -> Result<ParsedBlindSpectrum, Stri
     let mut wave = Vec::new();
     let mut flux = Vec::new();
     let mut err = Vec::new();
-    let mut has_err = true;
+    let mut any_missing_err = false;
 
     for raw_line in text.lines() {
         let line = raw_line.trim();
@@ -2746,12 +2827,12 @@ pub fn parse_blind_spectrum_text(text: &str) -> Result<ParsedBlindSpectrum, Stri
             if e.is_finite() && e > 0.0 {
                 err.push(e);
             } else {
-                has_err = false;
-                err.push(0.03);
+                any_missing_err = true;
+                err.push(f64::NAN);
             }
         } else {
-            has_err = false;
-            err.push(0.03);
+            any_missing_err = true;
+            err.push(f64::NAN);
         }
     }
 
@@ -2769,9 +2850,13 @@ pub fn parse_blind_spectrum_text(text: &str) -> Result<ParsedBlindSpectrum, Stri
     let flux_s: Vec<f64> = order.iter().map(|&i| flux[i]).collect();
     let mut err_s: Vec<f64> = order.iter().map(|&i| err[i]).collect();
 
-    if !has_err {
+    if any_missing_err {
         let sigma = estimate_der_sigma(&flux_s);
-        err_s.fill(sigma);
+        for e in &mut err_s {
+            if !e.is_finite() || *e <= 0.0 {
+                *e = sigma;
+            }
+        }
     }
 
     Ok((wave_s, flux_s, err_s))
@@ -2864,11 +2949,16 @@ pub fn run_blind_finder(req: &BlindFindRequest) -> Result<BlindFindResult, Strin
     let (source_id, object_name, instrument, r_opt, wave_a, flux_raw, flux_err) =
         if !req.wave_a.is_empty() && !req.flux_raw.is_empty() {
             let n = req.wave_a.len().min(req.flux_raw.len());
-            let err = if req.flux_err.len() >= n {
+            let raw_err = if req.flux_err.len() >= n {
                 req.flux_err[..n].to_vec()
             } else {
                 vec![estimate_der_sigma(&req.flux_raw[..n]); n]
             };
+            let (ws, fs, es) = sort_spectrum_ascending(
+                req.wave_a[..n].to_vec(),
+                req.flux_raw[..n].to_vec(),
+                raw_err,
+            );
             (
                 req.preset
                     .clone()
@@ -2878,9 +2968,9 @@ pub fn run_blind_finder(req: &BlindFindRequest) -> Result<BlindFindResult, Strin
                     .unwrap_or_else(|| "Custom 1D Spectrum".to_string()),
                 "User Spectrum".to_string(),
                 req.resolving_power.or(Some(25_000.0)),
-                req.wave_a[..n].to_vec(),
-                req.flux_raw[..n].to_vec(),
-                err,
+                ws,
+                fs,
+                es,
             )
         } else if let Some(txt) = req.text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             let (w, f, e) = parse_blind_spectrum_text(txt)?;
