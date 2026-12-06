@@ -38,6 +38,11 @@ const PROBE_COMMAND_TIMEOUT_SECS: u64 = 20;
 const SUBMIT_COMMAND_TIMEOUT_SECS: u64 = 30;
 const CANCEL_COMMAND_TIMEOUT_SECS: u64 = 15;
 const HEALTH_POLL_ATTEMPTS: usize = 24;
+/// Direct SSH workers load `CGS_SNAPSHOT` synchronously before binding `serve()`; give them a
+/// longer readiness window (60s default, 120s when `CGS_SNAPSHOT` is configured) so slow snapshot
+/// loads are not prematurely killed.
+const DIRECT_HEALTH_POLL_ATTEMPTS: usize = 240;
+const DIRECT_SNAPSHOT_HEALTH_POLL_ATTEMPTS: usize = 480;
 const HEALTH_POLL_INTERVAL_MS: u64 = 250;
 /// Gentle on slurmctld/pbs_server: one squeue/qstat every 10 s while the job queues.
 const RENDEZVOUS_POLL_INTERVAL_MS: u64 = 10_000;
@@ -987,6 +992,16 @@ pub fn discover_ssh_config_hosts(path: Option<&Path>) -> (Vec<SshConfigHost>, Op
         Ok(content) => (parse_ssh_config(&content), Some("~/.ssh/config".to_string())),
         Err(_) => (Vec::new(), None),
     }
+}
+
+/// Resolve the configured `User` for `host` from `~/.ssh/config` (or an override path) so
+/// `-J` hop tunnels to compute nodes carry the same cluster username when `user` is omitted.
+pub fn resolve_ssh_config_user(host: &str, ssh_config_override: Option<&Path>) -> Option<String> {
+    let (hosts, _) = discover_ssh_config_hosts(ssh_config_override);
+    hosts
+        .into_iter()
+        .find(|entry| entry.alias == host || entry.hostname.as_deref() == Some(host))
+        .and_then(|entry| entry.user)
 }
 
 // ============================================================================
@@ -2298,7 +2313,7 @@ fn build_loopback_proxy_client() -> reqwest::Client {
     reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(120))
+        .timeout(Duration::from_secs(crate::DEFAULT_HTTP_REQUEST_TIMEOUT_SECS))
         .build()
         .expect("failed to build loopback tunnel proxy HTTP client")
 }
@@ -2416,6 +2431,18 @@ impl RemoteSshManager {
             .collect()
     }
 
+    fn read_profiles_strict_locked(&self) -> Result<Vec<RemoteClusterProfile>, String> {
+        match std::fs::read_to_string(&self.profiles_path) {
+            Ok(raw) => serde_json::from_str::<Vec<RemoteClusterProfile>>(&raw).map_err(|e| {
+                format!(
+                    "remote_profiles.json is malformed ({e}); refusing to overwrite saved profiles"
+                )
+            }),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+            Err(e) => Err(format!("failed reading remote_profiles.json: {e}")),
+        }
+    }
+
     fn save_profiles_locked(&self, profiles: &[RemoteClusterProfile]) -> Result<(), String> {
         if let Some(parent) = self.profiles_path.parent() {
             std::fs::create_dir_all(parent)
@@ -2424,8 +2451,25 @@ impl RemoteSshManager {
         let json = serde_json::to_string_pretty(profiles)
             .map_err(|e| format!("failed serializing profiles: {e}"))?;
         let tmp_path = self.profiles_path.with_extension("json.tmp");
-        std::fs::write(&tmp_path, json)
-            .map_err(|e| format!("failed writing temp profiles file: {e}"))?;
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp_path)
+                .map_err(|e| format!("failed creating temp profiles file: {e}"))?;
+            f.write_all(json.as_bytes())
+                .map_err(|e| format!("failed writing temp profiles file: {e}"))?;
+        }
+        #[cfg(not(unix))]
+        {
+            std::fs::write(&tmp_path, json)
+                .map_err(|e| format!("failed writing temp profiles file: {e}"))?;
+        }
         std::fs::rename(&tmp_path, &self.profiles_path)
             .map_err(|e| format!("failed committing profiles file: {e}"))?;
         Ok(())
@@ -2460,10 +2504,7 @@ impl RemoteSshManager {
             .profiles_lock
             .lock()
             .map_err(|_| "profiles lock poisoned".to_string())?;
-        let mut list: Vec<RemoteClusterProfile> = std::fs::read_to_string(&self.profiles_path)
-            .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default();
+        let mut list = self.read_profiles_strict_locked()?;
 
         if let Some(pos) = list.iter().position(|p| p.id == validated.id) {
             list[pos] = validated.clone();
@@ -2480,10 +2521,7 @@ impl RemoteSshManager {
             .profiles_lock
             .lock()
             .map_err(|_| "profiles lock poisoned".to_string())?;
-        let mut list: Vec<RemoteClusterProfile> = std::fs::read_to_string(&self.profiles_path)
-            .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default();
+        let mut list = self.read_profiles_strict_locked()?;
         let before = list.len();
         list.retain(|p| p.id != id);
         let removed = list.len() != before;
@@ -2710,9 +2748,12 @@ impl RemoteSshManager {
             .connect_lock
             .try_lock()
             .map_err(|_| CONNECT_IN_PROGRESS.to_string())?;
+        let resolved_user = profile.user.clone().or_else(|| {
+            resolve_ssh_config_user(&profile.ssh_host, self.ssh_config_override.as_deref())
+        });
         let target = SshTarget {
             host: profile.ssh_host.clone(),
-            user: profile.user.clone(),
+            user: resolved_user,
             port: profile.port,
         };
 
@@ -2723,10 +2764,10 @@ impl RemoteSshManager {
         // `self.session` is populated (during probe, Direct launch, or sbatch/qsub/bsub).
         let (flight_gen, _flight_guard) = self.begin_connect_flight();
 
-        let local_port = match req.local_port {
-            Some(p) if p > 0 => p,
-            _ => allocate_free_local_port()?,
-        };
+        // Defer ephemeral local port allocation until after batch rendezvous so another local
+        // process cannot claim the port during an up-to-30-min queue wait.
+        let requested_local_port = req.local_port.filter(|&p| p > 0);
+        let preview_local_port = requested_local_port.unwrap_or(0);
         let session_tag = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() % 100_000_000)
@@ -2773,7 +2814,7 @@ impl RemoteSshManager {
                     let preview = generate_launch_preview(
                         &profile,
                         SchedulerKind::Direct,
-                        local_port,
+                        preview_local_port,
                         remote_port,
                         "",
                         &auth_token,
@@ -2818,7 +2859,7 @@ impl RemoteSshManager {
                         state: ConnectionStateKind::Connecting,
                         scheduler: SchedulerKind::Direct,
                         profile: profile.clone(),
-                        local_port,
+                        local_port: preview_local_port,
                         remote_node: profile.ssh_host.clone(),
                         remote_port,
                         job_id: None,
@@ -2842,7 +2883,7 @@ impl RemoteSshManager {
                     let preview = generate_launch_preview(
                         &profile,
                         resolved_scheduler,
-                        local_port,
+                        preview_local_port,
                         remote_port,
                         &rdv_path,
                         &auth_token,
@@ -2876,7 +2917,7 @@ impl RemoteSshManager {
                         state: ConnectionStateKind::Connecting,
                         scheduler: resolved_scheduler,
                         profile: profile.clone(),
-                        local_port,
+                        local_port: preview_local_port,
                         remote_node: profile.ssh_host.clone(),
                         remote_port,
                         job_id: Some(jid.clone()),
@@ -2978,6 +3019,13 @@ impl RemoteSshManager {
             return Err("Connect cancelled by disconnect".into());
         }
 
+        // Allocate the ephemeral local port right before spawning the SSH tunnel so it is not
+        // stolen while a batch job sits in the cluster queue.
+        let local_port = match requested_local_port {
+            Some(p) => p,
+            None => allocate_free_local_port()?,
+        };
+
         // Open SSH local port forward tunnel
         let mut tunnel = match self
             .runner
@@ -3007,10 +3055,23 @@ impl RemoteSshManager {
             }
         };
 
-        // Wait for tunneled `/api/health` to become ready
+        // Wait for tunneled `/api/health` to become ready.
+        // Direct SSH workers load `CGS_SNAPSHOT` synchronously before binding `serve()`, so give
+        // them a larger startup readiness budget than batch jobs (which already signaled readiness
+        // via their rendezvous file).
+        let health_poll_attempts = match resolved_scheduler {
+            SchedulerKind::Direct | SchedulerKind::Auto => {
+                if profile.remote_snapshot.is_some() {
+                    DIRECT_SNAPSHOT_HEALTH_POLL_ATTEMPTS
+                } else {
+                    DIRECT_HEALTH_POLL_ATTEMPTS
+                }
+            }
+            SchedulerKind::Slurm | SchedulerKind::Pbs | SchedulerKind::Lsf => HEALTH_POLL_ATTEMPTS,
+        };
         let mut healthy = false;
         let mut cancelled_during_health = false;
-        for _ in 0..HEALTH_POLL_ATTEMPTS {
+        for _ in 0..health_poll_attempts {
             let cancelled = self.cancel_notify.notified();
             tokio::pin!(cancelled);
             cancelled.as_mut().enable();
@@ -3083,6 +3144,7 @@ impl RemoteSshManager {
                     .abort_job(&target, resolved_scheduler, jid, rdv, msg)
                     .await);
             } else if let Some(pid) = remote_pid {
+                let msg = format!("{msg}{}", self.direct_log_tail(&target, active_remote_port).await);
                 self.clear_session_if_direct_pid(pid);
                 let _ = self
                     .runner
@@ -3093,6 +3155,7 @@ impl RemoteSshManager {
                         Duration::from_secs(CANCEL_COMMAND_TIMEOUT_SECS),
                     )
                     .await;
+                return Err(msg);
             }
             return Err(msg);
         }
@@ -3198,6 +3261,28 @@ impl RemoteSshManager {
             .map(|o| o.stdout)
             .unwrap_or_default();
         format!("; log ~/{log}:\n{}", tail.trim())
+    }
+
+    /// `"; log ~/<path>:\n<last 40 lines>"` for a Direct SSH worker, for connect error messages.
+    async fn direct_log_tail(&self, target: &SshTarget, remote_port: u16) -> String {
+        let log = format!("{REMOTE_RUN_DIR}/cgs-direct-{remote_port}.log");
+        let tail = self
+            .runner
+            .run_remote_command(
+                target,
+                &format!("tail -n 40 '{log}' 2>/dev/null; true"),
+                None,
+                Duration::from_secs(CANCEL_COMMAND_TIMEOUT_SECS),
+            )
+            .await
+            .map(|o| o.stdout)
+            .unwrap_or_default();
+        let trimmed = tail.trim();
+        if trimmed.is_empty() {
+            String::new()
+        } else {
+            format!("; log ~/{log}:\n{trimmed}")
+        }
     }
 
     fn set_job_state(&self, jid: &str, state: String) {
@@ -3496,10 +3581,41 @@ pub async fn status_handler(State(state): State<AppState>) -> Response {
 
 const DEFAULT_PROXY_BODY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_PROXY_BODY_BYTES: usize = 64 * 1024 * 1024;
+const IMPORT_PROXY_BODY_BYTES: usize = 65 * 1024 * 1024;
+const LARGE_UPLOAD_PROXY_BODY_BYTES: usize = 256 * 1024 * 1024;
 const MAX_PROXY_FALLBACK_RETAIN_BYTES: usize = 1024 * 1024;
 const MAX_CONCURRENT_LARGE_PROXY_BODIES: usize = 4;
 const PROXY_LOOP_HEADER: &str = "x-cgs-proxied";
 const COMPUTE_TARGET_HEADER: &str = "x-cgs-compute-target";
+
+fn proxy_loop_nonce() -> &'static str {
+    static NONCE: OnceLock<String> = OnceLock::new();
+    NONCE.get_or_init(|| {
+        generate_session_token().unwrap_or_else(|_| format!("cgs-loop-{}", std::process::id()))
+    })
+}
+
+fn is_labs_session_input_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/labs/sessions/") else {
+        return false;
+    };
+    let mut parts = rest.split('/');
+    matches!(
+        (parts.next(), parts.next(), parts.next(), parts.next()),
+        (Some(sid), Some("inputs"), Some(slot), None) if !sid.is_empty() && !slot.is_empty()
+    )
+}
+
+fn is_toolkit_upload_path(path: &str) -> bool {
+    let Some(rest) = path.strip_prefix("/api/toolkits/") else {
+        return false;
+    };
+    let mut parts = rest.split('/');
+    matches!(
+        (parts.next(), parts.next(), parts.next()),
+        (Some(tool), Some("upload"), None) if !tool.is_empty()
+    )
+}
 
 fn large_proxy_body_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
     static SEM: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
@@ -3507,13 +3623,24 @@ fn large_proxy_body_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
 }
 
 /// Endpoint-aware request body byte cap for the remote SSH tunnel proxy.
-/// Standard endpoints match Axum's 2 MiB default limit; explicit large export, import,
-/// and upstream upload endpoints allow up to 64 MiB.
+/// Matches per-route `DefaultBodyLimit` layers in `lib.rs` and `routes_labs.rs`
+/// (2 MiB default, 64 MiB toolkit/movie/upstream uploads, 65 MiB universal import,
+/// 256 MiB FITS 2D export and lab session inputs).
 pub fn remote_proxy_request_limit_for_path(path: &str) -> usize {
-    if matches!(
+    if path == "/api/export/fits-2d" || is_labs_session_input_path(path) {
+        LARGE_UPLOAD_PROXY_BODY_BYTES
+    } else if crate::path_matches_segment(path, "/api/import") {
+        IMPORT_PROXY_BODY_BYTES
+    } else if matches!(
         path,
-        "/api/export/fits-2d" | "/api/export/paper-package" | "/api/ifu/load" | "/api/upload"
-    ) || path.starts_with("/api/import/")
+        "/api/export/paper-package"
+            | "/api/ifu/load"
+            | "/api/upload"
+            | "/api/toolkit-upload/inspect"
+            | "/api/movie/frame"
+            | "/api/mcmc-sim/inspect-upload"
+            | "/api/wave3d/inspect-upload"
+    ) || is_toolkit_upload_path(path)
         || (path.starts_with("/api/upstream-") && path.contains("/upload-"))
     {
         MAX_PROXY_BODY_BYTES
@@ -3523,8 +3650,9 @@ pub fn remote_proxy_request_limit_for_path(path: &str) -> usize {
 }
 
 /// Returns `true` when an `/api/*` request should be forwarded through the active remote SSH
-/// tunnel. Control-plane, local workstation telemetry/filesystem, external-internet archive
-/// proxies, and non-API routes always stay on the local server.
+/// tunnel. Control-plane, local workstation telemetry/filesystem, package/env/cluster/worker
+/// management, external-internet archive proxies, and non-API routes always stay on the local
+/// server.
 pub fn is_remote_proxyable_api_path(path: &str) -> bool {
     if !path.starts_with("/api/") {
         return false;
@@ -3543,12 +3671,10 @@ pub fn is_remote_proxyable_api_path(path: &str) -> bool {
     }
     const LOCAL_ONLY_EXACT: &[&str] = &[
         "/api/health",
-        "/api/auth/embed-ticket",
         "/api/check-update",
         "/api/stats",
         "/api/telemetry",
         "/api/perf/telemetry",
-        "/api/cache/clear",
         "/api/hf-cache",
         "/api/chat",
         "/api/chat/status",
@@ -3556,20 +3682,34 @@ pub fn is_remote_proxyable_api_path(path: &str) -> bool {
     if LOCAL_ONLY_EXACT.contains(&path) {
         return false;
     }
-    const LOCAL_ONLY_PREFIXES: &[&str] = &[
-        "/api/remote/",
-        "/api/notebook/",
-        "/api/fs/",
-        "/api/hf/",
-        "/api/hosted/",
-        "/api/archive/",
-        "/api/tng/",
-        "/api/tap/",
-        "/api/vo/",
-        "/api/ai/",
-        "/api/terminal/",
+    const LOCAL_ONLY_SEGMENTS: &[&str] = &[
+        "/api/auth",
+        "/api/remote",
+        "/api/notebook",
+        "/api/fs",
+        "/api/hf",
+        "/api/hosted",
+        "/api/archive",
+        "/api/obs-archive",
+        "/api/tng",
+        "/api/tap",
+        "/api/vo",
+        "/api/ai",
+        "/api/terminal",
+        "/api/cluster",
+        "/api/workers",
+        "/api/backends",
+        "/api/envs",
+        "/api/orchestrator",
+        "/api/cache",
+        "/api/samp",
+        "/api/session/bibtex",
+        "/api/packfile",
+        "/api/splats",
     ];
-    !LOCAL_ONLY_PREFIXES.iter().any(|p| path.starts_with(p))
+    !LOCAL_ONLY_SEGMENTS
+        .iter()
+        .any(|prefix| crate::path_matches_segment(path, prefix))
 }
 
 fn is_hop_by_hop_or_stripped_req_header(name: &str) -> bool {
@@ -3590,6 +3730,7 @@ fn is_hop_by_hop_or_stripped_req_header(name: &str) -> bool {
             | "proxy-authenticate"
             | "accept-encoding"
             | "content-length"
+            | "x-cgs-proxied"
     )
 }
 
@@ -3654,7 +3795,12 @@ async fn remote_tunnel_proxy_middleware_with_limit(
     max_resp_bytes: usize,
 ) -> Response {
     let path = req.uri().path();
-    if !is_remote_proxyable_api_path(path) || req.headers().contains_key(PROXY_LOOP_HEADER) {
+    let is_self_loop = req
+        .headers()
+        .get(PROXY_LOOP_HEADER)
+        .and_then(|v| v.to_str().ok())
+        == Some(proxy_loop_nonce());
+    if !is_remote_proxyable_api_path(path) || is_self_loop {
         return next.run(req).await;
     }
 
@@ -3711,7 +3857,7 @@ async fn remote_tunnel_proxy_middleware_with_limit(
         .proxy_client()
         .request(method, &upstream_url)
         .bearer_auth(&auth_token)
-        .header(PROXY_LOOP_HEADER, "1");
+        .header(PROXY_LOOP_HEADER, proxy_loop_nonce());
 
     for (name, value) in &parts.headers {
         let lower = name.as_str().to_ascii_lowercase();
@@ -4891,15 +5037,33 @@ Host raven
         }
 
         for local_only in [
+            "/api/remote",
             "/api/remote/status",
             "/api/remote/connect",
             "/api/remote/disconnect",
             "/api/remote/profiles",
             "/api/health",
+            "/api/auth",
+            "/api/auth/embed-ticket",
             "/api/stats",
             "/api/telemetry",
             "/api/perf/telemetry",
             "/api/cache/clear",
+            "/api/cache/quota",
+            "/api/cluster",
+            "/api/cluster/status",
+            "/api/workers",
+            "/api/workers/spawn",
+            "/api/backends/install",
+            "/api/backends/status",
+            "/api/envs",
+            "/api/envs/ops/op-1/events",
+            "/api/orchestrator/run",
+            "/api/obs-archive/mast",
+            "/api/samp/status",
+            "/api/session/bibtex",
+            "/api/packfile/build",
+            "/api/splats/export",
             "/api/check-update",
             "/api/chat",
             "/api/chat/status",
@@ -5730,7 +5894,11 @@ Host raven
         );
         assert_eq!(
             remote_proxy_request_limit_for_path("/api/export/fits-2d"),
-            MAX_PROXY_BODY_BYTES
+            LARGE_UPLOAD_PROXY_BODY_BYTES
+        );
+        assert_eq!(
+            remote_proxy_request_limit_for_path("/api/labs/sessions/sess-1/inputs/spectrum"),
+            LARGE_UPLOAD_PROXY_BODY_BYTES
         );
         assert_eq!(
             remote_proxy_request_limit_for_path("/api/export/paper-package"),
@@ -5738,10 +5906,38 @@ Host raven
         );
         assert_eq!(
             remote_proxy_request_limit_for_path("/api/import/load"),
-            MAX_PROXY_BODY_BYTES
+            IMPORT_PROXY_BODY_BYTES
         );
         assert_eq!(
             remote_proxy_request_limit_for_path("/api/import/inspect"),
+            IMPORT_PROXY_BODY_BYTES
+        );
+        assert_eq!(
+            remote_proxy_request_limit_for_path("/api/toolkit-upload/inspect"),
+            MAX_PROXY_BODY_BYTES
+        );
+        assert_eq!(
+            remote_proxy_request_limit_for_path("/api/movie/frame"),
+            MAX_PROXY_BODY_BYTES
+        );
+        assert_eq!(
+            remote_proxy_request_limit_for_path("/api/mcmc-sim/inspect-upload"),
+            MAX_PROXY_BODY_BYTES
+        );
+        assert_eq!(
+            remote_proxy_request_limit_for_path("/api/wave3d/inspect-upload"),
+            MAX_PROXY_BODY_BYTES
+        );
+        assert_eq!(
+            remote_proxy_request_limit_for_path("/api/toolkits/radex/upload"),
+            MAX_PROXY_BODY_BYTES
+        );
+        assert_eq!(
+            remote_proxy_request_limit_for_path("/api/toolkits/phoebe/upload"),
+            MAX_PROXY_BODY_BYTES
+        );
+        assert_eq!(
+            remote_proxy_request_limit_for_path("/api/toolkits/lenstronomy/upload"),
             MAX_PROXY_BODY_BYTES
         );
         assert_eq!(
@@ -6111,5 +6307,553 @@ Host raven
             assert_eq!(mgr.current_status().state, ConnectionStateKind::Disconnected);
             let _ = std::fs::remove_dir_all(&tmp_dir);
         }
+    }
+
+    #[test]
+    fn test_corrupt_profiles_file_is_preserved_and_saved_with_0600() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "cgs-remote-corrupt-profiles-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let mgr = RemoteSshManager::new(tmp_dir.clone(), reqwest::Client::new());
+        let profiles_file = tmp_dir.join(PROFILES_FILENAME);
+
+        // Write corrupt JSON and ensure upsert/delete refuse to wipe it
+        let corrupt = "{ not valid json [";
+        std::fs::write(&profiles_file, corrupt).unwrap();
+
+        let err = mgr
+            .upsert_profile(UpsertProfileRequest {
+                id: Some("sol".into()),
+                name: "Sol".into(),
+                ssh_host: "sol.asu.edu".into(),
+                user: None,
+                port: None,
+                scheduler: SchedulerKind::Slurm,
+                cpus: 8,
+                ram_gb: 32,
+                gpus: 0,
+                gpu_type: None,
+                partition: None,
+                account: None,
+                walltime: "02:00:00".into(),
+                remote_binary: "cgs-server".into(),
+                remote_cache_dir: None,
+                remote_snapshot: None,
+            })
+            .unwrap_err();
+        assert!(
+            err.contains("malformed"),
+            "expected malformed profiles error, got: {err}"
+        );
+        assert_eq!(std::fs::read_to_string(&profiles_file).unwrap(), corrupt);
+
+        let del_err = mgr.delete_profile("sol").unwrap_err();
+        assert!(del_err.contains("malformed"));
+        assert_eq!(std::fs::read_to_string(&profiles_file).unwrap(), corrupt);
+
+        // Remove corrupt file and verify clean save uses 0o600 on Unix
+        std::fs::remove_file(&profiles_file).unwrap();
+        let saved = mgr
+            .upsert_profile(UpsertProfileRequest {
+                id: Some("sol".into()),
+                name: "Sol".into(),
+                ssh_host: "sol.asu.edu".into(),
+                user: None,
+                port: None,
+                scheduler: SchedulerKind::Slurm,
+                cpus: 8,
+                ram_gb: 32,
+                gpus: 0,
+                gpu_type: None,
+                partition: None,
+                account: None,
+                walltime: "02:00:00".into(),
+                remote_binary: "cgs-server".into(),
+                remote_cache_dir: None,
+                remote_snapshot: None,
+            })
+            .unwrap();
+        assert_eq!(saved.id, "sol");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&profiles_file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "remote_profiles.json must be mode 0600");
+        }
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_hop_tunnel_resolves_ssh_config_user_and_allocates_local_port_post_rendezvous() {
+        struct InspectRunner {
+            seen_tunnel_target_user: Arc<Mutex<Option<String>>>,
+            seen_tunnel_local_port: Arc<Mutex<u16>>,
+            poll_count: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl SshRunner for InspectRunner {
+            fn poll_interval(&self) -> Duration {
+                Duration::from_millis(1)
+            }
+            fn rendezvous_interval(&self) -> Duration {
+                Duration::from_millis(1)
+            }
+            fn run_remote_command<'a>(
+                &'a self,
+                _target: &'a SshTarget,
+                remote_cmd: &'a str,
+                _stdin_payload: Option<&'a str>,
+                _timeout: Duration,
+            ) -> BoxFuture<'a, Result<SshCommandOutput, String>> {
+                let cmd = remote_cmd.to_string();
+                let polls = Arc::clone(&self.poll_count);
+                Box::pin(async move {
+                    if cmd.contains("sbatch") {
+                        return Ok(SshCommandOutput {
+                            stdout: "778899\n".into(),
+                            stderr: String::new(),
+                            status_code: 0,
+                        });
+                    }
+                    if cmd.contains("squeue") {
+                        let n = polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                        let stdout = if n == 0 {
+                            "\n---\nPENDING\n".to_string()
+                        } else {
+                            "c042:29901\n---\nRUNNING\n".to_string()
+                        };
+                        return Ok(SshCommandOutput {
+                            stdout,
+                            stderr: String::new(),
+                            status_code: 0,
+                        });
+                    }
+                    Ok(SshCommandOutput {
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        status_code: 0,
+                    })
+                })
+            }
+            fn spawn_tunnel<'a>(
+                &'a self,
+                target: &'a SshTarget,
+                local_port: u16,
+                _remote_host: &'a str,
+                _remote_port: u16,
+            ) -> BoxFuture<'a, Result<BoxedTunnel, String>> {
+                *self.seen_tunnel_target_user.lock().unwrap() = target.user.clone();
+                *self.seen_tunnel_local_port.lock().unwrap() = local_port;
+                Box::pin(async {
+                    Ok(Box::new(MockTunnel {
+                        pid: 4242,
+                        alive: Arc::new(AtomicBool::new(true)),
+                    }) as BoxedTunnel)
+                })
+            }
+            fn check_health<'a>(
+                &'a self,
+                _local_port: u16,
+                _auth_token: &'a str,
+            ) -> BoxFuture<'a, Result<bool, String>> {
+                Box::pin(async { Ok(true) })
+            }
+        }
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "cgs-remote-hop-user-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let ssh_cfg = tmp_dir.join("ssh_config");
+        std::fs::write(
+            &ssh_cfg,
+            "Host sol\n  HostName sol.asu.edu\n  User astro_hpc\n",
+        )
+        .unwrap();
+
+        let seen_user = Arc::new(Mutex::new(None));
+        let seen_port = Arc::new(Mutex::new(0u16));
+        let runner = Arc::new(InspectRunner {
+            seen_tunnel_target_user: Arc::clone(&seen_user),
+            seen_tunnel_local_port: Arc::clone(&seen_port),
+            poll_count: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+        });
+        let mgr = RemoteSshManager::new(tmp_dir.clone(), reqwest::Client::new())
+            .with_ssh_config_path(&ssh_cfg)
+            .with_runner(runner);
+
+        let st = mgr
+            .connect(LaunchConfigRequest {
+                profile_id: None,
+                profile_name: Some("Sol".into()),
+                ssh_host: "sol".into(),
+                user: None,
+                port: None,
+                scheduler: SchedulerKind::Slurm,
+                cpus: 4,
+                ram_gb: 16,
+                gpus: 0,
+                gpu_type: None,
+                partition: None,
+                account: None,
+                walltime: "01:00:00".into(),
+                remote_binary: "cgs-server".into(),
+                remote_cache_dir: None,
+                remote_snapshot: None,
+                local_port: None,
+                remote_port: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(st.state, ConnectionStateKind::Connected);
+        assert_eq!(seen_user.lock().unwrap().as_deref(), Some("astro_hpc"));
+        assert!(*seen_port.lock().unwrap() > 0);
+
+        let hop_args = build_hop_tunnel_ssh_args(
+            &SshTarget {
+                host: "sol".into(),
+                user: seen_user.lock().unwrap().clone(),
+                port: None,
+            },
+            *seen_port.lock().unwrap(),
+            "c042",
+            29901,
+        );
+        let l_idx = hop_args.iter().position(|a| a == "-l").expect("missing -l");
+        assert_eq!(hop_args.get(l_idx + 1).map(String::as_str), Some("astro_hpc"));
+
+        let _ = mgr.disconnect().await;
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_direct_mode_failure_reports_log_tail_and_extended_health_budget() {
+        struct DirectFailRunner {
+            health_checks: Arc<std::sync::atomic::AtomicUsize>,
+        }
+        impl SshRunner for DirectFailRunner {
+            fn poll_interval(&self) -> Duration {
+                Duration::from_millis(0)
+            }
+            fn run_remote_command<'a>(
+                &'a self,
+                _target: &'a SshTarget,
+                remote_cmd: &'a str,
+                _stdin_payload: Option<&'a str>,
+                _timeout: Duration,
+            ) -> BoxFuture<'a, Result<SshCommandOutput, String>> {
+                let cmd = remote_cmd.to_string();
+                Box::pin(async move {
+                    if cmd == "sh -s" {
+                        return Ok(SshCommandOutput {
+                            stdout: "66112\n".into(),
+                            stderr: String::new(),
+                            status_code: 0,
+                        });
+                    }
+                    if cmd.contains("tail -n 40") && cmd.contains("cgs-direct-") {
+                        return Ok(SshCommandOutput {
+                            stdout: "Error: failed opening snapshot /scratch/missing.hdf5\n".into(),
+                            stderr: String::new(),
+                            status_code: 0,
+                        });
+                    }
+                    Ok(SshCommandOutput {
+                        stdout: String::new(),
+                        stderr: String::new(),
+                        status_code: 0,
+                    })
+                })
+            }
+            fn spawn_tunnel<'a>(
+                &'a self,
+                _target: &'a SshTarget,
+                _local_port: u16,
+                _remote_host: &'a str,
+                _remote_port: u16,
+            ) -> BoxFuture<'a, Result<BoxedTunnel, String>> {
+                Box::pin(async {
+                    Ok(Box::new(MockTunnel {
+                        pid: 7777,
+                        alive: Arc::new(AtomicBool::new(true)),
+                    }) as BoxedTunnel)
+                })
+            }
+            fn check_health<'a>(
+                &'a self,
+                _local_port: u16,
+                _auth_token: &'a str,
+            ) -> BoxFuture<'a, Result<bool, String>> {
+                self.health_checks
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Box::pin(async { Ok(false) })
+            }
+        }
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "cgs-remote-direct-log-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let checks = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mgr = RemoteSshManager::new(tmp_dir.clone(), reqwest::Client::new()).with_runner(
+            Arc::new(DirectFailRunner {
+                health_checks: Arc::clone(&checks),
+            }),
+        );
+        let err = mgr
+            .connect(LaunchConfigRequest {
+                profile_id: None,
+                profile_name: Some("Direct".into()),
+                ssh_host: "workstation".into(),
+                user: None,
+                port: None,
+                scheduler: SchedulerKind::Direct,
+                cpus: 4,
+                ram_gb: 16,
+                gpus: 0,
+                gpu_type: None,
+                partition: None,
+                account: None,
+                walltime: "01:00:00".into(),
+                remote_binary: "cgs-server".into(),
+                remote_cache_dir: None,
+                remote_snapshot: Some("/scratch/missing.hdf5".into()),
+                local_port: Some(19145),
+                remote_port: Some(19245),
+            })
+            .await
+            .unwrap_err();
+        assert!(
+            checks.load(std::sync::atomic::Ordering::SeqCst) == DIRECT_SNAPSHOT_HEALTH_POLL_ATTEMPTS,
+            "Direct snapshot mode must poll for extended readiness window"
+        );
+        assert!(
+            err.contains("cgs-direct-19245.log") && err.contains("failed opening snapshot"),
+            "Direct startup failure must tail cgs-direct log, got: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_spoofed_proxy_loop_header_cannot_bypass_remote_routing() {
+        use axum::{body::Body, http::Request, routing::get};
+        use tower::ServiceExt;
+
+        let upstream = axum::Router::new().route("/api/ray/cast", get(|| async { "from-remote" }));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, upstream).await;
+        });
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "cgs-remote-loop-hdr-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let state = crate::AppState::without_ui_dir(tmp_dir.clone());
+        {
+            let mut guard = state.remote_ssh.session.lock().unwrap();
+            *guard = Some(ActiveRemoteSession {
+                state: ConnectionStateKind::Connected,
+                scheduler: SchedulerKind::Direct,
+                profile: RemoteClusterProfile {
+                    id: "t".into(),
+                    name: "T".into(),
+                    ssh_host: "sol".into(),
+                    user: None,
+                    port: None,
+                    scheduler: SchedulerKind::Direct,
+                    cpus: 4,
+                    ram_gb: 16,
+                    gpus: 0,
+                    gpu_type: None,
+                    partition: None,
+                    account: None,
+                    walltime: "01:00:00".into(),
+                    remote_binary: "cgs-server".into(),
+                    remote_cache_dir: None,
+                    remote_snapshot: None,
+                },
+                local_port: port,
+                remote_node: "sol".into(),
+                remote_port: port,
+                job_id: None,
+                remote_pid: Some(1234),
+                rendezvous_file: None,
+                tunnel: Some(Box::new(MockTunnel {
+                    pid: 1234,
+                    alive: Arc::new(AtomicBool::new(true)),
+                })),
+                orphaned_tunnel_pid: None,
+                connected_since: 0,
+                error: None,
+                job_state: None,
+                auth_token: "tok".into(),
+            });
+        }
+
+        let app = axum::Router::new()
+            .route("/api/ray/cast", get(|| async { "from-local" }))
+            .layer(axum::middleware::from_fn_with_state(
+                state.clone(),
+                remote_tunnel_proxy_middleware,
+            ));
+
+        // Spoofed `x-cgs-proxied: 1` MUST still route to remote
+        let spoofed = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/ray/cast")
+                    .header(PROXY_LOOP_HEADER, "1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body = axum::body::to_bytes(spoofed.into_body(), 1024).await.unwrap();
+        assert_eq!(&body[..], b"from-remote");
+
+        // Matching per-process nonce stops self-loop and falls through locally
+        let self_loop = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/ray/cast")
+                    .header(PROXY_LOOP_HEADER, proxy_loop_nonce())
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let body2 = axum::body::to_bytes(self_loop.into_body(), 1024).await.unwrap();
+        assert_eq!(&body2[..], b"from-local");
+
+        server_handle.abort();
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_request_timeout_middleware_exempts_remote_connect() {
+        use axum::{body::Body, http::Request};
+        use tower::ServiceExt;
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "cgs-remote-connect-timeout-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        struct SlowConnectRunner;
+        impl SshRunner for SlowConnectRunner {
+            fn poll_interval(&self) -> Duration {
+                Duration::from_millis(1)
+            }
+            fn run_remote_command<'a>(
+                &'a self,
+                _target: &'a SshTarget,
+                _remote_cmd: &'a str,
+                _stdin_payload: Option<&'a str>,
+                _timeout: Duration,
+            ) -> BoxFuture<'a, Result<SshCommandOutput, String>> {
+                Box::pin(async {
+                    tokio::time::sleep(Duration::from_millis(120)).await;
+                    Ok(SshCommandOutput {
+                        stdout: "77712\n".into(),
+                        stderr: String::new(),
+                        status_code: 0,
+                    })
+                })
+            }
+            fn spawn_tunnel<'a>(
+                &'a self,
+                _target: &'a SshTarget,
+                _local_port: u16,
+                _remote_host: &'a str,
+                _remote_port: u16,
+            ) -> BoxFuture<'a, Result<BoxedTunnel, String>> {
+                Box::pin(async {
+                    Ok(Box::new(MockTunnel {
+                        pid: 8888,
+                        alive: Arc::new(AtomicBool::new(true)),
+                    }) as BoxedTunnel)
+                })
+            }
+            fn check_health<'a>(
+                &'a self,
+                _local_port: u16,
+                _auth_token: &'a str,
+            ) -> BoxFuture<'a, Result<bool, String>> {
+                Box::pin(async { Ok(true) })
+            }
+        }
+
+        let mut state = crate::AppState::without_ui_dir(tmp_dir.clone());
+        state.http_request_timeout = Some(Duration::from_millis(40));
+        state.remote_ssh = RemoteSshManager::new(tmp_dir.clone(), reqwest::Client::new())
+            .with_runner(Arc::new(SlowConnectRunner));
+        let app = crate::build_router(state);
+
+        let payload = serde_json::json!({
+            "ssh_host": "sol",
+            "scheduler": "direct",
+            "cpus": 4,
+            "ram_gb": 16,
+            "gpus": 0,
+            "walltime": "01:00:00",
+            "remote_binary": "cgs-server"
+        });
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/remote/connect")
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::OK,
+            "POST /api/remote/connect must not be aborted by global HTTP request timeout"
+        );
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    #[ignore = "requires live SSH host via CGS_TEST_REAL_SSHD_HOST env var"]
+    async fn test_real_sshd_probe_smoke() {
+        let Ok(host) = std::env::var("CGS_TEST_REAL_SSHD_HOST") else {
+            return;
+        };
+        let tmp_dir = std::env::temp_dir().join("cgs-real-sshd-smoke");
+        let mgr = RemoteSshManager::new(tmp_dir.clone(), reqwest::Client::new());
+        let probe = mgr
+            .probe_host(ProbeRequest {
+                ssh_host: host,
+                user: None,
+                port: None,
+                remote_binary: None,
+            })
+            .await
+            .unwrap();
+        assert!(probe.reachable, "real sshd host should be reachable: {probe:?}");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
