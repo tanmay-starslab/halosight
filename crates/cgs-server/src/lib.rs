@@ -5070,7 +5070,14 @@ pub mod ppxf_toolkit_api {
         })
         .await;
         match res {
-            Ok(status) => (StatusCode::OK, Json(status)).into_response(),
+            Ok(status) => {
+                let mut headers = axum::http::HeaderMap::new();
+                headers.insert(
+                    axum::http::header::CACHE_CONTROL,
+                    axum::http::HeaderValue::from_static("public, max-age=60"),
+                );
+                (StatusCode::OK, headers, Json(status)).into_response()
+            }
             Err(e) => (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({ "error": format!("ppxf bridge probe failed: {e}") })),
