@@ -169,10 +169,10 @@ impl RamsesPreset {
                 box_len_mpc_h: 25.0,
                 redshift: 2.0,
                 levelmin: 8,
-                levelmax: 18,
+                levelmax: 20,
                 m_refine: 8.0,
                 jeans_ncells: 4,
-                t_floor_k: 100.0,
+                t_floor_k: 200.0,
                 gamma_poly: 2.0,
                 n_star_cm3: 10.0,
                 mach_number: 6.5,
@@ -190,10 +190,10 @@ impl RamsesPreset {
                 box_len_mpc_h: 0.06,
                 redshift: 0.0,
                 levelmin: 7,
-                levelmax: 15,
+                levelmax: 16,
                 m_refine: 8.0,
                 jeans_ncells: 8,
-                t_floor_k: 50.0,
+                t_floor_k: 100.0,
                 gamma_poly: 2.0,
                 n_star_cm3: 50.0,
                 mach_number: 10.0,
@@ -232,10 +232,10 @@ impl RamsesPreset {
                 box_len_mpc_h: 10.0,
                 redshift: 7.0,
                 levelmin: 8,
-                levelmax: 16,
+                levelmax: 17,
                 m_refine: 8.0,
                 jeans_ncells: 4,
-                t_floor_k: 200.0,
+                t_floor_k: 300.0,
                 gamma_poly: 2.0,
                 n_star_cm3: 5.0,
                 mach_number: 8.0,
@@ -253,11 +253,11 @@ impl RamsesPreset {
                 box_len_mpc_h: 50.0,
                 redshift: 0.1,
                 levelmin: 7,
-                levelmax: 15,
+                levelmax: 16,
                 m_refine: 8.0,
                 jeans_ncells: 4,
                 t_floor_k: 10_000.0,
-                gamma_poly: 1.667,
+                gamma_poly: 2.0,
                 n_star_cm3: 0.1,
                 mach_number: 1.8,
                 virial_alpha: 3.5,
@@ -404,7 +404,7 @@ pub struct RamsesToolkitResponse {
     pub bibtex: String,
 }
 
-/// Path-free local external-engine bridge status for RAMSES / Pymses / yt.
+/// Path-free local external-engine bridge status for RAMSES / Pymses / osyris / yt.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RamsesBridgeStatus {
     pub toolkit: String,
@@ -416,6 +416,8 @@ pub struct RamsesBridgeStatus {
     pub ramses_version: Option<String>,
     pub pymses_available: bool,
     pub pymses_version: Option<String>,
+    pub osyris_available: bool,
+    pub osyris_version: Option<String>,
     pub yt_available: bool,
     pub yt_version: Option<String>,
     pub default_engine: String,
@@ -423,7 +425,15 @@ pub struct RamsesBridgeStatus {
     pub message: String,
 }
 
-static BRIDGE_CACHE: OnceLock<Mutex<Option<(Instant, RamsesBridgeStatus)>>> = OnceLock::new();
+#[derive(Debug, Clone)]
+struct CachedRamsesBridge {
+    captured_at: Instant,
+    py_bin: String,
+    isolate_managed: bool,
+    status: RamsesBridgeStatus,
+}
+
+static BRIDGE_CACHE: OnceLock<Mutex<Option<CachedRamsesBridge>>> = OnceLock::new();
 
 /// Sanitize any user-supplied identifier to `[A-Za-z0-9_-]` (max 48 chars) for safe
 /// embedding in `ramses.nml` and `run_pymses.py`.
@@ -460,21 +470,59 @@ fn sanitize_version_token(raw: &str) -> Option<String> {
 }
 
 /// Run a read-only subprocess with a strict deadline, killing and reaping on timeout.
-fn run_command_bounded(program: &str, args: &[&str], deadline: Instant) -> Option<(bool, String)> {
+fn run_command_bounded(
+    program: &str,
+    args: &[&str],
+    deadline: Instant,
+    isolate_managed: bool,
+) -> Option<(bool, String)> {
     let mut cmd = Command::new(program);
     cmd.args(args);
+    if isolate_managed {
+        for var in ["PYTHONPATH", "PYTHONHOME", "PYTHONSTARTUP", "PYTHONUSERBASE"] {
+            cmd.env_remove(var);
+        }
+        cmd.env("PYTHONNOUSERSITE", "1");
+    }
     let output =
         crate::subprocess_probe::run_bounded_command_until(&mut cmd, deadline, 4096, 0).ok()?;
     let buf = String::from_utf8_lossy(&output.stdout).into_owned();
     Some((output.status.success(), buf))
 }
 
-fn python_probe_candidates_from_env(cgs_python: Option<&str>) -> Vec<String> {
+fn resolve_env_python_path(root: &str) -> Option<String> {
+    let trimmed = root.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let base = std::path::Path::new(trimmed);
+    if base.is_file() {
+        return Some(base.to_string_lossy().into_owned());
+    }
+    for rel in ["bin/python3", "bin/python", "Scripts/python.exe"] {
+        let cand = base.join(rel);
+        if cand.is_file() {
+            return Some(cand.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+fn python_probe_candidates_from_env_full(
+    cgs_python: Option<&str>,
+    cgs_python_env: Option<&str>,
+    virtual_env: Option<&str>,
+    conda_prefix: Option<&str>,
+) -> Vec<String> {
     let mut candidates = Vec::new();
-    if let Some(py) = cgs_python {
-        let trimmed = py.trim();
-        if !trimmed.is_empty() {
-            candidates.push(trimmed.to_string());
+    if let Some(py) = cgs_python.map(str::trim).filter(|s| !s.is_empty()) {
+        candidates.push(py.to_string());
+    }
+    for env_root in [cgs_python_env, virtual_env, conda_prefix].into_iter().flatten() {
+        if let Some(resolved) = resolve_env_python_path(env_root) {
+            if !candidates.iter().any(|c| c == &resolved) {
+                candidates.push(resolved);
+            }
         }
     }
     for fallback in ["python3", "python"] {
@@ -485,14 +533,27 @@ fn python_probe_candidates_from_env(cgs_python: Option<&str>) -> Vec<String> {
     candidates
 }
 
+#[cfg(test)]
+fn python_probe_candidates_from_env(cgs_python: Option<&str>) -> Vec<String> {
+    python_probe_candidates_from_env_full(cgs_python, None, None, None)
+}
+
 fn python_probe_candidates() -> Vec<String> {
     let env_py = std::env::var("CGS_PYTHON").ok();
-    python_probe_candidates_from_env(env_py.as_deref())
+    let env_cgs_venv = std::env::var("CGS_PYTHON_ENV").ok();
+    let env_venv = std::env::var("VIRTUAL_ENV").ok();
+    let env_conda = std::env::var("CONDA_PREFIX").ok();
+    python_probe_candidates_from_env_full(
+        env_py.as_deref(),
+        env_cgs_venv.as_deref(),
+        env_venv.as_deref(),
+        env_conda.as_deref(),
+    )
 }
 
 /// Execute an uncached bounded-timeout (`<= 2.5s` shared deadline) local probe for
-/// `ramses` binary and Python `pymses` / `yt` packages. Never exposes filesystem paths.
-fn probe_local_ramses_bridge_uncached() -> RamsesBridgeStatus {
+/// `ramses` binary and Python `pymses` / `osyris` / `yt` packages. Never exposes filesystem paths.
+fn probe_local_ramses_bridge_uncached(py_bin: Option<&str>, isolate_managed: bool) -> RamsesBridgeStatus {
     let deadline = Instant::now() + BRIDGE_PROBE_BUDGET;
 
     // 1. Check RAMSES binary candidates (shared deadline)
@@ -502,7 +563,7 @@ fn probe_local_ramses_bridge_uncached() -> RamsesBridgeStatus {
         if Instant::now() >= deadline {
             break;
         }
-        if let Some((ok, out)) = run_command_bounded(candidate, &["--version"], deadline) {
+        if let Some((ok, out)) = run_command_bounded(candidate, &["--version"], deadline, false) {
             if ok {
                 ramses_available = true;
                 ramses_version = sanitize_version_token(&out).or_else(|| Some("detected".to_string()));
@@ -511,53 +572,86 @@ fn probe_local_ramses_bridge_uncached() -> RamsesBridgeStatus {
         }
     }
 
-    // 2. Check Python `pymses` and `yt` in a single bounded invocation (never printing sys.executable)
+    // 2. Check Python `pymses`, `osyris`, and `yt` in a single bounded invocation (never printing sys.executable)
     let mut pymses_available = false;
     let mut pymses_version: Option<String> = None;
+    let mut osyris_available = false;
+    let mut osyris_version: Option<String> = None;
     let mut yt_available = false;
     let mut yt_version: Option<String> = None;
 
     const PY_PROBE: &str = concat!(
-        "import importlib\n",
-        "for mod in ('pymses', 'yt'):\n",
+        "import importlib, importlib.metadata, importlib.util\n",
+        "for mod in ('pymses', 'osyris', 'yt'):\n",
         "    try:\n",
-        "        m = importlib.import_module(mod)\n",
-        "        v = str(getattr(m, '__version__', 'installed'))\n",
-        "        print(f'{mod}=1:{v}')\n",
+        "        if importlib.util.find_spec(mod) is None:\n",
+        "            print(f'{mod}=0:')\n",
+        "            continue\n",
+        "        v = None\n",
+        "        for dist in (mod, mod.replace('_', '-'), mod.lower()):\n",
+        "            try:\n",
+        "                v = importlib.metadata.version(dist)\n",
+        "                if v:\n",
+        "                    break\n",
+        "            except Exception:\n",
+        "                pass\n",
+        "        if not v:\n",
+        "            m = importlib.import_module(mod)\n",
+        "            v = getattr(m, '__version__', None)\n",
+        "        print(f'{mod}=1:{v or \"installed\"}')\n",
         "    except Exception:\n",
         "        print(f'{mod}=0:')\n"
     );
 
-    for py_bin in python_probe_candidates() {
+    let candidates: Vec<String> = match py_bin.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(explicit) if isolate_managed => vec![explicit.to_string()],
+        Some(explicit) => {
+            let mut list = vec![explicit.to_string()];
+            for cand in python_probe_candidates() {
+                if !list.iter().any(|existing| existing == &cand) {
+                    list.push(cand);
+                }
+            }
+            list
+        }
+        None => python_probe_candidates(),
+    };
+
+    let py_args: &[&str] = if isolate_managed {
+        &["-I", "-c", PY_PROBE]
+    } else {
+        &["-c", PY_PROBE]
+    };
+
+    for py_cand in candidates {
         if Instant::now() >= deadline {
             break;
         }
-        if let Some((ok, out)) = run_command_bounded(&py_bin, &["-c", PY_PROBE], deadline) {
+        if let Some((ok, out)) = run_command_bounded(&py_cand, py_args, deadline, isolate_managed) {
             if ok {
                 for line in out.lines() {
-                    if !pymses_available {
-                        if let Some(rest) = line.strip_prefix("pymses=1:") {
-                            pymses_available = true;
-                            pymses_version = sanitize_version_token(rest)
-                                .or_else(|| Some("installed".to_string()));
-                        }
-                    }
-                    if !yt_available {
-                        if let Some(rest) = line.strip_prefix("yt=1:") {
-                            yt_available = true;
-                            yt_version = sanitize_version_token(rest)
-                                .or_else(|| Some("installed".to_string()));
-                        }
+                    if let Some(rest) = line.strip_prefix("pymses=1:") {
+                        pymses_available = true;
+                        pymses_version =
+                            sanitize_version_token(rest).or_else(|| Some("installed".to_string()));
+                    } else if let Some(rest) = line.strip_prefix("osyris=1:") {
+                        osyris_available = true;
+                        osyris_version =
+                            sanitize_version_token(rest).or_else(|| Some("installed".to_string()));
+                    } else if let Some(rest) = line.strip_prefix("yt=1:") {
+                        yt_available = true;
+                        yt_version =
+                            sanitize_version_token(rest).or_else(|| Some("installed".to_string()));
                     }
                 }
-                if pymses_available && yt_available {
-                    break;
-                }
+                // Stop after the first working Python interpreter so packages are never mixed across envs.
+                break;
             }
         }
     }
 
-    let external_available = ramses_available || pymses_available || yt_available;
+    let external_available =
+        ramses_available || pymses_available || osyris_available || yt_available;
     let message = if external_available {
         let mut found = Vec::new();
         if ramses_available {
@@ -565,6 +659,9 @@ fn probe_local_ramses_bridge_uncached() -> RamsesBridgeStatus {
         }
         if pymses_available {
             found.push("pymses");
+        }
+        if osyris_available {
+            found.push("osyris");
         }
         if yt_available {
             found.push("yt");
@@ -582,12 +679,14 @@ fn probe_local_ramses_bridge_uncached() -> RamsesBridgeStatus {
         toolkit: "ramses".to_string(),
         native_engine: "Instant Rust AMR Octree Solver".to_string(),
         native_available: true,
-        external_engine: "RAMSES / Pymses / yt".to_string(),
+        external_engine: "RAMSES / Osyris / yt / Pymses".to_string(),
         external_available,
         ramses_available,
         ramses_version,
         pymses_available,
         pymses_version,
+        osyris_available,
+        osyris_version,
         yt_available,
         yt_version,
         default_engine: "native_rust".to_string(),
@@ -596,21 +695,52 @@ fn probe_local_ramses_bridge_uncached() -> RamsesBridgeStatus {
     }
 }
 
-/// Cached (`OnceLock` + 60s TTL), bounded-timeout (`<= 2.5s`), path-free local probe.
-pub fn probe_local_ramses_bridge() -> RamsesBridgeStatus {
+/// Cached (`OnceLock` + 60s TTL), bounded-timeout (`<= 2.5s`), path-free local probe using an
+/// explicit Python executable (e.g. managed `cgm` env) with optional isolation and cache bypass.
+pub fn probe_local_ramses_bridge_for_python(
+    py_bin: Option<&str>,
+    isolate_managed: bool,
+    refresh: bool,
+) -> RamsesBridgeStatus {
+    let resolved_key = py_bin
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| {
+            python_probe_candidates()
+                .into_iter()
+                .next()
+                .unwrap_or_else(|| "python3".to_string())
+        });
+
     let cache = BRIDGE_CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = cache.lock() {
-        if let Some((captured_at, ref status)) = *guard {
-            if captured_at.elapsed() < BRIDGE_CACHE_TTL {
-                return status.clone();
+    if !refresh {
+        if let Ok(guard) = cache.lock() {
+            if let Some(ref cached) = *guard {
+                if cached.captured_at.elapsed() < BRIDGE_CACHE_TTL
+                    && cached.py_bin == resolved_key
+                    && cached.isolate_managed == isolate_managed
+                {
+                    return cached.status.clone();
+                }
             }
         }
     }
-    let fresh = probe_local_ramses_bridge_uncached();
+    let fresh = probe_local_ramses_bridge_uncached(Some(&resolved_key), isolate_managed);
     if let Ok(mut guard) = cache.lock() {
-        *guard = Some((Instant::now(), fresh.clone()));
+        *guard = Some(CachedRamsesBridge {
+            captured_at: Instant::now(),
+            py_bin: resolved_key,
+            isolate_managed,
+            status: fresh.clone(),
+        });
     }
     fresh
+}
+
+/// Cached (`OnceLock` + 60s TTL), bounded-timeout (`<= 2.5s`), path-free local probe.
+pub fn probe_local_ramses_bridge() -> RamsesBridgeStatus {
+    probe_local_ramses_bridge_for_python(None, false, false)
 }
 
 /// Abramowitz & Stegun (7.1.26) error function approximation (max error < 1.5e-7).
@@ -684,7 +814,8 @@ pub fn resolve_cosmo_enabled(
     })
 }
 
-/// Validate and normalize request parameters, returning `Err` on unknown preset or non-finite values.
+/// Validate and normalize request parameters, returning `Err` on unknown preset,
+/// non-finite values, non-positive/negative physical inputs, or inverted AMR levels.
 pub fn validate_request(req: &RamsesToolkitRequest) -> Result<(Option<RamsesPreset>, RamsesToolkitRequest), String> {
     let resolved_preset = match req.preset.as_deref() {
         Some(raw) if !raw.trim().is_empty() => match RamsesPreset::from_name(raw) {
@@ -705,6 +836,49 @@ pub fn validate_request(req: &RamsesToolkitRequest) -> Result<(Option<RamsesPres
     validate_finite("b_turb", req.b_turb)?;
     validate_finite("plasma_beta", req.plasma_beta)?;
     validate_finite("eps_star_base", req.eps_star_base)?;
+
+    if req.box_len_mpc_h <= 0.0 {
+        return Err("Parameter 'box_len_mpc_h' must be positive (> 0).".to_string());
+    }
+    if req.redshift < 0.0 {
+        return Err("Parameter 'redshift' must be non-negative (>= 0).".to_string());
+    }
+    if req.levelmax <= req.levelmin {
+        return Err(format!(
+            "Parameter 'levelmax' ({}) must be strictly greater than 'levelmin' ({}).",
+            req.levelmax, req.levelmin
+        ));
+    }
+    if req.m_refine <= 0.0 {
+        return Err("Parameter 'm_refine' must be positive (> 0).".to_string());
+    }
+    if req.jeans_ncells == 0 {
+        return Err("Parameter 'jeans_ncells' must be >= 1.".to_string());
+    }
+    if req.t_floor_k <= 0.0 {
+        return Err("Parameter 't_floor_k' must be positive (> 0 K).".to_string());
+    }
+    if req.gamma_poly <= 0.0 {
+        return Err("Parameter 'gamma_poly' must be positive (> 0).".to_string());
+    }
+    if req.n_star_cm3 <= 0.0 {
+        return Err("Parameter 'n_star_cm3' must be positive (> 0 cm^-3).".to_string());
+    }
+    if req.mach_number <= 0.0 {
+        return Err("Parameter 'mach_number' must be positive (> 0).".to_string());
+    }
+    if req.virial_alpha <= 0.0 {
+        return Err("Parameter 'virial_alpha' must be positive (> 0).".to_string());
+    }
+    if req.b_turb <= 0.0 {
+        return Err("Parameter 'b_turb' must be positive (> 0).".to_string());
+    }
+    if req.plasma_beta <= 0.0 {
+        return Err("Parameter 'plasma_beta' must be positive (> 0).".to_string());
+    }
+    if req.eps_star_base <= 0.0 {
+        return Err("Parameter 'eps_star_base' must be positive (> 0).".to_string());
+    }
 
     let cosmo_enabled = resolve_cosmo_enabled(req, resolved_preset);
     let mut clean = req.clone();
@@ -793,6 +967,10 @@ pub fn generate_ramses_nml(req: &RamsesToolkitRequest) -> String {
         let _ = write!(
             nml,
             "\n&OUTPUT_PARAMS\nnoutput=1\naout={aout_target:.6}\n/\n"
+        );
+    } else {
+        nml.push_str(
+            "\n&UNITS_PARAMS\nunits_length=3.085678e24\nunits_density=1.660539e-24\nunits_time=3.155760e13\n/\n",
         );
     }
     let physics_uvb = if cosmo_enabled {
@@ -905,10 +1083,13 @@ if __name__ == "__main__":
         lmax = req.levelmax,
         dx_min = summary.dx_min_pc,
         min_nj = summary.min_jeans_cells,
-        truelove_str = if summary.truelove_satisfied {
-            "PASS >= 4 cells"
-        } else {
-            "UNDER-RESOLVED < 4 cells"
+        truelove_str = {
+            let target = req.jeans_ncells.max(4);
+            if summary.truelove_satisfied {
+                format!("PASS >= {target} cells")
+            } else {
+                format!("UNDER-RESOLVED < {target} cells")
+            }
         },
         mach = req.mach_number,
         alpha = req.virial_alpha,
@@ -1113,7 +1294,7 @@ pub fn run_ramses_toolkit(req: &RamsesToolkitRequest) -> Result<RamsesToolkitRes
 
         let t_truelove_k = truelove_prefactor * mu * rho;
         let p_eff_k_cm3 = n_h * t_eff_k;
-        let truelove_safe = n_jeans >= 4.0;
+        let truelove_safe = n_jeans >= target_nj;
 
         if n_jeans < min_jeans_cells {
             min_jeans_cells = n_jeans;
@@ -1225,7 +1406,7 @@ pub fn run_ramses_toolkit(req: &RamsesToolkitRequest) -> Result<RamsesToolkitRes
         total_memory_gb: total_memory_mb / 1024.0,
         peak_level,
         min_jeans_cells,
-        truelove_satisfied: min_jeans_cells >= 4.0,
+        truelove_satisfied: min_jeans_cells >= target_nj,
         jeans_mass_at_nstar_msun,
         sigma_s,
         s_crit,
@@ -1651,5 +1832,199 @@ mod tests {
             assert!(rel_t <= 1e-12, "T_eff parity mismatch at {i}: rel={rel_t}");
             assert!(rel_nj <= 1e-12, "N_J parity mismatch at {i}: rel={rel_nj}");
         }
+    }
+
+    #[test]
+    fn truelove_safe_matches_target_nj_and_t_truelove_across_all_presets() {
+        for preset in [
+            RamsesPreset::CosmoZoomCgm,
+            RamsesPreset::IsolatedDiskIsm,
+            RamsesPreset::GmcTurbulentCollapse,
+            RamsesPreset::HighzRtReionization,
+            RamsesPreset::ClusterIcmMhd,
+        ] {
+            let req = preset.default_request();
+            let target_nj = req.jeans_ncells.max(4) as f64;
+            let resp = run_ramses_toolkit(&req).expect("preset must succeed");
+
+            assert!(
+                resp.summary.truelove_satisfied,
+                "{:?} should satisfy Truelove criterion (min_jeans_cells={}, target={target_nj})",
+                preset,
+                resp.summary.min_jeans_cells
+            );
+            assert_eq!(
+                resp.summary.truelove_satisfied,
+                resp.summary.min_jeans_cells >= target_nj
+            );
+            for pt in &resp.jeans_curve {
+                assert_eq!(
+                    pt.truelove_safe,
+                    pt.n_jeans >= target_nj,
+                    "{:?} truelove_safe mismatch vs n_jeans >= {target_nj}",
+                    preset
+                );
+                assert_eq!(
+                    pt.truelove_safe,
+                    pt.t_eff_k >= pt.t_truelove_k,
+                    "{:?} truelove_safe ({}) contradicts t_eff_k ({}) >= t_truelove_k ({})",
+                    preset,
+                    pt.truelove_safe,
+                    pt.t_eff_k,
+                    pt.t_truelove_k
+                );
+            }
+        }
+
+        // Also test a borderline case where target_nj = 8 fails while N_J >= 4 would falsely pass
+        let mut borderline = RamsesPreset::IsolatedDiskIsm.default_request();
+        borderline.levelmax = 15;
+        borderline.t_floor_k = 50.0;
+        borderline.jeans_ncells = 8;
+        let resp = run_ramses_toolkit(&borderline).expect("borderline run");
+        assert!(resp.summary.min_jeans_cells >= 4.0 && resp.summary.min_jeans_cells < 8.0);
+        assert!(!resp.summary.truelove_satisfied);
+        assert!(resp
+            .jeans_curve
+            .iter()
+            .any(|pt| !pt.truelove_safe && pt.t_eff_k < pt.t_truelove_k));
+    }
+
+    #[test]
+    fn isolated_runs_emit_units_params_and_validate_rejects_invalid_bounds() {
+        for preset in [RamsesPreset::IsolatedDiskIsm, RamsesPreset::GmcTurbulentCollapse] {
+            let resp = run_ramses_toolkit(&preset.default_request()).expect("isolated preset");
+            assert!(!resp.cosmo_enabled);
+            assert!(resp.ramses_nml.contains("&UNITS_PARAMS"));
+            assert!(resp.ramses_nml.contains("units_length=3.085678e24"));
+            assert!(resp.ramses_nml.contains("units_density=1.660539e-24"));
+            assert!(resp.ramses_nml.contains("units_time=3.155760e13"));
+        }
+
+        let cosmo = run_ramses_toolkit(&RamsesPreset::CosmoZoomCgm.default_request()).unwrap();
+        assert!(!cosmo.ramses_nml.contains("&UNITS_PARAMS"));
+
+        let base = RamsesToolkitRequest::default();
+        let bad_cases = [
+            RamsesToolkitRequest { box_len_mpc_h: 0.0, ..base.clone() },
+            RamsesToolkitRequest { box_len_mpc_h: -1.0, ..base.clone() },
+            RamsesToolkitRequest { redshift: -0.1, ..base.clone() },
+            RamsesToolkitRequest { levelmin: 10, levelmax: 10, ..base.clone() },
+            RamsesToolkitRequest { levelmin: 12, levelmax: 8, ..base.clone() },
+            RamsesToolkitRequest { m_refine: 0.0, ..base.clone() },
+            RamsesToolkitRequest { jeans_ncells: 0, ..base.clone() },
+            RamsesToolkitRequest { t_floor_k: -10.0, ..base.clone() },
+            RamsesToolkitRequest { gamma_poly: 0.0, ..base.clone() },
+            RamsesToolkitRequest { n_star_cm3: 0.0, ..base.clone() },
+            RamsesToolkitRequest { mach_number: -3.0, ..base.clone() },
+            RamsesToolkitRequest { virial_alpha: 0.0, ..base.clone() },
+            RamsesToolkitRequest { b_turb: 0.0, ..base.clone() },
+            RamsesToolkitRequest { plasma_beta: -1.0, ..base.clone() },
+            RamsesToolkitRequest { eps_star_base: 0.0, ..base },
+        ];
+        for bad in bad_cases {
+            assert!(
+                validate_request(&bad).is_err(),
+                "validate_request must reject invalid request: {:?}",
+                bad
+            );
+        }
+    }
+
+    #[test]
+    fn pymses_script_passes_python_ast_parse_across_all_presets() {
+        let py_bin = python_probe_candidates()
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| "python3".to_string());
+        for preset in [
+            RamsesPreset::CosmoZoomCgm,
+            RamsesPreset::IsolatedDiskIsm,
+            RamsesPreset::GmcTurbulentCollapse,
+            RamsesPreset::HighzRtReionization,
+            RamsesPreset::ClusterIcmMhd,
+        ] {
+            let resp = run_ramses_toolkit(&preset.default_request()).expect("preset");
+            let out = Command::new(&py_bin)
+                .args(["-c", "import ast, sys; ast.parse(sys.argv[1])", &resp.pymses_script])
+                .output()
+                .expect("python3 must run ast.parse");
+            assert!(
+                out.status.success(),
+                "pymses_script for {:?} failed ast.parse: {}",
+                preset,
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn probe_candidates_respect_cgs_python_env_virtual_env_and_refresh() {
+        let root = std::env::temp_dir().join(format!("ramses-probe-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let cgs_env = root.join("cgs_env");
+        let venv = root.join("venv");
+        std::fs::create_dir_all(cgs_env.join("bin")).unwrap();
+        std::fs::create_dir_all(venv.join("bin")).unwrap();
+        let cgs_py = cgs_env.join("bin/python3");
+        let venv_py = venv.join("bin/python3");
+        std::fs::write(&cgs_py, "").unwrap();
+        std::fs::write(&venv_py, "").unwrap();
+
+        let candidates = python_probe_candidates_from_env_full(
+            None,
+            Some(cgs_env.to_str().unwrap()),
+            Some(venv.to_str().unwrap()),
+            None,
+        );
+        assert_eq!(candidates[0], cgs_py.to_string_lossy());
+        assert_eq!(candidates[1], venv_py.to_string_lossy());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mock_py = root.join("mock_python.sh");
+            std::fs::write(
+                &mock_py,
+                "#!/bin/sh\necho 'pymses=0:'\necho 'osyris=1:3.2.1'\necho 'yt=1:4.4.4'\n",
+            )
+            .unwrap();
+            std::fs::set_permissions(&mock_py, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+            let st1 = probe_local_ramses_bridge_for_python(
+                Some(mock_py.to_str().unwrap()),
+                false,
+                true,
+            );
+            assert!(!st1.pymses_available);
+            assert!(st1.osyris_available);
+            assert_eq!(st1.osyris_version.as_deref(), Some("3.2.1"));
+            assert!(st1.yt_available);
+            assert_eq!(st1.yt_version.as_deref(), Some("4.4.4"));
+            assert!(st1.external_available);
+
+            // Update mock output; cached call returns old version, refresh=true returns new version
+            std::fs::write(
+                &mock_py,
+                "#!/bin/sh\necho 'pymses=0:'\necho 'osyris=1:3.3.0'\necho 'yt=1:4.5.0'\n",
+            )
+            .unwrap();
+            let cached = probe_local_ramses_bridge_for_python(
+                Some(mock_py.to_str().unwrap()),
+                false,
+                false,
+            );
+            assert_eq!(cached.osyris_version.as_deref(), Some("3.2.1"));
+
+            let refreshed = probe_local_ramses_bridge_for_python(
+                Some(mock_py.to_str().unwrap()),
+                false,
+                true,
+            );
+            assert_eq!(refreshed.osyris_version.as_deref(), Some("3.3.0"));
+            assert_eq!(refreshed.yt_version.as_deref(), Some("4.5.0"));
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -218,7 +218,11 @@ fn every_self_test_import_maps_to_its_own_group() {
     assert_eq!(group_for_toolkit("fire_studio"), Some("cgm"));
     assert_eq!(group_for_toolkit("swift"), Some("cgm"));
     assert_eq!(group_for_toolkit("swiftsimio"), Some("cgm"));
-    for none in ["agama", "auto", "cloudy", "ramses", "pymses", "", "../cgm"] {
+    assert_eq!(group_for_toolkit("ramses"), Some("cgm"));
+    assert_eq!(group_for_toolkit("pymses"), Some("cgm"));
+    assert_eq!(group_for_toolkit("osyris"), Some("cgm"));
+    assert_eq!(group_for_toolkit("yt"), Some("cgm"));
+    for none in ["agama", "auto", "cloudy", "", "../cgm"] {
         assert_eq!(group_for_toolkit(none), None, "{none}");
     }
 }

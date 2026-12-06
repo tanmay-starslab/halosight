@@ -77,7 +77,7 @@ export interface ToolkitEnvInstallResult {
   readonly error: string | null;
 }
 
-export const TOOLKIT_UPLOAD_ACCEPT = '.csv,.tsv,.txt,.dat,.ecsv,.json,.fits,.fit,.hdf5,.h5,.athdf';
+export const TOOLKIT_UPLOAD_ACCEPT = '.csv,.tsv,.txt,.dat,.ecsv,.json,.fits,.fit,.hdf5,.h5,.nml,.athdf';
 export const TOOLKIT_UPLOAD_WITH_HDF5_ACCEPT = TOOLKIT_UPLOAD_ACCEPT;
 const MAX_UPLOAD_BYTES = 16 * 1024 * 1024;
 const MAX_PARSED_ROWS = 20_000;

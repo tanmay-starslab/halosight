@@ -1025,6 +1025,7 @@ pub mod toolkit_upload_api {
         "powderday",
         "arepo-sublink",
         "gizmo-fire",
+        "ramses",
         "rockstar",
         "colossus",
     ];
@@ -1660,11 +1661,85 @@ pub mod toolkit_upload_api {
             if let Some((k, v_raw)) = kv {
                 let v_clean = v_raw.split(['#', '!', '%']).next().unwrap_or("").trim();
                 let k_lower = k.to_ascii_lowercase();
-                if let Ok(num) = v_clean.parse::<f64>() {
+                if k_lower == "cosmo" {
+                    if v_clean.eq_ignore_ascii_case(".true.") || v_clean.eq_ignore_ascii_case("true") {
+                        detected.insert("cosmo_enabled".to_string(), Value::from(true));
+                    } else if v_clean.eq_ignore_ascii_case(".false.") || v_clean.eq_ignore_ascii_case("false") {
+                        detected.insert("cosmo_enabled".to_string(), Value::from(false));
+                    }
+                } else if k_lower == "rt" {
+                    if v_clean.eq_ignore_ascii_case(".true.") || v_clean.eq_ignore_ascii_case("true") {
+                        detected.insert("rt_enabled".to_string(), Value::from(true));
+                    } else if v_clean.eq_ignore_ascii_case(".false.") || v_clean.eq_ignore_ascii_case("false") {
+                        detected.insert("rt_enabled".to_string(), Value::from(false));
+                    }
+                } else if k_lower == "riemann" {
+                    if v_clean.eq_ignore_ascii_case("hlld") {
+                        detected.insert("mhd_enabled".to_string(), Value::from(true));
+                    } else if v_clean.eq_ignore_ascii_case("hllc") {
+                        detected.insert("mhd_enabled".to_string(), Value::from(false));
+                    }
+                } else if k_lower == "m_refine" {
+                    if let Some(first_tok) = v_clean.split(',').next() {
+                        if let Ok(num) = first_tok.trim().parse::<f64>() {
+                            if num.is_finite() && num > 0.0 {
+                                detected.insert("m_refine".to_string(), Value::from(num));
+                            }
+                        }
+                    }
+                } else if k_lower == "jeans_refine" {
+                    if let Some(first_tok) = v_clean.split(',').next() {
+                        if let Ok(num) = first_tok.trim().parse::<u64>() {
+                            if num >= 1 {
+                                detected.insert("jeans_ncells".to_string(), Value::from(num));
+                            }
+                        }
+                    }
+                } else if let Ok(num) = v_clean.parse::<f64>() {
                     if num.is_finite() {
                         match k_lower.as_str() {
                             "redshift" | "z" | "z_final" => {
                                 detected.insert("redshift".to_string(), Value::from(num));
+                            }
+                            "aout" => {
+                                if num > 0.0 && num <= 1.0 {
+                                    detected.insert("redshift".to_string(), Value::from((1.0 / num - 1.0).max(0.0)));
+                                }
+                            }
+                            "boxlen" => {
+                                if num > 0.0 {
+                                    detected.insert("box_len_mpc_h".to_string(), Value::from(num));
+                                }
+                            }
+                            "levelmin" => {
+                                if num >= 1.0 {
+                                    detected.insert("levelmin".to_string(), Value::from(num as u64));
+                                }
+                            }
+                            "levelmax" => {
+                                if num >= 2.0 {
+                                    detected.insert("levelmax".to_string(), Value::from(num as u64));
+                                }
+                            }
+                            "t2_star" => {
+                                if num > 0.0 {
+                                    detected.insert("t_floor_k".to_string(), Value::from(num));
+                                }
+                            }
+                            "g_star" => {
+                                if num > 0.0 {
+                                    detected.insert("gamma_poly".to_string(), Value::from(num));
+                                }
+                            }
+                            "n_star" => {
+                                if num > 0.0 {
+                                    detected.insert("n_star_cm3".to_string(), Value::from(num));
+                                }
+                            }
+                            "eps_star" => {
+                                if num > 0.0 {
+                                    detected.insert("eps_star_base".to_string(), Value::from(num));
+                                }
                             }
                             "timemax" => {
                                 if num > 0.0 && num <= 1.0 && !detected.contains_key("redshift") {
@@ -2444,7 +2519,29 @@ pub mod toolkit_upload_api {
                 StatusCode::BAD_REQUEST
             );
 
-            // 5. Unknown toolkit -> 400
+            // 5. RAMSES .nml namelist inspection
+            let nml_deck = "&RUN_PARAMS\ncosmo=.false.\nrt=.true.\n/\n&AMR_PARAMS\nlevelmin=7\nlevelmax=16\nboxlen=0.060000\n/\n&HYDRO_PARAMS\nriemann='hlld'\n/\n&PHYSICS_PARAMS\nT2_star=100.0\ng_star=2.0\nn_star=50.0\neps_star=0.02\n/\n&REFINE_PARAMS\nm_refine=8.0, 8.0\njeans_refine=8, 8\n/\n";
+            let nml_req = Request::builder()
+                .method("POST")
+                .uri("/api/toolkit-upload/inspect?toolkit=ramses&filename=ramses.nml")
+                .body(Body::from(nml_deck))
+                .unwrap();
+            let nml_resp = app.clone().oneshot(nml_req).await.unwrap();
+            assert_eq!(nml_resp.status(), StatusCode::OK);
+            let nml_val: Value =
+                serde_json::from_slice(&nml_resp.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert_eq!(nml_val["toolkit"], "ramses");
+            assert_eq!(nml_val["detected_params"]["cosmo_enabled"], false);
+            assert_eq!(nml_val["detected_params"]["rt_enabled"], true);
+            assert_eq!(nml_val["detected_params"]["mhd_enabled"], true);
+            assert_eq!(nml_val["detected_params"]["levelmin"], 7);
+            assert_eq!(nml_val["detected_params"]["levelmax"], 16);
+            assert_eq!(nml_val["detected_params"]["box_len_mpc_h"], 0.06);
+            assert_eq!(nml_val["detected_params"]["t_floor_k"], 100.0);
+            assert_eq!(nml_val["detected_params"]["jeans_ncells"], 8);
+
+            // 6. Unknown toolkit -> 400
             let bad_tk = Request::builder()
                 .method("POST")
                 .uri("/api/toolkit-upload/inspect?toolkit=unknown&filename=data.csv")
