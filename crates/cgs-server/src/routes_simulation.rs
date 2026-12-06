@@ -1318,8 +1318,17 @@ fn inspect_simulation_blocking(
                     let gas_refs: Vec<&str> = gas_fields.iter().map(String::as_str).collect();
                     let group_refs: Vec<&str> = top_groups.iter().map(String::as_str).collect();
                     let attr_refs: Vec<&str> = header_attrs.iter().map(String::as_str).collect();
-                    let detected =
-                        SimCodeKind::detect_from_hdf5_schema(&gas_refs, &group_refs, &attr_refs);
+                    let provenance_refs: Vec<&str> = ["cutout_source", "simulation_name"]
+                        .into_iter()
+                        .filter_map(|k| bridge_json.get(k).and_then(|v| v.as_str()))
+                        .filter(|s| !s.is_empty())
+                        .collect();
+                    let detected = SimCodeKind::detect_from_hdf5_schema_with_provenance(
+                        &gas_refs,
+                        &group_refs,
+                        &attr_refs,
+                        &provenance_refs,
+                    );
                     let bridge_code = bridge_json
                         .get("sim_code")
                         .and_then(|v| v.as_str())
