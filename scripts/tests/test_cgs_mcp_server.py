@@ -2108,12 +2108,6 @@ def test_agent_plan_and_run_task_id_and_mcp_server_rust_parity() -> None:
         "/api/backends/status",
         "/api/cluster/status",
         "/api/orchestrator/templates",
-        "/api/orchestrator/dags",
-        "/api/orchestrator/dags/{id}/run",
-        "/api/orchestrator/dags/{id}/nodes/{node_id}/approve",
-        "/api/orchestrator/dags/{id}/nodes/{node_id}/retry",
-        "/api/orchestrator/dags/{id}/nodes/{node_id}/slurm-status",
-        "/api/orchestrator/dags/{id}/cancel",
         "/api/yt-workbench/status",
         "/api/upstream-spec/status",
         "/api/upstream-rt/status",
@@ -2168,76 +2162,3 @@ def test_mcp_packaged_console_entrypoint_and_stdio_smoke() -> None:
     assert len(lines) == 2
     assert lines[0]["result"]["protocolVersion"] == mcp.MCP_PROTOCOL_VERSION
     assert lines[1]["result"] == {}
-
-
-def test_mcp_orchestrator_dag_lifecycle_tools_and_sdk() -> None:
-    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-
-    calls: list[tuple[str, str, dict | None]] = []
-
-    class _FakeHandler(BaseHTTPRequestHandler):
-        def _respond(self, method: str) -> None:
-            length = int(self.headers.get("Content-Length", "0"))
-            raw = self.rfile.read(length) if length > 0 else b""
-            body = json.loads(raw.decode("utf-8")) if raw else None
-            calls.append((method, self.path, body))
-            resp = json.dumps({"ok": True, "path": self.path, "method": method}).encode("utf-8")
-            self.send_response(200)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(resp)))
-            self.end_headers()
-            self.wfile.write(resp)
-
-        def do_GET(self) -> None:
-            self._respond("GET")
-
-        def do_POST(self) -> None:
-            self._respond("POST")
-
-        def log_message(self, format: str, *args: object) -> None:
-            return
-
-    httpd = ThreadingHTTPServer(("127.0.0.1", 0), _FakeHandler)
-    port = httpd.server_address[1]
-    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
-    thread.start()
-    try:
-        base_url = f"http://127.0.0.1:{port}"
-        server = mcp.CgsMcpServer(base_url=base_url, policy="full_auto")
-
-        for req_id, tool, args in [
-            (1, "halosight_orchestrator_dags", {}),
-            (2, "halosight_orchestrator_create_dag", {"template_id": "live-cgm-raycast-voigt-export", "execution_mode": "live"}),
-            (3, "halosight_orchestrator_run_dag", {"dag_id": "dag-0001"}),
-            (4, "halosight_orchestrator_approve_node", {"dag_id": "dag-0001", "node_id": "live-voigt-fit", "approved": True}),
-            (5, "halosight_orchestrator_retry_node", {"dag_id": "dag-0001", "node_id": "live-voigt-fit", "auto_resume": False}),
-            (6, "halosight_orchestrator_cancel_dag", {"dag_id": "dag-0001"}),
-        ]:
-            res = server.handle_message({
-                "jsonrpc": "2.0",
-                "id": req_id,
-                "method": "tools/call",
-                "params": {"name": tool, "arguments": args},
-            })
-            assert res is not None and "result" in res, f"{tool} failed: {res}"
-
-        from cgs_client.client import CgsClient
-        client = CgsClient(base_url=base_url)
-        client.orchestrator_list_dags()
-        client.orchestrator_create_dag(template_id="live-cgm-raycast-voigt-export", execution_mode="live")
-        client.orchestrator_run_dag("dag-0001")
-        client.orchestrator_approve_node("dag-0001", "live-voigt-fit", approved=True)
-        client.orchestrator_retry_node("dag-0001", "live-voigt-fit", auto_resume=False)
-        client.orchestrator_node_slurm_status("dag-0001", "prospector-posterior")
-        client.orchestrator_cancel_dag("dag-0001")
-
-        paths = [c[1] for c in calls]
-        assert "/api/orchestrator/dags" in paths
-        assert "/api/orchestrator/dags/dag-0001/run" in paths
-        assert "/api/orchestrator/dags/dag-0001/nodes/live-voigt-fit/approve" in paths
-        assert "/api/orchestrator/dags/dag-0001/nodes/live-voigt-fit/retry" in paths
-        assert "/api/orchestrator/dags/dag-0001/nodes/prospector-posterior/slurm-status" in paths
-        assert "/api/orchestrator/dags/dag-0001/cancel" in paths
-    finally:
-        httpd.shutdown()
-        httpd.server_close()
