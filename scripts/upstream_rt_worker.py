@@ -127,10 +127,10 @@ ENGINE_METADATA: Dict[str, Dict[str, str]] = {
     },
     "thor": {
         "name": "THOR Ly-alpha Radiative Transfer",
-        "kind": "python",
+        "kind": "binary",
         "deck_filename": "thor_config.toml",
         "format": "toml_config",
-        "install_hint": "Install THOR radiative transfer package and ensure `thor` is importable or on PATH.",
+        "install_hint": "Build THOR from source (https://github.com/cbyrohl/thor) and set THOR_EXE or place `thor` on PATH.",
         "bibtex": (
             "@article{Byrohl2026,\n"
             "  author = {Byrohl, Chris and Nelson, Dylan},\n"
@@ -243,12 +243,15 @@ def probe_status() -> Dict[str, Any]:
         else powderday_ver
     )
 
-    thor_ok, thor_ver = _pkg_version("thor", ("thor",))
-    if not thor_ok:
-        t_bin_ok, _, t_bin_base = _find_binary(("thor",), env_var="THOR_EXE")
-        if t_bin_ok:
-            thor_ok = True
-            thor_ver = f"binary:{t_bin_base}"
+    t_bin_ok, _, t_bin_base = _find_binary(("thor",), env_var="THOR_EXE")
+    thor_py_ok, thor_py_ver = _pkg_version("thor", ("thor",))
+    thor_ok = bool(t_bin_ok or thor_py_ok)
+    if t_bin_ok:
+        thor_ver = f"binary:{t_bin_base}"
+    elif thor_py_ok:
+        thor_ver = thor_py_ver
+    else:
+        thor_ver = None
     smart_ok, smart_ver = _pkg_version("smart", ("smart",))
 
     astropy_ok, astropy_ver = _pkg_version("astropy", ("astropy",))
@@ -321,10 +324,10 @@ def probe_status() -> Dict[str, Any]:
         {
             "id": "thor",
             "name": ENGINE_METADATA["thor"]["name"],
-            "kind": "python",
+            "kind": "binary",
             "available": thor_ok,
             "version": thor_ver,
-            "executable": Path(sys.executable).name if thor_ok else None,
+            "executable": t_bin_base if t_bin_ok else (Path(sys.executable).name if thor_py_ok else None),
             "default_mode": "builtin_preview",  # run() has no THOR execution path yet
             "install_hint": ENGINE_METADATA["thor"]["install_hint"],
             "deck_filename": ENGINE_METADATA["thor"]["deck_filename"],
@@ -422,15 +425,37 @@ def validate_params(payload: Dict[str, Any]) -> Dict[str, Any]:
             "Parameter 'model_name' must be 1-48 characters matching [A-Za-z0-9_-] (zero shell metacharacters)"
         )
 
+    raw_line = payload.get("line")
+    line_map = {
+        "lya": "HI-Lya",
+        "hi-lya": "HI-Lya",
+        "mgii": "MgII-2796/2803",
+        "mgii-2796/2803": "MgII-2796/2803",
+        "civ": "CIV-1548/1551",
+        "civ-1548/1551": "CIV-1548/1551",
+    }
+    if raw_line is None or str(raw_line).strip() == "":
+        thor_line = "HI-Lya"
+    else:
+        key = str(raw_line).strip().lower()
+        if key not in line_map:
+            raise ValueError(
+                f"Unsupported line '{raw_line}'; expected one of lya, mgii, civ, HI-Lya, MgII-2796/2803, CIV-1548/1551"
+            )
+        thor_line = line_map[key]
+
+    log_nh_min = 10.0 if engine == "thor" else 14.0
+
     return {
         "engine": engine,
         "cloudy_version": cloudy_version,
         "radiation_field": radiation_field,
         "model_name": model_name,
+        "line": thor_line,
         "log_hden": _finite_float(payload, "log_hden", -2.0, -8.0, 12.0),
         "log_u": _finite_float(payload, "log_u", -2.0, -6.0, 2.0),
         "log_z_solar": _finite_float(payload, "log_z_solar", -0.5, -4.0, 1.5),
-        "log_nh_stop": _finite_float(payload, "log_nh_stop", 19.5, 14.0, 25.0),
+        "log_nh_stop": _finite_float(payload, "log_nh_stop", 19.5, log_nh_min, 25.0),
         "temperature_k": _finite_float(payload, "temperature_k", 10000.0, 10.0, 1.0e8),
         "electron_density_cm3": _finite_float(payload, "electron_density_cm3", 100.0, 1.0e-4, 1.0e8),
         "redshift": _finite_float(payload, "redshift", 0.5, 0.0, 15.0),
@@ -718,7 +743,7 @@ def generate_deck(payload: Dict[str, Any]) -> Dict[str, Any]:
             f"log_nh_stop = {p['log_nh_stop']:.3f}\n"
             f"temperature_k = {p['temperature_k']:.2f}\n\n"
             "[radiative_transfer]\n"
-            'line = "HI-Lya"\n'
+            f'line = "{p["line"]}"\n'
             f"n_photons = {p['n_photons']}\n"
             f"v_exp_kms = {p['v_exp_kms']:.2f}\n"
             f"tau_dust = {p['tau_dust']:.4f}\n\n"
@@ -1298,6 +1323,26 @@ def _try_run_real_pyneb(
     j_3729 = float(o2.getEmissivity(te, ne, wave=3729))
 
     denom = max(j_hb, 1.0e-35)
+    # When no observed lines are supplied, apply solar-relative metallicity (log_z_solar)
+    # and ionization-parameter (log_u) ionic-fraction weighting to the metal lines relative to H-beta.
+    if not from_observed:
+        z_scale = 10.0 ** float(p.get("log_z_solar", 0.0))
+        log_u = float(p.get("log_u", -2.5))
+        # High-ionization (O III) rises with log U while low-ionization (O II, N II, S II) decreases.
+        f_high = 1.0 / (1.0 + 10.0 ** (-(log_u + 2.8)))
+        f_low = max(0.05, 1.0 - f_high)
+        # Solar number-density abundance proxies (Asplund+09) scaled by metallicity & ionic fraction.
+        o_ab = 4.9e-4 * z_scale
+        n_ab = 6.8e-5 * z_scale
+        s_ab = 1.3e-5 * z_scale
+        j_3726 *= o_ab * f_low
+        j_3729 *= o_ab * f_low
+        j_4363 *= o_ab * f_high
+        j_5007 *= o_ab * f_high
+        j_5755 *= n_ab * f_low
+        j_6584 *= n_ab * f_low
+        j_6716 *= s_ab * f_low
+        j_6731 *= s_ab * f_low
     raw_lines = [
         ("[O II] 3726", 3726.03, j_3726, 0.01),
         ("[O II] 3729", 3728.82, j_3729, 0.01),

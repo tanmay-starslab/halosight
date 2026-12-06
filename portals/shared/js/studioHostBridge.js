@@ -1,6 +1,122 @@
 // Shared Render Studio, offline movie, cube export, frame capture, and telemetry
 // postMessage bridge for hosted 3D iframe shells (portals/local3d/index.html).
 
+export function compositeStageOverlays(baseCanvas, opts = {}) {
+  if (!baseCanvas || baseCanvas.width <= 0 || baseCanvas.height <= 0) return baseCanvas;
+  const {
+    stageEl = null,
+    webgpuCtrl = null,
+    webgpuActive = undefined,
+    astroSplatCtrl = null,
+    voronoiCanvas = null,
+    voronoiOpacity = 0.85,
+    includeVoronoi = true,
+  } = opts;
+
+  const isVisibleCanvas = (el) => {
+    if (!el || el === baseCanvas) return false;
+    if (el.hidden) return false;
+    if (el.style?.display === "none") return false;
+    return Number(el.width) > 0 && Number(el.height) > 0;
+  };
+
+  const wgpuModeActive = webgpuActive !== undefined
+    ? Boolean(webgpuActive)
+    : webgpuCtrl
+      ? webgpuCtrl.getMode?.() === "webgpu"
+      : undefined;
+  const wgpuCanvas = wgpuModeActive !== false
+    ? (webgpuCtrl?.getCanvas?.() || stageEl?.querySelector?.("#v3d-webgpu-canvas") || null)
+    : null;
+  const wgpuVisible = (wgpuModeActive !== undefined ? wgpuModeActive : true) && isVisibleCanvas(wgpuCanvas);
+
+  const splatActive = astroSplatCtrl ? Boolean(astroSplatCtrl.isActive?.()) : undefined;
+  const splatCanvas = splatActive !== false
+    ? (astroSplatCtrl?.getCanvas?.() || stageEl?.querySelector?.("#v3d-astro-splat-canvas") || null)
+    : null;
+  const splatVisible =
+    (splatActive !== undefined
+      ? splatActive
+      : splatCanvas?.dataset?.splatActive !== "false") &&
+    isVisibleCanvas(splatCanvas);
+
+  const vCanvas = includeVoronoi
+    ? (voronoiCanvas || stageEl?.querySelector?.("#v3d-voronoi-overlay") || null)
+    : null;
+  const voronoiVisible = Boolean(
+    vCanvas &&
+    vCanvas !== baseCanvas &&
+    !vCanvas.hidden &&
+    vCanvas.style?.display !== "none" &&
+    (vCanvas.classList ? vCanvas.classList.contains("visible") : true) &&
+    Number(vCanvas.width) > 0 &&
+    Number(vCanvas.height) > 0
+  );
+
+  if (!wgpuVisible && !splatVisible && !voronoiVisible) {
+    return baseCanvas;
+  }
+
+  if (wgpuVisible) {
+    try { webgpuCtrl?.renderNow?.(); } catch { /* ignore */ }
+  }
+  if (splatVisible) {
+    try { astroSplatCtrl?.renderNow?.(); } catch { /* ignore */ }
+  }
+
+  const comp = typeof document !== "undefined" ? document.createElement("canvas") : null;
+  if (!comp) return baseCanvas;
+  comp.width = baseCanvas.width;
+  comp.height = baseCanvas.height;
+  const cctx = comp.getContext?.("2d");
+  if (!cctx) return baseCanvas;
+
+  try {
+    cctx.drawImage(baseCanvas, 0, 0, comp.width, comp.height);
+  } catch {
+    return baseCanvas;
+  }
+
+  if (wgpuVisible) {
+    try {
+      cctx.save();
+      const blend = wgpuCanvas.style?.mixBlendMode;
+      cctx.globalCompositeOperation = blend && blend !== "normal" ? blend : "screen";
+      const op = Number.parseFloat(wgpuCanvas.style?.opacity || "");
+      cctx.globalAlpha = Number.isFinite(op) ? Math.max(0, Math.min(1, op)) : 0.42;
+      cctx.drawImage(wgpuCanvas, 0, 0, comp.width, comp.height);
+      cctx.restore();
+    } catch { /* ignore unready WebGPU canvas */ }
+  }
+
+  if (splatVisible) {
+    try {
+      cctx.save();
+      const blend = splatCanvas.style?.mixBlendMode;
+      if (blend && blend !== "normal") {
+        cctx.globalCompositeOperation = blend;
+      }
+      const op = Number.parseFloat(splatCanvas.style?.opacity || "");
+      if (Number.isFinite(op)) {
+        cctx.globalAlpha = Math.max(0, Math.min(1, op));
+      }
+      cctx.drawImage(splatCanvas, 0, 0, comp.width, comp.height);
+      cctx.restore();
+    } catch { /* ignore unready Astro-3DGS canvas */ }
+  }
+
+  if (voronoiVisible) {
+    try {
+      cctx.save();
+      cctx.globalAlpha = Number.isFinite(voronoiOpacity) ? Math.max(0, Math.min(1, voronoiOpacity)) : 0.85;
+      cctx.drawImage(vCanvas, 0, 0, comp.width, comp.height);
+      cctx.restore();
+    } catch { /* ignore unready Voronoi overlay */ }
+  }
+
+  return comp;
+}
+
 export function createTelemetryTracker(opts = {}) {
   const emitIntervalMs =
     Number.isFinite(Number(opts.emitIntervalMs)) && Number(opts.emitIntervalMs) > 0
@@ -154,6 +270,9 @@ export function createStudioHostBridge(opts = {}) {
     postToParent = () => {},
     isCancelled = () => false,
     beforeCapture = null,
+    getWebGpuController = null,
+    getAstroSplatController = null,
+    getVoronoiOpacity = null,
     onCameraPreset = null,
     onAdaptiveQuality = null,
     exportPrefix = "halosight-3d",
@@ -417,17 +536,19 @@ export function createStudioHostBridge(opts = {}) {
         return;
       }
       try {
-        const bakedCanvas = () =>
+        viewer?.drawNow?.();
+        const baked =
           typeof viewer?.compositePostFxToCanvas === "function"
             ? viewer.compositePostFxToCanvas(canvas)
             : canvas;
-        let capCanvas = bakedCanvas();
+        const vOp = typeof getVoronoiOpacity === "function" ? getVoronoiOpacity() : 0.85;
+        const capCanvas = compositeStageOverlays(baked, {
+          stageEl,
+          webgpuCtrl: typeof getWebGpuController === "function" ? getWebGpuController() : null,
+          astroSplatCtrl: typeof getAstroSplatController === "function" ? getAstroSplatController() : null,
+          voronoiOpacity: vOp,
+        });
         let dataUrl = capCanvas.toDataURL("image/png");
-        if ((!dataUrl || dataUrl.length < 4096) && viewer?.drawNow) {
-          viewer.drawNow();
-          capCanvas = bakedCanvas();
-          dataUrl = capCanvas.toDataURL("image/png");
-        }
         if (typeof beforeCapture === "function") {
           const override = beforeCapture(capCanvas, dataUrl);
           if (typeof override === "string" && override.length > 0) dataUrl = override;
@@ -876,14 +997,22 @@ export function createStudioHostBridge(opts = {}) {
       return true;
     }
     if (msg.type === "cgs-export-png") {
-      const canvas = viewer?.canvas;
-      if (canvas) {
+      const stageEl = getStageEl();
+      const canvas = viewer?.canvas || stageEl?.querySelector?.("canvas") || null;
+      if (canvas && canvas.width > 0 && canvas.height > 0) {
         try {
-          viewer.drawNow?.();
-          const exportSrc =
-            typeof viewer.compositePostFxToCanvas === "function"
+          viewer?.drawNow?.();
+          const baked =
+            typeof viewer?.compositePostFxToCanvas === "function"
               ? viewer.compositePostFxToCanvas(canvas)
               : canvas;
+          const vOp = typeof getVoronoiOpacity === "function" ? getVoronoiOpacity() : 0.85;
+          const exportSrc = compositeStageOverlays(baked, {
+            stageEl,
+            webgpuCtrl: typeof getWebGpuController === "function" ? getWebGpuController() : null,
+            astroSplatCtrl: typeof getAstroSplatController === "function" ? getAstroSplatController() : null,
+            voronoiOpacity: vOp,
+          });
           const a = document.createElement("a");
           a.href = exportSrc.toDataURL("image/png");
           a.download = `${exportPrefix}-${Date.now()}.png`;

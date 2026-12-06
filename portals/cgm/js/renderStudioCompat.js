@@ -593,6 +593,7 @@ export function attachRenderStudioParity(ctx) {
     render();
   }
 
+  let customLutSpecies = null;
   function applyRenderStudio(state = {}) {
     if (!state || typeof state !== "object") return;
     if (state.volume && typeof state.volume === "object") {
@@ -634,6 +635,7 @@ export function attachRenderStudioParity(ctx) {
           RM.lutTex.image.data.set(lutBytes);
           RM.lutTex.needsUpdate = true;
           setLastCmap?.(hasCustomTransform ? "__studio_custom__" : resolvedCmap);
+          customLutSpecies = hasCustomTransform ? (ctx.getSpecies?.() ?? null) : null;
         }
       }
       if (studioTf2d?.enabled) applyStudioTf2dUniforms();
@@ -689,6 +691,8 @@ export function attachRenderStudioParity(ctx) {
     buildStudioLutBytes,
     setStudioOverlays,
     compositePostFxToCanvas,
+    blitMat,
+    getPostFxState: () => ({ ...studioPostFx }),
     setStars: setStarsCompat,
     hasShaderPostFx,
     renderWithPostFx,
@@ -697,6 +701,7 @@ export function attachRenderStudioParity(ctx) {
     setMovieQualitySuspend: on => { movieQualitySuspend = !!on; },
     applyTurntableSweep,
     disposeParity,
+    getCustomLutSpecies: () => (getLastCmap?.() === "__studio_custom__" ? customLutSpecies : null),
   };
 }
 
@@ -704,6 +709,130 @@ export function attachRenderStudioParity(ctx) {
  * Shared viewer3d parity methods (getExportCube, getCameraPose, renderMovieFrame, endMovie,
  * availableCompareFields, captureCompareFrames) for hosted ICM, IGM, and ISM viewers.
  */
+export function buildExportCube({
+  maxN = 128,
+  manifest,
+  species,
+  mode,
+  isVel,
+  fld,
+  TEX,
+  keyOf,
+  half,
+  half2,
+  mask0,
+  fieldTf,
+  lab,
+  VOL,
+  boxScale = 1,
+  lut,
+  RM,
+  lastCmap,
+  customLutSpecies = null,
+  projMode = "persp",
+  hVis,
+  camera,
+  controls,
+  perspCam,
+  orthoCam,
+  curFov,
+  toDisk,
+  galaxy,
+}) {
+  const k = species;
+  if (!manifest || !k || mode === "emission" || isVel(k) || !fld(k)) {
+    return { error: "No gas cube for this view" };
+  }
+  const fovDeg = Number.isFinite(+perspCam?.fov) && +perspCam.fov > 0
+    ? +perspCam.fov
+    : (Number.isFinite(+curFov) && +curFov > 0 ? +curFov : 45);
+  const tanHalf = Math.max(Math.tan(fovDeg * Math.PI / 360), 1e-4);
+  const hv = projMode === "ortho"
+    ? (typeof hVis === "function"
+        ? Math.max(1e-4, hVis())
+        : Math.max(1e-4, (orthoCam?.top || 100) / Math.max(orthoCam?.zoom || 1, 1e-4)))
+    : camera.position.distanceTo(controls.target) * tanHalf;
+  const orthoAspect = orthoCam && orthoCam.top > 0 && Number.isFinite(orthoCam.right)
+    ? orthoCam.right / orthoCam.top
+    : 1;
+  const aspect = Math.max(1, perspCam?.aspect || orthoAspect || 1);
+  const seen = hv * aspect;
+  const L = (seen <= half("L1") ? ["L1", "L0"] : ["L0", "L1"]).find(l => {
+    const it = TEX.get(keyOf("gas", k, l));
+    const m = (manifest?.levels?.[l]?.n || 256) >> 1;
+    return it?.sub && it.sub.length === m * m * m;
+  });
+  if (!L) return { error: "The cube is still loading" };
+  const it = TEX.get(keyOf("gas", k, L));
+  const src = it.sub;
+  let data = src;
+  let n = Math.round(Math.cbrt(src.length));
+  while (n > maxN) {
+    data = half2(data, n);
+    n >>= 1;
+  }
+  if (data === src) data = src.slice();
+  const f = fld(k);
+  const s = fieldTf(k, "volume");
+  const fullN = it.n || manifest?.levels?.[L]?.n || 2 * n;
+  const rawMask = L === "L0" ? (typeof mask0 === "function" ? mask0() : 0) : 0;
+  const mask = Number.isFinite(rawMask) && rawMask > 0 && rawMask < 1e8 ? rawMask : 0;
+  const isCustomLut =
+    lastCmap === "__studio_custom__" &&
+    RM?.lutTex?.image?.data?.length === 1024 &&
+    (!customLutSpecies || customLutSpecies === k);
+  let exportPos = toDisk(camera.position);
+  const exportTarget = toDisk(controls.target);
+  if (projMode === "ortho") {
+    const dx = exportPos[0] - exportTarget[0];
+    const dy = exportPos[1] - exportTarget[1];
+    const dz = exportPos[2] - exportTarget[2];
+    const len = Math.hypot(dx, dy, dz);
+    const dMatch = hv / tanHalf;
+    if (len > 1e-8) {
+      const scaleDist = dMatch / len;
+      exportPos = [
+        exportTarget[0] + dx * scaleDist,
+        exportTarget[1] + dy * scaleDist,
+        exportTarget[2] + dz * scaleDist,
+      ];
+    } else {
+      exportPos = [exportTarget[0], exportTarget[1], exportTarget[2] + dMatch];
+    }
+  }
+  return {
+    n,
+    half: half(L),
+    level: L,
+    data,
+    stride: Math.max(1, Math.round(fullN / n)),
+    mask,
+    field: k,
+    label: lab(k),
+    units: f.units || "",
+    vmin: f.vmin,
+    vmax: f.vmax,
+    lo: +s.lo,
+    hi: +s.hi,
+    opacity: +s.opacity,
+    volK: VOL.k / (boxScale || 1),
+    volGain: VOL.gain,
+    cmap: isCustomLut ? `${s.cmap} (custom)` : s.cmap,
+    lut: isCustomLut ? RM.lutTex.image.data.slice() : lut(s.cmap),
+    camera: {
+      pos: exportPos,
+      target: exportTarget,
+      up: toDisk(camera.up),
+      fov: fovDeg,
+    },
+    galaxy: {
+      sim: galaxy?.sim || "",
+      id: galaxy?.id ?? "",
+      z: galaxy?.z ?? null,
+    },
+  };
+}
+
 export function createViewerParityMethods(ctx) {
   const {
     RM,
@@ -1242,67 +1371,41 @@ export function createViewerParityMethods(ctx) {
   }
 
   function getExportCube(maxN = 128) {
-    const manifest = getManifest();
-    const k = getSpecies();
-    const curMode = getMode();
-    if (!manifest || !k || curMode === "emission" || isVel(k) || !fld(k)) {
-      return { error: "No gas cube for this view" };
-    }
-    const seen = camera.position.distanceTo(controls.target) * Math.tan(perspCam.fov * Math.PI / 360) * Math.max(1, perspCam.aspect || 1);
-    const L = (seen <= half("L1") ? ["L1", "L0"] : ["L0", "L1"]).find(l => {
-      const it = TEX.get(keyOf("gas", k, l));
-      const m = (manifest?.levels?.[l]?.n || 256) >> 1;
-      return it?.sub && it.sub.length === m * m * m;
-    });
-    if (!L) return { error: "The cube is still loading" };
-    const it = TEX.get(keyOf("gas", k, L));
-    const src = it.sub;
-    let data = src;
-    let n = Math.round(Math.cbrt(src.length));
-    while (n > maxN) {
-      data = half2(data, n);
-      n >>= 1;
-    }
-    if (data === src) data = src.slice();
-    const f = fld(k);
-    const s = fieldTf(k, "volume");
+    const projMode = typeof getProjMode === "function" ? getProjMode() : "persp";
+    const activeCam = typeof getCamera === "function"
+      ? getCamera()
+      : (projMode === "ortho" && orthoCam ? orthoCam : camera);
     const gm = getGalaxyMeta ? getGalaxyMeta() : {};
-    const fullN = it.n || manifest?.levels?.[L]?.n || 2 * n;
-    const rawMask = L === "L0" ? mask0() : 0;
-    const mask = Number.isFinite(rawMask) && rawMask > 0 && rawMask < 1e8 ? rawMask : 0;
-    return {
-      n,
-      half: half(L),
-      level: L,
-      data,
-      stride: Math.max(1, Math.round(fullN / n)),
-      mask,
-      field: k,
-      label: lab(k),
-      units: f.units || "",
-      vmin: f.vmin,
-      vmax: f.vmax,
-      lo: +s.lo,
-      hi: +s.hi,
-      opacity: +s.opacity,
-      volK: VOL.k / (getBoxScale?.() || 1),
-      volGain: VOL.gain,
-      cmap: s.cmap,
-      lut: (getLastCmap?.() === "__studio_custom__" && RM?.lutTex?.image?.data?.length === 1024)
-        ? RM.lutTex.image.data.slice()
-        : lut(s.cmap),
-      camera: {
-        pos: toDisk(camera.position),
-        target: toDisk(controls.target),
-        up: toDisk(camera.up),
-        fov: perspCam.fov,
-      },
-      galaxy: {
-        sim: gm.sim || "",
-        id: gm.id ?? "",
-        z: gm.z ?? null,
-      },
-    };
+    return buildExportCube({
+      maxN,
+      manifest: getManifest(),
+      species: getSpecies(),
+      mode: getMode(),
+      isVel,
+      fld,
+      TEX,
+      keyOf,
+      half,
+      half2,
+      mask0,
+      fieldTf,
+      lab,
+      VOL,
+      boxScale: getBoxScale?.() || 1,
+      lut,
+      RM,
+      lastCmap: getLastCmap?.() ?? null,
+      customLutSpecies: studioParity?.getCustomLutSpecies?.() ?? null,
+      projMode,
+      hVis,
+      camera: activeCam,
+      controls,
+      perspCam,
+      orthoCam,
+      curFov: getCurFov?.(),
+      toDisk,
+      galaxy: { sim: gm.sim || "", id: gm.id ?? "", z: gm.z ?? null },
+    });
   }
 
   return {

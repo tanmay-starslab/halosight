@@ -3124,9 +3124,13 @@ async fn request_timeout_middleware(
         .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
         || path_matches_segment(path, "/ws")
         || path == "/api/terminal/pty";
+    // `POST /api/remote/connect` has its own bounded `QUEUE_TIMEOUT_SECS` (1800s) and
+    // explicit cancellation via `POST /api/remote/disconnect`; do not abort it at 300s.
+    let is_long_running_connect =
+        req.method() == axum::http::Method::POST && path == "/api/remote/connect";
     // Movie encode runs up to FFMPEG_TIMEOUT (1800s) and multi-GB 4K MP4 downloads stream via ReaderStream.
     let is_movie_long_op = path == "/api/movie/finish" || path == "/api/movie/mp4";
-    if is_ws || is_movie_long_op {
+    if is_ws || is_long_running_connect || is_movie_long_op {
         return next.run(req).await;
     }
     match tokio::time::timeout(timeout, next.run(req)).await {
@@ -3518,6 +3522,7 @@ async fn serve_docs_file(
     docs_dir: &std::path::Path,
     rel: &str,
     inject_base_href: bool,
+    workbench_available: bool,
 ) -> axum::response::Response {
     use axum::http::{header, StatusCode};
     use axum::response::IntoResponse;
@@ -3566,16 +3571,27 @@ async fn serve_docs_file(
     };
 
     let content_type = docs_content_type_for_path(&final_target);
-    if inject_base_href && content_type.starts_with("text/html") {
-        if let Ok(html) = String::from_utf8(bytes.clone()) {
-            if !html.contains("<base ") {
-                if let Some(pos) = html.find("<head>") {
-                    let insert_at = pos + "<head>".len();
-                    let mut rewritten = String::with_capacity(html.len() + 32);
-                    rewritten.push_str(&html[..insert_at]);
-                    rewritten.push_str("\n  <base href=\"/docs/\">");
-                    rewritten.push_str(&html[insert_at..]);
-                    bytes = rewritten.into_bytes();
+    if content_type.starts_with("text/html") {
+        let needs_base = inject_base_href;
+        let needs_workbench_meta = !workbench_available;
+        if needs_base || needs_workbench_meta {
+            if let Ok(html) = String::from_utf8(bytes.clone()) {
+                let mut injection = String::new();
+                if needs_base && !html.contains("<base ") {
+                    injection.push_str("\n  <base href=\"/docs/\">");
+                }
+                if needs_workbench_meta && !html.contains("cgs-workbench-available") {
+                    injection.push_str("\n  <meta name=\"cgs-workbench-available\" content=\"0\">");
+                }
+                if !injection.is_empty() {
+                    if let Some(pos) = html.find("<head>") {
+                        let insert_at = pos + "<head>".len();
+                        let mut rewritten = String::with_capacity(html.len() + injection.len());
+                        rewritten.push_str(&html[..insert_at]);
+                        rewritten.push_str(&injection);
+                        rewritten.push_str(&html[insert_at..]);
+                        bytes = rewritten.into_bytes();
+                    }
                 }
             }
         }
@@ -3601,13 +3617,13 @@ async fn serve_docs_file(
 async fn docs_index_no_slash_handler(
     axum::extract::State(state): axum::extract::State<AppState>,
 ) -> axum::response::Response {
-    serve_docs_file(&state.docs_dir, "index.html", true).await
+    serve_docs_file(&state.docs_dir, "index.html", true, state.ui_dir.is_some()).await
 }
 
 async fn docs_index_handler(
     axum::extract::State(state): axum::extract::State<AppState>,
 ) -> axum::response::Response {
-    serve_docs_file(&state.docs_dir, "index.html", false).await
+    serve_docs_file(&state.docs_dir, "index.html", false, state.ui_dir.is_some()).await
 }
 
 async fn docs_asset_handler(
@@ -3616,9 +3632,9 @@ async fn docs_asset_handler(
 ) -> axum::response::Response {
     let trimmed = path.trim_start_matches('/');
     if trimmed.is_empty() {
-        return serve_docs_file(&state.docs_dir, "index.html", false).await;
+        return serve_docs_file(&state.docs_dir, "index.html", false, state.ui_dir.is_some()).await;
     }
-    serve_docs_file(&state.docs_dir, trimmed, false).await
+    serve_docs_file(&state.docs_dir, trimmed, false, state.ui_dir.is_some()).await
 }
 
 /// Attach `Cache-Control` headers to `ui/dist` static assets served via `ServeDir`:
@@ -3924,7 +3940,7 @@ fn build_cgs_token_cookie(
     HeaderValue::from_str(&cookie).ok()
 }
 
-fn path_matches_segment(path: &str, prefix: &str) -> bool {
+pub(crate) fn path_matches_segment(path: &str, prefix: &str) -> bool {
     path == prefix
         || path
             .strip_prefix(prefix)
@@ -5681,7 +5697,7 @@ pub(crate) mod test_temp {
         f.set_len(17 * 1024 * 1024).unwrap();
         drop(f);
 
-        let resp = crate::serve_docs_file(dir.path(), "huge.bin", false).await;
+        let resp = crate::serve_docs_file(dir.path(), "huge.bin", false, true).await;
         assert_eq!(resp.status(), axum::http::StatusCode::PAYLOAD_TOO_LARGE);
     }
 
