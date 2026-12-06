@@ -1,5 +1,5 @@
 //! Dual-Engine GalaPy Panchromatic UV-to-Radio SED Modeling & Dust Attenuation Studio
-//! (Ronconi et al. 2024, A&A, 688, A118; Pantoni et al. 2019, ApJ, 880, 129;
+//! (Ronconi et al. 2024, A&A, 685, A161; Pantoni et al. 2019, ApJ, 880, 129;
 //!  Charlot & Fall 2000, ApJ, 539, 718).
 //!
 //! Provides a self-contained, physically authentic native Rust panchromatic SED
@@ -1698,7 +1698,7 @@ HALOSIGHT_PARAMS = {{
     "include_igm": {include_igm_py},
 }}
 
-# Initialize GalaPy galaxy model (Ronconi et al. 2024, A&A, 688, A118)
+# Initialize GalaPy galaxy model (Ronconi et al. 2024, A&A, 685, A161)
 gxy = GXY(
     age={age_yr:.4e},           # Galaxy age [yr]
     redshift={redshift:.4},
@@ -1771,13 +1771,13 @@ print(f"Computed GalaPy SED: {{len(wl_angstrom)}} wavelength points, peak flux =
 /// Canonical BibTeX entries for GalaPy & Charlot-Fall dust attenuation.
 pub fn galapy_bibtex() -> &'static str {
     r#"@article{Ronconi2024galapy,
-  author  = {{Ronconi}, Tommaso and {Lapi}, Andrea and {Torsello}, Marco and {Bressan}, Alessandro and {Pantoni}, Lara and {Boco}, Lorenzo},
+  author  = {{Ronconi}, T. and {Lapi}, A. and {Torsello}, M. and {Bressan}, A. and {Donevski}, D. and {Pantoni}, L. and {Behiri}, M. and {Boco}, L. and {Cimatti}, A. and {D'Amato}, Q. and {Danese}, L. and {Giulietti}, M. and {Perrotta}, F. and {Silva}, L. and {Talia}, M. and {Massardi}, M.},
   title   = {{GalaPy: A highly optimised C++/Python spectral modelling tool for galaxies}},
   journal = {Astronomy \& Astrophysics},
   year    = {2024},
-  volume  = {688},
-  pages   = {A118},
-  doi     = {10.1051/0004-6361/202348241}
+  volume  = {685},
+  pages   = {A161},
+  doi     = {10.1051/0004-6361/202346978}
 }
 
 @article{Charlot2000dust,

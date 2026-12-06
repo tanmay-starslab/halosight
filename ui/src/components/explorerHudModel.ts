@@ -1,8 +1,12 @@
 /**
  * Pure Explorer HUD logic (no DOM, no CSS) so node tests can pin it.
  */
+import type { ActivitySnapshot } from '../state/activityStore';
+import type { ExplorerLayerLegend, View3dView } from '../lib/controlGate';
 import type { FieldId, IonSpectrum, LosProfileSample, UiMode } from '../types';
+import { formatPrettyUnits } from '../utils/mathFormat';
 import type { ExplorerLayerId } from './Viewport3D';
+import { cssGradient } from '../../../portals/shared/js/colormaps.js';
 
 /**
  * Store field each Explorer layer writes to `activeField`. It must be the first field of
@@ -18,6 +22,183 @@ export const EXPLORER_LAYER_STORE_FIELD: Readonly<Record<ExplorerLayerId, FieldI
   velocity: null,
   magnetic: null,
 };
+
+/** Candidate viewer species per Explorer layer (mirrors EXPLORER_LAYERS in portals/shared/js/view3d_rules.js). */
+export const EXPLORER_LAYER_FIELDS: Readonly<Record<ExplorerLayerId, readonly string[]>> = {
+  density: ['nH', 'HI'],
+  temperature: ['T'],
+  starlight: ['nH', 'HI'],
+  metals: ['Z'],
+  velocity: ['vmag', 'vlos'],
+  magnetic: ['Bmag'],
+};
+
+export interface LayerLegendReadout {
+  hasData: boolean;
+  gradient: string;
+  lowLabel: string;
+  highLabel: string;
+  unitLabel: string;
+  tooltip: string;
+}
+
+function formatLegendBound(value: number, isLog: boolean, signed?: boolean): string {
+  if (!Number.isFinite(value)) return '—';
+  if (!isLog) {
+    const rounded = Math.round(value);
+    if (rounded < 0) return `−${Math.abs(rounded)}`;
+    if (rounded > 0 && signed) return `+${rounded}`;
+    return String(rounded);
+  }
+  const absFixed = Math.abs(value) < 0.005 ? 0 : value;
+  const text = Number.isInteger(Number((absFixed * 10).toFixed(6)))
+    ? absFixed.toFixed(1)
+    : Number(absFixed.toFixed(2)).toString();
+  return text.startsWith('-') ? `−${text.slice(1)}` : text;
+}
+
+/** Pick the live iframe legend when it matches `layer`, else the iframe's per-layer legend for `layer`. */
+export function resolveLayerLegend(
+  layer: ExplorerLayerId,
+  view: Pick<View3dView, 'mode' | 'legend' | 'explorerLegends'> | null | undefined,
+): ExplorerLayerLegend | null {
+  if (!view) return null;
+  const candidates = EXPLORER_LAYER_FIELDS[layer];
+  const live = view.legend ?? null;
+  if (
+    live &&
+    candidates.includes(live.species) &&
+    (!live.mode || !view.mode || live.mode === view.mode)
+  ) {
+    return live;
+  }
+  return view.explorerLegends?.[layer] ?? null;
+}
+
+/** Format the active Explorer layer's colorbar gradient, range, and units strictly from the 3D iframe state. */
+export function buildLayerLegendReadout(
+  layer: ExplorerLayerId,
+  view: Pick<View3dView, 'mode' | 'legend' | 'explorerLegends'> | null | undefined,
+): LayerLegendReadout {
+  const legend = resolveLayerLegend(layer, view);
+  if (
+    !legend ||
+    !legend.cmap ||
+    !Number.isFinite(legend.lo) ||
+    !Number.isFinite(legend.hi)
+  ) {
+    return {
+      hasData: false,
+      gradient: '',
+      lowLabel: '—',
+      highLabel: '—',
+      unitLabel: '',
+      tooltip: 'Waiting for 3D viewer colour scale',
+    };
+  }
+  const prettyUnits = formatPrettyUnits(legend.units);
+  const unitLabel = legend.isLog
+    ? (prettyUnits ? `log₁₀ ${prettyUnits}` : 'log₁₀')
+    : prettyUnits;
+  const lowLabel = formatLegendBound(legend.lo, legend.isLog, legend.signed);
+  const highLabel = formatLegendBound(legend.hi, legend.isLog, legend.signed);
+  const words = legend.words && legend.words.length === 2 ? ` (${legend.words[0]} to ${legend.words[1]})` : '';
+  const unitPart = unitLabel ? ` ${unitLabel}` : '';
+  return {
+    hasData: true,
+    gradient: cssGradient(legend.cmap),
+    lowLabel,
+    highLabel,
+    unitLabel,
+    tooltip: `${legend.species}: ${lowLabel} to ${highLabel}${unitPart}${words} | ${legend.cmap}`,
+  };
+}
+
+export interface ActivityChipReadout {
+  visible: boolean;
+  busy: boolean;
+  label: string;
+  progressPct: number | null;
+  tooltip: string;
+}
+
+/** Concise HUD status chip summary for active background downloads or AI tasks. */
+export function buildActivityChipReadout(
+  snap: Pick<ActivitySnapshot, 'isOpen' | 'totalActiveCount' | 'archiveDownloads' | 'agentTasks'>,
+): ActivityChipReadout {
+  const activeCount = snap.totalActiveCount;
+  if (activeCount <= 0 && !snap.isOpen) {
+    return {
+      visible: false,
+      busy: false,
+      label: '',
+      progressPct: null,
+      tooltip: 'Background activity',
+    };
+  }
+  if (activeCount <= 0) {
+    return {
+      visible: true,
+      busy: false,
+      label: 'Activity',
+      progressPct: null,
+      tooltip: 'Inspect live background activity, downloads, and tasks',
+    };
+  }
+
+  const activeArchive = snap.archiveDownloads.find(
+    (j) => j.status === 'downloading' || j.status === 'pending',
+  );
+  const activeTask = snap.agentTasks.find(
+    (t) => t.status === 'running' || t.status === 'queued' || t.status === 'pending',
+  );
+
+  let label = `${activeCount} active job${activeCount === 1 ? '' : 's'}`;
+  let progressPct: number | null = null;
+  let detail = '';
+
+  if (activeCount === 1 && activeTask) {
+    progressPct = Number.isFinite(activeTask.progress)
+      ? Math.max(0, Math.min(100, Math.round(activeTask.progress)))
+      : null;
+    const shortTitle =
+      activeTask.title.length > 22 ? `${activeTask.title.slice(0, 21)}…` : activeTask.title;
+    label = progressPct !== null ? `${shortTitle} (${progressPct}%)` : shortTitle;
+    detail = activeTask.summary ? `${activeTask.title}: ${activeTask.summary}` : activeTask.title;
+  } else if (activeCount === 1 && activeArchive) {
+    progressPct = activeArchive.progressPct;
+    const base = activeArchive.sim || 'Archive';
+    label = progressPct !== null ? `${base} (${progressPct}%)` : `${base} download`;
+    detail = activeArchive.filename;
+  } else if (activeTask && Number.isFinite(activeTask.progress)) {
+    progressPct = Math.max(0, Math.min(100, Math.round(activeTask.progress)));
+    detail = `${activeCount} background jobs running`;
+  } else if (activeArchive && activeArchive.progressPct !== null) {
+    progressPct = activeArchive.progressPct;
+    detail = `${activeCount} background jobs running`;
+  }
+
+  return {
+    visible: true,
+    busy: true,
+    label,
+    progressPct,
+    tooltip: detail ? `${detail} (click to inspect)` : 'Background jobs running (click to inspect)',
+  };
+}
+
+/** Next option index for Explorer object picker listbox keyboard navigation. */
+export function nextPickerOptionIndex(
+  currentIdx: number,
+  count: number,
+  key: 'ArrowDown' | 'ArrowUp' | 'Home' | 'End',
+): number {
+  if (count <= 0) return -1;
+  if (key === 'Home') return 0;
+  if (key === 'End') return count - 1;
+  if (key === 'ArrowDown') return currentIdx < 0 ? 0 : (currentIdx + 1) % count;
+  return currentIdx <= 0 ? count - 1 : currentIdx - 1;
+}
 
 /** The layer that shows `field` (the first match; starlight shares nH with density), or null. */
 export function explorerLayerForField(field: FieldId): ExplorerLayerId | null {

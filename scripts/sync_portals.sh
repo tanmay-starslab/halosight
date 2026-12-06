@@ -9,14 +9,16 @@ set -euo pipefail
 #
 # Usage: scripts/sync_portals.sh [--force] | --dedup-only
 #   A full sync builds the new trees in a staging dir and only swaps them in when every copy succeeded,
-#   the bundle is under budget, and no HaloSight-modified file would be lost. A file counts as
-#   HaloSight-modified when it is not in HALOSIGHT_KEEP, the new trees do not reproduce it byte for byte,
-#   and its hash is not recorded in portals/SYNC_MANIFEST.json (written by the previous sync).
-#   --force overwrites such files anyway (they are listed on stderr).
+#   the bundle is under budget, no HaloSight-modified file would be lost, and every ES module import/export
+#   across portals and ui/src resolves cleanly (enforced even with --force).
+#   A file counts as HaloSight-modified when it is not in HALOSIGHT_KEEP, the new trees do not reproduce it
+#   byte for byte, and its hash is not recorded in portals/SYNC_MANIFEST.json (written by the previous sync).
+#   --force overwrites unkept files anyway (listed on stderr), unless doing so would break vendored exports.
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 PORTALS_DIR="${REPO_ROOT}/portals"
 HEAD_SNIPPET="${REPO_ROOT}/scripts/portal_assets/head_snippet.html"
+EXPORT_CHECKER="${REPO_ROOT}/scripts/portal_assets/check_portal_exports.py"
 BUDGET_BYTES=$((15 * 1024 * 1024))
 
 PORTALS_SRC_ROOT="${CGS_PORTALS_SRC:-${REPO_ROOT}/portals-src}"
@@ -35,6 +37,13 @@ HALOSIGHT_KEEP=(
   "shared/js/progressive_lod.js"
   "cgm/js/viewer3d.js"
   "cgm/js/vizload.js"
+  # HaloSight-only exports / URL resolution required by kept viewers, unified3d, and ui tests (#1567)
+  "cgm/js/vizdata.js"
+  "cgm/js/cloudy_emissivity.js"
+  "cgm/js/headctl.js"
+  "shared/js/headctl.js"
+  "shared/js/fast_viz_wasm.js"
+  "shared/js/picker.js"
   # LOD-window columns, strict shader patches and shader guards (#1567: the upstream portal repos do not have them yet)
   "cgm/js/raymarch.js"
   "icm/js/raymarch.js"
@@ -146,8 +155,8 @@ restore_kept() {
   done
 }
 
-# $1 = portals tree to dedup; $2 = space-separated shared/js names HaloSight owns (full sync only: their fresh upstream
-# portal copies are dropped so the HaloSight copy serves every portal).
+# $1 = portals tree to dedup; $2 = space-separated HALOSIGHT_KEEP paths (full sync only: unkept upstream
+# portal copies of a HaloSight-owned shared/js module are dropped so the HaloSight copy serves those portals).
 dedup_portal_js() {
   echo ""
   echo "=== Deduplicating Byte-Identical Portal JS Modules (SHA-256) ==="
@@ -159,7 +168,8 @@ from collections import defaultdict
 from pathlib import Path
 
 portals_dir = Path(sys.argv[1])
-shared_keep = set(sys.argv[2].split())
+keep = set(sys.argv[2].split())
+shared_keep = {r[len("shared/js/"):] for r in keep if r.startswith("shared/js/")}
 portals = ["cgm", "icm", "igm", "ism"]
 shared_js = portals_dir / "shared" / "js"
 shared_js.mkdir(parents=True, exist_ok=True)
@@ -191,14 +201,18 @@ for name in sorted(by_name):
         sample_data = (shared_js / name).read_bytes()
         line_count = sample_data.count(b"\n") + (1 if sample_data and not sample_data.endswith(b"\n") else 0)
         for h, ps in groups.items():
+            drop = [p for p in ps if f"{p}/js/{name}" not in keep]
             if h == canon_hash or name in shared_keep:
-                if h != canon_hash:
-                    print(f"WARNING: dropping upstream js/{name} from {','.join(ps)}; HaloSight owns shared/js/{name}", file=sys.stderr)
-                for p in ps:
+                if h != canon_hash and drop:
+                    print(f"WARNING: dropping upstream js/{name} from {','.join(drop)}; HaloSight owns shared/js/{name}", file=sys.stderr)
+                for p in drop:
                     (portals_dir / p / "js" / name).unlink()
                     removed_copies += 1
                     lines_saved += line_count
                     bytes_saved += len(sample_data)
+                kept_ps = [p for p in ps if f"{p}/js/{name}" in keep]
+                if h != canon_hash and kept_ps:
+                    print(f"WARNING: js/{name} in {','.join(kept_ps)} differs from shared/js/{name}; left both in place", file=sys.stderr)
             else:
                 # never overwrite an existing shared module: the portal copies stay and shadow it for those portals
                 print(f"WARNING: js/{name} in {','.join(ps)} differs from shared/js/{name}; left both in place", file=sys.stderr)
@@ -208,24 +222,25 @@ for name in sorted(by_name):
         groups.items(),
         key=lambda kv: (len(kv[1]), -portals.index(kv[1][0])),
     )
-    if len(best_portals) < 2:
+    unkept = [p for p in best_portals if f"{p}/js/{name}" not in keep]
+    if len(unkept) < 2:
         continue
 
-    src = portals_dir / best_portals[0] / "js" / name
+    src = portals_dir / unkept[0] / "js" / name
     dst = shared_js / name
     data = src.read_bytes()
     line_count = data.count(b"\n") + (1 if data and not data.endswith(b"\n") else 0)
 
     shutil.copy2(src, dst)
-    for p in best_portals:
+    for p in unkept:
         (portals_dir / p / "js" / name).unlink()
 
-    saved_copies = len(best_portals) - 1
+    saved_copies = len(unkept) - 1
     shared_files += 1
     removed_copies += saved_copies
     lines_saved += line_count * saved_copies
     bytes_saved += len(data) * saved_copies
-    print(f"  shared/js/{name:<22} <- {','.join(best_portals)} (saved {saved_copies}x, {line_count * saved_copies} lines)")
+    print(f"  shared/js/{name:<22} <- {','.join(unkept)} (saved {saved_copies}x, {line_count * saved_copies} lines)")
 
 total_shared = len(list(shared_js.glob("*.js")))
 print(
@@ -353,6 +368,10 @@ if [[ "${DEDUP_ONLY}" -eq 0 ]]; then
     echo "ERROR: missing ${HEAD_SNIPPET}" >&2
     exit 1
   fi
+  if [[ ! -f "${EXPORT_CHECKER}" ]]; then
+    echo "ERROR: missing ${EXPORT_CHECKER}" >&2
+    exit 1
+  fi
 
   # Stage inside portals/ so the final swap is a same-filesystem mv.
   mkdir -p "${PORTALS_DIR}"
@@ -366,12 +385,9 @@ if [[ "${DEDUP_ONLY}" -eq 0 ]]; then
     echo "ERROR: portals/shared/js/cgs-hf-cache.js is missing; head_snippet.html loads it. Restore it from git." >&2
     exit 1
   fi
-  shared_keep=()
-  for rel in "${HALOSIGHT_KEEP[@]}"; do
-    [[ "${rel}" == shared/js/* ]] && shared_keep+=("${rel#shared/js/}")
-  done
-  dedup_portal_js "${STAGE}" "${shared_keep[*]}"
+  dedup_portal_js "${STAGE}" "${HALOSIGHT_KEEP[*]}"
   check_stage "${STAGE}"
+  python3 "${EXPORT_CHECKER}" --root "${REPO_ROOT}" --portals-dir "${STAGE}"
 
   for d in cgm icm igm ism shared; do
     rm -rf "${PORTALS_DIR:?}/${d}"
@@ -381,6 +397,9 @@ if [[ "${DEDUP_ONLY}" -eq 0 ]]; then
   echo "Wrote portals/SYNC_MANIFEST.json"
 else
   dedup_portal_js "${PORTALS_DIR}"
+  if [[ -f "${EXPORT_CHECKER}" ]]; then
+    python3 "${EXPORT_CHECKER}" --root "${REPO_ROOT}" --portals-dir "${PORTALS_DIR}"
+  fi
 fi
 
 echo ""

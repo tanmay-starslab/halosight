@@ -632,7 +632,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         actionId: 'scaleLadder',
         labBadge: '10⁻⁹–10⁹ pc',
         description:
-          'Zoom seamlessly across 18 orders of magnitude from exoplanet atmospheres to the 1 Gpc cosmic web and inspect how Milky Way scales anchor the ladder.',
+          'Zoom seamlessly across 18 orders of magnitude from exoplanet atmospheres (10⁻⁹ pc) to the 1 Gpc (10⁹ pc) cosmic web and inspect how Milky Way scales anchor the ladder.',
         expectedOutput: 'Interactive logarithmic scale comparator (km, AU, pc, kpc, Mpc, Gpc)',
         pythonSnippet: `health = client.get("/api/health")\nprint("Step 4 [Scale Ladder]: HaloSight status =", health.get("status", "ok"))`,
       },

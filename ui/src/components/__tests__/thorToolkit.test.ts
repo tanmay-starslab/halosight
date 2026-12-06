@@ -114,7 +114,7 @@ describe('Dual-Engine THOR Voronoi MCRT Toolkit UI', () => {
       voronoi_radial_profile: [],
       presets: [],
       run_thor_py: 'print("thor")',
-      bibtex: '@ARTICLE{Byrohl2023THOR}',
+      bibtex: '@ARTICLE{Byrohl2026}',
     };
 
     const csv = buildThorCsv(mockResult);

@@ -1,5 +1,5 @@
 //! Axum HTTP handlers for the Dual-Engine THOR Voronoi Monte Carlo Radiative Transfer Studio
-//! (Byrohl & Nelson 2023, MNRAS, 520, 1724):
+//! (Byrohl & Nelson 2026, A&A, doi:10.1051/0004-6361/202556517):
 //! - `GET /api/toolkits/thor/status`: Dual-Engine local bridge probe reporting native Rust
 //!   MCRT engine readiness and optional local THOR / Python availability.
 //! - `POST /api/toolkits/thor/run`: Traces seeded resonant-line photon packets (Ly-alpha,
@@ -117,7 +117,7 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("\"line\": \"lya\""));
-        assert!(val["bibtex"].as_str().unwrap().contains("Byrohl2023THOR"));
+        assert!(val["bibtex"].as_str().unwrap().contains("Byrohl2026"));
 
         // 1b. Curated preset-only payload must expand the preset's line & physics parameters
         let civ_req = Request::builder()
