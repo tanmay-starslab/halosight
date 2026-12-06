@@ -27,6 +27,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
+use std::path::Path;
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -44,7 +45,8 @@ const MAX_PRESET_ID_LEN: usize = 64;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const BRIDGE_CACHE_TTL: Duration = Duration::from_secs(60);
 
-static BRIDGE_CACHE: OnceLock<Mutex<Option<(Instant, AgamaBridgeStatus)>>> = OnceLock::new();
+static BRIDGE_CACHE: OnceLock<Mutex<Option<(Instant, Vec<String>, AgamaBridgeStatus)>>> =
+    OnceLock::new();
 
 /// Supported action-based distribution function families in Agama.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1087,22 +1089,37 @@ fn compute_velocity_moments(
         }
         AgamaDfKind::DoublePowerLaw => {
             let s = (vc / 2.0_f64.sqrt()).clamp(25.0, 260.0);
-            (s, s * 0.88, vc * 0.12)
+            (s, s * 0.88, 0.0)
         }
     };
     let sphi_est = (sr_est * (kappa / (2.0 * (vc / r_cyl.max(0.1)).max(1.0))).clamp(0.55, 1.15))
         .clamp(10.0, 220.0);
 
-    // 7x7x5 midpoint quadrature grid in (v_R, v_phi, v_z) using local epicyclic-corrected Staeckel actions
-    // (fast enough for iterative self-consistent solver while capturing true f(J) skewness & asymmetric drift)
+    // 7x7x5 midpoint quadrature grid in (v_R, v_phi, v_z):
+    // - QuasiIsothermal uses local epicyclic-corrected actions around the prograde circular orbit.
+    // - DoublePowerLaw depends strictly on (J_r, J_z, |J_phi|) and uses exact symmetric
+    //   Staeckel-fudge actions over a symmetric [-vp_max, +vp_max] box so <v_phi> = 0 by symmetry.
     let nr = 7usize;
-    let np = 9usize;
+    let np = match req.df_kind {
+        AgamaDfKind::QuasiIsothermal => 9usize,
+        // Even v_phi count guarantees exact mirror symmetry around 0 while avoiding the
+        // integrable J=0 power-law cusp at (v_R, v_phi, v_z) = (0, 0, 0).
+        AgamaDfKind::DoublePowerLaw => 8usize,
+    };
     let nz = 5usize;
 
     let vr_max = (2.8 * sr_est).min(0.85 * v_esc);
     let vz_max = (2.8 * sz_est).min(0.85 * v_esc);
-    let vp_lo = (v_center - 3.0 * sphi_est).max(-0.85 * v_esc);
-    let vp_hi = (v_center + 2.8 * sphi_est).min(0.85 * v_esc);
+    let (vp_lo, vp_hi) = match req.df_kind {
+        AgamaDfKind::QuasiIsothermal => (
+            (v_center - 3.0 * sphi_est).max(-0.85 * v_esc),
+            (v_center + 2.8 * sphi_est).min(0.85 * v_esc),
+        ),
+        AgamaDfKind::DoublePowerLaw => {
+            let vp_max = (2.8 * sphi_est).min(0.85 * v_esc);
+            (-vp_max, vp_max)
+        }
+    };
 
     let dvr = 2.0 * vr_max / (nr as f64);
     let dvz = 2.0 * vz_max / (nz as f64);
@@ -1170,10 +1187,13 @@ fn compute_velocity_moments(
     let dpl_norm =
         (req.bulge_mass_msun + req.halo_mass_msun * 0.15).max(1.0e9) / (2.0 * PI * dpl_j0).powi(3);
 
-    // Exploit exact even symmetry in v_R (nr=7 -> 4 unique vr^2) and v_z (nz=5 -> 3 unique vz^2)
-    // to reduce 315 DF evaluations to 108 (2.92x fewer) with identical numerical results.
+    // Exploit exact even symmetry in v_R (nr=7 -> 4 unique vr^2) and v_z (nz=5 -> 3 unique vz^2).
+    // For DoublePowerLaw, Staeckel actions depend only on (v_R^2, v_z^2, v_phi^2) and the v_phi
+    // box is symmetric around 0, so we also reuse each Staeckel evaluation for the mirrored pair
+    // (ip, np - 1 - ip) while accumulating both +v_phi and -v_phi into vp_sum.
     let nr_half = nr.div_ceil(2);
     let nz_half = nz.div_ceil(2);
+    let np_half = np.div_ceil(2);
     for ir in 0..nr_half {
         let vr = -vr_max + (ir as f64 + 0.5) * dvr;
         let vr2 = vr * vr;
@@ -1183,42 +1203,68 @@ fn compute_velocity_moments(
             let vz = -vz_max + (iz as f64 + 0.5) * dvz;
             let vz2 = vz * vz;
             let vr2_vz2 = vr2 + vz2;
-            let j_z = (0.5 * vz2 * inv_nu).max(0.0);
+            let j_z_epi = (0.5 * vz2 * inv_nu).max(0.0);
             let mult_rz = mult_r * if iz * 2 + 1 == nz { 1.0 } else { 2.0 };
             let d3v_w = d3v * mult_rz;
-            for ip in 0..np {
-                let vp2 = vp2_arr[ip];
-                if vr2_vz2 + vp2 >= v_esc2_bound {
-                    continue;
-                }
-                let j_r = ((half_vr2 + er_phi_arr[ip]) * inv_kappa).max(0.0);
-
-                let fval = match req.df_kind {
-                    AgamaDfKind::QuasiIsothermal => {
+            match req.df_kind {
+                AgamaDfKind::QuasiIsothermal => {
+                    for ip in 0..np {
+                        let vp2 = vp2_arr[ip];
+                        if vr2_vz2 + vp2 >= v_esc2_bound {
+                            continue;
+                        }
+                        let j_r = ((half_vr2 + er_phi_arr[ip]) * inv_kappa).max(0.0);
                         let val = qiso_amp[ip]
-                            * (-qiso_k_sr2[ip] * j_r - qiso_n_sz2[ip] * j_z).exp();
-                        sanitize_non_neg(val)
+                            * (-qiso_k_sr2[ip] * j_r - qiso_n_sz2[ip] * j_z_epi).exp();
+                        let fval = sanitize_non_neg(val);
+                        if fval <= 0.0 {
+                            continue;
+                        }
+                        let w = fval * d3v_w;
+                        w_sum += w;
+                        vp_sum += w * vp_arr[ip];
+                        vr2_sum += w * vr2;
+                        vp2_sum += w * vp2;
+                        vz2_sum += w * vz2;
                     }
-                    AgamaDfKind::DoublePowerLaw => {
+                }
+                AgamaDfKind::DoublePowerLaw => {
+                    for ip in 0..np_half {
+                        let vp = vp_arr[ip];
+                        let vp2 = vp2_arr[ip];
+                        if vr2_vz2 + vp2 >= v_esc2_bound {
+                            continue;
+                        }
+                        let aa = compute_staeckel_actions(pot, r_cyl, 0.0, vr, vp, vz);
                         let abs_jphi = jphi_arr[ip].abs();
-                        let h_j = (1.15 * j_r + 0.95 * j_z + 0.90 * abs_jphi).max(1.0e-3);
-                        let g_j = (1.05 * j_r + 0.98 * j_z + 0.97 * abs_jphi).max(1.0e-3);
+                        let h_j = (1.15 * aa.j_r + 0.95 * aa.j_z + 0.90 * abs_jphi).max(1.0e-3);
+                        let g_j = (1.05 * aa.j_r + 0.98 * aa.j_z + 0.97 * abs_jphi).max(1.0e-3);
                         let inner = (1.0 + dpl_j0 / h_j).powf(req.dpl_slope_in);
                         let outer = (1.0 + g_j * dpl_inv_j0).powf(-req.dpl_slope_out);
                         let g_cut = g_j * dpl_inv_jcut;
                         let cutoff = (-(g_cut * g_cut)).exp();
-                        sanitize_non_neg(dpl_norm * inner * outer * cutoff)
+                        let fval = sanitize_non_neg(dpl_norm * inner * outer * cutoff);
+                        if fval <= 0.0 {
+                            continue;
+                        }
+                        let w = fval * d3v_w;
+                        let mirror_ip = np - 1 - ip;
+                        if mirror_ip == ip {
+                            w_sum += w;
+                            vp_sum += w * vp;
+                            vr2_sum += w * vr2;
+                            vp2_sum += w * vp2;
+                            vz2_sum += w * vz2;
+                        } else {
+                            let vp_mirror = vp_arr[mirror_ip];
+                            w_sum += 2.0 * w;
+                            vp_sum += w * (vp + vp_mirror);
+                            vr2_sum += 2.0 * w * vr2;
+                            vp2_sum += 2.0 * w * vp2;
+                            vz2_sum += 2.0 * w * vz2;
+                        }
                     }
-                };
-                if fval <= 0.0 {
-                    continue;
                 }
-                let w = fval * d3v_w;
-                w_sum += w;
-                vp_sum += w * vp_arr[ip];
-                vr2_sum += w * vr2;
-                vp2_sum += w * vp2;
-                vz2_sum += w * vz2;
             }
         }
     }
@@ -1839,17 +1885,65 @@ pub fn agama_bibtex() -> String {
     .to_string()
 }
 
-/// Probe optional local Python `agama` installation using a bounded-timeout subprocess (`subprocess_probe`).
-pub fn detect_local_agama_bridge() -> AgamaBridgeStatus {
-    let cache = BRIDGE_CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = cache.lock() {
-        if let Some((ts, ref cached)) = *guard {
-            if ts.elapsed() < BRIDGE_CACHE_TTL {
-                return cached.clone();
+/// Resolve candidate Python executables for the local Agama bridge probe.
+/// Precedence mirrors `cgs_server::backends_api::resolve_python_from_env_full`:
+/// `CGS_PYTHON` -> `CGS_PYTHON_ENV` -> `VIRTUAL_ENV` -> `CONDA_PREFIX` -> `python3` -> `python`.
+pub fn resolve_agama_python_candidates_from_env(
+    cgs_python: Option<&str>,
+    cgs_python_env: Option<&str>,
+    virtual_env: Option<&str>,
+    conda_prefix: Option<&str>,
+) -> Vec<String> {
+    let mut candidates: Vec<String> = Vec::new();
+    let mut push_unique = |cand: String| {
+        if !cand.is_empty() && !candidates.iter().any(|c| c == &cand) {
+            candidates.push(cand);
+        }
+    };
+
+    if let Some(py) = cgs_python.map(str::trim).filter(|s| !s.is_empty()) {
+        push_unique(py.to_string());
+    }
+    for env_root in [cgs_python_env, virtual_env, conda_prefix]
+        .into_iter()
+        .flatten()
+    {
+        let trimmed = env_root.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let base = Path::new(trimmed);
+        if base.is_file() {
+            push_unique(base.to_string_lossy().into_owned());
+            continue;
+        }
+        for rel in ["bin/python3", "bin/python", "Scripts/python.exe"] {
+            let candidate = base.join(rel);
+            if candidate.is_file() {
+                push_unique(candidate.to_string_lossy().into_owned());
+                break;
             }
         }
     }
+    push_unique("python3".to_string());
+    push_unique("python".to_string());
+    candidates
+}
 
+fn resolve_agama_python_candidates() -> Vec<String> {
+    let cgs_py = std::env::var("CGS_PYTHON").ok();
+    let cgs_py_env = std::env::var("CGS_PYTHON_ENV").ok();
+    let venv = std::env::var("VIRTUAL_ENV").ok();
+    let conda = std::env::var("CONDA_PREFIX").ok();
+    resolve_agama_python_candidates_from_env(
+        cgs_py.as_deref(),
+        cgs_py_env.as_deref(),
+        venv.as_deref(),
+        conda.as_deref(),
+    )
+}
+
+fn probe_agama_bridge_with_candidates(candidates: &[String]) -> AgamaBridgeStatus {
     let mut status = AgamaBridgeStatus {
         native_engine: "HaloSight Native Rust Agama Engine (Staeckel-Fudge Actions + Self-Consistent f(J))".to_string(),
         native_available: true,
@@ -1874,7 +1968,7 @@ for mod in ("agama", "numpy", "scipy"):
         out[mod] = None
 print(json.dumps(out))"#;
 
-    for bin in ["python3", "python"] {
+    for bin in candidates {
         let mut cmd = Command::new(bin);
         cmd.arg("-c").arg(probe_script);
         if let Ok(output) = crate::subprocess_probe::run_bounded_command_timeout(
@@ -1905,10 +1999,36 @@ print(json.dumps(out))"#;
         }
     }
 
+    status
+}
+
+/// Probe optional local Python `agama` installation using a bounded-timeout subprocess
+/// (`subprocess_probe`), respecting `CGS_PYTHON`, `CGS_PYTHON_ENV`, `VIRTUAL_ENV`, and
+/// `CONDA_PREFIX`. Pass `refresh = true` to bypass the 60 s probe cache.
+pub fn detect_local_agama_bridge_with_refresh(refresh: bool) -> AgamaBridgeStatus {
+    let candidates = resolve_agama_python_candidates();
+    let cache = BRIDGE_CACHE.get_or_init(|| Mutex::new(None));
+    if !refresh {
+        if let Ok(guard) = cache.lock() {
+            if let Some((ts, ref cached_candidates, ref cached)) = *guard {
+                if ts.elapsed() < BRIDGE_CACHE_TTL && cached_candidates == &candidates {
+                    return cached.clone();
+                }
+            }
+        }
+    }
+
+    let status = probe_agama_bridge_with_candidates(&candidates);
+
     if let Ok(mut guard) = cache.lock() {
-        *guard = Some((Instant::now(), status.clone()));
+        *guard = Some((Instant::now(), candidates, status.clone()));
     }
     status
+}
+
+/// Probe optional local Python `agama` installation using a bounded-timeout subprocess (`subprocess_probe`).
+pub fn detect_local_agama_bridge() -> AgamaBridgeStatus {
+    detect_local_agama_bridge_with_refresh(false)
 }
 
 #[cfg(test)]
@@ -2084,17 +2204,28 @@ mod tests {
                     }
                     AgamaDfKind::DoublePowerLaw => {
                         let s = (vc_comp / 2.0_f64.sqrt()).clamp(25.0, 260.0);
-                        (s, s * 0.88, vc_comp * 0.12)
+                        (s, s * 0.88, 0.0)
                     }
                 };
                 let sphi_est = (sr_est
                     * (kappa / (2.0 * (vc_comp / r.max(0.1)).max(1.0))).clamp(0.55, 1.15))
                     .clamp(10.0, 220.0);
-                let (nr, np, nz) = (7usize, 9usize, 5usize);
+                let (nr, np, nz) = match req.df_kind {
+                    AgamaDfKind::QuasiIsothermal => (7usize, 9usize, 5usize),
+                    AgamaDfKind::DoublePowerLaw => (7usize, 8usize, 5usize),
+                };
                 let vr_max = (2.8 * sr_est).min(0.85 * v_esc);
                 let vz_max = (2.8 * sz_est).min(0.85 * v_esc);
-                let vp_lo = (v_center - 3.0 * sphi_est).max(-0.85 * v_esc);
-                let vp_hi = (v_center + 2.8 * sphi_est).min(0.85 * v_esc);
+                let (vp_lo, vp_hi) = match req.df_kind {
+                    AgamaDfKind::QuasiIsothermal => (
+                        (v_center - 3.0 * sphi_est).max(-0.85 * v_esc),
+                        (v_center + 2.8 * sphi_est).min(0.85 * v_esc),
+                    ),
+                    AgamaDfKind::DoublePowerLaw => {
+                        let vp_max = (2.8 * sphi_est).min(0.85 * v_esc);
+                        (-vp_max, vp_max)
+                    }
+                };
                 let dvr = 2.0 * vr_max / (nr as f64);
                 let dvz = 2.0 * vz_max / (nz as f64);
                 let dvp = (vp_hi - vp_lo).max(1.0) / (np as f64);
@@ -2112,21 +2243,27 @@ mod tests {
                                 continue;
                             }
                             let j_phi = r * vp;
-                            let omega_ref = vc_comp / r.max(0.1);
-                            let epi_ratio_ref =
-                                (4.0 * omega_ref * omega_ref / (kappa * kappa).max(1.0e-12))
-                                    .clamp(1.0, 4.0);
-                            let e_r = 0.5 * vr * vr
-                                + 0.5
-                                    * epi_ratio_ref
-                                    * ((j_phi - j_phi_circ) / r.max(0.1)).powi(2);
-                            let fval = evaluate_df(
-                                req,
-                                &pot,
-                                (e_r / kappa.max(1e-3)).max(0.0),
-                                (0.5 * vz * vz / nu.max(1e-3)).max(0.0),
-                                j_phi,
-                            );
+                            let (j_r, j_z) = match req.df_kind {
+                                AgamaDfKind::QuasiIsothermal => {
+                                    let omega_ref = vc_comp / r.max(0.1);
+                                    let epi_ratio_ref = (4.0 * omega_ref * omega_ref
+                                        / (kappa * kappa).max(1.0e-12))
+                                        .clamp(1.0, 4.0);
+                                    let e_r = 0.5 * vr * vr
+                                        + 0.5
+                                            * epi_ratio_ref
+                                            * ((j_phi - j_phi_circ) / r.max(0.1)).powi(2);
+                                    (
+                                        (e_r / kappa.max(1e-3)).max(0.0),
+                                        (0.5 * vz * vz / nu.max(1e-3)).max(0.0),
+                                    )
+                                }
+                                AgamaDfKind::DoublePowerLaw => {
+                                    let aa = compute_staeckel_actions(&pot, r, 0.0, vr, vp, vz);
+                                    (aa.j_r, aa.j_z)
+                                }
+                            };
+                            let fval = evaluate_df(req, &pot, j_r, j_z, j_phi);
                             if fval <= 0.0 {
                                 continue;
                             }
@@ -2266,18 +2403,30 @@ mod tests {
                 }
                 AgamaDfKind::DoublePowerLaw => {
                     let s = (vc / 2.0_f64.sqrt()).clamp(25.0, 260.0);
-                    (s, s * 0.88, vc * 0.12)
+                    (s, s * 0.88, 0.0)
                 }
             };
             let sphi_est = (sr_est * (kappa / (2.0 * (vc / r_cyl.max(0.1)).max(1.0))).clamp(0.55, 1.15))
                 .clamp(10.0, 220.0);
             let vr_max = (2.8 * sr_est).min(0.85 * v_esc);
             let vz_max = (2.8 * sz_est).min(0.85 * v_esc);
-            let vp_lo = (v_center - 3.0 * sphi_est).max(-0.85 * v_esc);
-            let vp_hi = (v_center + 2.8 * sphi_est).min(0.85 * v_esc);
+            let (vp_lo, vp_hi) = match req.df_kind {
+                AgamaDfKind::QuasiIsothermal => (
+                    (v_center - 3.0 * sphi_est).max(-0.85 * v_esc),
+                    (v_center + 2.8 * sphi_est).min(0.85 * v_esc),
+                ),
+                AgamaDfKind::DoublePowerLaw => {
+                    let vp_max = (2.8 * sphi_est).min(0.85 * v_esc);
+                    (-vp_max, vp_max)
+                }
+            };
+            let np = match req.df_kind {
+                AgamaDfKind::QuasiIsothermal => 9usize,
+                AgamaDfKind::DoublePowerLaw => 8usize,
+            };
             let dvr = 2.0 * vr_max / 7.0;
             let dvz = 2.0 * vz_max / 5.0;
-            let dvp = (vp_hi - vp_lo).max(1.0) / 9.0;
+            let dvp = (vp_hi - vp_lo).max(1.0) / (np as f64);
             let d3v = dvr * dvz * dvp;
             let v_esc2_bound = 0.96 * v_esc * v_esc;
             let omega = vc / r_cyl;
@@ -2292,15 +2441,25 @@ mod tests {
                 let vr = -vr_max + (ir as f64 + 0.5) * dvr;
                 for iz in 0..5 {
                     let vz = -vz_max + (iz as f64 + 0.5) * dvz;
-                    for ip in 0..9 {
+                    for ip in 0..np {
                         let vp = vp_lo + (ip as f64 + 0.5) * dvp;
                         if vr * vr + vz * vz + vp * vp >= v_esc2_bound {
                             continue;
                         }
                         let j_phi = r_cyl * vp;
-                        let dj = j_phi - r_cyl * vc;
-                        let j_r = ((0.5 * vr * vr + er_phi_coeff * dj * dj) / kappa.max(1e-3)).max(0.0);
-                        let j_z = (0.5 * vz * vz / nu.max(1e-3)).max(0.0);
+                        let (j_r, j_z) = match req.df_kind {
+                            AgamaDfKind::QuasiIsothermal => {
+                                let dj = j_phi - r_cyl * vc;
+                                (
+                                    ((0.5 * vr * vr + er_phi_coeff * dj * dj) / kappa.max(1e-3)).max(0.0),
+                                    (0.5 * vz * vz / nu.max(1e-3)).max(0.0),
+                                )
+                            }
+                            AgamaDfKind::DoublePowerLaw => {
+                                let aa = compute_staeckel_actions(&pot, r_cyl, 0.0, vr, vp, vz);
+                                (aa.j_r, aa.j_z)
+                            }
+                        };
                         let fval = evaluate_df(req, &pot, j_r, j_z, j_phi);
                         if fval <= 0.0 {
                             continue;
@@ -2325,9 +2484,185 @@ mod tests {
                 ("sigma_phi", fast.sigma_phi, ref_sp),
                 ("sigma_z", fast.sigma_z, ref_sz),
             ] {
-                let rel = (got - exp).abs() / exp.abs().max(1e-12);
-                assert!(rel <= 1e-12, "{:?} {name} rel={rel:.3e}", req.df_kind);
+                let abs_err = (got - exp).abs();
+                let rel = abs_err / exp.abs().max(1.0);
+                assert!(
+                    abs_err <= 1e-11 || rel <= 1e-12,
+                    "{:?} {name} abs={abs_err:.3e} rel={rel:.3e}",
+                    req.df_kind
+                );
             }
+        }
+    }
+
+    #[test]
+    fn double_power_law_velocity_moments_are_azimuthally_symmetric() {
+        let preset = agama_presets()
+            .into_iter()
+            .find(|p| p.id == "mw_stellar_halo_dpl")
+            .expect("mw_stellar_halo_dpl preset must exist");
+        let req = preset.request;
+        assert_eq!(req.df_kind, AgamaDfKind::DoublePowerLaw);
+        let pot = GalacticPotential::from_request(&req);
+
+        for r_kpc in [2.0_f64, 8.2, 25.0] {
+            let m = compute_velocity_moments(&req, &pot, r_kpc);
+            assert!(
+                m.v_mean_phi.abs() < 1.0e-6,
+                "DoublePowerLaw at R={r_kpc} kpc must have |<v_phi>| < 1e-6 km/s, got {}",
+                m.v_mean_phi
+            );
+            assert!(m.sigma_r.is_finite() && m.sigma_r > 10.0);
+            assert!(m.sigma_phi.is_finite() && m.sigma_phi > 10.0);
+            assert!(m.sigma_z.is_finite() && m.sigma_z > 10.0);
+        }
+
+        let mut run_req = req;
+        run_req.n_radial = 24;
+        run_req.n_iterations = 3;
+        run_req.n_particles = 128;
+        let res = run_agama_toolkit(&run_req).expect("mw_stellar_halo_dpl run should succeed");
+        for pt in &res.radial_profile {
+            assert!(
+                pt.v_mean_phi_kms.abs() < 1.0e-6,
+                "DoublePowerLaw radial profile at R={} kpc must have |<v_phi>| < 1e-6, got {}",
+                pt.r_kpc,
+                pt.v_mean_phi_kms
+            );
+        }
+    }
+
+    #[test]
+    fn resolve_agama_python_candidates_respects_env_precedence() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-agama-py-cand-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let venv_dir = tmp.join("venv");
+        let conda_dir = tmp.join("conda");
+        let _ = std::fs::create_dir_all(venv_dir.join("bin"));
+        let _ = std::fs::create_dir_all(conda_dir.join("bin"));
+        let venv_py = venv_dir.join("bin").join("python3");
+        let conda_py = conda_dir.join("bin").join("python");
+        std::fs::write(&venv_py, "#!/bin/sh\n").unwrap();
+        std::fs::write(&conda_py, "#!/bin/sh\n").unwrap();
+
+        let cands = resolve_agama_python_candidates_from_env(
+            Some("/custom/bin/python3"),
+            None,
+            Some(venv_dir.to_str().unwrap()),
+            Some(conda_dir.to_str().unwrap()),
+        );
+        assert_eq!(cands[0], "/custom/bin/python3");
+        assert_eq!(cands[1], venv_py.to_string_lossy());
+        assert_eq!(cands[2], conda_py.to_string_lossy());
+        assert!(cands.iter().any(|c| c == "python3"));
+        assert!(cands.iter().any(|c| c == "python"));
+
+        // Deduplication when CGS_PYTHON equals venv python3
+        let dedup = resolve_agama_python_candidates_from_env(
+            Some(venv_py.to_str().unwrap()),
+            None,
+            Some(venv_dir.to_str().unwrap()),
+            None,
+        );
+        let count = dedup
+            .iter()
+            .filter(|c| c.as_str() == venv_py.to_string_lossy())
+            .count();
+        assert_eq!(count, 1);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_agama_bridge_with_candidates_detects_custom_python() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-agama-probe-mock-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let fake_py = tmp.join("fake-python");
+        std::fs::write(
+            &fake_py,
+            "#!/bin/sh\nprintf '{\"py\":\"3.12.7\",\"agama\":\"1.4.0-mock\",\"numpy\":\"2.1.0\",\"scipy\":\"1.14.0\"}\\n'\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&fake_py).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_py, perms).unwrap();
+
+        let status =
+            probe_agama_bridge_with_candidates(&[fake_py.to_string_lossy().into_owned()]);
+        assert!(status.native_available);
+        assert!(status.agama_available);
+        assert_eq!(status.agama_version.as_deref(), Some("1.4.0-mock"));
+        assert!(status.numpy_available);
+        assert!(status.scipy_available);
+        assert!(status.external_bridge_ready);
+
+        // Also verify detect_local_agama_bridge_with_refresh(true) runs cleanly
+        let refreshed = detect_local_agama_bridge_with_refresh(true);
+        assert!(refreshed.native_available);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn generated_run_agama_py_passes_python_ast_parse_for_both_df_families() {
+        use std::io::Write;
+        use std::process::Stdio;
+
+        // Check if python3 is available in PATH
+        let py_ok = Command::new("python3")
+            .arg("--version")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !py_ok {
+            return;
+        }
+
+        for df_kind in [AgamaDfKind::QuasiIsothermal, AgamaDfKind::DoublePowerLaw] {
+            let mut req = AgamaToolkitRequest::default();
+            req.df_kind = df_kind;
+            req.n_iterations = 2;
+            req.n_radial = 20;
+            req.n_particles = 64;
+            let res = run_agama_toolkit(&req).expect("agama run should succeed");
+            assert!(res.run_agama_py.contains("import agama"));
+
+            let mut child = Command::new("python3")
+                .args(["-c", "import ast, sys; ast.parse(sys.stdin.read())"])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .expect("spawn python3 ast.parse");
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(res.run_agama_py.as_bytes())
+                .unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "run_agama.py for {:?} failed ast.parse: {}",
+                df_kind,
+                String::from_utf8_lossy(&output.stderr)
+            );
         }
     }
 }

@@ -9,7 +9,7 @@ import { uisfx } from '../utils/uisfx';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import {
   TOOLKIT_UPLOAD_ACCEPT,
   exportToolkitJson,
@@ -23,6 +23,73 @@ import {
 } from '../lib/toolkitRealTools';
 export type AgamaDfKind = 'quasi_isothermal' | 'double_power_law';
 export type AgamaTabId = 'actions' | 'rotation' | 'ellipsoid' | 'convergence';
+
+export const AGAMA_UPLOAD_ACCEPT = TOOLKIT_UPLOAD_ACCEPT
+  .split(',')
+  .filter((ext) => ext !== '.hdf5' && ext !== '.h5')
+  .join(',');
+
+/**
+ * Convert Agama's NFW scale mass `M_h = 4 pi rho_0 r_s^3` to virial mass `M_vir = M_h * f(c)`
+ * where `f(c) = ln(1 + c) - c / (1 + c)`, matching `upstream_dynamics_worker.py`'s NFW convention.
+ */
+export function convertNfwScaleMassToVirial(haloScaleMassMsun: number, concentration = 12.0): number {
+  const c = Math.max(concentration, 1.5);
+  const fc = Math.log(1 + c) - c / (1 + c);
+  return haloScaleMassMsun * fc;
+}
+
+export interface AgamaUpstreamActionTuple {
+  label?: string;
+  j_r_kpc_kms?: number;
+  j_z_kpc_kms?: number;
+  l_z_kpc_kms?: number;
+  omega_r_kms_kpc?: number;
+  omega_z_kms_kpc?: number;
+  omega_phi_kms_kpc?: number;
+  energy_kms2?: number;
+}
+
+export interface AgamaUpstreamOrbit {
+  label?: string;
+  r_peri_kpc?: number;
+  r_apo_kpc?: number;
+  z_max_kpc?: number;
+  eccentricity?: number;
+  x_kpc?: number[];
+  y_kpc?: number[];
+  z_kpc?: number[];
+  vx_kms?: number[];
+  vy_kms?: number[];
+  vz_kms?: number[];
+}
+
+export interface AgamaUpstreamProfilePoint {
+  r_kpc?: number;
+  v_circ_kms?: number;
+  phi_kms2?: number;
+}
+
+export interface AgamaUpstreamRunResponse {
+  engine_mode?: string;
+  engine_used?: string;
+  engine_label?: string;
+  upstream_version?: string | null;
+  fallback_reason?: string | null;
+  potential_profile?: AgamaUpstreamProfilePoint[];
+  orbits?: AgamaUpstreamOrbit[];
+  actions?: AgamaUpstreamActionTuple[];
+  summary?: {
+    v_circ_solar_kms?: number;
+    n_orbits?: number;
+    max_energy_drift_rel?: number;
+    median_lz_kpc_kms?: number;
+    median_jr_kpc_kms?: number;
+  };
+  reproducible_script?: string;
+  bibtex?: string;
+  error?: string;
+}
 
 export interface AgamaToolkitRequest {
   preset_id: string;
@@ -603,6 +670,17 @@ export class AgamaToolkitModal {
     this._rovingTablistCleanups = Array.from(
       this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
     ).map((tl) => bindRovingTablist(tl));
+    this.syncTablistState();
+  }
+  private syncTablistState(): void {
+    const tabs = Array.from(this.el.querySelectorAll<HTMLElement>('[role="tab"]'));
+    if (tabs.length > 0) {
+      syncRovingTablistState(tabs, (t) => t.dataset.tab === this.activeTab);
+    }
+    const tabpanel = this.el.querySelector<HTMLElement>('#hs-agama-tabpanel');
+    if (tabpanel) {
+      tabpanel.setAttribute('aria-labelledby', `hs-agama-tab-${this.activeTab}`);
+    }
   }
   private _unbindRovingTablists(): void {
     if (Array.isArray(this._rovingTablistCleanups)) {
@@ -621,12 +699,11 @@ export class AgamaToolkitModal {
   private bridgeStatus: AgamaBridgeStatus | null = null;
   private activeEngineMode: EngineProvenanceMode = 'analytical_preview';
   private upstreamVersion: string | null = null;
-  private upstreamResult: Record<string, unknown> | null = null;
+  private upstreamResult: AgamaUpstreamRunResponse | null = null;
   private uploadedDataset: UploadedToolkitDataset | null = null;
   private installBusy = false;
   private abortCtrl: AbortController | null = null;
   private resizeObserver: ResizeObserver | null = null;
-  private previousFocus: HTMLElement | null = null;
   private canvasEl: HTMLCanvasElement | null = null;
   private canvasWrapEl: HTMLElement | null = null;
   private statusBadgeEl: HTMLElement | null = null;
@@ -671,15 +748,13 @@ export class AgamaToolkitModal {
         this.syncControlsFromRequest();
       }
     }
-    if (typeof document !== 'undefined') {
-      this.previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    }
     this.isOpenFlag = true;
     this.el.hidden = false;
-    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.el.setAttribute('aria-hidden', 'false');
+    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
     document.addEventListener('keydown', this.onKeyDown);
     uisfx.play('popover-open');
+    this._bindRovingTablists();
 
     const closeBtn = this.el.querySelector<HTMLElement>('[data-action="close"]');
     closeBtn?.focus();
@@ -692,24 +767,21 @@ export class AgamaToolkitModal {
 
     void this.fetchBridgeStatus();
     await this.runModel();
-      this._bindRovingTablists();
   }
 
   close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    this.focusTrap?.deactivate();
-    if (!this.isOpenFlag) return;
+    if (!this.isOpenFlag) {
+      this.focusTrap?.deactivate();
+      return;
+    }
     this.isOpenFlag = false;
     this.el.hidden = true;
     this.el.setAttribute('aria-hidden', 'true');
     document.removeEventListener('keydown', this.onKeyDown);
     this.abortCtrl?.abort();
     this.abortCtrl = null;
-    const prev = this.previousFocus;
-    this.previousFocus = null;
-    if (prev && typeof prev.focus === 'function' && prev.isConnected) {
-      prev.focus();
-    }
+    this.focusTrap?.deactivate();
     if (!opts?.silent) uisfx.play('popover-close');
   }
 
@@ -787,7 +859,7 @@ export class AgamaToolkitModal {
               </div>
               <div class="hs-agama-field">
                 <label for="hs-agama-mh">Halo Mass (10¹² M☉)</label>
-                <input id="hs-agama-mh" type="number" step="0.1" min="0.001" max="1000" data-field="halo_mass_1e12" value="1.1"/>
+                <input id="hs-agama-mh" type="number" step="0.1" min="0.00001" max="1000" data-field="halo_mass_1e12" value="1.1"/>
               </div>
             </div>
             <div class="hs-agama-grid2">
@@ -806,25 +878,59 @@ export class AgamaToolkitModal {
                 <input id="hs-agama-sz0" type="number" step="5" min="5" max="350" data-field="sigma_z0_kms" value="55"/>
               </div>
               <div class="hs-agama-field">
+                <label for="hs-agama-rsig">Dispersion R_σ (kpc)</label>
+                <input id="hs-agama-rsig" type="number" step="0.5" min="0.5" max="50" data-field="r_sigma_kpc" value="7.5"/>
+              </div>
+            </div>
+            <div class="hs-agama-grid2">
+              <div class="hs-agama-field">
+                <label for="hs-agama-dpl-in">DPL slope_in</label>
+                <input id="hs-agama-dpl-in" type="number" step="0.1" min="0" max="2.9" data-field="dpl_slope_in" value="1.4"/>
+              </div>
+              <div class="hs-agama-field">
+                <label for="hs-agama-dpl-out">DPL slope_out</label>
+                <input id="hs-agama-dpl-out" type="number" step="0.1" min="3.05" max="8" data-field="dpl_slope_out" value="4.2"/>
+              </div>
+            </div>
+            <div class="hs-agama-grid2">
+              <div class="hs-agama-field">
+                <label for="hs-agama-dpl-j0">DPL J₀ (kpc km/s)</label>
+                <input id="hs-agama-dpl-j0" type="number" step="50" min="10" max="500000" data-field="dpl_j0_kpc_kms" value="1500"/>
+              </div>
+              <div class="hs-agama-field">
                 <label for="hs-agama-iter">Iterations</label>
                 <input id="hs-agama-iter" type="number" step="1" min="1" max="15" data-field="n_iterations" value="6"/>
               </div>
             </div>
             <div class="hs-agama-grid2">
               <div class="hs-agama-field">
+                <label for="hs-agama-rmin">R_min (kpc)</label>
+                <input id="hs-agama-rmin" type="number" step="0.1" min="0.1" max="10" data-field="r_min_kpc" value="0.5"/>
+              </div>
+              <div class="hs-agama-field">
+                <label for="hs-agama-rmax">R_max (kpc)</label>
+                <input id="hs-agama-rmax" type="number" step="1" min="2" max="200" data-field="r_max_kpc" value="30"/>
+              </div>
+            </div>
+            <div class="hs-agama-grid2">
+              <div class="hs-agama-field">
+                <label for="hs-agama-nrad">Radial Bins</label>
+                <input id="hs-agama-nrad" type="number" step="4" min="16" max="160" data-field="n_radial" value="56"/>
+              </div>
+              <div class="hs-agama-field">
                 <label for="hs-agama-npart">Mock Stars</label>
                 <input id="hs-agama-npart" type="number" step="64" min="64" max="4000" data-field="n_particles" value="480"/>
               </div>
-              <div class="hs-agama-field">
-                <label for="hs-agama-seed">Seed</label>
-                <input id="hs-agama-seed" type="number" step="1" min="0" max="999999" data-field="seed" value="42"/>
-              </div>
+            </div>
+            <div class="hs-agama-field">
+              <label for="hs-agama-seed">Seed</label>
+              <input id="hs-agama-seed" type="number" step="1" min="0" max="999999" data-field="seed" value="42"/>
             </div>
             <div class="hs-agama-field">
               <label for="hs-agama-upload-input">User Phase-Space / Rotation Data</label>
-              <input id="hs-agama-upload-input" type="file" accept="${TOOLKIT_UPLOAD_ACCEPT}" data-ctrl="upload-file" style="display:none;"/>
+              <input id="hs-agama-upload-input" type="file" accept="${AGAMA_UPLOAD_ACCEPT}" data-ctrl="upload-file" style="display:none;"/>
               <div style="display:flex;gap:6px;">
-                <button type="button" class="hs-agama-btn" data-action="upload-file" style="flex:1;">Upload CSV / FITS / JSON / HDF5</button>
+                <button type="button" class="hs-agama-btn" data-action="upload-file" style="flex:1;">Upload CSV / FITS / JSON</button>
                 <button type="button" class="hs-agama-btn" data-action="clear-upload" style="display:none;">Clear</button>
               </div>
               <div data-slot="upload-status" style="font-size:11px;color:var(--text-secondary, #cbd5e1);white-space:normal;">No user dataset loaded</div>
@@ -835,32 +941,34 @@ export class AgamaToolkitModal {
           <section class="hs-agama-main">
             <div class="hs-agama-tabs">
               <div class="hs-agama-tab-list" role="tablist" aria-label="Agama visualization panels">
-                <button type="button" class="hs-agama-tab" role="tab" data-tab="actions" aria-selected="true">Action Space (Jᵣ, Jφ, Jz)</button>
-                <button type="button" class="hs-agama-tab" role="tab" data-tab="rotation" aria-selected="false">Rotation Curve v_c(R)</button>
-                <button type="button" class="hs-agama-tab" role="tab" data-tab="ellipsoid" aria-selected="false">Velocity Ellipsoid (σ_R, σ_φ, σ_z)</button>
-                <button type="button" class="hs-agama-tab" role="tab" data-tab="convergence" aria-selected="false">Convergence &amp; Meridional (R, z)</button>
+                <button type="button" id="hs-agama-tab-actions" class="hs-agama-tab" role="tab" data-tab="actions" aria-selected="true" aria-controls="hs-agama-tabpanel" tabindex="0">Action Space (Jᵣ, Jφ, Jz)</button>
+                <button type="button" id="hs-agama-tab-rotation" class="hs-agama-tab" role="tab" data-tab="rotation" aria-selected="false" aria-controls="hs-agama-tabpanel" tabindex="-1">Rotation Curve v_c(R)</button>
+                <button type="button" id="hs-agama-tab-ellipsoid" class="hs-agama-tab" role="tab" data-tab="ellipsoid" aria-selected="false" aria-controls="hs-agama-tabpanel" tabindex="-1">Velocity Ellipsoid (σ_R, σ_φ, σ_z)</button>
+                <button type="button" id="hs-agama-tab-convergence" class="hs-agama-tab" role="tab" data-tab="convergence" aria-selected="false" aria-controls="hs-agama-tabpanel" tabindex="-1">Convergence &amp; Meridional (R, z)</button>
               </div>
             </div>
-            <div class="hs-agama-kpis">
-              <div class="hs-agama-kpi">
-                <div class="hs-agama-kpi-label">Solar v_c (8.2 kpc)</div>
-                <div class="hs-agama-kpi-val" data-kpi="vc_solar">--</div>
+            <div id="hs-agama-tabpanel" role="tabpanel" aria-labelledby="hs-agama-tab-actions" tabindex="0" style="display:flex;flex-direction:column;flex:1;min-height:0;">
+              <div class="hs-agama-kpis">
+                <div class="hs-agama-kpi">
+                  <div class="hs-agama-kpi-label">Solar v_c (8.2 kpc)</div>
+                  <div class="hs-agama-kpi-val" data-kpi="vc_solar">--</div>
+                </div>
+                <div class="hs-agama-kpi">
+                  <div class="hs-agama-kpi-label">Ellipsoid σ(R, φ, z)</div>
+                  <div class="hs-agama-kpi-val" data-kpi="ellipsoid">--</div>
+                </div>
+                <div class="hs-agama-kpi">
+                  <div class="hs-agama-kpi-label">Median (Jᵣ, Jz)</div>
+                  <div class="hs-agama-kpi-val" data-kpi="actions">--</div>
+                </div>
+                <div class="hs-agama-kpi">
+                  <div class="hs-agama-kpi-label">Virial 2T/|W| | Δ(R₀)</div>
+                  <div class="hs-agama-kpi-val" data-kpi="virial">--</div>
+                </div>
               </div>
-              <div class="hs-agama-kpi">
-                <div class="hs-agama-kpi-label">Ellipsoid σ(R, φ, z)</div>
-                <div class="hs-agama-kpi-val" data-kpi="ellipsoid">--</div>
+              <div class="hs-agama-canvas-wrap" data-slot="canvas-wrap">
+                <canvas class="hs-agama-canvas" data-slot="canvas" aria-label="Agama interactive astrophysics plot"></canvas>
               </div>
-              <div class="hs-agama-kpi">
-                <div class="hs-agama-kpi-label">Median (Jᵣ, Jz)</div>
-                <div class="hs-agama-kpi-val" data-kpi="actions">--</div>
-              </div>
-              <div class="hs-agama-kpi">
-                <div class="hs-agama-kpi-label">Virial 2T/|W| | Δ(R₀)</div>
-                <div class="hs-agama-kpi-val" data-kpi="virial">--</div>
-              </div>
-            </div>
-            <div class="hs-agama-canvas-wrap" data-slot="canvas-wrap">
-              <canvas class="hs-agama-canvas" data-slot="canvas" aria-label="Agama interactive astrophysics plot"></canvas>
             </div>
             <footer class="hs-agama-footer">
               <span data-slot="footer-info">Ready | Vasiliev (2019), MNRAS, 482, 1525</span>
@@ -898,9 +1006,7 @@ export class AgamaToolkitModal {
       const tab = btn.dataset.tab as AgamaTabId | undefined;
       if (tab) {
         this.activeTab = tab;
-        this.el.querySelectorAll<HTMLElement>('[data-tab]').forEach((t) => {
-          t.setAttribute('aria-selected', t.dataset.tab === tab ? 'true' : 'false');
-        });
+        this.syncTablistState();
         this.renderCanvas();
         return;
       }
@@ -974,7 +1080,12 @@ export class AgamaToolkitModal {
           }
           break;
         case 'export-python':
-          if (this.result) {
+          if (this.activeEngineMode === 'upstream' && this.upstreamResult?.reproducible_script) {
+            const note = this.uploadedDataset
+              ? `# Uploaded user dataset: ${this.uploadedDataset.summary}\n`
+              : '';
+            exportToolkitScript('run_agama.py', `${note}${this.upstreamResult.reproducible_script}`);
+          } else if (this.result) {
             const note = this.uploadedDataset
               ? `# Uploaded user dataset: ${this.uploadedDataset.summary}\n`
               : '';
@@ -1024,6 +1135,13 @@ export class AgamaToolkitModal {
     setVal('halo_scale_kpc', this.req.halo_scale_kpc);
     setVal('sigma_r0_kms', this.req.sigma_r0_kms);
     setVal('sigma_z0_kms', this.req.sigma_z0_kms);
+    setVal('r_sigma_kpc', this.req.r_sigma_kpc);
+    setVal('dpl_slope_in', this.req.dpl_slope_in);
+    setVal('dpl_slope_out', this.req.dpl_slope_out);
+    setVal('dpl_j0_kpc_kms', this.req.dpl_j0_kpc_kms);
+    setVal('r_min_kpc', this.req.r_min_kpc);
+    setVal('r_max_kpc', this.req.r_max_kpc);
+    setVal('n_radial', this.req.n_radial);
     setVal('n_iterations', this.req.n_iterations);
     setVal('n_particles', this.req.n_particles);
     setVal('seed', this.req.seed);
@@ -1032,7 +1150,10 @@ export class AgamaToolkitModal {
   private readControlsIntoRequest(): void {
     const num = (field: string, fallback: number): number => {
       const el = this.el.querySelector<HTMLInputElement>(`[data-field="${field}"]`);
-      const v = el ? Number(el.value) : NaN;
+      if (!el) return fallback;
+      const raw = el.value.trim();
+      if (raw === '') return fallback;
+      const v = Number(raw);
       return Number.isFinite(v) ? v : fallback;
     };
     const dfEl = this.el.querySelector<HTMLSelectElement>('[data-field="df_kind"]');
@@ -1048,6 +1169,13 @@ export class AgamaToolkitModal {
       halo_scale_kpc: num('halo_scale_kpc', 18.0),
       sigma_r0_kms: num('sigma_r0_kms', 95.0),
       sigma_z0_kms: num('sigma_z0_kms', 55.0),
+      r_sigma_kpc: num('r_sigma_kpc', 7.5),
+      dpl_slope_in: num('dpl_slope_in', 1.4),
+      dpl_slope_out: num('dpl_slope_out', 4.2),
+      dpl_j0_kpc_kms: num('dpl_j0_kpc_kms', 1500.0),
+      r_min_kpc: num('r_min_kpc', 0.5),
+      r_max_kpc: num('r_max_kpc', 30.0),
+      n_radial: Math.round(num('n_radial', 56)),
       n_iterations: Math.round(num('n_iterations', 6)),
       n_particles: Math.round(num('n_particles', 480)),
       seed: Math.max(0, Math.round(num('seed', 42))),
@@ -1085,7 +1213,17 @@ export class AgamaToolkitModal {
 
   private async handleUploadedFile(file: File): Promise<void> {
     try {
+      if (/\.(hdf5|h5)$/i.test(file.name)) {
+        throw new Error(
+          `HDF5 tabular extraction is not supported in browser Agama uploads (${file.name}); please upload CSV, TSV, JSON, or FITS.`,
+        );
+      }
       const ds = await parseUploadedToolkitFile(file);
+      if (ds.format === 'hdf5' || ds.rows.length === 0) {
+        throw new Error(
+          `No tabular phase-space or rotation rows could be extracted from ${file.name}; please upload CSV, TSV, JSON, or FITS.`,
+        );
+      }
       this.uploadedDataset = ds;
       this.syncUploadUi();
       if (this.errorEl) {
@@ -1099,6 +1237,10 @@ export class AgamaToolkitModal {
       const msg = err instanceof Error ? err.message : String(err);
       const st = this.el.querySelector<HTMLElement>('[data-slot="upload-status"]');
       if (st) st.textContent = `Upload error: ${msg}`;
+      if (this.errorEl) {
+        this.errorEl.textContent = msg;
+        this.errorEl.hidden = false;
+      }
       this.opts.onNotify?.('Upload failed', msg);
     }
   }
@@ -1126,7 +1268,7 @@ export class AgamaToolkitModal {
     if (btn) btn.disabled = false;
     if (res.ok) {
       this.opts.onNotify?.('Installed agama', 'Re-probing local Python environment...');
-      await this.fetchBridgeStatus();
+      await this.fetchBridgeStatus(true);
     } else {
       if (this.errorEl) {
         this.errorEl.textContent = `Install failed: ${res.error ?? 'Unknown error'}`;
@@ -1180,11 +1322,13 @@ export class AgamaToolkitModal {
   }
 
   private async runUpstreamModel(): Promise<void> {
+    this.readControlsIntoRequest();
     if (this.errorEl) {
       this.errorEl.hidden = true;
       this.errorEl.textContent = '';
     }
     if (this.footerInfoEl) this.footerInfoEl.textContent = 'Running real upstream agama action-angle solver...';
+    const haloConcentration = 12.0;
     try {
       const resp = await fetch(`${API_BASE}/api/upstream-dynamics/run`, {
         method: 'POST',
@@ -1210,10 +1354,10 @@ export class AgamaToolkitModal {
             {
               name: 'halo',
               kind: 'nfw',
-              mass_msun: this.req.halo_mass_msun,
+              mass_msun: convertNfwScaleMassToVirial(this.req.halo_mass_msun, haloConcentration),
               scale_a_kpc: this.req.halo_scale_kpc,
               scale_b_kpc: 0,
-              concentration: 12.0,
+              concentration: haloConcentration,
             },
           ],
           initial_conditions: this.buildUpstreamInitialConditions(),
@@ -1222,22 +1366,15 @@ export class AgamaToolkitModal {
           seed: this.req.seed,
         }),
       });
-      const data = (await resp.json()) as {
-        engine_mode?: string;
-        package_versions?: Record<string, string | null>;
-        fallback_reason?: string | null;
-        actions?: unknown[];
-        error?: string;
-      };
+      const data = (await resp.json()) as AgamaUpstreamRunResponse;
       if (resp.ok && data.engine_mode === 'upstream') {
-        this.upstreamResult = data as Record<string, unknown>;
+        this.upstreamResult = data;
         this.activeEngineMode = 'upstream';
-        this.upstreamVersion = data.package_versions?.agama ?? this.bridgeStatus?.agama_version ?? null;
+        this.upstreamVersion = data.upstream_version ?? this.bridgeStatus?.agama_version ?? null;
         this.renderBridgeBadge();
+        this.updateSummaryUi();
+        this.renderCanvas();
         const nAct = Array.isArray(data.actions) ? data.actions.length : 0;
-        if (this.footerInfoEl) {
-          this.footerInfoEl.textContent = `Upstream agama executed (${nAct} orbit action tuples)`;
-        }
         this.opts.onNotify?.('Upstream agama completed', `${nAct} action-angle tuples computed`);
       } else {
         this.activeEngineMode = 'analytical_preview';
@@ -1255,9 +1392,12 @@ export class AgamaToolkitModal {
     }
   }
 
-  private async fetchBridgeStatus(): Promise<void> {
+  private async fetchBridgeStatus(refresh = false): Promise<void> {
     try {
-      const resp = await fetch(`${API_BASE}/api/toolkits/agama/status`);
+      const url = refresh
+        ? `${API_BASE}/api/toolkits/agama/status?refresh=1`
+        : `${API_BASE}/api/toolkits/agama/status`;
+      const resp = await fetch(url);
       if (!resp.ok) return;
       const status = (await resp.json()) as AgamaBridgeStatus;
       this.bridgeStatus = status;
@@ -1308,6 +1448,46 @@ export class AgamaToolkitModal {
   }
 
   private updateSummaryUi(): void {
+    const prov = this.currentProvenance();
+    if (this.activeEngineMode === 'upstream' && this.upstreamResult) {
+      const up = this.upstreamResult;
+      const acts = Array.isArray(up.actions) ? up.actions : [];
+      const vcSolar = up.summary?.v_circ_solar_kms ?? this.result?.summary.v_circ_solar_kms;
+      if (this.kpiEls.vc_solar && typeof vcSolar === 'number' && Number.isFinite(vcSolar)) {
+        this.kpiEls.vc_solar.textContent = `${vcSolar.toFixed(1)} km/s`;
+      }
+      if (this.kpiEls.ellipsoid) {
+        this.kpiEls.ellipsoid.textContent = `Upstream Actions (${acts.length} orbits)`;
+      }
+      const jrVals = acts
+        .map((a) => a.j_r_kpc_kms)
+        .filter((v): v is number => typeof v === 'number' && Number.isFinite(v))
+        .sort((a, b) => a - b);
+      const jzVals = acts
+        .map((a) => a.j_z_kpc_kms)
+        .filter((v): v is number => typeof v === 'number' && Number.isFinite(v))
+        .sort((a, b) => a - b);
+      const med = (arr: number[], fallback: number): number =>
+        arr.length > 0 ? arr[Math.floor(arr.length / 2)] : fallback;
+      const medJr = med(jrVals, up.summary?.median_jr_kpc_kms ?? 0);
+      const medJz = med(jzVals, 0);
+      if (this.kpiEls.actions) {
+        this.kpiEls.actions.textContent = `${medJr.toFixed(1)} / ${medJz.toFixed(1)} kpc km/s`;
+      }
+      if (this.kpiEls.virial) {
+        const drift = up.summary?.max_energy_drift_rel;
+        this.kpiEls.virial.textContent =
+          typeof drift === 'number' && Number.isFinite(drift)
+            ? `ΔE/E ${drift.toExponential(1)} | ${acts.length} orb`
+            : `Upstream | ${acts.length} orb`;
+      }
+      if (this.footerInfoEl) {
+        const vcTxt = typeof vcSolar === 'number' && Number.isFinite(vcSolar) ? ` | v_c(R₀) = ${vcSolar.toFixed(1)} km/s` : '';
+        this.footerInfoEl.textContent = `${prov.badgeText} | ${acts.length} orbit action tuples${vcTxt}`;
+      }
+      return;
+    }
+
     const r = this.result;
     if (!r) return;
     const s = r.summary;
@@ -1324,7 +1504,6 @@ export class AgamaToolkitModal {
       this.kpiEls.virial.textContent = `${s.virial_ratio_2t_over_w.toFixed(3)} | ${s.staeckel_delta_solar_kpc.toFixed(2)} kpc`;
     }
     if (this.footerInfoEl) {
-      const prov = this.currentProvenance();
       this.footerInfoEl.textContent = `${prov.badgeText} | M_tot = ${formatSciUnicode(s.total_model_mass_msun)} M☉ | N = ${r.n_particles} | ${r.elapsed_ms.toFixed(1)} ms`;
     }
   }
@@ -1335,7 +1514,8 @@ export class AgamaToolkitModal {
   }
 
   private renderCanvas(): void {
-    if (!this.canvasEl || !this.canvasWrapEl || !this.result) return;
+    const hasUpstream = this.activeEngineMode === 'upstream' && this.upstreamResult !== null;
+    if (!this.canvasEl || !this.canvasWrapEl || (!this.result && !hasUpstream)) return;
     const setup = prepareHiDpiCanvas(this.canvasEl, { minSize: 16 });
     if (!setup) return;
     const ctx = setup.ctx;
@@ -1391,18 +1571,37 @@ export class AgamaToolkitModal {
     h: number,
     p: Record<string, string>,
   ): void {
-    const res = this.result!;
-    const stars = res.particles;
-    const gap = 18;
-    const pad = 48;
-    const panelW = Math.floor((w - pad * 2 - gap) / 2);
-    const panelH = h - pad * 2;
+    const stars = this.result?.particles ?? [];
+    const upstreamActs =
+      this.activeEngineMode === 'upstream' && Array.isArray(this.upstreamResult?.actions)
+        ? this.upstreamResult.actions
+        : [];
+    const gap = 52;
+    const padL = 56;
+    const padR = 20;
+    const padT = 46;
+    const padB = 48;
+    const panelW = Math.max(80, Math.floor((w - padL - padR - gap) / 2));
+    const panelH = Math.max(80, h - padT - padB);
 
-    const jphiVals = stars.map((s) => s.j_phi_kpc_kms);
+    const jphiVals = [
+      ...stars.map((s) => s.j_phi_kpc_kms),
+      ...upstreamActs
+        .map((a) => a.l_z_kpc_kms)
+        .filter((v): v is number => typeof v === 'number' && Number.isFinite(v)),
+    ];
     const xMin = Math.min(-200, ...jphiVals);
     const xMax = Math.max(500, ...jphiVals);
-    const sqJrMax = Math.max(10, ...stars.map((s) => Math.sqrt(Math.max(0, s.j_r_kpc_kms))));
-    const sqJzMax = Math.max(10, ...stars.map((s) => Math.sqrt(Math.max(0, s.j_z_kpc_kms))));
+    const sqJrMax = Math.max(
+      10,
+      ...stars.map((s) => Math.sqrt(Math.max(0, s.j_r_kpc_kms))),
+      ...upstreamActs.map((a) => Math.sqrt(Math.max(0, a.j_r_kpc_kms ?? 0))),
+    );
+    const sqJzMax = Math.max(
+      10,
+      ...stars.map((s) => Math.sqrt(Math.max(0, s.j_z_kpc_kms))),
+      ...upstreamActs.map((a) => Math.sqrt(Math.max(0, a.j_z_kpc_kms ?? 0))),
+    );
 
     const drawScatterPanel = (
       ox: number,
@@ -1410,74 +1609,112 @@ export class AgamaToolkitModal {
       yLabel: string,
       yMax: number,
       getY: (s: AgamaMockStar) => number,
+      getUpstreamY: (a: AgamaUpstreamActionTuple) => number,
     ) => {
       ctx.fillStyle = p.panelBg;
-      ctx.fillRect(ox, pad, panelW, panelH);
+      ctx.fillRect(ox, padT, panelW, panelH);
       ctx.strokeStyle = p.axis;
       ctx.lineWidth = 1;
-      ctx.strokeRect(ox, pad, panelW, panelH);
+      ctx.strokeRect(ox, padT, panelW, panelH);
 
-      // Grid lines
+      // Grid lines + numeric X/Y axis ticks
       ctx.strokeStyle = p.grid;
-      for (let i = 1; i < 4; i++) {
-        const gx = ox + (panelW * i) / 4;
-        const gy = pad + (panelH * i) / 4;
-        ctx.beginPath();
-        ctx.moveTo(gx, pad);
-        ctx.lineTo(gx, pad + panelH);
-        ctx.moveTo(ox, gy);
-        ctx.lineTo(ox + panelW, gy);
-        ctx.stroke();
+      ctx.fillStyle = p.muted;
+      ctx.font = `10px ${UI_MONO}`;
+      for (let i = 0; i <= 4; i++) {
+        const frac = i / 4;
+        const gx = ox + panelW * frac;
+        const gy = padT + panelH - panelH * frac;
+        if (i > 0 && i < 4) {
+          ctx.beginPath();
+          ctx.moveTo(gx, padT);
+          ctx.lineTo(gx, padT + panelH);
+          ctx.moveTo(ox, gy);
+          ctx.lineTo(ox + panelW, gy);
+          ctx.stroke();
+        }
+        const xVal = xMin + (xMax - xMin) * frac;
+        const yVal = yMax * frac;
+        ctx.fillText(xVal.toFixed(0), gx - 12, padT + panelH + 14);
+        ctx.fillText(yVal.toFixed(0), ox - 34, gy + 3);
       }
 
-      // Points colored by galactic component (bulge / disk / halo)
+      // Preview DF points colored by galactic component (bulge / disk / halo)
       for (const s of stars) {
         const nx = (s.j_phi_kpc_kms - xMin) / Math.max(1, xMax - xMin);
         const ny = getY(s) / Math.max(1, yMax);
         const px = ox + nx * panelW;
-        const py = pad + panelH - Math.min(1, ny) * panelH;
+        const py = padT + panelH - Math.min(1, ny) * panelH;
         ctx.fillStyle =
           s.component === 'bulge' ? p.bulge : s.component === 'disk' ? p.disk : p.halo;
-        ctx.globalAlpha = 0.78;
+        ctx.globalAlpha = upstreamActs.length > 0 ? 0.35 : 0.78;
         ctx.beginPath();
         ctx.arc(px, py, 2.6, 0, Math.PI * 2);
         ctx.fill();
       }
       ctx.globalAlpha = 1;
 
+      // Upstream agama action tuples highlighted as crisp accent diamonds
+      if (upstreamActs.length > 0) {
+        ctx.fillStyle = p.accent;
+        ctx.strokeStyle = p.text;
+        ctx.lineWidth = 1.2;
+        for (const a of upstreamActs) {
+          const lz = a.l_z_kpc_kms ?? 0;
+          const nx = (lz - xMin) / Math.max(1, xMax - xMin);
+          const ny = getUpstreamY(a) / Math.max(1, yMax);
+          const px = ox + Math.max(0, Math.min(1, nx)) * panelW;
+          const py = padT + panelH - Math.max(0, Math.min(1, ny)) * panelH;
+          ctx.beginPath();
+          ctx.moveTo(px, py - 5);
+          ctx.lineTo(px + 5, py);
+          ctx.lineTo(px, py + 5);
+          ctx.lineTo(px - 5, py);
+          ctx.closePath();
+          ctx.fill();
+          ctx.stroke();
+        }
+      }
+
       ctx.fillStyle = p.text;
       ctx.font = `600 12px ${UI_SANS}`;
-      ctx.fillText(title, ox + 10, pad - 12);
+      ctx.fillText(title, ox, padT - 12);
 
+      // Place yLabel cleanly outside the plot box (header-right) so it never overlaps points
       ctx.fillStyle = p.muted;
-      ctx.font = `11px ${UI_MONO}`;
-      ctx.fillText(`Jφ [${xMin.toFixed(0)}, ${xMax.toFixed(0)}] kpc km/s`, ox + 10, pad + panelH + 22);
-      ctx.fillText(yLabel, ox + 10, pad + 16);
+      ctx.font = `10px ${UI_MONO}`;
+      ctx.fillText(yLabel, ox + Math.max(0, panelW - 96), padT - 12);
+      ctx.fillText('Jφ [kpc km/s]', ox + Math.max(0, panelW / 2 - 40), padT + panelH + 32);
     };
 
     drawScatterPanel(
-      pad,
+      padL,
       'Radial Action Space: √Jᵣ vs Jφ',
-      `√Jᵣ max ${sqJrMax.toFixed(1)}`,
+      `max ${sqJrMax.toFixed(1)}`,
       sqJrMax * 1.05,
       (s) => Math.sqrt(Math.max(0, s.j_r_kpc_kms)),
+      (a) => Math.sqrt(Math.max(0, a.j_r_kpc_kms ?? 0)),
     );
     drawScatterPanel(
-      pad + panelW + gap,
+      padL + panelW + gap,
       'Vertical Action Space: √Jz vs Jφ',
-      `√Jz max ${sqJzMax.toFixed(1)}`,
+      `max ${sqJzMax.toFixed(1)}`,
       sqJzMax * 1.05,
       (s) => Math.sqrt(Math.max(0, s.j_z_kpc_kms)),
+      (a) => Math.sqrt(Math.max(0, a.j_z_kpc_kms ?? 0)),
     );
 
     // Legend
-    const legY = 20;
+    const legY = 18;
     const legItems: Array<[string, string]> = [
       ['Bulge', p.bulge],
       ['Disk', p.disk],
       ['Halo', p.halo],
     ];
-    let lx = w - 210;
+    if (upstreamActs.length > 0) {
+      legItems.push(['Upstream', p.accent]);
+    }
+    let lx = w - legItems.length * 68;
     ctx.font = `600 11px ${UI_SANS}`;
     for (const [label, col] of legItems) {
       ctx.fillStyle = col;
@@ -1486,7 +1723,7 @@ export class AgamaToolkitModal {
       ctx.fill();
       ctx.fillStyle = p.text;
       ctx.fillText(label, lx + 8, legY);
-      lx += 64;
+      lx += 68;
     }
   }
 
@@ -1496,11 +1733,18 @@ export class AgamaToolkitModal {
     h: number,
     p: Record<string, string>,
   ): void {
-    const prof = this.result!.radial_profile;
+    const prof = this.result?.radial_profile ?? [];
+    const upProf =
+      this.activeEngineMode === 'upstream' && Array.isArray(this.upstreamResult?.potential_profile)
+        ? this.upstreamResult.potential_profile.filter(
+            (pt): pt is { r_kpc: number; v_circ_kms: number } =>
+              typeof pt.r_kpc === 'number' && typeof pt.v_circ_kms === 'number',
+          )
+        : [];
     const padL = 62;
     const padR = 24;
     const padT = 38;
-    const padB = 46;
+    const padB = 50;
     const pw = w - padL - padR;
     const ph = h - padT - padB;
 
@@ -1509,10 +1753,19 @@ export class AgamaToolkitModal {
     ctx.strokeStyle = p.axis;
     ctx.strokeRect(padL, padT, pw, ph);
 
-    const rMax = prof[prof.length - 1]?.r_kpc ?? 30;
-    const vMax = Math.max(100, ...prof.map((pt) => pt.v_circ_total_kms)) * 1.12;
+    const rMax = Math.max(
+      prof[prof.length - 1]?.r_kpc ?? 0,
+      upProf[upProf.length - 1]?.r_kpc ?? 0,
+      1,
+    );
+    const vMax =
+      Math.max(
+        100,
+        ...prof.map((pt) => pt.v_circ_total_kms),
+        ...upProf.map((pt) => pt.v_circ_kms),
+      ) * 1.12;
 
-    // Grid & ticks
+    // Grid & numeric X/Y ticks
     ctx.strokeStyle = p.grid;
     ctx.fillStyle = p.muted;
     ctx.font = `11px ${UI_MONO}`;
@@ -1524,6 +1777,16 @@ export class AgamaToolkitModal {
       ctx.lineTo(padL + pw, y);
       ctx.stroke();
       ctx.fillText(vVal.toFixed(0), 14, y + 4);
+
+      const x = padL + (pw * i) / 4;
+      const rVal = (rMax * i) / 4;
+      if (i > 0 && i < 4) {
+        ctx.beginPath();
+        ctx.moveTo(x, padT);
+        ctx.lineTo(x, padT + ph);
+        ctx.stroke();
+      }
+      ctx.fillText(rVal.toFixed(1), x - 12, padT + ph + 15);
     }
 
     // Solar radius marker R0 = 8.2 kpc
@@ -1546,6 +1809,7 @@ export class AgamaToolkitModal {
       widthPx: number,
       dashed = false,
     ) => {
+      if (prof.length === 0) return;
       ctx.strokeStyle = color;
       ctx.lineWidth = widthPx;
       ctx.setLineDash(dashed ? [6, 4] : []);
@@ -1564,6 +1828,19 @@ export class AgamaToolkitModal {
     plotCurve((pt) => pt.v_circ_disk_kms, p.disk, 1.8, true);
     plotCurve((pt) => pt.v_circ_halo_kms, p.halo, 1.8, true);
     plotCurve((pt) => pt.v_circ_total_kms, p.total, 2.8, false);
+
+    if (upProf.length > 1) {
+      ctx.strokeStyle = p.accent;
+      ctx.lineWidth = 2.6;
+      ctx.beginPath();
+      upProf.forEach((pt, idx) => {
+        const x = padL + (pt.r_kpc / rMax) * pw;
+        const y = padT + ph - (pt.v_circ_kms / vMax) * ph;
+        if (idx === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+    }
 
     if (this.uploadedDataset && this.uploadedDataset.rows.length > 0) {
       const pairs = extractNumericPairs(
@@ -1592,7 +1869,7 @@ export class AgamaToolkitModal {
     drawMathText(ctx, 'Circular Velocity Decomposition v_{c}(R) [km s^{-1}]', padL, 22);
     ctx.fillStyle = p.muted;
     ctx.font = `11px ${UI_MONO}`;
-    ctx.fillText(`Galactocentric Radius R [0 .. ${rMax.toFixed(1)} kpc]`, padL + pw / 2 - 110, h - 14);
+    ctx.fillText('Galactocentric Radius R [kpc]', padL + pw / 2 - 90, h - 8);
 
     // Legend
     const items: Array<[string, string]> = [
@@ -1601,7 +1878,10 @@ export class AgamaToolkitModal {
       ['Disk', p.disk],
       ['Dark Halo', p.halo],
     ];
-    let lx = padL + pw - 290;
+    if (upProf.length > 1) {
+      items.push(['Upstream', p.accent]);
+    }
+    let lx = padL + pw - items.length * 72;
     for (const [label, col] of items) {
       ctx.fillStyle = col;
       ctx.fillRect(lx, 14, 10, 3);
@@ -1617,11 +1897,11 @@ export class AgamaToolkitModal {
     h: number,
     p: Record<string, string>,
   ): void {
-    const prof = this.result!.radial_profile;
+    const prof = this.result?.radial_profile ?? [];
     const padL = 62;
     const padR = 24;
     const padT = 38;
-    const padB = 46;
+    const padB = 50;
     const pw = w - padL - padR;
     const ph = h - padT - padB;
 
@@ -1646,9 +1926,20 @@ export class AgamaToolkitModal {
       ctx.lineTo(padL + pw, y);
       ctx.stroke();
       ctx.fillText(((sMax * i) / 4).toFixed(0), 14, y + 4);
+
+      const x = padL + (pw * i) / 4;
+      const rVal = (rMax * i) / 4;
+      if (i > 0 && i < 4) {
+        ctx.beginPath();
+        ctx.moveTo(x, padT);
+        ctx.lineTo(x, padT + ph);
+        ctx.stroke();
+      }
+      ctx.fillText(rVal.toFixed(1), x - 12, padT + ph + 15);
     }
 
     const plotCurve = (getY: (pt: AgamaRadialPoint) => number, color: string, lw = 2.2) => {
+      if (prof.length === 0) return;
       ctx.strokeStyle = color;
       ctx.lineWidth = lw;
       ctx.beginPath();
@@ -1670,7 +1961,7 @@ export class AgamaToolkitModal {
     ctx.fillText('Velocity Dispersion Ellipsoid Profiles σ_R, σ_φ, σ_z [km/s]', padL, 22);
     ctx.fillStyle = p.muted;
     ctx.font = `11px ${UI_MONO}`;
-    ctx.fillText(`Galactocentric Radius R [0 .. ${rMax.toFixed(1)} kpc]`, padL + pw / 2 - 110, h - 14);
+    ctx.fillText('Galactocentric Radius R [kpc]', padL + pw / 2 - 90, h - 8);
 
     const items: Array<[string, string]> = [
       ['σ_R', p.total],
@@ -1693,70 +1984,159 @@ export class AgamaToolkitModal {
     h: number,
     p: Record<string, string>,
   ): void {
-    const res = this.result!;
-    const gap = 20;
-    const pad = 48;
-    const panelW = Math.floor((w - pad * 2 - gap) / 2);
-    const panelH = h - pad * 2;
+    const iters = this.result?.iterations ?? [];
+    const stars = this.result?.particles ?? [];
+    const upOrbits =
+      this.activeEngineMode === 'upstream' && Array.isArray(this.upstreamResult?.orbits)
+        ? this.upstreamResult.orbits
+        : [];
+    const gap = 52;
+    const padL = 56;
+    const padR = 20;
+    const padT = 46;
+    const padB = 48;
+    const panelW = Math.max(80, Math.floor((w - padL - padR - gap) / 2));
+    const panelH = Math.max(80, h - padT - padB);
 
     // Left: Iteration convergence log10(max |dPhi/Phi|)
-    const ox1 = pad;
+    const ox1 = padL;
     ctx.fillStyle = p.panelBg;
-    ctx.fillRect(ox1, pad, panelW, panelH);
+    ctx.fillRect(ox1, padT, panelW, panelH);
     ctx.strokeStyle = p.axis;
-    ctx.strokeRect(ox1, pad, panelW, panelH);
+    ctx.strokeRect(ox1, padT, panelW, panelH);
 
-    const iters = res.iterations;
     const logVals = iters.map((it) => Math.log10(Math.max(1e-6, it.max_rel_potential_change)));
     const yLo = Math.min(-4, ...logVals) - 0.3;
     const yHi = Math.max(-0.5, ...logVals) + 0.3;
 
-    ctx.strokeStyle = p.total;
-    ctx.lineWidth = 2.4;
-    ctx.beginPath();
-    iters.forEach((_it, idx) => {
-      const nx = iters.length > 1 ? idx / (iters.length - 1) : 0.5;
-      const ny = (logVals[idx] - yLo) / Math.max(0.5, yHi - yLo);
-      const x = ox1 + 14 + nx * (panelW - 28);
-      const y = pad + panelH - 14 - ny * (panelH - 28);
-      if (idx === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
-    });
-    ctx.stroke();
+    // Left panel numeric X & Y ticks
+    ctx.strokeStyle = p.grid;
+    ctx.fillStyle = p.muted;
+    ctx.font = `10px ${UI_MONO}`;
+    for (let i = 0; i <= 4; i++) {
+      const frac = i / 4;
+      const gy = padT + panelH - panelH * frac;
+      const yVal = yLo + (yHi - yLo) * frac;
+      if (i > 0 && i < 4) {
+        ctx.beginPath();
+        ctx.moveTo(ox1, gy);
+        ctx.lineTo(ox1 + panelW, gy);
+        ctx.stroke();
+      }
+      ctx.fillText(yVal.toFixed(1), ox1 - 36, gy + 3);
+    }
+    const maxIter = Math.max(1, iters.length);
+    for (let i = 0; i <= 4; i++) {
+      const frac = i / 4;
+      const gx = ox1 + 14 + frac * (panelW - 28);
+      const iterVal = 1 + frac * Math.max(0, maxIter - 1);
+      ctx.fillText(iterVal.toFixed(0), gx - 4, padT + panelH + 14);
+    }
+
+    if (iters.length > 0) {
+      ctx.strokeStyle = p.total;
+      ctx.lineWidth = 2.4;
+      ctx.beginPath();
+      iters.forEach((_it, idx) => {
+        const nx = iters.length > 1 ? idx / (iters.length - 1) : 0.5;
+        const ny = (logVals[idx] - yLo) / Math.max(0.5, yHi - yLo);
+        const x = ox1 + 14 + nx * (panelW - 28);
+        const y = padT + panelH - 14 - ny * (panelH - 28);
+        if (idx === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      });
+      ctx.stroke();
+    }
 
     ctx.fillStyle = p.text;
     ctx.font = `600 12px ${UI_SANS}`;
-    ctx.fillText('Self-Consistent Convergence log₁₀ |ΔΦ/Φ|', ox1 + 8, pad - 12);
+    ctx.fillText('Self-Consistent Convergence log₁₀ |ΔΦ/Φ|', ox1, padT - 12);
     ctx.fillStyle = p.muted;
-    ctx.font = `11px ${UI_MONO}`;
-    ctx.fillText(`Iterations 1 .. ${iters.length}`, ox1 + 8, pad + panelH + 22);
+    ctx.font = `10px ${UI_MONO}`;
+    ctx.fillText('Iteration', ox1 + Math.max(0, panelW / 2 - 26), padT + panelH + 32);
 
-    // Right: Meridional (R, z) cross-section of mock stars
-    const ox2 = pad + panelW + gap;
+    // Right: Meridional (R, z) cross-section of mock stars + upstream orbits
+    const ox2 = padL + panelW + gap;
     ctx.fillStyle = p.panelBg;
-    ctx.fillRect(ox2, pad, panelW, panelH);
+    ctx.fillRect(ox2, padT, panelW, panelH);
     ctx.strokeStyle = p.axis;
-    ctx.strokeRect(ox2, pad, panelW, panelH);
+    ctx.strokeRect(ox2, padT, panelW, panelH);
 
-    const rMax = Math.max(10, ...res.particles.map((s) => s.r_kpc));
-    const zMax = Math.max(3, ...res.particles.map((s) => Math.abs(s.z_kpc)));
-    for (const s of res.particles) {
+    const orbitRadii: number[] = [];
+    const orbitZs: number[] = [];
+    for (const orb of upOrbits) {
+      const xs = orb.x_kpc ?? [];
+      const ys = orb.y_kpc ?? [];
+      const zs = orb.z_kpc ?? [];
+      const n = Math.min(xs.length, ys.length, zs.length);
+      for (let i = 0; i < n; i++) {
+        orbitRadii.push(Math.hypot(xs[i], ys[i]));
+        orbitZs.push(Math.abs(zs[i]));
+      }
+    }
+
+    const rMax = Math.max(10, ...stars.map((s) => s.r_kpc), ...orbitRadii);
+    const zMax = Math.max(3, ...stars.map((s) => Math.abs(s.z_kpc)), ...orbitZs);
+
+    // Right panel numeric X & Y ticks
+    ctx.strokeStyle = p.grid;
+    ctx.fillStyle = p.muted;
+    ctx.font = `10px ${UI_MONO}`;
+    for (let i = 0; i <= 4; i++) {
+      const frac = i / 4;
+      const gx = ox2 + panelW * frac;
+      const gy = padT + panelH - panelH * frac;
+      if (i > 0 && i < 4) {
+        ctx.beginPath();
+        ctx.moveTo(gx, padT);
+        ctx.lineTo(gx, padT + panelH);
+        ctx.moveTo(ox2, gy);
+        ctx.lineTo(ox2 + panelW, gy);
+        ctx.stroke();
+      }
+      ctx.fillText((rMax * frac).toFixed(1), gx - 10, padT + panelH + 14);
+      const zTick = -zMax + 2 * zMax * frac;
+      ctx.fillText(zTick.toFixed(1), ox2 - 34, gy + 3);
+    }
+
+    for (const s of stars) {
       const px = ox2 + (s.r_kpc / rMax) * panelW;
-      const py = pad + panelH * 0.5 - (s.z_kpc / (2 * zMax)) * panelH;
+      const py = padT + panelH * 0.5 - (s.z_kpc / (2 * zMax)) * panelH;
       ctx.fillStyle =
         s.component === 'bulge' ? p.bulge : s.component === 'disk' ? p.disk : p.halo;
-      ctx.globalAlpha = 0.78;
+      ctx.globalAlpha = upOrbits.length > 0 ? 0.35 : 0.78;
       ctx.beginPath();
       ctx.arc(px, py, 2.4, 0, Math.PI * 2);
       ctx.fill();
     }
     ctx.globalAlpha = 1;
 
+    if (upOrbits.length > 0) {
+      ctx.strokeStyle = p.accent;
+      ctx.lineWidth = 1.6;
+      for (const orb of upOrbits) {
+        const xs = orb.x_kpc ?? [];
+        const ys = orb.y_kpc ?? [];
+        const zs = orb.z_kpc ?? [];
+        const n = Math.min(xs.length, ys.length, zs.length);
+        if (n < 2) continue;
+        ctx.beginPath();
+        for (let i = 0; i < n; i++) {
+          const r = Math.hypot(xs[i], ys[i]);
+          const px = ox2 + (r / rMax) * panelW;
+          const py = padT + panelH * 0.5 - (zs[i] / (2 * zMax)) * panelH;
+          if (i === 0) ctx.moveTo(px, py);
+          else ctx.lineTo(px, py);
+        }
+        ctx.stroke();
+      }
+    }
+
     ctx.fillStyle = p.text;
     ctx.font = `600 12px ${UI_SANS}`;
-    ctx.fillText('Meridional Mock Sample (R, z)', ox2 + 8, pad - 12);
+    ctx.fillText('Meridional Mock Sample (R, z)', ox2, padT - 12);
     ctx.fillStyle = p.muted;
-    ctx.font = `11px ${UI_MONO}`;
-    ctx.fillText(`R [0 .. ${rMax.toFixed(1)} kpc] | z [±${zMax.toFixed(1)} kpc]`, ox2 + 8, pad + panelH + 22);
+    ctx.font = `10px ${UI_MONO}`;
+    ctx.fillText('R [kpc]', ox2 + Math.max(0, panelW / 2 - 20), padT + panelH + 32);
   }
 }
