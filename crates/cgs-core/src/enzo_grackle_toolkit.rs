@@ -20,7 +20,9 @@
 //!   path-free local bridge detector for `enzo`, `pygrackle`, and `yt`.
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::f64::consts::{LN_10, LOG10_E, PI};
+use std::path::Path;
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -1289,7 +1291,7 @@ UVbackground                           = {uvb}
 grackle_data_file                      = CloudyData_UVB=HM2012.h5
 SolarMetalFractionByMass               = 0.01295
 CosmologySimulationInitialMetallicity  = {z_mass_frac:.4e}
-LW_background_J21                      = {j21:.3}
+LWbackground_intensity                 = {j21:.3}
 H2_self_shielding                      = 1
 
 # --- Output ---
@@ -1349,7 +1351,7 @@ def build_chemistry():
     chem.UVbackground = {uvb}
     chem.grackle_data_file = "CloudyData_UVB=HM2012.h5"
     chem.LWbackground_intensity = {j21:.4}
-    chem.H2_self_shielding = 1
+    chem.H2_self_shielding = 3
 
     # Cosmological CGS unit system at redshift z = {z:.3}
     chem.comoving_coordinates = 0
@@ -1552,13 +1554,25 @@ pub fn run_enzo_grackle_toolkit(req: &EnzoGrackleRequest) -> Result<EnzoGrackleR
 
 /// Run a single read-only command bounded by a shared deadline; kills and reaps the child
 /// immediately if the deadline expires.
-fn run_bounded_probe_command(
+fn run_bounded_probe_command_with_isolation(
     program: &str,
     args: &[&str],
+    isolate_managed: bool,
     deadline: Instant,
 ) -> Option<String> {
     let mut cmd = Command::new(program);
     cmd.args(args);
+    if isolate_managed {
+        for var in [
+            "PYTHONPATH",
+            "PYTHONHOME",
+            "PYTHONSTARTUP",
+            "PYTHONUSERBASE",
+        ] {
+            cmd.env_remove(var);
+        }
+        cmd.env("PYTHONNOUSERSITE", "1");
+    }
     let output = crate::subprocess_probe::run_bounded_command_until(&mut cmd, deadline, 4096, 0)
         .ok()?;
     if !output.status.success() {
@@ -1567,6 +1581,36 @@ fn run_bounded_probe_command(
     Some(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+fn run_bounded_probe_command(
+    program: &str,
+    args: &[&str],
+    deadline: Instant,
+) -> Option<String> {
+    run_bounded_probe_command_with_isolation(program, args, false, deadline)
+}
+
+fn push_env_root_python(candidates: &mut Vec<String>, env_root: Option<&str>) {
+    let Some(trimmed) = env_root.map(str::trim).filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let base = Path::new(trimmed);
+    let resolved = if base.is_file() {
+        Some(base.to_string_lossy().into_owned())
+    } else {
+        ["bin/python3", "bin/python", "Scripts/python.exe"]
+            .into_iter()
+            .map(|rel| base.join(rel))
+            .find(|cand| cand.is_file())
+            .map(|cand| cand.to_string_lossy().into_owned())
+    };
+    if let Some(py) = resolved {
+        if !candidates.iter().any(|c| c == &py) {
+            candidates.push(py);
+        }
+    }
+}
+
+#[cfg(test)]
 fn python_probe_candidates_from_env(cgs_python: Option<&str>) -> Vec<String> {
     let mut candidates = Vec::new();
     if let Some(py) = cgs_python {
@@ -1583,14 +1627,58 @@ fn python_probe_candidates_from_env(cgs_python: Option<&str>) -> Vec<String> {
     candidates
 }
 
+pub fn python_probe_candidates_from_envs(
+    cgs_python: Option<&str>,
+    cgs_python_env: Option<&str>,
+    virtual_env: Option<&str>,
+    conda_prefix: Option<&str>,
+) -> Vec<String> {
+    let mut candidates = Vec::new();
+    if let Some(py) = cgs_python.map(str::trim).filter(|s| !s.is_empty()) {
+        candidates.push(py.to_string());
+    }
+    push_env_root_python(&mut candidates, cgs_python_env);
+    push_env_root_python(&mut candidates, virtual_env);
+    push_env_root_python(&mut candidates, conda_prefix);
+    for fallback in ["python3", "python"] {
+        if !candidates.iter().any(|c| c == fallback) {
+            candidates.push(fallback.to_string());
+        }
+    }
+    candidates
+}
+
 fn python_probe_candidates() -> Vec<String> {
     let env_py = std::env::var("CGS_PYTHON").ok();
-    python_probe_candidates_from_env(env_py.as_deref())
+    let env_root = std::env::var("CGS_PYTHON_ENV").ok();
+    let venv = std::env::var("VIRTUAL_ENV").ok();
+    let conda = std::env::var("CONDA_PREFIX").ok();
+    python_probe_candidates_from_envs(
+        env_py.as_deref(),
+        env_root.as_deref(),
+        venv.as_deref(),
+        conda.as_deref(),
+    )
+}
+
+type StatusCacheKey = Vec<(String, bool)>;
+static STATUS_CACHE: OnceLock<Mutex<HashMap<StatusCacheKey, (Instant, EnzoGrackleEngineStatus)>>> =
+    OnceLock::new();
+
+/// Clear the cached Enzo/Grackle status probe entries (used by tests or env installs).
+pub fn clear_enzo_grackle_status_cache() {
+    if let Some(cache) = STATUS_CACHE.get() {
+        if let Ok(mut guard) = cache.lock() {
+            guard.clear();
+        }
+    }
 }
 
 /// Perform an uncached, shared-deadline (`<= 2.5s`), path-free local bridge probe for
-/// `enzo`, `pygrackle`, and `yt`. Never exposes `sys.executable` or raw filesystem paths.
-fn detect_local_enzo_grackle_uncached() -> EnzoGrackleEngineStatus {
+/// `enzo`, `pygrackle`/`gracklepy`, and `yt`. Never exposes `sys.executable` or raw filesystem paths.
+fn detect_local_enzo_grackle_uncached_candidates(
+    candidates: &[(&str, bool)],
+) -> EnzoGrackleEngineStatus {
     let deadline = Instant::now() + PROBE_SHARED_DEADLINE;
 
     // 1. Probe `enzo` CLI binary (version string sanitized, path never exposed)
@@ -1601,16 +1689,18 @@ fn detect_local_enzo_grackle_uncached() -> EnzoGrackleEngineStatus {
         .and_then(sanitize_version_string)
         .or_else(|| enzo_available.then(|| "installed".to_string()));
 
-    // 2. Probe `pygrackle` and `yt` via CGS_PYTHON / python3 / python (NEVER reading sys.executable)
+    // 2. Probe `pygrackle` (`gracklepy` / `pygrackle` dist metadata) and `yt`
     const PY_PROBE: &str = r#"import importlib.metadata as md, importlib.util as iu, json
-def check(name):
+def check(name, dists=()):
     if iu.find_spec(name) is None:
         return None
-    try:
-        return md.version(name)
-    except Exception:
-        return "installed"
-print(json.dumps({"pygrackle": check("pygrackle"), "yt": check("yt")}))"#;
+    for d in (*dists, name):
+        try:
+            return md.version(d)
+        except Exception:
+            continue
+    return "installed"
+print(json.dumps({"pygrackle": check("pygrackle", ("gracklepy", "pygrackle")), "yt": check("yt")}))"#;
 
     let mut pygrackle_available = false;
     let mut pygrackle_version = None;
@@ -1623,11 +1713,13 @@ print(json.dumps({"pygrackle": check("pygrackle"), "yt": check("yt")}))"#;
         yt: Option<String>,
     }
 
-    for py_bin in python_probe_candidates() {
+    for &(py_bin, isolate_managed) in candidates {
         if Instant::now() >= deadline {
             break;
         }
-        if let Some(raw_json) = run_bounded_probe_command(&py_bin, &["-c", PY_PROBE], deadline) {
+        if let Some(raw_json) =
+            run_bounded_probe_command_with_isolation(py_bin, &["-c", PY_PROBE], isolate_managed, deadline)
+        {
             if let Ok(parsed) = serde_json::from_str::<PyProbeOut>(raw_json.trim()) {
                 if !pygrackle_available {
                     if let Some(ver) = parsed.pygrackle {
@@ -1668,28 +1760,43 @@ print(json.dumps({"pygrackle": check("pygrackle"), "yt": check("yt")}))"#;
         yt_available,
         yt_version,
         external_bridge_ready,
-        install_command: "conda install -c conda-forge grackle yt && pip install yt".to_string(),
+        install_command: "pip install gracklepy yt".to_string(),
         mode,
     }
 }
 
-/// Cached (`OnceLock` + 60s TTL), shared-deadline (`<= 2.5s`), path-free local bridge probe.
-pub fn detect_local_enzo_grackle_status() -> EnzoGrackleEngineStatus {
-    static STATUS_CACHE: OnceLock<Mutex<Option<(Instant, EnzoGrackleEngineStatus)>>> =
-        OnceLock::new();
-    let cache = STATUS_CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = cache.lock() {
-        if let Some((captured_at, ref status)) = *guard {
-            if captured_at.elapsed() < PROBE_CACHE_TTL {
-                return status.clone();
+/// Interpreter-keyed cached (`OnceLock` + 60s TTL), shared-deadline (`<= 2.5s`), path-free local
+/// bridge probe supporting optional cache bypass (`force_refresh`).
+pub fn probe_enzo_grackle_status_with_candidates(
+    candidates: &[(&str, bool)],
+    force_refresh: bool,
+) -> EnzoGrackleEngineStatus {
+    let cache_key: StatusCacheKey = candidates
+        .iter()
+        .map(|(p, iso)| ((*p).to_string(), *iso))
+        .collect();
+    let cache = STATUS_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if !force_refresh {
+        if let Ok(guard) = cache.lock() {
+            if let Some((captured_at, ref status)) = guard.get(&cache_key) {
+                if captured_at.elapsed() < PROBE_CACHE_TTL {
+                    return status.clone();
+                }
             }
         }
     }
-    let fresh = detect_local_enzo_grackle_uncached();
+    let fresh = detect_local_enzo_grackle_uncached_candidates(candidates);
     if let Ok(mut guard) = cache.lock() {
-        *guard = Some((Instant::now(), fresh.clone()));
+        guard.insert(cache_key, (Instant::now(), fresh.clone()));
     }
     fresh
+}
+
+/// Cached (`OnceLock` + 60s TTL), shared-deadline (`<= 2.5s`), path-free local bridge probe.
+pub fn detect_local_enzo_grackle_status() -> EnzoGrackleEngineStatus {
+    let owned = python_probe_candidates();
+    let refs: Vec<(&str, bool)> = owned.iter().map(|p| (p.as_str(), false)).collect();
+    probe_enzo_grackle_status_with_candidates(&refs, false)
 }
 
 #[cfg(test)]
@@ -2154,5 +2261,128 @@ mod tests {
                 assert!(rel(pt.t_cool_myr, t_cool_ref) <= 1.0e-12, "t_cool mismatch");
             }
         }
+    }
+
+    #[test]
+    fn enzo_param_uses_lwbackground_intensity_and_run_grackle_py_passes_ast_parse() {
+        for preset in [
+            EnzoGracklePreset::Pop3Minihalo,
+            EnzoGracklePreset::DcbhLwHalo,
+            EnzoGracklePreset::FirstGalaxyEnriched,
+            EnzoGracklePreset::CgmMilkyWayAmr,
+            EnzoGracklePreset::ClusterCoolCore,
+        ] {
+            let req = preset.default_request();
+            let res = run_enzo_grackle_toolkit(&req).expect("preset run should succeed");
+            assert!(
+                res.enzo_param.contains("LWbackground_intensity"),
+                "enzo.param must emit canonical Enzo key LWbackground_intensity"
+            );
+            assert!(
+                !res.enzo_param.contains("LW_background_J21"),
+                "enzo.param must not emit invalid LW_background_J21 key"
+            );
+            assert!(
+                res.run_grackle_py.contains("chem.H2_self_shielding = 3"),
+                "run_grackle.py 1D fluid container must use Jeans-length H2_self_shielding = 3"
+            );
+
+            // Validate generated Python script parses cleanly with Python's ast module
+            let mut child = Command::new("python3")
+                .args(["-c", "import ast, sys; ast.parse(sys.stdin.read())"])
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("python3 must spawn for ast.parse validation");
+            if let Some(mut stdin) = child.stdin.take() {
+                use std::io::Write;
+                stdin
+                    .write_all(res.run_grackle_py.as_bytes())
+                    .expect("write script to stdin");
+            }
+            let output = child.wait_with_output().expect("wait python3 ast.parse");
+            assert!(
+                output.status.success(),
+                "run_grackle.py failed ast.parse for {}: {}",
+                preset.id(),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn python_probe_candidates_from_envs_resolves_cgs_python_env_virtual_env_and_conda() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-enzo-env-cand-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let env_dir = tmp.join("cgs_env");
+        let venv_dir = tmp.join("venv");
+        let conda_dir = tmp.join("conda");
+        for d in [&env_dir, &venv_dir, &conda_dir] {
+            std::fs::create_dir_all(d.join("bin")).unwrap();
+            std::fs::write(d.join("bin/python3"), "#!/bin/sh\n").unwrap();
+        }
+        let cands = python_probe_candidates_from_envs(
+            None,
+            Some(env_dir.to_str().unwrap()),
+            Some(venv_dir.to_str().unwrap()),
+            Some(conda_dir.to_str().unwrap()),
+        );
+        assert_eq!(cands[0], env_dir.join("bin/python3").to_string_lossy());
+        assert_eq!(cands[1], venv_dir.join("bin/python3").to_string_lossy());
+        assert_eq!(cands[2], conda_dir.join("bin/python3").to_string_lossy());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn status_probe_with_candidates_detects_gracklepy_and_bypasses_cache_on_refresh() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-enzo-probe-cache-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let fake_py = tmp.join("fake_python");
+        std::fs::write(
+            &fake_py,
+            "#!/bin/sh\necho '{\"pygrackle\":null,\"yt\":\"4.4.4\"}'\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_py, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let py_str = fake_py.to_string_lossy().into_owned();
+        clear_enzo_grackle_status_cache();
+        let s1 = probe_enzo_grackle_status_with_candidates(&[(&py_str, true)], false);
+        assert!(!s1.pygrackle_available);
+        assert!(s1.yt_available);
+        assert_eq!(s1.yt_version.as_deref(), Some("4.4.4"));
+
+        // Update script output without refresh -> cached result still has pygrackle_available == false
+        std::fs::write(
+            &fake_py,
+            "#!/bin/sh\necho '{\"pygrackle\":\"3.2.1\",\"yt\":\"4.4.4\"}'\n",
+        )
+        .unwrap();
+        let s_cached = probe_enzo_grackle_status_with_candidates(&[(&py_str, true)], false);
+        assert!(!s_cached.pygrackle_available);
+
+        // force_refresh == true -> immediately picks up new pygrackle version
+        let s_fresh = probe_enzo_grackle_status_with_candidates(&[(&py_str, true)], true);
+        assert!(s_fresh.pygrackle_available);
+        assert_eq!(s_fresh.pygrackle_version.as_deref(), Some("3.2.1"));
+        assert!(s_fresh.external_bridge_ready);
+        assert_eq!(s_fresh.mode, "dual_engine_ready");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

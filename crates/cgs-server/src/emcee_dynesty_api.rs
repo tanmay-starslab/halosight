@@ -415,6 +415,49 @@ fn rust_fallback_inspect(filename: &str, bytes: &[u8], max_rows: usize) -> Value
             }],
         });
     }
+    if ext == "param" {
+        let text = String::from_utf8_lossy(bytes);
+        let mut cards = serde_json::Map::new();
+        let mut preview = Vec::new();
+        for raw_line in text.lines() {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let no_comment = trimmed
+                .split("//")
+                .next()
+                .unwrap_or("")
+                .split('#')
+                .next()
+                .unwrap_or("")
+                .trim();
+            if let Some((k, v)) = no_comment.split_once('=') {
+                let key = k.trim();
+                let val = v.trim();
+                if !key.is_empty() {
+                    cards.insert(key.to_string(), Value::String(val.to_string()));
+                    if preview.len() < max_rows {
+                        preview.push(json!({ "parameter": key, "value": val }));
+                    }
+                }
+            }
+        }
+        if let Some(legacy) = cards.get("LW_background_J21").cloned() {
+            cards.entry("LWbackground_intensity".to_string()).or_insert(legacy);
+        }
+        let row_count = cards.len();
+        return json!({
+            "format": "enzo_param",
+            "filename": filename,
+            "byte_size": bytes.len(),
+            "header_cards": cards,
+            "columns": ["parameter", "value"],
+            "row_count": row_count,
+            "preview_rows": preview,
+            "warnings": [],
+        });
+    }
     let text = String::from_utf8_lossy(bytes);
     let lines: Vec<&str> = text
         .lines()
@@ -474,7 +517,7 @@ fn rust_fallback_inspect(filename: &str, bytes: &[u8], max_rows: usize) -> Value
     })
 }
 
-async fn run_mcmc_sim_worker(
+pub(crate) async fn run_mcmc_sim_worker(
     state: &AppState,
     toolkit: &str,
     mode: &str,
