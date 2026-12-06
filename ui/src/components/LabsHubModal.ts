@@ -23,7 +23,7 @@ import {
   toggleShowExplanationsPreference,
   writeExplainerCollapsed,
 } from '../lib/scienceExplainer';
-import { syncSwipePillIndicator } from '../lib/swipePill';
+import { disconnectSwipePillIndicator, syncSwipePillIndicator } from '../lib/swipePill';
 import { filterToolkitSpecs, getToolkitById, getToolkitRegistry } from '../lib/toolkitRegistry';
 import {
   favoriteKeyForLab,
@@ -722,6 +722,7 @@ export class LabsHubModal {
   }
 
   private syncTabs(): void {
+    if (this.destroyed) return;
     const tabButtons = Array.from(this.tabsWrap.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
     syncRovingTablistState(
       tabButtons,
@@ -997,8 +998,10 @@ export class LabsHubModal {
   }
 
   private focusTrap: ModalFocusTrap | null = null;
+  private destroyed = false;
 
   open(): void {
+    if (this.destroyed) return;
     if (this.openState) {
       this.searchInput.focus();
       return;
@@ -1024,10 +1027,11 @@ export class LabsHubModal {
     uisfx.play('popover-open');
     if (this.openRafId !== null) {
       cancelAnimationFrame(this.openRafId);
+      this.openRafId = null;
     }
     this.openRafId = requestAnimationFrame(() => {
       this.openRafId = null;
-      if (!this.openState) return;
+      if (this.destroyed || !this.openState) return;
       this.syncTabs();
       this.searchInput.focus();
     });
@@ -1038,6 +1042,7 @@ export class LabsHubModal {
       cancelAnimationFrame(this.openRafId);
       this.openRafId = null;
     }
+    disconnectSwipePillIndicator(this.tabsWrap);
     if (!this.openState) return;
     const shouldRestoreFocus = opts?.restoreFocus !== false && !opts?.silent;
     const fallback = shouldRestoreFocus
@@ -1071,12 +1076,14 @@ export class LabsHubModal {
   }
 
   destroy(): void {
+    this.destroyed = true;
     if (this.openRafId !== null) {
       cancelAnimationFrame(this.openRafId);
       this.openRafId = null;
     }
     this.focusTrap?.destroy();
     this.close({ silent: true, restoreFocus: false });
+    disconnectSwipePillIndicator(this.tabsWrap);
     this._unsubStore?.();
     this._unsubStore = null;
     this._unsubExplainer?.();
