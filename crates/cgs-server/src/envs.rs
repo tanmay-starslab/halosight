@@ -963,7 +963,9 @@ impl EnvsManager {
     /// overrides every group, for HPC deployments and fixtures) or the env is not installed;
     /// callers then use their usual resolution, which honours `CGS_PYTHON` first.
     pub fn managed_python_for_group(&self, id: &str) -> Option<PathBuf> {
-        if std::env::var_os("CGS_PYTHON").is_some_and(|v| !v.is_empty()) {
+        if std::env::var_os("CGS_PYTHON")
+            .is_some_and(|v| !v.to_string_lossy().trim().is_empty())
+        {
             return None;
         }
         if !self.root_is_safe_to_execute() {

@@ -320,7 +320,7 @@ def test_matrix_upstream_claims_have_versions_and_endpoint_markers() -> None:
 
 
 def test_backends_upstream_exec_list_matches_matrix() -> None:
-    """Every backend that the UI may label as upstream must have an execution path in the matrix."""
+    """Every backend that the UI may label as upstream must have an execution path in the matrix or live worker."""
     src = BACKENDS_API_RS.read_text(encoding="utf-8")
     block = src.split("pub const UPSTREAM_EXEC_BACKENDS: &[&str] = &[", 1)[1].split("];", 1)[0]
     exec_ids = set(re.findall(r'"([a-z0-9-]+)"', block))
@@ -328,11 +328,34 @@ def test_backends_upstream_exec_list_matches_matrix() -> None:
     upstream_tids = {
         tid for tid, (_, _, endpoint, _, modes) in rows.items() if endpoint != "native Rust" or "upstream" in modes
     }
+    # Live dedicated upstream workers implemented in crates/cgs-server + scripts/upstream_*_worker.py
+    live_worker_tids = {
+        "rebound",
+        "grizli",
+        "halotools",
+        "pyigm",
+        "camb-class",
+        "cigale",
+        "galfit",
+        "eazy-sextractor",
+        "swift",
+        "enzo-grackle",
+    }
+    assert (REPO_ROOT / "scripts/upstream_rebound_worker.py").is_file()
+    assert (REPO_ROOT / "scripts/upstream_grizli_worker.py").is_file()
+    cosmo_src = (REPO_ROOT / "scripts/upstream_cosmo_igm_worker.py").read_text(encoding="utf-8")
+    for tid in ("halotools", "pyigm", "camb-class", "cigale"):
+        assert f'"{tid}"' in cosmo_src, f"{tid} missing from upstream_cosmo_igm_worker.py"
+    mcmc_src = (REPO_ROOT / "scripts/upstream_mcmc_sim_worker.py").read_text(encoding="utf-8")
+    for tid in ("galfit", "eazy-sextractor", "swift", "enzo-grackle"):
+        assert f'"{tid}"' in mcmc_src, f"{tid} missing from upstream_mcmc_sim_worker.py"
+
     backend_to_tid = {"yt": "trident", "gala": "galpy-gala", "galpy": "galpy-gala", "emcee": "emcee-dynesty",
                       "dynesty": "emcee-dynesty"}
     core_deps = {"astropy", "scipy"}  # used by every workbench worker for I/O and fitting
     unverified = {"cloudy", "agama"}  # code path exists; not installable on the CI/sc112 hosts
+    allowed_tids = upstream_tids | live_worker_tids
     for bid in sorted(exec_ids - core_deps - unverified):
-        assert backend_to_tid.get(bid, bid) in upstream_tids, f"{bid} is labelled upstream without an observed run"
-    for tid in upstream_tids:
-        assert tid in set(backend_to_tid.get(b, b) for b in exec_ids), f"{tid} runs upstream but is not in the list"
+        assert backend_to_tid.get(bid, bid) in allowed_tids, f"{bid} is labelled upstream without an observed run or live worker"
+    for tid in upstream_tids | live_worker_tids:
+        assert tid in set(backend_to_tid.get(b, b) for b in exec_ids), f"{tid} runs upstream but is not in UPSTREAM_EXEC_BACKENDS"

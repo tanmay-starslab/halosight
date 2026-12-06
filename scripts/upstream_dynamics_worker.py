@@ -27,6 +27,7 @@ Subcommands (reading JSON payload from stdin for `load-ic`, `upload-ic`, and `ru
 
 from __future__ import annotations
 
+import contextlib
 import csv
 import importlib
 import importlib.metadata
@@ -3095,23 +3096,26 @@ def main(argv: List[str]) -> int:
         sys.stderr.write("Usage: upstream_dynamics_worker.py <status|load-ic|upload-ic|run>\n")
         return 2
     cmd = argv[1].strip().lower()
+    real_stdout = sys.stdout
     try:
-        if cmd == "status":
-            result = handle_status()
-        elif cmd in ("load-ic", "upload-ic", "run"):
-            raw = sys.stdin.read()
-            payload = json.loads(raw) if raw.strip() else {}
-            if not isinstance(payload, dict):
-                raise ValueError("JSON payload must be an object")
-            if cmd == "load-ic":
-                result = handle_load_ic(payload)
-            elif cmd == "upload-ic":
-                result = handle_upload_ic(payload)
+        with contextlib.redirect_stdout(sys.stderr):
+            if cmd == "status":
+                result = handle_status()
+            elif cmd in ("load-ic", "upload-ic", "run"):
+                raw = sys.stdin.read()
+                payload = json.loads(raw) if raw.strip() else {}
+                if not isinstance(payload, dict):
+                    raise ValueError("JSON payload must be an object")
+                if cmd == "load-ic":
+                    result = handle_load_ic(payload)
+                elif cmd == "upload-ic":
+                    result = handle_upload_ic(payload)
+                else:
+                    result = handle_run(payload)
             else:
-                result = handle_run(payload)
-        else:
-            raise ValueError(f"Unknown command '{cmd}'")
-        sys.stdout.write(json.dumps(result, allow_nan=False))
+                raise ValueError(f"Unknown command '{cmd}'")
+        real_stdout.write(json.dumps(result, allow_nan=False))
+        real_stdout.flush()
         return 0
     except Exception as exc:
         sys.stderr.write(f"{exc}\n")
