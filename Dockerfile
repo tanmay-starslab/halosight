@@ -20,16 +20,16 @@ RUN npm run build
 # ---------------------------------------------------------------------------
 # Stage 2: Build the Rust cgs-server and cgs CLI release binaries
 # ---------------------------------------------------------------------------
-FROM rust:1-bookworm AS rust-builder
+FROM rust:1.100.1-bookworm AS rust-builder
 
 WORKDIR /build
 
-COPY Cargo.toml ./
+COPY Cargo.toml Cargo.lock ./
 COPY .cargo/ ./.cargo/
 COPY crates/ ./crates/
 COPY scripts/cgs_backends_probe.py ./scripts/cgs_backends_probe.py
 
-RUN cargo build --release --bin cgs-server --bin cgs
+RUN cargo build --locked --release --bin cgs-server --bin cgs
 
 # ---------------------------------------------------------------------------
 # Stage 3: Minimal non-root Debian slim runtime
@@ -40,7 +40,7 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates curl python3 python3-venv \
     && rm -rf /var/lib/apt/lists/* \
     && python3 -m venv /opt/halosight/venv \
-    && /opt/halosight/venv/bin/pip install --no-cache-dir numpy h5py scipy "yt>=4.3,<5" \
+    && /opt/halosight/venv/bin/pip install --no-cache-dir numpy==2.4.6 h5py==3.16.0 scipy==1.17.1 yt==4.4.4 \
     && groupadd --system --gid 10001 halosight \
     && useradd --system --uid 10001 --gid halosight --home-dir /app --shell /usr/sbin/nologin halosight
 
