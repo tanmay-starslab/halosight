@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import { afterEach, describe, it } from 'node:test';
-import { desktopUpdateCheck, desktopUpdateInstall, pickInstallerAsset } from '../client';
+import {
+  desktopUpdateCheck,
+  desktopUpdateCheckDetailed,
+  desktopUpdateInstall,
+  pickInstallerAsset,
+} from '../client';
 
 const originalWindow = (globalThis as Record<string, unknown>).window;
 
@@ -47,6 +52,7 @@ describe('desktop updater', () => {
   it('is a no-op outside the desktop app', async () => {
     delete (globalThis as Record<string, unknown>).window;
     assert.equal(await desktopUpdateCheck(), null);
+    assert.deepEqual(await desktopUpdateCheckDetailed(), { status: null, error: null });
     await assert.rejects(desktopUpdateInstall());
   });
 
@@ -55,7 +61,7 @@ describe('desktop updater', () => {
     mockTauriWindow(async (cmd) => {
       calls.push(cmd);
       if (cmd === 'desktop_update_check') {
-        return { enabled: true, available: true, version: '0.8.3', notes: null };
+        return { enabled: true, available: true, version: '0.8.3', notes: 'Signed notes' };
       }
       return null;
     });
@@ -63,17 +69,25 @@ describe('desktop updater', () => {
       enabled: true,
       available: true,
       version: '0.8.3',
-      notes: null,
+      notes: 'Signed notes',
+    });
+    assert.deepEqual(await desktopUpdateCheckDetailed(), {
+      status: { enabled: true, available: true, version: '0.8.3', notes: 'Signed notes' },
+      error: null,
     });
     await desktopUpdateInstall();
-    assert.deepEqual(calls, ['desktop_update_check', 'desktop_update_install']);
+    assert.deepEqual(calls, ['desktop_update_check', 'desktop_update_check', 'desktop_update_install']);
   });
 
-  it('falls back to download links when the host check fails, and surfaces install errors', async () => {
+  it('falls back to download links when the host check fails, surfaces error detail, and surfaces install errors', async () => {
     mockTauriWindow(async (cmd) => {
       throw `${cmd}: signature verification failed`;
     });
     assert.equal(await desktopUpdateCheck(), null);
+    assert.deepEqual(await desktopUpdateCheckDetailed(), {
+      status: null,
+      error: 'desktop_update_check: signature verification failed',
+    });
     await assert.rejects(desktopUpdateInstall(), /signature verification failed/);
   });
 });

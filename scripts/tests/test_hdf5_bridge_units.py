@@ -196,8 +196,11 @@ def test_resolve_units_and_cosmology_called_once_per_load():
 def test_swift_negative_sfr_clamped_to_zero():
     # SWIFT stores -a_last_sf (< 0) in PartType0/StarFormationRates for gas that previously
     # formed stars; negative and non-finite entries must become exact 0.0 while active SFR > 0
-    # is preserved.
+    # is scaled by U_M / U_t into Msun/yr.
     a = 0.8
+    u_m = 1.989e43
+    u_t = MPC_CM / 1e5
+    mdot_scale = (u_m / br.MSUN_G) / (u_t / br.YR_TO_S)
     raw_sfr = np.array([-0.75, -0.30, 0.0, 0.25, np.nan], dtype=np.float64)
     with tempfile.TemporaryDirectory() as d:
         p = os.path.join(d, "swift_neg_sfr.hdf5")
@@ -209,15 +212,15 @@ def test_swift_negative_sfr_clamped_to_zero():
             {"BoxSize": 1.0, "Redshift": 1.0 / a - 1.0, "Time": a},
             units={
                 "Unit length in cgs (U_L)": MPC_CM,
-                "Unit mass in cgs (U_M)": 1.989e43,
-                "Unit time in cgs (U_t)": MPC_CM / 1e5,
+                "Unit mass in cgs (U_M)": u_m,
+                "Unit time in cgs (U_t)": u_t,
             },
             cosmo={"Cosmological run": 1, "h": 0.6777, "Redshift": 1.0 / a - 1.0},
             pt0=pt0,
         )
         _, arr, _ = _load(p)
         assert "sfr_msun_yr" in arr
-        np.testing.assert_allclose(arr["sfr_msun_yr"], [0.0, 0.0, 0.0, 0.25, 0.0], rtol=1e-6, atol=0.0)
+        np.testing.assert_allclose(arr["sfr_msun_yr"], [0.0, 0.0, 0.0, 0.25 * mdot_scale, 0.0], rtol=1e-5, atol=0.0)
 
 
 def test_swift_and_gadget_velocity_and_bfield_unit_scaling():
@@ -609,6 +612,209 @@ def test_gadget4_parameters_cosmology_and_invalid_omega_no_fabrication():
         assert stats_nan["omega_m"] is None
         assert stats_nan["omega_lambda"] is None
         assert meta_nan["cosmology"] is None
+
+
+def test_swift_sfr_1gyr_cgs_attrs_and_physical_aexp_zero():
+    # Verify SWIFT U_t = 1 Gyr -> 1e10 Msun / Gyr = 10 Msun/yr, plus SWIFT's per-dataset
+    # "Conversion factor to CGS (not including cosmological corrections)", "a-scale exponent" = 0,
+    # and non-unity Unit temperature in cgs (U_T).
+    gyr_s = 1.0e9 * br.YR_TO_S
+    u_m = 1.0e10 * br.MSUN_G
+    a = 0.5
+    mu = 4.0 / (1.0 + 3.0 * br.XH_DEFAULT + 4.0 * br.XH_DEFAULT * 1.16)
+    u_phys = _u_code(T_TRUE, mu, 1.0e5)
+    with tempfile.TemporaryDirectory() as d:
+        # 1. No per-dataset CGS attrs: SFR scales by U_M / U_t = 10 Msun/yr per code unit
+        p1 = os.path.join(d, "swift_ut_sfr.hdf5")
+        pt0_1 = {k.replace("SmoothingLength", "SmoothingLengths"): v for k, v in _gas(n=4).items()}
+        pt0_1["InternalEnergies"] = np.full(4, u_phys * a * a)
+        pt0_1["StarFormationRates"] = np.array([1.0, 2.0, -0.4, 0.0])
+        _write(
+            p1,
+            {"BoxSize": [1.0, 1.0, 1.0], "Redshift": 1.0, "Time": a},
+            units={"Unit length in cgs (U_L)": MPC_CM, "Unit mass in cgs (U_M)": u_m, "Unit time in cgs (U_t)": gyr_s},
+            cosmo={"Cosmological run": 1, "h": 0.6777, "Redshift": 1.0, "Scale-factor": a},
+            pt0=pt0_1,
+        )
+        _, arr1, _ = _load(p1)
+        np.testing.assert_allclose(arr1["sfr_msun_yr"], [10.0, 20.0, 0.0, 0.0], rtol=1e-5)
+
+        # 2. Explicit SWIFT CGS attributes with a-scale exponent = 0 (physical InternalEnergies) + non-unity U_T
+        p2 = os.path.join(d, "swift_cgs_attrs.hdf5")
+        with h5py.File(p2, "w") as f:
+            hdr = f.create_group("Header")
+            hdr.attrs["BoxSize"] = [1.0, 1.0, 1.0]
+            hdr.attrs["Redshift"] = 1.0
+            f.create_group("Code").attrs["Code"] = "SWIFT"
+            u = f.create_group("Units")
+            u.attrs["Unit length in cgs (U_L)"] = MPC_CM
+            u.attrs["Unit mass in cgs (U_M)"] = u_m
+            u.attrs["Unit time in cgs (U_t)"] = gyr_s
+            u.attrs["Unit temperature in cgs (U_T)"] = 2.0
+            c = f.create_group("Cosmology")
+            c.attrs["Cosmological run"] = 1
+            c.attrs["h"] = 0.6777
+            c.attrs["Redshift"] = 1.0
+            c.attrs["Scale-factor"] = a
+            pt0 = f.create_group("PartType0")
+            pt0.create_dataset("Coordinates", data=np.array([[0.0, 0.0, 0.0], [0.01, 0.0, 0.0], [0.0, 0.01, 0.0], [0.0, 0.0, 0.01]]))
+            pt0.create_dataset("Velocities", data=np.zeros((4, 3)))
+            pt0.create_dataset("Densities", data=np.full(4, 1.0e-5))
+            pt0.create_dataset("Masses", data=np.full(4, 1.0e-4))
+            pt0.create_dataset("SmoothingLengths", data=np.full(4, 0.002))
+            ds_u = pt0.create_dataset("InternalEnergies", data=np.full(4, u_phys))
+            ds_u.attrs["Conversion factor to CGS (not including cosmological corrections)"] = (1.0e5) ** 2
+            ds_u.attrs["a-scale exponent"] = 0.0
+            ds_u.attrs["h-scale exponent"] = 0.0
+            ds_sfr = pt0.create_dataset("StarFormationRates", data=np.full(4, 0.5))
+            ds_sfr.attrs["Conversion factor to CGS (not including cosmological corrections)"] = u_m / gyr_s
+            ds_sfr.attrs["a-scale exponent"] = 0.0
+            ds_sfr.attrs["h-scale exponent"] = 0.0
+        _, arr2, _ = _load(p2)
+        np.testing.assert_allclose(arr2["temp_k"], T_TRUE, rtol=1e-4)
+        np.testing.assert_allclose(arr2["sfr_msun_yr"], 5.0, rtol=1e-5)
+
+        # 3. Non-unity U_T on Temperatures without per-dataset CGS attr
+        p3 = os.path.join(d, "swift_ut_temp.hdf5")
+        pt0_3 = {k.replace("SmoothingLength", "SmoothingLengths"): v for k, v in _gas(n=4).items()}
+        pt0_3["Temperatures"] = np.full(4, 5.0e3)
+        _write(
+            p3,
+            {"BoxSize": [1.0, 1.0, 1.0], "Redshift": 0.0},
+            units={"Unit length in cgs (U_L)": MPC_CM, "Unit mass in cgs (U_M)": u_m, "Unit time in cgs (U_t)": gyr_s, "Unit temperature in cgs (U_T)": 3.0},
+            cosmo={"Cosmological run": 0, "h": 0.6777},
+            pt0=pt0_3,
+        )
+        _, arr3, _ = _load(p3)
+        np.testing.assert_allclose(arr3["temp_k"], 1.5e4, rtol=1e-5)
+
+
+def test_swift_missing_units_scale_factor_only_and_non_cosmological():
+    a = 0.5
+    h = 0.7
+    mu = 4.0 / (1.0 + 3.0 * br.XH_DEFAULT + 4.0 * br.XH_DEFAULT * 1.16)
+    u_phys = _u_code(T_TRUE, mu, 1.0e5)
+    with tempfile.TemporaryDirectory() as d:
+        # 1. Code/Code = "SWIFT" WITHOUT Units group, Scale-factor only (no Redshift)
+        p_no_units = os.path.join(d, "swift_stripped.hdf5")
+        with h5py.File(p_no_units, "w") as f:
+            hdr = f.create_group("Header")
+            hdr.attrs["BoxSize"] = [2.0, 2.0, 2.0]
+            f.create_group("Code").attrs["Code"] = "SWIFT"
+            cosmo = f.create_group("Cosmology")
+            cosmo.attrs["Cosmological run"] = 1
+            cosmo.attrs["h"] = h
+            cosmo.attrs["Scale-factor"] = a
+            cosmo.attrs["Omega_m"] = 0.307
+            cosmo.attrs["Omega_lambda"] = 0.693
+            pt0 = f.create_group("PartType0")
+            pt0.create_dataset("Coordinates", data=np.array([[0.0, 0.0, 0.0], [0.01, 0.0, 0.0], [0.0, 0.01, 0.0], [0.0, 0.0, 0.01]]))
+            pt0.create_dataset("Velocities", data=np.array([[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]]))
+            pt0.create_dataset("Densities", data=np.full(4, 1.0e-5))
+            pt0.create_dataset("InternalEnergies", data=np.full(4, u_phys * a * a))
+            pt0.create_dataset("Masses", data=np.full(4, 1.0e-4))
+            pt0.create_dataset("SmoothingLengths", data=np.full(4, 0.002))
+            pt0.create_dataset("SmoothedMetalMassFractions", data=np.full(4, br.Z_SOLAR))
+
+        meta, arr, stats = _load(p_no_units)
+        assert meta["code_type"] == 13
+        assert abs(meta["redshift"] - 1.0) < 1e-6
+        assert any("Units group not found in SWIFT snapshot" in w for w in stats["unit_warnings"])
+        # Default Mpc * a (no 1/h): 0.01 Mpc * 0.5 = 5.0 kpc
+        pos = np.stack([arr["x_kpc"], arr["y_kpc"], arr["z_kpc"]], axis=1).astype(np.float64)
+        np.testing.assert_allclose(np.linalg.norm(pos[1] - pos[0]), 5.0, rtol=1e-4)
+        # Default 1e10 Msun (no 1/h)
+        np.testing.assert_allclose(arr["mass_msun"], 1.0e-4 * 1.0e10, rtol=1e-5)
+        # No sqrt(a) on SWIFT velocities
+        v = np.stack([arr["vx_kms"], arr["vy_kms"], arr["vz_kms"]], axis=1).astype(np.float64)
+        np.testing.assert_allclose(np.linalg.norm(v[1] - v[0]), 10.0, rtol=1e-4)
+        # a^-2 applied to InternalEnergies
+        np.testing.assert_allclose(arr["temp_k"], T_TRUE, rtol=1e-4)
+
+        # 2. Non-cosmological SWIFT with Cosmological run = 0 AND omitted Cosmological run with Omega_m=0, Omega_lambda=0
+        for label, cosmo_attrs in (
+            ("explicit_zero", {"Cosmological run": 0, "h": h, "Redshift": 0.0, "Scale-factor": 1.0}),
+            ("omitted_zero_omega", {"h": h, "Omega_m": 0.0, "Omega_lambda": 0.0, "Redshift": 0.0}),
+        ):
+            p_nc = os.path.join(d, f"swift_nc_{label}.hdf5")
+            with h5py.File(p_nc, "w") as f:
+                hdr = f.create_group("Header")
+                hdr.attrs["BoxSize"] = [1.0, 1.0, 1.0]
+                f.create_group("Code").attrs["Code"] = "SWIFT"
+                u = f.create_group("Units")
+                u.attrs["Unit length in cgs (U_L)"] = MPC_CM
+                u.attrs["Unit mass in cgs (U_M)"] = br.UNIT_MASS_G
+                u.attrs["Unit time in cgs (U_t)"] = MPC_CM / 1.0e5
+                c = f.create_group("Cosmology")
+                for k, v in cosmo_attrs.items():
+                    c.attrs[k] = v
+                pt0 = f.create_group("PartType0")
+                pt0.create_dataset("Coordinates", data=np.array([[0.0, 0.0, 0.0], [0.4, 0.0, 0.0], [0.0, 0.4, 0.0], [0.0, 0.0, 0.4]]))
+                pt0.create_dataset("Velocities", data=np.zeros((4, 3)))
+                pt0.create_dataset("Densities", data=np.full(4, 1.0e-5))
+                pt0.create_dataset("InternalEnergies", data=np.full(4, u_phys))
+                pt0.create_dataset("Masses", data=np.full(4, 1.0e-4))
+                pt0.create_dataset("SmoothingLengths", data=np.full(4, 0.002))
+                pt0.create_dataset("SmoothedMetalMassFractions", data=np.full(4, br.Z_SOLAR))
+            with h5py.File(p_nc, "r") as f_nc:
+                _z_nc, _a_nc, _h_nc, box_nc, _om_nc, _ol_nc = br._extract_cosmology_and_box(f_nc, "SWIFT")
+                np.testing.assert_allclose(box_nc, 1000.0, rtol=1e-5)
+            meta_nc, arr_nc, stats_nc = _load(p_nc)
+            assert stats_nc["comoving"] is False, label
+            np.testing.assert_allclose(meta_nc["box_size_kpc"], 1000.0, rtol=1e-5)
+            np.testing.assert_allclose(arr_nc["temp_k"], T_TRUE, rtol=1e-4)
+
+
+def test_swift_electron_number_densities_and_virtual_shard_multifile():
+    a = 0.5
+    with tempfile.TemporaryDirectory() as d:
+        s_virt = os.path.join(d, "colibre_0010.hdf5")
+        s0 = os.path.join(d, "colibre_0010.0.hdf5")
+        s1 = os.path.join(d, "colibre_0010.1.hdf5")
+        ne_code = 1.0e68  # ~1.0e68 / Mpc^3 / a^3 in cm^-3
+        expected_ne = ne_code / (MPC_CM ** 3) / (a ** 3)
+
+        def write_shard(path, n_cells, x_off, num_files):
+            with h5py.File(path, "w") as f:
+                hdr = f.create_group("Header")
+                hdr.attrs["BoxSize"] = [1.0, 1.0, 1.0]
+                hdr.attrs["Redshift"] = 1.0
+                hdr.attrs["NumFilesPerSnapshot"] = num_files
+                hdr.attrs["NumPart_ThisFile"] = np.array([n_cells, 0, 0, 0, 0, 0], dtype=np.int64)
+                hdr.attrs["NumPart_Total"] = np.array([6, 0, 0, 0, 0, 0], dtype=np.int64)
+                f.create_group("Code").attrs["Code"] = "SWIFT"
+                u = f.create_group("Units")
+                u.attrs["Unit length in cgs (U_L)"] = MPC_CM
+                u.attrs["Unit mass in cgs (U_M)"] = br.UNIT_MASS_G
+                u.attrs["Unit time in cgs (U_t)"] = MPC_CM / 1.0e5
+                c = f.create_group("Cosmology")
+                c.attrs["Cosmological run"] = 1
+                c.attrs["h"] = 0.6777
+                c.attrs["Redshift"] = 1.0
+                c.attrs["Scale-factor"] = a
+                pt0 = f.create_group("PartType0")
+                coords = np.array([[x_off + 0.01 * i, 0.1, 0.1] for i in range(n_cells)])
+                pt0.create_dataset("Coordinates", data=coords)
+                pt0.create_dataset("Velocities", data=np.zeros((n_cells, 3)))
+                pt0.create_dataset("Densities", data=np.full(n_cells, 1.0e-5))
+                pt0.create_dataset("Temperatures", data=np.full(n_cells, 1.0e5))
+                pt0.create_dataset("Masses", data=np.full(n_cells, 1.0e-4))
+                pt0.create_dataset("SmoothingLengths", data=np.full(n_cells, 0.002))
+                pt0.create_dataset("SmoothedMetalMassFractions", data=np.full(n_cells, br.Z_SOLAR))
+                pt0.create_dataset("ElectronNumberDensities", data=np.full(n_cells, ne_code))
+
+        write_shard(s_virt, 1, 0.5, 1)
+        write_shard(s0, 3, 0.1, 2)
+        write_shard(s1, 3, 0.2, 2)
+
+        meta, arr, _stars, stats = br.load_parttype0_multifile(d)
+        assert meta["code_type"] == 13
+        assert stats["shards_total"] == 2
+        assert stats["shards_read"] == 2
+        assert meta["num_cells"] == 6
+        assert "ne_cm3" in arr
+        np.testing.assert_allclose(arr["ne_cm3"], expected_ne, rtol=1e-5)
+        np.testing.assert_allclose(arr["z_zsun"], 1.0, rtol=1e-5)
 
 
 def test_detect_sim_code_gizmo_nonmetal_readme_and_starforge():
