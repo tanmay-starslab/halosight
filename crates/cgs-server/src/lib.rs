@@ -1980,6 +1980,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/toolkits/phoebe/run",
             post(phoebe_toolkit_api::phoebe_run_handler),
         )
+        .route(
+            "/api/toolkits/phoebe/upload",
+            post(phoebe_toolkit_api::phoebe_upload_handler),
+        )
         // SKIRT / RADMC-3D 3D Dust Radiative Transfer Studio
         .route("/api/toolkits/skirt/run", post(skirt_toolkit_run_handler))
         .route(
