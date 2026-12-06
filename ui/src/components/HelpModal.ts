@@ -3,6 +3,7 @@ import '../styles/help-modal.css';
 import {
   API_BASE,
   checkForUpdates,
+  type DesktopUpdateProgress,
   desktopUpdateCheckDetailed,
   desktopUpdateInstall,
   isTauriRuntime,
@@ -944,19 +945,22 @@ export class HelpModal {
       res.notes = desk.notes.trim();
     }
 
-    const signedUpToDate = Boolean(desk?.enabled && !desk.available && !deskError);
+    const hasDeskError = Boolean(deskError);
+    const signedUpToDate = Boolean(desk?.enabled && !desk.available && !hasDeskError);
     const checkUnverified =
       !res.update_available &&
       !signedUpToDate &&
-      (res.status === 'offline' || res.status === 'releases_page');
+      (hasDeskError || res.status === 'offline' || res.status === 'releases_page');
 
     const statusLine = res.update_available
       ? `Update available: v${res.latest_version} (current: v${res.current_version})`
-      : res.status === 'offline' && !signedUpToDate
-        ? `Running v${res.current_version} (offline preview — visit Releases to check manually)`
-        : checkUnverified
-          ? `Could not check GitHub Releases from v${res.current_version} — visit Releases to check manually`
-          : `You are up to date on v${res.current_version}`;
+      : hasDeskError
+        ? `Could not verify signed update on v${res.current_version} — visit Releases to check manually`
+        : res.status === 'offline' && !signedUpToDate
+          ? `Running v${res.current_version} (offline preview — visit Releases to check manually)`
+          : checkUnverified
+            ? `Could not check GitHub Releases from v${res.current_version} — visit Releases to check manually`
+            : `You are up to date on v${res.current_version}`;
 
     const badgeClass = res.update_available
       ? 'update-dot update-dot-available'
@@ -1023,7 +1027,25 @@ export class HelpModal {
         preErrEl.hidden = !initialErrorText;
         preErrEl.textContent = initialErrorText;
       }
-      void desktopUpdateInstall()
+      void desktopUpdateInstall(desk?.version ?? undefined, (progress: DesktopUpdateProgress) => {
+        if (this.disposed || reqId !== this.updateReqId || !installBtn.isConnected) return;
+        if (progress.stage === 'restarting') {
+          installBtn.textContent = 'Restarting…';
+        } else if (progress.stage === 'installing') {
+          installBtn.textContent = 'Installing…';
+        } else if (progress.total_bytes && progress.total_bytes > 0) {
+          const pct = Math.min(100, Math.round((progress.downloaded_bytes / progress.total_bytes) * 100));
+          installBtn.textContent = `Downloading… ${pct}%`;
+        } else if (progress.downloaded_bytes > 0) {
+          const mb = progress.downloaded_bytes / (1024 * 1024);
+          installBtn.textContent =
+            mb >= 0.1
+              ? `Downloading… ${mb.toFixed(1)} MB`
+              : `Downloading… ${Math.max(1, Math.round(progress.downloaded_bytes / 1024))} KB`;
+        } else {
+          installBtn.textContent = 'Downloading…';
+        }
+      })
         .then(() => {
           this.installInFlight = false;
           if (this.disposed || reqId !== this.updateReqId || !installBtn.isConnected) return;

@@ -131,6 +131,53 @@ describe('HelpModal Software Update dialog behavior (happy-dom)', () => {
     });
   });
 
+  it('never shows "You are up to date" or update-dot-ok when /api/check-update reports up_to_date but signed desktop check fails', async () => {
+    await withDom(async ({ window, document }) => {
+      const origFetch = globalThis.fetch;
+      globalThis.fetch = (async () =>
+        new Response(
+          JSON.stringify(makeCheckUpdatePayload({ status: 'up_to_date', update_available: false })),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        )) as typeof fetch;
+
+      const w = window as unknown as Record<string, unknown>;
+      w.location = { protocol: 'tauri:', hostname: 'localhost' };
+      w.__TAURI__ = {
+        core: {
+          invoke: async (cmd: string) => {
+            if (cmd === 'desktop_update_check') {
+              throw new Error('minisign signature verification failed');
+            }
+            return null;
+          },
+        },
+      };
+
+      store.closeAllModals();
+      const modal = new HelpModal();
+      document.body.append(modal.el, modal.updateEl);
+      try {
+        store.openUpdateModal();
+        await flushAsync();
+        await flushAsync();
+
+        const dot = modal.updateEl.querySelector('.update-dot');
+        const statusBox = modal.updateEl.querySelector('.update-status-box');
+        const errEl = modal.updateEl.querySelector<HTMLElement>('[data-slot="update-error"]');
+        assert.ok(dot?.classList.contains('update-dot-offline'), 'signed check error must use offline/warning dot');
+        assert.equal(dot?.classList.contains('update-dot-ok'), false, 'signed check error must not show green ok dot');
+        assert.doesNotMatch(statusBox?.textContent ?? '', /You are up to date/);
+        assert.match(statusBox?.textContent ?? '', /Could not verify signed update/);
+        assert.equal(errEl?.hidden, false);
+        assert.match(errEl?.textContent ?? '', /minisign signature verification failed/);
+      } finally {
+        modal.destroy();
+        store.closeAllModals();
+        globalThis.fetch = origFetch;
+      }
+    });
+  });
+
   it('merges desk.notes when /api/check-update falls back offline and blocks Re-check during install', async () => {
     await withDom(async ({ window, document }) => {
       const origFetch = globalThis.fetch;
@@ -141,12 +188,15 @@ describe('HelpModal Software Update dialog behavior (happy-dom)', () => {
       const installGate = deferred<void>();
       let installCalls = 0;
       let checkCalls = 0;
+      let installArgs: Record<string, unknown> | undefined;
+      const progressListeners: Array<(ev: { payload?: { stage: string; downloaded_bytes: number; total_bytes: number | null } }) => void> = [];
+      let unlistened = false;
 
       const w = window as unknown as Record<string, unknown>;
       w.location = { protocol: 'tauri:', hostname: 'localhost' };
       w.__TAURI__ = {
         core: {
-          invoke: async (cmd: string) => {
+          invoke: async (cmd: string, args?: Record<string, unknown>) => {
             if (cmd === 'desktop_update_check') {
               checkCalls += 1;
               return {
@@ -158,9 +208,22 @@ describe('HelpModal Software Update dialog behavior (happy-dom)', () => {
             }
             if (cmd === 'desktop_update_install') {
               installCalls += 1;
+              installArgs = args;
               return installGate.promise;
             }
             return null;
+          },
+        },
+        event: {
+          listen: async (
+            eventName: string,
+            cb: (ev: { payload?: { stage: string; downloaded_bytes: number; total_bytes: number | null } }) => void,
+          ) => {
+            assert.equal(eventName, 'cgs-update-progress');
+            progressListeners.push(cb);
+            return () => {
+              unlistened = true;
+            };
           },
         },
       };
@@ -182,7 +245,9 @@ describe('HelpModal Software Update dialog behavior (happy-dom)', () => {
         assert.ok(recheckBtn);
 
         installBtn.click();
+        await flushAsync();
         assert.equal(installCalls, 1);
+        assert.deepEqual(installArgs, { expectedVersion: '0.9.0' });
         assert.equal(installBtn.disabled, true);
         assert.equal(recheckBtn.disabled, true, 'Re-check must be disabled while install is in flight');
 
@@ -191,10 +256,18 @@ describe('HelpModal Software Update dialog behavior (happy-dom)', () => {
         assert.equal(checkCalls, 1);
         assert.equal(installBtn.textContent, 'Installing…');
 
+        // Progress events update the install button text live
+        assert.equal(progressListeners.length, 1);
+        progressListeners[0]({ payload: { stage: 'downloading', downloaded_bytes: 500, total_bytes: 1000 } });
+        assert.equal(installBtn.textContent, 'Downloading… 50%');
+        progressListeners[0]({ payload: { stage: 'installing', downloaded_bytes: 1000, total_bytes: null } });
+        assert.equal(installBtn.textContent, 'Installing…');
+
         installGate.reject(new Error('signature verification failed'));
         await flushAsync();
         await flushAsync();
 
+        assert.equal(unlistened, true, 'cgs-update-progress listener must be disposed after install completes/fails');
         assert.equal(installBtn.disabled, false);
         assert.equal(recheckBtn.disabled, false);
         assert.equal(installBtn.textContent, 'Install and restart');
