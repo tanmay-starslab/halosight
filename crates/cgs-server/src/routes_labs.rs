@@ -1300,12 +1300,53 @@ pub mod toolkit_upload_api {
         }
 
         // Native parameter extraction for RT / simulation input decks
+        let mut ski_in_source = false;
+        let mut ski_in_medium = false;
+        let extract_xml_attr = |line: &str, lower_line: &str, attr_lower: &str| -> Option<String> {
+            let needle = format!("{attr_lower}=\"");
+            let idx = lower_line.find(&needle)?;
+            let rest = &line[idx + needle.len()..];
+            let end = rest.find('"')?;
+            Some(rest[..end].trim().to_string())
+        };
+        let parse_leading_f64 = |raw: &str| -> Option<f64> {
+            let token = raw.split_whitespace().next()?;
+            let v = token.parse::<f64>().ok()?;
+            v.is_finite().then_some(v)
+        };
+        let parse_length_kpc = |raw: &str| -> Option<f64> {
+            let mut parts = raw.split_whitespace();
+            let val = parts.next()?.parse::<f64>().ok()?;
+            if !val.is_finite() || val <= 0.0 {
+                return None;
+            }
+            let unit = parts.next().unwrap_or("pc").to_ascii_lowercase();
+            match unit.as_str() {
+                "kpc" => Some(val),
+                "mpc" => Some(val * 1000.0),
+                _ => Some(val / 1000.0),
+            }
+        };
+
         for raw in &lines {
             let trimmed = raw.trim();
             if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('!') {
                 continue;
             }
             let lower = trimmed.to_ascii_lowercase();
+            if format == "skirt_ski" {
+                if lower.contains("<geometricsource") || lower.contains("<sourcesystem") {
+                    ski_in_source = true;
+                    ski_in_medium = false;
+                } else if lower.contains("</geometricsource>") || lower.contains("</sourcesystem>") {
+                    ski_in_source = false;
+                } else if lower.contains("<geometricmedium") || lower.contains("<mediumsystem") {
+                    ski_in_medium = true;
+                    ski_in_source = false;
+                } else if lower.contains("</geometricmedium>") || lower.contains("</mediumsystem>") {
+                    ski_in_medium = false;
+                }
+            }
             let tokens: Vec<&str> = trimmed.split_whitespace().collect();
 
             // CLOUDY .in commands
@@ -1376,14 +1417,28 @@ pub mod toolkit_upload_api {
                             "targetgasmass" | "referencegaspartmass" => {
                                 detected.insert("target_gas_mass_msun".to_string(), Value::from(num));
                             }
-                            "nphot" | "n_photons" | "nphot_scat" => {
+                            "nphot" | "n_photons" | "nbundle" | "nphotonpackets" => {
                                 detected.insert("n_photons".to_string(), Value::from(num as u64));
                             }
-                            "tau_dust" => {
+                            "nphot_scat" => {
+                                detected
+                                    .entry("n_photons".to_string())
+                                    .or_insert_with(|| Value::from(num as u64));
+                            }
+                            "tau_dust" | "tau_dust_target" => {
                                 detected.insert("tau_dust".to_string(), Value::from(num));
+                            }
+                            "log_nhi_cm2" | "log_nhi" => {
+                                detected.insert("log_nhi_cm2".to_string(), Value::from(num));
                             }
                             "v_exp" | "v_exp_kms" => {
                                 detected.insert("v_exp_kms".to_string(), Value::from(num));
+                            }
+                            "v_turb" | "v_turb_kms" => {
+                                detected.insert("v_turb_kms".to_string(), Value::from(num));
+                            }
+                            "temperature_k" | "temp_k" => {
+                                detected.insert("temperature_k".to_string(), Value::from(num));
                             }
                             "inclination" | "inclination_deg" => {
                                 detected.insert("inclination_deg".to_string(), Value::from(num));
@@ -1394,18 +1449,74 @@ pub mod toolkit_upload_api {
                 }
             }
 
-            // SKIRT .ski XML attributes (inclination="65 deg")
-            if format == "skirt_ski" && lower.contains("inclination=") {
-                if let Some(idx) = lower.find("inclination=\"") {
-                    let rest = &trimmed[idx + "inclination=\"".len()..];
-                    if let Some(end) = rest.find('"') {
-                        let num_part = rest[..end].split_whitespace().next().unwrap_or("");
-                        if let Ok(inc) = num_part.parse::<f64>() {
-                            if (0.0..=90.0).contains(&inc) {
-                                detected.insert("inclination_deg".to_string(), Value::from(inc));
+            // SKIRT .ski XML attributes and tags (halosight.ski round-trip)
+            if format == "skirt_ski" {
+                if let Some(raw) = extract_xml_attr(trimmed, &lower, "inclination") {
+                    if let Some(inc) = parse_leading_f64(&raw) {
+                        if (0.0..=90.0).contains(&inc) {
+                            detected.insert("inclination_deg".to_string(), Value::from(inc));
+                        }
+                    }
+                }
+                if let Some(raw) = extract_xml_attr(trimmed, &lower, "redshift") {
+                    if let Some(z) = parse_leading_f64(&raw) {
+                        if (0.0..=6.0).contains(&z) {
+                            detected.insert("redshift".to_string(), Value::from(z));
+                        }
+                    }
+                }
+                if let Some(raw) = extract_xml_attr(trimmed, &lower, "numpackets") {
+                    if let Some(n) = parse_leading_f64(&raw) {
+                        if n >= 1.0 {
+                            detected.insert("n_photons".to_string(), Value::from(n as u64));
+                        }
+                    }
+                }
+                if lower.contains("<expdiskgeometry") {
+                    if let Some(raw_len) = extract_xml_attr(trimmed, &lower, "scalelength") {
+                        if let Some(len_kpc) = parse_length_kpc(&raw_len) {
+                            if ski_in_source || !detected.contains_key("scale_radius_kpc") {
+                                let r_kpc = if ski_in_medium && !ski_in_source {
+                                    len_kpc / 1.25
+                                } else {
+                                    len_kpc
+                                };
+                                detected.insert("scale_radius_kpc".to_string(), Value::from(r_kpc));
                             }
                         }
                     }
+                    if let Some(raw_h) = extract_xml_attr(trimmed, &lower, "scaleheight") {
+                        if let Some(h_kpc) = parse_length_kpc(&raw_h) {
+                            if ski_in_medium {
+                                detected
+                                    .insert("dust_scale_height_kpc".to_string(), Value::from(h_kpc));
+                            } else if ski_in_source {
+                                detected.insert(
+                                    "stellar_scale_height_kpc".to_string(),
+                                    Value::from(h_kpc),
+                                );
+                            }
+                        }
+                    }
+                }
+                if lower.contains("massmaterialnormalization") {
+                    if let Some(raw_m) = extract_xml_attr(trimmed, &lower, "mass") {
+                        if let Some(m_msun) = parse_leading_f64(&raw_m) {
+                            if m_msun > 0.0 {
+                                detected.insert(
+                                    "log10_mdust_msun".to_string(),
+                                    Value::from(m_msun.log10()),
+                                );
+                            }
+                        }
+                    }
+                }
+                if lower.contains("<themisdustmix") {
+                    detected.insert("dust_mix".to_string(), Value::from("themis"));
+                } else if lower.contains("<zubkodustmix") {
+                    detected.insert("dust_mix".to_string(), Value::from("zubko"));
+                } else if lower.contains("<drainelidustmix") {
+                    detected.insert("dust_mix".to_string(), Value::from("draine_li"));
                 }
             }
         }
@@ -1964,7 +2075,55 @@ pub mod toolkit_upload_api {
                 StatusCode::BAD_REQUEST
             );
 
-            // 6. Positive gizmo-fire uploads: CSV table, FITS header, and valid HDF5 signature
+            // 6. SKIRT halosight.ski round-trip inspection
+            let skirt_resp = cgs_core::skirt_toolkit::run_skirt_toolkit(
+                &cgs_core::skirt_toolkit::SkirtToolkitRequest {
+                    inclination_deg: 72.5,
+                    redshift: 0.42,
+                    scale_radius_kpc: 4.0,
+                    dust_scale_height_kpc: 0.30,
+                    stellar_scale_height_kpc: 0.70,
+                    log10_mdust_msun: Some(8.25),
+                    dust_mix: "zubko".to_string(),
+                    num_photons: 2_500_000,
+                    map_size: 16,
+                    ..Default::default()
+                },
+            );
+            let ski_req = Request::builder()
+                .method("POST")
+                .uri("/api/toolkit-upload/inspect?toolkit=skirt&filename=halosight.ski")
+                .body(Body::from(skirt_resp.skirt_ski_xml))
+                .unwrap();
+            let ski_res = app.clone().oneshot(ski_req).await.unwrap();
+            assert_eq!(ski_res.status(), StatusCode::OK);
+            let ski_val: Value =
+                serde_json::from_slice(&ski_res.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert_eq!(ski_val["format"], "skirt_ski");
+            assert_eq!(ski_val["detected_params"]["inclination_deg"], 72.5);
+            assert!((ski_val["detected_params"]["redshift"].as_f64().unwrap() - 0.42).abs() < 1e-3);
+            assert_eq!(ski_val["detected_params"]["n_photons"], 2_500_000);
+            assert!((ski_val["detected_params"]["scale_radius_kpc"].as_f64().unwrap() - 4.0).abs() < 1e-2);
+            assert!((ski_val["detected_params"]["dust_scale_height_kpc"].as_f64().unwrap() - 0.30).abs() < 1e-2);
+            assert!((ski_val["detected_params"]["stellar_scale_height_kpc"].as_f64().unwrap() - 0.70).abs() < 1e-2);
+            assert!((ski_val["detected_params"]["log10_mdust_msun"].as_f64().unwrap() - 8.25).abs() < 1e-2);
+            assert_eq!(ski_val["detected_params"]["dust_mix"], "zubko");
+
+            // 7. RADMC-3D radmc3d.inp inspection
+            let inp_req = Request::builder()
+                .method("POST")
+                .uri("/api/toolkit-upload/inspect?toolkit=radmc3d&filename=radmc3d.inp")
+                .body(Body::from(skirt_resp.radmc3d_inp))
+                .unwrap();
+            let inp_res = app.clone().oneshot(inp_req).await.unwrap();
+            assert_eq!(inp_res.status(), StatusCode::OK);
+            let inp_val: Value =
+                serde_json::from_slice(&inp_res.into_body().collect().await.unwrap().to_bytes())
+                    .unwrap();
+            assert_eq!(inp_val["detected_params"]["n_photons"], 2_500_000);
+
+            // 8. Positive gizmo-fire uploads: CSV table, FITS header, and valid HDF5 signature
             let csv_req = Request::builder()
                 .method("POST")
                 .uri("/api/toolkit-upload/inspect?toolkit=gizmo-fire&filename=fire2_halos.csv")
