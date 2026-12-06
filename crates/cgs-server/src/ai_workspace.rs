@@ -4202,6 +4202,18 @@ pub fn live_dag_tool_names() -> Vec<&'static str> {
     EXECUTABLE_TOOLS.iter().map(|m| m.name).collect()
 }
 
+/// Returns `true` when executing `tool` as a live local DAG node requires an explicit
+/// human approval gate (matching `AutoReadonly` policy for mutating or confirmation-gated tools).
+pub fn live_dag_tool_requires_confirmation(tool: &str) -> bool {
+    let Some(canonical) = resolve_live_dag_tool(tool) else {
+        return true;
+    };
+    let Some(meta) = lookup_executable_tool(canonical) else {
+        return true;
+    };
+    meta.requires_confirmation || matches!(meta.name, "save_artifact")
+}
+
 /// Resolve an automation or skill tool identifier to its canonical executable
 /// tool metadata, normalizing legacy manifest-level aliases (`tng_spectra`,
 /// `survey`, `export`) to their canonical counterparts so explicit canonical

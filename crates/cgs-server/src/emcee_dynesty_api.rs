@@ -1235,4 +1235,61 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[tokio::test]
+    async fn api_mcmc_sim_swift_hdf5_inspect_and_upstream_run() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-swift-mcmc-sim-test-{}",
+            TEMP_UPLOAD_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let state = AppState::new(tmp.clone(), tmp.join("ui"));
+        let app = crate::build_router(state);
+
+        // 1. Valid HDF5 upload inspection for toolkit: "swift"
+        let h5_req = Request::builder()
+            .method("POST")
+            .uri("/api/mcmc-sim/inspect-upload")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "toolkit": "swift",
+                    "filename": "flamingo_snap.hdf5",
+                    // "\x89HDF\r\n\x1a\n" + 8 zero bytes
+                    "content_base64": "iUhERg0KGgoAAAAAAAAAAA=="
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let h5_resp = app.clone().oneshot(h5_req).await.unwrap();
+        assert_eq!(h5_resp.status(), StatusCode::OK);
+        let h5_body = h5_resp.into_body().collect().await.unwrap().to_bytes();
+        let h5_val: Value = serde_json::from_slice(&h5_body).unwrap();
+        assert_eq!(h5_val["format"], "hdf5");
+
+        // 2. POST /api/mcmc-sim/upstream-run for toolkit: "swift" returns valid provenance payload
+        let swift_up_req = Request::builder()
+            .method("POST")
+            .uri("/api/mcmc-sim/upstream-run")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "toolkit": "swift",
+                    "params": { "preset": "flamingo_l1_m8", "redshift": 0.0 }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let swift_up_resp = app.oneshot(swift_up_req).await.unwrap();
+        assert_eq!(swift_up_resp.status(), StatusCode::OK);
+        let swift_up_body = swift_up_resp.into_body().collect().await.unwrap().to_bytes();
+        let swift_up_val: Value = serde_json::from_slice(&swift_up_body).unwrap();
+        assert_eq!(swift_up_val["env_group"], "cgm");
+        assert!(matches!(
+            swift_up_val["engine_mode"].as_str(),
+            Some("upstream" | "analytical_preview")
+        ));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

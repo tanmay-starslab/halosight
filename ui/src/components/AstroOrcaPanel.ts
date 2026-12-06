@@ -189,6 +189,8 @@ export interface DagTemplate {
   domain: string;
   description: string;
   execution_mode?: ExecutionMode;
+  default_execution_mode?: ExecutionMode;
+  live_compatible?: boolean;
   nodes: DagTemplateNodeSpec[];
   edges: DagEdge[];
 }
@@ -286,6 +288,13 @@ const TOOL_RESOURCE_PROFILES: Record<string, ToolResourceProfile> = {
   enzo: { cpuHours: 18.0, partition: 'highmem', diskGb: 9.2, partitionRank: 3 },
   radmc3d: { cpuHours: 14.0, partition: 'gpu', diskGb: 4.8, partitionRank: 4 },
   skirt: { cpuHours: 12.0, partition: 'gpu', diskGb: 4.2, partitionRank: 4 },
+  prospector: { cpuHours: 64.0, partition: 'public', diskGb: 6.0, partitionRank: 3 },
+  msaexp: { cpuHours: 2.0, partition: 'htc', diskGb: 1.2, partitionRank: 1 },
+  grizli: { cpuHours: 4.0, partition: 'general', diskGb: 2.5, partitionRank: 2 },
+  galapy_dsps: { cpuHours: 3.0, partition: 'general', diskGb: 1.0, partitionRank: 2 },
+  agama: { cpuHours: 2.5, partition: 'htc', diskGb: 0.8, partitionRank: 1 },
+  galax: { cpuHours: 4.0, partition: 'gpu', diskGb: 1.5, partitionRank: 4 },
+  halox: { cpuHours: 3.5, partition: 'gpu', diskGb: 1.2, partitionRank: 4 },
   yt: { cpuHours: 2.5, partition: 'htc', diskGb: 1.8, partitionRank: 1 },
   trident: { cpuHours: 1.8, partition: 'htc', diskGb: 0.9, partitionRank: 1 },
   voigtfit: { cpuHours: 1.2, partition: 'htc', diskGb: 0.4, partitionRank: 1 },
@@ -342,12 +351,16 @@ const LIVE_EXECUTABLE_LOCAL_TOOLS: ReadonlySet<string> = new Set([
 export function isDagLiveCompatible(
   dagOrTpl:
     | {
+        live_compatible?: boolean;
         nodes: ReadonlyArray<Pick<DagTemplateNodeSpec, 'tool' | 'execution_target' | 'slurm_spec'>>;
       }
     | null
     | undefined,
 ): boolean {
-  if (!dagOrTpl || dagOrTpl.nodes.length === 0) return false;
+  if (!dagOrTpl) return false;
+  if (dagOrTpl.live_compatible === true) return true;
+  if (dagOrTpl.live_compatible === false) return false;
+  if (dagOrTpl.nodes.length === 0) return false;
   return dagOrTpl.nodes.every(
     (node) =>
       isSlurmTargetedNode(node) ||
@@ -406,7 +419,7 @@ export function parseSlurmWalltimeHours(walltime?: string | null): number | null
 export function isSlurmTargetedNode(
   node: Pick<DagNode, 'execution_target' | 'slurm_spec'>,
 ): boolean {
-  return node.execution_target === 'slurm' || Boolean(node.slurm_spec);
+  return node.execution_target === 'slurm';
 }
 
 export function formatSlurmResourceSummary(spec: SlurmJobSpec | null | undefined): string {
@@ -699,6 +712,9 @@ export function estimateGateResourceImpact(
     if (resolvedPart) {
       bestPartition = resolvedPart;
       bestRank = 99;
+    } else if (slurmPart && bestRank < 90) {
+      bestPartition = slurmPart;
+      bestRank = 90;
     } else if (profile.partitionRank > bestRank) {
       bestRank = profile.partitionRank;
       bestPartition = profile.partition;
@@ -809,10 +825,8 @@ export function buildForkSubgraphRequest(
       role: n.role,
       description: n.description,
       params: nextParams,
-      ...(n.execution_target !== undefined ? { execution_target: n.execution_target } : {}),
-      ...(n.slurm_spec !== undefined
-        ? { slurm_spec: n.slurm_spec ? { ...n.slurm_spec } : null }
-        : {}),
+      execution_target: n.execution_target ?? 'local',
+      slurm_spec: n.slurm_spec ? { ...n.slurm_spec } : null,
       approval_gate: n.approval_gate
         ? { required: n.approval_gate.required, prompt: n.approval_gate.prompt }
         : null,
@@ -830,7 +844,7 @@ export function buildForkSubgraphRequest(
   return {
     name: `${dag.name} (Fork: ${startNode.label})`,
     description: `Forked from ${dag.id} starting at node ${startNode.id} (${nodes.length} nodes).`,
-    ...(dag.execution_mode !== undefined ? { execution_mode: dag.execution_mode } : {}),
+    ...(dag.execution_mode ? { execution_mode: dag.execution_mode } : {}),
     nodes,
     edges,
   };
@@ -1951,6 +1965,10 @@ export class AstroOrcaPanel {
     }
     tplSelect.addEventListener('change', () => {
       this.selectedTemplateId = tplSelect.value;
+      const chosen = this.templates.find((t) => t.id === this.selectedTemplateId);
+      if (chosen?.default_execution_mode) {
+        this.selectedExecutionMode = chosen.default_execution_mode;
+      }
       this.render();
     });
     tplField.append(tplLabel, tplSelect);
@@ -1966,6 +1984,7 @@ export class AstroOrcaPanel {
     const modeLabel = document.createElement('span');
     modeLabel.textContent = 'Execution Mode';
     const modeSelect = document.createElement('select');
+    modeSelect.setAttribute('aria-label', 'Select DAG execution mode');
     modeSelect.setAttribute('data-orca-execution-mode', '');
     modeSelect.setAttribute(
       'data-tooltip',
@@ -1973,18 +1992,19 @@ export class AstroOrcaPanel {
     );
     const simOpt = document.createElement('option');
     simOpt.value = 'simulated';
-    simOpt.textContent = 'Simulated Preview';
+    simOpt.textContent = 'Simulated (Preview)';
     simOpt.selected = this.selectedExecutionMode === 'simulated';
     const liveOpt = document.createElement('option');
     liveOpt.value = 'live';
     liveOpt.textContent = tplLiveCompatible
-      ? 'Live Execution'
+      ? 'Live (Real Execution)'
       : 'Live Execution (Slurm/live tools only)';
     liveOpt.disabled = !tplLiveCompatible;
     liveOpt.selected = tplLiveCompatible && this.selectedExecutionMode === 'live';
     modeSelect.append(simOpt, liveOpt);
     modeSelect.addEventListener('change', () => {
-      this.selectedExecutionMode = modeSelect.value === 'live' && tplLiveCompatible ? 'live' : 'simulated';
+      this.selectedExecutionMode =
+        modeSelect.value === 'live' && tplLiveCompatible ? 'live' : 'simulated';
       this.render();
     });
     modeField.append(modeLabel, modeSelect);
@@ -2202,15 +2222,16 @@ export class AstroOrcaPanel {
 
     const execMode = getDagExecutionMode(dag);
     const modeBadge = document.createElement('span');
-    modeBadge.className = `astro-orca-pill is-${execMode}-mode`;
+    modeBadge.className = `astro-orca-pill is-${execMode}-mode is-mode-${execMode}`;
     modeBadge.setAttribute('data-orca-execution-mode-badge', execMode);
+    modeBadge.setAttribute('data-orca-dag-mode', execMode);
     modeBadge.setAttribute(
       'data-tooltip',
       execMode === 'live'
         ? 'Live mode: executes real local CGS scientific tools and validated Slurm HPC jobs'
         : 'Simulated mode: synthesizes deterministic preview artifacts (not live solver output)',
     );
-    modeBadge.textContent = execMode === 'live' ? 'Live' : 'Simulated';
+    modeBadge.textContent = execMode === 'live' ? '[LIVE]' : '[SIMULATED]';
     left.append(modeBadge);
 
     if (isDagLiveCompatible(dag)) {

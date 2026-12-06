@@ -1149,14 +1149,12 @@ describe('AstroOrcaPanel (Phase C3 Visual Science DAG Studio)', () => {
     const cancelBtn = mountEl.findAll((el) => el.getAttribute('data-orca-cancel') !== null)[0];
     assert.equal(cancelBtn.disabled, true, 'Cancel DAG must be disabled for failed DAGs');
 
-    // Select rejected node n2 -> inspector shows error, decided_by, note, and Retry Node button (A52B-04)
+    // Select rejected node n2 -> inspector shows error exactly once, decided_by, note, and Retry Node button (A52B-04)
     const n2SelectBtn = mountEl.findAll((el) => el.getAttribute('data-orca-node-select') === 'n2')[0];
     n2SelectBtn.dispatch('click');
-    const errEl = mountEl.findAll((el) => el.getAttribute('data-orca-node-error') === 'n2')[0];
-    assert.ok(errEl && errEl.textContent.includes('Adjust b-parameter range'));
-    // Finding 8: exactly ONE [data-orca-node-error] alert is rendered per failed/rejected node (no duplicate)
     const nodeErrEls = mountEl.findAll((el) => el.getAttribute('data-orca-node-error') === 'n2');
     assert.equal(nodeErrEls.length, 1, 'must render exactly one node error alert without duplicate');
+    assert.ok(nodeErrEls[0].textContent.includes('Adjust b-parameter range'));
     const metaEl = mountEl.findAll((el) => el.getAttribute('data-orca-gate-decision-meta') === 'n2')[0];
     assert.ok(metaEl && metaEl.textContent.includes('reviewer') && metaEl.textContent.includes('Adjust b-parameter range'));
 
@@ -1253,8 +1251,8 @@ describe('AstroOrcaPanel (Phase C3 Visual Science DAG Studio)', () => {
     // 2. estimateGateResourceImpact uses downstream slurm_spec cpus/walltime/partition (Finding 3)
     const gateEst = estimateGateResourceImpact(slurmDag, slurmDag.nodes[0]);
     assert.equal(gateEst.slurmPartition, 'public');
-    assert.equal(gateEst.cpuHours, 129.5);
-    assert.equal(gateEst.cpuHoursLabel, '129.5 CPU-h');
+    assert.equal(gateEst.cpuHours, 131);
+    assert.equal(gateEst.cpuHoursLabel, '131.0 CPU-h');
 
     // 3. refreshNodeSlurmStatus triggers panel.refresh() on terminal transition + cancelActiveDag works while runActiveDag is busy
     let currentDag: WorkflowDag = slurmDag;
@@ -1326,8 +1324,8 @@ describe('AstroOrcaPanel (Phase C3 Visual Science DAG Studio)', () => {
     await panel.refresh();
 
     // Simulated badges rendered on DAG header & artifact (Finding 3)
-    const modeBadge = mountEl.findAll((el) => el.getAttribute('data-orca-execution-mode-badge') === 'simulated')[0];
-    assert.ok(modeBadge && modeBadge.textContent === 'Simulated');
+    const simModeBadge = mountEl.findAll((el) => el.getAttribute('data-orca-execution-mode-badge') === 'simulated')[0];
+    assert.ok(simModeBadge && simModeBadge.textContent === '[SIMULATED]');
     const artModeBadge = mountEl.findAll((el) => el.getAttribute('data-orca-artifact-mode-badge') === 'simulated')[0];
     assert.ok(artModeBadge && artModeBadge.textContent.includes('Simulated'));
 
@@ -1353,5 +1351,160 @@ describe('AstroOrcaPanel (Phase C3 Visual Science DAG Studio)', () => {
     assert.equal(panel.getDags()[0].status, 'completed');
 
     panel.destroy();
+  });
+
+  it('preserves execution_target, slurm_spec, and execution_mode on fork, uses slurm_spec in gate estimates, and aligns isSlurmTargetedNode', () => {
+    const slurmDag: WorkflowDag = {
+      id: 'dag-jwst-1',
+      name: 'JWST High-z Pipeline',
+      description: 'Test Slurm fork and resource estimation',
+      execution_mode: 'live',
+      status: 'waiting_approval',
+      worker_state: 'waiting_approval',
+      topological_order: ['galapy-dsps-sed', 'prospector-posterior'],
+      ready_nodes: [],
+      execution_log: [],
+      created_at_ms: 1_700_000_000_000,
+      updated_at_ms: 1_700_000_001_000,
+      edges: [{ from: 'galapy-dsps-sed', to: 'prospector-posterior', artifact_key: 'sed_priors' }],
+      nodes: [
+        {
+          id: 'galapy-dsps-sed',
+          label: 'GalaPy / DSPS SED',
+          tool: 'galapy_dsps',
+          role: 'SED Worker',
+          description: 'Forward SED grid',
+          params: {},
+          execution_target: 'local',
+          slurm_spec: {
+            partition: 'public',
+            cpus: 4,
+            mem_gb: 16,
+            gpus: 0,
+            walltime: '01:00:00',
+            toolkit: 'custom_python',
+          },
+          status: 'pending_approval',
+          worker_state: 'waiting_approval',
+          approval_gate: { required: true, prompt: 'Verify SED priors', status: 'pending' },
+          input_artifacts: [],
+        },
+        {
+          id: 'prospector-posterior',
+          label: 'Prospector Posterior',
+          tool: 'prospector',
+          role: 'Sampler',
+          description: 'Nested sampling on Slurm',
+          params: { sampler: 'dynesty' },
+          execution_target: 'slurm',
+          slurm_spec: {
+            partition: 'public',
+            cpus: 16,
+            mem_gb: 48,
+            gpus: 0,
+            walltime: '08:00:00',
+            toolkit: 'prospector',
+            nodes: 1,
+          },
+          status: 'pending',
+          worker_state: 'idle',
+          approval_gate: { required: true, prompt: 'Approve Slurm dispatch', status: 'pending' },
+          input_artifacts: [],
+        },
+      ],
+    };
+
+    // isSlurmTargetedNode must match backend semantics: only execution_target === 'slurm'
+    assert.equal(isSlurmTargetedNode(slurmDag.nodes[0]), false);
+    assert.equal(isSlurmTargetedNode(slurmDag.nodes[1]), true);
+
+    // buildForkSubgraphRequest preserves execution_target, slurm_spec, and execution_mode
+    const fork = buildForkSubgraphRequest(slurmDag, 'galapy-dsps-sed');
+    assert.ok(fork);
+    assert.equal(fork.execution_mode, 'live');
+    const forkedProspector = fork.nodes.find((n) => n.id === 'prospector-posterior');
+    assert.ok(forkedProspector);
+    assert.equal(forkedProspector.execution_target, 'slurm');
+    assert.equal(forkedProspector.slurm_spec?.cpus, 16);
+    assert.equal(forkedProspector.slurm_spec?.walltime, '08:00:00');
+    assert.equal(forkedProspector.slurm_spec?.partition, 'public');
+
+    // estimateGateResourceImpact incorporates prospector slurm_spec (16 CPUs * 8h = 128 CPU-h, partition 'public')
+    const estimate = estimateGateResourceImpact(slurmDag, slurmDag.nodes[1]);
+    assert.equal(estimate.cpuHours, 128.0);
+    assert.equal(estimate.slurmPartition, 'public');
+  });
+
+  it('wires execution_mode selection in instantiateTemplate and displays [SIMULATED]/[LIVE] mode badge', async () => {
+    const dom = installFakeDom();
+    const postedBodies: Array<Record<string, unknown>> = [];
+    const templates: DagTemplate[] = [
+      {
+        id: 'live-cgm-raycast-voigt-export',
+        name: 'Live CGM Pipeline',
+        domain: 'CGM',
+        description: 'Live pipeline',
+        default_execution_mode: 'live',
+        live_compatible: true,
+        nodes: [],
+        edges: [],
+      },
+    ];
+    const createdLiveDag: WorkflowDag = {
+      id: 'dag-live-1',
+      name: 'Live CGM Pipeline',
+      description: 'Live pipeline',
+      template_id: 'live-cgm-raycast-voigt-export',
+      execution_mode: 'live',
+      status: 'idle',
+      worker_state: 'idle',
+      nodes: [],
+      edges: [],
+      topological_order: [],
+      ready_nodes: [],
+      execution_log: [],
+      created_at_ms: 1_700_000_000_000,
+      updated_at_ms: 1_700_000_000_000,
+    };
+
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = String(input);
+      if (url.endsWith('/api/orchestrator/templates')) {
+        return new Response(JSON.stringify({ templates }), { status: 200 });
+      }
+      if (url.endsWith('/api/orchestrator/dags') && init?.method === 'POST') {
+        postedBodies.push(JSON.parse(String(init.body ?? '{}')) as Record<string, unknown>);
+        return new Response(JSON.stringify({ dag: createdLiveDag }), { status: 201 });
+      }
+      if (url.endsWith('/api/orchestrator/dags')) {
+        return new Response(JSON.stringify({ dags: [] }), { status: 200 });
+      }
+      return new Response(JSON.stringify({}), { status: 200 });
+    };
+
+    const mountEl = new FakeDomElement('div');
+    const panel = new AstroOrcaPanel({ apiBase: 'http://127.0.0.1:8790', fetchImpl });
+    panel.mount(mountEl as unknown as HTMLElement);
+    await panel.refresh();
+
+    const modeSelect = mountEl.findAll((el) => el.getAttribute('data-orca-execution-mode') !== null)[0];
+    assert.ok(modeSelect, 'execution_mode selector must be rendered');
+    modeSelect.value = 'live';
+    modeSelect.dispatch('change');
+
+    const createBtn = mountEl.findAll((el) => el.getAttribute('data-orca-instantiate') !== null)[0];
+    createBtn.dispatch('click');
+    await new Promise((r) => setTimeout(r, 10));
+
+    assert.equal(postedBodies.length, 1);
+    assert.equal(postedBodies[0].template_id, 'live-cgm-raycast-voigt-export');
+    assert.equal(postedBodies[0].execution_mode, 'live');
+
+    const modeBadge = mountEl.findAll((el) => el.getAttribute('data-orca-dag-mode') === 'live')[0];
+    assert.ok(modeBadge, 'active DAG must render [LIVE] mode badge');
+    assert.equal(modeBadge.textContent, '[LIVE]');
+
+    panel.destroy();
+    dom.restore();
   });
 });

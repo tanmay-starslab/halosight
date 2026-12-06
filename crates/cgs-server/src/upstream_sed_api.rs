@@ -343,6 +343,15 @@ fn engine_group(engine: &str) -> Option<&'static str> {
         .flatten()
 }
 
+/// Managed env a status package row belongs to: covers both run engines and posterior samplers.
+fn status_package_group(pkg: &str) -> Option<&'static str> {
+    let e = pkg.trim().to_ascii_lowercase();
+    (ALLOWED_SED_ENGINES.contains(&e.as_str())
+        || matches!(e.as_str(), "emcee" | "dynesty" | "nautilus"))
+    .then(|| crate::envs::group_for_toolkit(&e))
+    .flatten()
+}
+
 /// `python` is the interpreter and its managed env group (`None`: the default interpreter).
 async fn invoke_worker(
     (python_exe, group): (&str, Option<&str>),
@@ -541,12 +550,15 @@ pub async fn upstream_sed_status_handler(State(state): State<AppState>) -> Respo
     }
 }
 
-/// Rows of engines that run in an installed managed env describe that env; the engine list and
-/// count follow. Sampler rows stay those of the default interpreter.
+/// Rows of engines and samplers that run in an installed managed env describe that env; the
+/// engine list, sampler list, and installed count follow.
 async fn overlay_managed_status(state: &AppState, val: &mut serde_json::Value) {
-    let groups = state
-        .envs
-        .managed_groups(ALLOWED_SED_ENGINES.iter().copied());
+    let groups = state.envs.managed_groups(
+        ALLOWED_SED_ENGINES
+            .iter()
+            .copied()
+            .chain(["emcee", "dynesty", "nautilus"]),
+    );
     if groups.is_empty() {
         return;
     }
@@ -560,7 +572,7 @@ async fn overlay_managed_status(state: &AppState, val: &mut serde_json::Value) {
             &probe,
             g,
             ("packages", "name", "installed"),
-            engine_group,
+            status_package_group,
         );
     }
     let rows = val["packages"].as_array().cloned().unwrap_or_default();
@@ -576,6 +588,12 @@ async fn overlay_managed_status(state: &AppState, val: &mut serde_json::Value) {
                 Some("jwst_spectroscopy" | "sed_modeling" | "spectroscopy" | "cosmology_lensing")
             )
         })
+        .map(|p| p["name"].clone())
+        .collect();
+    val["samplers_available"] = rows
+        .iter()
+        .filter(installed)
+        .filter(|p| p["category"].as_str() == Some("sampler"))
         .map(|p| p["name"].clone())
         .collect();
 }
@@ -1162,5 +1180,96 @@ mod tests {
         let parsed: UpstreamSedRunResponse = serde_json::from_slice(&body).unwrap();
         assert_eq!(parsed.engine_mode, "analytical_preview");
         assert!(parsed.fallback_reason.is_some());
+    }
+
+    #[test]
+    fn status_package_group_maps_engines_and_samplers() {
+        assert_eq!(status_package_group("bagpipes"), Some("sed"));
+        assert_eq!(status_package_group("ppxf"), Some("ppxf"));
+        assert_eq!(status_package_group("nautilus"), Some("sed"));
+        assert_eq!(status_package_group("emcee"), Some("cgm"));
+        assert_eq!(status_package_group("dynesty"), Some("cgm"));
+        assert_eq!(status_package_group("unknown_pkg"), None);
+    }
+
+    #[tokio::test]
+    async fn run_endpoint_accepts_ppxf_and_nautilus_sampler() {
+        let app = test_app();
+        let payload = serde_json::json!({
+            "engine": "ppxf",
+            "sampler": "nautilus",
+            "force_analytical_preview": true,
+            "n_walkers": 12,
+            "n_steps": 40,
+            "seed": 42
+        })
+        .to_string();
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/upstream-sed/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let parsed: UpstreamSedRunResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed.engine, "ppxf");
+        assert_eq!(parsed.engine_mode, "analytical_preview");
+        assert!(parsed.fallback_reason.is_some());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn overlay_managed_status_updates_samplers_available_from_managed_sed_env() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-sed-overlay-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let envs_root = tmp.join("envs_root");
+        let env_name = "0123456789abcdef-fedcba9876543210";
+        let py_path = crate::envs::venv_python(&envs_root.join("envs/sed").join(env_name));
+        std::fs::create_dir_all(py_path.parent().unwrap()).unwrap();
+        std::fs::write(
+            &py_path,
+            r#"#!/bin/sh
+echo '{"python_version":"3.12.0","packages":[{"name":"bagpipes","display_name":"BAGPIPES","category":"sed_modeling","installed":true,"version":"1.2.0","install_command":"pip install bagpipes"},{"name":"nautilus","display_name":"nautilus","category":"sampler","installed":true,"version":"1.0.4","install_command":"pip install nautilus-sampler"},{"name":"emcee","display_name":"emcee","category":"sampler","installed":false,"version":null,"install_command":"pip install emcee"}],"installed_count":2,"total_count":3,"upstream_engines_available":["bagpipes"],"samplers_available":["nautilus"]}'
+"#,
+        )
+        .unwrap();
+        std::fs::set_permissions(&py_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(envs_root.join("envs/sed/current"), env_name).unwrap();
+
+        let state = AppState::new(tmp.clone(), tmp.join("ui"))
+            .with_envs_manager(crate::envs::EnvsManager::new(Some(envs_root), vec![]));
+
+        let mut val = serde_json::json!({
+            "python_version": "3.12.0",
+            "packages": [
+                {"name": "bagpipes", "display_name": "BAGPIPES", "category": "sed_modeling", "installed": false, "version": null, "install_command": "pip install bagpipes"},
+                {"name": "nautilus", "display_name": "nautilus", "category": "sampler", "installed": false, "version": null, "install_command": "pip install nautilus-sampler"},
+                {"name": "emcee", "display_name": "emcee", "category": "sampler", "installed": false, "version": null, "install_command": "pip install emcee"}
+            ],
+            "installed_count": 0,
+            "total_count": 3,
+            "upstream_engines_available": [],
+            "samplers_available": []
+        });
+
+        overlay_managed_status(&state, &mut val).await;
+        assert_eq!(val["installed_count"], 2);
+        assert_eq!(val["upstream_engines_available"], serde_json::json!(["bagpipes"]));
+        assert_eq!(val["samplers_available"], serde_json::json!(["nautilus"]));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
