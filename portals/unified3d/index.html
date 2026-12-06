@@ -9224,7 +9224,189 @@ function disposeStage() {
 window.addEventListener("pagehide", disposeStage);
 window.addEventListener("beforeunload", disposeStage);
 
-app.loadHostedCatalog().finally(() => {
+function isPreferLocalPacksEnabled() {
+  const param = qs.get("prefer_local");
+  if (param === "0" || param === "false") return false;
+  if (param === "1" || param === "true") return true;
+  try {
+    const raw = localStorage.getItem("cgs.offline.preferLocalPacks");
+    if (raw !== null && raw !== "") {
+      const norm = String(raw).trim().toLowerCase();
+      if (norm === "false" || norm === "0" || norm === "off") return false;
+      if (norm === "true" || norm === "1" || norm === "on") return true;
+    }
+  } catch {
+    // Fall back to offline-first default
+  }
+  return true;
+}
+
+function buildPackfileCandidateIds() {
+  const out = [];
+  const push = (val) => {
+    const t = typeof val === "string" ? val.trim() : "";
+    if (t && !out.includes(t)) out.push(t);
+  };
+  const objId = qs.get("object_id") || "";
+  const rawId = qs.get("raw_id") || "";
+  const suite = (qs.get("suite") || "").trim();
+  const stripped = objId.replace(/^(ism|cgm|icm|igm)-/i, "");
+  push(objId);
+  push(rawId);
+  const snaps = [];
+  for (const cand of [rawId, stripped, objId]) {
+    const t = (cand || "").trim();
+    if (t && !snaps.includes(t)) snaps.push(t);
+  }
+  if (suite) {
+    for (const s of snaps) {
+      push(`${suite}/${s}`);
+      push(`${suite}:${s}`);
+      push(`${suite}_${s}`);
+    }
+  }
+  if (objId.includes("/")) {
+    const idx = objId.indexOf("/");
+    const sim = objId.slice(0, idx), snap = objId.slice(idx + 1);
+    push(`${sim}:${snap}`);
+    push(`${sim}_${snap}`);
+  } else if (objId.includes(":")) {
+    const idx = objId.indexOf(":");
+    const sim = objId.slice(0, idx), snap = objId.slice(idx + 1);
+    push(`${sim}/${snap}`);
+    push(`${sim}_${snap}`);
+  }
+  return out;
+}
+
+async function discoverLocalPackfileForObject() {
+  if (mode !== "hosted" || !isPreferLocalPacksEnabled()) return null;
+  const candidateIds = buildPackfileCandidateIds();
+  if (!candidateIds.length) return null;
+  const objPriority = new Map();
+  candidateIds.forEach((id, i) => objPriority.set(id, i));
+  const collectEntries = (statusPayload, out) => {
+    if (!statusPayload?.offline_ready || !Array.isArray(statusPayload.files)) return [];
+    const truncated = [];
+    for (const file of statusPayload.files) {
+      if (!file || file.valid === false) continue;
+      if (Array.isArray(file.entries)) {
+        for (const e of file.entries) {
+          const prio = objPriority.get(e.object_id);
+          if (prio !== undefined) {
+            out.push({ ...e, pack: file.filename, objPriority: prio });
+          }
+        }
+      }
+      if (file.entries_truncated === true || (typeof file.entry_count === "number" && file.entry_count > (Array.isArray(file.entries) ? file.entries.length : 0))) {
+        truncated.push(file);
+      }
+    }
+    return truncated;
+  };
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), 1500);
+  try {
+    const res = await fetch("/api/packfile/status", { signal: ac.signal, credentials: "same-origin" });
+    if (!res.ok) return null;
+    const status = await res.json();
+    const matched = [];
+    const truncated = collectEntries(status, matched);
+    if (!matched.length && truncated.length > 0) {
+      const filtered = await Promise.all(
+        candidateIds.map(async (cid) => {
+          try {
+            const r = await fetch(`/api/packfile/status?object_id=${encodeURIComponent(cid)}`, { signal: ac.signal, credentials: "same-origin" });
+            return r.ok ? await r.json() : null;
+          } catch {
+            return null;
+          }
+        }),
+      );
+      for (const p of filtered) collectEntries(p, matched);
+    }
+    return matched.length ? { entries: matched } : null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function buildPackfileFallbackManifest(packSource) {
+  const halfBox = Math.max(1, Number(qs.get("box_size") || 400) * 0.5 || 200);
+  const levels = {};
+  const gasLevels = [];
+  const fields = {};
+  const FIELD_BOUNDS = {
+    nH: [-6.0, 0.5], density: [-6.0, 0.5], T: [3.5, 8.2], Z: [-3.0, 0.5],
+    HI: [-9.0, -1.5], MgII: [-12.0, -6.0], CIV: [-11.5, -6.5], OVI: [-11.0, -6.2],
+    NeVIII: [-11.8, -7.0], OVII: [-10.5, -5.8], OVIII: [-10.8, -6.0],
+  };
+  for (const e of packSource.entries) {
+    if (!Array.isArray(e.dims) || e.dims.length !== 3 || e.dims[0] !== e.dims[1] || e.dims[1] !== e.dims[2]) continue;
+    const lvlIdx = Number(e.level) || 0;
+    if (lvlIdx < 0 || lvlIdx > 4) continue;
+    const lk = `L${lvlIdx}`;
+    const n = e.dims[0];
+    const half_kpc = halfBox / Math.pow(4, lvlIdx);
+    if (!levels[lk]) {
+      levels[lk] = { half_kpc, n, voxel_kpc: (2 * half_kpc) / n, r_mask_kpc: lvlIdx === 0 ? half_kpc : null };
+      gasLevels.push(lk);
+    }
+    const fk = e.field === "density" ? "nH" : e.field;
+    if (fk === "stars" || fk === "gri" || fk === "rgba") continue;
+    const [vmin, vmax] = FIELD_BOUNDS[fk] || [-6.0, 0.5];
+    if (!fields[fk]) {
+      fields[fk] = { label: fk, units: "", kind: fk === "T" || fk === "Z" ? "mass_weighted" : "density", encoding: "log10-u8", vmin, vmax, cmap: "inferno", proj: { kind: "column", vmin: vmin - 1, vmax: vmax + 1 }, vol_window: [vmin, vmax], cubes: {} };
+    }
+    fields[fk].cubes[lk] = { vmin, vmax, raw_bytes: n * n * n, gz: { path: `gas/${lk}/${fk}.u8.gz` } };
+  }
+  gasLevels.sort();
+  if (!gasLevels.length || !Object.keys(fields).length) return null;
+  return {
+    schema: "tng50-viz/2",
+    created: new Date().toISOString(),
+    generator: { name: "cgspack1-local" },
+    galaxy: {
+      subhalo_id: app.config.galaxy.subhalo_id,
+      TNG_H: 0.6774,
+      R200c_kpc: app.config.galaxy.R200c_kpc,
+      center_kpc: [0, 0, 0],
+      Lhat: app.config.galaxy.Lhat,
+      xhat: app.config.galaxy.xhat,
+      yhat: app.config.galaxy.yhat,
+    },
+    frame: { name: "box", rows: [[1, 0, 0], [0, 1, 0], [0, 0, 1]] },
+    order: "x-fastest",
+    kernel: { name: "cgspack" },
+    encoding: { type: "log10-u8", empty: 0, q_min: 1, q_max: 255 },
+    formats: { gz: { ext: ".u8.gz" } },
+    levels,
+    gas: { levels: gasLevels, fields },
+    stars: { levels: [], bands: ["i", "r", "g"], display: { Q: 8, mu0: 21.5, balance: [1, 1, 1] }, cubes: {} },
+  };
+}
+
+Promise.allSettled([app.loadHostedCatalog(), discoverLocalPackfileForObject()]).then(async ([, packResult]) => {
+  if (cancelled) return;
+  const packSource = packResult.status === "fulfilled" ? packResult.value : null;
+  if (packSource) {
+    globalThis.__CGS_PACKFILE_SOURCE__ = packSource;
+  } else {
+    delete globalThis.__CGS_PACKFILE_SOURCE__;
+  }
+  let fallbackManifest = null;
+  if (packSource && mode === "hosted" && app.config.viz?.manifest_url) {
+    try {
+      const probeAc = new AbortController();
+      const probeTimer = setTimeout(() => probeAc.abort(), 3000);
+      const r = await fetch(app.config.viz.manifest_url, { signal: probeAc.signal }).finally(() => clearTimeout(probeTimer));
+      if (!r.ok) fallbackManifest = buildPackfileFallbackManifest(packSource);
+    } catch {
+      fallbackManifest = buildPackfileFallbackManifest(packSource);
+    }
+  }
   if (cancelled) return;
   const isEmbeddedStudio = Boolean(window.parent && window.parent !== window);
   if (isEmbeddedStudio) {
@@ -9233,6 +9415,7 @@ app.loadHostedCatalog().finally(() => {
   mount(root, app, {
     controls,
     viz: app.config.viz,
+    ...(fallbackManifest ? { manifest: fallbackManifest } : {}),
     species: qs.get("species") || "nH",
     suppressLodHud: isEmbeddedStudio,
   }).then((v) => {
@@ -9857,7 +10040,7 @@ window.addEventListener("message", (ev) => {
     const params = msg.params || {};
     const keys = [
       "mode", "viz_base", "manifest_url", "catalog_url", "galaxy_name",
-      "n", "object_id", "scale", "suite", "box_size", "r200c", "redshift", "species"
+      "n", "object_id", "raw_id", "prefer_local", "scale", "suite", "box_size", "r200c", "redshift", "mstar", "m200c", "species"
     ];
     for (const k of keys) {
       if (params[k] !== undefined && params[k] !== null && String(params[k]).length > 0) {
