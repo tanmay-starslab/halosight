@@ -81,6 +81,26 @@ export const COS_GRATING_RANGE_A: Readonly<Record<UvLsfId, readonly [number, num
   cos_g160m_lp4: [1420, 1782],
 };
 
+/** COS FUVB/FUVA detector segment gaps [A] inside each cenwave's tabulated range. */
+export const COS_SEGMENT_GAP_A: Readonly<Record<UvLsfId, readonly [number, number]>> = {
+  cos_g130m_lp4: [1274, 1310],
+  cos_g160m_lp4: [1580, 1617],
+};
+
+/** Whether observed wavelength `lambdaObsA` [A] falls inside this COS grating's table. */
+export function cosTableCovers(lsf: UvLsfId, lambdaObsA: number): boolean {
+  if (!Number.isFinite(lambdaObsA)) return false;
+  const [lo, hi] = COS_GRATING_RANGE_A[lsf];
+  return lambdaObsA >= lo && lambdaObsA <= hi;
+}
+
+/** Whether observed wavelength `lambdaObsA` [A] falls inside the COS FUVB/FUVA detector gap. */
+export function cosInSegmentGap(lsf: UvLsfId, lambdaObsA: number): boolean {
+  if (!Number.isFinite(lambdaObsA)) return false;
+  const [lo, hi] = COS_SEGMENT_GAP_A[lsf];
+  return lambdaObsA > lo && lambdaObsA < hi;
+}
+
 export const SALSA_FIXED_REASON = 'Fixed by the SALSA spectrum (instrument, R); Clear to adjust';
 export const LSF_OFF_REASON = 'LSF off in Settings';
 export const LSF_GAUSSIAN_REASON = 'Settings use a Gaussian LSF';

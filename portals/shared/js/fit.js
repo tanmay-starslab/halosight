@@ -270,7 +270,7 @@ export function decodeTNGS(arrayBuffer, keys = null) {
   const off = arrayBuffer instanceof ArrayBuffer ? 0 : arrayBuffer.byteOffset, len = arrayBuffer.byteLength;
   const dv = new DataView(buf, off, len);
   if (len < 8 || String.fromCharCode(dv.getUint8(0), dv.getUint8(1), dv.getUint8(2), dv.getUint8(3)) !== "TNGS") throw new Error("not a TNGS sightline binary");
-  const reg = new Set(keys || REGISTRY_KEYS), ver = dv.getUint8(4), nl = dv.getUint8(5), known = k => reg.has(k);
+  const reg = new Set(keys && keys.length > 0 ? keys : REGISTRY_KEYS), ver = dv.getUint8(4), nl = dv.getUint8(5), known = k => reg.has(k);
   const lines = {}, skipped = [];
   if (ver === 1) {
     const V1 = ["OVI", "HILyb", "CIII"]; if (nl !== 3) throw new Error(`TNGS v1: expected 3 lines, got ${nl}`);
@@ -283,9 +283,11 @@ export function decodeTNGS(arrayBuffer, keys = null) {
       if (!(Number.isFinite(lam0) && Number.isFinite(dlg) && Number.isFinite(rest))) throw new Error(`TNGS v1: line ${JSON.stringify(k)} has non-finite lam0, dlg or rest`);
       if (!(rest > 0 && dlg > 0)) throw new Error(`TNGS v1: line ${JSON.stringify(k)} has non-positive rest or dlg`);
       if (o + 2 * n > len) throw new Error("truncated TNGS binary");
+      const u0 = C_KMS * (lam0 / rest - 1), du = C_KMS * dlg / rest;
+      if (!(Number.isFinite(u0) && Number.isFinite(du) && du > 0)) throw new Error(`TNGS v1: line ${JSON.stringify(k)} produced invalid grid`);
       if (k === "HILyb" || !known(k)) skipped.push(k);
       else { const flux = new Float64Array(n); for (let i = 0; i < n; i++) flux[i] = dv.getUint16(o + 2 * i, true) / 65535;
-        lines[k] = {n, u0: C_KMS * (lam0 / rest - 1), du: C_KMS * dlg / rest, rest, flux}; }
+        lines[k] = {n, u0, du, rest, flux}; }
       o += 2 * n;
     }
     if (o !== len) throw new Error("trailing bytes in TNGS binary");
@@ -309,6 +311,7 @@ export function decodeTNGS(arrayBuffer, keys = null) {
     if (!(n >= 1 && n <= MAX_WEB_N)) throw new Error(`TNGS v2: line ${kq} has n ${n} outside 1..${MAX_WEB_N}`);
     if (!(Number.isFinite(u0) && Number.isFinite(du) && Number.isFinite(rest))) throw new Error(`TNGS v2: line ${kq} has a non-finite u0, du or rest`);
     if (!(du > 0)) throw new Error(`TNGS v2: line ${kq} has du ${du} <= 0`);
+    if (!(rest > 0)) throw new Error(`TNGS v2: line ${kq} has non-positive rest ${rest}`);
     if (o + 2 * n > len) throw new Error("truncated TNGS binary");
     if (!known(k)) skipped.push(k);
     else { const flux = new Float64Array(n); for (let i = 0; i < n; i++) flux[i] = dv.getUint16(o + 2 * i, true) / 65535; lines[k] = {n, u0, du, rest, flux}; }

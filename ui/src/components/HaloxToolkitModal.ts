@@ -5,6 +5,18 @@ import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { escapeHtml, formatSciUnicode } from '../utils/mathFormat';
 import { UI_SANS } from '../utils/typography';
 import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
+import {
+  TOOLKIT_UPLOAD_ACCEPT,
+  exportToolkitJson,
+  exportToolkitScript,
+  extractNumericPairs,
+  formatEngineProvenance,
+  parseUploadedToolkitFile,
+  probeToolkitEnvReady,
+  triggerToolkitEnvInstall,
+  type EngineProvenanceMode,
+  type UploadedToolkitDataset,
+} from '../lib/toolkitRealTools';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 export type HaloxMassDef = '200m' | '200c' | '500c' | 'vir';
@@ -483,6 +495,12 @@ export class HaloxToolkitModal {
   private req: HaloxToolkitRequest = { ...HALOX_DEFAULT_REQUEST };
   private result: HaloxToolkitResult | null = null;
   private bridgeStatus: HaloxBridgeStatus | null = null;
+  private activeEngineMode: EngineProvenanceMode = 'analytical_preview';
+  private envReady = false;
+  private upstreamVersion: string | null = null;
+  private upstreamResult: Record<string, unknown> | null = null;
+  private uploadedDataset: UploadedToolkitDataset | null = null;
+  private installBusy = false;
   private viewMode: 'hmf' | 'pk' = 'hmf';
   private isOpen = false;
   private resizeObservers: ResizeObserver[] = [];
@@ -524,7 +542,9 @@ export class HaloxToolkitModal {
             <p class="halox-subtitle">Tinker+08/10 HMF, linear bias b(M, z), Eisenstein-Hu P(k), Diemer-Joyce / Dutton-Maccio c(M, z), and analytic autodiff sensitivities</p>
           </div></div>
           <div class="halox-header-actions">
-            <span class="halox-badge" id="halox-bridge-badge" data-tooltip="Dual-Engine native Rust autodiff + optional Python/JAX halox bridge">Native Rust Autodiff</span>
+            <span class="halox-badge" id="halox-bridge-badge" data-tooltip="Analytical Preview active; probes managed jax env and halox package">Analytical Preview</span>
+            <button type="button" class="halox-btn" id="halox-install-env-btn" style="display:none;" data-tooltip="Install managed jax environment with JAX and halox">Install Managed Env (jax)</button>
+            <button type="button" class="halox-btn" id="halox-run-upstream-btn" style="display:none;" data-tooltip="Execute real upstream halox package in managed jax env">Run Upstream</button>
             <button type="button" class="halox-btn" id="halox-popout-btn" data-tooltip="Open halox in dedicated Studio workspace">Pop Out</button>
             <button type="button" class="halox-btn" id="halox-close-btn" data-tooltip="Close halox toolkit">Close</button>
           </div>
@@ -610,6 +630,15 @@ export class HaloxToolkitModal {
               <input id="halox-bao" type="checkbox" checked />
               Include Eisenstein-Hu BAO Wiggles
             </label>
+            <div class="halox-field">
+              <label for="halox-upload-input">User HMF / Power Spectrum Data</label>
+              <input id="halox-upload-input" type="file" accept="${TOOLKIT_UPLOAD_ACCEPT}" style="display:none;" />
+              <div style="display:flex;gap:6px;">
+                <button type="button" class="halox-btn" id="halox-upload-btn" style="flex:1;" data-tooltip="Upload CSV, TSV, JSON, FITS, or HDF5 halo mass function or P(k) measurements">Upload CSV / FITS / JSON / HDF5</button>
+                <button type="button" class="halox-btn" id="halox-upload-clear" style="display:none;" data-tooltip="Clear uploaded dataset">Clear</button>
+              </div>
+              <span id="halox-upload-status" style="font-size:0.72rem;color:var(--text-secondary, #cbd5e1);">No user dataset loaded</span>
+            </div>
             <button type="button" class="halox-btn halox-btn-primary" id="halox-run-btn" data-tooltip="Compute HMF, bias, concentration, and autodiff sensitivities">Run halox Solver</button>
             <div class="halox-export-row">
               <button type="button" class="halox-btn" id="halox-csv-btn" data-tooltip="Download mass table as CSV">CSV</button>
@@ -701,6 +730,30 @@ export class HaloxToolkitModal {
       void this.runSolver();
     });
 
+    this.q('#halox-install-env-btn')?.addEventListener('click', () => {
+      void this.installManagedEnv();
+    });
+
+    this.q('#halox-run-upstream-btn')?.addEventListener('click', () => {
+      this.readInputsIntoRequest();
+      void this.runUpstreamSolver();
+    });
+
+    const uploadInput = this.q<HTMLInputElement>('#halox-upload-input');
+    this.q('#halox-upload-btn')?.addEventListener('click', () => {
+      uploadInput?.click();
+    });
+    uploadInput?.addEventListener('change', () => {
+      const file = uploadInput.files?.[0];
+      if (file) void this.handleUploadedFile(file);
+      uploadInput.value = '';
+    });
+    this.q('#halox-upload-clear')?.addEventListener('click', () => {
+      this.uploadedDataset = null;
+      this.syncUploadUi();
+      this.renderPlots();
+    });
+
     this.q('#halox-toggle-pk-btn')?.addEventListener('click', () => {
       this.viewMode = this.viewMode === 'hmf' ? 'pk' : 'hmf';
       const btn = this.q<HTMLButtonElement>('#halox-toggle-pk-btn');
@@ -721,15 +774,31 @@ export class HaloxToolkitModal {
     });
     this.q('#halox-json-btn')?.addEventListener('click', () => {
       if (!this.result) return;
-      downloadTextFile(
-        JSON.stringify(this.result, null, 2),
+      const prov = this.currentProvenance();
+      exportToolkitJson(
         `halox_${this.result.preset_id}.json`,
-        'application/json;charset=utf-8',
+        {
+          toolkit: 'halox',
+          engine_mode: prov.mode,
+          engine_label: prov.badgeText,
+          env_group: 'jax',
+          upstream_version: this.upstreamVersion ?? this.bridgeStatus?.halox_version ?? null,
+          uploaded_file: this.uploadedDataset?.filename ?? null,
+          uploaded_rows: this.uploadedDataset?.rowCount ?? 0,
+        },
+        this.req,
+        {
+          analytical_preview: this.result,
+          upstream: this.upstreamResult,
+        },
       );
     });
     this.q('#halox-py-btn')?.addEventListener('click', () => {
       if (!this.result) return;
-      downloadTextFile(this.result.run_halox_py, 'run_halox.py', 'text/x-python;charset=utf-8');
+      const note = this.uploadedDataset
+        ? `# Uploaded user dataset: ${this.uploadedDataset.summary}\n`
+        : '';
+      exportToolkitScript('run_halox.py', `${note}${this.result.run_halox_py}`);
     });
     this.q('#halox-bib-btn')?.addEventListener('click', () => {
       if (!this.result) return;
@@ -853,28 +922,151 @@ export class HaloxToolkitModal {
     this.root.remove();
   }
 
+  private currentProvenance() {
+    const installed = Boolean(this.bridgeStatus?.halox_available || this.envReady);
+    return formatEngineProvenance({
+      toolkitName: 'halox',
+      packageLabel: 'halox',
+      envGroup: 'jax',
+      activeMode: this.activeEngineMode,
+      upstreamInstalled: installed,
+      upstreamVersion: this.upstreamVersion ?? this.bridgeStatus?.halox_version ?? null,
+      upstreamPrefix: 'Real Upstream',
+    });
+  }
+
+  private renderBridgeBadge(): void {
+    const prov = this.currentProvenance();
+    const badge = this.q<HTMLElement>('#halox-bridge-badge');
+    const installBtn = this.q<HTMLButtonElement>('#halox-install-env-btn');
+    const upstreamBtn = this.q<HTMLButtonElement>('#halox-run-upstream-btn');
+    if (badge) {
+      badge.textContent = prov.badgeText;
+      badge.dataset.tooltip = prov.tooltip;
+    }
+    if (installBtn) {
+      installBtn.style.display = prov.installVisible ? 'inline-block' : 'none';
+      installBtn.textContent = prov.installLabel;
+    }
+    if (upstreamBtn) {
+      upstreamBtn.style.display = prov.upstreamInstalled ? 'inline-block' : 'none';
+    }
+  }
+
+  private async handleUploadedFile(file: File): Promise<void> {
+    const statusEl = this.q<HTMLElement>('#halox-upload-status');
+    const barEl = this.q<HTMLElement>('#halox-status');
+    try {
+      const ds = await parseUploadedToolkitFile(file);
+      this.uploadedDataset = ds;
+      this.syncUploadUi();
+      if (barEl) barEl.textContent = `Loaded ${ds.summary}`;
+      this.renderPlots();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (statusEl) statusEl.textContent = `Upload error: ${msg}`;
+    }
+  }
+
+  private syncUploadUi(): void {
+    const st = this.q<HTMLElement>('#halox-upload-status');
+    const clr = this.q<HTMLButtonElement>('#halox-upload-clear');
+    if (st) st.textContent = this.uploadedDataset ? this.uploadedDataset.summary : 'No user dataset loaded';
+    if (clr) clr.style.display = this.uploadedDataset ? 'inline-block' : 'none';
+  }
+
+  private async installManagedEnv(): Promise<void> {
+    if (this.installBusy) return;
+    this.installBusy = true;
+    const btn = this.q<HTMLButtonElement>('#halox-install-env-btn');
+    const statusEl = this.q<HTMLElement>('#halox-status');
+    if (btn) btn.disabled = true;
+    const res = await triggerToolkitEnvInstall({
+      envGroup: 'jax',
+      onProgress: (txt) => {
+        if (statusEl) statusEl.textContent = `Installing jax env: ${txt.slice(0, 80)}`;
+      },
+    });
+    this.installBusy = false;
+    if (btn) btn.disabled = false;
+    if (res.ok) {
+      if (statusEl) statusEl.textContent = 'Managed jax environment installed. Probing halox...';
+      await this.fetchBridgeStatus();
+    } else {
+      if (statusEl) statusEl.textContent = `Managed env install failed: ${res.error ?? 'Unknown error'}`;
+      this.renderBridgeBadge();
+    }
+  }
+
+  private async runUpstreamSolver(): Promise<void> {
+    const statusEl = this.q<HTMLElement>('#halox-status');
+    if (statusEl) statusEl.textContent = 'Running real upstream halox HMF solver in managed jax env...';
+    try {
+      const resp = await fetch(`${API_BASE}/api/upstream-dynamics/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          engine: 'halox',
+          workflow: 'hmf',
+          cosmology: {
+            z: this.req.redshift,
+            log10_m_min: this.req.log10_m_min,
+            log10_m_max: this.req.log10_m_max,
+            n_mass_bins: this.req.n_mass_bins,
+            hmf_model: this.req.hmf_model,
+            mdef: this.req.mdef,
+          },
+        }),
+      });
+      const data = (await resp.json()) as {
+        engine_mode?: string;
+        package_versions?: Record<string, string | null>;
+        fallback_reason?: string | null;
+        hmf_rows?: unknown[];
+        error?: string;
+      };
+      if (resp.ok && data.engine_mode === 'upstream') {
+        this.upstreamResult = data as Record<string, unknown>;
+        this.activeEngineMode = 'upstream';
+        this.upstreamVersion = data.package_versions?.halox ?? this.bridgeStatus?.halox_version ?? null;
+        this.renderBridgeBadge();
+        const rows = Array.isArray(data.hmf_rows) ? data.hmf_rows.length : 0;
+        if (statusEl) statusEl.textContent = `Upstream halox executed (${rows} HMF mass bins)`;
+      } else {
+        this.activeEngineMode = 'analytical_preview';
+        this.renderBridgeBadge();
+        if (statusEl) {
+          statusEl.textContent =
+            data.fallback_reason ?? data.error ?? 'Upstream halox unavailable; Analytical Preview active';
+        }
+      }
+    } catch (err) {
+      this.activeEngineMode = 'analytical_preview';
+      this.renderBridgeBadge();
+      if (statusEl) {
+        statusEl.textContent = `Upstream halox error: ${err instanceof Error ? err.message : String(err)}`;
+      }
+    }
+  }
+
   private async fetchBridgeStatus(): Promise<void> {
     if (this.destroyed) return;
     this.statusAbortController?.abort();
     const controller = new AbortController();
     this.statusAbortController = controller;
     try {
-      const resp = await fetch(`${API_BASE}/api/toolkits/halox/status`, {
-        signal: controller.signal,
-      });
-      if (this.destroyed || controller.signal.aborted || !resp.ok) return;
-      const status = (await resp.json()) as HaloxBridgeStatus;
+      const [resp, envReady] = await Promise.all([
+        fetch(`${API_BASE}/api/toolkits/halox/status`, { signal: controller.signal }),
+        probeToolkitEnvReady('jax', { signal: controller.signal }),
+      ]);
       if (this.destroyed || controller.signal.aborted) return;
-      this.bridgeStatus = status;
-      const badge = this.q<HTMLElement>('#halox-bridge-badge');
-      if (badge && this.bridgeStatus) {
-        badge.textContent =
-          this.bridgeStatus.halox_available && this.bridgeStatus.jax_available
-            ? `JAX ${this.bridgeStatus.jax_version ?? ''} + halox Ready`
-            : 'Native Rust Autodiff';
+      this.envReady = envReady;
+      if (resp.ok) {
+        this.bridgeStatus = (await resp.json()) as HaloxBridgeStatus;
       }
+      this.renderBridgeBadge();
     } catch {
-      // Keep native badge fallback
+      this.renderBridgeBadge();
     } finally {
       if (this.statusAbortController === controller) {
         this.statusAbortController = null;
@@ -906,6 +1098,8 @@ export class HaloxToolkitModal {
         return;
       }
       this.result = data as HaloxToolkitResult;
+      this.activeEngineMode = 'analytical_preview';
+      this.renderBridgeBadge();
       this.updateKpis();
       this.renderPlots();
       if (statusEl) {
@@ -1088,6 +1282,7 @@ export class HaloxToolkitModal {
       if (!f) return;
       this.drawSeries(f.ctx, xs, yNw, xMin, xMax, yMin, yMax, f.padL, f.padT, f.plotW, f.plotH, th.cSecondary, true);
       this.drawSeries(f.ctx, xs, yBao, xMin, xMax, yMin, yMax, f.padL, f.padT, f.plotW, f.plotH, th.cPrimary, false);
+      this.drawUploadedOverlay(f, ['log10_k', 'k_h_mpc', 'k'], ['log10_pk_z', 'log10_pk', 'pk_z', 'pk'], xMin, xMax, yMin, yMax, th.cWarn, true);
       f.ctx.fillStyle = th.text;
       f.ctx.textAlign = 'right';
       f.ctx.fillText('EH98 BAO (solid) / No-wiggle (dashed)', f.padL + f.plotW - 6, f.padT + 14);
@@ -1115,9 +1310,45 @@ export class HaloxToolkitModal {
     if (!f) return;
     this.drawSeries(f.ctx, xs, y08, xMin, xMax, yMin, yMax, f.padL, f.padT, f.plotW, f.plotH, th.cPrimary, false);
     this.drawSeries(f.ctx, xs, y10, xMin, xMax, yMin, yMax, f.padL, f.padT, f.plotW, f.plotH, th.cSecondary, true);
+    this.drawUploadedOverlay(f, ['log10_mass', 'log10_m', 'log_m', 'mass'], ['log10_dn_dlnm_primary', 'dn_dlnm', 'hmf', 'dn_dlog10m'], xMin, xMax, yMin, yMax, th.cWarn, true);
     f.ctx.fillStyle = th.text;
     f.ctx.textAlign = 'right';
     f.ctx.fillText('Tinker+08 (solid) / Tinker+10 (dashed)', f.padL + f.plotW - 6, f.padT + 14);
+  }
+
+  private drawUploadedOverlay(
+    f: { ctx: CanvasRenderingContext2D; padL: number; padT: number; plotW: number; plotH: number },
+    xCandidates: readonly string[],
+    yCandidates: readonly string[],
+    xMin: number,
+    xMax: number,
+    yMin: number,
+    yMax: number,
+    color: string,
+    takeLogIfPositive = false,
+  ): void {
+    if (!this.uploadedDataset || this.uploadedDataset.rows.length === 0) return;
+    const pairs = extractNumericPairs(this.uploadedDataset, xCandidates, yCandidates);
+    if (!pairs) return;
+    f.ctx.save();
+    f.ctx.fillStyle = color;
+    for (let i = 0; i < pairs.xs.length; i += 1) {
+      let xv = pairs.xs[i];
+      let yv = pairs.ys[i];
+      if (takeLogIfPositive && !pairs.xCol.toLowerCase().includes('log') && xv > 0) {
+        xv = Math.log10(xv);
+      }
+      if (takeLogIfPositive && !pairs.yCol.toLowerCase().includes('log') && yv > 0) {
+        yv = Math.log10(yv);
+      }
+      if (xv < xMin || xv > xMax || yv < yMin || yv > yMax) continue;
+      const px = f.padL + ((xv - xMin) / Math.max(1e-9, xMax - xMin)) * f.plotW;
+      const py = f.padT + (1 - (yv - yMin) / Math.max(1e-9, yMax - yMin)) * f.plotH;
+      f.ctx.beginPath();
+      f.ctx.arc(px, py, 3.5, 0, Math.PI * 2);
+      f.ctx.fill();
+    }
+    f.ctx.restore();
   }
 
   private renderBiasAndConcPlot(): void {
