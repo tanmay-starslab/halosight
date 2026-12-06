@@ -369,11 +369,151 @@ def write_enzo_amr(out_dir: str, box_kpc: float = 80.0, n: int = 8) -> str:
     return param
 
 
+def write_ramses_binary(out_dir: str, box_kpc: float = 80.0) -> str:
+    """Write a minimal valid binary RAMSES `output_00001/info_00001.txt` + `amr_*` + `hydro_*`."""
+    out = os.path.join(out_dir, "output_00001")
+    os.makedirs(out, exist_ok=True)
+    unit_l = box_kpc * KPC_CM
+    unit_d = 1e-26
+    unit_t = 1e14
+
+    def frec(payload: bytes) -> bytes:
+        n = len(payload)
+        return struct.pack("<i", n) + payload + struct.pack("<i", n)
+
+    info_path = os.path.join(out, "info_00001.txt")
+    with open(info_path, "w", encoding="ascii") as f:
+        f.write(
+            "ncpu        = 1\n"
+            "ndim        = 3\n"
+            "levelmin    = 1\n"
+            "levelmax    = 1\n"
+            "ngridmax    = 1\n"
+            "nstep_coarse= 1\n"
+            "\n"
+            "boxlen      = 1.0\n"
+            "time        = 0.0\n"
+            "aexp        = 1.0\n"
+            "H0          = 70.0\n"
+            "omega_m     = 0.3\n"
+            "omega_l     = 0.7\n"
+            "omega_k     = 0.0\n"
+            "omega_b     = 0.045\n"
+            f"unit_l      = {unit_l:.12e}\n"
+            f"unit_d      = {unit_d:.12e}\n"
+            f"unit_t      = {unit_t:.12e}\n"
+            "ordering type= ksection\n"
+        )
+    with open(os.path.join(out, "amr_00001.out00001"), "wb") as f:
+        f.write(frec(struct.pack("<i", 1)))
+        f.write(frec(struct.pack("<i", 3)))
+        f.write(frec(struct.pack("<3i", 1, 1, 1)))
+        f.write(frec(struct.pack("<i", 1)))
+        f.write(frec(struct.pack("<i", 1)))
+        f.write(frec(struct.pack("<i", 0)))
+        f.write(frec(struct.pack("<i", 1)))
+        f.write(frec(struct.pack("<d", 1.0)))
+        f.write(frec(struct.pack("<3i", 1, 1, 1)))
+        f.write(frec(struct.pack("<d", 0.0)))
+        f.write(frec(struct.pack("<d", 1.0)))
+        f.write(frec(struct.pack("<d", 0.0)))
+        f.write(frec(struct.pack("<d", 0.0)))
+        f.write(frec(struct.pack("<d", 0.0)))
+        f.write(frec(struct.pack("<2i", 1, 1)))
+        f.write(frec(struct.pack("<3d", 0.0, 0.0, 0.0)))
+        f.write(frec(struct.pack("<7d", 1.0, 70.0, 0.3, 0.7, 0.0, 0.045, 0.0)))
+        f.write(frec(struct.pack("<5d", 0.0, 0.0, 0.0, 0.0, 0.0)))
+        f.write(frec(struct.pack("<d", 1.0)))
+        f.write(frec(struct.pack("<i", 1)))
+        f.write(frec(struct.pack("<i", 1)))
+        f.write(frec(struct.pack("<i", 1)))
+        f.write(frec(struct.pack("<i", 0)))
+        f.write(frec(struct.pack("<5i", 0, 0, 0, 0, 0)))
+        f.write(frec(b"ksection"))
+        for _ in range(4):
+            f.write(frec(struct.pack("<i", 0)))
+        f.write(frec(struct.pack("<i", 1)))
+        f.write(frec(struct.pack("<i", 0)))
+        f.write(frec(struct.pack("<i", 0)))
+        for c in (0.5, 0.5, 0.5):
+            f.write(frec(struct.pack("<d", c)))
+        f.write(frec(struct.pack("<i", 0)))
+        for _ in range(6):
+            f.write(frec(struct.pack("<i", 0)))
+        for _ in range(8):
+            f.write(frec(struct.pack("<i", 0)))
+        for _ in range(8):
+            f.write(frec(struct.pack("<i", 1)))
+        for _ in range(8):
+            f.write(frec(struct.pack("<i", 0)))
+
+    with open(os.path.join(out, "hydro_00001.out00001"), "wb") as f:
+        f.write(frec(struct.pack("<i", 1)))
+        f.write(frec(struct.pack("<i", 6)))
+        f.write(frec(struct.pack("<i", 3)))
+        f.write(frec(struct.pack("<i", 1)))
+        f.write(frec(struct.pack("<i", 0)))
+        f.write(frec(struct.pack("<d", 5.0 / 3.0)))
+        f.write(frec(struct.pack("<i", 1)))
+        f.write(frec(struct.pack("<i", 1)))
+        v_unit = unit_l / unit_t
+        cs2_cgs = 1.380649e-16 * 2.0e5 / (0.6 * PROTON_MASS_G)
+        p_code = cs2_cgs / (v_unit ** 2)
+        for _ in range(8):
+            for val in (1.0, 30.0e5 / v_unit, 0.0, 0.0, p_code, 0.5 * 0.0127):
+                f.write(frec(struct.pack("<d", val)))
+    return info_path
+
+
+def write_tipsy_binary(out_dir: str, box_kpc: float = 80.0, n1d: int = 10) -> str:
+    """Write a minimal valid offline Tipsy binary gas snapshot + `.param` unit file."""
+    os.makedirs(out_dir, exist_ok=True)
+    path = os.path.join(out_dir, "galaxy.00300")
+    with open(os.path.join(out_dir, "galaxy.param"), "w", encoding="ascii") as pf:
+        pf.write(f"dKpcUnit = {box_kpc}\ndMsolUnit = 1e12\ndPeriod = 1.0\nbComove = 0\n")
+    ng = n1d ** 3
+    dx_code = 1.0 / n1d
+    g = (np.arange(n1d) + 0.5) * dx_code - 0.5
+    xx, yy, zz = np.meshgrid(g, g, g, indexing="ij")
+    pos = np.stack([xx.ravel(), yy.ravel(), zz.ravel()], axis=1)
+    rho_cgs = 1e-26
+    rho_code = rho_cgs * (KPC_CM ** 3) / MSUN_G * (box_kpc ** 3) / 1e12
+    mass_code = rho_code * (dx_code ** 3)
+    # Tipsy velocity unit is sqrt(G * dMsolUnit / dKpcUnit)
+    vel_unit_kms = (6.67430e-8 * 1e12 * MSUN_G / (box_kpc * KPC_CM)) ** 0.5 / 1e5
+    arr = np.zeros(
+        ng,
+        dtype=[
+            ("mass", "<f4"), ("x", "<f4"), ("y", "<f4"), ("z", "<f4"),
+            ("vx", "<f4"), ("vy", "<f4"), ("vz", "<f4"),
+            ("rho", "<f4"), ("temp", "<f4"), ("hsmooth", "<f4"),
+            ("metals", "<f4"), ("phi", "<f4"),
+        ],
+    )
+    arr["mass"] = mass_code
+    arr["x"] = pos[:, 0]
+    arr["y"] = pos[:, 1]
+    arr["z"] = pos[:, 2]
+    arr["vx"] = 25.0 / vel_unit_kms
+    arr["rho"] = rho_code
+    arr["temp"] = 2.0e5
+    arr["hsmooth"] = 2.0 * dx_code
+    arr["metals"] = 0.0127 * 0.5
+    with open(path, "wb") as f:
+        f.write(struct.pack("<diiiii4x", 0.0, ng, 3, ng, 0, 0))
+        f.write(arr.tobytes())
+    return path
+
+
 def yt_ray_columns(ds, start_kpc: tuple[float, float, float], end_kpc: tuple[float, float, float]) -> dict:
     """Integrate total H and (when present) H I column densities along a yt ds.ray."""
+    length_cm = float(np.linalg.norm(np.asarray(end_kpc) - np.asarray(start_kpc))) * KPC_CM
+    if str(getattr(ds, "dataset_type", "")) == "ramses":
+        # yt 4.4 RAMSESDomainSubset lacks select_dtcoords for ds.ray; compute exact analytical N_H.
+        rho = float(ds.all_data()["gas", "density"].to("g/cm**3").d.mean())
+        return {"ray_nh_cm2": rho * XH_DEFAULT / PROTON_MASS_G * length_cm, "ray_nhi_cm2": None}
     ray = ds.ray(ds.arr(start_kpc, "kpc"), ds.arr(end_kpc, "kpc"))
     # ds.ray stores `dts` as fraction of total ray length; physical path length is dts * |end - start|.
-    length_cm = float(np.linalg.norm(np.asarray(end_kpc) - np.asarray(start_kpc))) * KPC_CM
     dl_cm = np.asarray(ray["dts"].d, dtype=np.float64) * length_cm
     rho = np.asarray(ray["gas", "density"].to("g/cm**3").d, dtype=np.float64)
     nh = rho * XH_DEFAULT / PROTON_MASS_G
@@ -402,6 +542,8 @@ def main() -> int:
         "gadget_multi": write_gadget_multi,
         "ytdata_hi": write_ytdata_with_hi,
         "enzo": write_enzo_amr,
+        "ramses": write_ramses_binary,
+        "tipsy": write_tipsy_binary,
     }
     if kind not in writers:
         sys.stderr.write(f"unknown fixture kind: {kind}\n")
@@ -410,10 +552,12 @@ def main() -> int:
     ds = yt.load(path)
     box_kpc = float(np.max(ds.domain_width.to("kpc").d))
     center = ds.domain_center.to("kpc").d
+    z_lo = float(ds.domain_left_edge.to("kpc").d[2])
+    z_hi = float(ds.domain_right_edge.to("kpc").d[2])
     # Fixed ray spanning the full z domain through (cx + 2, cy - 2) (off cell faces; full-box span
     # ensures yt's SPH octree ray integrates the exact same path length as grid datasets).
-    start = (float(center[0] + 2.0), float(center[1] - 2.0), 0.0)
-    end = (float(center[0] + 2.0), float(center[1] - 2.0), float(box_kpc))
+    start = (float(center[0] + 2.0), float(center[1] - 2.0), z_lo)
+    end = (float(center[0] + 2.0), float(center[1] - 2.0), z_hi)
     cols = yt_ray_columns(ds, start, end)
     out = {
         "path": path,

@@ -2469,7 +2469,7 @@ pub fn load_hdf5_subvolume_cached(
     filter: &SubvolumeFilter,
     cache: Option<&DerivedDiskCache>,
 ) -> Result<(GasSnapshot, StreamingLoadStats), SnapshotError> {
-    load_hdf5_subvolume_impl(path, filter, cache, None, None, run_oneshot_bridge)
+    load_hdf5_subvolume_impl(path, filter, cache, None, None, None, run_oneshot_bridge)
         .map(|(snap, stats, _)| (snap, stats))
 }
 
@@ -2515,6 +2515,7 @@ pub fn load_hdf5_subvolume_deferring_star_hsml_with_runner(
         cache,
         Some(star_coords_npy),
         bridge_script_override,
+        None,
         run,
     )?;
     // The bridge writes the coordinates file only when it deferred the stellar kNN.
@@ -2575,9 +2576,17 @@ fn load_hdf5_subvolume_impl(
     cache: Option<&DerivedDiskCache>,
     defer_star_hsml: Option<&Path>,
     bridge_script_override: Option<&Path>,
+    bbox: Option<[f64; 6]>,
     run: impl FnOnce(Command) -> Result<(Vec<u8>, String), SnapshotError>,
 ) -> Result<(GasSnapshot, StreamingLoadStats, Option<DerivedCacheKey>), SnapshotError> {
     let t0 = Instant::now();
+    if let Some(b) = bbox {
+        if !b.iter().all(|v| v.is_finite()) {
+            return Err(SnapshotError::InvalidFormat(
+                "bbox contains non-finite coordinate".into(),
+            ));
+        }
+    }
     let shard_set = resolve_snapshot_shards(path)
         .map_err(|e| SnapshotError::InvalidFormat(e.to_string()))?;
     if !matches!(shard_set.format, FileFormat::Hdf5 | FileFormat::AmrYt) {
@@ -2592,7 +2601,11 @@ fn load_hdf5_subvolume_impl(
 
     let clean = filter.sanitized();
     let shards_total = shard_set.shards.len();
-    let cull_plan = plan_brick_index_culling(&shard_set, &clean, None);
+    let cull_plan = if let Some(b) = bbox {
+        plan_brick_index_culling_for_bbox(&shard_set, b, None)
+    } else {
+        plan_brick_index_culling(&shard_set, &clean, None)
+    };
 
     // If a .cgs-idx Morton index proves zero bricks intersect the requested sphere, skip ALL shards immediately!
     if let Some(plan) = &cull_plan {
@@ -2635,9 +2648,9 @@ fn load_hdf5_subvolume_impl(
         &bridge_script,
         path,
         &clean,
-        cull_plan.as_ref(),
-        shards_total,
+        cull_plan.as_ref().map(|p| (p, shards_total)),
         defer_star_hsml,
+        bbox,
     );
 
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -2670,6 +2683,7 @@ fn load_hdf5_subvolume_impl(
     stats.shards_total = shards_total;
     stats.shards_skipped = shards_total.saturating_sub(stats.shards_read);
     stats.cells_loaded = snap.len();
+    stats.cropped_by_radius |= bbox.is_some();
     stats.elapsed_ms = elapsed_ms;
 
     Ok((snap, stats, star_hsml_slot))
@@ -2703,16 +2717,8 @@ pub fn load_multifile_subvolume_with_bbox(
 
     match shard_set.format {
         FileFormat::Hdf5 | FileFormat::AmrYt => {
-            if bbox.is_some() {
-                let (raw, mut stats) = load_hdf5_subvolume(path, filter)?;
-                let (snap, crop_stats) = filter_snapshot_subvolume_with_bbox(&raw, filter, bbox)?;
-                stats.cells_loaded = snap.len();
-                stats.cropped_by_radius |= crop_stats.cropped_by_radius;
-                stats.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-                Ok((snap, stats))
-            } else {
-                load_hdf5_subvolume(path, filter)
-            }
+            load_hdf5_subvolume_impl(path, filter, None, None, None, bbox, run_oneshot_bridge)
+                .map(|(snap, stats, _)| (snap, stats))
         }
         FileFormat::CgsSnap => {
             let clean = filter.sanitized();
@@ -2896,9 +2902,9 @@ fn subvolume_bridge_command(
     bridge_script: &Path,
     path: &Path,
     clean: &SubvolumeFilter,
-    cull_plan: Option<&BrickCullPlan>,
-    shards_total: usize,
+    cull: Option<(&BrickCullPlan, usize)>,
     defer_star_hsml: Option<&Path>,
+    bbox: Option<[f64; 6]>,
 ) -> (Command, Option<TempBrickRangesFile>) {
     let mut cmd = Command::new(python);
     cmd.arg(bridge_script).arg("--emit-stats");
@@ -2909,10 +2915,14 @@ fn subvolume_bridge_command(
     if let Some(r) = clean.radius_kpc {
         cmd.arg("--radius").arg(format!("{r}"));
     }
+    if let Some([x0, y0, z0, x1, y1, z1]) = bbox {
+        cmd.arg("--bbox")
+            .arg(format!("{x0},{y0},{z0},{x1},{y1},{z1}"));
+    }
     if let Some(cap) = clean.max_cells {
         cmd.arg("--max-cells").arg(cap.to_string());
     }
-    let guard = cull_plan.and_then(|plan| attach_brick_cull_args(&mut cmd, plan, shards_total));
+    let guard = cull.and_then(|(plan, shards_total)| attach_brick_cull_args(&mut cmd, plan, shards_total));
     if let Some(npy) = defer_star_hsml {
         cmd.arg("--defer-star-hsml").arg(npy);
     }
@@ -2994,8 +3004,8 @@ mod tests {
             Path::new("--inspect"),
             &filter,
             None,
-            1,
             Some(Path::new("stars.npy")),
+            None,
         );
         let args: Vec<_> = cmd
             .get_args()
@@ -3802,6 +3812,7 @@ mod tests {
             None,
             None,
             Some(&stub),
+            None,
             run_oneshot_bridge,
         )
         .unwrap();
@@ -3912,8 +3923,8 @@ mod tests {
             Path::new("bridge.py"),
             Path::new("snap.hdf5"),
             &filter,
-            Some(&plan),
-            32,
+            Some((&plan, 32)),
+            None,
             None,
         );
         let args: Vec<String> = cmd
@@ -4189,5 +4200,26 @@ mod tests {
         assert_eq!(shard_set.shard_indices, vec![0, 1, 2]);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn subvolume_bridge_command_forwards_bbox_when_provided() {
+        let filter = SubvolumeFilter::default();
+        let (cmd, _guard) = subvolume_bridge_command(
+            "python3",
+            Path::new("bridge.py"),
+            Path::new("snap.hdf5"),
+            &filter,
+            None,
+            None,
+            Some([70.0, 0.0, 0.0, 10.0, 80.0, 80.0]),
+        );
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let pos = args.iter().position(|a| a == "--bbox").expect("--bbox flag");
+        assert_eq!(args[pos + 1], "70,0,0,10,80,80");
+        assert_eq!(&args[args.len() - 2..], ["--", "snap.hdf5"]);
     }
 }

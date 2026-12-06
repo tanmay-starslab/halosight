@@ -42,7 +42,7 @@ jobs:
           cache-dependency-path: .github/workflows/ci.yml
 
       - name: Install HDF5 bridge dependencies
-        run: python -m pip install numpy h5py scipy
+        run: python -m pip install numpy h5py scipy "yt>=4.3,<5"
 
       - name: Run cargo clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
@@ -50,6 +50,7 @@ jobs:
       - name: Run cargo test
         env:
           CGS_REQUIRE_H5: "1"
+          CGS_REQUIRE_YT: "1"
         run: cargo test --locked --workspace
 
   build-flag-parity:

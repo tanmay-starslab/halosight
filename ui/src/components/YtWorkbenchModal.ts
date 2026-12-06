@@ -13,12 +13,11 @@
 import { API_BASE } from '../api/client';
 import { triggerBlobDownload } from '../lib/exportUtils';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
-import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { workspaceRouter } from '../state/workspaceRouter';
 import { escapeHtml } from '../utils/mathFormat';
 import { safeFixed } from '../utils/safeFormat';
 
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 export const YT_PLOT_MODES = [
   'slice',
   'projection',
@@ -162,6 +161,10 @@ export interface YtPlotSpec {
   mode: YtPlotMode;
   field: [string, string];
   axis: 'x' | 'y' | 'z';
+  center?: 'c' | 'max' | 'min' | [number, number, number] | null;
+  center_units?: string | null;
+  width?: number | null;
+  width_units?: string | null;
   weight_field?: [string, string] | null;
   method: 'integrate' | 'mip' | 'sum';
   colormap: string;
@@ -327,12 +330,16 @@ export function defaultYtExecuteRequest(): YtExecuteRequest {
       mode: 'slice',
       field: ['gas', 'density'],
       axis: 'z',
+      center: null,
+      center_units: null,
+      width: null,
+      width_units: null,
       weight_field: null,
       method: 'integrate',
       colormap: 'viridis',
       log_scale: true,
       resolution: 256,
-      x_field: ['gas', 'density'],
+      x_field: ['index', 'radius'],
       y_field: ['gas', 'temperature'],
       z_field: ['gas', 'mass'],
       n_bins: 64,
@@ -351,6 +358,21 @@ export interface YtPlotControlValues {
   method: 'integrate' | 'mip' | 'sum';
   colormap: string;
   resolution: number;
+  xFtype?: string;
+  xFname?: string;
+  yFtype?: string;
+  yFname?: string;
+  ptype?: string;
+  nBins?: number;
+  logScale?: boolean;
+  xLog?: boolean;
+  yLog?: boolean;
+  weightFtype?: string;
+  weightFname?: string;
+  width?: number | null;
+  widthUnits?: string | null;
+  center?: 'c' | 'max' | 'min' | [number, number, number] | null;
+  centerUnits?: string | null;
 }
 
 /** Merge plot control inputs into the active plot spec, syncing `z_field` in `phase_2d` mode. */
@@ -359,15 +381,54 @@ export function applyPlotControlsToSpec(
   controls: YtPlotControlValues,
 ): YtPlotSpec {
   const selectedField: [string, string] = [controls.ftype, controls.fname];
+  const explicitX =
+    controls.xFtype && controls.xFname
+      ? ([controls.xFtype, controls.xFname] as [string, string])
+      : undefined;
+  let nextXField = explicitX ?? prev.x_field;
+  if (controls.mode === 'profile_1d' && !explicitX && !prev.x_field) {
+    nextXField = ['index', 'radius'];
+  } else if (
+    controls.mode === 'phase_2d' &&
+    !explicitX &&
+    (!prev.x_field || (prev.x_field[0] === 'index' && prev.x_field[1] === 'radius'))
+  ) {
+    nextXField = ['gas', 'density'];
+  }
+  const nextYField: [string, string] | undefined =
+    controls.yFtype && controls.yFname
+      ? [controls.yFtype, controls.yFname]
+      : prev.y_field;
+  const nextWeight: [string, string] | null =
+    controls.weightFtype && controls.weightFname
+      ? [controls.weightFtype, controls.weightFname]
+      : controls.weightFtype === '' || controls.weightFname === ''
+        ? null
+        : (prev.weight_field ?? null);
+
   return {
     ...prev,
     mode: controls.mode,
     field: selectedField,
     ...(controls.mode === 'phase_2d' ? { z_field: selectedField } : {}),
+    ...(nextXField ? { x_field: nextXField } : {}),
+    ...(nextYField ? { y_field: nextYField } : {}),
     axis: controls.axis,
     method: controls.method,
     colormap: controls.colormap,
     resolution: controls.resolution,
+    n_bins: controls.nBins ?? prev.n_bins,
+    log_scale: controls.logScale ?? prev.log_scale,
+    x_log: controls.xLog ?? prev.x_log,
+    y_log: controls.yLog ?? prev.y_log,
+    ptype: controls.ptype ?? prev.ptype,
+    weight_field: nextWeight,
+    width: controls.width !== undefined ? controls.width : (prev.width ?? null),
+    width_units:
+      controls.widthUnits !== undefined ? controls.widthUnits : (prev.width_units ?? null),
+    center: controls.center !== undefined ? controls.center : (prev.center ?? null),
+    center_units:
+      controls.centerUnits !== undefined ? controls.centerUnits : (prev.center_units ?? null),
   };
 }
 
@@ -439,11 +500,8 @@ export interface YtWorkbenchModalOptions {
 
 type StepTabId = 'dataset' | 'container' | 'derived' | 'plot' | 'export';
 
-let ytWorkbenchStylesInjected = false;
-
 function ensureYtWorkbenchStyles(): void {
-  if (ytWorkbenchStylesInjected || typeof document === 'undefined') return;
-  ytWorkbenchStylesInjected = true;
+  if (typeof document === 'undefined') return;
   if (document.getElementById('yt-workbench-modal-styles')) return;
   const style = document.createElement('style');
   style.id = 'yt-workbench-modal-styles';
@@ -691,32 +749,6 @@ export class YtWorkbenchModal {
 
   private focusTrap: ModalFocusTrap | null = null;
 
-  private readonly onKeyDown = (ev: KeyboardEvent): void => {
-    if (!this.isOpenFlag) return;
-    if (ev.key === 'Escape') {
-      consumeEscapeEvent(ev);
-      this.close();
-      return;
-    }
-    if (ev.key === 'Tab' && this.backdropEl) {
-      const focusables = Array.from(
-        this.backdropEl.querySelectorAll<HTMLElement>(
-          'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
-        ),
-      ).filter((el) => el.offsetParent !== null);
-      if (focusables.length === 0) return;
-      const first = focusables[0];
-      const last = focusables[focusables.length - 1];
-      if (ev.shiftKey && document.activeElement === first) {
-        ev.preventDefault();
-        last.focus();
-      } else if (!ev.shiftKey && document.activeElement === last) {
-        ev.preventDefault();
-        first.focus();
-      }
-    }
-  };
-
   constructor(opts: YtWorkbenchModalOptions = {}) {
     this.opts = opts;
     if (typeof document !== 'undefined') {
@@ -766,11 +798,12 @@ export class YtWorkbenchModal {
     this.isOpenFlag = true;
     this.backdropEl.classList.add('open');
     this.backdropEl.setAttribute('aria-hidden', 'false');
-    (this.focusTrap ??= new ModalFocusTrap(this.backdropEl)).activate();
-    document.addEventListener('keydown', this.onKeyDown);
+    (this.focusTrap ??= new ModalFocusTrap(this.backdropEl, {
+      onEscape: () => this.close(),
+    })).activate();
     void this.refreshStatus();
     void this.browseDirectory();
-      this._bindRovingTablists();
+    this._bindRovingTablists();
   }
 
   public openWithPath(path: string): void {
@@ -789,7 +822,6 @@ export class YtWorkbenchModal {
     this.abortPendingRequests();
     this.backdropEl?.classList.remove('open');
     this.backdropEl?.setAttribute('aria-hidden', 'true');
-    document.removeEventListener('keydown', this.onKeyDown);
   }
 
   public destroy(): void {
@@ -826,18 +858,18 @@ export class YtWorkbenchModal {
         </div>
 
         <div class="ytwb-tabs" role="tablist" aria-label="yt Workbench workflow steps">
-          <button type="button" class="ytwb-tab" role="tab" data-tab="dataset" aria-selected="true" data-tooltip="Browse local simulation outputs and open with yt.load()">1. Dataset Browser</button>
-          <button type="button" class="ytwb-tab" role="tab" data-tab="container" aria-selected="false" data-tooltip="Build declarative yt data containers, cut_region filters, and boolean regions">2. Container Builder</button>
-          <button type="button" class="ytwb-tab" role="tab" data-tab="derived" aria-selected="false" data-tooltip="Define AST-whitelisted unyt-validated derived fields">3. Derived Fields</button>
-          <button type="button" class="ytwb-tab" role="tab" data-tab="plot" aria-selected="false" data-tooltip="Render Slice, Projection, 1D Profile, 2D Phase, Particle, or Volume Stats with live hover readout">4. Plot Canvas</button>
-          <button type="button" class="ytwb-tab" role="tab" data-tab="export" aria-selected="false" data-tooltip="Inspect and export reproducible PEP 8 import yt scripts and Jupyter notebooks">5. Script Export</button>
+          <button type="button" class="ytwb-tab active" role="tab" id="ytwb-tab-dataset" data-tab="dataset" aria-selected="true" aria-controls="ytwb-panel-dataset" tabindex="0" data-tooltip="Browse local simulation outputs and open with yt.load()">1. Dataset Browser</button>
+          <button type="button" class="ytwb-tab" role="tab" id="ytwb-tab-container" data-tab="container" aria-selected="false" aria-controls="ytwb-panel-container" tabindex="-1" data-tooltip="Build declarative yt data containers, cut_region filters, and boolean regions">2. Container Builder</button>
+          <button type="button" class="ytwb-tab" role="tab" id="ytwb-tab-derived" data-tab="derived" aria-selected="false" aria-controls="ytwb-panel-derived" tabindex="-1" data-tooltip="Define AST-whitelisted unyt-validated derived fields">3. Derived Fields</button>
+          <button type="button" class="ytwb-tab" role="tab" id="ytwb-tab-plot" data-tab="plot" aria-selected="false" aria-controls="ytwb-panel-plot" tabindex="-1" data-tooltip="Render Slice, Projection, 1D Profile, 2D Phase, Particle, or Volume Stats with live hover readout">4. Plot Canvas</button>
+          <button type="button" class="ytwb-tab" role="tab" id="ytwb-tab-export" data-tab="export" aria-selected="false" aria-controls="ytwb-panel-export" tabindex="-1" data-tooltip="Inspect and export reproducible PEP 8 import yt scripts and Jupyter notebooks">5. Script Export</button>
         </div>
 
         <div class="ytwb-body">
           <div class="ytwb-error" data-slot="error-box" role="alert"></div>
 
           <!-- Step 1: Local Dataset Browser -->
-          <section class="ytwb-pane active" data-pane="dataset" role="tabpanel">
+          <section class="ytwb-pane active" id="ytwb-panel-dataset" data-pane="dataset" role="tabpanel" aria-labelledby="ytwb-tab-dataset">
             <div class="ytwb-grid-2">
               <div class="ytwb-card">
                 <h3>Local Simulation Dataset Browser</h3>
@@ -869,7 +901,7 @@ export class YtWorkbenchModal {
           </section>
 
           <!-- Step 2: Visual Data Container & cut_region Builder -->
-          <section class="ytwb-pane" data-pane="container" role="tabpanel">
+          <section class="ytwb-pane" id="ytwb-panel-container" data-pane="container" role="tabpanel" aria-labelledby="ytwb-tab-container" hidden>
             <div class="ytwb-grid-2">
               <div class="ytwb-card">
                 <h3>Declarative Data Container Builder</h3>
@@ -886,12 +918,110 @@ export class YtWorkbenchModal {
                     <input type="text" class="ytwb-input" data-input="container-units" value="code_length" />
                   </label>
                 </div>
+                <div class="ytwb-row" data-slot="center-wrap" style="display:none;">
+                  <label class="ytwb-field-label">Center
+                    <select class="ytwb-select" data-input="container-center-mode">
+                      <option value="c">Domain Center (c)</option>
+                      <option value="max">Density Peak (max)</option>
+                      <option value="min">Density Min (min)</option>
+                      <option value="coords">Coordinates [x,y,z]</option>
+                    </select>
+                  </label>
+                  <label class="ytwb-field-label" data-slot="center-coords-wrap" style="display:none;">Center X,Y,Z
+                    <span class="ytwb-row">
+                      <input type="number" step="any" class="ytwb-input" style="width:70px" data-input="container-cx" value="0.5" aria-label="Center X" />
+                      <input type="number" step="any" class="ytwb-input" style="width:70px" data-input="container-cy" value="0.5" aria-label="Center Y" />
+                      <input type="number" step="any" class="ytwb-input" style="width:70px" data-input="container-cz" value="0.5" aria-label="Center Z" />
+                    </span>
+                  </label>
+                  <label class="ytwb-field-label" data-slot="center-units-wrap" style="display:none;">Center Units
+                    <input type="text" class="ytwb-input ytwb-mono" style="width:100px" data-input="container-center-units" value="code_length" />
+                  </label>
+                </div>
+                <div class="ytwb-row" data-slot="disk-wrap" style="display:none;">
+                  <label class="ytwb-field-label">Disk Normal [nx,ny,nz]
+                    <span class="ytwb-row">
+                      <input type="number" step="any" class="ytwb-input" style="width:60px" data-input="disk-nx" value="0" aria-label="Disk normal X" />
+                      <input type="number" step="any" class="ytwb-input" style="width:60px" data-input="disk-ny" value="0" aria-label="Disk normal Y" />
+                      <input type="number" step="any" class="ytwb-input" style="width:60px" data-input="disk-nz" value="1" aria-label="Disk normal Z" />
+                    </span>
+                  </label>
+                  <label class="ytwb-field-label">Disk Height
+                    <input type="number" step="any" class="ytwb-input" style="width:85px" data-input="disk-height" value="0.1" />
+                  </label>
+                  <label class="ytwb-field-label">Height Units
+                    <input type="text" class="ytwb-input ytwb-mono" style="width:95px" data-input="disk-height-units" value="code_length" />
+                  </label>
+                </div>
+                <div class="ytwb-row" data-slot="box-wrap" style="display:none;">
+                  <label class="ytwb-field-label">Left Edge [x,y,z]
+                    <span class="ytwb-row">
+                      <input type="number" step="any" class="ytwb-input" style="width:68px" data-input="box-x0" value="0.25" aria-label="Box left X" />
+                      <input type="number" step="any" class="ytwb-input" style="width:68px" data-input="box-y0" value="0.25" aria-label="Box left Y" />
+                      <input type="number" step="any" class="ytwb-input" style="width:68px" data-input="box-z0" value="0.25" aria-label="Box left Z" />
+                    </span>
+                  </label>
+                  <label class="ytwb-field-label">Right Edge [x,y,z]
+                    <span class="ytwb-row">
+                      <input type="number" step="any" class="ytwb-input" style="width:68px" data-input="box-x1" value="0.75" aria-label="Box right X" />
+                      <input type="number" step="any" class="ytwb-input" style="width:68px" data-input="box-y1" value="0.75" aria-label="Box right Y" />
+                      <input type="number" step="any" class="ytwb-input" style="width:68px" data-input="box-z1" value="0.75" aria-label="Box right Z" />
+                    </span>
+                  </label>
+                </div>
+                <div class="ytwb-row" data-slot="ray-wrap" style="display:none;">
+                  <label class="ytwb-field-label">Start Point [x,y,z]
+                    <span class="ytwb-row">
+                      <input type="number" step="any" class="ytwb-input" style="width:68px" data-input="ray-x0" value="0.1" aria-label="Ray start X" />
+                      <input type="number" step="any" class="ytwb-input" style="width:68px" data-input="ray-y0" value="0.5" aria-label="Ray start Y" />
+                      <input type="number" step="any" class="ytwb-input" style="width:68px" data-input="ray-z0" value="0.5" aria-label="Ray start Z" />
+                    </span>
+                  </label>
+                  <label class="ytwb-field-label">End Point [x,y,z]
+                    <span class="ytwb-row">
+                      <input type="number" step="any" class="ytwb-input" style="width:68px" data-input="ray-x1" value="0.9" aria-label="Ray end X" />
+                      <input type="number" step="any" class="ytwb-input" style="width:68px" data-input="ray-y1" value="0.5" aria-label="Ray end Y" />
+                      <input type="number" step="any" class="ytwb-input" style="width:68px" data-input="ray-z1" value="0.5" aria-label="Ray end Z" />
+                    </span>
+                  </label>
+                </div>
+                <div class="ytwb-row" data-slot="ortho-ray-wrap" style="display:none;">
+                  <label class="ytwb-field-label">Ray Axis
+                    <select class="ytwb-select" data-input="ortho-axis">
+                      <option value="x">x</option>
+                      <option value="y">y</option>
+                      <option value="z">z</option>
+                    </select>
+                  </label>
+                  <label class="ytwb-field-label">Transverse Coords
+                    <span class="ytwb-row">
+                      <input type="number" step="any" class="ytwb-input" style="width:75px" data-input="ortho-c1" value="0.5" aria-label="Ortho ray coordinate 1" />
+                      <input type="number" step="any" class="ytwb-input" style="width:75px" data-input="ortho-c2" value="0.5" aria-label="Ortho ray coordinate 2" />
+                    </span>
+                  </label>
+                </div>
                 <div class="ytwb-row" data-slot="boolean-wrap" style="display:none;">
                   <label class="ytwb-field-label">Boolean Operation
                     <select class="ytwb-select" data-input="boolean-op">
                       <option value="AND">AND (Intersection)</option>
                       <option value="OR">OR (Union)</option>
                       <option value="NOT">NOT (Complement / Difference)</option>
+                    </select>
+                  </label>
+                  <label class="ytwb-field-label">Child A
+                    <select class="ytwb-select" data-input="boolean-child-a">
+                      <option value="sphere" selected>sphere</option>
+                      <option value="box">box</option>
+                      <option value="disk">disk</option>
+                      <option value="all_data">all_data</option>
+                    </select>
+                  </label>
+                  <label class="ytwb-field-label">Child B
+                    <select class="ytwb-select" data-input="boolean-child-b">
+                      <option value="box" selected>box</option>
+                      <option value="sphere">sphere</option>
+                      <option value="disk">disk</option>
+                      <option value="all_data">all_data</option>
                     </select>
                   </label>
                 </div>
@@ -918,7 +1048,7 @@ export class YtWorkbenchModal {
           </section>
 
           <!-- Step 3: Derived Field Editor -->
-          <section class="ytwb-pane" data-pane="derived" role="tabpanel">
+          <section class="ytwb-pane" id="ytwb-panel-derived" data-pane="derived" role="tabpanel" aria-labelledby="ytwb-tab-derived" hidden>
             <div class="ytwb-grid-2">
               <div class="ytwb-card">
                 <h3>AST-Whitelisted Derived Field Editor</h3>
@@ -959,7 +1089,7 @@ export class YtWorkbenchModal {
           </section>
 
           <!-- Step 4: Interactive Plot & Hover Readout Canvas -->
-          <section class="ytwb-pane" data-pane="plot" role="tabpanel">
+          <section class="ytwb-pane" id="ytwb-panel-plot" data-pane="plot" role="tabpanel" aria-labelledby="ytwb-tab-plot" hidden>
             <div class="ytwb-card">
               <div class="ytwb-row">
                 <label class="ytwb-field-label">Plot Mode
@@ -1000,9 +1130,64 @@ export class YtWorkbenchModal {
                 <label class="ytwb-field-label">Resolution
                   <input type="number" min="64" max="1024" step="64" class="ytwb-input" data-input="plot-res" value="256" />
                 </label>
+                <label class="ytwb-field-label">Bins
+                  <input type="number" min="8" max="256" step="8" class="ytwb-input" style="width:76px" data-input="plot-nbins" value="64" />
+                </label>
                 <div style="align-self:flex-end;">
                   <button type="button" class="ytwb-btn ytwb-btn-primary" data-action="execute-yt" data-tooltip="Execute declarative container, derived fields, and plot in persistent yt worker">Execute in yt</button>
                 </div>
+              </div>
+              <div class="ytwb-row">
+                <label class="ytwb-field-label">X Field Type
+                  <input type="text" class="ytwb-input ytwb-mono" style="width:90px" data-input="plot-x-ftype" value="index" />
+                </label>
+                <label class="ytwb-field-label">X Field Name
+                  <input type="text" class="ytwb-input ytwb-mono" style="width:120px" data-input="plot-x-fname" value="radius" />
+                </label>
+                <label class="ytwb-field-label">Y Field Type
+                  <input type="text" class="ytwb-input ytwb-mono" style="width:90px" data-input="plot-y-ftype" value="gas" />
+                </label>
+                <label class="ytwb-field-label">Y Field Name
+                  <input type="text" class="ytwb-input ytwb-mono" style="width:120px" data-input="plot-y-fname" value="temperature" />
+                </label>
+                <label class="ytwb-field-label">Particle Type
+                  <input type="text" class="ytwb-input ytwb-mono" style="width:90px" data-input="plot-ptype" value="all" />
+                </label>
+                <label class="ytwb-field-label">Weight Field (opt)
+                  <span class="ytwb-row">
+                    <input type="text" class="ytwb-input ytwb-mono" style="width:75px" data-input="plot-weight-ftype" placeholder="ftype" aria-label="Weight field type" />
+                    <input type="text" class="ytwb-input ytwb-mono" style="width:95px" data-input="plot-weight-fname" placeholder="fname" aria-label="Weight field name" />
+                  </span>
+                </label>
+                <label class="ytwb-field-label">Width (opt)
+                  <span class="ytwb-row">
+                    <input type="number" step="any" class="ytwb-input" style="width:75px" data-input="plot-width" placeholder="auto" aria-label="Plot width" />
+                    <input type="text" class="ytwb-input ytwb-mono" style="width:85px" data-input="plot-width-units" value="code_length" aria-label="Plot width units" />
+                  </span>
+                </label>
+                <label class="ytwb-field-label">Plot Center
+                  <select class="ytwb-select" data-input="plot-center-mode">
+                    <option value="domain">Domain Center</option>
+                    <option value="max">Density Peak</option>
+                    <option value="min">Density Min</option>
+                    <option value="coords">Coordinates</option>
+                  </select>
+                </label>
+                <span class="ytwb-row" data-slot="plot-center-coords-wrap" style="display:none;">
+                  <input type="number" step="any" class="ytwb-input" style="width:65px" data-input="plot-cx" value="0.5" aria-label="Plot center X" />
+                  <input type="number" step="any" class="ytwb-input" style="width:65px" data-input="plot-cy" value="0.5" aria-label="Plot center Y" />
+                  <input type="number" step="any" class="ytwb-input" style="width:65px" data-input="plot-cz" value="0.5" aria-label="Plot center Z" />
+                  <input type="text" class="ytwb-input ytwb-mono" style="width:90px" data-input="plot-center-units" value="code_length" aria-label="Plot center units" />
+                </span>
+                <label class="ytwb-row" style="font-size:12px;align-self:flex-end;">
+                  <input type="checkbox" data-input="plot-log" checked /> Log Z/Val
+                </label>
+                <label class="ytwb-row" style="font-size:12px;align-self:flex-end;">
+                  <input type="checkbox" data-input="plot-x-log" checked /> X Log
+                </label>
+                <label class="ytwb-row" style="font-size:12px;align-self:flex-end;">
+                  <input type="checkbox" data-input="plot-y-log" checked /> Y Log
+                </label>
               </div>
             </div>
 
@@ -1015,7 +1200,7 @@ export class YtWorkbenchModal {
           </section>
 
           <!-- Step 5: 1-Click Script & Notebook Export -->
-          <section class="ytwb-pane" data-pane="export" role="tabpanel">
+          <section class="ytwb-pane" id="ytwb-panel-export" data-pane="export" role="tabpanel" aria-labelledby="ytwb-tab-export" hidden>
             <div class="ytwb-card">
               <div class="ytwb-row" style="justify-content:space-between;">
                 <h3>Reproducible PEP 8 import yt Script</h3>
@@ -1054,11 +1239,14 @@ export class YtWorkbenchModal {
   }
 
   private switchTab(tab: StepTabId): void {
-    this.backdropEl?.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
-      btn.setAttribute('aria-selected', btn.dataset.tab === tab ? 'true' : 'false');
-    });
+    const tabs = Array.from(
+      this.backdropEl?.querySelectorAll<HTMLButtonElement>('[data-tab]') ?? [],
+    );
+    syncRovingTablistState(tabs, (btn) => btn.dataset.tab === tab);
     this.backdropEl?.querySelectorAll<HTMLElement>('[data-pane]').forEach((pane) => {
-      pane.classList.toggle('active', pane.dataset.pane === tab);
+      const isActive = pane.dataset.pane === tab;
+      pane.classList.toggle('active', isActive);
+      pane.hidden = !isActive;
     });
   }
 
@@ -1097,11 +1285,66 @@ export class YtWorkbenchModal {
     });
 
     // Container controls
-    this.q('[data-input="container-kind"]')?.addEventListener('change', () => this.syncContainerFromInputs());
-    this.q('[data-input="container-radius"]')?.addEventListener('input', () => this.syncContainerFromInputs());
-    this.q('[data-input="container-units"]')?.addEventListener('input', () => this.syncContainerFromInputs());
-    this.q('[data-input="boolean-op"]')?.addEventListener('change', () => this.syncContainerFromInputs());
-    this.q('[data-input="cut-combinator"]')?.addEventListener('change', () => this.syncContainerFromInputs());
+    for (const sel of [
+      '[data-input="container-kind"]',
+      '[data-input="container-center-mode"]',
+      '[data-input="boolean-op"]',
+      '[data-input="boolean-child-a"]',
+      '[data-input="boolean-child-b"]',
+      '[data-input="cut-combinator"]',
+      '[data-input="ortho-axis"]',
+    ]) {
+      this.q(sel)?.addEventListener('change', () => this.syncContainerFromInputs());
+    }
+    for (const sel of [
+      '[data-input="container-radius"]',
+      '[data-input="container-units"]',
+      '[data-input="container-cx"]',
+      '[data-input="container-cy"]',
+      '[data-input="container-cz"]',
+      '[data-input="container-center-units"]',
+      '[data-input="disk-nx"]',
+      '[data-input="disk-ny"]',
+      '[data-input="disk-nz"]',
+      '[data-input="disk-height"]',
+      '[data-input="disk-height-units"]',
+      '[data-input="box-x0"]',
+      '[data-input="box-y0"]',
+      '[data-input="box-z0"]',
+      '[data-input="box-x1"]',
+      '[data-input="box-y1"]',
+      '[data-input="box-z1"]',
+      '[data-input="ray-x0"]',
+      '[data-input="ray-y0"]',
+      '[data-input="ray-z0"]',
+      '[data-input="ray-x1"]',
+      '[data-input="ray-y1"]',
+      '[data-input="ray-z1"]',
+      '[data-input="ortho-c1"]',
+      '[data-input="ortho-c2"]',
+    ]) {
+      this.q(sel)?.addEventListener('input', () => this.syncContainerFromInputs());
+    }
+    this.q<HTMLSelectElement>('[data-input="plot-mode"]')?.addEventListener('change', (ev) => {
+      const m = (ev.target as HTMLSelectElement).value as YtPlotMode;
+      const xFt = this.q<HTMLInputElement>('[data-input="plot-x-ftype"]');
+      const xFn = this.q<HTMLInputElement>('[data-input="plot-x-fname"]');
+      if (xFt && xFn) {
+        if (m === 'profile_1d' && xFt.value.trim() === 'gas' && xFn.value.trim() === 'density') {
+          xFt.value = 'index';
+          xFn.value = 'radius';
+        } else if (m === 'phase_2d' && xFt.value.trim() === 'index' && xFn.value.trim() === 'radius') {
+          xFt.value = 'gas';
+          xFn.value = 'density';
+        }
+      }
+    });
+    this.q<HTMLSelectElement>('[data-input="plot-center-mode"]')?.addEventListener('change', (ev) => {
+      const wrap = this.q<HTMLElement>('[data-slot="plot-center-coords-wrap"]');
+      if (wrap) {
+        wrap.style.display = (ev.target as HTMLSelectElement).value === 'coords' ? 'flex' : 'none';
+      }
+    });
     this.q('[data-action="add-condition"]')?.addEventListener('click', () => {
       if (this.requestState.container.kind !== 'cut_region') return;
       const conds = this.requestState.container.conditions ?? [];
@@ -1217,51 +1460,132 @@ export class YtWorkbenchModal {
     }
   }
 
+  private readNum(sel: string, fallback: number): number {
+    const raw = this.q<HTMLInputElement>(sel)?.value;
+    if (raw === undefined || raw.trim() === '') return fallback;
+    const v = Number(raw);
+    return Number.isFinite(v) ? v : fallback;
+  }
+
+  private buildSimpleContainerAst(
+    kind: 'sphere' | 'box' | 'disk' | 'all_data',
+    center: 'c' | 'max' | 'min' | [number, number, number],
+    centerUnits: string,
+    radius: number,
+    units: string,
+  ): YtContainerAst {
+    if (kind === 'all_data') return { kind: 'all_data' };
+    if (kind === 'sphere') {
+      return {
+        kind: 'sphere',
+        center,
+        ...(Array.isArray(center) ? { center_units: centerUnits } : {}),
+        radius,
+        radius_units: units,
+      };
+    }
+    if (kind === 'disk') {
+      return {
+        kind: 'disk',
+        center,
+        ...(Array.isArray(center) ? { center_units: centerUnits } : {}),
+        normal: [
+          this.readNum('[data-input="disk-nx"]', 0),
+          this.readNum('[data-input="disk-ny"]', 0),
+          this.readNum('[data-input="disk-nz"]', 1),
+        ],
+        radius,
+        radius_units: units,
+        height: this.readNum('[data-input="disk-height"]', radius * 0.4),
+        height_units:
+          this.q<HTMLInputElement>('[data-input="disk-height-units"]')?.value.trim() || units,
+      };
+    }
+    return {
+      kind: 'box',
+      left_edge: [
+        this.readNum('[data-input="box-x0"]', 0.25),
+        this.readNum('[data-input="box-y0"]', 0.25),
+        this.readNum('[data-input="box-z0"]', 0.25),
+      ],
+      right_edge: [
+        this.readNum('[data-input="box-x1"]', 0.75),
+        this.readNum('[data-input="box-y1"]', 0.75),
+        this.readNum('[data-input="box-z1"]', 0.75),
+      ],
+      units,
+    };
+  }
+
   private syncContainerFromInputs(): void {
     const kind = (this.q<HTMLSelectElement>('[data-input="container-kind"]')?.value ?? 'all_data') as YtContainerKind;
-    const radius = Number(this.q<HTMLInputElement>('[data-input="container-radius"]')?.value ?? 0.25) || 0.25;
+    const radius = this.readNum('[data-input="container-radius"]', 0.25);
     const units = this.q<HTMLInputElement>('[data-input="container-units"]')?.value.trim() || 'code_length';
+    const centerMode = this.q<HTMLSelectElement>('[data-input="container-center-mode"]')?.value ?? 'c';
+    const centerUnits =
+      this.q<HTMLInputElement>('[data-input="container-center-units"]')?.value.trim() || 'code_length';
+    const center: 'c' | 'max' | 'min' | [number, number, number] =
+      centerMode === 'coords'
+        ? [
+            this.readNum('[data-input="container-cx"]', 0.5),
+            this.readNum('[data-input="container-cy"]', 0.5),
+            this.readNum('[data-input="container-cz"]', 0.5),
+          ]
+        : (centerMode as 'c' | 'max' | 'min');
     const boolOp = (this.q<HTMLSelectElement>('[data-input="boolean-op"]')?.value ?? 'AND') as YtBooleanOp;
     const combinator = (this.q<HTMLSelectElement>('[data-input="cut-combinator"]')?.value ?? 'and') as 'and' | 'or';
 
-    const cutWrap = this.q<HTMLElement>('[data-slot="cut-region-wrap"]');
-    const boolWrap = this.q<HTMLElement>('[data-slot="boolean-wrap"]');
-    if (cutWrap) cutWrap.style.display = kind === 'cut_region' ? 'flex' : 'none';
-    if (boolWrap) boolWrap.style.display = kind === 'boolean' ? 'flex' : 'none';
+    const showCenter = kind === 'sphere' || kind === 'disk' || kind === 'boolean';
+    const setVis = (slot: string, visible: boolean) => {
+      const el = this.q<HTMLElement>(`[data-slot="${slot}"]`);
+      if (el) el.style.display = visible ? 'flex' : 'none';
+    };
+    setVis('radius-wrap', kind === 'sphere' || kind === 'disk' || kind === 'boolean');
+    setVis('radius-units-wrap', kind !== 'all_data' && kind !== 'cut_region');
+    setVis('center-wrap', showCenter);
+    setVis('center-coords-wrap', showCenter && centerMode === 'coords');
+    setVis('center-units-wrap', showCenter && centerMode === 'coords');
+    setVis('disk-wrap', kind === 'disk');
+    setVis('box-wrap', kind === 'box');
+    setVis('ray-wrap', kind === 'ray');
+    setVis('ortho-ray-wrap', kind === 'ortho_ray');
+    setVis('cut-region-wrap', kind === 'cut_region');
+    setVis('boolean-wrap', kind === 'boolean');
 
     if (kind === 'all_data') {
       this.requestState.container = { kind: 'all_data' };
-    } else if (kind === 'sphere') {
-      this.requestState.container = { kind: 'sphere', center: 'c', radius, radius_units: units };
-    } else if (kind === 'disk') {
-      this.requestState.container = {
-        kind: 'disk',
-        center: 'c',
-        normal: [0, 0, 1],
+    } else if (kind === 'sphere' || kind === 'disk' || kind === 'box') {
+      this.requestState.container = this.buildSimpleContainerAst(
+        kind,
+        center,
+        centerUnits,
         radius,
-        radius_units: units,
-        height: radius * 0.4,
-        height_units: units,
-      };
-    } else if (kind === 'box') {
-      this.requestState.container = {
-        kind: 'box',
-        left_edge: [0.25, 0.25, 0.25],
-        right_edge: [0.75, 0.75, 0.75],
         units,
-      };
+      );
     } else if (kind === 'ray') {
       this.requestState.container = {
         kind: 'ray',
-        start_point: [0.1, 0.5, 0.5],
-        end_point: [0.9, 0.5, 0.5],
+        start_point: [
+          this.readNum('[data-input="ray-x0"]', 0.1),
+          this.readNum('[data-input="ray-y0"]', 0.5),
+          this.readNum('[data-input="ray-z0"]', 0.5),
+        ],
+        end_point: [
+          this.readNum('[data-input="ray-x1"]', 0.9),
+          this.readNum('[data-input="ray-y1"]', 0.5),
+          this.readNum('[data-input="ray-z1"]', 0.5),
+        ],
         units,
       };
     } else if (kind === 'ortho_ray') {
+      const axis = (this.q<HTMLSelectElement>('[data-input="ortho-axis"]')?.value ?? 'x') as 'x' | 'y' | 'z';
       this.requestState.container = {
         kind: 'ortho_ray',
-        axis: 'x',
-        coords: [0.5, 0.5],
+        axis,
+        coords: [
+          this.readNum('[data-input="ortho-c1"]', 0.5),
+          this.readNum('[data-input="ortho-c2"]', 0.5),
+        ],
         units,
       };
     } else if (kind === 'cut_region') {
@@ -1277,12 +1601,22 @@ export class YtWorkbenchModal {
       };
       this.renderCutConditions();
     } else if (kind === 'boolean') {
+      const childAKind = (this.q<HTMLSelectElement>('[data-input="boolean-child-a"]')?.value ?? 'sphere') as
+        | 'sphere'
+        | 'box'
+        | 'disk'
+        | 'all_data';
+      const childBKind = (this.q<HTMLSelectElement>('[data-input="boolean-child-b"]')?.value ?? 'box') as
+        | 'sphere'
+        | 'box'
+        | 'disk'
+        | 'all_data';
       this.requestState.container = {
         kind: 'boolean',
         op: boolOp,
         children: [
-          { kind: 'sphere', center: 'c', radius, radius_units: units },
-          { kind: 'box', left_edge: [0.2, 0.2, 0.2], right_edge: [0.8, 0.8, 0.8], units },
+          this.buildSimpleContainerAst(childAKind, center, centerUnits, radius, units),
+          this.buildSimpleContainerAst(childBKind, center, centerUnits, radius, units),
         ],
       };
     }
@@ -1298,23 +1632,29 @@ export class YtWorkbenchModal {
       const row = document.createElement('div');
       row.className = 'ytwb-row';
       row.innerHTML = `
-        <input type="text" class="ytwb-input ytwb-mono" style="width:130px" value="${escapeHtml(cond.field[1])}" aria-label="Condition field" />
+        <input type="text" class="ytwb-input ytwb-mono" style="width:80px" value="${escapeHtml(cond.field[0])}" aria-label="Condition field type" />
+        <input type="text" class="ytwb-input ytwb-mono" style="width:120px" value="${escapeHtml(cond.field[1])}" aria-label="Condition field" />
         <select class="ytwb-select" style="width:72px" aria-label="Comparison operator">
           ${YT_COMPARISON_OPS.map((o) => `<option value="${o}" ${o === cond.op ? 'selected' : ''}>${escapeHtml(o)}</option>`).join('')}
         </select>
-        <input type="number" step="any" class="ytwb-input" style="width:105px" value="${cond.value}" aria-label="Threshold value" />
-        <input type="text" class="ytwb-input ytwb-mono" style="width:85px" value="${escapeHtml(cond.units)}" aria-label="Units" />
+        <input type="number" step="any" class="ytwb-input" style="width:100px" value="${cond.value}" aria-label="Threshold value" />
+        <input type="text" class="ytwb-input ytwb-mono" style="width:80px" value="${escapeHtml(cond.units)}" aria-label="Units" />
         <button type="button" class="ytwb-btn ytwb-btn-sm" data-tooltip="Remove condition">Remove</button>
       `;
-      const [fieldIn, opSel, valIn, unitIn, remBtn] = Array.from(row.children) as [
+      const [ftypeIn, fieldIn, opSel, valIn, unitIn, remBtn] = Array.from(row.children) as [
+        HTMLInputElement,
         HTMLInputElement,
         HTMLSelectElement,
         HTMLInputElement,
         HTMLInputElement,
         HTMLButtonElement,
       ];
+      ftypeIn.addEventListener('input', () => {
+        cond.field = [ftypeIn.value.trim() || 'gas', cond.field[1]];
+        this.updateContainerAstPreview();
+      });
       fieldIn.addEventListener('input', () => {
-        cond.field = ['gas', fieldIn.value.trim() || 'density'];
+        cond.field = [cond.field[0], fieldIn.value.trim() || 'density'];
         this.updateContainerAstPreview();
       });
       opSel.addEventListener('change', () => {
@@ -1483,6 +1823,32 @@ export class YtWorkbenchModal {
     }
   }
 
+  private clearExecuteResultDisplay(): void {
+    this.lastResult = null;
+    this.execAbort?.abort();
+    this.execAbort = null;
+    this.execRequestGen += 1;
+
+    const canvas = this.q<HTMLCanvasElement>('[data-slot="plot-canvas"]');
+    if (canvas) {
+      const ctx = canvas.getContext('2d');
+      ctx?.clearRect(0, 0, canvas.width, canvas.height);
+    }
+    const hud = this.q<HTMLDivElement>('[data-slot="hover-hud"]');
+    if (hud) {
+      hud.textContent = 'Load a dataset and click Execute in yt to render';
+    }
+    const scriptPre = this.q<HTMLPreElement>('[data-slot="script-preview"]');
+    if (scriptPre) {
+      scriptPre.textContent = '# Execute a yt workbench query to generate the exact reproducible script.';
+    }
+    const statsGrid = this.q<HTMLDivElement>('[data-slot="volume-stats-grid"]');
+    if (statsGrid) {
+      statsGrid.innerHTML = '';
+      statsGrid.style.display = 'none';
+    }
+  }
+
   private async loadDataset(path: string): Promise<void> {
     this.loadAbort?.abort();
     const ac = new AbortController();
@@ -1503,6 +1869,7 @@ export class YtWorkbenchModal {
         this.setError(body.error ?? `Failed to load dataset (HTTP ${resp.status})`);
         return;
       }
+      this.clearExecuteResultDisplay();
       this.loadedDataset = body;
       this.requestState.dataset_id = body.dataset_id;
       this.requestState.path = path;
@@ -1555,6 +1922,42 @@ export class YtWorkbenchModal {
       64,
       Math.min(1024, Number(this.q<HTMLInputElement>('[data-input="plot-res"]')?.value ?? 256) || 256),
     );
+    const nBins = Math.max(
+      8,
+      Math.min(256, Number(this.q<HTMLInputElement>('[data-input="plot-nbins"]')?.value ?? 64) || 64),
+    );
+    const xFtype = this.q<HTMLInputElement>('[data-input="plot-x-ftype"]')?.value.trim() || 'index';
+    const xFname = this.q<HTMLInputElement>('[data-input="plot-x-fname"]')?.value.trim() || 'radius';
+    const yFtype = this.q<HTMLInputElement>('[data-input="plot-y-ftype"]')?.value.trim() || 'gas';
+    const yFname = this.q<HTMLInputElement>('[data-input="plot-y-fname"]')?.value.trim() || 'temperature';
+    const ptype = this.q<HTMLInputElement>('[data-input="plot-ptype"]')?.value.trim() || 'all';
+    const logScale = this.q<HTMLInputElement>('[data-input="plot-log"]')?.checked ?? true;
+    const xLog = this.q<HTMLInputElement>('[data-input="plot-x-log"]')?.checked ?? true;
+    const yLog = this.q<HTMLInputElement>('[data-input="plot-y-log"]')?.checked ?? true;
+    const weightFtype = this.q<HTMLInputElement>('[data-input="plot-weight-ftype"]')?.value.trim() ?? '';
+    const weightFname = this.q<HTMLInputElement>('[data-input="plot-weight-fname"]')?.value.trim() ?? '';
+    const widthRaw = this.q<HTMLInputElement>('[data-input="plot-width"]')?.value.trim() ?? '';
+    const widthVal = widthRaw ? Number(widthRaw) : null;
+    const width = widthVal !== null && Number.isFinite(widthVal) && widthVal > 0 ? widthVal : null;
+    const widthUnits =
+      width !== null
+        ? this.q<HTMLInputElement>('[data-input="plot-width-units"]')?.value.trim() || 'code_length'
+        : null;
+    const plotCenterMode = this.q<HTMLSelectElement>('[data-input="plot-center-mode"]')?.value ?? 'domain';
+    const plotCenter: 'c' | 'max' | 'min' | [number, number, number] | null =
+      plotCenterMode === 'domain'
+        ? null
+        : plotCenterMode === 'coords'
+          ? [
+              this.readNum('[data-input="plot-cx"]', 0.5),
+              this.readNum('[data-input="plot-cy"]', 0.5),
+              this.readNum('[data-input="plot-cz"]', 0.5),
+            ]
+          : (plotCenterMode as 'max' | 'min');
+    const plotCenterUnits =
+      plotCenterMode === 'coords'
+        ? this.q<HTMLInputElement>('[data-input="plot-center-units"]')?.value.trim() || 'code_length'
+        : null;
 
     this.requestState.plot = applyPlotControlsToSpec(this.requestState.plot, {
       mode,
@@ -1564,6 +1967,21 @@ export class YtWorkbenchModal {
       method,
       colormap,
       resolution,
+      xFtype,
+      xFname,
+      yFtype,
+      yFname,
+      ptype,
+      nBins,
+      logScale,
+      xLog,
+      yLog,
+      weightFtype,
+      weightFname,
+      width,
+      widthUnits,
+      center: plotCenter,
+      centerUnits: plotCenterUnits,
     });
 
     const hud = this.q<HTMLDivElement>('[data-slot="hover-hud"]');
@@ -1584,14 +2002,14 @@ export class YtWorkbenchModal {
         return;
       }
       this.lastResult = body;
-      this.renderExecuteResult(body);
+      this.renderExecuteResult(body, gen);
     } catch (err) {
       if ((err as Error).name === 'AbortError') return;
       this.setError(`yt execution error: ${(err as Error).message}`);
     }
   }
 
-  private renderExecuteResult(res: YtExecuteResponse): void {
+  private renderExecuteResult(res: YtExecuteResponse, gen: number = this.execRequestGen): void {
     const canvas = this.q<HTMLCanvasElement>('[data-slot="plot-canvas"]');
     const hud = this.q<HTMLDivElement>('[data-slot="hover-hud"]');
     const scriptPre = this.q<HTMLPreElement>('[data-slot="script-preview"]');
@@ -1604,6 +2022,7 @@ export class YtWorkbenchModal {
     if (canvas && res.png_base64) {
       const img = new Image();
       img.onload = () => {
+        if (!this.isOpenFlag || gen !== this.execRequestGen) return;
         const dpr = typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1;
         canvas.width = Math.round(img.width * dpr);
         canvas.height = Math.round(img.height * dpr);
@@ -1621,6 +2040,9 @@ export class YtWorkbenchModal {
         }
       };
       img.src = `data:image/png;base64,${res.png_base64}`;
+    } else if (canvas) {
+      const ctx = canvas.getContext('2d');
+      ctx?.clearRect(0, 0, canvas.width, canvas.height);
     }
 
     if (hud) {

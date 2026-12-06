@@ -265,6 +265,122 @@ class AmrCellsFromYtTest(unittest.TestCase):
             float(np.sum(arrays["mass_msun"], dtype=np.float64)), rho * (80.0 * kpc_cm) ** 3 / msun_g, rtol=1e-4
         )
 
+    def test_cgs1_periodic_flag_propagation(self):
+        ds, _ = self._uniform_ds()
+        meta, arrays, _, _ = bridge.amr_cells_from_yt(ds, code_type=6)
+        self.assertTrue(meta["periodic"])
+        buf = io.BytesIO()
+        bridge.write_cgs1(buf, meta, arrays)
+        flags = struct.unpack_from("<4sIQddddddII", buf.getvalue())[10]
+        self.assertTrue(flags & bridge.CGS1_FLAG_PERIODIC)
+
+        # Cropped or non-periodic datasets must not advertise CGS1_FLAG_PERIODIC
+        meta_crop, _, _, _ = bridge.amr_cells_from_yt(
+            ds, code_type=6, center_kpc=(40.0, 40.0, 40.0), radius_kpc=25.0
+        )
+        self.assertFalse(meta_crop["periodic"])
+        n = 8
+        ds_nonper = yt.load_uniform_grid(
+            {"density": (np.full((n, n, n), 1e-26), "g/cm**3")},
+            (n, n, n),
+            length_unit="kpc",
+            bbox=np.array([[0.0, 80.0]] * 3),
+            periodicity=(False, False, False),
+        )
+        meta_np, arrays_np, _, _ = bridge.amr_cells_from_yt(ds_nonper, code_type=6)
+        self.assertFalse(meta_np["periodic"])
+        buf_np = io.BytesIO()
+        bridge.write_cgs1(buf_np, meta_np, arrays_np)
+        flags_np = struct.unpack_from("<4sIQddddddII", buf_np.getvalue())[10]
+        self.assertFalse(flags_np & bridge.CGS1_FLAG_PERIODIC)
+
+    def test_periodic_wrapped_and_negative_bbox_queries(self):
+        ds, _ = self._uniform_ds()
+        # 1. Wrapped periodic bbox: xmin > xmax -> [70, 80] U [0, 10] => 2 * 8 * 8 = 128 cells
+        meta_w, arr_w, _, stats_w = bridge.amr_cells_from_yt(
+            ds, code_type=6, bbox=(70.0, 0.0, 0.0, 10.0, 80.0, 80.0)
+        )
+        self.assertEqual(meta_w["num_cells"], 128)
+        self.assertEqual(meta_w["center_kpc"], (0.0, 40.0, 40.0))
+        self.assertAlmostEqual(float(np.max(np.abs(arr_w["x_kpc"]))), 5.0, places=5)
+        self.assertTrue(stats_w["cropped_by_radius"])
+
+        # 2. Negative periodic bbox crossing 0 -> [-10, 10] => [70, 80] U [0, 10] => 128 cells
+        meta_neg, arr_neg, _, _ = bridge.amr_cells_from_yt(
+            ds, code_type=6, bbox=(-10.0, 0.0, 0.0, 10.0, 80.0, 80.0)
+        )
+        self.assertEqual(meta_neg["num_cells"], 128)
+        self.assertEqual(meta_neg["center_kpc"], (0.0, 40.0, 40.0))
+        self.assertAlmostEqual(float(np.max(np.abs(arr_neg["x_kpc"]))), 5.0, places=5)
+
+        # 3. Non-periodic inverted bbox must raise ValueError
+        n = 8
+        ds_nonper = yt.load_uniform_grid(
+            {"density": (np.full((n, n, n), 1e-26), "g/cm**3")},
+            (n, n, n),
+            length_unit="kpc",
+            bbox=np.array([[0.0, 80.0]] * 3),
+            periodicity=(False, False, False),
+        )
+        with self.assertRaises(ValueError):
+            bridge.amr_cells_from_yt(
+                ds_nonper, code_type=6, bbox=(70.0, 0.0, 0.0, 10.0, 80.0, 80.0)
+            )
+
+    def test_nan_coords_guard_and_stride_stats(self):
+        n = 8
+        shape = (n, n, n)
+        data = {
+            "density": (np.full(shape, 1e-26), "g/cm**3"),
+            "x": (np.full(shape, np.nan), "kpc"),
+        }
+        ds_nan = yt.load_uniform_grid(
+            data, shape, length_unit="kpc", bbox=np.array([[0.0, 80.0]] * 3)
+        )
+        meta_nan, _, _, _ = bridge.amr_cells_from_yt(ds_nan, code_type=6)
+        self.assertTrue(np.isfinite(meta_nan["rvir_kpc"]))
+
+        ds, _ = self._uniform_ds(nprocs=8)
+        meta, _, _, stats = bridge.amr_cells_from_yt(ds, code_type=6, max_cells=50)
+        self.assertEqual(stats["sampling"], "stride")
+        self.assertIsNotNone(stats["stride_factor"])
+        self.assertGreater(stats["stride_factor"], 1.0)
+        self.assertTrue(
+            any("stride_factor=" in w for w in stats["unit_warnings"]),
+            stats["unit_warnings"],
+        )
+        # Unstrided run emits sampling="full" and stride_factor=None
+        _, _, _, stats_full = bridge.amr_cells_from_yt(ds, code_type=6)
+        self.assertEqual(stats_full["sampling"], "full")
+        self.assertIsNone(stats_full["stride_factor"])
+
+
+@unittest.skipIf(yt is None, "yt not installed")
+class RamsesBinaryYtLoadE2ETest(unittest.TestCase):
+    def test_real_ramses_binary_output_loads_via_yt_and_inspects(self):
+        import yt_formats_fixture as fx
+
+        with tempfile.TemporaryDirectory() as root:
+            info_path = fx.write_ramses_binary(root, box_kpc=80.0)
+            out_dir = os.path.dirname(info_path)
+
+            for target in (out_dir, info_path):
+                self.assertEqual(bridge._find_amr_output(target), info_path)
+                info = bridge.inspect_path(target)
+                self.assertEqual(info["sim_code"], "RAMSES")
+                self.assertEqual(info["code_type_id"], 6)
+                self.assertAlmostEqual(info["box_size_kpc"], 80.0, places=4)
+                self.assertIn("Density", info["gas_fields"])
+
+                meta, arrays, stars, stats = bridge.load_amr_via_yt(info_path)
+                self.assertIsNone(stars)
+                self.assertEqual(meta["code_type"], 6)
+                self.assertEqual(meta["num_cells"], 8)
+                self.assertTrue(meta["periodic"])
+                self.assertAlmostEqual(meta["box_size_kpc"], 80.0, places=4)
+                self.assertIn("(ramses)", stats["reader"])
+                np.testing.assert_allclose(arrays["vx_kms"], 30.0, rtol=1e-4)
+
 
 @unittest.skipIf(yt is None, "yt not installed")
 class EnzoYtLoadE2ETest(unittest.TestCase):
