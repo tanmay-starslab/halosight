@@ -4461,4 +4461,73 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn xray_sb_tolman_dimming_exact_deposition_and_panel_grid_parity() {
+        let mut snap = slab(20, 8, 50.0, 40.0, |_| 3.5e7);
+        snap.metallicity_zsun.fill(0.5);
+        snap.ne_cm3 = vec![1.16e-3; snap.len()];
+        snap.meta.redshift = 0.4;
+        let length_kpc = 80.0;
+        let z_obs = snap.meta.redshift;
+        let sb_pref = 1.0
+            / (4.0 * std::f64::consts::PI * (1.0 + z_obs).powi(4) * crate::xray::ARCMIN2_PER_SR);
+
+        let cam = ProjectionCamera::from_view_name(&snap, "xy");
+        let n_pix = 32usize;
+        let mid = 16 * n_pix + 16;
+
+        for (field_name, map_field, cool) in [
+            ("xray_soft_sb", MapField::XraySoftSb, xray_cooling_soft_cgs(3.5e7, 0.5)),
+            ("xray_hard_sb", MapField::XrayHardSb, xray_cooling_hard_cgs(3.5e7, 0.5)),
+        ] {
+            let expect = 1.16e-3 * 1e-3 * cool * (length_kpc * KPC_TO_CM) * sb_pref;
+            for dep in [
+                Deposition::Fast,
+                Deposition::Exact(crate::sph_deposit::SphKernel::CubicSpline),
+                Deposition::Exact(crate::sph_deposit::SphKernel::WendlandC2),
+            ] {
+                let mut r = req(&snap, field_name, MapMethod::Column);
+                r.camera = cam;
+                r.half_extent_kpc = 50.0;
+                r.n_pix = n_pix;
+                r.deposition = dep;
+                let m = render_field_map(&snap, &r).unwrap();
+                assert_eq!(m.deposition, dep.name());
+                let got = 10f64.powf(m.values[mid] as f64);
+                assert!(
+                    ((got - expect) / expect).abs() < 0.05,
+                    "{field_name} ({}): got={got:.4e}, expect={expect:.4e}",
+                    dep.name()
+                );
+
+                let grid = render_panel_grid(
+                    &snap,
+                    &PanelGridRequest {
+                        panels: vec![PanelKind::Field {
+                            field: map_field,
+                            weight: MapWeight::Mass,
+                            method: MapMethod::Column,
+                        }],
+                        camera: cam,
+                        half_extent_kpc: 50.0,
+                        box_rvir: None,
+                        depth_kpc: None,
+                        resolution: n_pix,
+                        deposition: dep,
+                        model: Default::default(),
+                    },
+                )
+                .unwrap();
+                let PanelGridItem::Field(pf) = &grid.panels[0] else { panic!() };
+                assert_eq!(pf.deposition, dep.name());
+                let got_grid = 10f64.powf(pf.values[mid] as f64);
+                assert!(
+                    ((got_grid - got) / got).abs() < 1e-5,
+                    "panel_grid vs render_field_map mismatch for {field_name} ({}): {got_grid:.4e} vs {got:.4e}",
+                    dep.name()
+                );
+            }
+        }
+    }
 }
