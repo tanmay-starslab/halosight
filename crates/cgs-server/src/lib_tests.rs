@@ -7669,6 +7669,7 @@ with h5py.File(path, "w") as f:
             "observed_counts_per_s_kev": [1.0, 2.0, 3.0]
         });
         let resp_bad = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -7680,6 +7681,39 @@ with h5py.File(path, "w") as f:
             .await
             .unwrap();
         assert_eq!(resp_bad.status(), StatusCode::BAD_REQUEST);
+
+        // Valid custom observed_counts_per_s_kev fitting with chi2 and galaxy_cluster preset
+        let obs_rates: Vec<f64> = (0..60).map(|i| 0.5 / (0.3 + 0.15 * i as f64)).collect();
+        let custom_payload = serde_json::json!({
+            "preset": "galaxy_cluster",
+            "instrument": "xrism_resolve",
+            "statistic": "chi2",
+            "exposure_ks": 80.0,
+            "num_bins": 60,
+            "run_fit": true,
+            "observed_counts_per_s_kev": obs_rates
+        });
+        let resp_custom = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/xspec/run")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(custom_payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_custom.status(), StatusCode::OK);
+        let body_custom = resp_custom.into_body().collect().await.unwrap().to_bytes();
+        let jc: serde_json::Value = serde_json::from_slice(&body_custom).unwrap();
+        assert_eq!(jc["preset"], "galaxy_cluster");
+        assert_eq!(jc["statistic"], "chi2");
+        assert_eq!(jc["spectrum"].as_array().unwrap().len(), 60);
+        // Inactive power-law gamma must not be perturbed on galaxy_cluster
+        assert!((jc["fitted_params"]["pl_gamma"].as_f64().unwrap() - 1.8).abs() < 1e-12);
+        assert!(jc["xspec_xcm"].as_str().unwrap().contains("abund angr"));
+        assert!(jc["xspec_xcm"].as_str().unwrap().contains("xsect bcmc"));
     }
 
     #[tokio::test]

@@ -881,9 +881,9 @@ pub use sed_fitter::{
     SedPriorBounds,
 };
 pub use xray::{
-    extract_beam_cells, synthesize_xray_microcalorimeter, XrayBeamCell, XrayInstrument,
-    XrayLineComplex, XrayLineComponent, XrayLineMarker, XrayMicrocalorimeterSpectrum,
-    XraySynthesisConfig,
+    extract_beam_cells, extract_beam_cells_with_options, synthesize_xray_microcalorimeter,
+    XrayBeamCell, XrayBeamExtraction, XrayInstrument, XrayLineComplex, XrayLineComponent,
+    XrayLineMarker, XrayMicrocalorimeterSpectrum, XraySynthesisConfig,
 };
 pub use xray_binary::{
     analyze_xray_binary, bhxrb_eddington_lum_erg_s, bhxrb_kerr_efficiency, bhxrb_kerr_horizon_rg,

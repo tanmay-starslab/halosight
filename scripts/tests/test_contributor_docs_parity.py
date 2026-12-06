@@ -42,8 +42,19 @@ def test_architecture_counts_match_code() -> None:
 
 
 def test_guide_and_contributing_counts_match_code() -> None:
-    assert f"({_icon_style_count()}-Style Icon System," in _read("docs/GUIDE.md")
-    assert f"| {_qa_step_count()}-step Playwright QA |" in _read("CONTRIBUTING.md")
+    guide = _read("docs/GUIDE.md")
+    assert f"({_icon_style_count()}-Style Icon System," in guide
+    assert "Spectra Focus (`Alt+3`)" not in guide
+    assert "Spectra Focus Layout (within `3D View`)" not in guide
+    assert "View → Toggle GPU / FPS Perf HUD" not in _read("docs/TROUBLESHOOTING.md")
+
+    qa_steps = _qa_step_count()
+    assert f"| {qa_steps}-step Playwright QA |" in _read("CONTRIBUTING.md")
+    qa_md = _read("docs/QA.md")
+    assert f"# HaloSight — {qa_steps}-Step Playwright QA" in qa_md
+    assert f"## 2. Global Assertions Enforced Across All {qa_steps} Steps" in qa_md
+    assert "68-Step" not in qa_md
+    assert "All 68 Steps" not in qa_md
 
 
 def test_docs_use_one_theme_vocabulary() -> None:
