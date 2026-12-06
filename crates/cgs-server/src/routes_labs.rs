@@ -1007,6 +1007,7 @@ pub mod toolkit_upload_api {
         "skirt",
         "radmc3d",
         "rascas",
+        "powderday",
         "arepo-sublink",
         "gizmo-fire",
         "colossus",
