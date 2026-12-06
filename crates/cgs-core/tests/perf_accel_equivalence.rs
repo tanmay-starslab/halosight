@@ -339,6 +339,7 @@ fn test_projections_and_stellar_composite_equivalence() {
             ProjectionMapKind::FrbDm,
             ProjectionMapKind::HiColumn,
         ],
+        ionization_model: cgs_core::ionization::IonizationModel::Cloudy17Fg11,
     };
 
     let t0 = Instant::now();

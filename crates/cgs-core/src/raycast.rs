@@ -990,6 +990,93 @@ impl SpatialIndex {
         })
     }
 
+    /// Exact Voronoi bisector ray-stepping that wraps across periodic cube faces when `period` is
+    /// `Some((box_origin, l_box))` (from [`verified_periodic_box`]), and otherwise falls back to
+    /// [`Self::trace_voronoi_bisector`].
+    pub(crate) fn trace_voronoi_bisector_periodic(
+        &self,
+        snapshot: &GasSnapshot,
+        origin: [f64; 3],
+        dir: [f64; 3],
+        length_kpc: f64,
+        period: Option<([f64; 3], f64)>,
+    ) -> Vec<(usize, f64, f64)> {
+        let Some((box_origin, l_box)) = period else {
+            return self.trace_voronoi_bisector(snapshot, origin, dir, length_kpc);
+        };
+        if !length_kpc.is_finite() || length_kpc <= 0.0 || !l_box.is_finite() || l_box <= 0.0 {
+            return Vec::new();
+        }
+        let mut pos: [f64; 3] = std::array::from_fn(|a| {
+            box_origin[a] + (origin[a] - box_origin[a]).rem_euclid(l_box)
+        });
+        let max_wraps = (((length_kpc / l_box).ceil() as usize)
+            .saturating_mul(4)
+            .saturating_add(64))
+        .min(MAX_COMPOUND_RAY_SLAB_SEGMENTS);
+
+        let mut out: Vec<(usize, f64, f64)> = Vec::new();
+        let mut s_cum = 0.0_f64;
+
+        for _ in 0..max_wraps {
+            let remaining = length_kpc - s_cum;
+            if remaining <= 1e-12 {
+                break;
+            }
+            let mut t_exit = f64::INFINITY;
+            for a in 0..3 {
+                let da = dir[a];
+                if da > 1e-15 {
+                    if pos[a] >= box_origin[a] + l_box - 1e-14 {
+                        pos[a] = box_origin[a];
+                    }
+                    let t_a = (box_origin[a] + l_box - pos[a]) / da;
+                    if t_a < t_exit {
+                        t_exit = t_a;
+                    }
+                } else if da < -1e-15 {
+                    if pos[a] <= box_origin[a] + 1e-14 {
+                        pos[a] = box_origin[a] + l_box;
+                    }
+                    let t_a = (box_origin[a] - pos[a]) / da;
+                    if t_a < t_exit {
+                        t_exit = t_a;
+                    }
+                }
+            }
+            if !t_exit.is_finite() || t_exit <= 0.0 {
+                break;
+            }
+            let seg_len = t_exit.min(remaining);
+            let seg_origin = pos;
+            let mut seg_cells =
+                self.trace_voronoi_bisector_unclipped(snapshot, seg_origin, dir, seg_len, period);
+            let seg_sum: f64 = seg_cells.iter().map(|c| c.2).sum();
+            if let Some(last) = seg_cells.last_mut() {
+                let resid = seg_len - seg_sum;
+                if resid.abs() > 0.0 && resid.abs() < 1e-6 && last.2 + resid > 0.0 {
+                    last.2 += resid;
+                    last.1 += 0.5 * resid;
+                }
+            }
+            for (cell_idx, local_s_mid, dl_kpc) in seg_cells {
+                out.push((cell_idx, s_cum + local_s_mid, dl_kpc));
+            }
+            s_cum += seg_len;
+            for a in 0..3 {
+                let next_coord = seg_origin[a] + dir[a] * seg_len;
+                if dir[a] > 1e-15 && next_coord >= box_origin[a] + l_box - 1e-12 {
+                    pos[a] = box_origin[a];
+                } else if dir[a] < -1e-15 && next_coord <= box_origin[a] + 1e-12 {
+                    pos[a] = box_origin[a] + l_box;
+                } else {
+                    pos[a] = box_origin[a] + (next_coord - box_origin[a]).rem_euclid(l_box);
+                }
+            }
+        }
+        out
+    }
+
     /// With `period = Some((box_origin, L))` the cell lookup also sees the periodic images of the
     /// seeds across the nearest faces, so face cells own their share of the wrapped Voronoi
     /// tessellation. Internally a cell is the key `idx + n * image` (image 0 = unshifted); the

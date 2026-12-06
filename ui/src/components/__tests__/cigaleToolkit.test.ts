@@ -82,4 +82,20 @@ describe('CigaleToolkitModal presets, formatting, and registration', () => {
     assert.match(mainSrc, /onOpenCigaleToolkit:\s*\(\)\s*=>\s*openCigaleToolkit\(\)/);
     assert.match(mainSrc, /case 'cigale-toolkit':/);
   });
+
+  it('supports user CSV/FITS/JSON upload, honest provenance with 1-click install, and ini/JSON/CSV export', () => {
+    const modalSrc = src('components/CigaleToolkitModal.ts');
+    assert.match(modalSrc, /TOOLKIT_UPLOAD_ACCEPT/);
+    assert.match(modalSrc, /parseUploadedToolkitFile/);
+    assert.match(modalSrc, /data-action="upload-file"/);
+    assert.match(modalSrc, /formatEngineProvenance/);
+    assert.match(modalSrc, /triggerToolkitEnvInstall/);
+    assert.match(modalSrc, /\/api\/toolkits\/cigale\/upstream/);
+    assert.match(modalSrc, /Analytical Preview/);
+    assert.match(modalSrc, /data-action="install-env"/);
+    assert.match(modalSrc, /data-action="export-json"/);
+    assert.match(modalSrc, /data-action="export-csv"/);
+    assert.match(modalSrc, /exportToolkitJson/);
+    assert.match(modalSrc, /exportToolkitCsv/);
+  });
 });

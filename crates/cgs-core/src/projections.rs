@@ -22,7 +22,7 @@
 //! 10. `IonColumn(ion)` (any tracked ion column $N_{\rm ion}$ [cm^-2], e.g. `n_ovi`, `n_mgii`)
 
 use crate::io::fits_writer::{write_image_fits_2d, ImageFitsMeta};
-use crate::ionization::IonId;
+use crate::ionization::{IonId, IonizationModel};
 use crate::snapshot::GasSnapshot;
 use crate::volume::VolumeField;
 use crate::xray::{
@@ -314,6 +314,8 @@ pub struct ProjectionConfig {
     pub size: usize,
     pub half_extent_kpc: f64,
     pub camera: ProjectionCamera,
+    /// CLOUDY ionization table used for [`ProjectionMapKind::IonColumn`] maps.
+    pub ionization_model: IonizationModel,
 }
 
 /// Single calibrated 2D sky projection map.
@@ -613,7 +615,7 @@ pub fn project_multi_messenger_maps_with(
         } else {
             Some(crate::ionization::FixedRedshiftCloudyLut::new(
                 z,
-                crate::ionization::IonizationModel::Cloudy17Fg11,
+                cfg.ionization_model,
                 &ions,
             ))
         }
@@ -1144,6 +1146,7 @@ mod tests {
             size: 32,
             half_extent_kpc: 100.0,
             camera: ProjectionCamera::from_view_name(&snap, "xy"),
+            ionization_model: IonizationModel::Cloudy17Fg11,
         };
         let local = project_multi_messenger_maps(&snap, &cfg);
         snap.meta.center_kpc = [31395.65, 39069.73, 35321.87];
@@ -1184,6 +1187,7 @@ mod tests {
             size,
             half_extent_kpc: half_xy,
             camera: ProjectionCamera::from_view_name(&snap, "xy"),
+            ionization_model: IonizationModel::Cloudy17Fg11,
         };
 
         let bundle = project_multi_messenger_maps(&snap, &cfg);
@@ -1301,6 +1305,7 @@ mod tests {
             size: 64,
             half_extent_kpc: half_xy,
             camera: ProjectionCamera::from_view_name(&snap, "xy"),
+            ionization_model: IonizationModel::Cloudy17Fg11,
         };
         let bundle = project_multi_messenger_maps(&snap, &cfg);
         let p_center = 32 * 64 + 32;
@@ -1354,6 +1359,7 @@ mod tests {
             size,
             half_extent_kpc: 100.0,
             camera: ProjectionCamera::from_view_name(&snap, "xy"),
+            ionization_model: IonizationModel::Cloudy17Fg11,
         };
         let bundle = project_multi_messenger_maps(&snap, &cfg);
         let pix = 200.0 / size as f64;
@@ -1402,6 +1408,7 @@ mod tests {
             size,
             half_extent_kpc: half_xy,
             camera: ProjectionCamera::from_view_name(&snap, "xy"),
+            ionization_model: IonizationModel::Cloudy17Fg11,
         };
         let bundle = project_multi_messenger_maps(&snap, &cfg);
         let mid = size / 2;
@@ -1521,6 +1528,7 @@ mod tests {
             size,
             half_extent_kpc: half_ext,
             camera: cam,
+            ionization_model: IonizationModel::Cloudy17Fg11,
         };
         let bundle = project_multi_messenger_maps(&snap, &cfg);
         assert_eq!(bundle.maps.len(), maps.len());
@@ -1769,6 +1777,7 @@ mod tests {
                     size,
                     half_extent_kpc: half_ext,
                     camera: cam,
+                    ionization_model: IonizationModel::Cloudy17Fg11,
                 },
             );
             assert_eq!(
@@ -1827,6 +1836,7 @@ mod tests {
             size: 32,
             half_extent_kpc: 200.0,
             camera: ProjectionCamera::from_angles(0.0, 0.0, 0.0),
+            ionization_model: IonizationModel::Cloudy17Fg11,
         };
         let bundle = project_multi_messenger_maps(&snap, &cfg);
         assert!(bundle.lx_soft_erg_s.is_finite());
@@ -1866,6 +1876,7 @@ mod tests {
             size: 16,
             half_extent_kpc: 200.0,
             camera: ProjectionCamera::from_angles(0.0, 0.0, 0.0),
+            ionization_model: IonizationModel::Cloudy17Fg11,
         };
         let b_base = project_multi_messenger_maps(&base, &cfg);
         let b_nan_z = project_multi_messenger_maps(&with_nan_z, &cfg);
@@ -1942,6 +1953,7 @@ mod tests {
             size: 32,
             half_extent_kpc: 200.0,
             camera: cam,
+            ionization_model: IonizationModel::Cloudy17Fg11,
         };
         let sub_cfg = ProjectionConfig {
             maps: vec![
@@ -1953,6 +1965,7 @@ mod tests {
             size: 32,
             half_extent_kpc: 200.0,
             camera: cam,
+            ionization_model: IonizationModel::Cloudy17Fg11,
         };
         let full = project_multi_messenger_maps(&snap, &full_cfg);
         let sub = project_multi_messenger_maps(&snap, &sub_cfg);
@@ -2024,6 +2037,7 @@ mod tests {
                 size: n,
                 half_extent_kpc: half,
                 camera: cam,
+                ionization_model: IonizationModel::Cloudy17Fg11,
             };
             let bundle = project_multi_messenger_maps(&snap, &cfg);
             let map = &bundle.maps[0];
