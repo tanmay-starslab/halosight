@@ -430,6 +430,58 @@ pub fn lock_changes(old: &str, new: &str) -> Vec<(String, Option<String>, Option
 // Paths and the install plan
 // ---------------------------------------------------------------------------------------------
 
+/// Opt-in environment variable allowing group-readable (`0750` / `2750`) permissions
+/// on `CGS_ENVS_DIR` instead of forcing private `0700`.
+pub const ENVS_SHARED_ENV: &str = "CGS_ENVS_SHARED";
+
+fn parse_env_flag(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
+
+fn shared_from_env() -> bool {
+    std::env::var(ENVS_SHARED_ENV)
+        .ok()
+        .is_some_and(|v| parse_env_flag(&v))
+}
+
+#[cfg(unix)]
+fn dir_mode(path: &Path) -> std::io::Result<u32> {
+    use std::os::unix::fs::PermissionsExt;
+    Ok(std::fs::metadata(path)?.permissions().mode())
+}
+
+#[cfg(unix)]
+fn set_shared_dir_mode(path: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = dir_mode(path).map_err(|e| format!("Cannot stat {}: {e}", path.display()))?;
+    let target = (mode & 0o2000) | 0o750;
+    if (mode & 0o2777) != target {
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(target))
+            .map_err(|e| format!("Cannot set permissions on {}: {e}", path.display()))?;
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn validate_root_mode(root: &Path, mode: u32, check_group_write: bool) -> Result<(), String> {
+    if mode & 0o002 != 0 {
+        return Err(format!(
+            "Refusing a world-writable environments root: {}",
+            root.display()
+        ));
+    }
+    if check_group_write && (mode & 0o020 != 0) {
+        return Err(format!(
+            "Refusing a group-writable environments root in shared mode ({ENVS_SHARED_ENV}=1 requires read-only group access such as 0750 or 2750): {}",
+            root.display()
+        ));
+    }
+    Ok(())
+}
+
 /// `CGS_ENVS_DIR`, else the per-user app data dir (never a cache dir: users clear those).
 pub fn default_root() -> Option<PathBuf> {
     let env = |k: &str| {
@@ -742,6 +794,7 @@ pub struct EnvsManager {
     /// any download.
     uv_bundle_dir: Option<PathBuf>,
     uv_search_path: bool,
+    shared: bool,
     net: NetCheck,
     timeout: Duration,
     ops: Mutex<HashMap<String, Arc<Op>>>,
@@ -764,6 +817,7 @@ impl EnvsManager {
             uv_pin: host_uv_asset().and_then(|a| uv_pin_for(UV_PINS, a)),
             uv_bundle_dir: None,
             uv_search_path: true,
+            shared: false,
             net: NetCheck::Real,
             timeout: UV_TIMEOUT,
             ops: Mutex::new(HashMap::new()),
@@ -774,7 +828,18 @@ impl EnvsManager {
     pub fn from_env() -> Self {
         let mut m = Self::new(default_root(), bundled_groups());
         m.uv_bundle_dir = crate::labs_api::locate_toolkits_dir().map(|d| d.join("envs"));
+        m.shared = shared_from_env();
         m
+    }
+
+    /// Opt in to shared group-readable (`0750` / `2750`) permissions instead of private `0700`.
+    pub fn with_shared(mut self, shared: bool) -> Self {
+        self.shared = shared;
+        self
+    }
+
+    pub fn is_shared(&self) -> bool {
+        self.shared
     }
 
     /// Test hook: no `CGS_UV` or `PATH` lookup, and fetch uv from `pin` (bundle dir first).
@@ -863,11 +928,38 @@ impl EnvsManager {
         dir.is_dir().then_some(dir)
     }
 
+    fn root_is_safe_to_execute(&self) -> bool {
+        let Some(root) = self.root.as_deref() else {
+            return false;
+        };
+        #[cfg(unix)]
+        if let Ok(mode) = dir_mode(root) {
+            if mode & 0o002 != 0 {
+                tracing::warn!(
+                    "Ignoring world-writable environments root: {}",
+                    root.display()
+                );
+                return false;
+            }
+            if self.shared && (mode & 0o020 != 0) {
+                tracing::warn!(
+                    "Ignoring group-writable shared environments root: {} (expected 0750 or 2750)",
+                    root.display()
+                );
+                return false;
+            }
+        }
+        true
+    }
+
     /// Interpreter of a group's installed managed env. `None` when `CGS_PYTHON` is set (it
     /// overrides every group, for HPC deployments and fixtures) or the env is not installed;
     /// callers then use their usual resolution, which honours `CGS_PYTHON` first.
     pub fn managed_python_for_group(&self, id: &str) -> Option<PathBuf> {
         if std::env::var_os("CGS_PYTHON").is_some_and(|v| !v.is_empty()) {
+            return None;
+        }
+        if !self.root_is_safe_to_execute() {
             return None;
         }
         Some(venv_python(&self.current_dir(id)?)).filter(|p| p.is_file())
@@ -923,12 +1015,14 @@ impl EnvsManager {
         if let Some(p) = self.cgs_uv().map(PathBuf::from) {
             return p.is_file().then_some(p);
         }
-        if let Some(tools) = self.root.as_ref().map(|r| r.join("tools").join("uv")) {
-            let pinned = self.uv_pin.as_ref().map(|p| tools.join(&p.version));
-            for dir in pinned.into_iter().chain([tools.clone()]) {
-                let p = dir.join(uv_exe());
-                if p.is_file() {
-                    return Some(p);
+        if self.root_is_safe_to_execute() {
+            if let Some(tools) = self.root.as_ref().map(|r| r.join("tools").join("uv")) {
+                let pinned = self.uv_pin.as_ref().map(|p| tools.join(&p.version));
+                for dir in pinned.into_iter().chain([tools.clone()]) {
+                    let p = dir.join(uv_exe());
+                    if p.is_file() {
+                        return Some(p);
+                    }
                 }
             }
         }
@@ -965,6 +1059,13 @@ impl EnvsManager {
             .join("tools")
             .join("uv");
         std::fs::create_dir_all(&tools).map_err(|e| (e.to_string(), false))?;
+        #[cfg(unix)]
+        if self.shared {
+            if let Some(root) = self.root.as_deref() {
+                set_shared_dir_mode(&root.join("tools")).map_err(|e| (e, false))?;
+                set_shared_dir_mode(&tools).map_err(|e| (e, false))?;
+            }
+        }
         let bundled = self
             .uv_bundle_dir
             .as_ref()
@@ -985,6 +1086,12 @@ impl EnvsManager {
             }
         };
         let exe = install_uv_archive(&bytes, pin, &tools, tag).map_err(|e| (e, false))?;
+        #[cfg(unix)]
+        if self.shared {
+            if let Some(ver_dir) = exe.parent() {
+                set_shared_dir_mode(ver_dir).map_err(|e| (e, false))?;
+            }
+        }
         frame(
             json!({ "t": "log", "line": format!("sha256 ok; uv {} installed at {}", pin.version, exe.display()) }),
         );
@@ -1173,6 +1280,12 @@ impl EnvsManager {
             .root
             .clone()
             .ok_or("No app data directory: set CGS_ENVS_DIR")?;
+        #[cfg(unix)]
+        let pre_existing_mode = dir_mode(&root).ok();
+        #[cfg(unix)]
+        if let Some(mode) = pre_existing_mode {
+            validate_root_mode(&root, mode, self.shared)?;
+        }
         std::fs::create_dir_all(root.join("ops"))
             .map_err(|e| format!("Cannot create {}: {e}", root.display()))?;
         std::fs::create_dir_all(root.join("locks"))
@@ -1180,17 +1293,34 @@ impl EnvsManager {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let mode = std::fs::metadata(&root)
-                .map_err(|e| e.to_string())?
-                .permissions()
-                .mode();
-            if mode & 0o002 != 0 {
-                return Err(format!(
-                    "Refusing a world-writable environments root: {}",
-                    root.display()
-                ));
+            let mode = dir_mode(&root).map_err(|e| e.to_string())?;
+            validate_root_mode(&root, mode, self.shared && pre_existing_mode.is_some())?;
+            if self.shared {
+                if let Some(prev) = pre_existing_mode.filter(|m| m & 0o007 != 0) {
+                    tracing::warn!(
+                        "Tightening world permissions on shared environments root {} from {:04o} to {:04o}",
+                        root.display(),
+                        prev & 0o7777,
+                        (prev & 0o2000) | 0o750
+                    );
+                }
+                set_shared_dir_mode(&root)?;
+                for sub in ["ops", "locks"] {
+                    set_shared_dir_mode(&root.join(sub))?;
+                }
+            } else {
+                if let Some(prev) = pre_existing_mode.filter(|m| m & 0o077 != 0) {
+                    tracing::warn!(
+                        "Tightening permissions on private environments root {} from {:04o} to 0700 (set {ENVS_SHARED_ENV}=1 for group-readable 0750 mode)",
+                        root.display(),
+                        prev & 0o7777
+                    );
+                }
+                if (mode & 0o7777) != 0o700 {
+                    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700))
+                        .map_err(|e| format!("Cannot set permissions on {}: {e}", root.display()))?;
+                }
             }
-            let _ = std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700));
         }
         Ok(root)
     }
@@ -1227,6 +1357,7 @@ impl EnvsManager {
         let groups: Vec<Value> = self.groups.iter().map(|g| self.group_status(g)).collect();
         let mut out = json!({
             "root": root.map(|r| r.display().to_string()),
+            "shared": self.shared,
             "uv": self.find_uv().map(|p| p.display().to_string()),
             "uv_bootstrap": self.bootstrap_pin().map(|p| p.version),
             "python": PYTHON_VERSION,
@@ -1437,6 +1568,15 @@ impl EnvsManager {
         let result: Result<(), (String, bool)> = async {
             let project = env_dir.join("project");
             std::fs::create_dir_all(&project).map_err(|e| (e.to_string(), false))?;
+            #[cfg(unix)]
+            if self.shared {
+                if let Some(root) = self.root.as_deref() {
+                    set_shared_dir_mode(&root.join("envs")).map_err(|e| (e, false))?;
+                    set_shared_dir_mode(&gdir).map_err(|e| (e, false))?;
+                    set_shared_dir_mode(&env_dir).map_err(|e| (e, false))?;
+                    set_shared_dir_mode(&project).map_err(|e| (e, false))?;
+                }
+            }
             std::fs::write(project.join("pyproject.toml"), &spec.pyproject)
                 .map_err(|e| (e.to_string(), false))?;
             std::fs::write(project.join("uv.lock"), &spec.lock)

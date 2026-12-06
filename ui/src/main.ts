@@ -1524,6 +1524,18 @@ function bootstrap(): void {
     (m) =>
       new m.GalapyToolkitModal({
         onPopOut: () => popOutToolkit('galapy'),
+        onRunUpstream: ({ redshift, points }) => {
+          const zLo = Math.max(0.01, Number((redshift - 0.5).toFixed(2)));
+          const zHi = Number((redshift + 0.5).toFixed(2));
+          void upstreamSedWorkbenchModal.openWith((inst) =>
+            inst.openWithEngine('galapy', {
+              points,
+              dataKind: 'photometry',
+              priors: { z: [zLo, zHi] },
+              labelNote: `Handed off ${points.length} bands from GalaPy Studio (z ~ ${redshift.toFixed(2)})`,
+            }),
+          );
+        },
       }),
     lazyModalBase,
   );
@@ -1570,6 +1582,18 @@ function bootstrap(): void {
     (m) =>
       new m.DspsToolkitModal({
         onPopOut: () => popOutToolkit('dsps'),
+        onRunUpstream: ({ redshift, points }) => {
+          const zLo = Math.max(0.01, Number((redshift - 0.5).toFixed(2)));
+          const zHi = Number((redshift + 0.5).toFixed(2));
+          void upstreamSedWorkbenchModal.openWith((inst) =>
+            inst.openWithEngine('dsps', {
+              points,
+              dataKind: 'photometry',
+              priors: { z: [zLo, zHi] },
+              labelNote: `Handed off ${points.length} bands from DSPS Studio (z ~ ${redshift.toFixed(2)})`,
+            }),
+          );
+        },
       }),
     lazyModalBase,
   );
@@ -1799,7 +1823,22 @@ function bootstrap(): void {
   const bagpipesToolkitModal = createLazyModal(
     'bagpipesToolkit',
     () => import('./components/BagpipesToolkitModal'),
-    (m) => new m.BagpipesToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    (m) =>
+      new m.BagpipesToolkitModal({
+        onNotify: (msg, sub) => showToast(msg, sub),
+        onRunUpstream: ({ redshift, points }) => {
+          const zLo = Math.max(0.01, Number((redshift - 0.5).toFixed(2)));
+          const zHi = Number((redshift + 0.5).toFixed(2));
+          void upstreamSedWorkbenchModal.openWith((inst) =>
+            inst.openWithEngine('bagpipes', {
+              points,
+              dataKind: 'photometry',
+              priors: { z: [zLo, zHi] },
+              labelNote: `Handed off ${points.length} bands from Bagpipes Studio (z ~ ${redshift.toFixed(2)})`,
+            }),
+          );
+        },
+      }),
     lazyModalBase,
   );
   const ppxfToolkitModal = createLazyModal(
@@ -1811,7 +1850,22 @@ function bootstrap(): void {
   const prospectorToolkitModal = createLazyModal(
     'prospectorToolkit',
     () => import('./components/ProspectorToolkitModal'),
-    (m) => new m.ProspectorToolkitModal({ onNotify: (msg, sub) => showToast(msg, sub) }),
+    (m) =>
+      new m.ProspectorToolkitModal({
+        onNotify: (msg, sub) => showToast(msg, sub),
+        onRunUpstream: ({ redshift, points }) => {
+          const zLo = Math.max(0.01, Number((redshift - 0.5).toFixed(2)));
+          const zHi = Number((redshift + 0.5).toFixed(2));
+          void upstreamSedWorkbenchModal.openWith((inst) =>
+            inst.openWithEngine('prospector', {
+              points,
+              dataKind: 'photometry',
+              priors: { z: [zLo, zHi] },
+              labelNote: `Handed off ${points.length} bands from Prospector Studio (z ~ ${redshift.toFixed(2)})`,
+            }),
+          );
+        },
+      }),
     lazyModalBase,
   );
   const radexToolkitModal = createLazyModal(

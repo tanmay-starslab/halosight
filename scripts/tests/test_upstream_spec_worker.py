@@ -29,10 +29,10 @@ def _make_synthetic_ovi_spectrum(n: int = 160) -> tuple[np.ndarray, np.ndarray, 
     return wave, flux, err
 
 
-def test_status_probes_all_six_packages():
+def test_status_probes_all_eight_packages():
     res = usw.handle_status()
-    assert res["total_packages_count"] == 6
-    for pkg in ("trident", "linetools", "VoigtFit", "rbcodes", "pyigm", "astropy"):
+    assert res["total_packages_count"] == 8
+    for pkg in ("trident", "linetools", "VoigtFit", "rbcodes", "pyigm", "specutils", "salsa", "astropy"):
         assert pkg in res["packages"]
         entry = res["packages"][pkg]
         assert isinstance(entry["installed"], bool)
@@ -43,6 +43,7 @@ def test_status_probes_all_six_packages():
         "aodm",
         "voigt_fit",
         "trident_ray",
+        "salsa_absorbers",
         "ew_limit",
     }
 
@@ -125,9 +126,9 @@ def test_load_spectrum_hdf5(tmp_path: Path):
 
 @pytest.mark.parametrize(
     "step",
-    ["continuum_fit", "line_id", "aodm", "voigt_fit", "trident_ray", "ew_limit"],
+    ["continuum_fit", "line_id", "aodm", "voigt_fit", "trident_ray", "salsa_absorbers", "ew_limit"],
 )
-def test_run_step_all_six_operations(step: str):
+def test_run_step_all_seven_operations(step: str):
     wave, flux, err = _make_synthetic_ovi_spectrum(140)
     payload = {
         "step": step,
@@ -173,7 +174,7 @@ def test_cli_roundtrip_status_and_invalid_step():
     )
     assert proc.returncode == 0
     data = json.loads(proc.stdout)
-    assert data["total_packages_count"] == 6
+    assert data["total_packages_count"] == 8
 
     bad = subprocess.run(
         [sys.executable, str(WORKER), "--run-step"],
@@ -586,3 +587,303 @@ def test_ew_limit_is_builtin_and_its_script_reproduces_the_summary(tmp_path: Pat
     s = res["summary"]
     assert f"W_r = {s['ew_rest_ma']:.2f} +/- {s['ew_rest_err_ma']:.2f} mA" in proc.stdout
     assert f"3-sigma log N < {s['log_n_3sigma_upper']:.3f}" in proc.stdout
+
+
+# ---------------------------------------------------------------------------
+# Real Upstream CGM Execution & Anti-Stub Honesty Tests (#1710)
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("step", ["trident_ray", "salsa_absorbers"])
+def test_sim_steps_without_snapshot_never_claim_upstream(
+    monkeypatch: pytest.MonkeyPatch, step: str
+):
+    """Atomic-data lookup or 1D fallback without a real snapshot/ray must never claim upstream."""
+    monkeypatch.setattr(usw, "_probe_module", lambda _imp, _dist: (True, "9.9.9"))
+    wave, flux, err = _make_synthetic_ovi_spectrum(140)
+    res = usw.handle_run_step(
+        {
+            "step": step,
+            "wave_a": wave.tolist(),
+            "flux": flux.tolist(),
+            "err": err.tolist(),
+            "z_abs": 0.226,
+            "ion_name": "O VI 1031.93",
+            "rest_wave_a": 1031.9261,
+            "f_osc": 0.13254,
+            "gamma_s_inv": 4.149e8,
+            "v_min_kms": -150.0,
+            "v_max_kms": 150.0,
+        }
+    )
+    assert res["engine_mode"] == "builtin_preview"
+    assert res["provenance_label"] == "Built-in Preview"
+    assert res["engine_version"] is None
+
+
+def test_line_id_atomic_lookup_only_never_claims_upstream(monkeypatch: pytest.MonkeyPatch):
+    """If linetools AbsLine measurement fails, line_id must fall back to builtin_preview (never upstream)."""
+    import types
+
+    class _FakeLineList:
+        def __init__(self, _name: str):
+            pass
+
+        def available_transitions(self, _wvlim, **_kwargs):
+            return [{"name": "OVI 1031", "wrest": 1031.9261, "f": 0.13254, "gamma": 4.149e8}]
+
+    class _FakeXSpec:
+        @classmethod
+        def from_tuple(cls, _t):
+            return cls()
+
+    class _BrokenAbsLine:
+        def __init__(self, *args, **kwargs):
+            raise RuntimeError("simulated AbsLine failure")
+
+    fake_lt = types.ModuleType("linetools")
+    fake_lists = types.ModuleType("linetools.lists")
+    fake_ll = types.ModuleType("linetools.lists.linelist")
+    fake_ll.LineList = _FakeLineList  # type: ignore[attr-defined]
+    fake_spec = types.ModuleType("linetools.spectra")
+    fake_xspec = types.ModuleType("linetools.spectra.xspectrum1d")
+    fake_xspec.XSpectrum1D = _FakeXSpec  # type: ignore[attr-defined]
+    fake_sl = types.ModuleType("linetools.spectralline")
+    fake_sl.AbsLine = _BrokenAbsLine  # type: ignore[attr-defined]
+
+    for mod_name, mod in [
+        ("linetools", fake_lt),
+        ("linetools.lists", fake_lists),
+        ("linetools.lists.linelist", fake_ll),
+        ("linetools.spectra", fake_spec),
+        ("linetools.spectra.xspectrum1d", fake_xspec),
+        ("linetools.spectralline", fake_sl),
+    ]:
+        monkeypatch.setitem(sys.modules, mod_name, mod)
+    monkeypatch.setattr(usw, "_probe_module", lambda imp, _dist: (imp == "linetools", "0.3.2" if imp == "linetools" else None))
+
+    wave, flux, err = _make_synthetic_ovi_spectrum(140)
+    res = usw.handle_run_step(
+        {
+            "step": "line_id",
+            "wave_a": wave.tolist(),
+            "flux": flux.tolist(),
+            "err": err.tolist(),
+            "z_abs": 0.226,
+        }
+    )
+    assert res["engine_mode"] == "builtin_preview"
+    assert res["provenance_label"] == "Built-in Preview"
+    assert any("never labelled upstream" in w or "fallback" in w for w in res["warnings"])
+
+
+def test_trident_and_salsa_reject_unconfined_paths(tmp_path: Path):
+    allowed = tmp_path / "allowed"
+    outside = tmp_path / "outside"
+    allowed.mkdir()
+    outside.mkdir()
+    secret_h5 = outside / "secret.h5"
+    secret_h5.write_bytes(b"not-a-real-h5")
+
+    for step in ("trident_ray", "salsa_absorbers"):
+        for key in ("snapshot_path", "ray_path"):
+            with pytest.raises(ValueError, match="outside allowed"):
+                usw.handle_run_step(
+                    {
+                        "step": step,
+                        key: str(secret_h5),
+                        "allowed_roots": [str(allowed)],
+                        "ion_name": "H I",
+                    }
+                )
+
+
+def test_real_specutils_load_spectrum_fits_wcs_and_table(tmp_path: Path):
+    pytest.importorskip("specutils")
+    astropy_fits = pytest.importorskip("astropy.io.fits")
+    wave, flux, err = _make_synthetic_ovi_spectrum(120)
+
+    # Tabular FITS with physical units -> read by real specutils.Spectrum.read
+    tab_path = tmp_path / "specutils_cos.fits"
+    cols = [
+        astropy_fits.Column(name="WAVELENGTH", format="D", array=wave, unit="Angstrom"),
+        astropy_fits.Column(name="FLUX", format="D", array=flux, unit="erg / (cm2 s Angstrom)"),
+        astropy_fits.Column(name="ERROR", format="D", array=err, unit="erg / (cm2 s Angstrom)"),
+    ]
+    hdul = astropy_fits.HDUList(
+        [astropy_fits.PrimaryHDU(), astropy_fits.BinTableHDU.from_columns(cols, name="SCI")]
+    )
+    hdul[0].header["OBJECT"] = "QSO_SPECUTILS"
+    hdul.writeto(tab_path, overwrite=True)
+
+    loaded = usw.handle_load_spectrum({"path": str(tab_path)})
+    assert loaded["engine_mode"] == "upstream"
+    assert loaded["engine_package"] == "specutils"
+    assert loaded["provenance_label"] == "Native Upstream"
+    assert loaded["metadata"]["reader"].startswith("specutils.")
+    assert loaded["metadata"]["object_name"] == "QSO_SPECUTILS"
+    assert len(loaded["wave_a"]) == 120
+    assert loaded["wave_a"][0] == pytest.approx(float(wave[0]), rel=1e-5)
+
+    # Plain CSV must remain builtin_preview (specutils did not parse it)
+    csv_path = tmp_path / "plain.csv"
+    csv_path.write_text(
+        "wave_a,flux,err\n" + "\n".join(f"{w:.5f},{f:.6f},{e:.4f}" for w, f, e in zip(wave, flux, err)) + "\n",
+        encoding="utf-8",
+    )
+    loaded_csv = usw.handle_load_spectrum({"path": str(csv_path)})
+    assert loaded_csv["engine_mode"] == "builtin_preview"
+    assert loaded_csv["provenance_label"] == "Built-in Preview"
+
+
+def test_real_linetools_line_id_measures_ew_aodm_and_handoff():
+    pytest.importorskip("linetools")
+    wave, flux, err = _make_synthetic_ovi_spectrum(180)
+    res = usw.handle_run_step(
+        {
+            "step": "line_id",
+            "wave_a": wave.tolist(),
+            "flux": flux.tolist(),
+            "err": err.tolist(),
+            "continuum": np.ones_like(wave).tolist(),
+            "z_abs": 0.226,
+            "linelist": "ISM",
+            "velocity_tol_kms": 150.0,
+        }
+    )
+    assert res["engine_mode"] == "upstream"
+    assert res["engine_package"] == "linetools"
+    assert res["provenance_label"] == "Native Upstream"
+    assert res["engine_version"] is not None
+    assert res["summary"]["n_detected"] >= 1
+    top = res["identified_lines"][0]
+    assert top["detected"] is True
+    assert top["ew_est_ma"] > 50.0
+    assert top["ew_err_ma"] > 0.0
+    assert top["log_n_aodm"] > 13.5
+    assert res["handoff_abssystem"]["schema"] == "halosight.abssystem.v1"
+    assert len(res["handoff_abssystem"]["lines"]) >= 1
+
+    # Verify CLI subprocess stdout is clean JSON with zero linetools stdout chatter
+    proc = subprocess.run(
+        [sys.executable, str(WORKER), "--run-step"],
+        input=json.dumps(
+            {
+                "step": "line_id",
+                "wave_a": wave.tolist(),
+                "flux": flux.tolist(),
+                "err": err.tolist(),
+                "z_abs": 0.226,
+            }
+        ),
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    cli_out = json.loads(proc.stdout)
+    assert cli_out["engine_mode"] == "upstream"
+    assert cli_out["engine_package"] == "linetools"
+
+
+def test_real_trident_and_salsa_on_real_lightray_hdf5(tmp_path: Path):
+    yt = pytest.importorskip("yt")
+    trident = pytest.importorskip("trident")
+    pytest.importorskip("salsa")
+
+    yt.set_log_level(50)
+    n = 16
+    grid_x = np.linspace(-1.0, 1.0, n)
+    xx, yy, zz = np.meshgrid(grid_x, grid_x, grid_x, indexing="ij")
+    r2 = xx**2 + yy**2 + zz**2
+    dens = 1e-26 * np.exp(-r2 / 0.25) + 1e-29
+    temp = 1.5e4 * np.ones((n, n, n))
+    h_p0 = 1e-7 * np.exp(-r2 / 0.25) + 1e-11
+    vx = 30e5 * xx
+    vy = np.zeros((n, n, n))
+    vz = np.zeros((n, n, n))
+    ds = yt.load_uniform_grid(
+        {
+            ("gas", "density"): (dens, "g/cm**3"),
+            ("gas", "temperature"): (temp, "K"),
+            ("gas", "H_p0_number_density"): (h_p0, "cm**-3"),
+            ("gas", "velocity_x"): (vx, "cm/s"),
+            ("gas", "velocity_y"): (vy, "cm/s"),
+            ("gas", "velocity_z"): (vz, "cm/s"),
+        },
+        (n, n, n),
+        length_unit=(100.0, "kpc"),
+        bbox=np.array([[0.0, 1.0], [0.0, 1.0], [0.0, 1.0]]),
+    )
+    ray_h5 = tmp_path / "ray0.h5"
+    trident.make_simple_ray(
+        ds,
+        start_position=[0.05, 0.5, 0.5],
+        end_position=[0.95, 0.5, 0.5],
+        lines=["H I"],
+        fields=[("gas", "density"), ("gas", "temperature"), ("gas", "H_p0_number_density")],
+        ftype="gas",
+        data_filename=str(ray_h5),
+    )
+
+    # 1. Real upstream trident_ray via CLI subprocess (checks clean JSON stdout too)
+    tr_proc = subprocess.run(
+        [sys.executable, str(WORKER), "--run-step"],
+        input=json.dumps(
+            {
+                "step": "trident_ray",
+                "ray_path": str(ray_h5),
+                "allowed_roots": [str(tmp_path)],
+                "ion_name": "H I",
+                "rest_wave_a": 1215.6701,
+                "z_abs": 0.0,
+                "v_min_kms": -200.0,
+                "v_max_kms": 200.0,
+                "fwhm_kms": 17.0,
+                "dlambda_a": 0.05,
+            }
+        ),
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert tr_proc.returncode == 0, tr_proc.stderr
+    tr_out = json.loads(tr_proc.stdout)
+    assert tr_out["engine_mode"] == "upstream"
+    assert tr_out["engine_package"] == "trident"
+    assert tr_out["provenance_label"] == "Native Upstream"
+    assert tr_out["summary"]["max_tau"] > 0.0
+    assert tr_out["summary"]["min_flux"] < 0.99
+    assert tr_out["handoff_spectrum"]["schema"] == "halosight.spectrum1d.v1"
+    assert len(tr_out["ray_profiles"]["l_kpc"]) > 0
+
+    # 2. Real upstream salsa_absorbers via CLI subprocess
+    sa_proc = subprocess.run(
+        [sys.executable, str(WORKER), "--run-step"],
+        input=json.dumps(
+            {
+                "step": "salsa_absorbers",
+                "ray_path": str(ray_h5),
+                "allowed_roots": [str(tmp_path)],
+                "ion_name": "H I",
+                "velocity_res_kms": 10.0,
+                "absorber_min_log_n": 12.0,
+                "salsa_frac": 0.8,
+            }
+        ),
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert sa_proc.returncode == 0, sa_proc.stderr
+    sa_out = json.loads(sa_proc.stdout)
+    assert sa_out["engine_mode"] == "upstream"
+    assert sa_out["engine_package"] == "astro-salsa"
+    assert sa_out["provenance_label"] == "Native Upstream"
+    assert sa_out["summary"]["n_absorbers"] >= 1
+    assert sa_out["absorbers"][0]["log_n"] >= 12.0
+    assert sa_out["handoff_absorbers"]["schema"] == "halosight.salsa_absorbers.v1"
+    assert "log_n" in sa_out["handoff_absorbers"]["csv"]

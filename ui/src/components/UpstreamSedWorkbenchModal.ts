@@ -17,7 +17,7 @@ export type UpstreamSedEngineId =
   | 'ppxf'
   | 'lenstronomy';
 
-export type UpstreamSedSamplerId = 'auto' | 'emcee' | 'dynesty' | 'builtin_affine_mcmc';
+export type UpstreamSedSamplerId = 'auto' | 'emcee' | 'dynesty' | 'nautilus' | 'builtin_affine_mcmc';
 export type UpstreamSedDataKind = 'photometry' | 'spectrum_1d';
 
 export interface UpstreamSedPackageStatus {
@@ -27,6 +27,7 @@ export interface UpstreamSedPackageStatus {
   installed: boolean;
   version: string | null;
   install_command: string;
+  env_group?: string | null;
 }
 
 export interface UpstreamSedStatusResponse {
@@ -75,6 +76,10 @@ export interface UpstreamSedRunRequest {
   n_walkers: number;
   n_steps: number;
   seed: number;
+  sfh_model?: string;
+  dust_law?: string;
+  ssp_file?: string;
+  force_analytical_preview?: boolean;
 }
 
 export interface SedCurvePoint {
@@ -137,11 +142,13 @@ export interface BestFitSummary {
 
 export interface UpstreamSedRunResponse {
   engine: string;
-  engine_mode: 'upstream' | 'builtin_preview';
+  engine_mode: 'upstream' | 'analytical_preview' | 'builtin_preview';
   engine_version: string | null;
   sampler_used: string;
   sampler_version: string | null;
   provenance_note: string;
+  fallback_reason?: string | null;
+  env_group?: string | null;
   data_kind: UpstreamSedDataKind;
   n_points: number;
   n_samples: number;
@@ -218,11 +225,84 @@ export const UPSTREAM_SED_ENGINES: readonly UpstreamSedEngineMeta[] = [
 ];
 
 export const UPSTREAM_SED_SAMPLERS: readonly { id: UpstreamSedSamplerId; label: string; tooltip: string }[] = [
-  { id: 'auto', label: 'Auto', tooltip: 'Prefer installed emcee or dynesty, otherwise use built-in affine MCMC' },
+  { id: 'auto', label: 'Auto', tooltip: 'Prefer installed nautilus, emcee, or dynesty, otherwise use built-in affine MCMC' },
+  { id: 'nautilus', label: 'nautilus', tooltip: 'Neural network-boosted importance nested sampling (BAGPIPES native)' },
   { id: 'emcee', label: 'emcee', tooltip: 'Affine-invariant ensemble MCMC sampler' },
   { id: 'dynesty', label: 'dynesty', tooltip: 'Dynamic nested sampling for Bayesian evidence and posteriors' },
   { id: 'builtin_affine_mcmc', label: 'Built-in MCMC', tooltip: 'Pure-NumPy Goodman-Weare stretch-move ensemble sampler' },
 ];
+
+export const UPSTREAM_SED_HANDOFF_CHANNEL = 'halosight:sed-handoff';
+
+export interface UpstreamSedHandOffPayload {
+  source: 'upstream_sed_workbench';
+  engine: string;
+  engine_mode: UpstreamSedRunResponse['engine_mode'];
+  engine_version: string | null;
+  env_group: string | null;
+  data_kind: UpstreamSedDataKind;
+  best_fit: BestFitSummary;
+  points: PhotometryPoint[];
+  timestamp_iso: string;
+}
+
+export function serializeUpstreamSedProvenanceJson(res: UpstreamSedRunResponse): string {
+  return JSON.stringify(
+    {
+      schema: 'halosight.upstream_sed.provenance.v1',
+      engine: res.engine,
+      engine_mode: res.engine_mode,
+      engine_version: res.engine_version,
+      env_group: res.env_group ?? null,
+      sampler_used: res.sampler_used,
+      sampler_version: res.sampler_version,
+      provenance_note: res.provenance_note,
+      fallback_reason: res.fallback_reason ?? null,
+      data_kind: res.data_kind,
+      n_points: res.n_points,
+      n_samples: res.n_samples,
+      chi2: res.chi2,
+      reduced_chi2: res.reduced_chi2,
+      dof: res.dof,
+      bic: res.bic,
+      log_evidence: res.log_evidence,
+      best_fit: res.best_fit,
+      posterior_summary: res.posterior_summary,
+      obs_residuals: res.obs_residuals,
+      sed_curve: res.sed_curve,
+      bibtex: res.bibtex,
+    },
+    null,
+    2,
+  ) + '\n';
+}
+
+export function broadcastUpstreamSedHandOff(
+  res: UpstreamSedRunResponse,
+  points: PhotometryPoint[],
+): UpstreamSedHandOffPayload {
+  const payload: UpstreamSedHandOffPayload = {
+    source: 'upstream_sed_workbench',
+    engine: res.engine,
+    engine_mode: res.engine_mode,
+    engine_version: res.engine_version,
+    env_group: res.env_group ?? null,
+    data_kind: res.data_kind,
+    best_fit: res.best_fit,
+    points,
+    timestamp_iso: new Date().toISOString(),
+  };
+  if (typeof BroadcastChannel !== 'undefined') {
+    try {
+      const ch = new BroadcastChannel(UPSTREAM_SED_HANDOFF_CHANNEL);
+      ch.postMessage(payload);
+      ch.close();
+    } catch {
+      // BroadcastChannel unavailable in restricted environments
+    }
+  }
+  return payload;
+}
 
 export function defaultUpstreamSedRequest(): UpstreamSedRunRequest {
   return {
@@ -394,6 +474,7 @@ function formatParamShortLabel(param: string): string {
 export interface UpstreamSedWorkbenchModalOptions {
   onPopOut?: () => void;
   onNotify?: (title: string, subtitle?: string) => void;
+  onHandOffToLab?: (payload: UpstreamSedHandOffPayload) => void;
 }
 
 export class UpstreamSedWorkbenchModal {
@@ -468,6 +549,35 @@ export class UpstreamSedWorkbenchModal {
         void this.runFit();
       }
     });
+  }
+
+  public openWithEngine(
+    engine: UpstreamSedEngineId,
+    opts?: {
+      path?: string;
+      points?: PhotometryPoint[];
+      dataKind?: UpstreamSedDataKind;
+      priors?: Partial<UpstreamSedPriors>;
+      labelNote?: string;
+    },
+  ): void {
+    this.req.engine = engine;
+    if (opts?.points && opts.points.length >= 2) {
+      this.req.points = opts.points;
+      this.req.data_kind = opts.dataKind ?? 'photometry';
+      this.loadedFileNote =
+        opts.labelNote ?? `Handed off ${opts.points.length} ${this.req.data_kind} points to ${engine}`;
+    }
+    if (opts?.priors) {
+      this.req.priors = { ...this.req.priors, ...opts.priors };
+    }
+    this.result = null;
+    if (opts?.path && opts.path.trim()) {
+      this.openWithPath(opts.path);
+      return;
+    }
+    this.open({ skipAutoRun: false });
+    this.renderBody();
   }
 
   public close(): void {
@@ -667,17 +777,17 @@ export class UpstreamSedWorkbenchModal {
     if (!card) return;
     this.teardownResizeObservers();
 
+    const isUpstream = this.result?.engine_mode === 'upstream';
+    const envSuffix = this.result?.env_group ? ` (${this.result.env_group} env)` : '';
     const modeBadgeText = this.result
-      ? this.result.engine_mode === 'upstream'
-        ? `Upstream ${this.result.engine} ${this.result.engine_version ?? ''}`.trim()
-        : `Built-in Preview (${this.result.engine} script export)`
+      ? isUpstream
+        ? `Upstream ${this.result.engine} ${this.result.engine_version ?? ''}${envSuffix}`.trim()
+        : `Analytical Preview (not ${this.result.engine})`
       : 'Probing environment';
-    const modeBadgeBg =
-      this.result?.engine_mode === 'upstream'
-        ? 'rgba(16,185,129,0.20)'
-        : 'rgba(245,158,11,0.20)';
-    const modeBadgeFg =
-      this.result?.engine_mode === 'upstream' ? '#34d399' : '#fbbf24';
+    const modeBadgeBg = isUpstream
+      ? 'rgba(16,185,129,0.20)'
+      : 'rgba(245,158,11,0.20)';
+    const modeBadgeFg = isUpstream ? '#34d399' : '#fbbf24';
 
     const pkgChips = (this.status?.packages ?? [])
       .map((pkg) => {
@@ -816,6 +926,33 @@ export class UpstreamSedWorkbenchModal {
             <div style="display:flex;flex-direction:column;gap:6px;margin-bottom:10px;">
               ${priorsHtml}
             </div>
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;margin-bottom:10px;">
+              <label style="font-size:11px;color:var(--text-secondary,#94a3b8);display:flex;flex-direction:column;gap:3px;">SFH Model
+                <select id="used-sfh-select" data-tooltip="Star formation history model passed to upstream BAGPIPES / Prospector / GalaPy" style="padding:5px 7px;border-radius:8px;border:1px solid var(--border-subtle,rgba(148,163,184,0.28));background:var(--bg-elevated,#1a2232);color:var(--text-primary,#eef2fa);font-size:11.5px;">
+                  <option value="exponential" ${(this.req.sfh_model ?? 'exponential') === 'exponential' ? 'selected' : ''}>Exponential</option>
+                  <option value="delayed" ${this.req.sfh_model === 'delayed' ? 'selected' : ''}>Delayed-tau</option>
+                  <option value="parametric_sfh" ${this.req.sfh_model === 'parametric_sfh' ? 'selected' : ''}>Parametric SFH</option>
+                  <option value="in_situ" ${this.req.sfh_model === 'in_situ' ? 'selected' : ''}>In-situ (GalaPy)</option>
+                </select>
+              </label>
+              <label style="font-size:11px;color:var(--text-secondary,#94a3b8);display:flex;flex-direction:column;gap:3px;">Dust Law
+                <select id="used-dust-select" data-tooltip="Dust attenuation law for upstream SED modeling" style="padding:5px 7px;border-radius:8px;border:1px solid var(--border-subtle,rgba(148,163,184,0.28));background:var(--bg-elevated,#1a2232);color:var(--text-primary,#eef2fa);font-size:11.5px;">
+                  <option value="Calzetti" ${(this.req.dust_law ?? 'Calzetti') === 'Calzetti' ? 'selected' : ''}>Calzetti</option>
+                  <option value="Salim" ${this.req.dust_law === 'Salim' ? 'selected' : ''}>Salim</option>
+                  <option value="Cardelli" ${this.req.dust_law === 'Cardelli' ? 'selected' : ''}>Cardelli</option>
+                  <option value="CF00" ${this.req.dust_law === 'CF00' ? 'selected' : ''}>Charlot-Fall</option>
+                </select>
+              </label>
+            </div>
+            ${this.req.engine === 'dsps' ? `<div style="margin-bottom:10px;">
+              <label style="font-size:11px;color:var(--text-secondary,#94a3b8);display:flex;flex-direction:column;gap:3px;">DSPS SSP Template (.h5 / .hdf5)
+                <input id="used-ssp-file-input" type="text" value="${escapeHtml(this.req.ssp_file ?? '')}" placeholder="/path/to/ssp_data_fsps_v3.2_lgmet_age.h5" data-tooltip="Path-confined DSPS SSP template HDF5 file for real upstream DSPS execution" style="padding:5px 7px;border-radius:8px;border:1px solid var(--border-subtle,rgba(148,163,184,0.28));background:var(--bg-elevated,#0f1522);color:var(--text-primary,#eef2fa);font-family:${UI_MONO};font-size:11px;" />
+              </label>
+            </div>` : ''}
+            <label style="display:flex;align-items:center;gap:6px;margin-bottom:10px;font-size:11.5px;color:var(--text-secondary,#cbd5e1);cursor:pointer;" data-tooltip="Force HaloSight built-in analytical preview instead of executing the managed upstream Python environment">
+              <input id="used-force-preview-chk" type="checkbox" ${this.req.force_analytical_preview ? 'checked' : ''} />
+              <span>Force Analytical Preview fallback</span>
+            </label>
             <div style="display:grid;grid-template-columns:1fr 1fr 1fr;gap:6px;margin-bottom:12px;">
               <label style="font-size:11px;color:var(--text-secondary,#94a3b8);display:flex;flex-direction:column;gap:3px;">Walkers
                 <input id="used-walkers-input" type="number" min="10" max="64" step="2" value="${this.req.n_walkers}" style="padding:5px 7px;border-radius:8px;border:1px solid var(--border-subtle,rgba(148,163,184,0.28));background:var(--bg-elevated,#0f1522);color:var(--text-primary,#eef2fa);font-family:${UI_MONO};font-size:12px;" />
@@ -833,6 +970,7 @@ export class UpstreamSedWorkbenchModal {
 
         <main style="padding:16px 18px;overflow-y:auto;display:flex;flex-direction:column;gap:14px;">
           ${this.errorMessage ? `<div role="alert" style="padding:10px 12px;border-radius:10px;background:rgba(239,68,68,0.16);border:1px solid rgba(239,68,68,0.45);color:#fca5a5;font-size:12.5px;">${escapeHtml(this.errorMessage)}</div>` : ''}
+          ${res && res.engine_mode !== 'upstream' ? `<div role="status" class="used-preview-banner" style="padding:8px 12px;border-radius:10px;background:rgba(245,158,11,0.12);border:1px solid rgba(245,158,11,0.38);color:#fde68a;font-size:12px;"><strong>Analytical Preview Fallback (not ${escapeHtml(res.engine)}):</strong> ${escapeHtml(res.fallback_reason || res.provenance_note)}</div>` : ''}
           ${kpiHtml}
 
           <div style="display:grid;grid-template-columns:1.25fr 1fr;gap:14px;">
@@ -858,9 +996,11 @@ export class UpstreamSedWorkbenchModal {
               <span style="font-size:12.5px;font-weight:600;">Posterior Quantiles (16th / 50th / 84th Percentile)</span>
               <div style="display:flex;gap:6px;flex-wrap:wrap;">
                 <button type="button" id="used-export-py" data-tooltip="Download reproducible Python script for selected upstream engine" style="padding:5px 10px;border-radius:8px;border:1px solid var(--border-subtle,rgba(148,163,184,0.28));background:var(--bg-surface,#121722);color:var(--text-primary,#eef2fa);font-size:11.5px;font-weight:600;cursor:pointer;">Export .py</button>
+                <button type="button" id="used-export-json" data-tooltip="Download full provenance JSON bundle with posterior, residuals, and SED curve" style="padding:5px 10px;border-radius:8px;border:1px solid var(--border-subtle,rgba(148,163,184,0.28));background:var(--bg-surface,#121722);color:var(--text-primary,#eef2fa);font-size:11.5px;font-weight:600;cursor:pointer;">Export .json</button>
                 <button type="button" id="used-export-csv" data-tooltip="Download posterior summary and SED residuals as CSV" style="padding:5px 10px;border-radius:8px;border:1px solid var(--border-subtle,rgba(148,163,184,0.28));background:var(--bg-surface,#121722);color:var(--text-primary,#eef2fa);font-size:11.5px;font-weight:600;cursor:pointer;">Export .csv</button>
                 <button type="button" id="used-export-tex" data-tooltip="Download AASTeX LaTeX posterior table" style="padding:5px 10px;border-radius:8px;border:1px solid var(--border-subtle,rgba(148,163,184,0.28));background:var(--bg-surface,#121722);color:var(--text-primary,#eef2fa);font-size:11.5px;font-weight:600;cursor:pointer;">Export .tex</button>
                 <button type="button" id="used-export-bib" data-tooltip="Download BibTeX citations for engine and sampler" style="padding:5px 10px;border-radius:8px;border:1px solid var(--border-subtle,rgba(148,163,184,0.28));background:var(--bg-surface,#121722);color:var(--text-primary,#eef2fa);font-size:11.5px;font-weight:600;cursor:pointer;">Export .bib</button>
+                <button type="button" id="used-handoff-btn" data-tooltip="Hand off fitted SED parameters and photometry to downstream HaloSight labs" style="padding:5px 10px;border-radius:8px;border:1px solid var(--accent,#38bdf8);background:rgba(56,189,248,0.14);color:var(--text-primary,#eef2fa);font-size:11.5px;font-weight:600;cursor:pointer;">Hand Off</button>
               </div>
             </div>
             <table style="width:100%;border-collapse:collapse;font-size:12px;">
@@ -967,6 +1107,24 @@ export class UpstreamSedWorkbenchModal {
       });
     });
 
+    const sfhSel = card.querySelector('#used-sfh-select') as HTMLSelectElement | null;
+    sfhSel?.addEventListener('change', () => {
+      this.req.sfh_model = sfhSel.value;
+    });
+    const dustSel = card.querySelector('#used-dust-select') as HTMLSelectElement | null;
+    dustSel?.addEventListener('change', () => {
+      this.req.dust_law = dustSel.value;
+    });
+    const sspInp = card.querySelector('#used-ssp-file-input') as HTMLInputElement | null;
+    sspInp?.addEventListener('input', () => {
+      const trimmed = sspInp.value.trim();
+      this.req.ssp_file = trimmed ? trimmed : undefined;
+    });
+    const forcePreviewChk = card.querySelector('#used-force-preview-chk') as HTMLInputElement | null;
+    forcePreviewChk?.addEventListener('change', () => {
+      this.req.force_analytical_preview = forcePreviewChk.checked;
+    });
+
     const walkersInp = card.querySelector('#used-walkers-input') as HTMLInputElement | null;
     walkersInp?.addEventListener('change', () => {
       const v = Number(walkersInp.value);
@@ -993,6 +1151,25 @@ export class UpstreamSedWorkbenchModal {
         new Blob([this.result.reproducible_script], { type: 'text/x-python;charset=utf-8' }),
         `halosight_${this.result.engine}_sed.py`,
       );
+    });
+    card.querySelector('#used-export-json')?.addEventListener('click', () => {
+      if (!this.result) return;
+      triggerBlobDownload(
+        new Blob([serializeUpstreamSedProvenanceJson(this.result)], {
+          type: 'application/json;charset=utf-8',
+        }),
+        `halosight_${this.result.engine}_provenance.json`,
+      );
+    });
+    card.querySelector('#used-handoff-btn')?.addEventListener('click', () => {
+      if (!this.result) return;
+      const payload = broadcastUpstreamSedHandOff(this.result, this.req.points);
+      this.opts.onHandOffToLab?.(payload);
+      this.opts.onNotify?.(
+        'SED Fit Handed Off',
+        `Broadcast ${this.result.engine} (${this.result.engine_mode}) z=${this.result.best_fit.z.toFixed(3)} to downstream labs`,
+      );
+      uisfx.play('click');
     });
     card.querySelector('#used-export-csv')?.addEventListener('click', () => {
       if (!this.result) return;

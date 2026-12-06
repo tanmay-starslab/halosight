@@ -2408,6 +2408,7 @@ pub fn export_nebular_map_fits(res: &NebularBptResult, layer: NebularFitsLayer) 
         redshift: res.redshift,
         map_kind: format!("nebular_{}", layer.id()),
         view: res.view.clone(),
+        deposition: None,
     };
     write_image_fits_2d(data, res.size, res.size, &meta)
 }
