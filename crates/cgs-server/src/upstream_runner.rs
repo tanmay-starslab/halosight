@@ -123,7 +123,6 @@ pub const ALLOWED_UPSTREAM_MODULES: &[&str] = &[
     "rascas",
     "rbcodes",
     "rebound",
-    "rockstar",
     "salsa",
     "sedpy",
     "sep",

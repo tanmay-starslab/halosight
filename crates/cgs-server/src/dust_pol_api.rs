@@ -1,5 +1,6 @@
 //! Axum HTTP handlers for Wave 56A (Issue #234 — Multi-Band Dust Polarization,
 //! Zeeman $B_{\rm LOS}$ & ALMA / Planck / SOFIA Polarimetric Studio):
+//! - `POST /api/dust-pol/analyze`: Atomic single-snapshot synthesis + HRO/DCF diagnostics.
 //! - `POST /api/dust-pol/synthesize`: Multi-band thermal dust Stokes $(I, Q, U)$, linear
 //!   polarization $p, \chi, \theta_B$, column density $N_H$, LIC drapery, and Zeeman $B_{\rm LOS}$.
 //! - `POST /api/dust-pol/hro-dcf`: HRO $\xi(N_H)$ & RAT depolarization $p(N_H)$, DCF & ST21
@@ -19,7 +20,7 @@ use cgs_core::{
     dust_pol::{
         compute_hro_and_dcf, format_dust_pol_apj_latex, format_dust_pol_bibtex,
         format_dust_pol_csv, get_dust_pol_benchmarks, synthesize_dust_polarization, DustPolPreset,
-        DustPolRequest, PolarimetricBand,
+        DustPolRequest, DustPolSynthResult, HroDcfAnalysisResult, PolarimetricBand,
     },
     mhd_topology::SliceAxis,
 };
@@ -67,8 +68,14 @@ impl DustPolApiRequest {
             }
         }
         if let Some(raw_axis) = self.axis.as_deref() {
-            if !raw_axis.trim().is_empty() {
-                req.axis = SliceAxis::from_name(raw_axis);
+            let trimmed = raw_axis.trim();
+            if !trimmed.is_empty() {
+                req.axis = match trimmed.to_ascii_lowercase().as_str() {
+                    "x" | "yz" | "side" => SliceAxis::X,
+                    "y" | "xz" | "edge" => SliceAxis::Y,
+                    "z" | "xy" | "face" => SliceAxis::Z,
+                    _ => return Err(format!("Unsupported slice axis '{raw_axis}'")),
+                };
             }
         }
         if let Some(v) = self.map_size {
@@ -109,6 +116,12 @@ pub struct DustPolExportApiRequest {
 }
 
 #[derive(Debug, Serialize)]
+pub struct DustPolAnalyzeApiResponse {
+    pub synth: DustPolSynthResult,
+    pub hro_dcf: HroDcfAnalysisResult,
+}
+
+#[derive(Debug, Serialize)]
 pub struct DustPolExportApiResponse {
     pub format: String,
     pub filename: String,
@@ -117,6 +130,41 @@ pub struct DustPolExportApiResponse {
 
 fn clone_active_snapshot(state: &AppState) -> Option<Arc<crate::LoadedSnapshot>> {
     state.loaded.read().ok().and_then(|g| g.as_ref().cloned())
+}
+
+/// `POST /api/dust-pol/analyze`: atomic single-snapshot synthesis + HRO/DCF analysis.
+pub async fn dust_pol_analyze_handler(
+    State(state): State<AppState>,
+    Json(req): Json<DustPolApiRequest>,
+) -> Response {
+    let core_req = match req.try_into_core() {
+        Ok(r) => r,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response();
+        }
+    };
+    let active = clone_active_snapshot(&state);
+
+    let res = tokio::task::spawn_blocking(move || {
+        let snap_ref = active.as_ref().map(|l| &l.snapshot);
+        let synth = synthesize_dust_polarization(snap_ref, &core_req);
+        let hro_dcf = compute_hro_and_dcf(&synth);
+        DustPolAnalyzeApiResponse { synth, hro_dcf }
+    })
+    .await;
+
+    match res {
+        Ok(result) => Json(result).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Dust polarization analysis failed: {e}") })),
+        )
+            .into_response(),
+    }
 }
 
 /// `POST /api/dust-pol/synthesize`
@@ -204,12 +252,21 @@ pub async fn dust_pol_export_handler(
     State(state): State<AppState>,
     Json(req): Json<DustPolExportApiRequest>,
 ) -> Response {
-    let fmt_key = req
-        .format
-        .as_deref()
-        .unwrap_or("csv")
-        .trim()
-        .to_ascii_lowercase();
+    let fmt_kind = match req.format.as_deref() {
+        None => "csv",
+        Some(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "csv" => "csv",
+            "latex" | "apj_latex" | "tex" => "latex",
+            "bibtex" | "bib" => "bibtex",
+            _ => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": format!("Unsupported export format '{raw}'") })),
+                )
+                    .into_response();
+            }
+        },
+    };
 
     let core_req = match req.params.unwrap_or_default().try_into_core() {
         Ok(r) => r,
@@ -224,24 +281,39 @@ pub async fn dust_pol_export_handler(
     let active = clone_active_snapshot(&state);
 
     let res = tokio::task::spawn_blocking(move || {
-        let (format, ext, content) = match fmt_key.as_str() {
-            "bibtex" | "bib" => ("bibtex", "bib", format_dust_pol_bibtex()),
-            "latex" | "apj_latex" | "tex" => {
+        let (format, ext, preset_id, content) = match fmt_kind {
+            "bibtex" => (
+                "bibtex",
+                "bib",
+                core_req.preset.id().to_string(),
+                format_dust_pol_bibtex(),
+            ),
+            "latex" => {
                 let snap_ref = active.as_ref().map(|l| &l.snapshot);
                 let synth = synthesize_dust_polarization(snap_ref, &core_req);
                 let hro = compute_hro_and_dcf(&synth);
-                ("latex", "tex", format_dust_pol_apj_latex(&synth, &hro))
+                (
+                    "latex",
+                    "tex",
+                    synth.preset_id.clone(),
+                    format_dust_pol_apj_latex(&synth, &hro),
+                )
             }
             _ => {
                 let snap_ref = active.as_ref().map(|l| &l.snapshot);
                 let synth = synthesize_dust_polarization(snap_ref, &core_req);
                 let hro = compute_hro_and_dcf(&synth);
-                ("csv", "csv", format_dust_pol_csv(&synth, &hro))
+                (
+                    "csv",
+                    "csv",
+                    synth.preset_id.clone(),
+                    format_dust_pol_csv(&synth, &hro),
+                )
             }
         };
         let filename = format!(
             "cgs_dust_pol_{}_{}.{ext}",
-            core_req.preset.id(),
+            preset_id,
             core_req.band.id()
         );
         DustPolExportApiResponse {
@@ -419,6 +491,129 @@ mod tests {
             assert!(
                 json["content"].as_str().unwrap().contains(expected_substr),
                 "export {fmt} missing expected marker {expected_substr}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn test_api_dust_pol_analyze_atomic_and_active_snapshot() {
+        use cgs_core::snapshot::GasSnapshot;
+        use std::sync::Arc;
+
+        let state = AppState::new(
+            "nonexistent-ui-dir",
+            crate::test_temp::unique_test_dir("cgs-dust-pol-analyze-test"),
+        );
+
+        // 1. Without loaded snapshot, active_snapshot falls back cleanly to planck_353_cloud.
+        let app_no_snap = build_router(state.clone());
+        let payload = serde_json::json!({
+            "preset": "active_snapshot",
+            "band": "planck_353",
+            "axis": "y",
+            "map_size": 32,
+            "los_steps": 16
+        });
+        let resp_fb = app_no_snap
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/dust-pol/analyze")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_fb.status(), StatusCode::OK);
+        let bytes_fb = resp_fb.into_body().collect().await.unwrap().to_bytes();
+        let text_fb = std::str::from_utf8(&bytes_fb).unwrap();
+        assert_no_nan_or_inf(text_fb, "/api/dust-pol/analyze fallback");
+        let json_fb: serde_json::Value = serde_json::from_str(text_fb).unwrap();
+        assert_eq!(json_fb["synth"]["preset_id"], "planck_353_cloud");
+        assert_eq!(json_fb["hro_dcf"]["preset_id"], "planck_353_cloud");
+        assert_eq!(json_fb["synth"]["axis"], "y");
+
+        // 2. With AppState.loaded populated, /api/dust-pol/analyze uses that single snapshot atomically.
+        let mut snap = GasSnapshot::generate_synthetic_cgm(256, 55);
+        snap.meta.name = "test_cgm_55".to_string();
+        let index = cgs_core::raycast::SpatialIndex::build(&snap);
+        let loaded = crate::LoadedSnapshot {
+            snapshot: snap,
+            index,
+            source: "test://cgm_55".to_string(),
+            version: 1,
+        };
+        *state.loaded.write().unwrap() = Some(Arc::new(loaded));
+
+        let app_with_snap = build_router(state);
+        let resp = app_with_snap
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/dust-pol/analyze")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let text = std::str::from_utf8(&bytes).unwrap();
+        assert_no_nan_or_inf(text, "/api/dust-pol/analyze active_snapshot");
+        let json: serde_json::Value = serde_json::from_str(text).unwrap();
+        assert_eq!(json["synth"]["preset_id"], "active_snapshot");
+        assert_eq!(json["hro_dcf"]["preset_id"], "active_snapshot");
+        assert!(json["synth"]["source_note"]
+            .as_str()
+            .unwrap()
+            .contains("test_cgm_55"));
+        assert!(json["synth"]["n_rat_cm2"].as_f64().unwrap() > 0.0);
+    }
+
+    #[tokio::test]
+    async fn test_api_dust_pol_invalid_inputs_return_400() {
+        let app = test_router();
+
+        for (uri, body) in [
+            (
+                "/api/dust-pol/synthesize",
+                serde_json::json!({ "preset": "nonexistent_preset" }),
+            ),
+            (
+                "/api/dust-pol/analyze",
+                serde_json::json!({ "band": "invalid_band" }),
+            ),
+            (
+                "/api/dust-pol/analyze",
+                serde_json::json!({ "axis": "w" }),
+            ),
+            (
+                "/api/dust-pol/hro-dcf",
+                serde_json::json!({ "axis": "diagonal" }),
+            ),
+            (
+                "/api/dust-pol/export",
+                serde_json::json!({ "format": "xml" }),
+            ),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 Bad Request for {uri} with {body}"
             );
         }
     }

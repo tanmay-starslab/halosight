@@ -291,6 +291,15 @@ wheels = [
 ]
 
 [[package]]
+name = "configparser"
+version = "7.3.0"
+source = { registry = "https://pypi.org/simple" }
+sdist = { url = "https://files.pythonhosted.org/packages/05/b6/0740835503f8d6201154a6eb9fba37e1462fa9c21f363c28bbb972daaa3a/configparser-7.3.0.tar.gz", hash = "sha256:2e148379c75806e4ab879bea6245774c65b6206236f4b3d74d8231cb1c46c741", size = 55161, upload-time = "2026-10-22T16:24:31.432Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/48/07/6e0660b7d5012a4ad4459da74135f6487d51de5c8e43a80a5bc603f195b2/configparser-7.3.0-py3-none-any.whl", hash = "sha256:301444a02c87d115db7fb76eb8900cb5f79e1cb667c7e86537308dd822584a6a", size = 17044, upload-time = "2026-10-22T16:24:30.353Z" },
+]
+
+[[package]]
 name = "contourpy"
 version = "1.4.0"
 source = { registry = "https://pypi.org/simple" }
@@ -555,6 +564,7 @@ dependencies = [
     { name = "trident" },
     { name = "voigtfit" },
     { name = "yt" },
+    { name = "ytree" },
 ]
 
 [package.metadata]
@@ -581,6 +591,7 @@ requires-dist = [
     { name = "trident" },
     { name = "voigtfit" },
     { name = "yt" },
+    { name = "ytree" },
 ]
 
 [[package]]
@@ -1980,6 +1991,23 @@ wheels = [
     { url = "https://files.pythonhosted.org/packages/72/db/62d6e3f66887c34d4f9bb5f3f1b13790b533392b341f8cecf5c6f4666af2/yt_astro_analysis-1.1.4-cp312-cp312-manylinux2010_x86_64.manylinux_2_12_x86_64.manylinux_2_28_x86_64.whl", hash = "sha256:7764b3114bb4b3f8dceb3a27eb2efc3cde669e180e6b55ce91a1a6e69adbda4a", size = 449567, upload-time = "2025-09-12T13:11:50.296Z" },
     { url = "https://files.pythonhosted.org/packages/12/44/496f14b7ae71e839bf09b084166822f2ec2b47b378a012b1966c2d8985da/yt_astro_analysis-1.1.4-cp312-cp312-musllinux_1_2_x86_64.whl", hash = "sha256:98342633795c5b18630c669d7b94a3ec0ccb698391374dad8c268d7e688da711", size = 444479, upload-time = "2025-09-12T13:11:51.283Z" },
     { url = "https://files.pythonhosted.org/packages/32/45/d55370e24d82182edcf766bb243a366ecc8195db1800be2e7ed20359626c/yt_astro_analysis-1.1.4-cp312-cp312-win_amd64.whl", hash = "sha256:f180d28189afa6b9edccf5c35e710f1a37b3d57dbc9f6a3d95d450c7e7c251f6", size = 276057, upload-time = "2025-09-12T13:11:52.702Z" },
+]
+
+[[package]]
+name = "ytree"
+version = "3.3.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "configparser" },
+    { name = "h5py" },
+    { name = "more-itertools" },
+    { name = "numpy" },
+    { name = "unyt" },
+    { name = "yt" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/2b/01/41fd3fe5080561baad2add2189aaa0fc90de247e52a8d72ef188d714a74c/ytree-3.3.1.tar.gz", hash = "sha256:5ea8de083048d8d877203af3aeff450b9a2ef385d52361cdce1c3422fd4fa1cb", size = 849056, upload-time = "2025-09-03T10:15:35.11Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/4b/0a/4093361df8bf2966bd1c7379de56c1ec79259fccb74c3df8da2e12185883/ytree-3.3.1-py3-none-any.whl", hash = "sha256:daca518da74dd3e954e201a6900684cacf08ffc5cd6b62c4aa0a42301eb32595", size = 142166, upload-time = "2025-09-03T10:15:34.031Z" },
 ]
 
 [[package]]

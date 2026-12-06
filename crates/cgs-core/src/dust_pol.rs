@@ -452,6 +452,8 @@ pub struct DustPolSynthResult {
     pub sigma_v_kms: f64,
     pub alfven_mach: f64,
     pub inclination_deg: f64,
+    /// Reference column density $N_{\rm RAT}$ [$\mathrm{cm}^{-2}$] used for RAT depolarization.
+    pub n_rat_cm2: f64,
     /// Flattened $N \times N$ maps (row-major: `iy * map_size + ix`).
     pub stokes_i_mjy_sr: Vec<f64>,
     pub stokes_q_mjy_sr: Vec<f64>,
@@ -903,11 +905,11 @@ fn integrate_stokes_los_with_ctx(
         pol_frac,
         chi_rad,
         theta_b_rad,
-        nh_col_cm2: nh_col.max(1.0e16),
+        nh_col_cm2: nh_col.max(0.0),
         b_los_ug: b_los,
         b_true_3d_ug: b_3d,
         b_true_pos_ug: b_pos,
-        mean_nh_cm3: mean_nh.max(1.0e-3),
+        mean_nh_cm3: mean_nh.max(0.0),
     }
 }
 
@@ -957,6 +959,7 @@ const fn precompute_turb_phases(seed_offset: u64) -> [[f64; 3]; 8] {
 }
 
 const TURB_PHASES_5699: [[f64; 3]; 8] = precompute_turb_phases(5699);
+#[cfg(test)]
 const TURB_PHASES_5677: [[f64; 3]; 8] = precompute_turb_phases(5677);
 
 /// Deterministic 3D sum-of-waves solenoidal+compressible turbulent perturbation using precomputed phases.
@@ -1252,6 +1255,7 @@ fn deposit_snapshot_for_dust(
     let nf = n as f64;
     let inc = req.inclination_deg.to_radians();
     let (sin_inc, cos_inc) = inc.sin_cos();
+    let has_dust = snap.has_dust();
 
     struct DepositChunkAcc {
         w_sum: Vec<f64>,
@@ -1302,37 +1306,58 @@ fn deposit_snapshot_for_dust(
             let iz = ((uz * nf) as usize).min(n - 1);
             let idx = (iz * n + iy) * n + ix;
 
-            let nh = (snap.nh_cm3[i] as f64).max(1.0e-5);
-            let mass = snap
-                .mass_msun
-                .get(i)
-                .copied()
-                .map(|m| (m as f64).max(1.0e-6))
-                .unwrap_or(1.0);
-            // Dust traces cold/warm gas: gently down-weight T > 1e5 K hot plasma
+            let raw_nh = snap.nh_cm3[i] as f64;
+            if !raw_nh.is_finite() || raw_nh <= 0.0 {
+                continue;
+            }
+            let nh = raw_nh;
             let t_gas = snap
                 .temp_k
                 .get(i)
                 .copied()
+                .filter(|t| t.is_finite())
                 .map(|t| (t as f64).max(10.0))
                 .unwrap_or(100.0);
-            let cold_factor = if t_gas < 3.0e4 {
-                1.0
+            let dust_w = if has_dust {
+                let d = snap.dust_msun[i] as f64;
+                if !d.is_finite() || d <= 0.0 {
+                    continue;
+                }
+                d
             } else {
-                (3.0e4 / t_gas).powf(0.8).max(0.02)
+                let mass = snap
+                    .mass_msun
+                    .get(i)
+                    .copied()
+                    .filter(|m| m.is_finite())
+                    .map(|m| (m as f64).max(1.0e-6))
+                    .unwrap_or(1.0);
+                // Dust traces cold/warm gas and is sputtered in >1e6 K hot plasma
+                let cold_factor = if t_gas <= 3.0e4 {
+                    1.0
+                } else if t_gas >= 1.0e6 {
+                    0.0
+                } else {
+                    (3.0e4 / t_gas).powf(1.5)
+                };
+                if cold_factor <= 0.0 {
+                    continue;
+                }
+                mass * cold_factor
             };
-            let dust_w = mass * cold_factor;
             // Effective dust temperature coupled gently to gas phase around requested T_d
             let td_cell = (t_dust_default
                 * (0.85 + 0.15 * (t_gas / 100.0).clamp(0.2, 5.0).powf(0.15)))
             .clamp(9.0, 75.0);
 
             let (bx, by, bz) = if has_b {
-                (
-                    snap.bx_ug[i] as f64,
-                    snap.by_ug[i] as f64,
-                    snap.bz_ug[i] as f64,
-                )
+                let bx = snap.bx_ug[i] as f64;
+                let by = snap.by_ug[i] as f64;
+                let bz = snap.bz_ug[i] as f64;
+                if !bx.is_finite() || !by.is_finite() || !bz.is_finite() {
+                    continue;
+                }
+                (bx, by, bz)
             } else {
                 // Self-consistent helical + turbulent Crutcher-scaled field fallback per particle
                 let rx = ux * 2.0 - 1.0;
@@ -1411,29 +1436,25 @@ fn deposit_snapshot_for_dust(
         .zip(bz_ug.par_chunks_mut(nn))
         .enumerate()
         .for_each(|(iz, ((((nh_sl, td_sl), bx_sl), by_sl), bz_sl))| {
-            let nz = (iz as f64 + 0.5) / nf * 2.0 - 1.0;
             let z_off = iz * nn;
             for iy in 0..n {
-                let ny = (iy as f64 + 0.5) / nf * 2.0 - 1.0;
                 let y_off = iy * n;
                 for ix in 0..n {
-                    let nx = (ix as f64 + 0.5) / nf * 2.0 - 1.0;
                     let local = y_off + ix;
                     let idx = z_off + local;
                     if w_sum[idx] > 0.0 {
                         let inv = 1.0 / w_sum[idx];
-                        nh_sl[local] = (nh_acc[idx] * inv).max(1.0e-4);
+                        nh_sl[local] = (nh_acc[idx] * inv).max(0.0);
                         td_sl[local] = (td_acc[idx] * inv).clamp(8.0, 80.0);
                         bx_sl[local] = bx_acc[idx] * inv;
                         by_sl[local] = by_acc[idx] * inv;
                         bz_sl[local] = bz_acc[idx] * inv;
                     } else {
-                        let t = turbulent_field_3d_with_phases(nx, ny, nz, &TURB_PHASES_5677);
-                        nh_sl[local] = 0.05;
+                        nh_sl[local] = 0.0;
                         td_sl[local] = t_dust_default;
-                        bx_sl[local] = 3.0 * sin_inc + t[0];
-                        by_sl[local] = 0.5 * t[1];
-                        bz_sl[local] = 3.0 * cos_inc + t[2];
+                        bx_sl[local] = 0.0;
+                        by_sl[local] = 0.0;
+                        bz_sl[local] = 0.0;
                     }
                 }
             }
@@ -1548,7 +1569,7 @@ pub fn synthesize_dust_polarization(
     let use_snapshot = matches!(req.preset, DustPolPreset::ActiveSnapshot)
         && snapshot.is_some_and(|s| !s.is_empty());
 
-    let (box_size_pc, used_true_bfield, source_note, n_rat_cm2, pixel_results) = if use_snapshot {
+    let (effective_preset, box_size_pc, used_true_bfield, source_note, n_rat_cm2, pixel_results) = if use_snapshot {
         let snap = snapshot.expect("checked is_some_and");
         let grid = deposit_snapshot_for_dust(snap, 40, &req);
         let dl_cm = (grid.box_size_pc / (grid.n as f64)) * PC_TO_CM;
@@ -1587,7 +1608,7 @@ pub fn synthesize_dust_polarization(
                 })
             })
             .collect();
-        let mut sc = preliminary_cols;
+        let mut sc: Vec<f64> = preliminary_cols.into_iter().filter(|&c| c > 0.0).collect();
         sc.sort_by(|a, b| a.total_cmp(b));
         let med_col = sc.get(sc.len() / 2).copied().unwrap_or(10.0_f64.powf(21.7));
         let n_rat = med_col.clamp(1.0e19, 1.0e23);
@@ -1648,7 +1669,7 @@ pub fn synthesize_dust_polarization(
             }
         }
 
-        (grid.box_size_pc, grid.used_true_bfield, note, n_rat, rows)
+        (DustPolPreset::ActiveSnapshot, grid.box_size_pc, grid.used_true_bfield, note, n_rat, rows)
     } else {
         let effective_preset = if matches!(req.preset, DustPolPreset::ActiveSnapshot) {
             DustPolPreset::Planck353Cloud
@@ -1712,9 +1733,8 @@ pub fn synthesize_dust_polarization(
             )
             .collect();
 
-        (spec.box_size_pc, true, note, n_rat, rows)
+        (effective_preset, spec.box_size_pc, true, note, n_rat, rows)
     };
-    let _ = n_rat_cm2;
 
     let mut stokes_i_mjy_sr = Vec::with_capacity(total);
     let mut stokes_q_mjy_sr = Vec::with_capacity(total);
@@ -1793,8 +1813,8 @@ pub fn synthesize_dust_polarization(
     let lic_drapery = compute_polarimetric_lic(&theta_b_rad_vec, n, 12);
 
     DustPolSynthResult {
-        preset_id: req.preset.id().to_string(),
-        preset_label: req.preset.label().to_string(),
+        preset_id: effective_preset.id().to_string(),
+        preset_label: effective_preset.label().to_string(),
         band_id: req.band.id().to_string(),
         band_label: req.band.label().to_string(),
         freq_ghz: req.band.freq_ghz(),
@@ -1813,6 +1833,7 @@ pub fn synthesize_dust_polarization(
         sigma_v_kms: req.sigma_v_kms,
         alfven_mach: req.alfven_mach,
         inclination_deg: req.inclination_deg,
+        n_rat_cm2,
         stokes_i_mjy_sr,
         stokes_q_mjy_sr,
         stokes_u_mjy_sr,
@@ -1924,10 +1945,12 @@ pub fn compute_hro_and_dcf(synth: &DustPolSynthResult) -> HroDcfAnalysisResult {
                 - (at(ix - 1, iy - 1) + 2.0 * at(ix - 1, iy) + at(ix - 1, iy + 1));
             let gy = (at(ix - 1, iy + 1) + 2.0 * at(ix, iy + 1) + at(ix + 1, iy + 1))
                 - (at(ix - 1, iy - 1) + 2.0 * at(ix, iy - 1) + at(ix + 1, iy - 1));
-            if let Some(phi) = hro_relative_angle_deg(synth.theta_b_deg[idx].to_radians(), gx, gy) {
-                pixel_phi_deg[idx] = phi;
-                all_valid_phi.push(phi);
-                valid_indices.push(idx);
+            if synth.stokes_i_mjy_sr[idx] > 0.0 {
+                if let Some(phi) = hro_relative_angle_deg(synth.theta_b_deg[idx].to_radians(), gx, gy) {
+                    pixel_phi_deg[idx] = phi;
+                    all_valid_phi.push(phi);
+                    valid_indices.push(idx);
+                }
             }
         }
     }
@@ -1940,12 +1963,16 @@ pub fn compute_hro_and_dcf(synth: &DustPolSynthResult) -> HroDcfAnalysisResult {
 
     let n_bins = 10usize;
     let mut hro_bins = Vec::with_capacity(n_bins);
-    let n_rat_ref = 10.0_f64.powf(
-        DustPolPreset::from_name(&synth.preset_id)
-            .unwrap_or(DustPolPreset::OrionAAlma)
-            .spec()
-            .n_rat_log10_cm2,
-    );
+    let n_rat_ref = if synth.n_rat_cm2.is_finite() && synth.n_rat_cm2 > 0.0 {
+        synth.n_rat_cm2
+    } else {
+        10.0_f64.powf(
+            DustPolPreset::from_name(&synth.preset_id)
+                .unwrap_or(DustPolPreset::OrionAAlma)
+                .spec()
+                .n_rat_log10_cm2,
+        )
+    };
 
     if !sorted_by_nh.is_empty() {
         let count = sorted_by_nh.len();
@@ -2091,7 +2118,10 @@ pub fn compute_hro_and_dcf(synth: &DustPolSynthResult) -> HroDcfAnalysisResult {
     };
 
     // 3. DCF vs ST21 vs True 3D |B| across 6 logarithmic density shells + global summary
-    let mut all_idx: Vec<usize> = (0..total).collect();
+    let mut all_idx: Vec<usize> = (0..total).filter(|&i| synth.mean_nh_cm3[i] > 0.0).collect();
+    if all_idx.is_empty() {
+        all_idx = (0..total).collect();
+    }
     all_idx.sort_by(|&a, &b| synth.mean_nh_cm3[a].total_cmp(&synth.mean_nh_cm3[b]));
 
     let shell_labels = [
@@ -2112,8 +2142,10 @@ pub fn compute_hro_and_dcf(synth: &DustPolSynthResult) -> HroDcfAnalysisResult {
     let inv_gauss_km = 1.0 / (GAUSS_TO_UG * KM_TO_CM);
 
     for (si, &label) in shell_labels.iter().enumerate() {
-        let lo_i = (si * total) / n_shells;
-        let hi_i = (((si + 1) * total) / n_shells).max(lo_i + 1).min(total);
+        let lo_i = (si * all_idx.len()) / n_shells;
+        let hi_i = (((si + 1) * all_idx.len()) / n_shells)
+            .max(lo_i + 1)
+            .min(all_idx.len());
         let sl = &all_idx[lo_i..hi_i];
         if sl.is_empty() {
             continue;
@@ -2176,7 +2208,7 @@ pub fn compute_hro_and_dcf(synth: &DustPolSynthResult) -> HroDcfAnalysisResult {
     }
 
     // Global DCF / ST21 summary (median over upper 50% signal pixels)
-    let sig_slice = &all_idx[total / 2..];
+    let sig_slice = &all_idx[all_idx.len() / 2..];
     theta_buf.clear();
     for &idx in sig_slice {
         theta_buf.push(synth.theta_b_deg[idx].to_radians());
@@ -2230,7 +2262,7 @@ pub fn compute_hro_and_dcf(synth: &DustPolSynthResult) -> HroDcfAnalysisResult {
 
     // 4. Stratified subsample of ~96 Zeeman B_LOS sightlines for the Crutcher (2012) B-n plane
     let max_zeeman = 96usize;
-    let stride = (total / max_zeeman).max(1);
+    let stride = (all_idx.len() / max_zeeman).max(1);
     let zeeman_points: Vec<ZeemanSightlinePoint> = all_idx
         .iter()
         .step_by(stride)
@@ -3042,6 +3074,7 @@ mod tests {
         let mut bx_acc = vec![0.0_f64; total];
         let mut by_acc = vec![0.0_f64; total];
         let mut bz_acc = vec![0.0_f64; total];
+        let has_dust = snap.has_dust();
         for i in 0..snap.len() {
             let ux = (snap.x_kpc[i] as f64 - cx + half_kpc) * inv_span;
             let uy = (snap.y_kpc[i] as f64 - cy + half_kpc) * inv_span;
@@ -3053,11 +3086,31 @@ mod tests {
             let iy = ((uy * nf) as usize).min(n - 1);
             let iz = ((uz * nf) as usize).min(n - 1);
             let idx = (iz * n + iy) * n + ix;
-            let nh = (snap.nh_cm3[i] as f64).max(1.0e-5);
-            let mass = snap.mass_msun.get(i).copied().map(|m| (m as f64).max(1.0e-6)).unwrap_or(1.0);
+            let nh = snap.nh_cm3[i] as f64;
+            if !nh.is_finite() || nh <= 0.0 {
+                continue;
+            }
             let t_gas = snap.temp_k.get(i).copied().map(|t| (t as f64).max(10.0)).unwrap_or(100.0);
-            let cold_factor = if t_gas < 3.0e4 { 1.0 } else { (3.0e4 / t_gas).powf(0.8).max(0.02) };
-            let dust_w = mass * cold_factor;
+            let dust_w = if has_dust {
+                let d = snap.dust_msun[i] as f64;
+                if !d.is_finite() || d <= 0.0 {
+                    continue;
+                }
+                d
+            } else {
+                let mass = snap.mass_msun.get(i).copied().map(|m| (m as f64).max(1.0e-6)).unwrap_or(1.0);
+                let cold_factor = if t_gas <= 3.0e4 {
+                    1.0
+                } else if t_gas >= 1.0e6 {
+                    0.0
+                } else {
+                    (3.0e4 / t_gas).powf(1.5)
+                };
+                if cold_factor <= 0.0 {
+                    continue;
+                }
+                mass * cold_factor
+            };
             let td_cell = (req.t_dust_k * (0.85 + 0.15 * (t_gas / 100.0).clamp(0.2, 5.0).powf(0.15)))
                 .clamp(9.0, 75.0);
             w_sum[idx] += dust_w;
@@ -3070,7 +3123,7 @@ mod tests {
         for idx in 0..total {
             if w_sum[idx] > 0.0 {
                 let inv = 1.0 / w_sum[idx];
-                let nh_ref = (nh_acc[idx] * inv).max(1.0e-4);
+                let nh_ref = (nh_acc[idx] * inv).max(0.0);
                 let td_ref = (td_acc[idx] * inv).clamp(8.0, 80.0);
                 let bx_ref = bx_acc[idx] * inv;
                 let by_ref = by_acc[idx] * inv;
@@ -3080,6 +3133,11 @@ mod tests {
                 assert!((grid_b.bx_ug[idx] - bx_ref).abs() <= 1e-12 * bx_ref.abs().max(1.0));
                 assert!((grid_b.by_ug[idx] - by_ref).abs() <= 1e-12 * by_ref.abs().max(1.0));
                 assert!((grid_b.bz_ug[idx] - bz_ref).abs() <= 1e-12 * bz_ref.abs().max(1.0));
+            } else {
+                assert_eq!(grid_b.nh_cm3[idx], 0.0);
+                assert_eq!(grid_b.bx_ug[idx], 0.0);
+                assert_eq!(grid_b.by_ug[idx], 0.0);
+                assert_eq!(grid_b.bz_ug[idx], 0.0);
             }
         }
 
@@ -3105,11 +3163,31 @@ mod tests {
             let iy = ((uy * nf) as usize).min(n - 1);
             let iz = ((uz * nf) as usize).min(n - 1);
             let idx = (iz * n + iy) * n + ix;
-            let nh = (snap.nh_cm3[i] as f64).max(1.0e-5);
-            let mass = snap.mass_msun.get(i).copied().map(|m| (m as f64).max(1.0e-6)).unwrap_or(1.0);
+            let nh = snap.nh_cm3[i] as f64;
+            if !nh.is_finite() || nh <= 0.0 {
+                continue;
+            }
             let t_gas = snap.temp_k.get(i).copied().map(|t| (t as f64).max(10.0)).unwrap_or(100.0);
-            let cold_factor = if t_gas < 3.0e4 { 1.0 } else { (3.0e4 / t_gas).powf(0.8).max(0.02) };
-            let dust_w = mass * cold_factor;
+            let dust_w = if has_dust {
+                let d = snap.dust_msun[i] as f64;
+                if !d.is_finite() || d <= 0.0 {
+                    continue;
+                }
+                d
+            } else {
+                let mass = snap.mass_msun.get(i).copied().map(|m| (m as f64).max(1.0e-6)).unwrap_or(1.0);
+                let cold_factor = if t_gas <= 3.0e4 {
+                    1.0
+                } else if t_gas >= 1.0e6 {
+                    0.0
+                } else {
+                    (3.0e4 / t_gas).powf(1.5)
+                };
+                if cold_factor <= 0.0 {
+                    continue;
+                }
+                mass * cold_factor
+            };
             let rx = ux * 2.0 - 1.0;
             let ry = uy * 2.0 - 1.0;
             let rz = uz * 2.0 - 1.0;
@@ -3213,5 +3291,157 @@ mod tests {
         assert_eq!(hro.dcf_shells.len(), 6);
         assert!(hro.global_b_dcf_ug.is_finite() && hro.global_b_dcf_ug > 0.0);
         assert!(hro.global_b_st21_ug.is_finite() && hro.global_b_st21_ug > 0.0);
+    }
+
+    #[test]
+    fn test_sparse_cgm_igm_empty_voxels_no_filler_and_dust_msun() {
+        // Sparse IGM/CGM snapshot with low-density cells should never inject 0.05 cm^-3 / 3 uG filler.
+        let mut snap = GasSnapshot::generate_synthetic_igm(32, 911);
+        snap.nh_cm3.fill(1.0e-5);
+        snap.bx_ug.fill(0.02);
+        snap.by_ug.fill(0.0);
+        snap.bz_ug.fill(0.0);
+        let req = DustPolRequest {
+            map_size: 32,
+            ..DustPolRequest::from_preset(DustPolPreset::ActiveSnapshot)
+        };
+        let grid = deposit_snapshot_for_dust(&snap, 32, &req);
+        let empty_count = grid.nh_cm3.iter().filter(|&&v| v == 0.0).count();
+        assert!(
+            empty_count > (grid.nh_cm3.len() * 9) / 10,
+            "sparse snapshot should leave empty voxels at 0.0, got {empty_count}/{}",
+            grid.nh_cm3.len()
+        );
+        for idx in 0..grid.nh_cm3.len() {
+            if grid.nh_cm3[idx] == 0.0 {
+                assert_eq!(grid.bx_ug[idx], 0.0);
+                assert_eq!(grid.by_ug[idx], 0.0);
+                assert_eq!(grid.bz_ug[idx], 0.0);
+            } else {
+                assert!(
+                    (grid.nh_cm3[idx] - 1.0e-5).abs() < 1.0e-10,
+                    "occupied voxel density should remain 1e-5, got {}",
+                    grid.nh_cm3[idx]
+                );
+                assert!((grid.bx_ug[idx] - 0.02).abs() < 1.0e-6);
+            }
+        }
+
+        let synth = synthesize_dust_polarization(Some(&snap), &req);
+        assert_eq!(synth.preset_id, "active_snapshot");
+        assert!(synth.mean_nh_cm3.contains(&0.0));
+        assert!(
+            synth.mean_nh_cm3.iter().copied().fold(0.0_f64, f64::max) < 1.0e-3,
+            "sparse IGM snapshot must not acquire 0.05 cm^-3 filler"
+        );
+        assert!(
+            synth.b_true_3d_ug.iter().copied().fold(0.0_f64, f64::max) < 0.05,
+            "sparse IGM snapshot must not acquire ~3 uG filler"
+        );
+
+        // Explicit dust_msun = 0.0 suppresses dust emission in dust-free / hot cells.
+        let mut dust_snap = snap.clone();
+        dust_snap.dust_msun = vec![0.0_f32; dust_snap.len()];
+        let dust_free_synth = synthesize_dust_polarization(Some(&dust_snap), &req);
+        assert!(
+            dust_free_synth.stokes_i_mjy_sr.iter().all(|&v| v == 0.0),
+            "zero dust_msun must produce zero dust Stokes I"
+        );
+
+        // Without dust_msun, hot T > 1e6 K plasma must not emit spurious dust.
+        let mut hot_snap = snap.clone();
+        hot_snap.dust_msun.clear();
+        hot_snap.temp_k = vec![2.0e6_f32; hot_snap.len()];
+        let hot_synth = synthesize_dust_polarization(Some(&hot_snap), &req);
+        assert!(
+            hot_synth.stokes_i_mjy_sr.iter().all(|&v| v == 0.0),
+            ">1e6 K hot plasma without dust_msun must not emit spurious dust"
+        );
+    }
+
+    #[test]
+    fn test_active_snapshot_adaptive_n_rat_and_fallback_preset_labeling() {
+        // 1. None or empty snapshot falls back cleanly to Planck353Cloud in both synth and HRO/DCF.
+        let req = DustPolRequest {
+            map_size: 32,
+            los_steps: 16,
+            ..DustPolRequest::from_preset(DustPolPreset::ActiveSnapshot)
+        };
+        let fb_none = synthesize_dust_polarization(None, &req);
+        assert_eq!(fb_none.preset_id, "planck_353_cloud");
+        assert_eq!(fb_none.preset_label, DustPolPreset::Planck353Cloud.label());
+        let hro_none = compute_hro_and_dcf(&fb_none);
+        assert_eq!(hro_none.preset_id, "planck_353_cloud");
+
+        let mut empty_snap = GasSnapshot::generate_synthetic_cgm(4, 1);
+        empty_snap.x_kpc.clear();
+        empty_snap.y_kpc.clear();
+        empty_snap.z_kpc.clear();
+        empty_snap.nh_cm3.clear();
+        let fb_empty = synthesize_dust_polarization(Some(&empty_snap), &req);
+        assert_eq!(fb_empty.preset_id, "planck_353_cloud");
+
+        // 2. ActiveSnapshot with low-column CGM snapshot uses adaptive n_rat_cm2 != 10^21.7
+        // and compute_hro_and_dcf evaluates rat_model_pct at that exact n_rat_cm2.
+        let snap = GasSnapshot::generate_synthetic_cgm(512, 42);
+        let synth = synthesize_dust_polarization(Some(&snap), &req);
+        assert_eq!(synth.preset_id, "active_snapshot");
+        assert!(
+            (synth.n_rat_cm2 - 10.0_f64.powf(21.7)).abs() > 1.0e20,
+            "expected adaptive n_rat_cm2 on synthetic CGM to differ from static 10^21.7, got {}",
+            synth.n_rat_cm2
+        );
+        let hro = compute_hro_and_dcf(&synth);
+        assert!(!hro.hro_bins.is_empty());
+        let sin2_100 = synth.inclination_deg.to_radians().sin().powi(2) * 100.0;
+        for bin in &hro.hro_bins {
+            let expected = rat_alignment_efficiency(
+                synth.p0_intrinsic,
+                10.0_f64.powf(bin.log10_nh_center),
+                synth.n_rat_cm2,
+                synth.alpha_rat,
+            ) * sin2_100;
+            assert!(
+                (bin.rat_model_pct - expected).abs() <= 1.0e-12 * expected.max(1.0),
+                "rat_model_pct mismatch: got {}, expected {expected}",
+                bin.rat_model_pct
+            );
+        }
+    }
+
+    #[test]
+    fn test_zero_bfield_sightline_and_slice_axis_parity() {
+        // B = 0 sightlines yield I > 0, Q = U = p = 0, finite angles.
+        let samples = vec![LosDustSample {
+            nh_cm3: 150.0,
+            td_k: 18.0,
+            bu_ug: 0.0,
+            bv_ug: 0.0,
+            blos_ug: 0.0,
+            dl_cm: 0.1 * PC_TO_CM,
+        }];
+        let out = integrate_stokes_los(&samples, 353.0e9, 0.15, 0.0, 1.0e21);
+        assert!(out.stokes_i_mjy_sr > 0.0);
+        assert_eq!(out.stokes_q_mjy_sr, 0.0);
+        assert_eq!(out.stokes_u_mjy_sr, 0.0);
+        assert_eq!(out.pol_frac, 0.0);
+        assert!(out.chi_rad.is_finite() && out.theta_b_rad.is_finite());
+
+        // SliceAxis::X and SliceAxis::Y produce finite, distinct projections matching axis labels.
+        for axis in [SliceAxis::X, SliceAxis::Y, SliceAxis::Z] {
+            let req = DustPolRequest {
+                axis,
+                map_size: 32,
+                los_steps: 16,
+                ..DustPolRequest::from_preset(DustPolPreset::OrionAAlma)
+            };
+            let synth = synthesize_dust_polarization(None, &req);
+            assert_eq!(synth.axis, axis.id());
+            assert_eq!(synth.axis_label, axis.plane_label());
+            assert!(synth.stokes_i_mjy_sr.iter().all(|v| v.is_finite() && *v > 0.0));
+            assert!(synth.pol_frac.iter().all(|v| v.is_finite() && *v >= 0.0 && *v <= 1.0));
+            let hro = compute_hro_and_dcf(&synth);
+            assert!(hro.global_b_st21_ug.is_finite() && hro.global_b_st21_ug > 0.0);
+        }
     }
 }

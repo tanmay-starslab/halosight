@@ -1152,9 +1152,9 @@ describe('AstroOrcaPanel (Phase C3 Visual Science DAG Studio)', () => {
     // Select rejected node n2 -> inspector shows error exactly once, decided_by, note, and Retry Node button (A52B-04)
     const n2SelectBtn = mountEl.findAll((el) => el.getAttribute('data-orca-node-select') === 'n2')[0];
     n2SelectBtn.dispatch('click');
-    const errEls = mountEl.findAll((el) => el.getAttribute('data-orca-node-error') === 'n2');
-    assert.equal(errEls.length, 1, 'Inspector drawer must render exactly one node error alert');
-    assert.ok(errEls[0].textContent.includes('Adjust b-parameter range'));
+    const nodeErrEls = mountEl.findAll((el) => el.getAttribute('data-orca-node-error') === 'n2');
+    assert.equal(nodeErrEls.length, 1, 'must render exactly one node error alert without duplicate');
+    assert.ok(nodeErrEls[0].textContent.includes('Adjust b-parameter range'));
     const metaEl = mountEl.findAll((el) => el.getAttribute('data-orca-gate-decision-meta') === 'n2')[0];
     assert.ok(metaEl && metaEl.textContent.includes('reviewer') && metaEl.textContent.includes('Adjust b-parameter range'));
 
@@ -1167,6 +1167,188 @@ describe('AstroOrcaPanel (Phase C3 Visual Science DAG Studio)', () => {
     await panel.runActiveDag();
     const alertEls = mountEl.findAll((el) => el.getAttribute('role') === 'alert');
     assert.ok(alertEls.some((el) => el.textContent.includes('502 Bad Gateway')));
+
+    panel.destroy();
+  });
+
+  it('preserves Slurm execution_target/slurm_spec/execution_mode on fork, syncs Slurm completion via refresh, estimates gate slurm_spec, cancels while runActiveDag is busy, and labels Simulated vs Live mode', async () => {
+    const dom = installFakeDom();
+    cleanupDom = dom.restore;
+
+    const slurmDag: WorkflowDag = {
+      id: 'dag-slurm-r24',
+      name: 'JWST High-z SED & Spectroscopy',
+      description: 'Slurm pipeline',
+      template_id: 'jwst-highz-sed-spec',
+      execution_mode: 'simulated',
+      status: 'running',
+      worker_state: 'running',
+      topological_order: ['galapy-dsps-sed', 'prospector-posterior'],
+      ready_nodes: [],
+      execution_log: [],
+      created_at_ms: 1,
+      updated_at_ms: 2,
+      edges: [{ from: 'galapy-dsps-sed', to: 'prospector-posterior', artifact_key: 'panchromatic_sed_priors' }],
+      nodes: [
+        {
+          id: 'galapy-dsps-sed',
+          label: 'GalaPy / DSPS SED',
+          tool: 'galapy_dsps',
+          role: 'SED Worker',
+          description: 'Forward SED',
+          params: {},
+          execution_target: 'local',
+          status: 'pending_approval',
+          worker_state: 'waiting_approval',
+          approval_gate: { required: true, prompt: 'Check SED priors', status: 'pending' },
+          input_artifacts: [],
+          output_artifact: {
+            id: 'art-sim-1',
+            node_id: 'galapy-dsps-sed',
+            name: 'galapy-sed.json',
+            kind: 'sed_grid',
+            mime_type: 'application/json',
+            summary: 'Simulated SED grid',
+            payload: { log_Mstar: 8.76 },
+            produced_at_ms: 1,
+          },
+        },
+        {
+          id: 'prospector-posterior',
+          label: 'Prospector Posterior',
+          tool: 'prospector',
+          role: 'Bayesian SFH Sampler',
+          description: 'Nested sampling on HPC',
+          params: {},
+          execution_target: 'slurm',
+          slurm_spec: {
+            partition: 'public',
+            cpus: 16,
+            mem_gb: 48,
+            gpus: 0,
+            walltime: '08:00:00',
+            toolkit: 'prospector',
+            nodes: 1,
+          },
+          slurm_status: 'running',
+          slurm_job_id: '991100',
+          status: 'running',
+          worker_state: 'running',
+          input_artifacts: [],
+        },
+      ],
+    };
+
+    // 1. buildForkSubgraphRequest preserves execution_target, slurm_spec, and execution_mode (Finding 2)
+    const forkReq = buildForkSubgraphRequest(slurmDag, 'prospector-posterior');
+    assert.ok(forkReq);
+    assert.equal(forkReq.execution_mode, 'simulated');
+    assert.equal(forkReq.nodes[0].execution_target, 'slurm');
+    assert.equal(forkReq.nodes[0].slurm_spec?.cpus, 16);
+    assert.equal(forkReq.nodes[0].slurm_spec?.partition, 'public');
+    assert.equal(forkReq.nodes[0].slurm_spec?.walltime, '08:00:00');
+
+    // 2. estimateGateResourceImpact uses downstream slurm_spec cpus/walltime/partition (Finding 3)
+    const gateEst = estimateGateResourceImpact(slurmDag, slurmDag.nodes[0]);
+    assert.equal(gateEst.slurmPartition, 'public');
+    assert.equal(gateEst.cpuHours, 131);
+    assert.equal(gateEst.cpuHoursLabel, '131.0 CPU-h');
+
+    // 3. refreshNodeSlurmStatus triggers panel.refresh() on terminal transition + cancelActiveDag works while runActiveDag is busy
+    let currentDag: WorkflowDag = slurmDag;
+    let cancelCalled = false;
+    let resolveRun!: (res: Response) => void;
+    let dagsFetchCount = 0;
+
+    const fetchImpl: typeof fetch = (input, init) => {
+      const url = String(input);
+      const method = init?.method ?? 'GET';
+      if (url.endsWith('/api/orchestrator/templates')) {
+        return Promise.resolve(new Response(JSON.stringify({ templates: [] }), { status: 200 }));
+      }
+      if (url.endsWith('/api/orchestrator/dags') && method === 'GET') {
+        dagsFetchCount += 1;
+        return Promise.resolve(new Response(JSON.stringify({ dags: [currentDag] }), { status: 200 }));
+      }
+      if (url.endsWith('/api/orchestrator/dags/dag-slurm-r24/nodes/prospector-posterior/slurm-status')) {
+        currentDag = {
+          ...slurmDag,
+          status: 'completed',
+          worker_state: 'completed',
+          nodes: [
+            { ...slurmDag.nodes[0], status: 'completed', worker_state: 'completed' },
+            { ...slurmDag.nodes[1], status: 'completed', worker_state: 'completed', slurm_status: 'completed' },
+          ],
+        };
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              dag_id: 'dag-slurm-r24',
+              node_id: 'prospector-posterior',
+              dag_status: 'completed',
+              node_status: 'completed',
+              execution_target: 'slurm',
+              slurm_available: true,
+              slurm_status: 'completed',
+              slurm_job_id: '991100',
+              stdout_tail: 'Done',
+              stderr_tail: '',
+              warnings: [],
+            }),
+            { status: 200 },
+          ),
+        );
+      }
+      if (url.endsWith('/api/orchestrator/dags/dag-slurm-r24/run') && method === 'POST') {
+        return new Promise<Response>((resolve) => {
+          resolveRun = resolve;
+        });
+      }
+      if (url.endsWith('/api/orchestrator/dags/dag-slurm-r24/cancel') && method === 'POST') {
+        cancelCalled = true;
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              dag: { ...slurmDag, status: 'cancelled', worker_state: 'cancelled' },
+            }),
+            { status: 200 },
+          ),
+        );
+      }
+      return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
+    };
+
+    const mountEl = new FakeDomElement('div');
+    const panel = new AstroOrcaPanel({ apiBase: 'http://127.0.0.1:8790', fetchImpl });
+    panel.mount(mountEl as unknown as HTMLElement);
+    await panel.refresh();
+
+    // Simulated badges rendered on DAG header & artifact (Finding 3)
+    const simModeBadge = mountEl.findAll((el) => el.getAttribute('data-orca-execution-mode-badge') === 'simulated')[0];
+    assert.ok(simModeBadge && simModeBadge.textContent === '[SIMULATED]');
+    const artModeBadge = mountEl.findAll((el) => el.getAttribute('data-orca-artifact-mode-badge') === 'simulated')[0];
+    assert.ok(artModeBadge && artModeBadge.textContent.includes('Simulated'));
+
+    // Cancel DAG stays enabled while runActiveDag() is pending and cancelActiveDag() dispatches POST .../cancel (Finding 2)
+    const runPromise = panel.runActiveDag();
+    const cancelBtn = mountEl.findAll((el) => el.getAttribute('data-orca-cancel') !== null)[0];
+    assert.equal(cancelBtn.disabled, false, 'Cancel DAG must stay enabled while runActiveDag is busy');
+    await panel.cancelActiveDag();
+    assert.equal(cancelCalled, true, 'cancelActiveDag must dispatch POST /cancel while runActiveDag is busy');
+    assert.equal(panel.getDags()[0].status, 'cancelled');
+    resolveRun(new Response(JSON.stringify({ dag: slurmDag }), { status: 200 }));
+    await runPromise;
+
+    // Reset to running slurmDag and check refreshNodeSlurmStatus triggers panel.refresh()
+    (panel as unknown as { dags: WorkflowDag[] }).dags = [slurmDag];
+    const fetchesBeforeSlurmCheck = dagsFetchCount;
+    await panel.refreshNodeSlurmStatus('dag-slurm-r24', 'prospector-posterior');
+    await new Promise((r) => setTimeout(r, 15));
+    assert.ok(
+      dagsFetchCount > fetchesBeforeSlurmCheck,
+      'refreshNodeSlurmStatus must call refresh() when Slurm node transitions to terminal state',
+    );
+    assert.equal(panel.getDags()[0].status, 'completed');
 
     panel.destroy();
   });
