@@ -20,6 +20,11 @@ function ensureSpectraInspectorStyles(): Promise<boolean> {
 import { consumeEscapeEvent, hasOpenModalOverlay } from '../lib/modalOverlayGuard';
 import { isTrustedViewportKeydownMessage, isTrustedViewportRayMessage } from '../lib/mainLifecycleGuards';
 import {
+  buildLutClampNotice,
+  formatLutOutOfRangeAxes,
+  parseCompoundRayDiagnostics,
+} from '../lib/lutClampNotice';
+import {
   API_BASE,
   castLocalSimulationSurvey,
   castSightlineRay,
@@ -1482,6 +1487,8 @@ export class SpectraPane {
   private compareDotEl!: HTMLElement;
   private comparePillTextEl!: HTMLElement;
   private anomalyChipEl!: HTMLElement;
+  private lutClampNoticeEl!: HTMLElement;
+  private lastRayIsCompound = false;
   private retryBarEl!: HTMLElement;
   private retryMsgEl!: HTMLElement;
   private salsaBannerEl!: HTMLElement;
@@ -4084,6 +4091,13 @@ export class SpectraPane {
           <span class="spectra-footer-detail mono" data-slot="provenance-detail">Loading spectra</span>
           <button type="button" class="spectra-footer-ray-id" data-action="copy-ray-id" data-tip-title="Copy ray ID" hidden>Ray ID</button>
           <span class="spectra-anomaly-chip mono" data-spectra-anomaly-chip hidden></span>
+          <span
+            class="spectra-lut-clamp-notice mono"
+            data-spectra-lut-clamp-notice
+            role="status"
+            aria-live="polite"
+            hidden
+          ></span>
         </div>
         <button
           type="button"
@@ -4215,6 +4229,7 @@ export class SpectraPane {
     this.compareDotEl = this.el.querySelector('[data-slot="spectra-compare-dot"]')!;
     this.comparePillTextEl = this.el.querySelector('[data-slot="spectra-compare-pill-text"]')!;
     this.anomalyChipEl = this.el.querySelector('[data-spectra-anomaly-chip]')!;
+    this.lutClampNoticeEl = this.el.querySelector('[data-spectra-lut-clamp-notice]')!;
     this.multiMessengerStripEl = this.el.querySelector('[data-multimessenger-strip]')!;
     this.absorberStripEl = this.el.querySelector('[data-absorber-strip]')!;
     // The chip row hides its scrollbar, so map a vertical mouse wheel to horizontal scroll.
@@ -7438,10 +7453,40 @@ export class SpectraPane {
     return flags;
   }
 
+  /**
+   * Apply provenance and anomaly diagnostics from a `/api/raycast/compound` response so the
+   * Spectra pane surfaces compound-ray CLOUDY LUT clamping notices and flags immediately.
+   */
+  public applyCompoundRayDiagnostics(raw: unknown): void {
+    const parsed = parseCompoundRayDiagnostics(raw);
+    this.lastProvenanceCapsule = parsed.provenanceCapsule;
+    this.lastAnomalies = parsed.anomalies;
+    this.anomaliesDerived = false;
+    this.lastRayIsCompound = true;
+    this.syncAnomalyChip();
+  }
+
   private syncAnomalyChip(): void {
-    if (!this.anomalyChipEl) return;
     const cap = this.lastProvenanceCapsule;
     const anomalies = this.lastAnomalies;
+    const lutNotice = buildLutClampNotice(cap, anomalies, {
+      isCompound: this.lastRayIsCompound,
+    });
+
+    if (this.lutClampNoticeEl) {
+      if (lutNotice.visible) {
+        this.lutClampNoticeEl.hidden = false;
+        this.lutClampNoticeEl.classList.toggle('is-warn', lutNotice.severity === 'warning');
+        this.lutClampNoticeEl.innerHTML = `${iconSvg('alert', 11)}<span>${escapeHtml(lutNotice.badgeLabel)}</span>`;
+        this.lutClampNoticeEl.setAttribute('data-tip-title', lutNotice.tooltipTitle);
+        this.lutClampNoticeEl.setAttribute('data-tip', lutNotice.tooltipLines.join('\n'));
+      } else {
+        this.lutClampNoticeEl.hidden = true;
+        this.lutClampNoticeEl.classList.remove('is-warn');
+      }
+    }
+
+    if (!this.anomalyChipEl) return;
     const parts: string[] = [];
     if (cap) {
       const isSynthCap = /^synthetic$/i.test(cap.snapshot_format);
@@ -7452,8 +7497,11 @@ export class SpectraPane {
           : 'Gas-Proxy';
       parts.push(starsTag);
       if (cap.eeos_applied) parts.push('eEOS');
-      if (cap.lut_clamped_fraction > 0.05) {
-        parts.push(`LUT ${(cap.lut_clamped_fraction * 100).toFixed(0)}%`);
+      const effLutFrac = cap.lut_out_of_range?.frac_path_any ?? cap.lut_clamped_fraction;
+      if (cap.lut_z_clamped || cap.lut_out_of_range?.z_clamped) {
+        parts.push('LUT z-clamped');
+      } else if (effLutFrac > 0.05) {
+        parts.push(`LUT ${(effLutFrac * 100).toFixed(0)}%`);
       }
     }
     if (anomalies.length === 0 && parts.length === 0) {
@@ -7461,7 +7509,9 @@ export class SpectraPane {
       return;
     }
 
-    const hasWarn = anomalies.some((a) => a.severity === 'warning' || a.severity === 'critical');
+    const hasWarn =
+      lutNotice.severity === 'warning' ||
+      anomalies.some((a) => a.severity === 'warning' || a.severity === 'critical');
     this.anomalyChipEl.hidden = false;
     this.anomalyChipEl.classList.toggle('is-warn', hasWarn);
     const label =
@@ -7471,14 +7521,21 @@ export class SpectraPane {
     this.anomalyChipEl.innerHTML = `${iconSvg(hasWarn ? 'alert' : 'shield-check', 11)}<span>${escapeHtml(label)}</span>`;
     const tipLines: string[] = [];
     if (cap) {
+      const axes = formatLutOutOfRangeAxes(cap.lut_out_of_range);
+      const lutDetail = axes.length > 0
+        ? `${((cap.lut_out_of_range?.frac_path_any ?? cap.lut_clamped_fraction) * 100).toFixed(1)}% path (${axes.join(', ')})`
+        : `${(cap.lut_clamped_fraction * 100).toFixed(1)}%`;
       tipLines.push(
-        `Provenance: ${cap.snapshot_format} | ${cap.cloudy_table} | Stars: ${cap.stars_source} | eEOS: ${cap.eeos_applied ? 'applied' : 'off'} | LUT clamped: ${(cap.lut_clamped_fraction * 100).toFixed(1)}%`,
+        `Provenance: ${cap.snapshot_format} | ${cap.cloudy_table} | Stars: ${cap.stars_source} | eEOS: ${cap.eeos_applied ? 'applied' : 'off'} | LUT clamped: ${lutDetail}`,
       );
     }
     for (const a of anomalies) {
       tipLines.push(`[${a.kind}] ${a.summary}`);
     }
-    this.anomalyChipEl.setAttribute('data-tip-title', 'Sightline Diagnostics');
+    this.anomalyChipEl.setAttribute(
+      'data-tip-title',
+      this.lastRayIsCompound ? 'Compound-Ray Diagnostics' : 'Sightline Diagnostics',
+    );
     this.anomalyChipEl.setAttribute('data-tip', tipLines.join('\n'));
   }
 
@@ -7662,6 +7719,7 @@ export class SpectraPane {
         this.retryBarEl.hidden = false;
       }
       this.lastProvenanceCapsule = res.provenanceCapsule ?? null;
+      this.lastRayIsCompound = false;
       this.lastMultiMessenger = res.multiMessenger ?? null;
       this.lastAbsorbers = res.absorbers ?? [];
       this.anomaliesDerived = !(Array.isArray(res.anomalies) && res.anomalies.length > 0);

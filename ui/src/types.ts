@@ -364,12 +364,26 @@ export interface TelemetryState {
   lastError: string | null;
 }
 
+export interface LutOutOfRange {
+  z_clamped: boolean;
+  frac_path_z: number;
+  frac_path_nh_low: number;
+  frac_path_nh_high: number;
+  frac_path_t_low: number;
+  frac_path_t_high: number;
+  frac_path_z_met_low: number;
+  frac_path_z_met_high: number;
+  frac_path_any: number;
+}
+
 export interface SightlineProvenanceCapsule {
   cloudy_table: string;
   stars_source: 'parttype4' | 'gas-proxy' | string;
   eeos_applied: boolean;
   eeos_sightline_fraction: number;
   lut_clamped_fraction: number;
+  lut_z_clamped?: boolean;
+  lut_out_of_range?: LutOutOfRange;
   median_log_nh: number | null;
   median_log_nh_reason?: string | null;
   median_log_t: number | null;
