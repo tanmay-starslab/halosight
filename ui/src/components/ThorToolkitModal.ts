@@ -9,7 +9,16 @@ import { uisfx } from '../utils/uisfx';
 import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
-import { setDetectedOnlyBadge } from '../lib/engineLabel';
+import {
+  TOOLKIT_UPLOAD_ACCEPT,
+  exportToolkitJson,
+  extractNumericPairs,
+  formatEngineProvenance,
+  parseUploadedToolkitFile,
+  triggerToolkitEnvInstall,
+  type EngineProvenanceMode,
+  type UploadedToolkitDataset,
+} from '../lib/toolkitRealTools';
 export type ThorResonantLine = 'lya' | 'mgii' | 'civ';
 export type ThorVelocityProfile = 'constant_shell' | 'linear_hubble' | 'beta_wind';
 
@@ -192,9 +201,17 @@ export class ThorToolkitModal {
   private isPopout = false;
   private req: ThorToolkitRequest = { ...THOR_DEFAULT_REQUEST };
   private status: ThorBridgeStatus | null = null;
+  private rtUpstreamAvailable = false;
+  private rtUpstreamVersion: string | null = null;
+  private activeEngineMode: EngineProvenanceMode = 'analytical_preview';
+  private upstreamResult: Record<string, unknown> | null = null;
+  private uploadedDataset: UploadedToolkitDataset | null = null;
+  private uploadedSpectrumOverlay: { xs: number[]; ys: number[] } | null = null;
+  private installBusy = false;
   private result: ThorToolkitResult | null = null;
   private presets: ThorPreset[] = [];
   private runAbortController: AbortController | null = null;
+  private statusAbortController: AbortController | null = null;
   private errorMsg: string | null = null;
   private activeDiagTab: 'summary' | 'voronoi' | 'script' = 'summary';
   private resizeObservers: ResizeObserver[] = [];
@@ -244,6 +261,8 @@ export class ThorToolkitModal {
     this.focusTrap?.destroy();
     this.runAbortController?.abort();
     this.runAbortController = null;
+    this.statusAbortController?.abort();
+    this.statusAbortController = null;
     for (const ro of this.resizeObservers) {
       ro.disconnect();
     }
@@ -655,7 +674,9 @@ export class ThorToolkitModal {
             <p class="thor-subtitle">Byrohl &amp; Nelson (2026) resonant-line MCRT across unstructured 3D Voronoi CGM halos (Ly-α, Mg II, C IV)</p>
           </div></div>
           <div class="thor-header-actions">
-            <span class="thor-badge" data-thor-badge data-tooltip="Dual-Engine THOR bridge readiness">Native Rust MCRT</span>
+            <span class="thor-badge" data-thor-badge data-tooltip="Engine provenance status">Analytical Preview</span>
+            <button type="button" class="thor-btn" data-thor-install style="display:none;" data-tooltip="Install THOR backend package">Install thor</button>
+            <button type="button" class="thor-btn" data-thor-run-upstream style="display:none;" data-tooltip="Execute with real upstream THOR radiative transfer">Run Upstream</button>
             <button type="button" class="thor-btn" data-thor-export="csv" data-tooltip="Download emergent spectrum and SB(r) profile as CSV">CSV</button>
             <button type="button" class="thor-btn" data-thor-export="json" data-tooltip="Download full THOR MCRT payload as JSON">JSON</button>
             <button type="button" class="thor-btn" data-thor-export="python" data-tooltip="Download canonical Python THOR configuration script">Python</button>
@@ -753,6 +774,16 @@ export class ThorToolkitModal {
             </label>
 
             <button type="button" class="thor-btn thor-btn-primary" data-thor-run>Run Voronoi MCRT</button>
+
+            <div class="thor-field">
+              <div class="thor-field-row"><span>User Spectrum / Snapshot Data</span></div>
+              <input type="file" accept="${TOOLKIT_UPLOAD_ACCEPT}" data-thor-file style="display:none;" aria-label="Upload user THOR spectrum or data file" />
+              <div style="display:flex;gap:6px;">
+                <button type="button" class="thor-btn" data-thor-upload style="flex:1;" data-tooltip="Upload observed resonant spectrum or halo table (CSV, TSV, JSON, FITS, HDF5)">Upload CSV / FITS / JSON / HDF5</button>
+                <button type="button" class="thor-btn" data-thor-clear-upload style="display:none;">Clear</button>
+              </div>
+              <div class="thor-field-row" data-thor-upload-status style="font-size:11px;">No user dataset loaded</div>
+            </div>
           </aside>
 
           <main class="thor-main">
@@ -802,7 +833,32 @@ export class ThorToolkitModal {
       }
     });
     overlay.querySelector('[data-thor-run]')?.addEventListener('click', () => {
+      this.activeEngineMode = 'analytical_preview';
+      this.renderEngineBadge();
       void this.runSimulation();
+    });
+    overlay.querySelector('[data-thor-install]')?.addEventListener('click', () => {
+      void this.installThorBackend();
+    });
+    overlay.querySelector('[data-thor-run-upstream]')?.addEventListener('click', () => {
+      void this.runUpstreamThor();
+    });
+    overlay.querySelector('[data-thor-upload]')?.addEventListener('click', () => {
+      const inp = overlay.querySelector<HTMLInputElement>('[data-thor-file]');
+      if (inp) {
+        inp.value = '';
+        inp.click();
+      }
+    });
+    overlay.querySelector<HTMLInputElement>('[data-thor-file]')?.addEventListener('change', (ev) => {
+      const file = (ev.target as HTMLInputElement).files?.[0];
+      if (file) void this.handleUploadedFile(file);
+    });
+    overlay.querySelector('[data-thor-clear-upload]')?.addEventListener('click', () => {
+      this.uploadedDataset = null;
+      this.uploadedSpectrumOverlay = null;
+      this.syncUploadUi();
+      this.drawSpectrumCanvas();
     });
 
     overlay.querySelectorAll<HTMLButtonElement>('[data-thor-preset]').forEach((btn) => {
@@ -841,9 +897,23 @@ export class ThorToolkitModal {
           );
           this.opts.onNotify?.('Exported THOR CSV', `${this.result.preset_id}.csv`);
         } else if (kind === 'json') {
-          triggerBlobDownload(
-            new Blob([JSON.stringify(this.result, null, 2)], { type: 'application/json;charset=utf-8' }),
+          const prov = this.currentProvenance();
+          exportToolkitJson(
             `thor_${this.result.preset_id}.json`,
+            {
+              toolkit: 'thor',
+              engine_mode: prov.mode,
+              engine_label: prov.badgeText,
+              env_group: null,
+              upstream_version: this.rtUpstreamVersion,
+              uploaded_file: this.uploadedDataset?.filename ?? null,
+              uploaded_rows: this.uploadedDataset?.rowCount ?? 0,
+            },
+            this.req,
+            {
+              analytical_preview: this.result,
+              upstream: this.upstreamResult,
+            },
           );
           this.opts.onNotify?.('Exported THOR JSON', `${this.result.preset_id}.json`);
         } else if (kind === 'python') {
@@ -976,21 +1046,175 @@ export class ThorToolkitModal {
     setTxt('n_photons', String(this.req.n_photons));
   }
 
-  private async fetchStatus(): Promise<void> {
+  private currentProvenance() {
+    const installed = Boolean(
+      this.status?.thor_binary_available || this.status?.python_bridge_available || this.rtUpstreamAvailable,
+    );
+    return formatEngineProvenance({
+      toolkitName: 'THOR',
+      packageLabel: 'thor',
+      envGroup: null,
+      activeMode: this.activeEngineMode,
+      upstreamInstalled: installed,
+      upstreamVersion: this.rtUpstreamVersion,
+      upstreamPrefix: 'Real Upstream',
+    });
+  }
+
+  private renderEngineBadge(): void {
+    const prov = this.currentProvenance();
+    const badge = this.el?.querySelector<HTMLElement>('[data-thor-badge]');
+    if (badge) {
+      badge.textContent = prov.badgeText;
+      badge.setAttribute('data-tooltip', prov.tooltip);
+    }
+    const installBtn = this.el?.querySelector<HTMLButtonElement>('[data-thor-install]');
+    if (installBtn) {
+      installBtn.style.display = prov.installVisible ? 'inline-block' : 'none';
+      installBtn.textContent = prov.installLabel;
+    }
+    const runUpstreamBtn = this.el?.querySelector<HTMLButtonElement>('[data-thor-run-upstream]');
+    if (runUpstreamBtn) {
+      runUpstreamBtn.style.display = prov.upstreamInstalled ? 'inline-block' : 'none';
+    }
+  }
+
+  private syncUploadUi(): void {
+    const st = this.el?.querySelector<HTMLElement>('[data-thor-upload-status]');
+    const clr = this.el?.querySelector<HTMLButtonElement>('[data-thor-clear-upload]');
+    if (st) st.textContent = this.uploadedDataset ? this.uploadedDataset.summary : 'No user dataset loaded';
+    if (clr) clr.style.display = this.uploadedDataset ? 'inline-block' : 'none';
+  }
+
+  private async handleUploadedFile(file: File): Promise<void> {
+    this.errorMsg = null;
+    this.renderError();
     try {
-      const resp = await fetch(`${API_BASE}/api/toolkits/thor/status`);
-      if (!resp.ok) return;
-      this.status = (await resp.json()) as ThorBridgeStatus;
-      const badge = this.el?.querySelector<HTMLElement>('[data-thor-badge]');
-      if (badge && this.status) {
-        badge.textContent = 'Native Rust THOR MCRT';
-        badge.setAttribute('data-tooltip', this.status.probe_note);
-        if (this.status.thor_binary_available || this.status.python_bridge_available) {
-          setDetectedOnlyBadge(badge, 'THOR');
-        }
+      const ds = await parseUploadedToolkitFile(file);
+      this.uploadedDataset = ds;
+      const meta = ds.metadata;
+      if (typeof meta.log10_column_density_cm2 === 'number') {
+        this.req.log10_column_density_cm2 = meta.log10_column_density_cm2;
+      }
+      if (typeof meta.v_exp_kms === 'number') {
+        this.req.v_exp_kms = meta.v_exp_kms;
+      }
+      if (typeof meta.tau_dust === 'number') {
+        this.req.tau_dust = meta.tau_dust;
+      }
+      if (typeof meta.redshift === 'number') {
+        this.req.redshift = meta.redshift;
+      }
+      const pairs = extractNumericPairs(
+        ds,
+        ['velocity', 'vel_kms', 'vel', 'v', 'wave_a', 'wavelength'],
+        ['flux_normalized', 'flux', 'intensity', 'sb_normalized'],
+      );
+      if (pairs && pairs.xs.length >= 2) {
+        const maxY = Math.max(...pairs.ys.map((v) => Math.abs(v)), 1e-12);
+        const normYs = maxY > 1.5 ? pairs.ys.map((v) => v / maxY) : pairs.ys;
+        this.uploadedSpectrumOverlay = { xs: pairs.xs, ys: normYs };
+      } else {
+        this.uploadedSpectrumOverlay = null;
+      }
+      this.syncInputsToDom();
+      this.syncUploadUi();
+      this.opts.onNotify?.('Loaded THOR dataset', ds.summary);
+      await this.runSimulation();
+    } catch (err) {
+      this.errorMsg = `Upload failed: ${err instanceof Error ? err.message : String(err)}`;
+      this.renderError();
+    }
+  }
+
+  private async installThorBackend(): Promise<void> {
+    if (this.installBusy) return;
+    this.installBusy = true;
+    const btn = this.el?.querySelector<HTMLButtonElement>('[data-thor-install]');
+    if (btn) btn.disabled = true;
+    const st = this.el?.querySelector<HTMLElement>('[data-thor-upload-status]');
+    const res = await triggerToolkitEnvInstall({
+      envGroup: null,
+      backendId: 'thor',
+      onProgress: (line) => {
+        if (st) st.textContent = `Installing thor: ${line.slice(0, 72)}`;
+      },
+    });
+    this.installBusy = false;
+    if (btn) btn.disabled = false;
+    if (res.ok) {
+      this.opts.onNotify?.('Installed thor backend', 'Re-probing environment...');
+      await this.fetchStatus();
+      this.syncUploadUi();
+    } else {
+      this.errorMsg = `Install failed: ${res.error ?? 'Unknown error'}`;
+      this.renderError();
+      this.syncUploadUi();
+    }
+  }
+
+  private async runUpstreamThor(): Promise<void> {
+    try {
+      const resp = await fetch(`${API_BASE}/api/upstream-rt/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          engine: 'thor',
+          mode: 'upstream',
+          params: {
+            engine: 'thor',
+            model_name: this.req.preset_id,
+            log_nh_stop: this.req.log10_column_density_cm2,
+            temperature_k: this.req.temperature_k,
+            redshift: this.req.redshift,
+            n_photons: this.req.n_photons,
+            v_exp_kms: this.req.v_exp_kms,
+            tau_dust: this.req.tau_dust,
+          },
+        }),
+      });
+      const out = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
+      if (resp.ok && out.engine_mode === 'upstream') {
+        this.upstreamResult = out;
+        this.activeEngineMode = 'upstream';
+        this.renderEngineBadge();
+        this.opts.onNotify?.('Real Upstream THOR completed', 'Executed via upstream RT worker');
+        return;
       }
     } catch {
-      // Status badge stays on native default
+      // Fall through to honest Analytical Preview
+    }
+    this.activeEngineMode = 'analytical_preview';
+    this.renderEngineBadge();
+  }
+
+  private async fetchStatus(): Promise<void> {
+    this.statusAbortController?.abort();
+    const ctrl = new AbortController();
+    this.statusAbortController = ctrl;
+    try {
+      const [resp, rtResp] = await Promise.all([
+        fetch(`${API_BASE}/api/toolkits/thor/status`, { signal: ctrl.signal }),
+        fetch(`${API_BASE}/api/upstream-rt/status`, { signal: ctrl.signal }).catch(() => null),
+      ]);
+      if (ctrl.signal.aborted) return;
+      if (resp.ok) {
+        this.status = (await resp.json()) as ThorBridgeStatus;
+      }
+      if (rtResp && rtResp.ok) {
+        const rt = (await rtResp.json().catch(() => null)) as {
+          engines?: Array<{ id: string; available: boolean; version?: string | null }>;
+        } | null;
+        const thorEng = rt?.engines?.find((e) => e.id === 'thor');
+        if (thorEng) {
+          this.rtUpstreamAvailable = thorEng.available;
+          this.rtUpstreamVersion = thorEng.version ?? null;
+        }
+      }
+      this.renderEngineBadge();
+    } catch {
+      // Status badge stays on Analytical Preview
+      this.renderEngineBadge();
     }
   }
 
@@ -1291,6 +1515,19 @@ export class ThorToolkitModal {
       else ctx.lineTo(x, y);
     });
     ctx.stroke();
+
+    if (this.uploadedSpectrumOverlay && this.uploadedSpectrumOverlay.xs.length > 0) {
+      ctx.fillStyle = pal.accent;
+      ctx.strokeStyle = pal.accent;
+      for (let i = 0; i < this.uploadedSpectrumOverlay.xs.length; i += 1) {
+        const vx = this.uploadedSpectrumOverlay.xs[i];
+        const fy = this.uploadedSpectrumOverlay.ys[i];
+        if (vx < vMin || vx > vMax) continue;
+        ctx.beginPath();
+        ctx.arc(xOf(vx), yOf(fy), 2.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
 
     // Axes
     ctx.strokeStyle = pal.axis;
