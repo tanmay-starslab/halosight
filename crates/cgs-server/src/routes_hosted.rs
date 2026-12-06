@@ -521,23 +521,159 @@ async fn read_body_limited(mut resp: reqwest::Response, cap: usize) -> Result<By
     Ok(Bytes::from(buf))
 }
 
-/// Check local disk cache freshness asynchronously without reading file bytes into RAM.
-async fn check_cache_file_status(cache: &DiskCache, path: &Path) -> Option<DiskCacheEntryStatus> {
-    let meta = tokio::fs::metadata(path).await.ok()?;
+/// Validate that `path` lies strictly beneath `cache_root` with zero symlink components in
+/// `cache_root`, any parent directory, or `path` itself.
+///
+/// When `create_parents` is `true`, missing directories (including `cache_root`) are created
+/// one component at a time and re-verified against symlinks. When `create_parents` is `false`,
+/// missing directories return `ErrorKind::NotFound` while symlink/escape attempts return
+/// `ErrorKind::PermissionDenied`.
+fn validate_cache_path_no_symlink(
+    cache_root: &Path,
+    path: &Path,
+    create_parents: bool,
+) -> std::io::Result<PathBuf> {
+    use std::io::{Error, ErrorKind};
+    use std::path::Component;
+
+    if create_parents && !cache_root.exists() {
+        std::fs::create_dir_all(cache_root)?;
+    }
+    let root_meta = std::fs::symlink_metadata(cache_root)?;
+    if root_meta.file_type().is_symlink() || !root_meta.is_dir() {
+        return Err(Error::new(
+            ErrorKind::PermissionDenied,
+            "HF cache root is a symlink or not a directory",
+        ));
+    }
+    let canonical_root = std::fs::canonicalize(cache_root)?;
+
+    let rel = path.strip_prefix(cache_root).map_err(|_| {
+        Error::new(
+            ErrorKind::PermissionDenied,
+            "HF cache path escapes cache root",
+        )
+    })?;
+    let file_name = rel.file_name().ok_or_else(|| {
+        Error::new(ErrorKind::InvalidInput, "HF cache path has no file name")
+    })?;
+    let rel_parent = rel.parent().unwrap_or_else(|| Path::new(""));
+
+    let mut cur = canonical_root.clone();
+    for comp in rel_parent.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(seg) => {
+                cur.push(seg);
+                match std::fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if meta.file_type().is_symlink() || !meta.is_dir() {
+                            return Err(Error::new(
+                                ErrorKind::PermissionDenied,
+                                "Refusing symlink or non-directory in HF cache path",
+                            ));
+                        }
+                    }
+                    Err(e) if e.kind() == ErrorKind::NotFound && create_parents => {
+                        match std::fs::create_dir(&cur) {
+                            Ok(()) => {}
+                            Err(ce) if ce.kind() == ErrorKind::AlreadyExists => {}
+                            Err(ce) => return Err(ce),
+                        }
+                        let meta = std::fs::symlink_metadata(&cur)?;
+                        if meta.file_type().is_symlink() || !meta.is_dir() {
+                            return Err(Error::new(
+                                ErrorKind::PermissionDenied,
+                                "Refusing symlink or non-directory in HF cache path",
+                            ));
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(Error::new(
+                    ErrorKind::PermissionDenied,
+                    "Unsafe path component in HF cache path",
+                ));
+            }
+        }
+    }
+
+    let canonical_parent = std::fs::canonicalize(&cur)?;
+    if !canonical_parent.starts_with(&canonical_root) {
+        return Err(Error::new(
+            ErrorKind::PermissionDenied,
+            "HF cache parent escapes canonical cache root",
+        ));
+    }
+
+    let target = canonical_parent.join(file_name);
+    if let Ok(meta) = std::fs::symlink_metadata(&target) {
+        if meta.file_type().is_symlink() {
+            return Err(Error::new(
+                ErrorKind::PermissionDenied,
+                "Refusing symlink in HF cache path",
+            ));
+        }
+    }
+    Ok(target)
+}
+
+/// Open an existing cached file strictly confined inside `cache_root` without following
+/// symlinks (`O_NOFOLLOW` on Unix) and verifying via the opened descriptor that it is a
+/// regular file.
+fn open_confined_cache_file_nofollow(
+    cache_root: &Path,
+    path: &Path,
+) -> std::io::Result<std::fs::File> {
+    use std::io::{Error, ErrorKind};
+
+    let confined = validate_cache_path_no_symlink(cache_root, path, false)?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = opts.open(&confined)?;
+    let meta = file.metadata()?;
     if !meta.is_file() {
-        return None;
+        return Err(Error::new(
+            ErrorKind::PermissionDenied,
+            "HF cache target is not a regular file",
+        ));
     }
+    Ok(file)
+}
+
+/// Check local disk cache freshness asynchronously without reading file bytes into RAM,
+/// rejecting symlinks and paths escaping `cache.root()`.
+async fn check_cache_file_status(cache: &DiskCache, path: &Path) -> Option<DiskCacheEntryStatus> {
+    let root = cache.root().to_path_buf();
+    let target = path.to_path_buf();
     let ttl = cache.ttl_for_path(path);
-    let age = meta
-        .modified()
-        .ok()
-        .and_then(|mtime| SystemTime::now().duration_since(mtime).ok())
-        .unwrap_or(Duration::ZERO);
-    if age <= ttl {
-        Some(DiskCacheEntryStatus::Fresh)
-    } else {
-        Some(DiskCacheEntryStatus::Stale)
-    }
+    tokio::task::spawn_blocking(move || {
+        let confined = validate_cache_path_no_symlink(&root, &target, false).ok()?;
+        let meta = std::fs::symlink_metadata(&confined).ok()?;
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return None;
+        }
+        let age = meta
+            .modified()
+            .ok()
+            .and_then(|mtime| SystemTime::now().duration_since(mtime).ok())
+            .unwrap_or(Duration::ZERO);
+        if age <= ttl {
+            Some(DiskCacheEntryStatus::Fresh)
+        } else {
+            Some(DiskCacheEntryStatus::Stale)
+        }
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 /// Stream an already-opened cached file directly from disk with bounded chunk memory
@@ -593,23 +729,39 @@ async fn stream_response_to_disk_cache(
     if resp.content_length().is_some_and(|n| n > cap as u64) {
         return Err(BodyError::TooLarge);
     }
-    if let Some(parent) = dest.parent() {
-        tokio::fs::create_dir_all(parent)
-            .await
-            .map_err(|e| BodyError::Read(e.to_string()))?;
-    }
+    let root_for_write = cache.root().to_path_buf();
+    let dest_for_write = dest.to_path_buf();
+    let confined_dest = tokio::task::spawn_blocking(move || {
+        validate_cache_path_no_symlink(&root_for_write, &dest_for_write, true)
+    })
+    .await
+    .map_err(|e| BodyError::Read(e.to_string()))?
+    .map_err(|e| BodyError::Read(e.to_string()))?;
+
     let seq = STREAM_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
-    let file_name = dest
+    let file_name = confined_dest
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("cache");
     let tmp_name = format!(".{file_name}.{}.{seq}.tmp", std::process::id());
-    let tmp_path = dest.with_file_name(tmp_name);
+    let tmp_path = confined_dest.with_file_name(tmp_name);
     let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
 
-    let mut file = tokio::fs::File::create(&tmp_path)
-        .await
-        .map_err(|e| BodyError::Read(e.to_string()))?;
+    let tmp_path_create = tmp_path.clone();
+    let std_file = tokio::task::spawn_blocking(move || {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        opts.open(&tmp_path_create)
+    })
+    .await
+    .map_err(|e| BodyError::Read(e.to_string()))?
+    .map_err(|e| BodyError::Read(e.to_string()))?;
+    let mut file = tokio::fs::File::from_std(std_file);
     let mut written: usize = 0;
     while let Some(chunk) = resp
         .chunk()
@@ -629,18 +781,26 @@ async fn stream_response_to_disk_cache(
         .map_err(|e| BodyError::Read(e.to_string()))?;
     drop(file);
 
-    tokio::fs::rename(&tmp_path, dest)
+    if let Ok(meta) = tokio::fs::symlink_metadata(&confined_dest).await {
+        if meta.file_type().is_symlink() {
+            return Err(BodyError::Read("Refusing symlink at HF cache destination".into()));
+        }
+    }
+
+    tokio::fs::rename(&tmp_path, &confined_dest)
         .await
         .map_err(|e| BodyError::Read(e.to_string()))?;
     tmp_guard.disarm();
 
     let cache_clone = Arc::clone(cache);
-    let dest_owned = dest.to_path_buf();
+    let dest_owned = confined_dest;
+    let written_u64 = written as u64;
     tokio::task::spawn_blocking(move || {
+        cache_clone.record_bytes_written(written_u64);
         let _ = cache_clone.prune_if_due_excluding(Some(&dest_owned));
     });
 
-    Ok(written as u64)
+    Ok(written_u64)
 }
 
 /// Ensure `cache_path` is populated from local disk cache or upstream HF/hosted URL,
@@ -666,6 +826,30 @@ async fn fetch_and_cache_to_disk_with_opts(
     req_timeout: Option<Duration>,
     prefer_local: bool,
 ) -> Result<(tokio::fs::File, &'static str), (StatusCode, String)> {
+    // Reject symlinks or escapes in cache_path or any existing parent directory up front.
+    let root_check = state.cache.root().to_path_buf();
+    let path_check = cache_path.to_path_buf();
+    let precheck = tokio::task::spawn_blocking(move || {
+        validate_cache_path_no_symlink(&root_check, &path_check, false)
+    })
+    .await
+    .map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("HF cache path check failed: {e}"),
+        )
+    })?;
+    if let Err(err) = precheck {
+        if err.kind() != std::io::ErrorKind::NotFound {
+            let status = if err.kind() == std::io::ErrorKind::PermissionDenied {
+                StatusCode::FORBIDDEN
+            } else {
+                StatusCode::BAD_REQUEST
+            };
+            return Err((status, format!("Unsafe HF cache path: {err}")));
+        }
+    }
+
     let _pin = state.cache.pin_path(cache_path);
     let cache_header = fetch_and_cache_to_disk_inner(
         state,
@@ -675,13 +859,28 @@ async fn fetch_and_cache_to_disk_with_opts(
         prefer_local,
     )
     .await?;
-    let file = tokio::fs::File::open(cache_path).await.map_err(|e| {
+
+    let root_open = state.cache.root().to_path_buf();
+    let path_open = cache_path.to_path_buf();
+    let std_file = tokio::task::spawn_blocking(move || {
+        open_confined_cache_file_nofollow(&root_open, &path_open)
+    })
+    .await
+    .map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("Failed opening cached HF asset: {e}"),
         )
+    })?
+    .map_err(|e| {
+        let status = if e.kind() == std::io::ErrorKind::PermissionDenied {
+            StatusCode::FORBIDDEN
+        } else {
+            StatusCode::INTERNAL_SERVER_ERROR
+        };
+        (status, format!("Failed opening cached HF asset: {e}"))
     })?;
-    Ok((file, cache_header))
+    Ok((tokio::fs::File::from_std(std_file), cache_header))
 }
 
 async fn fetch_and_cache_to_disk_inner(
@@ -3438,5 +3637,77 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn hf_cache_blocks_symlink_file_and_parent_dir_traversal() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let nonce = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "cgs-hf-symlink-test-{}-{nonce}",
+            std::process::id()
+        ));
+        let cache_dir = root.join("cache");
+        let outside_dir = root.join("outside");
+        std::fs::create_dir_all(cache_dir.join("hf/test-repo/resolve/main")).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        let secret_payload = b"TOP-SECRET-OUTSIDE-BYTES";
+        let outside_file = outside_dir.join("secret.bin");
+        std::fs::write(&outside_file, secret_payload).unwrap();
+
+        // 1. Direct file symlink inside <cache_dir>/hf/...
+        let file_link = cache_dir.join("hf/test-repo/resolve/main/secret.bin");
+        std::os::unix::fs::symlink(&outside_file, &file_link).unwrap();
+
+        // 2. Parent directory symlink inside <cache_dir>/hf/...
+        let dir_link = cache_dir.join("hf/evil-repo");
+        std::os::unix::fs::symlink(&outside_dir, &dir_link).unwrap();
+
+        let state = AppState::new(root.join("ui"), &cache_dir);
+        let app = crate::build_router(state);
+
+        let url1 = "/api/hf-cache?url=https://huggingface.co/datasets/tanmay-starslab/test-repo/resolve/main/secret.bin";
+        let resp1 = app
+            .clone()
+            .oneshot(Request::builder().uri(url1).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            resp1.status(),
+            StatusCode::FORBIDDEN,
+            "direct file symlink in HF cache must be rejected with 403"
+        );
+        let body1 = resp1.into_body().collect().await.unwrap().to_bytes();
+        assert!(
+            !body1.windows(secret_payload.len()).any(|w| w == secret_payload),
+            "outside secret bytes must never be leaked"
+        );
+
+        let url2 = "/api/hf-cache?url=https://huggingface.co/datasets/tanmay-starslab/evil-repo/secret.bin";
+        let resp2 = app
+            .oneshot(Request::builder().uri(url2).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            resp2.status(),
+            StatusCode::FORBIDDEN,
+            "parent directory symlink in HF cache must be rejected with 403"
+        );
+        let body2 = resp2.into_body().collect().await.unwrap().to_bytes();
+        assert!(
+            !body2.windows(secret_payload.len()).any(|w| w == secret_payload),
+            "outside secret bytes must never be leaked via parent symlink"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
