@@ -9,7 +9,7 @@ import { UI_SANS } from '../utils/typography';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import {
   TOOLKIT_UPLOAD_WITH_HDF5_ACCEPT,
   exportToolkitCsv,
@@ -396,7 +396,7 @@ export class BagpipesToolkitModal {
 
   close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
     this.reqSeq++;
@@ -488,13 +488,13 @@ export class BagpipesToolkitModal {
         </header>
 
         <nav class="sps-tabs" role="tablist" aria-label="Bagpipes Studio Views">
-          <button type="button" class="sps-tab-btn active" role="tab" aria-selected="true" data-tab="joint">
+          <button type="button" class="sps-tab-btn active" role="tab" tabindex="0" aria-selected="true" data-tab="joint">
             ${formatMathHtml('1. Joint Spectrum & Photometry')}
           </button>
-          <button type="button" class="sps-tab-btn" role="tab" aria-selected="false" data-tab="sfh">
+          <button type="button" class="sps-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="sfh">
             ${formatMathHtml('2. SFH & Posterior')}
           </button>
-          <button type="button" class="sps-tab-btn" role="tab" aria-selected="false" data-tab="script">
+          <button type="button" class="sps-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="script">
             ${formatMathHtml('3. Canonical run_bagpipes.py')}
           </button>
         </nav>
@@ -648,7 +648,7 @@ export class BagpipesToolkitModal {
                     <span class="sps-card-meta mono" data-slot="spec-meta">3400 to 7200 Å</span>
                   </div>
                   <div class="sps-canvas-wrap">
-                    <canvas data-canvas="spectrum"></canvas>
+                    <canvas role="img" data-canvas="spectrum" aria-label="Bagpipes spectrum plot"></canvas>
                   </div>
                 </div>
                 <div class="sps-canvas-card">
@@ -657,7 +657,7 @@ export class BagpipesToolkitModal {
                     <span class="sps-card-meta mono" data-slot="phot-meta">12 Bands (u to F444W)</span>
                   </div>
                   <div class="sps-canvas-wrap">
-                    <canvas data-canvas="photometry"></canvas>
+                    <canvas role="img" data-canvas="photometry" aria-label="Bagpipes photometry plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -692,7 +692,7 @@ export class BagpipesToolkitModal {
                   <span class="sps-card-meta mono" data-slot="sfh-meta">--</span>
                 </div>
                 <div class="sps-canvas-wrap">
-                  <canvas data-canvas="sfh"></canvas>
+                  <canvas role="img" data-canvas="sfh" aria-label="Bagpipes star formation history plot"></canvas>
                 </div>
               </div>
 
@@ -931,11 +931,7 @@ export class BagpipesToolkitModal {
   }
 
   private syncTabButtons(): void {
-    this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
-      const active = btn.dataset.tab === this.activeTab;
-      btn.classList.toggle('active', active);
-      btn.setAttribute('aria-selected', String(active));
-    });
+    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]')), (btn) => btn.dataset.tab === this.activeTab);
     this.el.querySelectorAll<HTMLElement>('[data-panel]').forEach((panel) => {
       panel.classList.toggle('active', panel.dataset.panel === this.activeTab);
     });

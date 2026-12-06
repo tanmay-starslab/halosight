@@ -666,9 +666,9 @@ export class HalotoolsToolkitModal {
     void this.runModel();
   }
 
-  public close(): void {
+  public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     this.abortPendingRequests();
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
@@ -925,15 +925,15 @@ export class HalotoolsToolkitModal {
               <div class="ht-charts-grid">
                 <div class="ht-chart-card">
                   <h4 class="ht-chart-title">Zheng+07 Halo Occupation &lt;N(M)&gt;</h4>
-                  <canvas class="ht-canvas" id="ht-canvas-hod" width="520" height="245"></canvas>
+                  <canvas role="img" class="ht-canvas" id="ht-canvas-hod" width="520" height="245" aria-label="Halotools ht diagnostic hod plot"></canvas>
                 </div>
                 <div class="ht-chart-card">
                   <h4 class="ht-chart-title">Projected Correlation w<sub>p</sub>(r<sub>p</sub>)</h4>
-                  <canvas class="ht-canvas" id="ht-canvas-wp" width="520" height="245"></canvas>
+                  <canvas role="img" class="ht-canvas" id="ht-canvas-wp" width="520" height="245" aria-label="Halotools ht diagnostic wp plot"></canvas>
                 </div>
                 <div class="ht-chart-card wide">
                   <h4 class="ht-chart-title">1-Halo + 2-Halo Galaxy Power Spectrum P<sub>gg</sub>(k)</h4>
-                  <canvas class="ht-canvas" id="ht-canvas-pk" width="1060" height="245"></canvas>
+                  <canvas role="img" class="ht-canvas" id="ht-canvas-pk" width="1060" height="245" aria-label="Halotools ht diagnostic pk plot"></canvas>
                 </div>
               </div>
             </div>

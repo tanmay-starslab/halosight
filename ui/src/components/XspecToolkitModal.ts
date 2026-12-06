@@ -839,15 +839,15 @@ export class XspecToolkitModal {
             </div>
 
             <div class="xspec-canvas-wrap">
-              <canvas data-xspec-canvas aria-label="Folded X-ray spectrum and Data/Model residual ratio"></canvas>
+              <canvas role="img" data-xspec-canvas aria-label="Folded X-ray spectrum and Data/Model residual ratio"></canvas>
             </div>
 
             <div class="xspec-script-box">
               <div class="xspec-script-bar">
                 <div class="xspec-tabs" role="tablist" aria-label="Script exports">
-                  <button type="button" id="xspec-tab-xcm" role="tab" aria-selected="true" aria-controls="xspec-script-panel" class="xspec-tab active" data-xspec-tab="xcm">xspec_fit.xcm</button>
-                  <button type="button" id="xspec-tab-sherpa" role="tab" aria-selected="false" aria-controls="xspec-script-panel" class="xspec-tab" data-xspec-tab="sherpa">run_sherpa.py</button>
-                  <button type="button" id="xspec-tab-bibtex" role="tab" aria-selected="false" aria-controls="xspec-script-panel" class="xspec-tab" data-xspec-tab="bibtex">BibTeX</button>
+                  <button type="button" id="xspec-tab-xcm" role="tab" tabindex="0" aria-selected="true" aria-controls="xspec-script-panel" class="xspec-tab active" data-xspec-tab="xcm">xspec_fit.xcm</button>
+                  <button type="button" id="xspec-tab-sherpa" role="tab" tabindex="-1" aria-selected="false" aria-controls="xspec-script-panel" class="xspec-tab" data-xspec-tab="sherpa">run_sherpa.py</button>
+                  <button type="button" id="xspec-tab-bibtex" role="tab" tabindex="-1" aria-selected="false" aria-controls="xspec-script-panel" class="xspec-tab" data-xspec-tab="bibtex">BibTeX</button>
                 </div>
                 <div class="xspec-actions">
                   <button type="button" class="xspec-btn" data-xspec-export-csv data-tooltip="Download folded spectrum and residuals as CSV">Export CSV</button>

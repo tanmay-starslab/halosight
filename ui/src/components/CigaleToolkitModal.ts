@@ -589,7 +589,7 @@ export class CigaleToolkitModal {
   }
 
   close(opts?: { silent?: boolean }): void {
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
     this.reqSeq += 1;
@@ -809,7 +809,7 @@ export class CigaleToolkitModal {
             <div class="cigale-kpi-strip" data-role="kpi"></div>
 
             <div class="cigale-plot-wrap">
-              <canvas class="cigale-canvas" aria-label="Decomposed UV-to-Radio SED"></canvas>
+              <canvas role="img" class="cigale-canvas" aria-label="Decomposed UV-to-Radio SED"></canvas>
             </div>
 
             <div class="cigale-lower-grid">

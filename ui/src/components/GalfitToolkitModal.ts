@@ -770,7 +770,7 @@ export class GalfitToolkitModal {
 
   public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.isOpenFlag) return;
     this.isOpenFlag = false;
     this.fitRequestGen += 1;
@@ -870,7 +870,7 @@ export class GalfitToolkitModal {
                 <span class="gf-panel-title">Data / Model / Residual (2D Cutout)</span>
                 <span class="gf-status" data-gf-fit-badge></span>
               </div>
-              <canvas class="gf-canvas-triptych" data-gf-triptych></canvas>
+              <canvas role="img" class="gf-canvas-triptych" data-gf-triptych aria-label="Galfit diagnostic plot"></canvas>
             </div>
             <div class="gf-panel">
               <div class="gf-panel-head">
@@ -885,7 +885,7 @@ export class GalfitToolkitModal {
                 <span class="gf-panel-title">Gini vs M<sub>20</sub> (Lotz+04/08)</span>
                 <span class="gf-status" data-gf-morph-class></span>
               </div>
-              <canvas class="gf-canvas-gm20" data-gf-gm20></canvas>
+              <canvas role="img" class="gf-canvas-gm20" data-gf-gm20 aria-label="Galfit diagnostic plot"></canvas>
             </div>
             <div class="gf-panel" style="flex:1 1 auto;">
               <div class="gf-panel-head">

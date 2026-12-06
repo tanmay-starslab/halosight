@@ -8,7 +8,7 @@ import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 import type { ObsArchiveSpectrumPayload } from './SpectraPane';
 
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 export type ArchiveCollectorTabId = 'cone' | 'adql' | 'crossmatch' | 'cache' | 'spectra';
 
 export interface ArchiveCollectorModalOptions {
@@ -365,7 +365,7 @@ export class ArchiveCollectorModal {
           <button
             type="button"
             class="arch-tab active"
-            role="tab"
+            role="tab" tabindex="0"
             data-arch-tab="cone"
             aria-selected="true"
             data-tip-title="Cone Search & Presets"
@@ -374,7 +374,7 @@ export class ArchiveCollectorModal {
           <button
             type="button"
             class="arch-tab"
-            role="tab"
+            role="tab" tabindex="-1"
             data-arch-tab="adql"
             aria-selected="false"
             data-tip-title="ADQL Query Studio"
@@ -383,7 +383,7 @@ export class ArchiveCollectorModal {
           <button
             type="button"
             class="arch-tab"
-            role="tab"
+            role="tab" tabindex="-1"
             data-arch-tab="crossmatch"
             aria-selected="false"
             data-tip-title="Galaxy–QSO Pair Cross-Match"
@@ -392,7 +392,7 @@ export class ArchiveCollectorModal {
           <button
             type="button"
             class="arch-tab"
-            role="tab"
+            role="tab" tabindex="-1"
             data-arch-tab="cache"
             aria-selected="false"
             data-tip-title="Cached Datasets & Ingest"
@@ -401,7 +401,7 @@ export class ArchiveCollectorModal {
           <button
             type="button"
             class="arch-tab"
-            role="tab"
+            role="tab" tabindex="-1"
             data-arch-tab="spectra"
             aria-selected="false"
             data-tip-title="Fetch Observed Spectrum"
@@ -581,11 +581,7 @@ export class ArchiveCollectorModal {
   }
 
   private syncTabs(): void {
-    this.el.querySelectorAll<HTMLButtonElement>('[data-arch-tab]').forEach((btn) => {
-      const isActive = btn.dataset.archTab === this.activeTab;
-      btn.classList.toggle('active', isActive);
-      btn.setAttribute('aria-selected', String(isActive));
-    });
+    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-arch-tab]')), (btn) => btn.dataset.archTab === this.activeTab);
   }
 
   private async bootstrapData(): Promise<void> {
@@ -942,14 +938,14 @@ export class ArchiveCollectorModal {
           </div>
         </div>
         ${table.notice ? `<div class="arch-notice">${escapeHtml(table.notice)}</div>` : ''}
-        <div class="arch-table-wrap">
+        <div class="arch-table-wrap" tabindex="0" role="region" aria-label="${escapeHtml(table.title)} results table">
           <table class="arch-table">
             <thead>
               <tr>
                 ${cols
                   .map(
                     (c) =>
-                      `<th>${escapeHtml(c.name)}${c.unit ? ` <span style="opacity:0.7;">[${escapeHtml(c.unit)}]</span>` : ''}</th>`,
+                      `<th>${escapeHtml(c.name)}${c.unit ? ` <span style="font-weight:500;">[${escapeHtml(c.unit)}]</span>` : ''}</th>`,
                   )
                   .join('')}
               </tr>
@@ -1131,18 +1127,18 @@ export class ArchiveCollectorModal {
                 <span><span class="cgs-math"><i>&rho;</i> / <i>R</i><sub>200</sub></span> vs <span class="cgs-math">&Delta;<i>v</i></span> [km/s]</span>
                 <span style="font-size:10.5px;color:var(--text-muted);">Dashed line: Virial ${formatMathHtml('R_200')}</span>
               </div>
-              <canvas class="arch-canvas" data-canvas="rho-dv"></canvas>
+              <canvas role="img" class="arch-canvas" data-canvas="rho-dv" aria-label="ρ / R 200 vs Δ v [km/s] Dashed line: Virial plot"></canvas>
             </div>
             <div class="arch-canvas-box">
               <div class="arch-canvas-title">
                 <span>ICRS Sky-Cone Galaxy–QSO Pairs</span>
                 <span style="font-size:10.5px;color:var(--text-muted);">Gold: Galaxy | Cyan: QSO</span>
               </div>
-              <canvas class="arch-canvas" data-canvas="sky-cone"></canvas>
+              <canvas role="img" class="arch-canvas" data-canvas="sky-cone" aria-label="ICRS Sky-Cone Galaxy–QSO Pairs Gold: Galaxy | Cyan: QSO plot"></canvas>
             </div>
           </div>
 
-          <div class="arch-table-wrap">
+          <div class="arch-table-wrap" tabindex="0" role="region" aria-label="Cross-matched Galaxy-QSO pairs table">
             <table class="arch-table">
               <thead>
                 <tr>
@@ -1327,7 +1323,7 @@ export class ArchiveCollectorModal {
               aria-label="Filter curated spectra"
             />
           </div>
-          <div class="arch-table-wrap">
+          <div class="arch-table-wrap" tabindex="0" role="region" aria-label="Curated absorption spectra table">
             <table class="arch-table">
               <thead>
                 <tr>
@@ -1445,7 +1441,7 @@ export class ArchiveCollectorModal {
             <h3 class="arch-section-title">Local SHA-256 Disk Cache</h3>
             <span style="font-size:11px;color:var(--text-muted);"><code>${escapeHtml(this.cacheDir || 'CGS_CACHE_DIR/tap')}</code></span>
           </div>
-          <div class="arch-table-wrap">
+          <div class="arch-table-wrap" tabindex="0" role="region" aria-label="Local SHA-256 cached datasets table">
             <table class="arch-table">
               <thead>
                 <tr>
