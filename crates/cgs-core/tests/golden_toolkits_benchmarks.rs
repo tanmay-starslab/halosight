@@ -34,6 +34,9 @@ use cgs_core::galapy_toolkit::{
     luminosity_distance_mpc as galapy_dl_mpc, run_galapy_toolkit,
 };
 use cgs_core::galax_toolkit::{preset_request as galax_preset_request, run_galax_toolkit};
+use cgs_core::galfit_toolkit::{
+    classify_lotz08_morphology, run_galfit_toolkit, GalfitToolkitRequest,
+};
 use cgs_core::grizli_toolkit::{grizli_presets, run_grizli_toolkit};
 use cgs_core::halox_toolkit::{halox_presets, run_halox_toolkit};
 use cgs_core::linetools_toolkit::{
@@ -1047,4 +1050,59 @@ fn toolkit_16_dsps_presets_conservation_dust_and_quenching() {
     assert!(r_q.summary.mass_weighted_age_gyr > r_sf.summary.mass_weighted_age_gyr);
     assert!(r_q.summary.dn4000 > r_sf.summary.dn4000);
     assert!(r_q.summary.sfr_now_msun_yr < r_sf.summary.sfr_now_msun_yr);
+}
+
+// ============================================================================
+// 17. GALFIT / statmorph — 2D Sersic Recovery & Lotz+08 CAS/Gini-M20 Benchmark
+// ============================================================================
+
+#[test]
+fn toolkit_17_galfit_sersic_recovery_and_statmorph_morphology() {
+    let make_req = |preset: &str, max_iter: usize| -> GalfitToolkitRequest {
+        serde_json::from_value(serde_json::json!({
+            "preset": preset,
+            "width": 48,
+            "height": 48,
+            "psf_fwhm_px": 2.0,
+            "snr": 0.0,
+            "max_iter": max_iter
+        }))
+        .expect("valid galfit request")
+    };
+
+    // 1. Exponential disk (n = 1.0) recovery and symmetric CAS bounds
+    let disk = run_galfit_toolkit(&make_req("exp_disk_n1", 40)).expect("galfit exp_disk_n1");
+    assert_rel_close("galfit exp_disk n", disk.fitted_model.sersic.n, 1.0, 0.08);
+    assert!(disk.statmorph.asymmetry_a >= 0.0 && disk.statmorph.asymmetry_a < 1e-3);
+    assert!(disk.statmorph.smoothness_s >= 0.0 && disk.statmorph.smoothness_s < 0.15);
+    assert_finite("galfit disk gini", disk.statmorph.gini);
+    assert_finite("galfit disk m20", disk.statmorph.m20);
+
+    // 2. de Vaucouleurs elliptical (n = 4.0) has higher concentration than n = 1 disk
+    let ellip = run_galfit_toolkit(&make_req("devaucouleurs_n4", 40)).expect("galfit devaucouleurs_n4");
+    assert!(
+        ellip.fitted_model.sersic.n > disk.fitted_model.sersic.n + 1.5,
+        "de Vaucouleurs n={} should exceed disk n={}",
+        ellip.fitted_model.sersic.n,
+        disk.fitted_model.sersic.n
+    );
+    assert!(
+        ellip.statmorph.concentration_c > disk.statmorph.concentration_c,
+        "de Vaucouleurs C={} should exceed disk C={}",
+        ellip.statmorph.concentration_c,
+        disk.statmorph.concentration_c
+    );
+
+    // 3. Merger preset exhibits elevated asymmetry and merger classification
+    let merger = run_galfit_toolkit(&make_req("merger_asymmetric", 35)).expect("galfit merger_asymmetric");
+    assert!(
+        merger.statmorph.asymmetry_a > disk.statmorph.asymmetry_a + 0.1,
+        "merger A={} should exceed symmetric disk A={}",
+        merger.statmorph.asymmetry_a,
+        disk.statmorph.asymmetry_a
+    );
+    assert_eq!(
+        classify_lotz08_morphology(3.2, 0.51, -2.2, false),
+        "Early-Type (E/S0)"
+    );
 }

@@ -1241,3 +1241,53 @@ fn golden_kinematics_windowed_aod_and_three_regime_cog_parity() {
         .expect("15.5 must be on default CoG grid");
     assert_rel_close("compute_cog_curves(HI, 15.5)", curve.ew_ma[idx_155], cog_flat, 1e-9);
 }
+
+#[test]
+fn golden_08_cloudy_emissivity_benchmarks_and_cross_model_parity() {
+    use cgs_core::emissivity::{
+        evaluate_all_emissivities_at_z_with_model, line_index_by_id, log10_emissivity,
+        CM_PER_KPC, LOG10_4PI_ARCSEC2_PER_SR, NUM_LINES,
+    };
+    use cgs_core::ionization::IonizationModel;
+
+    // 1. Canonical CLOUDY c17.03 / Osterbrock & Ferland (2006) Case B H-alpha benchmark:
+    //    nH = 1 cm^-3, T = 10^4.2 K, Z = Zsun -> log10(eps) ~= -24.17 +/- 0.30.
+    let ha_idx = line_index_by_id("Ha_6563").unwrap();
+    let ha_c17 = log10_emissivity(ha_idx, 0.0, 0.0, 4.2);
+    assert!(
+        (ha_c17 - (-24.17)).abs() <= 0.30,
+        "Golden Ha_6563 c17.03 benchmark drifted: got {ha_c17:.3}"
+    );
+
+    // 2. Canonical hot-CGM/ICM X-ray benchmarks (CLOUDY c17.03 & CHIANTI v10):
+    //    O VII 21.6 A at (nH=1e-3, T=2e6 K, Z=Zsun) ~= -29.68 +/- 0.35
+    //    O VIII 18.97 A at (nH=1e-3, T=3e6 K, Z=Zsun) ~= -29.36 +/- 0.45
+    //    Fe XXV 1.85 A at (nH=1e-3, T=5e7 K, Z=Zsun) ~= -30.67 +/- 0.35
+    let ovii_idx = line_index_by_id("OVII_21.6").unwrap();
+    let oviii_idx = line_index_by_id("OVIII_18.97").unwrap();
+    let fexxv_idx = line_index_by_id("FeXXV_1.85").unwrap();
+    let ovii_c17 = log10_emissivity(ovii_idx, -3.0, 0.0, (2.0e6_f64).log10());
+    let oviii_c17 = log10_emissivity(oviii_idx, -3.0, 0.0, (3.0e6_f64).log10());
+    let fexxv_c17 = log10_emissivity(fexxv_idx, -3.0, 0.0, (5.0e7_f64).log10());
+    assert!((ovii_c17 - (-29.68)).abs() <= 0.35, "Golden OVII_21.6={ovii_c17:.3}");
+    assert!((oviii_c17 - (-29.36)).abs() <= 0.45, "Golden OVIII_18.97={oviii_c17:.3}");
+    assert!((fexxv_c17 - (-30.67)).abs() <= 0.35, "Golden FeXXV_1.85={fexxv_c17:.3}");
+
+    // 3. Cross-model parity (c17-fg11 vs c23-fg20): identical 12-line schema, exact Tolman
+    //    (1 + z)^-4 dimming, and agreement in CIE-dominated dense plasma (nH = 1, T = 3e6 K).
+    let cie_17 = evaluate_all_emissivities_at_z_with_model(0.0, 6.5, 0.0, 10.0, 0.0, IonizationModel::Cloudy17Fg11);
+    let cie_23 = evaluate_all_emissivities_at_z_with_model(0.0, 6.5, 0.0, 10.0, 0.0, IonizationModel::Cloudy23Fg20);
+    assert_eq!(cie_17.lines.len(), NUM_LINES);
+    assert_eq!(cie_23.lines.len(), NUM_LINES);
+    let sb_off = 10.0_f64.log10() + CM_PER_KPC.log10() - LOG10_4PI_ARCSEC2_PER_SR;
+    for (l17, l23) in cie_17.lines.iter().zip(cie_23.lines.iter()) {
+        assert_eq!(l17.id, l23.id);
+        assert!(((l23.log_sb - l23.log_emissivity) - sb_off).abs() < 1e-10);
+    }
+    let oviii_17 = cie_17.lines.iter().find(|l| l.id == "OVIII_18.97").unwrap().log_emissivity;
+    let oviii_23 = cie_23.lines.iter().find(|l| l.id == "OVIII_18.97").unwrap().log_emissivity;
+    assert!(
+        (oviii_23 - oviii_17).abs() < 0.8,
+        "Dense CIE OVIII_18.97 parity: c23={oviii_23:.2} vs c17={oviii_17:.2}"
+    );
+}

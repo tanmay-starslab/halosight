@@ -2967,6 +2967,7 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         axum::http::HeaderName::from_static("x-cgs-height"),
         axum::http::HeaderName::from_static("x-cgs-hi"),
         axum::http::HeaderName::from_static("x-cgs-hi-source"),
+        axum::http::HeaderName::from_static("x-cgs-eps-ref"),
         axum::http::HeaderName::from_static("x-cgs-ionization-model"),
         axum::http::HeaderName::from_static("x-cgs-level-ranges"),
         axum::http::HeaderName::from_static("x-cgs-levels"),
@@ -3002,6 +3003,7 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         axum::http::HeaderName::from_static("x-cgs-stretch"),
         axum::http::HeaderName::from_static("x-cgs-stride"),
         axum::http::HeaderName::from_static("x-cgs-units"),
+        axum::http::HeaderName::from_static("x-cgs-uvb-warning"),
         axum::http::HeaderName::from_static("x-cgs-voxel-size-kpc"),
         axum::http::HeaderName::from_static("x-cgs-voxel-size-pc"),
         axum::http::HeaderName::from_static("x-cgs-vram-bytes"),
@@ -4313,9 +4315,14 @@ async fn auth_embed_redeem_handler(
 const TOOLKIT_STATUS_CACHE_TTL: Duration = Duration::from_secs(60);
 const TOOLKIT_STATUS_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
-static GALFIT_STATUS_CACHE: OnceLock<
-    tokio::sync::Mutex<Option<(Instant, cgs_core::ExternalMorphologyBridgeStatus)>>,
-> = OnceLock::new();
+type GalfitStatusCacheEntry = (
+    Option<String>,
+    Instant,
+    cgs_core::ExternalMorphologyBridgeStatus,
+);
+
+static GALFIT_STATUS_CACHE: OnceLock<tokio::sync::Mutex<Option<GalfitStatusCacheEntry>>> =
+    OnceLock::new();
 static CLOUDY_STATUS_CACHE: OnceLock<
     tokio::sync::Mutex<Option<(Instant, cgs_core::cloudy_toolkit::CloudyExternalBridgeStatus)>>,
 > = OnceLock::new();
@@ -4907,13 +4914,51 @@ pub async fn galfit_toolkit_run_handler(
 
 /// `GET /api/toolkits/galfit/status` — Detect local external GALFIT / `statmorph`
 /// availability for the Dual-Engine bridge (read-only, zero user-controlled arguments).
-pub async fn galfit_toolkit_status_handler() -> impl axum::response::IntoResponse {
-    cached_toolkit_status_response(
-        &GALFIT_STATUS_CACHE,
-        cgs_core::detect_external_galfit_bridge,
-        fallback_galfit_status,
+/// Uses the managed `sed` uv environment when installed and invalidates the cache
+/// immediately when the managed `sed` interpreter path changes.
+pub async fn galfit_toolkit_status_handler(
+    axum::extract::State(state): axum::extract::State<AppState>,
+) -> impl axum::response::IntoResponse {
+    use axum::response::IntoResponse;
+    let managed_py = state
+        .envs
+        .managed_python_for_toolkit("galfit")
+        .map(|(_, p)| p.to_string_lossy().into_owned());
+    let cache_key = managed_py
+        .clone()
+        .or_else(|| std::env::var("CGS_PYTHON").ok().filter(|s| !s.trim().is_empty()));
+    let mutex = GALFIT_STATUS_CACHE.get_or_init(|| tokio::sync::Mutex::new(None));
+    let mut guard = mutex.lock().await;
+    if let Some((ref cached_key, cached_at, ref status)) = *guard {
+        if *cached_key == cache_key && cached_at.elapsed() < TOOLKIT_STATUS_CACHE_TTL {
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(
+                axum::http::header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=60"),
+            );
+            return (axum::http::StatusCode::OK, headers, axum::Json(status.clone()))
+                .into_response();
+        }
+    }
+    let py_for_probe = managed_py;
+    let status = match tokio::time::timeout(
+        TOOLKIT_STATUS_PROBE_TIMEOUT,
+        tokio::task::spawn_blocking(move || {
+            cgs_core::detect_external_galfit_bridge_with_python(py_for_probe.as_deref())
+        }),
     )
     .await
+    {
+        Ok(Ok(detected)) => detected,
+        _ => fallback_galfit_status(),
+    };
+    *guard = Some((cache_key, Instant::now(), status.clone()));
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        axum::http::header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=60"),
+    );
+    (axum::http::StatusCode::OK, headers, axum::Json(status)).into_response()
 }
 
 async fn xspec_toolkit_run_handler(

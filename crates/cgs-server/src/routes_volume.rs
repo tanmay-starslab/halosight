@@ -548,6 +548,11 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
 
     if encoding == "json" {
         let mut headers = HeaderMap::new();
+        let effective_model = if matches!(cube.field, VolumeField::SbLine(_)) {
+            IonizationModel::Cloudy17Fg11
+        } else {
+            model
+        };
         headers.insert(
             "x-cgs-stretch",
             HeaderValue::from_static(stretch_mode.as_str()),
@@ -555,11 +560,19 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
         headers.insert("x-cgs-deposition", HeaderValue::from_static(deposition.name()));
         let _ = HeaderValue::from_str(&format!("{z1:.6}")).map(|v| headers.insert("x-cgs-z1", v));
         let _ = HeaderValue::from_str(&format!("{z2:.6}")).map(|v| headers.insert("x-cgs-z2", v));
-        insert_ionization_headers(&mut headers, model, hi_source);
+        insert_ionization_headers(&mut headers, effective_model, hi_source);
+        if let Some(ref warn) = cube.uvb_warning {
+            let _ = HeaderValue::from_str(warn).map(|v| headers.insert("x-cgs-uvb-warning", v));
+        }
         return (StatusCode::OK, headers, Json(cube)).into_response();
     }
 
     let mut headers = HeaderMap::new();
+    let effective_model = if matches!(cube.field, VolumeField::SbLine(_)) {
+        IonizationModel::Cloudy17Fg11
+    } else {
+        model
+    };
     headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/octet-stream"),
@@ -583,7 +596,10 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
         .map(|v| headers.insert("x-cgs-active-cells", v));
     let _ = HeaderValue::from_str(&source).map(|v| headers.insert("x-cgs-source", v));
     headers.insert("x-cgs-deposition", HeaderValue::from_static(deposition.name()));
-    insert_ionization_headers(&mut headers, model, hi_source);
+    insert_ionization_headers(&mut headers, effective_model, hi_source);
+    if let Some(ref warn) = cube.uvb_warning {
+        let _ = HeaderValue::from_str(warn).map(|v| headers.insert("x-cgs-uvb-warning", v));
+    }
     let _ = HeaderValue::from_str(&format!("{box_size_kpc:.6}"))
         .map(|v| headers.insert("x-cgs-box-size-kpc", v));
     if let Some(oid) = object_id_tag.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -598,6 +614,13 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
             .map(|v| headers.insert("x-cgs-sb-min", v));
         let _ = HeaderValue::from_str(&spec.sb_max.to_string())
             .map(|v| headers.insert("x-cgs-sb-max", v));
+        if encoding != "u8" {
+            let _ = HeaderValue::from_str(&format!(
+                "{}",
+                cgs_core::volume::EMISSIVITY_F32_REF_DEX
+            ))
+            .map(|v| headers.insert("x-cgs-eps-ref", v));
+        }
     }
 
     let dtype = if encoding == "u8" { "u8" } else { "f32" };
@@ -1173,6 +1196,17 @@ async fn execute_multilevel_volume_request(
         model,
     };
     let hi_source = loaded.snapshot.hi_source();
+    let effective_z = req.redshift.unwrap_or(loaded.snapshot.meta.redshift);
+    let effective_ml_model = if matches!(field, VolumeField::SbLine(_)) {
+        IonizationModel::Cloudy17Fg11
+    } else {
+        model
+    };
+    let ml_uvb_warning = if matches!(field, VolumeField::SbLine(_)) {
+        cgs_core::emissivity::sb_line_warning(effective_z, model)
+    } else {
+        None
+    };
     let stretch_mode = req
         .stretch
         .as_deref()
@@ -1236,7 +1270,10 @@ async fn execute_multilevel_volume_request(
             HeaderValue::from_str(&format!("{:.6}", mv.lo)).map(|v| headers.insert("x-cgs-z1", v));
         let _ =
             HeaderValue::from_str(&format!("{:.6}", mv.hi)).map(|v| headers.insert("x-cgs-z2", v));
-        insert_ionization_headers(&mut headers, model, hi_source);
+        insert_ionization_headers(&mut headers, effective_ml_model, hi_source);
+        if let Some(ref warn) = ml_uvb_warning {
+            let _ = HeaderValue::from_str(warn).map(|v| headers.insert("x-cgs-uvb-warning", v));
+        }
         return (StatusCode::OK, headers, Json(mv)).into_response();
     }
 
@@ -1277,7 +1314,10 @@ async fn execute_multilevel_volume_request(
     let _ = HeaderValue::from_str(&format!("{:.3}", mv.elapsed_ms))
         .map(|v| headers.insert("x-cgs-elapsed-ms", v));
     let _ = HeaderValue::from_str(&source).map(|v| headers.insert("x-cgs-source", v));
-    insert_ionization_headers(&mut headers, model, hi_source);
+    insert_ionization_headers(&mut headers, effective_ml_model, hi_source);
+    if let Some(ref warn) = ml_uvb_warning {
+        let _ = HeaderValue::from_str(warn).map(|v| headers.insert("x-cgs-uvb-warning", v));
+    }
     let _ = HeaderValue::from_str(&format!("{box_size_kpc:.6}"))
         .map(|v| headers.insert("x-cgs-box-size-kpc", v));
 

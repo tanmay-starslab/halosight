@@ -4828,7 +4828,7 @@ with h5py.File(path, "w") as f:
             serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
         assert_eq!(data.model, "c23-fg20");
         assert!(data.provenance.contains("c23.01"));
-        assert_eq!(data.lines.len(), 10);
+        assert_eq!(data.lines.len(), 12);
 
         let bad_resp = app
             .oneshot(
@@ -5229,6 +5229,83 @@ with h5py.File(path, "w") as f:
             "SB_Ha_6563 u8 cube must span 1..=255 (max_u8={max_u8}, distinct={})",
             distinct.len()
         );
+    }
+
+    #[tokio::test]
+    async fn test_r19_volume_sb_headers_and_emissivities_overflow() {
+        let app = build_router(AppState::new(
+            "ui/dist",
+            "/tmp/cgs-server-test-cache-r19-emission",
+        ));
+
+        // 1. POST /api/volume/voxelize for SB_Ha_6563 at z=0.5 with model=c23-fg20
+        //    must report c17-fg11 honestly, include x-cgs-eps-ref=-25, and emit x-cgs-uvb-warning.
+        let req_body = serde_json::json!({
+            "object_id": "cgm-488530",
+            "field": "SB_Ha_6563",
+            "resolution": 16,
+            "redshift": 0.5,
+            "model": "c23-fg20",
+            "encoding": "f32"
+        });
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/volume/voxelize")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(req_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("x-cgs-ionization-model")
+                .and_then(|v| v.to_str().ok()),
+            Some("c17-fg11")
+        );
+        assert_eq!(
+            resp.headers()
+                .get("x-cgs-eps-ref")
+                .and_then(|v| v.to_str().ok()),
+            Some("-25")
+        );
+        let warn = resp
+            .headers()
+            .get("x-cgs-uvb-warning")
+            .and_then(|v| v.to_str().ok())
+            .expect("binary SbLine volume response must include x-cgs-uvb-warning header");
+        assert!(warn.contains("c23-fg20") && warn.contains("FG11"), "warn={warn}");
+
+        // 2. GET /api/cloudy/emissivities with huge finite path_kpc=1e290 and model=c23-fg20
+        //    must return 12 canonical lines with finite log_sb (never JSON null).
+        let resp_em = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cloudy/emissivities?log_nh=-2&log_t=5&log_z=-0.5&path_kpc=1e290&z=0&model=c23-fg20")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_em.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp_em.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let lines = json["lines"].as_array().expect("lines array");
+        assert_eq!(lines.len(), 12);
+        assert!(lines.iter().any(|l| l["id"] == "OVI_1032"));
+        for l in lines {
+            assert!(
+                l["log_sb"].as_f64().is_some_and(|v| v.is_finite()),
+                "log_sb must be finite JSON number for {:?}",
+                l["id"]
+            );
+        }
     }
 
     #[tokio::test]
@@ -5937,6 +6014,7 @@ with h5py.File(path, "w") as f:
 
         // Also verify /api/ray/cast accepts ?model=c23
         let resp_alias = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -5954,6 +6032,91 @@ with h5py.File(path, "w") as f:
         .unwrap();
         assert_eq!(json_alias["model"], "c23-fg20");
         assert_eq!(json_alias["model_label"], "CLOUDY c23.01 / FG20");
+        assert_eq!(
+            json_alias["provenance"]["cloudy_table"],
+            cgs_core::ionization::CLOUDY_C23_FG20_PROVENANCE
+        );
+
+        // Verify /api/ray/cast?model=c23-fg20 at z=4.0 emits c23.01 in LutBoundaryClamped summary
+        let mut clamped_ray = ray_payload.clone();
+        clamped_ray["ray"]["redshift"] = serde_json::json!(4.0);
+        let resp_clamped = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ray/cast?model=c23-fg20")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(clamped_ray.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_clamped.status(), StatusCode::OK);
+        let json_clamped: serde_json::Value = serde_json::from_slice(
+            &resp_clamped.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            json_clamped["provenance"]["cloudy_table"],
+            cgs_core::ionization::CLOUDY_C23_FG20_PROVENANCE
+        );
+        let lut_summary = json_clamped["anomalies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["kind"] == "LutBoundaryClamped")
+            .and_then(|a| a["summary"].as_str())
+            .expect("expected LutBoundaryClamped anomaly at z=4.0");
+        assert!(
+            lut_summary.contains("c23.01"),
+            "expected c23.01 in LutBoundaryClamped summary, got: {lut_summary}"
+        );
+        assert!(
+            !lut_summary.contains("c17.03"),
+            "c23-fg20 LutBoundaryClamped summary must not cite c17.03: {lut_summary}"
+        );
+
+        // Verify /api/raycast/compound?model=c23-fg20 also reports c23 provenance and c23.01 summary
+        let compound_payload = serde_json::json!({
+            "origin_kpc": ray_payload["ray"]["origin_kpc"],
+            "direction": ray_payload["ray"]["direction"],
+            "total_length_kpc": 200.0,
+            "z_start": 3.5,
+            "include_spectra": false,
+            "include_samples": false,
+        });
+        let resp_comp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/raycast/compound?model=c23-fg20")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(compound_payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_comp.status(), StatusCode::OK);
+        let json_comp: serde_json::Value = serde_json::from_slice(
+            &resp_comp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            json_comp["provenance"]["cloudy_table"],
+            cgs_core::ionization::CLOUDY_C23_FG20_PROVENANCE
+        );
+        let comp_lut = json_comp["anomalies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["kind"] == "LutBoundaryClamped")
+            .and_then(|a| a["summary"].as_str())
+            .expect("expected LutBoundaryClamped anomaly for compound ray at z=3.5..3.6");
+        assert!(
+            comp_lut.contains("c23.01"),
+            "expected c23.01 in compound LutBoundaryClamped summary, got: {comp_lut}"
+        );
     }
 
     #[tokio::test]
