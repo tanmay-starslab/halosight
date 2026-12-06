@@ -1,5 +1,5 @@
 //! Dual-Engine SMART Bayesian MCMC Radiative-Transfer SED Fitter
-//! (Varnava & Efstathiou 2024, MNRAS, 528, 6997; Efstathiou et al. 2022, MNRAS, 512, 5183;
+//! (Varnava & Efstathiou 2024, MNRAS, 531, 2304; Efstathiou et al. 2022, MNRAS, 512, 5183;
 //! `ch-var/SMART`).
 //!
 //! Provides a self-contained, physically authentic native Rust radiative-transfer SED
@@ -1722,12 +1722,12 @@ if __name__ == "__main__":
 pub fn smart_bibtex() -> &'static str {
     r#"@article{Varnava2024SMART,
   author  = {Varnava, Charalambia and Efstathiou, Andreas},
-  title   = {SMART: Spectral energy distribution Markov chain Monte Carlo analysis with radiative transfer models},
+  title   = {SMART: spectral energy distributions Markov chain analysis with radiative transfer models},
   journal = {Monthly Notices of the Royal Astronomical Society},
   year    = {2024},
-  volume  = {528},
-  pages   = {6997--7017},
-  doi     = {10.1093/mnras/stae419}
+  volume  = {531},
+  pages   = {2304--2329},
+  doi     = {10.1093/mnras/stae1141}
 }
 
 @article{Efstathiou2022CYGNUS,

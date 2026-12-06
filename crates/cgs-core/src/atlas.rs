@@ -83,7 +83,7 @@ pub struct AtlasEntry {
     pub simulations: Vec<String>,
 }
 
-/// Unified 4-scale catalog registry spanning 9 orders of magnitude in cosmic gas scale.
+/// Unified 4-scale catalog registry spanning 12 orders of magnitude in cosmic gas scale (31 AU – 303 Mpc).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AtlasRegistry {
     pub atlases: Vec<AtlasEntry>,

@@ -1428,7 +1428,7 @@ fn stamp_template_bundle(mut bundle: CgsProjectBundle) -> CgsProjectBundle {
 }
 
 /// Return the 5 curated reproducible Starter Project Templates spanning HaloSight's
-/// full 16-order-of-magnitude astrophysical scale ladder.
+/// full 18-order-of-magnitude astrophysical scale ladder.
 pub fn builtin_project_templates() -> Vec<ProjectTemplateEntry> {
     static CACHED_TEMPLATES: OnceLock<Vec<ProjectTemplateEntry>> = OnceLock::new();
     CACHED_TEMPLATES

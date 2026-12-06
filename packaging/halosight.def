@@ -82,6 +82,9 @@ Stage: final
     scripts /opt/halosight/scripts
     docs-site /opt/halosight/docs-site
     toolkits /opt/halosight/toolkits
+    LICENSE /opt/halosight/LICENSE
+    THIRD_PARTY_LICENSES.md /opt/halosight/THIRD_PARTY_LICENSES.md
+    USEOFDATA.md /opt/halosight/USEOFDATA.md
 
 %post
     apt-get update \

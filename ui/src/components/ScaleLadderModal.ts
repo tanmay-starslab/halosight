@@ -1281,12 +1281,12 @@ export class ScaleLadderModal {
     }).join('');
 
     this.el.innerHTML = `
-      <div class="sl-card" role="dialog" aria-modal="true" aria-label="Cosmic Scale Ladder (16 Orders of Magnitude)" tabindex="-1">
+      <div class="sl-card" role="dialog" aria-modal="true" aria-label="Cosmic Scale Ladder (18 Orders of Magnitude)" tabindex="-1">
         <header class="sl-header">
           <div class="sl-header-left">
             <span class="sl-header-icon" aria-hidden="true">${iconSvg('morph-web', 15)}</span>
             <div class="sl-title-wrap">
-              <h2 class="sl-title">Cosmic Scale Ladder (16 Orders of Magnitude)</h2>
+              <h2 class="sl-title">Cosmic Scale Ladder (18 Orders of Magnitude)</h2>
               <span class="sl-subtitle">Interactive physical ruler spanning 10<sup>4</sup> km exoplanet atmospheres to 1 Gpc cosmic web</span>
             </div>
           </div>

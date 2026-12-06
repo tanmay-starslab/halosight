@@ -9,6 +9,19 @@ import { VALID_DUST_LAWS } from './mainLifecycleGuards';
 /** Control key -> reason it does not apply in the current state (its tooltip), or null when it applies. */
 export type View3dRules = Record<string, string | null>;
 
+/** Legend metadata for a 3D viewer field or explorer layer, reported by the unified3d iframe. */
+export interface ExplorerLayerLegend {
+  species: string;
+  mode?: string;
+  cmap: string;
+  lo: number;
+  hi: number;
+  isLog: boolean;
+  units: string;
+  signed?: boolean;
+  words?: [string, string] | null;
+}
+
 /** The drawer state Render Studio mirrors so its full-state emits never overwrite the drawer. */
 export interface View3dView {
   scale?: string;
@@ -24,6 +37,8 @@ export interface View3dView {
   orbitSpeed?: number;
   orbitOn?: boolean;
   mode?: string;
+  legend?: ExplorerLayerLegend | null;
+  explorerLegends?: Record<string, ExplorerLayerLegend | null>;
 }
 
 export interface View3dRulesMessage {
