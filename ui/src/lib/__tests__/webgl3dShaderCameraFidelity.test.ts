@@ -117,8 +117,6 @@ test('3D-to-2D sightline picking clips segments against near plane in all 4 port
 test('Custom ray picker handles OrthographicCamera without NaN and cleans up GPU + keydown listener', () => {
   const pickers = [
     'portals/shared/js/picker.js',
-    'portals/icm/js/picker.js',
-    'portals/igm/js/picker.js',
   ];
   for (const rel of pickers) {
     const src = readRepoFile(rel);

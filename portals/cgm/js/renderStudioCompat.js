@@ -283,6 +283,7 @@ export function attachRenderStudioParity(ctx) {
   }
 
   let studioQualitySpv = null;
+  let movieQualitySuspend = false;
   let studioTf2d = null;
   let studioTf2dTex = null;
   let studioTf2dPrevTex = null;
@@ -584,8 +585,608 @@ export function attachRenderStudioParity(ctx) {
     hasShaderPostFx,
     renderWithPostFx,
     effectiveStarLodC,
-    getQualitySpv: () => studioQualitySpv,
+    getQualitySpv: () => (movieQualitySuspend ? null : studioQualitySpv),
+    setMovieQualitySuspend: on => { movieQualitySuspend = !!on; },
     applyTurntableSweep,
     disposeParity,
+  };
+}
+
+/**
+ * Shared viewer3d parity methods (getExportCube, getCameraPose, renderMovieFrame, endMovie,
+ * availableCompareFields, captureCompareFrames) for hosted ICM, IGM, and ISM viewers.
+ */
+export function createViewerParityMethods(ctx) {
+  const {
+    RM,
+    U,
+    camera,
+    controls,
+    perspCam,
+    orthoCam,
+    renderer,
+    canvas,
+    TEX,
+    PEND,
+    FADE,
+    SLOT,
+    haveOf,
+    lodWindow,
+    half,
+    mask0,
+    calcWinIdx,
+    keyOf,
+    half2,
+    toDisk,
+    lab,
+    fld,
+    isVel,
+    weighted,
+    velView,
+    canShow,
+    modeOk,
+    wKey,
+    emisKey,
+    fieldTf,
+    specOf,
+    getWinDefault,
+    fadeDex,
+    VOL,
+    lut,
+    viewPlan,
+    STAR_L,
+    GAS_L,
+    VEL_COMP_KEYS,
+    getManifest,
+    getSpecList,
+    getSpecies,
+    setSpeciesLocal,
+    getMode,
+    setModeLocal,
+    getEmisLine,
+    setEmisLineLocal,
+    setCurWinIdx,
+    setCurWin,
+    getCurFov,
+    getProjMode,
+    setCurPR,
+    getPR,
+    getExactPR,
+    getDocked,
+    getFrameNo,
+    setFrameNo,
+    setAccK,
+    getDisposed,
+    getCtxLost,
+    getGaveUp,
+    getIsSoftGL,
+    getACC_N,
+    getMobile,
+    getH0,
+    getBoxScale,
+    getBoundW,
+    getVELI,
+    getLayerStars,
+    getLastCmap,
+    setLastCmap,
+    setMovieH,
+    getSpinRaf,
+    clearSpinRaf,
+    resize,
+    spinKick,
+    draw,
+    stepFades,
+    lodStatus,
+    applyTfMode,
+    hVis,
+    ratios,
+    getLoader,
+    ensure,
+    getPlan,
+    waitKey,
+    getTex,
+    getBudgetDropped,
+    getGalaxyMeta,
+    setCmpPreloadingVel,
+    setCmpCapturing,
+    emission,
+    studioParity,
+  } = ctx;
+
+  function compareUnitFamily(key, isEmis) {
+    if (isEmis) return "sb";
+    if (isVel(key)) return "velocity";
+    const f = fld(key);
+    if (!f) return key;
+    if (key === "nH" || String(f.units || "").includes("cm^-3") || String(f.proj?.units || "").includes("cm^-2")) return "density";
+    if (key === "T" || f.units === "K") return "temperature";
+    if (key === "Z" || f.units === "Zsun") return "metallicity";
+    return key;
+  }
+
+  function parseCompareSpec(raw) {
+    if (!raw || !getManifest()) return null;
+    const str = String(raw);
+    const curMode = getMode();
+    if (str.startsWith("SB_")) {
+      const id = str.slice(3);
+      const ln = emission?.lines?.().find(x => x.id === id);
+      if (!ln || !emission?.available?.()) return null;
+      return {
+        key: `SB_${ln.id}`,
+        isEmis: true,
+        lineId: ln.id,
+        speciesKey: getSpecies() || "nH",
+        mode: "emission",
+        label: `SB ${ln.short || ln.label}`,
+        units: "erg s^-1 cm^-2 arcsec^-2",
+        unitFamily: "sb",
+      };
+    }
+    if (!canShow(str)) return null;
+    const sp = specOf(str);
+    const f = fld(str);
+    const m = curMode === "emission" ? "integral" : (modeOk(str, curMode) ? curMode : "integral");
+    const u = isVel(str) ? "km/s" : (m === "integral" && !weighted(str) ? (f?.proj?.units || "cm^-2") : (f?.units || ""));
+    return {
+      key: str,
+      isEmis: false,
+      lineId: null,
+      speciesKey: str,
+      mode: m,
+      label: sp?.label || lab(str),
+      units: u,
+      unitFamily: compareUnitFamily(str, false),
+    };
+  }
+
+  function availableCompareFields() {
+    if (!getManifest()) return [];
+    const curMode = getMode();
+    const out = [];
+    for (const x of getSpecList()) {
+      if (!x.available || !canShow(x.key)) continue;
+      const f = fld(x.key);
+      const m = curMode === "emission" ? "integral" : (modeOk(x.key, curMode) ? curMode : "integral");
+      const u = isVel(x.key) ? "km/s" : (m === "integral" && !weighted(x.key) ? (f?.proj?.units || "cm^-2") : (f?.units || ""));
+      out.push({
+        key: x.key,
+        label: x.label || lab(x.key),
+        spoken: x.spoken || x.label || x.key,
+        group: x.group,
+        units: u,
+        unitFamily: compareUnitFamily(x.key, false),
+        isEmission: false,
+      });
+    }
+    if (emission?.available?.()) {
+      for (const ln of emission.lines()) {
+        out.push({
+          key: `SB_${ln.id}`,
+          label: `SB ${ln.short || ln.label}`,
+          spoken: `${ln.label} surface brightness`,
+          group: "emission",
+          units: "erg s^-1 cm^-2 arcsec^-2",
+          unitFamily: "sb",
+          isEmission: true,
+          lineId: ln.id,
+        });
+      }
+    }
+    return out;
+  }
+
+  function compareKeysFor(specObj) {
+    const manifest = getManifest();
+    const boxScale = getBoxScale?.() || 1;
+    const H0 = getH0?.() ?? (manifest?.levels?.L0?.half_kpc ?? 400);
+    const vp = viewPlan({
+      ratio: ratios(specObj.speciesKey),
+      hVisKpc: hVis() / boxScale,
+      hVisPhysKpc: hVis(),
+      mobile: !!getMobile?.(),
+      stars: false,
+      hasL3: !!manifest?.levels?.L3,
+      hasL4: !!manifest?.levels?.L4,
+      l0HalfKpc: H0,
+      halfL0: half("L0"),
+      halfL2: half("L2"),
+      halfL3: half("L3"),
+      halfL4: half("L4"),
+    });
+    const lvls = [];
+    for (const [kind, L] of vp.order) if (kind === "gas" && !lvls.includes(L)) lvls.push(L);
+    if (!lvls.includes("L0") && GAS_L.includes("L0")) lvls.unshift("L0");
+    if (!lvls.includes("L1") && GAS_L.includes("L1") && hVis() <= 0.6 * half("L0")) lvls.push("L1");
+    const keys = [];
+    const bw = getBoundW();
+    for (const L of lvls) {
+      if (specObj.isEmis) {
+        if (fld("nH")?.cubes?.[L] && fld("T")?.cubes?.[L]) {
+          const ek = emission.compareKeys(specObj.lineId, L);
+          if (Array.isArray(ek)) keys.push(...ek);
+          else if (ek) keys.push(ek);
+        }
+      } else if (isVel(specObj.speciesKey)) {
+        if (VEL_COMP_KEYS.every(c => fld(c)?.cubes?.[L]) && fld(bw)?.cubes?.[L]) {
+          keys.push(keyOf("vel", "", L), keyOf("gas", bw, L));
+        }
+      } else {
+        if (fld(specObj.speciesKey)?.cubes?.[L]) keys.push(keyOf("gas", specObj.speciesKey, L));
+        if (weighted(specObj.speciesKey) && specObj.mode === "integral" && fld("nH")?.cubes?.[L]) keys.push(keyOf("gas", "nH", L));
+        const ek = specObj.mode === "volume" ? emisKey(specObj.speciesKey) : null;
+        if (ek && ek !== specObj.speciesKey && fld(ek)?.cubes?.[L]) keys.push(keyOf("gas", ek, L));
+      }
+    }
+    return [...new Set(keys)];
+  }
+
+  function bindCompareInstant(specObj, winLo, winHi, cmapName) {
+    const manifest = getManifest();
+    const prevMode = getMode();
+    const prevSpecies = getSpecies();
+    const prevEmis = getEmisLine();
+    setModeLocal(specObj.mode);
+    setSpeciesLocal(specObj.isEmis ? prevSpecies : specObj.speciesKey);
+    if (specObj.isEmis) setEmisLineLocal(specObj.lineId);
+
+    const winIdx = calcWinIdx();
+    setCurWinIdx(winIdx);
+    const gWin = lodWindow(winIdx, specObj.mode !== "volume");
+    const sWin = lodWindow(winIdx, specObj.mode !== "volume", "S");
+    setCurWin(gWin.join());
+    U.uHalf.value.set(half(gWin[0]), half(gWin[1]), half(gWin[2]));
+    U.uMask0.value = gWin[0] === "L0" ? mask0() : 1e9;
+
+    const setSlot = (slot, i, tex, ok) => {
+      const haveVec = haveOf(slot);
+      const comp = ["x", "y", "z"][i];
+      FADE.delete(slot[i]);
+      if (!ok || !tex) {
+        U[slot[i]].value = slot === SLOT.stars || slot === SLOT.vel ? RM.empty4 : RM.empty1;
+        haveVec[comp] = 0;
+      } else {
+        U[slot[i]].value = tex;
+        haveVec[comp] = 1;
+      }
+    };
+
+    const emis = specObj.isEmis;
+    const vel = !emis && isVel(specObj.speciesKey);
+    const wk = wKey(specObj.speciesKey);
+    const bw = getBoundW();
+    const winDef = getWinDefault?.() || {};
+    const boundLevels = emission.bindCompareSlots({
+      specObj,
+      gWin,
+      sWin,
+      vel,
+      wk,
+      setSlot,
+    });
+
+    if (fld(wk || "nH")) U.uWRange.value.set(fld(wk || "nH").vmin, fld(wk || "nH").vmax);
+    if (vel && getVELI?.()) U.uVelV.value = getVELI().V;
+    sWin.forEach((S, i) => {
+      const c = manifest?.stars?.cubes?.[S];
+      if (c && U["uStarRange" + i]) U["uStarRange" + i].value.set(c.vmin, c.vmax);
+    });
+
+    const sTf = fieldTf(specObj.speciesKey, specObj.mode);
+    U.uWin.value.set(winLo, winHi);
+    U.uOpacity.value = +sTf.opacity;
+    U.uMode.value = specObj.mode === "volume" ? 1 : emis ? 2 : 0;
+    U.uKind.value = emis ? 0 : weighted(specObj.speciesKey) ? 1 : 0;
+    U.uFadeDex.value = emis ? 1.0 : fadeDex(specObj.speciesKey);
+    const volK = VOL.k / (getBoxScale?.() || 1);
+    U.uVolK.value = volK;
+    U.uVolGain.value = VOL.gain;
+    const vv = emis ? null : velView(specObj.speciesKey);
+    U.uVq.value = vv ? vv.q : 0;
+    if (vv) {
+      const fw = fld(bw);
+      U.uKind.value = 0;
+      U.uFadeDex.value = fadeDex(bw);
+      U.uVolGain.value = 1;
+      if (specObj.mode === "volume") U.uWWin.value.set(...fw.vol_window);
+      else {
+        const wlo = winDef[bw]?.lo ?? fw.proj.vmin;
+        U.uWWin.value.set(wlo, Math.max(wlo + 1, winDef[bw]?.hi ?? fw.proj.vmax));
+      }
+    }
+    const useCmap = cmapName || sTf.cmap;
+    if (useCmap !== getLastCmap()) {
+      RM.lutTex.image.data.set(lut(useCmap));
+      RM.lutTex.needsUpdate = true;
+      setLastCmap(useCmap);
+    }
+    applyTfMode();
+    return { boundLevels, prevMode, prevSpecies, prevEmis };
+  }
+
+  async function captureCompareFrames(fieldBKey, opts = {}) {
+    const manifest = getManifest();
+    const curSpecies = getSpecies();
+    const curMode = getMode();
+    const curEmis = getEmisLine();
+    if (!manifest || getCtxLost() || (!curSpecies && curMode !== "emission")) return null;
+    const specA = parseCompareSpec(curMode === "emission" ? `SB_${curEmis}` : curSpecies);
+    const specB = parseCompareSpec(fieldBKey);
+    if (!specA || !specB) return null;
+
+    const keysA = compareKeysFor(specA);
+    const keysB = compareKeysFor(specB);
+    const starKeys = [];
+    if (getLayerStars() && manifest?.stars) {
+      for (const L of STAR_L) {
+        const sk = keyOf("stars", "", L);
+        if (PEND.has(sk)) starKeys.push(sk);
+      }
+    }
+    const loadList = [...new Set([...keysA, ...keysB, ...starKeys])];
+    const needVel = (!specA.isEmis && isVel(specA.speciesKey)) || (!specB.isEmis && isVel(specB.speciesKey));
+    if (needVel) setCmpPreloadingVel?.(true);
+    try {
+      await Promise.all([
+        ...loadList.map(k => getTex(k, 0).catch(() => null)),
+        emission?.prepare?.(specA)?.catch?.(() => null),
+        emission?.prepare?.(specB)?.catch?.(() => null),
+      ]);
+    } finally {
+      if (needVel) setCmpPreloadingVel?.(false);
+    }
+    if (opts.isCancelled?.() || getCtxLost()) return null;
+
+    const tfA = fieldTf(specA.speciesKey, specA.mode);
+    const tfB = fieldTf(specB.speciesKey, specB.mode);
+    const loA = +tfA.lo, hiA = +tfA.hi, loB = +tfB.lo, hiB = +tfB.hi;
+    const sameUnits = specA.unitFamily === specB.unitFamily && specA.mode === specB.mode;
+    const unionLo = Math.min(loA, loB), unionHi = Math.max(hiA, hiB);
+    const signedA = isVel(specA.speciesKey) ? !!velView(specA.speciesKey)?.signed : false;
+    const signedB = isVel(specB.speciesKey) ? !!velView(specB.speciesKey)?.signed : false;
+    const lockedShared = sameUnits && (
+      specA.unitFamily === "velocity" ? signedA === signedB
+        : (specA.unitFamily === "density" || specA.unitFamily === "sb") ? (unionHi - unionLo <= 5.5)
+          : true
+    );
+    const useLoA = lockedShared ? unionLo : loA, useHiA = lockedShared ? unionHi : hiA;
+    const useLoB = lockedShared ? unionLo : loB, useHiB = lockedShared ? unionHi : hiB;
+    const cvd = Boolean(opts.colorblindSafe);
+    const pickCmap = (sp, tfObj) => {
+      if (cvd) {
+        if (!sp.isEmis && isVel(sp.speciesKey)) return velView(sp.speciesKey)?.signed ? "tng_vel_po" : "cividis";
+        return "cividis";
+      }
+      return tfObj.cmap;
+    };
+    const cmapA = pickCmap(specA, tfA);
+    const cmapB = lockedShared ? cmapA : pickCmap(specB, tfB);
+
+    const savedMode = getMode(), savedSpecies = getSpecies(), savedEmis = getEmisLine(), savedFrameNo = getFrameNo();
+    const soft = getIsSoftGL();
+    const passes = soft ? 1 : Math.max(1, Math.min(3, Number(opts.accPasses) || 2));
+    const snapCanvas = () => {
+      setFrameNo(savedFrameNo);
+      setAccK(0);
+      draw(true, false);
+      for (let p = 1; p < passes; p++) draw(true, true);
+      const out = document.createElement("canvas");
+      out.width = Math.max(1, canvas.width);
+      out.height = Math.max(1, canvas.height);
+      const octx = out.getContext("2d");
+      if (octx) octx.drawImage(canvas, 0, 0);
+      return out;
+    };
+
+    let frameA = null, frameB = null, levelsA = [], levelsB = [];
+    setCmpCapturing?.(true);
+    try {
+      const stA = bindCompareInstant(specA, useLoA, useHiA, cmapA);
+      levelsA = stA.boundLevels;
+      frameA = snapCanvas();
+
+      const stB = bindCompareInstant(specB, useLoB, useHiB, cmapB);
+      levelsB = stB.boundLevels;
+      frameB = snapCanvas();
+    } finally {
+      setCmpCapturing?.(false);
+      setModeLocal(savedMode);
+      setSpeciesLocal(savedSpecies);
+      setEmisLineLocal(savedEmis);
+      setLastCmap(null);
+      bindCompareInstant(specA, loA, hiA, tfA.cmap);
+      setAccK(0);
+      if (!soft) draw(true, false);
+      lodStatus();
+    }
+    if (!frameA || !frameB) return null;
+    return {
+      frameA, frameB,
+      width: frameA.width, height: frameA.height,
+      fieldA: specA.key, fieldB: specB.key,
+      labelA: specA.label, labelB: specB.label,
+      unitsA: specA.units, unitsB: specB.units,
+      sameUnits, lockedShared,
+      lo: lockedShared ? unionLo : loA, hi: lockedShared ? unionHi : hiA,
+      loA: useLoA, hiA: useHiA, loB: useLoB, hiB: useHiB,
+      cmapA, cmapB,
+      levelsA, levelsB,
+    };
+  }
+
+  function getCameraPose() {
+    return {
+      position: camera.position.toArray(),
+      target: controls.target.toArray(),
+      up: camera.up.toArray(),
+      fov: getCurFov(),
+      projection: getProjMode(),
+    };
+  }
+
+  const MOVIE_LOAD_MS = 90000;
+  let movieSaved = null, movieGen = 0;
+
+  async function renderMovieFrame(pose, w, h) {
+    if (getDisposed()) throw new Error("The 3D view is closed");
+    if (getCtxLost() || getGaveUp()) throw new Error("The 3D view lost its GPU context");
+    if (getProjMode() === "ortho") throw new Error("Switch the 3D view to perspective for a movie");
+    if (!movieSaved) {
+      movieSaved = {
+        fov: getCurFov(),
+        pos: camera.position.clone(),
+        tgt: controls.target.clone(),
+        up: camera.up.clone(),
+      };
+      setCurWinIdx(0);
+    }
+    const gen = movieGen;
+    const apply = () => {
+      if (getSpinRaf()) { cancelAnimationFrame(getSpinRaf()); clearSpinRaf(); }
+      studioParity?.setMovieQualitySuspend?.(true);
+      setMovieH(h);
+      renderer.setPixelRatio(1);
+      renderer.setSize(w, h, false);
+      setCurPR(getDocked() === "thumb" ? getPR() : getExactPR());
+      const aspect = w / h;
+      if (Number.isFinite(+pose?.fov)) perspCam.fov = Math.max(15, Math.min(90, +pose.fov));
+      perspCam.aspect = aspect;
+      perspCam.updateProjectionMatrix();
+      const oTop = orthoCam.top || 100;
+      orthoCam.left = -oTop * aspect;
+      orthoCam.right = oTop * aspect;
+      orthoCam.updateProjectionMatrix();
+      controls.target.set(+pose.target[0], +pose.target[1], +pose.target[2]);
+      camera.position.set(+pose.position[0], +pose.position[1], +pose.position[2]);
+      camera.up.set(+pose.up[0], +pose.up[1], +pose.up[2]).normalize();
+      camera.lookAt(controls.target);
+    };
+    apply();
+    const manifest = getManifest();
+    const curSpecies = getSpecies();
+    const curMode = getMode();
+    if (manifest && (curSpecies || curMode === "emission")) {
+      if (getLoader()) {
+        let to = 0;
+        const timedOut = new Promise(res => { to = setTimeout(() => res(true), MOVIE_LOAD_MS); });
+        const loaded = (async () => {
+          await ensure();
+          const keys = getPlan().slice();
+          await Promise.all(keys.map(k => waitKey(k).catch(() => {})));
+          return false;
+        })();
+        const late = await Promise.race([loaded, timedOut]).finally(() => clearTimeout(to));
+        if (gen !== movieGen || getDisposed()) throw new Error("cancelled");
+        const missing = [...new Set(getPlan().filter(k => !TEX.has(k)).map(k => k.split("|")[2]))];
+        if (missing.length) throw new Error(`${late ? "Timed out loading" : "Could not load"} ${missing.join(", ")} for this frame`);
+        apply();
+      }
+      ctx.bindAll(true, true);
+    }
+    stepFades(Infinity);
+    setFrameNo(0);
+    draw(true);
+    const accN = getACC_N();
+    if (!getIsSoftGL()) for (let k = 1; k < accN; k++) draw(true, true);
+    const gl = renderer.getContext();
+    if (canvas.width !== w || canvas.height !== h || gl.drawingBufferWidth !== w || gl.drawingBufferHeight !== h) {
+      throw new Error(`The GPU gave a ${gl.drawingBufferWidth}x${gl.drawingBufferHeight} buffer, not ${w}x${h}`);
+    }
+    return {
+      canvas: studioParity ? studioParity.compositePostFxToCanvas(canvas) : canvas,
+      dropped: [...(getBudgetDropped?.() || [])],
+    };
+  }
+
+  function endMovie() {
+    movieGen++;
+    setMovieH(0);
+    studioParity?.setMovieQualitySuspend?.(false);
+    if (!movieSaved || getDisposed()) {
+      movieSaved = null;
+      return;
+    }
+    const s = movieSaved;
+    movieSaved = null;
+    controls.target.copy(s.tgt);
+    camera.position.copy(s.pos);
+    camera.up.copy(s.up);
+    camera.lookAt(controls.target);
+    perspCam.fov = s.fov;
+    controls.update();
+    resize();
+    spinKick();
+    if (getManifest() && (getSpecies() || ctx.getWanted?.())) ensure().catch(() => {});
+  }
+
+  function getExportCube(maxN = 128) {
+    const manifest = getManifest();
+    const k = getSpecies();
+    const curMode = getMode();
+    if (!manifest || !k || curMode === "emission" || isVel(k) || !fld(k)) {
+      return { error: "No gas cube for this view" };
+    }
+    const seen = camera.position.distanceTo(controls.target) * Math.tan(perspCam.fov * Math.PI / 360) * Math.max(1, perspCam.aspect || 1);
+    const L = (seen <= half("L1") ? ["L1", "L0"] : ["L0", "L1"]).find(l => {
+      const it = TEX.get(keyOf("gas", k, l));
+      const m = (manifest?.levels?.[l]?.n || 256) >> 1;
+      return it?.sub && it.sub.length === m * m * m;
+    });
+    if (!L) return { error: "The cube is still loading" };
+    const it = TEX.get(keyOf("gas", k, L));
+    const src = it.sub;
+    let data = src;
+    let n = Math.round(Math.cbrt(src.length));
+    while (n > maxN) {
+      data = half2(data, n);
+      n >>= 1;
+    }
+    if (data === src) data = src.slice();
+    const f = fld(k);
+    const s = fieldTf(k, "volume");
+    const gm = getGalaxyMeta ? getGalaxyMeta() : {};
+    const fullN = it.n || manifest?.levels?.[L]?.n || 2 * n;
+    const rawMask = L === "L0" ? mask0() : 0;
+    const mask = Number.isFinite(rawMask) && rawMask > 0 && rawMask < 1e8 ? rawMask : 0;
+    return {
+      n,
+      half: half(L),
+      level: L,
+      data,
+      stride: Math.max(1, Math.round(fullN / n)),
+      mask,
+      field: k,
+      label: lab(k),
+      units: f.units || "",
+      vmin: f.vmin,
+      vmax: f.vmax,
+      lo: +s.lo,
+      hi: +s.hi,
+      opacity: +s.opacity,
+      volK: VOL.k / (getBoxScale?.() || 1),
+      volGain: VOL.gain,
+      cmap: s.cmap,
+      lut: lut(s.cmap),
+      camera: {
+        pos: toDisk(camera.position),
+        target: toDisk(controls.target),
+        up: toDisk(camera.up),
+        fov: perspCam.fov,
+      },
+      galaxy: {
+        sim: gm.sim || "",
+        id: gm.id ?? "",
+        z: gm.z ?? null,
+      },
+    };
+  }
+
+  return {
+    availableCompareFields,
+    captureCompareFrames,
+    getCameraPose,
+    renderMovieFrame,
+    endMovie,
+    getExportCube,
   };
 }

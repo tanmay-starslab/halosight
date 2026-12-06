@@ -14,7 +14,7 @@
  *   fails validation (error scope in `create()`), and after any uncaptured GPU error.
  */
 
-import { macroMax } from "./raymarch.js";
+import { macroMax } from "../../shared/js/raymarch.js";
 
 export const WEBGPU_HISTOGRAM_BINS = 64;
 export const SVO_EMPTY_SLOT = 0xffffffff;
