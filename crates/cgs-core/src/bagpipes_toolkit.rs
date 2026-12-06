@@ -1971,12 +1971,15 @@ fn laplace_posterior(res: &mut BagpipesRunResult) {
     let chol_c = chol_c.unwrap_or_default();
     let n_c = cb.len();
     let (mut lo_hit, mut hi_hit) = (Vec::new(), Vec::new());
-    for &i in &active {
+    let mut on_bound: Vec<usize> = Vec::new();
+    for (d, &i) in active.iter().enumerate() {
         let p = &params[i];
         if x_hat[i] <= p.lo + 1e-9 * (p.hi - p.lo) {
             lo_hit.push(p.name);
+            on_bound.push(d);
         } else if x_hat[i] >= p.hi - 1e-9 * (p.hi - p.lo) {
             hi_hit.push(p.name);
+            on_bound.push(d);
         }
     }
 
@@ -2064,14 +2067,16 @@ fn laplace_posterior(res: &mut BagpipesRunResult) {
         })
         .collect();
 
-    // Constrained: identified fit, parameter active and not in the prior-dominated flat block.
+    // Constrained: identified fit, parameter active, not in the prior-dominated flat block,
+    // and mode strictly inside the prior bounds (at a bound the gradient is nonzero and the
+    // truncated Laplace Gaussian under-covers).
     let is_active = |name: &str| {
         identified
             && params
                 .iter()
                 .position(|p| p.name == name)
                 .and_then(|i| active.iter().position(|&a| a == i))
-                .is_some_and(|d| !fb.contains(&d))
+                .is_some_and(|d| !fb.contains(&d) && !on_bound.contains(&d))
     };
     let sfh_constrained = ["log10_mass_formed", "tau_gyr", "alpha", "beta", "age_gyr"]
         .iter()
@@ -2103,7 +2108,9 @@ fn laplace_posterior(res: &mut BagpipesRunResult) {
         row("veldisp", "Velocity Dispersion", "km/s", draws.iter().map(|r| r.velocity_dispersion_kms).collect(), 30.0, 500.0, is_active("velocity_dispersion_kms")),
         row("quenching_timescale", "Quenching Timescale", "Gyr", derived.iter().map(|d| d.2).collect(), 0.05, t_obs, sfh_constrained),
     ];
-    let n_free = n_act - fb.len();
+    let n_free = (0..n_act)
+        .filter(|d| !fb.contains(d) && !on_bound.contains(d))
+        .count();
     let unresolved: Vec<&str> =
         res.posterior.iter().filter(|p| p.p84 <= p.p16).map(|p| p.name.as_str()).collect();
     let mut method = if identified {
@@ -2121,7 +2128,7 @@ fn laplace_posterior(res: &mut BagpipesRunResult) {
     }
     if !lo_hit.is_empty() || !hi_hit.is_empty() {
         let names: Vec<&str> = lo_hit.iter().chain(&hi_hit).copied().collect();
-        let _ = write!(method, "; mode on a prior bound for {} (truncated Gaussian)", names.join(", "));
+        let _ = write!(method, "; mode on a prior bound for {} (reported unconstrained)", names.join(", "));
     }
     if !unresolved.is_empty() {
         let _ = write!(method, "; every draw at one value for {}, reported unconstrained", unresolved.join(", "));
@@ -2962,5 +2969,76 @@ mod tests {
                 assert!(p.p84 > p.p16, "{tag}: zero-width {p:?}");
             }
         }
+    }
+
+    #[test]
+    fn test_laplace_bound_mode_reported_unconstrained() {
+        use rayon::prelude::*;
+        // Issue #1650: when LM parks a parameter's mode on a prior bound (e.g. velocity dispersion
+        // at 500 km/s on jwst_highz_z6 at S/N 3, seed 2), the Laplace quadratic expansion is invalid
+        // and the truncated Gaussian under-covers; that row must be reported unconstrained.
+        let mut s2 = BagpipesRunRequest::preset("jwst_highz_z6");
+        s2.spec_snr = 3.0;
+        s2.phot_snr = PHOT_SNR_RANGE.0;
+        s2.seed = 2;
+        let res_s2 = run_bagpipes_studio(&s2);
+        let vd_s2 = row(&res_s2, "veldisp");
+        assert!(
+            !vd_s2.constrained,
+            "jwst_highz_z6 S/N 3 seed 2 sits on veldisp bound and must be unconstrained: {}",
+            res_s2.posterior_method
+        );
+        assert!(
+            res_s2.posterior_method.contains("mode on a prior bound for")
+                && res_s2.posterior_method.contains("velocity_dispersion_kms")
+                && res_s2.posterior_method.contains("reported unconstrained"),
+            "unexpected posterior_method: {}",
+            res_s2.posterior_method
+        );
+
+        // Sweep across jwst_highz_z6 and star_forming_z2 at S/N 3 (seeds 0..40): every directly
+        // fitted parameter whose mode sits on a prior bound must have constrained == false, and
+        // every run must still draw all LAPLACE_DRAWS inside the prior box.
+        let cases: Vec<(&str, u64)> = ["jwst_highz_z6", "star_forming_z2"]
+            .into_iter()
+            .flat_map(|id| (0..40u64).map(move |seed| (id, seed)))
+            .collect();
+        let bound_hits: usize = cases
+            .into_par_iter()
+            .map(|(id, seed)| {
+                let mut q = BagpipesRunRequest::preset(id);
+                q.seed = seed;
+                q.spec_snr = 3.0;
+                q.phot_snr = PHOT_SNR_RANGE.0;
+                let res = run_bagpipes_studio(&q);
+                assert!(
+                    res.posterior_method.contains(&format!("{LAPLACE_DRAWS} draws inside the prior box")),
+                    "{id} seed {seed}: {}",
+                    res.posterior_method
+                );
+                let mut hits = 0usize;
+                if let Some(rest) = res.posterior_method.split("mode on a prior bound for ").nth(1) {
+                    let bound_list = rest.split(" (").next().unwrap_or("");
+                    for (param_name, row_name) in [
+                        ("metallicity_zsun", "metallicity"),
+                        ("av_mag", "av_mag"),
+                        ("log_u", "log_u"),
+                        ("velocity_dispersion_kms", "veldisp"),
+                    ] {
+                        if bound_list.split(", ").any(|n| n == param_name) {
+                            let p = row(&res, row_name);
+                            assert!(
+                                !p.constrained,
+                                "{id} seed {seed}: {param_name} on prior bound must be unconstrained ({})",
+                                res.posterior_method
+                            );
+                            hits += 1;
+                        }
+                    }
+                }
+                hits
+            })
+            .sum();
+        assert!(bound_hits >= 5, "Expected multiple bound-mode hits at S/N 3, got {bound_hits}");
     }
 }

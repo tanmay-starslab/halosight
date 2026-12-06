@@ -1299,6 +1299,75 @@ use std::io::Read;
     }
 
     #[tokio::test]
+    async fn test_fs_read_endpoint() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "cgs-server-test-fs-read-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        std::fs::create_dir_all(&tmp_root).unwrap();
+
+        let csv_path = tmp_root.join("spec.csv");
+        let reg_path = tmp_root.join("regions.reg");
+        let secret_path = tmp_root.join("secret.txt");
+        let csv_content = "vel_kms,flux\n-100,1.0\n0,0.4\n100,1.0\n";
+        let reg_content = "# Region file format: DS9 version 4.1\nfk5\ncircle(10.0,20.0,5\")\n";
+        std::fs::write(&csv_path, csv_content).unwrap();
+        std::fs::write(&reg_path, reg_content).unwrap();
+        std::fs::write(&secret_path, "do-not-read").unwrap();
+
+        let state = AppState::new("ui/dist", "/tmp/cgs-server-test-cache-fs-read");
+        let app = build_router(state);
+
+        // 1. Valid .csv and .reg files inside allowed roots return 200 with content
+        let uri_csv = format!("/api/fs/read?path={}", csv_path.to_string_lossy());
+        let resp_csv = app
+            .clone()
+            .oneshot(Request::builder().uri(&uri_csv).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp_csv.status(), StatusCode::OK);
+        let body_csv = resp_csv.into_body().collect().await.unwrap().to_bytes();
+        let parsed_csv: routes_system::FsReadResponse = serde_json::from_slice(&body_csv).unwrap();
+        assert_eq!(parsed_csv.filename, "spec.csv");
+        assert_eq!(parsed_csv.content, csv_content);
+
+        let uri_reg = format!("/api/fs/read?path={}", reg_path.to_string_lossy());
+        let resp_reg = app
+            .clone()
+            .oneshot(Request::builder().uri(&uri_reg).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp_reg.status(), StatusCode::OK);
+        let body_reg = resp_reg.into_body().collect().await.unwrap().to_bytes();
+        let parsed_reg: routes_system::FsReadResponse = serde_json::from_slice(&body_reg).unwrap();
+        assert_eq!(parsed_reg.filename, "regions.reg");
+        assert_eq!(parsed_reg.content, reg_content);
+
+        // 2. Unsupported extension (.txt) and path traversal are rejected with 400
+        let uri_txt = format!("/api/fs/read?path={}", secret_path.to_string_lossy());
+        let resp_txt = app
+            .clone()
+            .oneshot(Request::builder().uri(&uri_txt).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp_txt.status(), StatusCode::BAD_REQUEST);
+
+        let resp_trav = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/fs/read?path=/tmp/../etc/passwd.csv")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_trav.status(), StatusCode::BAD_REQUEST);
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[tokio::test]
     async fn test_shared_portal_js_fallback() {
         // 1. Synthetic portals directory: verify `/portals/icm/js/raymarch.js` falls back to
         //    `portals/shared/js/raymarch.js` while portal-local override in `cgm` takes precedence.
@@ -1604,8 +1673,8 @@ use std::io::Read;
                 "application/octet-stream",
             ),
             (
-                "/portals/learn/how-a-spectrum-is-made/media/music_dayone.m4a",
-                "audio/mp4",
+                "/portals/learn/how-a-spectrum-is-made/media/music.json",
+                "application/json",
             ),
         ] {
             let resp = app

@@ -53,6 +53,7 @@ COPY portals/ /app/portals/
 COPY scripts/ /app/scripts/
 COPY docs-site/ /app/docs-site/
 COPY toolkits/ /app/toolkits/
+COPY LICENSE THIRD_PARTY_LICENSES.md USEOFDATA.md /app/
 
 # Pinned, sha256-checked uv on PATH for the one-button toolkit environments.
 RUN /app/scripts/fetch_uv.sh --install /usr/local/bin \

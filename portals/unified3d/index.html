@@ -9700,6 +9700,7 @@ app.loadHostedCatalog().finally(() => {
         if (cmp3dMode !== "off") {
           scheduleCompareCapture(CMP_SETTLE_MS);
         }
+        scheduleView3dRules();
         postToParent({ type: "cgs:colorbar-autorange-changed", ...info });
       };
       v.hooks.onSelect = () => {
@@ -9876,7 +9877,10 @@ window.addEventListener("message", (ev) => {
         for (const cand of EXPLORER_LAYERS[layerId].fields) {
           if (seq !== explorerLayerSeq || cancelled) return;
           try {
-            if (await viewer.setSpecies(cand)) return;
+            if (await viewer.setSpecies(cand)) {
+              scheduleView3dRules();
+              return;
+            }
           } catch {}
         }
       })();
@@ -10550,19 +10554,53 @@ function view3dFacts() {
   const fieldB = cmpFieldBSelect?.value || "";
   const unitA = renderMode === "emission" ? null : gasFields[fieldA]?.units;
   const starsCb = el("#v3-stars"), dustCb = el("#v3-dust");
+  const snap = viewer?.getSceneSnapshot?.() || null;
+  const activeSpecies = snap?.species || viewer?.species || fieldA;
+  const fallbackLegendFor = (sp) => {
+    if (!sp || !m) return null;
+    if (snap?.species === sp && snap?.transfer && Number.isFinite(Number(snap.transfer.lo)) && Number.isFinite(Number(snap.transfer.hi))) {
+      const isVelSp = VELOCITY_VIEWS.includes(sp) && renderMode !== "emission";
+      const fm = gasFields[sp];
+      const weighted = fm?.kind === "mass_weighted" || fm?.proj?.kind === "weighted_mean";
+      const units = renderMode === "emission" ? "erg s^-1 cm^-2 arcsec^-2"
+        : isVelSp ? (viewer?.velocity?.units || "km/s")
+        : renderMode === "integral" && !weighted ? (fm?.proj?.units || "cm^-2") : (fm?.units || "");
+      return {
+        species: sp,
+        mode: renderMode,
+        cmap: snap.transfer.cmap || el("#v3-cmap")?.value || "tng_dusk",
+        lo: Number(snap.transfer.lo),
+        hi: Number(snap.transfer.hi),
+        isLog: !isVelSp,
+        units,
+        words: null,
+      };
+    }
+    return null;
+  };
+  const activeLegend = typeof viewer?.getFieldLegend === "function"
+    ? viewer.getFieldLegend(activeSpecies, renderMode)
+    : fallbackLegendFor(activeSpecies);
+  const explorerLegends = {};
+  for (const layerId of Object.keys(EXPLORER_LAYERS)) {
+    const cand = firstExplorerField(layerId, fields);
+    explorerLegends[layerId] = cand
+      ? (typeof viewer?.getFieldLegend === "function" ? viewer.getFieldLegend(cand, renderMode) : fallbackLegendFor(cand))
+      : null;
+  }
   return {
     scale,
     hostR200cKpc: hostR200cKpc(),
     blackHole: resolveSmbhReadoutInfo() !== null,
     mode: renderMode,
-    species: viewer?.species || fieldA,
+    species: activeSpecies,
     projection: viewer?.projectionMode || (pressed('[data-v3d-proj="ortho"]') ? "ortho" : "persp"),
     fov: Number(el("#v3-fov")?.value) || null,
     starsAvailable: viewer?.manifest ? Boolean(viewer.manifest.stars) : null,
     starsOn: Boolean(starsCb?.checked) && !starsCb?.disabled,
     dustOn: Boolean(dustCb?.checked),
     dustLaw: el("#v3-dust-law")?.value || null,
-    cmap: el("#v3-cmap")?.value || null,
+    cmap: activeLegend?.cmap || el("#v3-cmap")?.value || null,
     opacity: Number(el("#v3-op")?.value) || null,
     orbitSpeed: Number(el("#v3-orbit-speed")?.value),
     rangeAuto: pressed("[data-v3d-range-auto]"),
@@ -10577,6 +10615,8 @@ function view3dFacts() {
     // Bricks sit in the loaded (disk) frame like the cube (rebuildSvoWireframe3D); the WGSL camera does not rotate into it yet (#1446)
     webgpuFrameRotated: diskFrameRotated(isLocalViz ? viewer?.frame : null),
     fields,
+    legend: activeLegend,
+    explorerLegends,
   };
 }
 
@@ -10625,6 +10665,8 @@ function applyView3dRules() {
     orbitSpeed: facts.orbitSpeed,
     orbitOn: facts.orbitOn,
     mode: facts.mode,
+    legend: facts.legend,
+    explorerLegends: facts.explorerLegends,
   };
   const json = JSON.stringify({ rules, view });
   if (json !== view3dRulesPosted) {

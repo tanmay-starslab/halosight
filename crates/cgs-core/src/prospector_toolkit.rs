@@ -639,21 +639,24 @@ const PROSPECTOR_FILTERS: &[FilterDef] = &[
 // Physics Kernels: SFH, FSPS SSP, Kriek & Conroy Dust, AGN Torus, Nebular
 // ---------------------------------------------------------------------------
 
-/// Lookback-time edges [Gyr] of the 5 continuity SFH bins at the request redshift.
+/// Lookback-time edges [Gyr] of the 5 continuity SFH bins at the request redshift,
+/// following Leja et al. (2019) / `prospect.models.templates.adjust_continuity_agebins`:
+/// 0-30 Myr, 30-100 Myr, log-spaced bins up to 0.85 t_univ, and a final bin [0.85, 1.0] t_univ.
 /// Shared by the native engine and the exported `run_prospector.py` `agebins`.
 fn continuity_edges_gyr(redshift: f64) -> [f64; 6] {
     let t_univ = prospector_age_of_universe_gyr(redshift);
-    [
-        0.0,
-        (0.03_f64).min(t_univ * 0.08),
-        (0.10_f64).min(t_univ * 0.20),
-        (0.33_f64).min(t_univ * 0.42),
-        (1.10_f64).min(t_univ * 0.70),
-        t_univ,
-    ]
+    let e4 = 0.85 * t_univ;
+    let e2 = (0.10_f64).min(e4 * 0.70);
+    let e1 = (0.03_f64).min(e2 * 0.50);
+    let e3 = (e2 * e4).sqrt();
+    [0.0, e1, e2, e3, e4, t_univ]
 }
 
-/// Build the 5-bin continuity SFH (Leja+19) or 8-bin quadrature of delayed-tau SFH.
+/// Birth-cloud lifetime [Gyr] below which young stars experience additional birth-cloud dust.
+const BIRTH_CLOUD_AGE_GYR: f64 = 0.015;
+
+/// Build the 5-bin continuity SFH (Leja+19) or 7-bin quadrature of delayed-tau SFH
+/// (with an explicit `[0, 15 Myr]` young bin for birth-cloud dust).
 pub fn compute_sfh_bins(req: &ProspectorRunRequest) -> Vec<ProspectorSfhBin> {
     let t_univ = prospector_age_of_universe_gyr(req.redshift);
     let total_mass = 10.0_f64.powf(req.log_mass);
@@ -697,22 +700,29 @@ pub fn compute_sfh_bins(req: &ProspectorRunRequest) -> Vec<ProspectorSfhBin> {
         ProspectorSfhModel::DelayedTau => {
             let tage = req.tage_gyr.clamp(0.05, t_univ);
             let inv_tau = 1.0 / req.tau_gyr.max(0.05);
-            let n_bins = 6usize;
-            let inv_n_bins = 1.0 / (n_bins as f64);
-            // Log-spaced lookback edges from 0 to tage
-            let mut edges = [0.0_f64; 7];
-            for (i, slot) in edges.iter_mut().enumerate().skip(1) {
-                let frac = (i as f64) * inv_n_bins;
-                *slot = tage * (frac * frac);
+            // Explicit [0, 15 Myr] young bin so birth-cloud dust always applies even when tage >> 1 Gyr,
+            // followed by 6 quadratically spaced bins covering [15 Myr, tage].
+            let n_bins = 7usize;
+            let mut edges = [0.0_f64; 8];
+            edges[0] = 0.0;
+            edges[1] = BIRTH_CLOUD_AGE_GYR.min(tage * 0.5);
+            let older_span = (tage - edges[1]).max(1e-4);
+            for i in 1..=6 {
+                let frac = (i as f64) / 6.0;
+                edges[i + 1] = edges[1] + older_span * (frac * frac);
             }
-            let mut raw_masses = [0.0_f64; 6];
+            edges[n_bins] = tage;
+
+            // Exact analytic integral of delayed-tau SFR(t_c) ~ (t_c/tau) * exp(-t_c/tau)
+            // over each lookback bin [t0, t1], i.e. cosmic time [tage - t1, tage - t0].
+            let mut raw_masses = [0.0_f64; 7];
             let mut sum_m = 0.0;
             for i in 0..n_bins {
-                let t_lb_mid = 0.5 * (edges[i] + edges[i + 1]);
-                let x = (tage - t_lb_mid).max(1e-4) * inv_tau;
-                let sfr_rel = x * (-x).exp();
-                let dt_yr = (edges[i + 1] - edges[i]).max(1e-4) * 1.0e9;
-                let m = sfr_rel * dt_yr;
+                let x0 = (tage - edges[i + 1]).max(0.0) * inv_tau;
+                let x1 = (tage - edges[i]).max(0.0) * inv_tau;
+                let dx = (x1 - x0).max(0.0);
+                // Numerically stable form of (1 + x0)*exp(-x0) - (1 + x1)*exp(-x1)
+                let m = ((-x0).exp() * (-(1.0 + x0) * (-dx).exp_m1() - dx * (-dx).exp())).max(0.0);
                 raw_masses[i] = m;
                 sum_m += m;
             }
@@ -952,10 +962,46 @@ fn build_rest_wavelength_grid() -> Vec<f64> {
     grid
 }
 
-/// Fixed rest-frame nebular emission line wavelengths [um].
-const NEB_LINE_WAVELENGTHS_UM: [f64; 10] = [
-    0.1216, 0.3727, 0.4340, 0.4861, 0.4959, 0.5007, 0.6563, 0.6584, 0.6717, 1.8751,
+/// Fixed rest-frame nebular emission line wavelengths [um]:
+/// Ly-alpha, [O II] 3727, H-gamma, H-beta, [O III] 4959, [O III] 5007,
+/// H-alpha, [N II] 6584, [S II] 6717, [S II] 6731, Pa-alpha.
+const NEB_LINE_WAVELENGTHS_UM: [f64; 11] = [
+    0.1216, 0.3727, 0.4340, 0.4861, 0.4959, 0.5007, 0.6563, 0.6584, 0.6717, 0.6731, 1.8751,
 ];
+
+/// FSPS default birth-cloud dust attenuation power-law slope (`dust1_index`).
+const FSPS_DUST1_INDEX: f64 = -1.0;
+
+/// Compute intrinsic nebular emission line luminosities relative to H-alpha for the 11 lines
+/// in `NEB_LINE_WAVELENGTHS_UM`:
+/// - Ly-alpha / H-alpha = 8.11 (Case B recombination at T_e = 10^4 K: Ly-a/H-beta = 23.2,
+///   H-alpha/H-beta = 2.86; Osterbrock & Ferland 2006).
+/// - [S II] 6717 / H-alpha = 0.22 and [S II] 6731 / H-alpha = 0.167 (low-density doublet
+///   ratio I(6717)/I(6731) = 1.32 at n_e = 100 cm^-3; Osterbrock & Ferland 2006).
+fn nebular_line_ratios_rel_ha(gas_logu: f64, gas_logz: f64) -> [f64; 11] {
+    let logu_term = ((gas_logu + 2.5) * 0.55).clamp(-1.0, 1.0);
+    let z_term = (-(gas_logz + 0.3).powi(2) / 0.65).exp();
+    let oiii_over_hb =
+        (3.8 * 10.0_f64.powf(0.45 * logu_term) * (0.35 + 0.65 * z_term)).clamp(0.2, 9.0);
+    let nii_over_ha =
+        (0.32 * 10.0_f64.powf(0.65 * gas_logz - 0.25 * logu_term)).clamp(0.02, 0.85);
+    let oii_over_hb =
+        (2.1 * 10.0_f64.powf(-0.35 * logu_term) * (0.4 + 0.6 * z_term)).clamp(0.3, 5.0);
+
+    [
+        8.11,
+        oii_over_hb / 2.86,
+        0.47 / 2.86,
+        1.00 / 2.86,
+        (oiii_over_hb / 3.0) / 2.86,
+        oiii_over_hb / 2.86,
+        1.00,
+        nii_over_ha,
+        0.22,
+        0.22 / 1.32,
+        0.118,
+    ]
+}
 
 /// Universal static wavelength grid, frequency step grid, Kriek & Conroy dust basis,
 /// precomputed Planck/UV-blanketing grid factors, sparse nebular line kernels, and Draine & Li IR template cache.
@@ -974,8 +1020,8 @@ struct StaticSedGrid {
     tau_bc_unit: Vec<f64>,
     smooth_step_4000: Vec<f64>,
     neb_line_kernels: Vec<Vec<(usize, f64)>>,
-    /// Precomputed `(k_cal, bump_shape, ln(lam / 0.55))` for the 10 fixed nebular emission lines.
-    neb_line_dust_basis: [(f64, f64, f64); 10],
+    /// Precomputed `(k_cal, bump_shape, ln(lam / 0.55))` for the 11 fixed nebular emission lines.
+    neb_line_dust_basis: [(f64, f64, f64); 11],
 }
 
 #[inline]
@@ -1029,7 +1075,6 @@ fn static_sed_grid() -> &'static StaticSedGrid {
         let mut ln_lam_over_055 = Vec::with_capacity(n);
         let mut tau_bc_unit = Vec::with_capacity(n);
         let mut smooth_step_4000 = Vec::with_capacity(n);
-        let eb_bc = (0.85 - 1.9 * (-0.7_f64)).max(0.0);
 
         for &wave_um in &wave_rest {
             let nu = C_CGS / (wave_um * 1.0e-4);
@@ -1042,7 +1087,9 @@ fn static_sed_grid() -> &'static StaticSedGrid {
                 0.0
             });
             let (kc, bs, ln_l) = kriek_conroy_dust_basis(wave_um);
-            let t_bc = (1.0 / 4.05) * (kc + eb_bc * bs) * (-0.7 * ln_l).exp();
+            // FSPS birth-cloud attenuation: pure power law (lambda / 0.55 um)^dust1_index
+            // with dust1_index = -1.0 (no Calzetti curve or 2175 A bump), matching exported FSPS.
+            let t_bc = (FSPS_DUST1_INDEX * ln_l).exp();
             let ss = if wave_um < 0.400 {
                 1.0 / (1.0 + ((wave_um - 0.392) / 0.012).exp())
             } else {
@@ -1055,7 +1102,7 @@ fn static_sed_grid() -> &'static StaticSedGrid {
             smooth_step_4000.push(ss);
         }
 
-        let mut neb_line_dust_basis = [(0.0_f64, 0.0_f64, 0.0_f64); 10];
+        let mut neb_line_dust_basis = [(0.0_f64, 0.0_f64, 0.0_f64); 11];
         for (idx, &lam0_um) in NEB_LINE_WAVELENGTHS_UM.iter().enumerate() {
             neb_line_dust_basis[idx] = kriek_conroy_dust_basis(lam0_um);
         }
@@ -1267,6 +1314,49 @@ struct PresummedSfhSsp {
     o_old_brk: f64,
 }
 
+/// Sub-sample a constant-SFR lookback bin `[t0, t1]` [Gyr] in log age, splitting at
+/// `BIRTH_CLOUD_AGE_GYR` so young stars (`<= 15 Myr`) and older stars (`> 15 Myr`) are
+/// integrated accurately without midpoint bias across wide bins. Calls `emit(age_gyr, mass_frac, is_young)`
+/// with `sum(mass_frac) == 1.0`.
+fn integrate_sfh_bin_segments(t0: f64, t1: f64, mut emit: impl FnMut(f64, f64, bool)) {
+    const MIN_SSP_AGE_GYR: f64 = 0.002;
+    const N_LOG_SUB: usize = 16;
+
+    let dt = (t1 - t0).max(1e-12);
+    let ranges = [
+        (t0, t1.min(BIRTH_CLOUD_AGE_GYR), true),
+        (t0.max(BIRTH_CLOUD_AGE_GYR), t1, false),
+    ];
+    for (ra, rb, is_young) in ranges {
+        if rb <= ra {
+            continue;
+        }
+        if ra < MIN_SSP_AGE_GYR {
+            let cap = rb.min(MIN_SSP_AGE_GYR);
+            emit(MIN_SSP_AGE_GYR, (cap - ra) / dt, is_young);
+        }
+        let la = ra.max(MIN_SSP_AGE_GYR);
+        let lb = rb;
+        if lb <= la {
+            continue;
+        }
+        let ln_a = la.ln();
+        let ln_b = lb.ln();
+        let step = (ln_b - ln_a) / (N_LOG_SUB as f64);
+        let mut prev = la;
+        for k in 1..=N_LOG_SUB {
+            let next = if k == N_LOG_SUB {
+                lb
+            } else {
+                (ln_a + (k as f64) * step).exp()
+            };
+            let age_mid = 0.5 * (prev + next);
+            emit(age_mid, (next - prev) / dt, is_young);
+            prev = next;
+        }
+    }
+}
+
 impl PresummedSfhSsp {
     fn new(bins: &[ProspectorSfhBin], mass_scale: f64, logzsol: f64) -> Self {
         let z_shift = logzsol.clamp(-2.0, 0.3);
@@ -1302,36 +1392,43 @@ impl PresummedSfhSsp {
         };
 
         for bin in bins {
-            let age = bin.lookback_mid_gyr.clamp(0.002, 13.8);
-            let log_age = age.log10();
-            let w_hot = (-age / 0.012).exp();
-            let dl = log_age + 0.85;
-            let w_mid = 0.35 * (-(dl * dl) / 0.65).exp();
-            let w_old = 0.14 * (1.0 - 0.75 * (-age / 0.35).exp());
-            let scale = (bin.mass_formed_msun * mass_scale) * z_scale * (age / 0.05).powf(-0.78);
-            let ch = scale * 1.8 * w_hot;
-            let cm = scale * 1.1 * w_mid;
-            let co = scale * 0.9 * w_old;
-            let break_depth = (0.18
-                + 0.52 * ((log_age + 1.5) / 2.6).clamp(0.0, 1.0)
-                + z_brk_term)
-                .clamp(0.10, 0.80);
+            let bin_mass = bin.mass_formed_msun * mass_scale;
+            integrate_sfh_bin_segments(
+                bin.lookback_start_gyr,
+                bin.lookback_end_gyr,
+                |age_gyr, frac, is_young| {
+                    let age = age_gyr.clamp(0.002, 13.8);
+                    let log_age = age.log10();
+                    let w_hot = (-age / 0.012).exp();
+                    let dl = log_age + 0.85;
+                    let w_mid = 0.35 * (-(dl * dl) / 0.65).exp();
+                    let w_old = 0.14 * (1.0 - 0.75 * (-age / 0.35).exp());
+                    let scale = (bin_mass * frac) * z_scale * (age / 0.05).powf(-0.78);
+                    let ch = scale * 1.8 * w_hot;
+                    let cm = scale * 1.1 * w_mid;
+                    let co = scale * 0.9 * w_old;
+                    let break_depth = (0.18
+                        + 0.52 * ((log_age + 1.5) / 2.6).clamp(0.0, 1.0)
+                        + z_brk_term)
+                        .clamp(0.10, 0.80);
 
-            if bin.lookback_mid_gyr <= 0.015 {
-                s.y_hot += ch;
-                s.y_mid += cm;
-                s.y_old += co;
-                s.y_hot_brk += ch * break_depth;
-                s.y_mid_brk += cm * break_depth;
-                s.y_old_brk += co * break_depth;
-            } else {
-                s.o_hot += ch;
-                s.o_mid += cm;
-                s.o_old += co;
-                s.o_hot_brk += ch * break_depth;
-                s.o_mid_brk += cm * break_depth;
-                s.o_old_brk += co * break_depth;
-            }
+                    if is_young {
+                        s.y_hot += ch;
+                        s.y_mid += cm;
+                        s.y_old += co;
+                        s.y_hot_brk += ch * break_depth;
+                        s.y_mid_brk += cm * break_depth;
+                        s.y_old_brk += co * break_depth;
+                    } else {
+                        s.o_hot += ch;
+                        s.o_mid += cm;
+                        s.o_old += co;
+                        s.o_hot_brk += ch * break_depth;
+                        s.o_mid_brk += cm * break_depth;
+                        s.o_old_brk += co * break_depth;
+                    }
+                },
+            );
         }
         s
     }
@@ -1425,30 +1522,11 @@ fn evaluate_forward_sed_total_flux_cached(
     }
 
     scratch.l_nu_neb.fill(0.0);
+    let mut l_neb_abs_erg_s = 0.0;
     let sfr_young_msun_yr = cache.base_sfr_young_msun_yr * mass_scale;
     if base_req.add_neb_emission && sfr_young_msun_yr > 0.0 {
         let l_ha_int = 1.85e41 * sfr_young_msun_yr;
-        let logu_term = ((base_req.gas_logu + 2.5) * 0.55).clamp(-1.0, 1.0);
-        let z_term = (-(base_req.gas_logz + 0.3).powi(2) / 0.65).exp();
-        let oiii_over_hb =
-            (3.8 * 10.0_f64.powf(0.45 * logu_term) * (0.35 + 0.65 * z_term)).clamp(0.2, 9.0);
-        let nii_over_ha =
-            (0.32 * 10.0_f64.powf(0.65 * base_req.gas_logz - 0.25 * logu_term)).clamp(0.02, 0.85);
-        let oii_over_hb =
-            (2.1 * 10.0_f64.powf(-0.35 * logu_term) * (0.4 + 0.6 * z_term)).clamp(0.3, 5.0);
-
-        let rel_ha_vals: [f64; 10] = [
-            1.40,
-            oii_over_hb / 2.86,
-            0.47 / 2.86,
-            1.00 / 2.86,
-            (oiii_over_hb / 3.0) / 2.86,
-            oiii_over_hb / 2.86,
-            1.00,
-            nii_over_ha,
-            0.22,
-            0.118,
-        ];
+        let rel_ha_vals = nebular_line_ratios_rel_ha(base_req.gas_logu, base_req.gas_logz);
         let line_dust2_over_405 = if theta.dust2 > 0.0 {
             theta.dust2 * (1.0 + 0.5 * base_req.dust1_fraction) / 4.05
         } else {
@@ -1465,7 +1543,9 @@ fn evaluate_forward_sed_total_flux_cached(
             } else {
                 1.0
             };
-            let l_line = l_ha_int * rel_ha * att_line;
+            let l_line_int = l_ha_int * rel_ha;
+            let l_line = l_line_int * att_line;
+            l_neb_abs_erg_s += (l_line_int - l_line).max(0.0);
             for &(j, k_weight) in &grid.neb_line_kernels[line_idx] {
                 scratch.l_nu_neb[j] += l_line * k_weight;
             }
@@ -1473,7 +1553,7 @@ fn evaluate_forward_sed_total_flux_cached(
     }
 
     let mut l_bol_erg_s = 0.0;
-    let mut l_abs_erg_s = 0.0;
+    let mut l_abs_erg_s = l_neb_abs_erg_s;
     for j in 0..(n - 1) {
         let dnu = dnu_rest[j];
         l_bol_erg_s += 0.5 * (scratch.l_nu_int[j] + scratch.l_nu_int[j + 1]) * dnu;
@@ -1569,32 +1649,13 @@ fn evaluate_forward_sed_with_cache(
         l_nu_att[j] = l_young * att_young + l_old * att_diff;
     }
 
-    // Nebular emission lines (Kennicutt 1998 Halpha-SFR + CLOUDY/Byler+17 ratios)
+    // Nebular emission lines (Kennicutt 1998 Halpha-SFR + Osterbrock & Ferland 2006 / Byler+17 ratios)
     let mut halpha_flux_cgs = 0.0;
     let mut oiii5007_flux_cgs = 0.0;
+    let mut l_neb_abs_erg_s = 0.0;
     if req.add_neb_emission && sfr_young_msun_yr > 0.0 {
         let l_ha_int = 1.85e41 * sfr_young_msun_yr;
-        let logu_term = ((req.gas_logu + 2.5) * 0.55).clamp(-1.0, 1.0);
-        let z_term = (-(req.gas_logz + 0.3).powi(2) / 0.65).exp();
-        let oiii_over_hb =
-            (3.8 * 10.0_f64.powf(0.45 * logu_term) * (0.35 + 0.65 * z_term)).clamp(0.2, 9.0);
-        let nii_over_ha =
-            (0.32 * 10.0_f64.powf(0.65 * req.gas_logz - 0.25 * logu_term)).clamp(0.02, 0.85);
-        let oii_over_hb =
-            (2.1 * 10.0_f64.powf(-0.35 * logu_term) * (0.4 + 0.6 * z_term)).clamp(0.3, 5.0);
-
-        let rel_ha_vals: [f64; 10] = [
-            1.40,
-            oii_over_hb / 2.86,
-            0.47 / 2.86,
-            1.00 / 2.86,
-            (oiii_over_hb / 3.0) / 2.86,
-            oiii_over_hb / 2.86,
-            1.00,
-            nii_over_ha,
-            0.22,
-            0.118,
-        ];
+        let rel_ha_vals = nebular_line_ratios_rel_ha(req.gas_logu, req.gas_logz);
         let line_dust2_over_405 = if req.dust2 > 0.0 {
             req.dust2 * (1.0 + 0.5 * req.dust1_fraction) / 4.05
         } else {
@@ -1612,7 +1673,9 @@ fn evaluate_forward_sed_with_cache(
             } else {
                 1.0
             };
-            let l_line = l_ha_int * rel_ha * att_line;
+            let l_line_int = l_ha_int * rel_ha;
+            let l_line = l_line_int * att_line;
+            l_neb_abs_erg_s += (l_line_int - l_line).max(0.0);
             if line_idx == 6 {
                 halpha_flux_cgs = l_line * inv_4pi_dl2;
             } else if line_idx == 5 {
@@ -1625,7 +1688,7 @@ fn evaluate_forward_sed_with_cache(
     }
 
     let mut l_bol_erg_s = 0.0;
-    let mut l_abs_erg_s = 0.0;
+    let mut l_abs_erg_s = l_neb_abs_erg_s;
     for j in 0..(n - 1) {
         let dnu = dnu_rest[j];
         l_bol_erg_s += 0.5 * (l_nu_int[j] + l_nu_int[j + 1]) * dnu;
@@ -1904,12 +1967,15 @@ fn estimate_laplace_posterior_with_cache(
         hi: f64,
     }
 
+    // Weakly informative, request-independent Gaussian priors (never centered on `req.*`,
+    // so mock-mode forecasts do not double-dip on the truth and observed-photometry MAP
+    // solutions do not depend on the initial guess).
     let specs = [
         ParamSpec {
             name: "log_mass",
             label: "log10(M_* / M_sun)",
             unit: "dex",
-            prior_mean: req.log_mass,
+            prior_mean: 9.5,
             step: 0.02,
             max_gn_step: 0.60,
             prior_sigma: 2.0,
@@ -1920,7 +1986,7 @@ fn estimate_laplace_posterior_with_cache(
             name: "logzsol",
             label: "log10(Z / Z_sun)",
             unit: "dex",
-            prior_mean: req.logzsol,
+            prior_mean: -0.5,
             step: 0.04,
             max_gn_step: 0.35,
             prior_sigma: 0.8,
@@ -1931,7 +1997,7 @@ fn estimate_laplace_posterior_with_cache(
             name: "dust2",
             label: "Diffuse dust tau_V (dust2)",
             unit: "",
-            prior_mean: req.dust2,
+            prior_mean: 0.5,
             step: 0.03,
             max_gn_step: 0.50,
             prior_sigma: 1.5,
@@ -1942,7 +2008,7 @@ fn estimate_laplace_posterior_with_cache(
             name: "dust_index",
             label: "Kriek & Conroy slope (dust_index)",
             unit: "",
-            prior_mean: req.dust_index,
+            prior_mean: -0.5,
             step: 0.04,
             max_gn_step: 0.30,
             prior_sigma: 0.5,
@@ -1953,7 +2019,7 @@ fn estimate_laplace_posterior_with_cache(
             name: "fagn",
             label: "AGN bolometric fraction (fagn)",
             unit: "",
-            prior_mean: req.fagn,
+            prior_mean: 0.0,
             step: 0.02,
             max_gn_step: 0.30,
             prior_sigma: 0.5,
@@ -2435,8 +2501,9 @@ def build_model():
         "init": {dust_index:.3},
         "prior": priors.TopHat(mini=-1.5, maxi=0.5),
     }}
-    # Birth-cloud dust: dust1 = dust_ratio * dust2 (native engine: tau_bc = dust1_frac * dust2)
+    # Birth-cloud dust: dust1 = dust_ratio * dust2, power-law (lambda / 0.55 um)^dust1_index
     model_params["dust_ratio"] = {{"N": 1, "isfree": False, "init": {dust1_frac:.3}}}
+    model_params["dust1_index"] = {{"N": 1, "isfree": False, "init": -1.0}}
     model_params["dust1"] = {{
         "N": 1,
         "isfree": False,
@@ -2736,7 +2803,7 @@ mod tests {
             mir_yes.model_flux_ujy > mir_no.model_flux_ujy * 1.2,
             "Nenkova AGN torus should boost JWST MIRI F1500W flux"
         );
-        assert_eq!(res_yes.sfh_bins.len(), 6);
+        assert_eq!(res_yes.sfh_bins.len(), 7);
         assert_eq!(res_yes.posterior.len(), 5);
         for p in &res_yes.posterior {
             assert!(p.p16 <= p.p50 && p.p50 <= p.p84);
@@ -3123,13 +3190,20 @@ mod tests {
             let mut ref_y = 0.0;
             let mut ref_o = 0.0;
             for bin in &cache.base_sfh_bins {
-                let c = bin.mass_formed_msun
-                    * fsps_ssp_l_nu_per_msun(lam, bin.lookback_mid_gyr, req.logzsol);
-                if bin.lookback_mid_gyr <= 0.015 {
-                    ref_y += c;
-                } else {
-                    ref_o += c;
-                }
+                integrate_sfh_bin_segments(
+                    bin.lookback_start_gyr,
+                    bin.lookback_end_gyr,
+                    |age_gyr, frac, is_young| {
+                        let c = bin.mass_formed_msun
+                            * frac
+                            * fsps_ssp_l_nu_per_msun(lam, age_gyr, req.logzsol);
+                        if is_young {
+                            ref_y += c;
+                        } else {
+                            ref_o += c;
+                        }
+                    },
+                );
             }
             let tot = ly + lo;
             let ref_tot = ref_y + ref_o;
@@ -3201,13 +3275,20 @@ mod tests {
             let mut ref_y = 0.0;
             let mut ref_o = 0.0;
             for bin in &bins {
-                let l_bin = bin.mass_formed_msun
-                    * fsps_ssp_l_nu_per_msun(lam, bin.lookback_mid_gyr, req.logzsol);
-                if bin.lookback_mid_gyr <= 0.015 {
-                    ref_y += l_bin;
-                } else {
-                    ref_o += l_bin;
-                }
+                integrate_sfh_bin_segments(
+                    bin.lookback_start_gyr,
+                    bin.lookback_end_gyr,
+                    |age_gyr, frac, is_young| {
+                        let l_bin = bin.mass_formed_msun
+                            * frac
+                            * fsps_ssp_l_nu_per_msun(lam, age_gyr, req.logzsol);
+                        if is_young {
+                            ref_y += l_bin;
+                        } else {
+                            ref_o += l_bin;
+                        }
+                    },
+                );
             }
             assert!(
                 (ly - ref_y).abs() <= 1e-12 * ref_y.abs().max(1.0),
@@ -3236,7 +3317,7 @@ mod tests {
         let mut dt_req = ProspectorRunRequest::from_preset("star_forming_disk");
         dt_req.sfh_model = ProspectorSfhModel::DelayedTau;
         let resp = run_prospector_studio(&dt_req);
-        assert_eq!(resp.sfh_bins.len(), 6);
+        assert_eq!(resp.sfh_bins.len(), 7);
         assert_eq!(resp.posterior.len(), 5);
         assert!(resp.derived.l_bol_lsun.is_finite() && resp.derived.l_bol_lsun > 0.0);
         assert!(resp.run_prospector_py.contains("OBS_MAGGIES = np.array(["));
@@ -3455,5 +3536,313 @@ mod tests {
             let py = run_prospector_studio(&req).run_prospector_py;
             std::fs::write(format!("{dir}/run_prospector_{name}.py"), py).unwrap();
         }
+    }
+
+    // --- Issue #1609: Prospector native model audit r3 follow-ups ---
+
+    #[test]
+    fn r3_continuity_edges_follow_leja19_adjust_continuity_agebins() {
+        for z in [0.15, 1.0, 2.5, 6.2, 12.0] {
+            let t_univ = prospector_age_of_universe_gyr(z);
+            let e = continuity_edges_gyr(z);
+            assert_eq!(e[0], 0.0);
+            assert!((e[1] - 0.03).abs() < 1e-12, "z={z}: bin 0 upper edge must be 30 Myr, got {}", e[1]);
+            assert!((e[2] - 0.10).abs() < 1e-12, "z={z}: bin 1 upper edge must be 100 Myr, got {}", e[2]);
+            assert!(
+                (e[4] - 0.85 * t_univ).abs() < 1e-12,
+                "z={z}: penultimate edge must be 0.85*t_univ ({}), got {}",
+                0.85 * t_univ,
+                e[4]
+            );
+            assert!((e[5] - t_univ).abs() < 1e-12);
+            // Log-spaced interior edge between 0.10 Gyr and 0.85*t_univ:
+            let expected_mid = (0.10 * 0.85 * t_univ).sqrt();
+            assert!(
+                (e[3] - expected_mid).abs() < 1e-12,
+                "z={z}: interior edge must be log-spaced ({expected_mid}), got {}",
+                e[3]
+            );
+            for w in e.windows(2) {
+                assert!(w[1] > w[0], "z={z}: edges must be strictly increasing: {e:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn r3_presummed_ssp_integrates_across_wide_bin_not_midpoint() {
+        // Wide old bin [1.0, 10.0] Gyr where midpoint evaluation underestimates light by ~20-30%.
+        let bin = ProspectorSfhBin {
+            lookback_start_gyr: 1.0,
+            lookback_end_gyr: 10.0,
+            lookback_mid_gyr: 5.5,
+            sfr_msun_yr: 1.0e10 / 9.0e9,
+            mass_formed_msun: 1.0e10,
+            mass_fraction: 1.0,
+        };
+        let grid = static_sed_grid();
+        let logzsol = 0.0;
+        let ssp = PresummedSfhSsp::new(std::slice::from_ref(&bin), 1.0, logzsol);
+
+        // Pick an optical wavelength (~0.55 um) and compare against 2000-point linear quadrature.
+        let j = grid
+            .wave_rest
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| (*a - 0.55).abs().total_cmp(&(*b - 0.55).abs()))
+            .unwrap()
+            .0;
+        let lam = grid.wave_rest[j];
+        let (ly, lo) = ssp.eval_young_old_at(j, grid);
+        assert_eq!(ly, 0.0, "bin [1, 10] Gyr has no stars <= 15 Myr");
+
+        let n_quad = 2000usize;
+        let dt = (bin.lookback_end_gyr - bin.lookback_start_gyr) / (n_quad as f64);
+        let mut exact_avg = 0.0;
+        for k in 0..n_quad {
+            let t = bin.lookback_start_gyr + (k as f64 + 0.5) * dt;
+            exact_avg += fsps_ssp_l_nu_per_msun(lam, t, logzsol) * dt;
+        }
+        exact_avg /= bin.lookback_end_gyr - bin.lookback_start_gyr;
+        let exact_l = bin.mass_formed_msun * exact_avg;
+        let midpoint_l = bin.mass_formed_msun * fsps_ssp_l_nu_per_msun(lam, bin.lookback_mid_gyr, logzsol);
+
+        let rel_err = (lo - exact_l).abs() / exact_l;
+        assert!(
+            rel_err < 5e-3,
+            "Log-subsampled SSP should match 2000-pt integral within 0.5%, got rel_err={rel_err:.4e}"
+        );
+        assert!(
+            lo > midpoint_l * 1.15,
+            "Bin-integrated light ({lo:.3e}) must exceed biased midpoint ({midpoint_l:.3e}) by >15%"
+        );
+    }
+
+    #[test]
+    fn r3_delayed_tau_has_young_birth_cloud_bin_for_old_galaxies() {
+        let mut req_no_bc = ProspectorRunRequest {
+            sfh_model: ProspectorSfhModel::DelayedTau,
+            tage_gyr: 5.0,
+            tau_gyr: 3.0,
+            dust2: 0.8,
+            dust1_fraction: 0.0,
+            add_neb_emission: false,
+            fagn: 0.0,
+            ..Default::default()
+        };
+        let mut req_with_bc = req_no_bc.clone();
+        req_with_bc.dust1_fraction = 1.5;
+
+        let res_no = run_prospector_studio(&req_no_bc);
+        let res_bc = run_prospector_studio(&req_with_bc);
+
+        assert_eq!(res_no.sfh_bins[0].lookback_start_gyr, 0.0);
+        assert!((res_no.sfh_bins[0].lookback_end_gyr - BIRTH_CLOUD_AGE_GYR).abs() < 1e-12);
+        assert!(res_no.sfh_bins[0].mass_formed_msun > 0.0);
+
+        // Birth-cloud dust must attenuate FUV stellar flux even at tage = 5 Gyr.
+        let fuv_no = res_no.photometry.iter().find(|b| b.filter_id == "galex_FUV").unwrap().model_flux_ujy;
+        let fuv_bc = res_bc.photometry.iter().find(|b| b.filter_id == "galex_FUV").unwrap().model_flux_ujy;
+        assert!(
+            fuv_bc < fuv_no * 0.85,
+            "Delayed-tau at tage=5 Gyr must apply birth-cloud dust to [0, 15 Myr] bin: no_bc={fuv_no:.3e}, with_bc={fuv_bc:.3e}"
+        );
+
+        // Also check sum of bin mass fractions == 1.0.
+        req_no_bc.tage_gyr = 8.0;
+        let bins = compute_sfh_bins(&req_no_bc);
+        let frac_sum: f64 = bins.iter().map(|b| b.mass_fraction).sum();
+        assert!((frac_sum - 1.0).abs() < 1e-12, "DelayedTau mass fractions must sum to 1, got {frac_sum}");
+    }
+
+    #[test]
+    fn r3_birth_cloud_attenuation_matches_fsps_power_law_without_bump() {
+        let grid = static_sed_grid();
+        for (j, &wave_um) in grid.wave_rest.iter().enumerate() {
+            let lam = wave_um.clamp(0.0912, 30.0);
+            let expected = (lam / 0.55).powf(FSPS_DUST1_INDEX);
+            let rel = (grid.tau_bc_unit[j] - expected).abs() / expected;
+            assert!(
+                rel < 1e-12,
+                "tau_bc_unit at {wave_um} um must match FSPS (lam/0.55)^-1.0: got {}, expected {}",
+                grid.tau_bc_unit[j],
+                expected
+            );
+        }
+        // Exported script must declare the same dust1_index = -1.0.
+        let py = run_prospector_studio(&ProspectorRunRequest::default()).run_prospector_py;
+        assert!(py.contains(r#"model_params["dust1_index"] = {"N": 1, "isfree": False, "init": -1.0}"#));
+    }
+
+    #[test]
+    fn r3_laplace_prior_is_request_independent() {
+        // Generate noiseless observed photometry from a known galaxy.
+        let truth = ProspectorRunRequest {
+            log_mass: 10.6,
+            logzsol: -0.2,
+            dust2: 0.6,
+            dust_index: -0.2,
+            fagn: 0.05,
+            ..Default::default()
+        };
+        let truth_res = run_prospector_studio(&truth);
+        let obs_pts: Vec<ObservedPhotometryPoint> = truth_res
+            .photometry
+            .iter()
+            .map(|b| ObservedPhotometryPoint {
+                filter_id: b.filter_id.clone(),
+                flux_ujy: b.model_flux_ujy,
+                flux_err_ujy: (b.model_flux_ujy * 0.05).max(1e-6),
+            })
+            .collect();
+
+        // Two fits on the EXACT same observations from very different initial guesses must
+        // optimize the same posterior and converge to the same MAP (not pulled to req.*).
+        let req_lo = ProspectorRunRequest {
+            log_mass: 9.8,
+            dust2: 0.2,
+            fagn: 0.01,
+            observed_photometry: obs_pts.clone(),
+            ..truth.clone()
+        };
+        let req_hi = ProspectorRunRequest {
+            log_mass: 11.4,
+            dust2: 1.2,
+            fagn: 0.20,
+            observed_photometry: obs_pts,
+            ..truth
+        };
+        let res_lo = run_prospector_studio(&req_lo);
+        let res_hi = run_prospector_studio(&req_hi);
+
+        let get_map = |res: &ProspectorRunResponse, name: &str| {
+            res.posterior.iter().find(|p| p.name == name).unwrap().best_fit
+        };
+        assert!(
+            (get_map(&res_lo, "log_mass") - get_map(&res_hi, "log_mass")).abs() < 0.05,
+            "log_mass MAP must not depend on initial guess: {} vs {}",
+            get_map(&res_lo, "log_mass"),
+            get_map(&res_hi, "log_mass")
+        );
+        assert!(
+            (get_map(&res_lo, "dust2") - get_map(&res_hi, "dust2")).abs() < 0.05,
+            "dust2 MAP must not depend on initial guess: {} vs {}",
+            get_map(&res_lo, "dust2"),
+            get_map(&res_hi, "dust2")
+        );
+
+        // With a single very noisy band (likelihood ~ 0), MAP must relax toward the fixed prior,
+        // NOT stay glued to req.log_mass = 12.2.
+        let uninformative = ProspectorRunRequest {
+            log_mass: 12.2,
+            observed_photometry: vec![sdss_point("sdss_r0", 1.0, 1.0e9)],
+            ..Default::default()
+        };
+        let res_uninf = run_prospector_studio(&uninformative);
+        let mass_map = get_map(&res_uninf, "log_mass");
+        assert!(
+            (mass_map - 9.5).abs() < 0.5,
+            "With uninformative data, MAP must relax toward fixed prior mean (9.5), got {mass_map:.3}"
+        );
+    }
+
+    #[test]
+    fn r3_nebular_case_b_lya_sii_6731_and_ir_energy_balance() {
+        // 1. Dust-free low-z galaxy: verify Case B Ly-alpha/H-alpha = 8.11 and [S II] 6731 presence.
+        let req_nodust = ProspectorRunRequest {
+            redshift: 0.01,
+            dust2: 0.0,
+            fagn: 0.0,
+            add_neb_emission: true,
+            ..Default::default()
+        };
+        let fwd_nodust = evaluate_forward_sed(&req_nodust);
+        let grid = static_sed_grid();
+        let dl_cm = prospector_luminosity_distance_mpc(req_nodust.redshift) * MPC_CM;
+        let zp1 = 1.0 + req_nodust.redshift;
+        let ujy_to_lnu = (JY_TO_CGS * 1.0e-6) * (4.0 * PI * dl_cm * dl_cm) / zp1;
+
+        let integrate_line_lum = |lam_lo: f64, lam_hi: f64| -> f64 {
+            let mut sum = 0.0;
+            for j in 0..(grid.wave_rest.len() - 1) {
+                let w0 = grid.wave_rest[j];
+                let w1 = grid.wave_rest[j + 1];
+                if w0 >= lam_lo && w1 <= lam_hi {
+                    let l0 = fwd_nodust.sed[j].nebular_flux_ujy * ujy_to_lnu;
+                    let l1 = fwd_nodust.sed[j + 1].nebular_flux_ujy * ujy_to_lnu;
+                    sum += 0.5 * (l0 + l1) * grid.dnu_rest[j];
+                }
+            }
+            sum
+        };
+
+        // Ly-alpha at 0.1216 um (with tiny IGM transmission adjustment at z=0.01)
+        let l_lya = integrate_line_lum(0.119, 0.124);
+        let l_ha_obs = fwd_nodust.halpha_flux_cgs * 4.0 * PI * dl_cm * dl_cm;
+        let lya_ha = l_lya / l_ha_obs.max(1e-30);
+        assert!(
+            (lya_ha - 8.11).abs() < 0.25,
+            "Intrinsic Ly-alpha/H-alpha must follow Case B (~8.11), got {lya_ha:.3}"
+        );
+
+        // [S II] 6731 must be resolved and present in nebular_flux_ujy.
+        let j_6731 = grid
+            .wave_rest
+            .iter()
+            .enumerate()
+            .min_by(|(_, a), (_, b)| (*a - 0.6731).abs().total_cmp(&(*b - 0.6731).abs()))
+            .unwrap()
+            .0;
+        assert!(
+            (grid.wave_rest[j_6731] - 0.6731).abs() < 1e-5,
+            "Rest wavelength grid must resolve [S II] 6731"
+        );
+        assert!(
+            fwd_nodust.sed[j_6731].nebular_flux_ujy > 0.0,
+            "[S II] 6731 nebular flux must be positive"
+        );
+        // Combined [S II] 6717+6731 luminosity should be (0.22 + 0.22/1.32) * L(H-alpha).
+        let l_sii_doublet = integrate_line_lum(0.664, 0.682);
+        let expected_sii_ratio = 0.22 + 0.22 / 1.32;
+        assert!(
+            (l_sii_doublet / l_ha_obs - expected_sii_ratio).abs() < 0.01,
+            "Expected [S II] 6717+6731 / H-alpha = {expected_sii_ratio:.4}, got {:.4}",
+            l_sii_doublet / l_ha_obs
+        );
+
+        // 2. Dust-absorbed nebular line luminosity must be added to IR energy balance.
+        let req_dust_neb = ProspectorRunRequest {
+            redshift: 0.15,
+            dust2: 1.0,
+            dust1_fraction: 1.0,
+            fagn: 0.0,
+            add_neb_emission: true,
+            ..Default::default()
+        };
+        let mut req_dust_noneb = req_dust_neb.clone();
+        req_dust_noneb.add_neb_emission = false;
+
+        let fwd_neb = evaluate_forward_sed(&req_dust_neb);
+        let fwd_noneb = evaluate_forward_sed(&req_dust_noneb);
+        let delta_l_ir_lsun = fwd_neb.l_ir_lsun - fwd_noneb.l_ir_lsun;
+
+        // Compute exact expected absorbed nebular line luminosity analytically.
+        let cache = ForwardSedCache::new(&req_dust_neb);
+        let l_ha_int = 1.85e41 * cache.base_sfr_young_msun_yr;
+        let ratios = nebular_line_ratios_rel_ha(req_dust_neb.gas_logu, req_dust_neb.gas_logz);
+        let line_dust2 = req_dust_neb.dust2 * (1.0 + 0.5 * req_dust_neb.dust1_fraction);
+        let expected_abs_erg_s: f64 = NEB_LINE_WAVELENGTHS_UM
+            .iter()
+            .zip(&ratios)
+            .map(|(&lam0, &rel)| {
+                let tau = kriek_conroy_tau(lam0, line_dust2, req_dust_neb.dust_index);
+                l_ha_int * rel * (1.0 - (-tau).exp())
+            })
+            .sum();
+        let expected_delta_lsun = expected_abs_erg_s / L_SUN_CGS;
+        assert!(
+            delta_l_ir_lsun > 0.0
+                && (delta_l_ir_lsun - expected_delta_lsun).abs() / expected_delta_lsun < 1e-10,
+            "IR energy balance must include dust-absorbed nebular lines: got delta={delta_l_ir_lsun:.6e} vs expected={expected_delta_lsun:.6e}"
+        );
     }
 }
