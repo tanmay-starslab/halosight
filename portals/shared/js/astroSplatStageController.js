@@ -323,7 +323,23 @@ export function createAstroSplatStageController(options = {}) {
   let activationGen = 0;
   let fetchAbort = null;
   let pendingRafId = 0;
+  let paceTimerId = 0;
+  let lastRenderTs = 0;
+  let adaptiveQuality = null;
   let renderCount = 0;
+
+  const setTimerFn =
+    typeof options.setTimer === "function"
+      ? options.setTimer
+      : (cb, ms) => setTimeout(cb, ms);
+  const clearTimerFn =
+    typeof options.clearTimer === "function"
+      ? options.clearTimer
+      : (id) => clearTimeout(id);
+  const nowMs = () =>
+    typeof performance !== "undefined" && typeof performance.now === "function"
+      ? performance.now()
+      : Date.now();
 
   function isSplatMode(mode = engineMode) {
     return mode === "astro-3dgs" || mode === "hybrid-volume-3dgs";
@@ -415,6 +431,10 @@ export function createAstroSplatStageController(options = {}) {
       cancelRafFn(pendingRafId);
     }
     pendingRafId = 0;
+    if (paceTimerId) {
+      clearTimerFn(paceTimerId);
+      paceTimerId = 0;
+    }
   }
 
   function abortInFlightFetch() {
@@ -459,7 +479,10 @@ export function createAstroSplatStageController(options = {}) {
       refEl && typeof refEl.getBoundingClientRect === "function"
         ? refEl.getBoundingClientRect()
         : null;
-    const dpr = Math.max(1, Math.min(MAX_DPR, Number(getDpr()) || 1));
+    const rawDpr = Number(getDpr()) || 1;
+    const dpr = adaptiveQuality && Number.isFinite(adaptiveQuality.dprScale) && adaptiveQuality.dprScale > 0
+      ? Math.max(0.5, Math.min(MAX_DPR, rawDpr, adaptiveQuality.dprScale))
+      : Math.max(1, Math.min(MAX_DPR, rawDpr));
 
     let cssW = rect && rect.width > 0 ? rect.width : 0;
     let cssH = rect && rect.height > 0 ? rect.height : 0;
@@ -513,6 +536,7 @@ export function createAstroSplatStageController(options = {}) {
       hybridAdditive,
     });
     renderCount += 1;
+    lastRenderTs = nowMs();
 
     const t1 = typeof performance !== "undefined" && typeof performance.now === "function"
       ? performance.now()
@@ -530,7 +554,21 @@ export function createAstroSplatStageController(options = {}) {
 
   function scheduleRender() {
     if (disposed || !isSplatMode() || !backend || splatCount <= 0) return;
-    if (pendingRafId) return;
+    if (pendingRafId || paceTimerId) return;
+    const targetFps = adaptiveQuality?.targetFps;
+    if (targetFps && targetFps < 60 && lastRenderTs > 0) {
+      const minDt = 1000 / targetFps - 2;
+      const elapsed = nowMs() - lastRenderTs;
+      if (elapsed >= 0 && elapsed < minDt) {
+        paceTimerId = setTimerFn(() => {
+          paceTimerId = 0;
+          if (!disposed && isSplatMode() && backend && splatCount > 0) {
+            scheduleRender();
+          }
+        }, Math.ceil(minDt - elapsed));
+        return;
+      }
+    }
     if (rafFn) {
       pendingRafId = rafFn(() => {
         pendingRafId = 0;
@@ -538,6 +576,31 @@ export function createAstroSplatStageController(options = {}) {
       });
     } else {
       renderNow();
+    }
+  }
+
+  function setAdaptiveQuality(directive) {
+    if (disposed || !directive || typeof directive !== "object") return;
+    adaptiveQuality = {
+      dprScale: Number.isFinite(Number(directive.dprScale)) && Number(directive.dprScale) > 0
+        ? Math.max(0.5, Math.min(2.0, Number(directive.dprScale)))
+        : (adaptiveQuality?.dprScale ?? null),
+      interactiveDprScale: Number.isFinite(Number(directive.interactiveDprScale)) && Number(directive.interactiveDprScale) > 0
+        ? Math.max(0.5, Math.min(2.0, Number(directive.interactiveDprScale)))
+        : (adaptiveQuality?.interactiveDprScale ?? null),
+      raymarchSteps: Number.isFinite(Number(directive.raymarchSteps)) && Number(directive.raymarchSteps) > 0
+        ? Math.max(24, Math.min(160, Math.round(Number(directive.raymarchSteps))))
+        : (adaptiveQuality?.raymarchSteps ?? null),
+      interactiveRaymarchSteps: Number.isFinite(Number(directive.interactiveRaymarchSteps)) && Number(directive.interactiveRaymarchSteps) > 0
+        ? Math.max(24, Math.min(160, Math.round(Number(directive.interactiveRaymarchSteps))))
+        : (adaptiveQuality?.interactiveRaymarchSteps ?? null),
+      targetFps: (Number(directive.targetFps) === 24 || Number(directive.targetFps) === 30 || Number(directive.targetFps) === 60)
+        ? Number(directive.targetFps)
+        : (adaptiveQuality?.targetFps ?? 60),
+    };
+    if (isSplatMode() && backend && splatCount > 0) {
+      syncCanvasDimensions();
+      scheduleRender();
     }
   }
 
@@ -885,6 +948,8 @@ export function createAstroSplatStageController(options = {}) {
     scheduleRender,
     renderNow,
     handleResize,
+    setAdaptiveQuality,
+    getAdaptiveQuality: () => (adaptiveQuality ? { ...adaptiveQuality } : null),
     getState,
     getBackend: () => backend,
     isActive: () => !disposed && isSplatMode(),

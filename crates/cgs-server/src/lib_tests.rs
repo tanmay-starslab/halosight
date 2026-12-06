@@ -8994,9 +8994,101 @@ with h5py.File(path, "w") as f:
         assert_eq!(status_json["native_available"], true);
         assert_eq!(status_json["external_engine"], "pcigale");
         assert_eq!(status_json["mode"], "dual_engine");
+        assert_eq!(status_json["env_group"], "cigale");
         assert!(status_json["external_available"].is_boolean());
         if let Some(bin) = status_json["external_binary"].as_str() {
             assert!(!bin.contains('/') && !bin.contains('\\'));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_axum_cigale_toolkit_models_validation_and_upstream() {
+        let state = AppState::new("ui/dist", "/tmp/cgs-server-test-cache-cigale-ext");
+        let app = build_router(state);
+
+        // 1. Draine & Li (2014) + Fritz (2006) AGN produces finite positive M_dust and canonical ini
+        let payload = serde_json::json!({
+            "preset": "type2_obscured_agn",
+            "dust_model": "draine_li2014",
+            "agn_model": "fritz2006",
+            "av_mag": 2.1,
+            "frac_agn": 0.45,
+            "viewing_angle_deg": 75.0,
+            "num_points": 180
+        });
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/cigale/run")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let m_dust = json["summary"]["m_dust_msun"]
+            .as_f64()
+            .expect("dl2014 must report finite m_dust_msun");
+        assert!(m_dust > 0.0 && m_dust.is_finite());
+        let ini = json["pcigale_ini"].as_str().unwrap();
+        assert!(ini.contains("[[dl2014]]"));
+        assert!(ini.contains("[[fritz2006]]"));
+        assert!(json["summary"]["energy_balance_rel_err"].as_f64().unwrap() < 1e-3);
+
+        // 2. Reject invalid preset and invalid agn_model with 400 Bad Request
+        for bad_body in [
+            serde_json::json!({ "preset": "nonexistent_galaxy" }),
+            serde_json::json!({ "agn_model": "unknown_torus" }),
+        ] {
+            let bad_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/toolkits/cigale/run")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(bad_body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST, "payload={bad_body}");
+        }
+
+        // 3. POST /api/toolkits/cigale/upstream with a JSON object payload returns honest structured JSON
+        let up_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/cigale/upstream")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "pcigale_ini": ini,
+                            "redshift": 0.80,
+                            "uploaded_rows": []
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let up_bytes = up_resp.into_body().collect().await.unwrap().to_bytes();
+        let up_json: serde_json::Value = serde_json::from_slice(&up_bytes).unwrap();
+        assert_eq!(up_json["toolkit"], "cigale");
+        let mode = up_json["engine_mode"].as_str().unwrap_or("");
+        assert!(
+            matches!(mode, "upstream" | "analytical_preview"),
+            "unexpected engine_mode: {up_json}"
+        );
+        if up_json["ok"] == false {
+            assert_eq!(mode, "analytical_preview");
         }
     }
 
@@ -9493,7 +9585,7 @@ with h5py.File(path, "w") as f:
         let mut state = AppState::new(&ui_dir, &cache_dir);
         state.portals_dir = portals_dir;
 
-        // Pre-populate HF disk cache for /api/hf/cgm/catalog.json
+        // Pre-populate HF disk cache for /api/hf/cgm/catalog.json and a binary /api/hf/cgm/sample.bin
         let hf_path = state
             .cache
             .safe_path(cgs_core::atlas::AtlasScale::Cgm, "catalog.json")
@@ -9501,6 +9593,14 @@ with h5py.File(path, "w") as f:
         state
             .cache
             .write_path_atomic(&hf_path, br#"{"objects":[]}"#)
+            .unwrap();
+        let hf_bin_path = state
+            .cache
+            .safe_path(cgs_core::atlas::AtlasScale::Cgm, "sample.bin")
+            .unwrap();
+        state
+            .cache
+            .write_path_atomic(&hf_bin_path, b"BIN_DATA")
             .unwrap();
 
         let app = build_router(state);
@@ -9611,7 +9711,8 @@ with h5py.File(path, "w") as f:
         );
         assert!(portal_js.headers().get(header::ETAG).is_some());
 
-        // 3. /api/hf/cgm/catalog.json -> Cache-Control: public, max-age=86400
+        // 3. /api/hf/cgm/catalog.json -> Cache-Control: no-cache + ETag + 304;
+        //    binary /api/hf/cgm/sample.bin -> Cache-Control: public, max-age=86400 + ETag
         let hf_resp = app
             .clone()
             .oneshot(
@@ -9628,8 +9729,46 @@ with h5py.File(path, "w") as f:
                 .headers()
                 .get(header::CACHE_CONTROL)
                 .and_then(|v| v.to_str().ok()),
+            Some("no-cache")
+        );
+        let hf_etag = hf_resp
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .expect("HF JSON response must include ETag")
+            .to_string();
+        let hf_304 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/hf/cgm/catalog.json")
+                    .header(header::IF_NONE_MATCH, &hf_etag)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hf_304.status(), StatusCode::NOT_MODIFIED);
+
+        let hf_bin_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/hf/cgm/sample.bin")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hf_bin_resp.status(), StatusCode::OK);
+        assert_eq!(
+            hf_bin_resp
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
             Some("public, max-age=86400")
         );
+        assert!(hf_bin_resp.headers().get(header::ETAG).is_some());
 
         // 4. All 5 immutable preset/metadata endpoints -> Cache-Control + ETag + 304
         for uri in [

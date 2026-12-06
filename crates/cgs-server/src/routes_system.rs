@@ -597,6 +597,12 @@ fn walk_dir_stats(dir: &std::path::Path) -> (u64, u64) {
             if ft.is_dir() {
                 stack.push(entry.path());
             } else if ft.is_file() {
+                let path = entry.path();
+                if cgs_core::atlas::is_temp_cache_file(&path)
+                    || cgs_core::atlas::is_cache_meta_sidecar(&path)
+                {
+                    continue;
+                }
                 files += 1;
                 if let Ok(meta) = entry.metadata() {
                     bytes += meta.len();
@@ -703,115 +709,31 @@ pub struct CacheClearResponse {
     pub freed_mb: f64,
 }
 
-/// Safely remove only regular cached files (and empty subdirectories strictly inside `cache_root`),
-/// never traversing symlinks or escaping `cache_root`, and keeping `cache_root` itself intact.
+/// Safely remove only unpinned regular cached files (and empty subdirectories strictly inside
+/// `cache_root`), never traversing symlinks, skipping active `.tmp`/`.part` files, and keeping
+/// `cache_root` itself intact.
 pub fn clear_cache_dir_safely(cache_root: &std::path::Path) -> CacheClearResponse {
-    if !cache_root.is_dir() {
-        return CacheClearResponse {
-            cleared_files: 0,
-            freed_mb: 0.0,
-        };
-    }
-
-    // Refuse symlinks at root or dangerously shallow paths (e.g., `/`).
-    let Ok(root_meta) = std::fs::symlink_metadata(cache_root) else {
-        return CacheClearResponse {
-            cleared_files: 0,
-            freed_mb: 0.0,
-        };
-    };
-    if root_meta.file_type().is_symlink() {
-        return CacheClearResponse {
-            cleared_files: 0,
-            freed_mb: 0.0,
-        };
-    }
-    let Ok(canonical_root) = std::fs::canonicalize(cache_root) else {
-        return CacheClearResponse {
-            cleared_files: 0,
-            freed_mb: 0.0,
-        };
-    };
-    if canonical_root.parent().is_none() || canonical_root.components().count() < 2 {
-        return CacheClearResponse {
-            cleared_files: 0,
-            freed_mb: 0.0,
-        };
-    }
-
-    let mut cleared_files = 0_u64;
-    let mut freed_bytes = 0_u64;
-    let mut dirs_to_visit = Vec::new();
-    let mut subdirs_postorder = Vec::new();
-
-    for sub in cgs_core::atlas::DISK_CACHE_SUBDIRS {
-        let sub_path = canonical_root.join(sub);
-        let Ok(meta) = std::fs::symlink_metadata(&sub_path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            continue;
-        }
-        subdirs_postorder.push(sub_path.clone());
-        dirs_to_visit.push(sub_path);
-    }
-
-    while let Some(cur) = dirs_to_visit.pop() {
-        let Ok(entries) = std::fs::read_dir(&cur) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            // Never follow or delete symlinks or symlink targets.
-            if ft.is_symlink() {
-                continue;
-            }
-            let path = entry.path();
-            if !path.starts_with(&canonical_root) {
-                continue;
-            }
-            if ft.is_dir() {
-                subdirs_postorder.push(path.clone());
-                dirs_to_visit.push(path);
-            } else if ft.is_file() {
-                let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                if std::fs::remove_file(&path).is_ok() {
-                    cleared_files += 1;
-                    freed_bytes += len;
-                }
-            }
-        }
-    }
-
-    // Remove now-empty subdirectories strictly beneath `canonical_root` (deepest first).
-    for dir in subdirs_postorder.into_iter().rev() {
-        if dir != canonical_root && dir.starts_with(&canonical_root) {
-            let _ = std::fs::remove_dir(&dir);
-        }
-    }
-
-    let freed_mb = (freed_bytes as f64) / (1024.0 * 1024.0);
+    let (cleared_files, freed_bytes) = cgs_core::atlas::DiskCache::new(cache_root).clear_unpinned();
     CacheClearResponse {
         cleared_files,
-        freed_mb,
+        freed_mb: (freed_bytes as f64) / (1024.0 * 1024.0),
     }
 }
 
 pub(crate) async fn cache_clear_handler(State(state): State<AppState>) -> Json<CacheClearResponse> {
-    let cache_root = state.cache.root().to_path_buf();
-    let res = tokio::task::spawn_blocking(move || clear_cache_dir_safely(&cache_root))
-        .await
-        .unwrap_or(CacheClearResponse {
-            cleared_files: 0,
-            freed_mb: 0.0,
-        });
+    let cache = std::sync::Arc::clone(&state.cache);
+    let (cleared_files, freed_bytes) =
+        tokio::task::spawn_blocking(move || cache.clear_unpinned())
+            .await
+            .unwrap_or((0, 0));
     state.invalidate_stats_cache();
     if let Ok(mut guard) = state.telemetry_cache.write() {
         *guard = None;
     }
-    Json(res)
+    Json(CacheClearResponse {
+        cleared_files,
+        freed_mb: (freed_bytes as f64) / (1024.0 * 1024.0),
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -827,103 +749,15 @@ pub(crate) struct CacheQuotaResponse {
     pub(crate) remaining_mb: f64,
 }
 
-/// Evict oldest-modified files beneath `cache_root` until total disk usage is `<= max_bytes`.
-/// Never follows or deletes symlinks, and refuses shallow roots.
+/// Evict oldest-modified unpinned files beneath `cache_root` until total disk usage is
+/// `<= max_bytes`. Never follows or deletes symlinks, skips active `.tmp`/`.part` files,
+/// and refuses shallow roots.
+#[cfg(test)]
 pub(crate) fn enforce_cache_quota_safely(
     cache_root: &std::path::Path,
     max_bytes: u64,
 ) -> (u64, u64, u64) {
-    let Ok(root_meta) = std::fs::symlink_metadata(cache_root) else {
-        return (0, 0, 0);
-    };
-    if root_meta.file_type().is_symlink() {
-        return (0, 0, 0);
-    }
-    let Ok(canonical_root) = std::fs::canonicalize(cache_root) else {
-        return (0, 0, 0);
-    };
-    if canonical_root.parent().is_none() || canonical_root.components().count() < 2 {
-        return (0, 0, 0);
-    }
-
-    let mut files: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
-    let mut dirs_to_visit = Vec::new();
-    let mut subdirs_postorder = Vec::new();
-    let mut total_bytes = 0_u64;
-
-    for sub in cgs_core::atlas::DISK_CACHE_SUBDIRS {
-        let sub_path = canonical_root.join(sub);
-        let Ok(meta) = std::fs::symlink_metadata(&sub_path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            continue;
-        }
-        subdirs_postorder.push(sub_path.clone());
-        dirs_to_visit.push(sub_path);
-    }
-
-    while let Some(cur) = dirs_to_visit.pop() {
-        let Ok(entries) = std::fs::read_dir(&cur) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            if ft.is_symlink() {
-                continue;
-            }
-            let path = entry.path();
-            if !path.starts_with(&canonical_root) {
-                continue;
-            }
-            if ft.is_dir() {
-                subdirs_postorder.push(path.clone());
-                dirs_to_visit.push(path);
-            } else if ft.is_file() {
-                let Ok(meta) = entry.metadata() else {
-                    continue;
-                };
-                let len = meta.len();
-                let mtime = meta
-                    .modified()
-                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-                total_bytes = total_bytes.saturating_add(len);
-                files.push((path, len, mtime));
-            }
-        }
-    }
-
-    if total_bytes <= max_bytes {
-        return (0, 0, total_bytes);
-    }
-
-    // Oldest-modified first (LRU-like eviction by mtime), but HDF5 bridge snapshot cache entries
-    // go before anything else: they rebuild from local files, downloaded cutouts may not.
-    let snapcache = canonical_root.join("snapcache");
-    files.sort_by_key(|(path, _, mtime)| (!path.starts_with(&snapcache), *mtime));
-
-    let mut evicted_files = 0_u64;
-    let mut freed_bytes = 0_u64;
-    for (path, len, _) in files {
-        if total_bytes <= max_bytes {
-            break;
-        }
-        if std::fs::remove_file(&path).is_ok() {
-            evicted_files += 1;
-            freed_bytes = freed_bytes.saturating_add(len);
-            total_bytes = total_bytes.saturating_sub(len);
-        }
-    }
-
-    for dir in subdirs_postorder.into_iter().rev() {
-        if dir != canonical_root && dir.starts_with(&canonical_root) {
-            let _ = std::fs::remove_dir(&dir);
-        }
-    }
-
-    (evicted_files, freed_bytes, total_bytes)
+    cgs_core::atlas::DiskCache::new(cache_root).enforce_quota(max_bytes)
 }
 
 pub(crate) async fn cache_quota_handler(
@@ -932,9 +766,9 @@ pub(crate) async fn cache_quota_handler(
 ) -> Json<CacheQuotaResponse> {
     let quota_mb = req.quota_mb.clamp(256, 4096);
     let max_bytes = quota_mb.saturating_mul(1024 * 1024);
-    let cache_root = state.cache.root().to_path_buf();
+    let cache = std::sync::Arc::clone(&state.cache);
     let (evicted_files, freed_bytes, remaining_bytes) =
-        tokio::task::spawn_blocking(move || enforce_cache_quota_safely(&cache_root, max_bytes))
+        tokio::task::spawn_blocking(move || cache.enforce_quota(max_bytes))
             .await
             .unwrap_or((0, 0, 0));
     if evicted_files > 0 {
@@ -1816,6 +1650,16 @@ mod bounded_http_tests {
         assert!(!oversized.update_available);
         assert_eq!(oversized.status, "releases_page");
 
+        // 3. Non-2xx (e.g. 403 rate limit / unconfigured endpoint) falls back to releases_page
+        let missing_route = check_update_from_url(
+            &state,
+            &format!("http://{addr}/releases/nonexistent"),
+            1024,
+        )
+        .await;
+        assert!(!missing_route.update_available);
+        assert_eq!(missing_route.status, "releases_page");
+
         handle.abort();
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
@@ -2210,5 +2054,73 @@ mod bounded_http_tests {
             parse_dot_hdf5_shard("snapshot_099.0.H5"),
             Some(("snapshot_099".to_string(), 0, "h5"))
         );
+    }
+
+    #[tokio::test]
+    async fn cache_clear_and_quota_handlers_honor_pins_tmp_files_and_update_disk_cache_max_bytes() {
+        use axum::{body::Body, http::Request};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-r16-sys-cache-handlers-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cache_dir = tmp.join("cache");
+        let hf_dir = cache_dir.join("hf");
+        std::fs::create_dir_all(&hf_dir).unwrap();
+
+        let state = AppState::new(tmp.join("ui"), &cache_dir);
+        let pinned_path = hf_dir.join("pinned.bin");
+        let unpinned_path = hf_dir.join("unpinned.bin");
+        let active_tmp = hf_dir.join(".inflight.bin.123.0.tmp");
+        std::fs::write(&pinned_path, vec![b'P'; 1024]).unwrap();
+        std::fs::write(&unpinned_path, vec![b'U'; 2048]).unwrap();
+        std::fs::write(&active_tmp, vec![b'T'; 512]).unwrap();
+
+        let pin = state.cache.pin_path(&pinned_path);
+        let app = crate::build_router(state.clone());
+
+        // 1. POST /api/cache/clear deletes unpinned, preserves pinned + active .tmp
+        let resp_clear = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/cache/clear")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_clear.status(), StatusCode::OK);
+        let clear_json: CacheClearResponse =
+            serde_json::from_slice(&resp_clear.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(clear_json.cleared_files, 1);
+        assert!(!unpinned_path.exists());
+        assert!(pinned_path.exists());
+        assert!(active_tmp.exists());
+
+        // 2. POST /api/cache/quota updates state.cache.max_bytes()
+        let resp_quota = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/cache/quota")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"quota_mb":512}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_quota.status(), StatusCode::OK);
+        assert_eq!(state.cache.max_bytes(), 512 * 1024 * 1024);
+
+        drop(pin);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

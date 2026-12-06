@@ -11,6 +11,7 @@ Each directory is one environment group that HaloSight installs with one button
 | `jax` | JAX-based galaxy and halo modelling |
 | `ppxf` | pPXF full-spectrum stellar kinematics and gas fitting (isolated, opt-in non-commercial licence) |
 | `radex` | RADEX non-LTE molecular line radiative transfer (`pythonradex` + Astropy/SciPy) |
+| `cigale` | CIGALE UV-to-Radio energy-balance SED fitting (`pcigale`, CeCILL-2.0, builds template DB) |
 
 - `pyproject.toml` lists the members; `[tool.halosight] selftest-imports` is what the
   self-test imports after an install. `uv.lock` pins every package with sha256 hashes
