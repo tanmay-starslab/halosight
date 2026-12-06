@@ -5056,9 +5056,11 @@ function kickParcelAnimation() {
   }
 }
 
+let hostRenderPaused = false;
+
 function syncOrbitTrackingLoop() {
   const needsTrack = parcelState.active || partTypeState.dm || partTypeState.smbh;
-  if (orbitActiveNow && needsTrack && !cancelled) {
+  if (orbitActiveNow && needsTrack && !cancelled && !hostRenderPaused) {
     if (!orbitTrackRaf) {
       const tick = () => {
         orbitTrackRaf = 0;
@@ -8782,7 +8784,7 @@ function emitTelemetrySample() {
 }
 
 function recordTelemetryFrame(renderMs = 0) {
-  if (cancelled || !telemetryEnabled || document.hidden) return;
+  if (cancelled || !telemetryEnabled || document.hidden || hostRenderPaused) return;
   const now = performance.now();
   if (Number.isFinite(renderMs) && renderMs >= 0 && renderMs < 5000) {
     telemetryRenderDurations.push(renderMs);
@@ -8822,7 +8824,7 @@ function setTelemetrySubscribed(enabled) {
   telemetryLastFrameTs = 0;
   telemetryLastEmitTs = performance.now();
   telemetryInitialEmitted = false;
-  if (telemetryEnabled && !cancelled && !document.hidden) {
+  if (telemetryEnabled && !cancelled && !document.hidden && !hostRenderPaused) {
     // Emit one initial snapshot (renderer + viewport size) without starting an idle 60Hz rAF loop;
     // subsequent samples emit only when viewer.draw() or webgpuCtrl.renderNow() actually renders a frame.
     telemetryInitialEmitted = true;
@@ -9593,6 +9595,14 @@ window.addEventListener("message", (ev) => {
     capture3dFrameToParent(msg.requestId ?? null);
   } else if (msg.type === "cgs:telemetry-subscribe") {
     setTelemetrySubscribed(Boolean(msg.enabled));
+  } else if (msg.type === "cgs:set-render-paused") {
+    hostRenderPaused = Boolean(msg.paused);
+    try { viewer?.setRenderPaused?.(hostRenderPaused); } catch { /* ignore */ }
+    syncOrbitTrackingLoop();
+    if (!hostRenderPaused && telemetryEnabled && !cancelled && !document.hidden && !telemetryInitialEmitted) {
+      telemetryInitialEmitted = true;
+      emitTelemetrySample();
+    }
   } else if (msg.type === "cgs-export-png") {
     const canvas = viewer?.canvas;
     if (canvas) {
