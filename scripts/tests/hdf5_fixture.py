@@ -293,7 +293,6 @@ def write_fire2_extended_fixture(path: str, mode: str, n_stars: int = 0) -> None
         # Multi-file snapdir_600: shard 0 has header + 0 gas (or half), shard 1 has gas + stars
         os.makedirs(path, exist_ok=True)
         n0 = N_CELLS // 2
-        n1 = N_CELLS - n0
         for s_idx, (lo, hi, has_stars) in enumerate([(0, n0, False), (n0, N_CELLS, n_stars > 0)]):
             sp = os.path.join(path, f"snapshot_600.{s_idx}.hdf5")
             ns = n_stars if has_stars else 0
