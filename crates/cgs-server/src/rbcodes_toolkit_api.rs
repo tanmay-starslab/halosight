@@ -6,18 +6,28 @@
 //!   centroid velocity & `v_90` kinematics, COS/HIRES/UVES/MUSE/JWST instrument presets,
 //!   and canonical `run_rbcodes.py` + BibTeX export.
 
+use crate::{backends_api::BackendExecutionMode, AppState};
 use axum::{
+    extract::State,
     http::StatusCode,
     response::{IntoResponse, Response},
     Json,
 };
 use cgs_core::rbcodes_toolkit::{
-    detect_local_rbcodes_bridge, run_rbcodes_toolkit, RbcodesToolkitRequest, RbcodesToolkitResult,
+    detect_local_rbcodes_bridge_with_python, run_rbcodes_toolkit_with_python,
+    RbcodesToolkitRequest, RbcodesToolkitResult,
 };
 
 /// `GET /api/toolkits/rbcodes/status`
-pub async fn rbcodes_status_handler() -> Response {
-    let res = tokio::task::spawn_blocking(detect_local_rbcodes_bridge).await;
+pub async fn rbcodes_status_handler(State(state): State<AppState>) -> Response {
+    let (python_exe, managed_group) = state
+        .envs
+        .toolkit_python("rbcodes", crate::resolve_python_executable);
+    let isolate_managed = managed_group.is_some();
+    let res = tokio::task::spawn_blocking(move || {
+        detect_local_rbcodes_bridge_with_python(Some(&python_exe), isolate_managed)
+    })
+    .await;
     match res {
         Ok(status) => (StatusCode::OK, Json(status)).into_response(),
         Err(e) => (
@@ -29,9 +39,27 @@ pub async fn rbcodes_status_handler() -> Response {
 }
 
 /// `POST /api/toolkits/rbcodes/run`
-pub async fn rbcodes_run_handler(Json(req): Json<RbcodesToolkitRequest>) -> Response {
+pub async fn rbcodes_run_handler(
+    State(state): State<AppState>,
+    Json(mut req): Json<RbcodesToolkitRequest>,
+) -> Response {
+    match state.backends.mode_for("rbcodes") {
+        BackendExecutionMode::Preview => {
+            req.prefer_python_bridge = false;
+        }
+        BackendExecutionMode::Upstream => {
+            req.prefer_python_bridge = true;
+        }
+        BackendExecutionMode::Auto => {}
+    }
+
+    let (python_exe, managed_group) = state
+        .envs
+        .toolkit_python("rbcodes", crate::resolve_python_executable);
+    let isolate_managed = managed_group.is_some();
+
     let res = tokio::task::spawn_blocking(move || -> Result<RbcodesToolkitResult, String> {
-        run_rbcodes_toolkit(&req)
+        run_rbcodes_toolkit_with_python(&req, Some(&python_exe), isolate_managed)
     })
     .await;
 
@@ -146,6 +174,161 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("rbcodes"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn api_toolkits_rbcodes_rejects_unknown_preset_and_validates_custom_spectrum() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-rbcodes-api-custom-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let state = AppState::new(tmp.clone(), tmp.join("ui"));
+        let app = build_router(state);
+
+        // Unknown preset_id must return 400 BAD_REQUEST instead of silently falling back to cos_ovi_cgm
+        let unknown_req = Request::builder()
+            .method("POST")
+            .uri("/api/toolkits/rbcodes/run")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({ "preset_id": "cos_civ_1548" }).to_string(),
+            ))
+            .unwrap();
+        let unknown_resp = app.clone().oneshot(unknown_req).await.unwrap();
+        assert_eq!(unknown_resp.status(), StatusCode::BAD_REQUEST);
+
+        // Valid custom_spectrum succeeds
+        let lam_center = 1031.9261 * (1.0 + 0.226);
+        let n = 80usize;
+        let wave: Vec<f64> = (0..n)
+            .map(|i| {
+                let v = -350.0 + (i as f64) * (700.0 / (n - 1) as f64);
+                lam_center * (1.0 + v / 299_792.458)
+            })
+            .collect();
+        let flux: Vec<f64> = (0..n)
+            .map(|i| {
+                let v = -350.0 + (i as f64) * (700.0 / (n - 1) as f64);
+                1.0 - 0.6 * (-0.5 * (v / 25.0).powi(2)).exp()
+            })
+            .collect();
+        let error = vec![0.04; n];
+
+        let valid_custom = serde_json::json!({
+            "preset_id": "custom",
+            "rest_wavelength_a": 1031.9261,
+            "f_osc": 0.13254,
+            "z_abs": 0.226,
+            "v_min_kms": -120.0,
+            "v_max_kms": 120.0,
+            "poly_order": 2,
+            "custom_spectrum": {
+                "wavelength_obs_a": wave,
+                "flux": flux,
+                "error": error
+            }
+        });
+        let ok_req = Request::builder()
+            .method("POST")
+            .uri("/api/toolkits/rbcodes/run")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(valid_custom.to_string()))
+            .unwrap();
+        let ok_resp = app.clone().oneshot(ok_req).await.unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+
+        // Invalid custom_spectrum (mismatched lengths, non-positive error, window outside coverage) -> 400
+        for bad_custom in [
+            serde_json::json!({
+                "preset_id": "custom",
+                "custom_spectrum": {
+                    "wavelength_obs_a": [1260.0, 1261.0],
+                    "flux": [1.0, 1.0],
+                    "error": [0.05, 0.05]
+                }
+            }),
+            serde_json::json!({
+                "preset_id": "custom",
+                "rest_wavelength_a": 1031.9261,
+                "z_abs": 0.226,
+                "v_min_kms": -120.0,
+                "v_max_kms": 120.0,
+                "custom_spectrum": {
+                    "wavelength_obs_a": (0..32).map(|i| 1260.0 + i as f64 * 0.2).collect::<Vec<_>>(),
+                    "flux": vec![1.0; 32],
+                    "error": vec![0.0; 32]
+                }
+            }),
+        ] {
+            let bad_req = Request::builder()
+                .method("POST")
+                .uri("/api/toolkits/rbcodes/run")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(bad_custom.to_string()))
+                .unwrap();
+            let bad_resp = app.clone().oneshot(bad_req).await.unwrap();
+            assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn api_toolkits_rbcodes_honors_backend_execution_mode() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-rbcodes-api-mode-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let state = AppState::new(tmp.join("ui"), tmp.join("cache"));
+        let app = build_router(state.clone());
+
+        // Set Preview mode for rbcodes via POST /api/backends/mode
+        let mode_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/backends/mode")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"toolkit":"rbcodes","mode":"preview"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mode_resp.status(), StatusCode::OK);
+        assert_eq!(
+            state.backends.mode_for("rbcodes"),
+            crate::backends_api::BackendExecutionMode::Preview
+        );
+
+        // Even with prefer_python_bridge: true, Preview mode forces native_rust_rbcodes
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/toolkits/rbcodes/run")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "preset_id": "cos_ovi_cgm",
+                    "prefer_python_bridge": true
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let val: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(val["engine_used"], "native_rust_rbcodes");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

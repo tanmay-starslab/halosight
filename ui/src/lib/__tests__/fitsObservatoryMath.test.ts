@@ -204,6 +204,20 @@ describe('fitsObservatoryMath: IRAF zscale Auto-Stretch', () => {
     // z2 must NOT be blown out by the 50,000 core or 300,000 cosmic rays
     assert.ok(zs.z2 < 500, `expected z2 (${zs.z2}) << core peak (50000)`);
   });
+
+  it('collects finite pixels before striding on >90% NaN-masked 2D arrays', () => {
+    const n = 10_000;
+    const sparse = new Array<number | null>(n).fill(Number.NaN);
+    // Place 200 finite pixels clustered contiguously (98% NaN-masked)
+    for (let i = 0; i < 200; i++) {
+      sparse[4000 + i] = i < 180 ? 10 + (i % 20) * 0.2 : 5000 + i * 50;
+    }
+    const zs = computeZScale(sparse, { contrast: 0.25, nSamples: 1000 });
+    assert.equal(zs.nSamples, 200, 'must retain all 200 finite pixels instead of striding NaNs');
+    assert.equal(zs.converged, true);
+    assert.ok(zs.z1 >= 9.0 && zs.z1 <= 12.0, `unexpected z1=${zs.z1}`);
+    assert.ok(zs.z2 < 100, `zscale must clip bright outliers even when 98% NaN-masked, got z2=${zs.z2}`);
+  });
 });
 
 describe('fitsObservatoryMath: DS9 .reg Import & Export', () => {

@@ -1002,6 +1002,7 @@ export class TopHeader {
   }
 
   private applyMenuDom(name: MenuName): void {
+    this.el.classList.toggle('has-open-menu', name !== null);
     this.el.querySelectorAll<HTMLButtonElement>('[data-menu]').forEach((btn) => {
       const isOpen = btn.dataset.menu === name;
       btn.classList.toggle('open', isOpen);

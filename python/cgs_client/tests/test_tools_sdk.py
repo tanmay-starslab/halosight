@@ -2,12 +2,24 @@
 
 from __future__ import annotations
 
+import collections.abc as cabc
 import enum
 import math
 import sys
 import time
 from pathlib import Path
-from typing import Annotated, Dict, List, Literal, Optional, Tuple
+from typing import (
+    Annotated,
+    Dict,
+    List,
+    Literal,
+    Mapping as TypingMapping,
+    Optional,
+    Sequence as TypingSequence,
+    Set,
+    Tuple,
+    Union,
+)
 
 import pytest
 
@@ -497,3 +509,178 @@ def test_wave72c_set_frozenset_coercion_and_py_typed_marker() -> None:
 
     res = reg.call("collect_sets", {"nums": [3, 1, 2, 1], "tags": ["b", "a", "b"]})
     assert res == {"nums": [1, 2, 3], "tags": ["a", "b"]}
+
+
+def test_r12_sequence_mapping_schema_validation_and_coercion() -> None:
+    reg = ToolRegistry()
+
+    @halosight_tool(registry=reg)
+    def seq_map_tool(
+        t_seq: TypingSequence[int],
+        abc_seq: cabc.Sequence[_IonChoice],
+        t_map: TypingMapping[str, float],
+        abc_map: cabc.Mapping[str, _IonChoice],
+        either: Union[int, TypingSequence[int]],
+        bare_seq: TypingSequence,  # type: ignore[type-arg]
+        bare_map: cabc.Mapping,  # type: ignore[type-arg]
+    ) -> Dict[str, object]:
+        return {
+            "t_seq": list(t_seq),
+            "abc_seq": [i.name for i in abc_seq],
+            "t_map": dict(t_map),
+            "abc_map": {k: v.name for k, v in abc_map.items()},
+            "either": either if isinstance(either, int) else list(either),
+            "bare_seq": list(bare_seq),
+            "bare_map": dict(bare_map),
+        }
+
+    spec = reg.get("seq_map_tool")
+    assert spec is not None
+    props = spec.input_schema["properties"]
+    assert props["t_seq"] == {"type": "array", "items": {"type": "integer"}}
+    assert props["abc_seq"] == {"type": "array", "items": {"enum": ["OVI", "CIV", "HI"], "type": "string"}}
+    assert props["t_map"] == {"type": "object", "additionalProperties": {"type": "number"}}
+    assert props["abc_map"] == {
+        "type": "object",
+        "additionalProperties": {"enum": ["OVI", "CIV", "HI"], "type": "string"},
+    }
+    assert props["either"] == {
+        "anyOf": [{"type": "integer"}, {"type": "array", "items": {"type": "integer"}}]
+    }
+    assert props["bare_seq"] == {"type": "array"}
+    assert props["bare_map"] == {"type": "object"}
+
+    out = reg.call(
+        "seq_map_tool",
+        {
+            "t_seq": [1, 2, 3],
+            "abc_seq": ["OVI", "HI"],
+            "t_map": {"z": 0.25},
+            "abc_map": {"primary": "CIV"},
+            "either": [4, 5],
+            "bare_seq": ["a", 1],
+            "bare_map": {"k": "v"},
+        },
+    )
+    assert out["abc_seq"] == ["OVI", "HI"]
+    assert out["abc_map"] == {"primary": "CIV"}
+    assert out["either"] == [4, 5]
+
+    with pytest.raises(ToolValidationError):
+        reg.call(
+            "seq_map_tool",
+            {
+                "t_seq": ["bad"],
+                "abc_seq": ["OVI"],
+                "t_map": {"z": 0.25},
+                "abc_map": {"p": "HI"},
+                "either": 1,
+                "bare_seq": [],
+                "bare_map": {},
+            },
+        )
+    with pytest.raises(ToolValidationError):
+        reg.call(
+            "seq_map_tool",
+            {
+                "t_seq": [1],
+                "abc_seq": ["OVI"],
+                "t_map": {"z": "not-a-float"},
+                "abc_map": {"p": "HI"},
+                "either": 1,
+                "bare_seq": [],
+                "bare_map": {},
+            },
+        )
+    with pytest.raises(ToolValidationError):
+        reg.call(
+            "seq_map_tool",
+            {
+                "t_seq": [1],
+                "abc_seq": ["OVI"],
+                "t_map": {"z": 1.0},
+                "abc_map": {"p": "HI"},
+                "either": "invalid-union-value",
+                "bare_seq": [],
+                "bare_map": {},
+            },
+        )
+    with pytest.raises(ToolValidationError):
+        reg.call(
+            "seq_map_tool",
+            {
+                "t_seq": [1],
+                "abc_seq": ["OVI"],
+                "t_map": {"z": 1.0},
+                "abc_map": {"p": "HI"},
+                "either": ["bad-item"],
+                "bare_seq": [],
+                "bare_map": {},
+            },
+        )
+
+
+def test_r12_annotated_union_container_coercion_and_empty_name_rejected() -> None:
+    reg = ToolRegistry()
+
+    @halosight_tool(registry=reg)
+    def annotated_union_tool(
+        pair: Optional[Annotated[Tuple[int, _IonChoice], "Optional tuple with enum"]] = None,
+        ions: Optional[Annotated[List[_IonChoice], "Optional ion list"]] = None,
+        ion_set: Optional[Annotated[Set[_IonChoice], "Optional ion set"]] = None,
+        ion_map: Optional[Annotated[Dict[str, _IonChoice], "Optional ion mapping"]] = None,
+    ) -> Dict[str, object]:
+        assert pair is None or (isinstance(pair, tuple) and isinstance(pair[1], _IonChoice))
+        assert ions is None or all(isinstance(i, _IonChoice) for i in ions)
+        assert ion_set is None or (isinstance(ion_set, set) and all(isinstance(i, _IonChoice) for i in ion_set))
+        assert ion_map is None or all(isinstance(v, _IonChoice) for v in ion_map.values())
+        return {
+            "pair": [pair[0], pair[1].name] if pair is not None else None,
+            "ions": [i.name for i in ions] if ions is not None else None,
+            "ion_set": sorted(i.name for i in ion_set) if ion_set is not None else None,
+            "ion_map": {k: v.name for k, v in ion_map.items()} if ion_map is not None else None,
+        }
+
+    out = reg.call(
+        "annotated_union_tool",
+        {
+            "pair": [7, "OVI"],
+            "ions": ["CIV", "HI"],
+            "ion_set": ["HI", "OVI", "HI"],
+            "ion_map": {"a": "CIV"},
+        },
+    )
+    assert out == {
+        "pair": [7, "OVI"],
+        "ions": ["CIV", "HI"],
+        "ion_set": ["HI", "OVI"],
+        "ion_map": {"a": "CIV"},
+    }
+
+    with pytest.raises(ToolRegistrationError):
+        @halosight_tool(name="", registry=reg)
+        def empty_name_tool() -> dict:
+            return {}
+
+    with pytest.raises(ToolRegistrationError):
+        @halosight_tool(name="   ", registry=reg)
+        def blank_name_tool() -> dict:
+            return {}
+
+
+def test_r12_pep604_union_string_annotations_work_on_all_pythons() -> None:
+    reg = ToolRegistry()
+
+    @halosight_tool(registry=reg)
+    def pep604_tool(x: "int | str", ions: "list[_IonChoice] | None" = None) -> dict:
+        return {
+            "x": x,
+            "ions": [i.name for i in ions] if ions is not None else None,
+        }
+
+    spec = reg.get("pep604_tool")
+    assert spec is not None
+    assert spec.input_schema["properties"]["x"] == {"anyOf": [{"type": "integer"}, {"type": "string"}]}
+    assert reg.call("pep604_tool", {"x": 5, "ions": ["OVI"]}) == {"x": 5, "ions": ["OVI"]}
+    with pytest.raises(ToolValidationError):
+        reg.call("pep604_tool", {"x": 3.5})
