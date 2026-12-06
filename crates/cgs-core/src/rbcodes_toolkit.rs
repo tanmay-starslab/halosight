@@ -26,9 +26,11 @@
 //!   resolving powers, LSF Gaussian convolution, and curated CGM/IGM transitions.
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::f64::consts::PI;
+use std::path::PathBuf;
 use std::process::Command;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Speed of light in km/s.
@@ -38,6 +40,15 @@ pub const C_KMS: f64 = 299_792.458;
 /// `m_e c / (pi e^2) = 3.768e14 cm^-2 (km/s)^-1` when `lambda_0` is in Angstroms.
 pub const AODM_CONSTANT: f64 = 3.768_094_2e14;
 
+/// Curated CGM/IGM preset identifiers supported by `RbcodesToolkitRequest::from_preset`.
+pub const VALID_PRESET_IDS: &[&str] = &[
+    "cos_ovi_cgm",
+    "hires_mgii_outflow",
+    "uves_civ_highz",
+    "muse_mgii_downbarrel",
+    "jwst_hi_lya_highz",
+];
+
 const MAX_POLY_ORDER: usize = 6;
 const MAX_CLIP_ITERS: usize = 20;
 const MIN_CUSTOM_PIXELS: usize = 16;
@@ -46,8 +57,35 @@ const MAX_PRESET_ID_LEN: usize = 64;
 const MAX_COMPONENTS: usize = 6;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const BRIDGE_CACHE_TTL: Duration = Duration::from_secs(60);
+const MAX_CONCURRENT_BRIDGE_PROCS: usize = 4;
 
-static BRIDGE_CACHE: OnceLock<Mutex<Option<(Instant, RbcodesBridgeStatus)>>> = OnceLock::new();
+type BridgeCacheMap = HashMap<(String, bool), (Instant, RbcodesBridgeStatus)>;
+static BRIDGE_CACHE: OnceLock<Mutex<BridgeCacheMap>> = OnceLock::new();
+static BRIDGE_CONCURRENCY: OnceLock<(Mutex<usize>, Condvar)> = OnceLock::new();
+
+struct BridgeConcurrencyGuard;
+
+impl BridgeConcurrencyGuard {
+    fn acquire() -> Self {
+        let (lock, cvar) = BRIDGE_CONCURRENCY.get_or_init(|| (Mutex::new(0), Condvar::new()));
+        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while *active >= MAX_CONCURRENT_BRIDGE_PROCS {
+            active = cvar.wait(active).unwrap_or_else(|e| e.into_inner());
+        }
+        *active += 1;
+        Self
+    }
+}
+
+impl Drop for BridgeConcurrencyGuard {
+    fn drop(&mut self) {
+        if let Some((lock, cvar)) = BRIDGE_CONCURRENCY.get() {
+            let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *active = active.saturating_sub(1);
+            cvar.notify_one();
+        }
+    }
+}
 
 /// Orthogonal polynomial basis for continuum fitting.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -706,6 +744,13 @@ fn validate_transition_name(s: &str) -> Result<(), String> {
 
 fn validate_request(req: &RbcodesToolkitRequest) -> Result<(), String> {
     validate_safe_slug(&req.preset_id, "preset_id")?;
+    if req.preset_id != "custom" && !VALID_PRESET_IDS.contains(&req.preset_id.as_str()) {
+        return Err(format!(
+            "Unknown preset_id '{}'. Valid presets: {}, custom",
+            req.preset_id,
+            VALID_PRESET_IDS.join(", ")
+        ));
+    }
     validate_transition_name(&req.transition_name)?;
 
     if !req.rest_wavelength_a.is_finite()
@@ -937,9 +982,9 @@ fn convolve_lsf_gaussian(flux: &[f64], dv_kms: f64, fwhm_kms: f64) -> Vec<f64> {
     if sigma_pix < 0.25 || n < 5 {
         return flux.to_vec();
     }
-    let hw = (4.0 * sigma_pix).ceil().clamp(1.0, 40.0) as usize;
+    let hw = (4.0 * sigma_pix).ceil().clamp(1.0, 128.0) as usize;
     let klen = 2 * hw + 1;
-    let mut kernel = [0.0_f64; 81];
+    let mut kernel = [0.0_f64; 257];
     let inv_sigma = 1.0 / sigma_pix;
     kernel[hw] = 1.0;
     let mut ksum = 1.0;
@@ -1466,31 +1511,33 @@ fn measure_ew_aodm_kinematics(
     }
     let v_centroid_err_kms = cent_err_var.sqrt().min((v_max_kms - v_min_kms).abs());
 
-    // Cumulative optical depth percentiles via O(log N) binary search
+    // Cumulative optical depth percentiles via O(log N) binary search on pixel edges:
+    // cum_tau[k] is the cumulative integral up to the right edge of pixel k (vel[i] + 0.5*dv_i),
+    // and c0 = cum_tau[k - 1] (or 0 for k == 0) is the integral up to its left edge (vel[i] - 0.5*dv_i).
     let total_tau = running_tau;
 
     let interp_percentile = |frac: f64| -> f64 {
         if win_indices.is_empty() || total_tau <= 1e-12 {
             return 0.5 * (v_min_kms + v_max_kms);
         }
-        let target = frac * total_tau;
+        let target = (frac * total_tau).clamp(0.0, total_tau);
         let k = cum_tau.partition_point(|&c| c < target);
         if k >= cum_tau.len() {
-            return vel[*win_indices.last().unwrap()];
+            let last_idx = *win_indices.last().unwrap();
+            let dv_last = velocity_step_at(vel, last_idx);
+            return vel[last_idx] + 0.5 * dv_last;
         }
-        if k == 0 {
-            return vel[win_indices[0]];
-        }
-        let c0 = cum_tau[k - 1];
+        let c0 = if k == 0 { 0.0 } else { cum_tau[k - 1] };
         let c1 = cum_tau[k];
         let t = if (c1 - c0).abs() > 1e-12 {
             ((target - c0) / (c1 - c0)).clamp(0.0, 1.0)
         } else {
             0.5
         };
-        let v0 = vel[win_indices[k - 1]];
-        let v1 = vel[win_indices[k]];
-        v0 + t * (v1 - v0)
+        let idx = win_indices[k];
+        let dv_i = velocity_step_at(vel, idx);
+        let v_left = vel[idx] - 0.5 * dv_i;
+        v_left + t * dv_i
     };
 
     let v_05_kms = interp_percentile(0.05);
@@ -1603,9 +1650,10 @@ fn generate_run_rbcodes_py_with_spectrum(
     raw_flux: &[f64],
     raw_error: &[f64],
 ) -> String {
-    let basis_name = match req.continuum_basis {
-        ContinuumBasis::Legendre => "legendre",
-        ContinuumBasis::Chebyshev => "chebyshev",
+    let basis_note = if req.continuum_basis == ContinuumBasis::Chebyshev {
+        "# Note: HaloSight Analytical Preview used Chebyshev; rbcodes 3.x non-interactive\n# fit_continuum uses Legendre polynomials (Legendre=<order>).\n"
+    } else {
+        ""
     };
     let wave_py = format_py_float_array(wave, 5);
     let flux_py = format_py_float_array(raw_flux, 6);
@@ -1640,20 +1688,20 @@ spec.slice_spec(
     use_vel=True,
 )
 
-# 3. Fit continuum with {basis} polynomial (order={order}) & sigma-clipping
-spec.fit_continuum(
+# 3. Fit continuum with Legendre polynomial (degree={order}) & weights (rbcodes 3.x API)
+{basis_note}spec.fit_continuum(
     mask=[{vmin:.1}, {vmax:.1}],
-    order={order},
+    Legendre={order},
     use_weights=True,
-    legendre={is_legendre},
 )
 
 # 4. Measure rest-frame equivalent width W_r, AODM log10(N), centroid velocity, and v_90
+# Note: rbcodes 3.x compute_EW draws f_osc from its built-in atomic line list
+# (requested f_osc = {fosc:.5}; inspect spec.fval after compute_EW if using custom f_osc).
 spec.compute_EW(
     {lam:.4},
     vmin={vmin:.1},
     vmax={vmax:.1},
-    f0={fosc:.5},
     SNR=True,
 )
 
@@ -1673,13 +1721,8 @@ print(f"v_90      = {{getattr(spec, 'v90', np.nan):.1f}} km/s")
         flux_py = flux_py,
         err_py = err_py,
         half_w = req.slice_half_width_kms,
-        basis = basis_name,
+        basis_note = basis_note,
         order = req.poly_order,
-        is_legendre = if req.continuum_basis == ContinuumBasis::Legendre {
-            "True"
-        } else {
-            "False"
-        },
         vmin = req.v_min_kms,
         vmax = req.v_max_kms,
     )
@@ -1717,39 +1760,124 @@ pub fn rbcodes_bibtex() -> String {
     .to_string()
 }
 
+/// Resolve the default Python executable when no managed env path is supplied by the caller.
+/// Checks `CGS_PYTHON`, active `VIRTUAL_ENV`, active `CONDA_PREFIX`, then falls back to `python3`.
+fn resolve_default_python_executable() -> String {
+    if let Ok(explicit) = std::env::var("CGS_PYTHON") {
+        let trimmed = explicit.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    for env_var in ["VIRTUAL_ENV", "CONDA_PREFIX"] {
+        if let Ok(prefix) = std::env::var(env_var) {
+            let trimmed = prefix.trim();
+            if !trimmed.is_empty() {
+                let candidate = PathBuf::from(trimmed).join("bin").join("python");
+                if candidate.is_file() {
+                    return candidate.to_string_lossy().into_owned();
+                }
+                let candidate3 = PathBuf::from(trimmed).join("bin").join("python3");
+                if candidate3.is_file() {
+                    return candidate3.to_string_lossy().into_owned();
+                }
+            }
+        }
+    }
+    "python3".to_string()
+}
+
+/// Scrub sensitive credentials from subprocess environments and, when running inside a
+/// managed `uv` environment, isolate Python from host `PYTHONPATH` / user-site packages.
+fn prepare_rbcodes_subprocess(cmd: &mut Command, isolate_managed_env: bool) {
+    const SECRET_KEYS: &[&str] = &[
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
+        "GEMINI_API_KEY",
+        "GOOGLE_API_KEY",
+        "MISTRAL_API_KEY",
+        "OPENROUTER_API_KEY",
+        "GITHUB_TOKEN",
+        "GH_TOKEN",
+        "AWS_SECRET_ACCESS_KEY",
+        "AWS_SESSION_TOKEN",
+        "CGS_API_TOKEN",
+        "CGS_AUTH_TOKEN",
+        "DATABASE_URL",
+    ];
+    for key in SECRET_KEYS {
+        cmd.env_remove(key);
+    }
+    if isolate_managed_env {
+        for var in [
+            "PYTHONPATH",
+            "PYTHONHOME",
+            "PYTHONSTARTUP",
+            "PYTHONUSERBASE",
+        ] {
+            cmd.env_remove(var);
+        }
+        cmd.env("PYTHONNOUSERSITE", "1");
+    }
+}
+
 /// Probe local Python environment for optional `rbcodes` / `linetools` / `astropy` / `scipy` bridge.
 /// Cached for 60s and strictly bounded in timeout and output bytes via `subprocess_probe`.
 /// Never exposes raw host filesystem paths.
 pub fn detect_local_rbcodes_bridge() -> RbcodesBridgeStatus {
-    let cache = BRIDGE_CACHE.get_or_init(|| Mutex::new(None));
+    detect_local_rbcodes_bridge_with_python(None, false)
+}
+
+/// Probe a specific Python executable (e.g. HaloSight's managed `cgm` env) for `rbcodes`.
+/// Cached per `(python_exe, isolate_managed_env)` for 60s. Never exposes raw host paths.
+pub fn detect_local_rbcodes_bridge_with_python(
+    python_exe: Option<&str>,
+    isolate_managed_env: bool,
+) -> RbcodesBridgeStatus {
+    let resolved_py = python_exe
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .unwrap_or_else(resolve_default_python_executable);
+    let cache_key = (resolved_py.clone(), isolate_managed_env);
+
+    let cache = BRIDGE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
     if let Ok(guard) = cache.lock() {
-        if let Some((ts, ref cached)) = *guard {
+        if let Some((ts, cached)) = guard.get(&cache_key) {
             if ts.elapsed() < BRIDGE_CACHE_TTL {
                 return cached.clone();
             }
         }
     }
 
-    let status = probe_local_rbcodes_uncached();
+    let status = probe_local_rbcodes_uncached_for(&resolved_py, isolate_managed_env);
     if let Ok(mut guard) = cache.lock() {
-        *guard = Some((Instant::now(), status.clone()));
+        guard.insert(cache_key, (Instant::now(), status.clone()));
     }
     status
 }
 
-fn probe_local_rbcodes_uncached() -> RbcodesBridgeStatus {
+/// Uncached probe against a specific Python executable. Requires `import rbcodes` and
+/// `from rbcodes.GUIs.rb_spec import rb_spec` to succeed before reporting `rbcodes` ready.
+pub fn probe_local_rbcodes_uncached_for(
+    python_exe: &str,
+    isolate_managed_env: bool,
+) -> RbcodesBridgeStatus {
     let probe_script = r#"
 import importlib.util, json
 def has(pkg):
     return importlib.util.find_spec(pkg) is not None
 rb_ver = None
-rb_ok = has("rbcodes")
-if rb_ok:
+rb_ok = False
+if has("rbcodes"):
     try:
         import rbcodes
+        from rbcodes.GUIs.rb_spec import rb_spec  # noqa: F401
         rb_ver = getattr(rbcodes, "__version__", "installed")
+        rb_ok = True
     except Exception:
-        rb_ver = "installed"
+        rb_ok = False
+        rb_ver = None
 print(json.dumps({
     "rbcodes": rb_ok,
     "rbcodes_version": rb_ver,
@@ -1759,8 +1887,9 @@ print(json.dumps({
 }))
 "#;
 
-    let mut cmd = Command::new("python3");
+    let mut cmd = Command::new(python_exe);
     cmd.args(["-c", probe_script]);
+    prepare_rbcodes_subprocess(&mut cmd, isolate_managed_env);
 
     let probed = crate::subprocess_probe::run_bounded_command_timeout(
         &mut cmd,
@@ -1773,15 +1902,19 @@ print(json.dumps({
         if output.status.success() {
             if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&output.stdout) {
                 let rbcodes_ok = val["rbcodes"].as_bool().unwrap_or(false);
-                let rbcodes_ver = val["rbcodes_version"].as_str().map(ToOwned::to_owned);
+                let rbcodes_ver = if rbcodes_ok {
+                    val["rbcodes_version"].as_str().map(ToOwned::to_owned)
+                } else {
+                    None
+                };
                 let linetools_ok = val["linetools"].as_bool().unwrap_or(false);
                 let astropy_ok = val["astropy"].as_bool().unwrap_or(false);
                 let scipy_ok = val["scipy"].as_bool().unwrap_or(false);
                 return RbcodesBridgeStatus {
                     toolkit: "rbcodes".to_string(),
                     native_available: true,
-                    native_engine_label: "Instant Rust rbcodes Continuum/AODM/v90 Engine"
-                        .to_string(),
+                    native_engine_label:
+                        "Analytical Preview (Rust rbcodes Continuum/AODM/v90 Engine)".to_string(),
                     python_bridge_available: rbcodes_ok,
                     rbcodes_installed: rbcodes_ok,
                     rbcodes_version: rbcodes_ver,
@@ -1791,10 +1924,10 @@ print(json.dumps({
                     install_command: "pip install git+https://github.com/rongmon/rbcodes.git"
                         .to_string(),
                     notes: if rbcodes_ok {
-                        "Local Python rbcodes bridge detected alongside native Rust engine."
+                        "Local Python rbcodes bridge detected alongside Rust Analytical Preview."
                             .to_string()
                     } else {
-                        "Running on Instant Rust rbcodes engine (install rongmon/rbcodes for optional Python bridge)."
+                        "Running on Rust Analytical Preview (install rongmon/rbcodes in the managed cgm environment for upstream Python execution)."
                             .to_string()
                     },
                 };
@@ -1805,7 +1938,8 @@ print(json.dumps({
     RbcodesBridgeStatus {
         toolkit: "rbcodes".to_string(),
         native_available: true,
-        native_engine_label: "Instant Rust rbcodes Continuum/AODM/v90 Engine".to_string(),
+        native_engine_label: "Analytical Preview (Rust rbcodes Continuum/AODM/v90 Engine)"
+            .to_string(),
         python_bridge_available: false,
         rbcodes_installed: false,
         rbcodes_version: None,
@@ -1813,7 +1947,7 @@ print(json.dumps({
         astropy_installed: false,
         scipy_installed: false,
         install_command: "pip install git+https://github.com/rongmon/rbcodes.git".to_string(),
-        notes: "Running on Instant Rust rbcodes engine (Python rbcodes bridge not installed)."
+        notes: "Running on Rust Analytical Preview (Python rbcodes bridge not installed)."
             .to_string(),
     }
 }
@@ -1826,6 +1960,12 @@ struct PythonRbcodesBridgeOutput {
     log_n_aodm_err: f64,
     v_centroid_kms: Option<f64>,
     v_90_kms: Option<f64>,
+    #[serde(default)]
+    v_05_kms: Option<f64>,
+    #[serde(default)]
+    v_50_kms: Option<f64>,
+    #[serde(default)]
+    v_95_kms: Option<f64>,
     /// Oscillator strength rbcodes took from its own line list (it ignores the request's f).
     fval: Option<f64>,
     /// Rest wavelength (A) of the line-list transition rbcodes matched with method='closest'.
@@ -1861,12 +2001,17 @@ fn rbcodes_log_n_usable(fval: Option<f64>, f_osc: f64, log_n: f64) -> bool {
 
 /// Attempt to execute the local Python `rbcodes` bridge on the exact analyzed spectrum.
 /// Returns `Some(output)` only when `rbcodes` runs cleanly and produces finite measurements.
+/// Enforces bounded concurrency (`MAX_CONCURRENT_BRIDGE_PROCS`), secret scrubbing, and
+/// managed-env isolation.
 fn try_run_python_rbcodes_bridge(
     req: &RbcodesToolkitRequest,
     wave: &[f64],
     raw_flux: &[f64],
     raw_error: &[f64],
+    python_exe: &str,
+    isolate_managed_env: bool,
 ) -> Option<PythonRbcodesBridgeOutput> {
+    let _slot = BridgeConcurrencyGuard::acquire();
     let payload = serde_json::json!({
         "wave": wave,
         "flux": raw_flux,
@@ -1930,14 +2075,18 @@ out = {
     "log_n_aodm_err": float(spec.logN_e),
     "v_centroid_kms": opt_finite(getattr(spec, "vel_centroid", None)),
     "v_90_kms": opt_finite(getattr(spec, "v90", None)),
+    "v_05_kms": opt_finite(getattr(spec, "v05", None)),
+    "v_50_kms": opt_finite(getattr(spec, "v50", None)),
+    "v_95_kms": opt_finite(getattr(spec, "v95", None)),
     "fval": opt_finite(getattr(spec, "fval", None)),
     "trans_wave": opt_finite(getattr(spec, "trans_wave", None)),
 }
 print(json.dumps(out))
 "#;
 
-    let mut cmd = Command::new("python3");
+    let mut cmd = Command::new(python_exe);
     cmd.args(["-c", bridge_script]);
+    prepare_rbcodes_subprocess(&mut cmd, isolate_managed_env);
 
     let probed = crate::subprocess_probe::run_bounded_command_with_stdin_timeout(
         &mut cmd,
@@ -1968,6 +2117,16 @@ print(json.dumps(out))
 /// computes rest-frame equivalent width `W_r`, AODM column density `log10 N`, centroid velocity,
 /// and `v_90` kinematics, and exports canonical `run_rbcodes.py` + BibTeX.
 pub fn run_rbcodes_toolkit(req: &RbcodesToolkitRequest) -> Result<RbcodesToolkitResult, String> {
+    run_rbcodes_toolkit_with_python(req, None, false)
+}
+
+/// Run the Dual-Engine rbcodes CGM spectroscopy toolkit using an explicit Python executable
+/// (e.g. HaloSight's managed `cgm` uv environment) when `req.prefer_python_bridge` is enabled.
+pub fn run_rbcodes_toolkit_with_python(
+    req: &RbcodesToolkitRequest,
+    python_exe: Option<&str>,
+    isolate_managed_env: bool,
+) -> Result<RbcodesToolkitResult, String> {
     validate_request(req)?;
 
     let (wave, raw_flux, raw_error) = if let Some(custom) = &req.custom_spectrum {
@@ -2035,39 +2194,81 @@ pub fn run_rbcodes_toolkit(req: &RbcodesToolkitRequest) -> Result<RbcodesToolkit
     );
 
     let mut engine_used = "native_rust_rbcodes".to_string();
-    if req.prefer_python_bridge
-        && req.continuum_basis == ContinuumBasis::Legendre
-        && detect_local_rbcodes_bridge().rbcodes_installed
-    {
-        if let Some(py_out) = try_run_python_rbcodes_bridge(req, &wave, &raw_flux, &raw_error)
-            .filter(|o| rbcodes_line_matches(o.trans_wave, req.rest_wavelength_a, &velocity_kms))
+    if req.prefer_python_bridge && req.continuum_basis == ContinuumBasis::Legendre {
+        let resolved_py = python_exe
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(resolve_default_python_executable);
+        if detect_local_rbcodes_bridge_with_python(Some(&resolved_py), isolate_managed_env)
+            .rbcodes_installed
         {
-            measurements.ew_rest_a = sanitize_finite(py_out.ew_rest_a, measurements.ew_rest_a);
-            measurements.ew_rest_err_a =
-                sanitize_finite(py_out.ew_rest_err_a.abs(), measurements.ew_rest_err_a);
-            measurements.ew_rest_ma = measurements.ew_rest_a * 1_000.0;
-            measurements.ew_rest_err_ma = measurements.ew_rest_err_a * 1_000.0;
-            measurements.ew_rest_3sigma_ma = 3.0 * measurements.ew_rest_err_ma;
-            measurements.ew_snr = if measurements.ew_rest_err_a > 1e-12 {
-                measurements.ew_rest_a / measurements.ew_rest_err_a
-            } else {
-                0.0
-            };
-            // rb_spec.compute_EW uses the f-value of the nearest line in its own list, so its
-            // column density only matches the request when that f-value equals req.f_osc.
-            if rbcodes_log_n_usable(py_out.fval, req.f_osc, py_out.log_n_aodm) {
-                measurements.log_n_aodm =
-                    sanitize_finite(py_out.log_n_aodm, measurements.log_n_aodm);
-                measurements.log_n_aodm_err =
-                    sanitize_finite(py_out.log_n_aodm_err.abs(), measurements.log_n_aodm_err);
+            if let Some(py_out) = try_run_python_rbcodes_bridge(
+                req,
+                &wave,
+                &raw_flux,
+                &raw_error,
+                &resolved_py,
+                isolate_managed_env,
+            )
+            .filter(|o| rbcodes_line_matches(o.trans_wave, req.rest_wavelength_a, &velocity_kms))
+            {
+                measurements.ew_rest_a = sanitize_finite(py_out.ew_rest_a, measurements.ew_rest_a);
+                measurements.ew_rest_err_a =
+                    sanitize_finite(py_out.ew_rest_err_a.abs(), measurements.ew_rest_err_a);
+                measurements.ew_rest_ma = measurements.ew_rest_a * 1_000.0;
+                measurements.ew_rest_err_ma = measurements.ew_rest_err_a * 1_000.0;
+                measurements.ew_rest_3sigma_ma = 3.0 * measurements.ew_rest_err_ma;
+                measurements.ew_snr = if measurements.ew_rest_err_a > 1e-12 {
+                    measurements.ew_rest_a / measurements.ew_rest_err_a
+                } else {
+                    0.0
+                };
+                // rb_spec.compute_EW uses the f-value of the nearest line in its own list, so its
+                // column density only matches the request when that f-value equals req.f_osc.
+                // Synchronize linear col_density_aodm_cm2 and its uncertainty with log_n_aodm.
+                if rbcodes_log_n_usable(py_out.fval, req.f_osc, py_out.log_n_aodm) {
+                    measurements.log_n_aodm =
+                        sanitize_finite(py_out.log_n_aodm, measurements.log_n_aodm);
+                    measurements.log_n_aodm_err =
+                        sanitize_finite(py_out.log_n_aodm_err.abs(), measurements.log_n_aodm_err);
+                    let col_n = 10.0_f64.powf(measurements.log_n_aodm);
+                    measurements.col_density_aodm_cm2 =
+                        sanitize_finite(col_n, measurements.col_density_aodm_cm2);
+                    measurements.col_density_aodm_err_cm2 = sanitize_finite(
+                        col_n * std::f64::consts::LN_10 * measurements.log_n_aodm_err,
+                        measurements.col_density_aodm_err_cm2,
+                    );
+                }
+                if let Some(vc) = py_out.v_centroid_kms {
+                    measurements.v_centroid_kms =
+                        sanitize_finite(vc, measurements.v_centroid_kms);
+                }
+                if let Some(v50) = py_out.v_50_kms {
+                    measurements.v_50_kms = sanitize_finite(v50, measurements.v_50_kms);
+                }
+                if let (Some(v05), Some(v95)) = (py_out.v_05_kms, py_out.v_95_kms) {
+                    measurements.v_05_kms = sanitize_finite(v05, measurements.v_05_kms);
+                    measurements.v_95_kms = sanitize_finite(v95, measurements.v_95_kms);
+                    measurements.v_90_kms =
+                        (measurements.v_95_kms - measurements.v_05_kms).max(0.0);
+                } else if let Some(v90) = py_out.v_90_kms {
+                    let v90_clean = sanitize_finite(v90.max(0.0), measurements.v_90_kms);
+                    let mid = 0.5 * (measurements.v_05_kms + measurements.v_95_kms);
+                    measurements.v_90_kms = v90_clean;
+                    measurements.v_05_kms = mid - 0.5 * v90_clean;
+                    measurements.v_95_kms = mid + 0.5 * v90_clean;
+                }
+                measurements.v_asymmetry = if measurements.v_90_kms > 1e-6 {
+                    ((measurements.v_95_kms + measurements.v_05_kms
+                        - 2.0 * measurements.v_50_kms)
+                        / measurements.v_90_kms)
+                        .clamp(-1.0, 1.0)
+                } else {
+                    0.0
+                };
+                engine_used = "python_rbcodes_bridge".to_string();
             }
-            if let Some(vc) = py_out.v_centroid_kms {
-                measurements.v_centroid_kms = sanitize_finite(vc, measurements.v_centroid_kms);
-            }
-            if let Some(v90) = py_out.v_90_kms {
-                measurements.v_90_kms = sanitize_finite(v90.max(0.0), measurements.v_90_kms);
-            }
-            engine_used = "python_rbcodes_bridge".to_string();
         }
     }
 
@@ -2434,8 +2635,45 @@ mod tests {
         let req = RbcodesToolkitRequest::default();
         let script = generate_run_rbcodes_py(&req);
         assert!(!script.is_empty());
-        assert!(script.contains("rbcodes"));
-        assert!(script.contains("import"));
+        assert!(script.contains("from rbcodes.GUIs.rb_spec import rb_spec"));
+        assert!(script.contains(&format!("Legendre={}", req.poly_order)));
+        assert!(
+            !script.contains("order="),
+            "run_rbcodes.py must not emit legacy order= kwarg"
+        );
+        assert!(
+            !script.contains("legendre="),
+            "run_rbcodes.py must not emit lowercase legendre= kwarg"
+        );
+        assert!(
+            !script.contains("f0="),
+            "run_rbcodes.py must not emit invalid f0= kwarg to compute_EW"
+        );
+
+        let mut cheb_req = RbcodesToolkitRequest::default();
+        cheb_req.continuum_basis = ContinuumBasis::Chebyshev;
+        let cheb_script = generate_run_rbcodes_py(&cheb_req);
+        assert!(cheb_script.contains("Chebyshev"));
+        assert!(cheb_script.contains("Legendre="));
+
+        // Verify valid Python syntax via py_compile if python3 is available
+        let tmp_py = std::env::temp_dir().join(format!(
+            "cgs-rbcodes-syntax-{}.py",
+            std::process::id()
+        ));
+        if std::fs::write(&tmp_py, &script).is_ok() {
+            if let Ok(out) = Command::new("python3")
+                .args(["-m", "py_compile", tmp_py.to_str().unwrap_or("")])
+                .output()
+            {
+                assert!(
+                    out.status.success(),
+                    "run_rbcodes.py failed py_compile: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            let _ = std::fs::remove_file(&tmp_py);
+        }
     }
 
     #[test]
@@ -2594,7 +2832,7 @@ mod tests {
         }
 
         // 2. End-to-end synthetic spectrum + fused AODM/EW/SNR parity check
-        let req = RbcodesToolkitRequest::from_preset("cos_ovi_1032");
+        let req = RbcodesToolkitRequest::from_preset("cos_ovi_cgm");
         let res = run_rbcodes_toolkit(&req).expect("rbcodes batch53 parity run");
         assert!(res.measurements.ew_rest_ma.is_finite() && res.measurements.ew_rest_ma > 0.0);
         assert!(res.measurements.log_n_aodm.is_finite());
@@ -2663,5 +2901,210 @@ mod tests {
             assert!(rel(res.measurements.measured_snr, snr_ref) <= 1.0e-12, "SNR mismatch in {preset_id}");
             assert!(res.measurements.v_90_kms >= 0.0 && res.measurements.v_90_kms.is_finite());
         }
+    }
+
+    #[test]
+    fn r14_symmetric_profile_percentiles_have_zero_half_pixel_bias() {
+        // Test both COS (dv = 2.5 km/s) and JWST (dv = 18.0 km/s) symmetric grids centered at v = 0.
+        for (label, dv, half_n) in [("cos", 2.5_f64, 80_i32), ("jwst", 18.0_f64, 15_i32)] {
+            let vel: Vec<f64> = (-half_n..=half_n).map(|k| (k as f64) * dv).collect();
+            let sigma = 20.0_f64;
+            let norm_flux: Vec<f64> = vel
+                .iter()
+                .map(|&v| (-1.2 * (-0.5 * (v / sigma).powi(2)).exp()).exp())
+                .collect();
+            let norm_err = vec![0.01; vel.len()];
+            let mask: Vec<bool> = vel.iter().map(|&v| v.abs() > 150.0).collect();
+
+            let (meas, _, _) = measure_ew_aodm_kinematics(
+                &vel, &norm_flux, &norm_err, &mask, 1215.6701, 0.4164, -150.0, 150.0,
+            );
+            assert!(
+                meas.v_50_kms.abs() < 1e-6,
+                "{label}: symmetric profile must have v_50 = 0, got {}",
+                meas.v_50_kms
+            );
+            assert!(
+                (meas.v_05_kms + meas.v_95_kms).abs() < 1e-6,
+                "{label}: symmetric profile must have v_05 + v_95 = 0, got v05={}, v95={}",
+                meas.v_05_kms,
+                meas.v_95_kms
+            );
+            assert!(
+                (meas.v_90_kms - (meas.v_95_kms - meas.v_05_kms)).abs() < 1e-9,
+                "{label}: v_90 must equal v_95 - v_05"
+            );
+        }
+    }
+
+    #[test]
+    fn r14_unknown_preset_id_rejected_and_custom_accepted() {
+        let bad_json = r#"{"preset_id": "cos_civ_1548"}"#;
+        let bad_req: RbcodesToolkitRequest = serde_json::from_str(bad_json).unwrap();
+        let err = run_rbcodes_toolkit(&bad_req).unwrap_err();
+        assert!(
+            err.contains("Unknown preset_id"),
+            "expected unknown preset error, got: {err}"
+        );
+
+        let custom_json = r#"{"preset_id": "custom"}"#;
+        let custom_req: RbcodesToolkitRequest = serde_json::from_str(custom_json).unwrap();
+        let res = run_rbcodes_toolkit(&custom_req).expect("custom preset_id must succeed");
+        assert_eq!(res.preset_id, "custom");
+    }
+
+    #[test]
+    fn r14_jwst_narrow_slice_lsf_preserves_4sigma_kernel() {
+        // At slice_half_width_kms = 100.0 with JWST (fwhm = 111.03 km/s), n_pix = 80,
+        // step_v = 200 / 79 = 2.5316 km/s, sigma_pix = 18.62, 4 * sigma_pix = 74.5 > 40.
+        let half_w = 100.0_f64;
+        let n_pix = 80usize;
+        let step_v = (2.0 * half_w) / (n_pix - 1) as f64;
+        let fwhm_kms = InstrumentPreset::Jwst.fwhm_kms();
+        let sigma_pix = (fwhm_kms / 2.354_820_045) / step_v;
+        assert!(4.0 * sigma_pix > 40.0, "test expects 4*sigma_pix > 40");
+
+        // Constant profile must remain exactly 1.0, and a delta-like spike must match the full 4-sigma kernel.
+        let mut spike = vec![0.0_f64; 201];
+        spike[100] = 1.0;
+        let conv = convolve_lsf_gaussian(&spike, step_v, fwhm_kms);
+        // At 60 pixels from center (~3.2 sigma), old hw=40 cap produced 0.0; new hw=128 preserves wing.
+        assert!(
+            conv[160] > 1.0e-5,
+            "LSF wing at 60 px (~3.2 sigma) must not be truncated to zero, got {}",
+            conv[160]
+        );
+        let total: f64 = conv.iter().sum();
+        assert!(
+            (total - 1.0).abs() < 1e-6,
+            "LSF kernel must be normalized to 1.0, got {total}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r14_broken_rbcodes_import_rejected_by_probe() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "cgs-rbcodes-broken-probe-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let pkg_dir = dir.join("site").join("rbcodes");
+        std::fs::create_dir_all(&pkg_dir).unwrap();
+        // Package exists for find_spec("rbcodes") but raises ImportError when imported.
+        std::fs::write(
+            pkg_dir.join("__init__.py"),
+            "raise ImportError('broken native dependency')\n",
+        )
+        .unwrap();
+
+        let wrapper = dir.join("fake_python.sh");
+        let script = format!(
+            "#!/bin/sh\nPYTHONPATH=\"{}\" exec python3 \"$@\"\n",
+            dir.join("site").display()
+        );
+        std::fs::write(&wrapper, script).unwrap();
+        let mut perms = std::fs::metadata(&wrapper).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&wrapper, perms).unwrap();
+
+        let status = probe_local_rbcodes_uncached_for(wrapper.to_str().unwrap(), false);
+        assert!(
+            !status.rbcodes_installed,
+            "broken import rbcodes must not report rbcodes_installed=true"
+        );
+        assert!(!status.python_bridge_available);
+        assert!(status.rbcodes_version.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r14_python_bridge_executes_and_synchronizes_col_density_and_v90() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "cgs-rbcodes-bridge-exec-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let guis_dir = dir.join("site").join("rbcodes").join("GUIs");
+        std::fs::create_dir_all(&guis_dir).unwrap();
+        std::fs::write(
+            dir.join("site").join("rbcodes").join("__init__.py"),
+            "__version__ = '3.1.0-test'\n",
+        )
+        .unwrap();
+        std::fs::write(guis_dir.join("__init__.py"), "").unwrap();
+        std::fs::write(
+            guis_dir.join("rb_spec.py"),
+            r#"
+class rb_spec:
+    def __init__(self, wave, flux, error):
+        self.wave = wave
+        self.flux = flux
+        self.error = error
+    @classmethod
+    def from_data(cls, wave, flux, error):
+        return cls(wave, flux, error)
+    def shift_spec(self, z):
+        self.z = z
+    def slice_spec(self, lam, vmin, vmax, use_vel=True):
+        self.trans_wave = float(lam)
+    def fit_continuum(self, mask=None, Legendre=1, use_weights=True):
+        self.legendre_order = Legendre
+    def compute_EW(self, lam, vmin=-150.0, vmax=150.0, SNR=True):
+        self.W = 0.215
+        self.W_e = 0.012
+        self.logN = 14.42
+        self.logN_e = 0.04
+        self.vel_centroid = -7.5
+        self.v90 = 132.0
+        self.fval = 0.13254
+        self.trans_wave = float(lam)
+"#,
+        )
+        .unwrap();
+
+        let wrapper = dir.join("fake_python.sh");
+        let script = format!(
+            "#!/bin/sh\nPYTHONPATH=\"{}\" exec python3 \"$@\"\n",
+            dir.join("site").display()
+        );
+        std::fs::write(&wrapper, script).unwrap();
+        let mut perms = std::fs::metadata(&wrapper).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&wrapper, perms).unwrap();
+
+        let mut req = RbcodesToolkitRequest::from_preset("cos_ovi_cgm");
+        req.prefer_python_bridge = true;
+        let res = run_rbcodes_toolkit_with_python(&req, Some(wrapper.to_str().unwrap()), false)
+            .expect("bridge run must succeed");
+
+        assert_eq!(res.engine_used, "python_rbcodes_bridge");
+        assert!((res.measurements.ew_rest_a - 0.215).abs() < 1e-9);
+        assert!((res.measurements.log_n_aodm - 14.42).abs() < 1e-9);
+        let expected_col_n = 10.0_f64.powf(14.42);
+        let rel_col = (res.measurements.col_density_aodm_cm2 - expected_col_n).abs() / expected_col_n;
+        assert!(
+            rel_col < 1e-9,
+            "col_density_aodm_cm2 must equal 10^log_n_aodm, rel={rel_col}"
+        );
+        assert!(
+            ((res.measurements.v_95_kms - res.measurements.v_05_kms) - res.measurements.v_90_kms)
+                .abs()
+                < 1e-9,
+            "v_95 - v_05 must equal v_90 under python_rbcodes_bridge"
+        );
+        assert!((res.measurements.v_90_kms - 132.0).abs() < 1e-9);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
