@@ -1137,17 +1137,54 @@ fn regression_cgs1_v4_element_abundances_and_fire2_schema_detection() {
 fn golden_kinematics_windowed_aod_and_three_regime_cog_parity() {
     // Pin kinematics::compute_kinematics, compute_windowed_kinematics, curve_of_growth_ew_ma,
     // and compute_cog_curves across linear, flat/saturated, and damped Voigt regimes against
-    // direct Voigt synthesis (HI Ly-alpha 1215.6701 A).
-    let lambda0_a = 1215.6701;
-    let f_osc = 0.4164;
-    let gamma_s = 6.265e8;
+    // production `voigt::synthesize_ion_spectrum` (HI Ly-alpha 1215.6701 A).
+    const KPC_TO_CM: f64 = 3.085_677_581_491_367e21;
+    const K_B_ERG: f64 = 1.380_649e-16;
+    let ion = IonId::HI;
+    let spec = ion.spec();
+    let lambda0_a = spec.lambda_a;
+    let f_osc = spec.f_osc;
+    let gamma_s = spec.gamma_s;
     let b_kms = 25.0;
 
+    let synth_hi = |v_los_kms: f64, n_cm2: f64, v_half_kms: f64, num_pixels: usize| {
+        let temp_k = 10.0;
+        let b_th_sq_kms2 = ((2.0 * K_B_ERG * temp_k) / (spec.mass_amu * AMU_G)) * 1.0e-10;
+        let b_turb_kms = (b_kms * b_kms - b_th_sq_kms2).max(0.0).sqrt();
+        let dl_kpc = 1.0;
+        let mut ion_densities = [0.0_f64; NUM_IONS];
+        ion_densities[ion.index()] = n_cm2 / (dl_kpc * KPC_TO_CM);
+        let sample = RayCellSample {
+            cell_index: 0,
+            s_kpc: 0.5,
+            dl_kpc,
+            v_los_kms,
+            nh_cm3: 1.0e-3,
+            temp_k,
+            z_zsun: 1.0,
+            ion_densities,
+        };
+        let cfg = SynthesisConfig {
+            v_min_kms: -v_half_kms,
+            v_max_kms: v_half_kms,
+            num_pixels,
+            b_turb_kms,
+            resolving_power: None,
+            lsf: None,
+            redshift: 0.0,
+            resolving_power_euv: None,
+            resolving_power_xray: None,
+            snr: None,
+            noise_seed: 0,
+            run_voigt_fit: false,
+        };
+        synthesize_ion_spectrum(ion, &[sample], &cfg)
+    };
+
     // 1. Linear regime (log N = 12.5): AOD N_a, EW, centroid, and CoG must agree within 0.5%.
-    let vel: Vec<f64> = (-300..=300).map(|i| i as f64 * 0.5).collect();
     let n_lin = 10.0_f64.powf(12.5);
-    let (_tau_lin, flux_lin) = synth_single_voigt(&vel, 12.0, n_lin, b_kms, lambda0_a, f_osc, gamma_s);
-    let kin_lin = compute_kinematics(&vel, &flux_lin, lambda0_a, f_osc, 50.0);
+    let out_lin = synth_hi(12.0, n_lin, 150.0, 601);
+    let kin_lin = compute_kinematics(&out_lin.velocity_kms, &out_lin.flux_true, lambda0_a, f_osc, 50.0);
     let cog_lin = curve_of_growth_ew_ma(12.5, b_kms, lambda0_a, f_osc, gamma_s);
     assert_rel_close("Kinematics linear EW vs CoG", kin_lin.ew_ma, cog_lin, 0.005);
     assert_rel_close("Kinematics linear AOD N", 10.0_f64.powf(kin_lin.log_n_aod), n_lin, 0.005);
@@ -1156,23 +1193,38 @@ fn golden_kinematics_windowed_aod_and_three_regime_cog_parity() {
     assert!(!kin_lin.saturated);
 
     // Windowed kinematics spanning the trough recovers full EW & N_AOD to <0.5%
-    let win_lin = compute_windowed_kinematics(&vel, &flux_lin, -80.0, 100.0, lambda0_a, f_osc, 50.0, None);
+    let win_lin = compute_windowed_kinematics(
+        &out_lin.velocity_kms,
+        &out_lin.flux_true,
+        -80.0,
+        100.0,
+        lambda0_a,
+        f_osc,
+        50.0,
+        None,
+    );
     assert_rel_close("Windowed linear EW vs full", win_lin.ew_ma, kin_lin.ew_ma, 0.005);
     assert_rel_close("Windowed linear AOD N", 10.0_f64.powf(win_lin.log_n_aod), n_lin, 0.005);
 
     // 2. Flat/saturated regime (log N = 15.5): EW matches CoG, saturated == true, AOD < true N
     let n_flat = 10.0_f64.powf(15.5);
-    let (_tau_flat, flux_flat) = synth_single_voigt(&vel, 0.0, n_flat, b_kms, lambda0_a, f_osc, gamma_s);
-    let kin_flat = compute_kinematics(&vel, &flux_flat, lambda0_a, f_osc, 50.0);
+    let out_flat = synth_hi(0.0, n_flat, 150.0, 601);
+    let kin_flat = compute_kinematics(&out_flat.velocity_kms, &out_flat.flux_true, lambda0_a, f_osc, 50.0);
     let cog_flat = curve_of_growth_ew_ma(15.5, b_kms, lambda0_a, f_osc, gamma_s);
     assert_rel_close("Kinematics flat EW vs CoG", kin_flat.ew_ma, cog_flat, 0.005);
     assert!(kin_flat.saturated);
     assert!(kin_flat.log_n_aod < 15.5, "saturated AOD must be a lower limit");
 
-    // 3. Damped regime (log N = 20.0): wide Lorentzian wings, EW matches CoG within 1%
+    // 3. Damped regime (log N = 20.0): wide Lorentzian wings evaluated over +/- 40,000 km/s
     let vel_dla: Vec<f64> = (-10000..=10000).map(|i| i as f64 * 4.0).collect();
-    let n_dla = 10.0_f64.powf(20.0);
-    let (_tau_dla, flux_dla) = synth_single_voigt(&vel_dla, 0.0, n_dla, b_kms, lambda0_a, f_osc, gamma_s);
+    let flux_dla = evaluate_voigt_transition_flux(
+        lambda0_a,
+        f_osc,
+        gamma_s,
+        &vel_dla,
+        &[(0.0, 20.0, b_kms)],
+        None,
+    );
     let kin_dla = compute_kinematics(&vel_dla, &flux_dla, lambda0_a, f_osc, 50.0);
     let cog_dla = curve_of_growth_ew_ma(20.0, b_kms, lambda0_a, f_osc, gamma_s);
     assert_rel_close("Kinematics DLA EW vs CoG", kin_dla.ew_ma, cog_dla, 0.01);
