@@ -651,9 +651,117 @@ export async function openNativeSnapshot(
   };
 }
 
+interface PackfileStatusEntrySummary {
+  object_id: string;
+  level: number;
+  field: string;
+  dims?: [number, number, number];
+  dtype?: string;
+}
+
+interface PackfileStatusFilePayload {
+  filename: string;
+  valid?: boolean;
+  entry_count?: number;
+  entries?: PackfileStatusEntrySummary[];
+}
+
+interface PackfileStatusPayload {
+  offline_ready?: boolean;
+  files?: PackfileStatusFilePayload[];
+}
+
+let packfileStatusCache: { fetchedAt: number; payload: PackfileStatusPayload | null } | null = null;
+const PACKFILE_STATUS_CACHE_TTL_MS = 10_000;
+
+async function fetchPackfileStatusCached(signal?: AbortSignal): Promise<PackfileStatusPayload | null> {
+  if (packfileStatusCache && Date.now() - packfileStatusCache.fetchedAt < PACKFILE_STATUS_CACHE_TTL_MS) {
+    return packfileStatusCache.payload;
+  }
+  try {
+    const res = await fetch(`${API_BASE}/api/packfile/status`, { signal });
+    if (!res.ok) {
+      packfileStatusCache = { fetchedAt: Date.now(), payload: null };
+      return null;
+    }
+    const payload = (await res.json()) as PackfileStatusPayload;
+    packfileStatusCache = { fetchedAt: Date.now(), payload };
+    return payload;
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    return null;
+  }
+}
+
+function findPackfileMatch(
+  status: PackfileStatusPayload | null,
+  objectId: string,
+  candidateFields: readonly string[],
+  lodLevel: number,
+): { pack: string; objectId: string; field: string; lod: number } | null {
+  if (!status?.offline_ready || !Array.isArray(status.files)) return null;
+  const fieldSet = new Set(candidateFields);
+  let fallback: { pack: string; objectId: string; field: string; lod: number } | null = null;
+  for (const file of status.files) {
+    if (!file || file.valid === false || !Array.isArray(file.entries)) continue;
+    for (const entry of file.entries) {
+      if (entry.object_id !== objectId || !fieldSet.has(entry.field)) continue;
+      if (entry.level === lodLevel) {
+        return { pack: file.filename, objectId: entry.object_id, field: entry.field, lod: entry.level };
+      }
+      if (!fallback) {
+        fallback = { pack: file.filename, objectId: entry.object_id, field: entry.field, lod: entry.level };
+      }
+    }
+  }
+  return fallback;
+}
+
+function decodePackfileVolumeBytes(
+  buf: ArrayBuffer,
+  dimsHeader: string | null,
+  dtypeHeader: string | null,
+): { dim: number; data: Float32Array<ArrayBuffer> } | null {
+  const parts = (dimsHeader ?? '').split('x').map((p) => Number.parseInt(p, 10));
+  if (parts.length !== 3 || parts.some((d) => !Number.isInteger(d) || d <= 0)) return null;
+  if (parts[0] !== parts[1] || parts[1] !== parts[2]) return null;
+  const dim = parts[0];
+  const count = dim * dim * dim;
+  const dtype = (dtypeHeader ?? 'f32').trim().toLowerCase();
+  if (dtype === 'f32') {
+    if (buf.byteLength < count * 4) return null;
+    const out = new Float32Array(count);
+    const dv = new DataView(buf);
+    for (let i = 0; i < count; i++) out[i] = dv.getFloat32(i * 4, true);
+    return { dim, data: out };
+  }
+  if (dtype === 'u8') {
+    if (buf.byteLength < count) return null;
+    const src = new Uint8Array(buf, 0, count);
+    const out = new Float32Array(count);
+    for (let i = 0; i < count; i++) out[i] = src[i] / 255;
+    return { dim, data: out };
+  }
+  if (dtype === 'u16') {
+    if (buf.byteLength < count * 2) return null;
+    const dv = new DataView(buf);
+    const out = new Float32Array(count);
+    for (let i = 0; i < count; i++) out[i] = dv.getUint16(i * 2, true) / 65535;
+    return { dim, data: out };
+  }
+  if (dtype === 'f64') {
+    if (buf.byteLength < count * 8) return null;
+    const dv = new DataView(buf);
+    const out = new Float32Array(count);
+    for (let i = 0; i < count; i++) out[i] = dv.getFloat64(i * 8, true);
+    return { dim, data: out };
+  }
+  return null;
+}
+
 /**
- * Fetch or synthesize a 3D binary float32 volume cube from cgs-server (/api/volume/voxelize)
- * or Hugging Face (/api/hf/volume).
+ * Fetch or synthesize a 3D binary float32 volume cube from cgs-server (`/api/volume/voxelize`),
+ * local `.cgs-pack` archives (`/api/packfile/entry`), or analytical preview fallback.
  */
 export async function fetchVolumeCube(params: {
   engineMode: EngineMode;
@@ -682,11 +790,6 @@ export async function fetchVolumeCube(params: {
       ? `SB_${field}`
       : field;
 
-  const endpoint =
-    engineMode === 'rust-local'
-      ? `${API_BASE}/api/volume/voxelize`
-      : `${API_BASE}/api/hf/volume/${encodeURIComponent(object.id)}/${encodeURIComponent(rustField)}`;
-
   const kpcScale = unitToKpcFactor(getCanonicalUnit(object));
   const centerKpc: [number, number, number] = [
     center[0] * kpcScale,
@@ -695,98 +798,172 @@ export async function fetchVolumeCube(params: {
   ];
   const halfExtentKpc = halfExtent * kpcScale;
 
-  const preferLocalHeader: Record<string, string> = {
-    'X-CGS-Prefer-Local': isPreferLocalOfflinePacksEnabled() ? '1' : '0',
-  };
-
-  try {
-    const res = await fetch(endpoint, {
-      method: engineMode === 'rust-local' ? 'POST' : 'GET',
-      headers:
-        engineMode === 'rust-local'
-          ? { 'Content-Type': 'application/json' }
-          : preferLocalHeader,
-      body:
-        engineMode === 'rust-local'
-          ? JSON.stringify({
-              center_kpc: centerKpc,
-              half_width_kpc: halfExtentKpc,
-              resolution: dim,
-              field: rustField,
-              redshift: object.redshift,
-              encoding: 'f32',
-              ...(model ? { model } : {}),
-            })
-          : undefined,
-      signal,
-    });
-
-    if (res.ok) {
-      const contentType = res.headers.get('content-type') || '';
-      if (contentType.includes('application/octet-stream')) {
-        const buf = await res.arrayBuffer();
-        const decoded = await volumeDecodeClient.decodeVolumeBuffer(buf, {
-          levelCount: 1,
-          isEmission,
-          encoding: 'f32',
+  if (engineMode !== 'rust-local') {
+    // Non-viz-pack objects in hf-cloud mode: check local `.cgs-pack` archive entries via
+    // `/api/packfile/status` -> `/api/packfile/entry` rather than hitting a nonexistent
+    // `/api/hf/volume/...` path.
+    try {
+      const packStatus = await fetchPackfileStatusCached(signal);
+      const match = findPackfileMatch(
+        packStatus,
+        object.id,
+        rustField === field ? [field] : [rustField, field],
+        lodLevel,
+      );
+      if (match) {
+        const params = new URLSearchParams({
+          pack: match.pack,
+          object_id: match.objectId,
+          field: match.field,
+          lod: String(match.lod),
         });
-        const level0 = decoded.levels[0];
-        const cubeDim = decoded.dim;
-        if (level0 && cubeDim >= 16) {
-          const latencyMs = Number(
-            res.headers.get('x-cgs-elapsed-ms') ??
-              res.headers.get('x-cgs-latency-ms') ??
-              (performance.now() - t0),
+        const res = await fetch(`${API_BASE}/api/packfile/entry?${params.toString()}`, {
+          method: 'GET',
+          headers: {
+            'X-CGS-Prefer-Local': isPreferLocalOfflinePacksEnabled() ? '1' : '0',
+          },
+          signal,
+        });
+        if (res.ok) {
+          const buf = await res.arrayBuffer();
+          const decoded = decodePackfileVolumeBytes(
+            buf,
+            res.headers.get('x-cgs-pack-dims'),
+            res.headers.get('x-cgs-pack-dtype'),
           );
-          const headerModel = res.headers.get('x-cgs-ionization-model')?.trim() || undefined;
-          // Hosted HF cubes (/api/hf/volume) are precomputed with CLOUDY c17.03 / FG11.
-          const ionizationModel =
-            headerModel ?? (engineMode === 'rust-local' ? model : 'c17-fg11');
-          const hiSource = res.headers.get('x-cgs-hi-source')?.trim() || undefined;
-          if (isEmission) {
-            const sbMin = Number(res.headers.get('x-cgs-sb-min') ?? lineSpec.sb_min);
-            const sbMax = Number(res.headers.get('x-cgs-sb-max') ?? lineSpec.sb_max);
+          if (decoded && decoded.dim >= 4) {
+            const lookupUs = Number(res.headers.get('x-cgs-pack-lookup-us'));
+            const latencyMs = Number.isFinite(lookupUs) && lookupUs >= 0 ? lookupUs / 1000 : performance.now() - t0;
+            const headerModel = res.headers.get('x-cgs-ionization-model')?.trim() || undefined;
+            const ionizationModel = headerModel ?? 'c17-fg11';
+            const hiSource = res.headers.get('x-cgs-hi-source')?.trim() || undefined;
+            if (isEmission) {
+              const sbMin = Number(res.headers.get('x-cgs-sb-min') ?? lineSpec.sb_min);
+              const sbMax = Number(res.headers.get('x-cgs-sb-max') ?? lineSpec.sb_max);
+              return {
+                dim: decoded.dim,
+                data: decoded.data,
+                field: rustField,
+                center,
+                halfExtent,
+                unit: object.unit,
+                lodLevel: match.lod,
+                minVal: sbMin,
+                maxVal: sbMax,
+                latencyMs,
+                source: engineMode,
+                isPhysicalEmission: true,
+                sbMin,
+                sbMax,
+                ionizationModel,
+                hiSource,
+              };
+            }
+            const meta = FIELD_MAP[field];
             return {
-              dim: cubeDim,
-              data: level0.data,
-              field: rustField,
+              dim: decoded.dim,
+              data: decoded.data,
+              field,
               center,
               halfExtent,
               unit: object.unit,
-              lodLevel,
-              minVal: sbMin,
-              maxVal: sbMax,
+              lodLevel: match.lod,
+              minVal: meta?.logMin ?? -6,
+              maxVal: meta?.logMax ?? 0,
               latencyMs,
               source: engineMode,
-              isPhysicalEmission: true,
-              sbMin,
-              sbMax,
+              isPhysicalEmission: false,
               ionizationModel,
               hiSource,
             };
           }
-          const meta = FIELD_MAP[field];
-          return {
-            dim: cubeDim,
-            data: level0.data,
-            field,
-            center,
-            halfExtent,
-            unit: object.unit,
-            lodLevel,
-            minVal: meta?.logMin ?? -6,
-            maxVal: meta?.logMax ?? 0,
-            latencyMs,
-            source: engineMode,
-            isPhysicalEmission: false,
-            ionizationModel,
-            hiSource,
-          };
         }
       }
+    } catch (err) {
+      if (signal?.aborted) throw err;
     }
-  } catch (err) {
-    if (signal?.aborted) throw err;
+  } else {
+    try {
+      const res = await fetch(`${API_BASE}/api/volume/voxelize`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          center_kpc: centerKpc,
+          half_width_kpc: halfExtentKpc,
+          resolution: dim,
+          field: rustField,
+          redshift: object.redshift,
+          encoding: 'f32',
+          ...(model ? { model } : {}),
+        }),
+        signal,
+      });
+
+      if (res.ok) {
+        const contentType = res.headers.get('content-type') || '';
+        if (contentType.includes('application/octet-stream')) {
+          const buf = await res.arrayBuffer();
+          const decoded = await volumeDecodeClient.decodeVolumeBuffer(buf, {
+            levelCount: 1,
+            isEmission,
+            encoding: 'f32',
+          });
+          const level0 = decoded.levels[0];
+          const cubeDim = decoded.dim;
+          if (level0 && cubeDim >= 16) {
+            const latencyMs = Number(
+              res.headers.get('x-cgs-elapsed-ms') ??
+                res.headers.get('x-cgs-latency-ms') ??
+                (performance.now() - t0),
+            );
+            const headerModel = res.headers.get('x-cgs-ionization-model')?.trim() || undefined;
+            const ionizationModel = headerModel ?? model;
+            const hiSource = res.headers.get('x-cgs-hi-source')?.trim() || undefined;
+            if (isEmission) {
+              const sbMin = Number(res.headers.get('x-cgs-sb-min') ?? lineSpec.sb_min);
+              const sbMax = Number(res.headers.get('x-cgs-sb-max') ?? lineSpec.sb_max);
+              return {
+                dim: cubeDim,
+                data: level0.data,
+                field: rustField,
+                center,
+                halfExtent,
+                unit: object.unit,
+                lodLevel,
+                minVal: sbMin,
+                maxVal: sbMax,
+                latencyMs,
+                source: engineMode,
+                isPhysicalEmission: true,
+                sbMin,
+                sbMax,
+                ionizationModel,
+                hiSource,
+              };
+            }
+            const meta = FIELD_MAP[field];
+            return {
+              dim: cubeDim,
+              data: level0.data,
+              field,
+              center,
+              halfExtent,
+              unit: object.unit,
+              lodLevel,
+              minVal: meta?.logMin ?? -6,
+              maxVal: meta?.logMax ?? 0,
+              latencyMs,
+              source: engineMode,
+              isPhysicalEmission: false,
+              ionizationModel,
+              hiSource,
+            };
+          }
+        }
+      }
+    } catch (err) {
+      if (signal?.aborted) throw err;
+    }
   }
 
   // Physics-inspired procedural multi-scale 3D gas volume fallback (runs in ~8-14ms)
@@ -838,14 +1015,15 @@ function synthesizePhysicalVolume(
   const isFilamentary = object.scale === 'IGM' || object.scale === 'ISM' || field === 'Mach';
 
   let idx = 0;
+  const denom = Math.max(1, dim - 1);
   for (let z = 0; z < dim; z++) {
-    const fz = (z / (dim - 1)) * 2 - 1;
+    const fz = dim === 1 ? 0 : (z / denom) * 2 - 1;
     const wz = (center[2] + fz * halfExtent) / scaleNorm;
     for (let y = 0; y < dim; y++) {
-      const fy = (y / (dim - 1)) * 2 - 1;
+      const fy = dim === 1 ? 0 : (y / denom) * 2 - 1;
       const wy = (center[1] + fy * halfExtent) / scaleNorm;
       for (let x = 0; x < dim; x++) {
-        const fx = (x / (dim - 1)) * 2 - 1;
+        const fx = dim === 1 ? 0 : (x / denom) * 2 - 1;
         const wx = (center[0] + fx * halfExtent) / scaleNorm;
 
         const r2 = wx * wx + wy * wy + wz * wz;
@@ -1224,6 +1402,15 @@ export function toServerAssetUrl(url: string): string {
     resolved = `${API_BASE}${url}`;
   }
   if (!isPublicDocsRoute && desktopAuthToken && API_BASE && resolved.startsWith(`${API_BASE}/`)) {
+    const relPath = resolved.slice(API_BASE.length);
+    const isApiRoute =
+      relPath === '/api' ||
+      relPath.startsWith('/api/') ||
+      relPath.startsWith('/api?') ||
+      relPath.startsWith('/api#');
+    if (isApiRoute) {
+      return resolved;
+    }
     const hashIdx = resolved.indexOf('#');
     const basePart = hashIdx >= 0 ? resolved.slice(0, hashIdx) : resolved;
     const hashPart = hashIdx >= 0 ? resolved.slice(hashIdx) : '';
@@ -1237,15 +1424,45 @@ export function toServerAssetUrl(url: string): string {
   return resolved;
 }
 
-async function maybeGunzipArrayBuffer(buf: ArrayBuffer): Promise<ArrayBuffer> {
+export const MAX_CLIENT_GUNZIP_BYTES = 64 * 1024 * 1024;
+
+export async function maybeGunzipArrayBuffer(
+  buf: ArrayBuffer,
+  maxBytes: number = MAX_CLIENT_GUNZIP_BYTES,
+): Promise<ArrayBuffer> {
   if (buf.byteLength >= 2) {
     const head = new Uint8Array(buf, 0, 2);
     if (head[0] === 0x1f && head[1] === 0x8b) {
       if (typeof DecompressionStream === 'undefined') {
         throw new Error('Gzip decompression is unavailable in this browser runtime');
       }
+      const cap = Math.max(1, Math.floor(maxBytes));
       const stream = new Blob([buf]).stream().pipeThrough(new DecompressionStream('gzip'));
-      return await new Response(stream).arrayBuffer();
+      const reader = stream.getReader();
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          if (!value || value.byteLength === 0) continue;
+          total += value.byteLength;
+          if (total > cap) {
+            await reader.cancel().catch(() => {});
+            throw new Error(`Decompressed gzip payload exceeds limit (${cap} bytes)`);
+          }
+          chunks.push(value);
+        }
+      } finally {
+        reader.releaseLock();
+      }
+      const out = new Uint8Array(new ArrayBuffer(total));
+      let offset = 0;
+      for (const chunk of chunks) {
+        out.set(chunk, offset);
+        offset += chunk.byteLength;
+      }
+      return out.buffer;
     }
   }
   return buf;
@@ -1286,8 +1503,17 @@ export async function decodeTngsBinary(
       const dlg = dv.getFloat64(o + 12, true);
       const rest = dv.getFloat64(o + 20, true);
       o += 36;
-      if (o + 2 * n > len) throw new Error('truncated TNGS binary');
       const k = V1[l];
+      if (!(n >= 1 && n <= TNGS_MAX_WEB_N)) {
+        throw new Error(`TNGS v1: line ${JSON.stringify(k)} has n ${n} outside 1..${TNGS_MAX_WEB_N}`);
+      }
+      if (!(Number.isFinite(lam0) && Number.isFinite(dlg) && Number.isFinite(rest))) {
+        throw new Error(`TNGS v1: line ${JSON.stringify(k)} has non-finite lam0, dlg or rest`);
+      }
+      if (!(rest > 0 && dlg > 0)) {
+        throw new Error(`TNGS v1: line ${JSON.stringify(k)} has non-positive rest or dlg`);
+      }
+      if (o + 2 * n > len) throw new Error('truncated TNGS binary');
       if (k === 'HILyb' || !reg.has(k)) {
         skipped.push(k);
       } else {
@@ -1309,8 +1535,8 @@ export async function decodeTngsBinary(
 
   if (ver !== 2) throw new Error(`unsupported TNGS version ${ver}`);
   if (len < 16) throw new Error('truncated TNGS binary');
-  if (!(nl >= 1 && nl <= reg.size)) {
-    throw new Error(`TNGS v2: nlines ${nl} outside 1..${reg.size}`);
+  if (!(nl >= 1 && nl <= 255)) {
+    throw new Error(`TNGS v2: nlines ${nl} outside 1..255`);
   }
   const vSys = dv.getFloat64(8, true);
   if (!Number.isFinite(vSys)) throw new Error('TNGS v2: v_sys not finite');
@@ -1668,6 +1894,7 @@ export function clearClientDatasetCache(): { clearedEntries: number; freedBytes:
   hostedCatalogInFlight.clear();
   hostedBinInFlight.clear();
   hostedCompsBundleInFlight.clear();
+  packfileStatusCache = null;
   return { clearedEntries, freedBytes };
 }
 

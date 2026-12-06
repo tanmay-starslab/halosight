@@ -278,8 +278,11 @@ export function decodeTNGS(arrayBuffer, keys = null) {
     for (let l = 0; l < 3; l++) {
       if (o + 36 > len) throw new Error("truncated TNGS binary");
       const n = dv.getUint32(o, true), lam0 = dv.getFloat64(o + 4, true), dlg = dv.getFloat64(o + 12, true), rest = dv.getFloat64(o + 20, true); o += 36;
-      if (o + 2 * n > len) throw new Error("truncated TNGS binary");
       const k = V1[l];
+      if (!(n >= 1 && n <= MAX_WEB_N)) throw new Error(`TNGS v1: line ${JSON.stringify(k)} has n ${n} outside 1..${MAX_WEB_N}`);
+      if (!(Number.isFinite(lam0) && Number.isFinite(dlg) && Number.isFinite(rest))) throw new Error(`TNGS v1: line ${JSON.stringify(k)} has non-finite lam0, dlg or rest`);
+      if (!(rest > 0 && dlg > 0)) throw new Error(`TNGS v1: line ${JSON.stringify(k)} has non-positive rest or dlg`);
+      if (o + 2 * n > len) throw new Error("truncated TNGS binary");
       if (k === "HILyb" || !known(k)) skipped.push(k);
       else { const flux = new Float64Array(n); for (let i = 0; i < n; i++) flux[i] = dv.getUint16(o + 2 * i, true) / 65535;
         lines[k] = {n, u0: C_KMS * (lam0 / rest - 1), du: C_KMS * dlg / rest, rest, flux}; }
@@ -290,7 +293,7 @@ export function decodeTNGS(arrayBuffer, keys = null) {
   }
   if (ver !== 2) throw new Error("unsupported TNGS version " + ver);
   if (len < 16) throw new Error("truncated TNGS binary");
-  if (!(nl >= 1 && nl <= reg.size)) throw new Error(`TNGS v2: nlines ${nl} outside 1..${reg.size}`);
+  if (!(nl >= 1 && nl <= 255)) throw new Error(`TNGS v2: nlines ${nl} outside 1..255`);
   const vSys = dv.getFloat64(8, true); let o = 16;
   if (!Number.isFinite(vSys)) throw new Error("TNGS v2: v_sys not finite");
   const seen = new Set();

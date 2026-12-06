@@ -160,12 +160,22 @@ impl PackKey {
                 MAX_KEY_PART_BYTES
             )));
         }
+        if self.object_id.contains('\0') {
+            return Err(PackfileError::InvalidKey(
+                "object_id must not contain NUL bytes".to_string(),
+            ));
+        }
         if self.field.is_empty() || self.field.len() > MAX_KEY_PART_BYTES {
             return Err(PackfileError::InvalidKey(format!(
                 "field length {} out of bounds (1..={})",
                 self.field.len(),
                 MAX_KEY_PART_BYTES
             )));
+        }
+        if self.field.contains('\0') {
+            return Err(PackfileError::InvalidKey(
+                "field must not contain NUL bytes".to_string(),
+            ));
         }
         Ok(())
     }
@@ -371,6 +381,12 @@ fn checked_voxel_count(dims: [u32; 3]) -> Result<u64, PackfileError> {
 fn expected_raw_len_for_typed(dtype: PackDtype, dims: [u32; 3]) -> Result<Option<u64>, PackfileError> {
     if dtype == PackDtype::Bytes {
         return Ok(None);
+    }
+    if dims[0] == 0 || dims[1] == 0 || dims[2] == 0 {
+        return Err(PackfileError::DimensionMismatch(format!(
+            "typed volume dtype {:?} requires non-zero dims, got {:?}",
+            dtype, dims
+        )));
     }
     let count = checked_voxel_count(dims)?;
     let bytes = count
@@ -1929,5 +1945,51 @@ mod tests {
             assert_eq!(orig.to_bits(), a.to_bits());
             assert_eq!(orig.to_bits(), b.to_bits());
         }
+    }
+
+    #[test]
+    fn r8_packfile_rejects_zero_dims_and_nul_keys() {
+        let mut cursor = Cursor::new(Vec::new());
+        let mut writer = PackfileWriter::new(&mut cursor).unwrap();
+
+        // Zero-dimension typed volumes must be rejected.
+        let err_dims = writer
+            .write_u8_volume("halo-0000", 0, "density", [0, 4, 4], &[], CompressionCodec::None)
+            .unwrap_err();
+        assert!(
+            matches!(err_dims, PackfileError::DimensionMismatch(_)),
+            "expected DimensionMismatch for dims=[0, 4, 4], got {err_dims:?}"
+        );
+
+        // NUL bytes in object_id or field must be rejected.
+        let err_obj = writer
+            .write_u8_volume(
+                "halo\0bad",
+                0,
+                "density",
+                [2, 2, 2],
+                &[1u8; 8],
+                CompressionCodec::None,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err_obj, PackfileError::InvalidKey(_)),
+            "expected InvalidKey for NUL in object_id, got {err_obj:?}"
+        );
+
+        let err_field = writer
+            .write_u8_volume(
+                "halo-0000",
+                0,
+                "dens\0ity",
+                [2, 2, 2],
+                &[1u8; 8],
+                CompressionCodec::None,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(err_field, PackfileError::InvalidKey(_)),
+            "expected InvalidKey for NUL in field, got {err_field:?}"
+        );
     }
 }
