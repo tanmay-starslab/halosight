@@ -249,7 +249,8 @@ fn decode_base64_bounded(input: &str, max_bytes: usize) -> Result<Vec<u8>, Strin
         }
     };
     let mut out = Vec::with_capacity(approx_len);
-    for (idx, chunk) in cleaned.chunks_exact(4).enumerate() {
+    let (chunks, _) = cleaned.as_chunks::<4>();
+    for (idx, chunk) in chunks.iter().enumerate() {
         let is_last = (idx + 1) * 4 == cleaned.len();
         let a = val(chunk[0])?;
         let b = val(chunk[1])?;

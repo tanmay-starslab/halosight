@@ -45,6 +45,7 @@ pub const UPSTREAM_EXEC_BACKENDS: &[&str] = &[
     "msaexp",
     "ppxf",
     "lenstronomy",
+    "phoebe",
     "cloudy",
     "pyneb",
     "agama",
