@@ -42,7 +42,7 @@ installed and are not verified.
 | gizmo-fire | not installed | native Rust | none | - |
 | grizli | grizli 1.14.3 | native Rust | sed grizli | builtin_preview |
 | halotools | halotools 0.9.5 | native Rust | none | - |
-| halox | halox 2.1.1 | native Rust | dynamics halox hmf | builtin_preview |
+| halox | halox 2.1.1 | native Rust | dynamics halox hmf | upstream (2.1.1) |
 | lenstronomy | lenstronomy 1.14.3 | upstream (1.14.3) / analytical_preview | none | - |
 | linetools | linetools 0.3.2 | native Rust | spec line_id | upstream (0.3.2) |
 | mesa | not installed | native Rust | none | - |
@@ -77,7 +77,6 @@ Installed here but the workbench route did not execute it:
 - galapy (sed galapy): Detected installed galapy (v0.6.2); executed HaloSight built-in physical SED/JWST forward model with emcee posterior sampler and exported a reproducible galapy Python script.
 - galax (dynamics galax potential): galax native execution failed (object.__init__() takes exactly one argument (the instance to initialize)); using symplectic built-in preview
 - grizli (sed grizli): grizli fits slitless grism beams, not photometry, so this run is HaloSight's built-in photometric SED preview with the emcee sampler. The exported grizli script is for real *.beams.fits files and was not executed. (Note text updated with the worker change; the row was observed with grizli 1.14.3 installed.)
-- halox (dynamics halox hmf): halox (2.1.1) does not expose a compatible HMF entrypoint in this build; using Planck18 analytical preview
 - ppxf (sed ppxf): Detected installed ppxf (9.6.2); executed HaloSight built-in physical SED/JWST forward model with emcee posterior sampler and exported a reproducible ppxf Python script.
 - prospector (sed prospector): Detected installed prospector (1.4.1); executed HaloSight built-in physical SED/JWST forward model with emcee posterior sampler and exported a reproducible prospector Python script.
 - rbcodes (spec aodm): Executed Built-in Preview Savage & Sembach (1991) AODM integration; export the reproducible Python script to run rbcodes/linetools directly.

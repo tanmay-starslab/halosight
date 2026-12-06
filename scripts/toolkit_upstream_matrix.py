@@ -44,6 +44,7 @@ TOOLKITS = {
 # the only other subprocesses in crates/cgs-core/src/*_toolkit.rs are install probes).
 ENDPOINT_UPSTREAM = {
     "camb-class": "upstream camb/classy via POST /api/toolkits/camb-class/upstream or POST /api/toolkits/camb-class/run when backend mode is Upstream (scripts/upstream_cosmo_igm_worker.py)",
+    "colossus": "upstream colossus via POST /api/toolkits/colossus/upstream or POST /api/toolkits/colossus/run with prefer_upstream=true (scripts/upstream_cosmo_igm_worker.py)",
     "pyigm": "upstream pyigm FNModel via POST /api/toolkits/pyigm/upstream or POST /api/toolkits/pyigm/run?prefer_upstream=true (scripts/upstream_cosmo_igm_worker.py)",
     "pyneb": "external_pyneb when PyNeb is installed and mode is Upstream (crates/cgs-server/src/pyneb_toolkit_api.rs)",
     "rbcodes": "python bridge when prefer_python_bridge, Legendre continuum, rbcodes is installed and its line list has the "
@@ -85,7 +86,10 @@ ROUTES = {
         ("upstream_dynamics_worker.py", ["run"], {"engine": "gala", "workflow": "orbit", "t_max_gyr": 0.5, "n_steps": 64}, "dynamics gala orbit"),
     ],
     "halox": [("upstream_dynamics_worker.py", ["run"], {"engine": "halox", "workflow": "hmf"}, "dynamics halox hmf")],
-    "colossus": [("upstream_dynamics_worker.py", ["run"], {"engine": "colossus", "workflow": "hmf"}, "dynamics colossus hmf")],
+    "colossus": [
+        ("upstream_dynamics_worker.py", ["run"], {"engine": "colossus", "workflow": "hmf"}, "dynamics colossus hmf"),
+        ("upstream_cosmo_igm_worker.py", ["--toolkit", "colossus"], {"redshift": 0.2}, "cosmo_igm colossus"),
+    ],
     "camb-class": [("upstream_cosmo_igm_worker.py", ["--toolkit", "camb-class"], {"code_target": "camb", "h0": 67.36, "l_max": 1200, "num_k": 48}, "cosmo_igm camb-class")],
     "pyigm": [("upstream_cosmo_igm_worker.py", ["--toolkit", "pyigm"], {"cddf_model": "prochaska2014", "redshift": 2.4}, "cosmo_igm pyigm")],
     # msaexp fits 1D spectra, so it gets a NIRSpec G235M spectrum rather than photometry.

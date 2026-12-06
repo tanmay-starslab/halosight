@@ -303,8 +303,8 @@ def test_matrix_upstream_claims_have_versions_and_endpoint_markers() -> None:
                 assert re.fullmatch(r"upstream \(v?\d[\w.+-]*\)", mode), f"{tid}: upstream without version: {mode}"
                 assert installed != "not installed", f"{tid}: upstream run but package not installed"
         if endpoint != "native Rust":
-            assert tid in ("camb-class", "pyneb", "rbcodes", "ppxf", "lenstronomy", "radex", "pyigm", "phoebe"), (
-                f"{tid}: only camb-class, pyneb, rbcodes, ppxf, lenstronomy, radex, pyigm, and phoebe endpoints can run upstream"
+            assert tid in ("camb-class", "pyneb", "rbcodes", "ppxf", "lenstronomy", "radex", "pyigm", "phoebe", "colossus"), (
+                f"{tid}: only camb-class, pyneb, rbcodes, ppxf, lenstronomy, radex, pyigm, phoebe, and colossus endpoints can run upstream"
             )
     # The two endpoint upstream paths exist in code, and the rbcodes bridge uses the rbcodes 3.x API.
     assert '"external_pyneb"' in (REPO_ROOT / "crates/cgs-server/src/pyneb_toolkit_api.rs").read_text(encoding="utf-8")
@@ -344,7 +344,7 @@ def test_backends_upstream_exec_list_matches_matrix() -> None:
     assert (REPO_ROOT / "scripts/upstream_rebound_worker.py").is_file()
     assert (REPO_ROOT / "scripts/upstream_grizli_worker.py").is_file()
     cosmo_src = (REPO_ROOT / "scripts/upstream_cosmo_igm_worker.py").read_text(encoding="utf-8")
-    for tid in ("halotools", "pyigm", "camb-class", "cigale"):
+    for tid in ("colossus", "halotools", "pyigm", "camb-class", "cigale"):
         assert f'"{tid}"' in cosmo_src, f"{tid} missing from upstream_cosmo_igm_worker.py"
     mcmc_src = (REPO_ROOT / "scripts/upstream_mcmc_sim_worker.py").read_text(encoding="utf-8")
     for tid in ("galfit", "eazy-sextractor", "swift", "enzo-grackle"):
@@ -353,7 +353,7 @@ def test_backends_upstream_exec_list_matches_matrix() -> None:
     backend_to_tid = {"yt": "trident", "gala": "galpy-gala", "galpy": "galpy-gala", "emcee": "emcee-dynesty",
                       "dynesty": "emcee-dynesty", "sep": "eazy-sextractor"}
     core_deps = {"astropy", "scipy"}  # used by every workbench worker for I/O and fitting
-    unverified = {"cloudy", "agama", "radmc3d", "smart"}  # code path exists; not installable on the CI/sc112 hosts
+    unverified = {"cloudy", "agama", "powderday", "radmc3d", "smart"}  # code path exists; not installable on the CI/sc112 hosts
     assert "def _run_upstream_smart(" in (REPO_ROOT / "scripts/upstream_rt_worker.py").read_text(encoding="utf-8")
     allowed_tids = upstream_tids | live_worker_tids
     for bid in sorted(exec_ids - core_deps - unverified):
