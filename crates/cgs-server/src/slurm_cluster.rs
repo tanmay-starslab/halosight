@@ -1130,7 +1130,7 @@ fn resolve_safe_output_dir_with_roots(
     Ok(resolved)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn resolve_safe_output_dir(raw: Option<&str>, default_jobs_dir: &Path) -> Result<PathBuf, String> {
     let allowed = build_allowed_slurm_roots(default_jobs_dir);
     resolve_safe_output_dir_with_roots(raw, default_jobs_dir, &allowed)

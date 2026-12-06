@@ -303,9 +303,15 @@ def test_matrix_upstream_claims_have_versions_and_endpoint_markers() -> None:
                 assert re.fullmatch(r"upstream \(v?\d[\w.+-]*\)", mode), f"{tid}: upstream without version: {mode}"
                 assert installed != "not installed", f"{tid}: upstream run but package not installed"
         if endpoint != "native Rust":
-            assert tid in ("camb-class", "pyneb", "rbcodes", "ppxf", "lenstronomy", "radex", "pyigm", "phoebe", "colossus"), (
-                f"{tid}: only camb-class, pyneb, rbcodes, ppxf, lenstronomy, radex, pyigm, phoebe, and colossus endpoints can run upstream"
+            assert tid in ("camb-class", "pyneb", "rbcodes", "ppxf", "lenstronomy", "radex", "pyigm", "halotools", "phoebe", "colossus"), (
+                f"{tid}: only camb-class, pyneb, rbcodes, ppxf, lenstronomy, radex, pyigm, halotools, phoebe, and colossus endpoints can run upstream"
             )
+    import toolkit_upstream_matrix as tm
+
+    assert "halotools" in tm.ENDPOINT_UPSTREAM
+    assert "halotools" in tm.ROUTES
+    assert rows["halotools"][2] != "native Rust"
+    assert rows["halotools"][3] != "none"
     # The two endpoint upstream paths exist in code, and the rbcodes bridge uses the rbcodes 3.x API.
     assert '"external_pyneb"' in (REPO_ROOT / "crates/cgs-server/src/pyneb_toolkit_api.rs").read_text(encoding="utf-8")
     rb_src = (CORE_SRC / "rbcodes_toolkit.rs").read_text(encoding="utf-8")
@@ -354,7 +360,7 @@ def test_backends_upstream_exec_list_matches_matrix() -> None:
         assert f'"{tid}"' in mcmc_src, f"{tid} missing from upstream_mcmc_sim_worker.py"
 
     backend_to_tid = {"yt": "trident-yt", "trident": "trident-yt", "gala": "galpy-gala", "galpy": "galpy-gala", "emcee": "emcee-dynesty",
-                      "dynesty": "emcee-dynesty", "sep": "eazy-sextractor"}
+                      "dynesty": "emcee-dynesty", "sep": "eazy-sextractor", "halomod": "halotools"}
     core_deps = {"astropy", "scipy"}  # used by every workbench worker for I/O and fitting
     unverified = {"cloudy", "agama", "powderday", "radmc3d", "smart"}  # code path exists; not installable on the CI/sc112 hosts
     assert "def _run_upstream_smart(" in (REPO_ROOT / "scripts/upstream_rt_worker.py").read_text(encoding="utf-8")
