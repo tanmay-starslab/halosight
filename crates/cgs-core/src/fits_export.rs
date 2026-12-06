@@ -49,6 +49,11 @@ pub struct FitsWcsMetadata {
     pub crval: [f64; 3],
     /// World coordinate pixel increments (`CDELT1`, `CDELT2`, `CDELT3`).
     pub cdelt: [f64; 3],
+    /// Optional 2D linear transformation matrix `[CD1_1, CD1_2, CD2_1, CD2_2]` in `CUNIT` per pixel.
+    /// When `Some` (finite and non-singular), emits `CD1_1`..`CD2_2` instead of `CDELT1`/`CDELT2`
+    /// per FITS WCS Paper I (Greisen & Calabretta 2002, A&A 395, 1061, §2.1.2).
+    #[serde(default)]
+    pub cd: Option<[f64; 4]>,
     /// Physical coordinate units (`CUNIT1`, `CUNIT2`, `CUNIT3`), e.g. `["kpc", "kpc", "kpc"]`
     /// or `["deg", "deg", "km/s"]`.
     pub cunit: [String; 3],
@@ -82,6 +87,7 @@ impl Default for FitsWcsMetadata {
             crpix: [1.0, 1.0, 1.0],
             crval: [0.0, 0.0, 0.0],
             cdelt: [1.0, 1.0, 1.0],
+            cd: None,
             cunit: ["kpc".to_string(), "kpc".to_string(), "kpc".to_string()],
             redshift: Some(0.0),
             simcode: Some("CGS".to_string()),
@@ -136,6 +142,7 @@ impl FitsWcsMetadata {
             crpix: [(nx as f64 + 1.0) * 0.5, (ny as f64 + 1.0) * 0.5, 1.0],
             crval: [cx, cy, 0.0],
             cdelt: [dx, dy, 1.0],
+            cd: None,
             cunit: ["kpc".to_string(), "kpc".to_string(), "kpc".to_string()],
             redshift: Some(if redshift.is_finite() { redshift } else { 0.0 }),
             simcode: Some(simcode.into()),
@@ -191,6 +198,7 @@ impl FitsWcsMetadata {
             ],
             crval: safe_center,
             cdelt: [dx, dy, dz],
+            cd: None,
             cunit: ["kpc".to_string(), "kpc".to_string(), "kpc".to_string()],
             redshift: Some(if redshift.is_finite() { redshift } else { 0.0 }),
             simcode: Some(simcode.into()),
@@ -236,6 +244,7 @@ impl FitsWcsMetadata {
                 0.0,
             ],
             cdelt: [-scale, scale, 1.0],
+            cd: None,
             cunit: ["deg".to_string(), "deg".to_string(), "km/s".to_string()],
             redshift: Some(if redshift.is_finite() { redshift } else { 0.0 }),
             simcode: Some("CGS".to_string()),
@@ -245,6 +254,17 @@ impl FitsWcsMetadata {
             comments: Vec::new(),
             history: Vec::new(),
         }
+    }
+
+    /// Set the sign of `CDELT1` from whether camera `+right` points toward celestial East
+    /// (`east_is_right = (right × up) · los > 0` for an observer at `-los`, `+los` receding).
+    ///
+    /// When `east_is_right` is `true`, `CDELT1 > 0` so RA grows with pixel `x` (matching
+    /// `ppv_cube_fits`); when `false`, `CDELT1 < 0` (East-left).
+    pub fn with_east_is_right(mut self, east_is_right: bool) -> Self {
+        let mag = self.cdelt[0].abs();
+        self.cdelt[0] = if east_is_right { mag } else { -mag };
+        self
     }
 }
 
@@ -275,6 +295,8 @@ pub struct FitsHeaderSummary {
     pub crpix: Vec<f64>,
     pub crval: Vec<f64>,
     pub cdelt: Vec<f64>,
+    #[serde(default)]
+    pub cd: Option<[f64; 4]>,
     pub comments: Vec<String>,
     pub history: Vec<String>,
 }
@@ -610,7 +632,16 @@ fn build_hdu_bytes(
     cards.push(card_string("ORIGIN", origin_str, "FITS file originator"));
     cards.push(card_string("BUNIT", bunit_str, "Physical unit of pixel values"));
 
-    // Standard WCS coordinate cards for axes 1..=NAXIS
+    // Standard WCS coordinate cards for axes 1..=NAXIS.
+    // When a valid 2x2 CD matrix is supplied, emit CD1_1..CD2_2 in place of CDELT1/CDELT2
+    // per FITS WCS Paper I (Greisen & Calabretta 2002, §2.1.2).
+    let valid_cd = meta.cd.filter(|&[c11, c12, c21, c22]| {
+        c11.is_finite()
+            && c12.is_finite()
+            && c21.is_finite()
+            && c22.is_finite()
+            && (c11 * c22 - c12 * c21) != 0.0
+    });
     let default_ctypes = ["X-KPC", "Y-KPC", "Z-KPC"];
     for i in 0..naxis {
         let ct = if meta.ctype[i].trim().is_empty() {
@@ -642,8 +673,16 @@ fn build_hdu_bytes(
         cards.push(card_string(CTYPE_KW[i], ct, CTYPE_COMMENT[i]));
         cards.push(card_float(CRPIX_KW[i], crpix, CRPIX_COMMENT[i]));
         cards.push(card_float(CRVAL_KW[i], crval, CRVAL_COMMENT[i]));
-        cards.push(card_float(CDELT_KW[i], cdelt, CDELT_COMMENT[i]));
+        if valid_cd.is_none() || i >= 2 {
+            cards.push(card_float(CDELT_KW[i], cdelt, CDELT_COMMENT[i]));
+        }
         cards.push(card_string(CUNIT_KW[i], cu, CUNIT_COMMENT[i]));
+    }
+    if let Some([cd11, cd12, cd21, cd22]) = valid_cd {
+        cards.push(card_float("CD1_1", cd11, "WCS linear transformation matrix (1,1)"));
+        cards.push(card_float("CD1_2", cd12, "WCS linear transformation matrix (1,2)"));
+        cards.push(card_float("CD2_1", cd21, "WCS linear transformation matrix (2,1)"));
+        cards.push(card_float("CD2_2", cd22, "WCS linear transformation matrix (2,2)"));
     }
 
     if let Some(z) = meta.redshift.filter(|v| v.is_finite()) {
@@ -839,6 +878,10 @@ pub fn inspect_fits_header(bytes: &[u8]) -> Result<FitsHeaderSummary, String> {
     let mut crpix_map: Vec<(usize, f64)> = Vec::new();
     let mut crval_map: Vec<(usize, f64)> = Vec::new();
     let mut cdelt_map: Vec<(usize, f64)> = Vec::new();
+    let mut cd11: Option<f64> = None;
+    let mut cd12: Option<f64> = None;
+    let mut cd21: Option<f64> = None;
+    let mut cd22: Option<f64> = None;
     let mut comments: Vec<String> = Vec::new();
     let mut history: Vec<String> = Vec::new();
 
@@ -929,6 +972,30 @@ pub fn inspect_fits_header(bytes: &[u8]) -> Result<FitsHeaderSummary, String> {
                 }
                 "DATAMAX" => {
                     datamax = parse_fits_scalar_token(rhs)
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|v| v.is_finite());
+                }
+                "CD1_1" => {
+                    cd11 = parse_fits_scalar_token(rhs)
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|v| v.is_finite());
+                }
+                "CD1_2" => {
+                    cd12 = parse_fits_scalar_token(rhs)
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|v| v.is_finite());
+                }
+                "CD2_1" => {
+                    cd21 = parse_fits_scalar_token(rhs)
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|v| v.is_finite());
+                }
+                "CD2_2" => {
+                    cd22 = parse_fits_scalar_token(rhs)
                         .parse::<f64>()
                         .ok()
                         .filter(|v| v.is_finite());
@@ -1084,6 +1151,17 @@ pub fn inspect_fits_header(bytes: &[u8]) -> Result<FitsHeaderSummary, String> {
         })
         .collect();
 
+    let cd = if cd11.is_some() || cd12.is_some() || cd21.is_some() || cd22.is_some() {
+        Some([
+            cd11.unwrap_or(0.0),
+            cd12.unwrap_or(0.0),
+            cd21.unwrap_or(0.0),
+            cd22.unwrap_or(0.0),
+        ])
+    } else {
+        None
+    };
+
     Ok(FitsHeaderSummary {
         simple,
         bitpix,
@@ -1109,6 +1187,7 @@ pub fn inspect_fits_header(bytes: &[u8]) -> Result<FitsHeaderSummary, String> {
         crpix,
         crval,
         cdelt,
+        cd,
         comments,
         history,
     })
@@ -2083,5 +2162,45 @@ mod tests {
         let summary = inspect_fits_header(&bytes).expect("inspect_fits_header must succeed");
         assert_eq!(summary.axes, vec![16, 16]);
         assert_eq!(summary.object, "w102b-fits");
+    }
+
+    #[test]
+    fn test_fits_cd_matrix_and_custom_crpix_roundtrip() {
+        // 30 deg sky rotation with off-center reference pixel (FITS WCS Paper I §2.1.2).
+        let scale = 2.5e-4_f64;
+        let theta = 30.0_f64.to_radians();
+        let (s, c) = theta.sin_cos();
+        let cd = [-scale * c, scale * s, scale * s, scale * c];
+        let mut meta = FitsWcsMetadata::sky_tan_2d(
+            "Rotated-Field",
+            "SB",
+            "erg s^-1 cm^-2 arcsec^-2",
+            24,
+            16,
+            150.25,
+            2.125,
+            scale,
+            0.1,
+        );
+        meta.crpix = [5.25, 11.75, 1.0];
+        meta.cd = Some(cd);
+
+        let bytes = write_fits_2d(&vec![1.0_f32; 24 * 16], 24, 16, &meta).unwrap();
+        let summary = inspect_fits_header(&bytes).unwrap();
+        assert_eq!(summary.ctype, vec!["RA---TAN", "DEC--TAN"]);
+        assert!((summary.crpix[0] - 5.25).abs() < 1e-12);
+        assert!((summary.crpix[1] - 11.75).abs() < 1e-12);
+        let parsed_cd = summary.cd.expect("CD1_1..CD2_2 must round-trip");
+        for (got, want) in parsed_cd.iter().zip(cd.iter()) {
+            assert!((got - want).abs() < 1e-12, "CD mismatch: {got} vs {want}");
+        }
+        // Per FITS WCS Paper I §2.1.2, CDELT1/CDELT2 must not be emitted alongside CD1_1..CD2_2.
+        let hdr_str = std::str::from_utf8(&bytes[..summary.data_offset_bytes]).unwrap();
+        assert!(hdr_str.contains("CD1_1   ="), "{hdr_str}");
+        assert!(hdr_str.contains("CD1_2   ="), "{hdr_str}");
+        assert!(hdr_str.contains("CD2_1   ="), "{hdr_str}");
+        assert!(hdr_str.contains("CD2_2   ="), "{hdr_str}");
+        assert!(!hdr_str.contains("CDELT1  ="), "CDELT1 must not accompany CDi_j");
+        assert!(!hdr_str.contains("CDELT2  ="), "CDELT2 must not accompany CDi_j");
     }
 }
