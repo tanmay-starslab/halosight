@@ -1375,33 +1375,45 @@ def run_class():
         "tau_reio": PARAMS["tau"],
         "A_s": PARAMS["As"],
         "n_s": PARAMS["ns"],
-        "N_ncdm": 1 if PARAMS["mnu"] > 0.0 else 0,
-        "N_ur": max(0.0, PARAMS["nnu"] - (3.0 * 1.0132 if PARAMS["mnu"] > 0.0 else 0.0)),
         "w0_fld": PARAMS["w"],
         "wa_fld": PARAMS["wa"],
         "Omega_Lambda": 0.0,
         "P_k_max_h/Mpc": 10.0,
-        "z_pk": PARAMS["z_pk"],
+        "z_max_pk": max(PARAMS["z_pk"], 0.5),
     }}
     if PARAMS["mnu"] > 0.0:
-        class_params["m_ncdm"] = PARAMS["mnu"] / 3.0
-        class_params["deg_ncdm"] = 3.0
+        neff_per_species = 1.0132
+        if PARAMS["nnu"] >= 3.0 * neff_per_species:
+            deg_ncdm = 3.0
+            n_ur = max(0.0, PARAMS["nnu"] - 3.0 * neff_per_species)
+        else:
+            deg_ncdm = max(0.1, PARAMS["nnu"] / neff_per_species)
+            n_ur = 0.0
+        class_params["N_ncdm"] = 1
+        class_params["m_ncdm"] = PARAMS["mnu"] / deg_ncdm
+        class_params["deg_ncdm"] = deg_ncdm
+        class_params["N_ur"] = n_ur
+    else:
+        class_params["N_ncdm"] = 0
+        class_params["N_ur"] = max(0.0, PARAMS["nnu"])
     if PARAMS["r"] > 0.0:
         class_params["modes"] = "s,t"
         class_params["r"] = PARAMS["r"]
     if "{class_nonlin}":
         class_params["non linear"] = "{class_nonlin}"
 
-    cosmo.set(class_params)
-    cosmo.compute()
-    cls = cosmo.lensed_cl(PARAMS["lmax"])
-    kh = np.logspace(-4, 1, {num_k})
-    h = cosmo.h()
-    pk = np.array([cosmo.pk(k * h, PARAMS["z_pk"]) * h**3 for k in kh])
-    print(f"[CLASS] r_s(z_d) = {{cosmo.rs_drag():.2f}} Mpc, 100*theta_s = {{100.0 * cosmo.theta_s_100() / 100.0:.5f}}, sigma8(z=0) = {{cosmo.sigma8():.4f}}")
-    cosmo.struct_cleanup()
-    cosmo.empty()
-    return cls, kh, pk
+    try:
+        cosmo.set(class_params)
+        cosmo.compute()
+        cls = cosmo.lensed_cl(PARAMS["lmax"])
+        kh = np.logspace(-4, 1, {num_k})
+        h = cosmo.h()
+        pk = np.array([cosmo.pk(k * h, PARAMS["z_pk"]) * h**3 for k in kh])
+        print(f"[CLASS] r_s(z_d) = {{cosmo.rs_drag():.2f}} Mpc, 100*theta_s = {{cosmo.theta_s_100():.5f}}, sigma8(z=0) = {{cosmo.sigma8():.4f}}")
+        return cls, kh, pk
+    finally:
+        cosmo.struct_cleanup()
+        cosmo.empty()
 
 
 if __name__ == "__main__":
@@ -1443,6 +1455,99 @@ if __name__ == "__main__":
 /// Generate a CAMB/CLASS-compatible `params.ini` configuration file.
 pub fn generate_params_ini(req: &CambClassRequest, derived: &CambClassDerivedParams) -> String {
     let label = sanitize_identifier(&req.run_label, "cosmo_run", 40);
+
+    if req.code_target == BoltzmannCodeTarget::Class {
+        let neff_per_species = 1.0132_f64;
+        let (n_ncdm, n_ur, m_ncdm_line, deg_ncdm_line) = if req.sum_mnu_ev > 0.0 {
+            let (deg_ncdm, n_ur) = if req.n_eff >= 3.0 * neff_per_species {
+                (3.0, (req.n_eff - 3.0 * neff_per_species).max(0.0))
+            } else {
+                ((req.n_eff / neff_per_species).max(0.1), 0.0)
+            };
+            let m_ncdm = req.sum_mnu_ev / deg_ncdm;
+            (
+                1,
+                n_ur,
+                format!("m_ncdm = {m_ncdm:.6}\n"),
+                format!("deg_ncdm = {deg_ncdm:.4}\n"),
+            )
+        } else {
+            (0, req.n_eff.max(0.0), String::new(), String::new())
+        };
+        let non_linear_line = match req.nonlinear_model {
+            NonlinearModel::Linear => String::new(),
+            NonlinearModel::HalofitTakahashi => "non linear = halofit\n".to_string(),
+            NonlinearModel::Hmcode2020 => "non linear = hmcode\n".to_string(),
+        };
+        let tensor_block = if req.r_tensor > 0.0 {
+            format!("modes = s,t\nr = {:.5}\n", req.r_tensor)
+        } else {
+            "modes = s\n".to_string()
+        };
+        return format!(
+            r#"# HaloSight CLASS Cosmology Parameter Deck (params.ini)
+# Run label: {label}
+# Target engine: class
+root = output/{label}_
+
+# Background & density parameters
+h = {h:.6}
+omega_b = {ombh2:.6}
+omega_cdm = {omch2:.6}
+Omega_k = 0.0
+T_cmb = {tcmb:.4}
+
+# Massive neutrinos & relativistic species
+N_ncdm = {n_ncdm}
+{m_ncdm_line}{deg_ncdm_line}N_ur = {n_ur:.4}
+
+# CPL Dark Energy (w0 - wa)
+Omega_Lambda = 0.0
+w0_fld = {w0:.4}
+wa_fld = {wa:.4}
+
+# Primordial power spectrum & reionization
+A_s = {a_s:.6e}
+n_s = {ns:.5}
+{tensor_block}tau_reio = {tau:.5}
+
+# Multipole & matter power spectrum settings
+output = tCl,pCl,lCl,mPk
+lensing = yes
+{non_linear_line}l_max_scalars = {lmax}
+P_k_max_h/Mpc = 10.0
+z_max_pk = {z_max_pk:.4}
+z_pk = {z_pk:.4}
+
+# HaloSight native reference summary
+# r_d = {r_d:.2} Mpc | 100*theta_* = {theta100:.5} | sigma_8(0) = {sigma8:.4} | S_8 = {s8:.4}
+"#,
+            label = label,
+            h = req.h0 / 100.0,
+            ombh2 = req.omega_b_h2,
+            omch2 = req.omega_c_h2,
+            tcmb = T_CMB_K,
+            n_ncdm = n_ncdm,
+            m_ncdm_line = m_ncdm_line,
+            deg_ncdm_line = deg_ncdm_line,
+            n_ur = n_ur,
+            w0 = req.w0,
+            wa = req.wa,
+            a_s = derived.a_s,
+            ns = req.n_s,
+            tensor_block = tensor_block,
+            tau = req.tau_reio,
+            non_linear_line = non_linear_line,
+            lmax = req.l_max,
+            z_max_pk = req.redshift_pk.max(0.5),
+            z_pk = req.redshift_pk,
+            r_d = derived.r_d_mpc,
+            theta100 = derived.theta_star_100,
+            sigma8 = derived.sigma_8_z0,
+            s8 = derived.s_8,
+        );
+    }
+
     let do_nl = match req.nonlinear_model {
         NonlinearModel::Linear => 0,
         NonlinearModel::HalofitTakahashi | NonlinearModel::Hmcode2020 => 3,
@@ -1451,6 +1556,15 @@ pub fn generate_params_ini(req: &CambClassRequest, derived: &CambClassDerivedPar
         NonlinearModel::Linear => 4,
         NonlinearModel::HalofitTakahashi => 4,
         NonlinearModel::Hmcode2020 => 9,
+    };
+    let (n_massless, n_massive, nu_eigen, nu_deg) = if req.sum_mnu_ev > 0.0 {
+        if req.n_eff >= 3.0 {
+            ((req.n_eff - 3.0).max(0.0), 3, 1, "3.0".to_string())
+        } else {
+            (0.0, 1, 1, format!("{:.4}", req.n_eff.max(0.1)))
+        }
+    } else {
+        (req.n_eff.max(0.0), 0, 0, "0".to_string())
     };
 
     format!(
@@ -1507,14 +1621,10 @@ transfer_redshift(1) = {z_pk:.4}
         omch2 = req.omega_c_h2,
         tcmb = T_CMB_K,
         omnuh2 = req.sum_mnu_ev / MNU_EV_PER_OMEGA_NU_H2,
-        n_massless = if req.sum_mnu_ev > 0.0 {
-            (req.n_eff - 3.0).max(0.0)
-        } else {
-            req.n_eff
-        },
-        n_massive = if req.sum_mnu_ev > 0.0 { 3 } else { 0 },
-        nu_eigen = if req.sum_mnu_ev > 0.0 { 1 } else { 0 },
-        nu_deg = if req.sum_mnu_ev > 0.0 { "3" } else { "0" },
+        n_massless = n_massless,
+        n_massive = n_massive,
+        nu_eigen = nu_eigen,
+        nu_deg = nu_deg,
         w0 = req.w0,
         wa = req.wa,
         a_s = derived.a_s,
@@ -2020,7 +2130,12 @@ mod tests {
             assert!(!resp.matter_pk.is_empty());
             assert!(resp.run_camb_class_py.contains("def run_camb():"));
             assert!(resp.run_camb_class_py.contains("def run_class():"));
-            assert!(resp.params_ini.contains("hubble ="));
+            if req.code_target == BoltzmannCodeTarget::Class {
+                assert!(resp.params_ini.contains("omega_b ="));
+                assert!(resp.params_ini.contains("z_max_pk ="));
+            } else {
+                assert!(resp.params_ini.contains("hubble ="));
+            }
             assert!(resp.bibtex.contains("Lewis2000CAMB"));
             assert!(resp.bibtex.contains("Blas2011CLASS"));
         }
@@ -2037,15 +2152,45 @@ mod tests {
         let py = &resp.run_camb_class_py;
 
         // Must-Fix #1: CLASS N_ur must subtract all 3 degenerate massive species (3.0 * 1.0132)
-        // when m_ncdm = PARAMS["mnu"] / 3.0 and deg_ncdm = 3.0.
+        // when nnu >= 3.0396, scale deg_ncdm when nnu < 3.0396, and emit valid z_max_pk (not z_pk).
         assert!(
-            py.contains(
-                r#""N_ur": max(0.0, PARAMS["nnu"] - (3.0 * 1.0132 if PARAMS["mnu"] > 0.0 else 0.0)),"#
-            ),
+            py.contains(r#"n_ur = max(0.0, PARAMS["nnu"] - 3.0 * neff_per_species)"#),
             "CLASS N_ur must subtract 3.0 * 1.0132 for 3 degenerate massive species"
         );
-        assert!(py.contains(r#"class_params["m_ncdm"] = PARAMS["mnu"] / 3.0"#));
-        assert!(py.contains(r#"class_params["deg_ncdm"] = 3.0"#));
+        assert!(
+            py.contains(r#"deg_ncdm = max(0.1, PARAMS["nnu"] / neff_per_species)"#),
+            "CLASS deg_ncdm must scale when n_eff < 3.0396"
+        );
+        assert!(py.contains(r#"class_params["m_ncdm"] = PARAMS["mnu"] / deg_ncdm"#));
+        assert!(py.contains(r#""z_max_pk": max(PARAMS["z_pk"], 0.5),"#));
+        assert!(
+            !py.contains(r#""z_pk": PARAMS["z_pk"]"#),
+            "CLASS classy dict must not emit invalid key 'z_pk'"
+        );
+        assert!(py.contains("finally:\n        cosmo.struct_cleanup()"));
+
+        // CLASS params.ini must use CLASS syntax (not CAMB hubble=/ombh2=)
+        let mut class_req = req.clone();
+        class_req.code_target = BoltzmannCodeTarget::Class;
+        let class_resp = run_camb_class_toolkit(&class_req).expect("CLASS DESI preset");
+        assert!(class_resp.params_ini.contains("omega_b ="));
+        assert!(class_resp.params_ini.contains("wa_fld = -0.7500"));
+        assert!(!class_resp.params_ini.contains("hubble ="));
+
+        // Low N_eff (< 3.04) with massive neutrinos must preserve N_eff instead of clamping to 3.04
+        let mut low_neff = CambClassPreset::Planck18Lcdm.default_request();
+        low_neff.preset = None;
+        low_neff.n_eff = 2.4;
+        low_neff.sum_mnu_ev = 0.06;
+        low_neff.code_target = BoltzmannCodeTarget::Camb;
+        let low_camb = run_camb_class_toolkit(&low_neff).expect("low N_eff CAMB");
+        assert!(low_camb.params_ini.contains("massless_neutrinos = 0.0000"));
+        assert!(low_camb.params_ini.contains("nu_mass_degeneracies = 2.4000"));
+
+        low_neff.code_target = BoltzmannCodeTarget::Class;
+        let low_class = run_camb_class_toolkit(&low_neff).expect("low N_eff CLASS");
+        assert!(low_class.params_ini.contains("N_ur = 0.0000"));
+        assert!(low_class.params_ini.contains("deg_ncdm = 2.3687"));
 
         // Must-Fix #2: CAMB set_matter_power must include z=0.0 alongside z_pk so
         // results.get_sigma8_0() evaluates at z=0 while returning P(k, z_pk).

@@ -804,7 +804,7 @@ function bootstrap(): () => void {
   let openRbcodesToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
   let openUpstreamSpecPipeline = (): void => {};
   let openGalaxToolkit = (): void => {};
-  let openHaloxToolkit = (): void => {};
+  let openHaloxToolkit = (_opts?: { presetId?: string }): void => {};
   let openDspsToolkit = (_opts?: { preset?: string }): void => {};
   let openPowderdayToolkit = (_presetId?: string): void => {};
   let openGrizliToolkit = (_opts?: { preset?: string }): void => {};
@@ -835,7 +835,7 @@ function bootstrap(): () => void {
   let openCigaleToolkit = (): void => {};
   let openEnzoGrackleToolkit = (_opts?: { presetId?: string }): void => {};
   let openRamsesToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
-  let openCambClassToolkit = (_opts?: { presetId?: string | null }): void => {};
+  let openCambClassToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
   let openLenstronomyToolkit = (_opts?: { presetId?: string | null }): void => {};
   let openArepoSublinkToolkit = (_opts?: { presetId?: string | null }): void => {};
   let openPhoebeToolkit = (_opts?: { popout?: boolean; presetId?: string | null; preset?: string | null }): void => {};
@@ -3197,7 +3197,7 @@ function bootstrap(): () => void {
       case 'halox':
       case 'halox-toolkit':
       case 'halox-jax':
-        openHaloxToolkit();
+        openHaloxToolkit(presetId ? { presetId } : undefined);
         return true;
       case 'dsps':
       case 'dsps-toolkit':
@@ -3296,7 +3296,7 @@ function bootstrap(): () => void {
       case 'camb':
       case 'class':
       case 'classy':
-        openCambClassToolkit({ presetId: presetId ?? undefined });
+        openCambClassToolkit({ popout: true, presetId: presetId ?? undefined });
         return true;
       case 'lenstronomy':
       case 'lenstronomy-toolkit':
@@ -3847,8 +3847,8 @@ function bootstrap(): () => void {
     void galaxToolkitModal.open();
   };
 
-  openHaloxToolkit = () => {
-    void haloxToolkitModal.open();
+  openHaloxToolkit = (opts?: { presetId?: string }) => {
+    void haloxToolkitModal.open(opts);
   };
 
   openDspsToolkit = (opts?: { preset?: string }) => {
@@ -4003,7 +4003,7 @@ function bootstrap(): () => void {
     void ramsesToolkitModal.open(opts);
   };
 
-  openCambClassToolkit = (opts?: { presetId?: string | null }) => {
+  openCambClassToolkit = (opts?: { popout?: boolean; presetId?: string | null }) => {
     void cambClassToolkitModal.open(opts);
   };
 

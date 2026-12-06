@@ -8,7 +8,7 @@ error on this host), pyigm, pyxspec and sherpa (no distribution); rbcodes came f
 Two surfaces run a toolkit:
 
 - **Toolkit endpoint** (`/api/toolkits/<id>/run` and siblings, the toolkit window): native Rust in `crates/cgs-core`.
-  Only `pyneb`, `rbcodes`, `lenstronomy`, `ppxf`, `radex`, and `phoebe` can hand the computation to the upstream package directly.
+  Only `camb-class`, `pyneb`, `rbcodes`, `lenstronomy`, `ppxf`, `radex`, `pyigm`, and `phoebe` can hand the computation to the upstream package directly.
 - **Workbench route** (`scripts/upstream_*_worker.py`, the Upstream workbenches): calls the upstream
   package when it is importable and reports `engine_mode` (`upstream` or `builtin_preview`).
 
@@ -27,7 +27,7 @@ installed and are not verified.
 | arepo-sublink | not installed | native Rust | none | - |
 | athena | not installed | native Rust | none | - |
 | bagpipes | bagpipes 1.4.1 | native Rust | sed bagpipes | builtin_preview |
-| camb-class | camb 2.0.5 | native Rust | none | - |
+| camb-class | camb 2.0.5 | native Rust / upstream via POST /api/toolkits/camb-class/upstream | cosmo_igm camb-class | upstream (2.0.5) |
 | cigale | not installed | native Rust | none | - |
 | cloudy | not installed | native Rust | rt cloudy | builtin_preview |
 | colossus | colossus 1.4.0 | native Rust | dynamics colossus hmf | upstream (1.4.0) |
@@ -42,7 +42,7 @@ installed and are not verified.
 | gizmo-fire | not installed | native Rust | none | - |
 | grizli | grizli 1.14.3 | native Rust | sed grizli | builtin_preview |
 | halotools | halotools 0.9.5 | native Rust | none | - |
-| halox | halox 2.1.1 | native Rust | dynamics halox hmf | builtin_preview |
+| halox | halox 2.1.1 | native Rust | dynamics halox hmf | upstream (2.1.1) |
 | lenstronomy | lenstronomy 1.14.3 | upstream (1.14.3) / analytical_preview | none | - |
 | linetools | linetools 0.3.2 | native Rust | spec line_id | upstream (0.3.2) |
 | mesa | not installed | native Rust | none | - |
@@ -63,7 +63,7 @@ installed and are not verified.
 | rockstar | not installed | native Rust | none | - |
 | skirt | not installed | native Rust | none | - |
 | smart | not installed | native Rust | rt smart | builtin_preview |
-| swift | not installed | native Rust | none | - |
+| swift | not installed | native Rust | mcmc-sim swift | analytical_preview |
 | thor | not installed | native Rust | rt thor | builtin_preview |
 | trident | yt 4.4.4, trident 1.4.2 | native Rust | spec trident_ray | upstream (1.4.2) |
 | voigtfit | VoigtFit 3.23.2 | native Rust | spec voigt_fit | builtin_preview |
@@ -77,7 +77,6 @@ Installed here but the workbench route did not execute it:
 - galapy (sed galapy): Detected installed galapy (v0.6.2); executed HaloSight built-in physical SED/JWST forward model with emcee posterior sampler and exported a reproducible galapy Python script.
 - galax (dynamics galax potential): galax native execution failed (object.__init__() takes exactly one argument (the instance to initialize)); using symplectic built-in preview
 - grizli (sed grizli): grizli fits slitless grism beams, not photometry, so this run is HaloSight's built-in photometric SED preview with the emcee sampler. The exported grizli script is for real *.beams.fits files and was not executed. (Note text updated with the worker change; the row was observed with grizli 1.14.3 installed.)
-- halox (dynamics halox hmf): halox (2.1.1) does not expose a compatible HMF entrypoint in this build; using Planck18 analytical preview
 - ppxf (sed ppxf): Detected installed ppxf (9.6.2); executed HaloSight built-in physical SED/JWST forward model with emcee posterior sampler and exported a reproducible ppxf Python script.
 - prospector (sed prospector): Detected installed prospector (1.4.1); executed HaloSight built-in physical SED/JWST forward model with emcee posterior sampler and exported a reproducible prospector Python script.
 - rbcodes (spec aodm): Executed Built-in Preview Savage & Sembach (1991) AODM integration; export the reproducible Python script to run rbcodes/linetools directly.

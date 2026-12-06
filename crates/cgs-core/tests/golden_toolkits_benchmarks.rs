@@ -60,6 +60,7 @@ use cgs_core::smart_toolkit::{
     evaluate_rt_sed_components_ujy, luminosity_distance_mpc as smart_dl_mpc, run_smart_toolkit,
     smart_presets,
 };
+use cgs_core::swift_toolkit::{run_swift_toolkit, SwiftPresetId, SwiftToolkitRequest, COSMIC_F_BARYON};
 use cgs_core::thor_toolkit::{run_thor_toolkit, thor_presets};
 use cgs_core::voigtfit_toolkit::{
     preset_request as voigtfit_preset_request, run_voigtfit_toolkit, thermal_b_kms, total_b_kms,
@@ -1375,4 +1376,119 @@ fn toolkit_21_arepo_sublink_voronoi_smbh_and_mpb_scaling() {
     assert!(mw.summary.f_exsitu_final < ell.summary.f_exsitu_final);
     assert!(ell.summary.f_exsitu_final < bcg.summary.f_exsitu_final);
     assert!(bcg.param_arepo_txt.contains("205000.0"));
+}
+
+// ============================================================================
+// 22. SWIFT / SWIFTSIMIO — Halo Baryon Conservation, Virial Scaling & Exports
+// ============================================================================
+
+#[test]
+fn toolkit_22_swift_baryon_conservation_scaling_and_exports() {
+    for preset in [
+        SwiftPresetId::EagleXl,
+        SwiftPresetId::Colibre,
+        SwiftPresetId::FlamingoL1M8,
+        SwiftPresetId::FlamingoL2p8M9,
+        SwiftPresetId::FlamingoJetFgasM8,
+    ] {
+        let req = SwiftToolkitRequest::from_preset(preset);
+        let res = run_swift_toolkit(&req)
+            .unwrap_or_else(|e| panic!("swift preset '{preset:?}' failed: {e}"));
+        assert_eq!(res.engine_mode, "analytical_preview");
+        assert_finite("r500c_kpc", res.kpi.r500c_kpc);
+        assert_finite("t500c_kev", res.kpi.t500c_kev);
+        assert!(res.kpi.target_f_baryon_500c <= COSMIC_F_BARYON + 1e-12);
+        assert_rel_close(
+            "f_gas + f_star == f_baryon",
+            res.kpi.target_f_gas_500c + res.kpi.target_f_star_500c,
+            res.kpi.target_f_baryon_500c,
+            1e-9,
+        );
+        let grid_sum: f64 = res.phase_diagram.mass_fraction_grid.iter().sum();
+        assert_rel_close("phase_diagram sum", grid_sum, 1.0, 1e-9);
+        assert!(res.kpi.n_gas_particles_r500c > 0.0);
+        assert!(res.kpi.box_volume_cmpc3 > 0.0);
+        assert!(res.run_swiftsimio_py.contains("import swiftsimio as sw"));
+        assert!(res.swift_params_yml.contains("SimulationBox:"));
+        assert!(res.bibtex.contains("Schaller2024SWIFT"));
+    }
+
+    // Virial scaling: increasing M500c by 1 dex increases R500c by 10^(1/3) and T500c by 10^(2/3)
+    let mut base = SwiftToolkitRequest::from_preset(SwiftPresetId::FlamingoL1M8);
+    base.log_m500c_msun = 13.5;
+    let r_low = run_swift_toolkit(&base).unwrap();
+    base.log_m500c_msun = 14.5;
+    let r_high = run_swift_toolkit(&base).unwrap();
+    assert_rel_close(
+        "R500c M^(1/3) scaling",
+        r_high.kpi.r500c_kpc / r_low.kpi.r500c_kpc,
+        10.0_f64.cbrt(),
+        1e-9,
+    );
+    assert_rel_close(
+        "T500c M^(2/3) scaling",
+        r_high.kpi.t500c_kev / r_low.kpi.t500c_kev,
+        10.0_f64.powf(2.0 / 3.0),
+        1e-9,
+    );
+}
+
+// ============================================================================
+// 23. CAMB / CLASS — Boltzmann Cosmology, Neutrino Suppression & CPL Growth
+// ============================================================================
+
+#[test]
+fn toolkit_23_camb_class_presets_neutrino_and_cpl_scaling() {
+    use cgs_core::camb_class_toolkit::{
+        run_camb_class_toolkit, BoltzmannCodeTarget, CambClassPreset,
+    };
+
+    for preset in CambClassPreset::all() {
+        let req = preset.default_request();
+        let res = run_camb_class_toolkit(&req)
+            .unwrap_or_else(|e| panic!("camb-class preset '{}' failed: {e}", preset.id()));
+        assert_finite("camb-class r_d_mpc", res.derived.r_d_mpc);
+        assert_finite("camb-class theta_star_100", res.derived.theta_star_100);
+        assert_finite("camb-class sigma_8_z0", res.derived.sigma_8_z0);
+        assert_finite("camb-class s_8", res.derived.s_8);
+        assert!(res.derived.r_d_mpc > 130.0 && res.derived.r_d_mpc < 165.0);
+        assert!(res.derived.theta_star_100 > 0.95 && res.derived.theta_star_100 < 1.15);
+        assert!(res.derived.sigma_8_z0 > 0.5 && res.derived.sigma_8_z0 < 1.2);
+        assert!(!res.cmb.is_empty() && !res.matter_pk.is_empty());
+        assert!(res.run_camb_class_py.contains("\"z_max_pk\""));
+        assert!(!res.run_camb_class_py.contains("\"z_pk\": PARAMS[\"z_pk\"]"));
+        if req.code_target == BoltzmannCodeTarget::Class {
+            assert!(res.params_ini.contains("omega_b ="));
+        } else {
+            assert!(res.params_ini.contains("hubble ="));
+        }
+    }
+
+    // Planck18 LambdaCDM anchor check
+    let planck = run_camb_class_toolkit(&CambClassPreset::Planck18Lcdm.default_request())
+        .expect("planck18");
+    assert_rel_close("Planck18 r_d_mpc", planck.derived.r_d_mpc, 147.1, 0.03);
+    assert_rel_close("Planck18 100*theta_*", planck.derived.theta_star_100, 1.0411, 0.02);
+
+    // Massive neutrino suppression: 0.30 eV suppresses small-scale P(k) and sigma_8 relative to 0.06 eV
+    let mnu03 = run_camb_class_toolkit(&CambClassPreset::MassiveNeutrinos03ev.default_request())
+        .expect("mnu 0.3 eV");
+    assert!(
+        mnu03.derived.sigma_8_z0 < planck.derived.sigma_8_z0,
+        "0.30 eV neutrinos must suppress sigma_8"
+    );
+    assert!(
+        mnu03.derived.max_nu_suppression_pct > planck.derived.max_nu_suppression_pct,
+        "0.30 eV neutrinos must have larger P(k) suppression"
+    );
+
+    // Tensor B-mode scaling: r = 0.03 must boost low-ell BB relative to r = 0
+    let bicep = run_camb_class_toolkit(&CambClassPreset::InflationR003Bicep.default_request())
+        .expect("bicep r=0.03");
+    let bb_bicep_80 = bicep.cmb.iter().find(|s| s.ell >= 80).unwrap().d_bb_uk2;
+    let bb_planck_80 = planck.cmb.iter().find(|s| s.ell >= 80).unwrap().d_bb_uk2;
+    assert!(
+        bb_bicep_80 > bb_planck_80 * 1.5,
+        "r=0.03 must boost ell~80 B-modes: {bb_bicep_80} vs {bb_planck_80}"
+    );
 }

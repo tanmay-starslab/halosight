@@ -341,6 +341,10 @@ pub struct DagTemplate {
     pub name: String,
     pub domain: String,
     pub description: String,
+    #[serde(default)]
+    pub default_execution_mode: ExecutionMode,
+    #[serde(default)]
+    pub live_compatible: bool,
     pub nodes: Vec<DagTemplateNodeSpec>,
     pub edges: Vec<DagEdge>,
 }
@@ -561,6 +565,8 @@ pub fn builtin_templates() -> Vec<DagTemplate> {
             name: "CGM Sightline-to-Voigt-to-CLOUDY Pipeline".to_string(),
             domain: "Circumgalactic Medium Spectroscopy".to_string(),
             description: "End-to-end synthetic sightline workflow: yt LightRay extraction, Trident HST/COS synthetic spectrum, VoigtFit component decomposition (with human approval gate), CLOUDY photoionization inversion, and publication figure assembly.".to_string(),
+            default_execution_mode: ExecutionMode::Simulated,
+            live_compatible: false,
             nodes: vec![
                 DagTemplateNodeSpec {
                     id: "yt-ray".to_string(),
@@ -672,6 +678,8 @@ pub fn builtin_templates() -> Vec<DagTemplate> {
             name: "JWST High-z Galaxy SED & Spectroscopy Pipeline".to_string(),
             domain: "High-Redshift Extragalactic".to_string(),
             description: "Joint spectroscopic and panchromatic SED pipeline for z > 6 galaxies: msaexp NIRSpec extraction, grizli NIRCam grism line mapping, GalaPy/DSPS forward SED modeling (with human approval gate), and Prospector Bayesian SFH posterior.".to_string(),
+            default_execution_mode: ExecutionMode::Simulated,
+            live_compatible: false,
             nodes: vec![
                 DagTemplateNodeSpec {
                     id: "msaexp-extract".to_string(),
@@ -776,6 +784,8 @@ pub fn builtin_templates() -> Vec<DagTemplate> {
             name: "Galactic Halo Dynamics & Stream Pipeline".to_string(),
             domain: "Galactic Dynamics & Dark Matter".to_string(),
             description: "Action-angle halo potential to tidal stream perturbation workflow: Agama potential multipole expansion, galax orbit and stream integration (with human approval gate), and halox HMF subhalo perturbation comparison.".to_string(),
+            default_execution_mode: ExecutionMode::Simulated,
+            live_compatible: false,
             nodes: vec![
                 DagTemplateNodeSpec {
                     id: "agama-potential".to_string(),
@@ -838,6 +848,72 @@ pub fn builtin_templates() -> Vec<DagTemplate> {
                 },
             ],
         },
+        DagTemplate {
+            id: "live-cgm-raycast-voigt-export".to_string(),
+            name: "Live CGM Raycast, VoigtFit & Export Pipeline".to_string(),
+            domain: "Circumgalactic Medium Spectroscopy (Live)".to_string(),
+            description: "Live local execution workflow: real HaloSight physical raycast sightline synthesis, gated Levenberg-Marquardt Voigt profile decomposition, and reproducible spectrum export.".to_string(),
+            default_execution_mode: ExecutionMode::Live,
+            live_compatible: true,
+            nodes: vec![
+                DagTemplateNodeSpec {
+                    id: "live-raycast".to_string(),
+                    label: "Live Physical Raycast".to_string(),
+                    tool: "raycast".to_string(),
+                    role: "Spectroscopy Ray Worker".to_string(),
+                    description: "Cast a real physical sightline through the loaded CGM snapshot at 50 kpc impact parameter.".to_string(),
+                    params: json!({
+                        "impact_kpc": 50.0,
+                        "snr": 25.0,
+                        "ions": ["HI"]
+                    }),
+                    execution_target: ExecutionTarget::Local,
+                    slurm_spec: None,
+                    approval_gate: None,
+                },
+                DagTemplateNodeSpec {
+                    id: "live-voigt-fit".to_string(),
+                    label: "Live VoigtFit Decomposition".to_string(),
+                    tool: "voigt_fit".to_string(),
+                    role: "Line Profile Fitter".to_string(),
+                    description: "Fit multi-component Voigt profiles directly to the upstream live raycast spectrum.".to_string(),
+                    params: json!({
+                        "max_iterations": 80
+                    }),
+                    execution_target: ExecutionTarget::Local,
+                    slurm_spec: None,
+                    approval_gate: Some(ApprovalGateSpec {
+                        required: true,
+                        prompt: "Review upstream live raycast spectrum before executing Levenberg-Marquardt Voigt profile fitting.".to_string(),
+                    }),
+                },
+                DagTemplateNodeSpec {
+                    id: "live-export".to_string(),
+                    label: "Export Citations & Summary".to_string(),
+                    tool: "export".to_string(),
+                    role: "Publication Exporter".to_string(),
+                    description: "Export reproducible BibTeX and methods metadata for the live CGM workflow.".to_string(),
+                    params: json!({
+                        "format": "bibtex"
+                    }),
+                    execution_target: ExecutionTarget::Local,
+                    slurm_spec: None,
+                    approval_gate: None,
+                },
+            ],
+            edges: vec![
+                DagEdge {
+                    from: "live-raycast".to_string(),
+                    to: "live-voigt-fit".to_string(),
+                    artifact_key: Some("synthetic_cos_spectrum".to_string()),
+                },
+                DagEdge {
+                    from: "live-voigt-fit".to_string(),
+                    to: "live-export".to_string(),
+                    artifact_key: Some("voigt_component_table".to_string()),
+                },
+            ],
+        },
     ]
 }
 
@@ -862,14 +938,26 @@ fn sanitize_slurm_job_name(raw: &str) -> String {
 }
 
 fn default_slurm_spec_for_tool(tool: &str) -> SlurmJobSpec {
-    let normalized = tool.trim().to_ascii_lowercase();
+    let trimmed = tool.trim();
+    let normalized = trimmed.to_ascii_lowercase();
     let (toolkit, python_command) = if SUPPORTED_TOOLKITS.contains(&normalized.as_str()) {
         (normalized, None)
+    } else if let Ok(valid_mod) = crate::upstream_runner::validate_upstream_module(trimmed)
+        .or_else(|_| crate::upstream_runner::validate_upstream_module(&normalized))
+        .or_else(|_| {
+            let root = normalized
+                .split(['_', '-'])
+                .next()
+                .unwrap_or(&normalized);
+            crate::upstream_runner::validate_upstream_module(root)
+        })
+    {
+        ("custom_python".to_string(), Some(format!("-m {valid_mod}")))
     } else {
         let safe_tool = sanitize_slurm_job_name(tool);
         (
             "custom_python".to_string(),
-            Some(format!("-m halosight_worker --tool {safe_tool}")),
+            Some(format!("run_{safe_tool}.py")),
         )
     };
     SlurmJobSpec {
@@ -1355,6 +1443,13 @@ fn synthesize_node_artifact(
 }
 
 fn recompute_dag_state(dag: &mut WorkflowDag) {
+    if dag.status == WorkerState::Cancelled {
+        dag.worker_state = WorkerState::Cancelled;
+        dag.ready_nodes.clear();
+        dag.updated_at_ms = now_ms();
+        return;
+    }
+
     let any_running = dag
         .nodes
         .iter()
@@ -1523,7 +1618,7 @@ async fn execute_live_local_node(
 
     let args = prepare_live_tool_args(canonical_tool, node_params, upstream_artifacts);
     let task_id = format!("dag-{dag_id}-{node_id}");
-    let (status, result_val, _created_art) =
+    let (mut status, mut result_val, _created_art) =
         crate::ai_workspace::execute_scientific_tool(state, canonical_tool, &args, &task_id).await;
 
     if !status.is_success() {
@@ -1538,6 +1633,97 @@ async fn execute_live_local_node(
             status.as_u16()
         ));
     }
+
+    // `labs_run` spawns an asynchronous background lab job and returns `202 Accepted`
+    // `{ ok: true, job_id, status: "queued" }`. Poll `labs_job_status` until the job
+    // reaches a terminal state so downstream DAG nodes never receive an unfinished job handle.
+    let initial_http_status = status.as_u16();
+    if canonical_tool == "labs_run" && status == StatusCode::ACCEPTED {
+        let Some(job_id) = result_val
+            .get("job_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        else {
+            return Err(format!(
+                "Live local tool 'labs_run' for node '{node_label}' returned 202 Accepted without a job_id."
+            ));
+        };
+
+        let poll_timeout_secs = args
+            .get("timeout_s")
+            .and_then(Value::as_u64)
+            .unwrap_or(120)
+            .clamp(5, 600)
+            .saturating_add(15);
+        let deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_secs(poll_timeout_secs);
+
+        loop {
+            let (poll_status, poll_val, _) = crate::ai_workspace::execute_scientific_tool(
+                state,
+                "labs_job_status",
+                &json!({ "job_id": job_id }),
+                &task_id,
+            )
+            .await;
+
+            if !poll_status.is_success() {
+                let detail = poll_val
+                    .get("error")
+                    .or_else(|| poll_val.get("detail"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| poll_val.to_string());
+                return Err(format!(
+                    "Polling labs_run job '{job_id}' for node '{node_label}' failed (HTTP {}): {detail}",
+                    poll_status.as_u16()
+                ));
+            }
+
+            let job_status = poll_val
+                .get("status")
+                .or_else(|| poll_val.get("job").and_then(|j| j.get("status")))
+                .and_then(Value::as_str)
+                .unwrap_or("unknown");
+
+            match job_status {
+                "succeeded" => {
+                    status = poll_status;
+                    result_val = poll_val;
+                    break;
+                }
+                "failed" | "cancelled" | "interrupted" => {
+                    let detail = poll_val
+                        .get("error")
+                        .or_else(|| poll_val.get("job").and_then(|j| j.get("error")))
+                        .and_then(Value::as_str)
+                        .unwrap_or("lab job did not succeed");
+                    return Err(format!(
+                        "Live labs_run job '{job_id}' for node '{node_label}' ended with status '{job_status}': {detail}"
+                    ));
+                }
+                _ => {
+                    if tokio::time::Instant::now() >= deadline {
+                        return Err(format!(
+                            "Timed out waiting for live labs_run job '{job_id}' (last status: '{job_status}')."
+                        ));
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+            }
+        }
+    }
+
+    let env_group = if canonical_tool == "labs_run" {
+        args.get("toolkit")
+            .and_then(Value::as_str)
+            .and_then(crate::envs::group_for_toolkit)
+    } else {
+        crate::envs::group_for_toolkit(node_tool)
+            .or_else(|| crate::envs::group_for_toolkit(canonical_tool))
+    };
 
     let ts = now_ms();
     let upstream_ids: Vec<&str> = upstream_artifacts.iter().map(|a| a.id.as_str()).collect();
@@ -1557,7 +1743,9 @@ async fn execute_live_local_node(
             "execution_mode": "live",
             "execution_target": "local",
             "tool": canonical_tool,
+            "env_group": env_group,
             "http_status": status.as_u16(),
+            "initial_http_status": initial_http_status,
             "upstream_artifacts": upstream_ids,
             "params": args,
             "result": result_val,
@@ -1714,13 +1902,13 @@ pub fn advance_dag_with_slurm_dir(dag: &mut WorkflowDag, slurm_jobs_dir: &std::p
                         "Live execution_mode is only supported for Slurm-targeted nodes; local execution is simulated."
                             .to_string(),
                     );
-                    dag.execution_log.push(ExecutionLogEntry {
+                    let node_label = node.label.clone();
+                    dag.push_log(ExecutionLogEntry {
                         timestamp_ms: ts,
                         node_id: Some(node_id.clone()),
                         event: "live_local_unsupported".to_string(),
                         message: format!(
-                            "Refused to synthesize simulated candidate artifact for '{}' in live execution_mode.",
-                            node.label
+                            "Refused to synthesize simulated candidate artifact for '{node_label}' in live execution_mode."
                         ),
                     });
                     made_progress = true;
@@ -1761,13 +1949,13 @@ pub fn advance_dag_with_slurm_dir(dag: &mut WorkflowDag, slurm_jobs_dir: &std::p
                     "Live execution_mode is only supported for Slurm-targeted nodes; local execution is simulated."
                         .to_string(),
                 );
-                dag.execution_log.push(ExecutionLogEntry {
+                let node_label = node.label.clone();
+                dag.push_log(ExecutionLogEntry {
                     timestamp_ms: ts,
                     node_id: Some(node_id.clone()),
                     event: "live_local_unsupported".to_string(),
                     message: format!(
-                        "Refused to run simulated local execution for '{}' in live execution_mode.",
-                        node.label
+                        "Refused to run simulated local execution for '{node_label}' in live execution_mode."
                     ),
                 });
                 made_progress = true;
@@ -1869,22 +2057,70 @@ impl AgentOrchestratorState {
     }
 
     pub fn with_storage(storage_path: std::path::PathBuf) -> Self {
-        let loaded: Vec<WorkflowDag> = std::fs::read(&storage_path)
+        let mut loaded: Vec<WorkflowDag> = std::fs::read(&storage_path)
             .ok()
             .and_then(|bytes| serde_json::from_slice::<Vec<WorkflowDag>>(&bytes).ok())
             .unwrap_or_default();
+
+        // Recover any local (or unsubmitted Slurm) nodes that were mid-flight `Running`
+        // when the server stopped so DAGs are never permanently wedged across restarts.
+        let mut recovered_any = false;
+        let ts = now_ms();
+        for dag in &mut loaded {
+            if dag.status == WorkerState::Cancelled {
+                continue;
+            }
+            let mut dag_recovered = false;
+            let mut interrupted_ids: Vec<String> = Vec::new();
+            for node in &mut dag.nodes {
+                let stale_running = node.status == NodeStatus::Running
+                    && (node.execution_target == ExecutionTarget::Local
+                        || (node.execution_target == ExecutionTarget::Slurm
+                            && node.slurm_job_id.is_none()));
+                if stale_running {
+                    node.status = NodeStatus::Failed;
+                    node.worker_state = WorkerState::Failed;
+                    node.completed_at_ms = Some(ts);
+                    node.error = Some(
+                        "Interrupted by server restart while running; retry node to re-execute."
+                            .to_string(),
+                    );
+                    interrupted_ids.push(node.id.clone());
+                    dag_recovered = true;
+                }
+            }
+            if dag_recovered {
+                for node_id in interrupted_ids {
+                    dag.push_log(ExecutionLogEntry {
+                        timestamp_ms: ts,
+                        node_id: Some(node_id.clone()),
+                        event: "node_interrupted".to_string(),
+                        message: format!(
+                            "Node '{node_id}' was running across a server restart and was marked failed for retry."
+                        ),
+                    });
+                }
+                recompute_dag_state(dag);
+                recovered_any = true;
+            }
+        }
+
         let max_seq = loaded
             .iter()
             .filter_map(|d| d.id.strip_prefix("dag-")?.parse::<u64>().ok())
             .max()
             .unwrap_or(0);
-        Self {
+        let state = Self {
             dags: Arc::new(RwLock::new(loaded)),
             seq: Arc::new(AtomicU64::new(max_seq.saturating_add(1))),
             storage_path: Some(storage_path),
             persist_lock: Arc::new(Mutex::new(())),
             persist_seq: Arc::new(AtomicU64::new(1)),
+        };
+        if recovered_any {
+            state.persist_current_state();
         }
+        state
     }
 
     /// Serialize snapshot persistence so concurrent mutations cannot rename an older snapshot
@@ -1958,7 +2194,16 @@ impl AgentOrchestratorState {
     }
 
     pub fn create_dag(&self, req: CreateDagRequest) -> Result<WorkflowDag, (StatusCode, Value)> {
-        let (name, description, template_id, node_specs, edges) =
+        let default_dir = std::env::temp_dir().join("halosight_slurm_jobs");
+        self.create_dag_with_slurm_dir(req, &default_dir)
+    }
+
+    pub fn create_dag_with_slurm_dir(
+        &self,
+        req: CreateDagRequest,
+        slurm_jobs_dir: &std::path::Path,
+    ) -> Result<WorkflowDag, (StatusCode, Value)> {
+        let (name, description, template_id, template_default_mode, node_specs, edges) =
             if let Some(tid) = req.template_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
                 let templates = builtin_templates();
                 let Some(tpl) = templates.into_iter().find(|t| t.id == tid) else {
@@ -1988,6 +2233,7 @@ impl AgentOrchestratorState {
                     name,
                     description,
                     Some(tpl.id),
+                    tpl.default_execution_mode,
                     req.nodes.unwrap_or(tpl.nodes),
                     req.edges.unwrap_or(tpl.edges),
                 )
@@ -2002,10 +2248,17 @@ impl AgentOrchestratorState {
                 let description = req.description.unwrap_or_default();
                 let nodes = req.nodes.unwrap_or_default();
                 let edges = req.edges.unwrap_or_default();
-                (name, description, None, nodes, edges)
+                (
+                    name,
+                    description,
+                    None,
+                    ExecutionMode::Simulated,
+                    nodes,
+                    edges,
+                )
             };
 
-        let execution_mode = req.execution_mode.unwrap_or_default();
+        let execution_mode = req.execution_mode.unwrap_or(template_default_mode);
         let mut nodes = build_nodes_from_specs(node_specs);
         let mut seen_edge_keys: HashSet<(String, String, Option<String>)> = HashSet::new();
         let edges: Vec<DagEdge> = edges
@@ -2141,12 +2394,11 @@ impl AgentOrchestratorState {
 
         // Validate Slurm job specifications up front so shell injection or invalid
         // resource requests are rejected before the DAG is created.
-        let validation_jobs_dir = std::env::temp_dir().join("halosight_slurm_jobs");
         for node in &nodes {
             if node.execution_target == ExecutionTarget::Slurm {
                 let sbatch_req = build_sbatch_request_for_node("validate", node);
                 if let Err(err_msg) =
-                    slurm_cluster::preview_sbatch_for_spec(&sbatch_req, &validation_jobs_dir)
+                    slurm_cluster::preview_sbatch_for_spec(&sbatch_req, slurm_jobs_dir)
                 {
                     return Err((
                         StatusCode::BAD_REQUEST,
@@ -2269,6 +2521,17 @@ impl AgentOrchestratorState {
         node_id: &str,
         req: ApproveNodeRequest,
     ) -> Result<WorkflowDag, (StatusCode, Value)> {
+        let default_dir = std::env::temp_dir().join("halosight_slurm_jobs");
+        self.approve_node_with_slurm_dir(dag_id, node_id, req, &default_dir)
+    }
+
+    pub fn approve_node_with_slurm_dir(
+        &self,
+        dag_id: &str,
+        node_id: &str,
+        req: ApproveNodeRequest,
+        slurm_jobs_dir: &std::path::Path,
+    ) -> Result<WorkflowDag, (StatusCode, Value)> {
         let mut guard = self.dags.write().map_err(|_| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -2386,7 +2649,7 @@ impl AgentOrchestratorState {
                 ),
             });
             if req.auto_resume {
-                advance_dag(dag);
+                advance_dag_with_slurm_dir(dag, slurm_jobs_dir);
             } else {
                 let any_failed = dag
                     .nodes
@@ -2532,18 +2795,34 @@ impl AgentOrchestratorState {
             ));
         }
 
-        // Apply optional parameter override on the retried node.
+        // Apply optional parameter override on the retried node after validating size bounds.
         if let Some(new_params) = req.params {
+            let mut merged_params = dag.nodes[target_idx].params.clone();
             if let (Some(existing_obj), Some(patch_obj)) = (
-                dag.nodes[target_idx].params.as_object_mut(),
+                merged_params.as_object_mut(),
                 new_params.as_object(),
             ) {
                 for (k, v) in patch_obj {
                     existing_obj.insert(k.clone(), v.clone());
                 }
             } else {
-                dag.nodes[target_idx].params = new_params;
+                merged_params = new_params;
             }
+            let params_bytes = serde_json::to_vec(&merged_params)
+                .map(|b| b.len())
+                .unwrap_or(usize::MAX);
+            if params_bytes > MAX_NODE_PARAMS_BYTES {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    json!({
+                        "error": format!(
+                            "Node '{node_id}' params exceed maximum serialized size ({MAX_NODE_PARAMS_BYTES} bytes)."
+                        ),
+                        "code": "PARAMS_TOO_LARGE"
+                    }),
+                ));
+            }
+            dag.nodes[target_idx].params = merged_params;
         }
 
         // Collect target node and all downstream descendants via BFS.
@@ -2617,7 +2896,7 @@ impl AgentOrchestratorState {
         dag.status = aggregate_state;
         dag.worker_state = aggregate_state;
         dag.updated_at_ms = ts;
-        dag.execution_log.push(ExecutionLogEntry {
+        dag.push_log(ExecutionLogEntry {
             timestamp_ms: ts,
             node_id: Some(node_id.to_string()),
             event: "node_retried".to_string(),
@@ -2742,8 +3021,9 @@ impl AgentOrchestratorState {
             let this = self.clone();
             let dag_id_owned = dag_id.to_string();
             let node_id_owned = node_id.to_string();
+            let jobs_dir = slurm_cluster.jobs_dir.clone();
             return tokio::task::spawn_blocking(move || {
-                this.approve_node(&dag_id_owned, &node_id_owned, req)
+                this.approve_node_with_slurm_dir(&dag_id_owned, &node_id_owned, req, &jobs_dir)
             })
             .await
             .map_err(|e| {
@@ -3297,11 +3577,20 @@ impl AgentOrchestratorState {
                     };
                     let ts = now_ms();
                     let is_slurm = dag.nodes[node_idx].execution_target == ExecutionTarget::Slurm;
+                    let tool_requires_confirm = !is_slurm
+                        && crate::ai_workspace::live_dag_tool_requires_confirmation(
+                            &dag.nodes[node_idx].tool,
+                        );
+                    let gate_already_approved = dag.nodes[node_idx]
+                        .approval_gate
+                        .as_ref()
+                        .is_some_and(|g| g.status == ApprovalDecision::Approved);
                     let needs_approval = is_slurm
                         || dag.nodes[node_idx]
                             .approval_gate
                             .as_ref()
-                            .is_some_and(|g| g.required && g.status == ApprovalDecision::Pending);
+                            .is_some_and(|g| g.required && g.status == ApprovalDecision::Pending)
+                        || (tool_requires_confirm && !gate_already_approved);
 
                     if is_slurm {
                         let dag_id_clone = dag.id.clone();
@@ -3392,6 +3681,19 @@ impl AgentOrchestratorState {
                     if needs_approval {
                         let dag_id_clone = dag.id.clone();
                         let node = &mut dag.nodes[node_idx];
+                        if node.approval_gate.is_none() {
+                            node.approval_gate = Some(ApprovalGate {
+                                required: true,
+                                prompt: format!(
+                                    "Live tool '{}' requires explicit human confirmation before execution.",
+                                    node.tool
+                                ),
+                                status: ApprovalDecision::Pending,
+                                decided_by: None,
+                                decided_at_ms: None,
+                                note: None,
+                            });
+                        }
                         node.started_at_ms = Some(ts);
                         node.input_artifacts = upstream_artifacts.clone();
                         let upstream_art_ids: Vec<&str> =
@@ -3546,7 +3848,9 @@ impl AgentOrchestratorState {
                     json!({ "error": format!("Workflow DAG '{dag_id}' not found.") }),
                 ));
             };
-            recompute_dag_state(dag);
+            if dag.status != WorkerState::Cancelled {
+                recompute_dag_state(dag);
+            }
             dag.clone()
         };
         self.persist_current_state_async().await;
@@ -3716,6 +4020,21 @@ impl AgentOrchestratorState {
                     json!({ "error": format!("Workflow DAG '{dag_id}' not found.") }),
                 ));
             };
+            if dag.status == WorkerState::Cancelled
+                || dag
+                    .nodes
+                    .iter()
+                    .find(|n| n.id == node_id)
+                    .is_some_and(|n| n.status == NodeStatus::Cancelled)
+            {
+                return Err((
+                    StatusCode::CONFLICT,
+                    json!({
+                        "error": format!("Workflow DAG '{dag_id}' has been cancelled."),
+                        "code": "DAG_CANCELLED"
+                    }),
+                ));
+            }
             let succeeded = if let Some(node) = dag.nodes.iter_mut().find(|n| n.id == node_id) {
                 match exec_res {
                     Ok(artifact) => {
@@ -3753,7 +4072,16 @@ impl AgentOrchestratorState {
                 false
             };
             recompute_dag_state(dag);
-            (dag.clone(), succeeded && req.auto_resume)
+            let should_resume = succeeded && req.auto_resume;
+            if !should_resume {
+                let next_ready = dag.ready_nodes.clone();
+                for node in &mut dag.nodes {
+                    if node.status == NodeStatus::Pending && next_ready.contains(&node.id) {
+                        node.status = NodeStatus::Ready;
+                    }
+                }
+            }
+            (dag.clone(), should_resume)
         };
 
         self.persist_current_state_async().await;
@@ -3855,7 +4183,10 @@ pub async fn dags_post_handler(
     Json(req): Json<CreateDagRequest>,
 ) -> Result<(StatusCode, Json<Value>), (StatusCode, Json<Value>)> {
     let orchestrator = state.agent_orchestrator.clone();
-    let res = tokio::task::spawn_blocking(move || orchestrator.create_dag(req))
+    let jobs_dir = state.slurm_cluster.jobs_dir.clone();
+    let res = tokio::task::spawn_blocking(move || {
+        orchestrator.create_dag_with_slurm_dir(req, &jobs_dir)
+    })
         .await
         .map_err(|e| {
             (
@@ -4040,7 +4371,7 @@ mod tests {
     #[test]
     fn kahn_computes_valid_topological_order_for_all_builtin_templates() {
         let templates = builtin_templates();
-        assert_eq!(templates.len(), 3);
+        assert_eq!(templates.len(), 4);
         for tpl in templates {
             let nodes = build_nodes_from_specs(tpl.nodes);
             let order = kahn_topological_sort(&nodes, &tpl.edges)
@@ -4232,7 +4563,7 @@ mod tests {
         assert_eq!(res.status(), StatusCode::OK);
         let bytes = axum::body::to_bytes(res.into_body(), 1024 * 1024).await.unwrap();
         let body: Value = serde_json::from_slice(&bytes).unwrap();
-        assert_eq!(body["templates"].as_array().unwrap().len(), 3);
+        assert_eq!(body["templates"].as_array().unwrap().len(), 4);
 
         // 2. POST /api/orchestrator/dags with a cyclic DAG -> HTTP 400
         let cyclic_payload = json!({
@@ -5650,5 +5981,734 @@ mod tests {
         assert_eq!(art.payload["simulated"], json!(true));
         assert_eq!(art.payload["execution_mode"], json!("simulated"));
         assert!(art.summary.starts_with("[SIMULATED]"));
+    }
+
+    #[test]
+    fn default_slurm_spec_for_tool_passes_validation_for_non_supported_toolkits() {
+        let state = AgentOrchestratorState::new();
+        let tmp = std::env::temp_dir().join(format!("cgs-slurm-default-spec-{}", now_ms()));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // Allowlisted upstream module (not in SUPPORTED_TOOLKITS) -> `-m <module>`
+        let galax_spec = default_slurm_spec_for_tool("galax");
+        assert_eq!(galax_spec.toolkit, "custom_python");
+        assert_eq!(galax_spec.python_command.as_deref(), Some("-m galax"));
+
+        // Compound name whose root is allowlisted (`galapy_dsps` -> `-m galapy`)
+        let galapy_spec = default_slurm_spec_for_tool("galapy_dsps");
+        assert_eq!(galapy_spec.toolkit, "custom_python");
+        assert_eq!(galapy_spec.python_command.as_deref(), Some("-m galapy"));
+
+        // Arbitrary unknown tool -> confined `.py` script (never non-allowlisted `-m halosight_worker`)
+        let custom_spec = default_slurm_spec_for_tool("my_custom_solver");
+        assert_eq!(custom_spec.toolkit, "custom_python");
+        assert_eq!(
+            custom_spec.python_command.as_deref(),
+            Some("run_my_custom_solver.py")
+        );
+
+        // Creating a DAG with Slurm-targeted nodes omitting `slurm_spec` succeeds for all three.
+        let mut n1 = make_node("g1", "galax", false);
+        n1.execution_target = ExecutionTarget::Slurm;
+        let mut n2 = make_node("g2", "galapy_dsps", false);
+        n2.execution_target = ExecutionTarget::Slurm;
+        let mut n3 = make_node("g3", "my_custom_solver", false);
+        n3.execution_target = ExecutionTarget::Slurm;
+
+        let dag = state
+            .create_dag_with_slurm_dir(
+                CreateDagRequest {
+                    name: Some("Slurm Default Spec Test".into()),
+                    execution_mode: Some(ExecutionMode::Live),
+                    nodes: Some(vec![n1, n2, n3]),
+                    edges: Some(vec![]),
+                    ..Default::default()
+                },
+                &tmp,
+            )
+            .expect("default Slurm specs for non-SUPPORTED_TOOLKITS tools must pass validation");
+        assert_eq!(dag.nodes.len(), 3);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn builtin_live_template_executes_end_to_end() {
+        let tmp = std::env::temp_dir().join(format!("cgs-live-template-{}", now_ms()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let app_state = AppState::new(&tmp, &tmp);
+        let app = crate::build_router(app_state);
+
+        // Load demo CGM snapshot for real physical raycast.
+        let open_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/snapshot/open")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "path_or_preset": "demo-cgm", "num_cells": 2000 }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(open_res.status(), StatusCode::OK);
+
+        // Instantiate the built-in live template without overriding execution_mode.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/orchestrator/dags")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "template_id": "live-cgm-raycast-voigt-export" }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+        let created: Value = serde_json::from_slice(
+            &axum::body::to_bytes(res.into_body(), 2 * 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(created["dag"]["execution_mode"], "live");
+        let dag_id = created["dag"]["id"].as_str().unwrap().to_string();
+
+        // Run -> raycast completes, voigt_fit pauses at gate.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/orchestrator/dags/{dag_id}/run"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let paused: Value = serde_json::from_slice(
+            &axum::body::to_bytes(res.into_body(), 4 * 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(paused["dag"]["status"], "waiting_approval");
+
+        // Approve voigt_fit with auto_resume=false -> downstream live-export transitions Pending -> Ready.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!(
+                        "/api/orchestrator/dags/{dag_id}/nodes/live-voigt-fit/approve"
+                    ))
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "approved": true, "auto_resume": false }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let after_approve: Value = serde_json::from_slice(
+            &axum::body::to_bytes(res.into_body(), 4 * 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(after_approve["dag"]["status"], "idle");
+        let export_node = after_approve["dag"]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == "live-export")
+            .unwrap();
+        assert_eq!(
+            export_node["status"], "ready",
+            "downstream node must transition from pending to ready when auto_resume=false"
+        );
+
+        // Resume -> completes live-export.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/orchestrator/dags/{dag_id}/run"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let done: Value = serde_json::from_slice(
+            &axum::body::to_bytes(res.into_body(), 4 * 1024 * 1024)
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(done["dag"]["status"], "completed");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn live_mutating_tool_requires_confirmation_and_labs_run_polls_to_terminal() {
+        let tmp = std::env::temp_dir().join(format!("cgs-live-labs-poll-{}", now_ms()));
+        let tk_root = tmp.join("toolkits");
+        let runtime_dir = tk_root.join("_runtime");
+        let demo_dir = tk_root.join("mini");
+        std::fs::create_dir_all(&runtime_dir).unwrap();
+        std::fs::create_dir_all(&demo_dir).unwrap();
+
+        // Copy real runtime runner from repo or write minimal compliant lab runner script.
+        std::fs::write(
+            runtime_dir.join("halosight_lab_run.py"),
+            r#"import argparse, json, pathlib, sys
+p = argparse.ArgumentParser()
+p.add_argument("--job-dir", required=True)
+jd = pathlib.Path(p.parse_args().job_dir)
+req = json.loads((jd / "request.json").read_text())
+fail = bool(req.get("options", {}).get("should_fail", False))
+with (jd / "events.ndjson").open("w") as f:
+    if fail:
+        f.write(json.dumps({"t": "done", "ok": False, "error": "intentional lab failure"}) + "\n")
+    else:
+        f.write(json.dumps({"t": "done", "ok": True, "summary": {"answer": 42}}) + "\n")
+sys.exit(1 if fail else 0)
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            demo_dir.join("toolkit.toml"),
+            r#"id = "mini"
+name = "Mini Test Lab"
+summary = "Minimal test lab for DAG async polling"
+
+[upstream]
+package = "mini-pkg"
+import = "json"
+redistributable = true
+
+[[options]]
+id = "should_fail"
+label = "Should Fail"
+type = "bool"
+default = false
+
+[[actions]]
+id = "run"
+label = "Run"
+entry = "run.py:run"
+"#,
+        )
+        .unwrap();
+        std::fs::write(demo_dir.join("run.py"), "def run(ctx):\n    pass\n").unwrap();
+
+        let state = AppState::new(tmp.join("ui"), tmp.join("cache"));
+        state.labs.set_overrides(Some("python3".into()), Some(tk_root));
+
+        // 1. Ungated Live `labs_run` node must pause for confirmation (no confirmation bypass).
+        let dag = state
+            .agent_orchestrator
+            .create_dag_with_slurm_dir(
+                CreateDagRequest {
+                    name: Some("Live Labs Poll Success".into()),
+                    execution_mode: Some(ExecutionMode::Live),
+                    nodes: Some(vec![DagTemplateNodeSpec {
+                        id: "lab-1".into(),
+                        label: "Mini Lab".into(),
+                        tool: "labs_run".into(),
+                        role: "Lab Worker".into(),
+                        description: "Run mini lab".into(),
+                        params: json!({
+                            "toolkit": "mini",
+                            "action": "run",
+                            "options": { "should_fail": false }
+                        }),
+                        execution_target: ExecutionTarget::Local,
+                        slurm_spec: None,
+                        approval_gate: None,
+                    }]),
+                    edges: Some(vec![]),
+                    ..Default::default()
+                },
+                &state.slurm_cluster.jobs_dir,
+            )
+            .unwrap();
+
+        let paused = state
+            .agent_orchestrator
+            .run_dag_with_state(&dag.id, &state)
+            .await
+            .unwrap();
+        assert_eq!(paused.status, WorkerState::WaitingApproval);
+        assert_eq!(paused.nodes[0].status, NodeStatus::PendingApproval);
+        assert!(paused.nodes[0].approval_gate.is_some());
+
+        // 2. Approving executes `labs_run` (202 Accepted) and polls until `succeeded`.
+        let done = state
+            .agent_orchestrator
+            .approve_node_with_state(
+                &dag.id,
+                "lab-1",
+                ApproveNodeRequest {
+                    approved: true,
+                    note: None,
+                    decided_by: Some("tester".into()),
+                    auto_resume: true,
+                },
+                &state,
+            )
+            .await
+            .unwrap();
+        assert_eq!(done.status, WorkerState::Completed);
+        let art = done.nodes[0].output_artifact.as_ref().unwrap();
+        assert_eq!(art.payload["initial_http_status"], 202);
+        assert_eq!(art.payload["http_status"], 200);
+        assert_eq!(art.payload["result"]["job"]["status"], "succeeded");
+
+        // 3. A failing lab job must fail the DAG node rather than succeeding on 202.
+        let fail_dag = state
+            .agent_orchestrator
+            .create_dag_with_slurm_dir(
+                CreateDagRequest {
+                    name: Some("Live Labs Poll Failure".into()),
+                    execution_mode: Some(ExecutionMode::Live),
+                    nodes: Some(vec![DagTemplateNodeSpec {
+                        id: "lab-fail".into(),
+                        label: "Failing Mini Lab".into(),
+                        tool: "labs_run".into(),
+                        role: "Lab Worker".into(),
+                        description: "Run failing mini lab".into(),
+                        params: json!({
+                            "toolkit": "mini",
+                            "action": "run",
+                            "options": { "should_fail": true }
+                        }),
+                        execution_target: ExecutionTarget::Local,
+                        slurm_spec: None,
+                        approval_gate: None,
+                    }]),
+                    edges: Some(vec![]),
+                    ..Default::default()
+                },
+                &state.slurm_cluster.jobs_dir,
+            )
+            .unwrap();
+        let _ = state
+            .agent_orchestrator
+            .run_dag_with_state(&fail_dag.id, &state)
+            .await
+            .unwrap();
+        let failed = state
+            .agent_orchestrator
+            .approve_node_with_state(
+                &fail_dag.id,
+                "lab-fail",
+                ApproveNodeRequest {
+                    approved: true,
+                    note: None,
+                    decided_by: Some("tester".into()),
+                    auto_resume: true,
+                },
+                &state,
+            )
+            .await
+            .unwrap();
+        assert_eq!(failed.status, WorkerState::Failed);
+        assert_eq!(failed.nodes[0].status, NodeStatus::Failed);
+        assert!(failed.nodes[0]
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("failed"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn cancel_dag_race_never_resurrects_cancelled_state() {
+        let tmp = std::env::temp_dir().join(format!("cgs-cancel-race-{}", now_ms()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let state = AppState::new(&tmp, &tmp);
+
+        // 1. Direct unit check: recompute_dag_state preserves Cancelled.
+        let mut dag = state
+            .agent_orchestrator
+            .create_dag(CreateDagRequest {
+                name: Some("Recompute Cancel Guard".into()),
+                nodes: Some(vec![make_node("n1", "yt", false)]),
+                edges: Some(vec![]),
+                ..Default::default()
+            })
+            .unwrap();
+        dag.status = WorkerState::Cancelled;
+        dag.worker_state = WorkerState::Cancelled;
+        dag.nodes[0].status = NodeStatus::Cancelled;
+        recompute_dag_state(&mut dag);
+        assert_eq!(dag.status, WorkerState::Cancelled);
+        assert_eq!(dag.worker_state, WorkerState::Cancelled);
+
+        // 2. Concurrent race: cancel_dag() vs run_dag_with_state() on a Live DAG.
+        let live_dag = state
+            .agent_orchestrator
+            .create_dag_with_slurm_dir(
+                CreateDagRequest {
+                    name: Some("Concurrent Cancel vs Run".into()),
+                    execution_mode: Some(ExecutionMode::Live),
+                    nodes: Some(vec![DagTemplateNodeSpec {
+                        id: "exp-1".into(),
+                        label: "Export".into(),
+                        tool: "export".into(),
+                        role: "Exporter".into(),
+                        description: "Export bibtex".into(),
+                        params: json!({ "format": "bibtex" }),
+                        execution_target: ExecutionTarget::Local,
+                        slurm_spec: None,
+                        approval_gate: None,
+                    }]),
+                    edges: Some(vec![]),
+                    ..Default::default()
+                },
+                &state.slurm_cluster.jobs_dir,
+            )
+            .unwrap();
+        let orch = state.agent_orchestrator.clone();
+        let dag_id = live_dag.id.clone();
+        let (run_res, cancel_res) = tokio::join!(
+            orch.run_dag_with_state(&dag_id, &state),
+            async {
+                tokio::task::yield_now().await;
+                orch.cancel_dag(&dag_id)
+            }
+        );
+        assert!(cancel_res.is_ok());
+        // Regardless of interleaving, final persisted state MUST remain Cancelled (never Idle).
+        let final_dag = orch
+            .list_dags()
+            .into_iter()
+            .find(|d| d.id == dag_id)
+            .unwrap();
+        assert_eq!(final_dag.status, WorkerState::Cancelled);
+        assert_eq!(final_dag.worker_state, WorkerState::Cancelled);
+        if let Ok(r) = run_res {
+            assert_ne!(r.status, WorkerState::Idle);
+        }
+
+        // 3. Concurrent race: cancel_dag() vs approve_node_with_state() on a gated Live node.
+        let gated_dag = state
+            .agent_orchestrator
+            .create_dag_with_slurm_dir(
+                CreateDagRequest {
+                    name: Some("Concurrent Cancel vs Approve".into()),
+                    execution_mode: Some(ExecutionMode::Live),
+                    nodes: Some(vec![DagTemplateNodeSpec {
+                        id: "exp-gate".into(),
+                        label: "Gated Export".into(),
+                        tool: "export".into(),
+                        role: "Exporter".into(),
+                        description: "Export bibtex".into(),
+                        params: json!({ "format": "bibtex" }),
+                        execution_target: ExecutionTarget::Local,
+                        slurm_spec: None,
+                        approval_gate: Some(ApprovalGateSpec {
+                            required: true,
+                            prompt: "Approve export".into(),
+                        }),
+                    }]),
+                    edges: Some(vec![]),
+                    ..Default::default()
+                },
+                &state.slurm_cluster.jobs_dir,
+            )
+            .unwrap();
+        let paused = orch
+            .run_dag_with_state(&gated_dag.id, &state)
+            .await
+            .unwrap();
+        assert_eq!(paused.status, WorkerState::WaitingApproval);
+
+        let gated_id = gated_dag.id.clone();
+        let (_approve_res, cancel_res2) = tokio::join!(
+            orch.approve_node_with_state(
+                &gated_id,
+                "exp-gate",
+                ApproveNodeRequest {
+                    approved: true,
+                    note: None,
+                    decided_by: Some("tester".into()),
+                    auto_resume: true,
+                },
+                &state,
+            ),
+            async {
+                tokio::task::yield_now().await;
+                orch.cancel_dag(&gated_id)
+            }
+        );
+        assert!(cancel_res2.is_ok());
+        let final_gated = orch
+            .list_dags()
+            .into_iter()
+            .find(|d| d.id == gated_id)
+            .unwrap();
+        assert_eq!(final_gated.status, WorkerState::Cancelled);
+        assert_eq!(final_gated.worker_state, WorkerState::Cancelled);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn with_storage_recovers_interrupted_running_local_nodes_for_retry() {
+        let tmp = std::env::temp_dir().join(format!("cgs-restart-recover-{}", now_ms()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let storage_path = tmp.join("orchestrator_dags.json");
+
+        // Create a DAG and simulate a mid-flight server crash while local node is Running.
+        let orch1 = AgentOrchestratorState::with_storage(storage_path.clone());
+        let dag = orch1
+            .create_dag(CreateDagRequest {
+                name: Some("Crash Recovery DAG".into()),
+                nodes: Some(vec![make_node("n1", "yt", false)]),
+                edges: Some(vec![]),
+                ..Default::default()
+            })
+            .unwrap();
+        {
+            let mut guard = orch1.dags.write().unwrap();
+            guard[0].status = WorkerState::Running;
+            guard[0].worker_state = WorkerState::Running;
+            guard[0].nodes[0].status = NodeStatus::Running;
+            guard[0].nodes[0].worker_state = WorkerState::Running;
+        }
+        orch1.persist_current_state();
+
+        // Reload via with_storage() -> interrupted Running node must become retryable Failed.
+        let orch2 = AgentOrchestratorState::with_storage(storage_path);
+        let reloaded = orch2
+            .list_dags()
+            .into_iter()
+            .find(|d| d.id == dag.id)
+            .unwrap();
+        assert_eq!(reloaded.status, WorkerState::Failed);
+        assert_eq!(reloaded.nodes[0].status, NodeStatus::Failed);
+        assert!(reloaded.nodes[0]
+            .error
+            .as_deref()
+            .unwrap_or("")
+            .contains("restart"));
+        assert!(reloaded
+            .execution_log
+            .iter()
+            .any(|e| e.event == "node_interrupted"));
+
+        // Retrying the recovered node succeeds!
+        let retried = orch2
+            .retry_node(
+                &dag.id,
+                "n1",
+                RetryNodeRequest {
+                    params: None,
+                    auto_resume: true,
+                },
+                &tmp,
+            )
+            .unwrap();
+        assert_eq!(retried.status, WorkerState::Completed);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn custom_slurm_jobs_dir_retry_params_limit_and_validation_edges() {
+        let tmp = std::env::temp_dir().join(format!("cgs-validation-caps-{}", now_ms()));
+        let custom_jobs_dir = tmp.join("custom_slurm_jobs");
+        std::fs::create_dir_all(&custom_jobs_dir).unwrap();
+        let state = AgentOrchestratorState::new();
+
+        // 1. Custom slurm_jobs_dir is honored in create_dag_with_slurm_dir and approve_node_with_slurm_dir.
+        let jwst = state
+            .create_dag_with_slurm_dir(
+                CreateDagRequest {
+                    template_id: Some("jwst-highz-sed-spec".into()),
+                    ..Default::default()
+                },
+                &custom_jobs_dir,
+            )
+            .unwrap();
+        let paused = state
+            .run_dag_with_slurm_dir(&jwst.id, &custom_jobs_dir)
+            .unwrap();
+        assert_eq!(paused.status, WorkerState::WaitingApproval);
+        let after_gate = state
+            .approve_node_with_slurm_dir(
+                &jwst.id,
+                "galapy-dsps-sed",
+                ApproveNodeRequest {
+                    approved: true,
+                    note: None,
+                    decided_by: Some("tester".into()),
+                    auto_resume: true,
+                },
+                &custom_jobs_dir,
+            )
+            .unwrap();
+        let prospector = after_gate
+            .nodes
+            .iter()
+            .find(|n| n.id == "prospector-posterior")
+            .unwrap();
+        let output_dir = prospector
+            .output_artifact
+            .as_ref()
+            .unwrap()
+            .payload["output_dir"]
+            .as_str()
+            .unwrap();
+        assert!(
+            output_dir.contains("custom_slurm_jobs"),
+            "expected custom_slurm_jobs in preview output_dir, got: {output_dir}"
+        );
+
+        // 2. retry_node enforces MAX_NODE_PARAMS_BYTES and bounds execution_log.
+        let rejected = state
+            .approve_node_with_slurm_dir(
+                &jwst.id,
+                "prospector-posterior",
+                ApproveNodeRequest {
+                    approved: false,
+                    note: Some("reject to test retry".into()),
+                    decided_by: Some("tester".into()),
+                    auto_resume: false,
+                },
+                &custom_jobs_dir,
+            )
+            .unwrap();
+        assert_eq!(rejected.status, WorkerState::Failed);
+
+        let oversized = "x".repeat(MAX_NODE_PARAMS_BYTES + 128);
+        let (code, body) = state
+            .retry_node(
+                &jwst.id,
+                "prospector-posterior",
+                RetryNodeRequest {
+                    params: Some(json!({ "blob": oversized })),
+                    auto_resume: false,
+                },
+                &custom_jobs_dir,
+            )
+            .unwrap_err();
+        assert_eq!(code, StatusCode::BAD_REQUEST);
+        assert_eq!(body["code"], "PARAMS_TOO_LARGE");
+
+        // Fill execution_log to capacity and verify retry_node uses push_log cap.
+        {
+            let mut guard = state.dags.write().unwrap();
+            let d = guard.iter_mut().find(|d| d.id == jwst.id).unwrap();
+            for i in 0..MAX_EXECUTION_LOG_ENTRIES {
+                d.push_log(ExecutionLogEntry {
+                    timestamp_ms: i as u64,
+                    node_id: None,
+                    event: "filler".into(),
+                    message: "filler".into(),
+                });
+            }
+        }
+        let retried = state
+            .retry_node(
+                &jwst.id,
+                "prospector-posterior",
+                RetryNodeRequest {
+                    params: Some(json!({ "sfh_bins": 8 })),
+                    auto_resume: false,
+                },
+                &custom_jobs_dir,
+            )
+            .unwrap();
+        assert_eq!(retried.execution_log.len(), MAX_EXECUTION_LOG_ENTRIES);
+
+        // 3. Validation error codes: EmptyDag, DuplicateNodeId, UnknownEdgeEndpoint, TooManyNodes, FieldTooLong.
+        let (_, e_empty) = state
+            .create_dag(CreateDagRequest {
+                name: Some("Empty".into()),
+                nodes: Some(vec![]),
+                edges: Some(vec![]),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert_eq!(e_empty["code"], "EMPTY_DAG");
+
+        let (_, e_dup) = state
+            .create_dag(CreateDagRequest {
+                name: Some("Dup".into()),
+                nodes: Some(vec![make_node("a", "yt", false), make_node("a", "yt", false)]),
+                edges: Some(vec![]),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert_eq!(e_dup["code"], "DUPLICATE_NODE_ID");
+
+        let (_, e_edge) = state
+            .create_dag(CreateDagRequest {
+                name: Some("Unknown Edge".into()),
+                nodes: Some(vec![make_node("a", "yt", false)]),
+                edges: Some(vec![DagEdge {
+                    from: "a".into(),
+                    to: "missing".into(),
+                    artifact_key: None,
+                }]),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert_eq!(e_edge["code"], "UNKNOWN_EDGE_ENDPOINT");
+
+        let many_nodes: Vec<DagTemplateNodeSpec> = (0..=MAX_NODES_PER_DAG)
+            .map(|i| make_node(&format!("n{i}"), "yt", false))
+            .collect();
+        let (_, e_many) = state
+            .create_dag(CreateDagRequest {
+                name: Some("Too Many".into()),
+                nodes: Some(many_nodes),
+                edges: Some(vec![]),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert_eq!(e_many["code"], "TOO_MANY_NODES");
+
+        let (_, e_field) = state
+            .create_dag(CreateDagRequest {
+                name: Some("x".repeat(MAX_SHORT_FIELD_LEN + 1)),
+                nodes: Some(vec![make_node("a", "yt", false)]),
+                edges: Some(vec![]),
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert_eq!(e_field["code"], "FIELD_TOO_LARGE");
+
+        // 4. MAX_DAGS_STORED (64) eviction cap.
+        for i in 0..(MAX_DAGS_STORED + 5) {
+            state
+                .create_dag(CreateDagRequest {
+                    name: Some(format!("Evict DAG {i}")),
+                    nodes: Some(vec![make_node("a", "yt", false)]),
+                    edges: Some(vec![]),
+                    ..Default::default()
+                })
+                .unwrap();
+        }
+        assert_eq!(state.list_dags().len(), MAX_DAGS_STORED);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
