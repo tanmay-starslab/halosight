@@ -478,4 +478,46 @@ describe('createLazyModal + ModalManager', () => {
       assert.equal(document.activeElement, trigger);
     });
   });
+
+  it('does not close a superseding open() when an earlier async invoke() resolves later, while closing if cancelled by close()', async () => {
+    const manager = new ModalManager();
+    const mountRoot = makeFakeElement() as unknown as HTMLElement;
+    const resolvers: Array<() => void> = [];
+
+    class AsyncOpenModal extends StubModal {
+      async open(...args: unknown[]): Promise<void> {
+        await new Promise<void>((res) => {
+          resolvers.push(res);
+        });
+        super.open(...args);
+      }
+    }
+
+    const modal = createLazyModal(
+      'asyncRaceLab',
+      async () => ({ AsyncOpenModal }),
+      (m) => new m.AsyncOpenModal(),
+      { modalManager: manager, mountRoot },
+    );
+
+    // 1. Unloaded branch: open() starts async invoke(), user calls close() mid-await, then invoke finishes -> must close
+    const pCancelled = modal.open('cancel-mid-invoke');
+    await new Promise((r) => setTimeout(r, 0));
+    assert.equal(resolvers.length, 1);
+    modal.close({ silent: true });
+    resolvers[0]();
+    await pCancelled;
+    assert.equal(modal.isOpen(), false, 'cancelled async open must not remain open after invoke resolves');
+
+    // 2. Cached branch: open('first') superseded by open('second') -> resolving 'first' must NOT close 'second'
+    const p1 = modal.open('first');
+    const p2 = modal.open('second');
+    assert.equal(resolvers.length, 3);
+    resolvers[2]();
+    await p2;
+    assert.equal(modal.isOpen(), true);
+    resolvers[1]();
+    await p1;
+    assert.equal(modal.isOpen(), true, 'stale superseded open resolving later must not close active modal');
+  });
 });
