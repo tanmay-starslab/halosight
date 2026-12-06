@@ -3535,7 +3535,6 @@ mod tests {
             max_val: 1e-18,
             active_cells_used: 48,
             elapsed_ms: 0.0,
-            uvb_warning: None,
             data,
         };
         let q = cube.to_u8_quantized();
