@@ -13,6 +13,13 @@ import { getPlotTheme } from '../utils/plotTheme';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist } from '../lib/rovingTablist';
+import {
+  augmentScriptWithUpload,
+  createRealDataBridgeBar,
+  resolveHonestEngineProvenance,
+  type RealDataBridgeBarHandle,
+  type ToolkitUploadInspectResult,
+} from '../lib/toolkitRealDataBridge';
 export type SkirtTabId = 'maps' | 'sed' | 'export';
 export type SkirtExportSubTab = 'ski' | 'radmc3d_inp' | 'run_py' | 'bibtex';
 
@@ -420,6 +427,7 @@ export class SkirtToolkitModal {
   private hoverReadoutEl!: HTMLElement;
   private statusEl!: HTMLElement;
   private engineStatusEl!: HTMLElement;
+  private realBridge: RealDataBridgeBarHandle | null = null;
   private codePreEl!: HTMLElement;
   private optCanvas!: HTMLCanvasElement;
   private almaCanvas!: HTMLCanvasElement;
@@ -506,6 +514,8 @@ export class SkirtToolkitModal {
   dispose(): void {
     this._unbindRovingTablists();
     this.focusTrap?.destroy();
+    this.realBridge?.destroy();
+    this.realBridge = null;
     this.reqSeq += 1;
     this.abortCtrl?.abort();
     this.abortCtrl = null;
@@ -707,6 +717,79 @@ export class SkirtToolkitModal {
     this.tauCanvas = this.el.querySelector('[data-canvas="tau"]') as HTMLCanvasElement;
     this.sedCanvas = this.el.querySelector('[data-canvas="sed"]') as HTMLCanvasElement;
     this.incCanvas = this.el.querySelector('[data-canvas="inc"]') as HTMLCanvasElement;
+
+    const card = this.el.querySelector<HTMLElement>('.skirt-card');
+    const bodyEl = this.el.querySelector<HTMLElement>('.skirt-body');
+    if (card && bodyEl) {
+      this.realBridge?.destroy();
+      this.realBridge = createRealDataBridgeBar({
+        toolkit: 'skirt',
+        toolkitName: 'SKIRT / RADMC-3D 3D Dust Radiative Transfer',
+        upstreamLabel: 'SKIRT 9 / RADMC-3D',
+        envGroup: 'cgm',
+        onUploadInspected: (res: ToolkitUploadInspectResult) => {
+          const dp = res.detected_params;
+          let changed = false;
+          if (typeof dp.inclination_deg === 'number' && Number.isFinite(dp.inclination_deg)) {
+            this.inclinationDeg = Math.max(0, Math.min(90, dp.inclination_deg));
+            const slider = this.el.querySelector<HTMLInputElement>('[data-input="inclination_deg"]');
+            if (slider) slider.value = String(this.inclinationDeg);
+            changed = true;
+          }
+          if (typeof dp.redshift === 'number' && Number.isFinite(dp.redshift)) {
+            this.redshift = Math.max(0, Math.min(10, dp.redshift));
+            const slider = this.el.querySelector<HTMLInputElement>('[data-input="redshift"]');
+            if (slider) slider.value = String(this.redshift);
+            changed = true;
+          }
+          if (changed) {
+            this.syncReadouts();
+            this.scheduleRun();
+          }
+          if (this.data) this.renderCodePreview();
+        },
+        onUploadCleared: () => {
+          if (this.data) this.renderCodePreview();
+        },
+        onEnvReady: () => {
+          if (this.openFlag) void this.runModel();
+        },
+        onExportHandoff: () => {
+          if (!this.data) return null;
+          return {
+            toolkit: 'skirt',
+            toolkitName: 'SKIRT / RADMC-3D 3D Dust Radiative Transfer',
+            provenance: this.realBridge!.getProvenance(),
+            envGroup: 'cgm',
+            params: {
+              preset: this.preset,
+              inclination_deg: this.inclinationDeg,
+              log10_mstar_msun: this.log10Mstar,
+              log10_mdust_msun: this.log10Mdust,
+              sfr_msun_yr: this.sfr,
+              dust_to_metal_ratio: this.dustToMetal,
+              scale_radius_kpc: this.scaleRadiusKpc,
+              dust_scale_height_kpc: this.dustScaleHeightKpc,
+              stellar_scale_height_kpc: this.stellarScaleHeightKpc,
+              dust_mix: this.dustMix,
+              dust_beta: this.dustBeta,
+              redshift: this.redshift,
+              alma_band_um: this.almaBandUm,
+            },
+            upload: this.realBridge!.getUpload(),
+            scriptFilename: 'run_radmc3d.py',
+            scriptContent: augmentScriptWithUpload(
+              this.data.run_radmc3d_py,
+              this.realBridge!.getUpload(),
+              'python',
+            ),
+            bibtex: this.data.bibtex,
+          };
+        },
+        onNotify: (title, subtitle) => this.opts.onNotify?.(title, subtitle),
+      });
+      card.insertBefore(this.realBridge.element, bodyEl);
+    }
   }
 
   private bindEvents(): void {
@@ -985,7 +1068,13 @@ export class SkirtToolkitModal {
     if (!this.data) return '';
     if (this.exportSubTab === 'ski') return this.data.skirt_ski_xml;
     if (this.exportSubTab === 'radmc3d_inp') return this.data.radmc3d_inp;
-    if (this.exportSubTab === 'run_py') return this.data.run_radmc3d_py;
+    if (this.exportSubTab === 'run_py') {
+      return augmentScriptWithUpload(
+        this.data.run_radmc3d_py,
+        this.realBridge?.getUpload() ?? null,
+        'python',
+      );
+    }
     return this.data.bibtex;
   }
 
@@ -1003,11 +1092,23 @@ export class SkirtToolkitModal {
     });
     const eng = this.data?.engine_status;
     if (eng) {
+      const anyCli = eng.skirt_cli_detected || eng.radmc3d_cli_detected;
+      const prov = resolveHonestEngineProvenance({
+        upstreamLabel: 'SKIRT 9 / RADMC-3D',
+        upstreamExecuted: false,
+        upstreamDetected: anyCli,
+        envGroup: 'cgm',
+      });
       const skirtTag = eng.skirt_cli_detected ? 'SKIRT 9 CLI detected' : 'SKIRT 9 CLI not on PATH (export ready)';
       const radmcTag = eng.radmc3d_cli_detected ? 'RADMC-3D CLI detected' : 'RADMC-3D CLI not on PATH (export ready)';
       this.engineStatusEl.textContent =
-        `Native Rust RT active | ${skirtTag} | ${radmcTag}`;
+        `${prov.modeLabel} | ${skirtTag} | ${radmcTag}`;
+      this.realBridge?.setProvenance({
+        upstreamExecuted: false,
+        upstreamDetected: anyCli,
+      });
     }
+    void this.realBridge?.refreshEnvStatus();
   }
 
   private redrawAll(): void {

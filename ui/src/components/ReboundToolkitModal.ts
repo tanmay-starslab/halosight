@@ -1,5 +1,15 @@
 import { API_BASE } from '../api/client';
-import { copyTextToClipboard, downloadTextFile } from '../lib/exportUtils';
+import {
+  buildCsvContent,
+  copyTextToClipboard,
+  downloadJsonFile,
+  downloadTextFile,
+  type CsvCellValue,
+} from '../lib/exportUtils';
+import {
+  formatEngineProvenance,
+  triggerToolkitEnvInstall,
+} from '../lib/toolkitRealTools';
 import { store } from '../state/store';
 import { buildToolkitUrl } from '../state/workspaceRouter';
 import { prepareHiDpiCanvas } from '../utils/canvasHiDpi';
@@ -12,11 +22,30 @@ import { getPlotTheme } from '../utils/plotTheme';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 export type ReboundIntegrator = 'whfast' | 'velocity_verlet';
+export type ReboundEngineMode = 'auto' | 'upstream' | 'preview';
 export type ReboundPresetId =
   | 'exoplanet_resonant'
   | 'kozai_lidov_triple'
   | 'binary_smbh_disk'
   | 'solar_system_giants';
+
+export interface CustomBodyInput {
+  name: string;
+  color?: string;
+  mass: number;
+  x?: number;
+  y?: number;
+  z?: number;
+  vx?: number;
+  vy?: number;
+  vz?: number;
+  a?: number;
+  e?: number;
+  inc_deg?: number;
+  omega_deg?: number;
+  big_omega_deg?: number;
+  true_anom_deg?: number;
+}
 
 export interface ReboundToolkitParams {
   preset: ReboundPresetId;
@@ -29,6 +58,9 @@ export interface ReboundToolkitParams {
   perturber_eccentricity: number;
   mass_ratio_scale: number;
   enable_megno: boolean;
+  custom_bodies?: CustomBodyInput[];
+  tracked_body_index?: number;
+  engine_mode?: ReboundEngineMode;
 }
 
 interface ReboundPresetInfo {
@@ -83,15 +115,16 @@ interface ReboundDiagnostics {
   kozai_inc_max_deg: number;
 }
 
-interface ReboundExternalBridgeStatus {
+export interface ReboundExternalBridgeStatus {
   available: boolean;
   python_path: string | null;
   rebound_version: string | null;
   engine_mode: string;
   install_hint: string;
+  env_group?: string | null;
 }
 
-interface ReboundToolkitResponse {
+export interface ReboundToolkitResponse {
   preset: ReboundPresetId;
   preset_label: string;
   integrator: ReboundIntegrator;
@@ -113,6 +146,9 @@ interface ReboundToolkitResponse {
   presets: ReboundPresetInfo[];
   external_bridge?: ReboundExternalBridgeStatus;
   elapsed_ms: number;
+  execution_mode?: string;
+  tracked_body_index?: number;
+  warnings?: string[];
 }
 
 export const DEFAULT_REBOUND_PARAMS: ReboundToolkitParams = {
@@ -145,6 +181,222 @@ export function formatSci(n: number, digits = 2): string {
 export function formatFinite(n: number | null | undefined, digits = 3): string {
   if (typeof n !== 'number' || !Number.isFinite(n)) return 'N/A';
   return n < 0 ? `\u2212${Math.abs(n).toFixed(digits)}` : n.toFixed(digits);
+}
+
+function optFiniteNum(raw: unknown): number | undefined {
+  if (raw === null || raw === undefined || raw === '') return undefined;
+  const n = typeof raw === 'number' ? raw : Number(String(raw).trim());
+  return Number.isFinite(n) ? n : undefined;
+}
+
+function normalizeCustomBodyRow(row: Record<string, unknown>, idx: number): CustomBodyInput {
+  const lowerMap: Record<string, unknown> = {};
+  for (const [k, v] of Object.entries(row)) {
+    lowerMap[k.trim().toLowerCase()] = v;
+  }
+  const mass = optFiniteNum(lowerMap.mass ?? lowerMap.m);
+  if (mass === undefined || mass < 0) {
+    throw new Error(`Row ${idx + 1}: missing or invalid non-negative 'mass' column`);
+  }
+  const nameRaw = lowerMap.name ?? lowerMap.body ?? lowerMap.id;
+  const name = typeof nameRaw === 'string' && nameRaw.trim().length > 0
+    ? nameRaw.trim()
+    : `Body ${idx}`;
+  const colorRaw = lowerMap.color;
+  const color = typeof colorRaw === 'string' && colorRaw.trim().length > 0
+    ? colorRaw.trim()
+    : undefined;
+
+  const body: CustomBodyInput = { name, mass };
+  if (color) body.color = color;
+
+  const x = optFiniteNum(lowerMap.x);
+  const y = optFiniteNum(lowerMap.y);
+  const z = optFiniteNum(lowerMap.z);
+  const vx = optFiniteNum(lowerMap.vx);
+  const vy = optFiniteNum(lowerMap.vy);
+  const vz = optFiniteNum(lowerMap.vz);
+  if (
+    x !== undefined || y !== undefined || z !== undefined ||
+    vx !== undefined || vy !== undefined || vz !== undefined
+  ) {
+    body.x = x ?? 0;
+    body.y = y ?? 0;
+    body.z = z ?? 0;
+    body.vx = vx ?? 0;
+    body.vy = vy ?? 0;
+    body.vz = vz ?? 0;
+  } else {
+    const a = optFiniteNum(lowerMap.a ?? lowerMap.semi_major_axis);
+    if (a !== undefined) {
+      body.a = a;
+      body.e = optFiniteNum(lowerMap.e ?? lowerMap.ecc ?? lowerMap.eccentricity) ?? 0;
+      body.inc_deg = optFiniteNum(lowerMap.inc_deg ?? lowerMap.inc ?? lowerMap.i) ?? 0;
+      body.omega_deg = optFiniteNum(lowerMap.omega_deg ?? lowerMap.omega) ?? 0;
+      body.big_omega_deg = optFiniteNum(lowerMap.big_omega_deg ?? lowerMap.lan ?? lowerMap.node_deg) ?? 0;
+      body.true_anom_deg = optFiniteNum(lowerMap.true_anom_deg ?? lowerMap.f ?? lowerMap.nu) ?? 0;
+    } else if (idx > 0) {
+      throw new Error(
+        `Row ${idx + 1} (${name}): provide Cartesian (x, y, z, vx, vy, vz) or Keplerian (a, e, ...) columns`,
+      );
+    }
+  }
+  return body;
+}
+
+/**
+ * Parse a user-uploaded CSV, TSV, or JSON file of N-body initial conditions.
+ * Supports Cartesian `(name, mass, x, y, z, vx, vy, vz)` and Keplerian `(name, mass, a, e, inc_deg, ...)` tables.
+ */
+export function parseCustomBodiesText(filename: string, text: string): CustomBodyInput[] {
+  const trimmed = text.trim();
+  if (!trimmed) {
+    throw new Error('Uploaded file is empty');
+  }
+
+  let rows: Array<Record<string, unknown>> = [];
+  const lowerName = filename.toLowerCase();
+  if (lowerName.endsWith('.json') || trimmed.startsWith('[') || trimmed.startsWith('{')) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(trimmed);
+    } catch (err) {
+      throw new Error(`Invalid JSON in ${filename}: ${(err as Error).message}`);
+    }
+    const arr = Array.isArray(parsed)
+      ? parsed
+      : (parsed && typeof parsed === 'object' && Array.isArray((parsed as Record<string, unknown>).bodies)
+        ? (parsed as Record<string, unknown>).bodies as unknown[]
+        : null);
+    if (!arr) {
+      throw new Error('JSON must be an array of body objects or an object with a "bodies" array');
+    }
+    rows = arr.map((item, idx) => {
+      if (!item || typeof item !== 'object' || Array.isArray(item)) {
+        throw new Error(`JSON entry ${idx + 1} must be an object`);
+      }
+      return item as Record<string, unknown>;
+    });
+  } else {
+    const lines = trimmed
+      .split(/\r?\n/)
+      .map((l) => l.trim())
+      .filter((l) => l.length > 0 && !l.startsWith('#'));
+    if (lines.length < 3) {
+      throw new Error('CSV/TSV must include a header row and at least 2 body rows');
+    }
+    const delim = lines[0].includes('\t') ? '\t' : ',';
+    const headers = lines[0].split(delim).map((h) => h.trim().replace(/^["']|["']$/g, ''));
+    for (let r = 1; r < lines.length; r++) {
+      const cells = lines[r].split(delim).map((c) => c.trim().replace(/^["']|["']$/g, ''));
+      const obj: Record<string, unknown> = {};
+      headers.forEach((h, cIdx) => {
+        if (h) obj[h] = cells[cIdx] ?? '';
+      });
+      rows.push(obj);
+    }
+  }
+
+  if (rows.length < 2) {
+    throw new Error(`Need at least 2 bodies for N-body integration, got ${rows.length}`);
+  }
+  if (rows.length > 64) {
+    throw new Error(`Custom N-body upload supports at most 64 bodies, got ${rows.length}`);
+  }
+  const bodies = rows.map((row, idx) => normalizeCustomBodyRow(row, idx));
+  if (bodies[0].mass <= 0) {
+    throw new Error('Primary body (row 1) must have mass > 0');
+  }
+  return bodies;
+}
+
+/**
+ * Build an RFC-4180 CSV containing time-series conservation residuals, MEGNO,
+ * Cartesian trajectories, and osculating orbital elements for all integrated bodies.
+ */
+export function buildReboundCsvExport(resp: ReboundToolkitResponse): string {
+  const headers: string[] = [
+    `t_${resp.time_unit}`,
+    'rel_energy_error',
+    'rel_angmom_error',
+    'megno_mean',
+  ];
+  const safeNames = resp.bodies.map((b, idx) =>
+    (b.name || `body_${idx}`).replace(/[^a-zA-Z0-9]+/g, '_').replace(/^_|_$/g, '') || `body_${idx}`,
+  );
+  resp.bodies.forEach((b, idx) => {
+    const p = safeNames[idx];
+    headers.push(`${p}_x_${resp.length_unit}`, `${p}_y_${resp.length_unit}`, `${p}_z_${resp.length_unit}`);
+    if (b.a_series.length > 0) {
+      headers.push(
+        `${p}_a_${resp.length_unit}`,
+        `${p}_e`,
+        `${p}_inc_deg`,
+        `${p}_omega_deg`,
+        `${p}_big_omega_deg`,
+      );
+    }
+  });
+
+  const rows: CsvCellValue[][] = [];
+  for (let i = 0; i < resp.times.length; i++) {
+    const row: CsvCellValue[] = [
+      resp.times[i],
+      resp.rel_energy_error[i] ?? 0,
+      resp.rel_angmom_error[i] ?? 0,
+      resp.megno_mean_series[i] ?? 0,
+    ];
+    for (const b of resp.bodies) {
+      row.push(b.x[i] ?? '', b.y[i] ?? '', b.z[i] ?? '');
+      if (b.a_series.length > 0) {
+        row.push(
+          b.a_series[i] ?? '',
+          b.e_series[i] ?? '',
+          b.inc_deg_series[i] ?? '',
+          b.omega_deg_series[i] ?? '',
+          b.big_omega_deg_series[i] ?? '',
+        );
+      }
+    }
+    rows.push(row);
+  }
+  return buildCsvContent(headers, rows);
+}
+
+/**
+ * Build a JSON export bundle with full trajectories, osculating elements,
+ * diagnostics, warnings, and explicit execution provenance.
+ */
+export function buildReboundJsonExport(resp: ReboundToolkitResponse): Record<string, unknown> {
+  return {
+    toolkit: 'rebound',
+    provenance: {
+      execution_mode: resp.execution_mode ?? 'analytical_preview',
+      engine_mode: resp.external_bridge?.engine_mode ?? 'Analytical Preview',
+      rebound_version: resp.external_bridge?.rebound_version ?? null,
+      env_group: resp.external_bridge?.env_group ?? 'dyn',
+      preset: resp.preset,
+      preset_label: resp.preset_label,
+      integrator: resp.integrator,
+      integrator_label: resp.integrator_label,
+    },
+    units: {
+      length: resp.length_unit,
+      time: resp.time_unit,
+      mass: resp.mass_unit,
+    },
+    t_end: resp.t_end,
+    dt: resp.dt,
+    tracked_body_index: resp.tracked_body_index ?? 1,
+    warnings: resp.warnings ?? [],
+    diagnostics: resp.diagnostics,
+    times: resp.times,
+    rel_energy_error: resp.rel_energy_error,
+    rel_angmom_error: resp.rel_angmom_error,
+    megno_series: resp.megno_series,
+    megno_mean_series: resp.megno_mean_series,
+    bodies: resp.bodies,
+  };
 }
 
 export interface ReboundToolkitModalOptions {
@@ -452,6 +704,41 @@ function ensureStyles(): void {
   font-size: 11.5px;
   color: var(--text-muted, #9299a8);
 }
+.rebound-tk-banner {
+  display: none;
+  padding: 8px 12px;
+  border-radius: 8px;
+  font-size: 12px;
+  line-height: 1.4;
+}
+.rebound-tk-banner.visible {
+  display: block;
+}
+.rebound-tk-banner.warn {
+  background: rgba(245, 158, 11, 0.12);
+  border: 1px solid rgba(245, 158, 11, 0.4);
+  color: #fbbf24;
+}
+.rebound-tk-banner.error {
+  background: rgba(244, 63, 94, 0.14);
+  border: 1px solid rgba(244, 63, 94, 0.45);
+  color: #fda4af;
+}
+.rebound-tk-upload-row {
+  display: flex;
+  gap: 6px;
+  align-items: center;
+  flex-wrap: wrap;
+}
+.rebound-tk-upload-meta {
+  font-size: 11px;
+  color: var(--text-muted, #9299a8);
+  line-height: 1.35;
+}
+.rebound-tk-btn.install {
+  border-color: rgba(56, 189, 248, 0.45);
+  color: #7dd3fc;
+}
 `;
   document.head.appendChild(style);
 }
@@ -474,12 +761,16 @@ export class ReboundToolkitModal {
   private openFlag = false;
   private popoutFlag = false;
   private previousFocus: HTMLElement | null = null;
-  private params: ReboundToolkitParams = { ...DEFAULT_REBOUND_PARAMS };
+  private params: ReboundToolkitParams = { ...DEFAULT_REBOUND_PARAMS, engine_mode: 'auto' };
   private data: ReboundToolkitResponse | null = null;
+  private bridgeStatus: ReboundExternalBridgeStatus | null = null;
+  private customSourceName: string | null = null;
   private activeTab: ActiveTab = 'orbits';
   private fetchTimer: number | null = null;
   private reqSeq = 0;
   private abortCtrl: AbortController | null = null;
+  private statusAbortCtrl: AbortController | null = null;
+  private installAbortCtrl: AbortController | null = null;
   private resizeObserver: ResizeObserver | null = null;
   private unsubStore: (() => void) | null = null;
 
@@ -489,6 +780,12 @@ export class ReboundToolkitModal {
   private megnoCanvas!: HTMLCanvasElement;
   private statusEl!: HTMLElement;
   private engineBadgeEl!: HTMLElement;
+  private installBtnEl!: HTMLButtonElement;
+  private warningsEl!: HTMLElement;
+  private errorEl!: HTMLElement;
+  private trackedSelectEl!: HTMLSelectElement;
+  private uploadMetaEl!: HTMLElement;
+  private clearUploadBtnEl!: HTMLButtonElement;
   private kpiEl!: HTMLElement;
   private elemTableBody!: HTMLElement;
   private pyPre!: HTMLElement;
@@ -546,6 +843,7 @@ export class ReboundToolkitModal {
       this.applyPresetById(options.presetId);
     }
     this.el.querySelector<HTMLElement>('#rebound-preset-select')?.focus();
+    void this.fetchBridgeStatus();
     void this.runSimulation();
   }
 
@@ -559,6 +857,10 @@ export class ReboundToolkitModal {
     }
     this.abortCtrl?.abort();
     this.abortCtrl = null;
+    this.statusAbortCtrl?.abort();
+    this.statusAbortCtrl = null;
+    this.installAbortCtrl?.abort();
+    this.installAbortCtrl = null;
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
     this.el.classList.remove('open');
@@ -581,10 +883,13 @@ export class ReboundToolkitModal {
         <header class="rebound-tk-header">
           <div class="rebound-tk-header-left">
             <h2 id="rebound-tk-heading" class="rebound-tk-title">REBOUND Symplectic N-Body Studio</h2>
-            <span class="rebound-tk-badge" data-slot="engine">Native Rust Engine</span>
+            <span class="rebound-tk-badge" data-slot="engine">Analytical Preview</span>
+            <button type="button" class="rebound-tk-btn install" data-action="install-env" hidden>Install Managed Env (dyn)</button>
             <span class="rebound-tk-status" data-slot="status" aria-live="polite">Ready</span>
           </div>
           <div class="rebound-tk-actions">
+            <button type="button" class="rebound-tk-btn" data-action="export-csv">Export CSV</button>
+            <button type="button" class="rebound-tk-btn" data-action="export-json">Export JSON</button>
             <button type="button" class="rebound-tk-btn" data-action="export-py">Export run_rebound.py</button>
             <button type="button" class="rebound-tk-btn" data-action="copy-bibtex">Copy BibTeX</button>
             <button type="button" class="rebound-tk-btn" data-action="popout">Pop Out</button>
@@ -594,6 +899,15 @@ export class ReboundToolkitModal {
 
         <div class="rebound-tk-body">
           <aside class="rebound-tk-sidebar" aria-label="N-Body Simulation Parameters">
+            <div class="rebound-tk-field">
+              <label for="rebound-engine-select" class="rebound-tk-label-row">Execution Engine</label>
+              <select id="rebound-engine-select" class="rebound-tk-select" data-ctrl="engine_mode">
+                <option value="auto">Auto (Upstream REBOUND if installed)</option>
+                <option value="upstream">Upstream REBOUND (managed dyn env)</option>
+                <option value="preview">Analytical Preview (Native Rust)</option>
+              </select>
+            </div>
+
             <div class="rebound-tk-field">
               <label for="rebound-preset-select" class="rebound-tk-label-row">Astrophysical System</label>
               <select id="rebound-preset-select" class="rebound-tk-select" data-ctrl="preset">
@@ -605,6 +919,16 @@ export class ReboundToolkitModal {
             </div>
 
             <div class="rebound-tk-field">
+              <label class="rebound-tk-label-row" for="rebound-ic-upload">Custom N-Body Initial Conditions</label>
+              <div class="rebound-tk-upload-row">
+                <input id="rebound-ic-upload" type="file" accept=".csv,.tsv,.txt,.json" hidden data-ctrl="ic_file" />
+                <button type="button" class="rebound-tk-btn" data-action="upload-ic">Upload CSV/JSON</button>
+                <button type="button" class="rebound-tk-btn" data-action="clear-ic" hidden>Use Preset</button>
+              </div>
+              <div class="rebound-tk-upload-meta" data-slot="upload-meta">Columns: name, mass, x, y, z, vx, vy, vz (or a, e, inc_deg)</div>
+            </div>
+
+            <div class="rebound-tk-field">
               <label for="rebound-integrator-select" class="rebound-tk-label-row">Symplectic Integrator</label>
               <select id="rebound-integrator-select" class="rebound-tk-select" data-ctrl="integrator">
                 <option value="whfast">WHFast (Wisdom-Holman Jacobi DKD)</option>
@@ -613,11 +937,18 @@ export class ReboundToolkitModal {
             </div>
 
             <div class="rebound-tk-field">
+              <label for="rebound-tracked-select" class="rebound-tk-label-row">Tracked Secular Body</label>
+              <select id="rebound-tracked-select" class="rebound-tk-select" data-ctrl="tracked_body_index">
+                <option value="">Preset Default</option>
+              </select>
+            </div>
+
+            <div class="rebound-tk-field">
               <div class="rebound-tk-label-row">
                 <label for="rebound-tend">Integration Span</label>
                 <span class="rebound-tk-val" data-val="t_end">40.0</span>
               </div>
-              <input id="rebound-tend" class="rebound-tk-range" type="range" min="10" max="500" step="5" value="40" data-ctrl="t_end" />
+              <input id="rebound-tend" class="rebound-tk-range" type="range" min="1" max="5000" step="1" value="40" data-ctrl="t_end" />
             </div>
 
             <div class="rebound-tk-field">
@@ -625,7 +956,7 @@ export class ReboundToolkitModal {
                 <label for="rebound-dt">Symplectic Timestep (dt)</label>
                 <span class="rebound-tk-val" data-val="dt">0.010</span>
               </div>
-              <input id="rebound-dt" class="rebound-tk-range" type="range" min="0.001" max="0.1" step="0.001" value="0.01" data-ctrl="dt" />
+              <input id="rebound-dt" class="rebound-tk-range" type="range" min="0.001" max="2.0" step="0.001" value="0.01" data-ctrl="dt" />
             </div>
 
             <div class="rebound-tk-field">
@@ -633,7 +964,7 @@ export class ReboundToolkitModal {
                 <label for="rebound-inc">Perturber Inclination (deg)</label>
                 <span class="rebound-tk-val" data-val="perturber_inclination_deg">2.5</span>
               </div>
-              <input id="rebound-inc" class="rebound-tk-range" type="range" min="0" max="150" step="0.01" value="2.5" data-ctrl="perturber_inclination_deg" />
+              <input id="rebound-inc" class="rebound-tk-range" type="range" min="0" max="180" step="0.01" value="2.5" data-ctrl="perturber_inclination_deg" />
             </div>
 
             <div class="rebound-tk-field">
@@ -641,7 +972,7 @@ export class ReboundToolkitModal {
                 <label for="rebound-ecc">Perturber Eccentricity</label>
                 <span class="rebound-tk-val" data-val="perturber_eccentricity">0.05</span>
               </div>
-              <input id="rebound-ecc" class="rebound-tk-range" type="range" min="0" max="0.75" step="0.001" value="0.05" data-ctrl="perturber_eccentricity" />
+              <input id="rebound-ecc" class="rebound-tk-range" type="range" min="0" max="0.95" step="0.001" value="0.05" data-ctrl="perturber_eccentricity" />
             </div>
 
             <div class="rebound-tk-field">
@@ -667,6 +998,8 @@ export class ReboundToolkitModal {
           </aside>
 
           <section class="rebound-tk-main" aria-label="Simulation Diagnostics and Plots">
+            <div class="rebound-tk-banner error" role="alert" data-slot="error"></div>
+            <div class="rebound-tk-banner warn" role="status" data-slot="warnings"></div>
             <div class="rebound-tk-kpi-grid" data-slot="kpis"></div>
 
             <div class="rebound-tk-tablist" role="tablist" aria-label="REBOUND Studio Views">
@@ -729,6 +1062,12 @@ export class ReboundToolkitModal {
     this.megnoCanvas = this.el.querySelector('[data-canvas="megno"]')!;
     this.statusEl = this.el.querySelector('[data-slot="status"]')!;
     this.engineBadgeEl = this.el.querySelector('[data-slot="engine"]')!;
+    this.installBtnEl = this.el.querySelector('[data-action="install-env"]')!;
+    this.warningsEl = this.el.querySelector('[data-slot="warnings"]')!;
+    this.errorEl = this.el.querySelector('[data-slot="error"]')!;
+    this.trackedSelectEl = this.el.querySelector('[data-ctrl="tracked_body_index"]')!;
+    this.uploadMetaEl = this.el.querySelector('[data-slot="upload-meta"]')!;
+    this.clearUploadBtnEl = this.el.querySelector('[data-action="clear-ic"]')!;
     this.kpiEl = this.el.querySelector('[data-slot="kpis"]')!;
     this.elemTableBody = this.el.querySelector('[data-slot="elem-table"]')!;
     this.pyPre = this.el.querySelector('[data-slot="py-preview"]')!;
@@ -752,10 +1091,62 @@ export class ReboundToolkitModal {
       if (win) win.opener = null;
     });
 
+    this.el.querySelector('[data-action="export-csv"]')?.addEventListener('click', () => {
+      if (!this.data) return;
+      const csv = buildReboundCsvExport(this.data);
+      downloadTextFile(csv, `rebound_${this.data.preset}_trajectories.csv`, 'text/csv;charset=utf-8');
+      this.opts.onNotify?.('Exported CSV', 'Trajectories, orbital elements, and conservation logs downloaded');
+    });
+
+    this.el.querySelector('[data-action="export-json"]')?.addEventListener('click', () => {
+      if (!this.data) return;
+      const bundle = buildReboundJsonExport(this.data);
+      downloadJsonFile(bundle, `rebound_${this.data.preset}_diagnostics.json`);
+      this.opts.onNotify?.('Exported JSON', 'Full simulation diagnostics and provenance downloaded');
+    });
+
     this.el.querySelector('[data-action="export-py"]')?.addEventListener('click', () => {
       if (!this.data) return;
       downloadText('run_rebound.py', this.data.run_rebound_py);
       this.opts.onNotify?.('Exported run_rebound.py', 'REBOUND Python script downloaded');
+    });
+
+    this.installBtnEl.addEventListener('click', () => {
+      void this.installManagedEnv();
+    });
+
+    const icInput = this.el.querySelector<HTMLInputElement>('[data-ctrl="ic_file"]');
+    this.el.querySelector('[data-action="upload-ic"]')?.addEventListener('click', () => {
+      icInput?.click();
+    });
+    icInput?.addEventListener('change', () => {
+      const file = icInput.files?.[0];
+      if (!file) return;
+      void file.text().then((text) => {
+        try {
+          const bodies = parseCustomBodiesText(file.name, text);
+          this.params.custom_bodies = bodies;
+          this.params.tracked_body_index = undefined;
+          this.customSourceName = file.name;
+          this.uploadMetaEl.textContent = `Loaded ${bodies.length} bodies from ${file.name}`;
+          this.clearUploadBtnEl.hidden = false;
+          this.clearErrorBanner();
+          this.scheduleRun();
+        } catch (err) {
+          this.showErrorBanner((err as Error).message || 'Failed to parse custom initial conditions');
+        } finally {
+          icInput.value = '';
+        }
+      });
+    });
+
+    this.clearUploadBtnEl.addEventListener('click', () => {
+      this.params.custom_bodies = undefined;
+      this.params.tracked_body_index = undefined;
+      this.customSourceName = null;
+      this.uploadMetaEl.textContent = 'Columns: name, mass, x, y, z, vx, vy, vz (or a, e, inc_deg)';
+      this.clearUploadBtnEl.hidden = true;
+      this.scheduleRun();
     });
 
     this.el.querySelector('[data-action="copy-bibtex"]')?.addEventListener('click', () => {
@@ -794,9 +1185,21 @@ export class ReboundToolkitModal {
       });
     });
 
+    // Engine mode selector
+    const engineSel = this.el.querySelector<HTMLSelectElement>('[data-ctrl="engine_mode"]');
+    engineSel?.addEventListener('change', () => {
+      this.params.engine_mode = engineSel.value as ReboundEngineMode;
+      this.scheduleRun();
+    });
+
     // Preset selector
     const presetSel = this.el.querySelector<HTMLSelectElement>('[data-ctrl="preset"]');
     presetSel?.addEventListener('change', () => {
+      this.params.custom_bodies = undefined;
+      this.params.tracked_body_index = undefined;
+      this.customSourceName = null;
+      this.uploadMetaEl.textContent = 'Columns: name, mass, x, y, z, vx, vy, vz (or a, e, inc_deg)';
+      this.clearUploadBtnEl.hidden = true;
       this.applyPresetById(presetSel.value);
       this.scheduleRun();
     });
@@ -805,6 +1208,14 @@ export class ReboundToolkitModal {
     const intSel = this.el.querySelector<HTMLSelectElement>('[data-ctrl="integrator"]');
     intSel?.addEventListener('change', () => {
       this.params.integrator = intSel.value as ReboundIntegrator;
+      this.scheduleRun();
+    });
+
+    // Tracked secular body selector
+    this.trackedSelectEl.addEventListener('change', () => {
+      const raw = this.trackedSelectEl.value;
+      const idx = raw === '' ? undefined : Number(raw);
+      this.params.tracked_body_index = Number.isInteger(idx) && (idx as number) >= 1 ? idx : undefined;
       this.scheduleRun();
     });
 
@@ -951,6 +1362,102 @@ export class ReboundToolkitModal {
     }, 110);
   }
 
+  private updateEngineBadge(
+    bridge: ReboundExternalBridgeStatus | null,
+    executionMode?: string,
+  ): void {
+    const activeMode = executionMode === 'upstream' ? 'upstream' : 'analytical_preview';
+    const prov = formatEngineProvenance({
+      toolkitName: 'REBOUND',
+      packageLabel: 'rebound',
+      envGroup: bridge?.env_group ?? 'dyn',
+      activeMode,
+      upstreamInstalled: Boolean(bridge?.available),
+      upstreamVersion: bridge?.rebound_version ?? null,
+    });
+    this.engineBadgeEl.textContent = prov.badgeText;
+    this.engineBadgeEl.classList.toggle('local', prov.isUpstream || prov.upstreamInstalled);
+    this.engineBadgeEl.dataset.tooltip = prov.tooltip;
+    this.installBtnEl.hidden = !prov.installVisible;
+    this.installBtnEl.textContent = prov.installLabel;
+  }
+
+  private async fetchBridgeStatus(): Promise<void> {
+    this.statusAbortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.statusAbortCtrl = ctrl;
+    try {
+      const resp = await fetch(`${API_BASE}/api/toolkits/rebound/status`, {
+        signal: ctrl.signal,
+      });
+      if (!resp.ok) return;
+      const status = (await resp.json()) as ReboundExternalBridgeStatus;
+      if (!this.openFlag) return;
+      this.bridgeStatus = status;
+      this.updateEngineBadge(status, this.data?.execution_mode);
+    } catch {
+      // Non-fatal; runSimulation will still update provenance
+    }
+  }
+
+  private async installManagedEnv(): Promise<void> {
+    this.installAbortCtrl?.abort();
+    const ctrl = new AbortController();
+    this.installAbortCtrl = ctrl;
+    this.installBtnEl.disabled = true;
+    try {
+      const res = await triggerToolkitEnvInstall({
+        envGroup: this.bridgeStatus?.env_group ?? 'dyn',
+        apiBase: API_BASE,
+        signal: ctrl.signal,
+        onProgress: (msg) => {
+          this.statusEl.textContent = msg;
+        },
+      });
+      if (res.cancelled || !this.openFlag) return;
+      if (res.ok) {
+        this.opts.onNotify?.('Managed env ready', "Installed HaloSight 'dyn' environment with REBOUND");
+        await this.fetchBridgeStatus();
+        void this.runSimulation();
+      } else {
+        this.showErrorBanner(res.error ?? "Failed to install managed 'dyn' environment");
+      }
+    } finally {
+      this.installBtnEl.disabled = false;
+    }
+  }
+
+  private showErrorBanner(message: string): void {
+    this.errorEl.textContent = message;
+    this.errorEl.classList.add('visible');
+  }
+
+  private clearErrorBanner(): void {
+    this.errorEl.textContent = '';
+    this.errorEl.classList.remove('visible');
+  }
+
+  private clearStaleResultsOnError(message: string): void {
+    this.data = null;
+    this.showErrorBanner(message);
+    this.warningsEl.textContent = '';
+    this.warningsEl.classList.remove('visible');
+    this.kpiEl.innerHTML = '';
+    this.elemTableBody.innerHTML = '';
+    this.pyPre.textContent = '';
+    const theme = getPlotTheme();
+    for (const canvas of [this.orbitCanvas, this.elemCanvas, this.energyCanvas, this.megnoCanvas]) {
+      const prep = prepCanvas(canvas);
+      if (!prep) continue;
+      const { ctx, w, h } = prep;
+      ctx.fillStyle = theme.panelBg;
+      ctx.fillRect(0, 0, w, h);
+      ctx.fillStyle = theme.textMuted;
+      ctx.font = `12px ${UI_SANS}`;
+      ctx.fillText('Simulation unavailable (see error banner above)', 14, 24);
+    }
+  }
+
   private async runSimulation(): Promise<void> {
     const seq = ++this.reqSeq;
     this.abortCtrl?.abort();
@@ -966,26 +1473,60 @@ export class ReboundToolkitModal {
         signal: ctrl.signal,
       });
       if (!resp.ok) {
-        throw new Error(`HTTP ${resp.status}`);
+        let detail = `HTTP ${resp.status}`;
+        try {
+          const errJson = (await resp.json()) as { error?: string };
+          if (typeof errJson?.error === 'string' && errJson.error.trim().length > 0) {
+            detail = errJson.error.trim();
+          }
+        } catch {
+          // Non-JSON error body
+        }
+        throw new Error(detail);
       }
       const json = (await resp.json()) as ReboundToolkitResponse;
       if (seq !== this.reqSeq || !this.openFlag) return;
       this.data = json;
+      this.clearErrorBanner();
       this.updateDomFromResponse(json);
       this.drawAllPlots();
-      this.statusEl.textContent = `Solved ${json.diagnostics.total_steps} steps in ${json.elapsed_ms.toFixed(1)} ms`;
+      const modeLabel = json.execution_mode === 'upstream' ? 'Upstream REBOUND' : 'Analytical Preview';
+      this.statusEl.textContent = `${modeLabel}: ${json.diagnostics.total_steps} steps in ${json.elapsed_ms.toFixed(1)} ms`;
     } catch (err) {
       if ((err as Error)?.name === 'AbortError' || seq !== this.reqSeq) return;
+      const msg = (err as Error)?.message?.trim() || 'Integration failed';
       this.statusEl.textContent = 'Integration failed';
+      this.clearStaleResultsOnError(msg);
     }
   }
 
   private updateDomFromResponse(resp: ReboundToolkitResponse): void {
-    const bridge = resp.external_bridge;
+    const bridge = resp.external_bridge ?? this.bridgeStatus;
     if (bridge) {
-      this.engineBadgeEl.textContent = bridge.engine_mode;
-      this.engineBadgeEl.classList.toggle('local', bridge.available);
-      this.engineBadgeEl.dataset.tooltip = bridge.install_hint;
+      this.bridgeStatus = bridge;
+    }
+    this.updateEngineBadge(bridge, resp.execution_mode);
+
+    const warnings = resp.warnings ?? [];
+    if (warnings.length > 0) {
+      this.warningsEl.textContent = warnings.join(' ');
+      this.warningsEl.classList.add('visible');
+    } else {
+      this.warningsEl.textContent = '';
+      this.warningsEl.classList.remove('visible');
+    }
+
+    // Populate tracked secular body selector from integrated non-primary bodies
+    const activeTracked = resp.tracked_body_index ?? (resp.bodies.length > 1 ? 1 : 0);
+    const bodyOptions = resp.bodies
+      .map((b, idx) => (idx > 0
+        ? `<option value="${idx}"${idx === activeTracked ? ' selected' : ''}>${escapeHtml(b.name)}</option>`
+        : ''))
+      .join('');
+    this.trackedSelectEl.innerHTML = bodyOptions || '<option value="">N/A</option>';
+
+    if (this.customSourceName && this.params.custom_bodies) {
+      this.uploadMetaEl.textContent = `Loaded ${this.params.custom_bodies.length} bodies from ${this.customSourceName}`;
     }
 
     this.syncControlReadouts();
@@ -1018,7 +1559,7 @@ export class ReboundToolkitModal {
         <div class="rebound-tk-kpi-value">${lyapText}</div>
       </div>
       <div class="rebound-tk-kpi">
-        <div class="rebound-tk-kpi-label">Inner e Range</div>
+        <div class="rebound-tk-kpi-label">${escapeHtml(d.tracked_body_name)} e Range</div>
         <div class="rebound-tk-kpi-value">${escapeHtml(formatFinite(d.kozai_e_min, 3))} to ${escapeHtml(formatFinite(d.kozai_e_max, 3))}</div>
       </div>
     `;
@@ -1135,7 +1676,13 @@ export class ReboundToolkitModal {
     ctx.fillStyle = theme.panelBg;
     ctx.fillRect(0, 0, w, h);
 
-    const tracked = resp.bodies.length > 1 ? resp.bodies[1] : null;
+    const trackedIdx =
+      resp.tracked_body_index !== undefined &&
+      resp.tracked_body_index >= 1 &&
+      resp.tracked_body_index < resp.bodies.length
+        ? resp.tracked_body_index
+        : 1;
+    const tracked = resp.bodies.length > trackedIdx ? resp.bodies[trackedIdx] : null;
     if (!tracked || tracked.e_series.length < 2) return;
 
     const padL = 52;
@@ -1308,6 +1855,10 @@ export class ReboundToolkitModal {
     }
     this.abortCtrl?.abort();
     this.abortCtrl = null;
+    this.statusAbortCtrl?.abort();
+    this.statusAbortCtrl = null;
+    this.installAbortCtrl?.abort();
+    this.installAbortCtrl = null;
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
     if (typeof window !== 'undefined') {

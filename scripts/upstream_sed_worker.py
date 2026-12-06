@@ -81,13 +81,6 @@ PROBED_PACKAGES: List[Dict[str, Any]] = [
         "install_command": "pip install ppxf",
     },
     {
-        "name": "lenstronomy",
-        "import_names": ["lenstronomy"],
-        "display_name": "lenstronomy (Strong Lensing)",
-        "category": "cosmology_lensing",
-        "install_command": "pip install lenstronomy",
-    },
-    {
         "name": "emcee",
         "import_names": ["emcee"],
         "display_name": "emcee (Affine-Invariant MCMC)",
@@ -170,7 +163,6 @@ ENGINE_ALIASES: Dict[str, str] = {
     "prospector": "prospector",
     "bagpipes": "bagpipes",
     "ppxf": "ppxf",
-    "lenstronomy": "lenstronomy",
 }
 
 ENGINE_TO_PROBE_NAME: Dict[str, str] = {
@@ -181,7 +173,6 @@ ENGINE_TO_PROBE_NAME: Dict[str, str] = {
     "prospector": "prospect",
     "bagpipes": "bagpipes",
     "ppxf": "ppxf",
-    "lenstronomy": "lenstronomy",
 }
 
 MAX_SPECTRUM_POINTS = 4096
@@ -1035,14 +1026,8 @@ def _generate_reproducible_script(
             "    pp = ppxf(templates, galaxy / scale, flux_err / scale, velscale, start=[0.0, 150.0], degree=2, mdegree=2)\n"
             "    return pp\n"
         )
-    else:  # lenstronomy
-        body = (
-            "from lenstronomy.LensModel.lens_model import LensModel\n"
-            "from lenstronomy.Cosmo.lens_cosmo import LensCosmo\n\n"
-            f"cosmo = LensCosmo(z_lens=max(0.1, {z0:.4f} * 0.4), z_source={z0:.4f})\n"
-            "lens_model = LensModel(['EPL', 'SHEAR'])\n"
-            "print('lenstronomy cosmology & lens model initialized:', cosmo.ddt)\n"
-        )
+    else:
+        raise ValueError(f"Unsupported SED engine for script generation: {engine!r}")
 
     sampler_note = (
         f"\n# Posterior sampler: {sampler} (data_kind={data_kind}, n_walkers={n_walkers}, n_steps={n_steps})\n"
@@ -1082,7 +1067,6 @@ def _generate_bibtex(engine: str, sampler: str) -> str:
             "  adsurl = {https://ui.adsabs.harvard.edu/abs/2017MNRAS.466..798C}\n"
             "}"
         ),
-        "lenstronomy": "@article{Birrer2021lenstronomy,\n  author = {Birrer, Simon and others},\n  title = {lenstronomy II: A gravitational lensing software ecosystem},\n  journal = {JOSS},\n  volume = {6},\n  pages = {3283},\n  year = {2021}\n}",
         "emcee": "@article{ForemanMackey2013emcee,\n  author = {Foreman-Mackey, Daniel and Hogg, David W. and Lang, Dustin and Goodman, Jonathan},\n  title = {emcee: The MCMC Hammer},\n  journal = {PASP},\n  volume = {125},\n  pages = {306},\n  year = {2013}\n}",
         "dynesty": "@article{Speagle2020dynesty,\n  author = {Speagle, Joshua S.},\n  title = {dynesty: a dynamic nested sampling package for estimating Bayesian posteriors and evidences},\n  journal = {MNRAS},\n  volume = {493},\n  pages = {3132},\n  year = {2020}\n}",
     }
