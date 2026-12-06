@@ -23,7 +23,7 @@ import {
   toggleShowExplanationsPreference,
   writeExplainerCollapsed,
 } from '../lib/scienceExplainer';
-import { syncSwipePillIndicator } from '../lib/swipePill';
+import { disconnectSwipePillIndicator, syncSwipePillIndicator } from '../lib/swipePill';
 import { filterToolkitSpecs, getToolkitById, getToolkitRegistry } from '../lib/toolkitRegistry';
 import {
   favoriteKeyForLab,
@@ -726,6 +726,7 @@ export class LabsHubModal {
   }
 
   private syncTabs(): void {
+    if (this.destroyed) return;
     const tabButtons = Array.from(this.tabsWrap.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
     syncRovingTablistState(
       tabButtons,
@@ -1030,8 +1031,11 @@ export class LabsHubModal {
   }
 
   private focusTrap: ModalFocusTrap | null = null;
+  private destroyed = false;
+  private openRafId: number | null = null;
 
   open(): void {
+    if (this.destroyed) return;
     if (this.openState) {
       this.searchInput.focus();
       return;
@@ -1054,13 +1058,24 @@ export class LabsHubModal {
     (this.focusTrap ??= new ModalFocusTrap(this.el)).activate({ focusFirst: false });
     document.addEventListener('keydown', this.keydownHandler, true);
     uisfx.play('popover-open');
-    requestAnimationFrame(() => {
+    if (this.openRafId !== null) {
+      cancelAnimationFrame(this.openRafId);
+      this.openRafId = null;
+    }
+    this.openRafId = requestAnimationFrame(() => {
+      this.openRafId = null;
+      if (this.destroyed || !this.openState) return;
       this.syncTabs();
       this.searchInput.focus();
     });
   }
 
   close(opts?: { silent?: boolean; restoreFocus?: boolean }): void {
+    if (this.openRafId !== null) {
+      cancelAnimationFrame(this.openRafId);
+      this.openRafId = null;
+    }
+    disconnectSwipePillIndicator(this.tabsWrap);
     if (!this.openState) return;
     this.focusTrap?.deactivate();
     this.openState = false;
@@ -1090,8 +1105,10 @@ export class LabsHubModal {
   }
 
   destroy(): void {
+    this.destroyed = true;
     this.focusTrap?.destroy();
     this.close({ silent: true });
+    disconnectSwipePillIndicator(this.tabsWrap);
     this._unsubStore?.();
     this._unsubStore = null;
     this._unsubFavorites?.();
