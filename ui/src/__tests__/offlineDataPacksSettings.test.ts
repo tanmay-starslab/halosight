@@ -150,23 +150,13 @@ describe('Wave 84E: Offline Data Packs status probing and graceful degradation',
     assert.match(renderOfflinePackTiersHtml(status), /Ready Offline/);
   });
 
-  it('falls back to /api/offline-packs/status when /api/packfile/status returns 404', async () => {
+  it('does not probe nonexistent /api/offline-packs/status when /api/packfile/status returns 404', async () => {
+    const requestedPaths: string[] = [];
     const mockFetch = (async (input: RequestInfo | URL) => {
       const url = String(input);
+      requestedPaths.push(url);
       if (url.endsWith('/api/packfile/status')) {
         return { ok: false, status: 404 } as unknown as Response;
-      }
-      if (url.endsWith('/api/offline-packs/status')) {
-        return {
-          ok: true,
-          status: 200,
-          json: async () => ({
-            pack_count: 3,
-            preview_pack_ready: true,
-            total_mb: 142.5,
-            cache_dir: '~/.cache/cosmic-gas-studio',
-          }),
-        } as unknown as Response;
       }
       return {
         ok: true,
@@ -181,12 +171,35 @@ describe('Wave 84E: Offline Data Packs status probing and graceful degradation',
 
     const status = await probeOfflinePacksStatus('http://127.0.0.1:8790', mockFetch);
     assert.equal(status.serverReachable, true);
-    assert.equal(status.localPackCount, 3);
+    assert.equal(status.localPackCount, null);
     assert.equal(status.cacheFiles, 12);
     assert.equal(status.cacheMb, 142.5);
-    assert.equal(status.previewPackReady, true);
-    assert.match(status.summaryLine, /3 local packs detected/);
-    assert.match(status.summaryLine, /142\.5 MB local cache/);
+    assert.equal(
+      requestedPaths.some((p) => p.endsWith('/api/offline-packs/status')),
+      false,
+      'Must never probe removed /api/offline-packs/status endpoint',
+    );
+  });
+
+  it('preserves pack total_size_bytes when telemetry cache_mb > 0 and avoids false mmap copy', () => {
+    const summary = buildOfflinePacksStatusSummary({
+      telemetry: { cache_files: 5, cache_mb: 10.0 },
+      packStatus: {
+        file_count: 1,
+        files: [{ filename: 'tng50_256.cgs-pack', valid: true }],
+        total_entries: 12,
+        total_size_bytes: 20 * 1024 * 1024,
+        offline_ready: true,
+      },
+      browserOnline: true,
+      preferLocalPacks: true,
+      browserMemoryCacheBytes: 0,
+    });
+    assert.equal(summary.packMb, 20);
+    assert.equal(summary.cacheMb, 30);
+    assert.equal(summary.previewPackReady, false, 'Tier 2 pack alone must not mark Tier 1 preview ready');
+    const tiersHtml = renderOfflinePackTiersHtml(summary);
+    assert.equal(tiersHtml.toLowerCase().includes('mmap'), false, 'Tier copy must not claim mmap reads');
   });
 
   it('degrades cleanly and marks previewPackReady unknown when pack endpoints return 404', async () => {
@@ -299,7 +312,7 @@ describe('Wave 84E: 3-tier overview and Calm Graphite UX invariants', () => {
     assert.equal(OFFLINE_PACK_TIERS.length, 3);
     const html = renderOfflinePackTiersHtml();
     assert.match(html, /Tier 1: Built-in Analytic \+ 64\^3 Preview Pack \(~15 MB\)/);
-    assert.match(html, /Tier 2: Local 256\^3 Packfile Cache \(microsecond mmap reads\)/);
+    assert.match(html, /Tier 2: Local 256\^3 Packfile Cache \(indexed SSD reads\)/);
     assert.match(html, /Tier 3: On-Demand Archive Streaming/);
     assert.equal(/\stitle=/.test(html), false, 'Tier HTML must not contain raw title=');
     assert.equal(html.includes('\u00b7'), false, 'Tier HTML must not contain middle dots');
