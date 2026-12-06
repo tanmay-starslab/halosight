@@ -13,7 +13,6 @@
 import { API_BASE } from '../api/client';
 import { triggerBlobDownload } from '../lib/exportUtils';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
-import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { workspaceRouter } from '../state/workspaceRouter';
 import { escapeHtml } from '../utils/mathFormat';
 import { safeFixed } from '../utils/safeFormat';
@@ -351,6 +350,12 @@ export interface YtPlotControlValues {
   method: 'integrate' | 'mip' | 'sum';
   colormap: string;
   resolution: number;
+  x_field?: [string, string];
+  y_field?: [string, string];
+  weight_field?: [string, string] | null;
+  n_bins?: number;
+  log_scale?: boolean;
+  ptype?: string;
 }
 
 /** Merge plot control inputs into the active plot spec, syncing `z_field` in `phase_2d` mode. */
@@ -364,6 +369,12 @@ export function applyPlotControlsToSpec(
     mode: controls.mode,
     field: selectedField,
     ...(controls.mode === 'phase_2d' ? { z_field: selectedField } : {}),
+    ...(controls.x_field ? { x_field: controls.x_field } : {}),
+    ...(controls.y_field ? { y_field: controls.y_field } : {}),
+    ...(controls.weight_field !== undefined ? { weight_field: controls.weight_field } : {}),
+    ...(controls.n_bins !== undefined ? { n_bins: controls.n_bins } : {}),
+    ...(controls.log_scale !== undefined ? { log_scale: controls.log_scale } : {}),
+    ...(controls.ptype !== undefined ? { ptype: controls.ptype } : {}),
     axis: controls.axis,
     method: controls.method,
     colormap: controls.colormap,
@@ -691,32 +702,6 @@ export class YtWorkbenchModal {
 
   private focusTrap: ModalFocusTrap | null = null;
 
-  private readonly onKeyDown = (ev: KeyboardEvent): void => {
-    if (!this.isOpenFlag) return;
-    if (ev.key === 'Escape') {
-      consumeEscapeEvent(ev);
-      this.close();
-      return;
-    }
-    if (ev.key === 'Tab' && this.backdropEl) {
-      const focusables = Array.from(
-        this.backdropEl.querySelectorAll<HTMLElement>(
-          'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
-        ),
-      ).filter((el) => el.offsetParent !== null);
-      if (focusables.length === 0) return;
-      const first = focusables[0];
-      const last = focusables[focusables.length - 1];
-      if (ev.shiftKey && document.activeElement === first) {
-        ev.preventDefault();
-        last.focus();
-      } else if (!ev.shiftKey && document.activeElement === last) {
-        ev.preventDefault();
-        first.focus();
-      }
-    }
-  };
-
   constructor(opts: YtWorkbenchModalOptions = {}) {
     this.opts = opts;
     if (typeof document !== 'undefined') {
@@ -766,8 +751,7 @@ export class YtWorkbenchModal {
     this.isOpenFlag = true;
     this.backdropEl.classList.add('open');
     this.backdropEl.setAttribute('aria-hidden', 'false');
-    (this.focusTrap ??= new ModalFocusTrap(this.backdropEl)).activate();
-    document.addEventListener('keydown', this.onKeyDown);
+    (this.focusTrap ??= new ModalFocusTrap(this.backdropEl, { onEscape: () => this.close() })).activate();
     void this.refreshStatus();
     void this.browseDirectory();
       this._bindRovingTablists();
@@ -789,7 +773,6 @@ export class YtWorkbenchModal {
     this.abortPendingRequests();
     this.backdropEl?.classList.remove('open');
     this.backdropEl?.setAttribute('aria-hidden', 'true');
-    document.removeEventListener('keydown', this.onKeyDown);
   }
 
   public destroy(): void {
@@ -819,8 +802,9 @@ export class YtWorkbenchModal {
         </div>
 
         <div class="ytwb-banner" data-slot="missing-yt-banner" role="status">
-          <span data-slot="missing-yt-msg">yt and unyt were not detected in the active Python environment. Install with: <code class="ytwb-mono">pip install yt unyt</code></span>
+          <span data-slot="missing-yt-msg">yt and unyt were not detected in the active Python environment. Install the managed <code class="ytwb-mono">cgm</code> environment or run <code class="ytwb-mono">pip install yt unyt</code>.</span>
           <div class="ytwb-row">
+            <button type="button" class="ytwb-btn ytwb-btn-sm ytwb-btn-primary" data-action="install-cgm-env" data-tooltip="Install the isolated uv-managed cgm toolkit environment (yt + unyt)">Install Managed cgm Env</button>
             <button type="button" class="ytwb-btn ytwb-btn-sm" data-action="copy-install" data-tooltip="Copy pip install command">Copy Install Command</button>
           </div>
         </div>
@@ -1000,6 +984,25 @@ export class YtWorkbenchModal {
                 <label class="ytwb-field-label">Resolution
                   <input type="number" min="64" max="1024" step="64" class="ytwb-input" data-input="plot-res" value="256" />
                 </label>
+                <label class="ytwb-field-label">X Field (Profile/Phase)
+                  <input type="text" class="ytwb-input ytwb-mono" data-input="plot-xfield" value="gas:density" />
+                </label>
+                <label class="ytwb-field-label">Y Field (Profile/Phase)
+                  <input type="text" class="ytwb-input ytwb-mono" data-input="plot-yfield" value="gas:temperature" />
+                </label>
+                <label class="ytwb-field-label">Weight Field (opt)
+                  <input type="text" class="ytwb-input ytwb-mono" data-input="plot-wfield" placeholder="gas:cell_mass" />
+                </label>
+                <label class="ytwb-field-label">Bins
+                  <input type="number" min="8" max="256" step="8" class="ytwb-input" data-input="plot-nbins" value="64" />
+                </label>
+                <label class="ytwb-field-label">Particle Type
+                  <input type="text" class="ytwb-input ytwb-mono" data-input="plot-ptype" value="all" />
+                </label>
+                <label class="ytwb-field-label" style="flex-direction:row;align-items:center;gap:6px;align-self:flex-end;">
+                  <input type="checkbox" data-input="plot-logscale" checked />
+                  <span>Log Scale</span>
+                </label>
                 <div style="align-self:flex-end;">
                   <button type="button" class="ytwb-btn ytwb-btn-primary" data-action="execute-yt" data-tooltip="Execute declarative container, derived fields, and plot in persistent yt worker">Execute in yt</button>
                 </div>
@@ -1080,6 +1083,9 @@ export class YtWorkbenchModal {
     });
     this.q('[data-action="refresh-status"]')?.addEventListener('click', () => {
       void this.refreshStatus(true);
+    });
+    this.q('[data-action="install-cgm-env"]')?.addEventListener('click', () => {
+      void this.installManagedCgmEnv();
     });
     this.q('[data-action="copy-install"]')?.addEventListener('click', () => {
       void this.copyText('pip install yt unyt', 'Install command');
@@ -1204,6 +1210,32 @@ export class YtWorkbenchModal {
     this.q('[data-action="copy-bibtex"]')?.addEventListener('click', () => {
       void this.copyText(YT_WORKBENCH_BIBTEX, 'Turk et al. (2011) BibTeX');
     });
+  }
+
+  private async installManagedCgmEnv(): Promise<void> {
+    const btn = this.q<HTMLButtonElement>('[data-action="install-cgm-env"]');
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = 'Installing cgm env...';
+    }
+    try {
+      const resp = await fetch(`${API_BASE}/api/envs/cgm/install`, { method: 'POST' });
+      if (!resp.ok) {
+        const body = (await resp.json().catch(() => ({}))) as { error?: string };
+        this.setError(body.error ?? `Failed to start cgm env install (HTTP ${resp.status})`);
+      } else {
+        this.setError(null);
+        this.opts.onNotify?.('Started managed cgm env install', 'Refresh Status once installation completes');
+        await this.refreshStatus(true);
+      }
+    } catch (err) {
+      this.setError(`Failed to install cgm env: ${(err as Error).message}`);
+    } finally {
+      if (btn) {
+        btn.disabled = false;
+        btn.textContent = 'Install Managed cgm Env';
+      }
+    }
   }
 
   private async copyText(text: string, label: string): Promise<void> {
@@ -1554,6 +1586,24 @@ export class YtWorkbenchModal {
       Math.min(1024, Number(this.q<HTMLInputElement>('[data-input="plot-res"]')?.value ?? 256) || 256),
     );
 
+    const parseFieldTuple = (raw: string | undefined): [string, string] | null => {
+      const trimmed = (raw ?? '').trim();
+      if (!trimmed) return null;
+      const parts = trimmed.split(':').map((s) => s.trim()).filter(Boolean);
+      if (parts.length === 2) return [parts[0], parts[1]];
+      return [ftype, trimmed];
+    };
+    const xField = parseFieldTuple(this.q<HTMLInputElement>('[data-input="plot-xfield"]')?.value) ?? undefined;
+    const yField = parseFieldTuple(this.q<HTMLInputElement>('[data-input="plot-yfield"]')?.value) ?? undefined;
+    const wRaw = this.q<HTMLInputElement>('[data-input="plot-wfield"]')?.value;
+    const weightField = wRaw && wRaw.trim() ? parseFieldTuple(wRaw) : null;
+    const nBins = Math.max(
+      8,
+      Math.min(256, Number(this.q<HTMLInputElement>('[data-input="plot-nbins"]')?.value ?? 64) || 64),
+    );
+    const ptype = this.q<HTMLInputElement>('[data-input="plot-ptype"]')?.value.trim() || 'all';
+    const logScale = this.q<HTMLInputElement>('[data-input="plot-logscale"]')?.checked ?? true;
+
     this.requestState.plot = applyPlotControlsToSpec(this.requestState.plot, {
       mode,
       ftype,
@@ -1562,6 +1612,12 @@ export class YtWorkbenchModal {
       method,
       colormap,
       resolution,
+      x_field: xField,
+      y_field: yField,
+      weight_field: weightField,
+      n_bins: nBins,
+      log_scale: logScale,
+      ptype,
     });
 
     const hud = this.q<HTMLDivElement>('[data-slot="hover-hud"]');

@@ -190,6 +190,25 @@ def test_no_install_cmd_names_a_package_missing_from_pypi() -> None:
             assert cmd not in missing, f"{spec.id}: {cmd}"
 
 
+def test_thor_backend_spec_is_binary_without_thor_orbit(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    spec = next(s for s in probe.BACKEND_CATALOG if s.id == "thor")
+    assert spec.kind == "binary"
+    assert spec.pip_package == "thor"
+    assert spec.binary_names == ("thor",)
+    assert "thor-orbit" not in spec.dist_names
+    assert "thor-orbit" not in spec.install_cmd
+    assert "cbyrohl/thor" in spec.install_cmd
+
+    fake_thor = tmp_path / "thor"
+    fake_thor.write_text("#!/bin/sh\necho 'THOR 1.0.0'\n", encoding="utf-8")
+    fake_thor.chmod(0o755)
+    monkeypatch.setenv("THOR_EXE", str(fake_thor))
+    probed = probe.probe_spec(spec)
+    assert probed["kind"] == "binary"
+    assert probed["installed"] is True
+    assert probed["binary_name"] == "thor"
+
+
 def test_skirt_and_radmc3d_env_var_binary_probes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     fake_skirt = tmp_path / "skirt"
     fake_skirt.write_text("#!/bin/sh\necho 'SKIRT 9.0.1'\n", encoding="utf-8")

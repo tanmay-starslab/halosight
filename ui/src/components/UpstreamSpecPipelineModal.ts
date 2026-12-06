@@ -33,6 +33,7 @@ export type UpstreamStepName =
   | 'aodm'
   | 'voigt_fit'
   | 'trident_ray'
+  | 'salsa_absorbers'
   | 'ew_limit';
 
 export type PipelineStageId = 1 | 2 | 3 | 4 | 5;
@@ -58,6 +59,8 @@ export const UPSTREAM_SPEC_PACKAGES = [
   'VoigtFit',
   'rbcodes',
   'pyigm',
+  'salsa',
+  'specutils',
   'astropy',
 ] as const;
 
@@ -758,7 +761,7 @@ export class UpstreamSpecPipelineModal {
   private spectrum: LoadedSpectrumPayload | null = null;
   private stepResults: Partial<Record<UpstreamStepName, RunStepResponse>> = {};
   private lastStep: RunStepResponse | null = null;
-  private selectedFitStep: 'voigt_fit' | 'aodm' | 'trident_ray' | 'ew_limit' = 'voigt_fit';
+  private selectedFitStep: 'voigt_fit' | 'aodm' | 'trident_ray' | 'salsa_absorbers' | 'ew_limit' = 'voigt_fit';
   private busy = false;
   private statusMessage = 'Load a local FITS, HDF5, or ASCII/CSV spectrum to begin.';
   private statusIsError = false;
@@ -1166,6 +1169,7 @@ export class UpstreamSpecPipelineModal {
         this.stepResults.voigt_fit ||
           this.stepResults.aodm ||
           this.stepResults.trident_ray ||
+          this.stepResults.salsa_absorbers ||
           this.stepResults.ew_limit,
       );
     }
@@ -1271,6 +1275,7 @@ export class UpstreamSpecPipelineModal {
               <option value="voigt_fit" ${this.selectedFitStep === 'voigt_fit' ? 'selected' : ''}>VoigtFit Multi-Component Profile Fit</option>
               <option value="aodm" ${this.selectedFitStep === 'aodm' ? 'selected' : ''}>rbcodes AODM Column Density & v90</option>
               <option value="trident_ray" ${this.selectedFitStep === 'trident_ray' ? 'selected' : ''}>Trident Synthetic Ray Overlay</option>
+              <option value="salsa_absorbers" ${this.selectedFitStep === 'salsa_absorbers' ? 'selected' : ''}>SALSA Synthetic Absorbers (astro-salsa)</option>
               <option value="ew_limit" ${this.selectedFitStep === 'ew_limit' ? 'selected' : ''}>Built-in Equivalent Width & 3σ Upper Limit</option>
             </select>
           </div>
@@ -1403,7 +1408,13 @@ export class UpstreamSpecPipelineModal {
     const fitMethodEl = sb.querySelector<HTMLSelectElement>('#usp-fit-method');
     fitMethodEl?.addEventListener('change', () => {
       const v = fitMethodEl.value;
-      if (v === 'voigt_fit' || v === 'aodm' || v === 'trident_ray' || v === 'ew_limit') {
+      if (
+        v === 'voigt_fit' ||
+        v === 'aodm' ||
+        v === 'trident_ray' ||
+        v === 'salsa_absorbers' ||
+        v === 'ew_limit'
+      ) {
         this.selectedFitStep = v;
         this.renderSidebar();
       }

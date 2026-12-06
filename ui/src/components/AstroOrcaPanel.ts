@@ -151,11 +151,14 @@ export interface ExecutionLogEntry {
   message: string;
 }
 
+export type ExecutionMode = 'simulated' | 'live';
+
 export interface WorkflowDag {
   id: string;
   name: string;
   description: string;
   template_id?: string | null;
+  execution_mode?: ExecutionMode;
   status: WorkerState;
   worker_state: WorkerState;
   nodes: DagNode[];
@@ -184,6 +187,8 @@ export interface DagTemplate {
   name: string;
   domain: string;
   description: string;
+  default_execution_mode?: ExecutionMode;
+  live_compatible?: boolean;
   nodes: DagTemplateNodeSpec[];
   edges: DagEdge[];
 }
@@ -233,6 +238,7 @@ export interface GateResourceEstimate {
 export interface ForkSubgraphPayload {
   name: string;
   description: string;
+  execution_mode?: ExecutionMode;
   nodes: DagTemplateNodeSpec[];
   edges: DagEdge[];
 }
@@ -280,6 +286,13 @@ const TOOL_RESOURCE_PROFILES: Record<string, ToolResourceProfile> = {
   enzo: { cpuHours: 18.0, partition: 'highmem', diskGb: 9.2, partitionRank: 3 },
   radmc3d: { cpuHours: 14.0, partition: 'gpu', diskGb: 4.8, partitionRank: 4 },
   skirt: { cpuHours: 12.0, partition: 'gpu', diskGb: 4.2, partitionRank: 4 },
+  prospector: { cpuHours: 64.0, partition: 'public', diskGb: 6.0, partitionRank: 3 },
+  msaexp: { cpuHours: 2.0, partition: 'htc', diskGb: 1.2, partitionRank: 1 },
+  grizli: { cpuHours: 4.0, partition: 'general', diskGb: 2.5, partitionRank: 2 },
+  galapy_dsps: { cpuHours: 3.0, partition: 'general', diskGb: 1.0, partitionRank: 2 },
+  agama: { cpuHours: 2.5, partition: 'htc', diskGb: 0.8, partitionRank: 1 },
+  galax: { cpuHours: 4.0, partition: 'gpu', diskGb: 1.5, partitionRank: 4 },
+  halox: { cpuHours: 3.5, partition: 'gpu', diskGb: 1.2, partitionRank: 4 },
   yt: { cpuHours: 2.5, partition: 'htc', diskGb: 1.8, partitionRank: 1 },
   trident: { cpuHours: 1.8, partition: 'htc', diskGb: 0.9, partitionRank: 1 },
   voigtfit: { cpuHours: 1.2, partition: 'htc', diskGb: 0.4, partitionRank: 1 },
@@ -309,7 +322,7 @@ export function countPendingApprovals(dag: WorkflowDag | null): number {
 export function isSlurmTargetedNode(
   node: Pick<DagNode, 'execution_target' | 'slurm_spec'>,
 ): boolean {
-  return node.execution_target === 'slurm' || Boolean(node.slurm_spec);
+  return node.execution_target === 'slurm';
 }
 
 export function formatSlurmResourceSummary(spec: SlurmJobSpec | null | undefined): string {
@@ -550,6 +563,34 @@ export function collectDownstreamNodeIds(dag: WorkflowDag, startNodeId: string):
   return ordered;
 }
 
+function parseSlurmWalltimeHours(walltime: string | null | undefined): number | null {
+  if (!walltime) return null;
+  const trimmed = walltime.trim();
+  if (!trimmed) return null;
+  let days = 0;
+  let hms = trimmed;
+  const dashIdx = trimmed.indexOf('-');
+  if (dashIdx >= 0) {
+    const d = Number(trimmed.slice(0, dashIdx));
+    if (!Number.isFinite(d) || d < 0) return null;
+    days = d;
+    hms = trimmed.slice(dashIdx + 1);
+  }
+  const parts = hms.split(':').map((p) => Number(p));
+  if (parts.some((p) => !Number.isFinite(p) || p < 0)) return null;
+  let hours = days * 24;
+  if (parts.length === 3) {
+    hours += parts[0] + parts[1] / 60 + parts[2] / 3600;
+  } else if (parts.length === 2) {
+    hours += parts[0] / 60 + parts[1] / 3600;
+  } else if (parts.length === 1) {
+    hours += parts[0] / 60;
+  } else {
+    return null;
+  }
+  return hours > 0 ? hours : null;
+}
+
 /**
  * Estimate HPC resource footprint (CPU-hours, Slurm partition, disk footprint)
  * for approving a Human-in-the-Loop gate and unlocking its downstream subgraph.
@@ -575,12 +616,29 @@ export function estimateGateResourceImpact(
     const nodeDisk = readPositiveNumber(n.params, ['disk_footprint_gb', 'disk_gb']);
     const nodePart = readNonEmptyString(n.params, ['slurm_partition', 'partition']);
 
-    totalCpu += nodeCpu ?? profile.cpuHours;
+    const slurmSpec = n.execution_target === 'slurm' ? n.slurm_spec : null;
+    let slurmCpu: number | null = null;
+    if (slurmSpec && slurmSpec.cpus > 0) {
+      const wallHours = parseSlurmWalltimeHours(slurmSpec.walltime);
+      if (wallHours !== null) {
+        const slurmNodes = slurmSpec.nodes && slurmSpec.nodes > 0 ? slurmSpec.nodes : 1;
+        slurmCpu = slurmNodes * slurmSpec.cpus * wallHours;
+      }
+    }
+    const slurmPart =
+      slurmSpec && typeof slurmSpec.partition === 'string' && slurmSpec.partition.trim().length > 0
+        ? slurmSpec.partition.trim()
+        : null;
+
+    totalCpu += nodeCpu ?? slurmCpu ?? profile.cpuHours;
     totalDisk += nodeDisk ?? profile.diskGb;
 
     if (nodePart) {
       bestPartition = nodePart;
       bestRank = 99;
+    } else if (slurmPart && bestRank < 90) {
+      bestPartition = slurmPart;
+      bestRank = 90;
     } else if (profile.partitionRank > bestRank) {
       bestRank = profile.partitionRank;
       bestPartition = profile.partition;
@@ -691,6 +749,8 @@ export function buildForkSubgraphRequest(
       role: n.role,
       description: n.description,
       params: nextParams,
+      execution_target: n.execution_target ?? 'local',
+      slurm_spec: n.slurm_spec ? { ...n.slurm_spec } : null,
       approval_gate: n.approval_gate
         ? { required: n.approval_gate.required, prompt: n.approval_gate.prompt }
         : null,
@@ -708,6 +768,7 @@ export function buildForkSubgraphRequest(
   return {
     name: `${dag.name} (Fork: ${startNode.label})`,
     description: `Forked from ${dag.id} starting at node ${startNode.id} (${nodes.length} nodes).`,
+    ...(dag.execution_mode ? { execution_mode: dag.execution_mode } : {}),
     nodes,
     edges,
   };
@@ -811,6 +872,7 @@ export class AstroOrcaPanel {
   private templates: DagTemplate[] = [];
   private dags: WorkflowDag[] = [];
   private selectedTemplateId = '';
+  private selectedExecutionMode: ExecutionMode = 'simulated';
   private activeDagId: string | null = null;
   private selectedNodeId: string | null = null;
   private drawerOpen = true;
@@ -1144,7 +1206,7 @@ export class AstroOrcaPanel {
     this.onDagCountChange?.(this.dags.length);
   }
 
-  async instantiateTemplate(templateId: string): Promise<void> {
+  async instantiateTemplate(templateId: string, executionMode?: ExecutionMode): Promise<void> {
     if (!templateId || this.busy || this.destroyed) return;
     this.activeAbort?.abort();
     const ctrl = new AbortController();
@@ -1155,12 +1217,13 @@ export class AstroOrcaPanel {
     this.errorMessage = '';
     this.render();
     try {
+      const mode = executionMode ?? this.selectedExecutionMode;
       const body = await this.fetchJson<{ dag?: WorkflowDag }>(
         '/api/orchestrator/dags',
         {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ template_id: templateId }),
+          body: JSON.stringify({ template_id: templateId, execution_mode: mode }),
         },
         ctrl.signal,
       );
@@ -1686,9 +1749,39 @@ export class AstroOrcaPanel {
     }
     tplSelect.addEventListener('change', () => {
       this.selectedTemplateId = tplSelect.value;
+      const chosen = this.templates.find((t) => t.id === this.selectedTemplateId);
+      if (chosen?.default_execution_mode) {
+        this.selectedExecutionMode = chosen.default_execution_mode;
+      }
       this.render();
     });
     tplField.append(tplLabel, tplSelect);
+
+    const modeField = document.createElement('label');
+    modeField.className = 'agent-ws-field';
+    const modeLabel = document.createElement('span');
+    modeLabel.textContent = 'Execution Mode';
+    const modeSelect = document.createElement('select');
+    modeSelect.setAttribute('aria-label', 'Select DAG execution mode');
+    modeSelect.setAttribute('data-orca-execution-mode', '');
+    modeSelect.setAttribute(
+      'data-tooltip',
+      'Choose Simulated (synthetic preview stubs) or Live (real local/Slurm tool execution)',
+    );
+    const simOpt = document.createElement('option');
+    simOpt.value = 'simulated';
+    simOpt.textContent = 'Simulated (Preview)';
+    simOpt.selected = this.selectedExecutionMode === 'simulated';
+    const liveOpt = document.createElement('option');
+    liveOpt.value = 'live';
+    liveOpt.textContent = 'Live (Real Execution)';
+    liveOpt.selected = this.selectedExecutionMode === 'live';
+    modeSelect.append(simOpt, liveOpt);
+    modeSelect.addEventListener('change', () => {
+      this.selectedExecutionMode = modeSelect.value === 'live' ? 'live' : 'simulated';
+      this.render();
+    });
+    modeField.append(modeLabel, modeSelect);
 
     const createBtn = document.createElement('button');
     createBtn.type = 'button';
@@ -1701,10 +1794,10 @@ export class AstroOrcaPanel {
       'Validate DAG with Kahn topological sort and create a runnable workflow instance',
     );
     createBtn.addEventListener('click', () => {
-      void this.instantiateTemplate(this.selectedTemplateId);
+      void this.instantiateTemplate(this.selectedTemplateId, this.selectedExecutionMode);
     });
 
-    row.append(tplField, createBtn);
+    row.append(tplField, modeField, createBtn);
 
     const selectedTpl = this.templates.find((t) => t.id === this.selectedTemplateId);
     const tplDesc = document.createElement('p');
@@ -1901,6 +1994,19 @@ export class AstroOrcaPanel {
     statusPill.setAttribute('data-orca-dag-status', dag.status);
     statusPill.textContent = formatWorkerStateLabel(dag.status);
     left.append(statusPill);
+
+    const dagMode: ExecutionMode = dag.execution_mode === 'live' ? 'live' : 'simulated';
+    const modePill = document.createElement('span');
+    modePill.className = `astro-orca-pill is-mode-${dagMode}`;
+    modePill.setAttribute('data-orca-dag-mode', dagMode);
+    modePill.textContent = dagMode === 'live' ? '[LIVE]' : '[SIMULATED]';
+    modePill.setAttribute(
+      'data-tooltip',
+      dagMode === 'live'
+        ? 'Live execution mode: runs real local scientific tools and Slurm HPC jobs'
+        : 'Simulated preview mode: local nodes produce synthetic preview artifacts',
+    );
+    left.append(modePill);
 
     const actions = document.createElement('div');
     actions.className = 'agent-ws-card-actions';
@@ -2372,7 +2478,7 @@ export class AstroOrcaPanel {
       desc.textContent = selected.description || `Tool: ${selected.tool}`;
       drawer.append(desc);
 
-      if (selected.error) {
+      if (selected.error && selected.error.trim()) {
         const errBox = document.createElement('div');
         errBox.className = 'agent-ws-status is-error';
         errBox.setAttribute('role', 'alert');
@@ -2503,15 +2609,6 @@ export class AstroOrcaPanel {
           }
           drawer.append(liveBox);
         }
-      }
-
-      if (selected.error && selected.error.trim()) {
-        const nodeErr = document.createElement('div');
-        nodeErr.className = 'agent-ws-status is-error';
-        nodeErr.setAttribute('role', 'alert');
-        nodeErr.setAttribute('data-orca-node-error', selected.id);
-        nodeErr.textContent = selected.error;
-        drawer.append(nodeErr);
       }
 
       if (selected.approval_gate) {

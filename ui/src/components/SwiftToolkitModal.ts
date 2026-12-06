@@ -10,7 +10,14 @@ import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { setDetectedOnlyBadge } from '../lib/engineLabel';
-import { McmcSimRealToolsBar } from '../lib/mcmcSimRealTools';
+import {
+  McmcSimRealToolsBar,
+  buildProvenanceJsonPayload,
+  buildReproducibleScriptHeader,
+  type EngineProvenanceMode,
+  type UploadedDatasetInspection,
+  type UpstreamRunResponse,
+} from '../lib/mcmcSimRealTools';
 export type SwiftPresetId =
   | 'eagle_xl'
   | 'colibre'
@@ -212,9 +219,13 @@ interface SwiftKpiSummary {
   log_rho_star_z0_msun_cmpc3: number;
   gsmf_mstar_knee_log10: number;
   agn_jet_velocity_kms: number;
+  n_gas_particles_r500c?: number;
+  gsmf_completeness_log10?: number;
+  box_volume_cmpc3?: number;
 }
 
 interface SwiftToolkitResponse {
+  engine_mode?: string;
   preset: SwiftPresetId;
   preset_label: string;
   hydro_scheme: string;
@@ -666,6 +677,11 @@ export class SwiftToolkitModal {
   private activeExportTab: SwiftExportTabId = 'python';
   private req: SwiftToolkitRequestPayload = defaultSwiftToolkitRequest();
   private lastResult: SwiftToolkitResponse | null = null;
+  private upstreamResult: UpstreamRunResponse | null = null;
+  private currentUpload: UploadedDatasetInspection | null = null;
+  private activeEngineMode: EngineProvenanceMode = 'analytical_preview';
+  private activeEngineLabel = 'Analytical Preview (Built-in Rust)';
+  private lastEnvReady = false;
   private bridgeStatus: SwiftBridgeStatusResponse | null = null;
   private lastError: string | null = null;
 
@@ -674,7 +690,6 @@ export class SwiftToolkitModal {
   private runRequestGen = 0;
   private statusRequestGen = 0;
   private runDebounceTimer: ReturnType<typeof setTimeout> | null = null;
-  private previouslyFocused: HTMLElement | null = null;
   private keydownHandler: ((e: KeyboardEvent) => void) | null = null;
   private realToolsBar: McmcSimRealToolsBar | null = null;
 
@@ -704,13 +719,15 @@ export class SwiftToolkitModal {
       this.syncControlsFromRequest();
     }
 
-    this.previouslyFocused =
-      typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
-        ? document.activeElement
-        : null;
     this.isOpen = true;
     this.backdrop.classList.add('open');
-    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
+    (this.focusTrap ??= new ModalFocusTrap(this.el, {
+      onEscape: () => {
+        if (!this.popoutMode) {
+          this.close();
+        }
+      },
+    })).activate();
     this.backdrop.setAttribute('aria-hidden', 'false');
     const dialog = this.backdrop.querySelector<HTMLElement>('[role="dialog"], .swt-card, .swt-modal') ?? this.backdrop;
     if (!dialog.hasAttribute('tabindex')) dialog.setAttribute('tabindex', '-1');
@@ -722,12 +739,11 @@ export class SwiftToolkitModal {
     void this.fetchBridgeStatus();
     void this.realToolsBar?.refreshEnvStatus();
     void this.runModel();
-      this._bindRovingTablists();
+    this._bindRovingTablists();
   }
 
   public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     this.abortPendingRequests();
     if (this.runDebounceTimer !== null) {
       clearTimeout(this.runDebounceTimer);
@@ -738,10 +754,7 @@ export class SwiftToolkitModal {
       this.backdrop.classList.remove('open');
       this.backdrop.setAttribute('aria-hidden', 'true');
     }
-    if (this.previouslyFocused && typeof document !== 'undefined' && document.contains(this.previouslyFocused)) {
-      this.previouslyFocused.focus();
-    }
-    this.previouslyFocused = null;
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
   }
 
   public destroy(): void {
@@ -847,6 +860,14 @@ export class SwiftToolkitModal {
                 </div>
                 <input id="swt-box" class="swt-input" type="range" min="25" max="2800" step="25" value="${this.req.box_size_cmpc}" data-swt-slider="box_size_cmpc" />
               </div>
+
+              <div class="swt-field">
+                <div class="swt-field-row">
+                  <label for="swt-mgas">Gas Particle Mass log₁₀(m_gas / M☉)</label>
+                  <span class="swt-val" data-swt-val="log_mgas_msun">${fmtFinite(this.req.log_mgas_msun, 2)}</span>
+                </div>
+                <input id="swt-mgas" class="swt-input" type="range" min="4.5" max="10.0" step="0.05" value="${this.req.log_mgas_msun}" data-swt-slider="log_mgas_msun" />
+              </div>
             </section>
 
             <section class="swt-section">
@@ -922,13 +943,13 @@ export class SwiftToolkitModal {
             </div>
 
             <div class="swt-tablist" role="tablist" aria-label="SWIFT analysis views">
-              <button type="button" class="swt-tab" role="tab" tabindex="0" id="swt-tab-baryon" aria-selected="true" data-swt-tab="baryon">Baryon Fraction</button>
-              <button type="button" class="swt-tab" role="tab" tabindex="-1" id="swt-tab-gsmf" aria-selected="false" data-swt-tab="gsmf-sfrd">GSMF &amp; SFRD(z)</button>
-              <button type="button" class="swt-tab" role="tab" tabindex="-1" id="swt-tab-phase" aria-selected="false" data-swt-tab="phase">Gas Phase Diagram</button>
-              <button type="button" class="swt-tab" role="tab" tabindex="-1" id="swt-tab-exports" aria-selected="false" data-swt-tab="exports">Scripts, YAML &amp; Bridge</button>
+              <button type="button" class="swt-tab" role="tab" id="swt-tab-baryon" aria-controls="swt-stage-panel" aria-selected="true" tabindex="0" data-swt-tab="baryon">Baryon Fraction</button>
+              <button type="button" class="swt-tab" role="tab" id="swt-tab-gsmf" aria-controls="swt-stage-panel" aria-selected="false" tabindex="-1" data-swt-tab="gsmf-sfrd">GSMF &amp; SFRD(z)</button>
+              <button type="button" class="swt-tab" role="tab" id="swt-tab-phase" aria-controls="swt-stage-panel" aria-selected="false" tabindex="-1" data-swt-tab="phase">Gas Phase Diagram</button>
+              <button type="button" class="swt-tab" role="tab" id="swt-tab-exports" aria-controls="swt-stage-panel" aria-selected="false" tabindex="-1" data-swt-tab="exports">Scripts, YAML &amp; Bridge</button>
             </div>
 
-            <div class="swt-stage" data-swt-stage></div>
+            <div class="swt-stage" id="swt-stage-panel" role="tabpanel" aria-labelledby="swt-tab-baryon" tabindex="0" data-swt-stage></div>
 
             <footer class="swt-status-bar">
               <span data-swt-status-msg>Ready</span>
@@ -954,15 +975,72 @@ export class SwiftToolkitModal {
         acceptExtensions: ['.hdf5', '.h5', '.csv', '.tsv', '.txt', '.dat', '.fits', '.fit'],
         uploadHint: 'HDF5 Snapshot / Catalog CSV',
         getParams: () => ({ ...this.req }),
-        getScriptExport: () =>
-          this.lastResult
-            ? { filename: 'run_swiftsimio.py', content: this.lastResult.run_swiftsimio_py }
-            : null,
-        getJsonExport: () =>
-          this.lastResult
-            ? { filename: `swift_${this.req.preset}.json`, data: this.lastResult }
-            : null,
-        getCsvExport: () => {
+        getScriptExport: (upload, upstreamRes) => {
+          if (!this.lastResult) return null;
+          return {
+            filename: 'run_swiftsimio.py',
+            content: this.buildExportScript(upload ?? this.currentUpload, upstreamRes ?? this.upstreamResult),
+          };
+        },
+        getJsonExport: (provenance, upload, upstreamRes) => {
+          if (!this.lastResult) return null;
+          const activeUpload = upload ?? this.currentUpload;
+          const activeUpstream = upstreamRes ?? this.upstreamResult;
+          const payloadStr = buildProvenanceJsonPayload({
+            provenance,
+            params: { ...this.req },
+            upload: activeUpload,
+            upstreamResult: activeUpstream,
+            previewResult: this.lastResult,
+          });
+          return {
+            filename: `swift_${this.req.preset}.json`,
+            data: JSON.parse(payloadStr) as Record<string, unknown>,
+          };
+        },
+        getCsvExport: (_upload, upstreamRes) => {
+          const activeUpstream = upstreamRes ?? this.upstreamResult;
+          const ur = activeUpstream?.engine_mode === 'upstream' ? activeUpstream.result : null;
+          if (ur) {
+            const metricKeys = [
+              'filename',
+              'redshift',
+              'scale_factor',
+              'n_gas',
+              'n_dark_matter',
+              'n_stars',
+              'n_black_holes',
+              'gas_mass_total_msun',
+              'dm_mass_total_msun',
+              'stellar_mass_total_msun',
+              'f_gas_global',
+              'f_star_global',
+              'f_baryon_global',
+              'median_log_nh_cm3',
+              'median_log_t_k',
+              'hot_gas_fraction',
+              'cool_gas_fraction',
+              'n_halos',
+              'median_f_gas_500c',
+              'median_f_star_500c',
+              'median_f_baryon_500c',
+            ];
+            const rows: Array<Array<string | number | boolean | null>> = [];
+            for (const key of metricKeys) {
+              const val = ur[key];
+              if (val !== undefined && val !== null) {
+                rows.push([key, typeof val === 'object' ? JSON.stringify(val) : (val as string | number | boolean), 'upstream_swiftsimio']);
+              }
+            }
+            if (Array.isArray(ur.boxsize_mpc)) {
+              rows.push(['boxsize_mpc', JSON.stringify(ur.boxsize_mpc), 'upstream_swiftsimio']);
+            }
+            return {
+              filename: `swift_upstream_${this.req.preset}.csv`,
+              headers: ['metric', 'value', 'source'],
+              rows,
+            };
+          }
           if (!this.lastResult) return null;
           return {
             filename: `swift_baryon_fraction_${this.req.preset}.csv`,
@@ -976,6 +1054,24 @@ export class SwiftToolkitModal {
               pt.f_baryon_cosmic_ratio,
             ]),
           };
+        },
+        onUploadChanged: (upload) => {
+          this.handleUploadChanged(upload);
+        },
+        onUpstreamResult: (res) => {
+          this.handleUpstreamResult(res);
+        },
+        onStatusChanged: (mode, label, envReady) => {
+          this.activeEngineMode = mode;
+          this.activeEngineLabel = label;
+          if (envReady !== this.lastEnvReady) {
+            this.lastEnvReady = envReady;
+            void this.fetchBridgeStatus(true);
+          }
+          this.updateBridgeSummary();
+          if (this.activeTab === 'exports') {
+            this.renderStage();
+          }
         },
         onNotify: (msg, detail) => this.opts.onNotify?.(msg, detail),
       });
@@ -1041,7 +1137,14 @@ export class SwiftToolkitModal {
         const nextTab = btn.dataset.swtTab as SwiftTabId | undefined;
         if (!nextTab) return;
         this.activeTab = nextTab;
-        syncRovingTablistState(Array.from(backdrop.querySelectorAll<HTMLButtonElement>('[data-swt-tab]')), (t) => t.dataset.swtTab === nextTab);
+        syncRovingTablistState(
+          Array.from(backdrop.querySelectorAll<HTMLButtonElement>('[data-swt-tab]')),
+          (t) => t.dataset.swtTab === nextTab,
+        );
+        const stagePanel = backdrop.querySelector<HTMLElement>('#swt-stage-panel');
+        if (stagePanel && btn.id) {
+          stagePanel.setAttribute('aria-labelledby', btn.id);
+        }
         this.renderStage();
       });
     });
@@ -1078,6 +1181,7 @@ export class SwiftToolkitModal {
     setSlider('redshift', 2);
     setSlider('log_m500c_msun', 2);
     setSlider('box_size_cmpc', 0);
+    setSlider('log_mgas_msun', 2);
     setSlider('agn_delta_t_log10', 2);
     setSlider('agn_feedback_scale', 2);
     setSlider('sn_feedback_scale', 2);
@@ -1091,7 +1195,7 @@ export class SwiftToolkitModal {
     if (catIn) catIn.value = this.req.catalog_id;
   }
 
-  private async fetchBridgeStatus(): Promise<void> {
+  private async fetchBridgeStatus(forceRefresh = false): Promise<void> {
     if (this.statusAbortController) {
       this.statusAbortController.abort();
     }
@@ -1100,7 +1204,10 @@ export class SwiftToolkitModal {
     const gen = ++this.statusRequestGen;
 
     try {
-      const resp = await fetch(`${API_BASE}/api/toolkits/swift/status`, {
+      const url = forceRefresh
+        ? `${API_BASE}/api/toolkits/swift/status?refresh=true`
+        : `${API_BASE}/api/toolkits/swift/status`;
+      const resp = await fetch(url, {
         signal: ctrl.signal,
       });
       if (!resp.ok) return;
@@ -1114,6 +1221,122 @@ export class SwiftToolkitModal {
     } catch (err) {
       if ((err as { name?: string })?.name === 'AbortError') return;
     }
+  }
+
+  private handleUploadChanged(upload: UploadedDatasetInspection | null): void {
+    this.currentUpload = upload;
+    this.upstreamResult = null;
+    if (!upload) {
+      this.activeEngineMode = 'analytical_preview';
+      this.updateBridgeSummary();
+      void this.runModel();
+      return;
+    }
+    let changed = false;
+    const stem = upload.filename.replace(/\.[^.]+$/, '').replace(/[^A-Za-z0-9_-]/g, '_').slice(0, 64);
+    if (stem && upload.format === 'hdf5') {
+      this.req.snapshot_id = stem;
+      changed = true;
+    }
+    const cards = upload.header_cards ?? {};
+    const zCard = Number(cards['Header.Redshift'] ?? cards['Cosmology.Redshift'] ?? cards['Redshift']);
+    if (Number.isFinite(zCard) && zCard >= 0 && zCard <= 8) {
+      this.req.redshift = zCard;
+      changed = true;
+    }
+    const boxRaw = cards['Header.BoxSize'] ?? cards['BoxSize'];
+    if (typeof boxRaw === 'string') {
+      const m = boxRaw.match(/[-+]?\d*\.?\d+(?:[eE][-+]?\d+)?/);
+      if (m) {
+        const bVal = Number(m[0]);
+        if (Number.isFinite(bVal) && bVal >= 12.5 && bVal <= 3000) {
+          this.req.box_size_cmpc = bVal;
+          changed = true;
+        }
+      }
+    }
+    if (upload.preview_rows && upload.preview_rows.length > 0) {
+      const row0 = upload.preview_rows[0];
+      const rz = Number(row0.redshift ?? row0.z);
+      if (Number.isFinite(rz) && rz >= 0 && rz <= 8) {
+        this.req.redshift = rz;
+        changed = true;
+      }
+      const rm = Number(row0.log_m500c_msun ?? row0.log_m500c);
+      if (Number.isFinite(rm) && rm >= 11.5 && rm <= 15.5) {
+        this.req.log_m500c_msun = rm;
+        changed = true;
+      }
+      const rb = Number(row0.box_size_cmpc ?? row0.boxsize_mpc);
+      if (Number.isFinite(rb) && rb >= 12.5 && rb <= 3000) {
+        this.req.box_size_cmpc = rb;
+        changed = true;
+      }
+    }
+    if (changed) {
+      this.syncControlsFromRequest();
+      void this.runModel();
+    } else if (this.activeTab === 'exports') {
+      this.renderStage();
+    }
+    this.setStatusMessage(`Loaded ${upload.filename} (${upload.format.toUpperCase()})`);
+  }
+
+  private handleUpstreamResult(res: UpstreamRunResponse): void {
+    this.activeEngineMode = res.engine_mode;
+    if (res.engine_mode !== 'upstream' || !res.result) {
+      this.upstreamResult = null;
+      this.updateBridgeSummary();
+      this.updateKpis();
+      this.renderStage();
+      return;
+    }
+    this.upstreamResult = res;
+    const ur = res.result;
+    let paramsChanged = false;
+    const zUp = typeof ur.redshift === 'number' && Number.isFinite(ur.redshift) ? ur.redshift : null;
+    if (zUp !== null && zUp >= 0 && zUp <= 8) {
+      this.req.redshift = zUp;
+      paramsChanged = true;
+    }
+    const boxes = Array.isArray(ur.boxsize_mpc) ? ur.boxsize_mpc : [];
+    const box0 = typeof boxes[0] === 'number' && Number.isFinite(boxes[0]) ? boxes[0] : null;
+    if (box0 !== null && box0 >= 12.5 && box0 <= 3000) {
+      this.req.box_size_cmpc = box0;
+      paramsChanged = true;
+    }
+    if (paramsChanged) {
+      this.syncControlsFromRequest();
+    }
+    this.updateBridgeSummary();
+    this.updateKpis();
+    this.renderStage();
+    const ver = typeof ur.upstream_version === 'string' && ur.upstream_version ? ` v${ur.upstream_version}` : '';
+    const nGas = typeof ur.n_gas === 'number' ? ur.n_gas : 0;
+    this.setStatusMessage(`Upstream swiftsimio${ver}: ${nGas} gas particles loaded`);
+    if (paramsChanged) {
+      void this.runModel();
+    }
+  }
+
+  private buildExportScript(
+    upload: UploadedDatasetInspection | null,
+    upstreamRes: UpstreamRunResponse | null,
+  ): string {
+    const base = this.lastResult?.run_swiftsimio_py ?? '';
+    if (!base) return '';
+    const header = buildReproducibleScriptHeader({
+      toolkit: 'swift',
+      engineMode: upstreamRes?.engine_mode ?? this.activeEngineMode,
+      envGroup: 'cgm',
+      inputFilename: upload?.filename ?? null,
+    });
+    if (upload && (upload.format === 'hdf5' || /\.h5$|\.hdf5$/i.test(upload.filename))) {
+      const safeName = upload.filename.replace(/[^A-Za-z0-9._-]/g, '_');
+      const patched = base.replace(/^SNAPSHOT_PATH\s*=.*$/m, `SNAPSHOT_PATH = ${JSON.stringify(safeName)}`);
+      return `${header}${patched}`;
+    }
+    return `${header}${base}`;
   }
 
   private async runModel(): Promise<void> {
@@ -1161,24 +1384,50 @@ export class SwiftToolkitModal {
 
   private updateBridgeSummary(): void {
     const el = this.backdrop?.querySelector<HTMLElement>('[data-swt-bridge-summary]');
-    if (!el || !this.bridgeStatus) return;
-    const s = this.bridgeStatus;
-    if (s.external_bridge_ready) {
-      setDetectedOnlyBadge(el, `swiftsimio ${s.swiftsimio_version ?? ''}`);
-    } else {
-      el.textContent = 'Native Rust SWIFT Core (local swiftsimio optional)';
+    if (!el) return;
+    if (this.activeEngineMode === 'upstream' && this.upstreamResult?.result) {
+      const ver =
+        typeof this.upstreamResult.result.upstream_version === 'string'
+          ? this.upstreamResult.result.upstream_version
+          : this.bridgeStatus?.swiftsimio_version ?? '';
+      el.textContent = `Upstream (swiftsimio${ver ? ` ${ver}` : ''})`;
+      return;
     }
+    const s = this.bridgeStatus;
+    if (s?.external_bridge_ready) {
+      setDetectedOnlyBadge(el, `swiftsimio ${s.swiftsimio_version ?? ''}`);
+      return;
+    }
+    el.textContent = this.activeEngineLabel || 'Analytical Preview (Built-in Rust)';
   }
 
   private updateKpis(): void {
     if (!this.backdrop || !this.lastResult) return;
     const k = this.lastResult.kpi;
+    const ur = this.upstreamResult?.engine_mode === 'upstream' ? this.upstreamResult.result : null;
     const setKpi = (key: string, text: string) => {
       const el = this.backdrop?.querySelector<HTMLElement>(`[data-swt-kpi="${key}"]`);
       if (el) el.textContent = text;
     };
-    setKpi('fb', `${fmtFinite(k.target_f_baryon_500c, 3)} (${fmtFinite(k.baryon_retention_pct, 0)}%)`);
-    setKpi('fgas', fmtFinite(k.target_f_gas_500c, 3));
+    const fbUp =
+      typeof ur?.median_f_baryon_500c === 'number' && Number.isFinite(ur.median_f_baryon_500c)
+        ? ur.median_f_baryon_500c
+        : typeof ur?.f_baryon_global === 'number' && Number.isFinite(ur.f_baryon_global)
+          ? ur.f_baryon_global
+          : null;
+    const fgUp =
+      typeof ur?.median_f_gas_500c === 'number' && Number.isFinite(ur.median_f_gas_500c)
+        ? ur.median_f_gas_500c
+        : typeof ur?.f_gas_global === 'number' && Number.isFinite(ur.f_gas_global)
+          ? ur.f_gas_global
+          : null;
+    if (fbUp !== null) {
+      const pct = (100 * fbUp) / Math.max(k.cosmic_f_baryon, 1e-6);
+      setKpi('fb', `${fmtFinite(fbUp, 3)} (${fmtFinite(pct, 0)}% up)`);
+    } else {
+      setKpi('fb', `${fmtFinite(k.target_f_baryon_500c, 3)} (${fmtFinite(k.baryon_retention_pct, 0)}%)`);
+    }
+    setKpi('fgas', fgUp !== null ? `${fmtFinite(fgUp, 3)} (up)` : fmtFinite(k.target_f_gas_500c, 3));
     setKpi('r500', `${fmtFinite(k.r500c_kpc, 0)} kpc / ${fmtFinite(k.t500c_kev, 2)} keV`);
     setKpi('sfrd', fmtExpFinite(k.sfrd_at_z, 2));
     setKpi('knee', fmtFinite(k.gsmf_mstar_knee_log10, 2));
@@ -1239,28 +1488,36 @@ export class SwiftToolkitModal {
       this.drawSfrdCanvas(stage.querySelector('[data-swt-canvas="sfrd"]'));
     } else if (this.activeTab === 'phase') {
       const b = this.lastResult.phase_diagram.breakdown;
+      const ur = this.upstreamResult?.engine_mode === 'upstream' ? this.upstreamResult.result : null;
+      const hasUpHist = Array.isArray(ur?.phase_histogram) && ur.phase_histogram.length === 36 * 32;
+      const phaseSubtitle = hasUpHist
+        ? `Upstream swiftsimio (${escapeHtml(String(ur?.filename ?? 'snapshot'))})`
+        : escapeHtml(this.lastResult.hydro_scheme);
+      const hotFrac = typeof ur?.hot_gas_fraction === 'number' ? `${fmtFinite(ur.hot_gas_fraction * 100, 1)}%` : null;
+      const coolFrac = typeof ur?.cool_gas_fraction === 'number' ? `${fmtFinite(ur.cool_gas_fraction * 100, 1)}%` : null;
       stage.innerHTML = `
         <div class="swt-panel" style="flex:1">
           <div class="swt-panel-header">
             <span>SPHENIX SPH Gas-Phase Diagram (log₁₀ nH vs log₁₀ T)</span>
-            <span>${escapeHtml(this.lastResult.hydro_scheme)}</span>
+            <span>${phaseSubtitle}</span>
           </div>
           <canvas role="img" class="swt-canvas" data-swt-canvas="phase" style="min-height:340px" aria-label="Gas phase diagram density versus temperature heatmap"></canvas>
         </div>
         <div class="swt-phase-bars">
           <div class="swt-phase-chip"><span>Diffuse IGM</span><strong>${fmtFinite(b.igm_frac * 100, 1)}%</strong></div>
           <div class="swt-phase-chip"><span>WHIM / ICM</span><strong>${fmtFinite(b.whim_icm_frac * 100, 1)}%</strong></div>
-          <div class="swt-phase-chip"><span>Cool CGM / ISM</span><strong>${fmtFinite(b.cool_ism_frac * 100, 1)}%</strong></div>
+          <div class="swt-phase-chip"><span>Cool CGM / ISM</span><strong>${coolFrac ?? `${fmtFinite(b.cool_ism_frac * 100, 1)}%`}</strong></div>
           <div class="swt-phase-chip"><span>SF EoS / Cold ISM</span><strong>${fmtFinite(b.sf_eos_frac * 100, 1)}%</strong></div>
-          <div class="swt-phase-chip"><span>AGN / SN Feedback</span><strong>${fmtFinite(b.feedback_hot_frac * 100, 1)}%</strong></div>
+          <div class="swt-phase-chip"><span>${hotFrac ? 'Hot Gas (≥10⁵ K)' : 'AGN / SN Feedback'}</span><strong>${hotFrac ?? `${fmtFinite(b.feedback_hot_frac * 100, 1)}%`}</strong></div>
         </div>
       `;
       this.drawPhaseCanvas(stage.querySelector('[data-swt-canvas="phase"]'));
     } else {
       const s = this.bridgeStatus;
+      const scriptContent = this.buildExportScript(this.currentUpload, this.upstreamResult);
       const activeText =
         this.activeExportTab === 'python'
-          ? this.lastResult.run_swiftsimio_py
+          ? scriptContent
           : this.activeExportTab === 'yaml'
             ? this.lastResult.swift_params_yml
             : this.lastResult.bibtex;
@@ -1270,28 +1527,35 @@ export class SwiftToolkitModal {
           : this.activeExportTab === 'yaml'
             ? 'swift_params.yml'
             : 'swift_citations.bib';
+      const activeExportBtnId = `swt-export-tab-${this.activeExportTab}`;
+      const swiftsimioPillOk = Boolean(s?.swiftsimio_available || (this.lastEnvReady && s?.external_bridge_ready));
+      const swiftsimioPillText = s?.swiftsimio_version
+        ? s.swiftsimio_version
+        : this.lastEnvReady
+          ? 'installed in cgm env (click Refresh)'
+          : 'not detected';
 
       stage.innerHTML = `
         <div class="swt-bridge-banner" role="status" aria-live="polite">
-          <span class="swt-pill ok">Native Rust Engine: Ready</span>
-          <span class="swt-pill ${s?.swiftsimio_available ? 'ok' : ''}">swiftsimio: ${escapeHtml(s?.swiftsimio_version ?? 'not detected')}</span>
-          <span class="swt-pill ${s?.velociraptor_available ? 'ok' : ''}">velociraptor: ${escapeHtml(s?.velociraptor_version ?? 'not detected')}</span>
+          <span class="swt-pill ok">Analytical Preview (Rust): Ready</span>
+          <span class="swt-pill ${swiftsimioPillOk ? 'ok' : ''}">swiftsimio: ${escapeHtml(swiftsimioPillText)}</span>
           <span class="swt-pill ${s?.unyt_available ? 'ok' : ''}">unyt: ${escapeHtml(s?.unyt_version ?? 'not detected')}</span>
-          <span class="swt-subtitle">Install: <code>${escapeHtml(s?.install_command ?? 'pip install swiftsimio velociraptor unyt')}</code></span>
+          <span class="swt-pill ${s?.velociraptor_available ? 'ok' : ''}">velociraptor (optional): ${escapeHtml(s?.velociraptor_version ?? 'not installed')}</span>
+          <span class="swt-subtitle">Install: <code>${escapeHtml(s?.install_command ?? 'pip install swiftsimio')}</code></span>
         </div>
         <div class="swt-panel" style="flex:1">
           <div class="swt-panel-header">
             <div role="tablist" aria-label="Export file tabs" style="display:flex;gap:6px">
-              <button type="button" class="swt-tab" role="tab" tabindex="${this.activeExportTab === 'python' ? '0' : '-1'}" aria-selected="${this.activeExportTab === 'python' ? 'true' : 'false'}" data-swt-export-tab="python">run_swiftsimio.py</button>
-              <button type="button" class="swt-tab" role="tab" tabindex="${this.activeExportTab === 'yaml' ? '0' : '-1'}" aria-selected="${this.activeExportTab === 'yaml' ? 'true' : 'false'}" data-swt-export-tab="yaml">swift_params.yml</button>
-              <button type="button" class="swt-tab" role="tab" tabindex="${this.activeExportTab === 'bibtex' ? '0' : '-1'}" aria-selected="${this.activeExportTab === 'bibtex' ? 'true' : 'false'}" data-swt-export-tab="bibtex">BibTeX</button>
+              <button type="button" class="swt-tab" role="tab" id="swt-export-tab-python" aria-controls="swt-export-panel" aria-selected="${this.activeExportTab === 'python' ? 'true' : 'false'}" tabindex="${this.activeExportTab === 'python' ? '0' : '-1'}" data-swt-export-tab="python">run_swiftsimio.py</button>
+              <button type="button" class="swt-tab" role="tab" id="swt-export-tab-yaml" aria-controls="swt-export-panel" aria-selected="${this.activeExportTab === 'yaml' ? 'true' : 'false'}" tabindex="${this.activeExportTab === 'yaml' ? '0' : '-1'}" data-swt-export-tab="yaml">swift_params.yml</button>
+              <button type="button" class="swt-tab" role="tab" id="swt-export-tab-bibtex" aria-controls="swt-export-panel" aria-selected="${this.activeExportTab === 'bibtex' ? 'true' : 'false'}" tabindex="${this.activeExportTab === 'bibtex' ? '0' : '-1'}" data-swt-export-tab="bibtex">BibTeX</button>
             </div>
             <div style="display:flex;gap:6px">
               <button type="button" class="swt-btn" data-swt-copy="${filename}">Copy</button>
               <button type="button" class="swt-btn swt-btn-primary" data-swt-download="${filename}">Download</button>
             </div>
           </div>
-          <pre class="swt-code-pre">${escapeHtml(activeText)}</pre>
+          <pre class="swt-code-pre" id="swt-export-panel" role="tabpanel" aria-labelledby="${activeExportBtnId}" tabindex="0">${escapeHtml(activeText)}</pre>
         </div>
       `;
 
@@ -1299,8 +1563,12 @@ export class SwiftToolkitModal {
         btn.addEventListener('click', () => {
           const next = btn.dataset.swtExportTab as SwiftExportTabId | undefined;
           if (!next) return;
+          const hadFocus = typeof document !== 'undefined' && document.activeElement === btn;
           this.activeExportTab = next;
           this.renderStage();
+          if (hadFocus) {
+            stage.querySelector<HTMLButtonElement>(`[data-swt-export-tab="${next}"]`)?.focus();
+          }
         });
       });
 
@@ -1318,6 +1586,9 @@ export class SwiftToolkitModal {
         triggerBlobDownload(blob, filename);
         this.opts.onNotify?.('Downloaded export', filename);
       });
+    }
+    if (this.isOpen) {
+      this._bindRovingTablists();
     }
   }
 
@@ -1558,6 +1829,19 @@ export class SwiftToolkitModal {
     drawCurve((p) => p.log_phi_model, pal.cyan);
     drawCurve((p) => p.log_phi_obs, pal.obs, true);
 
+    const compLogM = this.lastResult.kpi.gsmf_completeness_log10;
+    if (typeof compLogM === 'number' && Number.isFinite(compLogM) && compLogM >= 8.0 && compLogM <= 12.2) {
+      const xComp = toX(compLogM);
+      ctx.save();
+      ctx.setLineDash([3, 3]);
+      ctx.strokeStyle = pal.amber;
+      ctx.beginPath();
+      ctx.moveTo(xComp, pad.t);
+      ctx.lineTo(xComp, pad.t + ph);
+      ctx.stroke();
+      ctx.restore();
+    }
+
     this.drawLegend(ctx, pad.l + 8, pad.t + 16, [
       { label: 'SWIFT Model', color: pal.cyan },
       { label: 'GAMA z=0 Obs', color: pal.obs },
@@ -1628,14 +1912,23 @@ export class SwiftToolkitModal {
     const ph = h - pad.t - pad.b;
 
     const pd = this.lastResult.phase_diagram;
+    const ur = this.upstreamResult?.engine_mode === 'upstream' ? this.upstreamResult.result : null;
+    const upGrid =
+      Array.isArray(ur?.phase_histogram) && ur.phase_histogram.length === pd.nx * pd.ny
+        ? (ur.phase_histogram as number[])
+        : null;
+    const activeGrid = upGrid ?? pd.mass_fraction_grid;
+    const activeMaxCell = upGrid
+      ? upGrid.reduce((m, v) => (typeof v === 'number' && v > m ? v : m), 1e-6)
+      : pd.max_cell_fraction;
     const cellW = pw / pd.nx;
     const cellH = ph / pd.ny;
-    const maxLog = Math.log10(Math.max(pd.max_cell_fraction, 1e-6));
+    const maxLog = Math.log10(Math.max(activeMaxCell, 1e-6));
     const minLog = maxLog - 3.5;
 
     for (let iy = 0; iy < pd.ny; iy++) {
       for (let ix = 0; ix < pd.nx; ix++) {
-        const val = pd.mass_fraction_grid[iy * pd.nx + ix] ?? 0;
+        const val = activeGrid[iy * pd.nx + ix] ?? 0;
         if (val <= 0) continue;
         const t = Math.max(0, Math.min(1, (Math.log10(val) - minLog) / (maxLog - minLog)));
         // Perceptually ordered deep-indigo -> cyan -> amber heat ramp
@@ -1658,20 +1951,30 @@ export class SwiftToolkitModal {
     }
     this.drawAxes(ctx, pad, pw, ph, 'log₁₀(nH / cm⁻³)', 'log₁₀(T / K)', { xTicks, yTicks });
 
-    // Mark AGN heating Delta T
-    const yAgn =
+    // Mark AGN heating Delta T, clipped and clamped inside the plot frame
+    const rawYAgn =
       pad.t + ph - ((this.req.agn_delta_t_log10 - pd.log_t_min) / (pd.log_t_max - pd.log_t_min)) * ph;
+    const isAboveMax = this.req.agn_delta_t_log10 > pd.log_t_max;
+    const isBelowMin = this.req.agn_delta_t_log10 < pd.log_t_min;
+    const yAgn = Math.max(pad.t + 1, Math.min(pad.t + ph - 1, rawYAgn));
+    const labelY = yAgn <= pad.t + 16 ? yAgn + 13 : yAgn - 5;
+    const scaleSuffix = isAboveMax ? ' (above axis)' : isBelowMin ? ' (below axis)' : '';
+
     ctx.save();
+    ctx.beginPath();
+    ctx.rect(pad.l, pad.t, pw, ph);
+    ctx.clip();
     ctx.setLineDash([5, 4]);
     ctx.strokeStyle = pal.amber;
     ctx.beginPath();
     ctx.moveTo(pad.l, yAgn);
     ctx.lineTo(pad.l + pw, yAgn);
     ctx.stroke();
-    ctx.restore();
+    ctx.setLineDash([]);
     ctx.fillStyle = pal.amber;
     ctx.font = `11px ${UI_MONO}`;
-    ctx.fillText(`log₁₀(ΔT AGN / K) = ${fmtFinite(this.req.agn_delta_t_log10, 2)}`, pad.l + 8, yAgn - 5);
+    ctx.fillText(`log₁₀(ΔT AGN / K) = ${fmtFinite(this.req.agn_delta_t_log10, 2)}${scaleSuffix}`, pad.l + 8, labelY);
+    ctx.restore();
   }
 
   private drawAxes(
