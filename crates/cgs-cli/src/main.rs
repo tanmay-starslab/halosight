@@ -65,6 +65,52 @@ fn print_with_single_trailing_newline(content: &str) {
     println!("{trimmed}");
 }
 
+fn try_run_pyigm_upstream_cli(
+    req: &cgs_core::pyigm_toolkit::PyigmToolkitRequest,
+) -> Option<serde_json::Value> {
+    let worker_script = std::env::var("CGS_UPSTREAM_COSMO_IGM_WORKER")
+        .ok()
+        .map(std::path::PathBuf::from)
+        .filter(|p| p.is_file())
+        .or_else(|| {
+            let candidates = [
+                std::path::PathBuf::from("scripts/upstream_cosmo_igm_worker.py"),
+                std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../scripts/upstream_cosmo_igm_worker.py"),
+            ];
+            candidates.into_iter().find(|p| p.is_file())
+        })?;
+    let payload = serde_json::to_vec(req).ok()?;
+    for exe in cgs_core::pyigm_toolkit::candidate_pyigm_pythons() {
+        let mut child = match std::process::Command::new(&exe)
+            .arg(&worker_script)
+            .args(["--toolkit", "pyigm"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+        {
+            Ok(c) => c,
+            Err(_) => continue,
+        };
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = std::io::Write::write_all(&mut stdin, &payload);
+        }
+        if let Ok(out) = child.wait_with_output() {
+            if out.status.success() {
+                if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+                    if val.get("ok").and_then(|v| v.as_bool()) == Some(true)
+                        && val.get("engine_mode").and_then(|v| v.as_str()) == Some("upstream")
+                    {
+                        return Some(val);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 const MAX_RADIAL_BIN_EDGES: usize = 65;
 const MAX_RAYS_PER_BIN: usize = 10_000;
 const MAX_TOTAL_RADIAL_RAYS: usize = 50_000;
@@ -499,6 +545,9 @@ enum Commands {
         /// Output canonical runnable Python pyigm script.
         #[arg(long, default_value_t = false, conflicts_with_all = ["json", "status"])]
         python: bool,
+        /// Prefer executing real upstream Python pyigm via scripts/upstream_cosmo_igm_worker.py when installed.
+        #[arg(long, default_value_t = false, conflicts_with_all = ["python", "status"])]
+        upstream: bool,
     },
     /// Solve spherical velocity-anisotropic equilibrium halos (radial density taper at r_t) and sample N-body ICs (PIANISTpy).
     Pianistpy {
@@ -4633,6 +4682,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             status,
             json,
             python,
+            upstream,
         } => {
             if status {
                 let st = cgs_core::pyigm_toolkit::detect_local_pyigm_bridge();
@@ -4693,8 +4743,55 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     }
                 };
             }
-            let res = cgs_core::pyigm_toolkit::run_pyigm_toolkit(&req)
+            let mut res = cgs_core::pyigm_toolkit::run_pyigm_toolkit(&req)
                 .map_err(|e| classify_toolkit_error(None, e))?;
+            if upstream {
+                if let Some(worker_val) = try_run_pyigm_upstream_cli(&req) {
+                    let ver = worker_val
+                        .get("version")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("installed");
+                    if let Some(s) = worker_val.get("summary").and_then(|v| {
+                        serde_json::from_value::<cgs_core::pyigm_toolkit::PyigmSummary>(v.clone())
+                            .ok()
+                    }) {
+                        res.summary = s;
+                    }
+                    if let Some(c) = worker_val.get("cddf_curve").and_then(|v| {
+                        serde_json::from_value::<Vec<cgs_core::pyigm_toolkit::CddfPoint>>(v.clone())
+                            .ok()
+                    }) {
+                        if !c.is_empty() {
+                            res.cddf_curve = c;
+                        }
+                    }
+                    if let Some(inc) = worker_val.get("incidence_curve").and_then(|v| {
+                        serde_json::from_value::<Vec<cgs_core::pyigm_toolkit::IncidenceZPoint>>(
+                            v.clone(),
+                        )
+                        .ok()
+                    }) {
+                        if !inc.is_empty() {
+                            res.incidence_curve = inc;
+                        }
+                    }
+                    if let Some(cgm) = worker_val.get("cgm_profile").and_then(|v| {
+                        serde_json::from_value::<Vec<cgs_core::pyigm_toolkit::CgmCoveringPoint>>(
+                            v.clone(),
+                        )
+                        .ok()
+                    }) {
+                        if !cgm.is_empty() {
+                            res.cgm_profile = cgm;
+                        }
+                    }
+                    res.engine_used = format!("upstream_pyigm ({ver})");
+                } else {
+                    eprintln!(
+                        "Note: upstream pyigm not available in managed/local Python env; using Analytical Preview."
+                    );
+                }
+            }
             if python {
                 print_with_single_trailing_newline(&res.run_pyigm_py);
             } else if json {
@@ -4702,8 +4799,8 @@ async fn run(cli: Cli) -> Result<(), CliError> {
             } else {
                 let s = &res.summary;
                 println!(
-                    "HaloSight pyigm | Preset: {} | z = {:.2} | dX/dz = {:.3}",
-                    res.preset_id, s.redshift, s.dx_dz
+                    "HaloSight pyigm [{}] | Preset: {} | z = {:.2} | dX/dz = {:.3}",
+                    res.engine_used, res.preset_id, s.redshift, s.dx_dz
                 );
                 println!(
                     "  Incidence l(z): pLLS = {:.3} | LLS = {:.3} | DLA = {:.4} | Omega_HI = {:.3}e-3",
@@ -8073,6 +8170,33 @@ mod tests {
         }
         assert!(Cli::try_parse_from(["cgs", "pyigm", "--json", "--python"]).is_err());
         assert!(Cli::try_parse_from(["cgs", "pyigm", "--status", "--json"]).is_ok());
+        assert!(Cli::try_parse_from(["cgs", "pyigm", "--upstream", "--json"]).is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_pyigm_subcommand_execution_modes() {
+        for args in [
+            vec!["cgs", "pyigm", "--preset", "kbss_z24", "--json"],
+            vec![
+                "cgs",
+                "pyigm",
+                "--preset",
+                "inoue14_igm_z3",
+                "--model",
+                "inoue2014",
+                "--redshift",
+                "3.0",
+            ],
+            vec!["cgs", "pyigm", "--preset", "quiescent_dla_z1", "--python"],
+            vec!["cgs", "pyigm", "--status", "--json"],
+        ] {
+            let cli = Cli::try_parse_from(&args).expect("parse pyigm args");
+            let res = run(cli).await;
+            assert!(res.is_ok(), "cgs pyigm {:?} failed: {:?}", args, res);
+        }
+        let bad_preset = Cli::try_parse_from(["cgs", "pyigm", "--preset", "nonexistent_preset"])
+            .expect("parse bad preset");
+        assert!(run(bad_preset).await.is_err());
     }
 
     #[test]

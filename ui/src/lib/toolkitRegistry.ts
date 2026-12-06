@@ -1378,7 +1378,7 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     externalCodeName: 'pyigm (IGM / CGM)',
     upstreamPackage: 'pyigm',
     upstreamImportProbe: 'pyigm',
-    minUpstreamVersion: '1.1.0',
+    minUpstreamVersion: '0.1.dev0',
     supportedInputExtensions: ['.fits', '.hdf5', '.h5', '.dat', '.csv'],
     installCmd: 'pip install git+https://github.com/pyigm/pyigm.git linetools astropy',
     canonicalDeckFilename: 'run_pyigm.py',
