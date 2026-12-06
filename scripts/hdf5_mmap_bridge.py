@@ -229,6 +229,46 @@ def _swift_kernel_gamma(f, warn) -> float:
     return SWIFT_KERNEL_GAMMA_3D[SWIFT_DEFAULT_KERNEL]
 
 
+def _is_confined_regular_file(real_dir: str, entry: os.DirEntry) -> bool:
+    """Return True if `entry` is a regular file, or a symlink to a regular file confined inside `real_dir`."""
+    try:
+        if entry.is_symlink():
+            real_ep = os.path.realpath(entry.path)
+            if os.path.commonpath([real_dir, real_ep]) != real_dir:
+                return False
+            return os.path.isfile(real_ep)
+        return entry.is_file(follow_symlinks=False)
+    except (OSError, ValueError):
+        return False
+
+
+def _validate_shard_indices(prefix: str, ordered: list[tuple[int, str, int]]) -> None:
+    """Enforce the same completeness invariants as `SnapshotShardSet::incomplete_reason` in Rust."""
+    if len(ordered) < 2:
+        return
+    indices = [idx for idx, _, _ in ordered]
+    for i in range(len(indices) - 1):
+        if indices[i] == indices[i + 1]:
+            raise ValueError(
+                f"multi-file snapshot '{prefix}' has two files for shard {indices[i]} "
+                "(e.g. .1 and .01); keep one"
+            )
+    missing: list[int] = []
+    nxt = 0
+    for idx in indices:
+        while nxt < idx and len(missing) < 16:
+            missing.append(nxt)
+            nxt += 1
+        if len(missing) >= 16:
+            break
+        nxt = max(nxt, idx + 1)
+    if missing:
+        raise ValueError(
+            f"multi-file snapshot '{prefix}' is missing shard(s) {missing}; "
+            "loading it would leave holes in the volume"
+        )
+
+
 def discover_hdf5_shards(path: str) -> tuple[list[str], int]:
     """
     Auto-discover all sibling HDF5 shards when given either:
@@ -239,7 +279,8 @@ def discover_hdf5_shards(path: str) -> tuple[list[str], int]:
     """
     abs_path = os.path.abspath(path)
     if os.path.isdir(abs_path):
-        groups: dict[tuple[str, str], list[tuple[int, str, int]]] = {}
+        real_dir = os.path.realpath(abs_path)
+        groups: dict[str, list[tuple[int, str, int]]] = {}
         singles: list[tuple[str, int]] = []
         with os.scandir(abs_path) as it:
             for entry in it:
@@ -249,25 +290,27 @@ def discover_hdf5_shards(path: str) -> tuple[list[str], int]:
                 low = name.lower()
                 if not (low.endswith(".hdf5") or low.endswith(".h5")):
                     continue
+                if not _is_confined_regular_file(real_dir, entry):
+                    continue
                 try:
-                    if not entry.is_file():
-                        continue
                     sz = entry.stat().st_size
                 except OSError:
                     continue
                 m = SHARD_RE.match(name)
                 if m:
-                    key = (m.group("prefix"), m.group("ext").lower())
+                    # Group by prefix alone so mixed `.hdf5`/`.h5` shard sets are not split.
+                    key = m.group("prefix")
                     groups.setdefault(key, []).append((int(m.group("idx")), entry.path, sz))
                 else:
                     singles.append((entry.path, sz))
 
         # Same rule as resolve_directory_shards in crates/cgs-core/src/io/multifile.rs:
-        # largest group of >= 2 shards, ties to the lexicographically first (prefix, ext).
+        # largest group of >= 2 shards, ties to the lexicographically first prefix.
         multi = {k: v for k, v in groups.items() if len(v) >= 2}
         if multi:
             best_key = min(multi.keys(), key=lambda k: (-len(multi[k]), k))
-            ordered = sorted(multi[best_key], key=lambda item: item[0])
+            ordered = sorted(multi[best_key], key=lambda item: (item[0], item[1]))
+            _validate_shard_indices(best_key, ordered)
             shards = [p for _, p, _ in ordered]
             total_bytes = sum(sz for _, _, sz in ordered)
             return shards, total_bytes
@@ -284,26 +327,29 @@ def discover_hdf5_shards(path: str) -> tuple[list[str], int]:
     # File path: check if it belongs to a multi-file shard series
     parent = os.path.dirname(abs_path)
     base = os.path.basename(abs_path)
-    m = SHARD_RE.match(base)
+    m = SHARD_RE.match(base) if not base.startswith(".") else None
     if m and parent and os.path.isdir(parent):
+        real_parent = os.path.realpath(parent)
         target_prefix = m.group("prefix")
-        target_ext = m.group("ext").lower()
         matches: list[tuple[int, str, int]] = []
         with os.scandir(parent) as it:
             for entry in it:
+                if entry.name.startswith("."):
+                    continue
                 em = SHARD_RE.match(entry.name)
                 if not em:
                     continue
-                if em.group("prefix") == target_prefix and em.group("ext").lower() == target_ext:
+                if em.group("prefix") == target_prefix:
+                    if not _is_confined_regular_file(real_parent, entry):
+                        continue
                     try:
-                        if not entry.is_file():
-                            continue
                         sz = entry.stat().st_size
                     except OSError:
                         continue
                     matches.append((int(em.group("idx")), entry.path, sz))
-        if matches:
-            matches.sort(key=lambda item: item[0])
+        if len(matches) >= 2:
+            matches.sort(key=lambda item: (item[0], item[1]))
+            _validate_shard_indices(target_prefix, matches)
             return [p for _, p, _ in matches], sum(sz for _, _, sz in matches)
 
     try:
@@ -686,15 +732,20 @@ def _is_cutout_file(f, header, path: str) -> bool:
 
 
 def _detection_shard(shards: list[str]) -> str:
-    """First shard holding PartType0 (multi-file shard 0 can be header-only), else shards[0]."""
+    """First shard holding non-empty PartType0 (multi-file shard 0 can be header-only or empty), else shards[0]."""
+    fallback_with_pt0: Optional[str] = None
     for sp in shards:
         try:
             with _open_h5(sp) as f:
                 if "PartType0" in f:
-                    return sp
+                    if fallback_with_pt0 is None:
+                        fallback_with_pt0 = sp
+                    pt0 = f["PartType0"]
+                    if "Coordinates" in pt0 and int(pt0["Coordinates"].shape[0]) > 0:
+                        return sp
         except OSError:
             continue
-    return shards[0]
+    return fallback_with_pt0 if fallback_with_pt0 is not None else shards[0]
 
 
 def _eagle_element_dset(pt0, element: str):
@@ -1157,6 +1208,7 @@ def inspect_path(path: str, primary_only: bool = False) -> dict[str, Any]:
         n_high = _attr_int_list(header.get("NumPart_Total_HighWord", []))
         n_this = _attr_int_list(header.get("NumPart_ThisFile", []))
 
+        top_set: set[str] = set(str(k) for k in f.keys())
         counts_arr: list[int] = [0] * 6
         if n_total and sum(n_total) > 0:
             for i in range(min(6, len(n_total))):
@@ -1166,14 +1218,21 @@ def inspect_path(path: str, primary_only: bool = False) -> dict[str, Any]:
             for i in range(min(6, len(n_this))):
                 counts_arr[i] = int(n_this[i])
         else:
-            # Multi-file without NumPart_Total: read ONLY dataset shape[0] from each shard
-            for pt_idx in range(6):
-                pt_name = f"PartType{pt_idx}"
-                if pt_name in f and "Coordinates" in f[pt_name]:
-                    counts_arr[pt_idx] = int(f[pt_name]["Coordinates"].shape[0])
+            # Multi-file without NumPart_Total: prefer NumPart_ThisFile consistently on shard 0
+            # and shards 1..N, falling back to dataset shape[0] when absent/zero.
+            if n_this and sum(n_this) > 0:
+                for i in range(min(6, len(n_this))):
+                    counts_arr[i] += int(n_this[i])
+            else:
+                for pt_idx in range(6):
+                    pt_name = f"PartType{pt_idx}"
+                    if pt_name in f and "Coordinates" in f[pt_name]:
+                        counts_arr[pt_idx] = int(f[pt_name]["Coordinates"].shape[0])
             if len(shards) > 1:
                 for shard_path in shards[1:]:
                     with _open_h5(shard_path) as sf:
+                        for k in sf.keys():
+                            top_set.add(str(k))
                         sh = sf["Header"].attrs if "Header" in sf else {}
                         sthis = _attr_int_list(sh.get("NumPart_ThisFile", []))
                         if sthis and sum(sthis) > 0:
@@ -1187,9 +1246,8 @@ def inspect_path(path: str, primary_only: bool = False) -> dict[str, Any]:
 
         part_counts = {f"PartType{i}": int(counts_arr[i]) for i in range(6)}
 
-        top_groups = sorted(str(k) for k in f.keys())
+        top_groups = sorted(top_set)
         part_types_present = [k for k in top_groups if k.startswith("PartType")]
-        top_set = set(top_groups)
 
         def list_group_fields(h5f, group_name: str) -> list[str]:
             if group_name not in h5f:
@@ -1203,11 +1261,16 @@ def inspect_path(path: str, primary_only: bool = False) -> dict[str, Any]:
         dm_fields = list_group_fields(f, "PartType1")
         star_fields = list_group_fields(f, "PartType4")
         bh_fields = list_group_fields(f, "PartType5")
+
+        def _missing_part_types() -> bool:
+            return any(counts_arr[i] > 0 and f"PartType{i}" not in top_set for i in range(6))
+
         need_more_fields = (
             (not gas_fields and (counts_arr[0] > 0 or det_shard != primary))
             or (not dm_fields and counts_arr[1] > 0)
             or (not star_fields and counts_arr[4] > 0)
             or (not bh_fields and counts_arr[5] > 0)
+            or _missing_part_types()
         )
         if len(shards) > 1 and need_more_fields:
             scan_shards = [det_shard] if det_shard != primary else []
@@ -1223,14 +1286,13 @@ def inspect_path(path: str, primary_only: bool = False) -> dict[str, Any]:
                     if not bh_fields:
                         bh_fields = list_group_fields(fd, "PartType5")
                     for k in fd.keys():
-                        ks = str(k)
-                        if ks not in top_set:
-                            top_set.add(ks)
+                        top_set.add(str(k))
                 still_missing = (
                     (not gas_fields and counts_arr[0] > 0)
                     or (not dm_fields and counts_arr[1] > 0)
                     or (not star_fields and counts_arr[4] > 0)
                     or (not bh_fields and counts_arr[5] > 0)
+                    or _missing_part_types()
                 )
                 if not still_missing:
                     break
@@ -2334,6 +2396,9 @@ def load_parttype0_multifile(
         cutout_center, cutout_half_kpc = parse_cutout_info(f0, a, h)
         is_cutout_meta = _is_cutout_file(f0, header0, primary)
         hdr_num_files = int(_attr_float(header0.get("NumFilesPerSnapshot", 0), 0.0))
+        primary_z_raw = _attr_float(header0, "Redshift", None)
+        primary_box_raw = _attr_float(header0, "BoxSize", None)
+        primary_h_raw = _attr_float(header0, "HubbleParam", None)
         hdr_n_gas = None
         nt = _attr_int_list(header0.get("NumPart_Total", []))
         if nt:
@@ -2384,6 +2449,37 @@ def load_parttype0_multifile(
     has_elem_abund = False
     for idx in active_shard_indices:
         with _open_h5(shards[idx]) as sf:
+            if idx != 0 and "Header" in sf:
+                sh = sf["Header"].attrs
+                sh_name = os.path.basename(shards[idx])
+                if hdr_num_files > 0 and "NumFilesPerSnapshot" in sh:
+                    sf_nf = int(_attr_float(sh.get("NumFilesPerSnapshot", 0), 0.0))
+                    if sf_nf > 0 and sf_nf != hdr_num_files:
+                        raise ValueError(
+                            f"Cross-shard Header mismatch in {sh_name}: "
+                            f"NumFilesPerSnapshot={sf_nf} != shard 0 value {hdr_num_files}"
+                        )
+                if primary_z_raw is not None and "Redshift" in sh:
+                    sf_z = _attr_float(sh, "Redshift", None)
+                    if sf_z is not None and abs(sf_z - primary_z_raw) > 1e-4 * max(1.0, abs(primary_z_raw)):
+                        raise ValueError(
+                            f"Cross-shard Header mismatch in {sh_name}: "
+                            f"Redshift={sf_z} != shard 0 value {primary_z_raw}"
+                        )
+                if primary_box_raw is not None and "BoxSize" in sh:
+                    sf_box = _attr_float(sh, "BoxSize", None)
+                    if sf_box is not None and abs(sf_box - primary_box_raw) > 1e-4 * max(1.0, abs(primary_box_raw)):
+                        raise ValueError(
+                            f"Cross-shard Header mismatch in {sh_name}: "
+                            f"BoxSize={sf_box} != shard 0 value {primary_box_raw}"
+                        )
+                if primary_h_raw is not None and "HubbleParam" in sh:
+                    sf_h = _attr_float(sh, "HubbleParam", None)
+                    if sf_h is not None and abs(sf_h - primary_h_raw) > 1e-4 * max(1.0, abs(primary_h_raw)):
+                        raise ValueError(
+                            f"Cross-shard Header mismatch in {sh_name}: "
+                            f"HubbleParam={sf_h} != shard 0 value {primary_h_raw}"
+                        )
             if "PartType0" in sf and "Coordinates" in sf["PartType0"]:
                 pt0_meta = sf["PartType0"]
                 cnt = int(pt0_meta["Coordinates"].shape[0])
@@ -3039,6 +3135,9 @@ def load_parttype0_multifile(
     if bfield_ug is not None:
         bfield_ug = bfield_ug @ rot_mat.T
 
+    # `.cgs-idx` indexes PartType0 gas coordinates only; scan all shards for PartType4/PartType5
+    # (which still apply bbox/radius spatial filtering) so stars and black holes residing in
+    # non-gas-matching shards are never silently dropped.
     stars = _load_stars_multifile(
         shards=shards,
         a=a,
@@ -3055,7 +3154,7 @@ def load_parttype0_multifile(
         bbox=bbox,
         radius_kpc=radius_kpc,
         periodic_box=periodic_box,
-        active_shard_indices=active_shard_indices,
+        active_shard_indices=None,
         chunk_rows=chunk_rows,
         code_age=star_code_age,
         defer_hsml_path=defer_star_hsml_path,
@@ -3076,7 +3175,7 @@ def load_parttype0_multifile(
         bbox=bbox,
         radius_kpc=radius_kpc,
         periodic_box=periodic_box,
-        active_shard_indices=active_shard_indices,
+        active_shard_indices=None,
     )
 
     # Particles (coords, vels, bfield, stars, black_holes) are already rotated by `rot_mat` into
