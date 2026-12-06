@@ -74,5 +74,8 @@ describe('SKIRT / RADMC-3D Toolkit Modal invariants', () => {
     assert.match(src, /data-export-tab="bibtex"/);
     assert.match(src, /data-role="engine-status"/);
     assert.match(src, /engine_status/);
+    assert.match(src, /createRealDataBridgeBar/);
+    assert.match(src, /resolveHonestEngineProvenance/);
+    assert.match(src, /augmentScriptWithUpload/);
   });
 });

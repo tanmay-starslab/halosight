@@ -649,6 +649,14 @@ export interface BreadcrumbCrumb {
 /**
  * Split a working-directory path into navigable breadcrumb crumbs.
  */
+/**
+ * POSIX-single-quote a filesystem path for safe interpolation into a shell command.
+ * Prevents `$()`, backtick, `$VAR`, and double-quote expansion/breakout.
+ */
+export function shellQuotePosixPath(path: string): string {
+  return `'${path.replace(/'/g, `'\\''`)}'`;
+}
+
 export function buildCwdBreadcrumbs(cwd: string): BreadcrumbCrumb[] {
   const normalized = cwd.trim().replace(/\\/g, '/');
   if (!normalized) return [];
@@ -1442,6 +1450,7 @@ export class TerminalWorkbenchPanel {
         }
         await this.fetchSessionOutput(matchedId);
         if (this.destroyed) return null;
+        this.connectSessionStream(matchedId);
         this.renderSnippets();
         this.renderAll();
         this.syncPolling();
@@ -1701,10 +1710,20 @@ export class TerminalWorkbenchPanel {
           signal: ctrl.signal,
         },
       );
-      const data = await resp.json();
+      let data: Record<string, unknown> | null = null;
+      try {
+        data = (await resp.json()) as Record<string, unknown>;
+      } catch {
+        data = null;
+      }
       if (this.destroyed) return;
-      if (!resp.ok) {
-        const msg = typeof data?.error === 'string' ? data.error : `HTTP ${resp.status}`;
+      if (!resp.ok || !data) {
+        const msg =
+          typeof data?.error === 'string'
+            ? data.error
+            : resp.ok
+              ? 'Invalid JSON response from terminal server'
+              : `HTTP ${resp.status}`;
         tab.lastError = msg;
         tab.chunks.push({
           seq: optimisticSeq + 1,
@@ -1714,7 +1733,7 @@ export class TerminalWorkbenchPanel {
           timestamp_ms: Date.now(),
         });
       } else {
-        const result = data as SessionExecPayload;
+        const result = data as unknown as SessionExecPayload;
         tab.session.cwd = result.cwd;
         tab.session.active_env = result.active_env;
         tab.session.last_exit_code = result.exit_code;
@@ -2007,7 +2026,7 @@ export class TerminalWorkbenchPanel {
       btn.disabled = tab.running;
       btn.addEventListener('click', () => {
         uisfx.play('click');
-        void this.runCommand(`cd "${crumb.fullPath}"`);
+        void this.runCommand(`cd ${shellQuotePosixPath(crumb.fullPath)}`);
       });
       this.breadcrumbEl.append(btn);
     });

@@ -63,6 +63,10 @@ describe('GizmoFireToolkitModal (GIZMO / FIRE-2 Feedback & Outflow Studio)', () 
     assert.ok(code.includes('this.runAbortController?.abort()'));
     assert.ok(code.includes('/api/toolkits/gizmo-fire/run'));
     assert.ok(code.includes('/api/toolkits/gizmo-fire/status'));
+    assert.ok(code.includes('createRealDataBridgeBar'));
+    assert.ok(code.includes('resolveHonestEngineProvenance'));
+    assert.ok(code.includes('augmentScriptWithUpload'));
+    assert.ok(code.includes('Analytical Preview'));
 
     const fillTextMatches = code.match(/fillText\([^)]*\)/g) ?? [];
     assert.ok(fillTextMatches.length > 0);

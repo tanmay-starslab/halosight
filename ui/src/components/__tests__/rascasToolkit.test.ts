@@ -97,5 +97,9 @@ describe('RascasToolkitModal configuration, registration, and UI invariants', ()
     assert.match(modalSrc, /\.rascas-tk-btn-primary\s*\{\s*background:\s*#0369a1;/);
     assert.match(modalSrc, /open\(opts\?:\s*\{\s*popout\?:\s*boolean;\s*presetId\?:\s*string\s*\|\s*null\s*\}\)/);
     assert.match(modalSrc, /r_arcsec,r_kpc,sb_1e18,sb_err_1e18,moment1_kms,moment2_kms/);
+    assert.match(modalSrc, /createRealDataBridgeBar/);
+    assert.match(modalSrc, /resolveHonestEngineProvenance/);
+    assert.match(modalSrc, /augmentScriptWithUpload/);
+    assert.match(modalSrc, /Analytical Preview/);
   });
 });

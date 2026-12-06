@@ -2409,7 +2409,7 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/toolkits/camb-class/upstream",
             post(cosmo_igm_upstream::camb_class_upstream_handler),
         )
-        // lenstronomy Strong Gravitational Lensing Studio (Dual-Engine)
+        // lenstronomy Strong Gravitational Lensing Studio (Upstream + Analytical Preview)
         .route(
             "/api/toolkits/lenstronomy/run",
             post(lenstronomy_toolkit_api::lenstronomy_toolkit_run_handler),
@@ -2417,6 +2417,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/toolkits/lenstronomy/status",
             get(lenstronomy_toolkit_api::lenstronomy_toolkit_status_handler),
+        )
+        .route(
+            "/api/toolkits/lenstronomy/upload",
+            post(lenstronomy_toolkit_api::lenstronomy_toolkit_upload_handler),
         )
         // AREPO / SubLink Moving-Mesh Voronoi & Merger-Tree Studio (Dual-Engine)
         .route(
@@ -2438,6 +2442,14 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/toolkits/emcee-dynesty/status",
             get(emcee_dynesty_api::emcee_dynesty_status_handler),
+        )
+        .route(
+            "/api/mcmc-sim/inspect-upload",
+            post(emcee_dynesty_api::mcmc_sim_inspect_upload_handler),
+        )
+        .route(
+            "/api/mcmc-sim/upstream-run",
+            post(emcee_dynesty_api::mcmc_sim_upstream_run_handler),
         )
         .route("/api/camels/analyze", post(camels_api::camels_analyze_handler))
         .route("/api/camels/export", post(camels_api::camels_export_handler));
