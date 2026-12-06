@@ -127,10 +127,10 @@ ENGINE_METADATA: Dict[str, Dict[str, str]] = {
     },
     "thor": {
         "name": "THOR Ly-alpha Radiative Transfer",
-        "kind": "python",
+        "kind": "binary",
         "deck_filename": "thor_config.toml",
         "format": "toml_config",
-        "install_hint": "Install THOR radiative transfer package and ensure `thor` is importable or on PATH.",
+        "install_hint": "Build THOR from source (https://github.com/cbyrohl/thor) and set THOR_EXE or place `thor` on PATH.",
         "bibtex": (
             "@article{Byrohl2026,\n"
             "  author = {Byrohl, Chris and Nelson, Dylan},\n"
@@ -239,12 +239,15 @@ def probe_status() -> Dict[str, Any]:
     pd_avail = bool(powderday_ok or hyperion_ok)
     pd_ver = powderday_ver or hyperion_ver
 
-    thor_ok, thor_ver = _pkg_version("thor", ("thor",))
-    if not thor_ok:
-        t_bin_ok, _, t_bin_base = _find_binary(("thor",), env_var="THOR_EXE")
-        if t_bin_ok:
-            thor_ok = True
-            thor_ver = f"binary:{t_bin_base}"
+    t_bin_ok, _, t_bin_base = _find_binary(("thor",), env_var="THOR_EXE")
+    thor_py_ok, thor_py_ver = _pkg_version("thor", ("thor",))
+    thor_ok = bool(t_bin_ok or thor_py_ok)
+    if t_bin_ok:
+        thor_ver = f"binary:{t_bin_base}"
+    elif thor_py_ok:
+        thor_ver = thor_py_ver
+    else:
+        thor_ver = None
     smart_ok, smart_ver = _pkg_version("smart", ("smart",))
 
     astropy_ok, astropy_ver = _pkg_version("astropy", ("astropy",))
@@ -317,10 +320,10 @@ def probe_status() -> Dict[str, Any]:
         {
             "id": "thor",
             "name": ENGINE_METADATA["thor"]["name"],
-            "kind": "python",
+            "kind": "binary",
             "available": thor_ok,
             "version": thor_ver,
-            "executable": Path(sys.executable).name if thor_ok else None,
+            "executable": t_bin_base if t_bin_ok else (Path(sys.executable).name if thor_py_ok else None),
             "default_mode": "builtin_preview",  # run() has no THOR execution path yet
             "install_hint": ENGINE_METADATA["thor"]["install_hint"],
             "deck_filename": ENGINE_METADATA["thor"]["deck_filename"],
@@ -418,21 +421,44 @@ def validate_params(payload: Dict[str, Any]) -> Dict[str, Any]:
             "Parameter 'model_name' must be 1-48 characters matching [A-Za-z0-9_-] (zero shell metacharacters)"
         )
 
+    raw_line = payload.get("line")
+    line_map = {
+        "lya": "HI-Lya",
+        "hi-lya": "HI-Lya",
+        "mgii": "MgII-2796/2803",
+        "mgii-2796/2803": "MgII-2796/2803",
+        "civ": "CIV-1548/1551",
+        "civ-1548/1551": "CIV-1548/1551",
+    }
+    if raw_line is None or str(raw_line).strip() == "":
+        thor_line = "HI-Lya"
+    else:
+        key = str(raw_line).strip().lower()
+        if key not in line_map:
+            raise ValueError(
+                f"Unsupported line '{raw_line}'; expected one of lya, mgii, civ, HI-Lya, MgII-2796/2803, CIV-1548/1551"
+            )
+        thor_line = line_map[key]
+
+    log_nh_min = 10.0 if engine == "thor" else 14.0
+    v_exp_min = -1000.0 if engine == "thor" else 0.0
+
     return {
         "engine": engine,
         "cloudy_version": cloudy_version,
         "radiation_field": radiation_field,
         "model_name": model_name,
+        "line": thor_line,
         "log_hden": _finite_float(payload, "log_hden", -2.0, -8.0, 12.0),
         "log_u": _finite_float(payload, "log_u", -2.0, -6.0, 2.0),
         "log_z_solar": _finite_float(payload, "log_z_solar", -0.5, -4.0, 1.5),
-        "log_nh_stop": _finite_float(payload, "log_nh_stop", 19.5, 14.0, 25.0),
+        "log_nh_stop": _finite_float(payload, "log_nh_stop", 19.5, log_nh_min, 25.0),
         "temperature_k": _finite_float(payload, "temperature_k", 10000.0, 10.0, 1.0e8),
         "electron_density_cm3": _finite_float(payload, "electron_density_cm3", 100.0, 1.0e-4, 1.0e8),
         "redshift": _finite_float(payload, "redshift", 0.5, 0.0, 15.0),
         "bb_temp_k": _finite_float(payload, "bb_temp_k", 40000.0, 2000.0, 1.0e6),
         "n_photons": _bounded_int(payload, "n_photons", 50000, 100, 10_000_000),
-        "v_exp_kms": _finite_float(payload, "v_exp_kms", 150.0, 0.0, 3000.0),
+        "v_exp_kms": _finite_float(payload, "v_exp_kms", 150.0, v_exp_min, 3000.0),
         "tau_dust": _finite_float(payload, "tau_dust", 0.2, 0.0, 50.0),
         "dust_to_gas_ratio": _finite_float(payload, "dust_to_gas_ratio", 0.01, 1.0e-5, 0.2),
         "inclination_deg": _finite_float(payload, "inclination_deg", 45.0, 0.0, 90.0),
@@ -711,7 +737,7 @@ def generate_deck(payload: Dict[str, Any]) -> Dict[str, Any]:
             f"log_nh_stop = {p['log_nh_stop']:.3f}\n"
             f"temperature_k = {p['temperature_k']:.2f}\n\n"
             "[radiative_transfer]\n"
-            'line = "HI-Lya"\n'
+            f'line = "{p["line"]}"\n'
             f"n_photons = {p['n_photons']}\n"
             f"v_exp_kms = {p['v_exp_kms']:.2f}\n"
             f"tau_dust = {p['tau_dust']:.4f}\n\n"
@@ -888,23 +914,35 @@ def _compute_emergent_spectrum(p: Dict[str, Any]) -> Tuple[List[Dict[str, Any]],
     """Compute emergent spectrum appropriate for the selected RT engine."""
     eng = p["engine"]
     if eng in ("rascas", "thor"):
-        # Neufeld / expanding-shell Ly-alpha double-peaked emergent profile in velocity space (km/s)
-        v_exp = max(10.0, p["v_exp_kms"])
+        # Neufeld / expanding-or-infalling-shell resonant-line double-peaked emergent profile (km/s)
+        v_raw = float(p["v_exp_kms"])
+        v_abs = abs(v_raw)
         tau_d = p["tau_dust"]
         f_esc = math.exp(-0.55 * tau_d * (1.0 + 0.08 * max(0.0, p["log_nh_stop"] - 18.0)))
         f_esc = max(0.01, min(0.99, f_esc))
-        v_red = 1.65 * v_exp + 45.0
-        v_blue = -0.85 * v_exp - 35.0
-        sig_red = 0.55 * v_exp + 38.0
-        sig_blue = 0.45 * v_exp + 32.0
-        blue_amp = 0.42 * math.exp(-v_exp / 240.0)
+        if v_abs < 1.0e-6:
+            # Static Neufeld halo: symmetric double-peaked emergent profile
+            v_dom = 45.0
+            v_sub = -45.0
+            sig_dom = 38.0
+            sig_sub = 38.0
+            sub_amp = 1.0
+        else:
+            v_dom = 1.65 * v_abs + 45.0
+            v_sub = -0.85 * v_abs - 35.0
+            sig_dom = 0.55 * v_abs + 38.0
+            sig_sub = 0.45 * v_abs + 32.0
+            sub_amp = math.exp(-v_abs / 240.0)
+            if v_raw < 0.0:
+                # Infalling halo: mirror peak velocities so the blue peak dominates
+                v_dom, v_sub = -v_dom, -v_sub
         rows = []
         for i in range(61):
             v = -900.0 + i * 30.0
             f_int = math.exp(-0.5 * (v / 110.0) ** 2)
             f_em = f_esc * (
-                math.exp(-0.5 * ((v - v_red) / sig_red) ** 2)
-                + blue_amp * math.exp(-0.5 * ((v - v_blue) / sig_blue) ** 2)
+                math.exp(-0.5 * ((v - v_dom) / sig_dom) ** 2)
+                + sub_amp * math.exp(-0.5 * ((v - v_sub) / sig_sub) ** 2)
             )
             rows.append(
                 {

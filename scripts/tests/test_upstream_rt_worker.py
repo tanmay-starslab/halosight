@@ -348,3 +348,47 @@ def test_parse_cloudy_outputs_uses_pycloudy_when_installed(tmp_path: Path, monke
     assert len(parsed["cooling_curve"]) == 2
     assert len(parsed["ionization_fractions"]) == 4
     assert len(parsed["emergent_spectrum"]) == 3
+
+
+def test_run_pipeline_thor_static_infalling_low_nh_and_line_selection() -> None:
+    # 1. Static halo (v_exp = 0.0) produces symmetric double-peaked emergent spectrum
+    res_static = worker.run_pipeline(
+        {
+            "engine": "thor",
+            "prefer_upstream": False,
+            "params": {
+                "engine": "thor",
+                "line": "lya",
+                "log_nh_stop": 19.5,
+                "v_exp_kms": 0.0,
+                "tau_dust": 0.1,
+            },
+        }
+    )
+    assert res_static["engine"] == "thor"
+    assert res_static["engine_mode"] == "builtin_preview"
+    spec_s = res_static["emergent_spectrum"]
+    assert spec_s[0]["coord_unit"] == "km/s"
+    blue_sum = sum(p["flux_emergent"] for p in spec_s if p["coord"] < 0)
+    red_sum = sum(p["flux_emergent"] for p in spec_s if p["coord"] > 0)
+    assert blue_sum == pytest.approx(red_sum, rel=1e-4)
+
+    # 2. Infalling halo (v_exp < 0) produces blue-dominated spectrum
+    res_infall = worker.run_pipeline(
+        {
+            "engine": "thor",
+            "prefer_upstream": False,
+            "params": {
+                "engine": "thor",
+                "line": "mgii",
+                "log_nh_stop": 12.5,
+                "v_exp_kms": -150.0,
+                "tau_dust": 0.15,
+            },
+        }
+    )
+    assert 'line = "MgII-2796/2803"' in res_infall["deck_text"]
+    spec_i = res_infall["emergent_spectrum"]
+    blue_i = sum(p["flux_emergent"] for p in spec_i if p["coord"] < 0)
+    red_i = sum(p["flux_emergent"] for p in spec_i if p["coord"] > 0)
+    assert blue_i > red_i

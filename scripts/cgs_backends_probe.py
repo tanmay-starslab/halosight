@@ -592,11 +592,13 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         name="THOR",
         category="Cosmology & Exoplanets",
         import_name="thor",
-        pip_package="thor-orbit",
-        install_cmd="No pip package: install THOR from its source release",
-        upgrade_cmd="No pip package: install THOR from its source release",
-        mamba_cmd="No pip package: install THOR from its source release",
-        dist_names=("thor-orbit", "thor"),
+        pip_package="thor",
+        install_cmd="No pip package: build THOR from source (https://github.com/cbyrohl/thor)",
+        upgrade_cmd="No pip package: build THOR from source (https://github.com/cbyrohl/thor)",
+        mamba_cmd="No pip package: build THOR from source (https://github.com/cbyrohl/thor)",
+        kind="binary",
+        binary_names=("thor",),
+        dist_names=("thor",),
         min_version="1.0.0",
         supported_extensions=(".fits", ".hdf5", ".h5", ".dat", ".csv"),
     ),
@@ -834,13 +836,19 @@ def probe_spec(spec: BackendSpec) -> dict[str, Any]:
     binary_path: str | None = None
 
     if spec.kind == "binary":
-        for bin_name in spec.binary_names or (spec.id,):
-            found = shutil.which(bin_name)
-            if found:
-                installed = True
-                binary_path = found
-                version = _probe_binary_version(found) or "installed"
-                break
+        env_exe = os.environ.get(f"{spec.id.upper()}_EXE", "").strip()
+        if env_exe and os.path.isfile(env_exe) and os.access(env_exe, os.X_OK):
+            installed = True
+            binary_path = env_exe
+            version = _probe_binary_version(env_exe) or "installed"
+        if not installed:
+            for bin_name in spec.binary_names or (spec.id,):
+                found = shutil.which(bin_name)
+                if found:
+                    installed = True
+                    binary_path = found
+                    version = _probe_binary_version(found) or "installed"
+                    break
         if not installed and spec.import_name:
             try:
                 if importlib.util.find_spec(spec.import_name) is not None:
