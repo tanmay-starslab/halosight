@@ -590,6 +590,8 @@ const MODULE_TOGGLES = [
   { id: 'morph', label: 'Morphology (Lotz+04)' },
 ] as const;
 
+const MAX_VO_SESSION_BYTES = 2 * 1024 * 1024;
+
 export class VoInteropModal {
   private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
@@ -1646,8 +1648,19 @@ export class VoInteropModal {
   }
 
   private async restoreFromFile(file: File): Promise<void> {
+    if (file.size > MAX_VO_SESSION_BYTES) {
+      this.sessionValStatusEl.textContent = `Rejected ${file.name}: exceeds maximum allowed size of ${Math.round(MAX_VO_SESSION_BYTES / (1024 * 1024))} MiB (${file.size} bytes).`;
+      this.sessionValStatusEl.className = 'vo-status-msg warn';
+      return;
+    }
     try {
       const text = await file.text();
+      const textBytes = new TextEncoder().encode(text).byteLength;
+      if (textBytes > MAX_VO_SESSION_BYTES) {
+        this.sessionValStatusEl.textContent = `Rejected ${file.name}: exceeds maximum allowed size of ${Math.round(MAX_VO_SESSION_BYTES / (1024 * 1024))} MiB (${textBytes} bytes).`;
+        this.sessionValStatusEl.className = 'vo-status-msg warn';
+        return;
+      }
       this.sessionPasteEl.value = text;
       await this.validateAndRestoreJsonText(text, file.name);
     } catch (err) {
@@ -1661,6 +1674,12 @@ export class VoInteropModal {
     const trimmed = rawText.trim();
     if (!trimmed) {
       this.sessionValStatusEl.textContent = 'Paste or drop a .cgs.json file first.';
+      this.sessionValStatusEl.className = 'vo-status-msg warn';
+      return;
+    }
+    const byteLength = new TextEncoder().encode(trimmed).byteLength;
+    if (byteLength > MAX_VO_SESSION_BYTES) {
+      this.sessionValStatusEl.textContent = `Rejected ${sourceLabel}: exceeds maximum allowed size of ${Math.round(MAX_VO_SESSION_BYTES / (1024 * 1024))} MiB (${byteLength} bytes).`;
       this.sessionValStatusEl.className = 'vo-status-msg warn';
       return;
     }

@@ -357,13 +357,16 @@ pub fn is_loopback_bind_addr(bind_addr: &str) -> bool {
                 || after
                     .strip_prefix(':')
                     .is_some_and(|p| !p.is_empty() && p.parse::<u16>().is_ok());
-            return port_ok && host == "::1";
+            return port_ok
+                && host
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback());
         }
         return false;
     }
 
-    if host_port == "::1" {
-        return true;
+    if let Ok(ip) = host_port.parse::<std::net::IpAddr>() {
+        return ip.is_loopback();
     }
 
     let host = match host_port.rsplit_once(':') {
@@ -1636,8 +1639,14 @@ mod tests {
         assert!(is_loopback_bind_addr("localhost:19061"));
         assert!(is_loopback_bind_addr("[::1]:8790"));
         assert!(is_loopback_bind_addr("::1"));
+        assert!(is_loopback_bind_addr("[0:0:0:0:0:0:0:1]:8790"));
+        assert!(is_loopback_bind_addr("[0000::1]:8790"));
+        assert!(is_loopback_bind_addr("0:0:0:0:0:0:0:1"));
         assert!(is_loopback_bind_addr("127.0.0.2:8790"));
 
+        assert!(!is_loopback_bind_addr("[::]:8790"));
+        assert!(!is_loopback_bind_addr("[fe80::1]:8790"));
+        assert!(!is_loopback_bind_addr("[::1]:notaport"));
         assert!(!is_loopback_bind_addr("0.0.0.0:8790"));
         assert!(!is_loopback_bind_addr("10.0.0.1:8790"));
         assert!(!is_loopback_bind_addr("169.254.169.254:80"));

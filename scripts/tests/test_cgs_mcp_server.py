@@ -1686,3 +1686,129 @@ def test_mcp_binary_payload_negotiation_and_decoding() -> None:
     assert server_bin._headers()["Accept"].startswith(mcp.BINARY_MIME)
     server_json = mcp.CgsMcpServer(base_url="http://127.0.0.1:8790", binary=False)
     assert server_json._headers()["Accept"] == "application/json"
+
+
+def test_mcp_envs_labs_two_point_raycast_and_fits_exports_parity() -> None:
+    from unittest import mock
+
+    base = "http://127.0.0.1:8790"
+    routes: dict[tuple[str, str], tuple[int, dict]] = {
+        ("GET", f"{base}/api/ai/tools"): (200, {"tools": []}),
+        ("GET", f"{base}/api/envs"): (200, {"groups": [{"id": "cgm", "state": "absent"}]}),
+        ("GET", f"{base}/api/envs?sizes=1"): (200, {"groups": [{"id": "cgm", "state": "ready"}], "cache_bytes": 1024}),
+        ("POST", f"{base}/api/envs/cgm/install"): (202, {"op_id": "op-1"}),
+        ("POST", f"{base}/api/envs/ops/op-1/cancel"): (200, {"ok": True}),
+        ("GET", f"{base}/api/labs"): (200, {"labs": [{"id": "pyneb"}]}),
+        ("GET", f"{base}/api/labs/pyneb"): (200, {"manifest": {"id": "pyneb"}, "engine": {"available": False}}),
+        ("POST", f"{base}/api/labs/run"): (202, {"ok": True, "job_id": "lab-123-0", "status": "queued"}),
+        ("GET", f"{base}/api/labs/jobs"): (200, {"jobs": [{"job_id": "lab-123-0"}]}),
+        ("GET", f"{base}/api/labs/jobs/lab-123-0"): (200, {"job": {"job_id": "lab-123-0", "status": "succeeded"}}),
+        ("POST", f"{base}/api/labs/jobs/lab-123-0/cancel"): (200, {"ok": True, "cancel_requested": True}),
+        ("POST", f"{base}/api/export/fits-2d"): (200, {"ok": True, "size_bytes": 2880, "fits_b64": "U0lNUExF"}),
+        ("POST", f"{base}/api/export/fits-cube"): (200, {"ok": True, "size_bytes": 5760, "fits_b64": "U0lNUExF"}),
+        ("POST", f"{base}/api/spectrum/export"): (200, {"ok": True, "size_bytes": 2880, "fits_b64": "U0lNUExF"}),
+        ("POST", f"{base}/api/raycast"): (200, {"source": "rust-loaded", "total_nh_cm2": 1e19}),
+    }
+    mock_http = MockHttpClient(routes)
+    server = mcp.CgsMcpServer(base_url=base, policy="auto_readonly", http_request=mock_http)
+
+    # 1. All new tools appear in tools/list
+    listed = server.handle_message({"jsonrpc": "2.0", "id": 1001, "method": "tools/list", "params": {}})
+    assert listed is not None
+    listed_names = {t["name"] for t in listed["result"]["tools"]}
+    for expected in (
+        "halosight_envs_status",
+        "halosight_envs_action",
+        "halosight_envs_op_cancel",
+        "halosight_labs_list",
+        "halosight_lab_run",
+        "halosight_lab_job_status",
+        "halosight_lab_job_cancel",
+        "halosight_export_fits_2d",
+        "halosight_export_fits_cube",
+        "halosight_spectrum_export",
+        "halosight_raycast_two_point",
+    ):
+        assert expected in listed_names, f"missing {expected} in tools/list"
+
+    # 2. Read-only tools execute without confirmed=True
+    for tool_name, args, expected_path in [
+        ("halosight_envs_status", {"sizes": True}, "/api/envs?sizes=1"),
+        ("halosight_labs_list", {"toolkit": "pyneb"}, "/api/labs/pyneb"),
+        ("halosight_lab_job_status", {"job_id": "lab-123-0"}, "/api/labs/jobs/lab-123-0"),
+        ("halosight_export_fits_2d", {"field": "nH", "nx": 32, "ny": 32}, "/api/export/fits-2d"),
+        ("halosight_export_fits_cube", {"field": "T", "grid_n": 16}, "/api/export/fits-cube"),
+        ("halosight_spectrum_export", {"format": "fits", "vel_kms": [-10, 10], "flux": [1.0, 0.9]}, "/api/spectrum/export"),
+        ("halosight_raycast_two_point", {"p0_kpc": [0, 0, -100], "p1_kpc": [0, 0, 100]}, "/api/raycast"),
+    ]:
+        res = server.handle_message(
+            {"jsonrpc": "2.0", "id": 1002, "method": "tools/call", "params": {"name": tool_name, "arguments": args}}
+        )
+        assert res is not None and res["result"]["isError"] is False, f"{tool_name} failed: {res}"
+        assert mock_http.calls[-1][1].endswith(expected_path)
+
+    # Verify two-point raycast geometry sent to /api/raycast
+    _, _, sent_ray, _ = mock_http.calls[-1]
+    assert sent_ray["ray"]["origin_kpc"] == [0.0, 0.0, -100.0]
+    assert sent_ray["ray"]["direction"] == [0.0, 0.0, 1.0]
+    assert sent_ray["ray"]["length_kpc"] == 200.0
+
+    # 3. Mutating envs/labs tools require confirmation under auto_readonly
+    calls_before = len(mock_http.calls)
+    for gated_name, args in [
+        ("halosight_envs_action", {"group": "cgm", "action": "install"}),
+        ("halosight_envs_op_cancel", {"op_id": "op-1"}),
+        ("halosight_lab_run", {"toolkit": "pyneb", "action": "diagnose"}),
+        ("halosight_lab_job_cancel", {"job_id": "lab-123-0"}),
+    ]:
+        blk = server.handle_message(
+            {"jsonrpc": "2.0", "id": 1003, "method": "tools/call", "params": {"name": gated_name, "arguments": args}}
+        )
+        assert blk is not None and blk["result"]["isError"] is True
+        assert blk["result"]["structuredContent"]["requires_confirmation"] is True
+    assert len(mock_http.calls) == calls_before
+
+    # Confirmed mutating calls succeed
+    for gated_name, args, expected_path in [
+        ("halosight_envs_action", {"group": "cgm", "action": "install", "confirmed": True}, "/api/envs/cgm/install"),
+        ("halosight_envs_op_cancel", {"op_id": "op-1", "confirmed": True}, "/api/envs/ops/op-1/cancel"),
+        ("halosight_lab_run", {"toolkit": "pyneb", "action": "diagnose", "inputs": {"lines": "example"}, "confirmed": True}, "/api/labs/run"),
+        ("halosight_lab_job_cancel", {"job_id": "lab-123-0", "confirmed": True}, "/api/labs/jobs/lab-123-0/cancel"),
+    ]:
+        ok = server.handle_message(
+            {"jsonrpc": "2.0", "id": 1004, "method": "tools/call", "params": {"name": gated_name, "arguments": args}}
+        )
+        assert ok is not None and ok["result"]["isError"] is False
+        assert mock_http.calls[-1][1].endswith(expected_path)
+
+    # 4. Input validation errors (zero-length ray, bad format, invalid lab job_id)
+    for tool_name, bad_args in [
+        ("halosight_raycast_two_point", {"p0_kpc": [1, 2, 3], "p1_kpc": [1, 2, 3]}),
+        ("halosight_spectrum_export", {"format": "csv", "vel_kms": [-1, 1], "flux": [1, 1]}),
+        ("halosight_lab_job_status", {"job_id": "not-a-lab-job"}),
+        ("halosight_envs_action", {"group": "cgm", "action": "destroy", "confirmed": True}),
+    ]:
+        err = server.handle_message(
+            {"jsonrpc": "2.0", "id": 1005, "method": "tools/call", "params": {"name": tool_name, "arguments": bad_args}}
+        )
+        assert err is not None and err["error"]["code"] == mcp.JSONRPC_INVALID_PARAMS
+
+    # 5. default_http_request handles text/plain ASCII spectrum responses cleanly
+    txt_resp = mock.MagicMock()
+    txt_resp.__enter__.return_value = txt_resp
+    txt_resp.status = 200
+    txt_resp.headers = {"Content-Type": "text/plain; charset=utf-8", "Content-Disposition": 'attachment; filename="spec.dat"'}
+    txt_resp.read.return_value = b"# vel_kms flux\n-10.0 1.0\n"
+    fake_opener = mock.MagicMock()
+    fake_opener.open.return_value = txt_resp
+    with mock.patch("urllib.request.build_opener", return_value=fake_opener):
+        status, body = mcp.default_http_request(
+            "POST",
+            "http://127.0.0.1:8790/api/spectrum/export",
+            {"format": "ascii", "vel_kms": [-10.0, 10.0], "flux": [1.0, 1.0]},
+            {"Accept": "application/json"},
+            5.0,
+        )
+    assert status == 200
+    assert body["ok"] is True
+    assert "vel_kms" in body["text"]
