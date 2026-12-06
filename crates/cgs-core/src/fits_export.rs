@@ -1334,6 +1334,7 @@ pub const fn fits_simcode_label(fmt: SimFormat) -> &'static str {
         SimFormat::Ramses => "RAMSES",
         SimFormat::Enzo => "Enzo",
         SimFormat::YtGeneric => "yt",
+        SimFormat::FitsCube => "FITS",
         SimFormat::CgsBinary => "CGS1",
         SimFormat::NumpyNpz => "NumPy-NPZ",
         SimFormat::Synthetic => "CGS-Synthetic",

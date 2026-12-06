@@ -403,6 +403,7 @@ struct InspectDaemon {
     pg_guard: Arc<crate::security::ChildProcessGroupGuard>,
     stdin: std::io::BufWriter<std::process::ChildStdin>,
     stdout: std::io::BufReader<std::process::ChildStdout>,
+    stderr_tail: Arc<Mutex<String>>,
 }
 
 /// Structured error classification for [`InspectDaemon::inspect_with_limits`].
@@ -424,7 +425,7 @@ impl InspectDaemon {
             .arg("--inspect-daemon")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null());
+            .stderr(std::process::Stdio::piped());
         crate::security::prepare_isolated_std_subprocess(&mut cmd);
         let mut child = cmd
             .spawn()
@@ -438,11 +439,42 @@ impl InspectDaemon {
             .stdout
             .take()
             .ok_or_else(|| "Inspect daemon stdout unavailable".to_string())?;
+        let stderr_tail = Arc::new(Mutex::new(String::new()));
+        if let Some(stderr) = child.stderr.take() {
+            let tail = Arc::clone(&stderr_tail);
+            let _ = std::thread::Builder::new()
+                .name("cgs-inspect-daemon-stderr".to_string())
+                .spawn(move || {
+                    use std::io::Read;
+                    let mut reader = std::io::BufReader::new(stderr);
+                    let mut buf = [0u8; 1024];
+                    loop {
+                        match reader.read(&mut buf) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => {
+                                let chunk = String::from_utf8_lossy(&buf[..n]);
+                                if let Ok(mut s) = tail.lock() {
+                                    s.push_str(&chunk);
+                                    const MAX_TAIL: usize = 4096;
+                                    if s.len() > MAX_TAIL {
+                                        let mut cut = s.len() - MAX_TAIL;
+                                        while cut < s.len() && !s.is_char_boundary(cut) {
+                                            cut += 1;
+                                        }
+                                        s.drain(..cut);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                });
+        }
         Ok(Self {
             child: Arc::new(Mutex::new(child)),
             pg_guard,
             stdin: std::io::BufWriter::new(stdin),
             stdout: std::io::BufReader::new(stdout),
+            stderr_tail,
         })
     }
 
@@ -513,9 +545,17 @@ impl InspectDaemon {
             }
         };
         if line.is_empty() {
-            return Err(InspectDaemonError::Transport(
-                "Inspect daemon closed stdout".to_string(),
-            ));
+            let err_tail = self
+                .stderr_tail
+                .lock()
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let msg = match err_tail {
+                Some(tail) => format!("Inspect daemon closed stdout (stderr: {tail})"),
+                None => "Inspect daemon closed stdout".to_string(),
+            };
+            return Err(InspectDaemonError::Transport(msg));
         }
         let parsed: serde_json::Value = serde_json::from_str(line.trim())
             .map_err(|e| InspectDaemonError::Transport(format!("Invalid JSON from inspect daemon: {e}")))?;
@@ -554,12 +594,12 @@ fn inspect_daemon_slot() -> &'static Mutex<Option<InspectDaemon>> {
 struct CachedBridgeInspect {
     mtime_ns: u128,
     size_bytes: u64,
-    sidecar_stamp: Option<(u128, u64)>,
+    sidecar_stamp: Vec<(String, u128, u64)>,
     payload: Arc<serde_json::Value>,
 }
 
-fn bridge_inspect_cache() -> &'static Mutex<HashMap<PathBuf, CachedBridgeInspect>> {
-    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedBridgeInspect>>> = OnceLock::new();
+fn bridge_inspect_cache() -> &'static Mutex<HashMap<(PathBuf, bool), CachedBridgeInspect>> {
+    static CACHE: OnceLock<Mutex<HashMap<(PathBuf, bool), CachedBridgeInspect>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -601,10 +641,16 @@ pub(crate) fn prewarm_bridge_inspect_daemon() {
 fn run_bridge_inspect_oneshot(
     bridge: &std::path::Path,
     path: &std::path::Path,
+    primary_only: bool,
 ) -> Result<serde_json::Value, String> {
     let python = resolve_python_executable();
     let mut cmd = std::process::Command::new(&python);
-    cmd.arg(bridge).arg("--inspect").arg("--").arg(path);
+    cmd.arg(bridge).arg("--inspect");
+    if primary_only {
+        cmd.arg("--primary-only");
+    }
+    cmd.arg("--").arg(path);
+    crate::security::prepare_isolated_std_subprocess(&mut cmd);
     let output = run_command_bounded_with_timeout(
         cmd,
         BRIDGE_ONESHOT_TIMEOUT,
@@ -748,22 +794,47 @@ where
     }
 }
 
-fn athena_units_sidecar_stamp(path: &std::path::Path) -> Option<(u128, u64)> {
+fn inspect_sidecar_and_shard_stamps(
+    path: &std::path::Path,
+    primary_only: bool,
+) -> Vec<(String, u128, u64)> {
+    let mut stamps = Vec::new();
     let dir = if path.is_dir() {
         Some(path)
     } else {
         path.parent()
-    }?;
-    file_mtime_and_size(&dir.join("athena_units.json"))
+    };
+    let Some(dir) = dir else {
+        return stamps;
+    };
+    if let Some((m, s)) = file_mtime_and_size(&dir.join("athena_units.json")) {
+        stamps.push(("athena_units.json".to_string(), m, s));
+    }
+    if let Ok(entries) = std::fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            let fname = entry.file_name().to_string_lossy().to_string();
+            let low = fname.to_ascii_lowercase();
+            let track = low.starts_with("athinput.")
+                || (!primary_only
+                    && (low.ends_with(".hdf5") || low.ends_with(".h5") || low.ends_with(".athdf")));
+            if track {
+                if let Some((m, s)) = file_mtime_and_size(&entry.path()) {
+                    stamps.push((fname, m, s));
+                }
+            }
+        }
+    }
+    stamps.sort_by(|a, b| a.0.cmp(&b.0));
+    stamps
 }
 
 fn run_bridge_inspect(
     path: &std::path::Path,
     primary_only: bool,
 ) -> Result<Arc<serde_json::Value>, String> {
-    let cache_key = path.to_path_buf();
+    let cache_key = (path.to_path_buf(), primary_only);
     let stamp = file_mtime_and_size(path);
-    let sidecar_stamp = athena_units_sidecar_stamp(path);
+    let sidecar_stamp = inspect_sidecar_and_shard_stamps(path, primary_only);
     if let Some((mtime_ns, size_bytes)) = stamp {
         if let Ok(cache) = bridge_inspect_cache().lock() {
             if let Some(hit) = cache.get(&cache_key) {
@@ -787,7 +858,7 @@ fn run_bridge_inspect(
         path,
         primary_only,
         INSPECT_DAEMON_TIMEOUT,
-        || run_bridge_inspect_oneshot(&bridge, path),
+        || run_bridge_inspect_oneshot(&bridge, path, primary_only),
     )?);
 
     if let Some((mtime_ns, size_bytes)) = stamp {
@@ -929,11 +1000,37 @@ fn fits_cube_to_gas_snapshot(
 
     let max_dim = nx.max(ny).max(nz) as f64;
     let cunit0 = cube.cunit[0].trim().to_ascii_lowercase();
-    let box_size_kpc = if cunit0 == "kpc" && cube.cdelt[0].is_finite() && cube.cdelt[0].abs() > 0.0
-    {
-        (max_dim * cube.cdelt[0].abs()).clamp(0.1, 10_000.0)
-    } else if cunit0 == "pc" && cube.cdelt[0].is_finite() && cube.cdelt[0].abs() > 0.0 {
-        (max_dim * cube.cdelt[0].abs() * 1e-3).clamp(0.1, 10_000.0)
+    let ctype0_up = cube.ctype[0].trim().to_ascii_uppercase();
+    let is_celestial_axis = ctype0_up.starts_with("RA")
+        || ctype0_up.starts_with("DEC")
+        || ctype0_up.starts_with("GLON")
+        || ctype0_up.starts_with("GLAT");
+    let cdelt0_abs = if cube.cdelt[0].is_finite() && cube.cdelt[0].abs() > 0.0 {
+        Some(cube.cdelt[0].abs())
+    } else {
+        None
+    };
+    // Nominal angular-diameter distance (10 Mpc) used when converting angular FITS sky axes
+    // (`deg`/`arcmin`/`arcsec`/`rad`) into physical kpc without an explicit distance header.
+    const NOMINAL_ANGULAR_DIST_KPC: f64 = 10_000.0;
+    let box_size_kpc = if let Some(d0) = cdelt0_abs {
+        if cunit0 == "kpc" {
+            (max_dim * d0).clamp(0.1, 10_000.0)
+        } else if cunit0 == "pc" {
+            (max_dim * d0 * 1e-3).clamp(0.1, 10_000.0)
+        } else if cunit0 == "mpc" {
+            (max_dim * d0 * 1e3).clamp(0.1, 10_000.0)
+        } else if cunit0 == "rad" || cunit0 == "radian" || cunit0 == "radians" {
+            (max_dim * d0 * NOMINAL_ANGULAR_DIST_KPC).clamp(0.1, 10_000.0)
+        } else if cunit0 == "deg" || cunit0 == "degree" || cunit0 == "degrees" || (cunit0.is_empty() && is_celestial_axis) {
+            (max_dim * d0.to_radians() * NOMINAL_ANGULAR_DIST_KPC).clamp(0.1, 10_000.0)
+        } else if cunit0 == "arcmin" {
+            (max_dim * (d0 / 60.0).to_radians() * NOMINAL_ANGULAR_DIST_KPC).clamp(0.1, 10_000.0)
+        } else if cunit0 == "arcsec" {
+            (max_dim * (d0 / 3600.0).to_radians() * NOMINAL_ANGULAR_DIST_KPC).clamp(0.1, 10_000.0)
+        } else {
+            100.0
+        }
     } else {
         100.0
     };
@@ -957,11 +1054,15 @@ fn fits_cube_to_gas_snapshot(
     let hi = cube.vmax;
     let span = (hi - lo).max(1e-30);
 
-    // Check if axis 3 is a spectral velocity axis
+    // Check if axis 3 is a spectral velocity or optical redshift axis (`V*`, `FELO*`, `ZOPT*`)
     let ctype2_up = cube.ctype[2].trim().to_ascii_uppercase();
-    let is_vel_axis = ctype2_up.starts_with('V');
+    let is_zopt_axis = ctype2_up.starts_with("ZOPT");
+    let is_vel_axis =
+        ctype2_up.starts_with('V') || ctype2_up.starts_with("FELO") || is_zopt_axis;
     let cunit2_low = cube.cunit[2].trim().to_ascii_lowercase();
-    let vel_to_kms = if cunit2_low == "m/s" || cunit2_low == "m s-1" {
+    let vel_to_kms = if is_zopt_axis {
+        299_792.458
+    } else if cunit2_low == "m/s" || cunit2_low == "m s-1" || cunit2_low == "m/sec" {
         1e-3
     } else {
         1.0
@@ -1047,7 +1148,7 @@ fn fits_cube_to_gas_snapshot(
         meta: SnapshotMeta {
             periodic: false,
             name: display_name,
-            format: SimFormat::CgsBinary,
+            format: SimFormat::FitsCube,
             num_cells,
             redshift: 0.0,
             box_size_kpc,
@@ -1103,6 +1204,8 @@ fn map_sim_code_label(label: &str) -> SimCodeKind {
         SimCodeKind::Gadget4
     } else if low.contains("athena") {
         SimCodeKind::AthenaGrid
+    } else if low.contains("ramses") {
+        SimCodeKind::RamsesAmr
     } else if low.contains("enzo") {
         SimCodeKind::EnzoGrid
     } else if low.contains("fits") {
@@ -1162,6 +1265,165 @@ fn json_usize_3(val: Option<&serde_json::Value>) -> Option<[usize; 3]> {
     ])
 }
 
+#[allow(clippy::too_many_arguments)]
+fn populate_amr_text_inspect(
+    path: &std::path::Path,
+    manifest: &mut cgs_core::io::SimulationManifest,
+    hubble: &mut Option<f64>,
+    time_code: &mut Option<f64>,
+    cycle: &mut Option<u64>,
+    max_level: &mut Option<u32>,
+    root_grid_size: &mut Option<[usize; 3]>,
+    gas_fields: &mut Vec<String>,
+) {
+    let target_file = manifest
+        .shards
+        .first()
+        .map(PathBuf::from)
+        .unwrap_or_else(|| path.to_path_buf());
+    let text = std::fs::read_to_string(&target_file).unwrap_or_default();
+
+    match manifest.sim_code {
+        SimCodeKind::RamsesAmr => {
+            let mut aexp: Option<f64> = None;
+            let mut boxlen: Option<f64> = None;
+            let mut unit_l: Option<f64> = None;
+            let mut levelmin: Option<u32> = None;
+            for line in text.lines() {
+                let Some((k, v)) = line.split_once('=') else {
+                    continue;
+                };
+                let key = k.trim().to_ascii_lowercase();
+                let val_str = v.split_whitespace().next().unwrap_or("");
+                match key.as_str() {
+                    "aexp" => aexp = val_str.parse::<f64>().ok().filter(|x| x.is_finite() && *x > 0.0),
+                    "h0" => {
+                        if let Ok(h0) = val_str.parse::<f64>() {
+                            if h0.is_finite() && h0 > 0.0 {
+                                *hubble = Some(if h0 > 5.0 { h0 / 100.0 } else { h0 });
+                            }
+                        }
+                    }
+                    "boxlen" => boxlen = val_str.parse::<f64>().ok().filter(|x| x.is_finite() && *x > 0.0),
+                    "unit_l" => unit_l = val_str.parse::<f64>().ok().filter(|x| x.is_finite() && *x > 0.0),
+                    "time" => *time_code = val_str.parse::<f64>().ok().filter(|x| x.is_finite()),
+                    "levelmax" => *max_level = val_str.parse::<u32>().ok(),
+                    "levelmin" => levelmin = val_str.parse::<u32>().ok(),
+                    _ => {}
+                }
+            }
+            if let Some(a) = aexp {
+                manifest.redshift = Some(((1.0 / a) - 1.0).max(0.0));
+            }
+            if let (Some(bl), Some(ul)) = (boxlen, unit_l) {
+                let box_kpc = (bl * ul) / cgs_core::universal_import::KPC_CM;
+                if box_kpc.is_finite() && box_kpc > 0.0 {
+                    manifest.box_size_kpc = Some(box_kpc);
+                }
+            }
+            if let Some(lmin) = levelmin.filter(|&l| l <= 16) {
+                let n = 1usize << lmin;
+                *root_grid_size = Some([n, n, n]);
+                if manifest.grid_dims.is_none() {
+                    manifest.grid_dims = *root_grid_size;
+                }
+            }
+            if let Some(dir) = target_file.parent() {
+                if let Ok(desc) = std::fs::read_to_string(dir.join("hydro_file_descriptor.txt")) {
+                    for line in desc.lines() {
+                        if let Some((_, rest)) = line.split_once(':') {
+                            let name = rest.trim().split(',').next().unwrap_or("").trim();
+                            if !name.is_empty() && !gas_fields.iter().any(|f| f == name) {
+                                gas_fields.push(name.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            if gas_fields.is_empty() {
+                gas_fields.extend(
+                    ["density", "velocity_x", "velocity_y", "velocity_z", "pressure", "metallicity"]
+                        .into_iter()
+                        .map(String::from),
+                );
+            }
+        }
+        SimCodeKind::EnzoGrid => {
+            let mut box_mpc_h: Option<f64> = None;
+            for line in text.lines() {
+                let Some((k, v)) = line.split_once('=') else {
+                    continue;
+                };
+                let key = k.trim();
+                let val_str = v.trim();
+                match key {
+                    "CosmologyCurrentRedshift" => {
+                        manifest.redshift = val_str.parse::<f64>().ok().filter(|x| x.is_finite());
+                    }
+                    "CosmologyHubbleConstantNow" => {
+                        *hubble = val_str.parse::<f64>().ok().filter(|x| x.is_finite() && *x > 0.0);
+                    }
+                    "CosmologyComovingBoxSize" => {
+                        box_mpc_h = val_str.parse::<f64>().ok().filter(|x| x.is_finite() && *x > 0.0);
+                    }
+                    "InitialTime" => {
+                        *time_code = val_str.parse::<f64>().ok().filter(|x| x.is_finite());
+                    }
+                    "InitialCycleNumber" => {
+                        *cycle = val_str.parse::<u64>().ok();
+                    }
+                    "MaximumRefinementLevel" => {
+                        *max_level = val_str.parse::<u32>().ok();
+                    }
+                    "TopGridDimensions" => {
+                        let dims: Vec<usize> = val_str
+                            .split_whitespace()
+                            .filter_map(|s| s.parse::<usize>().ok())
+                            .collect();
+                        if dims.len() == 3 {
+                            *root_grid_size = Some([dims[0], dims[1], dims[2]]);
+                            if manifest.grid_dims.is_none() {
+                                manifest.grid_dims = *root_grid_size;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if let Some(bm) = box_mpc_h {
+                let h = hubble.unwrap_or(0.7);
+                let z = manifest.redshift.unwrap_or(0.0).max(0.0);
+                let box_kpc = (bm * 1000.0) / (h * (1.0 + z));
+                if box_kpc.is_finite() && box_kpc > 0.0 {
+                    manifest.box_size_kpc = Some(box_kpc);
+                }
+            }
+            if gas_fields.is_empty() {
+                gas_fields.extend(
+                    [
+                        "Density",
+                        "Temperature",
+                        "TotalEnergy",
+                        "x-velocity",
+                        "y-velocity",
+                        "z-velocity",
+                        "Metal_Density",
+                    ]
+                    .into_iter()
+                    .map(String::from),
+                );
+            }
+        }
+        _ => {}
+    }
+
+    if !gas_fields.is_empty() {
+        let gas_refs: Vec<&str> = gas_fields.iter().map(String::as_str).collect();
+        let table = FieldAliasTable::for_code(manifest.sim_code);
+        manifest.fields = table.discover_fields(&gas_refs);
+    }
+}
+
 fn inspect_simulation_blocking(
     raw_path: &str,
     cache_root: &std::path::Path,
@@ -1209,13 +1471,26 @@ fn inspect_simulation_blocking(
             gas_fields.push("flux".to_string());
         }
         FileFormat::Hdf5 | FileFormat::AmrYt => {
-            // Skip bridge inspect for pure-Rust-identified non-HDF5 AMR outputs (RAMSES / Enzo).
+            // Pure-Rust fast metadata inspection for native text-header AMR outputs (RAMSES / Enzo)
+            // so inspect populates redshift, box size, hubble, levels, and gas_fields without yt.
             let skip_bridge = manifest.format == FileFormat::AmrYt
                 && matches!(manifest.sim_code, SimCodeKind::RamsesAmr | SimCodeKind::EnzoGrid);
-            if !skip_bridge {
+            if skip_bridge {
+                populate_amr_text_inspect(
+                    &path,
+                    &mut manifest,
+                    &mut hubble,
+                    &mut time_code,
+                    &mut cycle,
+                    &mut max_level,
+                    &mut root_grid_size,
+                    &mut gas_fields,
+                );
+            } else {
                 // Enrich pure-Rust shard topology with fast header-only HDF5/Athena++ metadata.
-                // Pass the already-resolved primary shard with `primary_only = true` so Python
-                // skips redundant directory scans and shares cache entries between dir and shard-0.
+                // Start with primary_only = true on shard 0 for speed; if shard 0 is header-only
+                // (no gas fields or zero gas count on a multi-shard set), fall back to full
+                // multi-shard inspection on `&path` with `primary_only = false`.
                 let inspect_target = manifest
                     .shards
                     .first()
@@ -1229,7 +1504,26 @@ fn inspect_simulation_blocking(
                         warnings.push(reason);
                     }
                 }
-                let bridge = run_bridge_inspect(&inspect_target, true);
+                let mut bridge = run_bridge_inspect(&inspect_target, true);
+                if manifest.shard_count > 1 {
+                    let shard0_missing_gas = bridge.as_ref().ok().is_some_and(|bj| {
+                        let empty_fields = bj
+                            .get("gas_fields")
+                            .and_then(|v| v.as_array())
+                            .is_none_or(|a| a.is_empty());
+                        let zero_gas = bj
+                            .get("gas_count")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0)
+                            == 0;
+                        empty_fields || zero_gas
+                    });
+                    if shard0_missing_gas {
+                        if let Ok(full_bridge) = run_bridge_inspect(&path, false) {
+                            bridge = Ok(full_bridge);
+                        }
+                    }
+                }
                 if let Err(e) = &bridge {
                     if manifest.format == FileFormat::Hdf5
                         || is_hdf5_or_athdf_target(&inspect_target)
@@ -1364,8 +1658,7 @@ fn inspect_simulation_blocking(
                         bridge_code.unwrap_or(SimCodeKind::GenericHdf5)
                     };
                     if !gas_refs.is_empty() {
-                        static ALIAS_TABLE: OnceLock<FieldAliasTable> = OnceLock::new();
-                        let table = ALIAS_TABLE.get_or_init(FieldAliasTable::new);
+                        let table = FieldAliasTable::for_code(manifest.sim_code);
                         manifest.fields = table.discover_fields(&gas_refs);
                     }
                     if manifest.part_types.gas == 0 {
@@ -1465,11 +1758,14 @@ fn open_simulation_blocking(
     if clean.is_empty() {
         return Err("Missing 'path' parameter".to_string());
     }
+    if subvolume.max_cells == Some(0) {
+        return Err("max_cells must be >= 1 (got 0)".to_string());
+    }
     let filter = subvolume.sanitized();
 
     // 1. Instant built-in synthetic presets
     if let Some(preset_snap) = GasSnapshot::load_preset(&clean, filter.max_cells) {
-        let (final_snap, stats) = if filter.radius_kpc.is_some() {
+        let (final_snap, stats) = if filter.radius_kpc.is_some() || filter.center_kpc.is_some() {
             filter_snapshot_subvolume(&preset_snap, &filter)
         } else {
             let n = preset_snap.len();
@@ -1534,7 +1830,7 @@ fn open_simulation_blocking(
             let dims = [cube.nx, cube.ny, cube.nz];
             let raw_voxels = cube.nx.saturating_mul(cube.ny).saturating_mul(cube.nz);
             let snap = fits_cube_to_gas_snapshot(&cube, &shard_set.display_name, filter.max_cells);
-            let (snap, stats) = if filter.radius_kpc.is_some() {
+            let (snap, stats) = if filter.radius_kpc.is_some() || filter.center_kpc.is_some() {
                 filter_snapshot_subvolume(&snap, &filter)
             } else {
                 let loaded = snap.len();
@@ -2541,6 +2837,136 @@ if "--inspect-daemon" in sys.argv:
             assert!(entry["has_gas_coverage"].is_boolean());
             assert!(entry["censored_ions"].is_array());
         }
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_map_sim_code_label_includes_ramses() {
+        assert_eq!(map_sim_code_label("RAMSES"), SimCodeKind::RamsesAmr);
+        assert_eq!(map_sim_code_label("ramses_amr"), SimCodeKind::RamsesAmr);
+    }
+
+    #[test]
+    fn test_fits_cube_exempt_from_eeos_and_supports_angular_and_zopt() {
+        let mut cube = FitsCube3D {
+            nx: 4,
+            ny: 4,
+            nz: 4,
+            data: (0..64).map(|i| 1.0 + (i as f32) * 10.0).collect(),
+            vmin: 1.0,
+            vmax: 631.0,
+            finite_count: 64,
+            ctype: ["RA---TAN".into(), "DEC--TAN".into(), "ZOPT".into()],
+            cunit: ["arcsec".into(), "arcsec".into(), "".into()],
+            crval: [0.0, 0.0, 0.001],
+            crpix: [1.0, 1.0, 1.0],
+            cdelt: [10.0, 10.0, 0.0001],
+            cd_matrix: [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]],
+            unit: "Jy/beam".into(),
+            object: "DenseFits".into(),
+            telescope: String::new(),
+            rest_freq_hz: None,
+            rest_wav_m: None,
+            err_data: None,
+            dq_data: None,
+            wcs_tab_wave: None,
+        };
+        let mut snap = fits_cube_to_gas_snapshot(&cube, "dense", None);
+        assert_eq!(snap.meta.format, SimFormat::FitsCube);
+        assert!(!snap.meta.format.uses_eeos());
+        // Angular CUNIT1="arcsec" should produce a physical box size != default 100.0 kpc
+        assert!((snap.meta.box_size_kpc - 100.0).abs() > 1.0);
+        // ZOPT axis should produce non-zero velocity dispersion across z slices
+        let vz_min = snap.vz_kms.iter().copied().fold(f32::INFINITY, f32::min);
+        let vz_max = snap.vz_kms.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        assert!(vz_max - vz_min > 50.0, "expected ZOPT velocity span > 50 km/s, got {vz_min}..{vz_max}");
+
+        // Force high densities (nh >= 0.1) and high temperatures (> 1000 K), then run
+        // filter_snapshot_subvolume with radius_kpc = Some(...) and verify temperatures are NOT clamped!
+        for i in 0..snap.len() {
+            snap.nh_cm3[i] = 1.0;
+            snap.temp_k[i] = 5.0e5;
+        }
+        let filter = SubvolumeFilter {
+            center_kpc: Some([0.0, 0.0, 0.0]),
+            radius_kpc: Some(1_000.0),
+            max_cells: None,
+        };
+        let (filtered, _stats) = filter_snapshot_subvolume(&snap, &filter);
+        assert_eq!(filtered.len(), snap.len());
+        assert!(
+            filtered.temp_k.iter().all(|&t| (t - 5.0e5).abs() < 1.0),
+            "FITS cubes must NOT be eEOS-clamped to 1000 K when radius_kpc is Some"
+        );
+
+        // Also check FELO spectral axis
+        cube.ctype[2] = "FELO-HEL".into();
+        cube.cunit[2] = "m/s".into();
+        cube.crval[2] = 0.0;
+        cube.cdelt[2] = 20_000.0; // 20 km/s per channel
+        let felo_snap = fits_cube_to_gas_snapshot(&cube, "felo", None);
+        let fv_min = felo_snap.vz_kms.iter().copied().fold(f32::INFINITY, f32::min);
+        let fv_max = felo_snap.vz_kms.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+        assert!((fv_max - fv_min - 60.0).abs() < 1.0, "expected FELO span ~60 km/s, got {fv_min}..{fv_max}");
+    }
+
+    #[test]
+    fn test_open_simulation_rejects_max_cells_zero() {
+        let tmp_dir = crate::test_temp::unique_test_dir("cgs-max-cells-zero");
+        let state = AppState::new(tmp_dir.join("ui"), tmp_dir.clone());
+        let filter = SubvolumeFilter {
+            center_kpc: None,
+            radius_kpc: None,
+            max_cells: Some(0),
+        };
+        let err = open_simulation_blocking(&state, "demo-cgm".to_string(), filter, None)
+            .expect_err("max_cells = 0 must be rejected");
+        assert!(err.contains("max_cells"), "unexpected error: {err}");
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_ramses_inspect_populates_metadata_and_fields() {
+        let tmp_dir = crate::test_temp::unique_test_dir("cgs-ramses-inspect");
+        let out_dir = tmp_dir.join("output_00080");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        let info_path = out_dir.join("info_00080.txt");
+        std::fs::write(
+            &info_path,
+            "ncpu        =        4\n\
+             ndim        =        3\n\
+             levelmin    =        6\n\
+             levelmax    =       12\n\
+             boxlen      =  1.000000000000000E+00\n\
+             time        =  1.234000000000000E-01\n\
+             aexp        =  5.000000000000000E-01\n\
+             H0          =  7.000000000000000E+01\n\
+             unit_l      =  3.085677581491367E+23\n",
+        )
+        .unwrap();
+        std::fs::write(
+            out_dir.join("hydro_file_descriptor.txt"),
+            "nvar        = 5\n\
+             variable # 1: density\n\
+             variable # 2: velocity_x\n\
+             variable # 3: velocity_y\n\
+             variable # 4: velocity_z\n\
+             variable # 5: thermal_pressure\n",
+        )
+        .unwrap();
+
+        let resp = inspect_simulation_blocking(out_dir.to_str().unwrap(), &tmp_dir)
+            .expect("RAMSES inspect should succeed");
+        assert_eq!(resp.manifest.sim_code, SimCodeKind::RamsesAmr);
+        assert!((resp.manifest.redshift.unwrap() - 1.0).abs() < 1e-6);
+        assert!((resp.hubble.unwrap() - 0.7).abs() < 1e-6);
+        assert!((resp.manifest.box_size_kpc.unwrap() - 100.0).abs() < 1e-3);
+        assert_eq!(resp.max_level, Some(12));
+        assert_eq!(resp.root_grid_size, Some([64, 64, 64]));
+        assert!(resp.gas_fields.contains(&"density".to_string()));
+        assert!(resp.gas_fields.contains(&"thermal_pressure".to_string()));
+        assert!(!resp.manifest.fields.is_empty());
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
