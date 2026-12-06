@@ -548,6 +548,31 @@ pub(crate) async fn invoke_rt_worker(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     crate::security::prepare_isolated_subprocess(&mut cmd);
+    cmd.env_clear();
+    for var in [
+        "PATH",
+        "HOME",
+        "USER",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "LANG",
+        "LC_ALL",
+        "VIRTUAL_ENV",
+        "CONDA_PREFIX",
+        "PYTHONPATH",
+        "PYTHONHOME",
+        "CLOUDY_DATA_PATH",
+        "LD_LIBRARY_PATH",
+        "DYLD_LIBRARY_PATH",
+        "SYSTEMROOT",
+        "WINDIR",
+    ] {
+        if let Some(val) = std::env::var_os(var) {
+            cmd.env(var, val);
+        }
+    }
+    cmd.env("MPLBACKEND", "Agg");
     crate::envs::isolate_managed_python(&mut cmd, group);
 
     let mut child = cmd.spawn().map_err(|e| {
@@ -645,7 +670,7 @@ pub(crate) async fn invoke_rt_worker(
 fn read_confined_input_file(raw_path: &str, cache_dir: &Path) -> Result<String, (StatusCode, String)> {
     let roots = security::allowed_data_roots(Some(cache_dir), true);
     let canonical = security::validate_confined_local_path(raw_path, &roots, true)
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        .map_err(|e| (StatusCode::FORBIDDEN, e))?;
 
     let label = security::sanitized_path_label(&canonical);
     let ext = canonical
@@ -1309,7 +1334,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 
         // 3. Upload observed lines CSV via /api/upstream-rt/upload-input
         let upload_req = serde_json::json!({
