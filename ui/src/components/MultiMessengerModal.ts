@@ -1295,7 +1295,7 @@ export class MultiMessengerModal {
     canvas.setAttribute(
       'aria-label',
       `${spec.instrument_label} (${spec.fwhm_ev.toFixed(1)} eV) spectrum of ${spec.line_label}, ` +
-        `peak ${formatSci(yPeak, 2)} erg s^-1 keV^-1, v_bulk ${formatSignedVel(spec.recovered_v_bulk_kms)}, ` +
+        `peak ${formatSci(yPeak, 2)} erg s⁻¹ keV⁻¹, v_bulk ${formatSignedVel(spec.recovered_v_bulk_kms)}, ` +
         `sigma_turb ${spec.recovered_sigma_turb_kms.toFixed(1)} km/s, T_sl ${spec.t_sl_kev.toFixed(2)} keV`,
     );
 
@@ -1454,9 +1454,10 @@ export class MultiMessengerModal {
     ctx.rotate(-Math.PI / 2);
     ctx.font = `600 9.5px ${UI_SANS}`;
     ctx.fillStyle = isLight ? '#1e293b' : '#cbd5e1';
-    ctx.textAlign = 'center';
-    ctx.textBaseline = 'middle';
-    ctx.fillText('L_E [erg s⁻¹ keV⁻¹]', 0, 0);
+    drawMathText(ctx, 'L_E [erg s⁻¹ keV⁻¹]', 0, 0, {
+      align: 'center',
+      baseline: 'middle',
+    });
     ctx.restore();
 
     // Compact legend in top-left + physical peak label in top-right of plot
