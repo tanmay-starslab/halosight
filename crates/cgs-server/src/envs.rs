@@ -160,6 +160,8 @@ const TOOLKIT_GROUPS: &[(&str, &str)] = &[
     ("trident-yt", "cgm"),
     ("salsa", "cgm"),
     ("osyris", "cgm"),
+    ("ramses", "cgm"),
+    ("pymses", "cgm"),
     ("swiftsimio", "cgm"),
     ("pynbody", "cgm"),
     ("pynbody-tangos", "cgm"),
