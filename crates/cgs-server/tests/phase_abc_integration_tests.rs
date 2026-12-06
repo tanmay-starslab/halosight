@@ -160,13 +160,15 @@ async fn phase_abc_all_eleven_endpoints_return_valid_200_json_contracts() {
         StatusCode::OK,
         "/api/upstream-spec/status failed: {spec}"
     );
-    assert_eq!(spec["total_packages_count"], 6);
+    assert_eq!(spec["total_packages_count"], 8);
     for pkg in [
         "trident",
         "linetools",
         "VoigtFit",
         "rbcodes",
         "pyigm",
+        "specutils",
+        "salsa",
         "astropy",
     ] {
         assert!(
