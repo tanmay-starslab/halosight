@@ -1713,7 +1713,8 @@ pub struct AutoDeblendRequest {
     pub lsf: Option<crate::cos_lsf::CosLsf>,
     /// Also test the no-absorption model ($k = 0$, $\mathrm{BIC} = \chi^2_0$) and return zero
     /// components when one component does not lower the BIC by `delta_bic_threshold`.
-    #[serde(default)]
+    /// Defaults to `true` so blind/automated invocations do not force a Voigt component onto noise.
+    #[serde(default = "default_null_test")]
     pub null_test: bool,
 }
 
@@ -1725,6 +1726,9 @@ fn default_max_bic_components() -> usize {
 }
 fn default_delta_bic_threshold() -> f64 {
     DEFAULT_DELTA_BIC_THRESHOLD
+}
+fn default_null_test() -> bool {
+    true
 }
 
 /// One point on the $\mathrm{BIC}(k)$ vs $N_{\rm comp}$ model-selection curve.
@@ -1754,6 +1758,10 @@ pub struct DeblendedComponent {
     /// Rest-frame equivalent width of this component in the primary transition [mÅ].
     pub ew_rest_ma: f64,
     pub ew_rest_err_ma: f64,
+    /// True when all fitted transitions for this component are optically thick/saturated
+    /// (and not damped), so `log10_n_cm2` should be treated as a lower limit.
+    #[serde(default)]
+    pub is_saturated: bool,
 }
 
 /// Complete output of automatic BIC multi-component Voigt deblending.
@@ -2245,6 +2253,28 @@ pub fn auto_deblend_voigt(req: &AutoDeblendRequest) -> Result<AutoDeblendResult,
         let frac_err = (c.log_n_err_dex * std::f64::consts::LN_10).clamp(0.01, 0.85);
         let ew_rest_err_ma = (ew_rest_ma * frac_err).max(0.5);
 
+        // Flag component as saturated lower limit when all fitted transitions are optically
+        // thick (line-centre tau0 >= 5 or core flux < 0.05) and not in the damped wing regime.
+        let is_saturated = c.log10_n_cm2 < 19.0
+            && !best.transitions.is_empty()
+            && best.transitions.iter().all(|tr| {
+                let tau0 = (1.4975e-15 * 10_f64.powf(c.log10_n_cm2) * tr.f_osc * tr.lambda_rest_a)
+                    / c.b_kms.max(1e-3);
+                let min_core_f = tr
+                    .component_fluxes
+                    .get(src_idx)
+                    .map(|cf| {
+                        tr.vel_kms
+                            .iter()
+                            .zip(cf.iter())
+                            .filter(|(&v, _)| (v - c.v_center_kms).abs() <= c.b_kms.max(5.0))
+                            .map(|(_, &f)| f)
+                            .fold(f64::INFINITY, f64::min)
+                    })
+                    .unwrap_or(f64::INFINITY);
+                tau0 >= 5.0 || min_core_f < 0.05
+            });
+
         deblended_comps.push(DeblendedComponent {
             index: out_idx + 1,
             z_comp,
@@ -2256,6 +2286,7 @@ pub fn auto_deblend_voigt(req: &AutoDeblendRequest) -> Result<AutoDeblendResult,
             b_err_kms: c.b_err_kms,
             ew_rest_ma,
             ew_rest_err_ma,
+            is_saturated,
         });
     }
 
@@ -2834,7 +2865,7 @@ pub fn run_blind_finder(req: &BlindFindRequest) -> Result<BlindFindResult, Strin
                 object_name: Some(object_name.clone()),
                 transitions: Vec::new(),
                 lsf: None,
-                null_test: false,
+                null_test: true,
             })
             .ok()
         } else {
