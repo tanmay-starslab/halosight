@@ -39,6 +39,7 @@ class BackendSpec:
     env_var: str | None = None
     env_vars: tuple[str, ...] = ()
     dist_names: tuple[str, ...] = ()
+    alt_import_names: tuple[str, ...] = ()
     min_version: str = "0.1.0"
     supported_extensions: tuple[str, ...] = (".fits", ".hdf5", ".h5", ".dat", ".csv")
 
@@ -565,6 +566,8 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         install_cmd="pip install camb classy",
         upgrade_cmd="pip install --upgrade camb classy",
         mamba_cmd="mamba install -c conda-forge camb classy",
+        dist_names=("camb", "classy"),
+        alt_import_names=("classy",),
         min_version="1.5.0",
         supported_extensions=(".dat", ".csv", ".hdf5"),
     ),
@@ -614,11 +617,14 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         name="THOR",
         category="Cosmology & Exoplanets",
         import_name="thor",
-        pip_package="thor-orbit",
-        install_cmd="No pip package: install THOR from its source release",
-        upgrade_cmd="No pip package: install THOR from its source release",
-        mamba_cmd="No pip package: install THOR from its source release",
-        dist_names=("thor-orbit", "thor"),
+        pip_package="thor",
+        install_cmd="No pip package: build THOR from source (https://github.com/cbyrohl/thor)",
+        upgrade_cmd="No pip package: build THOR from source (https://github.com/cbyrohl/thor)",
+        mamba_cmd="No pip package: build THOR from source (https://github.com/cbyrohl/thor)",
+        kind="binary",
+        binary_names=("thor",),
+        env_var="THOR_EXE",
+        dist_names=("thor",),
         min_version="1.0.0",
         supported_extensions=(".fits", ".hdf5", ".h5", ".dat", ".csv"),
     ),
@@ -882,10 +888,16 @@ def probe_spec(spec: BackendSpec) -> dict[str, Any]:
             except Exception:
                 pass
     else:
-        try:
-            found_spec = importlib.util.find_spec(spec.import_name)
-        except Exception:
-            found_spec = None
+        found_spec = None
+        for mod_name in (spec.import_name, *spec.alt_import_names):
+            if not mod_name:
+                continue
+            try:
+                found_spec = importlib.util.find_spec(mod_name)
+            except Exception:
+                found_spec = None
+            if found_spec is not None:
+                break
         if found_spec is not None:
             installed = True
             version = _lookup_dist_version(spec) or "installed"
