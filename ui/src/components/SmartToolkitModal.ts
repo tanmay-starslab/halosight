@@ -310,6 +310,7 @@ export class SmartToolkitModal {
   private readonly cb: SmartToolkitModalCallbacks;
   private overlay: HTMLDivElement | null = null;
   private dialog: HTMLDivElement | null = null;
+  private previousFocus: HTMLElement | null = null;
   private isOpenState = false;
   private isPopout = false;
   private activeTab: SmartTab = 'sed';
@@ -365,6 +366,11 @@ export class SmartToolkitModal {
       this.syncUploadUi();
       this.renderEngineBadge();
     }
+    const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    this.previousFocus =
+      active && active !== document.body && active !== document.documentElement && !this.dialog.contains(active)
+        ? active
+        : null;
     this.isOpenState = true;
     this.overlay.classList.toggle('sm-tk-popout', this.isPopout);
     this.overlay.classList.add('open');
@@ -398,7 +404,16 @@ export class SmartToolkitModal {
       this.overlay.classList.remove('open');
       this.overlay.setAttribute('aria-hidden', 'true');
     }
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: false });
+    if (
+      this.previousFocus &&
+      this.previousFocus !== document.body &&
+      this.previousFocus !== document.documentElement &&
+      document.contains(this.previousFocus)
+    ) {
+      this.previousFocus.focus();
+    }
+    this.previousFocus = null;
     uisfx.play('popover-close');
   }
 

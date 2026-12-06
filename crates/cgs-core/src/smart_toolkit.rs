@@ -2473,26 +2473,28 @@ mod tests {
 
     #[test]
     fn generate_run_smart_py_parses_in_python_with_edge_case_bands() {
-        let mut req = SmartToolkitRequest::default();
-        req.n_walkers = 8;
-        req.n_steps = 100;
-        req.photometry = [
-            ("F090W", 0.902),
-            ("F150W", 1.501),
-            ("F277W", 2.762),
-            ("F444W", 4.421),
-            ("F770W", 7.639),
-            ("BAND \"quoted\" 'test'", 15.0),
-        ]
-        .iter()
-        .map(|(b, w)| SmartPhotometryInput {
-            band: (*b).to_string(),
-            flux_ujy: 10.0,
-            err_ujy: 1.0,
-            wavelength_um: Some(*w),
-            instrument: Some("Custom".to_string()),
-        })
-        .collect();
+        let req = SmartToolkitRequest {
+            n_walkers: 8,
+            n_steps: 100,
+            photometry: [
+                ("F090W", 0.902),
+                ("F150W", 1.501),
+                ("F277W", 2.762),
+                ("F444W", 4.421),
+                ("F770W", 7.639),
+                ("BAND \"quoted\" 'test'", 15.0),
+            ]
+            .iter()
+            .map(|(b, w)| SmartPhotometryInput {
+                band: (*b).to_string(),
+                flux_ujy: 10.0,
+                err_ujy: 1.0,
+                wavelength_um: Some(*w),
+                instrument: Some("Custom".to_string()),
+            })
+            .collect(),
+            ..Default::default()
+        };
         let res = run_smart_toolkit(&req).expect("smart run with quoted band");
         let py_check = Command::new("python3")
             .args([
