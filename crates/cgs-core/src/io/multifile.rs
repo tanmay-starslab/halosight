@@ -2683,8 +2683,7 @@ fn load_hdf5_subvolume_impl(
         path,
         &clean,
         bbox,
-        cull_plan.as_ref(),
-        shards_total,
+        cull_plan.as_ref().map(|p| (p, shards_total)),
         defer_star_hsml,
     );
 
@@ -2936,8 +2935,7 @@ fn subvolume_bridge_command(
     path: &Path,
     clean: &SubvolumeFilter,
     bbox: Option<[f64; 6]>,
-    cull_plan: Option<&BrickCullPlan>,
-    shards_total: usize,
+    cull: Option<(&BrickCullPlan, usize)>,
     defer_star_hsml: Option<&Path>,
 ) -> (Command, Option<TempBrickRangesFile>) {
     let mut cmd = Command::new(python);
@@ -2956,7 +2954,8 @@ fn subvolume_bridge_command(
     if let Some(cap) = clean.max_cells {
         cmd.arg("--max-cells").arg(cap.to_string());
     }
-    let guard = cull_plan.and_then(|plan| attach_brick_cull_args(&mut cmd, plan, shards_total));
+    let guard =
+        cull.and_then(|(plan, shards_total)| attach_brick_cull_args(&mut cmd, plan, shards_total));
     if let Some(npy) = defer_star_hsml {
         cmd.arg("--defer-star-hsml").arg(npy);
     }
@@ -3039,7 +3038,6 @@ mod tests {
             &filter,
             None,
             None,
-            1,
             Some(Path::new("stars.npy")),
         );
         let args: Vec<_> = cmd
@@ -3959,8 +3957,7 @@ mod tests {
             Path::new("snap.hdf5"),
             &filter,
             None,
-            Some(&plan),
-            32,
+            Some((&plan, 32)),
             None,
         );
         let args: Vec<String> = cmd
