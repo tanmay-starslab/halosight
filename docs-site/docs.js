@@ -483,9 +483,19 @@
     if (!target) return;
     closeSearchResults(false);
     target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    if (typeof target.getAttribute === 'function' && target.getAttribute('tabindex') === null) {
+      target.setAttribute('tabindex', '-1');
+    }
+    if (typeof target.focus === 'function') {
+      try {
+        target.focus({ preventScroll: true });
+      } catch (_) {
+        target.focus();
+      }
+    }
     if (window.history && window.history.replaceState) {
       window.history.replaceState(
-        null,
+        window.history.state || null,
         '',
         `${window.location.pathname}${window.location.search}#${id}`,
       );

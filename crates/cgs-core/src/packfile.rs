@@ -379,14 +379,14 @@ fn checked_voxel_count(dims: [u32; 3]) -> Result<u64, PackfileError> {
 }
 
 fn expected_raw_len_for_typed(dtype: PackDtype, dims: [u32; 3]) -> Result<Option<u64>, PackfileError> {
-    if dtype == PackDtype::Bytes {
-        return Ok(None);
-    }
     if dims[0] == 0 || dims[1] == 0 || dims[2] == 0 {
         return Err(PackfileError::DimensionMismatch(format!(
-            "typed volume dtype {:?} requires non-zero dims, got {:?}",
+            "dtype {:?} requires non-zero dims, got {:?}",
             dtype, dims
         )));
+    }
+    if dtype == PackDtype::Bytes {
+        return Ok(None);
     }
     let count = checked_voxel_count(dims)?;
     let bytes = count
@@ -561,6 +561,7 @@ fn parse_and_validate_toc(
             level,
             field,
         };
+        key.validate()?;
 
         // Enforce strict ascending sort order (guarantees O(log N) binary search and uniqueness).
         if let Some(prev) = entries.last() {
@@ -2316,5 +2317,95 @@ with pack.PackReader(sys.argv[2]) as r:
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn r24_parse_toc_rejects_nul_keys_and_bytes_zero_dims_on_read() {
+        fn build_raw_pack(entry: PackTocEntry, payload: &[u8]) -> Vec<u8> {
+            let toc = serialize_toc(&[entry]);
+            let toc_offset = PACKFILE_HEADER_SIZE + payload.len() as u64;
+            let header = PackfileHeader {
+                version: PACKFILE_VERSION,
+                flags: 0,
+                entry_count: 1,
+                toc_offset,
+                toc_len: toc.len() as u64,
+                toc_crc32: crc32_ieee(&toc),
+            };
+            let mut out = Vec::new();
+            out.extend_from_slice(&encode_header(&header));
+            out.extend_from_slice(payload);
+            out.extend_from_slice(&toc);
+            out
+        }
+
+        // 1. NUL byte in object_id rejected on read
+        let nul_obj_pack = build_raw_pack(
+            PackTocEntry {
+                key: PackKey::new("bad\0obj", 0, "density"),
+                codec: CompressionCodec::None,
+                dtype: PackDtype::U8,
+                dims: [1, 1, 1],
+                offset: PACKFILE_HEADER_SIZE,
+                compressed_len: 1,
+                raw_len: 1,
+                crc32: crc32_ieee(&[7]),
+            },
+            &[7],
+        );
+        let err = PackfileReader::from_reader(Cursor::new(nul_obj_pack))
+            .err()
+            .expect("expected InvalidKey for NUL object_id on read");
+        assert!(matches!(err, PackfileError::InvalidKey(_)), "got {err:?}");
+
+        // 2. NUL byte in field rejected on read
+        let nul_fld_pack = build_raw_pack(
+            PackTocEntry {
+                key: PackKey::new("halo-0", 0, "dens\0ity"),
+                codec: CompressionCodec::None,
+                dtype: PackDtype::U8,
+                dims: [1, 1, 1],
+                offset: PACKFILE_HEADER_SIZE,
+                compressed_len: 1,
+                raw_len: 1,
+                crc32: crc32_ieee(&[7]),
+            },
+            &[7],
+        );
+        let err = PackfileReader::from_reader(Cursor::new(nul_fld_pack))
+            .err()
+            .expect("expected InvalidKey for NUL field on read");
+        assert!(matches!(err, PackfileError::InvalidKey(_)), "got {err:?}");
+
+        // 3. Zero dims on PackDtype::Bytes rejected on read and write
+        let zero_bytes_pack = build_raw_pack(
+            PackTocEntry {
+                key: PackKey::new("halo-0", 0, "rgba"),
+                codec: CompressionCodec::None,
+                dtype: PackDtype::Bytes,
+                dims: [0, 2, 2],
+                offset: PACKFILE_HEADER_SIZE,
+                compressed_len: 4,
+                raw_len: 4,
+                crc32: crc32_ieee(&[1, 2, 3, 4]),
+            },
+            &[1, 2, 3, 4],
+        );
+        let err = PackfileReader::from_reader(Cursor::new(zero_bytes_pack))
+            .err()
+            .expect("expected DimensionMismatch for Bytes zero dims on read");
+        assert!(matches!(err, PackfileError::DimensionMismatch(_)), "got {err:?}");
+
+        let mut writer = PackfileWriter::new(Cursor::new(Vec::new())).unwrap();
+        let write_err = writer
+            .write_typed_entry(
+                PackKey::new("halo-0", 0, "rgba"),
+                PackDtype::Bytes,
+                [2, 0, 2],
+                &[1, 2, 3, 4],
+                CompressionCodec::None,
+            )
+            .unwrap_err();
+        assert!(matches!(write_err, PackfileError::DimensionMismatch(_)), "got {write_err:?}");
     }
 }
