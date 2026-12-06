@@ -1650,10 +1650,12 @@ fn toolkit_27_bagpipes_mass_conservation_and_cosmology_scaling() {
 fn toolkit_28_cloudy_ionization_parameter_and_cooling_scaling() {
     use cgs_core::cloudy_toolkit::{run_cloudy_toolkit, CloudyToolkitRequest};
 
-    let mut req_dense = CloudyToolkitRequest::default();
-    req_dense.log_nh = -1.0;
-    req_dense.log_z_sun = -2.0;
-    req_dense.log_t_eval = 5.0;
+    let req_dense = CloudyToolkitRequest {
+        log_nh: -1.0,
+        log_z_sun: -2.0,
+        log_t_eval: 5.0,
+        ..Default::default()
+    };
     let res_dense = run_cloudy_toolkit(&req_dense);
 
     let mut req_diffuse = req_dense.clone();
@@ -1685,8 +1687,10 @@ fn toolkit_29_colossus_flatness_hmf_and_concentration_scaling() {
         ColossusToolkitRequest,
     };
 
-    let mut req_z0 = ColossusToolkitRequest::default();
-    req_z0.redshift = 0.0;
+    let req_z0 = ColossusToolkitRequest {
+        redshift: 0.0,
+        ..Default::default()
+    };
     let res_z0 = run_colossus_toolkit(&req_z0).expect("colossus z=0");
     assert_rel_close(
         "colossus flat omega_m + omega_lambda",
@@ -1718,11 +1722,16 @@ fn toolkit_29_colossus_flatness_hmf_and_concentration_scaling() {
 #[test]
 fn toolkit_30_eazy_sextractor_pz_normalization_and_threshold_scaling() {
     use cgs_core::eazy_sextractor_toolkit::{
-        run_eazy_sextractor_toolkit, EazySextractorRequest,
+        run_eazy_sextractor_toolkit, EazySextractorRequest, SextractorRequest,
     };
 
-    let mut req_lo = EazySextractorRequest::default();
-    req_lo.sextractor.detect_thresh = 2.0;
+    let req_lo = EazySextractorRequest {
+        sextractor: SextractorRequest {
+            detect_thresh: 2.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
     let res_lo = run_eazy_sextractor_toolkit(&req_lo);
     assert_rel_close("eazy pz_integral", res_lo.eazy.pz_integral, 1.0, 0.05);
     assert!(res_lo.eazy.z_16 <= res_lo.eazy.z_med && res_lo.eazy.z_med <= res_lo.eazy.z_84);
@@ -1764,11 +1773,13 @@ fn toolkit_31_emcee_dynesty_convergence_and_sample_scaling() {
 fn toolkit_32_enzo_grackle_free_fall_and_metallicity_cooling() {
     use cgs_core::enzo_grackle_toolkit::{run_enzo_grackle_toolkit, EnzoGrackleRequest};
 
-    let mut req_prim = EnzoGrackleRequest::default();
-    req_prim.log10_nh_cm3 = 0.0;
-    req_prim.temperature_k = 1.0e5;
-    req_prim.log10_z_solar = -6.0;
-    req_prim.metal_cooling = false;
+    let req_prim = EnzoGrackleRequest {
+        log10_nh_cm3: 0.0,
+        temperature_k: 1.0e5,
+        log10_z_solar: -6.0,
+        metal_cooling: false,
+        ..Default::default()
+    };
     let res_prim = run_enzo_grackle_toolkit(&req_prim).expect("grackle primordial");
 
     // +2 dex in density -> t_ff drops by 10x (t_ff ~ n_H^-1/2)
@@ -1865,8 +1876,10 @@ fn toolkit_34_halotools_hod_conservation_and_nfw_fourier_limit() {
 fn toolkit_35_lenstronomy_einstein_mass_scaling_and_magnification() {
     use cgs_core::lenstronomy_toolkit::{run_lenstronomy_toolkit, LenstronomyToolkitRequest};
 
-    let mut req_1 = LenstronomyToolkitRequest::default();
-    req_1.theta_e_arcsec = 1.0;
+    let req_1 = LenstronomyToolkitRequest {
+        theta_e_arcsec: 1.0,
+        ..Default::default()
+    };
     let res_1 = run_lenstronomy_toolkit(&req_1).expect("lenstronomy theta_E=1");
 
     let mut req_2 = req_1.clone();
@@ -1955,10 +1968,12 @@ fn toolkit_37_phoebe_kepler_roche_and_mass_conservation() {
 fn toolkit_38_ppxf_synthetic_losvd_kinematics_recovery() {
     use cgs_core::ppxf_toolkit::{run_ppxf_fit, PpxfFitRequest};
 
-    let mut req = PpxfFitRequest::default();
-    req.true_v_kms = Some(140.0);
-    req.true_sigma_kms = Some(185.0);
-    req.snr = Some(80.0);
+    let req = PpxfFitRequest {
+        true_v_kms: Some(140.0),
+        true_sigma_kms: Some(185.0),
+        snr: Some(80.0),
+        ..Default::default()
+    };
     let res = run_ppxf_fit(&req).expect("ppxf fit");
 
     assert!((res.stellar.v_kms - 140.0).abs() < 20.0, "got v={}", res.stellar.v_kms);
@@ -2072,11 +2087,13 @@ fn toolkit_42_radex_population_conservation_and_thermal_excitation() {
 fn toolkit_43_ramses_dynamic_range_and_comoving_scaling() {
     use cgs_core::ramses_toolkit::{run_ramses_toolkit, RamsesToolkitRequest};
 
-    let mut req_z0 = RamsesToolkitRequest::default();
-    req_z0.cosmo_enabled = Some(true);
-    req_z0.redshift = 0.0;
-    req_z0.levelmin = 8;
-    req_z0.levelmax = 12;
+    let req_z0 = RamsesToolkitRequest {
+        cosmo_enabled: Some(true),
+        redshift: 0.0,
+        levelmin: 8,
+        levelmax: 12,
+        ..Default::default()
+    };
     let res_z0 = run_ramses_toolkit(&req_z0).expect("ramses z=0");
     assert_eq!(res_z0.summary.dynamic_range, 1u64 << (req_z0.levelmax - req_z0.levelmin));
 
@@ -2108,12 +2125,14 @@ fn toolkit_44_rebound_symplectic_energy_and_angmom_conservation() {
         run_rebound_toolkit, ReboundIntegrator, ReboundPresetId, ReboundToolkitRequest,
     };
 
-    let mut req = ReboundToolkitRequest::default();
-    req.preset = ReboundPresetId::SolarSystemGiants;
-    req.integrator = ReboundIntegrator::Whfast;
-    req.dt = 0.05;
-    req.t_end = 25.0;
-    req.n_samples = 100;
+    let req = ReboundToolkitRequest {
+        preset: ReboundPresetId::SolarSystemGiants,
+        integrator: ReboundIntegrator::Whfast,
+        dt: 0.05,
+        t_end: 25.0,
+        n_samples: 100,
+        ..Default::default()
+    };
     let res = run_rebound_toolkit(&req);
     assert!(res.diagnostics.max_rel_energy_error < 1e-4);
     assert!(res.diagnostics.max_rel_angmom_error < 1e-6);
@@ -2145,7 +2164,7 @@ fn toolkit_45_vpfit_thermal_turbulent_quadrature_and_fit() {
     let res = evaluate_vpfit_studio(&VpfitRequest::default()).expect("vpfit default");
     assert_finite("vpfit chi2_red", res.chi2_red);
     assert!(!res.ion_spectra.is_empty());
-    assert!(res.ion_spectra[0].flux_model.iter().all(|&f| f.is_finite() && f >= -1e-6 && f <= 1.05));
+    assert!(res.ion_spectra[0].flux_model.iter().all(|&f| (-1e-6..=1.05).contains(&f)));
 }
 
 // ============================================================================
@@ -2161,9 +2180,11 @@ fn toolkit_46_xspec_absorption_monotonicity_and_exposure_scaling() {
     assert!(phabs_transmission(5.0, 1.0) > phabs_transmission(0.5, 1.0));
     assert!(phabs_transmission(1.0, 0.01) > phabs_transmission(1.0, 5.0));
 
-    let mut req_lo = XspecToolkitRequest::default();
-    req_lo.preset = Some(XspecPreset::SeyfertAgn);
-    req_lo.exposure_ks = Some(25.0);
+    let req_lo = XspecToolkitRequest {
+        preset: Some(XspecPreset::SeyfertAgn),
+        exposure_ks: Some(25.0),
+        ..Default::default()
+    };
     let res_lo = run_xspec_toolkit(&req_lo).expect("xspec 25ks");
 
     let mut req_hi = req_lo.clone();
