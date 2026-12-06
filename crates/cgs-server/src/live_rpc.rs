@@ -298,19 +298,39 @@ pub struct LiveWsQuery {
     pub token: Option<String>,
 }
 
-/// Constant-time string comparison for bearer/query/cookie tokens.
+/// Constant-time byte slice comparison without early return on length mismatch.
+///
+/// Iterates over every byte of `b` (the expected secret) so runtime does not
+/// short-circuit on length mismatch or first differing byte.
 pub(crate) fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
-    if a.len() != b.len() {
-        return false;
+    let mut diff = a.len() ^ b.len();
+    for (i, &yb) in b.iter().enumerate() {
+        let xa = if i < a.len() { a[i] } else { 0 };
+        diff |= usize::from(xa ^ yb);
     }
-    let mut diff = 0_u8;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
-    }
-    diff == 0
+    std::hint::black_box(diff) == 0
 }
 
-/// Verify optional `CGS_LIVE_TOKEN` authentication via `?token=...` or `Authorization: Bearer ...`.
+/// Check whether any `Cookie` header carries a `cgs_token=<val>` matching `expected`.
+pub(crate) fn has_matching_cgs_token_cookie(headers: &HeaderMap, expected: &str) -> bool {
+    for cookie_hdr in headers.get_all(header::COOKIE) {
+        let Ok(raw) = cookie_hdr.to_str() else {
+            continue;
+        };
+        for pair in raw.split(';') {
+            if let Some(val) = pair.trim().strip_prefix("cgs_token=") {
+                let val = val.trim();
+                if !val.is_empty() && constant_time_eq(val.as_bytes(), expected.as_bytes()) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Verify optional `CGS_LIVE_TOKEN` authentication via `?token=...`,
+/// `Authorization: Bearer ...`, or `Cookie: cgs_token=...`.
 /// When `expected_token` is `None` (default local dev), access is permitted.
 pub fn verify_live_token(
     expected_token: Option<&str>,
@@ -343,7 +363,7 @@ pub fn verify_live_token(
         }
     }
 
-    false
+    has_matching_cgs_token_cookie(headers, expected)
 }
 
 /// Axum handler mounted at `GET /ws/live`.
@@ -361,7 +381,7 @@ pub async fn ws_live_handler(
         return (
             StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({
-                "error": "Unauthorized: CGS_LIVE_TOKEN is enabled. Provide ?token=... or Authorization: Bearer <token>."
+                "error": "Unauthorized: CGS_LIVE_TOKEN is enabled. Provide ?token=..., Authorization: Bearer <token>, or a cgs_token cookie."
             })),
         )
             .into_response();

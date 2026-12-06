@@ -341,6 +341,14 @@ pub(crate) async fn hf_proxy_handler(
     harden_proxy_response(hf_proxy(state, path).await)
 }
 
+fn is_hosted_volume_cube_path(rel: &str) -> bool {
+    let low = rel.to_ascii_lowercase();
+    low.starts_with("volumes/")
+        || low.contains("/volumes/")
+        || low.starts_with("gas/")
+        || low.contains("/gas/")
+}
+
 async fn hf_proxy(state: AppState, path: String) -> Response {
     let Some((entry, rel, upstream_url)) = resolve_confined_hf_url(&state, &path) else {
         return (
@@ -378,7 +386,17 @@ async fn hf_proxy(state: AppState, path: String) -> Response {
             )
             .await
             {
-                Ok(resp) => resp,
+                Ok(mut resp) => {
+                    if is_hosted_volume_cube_path(&rel) {
+                        resp.headers_mut().insert(
+                            "x-cgs-ionization-model",
+                            HeaderValue::from_static(
+                                cgs_core::ionization::IonizationModel::Cloudy17Fg11.id(),
+                            ),
+                        );
+                    }
+                    resp
+                }
                 Err(e) => (
                     StatusCode::INTERNAL_SERVER_ERROR,
                     Json(serde_json::json!({ "error": format!("Failed streaming cached HF asset: {e}") })),

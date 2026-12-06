@@ -26,6 +26,7 @@ import type { TngLoadedSalsaEvent } from '../lib/tngSpectraClient';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { escapeHtml } from '../utils/mathFormat';
+import { formatSimCodeLabel, resolveSnapshotSuiteLabel } from '../utils/simCodeLabels';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 interface FsEntry {
   name: string;
@@ -308,38 +309,7 @@ function extractPartTypeCounts(raw: Record<string, unknown>): {
   return { gas, dm, stars, bh, extra, fieldsFromParts };
 }
 
-const SIM_CODE_LABELS: Record<string, string> = {
-  arepotng: 'AREPO / TNG',
-  arepo_tng: 'AREPO / TNG',
-  gizmofire: 'GIZMO / FIRE-2',
-  gizmo_fire: 'GIZMO / FIRE-2',
-  simba: 'SIMBA',
-  gadget4: 'Gadget-4',
-  eagle: 'EAGLE',
-  swift: 'SWIFT',
-  athenagrid: 'Athena++ Grid',
-  athena_grid: 'Athena++ Grid',
-  enzogrid: 'Enzo AMR Grid',
-  enzo_grid: 'Enzo AMR Grid',
-  fitscube: 'FITS 3D Cube',
-  fits_cube: 'FITS 3D Cube',
-  numpynpz: 'NPZ Volume',
-  numpy_npz: 'NPZ Volume',
-  generichdf5: 'HDF5 Simulation',
-  generic_hdf5: 'HDF5 Simulation',
-};
-
-function formatSimCodeLabel(rawCode: string, isFitsCube: boolean, lowerPath: string): string {
-  const trimmed = rawCode.trim();
-  if (trimmed) {
-    const mapped = SIM_CODE_LABELS[trimmed.toLowerCase()];
-    if (mapped) return mapped;
-    return trimmed;
-  }
-  if (isFitsCube) return 'FITS 3D Cube';
-  if (/\.(npz|npy)$/.test(lowerPath)) return 'NPZ Volume';
-  return 'HDF5 Simulation';
-}
+// SIM_CODE_LABELS & formatSimCodeLabel live in ../utils/simCodeLabels.ts.
 
 function normalizeInspectionResponse(
   requestedPath: string,
@@ -2067,13 +2037,22 @@ export class Hdf5Modal {
       1,
       Math.round(asNumber(data.shard_count ?? meta.shard_count) ?? inspect?.shardCount ?? 1),
     );
-    const suite = String(
+    const rawStats =
+      data.streaming_stats && typeof data.streaming_stats === 'object'
+        ? (data.streaming_stats as StreamingLoadStats)
+        : undefined;
+    const reader =
+      typeof rawStats?.reader === 'string' && rawStats.reader.trim()
+        ? rawStats.reader.trim()
+        : undefined;
+    const rawSuite = String(
       data.code ??
         data.simulation_code ??
         meta.format ??
         inspect?.code ??
-        inferFormatLabel(path),
+        '',
     );
+    const suite = resolveSnapshotSuiteLabel(rawSuite, reader, inferFormatLabel(path));
     const name = String(meta.name ?? data.name ?? inspect?.name ?? basenameOf(path));
     const massLabel = String(
       data.mass_label ??
@@ -2095,6 +2074,7 @@ export class Hdf5Modal {
       unit,
       cells,
       hdf5Path: path,
+      ...(reader ? { reader } : {}),
     };
 
     return { object, latencyMs };
@@ -2218,6 +2198,9 @@ export class Hdf5Modal {
     }
     if (stats.strided_by_budget) {
       details.push('strided');
+    }
+    if (stats.reader && stats.reader.trim()) {
+      details.push(stats.reader.trim());
     }
     const detailSuffix = details.length > 0 ? ` (${details.join(', ')})` : '';
     const ms = Math.max(1, Math.round(stats.elapsed_ms || elapsedMs));

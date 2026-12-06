@@ -2541,4 +2541,27 @@ mod tests {
         assert_eq!(sub.len(), 16);
         assert!(sub.windows(2).all(|w| w[0].x <= w[1].x));
     }
+
+    #[test]
+    fn subhalo_gas_metallicity_metadata_and_demo_bundle_use_solar_units() {
+        let (_label, unit, _desc, log_rec) =
+            enrich_column_metadata("SubhaloGasMetallicity", CatalogFamily::TngGroupCatalog);
+        assert_eq!(unit, "Z_sun");
+        assert!(log_rec);
+
+        let tables = build_demo_tng50_bundle();
+        let store = JoinedCatalogStore::join_tables(tables, JoinMode::Left).unwrap();
+        let z_col = store
+            .columns
+            .iter()
+            .find(|c| c.meta.key == "SubhaloGasMetallicity")
+            .expect("demo bundle must contain SubhaloGasMetallicity");
+        assert_eq!(z_col.meta.unit, "Z_sun");
+        let min_z = z_col.meta.min.expect("finite min metallicity");
+        let max_z = z_col.meta.max.expect("finite max metallicity");
+        assert!(
+            min_z >= 0.10 && max_z <= 3.0 && max_z > 0.5,
+            "SubhaloGasMetallicity in demo bundle should be in Z_sun (~0.12..2.8), got [{min_z}, {max_z}]"
+        );
+    }
 }

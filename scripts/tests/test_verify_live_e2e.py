@@ -25,7 +25,7 @@ EXPECTED_PATHS = (
     "/api/health",
     "/",
     "/portals/unified3d/index.html",
-    "/portals/cgm/js/tips.js",
+    "/portals/cgm/js/unifiedTooltip.js",
     "/api/backends/status",
     "/api/cluster/status",
     "/api/orchestrator/templates",
@@ -62,21 +62,18 @@ def _default_routes() -> Dict[str, Tuple[int, str, bytes]]:
             200,
             "text/html; charset=utf-8",
             (
-                b"<!doctype html><html><body><script>"
-                b'document.documentElement.setAttribute("data-cgs-unified-tooltip", "1");'
+                b'<!doctype html><html><body><script type="module">'
+                b'import { installUnifiedTooltip } from "/portals/shared/js/unifiedTooltip.js";'
+                b"installUnifiedTooltip();"
                 b"</script></body></html>"
             ),
         ),
-        "/portals/cgm/js/tips.js": (
+        "/portals/cgm/js/unifiedTooltip.js": (
             200,
             "application/javascript; charset=utf-8",
             (
-                b"export function initTips(doc = document) {\n"
-                b'  const unifiedActive = !!(doc && doc.documentElement?.hasAttribute?.("data-cgs-unified-tooltip"));\n'
-                b"  if (unifiedActive) {\n"
-                b"    return { show() {}, hide() {}, get current() { return null; }, el: null };\n"
-                b"  }\n"
-                b"}\n"
+                b'const ATTR = "data-cgs-unified-tooltip";\n'
+                b"export function installUnifiedTooltip() { return ATTR; }\n"
             ),
         ),
         "/api/backends/status": (
@@ -198,16 +195,16 @@ def test_verify_live_server_all_pass_against_mock_server() -> None:
 def test_repo_portal_assets_satisfy_live_validators() -> None:
     routes = _default_routes()
     unified3d_path = REPO_ROOT / "portals" / "unified3d" / "index.html"
-    tips_js_path = REPO_ROOT / "portals" / "shared" / "js" / "tips.js"
+    unified_tooltip_path = REPO_ROOT / "portals" / "shared" / "js" / "unifiedTooltip.js"
     routes["/portals/unified3d/index.html"] = (
         200,
         "text/html; charset=utf-8",
         unified3d_path.read_bytes(),
     )
-    routes["/portals/cgm/js/tips.js"] = (
+    routes["/portals/cgm/js/unifiedTooltip.js"] = (
         200,
         "application/javascript; charset=utf-8",
-        tips_js_path.read_bytes(),
+        unified_tooltip_path.read_bytes(),
     )
     with _mock_server(routes) as base_url:
         report = verifier.verify_live_server(base_url, timeout=5.0)
@@ -216,17 +213,17 @@ def test_repo_portal_assets_satisfy_live_validators() -> None:
     assert report["summary"]["failed"] == 0
 
 
-def test_missing_unified_tooltip_and_noop_guard_fail_specifically() -> None:
+def test_missing_unified_tooltip_and_inline_engine_fail_specifically() -> None:
     routes = _default_routes()
     routes["/portals/unified3d/index.html"] = (
         200,
         "text/html",
-        b"<!doctype html><html><body>no marker here</body></html>",
+        b"<!doctype html><html><body>no module here</body></html>",
     )
-    routes["/portals/cgm/js/tips.js"] = (
+    routes["/portals/cgm/js/unifiedTooltip.js"] = (
         200,
         "application/javascript",
-        b"export function initTips() { return { show() { console.log('tip'); } }; }",
+        b"export function legacy() { return null; }",
     )
     with _mock_server(routes) as base_url:
         report = verifier.verify_live_server(base_url, timeout=5.0)
@@ -236,8 +233,8 @@ def test_missing_unified_tooltip_and_noop_guard_fail_specifically() -> None:
     assert report["summary"] == {"total": 14, "passed": 12, "failed": 2}
     by_path = {c["path"]: c for c in report["checks"]}
     assert by_path["/portals/unified3d/index.html"]["ok"] is False
-    assert "data-cgs-unified-tooltip" in by_path["/portals/unified3d/index.html"]["detail"]
-    assert by_path["/portals/cgm/js/tips.js"]["ok"] is False
+    assert "unifiedTooltip.js" in by_path["/portals/unified3d/index.html"]["detail"]
+    assert by_path["/portals/cgm/js/unifiedTooltip.js"]["ok"] is False
 
 
 def test_api_http_error_bad_json_and_degraded_health_reported() -> None:

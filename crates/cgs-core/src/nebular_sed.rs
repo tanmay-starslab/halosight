@@ -2730,6 +2730,7 @@ pub fn generate_demo_nebular_disk(num_cells: usize) -> GasSnapshot {
             yhat: [0.0, 1.0, 0.0],
             lhat: [0.0, 0.0, 1.0],
             cosmology: None,
+            sanitized_counts: Default::default(),
         },
         x_kpc,
         y_kpc,

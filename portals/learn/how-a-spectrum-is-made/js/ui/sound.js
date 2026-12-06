@@ -100,7 +100,7 @@ export function createSound({copy = null, win = window, onChange = null, onTrack
       b.classList.toggle("invite", invite);
       b.setAttribute(b.getAttribute("role") === "switch" ? "aria-checked" : "aria-pressed", String(on)); b.dataset.on = on ? "1" : "0"; b.dataset.track = track;
       if (waiting) b.dataset.wait = "1"; else delete b.dataset.wait;
-      b.title = waiting ? `${label}: starts with the story (key M turns it off)\n${trackCredit(track)}` : `${label} (key M)\n${trackCredit(track)}`;
+      b.dataset.tooltip = waiting ? `${label}: starts with the story (key M turns it off)\n${trackCredit(track)}` : `${label} (key M)\n${trackCredit(track)}`;
       const l = b.querySelector(".snd-l"); if (l) l.textContent = label;
       if (!l) b.setAttribute("aria-label", "Music");
     }

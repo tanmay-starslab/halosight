@@ -5,6 +5,7 @@ import {
   type HostedSightlineEntry,
 } from '../api/coreClient';
 import { hasHostedVizPack } from '../lib/hostedVizCube';
+import { isIon2DField } from '../lib/fitsWorkspaceSync';
 import { customRaySupport, validateCustomRay, type CustomRayRequest } from '../lib/customRays';
 import type {
   HandsFreeBridgeController,
@@ -763,6 +764,7 @@ export class Viewport3D {
   private lodHudLabelEl: HTMLElement | null = null;
   private lodHudBarFillEl: HTMLElement | null = null;
   private lodHudSettleTimer: number | null = null;
+  private cloudyGridBadgeEl: HTMLElement | null = null;
   private presetButtons = new Map<CameraPreset, HTMLButtonElement>();
   private resizeObserver: ResizeObserver | null = null;
   private rayPickListeners = new Set<(pick: RayPickResult) => void>();
@@ -1050,13 +1052,23 @@ export class Viewport3D {
         }
       }
 
-      if (changed.has('activeObject') || changed.has('nativeSnapshots')) {
-        const nextKey = this.objectReloadKey(state.activeObject);
+      if (changed.has('activeObject') || changed.has('nativeSnapshots') || changed.has('cloudyModel')) {
+        const nextKey = this.objectReloadKey(state.activeObject, state.cloudyModel);
         if (nextKey !== this.mountedKey) {
           this.pendingLocalSurvey = null;
           this.mountedKey = nextKey;
           this.scheduleReload();
         }
+      }
+
+      if (
+        changed.has('activeObject') ||
+        changed.has('nativeSnapshots') ||
+        changed.has('activeField') ||
+        changed.has('cloudyModel') ||
+        changed.has('renderMode')
+      ) {
+        this.syncCloudyGridBadge(state);
       }
 
       if (changed.has('ray')) {
@@ -1112,7 +1124,8 @@ export class Viewport3D {
     });
   }
 
-  private objectReloadKey(obj: CosmicObject): string {
+  private objectReloadKey(obj: CosmicObject, cloudyModel: StudioState['cloudyModel'] = store.get().cloudyModel): string {
+    const isLocal = isLocalHdf5Object(obj) || !obj.vizBaseUrl || !obj.vizManifestUrl;
     return [
       obj.id,
       obj.hdf5Path ?? '',
@@ -1122,6 +1135,7 @@ export class Viewport3D {
       obj.suite,
       obj.boxSize,
       obj.cells,
+      isLocal ? cloudyModel : '',
     ].join('|');
   }
 
@@ -1132,6 +1146,7 @@ export class Viewport3D {
       return {
         mode: 'local',
         n: this.localVizN,
+        model: state.cloudyModel,
         viz_base: null,
         manifest_url: null,
         catalog_url: null,
@@ -1194,7 +1209,8 @@ export class Viewport3D {
 
   private ensureMounted(state: StudioState): void {
     if (this.iframe) return;
-    this.mountedKey = this.objectReloadKey(state.activeObject);
+    this.mountedKey = this.objectReloadKey(state.activeObject, state.cloudyModel);
+    this.syncCloudyGridBadge(state);
     this.activeLoadId += 1;
     this.iframeReady = false;
     const iframe = document.createElement('iframe');
@@ -1471,6 +1487,51 @@ export class Viewport3D {
     return this.hudStatusLaneEl;
   }
 
+  /** Label hosted HF ion cubes with their precomputed grid (c17.03 FG11) and local cubes when c23.01 FG20 is active. */
+  private syncCloudyGridBadge(state: StudioState): void {
+    if (this.destroyed) return;
+    const obj = state.activeObject;
+    const isLocal = isLocalHdf5Object(obj) || !obj.vizBaseUrl || !obj.vizManifestUrl;
+    const isIon = state.renderMode !== 'emission' && isIon2DField(state.activeField);
+    if (!isIon) {
+      if (this.cloudyGridBadgeEl) this.cloudyGridBadgeEl.hidden = true;
+      return;
+    }
+
+    let label = '';
+    let tooltip = '';
+    let gridId = 'c17-fg11';
+    let sourceTag: 'hosted' | 'local' = isLocal ? 'local' : 'hosted';
+    if (!isLocal) {
+      label = 'Hosted cube | c17.03 FG11';
+      tooltip =
+        state.cloudyModel === 'c23-fg20'
+          ? 'Hosted Hugging Face volume cubes are precomputed with CLOUDY c17.03 / FG11 (sightlines use c23.01 / FG20).'
+          : 'Hosted Hugging Face volume cubes are precomputed with CLOUDY c17.03 / FG11.';
+    } else if (state.cloudyModel === 'c23-fg20') {
+      gridId = 'c23-fg20';
+      label = 'CLOUDY c23.01 FG20';
+      tooltip = 'Local 3D ion volume voxelized with CLOUDY c23.01 / FG20.';
+    } else {
+      if (this.cloudyGridBadgeEl) this.cloudyGridBadgeEl.hidden = true;
+      return;
+    }
+
+    if (!this.cloudyGridBadgeEl) {
+      const badge = document.createElement('div');
+      badge.className = 'cgs-lod-hud';
+      badge.setAttribute('data-slot', 'cloudy-grid-badge');
+      badge.setAttribute('data-settled', 'true');
+      this.ensureHudStatusLane().appendChild(badge);
+      this.cloudyGridBadgeEl = badge;
+    }
+    this.cloudyGridBadgeEl.hidden = false;
+    this.cloudyGridBadgeEl.textContent = label;
+    this.cloudyGridBadgeEl.setAttribute('data-cloudy-grid', gridId);
+    this.cloudyGridBadgeEl.setAttribute('data-cube-source', sourceTag);
+    this.cloudyGridBadgeEl.setAttribute('data-tooltip', tooltip);
+  }
+
   private showStaleLoadingState(label: string, frameDataUrl: string | null): void {
     if (frameDataUrl) {
       if (!this.staleFrameEl) {
@@ -1567,7 +1628,7 @@ export class Viewport3D {
       this.reloadTimer = null;
       if (targetLoadId !== this.activeLoadId || !this.iframe) return;
       const latest = store.get();
-      this.mountedKey = this.objectReloadKey(latest.activeObject);
+      this.mountedKey = this.objectReloadKey(latest.activeObject, latest.cloudyModel);
       const url = new URL(
         this.buildIframeUrl(latest, targetLoadId),
         window.location.href || 'http://localhost/',
@@ -3156,6 +3217,8 @@ export class Viewport3D {
       window.clearTimeout(this.lodHudSettleTimer);
       this.lodHudSettleTimer = null;
     }
+    this.cloudyGridBadgeEl?.remove();
+    this.cloudyGridBadgeEl = null;
     this.lodHudEl?.remove();
     this.lodHudEl = null;
     this.lodHudLabelEl = null;
