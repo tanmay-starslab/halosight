@@ -30,10 +30,20 @@ def _scaffold_valid_repo(tmp: Path, version: str = "0.6.0") -> Path:
         "python/cgs_client/cgs_client/client.py": "class CgsClient:\n    pass\n",
         "Dockerfile": "FROM scratch\n",
         ".dockerignore": ".git\ntarget\n",
-        "packaging/halosight.def": "Bootstrap: docker\n",
+        "packaging/halosight.def": f"Bootstrap: docker\n%labels\n    Version {version}\n",
         "scripts/halosight-hpc": "#!/usr/bin/env bash\necho ok\n",
         "docs/DEPLOYMENT.md": "# Deployment\n",
+        "docs/GUIDE.md": f"# HaloSight — User Guide (v{version})\n",
+        "docs-site/index.html": (
+            f'<span class="brand-badge">v{version}</span>\n'
+            f"<span>HaloSight v{version} | Docs</span>\n"
+        ),
         "CITATION.cff": f'cff-version: 1.2.0\nversion: "{version}"\n',
+        ".zenodo.json": json.dumps({"title": "HaloSight", "version": version}),
+        "src-tauri/Cargo.toml": f'[package]\nname = "halosight-desktop"\nversion = "{version}"\n',
+        "python/cgs_client/cgs_client/mcp.py": f'SERVER_VERSION = "{version}"\n',
+        "scripts/cgs_live_client.py": f'SDK_VERSION = "{version}"\n',
+        "ui/src/data/catalog.ts": f"export const APP_VERSION = '{version}';\n",
         "LICENSE": "MIT License\n",
         "CHANGELOG.md": (
             "# Changelog\n\n"
@@ -136,6 +146,35 @@ class TestVerifyReleaseReadiness(unittest.TestCase):
                 "python/cgs_client/cgs_client/__init__.py __version__ (0.5.8) != Cargo.toml (0.6.0)",
                 joined,
             )
+
+    def test_detects_version_drift_in_extended_manifests_and_docs(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            repo = _scaffold_valid_repo(Path(td), version="0.8.2")
+            (repo / "src-tauri/Cargo.toml").write_text('[package]\nversion = "0.8.1"\n', encoding="utf-8")
+            (repo / ".zenodo.json").write_text(json.dumps({"version": "0.8.0"}), encoding="utf-8")
+            (repo / "packaging/halosight.def").write_text("%labels\n    Version 0.8.0\n", encoding="utf-8")
+            (repo / "python/cgs_client/cgs_client/mcp.py").write_text('SERVER_VERSION = "0.8.0"\n', encoding="utf-8")
+            (repo / "scripts/cgs_live_client.py").write_text('SDK_VERSION = "0.8.0"\n', encoding="utf-8")
+            (repo / "ui/src/data/catalog.ts").write_text("export const APP_VERSION = '0.8.0';\n", encoding="utf-8")
+            (repo / "docs/GUIDE.md").write_text("# HaloSight — User Guide (v0.8.0)\n", encoding="utf-8")
+            (repo / "docs-site/index.html").write_text(
+                '<span class="brand-badge">v0.8.0</span>\nHaloSight v0.8.0 |\n',
+                encoding="utf-8",
+            )
+
+            _, violations = vrr.check_packaging_artifacts(repo)
+            joined = "\n".join(violations)
+            for expected_file in (
+                "src-tauri/Cargo.toml",
+                ".zenodo.json",
+                "packaging/halosight.def",
+                "python/cgs_client/cgs_client/mcp.py",
+                "scripts/cgs_live_client.py",
+                "ui/src/data/catalog.ts",
+                "docs/GUIDE.md",
+                "docs-site/index.html",
+            ):
+                self.assertIn(expected_file, joined)
 
     def test_fails_closed_when_git_base_ref_is_unavailable(self) -> None:
         with tempfile.TemporaryDirectory() as td:
