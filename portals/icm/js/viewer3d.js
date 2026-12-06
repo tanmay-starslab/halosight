@@ -724,7 +724,18 @@ async function create(app, opts = {}) {
   let camera = perspCam, projMode = "persp", curFov = FOV, depthBounds = [0, 1];
   const controls = new OrbitControls(camera, canvas); controls.enableDamping = false;
   controls.minDistance = H0 === 400 ? 0.4 : 0.25 * finestHalf; controls.maxDistance = H0 === 400 ? 5600 : 14 * H0;
+  controls.minPolarAngle = 0.02; controls.maxPolarAngle = Math.PI - 0.02;
+  controls.minZoom = 0.05; controls.maxZoom = 200;
   controls.zoomSpeed = 1.2; controls.keys = {};
+  const syncPerspectiveNearPlane = () => {
+    const dist = Math.max(1e-4, perspCam.position.distanceTo(controls.target));
+    const farLimit = Math.max(1e-4, (perspCam.far || 20000) * 1e-4);
+    const nextNear = Math.min(camNear, Math.max(1e-4, Math.min(farLimit, dist * 1e-3)));
+    if (Math.abs(perspCam.near - nextNear) > Math.max(1e-6, nextNear * 0.05)) {
+      perspCam.near = nextNear;
+      perspCam.updateProjectionMatrix();
+    }
+  };
   const nCube = manifest ? (manifest.levels.L1?.n || manifest.levels.L0?.n || 256) : 256;
   /* Wavelength-dependent A_lambda/A_V at SDSS (i, r, g) = (0.748, 0.617, 0.469) um; pinned to ui/src/data/catalog.ts (#1604):
      - skirt:    Jones+17 (A&A 602, A46) / Camps & Baes 2020 THEMIS 3-band WebGL effective approx + HG scattering
@@ -1705,7 +1716,7 @@ vec3 starAt(vec3 p, int l) {`)
   function refineLater() { if (disposed || accT) return; accT = requestAnimationFrame(() => { accT = 0;
     if (disposed || moving || rq || accK === 0 || accK >= Math.min(ACC_N, docked === "thumb" ? THUMB.acc : accMax) || spinRaf || document.hidden || hostPaused || ctxLost) return; draw(true, true); refineLater(); }); }
   function setPR(pr) { if (Math.abs(pr - curPR) < 1e-6) return; curPR = pr; renderer.setPixelRatio(pr); renderer.setSize(stage.clientWidth || 600, stage.clientHeight || 400, false); }
-  function motion() { if (disposed) return; if (!moving) lastMoveRaf = 0; moving = true; clearTimeout(quietT); quietT = setTimeout(() => { if (disposed) return; moving = false; lastMoveRaf = 0; render(); }, 150); render(); }
+  function motion() { if (disposed) return; syncPerspectiveNearPlane(); if (!moving) lastMoveRaf = 0; moving = true; clearTimeout(quietT); quietT = setTimeout(() => { if (disposed) return; moving = false; lastMoveRaf = 0; render(); }, 150); render(); }
   const accSize = new T.Vector2();
   const _vdScratch = new T.Vector3();
   let keepTF2D = 0, keepShade = 0;
@@ -1910,10 +1921,29 @@ vec3 starAt(vec3 p, int l) {`)
   const DEF_AZ = 60 * Math.PI / 180;
   const DEF_DIR = Lv.clone().multiplyScalar(0.5).addScaledVector(Xv, 0.866 * Math.cos(DEF_AZ)).addScaledVector(Yv, 0.866 * Math.sin(DEF_AZ)).normalize();
   const upFor = dir => { const u = Lv.clone().addScaledVector(dir, -Lv.dot(dir)); return u.length() > 1e-6 ? u.normalize() : Yv.clone(); };
+  function slerpDir(d0, d1, t, fallbackAxis) {
+    const dot = Math.max(-1, Math.min(1, d0.dot(d1)));
+    if (dot > 0.9998) return d1.clone();
+    if (dot < -0.9998) {
+      let axis = new T.Vector3().crossVectors(d0, fallbackAxis);
+      if (axis.lengthSq() < 1e-6) axis = new T.Vector3().crossVectors(d0, new T.Vector3(0, 1, 0));
+      if (axis.lengthSq() < 1e-6) axis = new T.Vector3(1, 0, 0);
+      axis.normalize();
+      return d0.clone().applyAxisAngle(axis, Math.PI * t).normalize();
+    }
+    const omega = Math.acos(dot), sinO = Math.sin(omega);
+    return d0.clone().multiplyScalar(Math.sin((1 - t) * omega) / sinO).addScaledVector(d1, Math.sin(t * omega) / sinO).normalize();
+  }
   function goTo(pos, target, up) {
     const id = ++anim, p0 = camera.position.clone(), t0 = controls.target.clone(), u0 = camera.up.clone(), start = performance.now(), dur = reduced() ? 0 : 550;
+    const off0 = p0.clone().sub(t0), off1 = pos.clone().sub(target);
+    const r0 = Math.max(1e-3, off0.length()), r1 = Math.max(1e-3, off1.length());
+    const d0 = off0.lengthSq() > 1e-8 ? off0.clone().normalize() : Lv.clone();
+    const d1 = off1.lengthSq() > 1e-8 ? off1.clone().normalize() : Lv.clone();
     const step = now => { if (id !== anim) return; const f = dur ? Math.min(1, (now - start) / dur) : 1, e = f < 0.5 ? 2 * f * f : 1 - (-2 * f + 2) ** 2 / 2;
-      camera.position.lerpVectors(p0, pos, e); controls.target.lerpVectors(t0, target, e);
+      const dir = slerpDir(d0, d1, e, Yv), r = r0 + (r1 - r0) * e;
+      controls.target.lerpVectors(t0, target, e);
+      camera.position.copy(controls.target).addScaledVector(dir, r);
       camera.up.lerpVectors(u0, up, e);
       if (camera.up.lengthSq() < 1e-8) {
         const ref = Math.abs(u0.x) < 0.9 ? new T.Vector3(1, 0, 0) : new T.Vector3(0, 1, 0);
@@ -1927,9 +1957,10 @@ vec3 starAt(vec3 p, int l) {`)
         }
       }
       camera.up.normalize();
+      syncPerspectiveNearPlane();
       camera.lookAt(controls.target); controls.update(); if (f < 1) requestAnimationFrame(step);
       else { clearTimeout(quietT); moving = false; render(); if (selId) select(selId, true); if (manifest && species) ensure().catch(() => {}); syncPivot(true); } };
-    requestAnimationFrame(step);
+    if (dur === 0) step(start); else requestAnimationFrame(step);
   }
   function setPreset(p) {
     /* ux4 pivot: face-on and edge-on turn about the current orbit centre; Reset also brings it back to the galaxy */
@@ -1943,7 +1974,15 @@ vec3 starAt(vec3 p, int l) {`)
       if (side.length() < 1e-6) side = new T.Vector3(1, 0, 0).cross(n); side.normalize();
       let up = Lv.clone().sub(side.clone().multiplyScalar(Lv.dot(side))); if (up.length() < 1e-6) up = n.clone(); up.normalize();
       goTo(c.clone().addScaledVector(side, Math.max(D, 1100 * boxScale)), c, up); }
-    else goTo(DEF_DIR.clone().multiplyScalar(DEF_D), o, upFor(DEF_DIR));
+    else {
+      if (orthoCam) {
+        const aspect = (stage.clientWidth || 600) / Math.max(stage.clientHeight || 400, 1);
+        const defHv = DEF_D * Math.tan(FOV * Math.PI / 360);
+        orthoCam.top = defHv; orthoCam.bottom = -defHv; orthoCam.left = -defHv * aspect; orthoCam.right = defHv * aspect;
+        orthoCam.zoom = 1; orthoCam.updateProjectionMatrix();
+      }
+      goTo(DEF_DIR.clone().multiplyScalar(DEF_D), o, upFor(DEF_DIR));
+    }
     return true;
   }
   camera.position.copy(DEF_DIR.clone().multiplyScalar(DEF_D)); camera.up.copy(upFor(DEF_DIR)); camera.lookAt(0, 0, 0); controls.update(); lastH = hVis();
@@ -2010,7 +2049,7 @@ vec3 starAt(vec3 p, int l) {`)
     if (boot) { const t = V3(boot); camera.position.copy(t).addScaledVector(DEF_DIR, DEF_D); controls.target.copy(t); camera.lookAt(t); controls.update(); pivotUrlLast = formatPivot(boot); }
     const camBoot = (() => { try { const raw = location.search.replace(/^\?/, "").split("&").find(x => x.startsWith("cam="));
       return raw ? parseCam(decodeURIComponent(raw.slice(4))) : null; } catch { return null; } })();
-    if (camBoot) { camera.position.set(...camBoot.p); camera.up.set(...camBoot.u).normalize(); camera.lookAt(controls.target); controls.update(); } }
+    if (camBoot) { camera.position.set(...camBoot.p); camera.up.set(...camBoot.u).normalize(); camera.lookAt(controls.target); controls.update(); syncPerspectiveNearPlane(); } }
 
   /* ---- picking a line: nearest within 8 px in screen space ---- */
   const viewer = {webgl2: true, THREE: T, get camera() { return camera; }, scene, renderer, controls, frame, canvas, el: stage, app, hooks: {}, picking: false, stats,
@@ -2323,6 +2362,26 @@ vec3 starAt(vec3 p, int l) {`)
     viewer?.hooks?.onDepthBoundsChanged?.([...depthBounds]);
     return [...depthBounds];
   }
+  {
+    const qsBoot = new URLSearchParams(location.search);
+    const fovBoot = Number(qsBoot.get("fov"));
+    if (Number.isFinite(fovBoot) && fovBoot >= 15 && fovBoot <= 90) setFov(fovBoot);
+    const projBoot = (qsBoot.get("proj") || "").trim().toLowerCase();
+    if (projBoot === "ortho" || projBoot === "orthographic") {
+      setProjectionMode("ortho");
+      const otBoot = Number(qsBoot.get("ot"));
+      if (Number.isFinite(otBoot) && otBoot > 0) {
+        const aspect = (stage.clientWidth || 600) / Math.max(stage.clientHeight || 400, 1);
+        orthoCam.top = otBoot; orthoCam.bottom = -otBoot; orthoCam.left = -otBoot * aspect; orthoCam.right = otBoot * aspect;
+      }
+      const ozBoot = Number(qsBoot.get("oz"));
+      if (Number.isFinite(ozBoot) && ozBoot > 0) {
+        orthoCam.zoom = Math.max(controls.minZoom || 0.05, Math.min(controls.maxZoom || 200, ozBoot));
+      }
+      orthoCam.updateProjectionMatrix();
+      controls.update();
+    }
+  }
 
   q("#v3-lo").addEventListener("input", ev => { rangeState.auto = false; rangeState.sigmaClip = false; syncRangeBtns(); if (tfWinMode()) setTfWin(+ev.target.value, null); else { setTransfer({lo: Math.min(+ev.target.value, fieldTf(species).hi - 0.1)}); rangeState.emaLo = fieldTf(species).lo; } });
   q("#v3-hi").addEventListener("input", ev => { rangeState.auto = false; rangeState.sigmaClip = false; syncRangeBtns(); if (tfWinMode()) setTfWin(null, +ev.target.value); else { setTransfer({hi: Math.max(+ev.target.value, fieldTf(species).lo + 0.1)}); rangeState.emaHi = fieldTf(species).hi; } });
@@ -2414,7 +2473,9 @@ vec3 starAt(vec3 p, int l) {`)
         target: controls.target.toArray().map(r2),
         up: camera.up.toArray().map(r2),
         fov: curFov,
-        projection: projMode
+        projection: projMode,
+        orthoZoom: Number((orthoCam.zoom || 1).toFixed(4)),
+        orthoTop: Number((orthoCam.top || 100).toFixed(4))
       },
       depthBounds: [...depthBounds],
       pivot: pivotArr().map(r1),
@@ -2440,8 +2501,24 @@ vec3 starAt(vec3 p, int l) {`)
     else if (snap.tfEncoded && tfOk(species)) { const dec = decodeTF(snap.tfEncoded, tfCtx(species)); if (dec) setTf(dec); }
     if (snap.transferFunction2dPreset === null && studioParity?.isStudioTf2dActive?.()) studioParity.setTransferFunction2D({ enabled: false });
     if (snap.layers && typeof snap.layers === "object") {
-      setStars({on: snap.layers.stars, dust: snap.layers.dust, dustLaw: snap.layers.dustLaw, gasMix: snap.layers.gasMix, mix: snap.layers.starMix, mu0: snap.layers.mu0, Q: snap.layers.Q, sat: snap.layers.sat});
+      setStars({
+        on: snap.layers.stars,
+        dust: snap.layers.dust,
+        dustLaw: snap.layers.dustLaw,
+        dustStrength: snap.layers.dustStrength,
+        gasMix: snap.layers.gasMix,
+        mix: snap.layers.starMix,
+        mu0: snap.layers.mu0,
+        Q: snap.layers.Q,
+        sat: snap.layers.sat,
+        crispness: snap.layers.starCrispness,
+        pointSize: snap.layers.starPointSize,
+        bloomStrength: snap.layers.starBloom,
+      });
       setGuides({ring: snap.layers.guides, scale: snap.layers.scaleBar});
+    }
+    if (Array.isArray(snap.depthBounds) && snap.depthBounds.length === 2) {
+      setDepthBounds(+snap.depthBounds[0], +snap.depthBounds[1]);
     }
     if (snap.linesMode) setLines(snap.linesMode);
     if (snap.selectedSightline !== undefined) select(snap.selectedSightline);
@@ -2450,9 +2527,28 @@ vec3 starAt(vec3 p, int l) {`)
       controls.target.set(+snap.pivot[0] || 0, +snap.pivot[1] || 0, +snap.pivot[2] || 0);
     }
     if (snap.camera && typeof snap.camera === "object") {
+      if (Number.isFinite(+snap.camera.fov)) {
+        setFov(+snap.camera.fov);
+      }
       if (Array.isArray(snap.camera.target) && snap.camera.target.length === 3) controls.target.set(...snap.camera.target);
       if (Array.isArray(snap.camera.position) && snap.camera.position.length === 3) camera.position.set(...snap.camera.position);
       if (Array.isArray(snap.camera.up) && snap.camera.up.length === 3) camera.up.set(...snap.camera.up).normalize();
+      if (snap.camera.projection === "ortho" || snap.camera.projection === "persp") {
+        setProjectionMode(snap.camera.projection);
+      }
+      if (Array.isArray(snap.camera.target) && snap.camera.target.length === 3) controls.target.set(...snap.camera.target);
+      if (Array.isArray(snap.camera.position) && snap.camera.position.length === 3) camera.position.set(...snap.camera.position);
+      if (Array.isArray(snap.camera.up) && snap.camera.up.length === 3) camera.up.set(...snap.camera.up).normalize();
+      if (Number.isFinite(+snap.camera.orthoTop) && +snap.camera.orthoTop > 0) {
+        const aspect = (stage.clientWidth || 600) / Math.max(stage.clientHeight || 400, 1);
+        const hv = +snap.camera.orthoTop;
+        orthoCam.top = hv; orthoCam.bottom = -hv; orthoCam.left = -hv * aspect; orthoCam.right = hv * aspect;
+      }
+      if (Number.isFinite(+snap.camera.orthoZoom) && +snap.camera.orthoZoom > 0) {
+        orthoCam.zoom = Math.max(controls.minZoom || 0.05, Math.min(controls.maxZoom || 200, +snap.camera.orthoZoom));
+      }
+      orthoCam.updateProjectionMatrix();
+      syncPerspectiveNearPlane();
       camera.lookAt(controls.target);
       controls.update();
     }
@@ -2466,10 +2562,16 @@ vec3 starAt(vec3 p, int l) {`)
     const tfOnNow = !!species && mode === "volume" && (tfOk(species) || isVel(species));
     const tfVal = tfOnNow ? (species + "~" + (tfOk(species) ? encodeTF(tfState(species), tfCtx(species)) : "")).replace(/~$/, "") : "";
     try {
-      const parts = location.search.replace(/^\?/, "").split("&").filter(x => x && !/^(cam|pv|tf)=/.test(x));
+      const parts = location.search.replace(/^\?/, "").split("&").filter(x => x && !/^(cam|pv|tf|proj|fov|oz|ot)=/.test(x));
       if (camVal) parts.push("cam=" + camVal);
       if (pvVal) parts.push("pv=" + pvVal);
       if (tfVal) parts.push("tf=" + tfVal);
+      if (projMode === "ortho") {
+        parts.push("proj=ortho");
+        if (Number.isFinite(orthoCam.zoom) && Math.abs(orthoCam.zoom - 1) > 1e-4) parts.push("oz=" + (+orthoCam.zoom.toFixed(4)));
+        if (Number.isFinite(orthoCam.top) && orthoCam.top > 0) parts.push("ot=" + (+orthoCam.top.toFixed(4)));
+      }
+      if (Math.round(curFov) !== FOV) parts.push("fov=" + Math.round(curFov));
       const search = parts.length ? "?" + parts.join("&") : "";
       if (search !== location.search) history.replaceState(history.state, "", location.pathname + search + location.hash);
     } catch { /* sandboxed */ }
@@ -2540,9 +2642,11 @@ vec3 starAt(vec3 p, int l) {`)
     setTransfer, baseSetStars: setStars, setGuides, setLines, setProjectionMode, setFov,
     setOrbit: on => setOrbit(on), getFullOrbit: () => fullOrbit, getOrbitDeg: () => orbitDeg, setOrbitDeg: v => { orbitDeg = v; },
     getMode: () => mode, setMode, applyTfMode, invalidateTfBaked: () => { tfBaked = ""; }, fieldTf, getSpecies: () => species, render, adaptiveCtl,
+    getCamera: () => camera, getControls: () => controls, getPerspCam: () => perspCam, getOrthoCam: () => orthoCam,
+    getDiskBasis: () => ({Lv, Xv, Yv}), getStageEl: () => stage, syncNearPlane: syncPerspectiveNearPlane,
   });
   const extraParity = createViewerParityMethods({
-    RM, U, camera, controls, perspCam, orthoCam, renderer, canvas,
+    RM, U, camera, controls, perspCam, orthoCam, renderer, canvas, getCamera: () => camera,
     TEX, PEND, FADE, SLOT, haveOf, lodWindow, half, mask0, calcWinIdx, keyOf, half2, toDisk, lab, fld,
     isVel, weighted, velView, canShow, modeOk, wKey, emisKey, fieldTf, specOf, fadeDex, VOL, lut, viewPlan,
     STAR_L, GAS_L, VEL_COMP_KEYS,
