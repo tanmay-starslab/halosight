@@ -125,6 +125,20 @@ def _read_tabular_rows(file_path: str, max_rows: int = 2048) -> tuple[list[str],
             ]
             return cols, rows, "json"
         if isinstance(data, dict):
+            # Support columnar JSON spectrum objects (e.g. HaloSight ObservedSpectrum1D or
+            # {"spectrum": {"wavelength_obs_a": [...], "flux": [...], "error": [...]}})
+            source_obj = data.get("spectrum") if isinstance(data.get("spectrum"), dict) else data
+            list_cols = [
+                k for k, v in list(source_obj.items())[:64]
+                if isinstance(v, list) and len(v) >= 2 and not isinstance(v[0], (dict, list))
+            ]
+            if len(list_cols) >= 2:
+                n_rows = min(min(len(source_obj[k]) for k in list_cols), max_rows)
+                rows = [
+                    {k: str(source_obj[k][i]) for k in list_cols}
+                    for i in range(n_rows)
+                ]
+                return list_cols, rows, "json"
             cols = list(data.keys())[:64]
             rows = [{k: str(v)[:120] for k, v in list(data.items())[:64]}]
             return cols, rows, "json"
@@ -528,21 +542,283 @@ def _run_pyneb(params: dict[str, Any], file_path: str | None) -> dict[str, Any]:
     }
 
 
+_LINETOOLS_WAVE_COLS = [
+    "wavelength",
+    "wave",
+    "lambda",
+    "wave_angstrom",
+    "lam",
+    "lambda_obs_a",
+    "wavelength_obs_a",
+    "wave_a",
+    "lambda_a",
+    "wl",
+    "wavelength_a",
+]
+_LINETOOLS_FLUX_COLS = [
+    "flux",
+    "norm_flux",
+    "normalized_flux",
+    "flam",
+    "f_lambda",
+    "intensity",
+]
+_LINETOOLS_ERR_COLS = [
+    "sigma",
+    "err",
+    "error",
+    "flux_err",
+    "flux_error",
+    "err_flux",
+    "error_flux",
+    "sig",
+]
+_LINETOOLS_CONT_COLS = ["continuum", "cont", "co", "cont_flux"]
+
+# Rest wavelengths (Angstrom), oscillator strengths, and ion keys for curated CGM transitions
+# used when synthesizing preset spectra for upstream linetools AbsLine measurement.
+_LINETOOLS_CURATED_TRANSITIONS: dict[str, tuple[float, float, str]] = {
+    "HI 1215": (1215.6701, 0.4164, "HI"),
+    "HI 1025": (1025.7223, 0.07912, "HI"),
+    "HI 972": (972.5368, 0.02900, "HI"),
+    "CII 1334": (1334.5323, 0.1278, "CII"),
+    "CIII 977": (977.0201, 0.7570, "CIII"),
+    "CIV 1548": (1548.2040, 0.1899, "CIV"),
+    "CIV 1550": (1550.7780, 0.09475, "CIV"),
+    "NV 1238": (1238.8210, 0.1560, "NV"),
+    "NV 1242": (1242.8040, 0.07770, "NV"),
+    "OVI 1031": (1031.9261, 0.1325, "OVI"),
+    "OVI 1037": (1037.6167, 0.06580, "OVI"),
+    "NeVIII 770": (770.4089, 0.1030, "NeVIII"),
+    "NeVIII 780": (780.3240, 0.05050, "NeVIII"),
+    "MgI 2852": (2852.9631, 1.830, "MgI"),
+    "MgII 2796": (2796.3543, 0.6155, "MgII"),
+    "MgII 2803": (2803.5315, 0.3058, "MgII"),
+    "SiII 1260": (1260.4221, 1.180, "SiII"),
+    "SiII 1304": (1304.3702, 0.0863, "SiII"),
+    "SiII 1526": (1526.7070, 0.1270, "SiII"),
+    "SiIII 1206": (1206.5000, 1.630, "SiIII"),
+    "SiIV 1393": (1393.7602, 0.5130, "SiIV"),
+    "SiIV 1402": (1402.7729, 0.2540, "SiIV"),
+    "SII 1259": (1259.5180, 0.0166, "SII"),
+    "FeII 1608": (1608.4508, 0.0577, "FeII"),
+    "FeII 2382": (2382.7642, 0.3200, "FeII"),
+    "FeII 2586": (2586.6496, 0.0691, "FeII"),
+    "FeII 2600": (2600.1725, 0.2394, "FeII"),
+    "NaI 5891": (5891.5833, 0.6410, "NaI"),
+    "NaI 5897": (5897.5581, 0.3200, "NaI"),
+}
+
+_LINETOOLS_PRESET_COMPONENTS: dict[str, list[dict[str, Any]]] = {
+    "dla_metal_rich": [
+        {"v_offset_kms": -32.0, "b_kms": 14.0, "log_n_by_ion": {"SiII": 14.60, "SII": 14.80, "FeII": 14.40, "CIV": 13.70}},
+        {"v_offset_kms": 12.0, "b_kms": 18.0, "log_n_by_ion": {"SiII": 15.10, "SII": 15.15, "FeII": 14.85, "CIV": 13.95}},
+        {"v_offset_kms": 56.0, "b_kms": 12.0, "log_n_by_ion": {"SiII": 14.10, "SII": 14.30, "FeII": 13.90, "CIV": 13.45}},
+    ],
+    "high_ion_warm_hot": [
+        {"v_offset_kms": -45.0, "b_kms": 34.0, "log_n_by_ion": {"OVI": 14.35, "NeVIII": 13.95, "CIV": 13.60, "NV": 13.40}},
+        {"v_offset_kms": 28.0, "b_kms": 42.0, "log_n_by_ion": {"OVI": 14.55, "NeVIII": 14.10, "CIV": 13.85, "NV": 13.65}},
+    ],
+    "mgii_outflow_doublet": [
+        {"v_offset_kms": -85.0, "b_kms": 16.0, "log_n_by_ion": {"MgII": 13.35, "FeII": 13.10, "MgI": 11.70}},
+        {"v_offset_kms": -12.0, "b_kms": 19.0, "log_n_by_ion": {"MgII": 13.85, "FeII": 13.55, "MgI": 12.20}},
+        {"v_offset_kms": 64.0, "b_kms": 14.0, "log_n_by_ion": {"MgII": 13.05, "FeII": 12.85, "MgI": 11.40}},
+    ],
+    "weak_igm_lyman_forest": [
+        {"v_offset_kms": 4.0, "b_kms": 24.0, "log_n_by_ion": {"HI": 13.45, "CIII": 12.85, "SiIII": 12.30, "OVI": 13.35}},
+    ],
+    "cos_halos_lstar": [
+        {"v_offset_kms": -48.0, "b_kms": 18.0, "log_n_by_ion": {"HI": 14.55, "SiII": 13.15, "SiIII": 13.40, "CIV": 13.75, "OVI": 14.05}},
+        {"v_offset_kms": 26.0, "b_kms": 24.0, "log_n_by_ion": {"HI": 14.85, "SiII": 12.90, "SiIII": 13.10, "CIV": 13.95, "OVI": 14.32}},
+    ],
+}
+
+
+def _extract_linetools_arrays_from_rows(
+    cols: list[str],
+    rows: list[dict[str, str]],
+) -> tuple[Any, Any, Any] | None:
+    import numpy as np  # type: ignore
+
+    c_w = _find_col(cols, _LINETOOLS_WAVE_COLS)
+    c_f = _find_col(cols, _LINETOOLS_FLUX_COLS)
+    c_s = _find_col(cols, _LINETOOLS_ERR_COLS)
+    c_c = _find_col(cols, _LINETOOLS_CONT_COLS)
+    if not c_w or not c_f or len(rows) < 5:
+        return None
+    wave_arr = np.array([_safe_float(r.get(c_w), float("nan")) for r in rows], dtype=float)
+    flux_arr = np.array([_safe_float(r.get(c_f), float("nan")) for r in rows], dtype=float)
+    if c_s:
+        sig_arr = np.array([_safe_float(r.get(c_s), 0.05) for r in rows], dtype=float)
+    else:
+        sig_arr = np.full_like(flux_arr, 0.05)
+    if c_c:
+        cont_arr = np.array([_safe_float(r.get(c_c), 1.0) for r in rows], dtype=float)
+        valid_c = np.isfinite(cont_arr) & (cont_arr > 0.0)
+        flux_arr = np.where(valid_c, flux_arr / cont_arr, float("nan"))
+        sig_arr = np.where(valid_c, sig_arr / cont_arr, float("nan"))
+    mask = np.isfinite(wave_arr) & np.isfinite(flux_arr) & np.isfinite(sig_arr) & (wave_arr > 0.0)
+    wave_arr = wave_arr[mask]
+    flux_arr = flux_arr[mask]
+    sig_arr = np.maximum(sig_arr[mask], 1e-4)
+    if wave_arr.size < 5:
+        return None
+    order = np.argsort(wave_arr)
+    wave_arr, flux_arr, sig_arr = wave_arr[order], flux_arr[order], sig_arr[order]
+    keep = np.concatenate(([True], np.diff(wave_arr) > 1e-7))
+    wave_arr, flux_arr, sig_arr = wave_arr[keep], flux_arr[keep], sig_arr[keep]
+    if wave_arr.size < 5:
+        return None
+    return wave_arr, flux_arr, sig_arr
+
+
+def _load_linetools_uploaded_arrays(file_path: str) -> tuple[Any, Any, Any, str]:
+    ext = Path(file_path).suffix.lower()
+    if ext in (".fits", ".fit"):
+        cols, rows, _ = _load_uploaded_table(file_path, max_rows=20000)
+        extracted = _extract_linetools_arrays_from_rows(cols, rows)
+        if extracted is None:
+            raise ValueError(
+                f"Uploaded FITS file '{Path(file_path).name}' lacks recognizable wavelength/flux columns "
+                f"(found columns: {cols[:12]})."
+            )
+        return extracted[0], extracted[1], extracted[2], "uploaded_fits_table"
+
+    cols, rows, fmt = _read_tabular_rows(file_path, max_rows=20000)
+    extracted = _extract_linetools_arrays_from_rows(cols, rows)
+    if extracted is None:
+        raise ValueError(
+            f"Uploaded {fmt.upper()} file '{Path(file_path).name}' lacks recognizable wavelength/flux columns "
+            f"(expected e.g. wavelength/lambda_obs_A and flux; found columns: {cols[:12]} with {len(rows)} rows)."
+        )
+    return extracted[0], extracted[1], extracted[2], f"uploaded_{fmt}"
+
+
+def _synthesize_linetools_preset_spectrum(
+    transitions_meta: list[tuple[str, float, float, str]],
+    z_abs: float,
+    v_window_kms: float,
+    resolving_power: float,
+    snr: float,
+    seed: int,
+    components: list[dict[str, Any]],
+) -> tuple[Any, Any, Any]:
+    import numpy as np  # type: ignore
+
+    c_kms = 299792.458
+    aodm_prefactor = 3.768e14
+    fwhm_kms = c_kms / max(resolving_power, 1000.0)
+    sigma_lsf_kms = fwhm_kms / 2.354820045
+    dv_target = max(1.5, min(8.0, fwhm_kms / 3.0))
+
+    def lam_from_v(v_kms: float, wrest_a: float) -> float:
+        beta = max(-0.99, min(0.99, v_kms / c_kms))
+        return wrest_a * (1.0 + z_abs) * math.sqrt((1.0 + beta) / (1.0 - beta))
+
+    raw_intervals: list[tuple[float, float, int]] = []
+    for idx, (_tid, wrest_a, _fosc, _ion) in enumerate(transitions_meta):
+        lo = lam_from_v(-v_window_kms, wrest_a)
+        hi = lam_from_v(v_window_kms, wrest_a)
+        raw_intervals.append((min(lo, hi), max(lo, hi), idx))
+    raw_intervals.sort(key=lambda item: item[0])
+
+    merged: list[tuple[float, float, list[int]]] = []
+    for lo, hi, idx in raw_intervals:
+        if merged and lo <= merged[-1][1] + 1e-6:
+            prev_lo, prev_hi, prev_idxs = merged[-1]
+            merged[-1] = (prev_lo, max(prev_hi, hi), prev_idxs + [idx])
+        else:
+            merged.append((lo, hi, [idx]))
+
+    rng = np.random.default_rng(int(seed) & 0xFFFFFFFF)
+    wave_parts = []
+    flux_parts = []
+    sig_parts = []
+    for lo, hi, idxs in merged:
+        w_mid = 0.5 * (lo + hi)
+        d_lam_target = (dv_target / c_kms) * w_mid
+        n_pix = max(81, min(4096, int(round((hi - lo) / max(d_lam_target, 1e-6)))))
+        wave = np.linspace(lo, hi, n_pix, dtype=float)
+        tau_total = np.zeros_like(wave)
+        for idx in idxs:
+            _tid, wrest_a, f_osc, ion_key = transitions_meta[idx]
+            w_obs = wrest_a * (1.0 + z_abs)
+            r = wave / w_obs
+            vel = c_kms * (r * r - 1.0) / (r * r + 1.0)
+            matched_any = False
+            for comp in components:
+                log_n_map = comp.get("log_n_by_ion") or {}
+                if ion_key in log_n_map:
+                    matched_any = True
+                    n_col = 10.0 ** float(log_n_map[ion_key])
+                    b_kms = max(1.0, float(comp.get("b_kms", 20.0)))
+                    v_off = float(comp.get("v_offset_kms", 0.0))
+                    tau_0 = (n_col * f_osc * wrest_a) / (aodm_prefactor * b_kms * math.sqrt(math.pi))
+                    tau_total += tau_0 * np.exp(-(((vel - v_off) / b_kms) ** 2))
+            if not matched_any and not components:
+                tau_total += 1.2 * np.exp(-0.5 * ((vel / 35.0) ** 2))
+
+        flux_intr = np.exp(-np.minimum(tau_total, 80.0))
+        d_lam = float(wave[1] - wave[0]) if wave.size > 1 else d_lam_target
+        sigma_lam = (sigma_lsf_kms / c_kms) * w_mid
+        half_k = max(1, min(512, int(math.ceil(4.0 * sigma_lam / max(d_lam, 1e-9)))))
+        kx = np.arange(-half_k, half_k + 1, dtype=float) * d_lam
+        kernel = np.exp(-0.5 * ((kx / max(sigma_lam, 1e-9)) ** 2))
+        kernel /= np.sum(kernel)
+        padded = np.pad(flux_intr, half_k, mode="edge")
+        flux_conv = np.convolve(padded, kernel, mode="valid")
+        inv_snr = 1.0 / max(snr, 3.0)
+        sig = np.maximum(inv_snr * np.sqrt(0.35 + 0.65 * np.clip(flux_conv, 0.0, 1.5)), 1e-4)
+        flux_obs = np.clip(flux_conv + sig * rng.standard_normal(n_pix), -0.25, 1.6)
+        wave_parts.append(wave)
+        flux_parts.append(flux_obs)
+        sig_parts.append(sig)
+
+    return np.concatenate(wave_parts), np.concatenate(flux_parts), np.concatenate(sig_parts)
+
+
 def _run_linetools(params: dict[str, Any], file_path: str | None) -> dict[str, Any]:
     import astropy.units as u  # type: ignore
     import numpy as np  # type: ignore
+    from linetools.lists.linelist import LineList  # type: ignore
     from linetools.spectra.xspectrum1d import XSpectrum1D  # type: ignore
     from linetools.spectralline import AbsLine  # type: ignore
 
-    z_abs = _safe_float(params.get("z_abs", params.get("redshift")), 0.25)
+    preset_id = str(params.get("preset_id") or "cos_halos_lstar")
+    z_abs = _safe_float(params.get("z_abs", params.get("redshift")), 0.226)
     v_min = _safe_float(params.get("v_min_kms", params.get("vmin")), -150.0)
     v_max = _safe_float(params.get("v_max_kms", params.get("vmax")), 150.0)
+    v_window = max(abs(v_min), abs(v_max), _safe_float(params.get("v_window_kms"), 350.0))
+    resolving_power = _safe_float(params.get("resolving_power"), 18000.0)
+    snr = _safe_float(params.get("snr"), 24.0)
+    seed = _safe_int(params.get("seed"), 226, 0, 2**31 - 1)
     wrest = _safe_float(params.get("wrest_angstrom"), 1215.6701)
 
-    source = "synthetic_line_test"
-    wave_arr = None
-    flux_arr = None
-    sig_arr = None
+    raw_transitions = params.get("transitions")
+    transitions_meta: list[tuple[str, float, float, str]] = []
+    if isinstance(raw_transitions, list) and raw_transitions:
+        seen: set[str] = set()
+        for item in raw_transitions[:24]:
+            tid = str(item).strip()
+            if not tid or tid in seen:
+                continue
+            seen.add(tid)
+            if tid in _LINETOOLS_CURATED_TRANSITIONS:
+                w0, f0, ion0 = _LINETOOLS_CURATED_TRANSITIONS[tid]
+                transitions_meta.append((tid, w0, f0, ion0))
+            else:
+                try:
+                    al_probe = AbsLine(tid, z=z_abs)
+                    w0 = float(al_probe.wrest.to(u.AA).value)
+                    f0 = float(al_probe.data.get("f", 0.1))
+                    ion0 = tid.split()[0]
+                    transitions_meta.append((tid, w0, f0, ion0))
+                except Exception:
+                    continue
+    if not transitions_meta:
+        transitions_meta = [(f"{wrest:.4f}", wrest, 0.4164, "HI")]
+
+    source = f"preset_synthetic:{preset_id}"
     spec = None
 
     if file_path and os.path.isfile(file_path):
@@ -552,71 +828,87 @@ def _run_linetools(params: dict[str, Any], file_path: str | None) -> dict[str, A
                 spec = XSpectrum1D.from_file(file_path)
                 source = "uploaded_fits"
             except Exception:
-                cols, rows, _ = _load_uploaded_table(file_path, max_rows=20000)
-                c_w = _find_col(cols, ["wavelength", "wave", "lambda", "wave_angstrom", "lam"])
-                c_f = _find_col(cols, ["flux", "norm_flux", "flam", "intensity"])
-                c_s = _find_col(cols, ["sigma", "err", "error", "flux_err", "sig"])
-                if c_w and c_f and len(rows) >= 5:
-                    wave_arr = np.array([_safe_float(r.get(c_w), float("nan")) for r in rows], dtype=float)
-                    flux_arr = np.array([_safe_float(r.get(c_f), float("nan")) for r in rows], dtype=float)
-                    sig_arr = (
-                        np.array([_safe_float(r.get(c_s), 0.05) for r in rows], dtype=float)
-                        if c_s
-                        else np.full_like(flux_arr, 0.05)
-                    )
-                    mask = np.isfinite(wave_arr) & np.isfinite(flux_arr) & np.isfinite(sig_arr)
-                    wave_arr, flux_arr, sig_arr = wave_arr[mask], flux_arr[mask], np.maximum(sig_arr[mask], 1e-4)
-                    spec = XSpectrum1D.from_tuple((wave_arr * u.AA, flux_arr, sig_arr))
-                    source = "uploaded_fits_table"
-        else:
-            cols, rows, _ = _read_tabular_rows(file_path, max_rows=20000)
-            c_w = _find_col(cols, ["wavelength", "wave", "lambda", "wave_angstrom", "lam"])
-            c_f = _find_col(cols, ["flux", "norm_flux", "flam", "intensity"])
-            c_s = _find_col(cols, ["sigma", "err", "error", "flux_err", "sig"])
-            if c_w and c_f and len(rows) >= 5:
-                wave_arr = np.array([_safe_float(r.get(c_w), float("nan")) for r in rows], dtype=float)
-                flux_arr = np.array([_safe_float(r.get(c_f), float("nan")) for r in rows], dtype=float)
-                if c_s:
-                    sig_arr = np.array([_safe_float(r.get(c_s), 0.05) for r in rows], dtype=float)
-                else:
-                    sig_arr = np.full_like(flux_arr, 0.05)
-                mask = np.isfinite(wave_arr) & np.isfinite(flux_arr) & np.isfinite(sig_arr)
-                wave_arr, flux_arr, sig_arr = wave_arr[mask], flux_arr[mask], np.maximum(sig_arr[mask], 1e-4)
+                wave_arr, flux_arr, sig_arr, source = _load_linetools_uploaded_arrays(file_path)
                 spec = XSpectrum1D.from_tuple((wave_arr * u.AA, flux_arr, sig_arr))
-                source = "uploaded_table"
+        else:
+            wave_arr, flux_arr, sig_arr, source = _load_linetools_uploaded_arrays(file_path)
+            spec = XSpectrum1D.from_tuple((wave_arr * u.AA, flux_arr, sig_arr))
 
     if spec is None:
-        wobs = wrest * (1.0 + z_abs)
-        wave_arr = np.linspace(wobs - 15.0, wobs + 15.0, 601)
-        vel = 299792.458 * (wave_arr / wobs - 1.0)
-        tau = 1.2 * np.exp(-0.5 * (vel / 35.0) ** 2)
-        flux_arr = np.exp(-tau)
-        sig_arr = np.full_like(flux_arr, 0.03)
+        raw_comps = params.get("synthetic_components")
+        components = (
+            raw_comps
+            if isinstance(raw_comps, list) and raw_comps
+            else _LINETOOLS_PRESET_COMPONENTS.get(preset_id, [])
+        )
+        wave_arr, flux_arr, sig_arr = _synthesize_linetools_preset_spectrum(
+            transitions_meta=transitions_meta,
+            z_abs=z_abs,
+            v_window_kms=v_window,
+            resolving_power=resolving_power,
+            snr=snr,
+            seed=seed,
+            components=components,
+        )
         spec = XSpectrum1D.from_tuple((wave_arr * u.AA, flux_arr, sig_arr))
 
-    abslin = AbsLine(wrest * u.AA, z=z_abs)
-    abslin.analy["spec"] = spec
-    abslin.limits.set([v_min, v_max] * u.km / u.s)
-    abslin.measure_restew()
-    abslin.measure_aodm()
+    ism_ll = LineList("ISM")
+    measured_lines: list[dict[str, Any]] = []
+    skipped_lines: list[str] = []
+    for tid, w0, _f0, _ion0 in transitions_meta:
+        try:
+            abslin = AbsLine(w0 * u.AA, z=z_abs, linelist=ism_ll)
+            abslin.analy["spec"] = spec
+            abslin.limits.set([v_min, v_max] * u.km / u.s)
+            abslin.measure_restew()
+            abslin.measure_aodm()
 
-    ew = float(abslin.attrib["EW"].to(u.AA).value)
-    sig_ew = float(abslin.attrib["sig_EW"].to(u.AA).value)
-    log_n = float(abslin.attrib["logN"])
-    sig_log_n = float(abslin.attrib["sig_logN"])
+            ew = float(abslin.attrib["EW"].to(u.AA).value)
+            sig_ew = float(abslin.attrib["sig_EW"].to(u.AA).value)
+            log_n = float(abslin.attrib["logN"])
+            sig_log_n = float(abslin.attrib["sig_logN"])
+            flag_n = int(abslin.attrib.get("flag_N", 1))
+            measured_lines.append(
+                {
+                    "id": tid,
+                    "transition": str(abslin.name),
+                    "wrest_angstrom": round(float(abslin.wrest.to(u.AA).value), 4),
+                    "z_abs": round(z_abs, 6),
+                    "rest_ew_angstrom": round(ew, 5) if math.isfinite(ew) else 0.0,
+                    "rest_ew_err_angstrom": round(sig_ew, 5) if math.isfinite(sig_ew) else 0.0,
+                    "ew_rest_ma": round(ew * 1000.0, 2) if math.isfinite(ew) else 0.0,
+                    "sigma_ew_rest_ma": round(sig_ew * 1000.0, 2) if math.isfinite(sig_ew) else 0.0,
+                    "log_n_aodm": round(log_n, 4) if math.isfinite(log_n) else None,
+                    "log_n_err": round(sig_log_n, 4) if math.isfinite(sig_log_n) else None,
+                    "flag_n": flag_n,
+                }
+            )
+        except Exception:
+            skipped_lines.append(tid)
 
+    if not measured_lines:
+        raise ValueError(
+            f"linetools could not measure any requested transitions ({[t[0] for t in transitions_meta]}) "
+            f"in the spectrum at z_abs={z_abs:.5f} (wavelength range "
+            f"[{float(spec.wvmin.to(u.AA).value):.2f}, {float(spec.wvmax.to(u.AA).value):.2f}] A)."
+        )
+
+    primary = measured_lines[0]
     return {
         "engine": "linetools",
         "input_source": source,
-        "transition": str(abslin.name),
-        "wrest_angstrom": round(float(abslin.wrest.to(u.AA).value), 4),
+        "preset_id": preset_id,
+        "transition": primary["transition"],
+        "wrest_angstrom": primary["wrest_angstrom"],
         "z_abs": round(z_abs, 6),
         "v_window_kms": [v_min, v_max],
-        "rest_ew_angstrom": round(ew, 5),
-        "rest_ew_err_angstrom": round(sig_ew, 5),
-        "log_n_aodm": round(log_n, 4) if math.isfinite(log_n) else None,
-        "log_n_err": round(sig_log_n, 4) if math.isfinite(sig_log_n) else None,
+        "rest_ew_angstrom": primary["rest_ew_angstrom"],
+        "rest_ew_err_angstrom": primary["rest_ew_err_angstrom"],
+        "log_n_aodm": primary["log_n_aodm"],
+        "log_n_err": primary["log_n_err"],
         "n_pixels": int(len(spec.wavelength)),
+        "transitions": measured_lines,
+        "skipped_transitions": skipped_lines,
     }
 
 
