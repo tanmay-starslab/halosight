@@ -1984,28 +1984,27 @@ async fn flush_sse_with_timeout(
     }
 }
 
-/// Stream wrapper that cancels a `CancellationToken` immediately when the HTTP response
+/// AsyncRead wrapper that cancels a `CancellationToken` immediately when the HTTP response
 /// body is dropped (e.g. when an idle SSE client disconnects), releasing the producer task
 /// and `TerminalSseClientGuard` without waiting for the keepalive timer.
-struct CancelOnDropStream<S> {
-    inner: S,
+struct CancelOnDropReader<R> {
+    inner: R,
     cancel: CancellationToken,
 }
 
-impl<S> Drop for CancelOnDropStream<S> {
+impl<R> Drop for CancelOnDropReader<R> {
     fn drop(&mut self) {
         self.cancel.cancel();
     }
 }
 
-impl<S: futures_util::Stream + Unpin> futures_util::Stream for CancelOnDropStream<S> {
-    type Item = S::Item;
-
-    fn poll_next(
+impl<R: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for CancelOnDropReader<R> {
+    fn poll_read(
         mut self: std::pin::Pin<&mut Self>,
         cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Self::Item>> {
-        std::pin::Pin::new(&mut self.inner).poll_next(cx)
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
     }
 }
 
@@ -2316,10 +2315,10 @@ pub async fn session_stream_handler(
         }
     });
 
-    let stream = CancelOnDropStream {
-        inner: ReaderStream::new(reader),
+    let stream = ReaderStream::new(CancelOnDropReader {
+        inner: reader,
         cancel: stream_cancel,
-    };
+    });
     let mut resp = Response::new(Body::from_stream(stream));
     *resp.status_mut() = StatusCode::OK;
     let resp_headers = resp.headers_mut();
