@@ -1775,6 +1775,7 @@ export class RenderStudioPanel {
   private keyStatusEl!: HTMLElement;
   private movieBusy = false;
   private movieCancel = false;
+  private disposed = false;
   private tfHistCanvas: HTMLCanvasElement | null = null;
   private tfHistBandEl: HTMLElement | null = null;
   private tfMinHandleEl: HTMLButtonElement | null = null;
@@ -2124,6 +2125,7 @@ export class RenderStudioPanel {
   }
 
   dispose(): void {
+    this.disposed = true;
     this.el.remove();
   }
 
@@ -3874,6 +3876,7 @@ export class RenderStudioPanel {
   }
 
   private async exportOfflineHtml(btn: HTMLButtonElement, status: HTMLElement): Promise<void> {
+    if (this.disposed) return;
     if (!this.host.requestExportCube) {
       status.textContent = 'Not available in this view';
       return;
@@ -3883,18 +3886,26 @@ export class RenderStudioPanel {
     try {
       const [{ parseExportCube, buildOfflineVolumeHtml, offlineVolumeFilename }, { triggerBlobDownload }] =
         await Promise.all([import('../lib/offlineVolumeHtml'), import('../lib/exportUtils')]);
-      const cube = parseExportCube(await this.host.requestExportCube());
+      if (this.disposed) return;
+      const rawCube = await this.host.requestExportCube();
+      if (this.disposed) return;
+      const cube = parseExportCube(rawCube);
       if (typeof cube === 'string') {
         status.textContent = cube;
         return;
       }
       const name = offlineVolumeFilename(cube);
-      triggerBlobDownload(new Blob([buildOfflineVolumeHtml(cube)], { type: 'text/html;charset=utf-8' }), name, 5000);
+      const html = buildOfflineVolumeHtml(cube);
+      if (this.disposed) return;
+      triggerBlobDownload(new Blob([html], { type: 'text/html;charset=utf-8' }), name, 5000);
       status.textContent = `Saved ${name}`;
     } catch (err) {
+      if (this.disposed) return;
       status.textContent = `Export failed: ${err instanceof Error ? err.message : String(err)}`;
     } finally {
-      btn.disabled = false;
+      if (!this.disposed) {
+        btn.disabled = false;
+      }
     }
   }
 

@@ -12,8 +12,10 @@ import {
   serializeUpstreamSedProvenanceJson,
   UPSTREAM_SED_ENGINES,
   UPSTREAM_SED_SAMPLERS,
+  UpstreamSedWorkbenchModal,
   type UpstreamSedRunResponse,
 } from '../UpstreamSedWorkbenchModal';
+import { withDom } from '../../test/domHarness';
 
 const SAMPLE_RESPONSE: UpstreamSedRunResponse = {
   engine: 'prospector',
@@ -172,5 +174,60 @@ describe('Phase B5 UpstreamSedWorkbenchModal', () => {
     assert.ok(src.includes('nYTicks'));
     assert.ok(src.includes('public openWithEngine('));
     assert.ok(src.includes('Analytical Preview Fallback'));
+  });
+
+  it('mounts in happy-dom without crashing on null m_uv/sfr_msun_yr and exposes grating + file upload controls', async () => {
+    await withDom(async () => {
+      const origFetch = globalThis.fetch;
+      const runResponseWithNulls: UpstreamSedRunResponse = {
+        ...SAMPLE_RESPONSE,
+        best_fit: {
+          ...SAMPLE_RESPONSE.best_fit,
+          sfr_msun_yr: null,
+          m_uv: null,
+        },
+      };
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/api/upstream-sed/status')) {
+          return new Response(
+            JSON.stringify({
+              python_version: '3.12.0',
+              packages: [],
+              installed_count: 0,
+              total_count: 0,
+              upstream_engines_available: [],
+              samplers_available: [],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(JSON.stringify(runResponseWithNulls), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }) as typeof fetch;
+
+      try {
+        const modal = new UpstreamSedWorkbenchModal();
+        modal.open();
+        await new Promise((r) => setTimeout(r, 20));
+        assert.ok(modal.el.querySelector('#used-grating-select'), 'grating selector must exist');
+        assert.ok(modal.el.querySelector('#used-upload-file'), 'file upload input must exist');
+
+        const runBtn = modal.el.querySelector('#used-run-btn') as HTMLButtonElement | null;
+        assert.ok(runBtn, 'run button must exist');
+        runBtn.click();
+        await new Promise((r) => setTimeout(r, 30));
+
+        assert.ok(
+          modal.el.textContent?.includes('n/a | n/a'),
+          'null sfr_msun_yr and m_uv must render as n/a without throwing TypeError',
+        );
+        modal.destroy();
+      } finally {
+        globalThis.fetch = origFetch;
+      }
+    });
   });
 });

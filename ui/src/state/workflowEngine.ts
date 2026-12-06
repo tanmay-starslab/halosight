@@ -136,7 +136,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Run sigma-clipped continuum fitting, matched-filter line search, doublet redshift ranking, and BIC Voigt deblending.',
         expectedOutput: 'Detected absorber list (z_abs, log N, b_D, BIC delta)',
-        pythonSnippet: `blind = api_post("/api/spectra/blind-find", {"preset": "cos_ovi_civ", "auto_deblend_top": True})\nprint("Step 2 [Blind Finder]:", len(blind.get("components", [])), "Voigt components recovered")`,
+        pythonSnippet: `blind = api_post("/api/spectra/blind-find", {"preset": "cos_ovi_civ", "auto_deblend_top": True})\nprint("Step 2 [Blind Finder]:", len(blind.get("systems", [])), "systems,", len((blind.get("top_deblend") or {}).get("components", [])), "Voigt components recovered")`,
       },
       {
         id: 'bayesian-cloudy',
@@ -184,7 +184,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Inspect SWIFT, Gadget-4, AREPO, RAMSES, Enzo, ChaNGa, or Astropy ECSV snapshots with automatic unit validation.',
         expectedOutput: 'Validated particle/cell schema and physical unit conversion table',
-        pythonSnippet: `schema = api_get("/api/import/formats")\nprint("Step 1 [Universal Importer]: supported formats =", len(schema.get("formats", [])))`,
+        pythonSnippet: `schema = api_get("/api/import/formats")\nprint("Step 1 [Universal Importer]: supported formats =", len(schema.get("supported_formats", [])))`,
       },
       {
         id: 'adaptive-lod',
@@ -195,7 +195,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Build a simulation-driven Sparse Voxel Octree with 18^3 ghost-apron bricks, empty-space skipping, and off-center hotspot refinement.',
         expectedOutput: 'SVO level histogram, VRAM savings factor, and refined off-center bricks',
-        pythonSnippet: `svo = api_post("/api/volume/svo-manifest", {"max_depth": 4, "brick_size": 16, "slice_res": 64})\nprint("Step 2 [Adaptive SVO]: active bricks =", svo.get("active_bricks"))`,
+        pythonSnippet: `svo = api_post("/api/volume/svo-manifest", {"max_depth": 4, "brick_size": 16, "slice_res": 64})\nprint("Step 2 [Adaptive SVO]: active bricks =", svo.get("non_empty_leaf_nodes"))`,
       },
       {
         id: 'perf-profiler',
@@ -232,7 +232,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Fit NFW, Einasto, Read+16 Core-NFW, and Burkert profiles against rotation curves and check the Radial Acceleration Relation.',
         expectedOutput: 'Best-fit halo concentration c_200, inner slope alpha_in, and RAR residual',
-        pythonSnippet: `dm = api_post("/api/dm-halos/analyze", {"profile": "core_nfw"})\nprint("Step 1 [DM Halo & SPARC RAR]: best BIC =", dm.get("bic"))`,
+        pythonSnippet: `dm = api_post("/api/dm-halos/analyze", {"source": "fire2_cored_dwarf"})\nprint("Step 1 [DM Halo & SPARC RAR]: best =", dm.get("best_model_id"), "delta_BIC =", dm.get("best_delta_bic_vs_nfw"))`,
       },
       {
         id: 'substructure-planes',
@@ -243,7 +243,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Measure the subhalo mass function (SHMF), Too-Big-to-Fail V_max kinematics, and Monte Carlo 3D satellite-plane flattening p-value.',
         expectedOutput: 'SHMF slope, TBTF satellite count, and inertia-tensor c/a p-value',
-        pythonSnippet: `sub = api_post("/api/substructure/analyze", {"n_mc": 500})\nprint("Step 2 [Substructure Lab]: plane c/a =", sub.get("plane_c_over_a"))`,
+        pythonSnippet: `sub = api_post("/api/substructure/analyze", {"n_mc": 500})\nprint("Step 2 [Substructure Lab]: plane c/a =", sub.get("planes", {}).get("c_over_a"))`,
       },
       {
         id: 'chem-evo-budget',
@@ -254,7 +254,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Evolve CCSN, SN Ia, and AGB yields along [alpha/Fe] vs [Fe/H] and account for disk, ISM, and CGM missing metals.',
         expectedOutput: 'Yield tracks, [alpha/Fe] knee location, and Peeples+14 CGM metal fraction',
-        pythonSnippet: `chem = api_post("/api/chem/evolve", {"sfe_gyr": 0.4})\nprint("Step 3 [Chemical Evolution]: CGM metal fraction =", chem.get("cgm_metal_fraction"))`,
+        pythonSnippet: `chem = api_post("/api/chem/evolve", {"sfe_gyr_inv": 0.4})\nprint("Step 3 [Chemical Evolution]: CGM metal fraction =", chem.get("metal_budget", {}).get("frac_cgm_total"))`,
       },
     ],
   },
@@ -302,7 +302,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Decompose DM_cosmic(z) and CGM DM_halo(ρ/R₂₀₀) to constrain f_IGM and f_CGM missing-baryon posteriors.',
         expectedOutput: 'Macquart DM-z relation, halo DM excess, and (f_IGM, f_CGM) posterior',
-        pythonSnippet: `frb = api_post("/api/frb/macquart", {"redshift": max(0.3, REDSHIFT), "impact_kpc": IMPACT_KPC})\nprint("Step 3 [FRB Tomography]: DM_cosmic =", frb.get("dm_cosmic_pc_cm3"), "pc cm^-3")`,
+        pythonSnippet: `frb = api_post("/api/frb/macquart", {"pdf_z": max(0.3, REDSHIFT)})\nprint("Step 3 [FRB Tomography]: DM_cosmic(z=1) =", frb.get("dm_cosmic_z1"), "pc cm^-3")`,
       },
     ],
   },
@@ -328,7 +328,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Synthesize 5 eV XRISM Resolve Fe XXV/XXVI triplets, tSZ/kSZ Compton-y maps, and radial hydrostatic mass bias 1 - b(r).',
         expectedOutput: 'Turbulent velocity σᵥ, Compton-y profile, and 1 − b(r) curve',
-        pythonSnippet: `icm = api_post("/api/xrism/spectrum", {})\nprint("Step 1 [XRISM Fe-K & SZ]: sigma_v =", icm.get("sigma_v_kms"), "km/s")`,
+        pythonSnippet: `icm = api_post("/api/xrism/spectrum", {})\nprint("Step 1 [XRISM Fe-K & SZ]: sigma_v =", icm.get("recovered_sigma_turb_kms"), "km/s")`,
       },
       {
         id: 'agn-smbh',
@@ -339,7 +339,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Model Shakura-Sunyaev + clumpy torus SEDs, DRW/ICCF broad-line reverberation lags, and Bondi jet quenching.',
         expectedOutput: 'AGN bolometric SED, BLR lag τ(cent), and M(BH) scaling position',
-        pythonSnippet: `agn = api_post("/api/agn/sed", {"log_mbh": 9.1})\nprint("Step 2 [AGN Reverberation]: tau_BLR =", agn.get("blr_lag_days"), "days")`,
+        pythonSnippet: `agn = api_post("/api/agn/reverberation", {"log_m_bh": 9.1})\nprint("Step 2 [AGN Reverberation]: tau_BLR =", agn.get("tau_cent_days"), "days")`,
       },
       {
         id: 'gw-smbh',
@@ -350,7 +350,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Compute PhenomA characteristic strain h_c(f) against LISA & NANOGrav 15-yr PTA, Final-Parsec hardening, and recoil kick.',
         expectedOutput: 'GW strain SNR, coalescence timescale, and host CGM recoil offset',
-        pythonSnippet: `gw = api_post("/api/gw/analyze", {"log_mtot": 9.2, "mass_ratio": 0.35, "redshift": max(0.15, REDSHIFT)})\nprint("Step 3 [GW SMBH Merger]: SNR =", gw.get("snr"))`,
+        pythonSnippet: `gw = api_post("/api/gw/analyze", {"log10_m1_msun": 9.2, "mass_ratio_q": 0.35, "redshift": max(0.15, REDSHIFT)})\nprint("Step 3 [GW SMBH Merger]: SNR =", gw.get("snr_lisa"))`,
       },
     ],
   },
@@ -376,7 +376,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Inspect PartType5 protostars, bipolar jets, Chabrier/Kroupa IMF, column density N-PDF, and virial parameter alpha_vir.',
         expectedOutput: 'Protostellar IMF slope, SFE(t), and magnetized cloud virial state',
-        pythonSnippet: `gmc = api_post("/api/starforge/analyze", {"cloud_mass_msun": 2e4})\nprint("Step 1 [STARFORGE GMC]: SFE =", gmc.get("sfe_pct"), "%")`,
+        pythonSnippet: `gmc = api_post("/api/starforge/analyze", {"preset_id": "m2e4_fiducial"})\nprint("Step 1 [STARFORGE GMC]: SFE =", gmc.get("sfe_current"))`,
       },
       {
         id: 'mhd-topology',
@@ -387,7 +387,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Visualize Cabral-Leedom LIC magnetic drapery, Helmholtz solenoidal/compressive turbulence E_K(k)/E_B(k), and RM-CLEAN.',
         expectedOutput: 'Plasma beta, Alfven Mach number, and Faraday depth dispersion spectrum',
-        pythonSnippet: `mhd = api_post("/api/mhd/analyze", {})\nprint("Step 2 [MHD LIC & RM]: mean plasma beta =", mhd.get("plasma_beta"))`,
+        pythonSnippet: `mhd = api_post("/api/mhd/analyze", {})\nprint("Step 2 [MHD LIC & RM]: mean plasma beta =", mhd.get("turbulence", {}).get("mean_beta"))`,
       },
       {
         id: 'multiphase-outflows',
@@ -398,7 +398,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Measure mass, energy, and metal loading factors (eta_M, eta_E, eta_Z), Bernoulli escape vs fountain, and P-Cygni profiles.',
         expectedOutput: 'Phase-resolved loading factors and synthetic down-the-barrel absorption',
-        pythonSnippet: `wind = api_post("/api/outflows/analyze", {})\nprint("Step 3 [Galactic Outflows]: eta_M =", wind.get("eta_m"))`,
+        pythonSnippet: `wind = api_post("/api/outflows/analyze", {})\nprint("Step 3 [Galactic Outflows]: eta_M =", wind.get("loading", {}).get("peak_eta_m"))`,
       },
     ],
   },
@@ -424,7 +424,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Explore turbulent magnetized molecular cloud collapse, protostellar outflow momentum feedback, and IMF emergence.',
         expectedOutput: 'Protostellar mass distribution, cloud virial state, and jet energetics',
-        pythonSnippet: `gmc = api_post("/api/starforge/analyze", {"cloud_mass_msun": 2e4})\nprint("Step 1 [STARFORGE GMC]: SFE =", gmc.get("sfe_pct"), "%")`,
+        pythonSnippet: `gmc = api_post("/api/starforge/analyze", {"preset_id": "m2e4_fiducial"})\nprint("Step 1 [STARFORGE GMC]: SFE =", gmc.get("sfe_current"))`,
       },
       {
         id: 'cradle-protodisk',
@@ -435,7 +435,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Synthesize 1.25 mm ALMA continuum rings, Toomre Q stability, CO/H₂O snowlines, and planet-carved Kanagawa gap depths.',
         expectedOutput: 'Synthetic ALMA continuum map, radial optical depth profile, and gap masses',
-        pythonSnippet: `disk = api_post("/api/proto-disk/synthesize", {"preset": "hd163296", "grid_size": 64, "n_radial": 96})\nprint("Step 2 [ALMA DSHARP]: disk mass =", disk.get("disk_mass_msun"), "Msun")`,
+        pythonSnippet: `disk = api_post("/api/proto-disk/synthesize", {"preset": "hd163296", "grid_size": 64, "n_radial": 96})\nprint("Step 2 [ALMA DSHARP]: disk mass =", disk.get("m_disk_msun"), "Msun")`,
       },
       {
         id: 'cradle-exoplanet',
@@ -494,7 +494,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Model blue + red lanthanide kilonova bolometric light curves, multi-band AB magnitudes, and supernova remnant ISM feedback.',
         expectedOutput: 'Multi-band kilonova light curve, peak luminosity, and ejecta velocity',
-        pythonSnippet: `kn = api_post("/api/transients/lightcurve", {"kind": "kilonova", "n_points": 64})\nprint("Step 2 [GW170817 Kilonova]: lightcurve points =", len(kn.get("points", [])))`,
+        pythonSnippet: `kn = api_post("/api/transients/lightcurve", {"kind": "kilonova", "n_points": 64})\nprint("Step 2 [GW170817 Kilonova]: lightcurve points =", len(kn.get("lightcurve", [])))`,
       },
       {
         id: 'mm-xray-binary',
@@ -516,7 +516,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Evaluate PhenomA inspiral-merger-ringdown strain h_c(f) across LISA and PTA bands together with gravitational recoil kicks.',
         expectedOutput: 'Characteristic strain curve, LISA/PTA SNR, and final-spin recoil velocity',
-        pythonSnippet: `gw = api_post("/api/gw/analyze", {"log_mtot": 7.0, "mass_ratio": 0.5, "redshift": 1.0})\nprint("Step 4 [GW SMBH Mergers]: SNR =", gw.get("snr"))`,
+        pythonSnippet: `gw = api_post("/api/gw/analyze", {"log10_m1_msun": 7.0, "mass_ratio_q": 0.5, "redshift": 1.0})\nprint("Step 4 [GW SMBH Mergers]: SNR =", gw.get("snr_lisa"))`,
       },
     ],
   },
@@ -575,7 +575,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Close the low-z cosmic baryon census using localized FRB dispersion measures DM_cosmic(z) and foreground halo intersections.',
         expectedOutput: 'Macquart DM(z) curve, IGM/CGM baryon partition, and Ω_b consistency',
-        pythonSnippet: `frb = api_post("/api/frb/macquart", {"redshift": 0.5, "impact_kpc": IMPACT_KPC})\nprint("Step 4 [FRB Tomography]: DM_cosmic =", frb.get("dm_cosmic_pc_cm3"), "pc cm^-3")`,
+        pythonSnippet: `frb = api_post("/api/frb/macquart", {"pdf_z": 0.5})\nprint("Step 4 [FRB Tomography]: DM_cosmic(z=1) =", frb.get("dm_cosmic_z1"), "pc cm^-3")`,
       },
     ],
   },
@@ -728,7 +728,11 @@ export function exportWorkflowPython(
   const redshift = typeof ctx?.redshift === 'number' && Number.isFinite(ctx.redshift) ? ctx.redshift : 0.0;
   const bKpc = typeof ctx?.bKpc === 'number' && Number.isFinite(ctx.bKpc) ? ctx.bKpc : 45.0;
   const activeField = ctx?.activeField ?? 'nH';
-  const apiBase = ctx?.apiBase || 'http://127.0.0.1:8795';
+  const apiBase =
+    ctx?.apiBase ||
+    (typeof window !== 'undefined' && window.location?.origin && window.location.origin !== 'null'
+      ? window.location.origin
+      : 'http://127.0.0.1:8790');
 
   const stepBlocks = wf.steps
     .map((step, idx) => {
