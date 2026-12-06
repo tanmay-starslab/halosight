@@ -79,6 +79,7 @@ pub const ALLOWED_UPSTREAM_MODULES: &[&str] = &[
     "emcee",
     "fire_studio",
     "firefly",
+    "firestudio",
     "fsps",
     "gala",
     "galapy",

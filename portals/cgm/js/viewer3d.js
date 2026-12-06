@@ -3499,6 +3499,11 @@ void main() {
   function endMovie() {
     movieGen++; movieH = 0;
     adaptiveCtl.setMovieActive(false);
+    if (postFxCanvas) {
+      postFxCanvas.width = 0;
+      postFxCanvas.height = 0;
+      postFxCanvas = null;
+    }
     if (!movieSaved || disposed) { movieSaved = null; return; }
     const s = movieSaved; movieSaved = null;
     movGov.configure({targetMs: adaptiveCtl.getTargetMs(), max: adaptiveCtl.getMaxMovingRung(baseMaxRung)});
@@ -3727,16 +3732,19 @@ void main() {
     render();
   }
 
+  let postFxCanvas = null;
   function compositePostFxToCanvas(sourceCanvas) {
     if (!sourceCanvas || sourceCanvas.width <= 0 || sourceCanvas.height <= 0) return sourceCanvas;
     const filterStr = canvas?.style?.filter || "";
     const vignette = Number.isFinite(+studioPostFx.vignette) ? Math.max(0.0, Math.min(1.0, +studioPostFx.vignette)) : 0;
     if (!filterStr && vignette <= 0.005) return sourceCanvas;
-    const out = document.createElement("canvas");
-    out.width = sourceCanvas.width;
-    out.height = sourceCanvas.height;
+    if (!postFxCanvas) postFxCanvas = document.createElement("canvas");
+    const out = postFxCanvas;
+    if (out.width !== sourceCanvas.width) out.width = sourceCanvas.width;
+    if (out.height !== sourceCanvas.height) out.height = sourceCanvas.height;
     const ctx = out.getContext("2d");
     if (!ctx) return sourceCanvas;
+    ctx.clearRect(0, 0, out.width, out.height);
     if (filterStr) ctx.filter = filterStr;
     ctx.drawImage(sourceCanvas, 0, 0, out.width, out.height);
     ctx.filter = "none";
