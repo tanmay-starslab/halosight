@@ -1772,8 +1772,10 @@ use std::io::Read;
         std::fs::write(tmp_cache.join("cgm/a.bin"), vec![1_u8; 2048]).unwrap();
         std::fs::write(tmp_cache.join("cgm/nested/b.bin"), vec![2_u8; 4096]).unwrap();
         std::fs::write(tmp_cache.join("hf/icm-atlas/c.bin"), vec![3_u8; 8192]).unwrap();
-        // Also place a root-level file to ensure total file/byte accounting includes it safely
-        std::fs::write(tmp_cache.join("index.json"), vec![b'x'; 1024]).unwrap();
+        // Persistent user/lab state outside allowlisted cache subdirs must be excluded from cache stats
+        std::fs::write(tmp_cache.join("remote_profiles.json"), vec![b'x'; 1024]).unwrap();
+        std::fs::create_dir_all(tmp_cache.join("labs/jobs/lab-1")).unwrap();
+        std::fs::write(tmp_cache.join("labs/jobs/lab-1/state.json"), vec![b'y'; 512]).unwrap();
 
         let app = build_router(AppState::new("ui/dist", &tmp_cache));
         let resp = app
@@ -1789,10 +1791,10 @@ use std::io::Read;
 
         let body = resp.into_body().collect().await.unwrap().to_bytes();
         let stats: StatsResponse = serde_json::from_slice(&body).unwrap();
-        let expected_bytes = 2048_u64 + 4096 + 8192 + 1024;
+        let expected_bytes = 2048_u64 + 4096 + 8192;
         let expected_mb = (expected_bytes as f64) / (1024.0 * 1024.0);
 
-        assert_eq!(stats.cache_files, 4);
+        assert_eq!(stats.cache_files, 3);
         assert!(
             (stats.cache_mb - expected_mb).abs() < 1e-12,
             "cache_mb mismatch: got {}, expected {}",
