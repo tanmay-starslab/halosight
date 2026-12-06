@@ -2967,6 +2967,32 @@ def amr_cells_from_yt(
         raise ValueError(f"yt dataset has no {', '.join('/'.join(f) for f in missing)} field")
     present = {k for k in specs if names[k] in fields}
     defaulted = [(k, d) for k, (_, d) in specs.items() if k not in present]
+    # Preserve native neutral-hydrogen field when the dataset carries one (otherwise x_hi stays 0
+    # and cgs-core computes H I from its CLOUDY table, matching the HDF5 path).
+    hi_mode = None
+    hi_candidates = (
+        (("gas", "H_p0_number_density"), ("stream", "H_p0_number_density"))
+        if ptype is None
+        else ((ptype, "H_p0_number_density"),)
+    )
+    hi_frac_candidates = (
+        (("gas", "H_p0_fraction"), ("stream", "H_p0_fraction"))
+        if ptype is None
+        else ((ptype, "H_p0_fraction"),)
+    )
+    hi_field = next((f for f in hi_candidates if f in fields), None)
+    if hi_field is not None:
+        hi_mode = "number_density"
+        specs["hi_raw"] = ("1/cm**3", None)
+        names["hi_raw"] = hi_field
+        present.add("hi_raw")
+    else:
+        hi_field = next((f for f in hi_frac_candidates if f in fields), None)
+        if hi_field is not None:
+            hi_mode = "fraction"
+            specs["hi_raw"] = ("dimensionless", None)
+            names["hi_raw"] = hi_field
+            present.add("hi_raw")
     # Cell-centred B in uG. shortcut: only Athena++ (code_type 5) is checked against a known field
     # (scripts/tests/test_athena_pp_bridge.py); add other yt frontends with their own B test.
     bfield = code_type == 5 and ptype is None and all(("gas", f"magnetic_field_{ax}") in fields for ax in "xyz")
@@ -3009,6 +3035,12 @@ def amr_cells_from_yt(
     per = np.asarray(ds.periodicity, dtype=bool)
     coords[:, per] = np.remainder(coords[:, per] + 0.5 * domain_kpc[per], domain_kpc[per]) - 0.5 * domain_kpc[per]
     n = coords.shape[0]
+    if hi_mode == "number_density":
+        x_hi = np.clip(cols["hi_raw"] / nh_cm3, 0.0, 1.0)
+    elif hi_mode == "fraction":
+        x_hi = np.clip(cols["hi_raw"], 0.0, 1.0)
+    else:
+        x_hi = np.zeros(n, dtype=np.float64)
     r_p90 = float(np.percentile(np.linalg.norm(coords, axis=1), 90.0)) if n else 1.0
 
     f4 = lambda a: np.ascontiguousarray(a, dtype="<f4")  # noqa: E731
@@ -3024,7 +3056,7 @@ def amr_cells_from_yt(
         "z_zsun": f4(z_zsun),
         "hsml_kpc": f4(hsml_kpc),
         "mass_msun": f4(masses_msun),
-        "x_hi": f4(np.zeros(n)),
+        "x_hi": f4(x_hi),
     }
     if bfield:
         for ax in "xyz":

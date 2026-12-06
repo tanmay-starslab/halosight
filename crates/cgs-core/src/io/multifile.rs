@@ -73,6 +73,9 @@ pub struct StreamingLoadStats {
     /// field, so the load status can show that the data are not all from the file.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub unit_warnings: Vec<String>,
+    /// Reader label reported by the bridge (e.g. `"yt 4.4.0 (flash_hdf5)"`), shown in dataset info.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reader: Option<String>,
 }
 
 /// Result of consulting a `.cgs-idx` Morton brick directory prior to reading bulk shard data.
@@ -523,16 +526,84 @@ pub fn resolve_snapshot_shards(path: &Path) -> Result<SnapshotShardSet, IoError>
     })
 }
 
+/// Recursively sum regular file sizes under `root`, skipping symlinks to avoid cycles.
+/// Bounded to 65,536 entries so a pathological directory tree cannot stall inspection.
+fn sum_dir_bytes_recursive(root: &Path) -> Result<u64, IoError> {
+    const MAX_ENTRIES: usize = 65_536;
+    let mut total: u64 = 0;
+    let mut visited: usize = 0;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = match fs::read_dir(&dir) {
+            Ok(rd) => rd,
+            Err(e) if dir == root => return Err(IoError::from(e)),
+            Err(_) => continue,
+        };
+        for entry in entries.flatten() {
+            visited += 1;
+            if visited > MAX_ENTRIES {
+                return Ok(total);
+            }
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                stack.push(entry.path());
+            } else if ft.is_file() {
+                if let Ok(meta) = entry.metadata() {
+                    total = total.saturating_add(meta.len());
+                }
+            }
+        }
+    }
+    Ok(total)
+}
+
+/// If `path` is a numerically-suffixed shard (e.g. multi-file Gadget binary `snapshot_000.0`),
+/// sum all sibling regular files sharing the same stem and purely numeric extension.
+fn sum_numeric_sibling_bytes(path: &Path) -> Option<u64> {
+    let ext = path.extension()?.to_str()?;
+    if ext.is_empty() || !ext.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let stem = path.file_stem()?.to_str()?;
+    let parent = path.parent()?;
+    let prefix = format!("{stem}.");
+    let mut total: u64 = 0;
+    let mut count: usize = 0;
+    for entry in fs::read_dir(parent).ok()?.flatten() {
+        let ep = entry.path();
+        if !ep.is_file() {
+            continue;
+        }
+        let Some(name) = ep.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Some(suffix) = name.strip_prefix(&prefix) else {
+            continue;
+        };
+        if !suffix.is_empty() && suffix.bytes().all(|b| b.is_ascii_digit()) {
+            if let Ok(meta) = entry.metadata() {
+                total = total.saturating_add(meta.len());
+                count += 1;
+            }
+        }
+    }
+    (count >= 2).then_some(total)
+}
+
 /// A file or directory no native reader takes. The bridge hands it to `yt.load`, which either
 /// reads it or reports that yt does not recognise it (`_find_yt_output` in the bridge).
 fn yt_candidate(path: &Path) -> Result<SnapshotShardSet, IoError> {
     let total_bytes = if path.is_dir() {
-        let files: Vec<PathBuf> = fs::read_dir(path)?
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.is_file())
-            .collect();
-        sum_file_bytes(&files)?
+        // Walk subdirectories (e.g. AMReX/Nyx `Level_0/`, `Level_1/`) so plotfile size estimates
+        // reflect actual data volume rather than only top-level `Header` files.
+        sum_dir_bytes_recursive(path)?
+    } else if let Some(multi_bytes) = sum_numeric_sibling_bytes(path) {
+        multi_bytes
     } else {
         fs::metadata(path)?.len()
     };
@@ -1198,6 +1269,7 @@ impl SubvolumeChunkAccumulator {
             strided_by_budget: self.strided_by_budget,
             elapsed_ms,
             unit_warnings: Vec::new(),
+            reader: None,
         };
         (snap, stats)
     }
@@ -1393,11 +1465,23 @@ fn parse_bridge_streaming_stats(stderr: &str) -> Option<StreamingLoadStats> {
             _ => {}
         }
     }
-    // The flat split above cannot read a string array, so take the warnings from real JSON.
-    stats.unit_warnings = serde_json::from_str::<serde_json::Value>(json_str)
-        .ok()
-        .and_then(|v| serde_json::from_value(v.get("unit_warnings")?.clone()).ok())
-        .unwrap_or_default();
+    // The flat split above cannot read string arrays or strings containing commas/colons, so
+    // extract structured fields (`unit_warnings`, `reader`) from real JSON.
+    if let Ok(v) = serde_json::from_str::<serde_json::Value>(json_str) {
+        stats.unit_warnings = v
+            .get("unit_warnings")
+            .and_then(|w| serde_json::from_value(w.clone()).ok())
+            .unwrap_or_default();
+        stats.reader = v
+            .get("reader")
+            .and_then(|r| r.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if stats.reader.is_some() || !stats.unit_warnings.is_empty() {
+            parsed_any = true;
+        }
+    }
     parsed_any.then_some(stats)
 }
 
@@ -1809,6 +1893,7 @@ fn load_hdf5_subvolume_impl(
                 strided_by_budget: false,
                 elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
                 unit_warnings: Vec::new(),
+                reader: None,
             };
             return Ok((snap, stats, None));
         }
@@ -1856,6 +1941,7 @@ fn load_hdf5_subvolume_impl(
             strided_by_budget: false,
             elapsed_ms,
             unit_warnings: Vec::new(),
+            reader: None,
         }
     });
     stats.shards_total = shards_total;
@@ -1904,6 +1990,7 @@ pub fn load_multifile_subvolume(
                         strided_by_budget: false,
                         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
                         unit_warnings: Vec::new(),
+                        reader: None,
                     };
                     return Ok((snap, stats));
                 }
@@ -2004,28 +2091,34 @@ mod tests {
             "CGS_STREAM_STATS:{{\"shards_total\": 2, \"shards_read\": 2, \"shards_skipped\": 0, \
              \"raw_cells_scanned\": 10, \"cells_loaded\": 10, \"cropped_by_radius\": false, \
              \"strided_by_budget\": false, \"sampling\": \"full\", \"elapsed_ms\": 1.5, \
+             \"reader\": \"yt 4.4.0 (flash_hdf5)\", \
              \"unit_warnings\": [\"{w}\", \"Gas Density not found\"], \"unit_notes\": []}}"
         );
         let want = vec![w.to_string(), "Gas Density not found".to_string()];
         let stderr = format!("progress\n{line}\n");
         let core = parse_bridge_streaming_stats(&stderr).unwrap();
         assert_eq!(core.unit_warnings, want);
+        assert_eq!(core.reader.as_deref(), Some("yt 4.4.0 (flash_hdf5)"));
         assert_eq!(core.cells_loaded, 10);
         // The server parses the same line with serde (routes_simulation.rs).
         let serde: StreamingLoadStats =
             serde_json::from_str(line.strip_prefix("CGS_STREAM_STATS:").unwrap()).unwrap();
         assert_eq!(serde.unit_warnings, want);
-        // And the field reaches the JSON load response; empty lists stay out of it.
+        assert_eq!(serde.reader.as_deref(), Some("yt 4.4.0 (flash_hdf5)"));
+        // And the fields reach the JSON load response; empty/None values stay out of it.
         let j = serde_json::to_value(&serde).unwrap();
         assert_eq!(j["unit_warnings"][1], "Gas Density not found");
+        assert_eq!(j["reader"], "yt 4.4.0 (flash_hdf5)");
         let none = serde_json::to_value(StreamingLoadStats::default()).unwrap();
         assert!(none.get("unit_warnings").is_none());
+        assert!(none.get("reader").is_none());
         let old: StreamingLoadStats = serde_json::from_str(
             "{\"shards_total\":1,\"shards_read\":1,\"shards_skipped\":0,\"raw_cells_scanned\":1,\
              \"cells_loaded\":1,\"cropped_by_radius\":false,\"strided_by_budget\":false,\"elapsed_ms\":0}",
         )
         .unwrap();
         assert!(old.unit_warnings.is_empty());
+        assert!(old.reader.is_none());
     }
     use std::io::Write;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -2367,15 +2460,29 @@ mod tests {
         // Gadget binary or FLASH checkpoint: no extension the native readers know.
         let binary = root.join("snapshot_000");
         write_dummy(&binary, 64);
-        // AMReX plotfile: a directory without HDF5 shards.
+        // AMReX plotfile: a directory without HDF5 shards whose data live in Level_*/ subdirs.
         let plotfile = root.join("plt00100");
         fs::create_dir_all(plotfile.join("Level_0")).unwrap();
+        fs::create_dir_all(plotfile.join("Level_1")).unwrap();
         write_dummy(&plotfile.join("Header"), 16);
-        for (target, bytes) in [(&binary, 64), (&plotfile, 16)] {
+        write_dummy(&plotfile.join("Level_0").join("Cell_D_00000"), 4096);
+        write_dummy(&plotfile.join("Level_1").join("Cell_D_00000"), 2048);
+        // Multi-file Gadget binary: sibling numeric shards sum into total_bytes.
+        let gadget_dir = root.join("gadget_multi");
+        fs::create_dir_all(&gadget_dir).unwrap();
+        let gadget_0 = gadget_dir.join("snapshot_000.0");
+        write_dummy(&gadget_0, 512);
+        write_dummy(&gadget_dir.join("snapshot_000.1"), 768);
+        for (target, bytes) in [
+            (&binary, 64),
+            (&plotfile, 16 + 4096 + 2048),
+            (&gadget_0, 512 + 768),
+            (&gadget_dir, 512 + 768),
+        ] {
             let set = resolve_snapshot_shards(target).unwrap();
             assert_eq!(set.format, FileFormat::AmrYt, "{target:?}");
             assert_eq!(set.shards, vec![target.clone()]);
-            assert_eq!(set.total_bytes, bytes);
+            assert_eq!(set.total_bytes, bytes, "{target:?}");
             assert_eq!(
                 crate::io::inspect_path_fast(target).unwrap().sim_code,
                 crate::io::SimCodeKind::YtGeneric

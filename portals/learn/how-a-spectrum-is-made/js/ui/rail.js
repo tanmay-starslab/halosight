@@ -71,7 +71,7 @@ const SVGNS = "http://www.w3.org/2000/svg";
 export function createRail(root, hooks = {}) {
   root.classList.add("rail"); root.dataset.chrome = "rail";
   root.innerHTML = `
-    <button class="rail-fly hud-btn" type="button" data-noscrub data-chrome="fly" aria-label="Play" title="Play from here (scroll to go at your own pace)">
+    <button class="rail-fly hud-btn" type="button" data-noscrub data-chrome="fly" aria-label="Play" data-tooltip="Play from here (scroll to go at your own pace)">
       <svg viewBox="0 0 20 20" aria-hidden="true"><path class="i-fly" d="M6 4l9 6-9 6z"/><path class="i-pause" d="M6 4h3v12H6zM11 4h3v12h-3z"/></svg>
     </button>
     <div class="rail-track" role="slider" tabindex="0" aria-label="Story position" aria-valuemin="0" aria-valuemax="100" data-noscrub>
@@ -130,7 +130,7 @@ export function createRail(root, hooks = {}) {
     fly.classList.toggle("watch", !!opts.watch); fly.classList.toggle("paused", !!opts.paused);
     const playing = !!opts.watch && !opts.paused;
     fly.setAttribute("aria-label", playing ? "Pause" : "Play");
-    fly.title = playing ? "Pause" : "Play from here (scroll to go at your own pace)";
+    fly.dataset.tooltip = playing ? "Pause" : "Play from here (scroll to go at your own pace)";
     if (g) {
       const bx = opts.origin || {x: 0, y: 0};
       const place = (el, r) => { if (!r) return; el.style.left = (r.x - bx.x) + "px"; el.style.top = (r.y - bx.y) + "px"; el.style.width = r.w + "px"; el.style.height = r.h + "px"; };
