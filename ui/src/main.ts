@@ -835,7 +835,7 @@ function bootstrap(): () => void {
   let openCigaleToolkit = (): void => {};
   let openEnzoGrackleToolkit = (_opts?: { presetId?: string }): void => {};
   let openRamsesToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
-  let openCambClassToolkit = (_opts?: { presetId?: string | null }): void => {};
+  let openCambClassToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
   let openLenstronomyToolkit = (_opts?: { presetId?: string | null }): void => {};
   let openArepoSublinkToolkit = (_opts?: { presetId?: string | null }): void => {};
   let openPhoebeToolkit = (_opts?: { popout?: boolean; presetId?: string | null; preset?: string | null }): void => {};
@@ -2611,7 +2611,11 @@ function bootstrap(): () => void {
       redshift: obj.redshift,
       bKpc,
       activeField: st.renderMode === 'emission' ? `SB_${st.activeEmissionLine}` : st.activeField,
-      apiBase: API_BASE,
+      apiBase:
+        API_BASE ||
+        (typeof window !== 'undefined' && window.location?.origin && window.location.origin !== 'null'
+          ? window.location.origin
+          : 'http://127.0.0.1:8790'),
     };
   };
 
@@ -3296,7 +3300,7 @@ function bootstrap(): () => void {
       case 'camb':
       case 'class':
       case 'classy':
-        openCambClassToolkit({ presetId: presetId ?? undefined });
+        openCambClassToolkit({ popout: true, presetId: presetId ?? undefined });
         return true;
       case 'lenstronomy':
       case 'lenstronomy-toolkit':
@@ -4003,7 +4007,7 @@ function bootstrap(): () => void {
     void ramsesToolkitModal.open(opts);
   };
 
-  openCambClassToolkit = (opts?: { presetId?: string | null }) => {
+  openCambClassToolkit = (opts?: { popout?: boolean; presetId?: string | null }) => {
     void cambClassToolkitModal.open(opts);
   };
 

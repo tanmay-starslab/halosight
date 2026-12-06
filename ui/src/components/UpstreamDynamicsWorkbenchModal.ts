@@ -16,7 +16,6 @@ import { API_BASE } from '../api/client';
 import { getLabGlassIcon } from '../icons/labGlassIcons';
 import { triggerBlobDownload } from '../lib/exportUtils';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
-import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { UI_MONO, UI_SANS } from '../utils/typography';
 import { uisfx } from '../utils/uisfx';
@@ -121,6 +120,8 @@ export interface UpstreamDynamicsRunRequest {
   seed: number;
   cosmology: CosmologySpec;
   observed_rotation_curve?: ObservedRotationPoint[];
+  n_walkers?: number;
+  n_live?: number;
 }
 
 export interface PotentialProfilePoint {
@@ -461,7 +462,7 @@ export class UpstreamDynamicsWorkbenchModal {
   private activeTab: DynamicsCanvasTabId = 'orbit';
   private orbitProjection: 'xy' | 'rz' = 'xy';
   private icPathInputValue = '';
-  private icFrameValue: 'auto' | 'cartesian' | 'icrs' = 'auto';
+  private icFrameValue: 'auto' | 'cartesian' | 'icrs' | 'rotation_curve' = 'auto';
   private icLoadSummary = 'Using 3 built-in Milky Way benchmark orbits';
   private isRunning = false;
   private isLoadingIc = false;
@@ -471,7 +472,6 @@ export class UpstreamDynamicsWorkbenchModal {
   private icReqId = 0;
   private errorBanner: string | null = null;
   private resizeObserver: ResizeObserver | null = null;
-  private boundKeyHandler: ((e: KeyboardEvent) => void) | null = null;
 
   constructor(opts: UpstreamDynamicsWorkbenchOptions = {}) {
     this.opts = opts;
@@ -492,7 +492,7 @@ export class UpstreamDynamicsWorkbenchModal {
     if (this.overlay) {
       this.overlay.style.display = 'flex';
       this.overlay.setAttribute('aria-hidden', 'false');
-      (this.focusTrap ??= new ModalFocusTrap(this.overlay)).activate();
+      (this.focusTrap ??= new ModalFocusTrap(this.overlay, { onEscape: () => this.close() })).activate();
       uisfx.play('popover-open');
     }
     if (!this.statusData) {
@@ -548,10 +548,6 @@ export class UpstreamDynamicsWorkbenchModal {
       this.resizeObserver.disconnect();
       this.resizeObserver = null;
     }
-    if (this.boundKeyHandler) {
-      window.removeEventListener('keydown', this.boundKeyHandler);
-      this.boundKeyHandler = null;
-    }
     if (this.overlay) {
       this.overlay.remove();
       this.overlay = null;
@@ -601,34 +597,6 @@ export class UpstreamDynamicsWorkbenchModal {
     overlay.appendChild(panel);
     document.body.appendChild(overlay);
     this.overlay = overlay;
-
-    this.boundKeyHandler = (e: KeyboardEvent) => {
-      if (!this.isOpen()) return;
-      if (e.key === 'Escape') {
-        consumeEscapeEvent(e);
-        this.close();
-        return;
-      }
-      if (e.key === 'Tab' && this.overlay) {
-        const focusables = Array.from(
-          this.overlay.querySelectorAll<HTMLElement>(
-            'button:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])',
-          ),
-        );
-        if (focusables.length === 0) return;
-        const first = focusables[0];
-        const last = focusables[focusables.length - 1];
-        const active = document.activeElement as HTMLElement | null;
-        if (e.shiftKey && (!active || active === first || !this.overlay.contains(active))) {
-          e.preventDefault();
-          last.focus();
-        } else if (!e.shiftKey && (!active || active === last || !this.overlay.contains(active))) {
-          e.preventDefault();
-          first.focus();
-        }
-      }
-    };
-    window.addEventListener('keydown', this.boundKeyHandler);
 
     this.renderShell();
   }
@@ -845,6 +813,7 @@ export class UpstreamDynamicsWorkbenchModal {
       { id: 'stream', label: 'Tidal Stream', tip: 'Generate leading/trailing Lagrange-point stream' },
       { id: 'potential', label: 'Potential', tip: 'Decompose multi-component rotation curve Vc(R)' },
       { id: 'hmf', label: 'HMF / c(M)', tip: 'Compute Halo Mass Function & concentration-mass relation' },
+      { id: 'fit', label: 'Fit Vc(R)', tip: 'Fit halo potential parameters to rotation curve via emcee / dynesty' },
     ];
     const workflowButtons = workflows
       .map((wf) => {
@@ -1031,6 +1000,7 @@ export class UpstreamDynamicsWorkbenchModal {
                 <option value="auto" ${this.icFrameValue === 'auto' ? 'selected' : ''}>Auto</option>
                 <option value="cartesian" ${this.icFrameValue === 'cartesian' ? 'selected' : ''}>Cartesian</option>
                 <option value="icrs" ${this.icFrameValue === 'icrs' ? 'selected' : ''}>ICRS</option>
+                <option value="rotation_curve" ${this.icFrameValue === 'rotation_curve' ? 'selected' : ''}>Rotation Curve</option>
               </select>
             </div>
             <div style="display:flex;gap:6px;">
@@ -1057,6 +1027,16 @@ export class UpstreamDynamicsWorkbenchModal {
                     </label>`
                   : ''
               }
+              ${
+                this.requestState.workflow === 'fit'
+                  ? `<label style="display:flex;flex-direction:column;gap:2px;color:#cbd5e1;">MCMC Walkers (emcee)
+                      <input type="number" id="udw-nwalkers" step="4" min="8" max="128" value="${this.requestState.n_walkers ?? 24}" style="padding:5px 7px;border-radius:6px;background:#090f1a;color:#f8fafc;border:1px solid rgba(148,163,184,0.28);font-family:${UI_MONO};" />
+                    </label>
+                    <label style="display:flex;flex-direction:column;gap:2px;color:#cbd5e1;">Live Points (dynesty)
+                      <input type="number" id="udw-nlive" step="10" min="40" max="250" value="${this.requestState.n_live ?? 80}" style="padding:5px 7px;border-radius:6px;background:#090f1a;color:#f8fafc;border:1px solid rgba(148,163,184,0.28);font-family:${UI_MONO};" />
+                    </label>`
+                  : ''
+              }
             </div>
 
             <button type="button" id="udw-run" ${this.isRunning ? 'disabled' : ''} style="padding:10px 14px;border-radius:10px;font-size:13px;font-weight:700;background:linear-gradient(135deg,#0284c7,#2563eb);color:#ffffff;border:1px solid rgba(125,211,252,0.5);cursor:pointer;box-shadow:0 8px 22px rgba(2,132,199,0.34);">${this.isRunning ? 'Computing Dynamics...' : 'Run Dynamics Workbench'}</button>
@@ -1076,6 +1056,18 @@ export class UpstreamDynamicsWorkbenchModal {
           </div>
 
           ${kpiHtml}
+          ${
+            this.resultData?.fit_result
+              ? `<div id="udw-fit-summary" style="padding:8px 12px;border-radius:10px;background:rgba(16,185,129,0.12);border:1px solid rgba(52,211,153,0.35);color:#d1fae5;font-size:12px;font-family:${UI_MONO};">
+                  <strong>Posterior Fit (${escapeHtml(String(this.resultData.fit_result.sampler ?? this.resultData.engine_used))}):</strong>
+                  ${Object.entries(this.resultData.fit_result)
+                    .filter(([k, v]) => k !== 'sampler' && (typeof v === 'number' || typeof v === 'string'))
+                    .slice(0, 6)
+                    .map(([k, v]) => `${escapeHtml(k)}=${typeof v === 'number' ? Number(v).toPrecision(4) : escapeHtml(String(v))}`)
+                    .join(' | ')}
+                </div>`
+              : ''
+          }
           ${stageContent}
         </main>
       </div>
@@ -1214,7 +1206,7 @@ export class UpstreamDynamicsWorkbenchModal {
     });
     const icFrame = panel.querySelector('#udw-ic-frame') as HTMLSelectElement | null;
     icFrame?.addEventListener('change', () => {
-      this.icFrameValue = icFrame.value as 'auto' | 'cartesian' | 'icrs';
+      this.icFrameValue = icFrame.value as 'auto' | 'cartesian' | 'icrs' | 'rotation_curve';
     });
 
     panel.querySelector('#udw-load-ic')?.addEventListener('click', () => {
@@ -1252,6 +1244,20 @@ export class UpstreamDynamicsWorkbenchModal {
       const v = Number(progMass.value);
       if (Number.isFinite(v) && v >= 1e2 && v <= 1e11) {
         this.requestState.progenitor_mass_msun = v;
+      }
+    });
+    const nWalkers = panel.querySelector('#udw-nwalkers') as HTMLInputElement | null;
+    nWalkers?.addEventListener('change', () => {
+      const v = Math.round(Number(nWalkers.value));
+      if (Number.isFinite(v) && v >= 8 && v <= 128) {
+        this.requestState.n_walkers = v;
+      }
+    });
+    const nLive = panel.querySelector('#udw-nlive') as HTMLInputElement | null;
+    nLive?.addEventListener('change', () => {
+      const v = Math.round(Number(nLive.value));
+      if (Number.isFinite(v) && v >= 40 && v <= 250) {
+        this.requestState.n_live = v;
       }
     });
 

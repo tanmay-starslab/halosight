@@ -8,7 +8,7 @@ error on this host), pyigm, pyxspec and sherpa (no distribution); rbcodes came f
 Two surfaces run a toolkit:
 
 - **Toolkit endpoint** (`/api/toolkits/<id>/run` and siblings, the toolkit window): native Rust in `crates/cgs-core`.
-  Only `pyneb`, `rbcodes`, `lenstronomy`, `ppxf`, `radex`, and `phoebe` can hand the computation to the upstream package directly.
+  Only `camb-class`, `pyneb`, `rbcodes`, `lenstronomy`, `ppxf`, `radex`, `pyigm`, and `phoebe` can hand the computation to the upstream package directly.
 - **Workbench route** (`scripts/upstream_*_worker.py`, the Upstream workbenches): calls the upstream
   package when it is importable and reports `engine_mode` (`upstream` or `builtin_preview`).
 
@@ -27,7 +27,7 @@ installed and are not verified.
 | arepo-sublink | not installed | native Rust | none | - |
 | athena | not installed | native Rust | none | - |
 | bagpipes | bagpipes 1.4.1 | native Rust | sed bagpipes | builtin_preview |
-| camb-class | camb 2.0.5 | native Rust | none | - |
+| camb-class | camb 2.0.5 | native Rust / upstream via POST /api/toolkits/camb-class/upstream | cosmo_igm camb-class | upstream (2.0.5) |
 | cigale | not installed | native Rust | none | - |
 | cloudy | not installed | native Rust | rt cloudy | builtin_preview |
 | colossus | colossus 1.4.0 | native Rust | dynamics colossus hmf | upstream (1.4.0) |
@@ -63,7 +63,7 @@ installed and are not verified.
 | rockstar | not installed | native Rust | none | - |
 | skirt | not installed | native Rust | none | - |
 | smart | not installed | native Rust | rt smart | builtin_preview |
-| swift | not installed | native Rust | none | - |
+| swift | not installed | native Rust | mcmc-sim swift | analytical_preview |
 | thor | not installed | native Rust | rt thor | builtin_preview |
 | trident | yt 4.4.4, trident 1.4.2 | native Rust | spec trident_ray | upstream (1.4.2) |
 | voigtfit | VoigtFit 3.23.2 | native Rust | spec voigt_fit | builtin_preview |
