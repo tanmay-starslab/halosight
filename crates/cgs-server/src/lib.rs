@@ -508,6 +508,9 @@ pub struct AppState {
     pub fits_2d_export_sem: Arc<tokio::sync::Semaphore>,
     /// When set (`CGS_AUTH_TOKEN`, used by remote workers), every API/WS/portal route requires it.
     pub auth_token: Option<String>,
+    /// Optional Hugging Face Hub Bearer token (`HF_TOKEN` or `HUGGINGFACE_HUB_TOKEN`) sent only
+    /// on initial requests to `https://huggingface.co/...` (never forwarded on CDN redirects).
+    pub hf_token: Option<String>,
     /// Short-lived, single-use browser authentication handoff tickets minted via
     /// `POST /api/auth/embed-ticket` and redeemed via `GET /auth/embed`.
     pub embed_auth_tickets: Arc<Mutex<HashMap<String, Instant>>>,
@@ -583,6 +586,11 @@ impl AppState {
         let backends = backends_api::BackendsState::new(cache_dir_buf.clone());
         let auth_token = std::env::var("CGS_AUTH_TOKEN")
             .ok()
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+        let hf_token = std::env::var("HF_TOKEN")
+            .ok()
+            .or_else(|| std::env::var("HUGGINGFACE_HUB_TOKEN").ok())
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty());
         let trusted_proxies = std::env::var("CGS_TRUSTED_PROXIES")
@@ -664,6 +672,7 @@ impl AppState {
             envs: Arc::new(envs::EnvsManager::from_env()),
             fits_2d_export_sem: Arc::new(tokio::sync::Semaphore::new(2)),
             auth_token,
+            hf_token,
             embed_auth_tickets: Arc::new(Mutex::new(HashMap::new())),
             embed_sessions: Arc::new(Mutex::new(HashMap::new())),
             trusted_proxies: Arc::new(trusted_proxies),
@@ -740,6 +749,13 @@ impl AppState {
 
     pub fn with_circuit_breaker(mut self, cb: cache::CircuitBreakerRegistry) -> Self {
         self.circuit_breaker = cb;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_hf_token(mut self, token: impl Into<String>) -> Self {
+        let trimmed = token.into().trim().to_string();
+        self.hf_token = (!trimmed.is_empty()).then_some(trimmed);
         self
     }
 

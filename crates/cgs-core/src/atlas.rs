@@ -239,10 +239,55 @@ fn default_max_bytes_from_env() -> u64 {
         .saturating_mul(1024 * 1024)
 }
 
-fn is_temp_cache_file(path: &Path) -> bool {
+pub const ORPHAN_TMP_MAX_AGE: Duration = Duration::from_secs(3600);
+
+pub fn is_temp_cache_file(path: &Path) -> bool {
     path.file_name()
         .and_then(|n| n.to_str())
-        .is_some_and(|name| name.ends_with(".tmp") || name.ends_with(".cgs-tmp"))
+        .is_some_and(|name| {
+            name.ends_with(".tmp")
+                || name.ends_with(".cgs-tmp")
+                || name.ends_with(".part")
+                || name.ends_with(".part.meta")
+        })
+}
+
+pub fn is_cache_meta_sidecar(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name.starts_with('.') && name.ends_with(".cgs-meta.json"))
+}
+
+pub fn cache_meta_sidecar_path(path: &Path) -> Option<PathBuf> {
+    if is_temp_cache_file(path) || is_cache_meta_sidecar(path) {
+        return None;
+    }
+    let file_name = path.file_name()?.to_str()?;
+    Some(path.with_file_name(format!(".{file_name}.cgs-meta.json")))
+}
+
+fn sidecar_owner_path(sidecar: &Path) -> Option<PathBuf> {
+    let name = sidecar.file_name()?.to_str()?;
+    let stripped = name.strip_prefix('.')?.strip_suffix(".cgs-meta.json")?;
+    if stripped.is_empty() {
+        return None;
+    }
+    Some(sidecar.with_file_name(stripped))
+}
+
+fn validate_walkable_cache_root(cache_root: &Path) -> Option<PathBuf> {
+    if !cache_root.is_dir() {
+        return None;
+    }
+    let root_meta = fs::symlink_metadata(cache_root).ok()?;
+    if root_meta.file_type().is_symlink() {
+        return None;
+    }
+    let canonical_root = fs::canonicalize(cache_root).ok()?;
+    if canonical_root.parent().is_none() || canonical_root.components().count() < 2 {
+        return None;
+    }
+    Some(canonical_root)
 }
 
 /// RAII guard pinning a cache path against concurrent TTL/LRU pruning until dropped.
@@ -273,7 +318,7 @@ impl Drop for DiskCachePinGuard {
 #[derive(Debug, Clone)]
 pub struct DiskCache {
     root: PathBuf,
-    max_bytes: u64,
+    max_bytes: Arc<AtomicU64>,
     json_ttl: Duration,
     binary_ttl: Duration,
     prune_interval: Duration,
@@ -286,7 +331,7 @@ impl DiskCache {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             root: root.into(),
-            max_bytes: default_max_bytes_from_env(),
+            max_bytes: Arc::new(AtomicU64::new(default_max_bytes_from_env())),
             json_ttl: DEFAULT_DISK_CACHE_JSON_TTL,
             binary_ttl: DEFAULT_DISK_CACHE_BINARY_TTL,
             prune_interval: DEFAULT_DISK_CACHE_PRUNE_INTERVAL,
@@ -321,7 +366,7 @@ impl DiskCache {
     }
 
     pub fn with_max_bytes(mut self, max_bytes: u64) -> Self {
-        self.max_bytes = max_bytes;
+        self.max_bytes = Arc::new(AtomicU64::new(max_bytes));
         self
     }
 
@@ -341,7 +386,33 @@ impl DiskCache {
     }
 
     pub fn max_bytes(&self) -> u64 {
-        self.max_bytes
+        self.max_bytes.load(Ordering::Relaxed)
+    }
+
+    pub fn set_max_bytes(&self, max_bytes: u64) {
+        self.max_bytes.store(max_bytes, Ordering::Relaxed);
+    }
+
+    fn snapshot_pinned_paths(&self, canonical_root: Option<&Path>) -> Option<HashSet<PathBuf>> {
+        let map = self
+            .pinned
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if map.is_empty() {
+            return None;
+        }
+        let mut set = HashSet::with_capacity(map.len() * 2);
+        for p in map.keys() {
+            set.insert(p.clone());
+            if let Some(canon_root) = canonical_root {
+                if let Ok(rel) = p.strip_prefix(&self.root) {
+                    set.insert(canon_root.join(rel));
+                } else if let Ok(rel) = p.strip_prefix(canon_root) {
+                    set.insert(self.root.join(rel));
+                }
+            }
+        }
+        Some(set)
     }
 
     pub fn json_ttl(&self) -> Duration {
@@ -464,7 +535,7 @@ impl DiskCache {
     pub fn prune_if_due_excluding(&self, protected: Option<&Path>) -> Option<DiskPruneReport> {
         let now = Instant::now();
         let written = self.bytes_written_since_prune.load(Ordering::Relaxed);
-        let byte_threshold = (self.max_bytes / 8).max(1);
+        let byte_threshold = (self.max_bytes() / 8).max(1);
         let bytes_exceeded = written >= byte_threshold;
         {
             let mut guard = self.last_prune.lock().ok()?;
@@ -502,24 +573,12 @@ impl DiskCache {
             return report;
         }
 
-        // Snapshot pinned paths only when any are pinned (the common case is none, which
-        // skips cloning every key into a fresh `HashSet`).
-        let pinned_paths: Option<HashSet<PathBuf>> = {
-            let map = self
-                .pinned
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if map.is_empty() {
-                None
-            } else {
-                Some(map.keys().cloned().collect())
-            }
-        };
+        let canonical_root = fs::canonicalize(&self.root).ok();
+        let pinned_paths = self.snapshot_pinned_paths(canonical_root.as_deref());
         let is_protected = |p: &Path| {
             protected.is_some_and(|ex| ex == p)
                 || pinned_paths.as_ref().is_some_and(|set| set.contains(p))
         };
-        const ORPHAN_TMP_MAX_AGE: Duration = Duration::from_secs(3600);
 
         struct Candidate {
             path: PathBuf,
@@ -576,9 +635,21 @@ impl DiskCache {
                     continue;
                 }
 
+                if is_cache_meta_sidecar(&path) {
+                    if let Some(owner) = sidecar_owner_path(&path) {
+                        if !owner.exists() && !is_protected(&owner) && age > ORPHAN_TMP_MAX_AGE {
+                            let _ = fs::remove_file(&path);
+                        }
+                    }
+                    continue;
+                }
+
                 let ttl = self.ttl_for_path(&path);
                 if age > ttl && !is_protected(&path) {
                     if fs::remove_file(&path).is_ok() {
+                        if let Some(sidecar) = cache_meta_sidecar_path(&path) {
+                            let _ = fs::remove_file(&sidecar);
+                        }
                         report.expired_removed += 1;
                         report.bytes_freed = report.bytes_freed.saturating_add(size);
                     }
@@ -597,8 +668,9 @@ impl DiskCache {
         }
 
         let mut total_bytes: u64 = live.iter().map(|c| c.size).sum();
+        let max_bytes = self.max_bytes();
 
-        if total_bytes > self.max_bytes {
+        if total_bytes > max_bytes {
             live.sort_by(|a, b| {
                 a.lru_time
                     .cmp(&b.lru_time)
@@ -606,13 +678,16 @@ impl DiskCache {
                     .then_with(|| a.path.cmp(&b.path))
             });
             for cand in live {
-                if total_bytes <= self.max_bytes {
+                if total_bytes <= max_bytes {
                     break;
                 }
                 if is_protected(&cand.path) {
                     continue;
                 }
                 if fs::remove_file(&cand.path).is_ok() {
+                    if let Some(sidecar) = cache_meta_sidecar_path(&cand.path) {
+                        let _ = fs::remove_file(&sidecar);
+                    }
                     total_bytes = total_bytes.saturating_sub(cand.size);
                     report.lru_removed += 1;
                     report.bytes_freed = report.bytes_freed.saturating_add(cand.size);
@@ -631,6 +706,211 @@ impl DiskCache {
 
         report.remaining_bytes = total_bytes;
         report
+    }
+
+    /// Safely remove unpinned regular cached files (and empty subdirectories strictly inside
+    /// `self.root`), skipping symlinks, active temp/partial download files, and pinned paths.
+    pub fn clear_unpinned(&self) -> (u64, u64) {
+        let Some(canonical_root) = validate_walkable_cache_root(&self.root) else {
+            return (0, 0);
+        };
+        let pinned_paths = self.snapshot_pinned_paths(Some(&canonical_root));
+        let is_pinned = |p: &Path| pinned_paths.as_ref().is_some_and(|set| set.contains(p));
+        let now = SystemTime::now();
+
+        let mut cleared_files = 0_u64;
+        let mut freed_bytes = 0_u64;
+        let mut dirs_to_visit = Vec::new();
+        let mut subdirs_postorder = Vec::new();
+
+        for sub in DISK_CACHE_SUBDIRS {
+            let sub_path = canonical_root.join(sub);
+            let Ok(meta) = fs::symlink_metadata(&sub_path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                continue;
+            }
+            subdirs_postorder.push(sub_path.clone());
+            dirs_to_visit.push(sub_path);
+        }
+
+        while let Some(cur) = dirs_to_visit.pop() {
+            let Ok(entries) = fs::read_dir(&cur) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() {
+                    continue;
+                }
+                let path = entry.path();
+                if !path.starts_with(&canonical_root) {
+                    continue;
+                }
+                if ft.is_dir() {
+                    subdirs_postorder.push(path.clone());
+                    dirs_to_visit.push(path);
+                } else if ft.is_file() {
+                    let meta = match entry.metadata() {
+                        Ok(m) => m,
+                        Err(_) => continue,
+                    };
+                    let age = meta
+                        .modified()
+                        .ok()
+                        .and_then(|mtime| now.duration_since(mtime).ok())
+                        .unwrap_or(Duration::ZERO);
+                    if is_temp_cache_file(&path) {
+                        if age > ORPHAN_TMP_MAX_AGE {
+                            let _ = fs::remove_file(&path);
+                        }
+                        continue;
+                    }
+                    if is_cache_meta_sidecar(&path) {
+                        if let Some(owner) = sidecar_owner_path(&path) {
+                            if !is_pinned(&owner) {
+                                let _ = fs::remove_file(&path);
+                            }
+                        }
+                        continue;
+                    }
+                    if is_pinned(&path) {
+                        continue;
+                    }
+                    let len = meta.len();
+                    if fs::remove_file(&path).is_ok() {
+                        if let Some(sidecar) = cache_meta_sidecar_path(&path) {
+                            let _ = fs::remove_file(&sidecar);
+                        }
+                        cleared_files += 1;
+                        freed_bytes += len;
+                    }
+                }
+            }
+        }
+
+        for dir in subdirs_postorder.into_iter().rev() {
+            if dir != canonical_root && dir.starts_with(&canonical_root) {
+                let _ = fs::remove_dir(&dir);
+            }
+        }
+
+        (cleared_files, freed_bytes)
+    }
+
+    /// Update `max_bytes` and evict oldest-modified unpinned files beneath `self.root` until
+    /// total disk usage is `<= max_bytes`, skipping symlinks and active temp/partial files.
+    pub fn enforce_quota(&self, max_bytes: u64) -> (u64, u64, u64) {
+        self.set_max_bytes(max_bytes);
+        let Some(canonical_root) = validate_walkable_cache_root(&self.root) else {
+            return (0, 0, 0);
+        };
+        let pinned_paths = self.snapshot_pinned_paths(Some(&canonical_root));
+        let is_pinned = |p: &Path| pinned_paths.as_ref().is_some_and(|set| set.contains(p));
+        let now = SystemTime::now();
+
+        let mut files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+        let mut dirs_to_visit = Vec::new();
+        let mut subdirs_postorder = Vec::new();
+        let mut total_bytes = 0_u64;
+
+        for sub in DISK_CACHE_SUBDIRS {
+            let sub_path = canonical_root.join(sub);
+            let Ok(meta) = fs::symlink_metadata(&sub_path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                continue;
+            }
+            subdirs_postorder.push(sub_path.clone());
+            dirs_to_visit.push(sub_path);
+        }
+
+        while let Some(cur) = dirs_to_visit.pop() {
+            let Ok(entries) = fs::read_dir(&cur) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() {
+                    continue;
+                }
+                let path = entry.path();
+                if !path.starts_with(&canonical_root) {
+                    continue;
+                }
+                if ft.is_dir() {
+                    subdirs_postorder.push(path.clone());
+                    dirs_to_visit.push(path);
+                } else if ft.is_file() {
+                    let Ok(meta) = entry.metadata() else {
+                        continue;
+                    };
+                    let age = meta
+                        .modified()
+                        .ok()
+                        .and_then(|mtime| now.duration_since(mtime).ok())
+                        .unwrap_or(Duration::ZERO);
+                    if is_temp_cache_file(&path) {
+                        if age > ORPHAN_TMP_MAX_AGE {
+                            let _ = fs::remove_file(&path);
+                        }
+                        continue;
+                    }
+                    if is_cache_meta_sidecar(&path) {
+                        if let Some(owner) = sidecar_owner_path(&path) {
+                            if !owner.exists() && !is_pinned(&owner) && age > ORPHAN_TMP_MAX_AGE {
+                                let _ = fs::remove_file(&path);
+                            }
+                        }
+                        continue;
+                    }
+                    let len = meta.len();
+                    let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                    total_bytes = total_bytes.saturating_add(len);
+                    files.push((path, len, mtime));
+                }
+            }
+        }
+
+        if total_bytes <= max_bytes {
+            return (0, 0, total_bytes);
+        }
+
+        let snapcache = canonical_root.join("snapcache");
+        files.sort_by_key(|(path, _, mtime)| (!path.starts_with(&snapcache), *mtime));
+
+        let mut evicted_files = 0_u64;
+        let mut freed_bytes = 0_u64;
+        for (path, len, _) in files {
+            if total_bytes <= max_bytes {
+                break;
+            }
+            if is_pinned(&path) {
+                continue;
+            }
+            if fs::remove_file(&path).is_ok() {
+                if let Some(sidecar) = cache_meta_sidecar_path(&path) {
+                    let _ = fs::remove_file(&sidecar);
+                }
+                evicted_files += 1;
+                freed_bytes = freed_bytes.saturating_add(len);
+                total_bytes = total_bytes.saturating_sub(len);
+            }
+        }
+
+        for dir in subdirs_postorder.into_iter().rev() {
+            if dir != canonical_root && dir.starts_with(&canonical_root) {
+                let _ = fs::remove_dir(&dir);
+            }
+        }
+
+        (evicted_files, freed_bytes, total_bytes)
     }
 }
 
