@@ -1204,13 +1204,15 @@ def _estimate_r200c_kpc(
     r_max_kpc: float,
     max_dm_samples: int = 150_000,
     warn: Optional[Any] = None,
+    allow_planck_default: bool = False,
 ) -> tuple[Optional[float], bool]:
     """Estimate spherical-overdensity R200c [kpc] around `center` from gas + DM (PartType1/2/3).
 
     Returns `(r200c_kpc, used_dm)`. When `PartType1`/`2`/`3` dark matter is present, R200c is
     computed from total (gas + DM) enclosed mass vs `200 * rho_crit(z)`. When no DM is
     present, falls back to gas mass scaled by the cosmic baryon fraction `f_b = 0.157`.
-    Defaults missing `omega_m`/`omega_lambda` to Planck 2018 `(0.3089, 0.6911)`.
+    When `allow_planck_default=True` (comoving loads), missing `omega_m`/`omega_lambda`
+    default to Planck 2018 `(0.3089, 0.6911)`.
     """
     import h5py
     import numpy as np
@@ -1220,6 +1222,8 @@ def _estimate_r200c_kpc(
     if a is None or h is None:
         return None, False
     if omega_m is None or omega_lambda is None:
+        if not allow_planck_default:
+            return None, False
         if warn is not None:
             warn(
                 "Header Omega0/OmegaLambda not found; assuming Planck 2018 "
@@ -2746,6 +2750,7 @@ def load_parttype0_multifile(
                 omega_lambda=omega_lambda,
                 r_max_kpc=min(max(r_p95, 1.0), 0.5 * header_box_kpc),
                 warn=_warn_once,
+                allow_planck_default=True,
             )
             if r200_est is not None and r200_est >= 10.0:
                 if used_dm and r_p90 > 1.8 * r200_est:
