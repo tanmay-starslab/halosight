@@ -1435,64 +1435,6 @@ fn toolkit_22_swift_baryon_conservation_scaling_and_exports() {
 }
 
 // ============================================================================
-<<<<<<< HEAD
-// 23. PYNBODY / TANGOS — Halo Alignment, Rotation Curve, Circularity & Merger Tree
-// ============================================================================
-
-#[test]
-fn toolkit_23_pynbody_tangos_presets_conservation_and_scaling() {
-    let presets = pynbody_presets();
-    assert_eq!(presets.len(), 4, "pynbody-tangos must expose all 4 presets");
-
-    for preset in &presets {
-        let res = run_pynbody_toolkit(&preset.params)
-            .unwrap_or_else(|e| panic!("pynbody preset '{}' failed: {e}", preset.id));
-
-        assert_finite("r200_kpc", res.r200_kpc);
-        assert_finite("v_max_kms", res.v_max_kms);
-        assert_finite("sfr_total_msun_yr", res.sfr_total_msun_yr);
-        assert_finite("min_toomre_q", res.min_toomre_q);
-        assert!(res.r200_kpc > 20.0 && res.v_max_kms > 25.0);
-        assert_eq!(res.radial_profile.len(), preset.params.n_radial_bins);
-        assert_eq!(res.tangos_track.len(), preset.params.n_tree_steps);
-
-        // Orthonormal proper rotation matrix R^T R = I, det(R) = +1
-        let r = res.alignment.rotation_matrix;
-        let det = r[0][0] * (r[1][1] * r[2][2] - r[1][2] * r[2][1])
-            - r[0][1] * (r[1][0] * r[2][2] - r[1][2] * r[2][0])
-            + r[0][2] * (r[1][0] * r[2][1] - r[1][1] * r[2][0]);
-        assert_rel_close("pynbody rotation det(R)", det, 1.0, 1e-8);
-
-        // Circularity PDF integrates to 1
-        let pdf_area: f64 = res
-            .circularity
-            .bins
-            .iter()
-            .map(|b| b.total_pdf * res.circularity.bin_width)
-            .sum();
-        assert_rel_close("pynbody circularity PDF area", pdf_area, 1.0, 1e-6);
-
-        // Rotation curve quadrature v_circ^2 = sum(v_comp^2)
-        for pt in &res.radial_profile {
-            let v2_sum = pt.v_dm_kms.powi(2)
-                + pt.v_disk_kms.powi(2)
-                + pt.v_gas_kms.powi(2)
-                + pt.v_bulge_kms.powi(2);
-            assert_rel_close("pynbody v_circ^2 quadrature", v2_sum, pt.v_circ_kms.powi(2), 1e-6);
-        }
-    }
-
-    // Mass scaling at fixed z: R_200 ~ M_200^(1/3)
-    let mut req_hi = PynbodyToolkitRequest::default();
-    req_hi.log_m200_msun += 0.903_089_987; // 8x M_200 -> 2x R_200
-    let r_base = run_pynbody_toolkit(&PynbodyToolkitRequest::default()).unwrap();
-    let r_8x = run_pynbody_toolkit(&req_hi).unwrap();
-    assert_rel_close(
-        "pynbody R_200 ~ M_200^(1/3) scaling",
-        r_8x.r200_kpc / r_base.r200_kpc,
-        2.0,
-        1e-3,
-=======
 // 23. CAMB / CLASS — Boltzmann Cosmology, Neutrino Suppression & CPL Growth
 // ============================================================================
 
@@ -1549,6 +1491,65 @@ fn toolkit_23_camb_class_presets_neutrino_and_cpl_scaling() {
     assert!(
         bb_bicep_80 > bb_planck_80 * 1.5,
         "r=0.03 must boost ell~80 B-modes: {bb_bicep_80} vs {bb_planck_80}"
->>>>>>> origin/main
+    );
+}
+
+// ============================================================================
+// 24. PYNBODY / TANGOS — Halo Alignment, Rotation Curve, Circularity & Merger Tree
+// ============================================================================
+
+#[test]
+fn toolkit_24_pynbody_tangos_presets_conservation_and_scaling() {
+    let presets = pynbody_presets();
+    assert_eq!(presets.len(), 4, "pynbody-tangos must expose all 4 presets");
+
+    for preset in &presets {
+        let res = run_pynbody_toolkit(&preset.params)
+            .unwrap_or_else(|e| panic!("pynbody preset '{}' failed: {e}", preset.id));
+
+        assert_finite("r200_kpc", res.r200_kpc);
+        assert_finite("v_max_kms", res.v_max_kms);
+        assert_finite("sfr_total_msun_yr", res.sfr_total_msun_yr);
+        assert_finite("min_toomre_q", res.min_toomre_q);
+        assert!(res.r200_kpc > 20.0 && res.v_max_kms > 25.0);
+        assert_eq!(res.radial_profile.len(), preset.params.n_radial_bins);
+        assert_eq!(res.tangos_track.len(), preset.params.n_tree_steps);
+
+        // Orthonormal proper rotation matrix R^T R = I, det(R) = +1
+        let r = res.alignment.rotation_matrix;
+        let det = r[0][0] * (r[1][1] * r[2][2] - r[1][2] * r[2][1])
+            - r[0][1] * (r[1][0] * r[2][2] - r[1][2] * r[2][0])
+            + r[0][2] * (r[1][0] * r[2][1] - r[1][1] * r[2][0]);
+        assert_rel_close("pynbody rotation det(R)", det, 1.0, 1e-8);
+
+        // Circularity PDF integrates to 1
+        let pdf_area: f64 = res
+            .circularity
+            .bins
+            .iter()
+            .map(|b| b.total_pdf * res.circularity.bin_width)
+            .sum();
+        assert_rel_close("pynbody circularity PDF area", pdf_area, 1.0, 1e-6);
+
+        // Rotation curve quadrature v_circ^2 = sum(v_comp^2)
+        for pt in &res.radial_profile {
+            let v2_sum = pt.v_dm_kms.powi(2)
+                + pt.v_disk_kms.powi(2)
+                + pt.v_gas_kms.powi(2)
+                + pt.v_bulge_kms.powi(2);
+            assert_rel_close("pynbody v_circ^2 quadrature", v2_sum, pt.v_circ_kms.powi(2), 1e-6);
+        }
+    }
+
+    // Mass scaling at fixed z: R_200 ~ M_200^(1/3)
+    let mut req_hi = PynbodyToolkitRequest::default();
+    req_hi.log_m200_msun += 0.903_089_987; // 8x M_200 -> 2x R_200
+    let r_base = run_pynbody_toolkit(&PynbodyToolkitRequest::default()).unwrap();
+    let r_8x = run_pynbody_toolkit(&req_hi).unwrap();
+    assert_rel_close(
+        "pynbody R_200 ~ M_200^(1/3) scaling",
+        r_8x.r200_kpc / r_base.r200_kpc,
+        2.0,
+        1e-3,
     );
 }
