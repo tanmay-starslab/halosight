@@ -26,7 +26,10 @@
       return (
         (resolved.protocol === "http:" || resolved.protocol === "https:") &&
         resolved.origin === window.location.origin &&
-        (resolved.pathname === "/api" || resolved.pathname.indexOf("/api/") === 0)
+        (resolved.pathname === "/api" ||
+          resolved.pathname.indexOf("/api/") === 0 ||
+          (resolved.pathname.indexOf("/portals/") === 0 &&
+            resolved.pathname.indexOf("/vendor/mediapipe/") !== -1))
       );
     } catch (_e) {
       return false;
@@ -2631,10 +2634,67 @@ const viewerModulePath = isLocalViz
 let cancelled = false;
 const catalogAbort = new AbortController();
 
+function isAllowedOrigin(origin) {
+  const expectedOrigin = window.location.origin;
+  const isLoopbackHost =
+    window.location.hostname === "127.0.0.1" ||
+    window.location.hostname === "localhost" ||
+    window.location.hostname === "::1" ||
+    window.location.hostname === "[::1]";
+  const isTauriParentOrigin =
+    isLoopbackHost &&
+    (origin === "tauri://localhost" ||
+      origin === "http://tauri.localhost" ||
+      origin === "https://tauri.localhost");
+  return expectedOrigin === "null"
+    ? origin === "null"
+    : origin === expectedOrigin || isTauriParentOrigin;
+}
+
+function parseReferrerOrigin(raw) {
+  if (!raw) return null;
+  try {
+    const u = new URL(raw);
+    if (u.origin && u.origin !== "null") return u.origin;
+    if (u.protocol === "tauri:" && u.host === "localhost") {
+      return "tauri://localhost";
+    }
+    return u.origin;
+  } catch {
+    return null;
+  }
+}
+
+let resolvedParentOrigin = null;
+try {
+  const ancestorOrigin = window.location.ancestorOrigins?.[0];
+  if (ancestorOrigin && isAllowedOrigin(ancestorOrigin)) {
+    resolvedParentOrigin = ancestorOrigin;
+  }
+} catch {
+  // Ignore unavailable ancestorOrigins
+}
+if (!resolvedParentOrigin && document.referrer) {
+  const refOrigin = parseReferrerOrigin(document.referrer);
+  if (refOrigin && isAllowedOrigin(refOrigin)) {
+    resolvedParentOrigin = refOrigin;
+  }
+}
+
+function resolveParentTargetOrigin() {
+  if (resolvedParentOrigin) return resolvedParentOrigin;
+  if (window.location.origin && window.location.origin !== "null") {
+    return window.location.origin;
+  }
+  return null;
+}
+
 function postToParent(payload) {
   if (cancelled) return;
   if (window.parent && window.parent !== window) {
-    window.parent.postMessage({ ...payload, loadId }, "*");
+    const targetOrigin = resolveParentTargetOrigin();
+    if (!targetOrigin) return;
+    window.parent.postMessage({ ...payload, loadId }, targetOrigin);
   }
 }
 
@@ -7390,6 +7450,14 @@ document.addEventListener("cgs:headctl-state", (ev) => {
   });
 });
 
+document.addEventListener("cgs:headctl-action", (ev) => {
+  const action = ev?.detail?.action;
+  if (action === "next" || action === "prev") {
+    ev.preventDefault();
+    postToParent({ type: "cgs-step-sightline", delta: action === "next" ? 1 : -1 });
+  }
+});
+
 async function triggerHandsFree() {
   const headBtn = document.getElementById("v3-head");
   if (!viewer || !headBtn) {
@@ -8503,6 +8571,8 @@ document.addEventListener("click", (e) => { if (e.target?.closest?.("#pk-mode"))
 function forwardKeyToParent(e) {
   if (cancelled) return;
   if (window.parent && window.parent !== window) {
+    const targetOrigin = resolveParentTargetOrigin();
+    if (!targetOrigin) return;
     window.parent.postMessage(
       {
         type: "cgs:keydown",
@@ -8513,7 +8583,7 @@ function forwardKeyToParent(e) {
         altKey: e.altKey,
         shiftKey: e.shiftKey,
       },
-      "*",
+      targetOrigin,
     );
   }
 }
@@ -8997,10 +9067,18 @@ function bindViewerObservers() {
   const headBtn = document.getElementById("v3-head");
   if (headBtn && pillHandsFreeBtn) {
     const syncHead = () => {
-      const active = headBtn.getAttribute("aria-pressed") === "true";
-      pillHandsFreeBtn.classList.toggle("active", active);
-      pillHandsFreeBtn.setAttribute("aria-pressed", String(active));
-      postToParent({ type: "cgs-handsfree-state", active });
+      const pressed = headBtn.getAttribute("aria-pressed") === "true";
+      const ctlState = window.__cgsHeadCtl?.state?.();
+      const isStarting = Boolean(ctlState?.starting);
+      const isLive = ctlState ? Boolean(ctlState.on) : pressed;
+      const active = isLive && !isStarting;
+      pillHandsFreeBtn.classList.toggle("active", pressed || active);
+      pillHandsFreeBtn.setAttribute("aria-pressed", String(pressed || active));
+      if (isStarting) {
+        postToParent({ type: "cgs-handsfree-state", active: false, starting: true });
+      } else {
+        postToParent({ type: "cgs-handsfree-state", active });
+      }
     };
     syncHead();
     headObserver?.disconnect();
@@ -9099,10 +9177,10 @@ function bindViewerObservers() {
 
 function disposeStage() {
   if (cancelled) return;
-  cancelled = true;
   handsFreeStartGen++;
   pendingHandsFreeConfig = null;
   window.__cgsHeadCtl?.stop?.();
+  cancelled = true;
   cancelCameraPresetAnimation({ clearActive: false });
   cancelSuperresWork({ hideOverlay: true, hideBadge: true });
   cmpCaptureSeq++;
@@ -9338,22 +9416,10 @@ document.addEventListener("v3d:save-pop-state", (ev) => {
 
 window.addEventListener("message", (ev) => {
   if (ev.source && ev.source !== window.parent && ev.source !== window) return;
-  const expectedOrigin = window.location.origin;
-  const isLoopbackHost =
-    window.location.hostname === "127.0.0.1" ||
-    window.location.hostname === "localhost" ||
-    window.location.hostname === "::1" ||
-    window.location.hostname === "[::1]";
-  const isTauriParentOrigin =
-    isLoopbackHost &&
-    (ev.origin === "tauri://localhost" ||
-      ev.origin === "http://tauri.localhost" ||
-      ev.origin === "https://tauri.localhost");
-  const originAllowed =
-    expectedOrigin === "null"
-      ? ev.origin === "null"
-      : ev.origin === expectedOrigin || isTauriParentOrigin;
-  if (!originAllowed) return;
+  if (!isAllowedOrigin(ev.origin)) return;
+  if (ev.source === window.parent && ev.origin && ev.origin !== "null") {
+    resolvedParentOrigin = ev.origin;
+  }
   const msg = ev.data;
   if (!msg || typeof msg !== "object") return;
   if (msg.type === "cgs-cancel-load") {
@@ -9674,6 +9740,15 @@ window.addEventListener("message", (ev) => {
     setTelemetrySubscribed(Boolean(msg.enabled));
   } else if (msg.type === "cgs:set-render-paused") {
     hostRenderPaused = Boolean(msg.paused);
+    if (hostRenderPaused) {
+      handsFreeStartGen++;
+      pendingHandsFreeConfig = null;
+      window.__cgsHeadCtl?.stop?.();
+      const headBtn = document.getElementById("v3-head");
+      if (headBtn?.getAttribute("aria-pressed") === "true") {
+        headBtn.setAttribute("aria-pressed", "false");
+      }
+    }
     try { viewer?.setRenderPaused?.(hostRenderPaused); } catch { /* ignore */ }
     syncOrbitTrackingLoop();
     if (!hostRenderPaused && telemetryEnabled && !cancelled && !document.hidden && !telemetryInitialEmitted) {

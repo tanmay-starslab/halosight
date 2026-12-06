@@ -3,16 +3,16 @@
 
 /* Dedicated Labs Hub Window */
 .labs-hub-backdrop {
-  align-items: center;
-  justify-content: center;
-  padding: 20px;
-  background: rgba(6, 7, 10, 0.56);
-  backdrop-filter: blur(6px);
-  -webkit-backdrop-filter: blur(6px);
   z-index: var(--z-modal);
 }
 
-[data-theme='light'] .labs-hub-backdrop {
+.modal-backdrop.labs-hub-backdrop {
+  background: rgba(6, 7, 10, 0.56);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+}
+
+[data-theme='light'] .modal-backdrop.labs-hub-backdrop {
   background: rgba(17, 19, 24, 0.34);
 }
 

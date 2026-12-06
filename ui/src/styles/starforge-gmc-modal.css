@@ -4,7 +4,6 @@
 
 .sfg-backdrop {
   z-index: var(--z-modal);
-  padding: 16px;
 }
 
 .sfg-card {

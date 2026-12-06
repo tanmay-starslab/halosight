@@ -6474,6 +6474,11 @@ function bootstrap(): () => void {
           return;
         }
       }
+      if (viewport.isHandsFreeActiveOrOpen()) {
+        viewport.stopHandsFree();
+        consumeEscapeEvent(e);
+        return;
+      }
       return;
     }
 
