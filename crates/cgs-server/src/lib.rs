@@ -116,7 +116,6 @@ pub mod terminal_api;
 pub mod timeseries_api;
 pub mod tng_api;
 pub mod tng_spectra;
-pub mod toolkit_upload_api;
 pub mod transients_api;
 pub mod swift_toolkit_api;
 pub mod trident_yt_api;
@@ -2230,12 +2229,6 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/labs/sessions/{sid}/inputs/{slot}",
             post(labs_api::lab_upload_handler)
                 .layer(axum::extract::DefaultBodyLimit::max(labs_api::MAX_UPLOAD_BYTES as usize)),
-        )
-        .route(
-            "/api/toolkits/upload-inspect",
-            post(toolkit_upload_api::toolkit_upload_inspect_handler).layer(
-                axum::extract::DefaultBodyLimit::max(toolkit_upload_api::MAX_TOOLKIT_UPLOAD_BYTES),
-            ),
         )
         .route("/api/labs/{id}", get(labs_api::lab_get_handler))
         // Phase B3: Real Upstream Photoionization, Radiative Transfer & Nebular Pipeline Wrapper

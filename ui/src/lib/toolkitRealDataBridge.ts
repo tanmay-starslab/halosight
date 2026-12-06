@@ -7,7 +7,7 @@
  *   software did not run the computation, the provenance mode is explicitly
  *   `Analytical Preview`.
  * - User-uploaded HDF5/FITS/CSV/native input files are inspected via
- *   `POST /api/toolkits/upload-inspect` (bounded, sanitized, no host path leakage).
+ *   `POST /api/toolkit-upload/inspect` (bounded, sanitized, no host path leakage).
  * - 1-click managed `uv` environment install/update/repair/cancel delegates to
  *   `/api/envs/*` via `managedEnvs.ts`.
  * - Zero middle dots (U+00B7), zero bullets (U+2022), zero native `title=` attributes.
@@ -147,7 +147,7 @@ export function resolveHonestEngineProvenance(
 }
 
 /**
- * Upload a user file to `POST /api/toolkits/upload-inspect` for bounded, path-safe
+ * Upload a user file to `POST /api/toolkit-upload/inspect` for bounded, path-safe
  * real format verification and header/metadata extraction.
  */
 export async function uploadAndInspectToolkitFile(
@@ -157,7 +157,7 @@ export async function uploadAndInspectToolkitFile(
 ): Promise<ToolkitUploadInspectResult> {
   const fetcher = opts.fetchImpl ?? ((input, init) => fetch(input, init));
   const base = opts.apiBase ?? API_BASE;
-  const url = `${base}/api/toolkits/upload-inspect?toolkit=${encodeURIComponent(toolkit)}&filename=${encodeURIComponent(file.name)}`;
+  const url = `${base}/api/toolkit-upload/inspect?toolkit=${encodeURIComponent(toolkit)}&filename=${encodeURIComponent(file.name)}`;
   const body = await file.arrayBuffer();
   const resp = await fetcher(url, {
     method: 'POST',

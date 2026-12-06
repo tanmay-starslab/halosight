@@ -129,7 +129,7 @@ describe('toolkitRealDataBridge (Wave 3b real upload, honest provenance, hand-of
     assert.equal((parsed.reproducible_script as Record<string, unknown>).filename, 'run_sublink.py');
   });
 
-  it('uploads files to /api/toolkits/upload-inspect and propagates server errors cleanly', async () => {
+  it('uploads files to /api/toolkit-upload/inspect and propagates server errors cleanly', async () => {
     let seenUrl = '';
     const mockFile = {
       name: 'test.csv',
@@ -145,7 +145,7 @@ describe('toolkitRealDataBridge (Wave 3b real upload, honest provenance, hand-of
         return new Response(JSON.stringify(SAMPLE_UPLOAD), { status: 200 });
       }) as typeof fetch,
     });
-    assert.equal(seenUrl, 'http://127.0.0.1:8080/api/toolkits/upload-inspect?toolkit=cloudy&filename=test.csv');
+    assert.equal(seenUrl, 'http://127.0.0.1:8080/api/toolkit-upload/inspect?toolkit=cloudy&filename=test.csv');
     assert.equal(okResult.upload_ref, SAMPLE_UPLOAD.upload_ref);
 
     await assert.rejects(
@@ -167,6 +167,6 @@ describe('toolkitRealDataBridge (Wave 3b real upload, honest provenance, hand-of
     assert.ok(!src.includes('\u2022'), 'Must not contain bullet U+2022');
     assert.ok(!src.includes(' title="'), 'Must use data-tooltip instead of native title attribute');
     assert.match(src, /\[data-theme="light"\] \.hs-real-bridge-bar/);
-    assert.match(src, /\/api\/toolkits\/upload-inspect/);
+    assert.match(src, /\/api\/toolkit-upload\/inspect/);
   });
 });
