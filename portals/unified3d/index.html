@@ -2840,6 +2840,8 @@ class UnifiedStudioApp extends EventTarget {
       impactB: e.impactB,
       azimuthDeg: e.azimuthDeg,
       inclinationDeg: e.inclinationDeg,
+      ...(Array.isArray(e.p0) && Array.isArray(e.p1) ? { p0: e.p0, p1: e.p1 } : {}),
+      ...(Number.isFinite(e.b_kpc) ? { b_kpc: e.b_kpc } : {}),
     };
     this.dispatchEvent(new CustomEvent("select", { detail: { id: e.id } }));
     syncPickerInputs(this.customRay);

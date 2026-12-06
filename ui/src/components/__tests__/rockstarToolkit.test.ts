@@ -129,4 +129,24 @@ describe('RockstarToolkitModal helpers and registration invariants', () => {
     assert.equal(resolveAppliedPresetParams(presets, 'unknown_preset'), null);
     assert.equal(resolveAppliedPresetParams(presets, undefined), null);
   });
+
+  it('supports user CSV/TSV/JSON/FITS/HDF5 upload, honest provenance with 1-click dyn install, upstream execution, and CSV/JSON export', () => {
+    const modalSrc = src('components/RockstarToolkitModal.ts');
+    assert.match(modalSrc, /TOOLKIT_UPLOAD_ACCEPT/);
+    assert.match(modalSrc, /parseUploadedToolkitFile/);
+    assert.match(modalSrc, /data-action="upload-file"/);
+    assert.match(modalSrc, /formatEngineProvenance/);
+    assert.match(modalSrc, /triggerToolkitEnvInstall/);
+    assert.match(modalSrc, /probeToolkitEnvReady\('dyn'/);
+    assert.match(modalSrc, /\/api\/toolkits\/halotools\/upstream/);
+    assert.match(modalSrc, /\/api\/upstream\/inspect/);
+    assert.match(modalSrc, /Analytical Preview/);
+    assert.match(modalSrc, /data-action="install-env"/);
+    assert.match(modalSrc, /data-action="run-upstream"/);
+    assert.match(modalSrc, /data-action="export-json"/);
+    assert.match(modalSrc, /data-action="export-csv"/);
+    assert.match(modalSrc, /exportToolkitJson/);
+    assert.match(modalSrc, /exportToolkitCsv/);
+    assert.match(modalSrc, /extractNumericPairs/);
+  });
 });

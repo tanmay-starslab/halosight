@@ -5,9 +5,12 @@ import { describe, it } from 'node:test';
 import {
   clearClientDatasetCache,
   fetchHostedCatalog,
+  fetchPackfileStatusCached,
+  fetchVolumeCube,
   getClientCacheBytes,
   toServerAssetUrl,
 } from '../api/coreClient';
+import { CATALOG_OBJECTS } from '../data/catalog';
 import {
   OFFLINE_PACK_CLI_COMMAND,
   OFFLINE_PACK_TIERS,
@@ -392,6 +395,111 @@ describe('Wave 84E: 3-tier overview and Calm Graphite UX invariants', () => {
         'In-flight load started before clearClientDatasetCache() must not repopulate cache',
       );
     } finally {
+      globalThis.fetch = prevFetch;
+      if (prevStorage === undefined) {
+        delete (globalThis as Record<string, unknown>).localStorage;
+      } else {
+        (globalThis as Record<string, unknown>).localStorage = prevStorage;
+      }
+    }
+  });
+
+  it('detects volume.cgspack 64^3 preview readiness, handles pack_dir_configured=false, guards packfileStatusCache, and respects preferLocalPacks=false', async () => {
+    // 1. volume.cgspack with 64^3 lod=0 entries marks previewPackReady = true
+    const volSummary = buildOfflinePacksStatusSummary({
+      telemetry: null,
+      packStatus: {
+        pack_dir_configured: true,
+        pack_dir_exists: true,
+        files: [
+          {
+            filename: 'volume.cgspack',
+            valid: true,
+            entry_count: 1,
+            entries: [{ object_id: 'dreams/0892', level: 0, field: 'density', dims: [64, 64, 64], dtype: 'u8' }],
+          },
+        ],
+        total_entries: 1,
+        offline_ready: true,
+      },
+      browserOnline: true,
+      preferLocalPacks: true,
+    });
+    assert.equal(volSummary.previewPackReady, true);
+
+    // 2. pack_dir_configured=false keeps previewPackReady = null (Analytic Ready, not Analytic Only)
+    const unconfiguredSummary = buildOfflinePacksStatusSummary({
+      telemetry: null,
+      packStatus: {
+        pack_dir_configured: false,
+        pack_dir_exists: false,
+        files: [],
+        file_count: 0,
+        total_entries: 0,
+        offline_ready: false,
+      },
+      browserOnline: true,
+      preferLocalPacks: true,
+    });
+    assert.equal(unconfiguredSummary.previewPackReady, null);
+
+    // 3. fetchPackfileStatusCached generation guard + preferLocalPacks=false skips /api/packfile/entry
+    const prevStorage = (globalThis as Record<string, unknown>).localStorage;
+    const prevFetch = globalThis.fetch;
+    const storage = new MemoryStorage();
+    (globalThis as Record<string, unknown>).localStorage = storage;
+
+    try {
+      clearClientDatasetCache();
+      let releaseStatus!: () => void;
+      const statusGate = new Promise<void>((resolve) => {
+        releaseStatus = resolve;
+      });
+      let statusFetchCount = 0;
+      const requestedUrls: string[] = [];
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const url = String(input);
+        requestedUrls.push(url);
+        if (url.includes('/api/packfile/status')) {
+          statusFetchCount += 1;
+          await statusGate;
+          return {
+            ok: true,
+            status: 200,
+            json: async () => ({ offline_ready: true, files: [] }),
+          } as unknown as Response;
+        }
+        return { ok: false, status: 404 } as unknown as Response;
+      }) as typeof fetch;
+
+      const inflightStatus = fetchPackfileStatusCached();
+      clearClientDatasetCache();
+      releaseStatus();
+      await inflightStatus;
+      // Next call must re-fetch because clearClientDatasetCache invalidated the in-flight write
+      await fetchPackfileStatusCached();
+      assert.equal(statusFetchCount, 2);
+
+      // preferLocalPacks=false must skip /api/packfile/status and /api/packfile/entry in fetchVolumeCube
+      requestedUrls.length = 0;
+      clearClientDatasetCache();
+      setPreferLocalOfflinePacks(false, storage);
+      const syntheticCube = await fetchVolumeCube({
+        engineMode: 'hf-cloud',
+        object: CATALOG_OBJECTS[0],
+        field: 'nH',
+        center: [0, 0, 0],
+        halfExtent: 100,
+        lodLevel: 2,
+      });
+      assert.equal(syntheticCube.source, 'synthetic');
+      assert.equal(
+        requestedUrls.some((u) => u.includes('/api/packfile/')),
+        false,
+        'preferLocalPacks=false must not query /api/packfile/*',
+      );
+    } finally {
+      clearClientDatasetCache();
       globalThis.fetch = prevFetch;
       if (prevStorage === undefined) {
         delete (globalThis as Record<string, unknown>).localStorage;

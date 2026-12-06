@@ -1026,6 +1026,7 @@ function bootstrap(): () => void {
     onOpenExplainer: () => openSpectrumExplainer(),
     onClearSalsaSightlines: () => viewport.clearSalsaSightlines(),
     onControlStatus: (status) => statusBarRef?.setSpectraState(status),
+    isTrustedViewportMessage: (ev) => viewport.isTrustedIframeMessage(ev),
     deferInitialCast:
       isPopoutSearch() || (initialWsForSpectra !== 'cgm' && initialWsForSpectra !== 'spectra'),
   });

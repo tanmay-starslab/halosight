@@ -2324,7 +2324,7 @@ export class Viewport3D {
     this.post(payload);
   }
 
-  private isTrustedIframeMessage(
+  public isTrustedIframeMessage(
     ev: MessageEvent,
     expectedWin: Window | null | undefined = this.iframe?.contentWindow,
   ): boolean {
@@ -2345,26 +2345,42 @@ export class Viewport3D {
     ) {
       return false;
     }
+    const msg = ev.data;
+    if (
+      msg &&
+      typeof msg === 'object' &&
+      typeof (msg as Record<string, unknown>).loadId === 'number' &&
+      (msg as Record<string, unknown>).loadId !== 0 &&
+      (msg as Record<string, unknown>).loadId !== this.activeLoadId
+    ) {
+      return false;
+    }
     return true;
   }
 
   private handleMessage(ev: MessageEvent): void {
-    if (!this.iframe || !this.isTrustedIframeMessage(ev, this.iframe.contentWindow)) return;
+    if (!this.isTrustedIframeMessage(ev)) return;
     const msg = ev.data;
     if (!msg || typeof msg !== 'object') return;
-
-    // Drop any late message belonging to a superseded load generation
-    if (typeof msg.loadId === 'number' && msg.loadId !== 0 && msg.loadId !== this.activeLoadId) {
-      return;
-    }
 
     if (msg.type === 'cgs-ray-selected') {
       const impactB = Number(msg.impactB);
       const azimuthDeg = Number(msg.azimuthDeg);
       const inclinationDeg = Number(msg.inclinationDeg);
       if (Number.isFinite(impactB) && Number.isFinite(azimuthDeg) && Number.isFinite(inclinationDeg)) {
+        const rawSid =
+          typeof msg.sid === 'string' && msg.sid.trim().length > 0
+            ? msg.sid.trim()
+            : typeof msg.rayId === 'string' && msg.rayId.trim().length > 0
+              ? msg.rayId.trim()
+              : undefined;
         this.ignoreNextRaySync = true;
-        store.updateRay({ impactB, azimuthDeg, inclinationDeg });
+        store.updateRay({
+          impactB,
+          azimuthDeg,
+          inclinationDeg,
+          ...(rawSid ? { rayId: rawSid } : {}),
+        });
       }
     } else if (msg.type === 'cgs-unified3d-ready' || msg.type === 'cgs-local3d-ready') {
       this.iframeReady = true;

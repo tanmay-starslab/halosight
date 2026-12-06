@@ -9,6 +9,19 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 import { fmtSciHtml } from '../utils/safeFormat';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import {
+  TOOLKIT_UPLOAD_ACCEPT,
+  exportToolkitCsv,
+  exportToolkitJson,
+  exportToolkitScript,
+  extractNumericPairs,
+  formatEngineProvenance,
+  parseUploadedToolkitFile,
+  probeToolkitEnvReady,
+  triggerToolkitEnvInstall,
+  type EngineProvenanceMode,
+  type UploadedToolkitDataset,
+} from '../lib/toolkitRealTools';
 export { fmtSciHtml };
 export type RamsesPresetId =
   | 'cosmo_zoom_cgm'
@@ -561,6 +574,13 @@ export class RamsesToolkitModal {
   private activePlotTab: RamsesPlotTab = 'octree';
   private activeExportTab: RamsesExportTab = 'nml';
   private lastResponse: RamsesToolkitResponse | null = null;
+  private bridgeStatus: RamsesBridgeStatus | null = null;
+  private activeEngineMode: EngineProvenanceMode = 'analytical_preview';
+  private envReady = false;
+  private upstreamVersion: string | null = null;
+  private upstreamResult: Record<string, unknown> | null = null;
+  private uploadedDataset: UploadedToolkitDataset | null = null;
+  private installBusy = false;
   private runAbort: AbortController | null = null;
   private statusAbort: AbortController | null = null;
   private runGen = 0;
@@ -726,7 +746,11 @@ export class RamsesToolkitModal {
             <p class="ramses-sub">Adaptive octree refinement, Truelove Jeans floor, and RT/MHD turbulent star formation (Teyssier 2002)</p>
           </div>
           <div class="ramses-header-actions">
-            <span class="ramses-status-pill" data-role="bridge-status" aria-live="polite">Checking local bridge...</span>
+            <span class="ramses-status-pill" data-role="bridge-status" aria-live="polite">Analytical Preview</span>
+            <button type="button" class="ramses-btn" data-action="install-env" style="display:none;" data-tooltip="Install managed cgm environment with yt and osyris for RAMSES snapshots">Install Managed Env (cgm)</button>
+            <button type="button" class="ramses-btn" data-action="run-upstream" style="display:none;" data-tooltip="Verify local pymses / osyris / yt upstream reader readiness">Run Upstream</button>
+            <button type="button" class="ramses-btn" data-action="export-csv" data-tooltip="Export AMR octree levels as CSV">Export CSV</button>
+            <button type="button" class="ramses-btn" data-action="export-json" data-tooltip="Export simulation results and engine provenance as JSON">Export JSON</button>
             <button type="button" class="ramses-close" data-action="close" aria-label="Close RAMSES Studio">&times;</button>
           </div>
         </header>
@@ -819,6 +843,16 @@ export class RamsesToolkitModal {
               <label><input type="checkbox" data-param="rtEnabled" checked /> RAMSES-RT</label>
               <label><input type="checkbox" data-param="mhdEnabled" checked /> CT-MHD</label>
             </div>
+
+            <div class="ramses-field">
+              <label for="ramses-upload-input">User AMR / Snapshot / Table Data</label>
+              <input id="ramses-upload-input" type="file" accept="${TOOLKIT_UPLOAD_ACCEPT}" data-ctrl="upload-file" style="display:none;" />
+              <div style="display:flex;gap:6px;">
+                <button type="button" class="ramses-btn" data-action="upload-file" style="flex:1;">Upload CSV / FITS / JSON / HDF5</button>
+                <button type="button" class="ramses-btn" data-action="clear-upload" style="display:none;">Clear</button>
+              </div>
+              <span data-slot="upload-status" style="font-size:11px;color:var(--text-muted, #94a3b8);">No user dataset loaded</span>
+            </div>
           </aside>
 
           <main class="ramses-stage">
@@ -864,7 +898,10 @@ export class RamsesToolkitModal {
                     <button type="button" class="ramses-tab" role="tab" aria-selected="false" tabindex="-1" data-export-tab="pymses">run_pymses.py</button>
                     <button type="button" class="ramses-tab" role="tab" aria-selected="false" tabindex="-1" data-export-tab="bibtex">BibTeX</button>
                   </div>
-                  <button type="button" class="ramses-btn" data-action="copy-export">Copy</button>
+                  <div style="display:flex;gap:6px;">
+                    <button type="button" class="ramses-btn" data-action="copy-export">Copy</button>
+                    <button type="button" class="ramses-btn" data-action="download-export">Download</button>
+                  </div>
                 </div>
                 <pre class="ramses-code" data-role="export-code"></pre>
               </section>
@@ -880,6 +917,35 @@ export class RamsesToolkitModal {
     backdrop.querySelector('[data-action="close"]')?.addEventListener('click', () => this.close());
     backdrop.querySelector('[data-action="copy-export"]')?.addEventListener('click', () => {
       void this.copyCurrentExport();
+    });
+    backdrop.querySelector('[data-action="download-export"]')?.addEventListener('click', () => {
+      this.downloadCurrentExport();
+    });
+    backdrop.querySelector('[data-action="install-env"]')?.addEventListener('click', () => {
+      void this.installManagedEnv();
+    });
+    backdrop.querySelector('[data-action="run-upstream"]')?.addEventListener('click', () => {
+      void this.runUpstreamCheck();
+    });
+    backdrop.querySelector('[data-action="export-csv"]')?.addEventListener('click', () => {
+      this.exportCsv();
+    });
+    backdrop.querySelector('[data-action="export-json"]')?.addEventListener('click', () => {
+      this.exportJson();
+    });
+    const uploadInput = backdrop.querySelector<HTMLInputElement>('[data-ctrl="upload-file"]');
+    backdrop.querySelector('[data-action="upload-file"]')?.addEventListener('click', () => {
+      uploadInput?.click();
+    });
+    uploadInput?.addEventListener('change', () => {
+      const file = uploadInput.files?.[0];
+      if (file) void this.handleUploadedFile(file);
+      uploadInput.value = '';
+    });
+    backdrop.querySelector('[data-action="clear-upload"]')?.addEventListener('click', () => {
+      this.uploadedDataset = null;
+      this.syncUploadUi();
+      if (this.lastResponse) this.drawPlot();
     });
 
     // Preset selector
@@ -1034,26 +1100,207 @@ export class RamsesToolkitModal {
     }, 140);
   }
 
+  private currentProvenance() {
+    const d = this.bridgeStatus;
+    const pkgLabel = d?.pymses_available
+      ? 'pymses'
+      : d?.ramses_available
+        ? 'ramses'
+        : d?.yt_available || this.envReady
+          ? 'yt / osyris'
+          : 'pymses / yt';
+    const upstreamInstalled = Boolean(d?.ramses_available || d?.pymses_available || d?.yt_available || this.envReady);
+    const ver = this.upstreamVersion ?? d?.pymses_version ?? d?.yt_version ?? d?.ramses_version ?? null;
+    return formatEngineProvenance({
+      toolkitName: 'RAMSES',
+      packageLabel: pkgLabel,
+      envGroup: 'cgm',
+      activeMode: this.activeEngineMode,
+      upstreamInstalled,
+      upstreamVersion: ver,
+      upstreamPrefix: 'Real Upstream',
+    });
+  }
+
+  private renderBridgeStatus(): void {
+    const prov = this.currentProvenance();
+    const pill = this.root?.querySelector<HTMLElement>('[data-role="bridge-status"]');
+    if (pill) {
+      pill.textContent = prov.badgeText;
+      pill.dataset.tooltip = prov.tooltip;
+    }
+    const installBtn = this.root?.querySelector<HTMLButtonElement>('[data-action="install-env"]');
+    if (installBtn) {
+      installBtn.style.display = prov.installVisible ? 'inline-block' : 'none';
+      installBtn.textContent = prov.installLabel;
+    }
+    const upstreamBtn = this.root?.querySelector<HTMLButtonElement>('[data-action="run-upstream"]');
+    if (upstreamBtn) {
+      upstreamBtn.style.display = prov.upstreamInstalled ? 'inline-block' : 'none';
+    }
+  }
+
+  private async handleUploadedFile(file: File): Promise<void> {
+    const st = this.root?.querySelector<HTMLElement>('[data-slot="upload-status"]');
+    try {
+      const ds = await parseUploadedToolkitFile(file);
+      this.uploadedDataset = ds;
+      this.syncUploadUi();
+      this.setRunError(null);
+      this.opts.onNotify?.('Loaded user dataset', ds.summary);
+      if (this.lastResponse) this.drawPlot();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (st) st.textContent = `Upload error: ${msg}`;
+      this.opts.onNotify?.('Upload failed', msg);
+    }
+  }
+
+  private syncUploadUi(): void {
+    const st = this.root?.querySelector<HTMLElement>('[data-slot="upload-status"]');
+    const clr = this.root?.querySelector<HTMLButtonElement>('[data-action="clear-upload"]');
+    if (st) st.textContent = this.uploadedDataset ? this.uploadedDataset.summary : 'No user dataset loaded';
+    if (clr) clr.style.display = this.uploadedDataset ? 'inline-block' : 'none';
+  }
+
+  private async installManagedEnv(): Promise<void> {
+    if (this.installBusy) return;
+    this.installBusy = true;
+    const btn = this.root?.querySelector<HTMLButtonElement>('[data-action="install-env"]');
+    const pill = this.root?.querySelector<HTMLElement>('[data-role="bridge-status"]');
+    if (btn) btn.disabled = true;
+    const res = await triggerToolkitEnvInstall({
+      envGroup: 'cgm',
+      onProgress: (txt) => {
+        if (pill) pill.textContent = `Installing cgm: ${txt.slice(0, 48)}`;
+      },
+    });
+    this.installBusy = false;
+    if (btn) btn.disabled = false;
+    if (res.ok) {
+      this.opts.onNotify?.('Managed cgm environment ready', 'yt and osyris installed for RAMSES');
+      await this.fetchStatus();
+    } else {
+      this.setRunError(`Managed env install failed: ${res.error ?? 'Unknown error'}`);
+      this.renderBridgeStatus();
+    }
+  }
+
+  private async runUpstreamCheck(): Promise<void> {
+    const moduleName = this.bridgeStatus?.pymses_available
+      ? 'pymses'
+      : this.envReady
+        ? 'osyris'
+        : 'yt';
+    const pill = this.root?.querySelector<HTMLElement>('[data-role="bridge-status"]');
+    if (pill) pill.textContent = `Probing upstream ${moduleName}...`;
+    try {
+      const resp = await fetch(`${API_BASE}/api/upstream/inspect?module=${encodeURIComponent(moduleName)}`);
+      const data = (await resp.json()) as {
+        ok?: boolean;
+        installed?: boolean;
+        version?: string | null;
+        error?: string;
+      };
+      this.upstreamResult = data as Record<string, unknown>;
+      // Interactive AMR octree / Jeans / Mach metrics run in HaloSight's built-in Rust kernel;
+      // osyris / pymses / yt inspect simulation outputs, so badge remains Analytical Preview.
+      this.activeEngineMode = 'analytical_preview';
+      if (data.version) this.upstreamVersion = data.version;
+      this.renderBridgeStatus();
+      if (resp.ok && data.ok && data.installed) {
+        this.opts.onNotify?.(
+          `Verified ${moduleName}${data.version ? ` v${data.version}` : ''}`,
+          'Analytical Preview active; snapshot reader verified',
+        );
+      } else {
+        this.setRunError(data.error ?? `Upstream ${moduleName} not installed; Analytical Preview active`);
+      }
+    } catch (err) {
+      this.activeEngineMode = 'analytical_preview';
+      this.renderBridgeStatus();
+      this.setRunError(err instanceof Error ? err.message : 'Upstream check failed');
+    }
+  }
+
+  private exportCsv(): void {
+    if (!this.lastResponse) return;
+    exportToolkitCsv(
+      `ramses_${this.params.runName || 'amr'}_octree.csv`,
+      ['level', 'dx_pc', 'dx_kpc', 'cell_count', 'oct_count', 'volume_fraction', 'mass_fraction', 'memory_mb', 'cfl_dt_kyr', 'subcycle_factor'],
+      this.lastResponse.octree_levels.map((l) => [
+        l.level,
+        l.dx_pc,
+        l.dx_kpc,
+        l.cell_count,
+        l.oct_count,
+        l.volume_fraction,
+        l.mass_fraction,
+        l.memory_mb,
+        l.cfl_dt_kyr,
+        l.subcycle_factor,
+      ]),
+    );
+    this.opts.onNotify?.('Exported RAMSES CSV', `${this.lastResponse.octree_levels.length} AMR levels`);
+  }
+
+  private exportJson(): void {
+    if (!this.lastResponse) return;
+    const prov = this.currentProvenance();
+    exportToolkitJson(
+      `ramses_${this.params.runName || 'amr'}.json`,
+      {
+        toolkit: 'ramses',
+        engine_mode: prov.mode,
+        engine_label: prov.badgeText,
+        env_group: 'cgm',
+        upstream_version: this.upstreamVersion ?? this.bridgeStatus?.pymses_version ?? this.bridgeStatus?.yt_version ?? null,
+        uploaded_file: this.uploadedDataset?.filename ?? null,
+        uploaded_rows: this.uploadedDataset?.rowCount ?? 0,
+      },
+      this.params,
+      {
+        analytical_preview: this.lastResponse,
+        upstream: this.upstreamResult,
+      },
+    );
+    this.opts.onNotify?.('Exported RAMSES JSON', prov.badgeText);
+  }
+
+  private downloadCurrentExport(): void {
+    const content = this.getCurrentExportText();
+    if (!content) return;
+    const filename =
+      this.activeExportTab === 'nml'
+        ? 'ramses.nml'
+        : this.activeExportTab === 'pymses'
+          ? 'run_pymses.py'
+          : 'ramses_citations.bib';
+    const note = this.uploadedDataset
+      ? `# Uploaded user dataset: ${this.uploadedDataset.summary}\n`
+      : '';
+    exportToolkitScript(filename, this.activeExportTab === 'pymses' ? `${note}${content}` : content);
+    this.opts.onNotify?.(`Downloaded ${filename}`);
+  }
+
   private async fetchStatus(): Promise<void> {
     this.statusAbort?.abort();
     const ctrl = new AbortController();
     this.statusAbort = ctrl;
     try {
-      const res = await fetch(`${API_BASE}/api/toolkits/ramses/status`, { signal: ctrl.signal });
-      if (!res.ok) return;
-      const data = (await res.json()) as RamsesBridgeStatus;
+      const [res, envReady] = await Promise.all([
+        fetch(`${API_BASE}/api/toolkits/ramses/status`, { signal: ctrl.signal }),
+        probeToolkitEnvReady('cgm', { signal: ctrl.signal }),
+      ]);
       if (ctrl.signal.aborted) return;
-      const pill = this.root?.querySelector<HTMLElement>('[data-role="bridge-status"]');
-      if (pill) {
-        const parts: string[] = ['Native Rust AMR'];
-        if (data.ramses_available) parts.push(`RAMSES ${data.ramses_version ?? ''}`.trim());
-        if (data.pymses_available) parts.push(`Pymses ${data.pymses_version ?? ''}`.trim());
-        if (data.yt_available) parts.push(`yt ${data.yt_version ?? ''}`.trim());
-        pill.textContent = parts.join(' | ');
-        pill.dataset.tooltip = data.message;
+      this.envReady = envReady;
+      if (res.ok) {
+        this.bridgeStatus = (await res.json()) as RamsesBridgeStatus;
       }
+      this.renderBridgeStatus();
     } catch (err) {
       if ((err as Error)?.name === 'AbortError') return;
+      this.renderBridgeStatus();
     }
   }
 
@@ -1113,6 +1360,8 @@ export class RamsesToolkitModal {
       if (!this.isOpenFlag || ctrl.signal.aborted || gen !== this.runGen) return;
       this.setRunError(null);
       this.lastResponse = data;
+      this.activeEngineMode = 'analytical_preview';
+      this.renderBridgeStatus();
       this.renderAll();
     } catch (err) {
       if ((err as { name?: string } | null)?.name === 'AbortError') return;
@@ -1348,6 +1597,30 @@ export class RamsesToolkitModal {
     ctx.font = `11px ${UI_SANS}`;
     ctx.textAlign = 'left';
     ctx.fillText('Blue bars: log₁₀(AMR Cells) | Amber line: Mass Fraction fM(L)', pad.l, 15);
+
+    if (this.uploadedDataset && this.uploadedDataset.rows.length > 0 && levels.length > 0) {
+      const pairs = extractNumericPairs(
+        this.uploadedDataset,
+        ['level', 'l', 'amr_level'],
+        ['cell_count', 'cells', 'log10_cells', 'n_cells'],
+      );
+      if (pairs) {
+        const minL = levels[0].level;
+        const maxL = levels[levels.length - 1].level;
+        ctx.fillStyle = pal.emerald;
+        for (let i = 0; i < pairs.xs.length; i += 1) {
+          const lv = pairs.xs[i];
+          if (lv < minL || lv > maxL) continue;
+          const rawVal = pairs.ys[i];
+          const logN = !pairs.yCol.toLowerCase().includes('log') && rawVal > 0 ? Math.log10(rawVal) : rawVal;
+          const cx = pad.l + (((lv - minL) + 0.5) / Math.max(1, levels.length)) * pw;
+          const cy = pad.t + ph - ((logN - minLogCells) / (maxLogCells - minLogCells)) * ph;
+          ctx.beginPath();
+          ctx.arc(cx, Math.max(pad.t, Math.min(pad.t + ph, cy)), 4, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+    }
   }
 
   private drawJeansChart(

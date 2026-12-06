@@ -103,4 +103,22 @@ describe('Dual-Engine Agama Toolkit Modal & Wiring', () => {
     assert.match(mainSrc, /AgamaToolkitModal/);
     assert.match(mainSrc, /onOpenAgamaToolkit:/);
   });
+
+  it('supports user CSV/TSV/JSON/FITS/HDF5 upload, honest provenance with 1-click install, upstream execution, and CSV/JSON export', () => {
+    const modalSrc = readFileSync(resolve(process.cwd(), 'src', 'components', 'AgamaToolkitModal.ts'), 'utf8');
+    assert.match(modalSrc, /TOOLKIT_UPLOAD_ACCEPT/);
+    assert.match(modalSrc, /parseUploadedToolkitFile/);
+    assert.match(modalSrc, /data-action="upload-file"/);
+    assert.match(modalSrc, /formatEngineProvenance/);
+    assert.match(modalSrc, /triggerToolkitEnvInstall/);
+    assert.match(modalSrc, /\/api\/upstream-dynamics\/run/);
+    assert.match(modalSrc, /Analytical Preview/);
+    assert.match(modalSrc, /data-action="install-env"/);
+    assert.match(modalSrc, /data-action="run-upstream"/);
+    assert.match(modalSrc, /data-action="export-json"/);
+    assert.match(modalSrc, /data-action="export-stars-csv"/);
+    assert.match(modalSrc, /data-action="export-profile-csv"/);
+    assert.match(modalSrc, /exportToolkitJson/);
+    assert.match(modalSrc, /extractNumericPairs/);
+  });
 });
