@@ -4524,6 +4524,112 @@ with h5py.File(path, "w") as f:
     }
 
     #[tokio::test]
+    async fn test_api_cloudy_ion_fractions_model_and_log_z() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-cloudy-fractions-model-{}",
+            std::process::id()
+        ));
+        let app = build_router(AppState::new("ui/dist", &tmp_cache));
+
+        let resp_c17 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cloudy/ion-fractions?log_nh=-4.0&log_t=4.3&model=c17-fg11&log_z=0.0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_c17.status(), StatusCode::OK);
+        let d_c17: CloudyIonFractionsResponse =
+            serde_json::from_slice(&resp_c17.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(d_c17.model, "c17-fg11");
+        assert!((d_c17.log_z - 0.0).abs() < 1e-12);
+
+        let resp_c23 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cloudy/ion-fractions?log_nh=-4.0&log_t=4.3&model=c23-fg20&log_z=-1.0")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_c23.status(), StatusCode::OK);
+        let d_c23: CloudyIonFractionsResponse =
+            serde_json::from_slice(&resp_c23.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(d_c23.model, "c23-fg20");
+        assert!((d_c23.log_z - (-1.0)).abs() < 1e-12);
+        assert_eq!(d_c23.fractions.len(), 16);
+        assert!(
+            d_c17
+                .fractions
+                .iter()
+                .zip(d_c23.fractions.iter())
+                .any(|(a, b)| (a.f_ion - b.f_ion).abs() > 1e-4),
+            "expected c23-fg20 / log_z=-1.0 to differ from c17-fg11 / log_z=0.0"
+        );
+
+        // Unknown model and non-finite log_z return 400 BAD_REQUEST.
+        for bad_uri in [
+            "/api/cloudy/ion-fractions?log_nh=-4.0&log_t=4.3&model=bogus",
+            "/api/cloudy/ion-fractions?log_nh=-4.0&log_t=4.3&log_z=NaN",
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(Request::builder().uri(bad_uri).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "expected 400 for {bad_uri}");
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_cache);
+    }
+
+    #[tokio::test]
+    async fn test_api_cloudy_emissivities_honors_model() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-cloudy-emissivities-model-{}",
+            std::process::id()
+        ));
+        let app = build_router(AppState::new("ui/dist", &tmp_cache));
+
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cloudy/emissivities?log_nh=-2.0&log_t=4.5&log_z=-0.5&path_kpc=10.0&model=c23-fg20")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let data: CloudyEmissivitiesResponse =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(data.model, "c23-fg20");
+        assert!(data.provenance.contains("c23.01"));
+        assert_eq!(data.lines.len(), 10);
+
+        let bad_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cloudy/emissivities?model=nonexistent")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        let _ = std::fs::remove_dir_all(&tmp_cache);
+    }
+
+    #[tokio::test]
     async fn test_api_cloudy_emissivities_defaults_and_explicit_params() {
         let tmp_cache = std::env::temp_dir().join(format!(
             "cgs-server-cloudy-emissivities-valid-{}",

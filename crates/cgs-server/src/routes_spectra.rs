@@ -11,13 +11,13 @@ use axum::{
 use cgs_core::{
     absorbers::{spice_extract_ions, Absorber, SpiceConfig},
     diagnostics::{flag_sightline_anomalies, AnomalyFlag, ProvenanceCapsule},
-    emissivity::{evaluate_all_emissivities_at_z, CloudyEmissivitiesResponse},
+    emissivity::{evaluate_all_emissivities_at_z_with_model, CloudyEmissivitiesResponse},
     io::fits_writer::{format_spectrum_ascii, write_spectrum_fits_1d, SpectrumExportMeta},
     ionization::{
         all_16_ion_densities_with_model, compute_cloudy_ion_ratio_with_model,
-        evaluate_all_ion_fractions, ion_fraction_slice_with_model, ionization_model_catalog,
-        CloudyIonFractionsResponse, CloudyIonRatio, CloudyIonSlice, IonId, IonizationModel,
-        IonizationModelInfo, ALL_IONS,
+        evaluate_all_ion_fractions_with_model, ion_fraction_slice_with_model,
+        ionization_model_catalog, CloudyIonFractionsResponse, CloudyIonRatio, CloudyIonSlice,
+        IonId, IonizationModel, IonizationModelInfo, ALL_IONS,
     },
     kinematics::{
         compute_azimuthal_profile, compute_cog_curves, compute_kinematics,
@@ -230,8 +230,12 @@ pub(crate) struct CloudyIonFractionsQuery {
     log_nh: Option<String>,
     #[serde(default)]
     log_t: Option<String>,
-    #[serde(default)]
+    #[serde(default, alias = "log_z_sun")]
+    log_z: Option<String>,
+    #[serde(default, alias = "redshift")]
     z: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
 }
 
 fn parse_finite_query_f64(
@@ -268,11 +272,19 @@ fn parse_finite_query_f64(
 }
 
 pub(crate) async fn cloudy_ion_fractions_handler(Query(q): Query<CloudyIonFractionsQuery>) -> Response {
+    let model = match resolve_ionization_model(q.model.as_deref()) {
+        Ok(m) => m,
+        Err(resp) => return *resp,
+    };
     let log_nh = match parse_finite_query_f64("log_nh", q.log_nh.as_deref(), None) {
         Ok(v) => v,
         Err(resp) => return *resp,
     };
     let log_t = match parse_finite_query_f64("log_t", q.log_t.as_deref(), None) {
+        Ok(v) => v,
+        Err(resp) => return *resp,
+    };
+    let log_z = match parse_finite_query_f64("log_z", q.log_z.as_deref(), Some(0.0)) {
         Ok(v) => v,
         Err(resp) => return *resp,
     };
@@ -290,7 +302,7 @@ pub(crate) async fn cloudy_ion_fractions_handler(Query(q): Query<CloudyIonFracti
             .into_response();
     }
 
-    let res = evaluate_all_ion_fractions(log_nh, log_t, z);
+    let res = evaluate_all_ion_fractions_with_model(log_nh, log_t, log_z, z, model);
     (StatusCode::OK, Json::<CloudyIonFractionsResponse>(res)).into_response()
 }
 
@@ -306,9 +318,15 @@ pub(crate) struct CloudyEmissivitiesQuery {
     path_kpc: Option<String>,
     #[serde(default, alias = "redshift")]
     z: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
 }
 
 pub(crate) async fn cloudy_emissivities_handler(Query(q): Query<CloudyEmissivitiesQuery>) -> Response {
+    let model = match resolve_ionization_model(q.model.as_deref()) {
+        Ok(m) => m,
+        Err(resp) => return *resp,
+    };
     let log_nh = match parse_finite_query_f64("log_nh", q.log_nh.as_deref(), Some(-2.5)) {
         Ok(v) => v,
         Err(resp) => return *resp,
@@ -348,7 +366,7 @@ pub(crate) async fn cloudy_emissivities_handler(Query(q): Query<CloudyEmissiviti
             .into_response();
     }
 
-    let res = evaluate_all_emissivities_at_z(log_nh, log_t, log_z, path_kpc, z);
+    let res = evaluate_all_emissivities_at_z_with_model(log_nh, log_t, log_z, path_kpc, z, model);
     (StatusCode::OK, Json::<CloudyEmissivitiesResponse>(res)).into_response()
 }
 
