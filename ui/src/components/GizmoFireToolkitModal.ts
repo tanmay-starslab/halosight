@@ -8,6 +8,13 @@ import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist } from '../lib/rovingTablist';
 import { setDetectedOnlyBadge } from '../lib/engineLabel';
+import {
+  augmentScriptWithUpload,
+  createRealDataBridgeBar,
+  resolveHonestEngineProvenance,
+  type RealDataBridgeBarHandle,
+  type ToolkitUploadInspectResult,
+} from '../lib/toolkitRealDataBridge';
 export type GizmoFirePresetId =
   | 'm12i_latte_mw'
   | 'm12f_bursty_z2'
@@ -565,6 +572,7 @@ export class GizmoFireToolkitModal {
 
   private runAbortController: AbortController | null = null;
   private statusAbortController: AbortController | null = null;
+  private realBridge: RealDataBridgeBarHandle | null = null;
   private runRequestGen = 0;
   private debounceTimer: number | null = null;
   private resizeHandler: (() => void) | null = null;
@@ -672,6 +680,8 @@ export class GizmoFireToolkitModal {
   public destroy(): void {
     this._unbindRovingTablists();
     this.focusTrap?.destroy();
+    this.realBridge?.destroy();
+    this.realBridge = null;
     this.cancelPendingWork();
     if (this.resizeHandler) {
       window.removeEventListener('resize', this.resizeHandler);
@@ -886,7 +896,7 @@ export class GizmoFireToolkitModal {
         </div>
 
         <footer class="gizmo-fire-status-bar">
-          <span id="gf-engine-status" aria-live="polite">Engine: Native Rust GIZMO/FIRE-2 solver ready</span>
+          <span id="gf-engine-status" aria-live="polite">Analytical Preview: GIZMO/FIRE-2 solver ready</span>
           <span id="gf-bridge-status">Probing local gizmo_analysis / fire_studio bridge</span>
         </footer>
       </div>
@@ -1018,14 +1028,66 @@ export class GizmoFireToolkitModal {
       btn.addEventListener('click', () => {
         if (!this.result) return;
         const kind = btn.dataset.download;
-        const text =
+        const rawText =
           kind === 'gizmo' ? this.result.run_gizmo_analysis_py : this.result.run_fire_studio_py;
+        const text = augmentScriptWithUpload(
+          rawText,
+          this.realBridge?.getUpload() ?? null,
+          'python',
+        );
         const filename =
           kind === 'gizmo' ? 'run_gizmo_analysis.py' : 'run_fire_studio.py';
         const blob = new Blob([text], { type: 'text/x-python;charset=utf-8' });
         triggerBlobDownload(blob, filename);
       });
     });
+
+    const dialogEl = root.querySelector<HTMLElement>('.gizmo-fire-dialog');
+    const bodyEl = root.querySelector<HTMLElement>('.gizmo-fire-body');
+    if (dialogEl && bodyEl && typeof dialogEl.insertBefore === 'function') {
+      this.realBridge?.destroy();
+      this.realBridge = createRealDataBridgeBar({
+        toolkit: 'gizmo-fire',
+        toolkitName: 'GIZMO / FIRE-2 Feedback & Outflow Analysis Studio',
+        upstreamLabel: 'gizmo_analysis / fire_studio',
+        envGroup: 'cgm',
+        onUploadInspected: (res: ToolkitUploadInspectResult) => {
+          const dp = res.detected_params;
+          if (typeof dp.redshift === 'number' && Number.isFinite(dp.redshift)) {
+            this.config.redshift = Math.max(0, Math.min(6, dp.redshift));
+            this.syncControlsFromConfig();
+            void this.runModel();
+          }
+          if (this.result) this.renderScripts();
+        },
+        onUploadCleared: () => {
+          if (this.result) this.renderScripts();
+        },
+        onEnvReady: () => {
+          void this.fetchBridgeStatus();
+        },
+        onExportHandoff: () => {
+          if (!this.result) return null;
+          return {
+            toolkit: 'gizmo-fire',
+            toolkitName: 'GIZMO / FIRE-2 Feedback & Outflow Analysis Studio',
+            provenance: this.realBridge!.getProvenance(),
+            envGroup: 'cgm',
+            params: { ...this.config },
+            upload: this.realBridge!.getUpload(),
+            scriptFilename: 'run_gizmo_analysis.py',
+            scriptContent: augmentScriptWithUpload(
+              this.result.run_gizmo_analysis_py,
+              this.realBridge!.getUpload(),
+              'python',
+            ),
+            bibtex: this.result.bibtex,
+          };
+        },
+        onNotify: (title, subtitle) => this.opts.onNotify?.(title, subtitle),
+      });
+      dialogEl.insertBefore(this.realBridge.element, bodyEl);
+    }
 
     this.resizeHandler = () => {
       if (this.isOpenFlag && this.activeTab !== 'script') {
@@ -1106,11 +1168,25 @@ export class GizmoFireToolkitModal {
     const el = this.overlay?.querySelector<HTMLElement>('#gf-bridge-status');
     if (!el || !this.bridgeStatus) return;
     const s = this.bridgeStatus;
+    const prov = resolveHonestEngineProvenance({
+      upstreamLabel: 'gizmo_analysis / fire_studio',
+      upstreamExecuted: false,
+      upstreamDetected: s.external_bridge_ready,
+      upstreamVersion: s.gizmo_analysis_version ?? s.fire_studio_version,
+      envGroup: 'cgm',
+    });
     if (s.external_bridge_ready) {
       setDetectedOnlyBadge(el, `gizmo_analysis ${s.gizmo_analysis_version ?? ''}, fire_studio ${s.fire_studio_version ?? ''}`);
+      el.textContent = prov.badgeText;
     } else {
-      el.textContent = `Native Rust active (install local bridge: ${s.install_command})`;
+      el.textContent = `${prov.modeLabel} (install local bridge: ${s.install_command})`;
     }
+    this.realBridge?.setProvenance({
+      upstreamExecuted: false,
+      upstreamDetected: s.external_bridge_ready,
+      upstreamVersion: s.gizmo_analysis_version ?? s.fire_studio_version,
+    });
+    void this.realBridge?.refreshEnvStatus();
   }
 
   private async runModel(): Promise<void> {
@@ -1183,8 +1259,20 @@ export class GizmoFireToolkitModal {
     const g = this.overlay.querySelector<HTMLElement>('#gf-code-gizmo');
     const s = this.overlay.querySelector<HTMLElement>('#gf-code-studio');
     const b = this.overlay.querySelector<HTMLElement>('#gf-code-bibtex');
-    if (g) g.textContent = this.result.run_gizmo_analysis_py;
-    if (s) s.textContent = this.result.run_fire_studio_py;
+    if (g) {
+      g.textContent = augmentScriptWithUpload(
+        this.result.run_gizmo_analysis_py,
+        this.realBridge?.getUpload() ?? null,
+        'python',
+      );
+    }
+    if (s) {
+      s.textContent = augmentScriptWithUpload(
+        this.result.run_fire_studio_py,
+        this.realBridge?.getUpload() ?? null,
+        'python',
+      );
+    }
     if (b) b.textContent = this.result.bibtex;
   }
 

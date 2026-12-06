@@ -12,6 +12,13 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 import { getPlotTheme } from '../utils/plotTheme';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import {
+  augmentScriptWithUpload,
+  createRealDataBridgeBar,
+  resolveHonestEngineProvenance,
+  type RealDataBridgeBarHandle,
+  type ToolkitUploadInspectResult,
+} from '../lib/toolkitRealDataBridge';
 export type CloudySedKind = 'hm12' | 'fg20' | 'agn_power_law' | 'blackbody' | 'cie';
 
 export interface CloudyToolkitParams {
@@ -482,6 +489,7 @@ export class CloudyToolkitModal {
   private deckPre!: HTMLElement;
   private presetSelect!: HTMLSelectElement;
   private resizeObserver: ResizeObserver | null = null;
+  private realBridge: RealDataBridgeBarHandle | null = null;
   private readonly onKeyDown = (e: KeyboardEvent): void => {
     if (!e.defaultPrevented && e.key === 'Escape' && this.openFlag && !this.popoutFlag) {
       consumeEscapeEvent(e);
@@ -587,7 +595,7 @@ export class CloudyToolkitModal {
           <div class="cloudy-tk-header-left">
             <span class="cloudy-tk-icon">${iconSvg('scatter', 14)}</span>
             <h2 class="cloudy-tk-title">CLOUDY Photoionization &amp; Cooling Studio</h2>
-            <span class="cloudy-tk-engine-badge" data-slot="engine">Native Rust Engine</span>
+            <span class="cloudy-tk-engine-badge" data-slot="engine">Analytical Preview</span>
             <span class="cloudy-tk-status" data-slot="status" role="status" aria-live="polite">Ready</span>
           </div>
           <div class="cloudy-tk-header-controls">
@@ -765,6 +773,87 @@ export class CloudyToolkitModal {
     this.ionTableBody = this.el.querySelector<HTMLElement>('[data-slot="ion-table"]')!;
     this.deckPre = this.el.querySelector<HTMLElement>('[data-slot="deck"]')!;
     this.presetSelect = this.el.querySelector<HTMLSelectElement>('[data-slot="preset"]')!;
+
+    const card = this.el.querySelector<HTMLElement>('.cloudy-tk-card');
+    const bodyEl = this.el.querySelector<HTMLElement>('.cloudy-tk-body');
+    if (card && bodyEl) {
+      this.realBridge?.destroy();
+      this.realBridge = createRealDataBridgeBar({
+        toolkit: 'cloudy',
+        toolkitName: 'CLOUDY Photoionization & Cooling Studio',
+        upstreamLabel: 'CLOUDY c23/c25',
+        envGroup: 'cgm',
+        onUploadInspected: (res: ToolkitUploadInspectResult) => {
+          this.applyUploadedCloudyParams(res);
+        },
+        onEnvReady: () => {
+          if (this.openFlag) void this.runModel();
+        },
+        onExportHandoff: () => {
+          if (!this.data) return null;
+          return {
+            toolkit: 'cloudy',
+            toolkitName: 'CLOUDY Photoionization & Cooling Studio',
+            provenance: this.realBridge!.getProvenance(),
+            envGroup: 'cgm',
+            params: { ...this.params },
+            upload: this.realBridge!.getUpload(),
+            scriptFilename: 'run_cloudy.sh',
+            scriptContent: augmentScriptWithUpload(
+              this.data.run_cloudy_sh,
+              this.realBridge!.getUpload(),
+              'shell',
+            ),
+            bibtex: this.data.bibtex,
+          };
+        },
+        onNotify: (title, subtitle) => this.opts.onNotify?.(title, subtitle),
+      });
+      card.insertBefore(this.realBridge.element, bodyEl);
+    }
+  }
+
+  private applyUploadedCloudyParams(res: ToolkitUploadInspectResult): void {
+    const dp = res.detected_params;
+    const next = { ...this.params };
+    let changed = false;
+    if (typeof dp.log_nh === 'number' && Number.isFinite(dp.log_nh)) {
+      next.log_nh = Math.max(-6, Math.min(4, dp.log_nh));
+      changed = true;
+    }
+    if (typeof dp.log_z_sun === 'number' && Number.isFinite(dp.log_z_sun)) {
+      next.log_z_sun = Math.max(-4, Math.min(1, dp.log_z_sun));
+      changed = true;
+    }
+    if (typeof dp.redshift === 'number' && Number.isFinite(dp.redshift)) {
+      next.redshift = Math.max(0, Math.min(6, dp.redshift));
+      changed = true;
+    }
+    if (typeof dp.stop_column_density === 'number' && Number.isFinite(dp.stop_column_density)) {
+      next.stop_column_density = Math.max(14, Math.min(24, dp.stop_column_density));
+      changed = true;
+    }
+    if (
+      typeof dp.sed === 'string' &&
+      (['hm12', 'fg20', 'agn_power_law', 'blackbody', 'cie'] as const).includes(
+        dp.sed as CloudySedKind,
+      )
+    ) {
+      next.sed = dp.sed as CloudySedKind;
+      changed = true;
+    }
+    if (typeof dp.cosmic_rays === 'boolean') {
+      next.cosmic_rays = dp.cosmic_rays;
+      changed = true;
+    }
+    if (typeof dp.grains === 'boolean') {
+      next.grains = dp.grains;
+      changed = true;
+    }
+    if (changed) {
+      this.applyParams(next);
+      this.scheduleRun();
+    }
   }
 
   private bindEvents(): void {
@@ -808,7 +897,12 @@ export class CloudyToolkitModal {
 
     this.el.querySelector('[data-action="export-sh"]')?.addEventListener('click', () => {
       if (!this.data) return;
-      downloadText('run_cloudy.sh', this.data.run_cloudy_sh);
+      const script = augmentScriptWithUpload(
+        this.data.run_cloudy_sh,
+        this.realBridge?.getUpload() ?? null,
+        'shell',
+      );
+      downloadText('run_cloudy.sh', script);
       this.opts.onNotify?.('Exported run_cloudy.sh');
     });
 
@@ -985,11 +1079,22 @@ export class CloudyToolkitModal {
     if (!d) return;
 
     if (d.external_bridge) {
-      this.engineBadgeEl.textContent = d.external_bridge.engine_mode;
+      const prov = resolveHonestEngineProvenance({
+        upstreamLabel: 'CLOUDY',
+        upstreamExecuted: false,
+        upstreamDetected: d.external_bridge.available,
+        envGroup: 'cgm',
+      });
+      this.engineBadgeEl.textContent = prov.badgeText;
       this.engineBadgeEl.dataset.tooltip = d.external_bridge.binary_path
-        ? `Local CLOUDY binary: ${d.external_bridge.binary_path}`
-        : d.external_bridge.install_hint;
+        ? `${prov.tooltip} Local binary: ${d.external_bridge.binary_path}`
+        : `${prov.tooltip} ${d.external_bridge.install_hint}`;
+      this.realBridge?.setProvenance({
+        upstreamExecuted: false,
+        upstreamDetected: d.external_bridge.available,
+      });
     }
+    void this.realBridge?.refreshEnvStatus();
 
     const netSign = d.lambda_net_eval < 0 ? 'Heat ' : 'Cool ';
     const logNet = Math.log10(Math.max(Math.abs(d.lambda_net_eval), 1e-30));
@@ -1309,6 +1414,8 @@ export class CloudyToolkitModal {
 
   destroy(): void {
     this.focusTrap?.destroy();
+    this.realBridge?.destroy();
+    this.realBridge = null;
     this.close({ silent: true });
     this.unsubStore?.();
     this.unsubStore = null;
