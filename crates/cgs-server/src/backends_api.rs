@@ -60,6 +60,7 @@ pub const UPSTREAM_EXEC_BACKENDS: &[&str] = &[
     "colossus",
     "halox",
     "halotools",
+    "halomod",
     "pyigm",
     "camb-class",
     "cigale",
@@ -131,6 +132,7 @@ pub const KNOWN_BACKEND_IDS: &[&str] = &[
     "colossus",
     "camb-class",
     "halotools",
+    "halomod",
     "rebound",
     "smart",
     "thor",
@@ -690,6 +692,11 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
                     format!("pip install --upgrade {pip_package}"),
                     format!("mamba install -c conda-forge {pip_package}"),
                 ),
+                "halotools" | "halomod" => (
+                    "pip install halotools halomod".to_string(),
+                    "pip install --upgrade halotools halomod".to_string(),
+                    format!("mamba install -c conda-forge {pip_package}"),
+                ),
                 "thor" => (
                     "No pip package: build THOR from source (https://github.com/cbyrohl/thor)"
                         .to_string(),
@@ -720,6 +727,7 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
                     "yt" | "trident" => "trident-yt".to_string(),
                     "gala" | "galpy" => "galpy-gala".to_string(),
                     "emcee" | "dynesty" => "emcee-dynesty".to_string(),
+                    "halomod" => "halotools".to_string(),
                     "ytree" => "rockstar".to_string(),
                     "radmc3d" => "skirt".to_string(),
                     "astropy" | "scipy" => "core".to_string(),

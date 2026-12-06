@@ -8,7 +8,7 @@ error on this host), pyigm, pyxspec and sherpa (no distribution); rbcodes came f
 Two surfaces run a toolkit:
 
 - **Toolkit endpoint** (`/api/toolkits/<id>/run` and siblings, the toolkit window): native Rust in `crates/cgs-core`.
-  Only `camb-class`, `pyneb`, `rbcodes`, `lenstronomy`, `ppxf`, `radex`, `phoebe`, `pyigm`, `colossus`, `grizli`, `rebound`, and `rockstar` can hand the computation to the upstream package directly.
+  Only `camb-class`, `pyneb`, `rbcodes`, `lenstronomy`, `ppxf`, `radex`, `phoebe`, `pyigm`, `colossus`, `grizli`, `halotools`, `rebound`, and `rockstar` can hand the computation to the upstream package directly.
 - **Workbench route** (`scripts/upstream_*_worker.py`, the Upstream workbenches): calls the upstream
   package when it is importable and reports `engine_mode` (`upstream` or `builtin_preview`).
 
@@ -41,7 +41,7 @@ installed and are not verified.
 | galpy-gala | gala 1.13.0, galpy 1.12.2 | native Rust | dynamics galpy orbit<br>dynamics gala orbit | upstream (1.12.2)<br>upstream (1.13.0) |
 | gizmo-fire | not installed | native Rust | none | - |
 | grizli | grizli 1.14.3 | native Rust or upstream (when `beams_fits_path` `*.beams.fits` is supplied) | sed grizli | builtin_preview |
-| halotools | halotools 0.9.5 | native Rust | none | - |
+| halotools | halotools 0.9.5 | native Rust / upstream via POST /api/toolkits/halotools/upstream | cosmo_igm halotools | analytical_preview |
 | halox | halox 2.1.1 | native Rust | dynamics halox hmf | upstream (2.1.1) |
 | lenstronomy | lenstronomy 1.14.3 | upstream (1.14.3) / analytical_preview | none | - |
 | linetools | linetools 0.3.2 | native Rust | spec line_id | upstream (0.3.2) |
@@ -87,6 +87,7 @@ Endpoint upstream conditions:
 - camb-class: `engine_mode="upstream"` via `POST /api/toolkits/camb-class/upstream` or `POST /api/toolkits/camb-class/run` when backend mode is `Upstream` or JSON `prefer_upstream=true` / `engine_mode="upstream"` (`crates/cgs-server/src/camb_class_toolkit_api.rs`)
 - colossus: `upstream_colossus (<ver>)` via `POST /api/toolkits/colossus/upstream` or `POST /api/toolkits/colossus/run` with JSON `prefer_upstream=true` or `engine_mode="upstream"` (`crates/cgs-server/src/colossus_toolkit_api.rs`)
 - grizli: `engine_mode="upstream"` via `POST /api/toolkits/grizli/run` when `beams_fits_path` (`*.beams.fits`) is supplied and backend mode is not `preview` (`crates/cgs-server/src/grizli_toolkit_api.rs`)
+- halotools: upstream halomod/halotools via `POST /api/toolkits/halotools/upstream` or `POST /api/toolkits/halotools/run?prefer_upstream=true` (`scripts/upstream_cosmo_igm_worker.py`)
 - lenstronomy: `engine_used="upstream"` / `engine_mode="upstream"` via `POST /api/toolkits/lenstronomy/run` when `lenstronomy` is installed and `engine_mode` is `auto` or `upstream` (`crates/cgs-server/src/lenstronomy_toolkit_api.rs`)
 - phoebe: `engine_used="upstream_phoebe"` / `engine_mode="upstream"` via `POST /api/toolkits/phoebe/run` when `phoebe` is installed and `engine_mode` is `auto` or `upstream` (`crates/cgs-server/src/phoebe_toolkit_api.rs`)
 - ppxf: `engine_mode="upstream"` via `POST /api/toolkits/ppxf/run` when `ppxf` is installed and `engine_mode` is `auto` or `upstream` (`crates/cgs-server/src/lib.rs`)
