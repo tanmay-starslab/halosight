@@ -239,11 +239,22 @@ fn push_canonical_dir(out: &mut Vec<PathBuf>, seen: &mut HashSet<PathBuf>, candi
 ///   `true`, used by the interactive file browsers and local workbench loaders) `$SCRATCH`,
 ///   `$HOME`, `/scratch/$USER`, and `/tmp`.
 pub fn allowed_data_roots(cache_root: Option<&Path>, include_user_fs_roots: bool) -> Vec<PathBuf> {
+    let raw_roots = std::env::var_os("CGS_DATA_ROOTS");
+    allowed_data_roots_with_override(raw_roots.as_deref(), cache_root, include_user_fs_roots)
+}
+
+/// Same as [`allowed_data_roots`], using an explicit `raw_data_roots` value instead of reading
+/// process-global `CGS_DATA_ROOTS` (useful for deterministic parallel unit tests).
+pub fn allowed_data_roots_with_override(
+    raw_data_roots: Option<&std::ffi::OsStr>,
+    cache_root: Option<&Path>,
+    include_user_fs_roots: bool,
+) -> Vec<PathBuf> {
     let mut roots = Vec::new();
     let mut seen = HashSet::new();
 
-    if let Some(raw_roots) = std::env::var_os("CGS_DATA_ROOTS") {
-        let parsed: Vec<PathBuf> = std::env::split_paths(&raw_roots)
+    if let Some(raw_roots) = raw_data_roots {
+        let parsed: Vec<PathBuf> = std::env::split_paths(raw_roots)
             .filter(|p| !p.as_os_str().is_empty())
             .collect();
         if !parsed.is_empty() {
@@ -683,7 +694,7 @@ pub struct ChildProcessGroupGuard {
     pgid: Option<u32>,
     #[cfg(windows)]
     job: Option<windows_job::WindowsJobObject>,
-    active: bool,
+    active: std::sync::atomic::AtomicBool,
 }
 
 impl ChildProcessGroupGuard {
@@ -694,7 +705,7 @@ impl ChildProcessGroupGuard {
             pgid,
             #[cfg(windows)]
             job,
-            active: true,
+            active: std::sync::atomic::AtomicBool::new(true),
         }
     }
 
@@ -710,13 +721,18 @@ impl ChildProcessGroupGuard {
     }
 
     pub fn disarm(&mut self) {
-        self.active = false;
+        self.active.store(false, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Disarm the guard through a shared reference (e.g. when wrapped in `Arc`).
+    pub fn disarm_shared(&self) {
+        self.active.store(false, std::sync::atomic::Ordering::Release);
     }
 }
 
 impl Drop for ChildProcessGroupGuard {
     fn drop(&mut self) {
-        if self.active {
+        if self.active.load(std::sync::atomic::Ordering::Acquire) {
             self.kill_now();
         }
     }

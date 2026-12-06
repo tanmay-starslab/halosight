@@ -8,7 +8,7 @@
  */
 
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readdirSync, rmSync, statSync } from 'node:fs';
+import { existsSync, mkdtempSync, readdirSync, rmSync, statSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, relative, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -38,13 +38,33 @@ function discoverTestFiles(dir) {
 }
 
 async function main() {
-  const testFiles = discoverTestFiles(srcRoot);
+  const filters = process.argv.slice(2);
+  let testFiles = discoverTestFiles(srcRoot);
+  if (filters.length > 0) {
+    testFiles = testFiles.filter((f) => filters.some((flt) => f.includes(flt)));
+  }
   if (testFiles.length === 0) {
     console.error('No TypeScript test files found under ui/src/**/__tests__/*.test.ts');
     process.exit(1);
   }
 
-  const outDir = mkdtempSync(join(tmpdir(), 'cgs-ui-tests-'));
+  const emptyCssPlugin = {
+    name: 'empty-css',
+    setup(buildApi) {
+      buildApi.onResolve({ filter: /\.css$/ }, (args) => ({
+        path: args.path,
+        namespace: 'empty-css',
+      }));
+      buildApi.onLoad({ filter: /.*/, namespace: 'empty-css' }, () => ({
+        contents: '',
+        loader: 'js',
+      }));
+    },
+  };
+
+  const nodeModulesDir = join(uiRoot, 'node_modules');
+  const tempParent = existsSync(nodeModulesDir) ? nodeModulesDir : tmpdir();
+  const outDir = mkdtempSync(join(tempParent, '.cgs-ui-tests-'));
   try {
     const builtFiles = [];
     for (const entry of testFiles) {
@@ -58,7 +78,8 @@ async function main() {
         platform: 'node',
         target: 'node20',
         sourcemap: 'inline',
-        external: ['node:*'],
+        external: ['node:*', 'happy-dom'],
+        plugins: [emptyCssPlugin],
         logLevel: 'warning',
       });
       builtFiles.push(outfile);

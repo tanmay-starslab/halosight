@@ -4227,6 +4227,8 @@ pub fn convert_to_gas_snapshot(
             yhat: [0.0, 1.0, 0.0],
             lhat: [0.0, 0.0, 1.0],
             cosmology: units.cosmology.filter(|_| units.comoving_a_scaling),
+            vsys_kms: None,
+            file_to_local_basis: None,
             sanitized_counts: Default::default(),
         },
         x_kpc,

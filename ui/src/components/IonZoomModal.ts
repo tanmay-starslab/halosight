@@ -1536,7 +1536,7 @@ function ensureZoomStyles(): void {
       flex-shrink: 0;
     }
     .ion-zoom-lines-select {
-      height: 22px;
+      height: 24px;
       padding: 0 6px;
       border-radius: 5px;
       border: 1px solid var(--border-strong);
@@ -1613,7 +1613,7 @@ function ensureZoomStyles(): void {
     }
     .ion-zoom-lines-z-input {
       width: 76px;
-      height: 22px;
+      height: 24px;
       padding: 0 6px;
       border-radius: 5px;
       border: 1px solid var(--border-strong);

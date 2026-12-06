@@ -5362,6 +5362,8 @@ pub struct AgentPlanAndRunRequest {
     pub max_tokens: Option<u32>,
     #[serde(default, alias = "reasoningEffort")]
     pub reasoning_effort: Option<ReasoningEffort>,
+    #[serde(default, alias = "tokenBudget")]
+    pub token_budget: Option<u32>,
 }
 
 /// Privacy invariant: NEVER expose BYO-LLM `api_key` in Debug logs.
@@ -5385,6 +5387,7 @@ impl fmt::Debug for AgentPlanAndRunRequest {
             .field("temperature", &self.temperature)
             .field("max_tokens", &self.max_tokens)
             .field("reasoning_effort", &self.reasoning_effort)
+            .field("token_budget", &self.token_budget)
             .finish()
     }
 }
@@ -6363,6 +6366,35 @@ fn apply_provider_auth_headers(
     builder
 }
 
+fn extract_usage_tokens(usage: Option<&Value>, prompt_chars: usize, reply_chars: usize) -> u32 {
+    if let Some(u) = usage {
+        if let Some(total) = u
+            .get("total_tokens")
+            .or_else(|| u.get("totalTokenCount"))
+            .and_then(Value::as_u64)
+        {
+            return total.min(u32::MAX as u64) as u32;
+        }
+        let input = u
+            .get("input_tokens")
+            .or_else(|| u.get("prompt_tokens"))
+            .or_else(|| u.get("promptTokenCount"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let output = u
+            .get("output_tokens")
+            .or_else(|| u.get("completion_tokens"))
+            .or_else(|| u.get("candidatesTokenCount"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let sum = input.saturating_add(output);
+        if sum > 0 {
+            return sum.min(u32::MAX as u64) as u32;
+        }
+    }
+    (((prompt_chars.saturating_add(reply_chars)) / 4).max(1)) as u32
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn invoke_llm_completion(
     state: &AppState,
@@ -6375,7 +6407,7 @@ async fn invoke_llm_completion(
     temperature: f64,
     max_tokens: u32,
     reasoning_effort: Option<ReasoningEffort>,
-) -> Result<String, (StatusCode, String)> {
+) -> Result<(String, u32), (StatusCode, String)> {
     let url = resolve_and_validate_proxy_url(
         provider,
         model,
@@ -6468,8 +6500,12 @@ async fn invoke_llm_completion(
             "Upstream provider returned invalid JSON".into(),
         )
     })?;
-    let (content, _) = extract_provider_content(provider, &parsed);
-    Ok(content)
+    let (content, usage) = extract_provider_content(provider, &parsed);
+    let prompt_chars = system_prompt
+        .len()
+        .saturating_add(messages.iter().map(|m| m.content.len()).sum::<usize>());
+    let tokens = extract_usage_tokens(usage.as_ref(), prompt_chars, content.len());
+    Ok((content, tokens))
 }
 
 /// `POST /api/ai/agent/plan-and-run` — multi-step autonomous scientific agent loop.
@@ -6860,6 +6896,7 @@ pub async fn agent_plan_and_run_handler(
         let system_prompt = build_agent_system_prompt(req.tool_allowlist.as_ref());
         let temperature = req.temperature.unwrap_or(0.2).clamp(0.0, 2.0);
         let max_tokens = req.max_tokens.unwrap_or(1024).clamp(128, 32768);
+        let token_budget = req.token_budget.map(|b| b.clamp(2048, 200_000));
         let reasoning_effort = req.reasoning_effort;
 
         let (mut messages, mut pending_to_execute, mut llm_turns) = match resumed_continuation {
@@ -6880,6 +6917,7 @@ pub async fn agent_plan_and_run_handler(
         bound_agent_messages(&mut messages);
 
         let mut tools_executed = step_outcomes.len();
+        let mut cumulative_tokens: u32 = 0;
         let max_llm_turns = max_steps.saturating_add(3);
 
         // Execute either a resumed pending step first, or request the next LLM turn,
@@ -6897,6 +6935,14 @@ pub async fn agent_plan_and_run_handler(
             let decision = if let Some(resumed_step) = pending_to_execute.take() {
                 LlmTurnDecision::ToolCall(resumed_step)
             } else {
+                if let Some(budget) = token_budget {
+                    if cumulative_tokens >= budget {
+                        break;
+                    }
+                }
+                let turn_max_tokens = token_budget
+                    .map(|b| max_tokens.min(b.saturating_sub(cumulative_tokens).max(128)))
+                    .unwrap_or(max_tokens);
                 let _turn_permit = if let Some(ref client_key) = server_env_client {
                     match state
                         .ai_workspace
@@ -6951,7 +6997,7 @@ pub async fn agent_plan_and_run_handler(
                     None
                 };
                 llm_turns += 1;
-                let llm_reply = match invoke_llm_completion(
+                let (llm_reply, turn_tokens) = match invoke_llm_completion(
                     &state,
                     provider,
                     &model,
@@ -6960,12 +7006,12 @@ pub async fn agent_plan_and_run_handler(
                     &system_prompt,
                     &messages,
                     temperature,
-                    max_tokens,
+                    turn_max_tokens,
                     reasoning_effort,
                 )
                 .await
                 {
-                    Ok(text) => text,
+                    Ok(res) => res,
                     Err((err_status, err_msg)) => {
                         if is_cancelled() {
                             return build_cancelled_response(
@@ -7016,6 +7062,7 @@ pub async fn agent_plan_and_run_handler(
                     }
                 };
                 drop(_turn_permit);
+                cumulative_tokens = cumulative_tokens.saturating_add(turn_tokens);
 
                 // Re-check cancellation immediately after awaiting the LLM call before any tool execution.
                 if is_cancelled() {
@@ -7269,7 +7316,10 @@ pub async fn agent_plan_and_run_handler(
 
         // Reserve one final synthesis-only LLM turn when the tool-call budget was reached
         // without an explicit `final` decision, while keeping executed tools <= max_steps.
-        if final_synthesis.is_none() && !is_cancelled() {
+        if final_synthesis.is_none()
+            && !is_cancelled()
+            && token_budget.is_none_or(|b| cumulative_tokens < b)
+        {
             let _synth_permit = if let Some(ref client_key) = server_env_client {
                 match state
                     .ai_workspace
@@ -7330,6 +7380,9 @@ pub async fn agent_plan_and_run_handler(
                 ),
             });
             bound_agent_messages(&mut messages);
+            let synth_max_tokens = token_budget
+                .map(|b| max_tokens.min(b.saturating_sub(cumulative_tokens).max(128)))
+                .unwrap_or(max_tokens);
             let synth_res = invoke_llm_completion(
                 &state,
                 provider,
@@ -7339,13 +7392,13 @@ pub async fn agent_plan_and_run_handler(
                 &system_prompt,
                 &messages,
                 temperature,
-                max_tokens,
+                synth_max_tokens,
                 reasoning_effort,
             )
             .await;
             drop(_synth_permit);
             match synth_res {
-                Ok(reply) => {
+                Ok((reply, _synth_tokens)) => {
                     if is_cancelled() {
                         return build_cancelled_response(
                             step_outcomes,
@@ -10953,6 +11006,75 @@ mod tests {
             .contains("Measured CGM sightline at 45 kpc"));
         assert!(body["artifact"]["id"].is_string());
         assert_eq!(turn_counter.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    async fn agent_plan_and_run_enforces_token_budget_cap() {
+        let turn_counter = Arc::new(AtomicU64::new(0));
+        let counter_clone = turn_counter.clone();
+
+        let mock_llm = Router::new().route(
+            "/v1/chat/completions",
+            post(move |_body: Json<Value>| {
+                let c = counter_clone.clone();
+                async move {
+                    let turn = c.fetch_add(1, Ordering::SeqCst);
+                    let content = match turn {
+                        0 => r#"{"action":"tool_call","tool":"raycast","arguments":{"impact_kpc":45.0,"snr":25.0},"rationale":"Cast sightline"}"#,
+                        _ => r#"{"action":"tool_call","tool":"voigt_fit","arguments":{"preset":"hi_lya","max_iterations":30},"rationale":"Fit Voigt"}"#,
+                    };
+                    Json(json!({
+                        "choices": [{
+                            "message": { "role": "assistant", "content": content }
+                        }],
+                        "usage": { "prompt_tokens": 1500, "completion_tokens": 1000, "total_tokens": 2500 }
+                    }))
+                }
+            }),
+        );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_llm).await;
+        });
+
+        let ws = AiWorkspaceState::with_proxy_test_config(
+            temp_skills_dir("agent-token-budget"),
+            Duration::from_secs(10),
+            MAX_PROXY_RESPONSE_BYTES,
+            true,
+        );
+        let app = test_app_with_workspace(ws);
+        load_demo_snapshot(&app).await;
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/agent/plan-and-run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "goal": "Measure sightline at 45 kpc and fit Voigt",
+                            "tool_policy": "auto_readonly",
+                            "max_steps": 5,
+                            "token_budget": 2048,
+                            "provider": "openai_compatible",
+                            "model": "mock-astro-agent",
+                            "base_url": format!("http://{addr}/v1/chat/completions")
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = read_json(resp).await;
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["steps_executed"], 1);
+        assert_eq!(turn_counter.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]

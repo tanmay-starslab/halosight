@@ -40,7 +40,7 @@ describe('gas WebP atlas layout (manifest formats.webp)', () => {
   it('slice k = 64 p + s sits at x = (s % 16) n, y = floor(s / 16) n of part p, R channel', () => {
     const n = 4;
     const W = 16 * n;
-    const parts = [0, 1, 2, 3].map(() => new Uint8Array(W * 4 * n * 4));
+    const parts = [new Uint8Array(W * 4 * n * 4)];
     const raw = new Uint8Array(n ** 3).map((_, idx) => (idx * 37) % 251);
     for (let k = 0; k < n; k++)
       for (let j = 0; j < n; j++)
@@ -51,7 +51,8 @@ describe('gas WebP atlas layout (manifest formats.webp)', () => {
           parts[Math.floor(k / 64)].set([q, q, q, 255], px);
         }
     assert.deepEqual(gasAtlasToRaw(parts, n), raw);
-    assert.throws(() => gasAtlasToRaw(parts.slice(0, 3), n), /atlas/);
+    assert.throws(() => gasAtlasToRaw([], n), /atlas/);
+    assert.throws(() => gasAtlasToRaw([parts[0], parts[0]], n), /atlas/);
   });
 });
 

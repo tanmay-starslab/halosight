@@ -114,8 +114,8 @@ export interface RemoteStatusResponse {
   error?: string | null;
   /** Scheduler state while a batch job waits in the queue (for example PENDING). */
   job_state?: string | null;
-  /** Per-session bearer token injected by cgs-server's reverse proxy over the SSH tunnel. */
-  auth_token?: string | null;
+  /** Whether the connected remote worker requires a server-side per-session bearer token. */
+  has_auth_token?: boolean;
   local_hardware: LocalHardwareSummary;
 }
 

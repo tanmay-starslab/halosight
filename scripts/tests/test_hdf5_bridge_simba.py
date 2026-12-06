@@ -217,14 +217,16 @@ def test_isolated_run_still_rotates_into_the_disk_frame(br, tmp_path: Path) -> N
     path = tmp_path / "iso.hdf5"
     _rotating_box(path, comoving=False)
     meta, *_ = br.load_parttype0_multifile(str(path))
-    np.testing.assert_allclose(meta["lhat"], (1.0, 0.0, 0.0), atol=1e-6)
+    assert meta["lhat"] == (0.0, 0.0, 1.0)
+    np.testing.assert_allclose(meta["file_to_local_basis"][2], (1.0, 0.0, 0.0), atol=1e-6)
 
 
 def test_cropped_cosmological_load_still_rotates_into_the_disk_frame(br, tmp_path: Path) -> None:
     path = tmp_path / "box.hdf5"
     _rotating_box(path, comoving=True)
     meta, *_ = br.load_parttype0_multifile(str(path), center_kpc=(500.0, 500.0, 500.0), radius_kpc=50.0)
-    np.testing.assert_allclose(meta["lhat"], (1.0, 0.0, 0.0), atol=1e-6)
+    assert meta["lhat"] == (0.0, 0.0, 1.0)
+    np.testing.assert_allclose(meta["file_to_local_basis"][2], (1.0, 0.0, 0.0), atol=1e-6)
 
 
 def test_simba_gizmo_default_units_are_notes_not_warnings(br, tmp_path: Path) -> None:
