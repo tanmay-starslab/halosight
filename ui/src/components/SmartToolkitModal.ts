@@ -6,7 +6,6 @@ import { UI_SANS } from '../utils/typography';
 import { uisfx } from '../utils/uisfx';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
-import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import {
   TOOLKIT_UPLOAD_ACCEPT,
@@ -262,6 +261,13 @@ const PRESET_MAP: Record<string, { name: string; req: SmartToolkitRequest }> = {
 
 const PARAM_SHORT_LABELS = ['log\u2081\u2080 M*', 'log\u2081\u2080 SFR', 'f_AGN', '\u03C4_V', 'i (\u00B0)'];
 
+const KNOWN_SMART_FILTERS = new Set([
+  'HST_F435W', 'HST_F606W', 'HST_F814W', 'HST_F125W', 'HST_F160W',
+  'F090W', 'F115W', 'F150W', 'F200W', 'F277W', 'F356W', 'F444W',
+  'F560W', 'F770W', 'F1000W', 'F1280W', 'F1500W', 'F1800W', 'F2100W', 'F2550W',
+  'ALMA_B7', 'ALMA_B6', 'ALMA_B4',
+]);
+
 function formatPow10Unicode(exp: number): string {
   const sup: Record<string, string> = {
     '-': '\u207B',
@@ -287,9 +293,10 @@ export class SmartToolkitModal {
   private _rovingTablistCleanups: Array<() => void> = [];
   private _bindRovingTablists(): void {
     this._unbindRovingTablists();
-    if (typeof this.el?.querySelectorAll !== 'function') return;
+    const root = this.dialog ?? this.el;
+    if (typeof root?.querySelectorAll !== 'function') return;
     this._rovingTablistCleanups = Array.from(
-      this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
+      root.querySelectorAll<HTMLElement>('[role="tablist"]'),
     ).map((tl) => bindRovingTablist(tl));
   }
   private _unbindRovingTablists(): void {
@@ -324,7 +331,6 @@ export class SmartToolkitModal {
   private runRequestGen = 0;
   private statusRequestGen = 0;
   private resizeObservers: ResizeObserver[] = [];
-  private keydownHandler: ((e: KeyboardEvent) => void) | null = null;
 
   constructor(cb: SmartToolkitModalCallbacks = {}) {
     this.cb = cb;
@@ -335,19 +341,47 @@ export class SmartToolkitModal {
     return this.isOpenState;
   }
 
-  public open(opts?: { popout?: boolean }): void {
+  private syncTabState(): void {
+    if (!this.dialog) return;
+    const tabs = Array.from(this.dialog.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+    syncRovingTablistState(tabs, (tab) => tab.dataset.tab === this.activeTab);
+  }
+
+  public open(opts?: { popout?: boolean; presetId?: string | null }): void {
     this.isPopout = Boolean(opts?.popout);
     if (!this.overlay) {
       this.ensureStyles();
       this.buildDom();
     }
-    if (!this.overlay) return;
-    this.previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    if (!this.overlay || !this.dialog) return;
+    const requestedPreset = opts?.presetId?.trim();
+    if (requestedPreset && PRESET_MAP[requestedPreset]) {
+      this.req = structuredClone(PRESET_MAP[requestedPreset].req);
+      this.uploadedDataset = null;
+      this.uploadedPhotometry = [];
+      this.activeEngineMode = 'analytical_preview';
+      this.upstreamResult = null;
+      this.result = null;
+      this.syncReqToInputs();
+      this.syncUploadUi();
+      this.renderEngineBadge();
+    }
+    const active = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    this.previousFocus =
+      active && active !== document.body && active !== document.documentElement && !this.dialog.contains(active)
+        ? active
+        : null;
     this.isOpenState = true;
     this.overlay.classList.toggle('sm-tk-popout', this.isPopout);
     this.overlay.classList.add('open');
-    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.overlay.setAttribute('aria-hidden', 'false');
+    (this.focusTrap ??= new ModalFocusTrap(this.dialog, {
+      onEscape: () => {
+        if (this.isOpenState && !this.isPopout) this.close();
+      },
+    })).activate();
+    this._bindRovingTablists();
+    this.syncTabState();
     uisfx.play('popover-open');
     this.attachResizeObservers();
     void this.fetchBridgeStatus();
@@ -356,39 +390,43 @@ export class SmartToolkitModal {
     } else {
       this.renderActiveView();
     }
-    const closeBtn = this.dialog?.querySelector<HTMLButtonElement>('[data-action="close"]');
+    const closeBtn = this.dialog.querySelector<HTMLButtonElement>('[data-action="close"]');
     closeBtn?.focus();
-      this._bindRovingTablists();
   }
 
   public close(opts?: { silent?: boolean }): void {
-    this._unbindRovingTablists();
-    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.isOpenState) return;
     this.isOpenState = false;
+    this._unbindRovingTablists();
     this.abortPendingRequests();
     this.detachResizeObservers();
     if (this.overlay) {
       this.overlay.classList.remove('open');
       this.overlay.setAttribute('aria-hidden', 'true');
     }
-    uisfx.play('popover-close');
-    if (this.previousFocus && document.contains(this.previousFocus)) {
+    this.focusTrap?.deactivate({ restoreFocus: false });
+    if (
+      !opts?.silent &&
+      this.previousFocus &&
+      this.previousFocus !== document.body &&
+      this.previousFocus !== document.documentElement &&
+      document.contains(this.previousFocus)
+    ) {
       this.previousFocus.focus();
     }
     this.previousFocus = null;
+    if (!opts?.silent) uisfx.play('popover-close');
   }
 
   public destroy(): void {
     this._unbindRovingTablists();
     this.focusTrap?.destroy();
+    this.focusTrap = null;
+    this.isOpenState = false;
     this.abortPendingRequests();
     this.detachResizeObservers();
-    if (this.keydownHandler) {
-      window.removeEventListener('keydown', this.keydownHandler);
-      this.keydownHandler = null;
-    }
     this.overlay?.remove();
+    this.el.remove();
     this.overlay = null;
     this.dialog = null;
   }
@@ -672,13 +710,19 @@ export class SmartToolkitModal {
               <input id="sm-tk-steps" class="sm-tk-input" type="number" min="100" max="1200" step="20" value="${this.req.n_steps}" data-input="n_steps" />
             </div>
           </div>
-          <div class="sm-tk-field">
-            <label class="sm-tk-label" for="sm-tk-seed">Deterministic Seed</label>
-            <input id="sm-tk-seed" class="sm-tk-input" type="number" min="1" max="999999" step="1" value="${this.req.seed}" data-input="seed" />
+          <div class="sm-tk-grid2">
+            <div class="sm-tk-field">
+              <label class="sm-tk-label" for="sm-tk-burnin">Burn-in Frac</label>
+              <input id="sm-tk-burnin" class="sm-tk-input" type="number" min="0.1" max="0.6" step="0.05" value="${this.req.burn_in_frac}" data-input="burn_in_frac" />
+            </div>
+            <div class="sm-tk-field">
+              <label class="sm-tk-label" for="sm-tk-seed">Deterministic Seed</label>
+              <input id="sm-tk-seed" class="sm-tk-input" type="number" min="1" max="999999" step="1" value="${this.req.seed}" data-input="seed" />
+            </div>
           </div>
           <button type="button" class="sm-tk-btn sm-tk-btn-primary" data-action="run" data-tooltip="Run seeded affine-invariant ensemble MCMC radiative-transfer SED fit">Run Bayesian MCMC Fit</button>
           <div class="sm-tk-field">
-            <label class="sm-tk-label" for="sm-tk-upload-input">User Photometry (CSV / FITS / JSON / HDF5)</label>
+            <label class="sm-tk-label" for="sm-tk-upload-input">User Photometry (CSV / FITS / JSON / DAT)</label>
             <input id="sm-tk-upload-input" type="file" accept="${TOOLKIT_UPLOAD_ACCEPT}" data-input="upload-file" style="display:none;" />
             <div style="display:flex;gap:6px;">
               <button type="button" class="sm-tk-btn" data-action="upload-file" style="flex:1;" data-tooltip="Upload observed photometry table">Upload Data</button>
@@ -701,24 +745,26 @@ export class SmartToolkitModal {
             <div class="sm-tk-kpi"><div class="sm-tk-kpi-label">log\u2081\u2080(L_IR / L\u2609)</div><div class="sm-tk-kpi-val" data-kpi="lir">--</div></div>
           </div>
           <div class="sm-tk-tabs" role="tablist" aria-label="SMART Analysis Views">
-            <button type="button" class="sm-tk-tab" role="tab" tabindex="0" aria-selected="true" data-tab="sed">RT-SED &amp; Components</button>
-            <button type="button" class="sm-tk-tab" role="tab" tabindex="-1" aria-selected="false" data-tab="corner">Posterior Corner &amp; Marginals</button>
-            <button type="button" class="sm-tk-tab" role="tab" tabindex="-1" aria-selected="false" data-tab="tables">Credible Intervals &amp; Bands</button>
-            <button type="button" class="sm-tk-tab" role="tab" tabindex="-1" aria-selected="false" data-tab="export">Python Bridge &amp; BibTeX</button>
+            <button type="button" id="sm-tk-tab-sed" class="sm-tk-tab" role="tab" aria-selected="true" aria-controls="sm-tk-panel-sed" tabindex="0" data-tab="sed">RT-SED &amp; Components</button>
+            <button type="button" id="sm-tk-tab-corner" class="sm-tk-tab" role="tab" aria-selected="false" aria-controls="sm-tk-panel-corner" tabindex="-1" data-tab="corner">Posterior Corner &amp; Marginals</button>
+            <button type="button" id="sm-tk-tab-tables" class="sm-tk-tab" role="tab" aria-selected="false" aria-controls="sm-tk-panel-tables" tabindex="-1" data-tab="tables">Credible Intervals &amp; Bands</button>
+            <button type="button" id="sm-tk-tab-export" class="sm-tk-tab" role="tab" aria-selected="false" aria-controls="sm-tk-panel-export" tabindex="-1" data-tab="export">Python Bridge &amp; BibTeX</button>
           </div>
           <div class="sm-tk-panel" data-slot="panel">
             <div data-slot="error-box"></div>
-            <div class="sm-tk-canvas-wrap" data-view="sed"><canvas role="img" class="sm-tk-canvas" data-canvas="sed" aria-label="Smart SED plot"></canvas></div>
-            <div class="sm-tk-canvas-wrap" data-view="corner" style="display:none"><canvas role="img" class="sm-tk-canvas" data-canvas="corner" aria-label="Smart corner posterior plot"></canvas></div>
-            <div data-view="tables" style="display:none"></div>
-            <div data-view="export" style="display:none"></div>
+            <div data-slot="upstream-banner"></div>
+            <div id="sm-tk-panel-sed" role="tabpanel" aria-labelledby="sm-tk-tab-sed" tabindex="0" class="sm-tk-canvas-wrap" data-view="sed"><canvas role="img" class="sm-tk-canvas" data-canvas="sed" aria-label="Smart SED plot"></canvas></div>
+            <div id="sm-tk-panel-corner" role="tabpanel" aria-labelledby="sm-tk-tab-corner" tabindex="0" class="sm-tk-canvas-wrap" data-view="corner" style="display:none"><canvas role="img" class="sm-tk-canvas" data-canvas="corner" aria-label="Smart corner posterior plot"></canvas></div>
+            <div id="sm-tk-panel-tables" role="tabpanel" aria-labelledby="sm-tk-tab-tables" tabindex="0" data-view="tables" style="display:none"></div>
+            <div id="sm-tk-panel-export" role="tabpanel" aria-labelledby="sm-tk-tab-export" tabindex="0" data-view="export" style="display:none"></div>
           </div>
         </section>
       </div>
     `;
 
     overlay.appendChild(dialog);
-    document.body.appendChild(overlay);
+    this.el.appendChild(overlay);
+    document.body.appendChild(this.el);
     this.overlay = overlay;
     this.dialog = dialog;
 
@@ -772,8 +818,15 @@ export class SmartToolkitModal {
     presetSel?.addEventListener('change', () => {
       const entry = PRESET_MAP[presetSel.value];
       if (!entry) return;
+      this.uploadedDataset = null;
+      this.uploadedPhotometry = [];
+      this.activeEngineMode = 'analytical_preview';
+      this.upstreamResult = null;
       this.req = structuredClone(entry.req);
       this.syncReqToInputs();
+      this.syncUploadUi();
+      this.renderEngineBadge();
+      this.renderUpstreamBanner();
       void this.runFit();
     });
 
@@ -788,18 +841,10 @@ export class SmartToolkitModal {
         const tab = btn.dataset.tab as SmartTab;
         if (!tab) return;
         this.activeTab = tab;
-        syncRovingTablistState(Array.from(d.querySelectorAll<HTMLButtonElement>('[data-tab]')), (b) => b.dataset.tab === tab);
+        this.syncTabState();
         this.renderActiveView();
       });
     });
-
-    this.keydownHandler = (e: KeyboardEvent) => {
-      if (e.key === 'Escape' && this.isOpenState && !this.isPopout) {
-        consumeEscapeEvent(e);
-        this.close();
-      }
-    };
-    window.addEventListener('keydown', this.keydownHandler);
   }
 
   private syncReqToInputs(): void {
@@ -820,6 +865,7 @@ export class SmartToolkitModal {
     setVal('snr_synth', this.req.snr_synth);
     setVal('n_walkers', this.req.n_walkers);
     setVal('n_steps', this.req.n_steps);
+    setVal('burn_in_frac', this.req.burn_in_frac);
     setVal('seed', this.req.seed);
   }
 
@@ -827,7 +873,10 @@ export class SmartToolkitModal {
     if (!this.dialog) return;
     const num = (key: string, fallback: number): number => {
       const el = this.dialog?.querySelector<HTMLInputElement>(`[data-input="${key}"]`);
-      const parsed = el ? Number(el.value) : fallback;
+      if (!el) return fallback;
+      const raw = el.value.trim();
+      if (raw === '') return fallback;
+      const parsed = Number(raw);
       return Number.isFinite(parsed) ? parsed : fallback;
     };
     const presetEl = this.dialog.querySelector<HTMLSelectElement>('[data-input="preset"]');
@@ -845,7 +894,7 @@ export class SmartToolkitModal {
       snr_synth: num('snr_synth', this.req.snr_synth),
       n_walkers: Math.max(8, Math.min(32, Math.round(num('n_walkers', this.req.n_walkers) / 2) * 2)),
       n_steps: Math.max(100, Math.min(1200, Math.round(num('n_steps', this.req.n_steps)))),
-      burn_in_frac: this.req.burn_in_frac,
+      burn_in_frac: Math.min(0.6, Math.max(0.1, num('burn_in_frac', this.req.burn_in_frac))),
       seed: Math.max(1, Math.round(num('seed', this.req.seed))),
     };
   }
@@ -895,9 +944,26 @@ export class SmartToolkitModal {
     this.renderErrorBox();
     try {
       const ds = await parseUploadedToolkitFile(file);
-      this.uploadedDataset = ds;
-      if (typeof ds.metadata.redshift === 'number' && ds.metadata.redshift >= 0 && ds.metadata.redshift <= 15) {
-        this.req.redshift = ds.metadata.redshift;
+      if (ds.format === 'hdf5' || ds.rows.length === 0) {
+        this.uploadedDataset = null;
+        this.uploadedPhotometry = [];
+        this.req.photometry = [];
+        this.syncUploadUi();
+        this.errorMessage =
+          ds.format === 'hdf5'
+            ? 'HDF5 photometry tables cannot be parsed directly in the browser; convert to CSV, FITS, or JSON with 6 to 32 bands.'
+            : 'Uploaded file contains no tabular photometry rows (SMART requires 6 to 32 valid bands).';
+        this.renderErrorBox();
+        return;
+      }
+      const zMeta =
+        typeof ds.metadata.redshift === 'number'
+          ? ds.metadata.redshift
+          : typeof ds.metadata.z === 'number'
+            ? ds.metadata.z
+            : null;
+      if (zMeta !== null && Number.isFinite(zMeta) && zMeta >= 0 && zMeta <= 15) {
+        this.req.redshift = zMeta;
       }
       const bandCol = findMatchingColumn(ds, ['band', 'filter', 'channel']);
       const instCol = findMatchingColumn(ds, ['instrument', 'tel', 'observatory']);
@@ -921,15 +987,48 @@ export class SmartToolkitModal {
           parsedPhot.push({ band, flux_ujy: fVal, err_ujy: errVal, wavelength_um: waveUm, instrument });
         }
       }
+      if (parsedPhot.length < 6) {
+        this.uploadedDataset = null;
+        this.uploadedPhotometry = [];
+        this.req.photometry = [];
+        this.syncUploadUi();
+        this.errorMessage = `SMART requires at least 6 valid photometry bands for a 5-parameter MCMC fit (found ${parsedPhot.length}).`;
+        this.renderErrorBox();
+        return;
+      }
+      if (parsedPhot.length > 32) {
+        this.uploadedDataset = null;
+        this.uploadedPhotometry = [];
+        this.req.photometry = [];
+        this.syncUploadUi();
+        this.errorMessage = `SMART supports at most 32 photometry bands per fit (found ${parsedPhot.length}).`;
+        this.renderErrorBox();
+        return;
+      }
+      const missingWave = parsedPhot.find(
+        (pt) => pt.wavelength_um === undefined && !KNOWN_SMART_FILTERS.has(pt.band.toUpperCase()),
+      );
+      if (missingWave) {
+        this.uploadedDataset = null;
+        this.uploadedPhotometry = [];
+        this.req.photometry = [];
+        this.syncUploadUi();
+        this.errorMessage = `Unknown filter "${missingWave.band}" requires an explicit wavelength_um column.`;
+        this.renderErrorBox();
+        return;
+      }
+      this.uploadedDataset = ds;
       this.uploadedPhotometry = parsedPhot;
       this.req.photometry = parsedPhot;
       this.syncReqToInputs();
       this.syncUploadUi();
       this.cb.onNotify?.('Loaded SMART photometry', ds.summary);
-      if (parsedPhot.length >= 2) {
-        await this.runFit();
-      }
+      await this.runFit();
     } catch (err) {
+      this.uploadedDataset = null;
+      this.uploadedPhotometry = [];
+      this.req.photometry = [];
+      this.syncUploadUi();
       this.errorMessage = `Upload failed: ${err instanceof Error ? err.message : String(err)}`;
       this.renderErrorBox();
     }
@@ -962,19 +1061,23 @@ export class SmartToolkitModal {
   }
 
   private async runUpstreamSmart(): Promise<void> {
+    this.errorMessage = null;
+    this.renderErrorBox();
+    let fallbackReason = 'Upstream SMART returned Analytical Preview instead of real upstream execution.';
     try {
       const resp = await fetch(`${API_BASE}/api/upstream-rt/run`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           engine: 'smart',
-          mode: 'upstream',
+          prefer_upstream: true,
+          smart_params: this.req,
           params: {
             engine: 'smart',
             model_name: this.req.preset_id,
             redshift: this.req.redshift,
-            log_nh_stop: 21.0,
-            temperature_k: 10000,
+            inclination_deg: this.req.initial_params.inclination_deg,
+            tau_dust: this.req.initial_params.tau_v,
           },
         }),
       });
@@ -982,15 +1085,51 @@ export class SmartToolkitModal {
       if (resp.ok && out.engine_mode === 'upstream') {
         this.upstreamResult = out;
         this.activeEngineMode = 'upstream';
+        this.errorMessage = null;
         this.renderEngineBadge();
-        this.cb.onNotify?.('Real Upstream SMART completed', 'Executed via upstream RT worker');
+        this.renderUpstreamBanner();
+        this.renderActiveView();
+        this.cb.onNotify?.('Real Upstream SMART completed', String(out.provenance_note ?? 'Executed via upstream RT worker'));
         return;
       }
-    } catch {
-      // Fall through to honest Analytical Preview
+      if (typeof out.error === 'string' && out.error.trim()) {
+        fallbackReason = out.error.trim();
+      } else if (typeof out.provenance_note === 'string' && out.provenance_note.trim()) {
+        fallbackReason = out.provenance_note.trim();
+      } else if (!resp.ok) {
+        fallbackReason = `Upstream SMART request failed (HTTP ${resp.status}).`;
+      }
+    } catch (err) {
+      fallbackReason = err instanceof Error ? err.message : String(err);
     }
+    this.upstreamResult = null;
     this.activeEngineMode = 'analytical_preview';
+    this.errorMessage = `Upstream SMART fallback: ${fallbackReason}`;
     this.renderEngineBadge();
+    this.renderUpstreamBanner();
+    this.renderErrorBox();
+    this.cb.onNotify?.('Upstream SMART unavailable', fallbackReason);
+  }
+
+  private renderUpstreamBanner(): void {
+    const slot = this.dialog?.querySelector<HTMLElement>('[data-slot="upstream-banner"]');
+    if (!slot) return;
+    if (!this.upstreamResult || this.activeEngineMode !== 'upstream') {
+      slot.innerHTML = '';
+      return;
+    }
+    const label = String(this.upstreamResult.engine_label ?? 'SMART upstream');
+    const note = String(this.upstreamResult.provenance_note ?? 'Executed upstream SMART');
+    const elapsed = Number(this.upstreamResult.elapsed_ms ?? 0);
+    const specArr = Array.isArray(this.upstreamResult.emergent_spectrum)
+      ? this.upstreamResult.emergent_spectrum
+      : [];
+    const stdoutTail = typeof this.upstreamResult.stdout_tail === 'string' ? this.upstreamResult.stdout_tail : '';
+    slot.innerHTML = `<div class="sm-tk-kpi" data-slot="upstream-result-card" style="margin-bottom:10px;border-color:rgba(16,185,129,0.45);">
+      <div class="sm-tk-kpi-label">Real Upstream Result (${escapeHtml(label)})</div>
+      <div style="font-size:12px;margin-top:4px;">${escapeHtml(note)} | ${specArr.length} SED points | ${fmtFinite(elapsed, 0)} ms</div>
+      ${stdoutTail ? `<div class="sm-tk-subtitle" style="margin-top:4px;">${escapeHtml(stdoutTail)}</div>` : ''}
+    </div>`;
   }
 
   private async fetchBridgeStatus(): Promise<void> {
@@ -1097,6 +1236,7 @@ export class SmartToolkitModal {
   private renderActiveView(): void {
     if (!this.dialog) return;
     this.renderErrorBox();
+    this.renderUpstreamBanner();
     (['sed', 'corner', 'tables', 'export'] as const).forEach((v) => {
       const el = this.dialog?.querySelector<HTMLElement>(`[data-view="${v}"]`);
       if (el) el.style.display = this.activeTab === v ? '' : 'none';
@@ -1264,6 +1404,26 @@ export class SmartToolkitModal {
     ctx.lineTo(padL + plotW, zeroY);
     ctx.stroke();
 
+    // Residual Y-axis numeric ticks (+3, 0, -3 sigma)
+    ctx.fillStyle = light ? '#334155' : '#94a3b8';
+    ctx.font = `10px ${UI_SANS}`;
+    ctx.textAlign = 'right';
+    for (const rTick of [3, 0, -3]) {
+      const ty = zeroY - (rTick / 3.8) * (residH * 0.45);
+      if (rTick !== 0) {
+        ctx.save();
+        ctx.strokeStyle = light ? '#e2e8f0' : 'rgba(148, 163, 184, 0.16)';
+        ctx.setLineDash([3, 3]);
+        ctx.beginPath();
+        ctx.moveTo(padL, ty);
+        ctx.lineTo(padL + plotW, ty);
+        ctx.stroke();
+        ctx.restore();
+      }
+      const tickLabel = rTick > 0 ? `+${rTick}` : rTick < 0 ? `\u2212${Math.abs(rTick)}` : '0';
+      ctx.fillText(tickLabel, padL - 8, ty + 3.5);
+    }
+
     for (const pt of phot) {
       const px = toX(pt.wavelength_um);
       if (px < padL || px > padL + plotW) continue;
@@ -1298,22 +1458,32 @@ export class SmartToolkitModal {
     ctx.fillText('\u0394 / \u03C3', 0, 0);
     ctx.restore();
 
-    // Legend bar
-    const legendItems: Array<[string, string]> = [
-      ['Total RT-SED', light ? '#b45309' : '#fbbf24'],
-      ['Starburst', light ? '#0284c7' : '#38bdf8'],
-      ['AGN Torus', light ? '#c026d3' : '#e879f9'],
-      ['Cirrus Host', light ? '#059669' : '#34d399'],
+    // Legend bar (SED curves + photometry instrument markers)
+    const legendItems: Array<[string, string, 'line' | 'dot']> = [
+      ['Total RT-SED', light ? '#b45309' : '#fbbf24', 'line'],
+      ['Starburst', light ? '#0284c7' : '#38bdf8', 'line'],
+      ['AGN Torus', light ? '#c026d3' : '#e879f9', 'line'],
+      ['Cirrus Host', light ? '#059669' : '#34d399', 'line'],
+      ['NIRCam', '#38bdf8', 'dot'],
+      ['MIRI', '#f97316', 'dot'],
+      ['ALMA', '#a855f7', 'dot'],
+      ['HST/Other', '#22c55e', 'dot'],
     ];
-    let lx = padL + 8;
+    let lx = padL + 4;
     ctx.textAlign = 'left';
-    ctx.font = `11px ${UI_SANS}`;
-    for (const [label, col] of legendItems) {
+    ctx.font = `10.5px ${UI_SANS}`;
+    for (const [label, col, kind] of legendItems) {
       ctx.fillStyle = col;
-      ctx.fillRect(lx, 11, 14, 3);
+      if (kind === 'line') {
+        ctx.fillRect(lx, 11, 12, 3);
+      } else {
+        ctx.beginPath();
+        ctx.arc(lx + 5, 12.5, 3.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
       ctx.fillStyle = light ? '#0f172a' : '#e2e8f0';
-      ctx.fillText(label, lx + 19, 16);
-      lx += 108;
+      ctx.fillText(label, lx + 16, 16);
+      lx += kind === 'line' ? 88 : 66;
     }
   }
 
@@ -1329,8 +1499,8 @@ export class SmartToolkitModal {
     ctx.fillRect(0, 0, w, h);
 
     const n = 5;
-    const padL = 56;
-    const padB = 34;
+    const padL = 70;
+    const padB = 46;
     const padT = 18;
     const padR = 16;
     const gap = 8;
@@ -1366,19 +1536,23 @@ export class SmartToolkitModal {
         const xSpan = Math.max(xHi - xLo, 1e-4);
 
         if (row === col) {
-          // 1D marginal histogram
+          // 1D marginal histogram (clipped to cell, scaled by actual bin width)
           const p = posts[row];
           const bars = p.hist_centers.length;
+          const binStep =
+            bars >= 2 ? Math.abs(p.hist_centers[1] - p.hist_centers[0]) : xSpan / Math.max(bars, 1);
+          const bw = Math.max(1.5, Math.min(cellW, (binStep / xSpan) * cellW));
+          ctx.save();
+          ctx.beginPath();
+          ctx.rect(x0, y0, cellW, cellH);
+          ctx.clip();
           ctx.fillStyle = light ? 'rgba(217, 119, 6, 0.35)' : 'rgba(251, 191, 36, 0.32)';
           ctx.strokeStyle = light ? '#b45309' : '#fbbf24';
           for (let b = 0; b < bars; b++) {
             const cx = p.hist_centers[b];
             const px = x0 + ((cx - xLo) / xSpan) * cellW;
-            const bw = Math.max(2, cellW / bars);
             const bh = p.hist_density[b] * (cellH - 8);
-            if (px >= x0 && px <= x0 + cellW) {
-              ctx.fillRect(px - bw / 2, y0 + cellH - bh, bw, bh);
-            }
+            ctx.fillRect(px - bw / 2, y0 + cellH - bh, bw, bh);
           }
           // P16, P50, P84 vertical lines
           for (const [val, dash, color] of [
@@ -1398,6 +1572,7 @@ export class SmartToolkitModal {
               ctx.restore();
             }
           }
+          ctx.restore();
         } else {
           // 2D posterior scatter
           const [yLo, yHi] = ranges[row];
@@ -1422,15 +1597,28 @@ export class SmartToolkitModal {
         }
 
         if (row === n - 1) {
+          const digits = col === 4 ? 0 : col === 2 ? 2 : 1;
+          ctx.fillStyle = light ? '#475569' : '#94a3b8';
+          ctx.font = `9.5px ${UI_SANS}`;
+          ctx.textAlign = 'left';
+          ctx.fillText(fmtFinite(xLo, digits), x0 + 2, y0 + cellH + 12);
+          ctx.textAlign = 'right';
+          ctx.fillText(fmtFinite(xHi, digits), x0 + cellW - 2, y0 + cellH + 12);
           ctx.fillStyle = light ? '#0f172a' : '#cbd5e1';
           ctx.font = `10.5px ${UI_SANS}`;
           ctx.textAlign = 'center';
-          ctx.fillText(PARAM_SHORT_LABELS[col], x0 + cellW / 2, h - 10);
+          ctx.fillText(PARAM_SHORT_LABELS[col], x0 + cellW / 2, h - 8);
         }
         if (col === 0 && row > 0) {
+          const [yLo, yHi] = ranges[row];
+          const digits = row === 4 ? 0 : row === 2 ? 2 : 1;
+          ctx.fillStyle = light ? '#475569' : '#94a3b8';
+          ctx.font = `9.5px ${UI_SANS}`;
+          ctx.textAlign = 'right';
+          ctx.fillText(fmtFinite(yHi, digits), padL - 6, y0 + 10);
+          ctx.fillText(fmtFinite(yLo, digits), padL - 6, y0 + cellH - 2);
           ctx.fillStyle = light ? '#0f172a' : '#cbd5e1';
           ctx.font = `10.5px ${UI_SANS}`;
-          ctx.textAlign = 'right';
           ctx.fillText(PARAM_SHORT_LABELS[row], padL - 6, y0 + cellH / 2 + 4);
         }
       }
@@ -1490,16 +1678,17 @@ export class SmartToolkitModal {
     if (!el || !this.result) return;
     const note = this.bridgeStatus?.probe_note ?? 'Native Rust SMART RT-SED + Ensemble MCMC engine active.';
     const installCmd =
-      this.bridgeStatus?.install_command ?? 'pip install git+https://github.com/ch-var/SMART.git emcee astropy';
+      this.bridgeStatus?.install_command ??
+      'No pip package: install SMART from https://github.com/ch-var/SMART (not distributed on PyPI) with emcee and astropy';
     el.innerHTML = `
       <div style="font-size:12px;margin-bottom:10px;">
         <strong>Dual-Engine Bridge:</strong> ${escapeHtml(note)}<br/>
         <strong>Optional Local Python Install:</strong> <code>${escapeHtml(installCmd)}</code>
       </div>
       <h3 style="margin:0 0 6px;font-size:13px;">Canonical run_smart.py</h3>
-      <pre class="sm-tk-code">${escapeHtml(this.result.run_smart_py)}</pre>
+      <pre class="sm-tk-code" tabindex="0">${escapeHtml(this.result.run_smart_py)}</pre>
       <h3 style="margin:12px 0 6px;font-size:13px;">BibTeX Citations</h3>
-      <pre class="sm-tk-code">${escapeHtml(this.result.bibtex)}</pre>
+      <pre class="sm-tk-code" tabindex="0">${escapeHtml(this.result.bibtex)}</pre>
     `;
   }
 
