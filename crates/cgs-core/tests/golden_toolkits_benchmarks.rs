@@ -40,6 +40,7 @@ use cgs_core::galax_toolkit::{preset_request as galax_preset_request, run_galax_
 use cgs_core::galfit_toolkit::{
     classify_lotz08_morphology, run_galfit_toolkit, GalfitToolkitRequest,
 };
+use cgs_core::galpy_toolkit::{builtin_presets as galpy_presets, run_galpy_toolkit};
 use cgs_core::grizli_toolkit::{grizli_presets, run_grizli_toolkit};
 use cgs_core::halox_toolkit::{halox_presets, run_halox_toolkit};
 use cgs_core::linetools_toolkit::{
@@ -1238,4 +1239,50 @@ fn toolkit_18_trident_yt_impact_scaling_and_bandpass_gating() {
         hi_inner.log_n_cm2,
         hi_outer.log_n_cm2
     );
+}
+
+// ============================================================================
+// 19. GALPY / GALA — MWPotential2014 Orbits, Jacobi Conservation & Staeckel Actions
+// ============================================================================
+
+#[test]
+fn toolkit_19_galpy_gala_presets_conservation_and_staeckel_actions() {
+    let presets = galpy_presets();
+    assert_eq!(presets.len(), 5, "galpy-gala must expose all 5 presets");
+
+    for preset in &presets {
+        let mut req = preset.request.clone();
+        if req.stream.enabled {
+            req.stream.n_particles = req.stream.n_particles.min(40);
+        }
+        let res = run_galpy_toolkit(&req)
+            .unwrap_or_else(|e| panic!("galpy preset '{}' failed: {e}", preset.id));
+
+        assert_finite("v_circ_solar_kms", res.v_circ_solar_kms);
+        assert!(
+            (res.v_circ_solar_kms - 220.0).abs() < 25.0,
+            "MWPotential2014 v_c(8 kpc) should be near 220 km/s, got {}",
+            res.v_circ_solar_kms
+        );
+        assert_finite("j_r_kpc_kms", res.actions.j_r_kpc_kms);
+        assert_finite("l_z_kpc_kms", res.actions.l_z_kpc_kms);
+        assert_finite("j_z_kpc_kms", res.actions.j_z_kpc_kms);
+        assert!(res.actions.j_r_kpc_kms >= 0.0);
+        assert!(res.actions.j_z_kpc_kms >= 0.0);
+        assert!(
+            res.actions.r_apo_kpc >= res.actions.r_peri_kpc,
+            "r_apo ({}) must be >= r_peri ({}) for {}",
+            res.actions.r_apo_kpc,
+            res.actions.r_peri_kpc,
+            preset.id
+        );
+        assert!(
+            res.actions.max_rel_jacobi_drift < 1e-2,
+            "Jacobi integral drift too large for {}: {}",
+            preset.id,
+            res.actions.max_rel_jacobi_drift
+        );
+        assert!(res.run_galpy_gala_py.contains("STAECKEL_DELTA_KPC"));
+        assert!(res.bibtex.contains("Bovy2015galpy"));
+    }
 }
