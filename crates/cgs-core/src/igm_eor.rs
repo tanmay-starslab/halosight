@@ -3941,6 +3941,8 @@ mod tests {
                 yhat: [0.0, 1.0, 0.0],
                 lhat: [0.0, 0.0, 1.0],
                 cosmology: None,
+                vsys_kms: None,
+                file_to_local_basis: None,
                 sanitized_counts: Default::default(),
             },
             x_kpc,

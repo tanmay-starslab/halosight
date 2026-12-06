@@ -32,6 +32,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::process::{Child, ChildStderr, Command};
 
 const PROFILES_FILENAME: &str = "remote_profiles.json";
+const ACTIVE_SESSION_FILENAME: &str = "remote_active_session.json";
 const DEFAULT_SSH_CONNECT_TIMEOUT_SECS: u64 = 10;
 const PROBE_COMMAND_TIMEOUT_SECS: u64 = 20;
 const SUBMIT_COMMAND_TIMEOUT_SECS: u64 = 30;
@@ -335,9 +336,10 @@ pub struct RemoteStatusResponse {
     /// Scheduler state while a batch job queues (for example `PENDING`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job_state: Option<String>,
-    /// Bearer token the tunnelled remote worker requires (`CGS_AUTH_TOKEN`); only while connected.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub auth_token: Option<String>,
+    /// Whether the connected remote worker requires a server-side per-session bearer token.
+    /// The token itself is kept strictly server-side and injected by the reverse proxy.
+    #[serde(default)]
+    pub has_auth_token: bool,
     pub local_hardware: LocalHardwareSummary,
 }
 
@@ -360,11 +362,14 @@ pub struct SshTarget {
 }
 
 impl SshTarget {
-    /// Build explicit `ssh` argv flags (always non-interactive `BatchMode=yes`, never shell-interpolated).
+    /// Build explicit `ssh` argv flags (always non-interactive `BatchMode=yes`, strict host-key
+    /// checking, never shell-interpolated).
     pub fn base_ssh_args(&self, exit_on_forward_failure: bool) -> Vec<String> {
         let mut args = vec![
             "-o".to_string(),
             "BatchMode=yes".to_string(),
+            "-o".to_string(),
+            "StrictHostKeyChecking=yes".to_string(),
             "-o".to_string(),
             format!("ConnectTimeout={DEFAULT_SSH_CONNECT_TIMEOUT_SECS}"),
             "-o".to_string(),
@@ -386,6 +391,79 @@ impl SshTarget {
         }
         args
     }
+
+    /// Format `[user@]host[:port]` for OpenSSH `-J` ProxyJump, bracketing literal IPv6 hosts.
+    fn proxy_jump_spec(&self) -> String {
+        let host = bracket_ipv6_host(&self.host);
+        let with_user = match self.user.as_deref() {
+            Some(u) if !u.is_empty() => format!("{u}@{host}"),
+            _ => host,
+        };
+        match self.port {
+            Some(p) => format!("{with_user}:{p}"),
+            None => with_user,
+        }
+    }
+}
+
+fn bracket_ipv6_host(host: &str) -> String {
+    if host.contains(':') && !(host.starts_with('[') && host.ends_with(']')) {
+        format!("[{host}]")
+    } else {
+        host.to_string()
+    }
+}
+
+/// Format OpenSSH `-L` local port-forward specification, bracketing literal IPv6 remote hosts.
+pub fn format_ssh_local_forward(local_port: u16, remote_host: &str, remote_port: u16) -> String {
+    let host = bracket_ipv6_host(remote_host);
+    format!("127.0.0.1:{local_port}:{host}:{remote_port}")
+}
+
+/// Build explicit `ssh` argv for a direct `-N -L` tunnel to `target.host`.
+pub fn build_tunnel_ssh_args(
+    target: &SshTarget,
+    local_port: u16,
+    remote_host: &str,
+    remote_port: u16,
+) -> Vec<String> {
+    let mut args = vec![
+        "-N".to_string(),
+        "-L".to_string(),
+        format_ssh_local_forward(local_port, remote_host, remote_port),
+    ];
+    args.extend(target.base_ssh_args(true));
+    args.push("--".to_string());
+    args.push(target.host.clone());
+    args
+}
+
+/// Build explicit `ssh` argv for a `-J` hop tunnel through the login node (`target`) to a
+/// loopback-bound worker (`127.0.0.1:<remote_port>`) on `compute_node`.
+pub fn build_hop_tunnel_ssh_args(
+    target: &SshTarget,
+    local_port: u16,
+    compute_node: &str,
+    remote_port: u16,
+) -> Vec<String> {
+    let mut args = vec![
+        "-N".to_string(),
+        "-L".to_string(),
+        format_ssh_local_forward(local_port, "127.0.0.1", remote_port),
+        "-J".to_string(),
+        target.proxy_jump_spec(),
+    ];
+    // For the compute-node hop, preserve SSH options and user, but keep the login node's `-p`
+    // inside `-J` rather than applying it to the compute node.
+    let hop_target = SshTarget {
+        host: compute_node.to_string(),
+        user: target.user.clone(),
+        port: None,
+    };
+    args.extend(hop_target.base_ssh_args(true));
+    args.push("--".to_string());
+    args.push(compute_node.to_string());
+    args
 }
 
 // ============================================================================
@@ -1242,6 +1320,17 @@ fn generate_session_token() -> Result<String, String> {
     Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
 }
 
+/// Non-predictable ephemeral port in `20000..=59999` for Direct SSH launches when no explicit
+/// `remote_port` is provided.
+fn generate_ephemeral_direct_port() -> Result<u16, String> {
+    let mut buf = [0u8; 2];
+    let mut urandom = std::fs::File::open("/dev/urandom")
+        .map_err(|e| format!("failed opening /dev/urandom for remote port: {e}"))?;
+    std::io::Read::read_exact(&mut urandom, &mut buf)
+        .map_err(|e| format!("failed reading remote port from /dev/urandom: {e}"))?;
+    Ok(20000 + (u16::from_be_bytes(buf) % 40000))
+}
+
 fn walltime_to_lsf_hhmm(walltime: &str) -> String {
     let parts: Vec<u32> = walltime
         .split(':')
@@ -1265,15 +1354,81 @@ fn format_ssh_tunnel_preview(
     remote_bind_host: &str,
     remote_port: u16,
 ) -> String {
-    let mut parts = vec![
-        "ssh".to_string(),
-        "-N".to_string(),
-        "-L".to_string(),
-        format!("127.0.0.1:{local_port}:{remote_bind_host}:{remote_port}"),
-    ];
-    parts.extend(target.base_ssh_args(true));
-    parts.push(target.host.clone());
+    let mut parts = vec!["ssh".to_string()];
+    parts.extend(build_tunnel_ssh_args(
+        target,
+        local_port,
+        remote_bind_host,
+        remote_port,
+    ));
     parts.join(" ")
+}
+
+fn format_ssh_hop_tunnel_preview(
+    target: &SshTarget,
+    local_port: u16,
+    compute_node: &str,
+    remote_port: u16,
+) -> String {
+    let mut parts = vec!["ssh".to_string()];
+    parts.extend(build_hop_tunnel_ssh_args(
+        target,
+        local_port,
+        compute_node,
+        remote_port,
+    ));
+    parts.join(" ")
+}
+
+/// Common batch-job worker launch body: binds loopback (`127.0.0.1:<remote_port>`, where `0` lets
+/// the kernel choose a collision-free ephemeral port), discovers the actual bound port via
+/// `CGS_PORT_FILE`, writes `<compute_node>:<bound_port>` to `${HOME}/<rendezvous_file>` with
+/// `umask 077`, and forwards termination signals cleanly to the server process.
+fn build_batch_worker_body(
+    cpus: u16,
+    cache_max_mb: u64,
+    extra_exports: &str,
+    remote_port: u16,
+    auth_token: &str,
+    rendezvous_file: &str,
+    remote_binary: &str,
+) -> String {
+    format!(
+        "umask 077\n\
+export RAYON_NUM_THREADS={cpus}\n\
+export CGS_CACHE_MAX_MB={cache_max_mb}\n\
+{extra_exports}\
+NODE_HOST=\"$(hostname -f 2>/dev/null || hostname)\"\n\
+export CGS_BIND=\"127.0.0.1:{remote_port}\"\n\
+export CGS_PORT_FILE=\"${{HOME}}/{rendezvous_file}.port\"\n\
+export CGS_AUTH_TOKEN='{auth_token}'\n\
+rm -f \"${{CGS_PORT_FILE}}\"\n\
+'{remote_binary}' &\n\
+SERVER_PID=$!\n\
+cleanup_worker() {{\n\
+  rm -f \"${{CGS_PORT_FILE}}\"\n\
+}}\n\
+forward_sig() {{\n\
+  set +e\n\
+  kill \"-$1\" \"${{SERVER_PID}}\" 2>/dev/null || true\n\
+  wait \"${{SERVER_PID}}\" 2>/dev/null || true\n\
+  exit 143\n\
+}}\n\
+trap cleanup_worker EXIT\n\
+trap 'forward_sig INT' INT\n\
+trap 'forward_sig TERM' TERM\n\
+trap 'forward_sig HUP' HUP\n\
+while [ ! -s \"${{CGS_PORT_FILE}}\" ]; do\n\
+  if ! kill -0 \"${{SERVER_PID}}\" 2>/dev/null; then\n\
+    wait \"${{SERVER_PID}}\"\n\
+    exit $?\n\
+  fi\n\
+  sleep 0.05 2>/dev/null || sleep 1\n\
+done\n\
+BOUND_PORT=\"$(tr -d '[:space:]' < \"${{CGS_PORT_FILE}}\")\"\n\
+printf '%s:%s\\n' \"${{NODE_HOST}}\" \"${{BOUND_PORT}}\" > \"${{HOME}}/{rendezvous_file}\"\n\
+wait \"${{SERVER_PID}}\"\n"
+    )
 }
 
 /// Generate a deterministic script + tunnel preview for the validated profile.
@@ -1330,6 +1485,7 @@ pub fn generate_launch_preview(
             );
             let mut ssh_exec = vec!["ssh".to_string()];
             ssh_exec.extend(target.base_ssh_args(false));
+            ssh_exec.push("--".to_string());
             ssh_exec.push(target.host.clone());
             ssh_exec.push("sh -s < script".to_string());
 
@@ -1377,24 +1533,22 @@ pub fn generate_launch_preview(
                 "#SBATCH --output={REMOTE_RUN_DIR}/cgs-slurm-%j.log"
             ));
 
-            let script = format!(
-                "{}\n\nset -euo pipefail\nexport RAYON_NUM_THREADS={}\nexport CGS_CACHE_MAX_MB={}\n{}NODE_HOST=\"$(hostname -f 2>/dev/null || hostname)\"\nexport CGS_BIND=\"0.0.0.0:{}\"\nexport CGS_AUTH_TOKEN='{}'\nprintf '%s:%s\\n' \"${{NODE_HOST}}\" \"{}\" > \"${{HOME}}/{}\"\nexec '{}'\n",
-                headers.join("\n"),
+            let worker_body = build_batch_worker_body(
                 profile.cpus,
                 cache_max_mb,
-                extra_exports,
+                &extra_exports,
                 remote_port,
                 auth_token,
-                remote_port,
                 rendezvous_file,
-                profile.remote_binary,
+                &profile.remote_binary,
             );
+            let script = format!("{}\n\nset -euo pipefail\n{worker_body}", headers.join("\n"));
             let tunnel_command =
-                format_ssh_tunnel_preview(&target, local_port, "<compute_node>", remote_port);
+                format_ssh_hop_tunnel_preview(&target, local_port, "<compute_node>", remote_port);
             ScriptPreviewResponse {
                 resolved_scheduler: SchedulerKind::Slurm,
                 submit_command: format!(
-                    "ssh {} {} \"{}\"",
+                    "ssh {} -- {} \"{}\"",
                     target.base_ssh_args(false).join(" "),
                     target.host,
                     submit_command(effective)
@@ -1444,24 +1598,25 @@ pub fn generate_launch_preview(
             headers.push(format!("#PBS -o {REMOTE_RUN_DIR}/cgs-pbs.log"));
 
             // `#PBS -o` cannot hold the job id, so the job redirects into its own log file.
-            let script = format!(
-                "{}\n\nset -euo pipefail\nexec >\"${{HOME}}/{REMOTE_RUN_DIR}/cgs-pbs-${{PBS_JOBID}}.log\" 2>&1\nexport RAYON_NUM_THREADS={}\nexport CGS_CACHE_MAX_MB={}\n{}NODE_HOST=\"$(hostname -f 2>/dev/null || hostname)\"\nexport CGS_BIND=\"0.0.0.0:{}\"\nexport CGS_AUTH_TOKEN='{}'\nprintf '%s:%s\\n' \"${{NODE_HOST}}\" \"{}\" > \"${{HOME}}/{}\"\nexec '{}'\n",
-                headers.join("\n"),
+            let worker_body = build_batch_worker_body(
                 profile.cpus,
                 cache_max_mb,
-                extra_exports,
+                &extra_exports,
                 remote_port,
                 auth_token,
-                remote_port,
                 rendezvous_file,
-                profile.remote_binary,
+                &profile.remote_binary,
+            );
+            let script = format!(
+                "{}\n\nset -euo pipefail\nexec >\"${{HOME}}/{REMOTE_RUN_DIR}/cgs-pbs-${{PBS_JOBID}}.log\" 2>&1\n{worker_body}",
+                headers.join("\n"),
             );
             let tunnel_command =
-                format_ssh_tunnel_preview(&target, local_port, "<compute_node>", remote_port);
+                format_ssh_hop_tunnel_preview(&target, local_port, "<compute_node>", remote_port);
             ScriptPreviewResponse {
                 resolved_scheduler: SchedulerKind::Pbs,
                 submit_command: format!(
-                    "ssh {} {} \"{}\"",
+                    "ssh {} -- {} \"{}\"",
                     target.base_ssh_args(false).join(" "),
                     target.host,
                     submit_command(effective)
@@ -1501,24 +1656,22 @@ pub fn generate_launch_preview(
             }
             headers.push(format!("#BSUB -oo {REMOTE_RUN_DIR}/cgs-lsf-%J.log"));
 
-            let script = format!(
-                "{}\n\nset -euo pipefail\nexport RAYON_NUM_THREADS={}\nexport CGS_CACHE_MAX_MB={}\n{}NODE_HOST=\"$(hostname -f 2>/dev/null || hostname)\"\nexport CGS_BIND=\"0.0.0.0:{}\"\nexport CGS_AUTH_TOKEN='{}'\nprintf '%s:%s\\n' \"${{NODE_HOST}}\" \"{}\" > \"${{HOME}}/{}\"\nexec '{}'\n",
-                headers.join("\n"),
+            let worker_body = build_batch_worker_body(
                 profile.cpus,
                 cache_max_mb,
-                extra_exports,
+                &extra_exports,
                 remote_port,
                 auth_token,
-                remote_port,
                 rendezvous_file,
-                profile.remote_binary,
+                &profile.remote_binary,
             );
+            let script = format!("{}\n\nset -euo pipefail\n{worker_body}", headers.join("\n"));
             let tunnel_command =
-                format_ssh_tunnel_preview(&target, local_port, "<compute_node>", remote_port);
+                format_ssh_hop_tunnel_preview(&target, local_port, "<compute_node>", remote_port);
             ScriptPreviewResponse {
                 resolved_scheduler: SchedulerKind::Lsf,
                 submit_command: format!(
-                    "ssh {} {} \"{}\"",
+                    "ssh {} -- {} \"{}\"",
                     target.base_ssh_args(false).join(" "),
                     target.host,
                     submit_command(effective)
@@ -1892,18 +2045,16 @@ impl SshRunner for RealSshRunner {
         remote_host: &'a str,
         remote_port: u16,
     ) -> BoxFuture<'a, Result<BoxedTunnel, String>> {
-        let args = target.base_ssh_args(true);
-        let host = target.host.clone();
-        let forward_spec = format!("127.0.0.1:{local_port}:{remote_host}:{remote_port}");
+        let is_loopback = matches!(remote_host, "127.0.0.1" | "::1" | "[::1]" | "localhost");
+        let ssh_args = if is_loopback {
+            build_tunnel_ssh_args(target, local_port, remote_host, remote_port)
+        } else {
+            build_hop_tunnel_ssh_args(target, local_port, remote_host, remote_port)
+        };
 
         Box::pin(async move {
             let child = Command::new("ssh")
-                .arg("-N")
-                .arg("-L")
-                .arg(&forward_spec)
-                .args(&args)
-                .arg("--")
-                .arg(&host)
+                .args(&ssh_args)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
                 .stderr(Stdio::piped())
@@ -1937,6 +2088,125 @@ impl SshRunner for RealSshRunner {
 // Persistent Profile Store & Active Session Manager
 // ============================================================================
 
+/// Non-secret remote session handle persisted under `<cache_dir>/remote_active_session.json`
+/// so server restarts can reconcile and cleanly cancel orphaned Slurm/PBS/LSF jobs, Direct SSH
+/// workers, and local SSH tunnel processes. Never stores `auth_token`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PersistedRemoteSession {
+    pub scheduler: SchedulerKind,
+    pub profile: RemoteClusterProfile,
+    pub local_port: u16,
+    pub remote_node: String,
+    pub remote_port: u16,
+    pub job_id: Option<String>,
+    pub remote_pid: Option<u32>,
+    pub rendezvous_file: Option<String>,
+    pub tunnel_pid: Option<u32>,
+    pub connected_since: u64,
+}
+
+#[derive(Default)]
+struct ConnectFlightState {
+    active_generation: Option<u64>,
+    cancelled: bool,
+    next_generation: u64,
+}
+
+struct ConnectFlightGuard {
+    state: Arc<Mutex<ConnectFlightState>>,
+    generation: u64,
+}
+
+impl Drop for ConnectFlightGuard {
+    fn drop(&mut self) {
+        if let Ok(mut guard) = self.state.lock() {
+            if guard.active_generation == Some(self.generation) {
+                guard.active_generation = None;
+                guard.cancelled = false;
+            }
+        }
+    }
+}
+
+/// Safely terminate an orphaned local SSH tunnel PID loaded from a persisted session file.
+/// Only signals the process if we can verify it is an `ssh` process (avoiding PID-reuse kills).
+fn terminate_orphaned_ssh_tunnel_pid(pid: u32) -> bool {
+    if pid == 0 || pid == std::process::id() {
+        return false;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let comm_path = format!("/proc/{pid}/comm");
+        let Ok(comm) = std::fs::read_to_string(&comm_path) else {
+            return false;
+        };
+        if comm.trim() != "ssh" {
+            return false;
+        }
+        let status = std::process::Command::new("kill")
+            .arg("-TERM")
+            .arg(pid.to_string())
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        matches!(status, Ok(s) if s.success())
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = pid;
+        false
+    }
+}
+
+fn load_persisted_session_file(path: &Path) -> Option<PersistedRemoteSession> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let persisted: PersistedRemoteSession = serde_json::from_str(&raw).ok()?;
+    validate_profile(&persisted.profile).ok()?;
+    if let Some(ref jid) = persisted.job_id {
+        validate_job_id(jid).ok()?;
+    }
+    if let Some(ref rdv) = persisted.rendezvous_file {
+        validate_remote_path(rdv, "rendezvous").ok()?;
+    }
+    Some(persisted)
+}
+
+fn write_persisted_session_file(
+    path: &Path,
+    persisted: &PersistedRemoteSession,
+) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("failed creating session state dir: {e}"))?;
+    }
+    let json = serde_json::to_string_pretty(persisted)
+        .map_err(|e| format!("failed serializing active remote session: {e}"))?;
+    let tmp_path = path.with_extension("json.tmp");
+    #[cfg(unix)]
+    {
+        use std::io::Write;
+        use std::os::unix::fs::OpenOptionsExt;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(0o600)
+            .open(&tmp_path)
+            .map_err(|e| format!("failed creating temp session file: {e}"))?;
+        f.write_all(json.as_bytes())
+            .map_err(|e| format!("failed writing temp session file: {e}"))?;
+    }
+    #[cfg(not(unix))]
+    {
+        std::fs::write(&tmp_path, json)
+            .map_err(|e| format!("failed writing temp session file: {e}"))?;
+    }
+    std::fs::rename(&tmp_path, path)
+        .map_err(|e| format!("failed committing active remote session file: {e}"))?;
+    Ok(())
+}
+
 struct ActiveRemoteSession {
     state: ConnectionStateKind,
     scheduler: SchedulerKind,
@@ -1948,6 +2218,8 @@ struct ActiveRemoteSession {
     remote_pid: Option<u32>,
     rendezvous_file: Option<String>,
     tunnel: Option<Box<dyn ManagedTunnel>>,
+    /// Local SSH tunnel PID recovered from a persisted session file after a server restart.
+    orphaned_tunnel_pid: Option<u32>,
     connected_since: u64,
     error: Option<String>,
     /// Last scheduler state seen while the job queues (`PENDING`, `Q`, `PEND`, ...).
@@ -1956,9 +2228,54 @@ struct ActiveRemoteSession {
     auth_token: String,
 }
 
+impl ActiveRemoteSession {
+    fn to_persisted(&self) -> PersistedRemoteSession {
+        PersistedRemoteSession {
+            scheduler: self.scheduler,
+            profile: self.profile.clone(),
+            local_port: self.local_port,
+            remote_node: self.remote_node.clone(),
+            remote_port: self.remote_port,
+            job_id: self.job_id.clone(),
+            remote_pid: self.remote_pid,
+            rendezvous_file: self.rendezvous_file.clone(),
+            tunnel_pid: self
+                .tunnel
+                .as_ref()
+                .and_then(|t| t.pid())
+                .or(self.orphaned_tunnel_pid),
+            connected_since: self.connected_since,
+        }
+    }
+
+    fn from_recovered(persisted: PersistedRemoteSession) -> Self {
+        Self {
+            state: ConnectionStateKind::Error,
+            scheduler: persisted.scheduler,
+            profile: persisted.profile,
+            local_port: persisted.local_port,
+            remote_node: persisted.remote_node,
+            remote_port: persisted.remote_port,
+            job_id: persisted.job_id,
+            remote_pid: persisted.remote_pid,
+            rendezvous_file: persisted.rendezvous_file,
+            tunnel: None,
+            orphaned_tunnel_pid: persisted.tunnel_pid,
+            connected_since: persisted.connected_since,
+            error: Some(
+                "Recovered orphaned remote session from previous server instance; disconnect to cancel remote job/process"
+                    .into(),
+            ),
+            job_state: None,
+            auth_token: String::new(),
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct RemoteSshManager {
     profiles_path: PathBuf,
+    session_state_path: PathBuf,
     ssh_config_override: Option<PathBuf>,
     runner: Arc<dyn SshRunner>,
     /// Dedicated loopback-only HTTP client (`no_proxy` + `redirect::Policy::none`) so
@@ -1968,7 +2285,10 @@ pub struct RemoteSshManager {
     profiles_lock: Arc<Mutex<()>>,
     /// Only one connect runs at a time, so a second connect cannot leak the first one's job.
     connect_lock: Arc<tokio::sync::Mutex<()>>,
-    /// Wakes a queue-waiting connect as soon as Disconnect cancels its job.
+    /// Tracks in-flight connect generation so `disconnect()` can cancel launches even before
+    /// `self.session` is populated (during probe, Direct SSH start, or batch submission).
+    connect_flight: Arc<Mutex<ConnectFlightState>>,
+    /// Wakes a queue-waiting or health-polling connect as soon as Disconnect cancels it.
     cancel_notify: Arc<tokio::sync::Notify>,
 }
 
@@ -1989,15 +2309,84 @@ pub const CONNECT_IN_PROGRESS: &str = "Another connect is already in progress";
 impl RemoteSshManager {
     pub fn new(cache_dir: PathBuf, _http_client: reqwest::Client) -> Self {
         let tunnel_proxy_client = build_loopback_proxy_client();
+        let session_state_path = cache_dir.join(ACTIVE_SESSION_FILENAME);
+        let recovered = load_persisted_session_file(&session_state_path)
+            .map(ActiveRemoteSession::from_recovered);
         Self {
             profiles_path: cache_dir.join(PROFILES_FILENAME),
+            session_state_path,
             ssh_config_override: None,
             runner: Arc::new(RealSshRunner::new(tunnel_proxy_client.clone())),
             tunnel_proxy_client,
-            session: Arc::new(Mutex::new(None)),
+            session: Arc::new(Mutex::new(recovered)),
             profiles_lock: Arc::new(Mutex::new(())),
             connect_lock: Arc::new(tokio::sync::Mutex::new(())),
+            connect_flight: Arc::new(Mutex::new(ConnectFlightState::default())),
             cancel_notify: Arc::new(tokio::sync::Notify::new()),
+        }
+    }
+
+    /// Path to the persisted active remote session handle file.
+    pub fn session_state_path(&self) -> &Path {
+        &self.session_state_path
+    }
+
+    fn persist_session(&self, sess: &ActiveRemoteSession) {
+        if let Err(err) = write_persisted_session_file(&self.session_state_path, &sess.to_persisted())
+        {
+            tracing::warn!("failed persisting remote session state: {err}");
+        }
+    }
+
+    fn clear_persisted_session(&self) {
+        let _ = std::fs::remove_file(&self.session_state_path);
+    }
+
+    fn begin_connect_flight(&self) -> (u64, ConnectFlightGuard) {
+        let mut guard = self
+            .connect_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.next_generation = guard.next_generation.saturating_add(1);
+        let generation = guard.next_generation;
+        guard.active_generation = Some(generation);
+        guard.cancelled = false;
+        (
+            generation,
+            ConnectFlightGuard {
+                state: Arc::clone(&self.connect_flight),
+                generation,
+            },
+        )
+    }
+
+    fn is_connect_cancelled(&self, generation: u64) -> bool {
+        self.connect_flight
+            .lock()
+            .map(|g| g.cancelled || g.active_generation != Some(generation))
+            .unwrap_or(true)
+    }
+
+    /// Reap an orphaned session recovered from disk on startup (if any).
+    pub async fn reap_orphaned_session(&self) -> Option<DisconnectResponse> {
+        let has_orphaned = self
+            .session
+            .lock()
+            .ok()
+            .and_then(|g| {
+                g.as_ref().map(|s| {
+                    s.state == ConnectionStateKind::Error
+                        && s.tunnel.is_none()
+                        && (s.job_id.is_some()
+                            || s.remote_pid.is_some()
+                            || s.orphaned_tunnel_pid.is_some())
+                })
+            })
+            .unwrap_or(false);
+        if has_orphaned {
+            self.disconnect().await.ok()
+        } else {
+            None
         }
     }
 
@@ -2179,7 +2568,7 @@ impl RemoteSshManager {
                     connected_since: None,
                     error: None,
                     job_state: None,
-                    auth_token: None,
+                    has_auth_token: false,
                     local_hardware,
                 };
             }
@@ -2195,7 +2584,11 @@ impl RemoteSshManager {
                 sess.state = ConnectionStateKind::Error;
                 sess.error = Some("SSH tunnel exited unexpectedly".into());
             }
-            let tunnel_pid = sess.tunnel.as_ref().and_then(|t| t.pid());
+            let tunnel_pid = sess
+                .tunnel
+                .as_ref()
+                .and_then(|t| t.pid())
+                .or(sess.orphaned_tunnel_pid);
             let is_remote = sess.state == ConnectionStateKind::Connected;
             return RemoteStatusResponse {
                 mode: if is_remote {
@@ -2218,7 +2611,7 @@ impl RemoteSshManager {
                 connected_since: Some(sess.connected_since),
                 error: sess.error.clone(),
                 job_state: sess.job_state.clone(),
-                auth_token: is_remote.then(|| sess.auth_token.clone()),
+                has_auth_token: is_remote && !sess.auth_token.is_empty(),
                 local_hardware,
             };
         }
@@ -2240,7 +2633,7 @@ impl RemoteSshManager {
             connected_since: None,
             error: None,
             job_state: None,
-            auth_token: None,
+            has_auth_token: false,
             local_hardware,
         }
     }
@@ -2326,6 +2719,10 @@ impl RemoteSshManager {
         // Disconnect any prior active session cleanly first
         let _ = self.disconnect().await;
 
+        // Track this connect attempt so a concurrent `disconnect()` cancels it even before
+        // `self.session` is populated (during probe, Direct launch, or sbatch/qsub/bsub).
+        let (flight_gen, _flight_guard) = self.begin_connect_flight();
+
         let local_port = match req.local_port {
             Some(p) if p > 0 => p,
             _ => allocate_free_local_port()?,
@@ -2334,10 +2731,6 @@ impl RemoteSshManager {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() % 100_000_000)
             .unwrap_or(1001);
-        let remote_port = match req.remote_port {
-            Some(p) if p >= 1024 => p,
-            _ => 18800 + (session_tag % 8000) as u16,
-        };
         let auth_token = generate_session_token()?;
 
         // Resolve `Auto` scheduler via quick probe
@@ -2350,6 +2743,9 @@ impl RemoteSshManager {
                     remote_binary: Some(profile.remote_binary.clone()),
                 })
                 .await?;
+            if self.is_connect_cancelled(flight_gen) {
+                return Err("Connect cancelled by disconnect".into());
+            }
             if !probe.reachable {
                 return Err(probe.error.unwrap_or_else(|| {
                     format!("Host '{}' is unreachable via SSH", profile.ssh_host)
@@ -2358,6 +2754,17 @@ impl RemoteSshManager {
             probe.scheduler
         } else {
             profile.scheduler
+        };
+
+        // Scheduler workers bind `:0` by default (kernel-assigned ephemeral port discovered via
+        // `CGS_PORT_FILE`), avoiding predictable port collisions. Direct SSH picks a random port
+        // from `/dev/urandom` when `req.remote_port` is omitted.
+        let remote_port = match req.remote_port {
+            Some(p) if p >= 1024 => p,
+            _ => match resolved_scheduler {
+                SchedulerKind::Slurm | SchedulerKind::Pbs | SchedulerKind::Lsf => 0,
+                SchedulerKind::Direct | SchedulerKind::Auto => generate_ephemeral_direct_port()?,
+            },
         };
 
         let (remote_node, active_remote_port, job_id, remote_pid, rendezvous_file) =
@@ -2392,6 +2799,42 @@ impl RemoteSshManager {
                         .lines()
                         .last()
                         .and_then(|l| l.trim().parse::<u32>().ok());
+                    if self.is_connect_cancelled(flight_gen) {
+                        if let Some(p) = pid {
+                            let _ = self
+                                .runner
+                                .run_remote_command(
+                                    &target,
+                                    &format!("kill {p} 2>/dev/null || true"),
+                                    None,
+                                    Duration::from_secs(CANCEL_COMMAND_TIMEOUT_SECS),
+                                )
+                                .await;
+                        }
+                        return Err("Connect cancelled; stopped remote Direct SSH worker".into());
+                    }
+                    // Record & persist the Direct worker PID now so Disconnect or a restart can reap it.
+                    let connecting = ActiveRemoteSession {
+                        state: ConnectionStateKind::Connecting,
+                        scheduler: SchedulerKind::Direct,
+                        profile: profile.clone(),
+                        local_port,
+                        remote_node: profile.ssh_host.clone(),
+                        remote_port,
+                        job_id: None,
+                        remote_pid: pid,
+                        rendezvous_file: None,
+                        tunnel: None,
+                        orphaned_tunnel_pid: None,
+                        connected_since: 0,
+                        error: None,
+                        job_state: None,
+                        auth_token: auth_token.clone(),
+                    };
+                    self.persist_session(&connecting);
+                    if let Ok(mut guard) = self.session.lock() {
+                        *guard = Some(connecting);
+                    }
                     ("127.0.0.1".to_string(), remote_port, None, pid, None)
                 }
                 SchedulerKind::Slurm | SchedulerKind::Pbs | SchedulerKind::Lsf => {
@@ -2421,25 +2864,34 @@ impl RemoteSshManager {
                         ));
                     }
                     let jid = parse_submitted_job_id(resolved_scheduler, &submit_out.stdout)?;
+                    if self.is_connect_cancelled(flight_gen) {
+                        let _ = self
+                            .cancel_remote_job(&target, resolved_scheduler, &jid, Some(&rdv_path))
+                            .await;
+                        return Err(format!("Connect cancelled; job {jid} was cancelled"));
+                    }
 
-                    // Record the job now so Disconnect can cancel it while it queues.
+                    // Record & persist the job now so Disconnect or a server restart can cancel it while it queues.
+                    let connecting = ActiveRemoteSession {
+                        state: ConnectionStateKind::Connecting,
+                        scheduler: resolved_scheduler,
+                        profile: profile.clone(),
+                        local_port,
+                        remote_node: profile.ssh_host.clone(),
+                        remote_port,
+                        job_id: Some(jid.clone()),
+                        remote_pid: None,
+                        rendezvous_file: Some(rdv_path.clone()),
+                        tunnel: None,
+                        orphaned_tunnel_pid: None,
+                        connected_since: 0,
+                        error: None,
+                        job_state: None,
+                        auth_token: auth_token.clone(),
+                    };
+                    self.persist_session(&connecting);
                     if let Ok(mut guard) = self.session.lock() {
-                        *guard = Some(ActiveRemoteSession {
-                            state: ConnectionStateKind::Connecting,
-                            scheduler: resolved_scheduler,
-                            profile: profile.clone(),
-                            local_port,
-                            remote_node: profile.ssh_host.clone(),
-                            remote_port,
-                            job_id: Some(jid.clone()),
-                            remote_pid: None,
-                            rendezvous_file: Some(rdv_path.clone()),
-                            tunnel: None,
-                            connected_since: 0,
-                            error: None,
-                            job_state: None,
-                            auth_token: auth_token.clone(),
-                        });
+                        *guard = Some(connecting);
                     }
 
                     // Poll rendezvous file + scheduler state until the compute node writes
@@ -2452,7 +2904,7 @@ impl RemoteSshManager {
                         let cancelled = self.cancel_notify.notified();
                         tokio::pin!(cancelled);
                         cancelled.as_mut().enable();
-                        if !self.session_holds_job(&jid) {
+                        if self.is_connect_cancelled(flight_gen) || !self.session_holds_job(&jid) {
                             return Err(format!("Connect cancelled; job {jid} was cancelled"));
                         }
                         let poll = self
@@ -2522,6 +2974,10 @@ impl RemoteSshManager {
                 }
             };
 
+        if self.is_connect_cancelled(flight_gen) {
+            return Err("Connect cancelled by disconnect".into());
+        }
+
         // Open SSH local port forward tunnel
         let mut tunnel = match self
             .runner
@@ -2535,13 +2991,33 @@ impl RemoteSshManager {
                         .abort_job(&target, resolved_scheduler, jid, rdv, err)
                         .await);
                 }
+                if let Some(pid) = remote_pid {
+                    self.clear_session_if_direct_pid(pid);
+                    let _ = self
+                        .runner
+                        .run_remote_command(
+                            &target,
+                            &format!("kill {pid} 2>/dev/null || true"),
+                            None,
+                            Duration::from_secs(CANCEL_COMMAND_TIMEOUT_SECS),
+                        )
+                        .await;
+                }
                 return Err(err);
             }
         };
 
         // Wait for tunneled `/api/health` to become ready
         let mut healthy = false;
+        let mut cancelled_during_health = false;
         for _ in 0..HEALTH_POLL_ATTEMPTS {
+            let cancelled = self.cancel_notify.notified();
+            tokio::pin!(cancelled);
+            cancelled.as_mut().enable();
+            if self.is_connect_cancelled(flight_gen) {
+                cancelled_during_health = true;
+                break;
+            }
             if !tunnel.is_alive() {
                 break;
             }
@@ -2554,7 +3030,41 @@ impl RemoteSshManager {
                 healthy = true;
                 break;
             }
-            tokio::time::sleep(self.runner.poll_interval()).await;
+            tokio::select! {
+                _ = tokio::time::sleep(self.runner.poll_interval()) => {}
+                _ = cancelled => {
+                    if self.is_connect_cancelled(flight_gen) {
+                        cancelled_during_health = true;
+                        break;
+                    }
+                }
+            }
+        }
+
+        if cancelled_during_health {
+            tunnel.terminate();
+            if let (Some(jid), Some(rdv)) = (&job_id, &rendezvous_file) {
+                if self.session_holds_job(jid) {
+                    let _ = self
+                        .abort_job(&target, resolved_scheduler, jid, rdv, String::new())
+                        .await;
+                }
+                return Err(format!("Connect cancelled; job {jid} was cancelled"));
+            }
+            if let Some(pid) = remote_pid {
+                if self.clear_session_if_direct_pid(pid) {
+                    let _ = self
+                        .runner
+                        .run_remote_command(
+                            &target,
+                            &format!("kill {pid} 2>/dev/null || true"),
+                            None,
+                            Duration::from_secs(CANCEL_COMMAND_TIMEOUT_SECS),
+                        )
+                        .await;
+                }
+            }
+            return Err("Connect cancelled by disconnect".into());
         }
 
         if !healthy {
@@ -2573,6 +3083,7 @@ impl RemoteSshManager {
                     .abort_job(&target, resolved_scheduler, jid, rdv, msg)
                     .await);
             } else if let Some(pid) = remote_pid {
+                self.clear_session_if_direct_pid(pid);
                 let _ = self
                     .runner
                     .run_remote_command(
@@ -2596,16 +3107,25 @@ impl RemoteSshManager {
             remote_node
         };
 
+        let mut persisted_connected: Option<PersistedRemoteSession> = None;
         if let Ok(mut guard) = self.session.lock() {
             // Checked under the same lock as the write, so a Disconnect cannot slip in between.
-            if let Some(ref jid) = job_id {
-                if guard.as_ref().and_then(|s| s.job_id.as_deref()) != Some(jid.as_str()) {
-                    // Disconnect ran while the tunnel came up and already cancelled the job.
-                    tunnel.terminate();
-                    return Err(format!("Connect cancelled; job {jid} was cancelled"));
-                }
+            let cancelled = self.is_connect_cancelled(flight_gen)
+                || match (&job_id, remote_pid) {
+                    (Some(jid), _) => {
+                        guard.as_ref().and_then(|s| s.job_id.as_deref()) != Some(jid.as_str())
+                    }
+                    (None, Some(pid)) => guard.as_ref().and_then(|s| s.remote_pid) != Some(pid),
+                    (None, None) => guard.is_none(),
+                };
+            if cancelled {
+                tunnel.terminate();
+                return Err(match job_id {
+                    Some(jid) => format!("Connect cancelled; job {jid} was cancelled"),
+                    None => "Connect cancelled by disconnect".into(),
+                });
             }
-            *guard = Some(ActiveRemoteSession {
+            let connected = ActiveRemoteSession {
                 state: ConnectionStateKind::Connected,
                 scheduler: resolved_scheduler,
                 profile,
@@ -2616,11 +3136,19 @@ impl RemoteSshManager {
                 remote_pid,
                 rendezvous_file,
                 tunnel: Some(tunnel),
+                orphaned_tunnel_pid: None,
                 connected_since: now_epoch,
                 error: None,
                 job_state: None,
                 auth_token,
-            });
+            };
+            persisted_connected = Some(connected.to_persisted());
+            *guard = Some(connected);
+        }
+        if let Some(persisted) = persisted_connected {
+            if let Err(err) = write_persisted_session_file(&self.session_state_path, &persisted) {
+                tracing::warn!("failed persisting connected remote session: {err}");
+            }
         }
 
         let manager = self.clone();
@@ -2634,6 +3162,20 @@ impl RemoteSshManager {
             .lock()
             .map(|g| g.as_ref().and_then(|s| s.job_id.as_deref()) == Some(jid))
             .unwrap_or(false)
+    }
+
+    fn clear_session_if_direct_pid(&self, pid: u32) -> bool {
+        let mut cleared = false;
+        if let Ok(mut guard) = self.session.lock() {
+            if guard.as_ref().and_then(|s| s.remote_pid) == Some(pid) {
+                *guard = None;
+                cleared = true;
+            }
+        }
+        if cleared {
+            self.clear_persisted_session();
+        }
+        cleared
     }
 
     /// `"; log ~/<path>:\n<last 40 lines>"` for a batch job, for connect error messages.
@@ -2680,6 +3222,7 @@ impl RemoteSshManager {
                 *guard = None;
             }
         }
+        self.clear_persisted_session();
         let _ = self
             .cancel_remote_job(target, scheduler, jid, Some(rdv_path))
             .await;
@@ -2703,7 +3246,7 @@ impl RemoteSshManager {
         let mut cmd = format!("{cancel_bin} '{jid}'");
         if let Some(rdv) = rendezvous_file {
             if validate_remote_path(rdv, "rendezvous").is_ok() {
-                cmd.push_str(&format!("; rm -f '{rdv}'"));
+                cmd.push_str(&format!("; rm -f '{rdv}' '{rdv}.port'"));
             }
         }
         let _ = self
@@ -2719,12 +3262,28 @@ impl RemoteSshManager {
     }
 
     pub async fn disconnect(&self) -> Result<DisconnectResponse, String> {
+        // Mark any in-flight connect attempt as cancelled BEFORE taking `self.session`, so
+        // launches in probe / Direct startup / sbatch submission cannot race past disconnect.
+        let was_connecting = self
+            .connect_flight
+            .lock()
+            .map(|mut flight| {
+                if flight.active_generation.is_some() {
+                    flight.cancelled = true;
+                    true
+                } else {
+                    false
+                }
+            })
+            .unwrap_or(false);
+
         let taken = self
             .session
             .lock()
             .map_err(|_| "session lock poisoned".to_string())?
             .take();
-        // A connect waiting on this job's queue stops right away instead of after its next poll.
+        self.clear_persisted_session();
+        // A connect waiting on this job's queue or health check stops right away.
         self.cancel_notify.notify_waiters();
 
         let Some(mut sess) = taken else {
@@ -2733,14 +3292,24 @@ impl RemoteSshManager {
                 mode: "local".into(),
                 cancelled_job_id: None,
                 terminated_tunnel_pid: None,
-                message: "Already using local workstation compute".into(),
+                message: if was_connecting {
+                    "Cancelled in-flight remote connection".into()
+                } else {
+                    "Already using local workstation compute".into()
+                },
             });
         };
 
-        let terminated_tunnel_pid = sess.tunnel.as_ref().and_then(|t| t.pid());
-        if let Some(mut tunnel) = sess.tunnel.take() {
+        let terminated_tunnel_pid = if let Some(mut tunnel) = sess.tunnel.take() {
+            let pid = tunnel.pid();
             tunnel.terminate();
-        }
+            pid
+        } else if let Some(orphan_pid) = sess.orphaned_tunnel_pid.take() {
+            let _ = terminate_orphaned_ssh_tunnel_pid(orphan_pid);
+            Some(orphan_pid)
+        } else {
+            None
+        };
 
         let target = SshTarget {
             host: sess.profile.ssh_host.clone(),
@@ -2867,11 +3436,14 @@ pub async fn preview_script_handler(Json(req): Json<LaunchConfigRequest>) -> Res
         Err(err) => return json_error(StatusCode::BAD_REQUEST, err),
     };
     let local_port = req.local_port.unwrap_or(18790);
-    let remote_port = req.remote_port.unwrap_or(18890);
     let resolved = match profile.scheduler {
         SchedulerKind::Auto => SchedulerKind::Slurm,
         other => other,
     };
+    let remote_port = req.remote_port.unwrap_or(match resolved {
+        SchedulerKind::Direct | SchedulerKind::Auto => 18890,
+        SchedulerKind::Slurm | SchedulerKind::Pbs | SchedulerKind::Lsf => 0,
+    });
     let preview = generate_launch_preview(
         &profile,
         resolved,
@@ -2935,13 +3507,15 @@ fn large_proxy_body_semaphore() -> &'static Arc<tokio::sync::Semaphore> {
 }
 
 /// Endpoint-aware request body byte cap for the remote SSH tunnel proxy.
-/// Standard endpoints match Axum's 2 MiB default limit; only explicit large export/upload
-/// endpoints allow up to 64 MiB.
+/// Standard endpoints match Axum's 2 MiB default limit; explicit large export, import,
+/// and upstream upload endpoints allow up to 64 MiB.
 pub fn remote_proxy_request_limit_for_path(path: &str) -> usize {
     if matches!(
         path,
         "/api/export/fits-2d" | "/api/export/paper-package" | "/api/ifu/load" | "/api/upload"
-    ) {
+    ) || path.starts_with("/api/import/")
+        || (path.starts_with("/api/upstream-") && path.contains("/upload-"))
+    {
         MAX_PROXY_BODY_BYTES
     } else {
         DEFAULT_PROXY_BODY_BYTES
@@ -3911,12 +4485,20 @@ Host raven
         assert_eq!(status.allocated_cpus, Some(16));
         assert_eq!(status.allocated_ram_gb, Some(64));
         assert_eq!(status.allocated_gpus, Some(1));
-        let token = status
-            .auth_token
-            .clone()
-            .expect("connected session exposes its auth token");
+        assert!(
+            status.has_auth_token,
+            "connected session reports has_auth_token=true without leaking secret"
+        );
+        let (_, token) = mgr
+            .active_tunnel_target()
+            .expect("connected session holds server-side auth token");
         assert_eq!(token.len(), 64);
         assert!(token.bytes().all(|b| b.is_ascii_hexdigit()));
+        let status_json = serde_json::to_string(&status).unwrap();
+        assert!(
+            !status_json.contains(&token) && !status_json.contains("\"auth_token\""),
+            "RemoteStatusResponse must never serialize bearer auth_token: {status_json}"
+        );
         assert!(stdins
             .lock()
             .unwrap()
@@ -3934,7 +4516,7 @@ Host raven
         let after = mgr.current_status();
         assert_eq!(after.mode, "local");
         assert_eq!(after.state, ConnectionStateKind::Disconnected);
-        assert_eq!(after.auth_token, None);
+        assert!(!after.has_auth_token);
 
         // 4. Direct SSH workstation lifecycle
         let direct_mock = Arc::new(MockSshRunner::direct_workstation());
@@ -3968,7 +4550,10 @@ Host raven
         assert_eq!(st2.mode, "remote");
         assert_eq!(st2.scheduler, Some(SchedulerKind::Direct));
         assert_eq!(st2.job_id, None);
-        let token2 = st2.auth_token.clone().unwrap();
+        assert!(st2.has_auth_token);
+        let (_, token2) = mgr_direct
+            .active_tunnel_target()
+            .expect("direct connected session holds server-side auth token");
         assert_ne!(token2, token, "each session gets a fresh random token");
         let cmds2 = direct_cmds.lock().unwrap().clone();
         assert!(cmds2.iter().any(|c| c == "sh -s"));
@@ -4162,6 +4747,13 @@ Host raven
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
+        let status_bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let status_val: serde_json::Value = serde_json::from_slice(&status_bytes).unwrap();
+        assert_eq!(status_val["has_auth_token"], serde_json::json!(true));
+        assert!(
+            status_val.get("auth_token").is_none(),
+            "GET /api/remote/status must never leak auth_token: {status_val}"
+        );
 
         let resp = app
             .clone()
@@ -4443,9 +5035,10 @@ Host raven
 
         let mock_runner = Arc::new(MockSshRunner::slurm_cluster());
         let stdins = mock_runner.stdin_seen.clone();
-        let state = AppState::new(tmp_dir.join("ui"), tmp_dir.clone()).with_remote_ssh_manager(
-            RemoteSshManager::new(tmp_dir.clone(), reqwest::Client::new()).with_runner(mock_runner),
-        );
+        let mgr =
+            RemoteSshManager::new(tmp_dir.clone(), reqwest::Client::new()).with_runner(mock_runner);
+        let state =
+            AppState::new(tmp_dir.join("ui"), tmp_dir.clone()).with_remote_ssh_manager(mgr.clone());
         let app = crate::build_router(state);
 
         // 1. Before connect: compute route hits local handler
@@ -4494,7 +5087,11 @@ Host raven
         let conn: RemoteStatusResponse =
             serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
         assert_eq!(conn.mode, "remote");
-        let expected_auth = format!("Bearer {}", conn.auth_token.as_deref().unwrap());
+        assert!(conn.has_auth_token);
+        let (_, live_token) = mgr
+            .active_tunnel_target()
+            .expect("connected session keeps auth token server-side");
+        let expected_auth = format!("Bearer {live_token}");
         assert!(
             stdins
                 .lock()
@@ -4854,6 +5451,7 @@ Host raven
                     pid: 12345,
                     alive: Arc::new(AtomicBool::new(true)),
                 })),
+                orphaned_tunnel_pid: None,
                 connected_since: 0,
                 error: None,
                 job_state: None,
@@ -5060,6 +5658,7 @@ Host raven
                     pid: 12345,
                     alive: Arc::new(AtomicBool::new(true)),
                 })),
+                orphaned_tunnel_pid: None,
                 connected_since: 0,
                 error: None,
                 job_state: None,
@@ -5137,9 +5736,380 @@ Host raven
             remote_proxy_request_limit_for_path("/api/export/paper-package"),
             MAX_PROXY_BODY_BYTES
         );
+        assert_eq!(
+            remote_proxy_request_limit_for_path("/api/import/load"),
+            MAX_PROXY_BODY_BYTES
+        );
+        assert_eq!(
+            remote_proxy_request_limit_for_path("/api/import/inspect"),
+            MAX_PROXY_BODY_BYTES
+        );
+        assert_eq!(
+            remote_proxy_request_limit_for_path("/api/upstream-rt/upload-input"),
+            MAX_PROXY_BODY_BYTES
+        );
+        assert_eq!(
+            remote_proxy_request_limit_for_path("/api/upstream-dynamics/upload-ic"),
+            MAX_PROXY_BODY_BYTES
+        );
+        assert!(
+            remote_proxy_request_limit_for_path("/api/import/load") > DEFAULT_PROXY_BODY_BYTES
+        );
         assert!(
             remote_proxy_request_limit_for_path("/api/ray-cast")
                 < remote_proxy_request_limit_for_path("/api/export/fits-2d")
         );
+    }
+
+    #[test]
+    fn test_ssh_args_strict_host_key_ipv6_brackets_and_double_dash() {
+        let target = SshTarget {
+            host: "2001:db8::1".into(),
+            user: Some("researcher".into()),
+            port: Some(2222),
+        };
+        let base = target.base_ssh_args(false);
+        assert!(base.windows(2).any(|w| w == ["-o", "BatchMode=yes"]));
+        assert!(base
+            .windows(2)
+            .any(|w| w == ["-o", "StrictHostKeyChecking=yes"]));
+
+        assert_eq!(
+            format_ssh_local_forward(19000, "2001:db8::42", 8790),
+            "127.0.0.1:19000:[2001:db8::42]:8790"
+        );
+        assert_eq!(
+            format_ssh_local_forward(19000, "::1", 8790),
+            "127.0.0.1:19000:[::1]:8790"
+        );
+        assert_eq!(
+            format_ssh_local_forward(19000, "127.0.0.1", 8790),
+            "127.0.0.1:19000:127.0.0.1:8790"
+        );
+
+        let direct_args = build_tunnel_ssh_args(&target, 19000, "2001:db8::42", 8790);
+        assert!(direct_args
+            .windows(2)
+            .any(|w| w == ["-L", "127.0.0.1:19000:[2001:db8::42]:8790"]));
+        assert!(direct_args
+            .windows(2)
+            .any(|w| w == ["-o", "StrictHostKeyChecking=yes"]));
+        assert!(direct_args.windows(2).any(|w| w == ["--", "2001:db8::1"]));
+
+        let hop_args = build_hop_tunnel_ssh_args(&target, 19000, "c042.hpc.example.edu", 43210);
+        assert!(hop_args
+            .windows(2)
+            .any(|w| w == ["-L", "127.0.0.1:19000:127.0.0.1:43210"]));
+        assert!(hop_args
+            .windows(2)
+            .any(|w| w == ["-J", "researcher@[2001:db8::1]:2222"]));
+        assert!(hop_args
+            .windows(2)
+            .any(|w| w == ["--", "c042.hpc.example.edu"]));
+        assert!(
+            !hop_args.iter().any(|a| a == "-p"),
+            "login port belongs in -J jump spec, not compute-node target: {hop_args:?}"
+        );
+
+        // Scheduler launch scripts bind loopback + :0 + CGS_PORT_FILE and include `--`
+        let profile = RemoteClusterProfile {
+            id: "sol-loopback".into(),
+            name: "ASU Sol".into(),
+            ssh_host: "sol".into(),
+            user: Some("researcher".into()),
+            port: None,
+            scheduler: SchedulerKind::Slurm,
+            cpus: 8,
+            ram_gb: 32,
+            gpus: 0,
+            gpu_type: None,
+            partition: None,
+            account: None,
+            walltime: "01:00:00".into(),
+            remote_binary: "cgs-server".into(),
+            remote_cache_dir: None,
+            remote_snapshot: None,
+        };
+        for sched in [SchedulerKind::Slurm, SchedulerKind::Pbs, SchedulerKind::Lsf] {
+            let p = generate_launch_preview(&profile, sched, 18790, 0, ".cgs/run/rdv-0.txt", "tok");
+            assert!(
+                p.script.contains("export CGS_BIND=\"127.0.0.1:0\""),
+                "{sched:?} should bind loopback :0: {}",
+                p.script
+            );
+            assert!(
+                !p.script.contains("0.0.0.0"),
+                "{sched:?} must not bind 0.0.0.0: {}",
+                p.script
+            );
+            assert!(
+                p.script
+                    .contains("export CGS_PORT_FILE=\"${HOME}/.cgs/run/rdv-0.txt.port\""),
+                "{sched:?} should use CGS_PORT_FILE: {}",
+                p.script
+            );
+            assert!(
+                p.submit_command.contains(" -- sol "),
+                "{sched:?} submit preview must include `--` before host: {}",
+                p.submit_command
+            );
+            assert!(
+                p.tunnel_command.contains(" -- <compute_node>"),
+                "{sched:?} tunnel preview must include `--` before compute node: {}",
+                p.tunnel_command
+            );
+            assert!(
+                p.tunnel_command.contains("StrictHostKeyChecking=yes"),
+                "{sched:?} tunnel preview must enforce StrictHostKeyChecking=yes: {}",
+                p.tunnel_command
+            );
+        }
+        let direct = generate_launch_preview(
+            &profile,
+            SchedulerKind::Direct,
+            18790,
+            18890,
+            "",
+            "tok",
+        );
+        assert!(direct.submit_command.contains(" -- sol "));
+        assert!(direct.tunnel_command.contains(" -- sol"));
+    }
+
+    #[tokio::test]
+    async fn test_persisted_session_reconciles_and_cancels_orphaned_job_after_restart() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "cgs-remote-persist-test-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        // 1. First server instance connects a Slurm session and persists its handle to disk
+        let mock1 = Arc::new(MockSshRunner::slurm_cluster());
+        let mgr1 = RemoteSshManager::new(tmp_dir.clone(), reqwest::Client::new()).with_runner(mock1);
+        let status1 = mgr1
+            .connect(LaunchConfigRequest {
+                profile_id: Some("sol".into()),
+                profile_name: Some("ASU Sol".into()),
+                ssh_host: "sol".into(),
+                user: Some("researcher".into()),
+                port: None,
+                scheduler: SchedulerKind::Slurm,
+                cpus: 8,
+                ram_gb: 32,
+                gpus: 0,
+                gpu_type: None,
+                partition: None,
+                account: None,
+                walltime: "01:00:00".into(),
+                remote_binary: "cgs-server".into(),
+                remote_cache_dir: None,
+                remote_snapshot: None,
+                local_port: Some(19120),
+                remote_port: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(status1.mode, "remote");
+        assert_eq!(status1.job_id.as_deref(), Some("9876543"));
+
+        let session_file = mgr1.session_state_path().to_path_buf();
+        assert!(session_file.is_file(), "active remote session must be persisted");
+        let raw_file = std::fs::read_to_string(&session_file).unwrap();
+        let (_, secret_tok) = mgr1.active_tunnel_target().unwrap();
+        assert!(
+            !raw_file.contains(&secret_tok) && !raw_file.contains("auth_token"),
+            "persisted session file must never store bearer auth_token: {raw_file}"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&session_file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "persisted session file must be mode 0600");
+        }
+        // Drop first manager without disconnecting to simulate crash/restart
+        drop(mgr1);
+
+        // 2. Fresh server instance reconciles persisted session on startup
+        let mock2 = Arc::new(MockSshRunner::slurm_cluster());
+        let commands2 = mock2.commands_seen.clone();
+        let mgr2 = RemoteSshManager::new(tmp_dir.clone(), reqwest::Client::new()).with_runner(mock2);
+        let recovered = mgr2.current_status();
+        assert_eq!(recovered.mode, "local");
+        assert_eq!(recovered.state, ConnectionStateKind::Error);
+        assert_eq!(recovered.job_id.as_deref(), Some("9876543"));
+        assert!(!recovered.has_auth_token);
+        assert!(
+            recovered
+                .error
+                .as_deref()
+                .is_some_and(|e| e.contains("orphaned")),
+            "recovered status should surface orphaned session error: {:?}",
+            recovered.error
+        );
+
+        // 3. Disconnect cancels the persisted Slurm job and removes the state file
+        let disc = mgr2.disconnect().await.unwrap();
+        assert!(disc.ok);
+        assert_eq!(disc.cancelled_job_id.as_deref(), Some("9876543"));
+        let cmds = commands2.lock().unwrap().clone();
+        assert!(
+            cmds.iter().any(|c| c.contains("scancel '9876543'")),
+            "disconnect must cancel persisted Slurm job: {cmds:?}"
+        );
+        assert!(
+            !session_file.exists(),
+            "persisted session file must be deleted after disconnect"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    struct RacingSshRunner {
+        entered_launch: Arc<tokio::sync::Notify>,
+        release_launch: Arc<tokio::sync::Notify>,
+        commands_seen: Arc<Mutex<Vec<String>>>,
+        mode: SchedulerKind,
+    }
+
+    impl SshRunner for RacingSshRunner {
+        fn run_remote_command<'a>(
+            &'a self,
+            _target: &'a SshTarget,
+            remote_cmd: &'a str,
+            _stdin_payload: Option<&'a str>,
+            _timeout: Duration,
+        ) -> BoxFuture<'a, Result<SshCommandOutput, String>> {
+            let cmd = remote_cmd.to_string();
+            self.commands_seen.lock().unwrap().push(cmd.clone());
+            let entered = Arc::clone(&self.entered_launch);
+            let release = Arc::clone(&self.release_launch);
+            let mode = self.mode;
+            Box::pin(async move {
+                if cmd == "sh -s" || cmd.contains("sbatch") {
+                    entered.notify_one();
+                    release.notified().await;
+                    let stdout = match mode {
+                        SchedulerKind::Direct => "55123\n".to_string(),
+                        _ => "445566\n".to_string(),
+                    };
+                    return Ok(SshCommandOutput {
+                        status_code: 0,
+                        stdout,
+                        stderr: String::new(),
+                    });
+                }
+                Ok(SshCommandOutput {
+                    status_code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                })
+            })
+        }
+
+        fn spawn_tunnel<'a>(
+            &'a self,
+            _target: &'a SshTarget,
+            _local_port: u16,
+            _remote_host: &'a str,
+            _remote_port: u16,
+        ) -> BoxFuture<'a, Result<BoxedTunnel, String>> {
+            Box::pin(async {
+                Ok(Box::new(MockTunnel {
+                    pid: 99999,
+                    alive: Arc::new(AtomicBool::new(true)),
+                }) as BoxedTunnel)
+            })
+        }
+
+        fn check_health<'a>(
+            &'a self,
+            _local_port: u16,
+            _auth_token: &'a str,
+        ) -> BoxFuture<'a, Result<bool, String>> {
+            Box::pin(async { Ok(true) })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_connect_disconnect_race_cancels_in_flight_direct_and_slurm_launches() {
+        for (sched, expected_cleanup) in [
+            (SchedulerKind::Direct, "kill 55123"),
+            (SchedulerKind::Slurm, "scancel '445566'"),
+        ] {
+            let tmp_dir = std::env::temp_dir().join(format!(
+                "cgs-remote-race-{:?}-{}",
+                sched,
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            let entered = Arc::new(tokio::sync::Notify::new());
+            let release = Arc::new(tokio::sync::Notify::new());
+            let commands = Arc::new(Mutex::new(Vec::new()));
+            let runner = Arc::new(RacingSshRunner {
+                entered_launch: Arc::clone(&entered),
+                release_launch: Arc::clone(&release),
+                commands_seen: Arc::clone(&commands),
+                mode: sched,
+            });
+            let mgr = RemoteSshManager::new(tmp_dir.clone(), reqwest::Client::new())
+                .with_runner(runner);
+
+            let mgr_connect = mgr.clone();
+            let connect_task = tokio::spawn(async move {
+                mgr_connect
+                    .connect(LaunchConfigRequest {
+                        profile_id: None,
+                        profile_name: Some("Race Host".into()),
+                        ssh_host: "sol".into(),
+                        user: None,
+                        port: None,
+                        scheduler: sched,
+                        cpus: 4,
+                        ram_gb: 16,
+                        gpus: 0,
+                        gpu_type: None,
+                        partition: None,
+                        account: None,
+                        walltime: "01:00:00".into(),
+                        remote_binary: "cgs-server".into(),
+                        remote_cache_dir: None,
+                        remote_snapshot: None,
+                        local_port: Some(19130),
+                        remote_port: None,
+                    })
+                    .await
+            });
+
+            // Wait until connect() is mid-launch with `self.session == None`
+            entered.notified().await;
+            let disc = mgr.disconnect().await.unwrap();
+            assert!(disc.ok);
+            assert!(
+                disc.message.contains("in-flight"),
+                "disconnect during in-flight {sched:?} launch must acknowledge cancellation, got: {}",
+                disc.message
+            );
+
+            // Release the blocked remote command; connect() must abort & clean up the remote process/job
+            release.notify_one();
+            let res = connect_task.await.unwrap();
+            assert!(
+                res.is_err(),
+                "{sched:?} connect must fail cleanly after concurrent disconnect: {res:?}"
+            );
+            let seen = commands.lock().unwrap().clone();
+            assert!(
+                seen.iter().any(|c| c.contains(expected_cleanup)),
+                "{sched:?} late launch must be cleaned up via `{expected_cleanup}`, saw: {seen:?}"
+            );
+            assert_eq!(mgr.current_status().state, ConnectionStateKind::Disconnected);
+            let _ = std::fs::remove_dir_all(&tmp_dir);
+        }
     }
 }

@@ -166,7 +166,8 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  padding: 2px 8px;
+  min-height: 24px;
+  padding: 2px 9px;
   border-radius: 999px;
   font-family: inherit;
   font-size: 10.5px;

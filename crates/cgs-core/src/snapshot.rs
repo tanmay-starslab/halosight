@@ -42,6 +42,14 @@ pub const CGS1_FLAG_ELEMENT_ABUNDANCES: u32 = 1 << 6;
 /// CGS1 v4 optional block bitmask (only with [`CGS1_FLAG_ELEMENT_ABUNDANCES`], written right after
 /// it): per-cell hydrogen mass fraction `X_H`, the one `nh_cm3` was built with.
 pub const CGS1_FLAG_H_MASS_FRACTION: u32 = 1 << 7;
+/// CGS1 v4 optional metadata bitmask: snapshot is a true periodic box (`meta.periodic == true`).
+pub const CGS1_FLAG_PERIODIC: u32 = 1 << 8;
+/// CGS1 v4 optional metadata trailer: flat LCDM cosmology `(h0_kms_mpc, omega_m, omega_l)` [3x f64].
+pub const CGS1_FLAG_COSMOLOGY: u32 = 1 << 9;
+/// CGS1 v4 optional metadata trailer: systemic velocity `vsys_kms` [3x f64].
+pub const CGS1_FLAG_VSYS: u32 = 1 << 10;
+/// CGS1 v4 optional metadata trailer: pre-rotation provenance basis `file_to_local_basis` [9x f64].
+pub const CGS1_FLAG_FILE_BASIS: u32 = 1 << 11;
 pub const EEOS_NH_THRESHOLD_CM3: f32 = 0.10;
 /// n_H floor for cells that carry SFR > 0. TNG applies its 0.1 cm^-3 threshold to total density
 /// with X_H = 0.76, but `nh_cm3` uses each cell's own X_H (down to ~0.66 in metal-rich gas), so
@@ -211,6 +219,16 @@ pub struct SnapshotMeta {
     /// synthetic presets, non-cosmological runs). See [`SnapshotMeta::cosmology_or_planck18`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cosmology: Option<crate::cosmology::FlatLcdmCosmology>,
+    /// Systemic / bulk velocity of the halo in the snapshot's current velocity frame [km/s].
+    /// `Some([0.0, 0.0, 0.0])` indicates velocities are already shifted into the halo rest frame;
+    /// `None` lets downstream kinematics estimate bulk velocity from inner gas.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vsys_kms: Option<[f64; 3]>,
+    /// Pre-rotation simulation-box disk basis `[xhat, yhat, lhat]` recorded for provenance when
+    /// a loader (such as `hdf5_mmap_bridge.py`) pre-rotated particles into the local disk frame
+    /// (where current particle-space `xhat/yhat/lhat` is `I_3`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_to_local_basis: Option<[[f64; 3]; 3]>,
     /// Per-field count of non-finite or out-of-range particle values replaced during load
     /// or sanitization (CONTRIBUTING invariant 5). Empty when all inputs were clean.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -320,17 +338,31 @@ impl StarParticles {
         self.x_kpc.is_empty()
     }
 
-    /// True if all 6 CGS1 v3 stellar kinematics/age/metallicity columns are populated.
+    /// True if 3D positions, 3D velocities, and stellar masses are populated (sufficient for
+    /// dynamical/kinematic analysis even when stellar ages/metallicities are absent).
     #[inline]
-    pub fn has_kinematics(&self) -> bool {
+    pub fn has_phase_space_kinematics(&self) -> bool {
         let n = self.len();
         n > 0
+            && self.y_kpc.len() == n
+            && self.z_kpc.len() == n
             && self.vx_kms.len() == n
             && self.vy_kms.len() == n
             && self.vz_kms.len() == n
             && self.mass_msun.len() == n
-            && self.age_gyr.len() == n
-            && self.metallicity_zsun.len() == n
+    }
+
+    /// True if stellar population ages and metallicities are populated.
+    #[inline]
+    pub fn has_stellar_pops(&self) -> bool {
+        let n = self.len();
+        n > 0 && self.age_gyr.len() == n && self.metallicity_zsun.len() == n
+    }
+
+    /// True if all 6 CGS1 v3 stellar kinematics/age/metallicity columns are populated.
+    #[inline]
+    pub fn has_kinematics(&self) -> bool {
+        self.has_phase_space_kinematics() && self.has_stellar_pops()
     }
 }
 
@@ -499,44 +531,193 @@ pub struct GasSnapshot {
 }
 
 impl GasSnapshot {
+    /// Return `Some(box_size_kpc)` when `meta.periodic` is true and `box_size_kpc` is a valid
+    /// finite positive period; otherwise `None`.
+    #[inline]
+    pub fn periodic_box_kpc(&self) -> Option<f64> {
+        let l = self.meta.box_size_kpc;
+        (self.meta.periodic && l.is_finite() && l > 0.0).then_some(l)
+    }
+
+    /// Minimum-image 3D displacement `pos - center` [kpc], wrapping into `[-L/2, L/2)` along
+    /// each axis when `self.periodic_box_kpc()` is `Some(L)`.
+    #[inline]
+    pub fn delta_kpc(&self, pos: [f64; 3], center: [f64; 3]) -> [f64; 3] {
+        if let Some(l) = self.periodic_box_kpc() {
+            crate::io::multifile::periodic_displacement(pos, center, l)
+        } else {
+            [pos[0] - center[0], pos[1] - center[1], pos[2] - center[2]]
+        }
+    }
+
+    /// Effective half-span [kpc] of the loaded gas distribution around `center`.
+    ///
+    /// For true periodic boxes, returns `0.5 * box_size_kpc`. For cutouts whose `meta.box_size_kpc`
+    /// records the parent simulation box (e.g. `51_653 kpc`) while loaded cells only span a local
+    /// cutout (e.g. `±200 kpc`), caps the span to the actual loaded cell extent so ROI slabs and
+    /// voxel grids do not stretch across tens of Mpc.
+    pub fn effective_half_span_kpc(&self, center: [f64; 3]) -> f64 {
+        if let Some(l) = self.periodic_box_kpc() {
+            return (0.5 * l).max(1e-3);
+        }
+        let meta_half = if self.meta.box_size_kpc.is_finite() && self.meta.box_size_kpc > 0.0 {
+            0.5 * self.meta.box_size_kpc
+        } else {
+            0.0
+        };
+        let n = self.len();
+        if n == 0 {
+            return meta_half.max(1e-3);
+        }
+        let stride = (n / 4096).max(1);
+        let mut max_abs = 0.0_f64;
+        let mut i = 0usize;
+        while i < n {
+            let [dx, dy, dz] = [
+                self.x_kpc[i] as f64 - center[0],
+                self.y_kpc[i] as f64 - center[1],
+                self.z_kpc[i] as f64 - center[2],
+            ];
+            if dx.is_finite() && dy.is_finite() && dz.is_finite() {
+                max_abs = max_abs.max(dx.abs()).max(dy.abs()).max(dz.abs());
+            }
+            i += stride;
+        }
+        if max_abs <= 0.0 {
+            return meta_half.max(1e-3);
+        }
+        if meta_half > 0.0 && meta_half <= 4.0 * max_abs {
+            meta_half.max(1e-3)
+        } else {
+            max_abs.max(1e-3)
+        }
+    }
+
+    /// Systemic / bulk velocity [km/s] of the halo in the snapshot's current velocity frame.
+    ///
+    /// Returns `meta.vsys_kms` directly when explicitly stored and finite; otherwise computes the
+    /// mass-weighted mean gas velocity inside `r_vir` (or across all gas cells if none fall inside
+    /// `r_vir`), using minimum-image distances on periodic boxes.
+    pub fn bulk_velocity_kms(&self) -> [f64; 3] {
+        use rayon::prelude::*;
+        if let Some(v) = self.meta.vsys_kms {
+            if v.iter().all(|x| x.is_finite()) {
+                return v;
+            }
+        }
+        let n = self.len();
+        if n == 0 {
+            return [0.0; 3];
+        }
+        let c = self.effective_center_kpc();
+        let period = self.periodic_box_kpc();
+        let r2_max = if self.meta.rvir_kpc.is_finite() && self.meta.rvir_kpc > 0.0 {
+            self.meta.rvir_kpc.powi(2)
+        } else {
+            f64::INFINITY
+        };
+        let sum = |r2_limit: f64| -> [f64; 4] {
+            let accum = |mut a: [f64; 4], i: usize| -> [f64; 4] {
+                let m = self.mass_msun[i] as f64;
+                let p = [
+                    self.x_kpc[i] as f64,
+                    self.y_kpc[i] as f64,
+                    self.z_kpc[i] as f64,
+                ];
+                let [dx, dy, dz] = if let Some(l) = period {
+                    crate::io::multifile::periodic_displacement(p, c, l)
+                } else {
+                    [p[0] - c[0], p[1] - c[1], p[2] - c[2]]
+                };
+                let v = [
+                    self.vx_kms[i] as f64,
+                    self.vy_kms[i] as f64,
+                    self.vz_kms[i] as f64,
+                ];
+                if m > 0.0
+                    && m.is_finite()
+                    && dx.is_finite()
+                    && dy.is_finite()
+                    && dz.is_finite()
+                    && v.iter().all(|x| x.is_finite())
+                    && dx * dx + dy * dy + dz * dz <= r2_limit
+                {
+                    a[0] += m * v[0];
+                    a[1] += m * v[1];
+                    a[2] += m * v[2];
+                    a[3] += m;
+                }
+                a
+            };
+            if n >= 16_384 {
+                (0..n).into_par_iter().fold(|| [0.0_f64; 4], accum).reduce(
+                    || [0.0_f64; 4],
+                    |a, b| [a[0] + b[0], a[1] + b[1], a[2] + b[2], a[3] + b[3]],
+                )
+            } else {
+                (0..n).fold([0.0_f64; 4], accum)
+            }
+        };
+        let mut s = sum(r2_max);
+        if s[3] == 0.0 && r2_max.is_finite() {
+            s = sum(f64::INFINITY);
+        }
+        if s[3] > 0.0 {
+            [s[0] / s[3], s[1] / s[3], s[2] / s[3]]
+        } else {
+            [0.0; 3]
+        }
+    }
+
     /// Resolve the effective halo center in the snapshot's actual cell coordinate frame.
     /// HDF5 bridge snapshots center cell coordinates around `[0, 0, 0]` while storing the
     /// original cosmological box coordinate in `meta.center_kpc`; honor `meta.center_kpc`
-    /// only when it lies inside the cell bounding box.
+    /// only when it lies inside the cell bounding box (and is not an uncentered `[0,0,0]`
+    /// corner on a periodic `[0, L)^3` box).
     pub fn effective_center_kpc(&self) -> [f64; 3] {
-        let n = self.len();
-        if n == 0 {
-            return self.meta.center_kpc;
-        }
-        let stride = (n / 4096).max(1);
         let mut min_c = [f64::INFINITY; 3];
         let mut max_c = [f64::NEG_INFINITY; 3];
         let mut sum_c = [0.0_f64; 3];
         let mut count = 0usize;
 
-        let mut i = 0usize;
-        while i < n {
-            let p = [
-                self.x_kpc[i] as f64,
-                self.y_kpc[i] as f64,
-                self.z_kpc[i] as f64,
-            ];
-            if p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
-                for k in 0..3 {
-                    if p[k] < min_c[k] {
-                        min_c[k] = p[k];
-                    }
-                    if p[k] > max_c[k] {
-                        max_c[k] = p[k];
-                    }
-                    sum_c[k] += p[k];
-                }
-                count += 1;
+        let mut sample_xyz = |xs: &[f32], ys: &[f32], zs: &[f32]| {
+            let n = xs.len().min(ys.len()).min(zs.len());
+            if n == 0 {
+                return;
             }
-            i += stride;
+            let stride = (n / 4096).max(1);
+            let mut i = 0usize;
+            while i < n {
+                let p = [xs[i] as f64, ys[i] as f64, zs[i] as f64];
+                if p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
+                    for k in 0..3 {
+                        if p[k] < min_c[k] {
+                            min_c[k] = p[k];
+                        }
+                        if p[k] > max_c[k] {
+                            max_c[k] = p[k];
+                        }
+                        sum_c[k] += p[k];
+                    }
+                    count += 1;
+                }
+                i += stride;
+            }
+        };
+
+        if !self.is_empty() {
+            sample_xyz(&self.x_kpc, &self.y_kpc, &self.z_kpc);
+        } else if let Some(s) = self.stars.as_ref() {
+            sample_xyz(&s.x_kpc, &s.y_kpc, &s.z_kpc);
         }
+
         if count == 0 {
-            return [0.0, 0.0, 0.0];
+            let c_meta = self.meta.center_kpc;
+            return if c_meta.iter().all(|v| v.is_finite()) {
+                c_meta
+            } else {
+                [0.0, 0.0, 0.0]
+            };
         }
 
         let in_bbox = |p: [f64; 3]| -> bool {
@@ -548,8 +729,11 @@ impl GasSnapshot {
         };
 
         let c_meta = self.meta.center_kpc;
-        let is_zero =
-            c_meta[0].abs() < 1.0e-9 && c_meta[1].abs() < 1.0e-9 && c_meta[2].abs() < 1.0e-9;
+        let meta_finite = c_meta.iter().all(|v| v.is_finite());
+        let is_zero = meta_finite
+            && c_meta[0].abs() < 1.0e-9
+            && c_meta[1].abs() < 1.0e-9
+            && c_meta[2].abs() < 1.0e-9;
         let inv = 1.0 / (count as f64);
         let centroid = [sum_c[0] * inv, sum_c[1] * inv, sum_c[2] * inv];
         let max_half_span = 0.5
@@ -557,14 +741,28 @@ impl GasSnapshot {
                 .abs()
                 .max((max_c[1] - min_c[1]).abs())
                 .max((max_c[2] - min_c[2]).abs());
-        let local_scale = (2.0 * self.meta.rvir_kpc).max(max_half_span).max(1.0);
+        let safe_rvir = if self.meta.rvir_kpc.is_finite() && self.meta.rvir_kpc > 0.0 {
+            self.meta.rvir_kpc
+        } else {
+            0.0
+        };
+        let local_scale = (2.0 * safe_rvir).max(max_half_span).max(1.0);
         let centroid_dist =
             (centroid[0] * centroid[0] + centroid[1] * centroid[1] + centroid[2] * centroid[2])
                 .sqrt();
+        // On a periodic [0, L)^3 box whose sampled cells all lie in the non-negative octant,
+        // `meta.center_kpc == [0, 0, 0]` is the uncentered box corner rather than a centered origin.
+        let periodic_uncentered_corner = self.periodic_box_kpc().is_some()
+            && is_zero
+            && min_c.iter().all(|&m| m >= -1.0e-3)
+            && centroid_dist > 1.0e-3;
+        if periodic_uncentered_corner {
+            return centroid;
+        }
         let zero_in_local_frame = is_zero && centroid_dist <= local_scale;
-        if in_bbox(c_meta) || zero_in_local_frame {
+        if meta_finite && (in_bbox(c_meta) || zero_in_local_frame) {
             c_meta
-        } else if in_bbox([0.0, 0.0, 0.0]) {
+        } else if in_bbox([0.0, 0.0, 0.0]) && self.periodic_box_kpc().is_none() {
             [0.0, 0.0, 0.0]
         } else {
             centroid
@@ -1080,6 +1278,26 @@ impl GasSnapshot {
                 flags |= CGS1_FLAG_H_MASS_FRACTION;
             }
         }
+        if self.meta.periodic {
+            flags |= CGS1_FLAG_PERIODIC;
+        }
+        if self.meta.cosmology.is_some() {
+            flags |= CGS1_FLAG_COSMOLOGY;
+        }
+        if self
+            .meta
+            .vsys_kms
+            .is_some_and(|v| v.iter().all(|x| x.is_finite()))
+        {
+            flags |= CGS1_FLAG_VSYS;
+        }
+        if self
+            .meta
+            .file_to_local_basis
+            .is_some_and(|b| b.iter().flatten().all(|x| x.is_finite()))
+        {
+            flags |= CGS1_FLAG_FILE_BASIS;
+        }
         flags
     }
 
@@ -1236,6 +1454,31 @@ impl GasSnapshot {
                 }
             } else {
                 w.write_u64::<LittleEndian>(0)?;
+            }
+        }
+
+        // Optional CGS1 v4 metadata trailers (backwards-compatible via header flag bits 9..11)
+        if flags & CGS1_FLAG_COSMOLOGY != 0 {
+            if let Some(c) = self.meta.cosmology {
+                w.write_f64::<LittleEndian>(c.h0_kms_mpc)?;
+                w.write_f64::<LittleEndian>(c.omega_m)?;
+                w.write_f64::<LittleEndian>(c.omega_l)?;
+            }
+        }
+        if flags & CGS1_FLAG_VSYS != 0 {
+            if let Some(v) = self.meta.vsys_kms {
+                for x in v {
+                    w.write_f64::<LittleEndian>(x)?;
+                }
+            }
+        }
+        if flags & CGS1_FLAG_FILE_BASIS != 0 {
+            if let Some(basis) = self.meta.file_to_local_basis {
+                for row in basis {
+                    for x in row {
+                        w.write_f64::<LittleEndian>(x)?;
+                    }
+                }
             }
         }
         Ok(())
@@ -1517,9 +1760,54 @@ impl GasSnapshot {
             None
         };
 
+        let periodic = version >= 4 && (flags & CGS1_FLAG_PERIODIC != 0);
+        let cosmology = if version >= 4 && (flags & CGS1_FLAG_COSMOLOGY != 0) {
+            let h0 = r.read_f64::<LittleEndian>()?;
+            let om = r.read_f64::<LittleEndian>()?;
+            let ol = r.read_f64::<LittleEndian>()?;
+            if h0.is_finite() && h0 > 0.0 && om.is_finite() && ol.is_finite() {
+                Some(crate::cosmology::FlatLcdmCosmology {
+                    h0_kms_mpc: h0,
+                    omega_m: om,
+                    omega_l: ol,
+                })
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let vsys_kms = if version >= 4 && (flags & CGS1_FLAG_VSYS != 0) {
+            let vx = r.read_f64::<LittleEndian>()?;
+            let vy = r.read_f64::<LittleEndian>()?;
+            let vz = r.read_f64::<LittleEndian>()?;
+            if vx.is_finite() && vy.is_finite() && vz.is_finite() {
+                Some([vx, vy, vz])
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let file_to_local_basis = if version >= 4 && (flags & CGS1_FLAG_FILE_BASIS != 0) {
+            let mut b = [[0.0_f64; 3]; 3];
+            for row in &mut b {
+                for x in row.iter_mut() {
+                    *x = r.read_f64::<LittleEndian>()?;
+                }
+            }
+            if b.iter().flatten().all(|x| x.is_finite()) {
+                Some(b)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
         let snap = Self {
             meta: SnapshotMeta {
-                periodic: false,
+                periodic,
                 name,
                 format: SimFormat::from_code_id(code_id),
                 num_cells,
@@ -1532,7 +1820,9 @@ impl GasSnapshot {
                 xhat,
                 yhat,
                 lhat,
-                cosmology: None,
+                cosmology,
+                vsys_kms,
+                file_to_local_basis,
                 sanitized_counts,
             },
             x_kpc,
@@ -1844,6 +2134,8 @@ impl GasSnapshot {
                 yhat: default_yhat(),
                 lhat: default_lhat(),
                 cosmology: None,
+                vsys_kms: None,
+                file_to_local_basis: None,
                 sanitized_counts: Default::default(),
             },
             x_kpc,
@@ -2150,6 +2442,8 @@ impl GasSnapshot {
                 yhat: default_yhat(),
                 lhat: default_lhat(),
                 cosmology: None,
+                vsys_kms: None,
+                file_to_local_basis: None,
                 sanitized_counts: Default::default(),
             },
             x_kpc,
@@ -2282,6 +2576,8 @@ impl GasSnapshot {
                 yhat: default_yhat(),
                 lhat: default_lhat(),
                 cosmology: None,
+                vsys_kms: None,
+                file_to_local_basis: None,
                 sanitized_counts: Default::default(),
             },
             x_kpc,
@@ -2402,6 +2698,8 @@ impl GasSnapshot {
                 yhat: default_yhat(),
                 lhat: default_lhat(),
                 cosmology: None,
+                vsys_kms: None,
+                file_to_local_basis: None,
                 sanitized_counts: Default::default(),
             },
             x_kpc,
@@ -2523,6 +2821,8 @@ impl GasSnapshot {
                 yhat: default_yhat(),
                 lhat: default_lhat(),
                 cosmology: None,
+                vsys_kms: None,
+                file_to_local_basis: None,
                 sanitized_counts: Default::default(),
             },
             x_kpc,
@@ -3936,5 +4236,76 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cgs1_round_trips_periodic_cosmology_vsys_and_file_basis() {
+        let mut snap = GasSnapshot::load_preset("demo-cgm", Some(16)).unwrap();
+        snap.meta.periodic = true;
+        snap.meta.cosmology = Some(crate::cosmology::FlatLcdmCosmology {
+            h0_kms_mpc: 70.4,
+            omega_m: 0.2726,
+            omega_l: 0.7274,
+        });
+        snap.meta.vsys_kms = Some([120.5, -45.25, 30.75]);
+        let basis = [
+            [0.8, 0.6, 0.0],
+            [-0.6, 0.8, 0.0],
+            [0.0, 0.0, 1.0],
+        ];
+        snap.meta.file_to_local_basis = Some(basis);
+
+        let bytes = snap.to_cgs1_bytes().expect("serialize cgs1");
+        let rt = GasSnapshot::from_cgs1_bytes(&bytes, "rt".to_string()).expect("deserialize cgs1");
+        assert!(rt.meta.periodic);
+        assert_eq!(rt.meta.cosmology, snap.meta.cosmology);
+        assert_eq!(rt.meta.vsys_kms, snap.meta.vsys_kms);
+        assert_eq!(rt.meta.file_to_local_basis, Some(basis));
+    }
+
+    #[test]
+    fn effective_center_periodic_box_rejects_uncentered_corner_and_handles_stars_only() {
+        let mut snap = GasSnapshot::load_preset("demo-cgm", Some(64)).unwrap();
+        snap.meta.periodic = true;
+        snap.meta.box_size_kpc = 100.0;
+        snap.meta.center_kpc = [0.0, 0.0, 0.0];
+        snap.meta.rvir_kpc = 200.0;
+        for i in 0..snap.len() {
+            let offset = (i as f32 / snap.len() as f32) * 10.0 - 5.0;
+            snap.x_kpc[i] = 50.0 + offset;
+            snap.y_kpc[i] = 50.0 + offset;
+            snap.z_kpc[i] = 50.0 + offset;
+        }
+        let c = snap.effective_center_kpc();
+        assert!(
+            (c[0] - 50.0).abs() < 1.0 && (c[1] - 50.0).abs() < 1.0 && (c[2] - 50.0).abs() < 1.0,
+            "periodic [0,100]^3 box centered at [50,50,50] must not return [0,0,0] corner, got {c:?}"
+        );
+
+        // Stars-only snapshot with NaN meta.center_kpc and NaN rvir_kpc
+        snap.x_kpc.clear();
+        snap.y_kpc.clear();
+        snap.z_kpc.clear();
+        snap.meta.periodic = false;
+        snap.meta.center_kpc = [f64::NAN; 3];
+        snap.meta.rvir_kpc = f64::NAN;
+        snap.stars = Some(StarParticles {
+            x_kpc: vec![12.0, 14.0],
+            y_kpc: vec![-4.0, -6.0],
+            z_kpc: vec![2.0, 4.0],
+            hsml_kpc: vec![0.1, 0.1],
+            lum_g: vec![1.0, 1.0],
+            lum_r: vec![1.0, 1.0],
+            lum_i: vec![1.0, 1.0],
+            vx_kms: vec![0.0, 0.0],
+            vy_kms: vec![0.0, 0.0],
+            vz_kms: vec![0.0, 0.0],
+            mass_msun: vec![1e6, 1e6],
+            age_gyr: Vec::new(),
+            metallicity_zsun: Vec::new(),
+        });
+        let cs = snap.effective_center_kpc();
+        assert!(cs.iter().all(|v| v.is_finite()));
+        assert!((cs[0] - 13.0).abs() < 1e-6 && (cs[1] + 5.0).abs() < 1e-6 && (cs[2] - 3.0).abs() < 1e-6);
     }
 }

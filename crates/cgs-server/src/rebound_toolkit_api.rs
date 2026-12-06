@@ -1,15 +1,30 @@
 //! Axum HTTP API routes for the REBOUND Symplectic N-Body Dynamics Studio.
 //!
 //! Endpoints:
-//! - `POST /api/toolkits/rebound/run`: Run native Rust WHFast / Velocity-Verlet simulation.
-//! - `GET /api/toolkits/rebound/status`: Report local external Python `rebound` bridge status.
+//! - `POST /api/toolkits/rebound/run`: Run real upstream Python `rebound` in HaloSight's
+//!   managed `dyn` environment when available (or explicitly requested), with honest
+//!   `"Analytical Preview"` native Rust WHFast / Velocity-Verlet fallback when absent.
+//! - `GET /api/toolkits/rebound/status`: Report managed `dyn` / local Python `rebound`
+//!   availability without exposing host filesystem paths.
 
+use crate::AppState;
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::Json;
 use cgs_core::rebound_toolkit::{
-    detect_local_rebound_bridge, run_rebound_toolkit, ReboundExternalBridgeStatus,
-    ReboundToolkitRequest, ReboundToolkitResponse,
+    detect_local_rebound_bridge_with_python, prepare_rebound_run, rebound_presets,
+    run_rebound_toolkit, validate_custom_bodies, BodyTrajectory, PreparedReboundRun,
+    ReboundDiagnostics, ReboundExternalBridgeStatus, ReboundToolkitRequest,
+    ReboundToolkitResponse, REBOUND_BIBTEX,
 };
+use serde::Deserialize;
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::io::AsyncWriteExt;
+
+const REBOUND_WORKER_TIMEOUT: Duration = Duration::from_secs(60);
+const MAX_WORKER_STDOUT_BYTES: usize = 8 * 1024 * 1024;
 
 /// Map a blocking-task join failure into an HTTP 500 JSON error response.
 fn simulation_join_error(err: tokio::task::JoinError) -> (StatusCode, Json<serde_json::Value>) {
@@ -60,6 +75,17 @@ fn validate_rebound_request(req: &ReboundToolkitRequest) -> Result<(), String> {
             req.mass_ratio_scale
         ));
     }
+    if let Some(ref bodies) = req.custom_bodies {
+        validate_custom_bodies(bodies)?;
+    }
+    if let Some(ref mode) = req.engine_mode {
+        let m = mode.trim().to_ascii_lowercase();
+        if !matches!(m.as_str(), "" | "auto" | "upstream" | "preview") {
+            return Err(format!(
+                "engine_mode must be 'auto', 'upstream', or 'preview', got '{mode}'"
+            ));
+        }
+    }
     Ok(())
 }
 
@@ -71,30 +97,278 @@ fn redact_rebound_bridge_status(
     status
 }
 
+async fn probe_rebound_status(state: &AppState) -> ReboundExternalBridgeStatus {
+    let managed_py = state
+        .envs
+        .managed_python_for_toolkit("rebound")
+        .map(|(_, p)| p.to_string_lossy().into_owned());
+    let isolate_managed = managed_py.is_some();
+    tokio::task::spawn_blocking(move || {
+        detect_local_rebound_bridge_with_python(managed_py.as_deref(), isolate_managed)
+    })
+    .await
+    .unwrap_or_else(|_| ReboundExternalBridgeStatus {
+        available: false,
+        python_path: None,
+        rebound_version: None,
+        engine_mode: "Analytical Preview".to_string(),
+        install_hint: "Analytical Preview active. Install HaloSight managed 'dyn' environment (or `pip install rebound`) to execute real upstream REBOUND.".to_string(),
+        env_group: Some("dyn".to_string()),
+    })
+}
+
+fn locate_rebound_worker_script() -> Result<PathBuf, String> {
+    if let Ok(override_path) = std::env::var("CGS_UPSTREAM_REBOUND_WORKER") {
+        let p = PathBuf::from(override_path);
+        if p.is_file() {
+            return Ok(p);
+        }
+    }
+    for candidate in crate::api_helpers::script_candidates("upstream_rebound_worker.py") {
+        if candidate.is_file() {
+            return Ok(candidate);
+        }
+    }
+    Err(
+        "Could not locate scripts/upstream_rebound_worker.py; set CGS_UPSTREAM_REBOUND_WORKER"
+            .to_string(),
+    )
+}
+
+#[derive(Debug, Deserialize)]
+struct UpstreamReboundWorkerOutput {
+    rebound_version: String,
+    times: Vec<f64>,
+    rel_energy_error: Vec<f64>,
+    rel_angmom_error: Vec<f64>,
+    megno_series: Vec<f64>,
+    megno_mean_series: Vec<f64>,
+    bodies: Vec<BodyTrajectory>,
+    diagnostics: ReboundDiagnostics,
+    elapsed_ms: f64,
+}
+
+async fn run_upstream_rebound_worker(
+    state: &AppState,
+    prepared: &PreparedReboundRun,
+) -> Result<ReboundToolkitResponse, (StatusCode, String)> {
+    let script = locate_rebound_worker_script()
+        .map_err(|msg| (StatusCode::INTERNAL_SERVER_ERROR, msg))?;
+
+    let (python_exe, managed_group) = state
+        .envs
+        .toolkit_python("rebound", crate::resolve_python_executable);
+
+    let worker_payload = serde_json::json!({
+        "bodies": prepared.bodies,
+        "integrator": prepared.integrator.rebound_name(),
+        "t_end_code": prepared.t_end_code,
+        "dt_code": prepared.dt_code,
+        "time_scale": prepared.time_scale,
+        "n_samples": prepared.n_samples,
+        "softening": prepared.softening,
+        "enable_megno": prepared.enable_megno,
+        "tracked_body_index": prepared.tracked_body_index,
+    });
+    let payload_bytes = serde_json::to_vec(&worker_payload).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed to serialize REBOUND worker payload: {e}"),
+        )
+    })?;
+
+    let mut cmd = tokio::process::Command::new(&python_exe);
+    cmd.arg("-I")
+        .arg(&script)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    crate::envs::isolate_managed_python(&mut cmd, managed_group);
+
+    let mut child = cmd.spawn().map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed to launch upstream REBOUND worker: {e}"),
+        )
+    })?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        if let Err(e) = stdin.write_all(&payload_bytes).await {
+            return Err((
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to send payload to REBOUND worker: {e}"),
+            ));
+        }
+        let _ = stdin.shutdown().await;
+    }
+
+    let output = tokio::time::timeout(REBOUND_WORKER_TIMEOUT, child.wait_with_output())
+        .await
+        .map_err(|_| {
+            (
+                StatusCode::GATEWAY_TIMEOUT,
+                format!(
+                    "Upstream REBOUND worker timed out after {}s",
+                    REBOUND_WORKER_TIMEOUT.as_secs()
+                ),
+            )
+        })?
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Upstream REBOUND worker I/O error: {e}"),
+            )
+        })?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        let summary = if stderr.is_empty() {
+            format!("Upstream REBOUND worker exited with status {}", output.status)
+        } else {
+            stderr.lines().last().unwrap_or(&stderr).to_string()
+        };
+        return Err((StatusCode::INTERNAL_SERVER_ERROR, summary));
+    }
+
+    if output.stdout.len() > MAX_WORKER_STDOUT_BYTES {
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Upstream REBOUND worker output exceeded size limit".to_string(),
+        ));
+    }
+
+    let parsed: UpstreamReboundWorkerOutput = serde_json::from_slice(&output.stdout).map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("Failed to parse upstream REBOUND worker JSON: {e}"),
+        )
+    })?;
+
+    let ver = if parsed.rebound_version.trim().is_empty() {
+        "installed".to_string()
+    } else {
+        parsed.rebound_version.trim().to_string()
+    };
+
+    Ok(ReboundToolkitResponse {
+        preset: prepared.preset,
+        preset_label: prepared.preset_label.clone(),
+        integrator: prepared.integrator,
+        integrator_label: prepared.integrator_label.clone(),
+        length_unit: prepared.length_unit.clone(),
+        time_unit: prepared.time_unit.clone(),
+        mass_unit: prepared.mass_unit.clone(),
+        t_end: prepared.t_end,
+        dt: prepared.effective_dt_phys,
+        times: parsed.times,
+        rel_energy_error: parsed.rel_energy_error,
+        rel_angmom_error: parsed.rel_angmom_error,
+        megno_series: parsed.megno_series,
+        megno_mean_series: parsed.megno_mean_series,
+        bodies: parsed.bodies,
+        diagnostics: parsed.diagnostics,
+        run_rebound_py: prepared.run_rebound_py.clone(),
+        bibtex: REBOUND_BIBTEX.to_string(),
+        presets: rebound_presets(),
+        external_bridge: ReboundExternalBridgeStatus {
+            available: true,
+            python_path: None,
+            rebound_version: Some(ver.clone()),
+            engine_mode: format!("Upstream (rebound v{ver})"),
+            install_hint: format!(
+                "Executed with real upstream Python rebound v{ver} in managed 'dyn' environment."
+            ),
+            env_group: Some("dyn".to_string()),
+        },
+        elapsed_ms: parsed.elapsed_ms,
+        execution_mode: "upstream".to_string(),
+        tracked_body_index: prepared.tracked_body_index,
+        warnings: prepared.warnings.clone(),
+    })
+}
+
 /// Run the REBOUND Symplectic N-Body Dynamics Studio (`POST /api/toolkits/rebound/run`).
 pub async fn rebound_toolkit_run_handler(
+    State(state): State<AppState>,
     Json(req): Json<ReboundToolkitRequest>,
 ) -> Result<Json<ReboundToolkitResponse>, (StatusCode, Json<serde_json::Value>)> {
     if let Err(msg) = validate_rebound_request(&req) {
         return Err((StatusCode::BAD_REQUEST, Json(serde_json::json!({ "error": msg }))));
     }
-    let resp = tokio::task::spawn_blocking(move || run_rebound_toolkit(&req))
+
+    let mode_pref = req
+        .engine_mode
+        .as_deref()
+        .unwrap_or("auto")
+        .trim()
+        .to_ascii_lowercase();
+    let bridge_status = redact_rebound_bridge_status(probe_rebound_status(&state).await);
+
+    let want_upstream = match mode_pref.as_str() {
+        "upstream" => true,
+        "preview" => false,
+        _ => bridge_status.available,
+    };
+
+    let mut fallback_warning: Option<String> = None;
+
+    if want_upstream {
+        if !bridge_status.available {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({
+                    "error": "Upstream Python 'rebound' is not installed in HaloSight's managed 'dyn' environment. Click 'Install Managed Env (dyn)' or switch to Analytical Preview."
+                })),
+            ));
+        }
+        let prepared = prepare_rebound_run(&req);
+        match run_upstream_rebound_worker(&state, &prepared).await {
+            Ok(resp) => return Ok(Json(resp)),
+            Err((code, msg)) => {
+                if mode_pref == "upstream" {
+                    return Err((code, Json(serde_json::json!({ "error": msg }))));
+                }
+                tracing::warn!(
+                    "upstream rebound worker failed in auto mode, falling back to Analytical Preview: {msg}"
+                );
+                fallback_warning = Some(format!(
+                    "Upstream REBOUND execution failed ({msg}); showing Analytical Preview instead."
+                ));
+            }
+        }
+    }
+
+    let mut resp = tokio::task::spawn_blocking(move || run_rebound_toolkit(&req))
         .await
         .map_err(simulation_join_error)?;
+
+    resp.execution_mode = "analytical_preview".to_string();
+    let mut honest_bridge = bridge_status;
+    honest_bridge.engine_mode = if honest_bridge.available {
+        let ver = honest_bridge
+            .rebound_version
+            .as_deref()
+            .filter(|v| !v.is_empty() && *v != "installed")
+            .map(|v| format!(" v{v}"))
+            .unwrap_or_default();
+        format!("Analytical Preview (rebound{ver} ready)")
+    } else {
+        "Analytical Preview".to_string()
+    };
+    resp.external_bridge = honest_bridge;
+    if let Some(w) = fallback_warning {
+        resp.warnings.push(w);
+    }
+
     Ok(Json(resp))
 }
 
-/// Report local external Python `rebound` bridge status (`GET /api/toolkits/rebound/status`).
-pub async fn rebound_toolkit_status_handler() -> Json<ReboundExternalBridgeStatus> {
-    let status = tokio::task::spawn_blocking(detect_local_rebound_bridge)
-        .await
-        .unwrap_or_else(|_| ReboundExternalBridgeStatus {
-            available: false,
-            python_path: None,
-            rebound_version: None,
-            engine_mode: "Native Rust Engine".to_string(),
-            install_hint: "Install REBOUND locally via `pip install rebound`.".to_string(),
-        });
+/// Report managed `dyn` / local Python `rebound` bridge status (`GET /api/toolkits/rebound/status`).
+pub async fn rebound_toolkit_status_handler(
+    State(state): State<AppState>,
+) -> Json<ReboundExternalBridgeStatus> {
+    let status = probe_rebound_status(&state).await;
     Json(redact_rebound_bridge_status(status))
 }
 
@@ -122,8 +396,10 @@ mod tests {
         let bytes = resp.into_body().collect().await.unwrap().to_bytes();
         let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert!(json["available"].is_boolean());
+        assert!(json["python_path"].is_null());
         assert!(json["engine_mode"].is_string());
         assert!(json["install_hint"].is_string());
+        assert_eq!(json["env_group"], "dyn");
     }
 
     #[tokio::test]
@@ -160,6 +436,98 @@ mod tests {
         assert!(json["diagnostics"]["max_rel_energy_error"].as_f64().unwrap() < 1.0e-3);
         assert!(json["run_rebound_py"].as_str().unwrap().contains("import rebound"));
         assert!(json["bibtex"].as_str().unwrap().contains("Rein2012"));
+        assert!(json["execution_mode"].is_string());
+        assert!(json["warnings"].is_array());
+    }
+
+    #[tokio::test]
+    async fn test_rebound_toolkit_run_custom_bodies_and_coarsening_warning() {
+        let app = build_router(AppState::new(std::env::temp_dir(), std::env::temp_dir()));
+        let body = serde_json::json!({
+            "preset": "exoplanet_resonant",
+            "integrator": "whfast",
+            "engine_mode": "preview",
+            "t_end": 5000.0,
+            "dt": 0.001,
+            "n_samples": 64,
+            "tracked_body_index": 2,
+            "custom_bodies": [
+                { "name": "Star A", "mass": 1.0, "x": 0.0, "y": 0.0, "z": 0.0, "vx": 0.0, "vy": 0.0, "vz": 0.0 },
+                { "name": "Planet 1", "mass": 1.0e-3, "a": 1.0, "e": 0.05, "inc_deg": 1.0 },
+                { "name": "Planet 2", "mass": 5.0e-4, "a": 2.2, "e": 0.08, "inc_deg": 3.0 }
+            ]
+        });
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/rebound/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["preset_label"], "Custom N-Body System");
+        assert_eq!(json["execution_mode"], "analytical_preview");
+        assert_eq!(json["tracked_body_index"], 2);
+        assert_eq!(json["diagnostics"]["tracked_body_name"], "Planet 2");
+        assert_eq!(json["bodies"].as_array().unwrap().len(), 3);
+        let warnings = json["warnings"].as_array().unwrap();
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.as_str().unwrap_or("").contains("coarsened effective dt")),
+            "Expected timestep coarsening warning, got {warnings:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_rebound_toolkit_rejects_invalid_custom_bodies_and_engine_mode() {
+        let app = build_router(AppState::new(std::env::temp_dir(), std::env::temp_dir()));
+        let bad_bodies = serde_json::json!({
+            "t_end": 10.0,
+            "dt": 0.01,
+            "n_samples": 40,
+            "custom_bodies": [
+                { "name": "Lonely Star", "mass": 1.0, "x": 0.0, "y": 0.0, "z": 0.0, "vx": 0.0, "vy": 0.0, "vz": 0.0 }
+            ]
+        });
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/rebound/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(bad_bodies.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        let bad_mode = serde_json::json!({
+            "t_end": 10.0,
+            "dt": 0.01,
+            "n_samples": 40,
+            "engine_mode": "bogus_engine"
+        });
+        let resp2 = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/rebound/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(bad_mode.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp2.status(), StatusCode::BAD_REQUEST);
     }
 
     #[tokio::test]
