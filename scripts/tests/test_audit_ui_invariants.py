@@ -212,3 +212,19 @@ def test_modal_parity_flags_missing_dynamic_import_target(tmp_path: Path) -> Non
     )
     _, violations = audit.check_modal_registration_parity(tree)
     assert any("DoesNotExistModal.ts does not exist" in v for v in violations), violations
+
+
+def test_learn_surface_scanned_for_raw_title_and_pseudo_tooltips(tmp_path: Path) -> None:
+    tree = _tree(
+        tmp_path,
+        {
+            "portals/learn/how-a-spectrum-is-made/index.html": '<a id="back" title="Back">Back</a>\n',
+            "portals/learn/how-a-spectrum-is-made/js/ui/rail.js": "fly.title = 'Play';\n",
+            "portals/learn/how-a-spectrum-is-made/css/story2.css": ".x[data-tooltip]:hover::after { content: attr(data-tooltip); }\n",
+            "portals/shared/js/tips.js": "export function initTips() {}\n",
+        },
+    )
+    _, title_violations = audit.check_no_raw_title(tree)
+    assert len(title_violations) == 2, title_violations
+    _, single_violations = audit.check_single_tooltip_system(tree)
+    assert len(single_violations) == 2, single_violations

@@ -208,12 +208,14 @@ export class NotebookConsoleDrawer {
 
   private editorEl!: HTMLTextAreaElement;
   private promptLabelEl!: HTMLElement;
+  private sdkPillEl!: HTMLElement;
   private ctxBadgeEl!: HTMLElement;
   private envPillsEl!: HTMLElement;
   private securityBadgeEl!: HTMLElement;
   private snippetStripEl!: HTMLElement;
   private snippetDescEl!: HTMLElement;
   private runBtn!: HTMLButtonElement;
+  private cancelBtn!: HTMLButtonElement;
   private dockBtn!: HTMLButtonElement;
   private outputStatusEl!: HTMLElement;
   private outputBodyEl!: HTMLElement;
@@ -272,6 +274,10 @@ export class NotebookConsoleDrawer {
     this.statusAbortController = null;
     this.execAbortController?.abort();
     this.execAbortController = null;
+    if (this.running) {
+      this.running = false;
+      this.syncExecutionButtons(false);
+    }
   }
 
   close(opts?: { silent?: boolean }): void {
@@ -316,7 +322,7 @@ export class NotebookConsoleDrawer {
           <div class="nb-title-group">
             <span class="nb-title-icon">${iconSvg('terminal', 15)}</span>
             <h2 class="nb-title">Live Python &amp; Jupyter Console</h2>
-            <span class="nb-sdk-pill mono">cgs_client v2.0</span>
+            <span class="nb-sdk-pill mono" data-slot="sdk-pill">cgs_client</span>
           </div>
           <div class="nb-header-actions">
             <button
@@ -384,6 +390,13 @@ export class NotebookConsoleDrawer {
               data-action="run-cell"
               data-tooltip="Execute Python cell (Shift+Enter)"
             >Run Cell (Shift+Enter)</button>
+            <button
+              type="button"
+              class="nb-btn nb-btn-danger"
+              data-action="cancel-cell"
+              hidden
+              data-tooltip="Cancel running Python cell"
+            >Cancel</button>
           </div>
         </div>
         <textarea
@@ -422,12 +435,14 @@ export class NotebookConsoleDrawer {
 
     this.editorEl = this.el.querySelector('[data-slot="editor"]')!;
     this.promptLabelEl = this.el.querySelector('[data-slot="prompt-label"]')!;
+    this.sdkPillEl = this.el.querySelector('[data-slot="sdk-pill"]')!;
     this.ctxBadgeEl = this.el.querySelector('[data-slot="ctx-badge"]')!;
     this.envPillsEl = this.el.querySelector('[data-slot="env-pills"]')!;
     this.securityBadgeEl = this.el.querySelector('[data-slot="security-badge"]')!;
     this.snippetStripEl = this.el.querySelector('[data-slot="snippet-strip"]')!;
     this.snippetDescEl = this.el.querySelector('[data-slot="snippet-desc"]')!;
     this.runBtn = this.el.querySelector('[data-action="run-cell"]')!;
+    this.cancelBtn = this.el.querySelector('[data-action="cancel-cell"]')!;
     this.dockBtn = this.el.querySelector('[data-action="toggle-dock"]')!;
     this.outputStatusEl = this.el.querySelector('[data-slot="output-status"]')!;
     this.outputBodyEl = this.el.querySelector('[data-slot="output-body"]')!;
@@ -454,6 +469,10 @@ export class NotebookConsoleDrawer {
       void this.executeCurrentCell();
     });
 
+    this.cancelBtn.addEventListener('click', () => {
+      this.cancelCurrentCell();
+    });
+
     this.el.querySelector('[data-action="clear-output"]')?.addEventListener('click', () => {
       uisfx.play('click');
       this.activeResult = null;
@@ -478,8 +497,8 @@ export class NotebookConsoleDrawer {
       void copyToClipboard(snippet).then((ok) => {
         uisfx.play(ok ? 'select' : 'click');
         this.options.onNotify?.(
-          ok ? 'Copied Jupyter Connect Snippet' : 'Jupyter Connect Snippet ready',
-          origin,
+          ok ? 'Copied Jupyter Connect Snippet' : 'Failed to copy Jupyter Connect Snippet',
+          ok ? origin : 'Clipboard access was denied by the browser',
         );
       });
     });
@@ -503,6 +522,7 @@ export class NotebookConsoleDrawer {
     });
 
     this.editorEl.addEventListener('keydown', (e) => {
+      if (e.isComposing || e.keyCode === 229) return;
       if ((e.shiftKey || e.ctrlKey || e.metaKey) && e.key === 'Enter') {
         e.preventDefault();
         e.stopPropagation();
@@ -593,6 +613,10 @@ export class NotebookConsoleDrawer {
     const st = this.status;
     if (!st) return;
 
+    if (typeof st.sdk_version === 'string' && st.sdk_version.trim()) {
+      this.sdkPillEl.textContent = `cgs_client v${st.sdk_version.trim()}`;
+    }
+
     const badgeText = st.security_badge || 'Loopback Local Python | Env Secrets Redacted';
     this.securityBadgeEl.innerHTML = `${iconSvg('shield-check', 12)} <span>${escapeHtml(badgeText)}</span>`;
     this.securityBadgeEl.classList.toggle('is-blocked', !st.execution_enabled);
@@ -652,6 +676,26 @@ export class NotebookConsoleDrawer {
     }
   }
 
+  private syncExecutionButtons(running: boolean): void {
+    if (this.destroyed) return;
+    this.runBtn.disabled = running;
+    this.runBtn.textContent = running ? 'Running...' : 'Run Cell (Shift+Enter)';
+    this.cancelBtn.hidden = !running;
+    this.cancelBtn.disabled = !running;
+  }
+
+  cancelCurrentCell(): void {
+    if (!this.running) return;
+    this.execSeq += 1;
+    this.execAbortController?.abort();
+    this.execAbortController = null;
+    this.running = false;
+    this.syncExecutionButtons(false);
+    this.outputStatusEl.textContent = 'Cancelled | Shift+Enter to run | 15s cap | 256 KB max';
+    this.outputStatusEl.className = 'nb-output-status mono';
+    uisfx.play('click');
+  }
+
   async executeCurrentCell(): Promise<void> {
     if (this.running) return;
     const code = this.editorEl.value;
@@ -663,8 +707,7 @@ export class NotebookConsoleDrawer {
     this.running = true;
     const runIdx = this.cellCounter;
     this.promptLabelEl.textContent = `In [${runIdx}]:`;
-    this.runBtn.disabled = true;
-    this.runBtn.textContent = 'Running...';
+    this.syncExecutionButtons(true);
     this.outputStatusEl.textContent = `Running In [${runIdx}] | Loopback Local Python...`;
     this.outputStatusEl.className = 'nb-output-status mono is-running';
     this.syncContextBadge();
@@ -687,29 +730,89 @@ export class NotebookConsoleDrawer {
         signal: controller.signal,
       });
       if (this.destroyed || controller.signal.aborted || seq !== this.execSeq) return;
-      const data = (await resp.json()) as NotebookExecuteResponse;
+
+      const rawText = await resp.text();
       if (this.destroyed || controller.signal.aborted || seq !== this.execSeq) return;
+
+      let parsed: Partial<NotebookExecuteResponse> | null = null;
+      if (rawText.trim().length > 0) {
+        try {
+          parsed = JSON.parse(rawText) as Partial<NotebookExecuteResponse>;
+        } catch {
+          parsed = null;
+        }
+      }
+
       if (!resp.ok) {
+        const statusLabel = `HTTP ${resp.status}${resp.statusText ? ` ${resp.statusText}` : ''}`;
+        const rawSnippet = rawText.trim().replace(/\s+/g, ' ').slice(0, 300);
+        const errMsg =
+          typeof parsed?.error === 'string' && parsed.error.trim().length > 0
+            ? parsed.error.trim()
+            : rawSnippet.length > 0
+              ? `${statusLabel}: ${rawSnippet}`
+              : `${statusLabel} executing Python cell`;
         const errPayload: NotebookExecuteResponse = {
           ok: false,
           exit_code: null,
           timed_out: false,
           stdout: '',
-          stderr: data.error || `HTTP ${resp.status} executing Python cell`,
+          stderr: errMsg,
           truncated: false,
           images: [],
           elapsed_ms: 0,
           python_version: this.status?.python_version ?? null,
-          security_mode: data.security_mode || 'blocked',
+          security_mode:
+            typeof parsed?.security_mode === 'string'
+              ? parsed.security_mode
+              : resp.status === 401 || resp.status === 403
+                ? 'blocked'
+                : 'http-error',
         };
         this.recordAndRenderResult(runIdx, code, errPayload);
+      } else if (!parsed || typeof parsed.ok !== 'boolean') {
+        const badPayload: NotebookExecuteResponse = {
+          ok: false,
+          exit_code: null,
+          timed_out: false,
+          stdout: '',
+          stderr: rawText.trim()
+            ? `Invalid JSON response from local CGS Python bridge: ${rawText.trim().slice(0, 300)}`
+            : 'Invalid empty response from local CGS Python bridge',
+          truncated: false,
+          images: [],
+          elapsed_ms: 0,
+          python_version: this.status?.python_version ?? null,
+          security_mode: 'invalid-response',
+        };
+        this.recordAndRenderResult(runIdx, code, badPayload);
       } else {
-        this.recordAndRenderResult(runIdx, code, data);
+        const normalized: NotebookExecuteResponse = {
+          ok: parsed.ok,
+          exit_code: parsed.exit_code ?? null,
+          timed_out: Boolean(parsed.timed_out),
+          stdout: typeof parsed.stdout === 'string' ? parsed.stdout : '',
+          stderr: typeof parsed.stderr === 'string' ? parsed.stderr : '',
+          truncated: Boolean(parsed.truncated),
+          images: Array.isArray(parsed.images) ? parsed.images : [],
+          elapsed_ms: typeof parsed.elapsed_ms === 'number' && Number.isFinite(parsed.elapsed_ms) ? parsed.elapsed_ms : 0,
+          python_version: parsed.python_version ?? null,
+          security_mode: typeof parsed.security_mode === 'string' ? parsed.security_mode : 'loopback-local-redacted',
+          error: typeof parsed.error === 'string' ? parsed.error : undefined,
+        };
+        this.recordAndRenderResult(runIdx, code, normalized);
       }
       this.cellCounter += 1;
       this.promptLabelEl.textContent = `In [${this.cellCounter}]:`;
     } catch (err) {
-      if (this.destroyed || controller.signal.aborted || seq !== this.execSeq) return;
+      if (
+        this.destroyed ||
+        controller.signal.aborted ||
+        seq !== this.execSeq ||
+        (err instanceof DOMException && err.name === 'AbortError')
+      ) {
+        return;
+      }
       const msg = err instanceof Error ? err.message : String(err);
       const failPayload: NotebookExecuteResponse = {
         ok: false,
@@ -728,10 +831,9 @@ export class NotebookConsoleDrawer {
       if (this.execAbortController === controller) {
         this.execAbortController = null;
       }
-      this.running = false;
-      if (!this.destroyed) {
-        this.runBtn.disabled = false;
-        this.runBtn.textContent = 'Run Cell (Shift+Enter)';
+      if (seq === this.execSeq) {
+        this.running = false;
+        this.syncExecutionButtons(false);
       }
     }
   }

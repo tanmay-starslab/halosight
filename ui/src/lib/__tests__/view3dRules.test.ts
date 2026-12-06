@@ -3,6 +3,7 @@ import { describe, it } from 'node:test';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import {
+  COLORBLIND_CMAP_REASON,
   EXPLORER_LAYERS,
   firstExplorerField,
   hasHostHalo,
@@ -125,6 +126,16 @@ describe('view3d_rules: one table for which 3D View controls apply', () => {
     assert.equal(rules({ ...CGM, species: 'sigmalos', mode: 'emission' }).rangeSmooth, null);
     assert.equal(rules(CGM).compareWait, 'Pause orbit to compare');
     assert.equal(rules({ ...CGM, orbitOn: false }).compareWait, null);
+  });
+
+  it('Colorblind-Safe locks the 3D colour map selector in unified3d with its reason', () => {
+    assert.equal(rules({ ...CGM, colorblindSafe: true }).colorblindSafe, COLORBLIND_CMAP_REASON);
+    assert.equal(rules({ ...CGM, colorblindSafe: false }).colorblindSafe, null);
+    const html = readFileSync(resolve(process.cwd(), '..', 'portals/unified3d/index.html'), 'utf8');
+    assert.match(html, /colorblindSafe:\s*\["#v3-cmap"\]/);
+    assert.match(html, /colorblindSafe:\s*colorblindSafeMode/);
+    assert.match(html, /gateControl\(sel,\s*COLORBLIND_CMAP_REASON\)/);
+    assert.match(html, /colorblindSafeMode && msg\.state\.volume/);
   });
 
   it('unified3d keeps the WebGPU support flag the synchronous panel init sets (no later re-initialiser)', () => {

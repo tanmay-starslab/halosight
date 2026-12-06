@@ -485,6 +485,24 @@ export class DiskIsmModal {
     void this.refreshAll();
   }
 
+  /** Apply recorded macro parameters (h2_model, compute_ks) and refresh analysis. */
+  applyMacroParams(params: { h2Model?: string | null; computeKs?: boolean }): void {
+    if (typeof params.h2Model === 'string' && params.h2Model.trim()) {
+      const norm = params.h2Model.trim().toLowerCase();
+      if (norm === 'kmt09' || norm === 'br06') {
+        this.model = norm as H2ModelId;
+      }
+    }
+    if (typeof params.computeKs === 'boolean') {
+      this.ksBasis = params.computeKs ? 'h2' : 'gas';
+    }
+    this.syncModelButtons();
+    this.syncKsBasisButtons();
+    if (this.isOpen) {
+      void this.refreshAll();
+    }
+  }
+
   close(opts?: { silent?: boolean }): void {
     this.el.setAttribute('aria-hidden', 'true');
     this.ro?.disconnect();

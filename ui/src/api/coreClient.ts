@@ -1,9 +1,10 @@
 import { hashSeed } from '../utils/sharedHelpers';
+import { resolveSnapshotSuiteLabel } from '../utils/simCodeLabels';
 import { parseSpiceAbsorbers, type SpiceAbsorber } from '../lib/spiceAbsorbers';
 import { APP_VERSION, EMISSION_LINE_MAP, FIELD_MAP, IONS_16 } from '../data/catalog';
 import { volumeDecodeClient } from '../workers/volumeDecodeClient';
 import { getIonAtomicLine, snrPerPixel } from '../lib/kinematics';
-import { BINARY_ACCEPT, readPayload } from './binaryPayload';
+import { BINARY_ACCEPT, isNumericArray, readPayload } from './binaryPayload';
 
 import type {
   CosmicObject,
@@ -322,6 +323,8 @@ export interface StreamingLoadStats {
   elapsed_ms: number;
   /** Unit fallbacks and placeholder values the loader used; absent when there were none. */
   unit_warnings?: string[];
+  /** Reader string emitted by the bridge (e.g. `"yt 4.4.0 (flash_hdf5)"`). */
+  reader?: string;
 }
 
 export interface SnapshotOpenResponse {
@@ -603,11 +606,22 @@ export async function openNativeSnapshot(
   const meta = data.meta ?? {};
   const latencyMs = Number(data.kdtree_build_ms ?? data.latency_ms ?? (performance.now() - t0));
   const defaultScale: CosmicObject['scale'] = isFits ? 'ISM' : 'CGM';
+  const streamingStats: StreamingLoadStats | undefined =
+    data.streaming_stats && typeof data.streaming_stats === 'object'
+      ? (data.streaming_stats as StreamingLoadStats)
+      : undefined;
+  const reader = typeof streamingStats?.reader === 'string' && streamingStats.reader.trim()
+    ? streamingStats.reader.trim()
+    : undefined;
   const base = presetObject ?? {
     id: `native-${hashSeed(pathOrPreset).toString(16)}`,
     name: meta.name || pathOrPreset.split('/').pop() || 'Local Simulation',
     scale: (data.scale ?? defaultScale) as CosmicObject['scale'],
-    suite: String(meta.format ?? data.format ?? defaultFormatLabel),
+    suite: resolveSnapshotSuiteLabel(
+      String(meta.format ?? data.format ?? ''),
+      reader,
+      defaultFormatLabel,
+    ),
     redshift: Number(meta.redshift ?? data.redshift ?? 0.0),
     massLabel:
       data.mass_label ??
@@ -620,14 +634,16 @@ export async function openNativeSnapshot(
     unit: (data.unit ?? (defaultScale === 'ISM' ? 'pc' : 'kpc')) as CosmicObject['unit'],
     cells: Number(meta.num_cells ?? data.cells ?? 100_000),
     hdf5Path: pathOrPreset,
+    ...(reader ? { reader } : {}),
   };
-  const streamingStats: StreamingLoadStats | undefined =
-    data.streaming_stats && typeof data.streaming_stats === 'object'
-      ? (data.streaming_stats as StreamingLoadStats)
-      : undefined;
   return {
     ok: true,
-    object: { ...base, cells: Number(meta.num_cells ?? data.cells ?? base.cells), hdf5Path: pathOrPreset },
+    object: {
+      ...base,
+      cells: Number(meta.num_cells ?? data.cells ?? base.cells),
+      hdf5Path: pathOrPreset,
+      ...(reader ? { reader } : {}),
+    },
     latencyMs,
     source: 'rust-local',
     streamingStats,
@@ -2367,7 +2383,7 @@ export function mapRustSpectraPayload(rawSpectra: Array<Record<string, unknown>>
       | { model_flux?: number[]; components?: Array<Record<string, number>> }
       | null
       | undefined;
-    const fluxLsf = (s.flux_lsf as number[]) ?? (s.voigt_fit as number[]) ?? [];
+    const fluxLsf = (s.flux_lsf as ArrayLike<number>) ?? (s.voigt_fit as ArrayLike<number>) ?? [];
     return {
       ionId: String(meta?.id ?? s.name ?? s.ion_id ?? s.ionId ?? `ion-${idx}`),
       label: String(s.label ?? meta?.label ?? `Ion ${idx}`),
@@ -2375,10 +2391,10 @@ export function mapRustSpectraPayload(rawSpectra: Array<Record<string, unknown>>
       wavelengthA: Number(
         s.lambda_a ?? s.wavelength_a ?? s.wavelengthA ?? meta?.wavelengthA ?? 1215.67,
       ),
-      velocity: new Float32Array(((s.velocity_kms ?? s.velocity) as number[]) ?? []),
-      intrinsic: new Float32Array(((s.flux_true ?? s.intrinsic) as number[]) ?? []),
-      noisy: new Float32Array(((s.flux_observed ?? s.noisy) as number[]) ?? []),
-      ...(Array.isArray(s.flux_err) ? { fluxErr: new Float32Array(s.flux_err as number[]) } : {}),
+      velocity: new Float32Array(((s.velocity_kms ?? s.velocity) as ArrayLike<number>) ?? []),
+      intrinsic: new Float32Array(((s.flux_true ?? s.intrinsic) as ArrayLike<number>) ?? []),
+      noisy: new Float32Array(((s.flux_observed ?? s.noisy) as ArrayLike<number>) ?? []),
+      ...(isNumericArray(s.flux_err) ? { fluxErr: new Float32Array(s.flux_err) } : {}),
       voigtFit: new Float32Array(fitObj?.model_flux ?? fluxLsf),
       logNTotal: Number(s.log10_n_cm2 ?? s.log_n_total ?? s.logNTotal ?? 0),
       ewMilliA: Number(

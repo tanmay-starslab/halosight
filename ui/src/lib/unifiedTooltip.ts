@@ -2,6 +2,16 @@ import { settingsStore, type StudioSettings } from '../state/settings';
 import { formatMathHtml } from '../utils/mathFormat';
 import { formatShortcutLabel } from './shortcutKeys';
 
+/**
+ * Single Unified Tooltip Engine & Vocabulary:
+ * - `data-tooltip`: canonical single-string tooltip (supports "Title: body", multiline "Title\nBody",
+ *   and trailing shortcut hints like "(K)").
+ * - `data-tip-title` / `data-tip` / `data-tip-physics` / `data-tip-shortcut` / `data-tip-placement` /
+ *   `data-tip-ignore`: structured rich-tooltip slots used in `ui/src/`, `portals/unified3d`, and
+ *   synced upstream portal `data-tip` control help lines.
+ * - `data-cgs-title`: runtime promotion fallback for dynamic native `title` attributes (disallowed
+ *   in static sources by `scripts/audit_ui_invariants.py`).
+ */
 export const TOOLTIP_ANCHOR_SELECTOR =
   '[data-tooltip], [data-tip], [data-tip-title], [data-cgs-title], [data-native-title], [title]';
 
@@ -299,38 +309,101 @@ export function parseTooltipPayload(el: Element): ParsedTooltipPayload | null {
   return parseSingleLineOrMultiline(promotedRaw, explicitPhysics, shortcut, placement);
 }
 
-/**
- * True while a menu is open (an `aria-haspopup="menu"` opener with `aria-expanded="true"`) and
- * `anchor` is not inside it. A tooltip never covers an open menu: hovering another menu trigger
- * switches the menu, and a tooltip on top of that would be a second popup (tips.js does the same).
- */
-export function menuOpenElsewhere(anchor: Element): boolean {
-  if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return false;
-  const openers = document.querySelectorAll('[aria-haspopup]');
-  let open = false;
-  for (let i = 0; i < openers.length && !open; i++) {
+const POPUP_ROLES = new Set(['menu', 'dialog', 'listbox', 'tree', 'grid']);
+
+function hasRenderedOpenMenu(doc: Document | null | undefined): boolean {
+  if (!doc || typeof doc.querySelectorAll !== 'function') return false;
+  const openers = doc.querySelectorAll('[aria-haspopup]');
+  for (let i = 0; i < openers.length; i++) {
     const o = openers[i];
     // an opener left expanded inside a hidden pane (display:none) must not silence every tooltip
-    open =
+    if (
       o.getAttribute('aria-haspopup') === 'menu' &&
       o.getAttribute('aria-expanded') === 'true' &&
-      (typeof o.getClientRects !== 'function' || o.getClientRects().length > 0);
+      (typeof o.getClientRects !== 'function' || o.getClientRects().length > 0)
+    ) {
+      return true;
+    }
   }
-  if (!open) return false;
-  for (let c: Element | null = anchor; c; c = c.parentElement) {
-    if (c.getAttribute('role') === 'menu') return false;
+  return false;
+}
+
+/**
+ * True while `anchor`'s own popover/menu/dialog is open (`aria-expanded="true"` pointing to a
+ * visible `.pop` or popup role), so a tooltip never renders on top of the popup it explains.
+ * Disclosures controlling side drawers (`#side-toggle`, `#pill-controls`) are not popups and keep
+ * their tooltips.
+ */
+export function anchorPopupOpen(anchor: Element): boolean {
+  if (anchor.getAttribute('aria-expanded') !== 'true') return false;
+  const ctrlId = anchor.getAttribute('aria-controls');
+  const doc =
+    (anchor as { ownerDocument?: Document | null }).ownerDocument ??
+    (typeof document !== 'undefined' ? document : null);
+  const target =
+    ctrlId && doc && typeof doc.getElementById === 'function' ? doc.getElementById(ctrlId) : null;
+  if (!target) {
+    const hp = anchor.getAttribute('aria-haspopup');
+    return Boolean(hp && hp !== 'false');
   }
-  return true;
+  if ((target as HTMLElement).hidden) return false;
+  const role = target.getAttribute('role') ?? '';
+  return (
+    (typeof target.classList?.contains === 'function' && target.classList.contains('pop')) ||
+    POPUP_ROLES.has(role)
+  );
+}
+
+/**
+ * True while a menu is open (an `aria-haspopup="menu"` opener with `aria-expanded="true"`) in this
+ * document (and `anchor` is not inside it) or in a same-origin parent host frame. A tooltip never
+ * covers an open menu: hovering another menu trigger switches the menu, and a tooltip on top of
+ * that would be a second popup.
+ */
+export function menuOpenElsewhere(anchor: Element): boolean {
+  if (typeof document !== 'undefined' && hasRenderedOpenMenu(document)) {
+    let inMenu = false;
+    for (let c: Element | null = anchor; c; c = c.parentElement) {
+      if (c.getAttribute('role') === 'menu') {
+        inMenu = true;
+        break;
+      }
+    }
+    if (!inMenu) return true;
+  }
+  if (typeof window !== 'undefined' && window.parent && window.parent !== window) {
+    try {
+      if (hasRenderedOpenMenu(window.parent.document)) {
+        return true;
+      }
+    } catch {
+      // Ignore cross-origin parent frame access errors
+    }
+  }
+  return false;
 }
 
 function findTooltipAnchor(target: EventTarget | null): Element | null {
   if (!isElementLike(target)) return null;
   if (typeof target.closest !== 'function') return null;
   const candidate = target.closest(TOOLTIP_ANCHOR_SELECTOR);
-  if (!candidate) return null;
-  if (candidate.hasAttribute('data-tip-ignore')) return null;
-  if (SKIP_TITLE_TAGS.has(candidate.tagName.toUpperCase())) return null;
-  return candidate;
+  if (candidate) {
+    if (candidate.hasAttribute('data-tip-ignore')) return null;
+    if (SKIP_TITLE_TAGS.has(candidate.tagName.toUpperCase())) return null;
+    return candidate;
+  }
+  const label = target.closest('label');
+  const control = label && 'control' in label ? (label as HTMLLabelElement).control : null;
+  if (
+    isElementLike(control) &&
+    typeof control.matches === 'function' &&
+    control.matches(TOOLTIP_ANCHOR_SELECTOR)
+  ) {
+    if (control.hasAttribute('data-tip-ignore')) return null;
+    if (SKIP_TITLE_TAGS.has(control.tagName.toUpperCase())) return null;
+    return control;
+  }
+  return null;
 }
 
 export class UnifiedTooltipController {
@@ -417,6 +490,13 @@ export class UnifiedTooltipController {
   }
 
   private broadcastHideToChildFrames(): void {
+    if (typeof window !== 'undefined' && window.parent && window.parent !== window) {
+      try {
+        window.parent.postMessage({ type: CROSS_FRAME_HIDE_MSG_TYPE }, '*');
+      } catch {
+        // Ignore cross-origin parent postMessage errors
+      }
+    }
     if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') return;
     const frames = document.querySelectorAll('iframe');
     for (let i = 0; i < frames.length; i++) {
@@ -532,8 +612,27 @@ export class UnifiedTooltipController {
             if (this.visible && this.activeAnchor === rec.target) {
               this.renderForAnchor(this.activeAnchor);
             }
-          } else if (rec.type === 'attributes' && rec.attributeName === 'data-tooltip' && isElementLike(rec.target)) {
-            syncTooltipAriaLabel(rec.target);
+          } else if (
+            rec.type === 'attributes' &&
+            rec.attributeName === 'aria-expanded' &&
+            isElementLike(rec.target)
+          ) {
+            if (this.visible && this.activeAnchor === rec.target && anchorPopupOpen(this.activeAnchor)) {
+              this.hide();
+            }
+          } else if (
+            rec.type === 'attributes' &&
+            (rec.attributeName === 'data-tooltip' ||
+              rec.attributeName === 'data-tip' ||
+              rec.attributeName === 'data-tip-title' ||
+              rec.attributeName === 'data-tip-physics' ||
+              rec.attributeName === 'data-tip-shortcut' ||
+              rec.attributeName === 'data-tip-placement') &&
+            isElementLike(rec.target)
+          ) {
+            if (rec.attributeName === 'data-tooltip') {
+              syncTooltipAriaLabel(rec.target);
+            }
             if (this.visible && this.activeAnchor === rec.target) {
               this.renderForAnchor(this.activeAnchor);
             }
@@ -551,7 +650,16 @@ export class UnifiedTooltipController {
         subtree: true,
         childList: true,
         attributes: true,
-        attributeFilter: ['title', 'data-tooltip'],
+        attributeFilter: [
+          'title',
+          'data-tooltip',
+          'data-tip',
+          'data-tip-title',
+          'data-tip-physics',
+          'data-tip-shortcut',
+          'data-tip-placement',
+          'aria-expanded',
+        ],
       });
     }
 
@@ -563,6 +671,7 @@ export class UnifiedTooltipController {
     document.addEventListener('focusin', this.onFocusInBound, true);
     document.addEventListener('focusout', this.onFocusOutBound, true);
     document.addEventListener('keydown', this.onKeyDownBound, true);
+    document.addEventListener('fullscreenchange', this.onScrollBound);
     if (document.documentElement && typeof document.documentElement.addEventListener === 'function') {
       document.documentElement.addEventListener('pointerleave', this.onDocPointerLeaveBound);
     }
@@ -682,8 +791,9 @@ export class UnifiedTooltipController {
     const related = e.relatedTarget;
     if (related) {
       if (
-        typeof this.activeAnchor.contains === 'function' &&
-        this.activeAnchor.contains(related as Node)
+        (typeof this.activeAnchor.contains === 'function' &&
+          this.activeAnchor.contains(related as Node)) ||
+        findTooltipAnchor(related) === this.activeAnchor
       ) {
         this.clearHideTimer();
         return;
@@ -701,7 +811,8 @@ export class UnifiedTooltipController {
     const fromAnchor =
       !target ||
       (typeof this.activeAnchor.contains === 'function' &&
-        this.activeAnchor.contains(target as Node));
+        this.activeAnchor.contains(target as Node)) ||
+      findTooltipAnchor(target) === this.activeAnchor;
     const fromTooltip =
       Boolean(
         this.el &&
@@ -795,9 +906,17 @@ export class UnifiedTooltipController {
     }
 
     const payload = parseTooltipPayload(anchor);
-    if (!payload || menuOpenElsewhere(anchor)) {
+    if (!payload || menuOpenElsewhere(anchor) || anchorPopupOpen(anchor)) {
       this.hide();
       return;
+    }
+
+    const fsHost =
+      typeof document !== 'undefined'
+        ? ((document as { fullscreenElement?: Element | null }).fullscreenElement ?? document.body)
+        : null;
+    if (fsHost && this.el.parentElement !== fsHost && typeof fsHost.appendChild === 'function') {
+      fsHost.appendChild(this.el);
     }
 
     const { showShortcut, showPhysics, showTitle, showBody } = tooltipSlots(payload, settings);
@@ -821,16 +940,34 @@ export class UnifiedTooltipController {
     this.physicsEl.innerHTML = showPhysics ? formatMathHtml(payload.physics) : '';
     this.physicsEl.hidden = !showPhysics;
 
+    // Account for CSS zoom on <html> (standalone portal pages scale by 1.12 at >= 1400 px)
+    const rawZoom =
+      typeof window !== 'undefined' &&
+      typeof window.getComputedStyle === 'function' &&
+      typeof document !== 'undefined' &&
+      document.documentElement
+        ? parseFloat((window.getComputedStyle(document.documentElement) as { zoom?: string }).zoom || '1')
+        : 1;
+    const zoom = Number.isFinite(rawZoom) && rawZoom > 0 ? rawZoom : 1;
+
     // Measure off-frame before showing
     this.el.style.left = '-9999px';
     this.el.style.top = '-9999px';
     this.el.classList.add('is-measuring');
 
-    const tipW = this.el.offsetWidth || 220;
-    const tipH = this.el.offsetHeight || 48;
+    const tipW = (this.el.offsetWidth || 220) * zoom;
+    const tipH = (this.el.offsetHeight || 48) * zoom;
     this.el.classList.remove('is-measuring');
 
-    const rect = anchor.getBoundingClientRect();
+    let rect = anchor.getBoundingClientRect();
+    if (rect.width === 0 && rect.height === 0) {
+      const fallback =
+        (typeof anchor.closest === 'function' ? anchor.closest('label') : null) ??
+        anchor.parentElement;
+      if (fallback && typeof fallback.getBoundingClientRect === 'function') {
+        rect = fallback.getBoundingClientRect();
+      }
+    }
     if (rect.width === 0 && rect.height === 0) {
       this.hide();
       return;
@@ -894,18 +1031,21 @@ export class UnifiedTooltipController {
       }
     }
 
-    const clampedLeft = Math.max(
+    let clampedLeft = Math.max(
       VIEWPORT_MARGIN,
       Math.min(vw - tipW - VIEWPORT_MARGIN, Math.round(pos.left)),
     );
+    if (chosenSide === 'right') {
+      clampedLeft = Math.max(rect.right + 6, Math.min(vw - tipW - VIEWPORT_MARGIN, Math.round(pos.left)));
+    }
     const clampedTop = Math.max(
       VIEWPORT_MARGIN,
       Math.min(vh - tipH - VIEWPORT_MARGIN, Math.round(pos.top)),
     );
 
     this.el.setAttribute('data-placement', chosenSide);
-    this.el.style.left = `${clampedLeft}px`;
-    this.el.style.top = `${clampedTop}px`;
+    this.el.style.left = `${Math.round(clampedLeft / zoom)}px`;
+    this.el.style.top = `${Math.round(clampedTop / zoom)}px`;
     this.el.setAttribute('aria-hidden', 'false');
     this.el.classList.add('visible');
     this.visible = true;
@@ -940,6 +1080,7 @@ export class UnifiedTooltipController {
       document.removeEventListener('focusin', this.onFocusInBound, true);
       document.removeEventListener('focusout', this.onFocusOutBound, true);
       document.removeEventListener('keydown', this.onKeyDownBound, true);
+      document.removeEventListener('fullscreenchange', this.onScrollBound);
       if (
         document.documentElement &&
         typeof document.documentElement.removeEventListener === 'function'
