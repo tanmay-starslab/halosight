@@ -1,5 +1,5 @@
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
-import { getBrandLogoOption, settingsStore } from '../state/settings';
+import { getBrandLogoOption, getBrandLogoSrcSet, settingsStore } from '../state/settings';
 import { store } from '../state/store';
 import { WORKSPACES, type WorkspaceId, workspaceRouter } from '../state/workspaceRouter';
 import type { StudioState } from '../types';
@@ -601,6 +601,7 @@ export class PopoutToolbar {
           <img
             class="cgs-popout-logo-img"
             src="${initialLogo.faviconSrc}"
+            srcset="${getBrandLogoSrcSet(initialLogo)}"
             alt="HaloSight"
             width="18"
             height="18"
@@ -680,9 +681,15 @@ export class PopoutToolbar {
 
   private syncSettings(): void {
     const logoOpt = getBrandLogoOption(settingsStore.get().brandLogo);
+    const desiredSrcSet = getBrandLogoSrcSet(logoOpt);
     const logoImg = this.el.querySelector<HTMLImageElement>('.cgs-popout-logo-img');
-    if (logoImg && logoImg.getAttribute('src') !== logoOpt.faviconSrc) {
-      logoImg.src = logoOpt.faviconSrc;
+    if (logoImg) {
+      if (logoImg.getAttribute('src') !== logoOpt.faviconSrc) {
+        logoImg.src = logoOpt.faviconSrc;
+      }
+      if (logoImg.srcset !== desiredSrcSet) {
+        logoImg.srcset = desiredSrcSet;
+      }
     }
   }
 

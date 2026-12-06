@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 88 88" width="88" height="88" role="img" aria-label="HaloSight">
+  <defs>
+    <radialGradient id="hs-mark-tile" cx="50%" cy="46%" r="58%">
+      <stop offset="0%" stop-color="#191920"/>
+      <stop offset="100%" stop-color="#0e0e11"/>
+    </radialGradient>
+    <radialGradient id="hs-mark-glow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#f5efe6" stop-opacity="0.95"/>
+      <stop offset="22%" stop-color="#d9a441" stop-opacity="0.55"/>
+      <stop offset="65%" stop-color="#9c6d24" stop-opacity="0.16"/>
+      <stop offset="100%" stop-color="#0e0e11" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="hs-mark-ring" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#f5efe6" stop-opacity="0.96"/>
+      <stop offset="50%" stop-color="#d9a441" stop-opacity="0.92"/>
+      <stop offset="100%" stop-color="#f5efe6" stop-opacity="0.72"/>
+    </linearGradient>
+    <linearGradient id="hs-mark-beam" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#f4f4f5" stop-opacity="0.1"/>
+      <stop offset="18%" stop-color="#f4f4f5" stop-opacity="0.95"/>
+      <stop offset="82%" stop-color="#f4f4f5" stop-opacity="0.95"/>
+      <stop offset="100%" stop-color="#f4f4f5" stop-opacity="0.1"/>
+    </linearGradient>
+  </defs>
+  <g transform="translate(2, 2)">
+    <rect x="0" y="0" width="84" height="84" rx="18" fill="url(#hs-mark-tile)" stroke="#2a2a30" stroke-width="1.25"/>
+    <circle cx="42" cy="42" r="32" fill="url(#hs-mark-glow)"/>
+    <g transform="translate(42, 42) rotate(-26)">
+      <ellipse cx="0" cy="0" rx="25" ry="11.2" fill="none" stroke="#9c6d24" stroke-width="4.2" opacity="0.38"/>
+      <ellipse cx="0" cy="0" rx="25" ry="11.2" fill="none" stroke="url(#hs-mark-ring)" stroke-width="1.8"/>
+      <ellipse cx="0" cy="0" rx="16" ry="7.2" fill="none" stroke="#d9a441" stroke-width="0.9" opacity="0.58"/>
+      <ellipse cx="0" cy="0" rx="5.2" ry="3.8" fill="#d9a441" opacity="0.42"/>
+      <circle cx="0" cy="0" r="2.6" fill="#f5efe6"/>
+    </g>
+    <g transform="translate(42, 42) rotate(38)">
+      <line x1="-30" y1="5" x2="30" y2="5" stroke="url(#hs-mark-beam)" stroke-width="1.35" stroke-linecap="round"/>
+      <line x1="-15" y1="2.4" x2="-15" y2="7.6" stroke="#f4f4f5" stroke-width="1.15" stroke-linecap="round"/>
+      <line x1="2.5" y1="1.6" x2="2.5" y2="8.4" stroke="#f4f4f5" stroke-width="1.25" stroke-linecap="round"/>
+      <line x1="17" y1="2.4" x2="17" y2="7.6" stroke="#f4f4f5" stroke-width="1.15" stroke-linecap="round"/>
+      <circle cx="-26" cy="5" r="1.4" fill="#d9a441"/>
+      <circle cx="26" cy="5" r="1.4" fill="#f5efe6"/>
+    </g>
+  </g>
+</svg>
