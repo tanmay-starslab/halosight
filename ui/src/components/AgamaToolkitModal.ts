@@ -1062,6 +1062,7 @@ export class AgamaToolkitModal {
       activeMode: this.activeEngineMode,
       upstreamInstalled: Boolean(this.bridgeStatus?.agama_available),
       upstreamVersion: this.upstreamVersion ?? this.bridgeStatus?.agama_version ?? null,
+      upstreamPrefix: 'Real Upstream',
     });
   }
 

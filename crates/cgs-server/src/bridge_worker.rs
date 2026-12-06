@@ -451,6 +451,7 @@ pub fn load_request_from_command(cmd: &Command) -> Result<serde_json::Value, Str
     let mut radius: Option<f64> = None;
     let mut shards: Option<String> = None;
     let mut brick_ranges: Option<String> = None;
+    let mut brick_ranges_file: Option<String> = None;
     let mut chunk_rows: Option<u64> = None;
     let mut emit_stats = false;
     let mut defer_star_hsml: Option<String> = None;
@@ -527,6 +528,14 @@ pub fn load_request_from_command(cmd: &Command) -> Result<serde_json::Value, Str
                 );
                 i += 2;
             }
+            "--brick-ranges-file" => {
+                brick_ranges_file = Some(
+                    args.get(i + 1)
+                        .ok_or_else(|| "Missing value for --brick-ranges-file".to_string())?
+                        .clone(),
+                );
+                i += 2;
+            }
             "--chunk-rows" => {
                 let val = args
                     .get(i + 1)
@@ -573,6 +582,7 @@ pub fn load_request_from_command(cmd: &Command) -> Result<serde_json::Value, Str
         "radius": radius,
         "shards": shards,
         "brick_ranges": brick_ranges,
+        "brick_ranges_file": brick_ranges_file,
         "chunk_rows": chunk_rows,
         "emit_stats": emit_stats,
         "defer_star_hsml": defer_star_hsml,

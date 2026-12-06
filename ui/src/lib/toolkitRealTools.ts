@@ -59,6 +59,7 @@ export interface FormatProvenanceOptions {
   readonly activeMode: EngineProvenanceMode;
   readonly upstreamInstalled: boolean;
   readonly upstreamVersion?: string | null;
+  readonly upstreamPrefix?: string;
 }
 
 export interface ToolkitEnvInstallOptions {
@@ -92,9 +93,10 @@ export function formatEngineProvenance(opts: FormatProvenanceOptions): EnginePro
   const groupNote = opts.envGroup ? `managed uv env '${opts.envGroup}'` : 'local Python environment';
 
   if (opts.activeMode === 'upstream') {
+    const prefix = opts.upstreamPrefix?.trim() || 'Upstream';
     return {
       mode: 'upstream',
-      badgeText: `Upstream (${pkgWithVer})`,
+      badgeText: `${prefix} (${pkgWithVer})`,
       tooltip: `Executed with real upstream ${pkgWithVer} in ${groupNote}.`,
       isUpstream: true,
       upstreamInstalled: true,
@@ -230,11 +232,26 @@ export function detectUploadedFormat(filename: string, bytes?: Uint8Array): Uplo
   const lower = filename.trim().toLowerCase();
   if (lower.endsWith('.hdf5') || lower.endsWith('.h5')) return 'hdf5';
   if (lower.endsWith('.fits') || lower.endsWith('.fit')) return 'fits';
+  if (lower.endsWith('.hdf5') || lower.endsWith('.h5')) return 'hdf5';
   if (lower.endsWith('.json')) return 'json';
   if (hasHdf5Magic(bytes)) return 'hdf5';
   if (bytes && bytes.length >= 9) {
     const magic = String.fromCharCode(...bytes.slice(0, 9));
     if (magic === 'SIMPLE  =') return 'fits';
+  }
+  if (
+    bytes &&
+    bytes.length >= 8 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x48 &&
+    bytes[2] === 0x44 &&
+    bytes[3] === 0x46 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a
+  ) {
+    return 'hdf5';
   }
   return 'csv';
 }
@@ -745,6 +762,7 @@ export function parseHdf5Bytes(filename: string, bytes: Uint8Array): UploadedToo
     rows: [],
     rowCount: 0,
     metadata: {
+      hdf5_verified: true,
       superblock_version: superblockVersion,
       byte_size: bytes.length,
     },
@@ -832,6 +850,46 @@ export function extractNumericPairs(
   }
   if (xs.length === 0) return null;
   return { xCol, yCol, xs, ys };
+}
+
+/**
+ * Extract finite numeric (x, y, err) triplets from an uploaded dataset.
+ * Synthesizes conservative 5% floor uncertainties when no error column is present.
+ */
+export function extractNumericTriplets(
+  dataset: UploadedToolkitDataset,
+  xCandidates: readonly string[],
+  yCandidates: readonly string[],
+  errCandidates: readonly string[],
+): { xCol: string; yCol: string; errCol: string | null; xs: number[]; ys: number[]; errs: number[] } | null {
+  const xCol = findMatchingColumn(dataset, xCandidates) ?? dataset.numericColumns[0] ?? null;
+  const yCol =
+    findMatchingColumn(dataset, yCandidates) ??
+    dataset.numericColumns.find((c) => c !== xCol) ??
+    null;
+  if (!xCol || !yCol) return null;
+  const matchedErr = findMatchingColumn(dataset, errCandidates);
+  const errCol = matchedErr && matchedErr !== xCol && matchedErr !== yCol ? matchedErr : null;
+
+  const xs: number[] = [];
+  const ys: number[] = [];
+  const errs: number[] = [];
+  for (const row of dataset.rows) {
+    const xv = row[xCol];
+    const yv = row[yCol];
+    if (typeof xv === 'number' && Number.isFinite(xv) && typeof yv === 'number' && Number.isFinite(yv)) {
+      const evRaw = errCol ? row[errCol] : null;
+      const ev =
+        typeof evRaw === 'number' && Number.isFinite(evRaw) && evRaw > 0
+          ? evRaw
+          : Math.max(1e-6, Math.abs(yv) * 0.05);
+      xs.push(xv);
+      ys.push(yv);
+      errs.push(ev);
+    }
+  }
+  if (xs.length === 0) return null;
+  return { xCol, yCol, errCol, xs, ys, errs };
 }
 
 export interface ProvenanceExportMeta {

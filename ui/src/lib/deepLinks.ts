@@ -296,6 +296,8 @@ const LAB_ALIAS_MAP: Readonly<Record<string, string>> = {
   agama: 'agama',
   'agama-toolkit': 'agama',
   'agama-studio': 'agama',
+  'upstream-rt': 'upstream-rt',
+  'upstream-rt-workbench': 'upstream-rt',
 };
 
 export interface ParsedDeepLinkParams {

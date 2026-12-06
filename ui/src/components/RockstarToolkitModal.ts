@@ -1143,6 +1143,7 @@ export class RockstarToolkitModal {
       activeMode: this.activeEngineMode,
       upstreamInstalled,
       upstreamVersion: ver,
+      upstreamPrefix: 'Real Upstream',
     });
   }
 

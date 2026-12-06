@@ -23,6 +23,7 @@ import {
   sanitizeSpectraControlsImport,
   sanitizeTransferImport,
 } from './mainLifecycleGuards';
+import { setObservedRedshift } from './observatories';
 import { requestLayerResync } from './layerSync';
 import {
   applyWorkspaceSession,
@@ -65,13 +66,39 @@ export async function handleImportSessionAction(
   }
 
   if (Array.isArray(session.favorites)) {
-    writeFavoriteIds(session.favorites.filter((x): x is string => typeof x === 'string'));
+    const boundedFavorites: string[] = [];
+    const seenFavs = new Set<string>();
+    for (const item of session.favorites) {
+      if (typeof item !== 'string') continue;
+      const clean = item.trim().slice(0, 128);
+      if (!clean || seenFavs.has(clean)) continue;
+      seenFavs.add(clean);
+      boundedFavorites.push(clean);
+      if (boundedFavorites.length >= 256) break;
+    }
+    writeFavoriteIds(boundedFavorites);
   }
 
-  const allObjs = [...store.get().nativeSnapshots, ...CATALOG_OBJECTS];
   const reqObjId = typeof session.objectId === 'string' ? session.objectId.trim() : '';
   const reqScale =
     typeof session.scale === 'string' ? (session.scale.trim().toUpperCase() as ScaleId) : null;
+  const rawPinned = session.pinnedReference;
+  const reqRefId =
+    rawPinned && typeof rawPinned === 'object' && typeof (rawPinned as Record<string, unknown>).id === 'string'
+      ? ((rawPinned as Record<string, unknown>).id as string).trim()
+      : '';
+  const findAllObjs = () => [...store.get().nativeSnapshots, ...CATALOG_OBJECTS];
+  let allObjs = findAllObjs();
+  const hasObj = (id: string) =>
+    allObjs.some((o) => o.id === id || o.rawId === id);
+  if ((reqObjId && !hasObj(reqObjId)) || (reqRefId && !hasObj(reqRefId))) {
+    try {
+      await ensureFullCatalogLoaded();
+    } catch {
+      // Proceed with currently loaded objects if deferred catalog hydration fails.
+    }
+    allObjs = findAllObjs();
+  }
   let targetObj = reqObjId
     ? allObjs.find((o) => o.id === reqObjId || o.rawId === reqObjId) ?? null
     : null;
@@ -131,7 +158,6 @@ export async function handleImportSessionAction(
     });
   }
 
-  const rawPinned = session.pinnedReference;
   if (rawPinned === null) {
     clearPinnedRef();
   } else if (rawPinned && typeof rawPinned === 'object') {
@@ -163,6 +189,7 @@ export async function handleImportSessionAction(
 export interface ProjectBundleDispatcherHost {
   spectra: SpectraPane;
   isAdaptiveLodOpen: () => boolean;
+  setAdaptiveLodOpen?: (open: boolean) => void;
   setUiMode: (mode: UiMode, opts?: { silentToast?: boolean }) => void;
   applyLayerFromParam: (rawLayer: string) => void;
   applyPaletteFromParam: (rawPalette: string) => void;
@@ -172,7 +199,7 @@ export interface ProjectBundleDispatcherHost {
 
 export function createProjectBundleHandlers(host: ProjectBundleDispatcherHost): {
   captureCurrentBundle: () => CgsProjectBundle;
-  applyProjectBundle: (bundle: CgsProjectBundle, opts?: { openLab?: boolean }) => void;
+  applyProjectBundle: (bundle: CgsProjectBundle, opts?: { openLab?: boolean }) => Promise<void>;
   captureWorkspaceSession: () => WorkspaceSessionBundleV1;
   applyWorkspaceSession: (session: WorkspaceSessionBundleV1) => Promise<WorkspaceSessionRestoreSummary>;
 } {
@@ -208,7 +235,7 @@ export function createProjectBundleHandlers(host: ProjectBundleDispatcherHost): 
       viewport: {
         layer: st.activeField,
         palette: st.transfer.colormap,
-        stretch: 'log',
+        stretch: st.transfer.stretch ?? 'log',
         azimuth_deg: Number(st.ray.azimuthDeg.toFixed(2)),
         elevation_deg: Number((90 - st.ray.inclinationDeg).toFixed(2)),
         zoom_kpc: zoomKpc,
@@ -229,7 +256,7 @@ export function createProjectBundleHandlers(host: ProjectBundleDispatcherHost): 
     };
   };
 
-  const applyProjectBundle = (bundle: CgsProjectBundle, opts?: { openLab?: boolean }) => {
+  const applyProjectBundle = async (bundle: CgsProjectBundle, opts?: { openLab?: boolean }): Promise<void> => {
     if (!bundle || typeof bundle !== 'object') return;
     const modeRaw = typeof bundle.ui_mode === 'string' ? bundle.ui_mode.trim().toLowerCase() : '';
     if (modeRaw === 'explorer' || modeRaw === 'research') {
@@ -242,15 +269,22 @@ export function createProjectBundleHandlers(host: ProjectBundleDispatcherHost): 
 
     const dsId = typeof bundle.dataset?.id === 'string' ? bundle.dataset.id.trim() : '';
     if (dsId) {
-      const allObjs = [...store.get().nativeSnapshots, ...CATALOG_OBJECTS];
-      const targetObj =
-        allObjs.find((o) => o.id === dsId) ??
-        allObjs.find((o) => o.id.toLowerCase() === dsId.toLowerCase()) ??
-        allObjs.find((o) => o.rawId?.toLowerCase() === dsId.toLowerCase()) ??
-        null;
+      let targetObj = resolveSessionObject(dsId);
+      if (!targetObj) {
+        try {
+          await ensureFullCatalogLoaded();
+        } catch {
+          // Proceed with loaded objects if deferred catalog hydration fails.
+        }
+        targetObj = resolveSessionObject(dsId);
+      }
       if (targetObj && targetObj.id !== store.get().activeObject.id) {
         store.selectObject(targetObj);
       }
+    }
+
+    if (typeof bundle.dataset?.redshift === 'number' && Number.isFinite(bundle.dataset.redshift)) {
+      setObservedRedshift(Math.max(0, Math.min(30, bundle.dataset.redshift)));
     }
 
     if (typeof bundle.viewport?.layer === 'string') {
@@ -260,8 +294,30 @@ export function createProjectBundleHandlers(host: ProjectBundleDispatcherHost): 
       host.applyPaletteFromParam(bundle.viewport.palette);
     }
 
+    const rawStretch =
+      typeof bundle.viewport?.stretch === 'string'
+        ? bundle.viewport.stretch.trim().toLowerCase()
+        : '';
+    if (rawStretch === 'log' || rawStretch === 'asinh' || rawStretch === 'linear' || rawStretch === 'sqrt') {
+      store.updateTransfer({ stretch: rawStretch });
+    }
+
     const objNow = store.get().activeObject;
-    const halfBoxKpc = Math.max(1e-6, objNow.boxSize * 0.5 * unitToKpcFactor(objNow.unit));
+    const toKpc = Math.max(1e-9, unitToKpcFactor(objNow.unit));
+    const halfBoxKpc = Math.max(1e-6, objNow.boxSize * 0.5 * toKpc);
+    if (
+      typeof bundle.viewport?.zoom_kpc === 'number' &&
+      Number.isFinite(bundle.viewport.zoom_kpc) &&
+      bundle.viewport.zoom_kpc > 0
+    ) {
+      const maxHalfExtent = Math.max(1e-6, objNow.boxSize * 0.5);
+      const zoomHalfExtent = Math.max(1e-6, Math.min(maxHalfExtent, bundle.viewport.zoom_kpc / toKpc));
+      store.patch({ zoomHalfExtent });
+    }
+    if (typeof bundle.viewport?.adaptive_svo_enabled === 'boolean') {
+      host.setAdaptiveLodOpen?.(bundle.viewport.adaptive_svo_enabled);
+    }
+
     const { sightlineEnabled, rayPatch } = sanitizeProjectBundleRay(bundle, halfBoxKpc);
     if (typeof sightlineEnabled === 'boolean') {
       store.updateLayers({ sightline: sightlineEnabled });

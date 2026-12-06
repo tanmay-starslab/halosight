@@ -1118,6 +1118,7 @@ export class RamsesToolkitModal {
       activeMode: this.activeEngineMode,
       upstreamInstalled,
       upstreamVersion: ver,
+      upstreamPrefix: 'Real Upstream',
     });
   }
 

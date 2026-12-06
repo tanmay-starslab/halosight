@@ -145,14 +145,14 @@ pub const ALLOWED_UPSTREAM_MODULES: &[&str] = &[
 
 /// Supported observational & simulation file extensions for `/api/upstream/browse`.
 pub const BROWSE_FILE_EXTENSIONS: &[&str] = &[
-    "h5", "hdf5", "athdf", "fits", "fit", "fts", "csv", "tsv", "dat", "txt",
+    "h5", "hdf5", "athdf", "fits", "fit", "fts", "csv", "tsv", "dat", "data", "txt",
 ];
 
 /// Supported local scientific dataset & parameter file extensions for `POST /api/upstream/run`
 /// `dataset_path` when pointing to a regular file (directories such as Enzo/RAMSES/Gadget
 /// snapshots are always permitted once root-confined).
 pub const SUPPORTED_UPSTREAM_FILE_EXTENSIONS: &[&str] = &[
-    "h5", "hdf5", "athdf", "fits", "fit", "fts", "csv", "tsv", "dat", "txt", "asc", "ascii", "in",
+    "h5", "hdf5", "athdf", "fits", "fit", "fts", "csv", "tsv", "dat", "data", "txt", "asc", "ascii", "in",
     "cfg", "toml", "yaml", "yml", "ini", "param", "feedme", "json", "npz", "npy",
 ];
 

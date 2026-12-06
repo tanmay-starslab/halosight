@@ -931,6 +931,7 @@ export class HaloxToolkitModal {
       activeMode: this.activeEngineMode,
       upstreamInstalled: installed,
       upstreamVersion: this.upstreamVersion ?? this.bridgeStatus?.halox_version ?? null,
+      upstreamPrefix: 'Real Upstream',
     });
   }
 
