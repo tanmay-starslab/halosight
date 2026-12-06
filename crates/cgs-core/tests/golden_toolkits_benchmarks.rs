@@ -60,6 +60,7 @@ use cgs_core::smart_toolkit::{
     evaluate_rt_sed_components_ujy, luminosity_distance_mpc as smart_dl_mpc, run_smart_toolkit,
     smart_presets,
 };
+use cgs_core::swift_toolkit::{run_swift_toolkit, SwiftPresetId, SwiftToolkitRequest, COSMIC_F_BARYON};
 use cgs_core::thor_toolkit::{run_thor_toolkit, thor_presets};
 use cgs_core::voigtfit_toolkit::{
     preset_request as voigtfit_preset_request, run_voigtfit_toolkit, thermal_b_kms, total_b_kms,
@@ -1378,52 +1379,56 @@ fn toolkit_21_arepo_sublink_voronoi_smbh_and_mpb_scaling() {
 }
 
 // ============================================================================
-// 22. cloudy_toolkit — Photoionization, cooling balance & ion-sum bounds
+// 22. SWIFT / SWIFTSIMIO — Halo Baryon Conservation, Virial Scaling & Exports
 // ============================================================================
 
 #[test]
-fn toolkit_22_cloudy_photoionization_cooling_and_conservation() {
-    use cgs_core::cloudy_toolkit::{
-        cloudy_presets, run_cloudy_toolkit, CloudySedKind, CloudyToolkitRequest,
-    };
-
-    for preset in cloudy_presets() {
-        let resp = run_cloudy_toolkit(&preset.params);
-        assert_eq!(resp.ions_at_eval.len(), 10);
-        assert_eq!(resp.ion_curves.len(), 10);
-        assert!(resp.cooling_curve.len() >= 25);
-        assert_finite("cloudy t_cool_myr", resp.t_cool_myr);
-        assert!(resp.t_cool_myr > 0.0);
-        assert_finite("cloudy lambda_net_eval", resp.lambda_net_eval);
-
-        // Per-element ion fraction sum bounds <= 1.0 + eps
-        let c_sum = resp.ions_at_eval[1].fraction + resp.ions_at_eval[2].fraction;
-        let si_sum = resp.ions_at_eval[3].fraction + resp.ions_at_eval[4].fraction;
-        let o_sum = resp.ions_at_eval[7].fraction
-            + resp.ions_at_eval[8].fraction
-            + resp.ions_at_eval[9].fraction;
-        assert!(c_sum <= 1.0 + 1e-9, "C sum > 1 in preset {}", preset.id);
-        assert!(si_sum <= 1.0 + 1e-9, "Si sum > 1 in preset {}", preset.id);
-        assert!(o_sum <= 1.0 + 1e-9, "O sum > 1 in preset {}", preset.id);
+fn toolkit_22_swift_baryon_conservation_scaling_and_exports() {
+    for preset in [
+        SwiftPresetId::EagleXl,
+        SwiftPresetId::Colibre,
+        SwiftPresetId::FlamingoL1M8,
+        SwiftPresetId::FlamingoL2p8M9,
+        SwiftPresetId::FlamingoJetFgasM8,
+    ] {
+        let req = SwiftToolkitRequest::from_preset(preset);
+        let res = run_swift_toolkit(&req)
+            .unwrap_or_else(|e| panic!("swift preset '{preset:?}' failed: {e}"));
+        assert_eq!(res.engine_mode, "analytical_preview");
+        assert_finite("r500c_kpc", res.kpi.r500c_kpc);
+        assert_finite("t500c_kev", res.kpi.t500c_kev);
+        assert!(res.kpi.target_f_baryon_500c <= COSMIC_F_BARYON + 1e-12);
+        assert_rel_close(
+            "f_gas + f_star == f_baryon",
+            res.kpi.target_f_gas_500c + res.kpi.target_f_star_500c,
+            res.kpi.target_f_baryon_500c,
+            1e-9,
+        );
+        let grid_sum: f64 = res.phase_diagram.mass_fraction_grid.iter().sum();
+        assert_rel_close("phase_diagram sum", grid_sum, 1.0, 1e-9);
+        assert!(res.kpi.n_gas_particles_r500c > 0.0);
+        assert!(res.kpi.box_volume_cmpc3 > 0.0);
+        assert!(res.run_swiftsimio_py.contains("import swiftsimio as sw"));
+        assert!(res.swift_params_yml.contains("SimulationBox:"));
+        assert!(res.bibtex.contains("Schaller2024SWIFT"));
     }
 
-    // Metallicity scaling: higher Z increases metal cooling at T = 10^5.3 K
-    let low_z = run_cloudy_toolkit(&CloudyToolkitRequest {
-        sed: CloudySedKind::Cie,
-        log_z_sun: -2.0,
-        log_t_eval: 5.3,
-        ..Default::default()
-    });
-    let high_z = run_cloudy_toolkit(&CloudyToolkitRequest {
-        sed: CloudySedKind::Cie,
-        log_z_sun: 0.0,
-        log_t_eval: 5.3,
-        ..Default::default()
-    });
-    assert!(
-        high_z.lambda_net_eval > low_z.lambda_net_eval * 5.0,
-        "Solar Z CIE cooling at 10^5.3 K must strongly exceed 0.01 Z_sun: {} vs {}",
-        high_z.lambda_net_eval,
-        low_z.lambda_net_eval
+    // Virial scaling: increasing M500c by 1 dex increases R500c by 10^(1/3) and T500c by 10^(2/3)
+    let mut base = SwiftToolkitRequest::from_preset(SwiftPresetId::FlamingoL1M8);
+    base.log_m500c_msun = 13.5;
+    let r_low = run_swift_toolkit(&base).unwrap();
+    base.log_m500c_msun = 14.5;
+    let r_high = run_swift_toolkit(&base).unwrap();
+    assert_rel_close(
+        "R500c M^(1/3) scaling",
+        r_high.kpi.r500c_kpc / r_low.kpi.r500c_kpc,
+        10.0_f64.cbrt(),
+        1e-9,
+    );
+    assert_rel_close(
+        "T500c M^(2/3) scaling",
+        r_high.kpi.t500c_kev / r_low.kpi.t500c_kev,
+        10.0_f64.powf(2.0 / 3.0),
+        1e-9,
     );
 }

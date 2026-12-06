@@ -95,6 +95,103 @@ fn is_extensionless_enzo_param_name(path: &Path) -> bool {
         && bytes[2..].iter().all(u8::is_ascii_digit)
 }
 
+fn is_supported_amryt_snapshot_dir(dir: &Path) -> bool {
+    if cgs_core::io::multifile::detect_amr_output(dir).is_some() {
+        return true;
+    }
+    if dir.join("Header").is_file() && dir.join("Level_0").is_dir() {
+        return true;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let ep = entry.path();
+        if !ep.is_file() {
+            continue;
+        }
+        let ext = ep.extension().and_then(|s| s.to_str()).unwrap_or("");
+        if ext.eq_ignore_ascii_case("athdf") {
+            return true;
+        }
+        if cgs_core::universal_import::is_numeric_shard_extension(ext)
+            && cgs_core::universal_import::is_gadget2_binary_file(&ep)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn verify_dir_tree_within_roots(
+    root: &Path,
+    allowed_roots: &[PathBuf],
+) -> Result<(), UniversalImportError> {
+    const MAX_ENTRIES: usize = 4096;
+    let mut visited = 0usize;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = std::fs::read_dir(&dir).map_err(|e| {
+            UniversalImportError::InvalidFormat(format!(
+                "Cannot inspect snapshot directory '{}': {e}",
+                sanitized_file_label(&dir)
+            ))
+        })?;
+        for entry in entries.flatten() {
+            visited += 1;
+            if visited > MAX_ENTRIES {
+                return Ok(());
+            }
+            let ep = entry.path();
+            let canon = std::fs::canonicalize(&ep).map_err(|e| {
+                UniversalImportError::InvalidFormat(format!(
+                    "Cannot access snapshot entry '{}': {e}",
+                    sanitized_file_label(&ep)
+                ))
+            })?;
+            if !crate::security::is_within_allowed_roots(&canon, allowed_roots) {
+                return Err(UniversalImportError::InvalidFormat(format!(
+                    "Snapshot entry '{}' is outside allowed data roots",
+                    sanitized_file_label(&ep)
+                )));
+            }
+            if canon.is_dir() {
+                stack.push(canon);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_numeric_siblings_within_roots(
+    canonical: &Path,
+    allowed_roots: &[PathBuf],
+) -> Result<(), UniversalImportError> {
+    let Some(parent) = canonical.parent() else {
+        return Ok(());
+    };
+    let Some(stem) = canonical.file_stem().and_then(|s| s.to_str()) else {
+        return Ok(());
+    };
+    let prefix = format!("{stem}.");
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        let ep = entry.path();
+        let Some(name) = ep.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Some(suffix) = name.strip_prefix(&prefix) else {
+            continue;
+        };
+        if cgs_core::universal_import::is_numeric_shard_extension(suffix) {
+            validate_confined_regular_file(&ep, "Snapshot shard", allowed_roots)?;
+        }
+    }
+    Ok(())
+}
+
 fn validate_confined_regular_file(
     path: &Path,
     label: &str,
@@ -281,8 +378,9 @@ pub(crate) fn validate_import_path_with_roots(
         ))
     })?;
     if meta.is_dir() {
-        // Accept multi-file HDF5 shard directories (e.g. `snapdir_099/`) or native Enzo/RAMSES AMR
-        // directories only when every resolved file is a regular file confined within `allowed_roots`.
+        // Accept multi-file HDF5 shard directories (`snapdir_099/`) or supported AmrYt snapshot
+        // directories (multi-file Gadget binaries, AMReX, RAMSES, Enzo) only when every
+        // resolved shard/entry is confined within `allowed_roots`.
         let shard_set = cgs_core::io::resolve_snapshot_shards(&canonical).map_err(|_| {
             UniversalImportError::InvalidFormat(format!(
                 "Import path '{}' must be a regular file or valid multi-file snapshot directory",
@@ -300,9 +398,13 @@ pub(crate) fn validate_import_path_with_roots(
                 validate_confined_amr_output(&amr_file, Some(&canonical), allowed_roots)?;
                 return Ok(canonical);
             }
+            if is_supported_amryt_snapshot_dir(&canonical) {
+                verify_dir_tree_within_roots(&canonical, allowed_roots)?;
+                return Ok(canonical);
+            }
         }
         return Err(UniversalImportError::InvalidFormat(format!(
-            "Import directory '{}' must contain HDF5 snapshot shards or a supported AMR output",
+            "Import directory '{}' must contain HDF5 snapshot shards or a supported AMR/multi-file snapshot",
             sanitized_file_label(&canonical)
         )));
     }
@@ -315,11 +417,16 @@ pub(crate) fn validate_import_path_with_roots(
 
     let native_enzo_param = cgs_core::io::detect_enzo_param_file(&canonical);
     let ext = canonical.extension().and_then(|s| s.to_str()).unwrap_or("");
-    if !ALLOWED_IMPORT_EXTS
+    let is_ext_allowed = ALLOWED_IMPORT_EXTS
         .iter()
-        .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+        .any(|allowed| ext.eq_ignore_ascii_case(allowed));
+    let is_gadget_bin = (ext.is_empty()
+        || cgs_core::universal_import::is_numeric_shard_extension(ext))
+        && cgs_core::universal_import::is_gadget2_binary_file(&canonical);
+    if !is_ext_allowed
         && !is_extensionless_enzo_param_name(&canonical)
         && native_enzo_param.is_none()
+        && !is_gadget_bin
     {
         let ext_desc = if ext.is_empty() {
             "(none)".to_string()
@@ -330,6 +437,9 @@ pub(crate) fn validate_import_path_with_roots(
             "Unsupported import file extension '{ext_desc}' for '{}'",
             sanitized_file_label(&canonical)
         )));
+    }
+    if is_gadget_bin && cgs_core::universal_import::is_numeric_shard_extension(ext) {
+        verify_numeric_siblings_within_roots(&canonical, allowed_roots)?;
     }
 
     if let Some(amr_file) = native_enzo_param {
@@ -1704,6 +1814,95 @@ mod tests {
             super::validate_import_path_with_roots(&snapdir.to_string_lossy(), &roots).is_ok(),
             "snapdir_099 with HDF5 shards must be accepted"
         );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_validate_import_path_accepts_gadget_binary_shards_dir_and_extensionless() {
+        let base = std::env::temp_dir().join(format!("cgs-r22-gadget-bin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let allowed = base.join("allowed");
+        let outside = base.join("outside");
+        let multi_dir = allowed.join("gadget_multi");
+        let empty_dir = allowed.join("not_a_snapshot_dir");
+        std::fs::create_dir_all(&multi_dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        std::fs::write(empty_dir.join("notes.txt"), "not a snapshot").unwrap();
+        let roots = vec![std::fs::canonicalize(&allowed).unwrap()];
+
+        // Minimal valid 264-byte Gadget-2 Type-1 header block (LE 256 ... 256)
+        let mut gadget_hdr = Vec::with_capacity(264);
+        gadget_hdr.extend_from_slice(&256u32.to_le_bytes());
+        gadget_hdr.extend_from_slice(&[0u8; 256]);
+        gadget_hdr.extend_from_slice(&256u32.to_le_bytes());
+
+        let shard0 = multi_dir.join("snapshot_000.0");
+        let shard1 = multi_dir.join("snapshot_000.1");
+        let single_extless = allowed.join("snapshot_050");
+        let arbitrary_extless = allowed.join("README");
+        std::fs::write(&shard0, &gadget_hdr).unwrap();
+        std::fs::write(&shard1, &gadget_hdr).unwrap();
+        std::fs::write(&single_extless, &gadget_hdr).unwrap();
+        std::fs::write(&arbitrary_extless, b"plain text readme").unwrap();
+
+        assert!(
+            super::validate_import_path_with_roots(&shard0.to_string_lossy(), &roots).is_ok(),
+            "multi-file Gadget binary shard .0 must be accepted"
+        );
+        assert!(
+            super::validate_import_path_with_roots(&multi_dir.to_string_lossy(), &roots).is_ok(),
+            "multi-file Gadget binary directory must be accepted"
+        );
+        assert!(
+            super::validate_import_path_with_roots(&single_extless.to_string_lossy(), &roots).is_ok(),
+            "extensionless Gadget binary file must be accepted"
+        );
+        assert!(
+            cgs_core::universal_import::is_native_snapshot_path(&shard0),
+            "multi-file Gadget shard .0 must route through native snapshot loader"
+        );
+        assert!(
+            cgs_core::universal_import::is_native_snapshot_path(&multi_dir),
+            "multi-file Gadget directory must route through native snapshot loader"
+        );
+        assert!(
+            super::validate_import_path_with_roots(&arbitrary_extless.to_string_lossy(), &roots).is_err(),
+            "arbitrary extensionless file must still be rejected"
+        );
+        assert!(
+            super::validate_import_path_with_roots(&empty_dir.to_string_lossy(), &roots).is_err(),
+            "non-snapshot directory must still be rejected"
+        );
+
+        #[cfg(unix)]
+        {
+            let outside_shard = outside.join("secret.bin");
+            std::fs::write(&outside_shard, &gadget_hdr).unwrap();
+            let escape_dir = allowed.join("escape_gadget_dir");
+            std::fs::create_dir_all(&escape_dir).unwrap();
+            std::fs::write(escape_dir.join("snapshot_000.0"), &gadget_hdr).unwrap();
+            std::os::unix::fs::symlink(&outside_shard, escape_dir.join("snapshot_000.1")).unwrap();
+            let err_shard = super::validate_import_path_with_roots(
+                &escape_dir.join("snapshot_000.0").to_string_lossy(),
+                &roots,
+            )
+            .unwrap_err();
+            assert!(
+                err_shard.to_string().contains("outside allowed data roots"),
+                "{err_shard}"
+            );
+            let err_dir = super::validate_import_path_with_roots(
+                &escape_dir.to_string_lossy(),
+                &roots,
+            )
+            .unwrap_err();
+            assert!(
+                err_dir.to_string().contains("outside allowed data roots"),
+                "{err_dir}"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&base);
     }

@@ -1007,3 +1007,168 @@ def test_galapy_runs_real_upstream_gxy_and_falls_back_without_db(monkeypatch: py
     assert out_fb["engine_mode"] == "analytical_preview"
     assert "GalaPy" in (out_fb["fallback_reason"] or "")
 
+
+def test_ppxf_upstream_dispatch_and_photometry_grizli_fallback_reasons(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify pPXF executes upstream on 1D spectra, and pPXF/grizli set honest fallback_reason on photometry."""
+    import types
+    import numpy as np
+
+    calls = {"log_rebin": 0, "ppxf": 0}
+
+    class FakePPXF:
+        def __init__(self, templates, galaxy, noise, velscale, start, **kwargs):
+            calls["ppxf"] += 1
+            self.sol = [120.0, 145.0]
+            self.error = [18.0, 12.0]
+            self.bestfit = np.asarray(galaxy, dtype=float) * 0.98
+            self.chi2 = 1.12
+
+    def fake_log_rebin(lam_range, spec):
+        calls["log_rebin"] += 1
+        arr = np.asarray(spec, dtype=float)
+        log_lam = np.linspace(np.log(lam_range[0]), np.log(lam_range[1]), len(arr))
+        return arr, log_lam, 70.0
+
+    fake_ppxf_pkg = types.ModuleType("ppxf")
+    fake_ppxf_pkg.__version__ = "9.1.0-fake"
+    fake_ppxf_mod = types.ModuleType("ppxf.ppxf")
+    fake_ppxf_mod.ppxf = FakePPXF
+    fake_ppxf_util = types.ModuleType("ppxf.ppxf_util")
+    fake_ppxf_util.log_rebin = fake_log_rebin
+    fake_grizli = types.ModuleType("grizli")
+    fake_grizli.__version__ = "1.9.0-fake"
+
+    monkeypatch.setitem(sys.modules, "ppxf", fake_ppxf_pkg)
+    monkeypatch.setitem(sys.modules, "ppxf.ppxf", fake_ppxf_mod)
+    monkeypatch.setitem(sys.modules, "ppxf.ppxf_util", fake_ppxf_util)
+    monkeypatch.setitem(sys.modules, "grizli", fake_grizli)
+
+    mod = _load_worker_module()
+    spec_pts = [
+        {"label": f"ch_{i}", "wave_um": 0.7 + i * 0.08, "flux_ujy": 0.4 + 0.01 * i, "err_ujy": 0.03}
+        for i in range(24)
+    ]
+    out_spec = mod.handle_run(
+        {
+            "engine": "ppxf",
+            "data_kind": "spectrum_1d",
+            "points": spec_pts,
+            "priors": {"z": [1.0, 3.0]},
+        }
+    )
+    json.dumps(out_spec, allow_nan=False)
+    assert out_spec["engine"] == "ppxf"
+    assert out_spec["engine_mode"] == "upstream"
+    assert out_spec["engine_version"] == "9.1.0-fake"
+    assert out_spec["fallback_reason"] is None
+    assert calls["ppxf"] == 1 and calls["log_rebin"] >= 2
+
+    # pPXF on broadband photometry must fall back with an explicit fallback_reason
+    phot_pts = [
+        {"label": "F115W", "wave_um": 1.154, "flux_ujy": 0.25, "err_ujy": 0.02},
+        {"label": "F200W", "wave_um": 1.989, "flux_ujy": 0.45, "err_ujy": 0.03},
+        {"label": "F356W", "wave_um": 3.568, "flux_ujy": 0.65, "err_ujy": 0.04},
+    ]
+    out_phot = mod.handle_run(
+        {
+            "engine": "ppxf",
+            "data_kind": "photometry",
+            "points": phot_pts,
+            "n_walkers": 10,
+            "n_steps": 40,
+            "seed": 5,
+        }
+    )
+    assert out_phot["engine_mode"] == "analytical_preview"
+    assert "1D spectrum" in (out_phot["fallback_reason"] or "")
+
+    # grizli installed on 1D/broadband data must also set an explicit fallback_reason
+    out_grizli = mod.handle_run(
+        {
+            "engine": "grizli",
+            "data_kind": "photometry",
+            "points": phot_pts,
+            "n_walkers": 10,
+            "n_steps": 40,
+            "seed": 5,
+        }
+    )
+    assert out_grizli["engine_mode"] == "analytical_preview"
+    assert "grizli" in (out_grizli["fallback_reason"] or "").lower()
+
+
+def test_nautilus_sampler_and_null_muv_tolerance(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Verify nautilus is invoked in _run_posterior_sampler/handle_run and _compute_muv_from_curve handles out-of-range wavelengths."""
+    import types
+    import numpy as np
+
+    calls = {"run": 0}
+
+    class FakePrior:
+        def __init__(self):
+            self.params = []
+
+        def add_parameter(self, name, dist):
+            self.params.append((name, dist))
+
+    class FakeSampler:
+        def __init__(self, prior, logl, n_live=50, seed=None):
+            self.prior = prior
+            self.logl = logl
+            self.log_z = -4.2
+
+        def run(self, verbose=False):
+            calls["run"] += 1
+            # Evaluate logl at midpoint of each prior to verify dict interface
+            mid = {name: 0.5 * (lo + hi) for name, (lo, hi) in self.prior.params}
+            self.logl(mid)
+
+        def posterior(self, equal_weight=False):
+            pts = np.array(
+                [
+                    [2.0 + 0.01 * i, 9.5, 0.3, -0.5, -0.3]
+                    for i in range(40)
+                ],
+                dtype=float,
+            )
+            logw = np.full(len(pts), -np.log(len(pts)), dtype=float)
+            logl = np.linspace(-6.0, -3.5, len(pts))
+            return pts, logw, logl
+
+    fake_nautilus = types.ModuleType("nautilus")
+    fake_nautilus.__version__ = "1.0.4-fake"
+    fake_nautilus.Prior = FakePrior
+    fake_nautilus.Sampler = FakeSampler
+    monkeypatch.setitem(sys.modules, "nautilus", fake_nautilus)
+
+    mod = _load_worker_module()
+    pts = [
+        {"label": "F115W", "wave_um": 1.154, "flux_ujy": 0.25, "err_ujy": 0.02},
+        {"label": "F200W", "wave_um": 1.989, "flux_ujy": 0.45, "err_ujy": 0.03},
+        {"label": "F356W", "wave_um": 3.568, "flux_ujy": 0.65, "err_ujy": 0.04},
+    ]
+    out = mod.handle_run(
+        {
+            "engine": "prospector",
+            "sampler": "nautilus",
+            "force_analytical_preview": True,
+            "points": pts,
+            "n_walkers": 10,
+            "n_steps": 40,
+            "seed": 11,
+        }
+    )
+    assert calls["run"] == 1
+    assert out["sampler_used"] == "nautilus"
+    assert out["sampler_version"] == "1.0.4-fake"
+
+    # _compute_muv_from_curve returns None when 0.15*(1+z) is outside the SED wavelength range
+    nir_only_curve = [
+        {"wave_um": 3.0, "model_ujy": 1.0, "continuum_ujy": 1.0},
+        {"wave_um": 5.0, "model_ujy": 1.2, "continuum_ujy": 1.2},
+    ]
+    assert mod._compute_muv_from_curve(0.5, nir_only_curve) is None
+
+

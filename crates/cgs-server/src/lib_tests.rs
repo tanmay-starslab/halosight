@@ -4029,6 +4029,7 @@ use std::io::Read;
             ("eagle", SimCodeKind::Eagle),
             ("swift", SimCodeKind::Swift),
             ("ramses", SimCodeKind::RamsesAmr),
+            ("gadget4", SimCodeKind::Gadget4),
         ] {
             let h5_path = tmp_dir.join(format!("{flavor}.hdf5"));
             let status = std::process::Command::new(&python)

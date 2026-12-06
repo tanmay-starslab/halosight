@@ -50,12 +50,14 @@ pub const UPSTREAM_EXEC_BACKENDS: &[&str] = &[
     "rebound",
     "cloudy",
     "pyneb",
+    "powderday",
     "radmc3d",
     "radex",
     "agama",
     "gala",
     "galpy",
     "colossus",
+    "halox",
     "halotools",
     "pyigm",
     "camb-class",
@@ -697,6 +699,14 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
                         format!("Build {id} binary from upstream source"),
                     ),
                 }
+            } else if *id == "powderday" {
+                (
+                    None,
+                    pip_package.clone(),
+                    "pip install git+https://github.com/dnarayanan/powderday.git fsps hyperion".to_string(),
+                    "pip install --upgrade git+https://github.com/dnarayanan/powderday.git fsps hyperion".to_string(),
+                    "pip install git+https://github.com/dnarayanan/powderday.git fsps hyperion".to_string(),
+                )
             } else if *id == "smart" {
                 (
                     None,

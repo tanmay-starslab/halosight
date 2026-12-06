@@ -32,6 +32,7 @@ export type RtSimToolkitSlug =
   | 'skirt'
   | 'radmc3d'
   | 'rascas'
+  | 'powderday'
   | 'arepo-sublink'
   | 'gizmo-fire';
 
@@ -94,6 +95,7 @@ export const TOOLKIT_UPLOAD_ACCEPT: Record<RtSimToolkitSlug, string> = {
   skirt: '.ski,.inp,.csv,.tsv,.dat,.txt,.fits,.fit,.fits.gz,.hdf5,.h5',
   radmc3d: '.inp,.ski,.csv,.tsv,.dat,.txt,.fits,.fit,.fits.gz,.hdf5,.h5',
   rascas: '.cfg,.nml,.in,.fits,.fit,.fits.gz,.hdf5,.h5,.csv,.tsv,.dat,.txt',
+  powderday: '.hdf5,.h5,.fits,.fit,.fits.gz,.csv,.tsv,.dat,.txt',
   'arepo-sublink': '.hdf5,.h5,.txt,.param,.par,.csv,.tsv,.dat,.fits,.fit',
   'gizmo-fire': '.hdf5,.h5,.csv,.tsv,.dat,.txt,.fits,.fit,.fits.gz',
 };
