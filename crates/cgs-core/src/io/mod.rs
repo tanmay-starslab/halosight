@@ -18,8 +18,8 @@ pub mod temet_spectra;
 pub mod trident;
 
 pub use brick_index::{
-    morton3_decode, morton3_encode, morton3_from_pos, BrickDirectory, SpatialBrick, CGS_IDX_MAGIC,
-    CGS_IDX_VERSION, MORTON3_MAX_COORD,
+    morton3_decode, morton3_encode, morton3_from_pos, BrickDirectory, ShardFingerprint,
+    SpatialBrick, CGS_IDX_MAGIC, CGS_IDX_VERSION, CGS_IDX_VERSION_V1, MORTON3_MAX_COORD,
 };
 pub use fits_loader::{
     inspect_fits_header, load_fits_cube, parse_fits_cube_from_bytes,
@@ -31,10 +31,15 @@ pub use fits_writer::{
 };
 pub use ifu::{IfuCube, IfuMetadata, MomentMaps, SpaxelSpectrum, SpectralAxis};
 pub use multifile::{
-    filter_snapshot_subvolume, find_sidecar_index, load_hdf5_subvolume, load_multifile_subvolume,
-    periodic_delta, periodic_displacement, periodic_dist_sq, plan_brick_index_culling,
-    resolve_snapshot_shards, BrickCullPlan, FileFormat, SnapshotShardSet, StreamingLoadStats,
-    SubvolumeChunkAccumulator, SubvolumeFilter, DEFAULT_STREAM_CHUNK_CELLS,
+    attach_brick_cull_args, build_brick_directory_from_snapshot, build_sidecar_index,
+    canonical_sidecar_index_path, collect_shard_fingerprints, filter_snapshot_subvolume,
+    filter_snapshot_subvolume_with_bbox, find_sidecar_index, load_hdf5_subvolume,
+    load_multifile_subvolume, load_multifile_subvolume_with_bbox, periodic_delta,
+    periodic_displacement, periodic_dist_sq, plan_brick_index_culling,
+    plan_brick_index_culling_for_bbox, resolve_snapshot_shards, write_sidecar_index_for_shard_set,
+    BrickCullPlan, ElementAbundancesChunk, FileFormat, SnapshotShardSet, StreamingLoadStats,
+    SubvolumeChunkAccumulator, SubvolumeFilter, TempBrickRangesFile, DEFAULT_STREAM_CHUNK_CELLS,
+    MAX_INLINE_BRICK_RANGES_BYTES,
 };
 pub use schema::{
     CanonicalField, DiscoveredField, FieldAliasTable, PartTypeCounts, ResolvedFieldMap,
