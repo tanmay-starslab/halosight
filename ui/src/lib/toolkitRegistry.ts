@@ -1577,7 +1577,7 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
 }`,
     nativeEngineLabel: 'Instant Rust RT-SED + Ensemble MCMC Core',
     externalCodeName: 'ch-var/SMART + emcee',
-    upstreamPackage: 'smart-astro',
+    upstreamPackage: 'smart',
     upstreamImportProbe: 'smart',
     minUpstreamVersion: '1.0.0',
     supportedInputExtensions: ['.fits', '.dat', '.csv'],
