@@ -1895,6 +1895,13 @@ fn is_supported_epoch_path(path: &Path) -> bool {
             .to_ascii_lowercase();
         return name.starts_with("snapdir");
     }
+    if path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("athdf"))
+    {
+        return true;
+    }
     matches!(
         FileFormat::from_path(path),
         FileFormat::Hdf5 | FileFormat::CgsSnap | FileFormat::Npz
@@ -1902,7 +1909,7 @@ fn is_supported_epoch_path(path: &Path) -> bool {
 }
 
 /// Resolve a list of local epoch paths or a directory / glob pattern (`dir_glob`) into candidate
-/// snapshot paths (`.hdf5`, `.h5`, `snapdir_*`, `.cgs-snap`, `.npz`).
+/// snapshot paths (`.hdf5`, `.h5`, `.athdf`, `snapdir_*`, `.cgs-snap`, `.npz`).
 pub fn discover_local_epoch_paths(
     paths: Option<&[String]>,
     dir_glob: Option<&str>,
@@ -1954,7 +1961,7 @@ pub fn discover_local_epoch_paths(
 
     if out.is_empty() {
         return Err(
-            "No supported snapshot epochs found (.hdf5, .h5, snapdir_*, .cgs-snap, .npz)"
+            "No supported snapshot epochs found (.hdf5, .h5, .athdf, snapdir_*, .cgs-snap, .npz)"
                 .to_string(),
         );
     }
@@ -2243,7 +2250,10 @@ impl TimeSeriesSession {
                     .map_err(|e| format!("Failed loading '{}': {e}", path.display()))?
             };
             let snap_num = infer_snap_num_from_path(path, i);
-            if snap.meta.redshift <= 0.0 && (0..99).contains(&snap_num) {
+            if snap.meta.format == SimFormat::ArepoTng
+                && snap.meta.redshift <= 0.0
+                && (0..99).contains(&snap_num)
+            {
                 snap.meta.redshift = tng_snap_to_redshift(snap_num);
             }
             let applied_center = if recenter_mpb {
@@ -2840,5 +2850,153 @@ mod tests {
         let ref_max = ref_data.iter().copied().fold(f32::NEG_INFINITY, f32::max);
         assert_eq!(interp.min_val, ref_min);
         assert_eq!(interp.max_val, ref_max);
+    }
+
+    #[test]
+    fn test_discover_local_epoch_paths_includes_athdf() {
+        let dir = std::env::temp_dir().join(format!(
+            "cgs-core-ts-athdf-discover-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let f0 = dir.join("disk.out1.00000.athdf");
+        let f1 = dir.join("disk.out1.00001.athdf");
+        let f2 = dir.join("disk.out1.00002.ATHDF");
+        std::fs::write(&f0, b"stub").unwrap();
+        std::fs::write(&f1, b"stub").unwrap();
+        std::fs::write(&f2, b"stub").unwrap();
+        std::fs::write(dir.join("athena_units.json"), b"{}").unwrap();
+        std::fs::write(dir.join("athinput.disk"), b"<mesh>").unwrap();
+
+        let found = discover_local_epoch_paths(None, Some(dir.to_str().unwrap()))
+            .expect("directory discovery must include .athdf files");
+        assert_eq!(found, vec![f0.clone(), f1.clone(), f2]);
+
+        let glob_pat = format!("{}/*.athdf", dir.display());
+        let glob_found = discover_local_epoch_paths(None, Some(&glob_pat))
+            .expect("glob discovery must match .athdf files");
+        assert_eq!(glob_found, vec![f0, f1]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_open_local_files_gates_tng_redshift_on_arepo_tng() {
+        let dir = std::env::temp_dir().join(format!(
+            "cgs-core-ts-redshift-gate-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let make_cgs_snap = |path: &Path, fmt: SimFormat| {
+            let mut snap = GasSnapshot::generate_synthetic_cgm(32, 7);
+            snap.meta.format = fmt;
+            snap.meta.redshift = 0.0;
+            let file = std::fs::File::create(path).unwrap();
+            snap.write_cgs1(file).unwrap();
+        };
+
+        let athena_path = dir.join("run_050.cgs-snap");
+        make_cgs_snap(&athena_path, SimFormat::AthenaPP);
+        let athena_req = TimeSeriesOpenRequest {
+            paths: Some(vec![athena_path.to_string_lossy().into_owned()]),
+            grid_size: Some(16),
+            recenter_mpb: Some(false),
+            ..Default::default()
+        };
+        let (athena_session, _) =
+            TimeSeriesSession::open(&athena_req).expect("open AthenaPP local epoch");
+        assert_eq!(athena_session.sequence.epochs.len(), 1);
+        assert_eq!(
+            athena_session.sequence.epochs[0].redshift, 0.0,
+            "non-cosmological AthenaPP run must not receive a TNG redshift"
+        );
+
+        let tng_path = dir.join("snap_050.cgs-snap");
+        make_cgs_snap(&tng_path, SimFormat::ArepoTng);
+        let tng_req = TimeSeriesOpenRequest {
+            paths: Some(vec![tng_path.to_string_lossy().into_owned()]),
+            grid_size: Some(16),
+            recenter_mpb: Some(false),
+            ..Default::default()
+        };
+        let (tng_session, _) =
+            TimeSeriesSession::open(&tng_req).expect("open ArepoTng local epoch");
+        assert_eq!(tng_session.sequence.epochs.len(), 1);
+        assert!(
+            (tng_session.sequence.epochs[0].redshift - tng_snap_to_redshift(50)).abs() < 1e-6,
+            "ArepoTng snapshot 50 with z=0 should map to TNG z={}",
+            tng_snap_to_redshift(50)
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_open_local_athdf_series_preserves_zero_redshift() {
+        let python = std::env::var("CGS_PYTHON")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "python3".to_string());
+        let has_yt = std::process::Command::new(&python)
+            .args(["-c", "import h5py, numpy, yt"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !has_yt {
+            return;
+        }
+
+        let dir = std::env::temp_dir().join(format!(
+            "cgs-core-ts-athdf-series-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let fixture_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/tests");
+        for (idx, t) in [(10, 0.25_f64), (20, 0.50_f64)] {
+            let p = dir.join(format!("blast.out1.{idx:05}.athdf"));
+            let status = std::process::Command::new(&python)
+                .args([
+                    "-c",
+                    "import sys; sys.path.insert(0, sys.argv[1]); from athdf_fixture import write_athdf; write_athdf(sys.argv[2], time=float(sys.argv[3]))",
+                    fixture_dir.to_str().unwrap(),
+                    p.to_str().unwrap(),
+                    &t.to_string(),
+                ])
+                .status()
+                .expect("write synthetic .athdf epoch");
+            assert!(status.success());
+        }
+        std::fs::write(
+            dir.join("athena_units.json"),
+            r#"{"length_unit":[1.0,"kpc"],"mass_unit":[1.0e6,"Msun"],"time_unit":[1.0,"Myr"]}"#,
+        )
+        .unwrap();
+
+        let req = TimeSeriesOpenRequest {
+            dir_glob: Some(dir.to_string_lossy().into_owned()),
+            grid_size: Some(16),
+            recenter_mpb: Some(false),
+            ..Default::default()
+        };
+        let (session, _) =
+            TimeSeriesSession::open(&req).expect("open synthetic .athdf time series");
+        assert_eq!(session.sequence.epochs.len(), 2);
+        assert_eq!(session.sequence.epochs[0].snap_num, 10);
+        assert_eq!(session.sequence.epochs[1].snap_num, 20);
+        for ep in &session.sequence.epochs {
+            assert_eq!(
+                ep.redshift, 0.0,
+                "Athena++ epoch {} must not receive a TNG redshift",
+                ep.snap_num
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
