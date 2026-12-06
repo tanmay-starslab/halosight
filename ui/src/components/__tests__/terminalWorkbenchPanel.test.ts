@@ -12,6 +12,7 @@ import {
   navigateWorkbenchHistory,
   parseAnsiSegments,
   renderAnsiToHtml,
+  shellQuotePosixPath,
   stripAnsiPlainText,
 } from '../TerminalWorkbenchPanel';
 import { configureEmbeddedServer } from '../../api/client';
@@ -562,6 +563,200 @@ describe('TerminalWorkbenchPanel (Phase C1 Interactive Science Terminal Workbenc
       const interrupted = await panel.interruptActiveCommand();
       assert.equal(interrupted, false);
       assert.equal(interruptPosted, false);
+      panel.destroy();
+    } finally {
+      (globalThis as Record<string, unknown>).document = prevDocument;
+    }
+  });
+
+  it('POSIX-single-quotes breadcrumb cd commands to prevent shell expansion and injection', async () => {
+    assert.equal(shellQuotePosixPath('/tmp/dir"$(id)'), `'/tmp/dir"$(id)'`);
+    assert.equal(shellQuotePosixPath("/tmp/o'brien"), `'/tmp/o'\\''brien'`);
+
+    class MiniEl {
+      tagName: string;
+      className = '';
+      textContent = '';
+      innerHTML = '';
+      type = '';
+      value = '';
+      disabled = false;
+      hidden = false;
+      autocomplete = '';
+      spellcheck = false;
+      placeholder = '';
+      tabIndex = 0;
+      scrollTop = 0;
+      scrollHeight = 100;
+      attrs = new Map<string, string>();
+      children: MiniEl[] = [];
+      listeners = new Map<string, Array<(ev: unknown) => void>>();
+      classList = {
+        set: new Set<string>(),
+        add: (...cls: string[]) => {
+          cls.forEach((c) => this.classList.set.add(c));
+          this.className = Array.from(this.classList.set).join(' ');
+        },
+        remove: (...cls: string[]) => {
+          cls.forEach((c) => this.classList.set.delete(c));
+          this.className = Array.from(this.classList.set).join(' ');
+        },
+        toggle: (c: string, force?: boolean) => {
+          const next = force ?? !this.classList.set.has(c);
+          if (next) this.classList.set.add(c);
+          else this.classList.set.delete(c);
+          this.className = Array.from(this.classList.set).join(' ');
+          return next;
+        },
+        contains: (c: string) => this.classList.set.has(c),
+      };
+      constructor(tag: string) {
+        this.tagName = tag.toUpperCase();
+      }
+      setAttribute(k: string, v: string) {
+        this.attrs.set(k, v);
+      }
+      getAttribute(k: string) {
+        return this.attrs.get(k) ?? null;
+      }
+      append(...nodes: MiniEl[]) {
+        this.children.push(...nodes);
+      }
+      addEventListener(type: string, fn: (ev: unknown) => void) {
+        const list = this.listeners.get(type) ?? [];
+        list.push(fn);
+        this.listeners.set(type, list);
+      }
+      querySelectorAll() {
+        return [];
+      }
+      focus() {}
+      setSelectionRange() {}
+      remove() {}
+    }
+
+    const findAll = (node: MiniEl, pred: (el: MiniEl) => boolean): MiniEl[] => {
+      const out: MiniEl[] = [];
+      if (pred(node)) out.push(node);
+      for (const ch of node.children) {
+        out.push(...findAll(ch, pred));
+      }
+      return out;
+    };
+
+    const prevDocument = (globalThis as Record<string, unknown>).document;
+    (globalThis as Record<string, unknown>).document = {
+      createElement: (tag: string) => new MiniEl(tag),
+    };
+
+    try {
+      const execBodies: Array<{ command: string }> = [];
+      const streamUrls: string[] = [];
+      const trickyPath = '/tmp/dir"$(id)';
+
+      const fakeFetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        if (url.endsWith('/api/terminal/sessions') && method === 'GET') {
+          return new Response(
+            JSON.stringify({
+              enabled: true,
+              requires_auth: false,
+              loopback_bind: true,
+              snippets: WORKBENCH_QUICK_SNIPPETS,
+              sessions: [
+                {
+                  id: 'term-sec',
+                  label: 'Shell sec',
+                  cwd: trickyPath,
+                  activate_env: false,
+                  running: false,
+                  command_count: 0,
+                  last_exit_code: 0,
+                  buffered_bytes: 0,
+                  next_seq: 1,
+                  created_at_ms: 1,
+                  updated_at_ms: 1,
+                },
+              ],
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.endsWith('/api/terminal/sessions/term-sec/output')) {
+          return new Response(
+            JSON.stringify({
+              session_id: 'term-sec',
+              label: 'Shell sec',
+              cwd: trickyPath,
+              running: false,
+              chunks: [],
+              next_seq: 1,
+              dropped_chunks: 0,
+              total_bytes: 0,
+              max_bytes: 524288,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.endsWith('/api/terminal/sessions/term-sec/exec') && method === 'POST') {
+          const parsed = JSON.parse(String(init?.body ?? '{}')) as { command: string };
+          execBodies.push(parsed);
+          return new Response(
+            JSON.stringify({
+              session_id: 'term-sec',
+              command_id: 1,
+              command: parsed.command,
+              cwd: trickyPath,
+              exit_code: 0,
+              stdout: '',
+              stderr: '',
+              truncated: false,
+              timed_out: false,
+              cancelled: false,
+              interrupted: false,
+              duration_ms: 1,
+              next_seq: 2,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        return new Response(JSON.stringify({ ok: true }), { status: 200 });
+      }) as typeof fetch;
+
+      const panel = new TerminalWorkbenchPanel({
+        apiBase: 'http://127.0.0.1:8790',
+        fetchImpl: fakeFetch,
+        eventSourceFactory: (url) => {
+          streamUrls.push(url);
+          return { addEventListener() {}, close() {} };
+        },
+      });
+
+      await panel.refresh();
+      const rootEl = panel.el as unknown as MiniEl;
+      const crumbs = findAll(rootEl, (el) => el.className.includes('tw-crumb'));
+      const targetCrumb = crumbs.find((el) => el.textContent === 'dir"$(id)');
+      assert.ok(targetCrumb, 'expected breadcrumb button for dir"$(id)');
+
+      for (const fn of targetCrumb.listeners.get('click') ?? []) {
+        fn({});
+      }
+      // Allow the async runCommand fetch microtask to settle.
+      await new Promise((r) => setTimeout(r, 10));
+
+      assert.equal(execBodies.length, 1);
+      assert.equal(execBodies[0].command, `cd '/tmp/dir"$(id)'`);
+
+      // Also verify attachToWorkdir reuse connects SSE stream when previously disconnected.
+      panel.pausePolling();
+      const beforeStreams = streamUrls.length;
+      await panel.attachToWorkdir({ cwd: trickyPath, label: 'Shell sec' });
+      assert.ok(
+        streamUrls.length > beforeStreams,
+        'attachToWorkdir reuse must reconnect SSE stream',
+      );
+
       panel.destroy();
     } finally {
       (globalThis as Record<string, unknown>).document = prevDocument;
