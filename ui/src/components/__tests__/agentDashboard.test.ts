@@ -559,4 +559,58 @@ describe('AgentDashboardModal (Orca-Style AI Science Workspace)', () => {
       'renderBody() must preserve mounted orcaPanel across background refreshAll()',
     );
   });
+
+  it('forwards reasoning_effort, temperature, and max_tokens per model capability on proxy and agent payloads', () => {
+    const o3Proxy = buildAiProxyRequestPayload({
+      provider: 'openai',
+      model: 'o3',
+      formApiKey: 'sk-test',
+      prompt: 'Compute Jeans mass',
+      reasoningEffort: 'high',
+      temperature: 0.2,
+      maxOutputTokens: 4096,
+    });
+    assert.equal(o3Proxy.reasoning_effort, 'high');
+    assert.equal(o3Proxy.temperature, undefined);
+    assert.equal(o3Proxy.max_tokens, 4096);
+
+    const gptProxy = buildAiProxyRequestPayload({
+      provider: 'openai',
+      model: 'gpt-4.1',
+      formApiKey: 'sk-test',
+      prompt: 'Compute Jeans mass',
+      reasoningEffort: 'high',
+      temperature: 0.3,
+      maxOutputTokens: 2048,
+    });
+    assert.equal(gptProxy.reasoning_effort, undefined);
+    assert.equal(gptProxy.temperature, 0.3);
+    assert.equal(gptProxy.max_tokens, 2048);
+
+    const claudeAgent = buildAgentPlanAndRunPayload({
+      goal: 'Inspect O VI sightline',
+      provider: 'anthropic',
+      model: 'claude-sonnet-4-20250514',
+      formApiKey: 'sk-ant',
+      reasoningEffort: 'medium',
+      temperature: 0.2,
+      maxOutputTokens: 4096,
+    });
+    assert.equal(claudeAgent.reasoning_effort, 'medium');
+    assert.equal(claudeAgent.temperature, undefined);
+    assert.equal(claudeAgent.max_tokens, 4096);
+
+    const haikuAgent = buildAgentPlanAndRunPayload({
+      goal: 'Inspect O VI sightline',
+      provider: 'anthropic',
+      model: 'claude-3-5-haiku-20241022',
+      formApiKey: 'sk-ant',
+      reasoningEffort: 'high',
+      temperature: 0.4,
+      maxOutputTokens: 1024,
+    });
+    assert.equal(haikuAgent.reasoning_effort, undefined);
+    assert.equal(haikuAgent.temperature, 0.4);
+    assert.equal(haikuAgent.max_tokens, 1024);
+  });
 });
