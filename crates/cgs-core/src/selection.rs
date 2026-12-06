@@ -66,26 +66,49 @@ pub enum SelectionField {
 }
 
 impl SelectionField {
-    /// Evaluate this physical field in FP64 for cell `i` of `snap` using its effective center.
+    /// Evaluate this physical field in FP64 for cell `i` of `snap` using its effective center
+    /// and halo bulk velocity.
     #[inline]
     pub fn evaluate_cell(self, snap: &GasSnapshot, i: usize) -> f64 {
-        self.evaluate_cell_with_center(snap, i, snap.effective_center_kpc())
+        self.evaluate_cell_with_center_and_vbulk(
+            snap,
+            i,
+            snap.effective_center_kpc(),
+            snap.bulk_velocity_kms(),
+        )
     }
 
     /// Evaluate this physical field in FP64 for cell `i` of `snap` relative to a pre-resolved
     /// `center` (avoids rescanning `effective_center_kpc()` inside per-cell loops).
     #[inline]
     pub fn evaluate_cell_with_center(self, snap: &GasSnapshot, i: usize, center: [f64; 3]) -> f64 {
+        self.evaluate_cell_with_center_and_vbulk(snap, i, center, snap.bulk_velocity_kms())
+    }
+
+    /// Evaluate this physical field in FP64 for cell `i` of `snap` relative to a pre-resolved
+    /// `center` and systemic bulk velocity `v_bulk` (avoids rescanning inside per-cell loops).
+    #[inline]
+    pub fn evaluate_cell_with_center_and_vbulk(
+        self,
+        snap: &GasSnapshot,
+        i: usize,
+        center: [f64; 3],
+        v_bulk: [f64; 3],
+    ) -> f64 {
         let nh = (snap.nh_cm3[i] as f64).max(1e-12);
         let t = (snap.temp_k[i] as f64).max(10.0);
         let z = (snap.metallicity_zsun[i] as f64).max(1e-6);
-        let [cx, cy, cz] = center;
-        let dx = snap.x_kpc[i] as f64 - cx;
-        let dy = snap.y_kpc[i] as f64 - cy;
-        let dz = snap.z_kpc[i] as f64 - cz;
-        let vx = snap.vx_kms[i] as f64;
-        let vy = snap.vy_kms[i] as f64;
-        let vz = snap.vz_kms[i] as f64;
+        let [dx, dy, dz] = snap.delta_kpc(
+            [
+                snap.x_kpc[i] as f64,
+                snap.y_kpc[i] as f64,
+                snap.z_kpc[i] as f64,
+            ],
+            center,
+        );
+        let vx = snap.vx_kms[i] as f64 - v_bulk[0];
+        let vy = snap.vy_kms[i] as f64 - v_bulk[1];
+        let vz = snap.vz_kms[i] as f64 - v_bulk[2];
 
         match self {
             Self::Log10Nh => nh.log10(),
@@ -94,7 +117,7 @@ impl SelectionField {
             Self::RadiusKpc => (dx * dx + dy * dy + dz * dz).sqrt(),
             Self::VrKms => {
                 let r = (dx * dx + dy * dy + dz * dz).sqrt();
-                if r > 1e-9 {
+                if r.is_finite() && r > 1e-9 {
                     (vx * dx + vy * dy + vz * dz) / r
                 } else {
                     0.0
@@ -436,6 +459,9 @@ pub fn point_in_polygon_2d(px: f64, py: f64, vertices: &[[f64; 2]]) -> bool {
     let mut min_y = f64::INFINITY;
     let mut max_y = f64::NEG_INFINITY;
     for &[vx, vy] in vertices {
+        if !vx.is_finite() || !vy.is_finite() {
+            return false;
+        }
         if vx < min_x {
             min_x = vx;
         }
@@ -525,49 +551,75 @@ impl<'a> CompiledPredicate<'a> {
                 x_max,
                 y_min,
                 y_max,
-            } => Self::Box2D {
-                x_field: *x_field,
-                y_field: *y_field,
-                x_min: x_min.min(*x_max),
-                x_max: x_min.max(*x_max),
-                y_min: y_min.min(*y_max),
-                y_max: y_min.max(*y_max),
-            },
+            } => {
+                if x_min.is_finite() && x_max.is_finite() && y_min.is_finite() && y_max.is_finite() {
+                    Self::Box2D {
+                        x_field: *x_field,
+                        y_field: *y_field,
+                        x_min: x_min.min(*x_max),
+                        x_max: x_min.max(*x_max),
+                        y_min: y_min.min(*y_max),
+                        y_max: y_min.max(*y_max),
+                    }
+                } else {
+                    Self::Box2D {
+                        x_field: *x_field,
+                        y_field: *y_field,
+                        x_min: f64::NAN,
+                        x_max: f64::NAN,
+                        y_min: f64::NAN,
+                        y_max: f64::NAN,
+                    }
+                }
+            }
             SelectionPredicate::Polygon2D {
                 x_field,
                 y_field,
                 vertices,
             } => {
+                let all_finite = vertices.iter().all(|&[vx, vy]| vx.is_finite() && vy.is_finite());
                 let mut min_x = f64::INFINITY;
                 let mut max_x = f64::NEG_INFINITY;
                 let mut min_y = f64::INFINITY;
                 let mut max_y = f64::NEG_INFINITY;
-                for &[vx, vy] in vertices {
-                    if vx < min_x {
-                        min_x = vx;
-                    }
-                    if vx > max_x {
-                        max_x = vx;
-                    }
-                    if vy < min_y {
-                        min_y = vy;
-                    }
-                    if vy > max_y {
-                        max_y = vy;
+                if all_finite {
+                    for &[vx, vy] in vertices {
+                        if vx < min_x {
+                            min_x = vx;
+                        }
+                        if vx > max_x {
+                            max_x = vx;
+                        }
+                        if vy < min_y {
+                            min_y = vy;
+                        }
+                        if vy > max_y {
+                            max_y = vy;
+                        }
                     }
                 }
                 Self::Polygon2D {
                     x_field: *x_field,
                     y_field: *y_field,
-                    vertices: vertices.as_slice(),
+                    vertices: if all_finite { vertices.as_slice() } else { &[] },
                     bbox: [min_x, max_x, min_y, max_y],
                 }
             }
-            SelectionPredicate::Range1D { field, min, max } => Self::Range1D {
-                field: *field,
-                min: min.min(*max),
-                max: min.max(*max),
-            },
+            SelectionPredicate::Range1D { field, min, max } => {
+                if min.is_finite() && max.is_finite() {
+                    Self::Range1D {
+                        field: *field,
+                        min: min.min(*max),
+                        max: min.max(*max),
+                    }
+                } else {
+                    Self::Range1D {
+                        field: *field,
+                        min: f64::NAN,
+                        max: f64::NAN,
+                    }
+                }
+            }
             SelectionPredicate::IonThreshold { ion, min_log_n } => Self::IonThreshold {
                 ion: parse_ion_id(ion),
                 min_log_n: *min_log_n,
@@ -576,7 +628,14 @@ impl<'a> CompiledPredicate<'a> {
     }
 
     #[inline]
-    fn matches_cell(&self, snap: &GasSnapshot, i: usize, redshift: f64, center: [f64; 3]) -> bool {
+    fn matches_cell(
+        &self,
+        snap: &GasSnapshot,
+        i: usize,
+        redshift: f64,
+        center: [f64; 3],
+        v_bulk: [f64; 3],
+    ) -> bool {
         match self {
             Self::Box2D {
                 x_field,
@@ -586,11 +645,11 @@ impl<'a> CompiledPredicate<'a> {
                 y_min,
                 y_max,
             } => {
-                let x = x_field.evaluate_cell_with_center(snap, i, center);
-                if x < *x_min || x > *x_max {
+                let x = x_field.evaluate_cell_with_center_and_vbulk(snap, i, center, v_bulk);
+                if !(x >= *x_min && x <= *x_max) {
                     return false;
                 }
-                let y = y_field.evaluate_cell_with_center(snap, i, center);
+                let y = y_field.evaluate_cell_with_center_and_vbulk(snap, i, center, v_bulk);
                 y >= *y_min && y <= *y_max
             }
             Self::Polygon2D {
@@ -599,12 +658,12 @@ impl<'a> CompiledPredicate<'a> {
                 vertices,
                 bbox,
             } => {
-                let x = x_field.evaluate_cell_with_center(snap, i, center);
-                let y = y_field.evaluate_cell_with_center(snap, i, center);
+                let x = x_field.evaluate_cell_with_center_and_vbulk(snap, i, center, v_bulk);
+                let y = y_field.evaluate_cell_with_center_and_vbulk(snap, i, center, v_bulk);
                 point_in_polygon_2d_with_bbox(x, y, vertices, *bbox)
             }
             Self::Range1D { field, min, max } => {
-                let v = field.evaluate_cell_with_center(snap, i, center);
+                let v = field.evaluate_cell_with_center_and_vbulk(snap, i, center, v_bulk);
                 v >= *min && v <= *max
             }
             Self::IonThreshold { ion, min_log_n } => {
@@ -770,9 +829,10 @@ fn evaluate_single_subset_cells(snap: &GasSnapshot, spec: &SubsetSpec) -> Vec<bo
         .collect();
     let z_red = snap.meta.redshift;
     let center = snap.effective_center_kpc();
+    let v_bulk = snap.bulk_velocity_kms();
     (0..n)
         .into_par_iter()
-        .map(|i| compiled.iter().all(|p| p.matches_cell(snap, i, z_red, center)))
+        .map(|i| compiled.iter().all(|p| p.matches_cell(snap, i, z_red, center, v_bulk)))
         .collect()
 }
 
@@ -825,7 +885,8 @@ fn summarize_mask(
         };
     }
 
-    let [cx, cy, cz] = snap.effective_center_kpc();
+    let center = snap.effective_center_kpc();
+    let v_bulk = snap.bulk_velocity_kms();
 
     let selected_indices: Vec<usize> = (0..n)
         .into_par_iter()
@@ -888,31 +949,51 @@ fn summarize_mask(
                 let lt = (snap.temp_k[i] as f64).max(10.0).log10();
                 let lz = (snap.metallicity_zsun[i] as f64).max(1e-6).log10();
                 let b = snap.b_mag_ug(i);
-                let dx = snap.x_kpc[i] as f64 - cx;
-                let dy = snap.y_kpc[i] as f64 - cy;
-                let dz = snap.z_kpc[i] as f64 - cz;
+                let [dx, dy, dz] = snap.delta_kpc(
+                    [
+                        snap.x_kpc[i] as f64,
+                        snap.y_kpc[i] as f64,
+                        snap.z_kpc[i] as f64,
+                    ],
+                    center,
+                );
                 let r = (dx * dx + dy * dy + dz * dz).sqrt();
-                let vr = if r > 1e-9 {
-                    (snap.vx_kms[i] as f64 * dx
-                        + snap.vy_kms[i] as f64 * dy
-                        + snap.vz_kms[i] as f64 * dz)
-                        / r
+                let vx = snap.vx_kms[i] as f64 - v_bulk[0];
+                let vy = snap.vy_kms[i] as f64 - v_bulk[1];
+                let vz = snap.vz_kms[i] as f64 - v_bulk[2];
+                let vr = if r.is_finite() && r > 1e-9 {
+                    let raw = (vx * dx + vy * dy + vz * dz) / r;
+                    if raw.is_finite() { raw } else { 0.0 }
                 } else {
                     0.0
                 };
-                a.mass += m;
-                a.vol += v;
-                a.sum_nh += lnh;
-                a.sum_t += lt;
-                a.sum_z += lz;
-                a.sum_b += b;
+                if m.is_finite() {
+                    a.mass += m;
+                }
+                if v.is_finite() {
+                    a.vol += v;
+                }
+                if lnh.is_finite() {
+                    a.sum_nh += lnh;
+                }
+                if lt.is_finite() {
+                    a.sum_t += lt;
+                }
+                if lz.is_finite() {
+                    a.sum_z += lz;
+                }
+                if b.is_finite() {
+                    a.sum_b += b;
+                }
                 a.sum_vr += vr;
-                a.xmin = a.xmin.min(dx);
-                a.ymin = a.ymin.min(dy);
-                a.zmin = a.zmin.min(dz);
-                a.xmax = a.xmax.max(dx);
-                a.ymax = a.ymax.max(dy);
-                a.zmax = a.zmax.max(dz);
+                if dx.is_finite() && dy.is_finite() && dz.is_finite() {
+                    a.xmin = a.xmin.min(dx);
+                    a.ymin = a.ymin.min(dy);
+                    a.zmin = a.zmin.min(dz);
+                    a.xmax = a.xmax.max(dx);
+                    a.ymax = a.ymax.max(dy);
+                    a.zmax = a.zmax.max(dz);
+                }
                 a
             },
         )
@@ -960,15 +1041,21 @@ fn summarize_mask(
         t_vals.push((snap.temp_k[i] as f64).max(10.0).log10());
         z_vals.push((snap.metallicity_zsun[i] as f64).max(1e-6).log10());
         b_vals.push(snap.b_mag_ug(i));
-        let dx = snap.x_kpc[i] as f64 - cx;
-        let dy = snap.y_kpc[i] as f64 - cy;
-        let dz = snap.z_kpc[i] as f64 - cz;
+        let [dx, dy, dz] = snap.delta_kpc(
+            [
+                snap.x_kpc[i] as f64,
+                snap.y_kpc[i] as f64,
+                snap.z_kpc[i] as f64,
+            ],
+            center,
+        );
         let r = (dx * dx + dy * dy + dz * dz).sqrt();
-        let vr = if r > 1e-9 {
-            (snap.vx_kms[i] as f64 * dx
-                + snap.vy_kms[i] as f64 * dy
-                + snap.vz_kms[i] as f64 * dz)
-                / r
+        let vx = snap.vx_kms[i] as f64 - v_bulk[0];
+        let vy = snap.vy_kms[i] as f64 - v_bulk[1];
+        let vz = snap.vz_kms[i] as f64 - v_bulk[2];
+        let vr = if r.is_finite() && r > 1e-9 {
+            let raw = (vx * dx + vy * dy + vz * dz) / r;
+            if raw.is_finite() { raw } else { 0.0 }
         } else {
             0.0
         };
@@ -1348,8 +1435,7 @@ pub fn voxelize_subset_mask(snap: &GasSnapshot, mask: &[bool], dim: usize) -> Su
     let d = if dim >= 96 { 128 } else if dim <= 64 { dim.clamp(16, 64) } else { 64 };
     let total_vox = d * d * d;
     let center = snap.effective_center_kpc();
-    let [cx, cy, cz] = center;
-    let half_w = (snap.meta.box_size_kpc * 0.5).max(1e-3);
+    let half_w = snap.effective_half_span_kpc(center);
     let inv_span = (d as f64) / (2.0 * half_w);
 
     let n = snap.len().min(mask.len());
@@ -1377,10 +1463,27 @@ pub fn voxelize_subset_mask(snap: &GasSnapshot, mask: &[bool], dim: usize) -> Su
             let d2 = d * d;
 
             for i in start..end {
-                let gx = (snap.x_kpc[i] as f64 - cx + half_w) * inv_span;
-                let gy = (snap.y_kpc[i] as f64 - cy + half_w) * inv_span;
-                let gz = (snap.z_kpc[i] as f64 - cz + half_w) * inv_span;
-                if gx < 0.0 || gx >= d as f64 || gy < 0.0 || gy >= d as f64 || gz < 0.0 || gz >= d as f64 {
+                let [dx, dy, dz] = snap.delta_kpc(
+                    [
+                        snap.x_kpc[i] as f64,
+                        snap.y_kpc[i] as f64,
+                        snap.z_kpc[i] as f64,
+                    ],
+                    center,
+                );
+                let gx = (dx + half_w) * inv_span;
+                let gy = (dy + half_w) * inv_span;
+                let gz = (dz + half_w) * inv_span;
+                if !(gx.is_finite()
+                    && gy.is_finite()
+                    && gz.is_finite()
+                    && gx >= 0.0
+                    && gx < d as f64
+                    && gy >= 0.0
+                    && gy < d as f64
+                    && gz >= 0.0
+                    && gz < d as f64)
+                {
                     continue;
                 }
                 let ix = gx as isize;
@@ -1622,6 +1725,8 @@ mod tests {
                 yhat: [0.0, 1.0, 0.0],
                 lhat: [0.0, 0.0, 1.0],
                 cosmology: None,
+                vsys_kms: None,
+                file_to_local_basis: None,
                 sanitized_counts: Default::default(),
             },
             x_kpc: vec![-50.0, -20.0, -5.0, 5.0, 20.0, 45.0, 60.0, 80.0],
@@ -2387,5 +2492,58 @@ mod tests {
             let mach_opt = SelectionField::Mach.evaluate_parcel(&p);
             assert!((mach_opt - mach_ref).abs() <= 1e-12 * mach_ref.abs().max(1.0));
         }
+    }
+
+    #[test]
+    fn voxelize_subset_mask_ignores_nan_coordinates() {
+        let mut snap = GasSnapshot::load_preset("demo-cgm", Some(4)).unwrap();
+        snap.x_kpc[0] = f32::NAN;
+        snap.y_kpc[0] = 0.0;
+        snap.z_kpc[0] = 0.0;
+        let mask = vec![true, false, false, false];
+        let vol = voxelize_subset_mask(&snap, &mask, 16);
+        assert_eq!(vol.data[0], 0, "NaN coordinate must not map into voxel (0, 0, 0)");
+        assert_eq!(vol.selected_voxels, 0);
+    }
+
+    #[test]
+    fn selection_fields_invariant_under_bulk_velocity_boost() {
+        let mut base = GasSnapshot::load_preset("demo-cgm", Some(6)).unwrap();
+        let pts = [
+            ([20.0_f32, 0.0, 0.0], [100.0_f32, 0.0, 0.0]),
+            ([-20.0, 0.0, 0.0], [-100.0, 0.0, 0.0]),
+            ([0.0, 20.0, 0.0], [0.0, 100.0, 0.0]),
+            ([0.0, -20.0, 0.0], [0.0, -100.0, 0.0]),
+            ([0.0, 0.0, 20.0], [0.0, 0.0, 100.0]),
+            ([0.0, 0.0, -20.0], [0.0, 0.0, -100.0]),
+        ];
+        for (i, (p, v)) in pts.iter().enumerate() {
+            base.x_kpc[i] = p[0];
+            base.y_kpc[i] = p[1];
+            base.z_kpc[i] = p[2];
+            base.vx_kms[i] = v[0];
+            base.vy_kms[i] = v[1];
+            base.vz_kms[i] = v[2];
+            base.mass_msun[i] = 1.0e6;
+            base.temp_k[i] = 1.0e5;
+        }
+        let mut boosted = base.clone();
+        for i in 0..boosted.len() {
+            boosted.vx_kms[i] += 250.0;
+            boosted.vy_kms[i] -= 150.0;
+            boosted.vz_kms[i] += 80.0;
+        }
+        for i in 0..base.len() {
+            let vr0 = SelectionField::VrKms.evaluate_cell(&base, i);
+            let vr1 = SelectionField::VrKms.evaluate_cell(&boosted, i);
+            assert!((vr0 - vr1).abs() < 1e-6, "cell {i} VrKms mismatch: {vr0} vs {vr1}");
+            let m0 = SelectionField::Mach.evaluate_cell(&base, i);
+            let m1 = SelectionField::Mach.evaluate_cell(&boosted, i);
+            assert!((m0 - m1).abs() < 1e-6, "cell {i} Mach mismatch: {m0} vs {m1}");
+        }
+        let mask = vec![true; 6];
+        let s0 = summarize_mask(&base, &mask, 6.0e6, 6.0);
+        let s1 = summarize_mask(&boosted, &mask, 6.0e6, 6.0);
+        assert!((s0.mean_v_r_kms.unwrap() - s1.mean_v_r_kms.unwrap()).abs() < 1e-6);
     }
 }

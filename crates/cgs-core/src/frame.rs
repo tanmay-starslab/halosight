@@ -2,6 +2,7 @@
 //! velocity and angular-momentum disk basis, written back into [`SnapshotMeta`] so face-on,
 //! edge-on, closest-approach and survey code all see the galaxy frame.
 
+use crate::io::multifile::{periodic_delta, periodic_displacement};
 use crate::snapshot::GasSnapshot;
 use crate::survey::build_orthonormal_frame;
 use rayon::prelude::*;
@@ -142,11 +143,61 @@ fn finite_mass(m: f64) -> f64 {
 }
 
 #[inline]
-fn dist2_3(p: [f64; 3], c: [f64; 3]) -> f64 {
-    let dx = p[0] - c[0];
-    let dy = p[1] - c[1];
-    let dz = p[2] - c[2];
+fn delta_3(p: [f64; 3], c: [f64; 3], period: Option<f64>) -> [f64; 3] {
+    if let Some(l) = period {
+        periodic_displacement(p, c, l)
+    } else {
+        [p[0] - c[0], p[1] - c[1], p[2] - c[2]]
+    }
+}
+
+#[inline]
+fn dist2_3_periodic(p: [f64; 3], c: [f64; 3], period: Option<f64>) -> f64 {
+    let [dx, dy, dz] = delta_3(p, c, period);
     dx * dx + dy * dy + dz * dz
+}
+
+/// Mass-weighted circular (phase) mean of `pos` on a `[0, l_box)^3` periodic torus.
+fn circular_weighted_mean_all(pos: &[[f64; 3]], mass: &[f64], l_box: f64) -> Option<[f64; 3]> {
+    let k_scale = std::f64::consts::TAU / l_box;
+    let accum = |mut a: (f64, [f64; 3], [f64; 3]), (&p, &m_raw): (&[f64; 3], &f64)| {
+        let m = finite_mass(m_raw);
+        if m > 0.0 && p[0].is_finite() && p[1].is_finite() && p[2].is_finite() {
+            a.0 += m;
+            for k in 0..3 {
+                let (s, c) = (p[k] * k_scale).sin_cos();
+                a.1[k] += m * c;
+                a.2[k] += m * s;
+            }
+        }
+        a
+    };
+    let (w, cos_s, sin_s) = if pos.len() >= PAR_THRESHOLD {
+        pos.par_iter()
+            .zip(mass.par_iter())
+            .fold(|| (0.0_f64, [0.0_f64; 3], [0.0_f64; 3]), accum)
+            .reduce(
+                || (0.0_f64, [0.0_f64; 3], [0.0_f64; 3]),
+                |a, b| {
+                    (
+                        a.0 + b.0,
+                        [a.1[0] + b.1[0], a.1[1] + b.1[1], a.1[2] + b.1[2]],
+                        [a.2[0] + b.2[0], a.2[1] + b.2[1], a.2[2] + b.2[2]],
+                    )
+                },
+            )
+    } else {
+        pos.iter()
+            .zip(mass.iter())
+            .fold((0.0_f64, [0.0_f64; 3], [0.0_f64; 3]), accum)
+    };
+    (w > 0.0).then(|| {
+        let inv_k = l_box / std::f64::consts::TAU;
+        std::array::from_fn(|k| {
+            let ang = sin_s[k].atan2(cos_s[k]);
+            (ang * inv_k).rem_euclid(l_box)
+        })
+    })
 }
 
 /// Mass-weighted mean of all `vals`; `None` when total mass is zero.
@@ -191,8 +242,15 @@ fn weighted_mean_all(vals: &[[f64; 3]], mass: &[f64]) -> Option<[f64; 3]> {
     })
 }
 
-/// Mass-weighted mean of `vals` over tracer indices `idx`; `None` when total mass is zero.
-fn weighted_mean(idx: &[usize], vals: &[[f64; 3]], mass: &[f64]) -> Option<[f64; 3]> {
+/// Mass-weighted centroid of `vals` over tracer indices `idx` around reference `c`
+/// (using minimum-image displacements when `period` is `Some(L)`).
+fn weighted_mean_periodic(
+    idx: &[usize],
+    vals: &[[f64; 3]],
+    mass: &[f64],
+    c: [f64; 3],
+    period: Option<f64>,
+) -> Option<[f64; 3]> {
     let (w, s) = if idx.len() >= PAR_THRESHOLD {
         idx.par_iter()
             .fold(
@@ -201,10 +259,11 @@ fn weighted_mean(idx: &[usize], vals: &[[f64; 3]], mass: &[f64]) -> Option<[f64;
                     let m = finite_mass(mass[i]);
                     let v = vals[i];
                     if m > 0.0 && v[0].is_finite() && v[1].is_finite() && v[2].is_finite() {
+                        let d = delta_3(v, c, period);
                         w += m;
-                        s[0] += m * v[0];
-                        s[1] += m * v[1];
-                        s[2] += m * v[2];
+                        s[0] += m * d[0];
+                        s[1] += m * d[1];
+                        s[2] += m * d[2];
                     }
                     (w, s)
                 },
@@ -220,31 +279,45 @@ fn weighted_mean(idx: &[usize], vals: &[[f64; 3]], mass: &[f64]) -> Option<[f64;
             let m = finite_mass(mass[i]);
             let v = vals[i];
             if m > 0.0 && v[0].is_finite() && v[1].is_finite() && v[2].is_finite() {
+                let d = delta_3(v, c, period);
                 w += m;
-                s[0] += m * v[0];
-                s[1] += m * v[1];
-                s[2] += m * v[2];
+                s[0] += m * d[0];
+                s[1] += m * d[1];
+                s[2] += m * d[2];
             }
         }
         (w, s)
     };
     (w > 0.0).then(|| {
         let inv_w = 1.0 / w;
-        [s[0] * inv_w, s[1] * inv_w, s[2] * inv_w]
+        let raw = [
+            c[0] + s[0] * inv_w,
+            c[1] + s[1] * inv_w,
+            c[2] + s[2] * inv_w,
+        ];
+        if let Some(l) = period {
+            [
+                raw[0].rem_euclid(l),
+                raw[1].rem_euclid(l),
+                raw[2].rem_euclid(l),
+            ]
+        } else {
+            raw
+        }
     })
 }
 
-fn within_all(pos: &[[f64; 3]], c: [f64; 3], r: f64) -> Vec<usize> {
+fn within_all(pos: &[[f64; 3]], c: [f64; 3], r: f64, period: Option<f64>) -> Vec<usize> {
     let r2 = r * r;
     if pos.len() >= PAR_THRESHOLD {
         pos.par_iter()
             .enumerate()
-            .filter_map(|(i, &p)| (dist2_3(p, c) <= r2).then_some(i))
+            .filter_map(|(i, &p)| (dist2_3_periodic(p, c, period) <= r2).then_some(i))
             .collect()
     } else {
         let mut out = Vec::new();
         for (i, &p) in pos.iter().enumerate() {
-            if dist2_3(p, c) <= r2 {
+            if dist2_3_periodic(p, c, period) <= r2 {
                 out.push(i);
             }
         }
@@ -258,6 +331,7 @@ fn within_all_and_vsys(
     mass: &[f64],
     c: [f64; 3],
     r: f64,
+    period: Option<f64>,
 ) -> (Vec<usize>, [f64; 3]) {
     let r2 = r * r;
     let (kin, w, s) = if pos.len() >= PAR_THRESHOLD {
@@ -266,7 +340,7 @@ fn within_all_and_vsys(
             .fold(
                 || (Vec::new(), 0.0_f64, [0.0_f64; 3]),
                 |(mut ids, mut w, mut s), (i, &p)| {
-                    if dist2_3(p, c) <= r2 {
+                    if dist2_3_periodic(p, c, period) <= r2 {
                         ids.push(i);
                         let m = finite_mass(mass[i]);
                         let v = vel[i];
@@ -299,7 +373,7 @@ fn within_all_and_vsys(
         let mut w = 0.0_f64;
         let mut s = [0.0_f64; 3];
         for (i, &p) in pos.iter().enumerate() {
-            if dist2_3(p, c) <= r2 {
+            if dist2_3_periodic(p, c, period) <= r2 {
                 ids.push(i);
                 let m = finite_mass(mass[i]);
                 let v = vel[i];
@@ -325,18 +399,26 @@ fn within_all_and_vsys(
 /// Solve the galaxy centre, systemic velocity and disk basis without modifying the snapshot.
 pub fn solve_galaxy_frame(snap: &GasSnapshot, opts: &FrameOpts) -> Option<GalaxyFrame> {
     let (t, used) = gather(snap, opts.tracer);
+    let period = snap.periodic_box_kpc();
     let mut c = match opts.center_kpc.filter(|c| c.iter().all(|v| v.is_finite())) {
         Some(c) => c,
-        None => weighted_mean_all(&t.pos, &t.mass)?,
+        None => {
+            if let Some(l) = period {
+                circular_weighted_mean_all(&t.pos, &t.mass, l)?
+            } else {
+                weighted_mean_all(&t.pos, &t.mass)?
+            }
+        }
     };
-    let mut r = match opts.radius_kpc.filter(|r| r.is_finite() && *r > 0.0) {
+    let explicit_radius = opts.radius_kpc.filter(|r| r.is_finite() && *r > 0.0);
+    let mut r = match explicit_radius {
         Some(r) => r,
         None => {
             let max_d2 = if t.pos.len() >= PAR_THRESHOLD {
                 t.pos
                     .par_iter()
                     .map(|&p| {
-                        let d2 = dist2_3(p, c);
+                        let d2 = dist2_3_periodic(p, c, period);
                         if d2.is_finite() {
                             d2
                         } else {
@@ -347,21 +429,31 @@ pub fn solve_galaxy_frame(snap: &GasSnapshot, opts: &FrameOpts) -> Option<Galaxy
             } else {
                 let mut acc = 0.0_f64;
                 for &p in &t.pos {
-                    let d2 = dist2_3(p, c);
+                    let d2 = dist2_3_periodic(p, c, period);
                     if d2.is_finite() && d2 > acc {
                         acc = d2;
                     }
                 }
                 acc
             };
-            max_d2.sqrt() * 0.5
+            max_d2.sqrt() * 1.01
         }
     };
+    let min_radius = if let Some(req_r) = explicit_radius {
+        MIN_RADIUS_KPC.min(0.25 * req_r)
+    } else if snap.meta.box_size_kpc.is_finite()
+        && snap.meta.box_size_kpc > 0.0
+        && snap.meta.box_size_kpc < 4.0
+    {
+        (0.05 * snap.meta.box_size_kpc).max(1.0e-3)
+    } else {
+        MIN_RADIUS_KPC
+    };
     // Shrinking sphere: recompute the centroid inside r, shrink r by 2.5%, keep only members.
-    let mut members = within_all(&t.pos, c, r);
+    let mut members = within_all(&t.pos, c, r, period);
     let mut next_members = Vec::new();
-    while members.len() >= MIN_TRACERS && r > MIN_RADIUS_KPC {
-        match weighted_mean(&members, &t.pos, &t.mass) {
+    while members.len() >= MIN_TRACERS && r > min_radius {
+        match weighted_mean_periodic(&members, &t.pos, &t.mass, c, period) {
             Some(nc) => c = nc,
             None => break,
         }
@@ -373,22 +465,30 @@ pub fn solve_galaxy_frame(snap: &GasSnapshot, opts: &FrameOpts) -> Option<Galaxy
                 members
                     .par_iter()
                     .copied()
-                    .filter(|&i| dist2_3(t.pos[i], c) <= r2),
+                    .filter(|&i| dist2_3_periodic(t.pos[i], c, period) <= r2),
             );
             std::mem::swap(&mut members, &mut next_members);
         } else {
-            members.retain(|&i| dist2_3(t.pos[i], c) <= r2);
+            members.retain(|&i| dist2_3_periodic(t.pos[i], c, period) <= r2);
         }
     }
 
-    // Cap the aperture so an early stop (sparse tracers) does not average over the whole box.
-    let (kin, vsys) = within_all_and_vsys(
-        &t.pos,
-        &t.vel,
-        &t.mass,
-        c,
-        r.clamp(KIN_RADIUS_KPC, KIN_MAX_RADIUS_KPC),
-    );
+    // Cap the kinematic aperture while respecting explicit `opts.radius_kpc` and small ISM boxes.
+    let kin_r = if let Some(req_r) = explicit_radius {
+        let hi = req_r.min(KIN_MAX_RADIUS_KPC);
+        let lo = KIN_RADIUS_KPC.min(hi);
+        r.clamp(lo, hi)
+    } else {
+        let box_cap = if snap.meta.box_size_kpc.is_finite() && snap.meta.box_size_kpc > 0.0 {
+            0.5 * snap.meta.box_size_kpc
+        } else {
+            KIN_MAX_RADIUS_KPC
+        };
+        let hi = KIN_MAX_RADIUS_KPC.min(box_cap).max(1.0e-3);
+        let lo = KIN_RADIUS_KPC.min(hi);
+        r.clamp(lo, hi)
+    };
+    let (kin, vsys) = within_all_and_vsys(&t.pos, &t.vel, &t.mass, c, kin_r, period);
     let l = if kin.len() >= PAR_THRESHOLD {
         kin.par_iter()
             .fold(
@@ -396,11 +496,8 @@ pub fn solve_galaxy_frame(snap: &GasSnapshot, opts: &FrameOpts) -> Option<Galaxy
                 |mut acc, &i| {
                     let m = finite_mass(t.mass[i]);
                     if m > 0.0 {
-                        let p = t.pos[i];
+                        let [dx, dy, dz] = delta_3(t.pos[i], c, period);
                         let vel = t.vel[i];
-                        let dx = p[0] - c[0];
-                        let dy = p[1] - c[1];
-                        let dz = p[2] - c[2];
                         let vx = vel[0] - vsys[0];
                         let vy = vel[1] - vsys[1];
                         let vz = vel[2] - vsys[2];
@@ -422,11 +519,8 @@ pub fn solve_galaxy_frame(snap: &GasSnapshot, opts: &FrameOpts) -> Option<Galaxy
         for &i in &kin {
             let m = finite_mass(t.mass[i]);
             if m > 0.0 {
-                let p = t.pos[i];
+                let [dx, dy, dz] = delta_3(t.pos[i], c, period);
                 let vel = t.vel[i];
-                let dx = p[0] - c[0];
-                let dy = p[1] - c[1];
-                let dz = p[2] - c[2];
                 let vx = vel[0] - vsys[0];
                 let vy = vel[1] - vsys[1];
                 let vz = vel[2] - vsys[2];
@@ -457,17 +551,39 @@ pub fn solve_galaxy_frame(snap: &GasSnapshot, opts: &FrameOpts) -> Option<Galaxy
 }
 
 impl GasSnapshot {
-    /// Move gas, star and black-hole positions so the galaxy centre is the origin, move their
-    /// velocities to the galaxy rest frame and write the disk basis into the metadata.
-    /// shortcut: no periodic wrap, so a galaxy straddling the box edge is split; wrap first if
-    /// native imports of full periodic boxes need it.
+    /// Move gas, star and black-hole positions so the galaxy centre is the origin (wrapping
+    /// periodic boxes into `[-L/2, L/2)` and clearing `meta.periodic`), move their velocities
+    /// to the galaxy rest frame, and write the disk basis into the metadata.
     pub fn apply_frame(&mut self, f: &GalaxyFrame) {
+        let period = self.periodic_box_kpc();
+        self.meta.periodic = false;
         self.meta.center_kpc = [0.0; 3];
+        self.meta.vsys_kms = Some([0.0; 3]);
         self.meta.xhat = f.xhat;
         self.meta.yhat = f.yhat;
         self.meta.lhat = f.lhat;
         // Subtract in f64 so a ~1e4 kpc box coordinate keeps its f32 precision near the origin.
-        let shift = |by: [f64; 3], x: &mut [f32], y: &mut [f32], z: &mut [f32]| {
+        let shift_pos = |by: [f64; 3], x: &mut [f32], y: &mut [f32], z: &mut [f32]| {
+            for (a, o) in [(x, by[0]), (y, by[1]), (z, by[2])] {
+                if let Some(l) = period {
+                    if a.len() >= PAR_THRESHOLD {
+                        a.par_iter_mut()
+                            .for_each(|v| *v = periodic_delta(*v as f64 - o, l) as f32);
+                    } else {
+                        for v in a.iter_mut() {
+                            *v = periodic_delta(*v as f64 - o, l) as f32;
+                        }
+                    }
+                } else if a.len() >= PAR_THRESHOLD {
+                    a.par_iter_mut().for_each(|v| *v = (*v as f64 - o) as f32);
+                } else {
+                    for v in a.iter_mut() {
+                        *v = (*v as f64 - o) as f32;
+                    }
+                }
+            }
+        };
+        let shift_vel = |by: [f64; 3], x: &mut [f32], y: &mut [f32], z: &mut [f32]| {
             for (a, o) in [(x, by[0]), (y, by[1]), (z, by[2])] {
                 if a.len() >= PAR_THRESHOLD {
                     a.par_iter_mut().for_each(|v| *v = (*v as f64 - o) as f32);
@@ -479,15 +595,15 @@ impl GasSnapshot {
             }
         };
         let (c, v) = (f.center_kpc, f.vsys_kms);
-        shift(c, &mut self.x_kpc, &mut self.y_kpc, &mut self.z_kpc);
-        shift(v, &mut self.vx_kms, &mut self.vy_kms, &mut self.vz_kms);
+        shift_pos(c, &mut self.x_kpc, &mut self.y_kpc, &mut self.z_kpc);
+        shift_vel(v, &mut self.vx_kms, &mut self.vy_kms, &mut self.vz_kms);
         if let Some(s) = self.stars.as_mut() {
-            shift(c, &mut s.x_kpc, &mut s.y_kpc, &mut s.z_kpc);
-            shift(v, &mut s.vx_kms, &mut s.vy_kms, &mut s.vz_kms);
+            shift_pos(c, &mut s.x_kpc, &mut s.y_kpc, &mut s.z_kpc);
+            shift_vel(v, &mut s.vx_kms, &mut s.vy_kms, &mut s.vz_kms);
         }
         if let Some(b) = self.black_holes.as_mut() {
-            shift(c, &mut b.x_kpc, &mut b.y_kpc, &mut b.z_kpc);
-            shift(v, &mut b.vx_kms, &mut b.vy_kms, &mut b.vz_kms);
+            shift_pos(c, &mut b.x_kpc, &mut b.y_kpc, &mut b.z_kpc);
+            shift_vel(v, &mut b.vx_kms, &mut b.vy_kms, &mut b.vz_kms);
         }
     }
 }
@@ -713,7 +829,7 @@ mod tests {
                 })
                 .fold(0.0_f64, f64::max)
                 .sqrt()
-                * 0.5;
+                * 1.01;
             let mut members: Vec<usize> = all
                 .iter()
                 .copied()
@@ -881,7 +997,7 @@ mod tests {
                 })
                 .fold(0.0_f64, f64::max)
                 .sqrt()
-                * 0.5;
+                * 1.01;
             let mut ref_members = ref_within(&all, ref_c, ref_r);
             while ref_members.len() >= MIN_TRACERS && ref_r > MIN_RADIUS_KPC {
                 match ref_mean(&ref_members, &pos) {
@@ -938,5 +1054,127 @@ mod tests {
             let inc_rel = (got.inclination_deg - ref_inc).abs() / ref_inc.abs().max(1.0);
             assert!(inc_rel <= 1e-12, "{tracer:?} inclination rel err {inc_rel}");
         }
+    }
+
+    #[test]
+    fn periodic_box_edge_straddling_disk_solve_and_apply() {
+        let l_box = 100.0_f64;
+        let c0 = [0.5, l_box - 0.5, 0.5];
+        let l0 = {
+            let (th, ph) = (40f64.to_radians(), 25f64.to_radians());
+            [th.sin() * ph.cos(), th.sin() * ph.sin(), th.cos()]
+        };
+        let v0 = [120.0, -75.0, 50.0];
+        let mut s = tilted_disk(c0, l0, v0);
+        // Wrap all coordinates into [0, L)^3 and mark snapshot as periodic
+        s.meta.periodic = true;
+        s.meta.box_size_kpc = l_box;
+        s.meta.center_kpc = [0.0; 3];
+        for i in 0..s.len() {
+            s.x_kpc[i] = (s.x_kpc[i] as f64).rem_euclid(l_box) as f32;
+            s.y_kpc[i] = (s.y_kpc[i] as f64).rem_euclid(l_box) as f32;
+            s.z_kpc[i] = (s.z_kpc[i] as f64).rem_euclid(l_box) as f32;
+        }
+
+        let f = solve_galaxy_frame(&s, &FrameOpts::default()).expect("periodic frame");
+        let dc = crate::io::multifile::periodic_displacement(f.center_kpc, c0, l_box);
+        let dc_mag = (dc[0] * dc[0] + dc[1] * dc[1] + dc[2] * dc[2]).sqrt();
+        assert!(dc_mag < 0.2, "periodic center off by {dc_mag} kpc (got {:?})", f.center_kpc);
+        let ang = (0..3)
+            .map(|k| f.lhat[k] * l0[k])
+            .sum::<f64>()
+            .clamp(-1.0, 1.0)
+            .acos()
+            .to_degrees();
+        assert!(ang < 1.5, "periodic lhat off by {ang} deg");
+
+        s.apply_frame(&f);
+        assert!(!s.meta.periodic, "apply_frame must clear stale meta.periodic");
+        assert_eq!(s.meta.vsys_kms, Some([0.0, 0.0, 0.0]));
+        // Cold disk cells must be unsplit around the origin (all within [-L/2, L/2), median r < 10 kpc)
+        let mut cold_r: Vec<f64> = (0..s.len())
+            .filter(|&i| s.nh_cm3[i] > COLD_NH_CM3)
+            .map(|i| {
+                let x = s.x_kpc[i] as f64;
+                let y = s.y_kpc[i] as f64;
+                let z = s.z_kpc[i] as f64;
+                (x * x + y * y + z * z).sqrt()
+            })
+            .collect();
+        cold_r.sort_by(|a, b| a.total_cmp(b));
+        let med_r = cold_r[cold_r.len() / 2];
+        assert!(med_r < 8.0, "disk was split across periodic boundary: median r = {med_r}");
+        assert!(
+            s.x_kpc.iter().all(|&x| (x as f64).abs() <= 0.5 * l_box + 1e-3),
+            "shifted periodic coordinates must lie in [-L/2, L/2]"
+        );
+    }
+
+    #[test]
+    fn small_ism_box_respects_radius_kpc_and_sparse_stars() {
+        let mut s = GasSnapshot::load_preset("demo-cgm", Some(64)).unwrap();
+        s.meta.box_size_kpc = 1.0;
+        s.meta.periodic = false;
+        let mut sx = Vec::new();
+        let mut sy = Vec::new();
+        let mut sz = Vec::new();
+        let mut svx = Vec::new();
+        let mut svy = Vec::new();
+        let mut svz = Vec::new();
+        let mut sm = Vec::new();
+        // 200 inner stars (< MIN_TRACERS) spinning around +z inside r = 0.3 kpc
+        for i in 0..200 {
+            let phi = std::f64::consts::TAU * (i as f64) / 200.0;
+            sx.push((0.25 * phi.cos()) as f32);
+            sy.push((0.25 * phi.sin()) as f32);
+            sz.push(0.0);
+            svx.push((-100.0 * phi.sin()) as f32);
+            svy.push((100.0 * phi.cos()) as f32);
+            svz.push(0.0);
+            sm.push(1.0e4);
+        }
+        // 200 outer contaminant stars at r = 5.0 kpc spinning backwards (-z) with 100x mass
+        for i in 0..200 {
+            let phi = std::f64::consts::TAU * (i as f64) / 200.0;
+            sx.push((5.0 * phi.cos()) as f32);
+            sy.push((5.0 * phi.sin()) as f32);
+            sz.push(0.0);
+            svx.push((200.0 * phi.sin()) as f32);
+            svy.push((-200.0 * phi.cos()) as f32);
+            svz.push(0.0);
+            sm.push(1.0e6);
+        }
+        s.stars = Some(crate::snapshot::StarParticles {
+            x_kpc: sx,
+            y_kpc: sy,
+            z_kpc: sz,
+            hsml_kpc: vec![0.02; 400],
+            lum_g: vec![1.0; 400],
+            lum_r: vec![1.0; 400],
+            lum_i: vec![1.0; 400],
+            vx_kms: svx,
+            vy_kms: svy,
+            vz_kms: svz,
+            mass_msun: sm,
+            age_gyr: Vec::new(),
+            metallicity_zsun: Vec::new(),
+        });
+
+        let f = solve_galaxy_frame(
+            &s,
+            &FrameOpts {
+                center_kpc: Some([0.0, 0.0, 0.0]),
+                radius_kpc: Some(0.4),
+                tracer: FrameTracer::Stars,
+            },
+        )
+        .expect("small ISM frame");
+        assert_eq!(f.tracer, FrameTracer::Stars);
+        // Must align with +z (inner stars), not -z (outer contaminants at 5 kpc)
+        assert!(
+            f.lhat[2] > 0.99,
+            "explicit radius_kpc=0.4 must not be overridden by 10 kpc floor: lhat={:?}",
+            f.lhat
+        );
     }
 }
