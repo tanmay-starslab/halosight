@@ -6,9 +6,12 @@
 use cgs_core::ionization::{all_16_ion_densities_with_model, FixedRedshiftCloudyLut, IonId, IonizationModel};
 use cgs_core::maps::{render_field_map, MapField, MapMethod, MapRequest, MapWeight};
 use cgs_core::projections::ProjectionCamera;
-use cgs_core::raycast::{RaySpec, SpatialIndex};
+use cgs_core::raycast::{cast_compound_periodic_ray, RaySpec, SpatialIndex};
 use cgs_core::snapshot::{HI_SOURCE_CLOUDY, HI_SOURCE_SNAPSHOT};
-use cgs_core::volume::{evaluate_cell_linear_snapshot_with_lut, VolumeField};
+use cgs_core::survey::{cast_sightline_survey, SurveyConfig};
+use cgs_core::volume::{
+    evaluate_cell_linear_snapshot_with_lut, voxelize_cube_with, VolumeField, VolumeRequest,
+};
 use cgs_core::{GasSnapshot, SimFormat};
 
 const KPC_TO_CM: f64 = 3.085677581491367e21;
@@ -165,4 +168,171 @@ fn star_forming_cells_keep_the_cold_phase_table_hi() {
     // the other cells still follow the snapshot
     let other = ray(&snap).samples.into_iter().find(|s| s.cell_index != c).unwrap();
     assert!(rel(other.ion_densities[HI], other.nh_cm3.max(1e-12) * f64::from(0.3_f32)) < 1e-12);
+}
+
+#[test]
+fn compound_ray_hi_follows_snapshot_x_hi_and_star_forming_rule() {
+    let mut snap = snapshot(0.25);
+    let idx = SpatialIndex::build(&snap);
+    let c = snap.effective_center_kpc();
+    let res = cast_compound_periodic_ray(
+        &snap,
+        &idx,
+        [c[0] + 15.0, c[1] - 10.0, c[2] - 180.0],
+        [0.0, 0.0, 1.0],
+        360.0,
+        snap.meta.redshift,
+        false,
+    );
+    assert!(res.ray.samples.len() > 10, "compound ray must cross halo cells");
+    for s in &res.ray.samples {
+        let want = s.nh_cm3.max(1e-12) * f64::from(0.25_f32);
+        assert!(
+            rel(s.ion_densities[HI], want) < 1e-12,
+            "compound ray H I {} vs n_H x_HI {want}",
+            s.ion_densities[HI]
+        );
+    }
+
+    // Star-forming cell keeps cold-phase CLOUDY table H I, matching single rays and maps.
+    let sf_cell = res.ray.samples[0].cell_index;
+    snap.sfr_msun_yr[sf_cell] = 1.0;
+    snap.nh_cm3[sf_cell] = snap.nh_cm3[sf_cell].max(1.0);
+    assert_eq!(snap.apply_eeos_cold_phase(), 1);
+    let idx_sf = SpatialIndex::build(&snap);
+    let res_sf = cast_compound_periodic_ray(
+        &snap,
+        &idx_sf,
+        [c[0] + 15.0, c[1] - 10.0, c[2] - 180.0],
+        [0.0, 0.0, 1.0],
+        360.0,
+        snap.meta.redshift,
+        false,
+    );
+    let s_sf = res_sf
+        .ray
+        .samples
+        .iter()
+        .find(|s| s.cell_index == sf_cell)
+        .expect("compound ray must still hit sf_cell");
+    let lut = FixedRedshiftCloudyLut::new(
+        snap.meta.redshift,
+        IonizationModel::Cloudy17Fg11,
+        &[IonId::HI],
+    );
+    let want_sf = lut.ion_number_density(
+        IonId::HI,
+        snap.nh_cm3[sf_cell] as f64,
+        snap.temp_k[sf_cell] as f64,
+        snap.metallicity_zsun[sf_cell] as f64,
+    );
+    assert!(
+        rel(s_sf.ion_densities[HI], want_sf) < 1e-6,
+        "compound ray SF cell H I {} vs cold-phase table {want_sf}",
+        s_sf.ion_densities[HI]
+    );
+}
+
+#[test]
+fn survey_hi_and_metal_ions_match_snapshot_rule_and_selected_model() {
+    let native = snapshot(0.3);
+    let native_idx = SpatialIndex::build(&native);
+    let cfg17 = SurveyConfig {
+        n_rays: 8,
+        seed: 77,
+        ionization_model: IonizationModel::Cloudy17Fg11,
+        ..SurveyConfig::default()
+    };
+    let cfg23 = SurveyConfig {
+        ionization_model: IonizationModel::Cloudy23Fg20,
+        ..cfg17
+    };
+    let s17 = cast_sightline_survey(&native, &native_idx, &cfg17);
+    let s23 = cast_sightline_survey(&native, &native_idx, &cfg23);
+    assert_eq!(s17.entries.len(), s23.entries.len());
+    assert!(!s17.entries.is_empty());
+
+    let mut ovi_differs = false;
+    for (e17, e23) in s17.entries.iter().zip(&s23.entries) {
+        // With snapshot x_HI, H I column is model-independent and matches 0.3 * N_H.
+        let hi17 = e17.log_n["HI"];
+        let hi23 = e23.log_n["HI"];
+        assert!(
+            (hi17 - hi23).abs() < 1e-9,
+            "native survey H I must be model-independent: c17={hi17} vs c23={hi23}"
+        );
+        if e17.total_nh_cm2 > 0.0 {
+            let expected_log_hi = (e17.total_nh_cm2 * 0.3).log10();
+            assert!(
+                (hi17 - expected_log_hi).abs() < 1e-4,
+                "native survey log N(HI) {hi17} vs expected {expected_log_hi}"
+            );
+        }
+        if (e17.log_n["OVI"] - e23.log_n["OVI"]).abs() > 1e-3 {
+            ovi_differs = true;
+        }
+    }
+    assert!(
+        ovi_differs,
+        "survey O VI columns must differ between c17-fg11 and c23-fg20"
+    );
+
+    // Without snapshot x_HI, survey H I follows the selected CLOUDY table.
+    let table = snapshot(0.0);
+    let table_idx = SpatialIndex::build(&table);
+    let t17 = cast_sightline_survey(&table, &table_idx, &cfg17);
+    let t23 = cast_sightline_survey(&table, &table_idx, &cfg23);
+    let hi_differs = t17
+        .entries
+        .iter()
+        .zip(&t23.entries)
+        .any(|(a, b)| (a.log_n["HI"] - b.log_n["HI"]).abs() > 1e-3);
+    assert!(
+        hi_differs,
+        "table-backed survey H I must differ between c17-fg11 and c23-fg20"
+    );
+}
+
+#[test]
+fn volume_cubes_honour_selected_model_and_snapshot_hi_rule() {
+    let vox = |snap: &GasSnapshot, field: VolumeField, model: IonizationModel| {
+        let idx = SpatialIndex::build(snap);
+        voxelize_cube_with(
+            snap,
+            &idx,
+            &VolumeRequest {
+                center_kpc: [0.0, 0.0, 0.0],
+                half_width_kpc: 150.0,
+                resolution: 16,
+                field,
+                redshift: Some(snap.meta.redshift),
+                model,
+            },
+            Default::default(),
+        )
+    };
+
+    let table = snapshot(0.0);
+    for field in [VolumeField::Ion(IonId::HI), VolumeField::Ion(IonId::OVI)] {
+        let c17 = vox(&table, field, IonizationModel::Cloudy17Fg11);
+        let c23 = vox(&table, field, IonizationModel::Cloudy23Fg20);
+        let differs = c17
+            .data
+            .iter()
+            .zip(&c23.data)
+            .any(|(a, b)| a.is_finite() && b.is_finite() && (a - b).abs() > 1e-3);
+        assert!(differs, "volume {field:?} must differ between c17-fg11 and c23-fg20");
+    }
+
+    // With snapshot x_HI, 3D volume H I is identical under both CLOUDY models.
+    let native = snapshot(0.3);
+    let h17 = vox(&native, VolumeField::Ion(IonId::HI), IonizationModel::Cloudy17Fg11);
+    let h23 = vox(&native, VolumeField::Ion(IonId::HI), IonizationModel::Cloudy23Fg20);
+    assert!(
+        h17.data
+            .iter()
+            .zip(&h23.data)
+            .all(|(a, b)| (a.is_nan() && b.is_nan()) || (a - b).abs() < 1e-6),
+        "native snapshot H I volume must not depend on CLOUDY model"
+    );
 }

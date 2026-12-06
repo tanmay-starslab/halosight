@@ -176,6 +176,31 @@ export function isMap2DFieldId(raw: string): raw is Map2DFieldId {
   return Object.prototype.hasOwnProperty.call(MAP_2D_FIELD_BY_ID, raw);
 }
 
+const ION_2D_FIELD_RE = /^([A-Z][a-z]?)([IVX]+)$/;
+
+/** Return true when a 2D map field identifier is a CLOUDY-dependent ion density/column field. */
+export function isIon2DField(field: string): boolean {
+  return ION_2D_FIELD_RE.test(field);
+}
+
+/** Format an honest ionization-grid / H I provenance tag for 2D ion maps and hosted cubes. */
+export function formatIon2DProvenanceTag(
+  field: string,
+  model?: string,
+  hiSource?: string,
+  hostedCube = false,
+): string {
+  if (!isIon2DField(field)) return '';
+  if (!hostedCube && field === 'HI' && hiSource === 'snapshot_x_HI') {
+    return 'snapshot x(H I)';
+  }
+  if (hostedCube) {
+    return model === 'c23-fg20' ? 'Hosted c23.01 FG20' : 'Hosted c17.03 FG11';
+  }
+  if (model === 'c23-fg20') return 'CLOUDY c23.01 FG20';
+  return model === 'c17-fg11' ? 'CLOUDY c17.03 FG11' : '';
+}
+
 /** Build a `POST /api/maps/render` request body for the live 2D Maps workspace. */
 export function buildLive2DMapRequest(
   fieldId: Map2DFieldId,
@@ -185,6 +210,7 @@ export function buildLive2DMapRequest(
   widthRvir = 2.0,
   isLocalSnapshot = false,
   ytMode?: Volume2DDisplayMode,
+  model?: string,
 ): MapRenderBody {
   const meta = MAP_2D_FIELD_BY_ID[fieldId] ?? MAP_2D_FIELD_BY_ID.nH;
   const demoScale = !isLocalSnapshot && scale ? (scale === 'ICM' ? 'icm' : 'cgm') : undefined;
@@ -207,6 +233,7 @@ export function buildLive2DMapRequest(
     n_pix: Math.min(512, Math.max(32, Math.round(nPix))),
     ...(scale ? { scale } : {}),
     ...(demoScale ? { demo_scale: demoScale } : {}),
+    ...(model ? { model } : {}),
   };
 }
 

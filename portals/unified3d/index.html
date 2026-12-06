@@ -1661,6 +1661,48 @@
     pointer-events: none;
     display: none;
   }
+  #v3d-splat-boundary-badge {
+    position: absolute;
+    left: 68px;
+    bottom: 52px;
+    z-index: 11;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    max-width: min(380px, calc(100% - 140px));
+    height: 24px;
+    padding: 0 10px;
+    border-radius: 999px;
+    background: var(--cgs-glass-bg-strong);
+    backdrop-filter: blur(16px) saturate(150%);
+    -webkit-backdrop-filter: blur(16px) saturate(150%);
+    border: 1px solid var(--cgs-gold-border);
+    box-shadow: var(--cgs-glass-hi), 0 6px 18px rgba(0, 0, 0, 0.36);
+    color: var(--cgs-ink);
+    font: 500 11.5px/1 -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    pointer-events: none;
+    box-sizing: border-box;
+  }
+  [data-theme="light"] #v3d-splat-boundary-badge {
+    box-shadow: var(--cgs-glass-hi), 0 6px 16px rgba(24, 24, 27, 0.14);
+  }
+  #v3d-splat-boundary-badge[hidden] {
+    display: none !important;
+  }
+  #v3d-splat-boundary-badge .splat-boundary-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    flex-shrink: 0;
+    background: var(--cgs-gold, #d9a036);
+  }
+  #v3d-splat-boundary-badge .splat-boundary-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
 
   /* ===== All-PartType 3D Overlays (NFW DM Halo & SMBH) ===== */
   #v3d-parttype-canvas {
@@ -2266,127 +2308,12 @@
   .v3d-cvd-pill[hidden] {
     display: none !important;
   }
-  /* Wave 38C: Universal Rich Tooltip System inside 3D Iframe (synced via cgs-settings-sync) */
+  /* Wave 38C: Reduced-motion support inside 3D Iframe (unifiedTooltip styles loaded by /portals/shared/js/unifiedTooltip.js) */
   [data-reduced-motion="true"] *,
   [data-reduced-motion="true"] *::before,
   [data-reduced-motion="true"] *::after {
     transition-duration: 0.001ms !important;
     animation-duration: 0.001ms !important;
-  }
-  .cgs-v3d-tooltip {
-    position: fixed;
-    top: -9999px;
-    left: -9999px;
-    z-index: var(--z-tooltip, 9500);
-    max-width: min(280px, calc(100vw - 76px));
-    min-width: 100px;
-    padding: 8px 10px;
-    border-radius: 9px;
-    background: rgba(15, 17, 23, 0.96);
-    color: #f4f5f7;
-    border: 1px solid rgba(255, 255, 255, 0.18);
-    box-shadow: 0 14px 36px rgba(0, 0, 0, 0.68), inset 0 1px 0 rgba(255, 255, 255, 0.14);
-    backdrop-filter: blur(16px) saturate(160%);
-    -webkit-backdrop-filter: blur(16px) saturate(160%);
-    pointer-events: none;
-    opacity: 0;
-    transform: translateY(3px) scale(0.985);
-    transition: opacity 140ms cubic-bezier(0.22, 1, 0.36, 1), transform 140ms cubic-bezier(0.22, 1, 0.36, 1);
-    font-family: var(--sans);
-    font-size: 12px;
-    line-height: 1.4;
-    display: flex;
-    flex-direction: column;
-    gap: 4px;
-  }
-  .cgs-v3d-tooltip.visible {
-    opacity: 1;
-    transform: translateY(0) scale(1);
-    pointer-events: auto;
-  }
-  .cgs-v3d-tooltip.is-measuring {
-    visibility: hidden;
-    opacity: 0;
-    transition: none;
-  }
-  @media (prefers-reduced-motion: reduce) {
-    .cgs-v3d-tooltip {
-      transition: none !important;
-      transform: none !important;
-    }
-  }
-  [data-tooltip]::after,
-  [data-tip]::after,
-  [data-tip-title]::after {
-    content: none !important;
-  }
-  #tip.tip,
-  .tip[role="tooltip"] {
-    display: none !important;
-    visibility: hidden !important;
-    pointer-events: none !important;
-  }
-  [data-theme="light"] .cgs-v3d-tooltip {
-    background: rgba(254, 254, 251, 0.98);
-    color: #111318;
-    border-color: rgba(17, 19, 24, 0.22);
-    box-shadow: 0 14px 34px rgba(15, 18, 26, 0.18), inset 0 1px 0 rgba(255, 255, 255, 0.98);
-  }
-  .cgs-v3d-tip-head {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 8px;
-  }
-  .cgs-v3d-tip-head[hidden] { display: none !important; }
-  .cgs-v3d-tip-title {
-    font-size: 12.5px;
-    font-weight: 600;
-    color: #ffffff;
-  }
-  [data-theme="light"] .cgs-v3d-tip-title { color: #090a0d; }
-  .cgs-v3d-tip-kbd {
-    display: inline-flex;
-    align-items: center;
-    justify-content: center;
-    min-width: 19px;
-    height: 17px;
-    padding: 0 5px;
-    border-radius: 4px;
-    font-family: ui-monospace, 'SF Mono', Menlo, monospace;
-    font-size: 10.5px;
-    font-weight: 600;
-    color: #f2cf80;
-    background: rgba(217, 164, 65, 0.18);
-    border: 1px solid rgba(217, 164, 65, 0.44);
-    white-space: nowrap;
-    flex-shrink: 0;
-  }
-  [data-theme="light"] .cgs-v3d-tip-kbd {
-    color: #5c3b00;
-    background: rgba(154, 101, 8, 0.13);
-    border-color: rgba(154, 101, 8, 0.44);
-  }
-  .cgs-v3d-tip-body {
-    font-size: 11.8px;
-    color: #d4d8e2;
-    line-height: 1.38;
-  }
-  [data-theme="light"] .cgs-v3d-tip-body { color: #272b34; }
-  .cgs-v3d-tip-physics {
-    margin-top: 2px;
-    padding-top: 4px;
-    border-top: 1px solid rgba(255, 255, 255, 0.12);
-    font-family: 'STIX Two Math', 'Cambria Math', Georgia, serif;
-    font-size: 11.2px;
-    color: #f2cf80;
-  }
-  [data-theme="light"] .cgs-v3d-tip-physics {
-    border-top-color: rgba(17, 19, 24, 0.14);
-    color: #6b4500;
-  }
-  [data-math-mode="plain"] .cgs-v3d-tip-physics {
-    font-family: ui-monospace, 'SF Mono', Menlo, monospace;
   }
 
   /* ===== Wave 50A: Calm Full-Bleed Explorer Mode 3D Stage ===== */
@@ -2421,6 +2348,10 @@
     <div id="v3d-root"></div>
     <!-- Wave 99E: Live Astro-3DGS Overlay Canvas (hidden & inactive in default volume-raymarch mode) -->
     <canvas id="v3d-astro-splat-canvas" aria-hidden="true" hidden data-splat-active="false"></canvas>
+    <div id="v3d-splat-boundary-badge" data-v3d-splat-boundary-badge role="status" aria-live="polite" hidden>
+      <span class="splat-boundary-dot" aria-hidden="true"></span>
+      <span class="splat-boundary-label">Qualitative 3DGS display | 1D spectra use native particles</span>
+    </div>
     <!-- All-PartType 3D Scientific Overlay Canvas (NFW DM Halo & SMBH) -->
     <canvas id="v3d-parttype-canvas" aria-hidden="true" data-dm-active="false" data-smbh-active="false"></canvas>
     <!-- Native Voronoi Super-Resolution Progressive R32F LUT Overlay -->
@@ -2642,6 +2573,11 @@ import {
   createWebGpuOverlayController,
   extractWebGpuCameraState,
 } from "/portals/cgm/js/webgpu_engine.js";
+import {
+  installUnifiedTooltip,
+  promoteSubtreeTitles,
+  applyStandaloneTooltipSettings,
+} from "/portals/shared/js/unifiedTooltip.js";
 
 const qs = new URLSearchParams(location.search);
 const loadId = Number(qs.get("load_id") || 0) || 0;
@@ -2652,461 +2588,8 @@ if (themeParam === "light" || themeParam === "dark") {
 const uiModeParam = qs.get("ui_mode");
 document.documentElement.dataset.uiMode = uiModeParam === "explorer" ? "explorer" : "research";
 
-/* ===== Wave 38C: Synced 3D Iframe Rich Tooltip Controller & Settings Bridge ===== */
-document.documentElement.setAttribute("data-cgs-unified-tooltip", "1");
-document.querySelectorAll("#tip, .tip[role='tooltip']").forEach((node) => node.remove());
-
-const v3dSettings = {
-  tooltipsEnabled: qs.get("tooltips") !== "0",
-  tooltipDelayMs: 350,
-  tooltipShowShortcuts: true,
-  tooltipShowPhysics: true,
-  tooltipShowDetails: false,
-  reducedMotion: false,
-  mathTypography: "latex",
-};
-try {
-  const savedRaw = localStorage.getItem("cgs_studio_settings_v1");
-  if (savedRaw) {
-    const saved = JSON.parse(savedRaw);
-    if (saved && typeof saved === "object") {
-      if (typeof saved.tooltipsEnabled === "boolean") v3dSettings.tooltipsEnabled = saved.tooltipsEnabled;
-      if (typeof saved.tooltipDelayMs === "number") v3dSettings.tooltipDelayMs = saved.tooltipDelayMs;
-      if (typeof saved.tooltipShowShortcuts === "boolean") v3dSettings.tooltipShowShortcuts = saved.tooltipShowShortcuts;
-      if (typeof saved.tooltipShowPhysics === "boolean") v3dSettings.tooltipShowPhysics = saved.tooltipShowPhysics;
-      if (typeof saved.tooltipShowDetails === "boolean") v3dSettings.tooltipShowDetails = saved.tooltipShowDetails;
-      if (typeof saved.reducedMotion === "boolean") v3dSettings.reducedMotion = saved.reducedMotion;
-      if (saved.mathTypography === "plain" || saved.mathTypography === "latex") {
-        v3dSettings.mathTypography = saved.mathTypography;
-      }
-    }
-  }
-} catch {}
-
-function applyV3dSettingsDom() {
-  document.documentElement.dataset.tooltipsEnabled = String(v3dSettings.tooltipsEnabled);
-  document.documentElement.dataset.reducedMotion = String(v3dSettings.reducedMotion);
-  document.documentElement.dataset.mathMode = v3dSettings.mathTypography;
-  if (document.body) {
-    document.body.dataset.tooltipsEnabled = String(v3dSettings.tooltipsEnabled);
-    document.body.dataset.reducedMotion = String(v3dSettings.reducedMotion);
-    document.body.dataset.mathMode = v3dSettings.mathTypography;
-  }
-}
-applyV3dSettingsDom();
-
-const V3D_TOOLTIP_SELECTOR =
-  "[data-tooltip], [data-tip], [data-tip-title], [data-cgs-title], [data-native-title], [title]";
-const V3D_SKIP_TITLE_TAGS = new Set(["IFRAME", "SCRIPT", "STYLE", "LINK", "HTML", "HEAD", "BODY"]);
-const V3D_AUTO_ARIA_LABEL_ATTR = "data-cgs-auto-aria-label";
-
-document.querySelectorAll("[data-cgs-tooltip]").forEach((node) => node.remove());
-
-const v3dTipEl = document.createElement("div");
-v3dTipEl.id = "cgs-v3d-unified-tooltip";
-v3dTipEl.className = "cgs-v3d-tooltip";
-v3dTipEl.setAttribute("data-cgs-tooltip", "");
-v3dTipEl.setAttribute("role", "tooltip");
-v3dTipEl.setAttribute("aria-hidden", "true");
-v3dTipEl.innerHTML = `
-  <div class="cgs-v3d-tip-head" data-s="head">
-    <span class="cgs-v3d-tip-title" data-s="title"></span>
-    <kbd class="cgs-v3d-tip-kbd" data-s="kbd" hidden></kbd>
-  </div>
-  <div class="cgs-v3d-tip-body" data-s="body" hidden></div>
-  <div class="cgs-v3d-tip-physics" data-s="phys" hidden></div>
-`;
-document.body.appendChild(v3dTipEl);
-const v3dTipHead = v3dTipEl.querySelector('[data-s="head"]');
-const v3dTipTitle = v3dTipEl.querySelector('[data-s="title"]');
-const v3dTipKbd = v3dTipEl.querySelector('[data-s="kbd"]');
-const v3dTipBody = v3dTipEl.querySelector('[data-s="body"]');
-const v3dTipPhys = v3dTipEl.querySelector('[data-s="phys"]');
-
-let v3dTipAnchor = null;
-let v3dDescribedAnchor = null;
-let v3dTipPrevDescribedBy = null;
-let v3dTipTimer = null;
-let v3dTipHideTimer = null;
-let v3dTipVisible = false;
-let v3dLastPointerDownAt = 0;
-
-function stashV3dTitle(el) {
-  if (!(el instanceof Element)) return;
-  if (V3D_SKIP_TITLE_TAGS.has(el.tagName.toUpperCase())) return;
-  if (!el.hasAttribute("title")) return;
-  const raw = el.getAttribute("title");
-  el.removeAttribute("title");
-  const trimmed = raw ? raw.trim() : "";
-  const isAutoAria = el.getAttribute(V3D_AUTO_ARIA_LABEL_ATTR) === "1";
-  const isAutoTip = el.getAttribute("data-cgs-auto-tooltip") === "1";
-  const hasVisibleText = (el.textContent || "").trim().length > 0;
-  if (trimmed) {
-    el.setAttribute("data-cgs-title", trimmed);
-    if (
-      isAutoTip ||
-      (!el.hasAttribute("data-tooltip") &&
-        !el.hasAttribute("data-tip") &&
-        !el.hasAttribute("data-tip-title"))
-    ) {
-      el.setAttribute("data-tooltip", trimmed);
-      el.setAttribute("data-cgs-auto-tooltip", "1");
-    }
-    if (hasVisibleText) {
-      if (isAutoAria) {
-        el.removeAttribute("aria-label");
-        el.removeAttribute(V3D_AUTO_ARIA_LABEL_ATTR);
-      }
-    } else if (
-      isAutoAria ||
-      (!el.hasAttribute("aria-label") && !el.hasAttribute("aria-labelledby"))
-    ) {
-      el.setAttribute("aria-label", trimmed);
-      el.setAttribute(V3D_AUTO_ARIA_LABEL_ATTR, "1");
-    }
-  } else {
-    el.removeAttribute("data-cgs-title");
-    el.removeAttribute("data-native-title");
-    if (isAutoTip) {
-      el.removeAttribute("data-tooltip");
-      el.removeAttribute("data-cgs-auto-tooltip");
-    }
-    if (isAutoAria) {
-      el.removeAttribute("aria-label");
-      el.removeAttribute(V3D_AUTO_ARIA_LABEL_ATTR);
-    }
-  }
-}
-function stashV3dAncestors(el) {
-  let cur = el instanceof Element ? el : null;
-  while (cur) {
-    stashV3dTitle(cur);
-    cur = cur.parentElement;
-  }
-}
-function stashV3dSubtree(node) {
-  if (node instanceof Element) stashV3dTitle(node);
-  if (node && typeof node.querySelectorAll === "function") {
-    node.querySelectorAll("[title]").forEach(stashV3dTitle);
-  }
-}
-const v3dObserveRoot = document.documentElement || document.body;
-stashV3dSubtree(v3dObserveRoot);
-
-const v3dTitleObserver = new MutationObserver((recs) => {
-  for (const r of recs) {
-    if (
-      r.type === "attributes" &&
-      r.attributeName === "title" &&
-      r.target instanceof Element &&
-      r.target.hasAttribute("title")
-    ) {
-      stashV3dTitle(r.target);
-      if (v3dTipVisible && v3dTipAnchor === r.target) {
-        showV3dTooltipFor(v3dTipAnchor);
-      }
-    } else if (r.type === "childList") {
-      r.addedNodes.forEach((n) => stashV3dSubtree(n));
-    }
-  }
-});
-v3dTitleObserver.observe(v3dObserveRoot, {
-  subtree: true,
-  childList: true,
-  attributes: true,
-  attributeFilter: ["title"],
-});
-
-function linkV3dDescribedBy(anchor) {
-  unlinkV3dDescribedBy();
-  v3dDescribedAnchor = anchor;
-  v3dTipPrevDescribedBy = anchor.getAttribute("aria-describedby");
-  const tokens = (v3dTipPrevDescribedBy || "")
-    .split(/\s+/)
-    .filter((t) => t.length > 0 && t !== v3dTipEl.id);
-  tokens.push(v3dTipEl.id);
-  anchor.setAttribute("aria-describedby", tokens.join(" "));
-}
-
-function unlinkV3dDescribedBy() {
-  if (!v3dDescribedAnchor) return;
-  if (v3dTipPrevDescribedBy === null) {
-    v3dDescribedAnchor.removeAttribute("aria-describedby");
-  } else {
-    v3dDescribedAnchor.setAttribute("aria-describedby", v3dTipPrevDescribedBy);
-  }
-  v3dDescribedAnchor = null;
-  v3dTipPrevDescribedBy = null;
-}
-
-function clearV3dHideTimer() {
-  if (v3dTipHideTimer !== null) {
-    clearTimeout(v3dTipHideTimer);
-    v3dTipHideTimer = null;
-  }
-}
-
-function scheduleV3dHide(delayMs = 150) {
-  clearV3dHideTimer();
-  if (!v3dTipVisible) {
-    hideV3dTooltip();
-    return;
-  }
-  v3dTipHideTimer = setTimeout(() => {
-    v3dTipHideTimer = null;
-    hideV3dTooltip();
-  }, delayMs);
-}
-
-function hideV3dTooltip() {
-  if (v3dTipTimer !== null) {
-    clearTimeout(v3dTipTimer);
-    v3dTipTimer = null;
-  }
-  clearV3dHideTimer();
-  unlinkV3dDescribedBy();
-  v3dTipAnchor = null;
-  if (v3dTipVisible) {
-    v3dTipEl.classList.remove("visible");
-    v3dTipEl.setAttribute("aria-hidden", "true");
-    v3dTipVisible = false;
-  }
-}
-
-// Same rule as menuOpenElsewhere() in ui/src/lib/unifiedTooltip.ts: no tooltip over an open menu,
-// here or in the host page that embeds this frame (same origin).
-const V3D_OPEN_MENU = '[aria-haspopup="menu"][aria-expanded="true"]';
-// openers inside a hidden pane (display:none) have no client rects and do not count
-const v3dRenderedOpenMenu = (doc) => [...doc.querySelectorAll(V3D_OPEN_MENU)].some((e) => e.getClientRects().length > 0);
-function v3dMenuOpenElsewhere(anchor) {
-  if (v3dRenderedOpenMenu(document) && !anchor.closest('[role="menu"]')) return true;
-  try {
-    return window.parent !== window && v3dRenderedOpenMenu(window.parent.document);
-  } catch {
-    return false;
-  }
-}
-
-function showV3dTooltipFor(anchor) {
-  if (!v3dSettings.tooltipsEnabled || !anchor || !anchor.isConnected || v3dMenuOpenElsewhere(anchor)) {
-    hideV3dTooltip();
-    return;
-  }
-  stashV3dAncestors(anchor);
-  const title = (anchor.getAttribute("data-tip-title") || "").trim();
-  const body = (anchor.getAttribute("data-tip") || "").trim();
-  const dataTooltip = (anchor.getAttribute("data-tooltip") || "").trim();
-  const phys = (anchor.getAttribute("data-tip-physics") || "").trim();
-  const kbd = (anchor.getAttribute("data-tip-shortcut") || "").trim();
-  const nativeT = (
-    anchor.getAttribute("data-cgs-title") ||
-    anchor.getAttribute("data-native-title") ||
-    ""
-  ).trim();
-  const fallbackText = dataTooltip || nativeT;
-  const hasRichTip = Boolean(title || body);
-
-  const rawTitle = hasRichTip ? title : (fallbackText.length <= 52 ? fallbackText : "");
-  const rawBody = hasRichTip ? body : (fallbackText.length > 52 ? fallbackText : "");
-  const showTitle = rawTitle.length > 0;
-  const showBody = rawBody.length > 0 && (v3dSettings.tooltipShowDetails || !showTitle);
-  const showKbd = v3dSettings.tooltipShowShortcuts && kbd.length > 0;
-  const showPhys = v3dSettings.tooltipShowPhysics && phys.length > 0;
-  if (!showTitle && !showBody && !showPhys) {
-    hideV3dTooltip();
-    return;
-  }
-
-  v3dTipTitle.textContent = showTitle ? rawTitle : "";
-  v3dTipTitle.hidden = !showTitle;
-  v3dTipKbd.textContent = kbd;
-  v3dTipKbd.hidden = !showKbd;
-  v3dTipHead.hidden = !showTitle && !showKbd;
-  v3dTipBody.textContent = showBody ? rawBody : "";
-  v3dTipBody.hidden = !showBody;
-  v3dTipPhys.textContent = phys;
-  v3dTipPhys.hidden = !showPhys;
-
-  v3dTipEl.style.left = "-9999px";
-  v3dTipEl.style.top = "-9999px";
-  v3dTipEl.classList.add("is-measuring");
-  const w = v3dTipEl.offsetWidth || 200;
-  const h = v3dTipEl.offsetHeight || 44;
-  v3dTipEl.classList.remove("is-measuring");
-
-  const r = anchor.getBoundingClientRect();
-  const vw = window.innerWidth;
-  const vh = window.innerHeight;
-  const pref = anchor.getAttribute("data-tip-placement") || "bottom";
-  let left;
-  let top;
-  if (pref === "right") {
-    left = r.right + 8;
-    top = r.top + r.height / 2 - h / 2;
-    if (top + h > vh - 10) top = vh - h - 10;
-    if (top < 10) top = 10;
-    if (left + w > vw - 10) left = Math.max(r.right + 6, vw - w - 10);
-  } else {
-    left = r.left + r.width / 2 - w / 2;
-    top = r.bottom + 8;
-    if (top + h > vh - 10) top = r.top - h - 8;
-    if (left + w > vw - 10) left = vw - w - 10;
-    if (left < 10) left = 10;
-    if (top < 10) top = 10;
-  }
-
-  v3dTipEl.style.left = `${Math.round(left)}px`;
-  v3dTipEl.style.top = `${Math.round(top)}px`;
-  v3dTipEl.setAttribute("aria-hidden", "false");
-  v3dTipEl.classList.add("visible");
-  v3dTipVisible = true;
-
-  linkV3dDescribedBy(anchor);
-  if (window.parent && window.parent !== window) {
-    try {
-      window.parent.postMessage({ type: "cgs-hide-tooltip" }, "*");
-    } catch {}
-  }
-}
-
-function findV3dTooltipAnchor(target) {
-  if (!(target instanceof Element)) return null;
-  const anchor = target.closest(V3D_TOOLTIP_SELECTOR);
-  if (anchor) {
-    if (anchor.hasAttribute("data-tip-ignore")) return null;
-    if (V3D_SKIP_TITLE_TAGS.has(anchor.tagName.toUpperCase())) return null;
-    return anchor;
-  }
-  const label = target.closest("label");
-  const control = label && "control" in label ? label.control : null;
-  if (control instanceof Element && control.matches(V3D_TOOLTIP_SELECTOR)) {
-    if (control.hasAttribute("data-tip-ignore")) return null;
-    if (V3D_SKIP_TITLE_TAGS.has(control.tagName.toUpperCase())) return null;
-    return control;
-  }
-  return null;
-}
-
-function scheduleV3dTooltip(anchor, delayMs) {
-  clearV3dHideTimer();
-  if (v3dTipTimer !== null) clearTimeout(v3dTipTimer);
-  unlinkV3dDescribedBy();
-  v3dTipAnchor = anchor;
-  if (v3dTipVisible || delayMs <= 0) {
-    showV3dTooltipFor(anchor);
-  } else {
-    v3dTipTimer = setTimeout(() => {
-      v3dTipTimer = null;
-      if (v3dTipAnchor === anchor) showV3dTooltipFor(anchor);
-    }, Math.max(0, delayMs));
-  }
-}
-
-document.addEventListener("pointerenter", (e) => {
-  if (e.target instanceof Element) stashV3dAncestors(e.target);
-}, true);
-document.addEventListener("pointerover", (e) => {
-  if (e.pointerType === "touch") return;
-  if (e.target instanceof Node && v3dTipEl.contains(e.target)) {
-    clearV3dHideTimer();
-    return;
-  }
-  if (e.target instanceof Element) stashV3dAncestors(e.target);
-  const anchor = findV3dTooltipAnchor(e.target);
-  if (!anchor) return;
-  stashV3dAncestors(anchor);
-  if (!v3dSettings.tooltipsEnabled) {
-    hideV3dTooltip();
-    return;
-  }
-  if (anchor === v3dTipAnchor && (v3dTipVisible || v3dTipTimer !== null)) {
-    clearV3dHideTimer();
-    return;
-  }
-  clearV3dHideTimer();
-  scheduleV3dTooltip(anchor, v3dSettings.tooltipDelayMs);
-}, true);
-document.addEventListener("pointerout", (e) => {
-  if (!v3dTipAnchor) return;
-  if (e.relatedTarget instanceof Node) {
-    if (
-      v3dTipAnchor.contains(e.relatedTarget) ||
-      findV3dTooltipAnchor(e.relatedTarget) === v3dTipAnchor ||
-      v3dTipEl.contains(e.relatedTarget)
-    ) {
-      clearV3dHideTimer();
-      return;
-    }
-  }
-  const fromAnchor =
-    !(e.target instanceof Node) ||
-    v3dTipAnchor.contains(e.target) ||
-    findV3dTooltipAnchor(e.target) === v3dTipAnchor;
-  const fromTooltip = e.target instanceof Node && v3dTipEl.contains(e.target);
-  if (!fromAnchor && !fromTooltip) return;
-  if (!e.relatedTarget) {
-    hideV3dTooltip();
-    return;
-  }
-  scheduleV3dHide();
-}, true);
-if (document.documentElement) {
-  document.documentElement.addEventListener("pointerleave", hideV3dTooltip);
-}
-document.addEventListener("pointerdown", () => {
-  v3dLastPointerDownAt = Date.now();
-  hideV3dTooltip();
-}, true);
-document.addEventListener("click", hideV3dTooltip, true);
-document.addEventListener("focusin", (e) => {
-  if (e.target instanceof Element) stashV3dAncestors(e.target);
-  const anchor = findV3dTooltipAnchor(e.target);
-  if (!anchor) return;
-  stashV3dAncestors(anchor);
-  if (!v3dSettings.tooltipsEnabled) {
-    hideV3dTooltip();
-    return;
-  }
-  if (Date.now() - v3dLastPointerDownAt < 150) return;
-  let isFocusVisible = true;
-  try { isFocusVisible = anchor.matches(":focus-visible"); } catch {}
-  if (!isFocusVisible) return;
-  scheduleV3dTooltip(anchor, Math.min(v3dSettings.tooltipDelayMs, 220));
-}, true);
-document.addEventListener("focusout", (e) => {
-  if (!v3dTipAnchor) return;
-  if (e.relatedTarget instanceof Node && v3dTipAnchor.contains(e.relatedTarget)) return;
-  hideV3dTooltip();
-}, true);
-document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape") hideV3dTooltip();
-}, true);
-window.addEventListener("scroll", hideV3dTooltip, true);
-window.addEventListener("resize", hideV3dTooltip);
-window.addEventListener("blur", hideV3dTooltip);
-window.addEventListener("message", (ev) => {
-  if (ev.data && typeof ev.data === "object" && ev.data.type === "cgs-hide-tooltip") {
-    hideV3dTooltip();
-  }
-});
-
-function applySyncedStudioSettings(msg) {
-  if (typeof msg.tooltipsEnabled === "boolean") v3dSettings.tooltipsEnabled = msg.tooltipsEnabled;
-  if (typeof msg.tooltipDelayMs === "number") v3dSettings.tooltipDelayMs = msg.tooltipDelayMs;
-  if (typeof msg.tooltipShowShortcuts === "boolean") v3dSettings.tooltipShowShortcuts = msg.tooltipShowShortcuts;
-  if (typeof msg.tooltipShowPhysics === "boolean") v3dSettings.tooltipShowPhysics = msg.tooltipShowPhysics;
-  if (typeof msg.tooltipShowDetails === "boolean") v3dSettings.tooltipShowDetails = msg.tooltipShowDetails;
-  if (typeof msg.reducedMotion === "boolean") v3dSettings.reducedMotion = msg.reducedMotion;
-  if (msg.mathTypography === "plain" || msg.mathTypography === "latex") {
-    v3dSettings.mathTypography = msg.mathTypography;
-  }
-  applyV3dSettingsDom();
-  if (!v3dSettings.tooltipsEnabled) {
-    hideV3dTooltip();
-  } else if (v3dTipVisible && v3dTipAnchor) {
-    showV3dTooltipFor(v3dTipAnchor);
-  }
-}
+/* ===== Unified Tooltip System (shared module from ui/src/lib/unifiedTooltip.ts) ===== */
+installUnifiedTooltip();
 
 function enrichMounted3dTooltips() {
   const setTip = (selector, title, body, shortcut, physics) => {
@@ -3126,7 +2609,7 @@ function enrichMounted3dTooltips() {
   setTip('[data-v3d-proj="ortho"]', "Orthographic Projection", "Zero-parallax parallel projection ideal for exact scale & impact parameter comparisons.", "");
   setTip('[data-v3d-proj="persp"]', "Perspective Projection", "Natural 3D depth foreshortening with adjustable camera FOV.", "");
   setTip("#v3-depth-near, #v3-slab-near", "3D Depth Slab Bounds", "Slice along the line-of-sight axis to isolate foreground, midplane, or background gas.", "", "s / L_box ∈ [0.00, 1.00]");
-  stashV3dSubtree(document.body);
+  promoteSubtreeTitles(document.body);
 }
 
 const mode = qs.get("mode") === "local" ? "local" : "hosted";
@@ -3159,7 +2642,7 @@ const { mount } = await import(viewerModulePath);
 
 function buildLocalManifestUrl() {
   const mp = new URLSearchParams();
-  for (const k of ["n", "object_id", "scale", "suite", "box_size"]) {
+  for (const k of ["n", "object_id", "scale", "suite", "box_size", "model"]) {
     const v = qs.get(k);
     if (v) mp.set(k, v);
   }
@@ -6399,8 +5882,10 @@ const splatRenderModeState = {
 };
 
 const astroSplatCanvasEl = document.getElementById("v3d-astro-splat-canvas");
+const astroSplatBadgeEl = document.getElementById("v3d-splat-boundary-badge");
 const astroSplatStageController = createAstroSplatStageController({
   canvas: astroSplatCanvasEl,
+  badgeEl: astroSplatBadgeEl,
   stageEl: document.getElementById("v3d-stage"),
   getViewer: () => viewer,
   getApiBase: () => (typeof app?.apiBase === "string" ? app.apiBase : ""),
@@ -9922,7 +9407,7 @@ window.addEventListener("message", (ev) => {
       }
     }
   } else if (msg.type === "cgs-settings-sync") {
-    applySyncedStudioSettings(msg);
+    applyStandaloneTooltipSettings(msg);
   } else if (msg.type === "cgs:set-parttype-layer") {
     if (msg.layer === "dm" || msg.layer === "smbh") {
       setPartTypeLayer(msg.layer, Boolean(msg.enabled), { silent: Boolean(msg.silent) });
@@ -10456,7 +9941,7 @@ var webgpuUsable = false;
     },
     onDeviceLost: (info) => {
       const reason = info?.reason === "error" ? "WebGPU error; fell back to WebGL2" : "WebGPU device lost; fell back to WebGL2";
-      pill.dataset.tip = reason;
+      pill.dataset.tooltip = reason;
       postToParent({ type: "cgs:webgpu-device-lost", reason });
     },
     onRender: (renderMs) => {
@@ -10702,7 +10187,7 @@ function scheduleView3dRules() {
 
 function probeSplatPack() {
   splatPackReady = null;
-  void astroSplatStageController.probePack().then((pack) => {
+  void astroSplatStageController.probePack({ refresh: true }).then((pack) => {
     splatPackReady = Boolean(pack);
     scheduleView3dRules();
   });

@@ -1,10 +1,15 @@
 import assert from 'node:assert/strict';
-import { readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { afterEach, beforeEach, describe, it } from 'node:test';
 import { settingsStore } from '../../state/settings';
 import {
+  applyStandaloneTooltipSettings,
+  standaloneTooltipSettings,
+} from '../standaloneTooltipSettings';
+import {
   UnifiedTooltipController,
+  anchorPopupOpen,
   menuOpenElsewhere,
   parseTooltipPayload,
   promoteAncestorTitles,
@@ -970,128 +975,65 @@ describe('UnifiedTooltipController — single tooltip, zero native duplicates', 
     }
   });
 
-  it('portals/shared/js/tips.js initTips(doc) is a strict no-op when unified tooltip is active (zero #tip nodes, zero listeners)', async () => {
-    const tipsPath = resolve(process.cwd(), '..', 'portals', 'shared', 'js', 'tips.js');
-    const tipsMod = (await import(`file://${tipsPath}`)) as {
-      initTips: (doc?: unknown) => {
-        show: (...args: unknown[]) => void;
-        hide: () => void;
-        readonly current: unknown;
-        el: unknown;
-      };
+  it('ships standalone unifiedTooltip.js matching ui/src/lib/unifiedTooltip.ts with zero legacy tips.js or inline unified3d engine', async () => {
+    const repoRoot = resolve(process.cwd(), '..');
+    const tipsPath = resolve(repoRoot, 'portals', 'shared', 'js', 'tips.js');
+    assert.equal(existsSync(tipsPath), false, 'portals/shared/js/tips.js must be removed');
+
+    const standalonePath = resolve(repoRoot, 'portals', 'shared', 'js', 'unifiedTooltip.js');
+    assert.equal(existsSync(standalonePath), true, 'portals/shared/js/unifiedTooltip.js must exist');
+
+    const buildScriptPath = resolve(process.cwd(), 'scripts', 'build-standalone-tooltip.mjs');
+    const { generateStandaloneTooltipJs } = (await import(`file://${buildScriptPath}`)) as {
+      generateStandaloneTooltipJs: () => Promise<string>;
     };
+    const expectedJs = await generateStandaloneTooltipJs();
+    const actualJs = readFileSync(standalonePath, 'utf8');
+    assert.equal(
+      actualJs,
+      expectedJs,
+      'portals/shared/js/unifiedTooltip.js is out of date; run `npm run build:tooltip` in ui/',
+    );
 
-    const makeFakeDoc = (opts: {
-      hasAttr?: boolean;
-      hasUnifiedNode?: boolean;
-      strayTipCount?: number;
-    }) => {
-      let createdTip = 0;
-      let listenerCount = 0;
-      let removedStray = 0;
-      const strayNodes = Array.from({ length: opts.strayTipCount ?? 0 }, () => ({
-        remove: () => {
-          removedStray++;
-        },
-      }));
-      return {
-        documentElement: {
-          hasAttribute: (name: string) =>
-            Boolean(opts.hasAttr && name === 'data-cgs-unified-tooltip'),
-        },
-        body: {
-          append: () => {
-            createdTip++;
-          },
-        },
-        defaultView: {
-          addEventListener: () => {
-            listenerCount++;
-          },
-        },
-        createElement: () => {
-          createdTip++;
-          return {};
-        },
-        addEventListener: () => {
-          listenerCount++;
-        },
-        querySelector: (sel: string) => {
-          if (
-            opts.hasUnifiedNode &&
-            (sel.includes('[data-cgs-tooltip]') ||
-              sel.includes('#cgs-v3d-unified-tooltip') ||
-              sel.includes('#cgs-unified-tooltip'))
-          ) {
-            return { id: 'cgs-v3d-unified-tooltip' };
-          }
-          return null;
-        },
-        querySelectorAll: (sel: string) => {
-          if (sel.includes('#tip') || sel.includes('.tip')) {
-            return strayNodes;
-          }
-          return [];
-        },
-        get stats() {
-          return { createdTip, listenerCount, removedStray };
-        },
-      };
-    };
-
-    // Case 1: documentElement carries data-cgs-unified-tooltip="1" (plus stray #tip cleanup)
-    const docByAttr = makeFakeDoc({ hasAttr: true, strayTipCount: 2 });
-    const api1 = tipsMod.initTips(docByAttr);
-    assert.equal(api1.el, null, 'initTips must not create #tip when data-cgs-unified-tooltip is set');
-    assert.equal(api1.current, null);
-    api1.show();
-    api1.hide();
-    assert.equal(docByAttr.stats.createdTip, 0, 'zero legacy #tip nodes created');
-    assert.equal(docByAttr.stats.listenerCount, 0, 'zero legacy tooltip listeners attached');
-    assert.equal(docByAttr.stats.removedStray, 2, 'stray #tip elements must be removed');
-
-    // Case 2: document already contains [data-cgs-tooltip] / #cgs-v3d-unified-tooltip
-    const docByNode = makeFakeDoc({ hasUnifiedNode: true, strayTipCount: 1 });
-    const api2 = tipsMod.initTips(docByNode);
-    assert.equal(api2.el, null, 'initTips must not create #tip when unified tooltip node exists');
-    assert.equal(docByNode.stats.createdTip, 0);
-    assert.equal(docByNode.stats.listenerCount, 0);
-    assert.equal(docByNode.stats.removedStray, 1);
-  });
-
-  it('portals/unified3d/index.html enforces single unified tooltip, suppresses legacy #tip.tip, resolves label controls, and syncs tooltipShowDetails', () => {
-    const unified3dPath = resolve(process.cwd(), '..', 'portals', 'unified3d', 'index.html');
-    const html = readFileSync(unified3dPath, 'utf8');
-
+    const unified3dHtml = readFileSync(resolve(repoRoot, 'portals', 'unified3d', 'index.html'), 'utf8');
     assert.match(
-      html,
-      /document\.documentElement\.setAttribute\(["']data-cgs-unified-tooltip["'],\s*["']1["']\)/,
-      'unified3d/index.html must set data-cgs-unified-tooltip="1" before viewer3d.mount',
+      unified3dHtml,
+      /from\s+["']\/portals\/shared\/js\/unifiedTooltip\.js["']/,
+      'unified3d/index.html must import standalone unifiedTooltip.js',
     );
     assert.match(
-      html,
-      /#tip\.tip,\s*\.tip\[role="tooltip"\]\s*\{[^}]*display:\s*none\s*!important;[^}]*visibility:\s*hidden\s*!important;[^}]*pointer-events:\s*none\s*!important;/s,
-      'unified3d/index.html must defensively hide legacy #tip.tip and .tip[role="tooltip"] via CSS',
+      unified3dHtml,
+      /installUnifiedTooltip\(\)/,
+      'unified3d/index.html must call installUnifiedTooltip()',
     );
     assert.match(
-      html,
-      /querySelectorAll\(["']#tip,\s*\.tip\[role='tooltip'\]["']\)/,
-      'unified3d/index.html must remove any stray #tip elements on boot',
+      unified3dHtml,
+      /applyStandaloneTooltipSettings\(msg\)/,
+      'unified3d/index.html must forward cgs-settings-sync to applyStandaloneTooltipSettings',
+    );
+    assert.equal(
+      unified3dHtml.includes('cgs-v3d-unified-tooltip'),
+      false,
+      'unified3d/index.html must not keep its inline #cgs-v3d-unified-tooltip engine',
+    );
+
+    for (const portal of ['cgm', 'icm', 'igm', 'ism']) {
+      const appJs = readFileSync(resolve(repoRoot, 'portals', portal, 'js', 'app.js'), 'utf8');
+      const v3dJs = readFileSync(resolve(repoRoot, 'portals', portal, 'js', 'viewer3d.js'), 'utf8');
+      assert.equal(appJs.includes('tips.js'), false, `${portal}/js/app.js must not import tips.js`);
+      assert.equal(v3dJs.includes('tips.js'), false, `${portal}/js/viewer3d.js must not import tips.js`);
+      assert.match(appJs, /installUnifiedTooltip\(\)/, `${portal}/js/app.js must start unifiedTooltip`);
+      assert.match(v3dJs, /installUnifiedTooltip\(\)/, `${portal}/js/viewer3d.js must start unifiedTooltip`);
+    }
+
+    const learnMainJs = readFileSync(
+      resolve(repoRoot, 'portals', 'learn', 'how-a-spectrum-is-made', 'js', 'main.js'),
+      'utf8',
     );
     assert.match(
-      html,
-      /tooltipShowDetails/,
-      'unified3d/index.html must support and sync tooltipShowDetails',
-    );
-    assert.match(
-      html,
-      /target\.closest\(["']label["']\)/,
-      'findV3dTooltipAnchor must resolve <label> hover targets to their associated control',
-    );
-    assert.match(
-      html,
-      /findV3dTooltipAnchor\(e\.target\)\s*===\s*v3dTipAnchor/,
-      'pointerout must hide tooltip when leaving a <label> that resolved to v3dTipAnchor',
+      learnMainJs,
+      /installUnifiedTooltip\(\)/,
+      'portals/learn main.js must install unifiedTooltip',
     );
 
     const payload = settingsStore.getIframeSyncPayload();
@@ -1100,5 +1042,118 @@ describe('UnifiedTooltipController — single tooltip, zero native duplicates', 
       'boolean',
       'settingsStore.getIframeSyncPayload() must include tooltipShowDetails',
     );
+  });
+
+  it('resolves <label> hover targets to their associated control, uses label rect when input is 0x0, and hides on pointerout', (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const label = mockDoc.createElement('label') as MockElement & { control?: MockElement };
+    const span = mockDoc.createElement('span');
+    span.textContent = 'Single';
+    const input = mockDoc.createElement('input');
+    input.setAttribute('type', 'radio');
+    input.setAttribute('data-tooltip', 'One panel per line');
+    // Hidden radio input inside .seg label has 0x0 bounding rect while <label> has layout rect
+    (input as unknown as { getBoundingClientRect: () => Record<string, number> }).getBoundingClientRect = () => ({
+      left: 0,
+      top: 0,
+      right: 0,
+      bottom: 0,
+      width: 0,
+      height: 0,
+    });
+    label.control = input;
+    label.appendChild(input);
+    label.appendChild(span);
+    mockDoc.body.appendChild(label);
+
+    controller.install();
+    mockDoc.dispatch('pointerover', { target: span, pointerType: 'mouse' });
+    t.mock.timers.tick(120);
+    assert.equal(controller.isVisible(), true, 'hovering label text must show control tooltip');
+
+    mockDoc.dispatch('pointerout', { target: span, relatedTarget: null, pointerType: 'mouse' });
+    t.mock.timers.tick(200);
+    assert.equal(controller.isVisible(), false, 'leaving label must hide control tooltip');
+  });
+
+  it('suppresses tooltip while anchor popover (.pop) is open and hides if popover opens while visible', (t) => {
+    t.mock.timers.enable({ apis: ['setTimeout'] });
+    const pop = mockDoc.createElement('div');
+    pop.id = 'pop-read';
+    pop.className = 'pop';
+    (pop as unknown as { classList: MockClassList }).classList.add('pop');
+    pop.hidden = true;
+
+    const btn = mockDoc.createElement('button');
+    btn.setAttribute('aria-controls', 'pop-read');
+    btn.setAttribute('aria-expanded', 'false');
+    btn.setAttribute('data-tooltip', 'How to read the panels');
+    mockDoc.body.appendChild(btn);
+    mockDoc.body.appendChild(pop);
+    (mockDoc as unknown as { getElementById?: (id: string) => MockElement | null }).getElementById = (id: string) =>
+      id === 'pop-read' ? pop : null;
+
+    controller.install();
+    assert.equal(anchorPopupOpen(btn as unknown as Element), false);
+
+    mockDoc.dispatch('pointerover', { target: btn, pointerType: 'mouse' });
+    t.mock.timers.tick(120);
+    assert.equal(controller.isVisible(), true);
+
+    pop.hidden = false;
+    btn.setAttribute('aria-expanded', 'true');
+    assert.equal(anchorPopupOpen(btn as unknown as Element), true);
+    MockMutationObserver.instances[0].emit([
+      { type: 'attributes', attributeName: 'aria-expanded', target: btn },
+    ]);
+    assert.equal(controller.isVisible(), false, 'tooltip must hide when its .pop opens');
+  });
+
+  it('menuOpenElsewhere respects open menus in same-origin parent frames and ignores cross-origin errors', () => {
+    const btn = mockDoc.createElement('button');
+    btn.setAttribute('data-tooltip', '3D Control');
+    mockDoc.body.appendChild(btn);
+
+    const parentMenuTrigger = mockDoc.createElement('button');
+    parentMenuTrigger.setAttribute('aria-haspopup', 'menu');
+    parentMenuTrigger.setAttribute('aria-expanded', 'true');
+    const fakeParentDoc = {
+      querySelectorAll: (sel: string) => (sel.includes('aria-haspopup') ? [parentMenuTrigger] : []),
+    };
+    (mockWin as unknown as Record<string, unknown>).parent = { document: fakeParentDoc };
+    assert.equal(
+      menuOpenElsewhere(btn as unknown as Element),
+      true,
+      'open menu in same-origin parent document must suppress child iframe tooltip',
+    );
+
+    (mockWin as unknown as Record<string, unknown>).parent = {
+      get document() {
+        throw new Error('SecurityError');
+      },
+    };
+    assert.equal(
+      menuOpenElsewhere(btn as unknown as Element),
+      false,
+      'cross-origin parent access error must fail closed to false',
+    );
+  });
+
+  it('standaloneTooltipSettings reads settings, honors ?tooltips=0, and updates via applyStandaloneTooltipSettings', () => {
+    applyStandaloneTooltipSettings({
+      tooltipsEnabled: true,
+      tooltipDelayMs: 350,
+      tooltipShowDetails: false,
+      mathTypography: 'latex',
+    });
+    assert.equal(standaloneTooltipSettings.get().tooltipsEnabled, true);
+    applyStandaloneTooltipSettings({ tooltipsEnabled: false, tooltipShowDetails: true, mathTypography: 'plain' });
+    const snap = standaloneTooltipSettings.get();
+    assert.equal(snap.tooltipsEnabled, false);
+    assert.equal(snap.tooltipShowDetails, true);
+    assert.equal(snap.mathTypography, 'plain');
+    assert.equal(mockDoc.documentElement.dataset.tooltipsEnabled, 'false');
+    assert.equal(mockDoc.documentElement.dataset.mathMode, 'plain');
+    applyStandaloneTooltipSettings({ tooltipsEnabled: true, tooltipShowDetails: false, mathTypography: 'latex' });
   });
 });

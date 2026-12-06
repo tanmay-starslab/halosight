@@ -60,6 +60,9 @@ HALOSIGHT_KEEP=(
   "shared/js/astroSplatStageController.js"
   "shared/js/gaussianSplatRenderer.js"
   "shared/js/gaussianSplatWebGPU.js"
+  # Single unified tooltip system (#1506): standalone bundle built from ui/src/lib/unifiedTooltip.ts
+  "shared/js/unifiedTooltip.js"
+  "shared/js/ionTips.js"
 )
 
 DEDUP_ONLY=0
