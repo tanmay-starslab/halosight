@@ -41,7 +41,6 @@ def fail(toolkit: str, error: str, code: int = 2) -> None:
 
 def run_colossus(req: dict[str, Any]) -> dict[str, Any]:
     try:
-        import numpy as np
         import colossus
         from colossus.cosmology import cosmology
         from colossus.lss import mass_function

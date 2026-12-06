@@ -25,7 +25,7 @@ pub mod cmb_api;
 pub mod colossus_toolkit_api;
 pub mod compare_api;
 pub mod cosmo_evo_api;
-pub mod cosmo_igm_upstream;
+pub use api_helpers::cosmo_igm_upstream;
 pub mod cosmic_rays_api;
 pub mod dm_halos_api;
 pub mod dsps_toolkit_api;
