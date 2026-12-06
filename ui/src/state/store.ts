@@ -184,9 +184,12 @@ export interface ShareableCameraPoseSnapshot {
 
 export function buildWorkspaceHash(
   ws: Pick<PersistedWorkspaceState, 'scale' | 'objectId' | 'layoutMode' | 'theme'> &
-    PersistedWorkspaceCameraFields,
+    PersistedWorkspaceCameraFields & {
+      swapPanes?: boolean;
+    },
 ): string {
   let hash = `#scale=${encodeURIComponent(ws.scale)}&obj=${encodeURIComponent(ws.objectId)}&layout=${encodeURIComponent(ws.layoutMode)}&theme=${encodeURIComponent(ws.theme)}`;
+  if (ws.swapPanes) hash += '&swap=1';
   if (ws.cam) hash += `&cam=${encodeURIComponent(ws.cam)}`;
   if (ws.pv) hash += `&pv=${encodeURIComponent(ws.pv)}`;
   if (ws.proj) hash += `&proj=${encodeURIComponent(ws.proj)}`;
@@ -348,37 +351,54 @@ function getDefaultObjectForScale(scale: ScaleId): CosmicObject {
   return CATALOG_OBJECTS.find((o) => o.scale === scale) ?? NATIVE_BENCHMARK_GALAXY;
 }
 
+const EXPLICIT_NON_SPECTRA_WS = new Set([
+  'cgm',
+  '3d',
+  '3dview',
+  'halo',
+  'cgm3d',
+  'fits',
+  '2d',
+  'maps',
+  '2dmaps',
+  'imaging',
+  'image',
+  'ifu',
+  'studio',
+  'labs',
+  'agent',
+  'hub',
+]);
+
+const EXPLICIT_SPECTRA_WS = new Set(['spectra', '1d', 'spec', 'spectroscopy', 'voigt']);
+
 export function resolveInitialLayoutMode(opts: {
   hashLayoutMode?: LayoutMode;
   savedLayoutMode?: LayoutMode;
   search?: string;
 }): LayoutMode {
-  if (opts.hashLayoutMode) {
-    return opts.hashLayoutMode;
-  }
   const rawSearch =
     opts.search ?? (typeof window !== 'undefined' ? window.location.search : '');
+  let rawWs = '';
   if (rawSearch) {
     try {
       const params = new URLSearchParams(
         rawSearch.startsWith('?') ? rawSearch.slice(1) : rawSearch,
       );
-      const rawWs = (params.get('workspace') ?? params.get('ws') ?? '')
+      rawWs = (params.get('workspace') ?? params.get('ws') ?? params.get('tab') ?? '')
         .trim()
         .toLowerCase()
         .replace(/[\s_-]+/g, '');
-      if (
-        rawWs === 'spectra' ||
-        rawWs === '1d' ||
-        rawWs === 'spec' ||
-        rawWs === 'spectroscopy' ||
-        rawWs === 'voigt'
-      ) {
-        return 'spectra';
-      }
     } catch {
       // ignore malformed URL search string
     }
+  }
+  if (EXPLICIT_SPECTRA_WS.has(rawWs)) {
+    return 'spectra';
+  }
+  const hasExplicitNonSpectraWs = EXPLICIT_NON_SPECTRA_WS.has(rawWs);
+  if (opts.hashLayoutMode && !(hasExplicitNonSpectraWs && opts.hashLayoutMode === 'spectra')) {
+    return opts.hashLayoutMode;
   }
   if (opts.savedLayoutMode && opts.savedLayoutMode !== 'spectra') {
     return opts.savedLayoutMode;
@@ -654,6 +674,7 @@ export class StudioStore {
       objectId: this.state.activeObject.id,
       layoutMode: this.state.layoutMode,
       theme: this.state.theme,
+      swapPanes: this.state.swapPanes,
     });
   }
 
@@ -894,6 +915,23 @@ export class StudioStore {
     for (const listener of this.listeners) {
       listener(this.state, changed);
     }
+  }
+
+  normalizeLayoutForWorkspace(
+    ws: 'cgm' | 'fits' | 'spectra' | 'studio',
+    opts?: { syncHash?: boolean },
+  ): void {
+    if (ws !== 'cgm' || this.state.layoutMode !== 'spectra') return;
+    if (opts?.syncHash === false) {
+      this.suppressHashSync = true;
+      try {
+        this.patch({ layoutMode: '3d' });
+      } finally {
+        this.suppressHashSync = false;
+      }
+      return;
+    }
+    this.patch({ layoutMode: '3d' });
   }
 
   toggleSwapPanes(): boolean {

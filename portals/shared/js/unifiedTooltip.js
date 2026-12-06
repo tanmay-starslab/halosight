@@ -1347,6 +1347,9 @@ var UnifiedTooltipController = class _UnifiedTooltipController {
             }
           }
         }
+        if (this.activeAnchor && !this.activeAnchor.isConnected) {
+          this.hide();
+        }
       });
       this.observer.observe(observeRoot, {
         subtree: true,
