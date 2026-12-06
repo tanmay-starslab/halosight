@@ -368,25 +368,72 @@ def detect_sim_code(f, path: str = "") -> tuple[str, int]:
     ):
         return "SIMBA", 3
 
-    # GIZMO / FIRE-2 check
+    # FIRE-2 provenance (CutoutInfo.Selection["source"] / Header SimulationName / ReadMe),
+    # checked before AREPO/TNG because slimmed FIRE-2 cutouts carry TNG field names.
     if (
         "feedback in realistic environments" in readme
-        or "fire" in readme
-        or FIRE_NAME_RE.search(sim_name)
-        or FIRE_NAME_RE.search(source)
+        or FIRE_NAME_RE.search(readme) is not None
+        or FIRE_NAME_RE.search(sim_name) is not None
+        or FIRE_NAME_RE.search(source) is not None
         or "Compactify_Version" in h_keys
-        or ("SmoothingLength" in pt0_keys and "Metallicity" in pt0_keys and "GFM_Metallicity" not in pt0_keys)
     ):
         return "GIZMO/FIRE-2", 2
 
     # AREPO / IllustrisTNG check
     if (
         "tng" in sim_name
+        or "tng" in readme
+        or "tng" in source
         or "illustris" in sim_name
+        or "illustris" in readme
+        or "illustris" in source
         or "GFM_Metallicity" in pt0_keys
         or "GFM_Metals" in pt0_keys
-        or ("ElectronAbundance" in pt0_keys and "SmoothingLength" not in pt0_keys and "PartType0" in f)
+        or "GFM_CoolingRate" in pt0_keys
+        or "GFM_AGNRadiation" in pt0_keys
     ):
+        return "AREPO/TNG", 0
+
+    # GIZMO / STARFORGE (Sub-pc GMC) check before generic GIZMO/FIRE-2 field check
+    pt5_keys = (
+        set(f["PartType5"].keys())
+        if "PartType5" in f and hasattr(f["PartType5"], "keys")
+        else set()
+    )
+    all_gizmo_keys = pt0_keys | pt5_keys
+    if (
+        "starforge" in sim_name
+        or "starforge" in readme
+        or "starforge" in source
+        or "ProtoStellarStage" in all_gizmo_keys
+        or "ProtoStellarRadius_inSolar" in all_gizmo_keys
+        or "MolecularMassFraction" in all_gizmo_keys
+        or (
+            "PartType5" in f
+            and "SmoothingLength" in pt0_keys
+            and (
+                "BH_Mass" in all_gizmo_keys
+                or "StarFormationTime" in all_gizmo_keys
+                or "Dust_Temperature" in all_gizmo_keys
+            )
+        )
+    ):
+        return "GIZMO/STARFORGE", 2
+
+    # GIZMO / FIRE-2 field check (matches schema.rs: SmoothingLength + Metallicity/Potential/Flag_Sfr/Flag_Metals)
+    if (
+        "SmoothingLength" in pt0_keys
+        and (
+            "Metallicity" in pt0_keys
+            or "Potential" in pt0_keys
+            or "Flag_Sfr" in h_keys
+            or "Flag_Metals" in h_keys
+        )
+    ):
+        return "GIZMO/FIRE-2", 2
+
+    # AREPO / IllustrisTNG moving-mesh fallback: ElectronAbundance without SPH SmoothingLength
+    if "PartType0" in f and "ElectronAbundance" in pt0_keys and "SmoothingLength" not in pt0_keys:
         return "AREPO/TNG", 0
 
     # Grid / AMR codes. Athena++ .athdf files carry these root attributes (outputs/athena_hdf5.cpp).
@@ -570,6 +617,16 @@ def _find_eagle_element_group(pt0):
             if hasattr(obj, "keys"):
                 return obj
     return None
+
+
+def _is_cutout_file(f, header, path: str) -> bool:
+    """Return True if the HDF5 file/header/filename identifies a subhalo/region cutout."""
+    return (
+        ("CutoutInfo" in f)
+        or ("CutoutID" in header)
+        or ("CutoutType" in header)
+        or ("cutout" in os.path.basename(path).lower())
+    )
 
 
 def _detection_shard(shards: list[str]) -> str:
@@ -851,12 +908,7 @@ def inspect_path(path: str, primary_only: bool = False) -> dict[str, Any]:
         z, _a, h, box_size_kpc, omega_m, omega_lambda = _extract_cosmology_and_box(f, sim_code)
 
         num_files_hdr = int(_attr_float(header.get("NumFilesPerSnapshot", len(shards)), len(shards)))
-        is_cutout = (
-            ("CutoutInfo" in f)
-            or ("CutoutID" in header)
-            or ("CutoutType" in header)
-            or ("cutout" in os.path.basename(primary).lower())
-        )
+        is_cutout = _is_cutout_file(f, header, primary)
 
         # Compute exact PartType counts purely from Header attributes (zero particle reads!)
         n_total = _attr_int_list(header.get("NumPart_Total", []))
@@ -909,22 +961,39 @@ def inspect_path(path: str, primary_only: bool = False) -> dict[str, Any]:
         dm_fields = list_group_fields(f, "PartType1")
         star_fields = list_group_fields(f, "PartType4")
         bh_fields = list_group_fields(f, "PartType5")
-        if det_shard != primary and (not gas_fields or not dm_fields or not star_fields or not bh_fields):
-            with _open_h5(det_shard) as fd:
-                if not gas_fields:
-                    gas_fields = list_group_fields(fd, "PartType0")
-                if not dm_fields:
-                    dm_fields = list_group_fields(fd, "PartType1")
-                if not star_fields:
-                    star_fields = list_group_fields(fd, "PartType4")
-                if not bh_fields:
-                    bh_fields = list_group_fields(fd, "PartType5")
-                for k in fd.keys():
-                    ks = str(k)
-                    if ks not in top_set:
-                        top_set.add(ks)
-                top_groups = sorted(top_set)
-                part_types_present = [k for k in top_groups if k.startswith("PartType")]
+        need_more_fields = (
+            (not gas_fields and (counts_arr[0] > 0 or det_shard != primary))
+            or (not dm_fields and counts_arr[1] > 0)
+            or (not star_fields and counts_arr[4] > 0)
+            or (not bh_fields and counts_arr[5] > 0)
+        )
+        if len(shards) > 1 and need_more_fields:
+            scan_shards = [det_shard] if det_shard != primary else []
+            scan_shards.extend(sp for sp in shards[1:] if sp != det_shard)
+            for sp in scan_shards:
+                with _open_h5(sp) as fd:
+                    if not gas_fields:
+                        gas_fields = list_group_fields(fd, "PartType0")
+                    if not dm_fields:
+                        dm_fields = list_group_fields(fd, "PartType1")
+                    if not star_fields:
+                        star_fields = list_group_fields(fd, "PartType4")
+                    if not bh_fields:
+                        bh_fields = list_group_fields(fd, "PartType5")
+                    for k in fd.keys():
+                        ks = str(k)
+                        if ks not in top_set:
+                            top_set.add(ks)
+                still_missing = (
+                    (not gas_fields and counts_arr[0] > 0)
+                    or (not dm_fields and counts_arr[1] > 0)
+                    or (not star_fields and counts_arr[4] > 0)
+                    or (not bh_fields and counts_arr[5] > 0)
+                )
+                if not still_missing:
+                    break
+            top_groups = sorted(top_set)
+            part_types_present = [k for k in top_groups if k.startswith("PartType")]
         header_attrs = sorted(str(k) for k in header.keys())
         cutout_source = _cutout_source(f)
         simulation_name = _attr_str(header, "SimulationName", "")
@@ -1193,16 +1262,17 @@ def _estimate_r200c_kpc(
     computed from total (gas + DM) enclosed mass vs `200 * rho_crit(z)`. When no DM is
     present, falls back to gas mass scaled by the cosmic baryon fraction `f_b = 0.157`.
     """
-    import h5py
     import numpy as np
 
     if r_gas_kpc.size == 0 or r_max_kpc <= 1.0:
         return None, False
-    if a is None or h is None or omega_m is None or omega_lambda is None:
+    if a is None or h is None:
         return None, False
+    om_val = 0.3089 if omega_m is None else float(omega_m)
+    ol_val = 0.6911 if omega_lambda is None else float(omega_lambda)
     a_safe = max(float(a), 1e-4)
     h_safe = max(float(h), 0.1)
-    ez2 = max(float(omega_m) / (a_safe ** 3) + float(omega_lambda), 1e-6)
+    ez2 = max(om_val / (a_safe ** 3) + ol_val, 1e-6)
     # H(z) in km/s/kpc = 0.1 * h * E(z); G = 4.30091e-6 kpc (km/s)^2 / Msun
     h_kpc = 0.1 * h_safe * (ez2 ** 0.5)
     rho_crit = (3.0 * h_kpc * h_kpc) / (8.0 * np.pi * 4.30091e-6)
@@ -1217,7 +1287,7 @@ def _estimate_r200c_kpc(
     for s_idx in active_shard_indices:
         sp = shards[s_idx]
         try:
-            with h5py.File(sp, "r") as f:
+            with _open_h5(sp) as f:
                 if "PartType1" in f and "Coordinates" in f["PartType1"]:
                     cnt = int(f["PartType1"]["Coordinates"].shape[0])
                     if cnt > 0:
@@ -1229,24 +1299,30 @@ def _estimate_r200c_kpc(
     used_dm = False
     if total_dm > 0:
         s1 = max(1, total_dm // max_dm_samples)
-        for sp, _cnt in shard_dm_counts:
+        window = -(-SLAB_ROWS // s1) * s1
+        for sp, cnt in shard_dm_counts:
             try:
-                with h5py.File(sp, "r") as f:
+                with _open_h5(sp) as f:
                     pt1 = f["PartType1"]
-                    c1 = np.asarray(pt1["Coordinates"][::s1], dtype=np.float64) * coord_scale
-                    if c1.size == 0:
-                        continue
-                    if "Masses" in pt1:
-                        m1 = np.asarray(pt1["Masses"][::s1], dtype=np.float64) * mass_scale_msun * s1
-                    else:
+                    has_masses = "Masses" in pt1
+                    m_part = 0.0
+                    if not has_masses:
                         mt = f["Header"].attrs.get("MassTable")
                         m_part = float(mt[1]) if mt is not None and len(mt) > 1 else 0.0
                         if m_part <= 0.0:
                             continue
-                        m1 = np.full(c1.shape[0], m_part * mass_scale_msun * s1, dtype=np.float64)
-                    r1 = np.linalg.norm(_periodic_diff(c1, center, periodic_box), axis=1)
-                    dm_r_parts.append(r1)
-                    dm_m_parts.append(m1)
+                    for row0 in range(0, cnt, window):
+                        row1 = min(cnt, row0 + window)
+                        c1 = np.asarray(pt1["Coordinates"][row0:row1], dtype=np.float64)[::s1] * coord_scale
+                        if c1.size == 0:
+                            continue
+                        if has_masses:
+                            m1 = np.asarray(pt1["Masses"][row0:row1], dtype=np.float64)[::s1] * mass_scale_msun * s1
+                        else:
+                            m1 = np.full(c1.shape[0], m_part * mass_scale_msun * s1, dtype=np.float64)
+                        r1 = np.linalg.norm(_periodic_diff(c1, center, periodic_box), axis=1)
+                        dm_r_parts.append(r1)
+                        dm_m_parts.append(m1)
             except Exception:
                 continue
         if dm_r_parts:
@@ -1295,7 +1371,8 @@ def _shrinking_sphere_center(coords, weights, start, periodic_box: float):
 
     start = np.asarray(start, dtype=np.float64)
     d = _periodic_diff(np.asarray(coords, dtype=np.float64), start, periodic_box)
-    w = np.maximum(np.asarray(weights, dtype=np.float64), 0.0)
+    w_raw = np.asarray(weights, dtype=np.float64)
+    w = np.where(np.isfinite(w_raw) & (w_raw > 0.0), w_raw, 0.0)
     n = d.shape[0]
     if n == 0 or not np.any(w > 0.0):
         return start
@@ -1977,7 +2054,7 @@ def load_parttype0_multifile(
             vel_scale = np.sqrt(a) * vel_unit_kms
             # GIZMO/FIRE-2 MHD stores PartType0/MagneticField directly in physical Gauss (1 G = 1e6 uG).
             # AREPO/Gadget stores comoving code units -> physical uG via (h / a^2) * sqrt(U_M / U_L^3) * U_V * 1e6.
-            if sim_code == "GIZMO/FIRE-2":
+            if sim_code in ("GIZMO/FIRE-2", "GIZMO/STARFORGE"):
                 b_scale_ug = 1.0e6
             else:
                 b_scale_ug = (h / max(a * a, 1e-12)) * b_unit_ug
@@ -1987,6 +2064,7 @@ def load_parttype0_multifile(
             egy_scale_erg = ((unit_mass_g * (unit_vel_cms ** 2)) / h) / 1.0e53
 
         cutout_center, cutout_half_kpc = parse_cutout_info(f0, a, h)
+        is_cutout_meta = _is_cutout_file(f0, header0, primary)
         hdr_num_files = int(_attr_float(header0.get("NumFilesPerSnapshot", 0), 0.0))
         hdr_n_gas = None
         nt = _attr_int_list(header0.get("NumPart_Total", []))
@@ -2005,7 +2083,7 @@ def load_parttype0_multifile(
             load_warnings.append(msg)
 
     # Cutouts can keep the parent snapshot's header totals, so skip the completeness checks for them.
-    is_cutout = cutout_center is not None or "cutout" in os.path.basename(primary).lower()
+    is_cutout = (cutout_center is not None) or is_cutout_meta
     if not is_cutout and hdr_num_files > 1 and hdr_num_files != shards_total:
         _warn_once(
             f"Header NumFilesPerSnapshot is {hdr_num_files} but {shards_total} shard file(s) were found; "
@@ -2313,7 +2391,7 @@ def load_parttype0_multifile(
                     # Y = 0 means the He species was not stored (gas is never He-free): fall back to XH_DEFAULT
                     xh_sel = np.where(zy[:, 1] > 0, 1.0 - zy[:, 0] - zy[:, 1], np.nan)
                 if xh_sel is not None:
-                    xh_sel = np.where(np.isfinite(xh_sel) & (xh_sel > 0.3) & (xh_sel <= 1.0), xh_sel, XH_DEFAULT)
+                    xh_sel = np.where(np.isfinite(xh_sel) & (xh_sel > 0.1) & (xh_sel <= 1.0), xh_sel, XH_DEFAULT)
                 else:
                     xh_sel = XH_DEFAULT
                 nh_sel = np.maximum(rho_cgs * xh_sel / PROTON_MASS_G, 1e-12)
@@ -2535,10 +2613,18 @@ def load_parttype0_multifile(
         center = cutout_center
     elif n >= 100:
         # Same rule as the radius-crop centre: shrinking sphere on the densest 0.5%, from the peak.
-        k_top = max(16, int(0.005 * n))
-        top_idx = np.argpartition(nh_cm3, -k_top)[-k_top:]
-        peak = coords[top_idx[int(np.argmax(nh_cm3[top_idx]))]]
-        center = _shrinking_sphere_center(coords[top_idx], masses_msun[top_idx], peak, periodic_box)
+        finite_idx = np.flatnonzero(np.isfinite(nh_cm3))
+        if finite_idx.size >= 16:
+            k_top = min(finite_idx.size, max(16, int(0.005 * n)))
+            nh_fin = nh_cm3[finite_idx]
+            top_local = np.argpartition(nh_fin, -k_top)[-k_top:]
+            top_idx = finite_idx[top_local]
+            peak = coords[top_idx[int(np.argmax(nh_cm3[top_idx]))]]
+            center = _shrinking_sphere_center(coords[top_idx], masses_msun[top_idx], peak, periodic_box)
+        elif finite_idx.size > 0:
+            center = np.median(coords[finite_idx], axis=0)
+        else:
+            center = np.median(coords, axis=0)
     else:
         center = np.median(coords, axis=0)
 

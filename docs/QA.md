@@ -1,4 +1,4 @@
-# HaloSight — 68-Step Playwright QA & Regression Suite
+# HaloSight — 69-Step Playwright QA & Regression Suite
 
 HaloSight ships a timeout-guarded, zero-leak **69-step** end-to-end Playwright visual regression, accessibility, and SSD cache benchmark harness in [`scripts/qa_visual_suite.py`](../scripts/qa_visual_suite.py).
 
@@ -28,7 +28,7 @@ Outputs:
 
 ---
 
-## 2. Global Assertions Enforced Across All 68 Steps
+## 2. Global Assertions Enforced Across All 69 Steps
 
 1. **Process Hygiene:** Boots `cgs-server` in an isolated process group with `try/finally` and signal teardown (`0` leaked background processes).
 2. **Zero Runtime Errors:** Asserts `0` browser console errors, `0` uncaught page errors, and `0` HTTP `>= 400` responses.

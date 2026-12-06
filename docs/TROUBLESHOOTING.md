@@ -59,7 +59,7 @@ CGS_UI_DIR=ui/dist ./target/release/cgs-server
 **Fix:**
 - Ensure browser hardware acceleration is enabled (`chrome://gpu` should show `WebGL2: Hardware accelerated`).
 - In headless Playwright or remote Linux environments, verify Mesa/SwiftShader is available (`--use-gl=angle --use-angle=swiftshader`).
-- Open the **Perf HUD** (`View → Toggle GPU / FPS Perf HUD`) to inspect the active WebGL2 renderer string and frame time.
+- Open the **Perf HUD** (`Shift+Click` the StatusBar **Perf** button, or press `⌘K` / `Ctrl+K` → `Toggle GPU/FPS Perf HUD`) to inspect the active WebGL2 renderer string and frame time.
 
 ---
 

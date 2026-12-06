@@ -1728,9 +1728,16 @@ pub(crate) async fn portals_asset_handler(
                 } else {
                     Some(portal_fresh_cc)
                 };
+                let content_type = if inside.starts_with("vendor/mediapipe/")
+                    && (inside.ends_with(".js") || inside.ends_with(".mjs"))
+                {
+                    "application/javascript; charset=utf-8"
+                } else {
+                    proxy_content_type(inside)
+                };
                 if let Ok(resp) = stream_opened_file_response(
                     file,
-                    proxy_content_type(inside),
+                    content_type,
                     cache_header,
                     cc,
                     precompressed,
@@ -4237,6 +4244,104 @@ mod tests {
             !body2.windows(secret_payload.len()).any(|w| w == secret_payload),
             "outside secret bytes must never be leaked via parent symlink"
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn desktop_embedded_portals_handler_serves_authenticated_mediapipe_assets() {
+        use axum::body::Body;
+        use axum::http::Request;
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let nonce = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "cgs-mediapipe-auth-test-{}-{nonce}",
+            std::process::id()
+        ));
+        let empty_portals = root.join("empty-portals");
+        let cache_dir = root.join("cache");
+        let mp_cache = cache_dir.join("portals-fallback/cgm/vendor/mediapipe");
+        std::fs::create_dir_all(&empty_portals).unwrap();
+        std::fs::create_dir_all(mp_cache.join("wasm")).unwrap();
+        std::fs::write(mp_cache.join("vision_bundle.js"), b"window.Vision = {};").unwrap();
+        std::fs::write(mp_cache.join("wasm/vision_wasm_internal.wasm"), b"\0asm\x01\x00\x00\x00").unwrap();
+        std::fs::write(mp_cache.join("face_landmarker.task"), b"TFL3").unwrap();
+
+        let token = "desktop-launch-secret";
+        let mut state = AppState::without_ui_dir(&cache_dir).with_desktop_launch_token(token);
+        state.portals_dir = empty_portals;
+        let app = crate::build_router(state);
+
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/portals/cgm/vendor/mediapipe/vision_bundle.js")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        let auth_js = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/portals/cgm/vendor/mediapipe/vision_bundle.js")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(auth_js.status(), StatusCode::OK);
+        assert_eq!(
+            auth_js
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/javascript; charset=utf-8")
+        );
+        let js_bytes = auth_js.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(js_bytes.as_ref(), b"window.Vision = {};");
+
+        let auth_wasm = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/portals/cgm/vendor/mediapipe/wasm/vision_wasm_internal.wasm")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(auth_wasm.status(), StatusCode::OK);
+        assert_eq!(
+            auth_wasm
+                .headers()
+                .get(header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok()),
+            Some("application/wasm")
+        );
+
+        let auth_task = app
+            .oneshot(
+                Request::builder()
+                    .uri("/portals/cgm/vendor/mediapipe/face_landmarker.task")
+                    .header(header::AUTHORIZATION, format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(auth_task.status(), StatusCode::OK);
 
         let _ = std::fs::remove_dir_all(&root);
     }

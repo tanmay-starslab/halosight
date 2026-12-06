@@ -8365,6 +8365,48 @@ mod tests {
         ));
     }
 
+    #[tokio::test]
+    async fn test_cli_toolkit_xspec_execution() {
+        assert!(Cli::try_parse_from(["cgs", "toolkit", "xspec", "--status", "--json"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "cgs",
+            "toolkit",
+            "xspec",
+            "--payload",
+            "{\"preset\":\"galaxy_cluster\",\"statistic\":\"chi2\",\"num_bins\":60}",
+            "--json"
+        ])
+        .is_ok());
+
+        let parsed = parse_toolkit_payload(Some(
+            "{\"preset\":\"galaxy_cluster\",\"statistic\":\"chi2\",\"num_bins\":60,\"run_fit\":true}",
+        ))
+        .expect("valid xspec payload");
+        validate_toolkit_payload_keys("xspec", &parsed).expect("allowed xspec keys");
+
+        let state = local_app_state();
+        let (status_code, status_body) =
+            invoke_local_api_json(state.clone(), "GET", "/api/toolkits/xspec/status", None)
+                .await
+                .expect("xspec status call");
+        assert_eq!(status_code, 200);
+        assert_eq!(status_body["native_available"], true);
+
+        let (run_code, run_body) = invoke_local_api_json(
+            state,
+            "POST",
+            "/api/toolkits/xspec/run",
+            Some(parsed),
+        )
+        .await
+        .expect("xspec run call");
+        assert_eq!(run_code, 200);
+        assert_eq!(run_body["preset"], "galaxy_cluster");
+        assert_eq!(run_body["statistic"], "chi2");
+        assert_eq!(run_body["spectrum"].as_array().unwrap().len(), 60);
+        assert_eq!(run_body["fit_stats"]["converged"], true);
+    }
+
     #[test]
     fn test_ai_tools_manifest_branding_and_property_descriptions() {
         let manifest = cgs_server::ai_workspace::build_tools_manifest();

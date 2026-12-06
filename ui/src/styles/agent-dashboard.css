@@ -5,15 +5,12 @@
    ============================================================================ */
 
 .agent-ws-backdrop {
-  position: fixed;
-  inset: 0;
   z-index: var(--z-modal);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 20px;
-  background: var(--modal-scrim);
+}
+
+.modal-backdrop.agent-ws-backdrop {
   backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
 }
 
 .agent-ws-dialog {
