@@ -4071,6 +4071,10 @@ input[type='range']::-webkit-slider-thumb:hover {
     overflow: visible;
   }
 
+  .scale-rail:not(.collapsed) {
+    z-index: var(--z-drawer, 80);
+  }
+
   .scale-rail:not(.collapsed) .rail-drawer {
     position: absolute;
     top: 0;
@@ -4098,7 +4102,7 @@ input[type='range']::-webkit-slider-thumb:hover {
 
   .split-pane {
     width: 100%;
-    min-height: 200px;
+    min-height: 110px;
   }
 }
 

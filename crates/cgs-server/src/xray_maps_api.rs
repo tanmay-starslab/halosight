@@ -174,6 +174,8 @@ pub struct ProjectionMapRequest {
     pub up: Option<[f64; 3]>,
     #[serde(default)]
     pub los: Option<[f64; 3]>,
+    #[serde(default)]
+    pub model: Option<String>,
     /// Kernel deposition: `fast` (default), `exact_cubic` or `exact_wendland`.
     #[serde(default)]
     pub deposition: Option<String>,
@@ -218,6 +220,8 @@ pub struct ProjectionFitsRequest {
     pub up: Option<[f64; 3]>,
     #[serde(default)]
     pub los: Option<[f64; 3]>,
+    #[serde(default)]
+    pub model: Option<String>,
     /// Kernel deposition: `fast` (default), `exact_cubic` or `exact_wendland`.
     #[serde(default)]
     pub deposition: Option<String>,
@@ -321,6 +325,11 @@ pub async fn projections_map_handler(
         ],
     };
 
+    let model = match crate::routes_spectra::resolve_ionization_model(req.model.as_deref()) {
+        Ok(m) => m,
+        Err(resp) => return *resp,
+    };
+
     let size = req.size.unwrap_or(256).clamp(32, 512);
     let dep_name = req.deposition.as_deref().unwrap_or("fast");
     let Some(deposition) = Deposition::from_name(dep_name) else {
@@ -347,6 +356,7 @@ pub async fn projections_map_handler(
             size,
             half_extent_kpc,
             camera,
+            ionization_model: model,
         };
         try_project_multi_messenger_maps_with(&loaded.snapshot, &cfg, deposition)
     })
@@ -404,6 +414,11 @@ pub async fn projections_fits_handler(
             .into_response();
     };
 
+    let model = match crate::routes_spectra::resolve_ionization_model(req.model.as_deref()) {
+        Ok(m) => m,
+        Err(resp) => return *resp,
+    };
+
     let size = req.size.unwrap_or(256).clamp(32, 512);
     let dep_name = req.deposition.as_deref().unwrap_or("fast");
     let Some(deposition) = Deposition::from_name(dep_name) else {
@@ -430,6 +445,7 @@ pub async fn projections_fits_handler(
             size,
             half_extent_kpc,
             camera,
+            ionization_model: model,
         };
         let bundle = try_project_multi_messenger_maps_with(&loaded.snapshot, &cfg, deposition)?;
         Ok::<Vec<u8>, String>(export_projected_map_fits(&bundle, &bundle.maps[0]))
@@ -486,6 +502,9 @@ pub struct ColumnStatsRequest {
     pub n_radial_bins: Option<usize>,
     #[serde(default)]
     pub demo_scale: Option<String>,
+    /// CLOUDY ionization table (`c17-fg11` or `c23-fg20`); defaults to `c17-fg11`.
+    #[serde(default)]
+    pub model: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -493,6 +512,7 @@ pub struct ColumnStatsResponse {
     pub snapshot_name: String,
     pub source: String,
     pub ion: String,
+    pub model: String,
     pub size: usize,
     pub view: String,
     pub half_extent_kpc: f64,
@@ -524,6 +544,10 @@ pub async fn projections_column_stats_handler(
     };
     let Some(ion) = IonId::from_name(&req.ion) else {
         return bad(format!("Unknown ion '{}'", req.ion));
+    };
+    let model = match crate::routes_spectra::resolve_ionization_model(req.model.as_deref()) {
+        Ok(m) => m,
+        Err(resp) => return *resp,
     };
     let thresholds = req.thresholds.unwrap_or_else(|| default_thresholds(ion));
     if thresholds.len() > MAX_THRESHOLDS
@@ -567,18 +591,24 @@ pub async fn projections_column_stats_handler(
         let t0 = std::time::Instant::now();
         let snap = &loaded.snapshot;
         let camera = resolve_camera(snap, view.as_deref(), None, None, None);
-        let rvir_kpc = rvir_req.unwrap_or(snap.meta.rvir_kpc);
+        let raw_rvir_kpc = rvir_req.unwrap_or(snap.meta.rvir_kpc);
+        let has_positive_rvir = raw_rvir_kpc.is_finite() && raw_rvir_kpc > 0.0;
         // f_c(R) needs the halo out to ~2 R_vir, not the parent box of a cutout.
-        let half_extent_kpc = half_req.unwrap_or(if rvir_kpc > 0.0 {
-            2.0 * rvir_kpc
+        let half_extent_kpc = half_req.unwrap_or(if has_positive_rvir {
+            2.0 * raw_rvir_kpc
         } else {
             resolve_half_extent(snap, None)
         });
+        // Match `column_statistics`'s positive fallback (1.0 kpc) so `rvir_kpc` in the response
+        // stays consistent with `r_rvir_edges` and UI callers multiplying `r_rvir * rvir_kpc`
+        // never collapse radial coordinates to 0.0.
+        let rvir_kpc = if has_positive_rvir { raw_rvir_kpc } else { 1.0 };
         let cfg = ProjectionConfig {
             maps: vec![ProjectionMapKind::IonColumn(ion)],
             size,
             half_extent_kpc,
             camera,
+            ionization_model: model,
         };
         let bundle = project_multi_messenger_maps(snap, &cfg);
         let map = &bundle.maps[0];
@@ -611,6 +641,7 @@ pub async fn projections_column_stats_handler(
             snapshot_name: bundle.snapshot_name,
             source,
             ion: ion.spec().name.to_string(),
+            model: model.id().to_string(),
             size: bundle.size,
             view: bundle.view,
             half_extent_kpc: bundle.half_extent_kpc,
@@ -985,5 +1016,78 @@ mod tests {
         assert!(json["beam_dm_pc_cm3"].as_f64().unwrap() > 10.0);
         assert!(json["beam_compton_y"].as_f64().unwrap() > 0.0);
         assert!(json["recovered_sigma_turb_kms"].as_f64().unwrap() > 100.0);
+    }
+
+    #[tokio::test]
+    async fn test_api_column_stats_respects_ionization_model_c17_vs_c23() {
+        let (st17, j17) = post_column_stats(serde_json::json!({
+            "ion": "O VI",
+            "size": 64,
+            "demo_scale": "cgm",
+            "model": "c17-fg11"
+        }))
+        .await;
+        let (st23, j23) = post_column_stats(serde_json::json!({
+            "ion": "O VI",
+            "size": 64,
+            "demo_scale": "cgm",
+            "model": "c23-fg20"
+        }))
+        .await;
+        assert_eq!(st17, StatusCode::OK, "{j17}");
+        assert_eq!(st23, StatusCode::OK, "{j23}");
+        assert_eq!(j17["model"], "c17-fg11");
+        assert_eq!(j23["model"], "c23-fg20");
+        assert!(
+            j17["cddf_count"] != j23["cddf_count"]
+                || j17["cddf_log_n"] != j23["cddf_log_n"]
+                || j17["covering"] != j23["covering"],
+            "Expected distinct O VI column statistics between c17-fg11 and c23-fg20"
+        );
+
+        let (st_bad, _) = post_column_stats(serde_json::json!({
+            "ion": "O VI",
+            "size": 64,
+            "demo_scale": "cgm",
+            "model": "nonexistent-model"
+        }))
+        .await;
+        assert_eq!(st_bad, StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn test_api_column_stats_zero_meta_rvir_returns_positive_rvir() {
+        let state = AppState::new(
+            "nonexistent-ui-dir",
+            crate::test_temp::unique_test_dir("cgs-zero-rvir-test"),
+        );
+        let mut snap = cgs_core::snapshot::GasSnapshot::generate_synthetic_cgm(2048, 7);
+        snap.meta.rvir_kpc = 0.0;
+        state.load_snapshot_blocking(snap, "synthetic-zero-rvir".into());
+        let app = build_router(state);
+        let body = serde_json::json!({ "ion": "O VI", "size": 32 });
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/projections/column-stats")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let rvir = json["rvir_kpc"].as_f64().unwrap();
+        let half_extent = json["half_extent_kpc"].as_f64().unwrap();
+        let edges = json["r_rvir_edges"].as_array().unwrap();
+        let r_outer_kpc = edges.last().unwrap().as_f64().unwrap() * rvir;
+        assert!(rvir > 0.0, "rvir_kpc must be positive, got {rvir}");
+        assert!(
+            (r_outer_kpc - half_extent).abs() < 1e-6,
+            "r_rvir_edges * rvir_kpc ({r_outer_kpc}) should recover half_extent_kpc ({half_extent})"
+        );
     }
 }
