@@ -30,6 +30,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 import time
 import urllib.error
@@ -264,6 +265,7 @@ def check_1_boot_health(
     # Wait for initial client boot and API bootstrap to settle.
     page.wait_for_function(
         "() => typeof window.__cgsVolumeDecodeTelemetry === 'function'",
+        polling=100,
         timeout=timeout_ms,
     )
     wait_for_idle_settle(page, 600)
@@ -320,6 +322,7 @@ def check_3_webworker_volume_decoder(
             const t = fn();
             return Boolean(t && t.workerEnabled === true);
         }""",
+        polling=100,
         timeout=timeout_ms,
     )
     telemetry = page.evaluate(
@@ -350,6 +353,7 @@ def check_4_theme_toggle(
     page.wait_for_function(
         "(prev) => (document.documentElement.getAttribute('data-theme') || 'dark') !== prev",
         arg=initial_theme,
+        polling=100,
         timeout=timeout_ms,
     )
     toggled_theme = page.evaluate(
@@ -360,6 +364,7 @@ def check_4_theme_toggle(
     page.wait_for_function(
         "(orig) => (document.documentElement.getAttribute('data-theme') || 'dark') === orig",
         arg=initial_theme,
+        polling=100,
         timeout=timeout_ms,
     )
     restored_theme = page.evaluate(
@@ -418,6 +423,7 @@ def check_5_explorer_research_toggle(
             const style = window.getComputedStyle(hudEl);
             return style.display === 'none' || style.visibility === 'hidden' || hudEl.offsetParent === null;
         }""",
+        polling=100,
         timeout=timeout_ms,
     )
 
@@ -622,6 +628,11 @@ def parse_args(argv: Optional[List[str]] = None) -> argparse.Namespace:
         action="store_true",
         help="Run Chromium with a visible browser window for local debugging",
     )
+    parser.add_argument(
+        "--offline",
+        action="store_true",
+        help="Abort off-host https requests (prevents heavy external WebGL assets from starving software rAF)",
+    )
     return parser.parse_args(argv)
 
 
@@ -660,6 +671,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
         if auth_token:
             attach_origin_scoped_auth(context, base_url, auth_token)
+        if args.offline:
+            context.route(
+                re.compile(r"^(?!https?://(127\.0\.0\.1|localhost)[:/])https?://"),
+                lambda r: r.abort(),
+            )
         if not args.full_gpu:
             context.add_init_script(
                 """(() => {
