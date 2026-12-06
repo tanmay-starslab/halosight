@@ -7,7 +7,7 @@ import { uisfx } from '../utils/uisfx';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import {
   TOOLKIT_UPLOAD_ACCEPT,
   exportToolkitCsv,
@@ -361,9 +361,9 @@ export class SmartToolkitModal {
       this._bindRovingTablists();
   }
 
-  public close(): void {
+  public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.isOpenState) return;
     this.isOpenState = false;
     this.abortPendingRequests();
@@ -701,15 +701,15 @@ export class SmartToolkitModal {
             <div class="sm-tk-kpi"><div class="sm-tk-kpi-label">log\u2081\u2080(L_IR / L\u2609)</div><div class="sm-tk-kpi-val" data-kpi="lir">--</div></div>
           </div>
           <div class="sm-tk-tabs" role="tablist" aria-label="SMART Analysis Views">
-            <button type="button" class="sm-tk-tab" role="tab" aria-selected="true" data-tab="sed">RT-SED &amp; Components</button>
-            <button type="button" class="sm-tk-tab" role="tab" aria-selected="false" data-tab="corner">Posterior Corner &amp; Marginals</button>
-            <button type="button" class="sm-tk-tab" role="tab" aria-selected="false" data-tab="tables">Credible Intervals &amp; Bands</button>
-            <button type="button" class="sm-tk-tab" role="tab" aria-selected="false" data-tab="export">Python Bridge &amp; BibTeX</button>
+            <button type="button" class="sm-tk-tab" role="tab" tabindex="0" aria-selected="true" data-tab="sed">RT-SED &amp; Components</button>
+            <button type="button" class="sm-tk-tab" role="tab" tabindex="-1" aria-selected="false" data-tab="corner">Posterior Corner &amp; Marginals</button>
+            <button type="button" class="sm-tk-tab" role="tab" tabindex="-1" aria-selected="false" data-tab="tables">Credible Intervals &amp; Bands</button>
+            <button type="button" class="sm-tk-tab" role="tab" tabindex="-1" aria-selected="false" data-tab="export">Python Bridge &amp; BibTeX</button>
           </div>
           <div class="sm-tk-panel" data-slot="panel">
             <div data-slot="error-box"></div>
-            <div class="sm-tk-canvas-wrap" data-view="sed"><canvas class="sm-tk-canvas" data-canvas="sed"></canvas></div>
-            <div class="sm-tk-canvas-wrap" data-view="corner" style="display:none"><canvas class="sm-tk-canvas" data-canvas="corner"></canvas></div>
+            <div class="sm-tk-canvas-wrap" data-view="sed"><canvas role="img" class="sm-tk-canvas" data-canvas="sed" aria-label="Smart SED plot"></canvas></div>
+            <div class="sm-tk-canvas-wrap" data-view="corner" style="display:none"><canvas role="img" class="sm-tk-canvas" data-canvas="corner" aria-label="Smart corner posterior plot"></canvas></div>
             <div data-view="tables" style="display:none"></div>
             <div data-view="export" style="display:none"></div>
           </div>
@@ -788,9 +788,7 @@ export class SmartToolkitModal {
         const tab = btn.dataset.tab as SmartTab;
         if (!tab) return;
         this.activeTab = tab;
-        d.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((b) => {
-          b.setAttribute('aria-selected', b.dataset.tab === tab ? 'true' : 'false');
-        });
+        syncRovingTablistState(Array.from(d.querySelectorAll<HTMLButtonElement>('[data-tab]')), (b) => b.dataset.tab === tab);
         this.renderActiveView();
       });
     });

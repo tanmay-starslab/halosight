@@ -1062,7 +1062,7 @@ export class LabsHubModal {
 
   close(opts?: { silent?: boolean; restoreFocus?: boolean }): void {
     if (!this.openState) return;
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: false });
     this.openState = false;
     this.el.classList.remove('open');
     document.removeEventListener('keydown', this.keydownHandler, true);
@@ -1091,7 +1091,7 @@ export class LabsHubModal {
 
   destroy(): void {
     this.focusTrap?.destroy();
-    this.close({ silent: true });
+    this.close({ silent: true, restoreFocus: false });
     this._unsubStore?.();
     this._unsubStore = null;
     this._unsubFavorites?.();

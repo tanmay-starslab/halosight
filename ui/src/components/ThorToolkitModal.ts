@@ -245,7 +245,7 @@ export class ThorToolkitModal {
   }
 
   public close(opts?: { silent?: boolean }): void {
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.isOpen) return;
     this.el.hidden = true;
     this.el.setAttribute('aria-hidden', 'true');
@@ -794,13 +794,13 @@ export class ThorToolkitModal {
               <div class="thor-panel">
                 <h3 class="thor-panel-title">Emergent Resonant Spectrum</h3>
                 <div class="thor-canvas-wrap" data-thor-spec-wrap>
-                  <canvas data-thor-spec-canvas></canvas>
+                  <canvas role="img" data-thor-spec-canvas aria-label="Emergent Resonant Spectrum"></canvas>
                 </div>
               </div>
               <div class="thor-panel">
                 <h3 class="thor-panel-title">Radial Surface Brightness Profile SB(r)</h3>
                 <div class="thor-canvas-wrap" data-thor-sb-wrap>
-                  <canvas data-thor-sb-canvas></canvas>
+                  <canvas role="img" data-thor-sb-canvas aria-label="Thor diagnostic plot"></canvas>
                 </div>
               </div>
             </section>

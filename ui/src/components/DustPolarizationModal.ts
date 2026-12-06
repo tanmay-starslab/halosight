@@ -11,7 +11,7 @@ import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
 import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 import { getPlotTheme } from '../utils/plotTheme';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 export type DustPolTabId = 'stokes' | 'hro_rat' | 'dcf_st21' | 'zeeman';
 export type DustPolPresetId =
   | 'orion_a_alma'
@@ -478,16 +478,16 @@ export class DustPolarizationModal {
         </header>
 
         <nav class="dustpol-tabs" role="tablist" aria-label="Dust polarization analysis views">
-          <button type="button" class="dustpol-tab-btn active" role="tab" aria-selected="true" data-tab="stokes">
+          <button type="button" class="dustpol-tab-btn active" role="tab" tabindex="0" aria-selected="true" data-tab="stokes">
             <span>1. ${formatMathHtml('Stokes $I/Q/U$ & $B_{\\rm POS}$ Drapery Map')}</span>
           </button>
-          <button type="button" class="dustpol-tab-btn" role="tab" aria-selected="false" data-tab="hro_rat">
+          <button type="button" class="dustpol-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="hro_rat">
             <span>2. ${formatMathHtml('HRO $\\xi(N_H)$ & RAT Depolarization $p(N_H)$')}</span>
           </button>
-          <button type="button" class="dustpol-tab-btn" role="tab" aria-selected="false" data-tab="dcf_st21">
+          <button type="button" class="dustpol-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="dcf_st21">
             <span>3. ${formatMathHtml('DCF vs. ST21 vs. True $B$-Field Diagnostics')}</span>
           </button>
-          <button type="button" class="dustpol-tab-btn" role="tab" aria-selected="false" data-tab="zeeman">
+          <button type="button" class="dustpol-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="zeeman">
             <span>4. ${formatMathHtml('Zeeman $B_{\\rm LOS}$–$n_H$ Crutcher+12 Plane')}</span>
           </button>
         </nav>
@@ -616,7 +616,7 @@ export class DustPolarizationModal {
                     <span class="dustpol-readout mono" data-slot="hover-readout">${formatMathHtml('Hover map to inspect $(I, Q, U, p, \\theta_B, N_H, B_{\\rm LOS})$')}</span>
                   </div>
                   <div class="dustpol-canvas-wrap dustpol-map-main-wrap">
-                    <canvas class="dustpol-canvas" data-canvas="main-map"></canvas>
+                    <canvas role="img" class="dustpol-canvas" data-canvas="main-map" aria-label="Dust Polarization diagnostic 2D spatial map plot"></canvas>
                   </div>
                 </div>
                 <div class="dustpol-qu-col">
@@ -626,7 +626,7 @@ export class DustPolarizationModal {
                       <span class="dustpol-sub-badge mono" data-slot="q-badge"></span>
                     </div>
                     <div class="dustpol-canvas-wrap dustpol-map-sub-wrap">
-                      <canvas class="dustpol-canvas" data-canvas="stokes-q"></canvas>
+                      <canvas role="img" class="dustpol-canvas" data-canvas="stokes-q" aria-label="Dust Polarization stokes q plot"></canvas>
                     </div>
                   </div>
                   <div class="dustpol-panel-card">
@@ -635,7 +635,7 @@ export class DustPolarizationModal {
                       <span class="dustpol-sub-badge mono" data-slot="u-badge"></span>
                     </div>
                     <div class="dustpol-canvas-wrap dustpol-map-sub-wrap">
-                      <canvas class="dustpol-canvas" data-canvas="stokes-u"></canvas>
+                      <canvas role="img" class="dustpol-canvas" data-canvas="stokes-u" aria-label="Dust Polarization stokes u plot"></canvas>
                     </div>
                   </div>
                 </div>
@@ -650,7 +650,7 @@ export class DustPolarizationModal {
                     <span class="dustpol-card-title">${formatMathHtml('Histogram of Relative Orientations $\\xi(N_H)$ (Soler+13 / Planck XXXV)')}</span>
                   </div>
                   <div class="dustpol-canvas-wrap dustpol-plot-med-wrap">
-                    <canvas class="dustpol-canvas" data-canvas="hro-xi"></canvas>
+                    <canvas role="img" class="dustpol-canvas" data-canvas="hro-xi" aria-label="Dust Polarization hro xi plot"></canvas>
                   </div>
                 </div>
                 <div class="dustpol-panel-card">
@@ -658,7 +658,7 @@ export class DustPolarizationModal {
                     <span class="dustpol-card-title">${formatMathHtml('RAT Depolarization $p(N_H) \\propto N_H^{-\\alpha_p}$ & Field Tangling')}</span>
                   </div>
                   <div class="dustpol-canvas-wrap dustpol-plot-med-wrap">
-                    <canvas class="dustpol-canvas" data-canvas="rat-depol"></canvas>
+                    <canvas role="img" class="dustpol-canvas" data-canvas="rat-depol" aria-label="Dust Polarization rat depol plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -667,7 +667,7 @@ export class DustPolarizationModal {
                   <span class="dustpol-card-title">${formatMathHtml('Relative Orientation PDF $P(\\phi)$: Diffuse Striations vs. Dense Filament')}</span>
                 </div>
                 <div class="dustpol-canvas-wrap dustpol-plot-short-wrap">
-                  <canvas class="dustpol-canvas" data-canvas="hro-hist"></canvas>
+                  <canvas role="img" class="dustpol-canvas" data-canvas="hro-hist" aria-label="Dust Polarization hro histogram plot"></canvas>
                 </div>
               </div>
             </section>
@@ -680,7 +680,7 @@ export class DustPolarizationModal {
                     <span class="dustpol-card-title">${formatMathHtml('Magnetic Field Strength: $B_{\\rm DCF}$ vs. $B_{\\rm ST21}$ vs. True $|B_{\\rm 3D}|$')}</span>
                   </div>
                   <div class="dustpol-canvas-wrap dustpol-plot-med-wrap">
-                    <canvas class="dustpol-canvas" data-canvas="dcf-comp"></canvas>
+                    <canvas role="img" class="dustpol-canvas" data-canvas="dcf-comp" aria-label="Dust Polarization dcf comp plot"></canvas>
                   </div>
                 </div>
                 <div class="dustpol-panel-card">
@@ -688,7 +688,7 @@ export class DustPolarizationModal {
                     <span class="dustpol-card-title">${formatMathHtml('Estimator Accuracy Ratio $B_{\\rm est} / |B_{\\rm true}|$ vs. Density Shell')}</span>
                   </div>
                   <div class="dustpol-canvas-wrap dustpol-plot-med-wrap">
-                    <canvas class="dustpol-canvas" data-canvas="dcf-ratio"></canvas>
+                    <canvas role="img" class="dustpol-canvas" data-canvas="dcf-ratio" aria-label="Dust Polarization dcf ratio plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -719,7 +719,7 @@ export class DustPolarizationModal {
                   <span class="dustpol-card-title">${formatMathHtml('Zeeman $|B_{\\rm LOS}|$ vs. $n_H$ Crutcher (2012) Scaling ($B_{\\max} \\propto n_H^{0.65}$ above $n_0 = 300\\,\\mathrm{cm}^{-3}$)')}</span>
                 </div>
                 <div class="dustpol-canvas-wrap dustpol-plot-zeeman-wrap">
-                  <canvas class="dustpol-canvas" data-canvas="zeeman-plane"></canvas>
+                  <canvas role="img" class="dustpol-canvas" data-canvas="zeeman-plane" aria-label="Dust Polarization zeeman plane plot"></canvas>
                 </div>
               </div>
               <div class="dustpol-table-wrap">
@@ -928,11 +928,7 @@ export class DustPolarizationModal {
   }
 
   private syncTabButtons(): void {
-    this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
-      const active = btn.dataset.tab === this.activeTab;
-      btn.classList.toggle('active', active);
-      btn.setAttribute('aria-selected', active ? 'true' : 'false');
-    });
+    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]')), (btn) => btn.dataset.tab === this.activeTab);
     this.el.querySelectorAll<HTMLElement>('[data-pane]').forEach((pane) => {
       pane.classList.toggle('active', pane.dataset.pane === this.activeTab);
     });

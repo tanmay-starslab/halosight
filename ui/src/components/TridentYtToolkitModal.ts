@@ -10,7 +10,7 @@ import { UI_MONO } from '../utils/typography';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { Wave3dRealToolsBar } from '../lib/wave3dRealTools';
 export type SimCodeId =
   | 'IllustrisTNG'
@@ -712,7 +712,7 @@ export class TridentYtToolkitModal {
 
   public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     this.abortPendingRequests();
     this.loading = false;
     if (!this.isOpen()) return;
@@ -974,10 +974,10 @@ export class TridentYtToolkitModal {
           <aside class="tyt-sidebar" data-role="sidebar"></aside>
           <section class="tyt-main">
             <div class="tyt-tabs" role="tablist" aria-label="Toolkit views">
-              <button type="button" role="tab" aria-selected="${this.activeTab === 'preview'}" class="tyt-tab ${this.activeTab === 'preview' ? 'active' : ''}" data-tab="preview">Ray &amp; Spectrum</button>
-              <button type="button" role="tab" aria-selected="${this.activeTab === 'yt_script'}" class="tyt-tab ${this.activeTab === 'yt_script' ? 'active' : ''}" data-tab="yt_script">run_yt_trident.py</button>
-              <button type="button" role="tab" aria-selected="${this.activeTab === 'salsa_script'}" class="tyt-tab ${this.activeTab === 'salsa_script' ? 'active' : ''}" data-tab="salsa_script">run_salsa_catalog.py</button>
-              <button type="button" role="tab" aria-selected="${this.activeTab === 'bibtex'}" class="tyt-tab ${this.activeTab === 'bibtex' ? 'active' : ''}" data-tab="bibtex">BibTeX</button>
+              <button type="button" role="tab" tabindex="${(this.activeTab === 'preview') ? '0' : '-1'}" aria-selected="${this.activeTab === 'preview'}" class="tyt-tab ${this.activeTab === 'preview' ? 'active' : ''}" data-tab="preview">Ray &amp; Spectrum</button>
+              <button type="button" role="tab" tabindex="${(this.activeTab === 'yt_script') ? '0' : '-1'}" aria-selected="${this.activeTab === 'yt_script'}" class="tyt-tab ${this.activeTab === 'yt_script' ? 'active' : ''}" data-tab="yt_script">run_yt_trident.py</button>
+              <button type="button" role="tab" tabindex="${(this.activeTab === 'salsa_script') ? '0' : '-1'}" aria-selected="${this.activeTab === 'salsa_script'}" class="tyt-tab ${this.activeTab === 'salsa_script' ? 'active' : ''}" data-tab="salsa_script">run_salsa_catalog.py</button>
+              <button type="button" role="tab" tabindex="${(this.activeTab === 'bibtex') ? '0' : '-1'}" aria-selected="${this.activeTab === 'bibtex'}" class="tyt-tab ${this.activeTab === 'bibtex' ? 'active' : ''}" data-tab="bibtex">BibTeX</button>
             </div>
             <div class="tyt-panel" role="tabpanel" data-role="panel"></div>
           </section>
@@ -1010,11 +1010,7 @@ export class TridentYtToolkitModal {
         const next = btn.dataset.tab as ActiveTab;
         if (!next || next === this.activeTab) return;
         this.activeTab = next;
-        this.el.querySelectorAll('.tyt-tab').forEach((t) => {
-          const isActive = (t as HTMLElement).dataset.tab === this.activeTab;
-          t.classList.toggle('active', isActive);
-          t.setAttribute('aria-selected', String(isActive));
-        });
+        syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLElement>('.tyt-tab')), (t) => t.dataset.tab === this.activeTab);
         this.renderPanel();
       });
     });
@@ -1298,7 +1294,7 @@ export class TridentYtToolkitModal {
           <span>Synthetic Trident Spectrum: ${escapeHtml(r.spectrum.trident_line)} (&#955;<sub>obs</sub> = ${r.spectrum.obs_wave_angstrom.toFixed(2)} &#8491;)</span>
           <span>S/N = ${r.spectrum.snr.toFixed(0)} | FWHM = ${r.spectrum.lsf_fwhm_kms.toFixed(1)} km s<sup>&#8722;1</sup></span>
         </div>
-        <canvas class="tyt-canvas" data-canvas="spectrum" width="880" height="195"></canvas>
+        <canvas role="img" class="tyt-canvas" data-canvas="spectrum" width="880" height="195" aria-label="Trident Yt spectrum plot"></canvas>
       </div>
 
       <div class="tyt-split-row">
@@ -1307,14 +1303,14 @@ export class TridentYtToolkitModal {
             <span>Light-Ray Thermodynamic Profile</span>
             <span>log<sub>10</sub>(n<sub>H</sub> / cm<sup>&#8722;3</sup>) &amp; log<sub>10</sub>(T / K)</span>
           </div>
-          <canvas class="tyt-canvas" data-canvas="ray" width="480" height="190"></canvas>
+          <canvas role="img" class="tyt-canvas" data-canvas="ray" width="480" height="190" aria-label="Trident Yt ray plot"></canvas>
         </div>
         <div class="tyt-canvas-card">
           <div class="tyt-canvas-head">
             <span>yt ${escapeHtml(r.preview_map.plot_type)} (${escapeHtml(r.preview_map.field)})</span>
             <span>${escapeHtml(r.preview_map.colorbar_label)}</span>
           </div>
-          <canvas class="tyt-canvas" data-canvas="map" width="320" height="190"></canvas>
+          <canvas role="img" class="tyt-canvas" data-canvas="map" width="320" height="190" aria-label="Trident Yt 2D spatial map plot"></canvas>
         </div>
       </div>
 

@@ -535,7 +535,7 @@ function ensureFitsWorkspaceStyles(): void {
     }
     .cgs-fits-slice-slider {
       width: 78px;
-      height: 4px;
+      height: 24px;
       accent-color: var(--accent, #38bdf8);
       cursor: pointer;
     }

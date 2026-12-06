@@ -664,15 +664,15 @@ export class HaloxToolkitModal {
                   <span id="halox-left-title">Halo Mass Function dn/dlnM</span>
                   <button type="button" class="halox-btn" id="halox-toggle-pk-btn" data-tooltip="Switch between Halo Mass Function and Linear Matter Power Spectrum P(k)">Show P(k)</button>
                 </div>
-                <div class="halox-canvas-wrap"><canvas id="halox-canvas-hmf"></canvas></div>
+                <div class="halox-canvas-wrap"><canvas role="img" id="halox-canvas-hmf" aria-label="Halox halox diagnostic hmf plot"></canvas></div>
               </div>
               <div class="halox-plot-card">
                 <div class="halox-plot-title"><span>Linear Halo Bias b(M, z) &amp; Concentration c(M, z)</span></div>
-                <div class="halox-canvas-wrap"><canvas id="halox-canvas-bias"></canvas></div>
+                <div class="halox-canvas-wrap"><canvas role="img" id="halox-canvas-bias" aria-label="Halox halox diagnostic bias plot"></canvas></div>
               </div>
               <div class="halox-plot-card wide">
                 <div class="halox-plot-title"><span>Analytic Autodiff Sensitivities: &part;ln(dn/dlnM) / &part;&sigma;<sub>8</sub> and &part;&Omega;<sub>m</sub></span></div>
-                <div class="halox-canvas-wrap"><canvas id="halox-canvas-sens"></canvas></div>
+                <div class="halox-canvas-wrap"><canvas role="img" id="halox-canvas-sens" aria-label="Halox halox diagnostic sens plot"></canvas></div>
               </div>
             </div>
 
@@ -895,9 +895,9 @@ export class HaloxToolkitModal {
     this.runAbortController = null;
   }
 
-  public close(): void {
+  public close(opts?: { silent?: boolean }): void {
     this.abortPendingRequests();
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     this.isOpen = false;
     this.root.classList.remove('open');
     this.root.setAttribute('aria-hidden', 'true');

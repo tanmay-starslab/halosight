@@ -294,7 +294,7 @@ export class WorkflowWorkbenchModal {
         <button
           type="button"
           class="wf-filter-pill${active ? ' active' : ''}"
-          role="tab"
+          role="tab" tabindex="${active ? '0' : '-1'}"
           aria-selected="${active ? 'true' : 'false'}"
           data-wf-cat="${cat.id}"
         >

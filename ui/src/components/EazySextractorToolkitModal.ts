@@ -10,7 +10,7 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 import { getPlotTheme } from '../utils/plotTheme';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { McmcSimRealToolsBar } from '../lib/mcmcSimRealTools';
 export type EazySepTabId = 'eazy' | 'sextractor' | 'exports';
 export type EazyPresetId =
@@ -611,9 +611,9 @@ export class EazySextractorToolkitModal {
         <div class="ezs-header-right">
           <span class="ezs-engine-badge" data-ezs-engine-badge aria-live="polite">Engine: Pending</span>
           <div class="ezs-tabs" role="tablist" aria-label="Toolkit views">
-            <button type="button" class="ezs-tab active" data-tab="eazy" role="tab" aria-selected="true">EAZY Photo-z</button>
-            <button type="button" class="ezs-tab" data-tab="sextractor" role="tab" aria-selected="false">SExtractor / SEP</button>
-            <button type="button" class="ezs-tab" data-tab="exports" role="tab" aria-selected="false">Exports</button>
+            <button type="button" class="ezs-tab active" data-tab="eazy" role="tab" tabindex="0" aria-selected="true">EAZY Photo-z</button>
+            <button type="button" class="ezs-tab" data-tab="sextractor" role="tab" tabindex="-1" aria-selected="false">SExtractor / SEP</button>
+            <button type="button" class="ezs-tab" data-tab="exports" role="tab" tabindex="-1" aria-selected="false">Exports</button>
           </div>
           <button type="button" class="ezs-close" aria-label="Close EAZY and SExtractor studio">${iconSvg('close', 14)}</button>
         </div>
@@ -748,10 +748,10 @@ export class EazySextractorToolkitModal {
     this.loading = false;
   }
 
-  close(): void {
+  close(opts?: { silent?: boolean }): void {
     this.abortPendingRun();
     this._unbindRovingTablists();
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
     if (this.previouslyFocused && document.contains(this.previouslyFocused)) {
@@ -787,11 +787,10 @@ export class EazySextractorToolkitModal {
   }
 
   private syncTabButtons(): void {
-    this.tabBtns.forEach((btn, id) => {
-      const active = id === this.activeTab;
-      btn.classList.toggle('active', active);
-      btn.setAttribute('aria-selected', active ? 'true' : 'false');
-    });
+    syncRovingTablistState(
+      Array.from(this.tabBtns.values()),
+      (btn) => this.tabBtns.get(this.activeTab) === btn,
+    );
   }
 
   private async runPipeline(): Promise<void> {
@@ -991,14 +990,14 @@ export class EazySextractorToolkitModal {
             <span>Normalized Redshift Posterior p(z)</span>
             <span class="ezs-status" id="ezs-pz-hover">Hover curve to inspect</span>
           </div>
-          <canvas class="ezs-canvas" id="ezs-pz-canvas"></canvas>
+          <canvas role="img" class="ezs-canvas" id="ezs-pz-canvas" aria-label="Eazy Sextractor ezs pz plot"></canvas>
         </div>
         <div class="ezs-card">
           <div class="ezs-card-head">
             <span>Best-Fit Broadband SED (f<sub>&nu;</sub> in &mu;Jy)</span>
             <span class="ezs-status">NNLS Template Combination</span>
           </div>
-          <canvas class="ezs-canvas" id="ezs-sed-canvas"></canvas>
+          <canvas role="img" class="ezs-canvas" id="ezs-sed-canvas" aria-label="Eazy Sextractor ezs SED plot"></canvas>
         </div>
       </div>
     `;
@@ -1130,7 +1129,7 @@ export class EazySextractorToolkitModal {
             <span>2D Field + Kron Aperture Overlay</span>
             <span class="ezs-status">Cyan: isolated | Amber: deblended</span>
           </div>
-          <canvas class="ezs-canvas-sq" id="ezs-field-canvas"></canvas>
+          <canvas role="img" class="ezs-canvas-sq" id="ezs-field-canvas" aria-label="Eazy Sextractor ezs field plot"></canvas>
         </div>
         <div class="ezs-card">
           <div class="ezs-card-head">

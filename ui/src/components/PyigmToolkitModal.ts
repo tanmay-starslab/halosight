@@ -844,7 +844,7 @@ export class PyigmToolkitModal {
             <div id="pyigm-panel-canvas" class="pyigm-tk-canvas-card" role="tabpanel" aria-labelledby="pyigm-tab-cddf" data-panel="canvas">
               <div class="pyigm-tk-canvas-title" data-slot="canvas-title">H I Column Density Distribution Function f(N_HI, X)</div>
               <div class="pyigm-tk-canvas-wrap">
-                <canvas class="pyigm-tk-canvas" data-slot="canvas"></canvas>
+                <canvas role="img" class="pyigm-tk-canvas" data-slot="canvas" aria-label="Pyigm diagnostic plot"></canvas>
               </div>
             </div>
 
@@ -1066,9 +1066,9 @@ export class PyigmToolkitModal {
     this._bindRovingTablists();
   }
 
-  public close(): void {
+  public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.isOpen) return;
     this.isOpen = false;
     this.overlay.classList.remove('open');

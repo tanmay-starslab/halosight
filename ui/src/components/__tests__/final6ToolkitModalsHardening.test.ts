@@ -65,14 +65,14 @@ describe('Wave 50B Final-6 Dual-Engine Toolkit Modals Hardening', () => {
   it('Finding #4: Global keydown/resize listeners attach in open() and detach in close(), and Tab focus traps wrap when focus is outside dialog', () => {
     const camb = readComponent('CambClassToolkitModal.ts');
     assert.match(camb, /open\([^)]*\): void \{[\s\S]*?this\.attachGlobalListeners\(\);/);
-    assert.match(camb, /close\(\): void \{[\s\S]*?this\.detachGlobalListeners\(\);/);
+    assert.match(camb, /close\([^)]*\): void \{[\s\S]*?this\.detachGlobalListeners\(\);/);
     assert.match(camb, /const inside = active !== null && this\.root\.contains\(active\);/);
     assert.match(camb, /if \(e\.shiftKey && \(!inside \|\| active === first\)\)/);
     assert.match(camb, /else if \(!e\.shiftKey && \(!inside \|\| active === last\)\)/);
 
     const emcee = readComponent('EmceeDynestyToolkitModal.ts');
     assert.match(emcee, /open\([^)]*\): void \{[\s\S]*?this\.attachGlobalListeners\(\);/);
-    assert.match(emcee, /close\(\): void \{[\s\S]*?this\.detachGlobalListeners\(\);/);
+    assert.match(emcee, /close\([^)]*\): void \{[\s\S]*?this\.detachGlobalListeners\(\);/);
     assert.match(emcee, /const inside = active !== null && this\.dialog\.contains\(active\);/);
     assert.match(emcee, /if \(e\.shiftKey && \(!inside \|\| active === first\)\)/);
     assert.match(emcee, /else if \(!e\.shiftKey && \(!inside \|\| active === last\)\)/);

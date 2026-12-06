@@ -8,7 +8,7 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { setDetectedOnlyBadge } from '../lib/engineLabel';
 import { McmcSimRealToolsBar } from '../lib/mcmcSimRealTools';
 export type SwiftPresetId =
@@ -725,9 +725,9 @@ export class SwiftToolkitModal {
       this._bindRovingTablists();
   }
 
-  public close(): void {
+  public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     this.abortPendingRequests();
     if (this.runDebounceTimer !== null) {
       clearTimeout(this.runDebounceTimer);
@@ -922,10 +922,10 @@ export class SwiftToolkitModal {
             </div>
 
             <div class="swt-tablist" role="tablist" aria-label="SWIFT analysis views">
-              <button type="button" class="swt-tab" role="tab" id="swt-tab-baryon" aria-selected="true" data-swt-tab="baryon">Baryon Fraction</button>
-              <button type="button" class="swt-tab" role="tab" id="swt-tab-gsmf" aria-selected="false" data-swt-tab="gsmf-sfrd">GSMF &amp; SFRD(z)</button>
-              <button type="button" class="swt-tab" role="tab" id="swt-tab-phase" aria-selected="false" data-swt-tab="phase">Gas Phase Diagram</button>
-              <button type="button" class="swt-tab" role="tab" id="swt-tab-exports" aria-selected="false" data-swt-tab="exports">Scripts, YAML &amp; Bridge</button>
+              <button type="button" class="swt-tab" role="tab" tabindex="0" id="swt-tab-baryon" aria-selected="true" data-swt-tab="baryon">Baryon Fraction</button>
+              <button type="button" class="swt-tab" role="tab" tabindex="-1" id="swt-tab-gsmf" aria-selected="false" data-swt-tab="gsmf-sfrd">GSMF &amp; SFRD(z)</button>
+              <button type="button" class="swt-tab" role="tab" tabindex="-1" id="swt-tab-phase" aria-selected="false" data-swt-tab="phase">Gas Phase Diagram</button>
+              <button type="button" class="swt-tab" role="tab" tabindex="-1" id="swt-tab-exports" aria-selected="false" data-swt-tab="exports">Scripts, YAML &amp; Bridge</button>
             </div>
 
             <div class="swt-stage" data-swt-stage></div>
@@ -1041,9 +1041,7 @@ export class SwiftToolkitModal {
         const nextTab = btn.dataset.swtTab as SwiftTabId | undefined;
         if (!nextTab) return;
         this.activeTab = nextTab;
-        backdrop.querySelectorAll<HTMLButtonElement>('[data-swt-tab]').forEach((t) => {
-          t.setAttribute('aria-selected', t.dataset.swtTab === nextTab ? 'true' : 'false');
-        });
+        syncRovingTablistState(Array.from(backdrop.querySelectorAll<HTMLButtonElement>('[data-swt-tab]')), (t) => t.dataset.swtTab === nextTab);
         this.renderStage();
       });
     });
@@ -1205,14 +1203,14 @@ export class SwiftToolkitModal {
               <span>Halo Baryon Fraction f_b(&lt;R₅₀₀c) vs M₅₀₀c</span>
               <span>Cosmic Ωb/Ωm = ${fmtFinite(this.lastResult.kpi.cosmic_f_baryon, 4)}</span>
             </div>
-            <canvas class="swt-canvas" data-swt-canvas="fb-mass" aria-label="Halo baryon fraction versus M500c plot"></canvas>
+            <canvas role="img" class="swt-canvas" data-swt-canvas="fb-mass" aria-label="Halo baryon fraction versus M500c plot"></canvas>
           </div>
           <div class="swt-panel">
             <div class="swt-panel-header">
               <span>Cumulative Radial Profile f_b(&lt;r/R₅₀₀c)</span>
               <span>log₁₀(M₅₀₀c/M☉) = ${fmtFinite(this.lastResult.log_m500c_msun, 2)}</span>
             </div>
-            <canvas class="swt-canvas" data-swt-canvas="fb-rad" aria-label="Cumulative radial baryon fraction profile plot"></canvas>
+            <canvas role="img" class="swt-canvas" data-swt-canvas="fb-rad" aria-label="Cumulative radial baryon fraction profile plot"></canvas>
           </div>
         </div>
       `;
@@ -1226,14 +1224,14 @@ export class SwiftToolkitModal {
               <span>Galaxy Stellar Mass Function Φ(M★)</span>
               <span>Driver+22 GAMA z=0 reference</span>
             </div>
-            <canvas class="swt-canvas" data-swt-canvas="gsmf" aria-label="Galaxy stellar mass function plot"></canvas>
+            <canvas role="img" class="swt-canvas" data-swt-canvas="gsmf" aria-label="Galaxy stellar mass function plot"></canvas>
           </div>
           <div class="swt-panel">
             <div class="swt-panel-header">
               <span>Cosmic SFRD(z) History</span>
               <span>Peak z = ${fmtFinite(this.lastResult.kpi.sfrd_peak_z, 2)}</span>
             </div>
-            <canvas class="swt-canvas" data-swt-canvas="sfrd" aria-label="Cosmic star formation rate density history plot"></canvas>
+            <canvas role="img" class="swt-canvas" data-swt-canvas="sfrd" aria-label="Cosmic star formation rate density history plot"></canvas>
           </div>
         </div>
       `;
@@ -1247,7 +1245,7 @@ export class SwiftToolkitModal {
             <span>SPHENIX SPH Gas-Phase Diagram (log₁₀ nH vs log₁₀ T)</span>
             <span>${escapeHtml(this.lastResult.hydro_scheme)}</span>
           </div>
-          <canvas class="swt-canvas" data-swt-canvas="phase" style="min-height:340px" aria-label="Gas phase diagram density versus temperature heatmap"></canvas>
+          <canvas role="img" class="swt-canvas" data-swt-canvas="phase" style="min-height:340px" aria-label="Gas phase diagram density versus temperature heatmap"></canvas>
         </div>
         <div class="swt-phase-bars">
           <div class="swt-phase-chip"><span>Diffuse IGM</span><strong>${fmtFinite(b.igm_frac * 100, 1)}%</strong></div>
@@ -1284,9 +1282,9 @@ export class SwiftToolkitModal {
         <div class="swt-panel" style="flex:1">
           <div class="swt-panel-header">
             <div role="tablist" aria-label="Export file tabs" style="display:flex;gap:6px">
-              <button type="button" class="swt-tab" role="tab" aria-selected="${this.activeExportTab === 'python' ? 'true' : 'false'}" data-swt-export-tab="python">run_swiftsimio.py</button>
-              <button type="button" class="swt-tab" role="tab" aria-selected="${this.activeExportTab === 'yaml' ? 'true' : 'false'}" data-swt-export-tab="yaml">swift_params.yml</button>
-              <button type="button" class="swt-tab" role="tab" aria-selected="${this.activeExportTab === 'bibtex' ? 'true' : 'false'}" data-swt-export-tab="bibtex">BibTeX</button>
+              <button type="button" class="swt-tab" role="tab" tabindex="${this.activeExportTab === 'python' ? '0' : '-1'}" aria-selected="${this.activeExportTab === 'python' ? 'true' : 'false'}" data-swt-export-tab="python">run_swiftsimio.py</button>
+              <button type="button" class="swt-tab" role="tab" tabindex="${this.activeExportTab === 'yaml' ? '0' : '-1'}" aria-selected="${this.activeExportTab === 'yaml' ? 'true' : 'false'}" data-swt-export-tab="yaml">swift_params.yml</button>
+              <button type="button" class="swt-tab" role="tab" tabindex="${this.activeExportTab === 'bibtex' ? '0' : '-1'}" aria-selected="${this.activeExportTab === 'bibtex' ? 'true' : 'false'}" data-swt-export-tab="bibtex">BibTeX</button>
             </div>
             <div style="display:flex;gap:6px">
               <button type="button" class="swt-btn" data-swt-copy="${filename}">Copy</button>

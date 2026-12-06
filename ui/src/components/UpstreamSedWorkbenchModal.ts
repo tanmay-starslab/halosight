@@ -573,12 +573,12 @@ export class UpstreamSedWorkbenchModal {
     this.renderBody();
   }
 
-  public close(): void {
+  public close(opts?: { silent?: boolean }): void {
     if (!this.isOpen) return;
     this.isOpen = false;
     this.abortPendingRequests();
     this.teardownResizeObservers();
-    this.focusTrap.deactivate();
+    this.focusTrap.deactivate({ restoreFocus: !opts?.silent });
     this.el.style.display = 'none';
     this.el.setAttribute('aria-hidden', 'true');
   }
@@ -972,7 +972,7 @@ export class UpstreamSedWorkbenchModal {
                 <span style="font-size:12.5px;font-weight:600;">Best-Fit SED &amp; Normalized Residuals</span>
                 <span style="font-size:11px;color:var(--text-secondary,#94a3b8);font-family:${UI_MONO};">${res ? `${res.n_points} pts | ${res.sampler_used}` : 'Ready'}</span>
               </div>
-              <canvas id="used-sed-canvas" style="width:100%;height:310px;display:block;"></canvas>
+              <canvas role="img" id="used-sed-canvas" style="width:100%;height:310px;display:block;" aria-label="Upstream Sed Workbench used SED plot"></canvas>
             </div>
 
             <div style="background:var(--bg-elevated,#161d2b);border:1px solid var(--border-subtle,rgba(148,163,184,0.2));border-radius:12px;padding:12px;display:flex;flex-direction:column;gap:6px;">
@@ -980,7 +980,7 @@ export class UpstreamSedWorkbenchModal {
                 <span style="font-size:12.5px;font-weight:600;">2D Posterior Corner Marginals</span>
                 <span style="font-size:11px;color:var(--text-secondary,#94a3b8);font-family:${UI_MONO};">${res ? (res.log_evidence === null ? 'χ² grid' : `${res.n_samples} draws | ln Z = ${res.log_evidence.toFixed(1)}`) : ''}</span>
               </div>
-              <canvas id="used-corner-canvas" style="width:100%;height:310px;display:block;"></canvas>
+              <canvas role="img" id="used-corner-canvas" style="width:100%;height:310px;display:block;" aria-label="Upstream Sed Workbench used corner posterior plot"></canvas>
             </div>
           </div>
 

@@ -2,7 +2,7 @@ import { API_BASE } from '../api/client';
 import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 import { triggerBlobDownload } from '../lib/exportUtils';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { drawMathText } from '../utils/mathFormat';
 import { UI_MONO, UI_SANS } from '../utils/typography';
@@ -714,13 +714,13 @@ export class PowderdayToolkitModal {
           <section class="pd-main">
             <div class="pd-kpi-grid" data-pd-kpis></div>
             <div class="pd-tabs" role="tablist">
-              <button type="button" class="pd-tab is-active" data-pd-tab="sed" role="tab" aria-selected="true">Panchromatic Dust-RT SED</button>
-              <button type="button" class="pd-tab" data-pd-tab="images" role="tab" aria-selected="false">Mock Images (UV / Opt / JWST / ALMA)</button>
-              <button type="button" class="pd-tab" data-pd-tab="dust" role="tab" aria-selected="false">3D Dust Temperature T(r)</button>
-              <button type="button" class="pd-tab" data-pd-tab="firefly" role="tab" aria-selected="false">Firefly Full-Spectrum Inversion</button>
+              <button type="button" class="pd-tab is-active" data-pd-tab="sed" role="tab" tabindex="0" aria-selected="true">Panchromatic Dust-RT SED</button>
+              <button type="button" class="pd-tab" data-pd-tab="images" role="tab" tabindex="-1" aria-selected="false">Mock Images (UV / Opt / JWST / ALMA)</button>
+              <button type="button" class="pd-tab" data-pd-tab="dust" role="tab" tabindex="-1" aria-selected="false">3D Dust Temperature T(r)</button>
+              <button type="button" class="pd-tab" data-pd-tab="firefly" role="tab" tabindex="-1" aria-selected="false">Firefly Full-Spectrum Inversion</button>
             </div>
             <div class="pd-canvas-wrap">
-              <canvas class="pd-canvas" data-pd-canvas></canvas>
+              <canvas role="img" class="pd-canvas" data-pd-canvas aria-label="Powderday diagnostic plot"></canvas>
             </div>
             <div class="pd-footer">
               <div class="pd-status-text" data-pd-status role="status" aria-live="polite">Ready for 3D dust radiative transfer and Firefly spectral inversion.</div>
@@ -856,10 +856,9 @@ export class PowderdayToolkitModal {
       btn.addEventListener('click', () => {
         const tab = btn.dataset.pdTab as PowderdayTabId;
         this.activeTab = tab;
+        syncRovingTablistState(Array.from(this.backdrop.querySelectorAll<HTMLButtonElement>('[data-pd-tab]')), (b) => b.dataset.pdTab === tab);
         this.backdrop.querySelectorAll<HTMLButtonElement>('[data-pd-tab]').forEach((b) => {
-          const active = b.dataset.pdTab === tab;
-          b.classList.toggle('is-active', active);
-          b.setAttribute('aria-selected', active ? 'true' : 'false');
+          b.classList.toggle('is-active', ((b) => b.dataset.pdTab === tab)(b));
         });
         this.renderCanvas();
       });

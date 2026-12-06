@@ -14,7 +14,7 @@ import { UI_SANS } from '../utils/typography';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { setDetectedOnlyBadge } from '../lib/engineLabel';
 import {
   augmentScriptWithUpload,
@@ -744,9 +744,9 @@ export class RascasToolkitModal {
       this._bindRovingTablists();
   }
 
-  public close(): void {
+  public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     this.openState = false;
     this.abortPendingRequests();
     window.removeEventListener('keydown', this.onKeyDown);
@@ -865,37 +865,37 @@ export class RascasToolkitModal {
             <div class="rascas-tk-error" data-role="error" role="alert" hidden></div>
             <div class="rascas-tk-kpis" data-role="kpis"></div>
             <div class="rascas-tk-tabs" role="tablist" aria-label="RASCAS/COLT views">
-              <button type="button" class="rascas-tk-tab" role="tab" aria-selected="true" data-tab="maps">2D IFU Maps</button>
-              <button type="button" class="rascas-tk-tab" role="tab" aria-selected="false" data-tab="spectrum">Integrated Spectrum</button>
-              <button type="button" class="rascas-tk-tab" role="tab" aria-selected="false" data-tab="radial">Radial SB Profile</button>
-              <button type="button" class="rascas-tk-tab" role="tab" aria-selected="false" data-tab="export">Export &amp; Code</button>
+              <button type="button" class="rascas-tk-tab" role="tab" tabindex="0" aria-selected="true" data-tab="maps">2D IFU Maps</button>
+              <button type="button" class="rascas-tk-tab" role="tab" tabindex="-1" aria-selected="false" data-tab="spectrum">Integrated Spectrum</button>
+              <button type="button" class="rascas-tk-tab" role="tab" tabindex="-1" aria-selected="false" data-tab="radial">Radial SB Profile</button>
+              <button type="button" class="rascas-tk-tab" role="tab" tabindex="-1" aria-selected="false" data-tab="export">Export &amp; Code</button>
             </div>
             <div data-tabpanel="maps">
               <div class="rascas-tk-canvas-grid">
                 <div class="rascas-tk-panel">
                   <div class="rascas-tk-panel-title">Narrowband Surface Brightness</div>
-                  <canvas class="rascas-tk-canvas" data-canvas="sb"></canvas>
+                  <canvas role="img" class="rascas-tk-canvas" data-canvas="sb" aria-label="Narrowband Surface Brightness plot"></canvas>
                 </div>
                 <div class="rascas-tk-panel">
                   <div class="rascas-tk-panel-title">Moment-1 Velocity (km/s)</div>
-                  <canvas class="rascas-tk-canvas" data-canvas="m1"></canvas>
+                  <canvas role="img" class="rascas-tk-canvas" data-canvas="m1" aria-label="Rascas m1 plot"></canvas>
                 </div>
                 <div class="rascas-tk-panel">
                   <div class="rascas-tk-panel-title">Moment-2 Dispersion (km/s)</div>
-                  <canvas class="rascas-tk-canvas" data-canvas="m2"></canvas>
+                  <canvas role="img" class="rascas-tk-canvas" data-canvas="m2" aria-label="Rascas m2 plot"></canvas>
                 </div>
               </div>
             </div>
             <div data-tabpanel="spectrum" hidden>
               <div class="rascas-tk-panel">
                 <div class="rascas-tk-panel-title">Spatially Integrated Resonant-Line Profile (Observed LSF vs Intrinsic MCRT)</div>
-                <canvas class="rascas-tk-canvas-wide" data-canvas="spectrum"></canvas>
+                <canvas role="img" class="rascas-tk-canvas-wide" data-canvas="spectrum" aria-label="Rascas spectrum plot"></canvas>
               </div>
             </div>
             <div data-tabpanel="radial" hidden>
               <div class="rascas-tk-panel">
                 <div class="rascas-tk-panel-title">Azimuthally Averaged Radial Surface Brightness Profile</div>
-                <canvas class="rascas-tk-canvas-wide" data-canvas="radial"></canvas>
+                <canvas role="img" class="rascas-tk-canvas-wide" data-canvas="radial" aria-label="Azimuthally Averaged Radial Surface Brightness Profile plot"></canvas>
               </div>
             </div>
             <div data-tabpanel="export" hidden>
@@ -1059,9 +1059,7 @@ export class RascasToolkitModal {
   private setTab(tab: ActiveTab): void {
     this.activeTab = tab;
     if (!this.backdrop) return;
-    this.backdrop.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
-      btn.setAttribute('aria-selected', String(btn.dataset.tab === tab));
-    });
+    syncRovingTablistState(Array.from(this.backdrop.querySelectorAll<HTMLButtonElement>('[data-tab]')), (btn) => btn.dataset.tab === tab);
     this.backdrop.querySelectorAll<HTMLElement>('[data-tabpanel]').forEach((panel) => {
       panel.hidden = panel.dataset.tabpanel !== tab;
     });

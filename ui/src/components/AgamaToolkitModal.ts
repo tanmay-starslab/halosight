@@ -9,7 +9,7 @@ import { uisfx } from '../utils/uisfx';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import {
   TOOLKIT_UPLOAD_ACCEPT,
   exportToolkitJson,
@@ -697,7 +697,7 @@ export class AgamaToolkitModal {
 
   close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.isOpenFlag) return;
     this.isOpenFlag = false;
     this.el.hidden = true;
@@ -707,7 +707,7 @@ export class AgamaToolkitModal {
     this.abortCtrl = null;
     const prev = this.previousFocus;
     this.previousFocus = null;
-    if (prev && typeof prev.focus === 'function' && prev.isConnected) {
+    if (!opts?.silent && prev && typeof prev.focus === 'function' && prev.isConnected) {
       prev.focus();
     }
     if (!opts?.silent) uisfx.play('popover-close');
@@ -835,10 +835,10 @@ export class AgamaToolkitModal {
           <section class="hs-agama-main">
             <div class="hs-agama-tabs">
               <div class="hs-agama-tab-list" role="tablist" aria-label="Agama visualization panels">
-                <button type="button" class="hs-agama-tab" role="tab" data-tab="actions" aria-selected="true">Action Space (Jᵣ, Jφ, Jz)</button>
-                <button type="button" class="hs-agama-tab" role="tab" data-tab="rotation" aria-selected="false">Rotation Curve v_c(R)</button>
-                <button type="button" class="hs-agama-tab" role="tab" data-tab="ellipsoid" aria-selected="false">Velocity Ellipsoid (σ_R, σ_φ, σ_z)</button>
-                <button type="button" class="hs-agama-tab" role="tab" data-tab="convergence" aria-selected="false">Convergence &amp; Meridional (R, z)</button>
+                <button type="button" class="hs-agama-tab" role="tab" tabindex="0" data-tab="actions" aria-selected="true">Action Space (Jᵣ, Jφ, Jz)</button>
+                <button type="button" class="hs-agama-tab" role="tab" tabindex="-1" data-tab="rotation" aria-selected="false">Rotation Curve v_c(R)</button>
+                <button type="button" class="hs-agama-tab" role="tab" tabindex="-1" data-tab="ellipsoid" aria-selected="false">Velocity Ellipsoid (σ_R, σ_φ, σ_z)</button>
+                <button type="button" class="hs-agama-tab" role="tab" tabindex="-1" data-tab="convergence" aria-selected="false">Convergence &amp; Meridional (R, z)</button>
               </div>
             </div>
             <div class="hs-agama-kpis">
@@ -860,7 +860,7 @@ export class AgamaToolkitModal {
               </div>
             </div>
             <div class="hs-agama-canvas-wrap" data-slot="canvas-wrap">
-              <canvas class="hs-agama-canvas" data-slot="canvas" aria-label="Agama interactive astrophysics plot"></canvas>
+              <canvas role="img" class="hs-agama-canvas" data-slot="canvas" aria-label="Agama interactive astrophysics plot"></canvas>
             </div>
             <footer class="hs-agama-footer">
               <span data-slot="footer-info">Ready | Vasiliev (2019), MNRAS, 482, 1525</span>
@@ -898,9 +898,7 @@ export class AgamaToolkitModal {
       const tab = btn.dataset.tab as AgamaTabId | undefined;
       if (tab) {
         this.activeTab = tab;
-        this.el.querySelectorAll<HTMLElement>('[data-tab]').forEach((t) => {
-          t.setAttribute('aria-selected', t.dataset.tab === tab ? 'true' : 'false');
-        });
+        syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLElement>('[data-tab]')), (t) => t.dataset.tab === tab);
         this.renderCanvas();
         return;
       }

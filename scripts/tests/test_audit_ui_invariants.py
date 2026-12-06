@@ -65,7 +65,7 @@ GOOD = {
     "ui/src/styles/a.css": (
         "/* .old-btn { height: 12px; } */\n"
         ".ba-btn-primary { background: #0369a1; color: #ffffff; }\n"
-        ".ba-del-btn { width: 22px; height: 22px; min-height: 24px; }\n"
+        ".ba-del-btn { width: 22px; height: 22px; min-width: 24px; min-height: 24px; }\n"
         ".chip { height: 18px; }\n"
     ),
     "portals/shared/js/x.js": "// alpha = a · clamp(v)\n/* n³ · c bytes */\nconst url = 'https://x';\n",
@@ -144,6 +144,10 @@ def test_target_size_closes_select_input_ts_style_and_portal_blind_spots(tmp_pat
                 ".filter-select { height: 21px; }\n"
                 ".inline-input { height: 22px; }\n"
                 "input[type='range'] { height: 14px; }\n"
+                ".obs-sub-pill { height: 20px; }\n"
+                ".analysis-chip { height: 22px; }\n"
+                ".cgs-subset-chip-del { width: 15px; height: 15px; }\n"
+                ".cgs-rs-switch { height: 19px; }\n"
                 ".tg input { height: 17px; }\n"
             ),
             "ui/src/components/Modal.ts": (
@@ -159,12 +163,45 @@ def test_target_size_closes_select_input_ts_style_and_portal_blind_spots(tmp_pat
         },
     )
     _, violations = audit.check_target_size(tree)
-    assert len(violations) == 4, violations
+    assert len(violations) == 9, violations
     joined = "\n".join(violations)
     assert ".filter-select" in joined
     assert ".inline-input" in joined
+    assert "input[type='range']" in joined
+    assert ".obs-sub-pill" in joined
+    assert ".analysis-chip" in joined
+    assert ".cgs-subset-chip-del" in joined
+    assert ".cgs-rs-switch" in joined
     assert ".seg button" in joined
     assert "#more-below" in joined
+
+
+def test_canvas_and_aria_live_invariants_flag_and_pass(tmp_path: Path) -> None:
+    bad_tree = _tree(
+        tmp_path / "bad",
+        {
+            "ui/src/components/Bad.ts": (
+                '<canvas class="plot" data-canvas="sed"></canvas>\n'
+                '<canvas class="plot" aria-label="Missing role"></canvas>\n'
+                '<section class="main" aria-live="polite"></section>\n'
+            ),
+        },
+    )
+    _, bad_violations = audit.check_canvas_and_aria_live_invariants(bad_tree)
+    assert len(bad_violations) == 3, bad_violations
+
+    good_tree = _tree(
+        tmp_path / "good",
+        {
+            "ui/src/components/Good.ts": (
+                '<canvas class="bg" aria-hidden="true"></canvas>\n'
+                '<canvas class="plot" role="img" aria-label="SED plot"></canvas>\n'
+                '<div role="status" aria-live="polite">Ready</div>\n'
+            ),
+        },
+    )
+    _, good_violations = audit.check_canvas_and_aria_live_invariants(good_tree)
+    assert good_violations == [], good_violations
 
 
 def test_contrast_closes_css_var_rgba_and_ts_style_blind_spots(tmp_path: Path) -> None:

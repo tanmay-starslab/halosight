@@ -67,7 +67,7 @@ describe('EazySextractorToolkitModal', () => {
     assert.match(modalSource, /new AbortController\(\)/);
     assert.match(modalSource, /signal:\s*controller\.signal/);
     assert.match(modalSource, /const gen = \+\+this\.runGen;/);
-    assert.match(modalSource, /close\(\):\s*void\s*\{\s*this\.abortPendingRun\(\);/);
+    assert.match(modalSource, /close\([^)]*\):\s*void\s*\{\s*this\.abortPendingRun\(\);/);
     assert.match(modalSource, /destroy\(\):\s*void\s*\{\s*this\.abortPendingRun\(\);/);
   });
 

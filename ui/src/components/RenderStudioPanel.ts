@@ -1026,7 +1026,7 @@ function ensureRenderStudioStyles(): void {
   margin: 0;
   accent-color: var(--gold);
   cursor: pointer;
-  height: 18px;
+  height: 24px;
 }
 .cgs-rs-val {
   font-family: var(--font-mono);
@@ -1045,8 +1045,8 @@ function ensureRenderStudioStyles(): void {
 .cgs-rs-switch {
   appearance: none;
   position: relative;
-  width: 34px;
-  height: 19px;
+  width: 36px;
+  height: 24px;
   border-radius: 999px;
   border: 1px solid rgba(255, 255, 255, 0.22);
   background: rgba(255, 255, 255, 0.12);
@@ -1057,10 +1057,10 @@ function ensureRenderStudioStyles(): void {
 .cgs-rs-switch::after {
   content: '';
   position: absolute;
-  top: 2px;
-  left: 2px;
-  width: 13px;
-  height: 13px;
+  top: 3px;
+  left: 3px;
+  width: 16px;
+  height: 16px;
   border-radius: 50%;
   background: #f4f4f5;
   transition: transform 140ms ease;
@@ -1070,7 +1070,7 @@ function ensureRenderStudioStyles(): void {
   border-color: #e5bc66;
 }
 .cgs-rs-switch[aria-checked="true"]::after {
-  transform: translateX(15px);
+  transform: translateX(12px);
   background: #ffffff;
 }
 [data-theme="light"] .cgs-rs-switch {

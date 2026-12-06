@@ -9,7 +9,7 @@ import { UI_SANS } from '../utils/typography';
 import { formatFinite } from '../utils/safeFormat';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import {
   TOOLKIT_UPLOAD_ACCEPT,
   exportToolkitCsv,
@@ -669,9 +669,9 @@ export class RockstarToolkitModal {
       this._bindRovingTablists();
   }
 
-  public close(): void {
+  public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     this.abortCtrl?.abort();
     this.abortCtrl = null;
     this.statusAbortCtrl?.abort();
@@ -871,27 +871,27 @@ export class RockstarToolkitModal {
             </section>
 
             <div class="rockstar-tk-tabs" role="tablist" aria-label="ROCKSTAR visualization views">
-              <button type="button" class="rockstar-tk-tab" role="tab" id="rockstar-tab-phase" aria-controls="rockstar-panel-phase" aria-selected="true" data-tab="phase">6D Phase-Space Map</button>
-              <button type="button" class="rockstar-tk-tab" role="tab" id="rockstar-tab-shmf" aria-controls="rockstar-panel-shmf" aria-selected="false" data-tab="shmf">Subhalo Mass Function</button>
-              <button type="button" class="rockstar-tk-tab" role="tab" id="rockstar-tab-mah" aria-controls="rockstar-panel-mah" aria-selected="false" data-tab="mah">Consistent-Trees MAH</button>
-              <button type="button" class="rockstar-tk-tab" role="tab" id="rockstar-tab-catalog" aria-controls="rockstar-panel-catalog" aria-selected="false" data-tab="catalog">Catalog &amp; Exporters</button>
+              <button type="button" class="rockstar-tk-tab" role="tab" tabindex="0" id="rockstar-tab-phase" aria-controls="rockstar-panel-phase" aria-selected="true" data-tab="phase">6D Phase-Space Map</button>
+              <button type="button" class="rockstar-tk-tab" role="tab" tabindex="-1" id="rockstar-tab-shmf" aria-controls="rockstar-panel-shmf" aria-selected="false" data-tab="shmf">Subhalo Mass Function</button>
+              <button type="button" class="rockstar-tk-tab" role="tab" tabindex="-1" id="rockstar-tab-mah" aria-controls="rockstar-panel-mah" aria-selected="false" data-tab="mah">Consistent-Trees MAH</button>
+              <button type="button" class="rockstar-tk-tab" role="tab" tabindex="-1" id="rockstar-tab-catalog" aria-controls="rockstar-panel-catalog" aria-selected="false" data-tab="catalog">Catalog &amp; Exporters</button>
             </div>
 
             <section id="rockstar-panel-phase" class="rockstar-tk-panel is-active" role="tabpanel" aria-labelledby="rockstar-tab-phase" data-panel="phase">
               <div class="rockstar-tk-canvas-wrap">
-                <canvas class="rockstar-tk-canvas" data-canvas="phase" width="840" height="340" aria-label="2D spatial and radial phase-space halo map"></canvas>
+                <canvas role="img" class="rockstar-tk-canvas" data-canvas="phase" width="840" height="340" aria-label="2D spatial and radial phase-space halo map"></canvas>
               </div>
             </section>
 
             <section id="rockstar-panel-shmf" class="rockstar-tk-panel" role="tabpanel" aria-labelledby="rockstar-tab-shmf" data-panel="shmf">
               <div class="rockstar-tk-canvas-wrap">
-                <canvas class="rockstar-tk-canvas" data-canvas="shmf" width="840" height="340" aria-label="Subhalo mass function cumulative distribution"></canvas>
+                <canvas role="img" class="rockstar-tk-canvas" data-canvas="shmf" width="840" height="340" aria-label="Subhalo mass function cumulative distribution"></canvas>
               </div>
             </section>
 
             <section id="rockstar-panel-mah" class="rockstar-tk-panel" role="tabpanel" aria-labelledby="rockstar-tab-mah" data-panel="mah">
               <div class="rockstar-tk-canvas-wrap">
-                <canvas class="rockstar-tk-canvas" data-canvas="mah" width="840" height="340" aria-label="Consistent-Trees main-progenitor mass accretion history"></canvas>
+                <canvas role="img" class="rockstar-tk-canvas" data-canvas="mah" width="840" height="340" aria-label="Consistent-Trees main-progenitor mass accretion history"></canvas>
               </div>
             </section>
 
@@ -1099,9 +1099,7 @@ export class RockstarToolkitModal {
   private switchTab(tab: RockstarTab): void {
     this.activeTab = tab;
     if (!this.backdrop) return;
-    this.backdrop.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
-      btn.setAttribute('aria-selected', String(btn.dataset.tab === tab));
-    });
+    syncRovingTablistState(Array.from(this.backdrop.querySelectorAll<HTMLButtonElement>('[data-tab]')), (btn) => btn.dataset.tab === tab);
     this.backdrop.querySelectorAll<HTMLElement>('[data-panel]').forEach((panel) => {
       panel.classList.toggle('is-active', panel.dataset.panel === tab);
     });

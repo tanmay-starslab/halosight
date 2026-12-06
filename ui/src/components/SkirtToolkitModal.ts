@@ -12,7 +12,7 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 import { getPlotTheme } from '../utils/plotTheme';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import {
   augmentScriptWithUpload,
   createRealDataBridgeBar,
@@ -491,7 +491,7 @@ export class SkirtToolkitModal {
 
   close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
     this.reqSeq += 1;
@@ -638,9 +638,9 @@ export class SkirtToolkitModal {
           <section class="skirt-main">
             <div class="skirt-kpi-strip" data-role="kpi-strip"></div>
             <div class="skirt-tabs" role="tablist" aria-label="SKIRT Studio Views">
-              <button type="button" class="skirt-tab" role="tab" data-tab="maps" aria-selected="true">2D Mock Maps</button>
-              <button type="button" class="skirt-tab" role="tab" data-tab="sed" aria-selected="false">UV-to-mm SED &amp; Inclination</button>
-              <button type="button" class="skirt-tab" role="tab" data-tab="export" aria-selected="false">SKIRT .ski &amp; RADMC-3D Export</button>
+              <button type="button" class="skirt-tab" role="tab" tabindex="0" data-tab="maps" aria-selected="true">2D Mock Maps</button>
+              <button type="button" class="skirt-tab" role="tab" tabindex="-1" data-tab="sed" aria-selected="false">UV-to-mm SED &amp; Inclination</button>
+              <button type="button" class="skirt-tab" role="tab" tabindex="-1" data-tab="export" aria-selected="false">SKIRT .ski &amp; RADMC-3D Export</button>
             </div>
             <div class="skirt-pane active" data-pane="maps">
               <div class="skirt-map-grid">
@@ -649,21 +649,21 @@ export class SkirtToolkitModal {
                     <span>Optical Continuum (0.55 μm)</span>
                     <span class="skirt-val" data-role="opt-peak">--</span>
                   </div>
-                  <canvas class="skirt-canvas" data-canvas="optical"></canvas>
+                  <canvas role="img" class="skirt-canvas" data-canvas="optical" aria-label="Skirt optical plot"></canvas>
                 </div>
                 <div class="skirt-plot-box">
                   <div class="skirt-plot-head">
                     <span data-role="alma-title">ALMA Sub-mm Dust (870 μm)</span>
                     <span class="skirt-val" data-role="alma-peak">--</span>
                   </div>
-                  <canvas class="skirt-canvas" data-canvas="alma"></canvas>
+                  <canvas role="img" class="skirt-canvas" data-canvas="alma" aria-label="Skirt alma plot"></canvas>
                 </div>
                 <div class="skirt-plot-box">
                   <div class="skirt-plot-head">
                     <span>Optical Depth τ<sub>V</sub>(x, y)</span>
                     <span class="skirt-val" data-role="tau-peak">--</span>
                   </div>
-                  <canvas class="skirt-canvas" data-canvas="tau"></canvas>
+                  <canvas role="img" class="skirt-canvas" data-canvas="tau" aria-label="Skirt tau plot"></canvas>
                 </div>
               </div>
               <div class="skirt-hover-bar" data-role="hover-readout">Hover any 2D map to inspect spatial coordinates, surface brightness, and optical depth τ<sub>V</sub>.</div>
@@ -675,14 +675,14 @@ export class SkirtToolkitModal {
                     <span>Emergent SED (0.1 to 1000 μm)</span>
                     <span class="skirt-val">λL<sub>λ</sub> (L<sub>⊙</sub>)</span>
                   </div>
-                  <canvas class="skirt-sed-canvas" data-canvas="sed"></canvas>
+                  <canvas role="img" class="skirt-sed-canvas" data-canvas="sed" aria-label="Skirt SED plot"></canvas>
                 </div>
                 <div class="skirt-plot-box">
                   <div class="skirt-plot-head">
                     <span>Inclination Attenuation A<sub>V</sub>(i)</span>
                     <span class="skirt-val">mag vs deg</span>
                   </div>
-                  <canvas class="skirt-sed-canvas" data-canvas="inc"></canvas>
+                  <canvas role="img" class="skirt-sed-canvas" data-canvas="inc" aria-label="Skirt inc plot"></canvas>
                 </div>
               </div>
             </div>
@@ -948,9 +948,7 @@ export class SkirtToolkitModal {
   }
 
   private syncTabs(): void {
-    this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
-      btn.setAttribute('aria-selected', String(btn.dataset.tab === this.activeTab));
-    });
+    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]')), (btn) => btn.dataset.tab === this.activeTab);
     this.el.querySelectorAll<HTMLElement>('[data-pane]').forEach((pane) => {
       pane.classList.toggle('active', pane.dataset.pane === this.activeTab);
     });

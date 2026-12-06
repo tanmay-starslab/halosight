@@ -847,13 +847,13 @@ export class UpstreamSpecPipelineModal {
     this.busy = false;
   }
 
-  public close(): void {
+  public close(opts?: { silent?: boolean }): void {
     this.abortPendingRequests();
     if (!this.openState) return;
     this.openState = false;
     this.el.classList.add('hidden');
     this.el.setAttribute('aria-hidden', 'true');
-    this.focusTrap.deactivate();
+    this.focusTrap.deactivate({ restoreFocus: !opts?.silent });
   }
 
   public destroy(): void {
@@ -889,7 +889,7 @@ export class UpstreamSpecPipelineModal {
             <div class="usp-card">
               <h3 class="usp-card-title" id="usp-plot-title">Spectrum and Live Residual View</h3>
               <div class="usp-canvas-wrap">
-                <canvas class="usp-canvas" id="usp-canvas"></canvas>
+                <canvas role="img" class="usp-canvas" id="usp-canvas" aria-label="Spectrum and Live Residual View plot"></canvas>
               </div>
             </div>
             <div class="usp-metrics-grid" id="usp-metrics"></div>
@@ -1141,7 +1141,7 @@ export class UpstreamSpecPipelineModal {
       const done = this.isStageDone(st.id) ? 'done' : '';
       return `
         <button type="button" class="usp-step-btn ${active} ${done}" data-stage="${st.id}"
-          role="tab" aria-selected="${st.id === this.activeStage ? 'true' : 'false'}"
+          role="tab" tabindex="${st.id === this.activeStage ? '0' : '-1'}" aria-selected="${st.id === this.activeStage ? 'true' : 'false'}"
           data-tooltip="${st.title} (${st.packages})">
           <span class="usp-step-label">${st.shortLabel}</span>
           <span class="usp-step-pkg">${st.packages}</span>

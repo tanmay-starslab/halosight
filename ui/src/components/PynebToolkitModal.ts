@@ -605,9 +605,9 @@ export class PynebToolkitModal {
       this._bindRovingTablists();
   }
 
-  close(_opts?: { silent?: boolean }): void {
+  close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     this.openFlag = false;
     document.removeEventListener('keydown', this.handleKeyDown);
     this.el.classList.remove('open');
@@ -974,7 +974,7 @@ export class PynebToolkitModal {
 
       tabBody = `
         <div class="pyneb-canvas-wrap">
-          <canvas class="pyneb-canvas" data-pyneb-canvas></canvas>
+          <canvas role="img" class="pyneb-canvas" data-pyneb-canvas aria-label="Pyneb diagnostic plot"></canvas>
           <div class="pyneb-hover-readout" data-pyneb-hover>Hover plot to inspect (log<sub>10</sub> n<sub>e</sub>, T<sub>e</sub>)</div>
         </div>
         <table class="pyneb-table">
@@ -1057,10 +1057,10 @@ export class PynebToolkitModal {
 
     const tabs = `
       <div class="pyneb-tabs" role="tablist">
-        <button type="button" role="tab" aria-selected="${lab ? 'true' : 'false'}" class="pyneb-tab-btn ${lab ? 'active' : ''}" data-pyneb-tab="lab" data-tooltip="Runs PyNeb itself on your line file">Your data</button>
-        <button type="button" role="tab" aria-selected="${this.activeTab === 'diagnostics' ? 'true' : 'false'}" class="pyneb-tab-btn ${this.activeTab === 'diagnostics' ? 'active' : ''}" data-pyneb-tab="diagnostics">T<sub>e</sub> vs n<sub>e</sub> Contours</button>
-        <button type="button" role="tab" aria-selected="${this.activeTab === 'abundances' ? 'true' : 'false'}" class="pyneb-tab-btn ${this.activeTab === 'abundances' ? 'active' : ''}" data-pyneb-tab="abundances">Ionic Abundances</button>
-        <button type="button" role="tab" aria-selected="${this.activeTab === 'script' ? 'true' : 'false'}" class="pyneb-tab-btn ${this.activeTab === 'script' ? 'active' : ''}" data-pyneb-tab="script">run_pyneb.py &amp; BibTeX</button>
+        <button type="button" role="tab" tabindex="${lab ? '0' : '-1'}" aria-selected="${lab ? 'true' : 'false'}" class="pyneb-tab-btn ${lab ? 'active' : ''}" data-pyneb-tab="lab" data-tooltip="Runs PyNeb itself on your line file">Your data</button>
+        <button type="button" role="tab" tabindex="${this.activeTab === 'diagnostics' ? '0' : '-1'}" aria-selected="${this.activeTab === 'diagnostics' ? 'true' : 'false'}" class="pyneb-tab-btn ${this.activeTab === 'diagnostics' ? 'active' : ''}" data-pyneb-tab="diagnostics">T<sub>e</sub> vs n<sub>e</sub> Contours</button>
+        <button type="button" role="tab" tabindex="${this.activeTab === 'abundances' ? '0' : '-1'}" aria-selected="${this.activeTab === 'abundances' ? 'true' : 'false'}" class="pyneb-tab-btn ${this.activeTab === 'abundances' ? 'active' : ''}" data-pyneb-tab="abundances">Ionic Abundances</button>
+        <button type="button" role="tab" tabindex="${this.activeTab === 'script' ? '0' : '-1'}" aria-selected="${this.activeTab === 'script' ? 'true' : 'false'}" class="pyneb-tab-btn ${this.activeTab === 'script' ? 'active' : ''}" data-pyneb-tab="script">run_pyneb.py &amp; BibTeX</button>
       </div>`;
 
     const tabbar = this.el.querySelector('[data-pyneb-tabbar]');

@@ -9,7 +9,7 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 import { fmtSciExp as fmtSci } from '../utils/safeFormat';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { setDetectedOnlyBadge } from '../lib/engineLabel';
 import { Wave3dRealToolsBar } from '../lib/wave3dRealTools';
 export { fmtSci };
@@ -630,7 +630,7 @@ export class GalpyToolkitModal {
 
   public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.isOpen) return;
     this.abortPendingRequests();
     this.isOpen = false;
@@ -823,10 +823,10 @@ export class GalpyToolkitModal {
             <div id="galpy-kpis" class="galpy-tk-kpis" aria-label="Orbital and action-angle metrics"></div>
 
             <div class="galpy-tk-tabs" role="tablist" aria-label="Visualization views">
-              <button type="button" class="galpy-tk-tab" role="tab" data-tab="orbit" aria-selected="true">Orbit &amp; Stream</button>
-              <button type="button" class="galpy-tk-tab" role="tab" data-tab="rotcurve" aria-selected="false">Rotation Curve</button>
-              <button type="button" class="galpy-tk-tab" role="tab" data-tab="conservation" aria-selected="false">Jacobi &amp; Actions</button>
-              <button type="button" class="galpy-tk-tab" role="tab" data-tab="export" aria-selected="false">Python &amp; BibTeX</button>
+              <button type="button" class="galpy-tk-tab" role="tab" tabindex="0" data-tab="orbit" aria-selected="true">Orbit &amp; Stream</button>
+              <button type="button" class="galpy-tk-tab" role="tab" tabindex="-1" data-tab="rotcurve" aria-selected="false">Rotation Curve</button>
+              <button type="button" class="galpy-tk-tab" role="tab" tabindex="-1" data-tab="conservation" aria-selected="false">Jacobi &amp; Actions</button>
+              <button type="button" class="galpy-tk-tab" role="tab" tabindex="-1" data-tab="export" aria-selected="false">Python &amp; BibTeX</button>
             </div>
 
             <div id="galpy-stage" class="galpy-tk-stage" role="tabpanel"></div>
@@ -979,9 +979,7 @@ export class GalpyToolkitModal {
         const tab = btn.dataset.tab as GalpyTabId | undefined;
         if (!tab) return;
         this.activeTab = tab;
-        this.backdrop?.querySelectorAll<HTMLButtonElement>('.galpy-tk-tab').forEach((b) => {
-          b.setAttribute('aria-selected', String(b.dataset.tab === tab));
-        });
+        syncRovingTablistState(Array.from(this.backdrop?.querySelectorAll<HTMLButtonElement>('.galpy-tk-tab') ?? []), (b) => b.dataset.tab === tab);
         this.renderStage();
       });
     });
@@ -1191,11 +1189,11 @@ export class GalpyToolkitModal {
         <div class="galpy-tk-canvas-row">
           <div class="galpy-tk-canvas-card">
             <div class="galpy-tk-canvas-title"><span>Galactic Plane (X, Y)</span><span>kpc</span></div>
-            <canvas id="galpy-canvas-xy" class="galpy-tk-canvas" width="480" height="300"></canvas>
+            <canvas role="img" id="galpy-canvas-xy" class="galpy-tk-canvas" width="480" height="300" aria-label="Galpy galpy diagnostic xy plot"></canvas>
           </div>
           <div class="galpy-tk-canvas-card">
             <div class="galpy-tk-canvas-title"><span>Meridional Plane (R, z)</span><span>kpc</span></div>
-            <canvas id="galpy-canvas-rz" class="galpy-tk-canvas" width="480" height="300"></canvas>
+            <canvas role="img" id="galpy-canvas-rz" class="galpy-tk-canvas" width="480" height="300" aria-label="Galpy galpy diagnostic rz plot"></canvas>
           </div>
         </div>
       `;
@@ -1205,7 +1203,7 @@ export class GalpyToolkitModal {
       stage.innerHTML = `
         <div class="galpy-tk-canvas-card">
           <div class="galpy-tk-canvas-title"><span>Circular Velocity Decomposition v_c(R)</span><span>km s⁻¹ vs kpc</span></div>
-          <canvas id="galpy-canvas-vc" class="galpy-tk-canvas" width="900" height="310"></canvas>
+          <canvas role="img" id="galpy-canvas-vc" class="galpy-tk-canvas" width="900" height="310" aria-label="Galpy galpy diagnostic vc plot"></canvas>
         </div>
       `;
       this.drawRotationCurve();
@@ -1214,7 +1212,7 @@ export class GalpyToolkitModal {
       stage.innerHTML = `
         <div class="galpy-tk-canvas-card">
           <div class="galpy-tk-canvas-title"><span>Jacobi Integral Conservation ΔE_J / |E_J,0|</span><span>${escapeHtml(this.result.integrator.toUpperCase())}</span></div>
-          <canvas id="galpy-canvas-ej" class="galpy-tk-canvas" width="900" height="240"></canvas>
+          <canvas role="img" id="galpy-canvas-ej" class="galpy-tk-canvas" width="900" height="240" aria-label="Jacobi Integral Conservation ΔE_J / |E_J,0| plot"></canvas>
         </div>
         <div class="galpy-tk-kpis">
           <div class="galpy-tk-kpi"><span class="galpy-tk-kpi-label">Ω_R (Gyr⁻¹)</span><span class="galpy-tk-kpi-val">${escapeHtml(fmtFinite(a.omega_r_gyr_inv, 2))}</span></div>

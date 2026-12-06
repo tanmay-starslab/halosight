@@ -338,17 +338,18 @@ TS_STYLE_BLOCK_RE = re.compile(
 )
 # <button|select|input style="height:22px"> or class="...btn..." style="height:22px"
 INLINE_BTN_HEIGHT_RE = re.compile(
-    r"""(?:<(?:button|select|input)\b(?![^>]*\btype=["']?(?:hidden|checkbox|radio|range)\b)|class=["'][^"']*(?:btn|button)[^"']*["'])[^>]*style=["'][^"']*(?<![\w-])(?:max-)?height\s*:\s*([\d.]+)px"""
+    r"""(?:<(?:button|select|input)\b(?![^>]*\btype=["']?(?:hidden|checkbox|radio)\b)|class=["'][^"']*(?:btn|button)[^"']*["'])[^>]*style=["'][^"']*(?<![\w-])(?:max-)?(?:height|width)\s*:\s*([\d.]+)px"""
 )
 BTN_SELECTOR_RE = re.compile(
-    r"(?:btn|button|-toggle|-trigger|-close|\.close|select|input|#more-below)\b(?![\w-])"
+    r"(?:btn|button|-toggle|-trigger|-close|\.close|-pill|-chip|-del|-switch|-range|-slider|select|input|#more-below)\b(?![\w-])"
     r"|\[role=.?(?:button|tab|menuitem|switch)\]"
 )
 NON_TARGET_SELECTOR_RE = re.compile(
     r"::(?:before|after|-webkit-slider-|-moz-range-)"
     r"|(?:\s|>|^)(?:svg|img|span|i|path)\b\s*$"
-    r"|input\[type=['\"]?(?:range|checkbox|radio|hidden)['\"]?\]"
+    r"|input\[type=['\"]?(?:checkbox|radio|hidden)['\"]?\]"
     r"|\.tg\s+input\b"
+    r"|(?:meta|cache|status|count|progress|cat|cc|sb|el|field|anomaly)-(?:pill|chip)\b"
 )
 MIN_TARGET_PX = 24.0  # WCAG 2.2 SC 2.5.8 Target Size (Minimum)
 
@@ -360,12 +361,17 @@ def _px(decl: str, prop: str) -> float | None:
 
 def _undersized(decl: str) -> str | None:
     mh = _px(decl, "min-height")
-    if mh and mh >= MIN_TARGET_PX:
-        return None
-    for prop in ("height", "max-height"):
-        val = _px(decl, prop)
-        if val is not None and val < MIN_TARGET_PX:
-            return f"{prop} {val:g}px"
+    if not (mh and mh >= MIN_TARGET_PX):
+        for prop in ("height", "max-height"):
+            val = _px(decl, prop)
+            if val is not None and val < MIN_TARGET_PX:
+                return f"{prop} {val:g}px"
+    mw = _px(decl, "min-width")
+    if not (mw and mw >= MIN_TARGET_PX):
+        for prop in ("width", "max-width"):
+            val = _px(decl, prop)
+            if val is not None and val < MIN_TARGET_PX:
+                return f"{prop} {val:g}px"
     return None
 
 
@@ -894,6 +900,33 @@ def check_git_node_modules_untracked(root: Path) -> Tuple[int, List[str]]:
     return 0, []
 
 
+def check_canvas_and_aria_live_invariants(root: Path) -> Tuple[int, List[str]]:
+    """Every non-hidden <canvas> in ui/src/components must have role and accessible name; <section> must not use aria-live."""
+    comp_dir = root / "ui" / "src" / "components"
+    files = _walk(comp_dir, (".ts", ".tsx")) if comp_dir.is_dir() else []
+    canvas_re = re.compile(r"<canvas\b[^>]*>", re.DOTALL)
+    section_live_re = re.compile(r"<section\b[^>]*\baria-live\s*=", re.DOTALL)
+    violations: List[str] = []
+    for path in files:
+        rel = path.relative_to(root).as_posix()
+        text = _strip_js_comments(path.read_text(encoding="utf-8", errors="replace"))
+        for m in canvas_re.finditer(text):
+            tag = m.group(0)
+            if re.search(r"""\baria-hidden\s*=\s*["']true["']""", tag):
+                continue
+            has_role = bool(re.search(r"\brole\s*=", tag))
+            has_name = bool(re.search(r"\baria-(?:label|labelledby)\s*=", tag))
+            if not has_role or not has_name:
+                line = text.count("\n", 0, m.start()) + 1
+                violations.append(
+                    f"{rel}:{line}: non-hidden <canvas> missing {'role' if not has_role else 'aria-label/aria-labelledby'}"
+                )
+        for m in section_live_re.finditer(text):
+            line = text.count("\n", 0, m.start()) + 1
+            violations.append(f"{rel}:{line}: <section> container must not declare aria-live")
+    return len(files), violations
+
+
 def check_portal_exports_invariant(root: Path) -> Tuple[int, List[str]]:
     checker_path = Path(__file__).resolve().parent / "portal_assets" / "check_portal_exports.py"
     spec = importlib.util.spec_from_file_location("check_portal_exports", checker_path)
@@ -923,7 +956,8 @@ def main() -> int:
         ("No emoji in UI sources", check_no_emoji),
         ("No gradient text", check_no_gradient_text),
         ("No count badges", check_no_count_badges),
-        ("Button targets >= 24 px tall (WCAG 2.2 SC 2.5.8)", check_target_size),
+        ("Button targets >= 24 px (WCAG 2.2 SC 2.5.8)", check_target_size),
+        ("Canvas role/name and section aria-live invariants", check_canvas_and_aria_live_invariants),
         ("Hardcoded hex text contrast >= 4.5:1 (WCAG AA)", check_hex_text_contrast),
         ("ModalManager registration parity in ui/src/main.ts", check_modal_registration_parity),
         ("Valid local relative links in README.md", check_readme_relative_links),

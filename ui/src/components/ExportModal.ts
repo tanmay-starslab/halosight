@@ -3,7 +3,7 @@ import '../styles/export-modal.css';
 import { API_BASE } from '../api/client';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import {
   escapeCsvCell,
   escapePythonString,
@@ -1148,28 +1148,28 @@ export class ExportModal {
               <button
                 type="button"
                 class="export-mode-btn active"
-                role="tab"
+                role="tab" tabindex="0"
                 aria-selected="true"
                 data-export-mode="figure"
               >Publication Figure</button>
               <button
                 type="button"
                 class="export-mode-btn"
-                role="tab"
+                role="tab" tabindex="-1"
                 aria-selected="false"
                 data-export-mode="ensemble"
               >Halo Ensemble</button>
               <button
                 type="button"
                 class="export-mode-btn"
-                role="tab"
+                role="tab" tabindex="-1"
                 aria-selected="false"
                 data-export-mode="session"
               >Research Session</button>
               <button
                 type="button"
                 class="export-mode-btn"
-                role="tab"
+                role="tab" tabindex="-1"
                 aria-selected="false"
                 data-export-mode="script"
               >Python / CLI</button>
@@ -1247,7 +1247,7 @@ export class ExportModal {
             </div>
 
             <div class="export-preview-frame">
-              <canvas
+              <canvas role="img"
                 class="export-preview-canvas"
                 width="${FIGURE_BASE_W}"
                 height="${FIGURE_BASE_H}"
@@ -1858,7 +1858,6 @@ export class ExportModal {
     if (initialMode) {
       this.activeMode = initialMode;
     }
-    this.syncModeUI();
     this.updateHeaderSubtitle(ctx);
     this.updateFigureMetaLine();
     this.renderSessionSummary(ctx);
@@ -1875,6 +1874,9 @@ export class ExportModal {
     this.openState = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
+    // Sync roving tablist attributes after revealing the dialog (`aria-hidden="false"`)
+    // so `isRovingTabAvailable` does not treat every tab as hidden.
+    this.syncModeUI();
     (this.focusTrap ??= new ModalFocusTrap(this.el)).activate({ focusFirst: false });
 
     if (!wasOpen) {
@@ -2057,11 +2059,7 @@ export class ExportModal {
     this.downloadPngBtn.className = isFigure ? 'primary-btn' : 'mini-pill-btn';
     this.downloadPngBtn.style.height = isFigure ? '' : '28px';
     this.downloadPngBtn.style.padding = isFigure ? '' : '0 11px';
-    this.el.querySelectorAll<HTMLButtonElement>('[data-export-mode]').forEach((btn) => {
-      const active = btn.dataset.exportMode === this.activeMode;
-      btn.classList.toggle('active', active);
-      btn.setAttribute('aria-selected', String(active));
-    });
+    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-export-mode]')), (btn) => btn.dataset.exportMode === this.activeMode);
   }
 
   private syncThemeButtons(): void {
