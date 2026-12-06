@@ -255,8 +255,8 @@ def run_keyboard_a11y_checks(page: Any, timeout_ms: int) -> List[str]:
     # 2. LabsHubModal -> ArchiveCollectorModal handoff + roving tablist Tab behavior
     open_menu_cmd(page, None, "open-labs-hub", timeout_ms)
     page.locator("[data-labs-hub-modal='true'].open").wait_for(state="visible", timeout=timeout_ms)
+    page.wait_for_timeout(180)
     arch_card = page.locator("[data-labs-hub-modal='true'].open [data-action-key='onOpenArchiveCollector']").first
-    arch_card.scroll_into_view_if_needed()
     arch_card.click()
     page.locator("[data-archive-collector-modal].open").wait_for(state="visible", timeout=timeout_ms)
     page.wait_for_timeout(180)
@@ -412,8 +412,8 @@ def main(argv: Optional[List[str]] = None) -> int:
             ):
                 open_menu_cmd(page, None, "open-labs-hub", timeout_ms)
                 page.locator("[data-labs-hub-modal='true'].open").wait_for(state="visible", timeout=timeout_ms)
+                page.wait_for_timeout(180)
                 card = page.locator(f"[data-labs-hub-modal='true'].open [data-action-key='{action_key}']").first
-                card.scroll_into_view_if_needed()
                 card.click()
                 page.locator(lab_sel).wait_for(state="visible", timeout=timeout_ms)
                 page.wait_for_timeout(200)
@@ -479,7 +479,10 @@ def main(argv: Optional[List[str]] = None) -> int:
 
             # Keyboard-only focus trap, lazy modal return, roving tablist, and Brightness popover checks
             set_theme(page, "dark", timeout_ms)
-            kb_issues = run_keyboard_a11y_checks(page, timeout_ms)
+            try:
+                kb_issues = run_keyboard_a11y_checks(page, timeout_ms)
+            except Exception as exc:
+                kb_issues = [f"[keyboard-a11y] exception: {exc}"]
             all_issues.extend(kb_issues)
             print(f"[{'PASS' if not kb_issues else 'FAIL'}] keyboard-a11y (issues={len(kb_issues)})", flush=True)
             for item in kb_issues:

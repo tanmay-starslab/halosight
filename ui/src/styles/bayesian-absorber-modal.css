@@ -295,7 +295,7 @@
 .ba-flag-btn.is-ll {
   background: rgba(167, 139, 250, 0.16);
   border-color: rgba(167, 139, 250, 0.44);
-  color: #a78bfa;
+  color: #c4b5fd;
 }
 [data-theme='light'] .ba-flag-btn.is-det {
   background: rgba(3, 105, 161, 0.1);
@@ -305,7 +305,7 @@
 [data-theme='light'] .ba-flag-btn.is-ul {
   background: rgba(180, 83, 9, 0.1);
   border-color: rgba(180, 83, 9, 0.35);
-  color: #b45309;
+  color: #92400e;
 }
 [data-theme='light'] .ba-flag-btn.is-ll {
   background: rgba(109, 40, 217, 0.1);

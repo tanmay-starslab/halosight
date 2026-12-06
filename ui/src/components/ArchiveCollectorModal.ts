@@ -938,14 +938,14 @@ export class ArchiveCollectorModal {
           </div>
         </div>
         ${table.notice ? `<div class="arch-notice">${escapeHtml(table.notice)}</div>` : ''}
-        <div class="arch-table-wrap">
+        <div class="arch-table-wrap" tabindex="0" role="region" aria-label="${escapeHtml(table.title)} results table">
           <table class="arch-table">
             <thead>
               <tr>
                 ${cols
                   .map(
                     (c) =>
-                      `<th>${escapeHtml(c.name)}${c.unit ? ` <span style="opacity:0.7;">[${escapeHtml(c.unit)}]</span>` : ''}</th>`,
+                      `<th>${escapeHtml(c.name)}${c.unit ? ` <span style="font-weight:500;">[${escapeHtml(c.unit)}]</span>` : ''}</th>`,
                   )
                   .join('')}
               </tr>
@@ -1138,7 +1138,7 @@ export class ArchiveCollectorModal {
             </div>
           </div>
 
-          <div class="arch-table-wrap">
+          <div class="arch-table-wrap" tabindex="0" role="region" aria-label="Cross-matched Galaxy-QSO pairs table">
             <table class="arch-table">
               <thead>
                 <tr>
@@ -1323,7 +1323,7 @@ export class ArchiveCollectorModal {
               aria-label="Filter curated spectra"
             />
           </div>
-          <div class="arch-table-wrap">
+          <div class="arch-table-wrap" tabindex="0" role="region" aria-label="Curated absorption spectra table">
             <table class="arch-table">
               <thead>
                 <tr>
@@ -1441,7 +1441,7 @@ export class ArchiveCollectorModal {
             <h3 class="arch-section-title">Local SHA-256 Disk Cache</h3>
             <span style="font-size:11px;color:var(--text-muted);"><code>${escapeHtml(this.cacheDir || 'CGS_CACHE_DIR/tap')}</code></span>
           </div>
-          <div class="arch-table-wrap">
+          <div class="arch-table-wrap" tabindex="0" role="region" aria-label="Local SHA-256 cached datasets table">
             <table class="arch-table">
               <thead>
                 <tr>
