@@ -798,41 +798,7 @@
       color: #14532d;
       font-weight: 600;
     }
-    .spectra-view-toggle {
-      flex-shrink: 0;
-    }
-    .spectra-caliper-badge {
-      position: absolute;
-      top: 6px;
-      left: 8px;
-      height: 24px;
-      max-width: calc(100% - 122px);
-      padding: 0 3px 0 8px;
-      border-radius: 7px;
-      display: inline-flex;
-      align-items: center;
-      gap: 5px;
-      font-size: 11px;
-      font-weight: 600;
-      background: var(--bg-surface);
-      backdrop-filter: var(--glass-blur);
-      -webkit-backdrop-filter: var(--glass-blur);
-      border: 1px solid var(--border-subtle);
-      box-shadow: var(--shadow-float);
-      color: var(--accent-text);
-      white-space: nowrap;
-      overflow: hidden;
-      z-index: 8;
-    }
-    .spectra-caliper-badge[hidden] {
-      display: none !important;
-    }
-    [data-theme='light'] .spectra-caliper-badge {
-      background: var(--bg-surface);
-      border-color: var(--border-subtle);
-      color: var(--accent-text);
-      box-shadow: var(--shadow-float);
-    }
+
     .spectra-toolbar .spectra-subset-strip {
       display: flex;
       align-items: center;
@@ -894,136 +860,7 @@
       opacity: 1;
       background: var(--bg-active);
     }
-    .spectra-caliper-dot {
-      width: 6px;
-      height: 6px;
-      border-radius: 50%;
-      background: var(--gold);
-      flex-shrink: 0;
-    }
-    .spectra-caliper-text {
-      letter-spacing: -0.01em;
-      flex-shrink: 0;
-    }
-    .spectra-caliper-ratios {
-      display: inline-flex;
-      align-items: center;
-      min-width: 0;
-      overflow: hidden;
-      text-overflow: ellipsis;
-      white-space: nowrap;
-      padding-left: 6px;
-      border-left: 1px solid rgba(220, 168, 67, 0.34);
-      font-size: 10.5px;
-      font-weight: 500;
-      letter-spacing: -0.015em;
-      color: #dce3ef;
-    }
-    .spectra-caliper-ratios[hidden] {
-      display: none !important;
-    }
-    .spectra-caliper-ratio-item {
-      display: inline-flex;
-      align-items: center;
-      gap: 4px;
-      flex-shrink: 0;
-    }
-    .spectra-caliper-ratio-item + .spectra-caliper-ratio-item {
-      margin-left: 7px;
-    }
-    .spectra-caliper-ratio-key {
-      color: #b8c2d4;
-      font-weight: 500;
-    }
-    .spectra-caliper-ratio-val {
-      color: #f8e7bc;
-      font-weight: 600;
-    }
-    [data-theme='light'] .spectra-caliper-ratios {
-      border-left-color: rgba(154, 101, 8, 0.34);
-      color: #2c303a;
-    }
-    [data-theme='light'] .spectra-caliper-ratio-key {
-      color: #4b5160;
-    }
-    [data-theme='light'] .spectra-caliper-ratio-val {
-      color: #5c3b00;
-      font-weight: 700;
-    }
-    .spectra-caliper-clear,
-    .spectra-caliper-latex {
-      height: 18px;
-      padding: 0 6px;
-      border-radius: 5px;
-      font-family: var(--font-sans);
-      font-size: 10.5px;
-      font-weight: 600;
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      flex-shrink: 0;
-      white-space: nowrap;
-      cursor: pointer;
-      transition: background-color 140ms ease, color 140ms ease, border-color 140ms ease;
-    }
-    .spectra-caliper-clear {
-      background: rgba(220, 168, 67, 0.16);
-      border: 1px solid rgba(220, 168, 67, 0.44);
-      color: #f8e7bc;
-    }
-    .spectra-caliper-clear:hover {
-      background: var(--gold);
-      border-color: var(--gold);
-      color: #090a0d;
-    }
-    .spectra-caliper-latex {
-      background: rgba(255, 255, 255, 0.08);
-      border: 1px solid rgba(220, 168, 67, 0.36);
-      color: #f4f5f7;
-    }
-    .spectra-caliper-latex:hover {
-      background: rgba(220, 168, 67, 0.24);
-      border-color: rgba(220, 168, 67, 0.68);
-      color: #fff4d6;
-    }
-    .spectra-caliper-latex.active {
-      background: rgba(74, 222, 128, 0.18);
-      border-color: rgba(74, 222, 128, 0.54);
-      color: var(--emerald);
-    }
-    .spectra-caliper-clear:focus-visible,
-    .spectra-caliper-latex:focus-visible {
-      outline: 2px solid var(--focus-ring);
-      outline-offset: 1px;
-    }
-    [data-theme='light'] .spectra-caliper-clear {
-      background: rgba(154, 101, 8, 0.12);
-      border-color: rgba(154, 101, 8, 0.44);
-      color: #5c3b00;
-    }
-    [data-theme='light'] .spectra-caliper-clear:hover {
-      background: #9a6508;
-      border-color: #9a6508;
-      color: #ffffff;
-    }
-    [data-theme='light'] .spectra-caliper-latex {
-      background: rgba(17, 19, 24, 0.05);
-      border-color: rgba(154, 101, 8, 0.38);
-      color: #2c303a;
-    }
-    [data-theme='light'] .spectra-caliper-latex:hover {
-      background: rgba(154, 101, 8, 0.14);
-      border-color: rgba(154, 101, 8, 0.62);
-      color: #472d00;
-    }
-    [data-theme='light'] .spectra-caliper-latex.active {
-      background: rgba(21, 128, 61, 0.14);
-      border-color: rgba(21, 128, 61, 0.50);
-      color: #14532d;
-    }
-    .spectra-hover-readout.caliper-offset {
-      top: 36px;
-    }
+
     .spectra-canvas-wrap.is-stale-loading > canvas {
       opacity: 0.55;
       transition: opacity 150ms ease;
@@ -1263,8 +1100,6 @@
       .obs-select,
       .obs-ion-row,
       .emission-sb-chip,
-      .spectra-caliper-clear,
-      .spectra-caliper-latex,
       .spectra-canvas-wrap.is-stale-loading > canvas {
         animation: none !important;
         transition: none !important;

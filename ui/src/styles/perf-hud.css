@@ -1,15 +1,5 @@
 /* Extracted from studio.css (Wave-104F lazy-loaded by PerfHud.ts) */
 
-@media (max-width: 1180px) {
-  .perf-hud {
-    right: 8px;
-    bottom: 36px;
-    padding: 5px 9px;
-    gap: 6px;
-    font-size: 12px;
-  }
-}
-
 /* Opt-In Floating Frosted-Glass GPU/FPS Performance Telemetry Pill (#perf-hud) */
 .perf-hud {
   position: fixed;
@@ -124,4 +114,14 @@ html[data-workspace="cgm"] body:has(.wf-stepper:not([hidden])) .perf-hud {
 
 [data-theme='light'] .perf-hud-fps.perf-fps-low {
   color: #b91c1c;
+}
+
+@media (max-width: 1180px) {
+  .perf-hud {
+    right: 8px;
+    bottom: 36px;
+    padding: 5px 9px;
+    gap: 6px;
+    font-size: 12px;
+  }
 }

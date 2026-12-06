@@ -2,9 +2,7 @@
 
 /* === CIGALE UV-to-Radio Energy-Balance SED Studio === */
 .cigale-backdrop {
-  align-items: center;
-  justify-content: center;
-  padding: 20px;
+  z-index: var(--z-modal);
 }
 
 .cigale-card {
