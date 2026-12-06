@@ -9,7 +9,7 @@ import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { downloadTextFile as triggerDownload } from '../lib/exportUtils';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 import { getPlotTheme, type PlotTheme } from '../utils/plotTheme';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 export type PdrTabId = 'depth' | 'sled' | 'diagnostics' | 'benchmarks';
 export type PdrPresetId =
   | 'orion_bar_pdr'
@@ -539,16 +539,16 @@ export class PdrAstrochemModal {
         </div>
 
         <div class="pdr-tabs" role="tablist" aria-label="PDR and XDR Astrochemistry Views">
-          <button class="pdr-tab-btn active" type="button" role="tab" aria-selected="true" data-tab="depth">
+          <button class="pdr-tab-btn active" type="button" role="tab" tabindex="0" aria-selected="true" data-tab="depth">
             1. PDR / XDR Chemical &amp; Thermal Depth
           </button>
-          <button class="pdr-tab-btn" type="button" role="tab" aria-selected="false" data-tab="sled">
+          <button class="pdr-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" data-tab="sled">
             2. Non-LTE LVG CO SLED (J=1-0 to 10-9)
           </button>
-          <button class="pdr-tab-btn" type="button" role="tab" aria-selected="false" data-tab="diagnostics">
+          <button class="pdr-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" data-tab="diagnostics">
             3. ALMA / Herschel Diagnostic Planes
           </button>
-          <button class="pdr-tab-btn" type="button" role="tab" aria-selected="false" data-tab="benchmarks">
+          <button class="pdr-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" data-tab="benchmarks">
             <span>4. Astrochemical Benchmarks &amp; &#945;<sub>CO</sub> Budget</span>
           </button>
         </div>
@@ -660,7 +660,7 @@ export class PdrAstrochemModal {
                     <span class="pdr-badge mono" data-badge="co-dark-badge">CO-Dark Zone</span>
                   </div>
                   <div class="pdr-canvas-wrap pdr-tall-wrap">
-                    <canvas class="pdr-canvas" data-canvas="chem"></canvas>
+                    <canvas role="img" class="pdr-canvas" data-canvas="chem" aria-label="Pdr Astrochem chem plot"></canvas>
                   </div>
                 </div>
                 <div class="pdr-canvas-card">
@@ -669,7 +669,7 @@ export class PdrAstrochemModal {
                     <span class="pdr-badge mono" data-badge="thermal-badge">PDR Thermal Balance</span>
                   </div>
                   <div class="pdr-canvas-wrap pdr-tall-wrap">
-                    <canvas class="pdr-canvas" data-canvas="thermal"></canvas>
+                    <canvas role="img" class="pdr-canvas" data-canvas="thermal" aria-label="Pdr Astrochem thermal plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -684,7 +684,7 @@ export class PdrAstrochemModal {
                     <span class="pdr-badge mono" data-badge="sled-badge">Jpeak</span>
                   </div>
                   <div class="pdr-canvas-wrap pdr-tall-wrap">
-                    <canvas class="pdr-canvas" data-canvas="sled"></canvas>
+                    <canvas role="img" class="pdr-canvas" data-canvas="sled" aria-label="Pdr Astrochem sled plot"></canvas>
                   </div>
                 </div>
                 <div class="pdr-canvas-card">
@@ -693,7 +693,7 @@ export class PdrAstrochemModal {
                     <span class="pdr-badge mono" data-badge="tex-badge">RADEX LVG</span>
                   </div>
                   <div class="pdr-canvas-wrap pdr-tall-wrap">
-                    <canvas class="pdr-canvas" data-canvas="tex"></canvas>
+                    <canvas role="img" class="pdr-canvas" data-canvas="tex" aria-label="Pdr Astrochem tex plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -708,7 +708,7 @@ export class PdrAstrochemModal {
                     <span class="pdr-badge mono" data-badge="cii-badge">[C II] Deficit</span>
                   </div>
                   <div class="pdr-canvas-wrap pdr-tall-wrap">
-                    <canvas class="pdr-canvas" data-canvas="cii"></canvas>
+                    <canvas role="img" class="pdr-canvas" data-canvas="cii" aria-label="Pdr Astrochem cii plot"></canvas>
                   </div>
                 </div>
                 <div class="pdr-canvas-card">
@@ -717,7 +717,7 @@ export class PdrAstrochemModal {
                     <span class="pdr-badge mono" data-badge="xdr-badge">PDR / XDR Separator</span>
                   </div>
                   <div class="pdr-canvas-wrap pdr-tall-wrap">
-                    <canvas class="pdr-canvas" data-canvas="pdrxdr"></canvas>
+                    <canvas role="img" class="pdr-canvas" data-canvas="pdrxdr" aria-label="Pdr Astrochem pdrxdr plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -898,11 +898,7 @@ export class PdrAstrochemModal {
     if (this.activeTab === tab) return;
     this.activeTab = tab;
     uisfx.play('click');
-    this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((b) => {
-      const isAct = b.dataset.tab === tab;
-      b.classList.toggle('active', isAct);
-      b.setAttribute('aria-selected', isAct ? 'true' : 'false');
-    });
+    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]')), (b) => b.dataset.tab === tab);
     this.el.querySelectorAll<HTMLElement>('[data-panel]').forEach((p) => {
       p.classList.toggle('active', p.dataset.panel === tab);
     });

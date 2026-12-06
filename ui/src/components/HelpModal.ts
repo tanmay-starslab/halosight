@@ -380,8 +380,8 @@ export class HelpModal {
     void this.refreshCacheStats();
   }
 
-  close(): void {
-    this._focusTrap?.deactivate();
+  close(opts?: { silent?: boolean }): void {
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     this.resetClearConfirm();
     store.patch({ helpModalOpen: false });
   }

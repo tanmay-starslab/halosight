@@ -10,7 +10,7 @@ import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
 import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS } from '../utils/typography';
 import { getPlotTheme, type PlotTheme } from '../utils/plotTheme';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 export type CosmoEvoTabId = 'assembly' | 'sfh' | 'accretion' | 'scanner';
 export type CosmoEvoPresetId =
   | 'fire2_m12i_mw'
@@ -408,16 +408,16 @@ export class CosmoEvolutionModal {
         </header>
 
         <nav class="cosmo-evo-tabs" role="tablist" aria-label="Cosmological Assembly Views">
-          <button type="button" class="cosmo-evo-tab-btn active" role="tab" aria-selected="true" data-tab="assembly">
+          <button type="button" class="cosmo-evo-tab-btn active" role="tab" tabindex="0" aria-selected="true" data-tab="assembly">
             1. Halo Assembly &amp; Baryon Reservoirs
           </button>
-          <button type="button" class="cosmo-evo-tab-btn" role="tab" aria-selected="false" data-tab="sfh">
+          <button type="button" class="cosmo-evo-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="sfh">
             2. SFH, Main Sequence &amp; Quenching
           </button>
-          <button type="button" class="cosmo-evo-tab-btn" role="tab" aria-selected="false" data-tab="accretion">
+          <button type="button" class="cosmo-evo-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="accretion">
             3. Cold vs. Hot Accretion &amp; Metal Retention
           </button>
-          <button type="button" class="cosmo-evo-tab-btn" role="tab" aria-selected="false" data-tab="scanner">
+          <button type="button" class="cosmo-evo-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="scanner">
             4. Multi-Snapshot Directory Scanner &amp; Benchmarks
           </button>
         </nav>
@@ -540,7 +540,7 @@ export class CosmoEvolutionModal {
                     <span class="cosmo-evo-badge mono" data-slot="badge-mass">Fakhouri+10</span>
                   </div>
                   <div class="cosmo-evo-canvas-wrap cosmo-evo-tall-wrap">
-                    <canvas class="cosmo-evo-canvas" data-canvas="mass"></canvas>
+                    <canvas role="img" class="cosmo-evo-canvas" data-canvas="mass" aria-label="Cosmo Evolution mass plot"></canvas>
                   </div>
                 </div>
 
@@ -550,7 +550,7 @@ export class CosmoEvolutionModal {
                     <span class="cosmo-evo-badge mono" data-slot="badge-budget">Exact Closure</span>
                   </div>
                   <div class="cosmo-evo-canvas-wrap cosmo-evo-tall-wrap">
-                    <canvas class="cosmo-evo-canvas" data-canvas="budget"></canvas>
+                    <canvas role="img" class="cosmo-evo-canvas" data-canvas="budget" aria-label="Cosmo Evolution budget plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -565,7 +565,7 @@ export class CosmoEvolutionModal {
                     <span class="cosmo-evo-badge mono" data-slot="badge-sfh">Main Sequence</span>
                   </div>
                   <div class="cosmo-evo-canvas-wrap cosmo-evo-tall-wrap">
-                    <canvas class="cosmo-evo-canvas" data-canvas="sfh"></canvas>
+                    <canvas role="img" class="cosmo-evo-canvas" data-canvas="sfh" aria-label="Cosmo Evolution star formation history plot"></canvas>
                   </div>
                 </div>
 
@@ -575,7 +575,7 @@ export class CosmoEvolutionModal {
                     <span class="cosmo-evo-badge mono" data-slot="badge-shmr">UniverseMachine</span>
                   </div>
                   <div class="cosmo-evo-canvas-wrap cosmo-evo-tall-wrap">
-                    <canvas class="cosmo-evo-canvas" data-canvas="shmr"></canvas>
+                    <canvas role="img" class="cosmo-evo-canvas" data-canvas="shmr" aria-label="Cosmo Evolution shmr plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -590,7 +590,7 @@ export class CosmoEvolutionModal {
                     <span class="cosmo-evo-badge mono" data-slot="badge-accretion">Cold vs. Hot</span>
                   </div>
                   <div class="cosmo-evo-canvas-wrap cosmo-evo-tall-wrap">
-                    <canvas class="cosmo-evo-canvas" data-canvas="accretion"></canvas>
+                    <canvas role="img" class="cosmo-evo-canvas" data-canvas="accretion" aria-label="Cosmo Evolution accretion plot"></canvas>
                   </div>
                 </div>
 
@@ -600,7 +600,7 @@ export class CosmoEvolutionModal {
                     <span class="cosmo-evo-badge mono" data-slot="badge-metals">COS-Halos</span>
                   </div>
                   <div class="cosmo-evo-canvas-wrap cosmo-evo-tall-wrap">
-                    <canvas class="cosmo-evo-canvas" data-canvas="metals"></canvas>
+                    <canvas role="img" class="cosmo-evo-canvas" data-canvas="metals" aria-label="Cosmo Evolution metals plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -975,11 +975,7 @@ export class CosmoEvolutionModal {
   }
 
   private syncTabButtons(): void {
-    this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
-      const active = btn.dataset.tab === this.activeTab;
-      btn.classList.toggle('active', active);
-      btn.setAttribute('aria-selected', active ? 'true' : 'false');
-    });
+    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]')), (btn) => btn.dataset.tab === this.activeTab);
     this.el.querySelectorAll<HTMLElement>('[data-panel]').forEach((panel) => {
       panel.classList.toggle('active', panel.dataset.panel === this.activeTab);
     });

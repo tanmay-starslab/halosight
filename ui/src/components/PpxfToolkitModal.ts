@@ -454,7 +454,7 @@ export class PpxfToolkitModal {
 
   public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     this.cancelInFlightFit();
     document.removeEventListener('keydown', this.handleKeyDown);
     if (!this.openState) return;
@@ -916,9 +916,9 @@ export class PpxfToolkitModal {
 
         <div class="ppxf-tabs">
           <div class="ppxf-tablist" role="tablist">
-            <button type="button" class="ppxf-tab" role="tab" data-ppxf-tab="spectrum" aria-selected="true">Spectrum &amp; Residuals</button>
-            <button type="button" class="ppxf-tab" role="tab" data-ppxf-tab="losvd-gas" aria-selected="false">LOSVD &amp; Gas Lines</button>
-            <button type="button" class="ppxf-tab" role="tab" data-ppxf-tab="export" aria-selected="false">run_ppxf.py &amp; BibTeX</button>
+            <button type="button" class="ppxf-tab" role="tab" tabindex="0" data-ppxf-tab="spectrum" aria-selected="true">Spectrum &amp; Residuals</button>
+            <button type="button" class="ppxf-tab" role="tab" tabindex="-1" data-ppxf-tab="losvd-gas" aria-selected="false">LOSVD &amp; Gas Lines</button>
+            <button type="button" class="ppxf-tab" role="tab" tabindex="-1" data-ppxf-tab="export" aria-selected="false">run_ppxf.py &amp; BibTeX</button>
           </div>
           <div class="ppxf-layer-toggles" data-ppxf-layers>
             <label class="ppxf-check"><input type="checkbox" checked data-layer="data" /><span>Data</span></label>
@@ -1284,7 +1284,7 @@ export class PpxfToolkitModal {
       body.innerHTML = `
         ${errBanner}
         <div class="ppxf-canvas-wrap">
-          <canvas class="ppxf-canvas" data-ppxf-spec-canvas></canvas>
+          <canvas role="img" class="ppxf-canvas" data-ppxf-spec-canvas aria-label="Ppxf diagnostic plot"></canvas>
         </div>
       `;
       const canvas = body.querySelector<HTMLCanvasElement>('[data-ppxf-spec-canvas]');
@@ -1333,7 +1333,7 @@ export class PpxfToolkitModal {
         ${errBanner}
         <div class="ppxf-split">
           <div class="ppxf-canvas-wrap" style="height:340px;">
-            <canvas class="ppxf-canvas" data-ppxf-losvd-canvas></canvas>
+            <canvas role="img" class="ppxf-canvas" data-ppxf-losvd-canvas aria-label="Ppxf diagnostic plot"></canvas>
           </div>
           <div>
             <table class="ppxf-table">

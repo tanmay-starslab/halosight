@@ -11,7 +11,7 @@ import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
 import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS } from '../utils/typography';
 import { getPlotTheme, type PlotTheme } from '../utils/plotTheme';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 export type StellarEvoTabId = 'cmd' | 'tracks' | 'seismo' | 'benchmarks';
 export type GaiaClusterPresetId = 'm67' | 'pleiades' | 'hyades' | '47_tuc' | 'ngc6791';
 export type SeismicTargetId = 'solar' | 'subgiant' | 'rgb' | 'red_clump';
@@ -468,16 +468,16 @@ export class StellarEvoModal {
         </header>
 
         <nav class="stevo-tabs" role="tablist" aria-label="Stellar Evolution and Asteroseismology Views">
-          <button type="button" class="stevo-tab-btn active" role="tab" aria-selected="true" data-tab="cmd">
+          <button type="button" class="stevo-tab-btn active" role="tab" tabindex="0" aria-selected="true" data-tab="cmd">
             1. Gaia DR3 CMD &amp; Isochrone Fit
           </button>
-          <button type="button" class="stevo-tab-btn" role="tab" aria-selected="false" data-tab="tracks">
+          <button type="button" class="stevo-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="tracks">
             2. Multi-Mass Evolutionary Tracks
           </button>
-          <button type="button" class="stevo-tab-btn" role="tab" aria-selected="false" data-tab="seismo">
+          <button type="button" class="stevo-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="seismo">
             3. Kepler / TESS Asteroseismology
           </button>
-          <button type="button" class="stevo-tab-btn" role="tab" aria-selected="false" data-tab="benchmarks">
+          <button type="button" class="stevo-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="benchmarks">
             4. Cluster Benchmarks &amp; Stellar Budget
           </button>
         </nav>
@@ -557,7 +557,7 @@ export class StellarEvoModal {
                     <span class="stevo-badge mono" data-slot="badge-cmd">M67 | 4.00 Gyr</span>
                   </div>
                   <div class="stevo-canvas-wrap stevo-tall-wrap">
-                    <canvas class="stevo-canvas" data-canvas="cmd"></canvas>
+                    <canvas role="img" class="stevo-canvas" data-canvas="cmd" aria-label="Stellar Evo color-magnitude diagram plot"></canvas>
                   </div>
                 </div>
 
@@ -567,7 +567,7 @@ export class StellarEvoModal {
                     <span class="stevo-badge mono" data-slot="badge-hrd">MIST / Hurley+00</span>
                   </div>
                   <div class="stevo-canvas-wrap stevo-tall-wrap">
-                    <canvas class="stevo-canvas" data-canvas="hrd"></canvas>
+                    <canvas role="img" class="stevo-canvas" data-canvas="hrd" aria-label="Stellar Evo hrd plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -582,7 +582,7 @@ export class StellarEvoModal {
                     <span class="stevo-badge mono" data-slot="badge-tracks">ZAMS / TO / RGB / RC / WD</span>
                   </div>
                   <div class="stevo-canvas-wrap stevo-tall-wrap">
-                    <canvas class="stevo-canvas" data-canvas="tracks"></canvas>
+                    <canvas role="img" class="stevo-canvas" data-canvas="tracks" aria-label="Stellar Evo tracks plot"></canvas>
                   </div>
                 </div>
 
@@ -593,7 +593,7 @@ export class StellarEvoModal {
                       <span class="stevo-badge mono" data-slot="badge-evo">1.36 M<sub>⊙</sub></span>
                     </div>
                     <div class="stevo-canvas-wrap stevo-half-wrap">
-                      <canvas class="stevo-canvas" data-canvas="evolution"></canvas>
+                      <canvas role="img" class="stevo-canvas" data-canvas="evolution" aria-label="Stellar Evo evolution plot"></canvas>
                     </div>
                   </div>
 
@@ -603,7 +603,7 @@ export class StellarEvoModal {
                       <span class="stevo-badge mono" data-slot="badge-life">0.15–60 M<sub>⊙</sub></span>
                     </div>
                     <div class="stevo-canvas-wrap stevo-half-wrap">
-                      <canvas class="stevo-canvas" data-canvas="lifetime"></canvas>
+                      <canvas role="img" class="stevo-canvas" data-canvas="lifetime" aria-label="Stellar Evo lifetime plot"></canvas>
                     </div>
                   </div>
                 </div>
@@ -619,7 +619,7 @@ export class StellarEvoModal {
                     <span class="stevo-badge mono" data-slot="badge-dpi">RGB vs. Red Clump</span>
                   </div>
                   <div class="stevo-canvas-wrap stevo-tall-wrap">
-                    <canvas class="stevo-canvas" data-canvas="dpi"></canvas>
+                    <canvas role="img" class="stevo-canvas" data-canvas="dpi" aria-label="Stellar Evo dpi plot"></canvas>
                   </div>
                 </div>
 
@@ -629,7 +629,7 @@ export class StellarEvoModal {
                     <span class="stevo-badge mono" data-slot="badge-psd">Lorentzian + Harvey</span>
                   </div>
                   <div class="stevo-canvas-wrap stevo-tall-wrap">
-                    <canvas class="stevo-canvas" data-canvas="psd"></canvas>
+                    <canvas role="img" class="stevo-canvas" data-canvas="psd" aria-label="Stellar Evo power spectral density plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -852,11 +852,7 @@ export class StellarEvoModal {
   }
 
   private syncTabButtons(): void {
-    this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
-      const active = btn.dataset.tab === this.activeTab;
-      btn.classList.toggle('active', active);
-      btn.setAttribute('aria-selected', active ? 'true' : 'false');
-    });
+    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]')), (btn) => btn.dataset.tab === this.activeTab);
     this.el.querySelectorAll<HTMLElement>('[data-panel]').forEach((panel) => {
       panel.classList.toggle('active', panel.dataset.panel === this.activeTab);
     });
