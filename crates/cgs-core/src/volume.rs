@@ -888,7 +888,7 @@ pub fn voxelize_cube_raw_with(
     deposition: Deposition,
 ) -> VolumeCube {
     let t0 = Instant::now();
-    let n = req.resolution.clamp(16, 256);
+    let n = req.resolution.clamp(8, 256);
     let hw = req.half_width_kpc.max(1e-3);
     let z_red = req.redshift.unwrap_or(snapshot.meta.redshift);
     let raw = match deposition {
@@ -991,7 +991,7 @@ pub fn voxelize_cube_with(
 
 /// Estimate the exact 3D `(cell, voxel)` quadrature evaluation count for a [`VolumeRequest`].
 pub fn estimate_exact_cube_evals(snapshot: &GasSnapshot, req: &VolumeRequest) -> u64 {
-    let n = req.resolution.clamp(16, 256);
+    let n = req.resolution.clamp(8, 256);
     let hw = req.half_width_kpc.max(1e-3);
     let inv_dx = n as f64 / (2.0 * hw);
     let lo = [
@@ -1575,7 +1575,7 @@ fn deposit_gas_level(
     );
 
     let n_max = (n - 1) as isize;
-    let nc = (n / 4).max(16);
+    let nc = (n / 4).max(16).min(n);
     let nc_max = (nc - 1) as isize;
     let coarse_scale = nc as f64 / n as f64;
     let coarse_v_vox_kpc3 = v_vox_kpc3 / (coarse_scale * coarse_scale * coarse_scale);

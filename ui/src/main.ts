@@ -97,9 +97,11 @@ import {
   hasExplicitWorkspaceInSearch,
   isPopoutSearch,
   isSplitViewActive,
+  parsePopoutWindowFromSearch,
   parseToolkitFromSearch,
   parseWorkspaceFromSearch,
   resolveEffectiveSplitLayout,
+  resolvePopoutWindowRoute,
   type WorkspaceId,
   workspaceRouter,
 } from './state/workspaceRouter';
@@ -1268,7 +1270,7 @@ function bootstrap(): () => void {
     (m) =>
       new m.TridentYtToolkitModal({
         onNotify: (msg, sub) => showToast(msg, sub),
-        onPopOut: () => popOutToolkit('trident'),
+        onPopOut: () => popOutToolkit('trident-yt'),
       }),
     lazyModalBase,
   );
@@ -5463,6 +5465,9 @@ function bootstrap(): () => void {
               void copyTextReliable(text);
               showToast(`Copied ${label}`, 'Ready to paste');
             },
+            onOpenBackendSettings: () => {
+              openSettingsModal('scientific_backends');
+            },
           });
           toolkitPopoutInstance = view;
           root.appendChild(view.el);
@@ -6711,10 +6716,37 @@ function bootstrap(): () => void {
     syncViewportActiveState('cgm');
   }
 
-  // Activate URL-selected Dual-Engine Toolkit pop-out (?toolkit=<id>) on boot
+  // Activate URL-selected Dual-Engine Toolkit pop-out (?toolkit=<id>) or ?popout=1&window=<id> on boot
   const initialToolkit = workspaceRouter.getActiveToolkit();
+  let routedPopoutToolkit = false;
   if (initialToolkit) {
     activateToolkitPopout(initialToolkit, { updateUrl: false });
+  } else if (initialPopoutMode) {
+    const initialPopoutWindow = parsePopoutWindowFromSearch(window.location.search);
+    if (initialPopoutWindow) {
+      const route = resolvePopoutWindowRoute(initialPopoutWindow);
+      if (route.kind === 'toolkit') {
+        routedPopoutToolkit = true;
+        activateToolkitPopout(route.toolkitId, { updateUrl: false });
+      } else if (route.kind === 'docs') {
+        requestAnimationFrame(() => openDocsPortal());
+      } else if (route.kind === 'terminal') {
+        requestAnimationFrame(() => toggleTerminalDrawer());
+      } else if (route.kind === 'agent-dashboard') {
+        requestAnimationFrame(() => {
+          void agentDashboardModal.open();
+        });
+      } else if (route.kind === 'labs-hub') {
+        requestAnimationFrame(() => openLabsHub());
+      } else if (route.kind === 'settings') {
+        requestAnimationFrame(() => openSettingsModal());
+      } else if (route.kind === 'lab') {
+        const dlPreset = new URLSearchParams(window.location.search).get('preset')?.trim() || null;
+        requestAnimationFrame(() => {
+          openLabByDeepLinkId(route.labId, dlPreset);
+        });
+      }
+    }
   }
 
   // Auto-activate URL deep-linked Guided Science Workflow (?workflow=<id>&step=<n> or #workflow=...)
@@ -6728,8 +6760,9 @@ function bootstrap(): () => void {
     };
     hasDeepLinkedWorkflow =
       !initialToolkit &&
+      !routedPopoutToolkit &&
       (hasWfParam(window.location.search) || hasWfParam(window.location.hash));
-    if (!initialToolkit && !hasDeepLinkedWorkflow && typeof localStorage !== 'undefined') {
+    if (!initialToolkit && !routedPopoutToolkit && !hasDeepLinkedWorkflow && typeof localStorage !== 'undefined') {
       const raw = localStorage.getItem('cgs.activeWorkflow');
       if (raw) {
         const parsed = JSON.parse(raw) as { activeWorkflowId?: unknown } | null;
@@ -6830,7 +6863,7 @@ function bootstrap(): () => void {
         ...(deep.ot !== undefined ? { orthoTop: deep.ot } : {}),
       });
     }
-    if (deep.lab && !hasDeepLinkedWorkflow && !initialToolkit) {
+    if (deep.lab && !hasDeepLinkedWorkflow && !initialToolkit && !routedPopoutToolkit) {
       const dlLab = deep.lab;
       const dlPreset = deep.preset ?? null;
       requestAnimationFrame(() => {

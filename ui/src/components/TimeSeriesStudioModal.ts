@@ -807,9 +807,10 @@ export class TimeSeriesStudioModal {
       this.setTFloat(this.tFloat + (this.smoothSubframes ? 0.25 : 1.0));
     }
   };
-  private offscreenCanvas: HTMLCanvasElement;
-  private offscreenCtx: CanvasRenderingContext2D;
+  private offscreenCanvas: HTMLCanvasElement | null;
+  private offscreenCtx: CanvasRenderingContext2D | null;
   private offscreenImageData: ImageData | null = null;
+  private destroyed = false;
   private mainCanvasCssW = 0;
   private mainCanvasCssH = 0;
 
@@ -917,6 +918,7 @@ export class TimeSeriesStudioModal {
   }
 
   destroy(): void {
+    this.destroyed = true;
     this.focusTrap?.destroy();
     this.stopPlayback();
     this.abortPendingRequests();
@@ -927,6 +929,21 @@ export class TimeSeriesStudioModal {
     this.resizeObserver = null;
     this.openState = false;
     this.previouslyFocused = null;
+    if (this.offscreenCanvas) {
+      this.offscreenCanvas.width = 0;
+      this.offscreenCanvas.height = 0;
+      this.offscreenCanvas = null;
+    }
+    this.offscreenCtx = null;
+    this.offscreenImageData = null;
+    if (this.mainCanvas) {
+      this.mainCanvas.width = 0;
+      this.mainCanvas.height = 0;
+    }
+    for (const sc of this.sparkCanvases) {
+      sc.width = 0;
+      sc.height = 0;
+    }
     this.el.remove();
   }
 
@@ -1585,6 +1602,7 @@ export class TimeSeriesStudioModal {
     const plotX = Math.round((availW - plotSide) * 0.5);
     const plotY = Math.round((cssH - plotSide) * 0.5);
 
+    if (!this.offscreenCanvas || !this.offscreenCtx) return;
     const n = frame.size;
     if (this.offscreenCanvas.width !== n || this.offscreenCanvas.height !== n) {
       this.offscreenCanvas.width = n;
@@ -1943,7 +1961,7 @@ export class TimeSeriesStudioModal {
 
   private buildExportTimestamps(): number[] {
     const maxT = this.maxT();
-    const step = this.smoothSubframes ? 0.5 : 1.0;
+    const step = this.smoothSubframes ? 0.25 : 1.0;
     const out: number[] = [];
     for (let t = 0; t <= maxT + 1e-6; t += step) {
       out.push(Number(Math.min(maxT, t).toFixed(3)));
@@ -1963,10 +1981,15 @@ export class TimeSeriesStudioModal {
       });
   }
 
-  private async fetchAllExportFrames(timestamps: number[]): Promise<TimeSeriesFrameResponse[]> {
-    this.exportAbort?.abort();
-    const controller = new AbortController();
-    this.exportAbort = controller;
+  private async fetchAllExportFrames(
+    timestamps: number[],
+    outerController?: AbortController,
+  ): Promise<TimeSeriesFrameResponse[]> {
+    const controller = outerController ?? new AbortController();
+    if (!outerController) {
+      this.exportAbort?.abort();
+      this.exportAbort = controller;
+    }
     const frames: TimeSeriesFrameResponse[] = [];
     try {
       for (let i = 0; i < timestamps.length; i++) {
@@ -1990,7 +2013,7 @@ export class TimeSeriesStudioModal {
       }
       return frames;
     } finally {
-      if (this.exportAbort === controller) {
+      if (!outerController && this.exportAbort === controller) {
         this.exportAbort = null;
       }
     }
@@ -2000,36 +2023,50 @@ export class TimeSeriesStudioModal {
    * 1-Click Pure-TypeScript Animated GIF89a export with burned-in z, t_lb, kpc scale bar, and colorbar.
    */
   async exportAnimatedGif(): Promise<Uint8Array | null> {
-    if (this.exporting || !this.manifest) return null;
+    if (this.exporting || !this.manifest || this.destroyed || this.openState === false) return null;
     this.stopPlayback();
     this.setExportBusy(true, 'Preparing GIF89a...');
+    this.exportAbort?.abort();
+    const controller = new AbortController();
+    this.exportAbort = controller;
+    let scratch: HTMLCanvasElement | null = null;
     try {
       const timestamps = this.buildExportTimestamps();
-      const frames = await this.fetchAllExportFrames(timestamps);
+      const frames = await this.fetchAllExportFrames(timestamps, controller);
+      throwIfModalExportAborted(this, controller.signal);
+
       const exportW = 480;
       const exportH = 420;
-      const scratch = document.createElement('canvas');
+      scratch = document.createElement('canvas');
       scratch.width = exportW;
       scratch.height = exportH;
       const sctx = scratch.getContext('2d')!;
-      const delayMs = Math.max(50, Math.round(1000 / Math.min(15, this.fps)));
+      const fps = Number.isFinite(this.fps) && this.fps > 0 ? this.fps : 12;
+      const delayMs = Math.max(20, Math.round(1000 / fps));
 
       const gifFrames: GifFrameInput[] = [];
       for (let i = 0; i < frames.length; i++) {
+        throwIfModalExportAborted(this, controller.signal);
         this.exportStatusEl.textContent = `Encoding GIF ${i + 1}/${frames.length}...`;
         this.renderFrameToCanvas(scratch, frames[i], exportW, exportH);
         const rgba = sctx.getImageData(0, 0, exportW, exportH).data;
         gifFrames.push({ rgba, delayMs });
+        frames[i] = undefined as unknown as TimeSeriesFrameResponse;
       }
+      frames.length = 0;
 
+      throwIfModalExportAborted(this, controller.signal);
       const bytes = encodeAnimatedGif89a(exportW, exportH, gifFrames);
+      gifFrames.length = 0;
+      throwIfModalExportAborted(this, controller.signal);
+
       const blob = new Blob([bytes.buffer as ArrayBuffer], { type: 'image/gif' });
       const fname = `halosight_evolution_${this.preset}_${this.field}_${this.view}.gif`;
       downloadBlob(fname, blob);
       uisfx.play('select');
       this.options.onNotify?.(
         'Exported Animated GIF89a',
-        `${fname} (${frames.length} frames, ${(bytes.length / 1024).toFixed(1)} KB)`,
+        `${fname} (${timestamps.length} frames, ${(bytes.length / 1024).toFixed(1)} KB)`,
       );
       return bytes;
     } catch (err) {
@@ -2038,6 +2075,14 @@ export class TimeSeriesStudioModal {
       this.options.onNotify?.('GIF export failed', msg);
       return null;
     } finally {
+      if (scratch) {
+        scratch.width = 0;
+        scratch.height = 0;
+        scratch = null;
+      }
+      if (this.exportAbort === controller) {
+        this.exportAbort = null;
+      }
       this.setExportBusy(false, '');
     }
   }
@@ -2046,7 +2091,7 @@ export class TimeSeriesStudioModal {
    * 1-Click WebM movie export using `canvas.captureStream` + `MediaRecorder`.
    */
   async exportWebM(): Promise<void> {
-    if (this.exporting || !this.manifest) return;
+    if (this.exporting || !this.manifest || this.destroyed || this.openState === false) return;
     if (typeof MediaRecorder === 'undefined' || typeof this.mainCanvas.captureStream !== 'function') {
       this.options.onNotify?.(
         'WebM MediaRecorder unavailable',
@@ -2056,14 +2101,20 @@ export class TimeSeriesStudioModal {
     }
     this.stopPlayback();
     this.setExportBusy(true, 'Recording WebM...');
+    this.exportAbort?.abort();
+    const controller = new AbortController();
+    this.exportAbort = controller;
     let stream: MediaStream | null = null;
     let recorder: MediaRecorder | null = null;
+    let scratch: HTMLCanvasElement | null = null;
     try {
       const timestamps = this.buildExportTimestamps();
-      const frames = await this.fetchAllExportFrames(timestamps);
+      const frames = await this.fetchAllExportFrames(timestamps, controller);
+      throwIfModalExportAborted(this, controller.signal);
+
       const exportW = 640;
       const exportH = 540;
-      const scratch = document.createElement('canvas');
+      scratch = document.createElement('canvas');
       scratch.width = exportW;
       scratch.height = exportH;
 
@@ -2073,7 +2124,8 @@ export class TimeSeriesStudioModal {
         'video/webm',
       ];
       const mimeType = mimeCandidates.find((m) => MediaRecorder.isTypeSupported(m)) ?? '';
-      stream = scratch.captureStream(this.fps);
+      const fps = Number.isFinite(this.fps) && this.fps > 0 ? this.fps : 12;
+      stream = scratch.captureStream(fps);
       recorder = new MediaRecorder(stream, mimeType ? { mimeType } : undefined);
       const activeRecorder = recorder;
       const chunks: BlobPart[] = [];
@@ -2091,22 +2143,29 @@ export class TimeSeriesStudioModal {
       done.catch(() => {});
 
       activeRecorder.start();
-      const frameDelay = Math.max(40, Math.round(1000 / this.fps));
+      const frameDelay = Math.max(1, Math.round(1000 / fps));
       for (let i = 0; i < frames.length; i++) {
+        throwIfModalExportAborted(this, controller.signal);
         this.exportStatusEl.textContent = `Recording WebM ${i + 1}/${frames.length}...`;
         this.renderFrameToCanvas(scratch, frames[i], exportW, exportH);
-        await new Promise((r) => window.setTimeout(r, frameDelay));
+        frames[i] = undefined as unknown as TimeSeriesFrameResponse;
+        await sleepWithExportSignal(frameDelay, this, controller.signal);
       }
+      frames.length = 0;
+      throwIfModalExportAborted(this, controller.signal);
+
       if (activeRecorder.state !== 'inactive') {
         activeRecorder.stop();
       }
       const blob = await done;
+      throwIfModalExportAborted(this, controller.signal);
+
       const fname = `halosight_evolution_${this.preset}_${this.field}_${this.view}.webm`;
       downloadBlob(fname, blob);
       uisfx.play('select');
       this.options.onNotify?.(
         'Exported WebM Movie',
-        `${fname} (${frames.length} frames, ${(blob.size / 1024).toFixed(1)} KB)`,
+        `${fname} (${timestamps.length} frames, ${(blob.size / 1024).toFixed(1)} KB)`,
       );
     } catch (err) {
       if (TimeSeriesStudioModal.isAbortError(err)) return;
@@ -2121,6 +2180,14 @@ export class TimeSeriesStudioModal {
         }
       }
       stream?.getTracks().forEach((t) => t.stop());
+      if (scratch) {
+        scratch.width = 0;
+        scratch.height = 0;
+        scratch = null;
+      }
+      if (this.exportAbort === controller) {
+        this.exportAbort = null;
+      }
       this.setExportBusy(false, '');
     }
   }
@@ -2129,51 +2196,107 @@ export class TimeSeriesStudioModal {
    * 1-Click numbered crisp PNG frame bundle export as an uncompressed ZIP archive.
    */
   async exportPngFrames(): Promise<void> {
-    if (this.exporting || !this.manifest) return;
+    if (this.exporting || !this.manifest || this.destroyed || this.openState === false) return;
     this.stopPlayback();
     this.setExportBusy(true, 'Exporting PNG frames...');
+    this.exportAbort?.abort();
+    const controller = new AbortController();
+    this.exportAbort = controller;
+    let scratch: HTMLCanvasElement | null = null;
     try {
       const timestamps = this.buildExportTimestamps();
-      const frames = await this.fetchAllExportFrames(timestamps);
+      const frames = await this.fetchAllExportFrames(timestamps, controller);
+      throwIfModalExportAborted(this, controller.signal);
+
       const scale = 2;
       const exportW = 720;
       const exportH = 620;
-      const scratch = document.createElement('canvas');
+      scratch = document.createElement('canvas');
       scratch.width = exportW * scale;
       scratch.height = exportH * scale;
+      const exportScratch = scratch;
 
       const zipEntries: Array<{ name: string; data: Uint8Array }> = [];
       for (let i = 0; i < frames.length; i++) {
+        throwIfModalExportAborted(this, controller.signal);
         this.exportStatusEl.textContent = `Encoding PNG ${i + 1}/${frames.length}...`;
         this.renderFrameToCanvas(scratch, frames[i], exportW, exportH, scale);
+        const redshift = frames[i].redshift;
+        frames[i] = undefined as unknown as TimeSeriesFrameResponse;
         const pngBlob = await new Promise<Blob | null>((resolve) =>
-          scratch.toBlob((b) => resolve(b), 'image/png'),
+          exportScratch.toBlob((b) => resolve(b), 'image/png'),
         );
+        throwIfModalExportAborted(this, controller.signal);
         if (!pngBlob) continue;
         const buf = new Uint8Array(await pngBlob.arrayBuffer());
+        throwIfModalExportAborted(this, controller.signal);
         const idxStr = String(i).padStart(3, '0');
-        const zStr = frames[i].redshift.toFixed(2).replace('.', 'p');
+        const zStr = redshift.toFixed(2).replace('.', 'p');
         zipEntries.push({
           name: `frame_${idxStr}_z${zStr}_${this.field}_${this.view}.png`,
           data: buf,
         });
       }
+      frames.length = 0;
 
+      throwIfModalExportAborted(this, controller.signal);
       const zipBytes = buildZipArchive(zipEntries);
+      zipEntries.length = 0;
+      throwIfModalExportAborted(this, controller.signal);
+
       const blob = new Blob([zipBytes.buffer as ArrayBuffer], { type: 'application/zip' });
       const fname = `halosight_evolution_pngs_${this.preset}_${this.field}_${this.view}.zip`;
       downloadBlob(fname, blob);
       uisfx.play('select');
       this.options.onNotify?.(
         'Exported PNG Frame Bundle',
-        `${fname} (${zipEntries.length} crisp PNG frames)`,
+        `${fname} (${timestamps.length} crisp PNG frames)`,
       );
     } catch (err) {
       if (TimeSeriesStudioModal.isAbortError(err)) return;
       const msg = err instanceof Error ? err.message : String(err);
       this.options.onNotify?.('PNG frame export failed', msg);
     } finally {
+      if (scratch) {
+        scratch.width = 0;
+        scratch.height = 0;
+        scratch = null;
+      }
+      if (this.exportAbort === controller) {
+        this.exportAbort = null;
+      }
       this.setExportBusy(false, '');
     }
   }
+}
+
+interface ExportAbortCheckable {
+  destroyed?: boolean;
+  openState?: boolean;
+}
+
+function throwIfModalExportAborted(modal: unknown, signal?: AbortSignal): void {
+  const m = modal as ExportAbortCheckable;
+  if (signal?.aborted || m.destroyed || m.openState === false) {
+    throw new DOMException('Export aborted', 'AbortError');
+  }
+}
+
+function sleepWithExportSignal(ms: number, modal: unknown, signal?: AbortSignal): Promise<void> {
+  const m = modal as ExportAbortCheckable;
+  if (signal?.aborted || m.destroyed || m.openState === false) {
+    return Promise.reject(new DOMException('Export aborted', 'AbortError'));
+  }
+  return new Promise((resolve, reject) => {
+    const clear = typeof window.clearTimeout === 'function' ? window.clearTimeout.bind(window) : clearTimeout;
+    const onAbort = () => {
+      clear(timer);
+      reject(new DOMException('Export aborted', 'AbortError'));
+    };
+    const timer = window.setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }

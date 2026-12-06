@@ -269,15 +269,18 @@ export function attachRenderStudioParity(ctx) {
     render();
   }
 
+  let postFxCanvas = null;
   function compositePostFxToCanvas(sourceCanvas) {
     if (!sourceCanvas || sourceCanvas.width <= 0 || sourceCanvas.height <= 0) return sourceCanvas;
     const vignette = Number.isFinite(+studioPostFx.vignette) ? Math.max(0.0, Math.min(1.0, +studioPostFx.vignette)) : 0;
     if (vignette <= 0.005) return sourceCanvas;
-    const out = document.createElement("canvas");
-    out.width = sourceCanvas.width;
-    out.height = sourceCanvas.height;
+    if (!postFxCanvas) postFxCanvas = document.createElement("canvas");
+    const out = postFxCanvas;
+    if (out.width !== sourceCanvas.width) out.width = sourceCanvas.width;
+    if (out.height !== sourceCanvas.height) out.height = sourceCanvas.height;
     const c2d = out.getContext("2d");
     if (!c2d) return sourceCanvas;
+    c2d.clearRect(0, 0, out.width, out.height);
     c2d.drawImage(sourceCanvas, 0, 0, out.width, out.height);
     const cx = out.width * 0.5, cy = out.height * 0.5;
     const rOuter = Math.hypot(cx, cy);
