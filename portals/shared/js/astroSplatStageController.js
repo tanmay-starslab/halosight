@@ -952,6 +952,7 @@ export function createAstroSplatStageController(options = {}) {
     getAdaptiveQuality: () => (adaptiveQuality ? { ...adaptiveQuality } : null),
     getState,
     getBackend: () => backend,
+    getCanvas: () => getActiveCanvas(),
     isActive: () => !disposed && isSplatMode(),
     isDisposed: () => disposed,
     dispose,
