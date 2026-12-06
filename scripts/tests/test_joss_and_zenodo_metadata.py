@@ -21,6 +21,7 @@ PAPER_MD_PATH = ROOT / "paper" / "paper.md"
 PAPER_BIB_PATH = ROOT / "paper" / "paper.bib"
 README_PATH = ROOT / "README.md"
 API_MD_PATH = ROOT / "docs" / "API.md"
+DOCS_SITE_PATH = ROOT / "docs-site" / "index.html"
 
 VALID_ZENODO_RELATIONS = {
     "isCitedBy",
@@ -178,10 +179,27 @@ class TestJossAndZenodoMetadata(unittest.TestCase):
         # Keywords parity between CITATION.cff and .zenodo.json
         self.assertEqual(set(zenodo["keywords"]), set(cff_keywords))
 
-        # cgs-core public module count parity in .zenodo.json description
+        # cgs-core public module, cgs-server file/route, and cgs-cli subcommand counts
         core_lib = (ROOT / "crates" / "cgs-core" / "src" / "lib.rs").read_text(encoding="utf-8")
         pub_mod_count = len(re.findall(r"^pub mod\s+\w+;", core_lib, re.MULTILINE))
+        server_rs_count = len(list((ROOT / "crates" / "cgs-server" / "src").rglob("*.rs")))
+        server_lib = (ROOT / "crates" / "cgs-server" / "src" / "lib.rs").read_text(encoding="utf-8")
+        m_router = re.search(r"pub fn build_router_with_cors_origins.*?\n\}", server_lib, re.S)
+        self.assertIsNotNone(m_router)
+        tk_route_count = len(re.findall(r'\.route\(\s*"(/api/toolkits/[^"]+)"', m_router.group(0)))
+        cli_rs = (ROOT / "crates" / "cgs-cli" / "src" / "main.rs").read_text(encoding="utf-8")
+        cmd_m = re.search(r"enum Commands\s*\{(.*?)\n\}", cli_rs, re.S)
+        self.assertIsNotNone(cmd_m)
+        cli_count = len(re.findall(r"^\s*(?:#\[.*?\]\s*)*([A-Z][A-Za-z0-9]+)\s*(?:\{|\(|,)", cmd_m.group(1), re.M))
+
+        cff_text = CITATION_PATH.read_text(encoding="utf-8")
+        cff_norm = re.sub(r"\s+", " ", cff_text)
         self.assertIn(f"{pub_mod_count} public modules", zenodo["description"])
+        self.assertIn(f"{cli_count}-subcommand headless CLI (cgs-cli)", zenodo["description"])
+        self.assertIn(f"{pub_mod_count} public modules", cff_norm)
+        self.assertIn(f"{server_rs_count}-file Tokio/Axum", cff_norm)
+        self.assertIn(f"{tk_route_count} /api/toolkits/* dual-engine routes", cff_norm)
+        self.assertIn(f"{cli_count}-subcommand headless CLI (cgs-cli)", cff_norm)
 
         # Title, author, tags, affiliations & date parity with paper/paper.md YAML frontmatter
         paper_text = PAPER_MD_PATH.read_text(encoding="utf-8")
@@ -302,7 +320,7 @@ class TestJossAndZenodoMetadata(unittest.TestCase):
         self.assertEqual(unused, [], f"Unused BibTeX entries in paper.bib: {unused}")
 
     def test_published_counts_match_code(self) -> None:
-        """Every MCP tool, SDK method and icon style count in the citation-facing docs matches the code."""
+        """Every MCP tool, SDK method, module, server, CLI, route and icon count matches the code."""
         mcp_src = (ROOT / "python" / "cgs_client" / "cgs_client" / "mcp.py").read_text(encoding="utf-8")
         mcp_count = len(set(re.findall(r'^\s{8}"name": "(halosight_[^"]+)"', mcp_src, re.MULTILINE)))
 
@@ -320,15 +338,17 @@ class TestJossAndZenodoMetadata(unittest.TestCase):
         self.assertIsNotNone(icon_m)
         icon_count = len(re.findall(r"label:\s*'", icon_m.group(1)))
 
+        core_lib = (ROOT / "crates" / "cgs-core" / "src" / "lib.rs").read_text(encoding="utf-8")
+        pub_mod_count = len(re.findall(r"^pub mod\s+\w+;", core_lib, re.MULTILINE))
+        server_rs_count = len(list((ROOT / "crates" / "cgs-server" / "src").rglob("*.rs")))
+        server_lib = (ROOT / "crates" / "cgs-server" / "src" / "lib.rs").read_text(encoding="utf-8")
+        m_router = re.search(r"pub fn build_router_with_cors_origins.*?\n\}", server_lib, re.S)
+        self.assertIsNotNone(m_router)
+        tk_route_count = len(re.findall(r'\.route\(\s*"(/api/toolkits/[^"]+)"', m_router.group(0)))
         cli_rs = (ROOT / "crates" / "cgs-cli" / "src" / "main.rs").read_text(encoding="utf-8")
         cmd_m = re.search(r"enum Commands\s*\{(.*?)\n\}", cli_rs, re.S)
         self.assertIsNotNone(cmd_m)
         cli_count = len(re.findall(r"^\s*(?:#\[.*?\]\s*)*([A-Z][A-Za-z0-9]+)\s*(?:\{|\(|,)", cmd_m.group(1), re.M))
-
-        lib_rs = (ROOT / "crates" / "cgs-server" / "src" / "lib.rs").read_text(encoding="utf-8")
-        router_m = re.search(r"pub fn build_router_with_cors_origins.*?\n\}", lib_rs, re.S)
-        self.assertIsNotNone(router_m)
-        tk_route_count = len(re.findall(r'\.route\(\s*"(/api/toolkits/[^"]+)"', router_m.group(0)))
 
         audit_src = (ROOT / "scripts" / "audit_ui_invariants.py").read_text(encoding="utf-8")
         audit_tree = ast.parse(audit_src)
@@ -343,24 +363,27 @@ class TestJossAndZenodoMetadata(unittest.TestCase):
 
         claims = {
             r"(\d+)-tool (?:MCP|Model Context Protocol)": mcp_count,
-            r"(\d+) MCP tools": mcp_count,
+            r"(\d+) (?:HaloSight )?MCP tools": mcp_count,
             r"(\d+)-method Python SDK": sdk_count,
             r"(\d+) public methods": sdk_count,
             r"(\d+)-Style live-switchable Icon System": icon_count,
-            r"(\d+)-subcommand headless": cli_count,
-            r"(\d+) scriptable subcommands": cli_count,
-            r"(\d+) [`'\"]?/api/toolkits/(?:\*|<slug>/\*)": tk_route_count,
+            r"(\d+) public(?: scientific)? modules": pub_mod_count,
+            r"(\d+)-file Tokio/Axum": server_rs_count,
+            r"(\d+) (?:<code>|`)?/api/toolkits/(?:<slug>/)?\*(?:</code>|`)? (?:dual-engine |REST )?routes": tk_route_count,
             r"\*\*(\d+) HTTP routes\*\*\s+covering all": tk_route_count,
+            r"(\d+)-subcommand headless CLI": cli_count,
+            r"(\d+) scriptable subcommands": cli_count,
+            r"cgs-cli(?:\s*\(`cgs`\)\s*—|\))?\s*\(?(\d+) Subcommands": cli_count,
             r"(\d+)-invariant static UI/README audits": ui_audit_count,
         }
         seen = set()
-        for path in (README_PATH, API_MD_PATH, PAPER_MD_PATH, CITATION_PATH, ZENODO_PATH):
-            text = path.read_text(encoding="utf-8")
+        for path in (README_PATH, API_MD_PATH, PAPER_MD_PATH, CITATION_PATH, ZENODO_PATH, DOCS_SITE_PATH):
+            text = re.sub(r"\s+", " ", path.read_text(encoding="utf-8"))
             for pattern, expected in claims.items():
                 for found in re.findall(pattern, text, re.IGNORECASE):
                     seen.add(pattern)
                     self.assertEqual(int(found), expected, f"{path.name}: '{pattern}' says {found}, code has {expected}")
-        self.assertEqual(seen, set(claims), "a count pattern no longer appears in any doc; update this test")
+        self.assertEqual(seen, set(claims), f"missing count patterns: {sorted(set(claims) - seen)}")
 
         paper_text = PAPER_MD_PATH.read_text(encoding="utf-8")
         self.assertIn(
@@ -381,7 +404,7 @@ class TestJossAndZenodoMetadata(unittest.TestCase):
         docs = (PAPER_MD_PATH, CITATION_PATH, ZENODO_PATH, ROOT / "DEMO.md", ROOT / "docs" / "GUIDE.md")
         checked = 0
         for path in docs:
-            text = path.read_text(encoding="utf-8")
+            text = re.sub(r"\s+", " ", path.read_text(encoding="utf-8"))
             for m in claim_re.finditer(text):
                 raw = m.group(1).lower()
                 n = int(raw) if raw.isdigit() else words[raw]
@@ -403,11 +426,18 @@ class TestJossAndZenodoMetadata(unittest.TestCase):
         self.assertEqual(m.group(1), cff["title"])
 
     def test_paper_benchmark_version_matches_summary(self) -> None:
+        cargo_text = CARGO_TOML_PATH.read_text(encoding="utf-8")
+        cargo_ver_m = re.search(r'^version\s*=\s*"([^"]+)"', cargo_text, re.MULTILINE)
+        self.assertIsNotNone(cargo_ver_m)
+        cargo_version = cargo_ver_m.group(1)
+
         summary = json.loads((ROOT / "paper" / "benchmark_summary.json").read_text(encoding="utf-8"))
         paper = PAPER_MD_PATH.read_text(encoding="utf-8")
         m = re.search(r"metrics produced by this suite on HaloSight v(\d+\.\d+\.\d+)", paper)
         self.assertIsNotNone(m, "paper Table 1 must state the version the benchmarks ran on")
-        self.assertEqual(m.group(1), summary["software_version"])
+        self.assertEqual(summary["software_version"], cargo_version)
+        self.assertEqual(summary["citation_cff"]["version"], cargo_version)
+        self.assertEqual(m.group(1), cargo_version)
 
     def test_joss_paper_workflow_hygiene_and_sha_pins(self) -> None:
         wf_path = ROOT / ".github" / "workflows" / "joss-paper.yml"

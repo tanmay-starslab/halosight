@@ -813,7 +813,7 @@ mod tests {
             "huggingface.co"
         );
         assert_eq!(
-            extract_url_host("https://api.github.com/repos/tanmay-starslab/cosmic-gas-studio/releases/latest"),
+            extract_url_host("https://api.github.com/repos/tanmay-starslab/halosight/releases/latest"),
             "api.github.com"
         );
         assert_eq!(extract_url_host("http://127.0.0.1:8795/api/health"), "127.0.0.1");
