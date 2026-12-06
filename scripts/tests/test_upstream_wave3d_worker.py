@@ -310,6 +310,88 @@ def test_linetools_upstream_execution_when_installed():
         assert out["result"]["rest_ew_angstrom"] > 0.1
 
 
+def test_galpy_cartesian_to_cylindrical_projection_and_polar_axis():
+    import importlib.util
+    import math
+
+    spec = importlib.util.spec_from_file_location("upstream_wave3d_worker", str(WORKER))
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    # Default gd1_stream: x=-12.4, y=0.8, vx=-65, vy=-205
+    # True cylindrical: R = hypot(-12.4, 0.8) = 12.42578, vR = +51.66677, vT = +208.75954
+    r, phi_deg, vr, vt = mod._cartesian_to_cylindrical_ic(-12.4, 0.8, -65.0, -205.0)
+    assert abs(r - math.hypot(-12.4, 0.8)) < 1e-9
+    assert abs(vr - 51.66677) < 1e-3
+    assert abs(vt - 208.75954) < 1e-3
+    assert abs(phi_deg - math.degrees(math.atan2(0.8, -12.4))) < 1e-9
+
+    # Polar-axis start (x=0, y=0) preserves transverse speed hypot(vx, vy)
+    r_p, phi_p, vr_p, vt_p = mod._cartesian_to_cylindrical_ic(0.0, 0.0, 120.0, 50.0)
+    assert abs(r_p - 1e-4) < 1e-9
+    assert abs(vr_p - 130.0) < 1e-9
+    assert abs(vt_p) < 1e-9
+    assert abs(phi_p - math.degrees(math.atan2(50.0, 120.0))) < 1e-9
+
+
+def test_galpy_cartesian_ic_bar_and_uploaded_csv_honest_engine():
+    with tempfile.TemporaryDirectory() as tmp:
+        # 1. Cartesian ICs with include_bar=True (pal5_bar)
+        out_bar = _run_worker(
+            "run",
+            "galpy",
+            {
+                "params": {
+                    "preset_id": "pal5_bar",
+                    "t_max_gyr": 0.5,
+                    "n_steps": 64,
+                    "include_bar": True,
+                    "bar_omega_kms_kpc": 40.0,
+                    "ic": {
+                        "x_kpc": 8.1,
+                        "y_kpc": 0.2,
+                        "z_kpc": 16.5,
+                        "vx_kms": -48.0,
+                        "vy_kms": -115.0,
+                        "vz_kms": -12.0,
+                    },
+                }
+            },
+        )
+        assert out_bar["env_group"] == "dyn"
+        assert out_bar["engine_mode"] in ("upstream", "analytical_preview")
+        if out_bar["engine_mode"] == "upstream":
+            # Must honestly report "galpy" (never "galpy+gala" since gala is not executed)
+            assert out_bar["result"]["engine"] == "galpy"
+            assert "Bar" in out_bar["result"]["potential"]
+            ic_cyl = out_bar["result"]["initial_cylindrical"]
+            assert abs(ic_cyl["r_kpc"] - 8.10247) < 1e-3
+
+        # 2. Uploaded Cartesian 6D CSV
+        csv_path = Path(tmp) / "gd1_ic.csv"
+        csv_path.write_text(
+            "x_kpc,y_kpc,z_kpc,vx_kms,vy_kms,vz_kms\n-12.4,0.8,6.5,-65.0,-205.0,-95.0\n",
+            encoding="utf-8",
+        )
+        out_csv = _run_worker(
+            "run",
+            "galpy",
+            {
+                "file_path": str(csv_path),
+                "params": {"t_max_gyr": 0.5, "n_steps": 64},
+            },
+        )
+        assert out_csv["env_group"] == "dyn"
+        if out_csv["engine_mode"] == "upstream":
+            assert out_csv["result"]["engine"] == "galpy"
+            assert out_csv["result"]["input_source"] == "uploaded_table"
+            assert out_csv["result"]["uploaded_rows"] == 1
+            ic_cyl = out_csv["result"]["initial_cylindrical"]
+            assert abs(ic_cyl["vr_kms"] - 51.66677) < 1e-2
+            assert abs(ic_cyl["vt_kms"] - 208.75954) < 1e-2
+
+
 def test_trident_yt_real_spectrum_synthesis_and_honest_engine_reporting():
     probe_yt = _run_worker("probe", "trident-yt", {})
     if not probe_yt["upstream_available"]:

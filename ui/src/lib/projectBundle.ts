@@ -23,6 +23,17 @@ export interface ProjectDatasetSpec {
   redshift: number;
 }
 
+export interface ProjectCameraSpec {
+  position: [number, number, number];
+  target: [number, number, number];
+  up: [number, number, number];
+  fov: number;
+  projection: 'persp' | 'ortho';
+  ortho_zoom?: number;
+  ortho_top?: number;
+  auto_orbit?: boolean;
+}
+
 export interface ProjectViewportSpec {
   layer: string;
   palette: string;
@@ -31,6 +42,7 @@ export interface ProjectViewportSpec {
   elevation_deg: number;
   zoom_kpc: number;
   adaptive_svo_enabled: boolean;
+  camera?: ProjectCameraSpec;
 }
 
 export interface ProjectSightlineSpec {
@@ -167,6 +179,10 @@ export function buildLocalFallbackQuery(bundle: CgsProjectBundle): string {
   const lab = normalizeDeepLinkLabId(bundle.active_lab?.lab_id) ?? undefined;
   const preset = lab ? bundle.active_lab?.preset_id?.trim() || undefined : undefined;
 
+  const camSpec = bundle.viewport?.camera;
+  const r2 = (x: number) => (Object.is(Math.round(x * 100) / 100, -0) ? 0 : Math.round(x * 100) / 100);
+  const r1 = (x: number) => (Object.is(Math.round(x * 10) / 10, -0) ? 0 : Math.round(x * 10) / 10);
+
   return formatDeepLinkQuery({
     mode,
     theme,
@@ -175,6 +191,22 @@ export function buildLocalFallbackQuery(bundle: CgsProjectBundle): string {
     dataset,
     lab,
     preset,
+    ...(camSpec
+      ? {
+          cam: [...camSpec.position, ...camSpec.up].map(r2).join(','),
+          ...(Math.hypot(camSpec.target[0], camSpec.target[1], camSpec.target[2]) > 0.5
+            ? { pv: camSpec.target.map(r1).join(',') }
+            : {}),
+          ...(camSpec.projection === 'ortho' ? { proj: 'ortho' as const } : {}),
+          ...(Math.round(camSpec.fov) !== 22 ? { fov: Math.round(camSpec.fov) } : {}),
+          ...(camSpec.projection === 'ortho' && typeof camSpec.ortho_zoom === 'number'
+            ? { oz: camSpec.ortho_zoom }
+            : {}),
+          ...(camSpec.projection === 'ortho' && typeof camSpec.ortho_top === 'number'
+            ? { ot: camSpec.ortho_top }
+            : {}),
+        }
+      : {}),
   });
 }
 
@@ -356,6 +388,70 @@ export function sanitizeProjectBundle(raw: unknown): SanitizedProjectBundleResul
     (typeof obj.author === 'string' && author !== obj.author.trim()) ||
     (typeof obj.notes === 'string' && notes !== obj.notes.trim());
 
+  const rawCam =
+    rawViewport.camera && typeof rawViewport.camera === 'object' && !Array.isArray(rawViewport.camera)
+      ? (rawViewport.camera as Record<string, unknown>)
+      : null;
+  let cameraSpec: ProjectCameraSpec | undefined;
+  let cameraMutated = false;
+  if (rawCam) {
+    const parseVec3 = (val: unknown): [number, number, number] | null => {
+      if (!Array.isArray(val) || val.length !== 3) return null;
+      const nums = val.map((x) => (typeof x === 'number' ? x : Number(x)));
+      return nums.every(Number.isFinite) ? [nums[0], nums[1], nums[2]] : null;
+    };
+    const pos = parseVec3(rawCam.position);
+    const tgt = parseVec3(rawCam.target);
+    const up = parseVec3(rawCam.up);
+    if (
+      pos &&
+      tgt &&
+      up &&
+      Math.hypot(pos[0] - tgt[0], pos[1] - tgt[1], pos[2] - tgt[2]) > 1e-9 &&
+      Math.hypot(up[0], up[1], up[2]) > 1e-9
+    ) {
+      const fov = clampFinite(rawCam.fov, 22, 15, 90, 'viewport.camera.fov', warnings);
+      const rawProj = typeof rawCam.projection === 'string' ? rawCam.projection.trim().toLowerCase() : 'persp';
+      const projection: 'persp' | 'ortho' = rawProj === 'ortho' || rawProj === 'orthographic' ? 'ortho' : 'persp';
+      if (rawCam.projection !== undefined && rawCam.projection !== projection) {
+        cameraMutated = true;
+      }
+      cameraSpec = {
+        position: pos,
+        target: tgt,
+        up,
+        fov,
+        projection,
+      };
+      if (rawCam.ortho_zoom !== undefined) {
+        cameraSpec.ortho_zoom = clampFinite(
+          rawCam.ortho_zoom,
+          1,
+          0.05,
+          200,
+          'viewport.camera.ortho_zoom',
+          warnings,
+        );
+      }
+      if (rawCam.ortho_top !== undefined) {
+        cameraSpec.ortho_top = clampFinite(
+          rawCam.ortho_top,
+          100,
+          1e-6,
+          1e7,
+          'viewport.camera.ortho_top',
+          warnings,
+        );
+      }
+      if (typeof rawCam.auto_orbit === 'boolean') {
+        cameraSpec.auto_orbit = rawCam.auto_orbit;
+      }
+    } else {
+      cameraMutated = true;
+      warnings.push('Invalid viewport.camera pose omitted');
+    }
+  }
+
   const bundle: CgsProjectBundle = {
     schema_version: cleanText(obj.schema_version, CGS_PROJECT_SCHEMA_VERSION, 24),
     app_version: cleanText(obj.app_version, '0.6.0', 24),
@@ -400,6 +496,7 @@ export function sanitizeProjectBundle(raw: unknown): SanitizedProjectBundleResul
         warnings,
       ),
       adaptive_svo_enabled: Boolean(rawViewport.adaptive_svo_enabled),
+      ...(cameraSpec ? { camera: cameraSpec } : {}),
     },
     sightline: {
       enabled: Boolean(rawSightline.enabled),
@@ -426,7 +523,7 @@ export function sanitizeProjectBundle(raw: unknown): SanitizedProjectBundleResul
     fingerprint: '',
   };
 
-  const mutated = warnings.length > 0 || ionsMutated || tagsMutated || labMutated || textMutated;
+  const mutated = warnings.length > 0 || ionsMutated || tagsMutated || labMutated || textMutated || cameraMutated;
   const fingerprintRaw = typeof obj.fingerprint === 'string' ? obj.fingerprint.trim() : '';
   bundle.fingerprint =
     !mutated && /^[a-fA-F0-9]{16,128}$/.test(fingerprintRaw)
