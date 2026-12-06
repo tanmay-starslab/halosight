@@ -47,11 +47,7 @@ export default defineConfig({
           ) {
             return 'glass-icons-lazy';
           }
-          if (
-            id.includes('src/api/client.ts') ||
-            id.includes('src/api/tngClient.ts') ||
-            id.includes('src/api/analysisClient.ts')
-          ) {
+          if (id.includes('src/api/client.ts')) {
             return 'api-extended';
           }
           return undefined;

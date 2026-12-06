@@ -16,14 +16,14 @@ use axum::{
     Json,
 };
 use cgs_core::grizli_toolkit::{
-    detect_local_grizli_bridge, grizli_presets, run_grizli_toolkit, GrizliLineMap2D,
+    detect_local_grizli_bridge_with_python, grizli_presets, run_grizli_toolkit, GrizliLineMap2D,
     GrizliPzPoint, GrizliRedshiftSummary, GrizliToolkitRequest, GrizliToolkitResult,
 };
 use serde::Deserialize;
 use std::path::PathBuf;
 use std::process::Stdio;
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 use crate::{resolve_python_executable, security, upstream_runner, AppState};
@@ -234,6 +234,7 @@ async fn run_upstream_beams(state: &AppState, req: &GrizliToolkitRequest, raw_pa
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    crate::security::prepare_isolated_subprocess(&mut cmd);
 
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -245,43 +246,51 @@ async fn run_upstream_beams(state: &AppState, req: &GrizliToolkitRequest, raw_pa
                 .into_response();
         }
     };
+    let mut pg_guard = crate::security::ChildProcessGroupGuard::new(child.id());
 
-    if let Some(mut stdin) = child.stdin.take() {
-        if let Err(e) = stdin.write_all(stdin_json.as_bytes()).await {
-            return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(serde_json::json!({ "error": format!("failed to write grizli worker stdin: {e}") })),
-            )
-                .into_response();
-        }
-    }
-
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
+    let stdin_pipe = child.stdin.take();
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
     let wait_res = tokio::time::timeout(Duration::from_secs(UPSTREAM_GRIZLI_TIMEOUT_SECS), async {
-        let mut out_buf = Vec::new();
-        let mut err_buf = Vec::new();
+        let write_fut = async {
+            if let Some(mut stdin) = stdin_pipe {
+                let _ = stdin.write_all(stdin_json.as_bytes()).await;
+                let _ = stdin.shutdown().await;
+            }
+        };
         let read_out = async {
-            if let Some(ref mut s) = stdout_pipe {
-                let mut limited = s.take((MAX_WORKER_STDOUT_BYTES + 1) as u64);
-                let _ = limited.read_to_end(&mut out_buf).await;
+            match stdout_pipe {
+                Some(s) => crate::upstream_runner::read_bounded_and_drain(
+                    s,
+                    MAX_WORKER_STDOUT_BYTES,
+                )
+                .await
+                .unwrap_or_else(|_| (Vec::new(), false)),
+                None => (Vec::new(), false),
             }
         };
         let read_err = async {
-            if let Some(ref mut s) = stderr_pipe {
-                let mut limited = s.take(64 * 1024);
-                let _ = limited.read_to_end(&mut err_buf).await;
+            match stderr_pipe {
+                Some(s) => crate::upstream_runner::read_bounded_and_drain(s, 64 * 1024)
+                    .await
+                    .map(|(b, _)| b)
+                    .unwrap_or_default(),
+                None => Vec::new(),
             }
         };
-        tokio::join!(read_out, read_err);
-        let status = child.wait().await;
-        (status, out_buf, err_buf)
+        let (_, (out_buf, out_truncated), err_buf, status) =
+            tokio::join!(write_fut, read_out, read_err, child.wait());
+        (status, out_buf, out_truncated, err_buf)
     })
     .await;
 
-    let (status, out_buf, err_buf) = match wait_res {
-        Ok((Ok(status), out_buf, err_buf)) => (status, out_buf, err_buf),
-        Ok((Err(e), _, _)) => {
+    let (status, out_buf, out_truncated, err_buf) = match wait_res {
+        Ok((Ok(status), out_buf, out_truncated, err_buf)) => {
+            pg_guard.disarm();
+            (status, out_buf, out_truncated, err_buf)
+        }
+        Ok((Err(e), _, _, _)) => {
+            pg_guard.disarm();
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
                 Json(serde_json::json!({ "error": format!("grizli worker wait failed: {e}") })),
@@ -289,6 +298,10 @@ async fn run_upstream_beams(state: &AppState, req: &GrizliToolkitRequest, raw_pa
                 .into_response();
         }
         Err(_) => {
+            pg_guard.kill_now();
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_millis(300), child.wait()).await;
+            pg_guard.disarm();
             return (
                 StatusCode::GATEWAY_TIMEOUT,
                 Json(serde_json::json!({ "error": "upstream grizli worker timed out" })),
@@ -297,7 +310,7 @@ async fn run_upstream_beams(state: &AppState, req: &GrizliToolkitRequest, raw_pa
         }
     };
 
-    if out_buf.len() > MAX_WORKER_STDOUT_BYTES {
+    if out_truncated || out_buf.len() > MAX_WORKER_STDOUT_BYTES {
         return (
             StatusCode::BAD_GATEWAY,
             Json(serde_json::json!({ "error": "upstream grizli worker output exceeded 8 MiB" })),
@@ -463,8 +476,15 @@ async fn run_upstream_beams(state: &AppState, req: &GrizliToolkitRequest, raw_pa
 }
 
 /// `GET /api/toolkits/grizli/status`
-pub async fn grizli_status_handler() -> Response {
-    let res = tokio::task::spawn_blocking(detect_local_grizli_bridge).await;
+pub async fn grizli_status_handler(State(state): State<AppState>) -> Response {
+    let (python_exe, env_group) = state
+        .envs
+        .toolkit_python("grizli", resolve_python_executable);
+    let isolate_managed = env_group.is_some();
+    let res = tokio::task::spawn_blocking(move || {
+        detect_local_grizli_bridge_with_python(Some(&python_exe), isolate_managed)
+    })
+    .await;
     match res {
         Ok(status) => (StatusCode::OK, Json(status)).into_response(),
         Err(e) => (
@@ -480,13 +500,16 @@ pub async fn grizli_run_handler(
     State(state): State<AppState>,
     Json(req): Json<GrizliToolkitRequest>,
 ) -> Response {
-    if let Some(raw_path) = req
-        .beams_fits_path
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return run_upstream_beams(&state, &req, raw_path).await;
+    let backend_pref = state.backends.mode_for("grizli");
+    if backend_pref != crate::backends_api::BackendExecutionMode::Preview {
+        if let Some(raw_path) = req
+            .beams_fits_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return run_upstream_beams(&state, &req, raw_path).await;
+        }
     }
 
     let res = tokio::task::spawn_blocking(move || -> Result<GrizliToolkitResult, String> {

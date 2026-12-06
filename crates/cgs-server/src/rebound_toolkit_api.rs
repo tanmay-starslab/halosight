@@ -184,7 +184,9 @@ async fn run_upstream_rebound_worker(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    crate::upstream_runner::configure_sanitized_python_env(&mut cmd);
     crate::envs::isolate_managed_python(&mut cmd, managed_group);
+    crate::security::prepare_isolated_subprocess(&mut cmd);
 
     let mut child = cmd.spawn().map_err(|e| {
         (
@@ -192,53 +194,90 @@ async fn run_upstream_rebound_worker(
             format!("Failed to launch upstream REBOUND worker: {e}"),
         )
     })?;
+    let mut pg_guard = crate::security::ChildProcessGroupGuard::new(child.id());
 
-    if let Some(mut stdin) = child.stdin.take() {
-        if let Err(e) = stdin.write_all(&payload_bytes).await {
-            return Err((
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Failed to send payload to REBOUND worker: {e}"),
-            ));
-        }
-        let _ = stdin.shutdown().await;
+    let stdin_pipe = child.stdin.take();
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+
+    let io_fut = async {
+        let write_fut = async {
+            if let Some(mut stdin) = stdin_pipe {
+                let _ = stdin.write_all(&payload_bytes).await;
+                let _ = stdin.shutdown().await;
+            }
+        };
+        let read_out = async {
+            match stdout_pipe {
+                Some(s) => crate::upstream_runner::read_bounded_and_drain(
+                    s,
+                    MAX_WORKER_STDOUT_BYTES,
+                )
+                .await
+                .unwrap_or_else(|_| (Vec::new(), false)),
+                None => (Vec::new(), false),
+            }
+        };
+        let read_err = async {
+            match stderr_pipe {
+                Some(s) => crate::upstream_runner::read_bounded_and_drain(s, 64 * 1024)
+                    .await
+                    .map(|(b, _)| b)
+                    .unwrap_or_default(),
+                None => Vec::new(),
+            }
+        };
+        let (_, (out_buf, out_truncated), err_buf, status) =
+            tokio::join!(write_fut, read_out, read_err, child.wait());
+        (status, out_buf, out_truncated, err_buf)
+    };
+
+    let (status, out_buf, out_truncated, err_buf) =
+        match tokio::time::timeout(REBOUND_WORKER_TIMEOUT, io_fut).await {
+            Ok((Ok(status), out_buf, out_truncated, err_buf)) => {
+                pg_guard.disarm();
+                (status, out_buf, out_truncated, err_buf)
+            }
+            Ok((Err(e), _, _, _)) => {
+                pg_guard.disarm();
+                return Err((
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("Upstream REBOUND worker I/O error: {e}"),
+                ));
+            }
+            Err(_) => {
+                pg_guard.kill_now();
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout(Duration::from_millis(300), child.wait()).await;
+                pg_guard.disarm();
+                return Err((
+                    StatusCode::GATEWAY_TIMEOUT,
+                    format!(
+                        "Upstream REBOUND worker timed out after {}s",
+                        REBOUND_WORKER_TIMEOUT.as_secs()
+                    ),
+                ));
+            }
+        };
+
+    if out_truncated || out_buf.len() > MAX_WORKER_STDOUT_BYTES {
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            "Upstream REBOUND worker output exceeded size limit".to_string(),
+        ));
     }
 
-    let output = tokio::time::timeout(REBOUND_WORKER_TIMEOUT, child.wait_with_output())
-        .await
-        .map_err(|_| {
-            (
-                StatusCode::GATEWAY_TIMEOUT,
-                format!(
-                    "Upstream REBOUND worker timed out after {}s",
-                    REBOUND_WORKER_TIMEOUT.as_secs()
-                ),
-            )
-        })?
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Upstream REBOUND worker I/O error: {e}"),
-            )
-        })?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    if !status.success() {
+        let stderr = String::from_utf8_lossy(&err_buf).trim().to_string();
         let summary = if stderr.is_empty() {
-            format!("Upstream REBOUND worker exited with status {}", output.status)
+            format!("Upstream REBOUND worker exited with status {}", status)
         } else {
             stderr.lines().last().unwrap_or(&stderr).to_string()
         };
         return Err((StatusCode::INTERNAL_SERVER_ERROR, summary));
     }
 
-    if output.stdout.len() > MAX_WORKER_STDOUT_BYTES {
-        return Err((
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "Upstream REBOUND worker output exceeded size limit".to_string(),
-        ));
-    }
-
-    let parsed: UpstreamReboundWorkerOutput = serde_json::from_slice(&output.stdout).map_err(|e| {
+    let parsed: UpstreamReboundWorkerOutput = serde_json::from_slice(&out_buf).map_err(|e| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("Failed to parse upstream REBOUND worker JSON: {e}"),
@@ -303,9 +342,18 @@ pub async fn rebound_toolkit_run_handler(
         .unwrap_or("auto")
         .trim()
         .to_ascii_lowercase();
+    let effective_mode = if mode_pref == "auto" {
+        match state.backends.mode_for("rebound") {
+            crate::backends_api::BackendExecutionMode::Upstream => "upstream",
+            crate::backends_api::BackendExecutionMode::Preview => "preview",
+            crate::backends_api::BackendExecutionMode::Auto => "auto",
+        }
+    } else {
+        mode_pref.as_str()
+    };
     let bridge_status = redact_rebound_bridge_status(probe_rebound_status(&state).await);
 
-    let want_upstream = match mode_pref.as_str() {
+    let want_upstream = match effective_mode {
         "upstream" => true,
         "preview" => false,
         _ => bridge_status.available,
@@ -326,7 +374,7 @@ pub async fn rebound_toolkit_run_handler(
         match run_upstream_rebound_worker(&state, &prepared).await {
             Ok(resp) => return Ok(Json(resp)),
             Err((code, msg)) => {
-                if mode_pref == "upstream" {
+                if effective_mode == "upstream" {
                     return Err((code, Json(serde_json::json!({ "error": msg }))));
                 }
                 tracing::warn!(

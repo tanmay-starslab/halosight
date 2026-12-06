@@ -2570,20 +2570,78 @@ pub fn detect_local_grizli_bridge() -> GrizliBridgeStatus {
         }
     }
 
-    let status = probe_local_grizli_uncached();
+    let status = probe_local_grizli_uncached(None, false);
     if let Ok(mut guard) = cache.lock() {
         *guard = Some((Instant::now(), status.clone()));
     }
     status
 }
 
-fn probe_local_grizli_uncached() -> GrizliBridgeStatus {
+/// Probe `grizli`/`astropy`/`eazy` using an explicit Python interpreter (e.g. a managed `uv`
+/// environment) when provided, falling back to the unified `CGS_PYTHON` -> `CGS_PYTHON_ENV` ->
+/// `VIRTUAL_ENV` -> `CONDA_PREFIX` -> `python3`/`python` chain.
+pub fn detect_local_grizli_bridge_with_python(
+    python_override: Option<&str>,
+    isolate_managed: bool,
+) -> GrizliBridgeStatus {
+    probe_local_grizli_uncached(python_override, isolate_managed)
+}
+
+fn resolve_grizli_python_candidates(python_override: Option<&str>) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut push_unique = |s: String| {
+        if !s.is_empty() && !out.contains(&s) {
+            out.push(s);
+        }
+    };
+    if let Some(py) = python_override.map(str::trim).filter(|s| !s.is_empty()) {
+        push_unique(py.to_string());
+    }
+    if let Ok(py) = std::env::var("CGS_PYTHON") {
+        let trimmed = py.trim();
+        if !trimmed.is_empty() {
+            push_unique(trimmed.to_string());
+        }
+    }
+    for env_var in ["CGS_PYTHON_ENV", "VIRTUAL_ENV", "CONDA_PREFIX"] {
+        if let Ok(root) = std::env::var(env_var) {
+            let trimmed = root.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let base = std::path::Path::new(trimmed);
+            if base.is_file() {
+                push_unique(base.to_string_lossy().into_owned());
+                continue;
+            }
+            for rel in ["bin/python3", "bin/python", "Scripts/python.exe"] {
+                let cand = base.join(rel);
+                if cand.is_file() {
+                    push_unique(cand.to_string_lossy().into_owned());
+                    break;
+                }
+            }
+        }
+    }
+    push_unique("python3".to_string());
+    push_unique("python".to_string());
+    out
+}
+
+fn probe_local_grizli_uncached(
+    python_override: Option<&str>,
+    isolate_managed: bool,
+) -> GrizliBridgeStatus {
     let mut grizli_version: Option<String> = None;
     let mut astropy_version: Option<String> = None;
     let mut eazy_version: Option<String> = None;
 
-    for python_bin in ["python3", "python"] {
+    let candidates = resolve_grizli_python_candidates(python_override);
+    for (idx, python_bin) in candidates.iter().enumerate() {
         let mut cmd = Command::new(python_bin);
+        if isolate_managed && idx == 0 && python_override.is_some() {
+            cmd.arg("-I");
+        }
         cmd.args([
             "-c",
             "import json\n\
