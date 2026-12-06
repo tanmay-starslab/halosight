@@ -448,6 +448,7 @@ export class WorkspaceRouter {
   private stateProvider: (() => WorkspaceSyncPayload | null | undefined) | null = null;
   private unloadHandler: (() => void) | null = null;
   private applyingRemote = false;
+  private externalRemoteSyncDepth = 0;
 
   constructor(opts?: {
     initialWorkspace?: WorkspaceId;
@@ -486,8 +487,17 @@ export class WorkspaceRouter {
     return this.peers.size;
   }
 
+  runWithRemoteSyncSuppression(fn: () => void): void {
+    this.externalRemoteSyncDepth += 1;
+    try {
+      fn();
+    } finally {
+      this.externalRemoteSyncDepth = Math.max(0, this.externalRemoteSyncDepth - 1);
+    }
+  }
+
   isApplyingRemoteSync(): boolean {
-    return this.applyingRemote;
+    return this.applyingRemote || this.externalRemoteSyncDepth > 0;
   }
 
   setActive(next: WorkspaceId, opts?: { updateUrl?: boolean; popout?: boolean }): void {
