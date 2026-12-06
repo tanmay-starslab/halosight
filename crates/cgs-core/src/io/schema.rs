@@ -111,11 +111,16 @@ impl SimCodeKind {
             })
         };
 
-        // SWIFT: explicit Units + Cosmology groups or pluralized field names
-        if (has_group("Units") && has_group("Cosmology"))
+        // SWIFT: explicit SWIFT provenance, pluralized SWIFT field names, or Units + Cosmology
+        // paired with SWIFT `SmoothingLengths` (classic EAGLE also has Units + Cosmology, so those
+        // two groups alone must not match SWIFT).
+        if has_prov_word("swift")
+            || (has_group("Units") && has_group("Cosmology") && has_field("SmoothingLengths"))
             || has_field("InternalEnergies")
             || has_field("MetalMassFractions")
             || has_field("SmoothedMetalMassFractions")
+            || has_field("ElementMassFractions")
+            || has_field("SmoothedElementMassFractions")
         {
             return Self::Swift;
         }
@@ -148,8 +153,10 @@ impl SimCodeKind {
             return Self::GizmoFire;
         }
 
-        // AREPO / IllustrisTNG: GFM_* fields or SubfindHsml without SPH SmoothingLength
-        if has_field("GFM_Metallicity")
+        // AREPO / IllustrisTNG: GFM_* fields or TNG/Illustris provenance
+        if has_prov_token("tng")
+            || has_prov_token("illustris")
+            || has_field("GFM_Metallicity")
             || has_field("GFM_Metals")
             || has_field("GFM_CoolingRate")
             || has_field("GFM_AGNRadiation")
@@ -181,8 +188,12 @@ impl SimCodeKind {
             return Self::GizmoFire;
         }
 
-        // AREPO fallback when Git_commit is present without SPH SmoothingLength
-        if has_attr("Git_commit") && !has_field("SmoothingLength") {
+        // AREPO / IllustrisTNG moving-mesh fallback: ElectronAbundance without SPH SmoothingLength,
+        // matching `scripts/hdf5_mmap_bridge.py`.
+        if has_group("PartType0")
+            && has_field("ElectronAbundance")
+            && !has_field("SmoothingLength")
+        {
             return Self::ArepoTng;
         }
 
@@ -202,10 +213,14 @@ impl SimCodeKind {
             return Self::EnzoGrid;
         }
 
-        // Gadget-4 / generic Gadget particle layout
+        // Gadget-4 / generic Gadget particle layout (including Parameters/Config/Git_commit/HubbleParam)
         if has_group("PartType0")
-            && has_field("Coordinates")
-            && (has_field("Density") || has_field("InternalEnergy"))
+            && (has_group("Parameters")
+                || has_group("Config")
+                || has_attr("Git_commit")
+                || has_attr("HubbleParam")
+                || (has_field("Coordinates")
+                    && (has_field("Density") || has_field("InternalEnergy"))))
         {
             return Self::Gadget4;
         }
