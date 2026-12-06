@@ -1020,6 +1020,7 @@ pub mod toolkit_upload_api {
         "powderday",
         "arepo-sublink",
         "gizmo-fire",
+        "rockstar",
         "colossus",
     ];
 
