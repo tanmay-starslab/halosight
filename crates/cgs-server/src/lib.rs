@@ -25,6 +25,7 @@ pub mod cmb_api;
 pub mod colossus_toolkit_api;
 pub mod compare_api;
 pub mod cosmo_evo_api;
+pub use api_helpers::cosmo_igm_upstream;
 pub mod cosmic_rays_api;
 pub mod dm_halos_api;
 pub mod dsps_toolkit_api;
@@ -1679,6 +1680,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             get(colossus_toolkit_api::colossus_status_handler),
         )
         .route(
+            "/api/toolkits/colossus/upstream",
+            post(cosmo_igm_upstream::colossus_upstream_handler),
+        )
+        .route(
             "/api/toolkits/pynbody-tangos/run",
             post(pynbody_toolkit_api::pynbody_run_handler),
         )
@@ -2016,6 +2021,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/toolkits/halotools/run",
             post(halotools_toolkit_api::halotools_run_handler),
         )
+        .route(
+            "/api/toolkits/halotools/upstream",
+            post(cosmo_igm_upstream::halotools_upstream_handler),
+        )
         // External Astronomy Toolkits: halox Differentiable HMF, Bias & Sensitivity Studio (fkeruzore/halox)
         .route(
             "/api/toolkits/halox/status",
@@ -2195,6 +2204,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/toolkits/pyigm/run",
             post(pyigm_toolkit_api::pyigm_run_handler),
         )
+        .route(
+            "/api/toolkits/pyigm/upstream",
+            post(cosmo_igm_upstream::pyigm_upstream_handler),
+        )
         // Phase A2: Universal Async Upstream Job Runner, Local Data Browser & Live Python Introspector
         .route("/api/upstream/run", post(upstream_runner::upstream_run_handler))
         .route("/api/upstream/jobs", get(upstream_runner::upstream_jobs_list_handler))
@@ -2329,6 +2342,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         // CIGALE UV-to-Radio Energy-Balance SED Studio (Dual-Engine)
         .route("/api/toolkits/cigale/run", post(cigale_toolkit_run_handler))
         .route("/api/toolkits/cigale/status", get(cigale_toolkit_status_handler))
+        .route(
+            "/api/toolkits/cigale/upstream",
+            post(cosmo_igm_upstream::cigale_upstream_handler),
+        )
         // Enzo / Grackle Cosmological AMR & Primordial Cooling Studio (Dual-Engine)
         .route(
             "/api/toolkits/enzo-grackle/run",
@@ -2355,6 +2372,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/toolkits/camb-class/status",
             get(camb_class_toolkit_api::camb_class_toolkit_status_handler),
+        )
+        .route(
+            "/api/toolkits/camb-class/upstream",
+            post(cosmo_igm_upstream::camb_class_upstream_handler),
         )
         // lenstronomy Strong Gravitational Lensing Studio (Dual-Engine)
         .route(
@@ -4587,14 +4608,19 @@ async fn detect_local_pcigale() -> CigaleEngineStatus {
     }
 }
 
-/// `GET /api/toolkits/cigale/status` — Report Dual-Engine availability (native Rust + optional local `pcigale`).
-pub async fn cigale_toolkit_status_handler() -> axum::Json<CigaleEngineStatus> {
-    static CACHED_STATUS: tokio::sync::OnceCell<CigaleEngineStatus> =
-        tokio::sync::OnceCell::const_new();
-    let status = CACHED_STATUS
-        .get_or_init(detect_local_pcigale)
-        .await
-        .clone();
+/// `GET /api/toolkits/cigale/status` — Report Dual-Engine availability (Analytical Preview + optional local `pcigale`).
+pub async fn cigale_toolkit_status_handler(
+    axum::extract::State(state): axum::extract::State<AppState>,
+) -> axum::Json<CigaleEngineStatus> {
+    let mut status = detect_local_pcigale().await;
+    if !status.external_available {
+        let probe = cosmo_igm_upstream::probe_managed_packages(&state, "cigale", &["pcigale"]).await;
+        if let Some(ver) = probe.packages.get("pcigale").cloned().flatten() {
+            status.external_available = true;
+            status.external_binary = Some("pcigale".to_string());
+            status.external_version = Some(ver);
+        }
+    }
     axum::Json(status)
 }
 

@@ -8,21 +8,19 @@
 //!   `run_halotools.py` + BibTeX exporters.
 
 use crate::api_helpers::probe_python_with_timeout;
+use crate::cosmo_igm_upstream::probe_managed_packages;
+use crate::AppState;
 use axum::{
+    extract::State,
     http::StatusCode,
     response::{IntoResponse, Response},
     Json,
 };
 use cgs_core::halotools_toolkit::{run_halotools_toolkit, HalotoolsRequest, HalotoolsResult};
 use serde::{Deserialize, Serialize};
-use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
-const STATUS_CACHE_TTL: Duration = Duration::from_secs(60);
-
-static STATUS_CACHE: OnceLock<tokio::sync::Mutex<Option<(Instant, HalotoolsEngineStatus)>>> =
-    OnceLock::new();
 
 /// Dual-Engine availability report for the halotools / halomod toolkit.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -35,6 +33,8 @@ pub struct HalotoolsEngineStatus {
     pub halomod_available: bool,
     pub halomod_version: Option<String>,
     pub external_bridge_ready: bool,
+    pub env_group: Option<String>,
+    pub engine_mode: String,
     pub install_command: String,
 }
 
@@ -46,7 +46,7 @@ struct PyProbeOutput {
 
 fn fallback_native_only_status() -> HalotoolsEngineStatus {
     HalotoolsEngineStatus {
-        native_engine: "cgs-core::halotools_toolkit (Rust)".to_string(),
+        native_engine: "cgs-core::halotools_toolkit (Rust Analytical Preview)".to_string(),
         native_available: true,
         python_available: false,
         halotools_available: false,
@@ -54,6 +54,8 @@ fn fallback_native_only_status() -> HalotoolsEngineStatus {
         halomod_available: false,
         halomod_version: None,
         external_bridge_ready: false,
+        env_group: crate::envs::group_for_toolkit("halotools").map(str::to_string),
+        engine_mode: "analytical_preview".to_string(),
         install_command: "pip install halotools halomod".to_string(),
     }
 }
@@ -78,15 +80,22 @@ print(json.dumps({"halotools": pkg_ver("halotools"), "halomod": pkg_ver("halomod
         Some(p) => {
             let halotools_available = p.halotools.is_some();
             let halomod_available = p.halomod.is_some();
+            let ready = halotools_available || halomod_available;
             HalotoolsEngineStatus {
-                native_engine: "cgs-core::halotools_toolkit (Rust)".to_string(),
+                native_engine: "cgs-core::halotools_toolkit (Rust Analytical Preview)".to_string(),
                 native_available: true,
                 python_available: true,
                 halotools_available,
                 halotools_version: p.halotools,
                 halomod_available,
                 halomod_version: p.halomod,
-                external_bridge_ready: halotools_available || halomod_available,
+                external_bridge_ready: ready,
+                env_group: crate::envs::group_for_toolkit("halotools").map(str::to_string),
+                engine_mode: if ready {
+                    "upstream_ready".to_string()
+                } else {
+                    "analytical_preview".to_string()
+                },
                 install_command: "pip install halotools halomod".to_string(),
             }
         }
@@ -95,16 +104,30 @@ print(json.dumps({"halotools": pkg_ver("halotools"), "halomod": pkg_ver("halomod
 }
 
 /// `GET /api/toolkits/halotools/status`
-pub async fn halotools_status_handler() -> Response {
-    let cache = STATUS_CACHE.get_or_init(|| tokio::sync::Mutex::new(None));
-    let mut guard = cache.lock().await;
-    if let Some((cached_at, ref status)) = *guard {
-        if cached_at.elapsed() < STATUS_CACHE_TTL {
-            return (StatusCode::OK, Json(status.clone())).into_response();
-        }
-    }
-    let status = detect_local_engine_status_async().await;
-    *guard = Some((Instant::now(), status.clone()));
+pub async fn halotools_status_handler(State(state): State<AppState>) -> Response {
+    let probe = probe_managed_packages(&state, "halotools", &["halotools", "halomod"]).await;
+    let halotools_version = probe.packages.get("halotools").cloned().flatten();
+    let halomod_version = probe.packages.get("halomod").cloned().flatten();
+    let halotools_available = halotools_version.is_some();
+    let halomod_available = halomod_version.is_some();
+    let ready = halotools_available || halomod_available;
+    let status = HalotoolsEngineStatus {
+        native_engine: "cgs-core::halotools_toolkit (Rust Analytical Preview)".to_string(),
+        native_available: true,
+        python_available: probe.python_available,
+        halotools_available,
+        halotools_version,
+        halomod_available,
+        halomod_version,
+        external_bridge_ready: ready,
+        env_group: probe.env_group.map(str::to_string),
+        engine_mode: if ready {
+            "upstream_ready".to_string()
+        } else {
+            "analytical_preview".to_string()
+        },
+        install_command: "pip install halotools halomod".to_string(),
+    };
     (StatusCode::OK, Json(status)).into_response()
 }
 
