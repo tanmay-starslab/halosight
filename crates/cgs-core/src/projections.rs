@@ -148,12 +148,26 @@ pub const MAX_PROJECTION_MAPS: usize = 12;
 /// This is the path every map pixel integrates through. It differs from `meta.box_size_kpc` for
 /// cutouts, whose header `BoxSize` is the parent simulation box.
 pub fn gas_los_extent_kpc(snapshot: &GasSnapshot, los: [f64; 3]) -> f64 {
+    let center = snapshot.effective_center_kpc();
+    let periodic = snapshot.periodic_box_kpc().is_some();
     let (lo, hi) = (0..snapshot.len())
         .into_par_iter()
         .map(|i| {
-            let d = snapshot.x_kpc[i] as f64 * los[0]
-                + snapshot.y_kpc[i] as f64 * los[1]
-                + snapshot.z_kpc[i] as f64 * los[2];
+            let d = if periodic {
+                let [dx, dy, dz] = snapshot.delta_kpc(
+                    [
+                        snapshot.x_kpc[i] as f64,
+                        snapshot.y_kpc[i] as f64,
+                        snapshot.z_kpc[i] as f64,
+                    ],
+                    center,
+                );
+                dx * los[0] + dy * los[1] + dz * los[2]
+            } else {
+                snapshot.x_kpc[i] as f64 * los[0]
+                    + snapshot.y_kpc[i] as f64 * los[1]
+                    + snapshot.z_kpc[i] as f64 * los[2]
+            };
             let h = 0.5 * cell_volume_kpc3(snapshot, i).max(0.0).cbrt();
             (d - h, d + h)
         })
@@ -450,9 +464,14 @@ pub fn estimate_exact_projection_evals(snapshot: &GasSnapshot, cfg: &ProjectionC
     (0..snapshot.len())
         .into_par_iter()
         .map(|i| {
-            let dx = snapshot.x_kpc[i] as f64 - center[0];
-            let dy = snapshot.y_kpc[i] as f64 - center[1];
-            let dz = snapshot.z_kpc[i] as f64 - center[2];
+            let [dx, dy, dz] = snapshot.delta_kpc(
+                [
+                    snapshot.x_kpc[i] as f64,
+                    snapshot.y_kpc[i] as f64,
+                    snapshot.z_kpc[i] as f64,
+                ],
+                center,
+            );
             let u = dx * right[0] + dy * right[1] + dz * right[2];
             let v = dx * up[0] + dy * up[1] + dz * up[2];
             let (_, h_kpc) = crate::volume::cell_volume_and_h_kpc(
@@ -600,14 +619,22 @@ pub fn project_multi_messenger_maps_with(
         tsl_den_global: 0.0,
     };
 
-    // Pre-slice 4D CLOUDY LUT once at snapshot redshift for any requested ion column maps
+    // Pre-slice 4D CLOUDY LUT once at snapshot redshift for any requested ion / H I column maps
     let cloudy_lut = {
         let mut ions = Vec::new();
         for &kind in &maps_req {
-            if let ProjectionMapKind::IonColumn(ion) = kind {
-                if ion != IonId::HI && !ions.contains(&ion) {
-                    ions.push(ion);
+            match kind {
+                ProjectionMapKind::IonColumn(ion) => {
+                    if !ions.contains(&ion) {
+                        ions.push(ion);
+                    }
                 }
+                ProjectionMapKind::HiColumn | ProjectionMapKind::HiMoment1 => {
+                    if !ions.contains(&IonId::HI) {
+                        ions.push(IonId::HI);
+                    }
+                }
+                _ => {}
             }
         }
         if ions.is_empty() {
@@ -628,9 +655,14 @@ pub fn project_multi_messenger_maps_with(
         .into_par_iter()
         .with_min_len(min_len)
         .fold(make_acc, |mut a, i| {
-            let dx = snapshot.x_kpc[i] as f64 - center[0];
-            let dy = snapshot.y_kpc[i] as f64 - center[1];
-            let dz = snapshot.z_kpc[i] as f64 - center[2];
+            let [dx, dy, dz] = snapshot.delta_kpc(
+                [
+                    snapshot.x_kpc[i] as f64,
+                    snapshot.y_kpc[i] as f64,
+                    snapshot.z_kpc[i] as f64,
+                ],
+                center,
+            );
             let r2_3d = dx * dx + dy * dy + dz * dz;
             if !r2_3d.is_finite() {
                 return a;
@@ -645,10 +677,7 @@ pub fn project_multi_messenger_maps_with(
             let nh = if nh_valid { nh_raw.max(0.0) } else { 0.0 };
             let temp_k = if temp_valid { temp_raw.max(0.0) } else { 0.0 };
             let z_met = if z_met_valid { z_met_raw.max(0.0) } else { 0.0 };
-            let x_hi_raw = snapshot.neutral_fraction(i);
-            let x_hi_valid = x_hi_raw.is_finite();
-            let x_hi = if x_hi_valid { x_hi_raw } else { 0.0 };
-            let ne_raw = snapshot.electron_density_with_neutral_fraction(i, x_hi_raw);
+            let ne_raw = snapshot.electron_density(i);
             let ne_valid = ne_raw.is_finite();
             let ne = if ne_valid { ne_raw.max(0.0) } else { 0.0 };
             let vol_kpc3 = cell_volume_kpc3(snapshot, i);
@@ -878,8 +907,33 @@ pub fn project_multi_messenger_maps_with(
                         }
                     }
                     ProjectionMapKind::HiColumn => {
-                        if nh_valid && x_hi_valid {
-                            vals[m_idx] = nh * x_hi * vol_cm_scaled;
+                        if nh_valid {
+                            let n_hi = if let Some(x) = snapshot.snapshot_x_hi(i) {
+                                nh * x
+                            } else if temp_valid && z_met_valid {
+                                let n = if let Some(lut) = cloudy_lut.as_ref() {
+                                    lut.ion_number_density(
+                                        IonId::HI,
+                                        nh.max(1e-12),
+                                        temp_k.max(10.0),
+                                        z_met.max(1e-6),
+                                    )
+                                } else {
+                                    crate::ionization::ion_number_density(
+                                        IonId::HI,
+                                        nh.max(1e-12),
+                                        temp_k.max(10.0),
+                                        z_met.max(1e-6),
+                                        z,
+                                    )
+                                };
+                                if n.is_finite() { n.max(0.0) } else { 0.0 }
+                            } else {
+                                0.0
+                            };
+                            if n_hi.is_finite() {
+                                vals[m_idx] = n_hi * vol_cm_scaled;
+                            }
                         }
                     }
                     ProjectionMapKind::IonColumn(ion) => {
@@ -895,11 +949,36 @@ pub fn project_multi_messenger_maps_with(
                         }
                     }
                     ProjectionMapKind::HiMoment1 => {
-                        if nh_valid && x_hi_valid && v_los_valid {
-                            let w_hi = nh * x_hi * vol_cm_scaled;
-                            vals[m_idx] = w_hi * v_los;
-                            if let Some(r_idx) = ratio_slots[m_idx] {
-                                vals[n_maps + r_idx] = w_hi;
+                        if nh_valid && v_los_valid {
+                            let n_hi = if let Some(x) = snapshot.snapshot_x_hi(i) {
+                                nh * x
+                            } else if temp_valid && z_met_valid {
+                                let n = if let Some(lut) = cloudy_lut.as_ref() {
+                                    lut.ion_number_density(
+                                        IonId::HI,
+                                        nh.max(1e-12),
+                                        temp_k.max(10.0),
+                                        z_met.max(1e-6),
+                                    )
+                                } else {
+                                    crate::ionization::ion_number_density(
+                                        IonId::HI,
+                                        nh.max(1e-12),
+                                        temp_k.max(10.0),
+                                        z_met.max(1e-6),
+                                        z,
+                                    )
+                                };
+                                if n.is_finite() { n.max(0.0) } else { 0.0 }
+                            } else {
+                                0.0
+                            };
+                            if n_hi.is_finite() && n_hi > 0.0 {
+                                let w_hi = n_hi * vol_cm_scaled;
+                                vals[m_idx] = w_hi * v_los;
+                                if let Some(r_idx) = ratio_slots[m_idx] {
+                                    vals[n_maps + r_idx] = w_hi;
+                                }
                             }
                         }
                     }
@@ -1096,7 +1175,7 @@ mod tests {
             meta: SnapshotMeta {
                 periodic: false,
                 name: "uniform-slab-test".to_string(),
-                format: SimFormat::Synthetic,
+                format: SimFormat::NumpyNpz,
                 num_cells: n,
                 redshift: 0.0,
                 box_size_kpc: 2.0 * half_xy,
@@ -1183,6 +1262,7 @@ mod tests {
                 ProjectionMapKind::XraySoftSb,
                 ProjectionMapKind::HiColumn,
                 ProjectionMapKind::HiMoment1,
+                ProjectionMapKind::XrayHardSb,
             ],
             size,
             half_extent_kpc: half_xy,
@@ -1191,7 +1271,7 @@ mod tests {
         };
 
         let bundle = project_multi_messenger_maps(&snap, &cfg);
-        assert_eq!(bundle.maps.len(), 8);
+        assert_eq!(bundle.maps.len(), 9);
 
         // Closed-form analytical integrals along z through thickness L_z = 100 kpc
         let expected_dm = ne * (length_kpc * KPC_TO_PC);
@@ -1200,6 +1280,11 @@ mod tests {
         let expected_ksz =
             -(SIGMA_T_CM2 / C_CMS) * 1.0e5 * T_CMB_K * 1.0e6 * ne * vz_kms * (length_kpc * KPC_TO_CM);
         let expected_tsl = temp_k * K_B_KEV_K;
+        let sb_prefactor = 1.0 / (4.0 * std::f64::consts::PI * ARCMIN2_PER_SR);
+        let expected_xray_soft =
+            ne * nh * xray_cooling_soft_cgs(temp_k, 0.5) * (length_kpc * KPC_TO_CM) * sb_prefactor;
+        let expected_xray_hard =
+            ne * nh * xray_cooling_hard_cgs(temp_k, 0.5) * (length_kpc * KPC_TO_CM) * sb_prefactor;
         let expected_nhi = nh * 1e-4 * (length_kpc * KPC_TO_CM);
 
         // Compare central pixel of each 2D map against BOTH closed-form AND exact 3D SALSA sightline!
@@ -1210,8 +1295,10 @@ mod tests {
         let y_pix = bundle.maps[2].values[p_center] as f64;
         let ksz_pix = bundle.maps[3].values[p_center] as f64;
         let tsl_pix = bundle.maps[4].values[p_center] as f64;
+        let xray_soft_pix = bundle.maps[5].values[p_center] as f64;
         let nhi_pix = bundle.maps[6].values[p_center] as f64;
         let hi_v1_pix = bundle.maps[7].values[p_center] as f64;
+        let xray_hard_pix = bundle.maps[8].values[p_center] as f64;
 
         let index = SpatialIndex::build(&snap);
         let ray = index.cast_ray(
@@ -1261,6 +1348,14 @@ mod tests {
         assert!(
             ((tsl_pix - expected_tsl) / expected_tsl).abs() < 1e-4,
             "T_sl mismatch: 2D={tsl_pix}, analytic={expected_tsl}"
+        );
+        assert!(
+            ((xray_soft_pix - expected_xray_soft) / expected_xray_soft).abs() < 0.02,
+            "XraySoftSb mismatch: 2D={xray_soft_pix}, analytic={expected_xray_soft}"
+        );
+        assert!(
+            ((xray_hard_pix - expected_xray_hard) / expected_xray_hard).abs() < 0.02,
+            "XrayHardSb mismatch: 2D={xray_hard_pix}, analytic={expected_xray_hard}"
         );
         assert!(
             ((nhi_pix - expected_nhi) / expected_nhi).abs() < 0.02,
@@ -1694,7 +1789,19 @@ mod tests {
                             * inv_w_sum_area;
                     }
                     ProjectionMapKind::HiColumn => {
-                        vals_num[m_idx] = nh * x_hi * (vol_kpc3 * KPC_TO_CM) * inv_w_sum_area;
+                        let n_hi = if let Some(x) = snap.snapshot_x_hi(i) {
+                            nh * x
+                        } else {
+                            crate::ionization::ion_number_density(
+                                IonId::HI,
+                                nh.max(1e-12),
+                                temp_k.max(10.0),
+                                z_met.max(1e-6),
+                                z,
+                            )
+                            .max(0.0)
+                        };
+                        vals_num[m_idx] = n_hi * (vol_kpc3 * KPC_TO_CM) * inv_w_sum_area;
                     }
                     ProjectionMapKind::IonColumn(ion) => {
                         let n_ion =
@@ -1702,7 +1809,19 @@ mod tests {
                         vals_num[m_idx] = n_ion * (vol_kpc3 * KPC_TO_CM) * inv_w_sum_area;
                     }
                     ProjectionMapKind::HiMoment1 => {
-                        let w_hi = nh * x_hi * (vol_kpc3 * KPC_TO_CM) * inv_w_sum_area;
+                        let n_hi = if let Some(x) = snap.snapshot_x_hi(i) {
+                            nh * x
+                        } else {
+                            crate::ionization::ion_number_density(
+                                IonId::HI,
+                                nh.max(1e-12),
+                                temp_k.max(10.0),
+                                z_met.max(1e-6),
+                                z,
+                            )
+                            .max(0.0)
+                        };
+                        let w_hi = n_hi * (vol_kpc3 * KPC_TO_CM) * inv_w_sum_area;
                         vals_num[m_idx] = w_hi * v_los;
                         if let Some(r_idx) = ratio_slots[m_idx] {
                             vals_den[r_idx] = w_hi;
@@ -1858,6 +1977,7 @@ mod tests {
     #[test]
     fn project_multi_messenger_maps_preserves_non_metallicity_maps_when_z_is_nan() {
         let mut base = GasSnapshot::generate_synthetic_cgm(32, 23);
+        base.meta.format = SimFormat::Enzo;
         base.bx_ug = vec![2.0; base.len()];
         base.by_ug = vec![-1.0; base.len()];
         base.bz_ug = vec![1.5; base.len()];
@@ -2086,5 +2206,142 @@ mod tests {
                 assert!(hdr.cdelt[0] > 0.0, "{label}: right-handed camera must have CDELT1 > 0");
             }
         }
+    }
+
+    #[test]
+    fn test_ion_column_hi_alone_matches_paired_with_ovi_under_c23() {
+        let mut snap = build_uniform_slab_snapshot(
+            8, 8, 4, 40.0, 20.0, 1.0e-3, 1.16e-3, 2.0e4, 0.0, 0.0,
+        );
+        // Zero out snapshot x_hi so H I comes from the selected CLOUDY table.
+        snap.x_hi.fill(0.0);
+
+        let cam = ProjectionCamera::from_view_name(&snap, "xy");
+        let cfg_hi_only_c23 = ProjectionConfig {
+            maps: vec![ProjectionMapKind::IonColumn(IonId::HI)],
+            size: 32,
+            half_extent_kpc: 40.0,
+            camera: cam,
+            ionization_model: IonizationModel::Cloudy23Fg20,
+        };
+        let cfg_hi_ovi_c23 = ProjectionConfig {
+            maps: vec![
+                ProjectionMapKind::IonColumn(IonId::HI),
+                ProjectionMapKind::IonColumn(IonId::OVI),
+            ],
+            ..cfg_hi_only_c23.clone()
+        };
+        let cfg_hi_only_c17 = ProjectionConfig {
+            ionization_model: IonizationModel::Cloudy17Fg11,
+            ..cfg_hi_only_c23.clone()
+        };
+
+        let solo_c23 = project_multi_messenger_maps(&snap, &cfg_hi_only_c23);
+        let paired_c23 = project_multi_messenger_maps(&snap, &cfg_hi_ovi_c23);
+        let solo_c17 = project_multi_messenger_maps(&snap, &cfg_hi_only_c17);
+
+        assert_eq!(
+            solo_c23.maps[0].values, paired_c23.maps[0].values,
+            "IonColumn(HI) alone must match IonColumn(HI) paired with IonColumn(OVI) under Cloudy23Fg20"
+        );
+        assert_ne!(
+            solo_c23.maps[0].values, solo_c17.maps[0].values,
+            "IonColumn(HI) alone must honor Cloudy23Fg20 rather than falling back to Cloudy17Fg11"
+        );
+    }
+
+    #[test]
+    fn test_periodic_seam_projections_y500_and_los_extent() {
+        let box_l = 100.0_f64;
+        let build_halo = |center: [f64; 3]| {
+            let mut snap = build_uniform_slab_snapshot(
+                6, 6, 6, 12.0, 12.0, 1.0e-3, 1.16e-3, 2.0e7, 2.0, 50.0,
+            );
+            snap.meta.periodic = true;
+            snap.meta.box_size_kpc = box_l;
+            snap.meta.rvir_kpc = 20.0;
+            snap.meta.center_kpc = center;
+            for i in 0..snap.len() {
+                let x = (snap.x_kpc[i] as f64 + center[0]).rem_euclid(box_l);
+                let y = (snap.y_kpc[i] as f64 + center[1]).rem_euclid(box_l);
+                let z = (snap.z_kpc[i] as f64 + center[2]).rem_euclid(box_l);
+                snap.x_kpc[i] = x as f32;
+                snap.y_kpc[i] = y as f32;
+                snap.z_kpc[i] = z as f32;
+            }
+            snap
+        };
+
+        let centered = build_halo([50.0, 50.0, 50.0]);
+        let seam = build_halo([1.0, 50.0, 1.0]);
+
+        let cam = ProjectionCamera::from_view_name(&centered, "xy");
+        let cfg = ProjectionConfig {
+            maps: vec![
+                ProjectionMapKind::ComptonY,
+                ProjectionMapKind::FrbDm,
+                ProjectionMapKind::HiColumn,
+            ],
+            size: 32,
+            half_extent_kpc: 20.0,
+            camera: cam,
+            ionization_model: IonizationModel::Cloudy17Fg11,
+        };
+
+        let b_center = project_multi_messenger_maps(&centered, &cfg);
+        let b_seam = project_multi_messenger_maps(&seam, &cfg);
+
+        assert!(
+            (b_center.y500_kpc2 - b_seam.y500_kpc2).abs() / b_center.y500_kpc2.max(1e-30) < 1e-4,
+            "y500 mismatch across periodic seam: center={} vs seam={}",
+            b_center.y500_kpc2,
+            b_seam.y500_kpc2
+        );
+        for (mc, ms) in b_center.maps.iter().zip(&b_seam.maps) {
+            for (p, (&vc, &vs)) in mc.values.iter().zip(&ms.values).enumerate() {
+                let tol = 1e-4 * vc.abs().max(vs.abs()).max(1e-30);
+                assert!(
+                    (vc - vs).abs() <= tol,
+                    "map {:?} pixel {p} mismatch across seam: {vc} vs {vs}",
+                    mc.kind
+                );
+            }
+        }
+
+        let ext_center = gas_los_extent_kpc(&centered, [0.0, 0.0, 1.0]);
+        let ext_seam = gas_los_extent_kpc(&seam, [0.0, 0.0, 1.0]);
+        assert!(
+            (ext_center - ext_seam).abs() < 1e-3,
+            "gas_los_extent_kpc mismatch across periodic seam: center={ext_center} vs seam={ext_seam}"
+        );
+        assert!(ext_seam < 0.5 * box_l, "seam extent should not inflate to box length L");
+    }
+
+    #[test]
+    fn test_try_project_exact_budget_exceeded() {
+        // Construct cells whose exact 2D pixel evaluations exceed DEFAULT_EXACT_2D_EVAL_BUDGET (40M):
+        // 500 cells at size=512 with h_kpc >= 2 * half_extent => each cell touches 512*512 = 262_144 pixels => ~131M evals.
+        let n = 500usize;
+        let mut snap = build_uniform_slab_snapshot(10, 10, 5, 10.0, 10.0, 1e-3, 1.16e-3, 1e7, 0.0, 0.0);
+        assert_eq!(snap.len(), n);
+        snap.hsml_kpc.fill(50.0);
+
+        let cfg = ProjectionConfig {
+            maps: vec![ProjectionMapKind::FrbDm],
+            size: 512,
+            half_extent_kpc: 10.0,
+            camera: ProjectionCamera::from_view_name(&snap, "xy"),
+            ionization_model: IonizationModel::Cloudy17Fg11,
+        };
+        let err = try_project_multi_messenger_maps_with(
+            &snap,
+            &cfg,
+            crate::sph_deposit::Deposition::Exact(crate::sph_deposit::SphKernel::CubicSpline),
+        )
+        .expect_err("exact projection exceeding budget must return Err");
+        assert!(
+            err.to_ascii_lowercase().contains("budget") || err.to_ascii_lowercase().contains("limit") || err.to_ascii_lowercase().contains("exceed"),
+            "unexpected budget error message: {err}"
+        );
     }
 }
