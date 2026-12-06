@@ -1352,7 +1352,20 @@ pub fn detect_dataset_format(filename: Option<&str>, head_bytes: &[u8]) -> Forma
         let has_ramses_units =
             trimmed.contains("unit_l") && trimmed.contains("unit_d") && trimmed.contains("unit_t");
         let has_ramses_grid = trimmed.contains("levelmin") && trimmed.contains("boxlen");
-        if has_ramses_units || has_ramses_grid || fname_lower.contains("info_") {
+        let is_explicit_tabular_ext = fname_lower.ends_with(".csv")
+            || fname_lower.ends_with(".tsv")
+            || fname_lower.ends_with(".tab")
+            || fname_lower.ends_with(".ipac")
+            || fname_lower.ends_with(".tbl")
+            || fname_lower.ends_with(".ecsv");
+        let has_ramses_kv = trimmed.lines().take(20).any(|l| {
+            let t = l.trim();
+            !t.is_empty() && !t.starts_with('#') && t.contains('=')
+        });
+        if has_ramses_units
+            || has_ramses_grid
+            || (fname_lower.contains("info_") && !is_explicit_tabular_ext && has_ramses_kv)
+        {
             if has_ramses_units {
                 evidence.push("RAMSES unit_l / unit_d / unit_t header keys found".into());
             }
@@ -1614,7 +1627,28 @@ fn tipsy_header_plausible(h: &TipsyHeader, total_len: usize) -> bool {
         return true;
     }
     // If only a header snippet was passed, accept reasonable particle counts (< 2e9)
-    total_len <= 1024 && h.nbodies <= 500_000_000
+    if total_len <= 1024 && h.nbodies <= 500_000_000 {
+        return true;
+    }
+    // Truncated Tipsy binary (> 1024 bytes, fewer bytes than expected_body + 32):
+    // accept plausible headers so parse_tipsy_binary can report truncation cleanly.
+    h.nbodies <= MAX_TIPSY_PARTICLES as i32
+        && h.time >= 0.0
+        && expected_body
+            .checked_add(32)
+            .is_some_and(|exp| (total_len as u64) < exp)
+}
+
+fn tipsy_exact_length_match(h: &TipsyHeader, total_len: usize) -> bool {
+    let Some(expected_body) = (h.nsph as u64)
+        .checked_mul(48)
+        .and_then(|v| (h.ndark as u64).checked_mul(36).and_then(|d| v.checked_add(d)))
+        .and_then(|v| (h.nstar as u64).checked_mul(44).and_then(|s| v.checked_add(s)))
+    else {
+        return false;
+    };
+    expected_body.checked_add(32) == Some(total_len as u64)
+        || expected_body.checked_add(28) == Some(total_len as u64)
 }
 
 /// Sniff Tipsy 32-byte header, returning `(is_big_endian, TipsyHeader)` if valid.
@@ -1622,13 +1656,18 @@ pub fn sniff_tipsy_header(bytes: &[u8]) -> Option<(bool, TipsyHeader)> {
     if bytes.len() < 32 {
         return None;
     }
+    let gadget2 = is_gadget2_fortran_binary(bytes).is_some();
     if let Some(h) = read_tipsy_header_be(bytes) {
-        if tipsy_header_plausible(&h, bytes.len()) {
+        if tipsy_header_plausible(&h, bytes.len())
+            && (!gadget2 || tipsy_exact_length_match(&h, bytes.len()))
+        {
             return Some((true, h));
         }
     }
     if let Some(h) = read_tipsy_header_le(bytes) {
-        if tipsy_header_plausible(&h, bytes.len()) {
+        if tipsy_header_plausible(&h, bytes.len())
+            && (!gadget2 || tipsy_exact_length_match(&h, bytes.len()))
+        {
             return Some((false, h));
         }
     }
@@ -1924,6 +1963,10 @@ pub fn parse_tipsy_binary(
     } else {
         0.0
     };
+    let mut inferred_units = UnitConversionSpec::from_preset(UnitPreset::Tipsy);
+    if hdr.time >= 1e-6 && hdr.time <= 1.0 && hdr.time.is_finite() {
+        inferred_units.scale_factor_a = hdr.time;
+    }
 
     Ok(ParsedRawDataset {
         dataset_name: name.to_string(),
@@ -1950,12 +1993,15 @@ pub fn parse_tipsy_binary(
         num_star_particles: nstar,
         stars,
         native_snapshot: None,
-        inferred_units: UnitConversionSpec::from_preset(UnitPreset::Tipsy),
+        inferred_units,
         units_locked: false,
-        notes: vec![format!(
-            "Auto-detected {bo} Tipsy binary (time = {:.4}, nsph = {nsph}, ndark = {ndark}, nstar = {nstar}).",
-            hdr.time
-        )],
+        notes: vec![
+            format!(
+                "Auto-detected {bo} Tipsy binary (time = {:.4}, nsph = {nsph}, ndark = {ndark}, nstar = {nstar}).",
+                hdr.time
+            ),
+            "Warning: Tipsy binary header does not embed N-body system units (no sibling .param metadata); assuming physical kpc, Msun, km/s, g/cm^3, K.".into(),
+        ],
     })
 }
 
@@ -2591,7 +2637,9 @@ pub fn parse_astropy_ecsv(
     text: &str,
     name: &str,
 ) -> Result<ParsedRawDataset, UniversalImportError> {
+    let text = text.trim_start_matches('\u{feff}');
     let mut delimiter = ',';
+    let mut has_explicit_delimiter = false;
     let mut col_names: Vec<String> = Vec::new();
     let mut col_units: BTreeMap<String, String> = BTreeMap::new();
     let mut col_dtypes: BTreeMap<String, String> = BTreeMap::new();
@@ -2601,7 +2649,7 @@ pub fn parse_astropy_ecsv(
 
     let mut current_col: Option<String> = None;
     for line in text.lines() {
-        let trimmed = line.trim();
+        let trimmed = line.trim_start_matches('\u{feff}').trim();
         if trimmed.is_empty() {
             continue;
         }
@@ -2623,8 +2671,10 @@ pub fn parse_astropy_ecsv(
                 let d = rest.trim().trim_matches(['"', '\'']);
                 if d == "\\t" || d == "\t" {
                     delimiter = '\t';
+                    has_explicit_delimiter = true;
                 } else if let Some(ch) = d.chars().next() {
                     delimiter = ch;
+                    has_explicit_delimiter = true;
                 }
             } else if c.starts_with("- {") && c.ends_with('}') {
                 current_col = None;
@@ -2685,12 +2735,24 @@ pub fn parse_astropy_ecsv(
         return Err(UniversalImportError::EmptyDataset);
     }
 
+    if !has_explicit_delimiter {
+        let sample = data_lines[..data_lines.len().min(5)].join("\n");
+        if let Some(inferred) = detect_text_delimiter(&sample) {
+            delimiter = inferred;
+        }
+    }
+
     // First non-comment line in ECSV is the column header row; always map positional CSV cells
     // using the CSV header row names so YAML `datatype:` / CSV header order mismatches still
     // bind each column's values to the right name and YAML unit/datatype metadata.
     let header_cols: Vec<String> = split_row(data_lines[0], delimiter)
         .into_iter()
-        .map(|s| s.trim().trim_matches(['"', '\'']).to_string())
+        .map(|s| {
+            s.trim_start_matches('\u{feff}')
+                .trim()
+                .trim_matches(['"', '\''])
+                .to_string()
+        })
         .collect();
     if col_names.len() > MAX_TEXT_TABLE_COLUMNS {
         return Err(UniversalImportError::InvalidFormat(format!(
@@ -3848,6 +3910,7 @@ pub fn parse_delimited_table(
     text: &str,
     name: &str,
 ) -> Result<ParsedRawDataset, UniversalImportError> {
+    let text = text.trim_start_matches('\u{feff}');
     let delim = detect_text_delimiter(text).unwrap_or(',');
     let (columns, column_units, column_dtypes) = parse_raw_delimited_columns(text, Some(delim))?;
 
@@ -3900,9 +3963,10 @@ fn parse_raw_delimited_columns(
     text: &str,
     explicit_delim: Option<char>,
 ) -> Result<ParsedColumnsBundle, UniversalImportError> {
+    let text = text.trim_start_matches('\u{feff}');
     let lines: Vec<&str> = text
         .lines()
-        .map(str::trim)
+        .map(|l| l.trim_start_matches('\u{feff}').trim())
         .filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with('\\'))
         .collect();
     if lines.len() < 2 {
@@ -3914,7 +3978,7 @@ fn parse_raw_delimited_columns(
         let headers: Vec<String> = lines[0]
             .trim_matches('|')
             .split('|')
-            .map(|s| s.trim().to_string())
+            .map(|s| s.trim_start_matches('\u{feff}').trim().to_string())
             .filter(|s| !s.is_empty())
             .collect();
         let mut start_row = 1usize;
@@ -3988,7 +4052,12 @@ fn parse_raw_delimited_columns(
 
     let headers: Vec<String> = split_row(lines[0], delim)
         .into_iter()
-        .map(|s| s.trim().trim_matches(['"', '\'']).to_string())
+        .map(|s| {
+            s.trim_start_matches('\u{feff}')
+                .trim()
+                .trim_matches(['"', '\''])
+                .to_string()
+        })
         .filter(|s| !s.is_empty())
         .collect();
     if headers.is_empty() {
@@ -4134,8 +4203,13 @@ fn split_row(line: &str, delim: char) -> Vec<String> {
 }
 
 fn detect_ecsv_delimiter(text: &str) -> char {
+    let text = text.trim_start_matches('\u{feff}');
     for line in text.lines().take(20) {
-        if let Some(rest) = line.trim().strip_prefix("# delimiter:") {
+        if let Some(rest) = line
+            .trim_start_matches('\u{feff}')
+            .trim()
+            .strip_prefix("# delimiter:")
+        {
             let d = rest.trim().trim_matches(['"', '\'']);
             if d == "\\t" || d == "\t" {
                 return '\t';
@@ -4145,13 +4219,14 @@ fn detect_ecsv_delimiter(text: &str) -> char {
             }
         }
     }
-    ','
+    detect_text_delimiter(text).unwrap_or(',')
 }
 
 fn detect_text_delimiter(text: &str) -> Option<char> {
+    let text = text.trim_start_matches('\u{feff}');
     let sample_lines: Vec<&str> = text
         .lines()
-        .map(str::trim)
+        .map(|l| l.trim_start_matches('\u{feff}').trim())
         .filter(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with('\\'))
         .take(5)
         .collect();
@@ -4162,15 +4237,15 @@ fn detect_text_delimiter(text: &str) -> Option<char> {
         return Some('|');
     }
     for cand in [',', '\t', ';'] {
-        let c0 = sample_lines[0].matches(cand).count();
-        let c1 = sample_lines[1].matches(cand).count();
+        let c0 = split_row(sample_lines[0], cand).len();
+        let c1 = split_row(sample_lines[1], cand).len();
         if c0 >= 2 && c0 == c1 {
             return Some(cand);
         }
     }
-    if sample_lines[0].split_whitespace().count() >= 3
-        && sample_lines[1].split_whitespace().count() >= 3
-    {
+    let w0 = split_row(sample_lines[0], ' ').len();
+    let w1 = split_row(sample_lines[1], ' ').len();
+    if (w0 >= 3 && w1 >= 3) || (w0 == 2 && w1 == 2) {
         return Some(' ');
     }
     None
@@ -4182,20 +4257,19 @@ pub fn apply_inferred_units_from_strings(
     col_units: &BTreeMap<String, String>,
 ) {
     for (col_name, raw_unit) in col_units {
+        let clean_col = col_name.trim_start_matches('\u{feff}');
         let u = raw_unit.trim().to_ascii_lowercase().replace(' ', "");
-        let cl = col_name.to_ascii_lowercase();
+        let cl = clean_col.to_ascii_lowercase();
         let is_length_unit = matches!(
             u.as_str(),
             "mpc" | "megaparsec" | "kpc" | "kiloparsec" | "pc" | "parsec" | "cm"
         );
-        if col_name == "x"
-            || col_name == "y"
-            || col_name == "z"
-            || ((cl == "x" || cl == "y" || cl == "z") && is_length_unit)
+        if ((cl == "x" || cl == "y" || cl == "z") && is_length_unit)
             || cl.contains("pos")
             || cl.contains("coord")
             || cl.ends_with("_kpc")
             || cl.ends_with("_mpc")
+            || ((cl.contains("hsml") || cl.contains("smooth")) && is_length_unit)
         {
             if u == "mpc" || u == "megaparsec" {
                 units.length_unit = LengthUnit::Mpc;
@@ -4211,21 +4285,59 @@ pub fn apply_inferred_units_from_strings(
             || cl.starts_with("vz")
             || cl.contains("vel")
         {
-            if u.contains("cm/s") || u.contains("cms-1") || u.contains("cm*s**-1") {
+            if u.contains("cm/s")
+                || u.contains("cms-1")
+                || u.contains("cms**-1")
+                || u.contains("cms^-1")
+                || u.contains("cm*s**-1")
+                || u.contains("cm*s^-1")
+            {
                 units.velocity_unit = VelocityUnit::CmPerS;
-            } else if u.contains("km/s") || u.contains("kms-1") || u.contains("km*s**-1") {
+            } else if u.contains("km/s")
+                || u.contains("kms-1")
+                || u.contains("kms**-1")
+                || u.contains("kms^-1")
+                || u.contains("km*s**-1")
+                || u.contains("km*s^-1")
+            {
                 units.velocity_unit = VelocityUnit::KmPerS;
             }
-        } else if cl.contains("rho") || cl.contains("dens") || cl.contains("nh") {
-            if u.contains("g/cm") || u.contains("gcm-3") || u.contains("g*cm**-3") {
+        } else if cl.contains("rho")
+            || cl.contains("dens")
+            || cl.contains("nh")
+            || cl.contains("n_h")
+        {
+            let is_g_per_cm3 = u.starts_with("g/cm")
+                || u.starts_with("g*cm")
+                || u.starts_with("gcm**-3")
+                || u.starts_with("gcm^-3")
+                || u.starts_with("gcm-3")
+                || u == "gram/cm**3"
+                || u == "gram/cm^3"
+                || u == "gram/cm3";
+            let is_msun_per_kpc3 = (u.contains("msun") || u.contains("solmass") || u.contains("m_sun"))
+                && (u.contains("/kpc") || u.contains("kpc**-3") || u.contains("kpc^-3") || u.contains("kpc-3"));
+            if is_g_per_cm3 {
                 units.density_unit = DensityUnit::GPerCm3;
-            } else if u.contains("cm**-3") || u.contains("cm^-3") || u.contains("cm-3") || u == "1/cm3"
+            } else if is_msun_per_kpc3
+                && (u.contains("1e10") || u.contains("10^10") || u.contains("10**10"))
+            {
+                units.density_unit = DensityUnit::Msun1e10PerKpc3;
+            } else if is_msun_per_kpc3 {
+                units.density_unit = DensityUnit::MsunPerKpc3;
+            } else if u.contains("cm**-3")
+                || u.contains("cm^-3")
+                || u.contains("cm-3")
+                || u == "1/cm3"
+                || u == "1/cm**3"
+                || u == "1/cm^3"
             {
                 units.density_unit = DensityUnit::NhCm3;
-            } else if u.contains("msun/kpc") || u.contains("solmass/kpc") {
-                units.density_unit = DensityUnit::MsunPerKpc3;
             }
         } else if cl == "t"
+            || cl == "t_k"
+            || cl == "t_ev"
+            || cl == "t_gas"
             || cl.contains("temp")
             || cl.starts_with("u_")
             || cl == "u"
@@ -4235,20 +4347,35 @@ pub fn apply_inferred_units_from_strings(
                 units.thermal_unit = ThermalUnit::Kelvin;
             } else if u == "ev" {
                 units.thermal_unit = ThermalUnit::ElectronVolt;
-            } else if u.contains("erg/g") || u.contains("cm2/s2") || u.contains("cm**2/s**2") {
+            } else if u.contains("erg/g")
+                || u.contains("ergg**-1")
+                || u.contains("ergg^-1")
+                || u.contains("erg*g**-1")
+                || u.contains("erg*g^-1")
+                || u.contains("cm2/s2")
+                || u.contains("cm**2/s**2")
+                || u.contains("cm^2/s^2")
+            {
                 units.thermal_unit = ThermalUnit::SpecificInternalEnergyCgs;
-            } else if u.contains("(km/s)^2") || u.contains("km**2/s**2") || u.contains("km2/s2") {
+            } else if u.contains("(km/s)^2")
+                || u.contains("(km/s)**2")
+                || u.contains("km**2/s**2")
+                || u.contains("km^2/s^2")
+                || u.contains("km2/s2")
+                || u.contains("km**2s**-2")
+                || u.contains("km^2s^-2")
+            {
                 units.thermal_unit = ThermalUnit::SpecificInternalEnergyKms2;
             }
         } else if cl.contains("mass") || cl == "m" {
             if u == "g" || u == "gram" {
                 units.mass_unit = MassUnit::Gram;
-            } else if u.contains("1e10") {
+            } else if u.contains("1e10") || u.contains("10^10") || u.contains("10**10") {
                 units.mass_unit = MassUnit::Msun1e10;
             } else if u.contains("msun") || u.contains("solmass") || u.contains("m_sun") {
                 units.mass_unit = MassUnit::Msun;
             }
-        } else if col_name == "Z" || cl.contains("metal") || cl == "z_sun" || cl == "z_solar" {
+        } else if clean_col == "Z" || cl.contains("metal") || cl == "z_sun" || cl == "z_solar" {
             if u.contains("zsun") || u.contains("z_sun") || u.contains("solar") {
                 units.metallicity_unit = MetallicityUnit::ZSolar;
             } else if u.contains("dex") || u.contains("log") {
@@ -4256,10 +4383,15 @@ pub fn apply_inferred_units_from_strings(
             } else if u.contains("frac") || u == "dimensionless" {
                 units.metallicity_unit = MetallicityUnit::MassFraction;
             }
-        } else if cl.starts_with("bx") || cl.starts_with("by") || cl.starts_with("bz") {
+        } else if cl.starts_with("bx")
+            || cl.starts_with("by")
+            || cl.starts_with("bz")
+            || cl.contains("bfield")
+            || cl.contains("magnetic")
+        {
             if u == "g" || u == "gauss" {
                 units.bfield_unit = BFieldUnit::Gauss;
-            } else if u == "ug" || u == "microgauss" || u == "µg" {
+            } else if u == "ug" || u == "microgauss" || u == "µg" || u == "μg" {
                 units.bfield_unit = BFieldUnit::MicroGauss;
             }
         }
@@ -4962,6 +5094,12 @@ pub fn convert_to_gas_snapshot(
     let col_bz = get_col(&mapping.bz);
 
     let mut warnings = Vec::new();
+    if raw.detection.format == DatasetFormat::TipsyBinary && units.preset == UnitPreset::Tipsy {
+        warnings.push(
+            "Tipsy binary headers lack embedded N-body unit metadata (no sibling .param file); assuming physical kpc, Msun, km/s, g/cm^3, K."
+                .into(),
+        );
+    }
     let has_velocities = col_vx.is_some() && col_vy.is_some() && col_vz.is_some();
     if !has_velocities {
         warnings.push("Velocity columns not mapped; defaulting (vx, vy, vz) = 0 km/s.".into());
@@ -5564,7 +5702,7 @@ pub fn parse_dataset_bytes(
             let text = std::str::from_utf8(bytes).map_err(|_| {
                 UniversalImportError::InvalidFormat("RAMSES text payload is not valid UTF-8".into())
             })?;
-            parse_ramses_dataset(text, label)
+            parse_ramses_dataset(text.trim_start_matches('\u{feff}'), label)
         }
         DatasetFormat::EnzoAmr => {
             if bytes.starts_with(HDF5_MAGIC) {
@@ -5575,7 +5713,7 @@ pub fn parse_dataset_bytes(
             let text = std::str::from_utf8(bytes).map_err(|_| {
                 UniversalImportError::InvalidFormat("Enzo text payload is not valid UTF-8".into())
             })?;
-            parse_enzo_dataset(text, label)
+            parse_enzo_dataset(text.trim_start_matches('\u{feff}'), label)
         }
         DatasetFormat::AstropyEcsv => {
             let text = std::str::from_utf8(bytes).map_err(|_| {
@@ -5585,6 +5723,7 @@ pub fn parse_dataset_bytes(
         }
         DatasetFormat::SwiftHdf5 | DatasetFormat::Gadget4Arepo => {
             if let Ok(text) = std::str::from_utf8(bytes) {
+                let text = text.trim_start_matches('\u{feff}');
                 if text.trim_start().starts_with('{') {
                     return parse_gadget_swift_json(text, label);
                 }
@@ -8758,6 +8897,354 @@ label,x,y,z,n_H,T_K
         let hoisted = HoistedUnitFactors::from_spec(&bad_spec);
         assert!(hoisted.length_scale.is_finite() && hoisted.length_scale > 0.0);
         assert!(hoisted.mass_scale.is_finite() && hoisted.mass_scale > 0.0);
+    }
+
+    #[test]
+    fn test_inferred_units_for_nh_tk_space_cgs_and_1e10_msun_kpc3() {
+        // 1. ECSV using HaloSight canonical n_H with space-separated `g cm**-3` and T_K with `eV`
+        let ecsv_cgs = "\
+# %ECSV 1.0
+# ---
+# datatype:
+# - {name: x, unit: kpc, datatype: float64}
+# - {name: y, unit: kpc, datatype: float64}
+# - {name: z, unit: kpc, datatype: float64}
+# - {name: n_H, unit: 'g cm**-3', datatype: float64}
+# - {name: T_K, unit: eV, datatype: float64}
+# - {name: hsml, unit: kpc, datatype: float64}
+x,y,z,n_H,T_K,hsml
+-10.0,5.0,-2.0,2.203e-24,1.5,1.2
+";
+        let raw_cgs = parse_dataset_bytes(ecsv_cgs.as_bytes(), Some("nh_cgs_ev.ecsv")).unwrap();
+        assert_eq!(raw_cgs.inferred_units.density_unit, DensityUnit::GPerCm3);
+        assert_eq!(raw_cgs.inferred_units.thermal_unit, ThermalUnit::ElectronVolt);
+        let rep_cgs = inspect_parsed_dataset(&raw_cgs, None, None).unwrap();
+        let (snap_cgs, _) =
+            convert_to_gas_snapshot(&raw_cgs, &rep_cgs.suggested_mapping, &rep_cgs.suggested_units, None)
+                .unwrap();
+        let expected_nh = rho_cgs_to_nh_cm3(2.203e-24, DEFAULT_XH);
+        assert_rel_close(snap_cgs.nh_cm3[0] as f64, expected_nh, 1e-5, "n_H g cm**-3 -> cm^-3");
+        assert_rel_close(snap_cgs.temp_k[0] as f64, 1.5 * KELVIN_PER_EV, 1e-5, "T_K eV -> K");
+
+        // 2. IPAC table using n_H in `1e10 Msun / kpc**3` and T_K in `erg/g`
+        let ipac = "\
+\\comment IPAC table with 1e10 Msun / kpc**3 and erg/g
+|   x   |   y   |   z   |        n_H        |     T_K     |
+|double |double |double |      double       |   double    |
+|  kpc  |  kpc  |  kpc  | 1e10 Msun / kpc**3|    erg/g    |
+| null  | null  | null  |       null        |    null     |
+ -5.0    4.0     3.0     1.0e-4              2.0e12
+";
+        let raw_ipac = parse_dataset_bytes(ipac.as_bytes(), Some("clouds.ipac")).unwrap();
+        assert_eq!(raw_ipac.inferred_units.density_unit, DensityUnit::Msun1e10PerKpc3);
+        assert_eq!(
+            raw_ipac.inferred_units.thermal_unit,
+            ThermalUnit::SpecificInternalEnergyCgs
+        );
+        let rep_ipac = inspect_parsed_dataset(&raw_ipac, None, None).unwrap();
+        let (snap_ipac, _) = convert_to_gas_snapshot(
+            &raw_ipac,
+            &rep_ipac.suggested_mapping,
+            &rep_ipac.suggested_units,
+            None,
+        )
+        .unwrap();
+        let expected_nh_ipac =
+            rho_cgs_to_nh_cm3(1.0e-4 * 1.0e10 * MSUN_G / (KPC_CM * KPC_CM * KPC_CM), DEFAULT_XH);
+        let expected_t_ipac =
+            internal_energy_to_temp_k(2.0e12, DEFAULT_GAMMA, DEFAULT_MU_IONIZED);
+        assert_rel_close(
+            snap_ipac.nh_cm3[0] as f64,
+            expected_nh_ipac,
+            1e-5,
+            "n_H 1e10 Msun/kpc**3 -> cm^-3",
+        );
+        assert_rel_close(
+            snap_ipac.temp_k[0] as f64,
+            expected_t_ipac,
+            1e-5,
+            "T_K erg/g -> K",
+        );
+
+        // 3. Length-less `z` (e.g. dimensionless redshift) must not override coordinate length unit
+        let mut units = UnitConversionSpec::from_preset(UnitPreset::AstroKpcMsunKms);
+        let mut col_units = BTreeMap::new();
+        col_units.insert("x".into(), "Mpc".into());
+        col_units.insert("z".into(), "dimensionless".into());
+        col_units.insert("hsml".into(), "Mpc".into());
+        apply_inferred_units_from_strings(&mut units, &col_units);
+        assert_eq!(units.length_unit, LengthUnit::Mpc);
+    }
+
+    #[test]
+    fn test_utf8_bom_stripped_for_ecsv_ipac_csv_and_tsv() {
+        let bom = "\u{feff}";
+
+        // 1. BOM-prefixed ECSV
+        let ecsv = format!(
+            "{bom}# %ECSV 1.0\n# ---\n# datatype:\n# - {{name: x, unit: kpc, datatype: float64}}\n# - {{name: y, unit: kpc, datatype: float64}}\n# - {{name: z, unit: kpc, datatype: float64}}\n# - {{name: n_H, unit: cm**-3, datatype: float64}}\n# - {{name: T_K, unit: K, datatype: float64}}\nx,y,z,n_H,T_K\n-10,20,-5,0.05,12000\n"
+        );
+        let raw_ecsv = parse_dataset_bytes(ecsv.as_bytes(), Some("bom.ecsv")).unwrap();
+        let rep_ecsv = inspect_parsed_dataset(&raw_ecsv, None, None).unwrap();
+        let (snap_ecsv, _) = convert_to_gas_snapshot(
+            &raw_ecsv,
+            &rep_ecsv.suggested_mapping,
+            &rep_ecsv.suggested_units,
+            None,
+        )
+        .unwrap();
+        assert_rel_close(snap_ecsv.x_kpc[0] as f64, -10.0, 1e-5, "BOM ECSV x_kpc");
+        assert_rel_close(snap_ecsv.nh_cm3[0] as f64, 0.05, 1e-5, "BOM ECSV n_H");
+
+        // 2. BOM-prefixed IPAC with \ comments and |...| headers
+        let ipac = format!(
+            "{bom}\\ IPAC catalog exported with UTF-8 BOM\n|  x  |  y  |  z  |  n_H  |  T_K  |\n|double|double|double|double|double|\n| kpc | kpc | kpc | cm**-3 |  K  |\n -8.0  12.0  4.0  0.02  25000.0\n"
+        );
+        let raw_ipac = parse_dataset_bytes(ipac.as_bytes(), Some("bom.tbl")).unwrap();
+        let rep_ipac = inspect_parsed_dataset(&raw_ipac, None, None).unwrap();
+        let (snap_ipac, _) = convert_to_gas_snapshot(
+            &raw_ipac,
+            &rep_ipac.suggested_mapping,
+            &rep_ipac.suggested_units,
+            None,
+        )
+        .unwrap();
+        assert_rel_close(snap_ipac.x_kpc[0] as f64, -8.0, 1e-5, "BOM IPAC x_kpc");
+        assert_rel_close(snap_ipac.temp_k[0] as f64, 25000.0, 1e-5, "BOM IPAC T_K");
+
+        // 3. BOM-prefixed CSV and TSV (first column `x` must not become `\u{feff}x`)
+        let csv = format!("{bom}x,y,z,n_H,T_K\n-5.0,6.0,7.0,0.03,18000\n");
+        let raw_csv = parse_dataset_bytes(csv.as_bytes(), Some("bom.csv")).unwrap();
+        let rep_csv = inspect_parsed_dataset(&raw_csv, None, None).unwrap();
+        assert_eq!(rep_csv.suggested_mapping.x.as_deref(), Some("x"));
+        let (snap_csv, _) = convert_to_gas_snapshot(
+            &raw_csv,
+            &rep_csv.suggested_mapping,
+            &rep_csv.suggested_units,
+            None,
+        )
+        .unwrap();
+        assert_rel_close(snap_csv.x_kpc[0] as f64, -5.0, 1e-5, "BOM CSV x_kpc");
+
+        let tsv = format!("{bom}x\ty\tz\tn_H\tT_K\n-3.0\t4.0\t5.0\t0.04\t22000\n");
+        let raw_tsv = parse_dataset_bytes(tsv.as_bytes(), Some("bom.tsv")).unwrap();
+        let rep_tsv = inspect_parsed_dataset(&raw_tsv, None, None).unwrap();
+        assert_eq!(rep_tsv.suggested_mapping.x.as_deref(), Some("x"));
+        let (snap_tsv, _) = convert_to_gas_snapshot(
+            &raw_tsv,
+            &rep_tsv.suggested_mapping,
+            &rep_tsv.suggested_units,
+            None,
+        )
+        .unwrap();
+        assert_rel_close(snap_tsv.x_kpc[0] as f64, -3.0, 1e-5, "BOM TSV x_kpc");
+    }
+
+    #[test]
+    fn test_format_and_delimiter_detection_info_prefix_two_col_tsv_and_quoted_csv() {
+        // 1. Filenames containing `info_` with tabular extensions must not misroute to RAMSES
+        let csv = "x,y,z,n_H,T_K\n-10.0,5.0,2.0,0.01,15000.0\n";
+        let det_csv = detect_dataset_format(Some("halo_info_catalog.csv"), csv.as_bytes());
+        assert_eq!(det_csv.format, DatasetFormat::TabularCsvTsv);
+        let raw_info = parse_dataset_bytes(csv.as_bytes(), Some("halo_info_catalog.csv")).unwrap();
+        assert_eq!(raw_info.columns["x"], vec![-10.0]);
+
+        let tsv_info = "x\ty\tz\tn_H\tT_K\n-10.0\t5.0\t2.0\t0.01\t15000.0\n";
+        let det_tsv_info =
+            detect_dataset_format(Some("cgm_info_table.tsv"), tsv_info.as_bytes());
+        assert_eq!(det_tsv_info.format, DatasetFormat::TabularCsvTsv);
+
+        // 2. Two-column TSV and semicolon tables must detect `\t` and `;` instead of falling back to `,`
+        let two_tsv = "x\ty\n1.5\t2.5\n3.5\t4.5\n";
+        let det_2tsv = detect_dataset_format(Some("pairs.tsv"), two_tsv.as_bytes());
+        assert_eq!(det_2tsv.format, DatasetFormat::TabularCsvTsv);
+        assert_eq!(det_2tsv.delimiter.as_deref(), Some("\t"));
+        let raw_2tsv = parse_delimited_table(two_tsv, "pairs.tsv").unwrap();
+        assert_eq!(raw_2tsv.columns["x"], vec![1.5, 3.5]);
+        assert_eq!(raw_2tsv.columns["y"], vec![2.5, 4.5]);
+
+        let two_semi = "x;y\n10.0;20.0\n30.0;40.0\n";
+        let det_2semi = detect_dataset_format(Some("pairs.csv"), two_semi.as_bytes());
+        assert_eq!(det_2semi.delimiter.as_deref(), Some(";"));
+        let raw_2semi = parse_delimited_table(two_semi, "pairs.csv").unwrap();
+        assert_eq!(raw_2semi.columns["x"], vec![10.0, 30.0]);
+        assert_eq!(raw_2semi.columns["y"], vec![20.0, 40.0]);
+
+        // 3. Quoted-comma CSV with spaces in headers and quoted fields must detect `,`, not `' '`
+        let quoted_spaced = "\
+\"Halo Name\", \"x [kpc]\", \"y [kpc]\", \"z [kpc]\", \"n_H [cm**-3]\", \"T_K [K]\"
+\"halo, A\", -12.0, 8.0, 4.0, 0.02, 18000.0
+\"halo, B\", 15.0, -6.0, 3.0, 0.005, 350000.0
+";
+        let det_q = detect_dataset_format(Some("halos.csv"), quoted_spaced.as_bytes());
+        assert_eq!(det_q.delimiter.as_deref(), Some(","));
+        let raw_q = parse_dataset_bytes(quoted_spaced.as_bytes(), Some("halos.csv")).unwrap();
+        assert_eq!(raw_q.columns["x"], vec![-12.0, 15.0]);
+        assert_eq!(raw_q.columns["T_K"], vec![18000.0, 350000.0]);
+    }
+
+    #[test]
+    fn test_tipsy_warnings_scale_factor_truncation_nsph0_unpadded28_and_space_ecsv_paths() {
+        // 1. Tipsy default-unit warnings + hdr.time scale factor propagation
+        let hdr = TipsyHeader {
+            time: 0.5,
+            nbodies: 1,
+            ndim: 3,
+            nsph: 1,
+            ndark: 0,
+            nstar: 0,
+            pad: 0,
+        };
+        let gas = vec![TipsyGasParticle {
+            mass: 1.0e5,
+            pos: [-5.0, 3.0, 2.0],
+            vel: [10.0, -10.0, 5.0],
+            rho: 1.0e-25,
+            temp: 2.0e4,
+            hsmooth: 1.0,
+            metals: DEFAULT_SOLAR_Z as f32,
+            phi: 0.0,
+        }];
+        let bin = write_tipsy_binary(&hdr, &gas, &[], &[], true).unwrap();
+        let raw_tipsy = parse_dataset_bytes(&bin, Some("dwarf.tipsy")).unwrap();
+        assert_rel_close(raw_tipsy.inferred_units.scale_factor_a, 0.5, 1e-12, "tipsy scale_factor_a");
+        assert!(
+            raw_tipsy.notes.iter().any(|n| n.contains("does not embed N-body system units")),
+            "expected default-unit note, got {:?}",
+            raw_tipsy.notes
+        );
+        let rep_tipsy = inspect_parsed_dataset(&raw_tipsy, None, None).unwrap();
+        assert!(
+            rep_tipsy
+                .diagnostics
+                .warnings
+                .iter()
+                .any(|w| w.contains("lack embedded N-body unit metadata")),
+            "expected default-unit warning in diagnostics, got {:?}",
+            rep_tipsy.diagnostics.warnings
+        );
+
+        // 2. Truncated >1024 B Tipsy binary must detect as TipsyBinary and report truncation
+        let hdr_trunc = TipsyHeader {
+            time: 1.0,
+            nbodies: 100,
+            ndim: 3,
+            nsph: 100,
+            ndark: 0,
+            nstar: 0,
+            pad: 0,
+        };
+        let full_100 = write_tipsy_binary(
+            &hdr_trunc,
+            &vec![gas[0]; 100],
+            &[],
+            &[],
+            true,
+        )
+        .unwrap();
+        let truncated_2048 = &full_100[..2048];
+        let det_trunc = detect_dataset_format(Some("trunc.tipsy"), truncated_2048);
+        assert_eq!(det_trunc.format, DatasetFormat::TipsyBinary);
+        let err_trunc = parse_dataset_bytes(truncated_2048, Some("trunc.tipsy")).unwrap_err();
+        assert!(
+            err_trunc.to_string().contains("Tipsy payload truncated"),
+            "unexpected truncation error: {err_trunc}"
+        );
+
+        // 3. Tipsy nsph == 0 -> EmptyDataset
+        let hdr_zero = TipsyHeader {
+            time: 1.0,
+            nbodies: 1,
+            ndim: 3,
+            nsph: 0,
+            ndark: 1,
+            nstar: 0,
+            pad: 0,
+        };
+        let dm_only = write_tipsy_binary(
+            &hdr_zero,
+            &[],
+            &[TipsyDarkParticle {
+                mass: 1e6,
+                pos: [1.0, 2.0, 3.0],
+                vel: [0.0, 0.0, 0.0],
+                eps: 0.1,
+                phi: 0.0,
+            }],
+            &[],
+            false,
+        )
+        .unwrap();
+        let err_zero = parse_dataset_bytes(&dm_only, Some("dm_only.std")).unwrap_err();
+        assert!(matches!(err_zero, UniversalImportError::EmptyDataset));
+
+        // 4. 28-byte unpadded Tipsy header (bytes 28..32 omitted)
+        let mut unpadded_28 = Vec::with_capacity(28 + 48);
+        unpadded_28.extend_from_slice(&bin[..28]);
+        unpadded_28.extend_from_slice(&bin[32..]);
+        assert_eq!(unpadded_28.len(), 28 + 48);
+        let raw_28 = parse_dataset_bytes(&unpadded_28, Some("unpadded.std")).unwrap();
+        assert_rel_close(raw_28.columns["x"][0], -5.0, 1e-5, "28-byte Tipsy x");
+
+        // 5. Space-delimited ECSV (both explicit `# delimiter: ' '` and implicit space delimiter)
+        let space_ecsv = "\
+# %ECSV 1.0
+# ---
+# datatype:
+# - {name: x, unit: kpc, datatype: float64}
+# - {name: y, unit: kpc, datatype: float64}
+# - {name: z, unit: kpc, datatype: float64}
+# - {name: n_H, unit: cm**-3, datatype: float64}
+# - {name: T_K, unit: K, datatype: float64}
+# delimiter: ' '
+x y z n_H T_K
+-4.0 8.0 -2.0 0.015 32000.0
+";
+        let raw_space = parse_dataset_bytes(space_ecsv.as_bytes(), Some("space.ecsv")).unwrap();
+        assert_eq!(raw_space.columns["x"], vec![-4.0]);
+        assert_eq!(raw_space.columns["T_K"], vec![32000.0]);
+
+        let implicit_space_ecsv = space_ecsv.replace("# delimiter: ' '\n", "");
+        let raw_imp_space =
+            parse_dataset_bytes(implicit_space_ecsv.as_bytes(), Some("imp_space.ecsv")).unwrap();
+        assert_eq!(raw_imp_space.columns["x"], vec![-4.0]);
+        assert_eq!(raw_imp_space.columns["n_H"], vec![0.015]);
+
+        // 6. parse_dataset_path on .tipsy, .std, .ecsv, and .ipac
+        let dir = std::env::temp_dir().join(format!("cgs-r24-paths-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let p_tipsy = dir.join("halo.tipsy");
+        let p_std = dir.join("halo.std");
+        let p_ecsv = dir.join("clouds.ecsv");
+        let p_ipac = dir.join("clouds.ipac");
+        std::fs::write(&p_tipsy, &bin).unwrap();
+        std::fs::write(&p_std, &unpadded_28).unwrap();
+        std::fs::write(&p_ecsv, space_ecsv).unwrap();
+        std::fs::write(
+            &p_ipac,
+            "\\ IRSA test\n| x | y | z | n_H | T_K |\n|double|double|double|double|double|\n| kpc | kpc | kpc | cm**-3 | K |\n| null | null | null | null | null |\n -2.0 3.0 4.0 0.02 15000.0\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            parse_dataset_path(&p_tipsy).unwrap().detection.format,
+            DatasetFormat::TipsyBinary
+        );
+        assert_eq!(
+            parse_dataset_path(&p_std).unwrap().detection.format,
+            DatasetFormat::TipsyBinary
+        );
+        assert_eq!(
+            parse_dataset_path(&p_ecsv).unwrap().detection.format,
+            DatasetFormat::AstropyEcsv
+        );
+        assert_eq!(
+            parse_dataset_path(&p_ipac).unwrap().detection.format,
+            DatasetFormat::TabularCsvTsv
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

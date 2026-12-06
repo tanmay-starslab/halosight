@@ -467,10 +467,22 @@ export function buildDeepLink(viewer) {
   if (typeof viewer.getDeepLink === "function") return viewer.getDeepLink();
   const snap = typeof viewer.getSceneSnapshot === "function" ? viewer.getSceneSnapshot() : {};
   const loc = typeof location !== "undefined" ? location : {origin: "https://galaxies.tanmaysingh.uk", pathname: "/tng50/", search: "", hash: ""};
-  const parts = String(loc.search || "").replace(/^\?/, "").split("&").filter(x => x && !/^(cam|pv|tf)=/.test(x));
+  const parts = String(loc.search || "").replace(/^\?/, "").split("&").filter(x => x && !/^(cam|pv|tf|proj|fov|oz|ot)=/.test(x));
   if (snap.camera) {
     const c = snap.camera.position || [0, 0, 520], u = snap.camera.up || [0, 1, 0];
     parts.push("cam=" + [...c, ...u].map(r2).join(","));
+    if (snap.camera.projection === "ortho") {
+      parts.push("proj=ortho");
+      if (Number.isFinite(+snap.camera.orthoZoom) && Math.abs(+snap.camera.orthoZoom - 1) > 1e-4) {
+        parts.push("oz=" + (+(+snap.camera.orthoZoom).toFixed(4)));
+      }
+      if (Number.isFinite(+snap.camera.orthoTop) && +snap.camera.orthoTop > 0) {
+        parts.push("ot=" + (+(+snap.camera.orthoTop).toFixed(4)));
+      }
+    }
+    if (Number.isFinite(+snap.camera.fov) && Math.round(+snap.camera.fov) !== 22) {
+      parts.push("fov=" + Math.round(+snap.camera.fov));
+    }
   }
   if (snap.pivot && Math.hypot(snap.pivot[0], snap.pivot[1], snap.pivot[2]) > 0.5) {
     parts.push("pv=" + snap.pivot.map(x => Math.round(x * 10) / 10).join(","));
@@ -481,6 +493,39 @@ export function buildDeepLink(viewer) {
   const q = parts.join("&");
   const hash = loc.hash || "#tab=3d";
   return `${loc.origin || ""}${loc.pathname || "/tng50/"}${q ? "?" + q : ""}${hash.includes("tab=3d") ? hash : (hash ? hash + "&tab=3d" : "#tab=3d")}`;
+}
+
+function isOrthoCamera(cam) {
+  return Boolean(cam && (cam.isOrthographicCamera || !Number.isFinite(cam.fov)));
+}
+
+function getCameraViewHeightKpc(cam, target, fallbackSnapCam) {
+  const tgt = target || {x: 0, y: 0, z: 0};
+  const tx = Array.isArray(tgt) ? (tgt[0] || 0) : (tgt.x || 0);
+  const ty = Array.isArray(tgt) ? (tgt[1] || 0) : (tgt.y || 0);
+  const tz = Array.isArray(tgt) ? (tgt[2] || 0) : (tgt.z || 0);
+  const pos = cam?.position || fallbackSnapCam?.position;
+  const px = Array.isArray(pos) ? (pos[0] || 0) : (pos?.x ?? 0);
+  const py = Array.isArray(pos) ? (pos[1] || 0) : (pos?.y ?? 0);
+  const pz = Array.isArray(pos) ? (pos[2] || 0) : (pos?.z ?? 520);
+  const d = Math.hypot(px - tx, py - ty, pz - tz);
+  if (isOrthoCamera(cam)) {
+    const top = Number(cam.top);
+    const bottom = Number(cam.bottom);
+    const zoom = Math.max(1e-6, Number(cam.zoom) || 1);
+    const span = Number.isFinite(top) && Number.isFinite(bottom) && Math.abs(top - bottom) > 1e-12
+      ? Math.abs(top - bottom)
+      : 200;
+    return {d, fovH: span / zoom, isOrtho: true, fovDeg: null};
+  }
+  if (!cam && fallbackSnapCam?.projection === "ortho" && Number.isFinite(+fallbackSnapCam.orthoTop)) {
+    const zoom = Math.max(1e-6, Number(fallbackSnapCam.orthoZoom) || 1);
+    return {d, fovH: (2 * Math.abs(+fallbackSnapCam.orthoTop)) / zoom, isOrtho: true, fovDeg: null};
+  }
+  const fovDeg = Number.isFinite(cam?.fov) && cam.fov > 0
+    ? cam.fov
+    : (Number.isFinite(+fallbackSnapCam?.fov) && +fallbackSnapCam.fov > 0 ? +fallbackSnapCam.fov : 22);
+  return {d, fovH: 2 * d * Math.tan((fovDeg * Math.PI) / 360), isOrtho: false, fovDeg};
 }
 
 export function getFieldTexInfo(species, mode, weight = "nH", emisLine = "Ha_6563") {
@@ -569,12 +614,12 @@ export function buildLatexCaption(viewer) {
   const info = getLegendInfo(viewer);
   const fTex = getFieldTexInfo(m.species, m.mode, m.snap.weight || "nH", viewer.emissionLine || m.snap.emissionLine || "Ha_6563");
   const cam = m.snap.camera || {position: [0, 0, 520], target: [0, 0, 0]};
-  const dist = Math.round(Math.hypot(
-    (cam.position?.[0] || 0) - (cam.target?.[0] || 0),
-    (cam.position?.[1] || 0) - (cam.target?.[1] || 0),
-    (cam.position?.[2] || 0) - (cam.target?.[2] || 0)
-  ));
-  const fovKpc = +(2 * dist * Math.tan((viewer.camera?.fov || 22) * Math.PI / 360)).toFixed(1);
+  const {fovH} = viewer.camera
+    ? getCameraViewHeightKpc(viewer.camera, viewer.controls?.target ?? cam.target, cam)
+    : (typeof viewer.hVis === "function"
+      ? {fovH: 2 * viewer.hVis()}
+      : getCameraViewHeightKpc(null, cam.target, cam));
+  const fovKpc = +fovH.toFixed(1);
   const fovStr = fovKpc < 2 ? `${Math.round(fovKpc * 1000)}\\,\\mathrm{pc}` : `${Math.round(fovKpc)}\\,\\mathrm{kpc}`;
   const starsNote = viewer.stars ? `, composited with $g, r, i$ asinh stellar light${m.snap.layers?.dust !== false ? ` and 3D ${m.dustLawName} dust attenuation` : ""}` : "";
   const sel = m.snap.selectedSightline ? `, with sightline \\texttt{${String(m.snap.selectedSightline).replace(/_/g, "\\_")}} highlighted` : "";
@@ -589,12 +634,11 @@ export function buildFigureVisualCaption(viewer) {
   const info = getLegendInfo(viewer);
   const fTex = getFieldTexInfo(m.species, m.mode, m.snap.weight || "nH", viewer.emissionLine || m.snap.emissionLine || "Ha_6563");
   const cam = m.snap.camera || {position: [0, 0, 520], target: [0, 0, 0]};
-  const dist = Math.hypot(
-    (cam.position?.[0] || 0) - (cam.target?.[0] || 0),
-    (cam.position?.[1] || 0) - (cam.target?.[1] || 0),
-    (cam.position?.[2] || 0) - (cam.target?.[2] || 0)
-  );
-  const fovKpc = 2 * dist * Math.tan((viewer.camera?.fov || 22) * Math.PI / 360);
+  const {fovH: fovKpc} = viewer.camera
+    ? getCameraViewHeightKpc(viewer.camera, viewer.controls?.target ?? cam.target, cam)
+    : (typeof viewer.hVis === "function"
+      ? {fovH: 2 * viewer.hVis()}
+      : getCameraViewHeightKpc(null, cam.target, cam));
   const fovStr = fovKpc < 2 ? `${Math.round(fovKpc * 1000)} pc` : `${Math.round(fovKpc)} kpc`;
   const starsNote = viewer.stars ? `, with $g, r, i$ stellar composite${m.snap.layers?.dust !== false ? ` and 3D dust (${m.dustLawShort})` : ""}` : "";
   const sel = m.snap.selectedSightline ? `; selected ray ${m.snap.selectedSightline}` : "";
@@ -695,9 +739,7 @@ export function getLegendInfo(viewer) {
 export function getScaleInfo(viewer, widthPx, heightPx) {
   const cam = viewer.camera;
   const tgt = viewer.controls?.target || {x: 0, y: 0, z: 0};
-  const d = cam?.position ? cam.position.distanceTo(tgt) : 520;
-  const fovDeg = cam?.fov || 22;
-  const fovH = 2 * d * Math.tan((fovDeg * Math.PI) / 360);
+  const {d, fovH} = getCameraViewHeightKpc(cam, tgt);
   const aspect = (widthPx || 600) / Math.max(1, heightPx || 600);
   const fovW = fovH * aspect;
   const pxPerKpc = (heightPx || 600) / Math.max(1e-12, fovH);
@@ -782,18 +824,36 @@ export function projectVisibleSightlines(viewer, width, height) {
     (linesMode === "selected" && e.id === selId)
   );
 
-  const v = new T.Vector3();
-  const projectPt = pt => {
-    v.set(pt[0], pt[1], pt[2]).applyMatrix4(cam.matrixWorldInverse);
-    if (v.z > -cam.near) return null;
-    v.applyMatrix4(cam.projectionMatrix);
-    return [((v.x + 1) / 2) * width, ((1 - v.y) / 2) * height];
+  const v0 = new T.Vector3();
+  const v1 = new T.Vector3();
+  const isOrtho = isOrthoCamera(cam);
+  const zNear = -Math.max(cam.near || 1e-4, 1e-4);
+  const clipAndProject = (p0, p1) => {
+    v0.set(p0[0], p0[1], p0[2]).applyMatrix4(cam.matrixWorldInverse);
+    v1.set(p1[0], p1[1], p1[2]).applyMatrix4(cam.matrixWorldInverse);
+    if (!isOrtho) {
+      if (v0.z > zNear && v1.z > zNear) return null;
+      if (v0.z > zNear) {
+        const t = (zNear - v0.z) / (v1.z - v0.z);
+        v0.lerp(v1, t);
+      } else if (v1.z > zNear) {
+        const t = (zNear - v1.z) / (v0.z - v1.z);
+        v1.lerp(v0, t);
+      }
+    }
+    v0.applyMatrix4(cam.projectionMatrix);
+    v1.applyMatrix4(cam.projectionMatrix);
+    return [
+      [((v0.x + 1) / 2) * width, ((1 - v0.y) / 2) * height],
+      [((v1.x + 1) / 2) * width, ((1 - v1.y) / 2) * height],
+    ];
   };
 
   const out = [];
   for (const e of filtered) {
-    const a = projectPt(e.p0), b = projectPt(e.p1);
-    if (!a || !b) continue;
+    const seg = clipAndProject(e.p0, e.p1);
+    if (!seg) continue;
+    const [a, b] = seg;
     const kind = e.orientation === "custom" || e.kind === "endpoints" ? "custom" : e.source === "generated" ? "generated" : "library";
     const color = e.id === selId ? "#e9eef4" : kind === "custom" ? "#f39a5c" : kind === "generated" ? "#7db2f0" : "#8d97a6";
     out.push({
@@ -848,7 +908,10 @@ export async function renderHighDPI(viewer, opts = {}) {
   if (typeof viewer.drawNow === "function") viewer.drawNow();
 
   const cam = viewer.camera;
+  const isOrtho = isOrthoCamera(cam);
   const oldAspect = cam.aspect;
+  const oldLeft = cam.left;
+  const oldRight = cam.right;
   const oldPxAng = U.uPxAng.value;
   const oldSpv = U.uSpv.value;
   const oldExact = U.uExact.value;
@@ -866,10 +929,12 @@ export async function renderHighDPI(viewer, opts = {}) {
     const rt = new T.WebGLRenderTarget(W, H, rtOpts);
     U.uBg.value.set(bgVec[0], bgVec[1], bgVec[2]);
     U.uExact.value = 1;
-    const dT = cam.position.distanceTo(viewer.controls?.target || new T.Vector3());
-    const hVis = dT * Math.tan((cam.fov * Math.PI) / 360);
+    const {fovH} = getCameraViewHeightKpc(cam, viewer.controls?.target || new T.Vector3());
+    const hVis = fovH * 0.5;
     U.uSpv.value = hVis < 30 ? 2.0 : 1.0;
-    U.uPxAng.value = (2 * Math.tan((cam.fov * Math.PI) / 360)) / Math.max(H, 1);
+    U.uPxAng.value = isOrtho
+      ? fovH / Math.max(H, 1)
+      : (2 * Math.tan(((Number.isFinite(cam.fov) ? cam.fov : 22) * Math.PI) / 360)) / Math.max(H, 1);
 
     renderer.setRenderTarget(rt);
     renderer.setClearColor(new T.Color(bgVec[0], bgVec[1], bgVec[2]), 1);
@@ -924,7 +989,13 @@ export async function renderHighDPI(viewer, opts = {}) {
 
   let outPixels;
   try {
-    cam.aspect = W / H;
+    if (isOrtho) {
+      const oHalf = Math.abs((cam.top ?? 100) - (cam.bottom ?? -100)) * 0.5 || 100;
+      cam.left = -oHalf * (W / H);
+      cam.right = oHalf * (W / H);
+    } else {
+      cam.aspect = W / H;
+    }
     cam.updateProjectionMatrix();
 
     if (!transparent) {
@@ -951,7 +1022,12 @@ export async function renderHighDPI(viewer, opts = {}) {
       }
     }
   } finally {
-    cam.aspect = oldAspect;
+    if (isOrtho) {
+      cam.left = oldLeft;
+      cam.right = oldRight;
+    } else {
+      cam.aspect = oldAspect;
+    }
     cam.updateProjectionMatrix();
     U.uPxAng.value = oldPxAng;
     U.uSpv.value = oldSpv;
