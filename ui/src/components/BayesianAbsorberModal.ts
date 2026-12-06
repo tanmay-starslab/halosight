@@ -8,7 +8,7 @@ import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 export type ObsCensorFlag = 'detection' | 'upper_limit' | 'lower_limit';
 export type AbsorberModelKind = 'single_phase_pie' | 'two_phase_pie_cie' | 'pure_cie';
 export type BayesianTabId = 'corner' | 'predictive' | 'evidence' | 'chains';
@@ -613,8 +613,8 @@ export class BayesianAbsorberModal {
                     <th style="width:22%;">Ion</th>
                     <th style="width:22%;">${formatMathHtml('log N')}</th>
                     <th style="width:20%;">${formatMathHtml('σ')}</th>
-                    <th style="width:29%;">Flag</th>
-                    <th style="width:7%;"></th>
+                    <th style="width:27%;">Flag</th>
+                    <th style="width:28px;"><span class="sr-only">Remove</span></th>
                   </tr>
                 </thead>
                 <tbody data-slot="obs-tbody"></tbody>
@@ -718,10 +718,10 @@ export class BayesianAbsorberModal {
 
             <div class="ba-tabs">
               <div class="ba-tab-group" role="tablist">
-                <button type="button" class="ba-tab-btn active" role="tab" data-tab="corner">Corner Plot</button>
-                <button type="button" class="ba-tab-btn" role="tab" data-tab="predictive">Posterior Predictive</button>
-                <button type="button" class="ba-tab-btn" role="tab" data-tab="evidence">Model Evidence (${formatMathHtml('ln Z')})</button>
-                <button type="button" class="ba-tab-btn" role="tab" data-tab="chains">Chains &amp; Diagnostics</button>
+                <button type="button" class="ba-tab-btn active" role="tab" tabindex="0" data-tab="corner">Corner Plot</button>
+                <button type="button" class="ba-tab-btn" role="tab" tabindex="-1" data-tab="predictive">Posterior Predictive</button>
+                <button type="button" class="ba-tab-btn" role="tab" tabindex="-1" data-tab="evidence">Model Evidence (${formatMathHtml('ln Z')})</button>
+                <button type="button" class="ba-tab-btn" role="tab" tabindex="-1" data-tab="chains">Chains &amp; Diagnostics</button>
               </div>
               <div class="ba-hover-readout" data-slot="hover-readout">Hover corner plot to inspect joint posterior density</div>
             </div>
@@ -729,13 +729,13 @@ export class BayesianAbsorberModal {
             <div class="ba-stage">
               <div class="ba-tab-pane active" data-pane="corner">
                 <div class="ba-canvas-wrap">
-                  <canvas class="ba-canvas" data-canvas="corner"></canvas>
+                  <canvas role="img" class="ba-canvas" data-canvas="corner" aria-label="Bayesian Absorber corner posterior plot"></canvas>
                 </div>
               </div>
 
               <div class="ba-tab-pane" data-pane="predictive">
                 <div class="ba-canvas-wrap">
-                  <canvas class="ba-canvas" data-canvas="predictive"></canvas>
+                  <canvas role="img" class="ba-canvas" data-canvas="predictive" aria-label="Bayesian Absorber posterior predictive plot"></canvas>
                 </div>
                 <div class="ba-subtable-wrap">
                   <table class="ba-data-table">
@@ -756,7 +756,7 @@ export class BayesianAbsorberModal {
 
               <div class="ba-tab-pane" data-pane="evidence">
                 <div class="ba-canvas-wrap">
-                  <canvas class="ba-canvas" data-canvas="evidence"></canvas>
+                  <canvas role="img" class="ba-canvas" data-canvas="evidence" aria-label="Bayesian Absorber model evidence plot"></canvas>
                 </div>
                 <div class="ba-subtable-wrap">
                   <table class="ba-data-table">
@@ -777,7 +777,7 @@ export class BayesianAbsorberModal {
 
               <div class="ba-tab-pane" data-pane="chains">
                 <div class="ba-canvas-wrap">
-                  <canvas class="ba-canvas" data-canvas="chains"></canvas>
+                  <canvas role="img" class="ba-canvas" data-canvas="chains" aria-label="Bayesian Absorber MCMC trace chains plot"></canvas>
                 </div>
                 <div class="ba-latex-box">
                   <div class="ba-section-head">
@@ -934,9 +934,10 @@ export class BayesianAbsorberModal {
     if (this.activeTab === tab) return;
     uisfx.play('select');
     this.activeTab = tab;
-    this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((b) => {
-      b.classList.toggle('active', b.dataset.tab === tab);
-    });
+    syncRovingTablistState(
+      Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]')),
+      (b) => b.dataset.tab === tab,
+    );
     this.el.querySelectorAll<HTMLElement>('[data-pane]').forEach((p) => {
       p.classList.toggle('active', p.dataset.pane === tab);
     });

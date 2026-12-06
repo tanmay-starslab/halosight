@@ -1061,7 +1061,7 @@ export class LabsHubModal {
     }
     disconnectSwipePillIndicator(this.tabsWrap);
     if (!this.openState) return;
-    this.focusTrap?.deactivate({ restoreFocus: opts?.restoreFocus });
+    this.focusTrap?.deactivate({ restoreFocus: false });
     this.openState = false;
     this.el.classList.remove('open');
     if (!opts?.silent) {
@@ -1090,7 +1090,7 @@ export class LabsHubModal {
   destroy(): void {
     this.destroyed = true;
     this.focusTrap?.destroy();
-    this.close({ silent: true });
+    this.close({ silent: true, restoreFocus: false });
     disconnectSwipePillIndicator(this.tabsWrap);
     this._unsubStore?.();
     this._unsubStore = null;

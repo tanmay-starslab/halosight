@@ -9,7 +9,7 @@ import { uisfx } from '../utils/uisfx';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { setDetectedOnlyBadge } from '../lib/engineLabel';
 export type RadexMoleculeId = 'co' | 'hcn' | 'hco_plus' | 'cs';
 export type RadexGeometryId = 'lvg' | 'uniform_sphere' | 'plane_parallel_slab';
@@ -489,9 +489,9 @@ export class RadexToolkitModal {
       this._bindRovingTablists();
   }
 
-  public close(): void {
+  public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
     this.openState = false;
     if (typeof document !== 'undefined') {
@@ -730,14 +730,14 @@ export class RadexToolkitModal {
             <div class="radex-kpi-strip" data-radex-kpis></div>
 
             <div class="radex-tabs" role="tablist" aria-label="RADEX output views">
-              <button type="button" role="tab" id="radex-tab-sled" aria-selected="true" aria-controls="radex-panel-sled" class="radex-tab-btn is-active" data-radex-tab="sled">Molecular SLED & Table</button>
-              <button type="button" role="tab" id="radex-tab-diagnostics" aria-selected="false" aria-controls="radex-panel-diagnostics" class="radex-tab-btn" data-radex-tab="diagnostics">T_ex & Optical Depth</button>
-              <button type="button" role="tab" id="radex-tab-scripts" aria-selected="false" aria-controls="radex-panel-scripts" class="radex-tab-btn" data-radex-tab="scripts">radex.inp / DESPOTIC / BibTeX</button>
+              <button type="button" role="tab" tabindex="0" id="radex-tab-sled" aria-selected="true" aria-controls="radex-panel-sled" class="radex-tab-btn is-active" data-radex-tab="sled">Molecular SLED & Table</button>
+              <button type="button" role="tab" tabindex="-1" id="radex-tab-diagnostics" aria-selected="false" aria-controls="radex-panel-diagnostics" class="radex-tab-btn" data-radex-tab="diagnostics">T_ex & Optical Depth</button>
+              <button type="button" role="tab" tabindex="-1" id="radex-tab-scripts" aria-selected="false" aria-controls="radex-panel-scripts" class="radex-tab-btn" data-radex-tab="scripts">radex.inp / DESPOTIC / BibTeX</button>
             </div>
 
             <div id="radex-panel-sled" role="tabpanel" aria-labelledby="radex-tab-sled" class="radex-panel" data-radex-panel="sled">
               <div class="radex-canvas-wrap">
-                <canvas class="radex-canvas" data-radex-sled-canvas aria-label="Molecular Spectral Line Energy Distribution chart"></canvas>
+                <canvas role="img" class="radex-canvas" data-radex-sled-canvas aria-label="Molecular Spectral Line Energy Distribution chart"></canvas>
               </div>
               <div class="radex-table-toolbar">
                 <span class="radex-upload-note" data-radex-obs-summary></span>
@@ -751,7 +751,7 @@ export class RadexToolkitModal {
 
             <div id="radex-panel-diagnostics" role="tabpanel" aria-labelledby="radex-tab-diagnostics" class="radex-panel" data-radex-panel="diagnostics" hidden>
               <div class="radex-canvas-wrap radex-canvas-tall">
-                <canvas class="radex-canvas" data-radex-diag-canvas aria-label="Excitation temperature and optical depth diagnostics chart"></canvas>
+                <canvas role="img" class="radex-canvas" data-radex-diag-canvas aria-label="Excitation temperature and optical depth diagnostics chart"></canvas>
               </div>
             </div>
 
@@ -967,10 +967,9 @@ export class RadexToolkitModal {
 
   private setActiveTab(tab: RadexTabId): void {
     this.activeTab = tab;
+    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-radex-tab]')), (btn) => btn.dataset.radexTab === tab);
     this.el.querySelectorAll<HTMLButtonElement>('[data-radex-tab]').forEach((btn) => {
-      const isAct = btn.dataset.radexTab === tab;
-      btn.classList.toggle('is-active', isAct);
-      btn.setAttribute('aria-selected', String(isAct));
+      btn.classList.toggle('is-active', ((btn) => btn.dataset.radexTab === tab)(btn));
     });
     this.el.querySelectorAll<HTMLElement>('[data-radex-panel]').forEach((panel) => {
       panel.hidden = panel.dataset.radexPanel !== tab;

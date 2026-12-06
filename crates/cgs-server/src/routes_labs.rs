@@ -909,6 +909,10 @@ pub fn mount_science_lab_routes(
         .route("/api/movie/finish", post(movie_api::movie_finish_handler))
         .route("/api/movie/mp4", get(movie_api::movie_mp4_handler))
         .route(
+            "/api/movie/job",
+            axum::routing::delete(movie_api::movie_delete_handler),
+        )
+        .route(
             "/api/export/fits-cube",
             post(fits_export_api::export_fits_cube_handler),
         )

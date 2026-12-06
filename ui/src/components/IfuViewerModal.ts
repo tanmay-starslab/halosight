@@ -969,7 +969,7 @@ export class IfuViewerModal {
                 <span class="ifu-map-unit mono" data-ifu-m0-unit>flux km/s</span>
               </div>
               <div class="ifu-map-canvas-wrap">
-                <canvas class="ifu-map-canvas" width="440" height="440" data-ifu-canvas="m0" aria-label="Moment 0 integrated flux map"></canvas>
+                <canvas role="img" class="ifu-map-canvas" width="440" height="440" data-ifu-canvas="m0" aria-label="Moment 0 integrated flux map"></canvas>
               </div>
               <div class="ifu-cbar-row mono">
                 <span data-ifu-m0-min>0.0</span>
@@ -984,7 +984,7 @@ export class IfuViewerModal {
                 <span class="ifu-map-unit mono">km/s</span>
               </div>
               <div class="ifu-map-canvas-wrap">
-                <canvas class="ifu-map-canvas" width="440" height="440" data-ifu-canvas="m1" aria-label="Moment 1 velocity field map"></canvas>
+                <canvas role="img" class="ifu-map-canvas" width="440" height="440" data-ifu-canvas="m1" aria-label="Moment 1 velocity field map"></canvas>
               </div>
               <div class="ifu-cbar-row mono">
                 <span data-ifu-m1-min>-180</span>
@@ -999,7 +999,7 @@ export class IfuViewerModal {
                 <span class="ifu-map-unit mono">km/s</span>
               </div>
               <div class="ifu-map-canvas-wrap">
-                <canvas class="ifu-map-canvas" width="440" height="440" data-ifu-canvas="m2" aria-label="Moment 2 velocity dispersion map"></canvas>
+                <canvas role="img" class="ifu-map-canvas" width="440" height="440" data-ifu-canvas="m2" aria-label="Moment 2 velocity dispersion map"></canvas>
               </div>
               <div class="ifu-cbar-row mono">
                 <span data-ifu-m2-min>0</span>
@@ -1057,7 +1057,7 @@ export class IfuViewerModal {
                 </div>
 
                 <div class="ifu-slice-mini-wrap">
-                  <canvas class="ifu-slice-canvas" width="68" height="68" data-ifu-canvas="slice" aria-label="Live channel slice preview"></canvas>
+                  <canvas role="img" class="ifu-slice-canvas" width="68" height="68" data-ifu-canvas="slice" aria-label="Live channel slice preview"></canvas>
                   <div class="ifu-slice-meta mono" data-ifu-slice-meta>
                     Click any spaxel on M0 / M1 / M2 to inspect its 1D emission spectrum.
                   </div>
@@ -1073,7 +1073,7 @@ export class IfuViewerModal {
                 </div>
               </div>
               <div class="ifu-spec-canvas-wrap">
-                <canvas class="ifu-spec-canvas" data-ifu-canvas="spectrum" aria-label="1D extracted spaxel spectrum"></canvas>
+                <canvas role="img" class="ifu-spec-canvas" data-ifu-canvas="spectrum" aria-label="1D extracted spaxel spectrum"></canvas>
               </div>
             </div>
           </div>
