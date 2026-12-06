@@ -111,6 +111,8 @@ interface XrayMicrocalorimeterResponse {
   x_kpc: number;
   y_kpc: number;
   aperture_kpc: number;
+  requested_aperture_kpc?: number;
+  aperture_expansion_factor?: number;
   beam_cells: number;
   elapsed_ms: number;
 }
@@ -354,7 +356,9 @@ export class MultiMessengerModal {
 
     const panelsHtml = this.panelKinds
       .map(
-        (kind, idx) => `
+        (kind, idx) => {
+          const specLabel = MAP_CATALOG.find((m) => m.id === kind)?.label ?? kind;
+          return `
           <div class="mm-map-panel${idx === this.activePanelIdx ? ' focused' : ''}" data-mm-panel="${idx}">
             <div class="mm-map-panel-head">
               <select class="mm-map-select" data-mm-select="${idx}" aria-label="Select projection map for panel ${idx + 1}">
@@ -363,10 +367,17 @@ export class MultiMessengerModal {
               <span class="mm-map-readout mono" data-mm-readout="${idx}">Click pixel to extract beam</span>
             </div>
             <div class="mm-map-canvas-wrap" data-mm-canvas-wrap="${idx}">
-              <canvas class="mm-map-canvas" data-mm-canvas="${idx}"></canvas>
+              <canvas
+                class="mm-map-canvas"
+                data-mm-canvas="${idx}"
+                tabindex="0"
+                role="application"
+                aria-label="Sky map panel ${idx + 1}: ${escapeHtml(specLabel)}. Use arrow keys to move extraction beam, Home to center, Enter to extract."
+              ></canvas>
             </div>
           </div>
-        `,
+        `;
+        },
       )
       .join('');
 
@@ -473,7 +484,12 @@ export class MultiMessengerModal {
             </div>
 
             <div class="mm-spec-wrap">
-              <canvas class="mm-spec-canvas" data-slot="mm-spec-canvas"></canvas>
+              <canvas
+                class="mm-spec-canvas"
+                data-slot="mm-spec-canvas"
+                role="img"
+                aria-label="X-ray microcalorimeter spectrum"
+              ></canvas>
             </div>
 
             <div class="mm-metrics-grid" data-slot="mm-metrics-grid"></div>
@@ -593,12 +609,49 @@ export class MultiMessengerModal {
       sel.addEventListener('change', () => {
         uisfx.play('select');
         this.panelKinds[idx] = sel.value as ProjectionMapId;
+        const specLabel = MAP_CATALOG.find((m) => m.id === this.panelKinds[idx])?.label ?? this.panelKinds[idx];
+        this.panelCanvases[idx]?.setAttribute(
+          'aria-label',
+          `Sky map panel ${idx + 1}: ${specLabel}. Use arrow keys to move extraction beam, Home to center, Enter to extract.`,
+        );
         this.setActivePanel(idx);
         void this.fetchProjectionMaps();
       });
     });
 
     this.panelCanvases.forEach((canvas, idx) => {
+      canvas.addEventListener('keydown', (ev: KeyboardEvent) => {
+        const half = this.bundle?.half_extent_kpc ?? 200;
+        const step = half * (ev.shiftKey ? 0.01 : 0.05);
+        let moved = false;
+        if (ev.key === 'ArrowLeft') {
+          this.beamX = Math.max(-half, this.beamX - step);
+          moved = true;
+        } else if (ev.key === 'ArrowRight') {
+          this.beamX = Math.min(half, this.beamX + step);
+          moved = true;
+        } else if (ev.key === 'ArrowUp') {
+          this.beamY = Math.min(half, this.beamY + step);
+          moved = true;
+        } else if (ev.key === 'ArrowDown') {
+          this.beamY = Math.max(-half, this.beamY - step);
+          moved = true;
+        } else if (ev.key === 'Home') {
+          this.beamX = 0;
+          this.beamY = 0;
+          moved = true;
+        } else if (ev.key === 'Enter' || ev.key === ' ') {
+          moved = true;
+        }
+        if (moved) {
+          ev.preventDefault();
+          this.setActivePanel(idx);
+          uisfx.play('ray');
+          this.redrawAllMaps();
+          this.updatePanelReadouts();
+          void this.fetchMicrocalorimeter();
+        }
+      });
       canvas.addEventListener('pointermove', (ev) => {
         const norm = this.canvasEventToMapNorm(canvas, ev);
         if (!norm) {
@@ -736,6 +789,10 @@ export class MultiMessengerModal {
 
   close(opts?: { silent?: boolean }): void {
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
+    this.mapAbort?.abort();
+    this.mapAbort = null;
+    this.specAbort?.abort();
+    this.specAbort = null;
     if (!this.openState) return;
     this.openState = false;
     this.el.classList.remove('open');
@@ -810,12 +867,16 @@ export class MultiMessengerModal {
       });
       if (!res.ok) {
         const text = await res.text();
+        if (res.status === 409) {
+          this.specMetaEl.textContent = 'No active snapshot loaded — load a snapshot or choose Demo ICM/CGM';
+          return;
+        }
         throw new Error(`HTTP ${res.status}: ${text}`);
       }
       const data = (await res.json()) as XrayMicrocalorimeterResponse;
       if (seq !== this.specReqSeq) return;
       this.spectrum = data;
-      this.specMetaEl.textContent = `${data.instrument_label} (${data.fwhm_ev.toFixed(1)} eV) / ${data.line_label} / ${data.elapsed_ms.toFixed(1)} ms`;
+      this.specMetaEl.textContent = `${data.source.toUpperCase()} / ${data.instrument_label} (${data.fwhm_ev.toFixed(1)} eV) / ${data.line_label} / ${data.elapsed_ms.toFixed(1)} ms`;
       this.drawSpectrum();
       this.renderMetrics();
       this.redrawAllMaps();
@@ -1207,7 +1268,7 @@ export class MultiMessengerModal {
       return;
     }
 
-    const padL = 52;
+    const padL = 68;
     const padR = 14;
     const padT = 28;
     const padB = 34;
@@ -1222,13 +1283,21 @@ export class MultiMessengerModal {
     const eMax = eArr[eArr.length - 1];
     const eSpan = Math.max(1e-9, eMax - eMin);
 
-    let yMax = 0;
+    let yMaxInst = 0;
+    let yMaxIntr = 0;
     for (let i = 0; i < fArr.length; i++) {
-      if (fArr[i] > yMax) yMax = fArr[i];
-      if (intrArr[i] > yMax) yMax = intrArr[i];
+      if (Number.isFinite(fArr[i]) && fArr[i] > yMaxInst) yMaxInst = fArr[i];
+      if (Number.isFinite(intrArr[i]) && intrArr[i] > yMaxIntr) yMaxIntr = intrArr[i];
     }
-    if (yMax <= 0) yMax = 1;
-    const yTop = yMax * 1.12;
+    const yPeak = yMaxInst > 0 ? yMaxInst : yMaxIntr > 0 ? yMaxIntr : 1;
+    const yTop = yPeak * 1.15;
+
+    canvas.setAttribute(
+      'aria-label',
+      `${spec.instrument_label} (${spec.fwhm_ev.toFixed(1)} eV) spectrum of ${spec.line_label}, ` +
+        `peak ${formatSci(yPeak, 2)} erg s^-1 keV^-1, v_bulk ${formatSignedVel(spec.recovered_v_bulk_kms)}, ` +
+        `sigma_turb ${spec.recovered_sigma_turb_kms.toFixed(1)} km/s, T_sl ${spec.t_sl_kev.toFixed(2)} keV`,
+    );
 
     const toX = (e: number) => padL + ((e - eMin) / eSpan) * plotW;
     const toY = (f: number) => padT + plotH - (Math.max(0, f) / yTop) * plotH;
@@ -1288,7 +1357,7 @@ export class MultiMessengerModal {
     ctx.stroke();
     ctx.restore();
 
-    // Intrinsic (un-convolved) line profile
+    // Intrinsic (un-convolved) line profile (clipped to plot box so narrow spikes do not squash CCD spectra)
     const intrColor = isCvd
       ? isLight
         ? '#0072B2'
@@ -1297,6 +1366,9 @@ export class MultiMessengerModal {
         ? 'rgba(15, 118, 110, 0.65)'
         : 'rgba(56, 189, 248, 0.55)';
     ctx.save();
+    ctx.beginPath();
+    ctx.rect(padL, padT, plotW, plotH);
+    ctx.clip();
     ctx.strokeStyle = intrColor;
     ctx.setLineDash([4, 3]);
     ctx.lineWidth = 1.25;
@@ -1366,18 +1438,28 @@ export class MultiMessengerModal {
       baseline: 'top',
     });
 
-    // Y-axis ticks (Normalized peak = 1.0 + physical peak label)
-    ctx.font = `500 9.5px ${UI_MONO}`;
+    // Y-axis ticks (physical specific luminosity in erg s^-1 keV^-1) + rotated Y-axis title
+    ctx.font = `500 9px ${UI_MONO}`;
     ctx.fillStyle = isLight ? '#334155' : '#94a3b8';
     ctx.textAlign = 'right';
     ctx.textBaseline = 'middle';
     for (let g = 0; g <= 4; g++) {
       const frac = 1 - g / 4;
       const gy = padT + (g / 4) * plotH;
-      ctx.fillText((frac * 1.12).toFixed(2), padL - 6, gy);
+      const val = frac * yTop;
+      ctx.fillText(g === 4 ? '0' : formatSci(val, 1), padL - 6, gy);
     }
+    ctx.save();
+    ctx.translate(12, padT + plotH * 0.5);
+    ctx.rotate(-Math.PI / 2);
+    ctx.font = `600 9.5px ${UI_SANS}`;
+    ctx.fillStyle = isLight ? '#1e293b' : '#cbd5e1';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillText('L_E [erg s⁻¹ keV⁻¹]', 0, 0);
+    ctx.restore();
 
-    // Compact legend in top-left of plot
+    // Compact legend in top-left + physical peak label in top-right of plot
     const legX = padL + 8;
     const legY = padT + 10;
     ctx.font = `600 10px ${UI_SANS}`;
@@ -1387,6 +1469,11 @@ export class MultiMessengerModal {
     ctx.fillRect(legX, legY - 1.5, 12, 2.5);
     ctx.fillStyle = isLight ? '#1e293b' : '#e2e8f0';
     ctx.fillText(`${spec.instrument_label} (${spec.fwhm_ev.toFixed(1)} eV)`, legX + 16, legY);
+
+    ctx.font = `500 9.5px ${UI_MONO}`;
+    ctx.fillStyle = isLight ? '#475569' : '#94a3b8';
+    ctx.textAlign = 'right';
+    ctx.fillText(`Peak ${formatSci(yPeak, 2)} erg s⁻¹ keV⁻¹`, padL + plotW - 6, legY);
 
     ctx.strokeStyle = intrColor;
     ctx.setLineDash([4, 2]);
@@ -1415,7 +1502,11 @@ export class MultiMessengerModal {
     const y500Val = b ? `${formatSci(b.y500_kpc2, 2)} kpc²` : 'N/A';
     const r500Sub = b ? `R₅₀₀ = ${Math.round(b.r500_kpc)} kpc` : '';
     const beamPos = `(${Math.round(this.beamX)}, ${Math.round(this.beamY)}) kpc`;
-    const beamSub = s ? `r = ${Math.round(s.aperture_kpc)} kpc, ${s.beam_cells} cells` : '';
+    const expTag =
+      s?.aperture_expansion_factor && s.aperture_expansion_factor > 1.01
+        ? ` (${s.aperture_expansion_factor.toFixed(2)}×)`
+        : '';
+    const beamSub = s ? `r = ${Math.round(s.aperture_kpc)} kpc${expTag}, ${s.beam_cells} cells` : '';
 
     this.metricsGridEl.innerHTML = `
       <div class="mm-metric-card">
@@ -1464,6 +1555,10 @@ export class MultiMessengerModal {
   }
 
   destroy(): void {
+    this.mapAbort?.abort();
+    this.mapAbort = null;
+    this.specAbort?.abort();
+    this.specAbort = null;
     this._focusTrap?.destroy();
     this._focusTrap = null;
     window.removeEventListener('keydown', this.onWindowKeyDown);

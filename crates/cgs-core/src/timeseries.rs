@@ -1756,9 +1756,9 @@ pub fn compute_metrics_from_snapshot(
                     acc.core_ne_num += ne * vol_kpc3;
                     acc.core_ne_den += vol_kpc3;
                 }
-                if temp >= TSL_T_MIN_K && ne > 0.0 {
+                if temp >= TSL_T_MIN_K && ne > 0.0 && nh > 0.0 {
                     let s_t = temp.sqrt();
-                    let w_sl = ne * ne * (1.0 / (s_t * s_t.sqrt())) * vol_kpc3;
+                    let w_sl = ne * nh * (1.0 / (s_t * s_t.sqrt())) * vol_kpc3;
                     acc.tsl_num += temp * w_sl;
                     acc.tsl_den += w_sl;
                 }
