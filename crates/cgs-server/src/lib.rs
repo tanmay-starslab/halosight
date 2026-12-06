@@ -2386,6 +2386,14 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/toolkits/emcee-dynesty/status",
             get(emcee_dynesty_api::emcee_dynesty_status_handler),
         )
+        .route(
+            "/api/mcmc-sim/inspect-upload",
+            post(emcee_dynesty_api::mcmc_sim_inspect_upload_handler),
+        )
+        .route(
+            "/api/mcmc-sim/upstream-run",
+            post(emcee_dynesty_api::mcmc_sim_upstream_run_handler),
+        )
         .route("/api/camels/analyze", post(camels_api::camels_analyze_handler))
         .route("/api/camels/export", post(camels_api::camels_export_handler));
 
