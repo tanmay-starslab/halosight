@@ -3,6 +3,11 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="referrer" content="same-origin" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'self' tauri:; script-src 'self' tauri:; style-src 'self' 'unsafe-inline' tauri: http://127.0.0.1:*; img-src 'self' data: blob: http://127.0.0.1:*; font-src 'self' data: http://127.0.0.1:*; media-src 'self' data: blob:; connect-src 'self' tauri: ipc: http://ipc.localhost http://127.0.0.1:* http://localhost:* ws://127.0.0.1:* ws://localhost:* wss: https://huggingface.co https://*.huggingface.co https://*.hf.co https://*.xethub.hf.co; frame-src 'self' http://127.0.0.1:* http://localhost:*; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; form-action 'none'"
+    />
     <title>HaloSight — Multi-Scale Astrophysics Workbench</title>
     <link rel="icon" type="image/png" sizes="64x64" href="/brand/halosight-solar-sapphire-64.png" />
     <link rel="icon" type="image/png" sizes="256x256" href="/brand/halosight-solar-sapphire.png" />
