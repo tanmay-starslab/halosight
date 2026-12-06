@@ -3309,10 +3309,16 @@ pub struct LineEmissivityEvaluation {
     pub uvb_model: String,
 }
 
-/// Analytical proxy partitioning the non-OI / non-high-ion oxygen reservoir into `f(O II)` and
-/// `f(O III)` from the 16-ion CLOUDY table's `O I, C II, C III, C IV, O VI, O VII, O VIII`
-/// fractions and Gaussian CIE temperature envelopes (O II and O III are not directly tabulated in
-/// the 16-ion LUT).
+/// Analytical proxy estimating `f(O II)` and `f(O III)` from the 16-ion CLOUDY table's
+/// `O I, C II, C III, C IV, O VI, O VII, O VIII` fractions without any artificial temperature floor.
+///
+/// Physics:
+/// - `O II` (IP 13.62–35.12 eV) is charge-exchange locked to `H II` (`1 - f(O I)`) and tracks
+///   `C II` (IP 11.26–24.38 eV), vanishing cleanly in hot ICM where `f(C II) -> 0`.
+/// - `O III` (IP 35.12–54.94 eV) sits midway between `C III` (24.38–47.89 eV) and `C IV`
+///   (47.89–64.49 eV), so it scales with the geometric mean `sqrt(f(C III) * f(C IV))` with
+///   exponential suppression above `log10(T) = 5.4` where `O III` drops faster than `C IV`,
+///   and vanishes cleanly in neutral ISM where `f(C IV) -> 0`.
 #[allow(clippy::too_many_arguments)]
 fn estimate_oii_oiii_fractions(
     f_oi: f64,
@@ -3324,28 +3330,37 @@ fn estimate_oii_oiii_fractions(
     f_oviii: f64,
     temp_k: f64,
 ) -> (f64, f64) {
-    let f_rem = (1.0 - f_oi - f_ovi - f_ovii - f_oviii).clamp(0.0, 1.0);
-    if f_rem <= 1e-12 {
-        return (0.0, 0.0);
-    }
+    let f_oi = f_oi.clamp(0.0, 1.0);
+    let f_cii = f_cii.clamp(0.0, 1.0);
+    let f_ciii = f_ciii.clamp(0.0, 1.0);
+    let f_civ = f_civ.clamp(0.0, 1.0);
     let log_t = temp_k.max(10.0).log10();
-    // Thermal CIE envelope weights: O II peaks near log T ~ 4.45, O III near log T ~ 4.85,
-    // higher intermediate stages (O IV / O V) dominate for log T > 5.15.
-    let w_oii_t = (-0.5 * ((log_t - 4.40) / 0.35).powi(2)).exp();
-    let w_oiii_t = (-0.5 * ((log_t - 4.85) / 0.32).powi(2)).exp();
-    let w_high_t = 1.0 / (1.0 + (-(log_t - 5.18) / 0.14).exp());
 
-    // Couple to exact CLOUDY C II / C III / C IV PIE+CIE fractions (similar ionization potentials:
-    // O II: 13.6-35.1 eV vs C II: 11.3-24.4 eV; O III: 35.1-54.9 eV vs C III: 24.4-47.9 eV).
-    let w_oii = (f_cii + 0.35 * f_ciii + 0.08 * w_oii_t) * (1.0 - 0.85 * w_high_t);
-    let w_oiii = (0.65 * f_ciii + f_civ + 0.08 * w_oiii_t) * (1.0 - 0.65 * w_high_t);
-    let w_other = 0.02 + 1.5 * w_high_t;
-    let w_sum = w_oii + w_oiii + w_other;
-    if w_sum <= 0.0 {
-        return (0.0, 0.0);
+    // O II requires both ionized oxygen (1 - f_OI) and non-zero C II; no artificial floor.
+    let mut f_oii = (f_cii * (1.0 - f_oi)).clamp(0.0, 1.0);
+
+    // O III requires both C III and C IV to be populated (IP 35.1 eV sits between 24.4 and 47.9 eV)
+    // and falls off steeply above log T = 5.4 in hot plasma.
+    let high_t_damp = if log_t > 5.4 {
+        (-7.0 * (log_t - 5.4)).exp()
+    } else {
+        1.0
+    };
+    let mut f_oiii = (0.45 * (f_ciii * f_civ).sqrt() * high_t_damp).clamp(0.0, 1.0);
+
+    // Enforce oxygen conservation when intermediate stages carry significant fraction,
+    // while avoiding u8 LUT quantization over-summation (> 1.0) collapsing trace populations.
+    let f_known = (f_oi + f_ovi.clamp(0.0, 1.0) + f_ovii.clamp(0.0, 1.0) + f_oviii.clamp(0.0, 1.0))
+        .clamp(0.0, 1.0);
+    let sum_mid = f_oii + f_oiii;
+    if sum_mid > 0.05 && f_known < 0.98 {
+        let cap = (1.0 - f_known).max(0.0);
+        if sum_mid > cap {
+            let scale = cap / sum_mid;
+            f_oii *= scale;
+            f_oiii *= scale;
+        }
     }
-    let f_oii = (f_rem * (w_oii / w_sum)).clamp(0.0, 1.0);
-    let f_oiii = (f_rem * (w_oiii / w_sum)).clamp(0.0, 1.0);
     (f_oii, f_oiii)
 }
 
@@ -3462,17 +3477,30 @@ where
             let coll = n_e_cm3 * n_ion * q_lu * h_nu_erg * spec.branching_ratio * quench;
             (f_ion, n_ion, 0.0, coll)
         }
+        AtomicEmissionLine::Ovii21_6 => {
+            let f_ion = eval_ion_frac(IonId::OVII).clamp(0.0, 1.0);
+            let o_abund = IonId::OVII.spec().solar_abundance;
+            let n_ion = n_h_cm3 * o_abund * z_pos * f_ion;
+            let coll = n_e_cm3 * n_ion * q_lu * h_nu_erg * spec.branching_ratio;
+            // Radiative recombination cascade O VIII -> O VII 21.6 A (1s2p ^1P1 w singlet;
+            // Porquet & Dubau 2000; Bautista & Kallman 2000). Dominates over collisional
+            // excitation in photoionized / warm-hot plasma (T ~ 2e5 - 5e5 K).
+            let f_oviii = eval_ion_frac(IonId::OVIII).clamp(0.0, 1.0);
+            let n_oviii = n_h_cm3 * o_abund * z_pos * f_oviii;
+            let t6 = (temp_k / 1.0e6).clamp(1.0e-3, 1.0e3);
+            let alpha_eff_ovii_w = 1.3e-14 * t6.powf(-0.70);
+            let rec = n_e_cm3 * n_oviii * alpha_eff_ovii_w * h_nu_erg;
+            (f_ion, n_ion, rec, coll)
+        }
         AtomicEmissionLine::Ovi1032_1038
         | AtomicEmissionLine::Civ1548_1551
         | AtomicEmissionLine::Mgii2796_2803
-        | AtomicEmissionLine::Ovii21_6
         | AtomicEmissionLine::Oviii18_97
         | AtomicEmissionLine::FeXvii15_01 => {
             let ion_id = match line {
                 AtomicEmissionLine::Ovi1032_1038 => IonId::OVI,
                 AtomicEmissionLine::Civ1548_1551 => IonId::CIV,
                 AtomicEmissionLine::Mgii2796_2803 => IonId::MgII,
-                AtomicEmissionLine::Ovii21_6 => IonId::OVII,
                 AtomicEmissionLine::Oviii18_97 => IonId::OVIII,
                 AtomicEmissionLine::FeXvii15_01 => IonId::FeXVII,
                 _ => unreachable!(),

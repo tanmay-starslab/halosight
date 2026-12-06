@@ -281,6 +281,11 @@ pub struct VolumeCube {
     pub data: Vec<f32>,
 }
 
+/// Reference log10 emissivity shift (`-25.0` dex, i.e. scaling linear emissivity by `1e25`)
+/// applied to `VolumeField::SbLine` `f32` cubes so `log10(eps) in [-48.0, -12.0]` stays inside
+/// normal IEEE-754 `f32` range `[1e-23, 1e13]` without subnormal loss or underflow to `0.0`.
+pub const EMISSIVITY_F32_REF_DEX: f32 = -25.0;
+
 impl VolumeCube {
     /// Zero-copy-friendly little-endian `f32` byte stream for HTTP binary responses.
     pub fn to_f32_le_bytes(&self) -> Vec<u8> {
@@ -917,7 +922,7 @@ pub fn voxelize_cube_raw_with(
     for v in &mut data {
         if v.is_finite() {
             if is_emission {
-                *v = (*v * std::f32::consts::LN_10).exp();
+                *v = ((*v - EMISSIVITY_F32_REF_DEX) * std::f32::consts::LN_10).exp();
             }
             if *v < min_val {
                 min_val = *v;
@@ -934,7 +939,7 @@ pub fn voxelize_cube_raw_with(
 
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     let uvb_warning = if matches!(req.field, VolumeField::SbLine(_)) {
-        crate::emissivity::uvb_redshift_warning(z_red)
+        crate::emissivity::sb_line_warning(z_red, req.model)
     } else {
         None
     };
@@ -3537,13 +3542,93 @@ mod tests {
             elapsed_ms: 0.0,
             uvb_warning: None,
             data,
-            uvb_warning: None,
         };
         let q = cube.to_u8_quantized();
         assert!(q[..16].iter().all(|&b| b == 0), "NaN void must remain 0");
         assert_eq!(q[16], 1, "min emissivity must map to 1");
         assert_eq!(q[63], 255, "max emissivity must map to 255");
         assert!(q[40] > 100 && q[40] < 160, "mid emissivity quantized unexpectedly: {}", q[40]);
+    }
+
+    #[test]
+    fn test_r19_sb_line_f32_no_underflow_and_model_provenance() {
+        // Gas cell with low emissivity log10(eps) in [-48.0, -40.0] (previously underflowed to 0.0_f32)
+        let log_nh = -6.0_f64;
+        let log_z = -2.0_f64;
+        let log_t = 4.2_f64;
+        let log_eps = crate::emissivity::log10_emissivity(0, log_nh, log_z, log_t);
+        assert!(
+            (-48.0..=-35.0).contains(&log_eps),
+            "Expected faint Ha emissivity in [-48, -35], got {log_eps:.2}"
+        );
+        let snap = GasSnapshot {
+            meta: crate::snapshot::SnapshotMeta {
+                name: "faint-sb-test".to_string(),
+                format: crate::snapshot::SimFormat::Synthetic,
+                num_cells: 1,
+                redshift: 0.0,
+                box_size_kpc: 40.0,
+                periodic: false,
+                center_kpc: [0.0; 3],
+                rvir_kpc: 20.0,
+                eeos_reconstructed_cells: 0,
+                eeos_cold_fraction: 0.0,
+                xhat: [1.0, 0.0, 0.0],
+                yhat: [0.0, 1.0, 0.0],
+                lhat: [0.0, 0.0, 1.0],
+                cosmology: None,
+                vsys_kms: None,
+                file_to_local_basis: None,
+                sanitized_counts: Default::default(),
+            },
+            x_kpc: vec![0.0],
+            y_kpc: vec![0.0],
+            z_kpc: vec![0.0],
+            vx_kms: vec![0.0],
+            vy_kms: vec![0.0],
+            vz_kms: vec![0.0],
+            nh_cm3: vec![10.0_f64.powf(log_nh) as f32],
+            temp_k: vec![10.0_f64.powf(log_t) as f32],
+            metallicity_zsun: vec![10.0_f64.powf(log_z) as f32],
+            hsml_kpc: vec![5.0],
+            mass_msun: vec![1.0e6],
+            x_hi: vec![0.0],
+            bx_ug: Vec::new(),
+            by_ug: Vec::new(),
+            bz_ug: Vec::new(),
+            ne_cm3: Vec::new(),
+            sfr_msun_yr: Vec::new(),
+            dust_msun: Vec::new(),
+            stars: None,
+            black_holes: None,
+            element_abundances: None,
+        };
+        let idx = SpatialIndex::build(&snap);
+        let cube = voxelize_cube(
+            &snap,
+            &idx,
+            &VolumeRequest {
+                center_kpc: [0.0; 3],
+                half_width_kpc: 20.0,
+                resolution: 16,
+                field: VolumeField::SbLine(0),
+                redshift: Some(0.0),
+                model: crate::ionization::IonizationModel::Cloudy23Fg20,
+            },
+        );
+        let max_v = cube.data.iter().copied().fold(0.0_f32, f32::max);
+        assert!(
+            max_v > 0.0 && max_v.is_finite(),
+            "Faint SbLine f32 cube must not underflow to 0.0_f32 (log_eps={log_eps:.2}, max_v={max_v:e})"
+        );
+        let warn = cube
+            .uvb_warning
+            .as_deref()
+            .expect("Requesting c23-fg20 for SbLine must emit provenance warning");
+        assert!(
+            warn.contains("c23-fg20") && warn.contains("c17.03"),
+            "Unexpected SbLine warning: {warn}"
+        );
     }
 
     #[test]
