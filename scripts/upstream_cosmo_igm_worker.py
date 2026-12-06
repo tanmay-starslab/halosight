@@ -574,7 +574,6 @@ def run_halotools(req: dict[str, Any]) -> dict[str, Any]:
             m1_v = 10.0**log_m1
             sc_fb = np.where(log_m_out > log_m0, (np.maximum(m_out - m0_v, 0.0) / m1_v) ** alpha, 0.0)
             ns_fb = nc_fb * sc_fb if modulate else sc_fb
-            nt_fb = nc_fb + ns_fb
 
             nc_out = _interp_m(getattr(hod_obj, "central_occupation", None), nc_fb)
             ns_out = _interp_m(getattr(hod_obj, "satellite_occupation", None), ns_fb)
