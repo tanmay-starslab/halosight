@@ -167,8 +167,21 @@ write_url_file() {
     local url="$2"
     local parent
     parent="$(dirname "$target")"
-    (umask 077 && mkdir -p "$parent" && printf '%s\n' "$url" > "$target")
-    chmod 600 "$target"
+    (
+        umask 077
+        mkdir -p "$parent"
+        local tmp
+        tmp="$(mktemp "${parent}/.halosight-url.XXXXXX")"
+        chmod 600 "$tmp"
+        if ! printf '%s\n' "$url" > "$tmp"; then
+            rm -f "$tmp"
+            exit 1
+        fi
+        if ! mv -f "$tmp" "$target"; then
+            rm -f "$tmp"
+            exit 1
+        fi
+    )
 }
 
 print_session_banner() {
@@ -180,13 +193,13 @@ print_session_banner() {
 
     case "$BIND_HOST" in
         127.*|localhost)
-            tunnel_cmd="ssh -N -L ${local_port}:127.0.0.1:${port} -J ${SSH_USER}@${RESOLVED_LOGIN_HOST} ${SSH_USER}@${NODE_HOST}"
+            tunnel_cmd="ssh -N -L ${local_port}:127.0.0.1:${port} -J ${SSH_USER}@${RESOLVED_LOGIN_HOST} -- ${SSH_USER}@${NODE_HOST}"
             ;;
         ::1|"[::1]")
-            tunnel_cmd="ssh -N -L ${local_port}:[::1]:${port} -J ${SSH_USER}@${RESOLVED_LOGIN_HOST} ${SSH_USER}@${NODE_HOST}"
+            tunnel_cmd="ssh -N -L ${local_port}:[::1]:${port} -J ${SSH_USER}@${RESOLVED_LOGIN_HOST} -- ${SSH_USER}@${NODE_HOST}"
             ;;
         *)
-            tunnel_cmd="ssh -N -L ${local_port}:${NODE_HOST}:${port} ${SSH_USER}@${RESOLVED_LOGIN_HOST}"
+            tunnel_cmd="ssh -N -L ${local_port}:${NODE_HOST}:${port} -- ${SSH_USER}@${RESOLVED_LOGIN_HOST}"
             ;;
     esac
 
@@ -447,9 +460,14 @@ cleanup_run_dir() {
 }
 forward_signal() {
     local sig="$1"
+    local rc=0
+    set +e
     if [ -n "$SERVER_PID" ] && kill -0 "$SERVER_PID" 2>/dev/null; then
         kill "-${sig}" "$SERVER_PID" 2>/dev/null || true
+        wait "$SERVER_PID" 2>/dev/null
+        rc=$?
     fi
+    exit "$rc"
 }
 trap cleanup_run_dir EXIT
 trap 'forward_signal INT' INT

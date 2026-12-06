@@ -523,11 +523,11 @@ function ensureStyles(): void {
 }
 .rbc-tk-btn.primary {
   grid-column: 1 / -1;
-  background: #0284c7;
-  border-color: #0369a1;
+  background: #0369a1;
+  border-color: #075985;
   color: #ffffff;
 }
-.rbc-tk-btn.primary:hover { background: #0369a1; }
+.rbc-tk-btn.primary:hover { background: #075985; }
 .rbc-tk-btn:hover:not(.primary) { background: rgba(148, 163, 184, 0.16); }
 .rbc-tk-main {
   display: flex;

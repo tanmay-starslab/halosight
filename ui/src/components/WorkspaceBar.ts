@@ -182,7 +182,7 @@ function ensureWorkspaceBarStyles(): void {
       background: var(--bg-hover);
       border-color: var(--border-hairline);
     }
-    @media (max-width: 1280px) {
+    @media (max-width: 1439px) {
       .cgs-ws-popout-label {
         display: none;
       }

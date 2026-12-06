@@ -3,9 +3,12 @@ import { describe, it } from 'node:test';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import {
+  AskChatDrawer,
+  appendMarkdownParagraph,
   safeSerializeToolResult,
   splitMarkdownBlocks,
 } from '../AskChatDrawer';
+import { withDom } from '../../test/domHarness';
 import {
   AgentDashboardModal,
   computeGoalRunnerReadiness,
@@ -48,28 +51,69 @@ describe('w65 AI Chat, Agentic Loop & Streaming Safety/UX fixes', () => {
     assert.equal(blocks[2], 'Outro paragraph.');
   });
 
-  it('AskChatDrawer parses fenced code blocks into escaped <pre><code> elements', () => {
-    const src = readSrc('components/AskChatDrawer.ts');
-    assert.ok(
-      src.includes("document.createElement('pre')") &&
-        src.includes("code.className = 'ask-msg-code-block'") &&
-        src.includes('code.textContent = fenceLines.join'),
-      'AskChatDrawer must render fenced code blocks via <pre><code> with textContent',
-    );
+  it('AskChatDrawer renders fenced code blocks into escaped <pre><code> elements in real DOM without HTML injection', async () => {
+    await withDom(({ document }) => {
+      const container = document.createElement('div');
+      appendMarkdownParagraph(
+        container,
+        '```python\nconst x = "<img src=x onerror=alert(1)>";\n```',
+      );
+      const pre = container.querySelector('pre');
+      const code = container.querySelector('code.ask-msg-code-block');
+      assert.ok(pre && code, 'Must create <pre><code class="ask-msg-code-block">');
+      assert.equal(container.querySelectorAll('img').length, 0, 'Must escape raw HTML inside fenced code');
+      assert.equal(code.textContent, 'const x = "<img src=x onerror=alert(1)>";');
+    });
   });
 
-  it('AskChatDrawer aborts active turn controller and clears busy state on close()', () => {
-    const src = readSrc('components/AskChatDrawer.ts');
-    assert.ok(
-      src.includes('this.activeTurnController?.abort()') &&
-        src.includes('if (this.busy)') &&
-        src.includes('this.setBusy(false)'),
-      'close() must abort activeTurnController and reset busy state',
-    );
-    assert.ok(
-      src.includes("if (turnSignal.aborted) return { kind: 'aborted' }"),
-      'queryRemoteEndpoint must check turnSignal.aborted before tool execution and rendering',
-    );
+  it('AskChatDrawer aborts active turn controller and clears busy state on close() in real DOM', async () => {
+    await withDom(async ({ document }) => {
+      let aborted = false;
+      const drawer = new AskChatDrawer({
+        getContext: () => ({
+          scale: 'CGM',
+          galaxyName: 'Subhalo 488530',
+          suite: 'TNG50-1',
+          redshift: 0,
+          bKpc: 69,
+          activeTab: 'spectra',
+          topIons: [{ name: 'OVI', logN: 14.3 }],
+        }),
+        apiBase: 'http://127.0.0.1:8790',
+        fetchImpl: ((url: string, init?: RequestInit) => {
+          if (String(url).includes('/api/chat/status')) {
+            return Promise.resolve(
+              new Response(JSON.stringify({ enabled: true }), {
+                status: 200,
+                headers: { 'Content-Type': 'application/json' },
+              }),
+            );
+          }
+          return new Promise((_resolve, reject) => {
+            init?.signal?.addEventListener('abort', () => {
+              aborted = true;
+              reject(new DOMException('Aborted', 'AbortError'));
+            });
+          });
+        }) as typeof fetch,
+      });
+      document.body.appendChild(drawer.el);
+      try {
+        drawer.open();
+        await new Promise((r) => setTimeout(r, 20));
+        const input = drawer.el.querySelector<HTMLTextAreaElement>('[data-ask-input]');
+        const form = drawer.el.querySelector<HTMLFormElement>('form');
+        assert.ok(input && form);
+        input.value = 'Check O VI';
+        form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+        await new Promise((r) => setTimeout(r, 20));
+        drawer.close();
+        assert.equal(drawer.isOpen(), false);
+        assert.equal(aborted, true);
+      } finally {
+        drawer.destroy();
+      }
+    });
   });
 
   it('AskChatDrawer surfaces explicit notices on remote errors and missing key', () => {

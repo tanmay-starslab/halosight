@@ -221,7 +221,7 @@ describe('settingsStore', () => {
         aiProvider: 'openai',
         aiBaseUrl: 'https://api.openai.com/v1',
         aiModelId: 'gpt-4.1',
-        aiToolPolicy: 'read_only_auto',
+        aiToolPolicy: 'auto_readonly',
       });
       unsub();
 
@@ -623,13 +623,13 @@ describe('settingsStore', () => {
       settingsStore.update({
         aiProvider: 'anthropic',
         aiFallbackProvider: 'openrouter',
-        aiMaxToolSteps: 100, // clamped to 50
+        aiMaxToolSteps: 100, // clamped to 5 (MAX_AGENT_STEPS)
         aiTokenBudget: 999999, // clamped to 200000
       });
       let cfg = settingsStore.getAiProviderConfig();
       assert.equal(cfg.fallbackProvider, 'openrouter');
       assert.deepEqual(cfg.fallbackChain, ['anthropic', 'openrouter']);
-      assert.equal(cfg.maxToolSteps, 50);
+      assert.equal(cfg.maxToolSteps, 5);
       assert.equal(cfg.tokenBudget, 200000);
 
       // Switching primary provider to match fallback auto-clears self-fallback to 'none'

@@ -431,6 +431,12 @@
   border-color: var(--gold);
 }
 
+[data-theme='light'] .exp-tour-start-btn:hover {
+  background: #9a6508;
+  color: #ffffff;
+  border-color: #9a6508;
+}
+
 .exp-tour-steps-tag {
   font-size: 11px;
   font-weight: 600;

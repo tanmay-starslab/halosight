@@ -1144,13 +1144,35 @@ def check_layout_overlaps(page: Page, label: str) -> list[dict[str, Any]]:
             }
 
             const hLeft = visibleBox(header.querySelector('.header-left'));
+            const hWsNav = visibleBox(header.querySelector('.cgs-ws-nav'));
             const hCrumb = visibleBox(header.querySelector('.header-breadcrumb'));
             const hRight = visibleBox(header.querySelector('.header-right'));
             const headerParts = [
                 ['header-left', hLeft],
+                ['header-ws-nav', hWsNav],
                 ['header-breadcrumb', hCrumb],
                 ['header-right', hRight],
             ].filter(([, b]) => b !== null);
+
+            const popoutEl = header.querySelector('button[data-action="popout-workspace"]');
+            const hPopout = visibleBox(popoutEl);
+            if (hPopout && hCrumb) {
+                const ov = intersect(hPopout, hCrumb);
+                if (ov) {
+                    issues.push({ scope: 'host', pair: ['popout-workspace', 'header-breadcrumb'], overlap: ov, a: hPopout, b: hCrumb });
+                }
+            }
+            if (hPopout && popoutEl) {
+                const hit = document.elementFromPoint(hPopout.left + hPopout.width / 2, hPopout.top + hPopout.height / 2);
+                if (hit && !popoutEl.contains(hit)) {
+                    issues.push({
+                        scope: 'host',
+                        pair: ['popout-workspace', hit.getAttribute('data-slot') || hit.className || hit.tagName],
+                        reason: 'popout-workspace occluded at center',
+                        a: hPopout,
+                    });
+                }
+            }
 
             for (let i = 0; i < headerParts.length; i++) {
                 const [na, ba] = headerParts[i];
@@ -6584,23 +6606,31 @@ def run_suite(args: argparse.Namespace) -> int:
 
                         page.evaluate("() => { if (document.activeElement instanceof HTMLElement) document.activeElement.blur(); }")
 
-                        # 4. Verify 0 horizontal overflow at 1440x900, 1280x800, and 1024x700
+                        # 4. Verify 0 horizontal overflow and 0 header overlaps at 1440x900, 1366x768, 1280x800, and 1024x700
                         viewport_overflow_checks: list[dict[str, Any]] = []
-                        for vp_w, vp_h in [(1440, 900), (1280, 800), (1024, 700)]:
+                        for vp_w, vp_h in [(1440, 900), (1366, 768), (1280, 800), (1024, 700)]:
                             page.set_viewport_size({"width": vp_w, "height": vp_h})
                             page.wait_for_timeout(250)
                             ov = check_horizontal_overflow(page)
+                            vp_overlaps = check_layout_overlaps(page, f"accessibility_keyboard_audit_{vp_w}x{vp_h}")
                             viewport_overflow_checks.append(
                                 {
                                     "viewport": f"{vp_w}x{vp_h}",
                                     "hasOverflow": ov["hasOverflow"],
                                     "overflowPx": ov.get("overflowPx", 0),
+                                    "overlapCount": len(vp_overlaps),
                                 }
                             )
                             if ov["hasOverflow"]:
                                 page.set_viewport_size(orig_viewport)
                                 raise AssertionError(
                                     f"accessibility_keyboard_audit detected horizontal overflow at {vp_w}x{vp_h}: {ov}"
+                                )
+                            if vp_overlaps:
+                                overlap_violations.extend(vp_overlaps)
+                                page.set_viewport_size(orig_viewport)
+                                raise AssertionError(
+                                    f"accessibility_keyboard_audit detected layout overlap at {vp_w}x{vp_h}: {vp_overlaps[:3]}"
                                 )
                         page.set_viewport_size(orig_viewport)
                         page.wait_for_timeout(250)

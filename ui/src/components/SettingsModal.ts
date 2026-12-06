@@ -628,6 +628,9 @@ export class SettingsModal {
       }
 
       for (const grp of groups) {
+        if (grp.hasAttribute('data-search-row') && !grp.hidden) {
+          continue;
+        }
         const childRows = Array.from(grp.querySelectorAll<HTMLElement>('[data-search-row], [data-shortcut-item]'));
         if (childRows.length > 0) {
           grp.hidden = !childRows.some((c) => !c.hidden);
@@ -1404,7 +1407,7 @@ export class SettingsModal {
                         <span>IllustrisTNG API Key</span>
                         <span class="settings-status-pill" data-diag="tng-key-badge">Checking...</span>
                       </div>
-                      <div class="settings-row-sub" data-diag="tng-meta">Saved in browser localStorage by default (never logged or exported).</div>
+                      <div class="settings-row-sub" data-diag="tng-meta">Stored in browser localStorage when "Remember key locally" is checked (never logged or exported).</div>
                     </div>
                     <button type="button" class="mini-pill-btn" data-action="open-tng-tab">Open TNG Tab</button>
                   </div>
@@ -1506,10 +1509,12 @@ export class SettingsModal {
               <div
                 class="settings-group settings-offline-packs-section"
                 data-section="offline-data-packs"
-                data-search-row
-                data-search-keywords="offline data packs local cache cgs-pack preview 64 256 mmap hugging face archive streaming"
               >
-                <div class="settings-row settings-row-stacked settings-offline-header-row">
+                <div
+                  class="settings-row settings-row-stacked settings-offline-header-row"
+                  data-search-row
+                  data-search-keywords="offline data packs local cache cgs-pack preview 64 256 mmap hugging face archive streaming"
+                >
                   <div class="settings-offline-head">
                     <div class="settings-row-text">
                       <div class="settings-row-title">Offline Data Packs &amp; Cache</div>
@@ -1851,7 +1856,7 @@ export class SettingsModal {
                   </div>
                   <div class="segmented settings-seg" role="group" aria-label="Tool execution policy">
                     <button type="button" class="segmented-btn active" data-setting-seg="aiToolPolicy" data-value="ask">Ask Before Compute</button>
-                    <button type="button" class="segmented-btn" data-setting-seg="aiToolPolicy" data-value="read_only_auto">Auto Read-Only</button>
+                    <button type="button" class="segmented-btn" data-setting-seg="aiToolPolicy" data-value="auto_readonly">Auto Read-Only</button>
                     <button type="button" class="segmented-btn" data-setting-seg="aiToolPolicy" data-value="full_auto">Full Auto</button>
                   </div>
                 </div>
@@ -1889,9 +1894,9 @@ export class SettingsModal {
                       class="settings-text-input mono"
                       data-slot="ai-max-steps"
                       min="1"
-                      max="50"
+                      max="5"
                       step="1"
-                      value="12"
+                      value="5"
                       aria-label="Maximum tool steps per run"
                     />
                   </div>
@@ -2236,20 +2241,33 @@ export class SettingsModal {
     });
 
     // Temperature & Max Output Tokens
+    const parseFiniteInputNumber = (raw: string): number | null => {
+      const trimmed = raw.trim();
+      if (!trimmed) return null;
+      const n = Number(trimmed);
+      return Number.isFinite(n) ? n : null;
+    };
+
     const tempInput = this.el.querySelector<HTMLInputElement>('[data-slot="ai-temperature"]');
     tempInput?.addEventListener('change', () => {
       if (tempInput.readOnly || tempInput.getAttribute('aria-disabled') === 'true') return;
       const cur = settingsStore.get();
-      settingsStore.updateAiProviderProfile(cur.aiProvider, {
-        temperature: Number(tempInput.value),
-      });
+      const n = parseFiniteInputNumber(tempInput.value);
+      if (n !== null) {
+        settingsStore.updateAiProviderProfile(cur.aiProvider, { temperature: n });
+      }
+      const next = settingsStore.get();
+      tempInput.value = String(next.aiProfiles[next.aiProvider]?.temperature ?? 0.2);
     });
     const maxTokInput = this.el.querySelector<HTMLInputElement>('[data-slot="ai-max-tokens"]');
     maxTokInput?.addEventListener('change', () => {
       const cur = settingsStore.get();
-      settingsStore.updateAiProviderProfile(cur.aiProvider, {
-        maxOutputTokens: Number(maxTokInput.value),
-      });
+      const n = parseFiniteInputNumber(maxTokInput.value);
+      if (n !== null) {
+        settingsStore.updateAiProviderProfile(cur.aiProvider, { maxOutputTokens: n });
+      }
+      const next = settingsStore.get();
+      maxTokInput.value = String(next.aiProfiles[next.aiProvider]?.maxOutputTokens ?? 4096);
     });
 
     // Tool allowlist checkboxes
@@ -2272,11 +2290,19 @@ export class SettingsModal {
     });
     const maxStepsInput = this.el.querySelector<HTMLInputElement>('[data-slot="ai-max-steps"]');
     maxStepsInput?.addEventListener('change', () => {
-      settingsStore.update({ aiMaxToolSteps: Number(maxStepsInput.value) });
+      const n = parseFiniteInputNumber(maxStepsInput.value);
+      if (n !== null) {
+        settingsStore.update({ aiMaxToolSteps: n });
+      }
+      maxStepsInput.value = String(settingsStore.get().aiMaxToolSteps);
     });
     const tokenBudgetInput = this.el.querySelector<HTMLInputElement>('[data-slot="ai-token-budget"]');
     tokenBudgetInput?.addEventListener('change', () => {
-      settingsStore.update({ aiTokenBudget: Number(tokenBudgetInput.value) });
+      const n = parseFiniteInputNumber(tokenBudgetInput.value);
+      if (n !== null) {
+        settingsStore.update({ aiTokenBudget: n });
+      }
+      tokenBudgetInput.value = String(settingsStore.get().aiTokenBudget);
     });
 
     // Test Connection button
@@ -2336,6 +2362,7 @@ export class SettingsModal {
         const key = input.dataset.settingInput;
         if (key === 'slurmPartition') {
           settingsStore.update({ slurmPartition: input.value });
+          input.value = settingsStore.get().slurmPartition;
         } else if (key === 'aiBaseUrl') {
           const cur = settingsStore.get();
           const defUrl = AI_PROVIDER_DEFAULTS[cur.aiProvider].baseUrl;
@@ -2350,6 +2377,7 @@ export class SettingsModal {
         } else if (key === 'aiModelId') {
           const cur = settingsStore.get();
           settingsStore.updateAiProviderProfile(cur.aiProvider, { modelId: input.value });
+          input.value = settingsStore.get().aiModelId;
         }
       });
     });
@@ -2359,7 +2387,11 @@ export class SettingsModal {
       input.addEventListener('change', () => {
         const key = input.dataset.settingNumber;
         if (key === 'slurmCores') {
-          settingsStore.update({ slurmCores: Number(input.value) });
+          const n = parseFiniteInputNumber(input.value);
+          if (n !== null) {
+            settingsStore.update({ slurmCores: n });
+          }
+          input.value = String(settingsStore.get().slurmCores);
         }
       });
     });
@@ -2369,6 +2401,8 @@ export class SettingsModal {
     const tngRemember = this.el.querySelector<HTMLInputElement>('[data-slot="tng-remember-session"]');
     tngRemember?.addEventListener('change', () => {
       setTngRememberSessionEnabled(tngRemember.checked);
+      this.syncKeyBadges();
+      if (this.openState) void this.refreshDiagnostics();
     });
     this.el.querySelector('[data-action="save-tng-key"]')?.addEventListener('click', () => {
       if (!tngInput) return;
@@ -2563,6 +2597,15 @@ export class SettingsModal {
         const res = settingsStore.importJson(text);
         if (res.ok) {
           uisfx.play('select');
+          const imported = settingsStore.get();
+          if (res.appliedKeys.includes('cacheQuotaMb')) {
+            void syncServerCacheQuota(imported.cacheQuotaMb).then(() => {
+              if (this.openState) void this.refreshDiagnostics();
+            });
+          }
+          if (res.appliedKeys.includes('backendModeByToolkit')) {
+            void this.syncImportedBackendModes(imported.backendModeByToolkit);
+          }
           this.opts.onNotify?.('Settings imported', `Applied ${res.appliedKeys.length} preferences`);
         } else {
           this.opts.onNotify?.('Import failed', res.error ?? 'Invalid settings JSON');
@@ -2614,7 +2657,13 @@ export class SettingsModal {
         this.disarmResetButtons();
         uisfx.play('select');
         settingsStore.reset();
+        store.patch({ swapPanes: false });
+        setPreferLocalOfflinePacks(true);
+        this.syncOfflineDataPacksUI();
         this.resetBackendModes();
+        void syncServerCacheQuota(settingsStore.get().cacheQuotaMb).then(() => {
+          if (this.openState) void this.refreshDiagnostics();
+        });
         this.opts.onNotify?.('Settings restored to defaults', 'All categories reset');
       });
     });
@@ -2978,7 +3027,7 @@ export class SettingsModal {
     // Per-tool allowlist checkboxes
     this.el.querySelectorAll<HTMLInputElement>('[data-ai-tool-toggle]').forEach((cb) => {
       const id = cb.dataset.aiToolToggle as AiToolId;
-      if (id && id in settings.aiToolAllowlist) {
+      if (id && Object.prototype.hasOwnProperty.call(settings.aiToolAllowlist, id)) {
         cb.checked = Boolean(settings.aiToolAllowlist[id]);
         cb.closest('[data-ai-tool-chip]')?.classList.toggle('is-enabled', cb.checked);
       }
@@ -3157,6 +3206,61 @@ export class SettingsModal {
 
   private resolveCommandForPackage(pkg: BackendPackageStatusItem): string {
     return resolveBackendPackageCommand(pkg, this.backendsCmdFlavor);
+  }
+
+  private async syncImportedBackendModes(
+    modes: Record<string, BackendExecutionMode>,
+  ): Promise<void> {
+    for (const ctrl of this.backendModeAborts.values()) {
+      ctrl.abort();
+    }
+    this.backendModeAborts.clear();
+    this.pendingBackendModeKeys.clear();
+    const cleanModes: Record<string, BackendExecutionMode> = {};
+    for (const [k, v] of Object.entries(modes)) {
+      const nk = k.trim().toLowerCase();
+      if (nk && (v === 'upstream' || v === 'preview')) {
+        cleanModes[nk] = v;
+      }
+    }
+    if (this.backendsPayload) {
+      this.backendsPayload.modes = { ...cleanModes };
+      for (const pkg of this.backendsPayload.packages) {
+        const nk = pkg.id.trim().toLowerCase();
+        const mode: BackendExecutionMode = Object.prototype.hasOwnProperty.call(cleanModes, nk)
+          ? cleanModes[nk]
+          : 'auto';
+        pkg.mode = mode;
+        pkg.effective_mode =
+          mode === 'preview' ? 'preview' : pkg.installed ? 'upstream' : 'preview';
+      }
+      setCachedBackendsStatus(this.backendsPayload);
+      this.renderBackendsList();
+    }
+    try {
+      const resetResp = await fetch(`${API_BASE}/api/backends/mode`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ reset: true }),
+      });
+      if (!resetResp.ok) {
+        this.opts.onNotify?.('Imported locally', 'Server backend mode sync returned an error');
+        return;
+      }
+      for (const [toolkit, mode] of Object.entries(cleanModes)) {
+        const resp = await fetch(`${API_BASE}/api/backends/mode`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ toolkit, mode }),
+        });
+        if (!resp.ok) {
+          this.opts.onNotify?.('Imported locally', 'Server backend mode sync returned an error');
+          return;
+        }
+      }
+    } catch {
+      this.opts.onNotify?.('Imported locally', 'Server unreachable while syncing backend modes');
+    }
   }
 
   private resetBackendModes(): void {
@@ -3356,7 +3460,13 @@ export class SettingsModal {
       exeEl.setAttribute('data-tooltip', payload.python_executable || 'python3');
     }
     if (summaryEl) {
-      summaryEl.textContent = `${payload.installed_packages} / ${payload.total_packages} Native Upstream`;
+      const pkgs = Array.isArray(payload.packages) ? payload.packages : [];
+      const nativeUpstreamCount =
+        pkgs.length > 0
+          ? pkgs.filter((p) => p.installed && p.upstream_exec !== false).length
+          : payload.installed_packages;
+      const totalCount = pkgs.length > 0 ? pkgs.length : payload.total_packages;
+      summaryEl.textContent = `${nativeUpstreamCount} / ${totalCount} Native Upstream`;
     }
   }
 
@@ -3420,8 +3530,11 @@ export class SettingsModal {
       .map((pkg) => {
         const normKey = pkg.id.trim().toLowerCase();
         const upstreamState = backendUpstreamState(pkg);
+        const modeOverride = Object.prototype.hasOwnProperty.call(localModes, normKey)
+          ? localModes[normKey]
+          : undefined;
         const activeMode: BackendExecutionMode = effectiveBackendMode(
-          localModes[normKey] ?? pkg.mode ?? 'auto',
+          modeOverride ?? pkg.mode ?? 'auto',
           pkg,
         );
         const runsUpstream = pkg.installed && pkg.upstream_exec !== false;
@@ -3822,12 +3935,18 @@ export class SettingsModal {
         `${simCount} TNG simulations  |  ${cutoutCount} cached cutout${cutoutCount === 1 ? '' : 's'}`,
       );
     } else {
+      const rememberLocally = isTngRememberSessionEnabled();
       setPill(
         'tng-key-badge',
-        hasSessionKey ? 'Session Key Saved' : 'Offline',
+        hasSessionKey ? (rememberLocally ? 'Local Key Saved' : 'Session Key Saved') : 'Offline',
         hasSessionKey ? 'warn' : 'off',
       );
-      setText('tng-meta', 'Session-only credential, never saved to localStorage.');
+      setText(
+        'tng-meta',
+        rememberLocally
+          ? 'TNG server offline. Key is stored locally in browser localStorage across sessions (never logged or exported).'
+          : 'TNG server offline. Session-only credential in tab sessionStorage, never saved to localStorage.',
+      );
     }
 
     // 3. SSD & Memory Cache
@@ -3922,10 +4041,13 @@ export class SettingsModal {
     const slot = this.el?.querySelector?.<HTMLElement>('[data-slot="ai-auth-discovery-summary"]');
     if (!slot) return;
     const settings = settingsStore.get();
+    const openRouterKey = getAiProviderApiKey('openrouter');
     const summary = buildAiAuthDiscoverySummary(this.lastDetected, {
       activeProvider: settings.aiProvider,
-      hasOpenRouterSessionKey: Boolean(getAiProviderApiKey('openrouter')),
-      sessionStorageOptIn: isAiSessionStorageOptIn(),
+      hasOpenRouterSessionKey: Boolean(openRouterKey),
+      sessionStorageOptIn:
+        isAiSessionStorageOptIn() ||
+        (Boolean(openRouterKey) && getAiKeyStorageMode('openrouter') === 'session'),
       hasActiveProviderKey: Boolean(getAiProviderApiKey(settings.aiProvider)),
       useServerEnv: Boolean(settings.aiUseServerEnv),
       probing,
@@ -4037,6 +4159,8 @@ export class SettingsModal {
     this.pendingBackendModeKeys?.clear();
     this.clearAllCopyButtonTimers();
     this.disarmResetButtons();
+    this.managedEnvs?.destroy();
+    this.managedEnvs = null;
     this._focusTrap?.destroy();
     this._focusTrap = null;
     this.unsubSettings?.();

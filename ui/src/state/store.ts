@@ -157,6 +157,28 @@ function readQueryTheme(): ThemeMode | undefined {
   return undefined;
 }
 
+export function readUrlThemeOverride(): ThemeMode | undefined {
+  return readQueryTheme() ?? parseWorkspaceHash().theme;
+}
+
+export function readPersistedDefaultScale(): ScaleId | undefined {
+  try {
+    if (typeof localStorage === 'undefined') return undefined;
+    const raw = localStorage.getItem('cgs_studio_settings_v1');
+    if (!raw) return undefined;
+    const parsed = JSON.parse(raw) as Record<string, unknown> | null;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return undefined;
+    const candidate =
+      parsed.settings && typeof parsed.settings === 'object' && !Array.isArray(parsed.settings)
+        ? (parsed.settings as Record<string, unknown>).defaultScale
+        : parsed.defaultScale;
+    if (isValidScale(candidate)) return candidate;
+  } catch {
+    // ignore storage errors
+  }
+  return undefined;
+}
+
 function readPersistedUiMode(): UiMode | undefined {
   try {
     const saved = localStorage.getItem(UI_MODE_STORAGE_KEY);
@@ -303,7 +325,7 @@ export function resolveInitialLayoutMode(opts: {
   return '3d';
 }
 
-function resolveInitialWorkspace(): {
+export function resolveInitialWorkspace(): {
   object: CosmicObject;
   scale: ScaleId;
   theme: ThemeMode;
@@ -384,7 +406,8 @@ function resolveInitialWorkspace(): {
     object = getDefaultObjectForScale(savedState.scale);
   }
   if (!object) {
-    object = NATIVE_BENCHMARK_GALAXY;
+    const defaultScale = readPersistedDefaultScale();
+    object = defaultScale ? getDefaultObjectForScale(defaultScale) : NATIVE_BENCHMARK_GALAXY;
   }
 
   return {
