@@ -17,6 +17,7 @@ import {
 import { initLiveRpcSync, liveRpcClient } from './api/liveRpc';
 import { copyTextToClipboard } from './lib/kinematics';
 import { normalizeToolkitId } from './lib/toolkitIds';
+import { createToolkitPopoutActivator } from './lib/toolkitPopoutActivator';
 import { volumeDecodeClient } from './workers/volumeDecodeClient';
 import type { FigureComposerContext } from './components/FigureComposerModal';
 import type { HodSurveyPresetId } from './components/HalotoolsToolkitModal';
@@ -5699,39 +5700,38 @@ function bootstrap(): () => void {
     }
   };
 
-  activateToolkitPopout = (toolkitId: string | null, opts?: { updateUrl?: boolean }) => {
-    if (!toolkitId) {
-      workspaceRouter.setActiveToolkit(null, opts);
-      delete document.documentElement.dataset.toolkit;
-      toolkitPopoutInstance?.setToolkit(null);
-      shell.style.display = '';
+  const runActivateToolkitPopout = createToolkitPopoutActivator({
+    loadRegistry: () => import('./lib/toolkitRegistry'),
+    ensurePopoutView: () => ensureToolkitPopoutLoaded(),
+    getExistingPopoutView: () => toolkitPopoutInstance,
+    setActiveToolkit: (tkId, opts) => workspaceRouter.setActiveToolkit(tkId, opts),
+    setDatasetToolkit: (tkId) => {
+      if (tkId) {
+        document.documentElement.dataset.toolkit = tkId;
+      } else {
+        delete document.documentElement.dataset.toolkit;
+      }
+    },
+    setShellVisible: (visible) => {
+      shell.style.display = visible ? '' : 'none';
+    },
+    getActiveFitsPath: () => activeFitsPath,
+    onShowShell: () => {
       requestAnimationFrame(() => {
         handleResize();
       });
-      return;
-    }
-    void Promise.all([import('./lib/toolkitRegistry'), ensureToolkitPopoutLoaded()])
-      .then(([{ getToolkitById }, popoutView]) => {
-        const spec = getToolkitById(toolkitId);
-        workspaceRouter.setActiveToolkit(spec?.id ?? null, opts);
-        if (spec) {
-          document.documentElement.dataset.toolkit = spec.id;
-          shell.style.display = 'none';
-          popoutView.setFitsPath(activeFitsPath);
-          popoutView.setToolkit(spec.id);
-        } else {
-          delete document.documentElement.dataset.toolkit;
-          popoutView.setToolkit(null);
-          shell.style.display = '';
-          requestAnimationFrame(() => {
-            handleResize();
-          });
-        }
-      })
-      .catch((err: unknown) => {
-        const msg = err instanceof Error ? err.message : String(err);
-        showToast('Failed to load toolkit popout view', msg);
-      });
+    },
+    onError: (err) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      showToast('Failed to load toolkit popout view', msg);
+    },
+  });
+
+  activateToolkitPopout = (toolkitId: string | null, opts?: { updateUrl?: boolean }) => {
+    void runActivateToolkitPopout(toolkitId, opts).catch((err: unknown) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      showToast('Failed to load toolkit popout view', msg);
+    });
   };
 
   const floatingWindowManagerCache = createResilientAsyncCache(() =>

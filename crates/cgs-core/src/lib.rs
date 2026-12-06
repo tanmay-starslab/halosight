@@ -1077,8 +1077,9 @@ pub use voigt_fit::{
 pub use volume::{
     voxelize_cube, voxelize_cube_raw, voxelize_multilevel, voxelize_multilevel_with_bounds,
     voxelize_multilevel_with_stretch, voxelize_single_level_with_bounds,
-    voxelize_single_level_with_stretch, MultilevelLevel, MultilevelVolume,
-    MultilevelVolumeRequest, VolumeCube, VolumeField, VolumeRequest, MULTILEVEL_HALF_FRACTIONS,
+    voxelize_single_level_with_stretch, voxelize_single_level_with_stretch_and_bounds,
+    MultilevelLevel, MultilevelVolume, MultilevelVolumeRequest, VolumeCube, VolumeField,
+    VolumeRequest, MULTILEVEL_HALF_FRACTIONS,
 };
 pub use voronoi_render::{
     render_voronoi_frame, LocalVoronoiIndex, VoronoiCamera, VoronoiField, VoronoiFrame,

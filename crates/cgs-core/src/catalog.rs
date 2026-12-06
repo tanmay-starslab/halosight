@@ -67,6 +67,7 @@ pub enum CatalogFamily {
     CaesarSimba,
     Fire2Catalog,
     EagleSubfind,
+    CamelsCatalog,
     GenericTabular,
 }
 
@@ -92,6 +93,7 @@ impl CatalogFamily {
             Self::CaesarSimba => "CAESAR / SIMBA",
             Self::Fire2Catalog => "FIRE-2 Catalog",
             Self::EagleSubfind => "EAGLE Subfind",
+            Self::CamelsCatalog => "CAMELS Catalog",
             Self::GenericTabular => "Tabular Catalog",
         }
     }
@@ -117,6 +119,7 @@ impl CatalogFamily {
             Self::CaesarSimba => "caesar",
             Self::Fire2Catalog => "fire2",
             Self::EagleSubfind => "eagle",
+            Self::CamelsCatalog => "camels",
             Self::GenericTabular => "cat",
         }
     }
@@ -160,6 +163,7 @@ impl CatalogFamily {
             "caesarsimba" | "caesar_simba" | "caesar" | "simba" => Self::CaesarSimba,
             "fire2catalog" | "fire2_catalog" | "fire2" | "fire" => Self::Fire2Catalog,
             "eaglesubfind" | "eagle_subfind" | "eagle" => Self::EagleSubfind,
+            "camelscatalog" | "camels_catalog" | "camels" => Self::CamelsCatalog,
             _ => Self::GenericTabular,
         }
     }
@@ -328,6 +332,7 @@ pub struct JoinedCatalogSummary {
     pub id_column: String,
     pub row_count: usize,
     pub matched_rows: usize,
+    pub duplicate_id_count: usize,
     pub column_count: usize,
 }
 
@@ -483,22 +488,29 @@ impl JoinedCatalogStore {
         }
 
         // Determine unified row_ids and id_to_row in a minimal number of hash operations.
-        let (row_ids, id_to_row, primary_local_map): (Vec<i64>, FastIdMap, Vec<usize>) = match mode
-        {
+        let (row_ids, id_to_row, primary_local_map, primary_dup_count): (
+            Vec<i64>,
+            FastIdMap,
+            Vec<usize>,
+            usize,
+        ) = match mode {
             JoinMode::Left => {
                 let cap = tables[0].row_ids.len();
                 let mut map: FastIdMap = HashMap::with_capacity_and_hasher(cap, Default::default());
                 let mut ids = Vec::with_capacity(cap);
                 let mut local_idx = Vec::with_capacity(cap);
+                let mut dup_count = 0usize;
                 for (i, &id) in tables[0].row_ids.iter().enumerate() {
                     if let std::collections::hash_map::Entry::Vacant(e) = map.entry(id) {
                         let out_row = ids.len();
                         e.insert(out_row);
                         ids.push(id);
                         local_idx.push(i);
+                    } else {
+                        dup_count += 1;
                     }
                 }
-                (ids, map, local_idx)
+                (ids, map, local_idx, dup_count)
             }
             JoinMode::Inner => {
                 let sec_sets: Vec<FastIdSet> = tables[1..]
@@ -511,20 +523,25 @@ impl JoinedCatalogStore {
                     })
                     .collect();
                 let cap = tables[0].row_ids.len();
+                let mut seen_primary: FastIdSet =
+                    HashSet::with_capacity_and_hasher(cap, Default::default());
                 let mut map: FastIdMap = HashMap::with_capacity_and_hasher(cap, Default::default());
                 let mut ids = Vec::with_capacity(cap);
                 let mut local_idx = Vec::with_capacity(cap);
+                let mut dup_count = 0usize;
                 for (i, &id) in tables[0].row_ids.iter().enumerate() {
+                    if !seen_primary.insert(id) {
+                        dup_count += 1;
+                        continue;
+                    }
                     if sec_sets.iter().all(|s| s.contains(&id)) {
-                        if let std::collections::hash_map::Entry::Vacant(e) = map.entry(id) {
-                            let out_row = ids.len();
-                            e.insert(out_row);
-                            ids.push(id);
-                            local_idx.push(i);
-                        }
+                        let out_row = ids.len();
+                        map.insert(id, out_row);
+                        ids.push(id);
+                        local_idx.push(i);
                     }
                 }
-                (ids, map, local_idx)
+                (ids, map, local_idx, dup_count)
             }
         };
 
@@ -548,11 +565,19 @@ impl JoinedCatalogStore {
             // Single-HashMap scatter mapping: joined_row -> local_row (usize::MAX if unmatched)
             let mut row_mapping: Vec<usize> = vec![usize::MAX; n_rows];
             let mut matched_rows = 0usize;
+            let mut duplicate_id_count = 0usize;
             if t_idx == 0 {
                 row_mapping.copy_from_slice(&primary_local_map);
                 matched_rows = n_rows;
+                duplicate_id_count = primary_dup_count;
             } else {
+                let mut seen_ids: FastIdSet =
+                    HashSet::with_capacity_and_hasher(tbl.row_ids.len(), Default::default());
                 for (local_i, &id) in tbl.row_ids.iter().enumerate() {
+                    if !seen_ids.insert(id) {
+                        duplicate_id_count += 1;
+                        continue;
+                    }
                     if let Some(&joined_r) = id_to_row.get(&id) {
                         if row_mapping[joined_r] == usize::MAX {
                             row_mapping[joined_r] = local_i;
@@ -632,6 +657,7 @@ impl JoinedCatalogStore {
                 id_column: tbl.id_column.clone(),
                 row_count: tbl.row_count,
                 matched_rows,
+                duplicate_id_count,
                 column_count: tbl.columns.len(),
             });
         }
@@ -685,9 +711,29 @@ impl JoinedCatalogStore {
         let mut filter_specs: Vec<(usize, Option<f64>, Option<f64>)> =
             Vec::with_capacity(req.filters.len());
         for f in &req.filters {
-            if let Some(&idx) = self.col_index.get(&f.column) {
-                filter_specs.push((idx, f.min, f.max));
+            let &idx = self
+                .col_index
+                .get(&f.column)
+                .ok_or_else(|| format!("Unknown filter column '{}'", f.column))?;
+            if let Some(lo) = f.min {
+                if !lo.is_finite() {
+                    return Err(format!("Non-finite min bound for filter column '{}'", f.column));
+                }
             }
+            if let Some(hi) = f.max {
+                if !hi.is_finite() {
+                    return Err(format!("Non-finite max bound for filter column '{}'", f.column));
+                }
+            }
+            if let (Some(lo), Some(hi)) = (f.min, f.max) {
+                if lo > hi {
+                    return Err(format!(
+                        "Invalid filter range for column '{}': min ({lo}) > max ({hi})",
+                        f.column
+                    ));
+                }
+            }
+            filter_specs.push((idx, f.min, f.max));
         }
 
         let x_col = &self.columns[x_idx];
@@ -806,13 +852,21 @@ impl JoinedCatalogStore {
         for (c_idx, col) in self.columns.iter().enumerate() {
             let t_idx = self.col_table_idx[c_idx];
             let v = col.values[row];
+            let finite_v = if v.is_finite() { Some(v) } else { None };
             let str_v = col
                 .str_values
                 .as_ref()
                 .and_then(|sv| sv.get(row))
                 .filter(|s| !s.is_empty())
-                .cloned();
-            let finite_v = if v.is_finite() { Some(v) } else { None };
+                .cloned()
+                .or_else(|| {
+                    finite_v.and_then(|_| {
+                        col.int_values
+                            .as_ref()
+                            .and_then(|iv| iv.get(row))
+                            .map(|i| i.to_string())
+                    })
+                });
             if finite_v.is_none() && str_v.is_none() {
                 continue;
             }
@@ -846,115 +900,142 @@ impl JoinedCatalogStore {
 /// Automatically recognize the astrophysical catalog family from filename and dataset/column names.
 pub fn detect_catalog_family(filename: &str, dataset_paths: &[String]) -> CatalogFamily {
     let fname = filename.to_ascii_lowercase();
-    let lower_cols: Vec<String> = dataset_paths
+    let lower_segs: Vec<Vec<String>> = dataset_paths
         .iter()
-        .map(|s| s.to_ascii_lowercase())
+        .map(|s| {
+            s.to_ascii_lowercase()
+                .split('/')
+                .filter(|seg| !seg.is_empty())
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .filter(|segs| !segs.is_empty())
         .collect();
-    let has_col = |needle: &str| lower_cols.iter().any(|c| c.contains(needle));
+    let has_exact = |needle: &str| {
+        lower_segs
+            .iter()
+            .any(|segs| segs.last().is_some_and(|leaf| leaf == needle) || segs.iter().any(|s| s == needle))
+    };
+    let has_prefix = |prefix: &str| {
+        lower_segs
+            .iter()
+            .any(|segs| segs.last().is_some_and(|leaf| leaf.starts_with(prefix)))
+    };
 
     // 1. Specific TNG supplementary & cluster catalogs by dataset signatures
-    if has_col("circabove07") || has_col("circtwicebelow0") || fname.contains("stellar_circs") {
+    if has_prefix("circabove07") || has_prefix("circtwicebelow0") || fname.contains("stellar_circs") {
         return CatalogFamily::TngStellarCircs;
     }
-    if has_col("m_h2_") || has_col("m_hi") || has_col("m_neutral_h") || fname.contains("hih2") {
+    if has_prefix("m_h2_")
+        || has_exact("m_hi")
+        || has_prefix("m_hi_")
+        || has_exact("m_neutral_h")
+        || has_prefix("m_neutral_h_")
+        || fname.contains("hih2")
+    {
         return CatalogFamily::TngHiH2;
     }
-    if has_col("stellarmassexsitu")
-        || has_col("stellarmassinsitu")
-        || has_col("nummajormergerstotal")
+    if has_exact("stellarmassexsitu")
+        || has_exact("stellarmassinsitu")
+        || has_exact("nummajormergerstotal")
         || fname.contains("stellar_assembly")
     {
         return CatalogFamily::TngStellarAssembly;
     }
-    if has_col("sfr_msunperyrs_in_rad") || fname.contains("sfr_catalog") || fname.contains("sfr_cat")
+    if has_prefix("sfr_msunperyrs_in_rad")
+        || fname.contains("sfr_catalog")
+        || fname.contains("sfr_cat")
     {
         return CatalogFamily::TngSfrCatalog;
     }
-    if has_col("f_cold_disk")
-        || has_col("kappa_rot")
+    if has_exact("f_cold_disk")
+        || has_exact("kappa_rot")
         || fname.contains("morphs_kinematic")
         || fname.contains("kinematic_decomp")
     {
         return CatalogFamily::TngMorphsKinematic;
     }
-    if has_col("p_late")
-        || has_col("t_type")
+    if has_exact("p_late")
+        || has_exact("t_type")
         || fname.contains("morphs_deeplearn")
         || fname.contains("deeplearn")
     {
         return CatalogFamily::TngMorphsDeepLearn;
     }
-    if has_col("subhalo_stellarphot")
+    if has_prefix("subhalo_stellarphot")
         || fname.contains("sdss_phot")
         || fname.contains("photometry")
     {
         return CatalogFamily::TngSdssPhotometry;
     }
-    if (has_col("gini") && has_col("m20"))
-        || has_col("sersic_n")
+    if ((has_exact("gini") || has_prefix("gini_")) && (has_exact("m20") || has_prefix("m20_")))
+        || has_exact("sersic_n")
+        || has_prefix("sersic_n_")
         || fname.contains("skirt")
     {
         return CatalogFamily::TngSkirtMorphs;
     }
-    if has_col("d_skel")
-        || has_col("d_saddle")
-        || has_col("d_minima")
+    if has_exact("d_skel")
+        || has_prefix("d_saddle")
+        || has_exact("d_minima")
         || fname.contains("disperse")
     {
         return CatalogFamily::TngDisperse;
     }
-    if has_col("t_cool_0")
-        || has_col("tcool_0")
-        || has_col("k_0")
-        || has_col("k0_kev")
-        || has_col("c_sb")
+    if has_exact("t_cool_0")
+        || has_prefix("t_cool_0_")
+        || has_exact("tcool_0")
+        || has_prefix("tcool_0_")
+        || has_exact("k_0")
+        || has_exact("k0")
+        || has_prefix("k0_kev")
+        || has_exact("c_sb")
         || fname.contains("coolcore")
         || fname.contains("cool_core")
     {
         return CatalogFamily::TngClusterCoolCore;
     }
-    if has_col("f_sub")
-        || has_col("offset_com")
-        || has_col("virial_ratio")
+    if has_exact("f_sub")
+        || has_exact("offset_com")
+        || has_exact("virial_ratio")
         || fname.contains("relaxedness")
         || fname.contains("relaxed")
     {
         return CatalogFamily::TngClusterRelaxedness;
     }
-    if has_col("c200c")
-        || has_col("spin_bullock")
+    if has_exact("c200c")
+        || has_exact("spin_bullock")
         || fname.contains("halo_structure")
     {
         return CatalogFamily::TngHaloStructure;
     }
-    if has_col("m_star_30kpc")
-        || has_col("m_tot_30kpc")
+    if has_exact("m_star_30kpc")
+        || has_exact("m_tot_30kpc")
         || fname.contains("aperture_mass")
     {
         return CatalogFamily::TngApertureMasses;
     }
-    if has_col("bh_cumegy")
-        || has_col("id_out")
-        || has_col("lambda_edd")
-        || fname.contains("blackhole_merger")
-        || fname.contains("blackhole_detail")
+    if has_prefix("bh_cumegy")
+        || has_exact("id_out")
+        || has_exact("lambda_edd")
+        || fname.contains("blackhole")
         || fname.contains("bh_summary")
     {
         return CatalogFamily::TngBlackholeSummary;
     }
 
-    // 2. Multi-simulation catalogs: CAESAR/SIMBA, EAGLE, FIRE-2, TNG Group Catalog
-    if has_col("galaxy_data")
-        || has_col("halo_data")
-        || has_col("caesar_galaxy_index")
+    // 2. Multi-simulation catalogs: CAESAR/SIMBA, EAGLE, FIRE-2, TNG Group Catalog, CAMELS
+    if has_exact("galaxy_data")
+        || has_exact("halo_data")
+        || has_exact("caesar_galaxy_index")
         || fname.contains("caesar")
         || fname.contains("simba")
     {
         return CatalogFamily::CaesarSimba;
     }
     if fname.contains("eagle")
-        || (has_col("subfind") && has_col("aperture"))
-        || has_col("groupnumber")
+        || (has_exact("subfind") && has_exact("aperture"))
+        || has_exact("groupnumber")
     {
         return CatalogFamily::EagleSubfind;
     }
@@ -962,18 +1043,25 @@ pub fn detect_catalog_family(filename: &str, dataset_paths: &[String]) -> Catalo
         || fname.contains("m12i")
         || fname.contains("m12f")
         || fname.contains("m12m")
-        || has_col("formed_mass_msun")
-        || has_col("mean_sfr_msun_per_yr")
+        || has_exact("formed_mass_msun")
+        || has_exact("mean_sfr_msun_per_yr")
     {
         return CatalogFamily::Fire2Catalog;
     }
     if fname.contains("fof_subhalo_tab")
         || fname.contains("groups_")
-        || has_col("subhalomasstype")
-        || has_col("group_m_crit200")
-        || has_col("subhalosfr")
+        || has_exact("subhalomasstype")
+        || has_exact("group_m_crit200")
+        || has_exact("subhalosfr")
+        || has_exact("subhalogasmetallicity")
     {
         return CatalogFamily::TngGroupCatalog;
+    }
+    if fname.contains("camels")
+        || (has_exact("a_sn1") && has_exact("a_agn1"))
+        || has_exact("camels_suite")
+    {
+        return CatalogFamily::CamelsCatalog;
     }
 
     CatalogFamily::GenericTabular
@@ -1054,6 +1142,66 @@ pub fn enrich_column_metadata(
             "Stellar Half-Mass Radius".into(),
             "kpc".into(),
             "3D radius enclosing half of the subhalo stellar mass".into(),
+            true,
+        ),
+        "subhalohalfmassrad" => (
+            "Total Half-Mass Radius".into(),
+            "kpc".into(),
+            "3D radius enclosing half of the total bound subhalo mass".into(),
+            true,
+        ),
+        "subhalomass" => (
+            "Total Subhalo Mass".into(),
+            "Msun".into(),
+            "Total mass bound to the subhalo".into(),
+            true,
+        ),
+        "subhalomassinrad" => (
+            "Total Mass within 2 R_1/2,*".into(),
+            "Msun".into(),
+            "Total bound mass within twice the stellar half-mass radius".into(),
+            true,
+        ),
+        "m_star_in_rad" => (
+            "Stellar Mass within 2 R_1/2,*".into(),
+            "Msun".into(),
+            "Stellar mass within twice the stellar half-mass radius".into(),
+            true,
+        ),
+        "m_gas_in_rad" => (
+            "Gas Mass within 2 R_1/2,*".into(),
+            "Msun".into(),
+            "Gas mass within twice the stellar half-mass radius".into(),
+            true,
+        ),
+        "m_dm_in_rad" => (
+            "DM Mass within 2 R_1/2,*".into(),
+            "Msun".into(),
+            "Dark matter mass within twice the stellar half-mass radius".into(),
+            true,
+        ),
+        "m_bh_in_rad" => (
+            "SMBH Mass within 2 R_1/2,*".into(),
+            "Msun".into(),
+            "Black hole mass within twice the stellar half-mass radius".into(),
+            true,
+        ),
+        "subhalobhmdot" | "mdot_bh_msun_yr" => (
+            "SMBH Accretion Rate (Mdot_BH)".into(),
+            "Msun/yr".into(),
+            "Instantaneous Bondi black hole mass accretion rate".into(),
+            true,
+        ),
+        "group_r_mean200" => (
+            "Mean Overdensity Radius (R200m)".into(),
+            "kpc".into(),
+            "Physical radius enclosing 200x mean background density".into(),
+            true,
+        ),
+        "group_r_tophat200" => (
+            "Virial Top-Hat Radius (R_vir)".into(),
+            "kpc".into(),
+            "Physical spherical top-hat virial radius".into(),
             true,
         ),
         // Stellar Circularities (Genel+15)
@@ -1401,8 +1549,9 @@ pub fn load_csv_catalog(path: &Path) -> Result<CatalogTable, String> {
 }
 
 fn detect_delimiter(content: &str) -> char {
+    let content = content.trim_start_matches('\u{feff}');
     for line in content.lines() {
-        let trimmed = line.trim();
+        let trimmed = line.trim().trim_start_matches('\u{feff}');
         if trimmed.is_empty() || trimmed.starts_with('#') {
             continue;
         }
@@ -1413,13 +1562,64 @@ fn detect_delimiter(content: &str) -> char {
     ','
 }
 
+/// Push a completed CSV/TSV record while enforcing row, column, and cell ceilings incrementally.
+fn push_delimited_record(
+    name: &str,
+    records: &mut Vec<Vec<String>>,
+    row: &mut Vec<String>,
+    header_cols: &mut Option<usize>,
+) -> Result<(), String> {
+    if row.len() == 1 && row[0].trim().is_empty() {
+        row.clear();
+        return Ok(());
+    }
+    if row[0].trim_start().starts_with('#') {
+        row.clear();
+        return Ok(());
+    }
+    let cols = row.len();
+    if cols > MAX_CSV_CATALOG_COLS {
+        return Err(format!(
+            "Catalog '{name}' has {cols} columns, exceeding maximum allowed ({MAX_CSV_CATALOG_COLS})"
+        ));
+    }
+    match *header_cols {
+        None => {
+            *header_cols = Some(cols);
+        }
+        Some(n_cols) => {
+            let n_rows = records.len(); // existing records = 1 header + (n_rows - 1) data rows -> including this row, n_rows data rows
+            if n_rows > MAX_CSV_CATALOG_ROWS {
+                return Err(format!(
+                    "Catalog '{name}' has {n_rows} rows, exceeding maximum allowed ({MAX_CSV_CATALOG_ROWS})"
+                ));
+            }
+            if n_cols
+                .checked_mul(n_rows)
+                .is_none_or(|cells| cells > MAX_CSV_CATALOG_CELLS)
+            {
+                return Err(format!(
+                    "Catalog '{name}' dimensions ({n_rows} rows x {n_cols} cols) exceed maximum allowed cell count ({MAX_CSV_CATALOG_CELLS})"
+                ));
+            }
+        }
+    }
+    records.push(std::mem::take(row));
+    Ok(())
+}
+
 /// Parse RFC-4180 CSV/TSV records handling quoted commas, `""` escapes, and embedded newlines.
-fn parse_delimited_records(content: &str, delimiter: char) -> Vec<Vec<String>> {
+fn parse_delimited_records(
+    name: &str,
+    content: &str,
+    delimiter: char,
+) -> Result<Vec<Vec<String>>, String> {
     let mut records: Vec<Vec<String>> = Vec::new();
     let mut row: Vec<String> = Vec::new();
     let mut field = String::new();
     let mut in_quotes = false;
     let mut at_field_start = true;
+    let mut header_cols: Option<usize> = None;
     let mut chars = content.chars().peekable();
 
     while let Some(ch) = chars.next() {
@@ -1438,36 +1638,28 @@ fn parse_delimited_records(content: &str, delimiter: char) -> Vec<Vec<String>> {
             in_quotes = true;
             at_field_start = false;
         } else if ch == delimiter {
+            if row.len() >= MAX_CSV_CATALOG_COLS {
+                return Err(format!(
+                    "Catalog '{name}' has >{MAX_CSV_CATALOG_COLS} columns, exceeding maximum allowed ({MAX_CSV_CATALOG_COLS})"
+                ));
+            }
             row.push(std::mem::take(&mut field));
             at_field_start = true;
         } else if ch == '\n' {
             row.push(std::mem::take(&mut field));
-            if !(row.len() == 1 && row[0].trim().is_empty()) {
-                if !row[0].trim_start().starts_with('#') {
-                    records.push(std::mem::take(&mut row));
-                } else {
-                    row.clear();
-                }
-            } else {
-                row.clear();
-            }
+            push_delimited_record(name, &mut records, &mut row, &mut header_cols)?;
             at_field_start = true;
         } else if ch == '\r' {
             if chars.peek() == Some(&'\n') {
                 chars.next();
             }
             row.push(std::mem::take(&mut field));
-            if !(row.len() == 1 && row[0].trim().is_empty()) {
-                if !row[0].trim_start().starts_with('#') {
-                    records.push(std::mem::take(&mut row));
-                } else {
-                    row.clear();
-                }
-            } else {
-                row.clear();
-            }
+            push_delimited_record(name, &mut records, &mut row, &mut header_cols)?;
             at_field_start = true;
         } else {
+            if ch == '\u{feff}' && at_field_start {
+                continue;
+            }
             field.push(ch);
             if !ch.is_whitespace() {
                 at_field_start = false;
@@ -1477,12 +1669,10 @@ fn parse_delimited_records(content: &str, delimiter: char) -> Vec<Vec<String>> {
 
     if !field.is_empty() || !row.is_empty() {
         row.push(field);
-        if !(row.len() == 1 && row[0].trim().is_empty()) && !row[0].trim_start().starts_with('#') {
-            records.push(row);
-        }
+        push_delimited_record(name, &mut records, &mut row, &mut header_cols)?;
     }
 
-    records
+    Ok(records)
 }
 
 const ID_COLUMN_CANDIDATES: &[&str] = &[
@@ -1507,7 +1697,8 @@ pub fn parse_csv_catalog_str(
     content: &str,
     delimiter: char,
 ) -> Result<CatalogTable, String> {
-    let records = parse_delimited_records(content, delimiter);
+    let content = content.trim_start_matches('\u{feff}');
+    let records = parse_delimited_records(name, content, delimiter)?;
     if records.len() < 2 {
         return Err(format!(
             "Catalog '{name}' must have a header row and at least one data row"
@@ -1529,24 +1720,6 @@ pub fn parse_csv_catalog_str(
     let n_cols = headers.len();
     let data_rows = &records[1..];
     let n_rows = data_rows.len();
-    if n_cols > MAX_CSV_CATALOG_COLS {
-        return Err(format!(
-            "Catalog '{name}' has {n_cols} columns, exceeding maximum allowed ({MAX_CSV_CATALOG_COLS})"
-        ));
-    }
-    if n_rows > MAX_CSV_CATALOG_ROWS {
-        return Err(format!(
-            "Catalog '{name}' has {n_rows} rows, exceeding maximum allowed ({MAX_CSV_CATALOG_ROWS})"
-        ));
-    }
-    if n_cols
-        .checked_mul(n_rows)
-        .is_none_or(|cells| cells > MAX_CSV_CATALOG_CELLS)
-    {
-        return Err(format!(
-            "Catalog '{name}' dimensions ({n_rows} rows x {n_cols} cols) exceed maximum allowed cell count ({MAX_CSV_CATALOG_CELLS})"
-        ));
-    }
 
     let family = detect_catalog_family(name, &headers);
     let snapshot_num = infer_snapshot_from_name(name);
@@ -1565,28 +1738,35 @@ pub fn parse_csv_catalog_str(
 
     let (id_column, row_ids) = if let Some(idx) = id_col_idx {
         let mut parsed_ids = Vec::with_capacity(n_rows);
-        let mut all_valid = true;
         for (r_idx, rec) in data_rows.iter().enumerate() {
             let raw = rec.get(idx).map(|s| s.trim()).unwrap_or("");
             if let Ok(iv) = raw.parse::<i64>() {
                 parsed_ids.push(iv);
             } else if let Ok(fv) = raw.parse::<f64>() {
-                if fv.is_finite() {
-                    parsed_ids.push(fv.round() as i64);
+                // Only accept exact finite integral floats strictly within signed 64-bit integer range
+                // (2^63 = 9223372036854775808.0 exceeds i64::MAX and would saturate).
+                if fv.is_finite()
+                    && fv.fract() == 0.0
+                    && fv >= (i64::MIN as f64)
+                    && fv < 9_223_372_036_854_775_808.0_f64
+                {
+                    parsed_ids.push(fv as i64);
                 } else {
-                    all_valid = false;
-                    parsed_ids.push(r_idx as i64);
+                    return Err(format!(
+                        "Catalog '{name}' ID column '{}' contains non-finite, fractional, or out-of-range ID '{raw}' at data row {}",
+                        headers[idx],
+                        r_idx + 1
+                    ));
                 }
             } else {
-                all_valid = false;
-                parsed_ids.push(r_idx as i64);
+                return Err(format!(
+                    "Catalog '{name}' ID column '{}' contains invalid or missing ID '{raw}' at data row {}",
+                    headers[idx],
+                    r_idx + 1
+                ));
             }
         }
-        if all_valid {
-            (headers[idx].clone(), parsed_ids)
-        } else {
-            ("row_index".to_string(), (0..n_rows as i64).collect())
-        }
+        (headers[idx].clone(), parsed_ids)
     } else {
         ("row_index".to_string(), (0..n_rows as i64).collect())
     };
@@ -1737,31 +1917,84 @@ fn compute_pearson_and_fit(points: &[ScatterPoint]) -> (Option<f64>, Option<f64>
     let inv_n = 1.0 / (n as f64);
     let mut sum_x = 0.0;
     let mut sum_y = 0.0;
+    let mut min_x = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
     for p in points {
         sum_x += p.x;
         sum_y += p.y;
+        if p.x < min_x {
+            min_x = p.x;
+        }
+        if p.x > max_x {
+            max_x = p.x;
+        }
+        if p.y < min_y {
+            min_y = p.y;
+        }
+        if p.y > max_y {
+            max_y = p.y;
+        }
     }
     let mean_x = sum_x * inv_n;
     let mean_y = sum_y * inv_n;
-    let mut sxx = 0.0;
-    let mut syy = 0.0;
-    let mut sxy = 0.0;
-    for p in points {
-        let dx = p.x - mean_x;
-        let dy = p.y - mean_y;
-        sxx += dx * dx;
-        syy += dy * dy;
-        sxy += dx * dy;
+    let span_x = max_x - min_x;
+    let span_y = max_y - min_y;
+    let x_varies = span_x.is_finite()
+        && span_x > 0.0
+        && span_x > 16.0 * f64::EPSILON * min_x.abs().max(max_x.abs());
+    let y_varies = span_y.is_finite()
+        && span_y > 0.0
+        && span_y > 16.0 * f64::EPSILON * min_y.abs().max(max_y.abs());
+
+    if !x_varies {
+        return (None, None, None);
     }
-    let denom = (sxx * syy).sqrt();
-    let r = if denom > 1e-15 {
-        Some((sxy / denom).clamp(-1.0, 1.0))
+
+    let mut scale_x = 0.0_f64;
+    let mut scale_y = 0.0_f64;
+    for p in points {
+        let ax = (p.x - mean_x).abs();
+        let ay = (p.y - mean_y).abs();
+        if ax > scale_x {
+            scale_x = ax;
+        }
+        if ay > scale_y {
+            scale_y = ay;
+        }
+    }
+    if !scale_x.is_finite() || scale_x <= 0.0 {
+        return (None, None, None);
+    }
+
+    let mut sxx_u = 0.0;
+    let mut syy_u = 0.0;
+    let mut sxy_u = 0.0;
+    let use_y_scale = y_varies && scale_y.is_finite() && scale_y > 0.0;
+    for p in points {
+        let ux = (p.x - mean_x) / scale_x;
+        sxx_u += ux * ux;
+        if use_y_scale {
+            let uy = (p.y - mean_y) / scale_y;
+            syy_u += uy * uy;
+            sxy_u += ux * uy;
+        }
+    }
+
+    if !use_y_scale || sxx_u <= 0.0 {
+        return (None, Some(0.0), Some(mean_y));
+    }
+
+    let denom_u = (sxx_u * syy_u).sqrt();
+    let r = if denom_u > 0.0 && denom_u.is_finite() {
+        Some((sxy_u / denom_u).clamp(-1.0, 1.0))
     } else {
         None
     };
-    let (slope, intercept) = if sxx > 1e-15 {
-        let m = sxy / sxx;
-        let b = mean_y - m * mean_x;
+    let m = (sxy_u / sxx_u) * (scale_y / scale_x);
+    let b = mean_y - m * mean_x;
+    let (slope, intercept) = if m.is_finite() && b.is_finite() {
         (Some(m), Some(b))
     } else {
         (None, None)
@@ -1776,8 +2009,14 @@ fn fill_ranks_with_ties(pairs: &mut [(f64, usize)], ranks: &mut [f64]) {
     while i < n {
         let v0 = pairs[i].0;
         let mut j = i + 1;
-        while j < n && (pairs[j].0 - v0).abs() <= 1e-12 {
-            j += 1;
+        while j < n {
+            let vj = pairs[j].0;
+            let tol = 1e-12 * v0.abs().max(vj.abs());
+            if (vj - v0).abs() <= tol {
+                j += 1;
+            } else {
+                break;
+            }
         }
         let avg_rank = 0.5 * ((i + 1) as f64 + j as f64);
         for &(_, idx) in &pairs[i..j] {
@@ -1819,7 +2058,7 @@ fn compute_spearman_rho(points: &[ScatterPoint]) -> Option<f64> {
         dy2 += dy * dy;
     }
     let denom = (dx2 * dy2).sqrt();
-    if denom > 1e-15 {
+    if dx2 > 0.0 && dy2 > 0.0 && denom > 0.0 && denom.is_finite() {
         Some((num / denom).clamp(-1.0, 1.0))
     } else {
         None
@@ -1856,18 +2095,18 @@ fn compute_binned_medians(points: &[ScatterPoint], num_bins: usize) -> Vec<Binne
         }
     }
     let span = max_x - min_x;
-    if !span.is_finite() || span <= 1e-12 {
+    let scale = min_x.abs().max(max_x.abs());
+    if !span.is_finite() || span <= 0.0 || span <= f64::EPSILON * scale {
         return Vec::new();
     }
 
     let mut bins: Vec<(Vec<f64>, Vec<f64>)> = (0..num_bins)
         .map(|_| (Vec::new(), Vec::new()))
         .collect();
-    let inv_span = 1.0 / span;
     let num_bins_f = num_bins as f64;
     let max_bin = num_bins - 1;
     for p in points {
-        let frac = ((p.x - min_x) * inv_span).clamp(0.0, 1.0);
+        let frac = ((p.x - min_x) / span).clamp(0.0, 1.0);
         let b = ((frac * num_bins_f).floor() as usize).min(max_bin);
         bins[b].0.push(p.x);
         bins[b].1.push(p.y);
@@ -2512,8 +2751,11 @@ mod tests {
             let mut ranks = vec![0.0; vals.len()];
             let mut i = 0;
             while i < vals.len() {
+                let v0 = vals[order[i]];
                 let mut j = i + 1;
-                while j < vals.len() && (vals[order[j]] - vals[order[i]]).abs() <= 1e-12 {
+                while j < vals.len()
+                    && (vals[order[j]] - v0).abs() <= 1e-12 * v0.abs().max(vals[order[j]].abs())
+                {
                     j += 1;
                 }
                 let avg = 0.5 * ((i + 1) as f64 + j as f64);
@@ -2562,6 +2804,216 @@ mod tests {
         assert!(
             min_z >= 0.10 && max_z <= 3.0 && max_z > 0.5,
             "SubhaloGasMetallicity in demo bundle should be in Z_sun (~0.12..2.8), got [{min_z}, {max_z}]"
+        );
+    }
+
+    #[test]
+    fn small_magnitude_scatter_stats_match_rescaled_baseline() {
+        let base_pts: Vec<ScatterPoint> = (0..32)
+            .map(|i| {
+                let x = 1.0 + ((i / 2) as f64) * 0.25 + (i % 3) as f64 * 0.05;
+                let y = 2.5 * x - 1.2 + ((i % 4) as f64 - 1.5) * 0.1;
+                ScatterPoint {
+                    id: i as i64,
+                    x,
+                    y,
+                    color: None,
+                }
+            })
+            .collect();
+        let scale = 1e-13;
+        let tiny_pts: Vec<ScatterPoint> = base_pts
+            .iter()
+            .map(|p| ScatterPoint {
+                id: p.id,
+                x: p.x * scale,
+                y: p.y * scale,
+                color: None,
+            })
+            .collect();
+
+        let (r_base, m_base, b_base) = compute_pearson_and_fit(&base_pts);
+        let (r_tiny, m_tiny, b_tiny) = compute_pearson_and_fit(&tiny_pts);
+        assert!((r_base.unwrap() - r_tiny.unwrap()).abs() <= 1e-12);
+        assert!((m_base.unwrap() - m_tiny.unwrap()).abs() <= 1e-12);
+        assert!((b_base.unwrap() * scale - b_tiny.unwrap()).abs() <= 1e-12 * scale);
+
+        let rho_base = compute_spearman_rho(&base_pts).unwrap();
+        let rho_tiny = compute_spearman_rho(&tiny_pts).unwrap();
+        assert!((rho_base - rho_tiny).abs() <= 1e-12);
+
+        let bins_base = compute_binned_medians(&base_pts, 6);
+        let bins_tiny = compute_binned_medians(&tiny_pts, 6);
+        assert_eq!(bins_base.len(), bins_tiny.len());
+        assert!(!bins_tiny.is_empty());
+        for (bb, bt) in bins_base.iter().zip(bins_tiny.iter()) {
+            assert_eq!(bb.count, bt.count);
+            assert!((bb.x_center * scale - bt.x_center).abs() <= 1e-12 * scale);
+            assert!((bb.y_median * scale - bt.y_median).abs() <= 1e-12 * scale);
+        }
+
+        // Exact constant columns must still return None / empty without division by rounding noise
+        let const_pts: Vec<ScatterPoint> = (0..8)
+            .map(|i| ScatterPoint {
+                id: i,
+                x: 1e10,
+                y: 1e10,
+                color: None,
+            })
+            .collect();
+        assert_eq!(compute_pearson_and_fit(&const_pts), (None, None, None));
+        assert_eq!(compute_spearman_rho(&const_pts), None);
+        assert!(compute_binned_medians(&const_pts, 4).is_empty());
+    }
+
+    #[test]
+    fn csv_parser_rejects_invalid_id_cells_fractional_overflow_and_bom_comments_and_row_cap() {
+        // 1. Single NaN / missing cell in ID column must error instead of row_index fallback
+        let bad_nan = "SubfindID,M_star\n10,1e10\nNaN,2e10\n30,3e10\n";
+        let err_nan = parse_csv_catalog_str("nan.csv", "nan.csv", bad_nan, ',').unwrap_err();
+        assert!(err_nan.contains("SubfindID"), "got: {err_nan}");
+
+        let bad_empty = "galaxy_id,M_star\n10,1e10\n,2e10\n";
+        let err_empty = parse_csv_catalog_str("empty.csv", "empty.csv", bad_empty, ',').unwrap_err();
+        assert!(err_empty.contains("galaxy_id"), "got: {err_empty}");
+
+        // 2. Fractional and > i64::MAX float IDs must error
+        let bad_frac = "SubfindID,M_star\n1.2,1e10\n1.4,2e10\n";
+        assert!(parse_csv_catalog_str("frac.csv", "frac.csv", bad_frac, ',').is_err());
+
+        let bad_overflow = "SubfindID,M_star\n10,1e10\n9.223372036854776e18,2e10\n";
+        assert!(parse_csv_catalog_str("ovf.csv", "ovf.csv", bad_overflow, ',').is_err());
+
+        // Exact integral float IDs in range still parse cleanly
+        let ok_float = "SubfindID,M_star\n10.0,1e10\n20.0,2e10\n";
+        let tbl_ok = parse_csv_catalog_str("ok.csv", "ok.csv", ok_float, ',').unwrap();
+        assert_eq!(tbl_ok.row_ids, vec![10, 20]);
+
+        // 3. UTF-8 BOM before # comment and before quoted header
+        let bom_comment = "\u{feff}# metadata header\n\u{feff}\"SubfindID\",M_star\n42,1.5e11\n";
+        assert_eq!(detect_delimiter("\u{feff}# tab\tcomment\nSubfindID,M_star\n1,2\n"), ',');
+        let tbl_bom = parse_csv_catalog_str("bom.csv", "bom.csv", bom_comment, ',').unwrap();
+        assert_eq!(tbl_bom.id_column, "SubfindID");
+        assert_eq!(tbl_bom.row_ids, vec![42]);
+        assert_eq!(tbl_bom.columns[0].meta.key, "SubfindID");
+
+        // 4. Incremental > MAX_CSV_CATALOG_ROWS rejection without unbounded pre-allocation
+        let mut too_many = String::from("a\n");
+        for _ in 0..=MAX_CSV_CATALOG_ROWS {
+            too_many.push_str("1\n");
+        }
+        let err_rows = parse_csv_catalog_str("many.csv", "many.csv", &too_many, ',').unwrap_err();
+        assert!(err_rows.contains("rows, exceeding maximum"), "got: {err_rows}");
+    }
+
+    #[test]
+    fn duplicate_join_ids_tracked_unknown_filters_rejected_and_int64_dossier_exact() {
+        let t1 = CatalogTable {
+            id: "t1".into(),
+            name: "t1".into(),
+            path: "/t1".into(),
+            family: CatalogFamily::TngGroupCatalog,
+            snapshot_num: Some(99),
+            id_column: "SubfindID".into(),
+            row_ids: vec![10, 10, 20],
+            row_count: 3,
+            columns: vec![
+                CatalogColumn::from_i64(
+                    "PreciseID",
+                    CatalogFamily::TngGroupCatalog,
+                    vec![9_007_199_254_740_993_i64, 1, 42],
+                    None,
+                    None,
+                ),
+                CatalogColumn::from_f64("ValA", CatalogFamily::TngGroupCatalog, vec![1.0, 2.0, 3.0], None, None),
+            ],
+        };
+        let t2 = CatalogTable {
+            id: "t2".into(),
+            name: "t2".into(),
+            path: "/t2".into(),
+            family: CatalogFamily::TngHiH2,
+            snapshot_num: Some(99),
+            id_column: "SubfindID".into(),
+            row_ids: vec![20, 20, 10],
+            row_count: 3,
+            columns: vec![CatalogColumn::from_f64(
+                "ValB",
+                CatalogFamily::TngHiH2,
+                vec![5.0, 6.0, 7.0],
+                None,
+                None,
+            )],
+        };
+
+        let store = JoinedCatalogStore::join_tables(vec![t1, t2], JoinMode::Left).unwrap();
+        assert_eq!(store.summaries[0].duplicate_id_count, 1);
+        assert_eq!(store.summaries[1].duplicate_id_count, 1);
+
+        // Int64 > 2^53 preserved exactly in dossier str_value
+        let dossier = store.get_subhalo_dossier(10).unwrap();
+        let pid_field = dossier.groups[0]
+            .fields
+            .iter()
+            .find(|f| f.key == "PreciseID")
+            .unwrap();
+        assert_eq!(pid_field.str_value.as_deref(), Some("9007199254740993"));
+
+        // Unknown filter column and invalid bounds must return Err
+        let err_unknown = store
+            .query_scatter(&ScatterQueryRequest {
+                x_col: "ValA".into(),
+                y_col: "ValB".into(),
+                color_col: None,
+                x_log: false,
+                y_log: false,
+                color_log: false,
+                filters: vec![ColumnFilter {
+                    column: "NonExistentCol".into(),
+                    min: Some(0.0),
+                    max: None,
+                }],
+                max_points: None,
+            })
+            .unwrap_err();
+        assert!(err_unknown.contains("Unknown filter column"), "got: {err_unknown}");
+
+        let err_range = store
+            .query_scatter(&ScatterQueryRequest {
+                x_col: "ValA".into(),
+                y_col: "ValB".into(),
+                color_col: None,
+                x_log: false,
+                y_log: false,
+                color_log: false,
+                filters: vec![ColumnFilter {
+                    column: "ValA".into(),
+                    min: Some(10.0),
+                    max: Some(1.0),
+                }],
+                max_points: None,
+            })
+            .unwrap_err();
+        assert!(err_range.contains("Invalid filter range"), "got: {err_range}");
+    }
+
+    #[test]
+    fn family_detection_avoids_substring_collisions_and_supports_camels() {
+        assert_eq!(
+            detect_catalog_family("generic.csv", &["part_type".into(), "mask_0".into(), "valid_out".into()]),
+            CatalogFamily::GenericTabular
+        );
+        assert_eq!(
+            detect_catalog_family("camels_lh_0001.hdf5", &["Omega_m".into(), "A_SN1".into(), "A_AGN1".into()]),
+            CatalogFamily::CamelsCatalog
+        );
+        assert_eq!(
+            detect_catalog_family("custom.hdf5", &["SubhaloGasMetallicity".into()]),
+            CatalogFamily::TngGroupCatalog
+        );
+        assert_eq!(
+            detect_catalog_family("custom.hdf5", &["k_0".into()]),
+            CatalogFamily::TngClusterCoolCore
         );
     }
 }
