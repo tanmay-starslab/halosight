@@ -9584,7 +9584,7 @@ with h5py.File(path, "w") as f:
         let mut state = AppState::new(&ui_dir, &cache_dir);
         state.portals_dir = portals_dir;
 
-        // Pre-populate HF disk cache for /api/hf/cgm/catalog.json
+        // Pre-populate HF disk cache for /api/hf/cgm/catalog.json and a binary /api/hf/cgm/sample.bin
         let hf_path = state
             .cache
             .safe_path(cgs_core::atlas::AtlasScale::Cgm, "catalog.json")
@@ -9592,6 +9592,14 @@ with h5py.File(path, "w") as f:
         state
             .cache
             .write_path_atomic(&hf_path, br#"{"objects":[]}"#)
+            .unwrap();
+        let hf_bin_path = state
+            .cache
+            .safe_path(cgs_core::atlas::AtlasScale::Cgm, "sample.bin")
+            .unwrap();
+        state
+            .cache
+            .write_path_atomic(&hf_bin_path, b"BIN_DATA")
             .unwrap();
 
         let app = build_router(state);
@@ -9702,7 +9710,8 @@ with h5py.File(path, "w") as f:
         );
         assert!(portal_js.headers().get(header::ETAG).is_some());
 
-        // 3. /api/hf/cgm/catalog.json -> Cache-Control: public, max-age=86400
+        // 3. /api/hf/cgm/catalog.json -> Cache-Control: no-cache + ETag + 304;
+        //    binary /api/hf/cgm/sample.bin -> Cache-Control: public, max-age=86400 + ETag
         let hf_resp = app
             .clone()
             .oneshot(
@@ -9719,8 +9728,46 @@ with h5py.File(path, "w") as f:
                 .headers()
                 .get(header::CACHE_CONTROL)
                 .and_then(|v| v.to_str().ok()),
+            Some("no-cache")
+        );
+        let hf_etag = hf_resp
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .expect("HF JSON response must include ETag")
+            .to_string();
+        let hf_304 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/hf/cgm/catalog.json")
+                    .header(header::IF_NONE_MATCH, &hf_etag)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hf_304.status(), StatusCode::NOT_MODIFIED);
+
+        let hf_bin_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/hf/cgm/sample.bin")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hf_bin_resp.status(), StatusCode::OK);
+        assert_eq!(
+            hf_bin_resp
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
             Some("public, max-age=86400")
         );
+        assert!(hf_bin_resp.headers().get(header::ETAG).is_some());
 
         // 4. All 5 immutable preset/metadata endpoints -> Cache-Control + ETag + 304
         for uri in [
