@@ -66,6 +66,7 @@ pub const UPSTREAM_EXEC_BACKENDS: &[&str] = &[
     "sep",
     "swift",
     "enzo-grackle",
+    "smart",
     "emcee",
     "dynesty",
     "astropy",
@@ -659,6 +660,11 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
                     "pip install halotools halomod".to_string(),
                     "pip install --upgrade halotools halomod".to_string(),
                     format!("mamba install -c conda-forge {pip_package}"),
+                ),
+                "smart" => (
+                    "No pip package: install SMART from https://github.com/ch-var/SMART (not distributed on PyPI)".to_string(),
+                    "No pip package: update SMART from https://github.com/ch-var/SMART".to_string(),
+                    "No pip package: install SMART from https://github.com/ch-var/SMART".to_string(),
                 ),
                 _ => (
                     format!("pip install {pip_package}"),
