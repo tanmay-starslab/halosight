@@ -1051,6 +1051,8 @@ function ensureExportModalStyles(): void {
   document.head.appendChild(style);
 }
 
+const MAX_SESSION_FILE_BYTES = 2 * 1024 * 1024;
+
 export class ExportModal {
   readonly el: HTMLElement;
 
@@ -3210,6 +3212,13 @@ export class ExportModal {
   }
 
   private async handleSessionFileSelected(file: File): Promise<void> {
+    if (file.size > MAX_SESSION_FILE_BYTES) {
+      this.setSessionStatus(
+        `Session file "${file.name}" exceeds maximum allowed size of ${Math.round(MAX_SESSION_FILE_BYTES / (1024 * 1024))} MiB (${file.size} bytes).`,
+        'error',
+      );
+      return;
+    }
     this.setSessionStatus(`Reading ${file.name}…`);
     let text = '';
     try {
@@ -3217,6 +3226,14 @@ export class ExportModal {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       this.setSessionStatus(`Could not read file: ${msg}`, 'error');
+      return;
+    }
+    const textBytes = new TextEncoder().encode(text).byteLength;
+    if (textBytes > MAX_SESSION_FILE_BYTES) {
+      this.setSessionStatus(
+        `Session file "${file.name}" exceeds maximum allowed size of ${Math.round(MAX_SESSION_FILE_BYTES / (1024 * 1024))} MiB (${textBytes} bytes).`,
+        'error',
+      );
       return;
     }
 

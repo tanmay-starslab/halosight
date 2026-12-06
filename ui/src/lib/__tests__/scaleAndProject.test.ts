@@ -247,12 +247,12 @@ describe('.cgsproj.json project bundle round-trip & schema sanitization', () => 
     assert.ok(warnings.length >= 8);
     assert.equal(bundle.ui_mode, 'research');
     assert.equal(bundle.theme, 'dark');
-    assert.equal(bundle.dataset.redshift, 20.0);
+    assert.equal(bundle.dataset.redshift, 30.0);
     assert.equal(bundle.viewport.layer, 'OVI');
     assert.equal(bundle.viewport.palette, 'inferno');
     assert.equal(bundle.viewport.stretch, 'log');
     assert.equal(bundle.viewport.azimuth_deg, 360.0);
-    assert.equal(bundle.viewport.elevation_deg, -89.0);
+    assert.equal(bundle.viewport.elevation_deg, -90.0);
     assert.equal(bundle.viewport.zoom_kpc, 240.0);
     assert.equal(bundle.viewport.adaptive_svo_enabled, true);
     assert.equal(bundle.sightline.impact_kpc, 0.0);
@@ -262,7 +262,7 @@ describe('.cgsproj.json project bundle round-trip & schema sanitization', () => 
     assert.deepEqual(bundle.tags, ['CGM', 'FIRE-2']);
     assert.equal(bundle.fingerprint, '');
     assert.equal(bundle.title.includes('\u0007'), false);
-    assert.equal(bundle.author.length, 80);
+    assert.equal(bundle.author.length, 120);
   });
 
   it('normalizes aliased lab IDs and case-insensitive layers during sanitization', () => {

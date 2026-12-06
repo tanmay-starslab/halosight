@@ -707,7 +707,21 @@ export function isWorkspaceSessionCandidate(filename: string, rawJson: string): 
   if (filename.trim().toLowerCase().endsWith(WORKSPACE_SESSION_FILE_EXT)) {
     return true;
   }
-  return rawJson.includes(`"${WORKSPACE_SESSION_SCHEMA}"`);
+  const trimmed = typeof rawJson === 'string' ? rawJson.trim() : '';
+  if (!trimmed || !trimmed.startsWith('{') || !trimmed.includes(`"${WORKSPACE_SESSION_SCHEMA}"`)) {
+    return false;
+  }
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    return Boolean(
+      parsed &&
+        typeof parsed === 'object' &&
+        !Array.isArray(parsed) &&
+        (parsed as Record<string, unknown>).schema === WORKSPACE_SESSION_SCHEMA,
+    );
+  } catch {
+    return false;
+  }
 }
 
 /**
