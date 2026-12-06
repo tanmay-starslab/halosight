@@ -192,8 +192,8 @@ function ensureMergerHistoryStyles(): void {
     }
     .mh-card {
       width: min(1320px, calc(100vw - 36px));
-      height: min(800px, calc(100vh - 36px));
-      max-height: calc(100vh - 36px);
+      height: min(800px, calc(var(--vh, 100vh) - 36px));
+      max-height: calc(var(--vh, 100vh) - 36px);
       background: rgba(14, 18, 26, 0.97);
       border: 1px solid var(--border-strong);
       border-radius: 14px;

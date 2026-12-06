@@ -9,7 +9,7 @@
 
 .ms-card {
   width: min(1360px, calc(100vw - 24px));
-  height: min(840px, calc(100vh - 24px));
+  height: min(840px, calc(var(--vh, 100vh) - 24px));
   background: var(--bg-surface);
   border: 1px solid var(--border-strong);
   border-radius: 12px;

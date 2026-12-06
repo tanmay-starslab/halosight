@@ -175,7 +175,7 @@ function ensureVpfitStyles(): void {
 }
 .vpfit-backdrop.vpfit-popout .vpfit-dialog {
   width: 100vw;
-  height: 100vh;
+  height: var(--vh, 100vh);
   border-radius: 0;
   border: none;
   box-shadow: none;

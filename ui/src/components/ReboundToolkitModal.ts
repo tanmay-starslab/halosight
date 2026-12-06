@@ -191,7 +191,7 @@ function ensureStyles(): void {
 }
 .rebound-tk-backdrop.popout .rebound-tk-card {
   width: 100vw;
-  height: 100vh;
+  height: var(--vh, 100vh);
   border-radius: 0;
   border: none;
 }
