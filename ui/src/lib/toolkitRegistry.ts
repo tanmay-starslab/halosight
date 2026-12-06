@@ -1663,7 +1663,7 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
 }`,
     nativeEngineLabel: 'Instant Rust Voronoi MCRT Core',
     externalCodeName: 'THOR (Byrohl & Nelson) GPU/MPI MCRT',
-    upstreamPackage: 'thor-orbit',
+    upstreamPackage: 'thor',
     upstreamImportProbe: 'thor',
     minUpstreamVersion: '1.0.0',
     supportedInputExtensions: ['.fits', '.hdf5', '.h5', '.dat', '.csv'],
