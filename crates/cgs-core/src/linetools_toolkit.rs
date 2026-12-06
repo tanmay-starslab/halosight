@@ -1224,8 +1224,26 @@ fn validate_identifier(raw: &str, max_len: usize, field: &str) -> Result<(), Str
     Ok(())
 }
 
+const KNOWN_PRESET_IDS: &[&str] = &[
+    "cos_halos_lstar",
+    "dla_metal_rich",
+    "high_ion_warm_hot",
+    "mgii_outflow_doublet",
+    "weak_igm_lyman_forest",
+];
+
 fn validate_request(req: &LinetoolsToolkitRequest) -> Result<Vec<AtomicTransition>, String> {
     validate_identifier(&req.preset_id, MAX_PRESET_ID_LEN, "preset_id")?;
+    if !KNOWN_PRESET_IDS.contains(&req.preset_id.as_str())
+        && req.spectrum.is_none()
+        && req.synthetic_components.is_none()
+    {
+        return Err(format!(
+            "unknown linetools preset_id '{}'; expected one of: {} (or provide spectrum / synthetic_components)",
+            req.preset_id,
+            KNOWN_PRESET_IDS.join(", ")
+        ));
+    }
 
     if !req.z_abs.is_finite() || req.z_abs < 0.0 || req.z_abs > 12.0 {
         return Err("z_abs must be finite and in [0.0, 12.0]".to_string());
@@ -1282,11 +1300,14 @@ fn validate_request(req: &LinetoolsToolkitRequest) -> Result<Vec<AtomicTransitio
     }
 
     let mut resolved = Vec::with_capacity(req.transitions.len());
+    let mut seen_ids = std::collections::HashSet::with_capacity(req.transitions.len());
     for raw_id in &req.transitions {
         validate_identifier(raw_id, 32, "transition id")?;
         let t = find_transition_by_id(raw_id)
             .ok_or_else(|| format!("unknown atomic transition '{raw_id}' in Morton03/Cashman17 catalog"))?;
-        resolved.push(t);
+        if seen_ids.insert(t.id.clone()) {
+            resolved.push(t);
+        }
     }
 
     if let Some(ref spec) = req.spectrum {
@@ -1723,9 +1744,11 @@ fn analyze_transition(
         let f = flux[i];
         let e = err[i].max(1e-4);
         let in_win = v >= v_int_min_kms && v <= v_int_max_kms;
-        let floor = (1.5 * e).clamp(0.02, 1.0);
-        let saturated = f < floor;
-        let f_clamped = f.clamp(floor, 1.5);
+        // Separate AODM positivity clamp from saturation detection so low-SNR or noisy/chip-gap
+        // pixels (e >= 0.5) are not falsely flagged as saturated.
+        let pos_floor = (0.5 * e).clamp(0.02, 0.05);
+        let saturated = e < 0.5 && f <= 0.05;
+        let f_clamped = f.clamp(pos_floor, 1.5);
         // Preserve signed apparent optical depth tau_a = -ln(F) per Savage & Sembach (1991)
         // so continuum noise fluctuations (F > 1) cancel rather than biasing N_a high.
         let tau_a = -f_clamped.ln();
@@ -1754,7 +1777,7 @@ fn analyze_transition(
     let mut n_a_cm2 = 0.0;
     let mut var_n_a_cm2 = 0.0;
     let mut peak_tau_a = 0.0_f64;
-    let mut min_flux = 1.0_f64;
+    let mut min_flux = f64::INFINITY;
     let mut any_saturated = false;
 
     // Velocity-weighted moments & cumulative tau for dv90
@@ -1800,6 +1823,10 @@ fn analyze_transition(
         v2_tau_sum += p.v_kms * p.v_kms * w_tau;
         cum_v.push(p.v_kms);
         cum_tau.push(tau_dv_sum);
+    }
+
+    if !min_flux.is_finite() {
+        min_flux = 1.0;
     }
 
     let sigma_ew_rest_a = var_ew_rest_a.sqrt().max(1e-6);
@@ -1914,7 +1941,16 @@ fn build_cgm_abs_system(
         let (doublet_ratio, hidden_saturation_warning) = if sorted_by_strength.len() >= 2 {
             let strong = sorted_by_strength[0];
             let weak = sorted_by_strength[sorted_by_strength.len() - 1];
-            if strong.n_a_cm2 > 0.0 && weak.n_a_cm2 > 0.0 && strong.flag != "upper_limit" && weak.flag != "upper_limit" {
+            let s_strong = strong.transition.f_osc * strong.transition.lambda_rest_a;
+            let s_weak = weak.transition.f_osc * weak.transition.lambda_rest_a;
+            let distinct_strength = strong.transition.id != weak.transition.id
+                && (s_strong - s_weak).abs() / s_strong.max(1e-12) > 1e-3;
+            if distinct_strength
+                && strong.n_a_cm2 > 0.0
+                && weak.n_a_cm2 > 0.0
+                && strong.flag != "upper_limit"
+                && weak.flag != "upper_limit"
+            {
                 let ratio = weak.n_a_cm2 / strong.n_a_cm2;
                 (Some(ratio), ratio > 1.35)
             } else {
@@ -2098,8 +2134,10 @@ fn build_cgm_abs_system(
     centroids.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
     let median_v_centroid_kms = if centroids.is_empty() {
         0.0
-    } else {
+    } else if centroids.len() % 2 == 1 {
         centroids[centroids.len() / 2]
+    } else {
+        0.5 * (centroids[centroids.len() / 2 - 1] + centroids[centroids.len() / 2])
     };
     let max_dv90_kms = ions
         .iter()
@@ -2140,6 +2178,119 @@ fn format_py_float_array(vals: &[f64], decimals: usize) -> String {
     out
 }
 
+type VoigtComponentParams = (f64, f64, f64, f64);
+
+/// Synthesize a unified wavelength interval containing two or more overlapping transitions
+/// so overlapping slices (e.g. S II 1259 + Si II 1260 in `dla_metal_rich`) share a single
+/// smooth, physically blended wavelength grid without sawtooth interleaving.
+fn synthesize_unified_wavelength_interval(
+    w_lo: f64,
+    w_hi: f64,
+    transitions: &[&AtomicTransition],
+    req: &LinetoolsToolkitRequest,
+    components: &[SyntheticAbsComponent],
+) -> Vec<(f64, f64, f64)> {
+    let z_abs = req.z_abs;
+    let resolving_power = req.resolving_power;
+    let snr = req.snr;
+    let seed = req.seed;
+    let w_mid = 0.5 * (w_lo + w_hi);
+    let fwhm_kms = C_KMS / resolving_power;
+    let sigma_lsf_kms = fwhm_kms / 2.354_820_045;
+    let dv_target = (fwhm_kms / 3.0).clamp(1.5, 8.0);
+    let d_lam_target = (dv_target / C_KMS) * w_mid;
+    let n_pix = (((w_hi - w_lo) / d_lam_target.max(1e-6)).round() as usize)
+        .clamp(81, MAX_VELOCITY_PIXELS * 2);
+    let d_lam = (w_hi - w_lo) / ((n_pix - 1) as f64);
+
+    let sigma_lsf_a = (sigma_lsf_kms / C_KMS) * w_mid;
+    let half_kernel = ((4.0 * sigma_lsf_a / d_lam.max(1e-9)).ceil() as usize).clamp(1, 2048);
+    let n_padded = n_pix + 2 * half_kernel;
+
+    // Precompute active Voigt components per overlapping transition
+    let mut line_comps: Vec<(&AtomicTransition, Vec<VoigtComponentParams>)> =
+        Vec::with_capacity(transitions.len());
+    for &t in transitions {
+        let lambda_cm = t.lambda_rest_a * 1e-8;
+        let tau_pref = (t.f_osc * t.lambda_rest_a) / (AODM_PREFACTOR * PI.sqrt());
+        let a_pref = (t.gamma_s_inv * lambda_cm) / (4.0 * PI * 1e5);
+        let mut active = Vec::new();
+        for comp in components {
+            if let Some(&log_n) = comp.log_n_by_ion.get(&t.ion_key) {
+                let n_col = 10.0_f64.powf(log_n);
+                let b_kms = comp.b_kms.max(1.0);
+                let inv_b_kms = 1.0 / b_kms;
+                let tau_0 = n_col * tau_pref * inv_b_kms;
+                let a_damp = a_pref * inv_b_kms;
+                active.push((comp.v_offset_kms, inv_b_kms, a_damp, tau_0));
+            }
+        }
+        if !active.is_empty() {
+            line_comps.push((t, active));
+        }
+    }
+
+    let flux_conv = if line_comps.is_empty() {
+        vec![1.0; n_pix]
+    } else {
+        let mut flux_intrinsic = Vec::with_capacity(n_padded);
+        let w_padded_start = w_lo - (half_kernel as f64) * d_lam;
+        for p in 0..n_padded {
+            let w = (w_padded_start + (p as f64) * d_lam).max(1e-3);
+            let mut tau_total = 0.0;
+            for (t, active) in &line_comps {
+                let v = relativistic_velocity_kms(w, t.lambda_rest_a, z_abs);
+                for &(v_off, inv_b_kms, a_damp, tau_0) in active {
+                    let u = (v - v_off) * inv_b_kms;
+                    tau_total += tau_0 * voigt_h(a_damp, u);
+                }
+            }
+            flux_intrinsic.push((-tau_total.min(80.0)).exp());
+        }
+
+        let klen = 2 * half_kernel + 1;
+        let mut kernel = vec![0.0_f64; klen];
+        let dl_over_sig = d_lam / sigma_lsf_a.max(1e-9);
+        let neg_half_s2 = -0.5 * dl_over_sig * dl_over_sig;
+        kernel[half_kernel] = 1.0;
+        let mut k_sum = 1.0;
+        for k in 1..=half_kernel {
+            let kf = k as f64;
+            let wt = (neg_half_s2 * kf * kf).exp();
+            kernel[half_kernel - k] = wt;
+            kernel[half_kernel + k] = wt;
+            k_sum += 2.0 * wt;
+        }
+        let inv_k_sum = 1.0 / k_sum;
+        for wt in &mut kernel {
+            *wt *= inv_k_sum;
+        }
+
+        let mut conv = Vec::with_capacity(n_pix);
+        for i in 0..n_pix {
+            let window = &flux_intrinsic[i..(i + klen)];
+            let mut acc = 0.0;
+            for (&f, &wt) in window.iter().zip(kernel.iter()) {
+                acc += f * wt;
+            }
+            conv.push(acc);
+        }
+        conv
+    };
+
+    let salt = (w_mid * 100.0) as u64;
+    let mut rng = Rng64::new(seed.wrapping_mul(6_364_136_223_846_793_005) ^ salt);
+    let inv_snr = 1.0 / snr;
+    let mut out = Vec::with_capacity(n_pix);
+    for (i, &f) in flux_conv.iter().enumerate() {
+        let w = w_lo + (i as f64) * d_lam;
+        let sigma = inv_snr * (0.35 + 0.65 * f.clamp(0.0, 1.5)).sqrt();
+        let noisy = (f + sigma * rng.next_gaussian()).clamp(-0.25, 1.6);
+        out.push((w, noisy, sigma.max(1e-4)));
+    }
+    out
+}
+
 /// Generate a reproducible canonical Python `linetools` script embedding the exact analyzed
 /// continuum-normalized 1D spectrum (`wave`, `flux`, `sig`) so running the script reproduces
 /// the displayed rest-frame equivalent widths `W_r` and AODM column densities `N_a`.
@@ -2147,35 +2298,113 @@ pub fn generate_linetools_python_script(
     req: &LinetoolsToolkitRequest,
     analyses: &[TransitionAnalysis],
 ) -> String {
-    let lines_list = req
-        .transitions
+    let lines_list = analyses
         .iter()
-        .map(|id| format!("    {:?},", id))
+        .map(|a| format!("    {:?},", a.transition.id))
         .collect::<Vec<_>>()
         .join("\n");
 
-    // Stitch all analyzed transition velocity slices into a strictly increasing 1D spectrum.
-    let mut pixels: Vec<(f64, f64, f64)> = analyses
-        .iter()
-        .flat_map(|a| {
-            a.slice
-                .iter()
-                .map(|p| (p.lambda_obs_a, p.flux, p.error))
-        })
-        .filter(|(w, f, e)| w.is_finite() && f.is_finite() && e.is_finite() && *w > 0.0 && *e > 0.0)
-        .collect();
-    pixels.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut wave_vals = Vec::new();
+    let mut flux_vals = Vec::new();
+    let mut sig_vals = Vec::new();
 
-    let mut wave_vals = Vec::with_capacity(pixels.len());
-    let mut flux_vals = Vec::with_capacity(pixels.len());
-    let mut sig_vals = Vec::with_capacity(pixels.len());
-    let mut last_w = f64::NEG_INFINITY;
-    for (w, f, e) in pixels {
-        if w > last_w + 1e-6 {
-            wave_vals.push(w);
-            flux_vals.push(f);
-            sig_vals.push(e);
-            last_w = w;
+    if let Some(ref spec) = req.spectrum {
+        // Use the user-uploaded 1D spectrum verbatim within covered transition windows.
+        let intervals: Vec<(f64, f64)> = analyses
+            .iter()
+            .map(|a| {
+                let w_lo = wavelength_from_velocity_a(
+                    -req.v_window_kms,
+                    a.transition.lambda_rest_a,
+                    req.z_abs,
+                );
+                let w_hi = wavelength_from_velocity_a(
+                    req.v_window_kms,
+                    a.transition.lambda_rest_a,
+                    req.z_abs,
+                );
+                (w_lo, w_hi)
+            })
+            .collect();
+        for i in 0..spec.wavelength_obs_a.len() {
+            let w = spec.wavelength_obs_a[i];
+            let f = spec.flux[i];
+            let e = spec.error[i];
+            if !w.is_finite() || !f.is_finite() || !e.is_finite() || w <= 0.0 || e <= 0.0 {
+                continue;
+            }
+            if intervals.iter().any(|&(lo, hi)| w >= lo && w <= hi) {
+                wave_vals.push(w);
+                flux_vals.push(f);
+                sig_vals.push(e);
+            }
+        }
+    } else {
+        // Merge overlapping synthetic transition slices so overlapping lines share one smooth,
+        // physically blended wavelength grid instead of interleaving into a sawtooth.
+        let components = req
+            .synthetic_components
+            .clone()
+            .unwrap_or_else(|| preset_components(&req.preset_id));
+        let mut raw_intervals: Vec<(f64, f64, usize)> = analyses
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, a)| {
+                let first = a.slice.first()?.lambda_obs_a;
+                let last = a.slice.last()?.lambda_obs_a;
+                Some((first.min(last), first.max(last), idx))
+            })
+            .collect();
+        raw_intervals.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+
+        let mut merged: Vec<(f64, f64, Vec<usize>)> = Vec::new();
+        for (lo, hi, idx) in raw_intervals {
+            if let Some(last) = merged.last_mut() {
+                if lo <= last.1 + 1e-6 {
+                    last.1 = last.1.max(hi);
+                    last.2.push(idx);
+                    continue;
+                }
+            }
+            merged.push((lo, hi, vec![idx]));
+        }
+
+        let mut last_w = f64::NEG_INFINITY;
+        for (lo, hi, idxs) in merged {
+            if idxs.len() == 1 {
+                for p in &analyses[idxs[0]].slice {
+                    if p.lambda_obs_a.is_finite()
+                        && p.flux.is_finite()
+                        && p.error.is_finite()
+                        && p.lambda_obs_a > last_w + 1e-6
+                        && p.error > 0.0
+                    {
+                        wave_vals.push(p.lambda_obs_a);
+                        flux_vals.push(p.flux);
+                        sig_vals.push(p.error);
+                        last_w = p.lambda_obs_a;
+                    }
+                }
+            } else {
+                let trans_refs: Vec<&AtomicTransition> =
+                    idxs.iter().map(|&i| &analyses[i].transition).collect();
+                let unified = synthesize_unified_wavelength_interval(
+                    lo,
+                    hi,
+                    &trans_refs,
+                    req,
+                    &components,
+                );
+                for (w, f, e) in unified {
+                    if w.is_finite() && f.is_finite() && e.is_finite() && w > last_w + 1e-6 && e > 0.0
+                    {
+                        wave_vals.push(w);
+                        flux_vals.push(f);
+                        sig_vals.push(e);
+                        last_w = w;
+                    }
+                }
+            }
         }
     }
 
@@ -2235,11 +2464,18 @@ for name in line_names:
         f"logN_a = {{aline.attrib['logN']:6.2f}} +/- {{aline.attrib['sig_logN']:.2f}}"
     )
 
-# 4. Assemble multi-ion CGM GenericAbsSystem
+# 4. Assemble multi-ion CGM GenericAbsSystem (grouped by ion into AbsComponents)
 coord = SkyCoord(ra=0.0 * u.deg, dec=0.0 * u.deg)
-components = [AbsComponent.from_abslines([ln]) for ln in abs_lines]
-abssys = GenericAbsSystem(coord, z_abs, vlim, name="{preset}")
-abssys._components = components
+by_ion = {{}}
+for ln in abs_lines:
+    key = (int(ln.data["Z"]), int(ln.data["ion"]))
+    by_ion.setdefault(key, []).append(ln)
+components = [
+    AbsComponent.from_abslines(group, radec=coord)
+    for group in by_ion.values()
+]
+abssys = GenericAbsSystem.from_components(components)
+abssys.name = "{preset}"
 print(abssys)
 "#,
         preset = req.preset_id,
@@ -2299,17 +2535,10 @@ pub fn linetools_bibtex() -> String {
         .to_string()
 }
 
-/// Safe, cached, bounded-timeout probe for optional local Python `linetools` installation.
-pub fn detect_local_linetools_bridge() -> LinetoolsBridgeStatus {
-    let cache = BRIDGE_CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = cache.lock() {
-        if let Some((ts, ref cached)) = *guard {
-            if ts.elapsed() < BRIDGE_CACHE_TTL {
-                return cached.clone();
-            }
-        }
-    }
-
+/// Probe an explicit list of `(python_executable, isolate_managed_env)` candidates for
+/// `linetools` and `astropy`. Continues probing subsequent candidates if an earlier interpreter
+/// exits 0 without `linetools` installed.
+pub fn probe_linetools_bridge_candidates(candidates: &[(&str, bool)]) -> LinetoolsBridgeStatus {
     let probe_script = "import json\n\
 out = {'linetools': None, 'astropy': None}\n\
 try:\n\
@@ -2326,12 +2555,24 @@ print(json.dumps(out))";
 
     let mut linetools_version: Option<String> = None;
     let mut astropy_version: Option<String> = None;
+    let mut detected_in_managed = false;
     let mut probe_note =
-        "Native Rust linetools engine active (Morton 2003 / Cashman+17 + AODM).".to_string();
+        "Analytical Preview active (Morton 2003 / Cashman+17 + AODM); install the managed cgm env for upstream linetools.".to_string();
 
-    for py in ["python3", "python"] {
+    for &(py, isolate_managed) in candidates {
         let mut cmd = Command::new(py);
         cmd.arg("-c").arg(probe_script);
+        if isolate_managed {
+            for var in [
+                "PYTHONPATH",
+                "PYTHONHOME",
+                "PYTHONSTARTUP",
+                "PYTHONUSERBASE",
+            ] {
+                cmd.env_remove(var);
+            }
+            cmd.env("PYTHONNOUSERSITE", "1");
+        }
         match run_bounded_command_timeout(
             &mut cmd,
             PROBE_TIMEOUT,
@@ -2341,15 +2582,16 @@ print(json.dumps(out))";
             Ok(out) if out.status.success() => {
                 if let Ok(text) = String::from_utf8(out.stdout) {
                     if let Ok(val) = serde_json::from_str::<serde_json::Value>(text.trim()) {
-                        linetools_version = val["linetools"].as_str().map(ToString::to_string);
-                        astropy_version = val["astropy"].as_str().map(ToString::to_string);
-                        if linetools_version.is_some() {
-                            probe_note = "Native Rust engine + local Python linetools bridge detected."
-                                .to_string();
-                        } else {
-                            probe_note = "Native Rust linetools engine active; install Python linetools for optional local FITS/XSpectrum1D bridge.".to_string();
+                        let lt = val["linetools"].as_str().map(ToString::to_string);
+                        let ap = val["astropy"].as_str().map(ToString::to_string);
+                        if astropy_version.is_none() {
+                            astropy_version = ap;
                         }
-                        break;
+                        if lt.is_some() {
+                            linetools_version = lt;
+                            detected_in_managed = isolate_managed;
+                            break;
+                        }
                     }
                 }
             }
@@ -2357,17 +2599,39 @@ print(json.dumps(out))";
         }
     }
 
-    let status = LinetoolsBridgeStatus {
+    if linetools_version.is_some() {
+        probe_note = if detected_in_managed {
+            "Managed cgm uv environment with upstream linetools detected.".to_string()
+        } else {
+            "Local Python linetools bridge detected.".to_string()
+        };
+    }
+
+    LinetoolsBridgeStatus {
         toolkit_id: "linetools".to_string(),
         native_available: true,
-        native_engine: "HaloSight Rust linetools Engine (Morton 2003 / Cashman+17 + AODM)"
+        native_engine: "HaloSight Analytical Preview (Morton 2003 / Cashman+17 + AODM)"
             .to_string(),
         python_bridge_available: linetools_version.is_some(),
         linetools_version,
         astropy_version,
-        install_command: "pip install linetools astropy".to_string(),
+        install_command: "uv sync (managed cgm env) or pip install linetools astropy".to_string(),
         probe_note,
-    };
+    }
+}
+
+/// Safe, cached, bounded-timeout probe for optional local Python `linetools` installation.
+pub fn detect_local_linetools_bridge() -> LinetoolsBridgeStatus {
+    let cache = BRIDGE_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((ts, ref cached)) = *guard {
+            if ts.elapsed() < BRIDGE_CACHE_TTL {
+                return cached.clone();
+            }
+        }
+    }
+
+    let status = probe_linetools_bridge_candidates(&[("python3", false), ("python", false)]);
 
     if let Ok(mut guard) = cache.lock() {
         *guard = Some((Instant::now(), status.clone()));
@@ -2951,5 +3215,235 @@ mod tests {
             format_py_float_array(&[1.23456, -2.5, 0.0], 3),
             "[\n    1.235, -2.500, 0.000,\n]"
         );
+    }
+
+    fn extract_py_array(script: &str, var_name: &str) -> Vec<f64> {
+        let marker = format!("{var_name} = np.array([");
+        let start = script.find(&marker).expect("array marker") + marker.len();
+        let end = script[start..].find("], dtype=float)").expect("array end") + start;
+        script[start..end]
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|tok| !tok.is_empty())
+            .map(|tok| tok.parse::<f64>().expect("valid float"))
+            .collect()
+    }
+
+    #[test]
+    fn dla_metal_rich_script_is_smooth_across_overlapping_sii_siii_and_valid_python() {
+        let req = preset_request("dla_metal_rich");
+        let res = run_linetools_toolkit(&req).expect("dla_metal_rich run");
+        assert!(res.run_linetools_py.contains("GenericAbsSystem.from_components(components)"));
+        assert!(!res.run_linetools_py.contains("abssys._components ="));
+
+        let wave = extract_py_array(&res.run_linetools_py, "wave");
+        let flux = extract_py_array(&res.run_linetools_py, "flux");
+        assert_eq!(wave.len(), flux.len());
+        for i in 1..wave.len() {
+            assert!(wave[i] > wave[i - 1], "wave must be strictly increasing");
+        }
+        // Check overlap interval [3873.18, 3878.16] A covering SII 1259 and SiII 1260:
+        // must not interleave continuum (~1.0) with saturated trough (~0.0) into a sawtooth.
+        let overlap: Vec<f64> = wave
+            .iter()
+            .zip(flux.iter())
+            .filter(|&(&w, _)| (3873.18..=3878.16).contains(&w))
+            .map(|(_, &f)| f)
+            .collect();
+        assert!(overlap.len() >= 40, "expected dense overlap grid, got {}", overlap.len());
+        let max_jump = overlap
+            .windows(2)
+            .map(|w| (w[1] - w[0]).abs())
+            .fold(0.0_f64, f64::max);
+        assert!(
+            max_jump < 0.45,
+            "overlapping SII 1259 / SiII 1260 slice must not sawtooth (max adjacent jump = {max_jump:.3})"
+        );
+
+        // Verify exported script compiles cleanly with python3 if available
+        if let Ok(out) = Command::new("python3")
+            .arg("-c")
+            .arg("import sys; compile(sys.stdin.read(), 'run_linetools.py', 'exec')")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .and_then(|mut child| {
+                use std::io::Write;
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(res.run_linetools_py.as_bytes());
+                }
+                child.wait_with_output()
+            })
+        {
+            assert!(
+                out.status.success(),
+                "exported run_linetools.py syntax error: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    #[test]
+    fn low_snr_and_noisy_pixels_do_not_falsely_flag_saturated_and_min_flux_above_one() {
+        let t = find_transition_by_id("OVI 1031").expect("OVI 1031");
+        let z_abs = 0.25;
+        let n = 101usize;
+        let mut v_grid = Vec::with_capacity(n);
+        let mut lam_grid = Vec::with_capacity(n);
+        let mut flux = Vec::with_capacity(n);
+        for i in 0..n {
+            let v = -150.0 + (i as f64) * (300.0 / ((n - 1) as f64));
+            v_grid.push(v);
+            lam_grid.push(wavelength_from_velocity_a(v, t.lambda_rest_a, z_abs));
+            // Optically thin line (tau_0 = 0.65 -> min F ~ 0.52)
+            flux.push((-0.65 * (-(v / 35.0).powi(2)).exp()).exp());
+        }
+        // Low S/N = 3.5 -> e = 0.286; previously floor = 1.5 * 0.286 = 0.43 falsely flagged saturation
+        let buf_low_snr = VelocitySliceBuffers {
+            v_grid: v_grid.clone(),
+            lam_grid: lam_grid.clone(),
+            flux: flux.clone(),
+            err: vec![1.0 / 3.5; n],
+        };
+        let an_low = analyze_transition(&t, z_abs, -120.0, 120.0, &buf_low_snr);
+        assert_eq!(an_low.flag, "detected", "optically thin line at SNR=3.5 must be detected, not saturated");
+        assert!(an_low.slice.iter().all(|p| !p.saturated));
+
+        // Single noisy chip-gap pixel (e = 2.0, f = 0.85) must NOT trigger saturation
+        let mut err_noisy = vec![0.04; n];
+        err_noisy[50] = 2.0;
+        let mut flux_noisy = flux;
+        flux_noisy[50] = 0.85;
+        let buf_noisy = VelocitySliceBuffers {
+            v_grid: v_grid.clone(),
+            lam_grid: lam_grid.clone(),
+            flux: flux_noisy,
+            err: err_noisy,
+        };
+        let an_noisy = analyze_transition(&t, z_abs, -120.0, 120.0, &buf_noisy);
+        assert!(!an_noisy.slice[50].saturated, "noisy pixel e=2.0, f=0.85 must not be flagged saturated");
+        assert_eq!(an_noisy.flag, "detected");
+
+        // All pixels > 1.0 -> min_flux must be > 1.0 (not clamped to 1.0)
+        let buf_high = VelocitySliceBuffers {
+            v_grid,
+            lam_grid,
+            flux: vec![1.12; n],
+            err: vec![0.03; n],
+        };
+        let an_high = analyze_transition(&t, z_abs, -120.0, 120.0, &buf_high);
+        assert!(
+            (an_high.min_flux - 1.12).abs() < 1e-9,
+            "min_flux must reflect actual minimum > 1.0, got {}",
+            an_high.min_flux
+        );
+    }
+
+    #[test]
+    fn duplicate_transitions_deduplicated_and_even_median_centroid_averaged() {
+        let mut req = preset_request("cos_halos_lstar");
+        req.transitions = vec![
+            "OVI 1031".to_string(),
+            "OVI 1031".to_string(),
+            "OVI1031".to_string(),
+        ];
+        let res = run_linetools_toolkit(&req).expect("dedup run");
+        assert_eq!(res.analyses.len(), 1);
+        assert_eq!(res.abs_system.n_transitions, 1);
+        assert_eq!(res.abs_system.ions[0].doublet_ratio, None);
+
+        // Two detected ions at v = -40 km/s and v = +20 km/s -> even median = -10 km/s
+        let mut c1 = BTreeMap::new();
+        c1.insert("OVI".to_string(), 14.0);
+        let mut c2 = BTreeMap::new();
+        c2.insert("CIV".to_string(), 13.7);
+        let req_even = LinetoolsToolkitRequest {
+            preset_id: "custom".to_string(),
+            z_abs: 0.3,
+            transitions: vec!["OVI 1031".to_string(), "CIV 1548".to_string()],
+            v_window_kms: 250.0,
+            v_int_min_kms: -150.0,
+            v_int_max_kms: 150.0,
+            resolving_power: 45_000.0,
+            snr: 120.0,
+            seed: 7,
+            catalog_query: None,
+            catalog_lambda_min_a: None,
+            catalog_lambda_max_a: None,
+            spectrum: None,
+            synthetic_components: Some(vec![
+                SyntheticAbsComponent {
+                    v_offset_kms: -40.0,
+                    b_kms: 18.0,
+                    log_n_by_ion: c1,
+                },
+                SyntheticAbsComponent {
+                    v_offset_kms: 20.0,
+                    b_kms: 18.0,
+                    log_n_by_ion: c2,
+                },
+            ]),
+        };
+        let res_even = run_linetools_toolkit(&req_even).expect("even centroid run");
+        assert!(
+            (res_even.abs_system.median_v_centroid_kms - (-10.0)).abs() < 3.0,
+            "even-ion median centroid should average [-40, +20] -> -10 km/s, got {}",
+            res_even.abs_system.median_v_centroid_kms
+        );
+    }
+
+    #[test]
+    fn hidden_saturation_warning_triggers_on_unresolved_saturated_doublet() {
+        let mut c = BTreeMap::new();
+        c.insert("OVI".to_string(), 15.1);
+        let req = LinetoolsToolkitRequest {
+            preset_id: "custom".to_string(),
+            z_abs: 0.3,
+            transitions: vec!["OVI 1031".to_string(), "OVI 1037".to_string()],
+            v_window_kms: 200.0,
+            v_int_min_kms: -80.0,
+            v_int_max_kms: 80.0,
+            resolving_power: 15_000.0,
+            snr: 80.0,
+            seed: 19,
+            catalog_query: None,
+            catalog_lambda_min_a: None,
+            catalog_lambda_max_a: None,
+            spectrum: None,
+            synthetic_components: Some(vec![SyntheticAbsComponent {
+                v_offset_kms: 0.0,
+                b_kms: 3.0,
+                log_n_by_ion: c,
+            }]),
+        };
+        let res = run_linetools_toolkit(&req).expect("hidden sat run");
+        let ovi = &res.abs_system.ions[0];
+        assert!(
+            ovi.doublet_ratio.unwrap_or(0.0) > 1.35,
+            "expected doublet_ratio > 1.35, got {:?}",
+            ovi.doublet_ratio
+        );
+        assert!(ovi.hidden_saturation_warning);
+    }
+
+    #[test]
+    fn unknown_preset_id_without_custom_input_is_rejected() {
+        let mut req = preset_request("cos_halos_lstar");
+        req.preset_id = "bogus_preset".to_string();
+        let err = run_linetools_toolkit(&req).unwrap_err();
+        assert!(err.contains("unknown linetools preset_id"));
+    }
+
+    #[test]
+    fn bridge_probe_handles_missing_and_local_candidates() {
+        let missing = probe_linetools_bridge_candidates(&[("/nonexistent/halosight-py", true)]);
+        assert_eq!(missing.toolkit_id, "linetools");
+        assert!(missing.native_available);
+        assert!(!missing.python_bridge_available);
+        assert!(missing.install_command.contains("linetools"));
+
+        let local = detect_local_linetools_bridge();
+        assert_eq!(local.toolkit_id, "linetools");
+        assert!(local.native_available);
     }
 }
