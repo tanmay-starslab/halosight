@@ -1561,6 +1561,11 @@ pub(crate) async fn ray_cast_handler(
     if let Err(msg) = validate_synthesis_config(&req.synthesis) {
         return bad(msg);
     }
+    if let Some(ref attr) = req.attribution {
+        if let Err(msg) = validate_attribution_request(attr) {
+            return bad(msg);
+        }
+    }
 
     // Same upper bound as GET; attribution synthesizes once per cell, so cost scales with n_pix.
     req.synthesis.num_pixels = req.synthesis.num_pixels.min(MAX_NUM_PIXELS);
