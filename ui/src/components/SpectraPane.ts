@@ -18,7 +18,7 @@ function ensureSpectraInspectorStyles(): Promise<boolean> {
   return spectraInspectorCssPromise;
 }
 import { consumeEscapeEvent, hasOpenModalOverlay } from '../lib/modalOverlayGuard';
-import { isTrustedViewportRayMessage } from '../lib/mainLifecycleGuards';
+import { isTrustedViewportKeydownMessage, isTrustedViewportRayMessage } from '../lib/mainLifecycleGuards';
 import {
   API_BASE,
   castLocalSimulationSurvey,
@@ -2697,12 +2697,32 @@ export class SpectraPane {
     }
   }
 
+  private isTrustedRayMessage(ev: MessageEvent): boolean {
+    if (typeof window === 'undefined' || typeof document === 'undefined') return false;
+    const hostOrigin = window.location?.origin ?? '';
+    const frames =
+      typeof document.querySelectorAll === 'function'
+        ? Array.from(
+            document.querySelectorAll<HTMLIFrameElement>(
+              'iframe.local3d-iframe, iframe.unified3d-iframe',
+            ),
+          )
+        : [];
+    for (const frame of frames) {
+      const iframeSrc = frame.getAttribute?.('src') ?? frame.src;
+      if (isTrustedViewportKeydownMessage(ev, frame.contentWindow, hostOrigin, iframeSrc, API_BASE)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   private handleWindowMessage(ev: MessageEvent): void {
     const msg = ev.data;
     if (!msg || typeof msg !== 'object' || msg.type !== 'cgs-ray-selected') return;
     if (
       !isTrustedViewportRayMessage(ev, {
-        isTrustedViewportMessage: this.isTrustedViewportMessage,
+        isTrustedViewportMessage: this.isTrustedViewportMessage ?? ((m) => this.isTrustedRayMessage(m)),
         apiBase: API_BASE,
       })
     ) {

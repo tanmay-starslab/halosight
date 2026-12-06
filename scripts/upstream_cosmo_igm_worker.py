@@ -10,6 +10,7 @@ upstream package is not installed, exits non-zero with a structured JSON error r
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib.metadata as md
 import json
 import math
@@ -28,6 +29,29 @@ def pkg_version(dist_name: str, fallback_module: Any = None) -> str:
         return str(ver) if ver else "installed"
 
 
+_REAL_STDOUT = sys.stdout
+
+
+def _sanitize_json(obj: Any) -> Any:
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _sanitize_json(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json(v) for v in obj]
+    return obj
+
+
+def _finite_or_none(val: Any) -> float | None:
+    if val is None:
+        return None
+    try:
+        f = float(val)
+    except (TypeError, ValueError):
+        return None
+    return f if math.isfinite(f) else None
+
+
 def fail(toolkit: str, error: str, code: int = 2) -> None:
     payload = {
         "ok": False,
@@ -35,7 +59,8 @@ def fail(toolkit: str, error: str, code: int = 2) -> None:
         "engine_mode": "analytical_preview",
         "error": error,
     }
-    sys.stdout.write(json.dumps(payload) + "\n")
+    _REAL_STDOUT.write(json.dumps(_sanitize_json(payload), allow_nan=False) + "\n")
+    _REAL_STDOUT.flush()
     sys.exit(code)
 
 
@@ -329,10 +354,10 @@ def run_camb_class(req: dict[str, Any]) -> dict[str, Any]:
         "package": "camb",
         "version": pkg_version("camb", camb),
         "summary": {
-            "sigma_8_z0": sigma8,
-            "r_d_mpc": float(derived.get("rdrag", float("nan"))),
-            "theta_star_100": float(derived.get("thetastar", float("nan"))),
-            "age_gyr": float(derived.get("age", float("nan"))),
+            "sigma_8_z0": _finite_or_none(sigma8),
+            "r_d_mpc": _finite_or_none(derived.get("rdrag")),
+            "theta_star_100": _finite_or_none(derived.get("thetastar")),
+            "age_gyr": _finite_or_none(derived.get("age")),
             "code_target": "camb",
         },
     }
@@ -396,8 +421,10 @@ def main() -> None:
         "camb-class": run_camb_class,
         "cigale": run_cigale,
     }
-    result = dispatch[args.toolkit](req)
-    sys.stdout.write(json.dumps(result) + "\n")
+    with contextlib.redirect_stdout(sys.stderr):
+        result = dispatch[args.toolkit](req)
+    _REAL_STDOUT.write(json.dumps(_sanitize_json(result), allow_nan=False) + "\n")
+    _REAL_STDOUT.flush()
 
 
 if __name__ == "__main__":
