@@ -145,7 +145,8 @@ describe('w69a UI bundle code-splitting & startup performance', () => {
       assert.equal(normalizeToolkitId(id), id);
     }
     assert.equal(normalizeToolkitId('cloudy-studio'), 'cloudy');
-    assert.equal(normalizeToolkitId('trident-yt'), 'trident');
+    assert.equal(normalizeToolkitId('trident-yt'), 'trident-yt');
+    assert.equal(normalizeToolkitId('trident'), 'trident-yt');
     assert.equal(normalizeToolkitId('radmc3d'), 'skirt');
     assert.equal(normalizeToolkitId('nonexistent-toolkit-xyz'), null);
 

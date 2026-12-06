@@ -823,7 +823,7 @@ export class LenstronomyToolkitModal {
             </div>
 
             <div class="lenstronomy-canvas-wrap" data-role="canvas-wrap">
-              <canvas class="lenstronomy-canvas" aria-label="Strong Gravitational Lensing Visualization"></canvas>
+              <canvas role="img" class="lenstronomy-canvas" aria-label="Strong Gravitational Lensing Visualization"></canvas>
             </div>
 
             <section id="lens-panel-image" role="tabpanel" aria-labelledby="lens-tab-image" data-panel="image" class="lenstronomy-panel">
@@ -1272,7 +1272,7 @@ export class LenstronomyToolkitModal {
   }
 
   close(opts?: { silent?: boolean }): void {
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
     this.el.hidden = true;
