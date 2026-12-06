@@ -1551,6 +1551,23 @@ fn validate_confined_snapshot_topology(
         crate::security::validate_existing_path_confined(&canonical_sidecar, allowed_roots, false)?;
     }
 
+    let target_shard_prefix: Option<String> = if !path.is_dir() {
+        path.file_name()
+            .and_then(|s| s.to_str())
+            .and_then(|name| {
+                let (stem, ext) = name.rsplit_once('.')?;
+                let ext_low = ext.to_ascii_lowercase();
+                if ext_low != "hdf5" && ext_low != "h5" {
+                    return None;
+                }
+                let (prefix, idx) = stem.rsplit_once('.')?;
+                (!prefix.is_empty() && !idx.is_empty() && idx.bytes().all(|b| b.is_ascii_digit()))
+                    .then(|| prefix.to_string())
+            })
+    } else {
+        None
+    };
+
     let dir = if path.is_dir() {
         Some(path)
     } else {
@@ -1575,9 +1592,21 @@ fn validate_confined_snapshot_topology(
                         || low.ends_with(".npz")
                         || low.ends_with(".npy")
                         || low.ends_with(".cgs-snap"));
+                let is_matching_shard_sibling = target_shard_prefix.as_deref().is_some_and(|prefix| {
+                    (low.ends_with(".hdf5") || low.ends_with(".h5"))
+                        && entry
+                            .file_name()
+                            .to_str()
+                            .and_then(|n| n.rsplit_once('.').and_then(|(s, _)| s.rsplit_once('.')))
+                            .is_some_and(|(p, idx)| {
+                                p == prefix
+                                    && !idx.is_empty()
+                                    && idx.bytes().all(|b| b.is_ascii_digit())
+                            })
+                });
                 if is_sidecar {
                     crate::security::validate_existing_path_confined(&ep, allowed_roots, false)?;
-                } else if is_dir_dataset {
+                } else if is_dir_dataset || is_matching_shard_sibling {
                     crate::security::validate_existing_path_confined(&ep, allowed_roots, true)?;
                 }
             }
