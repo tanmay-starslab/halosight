@@ -10,7 +10,17 @@ import { uisfx } from '../utils/uisfx';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist } from '../lib/rovingTablist';
-import { setDetectedOnlyBadge } from '../lib/engineLabel';
+import {
+  TOOLKIT_UPLOAD_ACCEPT,
+  exportToolkitJson,
+  exportToolkitScript,
+  extractNumericPairs,
+  formatEngineProvenance,
+  parseUploadedToolkitFile,
+  triggerToolkitEnvInstall,
+  type EngineProvenanceMode,
+  type UploadedToolkitDataset,
+} from '../lib/toolkitRealTools';
 export type AgamaDfKind = 'quasi_isothermal' | 'double_power_law';
 export type AgamaTabId = 'actions' | 'rotation' | 'ellipsoid' | 'convergence';
 
@@ -609,6 +619,11 @@ export class AgamaToolkitModal {
   private req: AgamaToolkitRequest = defaultAgamaRequest();
   private result: AgamaToolkitResponse | null = null;
   private bridgeStatus: AgamaBridgeStatus | null = null;
+  private activeEngineMode: EngineProvenanceMode = 'analytical_preview';
+  private upstreamVersion: string | null = null;
+  private upstreamResult: Record<string, unknown> | null = null;
+  private uploadedDataset: UploadedToolkitDataset | null = null;
+  private installBusy = false;
   private abortCtrl: AbortController | null = null;
   private resizeObserver: ResizeObserver | null = null;
   private previousFocus: HTMLElement | null = null;
@@ -720,7 +735,9 @@ export class AgamaToolkitModal {
             </div>
           </div>
           <div class="hs-agama-header-actions">
-            <span class="hs-agama-badge" data-slot="bridge-badge" data-tooltip="Native Rust engine active; probes optional local Python agama bridge">Engine: Rust Native</span>
+            <span class="hs-agama-badge" data-slot="bridge-badge" data-tooltip="Analytical Preview active; probes optional local Python agama bridge">Analytical Preview</span>
+            <button type="button" class="hs-agama-btn" data-action="install-env" style="display:none;">Install agama</button>
+            <button type="button" class="hs-agama-btn" data-action="run-upstream" style="display:none;">Run Upstream</button>
             <button type="button" class="hs-agama-btn" data-action="popout" data-tooltip="Open Agama Studio in a dedicated browser window">Pop Out</button>
             <button type="button" class="hs-agama-btn" data-action="close" aria-label="Close Agama Studio">Close</button>
           </div>
@@ -802,6 +819,15 @@ export class AgamaToolkitModal {
                 <label for="hs-agama-seed">Seed</label>
                 <input id="hs-agama-seed" type="number" step="1" min="0" max="999999" data-field="seed" value="42"/>
               </div>
+            </div>
+            <div class="hs-agama-field">
+              <label for="hs-agama-upload-input">User Phase-Space / Rotation Data</label>
+              <input id="hs-agama-upload-input" type="file" accept="${TOOLKIT_UPLOAD_ACCEPT}" data-ctrl="upload-file" style="display:none;"/>
+              <div style="display:flex;gap:6px;">
+                <button type="button" class="hs-agama-btn" data-action="upload-file" style="flex:1;">Upload CSV / FITS / JSON / HDF5</button>
+                <button type="button" class="hs-agama-btn" data-action="clear-upload" style="display:none;">Clear</button>
+              </div>
+              <div data-slot="upload-status" style="font-size:11px;color:var(--text-secondary, #cbd5e1);white-space:normal;">No user dataset loaded</div>
             </div>
             <button type="button" class="hs-agama-btn hs-agama-btn-primary" data-action="run">Solve Self-Consistent Model</button>
             <div class="hs-agama-error" data-slot="error" hidden role="alert" aria-live="assertive"></div>
@@ -894,6 +920,20 @@ export class AgamaToolkitModal {
           this.readControlsIntoRequest();
           void this.runModel();
           break;
+        case 'install-env':
+          void this.installManagedEnv();
+          break;
+        case 'run-upstream':
+          void this.runUpstreamModel();
+          break;
+        case 'upload-file':
+          this.el.querySelector<HTMLInputElement>('[data-ctrl="upload-file"]')?.click();
+          break;
+        case 'clear-upload':
+          this.uploadedDataset = null;
+          this.syncUploadUi();
+          if (this.result) this.renderCanvas();
+          break;
         case 'export-stars-csv':
           if (this.result) {
             triggerBlobDownload(
@@ -912,18 +952,33 @@ export class AgamaToolkitModal {
           break;
         case 'export-json':
           if (this.result) {
-            triggerBlobDownload(
-              new Blob([JSON.stringify(this.result, null, 2)], { type: 'application/json;charset=utf-8' }),
+            const prov = this.currentProvenance();
+            exportToolkitJson(
               `agama_${this.result.preset_id}.json`,
+              {
+                toolkit: 'agama',
+                engine_mode: prov.mode,
+                engine_label: prov.badgeText,
+                env_group: null,
+                upstream_version: this.upstreamVersion ?? this.bridgeStatus?.agama_version ?? null,
+                uploaded_file: this.uploadedDataset?.filename ?? null,
+                uploaded_rows: this.uploadedDataset?.rowCount ?? 0,
+              },
+              this.req,
+              {
+                analytical_preview: this.result,
+                upstream: this.upstreamResult,
+              },
             );
+            this.opts.onNotify?.('Exported Agama JSON', prov.badgeText);
           }
           break;
         case 'export-python':
           if (this.result) {
-            triggerBlobDownload(
-              new Blob([this.result.run_agama_py], { type: 'text/x-python;charset=utf-8' }),
-              'run_agama.py',
-            );
+            const note = this.uploadedDataset
+              ? `# Uploaded user dataset: ${this.uploadedDataset.summary}\n`
+              : '';
+            exportToolkitScript('run_agama.py', `${note}${this.result.run_agama_py}`);
           }
           break;
         case 'copy-bibtex':
@@ -943,6 +998,13 @@ export class AgamaToolkitModal {
         this.syncControlsFromRequest();
         void this.runModel();
       }
+    });
+
+    const uploadInput = this.el.querySelector<HTMLInputElement>('[data-ctrl="upload-file"]');
+    uploadInput?.addEventListener('change', () => {
+      const file = uploadInput.files?.[0];
+      if (file) void this.handleUploadedFile(file);
+      uploadInput.value = '';
     });
   }
 
@@ -992,21 +1054,216 @@ export class AgamaToolkitModal {
     };
   }
 
+  private currentProvenance() {
+    return formatEngineProvenance({
+      toolkitName: 'Agama',
+      packageLabel: 'agama',
+      envGroup: null,
+      activeMode: this.activeEngineMode,
+      upstreamInstalled: Boolean(this.bridgeStatus?.agama_available),
+      upstreamVersion: this.upstreamVersion ?? this.bridgeStatus?.agama_version ?? null,
+      upstreamPrefix: 'Real Upstream',
+    });
+  }
+
+  private renderBridgeBadge(): void {
+    const prov = this.currentProvenance();
+    if (this.statusBadgeEl) {
+      this.statusBadgeEl.textContent = prov.badgeText;
+      this.statusBadgeEl.dataset.tooltip = prov.tooltip;
+    }
+    const installBtn = this.el.querySelector<HTMLButtonElement>('[data-action="install-env"]');
+    if (installBtn) {
+      installBtn.style.display = prov.installVisible ? 'inline-block' : 'none';
+      installBtn.textContent = prov.installLabel;
+    }
+    const upstreamBtn = this.el.querySelector<HTMLButtonElement>('[data-action="run-upstream"]');
+    if (upstreamBtn) {
+      upstreamBtn.style.display = prov.upstreamInstalled ? 'inline-block' : 'none';
+    }
+  }
+
+  private async handleUploadedFile(file: File): Promise<void> {
+    try {
+      const ds = await parseUploadedToolkitFile(file);
+      this.uploadedDataset = ds;
+      this.syncUploadUi();
+      if (this.errorEl) {
+        this.errorEl.hidden = true;
+        this.errorEl.textContent = '';
+      }
+      if (this.footerInfoEl) this.footerInfoEl.textContent = `Loaded ${ds.summary}`;
+      this.opts.onNotify?.('Loaded user dataset', ds.summary);
+      if (this.result) this.renderCanvas();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const st = this.el.querySelector<HTMLElement>('[data-slot="upload-status"]');
+      if (st) st.textContent = `Upload error: ${msg}`;
+      this.opts.onNotify?.('Upload failed', msg);
+    }
+  }
+
+  private syncUploadUi(): void {
+    const st = this.el.querySelector<HTMLElement>('[data-slot="upload-status"]');
+    const clr = this.el.querySelector<HTMLButtonElement>('[data-action="clear-upload"]');
+    if (st) st.textContent = this.uploadedDataset ? this.uploadedDataset.summary : 'No user dataset loaded';
+    if (clr) clr.style.display = this.uploadedDataset ? 'inline-block' : 'none';
+  }
+
+  private async installManagedEnv(): Promise<void> {
+    if (this.installBusy) return;
+    this.installBusy = true;
+    const btn = this.el.querySelector<HTMLButtonElement>('[data-action="install-env"]');
+    if (btn) btn.disabled = true;
+    const res = await triggerToolkitEnvInstall({
+      envGroup: null,
+      backendId: 'agama',
+      onProgress: (line) => {
+        if (this.footerInfoEl) this.footerInfoEl.textContent = `Installing agama: ${line.slice(0, 80)}`;
+      },
+    });
+    this.installBusy = false;
+    if (btn) btn.disabled = false;
+    if (res.ok) {
+      this.opts.onNotify?.('Installed agama', 'Re-probing local Python environment...');
+      await this.fetchBridgeStatus();
+    } else {
+      if (this.errorEl) {
+        this.errorEl.textContent = `Install failed: ${res.error ?? 'Unknown error'}`;
+        this.errorEl.hidden = false;
+      }
+      this.renderBridgeBadge();
+    }
+  }
+
+  private buildUpstreamInitialConditions(): Array<Record<string, unknown>> {
+    if (this.uploadedDataset && this.uploadedDataset.rows.length > 0) {
+      const out: Array<Record<string, unknown>> = [];
+      for (let i = 0; i < Math.min(8, this.uploadedDataset.rows.length); i += 1) {
+        const row = this.uploadedDataset.rows[i];
+        const numAt = (keys: string[], fallback: number): number => {
+          for (const k of keys) {
+            const v = row[k];
+            if (typeof v === 'number' && Number.isFinite(v)) return v;
+          }
+          return fallback;
+        };
+        const rKpc = numAt(['r_kpc', 'r', 'x_kpc', 'x'], 8.2);
+        const zKpc = numAt(['z_kpc', 'z'], 0.02);
+        const yKpc = numAt(['y_kpc', 'y'], 0.0);
+        const vx = numAt(['vx_kms', 'vx', 'v_r_kms'], 10.0);
+        const vy = numAt(['vy_kms', 'vy', 'v_phi_kms', 'v_circ_total_kms'], 225.0);
+        const vz = numAt(['vz_kms', 'vz', 'v_z_kms'], 7.0);
+        out.push({
+          label: `upload_${i + 1}`,
+          x_kpc: rKpc,
+          y_kpc: yKpc,
+          z_kpc: zKpc,
+          vx_kms: vx,
+          vy_kms: vy,
+          vz_kms: vz,
+        });
+      }
+      if (out.length > 0) return out;
+    }
+    return [
+      {
+        label: 'solar_orbit',
+        x_kpc: 8.2,
+        y_kpc: 0.0,
+        z_kpc: 0.02,
+        vx_kms: 11.1,
+        vy_kms: this.result?.summary.v_circ_solar_kms ?? 228.0,
+        vz_kms: 7.25,
+      },
+    ];
+  }
+
+  private async runUpstreamModel(): Promise<void> {
+    if (this.errorEl) {
+      this.errorEl.hidden = true;
+      this.errorEl.textContent = '';
+    }
+    if (this.footerInfoEl) this.footerInfoEl.textContent = 'Running real upstream agama action-angle solver...';
+    try {
+      const resp = await fetch(`${API_BASE}/api/upstream-dynamics/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          engine: 'agama',
+          workflow: 'actions',
+          potential_components: [
+            {
+              name: 'bulge',
+              kind: 'hernquist',
+              mass_msun: this.req.bulge_mass_msun,
+              scale_a_kpc: this.req.bulge_scale_kpc,
+              scale_b_kpc: 0,
+            },
+            {
+              name: 'disk',
+              kind: 'miyamoto_nagai',
+              mass_msun: this.req.disk_mass_msun,
+              scale_a_kpc: this.req.disk_scale_r_kpc,
+              scale_b_kpc: this.req.disk_scale_z_kpc,
+            },
+            {
+              name: 'halo',
+              kind: 'nfw',
+              mass_msun: this.req.halo_mass_msun,
+              scale_a_kpc: this.req.halo_scale_kpc,
+              scale_b_kpc: 0,
+              concentration: 12.0,
+            },
+          ],
+          initial_conditions: this.buildUpstreamInitialConditions(),
+          t_max_gyr: 1.5,
+          n_steps: 240,
+          seed: this.req.seed,
+        }),
+      });
+      const data = (await resp.json()) as {
+        engine_mode?: string;
+        package_versions?: Record<string, string | null>;
+        fallback_reason?: string | null;
+        actions?: unknown[];
+        error?: string;
+      };
+      if (resp.ok && data.engine_mode === 'upstream') {
+        this.upstreamResult = data as Record<string, unknown>;
+        this.activeEngineMode = 'upstream';
+        this.upstreamVersion = data.package_versions?.agama ?? this.bridgeStatus?.agama_version ?? null;
+        this.renderBridgeBadge();
+        const nAct = Array.isArray(data.actions) ? data.actions.length : 0;
+        if (this.footerInfoEl) {
+          this.footerInfoEl.textContent = `Upstream agama executed (${nAct} orbit action tuples)`;
+        }
+        this.opts.onNotify?.('Upstream agama completed', `${nAct} action-angle tuples computed`);
+      } else {
+        this.activeEngineMode = 'analytical_preview';
+        this.renderBridgeBadge();
+        const reason = data.fallback_reason ?? data.error ?? 'Upstream agama unavailable; Analytical Preview active';
+        if (this.footerInfoEl) this.footerInfoEl.textContent = reason;
+      }
+    } catch (err) {
+      this.activeEngineMode = 'analytical_preview';
+      this.renderBridgeBadge();
+      if (this.errorEl) {
+        this.errorEl.textContent = err instanceof Error ? err.message : 'Upstream agama request failed';
+        this.errorEl.hidden = false;
+      }
+    }
+  }
+
   private async fetchBridgeStatus(): Promise<void> {
     try {
       const resp = await fetch(`${API_BASE}/api/toolkits/agama/status`);
       if (!resp.ok) return;
       const status = (await resp.json()) as AgamaBridgeStatus;
       this.bridgeStatus = status;
-      if (this.statusBadgeEl) {
-        if (status.agama_available) {
-          setDetectedOnlyBadge(this.statusBadgeEl, `agama ${status.agama_version ?? ''}`);
-        } else {
-          this.statusBadgeEl.textContent = 'Engine: Rust Native';
-        }
-      }
+      this.renderBridgeBadge();
     } catch {
-      // Keep default native badge
+      this.renderBridgeBadge();
     }
   }
 
@@ -1037,6 +1294,8 @@ export class AgamaToolkitModal {
         return;
       }
       this.result = data as AgamaToolkitResponse;
+      this.activeEngineMode = 'analytical_preview';
+      this.renderBridgeBadge();
       this.updateSummaryUi();
       this.renderCanvas();
     } catch (err) {
@@ -1065,8 +1324,8 @@ export class AgamaToolkitModal {
       this.kpiEls.virial.textContent = `${s.virial_ratio_2t_over_w.toFixed(3)} | ${s.staeckel_delta_solar_kpc.toFixed(2)} kpc`;
     }
     if (this.footerInfoEl) {
-      const bridgeTxt = this.bridgeStatus?.agama_available ? 'Native Rust, agama detected' : 'Native Rust Staeckel-fudge';
-      this.footerInfoEl.textContent = `${bridgeTxt} | M_tot = ${formatSciUnicode(s.total_model_mass_msun)} M☉ | N = ${r.n_particles} | ${r.elapsed_ms.toFixed(1)} ms`;
+      const prov = this.currentProvenance();
+      this.footerInfoEl.textContent = `${prov.badgeText} | M_tot = ${formatSciUnicode(s.total_model_mass_msun)} M☉ | N = ${r.n_particles} | ${r.elapsed_ms.toFixed(1)} ms`;
     }
   }
 
@@ -1305,6 +1564,28 @@ export class AgamaToolkitModal {
     plotCurve((pt) => pt.v_circ_disk_kms, p.disk, 1.8, true);
     plotCurve((pt) => pt.v_circ_halo_kms, p.halo, 1.8, true);
     plotCurve((pt) => pt.v_circ_total_kms, p.total, 2.8, false);
+
+    if (this.uploadedDataset && this.uploadedDataset.rows.length > 0) {
+      const pairs = extractNumericPairs(
+        this.uploadedDataset,
+        ['r_kpc', 'r', 'radius', 'radius_kpc'],
+        ['v_circ_total_kms', 'v_circ', 'vc', 'v_c', 'v_phi_kms', 'v'],
+      );
+      if (pairs) {
+        ctx.fillStyle = p.accent;
+        for (let i = 0; i < pairs.xs.length; i += 1) {
+          const rx = pairs.xs[i];
+          const vy = pairs.ys[i];
+          if (rx < 0 || rx > rMax || vy < 0 || vy > vMax) continue;
+          const px = padL + (rx / rMax) * pw;
+          const py = padT + ph - (vy / vMax) * ph;
+          ctx.beginPath();
+          ctx.arc(px, py, 3.6, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        ctx.fillText(`Uploaded (${pairs.yCol})`, padL + 10, padT + 18);
+      }
+    }
 
     ctx.fillStyle = p.text;
     ctx.font = `600 12px ${UI_SANS}`;

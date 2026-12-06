@@ -141,7 +141,8 @@ describe('volumeDecodeCore', () => {
     assert.ok(Math.abs(u8Res.levels[0].maxVal - 1.25) < 1e-5);
     assert.ok(u8Res.levels[0].packedU8 !== null);
     assert.equal(u8Res.levels[0].packedU8[10], 10);
-    assert.ok(Math.abs(u8Res.levels[0].data[10] - 10 / 255) < 1e-6);
+    assert.ok(Math.abs(u8Res.levels[0].data[10] - 9 / 254) < 1e-6);
+    assert.equal(u8Res.levels[0].finiteCount, perLevel - 1); // index 0 has q=0 (empty sentinel)
     assert.equal(sumUint32(u8Res.levels[2].histogram), perLevel);
 
     // Single-level CGS3 f32 cube
@@ -332,7 +333,7 @@ describe('volumeDecodeCore', () => {
     const badCgs3Buf = concatBuffers(badCgs3Header, new Uint8Array(64).buffer);
     assert.throws(() => decodeVolumeBufferCore(badCgs3Buf), /non-cubic dimensions/);
 
-    // SVO brick: NaN, non-integer, < 2, or unbounded paddedDim rejected
+    // SVO brick: NaN, non-integer, < 1, or unbounded paddedDim rejected
     const svoSrc = new Uint8Array(8).fill(100);
     assert.throws(
       () => decodeSvoBrickBufferCore(svoSrc.buffer, { paddedDim: Number.NaN, minVal: 0, maxVal: 1 }),
@@ -343,7 +344,7 @@ describe('volumeDecodeCore', () => {
       /Invalid SVO brick paddedDim/,
     );
     assert.throws(
-      () => decodeSvoBrickBufferCore(svoSrc.buffer, { paddedDim: 1, minVal: 0, maxVal: 1 }),
+      () => decodeSvoBrickBufferCore(svoSrc.buffer, { paddedDim: 0, minVal: 0, maxVal: 1 }),
       /Invalid SVO brick paddedDim/,
     );
     assert.throws(
@@ -386,5 +387,69 @@ describe('volumeDecodeCore', () => {
     assert.equal(decodedExact.histogram[0], 5);
     assert.equal(decodedExact.histogram[7], 3);
     assert.equal(sumUint32(decodedExact.histogram), 8);
+  });
+
+  it('rejects unsupported CGS3 version/dtypeCode, honors q=0 u8 empty sentinel, decodes 1x1x1 cubes, and reads LE f32 via DataView (Finding 2)', () => {
+    // 1. Unsupported CGS3 version
+    const badVerHeader = buildCgs3Header({ dim: 2, dtype: 'u8', minVal: 0, maxVal: 1, version: 2 });
+    assert.throws(
+      () => decodeVolumeBufferCore(concatBuffers(badVerHeader, new Uint8Array(8).buffer)),
+      /Unsupported CGS3 volume version/,
+    );
+
+    // 2. Unknown or big-endian dtypeCode must throw instead of falling back to f32
+    const badDtypeHeader = buildCgs3Header({ dim: 2, dtype: 'f32', minVal: 0, maxVal: 1 });
+    new DataView(badDtypeHeader).setUint32(20, 0x01000000, true);
+    assert.throws(
+      () => decodeVolumeBufferCore(concatBuffers(badDtypeHeader, new Float32Array(8).buffer)),
+      /Unsupported CGS3 volume dtypeCode/,
+    );
+
+    // 3. 1x1x1 raw u8, raw f32, CGS3 f32, and 1x1x1 SVO brick
+    const oneU8 = decodeVolumeBufferCore(new Uint8Array([255]).buffer, { encoding: 'u8' });
+    assert.equal(oneU8.dim, 1);
+    assert.equal(oneU8.levels[0].finiteCount, 1);
+    assert.equal(oneU8.levels[0].data[0], 1);
+
+    const oneF32Buf = new ArrayBuffer(4);
+    new DataView(oneF32Buf).setFloat32(0, -3.5, true);
+    const oneF32 = decodeVolumeBufferCore(oneF32Buf, { encoding: 'f32' });
+    assert.equal(oneF32.dim, 1);
+    assert.equal(oneF32.levels[0].minVal, -3.5);
+
+    const oneCgs3 = concatBuffers(buildCgs3Header({ dim: 1, dtype: 'f32', minVal: -3.5, maxVal: -3.5 }), oneF32Buf);
+    const oneCgs3Res = decodeVolumeBufferCore(oneCgs3);
+    assert.equal(oneCgs3Res.hasCgs3Header, true);
+    assert.equal(oneCgs3Res.dim, 1);
+
+    const oneSvo = decodeSvoBrickBufferCore(new Uint8Array([255]).buffer, { paddedDim: 1, minVal: -5, maxVal: -1 });
+    assert.equal(oneSvo.paddedDim, 1);
+    assert.equal(oneSvo.nonEmptyVoxels, 1);
+
+    // 4. u8 q=0 empty sentinel excluded from finiteCount/min/histogram, q=1 maps to 0.0
+    const sentinelRes = decodeVolumeBufferCore(
+      new Uint8Array([0, 0, 1, 255, 0, 0, 0, 128]).buffer,
+      { encoding: 'u8', histogramBins: 8 },
+    );
+    const slv = sentinelRes.levels[0];
+    assert.equal(slv.finiteCount, 3);
+    assert.equal(sumUint32(slv.histogram), 3);
+    assert.equal(slv.data[0], 0);
+    assert.equal(slv.data[2], 0); // q=1 -> (1-1)/254 = 0
+    assert.equal(slv.data[3], 1); // q=255 -> 254/254 = 1
+    assert.ok(Math.abs(slv.data[7] - 127 / 254) < 1e-6);
+
+    // 5. Explicit LE f32 decoding via DataView (non-aligned offset after 32-byte header)
+    const lePayload = new ArrayBuffer(8 * 4);
+    const leDv = new DataView(lePayload);
+    const vals = [-2.5, 0.0, 1.25, 3.75, -1.0, 2.0, 0.5, 1.5];
+    vals.forEach((v, idx) => leDv.setFloat32(idx * 4, v, true));
+    const leRes = decodeVolumeBufferCore(
+      concatBuffers(buildCgs3Header({ dim: 2, dtype: 'f32', minVal: -2.5, maxVal: 3.75 }), lePayload),
+    );
+    assert.ok(Math.abs(leRes.levels[0].minVal - -2.5) < 1e-6);
+    assert.ok(Math.abs(leRes.levels[0].maxVal - 3.75) < 1e-6);
+    assert.equal(leRes.levels[0].data[0], 0);
+    assert.equal(leRes.levels[0].data[3], 1);
   });
 });

@@ -127,6 +127,19 @@ export function normalizeWorkspaceId(raw: string | null | undefined): WorkspaceI
   return WORKSPACE_ALIASES[cleaned] ?? null;
 }
 
+export function hasExplicitWorkspaceInSearch(
+  search: string = typeof window !== 'undefined' ? window.location.search : '',
+): boolean {
+  if (!search) return false;
+  try {
+    const params = new URLSearchParams(search.startsWith('?') ? search.slice(1) : search);
+    const raw = params.get('workspace') ?? params.get('ws') ?? params.get('tab');
+    return normalizeWorkspaceId(raw) !== null;
+  } catch {
+    return false;
+  }
+}
+
 export function parseWorkspaceFromSearch(
   search: string = typeof window !== 'undefined' ? window.location.search : '',
 ): WorkspaceId {
@@ -164,6 +177,10 @@ export function buildWorkspaceUrl(
     const url = new URL(baseHref);
     url.searchParams.delete('live_token');
     url.searchParams.delete('code');
+    url.searchParams.delete('toolkit');
+    url.searchParams.delete('tk');
+    url.searchParams.delete('ws');
+    url.searchParams.delete('tab');
     url.searchParams.set('workspace', workspace);
     if (opts?.popout === true) {
       url.searchParams.set('popout', '1');
@@ -177,6 +194,10 @@ export function buildWorkspaceUrl(
     const params = new URLSearchParams(queryPart ?? '');
     params.delete('live_token');
     params.delete('code');
+    params.delete('toolkit');
+    params.delete('tk');
+    params.delete('ws');
+    params.delete('tab');
     params.set('workspace', workspace);
     if (opts?.popout === true) {
       params.set('popout', '1');
@@ -221,12 +242,19 @@ export function buildMainWindowUrl(
   }
 }
 
-export function syncWorkspaceToUrl(workspace: WorkspaceId, opts?: { popout?: boolean }): void {
+export function syncWorkspaceToUrl(
+  workspace: WorkspaceId,
+  opts?: { popout?: boolean; pushState?: boolean },
+): void {
   if (typeof window === 'undefined' || !window.history?.replaceState) return;
   try {
     const nextUrl = buildWorkspaceUrl(workspace, window.location.href, opts);
     if (nextUrl !== window.location.href) {
-      window.history.replaceState(window.history.state, '', nextUrl);
+      if (opts?.pushState && typeof window.history.pushState === 'function') {
+        window.history.pushState({ cgsWorkspace: workspace }, '', nextUrl);
+      } else {
+        window.history.replaceState(window.history.state, '', nextUrl);
+      }
     }
   } catch {
     // Ignore history API errors in restricted sandboxes
@@ -280,7 +308,10 @@ export function buildToolkitUrl(
   }
 }
 
-export function syncToolkitToUrl(toolkitId: string | null): void {
+export function syncToolkitToUrl(
+  toolkitId: string | null,
+  opts?: { pushState?: boolean },
+): void {
   if (typeof window === 'undefined' || !window.history?.replaceState) return;
   try {
     const url = new URL(window.location.href);
@@ -296,7 +327,11 @@ export function syncToolkitToUrl(toolkitId: string | null): void {
     }
     const nextUrl = url.toString();
     if (nextUrl !== window.location.href) {
-      window.history.replaceState(window.history.state, '', nextUrl);
+      if (opts?.pushState && typeof window.history.pushState === 'function') {
+        window.history.pushState({ cgsToolkit: toolkitId }, '', nextUrl);
+      } else {
+        window.history.replaceState(window.history.state, '', nextUrl);
+      }
     }
   } catch {
     // Ignore history API errors in restricted sandboxes
@@ -512,11 +547,17 @@ export class WorkspaceRouter {
     return this.applyingRemote || this.externalRemoteSyncDepth > 0;
   }
 
-  setActive(next: WorkspaceId, opts?: { updateUrl?: boolean; popout?: boolean }): void {
+  setActive(
+    next: WorkspaceId,
+    opts?: { updateUrl?: boolean; popout?: boolean; pushState?: boolean },
+  ): void {
     const changed = this.active !== next;
     this.active = next;
     if (opts?.updateUrl !== false) {
-      syncWorkspaceToUrl(next, opts?.popout !== undefined ? { popout: opts.popout } : undefined);
+      syncWorkspaceToUrl(next, {
+        ...(opts?.popout !== undefined ? { popout: opts.popout } : {}),
+        ...(changed && opts?.pushState ? { pushState: true } : {}),
+      });
     }
     if (changed) {
       for (const fn of this.workspaceListeners) {
@@ -536,12 +577,18 @@ export class WorkspaceRouter {
     };
   }
 
-  setActiveToolkit(next: string | null, opts?: { updateUrl?: boolean }): void {
+  setActiveToolkit(
+    next: string | null,
+    opts?: { updateUrl?: boolean; pushState?: boolean },
+  ): void {
     const normalized = next ? normalizeToolkitId(next) : null;
     const changed = this.activeToolkit !== normalized;
     this.activeToolkit = normalized;
     if (opts?.updateUrl !== false) {
-      syncToolkitToUrl(normalized);
+      syncToolkitToUrl(
+        normalized,
+        changed && opts?.pushState ? { pushState: true } : undefined,
+      );
     }
     if (changed) {
       for (const fn of this.toolkitListeners) {

@@ -92,8 +92,12 @@ import {
 import { isResearchOnlyShortcut } from './lib/controlRules';
 import {
   buildMainWindowUrl,
+  buildWorkspaceUrl,
+  hasExplicitWorkspaceInSearch,
   isPopoutSearch,
   isSplitViewActive,
+  parseToolkitFromSearch,
+  parseWorkspaceFromSearch,
   resolveEffectiveSplitLayout,
   type WorkspaceId,
   workspaceRouter,
@@ -117,6 +121,8 @@ import {
 import { NavigationHistory, type NavHistoryEntry } from './state/history';
 import { macroStore, type MacroStep } from './state/macroStore';
 import { ModalManager } from './state/modalManager';
+import { createLazyBgActivityController } from './lib/bgActivityLazy';
+import { createToastController } from './lib/toastController';
 import { consumeEscapeEvent, isInteractiveSpaceTarget } from './lib/modalOverlayGuard';
 import { settingsStore } from './state/settings';
 import { parseWorkspaceHash, store } from './state/store';
@@ -463,66 +469,6 @@ async function copyTextReliable(text: string): Promise<boolean> {
   }
 }
 
-function createToastController(root: HTMLElement): (message: string, sub?: string) => void {
-  const toastEl = document.createElement('div');
-  toastEl.className = 'cgs-toast';
-  toastEl.setAttribute('role', 'status');
-  toastEl.setAttribute('aria-live', 'polite');
-  toastEl.setAttribute('aria-atomic', 'true');
-  root.appendChild(toastEl);
-
-  let hideTimer: number | null = null;
-  let toastCssLoaded = false;
-  let toastCssPromise: Promise<void> | null = null;
-  let toastSeq = 0;
-
-  const showNow = (seq: number, message: string, sub?: string) => {
-    if (seq !== toastSeq) return;
-    toastEl.innerHTML = '';
-    const dot = document.createElement('span');
-    dot.className = 'cgs-toast-dot';
-    dot.setAttribute('aria-hidden', 'true');
-    const mainSpan = document.createElement('span');
-    mainSpan.className = 'cgs-toast-text';
-    mainSpan.textContent = message;
-    toastEl.append(dot, mainSpan);
-    if (sub) {
-      const subSpan = document.createElement('span');
-      subSpan.className = 'cgs-toast-sub mono';
-      subSpan.textContent = sub;
-      toastEl.appendChild(subSpan);
-    }
-
-    toastEl.classList.add('visible');
-    if (hideTimer !== null) window.clearTimeout(hideTimer);
-    hideTimer = window.setTimeout(() => {
-      toastEl.classList.remove('visible');
-      hideTimer = null;
-    }, 2400);
-  };
-
-  return (message: string, sub?: string) => {
-    const seq = ++toastSeq;
-    if (toastCssLoaded) {
-      showNow(seq, message, sub);
-      return;
-    }
-    if (!toastCssPromise) {
-      toastCssPromise = import('./styles/cgs-toast.css')
-        .then(() => {
-          toastCssLoaded = true;
-          toastCssPromise = null;
-        })
-        .catch(() => {
-          toastCssLoaded = false;
-          toastCssPromise = null;
-        });
-    }
-    void toastCssPromise.then(() => {
-      showNow(seq, message, sub);
-    });
-  };
-}
 
 interface TauriDragPayload {
   paths?: string[];
@@ -936,6 +882,7 @@ function bootstrap(): () => void {
   let toggleTerminalDrawer = (): void => {};
   let openLyaMcrt = (): void => {};
   let openPerfProfiler = (): void => {};
+  let togglePerfHud = (): void => {};
   let openArchiveCollector = (): void => {};
   let openMacroRecorder = (_tab?: MacroPreviewTabId): void => {};
   let toggleMacroRecording = (): void => {};
@@ -944,12 +891,26 @@ function bootstrap(): () => void {
   let openProjectBundler = (_tab?: ProjectBundleTabId): void => {};
   let openLabsHub = (): void => {};
   let launchWorkflowById = (_workflowId: string, _stepIndex?: number): void => {};
-  let activateWorkspace = (_ws: WorkspaceId, _opts?: { updateUrl?: boolean }): void => {};
+  let activateWorkspace = (
+    _ws: WorkspaceId,
+    _opts?: { updateUrl?: boolean; pushState?: boolean },
+  ): void => {};
   let popOutWorkspace = (_ws?: WorkspaceId): void => {};
   let popOutToolkit = (_toolkitId: string): void => {};
-  let activateToolkitPopout = (_toolkitId: string | null, _opts?: { updateUrl?: boolean }): void => {};
+  let activateToolkitPopout = (
+    _toolkitId: string | null,
+    _opts?: { updateUrl?: boolean; pushState?: boolean },
+  ): void => {};
+
+  const ensureSplitWorkspaceVisible = (targetWs: 'cgm' | 'spectra' = 'cgm'): void => {
+    const cur = workspaceRouter.getActive();
+    if (cur === 'fits' || cur === 'studio') {
+      activateWorkspace(targetWs);
+    }
+  };
 
   const openIonZoomFromHub = (): void => {
+    ensureSplitWorkspaceVisible('cgm');
     const st = store.get();
     if (st.layoutMode === '3d') {
       store.patch({ layoutMode: 'split' });
@@ -1012,12 +973,24 @@ function bootstrap(): () => void {
     onOpenDocs: () => openDocsPortal(),
     onSelectWorkspace: (ws) => activateWorkspace(ws),
   });
+  const initialWsOnBoot = workspaceRouter.getActive();
+  const initialToolkitOnBoot = workspaceRouter.getActiveToolkit();
+  const initialHasExplicitWsOnBoot = hasExplicitWorkspaceInSearch(window.location.search);
+  const initialHashLayoutOnBoot = parseWorkspaceHash().layoutMode;
+  const initialSpectraBoot =
+    initialWsOnBoot === 'spectra' ||
+    (initialWsOnBoot === 'cgm' &&
+      !initialHasExplicitWsOnBoot &&
+      initialHashLayoutOnBoot === 'spectra');
+  const shouldDefer3dMount =
+    Boolean(initialToolkitOnBoot) || initialWsOnBoot !== 'cgm' || initialSpectraBoot;
+
   const viewport = new Viewport3D({
     onNotify: (msg, sub) => showToast(msg, sub),
+    deferInitialMount: shouldDefer3dMount,
   });
   volumeDecodeClient.warmup();
 
-  const initialWsForSpectra = workspaceRouter.getActive();
   const spectra = new SpectraPane({
     onIonFocusChange: (ionId) => {
       spectra.setAnalysisSelectedIon(ionId);
@@ -1026,8 +999,11 @@ function bootstrap(): () => void {
     onOpenExplainer: () => openSpectrumExplainer(),
     onClearSalsaSightlines: () => viewport.clearSalsaSightlines(),
     onControlStatus: (status) => statusBarRef?.setSpectraState(status),
+    isTrustedViewportMessage: (ev) => viewport.isTrustedIframeMessage(ev),
     deferInitialCast:
-      isPopoutSearch() || (initialWsForSpectra !== 'cgm' && initialWsForSpectra !== 'spectra'),
+      isPopoutSearch() ||
+      Boolean(initialToolkitOnBoot) ||
+      (initialWsOnBoot !== 'cgm' && initialWsOnBoot !== 'spectra'),
   });
 
   const header = new TopHeader({
@@ -1130,7 +1106,9 @@ function bootstrap(): () => void {
     onOpenShortcuts: () => toggleShortcutsModal(),
   });
 
-  const showToast = createToastController(root);
+  const showToast = createToastController(root, {
+    loadCss: () => import('./styles/cgs-toast.css'),
+  });
   const modalManager = new ModalManager();
 
   // Complete any pending OpenRouter OAuth PKCE redirect only when OAuth callback params are present.
@@ -1301,6 +1279,8 @@ function bootstrap(): () => void {
       store.patch({ paletteOpen: true });
     },
     onOpenMacroRecorder: () => openMacroRecorder('ipynb'),
+    onOpenPerfProfiler: () => openPerfProfiler(),
+    onTogglePerfHud: () => togglePerfHud(),
   });
   statusBarRef = statusBar;
   const spectraStatus = spectra.getControlStatus();
@@ -1311,32 +1291,17 @@ function bootstrap(): () => void {
     }),
   );
   viewport.setTelemetrySubscribed(true, 'status-bar');
-  let bgActivityDrawerLoaded = false;
-  let bgActivityDrawerLoading = false;
-  let bgActivityDrawerEl: HTMLElement | undefined;
-  const ensureBgActivityDrawer = () => {
-    if (bgActivityDrawerLoaded || bgActivityDrawerLoading) return;
-    bgActivityDrawerLoading = true;
-    void import('./components/BackgroundActivityDrawer')
-      .then(({ BackgroundActivityDrawer }) => {
-        const drawer = new BackgroundActivityDrawer(activityStore);
-        drawer.attachTrigger(statusBar.getActivityTriggerEl());
-        root.appendChild(drawer.el);
-        bgActivityDrawerEl = drawer.el;
-        bgActivityDrawerLoaded = true;
-      })
-      .catch((err: unknown) => {
-        bgActivityDrawerLoading = false;
-        const msg = err instanceof Error ? err.message : String(err);
-        showToast('Failed to load background activity drawer', msg);
-      });
-  };
-  const unsubBgActivityLazy = activityStore.subscribe((snap) => {
-    if (snap.isOpen) {
-      unsubBgActivityLazy();
-      ensureBgActivityDrawer();
-    }
+  const bgActivityController = createLazyBgActivityController({
+    store: activityStore,
+    root,
+    loadDrawer: () => import('./components/BackgroundActivityDrawer'),
+    getTriggerEl: () => statusBar.getActivityTriggerEl(),
+    onError: (err) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      showToast('Failed to load background activity drawer', msg);
+    },
   });
+  disposers.push(() => bgActivityController.dispose());
   mountIconSprite();
   const lazyModalBase = {
     modalManager,
@@ -2257,6 +2222,10 @@ function bootstrap(): () => void {
   );
   let perfHudInstance: import('./components/PerfHud').PerfHud | null = null;
   let perfHudPromise: Promise<import('./components/PerfHud').PerfHud> | null = null;
+  let perfProfilerOpen = false;
+  const syncPerfButtonState = () => {
+    statusBar.setPerfActive(Boolean(perfHudInstance?.isVisible() || perfProfilerOpen));
+  };
   const perfProfilerModal = createLazyModal(
     'perfProfiler',
     () => import('./components/PerfProfilerModal'),
@@ -2264,6 +2233,14 @@ function bootstrap(): () => void {
       new m.PerfProfilerModal({
         onToggleCompactHud: () => togglePerfHud(),
         onNotify: (msg, sub) => showToast(msg, sub),
+        onOpen: () => {
+          perfProfilerOpen = true;
+          syncPerfButtonState();
+        },
+        onClose: () => {
+          perfProfilerOpen = false;
+          syncPerfButtonState();
+        },
       }),
     lazyModalBase,
   );
@@ -2637,6 +2614,7 @@ function bootstrap(): () => void {
     switch (actionId) {
       case 'spectra': {
         modalManager.closeAll({ silent: true });
+        ensureSplitWorkspaceVisible('cgm');
         if (store.get().layoutMode === '3d') {
           store.patch({ layoutMode: 'split' });
         }
@@ -3752,7 +3730,7 @@ function bootstrap(): () => void {
   modalManager.register({
     id: 'bgActivity',
     get el() {
-      return bgActivityDrawerEl;
+      return bgActivityController.getDrawerEl();
     },
     nonExclusive: true,
     suppressShortcuts: false,
@@ -4415,6 +4393,7 @@ function bootstrap(): () => void {
         if (snap.splitMode !== store.get().layoutMode) {
           store.patch({ layoutMode: snap.splitMode });
         }
+        ensureSplitWorkspaceVisible(snap.splitMode === 'spectra' ? 'spectra' : 'cgm');
         if (snap.rightTab !== getActiveRightTab(spectra.el)) {
           setActiveRightTab(spectra.el, snap.rightTab, { silent: true });
         }
@@ -4462,6 +4441,10 @@ function bootstrap(): () => void {
     void undoStack
       .runWithoutRecording(() => {
         const st = store.get();
+        const targetWs: WorkspaceId = preset.layoutMode === 'spectra' ? 'spectra' : 'cgm';
+        if (workspaceRouter.getActive() !== targetWs) {
+          activateWorkspace(targetWs);
+        }
         if (preset.preferredScale && preset.preferredScale !== st.activeScale) {
           jumpToScale(preset.preferredScale);
         }
@@ -4532,6 +4515,7 @@ function bootstrap(): () => void {
     const preset = getObservatoryPreset(presetId);
     setObservatoryPreset(preset.id);
     setObservedRedshift(zObs);
+    ensureSplitWorkspaceVisible('cgm');
     if (store.get().layoutMode === '3d') {
       store.patch({ layoutMode: 'split' });
     }
@@ -4575,10 +4559,7 @@ function bootstrap(): () => void {
         );
         inst.onVisibilityChange((visible) => {
           viewport.setTelemetrySubscribed(visible, 'perf-hud');
-          if (perfToggleBtn) {
-            perfToggleBtn.classList.toggle('active', visible);
-            perfToggleBtn.setAttribute('aria-pressed', String(visible));
-          }
+          syncPerfButtonState();
           if (visible) {
             void pollServerTelemetryForHud();
             if (perfTelemetryTimer === null) {
@@ -4604,7 +4585,7 @@ function bootstrap(): () => void {
     return perfHudPromise;
   };
 
-  const togglePerfHud = () => {
+  togglePerfHud = () => {
     if (perfHudInstance) {
       const next = perfHudInstance.toggle();
       uisfx.play(next ? 'toggle-on' : 'toggle-off');
@@ -4724,6 +4705,7 @@ function bootstrap(): () => void {
   };
 
   const switchCloudyIonizationModel = (model: 'c17-fg11' | 'c23-fg20') => {
+    ensureSplitWorkspaceVisible('cgm');
     if (store.get().layoutMode === '3d') {
       store.patch({ layoutMode: 'split' });
     }
@@ -5128,6 +5110,7 @@ function bootstrap(): () => void {
       onSelectWorkspace: (ws) => activateWorkspace(ws),
       onPopOutWorkspace: (ws) => popOutWorkspace(ws),
       onToggleSightlineFinder: () => {
+        ensureSplitWorkspaceVisible('cgm');
         if (store.get().layoutMode === '3d') {
           store.patch({ layoutMode: 'split' });
         }
@@ -5146,6 +5129,7 @@ function bootstrap(): () => void {
           );
           return;
         }
+        ensureSplitWorkspaceVisible('cgm');
         if (st.layoutMode === '3d') {
           store.patch({ layoutMode: 'split' });
         }
@@ -5423,33 +5407,6 @@ function bootstrap(): () => void {
     }
   }
 
-  // Inject subtle Perf HUD toggle button into StatusBar right group
-  let perfToggleBtn: HTMLButtonElement | null = null;
-  const statusRightGroup = statusBar.el.querySelector<HTMLElement>('.status-group-right');
-  if (statusRightGroup && !statusRightGroup.querySelector('[data-toggle-perf-hud]')) {
-    const sep = document.createElement('span');
-    sep.className = 'status-sep sb-sep';
-    sep.setAttribute('aria-hidden', 'true');
-    perfToggleBtn = document.createElement('button');
-    perfToggleBtn.type = 'button';
-    perfToggleBtn.className = 'status-link-btn status-perf-btn mono';
-    perfToggleBtn.setAttribute('data-toggle-perf-hud', '');
-    perfToggleBtn.setAttribute('data-open-perf-profiler', '');
-    perfToggleBtn.setAttribute('aria-pressed', 'false');
-    perfToggleBtn.dataset.tipTitle = 'Performance & Memory Profiler Studio';
-    perfToggleBtn.dataset.tip =
-      'Click to open Performance & Memory Profiler Studio (Shift+Click toggles compact GPU/FPS HUD).';
-    perfToggleBtn.textContent = 'Perf';
-    perfToggleBtn.addEventListener('click', (e) => {
-      if (e.shiftKey) {
-        togglePerfHud();
-      } else {
-        openPerfProfiler();
-      }
-    });
-    statusRightGroup.append(sep, perfToggleBtn);
-  }
-
   let perfTelemetryTimer: number | null = null;
   let perfTelemetryAbort: AbortController | null = null;
 
@@ -5514,6 +5471,23 @@ function bootstrap(): () => void {
   };
 
   let bodyElRef: HTMLElement | null = null;
+  const createLazyPanelPlaceholder = (ws: 'fits' | 'studio', label: string): HTMLElement => {
+    const el = document.createElement('section');
+    el.id = `cgs-ws-panel-${ws}`;
+    el.setAttribute('role', 'tabpanel');
+    el.setAttribute('aria-labelledby', `cgs-ws-tab-${ws}`);
+    el.setAttribute('aria-label', label);
+    el.dataset.workspacePanel = ws;
+    el.hidden = true;
+    el.setAttribute('aria-hidden', 'true');
+    el.style.display = 'none';
+    return el;
+  };
+  const fitsPanelPlaceholder = createLazyPanelPlaceholder('fits', '2D Maps Workspace');
+  const studioPanelPlaceholder = createLazyPanelPlaceholder(
+    'studio',
+    'Studio Labs and Agent Workspace',
+  );
   let fitsWorkspaceInstance: import('./components/FitsWorkspace').FitsWorkspace | null = null;
   let fitsWorkspacePromise: Promise<import('./components/FitsWorkspace').FitsWorkspace> | null = null;
   const ensureFitsWorkspaceLoaded = (): Promise<import('./components/FitsWorkspace').FitsWorkspace> => {
@@ -5535,7 +5509,9 @@ function bootstrap(): () => void {
           fitsWorkspaceInstance = fw;
           fitsWorkspaceRef = fw;
           statusBar.setMap2DState(fw.getStatusSnapshot());
-          if (bodyElRef && !fw.el.isConnected) {
+          if (fitsPanelPlaceholder.isConnected) {
+            fitsPanelPlaceholder.replaceWith(fw.el);
+          } else if (bodyElRef && !fw.el.isConnected) {
             bodyElRef.appendChild(fw.el);
           }
           return fw;
@@ -5561,7 +5537,9 @@ function bootstrap(): () => void {
             actions: labsHubModalOptions,
           });
           studioWorkspaceInstance = sw;
-          if (bodyElRef && !sw.el.isConnected) {
+          if (studioPanelPlaceholder.isConnected) {
+            studioPanelPlaceholder.replaceWith(sw.el);
+          } else if (bodyElRef && !sw.el.isConnected) {
             bodyElRef.appendChild(sw.el);
           }
           return sw;
@@ -5577,22 +5555,29 @@ function bootstrap(): () => void {
   };
 
   const syncViewportActiveState = (ws: WorkspaceId = workspaceRouter.getActive()): void => {
-    const is3dVisible = ws === 'cgm' && store.get().layoutMode !== 'spectra';
+    const toolkitOpen =
+      Boolean(workspaceRouter.getActiveToolkit()) ||
+      Boolean(document.documentElement.dataset.toolkit);
+    const effectiveLayout = resolveEffectiveSplitLayout(ws, store.get().layoutMode);
+    const is3dVisible = !toolkitOpen && ws === 'cgm' && effectiveLayout !== 'spectra';
     viewport.setTelemetrySubscribed(is3dVisible, 'status-bar');
     viewport.setPaneVisible(is3dVisible);
   };
 
-  activateWorkspace = (ws: WorkspaceId, opts?: { updateUrl?: boolean }) => {
+  activateWorkspace = (ws: WorkspaceId, opts?: { updateUrl?: boolean; pushState?: boolean }) => {
     const st = store.get();
     if (ws !== 'cgm' && st.uiMode === 'explorer') {
       setUiMode('research', { silentToast: true });
     }
 
     const isPopoutActive = document.documentElement.dataset.popout === 'true';
+    const shouldPush = opts?.pushState ?? opts?.updateUrl !== false;
     workspaceRouter.setActive(ws, {
       updateUrl: opts?.updateUrl,
       popout: isPopoutActive,
+      pushState: shouldPush,
     });
+    store.normalizeLayoutForWorkspace(ws, { syncHash: opts?.updateUrl !== false });
     document.documentElement.dataset.workspace = ws;
 
     const showSplit = ws === 'cgm' || ws === 'spectra';
@@ -5715,6 +5700,15 @@ function bootstrap(): () => void {
     },
     setShellVisible: (visible) => {
       shell.style.display = visible ? '' : 'none';
+      if (!visible) {
+        viewport.setTelemetrySubscribed(false, 'status-bar');
+        viewport.setPaneVisible(false);
+        spectra.setPaneVisible(false);
+      } else {
+        const curWs = workspaceRouter.getActive();
+        spectra.setPaneVisible(curWs === 'cgm' || curWs === 'spectra');
+        syncViewportActiveState(curWs);
+      }
     },
     getActiveFitsPath: () => activeFitsPath,
     onShowShell: () => {
@@ -5728,8 +5722,15 @@ function bootstrap(): () => void {
     },
   });
 
-  activateToolkitPopout = (toolkitId: string | null, opts?: { updateUrl?: boolean }) => {
-    void runActivateToolkitPopout(toolkitId, opts).catch((err: unknown) => {
+  activateToolkitPopout = (
+    toolkitId: string | null,
+    opts?: { updateUrl?: boolean; pushState?: boolean },
+  ) => {
+    const shouldPush = opts?.pushState ?? opts?.updateUrl !== false;
+    void runActivateToolkitPopout(toolkitId, {
+      updateUrl: opts?.updateUrl,
+      pushState: shouldPush,
+    }).catch((err: unknown) => {
       const msg = err instanceof Error ? err.message : String(err);
       showToast('Failed to load toolkit popout view', msg);
     });
@@ -5770,10 +5771,12 @@ function bootstrap(): () => void {
     const params = new URLSearchParams(window.location.search);
     const spawnedPopout = (params.get('popout') ?? '').trim().toLowerCase() === '1';
     document.documentElement.dataset.popout = 'false';
+    const activeWs = workspaceRouter.getActive();
     try {
       const cleanUrl = buildMainWindowUrl(window.location.href);
-      if (cleanUrl !== window.location.href && window.history?.replaceState) {
-        window.history.replaceState(window.history.state, '', cleanUrl);
+      const nextUrl = activeWs !== 'cgm' ? buildWorkspaceUrl(activeWs, cleanUrl) : cleanUrl;
+      if (nextUrl !== window.location.href && window.history?.replaceState) {
+        window.history.replaceState(window.history.state, '', nextUrl);
       }
     } catch {
       // ignore history errors
@@ -5790,6 +5793,8 @@ function bootstrap(): () => void {
         // fallback to in-place main window mode below
       }
     }
+    spectra.setPaneVisible(activeWs === 'cgm' || activeWs === 'spectra');
+    syncViewportActiveState(activeWs);
     requestAnimationFrame(() => {
       handleResize();
     });
@@ -5926,7 +5931,7 @@ function bootstrap(): () => void {
   const body = document.createElement('div');
   body.className = 'studio-body';
   bodyElRef = body;
-  body.append(rail.el, split.el);
+  body.append(rail.el, split.el, fitsPanelPlaceholder, studioPanelPlaceholder);
 
   shell.append(header.el, popoutToolbar.el, body, statusBar.el);
   root.append(shell);
@@ -5995,7 +6000,38 @@ function bootstrap(): () => void {
   disposers.push(() => ro.disconnect());
   listenWindow('resize', handleResize);
   listenWindow('hashchange', () => {
-    store.applyHashNavigation();
+    if (!store.applyHashNavigation()) return;
+    const nextHashLayout = parseWorkspaceHash(window.location.hash).layoutMode;
+    if (nextHashLayout === 'spectra' && workspaceRouter.getActive() !== 'spectra') {
+      activateWorkspace('spectra', { pushState: false });
+    } else if (
+      (nextHashLayout === '3d' || nextHashLayout === 'split') &&
+      workspaceRouter.getActive() === 'spectra'
+    ) {
+      activateWorkspace('cgm', { pushState: false });
+    }
+  });
+  listenWindow('popstate', () => {
+    const nextToolkit = parseToolkitFromSearch(window.location.search);
+    if (nextToolkit !== workspaceRouter.getActiveToolkit()) {
+      activateToolkitPopout(nextToolkit, { updateUrl: false });
+    }
+    const nextWs = parseWorkspaceFromSearch(window.location.search);
+    const hasExplicitWs = hasExplicitWorkspaceInSearch(window.location.search);
+    const hashLayout = parseWorkspaceHash(window.location.hash).layoutMode;
+    store.applyHashNavigation(window.location.hash);
+    const targetWs: WorkspaceId =
+      nextWs !== 'cgm'
+        ? nextWs
+        : !hasExplicitWs && hashLayout === 'spectra'
+          ? 'spectra'
+          : 'cgm';
+    if (targetWs !== workspaceRouter.getActive()) {
+      activateWorkspace(targetWs, { updateUrl: false });
+    } else {
+      store.normalizeLayoutForWorkspace(targetWs, { syncHash: false });
+      syncViewportActiveState(targetWs);
+    }
   });
   window.addEventListener('cgs:open-export-studio', () => {
     openExportStudio('figure');
@@ -6237,6 +6273,7 @@ function bootstrap(): () => void {
           break;
         case 'menu:tab-analysis':
           uisfx.play('select');
+          ensureSplitWorkspaceVisible('cgm');
           if (cur.layoutMode === '3d') {
             store.patch({ layoutMode: 'split' });
           }
@@ -6844,10 +6881,11 @@ function bootstrap(): () => void {
 
   // Activate URL-selected workspace (?workspace=cgm|fits|spectra|studio) on boot
   const initialWs = workspaceRouter.getActive();
+  const hasExplicitWs = hasExplicitWorkspaceInSearch(window.location.search);
   const hashLayout = parseWorkspaceHash().layoutMode;
   if (initialWs !== 'cgm') {
     activateWorkspace(initialWs, { updateUrl: false });
-  } else if (hashLayout === 'spectra') {
+  } else if (!hasExplicitWs && hashLayout === 'spectra') {
     activateWorkspace('spectra', { updateUrl: false });
   } else {
     document.documentElement.dataset.workspace = 'cgm';

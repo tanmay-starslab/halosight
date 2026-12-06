@@ -135,10 +135,10 @@ def _json_dumps_strict(obj: Any, **kwargs: Any) -> str:
 def validate_base_url(raw_url: str) -> str:
     """Validate that a CGS URL uses http:// or https:// with a clean host and valid port."""
     if not isinstance(raw_url, str):
-        raise ValueError(f"Invalid CGS_URL {raw_url!r}: expected string")
-    cleaned = raw_url.strip()
-    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in cleaned):
+        raise ValueError(f"Invalid CGS_URL {raw_url!r}: expected a string")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_url):
         raise ValueError("Invalid CGS_URL: control characters are not allowed")
+    cleaned = raw_url.strip()
     parsed = urllib.parse.urlsplit(cleaned)
     if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc or not parsed.hostname:
         raise ValueError(

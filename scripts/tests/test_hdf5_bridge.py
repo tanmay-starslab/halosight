@@ -96,9 +96,8 @@ def test_bridge_converts_units(tmp_path: Path, flavor: str, code_type: int) -> N
     if flavor == "simba":
         # x_HI from NeutralHydrogenAbundance, not GrackleHI (0.5 in the fixture).
         np.testing.assert_allclose(arrays["x_hi"], 0.01 * (1.0 + np.arange(fx.N_CELLS)), rtol=1e-6)
-        # Dust_Masses in 1e10 Msun/h code units, default GIZMO mass unit.
-        # 1.98847e33 g is the bridge's MSUN_G; the code mass unit is 1.989e43 g = 1e10 Msun/h.
-        want_dust = fx.SIMBA_DUST_CODE * fx.GIZMO_DEFAULT_UNITS[1] / 1.98847e33 / exp["h"]
+        # Dust_Masses in 1e10 Msun/h code units, default GIZMO mass unit (exact 1e10 Msun/h).
+        want_dust = fx.SIMBA_DUST_CODE * fx.GIZMO_DEFAULT_UNITS[1] / _load_bridge().MSUN_G / exp["h"]
         np.testing.assert_allclose(arrays["dust_msun"], want_dust, rtol=1e-5)
         c, n, o, ne, mg, si, _s, _ca, fe = fx.SIMBA_ELEMENTS
         for key, want in (("c", c), ("n", n), ("o", o), ("ne", ne), ("mg", mg), ("si", si), ("fe", fe)):

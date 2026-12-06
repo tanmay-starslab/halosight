@@ -691,10 +691,12 @@ interface PackfileStatusFilePayload {
   filename: string;
   valid?: boolean;
   entry_count?: number;
+  entries_truncated?: boolean;
   entries?: PackfileStatusEntrySummary[];
 }
 
 interface PackfileStatusPayload {
+  pack_dir_configured?: boolean;
   offline_ready?: boolean;
   files?: PackfileStatusFilePayload[];
 }
@@ -702,18 +704,23 @@ interface PackfileStatusPayload {
 let packfileStatusCache: { fetchedAt: number; payload: PackfileStatusPayload | null } | null = null;
 const PACKFILE_STATUS_CACHE_TTL_MS = 10_000;
 
-async function fetchPackfileStatusCached(signal?: AbortSignal): Promise<PackfileStatusPayload | null> {
+export async function fetchPackfileStatusCached(signal?: AbortSignal): Promise<PackfileStatusPayload | null> {
   if (packfileStatusCache && Date.now() - packfileStatusCache.fetchedAt < PACKFILE_STATUS_CACHE_TTL_MS) {
     return packfileStatusCache.payload;
   }
+  const cacheGen = clientDatasetCacheGeneration;
   try {
     const res = await fetch(`${API_BASE}/api/packfile/status`, { signal });
     if (!res.ok) {
-      packfileStatusCache = { fetchedAt: Date.now(), payload: null };
+      if (cacheGen === clientDatasetCacheGeneration) {
+        packfileStatusCache = { fetchedAt: Date.now(), payload: null };
+      }
       return null;
     }
     const payload = (await res.json()) as PackfileStatusPayload;
-    packfileStatusCache = { fetchedAt: Date.now(), payload };
+    if (cacheGen === clientDatasetCacheGeneration) {
+      packfileStatusCache = { fetchedAt: Date.now(), payload };
+    }
     return payload;
   } catch (err) {
     if (signal?.aborted) throw err;
@@ -721,68 +728,210 @@ async function fetchPackfileStatusCached(signal?: AbortSignal): Promise<Packfile
   }
 }
 
+export function buildCandidatePackfileObjectIds(object: CosmicObject): string[] {
+  const out: string[] = [];
+  const push = (id: string | undefined | null) => {
+    const trimmed = id?.trim();
+    if (trimmed && !out.includes(trimmed)) {
+      out.push(trimmed);
+    }
+  };
+
+  push(object.id);
+  push(object.rawId);
+
+  const suite = object.suite?.trim();
+  const strippedId = object.id.replace(/^(ism|cgm|icm|igm)-/i, '');
+  const snaps: string[] = [];
+  for (const cand of [object.rawId, strippedId, object.id]) {
+    const t = cand?.trim();
+    if (t && !snaps.includes(t)) snaps.push(t);
+  }
+  if (suite) {
+    for (const snap of snaps) {
+      push(`${suite}/${snap}`);
+      push(`${suite}:${snap}`);
+      push(`${suite}_${snap}`);
+    }
+  }
+  if (object.id.includes('/')) {
+    const idx = object.id.indexOf('/');
+    const sim = object.id.slice(0, idx);
+    const snap = object.id.slice(idx + 1);
+    push(`${sim}:${snap}`);
+    push(`${sim}_${snap}`);
+  } else if (object.id.includes(':')) {
+    const idx = object.id.indexOf(':');
+    const sim = object.id.slice(0, idx);
+    const snap = object.id.slice(idx + 1);
+    push(`${sim}/${snap}`);
+    push(`${sim}_${snap}`);
+  }
+  return out;
+}
+
 function findPackfileMatch(
   status: PackfileStatusPayload | null,
-  objectId: string,
+  candidateObjectIds: readonly string[],
   candidateFields: readonly string[],
   lodLevel: number,
 ): { pack: string; objectId: string; field: string; lod: number } | null {
   if (!status?.offline_ready || !Array.isArray(status.files)) return null;
-  const fieldSet = new Set(candidateFields);
-  let fallback: { pack: string; objectId: string; field: string; lod: number } | null = null;
+  const objPriority = new Map<string, number>();
+  candidateObjectIds.forEach((id, idx) => objPriority.set(id, idx));
+  const fieldPriority = new Map<string, number>();
+  candidateFields.forEach((fld, idx) => fieldPriority.set(fld, idx));
+
+  let best: {
+    pack: string;
+    objectId: string;
+    field: string;
+    lod: number;
+    lodDist: number;
+    voxels: number;
+    fieldIdx: number;
+    objIdx: number;
+  } | null = null;
+
   for (const file of status.files) {
     if (!file || file.valid === false || !Array.isArray(file.entries)) continue;
     for (const entry of file.entries) {
-      if (entry.object_id !== objectId || !fieldSet.has(entry.field)) continue;
-      if (entry.level === lodLevel) {
-        return { pack: file.filename, objectId: entry.object_id, field: entry.field, lod: entry.level };
-      }
-      if (!fallback) {
-        fallback = { pack: file.filename, objectId: entry.object_id, field: entry.field, lod: entry.level };
+      const objIdx = objPriority.get(entry.object_id);
+      if (objIdx === undefined) continue;
+      const fieldIdx = fieldPriority.get(entry.field);
+      if (fieldIdx === undefined) continue;
+      const lodDist = Math.abs(entry.level - lodLevel);
+      const voxels =
+        Array.isArray(entry.dims) && entry.dims.length === 3
+          ? entry.dims[0] * entry.dims[1] * entry.dims[2]
+          : 0;
+      const better =
+        !best ||
+        lodDist < best.lodDist ||
+        (lodDist === best.lodDist &&
+          (voxels > best.voxels ||
+            (voxels === best.voxels &&
+              (fieldIdx < best.fieldIdx ||
+                (fieldIdx === best.fieldIdx && objIdx < best.objIdx)))));
+      if (better) {
+        best = {
+          pack: file.filename,
+          objectId: entry.object_id,
+          field: entry.field,
+          lod: entry.level,
+          lodDist,
+          voxels,
+          fieldIdx,
+          objIdx,
+        };
       }
     }
   }
-  return fallback;
+  return best
+    ? { pack: best.pack, objectId: best.objectId, field: best.field, lod: best.lod }
+    : null;
 }
 
-function decodePackfileVolumeBytes(
+function normalizeFloatPayloadToUnit(
+  count: number,
+  readAt: (index: number) => number,
+): { data: Float32Array<ArrayBuffer>; minVal: number; maxVal: number } {
+  let minVal = Infinity;
+  let maxVal = -Infinity;
+  let finiteCount = 0;
+  for (let i = 0; i < count; i++) {
+    const v = readAt(i);
+    if (Number.isFinite(v)) {
+      finiteCount++;
+      if (v < minVal) minVal = v;
+      if (v > maxVal) maxVal = v;
+    }
+  }
+  if (finiteCount === 0) {
+    minVal = 0;
+    maxVal = 1;
+  }
+  const span = maxVal - minVal || 1;
+  const invSpan = 1 / span;
+  const out = new Float32Array(new ArrayBuffer(count * 4));
+  for (let i = 0; i < count; i++) {
+    const v = readAt(i);
+    out[i] = Number.isFinite(v) ? Math.max(0, Math.min(1, (v - minVal) * invSpan)) : 0;
+  }
+  return { data: out, minVal, maxVal };
+}
+
+export function decodePackfileVolumeBytes(
   buf: ArrayBuffer,
   dimsHeader: string | null,
   dtypeHeader: string | null,
-): { dim: number; data: Float32Array<ArrayBuffer> } | null {
-  const parts = (dimsHeader ?? '').split('x').map((p) => Number.parseInt(p, 10));
+): {
+  dim: number;
+  dims: [number, number, number];
+  data: Float32Array<ArrayBuffer>;
+  minVal?: number;
+  maxVal?: number;
+} | null {
+  const trimmedDims = (dimsHeader ?? '').trim();
+  if (!/^\d+x\d+x\d+$/.test(trimmedDims)) return null;
+  const parts = trimmedDims.split('x').map((p) => Number.parseInt(p, 10));
   if (parts.length !== 3 || parts.some((d) => !Number.isInteger(d) || d <= 0)) return null;
-  if (parts[0] !== parts[1] || parts[1] !== parts[2]) return null;
-  const dim = parts[0];
-  const count = dim * dim * dim;
+  const [nx, ny, nz] = parts;
+  const dims: [number, number, number] = [nx, ny, nz];
+  const count = nx * ny * nz;
+  if (!Number.isSafeInteger(count) || count <= 0 || count > 512 * 512 * 512) return null;
+  const dim = Math.max(nx, ny, nz);
   const dtype = (dtypeHeader ?? 'f32').trim().toLowerCase();
+
   if (dtype === 'f32') {
     if (buf.byteLength < count * 4) return null;
-    const out = new Float32Array(count);
     const dv = new DataView(buf);
-    for (let i = 0; i < count; i++) out[i] = dv.getFloat32(i * 4, true);
-    return { dim, data: out };
+    const norm = normalizeFloatPayloadToUnit(count, (i) => dv.getFloat32(i * 4, true));
+    return { dim, dims, data: norm.data, minVal: norm.minVal, maxVal: norm.maxVal };
   }
   if (dtype === 'u8') {
     if (buf.byteLength < count) return null;
     const src = new Uint8Array(buf, 0, count);
-    const out = new Float32Array(count);
+    const out = new Float32Array(new ArrayBuffer(count * 4));
     for (let i = 0; i < count; i++) out[i] = src[i] / 255;
-    return { dim, data: out };
+    return { dim, dims, data: out };
   }
   if (dtype === 'u16') {
     if (buf.byteLength < count * 2) return null;
     const dv = new DataView(buf);
-    const out = new Float32Array(count);
+    const out = new Float32Array(new ArrayBuffer(count * 4));
     for (let i = 0; i < count; i++) out[i] = dv.getUint16(i * 2, true) / 65535;
-    return { dim, data: out };
+    return { dim, dims, data: out };
   }
   if (dtype === 'f64') {
     if (buf.byteLength < count * 8) return null;
     const dv = new DataView(buf);
-    const out = new Float32Array(count);
-    for (let i = 0; i < count; i++) out[i] = dv.getFloat64(i * 8, true);
-    return { dim, data: out };
+    const norm = normalizeFloatPayloadToUnit(count, (i) => dv.getFloat64(i * 8, true));
+    return { dim, dims, data: norm.data, minVal: norm.minVal, maxVal: norm.maxVal };
+  }
+  if (dtype === 'bytes') {
+    let channels = 0;
+    if (buf.byteLength === count * 4) channels = 4;
+    else if (buf.byteLength === count * 3) channels = 3;
+    else if (buf.byteLength === count * 2) channels = 2;
+    else if (buf.byteLength === count) channels = 1;
+    else return null;
+
+    const src = new Uint8Array(buf);
+    const out = new Float32Array(new ArrayBuffer(count * 4));
+    if (channels === 1) {
+      for (let i = 0; i < count; i++) out[i] = src[i] / 255;
+    } else if (channels === 2) {
+      for (let i = 0; i < count; i++) {
+        out[i] = (src[i * 2] + src[i * 2 + 1]) / (2 * 255);
+      }
+    } else {
+      for (let i = 0; i < count; i++) {
+        const base = i * channels;
+        out[i] = (0.2126 * src[base] + 0.7152 * src[base + 1] + 0.0722 * src[base + 2]) / 255;
+      }
+    }
+    return { dim, dims, data: out };
   }
   return null;
 }
@@ -826,91 +975,138 @@ export async function fetchVolumeCube(params: {
   ];
   const halfExtentKpc = halfExtent * kpcScale;
 
-  if (engineMode !== 'rust-local') {
+  if (engineMode !== 'rust-local' && isPreferLocalOfflinePacksEnabled()) {
     // Non-viz-pack objects in hf-cloud mode: check local `.cgs-pack` archive entries via
     // `/api/packfile/status` -> `/api/packfile/entry` rather than hitting a nonexistent
     // `/api/hf/volume/...` path.
     try {
       const packStatus = await fetchPackfileStatusCached(signal);
+      const candidateObjectIds = buildCandidatePackfileObjectIds(object);
+      const candidateFields = rustField === field ? [field] : [rustField, field];
       const match = findPackfileMatch(
         packStatus,
-        object.id,
-        rustField === field ? [field] : [rustField, field],
+        candidateObjectIds,
+        candidateFields,
         lodLevel,
       );
+
+      let entryResponse: { res: Response; lod: number } | null = null;
       if (match) {
-        const params = new URLSearchParams({
+        const entryParams = new URLSearchParams({
           pack: match.pack,
           object_id: match.objectId,
           field: match.field,
           lod: String(match.lod),
         });
-        const res = await fetch(`${API_BASE}/api/packfile/entry?${params.toString()}`, {
+        const res = await fetch(`${API_BASE}/api/packfile/entry?${entryParams.toString()}`, {
           method: 'GET',
-          headers: {
-            'X-CGS-Prefer-Local': isPreferLocalOfflinePacksEnabled() ? '1' : '0',
-          },
           signal,
         });
         if (res.ok) {
-          const buf = await res.arrayBuffer();
-          const decoded = decodePackfileVolumeBytes(
-            buf,
-            res.headers.get('x-cgs-pack-dims'),
-            res.headers.get('x-cgs-pack-dtype'),
-          );
-          if (decoded && decoded.dim >= 4) {
-            const lookupUs = Number(res.headers.get('x-cgs-pack-lookup-us'));
-            const latencyMs = Number.isFinite(lookupUs) && lookupUs >= 0 ? lookupUs / 1000 : performance.now() - t0;
-            const headerModel = res.headers.get('x-cgs-ionization-model')?.trim() || undefined;
-            const ionizationModel = headerModel ?? 'c17-fg11';
-            const hiSource = res.headers.get('x-cgs-hi-source')?.trim() || undefined;
-            if (isEmission) {
-              const sbMin = Number(res.headers.get('x-cgs-sb-min') ?? lineSpec.sb_min);
-              const sbMax = Number(res.headers.get('x-cgs-sb-max') ?? lineSpec.sb_max);
-              return {
-                dim: decoded.dim,
-                data: decoded.data,
-                field: rustField,
-                center,
-                halfExtent,
-                unit: object.unit,
-                lodLevel: match.lod,
-                minVal: sbMin,
-                maxVal: sbMax,
-                latencyMs,
-                source: engineMode,
-                isPhysicalEmission: true,
-                sbMin,
-                sbMax,
-                ionizationModel,
-                hiSource,
-              };
+          entryResponse = { res, lod: match.lod };
+        }
+      } else if (packStatus?.offline_ready && Array.isArray(packStatus.files)) {
+        const truncatedFiles = packStatus.files.filter(
+          (f) =>
+            f &&
+            f.valid !== false &&
+            (f.entries_truncated === true ||
+              (typeof f.entry_count === 'number' &&
+                f.entry_count > (Array.isArray(f.entries) ? f.entries.length : 0))),
+        );
+        const probeLods = lodLevel === 0 ? [0] : [lodLevel, 0];
+        probeLoop: for (const file of truncatedFiles) {
+          for (const probeLod of probeLods) {
+            for (const candField of candidateFields) {
+              for (const candObjId of candidateObjectIds) {
+                const entryParams = new URLSearchParams({
+                  pack: file.filename,
+                  object_id: candObjId,
+                  field: candField,
+                  lod: String(probeLod),
+                });
+                const res = await fetch(
+                  `${API_BASE}/api/packfile/entry?${entryParams.toString()}`,
+                  { method: 'GET', signal },
+                );
+                if (res.ok) {
+                  entryResponse = { res, lod: probeLod };
+                  break probeLoop;
+                }
+              }
             }
-            const meta = FIELD_MAP[field];
+          }
+        }
+      }
+
+      if (entryResponse) {
+        const { res, lod: matchedLod } = entryResponse;
+        const buf = await res.arrayBuffer();
+        const decoded = decodePackfileVolumeBytes(
+          buf,
+          res.headers.get('x-cgs-pack-dims'),
+          res.headers.get('x-cgs-pack-dtype'),
+        );
+        if (decoded && decoded.dims[0] >= 1 && decoded.dims[1] >= 1 && decoded.dims[2] >= 1) {
+          const lookupUs = Number(res.headers.get('x-cgs-pack-lookup-us'));
+          const latencyMs =
+            Number.isFinite(lookupUs) && lookupUs >= 0 ? lookupUs / 1000 : performance.now() - t0;
+          const headerModel = res.headers.get('x-cgs-ionization-model')?.trim() || undefined;
+          const ionizationModel = headerModel ?? 'c17-fg11';
+          const hiSource = res.headers.get('x-cgs-hi-source')?.trim() || undefined;
+          if (isEmission) {
+            const sbMin =
+              decoded.minVal !== undefined
+                ? decoded.minVal
+                : Number(res.headers.get('x-cgs-sb-min') ?? lineSpec.sb_min);
+            const sbMax =
+              decoded.maxVal !== undefined
+                ? decoded.maxVal
+                : Number(res.headers.get('x-cgs-sb-max') ?? lineSpec.sb_max);
             return {
               dim: decoded.dim,
+              dims: decoded.dims,
               data: decoded.data,
-              field,
+              field: rustField,
               center,
               halfExtent,
               unit: object.unit,
-              lodLevel: match.lod,
-              minVal: meta?.logMin ?? -6,
-              maxVal: meta?.logMax ?? 0,
+              lodLevel: matchedLod,
+              minVal: sbMin,
+              maxVal: sbMax,
               latencyMs,
               source: engineMode,
-              isPhysicalEmission: false,
+              isPhysicalEmission: true,
+              sbMin,
+              sbMax,
               ionizationModel,
               hiSource,
             };
           }
+          const meta = FIELD_MAP[field];
+          return {
+            dim: decoded.dim,
+            dims: decoded.dims,
+            data: decoded.data,
+            field,
+            center,
+            halfExtent,
+            unit: object.unit,
+            lodLevel: matchedLod,
+            minVal: decoded.minVal ?? meta?.logMin ?? -6,
+            maxVal: decoded.maxVal ?? meta?.logMax ?? 0,
+            latencyMs,
+            source: engineMode,
+            isPhysicalEmission: false,
+            ionizationModel,
+            hiSource,
+          };
         }
       }
     } catch (err) {
       if (signal?.aborted) throw err;
     }
-  } else {
+  } else if (engineMode === 'rust-local') {
     try {
       const res = await fetch(`${API_BASE}/api/volume/voxelize`, {
         method: 'POST',
@@ -1542,6 +1738,11 @@ export async function decodeTngsBinary(
         throw new Error(`TNGS v1: line ${JSON.stringify(k)} has non-positive rest or dlg`);
       }
       if (o + 2 * n > len) throw new Error('truncated TNGS binary');
+      const u0 = C_KMS * (lam0 / rest - 1);
+      const du = (C_KMS * dlg) / rest;
+      if (!(Number.isFinite(u0) && Number.isFinite(du) && du > 0)) {
+        throw new Error(`TNGS v1: line ${JSON.stringify(k)} produced invalid grid (u0=${u0}, du=${du})`);
+      }
       if (k === 'HILyb' || !reg.has(k)) {
         skipped.push(k);
       } else {
@@ -1549,8 +1750,8 @@ export async function decodeTngsBinary(
         for (let i = 0; i < n; i++) flux[i] = dv.getUint16(o + 2 * i, true) / 65535;
         lines[k] = {
           n,
-          u0: C_KMS * (lam0 / rest - 1),
-          du: (C_KMS * dlg) / rest,
+          u0,
+          du,
           rest,
           flux,
         };
@@ -1595,6 +1796,9 @@ export async function decodeTngsBinary(
     }
     if (!(du > 0)) {
       throw new Error(`TNGS v2: line ${JSON.stringify(k)} has du ${du} <= 0`);
+    }
+    if (!(rest > 0)) {
+      throw new Error(`TNGS v2: line ${JSON.stringify(k)} has non-positive rest ${rest}`);
     }
     if (o + 2 * n > len) throw new Error('truncated TNGS binary');
     if (!reg.has(k)) {
@@ -2569,6 +2773,45 @@ export function buildHostedIonSpectra(
   return { spectra, componentsByIonId, totalComponents };
 }
 
+export function deriveHostedProvenance(catalog: HostedCatalog, baseUrl: string): string {
+  const sourceKind = baseUrl.startsWith('/portals/') ? 'Bundled Portal' : 'HF SSD';
+  const pickStr = (val: unknown, keys: readonly string[]): string | null => {
+    if (typeof val === 'string') {
+      const s = val.trim();
+      return s.length > 0 ? s : null;
+    }
+    if (!val || typeof val !== 'object') return null;
+    const obj = val as Record<string, unknown>;
+    for (const k of keys) {
+      const v = obj[k];
+      if (typeof v === 'string' && v.trim().length > 0) {
+        return v.trim();
+      }
+    }
+    return null;
+  };
+
+  const explicit =
+    pickStr(catalog.spectra_source, ['provenance', 'label', 'description']) ??
+    pickStr(catalog.generation, ['provenance', 'label']);
+  if (explicit) {
+    return `${explicit} (${sourceKind})`;
+  }
+
+  const sim =
+    pickStr(catalog.galaxy, ['simulation', 'suite', 'sim', 'name']) ??
+    pickStr(catalog.generation, ['simulation', 'code']) ??
+    pickStr(catalog.spectra_source, ['simulation', 'source', 'code']);
+  const cloudy =
+    pickStr(catalog.generation, ['cloudy_version', 'ionization_model', 'cloudy', 'ion_table']) ??
+    pickStr(catalog.spectra_source, ['cloudy_version', 'ionization_model']);
+
+  if (sim && cloudy) return `${sim} / ${cloudy} (${sourceKind})`;
+  if (sim) return `${sim} (${sourceKind})`;
+  if (cloudy) return `Hosted Atlas / ${cloudy} (${sourceKind})`;
+  return `Hosted Atlas (${sourceKind})`;
+}
+
 async function fetchRealHostedSightlineSpectrum(params: {
   object: CosmicObject;
   ray: RayGeometry;
@@ -2617,7 +2860,7 @@ async function fetchRealHostedSightlineSpectrum(params: {
       ? binRes.decoded.vSys
       : (Number(entry.v_sys) || 0);
   const incDeg = hostedEntryInclinationDeg(entry);
-  const provenance = 'THOR / CLOUDY c17.03 (HF SSD)';
+  const provenance = deriveHostedProvenance(catRes.catalog, baseUrl);
 
   return {
     spectra: built.spectra,
@@ -3161,6 +3404,24 @@ export interface VelocityXcorrResult {
   aligned: boolean;
 }
 
+function interpSortedLocal(xs: number[], ys: number[], x: number): number {
+  const n = xs.length;
+  if (n === 0) return 0;
+  if (x <= xs[0]) return ys[0];
+  if (x >= xs[n - 1]) return ys[n - 1];
+  let lo = 0;
+  let hi = n - 1;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (xs[mid] <= x) lo = mid;
+    else hi = mid;
+  }
+  const span = xs[hi] - xs[lo];
+  if (span <= 0) return ys[lo];
+  const t = (x - xs[lo]) / span;
+  return ys[lo] + t * (ys[hi] - ys[lo]);
+}
+
 /**
  * Pure TypeScript fallback mirror of `cgs_core::kinematics::compute_velocity_xcorr`
  * used only when `POST /api/kinematics/xcorr` is unavailable (static/offline mode).
@@ -3171,30 +3432,78 @@ export function computeVelocityXcorrLocal(
   fluxB: ArrayLike<number>,
   maxLagKms = 250,
 ): VelocityXcorrResult {
-  const n = Math.min(velKms.length, fluxA.length, fluxB.length);
+  const nRaw = Math.min(velKms.length, fluxA.length, fluxB.length);
+  if (nRaw < 3) {
+    return { dv_peak_kms: 0, r_max: 0, fwhm_kms: 0, lags_kms: [], xi: [], aligned: false };
+  }
+
+  // Collect finite velocity samples and absorption decrements d(v) = max(0, 1 - F(v))
+  const samples: Array<[number, number, number]> = [];
+  for (let i = 0; i < nRaw; i++) {
+    const v = Number(velKms[i]);
+    if (!Number.isFinite(v)) continue;
+    const fa = Number.isFinite(fluxA[i]) ? Number(fluxA[i]) : 1;
+    const fb = Number.isFinite(fluxB[i]) ? Number(fluxB[i]) : 1;
+    samples.push([v, Math.max(0, 1 - fa), Math.max(0, 1 - fb)]);
+  }
+  const n = samples.length;
   if (n < 3) {
     return { dv_peak_kms: 0, r_max: 0, fwhm_kms: 0, lags_kms: [], xi: [], aligned: false };
   }
-  const v0 = Number(velKms[0]);
-  const v1 = Number(velKms[n - 1]);
-  const ascending = v1 >= v0;
-  const span = Math.abs(v1 - v0);
+
+  let ascending = true;
+  let descending = true;
+  for (let i = 1; i < n; i++) {
+    if (samples[i][0] < samples[i - 1][0]) ascending = false;
+    if (samples[i][0] > samples[i - 1][0]) descending = false;
+  }
+  if (!ascending) {
+    if (descending) {
+      samples.reverse();
+    } else {
+      samples.sort((a, b) => a[0] - b[0]);
+    }
+  }
+
+  const vStart = samples[0][0];
+  const vEnd = samples[n - 1][0];
+  const span = vEnd - vStart;
   if (!Number.isFinite(span) || span <= 1e-9) {
     return { dv_peak_kms: 0, r_max: 0, fwhm_kms: 0, lags_kms: [], xi: [], aligned: false };
   }
   const dv = span / (n - 1);
+
+  let uniform = true;
+  for (let i = 1; i < n; i++) {
+    const step = samples[i][0] - samples[i - 1][0];
+    if (step <= 0 || Math.abs(step - dv) > 0.01 * dv) {
+      uniform = false;
+      break;
+    }
+  }
+
   const da = new Float64Array(n);
   const db = new Float64Array(n);
   let meanAAll = 0;
   let meanBAll = 0;
-  for (let i = 0; i < n; i++) {
-    const idx = ascending ? i : n - 1 - i;
-    const fa = Number.isFinite(fluxA[idx]) ? Number(fluxA[idx]) : 1;
-    const fb = Number.isFinite(fluxB[idx]) ? Number(fluxB[idx]) : 1;
-    da[i] = Math.max(0, 1 - fa);
-    db[i] = Math.max(0, 1 - fb);
-    meanAAll += da[i];
-    meanBAll += db[i];
+  if (uniform) {
+    for (let i = 0; i < n; i++) {
+      da[i] = samples[i][1];
+      db[i] = samples[i][2];
+      meanAAll += da[i];
+      meanBAll += db[i];
+    }
+  } else {
+    const xs = samples.map((s) => s[0]);
+    const ya = samples.map((s) => s[1]);
+    const yb = samples.map((s) => s[2]);
+    for (let i = 0; i < n; i++) {
+      const v = vStart + i * dv;
+      da[i] = interpSortedLocal(xs, ya, v);
+      db[i] = interpSortedLocal(xs, yb, v);
+      meanAAll += da[i];
+      meanBAll += db[i];
+    }
   }
   meanAAll /= n;
   meanBAll /= n;
@@ -3275,26 +3584,38 @@ export function computeVelocityXcorrLocal(
   if (rMax > 1e-9 && xi.length >= 3) {
     const half = 0.5 * rMax;
     let vLeft = lags[0];
+    let leftCrossed = false;
     for (let i = bestIdx; i > 0; i--) {
       if (xi[i - 1] <= half) {
         const yHi = xi[i];
         const yLo = xi[i - 1];
         const frac = Math.abs(yHi - yLo) > 1e-12 ? Math.max(0, Math.min(1, (yHi - half) / (yHi - yLo))) : 0.5;
         vLeft = lags[i] - frac * (lags[i] - lags[i - 1]);
+        leftCrossed = true;
         break;
       }
     }
     let vRight = lags[xi.length - 1];
+    let rightCrossed = false;
     for (let j = bestIdx; j + 1 < xi.length; j++) {
       if (xi[j + 1] <= half) {
         const yHi = xi[j];
         const yLo = xi[j + 1];
         const frac = Math.abs(yHi - yLo) > 1e-12 ? Math.max(0, Math.min(1, (yHi - half) / (yHi - yLo))) : 0.5;
         vRight = lags[j] + frac * (lags[j + 1] - lags[j]);
+        rightCrossed = true;
         break;
       }
     }
-    fwhm = Math.max(0, vRight - vLeft);
+    if (leftCrossed && rightCrossed) {
+      fwhm = Math.max(0, vRight - vLeft);
+    } else if (leftCrossed) {
+      fwhm = Math.max(0, 2 * (dvPeak - vLeft));
+    } else if (rightCrossed) {
+      fwhm = Math.max(0, 2 * (vRight - dvPeak));
+    } else {
+      fwhm = 0;
+    }
   }
 
   return {

@@ -81,4 +81,23 @@ describe('AthenaToolkitModal (Athena++ / PLUTO Grid MHD Studio)', () => {
     assert.ok(registry.includes("deepLinkLabId: 'athena'"));
     assert.ok(registry.includes("canonicalDeckFilename: 'athinput.mhd'"));
   });
+
+  it('supports user CSV/TSV/JSON/FITS/HDF5 upload, honest provenance with 1-click cgm install, upstream probe, and CSV/JSON export', () => {
+    const modalSrc = readSrc('components/AthenaToolkitModal.ts');
+    assert.match(modalSrc, /TOOLKIT_UPLOAD_ACCEPT/);
+    assert.match(modalSrc, /parseUploadedToolkitFile/);
+    assert.match(modalSrc, /data-action="upload-file"/);
+    assert.match(modalSrc, /formatEngineProvenance/);
+    assert.match(modalSrc, /triggerToolkitEnvInstall/);
+    assert.match(modalSrc, /probeToolkitEnvReady\('cgm'/);
+    assert.match(modalSrc, /\/api\/upstream\/inspect/);
+    assert.match(modalSrc, /Analytical Preview/);
+    assert.match(modalSrc, /data-action="install-env"/);
+    assert.match(modalSrc, /data-action="run-upstream"/);
+    assert.match(modalSrc, /data-action="export-json"/);
+    assert.match(modalSrc, /data-action="export-csv"/);
+    assert.match(modalSrc, /exportToolkitJson/);
+    assert.match(modalSrc, /exportToolkitCsv/);
+    assert.match(modalSrc, /extractNumericPairs/);
+  });
 });
