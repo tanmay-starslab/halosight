@@ -3651,8 +3651,8 @@ pub fn remote_proxy_request_limit_for_path(path: &str) -> usize {
 
 /// Returns `true` when an `/api/*` request should be forwarded through the active remote SSH
 /// tunnel. Control-plane, local workstation telemetry/filesystem, package/env/cluster/worker
-/// management, external-internet archive proxies, and non-API routes always stay on the local
-/// server.
+/// management, external-internet archive proxies, local movie assembly, and non-API routes always
+/// stay on the local server.
 pub fn is_remote_proxyable_api_path(path: &str) -> bool {
     if !path.starts_with("/api/") {
         return false;
@@ -3706,6 +3706,7 @@ pub fn is_remote_proxyable_api_path(path: &str) -> bool {
         "/api/session/bibtex",
         "/api/packfile",
         "/api/splats",
+        "/api/movie",
     ];
     !LOCAL_ONLY_SEGMENTS
         .iter()
@@ -5086,6 +5087,10 @@ Host raven
             "/api/ai/tasks",
             "/api/terminal/status",
             "/api/terminal/exec",
+            "/api/movie/frame",
+            "/api/movie/finish",
+            "/api/movie/mp4",
+            "/api/movie/job",
             // Path-traversal / non-canonical bypass attempts must never proxy
             "/api/x/../remote/status",
             "/api/x/../ai/proxy",
@@ -5902,6 +5907,10 @@ Host raven
         );
         assert_eq!(
             remote_proxy_request_limit_for_path("/api/export/paper-package"),
+            MAX_PROXY_BODY_BYTES
+        );
+        assert_eq!(
+            remote_proxy_request_limit_for_path("/api/movie/frame"),
             MAX_PROXY_BODY_BYTES
         );
         assert_eq!(

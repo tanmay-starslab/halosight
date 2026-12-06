@@ -471,7 +471,7 @@ export class OutflowsLabModal {
               </div>
             </div>
             <div class="of-canvas-wrap">
-              <canvas class="of-canvas" data-slot="of-loading-canvas"></canvas>
+              <canvas role="img" class="of-canvas" data-slot="of-loading-canvas" aria-label="Outflows Lab of loading plot"></canvas>
             </div>
             <div class="of-panel-foot">
               <div class="of-legend-row" data-slot="of-loading-legend"></div>
@@ -494,7 +494,7 @@ export class OutflowsLabModal {
               <span class="of-panel-readout mono" data-slot="of-map-readout">Escaping vs Fountain</span>
             </div>
             <div class="of-canvas-wrap">
-              <canvas class="of-canvas" data-slot="of-map-canvas"></canvas>
+              <canvas role="img" class="of-canvas" data-slot="of-map-canvas" aria-label="Outflows Lab of 2D spatial map plot"></canvas>
             </div>
             <div class="of-panel-foot">
               <div class="of-legend-row" data-slot="of-map-legend"></div>
@@ -523,7 +523,7 @@ export class OutflowsLabModal {
               </div>
             </div>
             <div class="of-canvas-wrap">
-              <canvas class="of-canvas" data-slot="of-dtb-canvas"></canvas>
+              <canvas role="img" class="of-canvas" data-slot="of-dtb-canvas" aria-label="Outflows Lab of dtb plot"></canvas>
             </div>
             <div class="of-panel-foot">
               <div class="of-legend-row" data-slot="of-dtb-legend"></div>
@@ -545,7 +545,7 @@ export class OutflowsLabModal {
               <span class="of-panel-readout mono" data-slot="of-budget-readout"></span>
             </div>
             <div class="of-canvas-wrap">
-              <canvas class="of-canvas" data-slot="of-budget-canvas"></canvas>
+              <canvas role="img" class="of-canvas" data-slot="of-budget-canvas" aria-label="Outflows Lab of budget plot"></canvas>
             </div>
             <div class="of-panel-foot">
               <div class="of-legend-row" data-slot="of-budget-legend"></div>

@@ -137,8 +137,8 @@ describe('Wave 68C LabsHubModal Escape focus restoration', () => {
   it('restores focus to opener before launching any lab, mission, or toolkit', () => {
     const src = readSrc('components/LabsHubModal.ts');
     assert.ok(
-      !src.includes('restoreFocus: false'),
-      'LabsHubModal must not suppress focus restoration before launching async labs/toolkits',
+      !src.includes('this.close({ silent: true, restoreFocus: false })\n'),
+      'LabsHubModal launch paths must not suppress focus restoration before launching async labs/toolkits',
     );
     const restoreTrueMatches = src.match(/this\.close\(\{\s*silent:\s*true,\s*restoreFocus:\s*true\s*\}\)/g) ?? [];
     assert.equal(

@@ -11,7 +11,7 @@ import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
 import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS } from '../utils/typography';
 import { getPlotTheme, type PlotTheme } from '../utils/plotTheme';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 export type ExoplanetTabId = 'transmission' | 'opacity' | 'tp-eclipse' | 'benchmarks';
 export type ExoplanetPresetId = 'wasp39b' | 'k2_18b' | 'trappist1e' | 'hd209458b' | 'wasp96b';
 export type JwstInstrumentId = 'nirspec_prism' | 'nirspec_g395h' | 'miri_lrs';
@@ -482,16 +482,16 @@ export class ExoplanetSpecModal {
         </header>
 
         <nav class="exospec-tabs" role="tablist" aria-label="Exoplanet Spectroscopy Views">
-          <button type="button" class="exospec-tab-btn active" role="tab" aria-selected="true" data-tab="transmission">
+          <button type="button" class="exospec-tab-btn active" role="tab" tabindex="0" aria-selected="true" data-tab="transmission">
             1. JWST Transmission Spectrum
           </button>
-          <button type="button" class="exospec-tab-btn" role="tab" aria-selected="false" data-tab="opacity">
+          <button type="button" class="exospec-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="opacity">
             2. Molecular Opacity Breakdown
           </button>
-          <button type="button" class="exospec-tab-btn" role="tab" aria-selected="false" data-tab="tp-eclipse">
+          <button type="button" class="exospec-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="tp-eclipse">
             ${formatMathHtml('3. $T(P)$ Profile & Secondary Eclipse')}
           </button>
-          <button type="button" class="exospec-tab-btn" role="tab" aria-selected="false" data-tab="benchmarks">
+          <button type="button" class="exospec-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="benchmarks">
             4. Multi-Transit S/N &amp; JWST Benchmarks
           </button>
         </nav>
@@ -635,7 +635,7 @@ export class ExoplanetSpecModal {
                     <span class="exospec-card-meta mono" data-slot="trans-badge">NIRSpec PRISM</span>
                   </div>
                   <div class="exospec-canvas-wrap">
-                    <canvas data-canvas="transmission"></canvas>
+                    <canvas role="img" data-canvas="transmission" aria-label="Exoplanet Spec transmission plot"></canvas>
                   </div>
                 </div>
                 <div class="exospec-canvas-card exospec-canvas-tall">
@@ -644,7 +644,7 @@ export class ExoplanetSpecModal {
                     <span class="exospec-card-meta mono" data-slot="resid-badge">Leave-One-Out</span>
                   </div>
                   <div class="exospec-canvas-wrap">
-                    <canvas data-canvas="resid-sigma"></canvas>
+                    <canvas role="img" data-canvas="resid-sigma" aria-label="Exoplanet Spec residuals sigma plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -684,7 +684,7 @@ export class ExoplanetSpecModal {
                     <span class="exospec-card-meta mono">Isolated Species + Cloud/Rayleigh</span>
                   </div>
                   <div class="exospec-canvas-wrap">
-                    <canvas data-canvas="opacity-overlay"></canvas>
+                    <canvas role="img" data-canvas="opacity-overlay" aria-label="Exoplanet Spec opacity overlay plot"></canvas>
                   </div>
                 </div>
                 <div class="exospec-canvas-card exospec-canvas-xl">
@@ -693,7 +693,7 @@ export class ExoplanetSpecModal {
                     <span class="exospec-card-meta mono">ppm Above Baseline</span>
                   </div>
                   <div class="exospec-canvas-wrap">
-                    <canvas data-canvas="opacity-excess"></canvas>
+                    <canvas role="img" data-canvas="opacity-excess" aria-label="Exoplanet Spec opacity excess plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -708,7 +708,7 @@ export class ExoplanetSpecModal {
                     <span class="exospec-card-meta mono" data-slot="tp-badge">60 Layers</span>
                   </div>
                   <div class="exospec-canvas-wrap">
-                    <canvas data-canvas="tp-profile"></canvas>
+                    <canvas role="img" data-canvas="tp-profile" aria-label="Exoplanet Spec tp profile plot"></canvas>
                   </div>
                 </div>
                 <div class="exospec-canvas-card exospec-canvas-xl">
@@ -717,7 +717,7 @@ export class ExoplanetSpecModal {
                     <span class="exospec-card-meta mono" data-slot="eclipse-badge">Thermal Emission</span>
                   </div>
                   <div class="exospec-canvas-wrap">
-                    <canvas data-canvas="eclipse-emission"></canvas>
+                    <canvas role="img" data-canvas="eclipse-emission" aria-label="Exoplanet Spec eclipse emission plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -732,7 +732,7 @@ export class ExoplanetSpecModal {
                     <span class="exospec-card-meta mono" data-slot="sn-badge">3σ | 5σ Thresholds</span>
                   </div>
                   <div class="exospec-canvas-wrap">
-                    <canvas data-canvas="transit-sn"></canvas>
+                    <canvas role="img" data-canvas="transit-sn" aria-label="Exoplanet Spec transit sn plot"></canvas>
                   </div>
                 </div>
                 <div class="exospec-table-card exospec-bench-card">
@@ -937,11 +937,7 @@ export class ExoplanetSpecModal {
   }
 
   private syncTabButtons(): void {
-    this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
-      const active = btn.dataset.tab === this.activeTab;
-      btn.classList.toggle('active', active);
-      btn.setAttribute('aria-selected', String(active));
-    });
+    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]')), (btn) => btn.dataset.tab === this.activeTab);
     this.el.querySelectorAll<HTMLElement>('[data-panel]').forEach((panel) => {
       panel.classList.toggle('active', panel.dataset.panel === this.activeTab);
     });

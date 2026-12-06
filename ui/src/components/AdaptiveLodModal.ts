@@ -867,7 +867,7 @@ export class AdaptiveLodModal {
                 <span class="svo-panel-meta" data-slot="slice-meta">Loading…</span>
               </div>
               <div class="svo-canvas-wrap">
-                <canvas class="svo-canvas" data-canvas="slice"></canvas>
+                <canvas role="img" class="svo-canvas" data-canvas="slice" aria-label="Midplane Slice & Adaptive Octree Brick Wireframe plot"></canvas>
               </div>
             </div>
 
@@ -877,7 +877,7 @@ export class AdaptiveLodModal {
                 <span class="svo-panel-meta" data-slot="hist-meta">Loading…</span>
               </div>
               <div class="svo-canvas-wrap">
-                <canvas class="svo-canvas" data-canvas="hist"></canvas>
+                <canvas role="img" class="svo-canvas" data-canvas="hist" aria-label="Octree Level Histogram & VRAM Savings plot"></canvas>
               </div>
             </div>
           </div>

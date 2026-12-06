@@ -11,7 +11,7 @@ import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 import { getPlotTheme } from '../utils/plotTheme';
 import { fmtSci } from '../utils/safeFormat';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 export type NeutronStarTabId = 'tov' | 'interior' | 'pulsar' | 'radio';
 export type EosPresetId = 'sly4' | 'ap4' | 'mpa1' | 'h4' | 'dd2';
 
@@ -425,16 +425,16 @@ export class NeutronStarModal {
         </div>
 
         <div class="ns-tabs" role="tablist" aria-label="Neutron Star Observatory Views">
-          <button class="ns-tab-btn active" type="button" role="tab" aria-selected="true" data-tab="tov">
+          <button class="ns-tab-btn active" type="button" role="tab" tabindex="0" aria-selected="true" data-tab="tov">
             1. TOV Mass-Radius &amp; NICER Constraints
           </button>
-          <button class="ns-tab-btn" type="button" role="tab" aria-selected="false" data-tab="interior">
+          <button class="ns-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" data-tab="interior">
             2. Interior Structure &amp; Nuclear EoS
           </button>
-          <button class="ns-tab-btn" type="button" role="tab" aria-selected="false" data-tab="pulsar">
+          <button class="ns-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" data-tab="pulsar">
             3. Pulsar P-Pdot &amp; Magnetar Plane
           </button>
-          <button class="ns-tab-btn" type="button" role="tab" aria-selected="false" data-tab="radio">
+          <button class="ns-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" data-tab="radio">
             4. Dispersed Radio Pulse &amp; EoS Scorecard
           </button>
         </div>
@@ -534,7 +534,7 @@ export class NeutronStarModal {
                     <span class="ns-badge mono" data-badge="mr-badge">SLy4</span>
                   </div>
                   <div class="ns-canvas-wrap ns-tall-wrap">
-                    <canvas class="ns-canvas" data-canvas="mr"></canvas>
+                    <canvas role="img" class="ns-canvas" data-canvas="mr" aria-label="Neutron Star mr plot"></canvas>
                   </div>
                 </div>
                 <div class="ns-canvas-card">
@@ -543,7 +543,7 @@ export class NeutronStarModal {
                     <span class="ns-badge mono" data-badge="lambda-badge">GW170817 &#923;<sub>1.4</sub> &le; 580</span>
                   </div>
                   <div class="ns-canvas-wrap ns-tall-wrap">
-                    <canvas class="ns-canvas" data-canvas="lambda"></canvas>
+                    <canvas role="img" class="ns-canvas" data-canvas="lambda" aria-label="Neutron Star lambda plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -558,7 +558,7 @@ export class NeutronStarModal {
                     <span class="ns-badge mono" data-badge="interior-badge">M = 1.40 M<sub>&#9737;</sub></span>
                   </div>
                   <div class="ns-canvas-wrap ns-tall-wrap">
-                    <canvas class="ns-canvas" data-canvas="interior"></canvas>
+                    <canvas role="img" class="ns-canvas" data-canvas="interior" aria-label="Neutron Star interior plot"></canvas>
                   </div>
                 </div>
                 <div class="ns-canvas-card">
@@ -567,7 +567,7 @@ export class NeutronStarModal {
                     <span class="ns-badge mono" data-badge="eos-badge">Causal c<sub>s</sub><sup>2</sup> &le; c<sup>2</sup></span>
                   </div>
                   <div class="ns-canvas-wrap ns-tall-wrap">
-                    <canvas class="ns-canvas" data-canvas="eos"></canvas>
+                    <canvas role="img" class="ns-canvas" data-canvas="eos" aria-label="Neutron Star eos plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -582,7 +582,7 @@ export class NeutronStarModal {
                     <span class="ns-badge mono">Click any pulsar</span>
                   </div>
                   <div class="ns-canvas-wrap ns-tall-wrap">
-                    <canvas class="ns-canvas ns-canvas-clickable" data-canvas="ppdot"></canvas>
+                    <canvas role="img" class="ns-canvas ns-canvas-clickable" data-canvas="ppdot" aria-label="Neutron Star ppdot plot"></canvas>
                   </div>
                 </div>
                 <div class="ns-stack-col">
@@ -593,7 +593,7 @@ export class NeutronStarModal {
                       <span class="ns-badge mono">I = 10<sup>45</sup> g cm<sup>2</sup></span>
                     </div>
                     <div class="ns-canvas-wrap ns-mid-wrap">
-                      <canvas class="ns-canvas" data-canvas="edot"></canvas>
+                      <canvas role="img" class="ns-canvas" data-canvas="edot" aria-label="Neutron Star edot plot"></canvas>
                     </div>
                   </div>
                   <div class="ns-table-card">
@@ -631,7 +631,7 @@ export class NeutronStarModal {
                       <span class="ns-badge mono" data-badge="sweep-badge">DM 56.8</span>
                     </div>
                     <div class="ns-canvas-wrap ns-half-wrap">
-                      <canvas class="ns-canvas" data-canvas="waterfall"></canvas>
+                      <canvas role="img" class="ns-canvas" data-canvas="waterfall" aria-label="Neutron Star waterfall plot"></canvas>
                     </div>
                   </div>
                   <div class="ns-canvas-card">
@@ -640,7 +640,7 @@ export class NeutronStarModal {
                       <span class="ns-badge mono" data-badge="scatter-badge">400 / 800 / 1400 MHz</span>
                     </div>
                     <div class="ns-canvas-wrap ns-half-wrap">
-                      <canvas class="ns-canvas" data-canvas="pulse"></canvas>
+                      <canvas role="img" class="ns-canvas" data-canvas="pulse" aria-label="Neutron Star pulse plot"></canvas>
                     </div>
                   </div>
                 </div>
@@ -851,11 +851,7 @@ export class NeutronStarModal {
 
   private setActiveTab(tab: NeutronStarTabId): void {
     this.activeTab = tab;
-    this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
-      const active = btn.dataset.tab === tab;
-      btn.classList.toggle('active', active);
-      btn.setAttribute('aria-selected', active ? 'true' : 'false');
-    });
+    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]')), (btn) => btn.dataset.tab === tab);
     this.el.querySelectorAll<HTMLElement>('[data-panel]').forEach((panel) => {
       panel.classList.toggle('active', panel.dataset.panel === tab);
     });
