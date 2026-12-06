@@ -6,7 +6,7 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { setDetectedOnlyBadge } from '../lib/engineLabel';
 import {
   augmentScriptWithUpload,
@@ -657,7 +657,7 @@ export class GizmoFireToolkitModal {
 
   public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     this.cancelPendingWork();
     if (this.overlay) {
       this.overlay.style.display = 'none';
@@ -857,14 +857,14 @@ export class GizmoFireToolkitModal {
             <div class="gizmo-fire-kpi-grid" id="gf-kpi-grid" aria-live="polite"></div>
 
             <div class="gizmo-fire-tablist" role="tablist" aria-label="Analysis views">
-              <button type="button" class="gizmo-fire-tab" role="tab" data-tab="sfh" aria-selected="true">Bursty SFH &amp; Loading</button>
-              <button type="button" class="gizmo-fire-tab" role="tab" data-tab="cgm" aria-selected="false">Multiphase CGM Profiles</button>
-              <button type="button" class="gizmo-fire-tab" role="tab" data-tab="ks" aria-selected="false">Kennicutt-Schmidt &amp; GMC</button>
-              <button type="button" class="gizmo-fire-tab" role="tab" data-tab="script" aria-selected="false">Python &amp; BibTeX</button>
+              <button type="button" class="gizmo-fire-tab" role="tab" tabindex="0" data-tab="sfh" aria-selected="true">Bursty SFH &amp; Loading</button>
+              <button type="button" class="gizmo-fire-tab" role="tab" tabindex="-1" data-tab="cgm" aria-selected="false">Multiphase CGM Profiles</button>
+              <button type="button" class="gizmo-fire-tab" role="tab" tabindex="-1" data-tab="ks" aria-selected="false">Kennicutt-Schmidt &amp; GMC</button>
+              <button type="button" class="gizmo-fire-tab" role="tab" tabindex="-1" data-tab="script" aria-selected="false">Python &amp; BibTeX</button>
             </div>
 
             <div class="gizmo-fire-canvas-wrap" id="gf-canvas-wrap">
-              <canvas id="gf-canvas" aria-label="GIZMO FIRE-2 scientific plot"></canvas>
+              <canvas role="img" id="gf-canvas" aria-label="GIZMO FIRE-2 scientific plot"></canvas>
             </div>
 
             <div class="gizmo-fire-script-pane" id="gf-script-pane" style="display:none;">
@@ -983,9 +983,7 @@ export class GizmoFireToolkitModal {
         const tab = btn.dataset.tab as GizmoFireTabId | undefined;
         if (!tab) return;
         this.activeTab = tab;
-        root.querySelectorAll<HTMLButtonElement>('[role="tab"]').forEach((b) => {
-          b.setAttribute('aria-selected', b === btn ? 'true' : 'false');
-        });
+        syncRovingTablistState(Array.from(root.querySelectorAll<HTMLButtonElement>('[role="tab"]')), (b) => b === btn);
         const canvasWrap = root.querySelector<HTMLElement>('#gf-canvas-wrap');
         const scriptPane = root.querySelector<HTMLElement>('#gf-script-pane');
         if (canvasWrap && scriptPane) {
@@ -1050,7 +1048,8 @@ export class GizmoFireToolkitModal {
         toolkit: 'gizmo-fire',
         toolkitName: 'GIZMO / FIRE-2 Feedback & Outflow Analysis Studio',
         upstreamLabel: 'gizmo_analysis / fire_studio',
-        envGroup: 'cgm',
+        envGroup: null,
+        externalInstallHint: 'External Python bridge: pip install gizmo-analysis fire-studio',
         onUploadInspected: (res: ToolkitUploadInspectResult) => {
           const dp = res.detected_params;
           if (typeof dp.redshift === 'number' && Number.isFinite(dp.redshift)) {
@@ -1072,7 +1071,7 @@ export class GizmoFireToolkitModal {
             toolkit: 'gizmo-fire',
             toolkitName: 'GIZMO / FIRE-2 Feedback & Outflow Analysis Studio',
             provenance: this.realBridge!.getProvenance(),
-            envGroup: 'cgm',
+            envGroup: null,
             params: { ...this.config },
             upload: this.realBridge!.getUpload(),
             scriptFilename: 'run_gizmo_analysis.py',
@@ -1173,7 +1172,7 @@ export class GizmoFireToolkitModal {
       upstreamExecuted: false,
       upstreamDetected: s.external_bridge_ready,
       upstreamVersion: s.gizmo_analysis_version ?? s.fire_studio_version,
-      envGroup: 'cgm',
+      envGroup: null,
     });
     if (s.external_bridge_ready) {
       setDetectedOnlyBadge(el, `gizmo_analysis ${s.gizmo_analysis_version ?? ''}, fire_studio ${s.fire_studio_version ?? ''}`);

@@ -201,6 +201,9 @@ fn extract_snapshot_pv_slice(
     half_extent_kpc: f64,
     redshift: f64,
 ) -> Result<PvSliceResult, String> {
+    if !half_extent_kpc.is_finite() || half_extent_kpc <= 0.0 {
+        return Err("PV half_extent_kpc must be finite and > 0".to_string());
+    }
     let mw = map_w.max(1) as f64;
     let mh = map_h.max(1) as f64;
     let dx_px = slit.x1 - slit.x0;
@@ -300,6 +303,8 @@ fn extract_snapshot_pv_slice(
         .collect();
 
     let half_slit_kpc = (0.5 * width_px * pix_kpc).max(0.75 * pix_kpc);
+    let h_max_kpc = 0.12 * half_extent_kpc;
+    let h_min_kpc = pix_kpc.min(h_max_kpc);
     let grid_len = n_vel * n_pos;
 
     // Parallel cell deposition using separable 1D Gaussian weight stack buffers
@@ -324,8 +329,16 @@ fn extract_snapshot_pv_slice(
                 let dv_c = v - v0;
                 let s_kpc = du_c * tx + dv_c * ty;
                 let d_perp = (du_c * nx_perp + dv_c * ny_perp).abs();
+                if !s_kpc.is_finite() || !d_perp.is_finite() {
+                    return acc;
+                }
 
-                let h_kpc = (snap.hsml_kpc[i] as f64).clamp(pix_kpc, 0.12 * half_extent_kpc);
+                let raw_hsml = snap.hsml_kpc[i] as f64;
+                let h_kpc = if raw_hsml.is_finite() {
+                    raw_hsml.clamp(h_min_kpc, h_max_kpc)
+                } else {
+                    h_min_kpc
+                };
                 let sigma_perp = half_slit_kpc.max(0.5 * h_kpc);
                 if d_perp > 3.0 * sigma_perp {
                     return acc;
@@ -1516,5 +1529,47 @@ mod tests {
         assert_eq!(resp2.status(), StatusCode::BAD_REQUEST);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn pv_slice_snapshot_mode_handles_small_map_dimensions_without_clamp_panic() {
+        let app = test_router();
+        for (mw, mh) in [(1usize, 1usize), (8, 8), (16, 16), (16, 8)] {
+            let body = serde_json::json!({
+                "source_mode": "snapshot",
+                "slit": { "x0": 0.0, "y0": 0.0, "x1": mw as f64, "y1": mh as f64, "width_px": 2.0 },
+                "map_width": mw,
+                "map_height": mh,
+                "half_extent_kpc": 200.0
+            });
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/regions/pv-slice")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::OK,
+                "POST /api/regions/pv-slice with map_width={mw}, map_height={mh} must not panic"
+            );
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(json["status"], "ok");
+            let n_pos = json["pv"]["n_pos"].as_u64().unwrap() as usize;
+            let n_vel = json["pv"]["n_vel"].as_u64().unwrap() as usize;
+            let vals = json["pv"]["values"].as_array().unwrap();
+            assert_eq!(vals.len(), n_pos * n_vel);
+            assert!(
+                vals.iter().all(|v| v.as_f64().is_some_and(f64::is_finite)),
+                "PV values must all be finite for map_width={mw}, map_height={mh}"
+            );
+        }
     }
 }

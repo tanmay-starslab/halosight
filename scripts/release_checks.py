@@ -34,7 +34,15 @@ REQUIRED_UPDATER_TARGETS = (
 )
 
 
-def check_ref(event: str, ref: str, tag: str, state: str) -> str | None:
+def check_ref(
+    event: str,
+    ref: str,
+    tag: str,
+    state: str,
+    *,
+    tag_commit: str | None = None,
+    head_commit: str | None = None,
+) -> str | None:
     """Return an error message, or None when the release may proceed."""
     if event == "push" and ref != f"refs/tags/{tag}":
         return f"pushed ref {ref} does not match the manifest version tag {tag}"
@@ -46,6 +54,14 @@ def check_ref(event: str, ref: str, tag: str, state: str) -> str | None:
         return f"release {tag} is already published; bump the version instead of replacing its assets"
     if state not in ("none", "draft"):
         return f"unknown release state {state}"
+    if event == "workflow_dispatch" and tag_commit:
+        resolved_tag = tag_commit.strip()
+        resolved_head = (head_commit or "").strip()
+        if not resolved_head or resolved_tag != resolved_head:
+            return (
+                f"existing tag {tag} points to {resolved_tag}, not HEAD ({resolved_head or 'unknown'}); "
+                "bump the version or delete the stale tag before dispatching"
+            )
     return None
 
 
@@ -144,6 +160,54 @@ def build_updater_config(
 
 REQUIRED_RELEASE_URL_PREFIX = "https://github.com/tanmay-starslab/halosight/releases/download/"
 
+STANDALONE_INSTALLER_PATTERNS: dict[str, tuple[tuple[str, re.Pattern[str]], ...]] = {
+    "darwin-aarch64": (
+        ("macOS arm64 .dmg", re.compile(r".*(?:aarch64|arm64).*\.dmg$", re.I)),
+    ),
+    "darwin-x86_64": (
+        ("macOS x64 .dmg", re.compile(r".*(?:x64|x86_64).*\.dmg$", re.I)),
+    ),
+    "windows-x86_64": (
+        ("Windows .msi", re.compile(r".*(?:x64|x86_64).*\.msi$", re.I)),
+        ("Windows .exe", re.compile(r".*(?:x64|x86_64).*\.exe$", re.I)),
+    ),
+    "linux-x86_64": (
+        ("Linux .AppImage", re.compile(r".*(?:amd64|x86_64|x64).*\.AppImage$", re.I)),
+        ("Linux .deb", re.compile(r".*(?:amd64|x86_64|x64).*\.deb$", re.I)),
+        ("Linux .rpm", re.compile(r".*(?:amd64|x86_64|x64).*\.rpm$", re.I)),
+    ),
+}
+INSTALLER_EXTENSIONS = (".dmg", ".msi", ".exe", ".appimage", ".deb", ".rpm")
+
+
+def _check_standalone_installers(
+    files: list[Path],
+    *,
+    required_targets: tuple[str, ...],
+    clean_version: str | None,
+) -> str | None:
+    file_names = [p.name for p in files]
+    for target in required_targets:
+        patterns = STANDALONE_INSTALLER_PATTERNS.get(target, ())
+        for label, regex in patterns:
+            matches = [name for name in file_names if regex.match(name)]
+            if not matches:
+                return f"missing required standalone installer ({label}) for target {target!r}"
+            if clean_version is not None and not any(clean_version in name for name in matches):
+                return (
+                    f"standalone installer ({label}) for target {target!r} does not match "
+                    f"expected version {clean_version!r}: {matches}"
+                )
+    if clean_version is not None:
+        stale = [
+            name
+            for name in file_names
+            if name.lower().endswith(INSTALLER_EXTENSIONS) and clean_version not in name
+        ]
+        if stale:
+            return f"stale installer assets do not match expected version {clean_version!r}: {stale}"
+    return None
+
 
 def check_release_assets(
     assets_dir: Path,
@@ -153,13 +217,36 @@ def check_release_assets(
     required_targets: tuple[str, ...] = REQUIRED_UPDATER_TARGETS,
     expected_url_prefix: str = REQUIRED_RELEASE_URL_PREFIX,
 ) -> str | None:
-    """Verify downloaded release assets (including latest.json and .sig files) before publishing."""
+    """Verify downloaded release assets (installers, sizes, latest.json, and .sig files) before publishing."""
     if not assets_dir.is_dir():
         return f"release assets directory does not exist: {assets_dir}"
-    files = [p for p in assets_dir.iterdir() if p.is_file()]
+    files = sorted((p for p in assets_dir.iterdir() if p.is_file()), key=lambda p: p.name)
     if not files:
         return f"release assets directory is empty: {assets_dir}"
+    for path in files:
+        if path.stat().st_size <= 0:
+            return f"release asset is empty (0 bytes): {path.name}"
+
+    clean_version: str | None = None
+    if expected_version is not None:
+        clean_version = expected_version.strip().lstrip("vV")
+        if not clean_version:
+            return "expected_version must not be empty"
+
+    installer_err = _check_standalone_installers(
+        files,
+        required_targets=required_targets,
+        clean_version=clean_version,
+    )
+    if installer_err is not None:
+        return installer_err
+
     if allow_unsigned:
+        if (assets_dir / "latest.json").exists():
+            return "unexpected latest.json in unsigned release assets (stale draft artifact)"
+        leftover_sigs = [p.name for p in files if p.name.endswith(".sig")]
+        if leftover_sigs:
+            return f"unexpected signature files in unsigned release assets: {leftover_sigs}"
         return None
 
     latest_path = assets_dir / "latest.json"
@@ -175,8 +262,8 @@ def check_release_assets(
     version = manifest.get("version")
     if not isinstance(version, str) or not version.strip():
         return "latest.json is missing a non-empty version field"
-    if expected_version is not None:
-        if version.strip().lstrip("vV") != expected_version.strip().lstrip("vV"):
+    if clean_version is not None:
+        if version.strip().lstrip("vV") != clean_version:
             return f"latest.json version {version!r} does not match expected {expected_version!r}"
 
     platforms = manifest.get("platforms")
@@ -187,12 +274,16 @@ def check_release_assets(
         if not any(k == target or k.startswith(f"{target}-") for k in platforms):
             return f"latest.json is missing required updater target {target!r}"
 
+    required_url_prefix = (
+        f"{expected_url_prefix}v{clean_version}/" if clean_version is not None else expected_url_prefix
+    )
+
     for plat_key, entry in platforms.items():
         if not isinstance(entry, dict):
             return f"latest.json platform {plat_key!r} must be an object"
         url = entry.get("url")
-        if not isinstance(url, str) or not url.startswith(expected_url_prefix):
-            return f"latest.json platform {plat_key!r} url must start with {expected_url_prefix!r}"
+        if not isinstance(url, str) or not url.startswith(required_url_prefix):
+            return f"latest.json platform {plat_key!r} url must start with {required_url_prefix!r}"
         sig = entry.get("signature")
         if not isinstance(sig, str):
             return f"latest.json platform {plat_key!r} is missing signature"
@@ -202,11 +293,16 @@ def check_release_assets(
         asset_name = unquote(Path(urlparse(url).path).name)
         if not asset_name:
             return f"latest.json platform {plat_key!r} url has no filename: {url!r}"
-        if not (assets_dir / asset_name).is_file():
+        asset_path = assets_dir / asset_name
+        if not asset_path.is_file():
             return f"latest.json references missing asset {asset_name!r} for {plat_key!r}"
+        if asset_path.stat().st_size <= 0:
+            return f"latest.json references empty asset {asset_name!r} for {plat_key!r}"
         sig_path = assets_dir / f"{asset_name}.sig"
         if not sig_path.is_file():
             return f"missing signature file {asset_name}.sig for {plat_key!r}"
+        if sig_path.stat().st_size <= 0:
+            return f"signature file {asset_name}.sig is empty for {plat_key!r}"
         try:
             sig_file_text = sig_path.read_text(encoding="utf-8").strip()
         except (OSError, UnicodeDecodeError) as exc:
@@ -285,6 +381,8 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--ref", required=True)
     r.add_argument("--tag", required=True)
     r.add_argument("--state", required=True, help="none, draft or published")
+    r.add_argument("--tag-commit", default=None, help="Resolved commit SHA of existing git tag, if present")
+    r.add_argument("--head-commit", default=None, help="Resolved HEAD commit SHA")
     g = sub.add_parser("glibc")
     g.add_argument("--max", required=True)
     g.add_argument("files", nargs="+")
@@ -302,7 +400,14 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     if args.cmd == "ref":
-        err = check_ref(args.event, args.ref, args.tag, args.state)
+        err = check_ref(
+            args.event,
+            args.ref,
+            args.tag,
+            args.state,
+            tag_commit=args.tag_commit,
+            head_commit=args.head_commit,
+        )
         if err:
             print(f"::error::{err}", file=sys.stderr)
             return 1

@@ -81,6 +81,14 @@ a {
   text-decoration: none;
 }
 
+.docs-main p a,
+.docs-main li a,
+.docs-main td a,
+.docs-main .callout a {
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
 a:hover {
   text-decoration: underline;
 }

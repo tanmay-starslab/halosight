@@ -28,7 +28,7 @@ import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { downloadTextFile as triggerDownload } from '../lib/exportUtils';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 export type MacroPreviewTabId = 'ipynb' | 'python' | 'batch' | 'json';
 
 export interface MacroReplayStepResult {
@@ -1066,10 +1066,10 @@ export class MacroRecorderModal {
           </div>
           <div class="mrm-header-right">
             <div class="mrm-tabs" role="tablist" aria-label="Macro output preview tabs">
-              <button type="button" class="mrm-tab-btn active" role="tab" data-tab="ipynb" aria-selected="true">Jupyter .ipynb Preview</button>
-              <button type="button" class="mrm-tab-btn" role="tab" data-tab="python" aria-selected="false">Python .py</button>
-              <button type="button" class="mrm-tab-btn" role="tab" data-tab="batch" aria-selected="false">Batch Sweep</button>
-              <button type="button" class="mrm-tab-btn" role="tab" data-tab="json" aria-selected="false">.cgs-macro.json</button>
+              <button type="button" class="mrm-tab-btn active" role="tab" tabindex="0" data-tab="ipynb" aria-selected="true">Jupyter .ipynb Preview</button>
+              <button type="button" class="mrm-tab-btn" role="tab" tabindex="-1" data-tab="python" aria-selected="false">Python .py</button>
+              <button type="button" class="mrm-tab-btn" role="tab" tabindex="-1" data-tab="batch" aria-selected="false">Batch Sweep</button>
+              <button type="button" class="mrm-tab-btn" role="tab" tabindex="-1" data-tab="json" aria-selected="false">.cgs-macro.json</button>
             </div>
             <button type="button" class="icon-btn" data-action="close" aria-label="Close Macro Recorder" data-tip-title="Close" data-tip="Dismiss Macro Recorder (Esc).">
               ${iconSvg('close', 14)}
@@ -1315,11 +1315,7 @@ export class MacroRecorderModal {
   }
 
   private syncTabs(): void {
-    this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
-      const isActive = btn.dataset.tab === this.activeTab;
-      btn.classList.toggle('active', isActive);
-      btn.setAttribute('aria-selected', String(isActive));
-    });
+    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]')), (btn) => btn.dataset.tab === this.activeTab);
   }
 
   private renderLeftColumn(state: MacroStoreState): void {

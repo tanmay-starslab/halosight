@@ -844,7 +844,7 @@ export class RbcodesToolkitModal {
 
   public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.isOpenFlag) return;
     this.abortPendingRequests();
     this.isOpenFlag = false;
@@ -1050,13 +1050,13 @@ export class RbcodesToolkitModal {
               <div class="rbc-tk-canvas-card">
                 <div class="rbc-tk-canvas-title" id="rbc-raw-title">Raw Flux &amp; Sigma-Clipped Polynomial Continuum</div>
                 <div class="rbc-tk-canvas-wrap">
-                  <canvas class="rbc-tk-canvas" id="rbc-raw-canvas"></canvas>
+                  <canvas role="img" class="rbc-tk-canvas" id="rbc-raw-canvas" aria-label="Raw Flux & Sigma-Clipped Polynomial Continuum plot"></canvas>
                 </div>
               </div>
               <div class="rbc-tk-canvas-card">
                 <div class="rbc-tk-canvas-title" id="rbc-norm-title">Continuum-Normalized Flux, Equivalent Width Window &amp; v<sub>90</sub> Calipers</div>
                 <div class="rbc-tk-canvas-wrap">
-                  <canvas class="rbc-tk-canvas" id="rbc-norm-canvas"></canvas>
+                  <canvas role="img" class="rbc-tk-canvas" id="rbc-norm-canvas" aria-label="Continuum-Normalized Flux, Equivalent Width Window & v 90 Calipers plot"></canvas>
                 </div>
               </div>
             </section>
@@ -1065,7 +1065,7 @@ export class RbcodesToolkitModal {
               <div class="rbc-tk-canvas-card">
                 <div class="rbc-tk-canvas-title">Apparent Optical Depth &tau;<sub>a</sub>(v) &amp; Cumulative Profile</div>
                 <div class="rbc-tk-canvas-wrap tall">
-                  <canvas class="rbc-tk-canvas" id="rbc-aodm-canvas"></canvas>
+                  <canvas role="img" class="rbc-tk-canvas" id="rbc-aodm-canvas" aria-label="Rbcodes rbc aodm plot"></canvas>
                 </div>
               </div>
               <div class="rbc-tk-canvas-card">

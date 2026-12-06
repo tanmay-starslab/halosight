@@ -809,21 +809,74 @@ describe('FloatingWindowManager interactive lifecycle, stacking, dock, sync, and
     companion.dispose();
   });
 
-  it('builds valid pop-out URLs for toolkit and generic floating windows', () => {
+  it('builds valid pop-out URLs and strips sensitive/stale query params for toolkit and generic windows', () => {
+    const dirtyBase =
+      'http://localhost:5173/?live_token=secret&code=abc&token=tok1&lab=voigt-lab&preset=p1&workflow=w1&step=2&workspace=fits&ws=studio&tab=cgm&popout=1&window=old&toolkit=pyneb&tk=vpfit&keep=yes';
+    const strippedKeys = [
+      'live_token',
+      'code',
+      'token',
+      'lab',
+      'preset',
+      'workflow',
+      'step',
+      'workspace',
+      'ws',
+      'tab',
+      'popout',
+      'window',
+      'toolkit',
+      'tk',
+    ];
+
     const tkUrl = buildPopOutUrl(
       { windowId: 'toolkit-cloudy', toolkitId: 'cloudy', syncState: { objectId: 'tng50-0', theme: 'dark' } },
-      'http://localhost:5173/?workspace=cgm',
+      dirtyBase,
     );
-    assert.ok(tkUrl.includes('toolkit=cloudy'));
-    assert.ok(tkUrl.includes('theme=dark'));
-    assert.ok(tkUrl.includes('obj=tng50-0'));
+    const tkParsed = new URL(tkUrl);
+    assert.equal(tkParsed.searchParams.get('toolkit'), 'cloudy');
+    assert.equal(tkParsed.searchParams.get('theme'), 'dark');
+    assert.equal(tkParsed.searchParams.get('obj'), 'tng50-0');
+    assert.equal(tkParsed.searchParams.get('keep'), 'yes');
+    for (const key of strippedKeys) {
+      if (key === 'toolkit') continue;
+      assert.equal(tkParsed.searchParams.get(key), null, `toolkit pop-out URL must strip ${key}`);
+    }
 
     const genericUrl = buildPopOutUrl(
       { windowId: 'custom-1' },
-      'http://localhost:5173/',
+      dirtyBase,
     );
-    assert.ok(genericUrl.includes('popout=1'));
-    assert.ok(genericUrl.includes('window=custom-1'));
+    const genericParsed = new URL(genericUrl);
+    assert.equal(genericParsed.searchParams.get('popout'), '1');
+    assert.equal(genericParsed.searchParams.get('window'), 'custom-1');
+    assert.equal(genericParsed.searchParams.get('keep'), 'yes');
+    for (const key of strippedKeys) {
+      if (key === 'popout' || key === 'window') continue;
+      assert.equal(genericParsed.searchParams.get(key), null, `generic pop-out URL must strip ${key}`);
+    }
+  });
+
+  it('detects blocked pop-ups cleanly without closing floating window or setting poppedOut=true', () => {
+    const events: Array<{ id: string; popup: Window | null; opened?: boolean }> = [];
+    const blockedMgr = new FloatingWindowManager({
+      broadcastChannelFactory: bus.create,
+      windowOpener: () => null,
+      syncStore: false,
+    });
+    const handle = blockedMgr.openWindow({
+      id: 'blocked-pop',
+      title: 'Blocked Popout',
+      toolkitId: 'cloudy',
+      onPopOut: (id, popup, opened) => events.push({ id, popup, opened }),
+    });
+
+    const ret = blockedMgr.popOutWindow(handle.id, { closeFloatingOnSuccess: true });
+    assert.equal(ret, null);
+    assert.ok(blockedMgr.getWindow('blocked-pop') !== null, 'blocked popup must leave floating window open');
+    assert.equal(handle.getSnapshot()?.poppedOut, false, 'blocked popup must keep poppedOut=false');
+    assert.deepEqual(events, [{ id: 'blocked-pop', popup: null, opened: false }]);
+    blockedMgr.dispose();
   });
 
   it('defers un-maximizing until drag threshold so dblclick on maximized titlebar restores geometry', () => {
@@ -1023,6 +1076,28 @@ describe('FloatingWindowManager interactive lifecycle, stacking, dock, sync, and
     );
     assert.equal(echoedStateSyncs.length, 0, 'window sync must not echo via workspaceRouter');
 
+    // 4. Local nativeSnapshot syncs and sanitizes over halosight-window-sync
+    companion.broadcastSyncState({
+      objectId: 'local-hdf5-halo-99',
+      nativeSnapshot: {
+        id: 'local-hdf5-halo-99',
+        name: '  Local\x00 HDF5 Halo 99  ',
+        scale: 'CGM',
+        suite: 'Local HDF5',
+        redshift: 0.42,
+        massLabel: '10^12 Msun',
+        boxSize: 250,
+        unit: 'kpc',
+        cells: 64,
+        hdf5Path: '/data/\x07snap_099.hdf5',
+      },
+    });
+    const hydratedSnap = store.get().nativeSnapshots.find((o) => o.id === 'local-hdf5-halo-99');
+    assert.ok(hydratedSnap, 'local nativeSnapshot must be inserted into store.nativeSnapshots');
+    assert.equal(hydratedSnap.name, 'Local HDF5 Halo 99');
+    assert.equal(hydratedSnap.hdf5Path, '/data/snap_099.hdf5');
+    assert.equal(store.get().activeObject.id, 'local-hdf5-halo-99', 'activeObject must switch to synced local HDF5 snapshot');
+
     const beforeCount = companionReceived.length;
     workspaceRouter.runWithRemoteSyncSuppression(() => {
       store.patch({ theme: store.get().theme === 'dark' ? 'light' : 'dark' });
@@ -1038,6 +1113,7 @@ describe('FloatingWindowManager interactive lifecycle, stacking, dock, sync, and
     companion.dispose();
     store.selectObject(prevState.activeObject);
     store.patch({
+      nativeSnapshots: prevState.nativeSnapshots,
       activeScale: prevState.activeScale,
       ray: prevState.ray,
       theme: prevState.theme,

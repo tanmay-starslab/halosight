@@ -46,7 +46,9 @@ REQUIRED_PACKAGING_FILES: Tuple[str, ...] = (
     ".zenodo.json",
     "LICENSE",
     "Cargo.toml",
+    "Cargo.lock",
     "src-tauri/Cargo.toml",
+    "src-tauri/Cargo.lock",
     "ui/package.json",
     "src-tauri/tauri.conf.json",
     "CHANGELOG.md",
@@ -106,6 +108,23 @@ def _strip_rust_code_line(line: str, block_comment_depth: int) -> Tuple[str, int
             block_comment_depth += 1
             i += 2
             continue
+        if ch in ("r", "b") and (i == 0 or not (line[i - 1].isalnum() or line[i - 1] == "_")):
+            k = i
+            if ch == "b" and nxt == "r":
+                k += 2
+            elif ch == "r":
+                k += 1
+            if k > i:
+                hashes = 0
+                while k < n and line[k] == "#":
+                    hashes += 1
+                    k += 1
+                if k < n and line[k] == '"':
+                    i = k + 1
+                    closing = '"' + ("#" * hashes)
+                    end_idx = line.find(closing, i)
+                    i = (end_idx + len(closing)) if end_idx != -1 else n
+                    continue
         if ch == '"':
             i += 1
             while i < n:
@@ -130,57 +149,28 @@ def _strip_rust_code_line(line: str, block_comment_depth: int) -> Tuple[str, int
     return "".join(out), block_comment_depth
 
 
-def check_no_placeholders_in_prod(root: Path) -> Tuple[int, List[str]]:
-    """Verify zero TODO / FIXME / unimplemented!() in production Rust and TS files."""
+def _scan_rust_src_dir(root: Path, src_dir: Path, violations: List[str]) -> int:
+    """Scan a Rust src/ directory for placeholder macros/comments outside #[cfg(test)]."""
     checked = 0
-    violations: List[str] = []
-
-    crates_dir = root / "crates"
-    if crates_dir.is_dir():
-        for crate_src in sorted(crates_dir.glob("*/src")):
-            if not crate_src.is_dir():
-                continue
-            for path in sorted(crate_src.rglob("*.rs")):
-                if "tests" in path.relative_to(crate_src).parts:
-                    continue
-                checked += 1
-                rel = path.relative_to(root).as_posix()
-                lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
-                cfg_test_state = "none"  # "none" | "pending" | "in_block"
-                brace_depth = 0
-                block_comment_depth = 0
-                for lineno, line in enumerate(lines, 1):
-                    if cfg_test_state == "none":
-                        cfg_match = CFG_TEST_RE.match(line)
-                        if cfg_match:
-                            cfg_test_state = "pending"
-                            brace_depth = 0
-                            remainder = line[cfg_match.end() :]
-                            code, block_comment_depth = _strip_rust_code_line(remainder, block_comment_depth)
-                            for ch in code:
-                                if ch == "{":
-                                    brace_depth += 1
-                                    cfg_test_state = "in_block"
-                                elif ch == "}":
-                                    brace_depth = max(0, brace_depth - 1)
-                                    if cfg_test_state == "in_block" and brace_depth == 0:
-                                        cfg_test_state = "none"
-                                        break
-                                elif ch == ";" and cfg_test_state == "pending" and brace_depth == 0:
-                                    cfg_test_state = "none"
-                                    break
-                            continue
-
-                        _, block_comment_depth = _strip_rust_code_line(line, block_comment_depth)
-                        match = PLACEHOLDER_RUST_RE.search(line)
-                        if match:
-                            violations.append(
-                                f"{rel}:{lineno}: forbidden '{match.group(0)}' in production Rust: {line.strip()[:100]}"
-                            )
-                        continue
-
-                    # Inside a #[cfg(test)] attributed item: track its scope and resume afterward.
-                    code, block_comment_depth = _strip_rust_code_line(line, block_comment_depth)
+    if not src_dir.is_dir():
+        return checked
+    for path in sorted(src_dir.rglob("*.rs")):
+        if "tests" in path.relative_to(src_dir).parts:
+            continue
+        checked += 1
+        rel = path.relative_to(root).as_posix()
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+        cfg_test_state = "none"  # "none" | "pending" | "in_block"
+        brace_depth = 0
+        block_comment_depth = 0
+        for lineno, line in enumerate(lines, 1):
+            if cfg_test_state == "none":
+                cfg_match = CFG_TEST_RE.match(line)
+                if cfg_match:
+                    cfg_test_state = "pending"
+                    brace_depth = 0
+                    remainder = line[cfg_match.end() :]
+                    code, block_comment_depth = _strip_rust_code_line(remainder, block_comment_depth)
                     for ch in code:
                         if ch == "{":
                             brace_depth += 1
@@ -193,6 +183,58 @@ def check_no_placeholders_in_prod(root: Path) -> Tuple[int, List[str]]:
                         elif ch == ";" and cfg_test_state == "pending" and brace_depth == 0:
                             cfg_test_state = "none"
                             break
+                    continue
+
+                _, block_comment_depth = _strip_rust_code_line(line, block_comment_depth)
+                match = PLACEHOLDER_RUST_RE.search(line)
+                if match:
+                    violations.append(
+                        f"{rel}:{lineno}: forbidden '{match.group(0)}' in production Rust: {line.strip()[:100]}"
+                    )
+                continue
+
+            # Inside a #[cfg(test)] attributed item: track its scope and resume afterward.
+            code, block_comment_depth = _strip_rust_code_line(line, block_comment_depth)
+            for ch in code:
+                if ch == "{":
+                    brace_depth += 1
+                    cfg_test_state = "in_block"
+                elif ch == "}":
+                    brace_depth = max(0, brace_depth - 1)
+                    if cfg_test_state == "in_block" and brace_depth == 0:
+                        cfg_test_state = "none"
+                        break
+                elif ch == ";" and cfg_test_state == "pending" and brace_depth == 0:
+                    cfg_test_state = "none"
+                    break
+    return checked
+
+
+def check_no_placeholders_in_prod(root: Path) -> Tuple[int, List[str]]:
+    """Verify zero TODO / FIXME / unimplemented!() in production Rust, Python SDK, and TS files."""
+    checked = 0
+    violations: List[str] = []
+
+    crates_dir = root / "crates"
+    if crates_dir.is_dir():
+        for crate_src in sorted(crates_dir.glob("*/src")):
+            checked += _scan_rust_src_dir(root, crate_src, violations)
+
+    checked += _scan_rust_src_dir(root, root / "src-tauri" / "src", violations)
+
+    py_sdk_dir = root / "python" / "cgs_client" / "cgs_client"
+    if py_sdk_dir.is_dir():
+        for path in sorted(py_sdk_dir.rglob("*.py")):
+            if not path.is_file():
+                continue
+            checked += 1
+            rel = path.relative_to(root).as_posix()
+            for lineno, line in enumerate(path.read_text(encoding="utf-8", errors="replace").splitlines(), 1):
+                match = PLACEHOLDER_TS_RE.search(line)
+                if match:
+                    violations.append(
+                        f"{rel}:{lineno}: forbidden '{match.group(0)}' in production Python SDK: {line.strip()[:100]}"
+                    )
 
     ui_src = root / "ui" / "src"
     if ui_src.is_dir():
@@ -211,6 +253,25 @@ def check_no_placeholders_in_prod(root: Path) -> Tuple[int, List[str]]:
                     )
 
     return checked, violations
+
+
+def _parse_cargo_lock_versions(lock_path: Path) -> Dict[str, str]:
+    versions: Dict[str, str] = {}
+    current_name: str | None = None
+    for raw_line in lock_path.read_text(encoding="utf-8", errors="replace").splitlines():
+        line = raw_line.strip()
+        if line == "[[package]]":
+            current_name = None
+            continue
+        m_name = re.match(r'^name\s*=\s*"([^"]+)"$', line)
+        if m_name:
+            current_name = m_name.group(1)
+            continue
+        if current_name is not None:
+            m_ver = re.match(r'^version\s*=\s*"([^"]+)"$', line)
+            if m_ver and current_name not in versions:
+                versions[current_name] = m_ver.group(1)
+    return versions
 
 
 def check_packaging_artifacts(root: Path) -> Tuple[int, List[str]]:
@@ -280,6 +341,36 @@ def check_packaging_artifacts(root: Path) -> Tuple[int, List[str]]:
         if f"HaloSight v{ws_version} |" not in docs_html:
             violations.append(f"docs-site/index.html missing footer HaloSight v{ws_version}")
 
+    lock_specs = (
+        ("Cargo.lock", ("cgs-core", "cgs-server", "cgs-cli")),
+        ("src-tauri/Cargo.lock", ("halosight-desktop", "cgs-core", "cgs-server")),
+    )
+    for rel, pkg_names in lock_specs:
+        lock_path = root / rel
+        if not lock_path.is_file():
+            continue
+        lock_versions = _parse_cargo_lock_versions(lock_path)
+        for pkg in pkg_names:
+            found_lock = lock_versions.get(pkg, "<missing>")
+            if found_lock != ws_version:
+                violations.append(f"{rel} package {pkg} ({found_lock}) != Cargo.toml ({ws_version})")
+
+    paper_path = root / "paper" / "paper.md"
+    if paper_path.is_file():
+        paper_text = paper_path.read_text(encoding="utf-8", errors="replace")
+        if f"**HaloSight** (v{ws_version}," not in paper_text:
+            violations.append(f"paper/paper.md summary missing **HaloSight** (v{ws_version},")
+        if f"HaloSight v{ws_version}." not in paper_text:
+            violations.append(f"paper/paper.md table caption missing HaloSight v{ws_version}.")
+
+    readme_path = root / "README.md"
+    if readme_path.is_file():
+        readme_text = readme_path.read_text(encoding="utf-8", errors="replace")
+        m_bib = re.search(r"(?m)^\s*version\s*=\s*\{([^}]+)\},", readme_text)
+        if not m_bib or m_bib.group(1) != ws_version:
+            found = m_bib.group(1) if m_bib else "<missing>"
+            violations.append(f"README.md BibTeX version ({found}) != Cargo.toml ({ws_version})")
+
     return checked, violations
 
 
@@ -298,6 +389,22 @@ def check_changelog_has_current_version(root: Path) -> Tuple[int, List[str]]:
 
     if not re.search(r"(?m)^##\s+\[Unreleased\]", text):
         violations.append("CHANGELOG.md is missing an '## [Unreleased]' section")
+
+    unreleased_link_re = re.compile(
+        rf"(?m)^\[Unreleased\]:\s*https://github\.com/tanmay-starslab/halosight/compare/v{re.escape(ws_version)}\.\.\.HEAD\s*$"
+    )
+    if not unreleased_link_re.search(text):
+        violations.append(
+            f"CHANGELOG.md is missing '[Unreleased]: https://github.com/tanmay-starslab/halosight/compare/v{ws_version}...HEAD'"
+        )
+
+    version_link_re = re.compile(
+        rf"(?m)^\[{re.escape(ws_version)}\]:\s*https://github\.com/tanmay-starslab/halosight/(?:compare/\S+\.\.\.v{re.escape(ws_version)}|releases/tag/v{re.escape(ws_version)})\s*$"
+    )
+    if not version_link_re.search(text):
+        violations.append(
+            f"CHANGELOG.md is missing reference link for [{ws_version}]"
+        )
 
     heading_re = re.compile(rf"(?m)^##\s+\[{re.escape(ws_version)}\](?:\s+-\s+\d{{4}}-\d{{2}}-\d{{2}})?\s*$")
     match = heading_re.search(text)
