@@ -2,6 +2,20 @@ import assert from 'node:assert/strict';
 import { readdirSync, readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
+import { Window } from 'happy-dom';
+
+const stylesDir = resolve(process.cwd(), 'src/styles');
+const allStyleFiles = readdirSync(stylesDir)
+  .filter((name) => name.endsWith('.css'))
+  .sort();
+const allStylesByName = new Map<string, string>(
+  allStyleFiles.map((name) => [name, readFileSync(resolve(stylesDir, name), 'utf8')]),
+);
+const readStyle = (name: string): string => {
+  const css = allStylesByName.get(name);
+  assert.ok(css !== undefined, `Expected stylesheet src/styles/${name} to exist`);
+  return css;
+};
 
 const studioCss = readFileSync(resolve(process.cwd(), 'src/styles/studio.css'), 'utf8');
 const hdf5ModalCss = readFileSync(resolve(process.cwd(), 'src/styles/hdf5-modal.css'), 'utf8');
@@ -89,100 +103,7 @@ const spectraDockPopoverControlsCss = readFileSync(resolve(process.cwd(), 'src/s
 const ionZoomExportGlassCss = readFileSync(resolve(process.cwd(), 'src/styles/ion-zoom-export-glass.css'), 'utf8');
 const allModalCss = [
   studioCss,
-  readFileSync(resolve(process.cwd(), 'src/styles/settings-modal.css'), 'utf8'),
-  readFileSync(resolve(process.cwd(), 'src/styles/remote-compute-modal.css'), 'utf8'),
-  readFileSync(resolve(process.cwd(), 'src/styles/notebook-console-drawer.css'), 'utf8'),
-  readFileSync(resolve(process.cwd(), 'src/styles/universal-importer-modal.css'), 'utf8'),
-  readFileSync(resolve(process.cwd(), 'src/styles/agent-dashboard.css'), 'utf8'),
-  readFileSync(resolve(process.cwd(), 'src/styles/terminal-drawer.css'), 'utf8'),
-  hdf5ModalCss,
-  ionZoomModalCss,
-  exportModalCss,
-  askChatDrawerCss,
-  labsHubModalCss,
-  readFileSync(resolve(process.cwd(), 'src/styles/observatory-2d-inspector.css'), 'utf8'),
-  readFileSync(resolve(process.cwd(), 'src/styles/archive-collector-modal.css'), 'utf8'),
-  readFileSync(resolve(process.cwd(), 'src/styles/voigt-lab-modal.css'), 'utf8'),
-  readFileSync(resolve(process.cwd(), 'src/styles/bayesian-absorber-modal.css'), 'utf8'),
-  readFileSync(resolve(process.cwd(), 'src/styles/scaling-explorer-modal.css'), 'utf8'),
-  projectBundleModalCss,
-  commandPaletteCss,
-  perfProfilerModalCss,
-  helpModalCss,
-  dmHaloLabModalCss,
-  starforgeGmcModalCss,
-  mlPhaseSpaceModalCss,
-  exoplanetSpecModalCss,
-  cosmoEvolutionModalCss,
-  xrayBinaryModalCss,
-  grbAfterglowModalCss,
-  blazarNeutrinoModalCss,
-  pdrAstrochemModalCss,
-  habitabilityEbmModalCss,
-  dustPolarizationModalCss,
-  protoDiskModalCss,
-  transientsModalCss,
-  reionizationModalCss,
-  stellarEvoModalCss,
-  chemEvoModalCss,
-  gwSmbhModalCss,
-  cmbSpectraModalCss,
-  galacticDynamicsModalCss,
-  stellarWindModalCss,
-  athenaToolkitModalCss,
-  cigaleToolkitModalCss,
-  arepoSublinkToolkitModalCss,
-  radexToolkitModalCss,
-  enzoGrackleToolkitModalCss,
-  radioObservatoryModalCss,
-  jwstAlmaModalCss,
-  xrismSzModalCss,
-  agnSmbhModalCss,
-  neutronStarModalCss,
-  mockSpsModalCss,
-  camelsSuiteModalCss,
-  prospectorToolkitModalCss,
-  lenstronomyToolkitModalCss,
-  emceeDynestyToolkitModalCss,
-  multiMessengerModalCss,
-  multiSimCompareModalCss,
-  outflowsLabModalCss,
-  mhdTopologyModalCss,
-  substructureLabModalCss,
-  analysisViewCss,
-  perfHudCss,
-  shortcutsModalCss,
-  roiBundlePanelCss,
-  spectrumExplainerModalCss,
-  explorerHudCss,
-  workflowWorkbenchModalCss,
-  workflowStepperCss,
-  lssBaoModalCss,
-  handsFreeCardCss,
-  tngSalsaBannerCss,
-  dndOverlayCss,
-  localSurveyControlCss,
-  settingsAccentThemeCss,
-  physicalIntuitionStripCss,
-  spectraCaliperOverlayCss,
-  detectabilityStripCss,
-  velocityStackXcorrCss,
-  sightlineFinderPopoverCss,
-  obsDetectabilityControlsCss,
-  unifiedTooltipCss,
-  railShortcutsCustomizerCss,
-  spectraControlsPopoverCss,
-  cgsToastCss,
-  topHeaderMenuDropdownCss,
-  spectraInspectorBarCss,
-  paletteCardShellCss,
-  explorerModeShellCss,
-  labModalScrollabilityCss,
-  modalBackdropShellCss,
-  accentThemesOptionalCss,
-  modalTableScrollMarginsCss,
-  spectraDockPopoverControlsCss,
-  ionZoomExportGlassCss,
+  ...allStyleFiles.filter((name) => name !== 'studio.css').map((name) => readStyle(name)),
 ].join('\n');
 
 function extractRuleBody(css: string, selector: string): string {
@@ -1819,5 +1740,337 @@ describe('studio.css WCAG 2.2 AA contrast, z-index layering, and layout invarian
       studioCss.includes('.modal-backdrop,\n.modal-overlay,\n.modal-overlay[hidden] {\n  display: none;\n}'),
       'Expected eager .modal-backdrop / .modal-overlay display:none guard to remain in studio.css',
     );
+  });
+});
+
+interface ParsedCssRule {
+  context: string | null;
+  selector: string;
+  props: Map<string, string>;
+}
+
+function parseCssRules(css: string): ParsedCssRule[] {
+  const clean = css.replace(/\/\*[\s\S]*?\*\//g, '');
+  const out: ParsedCssRule[] = [];
+  let pos = 0;
+
+  const parseBlock = (endChar: string | null, context: string | null): void => {
+    let buf = '';
+    while (pos < clean.length) {
+      const ch = clean[pos];
+      if (endChar && ch === endChar) {
+        pos += 1;
+        return;
+      }
+      if (ch === '{') {
+        const header = buf.trim();
+        buf = '';
+        pos += 1;
+        if (
+          header.startsWith('@media') ||
+          header.startsWith('@container') ||
+          header.startsWith('@supports')
+        ) {
+          parseBlock('}', header.replace(/\s+/g, ' '));
+        } else if (
+          header.startsWith('@keyframes') ||
+          header.startsWith('@-webkit-keyframes') ||
+          header.startsWith('@font-face')
+        ) {
+          let depth = 1;
+          while (pos < clean.length && depth > 0) {
+            if (clean[pos] === '{') depth += 1;
+            else if (clean[pos] === '}') depth -= 1;
+            pos += 1;
+          }
+        } else {
+          const start = pos;
+          let depth = 1;
+          while (pos < clean.length && depth > 0) {
+            if (clean[pos] === '{') depth += 1;
+            else if (clean[pos] === '}') depth -= 1;
+            pos += 1;
+          }
+          const body = clean.slice(start, pos - 1);
+          const props = new Map<string, string>();
+          for (const decl of body.split(';')) {
+            const colonIdx = decl.indexOf(':');
+            if (colonIdx === -1) continue;
+            const prop = decl.slice(0, colonIdx).trim().toLowerCase();
+            const val = decl.slice(colonIdx + 1).trim();
+            if (prop) props.set(prop, val);
+          }
+          for (const rawSel of header.split(',')) {
+            const selector = rawSel.replace(/\s+/g, ' ').trim();
+            if (selector) {
+              out.push({ context, selector, props });
+            }
+          }
+        }
+      } else if (ch === ';') {
+        buf = '';
+        pos += 1;
+      } else {
+        buf += ch;
+        pos += 1;
+      }
+    }
+  };
+
+  parseBlock(null, null);
+  return out;
+}
+
+function parseMaxConstraint(context: string | null): { kind: string; axis: string; px: number } | null {
+  if (!context) return null;
+  const m = context.match(/^@(media|container)\s*\(\s*max-(width|height)\s*:\s*(\d+)px\s*\)$/);
+  if (!m) return null;
+  return { kind: m[1], axis: m[2], px: Number(m[3]) };
+}
+
+describe('R22 CSS Audit: caliper deduplication, modal specificity/fallback, cascade ordering, and auto-discovery', () => {
+  it('auto-discovers every stylesheet in src/styles/*.css including workspace, glass, and font sheets', () => {
+    const required = [
+      'fits-workspace-tactile.css',
+      'floating-windows.css',
+      'fonts.css',
+      'glass-icons.css',
+      'labs-hub-tactile-calm.css',
+      'studio-workspace.css',
+      'tactile-workspaces.css',
+      'workspace-card-pills-stars.css',
+    ];
+    for (const name of required) {
+      assert.ok(allStylesByName.has(name), `Expected auto-discovered stylesheet ${name}`);
+    }
+    assert.ok(allStyleFiles.length >= 105, `Expected >= 105 stylesheets, found ${allStyleFiles.length}`);
+  });
+
+  it('keeps .spectra-caliper-* rules exclusively in spectra-caliper-overlay.css with Wave-86A tokens, 24px targets, and reduced-motion parity', () => {
+    const spectraObsCss = readStyle('spectra-observatory.css');
+    assert.doesNotMatch(
+      spectraObsCss,
+      /\.spectra-caliper-|\.spectra-hover-readout\.caliper-offset/,
+      'spectra-observatory.css must not duplicate .spectra-caliper-* rules',
+    );
+    assert.doesNotMatch(
+      studioCss,
+      /\.spectra-caliper-|\.spectra-hover-readout\.caliper-offset/,
+      'studio.css must not duplicate .spectra-caliper-* rules',
+    );
+    assert.doesNotMatch(
+      spectraCaliperOverlayCss,
+      /rgba\(20,\s*18,\s*13,\s*0\.94\)|rgba\(255,\s*253,\s*247,\s*0\.96\)/,
+      'spectra-caliper-overlay.css must use Wave-86A theme tokens instead of hardcoded caliper backdrops',
+    );
+
+    const badgeBody = extractRuleBody(spectraCaliperOverlayCss, '[data-caliper-readout],\n.spectra-caliper-badge');
+    assert.match(badgeBody, /background:\s*var\(--bg-surface\);/);
+    assert.match(badgeBody, /border:\s*1px solid var\(--border-subtle\);/);
+    assert.match(badgeBody, /color:\s*var\(--accent-text\);/);
+
+    assert.match(
+      spectraCaliperOverlayCss,
+      /\.spectra-caliper-clear,\s*\[data-caliper-latex\],\s*\.spectra-caliper-latex\s*\{[^}]*min-height:\s*24px;[^}]*min-width:\s*24px;/s,
+    );
+    assert.match(
+      spectraCaliperOverlayCss,
+      /@media\s*\(prefers-reduced-motion:\s*reduce\)\s*\{[^}]*\.spectra-caliper-clear,[^}]*\.spectra-caliper-latex/s,
+    );
+  });
+
+  it('preserves CommandPalette z-index and top alignment regardless of stylesheet load order, and keeps modal backdrops visible while modal-backdrop-shell.css is pending (happy-dom)', () => {
+    // 1. Eager fallback when modal-backdrop-shell.css has not resolved or fails
+    {
+      const win = new Window();
+      const styleEl = win.document.createElement('style');
+      styleEl.textContent = studioCss;
+      win.document.head.appendChild(styleEl);
+
+      const closedBackdrop = win.document.createElement('div');
+      closedBackdrop.className = 'modal-backdrop';
+      const openBackdrop = win.document.createElement('div');
+      openBackdrop.className = 'modal-backdrop open';
+      const openOverlay = win.document.createElement('div');
+      openOverlay.className = 'modal-overlay open';
+      const hiddenOverlay = win.document.createElement('div');
+      hiddenOverlay.className = 'modal-overlay open';
+      hiddenOverlay.setAttribute('hidden', '');
+      win.document.body.append(closedBackdrop, openBackdrop, openOverlay, hiddenOverlay);
+
+      assert.equal(win.getComputedStyle(closedBackdrop).display, 'none');
+      assert.equal(win.getComputedStyle(openBackdrop).display, 'flex');
+      assert.equal(win.getComputedStyle(openBackdrop).position, 'fixed');
+      assert.equal(win.getComputedStyle(openOverlay).display, 'flex');
+      assert.equal(win.getComputedStyle(hiddenOverlay).display, 'none');
+      void win.close();
+    }
+
+    // 2. CommandPalette loaded BEFORE modal-backdrop-shell.css and lab-modal-scrollability.css
+    for (const order of [
+      [studioCss, commandPaletteCss, modalBackdropShellCss, labModalScrollabilityCss],
+      [studioCss, modalBackdropShellCss, labModalScrollabilityCss, commandPaletteCss],
+    ]) {
+      const win = new Window();
+      for (const css of order) {
+        const s = win.document.createElement('style');
+        s.textContent = css;
+        win.document.head.appendChild(s);
+      }
+      const paletteEl = win.document.createElement('div');
+      paletteEl.className = 'modal-backdrop palette-backdrop open';
+      win.document.body.appendChild(paletteEl);
+
+      const cs = win.getComputedStyle(paletteEl);
+      assert.equal(cs.display, 'flex');
+      assert.equal(cs.zIndex, '1600', 'CommandPalette must retain --z-palette (1600) in any CSS chunk order');
+      assert.equal(cs.alignItems, 'flex-start', 'CommandPalette must retain align-items: flex-start');
+      assert.ok(parseFloat(cs.paddingTop) > 20, `Expected 9vh padding-top (>20px), got ${cs.paddingTop}`);
+      void win.close();
+    }
+
+    // 3. LabsHub custom scrim is preserved regardless of load order vs modal-backdrop-shell.css
+    for (const order of [
+      [studioCss, labsHubModalCss, modalBackdropShellCss],
+      [studioCss, modalBackdropShellCss, labsHubModalCss],
+    ]) {
+      const win = new Window();
+      for (const css of order) {
+        const s = win.document.createElement('style');
+        s.textContent = css;
+        win.document.head.appendChild(s);
+      }
+      const hubEl = win.document.createElement('div');
+      hubEl.className = 'modal-backdrop labs-hub-backdrop open';
+      win.document.body.appendChild(hubEl);
+      const cs = win.getComputedStyle(hubEl);
+      assert.equal(cs.backdropFilter, 'blur(6px)');
+      void win.close();
+    }
+  });
+
+  it('has zero @media/@container cascade inversions across all 105 stylesheets', () => {
+    const violations: string[] = [];
+
+    for (const [fname, css] of allStylesByName.entries()) {
+      const rules = parseCssRules(css);
+      const seenMax = new Map<string, Array<{ px: number; kind: string; axis: string; ctx: string }>>();
+
+      for (const rule of rules) {
+        const maxInfo = parseMaxConstraint(rule.context);
+        if (rule.context === null) {
+          for (const [prop, val] of rule.props.entries()) {
+            if (val.includes('!important')) continue;
+            const prev = seenMax.get(`${rule.selector}::${prop}`);
+            if (prev && prev.length > 0) {
+              violations.push(
+                `${fname}: ${prev[0].ctx} ${rule.selector} { ${prop} } overridden by later base rule`,
+              );
+            }
+          }
+        } else if (maxInfo) {
+          for (const [prop] of rule.props.entries()) {
+            const key = `${rule.selector}::${prop}`;
+            const list = seenMax.get(key) ?? [];
+            for (const prev of list) {
+              if (prev.kind === maxInfo.kind && prev.axis === maxInfo.axis && prev.px < maxInfo.px) {
+                violations.push(
+                  `${fname}: ${prev.ctx} ${rule.selector} { ${prop} } overridden by larger ${rule.context}`,
+                );
+              }
+            }
+            list.push({ ...maxInfo, ctx: rule.context });
+            seenMax.set(key, list);
+          }
+        }
+      }
+    }
+
+    assert.deepEqual(violations, [], `Cascade inversions detected:\n${violations.join('\n')}`);
+  });
+
+  it('removes orphaned selectors, fixes stale command-palette.css comment, and prevents unintended cross-file rule duplicates', () => {
+    const orphanSelectors = [
+      '.spectra-view-toggle',
+      '.spectra-context-row',
+      '.spectra-context-left .sightline-scrubber',
+      '.rail-shortcut-primary',
+      '.rail-suite-scroll-btn',
+      '.ion-zoom-body',
+    ];
+    for (const [fname, css] of allStylesByName.entries()) {
+      for (const sel of orphanSelectors) {
+        assert.ok(!css.includes(sel), `Expected orphaned selector "${sel}" to be removed from ${fname}`);
+      }
+    }
+
+    assert.ok(
+      commandPaletteCss.includes('palette-card-shell.css'),
+      'command-palette.css header comment must reference palette-card-shell.css',
+    );
+    assert.ok(
+      !commandPaletteCss.includes('.modal-backdrop.open .palette-card remain in studio.css'),
+      'command-palette.css header comment must not claim .palette-card remains in studio.css',
+    );
+
+    // Cross-file identical (context, selector, property) duplicate check
+    const allowedSharedPairs = new Set([
+      'analysis-view.css|modal-table-scroll-margins.css',
+      'archive-collector-modal.css|lab-modal-scrollability.css',
+      'dm-halo-lab-modal.css|modal-table-scroll-margins.css',
+      'floating-windows.css|glass-icons.css',
+      'floating-windows.css|home-calm-graphite.css',
+      'floating-windows.css|studio.css',
+      'floating-windows.css|tactile-workspaces.css',
+      'galactic-dynamics-modal.css|modal-table-scroll-margins.css',
+      'glass-icons.css|home-calm-graphite.css',
+      'glass-icons.css|studio.css',
+      'glass-icons.css|tactile-workspaces.css',
+      'hdf5-modal.css|modal-table-scroll-margins.css',
+      'home-calm-graphite.css|studio.css',
+      'home-calm-graphite.css|tactile-workspaces.css',
+      'ion-zoom-export-glass.css|ion-zoom-modal.css',
+      'ion-zoom-export-glass.css|top-header-menu-dropdown.css',
+      'ion-zoom-modal.css|lab-modal-scrollability.css',
+      'jwst-alma-modal.css|modal-table-scroll-margins.css',
+      'lab-modal-scrollability.css|modal-backdrop-shell.css',
+      'labs-hub-modal.css|labs-hub-tactile-calm.css',
+      'ml-phase-space-modal.css|modal-table-scroll-margins.css',
+      'modal-backdrop-shell.css|studio.css',
+      'modal-table-scroll-margins.css|stellar-wind-modal.css',
+      'modal-table-scroll-margins.css|studio.css',
+      'modal-table-scroll-margins.css|substructure-lab-modal.css',
+      'modal-table-scroll-margins.css|universal-importer-modal.css',
+      'spectra-observatory.css|studio.css',
+      'studio.css|tactile-workspaces.css',
+    ]);
+
+    const propOwners = new Map<string, Set<string>>();
+    for (const [fname, css] of allStylesByName.entries()) {
+      for (const rule of parseCssRules(css)) {
+        for (const prop of rule.props.keys()) {
+          const key = `${rule.context ?? 'BASE'}::${rule.selector}::${prop}`;
+          const files = propOwners.get(key) ?? new Set<string>();
+          files.add(fname);
+          propOwners.set(key, files);
+        }
+      }
+    }
+
+    const dupViolations: string[] = [];
+    for (const [key, files] of propOwners.entries()) {
+      if (files.size <= 1) continue;
+      const sorted = Array.from(files).sort();
+      for (let i = 0; i < sorted.length; i += 1) {
+        for (let j = i + 1; j < sorted.length; j += 1) {
+          const pair = `${sorted[i]}|${sorted[j]}`;
+          if (!allowedSharedPairs.has(pair)) {
+            dupViolations.push(`${key} duplicated across ${sorted[i]} and ${sorted[j]}`);
+          }
+        }
+      }
+    }
+
+    assert.deepEqual(dupViolations, [], `Unintended cross-file CSS duplicates:\n${dupViolations.join('\n')}`);
   });
 });

@@ -209,6 +209,8 @@ fn every_self_test_import_maps_to_its_own_group() {
     assert_eq!(group_for_toolkit("prospector"), Some("sed"));
     assert_eq!(group_for_toolkit("cigale"), Some("cigale"));
     assert_eq!(group_for_toolkit("pcigale"), Some("cigale"));
+    assert_eq!(group_for_toolkit("galfit"), Some("sed"));
+    assert_eq!(group_for_toolkit("statmorph"), Some("sed"));
     for none in ["agama", "auto", "cloudy", "ramses", "pymses", "", "../cgm"] {
         assert_eq!(group_for_toolkit(none), None, "{none}");
     }
