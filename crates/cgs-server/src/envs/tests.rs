@@ -120,7 +120,7 @@ fn lock_changes_lists_only_moved_packages() {
 fn bundled_groups_are_complete_pinned_and_self_testable() {
     let groups = bundled_groups();
     let ids: Vec<&str> = groups.iter().map(|g| g.id.as_str()).collect();
-    assert_eq!(ids, ["cgm", "sed", "dyn", "jax"]);
+    assert_eq!(ids, ["cgm", "sed", "dyn", "jax", "ppxf"]);
     for g in &groups {
         assert!(
             g.pyproject.contains("requires-python = \"==3.12.*\""),
@@ -143,7 +143,8 @@ fn bundled_groups_are_complete_pinned_and_self_testable() {
             .map(|p| normalize_name(&p.name))
             .collect();
         let deps = g.direct_deps();
-        assert!(deps.len() >= 5, "{}: {deps:?}", g.id);
+        let min_deps = if g.id == "ppxf" { 1 } else { 5 };
+        assert!(deps.len() >= min_deps, "{}: {deps:?}", g.id);
         for d in &deps {
             assert!(
                 locked.contains(d),

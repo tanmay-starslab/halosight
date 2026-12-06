@@ -47,6 +47,7 @@ pub mod gw_smbh_api;
 pub mod habitability_api;
 pub mod halox_toolkit_api;
 pub mod powderday_toolkit_api;
+pub mod ppxf_toolkit_api;
 pub mod history_api;
 pub mod igm_eor_api;
 pub mod interop_api;
@@ -1876,10 +1877,13 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             post(pyneb_toolkit_api::pyneb_toolkit_run_handler),
         )
         // Scientific Toolkits
-        .route("/api/toolkits/ppxf/run", post(ppxf_toolkit_run_handler))
+        .route(
+            "/api/toolkits/ppxf/run",
+            post(ppxf_toolkit_api::ppxf_toolkit_run_handler),
+        )
         .route(
             "/api/toolkits/ppxf/status",
-            get(ppxf_toolkit_status_handler),
+            get(ppxf_toolkit_api::ppxf_toolkit_status_handler),
         )
         // Athena++ / PLUTO Grid MHD Simulation Studio (Stone+20, Mignone+07)
         .route(
@@ -3360,9 +3364,6 @@ async fn auth_embed_redeem_handler(
 const TOOLKIT_STATUS_CACHE_TTL: Duration = Duration::from_secs(60);
 const TOOLKIT_STATUS_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
-static PPXF_STATUS_CACHE: OnceLock<
-    tokio::sync::Mutex<Option<(Instant, cgs_core::ppxf_toolkit::PpxfBridgeStatus)>>,
-> = OnceLock::new();
 static GALFIT_STATUS_CACHE: OnceLock<
     tokio::sync::Mutex<Option<(Instant, cgs_core::ExternalMorphologyBridgeStatus)>>,
 > = OnceLock::new();
@@ -3415,18 +3416,6 @@ where
     (axum::http::StatusCode::OK, headers, axum::Json(status)).into_response()
 }
 
-fn fallback_ppxf_status() -> cgs_core::ppxf_toolkit::PpxfBridgeStatus {
-    cgs_core::ppxf_toolkit::PpxfBridgeStatus {
-        native_engine: "HaloSight Native Rust VarPro-LM pPXF".to_string(),
-        external_code: "ppxf".to_string(),
-        external_available: false,
-        external_version: None,
-        python_bin: None,
-        install_cmd: "pip install ppxf".to_string(),
-        citation: "Cappellari (2017, MNRAS, 466, 798; 2023, MNRAS, 526, 3273)".to_string(),
-    }
-}
-
 fn fallback_galfit_status() -> cgs_core::ExternalMorphologyBridgeStatus {
     cgs_core::ExternalMorphologyBridgeStatus {
         engine_mode: "native_rust".to_string(),
@@ -3456,38 +3445,6 @@ fn fallback_skirt_status() -> cgs_core::skirt_toolkit::SkirtExternalEngineStatus
         radmc3d_cli_detected: false,
         recommended_skirt_command: "skirt halosight.ski".to_string(),
         recommended_radmc3d_command: "python3 run_radmc3d.py".to_string(),
-    }
-}
-
-/// `GET /api/toolkits/ppxf/status` — Dual-Engine bridge status reporting the native Rust
-/// VarPro-LM engine and whether the optional local Python `ppxf` package is installed.
-pub async fn ppxf_toolkit_status_handler() -> axum::response::Response {
-    cached_toolkit_status_response(
-        &PPXF_STATUS_CACHE,
-        cgs_core::ppxf_toolkit::detect_external_ppxf,
-        fallback_ppxf_status,
-    )
-    .await
-}
-
-/// `POST /api/toolkits/ppxf/run` — Run pPXF full-spectrum stellar kinematics & gas fitting
-/// (Cappellari 2017, 2023) on a preset or custom galaxy spectrum.
-pub async fn ppxf_toolkit_run_handler(
-    axum::Json(req): axum::Json<cgs_core::ppxf_toolkit::PpxfFitRequest>,
-) -> axum::response::Response {
-    use axum::response::IntoResponse;
-    match tokio::task::spawn_blocking(move || cgs_core::ppxf_toolkit::run_ppxf_fit(&req)).await {
-        Ok(Ok(result)) => (axum::http::StatusCode::OK, axum::Json(result)).into_response(),
-        Ok(Err(msg)) => (
-            axum::http::StatusCode::BAD_REQUEST,
-            axum::Json(serde_json::json!({ "error": msg })),
-        )
-            .into_response(),
-        Err(join_err) => (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            axum::Json(serde_json::json!({ "error": format!("pPXF task failed: {join_err}") })),
-        )
-            .into_response(),
     }
 }
 
