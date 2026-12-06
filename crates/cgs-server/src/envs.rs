@@ -191,6 +191,9 @@ const TOOLKIT_GROUPS: &[(&str, &str)] = &[
     ("halotools", "dyn"),
     ("halomod", "dyn"),
     ("hmf", "dyn"),
+    ("mesa", "dyn"),
+    ("mesa_reader", "dyn"),
+    ("py_mesa_reader", "dyn"),
     ("jax", "jax"),
     ("galax", "jax"),
     ("halox", "jax"),
@@ -1220,7 +1223,7 @@ impl EnvsManager {
             .cloned()
     }
 
-    fn is_running(&self, op_id: &str) -> bool {
+    pub fn is_running(&self, op_id: &str) -> bool {
         self.ops
             .lock()
             .ok()

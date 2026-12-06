@@ -85,6 +85,9 @@ fn aabb_dist2(q: [f32; 3], min: [f32; 3], max: [f32; 3]) -> f32 {
 /// spatial shards and build each shard's `ImmutableKdTree` in parallel via `rayon::join`.
 fn build_kd_shards(entries: &mut [([f32; 3], u32)], depth: u32) -> Vec<KdShard> {
     if depth == 0 || entries.len() <= 1 {
+        // Sort by original cell ID so local tree indices preserve original ID order,
+        // allowing `best_n_within(..., 1)` to break exact distance ties identically to `Single`.
+        entries.sort_unstable_by_key(|e| e.1);
         let mut aabb_min = [f32::INFINITY; 3];
         let mut aabb_max = [f32::NEG_INFINITY; 3];
         let mut pts = Vec::with_capacity(entries.len());
@@ -147,7 +150,10 @@ pub struct SpatialIndex {
     pub build_ms: f64,
     /// `GasSnapshot::effective_center_kpc()` resolved once at build, reused by every ray.
     pub center_kpc: [f64; 3],
-    /// Data support: cell AABB padded by each cell's `hsml_kpc` ...
+    /// Tight centroid AABB over all cell seeds (without support padding).
+    seed_min: [f64; 3],
+    seed_max: [f64; 3],
+    /// Data support: cell AABB padded by each cell's `max(hsml_kpc, r_eq)` ...
     support_min: [f64; 3],
     support_max: [f64; 3],
     /// ... intersected with the bounding sphere about its midpoint (tight for spherical cutouts).
@@ -156,14 +162,22 @@ pub struct SpatialIndex {
 }
 
 /// Cell half-size used to pad the data support past the outermost seeds.
+/// Includes the Voronoi equivalent sphere radius `r_eq = 0.5 * gas_kernel_kpc(vol)` so
+/// diffuse outer cells whose `r_eq >> hsml_kpc` are not clipped prematurely, capped at
+/// `max_r_eq_cap` (half the box size when known for multi-cell snapshots) so unphysical
+/// ultra-low-density dummy cells cannot inflate support past the entire domain.
 #[inline]
-fn support_pad(hsml: f32) -> f64 {
-    // shortcut: hsml is a cell radius or an SPH smoothing length depending on the loader, so the
-    // support edge is only good to about one cell; use real Voronoi hull faces if that matters.
-    if hsml.is_finite() {
+fn support_pad(hsml: f32, vol_kpc3: f64, max_r_eq_cap: f64) -> f64 {
+    let h = if hsml.is_finite() {
         (hsml as f64).max(0.05)
     } else {
         0.05
+    };
+    let r_eq = 0.5 * crate::clipmap::gas_kernel_kpc(vol_kpc3);
+    if r_eq.is_finite() {
+        h.max(r_eq.min(max_r_eq_cap))
+    } else {
+        h
     }
 }
 
@@ -189,8 +203,16 @@ impl SpatialIndex {
         let n = snapshot.len();
         let use_parallel =
             allow_parallel && n >= PARALLEL_KD_MIN_POINTS && n <= u32::MAX as usize;
+        let max_r_eq_cap = if n > 1
+            && snapshot.meta.box_size_kpc.is_finite()
+            && snapshot.meta.box_size_kpc > 0.0
+        {
+            0.5 * snapshot.meta.box_size_kpc
+        } else {
+            f64::INFINITY
+        };
 
-        let (max_hsml, max_gas_vol, support_min, support_max) = if use_parallel {
+        let (max_hsml, max_gas_vol, seed_min, seed_max, support_min, support_max) = if use_parallel {
             (0..n)
                 .into_par_iter()
                 .fold(
@@ -200,24 +222,30 @@ impl SpatialIndex {
                             0.0_f64,
                             [f64::INFINITY; 3],
                             [f64::NEG_INFINITY; 3],
+                            [f64::INFINITY; 3],
+                            [f64::NEG_INFINITY; 3],
                         )
                     },
-                    |(mut mh, mut mv, mut smin, mut smax), i| {
+                    |(mut mh, mut mv, mut cmin, mut cmax, mut smin, mut smax), i| {
                         let p = [snapshot.x_kpc[i], snapshot.y_kpc[i], snapshot.z_kpc[i]];
                         if snapshot.hsml_kpc[i] > mh {
                             mh = snapshot.hsml_kpc[i];
                         }
-                        mv = mv.max(crate::clipmap::cell_gas_volume_kpc3(
+                        let vol = crate::clipmap::cell_gas_volume_kpc3(
                             snapshot.mass_msun[i],
                             snapshot.nh_cm3[i],
                             snapshot.cell_x_h(i),
-                        ));
-                        let h = support_pad(snapshot.hsml_kpc[i]);
+                        );
+                        mv = mv.max(vol);
+                        let h = support_pad(snapshot.hsml_kpc[i], vol, max_r_eq_cap);
                         for a in 0..3 {
-                            smin[a] = smin[a].min(p[a] as f64 - h);
-                            smax[a] = smax[a].max(p[a] as f64 + h);
+                            let pa = p[a] as f64;
+                            cmin[a] = cmin[a].min(pa);
+                            cmax[a] = cmax[a].max(pa);
+                            smin[a] = smin[a].min(pa - h);
+                            smax[a] = smax[a].max(pa + h);
                         }
-                        (mh, mv, smin, smax)
+                        (mh, mv, cmin, cmax, smin, smax)
                     },
                 )
                 .reduce(
@@ -225,6 +253,8 @@ impl SpatialIndex {
                         (
                             0.0_f32,
                             0.0_f64,
+                            [f64::INFINITY; 3],
+                            [f64::NEG_INFINITY; 3],
                             [f64::INFINITY; 3],
                             [f64::NEG_INFINITY; 3],
                         )
@@ -235,12 +265,16 @@ impl SpatialIndex {
                             a.1.max(b.1),
                             [a.2[0].min(b.2[0]), a.2[1].min(b.2[1]), a.2[2].min(b.2[2])],
                             [a.3[0].max(b.3[0]), a.3[1].max(b.3[1]), a.3[2].max(b.3[2])],
+                            [a.4[0].min(b.4[0]), a.4[1].min(b.4[1]), a.4[2].min(b.4[2])],
+                            [a.5[0].max(b.5[0]), a.5[1].max(b.5[1]), a.5[2].max(b.5[2])],
                         )
                     },
                 )
         } else {
             let mut mh = 0.0_f32;
             let mut mv = 0.0_f64;
+            let mut cmin = [f64::INFINITY; 3];
+            let mut cmax = [f64::NEG_INFINITY; 3];
             let mut smin = [f64::INFINITY; 3];
             let mut smax = [f64::NEG_INFINITY; 3];
             for i in 0..n {
@@ -248,22 +282,29 @@ impl SpatialIndex {
                 if snapshot.hsml_kpc[i] > mh {
                     mh = snapshot.hsml_kpc[i];
                 }
-                mv = mv.max(crate::clipmap::cell_gas_volume_kpc3(
+                let vol = crate::clipmap::cell_gas_volume_kpc3(
                     snapshot.mass_msun[i],
                     snapshot.nh_cm3[i],
                     snapshot.cell_x_h(i),
-                ));
-                let h = support_pad(snapshot.hsml_kpc[i]);
+                );
+                mv = mv.max(vol);
+                let h = support_pad(snapshot.hsml_kpc[i], vol, max_r_eq_cap);
                 for a in 0..3 {
-                    smin[a] = smin[a].min(p[a] as f64 - h);
-                    smax[a] = smax[a].max(p[a] as f64 + h);
+                    let pa = p[a] as f64;
+                    cmin[a] = cmin[a].min(pa);
+                    cmax[a] = cmax[a].max(pa);
+                    smin[a] = smin[a].min(pa - h);
+                    smax[a] = smax[a].max(pa + h);
                 }
             }
-            (mh, mv, smin, smax)
+            (mh, mv, cmin, cmax, smin, smax)
         };
 
-        let support_center: [f64; 3] =
-            std::array::from_fn(|a| 0.5 * (support_min[a] + support_max[a]));
+        let support_center: [f64; 3] = if n == 0 {
+            [0.0; 3]
+        } else {
+            std::array::from_fn(|a| 0.5 * (support_min[a] + support_max[a]))
+        };
 
         let (support_radius, tree) = if use_parallel {
             let target_shards = (n / PARALLEL_KD_MIN_POINTS).clamp(2, MAX_KD_SHARDS);
@@ -285,7 +326,13 @@ impl SpatialIndex {
                             let dx = snapshot.x_kpc[i] as f64 - support_center[0];
                             let dy = snapshot.y_kpc[i] as f64 - support_center[1];
                             let dz = snapshot.z_kpc[i] as f64 - support_center[2];
-                            (dx * dx + dy * dy + dz * dz).sqrt() + support_pad(snapshot.hsml_kpc[i])
+                            let vol = crate::clipmap::cell_gas_volume_kpc3(
+                                snapshot.mass_msun[i],
+                                snapshot.nh_cm3[i],
+                                snapshot.cell_x_h(i),
+                            );
+                            (dx * dx + dy * dy + dz * dz).sqrt()
+                                + support_pad(snapshot.hsml_kpc[i], vol, max_r_eq_cap)
                         })
                         .reduce(|| 0.0_f64, f64::max)
                 },
@@ -299,12 +346,17 @@ impl SpatialIndex {
             }
             let sr = points
                 .iter()
-                .zip(&snapshot.hsml_kpc)
-                .map(|(p, &h)| {
+                .enumerate()
+                .map(|(i, p)| {
                     let d2: f64 = (0..3)
                         .map(|a| (p[a] as f64 - support_center[a]).powi(2))
                         .sum();
-                    d2.sqrt() + support_pad(h)
+                    let vol = crate::clipmap::cell_gas_volume_kpc3(
+                        snapshot.mass_msun[i],
+                        snapshot.nh_cm3[i],
+                        snapshot.cell_x_h(i),
+                    );
+                    d2.sqrt() + support_pad(snapshot.hsml_kpc[i], vol, max_r_eq_cap)
                 })
                 .fold(0.0_f64, f64::max);
             (sr, KdBackend::Single(ImmutableKdTree::new_from_slice(&points)))
@@ -317,6 +369,8 @@ impl SpatialIndex {
             max_kernel_kpc: (max_hsml as f64).max(crate::clipmap::gas_kernel_kpc(max_gas_vol)),
             num_cells: n,
             build_ms,
+            seed_min,
+            seed_max,
             support_min,
             support_max,
             support_center,
@@ -380,12 +434,29 @@ impl SpatialIndex {
     }
 
     /// Find the nearest Voronoi/gas cell index to a 3D point `[x, y, z]` in kpc.
+    ///
+    /// Returns `None` if the index is empty or `point_kpc` contains non-finite coordinates.
+    /// Exact squared-distance ties are broken deterministically by smallest original cell ID
+    /// across both single-tree and partitioned-shard backends.
     #[inline]
-    pub fn nearest_cell(&self, point_kpc: [f32; 3]) -> (usize, f32) {
+    pub fn nearest_cell(&self, point_kpc: [f32; 3]) -> Option<(usize, f32)> {
+        if self.num_cells == 0 || !point_kpc.iter().all(|v| v.is_finite()) {
+            return None;
+        }
+        let one = std::num::NonZeroUsize::MIN;
         match &self.tree {
             KdBackend::Single(tree) => {
                 let nn = tree.nearest_one::<SquaredEuclidean>(&point_kpc);
-                (nn.item as usize, nn.distance.sqrt())
+                let mut best_id = nn.item as usize;
+                if best_id != 0 {
+                    if let Some(tied) = tree
+                        .best_n_within::<SquaredEuclidean>(&point_kpc, nn.distance, one)
+                        .next()
+                    {
+                        best_id = best_id.min(tied.item as usize);
+                    }
+                }
+                Some((best_id, nn.distance.sqrt()))
             }
             KdBackend::Partitioned(shards) => {
                 let ns = shards.len();
@@ -417,7 +488,25 @@ impl SpatialIndex {
                         best_id = orig;
                     }
                 }
-                (best_id, best_dist2.sqrt())
+                if best_id != 0 {
+                    for i in 0..ns {
+                        if dists[i] > best_dist2 {
+                            continue;
+                        }
+                        let shard = &shards[i];
+                        if let Some(tied) = shard
+                            .tree
+                            .best_n_within::<SquaredEuclidean>(&point_kpc, best_dist2, one)
+                            .next()
+                        {
+                            let orig = shard.orig_ids[tied.item as usize] as usize;
+                            if orig < best_id {
+                                best_id = orig;
+                            }
+                        }
+                    }
+                }
+                Some((best_id, best_dist2.sqrt()))
             }
         }
     }
@@ -499,6 +588,13 @@ impl SpatialIndex {
     /// Return all cell indices within `radius_kpc` of `center_kpc`.
     #[inline]
     pub fn within_radius(&self, center_kpc: [f32; 3], radius_kpc: f32) -> Vec<usize> {
+        if self.num_cells == 0
+            || !radius_kpc.is_finite()
+            || radius_kpc < 0.0
+            || !center_kpc.iter().all(|v| v.is_finite())
+        {
+            return Vec::new();
+        }
         let r2 = radius_kpc * radius_kpc;
         match &self.tree {
             KdBackend::Single(tree) => tree
@@ -570,6 +666,8 @@ pub struct RayCellSample {
 
 /// Maximum number of samples returned in [`RayCastResult::los_profile`].
 pub const MAX_LOS_SAMPLES: usize = 256;
+/// Maximum number of uniform steps in fixed-step ray-sampling mode (`RaySpec::step_kpc`).
+pub const MAX_FIXED_STEPS: usize = 65_536;
 
 /// Compact 1D line-of-sight physical profile sample along a ray,
 /// with `s_kpc` centered at closest approach (`0.0`).
@@ -761,6 +859,12 @@ pub struct RayCastResult {
     pub multi_messenger: MultiMessengerIntegrals,
     /// Elapsed wall-clock time in milliseconds.
     pub elapsed_ms: f64,
+    /// True when fixed-step sampling hit the 65,536-step cap and coarsened `step_kpc`.
+    #[serde(default)]
+    pub truncated: bool,
+    /// Non-fatal diagnostics (e.g., fixed-step coarsening).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
 }
 
 impl SpatialIndex {
@@ -782,8 +886,10 @@ impl SpatialIndex {
             || !spec.origin_kpc.iter().all(|v| v.is_finite())
             || !d.iter().all(|v| v.is_finite())
             || !dir_norm_sq.is_finite()
-            || dir_norm_sq <= 1e-24;
-        if snapshot.is_empty() || invalid_spec {
+            || dir_norm_sq <= 1e-24
+            || spec.step_kpc.is_some_and(|ds| !ds.is_finite() || ds <= 0.0)
+            || spec.redshift.is_some_and(|z| !z.is_finite() || z < 0.0);
+        if snapshot.is_empty() || self.num_cells == 0 || invalid_spec {
             let safe_len = if spec.length_kpc.is_finite() {
                 spec.length_kpc.max(0.0)
             } else {
@@ -800,18 +906,43 @@ impl SpatialIndex {
                     ..Default::default()
                 },
                 elapsed_ms: 0.0,
+                truncated: false,
+                warnings: Vec::new(),
             };
         }
 
         let norm = dir_norm_sq.sqrt();
         let dir = [d[0] / norm, d[1] / norm, d[2] / norm];
-        let z_red = spec.redshift.unwrap_or(snapshot.meta.redshift);
+        let z_red = match spec.redshift {
+            Some(z) => z,
+            None => {
+                if snapshot.meta.redshift.is_finite() && snapshot.meta.redshift >= 0.0 {
+                    snapshot.meta.redshift
+                } else {
+                    0.0
+                }
+            }
+        };
 
         // Coalesced segments: (cell_idx, s_mid_kpc, dl_kpc)
+        let mut truncated = false;
+        let mut warnings: Vec<String> = Vec::new();
         let coalesced: Vec<(usize, f64, f64)> = if let Some(ds_req) = spec.step_kpc {
-            self.trace_clipped(spec.origin_kpc, dir, spec.length_kpc, |o, len| {
-                self.trace_fixed_step(o, dir, len, ds_req)
-            })
+            let mut fixed_truncated = false;
+            let mut effective_ds = ds_req;
+            let segs = self.trace_clipped(spec.origin_kpc, dir, spec.length_kpc, |o, len| {
+                let (s, trunc, ds_eff) = self.trace_fixed_step(o, dir, len, ds_req);
+                fixed_truncated = trunc;
+                effective_ds = ds_eff;
+                s
+            });
+            if fixed_truncated {
+                truncated = true;
+                warnings.push(format!(
+                    "Fixed-step sampling clamped at {MAX_FIXED_STEPS} steps: requested step {ds_req:.4e} kpc coarsened to {effective_ds:.4e} kpc"
+                ));
+            }
+            segs
         } else {
             self.trace_voronoi_bisector(snapshot, spec.origin_kpc, dir, spec.length_kpc)
         };
@@ -933,29 +1064,47 @@ impl SpatialIndex {
             total_nh_cm2,
             multi_messenger,
             elapsed_ms,
+            truncated,
+            warnings,
         }
     }
 
     /// Explicit fixed-step uniform ray-sampling mode (for comparison / benchmarking).
+    /// Returns `(coalesced_segments, truncated, effective_ds_kpc)`.
     fn trace_fixed_step(
         &self,
         origin: [f64; 3],
         dir: [f64; 3],
         length_kpc: f64,
         ds_req: f64,
-    ) -> Vec<(usize, f64, f64)> {
-        let n_steps = ((length_kpc / ds_req.max(1e-5)).ceil() as usize).clamp(1, 65_536);
+    ) -> (Vec<(usize, f64, f64)>, bool, f64) {
+        if self.num_cells == 0
+            || !length_kpc.is_finite()
+            || length_kpc <= 0.0
+            || !ds_req.is_finite()
+            || ds_req <= 0.0
+        {
+            return (Vec::new(), false, ds_req);
+        }
+        let ds_clamped = ds_req.max(1e-5);
+        let raw_steps = (length_kpc / ds_clamped).ceil();
+        let truncated = !raw_steps.is_finite() || raw_steps > MAX_FIXED_STEPS as f64;
+        let n_steps = if truncated {
+            MAX_FIXED_STEPS
+        } else {
+            (raw_steps as usize).clamp(1, MAX_FIXED_STEPS)
+        };
         let ds = length_kpc / (n_steps as f64);
 
         let raw_hits: Vec<(usize, f64)> = (0..n_steps)
             .into_par_iter()
-            .map(|k| {
+            .filter_map(|k| {
                 let s = (k as f64 + 0.5) * ds;
                 let px = (origin[0] + dir[0] * s) as f32;
                 let py = (origin[1] + dir[1] * s) as f32;
                 let pz = (origin[2] + dir[2] * s) as f32;
-                let (cell_idx, _dist) = self.nearest_cell([px, py, pz]);
-                (cell_idx, s)
+                let (cell_idx, _dist) = self.nearest_cell([px, py, pz])?;
+                Some((cell_idx, s))
             })
             .collect();
 
@@ -973,7 +1122,7 @@ impl SpatialIndex {
         for seg in &mut coalesced {
             seg.1 += 0.5 * seg.2;
         }
-        coalesced
+        (coalesced, truncated, ds)
     }
 
     /// Exact mesh-free Voronoi bisector face-to-face ray-stepping (SALSA, Nelson et al. 2025,
@@ -1098,7 +1247,10 @@ impl SpatialIndex {
             ]
         }
 
-        let n = snapshot.len().max(1);
+        if self.num_cells == 0 || snapshot.is_empty() || !length_kpc.is_finite() || length_kpc <= 0.0 {
+            return Vec::new();
+        }
+        let n = snapshot.len();
         // Image digit per axis: 0 -> no shift, 1 -> +L, 2 -> -L; image = d_x + 3 d_y + 9 d_z.
         let image_shift = |image: usize| -> [f64; 3] {
             let l = period.map_or(0.0, |p| p.1);
@@ -1124,10 +1276,10 @@ impl SpatialIndex {
         };
         // Nearest seed among the original cells and, near a face, their images across it. An image
         // can only win when the face is closer than the unshifted nearest seed; ties keep image 0.
-        let nearest = |p: [f32; 3]| -> (usize, f32) {
-            let (i0, d0) = self.nearest_cell(p);
+        let nearest = |p: [f32; 3]| -> Option<(usize, f32)> {
+            let (i0, d0) = self.nearest_cell(p)?;
             let Some((bo, l)) = period else {
-                return (i0, d0);
+                return Some((i0, d0));
             };
             let mut opts = [[0usize; 3]; 3];
             let mut n_opts = [1usize; 3];
@@ -1152,7 +1304,9 @@ impl SpatialIndex {
                         }
                         let sh = image_shift(image);
                         let q = std::array::from_fn(|a| (p[a] as f64 - sh[a]) as f32);
-                        let (i, d) = self.nearest_cell(q);
+                        let Some((i, d)) = self.nearest_cell(q) else {
+                            continue;
+                        };
                         if d < best_d {
                             best_d = d;
                             best_key = i + n * image;
@@ -1160,7 +1314,7 @@ impl SpatialIndex {
                     }
                 }
             }
-            (best_key, best_d)
+            Some((best_key, best_d))
         };
 
         #[inline]
@@ -1189,7 +1343,9 @@ impl SpatialIndex {
         let mut segments: Vec<(usize, f64, f64)> = Vec::with_capacity(256);
 
         let mut s_entry = 0.0_f64;
-        let (mut cell_i, _) = nearest(ray_point_f32(origin, dir, 0.0));
+        let Some((mut cell_i, _)) = nearest(ray_point_f32(origin, dir, 0.0)) else {
+            return Vec::new();
+        };
 
         // Guard against pathological degenerate inputs (e.g., identical overlapping seeds)
         let max_crossings = (snapshot.len().saturating_mul(4)).clamp(1024, 2_000_000);
@@ -1212,7 +1368,9 @@ impl SpatialIndex {
             let mut s_hi = length_kpc;
             loop {
                 let s_probe = (s_safe + delta).min(length_kpc);
-                let (hit, _) = nearest(ray_point_f32(origin, dir, s_probe));
+                let Some((hit, _)) = nearest(ray_point_f32(origin, dir, s_probe)) else {
+                    break;
+                };
                 if hit != cell_i {
                     cell_j = hit;
                     s_hi = s_probe;
@@ -1253,17 +1411,9 @@ impl SpatialIndex {
             for _iter in 0..16 {
                 let rj = cell_seed(cell_j);
                 let Some(t_ij) = bisector_intersection(origin, dir, ri, rj) else {
-                    // Degenerate or grazing bisector: step across by minimal f32-safe epsilon
-                    let p_cur = ray_point_f32(origin, dir, s_safe);
-                    let scale = p_cur[0]
-                        .abs()
-                        .max(p_cur[1].abs())
-                        .max(p_cur[2].abs())
-                        .max(1.0) as f64;
-                    let eps_step = (1e-5 * scale).max(1e-6);
-                    t_face = (s_safe + eps_step).min(length_kpc);
-                    next_cell = cell_j;
-                    resolved = true;
+                    // Degenerate or grazing bisector: fall through to bracketed bisection on
+                    // [s_safe, s_hi] so any intermediate Voronoi cells are discovered rather
+                    // than skipped by a blind epsilon jump.
                     break;
                 };
 
@@ -1291,11 +1441,12 @@ impl SpatialIndex {
                     } else {
                         length_kpc
                     };
-                    let (n_hit, _) = nearest(ray_point_f32(
+                    let n_hit = nearest(ray_point_f32(
                         origin,
                         dir,
                         (s_entry + eps_base).min(s_cap),
-                    ));
+                    ))
+                    .map_or(cell_j, |(h, _)| h);
                     next_cell = if n_hit != cell_i { n_hit } else { cell_j };
                     resolved = true;
                     break;
@@ -1303,7 +1454,8 @@ impl SpatialIndex {
 
                 let eps_minus = eps_base.min(0.25 * (t_ij - s_entry));
                 let s_minus = (t_ij - eps_minus).max(s_entry);
-                let (m, _) = nearest(ray_point_f32(origin, dir, s_minus));
+                let m = nearest(ray_point_f32(origin, dir, s_minus))
+                    .map_or(cell_i, |(h, _)| h);
 
                 if m != cell_i && m != cell_j {
                     // An intermediate Voronoi cell m lies between s_safe and t_ij
@@ -1321,11 +1473,13 @@ impl SpatialIndex {
                     length_kpc
                 };
                 let s_plus = (t_ij + eps_base).min(s_cap);
-                let (mut n, _) = nearest(ray_point_f32(origin, dir, s_plus));
+                let mut n = nearest(ray_point_f32(origin, dir, s_plus))
+                    .map_or(cell_j, |(h, _)| h);
                 if n == cell_i {
                     // f32 rounding kept s_plus barely on cell_i's side; nudge or accept cell_j
                     let s_plus2 = (t_ij + 8.0 * eps_base).min(s_cap);
-                    let (n2, _) = nearest(ray_point_f32(origin, dir, s_plus2));
+                    let n2 = nearest(ray_point_f32(origin, dir, s_plus2))
+                        .map_or(cell_j, |(h, _)| h);
                     n = if n2 != cell_i { n2 } else { cell_j };
                 }
 
@@ -1336,12 +1490,12 @@ impl SpatialIndex {
             }
 
             if !resolved {
-                // Safe fallback when >16 intervening cells exhaust analytical refinement:
-                // bisect the guaranteed bracket [s_lo, s_hi] where cell(s_lo) == cell_i
-                // and cell(s_hi) == cell_hi != cell_i, so we never leave t_face == length_kpc
-                // and never silently truncate the sightline. Stop only when mid is no longer
-                // distinguishable from s_lo/s_hi in f32 sample coordinates (or after 56 steps),
-                // so tiny near-origin cells below 1e-7 kpc are never skipped.
+                // Safe fallback for degenerate/grazing bisectors or when >16 intervening cells
+                // exhaust analytical refinement: bisect the guaranteed bracket [s_lo, s_hi] where
+                // cell(s_lo) == cell_i and cell(s_hi) == cell_hi != cell_i, so we never leave
+                // t_face == length_kpc and never skip narrow intermediate cells. Stop only when
+                // mid is no longer distinguishable from s_lo/s_hi in f32 sample coordinates (or
+                // after 56 steps), so tiny near-origin cells below 1e-7 kpc are never skipped.
                 let mut s_lo = s_safe.max(s_entry);
                 if s_hi < s_lo {
                     s_hi = s_lo;
@@ -1357,7 +1511,9 @@ impl SpatialIndex {
                     if p_mid == p_lo || p_mid == p_hi {
                         break;
                     }
-                    let (hit, _) = nearest(p_mid);
+                    let Some((hit, _)) = nearest(p_mid) else {
+                        break;
+                    };
                     if hit == cell_i {
                         s_lo = mid;
                         p_lo = p_mid;
@@ -1372,9 +1528,25 @@ impl SpatialIndex {
                     Some(t_exact) if t_exact >= s_lo && t_exact <= s_hi => t_exact,
                     _ => 0.5 * (s_lo + s_hi),
                 };
-                // Use the converged adjacent cell_hi directly (cell(s_hi) == cell_hi != cell_i)
-                // so a wider forward probe cannot jump over a narrow adjacent cell.
-                next_cell = cell_hi;
+                // Probe just past t_face (capped at s_hi) rather than unconditionally trusting
+                // cell_hi, so a narrow adjacent cell between t_face and s_hi is never skipped.
+                let px = (origin[0] + dir[0] * t_face).abs();
+                let py = (origin[1] + dir[1] * t_face).abs();
+                let pz = (origin[2] + dir[2] * t_face).abs();
+                let coord_scale = px.max(py).max(pz);
+                let eps_base = (8.0 * (f32::EPSILON as f64) * coord_scale)
+                    .max(f32::MIN_POSITIVE as f64);
+                let s_cap = s_hi.min(length_kpc);
+                let s_plus = (t_face + eps_base).min(s_cap);
+                let mut n_hit = nearest(ray_point_f32(origin, dir, s_plus))
+                    .map_or(cell_hi, |(h, _)| h);
+                if n_hit == cell_i {
+                    let s_plus2 = (t_face + 8.0 * eps_base).min(s_cap);
+                    let n2 = nearest(ray_point_f32(origin, dir, s_plus2))
+                        .map_or(cell_hi, |(h, _)| h);
+                    n_hit = if n2 != cell_i { n2 } else { cell_hi };
+                }
+                next_cell = n_hit;
             }
 
             let dl = (t_face - s_entry).max(0.0);
@@ -1818,7 +1990,7 @@ fn resolve_periodic_box(snapshot: &GasSnapshot, index: &SpatialIndex) -> ([f64; 
     };
     let tol = 0.05 * l_box;
     let is_zero_origin = (0..3).all(|a| {
-        index.support_min[a] >= -tol && index.support_max[a] <= l_box + tol
+        index.seed_min[a] >= -tol && index.seed_max[a] <= l_box + tol
     });
     let box_origin = if is_zero_origin {
         [0.0, 0.0, 0.0]
@@ -1843,7 +2015,7 @@ pub fn verified_periodic_box(snapshot: &GasSnapshot, index: &SpatialIndex) -> Op
     }
     let tol = 0.05 * l_box;
     (0..3)
-        .all(|a| index.support_min[a] >= -tol && index.support_max[a] <= l_box + tol)
+        .all(|a| index.seed_min[a] >= -tol && index.seed_max[a] <= l_box + tol)
         .then_some(([0.0; 3], l_box))
 }
 
@@ -2032,6 +2204,8 @@ pub fn cast_compound_periodic_ray_cancellable(
                     ..Default::default()
                 },
                 elapsed_ms: 0.0,
+                truncated: false,
+                warnings: Vec::new(),
             },
             elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
         });
@@ -2345,13 +2519,27 @@ pub fn cast_compound_periodic_ray_cancellable(
         // 1 + z_eff = (1 + z(s)) (1 + z_dopp), with the relativistic Doppler shift
         // 1 + z_dopp = (1 + v_los / c) / sqrt(1 - |v|^2 / c^2) (Peacock 1999, eq. 3.75; Trident
         // light_ray.py), so v = c [(1 + z_eff) / (1 + z_start) - 1].
+        // Clamp beta^2 below 1 - 1e-12 so corrupted/tachyonic cell velocities (|v| >= c) never
+        // produce NaN or Inf.
+        const MAX_BETA2: f64 = 1.0 - 1.0e-12;
+        let max_beta_los = MAX_BETA2.sqrt();
         let inv_1pz0 = 1.0 / (1.0 + z0);
         for (sample, &z_cell) in samples.iter_mut().zip(sample_redshifts.iter()) {
             let i = sample.cell_index;
             let v2 = (snapshot.vx_kms[i] as f64).powi(2)
                 + (snapshot.vy_kms[i] as f64).powi(2)
                 + (snapshot.vz_kms[i] as f64).powi(2);
-            let one_p_zdopp = (1.0 + sample.v_los_kms / C_LIGHT_KMS) / (1.0 - v2 / (C_LIGHT_KMS * C_LIGHT_KMS)).sqrt();
+            let beta2 = if v2.is_finite() {
+                (v2 / (C_LIGHT_KMS * C_LIGHT_KMS)).clamp(0.0, MAX_BETA2)
+            } else {
+                0.0
+            };
+            let beta_los = if sample.v_los_kms.is_finite() {
+                (sample.v_los_kms / C_LIGHT_KMS).clamp(-max_beta_los, max_beta_los)
+            } else {
+                0.0
+            };
+            let one_p_zdopp = (1.0 + beta_los) / (1.0 - beta2).sqrt();
             sample.v_los_kms = C_LIGHT_KMS * ((1.0 + z_cell) * one_p_zdopp * inv_1pz0 - 1.0);
         }
     }
@@ -2404,6 +2592,8 @@ pub fn cast_compound_periodic_ray_cancellable(
             total_nh_cm2,
             multi_messenger,
             elapsed_ms,
+            truncated: false,
+            warnings: Vec::new(),
         },
         elapsed_ms,
     })
@@ -4714,5 +4904,456 @@ mod tests {
         flag.store(false, std::sync::atomic::Ordering::Release);
         let res = cast_compound_periodic_ray_cancellable(&snap, &index, [10.0, 20.0, 30.0], [1.0, 0.3, 0.2], 2_000.0, 0.0, false, Some(&flag));
         assert!(res.is_some_and(|r| (r.covered_length_kpc - 2_000.0).abs() < 1e-6));
+    }
+
+    #[test]
+    fn test_empty_spatial_index_nearest_cell_and_within_radius_no_panic() {
+        let empty = lattice_snapshot(0, 1.0, 1.0e-3, |_| true);
+        assert!(empty.is_empty());
+
+        for idx in [
+            SpatialIndex::build(&empty),
+            SpatialIndex::build_serial_for_parity(&empty),
+        ] {
+            assert_eq!(idx.num_cells, 0);
+            assert_eq!(idx.nearest_cell([0.0, 0.0, 0.0]), None);
+            assert!(idx.within_radius([0.0, 0.0, 0.0], 10.0).is_empty());
+            assert!(idx.nearest_k([0.0, 0.0, 0.0], 8).is_empty());
+
+            let ray = RaySpec {
+                origin_kpc: [0.0, 0.0, 0.0],
+                direction: [1.0, 0.0, 0.0],
+                length_kpc: 10.0,
+                step_kpc: None,
+                num_samples: None,
+                redshift: Some(0.0),
+                hubble_flow: false,
+            };
+            let res = idx.cast_ray(&empty, &ray);
+            assert!(res.samples.is_empty());
+            assert_eq!(res.multi_messenger.covered_path_kpc, 0.0);
+            assert!(!res.truncated);
+        }
+
+        // Non-finite query points or negative/non-finite radii on a non-empty index are safe.
+        let snap = lattice_snapshot(3, 5.0, 1.0e-3, |_| true);
+        let idx = SpatialIndex::build(&snap);
+        assert_eq!(idx.nearest_cell([f32::NAN, 0.0, 0.0]), None);
+        assert_eq!(idx.nearest_cell([0.0, f32::INFINITY, 0.0]), None);
+        assert!(idx.within_radius([f32::NAN, 0.0, 0.0], 10.0).is_empty());
+        assert!(idx.within_radius([5.0, 5.0, 5.0], -1.0).is_empty());
+        assert!(idx.within_radius([5.0, 5.0, 5.0], f32::NAN).is_empty());
+        assert!(idx.within_radius([5.0, 5.0, 5.0], f32::INFINITY).is_empty());
+    }
+
+    #[test]
+    fn test_spatial_index_deterministic_tie_breaking_across_shard_threshold() {
+        // 26^3 = 17,576 >= PARALLEL_KD_MIN_POINTS (16,384) so `build` uses Partitioned shards
+        // while `build_serial_for_parity` uses Single.
+        let m = 26usize;
+        let h = 2.0_f32;
+        let snap = lattice_snapshot(m, h, 1.0e-3, |_| true);
+        assert!(snap.len() >= PARALLEL_KD_MIN_POINTS);
+        let idx_par = SpatialIndex::build(&snap);
+        let idx_ser = SpatialIndex::build_serial_for_parity(&snap);
+        assert!(idx_par.shard_count() > 1);
+        assert_eq!(idx_ser.shard_count(), 1);
+
+        // Exact face (2-way), edge (4-way), and corner (8-way) equidistant tie points
+        // spanning interior and shard-boundary planes.
+        let mut tie_queries: Vec<[f32; 3]> = Vec::new();
+        for ix in [1usize, 6, 12, 13, 19, 24] {
+            for iy in [1usize, 12, 13, 24] {
+                let iz = 13usize;
+                // Face tie along x: between (ix-1, iy, iz) and (ix, iy, iz)
+                tie_queries.push([
+                    ix as f32 * h,
+                    (iy as f32 + 0.5) * h,
+                    (iz as f32 + 0.5) * h,
+                ]);
+                // Edge tie along x & y (4-way)
+                tie_queries.push([ix as f32 * h, iy as f32 * h, (iz as f32 + 0.5) * h]);
+                // Corner tie along x, y & z (8-way)
+                tie_queries.push([ix as f32 * h, iy as f32 * h, iz as f32 * h]);
+            }
+        }
+
+        for &q in &tie_queries {
+            let par = idx_par.nearest_cell(q).expect("non-empty parallel index");
+            let ser = idx_ser.nearest_cell(q).expect("non-empty serial index");
+            assert_eq!(
+                par.0, ser.0,
+                "tie-broken cell ID diverged across shard boundary at q={q:?}: par={par:?} ser={ser:?}"
+            );
+            assert_eq!(par.1.to_bits(), ser.1.to_bits());
+
+            // Verify against exact brute-force minimum-ID tie-breaker.
+            let mut best_d2 = f32::INFINITY;
+            let mut best_id = usize::MAX;
+            for i in 0..snap.len() {
+                let dx = snap.x_kpc[i] - q[0];
+                let dy = snap.y_kpc[i] - q[1];
+                let dz = snap.z_kpc[i] - q[2];
+                let d2 = dx * dx + dy * dy + dz * dz;
+                if d2 < best_d2 || (d2 == best_d2 && i < best_id) {
+                    best_d2 = d2;
+                    best_id = i;
+                }
+            }
+            assert_eq!(
+                par.0, best_id,
+                "nearest_cell did not pick smallest tied cell ID at q={q:?}: got {} expected {best_id}",
+                par.0
+            );
+        }
+    }
+
+    /// Exact analytical 1D Voronoi intervals along a ray `p(s) = origin + dir * s` on `[0, len]`:
+    /// each cell `i` owns `{s in [0, len] : |p(s) - r_i|^2 <= |p(s) - r_j|^2 for all j}`.
+    fn brute_force_voronoi_intervals(
+        snap: &GasSnapshot,
+        origin: [f64; 3],
+        dir: [f64; 3],
+        len: f64,
+    ) -> Vec<(usize, f64, f64)> {
+        let mut intervals: Vec<(usize, f64, f64)> = Vec::new();
+        for i in 0..snap.len() {
+            let ri = [snap.x_kpc[i] as f64, snap.y_kpc[i] as f64, snap.z_kpc[i] as f64];
+            let mut lo = 0.0_f64;
+            let mut hi = len;
+            let mut valid = true;
+            for j in 0..snap.len() {
+                if i == j {
+                    continue;
+                }
+                let rj = [snap.x_kpc[j] as f64, snap.y_kpc[j] as f64, snap.z_kpc[j] as f64];
+                // Condition |p(s) - ri|^2 <= |p(s) - rj|^2  <=>  2 s (dir · (rj - ri)) <= |rj|^2 - |ri|^2 - 2 origin · (rj - ri)
+                let dr = [rj[0] - ri[0], rj[1] - ri[1], rj[2] - ri[2]];
+                let a = dir[0] * dr[0] + dir[1] * dr[1] + dir[2] * dr[2];
+                let mid = [
+                    0.5 * (ri[0] + rj[0]) - origin[0],
+                    0.5 * (ri[1] + rj[1]) - origin[1],
+                    0.5 * (ri[2] + rj[2]) - origin[2],
+                ];
+                let b = mid[0] * dr[0] + mid[1] * dr[1] + mid[2] * dr[2];
+                if a.abs() <= 1e-12 {
+                    // Parallel bisector: cell i loses if b < 0, or if tied (b == 0) and j < i.
+                    if b < -1e-12 || (b.abs() <= 1e-12 && j < i) {
+                        valid = false;
+                        break;
+                    }
+                } else if a > 0.0 {
+                    hi = hi.min(b / a);
+                } else {
+                    lo = lo.max(b / a);
+                }
+                if hi <= lo + 1e-12 {
+                    valid = false;
+                    break;
+                }
+            }
+            if valid && hi > lo + 1e-12 {
+                intervals.push((i, lo, hi));
+            }
+        }
+        intervals.sort_by(|a, b| a.1.total_cmp(&b.1));
+        intervals
+    }
+
+    fn custom_seeds_snapshot(seeds: &[([f32; 3], f32)]) -> GasSnapshot {
+        use crate::snapshot::{SimFormat, SnapshotMeta};
+        let n = seeds.len();
+        GasSnapshot {
+            meta: SnapshotMeta {
+                periodic: false,
+                name: "custom-voronoi".to_string(),
+                format: SimFormat::Synthetic,
+                num_cells: n,
+                redshift: 0.0,
+                box_size_kpc: 0.0,
+                center_kpc: [0.0, 0.0, 0.0],
+                rvir_kpc: 50.0,
+                eeos_reconstructed_cells: 0,
+                eeos_cold_fraction: 0.0,
+                xhat: [1.0, 0.0, 0.0],
+                yhat: [0.0, 1.0, 0.0],
+                lhat: [0.0, 0.0, 1.0],
+                cosmology: None,
+                vsys_kms: None,
+                file_to_local_basis: None,
+                sanitized_counts: Default::default(),
+            },
+            x_kpc: seeds.iter().map(|s| s.0[0]).collect(),
+            y_kpc: seeds.iter().map(|s| s.0[1]).collect(),
+            z_kpc: seeds.iter().map(|s| s.0[2]).collect(),
+            vx_kms: vec![0.0; n],
+            vy_kms: vec![0.0; n],
+            vz_kms: vec![0.0; n],
+            nh_cm3: vec![1.0e-3; n],
+            temp_k: vec![1.0e5; n],
+            metallicity_zsun: vec![0.1; n],
+            hsml_kpc: seeds.iter().map(|s| s.1).collect(),
+            mass_msun: vec![1.0e2; n],
+            x_hi: vec![0.0; n],
+            bx_ug: Vec::new(),
+            by_ug: Vec::new(),
+            bz_ug: Vec::new(),
+            ne_cm3: Vec::new(),
+            sfr_msun_yr: Vec::new(),
+            dust_msun: Vec::new(),
+            stars: None,
+            black_holes: None,
+            element_abundances: None,
+        }
+    }
+
+    #[test]
+    fn test_voronoi_grazing_bisector_and_narrow_cell_matches_exact_intervals() {
+        // Cell 0 at (0, -2, 0) and Cell 1 at (0, +2, 0): ray along +x at y=0 grazes their
+        // perpendicular bisector (dir · (r1 - r0) == 0). Narrow intermediate cells along the ray
+        // must be discovered rather than skipped by a blind epsilon jump.
+        let seeds = vec![
+            ([0.0, -2.0, 0.0], 5.0),
+            ([0.0, 2.0, 0.0], 5.0),
+            ([3.0, 0.0, 0.0], 0.2),
+            ([3.04, 0.0, 0.0], 0.02),
+            ([3.08, 0.0, 0.0], 0.02),
+            ([8.0, 0.0, 0.0], 2.0),
+        ];
+        let snap = custom_seeds_snapshot(&seeds);
+        let index = SpatialIndex::build(&snap);
+
+        let origin = [0.0, 0.0, 0.0];
+        let dir = [1.0, 0.0, 0.0];
+        let len = 8.0;
+        let segs = index.trace_voronoi_bisector_unclipped(&snap, origin, dir, len, None);
+        let truth = brute_force_voronoi_intervals(&snap, origin, dir, len);
+
+        let got_ids: Vec<usize> = segs.iter().map(|s| s.0).collect();
+        let truth_ids: Vec<usize> = truth.iter().map(|t| t.0).collect();
+        assert_eq!(got_ids, truth_ids, "grazing bisector visited cells mismatch");
+
+        let covered: f64 = segs.iter().map(|s| s.2).sum();
+        assert!((covered - len).abs() < 1e-6, "covered={covered} vs {len}");
+        for (seg, tr) in segs.iter().zip(truth.iter()) {
+            let expected_dl = tr.2 - tr.1;
+            assert!(
+                (seg.2 - expected_dl).abs() < 1e-4,
+                "cell {}: dl={} vs exact {}",
+                seg.0,
+                seg.2,
+                expected_dl
+            );
+        }
+    }
+
+    #[test]
+    fn test_voronoi_bisector_fallback_exceeding_16_cells_no_skip_exact_intervals() {
+        // First cell has large hsml (15 kpc) so the initial probe jumps past a cluster of 24
+        // stacked thin slabs, exhausting the 16-iteration analytical loop and hitting the
+        // bisection fallback. Every thin slab must be visited with exact chord length.
+        let mut seeds: Vec<([f32; 3], f32)> = vec![([0.0, 0.0, 0.0], 15.0)];
+        for k in 0..24 {
+            let x = 2.0 + (k as f32) * 0.05;
+            seeds.push(([x, 0.0, 0.0], 0.02));
+        }
+        seeds.push(([10.0, 0.0, 0.0], 5.0));
+
+        let snap = custom_seeds_snapshot(&seeds);
+        let index = SpatialIndex::build(&snap);
+
+        let origin = [0.0, 0.0, 0.0];
+        let dir = [1.0, 0.0, 0.0];
+        let len = 10.0;
+        let segs = index.trace_voronoi_bisector_unclipped(&snap, origin, dir, len, None);
+        let truth = brute_force_voronoi_intervals(&snap, origin, dir, len);
+
+        let got_ids: Vec<usize> = segs.iter().map(|s| s.0).collect();
+        let truth_ids: Vec<usize> = truth.iter().map(|t| t.0).collect();
+        assert_eq!(
+            got_ids, truth_ids,
+            ">16 thin-slab fallback skipped or misordered cells"
+        );
+        let covered: f64 = segs.iter().map(|s| s.2).sum();
+        assert!((covered - len).abs() < 1e-6, "covered={covered} vs {len}");
+        for (seg, tr) in segs.iter().zip(truth.iter()) {
+            let expected_dl = tr.2 - tr.1;
+            assert!(
+                (seg.2 - expected_dl).abs() < 1e-4,
+                "cell {}: dl={} vs exact {}",
+                seg.0,
+                seg.2,
+                expected_dl
+            );
+        }
+    }
+
+    #[test]
+    fn test_cast_ray_validates_step_kpc_redshift_and_flags_fixed_step_truncation() {
+        let mut snap = lattice_snapshot(4, 25.0, 1.0e-3, |_| true);
+        let index = SpatialIndex::build(&snap);
+
+        // Invalid step_kpc values (NaN, Inf, 0, negative) return clean empty finite results.
+        for bad_step in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -0.5] {
+            let res = index.cast_ray(
+                &snap,
+                &RaySpec {
+                    origin_kpc: [10.0, 50.0, 50.0],
+                    direction: [1.0, 0.0, 0.0],
+                    length_kpc: 80.0,
+                    step_kpc: Some(bad_step),
+                    num_samples: None,
+                    redshift: Some(0.0),
+                    hubble_flow: false,
+                },
+            );
+            assert!(res.samples.is_empty(), "bad_step={bad_step} must produce empty samples");
+            assert!(res.total_nh_cm2.is_finite() && res.total_nh_cm2 == 0.0);
+            assert!(!res.truncated);
+        }
+
+        // Invalid redshift values (NaN, Inf, negative) return clean empty finite results.
+        for bad_z in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, -0.1] {
+            let res = index.cast_ray(
+                &snap,
+                &RaySpec {
+                    origin_kpc: [10.0, 50.0, 50.0],
+                    direction: [1.0, 0.0, 0.0],
+                    length_kpc: 80.0,
+                    step_kpc: None,
+                    num_samples: None,
+                    redshift: Some(bad_z),
+                    hubble_flow: true,
+                },
+            );
+            assert!(res.samples.is_empty(), "bad_z={bad_z} must produce empty samples");
+            assert!(res.total_nh_cm2.is_finite());
+        }
+
+        // Non-finite snapshot metadata redshift with spec.redshift = None must not produce NaN.
+        snap.meta.redshift = f64::NAN;
+        let res_nan_meta = index.cast_ray(
+            &snap,
+            &RaySpec {
+                origin_kpc: [10.0, 50.0, 50.0],
+                direction: [1.0, 0.0, 0.0],
+                length_kpc: 80.0,
+                step_kpc: None,
+                num_samples: None,
+                redshift: None,
+                hubble_flow: true,
+            },
+        );
+        assert!(!res_nan_meta.samples.is_empty());
+        assert!(res_nan_meta.samples.iter().all(|s| s.v_los_kms.is_finite()));
+        assert!(res_nan_meta.total_nh_cm2.is_finite());
+        snap.meta.redshift = 0.0;
+
+        // Valid tiny fixed step exceeding MAX_FIXED_STEPS flags `truncated` and emits a warning.
+        let res_trunc = index.cast_ray(
+            &snap,
+            &RaySpec {
+                origin_kpc: [10.0, 50.0, 50.0],
+                direction: [1.0, 0.0, 0.0],
+                length_kpc: 80.0,
+                step_kpc: Some(1.0e-4),
+                num_samples: None,
+                redshift: Some(0.0),
+                hubble_flow: false,
+            },
+        );
+        assert!(res_trunc.truncated, "clamped fixed-step ray must set truncated=true");
+        assert!(
+            res_trunc.warnings.iter().any(|w| w.contains("65536")),
+            "expected truncation warning, got {:?}",
+            res_trunc.warnings
+        );
+        assert!((res_trunc.multi_messenger.covered_path_kpc - 80.0).abs() < 1e-6);
+
+        // Normal fixed step does not flag truncation or emit warnings.
+        let res_ok = index.cast_ray(
+            &snap,
+            &RaySpec {
+                origin_kpc: [10.0, 50.0, 50.0],
+                direction: [1.0, 0.0, 0.0],
+                length_kpc: 80.0,
+                step_kpc: Some(1.0),
+                num_samples: None,
+                redshift: Some(0.0),
+                hubble_flow: false,
+            },
+        );
+        assert!(!res_ok.truncated);
+        assert!(res_ok.warnings.is_empty());
+    }
+
+    #[test]
+    fn test_compound_ray_clamps_tachyonic_and_nan_velocities_no_nan() {
+        let mut snap = lattice_snapshot(4, 25.0, 1.0e-3, |_| true);
+        for (i, vx) in snap.vx_kms.iter_mut().enumerate() {
+            *vx = match i % 3 {
+                0 => 400_000.0,         // |v| > c (tachyonic)
+                1 => C_LIGHT_KMS as f32, // |v| == c
+                _ => f32::NAN,           // corrupted NaN velocity
+            };
+        }
+        let index = SpatialIndex::build(&snap);
+        let res = cast_compound_periodic_ray(
+            &snap,
+            &index,
+            [10.0, 12.5, 12.5],
+            [1.0, 0.0, 0.0],
+            250.0,
+            0.0,
+            true,
+        );
+        assert!(!res.ray.samples.is_empty());
+        assert!(
+            res.ray.samples.iter().all(|s| s.v_los_kms.is_finite()),
+            "tachyonic/NaN cell velocities must yield finite v_los_kms"
+        );
+        assert!(
+            res.ray.los_profile.iter().all(|s| s.v_los_kms.is_finite()),
+            "los_profile velocities must be finite"
+        );
+    }
+
+    #[test]
+    fn test_support_pad_includes_voronoi_equivalent_radius_for_diffuse_boundary_cell() {
+        // Single diffuse low-density Voronoi cell at the origin with tiny hsml_kpc = 0.5 kpc
+        // but mass = 1e6 Msun and n_H = 1e-5 cm^-3, giving r_eq ~ 9 kpc >> hsml_kpc.
+        let mut snap = custom_seeds_snapshot(&[([0.0, 0.0, 0.0], 0.5)]);
+        snap.nh_cm3[0] = 1.0e-5;
+        snap.mass_msun[0] = 1.0e6;
+        let vol = crate::clipmap::cell_gas_volume_kpc3(
+            snap.mass_msun[0],
+            snap.nh_cm3[0],
+            snap.cell_x_h(0),
+        );
+        let r_eq = 0.5 * crate::clipmap::gas_kernel_kpc(vol);
+        assert!(r_eq > 5.0, "expected diffuse r_eq > 5 kpc, got {r_eq}");
+
+        let index = SpatialIndex::build(&snap);
+        // Ray passes at impact parameter b = 3.0 kpc (outside hsml_kpc = 0.5, inside r_eq).
+        let ray = RaySpec {
+            origin_kpc: [-20.0, 3.0, 0.0],
+            direction: [1.0, 0.0, 0.0],
+            length_kpc: 40.0,
+            step_kpc: None,
+            num_samples: None,
+            redshift: Some(0.0),
+            hubble_flow: false,
+        };
+        let res = index.cast_ray(&snap, &ray);
+        assert!(
+            !res.samples.is_empty(),
+            "diffuse outer Voronoi cell with r_eq={r_eq:.2} kpc must not be clipped at b=3 kpc"
+        );
+        let expected_chord = 2.0 * (r_eq * r_eq - 9.0).sqrt();
+        assert!(
+            (res.multi_messenger.covered_path_kpc - expected_chord).abs() < 1e-4,
+            "covered={} vs expected spherical chord {expected_chord}",
+            res.multi_messenger.covered_path_kpc
+        );
     }
 }
