@@ -3123,7 +3123,11 @@ async fn request_timeout_middleware(
         .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
         || path_matches_segment(req.uri().path(), "/ws")
         || req.uri().path() == "/api/terminal/pty";
-    if is_ws {
+    // `POST /api/remote/connect` has its own bounded `QUEUE_TIMEOUT_SECS` (1800s) and
+    // explicit cancellation via `POST /api/remote/disconnect`; do not abort it at 300s.
+    let is_long_running_connect = req.method() == axum::http::Method::POST
+        && req.uri().path() == "/api/remote/connect";
+    if is_ws || is_long_running_connect {
         return next.run(req).await;
     }
     match tokio::time::timeout(timeout, next.run(req)).await {
@@ -3921,7 +3925,7 @@ fn build_cgs_token_cookie(
     HeaderValue::from_str(&cookie).ok()
 }
 
-fn path_matches_segment(path: &str, prefix: &str) -> bool {
+pub(crate) fn path_matches_segment(path: &str, prefix: &str) -> bool {
     path == prefix
         || path
             .strip_prefix(prefix)
