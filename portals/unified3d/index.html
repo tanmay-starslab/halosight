@@ -5709,6 +5709,7 @@ const adaptiveLodState = {
   refinementMode: "simulation_driven",
   vramBudgetMb: 256,
   beerLambertStepRefKpc: 1.0,
+  domainCenterKpc: [0, 0, 0],
   domainHalfSizeKpc: 200,
   field: "nH",
   maxDepth: 4,
@@ -5766,6 +5767,13 @@ function rebuildSvoWireframe3D() {
 
   const stageHalf = Number(viewer.halfExtent) || Number(app.halfKpc) || 200;
   const domHalf = Math.max(1e-3, Number(adaptiveLodState.domainHalfSizeKpc) || stageHalf);
+  const domCenter =
+    Array.isArray(adaptiveLodState.domainCenterKpc) && adaptiveLodState.domainCenterKpc.length === 3
+      ? adaptiveLodState.domainCenterKpc
+      : [0, 0, 0];
+  const dcx = Number(domCenter[0]) || 0;
+  const dcy = Number(domCenter[1]) || 0;
+  const dcz = Number(domCenter[2]) || 0;
   const scaleK = stageHalf / domHalf;
   const depthHex = [0x64748b, 0x22d3ee, 0x38bdf8, 0xfbbf24, 0xf43f5e, 0xc084fc];
   const byDepth = new Map();
@@ -5778,9 +5786,9 @@ function rebuildSvoWireframe3D() {
       arr = [];
       byDepth.set(d, arr);
     }
-    const cx = Number(b.center_kpc[0]) * scaleK;
-    const cy = Number(b.center_kpc[1]) * scaleK;
-    const cz = Number(b.center_kpc[2]) * scaleK;
+    const cx = (Number(b.center_kpc[0]) - dcx) * scaleK;
+    const cy = (Number(b.center_kpc[1]) - dcy) * scaleK;
+    const cz = (Number(b.center_kpc[2]) - dcz) * scaleK;
     const h = Math.max(0.5, Number(b.half_size_kpc) * scaleK);
     const x0 = cx - h, x1 = cx + h;
     const y0 = cy - h, y1 = cy + h;
@@ -5823,9 +5831,9 @@ function rebuildSvoWireframe3D() {
     });
     const fBox = new T.LineSegments(fGeo, fMat);
     fBox.position.set(
-      Number(fh.center_kpc[0]) * scaleK,
-      Number(fh.center_kpc[1]) * scaleK,
-      Number(fh.center_kpc[2]) * scaleK,
+      (Number(fh.center_kpc[0]) - dcx) * scaleK,
+      (Number(fh.center_kpc[1]) - dcy) * scaleK,
+      (Number(fh.center_kpc[2]) - dcz) * scaleK,
     );
     fBox.renderOrder = 8;
     fBox.frustumCulled = false;
@@ -5843,6 +5851,13 @@ function applyAdaptiveLod3D(msg) {
   adaptiveLodState.refinementMode = msg.refinementMode === "origin_pinned" ? "origin_pinned" : "simulation_driven";
   adaptiveLodState.vramBudgetMb = Number(msg.vramBudgetMb) || 256;
   adaptiveLodState.beerLambertStepRefKpc = Number(msg.beerLambertStepRefKpc) || 1.0;
+  if (
+    Array.isArray(msg.domainCenterKpc) &&
+    msg.domainCenterKpc.length === 3 &&
+    msg.domainCenterKpc.every((c) => Number.isFinite(Number(c)))
+  ) {
+    adaptiveLodState.domainCenterKpc = msg.domainCenterKpc.map(Number);
+  }
   adaptiveLodState.domainHalfSizeKpc = Number(msg.domainHalfSizeKpc) || Number(app.halfKpc) || 200;
   if (typeof msg.field === "string" && msg.field) adaptiveLodState.field = msg.field;
   if (Number.isFinite(Number(msg.maxDepth))) adaptiveLodState.maxDepth = Number(msg.maxDepth);
@@ -5926,7 +5941,8 @@ async function runSvoZoom3D(msg) {
       // Each rung waits for its WebGPU brick upload, so rungs never supersede each other unseen.
       const upload = applyAdaptiveLod3D({
         ...adaptiveLodState,
-        domainHalfSizeKpc: stageHalf,
+        domainCenterKpc: Array.isArray(plan.domain_center_kpc) ? plan.domain_center_kpc : adaptiveLodState.domainCenterKpc,
+        domainHalfSizeKpc: Number(plan.domain_half_size_kpc) || stageHalf,
         bricks: bricks.length ? bricks : adaptiveLodState.bricks,
         focusHotspot: svoZoom.stepFocus(plan, step, i),
       });
@@ -10124,7 +10140,11 @@ var webgpuUsable = false;
       !engine.destroyed &&
       webgpuCtrl.getMode() === "webgpu";
 
-    const domHalf = Math.max(1e-3, Number(adaptiveLodState.domainHalfSizeKpc) || Number(app.halfKpc) || 200);
+    let domHalf = Math.max(1e-3, Number(adaptiveLodState.domainHalfSizeKpc) || Number(app.halfKpc) || 200);
+    let domCenter =
+      Array.isArray(adaptiveLodState.domainCenterKpc) && adaptiveLodState.domainCenterKpc.length === 3
+        ? adaptiveLodState.domainCenterKpc.map((c) => Number(c) || 0)
+        : [0, 0, 0];
     const svoEnabled =
       Boolean(adaptiveLodState.wireframeEnabled) ||
       (Array.isArray(adaptiveLodState.bricks) && adaptiveLodState.bricks.length > 0);
@@ -10143,7 +10163,7 @@ var webgpuUsable = false;
     if (payloadBricks.length === 0 && adaptiveLodState.progressiveStreaming !== false) {
       try {
         const camState = getWebGpuCameraState();
-        const camPosKpc = camState.cameraPos.map((c) => c * domHalf);
+        const camPosKpc = camState.cameraPos.map((c, idx) => c * domHalf + domCenter[idx]);
         const fwdRaw = [
           camState.cameraTarget[0] - camState.cameraPos[0],
           camState.cameraTarget[1] - camState.cameraPos[1],
@@ -10152,7 +10172,7 @@ var webgpuUsable = false;
         const fwdLen = Math.hypot(fwdRaw[0], fwdRaw[1], fwdRaw[2]) || 1;
         const activeCanvas = webgpuCtrl.getCanvas();
         const body = {
-          field: viewer?.species || adaptiveLodState.field || "nH",
+          field: adaptiveLodState.field || viewer?.species || "nH",
           refinement_mode: adaptiveLodState.refinementMode || "simulation_driven",
           max_depth: adaptiveLodState.maxDepth || 4,
           brick_size: adaptiveLodState.brickSize || 16,
@@ -10186,6 +10206,12 @@ var webgpuUsable = false;
         });
         if (resp.ok && isStillValid()) {
           const data = await resp.json();
+          if (Number.isFinite(Number(data?.domain_half_size_kpc)) && Number(data.domain_half_size_kpc) > 0) {
+            domHalf = Number(data.domain_half_size_kpc);
+          }
+          if (Array.isArray(data?.domain_center_kpc) && data.domain_center_kpc.length === 3) {
+            domCenter = data.domain_center_kpc.map((c) => Number(c) || 0);
+          }
           if (Array.isArray(data?.bricks)) {
             payloadBricks = data.bricks.filter((b) => b && b.quantized_u8 && b.quantized_u8.length > 0);
           }
@@ -10198,7 +10224,11 @@ var webgpuUsable = false;
     if (!isStillValid()) return;
 
     if (payloadBricks.length > 0) {
-      const res = await engine.uploadSvoBricks(payloadBricks, { domainHalfSizeKpc: domHalf });
+      const res = await engine.uploadSvoBricks(payloadBricks, {
+        domainHalfSizeKpc: domHalf,
+        domainCenterKpc: domCenter,
+        excludeRootFallback: true,
+      });
       if (!isStillValid()) return;
       if (res && res.histogram) {
         drawHistogram(res.histogram);

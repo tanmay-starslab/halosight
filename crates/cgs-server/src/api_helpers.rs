@@ -234,18 +234,18 @@ pub mod cosmo_igm_upstream {
         let names_json = serde_json::to_string(package_names).unwrap_or_else(|_| "[]".to_string());
         let probe_code = format!(
             r#"import importlib.metadata as md, importlib.util as iu, json, sys
-    names = {names_json}
-    out = {{}}
-    for name in names:
-        if iu.find_spec(name) is None:
-            out[name] = None
-            continue
-        try:
-            out[name] = md.version(name)
-        except Exception:
-            out[name] = "installed"
-    ver = f"{{sys.version_info.major}}.{{sys.version_info.minor}}.{{sys.version_info.micro}}"
-    print(json.dumps({{"python_version": ver, "packages": out}}))"#
+names = {names_json}
+out = {{}}
+for name in names:
+    if iu.find_spec(name) is None:
+        out[name] = None
+        continue
+    try:
+        out[name] = md.version(name)
+    except Exception:
+        out[name] = "installed"
+ver = f"{{sys.version_info.major}}.{{sys.version_info.minor}}.{{sys.version_info.micro}}"
+print(json.dumps({{"python_version": ver, "packages": out}}))"#
         );
 
         let mut cmd = tokio::process::Command::new(&python_exe);
@@ -600,6 +600,56 @@ pub mod cosmo_igm_upstream {
                 assert_eq!(val["engine_mode"], "analytical_preview");
             }
 
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+
+        #[tokio::test]
+        async fn probe_managed_packages_executes_valid_python_and_reports_version() {
+            let tmp = std::env::temp_dir().join(format!(
+                "cgs-probe-managed-pkgs-test-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            ));
+            let _ = std::fs::create_dir_all(&tmp);
+            let state = AppState::new(tmp.clone(), tmp.join("ui"));
+            let probe = super::probe_managed_packages(
+                &state,
+                "cigale",
+                &["json", "__definitely_missing_halosight_pkg__"],
+            )
+            .await;
+            assert_eq!(probe.env_group, Some("cigale"));
+            assert!(
+                probe.python_available,
+                "probe_managed_packages must execute valid Python without IndentationError"
+            );
+            let py_ver = probe
+                .python_version
+                .as_deref()
+                .expect("python_version should be populated");
+            assert!(
+                py_ver.split('.').count() == 3
+                    && py_ver.split('.').all(|part| part.parse::<u32>().is_ok()),
+                "unexpected python_version: {py_ver}"
+            );
+            assert!(
+                probe
+                    .packages
+                    .get("json")
+                    .and_then(|v| v.as_deref())
+                    .is_some(),
+                "stdlib json module must be detected as installed"
+            );
+            assert!(
+                probe
+                    .packages
+                    .get("__definitely_missing_halosight_pkg__")
+                    .and_then(|v| v.as_deref())
+                    .is_none(),
+                "nonexistent package must probe as None"
+            );
             let _ = std::fs::remove_dir_all(&tmp);
         }
     }

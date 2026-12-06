@@ -4060,6 +4060,134 @@ use std::io::Read;
             assert_eq!(parsed.manifest.sim_code, want, "flavor {flavor}");
         }
 
+        // EnzoGrid /api/simulation/inspect: cosmological, non-cosmological, and standalone Grid HDF5
+        let enzo_cosmo_dir = tmp_dir.join("DD0046");
+        std::fs::create_dir_all(&enzo_cosmo_dir).unwrap();
+        std::fs::write(
+            enzo_cosmo_dir.join("DD0046"),
+            "ComovingCoordinates = 1\n\
+             CosmologyCurrentRedshift = 1.0 # z=1\n\
+             CosmologyHubbleConstantNow = 0.7 // little h\n\
+             CosmologyComovingBoxSize = 14.0\n\
+             TopGridDimensions = 64 64 64 # root grid\n\
+             InitialTime = 5.5\n\
+             InitialCycleNumber = 42\n",
+        )
+        .unwrap();
+        std::fs::write(enzo_cosmo_dir.join("DD0046.hierarchy"), "Grid = 1\n").unwrap();
+        let req_cosmo = serde_json::json!({ "path": enzo_cosmo_dir.to_string_lossy() });
+        let resp_cosmo = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/simulation/inspect")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(req_cosmo.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_cosmo.status(), StatusCode::OK);
+        let parsed_cosmo: SimulationInspectResponse = serde_json::from_slice(
+            &resp_cosmo.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(parsed_cosmo.manifest.sim_code, SimCodeKind::EnzoGrid);
+        assert_eq!(parsed_cosmo.manifest.redshift, Some(1.0));
+        assert_eq!(parsed_cosmo.hubble, Some(0.7));
+        assert_eq!(parsed_cosmo.root_grid_size, Some([64, 64, 64]));
+        assert_eq!(parsed_cosmo.cycle, Some(42));
+        let bx_cosmo = parsed_cosmo.manifest.box_size_kpc.expect("cosmological enzo box_size_kpc");
+        assert!((bx_cosmo - 10_000.0).abs() < 1e-6, "got {bx_cosmo}");
+        assert!(parsed_cosmo.warnings.is_empty(), "{:?}", parsed_cosmo.warnings);
+
+        let enzo_noncosmo_dir = tmp_dir.join("DD0002");
+        std::fs::create_dir_all(&enzo_noncosmo_dir).unwrap();
+        let len_cm = 80.0 * cgs_core::universal_import::KPC_CM;
+        std::fs::write(
+            enzo_noncosmo_dir.join("DD0002"),
+            format!(
+                "ComovingCoordinates = 0 # isolated box\n\
+                 CosmologyComovingBoxSize = 999.0 # stale value must be ignored\n\
+                 LengthUnits = {len_cm:.12e} // 80 kpc\n\
+                 DomainLeftEdge = -0.5 -0.5 -0.5\n\
+                 DomainRightEdge = 0.5 0.5 0.5\n\
+                 TopGridDimensions = 16 16 16\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(enzo_noncosmo_dir.join("DD0002.hierarchy"), "Grid = 1\n").unwrap();
+        let req_noncosmo = serde_json::json!({ "path": enzo_noncosmo_dir.to_string_lossy() });
+        let resp_noncosmo = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/simulation/inspect")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(req_noncosmo.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_noncosmo.status(), StatusCode::OK);
+        let parsed_noncosmo: SimulationInspectResponse = serde_json::from_slice(
+            &resp_noncosmo.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(parsed_noncosmo.manifest.sim_code, SimCodeKind::EnzoGrid);
+        assert_eq!(parsed_noncosmo.manifest.redshift, None);
+        assert_eq!(parsed_noncosmo.hubble, None);
+        let bx_nc = parsed_noncosmo
+            .manifest
+            .box_size_kpc
+            .expect("non-cosmological enzo box_size_kpc from LengthUnits");
+        assert!((bx_nc - 80.0).abs() < 1e-6, "got {bx_nc}");
+        assert!(parsed_noncosmo.warnings.is_empty(), "{:?}", parsed_noncosmo.warnings);
+
+        let enzo_grid_h5 = tmp_dir.join("enzo_grid_only.hdf5");
+        let enzo_h5_script = r#"
+import sys, h5py, numpy as np
+with h5py.File(sys.argv[1], "w") as f:
+    g = f.create_group("Grid00000001")
+    g.create_dataset("Density", data=np.ones((8, 8, 8), dtype="<f8"))
+    g.create_dataset("Temperature", data=np.full((8, 8, 8), 1e5, dtype="<f8"))
+"#;
+        let st_eh5 = std::process::Command::new(&python)
+            .args(["-c", enzo_h5_script, enzo_grid_h5.to_str().unwrap()])
+            .status()
+            .expect("create standalone Enzo grid hdf5");
+        assert!(st_eh5.success());
+        let req_eh5 = serde_json::json!({ "path": enzo_grid_h5.to_string_lossy() });
+        let resp_eh5 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/simulation/inspect")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(req_eh5.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_eh5.status(), StatusCode::OK);
+        let parsed_eh5: SimulationInspectResponse = serde_json::from_slice(
+            &resp_eh5.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(parsed_eh5.manifest.sim_code, SimCodeKind::EnzoGrid);
+        assert_eq!(parsed_eh5.manifest.part_types.gas, 512);
+        assert_eq!(parsed_eh5.manifest.box_size_kpc, None);
+        assert_eq!(parsed_eh5.manifest.redshift, None);
+        assert_eq!(parsed_eh5.hubble, None);
+        assert!(
+            parsed_eh5.warnings.is_empty(),
+            "standalone Enzo Grid HDF5 must not emit Gadget/PartType0 warnings: {:?}",
+            parsed_eh5.warnings
+        );
+
         // Slimmed cutouts use TNG GFM_* field names; inspect must detect FIRE-2/SIMBA from
         // CutoutInfo.Selection["source"] and Header SimulationName, without matching "campfire".
         let slim_script = r#"
@@ -8865,9 +8993,101 @@ with h5py.File(path, "w") as f:
         assert_eq!(status_json["native_available"], true);
         assert_eq!(status_json["external_engine"], "pcigale");
         assert_eq!(status_json["mode"], "dual_engine");
+        assert_eq!(status_json["env_group"], "cigale");
         assert!(status_json["external_available"].is_boolean());
         if let Some(bin) = status_json["external_binary"].as_str() {
             assert!(!bin.contains('/') && !bin.contains('\\'));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_axum_cigale_toolkit_models_validation_and_upstream() {
+        let state = AppState::new("ui/dist", "/tmp/cgs-server-test-cache-cigale-ext");
+        let app = build_router(state);
+
+        // 1. Draine & Li (2014) + Fritz (2006) AGN produces finite positive M_dust and canonical ini
+        let payload = serde_json::json!({
+            "preset": "type2_obscured_agn",
+            "dust_model": "draine_li2014",
+            "agn_model": "fritz2006",
+            "av_mag": 2.1,
+            "frac_agn": 0.45,
+            "viewing_angle_deg": 75.0,
+            "num_points": 180
+        });
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/cigale/run")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let m_dust = json["summary"]["m_dust_msun"]
+            .as_f64()
+            .expect("dl2014 must report finite m_dust_msun");
+        assert!(m_dust > 0.0 && m_dust.is_finite());
+        let ini = json["pcigale_ini"].as_str().unwrap();
+        assert!(ini.contains("[[dl2014]]"));
+        assert!(ini.contains("[[fritz2006]]"));
+        assert!(json["summary"]["energy_balance_rel_err"].as_f64().unwrap() < 1e-3);
+
+        // 2. Reject invalid preset and invalid agn_model with 400 Bad Request
+        for bad_body in [
+            serde_json::json!({ "preset": "nonexistent_galaxy" }),
+            serde_json::json!({ "agn_model": "unknown_torus" }),
+        ] {
+            let bad_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/toolkits/cigale/run")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(bad_body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST, "payload={bad_body}");
+        }
+
+        // 3. POST /api/toolkits/cigale/upstream with a JSON object payload returns honest structured JSON
+        let up_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/cigale/upstream")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "pcigale_ini": ini,
+                            "redshift": 0.80,
+                            "uploaded_rows": []
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let up_bytes = up_resp.into_body().collect().await.unwrap().to_bytes();
+        let up_json: serde_json::Value = serde_json::from_slice(&up_bytes).unwrap();
+        assert_eq!(up_json["toolkit"], "cigale");
+        let mode = up_json["engine_mode"].as_str().unwrap_or("");
+        assert!(
+            matches!(mode, "upstream" | "analytical_preview"),
+            "unexpected engine_mode: {up_json}"
+        );
+        if up_json["ok"] == false {
+            assert_eq!(mode, "analytical_preview");
         }
     }
 
@@ -9364,7 +9584,7 @@ with h5py.File(path, "w") as f:
         let mut state = AppState::new(&ui_dir, &cache_dir);
         state.portals_dir = portals_dir;
 
-        // Pre-populate HF disk cache for /api/hf/cgm/catalog.json
+        // Pre-populate HF disk cache for /api/hf/cgm/catalog.json and a binary /api/hf/cgm/sample.bin
         let hf_path = state
             .cache
             .safe_path(cgs_core::atlas::AtlasScale::Cgm, "catalog.json")
@@ -9372,6 +9592,14 @@ with h5py.File(path, "w") as f:
         state
             .cache
             .write_path_atomic(&hf_path, br#"{"objects":[]}"#)
+            .unwrap();
+        let hf_bin_path = state
+            .cache
+            .safe_path(cgs_core::atlas::AtlasScale::Cgm, "sample.bin")
+            .unwrap();
+        state
+            .cache
+            .write_path_atomic(&hf_bin_path, b"BIN_DATA")
             .unwrap();
 
         let app = build_router(state);
@@ -9482,7 +9710,8 @@ with h5py.File(path, "w") as f:
         );
         assert!(portal_js.headers().get(header::ETAG).is_some());
 
-        // 3. /api/hf/cgm/catalog.json -> Cache-Control: public, max-age=86400
+        // 3. /api/hf/cgm/catalog.json -> Cache-Control: no-cache + ETag + 304;
+        //    binary /api/hf/cgm/sample.bin -> Cache-Control: public, max-age=86400 + ETag
         let hf_resp = app
             .clone()
             .oneshot(
@@ -9499,8 +9728,46 @@ with h5py.File(path, "w") as f:
                 .headers()
                 .get(header::CACHE_CONTROL)
                 .and_then(|v| v.to_str().ok()),
+            Some("no-cache")
+        );
+        let hf_etag = hf_resp
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .expect("HF JSON response must include ETag")
+            .to_string();
+        let hf_304 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/hf/cgm/catalog.json")
+                    .header(header::IF_NONE_MATCH, &hf_etag)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hf_304.status(), StatusCode::NOT_MODIFIED);
+
+        let hf_bin_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/hf/cgm/sample.bin")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hf_bin_resp.status(), StatusCode::OK);
+        assert_eq!(
+            hf_bin_resp
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
             Some("public, max-age=86400")
         );
+        assert!(hf_bin_resp.headers().get(header::ETAG).is_some());
 
         // 4. All 5 immutable preset/metadata endpoints -> Cache-Control + ETag + 304
         for uri in [
