@@ -102,6 +102,9 @@ jobs:
       - name: Run pytest
         run: python -m pytest -q scripts/tests python/cgs_client/tests scripts/test_cgs_live_client.py
 
+      - name: Verify release readiness invariants
+        run: python3 scripts/verify_release_readiness.py
+
       - name: Astro-3DGS Moment-Conservation Sanity Gate
         run: python3 scripts/benchmark_astro_3dgs.py --counts 2000 --ratios 1 4 16 --grid-size 64 --json-out /tmp/astro3dgs-ci-bench.json
 

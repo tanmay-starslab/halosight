@@ -382,63 +382,92 @@ def _is_interactive_control_selector(selector_group: str) -> bool:
     return False
 
 
+HTML_STYLE_BLOCK_RE = re.compile(r"<style\b[^>]*>(.*?)</style>", re.DOTALL | re.IGNORECASE)
+HTML_HEAD_BLOCK_RE = re.compile(r"<head\b[^>]*>.*?</head>", re.DOTALL | re.IGNORECASE)
+
+
 def _strip_css_comments_keep_lines(text: str) -> str:
     return re.sub(r"/\*.*?\*/", lambda m: "\n" * m.group(0).count("\n"), text, flags=re.DOTALL)
 
 
-def check_target_size(root: Path) -> Tuple[int, List[str]]:
-    """Interactive controls must not declare a fixed height/max-height under 24 px (ui/src and portals/)."""
+def _walk_portal_files(root: Path, exts: Tuple[str, ...]) -> List[Path]:
     files: List[Path] = []
-    ui_src = root / "ui" / "src"
-    if ui_src.is_dir():
-        files.extend(_walk(ui_src, (".css", ".ts")))
     portals_dir = root / "portals"
     if portals_dir.is_dir():
         for dirpath, dirnames, filenames in os.walk(portals_dir):
             dirnames[:] = [d for d in dirnames if d not in ("__tests__", "node_modules", "vendor", "data")]
-            files.extend(Path(dirpath) / f for f in sorted(filenames) if f.endswith(".css"))
+            files.extend(Path(dirpath) / f for f in sorted(filenames) if f.endswith(exts))
+    return files
+
+
+def _check_css_target_size_blob(
+    rel: str,
+    css_text: str,
+    violations: List[str],
+    seen: set[str],
+    base_line: int = 0,
+) -> None:
+    for m in CSS_RULE_RE.finditer(css_text):
+        sel = m.group(1)
+        if not _is_interactive_control_selector(sel):
+            continue
+        bad = _undersized(m.group(2))
+        if bad:
+            line = base_line + css_text.count("\n", 0, m.end(1) - len(sel.lstrip())) + 1
+            msg = f"{rel}:{line}: {sel.strip()[:70]} {bad} < 24px"
+            if msg not in seen:
+                seen.add(msg)
+                violations.append(msg)
+
+
+def _check_inline_target_size(
+    rel: str,
+    text: str,
+    violations: List[str],
+    seen: set[str],
+) -> None:
+    for m in INLINE_BTN_HEIGHT_RE.finditer(text):
+        if float(m.group(1)) < MIN_TARGET_PX:
+            line = text.count("\n", 0, m.start()) + 1
+            msg = f"{rel}:{line}: inline control height {m.group(1)}px < 24px"
+            if msg not in seen:
+                seen.add(msg)
+                violations.append(msg)
+
+
+def check_target_size(root: Path) -> Tuple[int, List[str]]:
+    """Interactive controls must not declare a fixed height/max-height under 24 px (ui/src, ui/index.html, portals/)."""
+    files: List[Path] = []
+    ui_src = root / "ui" / "src"
+    if ui_src.is_dir():
+        files.extend(_walk(ui_src, (".css", ".ts")))
+    ui_index = root / "ui" / "index.html"
+    if ui_index.is_file():
+        files.append(ui_index)
+    files.extend(_walk_portal_files(root, (".css", ".html")))
 
     violations: List[str] = []
     seen: set[str] = set()
     for path in files:
         rel = path.relative_to(root).as_posix()
         raw_text = path.read_text(encoding="utf-8", errors="replace")
-        text = _strip_css_comments_keep_lines(raw_text)
         if path.suffix == ".css":
-            for m in CSS_RULE_RE.finditer(text):
-                sel = m.group(1)
-                if not _is_interactive_control_selector(sel):
-                    continue
-                bad = _undersized(m.group(2))
-                if bad:
-                    line = text.count("\n", 0, m.end(1) - len(sel.lstrip())) + 1
-                    msg = f"{rel}:{line}: {sel.strip()[:70]} {bad} < 24px"
-                    if msg not in seen:
-                        seen.add(msg)
-                        violations.append(msg)
+            text = _strip_css_comments_keep_lines(raw_text)
+            _check_css_target_size_blob(rel, text, violations, seen)
+        elif path.suffix == ".html":
+            _check_inline_target_size(rel, raw_text, violations, seen)
+            for block_m in HTML_STYLE_BLOCK_RE.finditer(raw_text):
+                base_line = raw_text.count("\n", 0, block_m.start(1))
+                css_text = _strip_css_comments_keep_lines(block_m.group(1))
+                _check_css_target_size_blob(rel, css_text, violations, seen, base_line=base_line)
         else:
-            for m in INLINE_BTN_HEIGHT_RE.finditer(text):
-                if float(m.group(1)) < MIN_TARGET_PX:
-                    line = text.count("\n", 0, m.start()) + 1
-                    msg = f"{rel}:{line}: inline control height {m.group(1)}px < 24px"
-                    if msg not in seen:
-                        seen.add(msg)
-                        violations.append(msg)
+            text = _strip_css_comments_keep_lines(raw_text)
+            _check_inline_target_size(rel, text, violations, seen)
             style_spans: List[Tuple[int, int]] = []
             for block_m in TS_STYLE_BLOCK_RE.finditer(text):
                 style_spans.append((block_m.start(1), block_m.end(1)))
                 base_line = text.count("\n", 0, block_m.start(1))
-                for rule_m in CSS_RULE_RE.finditer(block_m.group(1)):
-                    sel = rule_m.group(1)
-                    if not _is_interactive_control_selector(sel):
-                        continue
-                    bad = _undersized(rule_m.group(2))
-                    if bad:
-                        line = base_line + block_m.group(1).count("\n", 0, rule_m.end(1) - len(sel.lstrip())) + 1
-                        msg = f"{rel}:{line}: {sel.strip()[:70]} {bad} < 24px"
-                        if msg not in seen:
-                            seen.add(msg)
-                            violations.append(msg)
+                _check_css_target_size_blob(rel, block_m.group(1), violations, seen, base_line=base_line)
             for m in TS_CONTROL_RULE_RE.finditer(text):
                 if any(s <= m.start() < e for s, e in style_spans):
                     continue
@@ -563,7 +592,7 @@ def _check_css_contrast_blob(
         fg_val = fg_m.group(1).strip() if fg_m else None
         bg_val = bg_m.group(1).strip() if bg_m else None
         if fg_val or bg_val:
-            line = base_line + css_text.count("\n", 0, m.start()) + 1
+            line = base_line + css_text.count("\n", 0, m.end(1) - len(m.group(1).lstrip())) + 1
             rules.append((line, sel, fg_val, bg_val))
 
     light_overrides: dict[str, Tuple[str | None, str | None]] = {}
@@ -623,23 +652,61 @@ def check_hex_text_contrast(root: Path) -> Tuple[int, List[str]]:
     ui_src = root / "ui" / "src"
     if ui_src.is_dir():
         files.extend(_walk(ui_src, (".ts",)))
-    portals_dir = root / "portals"
-    if portals_dir.is_dir():
-        for dirpath, dirnames, filenames in os.walk(portals_dir):
-            dirnames[:] = [d for d in dirnames if d not in ("__tests__", "node_modules", "vendor", "data")]
-            files.extend(Path(dirpath) / f for f in sorted(filenames) if f.endswith(".css"))
+    ui_index = root / "ui" / "index.html"
+    if ui_index.is_file():
+        files.append(ui_index)
+    files.extend(_walk_portal_files(root, (".css", ".html")))
 
     inline_style_re = re.compile(r"""style=["']([^"']+)["']""")
     inline_fg_re = re.compile(r"(?<![\w-])color\s*:\s*([^;\"']+)")
     inline_bg_re = re.compile(r"(?<![\w-])background(?:-color)?\s*:\s*([^;\"']+)")
 
+    def _scan_inline_contrast(
+        rel: str,
+        raw_text: str,
+        dark_vmap: dict[str, str],
+        light_vmap: dict[str, str],
+    ) -> None:
+        for st_m in inline_style_re.finditer(raw_text):
+            decl = st_m.group(1)
+            fg_m, bg_m = inline_fg_re.search(decl), inline_bg_re.search(decl)
+            if not (fg_m and bg_m):
+                continue
+            line = raw_text.count("\n", 0, st_m.start()) + 1
+            for theme_name, vmap in (("dark", dark_vmap), ("light", light_vmap)):
+                fg_rgb = _parse_rgb_color(fg_m.group(1), vmap)
+                bg_rgb = _parse_rgb_color(bg_m.group(1), vmap)
+                if fg_rgb is not None and bg_rgb is not None:
+                    ratio = contrast_ratio(fg_rgb, bg_rgb)
+                    if ratio < 4.5:
+                        violations.append(
+                            f"{rel}:{line}: [{theme_name}] inline style {fg_m.group(1).strip()} on {bg_m.group(1).strip()} is {ratio:.2f}:1 < 4.5:1"
+                        )
+
     violations: List[str] = []
     for path in sorted(set(files)):
         rel = path.relative_to(root).as_posix()
-        text = _strip_css_comments_keep_lines(path.read_text(encoding="utf-8", errors="replace"))
+        raw_text = path.read_text(encoding="utf-8", errors="replace")
         if path.suffix == ".css":
+            text = _strip_css_comments_keep_lines(raw_text)
             violations.extend(_check_css_contrast_blob(rel, text, base_dark_vars, base_light_vars))
+        elif path.suffix == ".html":
+            file_dark = dict(base_dark_vars)
+            file_light = dict(base_light_vars)
+            for block_m in HTML_STYLE_BLOCK_RE.finditer(raw_text):
+                base_line = raw_text.count("\n", 0, block_m.start(1))
+                css_text = _strip_css_comments_keep_lines(block_m.group(1))
+                local_dark, local_light = _extract_theme_vars(css_text)
+                file_dark.update(local_dark)
+                file_light.update(local_light)
+                violations.extend(
+                    _check_css_contrast_blob(
+                        rel, css_text, file_dark, file_light, base_line=base_line
+                    )
+                )
+            _scan_inline_contrast(rel, raw_text, file_dark, file_light)
         else:
+            text = _strip_css_comments_keep_lines(raw_text)
             for block_m in TS_STYLE_BLOCK_RE.finditer(text):
                 base_line = text.count("\n", 0, block_m.start(1))
                 violations.extend(
@@ -647,21 +714,7 @@ def check_hex_text_contrast(root: Path) -> Tuple[int, List[str]]:
                         rel, block_m.group(1), base_dark_vars, base_light_vars, base_line=base_line
                     )
                 )
-            for st_m in inline_style_re.finditer(text):
-                decl = st_m.group(1)
-                fg_m, bg_m = inline_fg_re.search(decl), inline_bg_re.search(decl)
-                if not (fg_m and bg_m):
-                    continue
-                line = text.count("\n", 0, st_m.start()) + 1
-                for theme_name, vmap in (("dark", base_dark_vars), ("light", base_light_vars)):
-                    fg_rgb = _parse_rgb_color(fg_m.group(1), vmap)
-                    bg_rgb = _parse_rgb_color(bg_m.group(1), vmap)
-                    if fg_rgb is not None and bg_rgb is not None:
-                        ratio = contrast_ratio(fg_rgb, bg_rgb)
-                        if ratio < 4.5:
-                            violations.append(
-                                f"{rel}:{line}: [{theme_name}] inline style {fg_m.group(1).strip()} on {bg_m.group(1).strip()} is {ratio:.2f}:1 < 4.5:1"
-                            )
+            _scan_inline_contrast(rel, text, base_dark_vars, base_light_vars)
     return len(set(files)), violations
 
 
@@ -822,13 +875,19 @@ def check_single_tooltip_system(root: Path) -> Tuple[int, List[str]]:
         checked += 1
         rel = path.relative_to(root).as_posix()
         text = path.read_text(encoding="utf-8", errors="replace")
-        lines = text.splitlines()
+        # A document <title> inside an HTML <head>...</head> is not a tooltip; preserve line offsets.
+        scan_text = (
+            HTML_HEAD_BLOCK_RE.sub(lambda m: "\n" * m.group(0).count("\n"), text)
+            if path.suffix == ".html"
+            else text
+        )
+        lines = scan_text.splitlines()
         for lineno, line in enumerate(lines, 1):
             if PSEUDO_TOOLTIP_RE.search(line):
                 violations.append(f"{rel}:{lineno}: CSS attr() pseudo-tooltip duplicates the unified tooltip")
-            # a document <title> inside a generated HTML page's <head> is not a tooltip
+            # A document <title> inside a JS/TS `<head>...` template literal is not a tooltip
             in_head = any("<head" in prev or "<meta" in prev for prev in lines[max(0, lineno - 6):lineno - 1])
-            if path.suffix != ".html" and SVG_TITLE_RE.search(line) and not in_head:
+            if SVG_TITLE_RE.search(line) and not in_head:
                 violations.append(f"{rel}:{lineno}: SVG <title> shows a native tooltip; use data-tooltip on the control")
     return checked, violations
 
