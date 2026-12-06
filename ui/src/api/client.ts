@@ -157,6 +157,17 @@ function linearSortedQuantileLocal(sorted: number[], q: number): number {
   return sorted[lo] + (pos - lo) * (sorted[hi] - sorted[lo]);
 }
 
+function censoredSortedQuantileLocal(sorted: number[], q: number): number | null {
+  if (sorted.length === 0) return null;
+  const pos = Math.max(0, Math.min(1, q)) * (sorted.length - 1);
+  const lo = sorted[Math.floor(pos)];
+  return Number.isFinite(lo) ? linearSortedQuantileLocal(sorted, q) : null;
+}
+
+function cmpNumAscLocal(a: number, b: number): number {
+  return a === b ? 0 : a < b ? -1 : 1;
+}
+
 function mannWhitneyMinorVsMajorLocal(
   minor: number[],
   major: number[],
@@ -168,14 +179,19 @@ function mannWhitneyMinorVsMajorLocal(
   const combined: Array<{ v: number; isMinor: boolean }> = [];
   for (const v of minor) combined.push({ v, isMinor: true });
   for (const v of major) combined.push({ v, isMinor: false });
-  combined.sort((a, b) => a.v - b.v);
+  combined.sort((a, b) => cmpNumAscLocal(a.v, b.v));
 
   let rankSumMinor = 0;
   let tieTerm = 0;
   let i = 0;
   while (i < nTotal) {
     let j = i + 1;
-    while (j < nTotal && Math.abs(combined[j].v - combined[i].v) <= 1e-12) j++;
+    while (
+      j < nTotal &&
+      (combined[j].v === combined[i].v || Math.abs(combined[j].v - combined[i].v) <= 1e-12)
+    ) {
+      j++;
+    }
     const avgRank = 0.5 * (i + 1 + j);
     const runLen = j - i;
     if (runLen > 1) tieTerm += runLen * runLen * runLen - runLen;
@@ -213,7 +229,8 @@ export function computeAzimuthalProfileLocal(
   for (let i = 0; i < nPairs; i++) {
     const az = azDeg[i];
     const ln = logN[i];
-    if (Number.isFinite(az) && Number.isFinite(ln)) {
+    // Retain zero-column sightlines encoded as -Infinity as non-detections
+    if (Number.isFinite(az) && (Number.isFinite(ln) || ln === -Infinity)) {
       folded.push([foldAzimuthDeg(az), ln]);
     }
   }
@@ -236,16 +253,16 @@ export function computeAzimuthalProfileLocal(
     }
     const nRays = vals.length;
     if (nRays > 0) {
-      vals.sort((a, bVal) => a - bVal);
+      vals.sort(cmpNumAscLocal);
       const [lo, hi] = wilsonCi68Local(nDet, nRays);
       bins.push({
         phi_lo: phiLo,
         phi_hi: phiHi,
         n_rays: nRays,
         n_detected: nDet,
-        median_log_n: linearSortedQuantileLocal(vals, 0.5),
-        p25_log_n: linearSortedQuantileLocal(vals, 0.25),
-        p75_log_n: linearSortedQuantileLocal(vals, 0.75),
+        median_log_n: censoredSortedQuantileLocal(vals, 0.5),
+        p25_log_n: censoredSortedQuantileLocal(vals, 0.25),
+        p75_log_n: censoredSortedQuantileLocal(vals, 0.75),
         fc: nDet / nRays,
         fc_lo68: lo,
         fc_hi68: hi,
@@ -285,8 +302,8 @@ export function computeAzimuthalProfileLocal(
   let majorLo = 0;
   let majorHi = 0;
   if (majorVals.length > 0) {
-    const s = [...majorVals].sort((a, b) => a - b);
-    majorMedian = linearSortedQuantileLocal(s, 0.5);
+    const s = [...majorVals].sort(cmpNumAscLocal);
+    majorMedian = censoredSortedQuantileLocal(s, 0.5);
     majorFc = majorDet / majorVals.length;
     [majorLo, majorHi] = wilsonCi68Local(majorDet, majorVals.length);
   }
@@ -296,8 +313,8 @@ export function computeAzimuthalProfileLocal(
   let minorLo = 0;
   let minorHi = 0;
   if (minorVals.length > 0) {
-    const s = [...minorVals].sort((a, b) => a - b);
-    minorMedian = linearSortedQuantileLocal(s, 0.5);
+    const s = [...minorVals].sort(cmpNumAscLocal);
+    minorMedian = censoredSortedQuantileLocal(s, 0.5);
     minorFc = minorDet / minorVals.length;
     [minorLo, minorHi] = wilsonCi68Local(minorDet, minorVals.length);
   }

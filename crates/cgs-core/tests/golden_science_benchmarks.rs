@@ -21,6 +21,9 @@ use cgs_core::ionization::{
     all_16_ion_densities_with_elements, ion_fraction_cloudy_with_model, ElementMassFractions,
     IonId, IonizationModel,
 };
+use cgs_core::kinematics::{
+    compute_cog_curves, compute_kinematics, compute_windowed_kinematics, curve_of_growth_ew_ma,
+};
 use cgs_core::snapshot::{
     ElementAbundances, GasSnapshot, SimFormat, SnapshotMeta, CGS1_FLAG_ELEMENT_ABUNDANCES,
 };
@@ -1046,4 +1049,61 @@ fn regression_cgs1_v4_element_abundances_and_fire2_schema_detection() {
     assert!((el.fe_frac[0] - 7e-4).abs() < 1e-6);
     assert_ne!(snap.cgs1_v3_flags() & cgs_core::snapshot::CGS1_FLAG_H_MASS_FRACTION, 0);
     assert_eq!(el.h_frac, vec![0.74, 0.70]);
+}
+
+#[test]
+fn golden_kinematics_windowed_aod_and_three_regime_cog_parity() {
+    // Pin kinematics::compute_kinematics, compute_windowed_kinematics, curve_of_growth_ew_ma,
+    // and compute_cog_curves across linear, flat/saturated, and damped Voigt regimes against
+    // direct Voigt synthesis (HI Ly-alpha 1215.6701 A).
+    let lambda0_a = 1215.6701;
+    let f_osc = 0.4164;
+    let gamma_s = 6.265e8;
+    let b_kms = 25.0;
+
+    // 1. Linear regime (log N = 12.5): AOD N_a, EW, centroid, and CoG must agree within 0.5%.
+    let vel: Vec<f64> = (-300..=300).map(|i| i as f64 * 0.5).collect();
+    let n_lin = 10.0_f64.powf(12.5);
+    let (_tau_lin, flux_lin) = synth_single_voigt(&vel, 12.0, n_lin, b_kms, lambda0_a, f_osc, gamma_s);
+    let kin_lin = compute_kinematics(&vel, &flux_lin, lambda0_a, f_osc, 50.0);
+    let cog_lin = curve_of_growth_ew_ma(12.5, b_kms, lambda0_a, f_osc, gamma_s);
+    assert_rel_close("Kinematics linear EW vs CoG", kin_lin.ew_ma, cog_lin, 0.005);
+    assert_rel_close("Kinematics linear AOD N", 10.0_f64.powf(kin_lin.log_n_aod), n_lin, 0.005);
+    assert!((kin_lin.v_centroid_kms - 12.0).abs() < 0.05);
+    assert!(kin_lin.v05_kms < kin_lin.v95_kms);
+    assert!(!kin_lin.saturated);
+
+    // Windowed kinematics spanning the trough recovers full EW & N_AOD to <0.5%
+    let win_lin = compute_windowed_kinematics(&vel, &flux_lin, -80.0, 100.0, lambda0_a, f_osc, 50.0, None);
+    assert_rel_close("Windowed linear EW vs full", win_lin.ew_ma, kin_lin.ew_ma, 0.005);
+    assert_rel_close("Windowed linear AOD N", 10.0_f64.powf(win_lin.log_n_aod), n_lin, 0.005);
+
+    // 2. Flat/saturated regime (log N = 15.5): EW matches CoG, saturated == true, AOD < true N
+    let n_flat = 10.0_f64.powf(15.5);
+    let (_tau_flat, flux_flat) = synth_single_voigt(&vel, 0.0, n_flat, b_kms, lambda0_a, f_osc, gamma_s);
+    let kin_flat = compute_kinematics(&vel, &flux_flat, lambda0_a, f_osc, 50.0);
+    let cog_flat = curve_of_growth_ew_ma(15.5, b_kms, lambda0_a, f_osc, gamma_s);
+    assert_rel_close("Kinematics flat EW vs CoG", kin_flat.ew_ma, cog_flat, 0.005);
+    assert!(kin_flat.saturated);
+    assert!(kin_flat.log_n_aod < 15.5, "saturated AOD must be a lower limit");
+
+    // 3. Damped regime (log N = 20.0): wide Lorentzian wings, EW matches CoG within 1%
+    let vel_dla: Vec<f64> = (-10000..=10000).map(|i| i as f64 * 4.0).collect();
+    let n_dla = 10.0_f64.powf(20.0);
+    let (_tau_dla, flux_dla) = synth_single_voigt(&vel_dla, 0.0, n_dla, b_kms, lambda0_a, f_osc, gamma_s);
+    let kin_dla = compute_kinematics(&vel_dla, &flux_dla, lambda0_a, f_osc, 50.0);
+    let cog_dla = curve_of_growth_ew_ma(20.0, b_kms, lambda0_a, f_osc, gamma_s);
+    assert_rel_close("Kinematics DLA EW vs CoG", kin_dla.ew_ma, cog_dla, 0.01);
+
+    // 4. compute_cog_curves returns strictly increasing EW across [11.5, 21.5] matching curve_of_growth_ew_ma
+    let cog_resp = compute_cog_curves("HI", &[25.0]).expect("HI CoG curves");
+    assert_eq!(cog_resp.curves.len(), 1);
+    let curve = &cog_resp.curves[0];
+    assert!(curve.ew_ma.windows(2).all(|w| w[1] > w[0]));
+    let idx_155 = cog_resp
+        .log_n_grid
+        .iter()
+        .position(|&x| (x - 15.5).abs() < 1e-6)
+        .expect("15.5 must be on default CoG grid");
+    assert_rel_close("compute_cog_curves(HI, 15.5)", curve.ew_ma[idx_155], cog_flat, 1e-9);
 }

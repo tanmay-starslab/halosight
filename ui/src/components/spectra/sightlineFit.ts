@@ -7,7 +7,7 @@
  * spectrum the pane shows, derives the website's quality flags and writes the CSV export.
  */
 import { API_BASE } from '../../api/coreClient';
-import { getIonAtomicLine, snrPerPixel } from '../../lib/kinematics';
+import { AOD_CONST, getIonAtomicLine, snrPerPixel } from '../../lib/kinematics';
 import type { IonSpectrum } from '../../types';
 
 /** Flag bits: values as fit.js / tngsight.vpfit FLAGS, plus CAP for "hit the component limit". */
@@ -17,8 +17,6 @@ const SAT_FLUX = 0.05;
 const SAT_TAU0 = 5;
 const DAMPED_LOGN = 19;
 const LOOSE_DEX = 1;
-// Savage & Sembach (1991): N_a = 3.768e14 / (f lambda[A]) * integral tau_a dv [km/s], cm^-2.
-const AOD_CONST = 3.768e14;
 const CHI2NU_POOR = 2;
 const BOUND_TOL = 1e-3;
 // cgs-core voigt_fit LOG_N_MIN/MAX and B_KMS_MIN/MAX: the LM box limits.
