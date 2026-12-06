@@ -9538,10 +9538,17 @@ with h5py.File(path, "w") as f:
             .expect("Set-Cookie header")
             .to_string();
         let cookie_pair = set_cookie.split(';').next().unwrap().trim().to_string();
-        assert_eq!(cookie_pair, "cgs_token=tok-r6-live");
+        assert!(
+            cookie_pair.starts_with("cgs_token=cgs_embed_"),
+            "embed handoff must mint a scoped session cookie, got {cookie_pair}"
+        );
+        assert!(
+            !cookie_pair.contains("tok-r6-live"),
+            "embed handoff must never mint raw CGS_AUTH_TOKEN, got {cookie_pair}"
+        );
 
-        // WebSocket upgrade request to /ws/live carrying ONLY Cookie: cgs_token=tok-r6-live
-        // must NOT be rejected with 401.
+        // WebSocket upgrade request to /ws/live carrying ONLY the scoped embed Cookie
+        // must NOT be rejected with 401 when CGS_LIVE_TOKEN matches CGS_AUTH_TOKEN.
         let ws_ok = app
             .clone()
             .oneshot(
