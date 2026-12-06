@@ -10,7 +10,12 @@ import {
   type Ds9RegionFrame,
   type Ds9RegionItem,
 } from '../lib/ds9Regions';
-import { Observatory2DInspector } from '../components/Observatory2DInspector';
+import { Observatory2DInspector, type Map2DDescriptor } from '../components/Observatory2DInspector';
+import {
+  exportDs9Regions,
+  parseDs9Regions,
+  type WcsParams,
+} from '../lib/fitsObservatoryMath';
 
 function createMockTimers() {
   let nextId = 1;
@@ -414,5 +419,132 @@ describe('DS9 Frame Blink Controller & Cleanup', () => {
       'utf8',
     );
     assert.ok(fitsWsSrc.includes('onBlinkStep:'), 'FitsWorkspace must wire onBlinkStep to real frame switching');
+  });
+
+  it('round-trips slit color, label, and exclude metadata across image, physical, and fk5 frames in Observatory2DInspector', async () => {
+    const { withDom } = await import('../test/domHarness');
+    await withDom(async () => {
+      const wcs: WcsParams = {
+        projection: 'TAN',
+        crpix1: 32.5,
+        crpix2: 32.5,
+        crval1: 185.47875,
+        crval2: 4.47364,
+        cdelt1: -0.2 / 3600,
+        cdelt2: 0.2 / 3600,
+      };
+      const map: Map2DDescriptor = {
+        values: new Float32Array(64 * 64).fill(1),
+        width: 64,
+        height: 64,
+        yUp: true,
+        unit: 'flux',
+        label: 'MUSE H-alpha',
+        halfExtentKpc: 6.4,
+        redshift: 0.05,
+        wcs,
+      };
+
+      const insp = new Observatory2DInspector({
+        scopeId: 'test-ds9-slit-rt',
+        enablePvSlit: false,
+        isHostOpen: () => true,
+        getActiveMap: () => map,
+        onRedraw: () => {},
+      });
+
+      try {
+        for (const frame of ['image', 'physical', 'fk5', 'icrs'] as const) {
+          insp.clearRegions();
+          insp.addRegion({
+            kind: 'slit',
+            x0: 12.5,
+            y0: 20.5,
+            x1: 50.5,
+            y1: 42.5,
+            width_px: 4.5,
+            color: 'cyan',
+            label: 'MajorAxis',
+            exclude: true,
+          });
+          insp.addRegion({
+            kind: 'circle',
+            cx: 32.5,
+            cy: 32.5,
+            r: 8.0,
+            color: 'yellow',
+            label: 'Nucleus',
+            exclude: true,
+          });
+
+          const internals = insp as unknown as {
+            ds9CoordFrame: string;
+            ds9Textarea: HTMLTextAreaElement;
+            refreshDs9ExportText: () => void;
+          };
+          internals.ds9CoordFrame = frame;
+          internals.refreshDs9ExportText();
+          const exported = internals.ds9Textarea.value;
+
+          assert.ok(exported.includes(`\n${frame}\n`), `${frame}: header must declare frame`);
+          assert.ok(exported.includes('-line('), `${frame}: excluded slit must retain '-' prefix`);
+          assert.ok(exported.includes('color=cyan'), `${frame}: slit color must survive export`);
+          assert.ok(exported.includes('text={MajorAxis}'), `${frame}: slit label must survive export`);
+          assert.ok(exported.includes('-circle('), `${frame}: excluded circle must retain '-' prefix`);
+
+          const ok = insp.importDs9Text(exported, { notify: false });
+          assert.equal(ok, true, `${frame}: re-import of exported DS9 text must succeed`);
+          const got = insp.getRegions();
+          assert.equal(got.length, 2, `${frame}: must recover both regions`);
+
+          const gotSlit = got[0];
+          assert.equal(gotSlit.kind, 'slit');
+          if (gotSlit.kind === 'slit') {
+            assert.ok(Math.abs(gotSlit.x0 - 12.5) < 0.05, `${frame}: slit x0 mismatch ${gotSlit.x0}`);
+            assert.ok(Math.abs(gotSlit.y0 - 20.5) < 0.05, `${frame}: slit y0 mismatch ${gotSlit.y0}`);
+            assert.ok(Math.abs(gotSlit.x1 - 50.5) < 0.05, `${frame}: slit x1 mismatch ${gotSlit.x1}`);
+            assert.ok(Math.abs(gotSlit.y1 - 42.5) < 0.05, `${frame}: slit y1 mismatch ${gotSlit.y1}`);
+            assert.ok(Math.abs(gotSlit.width_px - 4.5) < 0.05, `${frame}: slit width mismatch ${gotSlit.width_px}`);
+            assert.equal(gotSlit.color, 'cyan');
+            assert.equal(gotSlit.label, 'MajorAxis');
+            assert.equal(gotSlit.exclude, true);
+          }
+
+          const gotCircle = got[1];
+          assert.equal(gotCircle.kind, 'circle');
+          assert.equal(gotCircle.color, 'yellow');
+          assert.equal(gotCircle.label, 'Nucleus');
+          assert.equal(gotCircle.exclude, true);
+        }
+
+        // Direct fitsObservatoryMath parseDs9Regions / exportDs9Regions exclude parity
+        const directText = exportDs9Regions(
+          [
+            {
+              kind: 'slit',
+              x0: 10,
+              y0: 15,
+              x1: 40,
+              y1: 35,
+              width_px: 3,
+              color: 'magenta',
+              label: 'Outflow',
+              exclude: true,
+            },
+          ],
+          { frame: 'fk5', wcs },
+        );
+        assert.ok(directText.includes('-line('));
+        const parsedDirect = parseDs9Regions(directText, wcs);
+        assert.equal(parsedDirect.regions.length, 1);
+        const slitDirect = parsedDirect.regions[0];
+        assert.equal(slitDirect.kind, 'slit');
+        assert.equal(slitDirect.exclude, true);
+        assert.equal(slitDirect.color, 'magenta');
+        assert.equal(slitDirect.label, 'Outflow');
+      } finally {
+        insp.destroy();
+      }
+    });
   });
 });

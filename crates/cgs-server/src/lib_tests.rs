@@ -8930,8 +8930,11 @@ with h5py.File(path, "w") as f:
         let raw_status = cgs_core::cloudy_toolkit::CloudyExternalBridgeStatus {
             available: true,
             binary_path: Some("/home/researcher/cloudy/c23.01/source/cloudy.exe".to_string()),
-            engine_mode: "Native Rust, CLOUDY detected".to_string(),
+            engine_mode: "Analytical Preview (CLOUDY detected)".to_string(),
             install_hint: "hint".to_string(),
+            upstream_executed: false,
+            upstream_version: None,
+            upstream_note: None,
         };
         let redacted = crate::redact_cloudy_bridge_status(raw_status);
         assert!(redacted.available);
@@ -8961,6 +8964,118 @@ with h5py.File(path, "w") as f:
             run_json["external_bridge"]["binary_path"].is_null(),
             "POST /api/toolkits/cloudy/run must redact external_bridge.binary_path"
         );
+    }
+
+    #[tokio::test]
+    async fn test_cloudy_exe_status_detection_and_prefer_upstream_execution() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            struct EnvRestore(Option<std::ffi::OsString>);
+            impl Drop for EnvRestore {
+                fn drop(&mut self) {
+                    if let Some(ref old) = self.0 {
+                        std::env::set_var("CLOUDY_EXE", old);
+                    } else {
+                        std::env::remove_var("CLOUDY_EXE");
+                    }
+                }
+            }
+
+            struct DirCleanup(std::path::PathBuf);
+            impl Drop for DirCleanup {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_dir_all(&self.0);
+                }
+            }
+            let tmp_path = std::env::temp_dir().join(format!(
+                "cgs_cloudy_mock_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&tmp_path);
+            std::fs::create_dir_all(&tmp_path).unwrap();
+            let _dir_cleanup = DirCleanup(tmp_path.clone());
+            let mock_bin = tmp_path.join("cloudy");
+            std::fs::write(
+                &mock_bin,
+                "#!/usr/bin/env bash\nset -euo pipefail\ncat > halosight_cloudy.ovr <<'EOF'\n#depth\tTe\tHtot\thden\teden\n1.0e18\t14500.0\t1.0e-25\t1.0e-3\t1.08e-3\n2.0e18\t15500.0\t1.0e-25\t1.0e-3\t1.12e-3\nEOF\ncat > halosight_cloudy.cool <<'EOF'\n#depth\tTemp\tHtot\tCtot\n1.0e18\t14500.0\t2.0e-29\t5.0e-29\nEOF\n",
+            )
+            .unwrap();
+            let mut perms = std::fs::metadata(&mock_bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&mock_bin, perms).unwrap();
+
+            let _restore = EnvRestore(std::env::var_os("CLOUDY_EXE"));
+            std::env::set_var("CLOUDY_EXE", &mock_bin);
+
+            let app = build_router(AppState::new(
+                "ui/dist",
+                "/tmp/cgs-server-test-cache-cloudy-exe-e2e",
+            ));
+
+            // 1. /api/toolkits/cloudy/status immediately reflects CLOUDY_EXE (no stale 60s cache)
+            //    and redacts binary_path
+            let st_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri("/api/toolkits/cloudy/status")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(st_resp.status(), StatusCode::OK);
+            let st_json: serde_json::Value = serde_json::from_slice(
+                &st_resp.into_body().collect().await.unwrap().to_bytes(),
+            )
+            .unwrap();
+            assert_eq!(st_json["available"].as_bool(), Some(true));
+            assert!(st_json["binary_path"].is_null());
+
+            // 2. /api/toolkits/cloudy/run with prefer_upstream=true executes mock CLOUDY and parses outputs
+            let run_resp = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/toolkits/cloudy/run")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "sed": "fg11",
+                                "log_nh": -3.0,
+                                "prefer_upstream": true
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(run_resp.status(), StatusCode::OK);
+            let run_json: serde_json::Value = serde_json::from_slice(
+                &run_resp.into_body().collect().await.unwrap().to_bytes(),
+            )
+            .unwrap();
+            assert_eq!(run_json["external_bridge"]["available"].as_bool(), Some(true));
+            assert_eq!(
+                run_json["external_bridge"]["upstream_executed"].as_bool(),
+                Some(true)
+            );
+            assert!(run_json["external_bridge"]["binary_path"].is_null());
+            let log_t_eq = run_json["log_t_eq"].as_f64().unwrap();
+            assert!(
+                (log_t_eq - 15000.0_f64.log10()).abs() < 1e-3,
+                "expected log_t_eq from mock .ovr (~4.176), got {log_t_eq}"
+            );
+            let xe = run_json["electron_fraction_eval"].as_f64().unwrap();
+            assert!(
+                (xe - 1.10).abs() < 1e-3,
+                "expected electron_fraction_eval from mock .ovr (~1.10), got {xe}"
+            );
+        }
     }
 
     #[tokio::test]

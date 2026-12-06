@@ -478,6 +478,133 @@ def test_parse_cloudy_outputs_uses_pycloudy_when_installed(tmp_path: Path, monke
     assert len(parsed["emergent_spectrum"]) == 3
 
 
+def test_cloudy_hm12_deck_omits_conflicting_ionization_parameter() -> None:
+    deck_default = worker.generate_deck(
+        {"engine": "cloudy", "radiation_field": "hm12", "redshift": 1.0}
+    )["deck_text"]
+    assert "table HM12 redshift 1.000" in deck_default
+    assert "ionization parameter" not in deck_default
+
+    deck_scaled = worker.generate_deck(
+        {"engine": "cloudy", "radiation_field": "hm12", "redshift": 1.0, "log_u": -1.5, "log_hden": -3.0}
+    )["deck_text"]
+    assert "table HM12 redshift 1.000 factor=" in deck_scaled
+    assert "ionization parameter" not in deck_scaled
+
+    # Non-HM12 SEDs still emit ionization parameter
+    deck_fg20 = worker.generate_deck(
+        {"engine": "cloudy", "radiation_field": "fg20", "redshift": 1.0, "log_u": -1.5}
+    )["deck_text"]
+    assert "ionization parameter -1.500 log" in deck_fg20
+
+
+def test_cloudy_real_execution_parses_all_outputs_with_model_name_prefix(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Mock a real CLOUDY binary run with custom model_name and verify prefix matching,
+    real coolant split, line_ratios, ionization_fractions, emergent_spectrum, and summary cooling."""
+    model_name = "cgm_custom_prefix"
+    captured_cmd: list[str] = []
+
+    def fake_subprocess(cmd: list[str], cwd: str, timeout: float):
+        captured_cmd.extend(cmd)
+        tmp = Path(cwd)
+        assert (tmp / f"{model_name}.in").is_file()
+        (tmp / f"{model_name}.ovr").write_text(
+            "#depth\tTe\tHtot\thden\teden\n"
+            "1.0e18\t12000.0\t5.0e-23\t1.0e-2\t1.1e-2\n"
+            "2.0e18\t12500.0\t4.8e-23\t1.0e-2\t1.1e-2\n",
+            encoding="utf-8",
+        )
+        # Real coolant breakdown: 20% H 1, 80% O 3 (must NOT be hardcoded 55%/45%)
+        (tmp / f"{model_name}.cool").write_text(
+            "#depth\tTemp\tHtot\tCtot\tcoolant1\tfrac1\tcoolant2\tfrac2\n"
+            "1.0e18\t12000.0\t5.0e-23\t6.0e-23\tH  1\t0.20\tO  3\t0.80\n"
+            "2.0e18\t12500.0\t4.8e-23\t5.5e-23\tH  1\t0.25\tO  3\t0.75\n",
+            encoding="utf-8",
+        )
+        (tmp / f"{model_name}.con").write_text(
+            "#cont\tincid\ttrans\tdiff\tnet\tref\ttotal\n"
+            "1216.0\t1.0\t0.5\t0.2\t0.7\t0.1\t0.8\n"
+            "5007.0\t2.0\t1.5\t0.4\t1.9\t0.1\t2.0\n"
+            "10000.0\t1.2\t1.0\t0.1\t1.1\t0.0\t1.1\n",
+            encoding="utf-8",
+        )
+        (tmp / f"{model_name}.hyd").write_text(
+            "#depth\tH1\tH2\n1.0e18\t0.05\t0.95\n",
+            encoding="utf-8",
+        )
+        (tmp / f"{model_name}.oxy").write_text(
+            "#depth\tO1\tO2\tO3\tO4\tO5\tO6\n1.0e18\t0.0\t0.1\t0.65\t0.1\t0.05\t0.10\n",
+            encoding="utf-8",
+        )
+        (tmp / f"{model_name}.lin").write_text(
+            "#depth\tH  1 4861.33A\tO  3 5006.84A\tN  2 6583.45A\n"
+            "1.0e18\t1.0e-21\t4.5e-21\t0.3e-21\n",
+            encoding="utf-8",
+        )
+        return 0, "Cloudy OK", ""
+
+    monkeypatch.setattr(worker, "_find_binary", lambda *_a, **_k: (True, "/usr/local/bin/cloudy", "cloudy"))
+    monkeypatch.setattr(worker, "_probe_binary_version", lambda *_a, **_k: "c23.01")
+    monkeypatch.setattr(worker, "_run_isolated_subprocess", fake_subprocess)
+
+    res = worker.run_pipeline(
+        {
+            "engine": "cloudy",
+            "prefer_upstream": True,
+            "params": {
+                "engine": "cloudy",
+                "model_name": model_name,
+                "radiation_field": "hm12",
+                "log_hden": -2.0,
+                "log_z_solar": -0.3,
+                "redshift": 0.5,
+            },
+        }
+    )
+    assert captured_cmd == ["/usr/local/bin/cloudy", "-r", model_name]
+    assert res["engine_mode"] == "upstream"
+    assert res["summary"]["equilibrium_temp_k"] == pytest.approx(12250.0, rel=1e-3)
+    assert res["summary"]["total_cooling_erg_cm3_s"] == pytest.approx(6.0e-23, rel=0.15)
+    assert len(res["cooling_curve"]) == 2
+    # Verify real 20%/80% coolant split rather than hardcoded 55%/45%
+    c0 = res["cooling_curve"][0]
+    assert c0["log_lambda_metals"] > c0["log_lambda_h_he"]
+    assert c0["log_lambda_h_he"] == pytest.approx(-22.9208, abs=0.01)
+    assert c0["log_lambda_metals"] == pytest.approx(-22.3188, abs=0.01)
+    assert len(res["ionization_fractions"]) == 4
+    assert len(res["line_ratios"]) == 3
+    o3_line = next(r for r in res["line_ratios"] if "5006.84" in r["line_id"])
+    assert o3_line["flux_over_hb"] == pytest.approx(4.5, rel=1e-3)
+    assert len(res["emergent_spectrum"]) == 3
+    steps = {s["step"]: s["engine_mode"] for s in res["engine_steps"]}
+    assert steps == {
+        "cooling_curve": "upstream",
+        "ionization_fractions": "upstream",
+        "line_ratios": "upstream",
+        "emergent_spectrum": "upstream",
+    }
+
+
+def test_cloudy_real_execution_empty_outputs_stays_builtin_preview(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(worker, "_find_binary", lambda *_a, **_k: (True, "/usr/local/bin/cloudy", "cloudy"))
+    monkeypatch.setattr(worker, "_probe_binary_version", lambda *_a, **_k: "c23.01")
+    monkeypatch.setattr(worker, "_run_isolated_subprocess", lambda *_a, **_k: (0, "empty", ""))
+
+    res = worker.run_pipeline(
+        {
+            "engine": "cloudy",
+            "prefer_upstream": True,
+            "params": {"engine": "cloudy", "model_name": "empty_test"},
+        }
+    )
+    assert res["engine_mode"] == "builtin_preview"
+    assert "Analytical Preview" in res["engine_label"]
+
+
 def test_run_pipeline_thor_static_infalling_low_nh_and_line_selection() -> None:
     # 1. Static halo (v_exp = 0.0) produces symmetric double-peaked emergent spectrum
     res_static = worker.run_pipeline(

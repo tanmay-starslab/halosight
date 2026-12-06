@@ -322,6 +322,59 @@ pub fn is_within_allowed_roots(canonical_path: &Path, allowed_roots: &[PathBuf])
         .any(|root| canonical_path.starts_with(root))
 }
 
+/// Returns `true` if `canon` points into a sensitive hidden directory or credential file
+/// under `$HOME` (e.g. `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.netrc`, `~/.config/gcloud`).
+pub fn is_sensitive_home_path(canon: &Path) -> bool {
+    const SENSITIVE_HOME_ENTRIES: &[&str] = &[
+        ".ssh",
+        ".aws",
+        ".gnupg",
+        ".kube",
+        ".netrc",
+        ".docker",
+        ".git-credentials",
+        ".npmrc",
+        ".pypirc",
+        ".pgpass",
+        ".my.cnf",
+        ".env",
+        ".azure",
+        ".boto",
+        ".s3cfg",
+        ".vault-token",
+    ];
+    let Ok(home_str) = std::env::var("HOME") else {
+        return false;
+    };
+    let trimmed = home_str.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Ok(canon_home) = std::fs::canonicalize(trimmed) else {
+        return false;
+    };
+    let Ok(rel) = canon.strip_prefix(&canon_home) else {
+        return false;
+    };
+    let mut comps = rel.components();
+    let Some(first) = comps.next() else {
+        return false;
+    };
+    let first_str = first.as_os_str().to_string_lossy();
+    if SENSITIVE_HOME_ENTRIES.contains(&first_str.as_ref()) {
+        return true;
+    }
+    if first_str == ".config" {
+        if let Some(second) = comps.next() {
+            let second_str = second.as_os_str().to_string_lossy();
+            if matches!(second_str.as_ref(), "gcloud" | "gh" | "aws" | "stripe") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Returns `true` if `raw` or `expanded` uses a Windows UNC (`\\server\share`), verbatim
 /// (`\\?\...`), NT object namespace (`\??\...`), or device (`\\.\...`) prefix.
 ///
