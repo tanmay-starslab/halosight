@@ -264,12 +264,10 @@ pub fn compute_kinematics_with_continuum_err(
             tau_stat_var += d_tau * d_tau;
         }
 
-        // Apparent optical depth tau_a(v) = -ln(F(v)), non-negative for continuum F >= 1
-        let t = if f >= 1.0 {
-            0.0
-        } else {
-            -(f.max(FLUX_TAU_FLOOR)).ln()
-        };
+        // Apparent optical depth tau_a(v) = -ln(F(v)), retaining signed negative tau_a
+        // for continuum pixels with F > 1 so noisy continuum fluctuations cancel unbiasedly
+        // in the integrated AOD column density (Savage & Sembach 1991; matches voigt_fit.rs).
+        let t = -(f.max(FLUX_TAU_FLOOR)).ln();
         tau_a.push(t);
     }
 
