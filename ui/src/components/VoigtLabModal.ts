@@ -609,7 +609,7 @@ export class VoigtLabModal {
               <div class="vl-metrics-strip mono" data-slot="vl-metrics-strip"></div>
             </div>
             <div class="vl-canvas-wrap">
-              <canvas class="vl-canvas" data-slot="vl-canvas"></canvas>
+              <canvas role="img" class="vl-canvas" data-slot="vl-canvas" aria-label="Voigt Lab vl plot"></canvas>
             </div>
             <div class="vl-canvas-foot mono">
               <span data-slot="vl-hover-readout">Drag component ticks C1, C2 horizontally or enable Click to Place</span>

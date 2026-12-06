@@ -9,7 +9,7 @@ import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 import { getPlotTheme } from '../utils/plotTheme';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 export type AgnTabId = 'sed' | 'reverberation' | 'scaling' | 'feedback';
 export type BlrGeometryId = 'thin_shell' | 'keplerian_disk' | 'biconical_outflow';
 export type AgnPresetId =
@@ -571,16 +571,16 @@ export class AgnSmbhModal {
         </div>
 
         <div class="agn-tabs" role="tablist" aria-label="AGN Observatory Tabs">
-          <button type="button" class="agn-tab active" role="tab" aria-selected="true" data-tab="sed">
+          <button type="button" class="agn-tab active" role="tab" tabindex="0" aria-selected="true" data-tab="sed">
             ${formatMathHtml('1. Accretion Disk + Clumpy Torus SED ($\\nu L_\\nu$)')}
           </button>
-          <button type="button" class="agn-tab" role="tab" aria-selected="false" data-tab="reverberation">
+          <button type="button" class="agn-tab" role="tab" tabindex="-1" aria-selected="false" data-tab="reverberation">
             ${formatMathHtml('2. BLR Reverberation & ICCF Lag')}
           </button>
-          <button type="button" class="agn-tab" role="tab" aria-selected="false" data-tab="scaling">
+          <button type="button" class="agn-tab" role="tab" tabindex="-1" aria-selected="false" data-tab="scaling">
             ${formatMathHtml('3. $M_{\\rm BH}$–$\\sigma_*$ & $M_{\\rm BH}$–$M_\\star$ (JWST LRDs)')}
           </button>
-          <button type="button" class="agn-tab" role="tab" aria-selected="false" data-tab="feedback">
+          <button type="button" class="agn-tab" role="tab" tabindex="-1" aria-selected="false" data-tab="feedback">
             ${formatMathHtml('4. Bondi Accretion, Jet Power & Quenching')}
           </button>
         </div>
@@ -598,7 +598,7 @@ export class AgnSmbhModal {
                   <span class="agn-panel-readout mono" data-slot="sed-readout">Hover spectrum to inspect bands</span>
                 </div>
                 <div class="agn-canvas-wrap">
-                  <canvas class="agn-canvas agn-interactive-canvas" data-canvas="sed-main"></canvas>
+                  <canvas role="img" class="agn-canvas agn-interactive-canvas" data-canvas="sed-main" aria-label="Agn Smbh SED diagnostic plot"></canvas>
                 </div>
               </div>
               <div class="agn-sed-side">
@@ -607,7 +607,7 @@ export class AgnSmbhModal {
                     <span class="agn-panel-title">${formatMathHtml('Kerr Spin $\\eta(a_*)$ & $r_{\\rm ISCO}(a_*)$')}</span>
                   </div>
                   <div class="agn-canvas-wrap">
-                    <canvas class="agn-canvas" data-canvas="spin-curve"></canvas>
+                    <canvas role="img" class="agn-canvas" data-canvas="spin-curve" aria-label="Agn Smbh spin curve plot"></canvas>
                   </div>
                 </div>
                 <div class="agn-panel">
@@ -615,7 +615,7 @@ export class AgnSmbhModal {
                     <span class="agn-panel-title">AGN Unification &amp; Sightline Geometry</span>
                   </div>
                   <div class="agn-canvas-wrap">
-                    <canvas class="agn-canvas" data-canvas="torus-geom"></canvas>
+                    <canvas role="img" class="agn-canvas" data-canvas="torus-geom" aria-label="Agn Smbh torus geom plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -631,7 +631,7 @@ export class AgnSmbhModal {
                     <span class="agn-panel-readout mono" data-slot="reverb-readout">Running ICCF...</span>
                   </div>
                   <div class="agn-canvas-wrap">
-                    <canvas class="agn-canvas" data-canvas="reverb-lc"></canvas>
+                    <canvas role="img" class="agn-canvas" data-canvas="reverb-lc" aria-label="Agn Smbh reverb light curve plot"></canvas>
                   </div>
                 </div>
                 <div class="agn-panel">
@@ -639,7 +639,7 @@ export class AgnSmbhModal {
                     <span class="agn-panel-title">${formatMathHtml('Transfer Function $\\Psi(\\tau)$ & Interpolated Cross-Correlation $\\mathrm{ICCF}(\\tau)$')}</span>
                   </div>
                   <div class="agn-canvas-wrap">
-                    <canvas class="agn-canvas" data-canvas="reverb-iccf"></canvas>
+                    <canvas role="img" class="agn-canvas" data-canvas="reverb-iccf" aria-label="Agn Smbh reverb iccf plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -648,7 +648,7 @@ export class AgnSmbhModal {
                   <span class="agn-panel-title">${formatMathHtml('Bentz+13 $R_{\\rm BLR}$–$L_{5100}$ & Virial $M_{\\rm BH}$')}</span>
                 </div>
                 <div class="agn-canvas-wrap">
-                  <canvas class="agn-canvas" data-canvas="reverb-bentz"></canvas>
+                  <canvas role="img" class="agn-canvas" data-canvas="reverb-bentz" aria-label="Agn Smbh reverb bentz plot"></canvas>
                 </div>
               </div>
             </div>
@@ -662,7 +662,7 @@ export class AgnSmbhModal {
                   <span class="agn-panel-readout mono" data-slot="scaling-readout">Computing...</span>
                 </div>
                 <div class="agn-canvas-wrap">
-                  <canvas class="agn-canvas" data-canvas="m-sigma"></canvas>
+                  <canvas role="img" class="agn-canvas" data-canvas="m-sigma" aria-label="Agn Smbh m sigma plot"></canvas>
                 </div>
               </div>
               <div class="agn-panel">
@@ -670,7 +670,7 @@ export class AgnSmbhModal {
                   <span class="agn-panel-title">${formatMathHtml('$M_{\\rm BH}$–$M_\\star$ (Reines+15 Local vs JWST High-$z$ Overmassive BHs)')}</span>
                 </div>
                 <div class="agn-canvas-wrap">
-                  <canvas class="agn-canvas" data-canvas="m-star"></canvas>
+                  <canvas role="img" class="agn-canvas" data-canvas="m-star" aria-label="Agn Smbh m star plot"></canvas>
                 </div>
               </div>
             </div>
@@ -684,7 +684,7 @@ export class AgnSmbhModal {
                   <span class="agn-panel-readout mono" data-slot="feedback-readout" role="status" aria-live="polite">Computing...</span>
                 </div>
                 <div class="agn-canvas-wrap">
-                  <canvas class="agn-canvas" data-canvas="fb-power"></canvas>
+                  <canvas role="img" class="agn-canvas" data-canvas="fb-power" aria-label="Agn Smbh fb power plot"></canvas>
                 </div>
               </div>
               <div class="agn-panel">
@@ -692,7 +692,7 @@ export class AgnSmbhModal {
                   <span class="agn-panel-title">${formatMathHtml('Quenching Energy Balance ($E_{\\rm AGN} / E_{\\rm bind}$) & Bondi Accretion')}</span>
                 </div>
                 <div class="agn-canvas-wrap">
-                  <canvas class="agn-canvas" data-canvas="fb-quench"></canvas>
+                  <canvas role="img" class="agn-canvas" data-canvas="fb-quench" aria-label="Agn Smbh fb quench plot"></canvas>
                 </div>
               </div>
             </div>
@@ -755,11 +755,7 @@ export class AgnSmbhModal {
         if (next === this.activeTab) return;
         uisfx.play('select');
         this.activeTab = next;
-        this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((b) => {
-          const on = b.dataset.tab === next;
-          b.classList.toggle('active', on);
-          b.setAttribute('aria-selected', String(on));
-        });
+        syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]')), (b) => b.dataset.tab === next);
         for (const [id, panel] of this.tabPanels) {
           panel.classList.toggle('active', id === next);
         }

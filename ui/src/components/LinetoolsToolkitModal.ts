@@ -1294,7 +1294,7 @@ export class LinetoolsToolkitModal {
       return `
         <div class="lt-tk-canvas-card">
           <div class="lt-tk-canvas-title">Multi-Ion Rest-Frame Velocity Stack (Normalized Flux vs Velocity)</div>
-          <canvas id="lt-stack-canvas" class="lt-tk-canvas" style="height: ${Math.max(300, res.analyses.length * 76)}px"></canvas>
+          <canvas role="img" id="lt-stack-canvas" class="lt-tk-canvas" style="height: ${Math.max(300, res.analyses.length * 76)}px" aria-label="Linetools lt stack plot"></canvas>
         </div>
         <div class="lt-tk-canvas-card">
           <div class="lt-tk-canvas-title">Transition Measurements (W<sub>r</sub>, AODM log<sub>10</sub> N<sub>a</sub>, Kinematics)</div>
@@ -1338,7 +1338,7 @@ export class LinetoolsToolkitModal {
       return `
         <div class="lt-tk-canvas-card">
           <div class="lt-tk-canvas-title">Apparent Column Density Profile log<sub>10</sub> N<sub>a</sub>(v) vs Velocity</div>
-          <canvas id="lt-aodm-canvas" class="lt-tk-canvas"></canvas>
+          <canvas role="img" id="lt-aodm-canvas" class="lt-tk-canvas" aria-label="Linetools lt aodm plot"></canvas>
         </div>
         <div class="lt-tk-canvas-card">
           <div class="lt-tk-canvas-title">Reconciled CGM AbsSystem: ${escapeHtml(res.abs_system.name)} (${res.abs_system.n_ions} ions)</div>

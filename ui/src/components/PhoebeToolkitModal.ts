@@ -6,7 +6,7 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { setDetectedOnlyBadge } from '../lib/engineLabel';
 export type PhoebeMorphology = 'detached' | 'semi_detached' | 'contact';
 export type PhoebePassband = 'johnson_v' | 'johnson_b' | 'tess' | 'kepler' | 'sloan_g' | 'sloan_r';
@@ -860,26 +860,26 @@ export class PhoebeToolkitModal {
 
             <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;border-bottom:1px solid rgba(148,163,184,0.2);padding-bottom:6px;">
               <div role="tablist" aria-label="PHOEBE analysis views" style="display:flex;gap:6px;">
-                <button type="button" role="tab" id="phoebe-tab-lc_rv" data-tab="lc_rv" aria-selected="true" aria-controls="phoebe-panel-lc_rv">Light Curve &amp; RVs</button>
-                <button type="button" role="tab" id="phoebe-tab-roche" data-tab="roche" aria-selected="false" aria-controls="phoebe-panel-roche">Roche Geometry</button>
-                <button type="button" role="tab" id="phoebe-tab-script" data-tab="script" aria-selected="false" aria-controls="phoebe-panel-script">run_phoebe.py</button>
-                <button type="button" role="tab" id="phoebe-tab-bibtex" data-tab="bibtex" aria-selected="false" aria-controls="phoebe-panel-bibtex">BibTeX</button>
+                <button type="button" role="tab" tabindex="0" id="phoebe-tab-lc_rv" data-tab="lc_rv" aria-selected="true" aria-controls="phoebe-panel-lc_rv">Light Curve &amp; RVs</button>
+                <button type="button" role="tab" tabindex="-1" id="phoebe-tab-roche" data-tab="roche" aria-selected="false" aria-controls="phoebe-panel-roche">Roche Geometry</button>
+                <button type="button" role="tab" tabindex="-1" id="phoebe-tab-script" data-tab="script" aria-selected="false" aria-controls="phoebe-panel-script">run_phoebe.py</button>
+                <button type="button" role="tab" tabindex="-1" id="phoebe-tab-bibtex" data-tab="bibtex" aria-selected="false" aria-controls="phoebe-panel-bibtex">BibTeX</button>
               </div>
               <div style="display:flex;gap:6px;flex-wrap:wrap;">
-                <button type="button" id="phoebe-export-lc-rv-csv" class="btn-secondary" style="font-size:0.72rem;padding:4px 8px;">Export LC/RV CSV</button>
-                <button type="button" id="phoebe-export-roche-csv" class="btn-secondary" style="font-size:0.72rem;padding:4px 8px;">Export Roche CSV</button>
-                <button type="button" id="phoebe-export-json" class="btn-secondary" style="font-size:0.72rem;padding:4px 8px;">Export JSON</button>
+                <button type="button" id="phoebe-export-lc-rv-csv" class="btn-secondary" style="min-height:24px;font-size:0.72rem;padding:4px 8px;">Export LC/RV CSV</button>
+                <button type="button" id="phoebe-export-roche-csv" class="btn-secondary" style="min-height:24px;font-size:0.72rem;padding:4px 8px;">Export Roche CSV</button>
+                <button type="button" id="phoebe-export-json" class="btn-secondary" style="min-height:24px;font-size:0.72rem;padding:4px 8px;">Export JSON</button>
               </div>
             </div>
 
             <div id="phoebe-status-line" aria-live="polite" style="font-size:0.78rem;min-height:18px;opacity:0.82;"></div>
 
             <div id="phoebe-panel-lc_rv" role="tabpanel" aria-labelledby="phoebe-tab-lc_rv">
-              <canvas id="phoebe-lc-rv-canvas" width="760" height="460" aria-label="Phase-folded eclipsing binary light curve and radial velocity curves" style="width:100%;height:auto;border-radius:10px;background:#0b1120;border:1px solid rgba(148,163,184,0.2);"></canvas>
+              <canvas role="img" id="phoebe-lc-rv-canvas" width="760" height="460" aria-label="Phase-folded eclipsing binary light curve and radial velocity curves" style="width:100%;height:auto;border-radius:10px;background:#0b1120;border:1px solid rgba(148,163,184,0.2);"></canvas>
             </div>
 
             <div id="phoebe-panel-roche" role="tabpanel" aria-labelledby="phoebe-tab-roche" hidden>
-              <canvas id="phoebe-roche-canvas" width="760" height="420" aria-label="Equatorial Roche-potential binary cross-section" style="width:100%;height:auto;border-radius:10px;background:#0b1120;border:1px solid rgba(148,163,184,0.2);"></canvas>
+              <canvas role="img" id="phoebe-roche-canvas" width="760" height="420" aria-label="Equatorial Roche-potential binary cross-section" style="width:100%;height:auto;border-radius:10px;background:#0b1120;border:1px solid rgba(148,163,184,0.2);"></canvas>
             </div>
 
             <div id="phoebe-panel-script" role="tabpanel" aria-labelledby="phoebe-tab-script" hidden>
@@ -1123,13 +1123,14 @@ export class PhoebeToolkitModal {
     this.activeTab = tab;
     if (!this.overlay) return;
     const tabs: PhoebeTabId[] = ['lc_rv', 'roche', 'script', 'bibtex'];
+    const tabBtns: HTMLButtonElement[] = [];
     for (const t of tabs) {
       const btn = this.overlay.querySelector<HTMLButtonElement>(`#phoebe-tab-${t}`);
       const panel = this.overlay.querySelector<HTMLElement>(`#phoebe-panel-${t}`);
-      const active = t === tab;
-      btn?.setAttribute('aria-selected', active ? 'true' : 'false');
-      if (panel) panel.hidden = !active;
+      if (btn) tabBtns.push(btn);
+      if (panel) panel.hidden = t !== tab;
     }
+    syncRovingTablistState(tabBtns, (b) => b.id === `phoebe-tab-${tab}`);
     if (this.lastResult) {
       if (tab === 'lc_rv') this.drawLightCurveAndRv(this.lastResult);
       if (tab === 'roche') this.drawRocheGeometry(this.lastResult);

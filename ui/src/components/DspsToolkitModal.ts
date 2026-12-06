@@ -9,7 +9,7 @@ import { uisfx } from '../utils/uisfx';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import {
   TOOLKIT_UPLOAD_WITH_HDF5_ACCEPT,
   exportToolkitJson,
@@ -875,12 +875,12 @@ export class DspsToolkitModal {
           <section class="dsps-main">
             <div class="dsps-kpi-grid" data-dsps-kpis></div>
             <div class="dsps-tabs" role="tablist">
-              <button type="button" class="dsps-tab active" role="tab" aria-selected="true" data-dsps-tab="sfh" data-tooltip="Diffstar main-sequence vs quenched star formation history and metallicity evolution">SFH(t) &amp; Z(t)</button>
-              <button type="button" class="dsps-tab" role="tab" aria-selected="false" data-dsps-tab="sed" data-tooltip="Intrinsic vs dust-attenuated broadband SED with survey AB photometry markers">Broadband SED &amp; Photometry</button>
-              <button type="button" class="dsps-tab" role="tab" aria-selected="false" data-dsps-tab="gradients" data-tooltip="Analytic forward-mode gradients mirroring JAX autodiff">Gradient Sensitivities</button>
+              <button type="button" class="dsps-tab active" role="tab" aria-selected="true" tabindex="0" data-dsps-tab="sfh" data-tooltip="Diffstar main-sequence vs quenched star formation history and metallicity evolution">SFH(t) &amp; Z(t)</button>
+              <button type="button" class="dsps-tab" role="tab" aria-selected="false" tabindex="-1" data-dsps-tab="sed" data-tooltip="Intrinsic vs dust-attenuated broadband SED with survey AB photometry markers">Broadband SED &amp; Photometry</button>
+              <button type="button" class="dsps-tab" role="tab" aria-selected="false" tabindex="-1" data-dsps-tab="gradients" data-tooltip="Analytic forward-mode gradients mirroring JAX autodiff">Gradient Sensitivities</button>
             </div>
             <div class="dsps-canvas-wrap">
-              <canvas class="dsps-canvas" data-dsps-canvas></canvas>
+              <canvas role="img" class="dsps-canvas" data-dsps-canvas aria-label="Dsps diagnostic plot"></canvas>
             </div>
             <div class="dsps-table-wrap">
               <table class="dsps-table" data-dsps-table>
@@ -1002,11 +1002,7 @@ export class DspsToolkitModal {
       tab.addEventListener('click', () => {
         const next = (tab.dataset.dspsTab as DspsTabId) || 'sfh';
         this.activeTab = next;
-        overlay.querySelectorAll<HTMLButtonElement>('[data-dsps-tab]').forEach((b) => {
-          const isSelected = b.dataset.dspsTab === next;
-          b.classList.toggle('active', isSelected);
-          b.setAttribute('aria-selected', isSelected ? 'true' : 'false');
-        });
+        syncRovingTablistState(Array.from(overlay.querySelectorAll<HTMLButtonElement>('[data-dsps-tab]')), (b) => b.dataset.dspsTab === next);
         this.drawActiveChart();
       });
     });

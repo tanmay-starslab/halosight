@@ -9,7 +9,7 @@ import { uisfx } from '../utils/uisfx';
 import { UI_SANS } from '../utils/typography';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import {
   TOOLKIT_UPLOAD_WITH_HDF5_ACCEPT,
   exportToolkitJson,
@@ -764,13 +764,13 @@ export class PianistpyToolkitModal {
               </div>
             </div>
             <div class="hs-pianistpy-tabs" role="tablist" aria-label="PIANISTpy diagnostics">
-              <button type="button" class="hs-pianistpy-tab" role="tab" aria-selected="true" data-tab="density">Density &amp; Anisotropy</button>
-              <button type="button" class="hs-pianistpy-tab" role="tab" aria-selected="false" data-tab="df">Phase-Space f(E,L)</button>
-              <button type="button" class="hs-pianistpy-tab" role="tab" aria-selected="false" data-tab="los">LOS Dispersion</button>
-              <button type="button" class="hs-pianistpy-tab" role="tab" aria-selected="false" data-tab="particles">3D Particle IC Preview</button>
+              <button type="button" class="hs-pianistpy-tab" role="tab" tabindex="0" aria-selected="true" data-tab="density">Density &amp; Anisotropy</button>
+              <button type="button" class="hs-pianistpy-tab" role="tab" tabindex="-1" aria-selected="false" data-tab="df">Phase-Space f(E,L)</button>
+              <button type="button" class="hs-pianistpy-tab" role="tab" tabindex="-1" aria-selected="false" data-tab="los">LOS Dispersion</button>
+              <button type="button" class="hs-pianistpy-tab" role="tab" tabindex="-1" aria-selected="false" data-tab="particles">3D Particle IC Preview</button>
             </div>
             <div class="hs-pianistpy-canvas-wrap">
-              <canvas class="hs-pianistpy-canvas" data-role="canvas"></canvas>
+              <canvas class="hs-pianistpy-canvas" data-role="canvas" aria-label="Pianistpy diagnostic plot"></canvas>
             </div>
             <div class="hs-pianistpy-status" data-role="status">Ready to solve spherical anisotropic halo equilibrium.</div>
           </section>
@@ -1006,9 +1006,7 @@ export class PianistpyToolkitModal {
 
   private setActiveTab(tab: PianistpyTabId): void {
     this.activeTab = tab;
-    this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
-      btn.setAttribute('aria-selected', btn.dataset.tab === tab ? 'true' : 'false');
-    });
+    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]')), (btn) => btn.dataset.tab === tab);
     this.drawCanvas();
   }
 

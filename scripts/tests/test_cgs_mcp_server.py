@@ -2137,6 +2137,18 @@ def test_agent_plan_and_run_task_id_and_mcp_server_rust_parity() -> None:
     missing_routes = bridge_routes - all_server_routes
     assert not missing_routes, f"MCP bridge routes missing from cgs-server: {sorted(missing_routes)}"
 
+    # All 7 bundled managed env groups in crates/cgs-server/src/envs.rs must be advertised in MCP specs
+    envs_src = (REPO_ROOT / "crates" / "cgs-server" / "src" / "envs.rs").read_text(encoding="utf-8")
+    bundled_match = re.search(r'const BUNDLED:.*?bundled!\(([^)]+)\)', envs_src, re.DOTALL)
+    assert bundled_match is not None
+    bundled_groups = re.findall(r'"([^"]+)"', bundled_match.group(1))
+    assert set(bundled_groups) >= {"cgm", "sed", "dyn", "jax", "ppxf", "radex", "cigale"}
+    status_desc = mcp.BRIDGE_TOOL_SPECS["halosight_envs_status"]["description"]
+    action_group_desc = mcp.BRIDGE_TOOL_SPECS["halosight_envs_action"]["input_schema"]["properties"]["group"]["description"]
+    for group in bundled_groups:
+        assert group in status_desc, f"halosight_envs_status missing bundled group {group!r}"
+        assert group in action_group_desc, f"halosight_envs_action group description missing {group!r}"
+
 
 def test_mcp_packaged_console_entrypoint_and_stdio_smoke() -> None:
     import tomllib

@@ -10,7 +10,7 @@ import { iconSvg } from './IconSprite';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import {
   TOOLKIT_UPLOAD_ACCEPT,
   exportToolkitCsv,
@@ -716,20 +716,20 @@ export class ColossusToolkitModal {
             <section class="colossus-tk-kpis" aria-label="Derived cosmological and halo metrics" data-slot="kpis"></section>
 
             <div class="colossus-tk-tablist" role="tablist" aria-label="COLOSSUS analysis views">
-              <button type="button" role="tab" class="colossus-tk-tab" id="colossus-tab-profiles" aria-controls="colossus-panel-plots" aria-selected="true" data-tab="profiles">Density Profiles &amp; Splashback</button>
-              <button type="button" role="tab" class="colossus-tk-tab" id="colossus-tab-power" aria-controls="colossus-panel-plots" aria-selected="false" data-tab="power">Power Spectrum P(k) &amp; \u03c3(R)</button>
-              <button type="button" role="tab" class="colossus-tk-tab" id="colossus-tab-hmf" aria-controls="colossus-panel-plots" aria-selected="false" data-tab="hmf">Halo Mass Function</button>
-              <button type="button" role="tab" class="colossus-tk-tab" id="colossus-tab-concentration" aria-controls="colossus-panel-plots" aria-selected="false" data-tab="concentration">Concentration c(M, z)</button>
+              <button type="button" role="tab" tabindex="0" class="colossus-tk-tab" id="colossus-tab-profiles" aria-controls="colossus-panel-plots" aria-selected="true" data-tab="profiles">Density Profiles &amp; Splashback</button>
+              <button type="button" role="tab" tabindex="-1" class="colossus-tk-tab" id="colossus-tab-power" aria-controls="colossus-panel-plots" aria-selected="false" data-tab="power">Power Spectrum P(k) &amp; \u03c3(R)</button>
+              <button type="button" role="tab" tabindex="-1" class="colossus-tk-tab" id="colossus-tab-hmf" aria-controls="colossus-panel-plots" aria-selected="false" data-tab="hmf">Halo Mass Function</button>
+              <button type="button" role="tab" tabindex="-1" class="colossus-tk-tab" id="colossus-tab-concentration" aria-controls="colossus-panel-plots" aria-selected="false" data-tab="concentration">Concentration c(M, z)</button>
             </div>
 
             <section id="colossus-panel-plots" role="tabpanel" aria-labelledby="colossus-tab-profiles" class="colossus-tk-plots" data-slot="plots">
               <div class="colossus-tk-plot-box">
                 <div class="colossus-tk-plot-head" data-slot="plot-left-title">Halo Density Profiles (NFW, Einasto, DK14)</div>
-                <canvas class="colossus-tk-canvas" data-canvas="left" width="520" height="270"></canvas>
+                <canvas role="img" class="colossus-tk-canvas" data-canvas="left" width="520" height="270" aria-label="Colossus left plot"></canvas>
               </div>
               <div class="colossus-tk-plot-box" data-slot="plot-right-box">
                 <div class="colossus-tk-plot-head" data-slot="plot-right-title">Logarithmic Slope d ln \u03c1 / d ln r</div>
-                <canvas class="colossus-tk-canvas" data-canvas="right" width="520" height="270"></canvas>
+                <canvas role="img" class="colossus-tk-canvas" data-canvas="right" width="520" height="270" aria-label="Colossus right plot"></canvas>
               </div>
             </section>
 
@@ -848,9 +848,7 @@ export class ColossusToolkitModal {
       btn.addEventListener('click', () => {
         const tab = btn.dataset.tab as ColossusTabId;
         this.activeTab = tab;
-        root.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((b) => {
-          b.setAttribute('aria-selected', b === btn ? 'true' : 'false');
-        });
+        syncRovingTablistState(Array.from(root.querySelectorAll<HTMLButtonElement>('[data-tab]')), (b) => b === btn);
         const panel = root.querySelector<HTMLElement>('#colossus-panel-plots');
         panel?.setAttribute('aria-labelledby', btn.id);
         this.renderPlots();

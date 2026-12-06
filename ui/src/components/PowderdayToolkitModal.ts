@@ -857,7 +857,7 @@ export class PowderdayToolkitModal {
               <button type="button" id="pd-tab-firefly" class="pd-tab" data-pd-tab="firefly" role="tab" aria-selected="false" aria-controls="pd-tabpanel" tabindex="-1">Firefly Full-Spectrum Inversion</button>
             </div>
             <div id="pd-tabpanel" class="pd-canvas-wrap" role="tabpanel" aria-labelledby="pd-tab-sed">
-              <canvas class="pd-canvas" data-pd-canvas></canvas>
+              <canvas role="img" class="pd-canvas" data-pd-canvas aria-label="Powderday diagnostic plot"></canvas>
             </div>
             <div class="pd-footer">
               <div class="pd-status-text" data-pd-status role="status" aria-live="polite">Ready for 3D dust radiative transfer and Firefly spectral inversion.</div>

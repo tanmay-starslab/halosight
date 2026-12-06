@@ -441,7 +441,7 @@ export class JwstAlmaModal {
               <span class="ja-panel-readout mono" data-slot="ja-bpt-readout">Hover spaxel to link 2D map</span>
             </div>
             <div class="ja-canvas-wrap">
-              <canvas class="ja-canvas" data-slot="ja-bpt-canvas"></canvas>
+              <canvas role="img" class="ja-canvas" data-slot="ja-bpt-canvas" aria-label="Jwst Alma ja BPT diagnostic diagram plot"></canvas>
             </div>
             <div class="ja-panel-foot" data-slot="ja-bpt-legend"></div>
           </section>
@@ -462,7 +462,7 @@ export class JwstAlmaModal {
               <span class="ja-panel-readout mono" data-slot="ja-map-readout">Hover spaxel to inspect</span>
             </div>
             <div class="ja-canvas-wrap">
-              <canvas class="ja-canvas" data-slot="ja-map-canvas"></canvas>
+              <canvas role="img" class="ja-canvas" data-slot="ja-map-canvas" aria-label="Jwst Alma ja 2D spatial map plot"></canvas>
             </div>
           </section>
 
@@ -475,7 +475,7 @@ export class JwstAlmaModal {
               <span class="ja-panel-readout mono" data-slot="ja-metal-readout">True vs PP04 N2 / O3N2 / R23</span>
             </div>
             <div class="ja-canvas-wrap">
-              <canvas class="ja-canvas" data-slot="ja-metal-canvas"></canvas>
+              <canvas role="img" class="ja-canvas" data-slot="ja-metal-canvas" aria-label="Jwst Alma ja metal plot"></canvas>
             </div>
           </section>
 
@@ -508,7 +508,7 @@ export class JwstAlmaModal {
               </div>
             </div>
             <div class="ja-canvas-wrap">
-              <canvas class="ja-canvas" data-slot="ja-sed-canvas"></canvas>
+              <canvas role="img" class="ja-canvas" data-slot="ja-sed-canvas" aria-label="Jwst Alma ja SED plot"></canvas>
             </div>
           </section>
 
