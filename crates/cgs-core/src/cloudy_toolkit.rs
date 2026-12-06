@@ -20,6 +20,7 @@ use crate::ionization::{
 };
 use crate::volume::cooling_lambda_cgs;
 use serde::{Deserialize, Serialize};
+use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
@@ -31,8 +32,9 @@ const INV_0P55: f64 = 1.0 / 0.55;
 const INV_0P45: f64 = 1.0 / 0.45;
 
 const BRIDGE_CACHE_TTL: Duration = Duration::from_secs(60);
-static CLOUDY_BRIDGE_CACHE: OnceLock<Mutex<Option<(Instant, CloudyExternalBridgeStatus)>>> =
-    OnceLock::new();
+type BridgeCacheKey = (Option<OsString>, Option<OsString>);
+type BridgeCacheEntry = (BridgeCacheKey, Instant, CloudyExternalBridgeStatus);
+static CLOUDY_BRIDGE_CACHE: OnceLock<Mutex<Option<BridgeCacheEntry>>> = OnceLock::new();
 
 /// Clamp `val` into `[min, max]`, substituting `fallback` if `val` is `NaN` or infinite.
 use crate::math_util::finite_clamp;
@@ -162,6 +164,10 @@ pub struct CloudyToolkitRequest {
     pub constant_temperature_log: Option<f64>,
     /// Number of temperature grid points across log10(T / K) in [3.5, 8.5].
     pub t_grid_points: usize,
+    /// When true, attempt bounded local execution of an installed `cloudy`/`cloudy.exe` binary
+    /// on the generated `halosight_cloudy.in` deck instead of returning only the Analytical Preview.
+    #[serde(default)]
+    pub prefer_upstream: bool,
 }
 
 impl Default for CloudyToolkitRequest {
@@ -183,6 +189,7 @@ impl Default for CloudyToolkitRequest {
             agn_alpha_ox: -1.4,
             constant_temperature_log: None,
             t_grid_points: 61,
+            prefer_upstream: false,
         }
     }
 }
@@ -239,22 +246,33 @@ pub struct CloudyExternalBridgeStatus {
     pub engine_mode: String,
     /// Canonical installation reference for full local CLOUDY c23.01 runs.
     pub install_hint: String,
+    /// True ONLY when this response incorporated results computed by a local CLOUDY binary.
+    #[serde(default)]
+    pub upstream_executed: bool,
+    /// Detected local CLOUDY version string when available.
+    #[serde(default)]
+    pub upstream_version: Option<String>,
+    /// Optional provenance detail explaining upstream execution or fallback.
+    #[serde(default)]
+    pub upstream_note: Option<String>,
 }
 
 /// Safely detect a local CLOUDY executable from `CLOUDY_EXE` or `PATH` without spawning processes
-/// (cached for 60 s to avoid repeated `$PATH` filesystem scans on every toolkit run).
+/// (cached for 60 s per `(CLOUDY_EXE, PATH)` to avoid repeated `$PATH` filesystem scans while
+/// immediately reflecting environment changes).
 pub fn detect_local_cloudy_bridge() -> CloudyExternalBridgeStatus {
+    let key: BridgeCacheKey = (std::env::var_os("CLOUDY_EXE"), std::env::var_os("PATH"));
     let lock = CLOUDY_BRIDGE_CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(guard) = lock.lock() {
-        if let Some((ts, cached)) = guard.as_ref() {
-            if ts.elapsed() < BRIDGE_CACHE_TTL {
+        if let Some((cached_key, ts, cached)) = guard.as_ref() {
+            if *cached_key == key && ts.elapsed() < BRIDGE_CACHE_TTL {
                 return cached.clone();
             }
         }
     }
     let status = detect_local_cloudy_bridge_uncached();
     if let Ok(mut guard) = lock.lock() {
-        *guard = Some((Instant::now(), status.clone()));
+        *guard = Some((key, Instant::now(), status.clone()));
     }
     status
 }
@@ -287,14 +305,20 @@ fn detect_local_cloudy_bridge_uncached() -> CloudyExternalBridgeStatus {
         Some(path) => CloudyExternalBridgeStatus {
             available: true,
             binary_path: Some(path.to_string_lossy().into_owned()),
-            engine_mode: "Native Rust, CLOUDY detected".to_string(),
-            install_hint: "Local CLOUDY binary detected; export halosight_cloudy.in + run_cloudy.sh for full 1D radiative transfer.".to_string(),
+            engine_mode: "Analytical Preview (CLOUDY detected)".to_string(),
+            install_hint: "Local CLOUDY binary detected; run local CLOUDY or export halosight_cloudy.in + run_cloudy.sh for full 1D radiative transfer.".to_string(),
+            upstream_executed: false,
+            upstream_version: None,
+            upstream_note: None,
         },
         None => CloudyExternalBridgeStatus {
             available: false,
             binary_path: None,
-            engine_mode: "Native Rust Engine".to_string(),
-            install_hint: "Install CLOUDY c23.01 (https://gitlab.nublado.org/cloudy/cloudy) or set CLOUDY_EXE to enable local bridge runs.".to_string(),
+            engine_mode: "Analytical Preview".to_string(),
+            install_hint: "Install CLOUDY c23.01 (mamba install -c conda-forge cloudy or https://gitlab.nublado.org/cloudy/cloudy) or set CLOUDY_EXE to enable local runs.".to_string(),
+            upstream_executed: false,
+            upstream_version: None,
+            upstream_note: None,
         },
     }
 }
@@ -391,6 +415,7 @@ pub fn cloudy_presets() -> Vec<CloudyPreset> {
                 agn_alpha_ox: -1.4,
                 constant_temperature_log: None,
                 t_grid_points: 61,
+                prefer_upstream: false,
             },
         },
         CloudyPreset {
@@ -414,6 +439,7 @@ pub fn cloudy_presets() -> Vec<CloudyPreset> {
                 agn_alpha_ox: -1.4,
                 constant_temperature_log: None,
                 t_grid_points: 61,
+                prefer_upstream: false,
             },
         },
         CloudyPreset {
@@ -437,6 +463,7 @@ pub fn cloudy_presets() -> Vec<CloudyPreset> {
                 agn_alpha_ox: -1.4,
                 constant_temperature_log: None,
                 t_grid_points: 61,
+                prefer_upstream: false,
             },
         },
         CloudyPreset {
@@ -460,6 +487,7 @@ pub fn cloudy_presets() -> Vec<CloudyPreset> {
                 agn_alpha_ox: -1.4,
                 constant_temperature_log: None,
                 t_grid_points: 61,
+                prefer_upstream: false,
             },
         },
         CloudyPreset {
@@ -483,6 +511,7 @@ pub fn cloudy_presets() -> Vec<CloudyPreset> {
                 agn_alpha_ox: -1.4,
                 constant_temperature_log: None,
                 t_grid_points: 61,
+                prefer_upstream: false,
             },
         },
     ]
@@ -1713,5 +1742,113 @@ mod tests {
             assert_eq!(fg11.ionization_model, IonizationModel::Cloudy17Fg11.label());
             assert_eq!(fg20.ionization_model, IonizationModel::Cloudy23Fg20.label());
         }
+    }
+
+    #[test]
+    fn test_constant_temperature_log_deck_emission() {
+        let req_photo = CloudyToolkitRequest {
+            sed: CloudySedKind::Fg11,
+            constant_temperature_log: Some(4.65),
+            ..Default::default()
+        };
+        let deck_photo = generate_cloudy_in_deck(&req_photo, -2.0);
+        assert!(
+            deck_photo.contains("constant temperature 4.650 log"),
+            "non-CIE isothermal request must emit constant temperature card:\n{deck_photo}"
+        );
+
+        let req_cie = CloudyToolkitRequest {
+            sed: CloudySedKind::Cie,
+            log_t_eval: 5.4,
+            constant_temperature_log: Some(5.8),
+            ..Default::default()
+        };
+        let deck_cie = generate_cloudy_in_deck(&req_cie, -2.0);
+        assert!(deck_cie.contains("coronal 5.800 log"));
+        assert!(!deck_cie.contains("constant temperature"));
+    }
+
+    #[test]
+    fn test_blackbody_temp_grains_and_hi_self_shielding_physics() {
+        // 1. Hotter Blackbody increases photoheating and high-ion fraction
+        let bb_cool = run_cloudy_toolkit(&CloudyToolkitRequest {
+            sed: CloudySedKind::Blackbody,
+            blackbody_temp_k: 20_000.0,
+            log_nh: -2.0,
+            log_t_eval: 4.1,
+            log_u: Some(-2.0),
+            ..Default::default()
+        });
+        let bb_hot = run_cloudy_toolkit(&CloudyToolkitRequest {
+            sed: CloudySedKind::Blackbody,
+            blackbody_temp_k: 120_000.0,
+            log_nh: -2.0,
+            log_t_eval: 4.1,
+            log_u: Some(-2.0),
+            ..Default::default()
+        });
+        assert!(bb_hot.cloudy_in_deck.contains("blackbody 120000 K"));
+        assert!(
+            bb_hot.lambda_net_eval < bb_cool.lambda_net_eval,
+            "Hotter blackbody must deliver stronger photoheating (lower lambda_net): {} vs {}",
+            bb_hot.lambda_net_eval,
+            bb_cool.lambda_net_eval
+        );
+
+        // 2. ISM grains boost dust collisional cooling at high T (>10^5.2 K) and photoelectric heating at low T
+        let no_grains = run_cloudy_toolkit(&CloudyToolkitRequest {
+            sed: CloudySedKind::Fg11,
+            log_nh: -2.0,
+            log_z_sun: 0.0,
+            log_t_eval: 4.0,
+            grains: false,
+            ..Default::default()
+        });
+        let with_grains = run_cloudy_toolkit(&CloudyToolkitRequest {
+            sed: CloudySedKind::Fg11,
+            log_nh: -2.0,
+            log_z_sun: 0.0,
+            log_t_eval: 4.0,
+            grains: true,
+            ..Default::default()
+        });
+        let low_t_no = no_grains.cooling_curve.iter().find(|p| p.log_t >= 3.95).unwrap();
+        let low_t_gr = with_grains.cooling_curve.iter().find(|p| p.log_t >= 3.95).unwrap();
+        assert!(
+            low_t_gr.gamma_heat > low_t_no.gamma_heat,
+            "Grains must add photoelectric heating at low T: {} vs {}",
+            low_t_gr.gamma_heat,
+            low_t_no.gamma_heat
+        );
+        let hi_t_no = no_grains.cooling_curve.iter().find(|p| p.log_t >= 6.0).unwrap();
+        let hi_t_gr = with_grains.cooling_curve.iter().find(|p| p.log_t >= 6.0).unwrap();
+        assert!(
+            hi_t_gr.lambda_cool > hi_t_no.lambda_cool,
+            "Grains must add dust collisional cooling at high T: {} vs {}",
+            hi_t_gr.lambda_cool,
+            hi_t_no.lambda_cool
+        );
+
+        // 3. High stopping column density (> 19.5) activates H I self-shielding at cool T
+        let optically_thin = run_cloudy_toolkit(&CloudyToolkitRequest {
+            sed: CloudySedKind::Fg11,
+            log_nh: -2.5,
+            log_t_eval: 3.8,
+            stop_column_density: 18.0,
+            ..Default::default()
+        });
+        let self_shielded = run_cloudy_toolkit(&CloudyToolkitRequest {
+            sed: CloudySedKind::Fg11,
+            log_nh: -2.5,
+            log_t_eval: 3.8,
+            stop_column_density: 21.5,
+            ..Default::default()
+        });
+        let hi_thin = optically_thin.ions_at_eval[0].fraction;
+        let hi_shield = self_shielded.ions_at_eval[0].fraction;
+        assert!(
+            hi_shield > hi_thin,
+            "stop_column_density=21.5 must boost cool H I fraction via self-shielding: {hi_shield:.4e} vs {hi_thin:.4e}"
+        );
     }
 }

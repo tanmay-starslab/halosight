@@ -494,3 +494,249 @@ async fn global_http_rate_limit_layer_returns_429_with_retry_after() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Mint a real scoped `/auth/embed` session cookie (`cgs_token=cgs_embed_<hex>`) via the
+/// production `POST /api/auth/embed-ticket` -> `GET /auth/embed?ticket=...` flow.
+async fn mint_embed_session_cookie(app: &axum::Router, root_token: &str) -> String {
+    let ticket_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/auth/embed-ticket")
+                .header(header::AUTHORIZATION, format!("Bearer {root_token}"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        ticket_resp.status(),
+        StatusCode::OK,
+        "POST /api/auth/embed-ticket must succeed for root token"
+    );
+    let ticket_bytes = ticket_resp.into_body().collect().await.unwrap().to_bytes();
+    let ticket_json: serde_json::Value = serde_json::from_slice(&ticket_bytes).unwrap();
+    let ticket = ticket_json["ticket"]
+        .as_str()
+        .expect("embed ticket response must include ticket");
+
+    let redeem_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/auth/embed?ticket={ticket}&next=%2F"))
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        redeem_resp.status(),
+        StatusCode::SEE_OTHER,
+        "GET /auth/embed must redirect and mint scoped embed cookie"
+    );
+    let set_cookie = redeem_resp
+        .headers()
+        .get(header::SET_COOKIE)
+        .and_then(|v| v.to_str().ok())
+        .expect("GET /auth/embed must emit Set-Cookie");
+    let cookie_pair = set_cookie
+        .split(';')
+        .next()
+        .expect("Set-Cookie must start with name=value")
+        .trim()
+        .to_string();
+    assert!(
+        cookie_pair.starts_with("cgs_token=cgs_embed_"),
+        "expected scoped cgs_embed_* cookie, got: {cookie_pair}"
+    );
+    cookie_pair
+}
+
+/// Issue #2014 (Cycle 2 security): Scoped `/auth/embed` session cookies must be rejected with
+/// `403 Forbidden` on `/api/vo/samp/*`, `/api/vo/temp/*`, `/api/yt-workbench/*`,
+/// `/api/upstream-*`, and `/api/labs/*`, even when local execution is enabled via desktop launch
+/// token, while safe read/science routes remain accessible.
+#[tokio::test]
+async fn embed_session_cookie_blocks_samp_aliases_yt_workbench_upstream_variants_and_labs() {
+    let root = unique_tmp_dir("c2-embed-boundary");
+    let cache_dir = root.join("cache");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+
+    // Enable desktop launch token so local Python execution is active on loopback; embed sessions
+    // MUST still be blocked at `auth_token_middleware` before reaching any handler.
+    let state = AppState::new(root.join("no-ui"), &cache_dir)
+        .with_desktop_launch_token("c2-root-secret")
+        .without_http_rate_limit();
+    let app = build_router(state);
+
+    let embed_cookie = mint_embed_session_cookie(&app, "c2-root-secret").await;
+
+    let forbidden_cases: &[(Method, &str)] = &[
+        // SAMP primary & /api/vo/samp + /api/vo/temp aliases
+        (Method::GET, "/api/samp/status"),
+        (Method::POST, "/api/samp/broadcast"),
+        (Method::GET, "/api/vo/samp/status"),
+        (Method::POST, "/api/vo/samp/broadcast"),
+        (Method::POST, "/api/vo/samp/send"),
+        (Method::GET, "/api/vo/samp/staged/probe-id"),
+        (Method::GET, "/api/vo/temp/probe-id"),
+        // yt Workbench (including /browse)
+        (Method::GET, "/api/yt-workbench/status"),
+        (Method::GET, "/api/yt-workbench/browse"),
+        (Method::POST, "/api/yt-workbench/load"),
+        (Method::POST, "/api/yt-workbench/execute"),
+        // Upstream runner & hyphenated /api/upstream-* variants
+        (Method::GET, "/api/upstream/browse"),
+        (Method::GET, "/api/upstream-spec/status"),
+        (Method::POST, "/api/upstream-spec/load-spectrum"),
+        (Method::POST, "/api/upstream-spec/run-step"),
+        (Method::GET, "/api/upstream-rt/status"),
+        (Method::POST, "/api/upstream-rt/generate-deck"),
+        (Method::POST, "/api/upstream-rt/upload-input"),
+        (Method::POST, "/api/upstream-rt/run"),
+        (Method::GET, "/api/upstream-dynamics/status"),
+        (Method::POST, "/api/upstream-dynamics/load-ic"),
+        (Method::POST, "/api/upstream-dynamics/upload-ic"),
+        (Method::POST, "/api/upstream-dynamics/run"),
+        (Method::GET, "/api/upstream-sed/status"),
+        (Method::POST, "/api/upstream-sed/load-photometry"),
+        (Method::POST, "/api/upstream-sed/run"),
+        // Shared upstream labs framework
+        (Method::GET, "/api/labs"),
+        (Method::POST, "/api/labs/run"),
+        (Method::GET, "/api/labs/jobs"),
+        (Method::GET, "/api/labs/jobs/probe-id"),
+        (Method::GET, "/api/labs/sessions"),
+        (Method::GET, "/api/labs/probe-id"),
+    ];
+
+    for (method, uri) in forbidden_cases {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(method.clone())
+                    .uri(*uri)
+                    .header(header::COOKIE, &embed_cookie)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::FORBIDDEN,
+            "embed session cookie must be rejected with 403 on {method} {uri}"
+        );
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| panic!("403 response on {method} {uri} must be JSON"));
+        assert!(
+            json["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("embed session tokens"),
+            "403 on {method} {uri} must originate from embed session boundary guard, got: {json}"
+        );
+    }
+
+    // Safe non-privileged routes (including non-SAMP /api/vo/* utilities) remain accessible to embed sessions.
+    let health_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/api/health")
+                .header(header::COOKIE, &embed_cookie)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        health_resp.status(),
+        StatusCode::OK,
+        "embed session cookie must still access /api/health"
+    );
+
+    let citations_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/api/vo/citations")
+                .header(header::COOKIE, &embed_cookie)
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(serde_json::json!({ "modules": ["core"] }).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_ne!(
+        citations_resp.status(),
+        StatusCode::FORBIDDEN,
+        "embed session cookie must not be over-blocked on non-SAMP /api/vo/citations"
+    );
+
+    // Root Bearer token retains access to /api/yt-workbench/browse when execution is allowed.
+    let root_browse = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/yt-workbench/browse?path={}", root.display()))
+                .header(header::AUTHORIZATION, "Bearer c2-root-secret")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        root_browse.status(),
+        StatusCode::OK,
+        "root token should still access /api/yt-workbench/browse when execution_policy allows it"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Issue #2014 (Cycle 2 security): `GET /api/yt-workbench/browse` must enforce
+/// `state.notebook.execution_policy()` even for root-authenticated callers on remote /
+/// token-protected servers where local Python execution is disabled.
+#[tokio::test]
+async fn yt_workbench_browse_enforces_execution_policy_for_root_token_on_remote_bind() {
+    let root = unique_tmp_dir("c2-yt-browse-policy");
+    let cache_dir = root.join("cache");
+    std::fs::create_dir_all(&cache_dir).unwrap();
+
+    let state = AppState::new(root.join("no-ui"), &cache_dir)
+        .with_auth_token("c2-remote-secret")
+        .without_http_rate_limit();
+    state.notebook.set_bind_addr("0.0.0.0:8790");
+    let app = build_router(state);
+
+    let resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("/api/yt-workbench/browse?path={}", root.display()))
+                .header(header::AUTHORIZATION, "Bearer c2-remote-secret")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        resp.status(),
+        StatusCode::FORBIDDEN,
+        "GET /api/yt-workbench/browse must return 403 when execution_policy is disabled"
+    );
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(json["code"], "EXECUTION_DISABLED");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
