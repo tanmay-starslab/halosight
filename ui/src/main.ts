@@ -1815,8 +1815,7 @@ function bootstrap(): () => void {
       new m.AdaptiveLodModal({
         onNotify: (msg, sub) => showToast(msg, sub),
         onSyncViewportLod: (st) => viewport.setAdaptiveLodState(st),
-        onInspectHotspot: (hotspot, st) => {
-          viewport.setAdaptiveLodState(st);
+        onInspectHotspot: (hotspot) => {
           viewport.zoomToSvoTarget(hotspot.center_kpc);
         },
       }),

@@ -3,7 +3,7 @@ import '../styles/help-modal.css';
 import {
   API_BASE,
   checkForUpdates,
-  desktopUpdateCheck,
+  desktopUpdateCheckDetailed,
   desktopUpdateInstall,
   isTauriRuntime,
   pickInstallerAsset,
@@ -11,7 +11,7 @@ import {
 import { APP_VERSION } from '../data/catalog';
 import { getBrandLogoOption, getBrandLogoSrcSet, settingsStore } from '../state/settings';
 import { store } from '../state/store';
-import type { HelpTabId, UpdateCheckResult } from '../types';
+import type { HelpTabId } from '../types';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
@@ -284,6 +284,9 @@ export class HelpModal {
   private cacheClearBtn!: HTMLButtonElement;
 
   private statsReqId = 0;
+  private updateReqId = 0;
+  private installInFlight = false;
+  private disposed = false;
   private lastStats: CacheStatsPayload | null = null;
   private clearState: 'idle' | 'confirm' | 'clearing' = 'idle';
   private clearConfirmTimer: number | null = null;
@@ -320,6 +323,8 @@ export class HelpModal {
         this.updateEl.setAttribute('aria-hidden', String(!state.updateModalOpen));
         if (state.updateModalOpen) {
           void this.runUpdateCheck();
+        } else if (!this.installInFlight) {
+          this.updateReqId += 1;
         }
       }
     });
@@ -884,24 +889,49 @@ export class HelpModal {
   }
 
   private async runUpdateCheck(): Promise<void> {
+    if (this.disposed || this.installInFlight) return;
+    const reqId = ++this.updateReqId;
     this.updateBodyEl.innerHTML = `<div class="mono" style="font-size:11.5px;color:var(--text-secondary);">Checking release status…</div>`;
-    const [res, desk]: [UpdateCheckResult, Awaited<ReturnType<typeof desktopUpdateCheck>>] =
-      await Promise.all([checkForUpdates(), desktopUpdateCheck()]);
+    const [res, deskOutcome] = await Promise.all([checkForUpdates(), desktopUpdateCheckDetailed()]);
+    if (
+      this.disposed ||
+      reqId !== this.updateReqId ||
+      !store.get().updateModalOpen ||
+      this.installInFlight
+    ) {
+      return;
+    }
+
+    const desk = deskOutcome.status;
+    const deskError = deskOutcome.error;
+
     // Signed in-app install only when the shell has an updater key and its manifest offers a newer build.
     const canInstall = Boolean(desk?.enabled && desk.available);
     if (canInstall && desk?.version) {
       res.latest_version = desk.version;
       res.update_available = true;
     }
+    if (!res.notes.trim() && desk?.notes?.trim()) {
+      res.notes = desk.notes.trim();
+    }
+
+    const signedUpToDate = Boolean(desk?.enabled && !desk.available && !deskError);
+    const checkUnverified =
+      !res.update_available &&
+      !signedUpToDate &&
+      (res.status === 'offline' || res.status === 'releases_page');
+
     const statusLine = res.update_available
       ? `Update available: v${res.latest_version} (current: v${res.current_version})`
-      : res.status === 'offline'
+      : res.status === 'offline' && !signedUpToDate
         ? `Running v${res.current_version} (offline preview — visit Releases to check manually)`
-        : `You are up to date on v${res.current_version}`;
+        : checkUnverified
+          ? `Could not check GitHub Releases from v${res.current_version} — visit Releases to check manually`
+          : `You are up to date on v${res.current_version}`;
 
     const badgeClass = res.update_available
       ? 'update-dot update-dot-available'
-      : res.status === 'offline'
+      : checkUnverified
         ? 'update-dot update-dot-offline'
         : 'update-dot update-dot-ok';
 
@@ -943,22 +973,50 @@ export class HelpModal {
       <div data-slot="update-error" class="mono" role="alert" style="font-size:11.5px;color:var(--text-secondary);margin-top:8px;" hidden></div>
     `;
 
+    const initialErrorText = deskError ? `Signed in-app update check failed: ${deskError}` : '';
+    const errEl = this.updateBodyEl.querySelector<HTMLElement>('[data-slot="update-error"]');
+    if (errEl && initialErrorText) {
+      errEl.hidden = false;
+      errEl.textContent = initialErrorText;
+    }
+
     const installBtn = this.updateBodyEl.querySelector<HTMLButtonElement>('[data-action="install-update"]');
+    const recheckBtn = this.updateBodyEl.querySelector<HTMLButtonElement>('[data-action="recheck-update"]');
     installBtn?.addEventListener('click', () => {
+      if (this.disposed || this.installInFlight || reqId !== this.updateReqId) return;
       uisfx.play('click');
+      this.installInFlight = true;
       installBtn.disabled = true;
       installBtn.textContent = 'Installing…';
-      desktopUpdateInstall().catch((err: unknown) => {
-        installBtn.disabled = false;
-        installBtn.textContent = 'Install and restart';
-        const errEl = this.updateBodyEl.querySelector<HTMLElement>('[data-slot="update-error"]');
-        if (!errEl) return;
-        errEl.hidden = false;
-        errEl.innerHTML = `Install failed: ${escapeHtml(String(err))}. <a style="color:var(--accent-text);" href="${escapeHtml(primaryHref)}" target="_blank" rel="noopener noreferrer">${escapeHtml(primaryLabel)}</a>`;
-      });
+      if (recheckBtn) recheckBtn.disabled = true;
+      const preErrEl = this.updateBodyEl.querySelector<HTMLElement>('[data-slot="update-error"]');
+      if (preErrEl) {
+        preErrEl.hidden = !initialErrorText;
+        preErrEl.textContent = initialErrorText;
+      }
+      void desktopUpdateInstall()
+        .then(() => {
+          this.installInFlight = false;
+          if (this.disposed || reqId !== this.updateReqId || !installBtn.isConnected) return;
+          installBtn.disabled = false;
+          installBtn.textContent = 'Install and restart';
+          if (recheckBtn && recheckBtn.isConnected) recheckBtn.disabled = false;
+        })
+        .catch((err: unknown) => {
+          this.installInFlight = false;
+          if (this.disposed || reqId !== this.updateReqId || !installBtn.isConnected) return;
+          installBtn.disabled = false;
+          installBtn.textContent = 'Install and restart';
+          if (recheckBtn && recheckBtn.isConnected) recheckBtn.disabled = false;
+          const activeErrEl = this.updateBodyEl.querySelector<HTMLElement>('[data-slot="update-error"]');
+          if (!activeErrEl) return;
+          activeErrEl.hidden = false;
+          activeErrEl.innerHTML = `Install failed: ${escapeHtml(String(err))}. <a style="color:var(--accent-text);" href="${escapeHtml(primaryHref)}" target="_blank" rel="noopener noreferrer">${escapeHtml(primaryLabel)}</a>`;
+        });
     });
 
-    this.updateBodyEl.querySelector('[data-action="recheck-update"]')?.addEventListener('click', () => {
+    recheckBtn?.addEventListener('click', () => {
+      if (this.disposed || this.installInFlight) return;
       uisfx.play('click');
       void this.runUpdateCheck();
     });
@@ -970,11 +1028,16 @@ export class HelpModal {
   }
 
   destroy(): void {
+    this.disposed = true;
+    this.installInFlight = false;
+    this.updateReqId += 1;
+    this.statsReqId += 1;
     this.close();
     this._focusTrap?.destroy();
     this._focusTrap = null;
     this._unsubStore?.();
     this._unsubStore = null;
     this.el.remove();
+    this.updateEl.remove();
   }
 }

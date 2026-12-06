@@ -336,3 +336,107 @@ fn volume_cubes_honour_selected_model_and_snapshot_hi_rule() {
         "native snapshot H I volume must not depend on CLOUDY model"
     );
 }
+
+#[test]
+fn projections_hi_matches_maps_across_cloudy23_synthetic_and_eeos() {
+    use cgs_core::projections::{
+        project_multi_messenger_maps, ProjectionConfig, ProjectionMapKind,
+    };
+
+    // 1. Table-backed snapshot (x_hi = 0): IonColumn(HI) alone == paired with OVI under Cloudy23Fg20,
+    //    and HiColumn follows Cloudy23Fg20 (differs from Cloudy17Fg11) and matches IonColumn(HI).
+    let table = snapshot(0.0);
+    let cam = ProjectionCamera::from_view_name(&table, "face");
+    let cfg_solo_c23 = ProjectionConfig {
+        maps: vec![ProjectionMapKind::IonColumn(IonId::HI)],
+        size: 32,
+        half_extent_kpc: 150.0,
+        camera: cam,
+        ionization_model: IonizationModel::Cloudy23Fg20,
+    };
+    let cfg_pair_c23 = ProjectionConfig {
+        maps: vec![
+            ProjectionMapKind::IonColumn(IonId::HI),
+            ProjectionMapKind::IonColumn(IonId::OVI),
+            ProjectionMapKind::HiColumn,
+            ProjectionMapKind::HiMoment1,
+        ],
+        ..cfg_solo_c23.clone()
+    };
+    let cfg_c17 = ProjectionConfig {
+        ionization_model: IonizationModel::Cloudy17Fg11,
+        ..cfg_pair_c23.clone()
+    };
+    let solo_c23 = project_multi_messenger_maps(&table, &cfg_solo_c23);
+    let pair_c23 = project_multi_messenger_maps(&table, &cfg_pair_c23);
+    let pair_c17 = project_multi_messenger_maps(&table, &cfg_c17);
+
+    assert_eq!(solo_c23.maps[0].values, pair_c23.maps[0].values);
+    assert_ne!(
+        pair_c23.maps[2].values, pair_c17.maps[2].values,
+        "HiColumn must honor Cloudy23Fg20 rather than hardcoding c17-fg11"
+    );
+    // HiColumn and IonColumn(HI) must agree closely pixel-by-pixel.
+    for (&a, &b) in pair_c23.maps[0].values.iter().zip(&pair_c23.maps[2].values) {
+        if a > 1e10 || b > 1e10 {
+            assert!(rel(a as f64, b as f64) < 1e-4, "IonColumn(HI)={a} vs HiColumn={b}");
+        }
+    }
+
+    // 2. Synthetic demo snapshot: HiColumn must ignore placeholder x_hi and match IonColumn(HI)
+    //    (CLOUDY table, not neutral_fraction() placeholder x_hi).
+    let synth = GasSnapshot::load_preset("cgm", Some(4_000)).unwrap();
+    assert_eq!(synth.meta.format, SimFormat::Synthetic);
+    let synth_cam = ProjectionCamera::from_view_name(&synth, "face");
+    let synth_bundle = project_multi_messenger_maps(
+        &synth,
+        &ProjectionConfig {
+            maps: vec![
+                ProjectionMapKind::IonColumn(IonId::HI),
+                ProjectionMapKind::HiColumn,
+            ],
+            size: 32,
+            half_extent_kpc: 150.0,
+            camera: synth_cam,
+            ionization_model: IonizationModel::Cloudy23Fg20,
+        },
+    );
+    for (&a, &b) in synth_bundle.maps[0].values.iter().zip(&synth_bundle.maps[1].values) {
+        if a > 1e10 || b > 1e10 {
+            assert!(
+                rel(a as f64, b as f64) < 1e-4,
+                "Synthetic IonColumn(HI)={a} vs HiColumn={b}"
+            );
+        }
+    }
+
+    // 3. eEOS star-forming cells: HiColumn must match IonColumn(HI) (cold-phase CLOUDY, not eEOS x_hi).
+    let mut eeos = snapshot(0.05);
+    for i in 0..eeos.len() {
+        eeos.sfr_msun_yr[i] = 1.0;
+        eeos.nh_cm3[i] = eeos.nh_cm3[i].max(1.0);
+    }
+    assert!(eeos.apply_eeos_cold_phase() > 0);
+    let eeos_cam = ProjectionCamera::from_view_name(&eeos, "face");
+    let eeos_bundle = project_multi_messenger_maps(
+        &eeos,
+        &ProjectionConfig {
+            maps: vec![
+                ProjectionMapKind::IonColumn(IonId::HI),
+                ProjectionMapKind::HiColumn,
+            ],
+            size: 32,
+            half_extent_kpc: 150.0,
+            camera: eeos_cam,
+            ionization_model: IonizationModel::Cloudy23Fg20,
+        },
+    );
+    for (&a, &b) in eeos_bundle.maps[0].values.iter().zip(&eeos_bundle.maps[1].values) {
+        if a > 1e10 || b > 1e10 {
+            assert!(
+                rel(a as f64, b as f64) < 1e-4,
+                "eEOS IonColumn(HI)={a} vs HiColumn={b}"
+            );
+        }
+    }
+}
