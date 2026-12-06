@@ -9,7 +9,7 @@ import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { downloadTextFile as triggerDownload } from '../lib/exportUtils';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 import { getPlotTheme, type PlotTheme } from '../utils/plotTheme';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 export type HabitabilityTabId = 'hz' | 'snowball' | 'seasonal' | 'benchmarks';
 export type HabitabilityPresetId =
   | 'earth_modern'
@@ -665,16 +665,16 @@ export class HabitabilityEbmModal {
         </div>
 
         <div class="hab-tabs" role="tablist" aria-label="Planetary Habitability and Climate Views">
-          <button class="hab-tab-btn active" type="button" role="tab" aria-selected="true" data-tab="hz">
+          <button class="hab-tab-btn active" type="button" role="tab" tabindex="0" aria-selected="true" data-tab="hz">
             1. Kopparapu+13 Habitable Zone &amp; Planets
           </button>
-          <button class="hab-tab-btn" type="button" role="tab" aria-selected="false" data-tab="snowball">
+          <button class="hab-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" data-tab="snowball">
             2. Snowball Earth Hysteresis &amp; Bifurcation
           </button>
-          <button class="hab-tab-btn" type="button" role="tab" aria-selected="false" data-tab="seasonal">
+          <button class="hab-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" data-tab="seasonal">
             3. Seasonal Obliquity &amp; Tidal-Locking Map
           </button>
-          <button class="hab-tab-btn" type="button" role="tab" aria-selected="false" data-tab="benchmarks">
+          <button class="hab-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" data-tab="benchmarks">
             4. Habitability Benchmarks &amp; ESI Scorecard
           </button>
         </div>
@@ -790,7 +790,7 @@ export class HabitabilityEbmModal {
                     <span class="hab-badge mono" data-slot="badge-hz">Conservative HZ</span>
                   </div>
                   <div class="hab-canvas-wrap hab-tall-wrap">
-                    <canvas class="hab-canvas" data-canvas="hz"></canvas>
+                    <canvas role="img" class="hab-canvas" data-canvas="hz" aria-label="Habitability Ebm hz plot"></canvas>
                   </div>
                 </div>
                 <div class="hab-canvas-card">
@@ -799,7 +799,7 @@ export class HabitabilityEbmModal {
                     <span class="hab-badge mono" data-slot="badge-lat">48 Bands</span>
                   </div>
                   <div class="hab-canvas-wrap hab-tall-wrap">
-                    <canvas class="hab-canvas" data-canvas="lat-temp"></canvas>
+                    <canvas role="img" class="hab-canvas" data-canvas="lat-temp" aria-label="Habitability Ebm lat temp plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -813,7 +813,7 @@ export class HabitabilityEbmModal {
                     <span class="hab-badge mono" data-slot="badge-hyst">Bistable Loop</span>
                   </div>
                   <div class="hab-canvas-wrap hab-tall-wrap">
-                    <canvas class="hab-canvas" data-canvas="hyst"></canvas>
+                    <canvas role="img" class="hab-canvas" data-canvas="hyst" aria-label="Habitability Ebm hyst plot"></canvas>
                   </div>
                 </div>
                 <div class="hab-canvas-card">
@@ -822,7 +822,7 @@ export class HabitabilityEbmModal {
                     <span class="hab-badge mono" data-slot="badge-flux">Energy Balance</span>
                   </div>
                   <div class="hab-canvas-wrap hab-tall-wrap">
-                    <canvas class="hab-canvas" data-canvas="flux"></canvas>
+                    <canvas role="img" class="hab-canvas" data-canvas="flux" aria-label="Habitability Ebm flux plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -836,7 +836,7 @@ export class HabitabilityEbmModal {
                     <span class="hab-badge mono" data-slot="badge-season">48 x 24 PDE</span>
                   </div>
                   <div class="hab-canvas-wrap hab-tall-wrap">
-                    <canvas class="hab-canvas" data-canvas="season"></canvas>
+                    <canvas role="img" class="hab-canvas" data-canvas="season" aria-label="Habitability Ebm season plot"></canvas>
                   </div>
                 </div>
                 <div class="hab-canvas-card">
@@ -845,7 +845,7 @@ export class HabitabilityEbmModal {
                     <span class="hab-badge mono" data-slot="badge-tidal">M-Dwarf Wall</span>
                   </div>
                   <div class="hab-canvas-wrap hab-tall-wrap">
-                    <canvas class="hab-canvas" data-canvas="tidal"></canvas>
+                    <canvas role="img" class="hab-canvas" data-canvas="tidal" aria-label="Habitability Ebm tidal plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -942,11 +942,7 @@ export class HabitabilityEbmModal {
         const tab = btn.dataset.tab as HabitabilityTabId;
         if (!tab || tab === this.activeTab) return;
         this.activeTab = tab;
-        this.el.querySelectorAll<HTMLButtonElement>('.hab-tab-btn').forEach((b) => {
-          const on = b.dataset.tab === tab;
-          b.classList.toggle('active', on);
-          b.setAttribute('aria-selected', on ? 'true' : 'false');
-        });
+        syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('.hab-tab-btn')), (b) => b.dataset.tab === tab);
         this.el.querySelectorAll<HTMLElement>('.hab-panel').forEach((p) => {
           p.classList.toggle('active', p.dataset.panel === tab);
         });

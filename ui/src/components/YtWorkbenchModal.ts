@@ -824,9 +824,9 @@ export class YtWorkbenchModal {
     void this.loadDataset(trimmed);
   }
 
-  public close(): void {
+  public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     this.isOpenFlag = false;
     this.abortPendingRequests();
     this.backdropEl?.classList.remove('open');
@@ -1194,7 +1194,7 @@ export class YtWorkbenchModal {
             </div>
 
             <div class="ytwb-canvas-wrap" data-slot="canvas-wrap">
-              <canvas class="ytwb-canvas" data-slot="plot-canvas" width="560" height="460" aria-label="Interactive yt plot canvas"></canvas>
+              <canvas role="img" class="ytwb-canvas" data-slot="plot-canvas" width="560" height="460" aria-label="Interactive yt plot canvas"></canvas>
               <div class="ytwb-hud ytwb-mono" data-slot="hover-hud">Load a dataset and click Execute in yt to render</div>
             </div>
 
