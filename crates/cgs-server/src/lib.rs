@@ -210,7 +210,8 @@ const SYSINFO_CACHE_TTL: Duration = Duration::from_secs(2);
 const TELEMETRY_CACHE_TTL: Duration = Duration::from_secs(10);
 
 /// Resolve the default persistent local SSD cache directory (`~/.cache/cosmic-gas-studio`),
-/// falling back to the OS temporary directory if HOME is unavailable.
+/// falling back to a private user/process-scoped `0700` directory in the OS temp dir if
+/// home environment variables are unavailable.
 pub fn default_cache_dir() -> PathBuf {
     if let Ok(xdg) = std::env::var("XDG_CACHE_HOME") {
         let trimmed = xdg.trim();
@@ -230,7 +231,38 @@ pub fn default_cache_dir() -> PathBuf {
             return PathBuf::from(trimmed).join("cosmic-gas-studio").join("cache");
         }
     }
-    std::env::temp_dir().join("cosmic-gas-studio-cache")
+    fallback_private_temp_cache_dir()
+}
+
+fn fallback_private_temp_cache_dir() -> PathBuf {
+    let pid = std::process::id();
+    #[cfg(unix)]
+    let name = {
+        // SAFETY: `libc::geteuid()` is always safe to call and has no preconditions.
+        let uid = unsafe { libc::geteuid() };
+        format!("cosmic-gas-studio-cache-u{uid}-{pid}")
+    };
+    #[cfg(not(unix))]
+    let name = format!("cosmic-gas-studio-cache-{pid}");
+
+    let dir = std::env::temp_dir().join(name);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        let _ = builder.create(&dir);
+        if let Ok(meta) = std::fs::symlink_metadata(&dir) {
+            if !meta.file_type().is_symlink() && meta.is_dir() {
+                let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = std::fs::create_dir_all(&dir);
+    }
+    dir
 }
 
 pub struct LoadedSnapshot {
@@ -2377,7 +2409,7 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/toolkits/camb-class/upstream",
             post(cosmo_igm_upstream::camb_class_upstream_handler),
         )
-        // lenstronomy Strong Gravitational Lensing Studio (Dual-Engine)
+        // lenstronomy Strong Gravitational Lensing Studio (Upstream + Analytical Preview)
         .route(
             "/api/toolkits/lenstronomy/run",
             post(lenstronomy_toolkit_api::lenstronomy_toolkit_run_handler),
@@ -2385,6 +2417,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/toolkits/lenstronomy/status",
             get(lenstronomy_toolkit_api::lenstronomy_toolkit_status_handler),
+        )
+        .route(
+            "/api/toolkits/lenstronomy/upload",
+            post(lenstronomy_toolkit_api::lenstronomy_toolkit_upload_handler),
         )
         // AREPO / SubLink Moving-Mesh Voronoi & Merger-Tree Studio (Dual-Engine)
         .route(
@@ -2406,6 +2442,14 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/toolkits/emcee-dynesty/status",
             get(emcee_dynesty_api::emcee_dynesty_status_handler),
+        )
+        .route(
+            "/api/mcmc-sim/inspect-upload",
+            post(emcee_dynesty_api::mcmc_sim_inspect_upload_handler),
+        )
+        .route(
+            "/api/mcmc-sim/upstream-run",
+            post(emcee_dynesty_api::mcmc_sim_upstream_run_handler),
         )
         .route("/api/camels/analyze", post(camels_api::camels_analyze_handler))
         .route("/api/camels/export", post(camels_api::camels_export_handler));

@@ -10,7 +10,6 @@ import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS } from '../utils/typography';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
-import { setDetectedOnlyBadge } from '../lib/engineLabel';
 export type LenstronomyPresetId =
   | 'rxj1131_quad'
   | 'he0435_cross'
@@ -80,9 +79,39 @@ interface LenstronomySummary {
   source_flux_magnification: number;
 }
 
-interface LenstronomyResponse {
+export interface ObservedLensImage {
+  label: string;
+  x_arcsec: number;
+  y_arcsec: number;
+  flux_ratio?: number;
+  time_delay_days?: number;
+}
+
+export interface ObservedLensCutout {
+  name?: string | null;
+  grid_size: number;
+  fov_half_arcsec?: number | null;
+  pixels: number[];
+}
+
+export interface ObservedLensComparison {
+  n_observed_images: number;
+  matched_images: number;
+  astrometric_rms_arcsec: number | null;
+  time_delay_rms_days: number | null;
+  cutout_rms_residual: number | null;
+  cutout_chi2_reduced: number | null;
+  source_name: string | null;
+}
+
+export interface LenstronomyResponse {
   preset_id: string | null;
   preset_label: string;
+  engine_mode?: string;
+  engine_used?: string;
+  engine_label?: string;
+  upstream_version?: string | null;
+  fallback_reason?: string | null;
   grid_size: number;
   fov_half_arcsec: number;
   pixel_scale_arcsec: number;
@@ -99,6 +128,7 @@ interface LenstronomyResponse {
   magnification_map: number[];
   fermat_potential_map: number[];
   deflection_mag_map: number[];
+  observed_comparison?: ObservedLensComparison | null;
   run_lenstronomy_py: string;
   bibtex: string;
 }
@@ -273,11 +303,18 @@ export const LENSTRONOMY_PRESETS: Record<LenstronomyPresetId, LenstronomyParams>
   },
 };
 
-export function buildLenstronomyRunPayload(params: LenstronomyParams, gridSize = 64) {
+export function buildLenstronomyRunPayload(
+  params: LenstronomyParams,
+  gridSize = 64,
+  extras?: {
+    observedImages?: ObservedLensImage[] | null;
+    observedCutout?: ObservedLensCutout | null;
+  },
+) {
   return {
     preset: params.preset,
     z_lens: params.zLens,
-    z_source: Math.max(params.zSource, params.zLens + 0.06),
+    z_source: params.zSource,
     h0_kms_mpc: params.h0KmsMpc,
     omega_m: params.omegaM,
     theta_e_arcsec: params.thetaE,
@@ -298,7 +335,138 @@ export function buildLenstronomyRunPayload(params: LenstronomyParams, gridSize =
     source_pa_deg: params.sourcePaDeg,
     fov_half_arcsec: params.fovHalfArcsec,
     grid_size: gridSize,
+    ...(extras?.observedImages?.length ? { observed_images: extras.observedImages } : {}),
+    ...(extras?.observedCutout ? { observed_cutout: extras.observedCutout } : {}),
   };
+}
+
+export function parseObservedLensTableText(text: string, filename = 'observed.csv'): ObservedLensImage[] {
+  const trimmed = text.trim();
+  if (!trimmed) {
+    throw new Error(`Uploaded file '${filename}' is empty.`);
+  }
+  if (filename.toLowerCase().endsWith('.json') || trimmed.startsWith('{') || trimmed.startsWith('[')) {
+    const parsed = JSON.parse(trimmed) as { images?: Record<string, unknown>[] } | Record<string, unknown>[];
+    const rows = Array.isArray(parsed) ? parsed : Array.isArray(parsed.images) ? parsed.images : [];
+    const out: ObservedLensImage[] = [];
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      const x = Number(r.x_arcsec ?? r.x ?? r.ra);
+      const y = Number(r.y_arcsec ?? r.y ?? r.dec);
+      if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+      const item: ObservedLensImage = {
+        label: typeof r.label === 'string' && r.label.trim() ? r.label.trim() : String.fromCharCode(65 + (out.length % 26)),
+        x_arcsec: x,
+        y_arcsec: y,
+      };
+      if (r.flux_ratio !== undefined && Number.isFinite(Number(r.flux_ratio))) {
+        item.flux_ratio = Number(r.flux_ratio);
+      }
+      if (r.time_delay_days !== undefined && Number.isFinite(Number(r.time_delay_days))) {
+        item.time_delay_days = Number(r.time_delay_days);
+      }
+      out.push(item);
+    }
+    if (out.length === 0) throw new Error('No valid observed image positions found in JSON.');
+    return out;
+  }
+
+  const lines = trimmed.split(/\r?\n/).map((l) => l.trim()).filter((l) => l.length > 0 && !l.startsWith('#'));
+  const out: ObservedLensImage[] = [];
+  for (let i = 0; i < lines.length; i++) {
+    const cols = lines[i].includes(',') ? lines[i].split(',').map((c) => c.trim()) : lines[i].split(/\s+/);
+    if (cols.length < 2) continue;
+    let label = String.fromCharCode(65 + (out.length % 26));
+    let x = Number(cols[0]);
+    let y = Number(cols[1]);
+    let rest = cols.slice(2);
+    if (!Number.isFinite(x) || !Number.isFinite(y)) {
+      if (cols.length >= 3) {
+        const x1 = Number(cols[1]);
+        const y1 = Number(cols[2]);
+        if (Number.isFinite(x1) && Number.isFinite(y1)) {
+          label = cols[0];
+          x = x1;
+          y = y1;
+          rest = cols.slice(3);
+        } else {
+          continue;
+        }
+      } else {
+        continue;
+      }
+    }
+    const item: ObservedLensImage = { label, x_arcsec: x, y_arcsec: y };
+    if (rest.length >= 1 && Number.isFinite(Number(rest[0]))) item.flux_ratio = Number(rest[0]);
+    if (rest.length >= 2 && Number.isFinite(Number(rest[1]))) item.time_delay_days = Number(rest[1]);
+    out.push(item);
+  }
+  if (out.length === 0) {
+    throw new Error(`No valid (x_arcsec, y_arcsec) rows parsed from '${filename}'.`);
+  }
+  return out;
+}
+
+export function serializeLenstronomyCsv(data: LenstronomyResponse): string {
+  const header = [
+    `# lenstronomy Strong Lensing Export (${data.preset_label})`,
+    `# engine_mode=${data.engine_mode ?? 'analytical_preview'}, engine_used=${data.engine_used ?? 'builtin_rust'}, z_l=${data.cosmology.z_lens}, z_s=${data.cosmology.z_source}, H0=${data.cosmology.h0_kms_mpc}`,
+    'label,x_arcsec,y_arcsec,radius_arcsec,kappa,gamma,magnification,flux_ratio_vs_first,parity,delta_fermat_arcsec2,time_delay_days,residual_arcsec',
+  ];
+  const rows = data.images.map((im) =>
+    [
+      im.label,
+      im.x_arcsec.toFixed(5),
+      im.y_arcsec.toFixed(5),
+      im.radius_arcsec.toFixed(5),
+      im.kappa.toFixed(5),
+      im.gamma.toFixed(5),
+      im.magnification.toFixed(4),
+      im.flux_ratio_vs_first.toFixed(4),
+      im.parity,
+      im.delta_fermat_arcsec2.toFixed(5),
+      im.time_delay_days.toFixed(3),
+      im.residual_arcsec.toExponential(2),
+    ].join(','),
+  );
+  return [...header, ...rows].join('\n') + '\n';
+}
+
+export function serializeLenstronomyLatex(data: LenstronomyResponse): string {
+  const rows = data.images
+    .map(
+      (im) =>
+        `${im.label} & (${im.x_arcsec.toFixed(3)}, ${im.y_arcsec.toFixed(3)}) & ${im.kappa.toFixed(3)} & ${im.magnification.toFixed(2)} & ${im.parity} & ${im.time_delay_days.toFixed(2)} \\\\`,
+    )
+    .join('\n');
+  return [
+    '\\begin{deluxetable}{cccccc}',
+    `\\tablecaption{Solved Multiple Images for ${data.preset_label} ($z_l=${data.cosmology.z_lens.toFixed(3)}$, $z_s=${data.cosmology.z_source.toFixed(3)}$, $H_0=${data.cosmology.h0_kms_mpc.toFixed(1)}$)}`,
+    '\\tablehead{\\colhead{Image} & \\colhead{Position (arcsec)} & \\colhead{$\\kappa$} & \\colhead{$\\mu$} & \\colhead{Parity} & \\colhead{$\\Delta t$ (d)}}',
+    '\\startdata',
+    rows,
+    '\\enddata',
+    '\\end{deluxetable}',
+    '',
+  ].join('\n');
+}
+
+export function serializeLenstronomyJson(data: LenstronomyResponse): string {
+  return JSON.stringify(
+    {
+      preset_id: data.preset_id,
+      preset_label: data.preset_label,
+      engine_mode: data.engine_mode ?? 'analytical_preview',
+      engine_used: data.engine_used ?? 'builtin_rust',
+      upstream_version: data.upstream_version ?? null,
+      cosmology: data.cosmology,
+      summary: data.summary,
+      images: data.images,
+      observed_comparison: data.observed_comparison ?? null,
+    },
+    null,
+    2,
+  );
 }
 
 export function normalizeLenstronomyPresetId(raw: string | null | undefined): LenstronomyPresetId | null {
@@ -384,6 +552,8 @@ export class LenstronomyToolkitModal {
   private showCritCurves = true;
   private showCaustics = true;
   private showImageLabels = true;
+  private observedImages: ObservedLensImage[] | null = null;
+  private observedCutout: ObservedLensCutout | null = null;
 
   private canvas!: HTMLCanvasElement;
   private statusEl!: HTMLElement;
@@ -433,11 +603,11 @@ export class LenstronomyToolkitModal {
       <div class="studio-modal lenstronomy-modal" role="dialog" aria-modal="true" aria-label="lenstronomy Strong Gravitational Lensing Studio">
         <header class="lenstronomy-header">
           <div class="lenstronomy-title-block">
-            <span class="lenstronomy-kicker">Dual-Engine Strong Lensing Studio</span>
+            <span class="lenstronomy-kicker">Strong Gravitational Lensing Studio</span>
             <h2>lenstronomy Gravitational Lensing</h2>
           </div>
           <div class="lenstronomy-header-meta">
-            <span class="lenstronomy-engine-pill" data-role="engine">Native Rust SIE + Shear + NFW</span>
+            <span class="lenstronomy-engine-pill" data-role="engine">Analytical Preview</span>
             <span class="lenstronomy-status" data-role="status" role="status" aria-live="polite">Ready</span>
             <button type="button" class="lenstronomy-close" data-action="close" aria-label="Close lenstronomy studio">
               ${iconSvg('close')}
@@ -546,13 +716,93 @@ export class LenstronomyToolkitModal {
                 <input type="checkbox" data-param-bool="subhaloEnabled" />
                 NFW Dark-Matter Subhalo Perturber
               </label>
-              <div class="lenstronomy-slider" data-subhalo-control>
-                <div class="lenstronomy-slider-head">
-                  <label for="lens-sub-m">log<sub>10</sub>(<em>M</em><sub>200</sub> / M<sub>☉</sub>)</label>
-                  <span data-val="subhaloLog10M200">9.20</span>
+              <div data-subhalo-control>
+                <div class="lenstronomy-slider">
+                  <div class="lenstronomy-slider-head">
+                    <label for="lens-sub-m">log<sub>10</sub>(<em>M</em><sub>200</sub> / M<sub>☉</sub>)</label>
+                    <span data-val="subhaloLog10M200">9.20</span>
+                  </div>
+                  <input id="lens-sub-m" type="range" min="7.5" max="11.0" step="0.1" value="9.2" data-param="subhaloLog10M200" />
                 </div>
-                <input id="lens-sub-m" type="range" min="7.5" max="11.0" step="0.1" value="9.2" data-param="subhaloLog10M200" />
+                <div class="lenstronomy-slider">
+                  <div class="lenstronomy-slider-head">
+                    <label for="lens-sub-c">Subhalo <em>c</em><sub>200</sub></label>
+                    <span data-val="subhaloC200">18.0</span>
+                  </div>
+                  <input id="lens-sub-c" type="range" min="4" max="40" step="1" value="18" data-param="subhaloC200" />
+                </div>
+                <div class="lenstronomy-slider">
+                  <div class="lenstronomy-slider-head">
+                    <label for="lens-sub-x">Subhalo <em>x</em> (&Prime;)</label>
+                    <span data-val="subhaloX">1.15&Prime;</span>
+                  </div>
+                  <input id="lens-sub-x" type="range" min="-3.0" max="3.0" step="0.05" value="1.15" data-param="subhaloX" />
+                </div>
+                <div class="lenstronomy-slider">
+                  <div class="lenstronomy-slider-head">
+                    <label for="lens-sub-y">Subhalo <em>y</em> (&Prime;)</label>
+                    <span data-val="subhaloY">0.75&Prime;</span>
+                  </div>
+                  <input id="lens-sub-y" type="range" min="-3.0" max="3.0" step="0.05" value="0.75" data-param="subhaloY" />
+                </div>
               </div>
+            </div>
+
+            <details class="lenstronomy-advanced">
+              <summary>Advanced Shear, FOV &amp; Source</summary>
+              <div class="lenstronomy-slider-group">
+                <div class="lenstronomy-slider">
+                  <div class="lenstronomy-slider-head">
+                    <label for="lens-gamma-pa">Shear PA <em>&phi;</em><sub>ext</sub> (&deg;)</label>
+                    <span data-val="gammaExtPaDeg">24&deg;</span>
+                  </div>
+                  <input id="lens-gamma-pa" type="range" min="-90" max="90" step="2" value="24" data-param="gammaExtPaDeg" />
+                </div>
+                <div class="lenstronomy-slider">
+                  <div class="lenstronomy-slider-head">
+                    <label for="lens-fov">FOV Half-Width (&Prime;)</label>
+                    <span data-val="fovHalfArcsec">3.6&Prime;</span>
+                  </div>
+                  <input id="lens-fov" type="range" min="1.2" max="8.0" step="0.2" value="3.6" data-param="fovHalfArcsec" />
+                </div>
+                <div class="lenstronomy-slider">
+                  <div class="lenstronomy-slider-head">
+                    <label for="lens-om">Matter Density &Omega;<sub>m</sub></label>
+                    <span data-val="omegaM">0.30</span>
+                  </div>
+                  <input id="lens-om" type="range" min="0.15" max="0.50" step="0.01" value="0.30" data-param="omegaM" />
+                </div>
+                <div class="lenstronomy-slider">
+                  <div class="lenstronomy-slider-head">
+                    <label for="lens-sersic-n">Source Sersic <em>n</em></label>
+                    <span data-val="sourceSersicN">1.5</span>
+                  </div>
+                  <input id="lens-sersic-n" type="range" min="0.5" max="4.0" step="0.1" value="1.5" data-param="sourceSersicN" />
+                </div>
+                <div class="lenstronomy-slider">
+                  <div class="lenstronomy-slider-head">
+                    <label for="lens-src-q">Source Axis Ratio <em>q</em><sub>s</sub></label>
+                    <span data-val="sourceAxisRatio">0.75</span>
+                  </div>
+                  <input id="lens-src-q" type="range" min="0.30" max="1.00" step="0.02" value="0.75" data-param="sourceAxisRatio" />
+                </div>
+                <div class="lenstronomy-slider">
+                  <div class="lenstronomy-slider-head">
+                    <label for="lens-src-pa">Source PA (&deg;)</label>
+                    <span data-val="sourcePaDeg">20&deg;</span>
+                  </div>
+                  <input id="lens-src-pa" type="range" min="-90" max="90" step="5" value="20" data-param="sourcePaDeg" />
+                </div>
+              </div>
+            </details>
+
+            <div class="lenstronomy-field lenstronomy-upload-box">
+              <label for="lens-obs-upload">Observed Data (.fits, .hdf5, .h5, .csv, .dat, .json)</label>
+              <div style="display:flex;gap:6px;align-items:center;">
+                <input id="lens-obs-upload" type="file" accept=".fits,.fit,.hdf5,.h5,.csv,.dat,.txt,.json" data-role="obs-upload" style="max-width:170px;" />
+                <button type="button" class="lenstronomy-btn" data-action="clear-obs" hidden>Clear</button>
+              </div>
+              <small data-role="obs-summary" style="opacity:0.8;"></small>
             </div>
 
             <div class="lenstronomy-overlays" aria-label="Overlay Controls">
@@ -613,6 +863,10 @@ export class LenstronomyToolkitModal {
               <div class="lenstronomy-export-bar">
                 <button type="button" class="lenstronomy-btn" data-action="copy-py">Copy run_lenstronomy.py</button>
                 <button type="button" class="lenstronomy-btn" data-action="download-py">Download run_lenstronomy.py</button>
+                <button type="button" class="lenstronomy-btn" data-action="download-csv">Download CSV</button>
+                <button type="button" class="lenstronomy-btn" data-action="download-json">Download JSON</button>
+                <button type="button" class="lenstronomy-btn" data-action="download-tex">Download LaTeX</button>
+                <button type="button" class="lenstronomy-btn" data-action="download-png">Download PNG</button>
                 <button type="button" class="lenstronomy-btn" data-action="copy-bib">Copy BibTeX</button>
               </div>
               <pre class="lenstronomy-code" data-role="script"></pre>
@@ -666,12 +920,97 @@ export class LenstronomyToolkitModal {
         const num = Number(input.value);
         if (!Number.isFinite(num)) return;
         (this.params as unknown as Record<string, unknown>)[key] = num;
+        // Keep zSource strictly > zLens and sync slider DOM so UI always matches solver payload
+        if (key === 'zLens' && this.params.zSource <= this.params.zLens + 0.05) {
+          this.params.zSource = Math.min(3.5, Number((this.params.zLens + 0.06).toFixed(3)));
+          const zsInput = this.el.querySelector<HTMLInputElement>('input[data-param="zSource"]');
+          if (zsInput) zsInput.value = String(this.params.zSource);
+        } else if (key === 'zSource' && this.params.zSource <= this.params.zLens + 0.05) {
+          this.params.zSource = Math.min(3.5, Number((this.params.zLens + 0.06).toFixed(3)));
+          input.value = String(this.params.zSource);
+        }
         // Clear preset to null on manual parameter edit
         this.params.preset = null;
         this.presetSelectEl.value = 'custom';
         this.syncReadouts();
         this.scheduleSolve(110);
       });
+    });
+
+    const obsUploadInput = this.el.querySelector<HTMLInputElement>('[data-role="obs-upload"]');
+    const clearObsBtn = this.el.querySelector<HTMLButtonElement>('[data-action="clear-obs"]');
+    const obsSummaryEl = this.el.querySelector<HTMLElement>('[data-role="obs-summary"]');
+
+    obsUploadInput?.addEventListener('change', () => {
+      const file = obsUploadInput.files?.[0];
+      if (!file) return;
+      const lower = file.name.toLowerCase();
+      const isBinary = lower.endsWith('.fits') || lower.endsWith('.fit') || lower.endsWith('.hdf5') || lower.endsWith('.h5');
+      if (isBinary) {
+        void file
+          .arrayBuffer()
+          .then(async (buf) => {
+            const bytes = new Uint8Array(buf);
+            let bin = '';
+            for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+            const res = await fetch(`${API_BASE}/api/toolkits/lenstronomy/upload`, {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                filename: file.name,
+                content_base64: btoa(bin),
+                grid_size: 64,
+              }),
+            });
+            if (!res.ok) {
+              throw new Error((await res.text()).slice(0, 160));
+            }
+            const parsed = (await res.json()) as {
+              observed_cutout?: ObservedLensCutout | null;
+              observed_images?: ObservedLensImage[];
+            };
+            this.observedCutout = parsed.observed_cutout ?? null;
+            this.observedImages = parsed.observed_images?.length ? parsed.observed_images : null;
+            if (this.observedCutout?.fov_half_arcsec && Number.isFinite(this.observedCutout.fov_half_arcsec)) {
+              this.params.fovHalfArcsec = Math.max(1.2, Math.min(8.0, this.observedCutout.fov_half_arcsec));
+              this.syncControlsFromParams();
+            }
+            if (clearObsBtn) clearObsBtn.hidden = false;
+            if (obsSummaryEl) obsSummaryEl.textContent = `Loaded cutout: ${file.name}`;
+            this.scheduleSolve(0);
+          })
+          .catch((err) => {
+            this.opts.onNotify?.('Observed data upload failed', String(err).slice(0, 140));
+          })
+          .finally(() => {
+            obsUploadInput.value = '';
+          });
+      } else {
+        void file
+          .text()
+          .then((text) => {
+            const imgs = parseObservedLensTableText(text, file.name);
+            this.observedImages = imgs;
+            this.observedCutout = null;
+            if (clearObsBtn) clearObsBtn.hidden = false;
+            if (obsSummaryEl) obsSummaryEl.textContent = `Loaded ${imgs.length} observed images (${file.name})`;
+            this.scheduleSolve(0);
+          })
+          .catch((err) => {
+            this.opts.onNotify?.('Observed table parse failed', String(err).slice(0, 140));
+          })
+          .finally(() => {
+            obsUploadInput.value = '';
+          });
+      }
+    });
+
+    clearObsBtn?.addEventListener('click', () => {
+      this.observedImages = null;
+      this.observedCutout = null;
+      if (clearObsBtn) clearObsBtn.hidden = true;
+      if (obsSummaryEl) obsSummaryEl.textContent = '';
+      this.scheduleSolve(0);
     });
 
     this.el.querySelectorAll<HTMLInputElement>('input[data-param-bool]').forEach((input) => {
@@ -724,6 +1063,34 @@ export class LenstronomyToolkitModal {
       if (!this.data) return;
       downloadTextFile(this.data.run_lenstronomy_py, 'run_lenstronomy.py');
       this.opts.onNotify?.('Downloaded run_lenstronomy.py', this.data.preset_label);
+    });
+
+    this.el.querySelector('[data-action="download-csv"]')?.addEventListener('click', () => {
+      if (!this.data) return;
+      downloadTextFile(serializeLenstronomyCsv(this.data), 'lenstronomy_images.csv', 'text/csv');
+      this.opts.onNotify?.('Downloaded lenstronomy_images.csv', this.data.preset_label);
+    });
+
+    this.el.querySelector('[data-action="download-json"]')?.addEventListener('click', () => {
+      if (!this.data) return;
+      downloadTextFile(serializeLenstronomyJson(this.data), 'lenstronomy_result.json', 'application/json');
+      this.opts.onNotify?.('Downloaded lenstronomy_result.json', this.data.preset_label);
+    });
+
+    this.el.querySelector('[data-action="download-tex"]')?.addEventListener('click', () => {
+      if (!this.data) return;
+      downloadTextFile(serializeLenstronomyLatex(this.data), 'lenstronomy_table.tex', 'text/plain');
+      this.opts.onNotify?.('Downloaded lenstronomy_table.tex', this.data.preset_label);
+    });
+
+    this.el.querySelector('[data-action="download-png"]')?.addEventListener('click', () => {
+      if (!this.data || !this.canvas) return;
+      const url = this.canvas.toDataURL('image/png');
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = `lenstronomy_${this.activeTab}.png`;
+      a.click();
+      this.opts.onNotify?.('Downloaded PNG figure', this.data.preset_label);
     });
 
     this.el.querySelector('[data-action="copy-bib"]')?.addEventListener('click', () => {
@@ -851,13 +1218,22 @@ export class LenstronomyToolkitModal {
     setVal('axisRatioQ', fmtFinite(this.params.axisRatioQ, 2));
     setVal('lensPaDeg', `${fmtFinite(this.params.lensPaDeg, 0)}°`);
     setVal('gammaExt', fmtFinite(this.params.gammaExt, 3));
+    setVal('gammaExtPaDeg', `${fmtFinite(this.params.gammaExtPaDeg, 0)}°`);
     setVal('sourceX', `${fmtFinite(this.params.sourceX, 2)}"`);
     setVal('sourceY', `${fmtFinite(this.params.sourceY, 2)}"`);
     setVal('sourceReff', `${fmtFinite(this.params.sourceReff, 2)}"`);
+    setVal('sourceSersicN', fmtFinite(this.params.sourceSersicN, 1));
+    setVal('sourceAxisRatio', fmtFinite(this.params.sourceAxisRatio, 2));
+    setVal('sourcePaDeg', `${fmtFinite(this.params.sourcePaDeg, 0)}°`);
+    setVal('fovHalfArcsec', `${fmtFinite(this.params.fovHalfArcsec, 1)}"`);
     setVal('h0KmsMpc', fmtFinite(this.params.h0KmsMpc, 1));
+    setVal('omegaM', fmtFinite(this.params.omegaM, 2));
     setVal('zLens', fmtFinite(this.params.zLens, 3));
     setVal('zSource', fmtFinite(this.params.zSource, 3));
     setVal('subhaloLog10M200', fmtFinite(this.params.subhaloLog10M200, 2));
+    setVal('subhaloC200', fmtFinite(this.params.subhaloC200, 1));
+    setVal('subhaloX', `${fmtFinite(this.params.subhaloX, 2)}"`);
+    setVal('subhaloY', `${fmtFinite(this.params.subhaloY, 2)}"`);
   }
 
   isOpen(): boolean {
@@ -957,9 +1333,11 @@ export class LenstronomyToolkitModal {
       const status = (await res.json()) as LenstronomyEngineStatus;
       if (this.statusAbort !== controller || !this.openFlag) return;
       if (status.external_available && status.external_version) {
-        setDetectedOnlyBadge(this.engineEl, `lenstronomy ${status.external_version}`);
+        this.engineEl.textContent = `lenstronomy ${status.external_version} (Upstream)`;
+        this.engineEl.dataset.tooltip = status.message;
       } else {
-        this.engineEl.textContent = 'Native Rust SIE + Shear + NFW';
+        this.engineEl.textContent = 'Analytical Preview';
+        this.engineEl.dataset.tooltip = status.message;
       }
     } catch (err) {
       if ((err as Error)?.name === 'AbortError') return;
@@ -974,7 +1352,10 @@ export class LenstronomyToolkitModal {
     this.runAbort = controller;
     this.statusEl.textContent = 'Solving lens equation...';
 
-    const payload = buildLenstronomyRunPayload(this.params, 64);
+    const payload = buildLenstronomyRunPayload(this.params, 64, {
+      observedImages: this.observedImages,
+      observedCutout: this.observedCutout,
+    });
 
     try {
       const res = await fetch(`${API_BASE}/api/toolkits/lenstronomy/run`, {
@@ -993,7 +1374,23 @@ export class LenstronomyToolkitModal {
       const data = (await res.json()) as LenstronomyResponse;
       if (seq !== this.reqSeq || !this.openFlag) return;
       this.data = data;
-      this.statusEl.textContent = `${data.summary.image_configuration} (${data.summary.num_images} images)`;
+      if (data.engine_mode === 'upstream') {
+        this.engineEl.textContent = data.upstream_version
+          ? `lenstronomy ${data.upstream_version} (Upstream)`
+          : 'lenstronomy (Upstream)';
+        this.engineEl.dataset.tooltip = 'Executed real upstream lenstronomy in managed Python environment.';
+      } else {
+        this.engineEl.textContent = 'Analytical Preview';
+        this.engineEl.dataset.tooltip =
+          data.fallback_reason ||
+          'Analytical Preview (Built-in Rust SIE + Shear + NFW); install the managed dyn env for upstream lenstronomy.';
+      }
+      const obsSuffix = data.observed_comparison?.astrometric_rms_arcsec != null
+        ? ` | Obs RMS ${data.observed_comparison.astrometric_rms_arcsec.toFixed(3)}"`
+        : data.observed_comparison?.cutout_rms_residual != null
+          ? ` | Cutout RMS ${data.observed_comparison.cutout_rms_residual.toFixed(3)}`
+          : '';
+      this.statusEl.textContent = `${data.summary.image_configuration} (${data.summary.num_images} images)${obsSuffix}`;
       this.renderKpis(data);
       this.renderImagesTable(data);
       this.scriptEl.textContent = data.run_lenstronomy_py;
@@ -1214,8 +1611,27 @@ export class LenstronomyToolkitModal {
       ctx.stroke();
     }
 
-    // Solved point-source images A, B, C, D
+    // Uploaded observed image positions (green diamonds)
+    if (this.observedImages && this.observedImages.length > 0) {
+      ctx.strokeStyle = '#4ade80';
+      ctx.lineWidth = 1.6;
+      for (const obs of this.observedImages) {
+        const [ox, oy] = toPx(obs.x_arcsec, obs.y_arcsec);
+        ctx.beginPath();
+        ctx.moveTo(ox, oy - 5);
+        ctx.lineTo(ox + 5, oy);
+        ctx.lineTo(ox, oy + 5);
+        ctx.lineTo(ox - 5, oy);
+        ctx.closePath();
+        ctx.stroke();
+      }
+    }
+
+    // Solved point-source images A, B, C, D with theme-contrast-safe halo + fill
     if (this.showImageLabels) {
+      const isLight = store.get().theme === 'light';
+      const labelFill = isLight ? '#0f172a' : '#ffffff';
+      const labelHalo = isLight ? 'rgba(255,255,255,0.92)' : 'rgba(9,11,16,0.90)';
       ctx.font = `600 11px ${UI_SANS}`;
       for (const img of data.images) {
         const [ix, iy] = toPx(img.x_arcsec, img.y_arcsec);
@@ -1226,7 +1642,10 @@ export class LenstronomyToolkitModal {
         ctx.strokeStyle = '#090b10';
         ctx.lineWidth = 1.2;
         ctx.stroke();
-        ctx.fillStyle = '#ffffff';
+        ctx.strokeStyle = labelHalo;
+        ctx.lineWidth = 3;
+        ctx.strokeText(img.label, ix + 6, iy - 5);
+        ctx.fillStyle = labelFill;
         ctx.fillText(img.label, ix + 6, iy - 5);
       }
     }
@@ -1285,6 +1704,45 @@ export class LenstronomyToolkitModal {
     ctx.fillStyle = text;
     ctx.font = `600 12px ${UI_SANS}`;
     ctx.fillText(title, px, py - 10);
+
+    // Draw vertical colorbar with min/max ticks to the right of the heatmap
+    const cbW = 8;
+    const cbX = px + size + 8;
+    if (cbX + cbW + 34 <= x0 + w) {
+      let minV = Infinity;
+      let maxV = -Infinity;
+      for (let i = 0; i < field.length; i++) {
+        const v = field[i];
+        if (Number.isFinite(v)) {
+          if (v < minV) minV = v;
+          if (v > maxV) maxV = v;
+        }
+      }
+      if (!Number.isFinite(minV) || !Number.isFinite(maxV) || maxV <= minV) {
+        minV = 0;
+        maxV = 1;
+      }
+      const steps = 40;
+      const segH = size / steps;
+      for (let i = 0; i < steps; i++) {
+        const frac = 1 - i / (steps - 1);
+        const rgb =
+          palette === 'diverging'
+            ? divergingColor(frac * 2 - 1)
+            : palette === 'inferno'
+              ? infernoColor(frac)
+              : viridisColor(frac);
+        ctx.fillStyle = `rgb(${rgb[0]},${rgb[1]},${rgb[2]})`;
+        ctx.fillRect(cbX, py + i * segH, cbW, segH + 1);
+      }
+      ctx.strokeStyle = border;
+      ctx.lineWidth = 0.8;
+      ctx.strokeRect(cbX, py, cbW, size);
+      ctx.fillStyle = text;
+      ctx.font = `10px ${UI_SANS}`;
+      ctx.fillText(maxV.toFixed(1), cbX + cbW + 3, py + 9);
+      ctx.fillText(minV.toFixed(1), cbX + cbW + 3, py + size);
+    }
   }
 
   private drawH0CurvePanel(
