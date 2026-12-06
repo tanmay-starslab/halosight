@@ -317,10 +317,10 @@ pub fn is_within_allowed_roots(canonical_path: &Path, allowed_roots: &[PathBuf])
     #[cfg(windows)]
     {
         let norm_path = strip_windows_verbatim_prefix(canonical_path.to_path_buf());
-        return allowed_roots.iter().any(|root| {
+        allowed_roots.iter().any(|root| {
             let norm_root = strip_windows_verbatim_prefix(root.clone());
             norm_path.starts_with(&norm_root)
-        });
+        })
     }
     #[cfg(not(windows))]
     {
