@@ -43,6 +43,7 @@ check:
 	$(PYTHON) scripts/audit_ui_invariants.py
 	$(PYTHON) -m pytest -q scripts/tests python/cgs_client/tests scripts/test_cgs_live_client.py
 	$(PYTHON) scripts/benchmark_astro_3dgs.py --counts 2000 --ratios 1 4 16 --grid-size 64 --json-out /tmp/astro3dgs-ci-bench.json
+	$(PYTHON) scripts/generate_ac_paper_figures.py --bench-json /tmp/astro3dgs-ci-bench.json --out-dir /tmp/astro3dgs-ci-figures --quiet
 
 test:
 	$(CARGO) clippy --locked --workspace --all-targets -- -D warnings

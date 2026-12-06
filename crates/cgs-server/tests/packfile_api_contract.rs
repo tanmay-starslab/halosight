@@ -2,10 +2,13 @@
 
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
-use cgs_core::packfile::{CompressionCodec, PackDtype, PackKey, PackfileWriter, COARSE_PREVIEW_DIM};
+use cgs_core::packfile::{
+    crc32_ieee, CompressionCodec, PackDtype, PackKey, PackfileHeader, PackfileWriter,
+    COARSE_PREVIEW_DIM, PACKFILE_HEADER_SIZE, PACKFILE_MAGIC, PACKFILE_VERSION,
+};
 use cgs_server::packfile_api::{
     packfile_object_id, PackfileStatusResponse, HEADER_PACK_DIMS, HEADER_PACK_DTYPE,
-    HEADER_PACK_LOOKUP_US,
+    HEADER_PACK_LOOKUP_US, HTTP_PACKFILE_LIMITS,
 };
 use cgs_server::{build_router, AppState};
 use http_body_util::BodyExt;
@@ -916,5 +919,101 @@ async fn packfile_entry_serves_u16_f64_non_cubic_evicts_corrupt_crc_and_validate
     for uri in bad_queries {
         let (status, _, _) = get_bytes(&app, uri).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "expected 400 for {uri}");
+    }
+}
+
+#[tokio::test]
+async fn packfile_http_enforces_http_packfile_limits_on_status_and_entry() {
+    let tmp = TempDirGuard::new("http-limits");
+    let pack_dir = tmp.path().join("packs");
+    std::fs::create_dir_all(&pack_dir).unwrap();
+
+    // Craft a synthetic CGSPACK1 file declaring raw_len exceeding HTTP_PACKFILE_LIMITS.max_entry_raw_bytes
+    // (128 MiB) while staying tiny on disk (~100 bytes).
+    let oversized_raw_len = HTTP_PACKFILE_LIMITS.max_entry_raw_bytes + 1;
+    let obj_bytes = b"huge-obj";
+    let fld_bytes = b"density";
+    let mut toc = Vec::new();
+    toc.extend_from_slice(&(obj_bytes.len() as u16).to_le_bytes());
+    toc.extend_from_slice(obj_bytes);
+    toc.extend_from_slice(&0u16.to_le_bytes()); // level = 0
+    toc.extend_from_slice(&(fld_bytes.len() as u16).to_le_bytes());
+    toc.extend_from_slice(fld_bytes);
+    toc.push(CompressionCodec::Zlib as u8);
+    toc.push(PackDtype::Bytes as u8);
+    toc.extend_from_slice(&1u32.to_le_bytes());
+    toc.extend_from_slice(&1u32.to_le_bytes());
+    toc.extend_from_slice(&1u32.to_le_bytes());
+    toc.extend_from_slice(&PACKFILE_HEADER_SIZE.to_le_bytes()); // offset
+    toc.extend_from_slice(&1u64.to_le_bytes()); // compressed_len
+    toc.extend_from_slice(&oversized_raw_len.to_le_bytes());
+    toc.extend_from_slice(&0u32.to_le_bytes()); // crc32
+
+    let payload = [0u8; 1];
+    let toc_offset = PACKFILE_HEADER_SIZE + payload.len() as u64;
+    let header = PackfileHeader {
+        version: PACKFILE_VERSION,
+        flags: 0,
+        entry_count: 1,
+        toc_offset,
+        toc_len: toc.len() as u64,
+        toc_crc32: crc32_ieee(&toc),
+    };
+    let mut bytes = Vec::new();
+    bytes.extend_from_slice(&PACKFILE_MAGIC);
+    bytes.extend_from_slice(&header.version.to_le_bytes());
+    bytes.extend_from_slice(&header.flags.to_le_bytes());
+    bytes.extend_from_slice(&header.entry_count.to_le_bytes());
+    bytes.extend_from_slice(&header.toc_offset.to_le_bytes());
+    bytes.extend_from_slice(&header.toc_len.to_le_bytes());
+    bytes.extend_from_slice(&header.toc_crc32.to_le_bytes());
+    bytes.extend_from_slice(&0u32.to_le_bytes());
+    bytes.extend_from_slice(&payload);
+    bytes.extend_from_slice(&toc);
+    std::fs::write(pack_dir.join("oversized_raw.cgs-pack"), &bytes).unwrap();
+
+    // Also craft a packfile whose header declares entry_count > HTTP_PACKFILE_LIMITS.max_entries
+    let too_many_entries = HTTP_PACKFILE_LIMITS.max_entries + 1;
+    let mut header_only = Vec::new();
+    header_only.extend_from_slice(&PACKFILE_MAGIC);
+    header_only.extend_from_slice(&PACKFILE_VERSION.to_le_bytes());
+    header_only.extend_from_slice(&0u16.to_le_bytes());
+    header_only.extend_from_slice(&too_many_entries.to_le_bytes());
+    header_only.extend_from_slice(&PACKFILE_HEADER_SIZE.to_le_bytes());
+    header_only.extend_from_slice(&64u64.to_le_bytes());
+    header_only.extend_from_slice(&0u32.to_le_bytes());
+    header_only.extend_from_slice(&0u32.to_le_bytes());
+    header_only.resize(PACKFILE_HEADER_SIZE as usize + 64, 0);
+    std::fs::write(pack_dir.join("too_many_entries.cgs-pack"), &header_only).unwrap();
+
+    let app = router_with_pack_dir(tmp.path(), Some(pack_dir));
+
+    let (status, _, body) = get_bytes(&app, "/api/packfile/status").await;
+    assert_eq!(status, StatusCode::OK);
+    let st: PackfileStatusResponse = serde_json::from_slice(&body).unwrap();
+    assert_eq!(st.file_count, 2);
+    assert!(!st.offline_ready);
+    for f in &st.files {
+        assert!(!f.valid, "file {} should fail HTTP_PACKFILE_LIMITS", f.filename);
+        let err = f.error.as_deref().unwrap_or("");
+        assert!(
+            err.contains("exceeds limit"),
+            "expected limit error for {}, got: {err}",
+            f.filename
+        );
+    }
+
+    for pack_name in ["oversized_raw.cgs-pack", "too_many_entries.cgs-pack"] {
+        let (status, _, body) = get_bytes(
+            &app,
+            &format!("/api/packfile/entry?pack={pack_name}&object_id=huge-obj&field=density&lod=0"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::INTERNAL_SERVER_ERROR);
+        let err_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(
+            err_json["error"].as_str().unwrap_or("").contains("exceeds limit"),
+            "expected HTTP_PACKFILE_LIMITS rejection for {pack_name}, got {err_json}"
+        );
     }
 }
