@@ -317,6 +317,13 @@ class TestDocsAccuracy(unittest.TestCase):
         self.assertIn("6-Tab Pro 3D Render Studio", citation)
         self.assertIn("7-Style live-switchable Icon System", citation)
 
+        catalog = json.loads((ROOT / "ui" / "src" / "data" / "catalog_901.json").read_text(encoding="utf-8"))
+        suite_count = len({entry["suite"] for entry in catalog if isinstance(entry, dict) and entry.get("suite")})
+        self.assertIn(f"{suite_count} hosted simulation suites ({len(catalog)} objects)", citation_norm)
+        self.assertNotIn("96 /api/toolkits/*", citation)
+        self.assertNotIn("30-subcommand", citation)
+        self.assertNotIn("11 hosted simulation suites", citation)
+
         zenodo = json.loads((ROOT / ".zenodo.json").read_text(encoding="utf-8"))
         self.assertIn(f"{pub_mod_count} public modules", zenodo["description"])
         self.assertIn(f"{len(cli_names)}-subcommand headless CLI (cgs-cli)", zenodo["description"])
@@ -440,6 +447,36 @@ class TestDocsAccuracy(unittest.TestCase):
         ):
             self.assertIn(tk, tm.ENDPOINT_UPSTREAM)
             self.assertIn(tk, rendered_matrix)
+
+        # All upstream-capable /api/toolkits/<slug>/run endpoints must be listed in docs/API.md & docs-site/index.html
+        upstream_run_toolkits = (
+            "pyneb",
+            "rbcodes",
+            "lenstronomy",
+            "ppxf",
+            "radex",
+            "phoebe",
+            "colossus",
+            "pyigm",
+            "rebound",
+            "grizli",
+            "powderday",
+            "camb-class",
+            "rockstar",
+            "rascas",
+        )
+        api_tk_block = api_md.split("## 3C. Dual-Engine Astronomy Toolkits", 1)[1].split("## 4.", 1)[0]
+        docs_tk_block = docs_html.split('id="dual-engine-toolkits"', 1)[1].split('<div class="table-wrap">', 1)[0]
+        for tk in upstream_run_toolkits:
+            self.assertIn(f"`{tk}`", api_tk_block, f"Missing upstream-capable /run toolkit '{tk}' in docs/API.md 3C")
+            self.assertIn(f"<code>{tk}</code>", docs_tk_block, f"Missing upstream-capable /run toolkit '{tk}' in docs-site")
+
+        # CLOUDY c17.03 / c23.01 model parameter parity in docs/API.md Section 2
+        self.assertNotIn("## 2. Physics, CLOUDY c17.03 & Kinematics Endpoints", api_md)
+        for endpoint in ("/api/cloudy/ion-fractions", "/api/cloudy/emissivities"):
+            row = next(l for l in api_md.splitlines() if f"`{endpoint}`" in l)
+            self.assertIn("model=c17-fg11", row, f"{endpoint} row in docs/API.md must document ?model=c17-fg11|c23-fg20")
+            self.assertIn("c23-fg20", row, f"{endpoint} row in docs/API.md must document c23-fg20")
 
     def test_render_studio_and_icon_styles_documented(self) -> None:
         guide = (ROOT / "docs" / "GUIDE.md").read_text(encoding="utf-8")
@@ -934,6 +971,49 @@ class TestDocsAccuracy(unittest.TestCase):
         self.assertIn("payloadCrc32", manuscript)
         self.assertNotIn("payload CRC32 at header offset~32", manuscript)
         self.assertNotIn("pre-colored \\texttt{16 x f32}", manuscript)
+
+    def test_docs_site_docker_envs_voigtfit_c23_and_benchmark_counts(self) -> None:
+        index_html = (ROOT / "docs-site" / "index.html").read_text(encoding="utf-8")
+
+        # 1. Docker quickstart must not fail closed on CGS_BIND=0.0.0.0:8790 without CGS_AUTH_TOKEN
+        dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn('CGS_BIND="0.0.0.0:8790"', dockerfile)
+        docker_block = index_html.split('id="install-docker"', 1)[1].split('id="install-hpc"', 1)[0]
+        self.assertIn("CGS_AUTH_TOKEN", docker_block)
+        self.assertIn("Authorization: Bearer $CGS_AUTH_TOKEN", docker_block)
+        self.assertIn("CGS_ALLOW_UNAUTHENTICATED_REMOTE=1", docker_block)
+
+        # 2. Managed uv env groups + Analytical Preview fallback in docs-site
+        envs_dir = ROOT / "toolkits" / "envs"
+        env_groups = sorted(p.name for p in envs_dir.iterdir() if p.is_dir())
+        self.assertEqual(env_groups, ["cgm", "cigale", "dyn", "jax", "ppxf", "radex", "sed"])
+        tk_block = index_html.split('id="dual-engine-toolkits"', 1)[1].split('id="literature-cloudy-ifu"', 1)[0]
+        for grp in env_groups:
+            self.assertIn(f"<code>{grp}</code>", tk_block, f"Missing managed uv env '{grp}' in docs-site")
+        self.assertIn("Analytical Preview", tk_block)
+
+        # 3. Embedded CLOUDY c23.01 / FG20 LUT (not approximate)
+        cloudy_block = index_html.split('id="cloudy-c23-grid"', 1)[1].split('id="multi-instrument-ifu"', 1)[0]
+        self.assertNotIn("approximate", cloudy_block.lower())
+        self.assertIn("cloudy_ions_16_c23_fg20.bin", cloudy_block)
+        self.assertNotIn("civ_doublet", index_html)
+
+    def test_changelog_no_duplicate_bullets_or_1864_across_releases(self) -> None:
+        changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
+        bullets = [line.strip() for line in changelog.splitlines() if line.strip().startswith("- **")]
+        dup_bullets = {b: c for b, c in Counter(bullets).items() if c > 1}
+        self.assertEqual(dup_bullets, {}, f"Duplicate CHANGELOG bullets found: {list(dup_bullets.keys())}")
+
+        sections = re.split(r"^##\s+\[([^\]]+)\]", changelog, flags=re.MULTILINE)
+        # sections = [preamble, heading1, body1, heading2, body2, ...]
+        sections_with_1864 = [
+            sections[i] for i in range(1, len(sections), 2) if "#1864" in sections[i + 1]
+        ]
+        self.assertEqual(
+            sections_with_1864,
+            ["Unreleased"],
+            f"PR #1864 should appear only under [Unreleased], found in: {sections_with_1864}",
+        )
 
 
 if __name__ == "__main__":
