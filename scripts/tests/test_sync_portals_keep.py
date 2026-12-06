@@ -306,7 +306,9 @@ def test_resync_keeps_cgm_exports_when_upstream_lacks_them(tmp_path):
     """Issue #1567: re-syncing against cgm-atlas without HaloSight exports keeps vizdata/raymarch exports intact."""
     root, src = make_repo(tmp_path)
     cgm_local = root / "portals" / "cgm" / "js"
+    shared_local = root / "portals" / "shared" / "js"
     cgm_local.mkdir(parents=True)
+    shared_local.mkdir(parents=True, exist_ok=True)
     (cgm_local / "viewer3d.js").write_text(
         'import { multiMessengerList, ismFieldList } from "./vizdata.js";\n'
         'import { macroMax, packMacro } from "./raymarch.js";\n'
@@ -316,7 +318,7 @@ def test_resync_keeps_cgm_exports_when_upstream_lacks_them(tmp_path):
         "export function multiMessengerList() { return []; }\n"
         "export function ismFieldList() { return []; }\n"
     )
-    (cgm_local / "raymarch.js").write_text(
+    (shared_local / "raymarch.js").write_text(
         "export function macroMax() { return 0; }\n"
         "export function packMacro() { return null; }\n"
     )
@@ -329,7 +331,8 @@ def test_resync_keeps_cgm_exports_when_upstream_lacks_them(tmp_path):
     run = sync(root, src, "--force")
     assert run.returncode == 0, run.stderr
     assert "multiMessengerList" in (cgm_local / "vizdata.js").read_text()
-    assert "macroMax" in (cgm_local / "raymarch.js").read_text()
+    assert "macroMax" in (shared_local / "raymarch.js").read_text()
+    assert not (cgm_local / "raymarch.js").exists()
     assert "multiMessengerList" in (cgm_local / "viewer3d.js").read_text()
 
 
