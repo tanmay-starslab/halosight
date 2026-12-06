@@ -41,18 +41,19 @@ from .client import (
     BINARY_MIME,
     CANONICAL_TOOLKIT_SLUGS,
     TOOLKIT_STATUS_SUBPATH,
-    _BINARY_ACCEPT as BINARY_ACCEPT,
+    _BINARY_ACCEPT,
+    _TASK_ID_RE,
     _TOOLKIT_SLUG_RE,
     _TRANSIENT_HTTP_STATUSES,
     _is_retryable_request,
-    _json_dumps_strict,
     _resolve_ssl_context,
     _validate_no_crlf,
     _validate_timeout,
     decode_binary_payload,
     validate_base_url,
-    validate_task_id,
 )
+
+BINARY_ACCEPT = _BINARY_ACCEPT
 
 SUPPORTED_PROTOCOL_VERSIONS: Tuple[str, ...] = ("2025-06-18", "2025-03-26", "2024-11-05")
 MCP_PROTOCOL_VERSION = SUPPORTED_PROTOCOL_VERSIONS[0]
@@ -1294,12 +1295,33 @@ def validate_toolkit_id(toolkit_id: Any) -> str:
             f"Unknown toolkit_id {toolkit_id!r}; expected one of: {', '.join(CANONICAL_TOOLKIT_SLUGS)}"
         )
     return toolkit_id
+
+
+def validate_task_id(task_id: Any) -> str:
+    """Validate that `task_id` is a safe identifier (`[A-Za-z0-9._-]+`, no `..`)."""
+    if (
+        not isinstance(task_id, str)
+        or not task_id
+        or ".." in task_id
+        or not _TASK_ID_RE.fullmatch(task_id)
+    ):
+        raise ValueError(f"Invalid task_id {task_id!r}")
+    return task_id
+
+
+def _json_dumps_strict(obj: Any, **kwargs: Any) -> str:
+    """Serialize to strict RFC-8259 JSON, rejecting NaN/Infinity."""
+    return json.dumps(obj, allow_nan=False, **kwargs)
 # Fallback allowlist matching `EXECUTABLE_TOOLS` in crates/cgs-server/src/ai_workspace.rs
 # when talking to a server manifest that omits the `executable` boolean field.
 EXECUTABLE_TOOL_NAMES = frozenset(
     {
         "raycast",
         "voigt_fit",
+        "tng_spectra",
+        "field_map",
+        "survey",
+        "export",
         "tng_spectra_catalog",
         "obs_crossmatch",
         "survey_catalog",
@@ -1368,7 +1390,7 @@ def _is_valid_jsonrpc_id(req_id: Any) -> bool:
 class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Block cross-host, cross-port, or scheme-changing redirects to prevent Bearer token leaks."""
 
-    def redirect_request(  # type: ignore[override]
+    def redirect_request(
         self,
         req: urllib.request.Request,
         fp: Any,

@@ -225,8 +225,18 @@
 
 .settings-range {
   width: 100%;
+  min-height: 24px; /* WCAG 2.2 SC 2.5.8 */
+  height: 24px;
+  margin: 0;
+  padding: 0;
+  background: transparent;
   accent-color: var(--gold);
   cursor: pointer;
+}
+
+.settings-range:focus-visible {
+  outline: 2px solid var(--focus-ring);
+  outline-offset: 2px;
 }
 
 .settings-select {

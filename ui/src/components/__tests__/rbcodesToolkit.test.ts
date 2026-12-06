@@ -159,4 +159,19 @@ describe('RbcodesToolkitModal configuration, registration, and UI invariants', (
     assert.match(mainSrc, /onPopOut:\s*\(\)\s*=>\s*popOutToolkit\('rbcodes'\)/);
     assert.match(mainSrc, /onOpenRbcodesToolkit:/);
   });
+
+  it('supports Wave 3F user spectrum upload, honest provenance, 1-click cgm env install, upstream run, and CSV/JSON export', () => {
+    const modalSrc = src('components/RbcodesToolkitModal.ts');
+    assert.match(modalSrc, /TOOLKIT_UPLOAD_ACCEPT/);
+    assert.match(modalSrc, /parseUploadedToolkitFile/);
+    assert.match(modalSrc, /type="file"/);
+    assert.match(modalSrc, /custom_spectrum/);
+    assert.match(modalSrc, /formatEngineProvenance/);
+    assert.match(modalSrc, /triggerToolkitEnvInstall/);
+    assert.match(modalSrc, /Analytical Preview/);
+    assert.match(modalSrc, /Real Upstream/);
+    assert.match(modalSrc, /\/api\/upstream-spec\/run-step/);
+    assert.match(modalSrc, /exportToolkitJson/);
+    assert.match(modalSrc, /#rbc-csv-btn/);
+  });
 });

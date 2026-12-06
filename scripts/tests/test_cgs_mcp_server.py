@@ -224,7 +224,7 @@ def test_tools_list_filters_non_executable_tools_and_exposes_confirmed_argument(
                             "input_schema": {"type": "object", "properties": {}},
                         },
                         {
-                            "name": "field_map",
+                            "name": "unregistered_manifest_tool",
                             "description": "Non-executable tool without executable flag.",
                             "read_only": True,
                             "requires_confirmation": False,

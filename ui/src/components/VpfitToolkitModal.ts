@@ -9,7 +9,18 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist } from '../lib/rovingTablist';
-import { detectedOnlyLabel } from '../lib/engineLabel';
+import { fetchEnvs } from '../lib/managedEnvs';
+import {
+  TOOLKIT_UPLOAD_ACCEPT,
+  exportToolkitCsv,
+  exportToolkitJson,
+  extractNumericTriplets,
+  formatEngineProvenance,
+  parseUploadedToolkitFile,
+  triggerToolkitEnvInstall,
+  type EngineProvenanceMode,
+  type UploadedToolkitDataset,
+} from '../lib/toolkitRealTools';
 export interface VpfitToolkitModalOptions {
   onNotify?: (message: string, sub?: string) => void;
   onClose?: () => void;
@@ -497,6 +508,12 @@ export class VpfitToolkitModal {
   private presets: VpfitPresetSpec[] = [];
   private lastResult: VpfitApiResult | null = null;
   private bridgeStatus: VpfitBridgeStatus | null = null;
+  private cgmEnvReady = false;
+  private activeEngineMode: EngineProvenanceMode = 'analytical_preview';
+  private upstreamResult: Record<string, unknown> | null = null;
+  private uploadedDataset: UploadedToolkitDataset | null = null;
+  private observedSpectraUpload: Array<{ ion: string; vel_kms: number[]; flux_obs: number[]; flux_err: number[] }> | null = null;
+  private installBusy = false;
   private exportTab: ExportTabId = 'f26';
   private pendingTimer: number | null = null;
   private fetchSeq = 0;
@@ -564,12 +581,27 @@ export class VpfitToolkitModal {
               <input class="vpfit-input vpfit-input-num" type="number" step="1" min="5" max="200" value="32" data-vpfit-snr aria-label="Signal to noise ratio">
             </label>
             <button type="button" class="vpfit-btn vpfit-btn-primary" data-vpfit-run>Evaluate</button>
+            <button type="button" class="vpfit-btn" data-vpfit-install-env style="display:none;" data-tooltip="Install managed cgm environment with VoigtFit">Install Managed Env (cgm)</button>
+            <button type="button" class="vpfit-btn" data-vpfit-run-upstream style="display:none;" data-tooltip="Execute Voigt profile fit with real upstream VoigtFit">Run Upstream</button>
             <button type="button" class="vpfit-btn" data-vpfit-popout data-tooltip="Open full-window toolkit">Pop-out</button>
             <button type="button" class="vpfit-btn" data-vpfit-close aria-label="Close">Close</button>
           </div>
         </header>
 
         <div class="vpfit-metrics" data-vpfit-metrics></div>
+
+        <div class="vpfit-header" style="padding:6px 14px;gap:8px;">
+          <div class="vpfit-controls">
+            <input type="file" accept="${TOOLKIT_UPLOAD_ACCEPT}" data-vpfit-file style="display:none;" aria-label="Upload user absorber spectrum" />
+            <button type="button" class="vpfit-btn" data-vpfit-upload data-tooltip="Upload observed 1D spectrum (CSV, TSV, JSON, FITS, HDF5)">Upload Spectrum (CSV / FITS / JSON / HDF5)</button>
+            <button type="button" class="vpfit-btn" data-vpfit-clear-upload style="display:none;">Clear File</button>
+            <span class="vpfit-cite-tag" data-vpfit-upload-status aria-live="polite">No user spectrum loaded</span>
+          </div>
+          <div class="vpfit-controls">
+            <button type="button" class="vpfit-btn" data-vpfit-export-csv data-tooltip="Download fitted components and spectrum as CSV">Export CSV</button>
+            <button type="button" class="vpfit-btn" data-vpfit-export-json data-tooltip="Download full VPFIT/VoigtFit payload with provenance as JSON">Export JSON</button>
+          </div>
+        </div>
 
         <div class="vpfit-body">
           <div class="vpfit-left">
@@ -676,7 +708,37 @@ export class VpfitToolkitModal {
 
     this.el.querySelector('[data-vpfit-close]')?.addEventListener('click', () => this.close());
     this.el.querySelector('[data-vpfit-run]')?.addEventListener('click', () => {
+      this.activeEngineMode = 'analytical_preview';
       void this.evaluateNow();
+    });
+    this.el.querySelector('[data-vpfit-install-env]')?.addEventListener('click', () => {
+      void this.installManagedEnv();
+    });
+    this.el.querySelector('[data-vpfit-run-upstream]')?.addEventListener('click', () => {
+      void this.runUpstreamVoigtFit();
+    });
+    this.el.querySelector('[data-vpfit-upload]')?.addEventListener('click', () => {
+      const inp = this.el.querySelector<HTMLInputElement>('[data-vpfit-file]');
+      if (inp) {
+        inp.value = '';
+        inp.click();
+      }
+    });
+    this.el.querySelector<HTMLInputElement>('[data-vpfit-file]')?.addEventListener('change', (ev) => {
+      const file = (ev.target as HTMLInputElement).files?.[0];
+      if (file) void this.handleUploadedSpectrum(file);
+    });
+    this.el.querySelector('[data-vpfit-clear-upload]')?.addEventListener('click', () => {
+      this.uploadedDataset = null;
+      this.observedSpectraUpload = null;
+      this.syncUploadUi();
+      void this.evaluateNow();
+    });
+    this.el.querySelector('[data-vpfit-export-csv]')?.addEventListener('click', () => {
+      this.exportCsv();
+    });
+    this.el.querySelector('[data-vpfit-export-json]')?.addEventListener('click', () => {
+      this.exportJson();
     });
     this.el.querySelector('[data-vpfit-popout]')?.addEventListener('click', () => {
       if (this.opts.onPopOut) {
@@ -918,6 +980,9 @@ export class VpfitToolkitModal {
         payload.components = this.components;
         payload.allow_empty_components = true;
       }
+      if (this.observedSpectraUpload && this.observedSpectraUpload.length > 0) {
+        payload.observed_spectra = this.observedSpectraUpload;
+      }
 
       const res = await fetch(`${API_BASE}/api/toolkits/vpfit/run`, {
         method: 'POST',
@@ -994,19 +1059,224 @@ export class VpfitToolkitModal {
     }
   }
 
+  private currentProvenance() {
+    const installed = Boolean(
+      this.bridgeStatus?.vpfit.available || this.bridgeStatus?.voigtfit.available || this.cgmEnvReady,
+    );
+    const pkgLabel = this.bridgeStatus?.vpfit.available && !this.bridgeStatus?.voigtfit.available
+      ? 'VPFIT'
+      : 'VoigtFit';
+    return formatEngineProvenance({
+      toolkitName: 'VPFIT / VoigtFit',
+      packageLabel: pkgLabel,
+      envGroup: 'cgm',
+      activeMode: this.activeEngineMode,
+      upstreamInstalled: installed,
+      upstreamVersion: null,
+      upstreamPrefix: 'Real Upstream',
+    });
+  }
+
+  private syncUploadUi(): void {
+    const statusEl = this.el.querySelector<HTMLElement>('[data-vpfit-upload-status]');
+    const clearBtn = this.el.querySelector<HTMLButtonElement>('[data-vpfit-clear-upload]');
+    if (statusEl) {
+      statusEl.textContent = this.uploadedDataset ? this.uploadedDataset.summary : 'No user spectrum loaded';
+    }
+    if (clearBtn) {
+      clearBtn.style.display = this.uploadedDataset ? 'inline-block' : 'none';
+    }
+  }
+
+  private syncEngineButtons(): void {
+    const prov = this.currentProvenance();
+    const installBtn = this.el.querySelector<HTMLButtonElement>('[data-vpfit-install-env]');
+    const upstreamBtn = this.el.querySelector<HTMLButtonElement>('[data-vpfit-run-upstream]');
+    if (installBtn) {
+      installBtn.style.display = prov.installVisible ? 'inline-block' : 'none';
+      installBtn.textContent = prov.installLabel;
+    }
+    if (upstreamBtn) {
+      upstreamBtn.style.display = prov.upstreamInstalled ? 'inline-block' : 'none';
+    }
+  }
+
+  private async handleUploadedSpectrum(file: File): Promise<void> {
+    this.errorEl.hidden = true;
+    try {
+      const ds = await parseUploadedToolkitFile(file);
+      this.uploadedDataset = ds;
+      const tri = extractNumericTriplets(
+        ds,
+        ['vel', 'velocity', 'vel_kms', 'wave_a', 'wavelength', 'wave', 'lambda'],
+        ['flux', 'flux_obs', 'norm_flux', 'normalized_flux', 'value'],
+        ['err', 'flux_err', 'error', 'sigma'],
+      );
+      if (tri && tri.xs.length >= 8) {
+        const isWave = tri.xCol.toLowerCase().includes('wav') || tri.xCol.toLowerCase().includes('lam');
+        const ionId = this.lastResult?.ion_spectra[0]?.ion ?? this.components[0]?.ion ?? 'HI';
+        const lambdaRest = this.lastResult?.ion_spectra[0]?.lambda_rest_a ?? 1215.6701;
+        const obsCenter = lambdaRest * (1 + this.zSys);
+        const cKms = 299792.458;
+        const velKms = isWave
+          ? tri.xs.map((w) => cKms * ((w - obsCenter) / Math.max(obsCenter, 1e-6)))
+          : tri.xs;
+        this.observedSpectraUpload = [
+          {
+            ion: ionId,
+            vel_kms: velKms,
+            flux_obs: tri.ys,
+            flux_err: tri.errs,
+          },
+        ];
+      }
+      this.syncUploadUi();
+      this.opts.onNotify?.('Loaded user absorber spectrum', ds.summary);
+      if (this.observedSpectraUpload) {
+        await this.evaluateNow();
+      }
+    } catch (err) {
+      this.errorEl.textContent = `Upload failed: ${err instanceof Error ? err.message : String(err)}`;
+      this.errorEl.hidden = false;
+    }
+  }
+
+  private async installManagedEnv(): Promise<void> {
+    if (this.installBusy) return;
+    this.installBusy = true;
+    const btn = this.el.querySelector<HTMLButtonElement>('[data-vpfit-install-env]');
+    if (btn) btn.disabled = true;
+    const statusEl = this.el.querySelector<HTMLElement>('[data-vpfit-upload-status]');
+    const res = await triggerToolkitEnvInstall({
+      envGroup: 'cgm',
+      backendId: 'voigtfit',
+      onProgress: (line) => {
+        if (statusEl) statusEl.textContent = `Installing cgm env: ${line.slice(0, 72)}`;
+      },
+    });
+    this.installBusy = false;
+    if (btn) btn.disabled = false;
+    if (res.ok) {
+      this.opts.onNotify?.('Installed cgm environment', 'Re-probing VoigtFit...');
+      await this.probeBridgeStatus();
+      this.syncUploadUi();
+    } else {
+      this.errorEl.textContent = `Managed env install failed: ${res.error ?? 'Unknown error'}`;
+      this.errorEl.hidden = false;
+      this.syncUploadUi();
+    }
+  }
+
+  private async runUpstreamVoigtFit(): Promise<void> {
+    if (!this.lastResult || this.lastResult.ion_spectra.length === 0) return;
+    const spec = this.lastResult.ion_spectra[0];
+    const cKms = 299792.458;
+    const obsCenter = spec.lambda_rest_a * (1 + this.zSys);
+    const waveA = spec.vel_kms.map((v) => obsCenter * (1 + v / cKms));
+    try {
+      const resp = await fetch(`${API_BASE}/api/upstream-spec/run-step`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          step: 'voigt_fit',
+          wave_a: waveA,
+          flux: spec.flux_obs,
+          err: spec.flux_err,
+          z_abs: this.zSys,
+          rest_wave_a: spec.lambda_rest_a,
+          n_components: Math.max(1, Math.min(6, this.components.length || 1)),
+          fwhm_kms: this.lastResult.lsf_fwhm_kms,
+        }),
+      });
+      const out = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
+      if (resp.ok && out.engine_mode === 'upstream') {
+        this.upstreamResult = out;
+        this.activeEngineMode = 'upstream';
+        this.renderMetrics();
+        this.opts.onNotify?.('Real Upstream VoigtFit completed', 'Fitted in managed cgm env');
+      } else {
+        this.activeEngineMode = 'analytical_preview';
+        this.renderMetrics();
+        this.opts.onNotify?.('Analytical Preview active', String(out.note ?? 'VoigtFit upstream execution unavailable'));
+      }
+    } catch {
+      this.activeEngineMode = 'analytical_preview';
+      this.renderMetrics();
+    }
+  }
+
+  private exportCsv(): void {
+    if (!this.lastResult) return;
+    const rows: Array<Array<string | number>> = [];
+    for (const spec of this.lastResult.ion_spectra) {
+      for (let i = 0; i < spec.vel_kms.length; i += 1) {
+        rows.push([
+          spec.ion,
+          spec.lambda_rest_a,
+          spec.vel_kms[i],
+          spec.flux_obs[i],
+          spec.flux_err[i],
+          spec.flux_model[i],
+          spec.residuals_sigma[i],
+        ]);
+      }
+    }
+    exportToolkitCsv(
+      `vpfit_${this.presetId}.csv`,
+      ['ion', 'lambda_rest_a', 'vel_kms', 'flux_obs', 'flux_err', 'flux_model', 'residual_sigma'],
+      rows,
+    );
+    this.opts.onNotify?.('Exported CSV', `vpfit_${this.presetId}.csv`);
+  }
+
+  private exportJson(): void {
+    if (!this.lastResult) return;
+    const prov = this.currentProvenance();
+    exportToolkitJson(
+      `vpfit_${this.presetId}.json`,
+      {
+        toolkit: 'vpfit',
+        engine_mode: prov.mode,
+        engine_label: prov.badgeText,
+        env_group: 'cgm',
+        upstream_version: null,
+        uploaded_file: this.uploadedDataset?.filename ?? null,
+        uploaded_rows: this.uploadedDataset?.rowCount ?? 0,
+      },
+      {
+        preset: this.presetId,
+        z_sys: this.zSys,
+        resolving_power: this.resolvingPower,
+        snr: this.snr,
+        tie_groups: this.tieGroups,
+        components: this.components,
+      },
+      {
+        analytical_preview: this.lastResult,
+        upstream: this.upstreamResult,
+      },
+    );
+    this.opts.onNotify?.('Exported JSON', `vpfit_${this.presetId}.json`);
+  }
+
   private async probeBridgeStatus(): Promise<void> {
     this.bridgeAbort?.abort();
     const controller = new AbortController();
     this.bridgeAbort = controller;
     const seq = ++this.bridgeSeq;
     try {
-      const res = await fetch(`${API_BASE}/api/toolkits/vpfit/bridge`, {
-        signal: controller.signal,
-      });
-      if (!res.ok) return;
-      const status = (await res.json()) as VpfitBridgeStatus;
+      const [res, envs] = await Promise.all([
+        fetch(`${API_BASE}/api/toolkits/vpfit/bridge`, { signal: controller.signal }),
+        fetchEnvs(false, { signal: controller.signal }).catch(() => null),
+      ]);
       if (seq !== this.bridgeSeq || controller.signal.aborted || !this.openState) return;
-      this.bridgeStatus = status;
+      if (envs) {
+        const cgm = envs.groups.find((g) => g.id === 'cgm');
+        this.cgmEnvReady = cgm?.state === 'ready';
+      }
+      if (res.ok) {
+        this.bridgeStatus = (await res.json()) as VpfitBridgeStatus;
+      }
       this.renderMetrics();
     } catch (err) {
       if (
@@ -1025,24 +1295,14 @@ export class VpfitToolkitModal {
   }
 
   private renderMetrics(): void {
+    this.syncEngineButtons();
     const r = this.lastResult;
     if (!r) return;
-    const bridgeLabel = this.bridgeStatus
-      ? this.bridgeStatus.vpfit.available || this.bridgeStatus.voigtfit.available
-        ? detectedOnlyLabel(
-            [
-              this.bridgeStatus.vpfit.available ? 'VPFIT' : null,
-              this.bridgeStatus.voigtfit.available ? 'VoigtFit' : null,
-            ]
-              .filter(Boolean)
-              .join(', '),
-          )
-        : 'Native Rust (Export Ready)'
-      : 'Native Rust';
+    const prov = this.currentProvenance();
     this.metricsEl.innerHTML = `
       <span class="vpfit-metric">
         <span class="vpfit-metric-label">Engine</span>
-        <span class="vpfit-metric-val">${escapeHtml(bridgeLabel)}</span>
+        <span class="vpfit-metric-val" data-vpfit-engine-badge data-tooltip="${escapeHtml(prov.tooltip)}">${escapeHtml(prov.badgeText)}</span>
       </span>
       <span class="vpfit-metric">
         <span class="vpfit-metric-label">&chi;<sup>2</sup><sub>&nu;</sub></span>

@@ -162,6 +162,8 @@ export function buildWorkspaceUrl(
 ): string {
   try {
     const url = new URL(baseHref);
+    url.searchParams.delete('live_token');
+    url.searchParams.delete('code');
     url.searchParams.set('workspace', workspace);
     if (opts?.popout === true) {
       url.searchParams.set('popout', '1');
@@ -173,6 +175,8 @@ export function buildWorkspaceUrl(
     const [withoutHash, hashPart] = baseHref.split('#');
     const [pathPart, queryPart] = withoutHash.split('?');
     const params = new URLSearchParams(queryPart ?? '');
+    params.delete('live_token');
+    params.delete('code');
     params.set('workspace', workspace);
     if (opts?.popout === true) {
       params.set('popout', '1');
@@ -190,6 +194,8 @@ export function buildMainWindowUrl(
 ): string {
   try {
     const url = new URL(baseHref);
+    url.searchParams.delete('live_token');
+    url.searchParams.delete('code');
     url.searchParams.delete('workspace');
     url.searchParams.delete('ws');
     url.searchParams.delete('tab');
@@ -201,6 +207,8 @@ export function buildMainWindowUrl(
     const [withoutHash, hashPart] = baseHref.split('#');
     const [pathPart, queryPart] = withoutHash.split('?');
     const params = new URLSearchParams(queryPart ?? '');
+    params.delete('live_token');
+    params.delete('code');
     params.delete('workspace');
     params.delete('ws');
     params.delete('tab');
@@ -245,6 +253,8 @@ export function buildToolkitUrl(
   const cleanId = toolkitId.trim().toLowerCase();
   try {
     const url = new URL(baseHref);
+    url.searchParams.delete('live_token');
+    url.searchParams.delete('code');
     url.searchParams.delete('workspace');
     url.searchParams.delete('ws');
     url.searchParams.delete('tab');
@@ -256,6 +266,8 @@ export function buildToolkitUrl(
     const [withoutHash, hashPart] = baseHref.split('#');
     const [pathPart, queryPart] = withoutHash.split('?');
     const params = new URLSearchParams(queryPart ?? '');
+    params.delete('live_token');
+    params.delete('code');
     params.delete('workspace');
     params.delete('ws');
     params.delete('tab');
@@ -448,6 +460,7 @@ export class WorkspaceRouter {
   private stateProvider: (() => WorkspaceSyncPayload | null | undefined) | null = null;
   private unloadHandler: (() => void) | null = null;
   private applyingRemote = false;
+  private externalRemoteSyncDepth = 0;
 
   constructor(opts?: {
     initialWorkspace?: WorkspaceId;
@@ -486,8 +499,17 @@ export class WorkspaceRouter {
     return this.peers.size;
   }
 
+  runWithRemoteSyncSuppression(fn: () => void): void {
+    this.externalRemoteSyncDepth += 1;
+    try {
+      fn();
+    } finally {
+      this.externalRemoteSyncDepth = Math.max(0, this.externalRemoteSyncDepth - 1);
+    }
+  }
+
   isApplyingRemoteSync(): boolean {
-    return this.applyingRemote;
+    return this.applyingRemote || this.externalRemoteSyncDepth > 0;
   }
 
   setActive(next: WorkspaceId, opts?: { updateUrl?: boolean; popout?: boolean }): void {

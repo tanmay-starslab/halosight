@@ -6,7 +6,16 @@ import { bindRovingTablist } from '../lib/rovingTablist';
 import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { drawMathText } from '../utils/mathFormat';
 import { UI_MONO, UI_SANS } from '../utils/typography';
-import { setDetectedOnlyBadge } from '../lib/engineLabel';
+import {
+  TOOLKIT_UPLOAD_ACCEPT,
+  exportToolkitJson,
+  extractNumericPairs,
+  formatEngineProvenance,
+  parseUploadedToolkitFile,
+  triggerToolkitEnvInstall,
+  type EngineProvenanceMode,
+  type UploadedToolkitDataset,
+} from '../lib/toolkitRealTools';
 
 export type PowderdaySnapshotSuite = 'fire2' | 'illustris_tng' | 'gizmo_simba' | 'custom';
 export type PowderdayDustLaw = 'draine_mw' | 'calzetti' | 'smc';
@@ -255,6 +264,7 @@ export function buildPowderdaySedCsv(result: PowderdayToolkitResult): string {
 
 export interface PowderdayToolkitModalOptions {
   onPopOut?: () => void;
+  onNotify?: (message: string, sub?: string) => void;
 }
 
 const STYLE_ID = 'powderday-toolkit-modal-styles';
@@ -594,10 +604,19 @@ export class PowderdayToolkitModal {
 
   private req: PowderdayToolkitRequest = { ...POWDERDAY_DEFAULT_REQUEST };
   private result: PowderdayToolkitResult | null = null;
+  private bridgeStatus: PowderdayBridgeStatus | null = null;
+  private rtUpstreamAvailable = false;
+  private rtUpstreamVersion: string | null = null;
+  private activeEngineMode: EngineProvenanceMode = 'analytical_preview';
+  private upstreamResult: Record<string, unknown> | null = null;
+  private uploadedDataset: UploadedToolkitDataset | null = null;
+  private uploadedSedOverlay: { xs: number[]; ys: number[] } | null = null;
+  private installBusy = false;
   private activeTab: PowderdayTabId = 'sed';
   private isOpen = false;
   private runTimer: number | null = null;
   private runAbortController: AbortController | null = null;
+  private statusAbortController: AbortController | null = null;
   private runRequestSeq = 0;
   private resizeObserver: ResizeObserver | null = null;
   private previousFocus: HTMLElement | null = null;
@@ -630,7 +649,9 @@ export class PowderdayToolkitModal {
             </div>
           </div>
           <div class="pd-header-actions">
-            <span class="pd-badge" data-pd-bridge data-tooltip="Local Rust and Python powderday/firefly bridge readiness">Engine: Rust Native</span>
+            <span class="pd-badge" data-pd-bridge data-tooltip="Engine provenance status">Analytical Preview</span>
+            <button type="button" class="pd-btn" data-pd-install style="display:none;" data-tooltip="Install powderday radiative-transfer backend package">Install powderday</button>
+            <button type="button" class="pd-btn" data-pd-run-upstream style="display:none;" data-tooltip="Execute with real upstream powderday radiative transfer">Run Upstream</button>
             <button type="button" class="pd-btn" data-pd-popout data-tooltip="Open Powderday/Firefly in a standalone workspace window">Pop Out</button>
             <button type="button" class="pd-btn" data-pd-close data-tooltip="Close Powderday/Firefly Studio">Close</button>
           </div>
@@ -680,6 +701,15 @@ export class PowderdayToolkitModal {
               <span>Include Draine &amp; Li PAH Bands</span>
             </label>
             <button type="button" class="pd-btn pd-btn-primary" data-pd-run data-tooltip="Re-run 3D dust radiative transfer and Firefly inversion">Run Powderday / Firefly</button>
+            <div class="pd-field">
+              <div class="pd-field-row"><label for="pd-upload-input">User SED / Snapshot (CSV / FITS / JSON / HDF5)</label></div>
+              <input id="pd-upload-input" type="file" accept="${TOOLKIT_UPLOAD_ACCEPT}" data-pd-file style="display:none;" />
+              <div style="display:flex;gap:6px;">
+                <button type="button" class="pd-btn" data-pd-upload style="flex:1;" data-tooltip="Upload observed SED or hydro snapshot table">Upload Data</button>
+                <button type="button" class="pd-btn" data-pd-clear-upload style="display:none;">Clear</button>
+              </div>
+              <div class="pd-status-text" data-pd-upload-status>No user dataset loaded</div>
+            </div>
           </aside>
           <section class="pd-main">
             <div class="pd-kpi-grid" data-pd-kpis></div>
@@ -794,7 +824,32 @@ export class PowderdayToolkitModal {
     });
 
     this.backdrop.querySelector('[data-pd-run]')?.addEventListener('click', () => {
+      this.activeEngineMode = 'analytical_preview';
+      this.renderEngineBadge();
       void this.runSolver();
+    });
+    this.backdrop.querySelector('[data-pd-install]')?.addEventListener('click', () => {
+      void this.installPowderdayBackend();
+    });
+    this.backdrop.querySelector('[data-pd-run-upstream]')?.addEventListener('click', () => {
+      void this.runUpstreamPowderday();
+    });
+    this.backdrop.querySelector('[data-pd-upload]')?.addEventListener('click', () => {
+      const inp = this.backdrop.querySelector<HTMLInputElement>('[data-pd-file]');
+      if (inp) {
+        inp.value = '';
+        inp.click();
+      }
+    });
+    this.backdrop.querySelector<HTMLInputElement>('[data-pd-file]')?.addEventListener('change', (ev) => {
+      const file = (ev.target as HTMLInputElement).files?.[0];
+      if (file) void this.handleUploadedFile(file);
+    });
+    this.backdrop.querySelector('[data-pd-clear-upload]')?.addEventListener('click', () => {
+      this.uploadedDataset = null;
+      this.uploadedSedOverlay = null;
+      this.syncUploadUi();
+      this.renderCanvas();
     });
 
     this.backdrop.querySelectorAll<HTMLButtonElement>('[data-pd-tab]').forEach((btn) => {
@@ -820,9 +875,23 @@ export class PowderdayToolkitModal {
 
     this.backdrop.querySelector('[data-pd-export-json]')?.addEventListener('click', () => {
       if (!this.result) return;
-      triggerBlobDownload(
-        new Blob([JSON.stringify(this.result, null, 2)], { type: 'application/json;charset=utf-8' }),
+      const prov = this.currentProvenance();
+      exportToolkitJson(
         `powderday_${this.result.preset_id}.json`,
+        {
+          toolkit: 'powderday',
+          engine_mode: prov.mode,
+          engine_label: prov.badgeText,
+          env_group: null,
+          upstream_version: this.rtUpstreamVersion ?? this.bridgeStatus?.powderday_version ?? null,
+          uploaded_file: this.uploadedDataset?.filename ?? null,
+          uploaded_rows: this.uploadedDataset?.rowCount ?? 0,
+        },
+        this.req,
+        {
+          analytical_preview: this.result,
+          upstream: this.upstreamResult,
+        },
       );
     });
 
@@ -912,6 +981,8 @@ export class PowderdayToolkitModal {
     }
     this.runAbortController?.abort();
     this.runAbortController = null;
+    this.statusAbortController?.abort();
+    this.statusAbortController = null;
     this.runRequestSeq += 1;
     this.isOpen = false;
     this.backdrop.hidden = true;
@@ -931,18 +1002,156 @@ export class PowderdayToolkitModal {
     this.backdrop.remove();
   }
 
-  private async fetchBridgeStatus(): Promise<void> {
+  private currentProvenance() {
+    const installed = Boolean(
+      this.bridgeStatus?.powderday_available || this.bridgeStatus?.firefly_available || this.rtUpstreamAvailable,
+    );
+    const pkgLabel = this.bridgeStatus?.firefly_available && this.bridgeStatus?.powderday_available
+      ? 'powderday, firefly'
+      : 'powderday';
+    return formatEngineProvenance({
+      toolkitName: 'Powderday / Firefly',
+      packageLabel: pkgLabel,
+      envGroup: null,
+      activeMode: this.activeEngineMode,
+      upstreamInstalled: installed,
+      upstreamVersion: this.rtUpstreamVersion ?? this.bridgeStatus?.powderday_version ?? null,
+      upstreamPrefix: 'Real Upstream',
+    });
+  }
+
+  private renderEngineBadge(): void {
+    const prov = this.currentProvenance();
+    this.bridgeBadge.textContent = prov.badgeText;
+    this.bridgeBadge.dataset.tooltip = prov.tooltip;
+    const installBtn = this.backdrop.querySelector<HTMLButtonElement>('[data-pd-install]');
+    if (installBtn) {
+      installBtn.style.display = prov.installVisible ? 'inline-block' : 'none';
+      installBtn.textContent = prov.installLabel;
+    }
+    const runUpstreamBtn = this.backdrop.querySelector<HTMLButtonElement>('[data-pd-run-upstream]');
+    if (runUpstreamBtn) {
+      runUpstreamBtn.style.display = prov.upstreamInstalled ? 'inline-block' : 'none';
+    }
+  }
+
+  private syncUploadUi(): void {
+    const st = this.backdrop.querySelector<HTMLElement>('[data-pd-upload-status]');
+    const clr = this.backdrop.querySelector<HTMLButtonElement>('[data-pd-clear-upload]');
+    if (st) st.textContent = this.uploadedDataset ? this.uploadedDataset.summary : 'No user dataset loaded';
+    if (clr) clr.style.display = this.uploadedDataset ? 'inline-block' : 'none';
+  }
+
+  private async handleUploadedFile(file: File): Promise<void> {
     try {
-      const resp = await fetch(`${API_BASE}/api/toolkits/powderday/status`);
-      if (!resp.ok) return;
-      const data = (await resp.json()) as PowderdayBridgeStatus;
-      if (data.powderday_available && data.firefly_available) {
-        setDetectedOnlyBadge(this.bridgeBadge, 'powderday, firefly');
-      } else {
-        this.bridgeBadge.textContent = 'Native Rust Dust-RT + Firefly';
+      const ds = await parseUploadedToolkitFile(file);
+      this.uploadedDataset = ds;
+      const meta = ds.metadata;
+      if (typeof meta.log10_mstar_msun === 'number') this.req.log10_mstar_msun = meta.log10_mstar_msun;
+      if (typeof meta.sfr_msun_yr === 'number') this.req.sfr_msun_yr = meta.sfr_msun_yr;
+      if (typeof meta.metallicity_z_solar === 'number') this.req.metallicity_z_solar = meta.metallicity_z_solar;
+      if (typeof meta.gas_fraction === 'number') this.req.gas_fraction = meta.gas_fraction;
+      if (typeof meta.redshift === 'number') this.req.redshift = meta.redshift;
+      const pairs = extractNumericPairs(
+        ds,
+        ['wavelength_um', 'wave_um', 'wavelength', 'lambda_um', 'lambda'],
+        ['lambda_l_total_lsun', 'lambda_l_lsun', 'flux_mjy', 'flux_ujy', 'flux'],
+      );
+      this.uploadedSedOverlay = pairs && pairs.xs.length >= 2 ? { xs: pairs.xs, ys: pairs.ys } : null;
+      this.syncControlsFromRequest();
+      this.syncUploadUi();
+      this.statusText.textContent = `Loaded ${ds.summary}`;
+      this.options.onNotify?.('Loaded Powderday dataset', ds.summary);
+      await this.runSolver();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.statusText.textContent = `Upload failed: ${msg}`;
+    }
+  }
+
+  private async installPowderdayBackend(): Promise<void> {
+    if (this.installBusy) return;
+    this.installBusy = true;
+    const btn = this.backdrop.querySelector<HTMLButtonElement>('[data-pd-install]');
+    if (btn) btn.disabled = true;
+    const res = await triggerToolkitEnvInstall({
+      envGroup: null,
+      backendId: 'powderday',
+      onProgress: (line) => {
+        this.statusText.textContent = `Installing powderday: ${line.slice(0, 72)}`;
+      },
+    });
+    this.installBusy = false;
+    if (btn) btn.disabled = false;
+    if (res.ok) {
+      this.options.onNotify?.('Installed powderday backend', 'Re-probing environment...');
+      await this.fetchBridgeStatus();
+    } else {
+      this.statusText.textContent = `Install failed: ${res.error ?? 'Unknown error'}`;
+      this.renderEngineBadge();
+    }
+  }
+
+  private async runUpstreamPowderday(): Promise<void> {
+    this.statusText.textContent = 'Running upstream powderday radiative transfer...';
+    try {
+      const resp = await fetch(`${API_BASE}/api/upstream-rt/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          engine: 'powderday',
+          mode: 'upstream',
+          params: {
+            engine: 'powderday',
+            model_name: this.req.preset_id,
+            redshift: this.req.redshift,
+            inclination_deg: this.req.inclination_deg,
+            dust_to_gas_ratio: this.req.dust_to_metals_ratio * 0.01,
+          },
+        }),
+      });
+      const out = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
+      if (resp.ok && out.engine_mode === 'upstream') {
+        this.upstreamResult = out;
+        this.activeEngineMode = 'upstream';
+        this.renderEngineBadge();
+        this.statusText.textContent = 'Real Upstream powderday radiative transfer completed.';
+        return;
       }
     } catch {
-      this.bridgeBadge.textContent = 'Native Rust Dust-RT + Firefly';
+      // Fall through to honest Analytical Preview
+    }
+    this.activeEngineMode = 'analytical_preview';
+    this.renderEngineBadge();
+    this.statusText.textContent = 'Upstream powderday unavailable; Analytical Preview active.';
+  }
+
+  private async fetchBridgeStatus(): Promise<void> {
+    this.statusAbortController?.abort();
+    const ctrl = new AbortController();
+    this.statusAbortController = ctrl;
+    try {
+      const [resp, rtResp] = await Promise.all([
+        fetch(`${API_BASE}/api/toolkits/powderday/status`, { signal: ctrl.signal }),
+        fetch(`${API_BASE}/api/upstream-rt/status`, { signal: ctrl.signal }).catch(() => null),
+      ]);
+      if (ctrl.signal.aborted) return;
+      if (resp.ok) {
+        this.bridgeStatus = (await resp.json()) as PowderdayBridgeStatus;
+      }
+      if (rtResp && rtResp.ok) {
+        const rt = (await rtResp.json().catch(() => null)) as {
+          engines?: Array<{ id: string; available: boolean; version?: string | null }>;
+        } | null;
+        const pdEng = rt?.engines?.find((e) => e.id === 'powderday');
+        if (pdEng) {
+          this.rtUpstreamAvailable = pdEng.available;
+          this.rtUpstreamVersion = pdEng.version ?? null;
+        }
+      }
+      this.renderEngineBadge();
+    } catch {
+      this.renderEngineBadge();
     }
   }
 
@@ -1135,6 +1344,20 @@ export class PowderdayToolkitModal {
     drawCurve((p) => p.lambda_l_attenuated_lsun, light ? '#0d9488' : '#2dd4bf', 1.8);
     drawCurve((p) => p.lambda_l_dust_lsun, light ? '#d97706' : '#fb923c', 2.0);
     drawCurve((p) => p.lambda_l_total_lsun, light ? '#0f172a' : '#f8fafc', 2.4);
+
+    if (this.uploadedSedOverlay && this.uploadedSedOverlay.xs.length > 0) {
+      ctx.fillStyle = light ? '#dc2626' : '#f43f5e';
+      for (let i = 0; i < this.uploadedSedOverlay.xs.length; i += 1) {
+        const lam = this.uploadedSedOverlay.xs[i];
+        const val = this.uploadedSedOverlay.ys[i];
+        if (lam <= 0 || val <= 0) continue;
+        const x = toX(lam);
+        const y = Math.min(pad.t + ph, Math.max(pad.t, toY(val)));
+        ctx.beginPath();
+        ctx.arc(x, y, 3, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    }
 
     // Axis labels
     ctx.fillStyle = textColor;

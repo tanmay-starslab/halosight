@@ -1014,8 +1014,8 @@ def _parse_bbox(raw: Optional[str]) -> Optional[tuple[float, float, float, float
     if len(parts) != 6:
         raise ValueError(f"--bbox requires 6 comma-separated floats (xmin,ymin,zmin,xmax,ymax,zmax), got: {raw}")
     vals = tuple(float(p) for p in parts)
-    if vals[0] > vals[3] or vals[1] > vals[4] or vals[2] > vals[5]:
-        raise ValueError(f"--bbox min must be <= max on all axes, got: {vals}")
+    if not all(math.isfinite(v) for v in vals):
+        raise ValueError(f"--bbox coordinates must be finite, got: {vals}")
     return vals  # type: ignore[return-value]
 
 
@@ -1070,7 +1070,7 @@ def _parse_brick_ranges(raw: Optional[str]) -> Optional[dict[int, list[tuple[int
     if not raw:
         return None
     out: dict[int, list[tuple[int, int]]] = {}
-    for tok in raw.split(","):
+    for tok in raw.replace("\n", ",").replace(" ", ",").split(","):
         tok = tok.strip()
         if not tok:
             continue
@@ -1092,6 +1092,15 @@ def _parse_brick_ranges(raw: Optional[str]) -> Optional[dict[int, list[tuple[int
     return out
 
 
+def _load_brick_ranges_arg(
+    inline: Optional[str], file_path: Optional[str]
+) -> Optional[dict[int, list[tuple[int, int]]]]:
+    if file_path:
+        with open(file_path, "r", encoding="utf-8") as fh:
+            return _parse_brick_ranges(fh.read())
+    return _parse_brick_ranges(inline)
+
+
 def _periodic_diff(coords, center, periodic_box: float):
     import numpy as np
 
@@ -1102,18 +1111,47 @@ def _periodic_diff(coords, center, periodic_box: float):
     return d
 
 
-def _bbox_mask(coords, bbox, periodic_box: float):
-    """Rows of `coords` inside `bbox` (xmin,ymin,zmin,xmax,ymax,zmax), wrapping across the
-    periodic box edges so a box that crosses an edge keeps its wrapped part."""
+def _bbox_center_and_extent(bbox, periodic_box: float):
+    """Return `(centre, half_extent, span)` for `bbox = (xmin,ymin,zmin,xmax,ymax,zmax)`.
+
+    When `periodic_box > 0`, wrapped intervals with `min > max` are interpreted modulo
+    `periodic_box` as `[min, L) U [0, max]`. When `periodic_box <= 0`, `min > max` is rejected.
+    """
     import numpy as np
 
     lo = np.asarray(bbox[:3], dtype=np.float64)
     hi = np.asarray(bbox[3:], dtype=np.float64)
+    if not (np.all(np.isfinite(lo)) and np.all(np.isfinite(hi))):
+        raise ValueError("Invalid bbox: coordinates must be finite")
+    if periodic_box <= 0.0:
+        if np.any(lo > hi):
+            raise ValueError(
+                f"Invalid non-periodic bbox: min ({lo.tolist()}) > max ({hi.tolist()})"
+            )
+        span = hi - lo
+        centre = 0.5 * (lo + hi)
+        return centre, 0.5 * span, span
+    wrapped = lo > hi
+    span = np.where(wrapped, np.remainder(hi - lo, periodic_box), hi - lo)
+    centre = np.remainder(lo + 0.5 * span, periodic_box)
+    return centre, 0.5 * span, span
+
+
+def _bbox_mask(coords, bbox, periodic_box: float):
+    """Rows of `coords` inside `bbox` (xmin,ymin,zmin,xmax,ymax,zmax), wrapping across the
+    periodic box edges so a box that crosses an edge (including `xmin > xmax`) keeps its
+    wrapped part."""
+    import numpy as np
+
+    lo = np.asarray(bbox[:3], dtype=np.float64)
+    hi = np.asarray(bbox[3:], dtype=np.float64)
+    centre, half, span = _bbox_center_and_extent(bbox, periodic_box)
     if periodic_box <= 0.0:
         return np.all((coords >= lo) & (coords <= hi), axis=1)
-    centre = 0.5 * (lo + hi)
     d = _periodic_diff(coords, centre, periodic_box)
-    return np.all(np.abs(d) <= 0.5 * (hi - lo), axis=1)
+    full_axis = span >= periodic_box
+    axis_ok = full_axis[None, :] | (np.abs(d) <= half[None, :])
+    return np.all(axis_ok, axis=1)
 
 
 def _estimate_r200c_kpc(
@@ -2043,6 +2081,7 @@ def load_parttype0_multifile(
 
     shards_read = 0
     raw_cells_scanned = 0
+    accepted_before_budget = 0
     retained_count = 0
     dynamic_stride = 1
     cropped_by_radius = False
@@ -2162,6 +2201,7 @@ def load_parttype0_multifile(
                 # Sub-slice optimization: only read other datasets across the matching row span [lo, hi)
                 if mask is not None:
                     nz = np.flatnonzero(mask)
+                    accepted_before_budget += int(nz.shape[0])
                     lo = int(nz[0])
                     hi = int(nz[-1]) + 1
                     sub_mask = mask[lo:hi]
@@ -2179,6 +2219,7 @@ def load_parttype0_multifile(
                     field_s0 = s0 + lo * local_stride
                     field_s1 = min(s1, s0 + (hi - 1) * local_stride + 1)
                 else:
+                    accepted_before_budget += int(c_raw.shape[0])
                     sub_mask = None
                     if dynamic_stride > 1:
                         c_sel = c_raw[::dynamic_stride]
@@ -2449,13 +2490,11 @@ def load_parttype0_multifile(
     n = coords.shape[0]
 
     # Center & cutout extent
+    bbox_span = None
     if sphere_center is not None:
         center = sphere_center
     elif bbox is not None:
-        center = np.array(
-            [0.5 * (bbox[0] + bbox[3]), 0.5 * (bbox[1] + bbox[4]), 0.5 * (bbox[2] + bbox[5])],
-            dtype=np.float64,
-        )
+        center, _, bbox_span = _bbox_center_and_extent(bbox, periodic_box)
     elif center_kpc is not None:
         center = np.array(center_kpc, dtype=np.float64)
     elif cutout_center is not None:
@@ -2482,7 +2521,9 @@ def load_parttype0_multifile(
         box_size_kpc = max(2.0 * float(radius_kpc), 1.0)
         rvir_kpc = max(min(r_p90, float(radius_kpc) * 0.85), 1.0)
     elif bbox is not None:
-        box_size_kpc = max(bbox[3] - bbox[0], bbox[4] - bbox[1], bbox[5] - bbox[2], 1.0)
+        if bbox_span is None:
+            _, _, bbox_span = _bbox_center_and_extent(bbox, periodic_box)
+        box_size_kpc = max(float(bbox_span[0]), float(bbox_span[1]), float(bbox_span[2]), 1.0)
         rvir_kpc = min(r_p90, box_size_kpc * 0.35)
     elif cutout_half_kpc is not None and cutout_half_kpc > 0.0:
         box_size_kpc = 2.0 * cutout_half_kpc
@@ -2669,6 +2710,22 @@ def load_parttype0_multifile(
     if black_holes is not None:
         arrays["_black_holes"] = black_holes
 
+    achieved_stride = None
+    if (strided_by_budget or block_sampled) and n > 0:
+        denom_cells = accepted_before_budget if has_spatial_filter else n_total
+        achieved_stride = max(float(denom_cells) / float(n), 1.0)
+        if block_sampled:
+            _warn_once(
+                f"Contiguous block sampling used on chunked dataset (sampling=blocks, "
+                f"stride_factor={achieved_stride:.2f}x); spatial coverage may be patchy and "
+                f"extensive totals (mass, SFR, dust) reflect the loaded subset"
+            )
+        else:
+            _warn_once(
+                f"Subsampled by max_cells budget (stride_factor={achieved_stride:.2f}x); "
+                f"extensive totals (mass, SFR, dust) reflect the loaded subset"
+            )
+
     stats = {
         "shards_total": int(shards_total),
         "shards_read": int(shards_read),
@@ -2677,6 +2734,7 @@ def load_parttype0_multifile(
         "cells_loaded": int(n),
         "cropped_by_radius": bool(cropped_by_radius),
         "strided_by_budget": bool(strided_by_budget),
+        "stride_factor": achieved_stride,
         # "blocks": contiguous-block sample of a gzip-chunked file (patchy); "stride": every k-th row.
         "sampling": "blocks" if block_sampled else ("stride" if strided_by_budget else "full"),
         "elapsed_ms": round((time.perf_counter() - t_start) * 1000.0, 3),
@@ -3628,7 +3686,9 @@ def _run_bridge_worker(max_idle_rss_mb: float) -> int:
                     if radius is not None:
                         radius = float(radius)
                     selected_shards = _parse_shards(req.get("shards"))
-                    brick_ranges = _parse_brick_ranges(req.get("brick_ranges"))
+                    brick_ranges = _load_brick_ranges_arg(
+                        req.get("brick_ranges"), req.get("brick_ranges_file")
+                    )
                     chunk_rows_val = req.get("chunk_rows")
                     chunk_rows = int(chunk_rows_val) if chunk_rows_val is not None else SLAB_ROWS
                     emit_stats = bool(req.get("emit_stats", True))
@@ -3703,6 +3763,132 @@ def _run_bridge_worker(max_idle_rss_mb: float) -> int:
     return 0
 
 
+def _split_by_3(a: int) -> int:
+    x = a & 0x001F_FFFF
+    x = (x | (x << 32)) & 0x001F_0000_0000_FFFF
+    x = (x | (x << 16)) & 0x001F_0000_FF00_00FF
+    x = (x | (x << 8)) & 0x100F_00F0_0F00_F00F
+    x = (x | (x << 4)) & 0x10C3_0C30_C30C_30C3
+    x = (x | (x << 2)) & 0x1249_2492_4924_9249
+    return x
+
+
+def _morton3_from_pos(
+    pos: tuple[float, float, float],
+    dmin: tuple[float, float, float],
+    dmax: tuple[float, float, float],
+) -> int:
+    max_coord = (1 << 21) - 1
+
+    def _q(p: float, lo: float, hi: float) -> int:
+        span = max(hi - lo, 1e-12)
+        t = min(max((p - lo) / span, 0.0), 1.0)
+        return int(round(t * max_coord))
+
+    return (
+        _split_by_3(_q(pos[0], dmin[0], dmax[0]))
+        | (_split_by_3(_q(pos[1], dmin[1], dmax[1])) << 1)
+        | (_split_by_3(_q(pos[2], dmin[2], dmax[2])) << 2)
+    )
+
+
+def build_cgs_idx(path: str, output_path: str, brick_cells: int = 65536) -> dict[str, Any]:
+    """Build a `.cgs-idx` v2 Morton brick directory sidecar out-of-core across all HDF5 shards."""
+    import numpy as np
+
+    brick_cells = max(1, int(brick_cells))
+    shards, _ = discover_hdf5_shards(path)
+    if not shards:
+        raise FileNotFoundError(f"No HDF5 snapshot files found at: {path}")
+
+    shards_total = len(shards)
+    primary = shards[0]
+    det_shard = _detection_shard(shards) if shards_total > 1 else primary
+    if det_shard != primary:
+        with _open_h5(det_shard) as fd:
+            sim_code, _ = detect_sim_code(fd, det_shard)
+    with _open_h5(primary) as f0:
+        if det_shard == primary:
+            sim_code, _ = detect_sim_code(f0, primary)
+        units_info = _resolve_units_and_cosmology(f0, sim_code)
+        _, a, h, _, _, _ = _extract_cosmology_and_box(f0, sim_code, units=units_info)
+        unit_len_cm = units_info["unit_len_cm"]
+        if not units_info["comoving"]:
+            a, h = 1.0, 1.0
+        if sim_code == "SWIFT" and "Units" in f0:
+            coord_scale = (unit_len_cm / UNIT_LENGTH_CM) * a
+        else:
+            coord_scale = (unit_len_cm / UNIT_LENGTH_CM) * (a / h)
+
+    raw_bricks: list[tuple[int, int, int, tuple[float, float, float], tuple[float, float, float]]] = []
+    domain_min = [float("inf"), float("inf"), float("inf")]
+    domain_max = [float("-inf"), float("-inf"), float("-inf")]
+    fingerprints: list[tuple[int, int]] = []
+    total_cells = 0
+
+    for sh_idx, sp in enumerate(shards):
+        st = os.stat(sp)
+        fingerprints.append((int(st.st_size), int(st.st_mtime_ns)))
+        with _open_h5(sp) as sf:
+            if "PartType0" not in sf or "Coordinates" not in sf["PartType0"]:
+                continue
+            dset = sf["PartType0"]["Coordinates"]
+            n_sh = int(dset.shape[0])
+            for s0 in range(0, n_sh, brick_cells):
+                s1 = min(n_sh, s0 + brick_cells)
+                c = np.asarray(dset[s0:s1], dtype=np.float64) * coord_scale
+                finite = np.all(np.isfinite(c), axis=1)
+                if not np.any(finite):
+                    continue
+                cf = c[finite]
+                bmin = tuple(float(v) for v in np.min(cf, axis=0))
+                bmax = tuple(float(v) for v in np.max(cf, axis=0))
+                for ax in range(3):
+                    if bmin[ax] < domain_min[ax]:
+                        domain_min[ax] = bmin[ax]
+                    if bmax[ax] > domain_max[ax]:
+                        domain_max[ax] = bmax[ax]
+                cnt = s1 - s0
+                total_cells += cnt
+                raw_bricks.append((sh_idx, s0, cnt, bmin, bmax))
+
+    if not raw_bricks:
+        raise ValueError(f"No finite PartType0 coordinates found to index in: {path}")
+
+    dmin_t = (float(domain_min[0]), float(domain_min[1]), float(domain_min[2]))
+    dmax_t = (float(domain_max[0]), float(domain_max[1]), float(domain_max[2]))
+
+    indexed: list[tuple[int, int, int, int, tuple[float, float, float], tuple[float, float, float]]] = []
+    for sh_idx, offset, cnt, bmin, bmax in raw_bricks:
+        center = (
+            0.5 * (bmin[0] + bmax[0]),
+            0.5 * (bmin[1] + bmax[1]),
+            0.5 * (bmin[2] + bmax[2]),
+        )
+        key = _morton3_from_pos(center, dmin_t, dmax_t)
+        indexed.append((key, sh_idx, offset, cnt, bmin, bmax))
+    indexed.sort(key=lambda b: (b[0], b[1], b[2]))
+
+    with open(output_path, "wb") as out:
+        out.write(b"CGSI")
+        out.write(struct.pack("<IIIQ", 2, shards_total, len(indexed), total_cells))
+        out.write(struct.pack("<3f3f", *dmin_t, *dmax_t))
+        for key, sh_idx, offset, cnt, bmin, bmax in indexed:
+            out.write(struct.pack("<QIIQ3f3f", key, sh_idx, cnt, offset, *bmin, *bmax))
+        out.write(struct.pack("<I", len(fingerprints)))
+        for size_bytes, mtime_ns in fingerprints:
+            out.write(struct.pack("<QQ", size_bytes, mtime_ns))
+
+    return {
+        "output_path": output_path,
+        "shard_count": shards_total,
+        "brick_count": len(indexed),
+        "total_cells": total_cells,
+        "domain_min": list(dmin_t),
+        "domain_max": list(dmax_t),
+    }
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(
         description="HaloSight zero-copy multi-file HDF5/NPZ simulation bridge"
@@ -3771,6 +3957,25 @@ def main() -> int:
         type=str,
         default=None,
         help="Optional comma-separated 'shard:offset:count' brick ranges from .cgs-idx",
+    )
+    parser.add_argument(
+        "--brick-ranges-file",
+        type=str,
+        default=None,
+        help="Optional file containing comma/newline-separated 'shard:offset:count' brick ranges",
+    )
+    parser.add_argument(
+        "--build-index",
+        type=str,
+        default=None,
+        metavar="OUT_CGS_IDX",
+        help="Build a .cgs-idx v2 spatial brick sidecar for the snapshot and write it to OUT_CGS_IDX",
+    )
+    parser.add_argument(
+        "--brick-cells",
+        type=int,
+        default=65536,
+        help="Target gas cells per spatial brick when running --build-index (default: 65536)",
     )
     parser.add_argument(
         "--chunk-rows",
@@ -3885,11 +4090,24 @@ def main() -> int:
         sys.stdout.flush()
         return 0
 
+    if args.build_index:
+        try:
+            summary = build_cgs_idx(target, args.build_index, brick_cells=args.brick_cells)
+        except Exception as exc:
+            sys.stderr.write(
+                f"ERROR: failed to build .cgs-idx for {target}: {_describe_error(exc, target)}\n"
+            )
+            return 1
+        sys.stdout.write(_dumps_strict_json(summary))
+        sys.stdout.write("\n")
+        sys.stdout.flush()
+        return 0
+
     try:
         bbox = _parse_bbox(args.bbox)
         center_kpc = _parse_center(args.center)
         selected_shards = _parse_shards(args.shards)
-        brick_ranges = _parse_brick_ranges(args.brick_ranges)
+        brick_ranges = _load_brick_ranges_arg(args.brick_ranges, args.brick_ranges_file)
         amr_target = _find_yt_output(target)
         if amr_target:
             meta, arrays, stars, stats = load_amr_via_yt(
