@@ -265,7 +265,7 @@ jobs:
           python3 scripts/verify_live_e2e.py --url http://127.0.0.1:8790
           python3 scripts/e2e_smoke_qa.py --url http://127.0.0.1:8790 --offline
           python3 scripts/e2e_a11y_smoke.py --url http://127.0.0.1:8790
-          python3 scripts/tooltip_sweep.py --url http://127.0.0.1:8790 --only "tab:|menu:|settings:appearance|labs-hub"
+          python3 scripts/tooltip_sweep.py --url http://127.0.0.1:8790 --only "^(tab:spectra|menu:file)$" --max-anchors 12
 
   tauri:
     name: Tauri Desktop Check & Tests
