@@ -252,7 +252,7 @@ export interface ReproducibleHandoffSpec {
   toolkit: RtSimToolkitSlug;
   toolkitName: string;
   provenance: HonestProvenanceResult;
-  envGroup: string;
+  envGroup?: string | null;
   params: Record<string, unknown>;
   upload: ToolkitUploadInspectResult | null;
   scriptFilename: string;
@@ -276,7 +276,7 @@ export function buildReproducibleProvenanceBundle(spec: ReproducibleHandoffSpec)
       badge: spec.provenance.badgeText,
       detail: spec.provenance.detailText,
     },
-    managed_env_group: spec.envGroup,
+    managed_env_group: spec.envGroup ?? null,
     parameters: spec.params,
     uploaded_dataset: spec.upload
       ? {
@@ -426,7 +426,8 @@ export interface RealDataBridgeBarOptions {
   toolkit: RtSimToolkitSlug;
   toolkitName: string;
   upstreamLabel: string;
-  envGroup: string;
+  envGroup?: string | null;
+  externalInstallHint?: string;
   onUploadInspected?: (result: ToolkitUploadInspectResult) => void;
   onUploadCleared?: () => void;
   onEnvReady?: () => void;
@@ -472,15 +473,18 @@ export function createRealDataBridgeBar(opts: RealDataBridgeBarOptions): RealDat
 
   const abortCtrl = new AbortController();
 
+  const hasManagedEnv = typeof opts.envGroup === 'string' && opts.envGroup.trim().length > 0;
+  const envGroupName = hasManagedEnv ? opts.envGroup!.trim() : null;
+
   const bar = document.createElement('div');
   bar.className = 'hs-real-bridge-bar';
   bar.dataset.realBridgeToolkit = opts.toolkit;
   bar.innerHTML = `
     <div class="hs-real-bridge-group">
       <span class="hs-real-prov-pill" data-role="honest-provenance" data-mode="analytical_preview" data-tooltip="Built-in Rust Analytical Preview active">Analytical Preview</span>
-      <button type="button" class="hs-real-bridge-btn hs-real-bridge-btn-install" data-role="env-install-btn" data-tooltip="Install or update the managed Python environment for upstream tools">Install ${opts.envGroup} env</button>
+      <button type="button" class="hs-real-bridge-btn hs-real-bridge-btn-install" data-role="env-install-btn"${envGroupName ? '' : ' style="display:none"'} data-tooltip="Install or update the managed Python environment for upstream tools">${envGroupName ? `Install ${envGroupName} env` : ''}</button>
       <button type="button" class="hs-real-bridge-btn" data-role="env-cancel-btn" style="display:none" data-tooltip="Cancel active managed environment install">Cancel</button>
-      <span class="hs-real-upload-summary" data-role="env-status-note" aria-live="polite"></span>
+      <span class="hs-real-upload-summary" data-role="env-status-note" aria-live="polite">${envGroupName ? '' : (opts.externalInstallHint ?? '')}</span>
     </div>
     <div class="hs-real-bridge-group">
       <input type="file" data-role="real-upload-input" accept="${TOOLKIT_UPLOAD_ACCEPT[opts.toolkit]}" hidden />
@@ -514,40 +518,49 @@ export function createRealDataBridgeBar(opts: RealDataBridgeBarOptions): RealDat
   };
 
   const renderEnvButton = () => {
+    if (!envGroupName) {
+      envBtn.style.display = 'none';
+      envCancelBtn.style.display = 'none';
+      return;
+    }
     if (activeOpId) {
       envBtn.disabled = true;
-      envBtn.textContent = `Installing ${opts.envGroup}...`;
+      envBtn.textContent = `Installing ${envGroupName}...`;
       envCancelBtn.style.display = '';
       return;
     }
     envCancelBtn.style.display = 'none';
     if (!envGroupState) {
       envBtn.disabled = false;
-      envBtn.textContent = `Install ${opts.envGroup} env`;
+      envBtn.textContent = `Install ${envGroupName} env`;
       return;
     }
     const action = primaryEnvAction(envGroupState);
     if (envGroupState.state === 'ready') {
       envBtn.disabled = true;
-      envBtn.textContent = `Managed ${opts.envGroup} env ready`;
+      envBtn.textContent = `Managed ${envGroupName} env ready`;
       envNote.textContent = `${envGroupState.locked_packages} locked pkgs`;
     } else if (action) {
       envBtn.disabled = !uvAvailable;
       const dl = formatBytes(envGroupState.download_estimate_bytes);
       const verb = action === 'install' ? 'Install' : action === 'update' ? 'Update' : 'Repair';
-      envBtn.textContent = dl ? `${verb} ${opts.envGroup} env (${dl})` : `${verb} ${opts.envGroup} env`;
+      envBtn.textContent = dl ? `${verb} ${envGroupName} env (${dl})` : `${verb} ${envGroupName} env`;
       envNote.textContent = uvAvailable ? '' : 'uv unavailable on server';
     } else if (envGroupState.state === 'installing') {
       envBtn.disabled = true;
-      envBtn.textContent = `Installing ${opts.envGroup}...`;
+      envBtn.textContent = `Installing ${envGroupName}...`;
     }
   };
 
   const refreshEnvStatus = async (): Promise<void> => {
+    if (!envGroupName) {
+      renderProvenance();
+      return;
+    }
     try {
       const status = await fetchEnvs(false, { signal: abortCtrl.signal });
       uvAvailable = envsUvAvailable(status);
-      envGroupState = status.groups.find((g) => g.id === opts.envGroup) ?? null;
+      envGroupState = status.groups.find((g) => g.id === envGroupName) ?? null;
       if (envGroupState?.op?.id && !activeOpId) {
         activeOpId = envGroupState.op.id;
         void followActiveOp(activeOpId);
@@ -591,11 +604,11 @@ export function createRealDataBridgeBar(opts: RealDataBridgeBarOptions): RealDat
   };
 
   envBtn.addEventListener('click', () => {
-    if (activeOpId) return;
+    if (!envGroupName || activeOpId) return;
     const action = envGroupState ? primaryEnvAction(envGroupState) ?? 'install' : 'install';
     envBtn.disabled = true;
     envNote.textContent = `Starting ${action}...`;
-    void startEnvAction(opts.envGroup, action, { signal: abortCtrl.signal }).then((res) => {
+    void startEnvAction(envGroupName, action, { signal: abortCtrl.signal }).then((res) => {
       if (res.error || !res.opId) {
         envNote.textContent = res.error ?? 'Could not start env install';
         renderEnvButton();

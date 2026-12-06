@@ -353,7 +353,7 @@ def test_backends_upstream_exec_list_matches_matrix() -> None:
     backend_to_tid = {"yt": "trident", "gala": "galpy-gala", "galpy": "galpy-gala", "emcee": "emcee-dynesty",
                       "dynesty": "emcee-dynesty", "sep": "eazy-sextractor"}
     core_deps = {"astropy", "scipy"}  # used by every workbench worker for I/O and fitting
-    unverified = {"cloudy", "agama"}  # code path exists; not installable on the CI/sc112 hosts
+    unverified = {"cloudy", "agama", "radmc3d"}  # code path exists; not installable on the CI/sc112 hosts
     allowed_tids = upstream_tids | live_worker_tids
     for bid in sorted(exec_ids - core_deps - unverified):
         assert backend_to_tid.get(bid, bid) in allowed_tids, f"{bid} is labelled upstream without an observed run or live worker"
