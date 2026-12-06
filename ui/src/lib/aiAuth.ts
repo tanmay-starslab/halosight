@@ -284,9 +284,6 @@ export async function completePendingOpenRouterOAuth(
   const code = extractOpenRouterCallbackCode(search);
   if (!code) return { status: 'idle' };
 
-  const verifier = consumePkceVerifier();
-  if (!verifier) return { status: 'idle' };
-
   const href = options.locationHref ?? (hasWindow ? window.location.href : '');
   if (href) {
     try {
@@ -302,6 +299,9 @@ export async function completePendingOpenRouterOAuth(
       // Ignore history errors in restricted frames
     }
   }
+
+  const verifier = consumePkceVerifier();
+  if (!verifier) return { status: 'idle' };
 
   try {
     const exchanged = await exchangeOpenRouterPkceCode(
