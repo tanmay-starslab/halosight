@@ -493,40 +493,112 @@ export interface DirectFitsSkyInput {
   halfExtentKpc?: number;
   redshift?: number;
   distanceMpc?: number;
-  wcs?: { cdelt1?: number; cdelt2?: number; cd1_1?: number; cd1_2?: number; cd2_1?: number; cd2_2?: number };
+  wcs?: {
+    crpix1?: number;
+    crpix2?: number;
+    cdelt1?: number;
+    cdelt2?: number;
+    cd1_1?: number;
+    cd1_2?: number;
+    cd2_1?: number;
+    cd2_2?: number;
+    pc1_1?: number;
+    pc1_2?: number;
+    pc2_1?: number;
+    pc2_2?: number;
+    crota2?: number;
+  };
+}
+
+function resolveSourceCdMatrix(
+  wcs: DirectFitsSkyInput['wcs'],
+): [number, number, number, number] | undefined {
+  if (!wcs) return undefined;
+  const fin = (v: number | undefined): v is number => typeof v === 'number' && Number.isFinite(v);
+  const hasCd =
+    fin(wcs.cd1_1) || fin(wcs.cd1_2) || fin(wcs.cd2_1) || fin(wcs.cd2_2);
+  let cd: [number, number, number, number];
+  if (hasCd) {
+    cd = [wcs.cd1_1 ?? 0, wcs.cd1_2 ?? 0, wcs.cd2_1 ?? 0, wcs.cd2_2 ?? 0];
+  } else if (fin(wcs.cdelt1) && fin(wcs.cdelt2) && wcs.cdelt1 !== 0 && wcs.cdelt2 !== 0) {
+    const hasPc =
+      fin(wcs.pc1_1) || fin(wcs.pc1_2) || fin(wcs.pc2_1) || fin(wcs.pc2_2);
+    if (hasPc) {
+      cd = [
+        wcs.cdelt1 * (wcs.pc1_1 ?? 1),
+        wcs.cdelt1 * (wcs.pc1_2 ?? 0),
+        wcs.cdelt2 * (wcs.pc2_1 ?? 0),
+        wcs.cdelt2 * (wcs.pc2_2 ?? 1),
+      ];
+    } else if (fin(wcs.crota2) && wcs.crota2 !== 0) {
+      const rho = (wcs.crota2 * Math.PI) / 180;
+      const c = Math.cos(rho);
+      const s = Math.sin(rho);
+      cd = [wcs.cdelt1 * c, -wcs.cdelt2 * s, wcs.cdelt1 * s, wcs.cdelt2 * c];
+    } else {
+      cd = [wcs.cdelt1, 0, 0, wcs.cdelt2];
+    }
+  } else {
+    return undefined;
+  }
+  if (!cd.every((v) => Number.isFinite(v))) return undefined;
+  const det = cd[0] * cd[3] - cd[1] * cd[2];
+  if (!Number.isFinite(det) || det === 0) return undefined;
+  return cd;
 }
 
 /**
  * RA/Dec go out only with a stated angular scale (the server refuses a sky WCS without one):
- * the loaded image's own CDELT (or CD diagonal), else an extent plus a distance or z > 1e-4.
- * Otherwise nothing is sent and the export keeps the kpc WCS.
+ * the loaded image's own CD/PC/CROTA2/CDELT linear transform (plus CRPIX), else an extent plus
+ * z > 1e-4 or a fallback distance. Otherwise nothing is sent and the export keeps the kpc WCS.
  */
 export function directFitsSkyFields(map: DirectFitsSkyInput): {
   ra_deg?: number;
   dec_deg?: number;
+  crpix?: [number, number];
+  cd_deg?: [number, number, number, number];
   cdelt_deg?: [number, number];
   ra_increases_with_x: boolean;
 } {
   const pos = (v: number | undefined): v is number => typeof v === 'number' && Number.isFinite(v) && v > 0;
-  // A rotated CD matrix has s*cos(theta) on its diagonal, not the pixel scale: use the extent route.
-  const diagCd = !map.wcs?.cd1_2 && !map.wcs?.cd2_1;
-  const c1 = map.wcs?.cdelt1 ?? (diagCd ? map.wcs?.cd1_1 : undefined);
-  const c2 = map.wcs?.cdelt2 ?? (diagCd ? map.wcs?.cd2_2 : undefined);
+  const srcCd = resolveSourceCdMatrix(map.wcs);
+  const rotated = srcCd !== undefined && (srcCd[1] !== 0 || srcCd[2] !== 0);
   const srcScale =
-    typeof c1 === 'number' && typeof c2 === 'number' && Number.isFinite(c1) && Number.isFinite(c2) && c1 !== 0 && c2 !== 0
-      ? ([c1, c2] as [number, number])
-      : undefined;
+    srcCd !== undefined && !rotated ? ([srcCd[0], srcCd[3]] as [number, number]) : undefined;
   const statedScale =
-    srcScale !== undefined ||
+    srcCd !== undefined ||
     (pos(map.halfExtentKpc) && (pos(map.distanceMpc) || (pos(map.redshift) && map.redshift > 1e-4)));
   const sky =
     !map.projectionAxis && Number.isFinite(map.raDeg) && Number.isFinite(map.decDeg) && statedScale;
-  if (!sky) return { ra_increases_with_x: false };
-  return {
+  if (!sky) return { ra_increases_with_x: true };
+  const crpix =
+    typeof map.wcs?.crpix1 === 'number' &&
+    typeof map.wcs?.crpix2 === 'number' &&
+    Number.isFinite(map.wcs.crpix1) &&
+    Number.isFinite(map.wcs.crpix2)
+      ? ([map.wcs.crpix1, map.wcs.crpix2] as [number, number])
+      : undefined;
+  // Source images carry their own parity via cd_deg / cdelt_deg; simulated 2D maps without a
+  // source WCS use the +los receding (observer at -los) right-handed camera convention (CDELT1 > 0).
+  const raIncreasesWithX =
+    srcCd !== undefined ? srcCd[0] * srcCd[3] - srcCd[1] * srcCd[2] > 0 : true;
+  const out: {
+    ra_deg?: number;
+    dec_deg?: number;
+    crpix?: [number, number];
+    cd_deg?: [number, number, number, number];
+    cdelt_deg?: [number, number];
+    ra_increases_with_x: boolean;
+  } = {
     ra_deg: map.raDeg,
     dec_deg: map.decDeg,
-    cdelt_deg: srcScale,
-    // keep the source cube's sky parity (PPV cubes have RA growing along x)
-    ra_increases_with_x: (map.wcs?.cdelt1 ?? -1) > 0,
+    ra_increases_with_x: raIncreasesWithX,
   };
+  if (crpix !== undefined) out.crpix = crpix;
+  if (rotated && srcCd !== undefined) {
+    out.cd_deg = srcCd;
+  } else if (srcScale !== undefined) {
+    out.cdelt_deg = srcScale;
+  }
+  return out;
 }
