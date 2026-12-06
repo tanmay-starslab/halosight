@@ -1,3 +1,4 @@
+import contextlib
 import importlib.util
 import json
 import math
@@ -12,11 +13,33 @@ from unittest import mock
 WORKER = Path(__file__).resolve().parents[1] / "upstream_mcmc_sim_worker.py"
 
 
+@contextlib.contextmanager
+def _patch_sys_modules(overrides: dict[str, object]):
+    """Temporarily set specific sys.modules keys without evicting unrelated imports on exit."""
+    sentinel = object()
+    previous = {k: sys.modules.get(k, sentinel) for k in overrides}
+    sys.modules.update(overrides)
+    try:
+        yield
+    finally:
+        for k, old in previous.items():
+            if old is sentinel:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = old
+
+
 def _load_worker_module():
-    spec = importlib.util.spec_from_file_location("upstream_mcmc_sim_worker", WORKER)
+    name = "upstream_mcmc_sim_worker"
+    spec = importlib.util.spec_from_file_location(name, WORKER)
     assert spec is not None and spec.loader is not None
     mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    sys.modules[name] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except Exception:
+        sys.modules.pop(name, None)
+        raise
     return mod
 
 
@@ -405,7 +428,7 @@ class TestUpstreamMcmcSimWorker(unittest.TestCase):
             }
 
         with (
-            mock.patch.dict(sys.modules, {"statmorph": fake_statmorph}),
+            _patch_sys_modules({"statmorph": fake_statmorph}),
             mock.patch.object(w, "_probe_package", side_effect=_probe_ok),
             tempfile.TemporaryDirectory() as td,
         ):
@@ -990,7 +1013,7 @@ class TestUpstreamMcmcSimWorker(unittest.TestCase):
             csv_p.write_text("log_m500c_msun,f_gas\n14.5,0.12\n", encoding="utf-8")
 
             with mock.patch.object(worker, "probe_toolkit", return_value=fake_probe):
-                with mock.patch.dict(sys.modules, {"swiftsimio": fake_sw}):
+                with _patch_sys_modules({"swiftsimio": fake_sw}):
                     out_h5 = worker.run_swift(h5_p, "flamingo_snap.hdf5", {"preset": "flamingo_l1_m8"})
                     out_csv = worker.run_swift(csv_p, "catalog.csv", {"preset": "flamingo_l1_m8"})
 
