@@ -10,6 +10,8 @@ export interface DecodeVolumeOptions {
   levelCount?: number;
   /** Physical emission cube mode (scales emissivity epsilon by 1e25 for safe GPU R32F linear filtering). */
   isEmission?: boolean;
+  /** True when the server already shifted `SbLine` f32 payloads by `1e25` (`x-cgs-eps-ref: -25`). */
+  alreadyScaled?: boolean;
   /** Raw payload encoding when no CGS3 header is present. */
   encoding?: 'f32' | 'u8';
   /** Also pack a normalized Uint8Array LUT buffer alongside the Float32Array output. */
@@ -123,6 +125,7 @@ function decodeSingleLevelF32(
   src: Float32Array,
   dim: number,
   isEmission: boolean,
+  alreadyScaled: boolean,
   packUint8: boolean,
   histBins: number,
 ): DecodedLevelPayload {
@@ -156,7 +159,7 @@ function decodeSingleLevelF32(
     for (let i = 0; i < n; i++) {
       const v = src[i];
       if (Number.isFinite(v) && v > 0) {
-        out[i] = v * 1e25;
+        out[i] = alreadyScaled ? v : v * 1e25;
         const norm = Math.max(0, Math.min(1, (v - minVal) * invSpan));
         const bin = Math.min(lastBin, Math.floor(norm * histBins));
         histogram[bin]++;
@@ -269,6 +272,7 @@ export function decodeVolumeBufferCore(
   }
   const levelCount = rawLevelCount;
   const isEmission = Boolean(options.isEmission);
+  const alreadyScaled = Boolean(options.alreadyScaled);
   const packUint8 = Boolean(options.packUint8);
   const rawHistBins = options.histogramBins ?? 32;
   const histBins = Number.isFinite(rawHistBins)
@@ -331,7 +335,7 @@ export function decodeVolumeBufferCore(
       for (let i = 0; i < expectedPerLevel; i++) {
         view[i] = dv.getFloat32(i * 4, true);
       }
-      levels.push(decodeSingleLevelF32(view, cubeDim, isEmission, packUint8, histBins));
+      levels.push(decodeSingleLevelF32(view, cubeDim, isEmission, alreadyScaled, packUint8, histBins));
     }
   }
 

@@ -7,6 +7,7 @@ Formats:
 - ``gadget_multi``: Multi-file Gadget-1 binary snapshot (``snapshot_000.0`` + ``snapshot_000.1``).
 - ``ytdata_hi``: ytdata HDF5 grid carrying explicit ``H_p0_number_density`` (``x_HI = 0.25``).
 - ``ramses``: Native binary RAMSES ``output_00001/`` (``info_00001.txt``, ``amr_00001.out00001``, ``hydro_00001.out00001``).
+- ``enzo``: Native Enzo ``DD0001`` AMR output (parameter file + ``.hierarchy`` + ``.cpu0000`` HDF5).
 
 CLI usage (for Rust E2E tests):
     python3 scripts/tests/yt_formats_fixture.py <format> <out_dir>
@@ -457,6 +458,87 @@ def write_ramses_output(
     return info_path
 
 
+def write_enzo_amr(out_dir: str, box_kpc: float = 80.0, n: int = 8) -> str:
+    """Write a minimal valid native Enzo DD0001 AMR dataset (param + .hierarchy + .cpu0000)."""
+    dd = os.path.join(out_dir, "DD0001")
+    os.makedirs(dd, exist_ok=True)
+    param = os.path.join(dd, "DD0001")
+    hier = param + ".hierarchy"
+    cpu = param + ".cpu0000"
+    length_cm = box_kpc * KPC_CM
+    rho_unit = 1.0e-26
+    vel_unit = 1.0e5
+    time_unit = length_cm / vel_unit
+    with open(param, "w", encoding="ascii") as f:
+        f.write(
+            f"VersionNumber = 2.0\n"
+            f"InitialCycleNumber = 1\n"
+            f"InitialTime = 0.0\n"
+            f"StopTime = 1.0\n"
+            f"ComovingCoordinates = 0\n"
+            f"HydroMethod = 0\n"
+            f"MultiSpecies = 0\n"
+            f"RefineBy = 2\n"
+            f"TopGridRank = 3\n"
+            f"TopGridDimensions = {n} {n} {n}\n"
+            f"DomainLeftEdge = 0 0 0\n"
+            f"DomainRightEdge = 1 1 1\n"
+            f"LeftFaceBoundaryCondition = 3 3 3\n"
+            f"RightFaceBoundaryCondition = 3 3 3\n"
+            f"Gamma = 1.6666667\n"
+            f"LengthUnits = {length_cm:.12e}\n"
+            f"DensityUnits = {rho_unit:.12e}\n"
+            f"TimeUnits = {time_unit:.12e}\n"
+            f"VelocityUnits = {vel_unit:.12e}\n"
+            f"NumberOfBufferZones = 0\n"
+            f"DualEnergyFormalism = 0\n"
+            f"NumberOfParticles = 0\n"
+            f"DataLabel[0] = Density\n"
+            f"DataLabel[1] = Temperature\n"
+            f"DataLabel[2] = x-velocity\n"
+            f"DataLabel[3] = y-velocity\n"
+            f"DataLabel[4] = z-velocity\n"
+        )
+    with open(hier, "w", encoding="ascii") as f:
+        f.write(
+            f"\nGrid = 1\n"
+            f"Task = 0\n"
+            f"GridRank = 3\n"
+            f"GridDimension = {n} {n} {n}\n"
+            f"GridStartIndex = 0 0 0\n"
+            f"GridEndIndex = {n - 1} {n - 1} {n - 1}\n"
+            f"GridLeftEdge = 0 0 0\n"
+            f"GridRightEdge = 1 1 1\n"
+            f"Time = 0\n"
+            f"SubgridsAreStatic = 0\n"
+            f"NumberOfBaryonFields = 5\n"
+            f"FieldType = 0 1 4 5 6\n"
+            f"BaryonFileName = DD0001.cpu0000\n"
+            f"CourantSafetyNumber = 0.6\n"
+            f"PPMFlatteningParameter = 0\n"
+            f"PPMDiffusionParameter = 0\n"
+            f"PPMSteepeningParameter = 0\n"
+            f"NumberOfParticles = 0\n"
+            f"GravityBoundaryType = 2\n"
+            f"Pointer: Grid[1]->NextGridThisLevel = 0\n"
+            f"Pointer: Grid[1]->NextGridNextLevel = 0\n"
+        )
+    z_prof = np.linspace(0.6, 1.8, n, dtype="<f8")
+    dens = np.broadcast_to(z_prof[None, None, :], (n, n, n)).copy()
+    temp = np.full((n, n, n), 2.5e5, dtype="<f8")
+    vx = np.full((n, n, n), 40.0, dtype="<f8")
+    vy = np.zeros((n, n, n), dtype="<f8")
+    vz = np.zeros((n, n, n), dtype="<f8")
+    with h5py.File(cpu, "w") as hf:
+        g = hf.create_group("Grid00000001")
+        g.create_dataset("Density", data=dens.T)
+        g.create_dataset("Temperature", data=temp.T)
+        g.create_dataset("x-velocity", data=vx.T)
+        g.create_dataset("y-velocity", data=vy.T)
+        g.create_dataset("z-velocity", data=vz.T)
+    return param
+
+
 def yt_ray_columns(ds, start_kpc: tuple[float, float, float], end_kpc: tuple[float, float, float]) -> dict:
     """Integrate total H and (when present) H I column densities along a yt ds.ray."""
     ray = ds.ray(ds.arr(start_kpc, "kpc"), ds.arr(end_kpc, "kpc"))
@@ -485,7 +567,9 @@ def yt_ray_columns(ds, start_kpc: tuple[float, float, float], end_kpc: tuple[flo
 
 def main() -> int:
     if len(sys.argv) != 3:
-        sys.stderr.write("usage: yt_formats_fixture.py <flash|amrex|cholla|gadget_multi|ytdata_hi|ramses> <out_dir>\n")
+        sys.stderr.write(
+            "usage: yt_formats_fixture.py <flash|amrex|cholla|gadget_multi|ytdata_hi|ramses|enzo> <out_dir>\n"
+        )
         return 2
     kind, out_dir = sys.argv[1], sys.argv[2]
     import yt
@@ -498,6 +582,7 @@ def main() -> int:
         "gadget_multi": write_gadget_multi,
         "ytdata_hi": write_ytdata_with_hi,
         "ramses": write_ramses_output,
+        "enzo": write_enzo_amr,
     }
     if kind not in writers:
         sys.stderr.write(f"unknown fixture kind: {kind}\n")

@@ -1376,21 +1376,73 @@ fn populate_amr_text_inspect(
         }
         SimCodeKind::EnzoGrid => {
             let mut box_mpc_h: Option<f64> = None;
+            let mut comoving_coords: Option<bool> = None;
+            let mut length_units_cm: Option<f64> = None;
+            let mut domain_left: Option<Vec<f64>> = None;
+            let mut domain_right: Option<Vec<f64>> = None;
             for line in text.lines() {
-                let Some((k, v)) = line.split_once('=') else {
+                let trimmed = line.trim();
+                if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
+                    continue;
+                }
+                let Some((k, v)) = trimmed.split_once('=') else {
                     continue;
                 };
                 let key = k.trim();
-                let val_str = v.trim();
+                let val_str = v
+                    .split('#')
+                    .next()
+                    .unwrap_or(v)
+                    .split("//")
+                    .next()
+                    .unwrap_or(v)
+                    .trim();
                 match key {
+                    "ComovingCoordinates" => {
+                        if let Ok(x) = val_str.parse::<f64>() {
+                            if x.is_finite() {
+                                comoving_coords = Some(x != 0.0);
+                            }
+                        }
+                    }
                     "CosmologyCurrentRedshift" => {
                         manifest.redshift = val_str.parse::<f64>().ok().filter(|x| x.is_finite());
                     }
                     "CosmologyHubbleConstantNow" => {
-                        *hubble = val_str.parse::<f64>().ok().filter(|x| x.is_finite() && *x > 0.0);
+                        *hubble = val_str
+                            .parse::<f64>()
+                            .ok()
+                            .filter(|x| x.is_finite() && *x > 0.0);
                     }
                     "CosmologyComovingBoxSize" => {
-                        box_mpc_h = val_str.parse::<f64>().ok().filter(|x| x.is_finite() && *x > 0.0);
+                        box_mpc_h = val_str
+                            .parse::<f64>()
+                            .ok()
+                            .filter(|x| x.is_finite() && *x > 0.0);
+                    }
+                    "LengthUnits" | "LengthUnit" => {
+                        length_units_cm = val_str
+                            .parse::<f64>()
+                            .ok()
+                            .filter(|x| x.is_finite() && *x > 0.0);
+                    }
+                    "DomainLeftEdge" => {
+                        let coords: Vec<f64> = val_str
+                            .split_whitespace()
+                            .filter_map(|s| s.parse::<f64>().ok().filter(|x| x.is_finite()))
+                            .collect();
+                        if !coords.is_empty() {
+                            domain_left = Some(coords);
+                        }
+                    }
+                    "DomainRightEdge" => {
+                        let coords: Vec<f64> = val_str
+                            .split_whitespace()
+                            .filter_map(|s| s.parse::<f64>().ok().filter(|x| x.is_finite()))
+                            .collect();
+                        if !coords.is_empty() {
+                            domain_right = Some(coords);
+                        }
                     }
                     "InitialTime" => {
                         *time_code = val_str.parse::<f64>().ok().filter(|x| x.is_finite());
@@ -1416,12 +1468,44 @@ fn populate_amr_text_inspect(
                     _ => {}
                 }
             }
-            if let Some(bm) = box_mpc_h {
-                let h = hubble.unwrap_or(0.7);
-                let z = manifest.redshift.unwrap_or(0.0).max(0.0);
-                let box_kpc = (bm * 1000.0) / (h * (1.0 + z));
-                if box_kpc.is_finite() && box_kpc > 0.0 {
-                    manifest.box_size_kpc = Some(box_kpc);
+            if comoving_coords == Some(false) {
+                manifest.redshift = None;
+                *hubble = None;
+            }
+            if comoving_coords != Some(false) {
+                if let Some(bm) = box_mpc_h {
+                    let h = hubble.unwrap_or(0.7);
+                    let z = manifest.redshift.unwrap_or(0.0).max(0.0);
+                    let box_kpc = (bm * 1000.0) / (h * (1.0 + z));
+                    if box_kpc.is_finite() && box_kpc > 0.0 {
+                        manifest.box_size_kpc = Some(box_kpc);
+                    }
+                }
+            }
+            if manifest.box_size_kpc.is_none() {
+                if let Some(lu) = length_units_cm {
+                    let span = domain_right
+                        .as_ref()
+                        .and_then(|right| {
+                            let max_span = right
+                                .iter()
+                                .enumerate()
+                                .filter_map(|(i, &r)| {
+                                    let l = domain_left
+                                        .as_ref()
+                                        .and_then(|v| v.get(i).copied())
+                                        .unwrap_or(0.0);
+                                    let s = r - l;
+                                    (s.is_finite() && s > 0.0).then_some(s)
+                                })
+                                .fold(0.0_f64, f64::max);
+                            (max_span > 0.0).then_some(max_span)
+                        })
+                        .unwrap_or(1.0);
+                    let box_kpc = (span * lu) / cgs_core::universal_import::KPC_CM;
+                    if box_kpc.is_finite() && box_kpc > 0.0 {
+                        manifest.box_size_kpc = Some(box_kpc);
+                    }
                 }
             }
             if gas_fields.is_empty() {
@@ -1705,7 +1789,12 @@ fn inspect_simulation_blocking_with_roots(
                         let table = FieldAliasTable::for_code(manifest.sim_code);
                         manifest.fields = table.discover_fields(&gas_refs);
                     }
-                    if manifest.part_types.gas == 0 {
+                    if manifest.part_types.gas == 0
+                        && !matches!(
+                            manifest.sim_code,
+                            SimCodeKind::EnzoGrid | SimCodeKind::AthenaGrid | SimCodeKind::RamsesAmr
+                        )
+                    {
                         warnings.push(format!(
                             "No gas (PartType0) found; top-level groups: {top_groups:?}"
                         ));

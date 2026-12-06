@@ -19,7 +19,7 @@ import {
   type RealDataBridgeBarHandle,
   type ToolkitUploadInspectResult,
 } from '../lib/toolkitRealDataBridge';
-export type CloudySedKind = 'hm12' | 'fg20' | 'agn_power_law' | 'blackbody' | 'cie';
+export type CloudySedKind = 'fg11' | 'hm12' | 'fg20' | 'agn_power_law' | 'blackbody' | 'cie';
 
 export interface CloudyToolkitParams {
   title: string;
@@ -103,7 +103,7 @@ interface CloudyToolkitResponse {
 
 export const DEFAULT_CLOUDY_PARAMS: CloudyToolkitParams = {
   title: 'HaloSight CGM Photoionization Model',
-  sed: 'hm12',
+  sed: 'fg11',
   redshift: 0.2,
   log_nh: -3.0,
   log_z_sun: -0.5,
@@ -526,7 +526,7 @@ export class CloudyToolkitModal {
 
   private applyIonizationTableDefault(table: IonizationTableId): void {
     const nextSed: CloudySedKind =
-      table === 'cie' ? 'cie' : table === 'fg20' ? 'fg20' : 'hm12';
+      table === 'cie' ? 'cie' : table === 'fg20' ? 'fg20' : 'fg11';
     const includeCmb = table !== 'cie';
     this.params.sed = nextSed;
     this.params.include_cmb = includeCmb;
@@ -600,7 +600,7 @@ export class CloudyToolkitModal {
           </div>
           <div class="cloudy-tk-header-controls">
             <select class="cloudy-tk-select" data-slot="preset" aria-label="Model Preset">
-              <option value="cgm_cool_cloud">Cool CGM Absorber (HM12)</option>
+              <option value="cgm_cool_cloud">Cool CGM Absorber (FG11)</option>
               <option value="cgm_warm_hot">Warm-Hot O VI Halo (FG20)</option>
               <option value="agn_nlr">AGN Narrow-Line Cloud</option>
               <option value="hii_starburst">Starburst H II Region</option>
@@ -621,8 +621,9 @@ export class CloudyToolkitModal {
                 <label for="cloudy-sed">Incident SED</label>
               </div>
               <select id="cloudy-sed" class="cloudy-tk-select" data-ctrl="sed">
-                <option value="hm12">HM12 UVB (Haardt &amp; Madau 2012)</option>
+                <option value="fg11">FG11 UVB (Faucher-Gigu&egrave;re et al. 2009/2011)</option>
                 <option value="fg20">FG20 UVB (Faucher-Gigu&egrave;re 2020)</option>
+                <option value="hm12">HM12 UVB (Haardt &amp; Madau 2012, deck)</option>
                 <option value="agn_power_law">AGN Power-Law Continuum</option>
                 <option value="blackbody">Stellar Blackbody</option>
                 <option value="cie">CIE (Collisional Ionization Equilibrium)</option>
@@ -835,7 +836,7 @@ export class CloudyToolkitModal {
     }
     if (
       typeof dp.sed === 'string' &&
-      (['hm12', 'fg20', 'agn_power_law', 'blackbody', 'cie'] as const).includes(
+      (['fg11', 'hm12', 'fg20', 'agn_power_law', 'blackbody', 'cie'] as const).includes(
         dp.sed as CloudySedKind,
       )
     ) {
