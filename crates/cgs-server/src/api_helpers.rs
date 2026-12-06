@@ -600,6 +600,22 @@ print(json.dumps({{"python_version": ver, "packages": out}}))"#
                 assert_eq!(val["engine_mode"], "analytical_preview");
             }
 
+            // Missing-package or invalid-parameter halotools upstream call returns 400 with analytical_preview mode
+            let ht_bad = Request::builder()
+                .method("POST")
+                .uri("/api/toolkits/halotools/upstream")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "redshift": 99.0, "omega_m": 0.31 }).to_string(),
+                ))
+                .unwrap();
+            let ht_resp = app.clone().oneshot(ht_bad).await.unwrap();
+            assert_eq!(ht_resp.status(), StatusCode::BAD_REQUEST);
+            let ht_bytes = ht_resp.into_body().collect().await.unwrap().to_bytes();
+            let ht_val: serde_json::Value = serde_json::from_slice(&ht_bytes).unwrap();
+            assert_eq!(ht_val["ok"], false);
+            assert_eq!(ht_val["engine_mode"], "analytical_preview");
+
             let _ = std::fs::remove_dir_all(&tmp);
         }
 

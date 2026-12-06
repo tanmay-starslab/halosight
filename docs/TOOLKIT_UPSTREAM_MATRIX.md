@@ -8,7 +8,7 @@ error on this host), pyigm, pyxspec and sherpa (no distribution); rbcodes came f
 Two surfaces run a toolkit:
 
 - **Toolkit endpoint** (`/api/toolkits/<id>/run` and siblings, the toolkit window): native Rust in `crates/cgs-core`.
-  Only `pyneb`, `rbcodes`, `lenstronomy`, `ppxf`, `radex`, and `phoebe` can hand the computation to the upstream package directly.
+  Only `pyneb`, `rbcodes`, `lenstronomy`, `ppxf`, `radex`, `pyigm`, `halotools`, and `phoebe` can hand the computation to the upstream package directly.
 - **Workbench route** (`scripts/upstream_*_worker.py`, the Upstream workbenches): calls the upstream
   package when it is importable and reports `engine_mode` (`upstream` or `builtin_preview`).
 
@@ -41,7 +41,7 @@ installed and are not verified.
 | galpy-gala | gala 1.13.0, galpy 1.12.2 | native Rust | dynamics galpy orbit<br>dynamics gala orbit | upstream (1.12.2)<br>upstream (1.13.0) |
 | gizmo-fire | not installed | native Rust | none | - |
 | grizli | grizli 1.14.3 | native Rust | sed grizli | builtin_preview |
-| halotools | halotools 0.9.5 | native Rust | none | - |
+| halotools | halotools 0.9.5 | native Rust / upstream via POST /api/toolkits/halotools/upstream | cosmo_igm halotools | analytical_preview |
 | halox | halox 2.1.1 | native Rust | dynamics halox hmf | builtin_preview |
 | lenstronomy | lenstronomy 1.14.3 | upstream (1.14.3) / analytical_preview | none | - |
 | linetools | linetools 0.3.2 | native Rust | spec line_id | upstream (0.3.2) |
@@ -85,5 +85,6 @@ Installed here but the workbench route did not execute it:
 
 Endpoint upstream conditions:
 
+- halotools: upstream halomod/halotools via POST /api/toolkits/halotools/upstream or POST /api/toolkits/halotools/run?prefer_upstream=true (scripts/upstream_cosmo_igm_worker.py)
 - pyneb: external_pyneb when PyNeb is installed and mode is Upstream (crates/cgs-server/src/pyneb_toolkit_api.rs)
 - rbcodes: python bridge when prefer_python_bridge, Legendre continuum, rbcodes is installed and its line list has the requested line within one pixel; its log N is used only when rbcodes' own f-value equals the request f_osc and it is a detection (crates/cgs-core/src/rbcodes_toolkit.rs)

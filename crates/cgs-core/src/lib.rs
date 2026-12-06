@@ -1047,10 +1047,10 @@ pub use trident_yt_toolkit::{
     TridentYtRequest, TridentYtResult, YtPlotConfig, YtPlotType,
 };
 pub use halotools_toolkit::{
-    canonical_bibtex as halotools_bibtex, generate_halotools_script, run_halotools_toolkit,
-    validate_request as validate_halotools_request, HaloModelFamily, HalotoolsRequest,
-    HalotoolsResult, HalotoolsSummary, HodMassPoint, HodPresetMeta, HodSurveyPreset,
-    PowerSpectrumPoint, ProjectedCorrPoint,
+    canonical_bibtex as halotools_bibtex, generate_halotools_script, halotools_preset_request,
+    run_halotools_toolkit, validate_request as validate_halotools_request, HaloModelFamily,
+    HalotoolsRequest, HalotoolsResult, HalotoolsSummary, HodMassPoint, HodPresetMeta,
+    HodSurveyPreset, PowerSpectrumPoint, ProjectedCorrPoint,
 };
 pub use vo_interop::{
     absorber_summary_rows_from_spectra, build_absorber_summary_votable,

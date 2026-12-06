@@ -8,8 +8,7 @@ import { uisfx } from '../utils/uisfx';
 import { UI_SANS } from '../utils/typography';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
-import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import {
   TOOLKIT_UPLOAD_ACCEPT,
   exportToolkitCsv,
@@ -99,15 +98,19 @@ export interface HalotoolsSummary {
   growth_factor_d_z: number;
   r0_mpc_h: number;
   k_cross_h_mpc: number;
+  uploaded_evaluated?: number;
+  uploaded_chi2?: number | null;
 }
 
 export interface HalotoolsResultPayload {
   request: HalotoolsRequestPayload;
   presets: HodPresetMeta[];
+  engine_used?: string;
   summary: HalotoolsSummary;
   hod_curve: HodMassPoint[];
   power_spectrum: PowerSpectrumPoint[];
   projected_corr: ProjectedCorrPoint[];
+  uploaded_results?: Array<Record<string, unknown>>;
   run_halotools_py: string;
   bibtex: string;
 }
@@ -131,7 +134,11 @@ interface HalotoolsUpstreamResult {
   engine_mode: EngineProvenanceMode;
   package?: string;
   version?: string;
-  summary?: Record<string, number>;
+  summary?: Partial<HalotoolsSummary> & Record<string, number | null | undefined>;
+  hod_curve?: HodMassPoint[];
+  power_spectrum?: PowerSpectrumPoint[];
+  projected_corr?: ProjectedCorrPoint[];
+  uploaded_results?: Array<Record<string, unknown>>;
   error?: string;
 }
 
@@ -221,7 +228,7 @@ export function defaultHalotoolsRequest(presetId: HodSurveyPresetId = 'sdss_mr21
     sat_conc_ratio: 1.0,
     halo_model: 'tinker10',
     omega_m: 0.3111,
-    omega_b: 0.049,
+    omega_b: 0.0493,
     h: 0.6766,
     sigma_8: 0.8102,
     n_s: 0.9665,
@@ -236,11 +243,8 @@ function fmtSci(val: number | null | undefined, digits = 2, fallback = '--'): st
   return typeof val === 'number' && Number.isFinite(val) ? val.toExponential(digits) : fallback;
 }
 
-let styleInjected = false;
-
 function injectStyles(): void {
-  if (styleInjected || typeof document === 'undefined') return;
-  styleInjected = true;
+  if (typeof document === 'undefined' || document.getElementById('halotools-toolkit-styles')) return;
   const style = document.createElement('style');
   style.id = 'halotools-toolkit-styles';
   style.textContent = `
@@ -556,6 +560,23 @@ function injectStyles(): void {
   color: var(--text-secondary);
   margin-left: auto;
 }
+.ht-error {
+  display: none;
+  margin: 10px 14px 0;
+  padding: 8px 12px;
+  border-radius: 6px;
+  border: 1px solid rgba(239, 68, 68, 0.45);
+  background: rgba(239, 68, 68, 0.14);
+  color: #fca5a5;
+  font-size: 12px;
+}
+[data-theme="light"] .ht-error {
+  color: #b91c1c;
+  background: rgba(239, 68, 68, 0.08);
+}
+.ht-error.visible {
+  display: block;
+}
 `;
   document.head.appendChild(style);
 }
@@ -593,19 +614,11 @@ export class HalotoolsToolkitModal {
 
   private runAbort: AbortController | null = null;
   private statusAbort: AbortController | null = null;
+  private upstreamAbort: AbortController | null = null;
   private runRequestGen = 0;
   private statusRequestGen = 0;
-  private previouslyFocused: HTMLElement | null = null;
+  private upstreamRequestGen = 0;
   private resizeObserver: ResizeObserver | null = null;
-  private readonly handleKeyDown = (e: KeyboardEvent): void => {
-    if (!e.defaultPrevented && this.isOpenFlag && e.key === 'Escape' && !this.isPopoutMode) {
-      consumeEscapeEvent(e);
-      e.preventDefault();
-      e.stopPropagation();
-      e.stopImmediatePropagation();
-      this.close();
-    }
-  };
 
   constructor(opts: HalotoolsToolkitModalOptions = {}) {
     this.opts = opts;
@@ -622,10 +635,6 @@ export class HalotoolsToolkitModal {
 
   public open(options?: { popout?: boolean; presetId?: HodSurveyPresetId }): void {
     injectStyles();
-    this.previouslyFocused =
-      typeof document !== 'undefined' && document.activeElement instanceof HTMLElement
-        ? document.activeElement
-        : null;
     this.isPopoutMode = Boolean(options?.popout);
     if (options?.presetId) {
       this.req = defaultHalotoolsRequest(options.presetId);
@@ -642,40 +651,32 @@ export class HalotoolsToolkitModal {
     }
     this.isOpenFlag = true;
     this.el.classList.add('open');
-    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.el.classList.toggle('ht-popout', this.isPopoutMode);
     this.el.setAttribute('aria-hidden', 'false');
-    if (typeof document !== 'undefined') {
-      document.addEventListener('keydown', this.handleKeyDown);
-    }
-    const dialog = this.el.querySelector<HTMLElement>('[role="dialog"], .ht-modal, .ht-card') ?? this.el;
-    if (!dialog.hasAttribute('tabindex')) dialog.setAttribute('tabindex', '-1');
-    const firstFocusable = dialog.querySelector<HTMLElement>(
-      'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
-    );
-    (firstFocusable ?? dialog).focus();
+    (this.focusTrap ??= new ModalFocusTrap(this.el, {
+      // Dismiss modal on Escape in capture phase when not popped out
+      onEscape: () => {
+        if (!this.isPopoutMode) this.close();
+      },
+    })).activate();
     this.syncControlsToState();
+    this.syncTablistState();
+    this._bindRovingTablists();
     void this.fetchEngineStatus();
     void this.runModel();
-      this._bindRovingTablists();
   }
 
   public close(): void {
     this._unbindRovingTablists();
     this.focusTrap?.deactivate();
     this.abortPendingRequests();
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
     this.isOpenFlag = false;
-    if (typeof document !== 'undefined') {
-      document.removeEventListener('keydown', this.handleKeyDown);
-    }
     if (this.el) {
       this.el.classList.remove('open');
       this.el.setAttribute('aria-hidden', 'true');
     }
-    if (this.previouslyFocused && typeof document !== 'undefined' && document.contains(this.previouslyFocused)) {
-      this.previouslyFocused.focus();
-    }
-    this.previouslyFocused = null;
     this.opts.onClose?.();
   }
 
@@ -685,9 +686,7 @@ export class HalotoolsToolkitModal {
     this.abortPendingRequests();
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
-    if (typeof document !== 'undefined') {
-      document.removeEventListener('keydown', this.handleKeyDown);
-    }
+    this.isOpenFlag = false;
     if (this.el) {
       this.el.remove();
       this.domMounted = false;
@@ -697,6 +696,7 @@ export class HalotoolsToolkitModal {
   private abortPendingRequests(): void {
     this.runRequestGen += 1;
     this.statusRequestGen += 1;
+    this.upstreamRequestGen += 1;
     if (this.runAbort) {
       this.runAbort.abort();
       this.runAbort = null;
@@ -704,6 +704,10 @@ export class HalotoolsToolkitModal {
     if (this.statusAbort) {
       this.statusAbort.abort();
       this.statusAbort = null;
+    }
+    if (this.upstreamAbort) {
+      this.upstreamAbort.abort();
+      this.upstreamAbort = null;
     }
   }
 
@@ -826,6 +830,49 @@ export class HalotoolsToolkitModal {
             </div>
 
             <div>
+              <h3 class="ht-section-title">Cosmology (Flat &Lambda;CDM)</h3>
+              <div class="ht-field">
+                <div class="ht-field-row">
+                  <label class="ht-label" for="ht-omega-m">&Omega;<sub>m</sub></label>
+                  <span class="ht-val" id="ht-omega-m-val">0.3111</span>
+                </div>
+                <input class="ht-range" id="ht-omega-m" type="range" min="0.15" max="0.50" step="0.005" value="0.3111" />
+              </div>
+
+              <div class="ht-field">
+                <div class="ht-field-row">
+                  <label class="ht-label" for="ht-omega-b">&Omega;<sub>b</sub></label>
+                  <span class="ht-val" id="ht-omega-b-val">0.0493</span>
+                </div>
+                <input class="ht-range" id="ht-omega-b" type="range" min="0.020" max="0.090" step="0.001" value="0.0493" />
+              </div>
+
+              <div class="ht-field">
+                <div class="ht-field-row">
+                  <label class="ht-label" for="ht-h">h = H<sub>0</sub> / 100</label>
+                  <span class="ht-val" id="ht-h-val">0.6766</span>
+                </div>
+                <input class="ht-range" id="ht-h" type="range" min="0.55" max="0.85" step="0.005" value="0.6766" />
+              </div>
+
+              <div class="ht-field">
+                <div class="ht-field-row">
+                  <label class="ht-label" for="ht-sigma-8">&sigma;<sub>8</sub></label>
+                  <span class="ht-val" id="ht-sigma-8-val">0.8102</span>
+                </div>
+                <input class="ht-range" id="ht-sigma-8" type="range" min="0.60" max="1.05" step="0.005" value="0.8102" />
+              </div>
+
+              <div class="ht-field">
+                <div class="ht-field-row">
+                  <label class="ht-label" for="ht-n-s">n<sub>s</sub></label>
+                  <span class="ht-val" id="ht-n-s-val">0.9665</span>
+                </div>
+                <input class="ht-range" id="ht-n-s" type="range" min="0.85" max="1.05" step="0.005" value="0.9665" />
+              </div>
+            </div>
+
+            <div>
               <h3 class="ht-section-title">User Halo / Clustering Data</h3>
               <div class="ht-field">
                 <input id="ht-upload-input" type="file" accept="${TOOLKIT_UPLOAD_ACCEPT}" style="display:none;" />
@@ -839,6 +886,7 @@ export class HalotoolsToolkitModal {
           </aside>
 
           <section class="ht-main">
+            <div class="ht-error" id="ht-error-banner" role="alert"></div>
             <div class="ht-kpi-bar" aria-label="Derived Clustering Observables">
               <div class="ht-kpi">
                 <div class="ht-kpi-label">n<sub>g</sub> (h<sup>3</sup> Mpc<sup>-3</sup>)</div>
@@ -867,9 +915,9 @@ export class HalotoolsToolkitModal {
             </div>
 
             <div class="ht-tabs" role="tablist" aria-label="halotools studio views">
-              <button type="button" class="ht-tab" role="tab" id="ht-tab-charts" aria-selected="true" aria-controls="ht-panel-charts">HOD &amp; Clustering</button>
-              <button type="button" class="ht-tab" role="tab" id="ht-tab-script" aria-selected="false" aria-controls="ht-panel-script">run_halotools.py</button>
-              <button type="button" class="ht-tab" role="tab" id="ht-tab-bibtex" aria-selected="false" aria-controls="ht-panel-bibtex">BibTeX</button>
+              <button type="button" class="ht-tab" role="tab" id="ht-tab-charts" aria-selected="true" aria-controls="ht-panel-charts" tabindex="0">HOD &amp; Clustering</button>
+              <button type="button" class="ht-tab" role="tab" id="ht-tab-script" aria-selected="false" aria-controls="ht-panel-script" tabindex="-1">run_halotools.py</button>
+              <button type="button" class="ht-tab" role="tab" id="ht-tab-bibtex" aria-selected="false" aria-controls="ht-panel-bibtex" tabindex="-1">BibTeX</button>
               <span class="ht-status-line" id="ht-status-line" aria-live="polite">Ready</span>
             </div>
 
@@ -904,7 +952,7 @@ export class HalotoolsToolkitModal {
               <div class="ht-code-wrap">
                 <div class="ht-code-actions">
                   <button type="button" class="ht-btn" id="ht-copy-bibtex">Copy BibTeX</button>
-                  <button type="button" class="ht-btn primary" id="ht-download-bibtex">Download halotools.bib</button>
+                  <button type="button" class="ht-btn primary" id="ht-download-bibtex">Download halotools_halomod.bib</button>
                 </div>
                 <pre class="ht-pre" id="ht-bibtex-pre"></pre>
               </div>
@@ -975,6 +1023,11 @@ export class HalotoolsToolkitModal {
     q('#ht-upload-clear')?.addEventListener('click', () => {
       this.uploadedDataset = null;
       this.syncUploadUi();
+      if (this.activeEngineMode === 'upstream') {
+        void this.runUpstreamModel();
+      } else {
+        void this.runModel();
+      }
     });
 
     q<HTMLSelectElement>('#ht-preset-select')?.addEventListener('change', (ev) => {
@@ -1006,6 +1059,11 @@ export class HalotoolsToolkitModal {
         }
       });
       input.addEventListener('change', () => {
+        const v = Number(input.value);
+        if (Number.isFinite(v)) {
+          assign(v);
+          if (valEl) valEl.textContent = v.toFixed(digits);
+        }
         void this.runModel();
       });
     };
@@ -1034,6 +1092,36 @@ export class HalotoolsToolkitModal {
     bindRange('#ht-sat-conc', '#ht-sat-conc-val', 2, (v) => {
       this.req.sat_conc_ratio = v;
     });
+    bindRange('#ht-omega-m', '#ht-omega-m-val', 4, (v) => {
+      this.req.omega_m = v;
+      const maxOb = Number((0.49 * v).toFixed(4));
+      if (this.req.omega_b > maxOb) {
+        this.req.omega_b = maxOb;
+        const obInp = q<HTMLInputElement>('#ht-omega-b');
+        const obVal = q<HTMLElement>('#ht-omega-b-val');
+        if (obInp) obInp.value = String(maxOb);
+        if (obVal) obVal.textContent = maxOb.toFixed(4);
+      }
+    });
+    bindRange('#ht-omega-b', '#ht-omega-b-val', 4, (v) => {
+      const maxOb = Number((0.49 * this.req.omega_m).toFixed(4));
+      this.req.omega_b = Math.min(v, maxOb);
+      if (this.req.omega_b !== v) {
+        const obInp = q<HTMLInputElement>('#ht-omega-b');
+        const obVal = q<HTMLElement>('#ht-omega-b-val');
+        if (obInp) obInp.value = String(this.req.omega_b);
+        if (obVal) obVal.textContent = this.req.omega_b.toFixed(4);
+      }
+    });
+    bindRange('#ht-h', '#ht-h-val', 4, (v) => {
+      this.req.h = v;
+    });
+    bindRange('#ht-sigma-8', '#ht-sigma-8-val', 4, (v) => {
+      this.req.sigma_8 = v;
+    });
+    bindRange('#ht-n-s', '#ht-n-s-val', 4, (v) => {
+      this.req.n_s = v;
+    });
 
     q<HTMLInputElement>('#ht-modulate-cen')?.addEventListener('change', (ev) => {
       this.req.modulate_with_cen = (ev.target as HTMLInputElement).checked;
@@ -1049,11 +1137,10 @@ export class HalotoolsToolkitModal {
     for (const [tabId, btnSel] of tabMap) {
       q(btnSel)?.addEventListener('click', () => {
         this.activeTab = tabId;
-        for (const [tid, bSel, pSel] of tabMap) {
-          const active = tid === this.activeTab;
-          q(bSel)?.setAttribute('aria-selected', active ? 'true' : 'false');
+        this.syncTablistState();
+        for (const [tid, , pSel] of tabMap) {
           const panel = q<HTMLElement>(pSel);
-          if (panel) panel.hidden = !active;
+          if (panel) panel.hidden = tid !== this.activeTab;
         }
         if (this.activeTab === 'charts') {
           this.renderCharts();
@@ -1107,9 +1194,26 @@ export class HalotoolsToolkitModal {
     setRange('#ht-redshift', '#ht-redshift-val', this.req.redshift, 2);
     setRange('#ht-pi-max', '#ht-pi-max-val', this.req.pi_max_mpc_h, 0);
     setRange('#ht-sat-conc', '#ht-sat-conc-val', this.req.sat_conc_ratio, 2);
+    setRange('#ht-omega-m', '#ht-omega-m-val', this.req.omega_m, 4);
+    setRange('#ht-omega-b', '#ht-omega-b-val', this.req.omega_b, 4);
+    setRange('#ht-h', '#ht-h-val', this.req.h, 4);
+    setRange('#ht-sigma-8', '#ht-sigma-8-val', this.req.sigma_8, 4);
+    setRange('#ht-n-s', '#ht-n-s-val', this.req.n_s, 4);
 
     const modChk = this.el.querySelector<HTMLInputElement>('#ht-modulate-cen');
     if (modChk) modChk.checked = this.req.modulate_with_cen;
+  }
+
+  private syncTablistState(): void {
+    if (!this.el) return;
+    const tabs = Array.from(this.el.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+    const activeId =
+      this.activeTab === 'charts'
+        ? 'ht-tab-charts'
+        : this.activeTab === 'script'
+          ? 'ht-tab-script'
+          : 'ht-tab-bibtex';
+    syncRovingTablistState(tabs, (btn) => btn.id === activeId);
   }
 
   private async fetchEngineStatus(): Promise<void> {
@@ -1178,8 +1282,15 @@ export class HalotoolsToolkitModal {
       const ds = await parseUploadedToolkitFile(file);
       this.uploadedDataset = ds;
       this.syncUploadUi();
+      this.errorMessage = null;
+      this.renderError();
       this.updateStatusLine(`Loaded ${ds.summary}`);
       this.opts.onNotify?.('Loaded user data', ds.summary);
+      if (this.activeEngineMode === 'upstream') {
+        void this.runUpstreamModel();
+      } else {
+        void this.runModel();
+      }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       const st = this.el?.querySelector<HTMLElement>('#ht-upload-status');
@@ -1216,7 +1327,85 @@ export class HalotoolsToolkitModal {
     }
   }
 
+  private activeResult(): HalotoolsResultPayload | null {
+    if (this.activeEngineMode === 'upstream' && this.upstreamResult?.ok) {
+      const up = this.upstreamResult;
+      const base = this.result;
+      const baseSummary: HalotoolsSummary = base?.summary ?? {
+        n_gal_h3_mpc3: Number.NaN,
+        n_cen_h3_mpc3: Number.NaN,
+        n_sat_h3_mpc3: Number.NaN,
+        f_sat: Number.NaN,
+        b_gal: Number.NaN,
+        mean_log_m_halo: Number.NaN,
+        growth_factor_d_z: Number.NaN,
+        r0_mpc_h: Number.NaN,
+        k_cross_h_mpc: Number.NaN,
+      };
+      const us = up.summary ?? {};
+      const pick = (key: keyof HalotoolsSummary, fallback: number): number => {
+        const v = us[key];
+        return typeof v === 'number' && Number.isFinite(v) ? v : fallback;
+      };
+      const nGal = pick('n_gal_h3_mpc3', baseSummary.n_gal_h3_mpc3);
+      const fSat = pick('f_sat', baseSummary.f_sat);
+      const summary: HalotoolsSummary = {
+        n_gal_h3_mpc3: nGal,
+        n_cen_h3_mpc3: pick(
+          'n_cen_h3_mpc3',
+          Number.isFinite(nGal) && Number.isFinite(fSat) ? nGal * (1 - fSat) : baseSummary.n_cen_h3_mpc3,
+        ),
+        n_sat_h3_mpc3: pick(
+          'n_sat_h3_mpc3',
+          Number.isFinite(nGal) && Number.isFinite(fSat) ? nGal * fSat : baseSummary.n_sat_h3_mpc3,
+        ),
+        f_sat: fSat,
+        b_gal: pick('b_gal', baseSummary.b_gal),
+        mean_log_m_halo: pick('mean_log_m_halo', baseSummary.mean_log_m_halo),
+        growth_factor_d_z: pick('growth_factor_d_z', baseSummary.growth_factor_d_z),
+        r0_mpc_h: pick('r0_mpc_h', baseSummary.r0_mpc_h),
+        k_cross_h_mpc: pick('k_cross_h_mpc', baseSummary.k_cross_h_mpc),
+        uploaded_evaluated:
+          typeof us.uploaded_evaluated === 'number'
+            ? us.uploaded_evaluated
+            : baseSummary.uploaded_evaluated,
+        uploaded_chi2:
+          typeof us.uploaded_chi2 === 'number' || us.uploaded_chi2 === null
+            ? us.uploaded_chi2
+            : baseSummary.uploaded_chi2,
+      };
+      return {
+        request: base?.request ?? this.req,
+        presets: base?.presets ?? [...HOD_PRESETS],
+        engine_used: `upstream_${up.package ?? 'halomod'} (${up.version ?? 'installed'})`,
+        summary,
+        hod_curve:
+          Array.isArray(up.hod_curve) && up.hod_curve.length >= 2
+            ? up.hod_curve
+            : (base?.hod_curve ?? []),
+        power_spectrum:
+          Array.isArray(up.power_spectrum) && up.power_spectrum.length >= 2
+            ? up.power_spectrum
+            : (base?.power_spectrum ?? []),
+        projected_corr:
+          Array.isArray(up.projected_corr) && up.projected_corr.length >= 2
+            ? up.projected_corr
+            : (base?.projected_corr ?? []),
+        uploaded_results: up.uploaded_results ?? base?.uploaded_results,
+        run_halotools_py: base?.run_halotools_py ?? '',
+        bibtex: base?.bibtex ?? '',
+      };
+    }
+    return this.result;
+  }
+
   private async runUpstreamModel(): Promise<void> {
+    this.upstreamAbort?.abort();
+    const controller = new AbortController();
+    this.upstreamAbort = controller;
+    const gen = ++this.upstreamRequestGen;
+    this.errorMessage = null;
+    this.renderError();
     this.updateStatusLine('Running upstream halotools/halomod...');
     try {
       const resp = await fetch(`${API_BASE}/api/toolkits/halotools/upstream`, {
@@ -1226,38 +1415,56 @@ export class HalotoolsToolkitModal {
           ...this.req,
           uploaded_rows: this.uploadedDataset?.rows.slice(0, 250) ?? [],
         }),
+        signal: controller.signal,
       });
+      if (gen !== this.upstreamRequestGen || !this.isOpenFlag) return;
       const data = (await resp.json()) as HalotoolsUpstreamResult;
+      if (gen !== this.upstreamRequestGen || !this.isOpenFlag) return;
       if (resp.ok && data.ok && data.engine_mode === 'upstream') {
         this.upstreamResult = data;
         this.activeEngineMode = 'upstream';
+        this.errorMessage = null;
+        this.renderError();
         this.renderEngineBadge();
+        this.renderResults();
         this.updateStatusLine(`Upstream ${data.package ?? 'halotools'} v${data.version ?? ''} completed`);
       } else {
+        this.upstreamResult = null;
         this.activeEngineMode = 'analytical_preview';
+        this.errorMessage = data.error ?? 'Upstream halotools/halomod unavailable; Analytical Preview active';
+        this.renderError();
         this.renderEngineBadge();
-        this.updateStatusLine(`Upstream unavailable: ${data.error ?? 'Analytical Preview active'}`);
+        this.renderResults();
+        this.updateStatusLine(`Upstream unavailable: ${this.errorMessage}`);
       }
     } catch (err) {
+      if ((err as Error)?.name === 'AbortError' || gen !== this.upstreamRequestGen || !this.isOpenFlag) return;
+      this.upstreamResult = null;
       this.activeEngineMode = 'analytical_preview';
+      this.errorMessage = err instanceof Error ? err.message : String(err);
+      this.renderError();
       this.renderEngineBadge();
-      this.updateStatusLine(`Upstream error: ${err instanceof Error ? err.message : String(err)}`);
+      this.renderResults();
+      this.updateStatusLine(`Upstream error: ${this.errorMessage}`);
     }
   }
 
   private exportCsv(): void {
-    if (!this.result) return;
+    const active = this.activeResult();
+    if (!active) return;
     exportToolkitCsv(
       'halotools_clustering.csv',
       ['rp_mpc_h', 'wp_1h', 'wp_2h', 'wp_tot', 'xi_tot'],
-      this.result.projected_corr.map((p) => [p.rp_mpc_h, p.wp_1h, p.wp_2h, p.wp_tot, p.xi_tot]),
+      active.projected_corr.map((p) => [p.rp_mpc_h, p.wp_1h, p.wp_2h, p.wp_tot, p.xi_tot]),
     );
-    this.opts.onNotify?.('Exported halotools CSV', `${this.result.projected_corr.length} r_p bins`);
+    this.opts.onNotify?.('Exported halotools CSV', `${active.projected_corr.length} r_p bins`);
   }
 
   private exportJson(): void {
-    if (!this.result) return;
+    const active = this.activeResult();
+    if (!active) return;
     const prov = this.currentProvenance();
+    const isUpstream = this.activeEngineMode === 'upstream' && this.upstreamResult?.ok;
     exportToolkitJson(
       `halotools_${this.req.preset ?? 'custom'}.json`,
       {
@@ -1265,18 +1472,17 @@ export class HalotoolsToolkitModal {
         engine_mode: prov.mode,
         engine_label: prov.badgeText,
         env_group: this.engineStatus?.env_group ?? 'dyn',
-        upstream_version:
-          this.upstreamResult?.version ??
-          this.engineStatus?.halomod_version ??
-          this.engineStatus?.halotools_version ??
-          null,
+        upstream_version: isUpstream
+          ? (this.upstreamResult?.version ?? null)
+          : (this.engineStatus?.halomod_version ?? this.engineStatus?.halotools_version ?? null),
         uploaded_file: this.uploadedDataset?.filename ?? null,
         uploaded_rows: this.uploadedDataset?.rowCount ?? 0,
       },
       this.req,
       {
+        active_result: active,
         analytical_preview: this.result,
-        upstream: this.upstreamResult,
+        upstream: isUpstream ? this.upstreamResult : null,
       },
     );
     this.opts.onNotify?.('Exported halotools JSON', prov.badgeText);
@@ -1284,18 +1490,28 @@ export class HalotoolsToolkitModal {
 
   private async runModel(): Promise<void> {
     if (this.runAbort) this.runAbort.abort();
+    this.upstreamAbort?.abort();
+    this.upstreamAbort = null;
+    this.upstreamRequestGen += 1;
     const controller = new AbortController();
     this.runAbort = controller;
     const gen = ++this.runRequestGen;
 
     this.errorMessage = null;
+    this.renderError();
+    this.upstreamResult = null;
+    this.activeEngineMode = 'analytical_preview';
+    this.renderEngineBadge();
     this.updateStatusLine('Evaluating halo model...');
 
     try {
       const resp = await fetch(`${API_BASE}/api/toolkits/halotools/run`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(this.req),
+        body: JSON.stringify({
+          ...this.req,
+          uploaded_rows: this.uploadedDataset?.rows.slice(0, 250) ?? [],
+        }),
         signal: controller.signal,
       });
       const payload = (await resp.json()) as HalotoolsResultPayload & { error?: string };
@@ -1305,7 +1521,10 @@ export class HalotoolsToolkitModal {
       if (gen !== this.runRequestGen || !this.isOpenFlag) return;
 
       this.result = payload;
+      this.upstreamResult = null;
       this.activeEngineMode = 'analytical_preview';
+      this.errorMessage = null;
+      this.renderError();
       this.renderEngineBadge();
       this.renderResults();
       this.updateStatusLine(
@@ -1314,8 +1533,46 @@ export class HalotoolsToolkitModal {
     } catch (err) {
       if ((err as Error)?.name === 'AbortError') return;
       if (gen !== this.runRequestGen || !this.isOpenFlag) return;
+      this.result = null;
+      this.upstreamResult = null;
+      this.activeEngineMode = 'analytical_preview';
       this.errorMessage = err instanceof Error ? err.message : 'Model evaluation failed';
+      this.renderError();
+      this.renderEngineBadge();
+      this.clearResultsUi();
       this.updateStatusLine(`Error: ${this.errorMessage}`);
+    }
+  }
+
+  private renderError(): void {
+    const banner = this.el?.querySelector<HTMLElement>('#ht-error-banner');
+    if (!banner) return;
+    const msg = this.errorMessage?.trim() ?? '';
+    banner.textContent = msg;
+    banner.classList.toggle('visible', msg.length > 0);
+  }
+
+  private clearResultsUi(): void {
+    if (!this.el) return;
+    for (const sel of [
+      '#ht-kpi-ng',
+      '#ht-kpi-bg',
+      '#ht-kpi-fsat',
+      '#ht-kpi-mh',
+      '#ht-kpi-r0',
+      '#ht-kpi-kcross',
+    ]) {
+      const el = this.el.querySelector<HTMLElement>(sel);
+      if (el) el.textContent = '--';
+    }
+    for (const canvasSel of ['#ht-canvas-hod', '#ht-canvas-wp', '#ht-canvas-pk']) {
+      const canvas = this.el.querySelector<HTMLCanvasElement>(canvasSel);
+      const setup = prepareHiDpiCanvas(canvas, { minSize: 16 });
+      if (setup) {
+        setup.ctx.clearRect(0, 0, setup.w, setup.h);
+        setup.ctx.fillStyle = '#0b1020';
+        setup.ctx.fillRect(0, 0, setup.w, setup.h);
+      }
     }
   }
 
@@ -1325,8 +1582,9 @@ export class HalotoolsToolkitModal {
   }
 
   private renderResults(): void {
-    if (!this.el || !this.result) return;
-    const s = this.result.summary;
+    const active = this.activeResult();
+    if (!this.el || !active) return;
+    const s = active.summary;
     const setKpi = (sel: string, text: string) => {
       const el = this.el?.querySelector<HTMLElement>(sel);
       if (el) el.textContent = text;
@@ -1339,10 +1597,10 @@ export class HalotoolsToolkitModal {
     setKpi('#ht-kpi-kcross', fmtNum(s.k_cross_h_mpc, 2));
 
     const scriptPre = this.el.querySelector<HTMLElement>('#ht-script-pre');
-    if (scriptPre) scriptPre.textContent = this.result.run_halotools_py;
+    if (scriptPre && active.run_halotools_py) scriptPre.textContent = active.run_halotools_py;
 
     const bibPre = this.el.querySelector<HTMLElement>('#ht-bibtex-pre');
-    if (bibPre) bibPre.textContent = this.result.bibtex;
+    if (bibPre && active.bibtex) bibPre.textContent = active.bibtex;
 
     if (this.activeTab === 'charts') {
       this.renderCharts();
@@ -1350,10 +1608,22 @@ export class HalotoolsToolkitModal {
   }
 
   private renderCharts(): void {
-    if (!this.el || !this.result) return;
+    if (!this.el || !this.activeResult()) return;
     this.drawHodChart();
     this.drawWpChart();
     this.drawPkChart();
+  }
+
+  private extractUploadedNumeric(row: Record<string, unknown>, keys: readonly string[]): number | null {
+    for (const k of keys) {
+      const raw = row[k];
+      if (typeof raw === 'number' && Number.isFinite(raw)) return raw;
+      if (typeof raw === 'string' && raw.trim().length > 0) {
+        const parsed = Number(raw);
+        if (Number.isFinite(parsed)) return parsed;
+      }
+    }
+    return null;
   }
 
   private drawLogPlot(
@@ -1363,6 +1633,7 @@ export class HalotoolsToolkitModal {
     xRange: [number, number],
     yRange: [number, number],
     series: Array<{ label: string; color: string; dashed?: boolean; pts: Array<[number, number]> }>,
+    overlayPts: Array<[number, number]> = [],
   ): void {
     const canvas = this.el?.querySelector<HTMLCanvasElement>(canvasSel);
     const setup = prepareHiDpiCanvas(canvas, { minSize: 16 });
@@ -1376,8 +1647,8 @@ export class HalotoolsToolkitModal {
     const padR = 18;
     const padT = 18;
     const padB = 36;
-    const plotW = w - padL - padR;
-    const plotH = h - padT - padB;
+    const plotW = Math.max(w - padL - padR, 20);
+    const plotH = Math.max(h - padT - padB, 20);
 
     const [lxMin, lxMax] = xRange;
     const [lyMin, lyMax] = yRange;
@@ -1428,7 +1699,7 @@ export class HalotoolsToolkitModal {
     ctx.fillText(yLabel, 0, 0);
     ctx.restore();
 
-    // Curves (clipped to plot box)
+    // Curves and legend (clipped to plot box)
     ctx.save();
     ctx.beginPath();
     ctx.rect(padL, padT, plotW, plotH);
@@ -1453,30 +1724,63 @@ export class HalotoolsToolkitModal {
       }
       ctx.stroke();
     }
-    ctx.restore();
     ctx.setLineDash([]);
 
-    // Legend (top-right inside plot)
-    let legX = padL + 10;
-    const legY = padT + 14;
+    if (overlayPts.length > 0) {
+      ctx.fillStyle = '#fb7185';
+      ctx.strokeStyle = '#0f172a';
+      ctx.lineWidth = 1.2;
+      for (const [lx, ly] of overlayPts) {
+        if (!Number.isFinite(lx) || !Number.isFinite(ly)) continue;
+        ctx.beginPath();
+        ctx.arc(toX(lx), toY(ly), 3.4, 0, Math.PI * 2);
+        ctx.fill();
+        ctx.stroke();
+      }
+    }
+
+    // Legend (top-left inside plot, wrapping cleanly to fit narrow widths)
+    const legStartX = padL + 10;
+    const legMaxX = padL + plotW - 6;
+    let legX = legStartX;
+    let legY = padT + 14;
     ctx.font = `11px ${UI_SANS}`;
     ctx.textAlign = 'left';
     for (const s of series) {
+      const labelW = ctx.measureText(s.label).width;
+      const itemW = 16 + labelW + 14;
+      if (legX > legStartX && legX + itemW > legMaxX) {
+        legX = legStartX;
+        legY += 16;
+      }
+      if (legY > padT + plotH - 6) break;
       ctx.fillStyle = s.color;
       ctx.fillRect(legX, legY - 4, 12, 3);
       ctx.fillStyle = '#e2e8f0';
       ctx.fillText(s.label, legX + 16, legY);
-      legX += ctx.measureText(s.label).width + 30;
+      legX += itemW;
     }
+    ctx.restore();
   }
 
   private drawHodChart(): void {
-    if (!this.result) return;
-    const curve = this.result.hod_curve;
+    const active = this.activeResult();
+    if (!active) return;
+    const curve = active.hod_curve;
     const toPts = (fn: (pt: HodMassPoint) => number): Array<[number, number]> =>
       curve
         .map((pt) => [pt.log_m_msun_h, Math.log10(Math.max(fn(pt), 1e-4))] as [number, number])
         .filter(([, ly]) => ly > -3.5);
+
+    const overlay: Array<[number, number]> = [];
+    for (const row of this.uploadedDataset?.rows.slice(0, 250) ?? []) {
+      let lm = this.extractUploadedNumeric(row, ['log_m_msun_h', 'log10_mass', 'log_m', 'logM', 'M_halo', 'mass']);
+      const nt = this.extractUploadedNumeric(row, ['n_tot', 'N_tot', 'n_gal']);
+      if (lm !== null && nt !== null && nt > 0) {
+        if (lm > 30) lm = Math.log10(lm);
+        overlay.push([lm, Math.log10(Math.max(nt, 1e-4))]);
+      }
+    }
 
     this.drawLogPlot(
       '#ht-canvas-hod',
@@ -1489,16 +1793,27 @@ export class HalotoolsToolkitModal {
         { label: 'Central', color: '#10b981', dashed: true, pts: toPts((p) => p.n_cen) },
         { label: 'Satellite', color: '#f59e0b', dashed: true, pts: toPts((p) => p.n_sat) },
       ],
+      overlay,
     );
   }
 
   private drawWpChart(): void {
-    if (!this.result) return;
-    const corr = this.result.projected_corr;
+    const active = this.activeResult();
+    if (!active) return;
+    const corr = active.projected_corr;
     const toPts = (fn: (pt: ProjectedCorrPoint) => number): Array<[number, number]> =>
       corr
         .map((pt) => [Math.log10(pt.rp_mpc_h), Math.log10(Math.max(fn(pt), 1e-3))] as [number, number])
         .filter(([, ly]) => ly > -2.5);
+
+    const overlay: Array<[number, number]> = [];
+    for (const row of this.uploadedDataset?.rows.slice(0, 250) ?? []) {
+      const rp = this.extractUploadedNumeric(row, ['rp_mpc_h', 'rp', 'r_p', 'rp_h_mpc']);
+      const wp = this.extractUploadedNumeric(row, ['wp_tot', 'wp', 'w_p', 'wp_obs']);
+      if (rp !== null && rp > 0 && wp !== null && wp > 0) {
+        overlay.push([Math.log10(rp), Math.log10(Math.max(wp, 1e-3))]);
+      }
+    }
 
     this.drawLogPlot(
       '#ht-canvas-wp',
@@ -1511,16 +1826,27 @@ export class HalotoolsToolkitModal {
         { label: '1-Halo', color: '#f59e0b', dashed: true, pts: toPts((p) => p.wp_1h) },
         { label: '2-Halo', color: '#a78bfa', dashed: true, pts: toPts((p) => p.wp_2h) },
       ],
+      overlay,
     );
   }
 
   private drawPkChart(): void {
-    if (!this.result) return;
-    const pk = this.result.power_spectrum;
+    const active = this.activeResult();
+    if (!active) return;
+    const pk = active.power_spectrum;
     const toPts = (fn: (pt: PowerSpectrumPoint) => number): Array<[number, number]> =>
       pk
         .map((pt) => [Math.log10(pt.k_h_mpc), Math.log10(Math.max(fn(pt), 1e-4))] as [number, number])
         .filter(([, ly]) => ly > -3.5);
+
+    const overlay: Array<[number, number]> = [];
+    for (const row of this.uploadedDataset?.rows.slice(0, 250) ?? []) {
+      const k = this.extractUploadedNumeric(row, ['k_h_mpc', 'k', 'k_mpc_h']);
+      const pgg = this.extractUploadedNumeric(row, ['p_gg', 'pk', 'P_gg', 'P_k']);
+      if (k !== null && k > 0 && pgg !== null && pgg > 0) {
+        overlay.push([Math.log10(k), Math.log10(Math.max(pgg, 1e-4))]);
+      }
+    }
 
     this.drawLogPlot(
       '#ht-canvas-pk',
@@ -1534,6 +1860,7 @@ export class HalotoolsToolkitModal {
         { label: '2-Halo', color: '#a78bfa', dashed: true, pts: toPts((p) => p.p_2h) },
         { label: 'Linear Matter', color: '#64748b', dashed: true, pts: toPts((p) => p.p_lin) },
       ],
+      overlay,
     );
   }
 

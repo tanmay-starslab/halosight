@@ -43,6 +43,7 @@ TOOLKITS = {
 # Toolkit run endpoints that can execute the upstream package (everything else is native Rust;
 # the only other subprocesses in crates/cgs-core/src/*_toolkit.rs are install probes).
 ENDPOINT_UPSTREAM = {
+    "halotools": "upstream halomod/halotools via POST /api/toolkits/halotools/upstream or POST /api/toolkits/halotools/run?prefer_upstream=true (scripts/upstream_cosmo_igm_worker.py)",
     "pyigm": "upstream pyigm FNModel via POST /api/toolkits/pyigm/upstream or POST /api/toolkits/pyigm/run?prefer_upstream=true (scripts/upstream_cosmo_igm_worker.py)",
     "pyneb": "external_pyneb when PyNeb is installed and mode is Upstream (crates/cgs-server/src/pyneb_toolkit_api.rs)",
     "rbcodes": "python bridge when prefer_python_bridge, Legendre continuum, rbcodes is installed and its line list has the "
@@ -85,6 +86,7 @@ ROUTES = {
     ],
     "halox": [("upstream_dynamics_worker.py", ["run"], {"engine": "halox", "workflow": "hmf"}, "dynamics halox hmf")],
     "colossus": [("upstream_dynamics_worker.py", ["run"], {"engine": "colossus", "workflow": "hmf"}, "dynamics colossus hmf")],
+    "halotools": [("upstream_cosmo_igm_worker.py", ["--toolkit", "halotools"], {"preset": "sdss_mr21", "redshift": 0.1}, "cosmo_igm halotools")],
     "pyigm": [("upstream_cosmo_igm_worker.py", ["--toolkit", "pyigm"], {"cddf_model": "prochaska2014", "redshift": 2.4}, "cosmo_igm pyigm")],
     # msaexp fits 1D spectra, so it gets a NIRSpec G235M spectrum rather than photometry.
     "msaexp": [("upstream_sed_worker.py", ["--mode", "run"], _NIRSPEC, "sed msaexp")],
