@@ -177,3 +177,19 @@ def test_no_install_cmd_names_a_package_missing_from_pypi() -> None:
     for spec in probe.BACKEND_CATALOG:
         for cmd in (spec.install_cmd, spec.upgrade_cmd.replace(" --upgrade", ""), spec.mamba_cmd):
             assert cmd not in missing, f"{spec.id}: {cmd}"
+
+
+def test_cloudy_exe_env_var_detected_by_probe_spec(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_cloudy = tmp_path / "cloudy.exe"
+    fake_cloudy.write_text("#!/bin/sh\necho 'Cloudy 23.01'\n", encoding="utf-8")
+    fake_cloudy.chmod(0o755)
+    monkeypatch.setenv("CLOUDY_EXE", str(fake_cloudy))
+    monkeypatch.setattr(probe.shutil, "which", lambda _name: None)
+
+    cloudy_spec = next(s for s in probe.BACKEND_CATALOG if s.id == "cloudy")
+    probed = probe.probe_spec(cloudy_spec)
+    assert probed["installed"] is True
+    assert probed["binary_path"] == str(fake_cloudy)
+    assert probed["effective_mode"] == "upstream"

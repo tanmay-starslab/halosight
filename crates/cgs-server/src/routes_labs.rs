@@ -1300,52 +1300,178 @@ pub mod toolkit_upload_api {
         }
 
         // Native parameter extraction for RT / simulation input decks
+        let mut comment_sed_hint: Option<&'static str> = None;
         for raw in &lines {
             let trimmed = raw.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('!') {
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.starts_with('#') || trimmed.starts_with('!') {
+                // HaloSight's own exported FG11/FG20 inline `interpolate` decks identify their
+                // UVB prescription in leading comments (e.g. `# FG11 ...` / `# FG20 ...`).
+                let comment_lower = trimmed.to_ascii_lowercase();
+                if comment_sed_hint.is_none() {
+                    if comment_lower.contains("fg20")
+                        || comment_lower.contains("faucher-giguere (2020)")
+                        || comment_lower.contains("faucher-giguere 2020")
+                    {
+                        comment_sed_hint = Some("fg20");
+                    } else if comment_lower.contains("fg11")
+                        || comment_lower.contains("fg_uvb_dec11")
+                    {
+                        comment_sed_hint = Some("fg11");
+                    }
+                }
                 continue;
             }
             let lower = trimmed.to_ascii_lowercase();
             let tokens: Vec<&str> = trimmed.split_whitespace().collect();
+            let has_linear = tokens.iter().any(|t| t.eq_ignore_ascii_case("linear"));
+            let has_log = tokens.iter().any(|t| t.eq_ignore_ascii_case("log"));
 
             // CLOUDY .in commands
             if lower.starts_with("hden ") && tokens.len() >= 2 {
                 if let Ok(v) = tokens[1].parse::<f64>() {
-                    detected.insert("log_nh".to_string(), Value::from(v));
+                    if v.is_finite() {
+                        let log_nh = if has_linear {
+                            if v > 0.0 { Some(v.log10()) } else { None }
+                        } else {
+                            Some(v)
+                        };
+                        if let Some(val) = log_nh {
+                            detected.insert("log_nh".to_string(), Value::from(val));
+                        }
+                    }
                 }
             } else if lower.starts_with("metals ") && tokens.len() >= 2 {
                 if let Ok(v) = tokens[1].parse::<f64>() {
-                    detected.insert("log_z_sun".to_string(), Value::from(v));
+                    if v.is_finite() {
+                        // In CLOUDY, `metals <val> log` is log10(Z/Z_sun), while `metals <val> linear`
+                        // (or a positive bare scale factor without `log`) is linear Z/Z_sun.
+                        let log_z = if has_linear || (!has_log && v > 0.0) {
+                            if v > 0.0 { Some(v.log10()) } else { None }
+                        } else {
+                            Some(v)
+                        };
+                        if let Some(val) = log_z {
+                            detected.insert("log_z_sun".to_string(), Value::from(val));
+                        }
+                    }
+                }
+            } else if lower.starts_with("ionization parameter ") && tokens.len() >= 3 {
+                if let Ok(v) = tokens[2].parse::<f64>() {
+                    if v.is_finite() {
+                        let log_u = if has_linear {
+                            if v > 0.0 { Some(v.log10()) } else { None }
+                        } else {
+                            Some(v)
+                        };
+                        if let Some(val) = log_u {
+                            detected.insert("log_u".to_string(), Value::from(val));
+                        }
+                    }
+                }
+            } else if lower.starts_with("cmb") {
+                detected.insert("include_cmb".to_string(), Value::from(true));
+                if let Some(pos) = tokens.iter().position(|t| t.eq_ignore_ascii_case("redshift")) {
+                    if let Some(z_s) = tokens.get(pos + 1) {
+                        if let Ok(z) = z_s.parse::<f64>() {
+                            if z.is_finite() {
+                                detected.insert("redshift".to_string(), Value::from(z));
+                            }
+                        }
+                    }
                 }
             } else if lower.starts_with("table hm12") {
                 detected.insert("sed".to_string(), Value::from("hm12"));
                 if let Some(pos) = tokens.iter().position(|t| t.eq_ignore_ascii_case("redshift")) {
                     if let Some(z_s) = tokens.get(pos + 1) {
                         if let Ok(z) = z_s.parse::<f64>() {
-                            detected.insert("redshift".to_string(), Value::from(z));
+                            if z.is_finite() {
+                                detected.insert("redshift".to_string(), Value::from(z));
+                            }
                         }
                     }
                 }
             } else if lower.starts_with("table fg20") {
                 detected.insert("sed".to_string(), Value::from("fg20"));
-            } else if lower.starts_with("table agn") {
+            } else if lower.starts_with("table fg11") {
+                detected.insert("sed".to_string(), Value::from("fg11"));
+            } else if lower.starts_with("table agn") || lower.starts_with("agn ") {
                 detected.insert("sed".to_string(), Value::from("agn_power_law"));
+                if let Some(idx) = lower.find("a(ox)") {
+                    let rest = &trimmed[idx + "a(ox)".len()..];
+                    if let Some((_, rhs)) = rest.split_once('=') {
+                        let num_s = rhs
+                            .trim()
+                            .split(|c: char| c.is_whitespace() || c == ',')
+                            .next()
+                            .unwrap_or("");
+                        if let Ok(aox) = num_s.parse::<f64>() {
+                            if aox.is_finite() {
+                                detected.insert("agn_alpha_ox".to_string(), Value::from(aox));
+                            }
+                        }
+                    }
+                }
+            } else if lower.starts_with("interpolate ") {
+                if !detected.contains_key("sed") {
+                    if let Some(hint) = comment_sed_hint {
+                        detected.insert("sed".to_string(), Value::from(hint));
+                    }
+                }
             } else if lower.starts_with("blackbody") {
                 detected.insert("sed".to_string(), Value::from("blackbody"));
                 if tokens.len() >= 2 {
                     if let Ok(t) = tokens[1].parse::<f64>() {
-                        detected.insert("blackbody_temp_k".to_string(), Value::from(t));
+                        if t.is_finite() {
+                            detected.insert("blackbody_temp_k".to_string(), Value::from(t));
+                        }
                     }
                 }
             } else if lower.starts_with("coronal") {
                 detected.insert("sed".to_string(), Value::from("cie"));
+                if tokens.len() >= 2 {
+                    if let Ok(t) = tokens[1].parse::<f64>() {
+                        if t.is_finite() {
+                            let log_t = if has_linear || (!has_log && t > 20.0) {
+                                if t > 0.0 { Some(t.log10()) } else { None }
+                            } else {
+                                Some(t)
+                            };
+                            if let Some(val) = log_t {
+                                detected.insert("log_t_eval".to_string(), Value::from(val));
+                            }
+                        }
+                    }
+                }
+            } else if lower.starts_with("constant temperature ") && tokens.len() >= 3 {
+                if let Ok(t) = tokens[2].parse::<f64>() {
+                    if t.is_finite() {
+                        let log_t = if has_linear || (!has_log && t > 20.0) {
+                            if t > 0.0 { Some(t.log10()) } else { None }
+                        } else {
+                            Some(t)
+                        };
+                        if let Some(val) = log_t {
+                            detected.insert(
+                                "constant_temperature_log".to_string(),
+                                Value::from(val),
+                            );
+                        }
+                    }
+                }
             } else if lower.starts_with("stop column density") && tokens.len() >= 4 {
                 if let Ok(v) = tokens[3].parse::<f64>() {
-                    detected.insert("stop_column_density".to_string(), Value::from(v));
+                    if v.is_finite() {
+                        detected.insert("stop_column_density".to_string(), Value::from(v));
+                    }
                 }
             } else if lower.starts_with("stop temperature") && tokens.len() >= 3 {
                 if let Ok(v) = tokens[2].parse::<f64>() {
-                    detected.insert("stop_temperature_k".to_string(), Value::from(v));
+                    if v.is_finite() {
+                        detected.insert("stop_temperature_k".to_string(), Value::from(v));
+                    }
                 }
             } else if lower.starts_with("cosmic rays") {
                 detected.insert("cosmic_rays".to_string(), Value::from(true));
@@ -1963,6 +2089,78 @@ pub mod toolkit_upload_api {
                 app.oneshot(bad_tk).await.unwrap().status(),
                 StatusCode::BAD_REQUEST
             );
+        }
+
+        #[test]
+        fn cloudy_in_upload_roundtrip_fg11_fg20_agn_blackbody_and_linear_units() {
+            use cgs_core::cloudy_toolkit::{
+                generate_cloudy_in_deck, CloudySedKind, CloudyToolkitRequest,
+            };
+
+            // 1. HaloSight's own exported FG11 deck
+            let fg11_req = CloudyToolkitRequest {
+                sed: CloudySedKind::Fg11,
+                redshift: 0.45,
+                log_nh: -2.75,
+                log_z_sun: -0.6,
+                stop_column_density: 19.25,
+                stop_temperature_k: 120.0,
+                include_cmb: true,
+                cosmic_rays: true,
+                grains: true,
+                ..Default::default()
+            };
+            let fg11_deck = generate_cloudy_in_deck(&fg11_req, -1.85);
+            let (_, _, _, det_fg11, _) = inspect_text_content(&fg11_deck, "cloudy_in");
+            assert_eq!(det_fg11.get("sed").and_then(Value::as_str), Some("fg11"));
+            assert!((det_fg11["log_nh"].as_f64().unwrap() - (-2.75)).abs() < 1e-6);
+            assert!((det_fg11["log_z_sun"].as_f64().unwrap() - (-0.6)).abs() < 1e-6);
+            assert!((det_fg11["log_u"].as_f64().unwrap() - (-1.85)).abs() < 1e-6);
+            assert!((det_fg11["redshift"].as_f64().unwrap() - 0.45).abs() < 1e-6);
+            assert!((det_fg11["stop_column_density"].as_f64().unwrap() - 19.25).abs() < 1e-6);
+            assert!((det_fg11["stop_temperature_k"].as_f64().unwrap() - 120.0).abs() < 1e-6);
+            assert_eq!(det_fg11["cosmic_rays"].as_bool(), Some(true));
+            assert_eq!(det_fg11["grains"].as_bool(), Some(true));
+
+            // 2. HaloSight's own exported FG20 deck
+            let fg20_deck = generate_cloudy_in_deck(
+                &CloudyToolkitRequest {
+                    sed: CloudySedKind::Fg20,
+                    redshift: 1.5,
+                    ..Default::default()
+                },
+                -1.2,
+            );
+            let (_, _, _, det_fg20, _) = inspect_text_content(&fg20_deck, "cloudy_in");
+            assert_eq!(det_fg20.get("sed").and_then(Value::as_str), Some("fg20"));
+            assert!((det_fg20["redshift"].as_f64().unwrap() - 1.5).abs() < 1e-6);
+            assert!((det_fg20["log_u"].as_f64().unwrap() - (-1.2)).abs() < 1e-6);
+
+            // 3. HaloSight's own exported AGN power-law deck
+            let agn_deck = generate_cloudy_in_deck(
+                &CloudyToolkitRequest {
+                    sed: CloudySedKind::AgnPowerLaw,
+                    agn_alpha_ox: -1.15,
+                    ..Default::default()
+                },
+                -1.5,
+            );
+            let (_, _, _, det_agn, _) = inspect_text_content(&agn_deck, "cloudy_in");
+            assert_eq!(
+                det_agn.get("sed").and_then(Value::as_str),
+                Some("agn_power_law")
+            );
+            assert!((det_agn["agn_alpha_ox"].as_f64().unwrap() - (-1.15)).abs() < 1e-6);
+
+            // 4. Linear qualifiers on hden, metals, ionization parameter
+            let linear_deck = "blackbody 55000 K\nhden 0.01 linear\nmetals 0.1 linear\nionization parameter 0.01 linear\nstop temperature 250 K linear\n";
+            let (_, _, _, det_lin, _) = inspect_text_content(linear_deck, "cloudy_in");
+            assert_eq!(det_lin.get("sed").and_then(Value::as_str), Some("blackbody"));
+            assert!((det_lin["blackbody_temp_k"].as_f64().unwrap() - 55_000.0).abs() < 1e-6);
+            assert!((det_lin["log_nh"].as_f64().unwrap() - (-2.0)).abs() < 1e-6);
+            assert!((det_lin["log_z_sun"].as_f64().unwrap() - (-1.0)).abs() < 1e-6);
+            assert!((det_lin["log_u"].as_f64().unwrap() - (-2.0)).abs() < 1e-6);
+            assert!((det_lin["stop_temperature_k"].as_f64().unwrap() - 250.0).abs() < 1e-6);
         }
     }
 }

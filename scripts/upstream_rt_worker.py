@@ -565,7 +565,16 @@ def generate_deck(payload: Dict[str, Any]) -> Dict[str, Any]:
         ver = p["cloudy_version"]
         rf = p["radiation_field"]
         if rf == "hm12":
-            rad_lines = [f"table HM12 redshift {p['redshift']:.3f}"]
+            # CLOUDY `table HM12` already sets continuum intensity; emitting a separate
+            # `ionization parameter` card causes CLOUDY to abort with a two-intensity conflict.
+            if "log_u" in payload and payload["log_u"] is not None:
+                z_c = min(max(p["redshift"], 0.0), 6.0)
+                log_ngamma = -5.45 + 1.15 * min(z_c, 2.0) - 0.35 * max(z_c - 2.0, 0.0)
+                baseline_u = log_ngamma - p["log_hden"]
+                scale = 10.0 ** (p["log_u"] - baseline_u)
+                rad_lines = [f"table HM12 redshift {p['redshift']:.3f} factor={scale:.4e}"]
+            else:
+                rad_lines = [f"table HM12 redshift {p['redshift']:.3f}"]
         elif rf == "fg20":
             # Distinct Faucher-Giguere (2020) UVB SED shape (Ryd, log f_nu) with
             # redshift-dependent He II 4 Ryd break; normalized by ionization parameter.
@@ -589,7 +598,10 @@ def generate_deck(payload: Dict[str, Any]) -> Dict[str, Any]:
             f"# HaloSight Phase B3 Reproducible CLOUDY {ver} Input Deck",
             f'title "{name}"',
             f"hden {p['log_hden']:.3f} log",
-            f"ionization parameter {p['log_u']:.3f} log",
+        ]
+        if rf != "hm12":
+            deck_lines.append(f"ionization parameter {p['log_u']:.3f} log")
+        deck_lines.extend([
             f"metals {p['log_z_solar']:.3f} log",
             *rad_lines,
             cmb_line,
@@ -602,7 +614,7 @@ def generate_deck(payload: Dict[str, Any]) -> Dict[str, Any]:
             f'save element hydrogen "{name}.hyd" last',
             f'save element oxygen "{name}.oxy" last',
             f'save line list "{name}.lin" "LineList_HII.dat" last no hash',
-        ]
+        ])
         deck_text = "\n".join(deck_lines) + "\n"
 
     elif eng == "pyneb":
@@ -949,6 +961,152 @@ def _compute_emergent_spectrum(p: Dict[str, Any]) -> Tuple[List[Dict[str, Any]],
     return rows, f_esc
 
 
+_CLOUDY_LINE_WAVE_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)\s*([AaMmUu]|um|A)?\s*$")
+
+
+def _parse_cloudy_line_wavelength_aa(label: str) -> float:
+    """Extract approximate wavelength in Angstroms from a CLOUDY line label (e.g. 'O  3 5006.84A')."""
+    m = _CLOUDY_LINE_WAVE_RE.search(label.strip())
+    if not m:
+        return 0.0
+    val = float(m.group(1))
+    unit = (m.group(2) or "A").lower()
+    if unit in ("m", "u", "um"):
+        return val * 1.0e4
+    return val
+
+
+def _cloudy_coolant_split(parts: List[str], t_k: float, ctot: float) -> Tuple[float, float]:
+    """Decompose CLOUDY total cooling into H+He vs metals from `.cool` coolant columns when present."""
+    h_he_frac = 0.0
+    metal_frac = 0.0
+    idx = 4
+    while idx + 1 < len(parts):
+        label = parts[idx].strip()
+        try:
+            frac = float(parts[idx + 1].strip())
+        except ValueError:
+            idx += 1
+            continue
+        if math.isfinite(frac) and frac > 0.0:
+            low = label.lower()
+            is_h_he = (
+                low.startswith("h ")
+                or low.startswith("h1")
+                or low.startswith("h2")
+                or low.startswith("he")
+                or low.startswith("hfb")
+                or low.startswith("h-")
+                or low.startswith("ff")
+                or low.startswith("comp")
+                or low.startswith("free")
+                or low == "h"
+            )
+            if is_h_he:
+                h_he_frac += frac
+            else:
+                metal_frac += frac
+        idx += 2
+
+    total_parsed = h_he_frac + metal_frac
+    if total_parsed > 0.0:
+        h_he_val = max(ctot * (h_he_frac / total_parsed), 1.0e-30)
+        metal_val = max(ctot * (metal_frac / total_parsed), 1.0e-30)
+        return h_he_val, metal_val
+
+    # Temperature-dependent physical fallback only when coolant breakdown columns are absent
+    log_t = math.log10(max(t_k, 100.0))
+    if log_t < 4.35 or log_t > 6.6:
+        h_he_w = 0.78
+    elif 4.7 <= log_t <= 5.8:
+        h_he_w = 0.25
+    else:
+        h_he_w = 0.50
+    return max(ctot * h_he_w, 1.0e-30), max(ctot * (1.0 - h_he_w), 1.0e-30)
+
+
+def _parse_cloudy_cool_file(cool_file: Path) -> List[Dict[str, Any]]:
+    rows: List[Dict[str, Any]] = []
+    for line in cool_file.read_text(encoding="utf-8", errors="replace").splitlines():
+        if not line.strip() or line.startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) >= 4:
+            try:
+                t_k = float(parts[1])
+                htot = max(float(parts[2]), 1.0e-30)
+                ctot = max(float(parts[3]), 1.0e-30)
+                if t_k > 0 and math.isfinite(t_k):
+                    c_h_he, c_metals = _cloudy_coolant_split(parts, t_k, ctot)
+                    rows.append(
+                        {
+                            "log_t_k": round(math.log10(t_k), 4),
+                            "log_lambda_total": round(math.log10(ctot), 4),
+                            "log_lambda_h_he": round(math.log10(c_h_he), 4),
+                            "log_lambda_metals": round(math.log10(c_metals), 4),
+                            "log_heating": round(math.log10(htot), 4),
+                        }
+                    )
+            except ValueError:
+                continue
+    return rows
+
+
+def _parse_cloudy_line_list_file(lin_file: Path) -> List[Dict[str, Any]]:
+    """Parse CLOUDY `save line list ... last no hash` tab-separated output into `line_ratios`."""
+    lines = [
+        ln for ln in lin_file.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()
+    ]
+    if len(lines) < 2:
+        return []
+    header_line = lines[0].lstrip("#").strip()
+    headers = [h.strip() for h in header_line.split("\t") if h.strip()]
+    data_line = None
+    for ln in reversed(lines[1:]):
+        if not ln.lstrip().startswith("#"):
+            data_line = ln
+            break
+    if data_line is None:
+        return []
+    vals_raw = [v.strip() for v in data_line.split("\t") if v.strip()]
+    if len(headers) < 2 or len(vals_raw) < 2:
+        return []
+
+    # First column is typically depth/iteration label; remaining columns are line fluxes.
+    parsed_pairs: List[Tuple[str, float, float]] = []
+    start_idx = 1 if headers[0].lower().startswith(("depth", "iter", "#depth")) else 0
+    for lbl, val_s in zip(headers[start_idx:], vals_raw[start_idx:]):
+        try:
+            flux = float(val_s)
+        except ValueError:
+            continue
+        if not math.isfinite(flux) or flux <= 0.0:
+            continue
+        wave_aa = _parse_cloudy_line_wavelength_aa(lbl)
+        parsed_pairs.append((lbl, wave_aa, flux))
+
+    if not parsed_pairs:
+        return []
+
+    hb_flux = next(
+        (fl for lbl, w, fl in parsed_pairs if (4855.0 <= w <= 4868.0) or "4861" in lbl),
+        parsed_pairs[0][2],
+    )
+    hb_flux = max(hb_flux, 1.0e-30)
+    rows: List[Dict[str, Any]] = []
+    for lbl, wave_aa, flux in parsed_pairs:
+        rows.append(
+            {
+                "line_id": lbl,
+                "wavelength_aa": round(wave_aa, 2),
+                "flux_over_hb": round(flux / hb_flux, 5),
+                "emissivity_erg_cm3_s": float(f"{flux:.4e}"),
+                "optical_depth": 0.0,
+            }
+        )
+    return rows
+
+
 def _parse_cloudy_outputs(tmp: Path, model_prefix: str = "model") -> Dict[str, Any]:
     """Parse real CLOUDY output files using pyCloudy.CloudyModel when installed, else direct parsers."""
     out: Dict[str, Any] = {
@@ -961,6 +1119,15 @@ def _parse_cloudy_outputs(tmp: Path, model_prefix: str = "model") -> Dict[str, A
         "parser": "direct",
         "pycloudy_version": None,
     }
+
+    # Prefer direct `.cool` parsing for accurate per-coolant H+He vs metals breakdown when available
+    preferred_cool = tmp / f"{model_prefix}.cool"
+    cool_candidates = [preferred_cool] if preferred_cool.is_file() else sorted(tmp.glob("*.cool"))
+    for cool_file in cool_candidates:
+        parsed_cool = _parse_cloudy_cool_file(cool_file)
+        if parsed_cool:
+            out["cooling_curve"] = parsed_cool
+            break
 
     # 1. Try pyCloudy.CloudyModel first when pyCloudy is installed
     try:
@@ -977,16 +1144,17 @@ def _parse_cloudy_outputs(tmp: Path, model_prefix: str = "model") -> Dict[str, A
             ne_arr = [float(v) for v in cm.ne if math.isfinite(float(v)) and float(v) > 0]
             if ne_arr:
                 out["ne_cm3"] = sum(ne_arr) / len(ne_arr)
-        if hasattr(cm, "te") and hasattr(cm, "cool") and hasattr(cm, "heat"):
+        if not out["cooling_curve"] and hasattr(cm, "te") and hasattr(cm, "cool") and hasattr(cm, "heat"):
             for t_v, c_v, h_v in zip(cm.te, cm.cool, cm.heat):
                 t_k, ctot, htot = float(t_v), max(float(c_v), 1.0e-30), max(float(h_v), 1.0e-30)
                 if t_k > 0 and math.isfinite(t_k):
+                    c_h_he, c_metals = _cloudy_coolant_split([], t_k, ctot)
                     out["cooling_curve"].append(
                         {
                             "log_t_k": round(math.log10(t_k), 4),
                             "log_lambda_total": round(math.log10(ctot), 4),
-                            "log_lambda_h_he": round(math.log10(ctot * 0.55), 4),
-                            "log_lambda_metals": round(math.log10(ctot * 0.45), 4),
+                            "log_lambda_h_he": round(math.log10(c_h_he), 4),
+                            "log_lambda_metals": round(math.log10(c_metals), 4),
                             "log_heating": round(math.log10(htot), 4),
                         }
                     )
@@ -1008,6 +1176,36 @@ def _parse_cloudy_outputs(tmp: Path, model_prefix: str = "model") -> Dict[str, A
                         )
                 except Exception:
                     continue
+        if hasattr(cm, "emis_labels") and getattr(cm, "emis_labels", None):
+            try:
+                emis_pairs: List[Tuple[str, float, float]] = []
+                for lbl in list(cm.emis_labels):
+                    val = None
+                    if hasattr(cm, "get_emis_vol"):
+                        val = float(cm.get_emis_vol(lbl))
+                    elif hasattr(cm, "get_emis"):
+                        arr = [float(x) for x in cm.get_emis(lbl) if math.isfinite(float(x))]
+                        val = sum(arr) / len(arr) if arr else None
+                    if val is not None and math.isfinite(val) and val > 0.0:
+                        emis_pairs.append((str(lbl), _parse_cloudy_line_wavelength_aa(str(lbl)), val))
+                if emis_pairs:
+                    hb_v = next(
+                        (v for l, w, v in emis_pairs if (4855.0 <= w <= 4868.0) or "4861" in l),
+                        emis_pairs[0][2],
+                    )
+                    hb_v = max(hb_v, 1.0e-30)
+                    out["line_ratios"] = [
+                        {
+                            "line_id": l,
+                            "wavelength_aa": round(w, 2),
+                            "flux_over_hb": round(v / hb_v, 5),
+                            "emissivity_erg_cm3_s": float(f"{v:.4e}"),
+                            "optical_depth": 0.0,
+                        }
+                        for l, w, v in emis_pairs
+                    ]
+            except Exception:
+                pass
         if hasattr(cm, "get_cont_x") and hasattr(cm, "get_cont_y"):
             try:
                 xs = [float(v) for v in cm.get_cont_x(unit="mu")]
@@ -1037,34 +1235,57 @@ def _parse_cloudy_outputs(tmp: Path, model_prefix: str = "model") -> Dict[str, A
         pass
 
     # 2. Direct file parsers fill any products not yet populated by pyCloudy
-    if not out["cooling_curve"]:
-        for cool_file in sorted(tmp.glob("*.cool")):
-            for line in cool_file.read_text(encoding="utf-8", errors="replace").splitlines():
-                if not line.strip() or line.startswith("#"):
-                    continue
-                parts = line.split("\t")
-                if len(parts) >= 4:
-                    try:
-                        t_k = float(parts[1])
-                        htot = max(float(parts[2]), 1.0e-30)
-                        ctot = max(float(parts[3]), 1.0e-30)
-                        if t_k > 0:
-                            out["cooling_curve"].append(
-                                {
-                                    "log_t_k": round(math.log10(t_k), 4),
-                                    "log_lambda_total": round(math.log10(ctot), 4),
-                                    "log_lambda_h_he": round(math.log10(ctot * 0.55), 4),
-                                    "log_lambda_metals": round(math.log10(ctot * 0.45), 4),
-                                    "log_heating": round(math.log10(htot), 4),
-                                }
-                            )
-                    except ValueError:
-                        continue
-            if out["cooling_curve"]:
+    if not out["line_ratios"]:
+        preferred_lin = tmp / f"{model_prefix}.lin"
+        lin_candidates = [preferred_lin] if preferred_lin.is_file() else sorted(tmp.glob("*.lin"))
+        for lin_file in lin_candidates:
+            parsed_lines = _parse_cloudy_line_list_file(lin_file)
+            if parsed_lines:
+                out["line_ratios"] = parsed_lines
                 break
 
+    if not out["ionization_fractions"]:
+        ion_rows: List[Dict[str, Any]] = []
+        for ext, elem, stages in (
+            (".hyd", "H", ((1, "I"), (2, "II"))),
+            (".oxy", "O", ((3, "III"), (6, "VI"))),
+        ):
+            pref = tmp / f"{model_prefix}{ext}"
+            cands = [pref] if pref.is_file() else sorted(tmp.glob(f"*{ext}"))
+            for fpath in cands:
+                stage_vals: Dict[str, List[float]] = {roman: [] for _, roman in stages}
+                for line in fpath.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if not line.strip() or line.startswith("#"):
+                        continue
+                    parts = line.split("\t")
+                    for col_idx, roman in stages:
+                        if col_idx < len(parts):
+                            try:
+                                v = float(parts[col_idx])
+                                if math.isfinite(v):
+                                    stage_vals[roman].append(max(0.0, min(1.0, v)))
+                            except ValueError:
+                                pass
+                for _, roman in stages:
+                    vals = stage_vals[roman]
+                    if vals:
+                        ion_rows.append(
+                            {
+                                "species": f"{elem} {roman}",
+                                "stage": roman,
+                                "fraction": round(sum(vals) / len(vals), 5),
+                                "log_column_cm2": 0.0,
+                            }
+                        )
+                if ion_rows:
+                    break
+        if ion_rows:
+            out["ionization_fractions"] = ion_rows
+
     if out["t_eq"] is None or out["ne_cm3"] is None:
-        for ovr_file in sorted(tmp.glob("*.ovr")):
+        preferred_ovr = tmp / f"{model_prefix}.ovr"
+        ovr_candidates = [preferred_ovr] if preferred_ovr.is_file() else sorted(tmp.glob("*.ovr"))
+        for ovr_file in ovr_candidates:
             tes, nes = [], []
             for line in ovr_file.read_text(encoding="utf-8", errors="replace").splitlines():
                 if not line.strip() or line.startswith("#"):
@@ -1085,7 +1306,9 @@ def _parse_cloudy_outputs(tmp: Path, model_prefix: str = "model") -> Dict[str, A
                 break
 
     if not out["emergent_spectrum"]:
-        for con_file in sorted(tmp.glob("*.con")):
+        preferred_con = tmp / f"{model_prefix}.con"
+        con_candidates = [preferred_con] if preferred_con.is_file() else sorted(tmp.glob("*.con"))
+        for con_file in con_candidates:
             pairs = []
             for line in con_file.read_text(encoding="utf-8", errors="replace").splitlines():
                 if not line.strip() or line.startswith("#"):
@@ -1153,14 +1376,17 @@ def _run_isolated_subprocess(
         return None
 
 
-def _try_run_real_cloudy(deck_text: str, cloudy_path: str) -> Optional[Tuple[str, Dict[str, Any], str]]:
+def _try_run_real_cloudy(
+    deck_text: str, cloudy_path: str, model_prefix: str = "model"
+) -> Optional[Tuple[str, Dict[str, Any], str]]:
     """Execute real CLOUDY binary inside an isolated TemporaryDirectory and parse outputs (via pyCloudy if installed)."""
+    safe_prefix = re.sub(r"[^A-Za-z0-9_.-]+", "_", model_prefix or "model").strip("._") or "model"
     with tempfile.TemporaryDirectory(prefix="halosight_cloudy_") as tmpdir:
         tmp = Path(tmpdir)
-        in_file = tmp / "model.in"
+        in_file = tmp / f"{safe_prefix}.in"
         in_file.write_text(deck_text, encoding="utf-8")
         res = _run_isolated_subprocess(
-            [cloudy_path, "-r", "model"],
+            [cloudy_path, "-r", safe_prefix],
             cwd=tmpdir,
             timeout=UPSTREAM_EXEC_TIMEOUT_SECS,
         )
@@ -1171,7 +1397,7 @@ def _try_run_real_cloudy(deck_text: str, cloudy_path: str) -> Optional[Tuple[str
         if returncode != 0:
             return None
 
-        parsed = _parse_cloudy_outputs(tmp, model_prefix="model")
+        parsed = _parse_cloudy_outputs(tmp, model_prefix=safe_prefix)
         ver = _probe_binary_version(cloudy_path, ["-v"]) or "cloudy"
         if parsed.get("pycloudy_version"):
             ver = f"{ver} (pyCloudy {parsed['pycloudy_version']})"
@@ -1527,24 +1753,46 @@ def run_pipeline(payload: Dict[str, Any]) -> Dict[str, Any]:
         if eng == "cloudy":
             c_ok, c_full, _ = _find_binary(("cloudy.exe", "cloudy"), env_var="CLOUDY_EXE")
             if c_ok and c_full:
-                res = _try_run_real_cloudy(deck_text, c_full)
+                res = _try_run_real_cloudy(deck_text, c_full, model_prefix=p["model_name"])
                 if res is not None:
                     upstream_version, parsed_out, stdout_tail = res
+                    parsed_any = False
                     if parsed_out.get("cooling_curve"):
                         cooling_curve = parsed_out["cooling_curve"]
                         _set_step("cooling_curve", "cloudy", upstream_version)
+                        parsed_any = True
                     if parsed_out.get("ionization_fractions"):
                         ionization_fractions = parsed_out["ionization_fractions"]
                         _set_step("ionization_fractions", "cloudy", upstream_version)
+                        parsed_any = True
+                    if parsed_out.get("line_ratios"):
+                        line_ratios = parsed_out["line_ratios"]
+                        _set_step("line_ratios", "cloudy", upstream_version)
+                        parsed_any = True
                     if parsed_out.get("emergent_spectrum"):
                         emergent_spectrum = parsed_out["emergent_spectrum"]
                         _set_step("emergent_spectrum", "cloudy", upstream_version)
-                    if parsed_out.get("t_eq"):
+                        parsed_any = True
+                    if parsed_out.get("t_eq") is not None:
                         t_eq = float(parsed_out["t_eq"])
-                    if parsed_out.get("ne_cm3"):
+                        parsed_any = True
+                    if parsed_out.get("ne_cm3") is not None:
                         ne_cm3 = float(parsed_out["ne_cm3"])
-                    engine_mode = "upstream"
-                    provenance_note = f"Executed local CLOUDY binary ({upstream_version}) on validated deck."
+                        parsed_any = True
+                    if parsed_out.get("cooling_curve"):
+                        target_log_t = math.log10(max(t_eq, 100.0))
+                        best_row = min(
+                            cooling_curve,
+                            key=lambda r: abs(float(r["log_t_k"]) - target_log_t),
+                        )
+                    if parsed_any:
+                        engine_mode = "upstream"
+                        provenance_note = f"Executed local CLOUDY binary ({upstream_version}) on validated deck."
+                    else:
+                        provenance_note = (
+                            f"Local CLOUDY binary ({upstream_version}) exited without parseable output files; "
+                            "showing Analytical Preview (HaloSight built-in)."
+                        )
         elif eng == "pyneb":
             res_pn = _try_run_real_pyneb(p, observed_lines=observed_lines)
             if res_pn is not None:

@@ -628,6 +628,64 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
             } else {
                 pip_override.to_string()
             };
+            let is_binary = matches!(
+                *id,
+                "cloudy" | "vpfit" | "skirt" | "galfit" | "xspec" | "rockstar"
+            );
+            let (binary_name, resolved_pip, install_cmd, upgrade_cmd, mamba_cmd) = if is_binary {
+                match *id {
+                    "cloudy" => (
+                        Some("cloudy".to_string()),
+                        String::new(),
+                        "mamba install -c conda-forge cloudy".to_string(),
+                        "mamba update -c conda-forge cloudy".to_string(),
+                        "mamba install -c conda-forge cloudy".to_string(),
+                    ),
+                    "vpfit" => (
+                        Some("vpfit".to_string()),
+                        String::new(),
+                        "No conda/pip package: build VPFIT v12+ from source (https://people.ast.cam.ac.uk/~rfc/vpfit.html)".to_string(),
+                        "No conda/pip package: build VPFIT v12+ from source (https://people.ast.cam.ac.uk/~rfc/vpfit.html)".to_string(),
+                        "No conda/pip package: build VPFIT v12+ from source (https://people.ast.cam.ac.uk/~rfc/vpfit.html)".to_string(),
+                    ),
+                    "skirt" => (
+                        Some("skirt".to_string()),
+                        String::new(),
+                        "Build SKIRT 9 from source (https://skirt.ugent.be)".to_string(),
+                        "Build SKIRT 9 from source (https://skirt.ugent.be)".to_string(),
+                        "Build SKIRT 9 from source (https://skirt.ugent.be)".to_string(),
+                    ),
+                    "galfit" => (
+                        Some("galfit".to_string()),
+                        String::new(),
+                        "Install GALFIT binary (https://users.obs.carnegiescience.edu/peng/work/galfit/galfit.html)".to_string(),
+                        "Install GALFIT binary (https://users.obs.carnegiescience.edu/peng/work/galfit/galfit.html)".to_string(),
+                        "Install GALFIT binary (https://users.obs.carnegiescience.edu/peng/work/galfit/galfit.html)".to_string(),
+                    ),
+                    "xspec" => (
+                        Some("xspec".to_string()),
+                        String::new(),
+                        "Install HEASoft / XSPEC (https://heasarc.gsfc.nasa.gov/lheasoft/)".to_string(),
+                        "Install HEASoft / XSPEC (https://heasarc.gsfc.nasa.gov/lheasoft/)".to_string(),
+                        "Install HEASoft / XSPEC (https://heasarc.gsfc.nasa.gov/lheasoft/)".to_string(),
+                    ),
+                    _ => (
+                        Some((*id).to_string()),
+                        String::new(),
+                        format!("Build {id} binary from upstream source"),
+                        format!("Build {id} binary from upstream source"),
+                        format!("Build {id} binary from upstream source"),
+                    ),
+                }
+            } else {
+                (
+                    None,
+                    pip_package.clone(),
+                    format!("pip install {pip_package}"),
+                    format!("pip install --upgrade {pip_package}"),
+                    format!("mamba install -c conda-forge {pip_package}"),
+                )
+            };
             BackendPackageStatus {
                 id: (*id).to_string(),
                 toolkit_id: match *id {
@@ -639,17 +697,14 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
                 },
                 name: (*id).to_string(),
                 category: "Astrophysics".to_string(),
-                kind: if matches!(
-                    *id,
-                    "cloudy" | "vpfit" | "skirt" | "galfit" | "xspec" | "rockstar"
-                ) {
+                kind: if is_binary {
                     "binary".to_string()
                 } else {
                     "python".to_string()
                 },
                 import_name,
-                pip_package: pip_package.clone(),
-                binary_name: None,
+                pip_package: resolved_pip,
+                binary_name,
                 binary_path: None,
                 installed: false,
                 version: None,
@@ -659,9 +714,9 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
                 effective_mode: "preview".to_string(),
                 engine: "builtin_rust".to_string(),
                 upstream_exec: false,
-                install_cmd: format!("pip install {pip_package}"),
-                upgrade_cmd: format!("pip install --upgrade {pip_package}"),
-                mamba_cmd: format!("mamba install -c conda-forge {pip_package}"),
+                install_cmd,
+                upgrade_cmd,
+                mamba_cmd,
                 env_group: None,
             }
         })

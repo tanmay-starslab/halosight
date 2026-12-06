@@ -1336,6 +1336,7 @@ mod tests {
             "params": { "engine": "radmc3d", "inclination_deg": 35.0 }
         });
         let resp = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -1359,5 +1360,45 @@ mod tests {
             .unwrap_or("")
             .contains("Analytical Preview"));
         assert!(!r3d_res.engine_steps.is_empty());
+
+        // 5. Run cloudy engine on /api/upstream-rt/run and verify non-conflicting HM12 deck & provenance
+        let cloudy_req = serde_json::json!({
+            "engine": "cloudy",
+            "prefer_upstream": false,
+            "params": {
+                "engine": "cloudy",
+                "radiation_field": "hm12",
+                "model_name": "cgm_hm12_check",
+                "redshift": 0.5,
+                "log_hden": -3.0,
+                "log_z_solar": -0.5
+            }
+        });
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/upstream-rt/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&cloudy_req).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 2 * 1024 * 1024)
+            .await
+            .unwrap();
+        let cl_res: RunRtResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(cl_res.engine, "cloudy");
+        assert_eq!(cl_res.engine_mode, "builtin_preview");
+        assert!(cl_res.deck_text.contains("table HM12 redshift 0.500"));
+        assert!(
+            !cl_res.deck_text.contains("ionization parameter"),
+            "HM12 deck from /api/upstream-rt/run must not emit conflicting ionization parameter card:\n{}",
+            cl_res.deck_text
+        );
+        assert!(!cl_res.cooling_curve.is_empty());
+        assert!(!cl_res.line_ratios.is_empty());
     }
 }

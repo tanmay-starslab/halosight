@@ -36,6 +36,7 @@ class BackendSpec:
     mamba_cmd: str
     kind: str = "python"  # "python" | "binary"
     binary_names: tuple[str, ...] = ()
+    env_vars: tuple[str, ...] = ()
     dist_names: tuple[str, ...] = ()
     min_version: str = "0.1.0"
     supported_extensions: tuple[str, ...] = (".fits", ".hdf5", ".h5", ".dat", ".csv")
@@ -134,6 +135,7 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         mamba_cmd="mamba install -c conda-forge cloudy",
         kind="binary",
         binary_names=("cloudy", "cloudy.exe"),
+        env_vars=("CLOUDY_EXE",),
         min_version="23.01",
         supported_extensions=(".dat", ".csv", ".txt"),
     ),
@@ -834,13 +836,23 @@ def probe_spec(spec: BackendSpec) -> dict[str, Any]:
     binary_path: str | None = None
 
     if spec.kind == "binary":
-        for bin_name in spec.binary_names or (spec.id,):
-            found = shutil.which(bin_name)
-            if found:
-                installed = True
-                binary_path = found
-                version = _probe_binary_version(found) or "installed"
-                break
+        for env_var in spec.env_vars:
+            env_val = os.environ.get(env_var, "").strip()
+            if env_val:
+                resolved = env_val if os.path.isfile(env_val) else shutil.which(env_val)
+                if resolved:
+                    installed = True
+                    binary_path = resolved
+                    version = _probe_binary_version(resolved) or "installed"
+                    break
+        if not installed:
+            for bin_name in spec.binary_names or (spec.id,):
+                found = shutil.which(bin_name)
+                if found:
+                    installed = True
+                    binary_path = found
+                    version = _probe_binary_version(found) or "installed"
+                    break
         if not installed and spec.import_name:
             try:
                 if importlib.util.find_spec(spec.import_name) is not None:
