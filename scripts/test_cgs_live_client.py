@@ -604,7 +604,7 @@ class TestCgsClientV2(unittest.TestCase):
             "http://127.0.0.1:8790\x00",
         ):
             with self.assertRaises(ValueError, msg=f"validate_base_url should reject {bad!r}"):
-                validate_base_url(bad)
+                validate_base_url(bad, allow_query=False)
             with self.assertRaises(ValueError, msg=f"CgsClient should reject {bad!r}"):
                 CgsClient(bad)
 

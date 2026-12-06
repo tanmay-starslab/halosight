@@ -654,12 +654,12 @@ class HaloSightLiveClient:
 
         # Validate host, port, absence of control chars, and absence of embedded userinfo.
         if scheme in ("http", "https"):
-            validate_base_url(raw_url)
+            validate_base_url(raw_url, allow_query=False)
         else:
             http_equiv = urllib.parse.urlunsplit(
                 (self._http_scheme, parsed.netloc, parsed.path, "", "")
             )
-            validate_base_url(http_equiv)
+            validate_base_url(http_equiv, allow_query=False)
             if parsed.fragment:
                 raise ValueError("Invalid CGS_URL: fragments are not allowed")
 
