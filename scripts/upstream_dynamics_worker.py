@@ -108,7 +108,7 @@ LIBRARY_CATALOG: List[Dict[str, Any]] = [
         "import_name": "colossus",
         "dist_name": "colossus",
         "role": "Cosmology, halo mass functions (Tinker08/Sheth99), concentration-mass c(M)",
-        "capabilities": ["hmf", "potential"],
+        "capabilities": ["hmf"],
         "install_hint": "pip install colossus",
     },
     {
