@@ -165,7 +165,7 @@ describe('settingsStore', () => {
     assert.equal(d.defaultInstrument, 'COS_G130M');
     assert.equal(d.lsfMode, 'instrument');
     assert.equal(d.velocityFrame, 'rest');
-    assert.equal(d.ionizationTable, 'hm12');
+    assert.equal(d.ionizationTable, 'fg11');
     assert.equal(d.continuumOrder, 2);
     assert.equal(d.cosmologyPreset, 'planck18');
     assert.equal(d.cacheQuotaMb, 1024);
@@ -175,6 +175,13 @@ describe('settingsStore', () => {
     assert.equal(d.aiBaseUrl, AI_PROVIDER_DEFAULTS.anthropic.baseUrl);
     assert.equal(d.aiModelId, AI_PROVIDER_DEFAULTS.anthropic.modelId);
     assert.equal(d.aiToolPolicy, 'ask');
+  });
+
+  it('migrates legacy hm12 ionizationTable setting to fg11', () => {
+    const migrated = sanitizeSettingsPatch({ ionizationTable: 'hm12' });
+    assert.equal(migrated.ionizationTable, 'fg11');
+    const kept = sanitizeSettingsPatch({ ionizationTable: 'fg20' });
+    assert.equal(kept.ionizationTable, 'fg20');
   });
 
   it('validates and clamps out-of-range or unsafe values', () => {
