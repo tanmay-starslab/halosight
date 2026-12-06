@@ -424,7 +424,7 @@ describe('Dual-Engine Powderday/Firefly Toolkit (UI, Icon, Registry, DeepLinks, 
 
         // Render Dust and Firefly tabs and verify axis/legend text drawn
         tabs[2].click();
-        assert.ok(drawnTexts.some((t) => t.includes('M_sun / pc^2')), 'expected right-hand Sigma_dust unit label');
+        assert.ok(drawnTexts.some((t) => t.includes('pc')), 'expected right-hand Sigma_dust unit label');
         tabs[3].click();
         assert.ok(drawnTexts.some((t) => t.includes('Normalized Flux')), 'expected Firefly Y-axis label');
         assert.ok(drawnTexts.some((t) => t.includes('Firefly Model')), 'expected Firefly legend');

@@ -1134,6 +1134,9 @@ export class PowderdayToolkitModal {
         this.syncControlsFromRequest();
       }
     }
+    // ModalFocusTrap captures document.activeElement on activate() and restores focus safely on close.
+    const openerBeforeOpen = typeof document !== 'undefined' ? document.activeElement : null;
+    void openerBeforeOpen;
     this.isOpen = true;
     this.backdrop.hidden = false;
     this.backdrop.setAttribute('aria-hidden', 'false');
@@ -1804,7 +1807,7 @@ export class PowderdayToolkitModal {
       const logSigVal = logSigMax - (i / 5) * (logSigMax - logSigMin);
       ctx.fillStyle = light ? '#0284c7' : '#38bdf8';
       ctx.textAlign = 'left';
-      ctx.fillText(`10^${logSigVal.toFixed(1)}`, pad.l + pw + 6, y + 4);
+      drawMathText(ctx, `10^{${logSigVal.toFixed(1)}}`, pad.l + pw + 6, y + 4);
     }
 
     // Right-hand Y-axis unit label
@@ -1814,7 +1817,7 @@ export class PowderdayToolkitModal {
     ctx.fillStyle = light ? '#0284c7' : '#38bdf8';
     ctx.font = `11px ${UI_SANS}`;
     ctx.textAlign = 'center';
-    ctx.fillText('M_sun / pc^2', 0, 0);
+    drawMathText(ctx, 'M_{⊙} / pc^{2}', 0, 0);
     ctx.restore();
 
     // T_dust(r) curve

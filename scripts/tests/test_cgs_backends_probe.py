@@ -163,7 +163,7 @@ def test_cli_main_emits_valid_json(capsys: pytest.CaptureFixture[str]) -> None:
     ("rbcodes", "pip install git+https://github.com/rongmon/rbcodes.git"),
     ("cigale", "pip install git+https://gitlab.lam.fr/cigale/cigale.git"),
     ("radex", "pip install pythonradex"),
-    ("powderday", "pip install git+https://github.com/dnarayanan/powderday.git"),
+    ("powderday", "pip install git+https://github.com/dnarayanan/powderday.git fsps hyperion"),
 ])
 def test_install_cmds_point_at_real_sources(pkg_id: str, expected: str) -> None:
     spec = next(s for s in probe.BACKEND_CATALOG if s.id == pkg_id)
