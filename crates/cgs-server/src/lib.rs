@@ -501,6 +501,8 @@ pub struct AppState {
     pub splats_index_summary: Arc<RwLock<splats_api::LoadedSplatPackfilesSummary>>,
     /// Per-server semaphore bounding concurrent blocking synthetic IFU cube syntheses.
     pub synthetic_ifu_sem: Arc<tokio::sync::Semaphore>,
+    /// Per-server semaphore bounding concurrent heavy 3D volume/multilevel voxelizations.
+    pub volume_voxelize_sem: Arc<tokio::sync::Semaphore>,
     /// Test-only one-shot synchronization gate for deterministically testing client-abort
     /// cancellation in `ray_cast_handler` without wall-clock races.
     #[cfg(test)]
@@ -626,6 +628,9 @@ impl AppState {
             )),
             synthetic_ifu_sem: Arc::new(tokio::sync::Semaphore::new(
                 synthetic_ifu_api::MAX_CONCURRENT_SYNTHETIC_IFU,
+            )),
+            volume_voxelize_sem: Arc::new(tokio::sync::Semaphore::new(
+                routes_volume::MAX_CONCURRENT_VOLUME_VOXELIZATIONS,
             )),
             #[cfg(test)]
             ray_cast_test_gate: Arc::new(Mutex::new(None)),
@@ -809,6 +814,12 @@ impl AppState {
     /// Override the maximum number of concurrent blocking synthetic IFU cube syntheses.
     pub fn with_synthetic_ifu_concurrency(mut self, max_concurrent: usize) -> Self {
         self.synthetic_ifu_sem = Arc::new(tokio::sync::Semaphore::new(max_concurrent.max(1)));
+        self
+    }
+
+    /// Override the maximum number of concurrent heavy 3D volume/multilevel voxelizations.
+    pub fn with_volume_voxelize_concurrency(mut self, max_concurrent: usize) -> Self {
+        self.volume_voxelize_sem = Arc::new(tokio::sync::Semaphore::new(max_concurrent.max(1)));
         self
     }
 

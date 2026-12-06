@@ -385,6 +385,32 @@
   cursor: wait;
 }
 
+.nb-btn[hidden] {
+  display: none;
+}
+
+.nb-btn-danger {
+  background: rgba(239, 68, 68, 0.14);
+  border-color: rgba(239, 68, 68, 0.45);
+  color: #fca5a5;
+}
+
+.nb-btn-danger:hover:not(:disabled) {
+  background: rgba(239, 68, 68, 0.24);
+  border-color: rgba(239, 68, 68, 0.65);
+  color: #fecaca;
+}
+
+[data-theme='light'] .nb-btn-danger {
+  background: rgba(220, 38, 38, 0.1);
+  border-color: rgba(220, 38, 38, 0.36);
+  color: #b91c1c;
+}
+
+[data-theme='light'] .nb-btn-danger:hover:not(:disabled) {
+  background: rgba(220, 38, 38, 0.18);
+}
+
 .nb-btn-subtle {
   background: var(--bg-surface-2);
   color: var(--text-secondary);

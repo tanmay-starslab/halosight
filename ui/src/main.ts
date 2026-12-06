@@ -67,6 +67,13 @@ import {
 import { normalizeDeepLinkLabId } from './lib/deepLinks';
 import { createLazyModal } from './lib/lazyModal';
 import {
+  applyMacroCastSightline,
+  applyMacroLabOrExportStep,
+  applyMacroSetCamera,
+  applyMacroSetRendering,
+  type MacroReplayDeps,
+} from './lib/macroReplay';
+import {
   bindTauriEventSafe,
   disposeTauriListenerBag,
   findButtonByDataset,
@@ -128,7 +135,6 @@ import {
 import type {
   ColormapId,
   CosmicObject,
-  EmissionLineId,
   FieldId,
   ScaleId,
   SpectraViewMode,
@@ -2322,6 +2328,90 @@ function bootstrap(): void {
     return !signal?.aborted;
   };
 
+  const macroReplayDeps: MacroReplayDeps = {
+    getState: () => store.get(),
+    patchStore: (patch) => store.patch(patch),
+    updateRay: (patch) => store.updateRay(patch),
+    updateTransfer: (patch) => store.updateTransfer(patch),
+    updateSpectraControls: (patch) => store.updateSpectraControls(patch),
+    unitToKpcFactor,
+    setCameraPreset: (preset) => viewport.setCameraPreset(preset),
+    setProjection: (mode, fov) => viewport.setProjection(mode, fov),
+    setFov: (fov) => viewport.setFov(fov),
+    stepCamera: (step) => viewport.stepCamera(step),
+    setCloudyModel: (model) => {
+      spectra.setSelectedCloudyModel(model);
+    },
+    setSelectedIon: (ionId) => {
+      spectra.selectIonBySpecies(ionId);
+    },
+    castRay: () => spectra.castRay(),
+    findReplayObject,
+    selectAndAwaitObject,
+    getAllObjects: () => [...store.get().nativeSnapshots, ...CATALOG_OBJECTS],
+    setAnalysisTab: () => setActiveRightTab(spectra.el, 'analysis'),
+    openArchiveCollector: () => openArchiveCollector(),
+    openVoigtLabWithParams: async (params) => {
+      await voigtLabModal.openWith((m) => m.openWithMacroParams(params));
+    },
+    openDiskIsmWithParams: async (params) => {
+      await diskIsmModal.openWith((m) => {
+        m.open();
+        m.applyMacroParams(params);
+      });
+    },
+    openBayesianWithParams: async (params) => {
+      await bayesianAbsorberModal.openWith(async (m) => {
+        await m.open();
+        m.applyMacroParams(params);
+      });
+    },
+    openOutflowsWithParams: async (params) => {
+      await outflowsLabModal.openWith((m) => {
+        m.open();
+        m.applyMacroParams(params);
+      });
+    },
+    openDmHaloWithParams: async (params) => {
+      await dmHaloLabModal.openWith((m) => {
+        m.open();
+        m.applyMacroParams(params);
+      });
+    },
+    openIgmP1dWithParams: async (params) => {
+      await igmEorModal.openWith((m) => {
+        m.open('lya_p1d');
+        m.applyMacroParams(params);
+      });
+    },
+    openMhdWithParams: async (params) => {
+      await mhdTopologyModal.openWith((m) => {
+        m.open();
+        m.applyMacroParams(params);
+      });
+    },
+    openFitsExportWithParams: async (params) => {
+      if (params.field) {
+        store.patch({ activeField: params.field as FieldId });
+      }
+      activateWorkspace('fits');
+      const fw = await ensureFitsWorkspaceLoaded();
+      fw.applyMacroExportConfig(params);
+    },
+    openVoInteropWithParams: async (params) => {
+      await voInteropModal.openWith((m) => {
+        m.open(params.broadcastSamp ? 'samp' : 'votable');
+        m.applyMacroParams(params);
+      });
+    },
+    openProjectBibtexWithParams: async (params) => {
+      await projectBundleModal.openWith((m) => {
+        m.open('reproducibility');
+        m.applyMacroParams(params);
+      });
+    },
+  };
+
   const replayMacroStep = async (
     step: MacroStep,
     signal?: AbortSignal,
@@ -2359,95 +2449,16 @@ function bootstrap(): void {
         return { applied: true, detail: `${k.sim} #${k.subhalo_id}` };
       }
       case 'set_camera': {
-        if (
-          k.preset === 'face-on' ||
-          k.preset === 'edge-on' ||
-          k.preset === 'iso' ||
-          k.preset === 'reset'
-        ) {
-          viewport.setCameraPreset(k.preset as CameraPreset);
-        }
-        if (typeof k.azimuth_deg === 'number' || typeof k.elevation_deg === 'number') {
-          store.updateRay({
-            ...(typeof k.azimuth_deg === 'number' && Number.isFinite(k.azimuth_deg)
-              ? { azimuthDeg: k.azimuth_deg }
-              : {}),
-            ...(typeof k.elevation_deg === 'number' && Number.isFinite(k.elevation_deg)
-              ? { inclinationDeg: 90 - k.elevation_deg }
-              : {}),
-          });
-        }
-        return { applied: true };
+        return applyMacroSetCamera(k, macroReplayDeps);
       }
       case 'set_rendering': {
-        const renderMode =
-          k.render_mode === 'absorption' ||
-          k.render_mode === 'emission' ||
-          k.render_mode === 'volume' ||
-          k.render_mode === 'slice'
-            ? k.render_mode
-            : st.renderMode;
-        store.patch({
-          renderMode,
-          activeField: k.field as FieldId,
-          ...(k.emission_line
-            ? { activeEmissionLine: k.emission_line as EmissionLineId }
-            : {}),
-        });
-        if (k.colormap || typeof k.density_gain === 'number' || typeof k.gamma === 'number') {
-          store.updateTransfer({
-            ...(k.colormap ? { colormap: k.colormap as import('./types').ColormapId } : {}),
-            ...(typeof k.density_gain === 'number' && Number.isFinite(k.density_gain)
-              ? { densityGain: k.density_gain }
-              : {}),
-            ...(typeof k.gamma === 'number' && Number.isFinite(k.gamma)
-              ? { gamma: k.gamma }
-              : {}),
-          });
-        }
-        return { applied: true };
+        return applyMacroSetRendering(k, macroReplayDeps);
       }
       case 'cast_sightline': {
-        if (k.object_id) {
-          const targetObj = findReplayObject(k.object_id);
-          if (!targetObj) {
-            return { applied: false, detail: `Object "${k.object_id}" not found` };
-          }
-          const ok = await selectAndAwaitObject(targetObj, signal);
-          if (!ok) {
-            return {
-              applied: false,
-              detail: signal?.aborted ? 'Cancelled' : `Object "${k.object_id}" failed to load`,
-            };
-          }
-        }
-        const obj = store.get().activeObject;
-        const halfBoxKpc = Math.max(1e-3, obj.boxSize * 0.5 * unitToKpcFactor(obj.unit));
-        const impactB = Number.isFinite(k.impact_kpc)
-          ? Math.max(0, Math.min(0.95, k.impact_kpc / halfBoxKpc))
-          : store.get().ray.impactB;
-        store.updateRay({
-          impactB,
-          azimuthDeg: k.azimuth_deg,
-          inclinationDeg: k.inclination_deg,
-        });
-        store.updateSpectraControls({
-          rUV: k.resolving_power,
-          uvLsf: k.lsf ?? undefined,
-          snr: k.snr,
-        });
-        await spectra.castRay();
-        return { applied: !signal?.aborted };
+        return applyMacroCastSightline(k, macroReplayDeps, signal);
       }
       case 'fit_voigt_multiplet': {
-        const velWin = Math.max(Math.abs(k.v_min_kms), Math.abs(k.v_max_kms));
-        store.updateSpectraControls({
-          rUV: k.resolving_power,
-          snr: k.snr,
-          ...(Number.isFinite(velWin) && velWin > 0 ? { velWindow: velWin } : {}),
-        });
-        openVoigtLab();
-        return { applied: true, detail: k.ion };
+        return applyMacroLabOrExportStep(k, macroReplayDeps, signal);
       }
       case 'compute_radial_profiles': {
         if (k.object_id) {
@@ -2463,76 +2474,31 @@ function bootstrap(): void {
         return { applied: true, detail: `${k.n_bins} shells` };
       }
       case 'compute_galaxy_props': {
-        if (k.object_id) {
-          const ok = await selectAndAwaitObject(findReplayObject(k.object_id), signal);
-          if (!ok) {
-            return {
-              applied: false,
-              detail: signal?.aborted ? 'Cancelled' : `Object "${k.object_id}" unavailable`,
-            };
-          }
-        }
-        openDiskIsmLab();
-        return { applied: true };
+        return applyMacroLabOrExportStep(k, macroReplayDeps, signal);
       }
       case 'run_bayesian_absorber': {
-        openBayesianLab();
-        return { applied: true, detail: k.ion };
+        return applyMacroLabOrExportStep(k, macroReplayDeps, signal);
       }
       case 'run_outflow_analysis': {
-        if (k.object_id) {
-          const ok = await selectAndAwaitObject(findReplayObject(k.object_id), signal);
-          if (!ok) {
-            return {
-              applied: false,
-              detail: signal?.aborted ? 'Cancelled' : `Object "${k.object_id}" unavailable`,
-            };
-          }
-        }
-        openOutflowsLab();
-        return { applied: true };
+        return applyMacroLabOrExportStep(k, macroReplayDeps, signal);
       }
       case 'run_dm_halo_fit': {
-        if (k.object_id) {
-          const ok = await selectAndAwaitObject(findReplayObject(k.object_id), signal);
-          if (!ok) {
-            return {
-              applied: false,
-              detail: signal?.aborted ? 'Cancelled' : `Object "${k.object_id}" unavailable`,
-            };
-          }
-        }
-        openDmHaloLab();
-        return { applied: true, detail: k.profile_model };
+        return applyMacroLabOrExportStep(k, macroReplayDeps, signal);
       }
       case 'run_igm_p1d': {
-        openIgmEor();
-        return { applied: true };
+        return applyMacroLabOrExportStep(k, macroReplayDeps, signal);
       }
       case 'run_mhd_topology': {
-        if (k.object_id) {
-          const ok = await selectAndAwaitObject(findReplayObject(k.object_id), signal);
-          if (!ok) {
-            return {
-              applied: false,
-              detail: signal?.aborted ? 'Cancelled' : `Object "${k.object_id}" unavailable`,
-            };
-          }
-        }
-        openMhdTopology();
-        return { applied: true };
+        return applyMacroLabOrExportStep(k, macroReplayDeps, signal);
       }
       case 'export_fits': {
-        activateWorkspace('fits');
-        return { applied: true, detail: k.output_path };
+        return applyMacroLabOrExportStep(k, macroReplayDeps, signal);
       }
       case 'export_votable': {
-        openVoInterop(k.broadcast_samp ? 'samp' : 'votable');
-        return { applied: true, detail: k.output_path };
+        return applyMacroLabOrExportStep(k, macroReplayDeps, signal);
       }
       case 'generate_bibtex': {
-        openProjectBundler('reproducibility');
-        return { applied: true, detail: k.suite };
+        return applyMacroLabOrExportStep(k, macroReplayDeps, signal);
       }
       default: {
         const _exhaustive: never = k;

@@ -23,7 +23,7 @@ use cgs_core::{
     snapshot::GasSnapshot,
     stretch::{compute_stretch_limits, quantize_with_stretch, StretchMode},
     volume::{
-        voxelize_cube_raw, voxelize_cube_with, voxelize_multilevel_with_stretch,
+        voxelize_cube_raw, voxelize_cube_raw_with, voxelize_multilevel_with_stretch,
         MultilevelVolumeRequest, VolumeField, VolumeRequest,
     },
     voronoi_render::{render_voronoi_frame, LocalVoronoiIndex, VoronoiCamera, VoronoiField},
@@ -130,48 +130,101 @@ fn default_format() -> String {
     "f32".into()
 }
 
-async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Response {
-    if !req.center_kpc.iter().all(|v| v.is_finite()) {
-        return (
+/// Maximum number of concurrent 3D volume / multilevel / compare voxelizations allowed
+/// in flight per server instance to cap peak memory (~640 MiB for 256^3 multilevel `stars_gri`).
+pub const MAX_CONCURRENT_VOLUME_VOXELIZATIONS: usize = 2;
+
+fn validate_volume_spatial_params(
+    center_kpc: [f64; 3],
+    redshift: Option<f64>,
+    half_width_kpc: Option<f64>,
+    box_sizes: &[(&str, Option<f64>)],
+) -> Result<(), Response> {
+    if !center_kpc.iter().all(|v| v.is_finite()) {
+        return Err((
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
                 "error": "center_kpc (cx, cy, cz) must contain finite coordinates"
             })),
         )
-            .into_response();
+            .into_response());
     }
-    if let Some(z) = req.redshift {
+    if let Some(z) = redshift {
         if !z.is_finite() || z < 0.0 {
-            return (
+            return Err((
                 StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({
                     "error": format!("redshift must be a finite non-negative number, got {z}")
                 })),
             )
-                .into_response();
+                .into_response());
         }
     }
-    if let Some(hw) = req.half_width_kpc {
+    if let Some(hw) = half_width_kpc {
         if !hw.is_finite() || hw <= 0.0 {
-            return (
+            return Err((
                 StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({
                     "error": format!("half_width_kpc must be a finite positive number, got {hw}")
                 })),
             )
-                .into_response();
+                .into_response());
         }
     }
-    if let Some(bs) = req.box_size {
-        if !bs.is_finite() || bs <= 0.0 {
-            return (
-                StatusCode::BAD_REQUEST,
+    for &(label, opt_bs) in box_sizes {
+        if let Some(bs) = opt_bs {
+            if !bs.is_finite() || bs <= 0.0 {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "error": format!("{label} must be a finite positive number, got {bs}")
+                    })),
+                )
+                    .into_response());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn try_acquire_volume_permit(
+    state: &AppState,
+) -> Result<tokio::sync::OwnedSemaphorePermit, Response> {
+    Arc::clone(&state.volume_voxelize_sem)
+        .try_acquire_owned()
+        .map_err(|_| {
+            let mut headers = HeaderMap::new();
+            headers.insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+            (
+                StatusCode::TOO_MANY_REQUESTS,
+                headers,
                 Json(serde_json::json!({
-                    "error": format!("box_size must be a finite positive number, got {bs}")
+                    "error": "Too many concurrent 3D volume voxelization requests in flight; retry shortly"
                 })),
             )
-                .into_response();
-        }
+                .into_response()
+        })
+}
+
+async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Response {
+    if let Err(resp) = validate_volume_spatial_params(
+        req.center_kpc,
+        req.redshift,
+        req.half_width_kpc,
+        &[("box_size", req.box_size)],
+    ) {
+        return resp;
+    }
+
+    let encoding = req.encoding.to_ascii_lowercase();
+    if !matches!(encoding.as_str(), "f32" | "u8" | "json") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("Unsupported encoding '{}'. Supported: f32, u8, json", req.encoding)
+            })),
+        )
+            .into_response();
     }
 
     let Some(field) = VolumeField::from_name(&req.field) else {
@@ -255,13 +308,12 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
     let vreq = VolumeRequest {
         center_kpc: req.center_kpc,
         half_width_kpc,
-        resolution: req.resolution.clamp(8, 256),
+        resolution: req.resolution.clamp(16, 256),
         field,
         redshift: req.redshift,
         model,
     };
     let hi_source = loaded.snapshot.hi_source();
-    let encoding = req.encoding.to_ascii_lowercase();
     let stretch_mode = req
         .stretch
         .as_deref()
@@ -269,11 +321,17 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
         .unwrap_or(StretchMode::Manifest);
     let counters = state.counters.clone();
 
+    let permit = match try_acquire_volume_permit(&state) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+
     let enc = encoding.clone();
     // Stretch limits and quantization are O(N log N) on up to 256^3 voxels, so they
     // stay on the blocking pool with the voxelizer.
     let res = tokio::task::spawn_blocking(move || {
-        let cube = voxelize_cube_with(&loaded.snapshot, &loaded.index, &vreq, deposition);
+        let _permit = permit;
+        let mut cube = voxelize_cube_raw_with(&loaded.snapshot, &loaded.index, &vreq, deposition);
         counters.set_last_voxelize_ms(cube.elapsed_ms);
         counters.add_voxelizations(1);
         let (z1, z2) = compute_stretch_limits(
@@ -286,8 +344,22 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
             "json" => Vec::new(),
             "u8" if stretch_mode == StretchMode::Manifest => cube.to_u8_quantized(),
             // Limits are already known; to_u8_stretched would compute them again.
-            "u8" => quantize_with_stretch(&cube.data, stretch_mode, z1, z2, false),
-            _ => cube.to_f32_le_bytes(),
+            // Reserve 0 for empty (NaN) voxels so void does not collide with finite min_val.
+            "u8" => quantize_with_stretch(&cube.data, stretch_mode, z1, z2, true),
+            _ => {
+                // Fill empty NaN voxels only after stretch limits have been computed.
+                let is_emission = matches!(cube.field, VolumeField::SbLine(_));
+                let fill = if is_emission { 0.0 } else { cube.min_val };
+                for v in &mut cube.data {
+                    if !v.is_finite() {
+                        *v = fill;
+                    }
+                }
+                if is_emission && cube.min_val > 0.0 {
+                    cube.min_val = 0.0;
+                }
+                cube.to_f32_le_bytes()
+            }
         };
         (cube, z1, z2, body)
     })
@@ -529,6 +601,24 @@ pub(crate) async fn volume_compare_handler(
     Json(req): Json<VolumeCompareRequest>,
 ) -> Response {
     let t0 = Instant::now();
+    if let Err(resp) = validate_volume_spatial_params(
+        req.center_kpc,
+        req.redshift,
+        req.half_width_kpc,
+        &[("box_size_a", req.box_size_a), ("box_size_b", req.box_size_b)],
+    ) {
+        return resp;
+    }
+    let encoding = req.encoding.to_ascii_lowercase();
+    if !matches!(encoding.as_str(), "json" | "u8" | "f32") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("Unsupported encoding '{}'. Supported: json, u8, f32", req.encoding)
+            })),
+        )
+            .into_response();
+    }
     let Some(field_a) = VolumeField::from_name(&req.field_a) else {
         return (
             StatusCode::BAD_REQUEST,
@@ -595,19 +685,24 @@ pub(crate) async fn volume_compare_handler(
         Arc::clone(&loaded_a)
     };
 
-    let resolution = req.resolution.clamp(8, 128);
+    let resolution = req.resolution.clamp(16, 128);
     let half_width_kpc = req
         .half_width_kpc
         .filter(|h| h.is_finite() && *h > 0.0)
         .unwrap_or_else(|| (loaded_a.snapshot.meta.box_size_kpc * 0.5).max(1e-3));
     let center_kpc = req.center_kpc;
     let redshift = req.redshift;
-    let encoding = req.encoding.to_ascii_lowercase();
     let include_quantized = req.include_quantized;
     let compute_shift_2d = req.compute_shift_2d;
 
+    let permit = match try_acquire_volume_permit(&state) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
+
     let encoding_worker = encoding.clone();
     let res = tokio::task::spawn_blocking(move || {
+        let _permit = permit;
         let req_a = VolumeRequest {
             center_kpc,
             half_width_kpc,
@@ -833,47 +928,24 @@ async fn execute_multilevel_volume_request(
     state: AppState,
     req: MultilevelVolumeApiRequest,
 ) -> Response {
-    if !req.center_kpc.iter().all(|v| v.is_finite()) {
+    if let Err(resp) = validate_volume_spatial_params(
+        req.center_kpc,
+        req.redshift,
+        req.half_width_kpc,
+        &[("box_size", req.box_size)],
+    ) {
+        return resp;
+    }
+
+    let encoding = req.encoding.to_ascii_lowercase();
+    if !matches!(encoding.as_str(), "u8" | "raymarch" | "rgba8" | "json") {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
-                "error": "center_kpc (cx, cy, cz) must contain finite coordinates"
+                "error": format!("Unsupported encoding '{}'. Supported: u8, raymarch, rgba8, json", req.encoding)
             })),
         )
             .into_response();
-    }
-    if let Some(z) = req.redshift {
-        if !z.is_finite() || z < 0.0 {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({
-                    "error": format!("redshift must be a finite non-negative number, got {z}")
-                })),
-            )
-                .into_response();
-        }
-    }
-    if let Some(hw) = req.half_width_kpc {
-        if !hw.is_finite() || hw <= 0.0 {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({
-                    "error": format!("half_width_kpc must be a finite positive number, got {hw}")
-                })),
-            )
-                .into_response();
-        }
-    }
-    if let Some(bs) = req.box_size {
-        if !bs.is_finite() || bs <= 0.0 {
-            return (
-                StatusCode::BAD_REQUEST,
-                Json(serde_json::json!({
-                    "error": format!("box_size must be a finite positive number, got {bs}")
-                })),
-            )
-                .into_response();
-        }
     }
 
     let Some(field) = VolumeField::from_name(&req.field) else {
@@ -930,28 +1002,40 @@ async fn execute_multilevel_volume_request(
         model,
     };
     let hi_source = loaded.snapshot.hi_source();
-    let encoding = req.encoding.to_ascii_lowercase();
     let stretch_mode = req
         .stretch
         .as_deref()
         .and_then(StretchMode::from_name)
         .unwrap_or(StretchMode::Manifest);
+    // `voxelize_multilevel_with_stretch` uses manifest/fixed-log quantization for `StarsGri`,
+    // so report `manifest` rather than echoing an unapplied stretch mode.
+    let effective_stretch = if field == VolumeField::StarsGri {
+        StretchMode::Manifest
+    } else {
+        stretch_mode
+    };
     let counters = state.counters.clone();
+
+    let permit = match try_acquire_volume_permit(&state) {
+        Ok(p) => p,
+        Err(resp) => return resp,
+    };
 
     let want_binary = encoding != "json";
     let res = tokio::task::spawn_blocking(move || {
-        let mv = voxelize_multilevel_with_stretch(
+        let _permit = permit;
+        let mut mv = voxelize_multilevel_with_stretch(
             &loaded.snapshot,
             &loaded.index,
             &ml_req,
             None,
             None,
-            stretch_mode,
+            effective_stretch,
         );
         counters.set_last_voxelize_ms(mv.elapsed_ms);
         counters.add_voxelizations(1);
         let body = if want_binary {
-            Some(mv.to_concatenated_bytes())
+            Some(mv.take_concatenated_bytes())
         } else {
             None
         };
@@ -974,7 +1058,7 @@ async fn execute_multilevel_volume_request(
         let mut headers = HeaderMap::new();
         headers.insert(
             "x-cgs-stretch",
-            HeaderValue::from_static(stretch_mode.as_str()),
+            HeaderValue::from_static(effective_stretch.as_str()),
         );
         let _ =
             HeaderValue::from_str(&format!("{:.6}", mv.lo)).map(|v| headers.insert("x-cgs-z1", v));
@@ -991,7 +1075,7 @@ async fn execute_multilevel_volume_request(
     );
     headers.insert(
         "x-cgs-stretch",
-        HeaderValue::from_static(stretch_mode.as_str()),
+        HeaderValue::from_static(effective_stretch.as_str()),
     );
     let _ = HeaderValue::from_str(&format!("{:.6}", mv.lo)).map(|v| headers.insert("x-cgs-z1", v));
     let _ = HeaderValue::from_str(&format!("{:.6}", mv.hi)).map(|v| headers.insert("x-cgs-z2", v));
@@ -1637,15 +1721,20 @@ pub(crate) async fn local_viz_clipmap_handler(
         .get(header::ACCEPT)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|a| a.to_ascii_lowercase().contains("application/octet-stream"));
-    if !vec3_is_finite(req.center_kpc)
-        || !req.half_size_kpc.is_finite()
-        || req.half_size_kpc < MIN_HALF_SIZE_KPC
-    {
+    if let Err(resp) = validate_volume_spatial_params(
+        req.center_kpc,
+        req.redshift,
+        None,
+        &[("box_size", req.box_size)],
+    ) {
+        return resp;
+    }
+    if !req.half_size_kpc.is_finite() || req.half_size_kpc < MIN_HALF_SIZE_KPC {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
                 "error": format!(
-                    "center_kpc must be finite and half_size_kpc must be a finite number >= {MIN_HALF_SIZE_KPC:e} kpc"
+                    "half_size_kpc must be a finite number >= {MIN_HALF_SIZE_KPC:e} kpc"
                 )
             })),
         )
@@ -1819,6 +1908,11 @@ pub(crate) async fn local_viz_clipmap_handler(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::build_router;
+    use axum::{body::Body, http::Request};
+    use cgs_core::snapshot::{SimFormat, SnapshotMeta};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
 
     #[test]
     fn project_z_mean_2d_handles_truncated_cube_without_panicking() {
@@ -1829,5 +1923,371 @@ mod tests {
         let full = vec![2.0_f32; 8];
         let ok = project_z_mean_2d(&full, 2);
         assert_eq!(ok, vec![2.0_f32; 4]);
+    }
+
+    fn sparse_snapshot_with_void() -> (GasSnapshot, SpatialIndex) {
+        // Place 64 gas cells inside a small [-12, +12] kpc core inside a 200 kpc box
+        // so >85% of the 16^3 voxel grid is empty NaN void.
+        let mut x_kpc = Vec::with_capacity(64);
+        let mut y_kpc = Vec::with_capacity(64);
+        let mut z_kpc = Vec::with_capacity(64);
+        let mut nh_cm3 = Vec::with_capacity(64);
+        let mut temp_k = Vec::with_capacity(64);
+        let mut metallicity_zsun = Vec::with_capacity(64);
+        let mut hsml_kpc = Vec::with_capacity(64);
+        for ix in 0..4 {
+            for iy in 0..4 {
+                for iz in 0..4 {
+                    let idx = (ix * 16 + iy * 4 + iz) as f32;
+                    x_kpc.push(-9.0 + ix as f32 * 6.0);
+                    y_kpc.push(-9.0 + iy as f32 * 6.0);
+                    z_kpc.push(-9.0 + iz as f32 * 6.0);
+                    // One low-density outlier (-6.0) and the rest clustered in [-2.5, -0.5]
+                    // so filling 85% NaN void with min_val (-6.0) would severely skew ZScale/Percentile.
+                    let log_nh = if idx == 0.0 {
+                        -6.0
+                    } else {
+                        -2.5 + (idx / 63.0) * 2.0
+                    };
+                    nh_cm3.push(10.0_f32.powf(log_nh));
+                    temp_k.push(1.0e5);
+                    metallicity_zsun.push(0.3);
+                    hsml_kpc.push(4.0);
+                }
+            }
+        }
+        let n = x_kpc.len();
+        let snapshot = GasSnapshot {
+            meta: SnapshotMeta {
+                periodic: false,
+                name: "sparse-void-test".to_string(),
+                format: SimFormat::Synthetic,
+                num_cells: n,
+                redshift: 0.0,
+                box_size_kpc: 200.0,
+                center_kpc: [0.0, 0.0, 0.0],
+                rvir_kpc: 100.0,
+                eeos_reconstructed_cells: 0,
+                eeos_cold_fraction: 0.0,
+                xhat: [1.0, 0.0, 0.0],
+                yhat: [0.0, 1.0, 0.0],
+                lhat: [0.0, 0.0, 1.0],
+                cosmology: None,
+            },
+            x_kpc,
+            y_kpc,
+            z_kpc,
+            vx_kms: vec![0.0; n],
+            vy_kms: vec![0.0; n],
+            vz_kms: vec![0.0; n],
+            nh_cm3,
+            temp_k,
+            metallicity_zsun,
+            hsml_kpc,
+            mass_msun: vec![1.0e5; n],
+            x_hi: vec![0.0; n],
+            bx_ug: Vec::new(),
+            by_ug: Vec::new(),
+            bz_ug: Vec::new(),
+            ne_cm3: Vec::new(),
+            sfr_msun_yr: Vec::new(),
+            dust_msun: Vec::new(),
+            stars: None,
+            black_holes: None,
+            element_abundances: None,
+        };
+        let index = SpatialIndex::build(&snapshot);
+        (snapshot, index)
+    }
+
+    #[tokio::test]
+    async fn api_volume_preserves_nan_during_stretch_limits_on_sparse_cube() {
+        let (snapshot, index) = sparse_snapshot_with_void();
+        let vreq = VolumeRequest {
+            center_kpc: [0.0, 0.0, 0.0],
+            half_width_kpc: 100.0,
+            resolution: 16,
+            field: VolumeField::NH,
+            redshift: Some(0.0),
+            model: IonizationModel::default(),
+        };
+        let raw_cube = voxelize_cube_raw_with(&snapshot, &index, &vreq, Deposition::Fast);
+        let nan_count = raw_cube.data.iter().filter(|v| !v.is_finite()).count();
+        assert!(
+            nan_count > raw_cube.data.len() * 3 / 4,
+            "test fixture must have >75% empty NaN voxels, got {nan_count}/{}",
+            raw_cube.data.len()
+        );
+
+        let state = AppState::new("ui/dist", "/tmp/cgs-r5-vol-nan-stretch");
+        {
+            let mut guard = state.loaded.write().unwrap();
+            *guard = Some(Arc::new(LoadedSnapshot {
+                version: 1,
+                source: "sparse-void-test".to_string(),
+                snapshot,
+                index,
+            }));
+        }
+        let app = build_router(state);
+
+        for (stretch_name, mode) in [
+            ("zscale", StretchMode::ZScale),
+            ("percentile", StretchMode::Percentile),
+        ] {
+            let (expected_z1, expected_z2) = compute_stretch_limits(
+                &raw_cube.data,
+                mode,
+                Some((raw_cube.min_val, raw_cube.max_val)),
+            );
+            let body = serde_json::json!({
+                "center_kpc": [0.0, 0.0, 0.0],
+                "half_width_kpc": 100.0,
+                "resolution": 16,
+                "field": "nH",
+                "redshift": 0.0,
+                "encoding": "u8",
+                "stretch": stretch_name
+            });
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/volume")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "stretch={stretch_name}");
+            let z1: f32 = resp
+                .headers()
+                .get("x-cgs-z1")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            let z2: f32 = resp
+                .headers()
+                .get("x-cgs-z2")
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .parse()
+                .unwrap();
+            assert!(
+                (z1 - expected_z1).abs() < 1e-4 && (z2 - expected_z2).abs() < 1e-4,
+                "stretch={stretch_name}: expected ({expected_z1}, {expected_z2}), got ({z1}, {z2}); min_val={}",
+                raw_cube.min_val
+            );
+            // Empty NaN voxels must remain 0u8 while finite voxels map to 1..=255
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            assert_eq!(bytes.len(), 16 * 16 * 16);
+            let zero_count = bytes.iter().filter(|&&b| b == 0).count();
+            assert_eq!(
+                zero_count, nan_count,
+                "stretch={stretch_name}: empty 0u8 voxels must exactly equal NaN voxels"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn volume_handlers_validate_inputs_encodings_and_resolution_bounds() {
+        let state = AppState::new("ui/dist", "/tmp/cgs-r5-vol-validation");
+        let app = build_router(state);
+
+        // /api/volume/compare rejects invalid center_kpc, redshift, half_width_kpc, box_size_a, and encoding
+        let bad_compare_payloads = [
+            r#"{"field_a":"nH","center_kpc":[0.0,0.0,0.0],"redshift":-1.0}"#,
+            r#"{"field_a":"nH","center_kpc":[0.0,0.0,0.0],"half_width_kpc":-5.0}"#,
+            r#"{"field_a":"nH","center_kpc":[0.0,0.0,0.0],"box_size_a":0.0}"#,
+            r#"{"field_a":"nH","center_kpc":[0.0,0.0,0.0],"box_size_b":-10.0}"#,
+            r#"{"field_a":"nH","center_kpc":[0.0,0.0,0.0],"encoding":"bogus"}"#,
+        ];
+        for payload in bad_compare_payloads {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/volume/compare")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(payload))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 for compare payload: {payload}"
+            );
+        }
+
+        // Direct handler validation also rejects non-finite center_kpc on compare
+        let bad_cmp_err = validate_volume_spatial_params([f64::NAN, 0.0, 0.0], None, None, &[]);
+        assert!(bad_cmp_err.is_err());
+
+        // /api/local-viz/clipmap rejects negative redshift and non-positive box_size
+        for payload in [
+            r#"{"center_kpc":[0.0,0.0,0.0],"half_size_kpc":10.0,"dim":16,"field":"nH","redshift":-0.5}"#,
+            r#"{"center_kpc":[0.0,0.0,0.0],"half_size_kpc":10.0,"dim":16,"field":"nH","box_size":0.0}"#,
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/local-viz/clipmap")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(payload))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 for clipmap payload: {payload}"
+            );
+        }
+
+        // /api/volume and /api/volume/multilevel reject unknown encoding with 400
+        for (uri, payload) in [
+            ("/api/volume", r#"{"field":"nH","resolution":16,"encoding":"bogus"}"#),
+            (
+                "/api/volume/multilevel",
+                r#"{"field":"nH","resolution":16,"encoding":"bogus"}"#,
+            ),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(payload))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "uri={uri}");
+        }
+
+        // /api/volume aligns resolution bounds to 16..=256 matching cgs-core
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/volume?object_id=cgm-488530&field=nH&resolution=8&encoding=u8")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("x-cgs-resolution")
+                .and_then(|v| v.to_str().ok()),
+            Some("16")
+        );
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(bytes.len(), 16 * 16 * 16);
+    }
+
+    #[tokio::test]
+    async fn multilevel_stars_gri_reports_manifest_stretch_and_enforces_concurrency_cap() {
+        let state = AppState::new("ui/dist", "/tmp/cgs-r5-vol-sem")
+            .with_volume_voxelize_concurrency(1);
+        let sem = Arc::clone(&state.volume_voxelize_sem);
+        let app = build_router(state);
+
+        // 1. stars_gri with stretch="zscale" must report x-cgs-stretch: manifest
+        for encoding in ["u8", "json"] {
+            let req_body = serde_json::json!({
+                "object_id": "cgm-488530",
+                "field": "stars_gri",
+                "resolution": 16,
+                "stretch": "zscale",
+                "encoding": encoding
+            });
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/volume/multilevel")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(req_body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "encoding={encoding}");
+            assert_eq!(
+                resp.headers()
+                    .get("x-cgs-stretch")
+                    .and_then(|v| v.to_str().ok()),
+                Some("manifest"),
+                "stars_gri must report x-cgs-stretch: manifest (encoding={encoding})"
+            );
+        }
+
+        // 2. Saturating the volume voxelization semaphore returns 429 TOO_MANY_REQUESTS
+        let held_permit = sem.clone().try_acquire_owned().unwrap();
+        for (uri, body) in [
+            (
+                "/api/volume",
+                serde_json::json!({"object_id":"cgm-488530","field":"nH","resolution":16,"encoding":"u8"}),
+            ),
+            (
+                "/api/volume/multilevel",
+                serde_json::json!({"object_id":"cgm-488530","field":"stars_gri","resolution":16,"encoding":"u8"}),
+            ),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(uri)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::TOO_MANY_REQUESTS,
+                "expected 429 when semaphore saturated on {uri}"
+            );
+            assert!(resp.headers().get(header::RETRY_AFTER).is_some());
+        }
+
+        // 3. Releasing the permit restores normal 200 OK behavior
+        drop(held_permit);
+        let resp_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/volume")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({"object_id":"cgm-488530","field":"nH","resolution":16,"encoding":"u8"})
+                            .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_ok.status(), StatusCode::OK);
     }
 }

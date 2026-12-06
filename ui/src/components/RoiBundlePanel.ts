@@ -5,7 +5,7 @@ import { IONS_16 } from '../data/catalog';
 import type { CosmicObject, EngineMode, IonTransition } from '../types';
 import { escapeHtml } from '../utils/mathFormat';
 import { UI_SANS, UI_MONO } from '../utils/typography';
-import { BINARY_ACCEPT, readPayload } from '../api/binaryPayload';
+import { BINARY_ACCEPT, isNumericArray, type NumericSeries, readPayload } from '../api/binaryPayload';
 
 export type RoiTabId = '2d-pixels' | '3d-cells' | 'bundle';
 export type RoiFluxMode = 'flux' | 'tau';
@@ -61,13 +61,13 @@ export interface RoiBundleSummary {
   ion_name: string;
   ion_label: string;
   wavelength_a: number;
-  v_kms: number[];
-  median_flux: number[];
-  p16_flux: number[];
-  p84_flux: number[];
-  median_tau: number[];
-  p16_tau?: number[];
-  p84_tau?: number[];
+  v_kms: NumericSeries;
+  median_flux: NumericSeries;
+  p16_flux: NumericSeries;
+  p84_flux: NumericSeries;
+  median_tau: NumericSeries;
+  p16_tau?: NumericSeries;
+  p84_tau?: NumericSeries;
   n_rays: number;
   covering_fraction: number;
   log_n_thresh: number;
@@ -80,9 +80,9 @@ export interface RoiBundleSummary {
 export interface RoiBundleResponse {
   summary: RoiBundleSummary;
   grid_n: number;
-  ray_fluxes: number[][];
-  ray_taus?: number[][];
-  ray_log_ns: number[];
+  ray_fluxes: NumericSeries[];
+  ray_taus?: NumericSeries[];
+  ray_log_ns: NumericSeries;
   /** Server `LoadedSnapshot.source`; `rust-object:*` means a catalog-id stand-in. */
   snapshot_source?: string;
   synthetic?: boolean;
@@ -1104,7 +1104,7 @@ export class RoiBundlePanel {
       log_n_thresh: this.logNThresh,
     });
     if (seq !== this.requestSeq) return;
-    if (typeof res === 'string' || !res.summary || !Array.isArray(res.summary.v_kms) || !res.summary.v_kms.length) {
+    if (typeof res === 'string' || !res.summary || !isNumericArray(res.summary.v_kms) || !res.summary.v_kms.length) {
       this.bundleData = null;
       this.statusNote = typeof res === 'string' ? res : SERVER_FAILED_NOTE;
     } else {
@@ -1113,7 +1113,7 @@ export class RoiBundlePanel {
         grid_n: res.grid_n ?? this.gridSize,
         ray_fluxes: Array.isArray(res.ray_fluxes) ? res.ray_fluxes : [],
         ray_taus: Array.isArray(res.ray_taus) ? res.ray_taus : undefined,
-        ray_log_ns: Array.isArray(res.ray_log_ns) ? res.ray_log_ns : [],
+        ray_log_ns: isNumericArray(res.ray_log_ns) ? res.ray_log_ns : [],
       };
       this.statusNote = `${provenanceLabel(res)} ${this.bundleData.grid_n}×${this.bundleData.grid_n} ${res.summary.ion_label}`;
     }

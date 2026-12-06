@@ -1310,6 +1310,12 @@ pub struct RayCastApiRequest {
     /// If true, include per-cell sightline profiles in JSON response (default true).
     #[serde(default = "default_true")]
     pub include_samples: bool,
+    /// If false, omit `flux_true` arrays from each ion spectrum (default true).
+    #[serde(default = "default_true")]
+    pub include_flux_true: bool,
+    /// If false, omit `flux_lsf` arrays from each ion spectrum (default true).
+    #[serde(default = "default_true")]
+    pub include_flux_lsf: bool,
     /// Optional catalog object identifier for deterministic per-object synthesis.
     #[serde(default)]
     pub object_id: Option<String>,
@@ -1350,6 +1356,26 @@ fn absorbers_for(
 
 fn default_true() -> bool {
     true
+}
+
+/// Clear `flux_true` / `flux_lsf` after kinematics and diagnostics have been computed
+/// when the caller opted out of arrays it does not draw.
+fn trim_unrequested_flux_arrays(
+    spectra: &mut [IonSpectrumWithKinematics],
+    include_flux_true: bool,
+    include_flux_lsf: bool,
+) {
+    if include_flux_true && include_flux_lsf {
+        return;
+    }
+    for item in spectra {
+        if !include_flux_true {
+            item.spectrum.flux_true.clear();
+        }
+        if !include_flux_lsf {
+            item.spectrum.flux_lsf.clear();
+        }
+    }
 }
 
 /// Per-ion synthesized spectrum enriched with exact observational kinematics
@@ -1561,6 +1587,11 @@ pub(crate) async fn ray_cast_handler(
     if let Err(msg) = validate_synthesis_config(&req.synthesis) {
         return bad(msg);
     }
+    if let Some(ref attr) = req.attribution {
+        if let Err(msg) = validate_attribution_request(attr) {
+            return bad(msg);
+        }
+    }
 
     // Same upper bound as GET; attribution synthesizes once per cell, so cost scales with n_pix.
     req.synthesis.num_pixels = req.synthesis.num_pixels.min(MAX_NUM_PIXELS);
@@ -1654,6 +1685,8 @@ pub(crate) async fn ray_cast_handler(
         counters.set_last_voigt_ms(voigt_ms);
         counters.add_raycasts(1);
 
+        let mut spectra = spectra;
+        trim_unrequested_flux_arrays(&mut spectra, req.include_flux_true, req.include_flux_lsf);
         let absorbers = spice.map(|cfg| spice_extract_ions(&rc.samples, &ALL_IONS, &cfg));
         let snapshot_source = loaded.source.clone();
         let synthetic = loaded.snapshot.meta.format == cgs_core::SimFormat::Synthetic;
@@ -1714,6 +1747,10 @@ pub struct CompoundRayCastApiRequest {
     pub include_samples: bool,
     #[serde(default)]
     pub include_spectra: bool,
+    #[serde(default = "default_true")]
+    pub include_flux_true: bool,
+    #[serde(default = "default_true")]
+    pub include_flux_lsf: bool,
     #[serde(default)]
     pub synthesis: SynthesisConfig,
     #[serde(default)]
@@ -1780,6 +1817,7 @@ pub struct CompoundRayCastApiResponse {
 
 pub(crate) async fn compound_ray_cast_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Query(q): Query<RayCastQuery>,
     Json(mut req): Json<CompoundRayCastApiRequest>,
 ) -> Response {
@@ -1965,6 +2003,10 @@ pub(crate) async fn compound_ray_cast_handler(
 
         let snapshot_source = loaded.source.clone();
         let synthetic = loaded.snapshot.meta.format == cgs_core::SimFormat::Synthetic;
+        let mut spectra = spectra;
+        if let Some(ref mut list) = spectra {
+            trim_unrequested_flux_arrays(list, req.include_flux_true, req.include_flux_lsf);
+        }
         Some(CompoundRayCastApiResponse {
             source,
             snapshot_source,
@@ -2004,7 +2046,7 @@ pub(crate) async fn compound_ray_cast_handler(
     .await;
 
     match res {
-        Ok(Some(payload)) => (StatusCode::OK, Json(payload)).into_response(),
+        Ok(Some(payload)) => crate::binary_payload::respond(&headers, payload),
         Ok(None) => StatusCode::REQUEST_TIMEOUT.into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -2311,6 +2353,10 @@ pub struct SpectrumQueryRequest {
     pub run_voigt_fit: Option<bool>,
     #[serde(default = "default_true")]
     pub include_samples: bool,
+    #[serde(default = "default_true")]
+    pub include_flux_true: bool,
+    #[serde(default = "default_true")]
+    pub include_flux_lsf: bool,
     #[serde(default)]
     pub remote_hf: Option<bool>,
     #[serde(default)]
@@ -2341,6 +2387,10 @@ pub struct SpectrumPostRequest {
     pub synthesis: Option<SynthesisConfig>,
     #[serde(default = "default_true")]
     pub include_samples: bool,
+    #[serde(default = "default_true")]
+    pub include_flux_true: bool,
+    #[serde(default = "default_true")]
+    pub include_flux_lsf: bool,
     #[serde(default)]
     pub remote_hf: Option<bool>,
     #[serde(default)]
@@ -2603,6 +2653,8 @@ async fn execute_spectrum_request(
     synthesis.noise_seed = GasSnapshot::hash_object_seed(&oid, &scale_label, &suite_label);
 
     let include_samples = req.include_samples;
+    let include_flux_true = req.include_flux_true;
+    let include_flux_lsf = req.include_flux_lsf;
     let attribution_req = req.attribution.clone();
     let counters = state.counters.clone();
     let cancelled = Arc::new(AtomicBool::new(false));
@@ -2649,6 +2701,8 @@ async fn execute_spectrum_request(
         counters.set_last_voigt_ms(voigt_ms);
         counters.add_raycasts(1);
 
+        let mut spectra = spectra;
+        trim_unrequested_flux_arrays(&mut spectra, include_flux_true, include_flux_lsf);
         let absorbers = spice.map(|cfg| spice_extract_ions(&rc.samples, &ALL_IONS, &cfg));
         let snapshot_source = loaded.source.clone();
         let synthetic = loaded.snapshot.meta.format == cgs_core::SimFormat::Synthetic;
@@ -2777,6 +2831,8 @@ pub(crate) async fn spectrum_get_handler(
         num_samples: q.num_samples,
         synthesis: Some(synth),
         include_samples: q.include_samples,
+        include_flux_true: q.include_flux_true,
+        include_flux_lsf: q.include_flux_lsf,
         remote_hf: q.remote_hf,
         model: q.model,
         attribution: None,

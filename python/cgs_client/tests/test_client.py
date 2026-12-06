@@ -1272,7 +1272,11 @@ def test_binary_payload_decodes_the_rust_fixture_bit_exactly_and_over_http() -> 
         c = CgsClient(f"http://127.0.0.1:{httpd.server_address[1]}", timeout=5.0)
         as_json = c.maps_render(field="T", n_pix=4)
         as_bin = c.maps_render(field="T", n_pix=4, binary=True)
+        grid_bin = c.maps_panel_grid(panels=["T", "density"], resolution=32, binary=True)
         assert bits(dict(as_bin)) == bits(dict(as_json)) == bits(expected)
-        assert seen_accept[0] == "application/json" and seen_accept[1].startswith(BINARY_MIME)
+        assert bits(dict(grid_bin)) == bits(expected)
+        assert seen_accept[0] == "application/json"
+        assert seen_accept[1].startswith(BINARY_MIME)
+        assert seen_accept[2].startswith(BINARY_MIME)
     finally:
         httpd.shutdown()

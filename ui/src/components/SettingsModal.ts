@@ -29,6 +29,7 @@ import {
   WORKSPACE_LAYOUT_PRESETS,
   clearAiProviderApiKey,
   getAiKeyStorageMode,
+  getAiModelCapabilities,
   getAiProviderApiKey,
   isAiSessionStorageOptIn,
   sanitizeBaseUrl,
@@ -2225,6 +2226,7 @@ export class SettingsModal {
     // Reasoning effort segmented buttons
     this.el.querySelectorAll<HTMLButtonElement>('[data-ai-effort]').forEach((btn) => {
       btn.addEventListener('click', () => {
+        if (btn.getAttribute('aria-disabled') === 'true') return;
         const effort = btn.dataset.aiEffort as AiReasoningEffort;
         if (!effort) return;
         uisfx.play('select');
@@ -2236,6 +2238,7 @@ export class SettingsModal {
     // Temperature & Max Output Tokens
     const tempInput = this.el.querySelector<HTMLInputElement>('[data-slot="ai-temperature"]');
     tempInput?.addEventListener('change', () => {
+      if (tempInput.readOnly || tempInput.getAttribute('aria-disabled') === 'true') return;
       const cur = settingsStore.get();
       settingsStore.updateAiProviderProfile(cur.aiProvider, {
         temperature: Number(tempInput.value),
@@ -2923,17 +2926,41 @@ export class SettingsModal {
       presetSel.value = def.modelPresets.includes(profile.modelId) ? profile.modelId : '__custom__';
     }
 
+    const caps = getAiModelCapabilities(active, profile.modelId);
+    const modelLabel = profile.modelId.trim() || 'This model';
+
     // Reasoning effort
     this.el.querySelectorAll<HTMLButtonElement>('[data-ai-effort]').forEach((btn) => {
-      const isActive = btn.dataset.aiEffort === profile.reasoningEffort;
-      btn.classList.toggle('active', isActive);
-      btn.setAttribute('aria-pressed', String(isActive));
+      if (!caps.supportsEffort) {
+        btn.setAttribute('aria-disabled', 'true');
+        btn.dataset.tooltip = `${modelLabel} does not support reasoning effort`;
+        btn.classList.remove('active');
+        btn.setAttribute('aria-pressed', 'false');
+      } else {
+        btn.removeAttribute('aria-disabled');
+        delete btn.dataset.tooltip;
+        const isActive = btn.dataset.aiEffort === profile.reasoningEffort;
+        btn.classList.toggle('active', isActive);
+        btn.setAttribute('aria-pressed', String(isActive));
+      }
     });
 
     // Temperature & Max Output Tokens
     const tempInput = this.el.querySelector<HTMLInputElement>('[data-slot="ai-temperature"]');
-    if (tempInput && document.activeElement !== tempInput) {
-      tempInput.value = String(profile.temperature);
+    if (tempInput) {
+      if (caps.fixedTemperature !== null) {
+        tempInput.readOnly = true;
+        tempInput.setAttribute('aria-disabled', 'true');
+        tempInput.dataset.tooltip = `${modelLabel} fixes temperature at ${caps.fixedTemperature} (omitted from requests)`;
+        tempInput.value = String(caps.fixedTemperature);
+      } else {
+        tempInput.readOnly = false;
+        tempInput.removeAttribute('aria-disabled');
+        delete tempInput.dataset.tooltip;
+        if (document.activeElement !== tempInput) {
+          tempInput.value = String(profile.temperature);
+        }
+      }
     }
     const maxTokInput = this.el.querySelector<HTMLInputElement>('[data-slot="ai-max-tokens"]');
     if (maxTokInput && document.activeElement !== maxTokInput) {
