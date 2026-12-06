@@ -1,6 +1,152 @@
 // Shared Render Studio, offline movie, cube export, frame capture, and telemetry
 // postMessage bridge for hosted 3D iframe shells (portals/local3d/index.html).
 
+export function createTelemetryTracker(opts = {}) {
+  const emitIntervalMs =
+    Number.isFinite(Number(opts.emitIntervalMs)) && Number(opts.emitIntervalMs) > 0
+      ? Number(opts.emitIntervalMs)
+      : 250;
+  const idleGapMs =
+    Number.isFinite(Number(opts.idleGapMs)) && Number(opts.idleGapMs) > 0
+      ? Number(opts.idleGapMs)
+      : 500;
+  const windowSize =
+    Number.isInteger(opts.windowSize) && opts.windowSize > 0
+      ? opts.windowSize
+      : 16;
+  const nowFn =
+    typeof opts.now === "function"
+      ? opts.now
+      : () => (typeof performance !== "undefined" && typeof performance.now === "function" ? performance.now() : Date.now());
+  const canEmit = typeof opts.canEmit === "function" ? opts.canEmit : () => true;
+  const onEmit = typeof opts.onEmit === "function" ? opts.onEmit : () => {};
+
+  let enabled = false;
+  let deltas = [];
+  let renderDurations = [];
+  let lastFrameTs = 0;
+  let lastEmitTs = 0;
+  let initialEmitted = false;
+
+  function computeSample() {
+    let avgMs = 0;
+    if (renderDurations.length > 0) {
+      let sumMs = 0;
+      for (let i = 0; i < renderDurations.length; i++) sumMs += renderDurations[i];
+      avgMs = sumMs / renderDurations.length;
+    }
+    const renderMs = Math.round(avgMs * 10) / 10;
+
+    if (deltas.length > 0) {
+      let sumDt = 0;
+      for (let i = 0; i < deltas.length; i++) sumDt += deltas[i];
+      const avgDt = sumDt / deltas.length;
+      const frameIntervalMs = Math.round(avgDt * 10) / 10;
+      // WebGL2/WebGPU draws are asynchronous; use the true frame interval when continuous frames are measured.
+      const frameMs = Math.round(Math.max(avgMs, avgDt) * 10) / 10;
+      const fps = avgDt > 0 ? Math.min(240, Math.round(1000 / avgDt)) : 0;
+      return {
+        fps,
+        frameMs,
+        frameIntervalMs,
+        renderMs,
+        continuous: true,
+      };
+    }
+
+    const frameMs = renderMs;
+    const fps = frameMs > 0 ? Math.min(240, Math.round(1000 / Math.max(frameMs, 16.67))) : 0;
+    return {
+      fps,
+      frameMs,
+      frameIntervalMs: 0,
+      renderMs,
+      continuous: false,
+    };
+  }
+
+  function emitSample() {
+    if (!enabled || !canEmit()) return false;
+    onEmit(computeSample());
+    return true;
+  }
+
+  function recordFrame(renderMs = 0) {
+    if (!enabled || !canEmit()) return false;
+    const now = nowFn();
+    if (lastFrameTs > 0) {
+      const dt = now - lastFrameTs;
+      if (dt >= idleGapMs) {
+        // Clear stale sliding-window samples after an idle pause in on-demand rendering.
+        deltas = [];
+        renderDurations = [];
+        lastEmitTs = now;
+      } else if (dt > 0.25) {
+        deltas.push(dt);
+        if (deltas.length > windowSize) deltas.shift();
+      }
+    }
+    lastFrameTs = now;
+
+    if (Number.isFinite(renderMs) && renderMs >= 0 && renderMs < 5000) {
+      renderDurations.push(renderMs);
+      if (renderDurations.length > windowSize) renderDurations.shift();
+    }
+
+    if (!initialEmitted) {
+      initialEmitted = true;
+      lastEmitTs = now;
+      return emitSample();
+    }
+    if (now - lastEmitTs >= emitIntervalMs) {
+      lastEmitTs = now;
+      return emitSample();
+    }
+    return false;
+  }
+
+  function setSubscribed(nextEnabled) {
+    const next = Boolean(nextEnabled);
+    if (next === enabled) return false;
+    enabled = next;
+    deltas = [];
+    renderDurations = [];
+    lastFrameTs = 0;
+    lastEmitTs = nowFn();
+    initialEmitted = false;
+    if (enabled && canEmit()) {
+      initialEmitted = true;
+      emitSample();
+    }
+    return true;
+  }
+
+  function onVisibilityHidden() {
+    lastFrameTs = 0;
+    deltas = [];
+    renderDurations = [];
+  }
+
+  function notifyUnpaused() {
+    if (enabled && canEmit() && !initialEmitted) {
+      initialEmitted = true;
+      lastEmitTs = nowFn();
+      emitSample();
+    }
+  }
+
+  return {
+    recordFrame,
+    emitSample,
+    computeSample,
+    setSubscribed,
+    onVisibilityHidden,
+    notifyUnpaused,
+    isEnabled: () => enabled,
+    hasInitialEmitted: () => initialEmitted,
+  };
+}
+
 export function createStudioHostBridge(opts = {}) {
   const {
     getViewer = () => null,
@@ -9,17 +155,13 @@ export function createStudioHostBridge(opts = {}) {
     isCancelled = () => false,
     beforeCapture = null,
     onCameraPreset = null,
+    onAdaptiveQuality = null,
     exportPrefix = "halosight-3d",
+    now = undefined,
   } = opts;
 
-  let telemetryEnabled = false;
   let hostRenderPaused = false;
-  let telemetryDeltas = [];
-  let telemetryRenderDurations = [];
-  let telemetryLastFrameTs = 0;
-  let telemetryLastEmitTs = 0;
   let telemetryCachedRenderer = "";
-  let telemetryInitialEmitted = false;
   let parkedGasMix = null;
   let lastNonNoneLines = "all";
 
@@ -52,81 +194,48 @@ export function createStudioHostBridge(opts = {}) {
     return "WebGL2";
   }
 
+  const telemetryTracker = createTelemetryTracker({
+    emitIntervalMs: 250,
+    idleGapMs: 500,
+    windowSize: 16,
+    now,
+    canEmit: () =>
+      !isCancelled() &&
+      !hostRenderPaused &&
+      (typeof document === "undefined" || !document.hidden),
+    onEmit: (sample) => {
+      const viewer = getViewer();
+      const stageEl = getStageEl();
+      const canvas = viewer?.canvas || stageEl?.querySelector("canvas") || null;
+      postToParent({
+        type: "cgs:telemetry",
+        fps: sample.fps,
+        frameMs: sample.frameMs,
+        frameIntervalMs: sample.frameIntervalMs,
+        renderMs: sample.renderMs,
+        continuous: sample.continuous,
+        renderer: queryGpuRenderer(),
+        width: canvas ? canvas.width : (stageEl?.clientWidth || 0),
+        height: canvas ? canvas.height : (stageEl?.clientHeight || 0),
+      });
+    },
+  });
+
   function emitTelemetrySample() {
-    if (isCancelled() || !telemetryEnabled || hostRenderPaused || (typeof document !== "undefined" && document.hidden)) return;
-    const viewer = getViewer();
-    const stageEl = getStageEl();
-    const canvas = viewer?.canvas || stageEl?.querySelector("canvas") || null;
-    let frameMs = 0;
-    let fps = 0;
-    if (telemetryRenderDurations.length > 0) {
-      let sumMs = 0;
-      for (let i = 0; i < telemetryRenderDurations.length; i++) sumMs += telemetryRenderDurations[i];
-      frameMs = Math.round((sumMs / telemetryRenderDurations.length) * 10) / 10;
-    }
-    if (telemetryDeltas.length > 0) {
-      let sumDt = 0;
-      for (let i = 0; i < telemetryDeltas.length; i++) sumDt += telemetryDeltas[i];
-      const avgDt = sumDt / telemetryDeltas.length;
-      if (frameMs === 0) frameMs = Math.round(avgDt * 10) / 10;
-      fps = avgDt > 0 ? Math.min(240, Math.round(1000 / avgDt)) : 0;
-    } else if (frameMs > 0) {
-      fps = Math.min(240, Math.round(1000 / Math.max(frameMs, 16.67)));
-    }
-    postToParent({
-      type: "cgs:telemetry",
-      fps,
-      frameMs,
-      renderer: queryGpuRenderer(),
-      width: canvas ? canvas.width : (stageEl?.clientWidth || 0),
-      height: canvas ? canvas.height : (stageEl?.clientHeight || 0),
-    });
+    return telemetryTracker.emitSample();
   }
 
   function recordTelemetryFrame(renderMs = 0) {
-    if (isCancelled() || !telemetryEnabled || hostRenderPaused || (typeof document !== "undefined" && document.hidden)) return;
-    const now = performance.now();
-    if (Number.isFinite(renderMs) && renderMs >= 0 && renderMs < 5000) {
-      telemetryRenderDurations.push(renderMs);
-      if (telemetryRenderDurations.length > 30) telemetryRenderDurations.shift();
-    }
-    if (telemetryLastFrameTs > 0) {
-      const dt = now - telemetryLastFrameTs;
-      if (dt > 0.25 && dt < 500) {
-        telemetryDeltas.push(dt);
-        if (telemetryDeltas.length > 30) telemetryDeltas.shift();
-      }
-    }
-    telemetryLastFrameTs = now;
-
-    if (!telemetryInitialEmitted) {
-      telemetryInitialEmitted = true;
-      telemetryLastEmitTs = now;
-      emitTelemetrySample();
-    } else if (now - telemetryLastEmitTs >= 750) {
-      telemetryLastEmitTs = now;
-      emitTelemetrySample();
-    }
+    return telemetryTracker.recordFrame(renderMs);
   }
 
   function setTelemetrySubscribed(enabled) {
-    const next = Boolean(enabled);
-    if (next === telemetryEnabled) return;
-    telemetryEnabled = next;
-    telemetryDeltas = [];
-    telemetryRenderDurations = [];
-    telemetryLastFrameTs = 0;
-    telemetryLastEmitTs = performance.now();
-    telemetryInitialEmitted = false;
-    if (telemetryEnabled && !hostRenderPaused && !isCancelled() && (typeof document === "undefined" || !document.hidden)) {
-      telemetryInitialEmitted = true;
-      emitTelemetrySample();
-    }
+    return telemetryTracker.setSubscribed(enabled);
   }
 
   function onVisibilityChange() {
     if (typeof document !== "undefined" && document.hidden) {
-      telemetryLastFrameTs = 0;
+      telemetryTracker.onVisibilityHidden();
     }
   }
 
@@ -461,6 +570,23 @@ export function createStudioHostBridge(opts = {}) {
       capture3dFrameToParent(msg.requestId ?? null);
       return true;
     }
+    if (msg.type === "cgs:set-adaptive-quality") {
+      if (typeof document !== "undefined" && document.documentElement) {
+        if (typeof msg.deviceTier === "string" && msg.deviceTier) {
+          document.documentElement.dataset.adaptiveTier = msg.deviceTier;
+        }
+        const tFps = Number(msg.targetFps);
+        if (tFps === 24 || tFps === 30 || tFps === 60) {
+          document.documentElement.dataset.adaptiveTargetFps = String(tFps);
+        }
+        if (msg.backend === "webgpu" || msg.backend === "webgl2") {
+          document.documentElement.dataset.adaptiveBackend = msg.backend;
+        }
+      }
+      viewer?.setAdaptiveQuality?.(msg);
+      onAdaptiveQuality?.(msg);
+      return true;
+    }
     if (msg.type === "cgs:telemetry-subscribe") {
       setTelemetrySubscribed(Boolean(msg.enabled));
       return true;
@@ -468,9 +594,8 @@ export function createStudioHostBridge(opts = {}) {
     if (msg.type === "cgs:set-render-paused") {
       hostRenderPaused = Boolean(msg.paused);
       try { viewer?.setRenderPaused?.(hostRenderPaused); } catch { /* ignore */ }
-      if (!hostRenderPaused && telemetryEnabled && !isCancelled() && (typeof document === "undefined" || !document.hidden) && !telemetryInitialEmitted) {
-        telemetryInitialEmitted = true;
-        emitTelemetrySample();
+      if (!hostRenderPaused) {
+        telemetryTracker.notifyUnpaused();
       }
       return true;
     }

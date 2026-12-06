@@ -2,6 +2,12 @@ import { describe, test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+// @ts-expect-error -- plain JS portal module without type declarations
+import { createStudioHostBridge, createTelemetryTracker } from '../../../portals/shared/js/studioHostBridge.js';
+import { Viewport3D } from '../components/Viewport3D.ts';
+import { settingsStore } from '../state/settingsStore.ts';
+import { store } from '../state/store.ts';
+import { withDom } from '../test/domHarness.ts';
 import {
   AdaptiveFpsGovernor,
   DEVICE_TIER_PROFILES,
@@ -111,6 +117,40 @@ describe('Wave 88D Adaptive Device-Tier & 60/30/24 FPS Governor', () => {
       });
       assert.equal(constrained.deviceTier, 'low-power');
       assert.equal(constrained.backend, 'webgl2');
+
+      const lavapipe = classifyDeviceTier({
+        hasWebGpu: true,
+        webGpuAdapterAvailable: true,
+        rendererString: 'llvmpipe / lavapipe (LLVM 17.0.6)',
+        hardwareConcurrency: 16,
+        deviceMemoryGb: 32,
+      });
+      assert.equal(lavapipe.deviceTier, 'low-power');
+      assert.equal(lavapipe.backend, 'webgl2');
+      assert.equal(lavapipe.fallbackFromWebGpu, true);
+
+      const lavapipeOnly = classifyDeviceTier({
+        hasWebGpu: true,
+        webGpuAdapterAvailable: true,
+        rendererString: 'Vulkan lavapipe',
+        hardwareConcurrency: 16,
+        deviceMemoryGb: 32,
+      });
+      assert.equal(lavapipeOnly.deviceTier, 'low-power');
+      assert.equal(lavapipeOnly.backend, 'webgl2');
+      assert.equal(lavapipeOnly.fallbackFromWebGpu, true);
+
+      const noWebGl2 = classifyDeviceTier({
+        hasWebGpu: false,
+        hasWebGl2: false,
+        rendererString: 'NVIDIA GeForce RTX 4080',
+        hardwareConcurrency: 16,
+        deviceMemoryGb: 32,
+      });
+      assert.equal(noWebGl2.deviceTier, 'low-power');
+      assert.equal(noWebGl2.backend, 'webgl2');
+      assert.equal(noWebGl2.effectiveMaxFpsTier, 30);
+      assert.match(noWebGl2.fallbackReason ?? '', /WebGL2 unavailable/i);
     });
   });
 
@@ -172,6 +212,51 @@ describe('Wave 88D Adaptive Device-Tier & 60/30/24 FPS Governor', () => {
       assert.equal(res.directive.resetCamera, false);
       assert.equal(res.directive.resetOrbit, false);
       assert.equal(res.directive.resetOverlays, false);
+    });
+
+    test('recovers from notifyWebGpuDeviceLost via resetWebGpuDeviceLoss and explicit preference changes', () => {
+      const gov = new AdaptiveFpsGovernor({
+        hasWebGpu: true,
+        webGpuAdapterAvailable: true,
+        rendererPreference: 'auto',
+        rendererString: 'NVIDIA GeForce RTX 4090',
+        hardwareConcurrency: 16,
+        deviceMemoryGb: 32,
+        devicePixelRatio: 2,
+      });
+
+      assert.equal(gov.getDirective().backend, 'webgpu');
+      const lost = gov.notifyWebGpuDeviceLost('transient TDR reset');
+      assert.equal(lost.changed, true);
+      assert.equal(lost.directive.backend, 'webgl2');
+      assert.equal(lost.directive.deviceTier, 'webgl2-desktop');
+
+      // Unrelated cap change should not clear the device-lost latch
+      const capChange = gov.updatePreferences({ fpsCap: 30 });
+      assert.equal(capChange.directive.backend, 'webgl2');
+
+      // Explicit rendererPreference: 'webgpu' clears device-lost latch and restores WebGPU
+      const prefWebGpu = gov.updatePreferences({ rendererPreference: 'webgpu', fpsCap: 60 });
+      assert.equal(prefWebGpu.changed, true);
+      assert.equal(prefWebGpu.directive.backend, 'webgpu');
+      assert.equal(prefWebGpu.directive.deviceTier, 'webgpu-high');
+      assert.equal(prefWebGpu.directive.fallbackFromWebGpu, false);
+
+      // Re-lose, switch to webgl2 then back to auto -> recovers WebGPU
+      gov.notifyWebGpuDeviceLost('transient loss 2');
+      assert.equal(gov.getDirective().backend, 'webgl2');
+      gov.updatePreferences({ rendererPreference: 'webgl2' });
+      const backToAuto = gov.updatePreferences({ rendererPreference: 'auto' });
+      assert.equal(backToAuto.changed, true);
+      assert.equal(backToAuto.directive.backend, 'webgpu');
+
+      // Explicit resetWebGpuDeviceLoss() (used on iframe reload) also clears latch
+      gov.notifyWebGpuDeviceLost('transient loss 3');
+      assert.equal(gov.getDirective().backend, 'webgl2');
+      const resetRes = gov.resetWebGpuDeviceLoss();
+      assert.equal(resetRes.changed, true);
+      assert.equal(resetRes.directive.backend, 'webgpu');
+      assert.equal(resetRes.directive.deviceTier, 'webgpu-high');
     });
 
     test('probeWebGpuWithFallback never throws when navigator.gpu.requestAdapter rejects or returns null', async () => {
@@ -560,6 +645,267 @@ describe('Wave 88D Adaptive Device-Tier & 60/30/24 FPS Governor', () => {
 
       assert.match(viewerSrc, /function setAdaptiveQuality\(directive\)/);
       assert.match(viewerSrc, /setAdaptiveQuality,\s*getAdaptiveQuality:/);
+    });
+
+    test('createTelemetryTracker reports true frame interval (avgDt), resets across idle gaps, and downgrades Viewport3D under GPU-bound 50ms intervals with 1ms JS draw()', async () => {
+      const prevSettings = { ...settingsStore.get() };
+      const originalNav = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+
+      await withDom(
+        async ({ window, document }) => {
+          Object.defineProperty(globalThis, 'navigator', {
+            configurable: true,
+            value: {
+              hardwareConcurrency: 16,
+              deviceMemory: 32,
+              userAgent: 'Mozilla/5.0 (X11; Linux x86_64)',
+              gpu: {
+                requestAdapter: async () => ({
+                  info: { description: 'NVIDIA GeForce RTX 4080' },
+                }),
+              },
+            },
+          });
+
+          settingsStore.update({
+            rendererPreference: 'auto',
+            fpsCap: 60,
+            powerSaveMode: false,
+          });
+
+          const vp = new Viewport3D();
+          document.body.appendChild(vp.el);
+          const iframe = vp.el.querySelector('iframe') as HTMLIFrameElement;
+          iframe.setAttribute('src', 'http://localhost:5173/portals/unified3d/index.html');
+
+          const posted: Array<Record<string, unknown>> = [];
+          const trustedWin = {
+            postMessage: (payload: Record<string, unknown>) => posted.push(payload),
+          } as unknown as any;
+          Object.defineProperty(iframe, 'contentWindow', { value: trustedWin, configurable: true });
+
+          try {
+            // Wait for initial async probeWebGpuAdapter microtask
+            await new Promise((r) => setTimeout(r, 10));
+
+            // Bring iframe ready -> emits initial cgs:set-adaptive-quality at 60 FPS
+            window.dispatchEvent(
+              new window.MessageEvent('message', {
+                origin: 'http://localhost:5173',
+                source: trustedWin,
+                data: { type: 'cgs-unified3d-ready' },
+              }),
+            );
+
+            const initialDirective = posted.filter((m) => m.type === 'cgs:set-adaptive-quality').at(-1);
+            assert.ok(initialDirective);
+            assert.equal(initialDirective.targetFps, 60);
+            assert.equal(initialDirective.backend, 'webgpu');
+
+            // Wire studioHostBridge with deterministic 50ms frame clock while draw() takes only 1ms JS CPU time
+            let simNowMs = 1000;
+            const bridge = createStudioHostBridge({
+              getViewer: () => ({
+                renderer: {
+                  getContext: () => ({
+                    getExtension: () => null,
+                    getParameter: () => 'NVIDIA GeForce RTX 4080',
+                    RENDERER: 1,
+                  }),
+                },
+              }),
+              now: () => simNowMs,
+              postToParent: (msg: Record<string, unknown>) => {
+                window.dispatchEvent(
+                  new window.MessageEvent('message', {
+                    origin: 'http://localhost:5173',
+                    source: trustedWin,
+                    data: msg,
+                  }),
+                );
+              },
+              isCancelled: () => false,
+            });
+
+            bridge.handleStudioMessage({ type: 'cgs:telemetry-subscribe', enabled: true });
+
+            // Single isolated static frame (1ms JS submit) must NOT downgrade or falsely drive governor
+            simNowMs += 50;
+            bridge.recordTelemetryFrame(1.0);
+
+            // Simulate 1.5s of GPU-bound rendering: 50ms frame intervals (20 FPS) with 1ms JS draw duration
+            for (let i = 0; i < 30; i++) {
+              simNowMs += 50;
+              bridge.recordTelemetryFrame(1.0);
+            }
+
+            const directives = posted.filter((m) => m.type === 'cgs:set-adaptive-quality');
+            const downgraded = directives.find((d) => d.targetFps === 30);
+            assert.ok(
+              downgraded,
+              `expected Viewport3D fpsGovernor to downgrade 60 -> 30 FPS under 50ms GPU intervals; directives=${JSON.stringify(directives)}`,
+            );
+
+            // Verify idle gap (>= 500ms) flushes stale fast samples cleanly
+            const emittedSamples: Array<{ fps: number; frameMs: number; continuous: boolean }> = [];
+            let trackerClock = 0;
+            const tracker = createTelemetryTracker({
+              emitIntervalMs: 250,
+              idleGapMs: 500,
+              windowSize: 16,
+              now: () => trackerClock,
+              onEmit: (s: { fps: number; frameMs: number; continuous: boolean }) => emittedSamples.push(s),
+            });
+            tracker.setSubscribed(true);
+            for (let i = 0; i < 16; i++) {
+              trackerClock += 16;
+              tracker.recordFrame(1.0);
+            }
+            // Idle pause for 1200ms, then two 50ms frames and emit window
+            trackerClock += 1200;
+            tracker.recordFrame(1.0);
+            for (let i = 0; i < 6; i++) {
+              trackerClock += 50;
+              tracker.recordFrame(1.0);
+            }
+            const lastSample = emittedSamples.at(-1);
+            assert.ok(lastSample);
+            assert.equal(lastSample.continuous, true);
+            assert.equal(lastSample.frameMs, 50, 'idle gap must reset stale 16ms samples so new burst reports 50ms');
+            assert.equal(lastSample.fps, 20);
+          } finally {
+            vp.dispose();
+            settingsStore.update(prevSettings);
+            if (originalNav) {
+              Object.defineProperty(globalThis, 'navigator', originalNav);
+            } else {
+              delete (globalThis as Record<string, unknown>).navigator;
+            }
+          }
+        },
+        { url: 'http://localhost:5173/' },
+      );
+    });
+
+    test('Viewport3D handles cgs:webgpu-device-lost, settingsStore updates, and reload recovery behaviorally', async () => {
+      const prevSettings = { ...settingsStore.get() };
+      const prevObj = store.get().activeObject;
+      const originalNav = Object.getOwnPropertyDescriptor(globalThis, 'navigator');
+
+      await withDom(
+        async ({ window, document }) => {
+          Object.defineProperty(globalThis, 'navigator', {
+            configurable: true,
+            value: {
+              hardwareConcurrency: 16,
+              deviceMemory: 32,
+              userAgent: 'Mozilla/5.0 (X11; Linux x86_64)',
+              gpu: {
+                requestAdapter: async () => ({
+                  info: { description: 'NVIDIA GeForce RTX 4090' },
+                }),
+              },
+            },
+          });
+
+          settingsStore.update({
+            rendererPreference: 'auto',
+            fpsCap: 60,
+            powerSaveMode: false,
+          });
+
+          const vp = new Viewport3D();
+          document.body.appendChild(vp.el);
+          const iframe = vp.el.querySelector('iframe') as HTMLIFrameElement;
+          iframe.setAttribute('src', 'http://localhost:5173/portals/unified3d/index.html');
+
+          const posted: Array<Record<string, unknown>> = [];
+          const trustedWin = {
+            postMessage: (payload: Record<string, unknown>) => posted.push(payload),
+          } as unknown as any;
+          Object.defineProperty(iframe, 'contentWindow', { value: trustedWin, configurable: true });
+
+          try {
+            await new Promise((r) => setTimeout(r, 10));
+
+            window.dispatchEvent(
+              new window.MessageEvent('message', {
+                origin: 'http://localhost:5173',
+                source: trustedWin,
+                data: { type: 'cgs-unified3d-ready' },
+              }),
+            );
+
+            assert.equal(posted.filter((m) => m.type === 'cgs:set-adaptive-quality').at(-1)?.backend, 'webgpu');
+
+            // 1. Runtime cgs:webgpu-device-lost -> falls back to WebGL2 and posts directive
+            window.dispatchEvent(
+              new window.MessageEvent('message', {
+                origin: 'http://localhost:5173',
+                source: trustedWin,
+                data: { type: 'cgs:webgpu-device-lost', reason: 'GPU process crashed' },
+              }),
+            );
+            const afterLoss = posted.filter((m) => m.type === 'cgs:set-adaptive-quality').at(-1);
+            assert.equal(afterLoss?.backend, 'webgl2');
+            assert.equal(afterLoss?.fallbackFromWebGpu, true);
+
+            // 2. Explicit rendererPreference: 'webgpu' clears latch and re-probes WebGPU
+            settingsStore.update({ rendererPreference: 'webgpu' });
+            await new Promise((r) => setTimeout(r, 10));
+            const afterPref = posted.filter((m) => m.type === 'cgs:set-adaptive-quality').at(-1);
+            assert.equal(afterPref?.backend, 'webgpu');
+
+            // 3. powerSaveMode: true caps to low-power WebGL2 <= 30 FPS
+            settingsStore.update({ powerSaveMode: true });
+            const afterPowerSave = posted.filter((m) => m.type === 'cgs:set-adaptive-quality').at(-1);
+            assert.equal(afterPowerSave?.deviceTier, 'low-power');
+            assert.equal(afterPowerSave?.backend, 'webgl2');
+            assert.ok(Number(afterPowerSave?.targetFps) <= 30);
+
+            // Restore powerSaveMode and re-trigger device lost, then simulate reload
+            settingsStore.update({ powerSaveMode: false, rendererPreference: 'auto' });
+            await new Promise((r) => setTimeout(r, 10));
+            window.dispatchEvent(
+              new window.MessageEvent('message', {
+                origin: 'http://localhost:5173',
+                source: trustedWin,
+                data: { type: 'cgs:webgpu-device-lost', reason: 'transient loss' },
+              }),
+            );
+            assert.equal(posted.filter((m) => m.type === 'cgs:set-adaptive-quality').at(-1)?.backend, 'webgl2');
+
+            // Trigger scheduleReload by switching activeObject cells/boxSize and mark new iframe ready
+            store.patch({
+              activeObject: { ...prevObj, id: `${prevObj.id}-reload-test` },
+            });
+            await new Promise((r) => setTimeout(r, 10));
+            window.dispatchEvent(
+              new window.MessageEvent('message', {
+                origin: 'http://localhost:5173',
+                source: trustedWin,
+                data: { type: 'cgs-unified3d-ready' },
+              }),
+            );
+            const afterReloadReady = posted.filter((m) => m.type === 'cgs:set-adaptive-quality').at(-1);
+            assert.equal(
+              afterReloadReady?.backend,
+              'webgpu',
+              'reload must clear transient webGpuDeviceLost latch and restore WebGPU',
+            );
+          } finally {
+            vp.dispose();
+            store.patch({ activeObject: prevObj });
+            settingsStore.update(prevSettings);
+            if (originalNav) {
+              Object.defineProperty(globalThis, 'navigator', originalNav);
+            } else {
+              delete (globalThis as Record<string, unknown>).navigator;
+            }
+          }
+        },
+        { url: 'http://localhost:5173/' },
+      );
     });
   });
 });
