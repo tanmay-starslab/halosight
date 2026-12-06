@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import http.client
 import http.server
 import io
 import json
+import re
+import subprocess
 import sys
 import threading
 import urllib.error
@@ -14,9 +17,11 @@ from typing import Any, Dict, List, Optional, Tuple
 import pytest
 
 SCRIPTS_DIR = Path(__file__).resolve().parents[1]
+REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(SCRIPTS_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPTS_DIR))
 
+import _cgs_http_common as http_common  # noqa: E402
 import cgs_mcp_server as mcp  # noqa: E402
 
 
@@ -369,7 +374,7 @@ def test_cross_host_redirect_blocked_and_response_capped() -> None:
         assert status == 302
         assert "Blocked cross-host redirect" in str(body.get("error", ""))
 
-        # Oversized response (> 8 MiB) must raise RuntimeError
+        # Oversized response (> MAX_RESPONSE_BYTES, 32 MiB) must raise RuntimeError
         with pytest.raises(RuntimeError, match="exceeded"):
             mcp.default_http_request(
                 "GET",
@@ -1582,6 +1587,7 @@ def test_mcp_phase_abc_readonly_tools_parity() -> None:
         ("GET", f"{base}/api/upstream-rt/status"): (200, {"ok": True}),
         ("GET", f"{base}/api/upstream-rt/status?refresh=true"): (200, {"ok": True, "refreshed": True}),
         ("GET", f"{base}/api/upstream-dynamics/status"): (200, {"ok": True}),
+        ("GET", f"{base}/api/upstream-dynamics/status?refresh=true"): (200, {"ok": True, "refreshed": True}),
         ("GET", f"{base}/api/upstream-sed/status"): (200, {"ok": True}),
     }
     mock_http = MockHttpClient(routes)
@@ -1598,7 +1604,7 @@ def test_mcp_phase_abc_readonly_tools_parity() -> None:
         ("halosight_yt_workbench_status", "/api/yt-workbench/status", "?refresh=1"),
         ("halosight_upstream_spec_status", "/api/upstream-spec/status", "?refresh=true"),
         ("halosight_upstream_rt_status", "/api/upstream-rt/status", "?refresh=true"),
-        ("halosight_upstream_dynamics_status", "/api/upstream-dynamics/status", None),
+        ("halosight_upstream_dynamics_status", "/api/upstream-dynamics/status", "?refresh=true"),
         ("halosight_upstream_sed_status", "/api/upstream-sed/status", None),
     )
 
@@ -1686,3 +1692,329 @@ def test_mcp_binary_payload_negotiation_and_decoding() -> None:
     assert server_bin._headers()["Accept"].startswith(mcp.BINARY_MIME)
     server_json = mcp.CgsMcpServer(base_url="http://127.0.0.1:8790", binary=False)
     assert server_json._headers()["Accept"] == "application/json"
+
+
+def test_initialize_negotiates_supported_protocol_versions() -> None:
+    server = mcp.CgsMcpServer(base_url="http://127.0.0.1:8790", http_request=MockHttpClient({}))
+
+    # Supported versions are echoed verbatim
+    for ver in mcp.SUPPORTED_PROTOCOL_VERSIONS:
+        resp = server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": f"ok-{ver}",
+                "method": "initialize",
+                "params": {"protocolVersion": ver},
+            }
+        )
+        assert resp is not None
+        assert resp["result"]["protocolVersion"] == ver
+
+    # Unsupported, empty, or non-string protocolVersion falls back to server latest supported version
+    for bad_ver in ("1999-01-01", "bogus-9999", "", None, 123, ["2025-03-26"]):
+        resp = server.handle_message(
+            {
+                "jsonrpc": "2.0",
+                "id": "neg",
+                "method": "initialize",
+                "params": {"protocolVersion": bad_ver},
+            }
+        )
+        assert resp is not None
+        negotiated = resp["result"]["protocolVersion"]
+        assert negotiated == mcp.MCP_PROTOCOL_VERSION
+        assert negotiated in mcp.SUPPORTED_PROTOCOL_VERSIONS
+
+
+def test_http_exception_retry_and_redirect_port_and_url_userinfo_validation() -> None:
+    from unittest import mock
+
+    # 1. http.client.IncompleteRead on GET retries and wraps in RuntimeError on exhaustion
+    ok_resp = mock.MagicMock()
+    ok_resp.__enter__.return_value = ok_resp
+    ok_resp.status = 200
+    ok_resp.headers = {"Content-Type": "application/json"}
+    ok_resp.read.return_value = b'{"ok": true}'
+
+    opener_retry = mock.MagicMock()
+    opener_retry.open.side_effect = [http.client.IncompleteRead(b"partial", 10), ok_resp]
+    with mock.patch("urllib.request.build_opener", return_value=opener_retry):
+        status, body = mcp.default_http_request(
+            "GET",
+            "http://127.0.0.1:8790/api/health",
+            None,
+            {},
+            5.0,
+            max_retries=1,
+            retry_backoff_s=0.0,
+        )
+    assert status == 200 and body == {"ok": True}
+    assert opener_retry.open.call_count == 2
+
+    opener_exhaust = mock.MagicMock()
+    opener_exhaust.open.side_effect = [
+        http.client.IncompleteRead(b"partial", 10),
+        http.client.RemoteDisconnected("peer closed"),
+    ]
+    with mock.patch("urllib.request.build_opener", return_value=opener_exhaust):
+        with pytest.raises(RuntimeError, match="Unable to reach HaloSight"):
+            mcp.default_http_request(
+                "GET",
+                "http://127.0.0.1:8790/api/health",
+                None,
+                {},
+                5.0,
+                max_retries=1,
+                retry_backoff_s=0.0,
+            )
+    assert opener_exhaust.open.call_count == 2
+
+    # Non-idempotent POST without Idempotency-Key must not retry HTTPException
+    opener_post = mock.MagicMock()
+    opener_post.open.side_effect = [http.client.BadStatusLine("HTTP/1.1 ???")]
+    with mock.patch("urllib.request.build_opener", return_value=opener_post):
+        with pytest.raises(RuntimeError, match="Unable to reach HaloSight"):
+            mcp.default_http_request(
+                "POST",
+                "http://127.0.0.1:8790/api/ai/execute",
+                {"tool": "raycast"},
+                {},
+                5.0,
+                max_retries=2,
+                retry_backoff_s=0.0,
+            )
+    assert opener_post.open.call_count == 1
+
+    # 2. Redirects with out-of-range/zero ports or userinfo are blocked cleanly (not raw ValueError)
+    class _RedirectHandler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:  # noqa: N802
+            self.send_response(302)
+            if self.path == "/bad-port":
+                self.send_header("Location", "http://127.0.0.1:99999/b")
+            elif self.path == "/zero-port":
+                self.send_header("Location", "http://127.0.0.1:0/b")
+            else:
+                self.send_header("Location", f"http://user:secret@127.0.0.1:{self.server.server_port}/b")
+            self.end_headers()
+
+    httpd = http.server.HTTPServer(("127.0.0.1", 0), _RedirectHandler)
+    port = httpd.server_port
+    thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+    thread.start()
+    try:
+        for path in ("/bad-port", "/zero-port", "/userinfo"):
+            status_r, body_r = mcp.default_http_request(
+                "GET",
+                f"http://127.0.0.1:{port}{path}",
+                None,
+                {},
+                5.0,
+            )
+            assert status_r == 302
+            assert "Blocked" in str(body_r.get("error", ""))
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+    # 3. URL validation in _cgs_http_common, cgs_client, and default_http_request rejects bad ports & userinfo
+    for bad_url in (
+        "http://127.0.0.1:99999",
+        "http://127.0.0.1:0",
+        "http://user:secret@127.0.0.1:8790",
+        "https://token@example.org",
+    ):
+        with pytest.raises(ValueError) as exc_common:
+            http_common.validate_base_url(bad_url)
+        assert "secret" not in str(exc_common.value)
+        with pytest.raises(ValueError) as exc_mcp:
+            mcp.CgsMcpServer(base_url=bad_url)
+        assert "secret" not in str(exc_mcp.value)
+        with pytest.raises(ValueError) as exc_req:
+            mcp.default_http_request("GET", f"{bad_url}/api/health", None, {}, 5.0)
+        assert "secret" not in str(exc_req.value)
+
+    assert (
+        http_common.validate_base_url("http://127.0.0.1:8790/api/backends/status?refresh=true")
+        == "http://127.0.0.1:8790/api/backends/status?refresh=true"
+    )
+
+
+def test_jsonrpc_confirmed_null_invalid_id_empty_method_and_32mib_response() -> None:
+    from unittest import mock
+
+    mock_http = MockHttpClient({("POST", "http://127.0.0.1:8790/api/ai/execute"): (200, {"ok": True})})
+    server = mcp.CgsMcpServer(base_url="http://127.0.0.1:8790", policy="auto_readonly", http_request=mock_http)
+
+    # 1. Explicit arguments.confirmed = null must fail with -32602 rather than falling back to params.confirmed
+    null_arg_resp = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 1001,
+            "method": "tools/call",
+            "params": {
+                "name": "save_artifact",
+                "confirmed": True,
+                "arguments": {"name": "x", "confirmed": None},
+            },
+        }
+    )
+    assert null_arg_resp is not None
+    assert null_arg_resp["error"]["code"] == mcp.JSONRPC_INVALID_PARAMS
+    assert len(mock_http.calls) == 0
+
+    # 2. Invalid JSON-RPC id types (bool, dict, list, NaN) and empty method return -32600
+    for bad_id in (True, False, {"x": 1}, [1, 2], float("nan")):
+        bad_id_resp = server.handle_message({"jsonrpc": "2.0", "id": bad_id, "method": "ping"})
+        assert bad_id_resp is not None
+        assert bad_id_resp["id"] is None
+        assert bad_id_resp["error"]["code"] == mcp.JSONRPC_INVALID_REQUEST
+
+    for valid_id in (None, 0, 42, 1.5, "req-42"):
+        ok_id_resp = server.handle_message({"jsonrpc": "2.0", "id": valid_id, "method": "ping"})
+        assert ok_id_resp == {"jsonrpc": "2.0", "id": valid_id, "result": {}}
+
+    for empty_method in ("", "   "):
+        empty_resp = server.handle_message({"jsonrpc": "2.0", "id": 1002, "method": empty_method})
+        assert empty_resp is not None
+        assert empty_resp["id"] == 1002
+        assert empty_resp["error"]["code"] == mcp.JSONRPC_INVALID_REQUEST
+
+    # 3. 10 MiB valid JSON response succeeds under raised 32 MiB MAX_RESPONSE_BYTES
+    assert mcp.MAX_RESPONSE_BYTES == 32 * 1024 * 1024
+    big_payload = json.dumps({"ok": True, "blob": "a" * (10 * 1024 * 1024)}).encode("utf-8")
+    assert len(big_payload) > 8 * 1024 * 1024
+
+    big_resp = mock.MagicMock()
+    big_resp.__enter__.return_value = big_resp
+    big_resp.status = 200
+    big_resp.headers = {"Content-Type": "application/json"}
+    big_resp.read.return_value = big_payload
+    fake_opener = mock.MagicMock()
+    fake_opener.open.return_value = big_resp
+    with mock.patch("urllib.request.build_opener", return_value=fake_opener):
+        status, body = mcp.default_http_request(
+            "POST",
+            "http://127.0.0.1:8790/api/maps/panel-grid",
+            {"panels": ["nH", "T", "Z", "OVI", "CIV", "HI"], "n_pix": 512},
+            {},
+            5.0,
+        )
+    assert status == 200
+    assert body["ok"] is True
+    assert len(body["blob"]) == 10 * 1024 * 1024
+
+
+def test_agent_plan_and_run_task_id_and_mcp_server_rust_parity() -> None:
+    base = "http://127.0.0.1:8790"
+    mock_http = MockHttpClient(
+        {("POST", f"{base}/api/ai/agent/plan-and-run"): (200, {"ok": True, "status": "completed"})}
+    )
+    server = mcp.CgsMcpServer(base_url=base, policy="auto_readonly", http_request=mock_http)
+
+    plan_props = mcp.BRIDGE_TOOL_SPECS["halosight_agent_plan_and_run"]["input_schema"]["properties"]
+    assert "task_id" in plan_props
+    assert "refresh" in mcp.BRIDGE_TOOL_SPECS["halosight_upstream_dynamics_status"]["input_schema"]["properties"]
+
+    resumed = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 1101,
+            "method": "tools/call",
+            "params": {
+                "name": "halosight_agent_plan_and_run",
+                "arguments": {"goal": "resume paused run", "task_id": "task_42", "confirmed": True},
+            },
+        }
+    )
+    assert resumed is not None and resumed["result"]["isError"] is False
+    assert mock_http.calls[-1][2]["task_id"] == "task_42"
+
+    bad_task = server.handle_message(
+        {
+            "jsonrpc": "2.0",
+            "id": 1102,
+            "method": "tools/call",
+            "params": {
+                "name": "halosight_agent_plan_and_run",
+                "arguments": {"goal": "resume", "task_id": "../bad", "confirmed": True},
+            },
+        }
+    )
+    assert bad_task is not None and bad_task["error"]["code"] == mcp.JSONRPC_INVALID_PARAMS
+
+    # Parity check against crates/cgs-server/src/{lib.rs,ai_workspace.rs}
+    lib_src = (REPO_ROOT / "crates" / "cgs-server" / "src" / "lib.rs").read_text(encoding="utf-8")
+    all_routes = set(re.findall(r'"(/api/[^"]+)"', lib_src))
+    toolkit_routes = [r for r in all_routes if r.startswith("/api/toolkits/")]
+    rust_toolkit_slugs = {r.split("/")[3] for r in toolkit_routes if len(r.split("/")) >= 4}
+
+    assert set(mcp.CANONICAL_TOOLKIT_SLUGS) == rust_toolkit_slugs
+    assert set(mcp.TOOLKIT_STATUS_SUBPATH.keys()).issubset(rust_toolkit_slugs)
+    for slug in mcp.CANONICAL_TOOLKIT_SLUGS:
+        status_sub = mcp.TOOLKIT_STATUS_SUBPATH.get(slug, "status")
+        assert f"/api/toolkits/{slug}/{status_sub}" in all_routes
+        assert f"/api/toolkits/{slug}/run" in all_routes
+
+    ai_src = (REPO_ROOT / "crates" / "cgs-server" / "src" / "ai_workspace.rs").read_text(encoding="utf-8")
+    exec_block = re.search(r"const EXECUTABLE_TOOLS:\s*&\[ExecutableToolMeta\]\s*=\s*&\[(.*?)\];", ai_src, re.DOTALL)
+    assert exec_block is not None
+    rust_exec_names = set(re.findall(r'name:\s*"([^"]+)"', exec_block.group(1)))
+    assert mcp.EXECUTABLE_TOOL_NAMES == rust_exec_names
+
+    bridge_routes = {
+        "/api/ai/tools",
+        "/api/ai/execute",
+        "/api/ai/agent/plan-and-run",
+        "/api/ai/tasks",
+        "/api/ai/tasks/{id}/cancel",
+        "/api/camels/analyze",
+        "/api/camels/export",
+        "/api/obs-archive/catalog",
+        "/api/obs-archive/fetch",
+        "/api/jwst-nebular/presets",
+        "/api/jwst-nebular/analyze",
+        "/api/maps/render",
+        "/api/maps/fits",
+        "/api/maps/panel-grid",
+        "/api/backends/status",
+        "/api/cluster/status",
+        "/api/orchestrator/templates",
+        "/api/yt-workbench/status",
+        "/api/upstream-spec/status",
+        "/api/upstream-rt/status",
+        "/api/upstream-dynamics/status",
+        "/api/upstream-sed/status",
+        "/api/toolkits/pianistpy/run",
+        "/api/toolkits/agama/run",
+    }
+    missing_routes = bridge_routes - all_routes
+    assert not missing_routes, f"MCP bridge routes missing from cgs-server lib.rs: {sorted(missing_routes)}"
+
+
+def test_mcp_packaged_console_entrypoint_and_stdio_smoke() -> None:
+    import tomllib
+
+    pyproject = tomllib.loads((REPO_ROOT / "python" / "cgs_client" / "pyproject.toml").read_text(encoding="utf-8"))
+    scripts_tbl = pyproject["project"].get("scripts", {})
+    assert scripts_tbl.get("halosight-mcp") == "cgs_client.mcp:main"
+
+    payload = (
+        json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "1999-01-01"}})
+        + "\n"
+        + json.dumps({"jsonrpc": "2.0", "id": 2, "method": "ping"})
+        + "\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, str(SCRIPTS_DIR / "cgs_mcp_server.py")],
+        input=payload,
+        text=True,
+        capture_output=True,
+        check=True,
+    )
+    lines = [json.loads(ln) for ln in proc.stdout.strip().splitlines() if ln.strip()]
+    assert len(lines) == 2
+    assert lines[0]["result"]["protocolVersion"] == mcp.MCP_PROTOCOL_VERSION
+    assert lines[1]["result"] == {}

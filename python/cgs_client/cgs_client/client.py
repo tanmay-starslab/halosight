@@ -149,8 +149,9 @@ def _reject_non_finite_json_constant(token: str) -> Any:
     raise ValueError(f"Non-finite JSON constant not allowed: {token}")
 
 
-def _json_dumps_strict(obj: Any) -> str:
-    return json.dumps(obj, allow_nan=False)
+def _json_dumps_strict(obj: Any, **kwargs: Any) -> str:
+    """Serialize to strict RFC-8259 JSON, rejecting NaN/Infinity."""
+    return json.dumps(obj, allow_nan=False, **kwargs)
 
 CANONICAL_TOOLKIT_SLUGS: tuple[str, ...] = (
     "agama",
@@ -281,9 +282,27 @@ def validate_base_url(raw_url: str) -> str:
         )
     if parsed.username is not None or parsed.password is not None:
         raise ValueError("Invalid CGS_URL: embedded credentials are not permitted")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Invalid CGS_URL port: {exc}") from exc
+    if port is not None and not (1 <= port <= 65535):
+        raise ValueError(f"Invalid CGS_URL port {port}: must be in 1..65535")
     if parsed.query or parsed.fragment:
         raise ValueError("Invalid CGS_URL: query strings and fragments are not permitted in base URL")
     return cleaned.rstrip("/")
+
+
+def validate_task_id(task_id: Any) -> str:
+    """Validate that `task_id` is a safe identifier (`[A-Za-z0-9._-]+`, no `..`)."""
+    if (
+        not isinstance(task_id, str)
+        or not task_id
+        or ".." in task_id
+        or not _TASK_ID_RE.fullmatch(task_id)
+    ):
+        raise ValueError(f"Invalid task_id {task_id!r}")
+    return task_id
 
 
 def validate_toolkit_id(toolkit_id: str) -> str:
@@ -310,16 +329,43 @@ class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
         resolved = urllib.parse.urljoin(req.full_url, newurl)
         orig = urllib.parse.urlsplit(req.full_url)
         dest = urllib.parse.urlsplit(resolved)
-        orig_port = orig.port or (443 if orig.scheme.lower() == "https" else 80)
-        dest_port = dest.port or (443 if dest.scheme.lower() == "https" else 80)
-        if dest.scheme.lower() not in ("http", "https") or (
-            dest.scheme.lower(),
-            (dest.hostname or "").lower(),
-            dest_port,
-        ) != (
-            orig.scheme.lower(),
-            (orig.hostname or "").lower(),
-            orig_port,
+        try:
+            orig_raw_port = orig.port
+            dest_raw_port = dest.port
+        except ValueError as exc:
+            raise urllib.error.HTTPError(
+                req.full_url,
+                code,
+                f"Blocked redirect with invalid port: {exc}",
+                headers,
+                fp,
+            ) from exc
+        if (orig_raw_port is not None and not (1 <= orig_raw_port <= 65535)) or (
+            dest_raw_port is not None and not (1 <= dest_raw_port <= 65535)
+        ):
+            raise urllib.error.HTTPError(
+                req.full_url,
+                code,
+                f"Blocked redirect with invalid port in {resolved}",
+                headers,
+                fp,
+            )
+        orig_port = orig_raw_port if orig_raw_port is not None else (443 if orig.scheme.lower() == "https" else 80)
+        dest_port = dest_raw_port if dest_raw_port is not None else (443 if dest.scheme.lower() == "https" else 80)
+        if (
+            dest.scheme.lower() not in ("http", "https")
+            or dest.username is not None
+            or dest.password is not None
+            or (
+                dest.scheme.lower(),
+                (dest.hostname or "").lower(),
+                dest_port,
+            )
+            != (
+                orig.scheme.lower(),
+                (orig.hostname or "").lower(),
+                orig_port,
+            )
         ):
             raise urllib.error.HTTPError(
                 req.full_url,
