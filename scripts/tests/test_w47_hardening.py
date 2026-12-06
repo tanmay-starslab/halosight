@@ -302,3 +302,87 @@ def test_inspect_npz_or_npy_handles_3n_coordinates_and_single_npy(tmp_path: Path
     assert res_npy["format"] == "npy"
     assert res_npy["gas_count"] == 9
     assert res_npy["arrays"]["nh_cm3"]["shape"] == [9]
+
+
+def test_reproduce_paper_benchmarks_validators_and_verify_only_cli(tmp_path: Path) -> None:
+    # 1. Real repository artifacts validate cleanly
+    cff_info = reproduce_paper_benchmarks.validate_citation_cff(reproduce_paper_benchmarks.CITATION_PATH)
+    assert cff_info["valid"] is True
+    assert cff_info["cff_version"] == "1.2.0"
+
+    bib_entries = reproduce_paper_benchmarks.parse_bibtex_entries(reproduce_paper_benchmarks.PAPER_BIB_PATH)
+    assert len(bib_entries) >= 69
+
+    paper_info = reproduce_paper_benchmarks.validate_joss_paper(
+        reproduce_paper_benchmarks.PAPER_MD_PATH,
+        reproduce_paper_benchmarks.PAPER_BIB_PATH,
+    )
+    assert paper_info["valid"] is True
+    assert paper_info["unresolved_citations"] == []
+
+    with mock.patch("sys.argv", ["reproduce_paper_benchmarks.py", "--verify-only"]):
+        assert reproduce_paper_benchmarks.main() == 0
+
+    # 2. Failure paths: invalid YAML, mismatched Cargo.toml version, malformed BibTeX, unresolved cite
+    with pytest.raises(ValueError, match="Tab indentation"):
+        reproduce_paper_benchmarks.validate_yaml_lines("title:\tbad\n", "bad.yml")
+    with pytest.raises(ValueError, match="top-level"):
+        reproduce_paper_benchmarks.validate_yaml_lines("not_a_mapping\n", "bad.yml")
+
+    bad_cff = tmp_path / "CITATION.cff"
+    bad_cff.write_text(
+        reproduce_paper_benchmarks.CITATION_PATH.read_text(encoding="utf-8").replace('version: "0.8.2"', 'version: "0.0.1"'),
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="does not match Cargo.toml"):
+        reproduce_paper_benchmarks.validate_citation_cff(bad_cff)
+
+    dup_bib = tmp_path / "dup.bib"
+    dup_bib.write_text("@article{K1,\n  title={A}\n}\n@article{K1,\n  title={B}\n}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Duplicate BibTeX key"):
+        reproduce_paper_benchmarks.parse_bibtex_entries(dup_bib)
+
+    unbal_bib = tmp_path / "unbal.bib"
+    unbal_bib.write_text("@article{K1,\n  title={A}\n", encoding="utf-8")
+    with pytest.raises(ValueError, match="Unbalanced braces"):
+        reproduce_paper_benchmarks.parse_bibtex_entries(unbal_bib)
+
+    ok_bib = tmp_path / "ok.bib"
+    ok_bib.write_text("@article{Known2026,\n  author={Doe, J.},\n  title={Ok},\n  year={2026}\n}\n", encoding="utf-8")
+    bad_md = tmp_path / "paper.md"
+    bad_md.write_text(
+        "---\ntitle: T\ntags: [a]\nauthors:\n  - name: X\naffiliations:\n  - name: Y\n    index: 1\n"
+        "date: 03 December 2026\nbibliography: paper.bib\n---\n"
+        "# Summary\nSee @Known2026 and @Missing2026.\n# Statement of Need\nBody.\n# References\n",
+        encoding="utf-8",
+    )
+    with pytest.raises(ValueError, match="Missing2026"):
+        reproduce_paper_benchmarks.validate_joss_paper(bad_md, ok_bib)
+
+    # Inline code, fenced code, and emails must not be treated as citations
+    clean_md = tmp_path / "clean.md"
+    clean_md.write_text(
+        "---\ntitle: T\ntags: [a]\nauthors:\n  - name: X\naffiliations:\n  - name: Y\n    index: 1\n"
+        "date: 03 December 2026\nbibliography: paper.bib\n---\n"
+        "# Summary\nSee @Known2026, user@example.com, `@IgnoredInline`, and:\n```\n@IgnoredFence\n```\n"
+        "# Statement of Need\nBody.\n# References\n",
+        encoding="utf-8",
+    )
+    clean_info = reproduce_paper_benchmarks.validate_joss_paper(clean_md, ok_bib)
+    assert clean_info["cited_count"] == 1
+
+    # 3. --verify-only fails when summary JSON is missing or failing
+    missing_summary = tmp_path / "missing_summary.json"
+    with mock.patch.object(reproduce_paper_benchmarks, "SUMMARY_JSON_PATH", missing_summary), mock.patch(
+        "sys.argv", ["reproduce_paper_benchmarks.py", "--verify-only"]
+    ):
+        with pytest.raises(FileNotFoundError):
+            reproduce_paper_benchmarks.main()
+
+    failing_summary = tmp_path / "failing_summary.json"
+    failing_summary.write_text(json.dumps({"all_passed": False, "benchmark_count": 10}), encoding="utf-8")
+    with mock.patch.object(reproduce_paper_benchmarks, "SUMMARY_JSON_PATH", failing_summary), mock.patch(
+        "sys.argv", ["reproduce_paper_benchmarks.py", "--verify-only"]
+    ):
+        with pytest.raises(ValueError, match="incomplete or failing"):
+            reproduce_paper_benchmarks.main()

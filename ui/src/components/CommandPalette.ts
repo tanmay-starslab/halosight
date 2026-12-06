@@ -1,6 +1,6 @@
 import '../styles/palette-card-shell.css';
 import '../styles/command-palette.css';
-import { toServerAssetUrl } from '../api/coreClient';
+import { isTauriRuntime, toServerAssetUrl } from '../api/coreClient';
 import {
   CATALOG_OBJECTS,
   EMISSION_LINES_12,
@@ -2288,7 +2288,11 @@ export class CommandPalette {
         if (this.extraActions.onOpenDocs) {
           this.extraActions.onOpenDocs();
         } else {
-          window.open(toServerAssetUrl('/docs/'), '_blank', 'noopener,noreferrer');
+          window.open(
+            toServerAssetUrl(isTauriRuntime() ? '/docs/?desktop=1' : '/docs/'),
+            '_blank',
+            'noopener,noreferrer',
+          );
         }
       },
     );

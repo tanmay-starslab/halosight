@@ -2568,7 +2568,7 @@ import { COLORBLIND_CMAP_REASON, view3dControlRules, firstExplorerField, gateCon
 import { sfx } from "/portals/cgm/js/uisound.js";
 import { lut as colormapLut } from "/portals/shared/js/colormaps.js";
 import { createAstroSplatStageController } from "/portals/shared/js/astroSplatStageController.js";
-import { createTelemetryTracker } from "/portals/shared/js/studioHostBridge.js";
+import { createTelemetryTracker, compositeStageOverlays } from "/portals/shared/js/studioHostBridge.js";
 import * as svoZoom from "/portals/shared/js/svo_zoom_ladder.js";
 import { attachPicker as attachTwoPointPickerUi, customId as customRayId } from "/portals/shared/js/picker.js";
 import {
@@ -5729,6 +5729,7 @@ let resizeWebGpuOverlayHook = null;
 let attachWebGpuViewerHook = null;
 let scheduleWebGpuRenderHook = null;
 let applyAdaptiveQualityWebGpuHook = null;
+let getWebGpuControllerHook = null;
 let adaptiveQualityReceived = false;
 
 function disposeSvoWireframe3D() {
@@ -9084,40 +9085,21 @@ function capture3dFrameToParent(requestId) {
       return;
     }
     try {
-      // With preserveDrawingBuffer:true on the WebGL2 renderer, the live canvas already holds
-      // the latest rendered frame; avoid re-invoking viewer.drawNow() unless the frame is blank
-      // so capture completes in ~15 ms without triggering a redundant raymarch pass.
-      const bakedCanvas = () =>
+      viewer?.drawNow?.();
+      const baked =
         typeof viewer?.compositePostFxToCanvas === "function"
           ? viewer.compositePostFxToCanvas(canvas)
           : canvas;
-      let capCanvas = bakedCanvas();
-      let dataUrl = capCanvas.toDataURL("image/png");
-      if ((!dataUrl || dataUrl.length < 4096) && viewer?.drawNow) {
-        viewer.drawNow();
-        capCanvas = bakedCanvas();
-        dataUrl = capCanvas.toDataURL("image/png");
-      }
-      if (
-        currentRenderMode !== "clipmap" &&
-        voronoiOverlayCanvas &&
-        voronoiOverlayCanvas.classList.contains("visible") &&
-        voronoiOverlayCanvas.width > 0 &&
-        voronoiOverlayCanvas.height > 0
-      ) {
-        const comp = document.createElement("canvas");
-        comp.width = capCanvas.width;
-        comp.height = capCanvas.height;
-        const cctx = comp.getContext("2d");
-        if (cctx) {
-          cctx.drawImage(capCanvas, 0, 0, comp.width, comp.height);
-          cctx.save();
-          cctx.globalAlpha = getActiveVoronoiOpacity();
-          cctx.drawImage(voronoiOverlayCanvas, 0, 0, comp.width, comp.height);
-          cctx.restore();
-          dataUrl = comp.toDataURL("image/png");
-        }
-      }
+      const capCanvas = compositeStageOverlays(baked, {
+        stageEl,
+        webgpuCtrl: getWebGpuControllerHook?.(),
+        webgpuActive: activeGpuMode === "webgpu",
+        astroSplatCtrl: astroSplatStageController,
+        voronoiCanvas: voronoiOverlayCanvas,
+        voronoiOpacity: getActiveVoronoiOpacity(),
+        includeVoronoi: currentRenderMode !== "clipmap",
+      });
+      const dataUrl = capCanvas.toDataURL("image/png");
       const uWin = viewer?.uniforms?.uWin?.value;
       const fieldRange =
         uWin && Number.isFinite(uWin.x) && Number.isFinite(uWin.y) && uWin.y > uWin.x
@@ -9316,6 +9298,7 @@ function disposeStage() {
   svoZoomSeq++;
   svoZoomAbort?.abort();
   try {
+    getWebGpuControllerHook = null;
     disposeWebGpuHook?.();
   } catch {
     // ignore WebGPU disposal error during navigation
@@ -10035,14 +10018,23 @@ window.addEventListener("message", (ev) => {
       telemetryTracker.notifyUnpaused();
     }
   } else if (msg.type === "cgs-export-png") {
-    const canvas = viewer?.canvas;
-    if (canvas) {
+    const canvas = viewer?.canvas || stageEl?.querySelector("canvas") || null;
+    if (canvas && canvas.width > 0 && canvas.height > 0) {
       try {
-        viewer.drawNow?.();
-        const exportSrc =
-          typeof viewer.compositePostFxToCanvas === "function"
+        viewer?.drawNow?.();
+        const baked =
+          typeof viewer?.compositePostFxToCanvas === "function"
             ? viewer.compositePostFxToCanvas(canvas)
             : canvas;
+        const exportSrc = compositeStageOverlays(baked, {
+          stageEl,
+          webgpuCtrl: getWebGpuControllerHook?.(),
+          webgpuActive: activeGpuMode === "webgpu",
+          astroSplatCtrl: astroSplatStageController,
+          voronoiCanvas: voronoiOverlayCanvas,
+          voronoiOpacity: getActiveVoronoiOpacity(),
+          includeVoronoi: currentRenderMode !== "clipmap",
+        });
         const a = document.createElement("a");
         a.href = exportSrc.toDataURL("image/png");
         a.download = `halosight-3d-${Date.now()}.png`;
@@ -10520,6 +10512,7 @@ var webgpuUsable = false;
     astroSplatStageController.scheduleRender();
   };
   applyAdaptiveQualityWebGpuHook = (q) => webgpuCtrl.setAdaptiveQuality(q);
+  getWebGpuControllerHook = () => webgpuCtrl;
   if (adaptiveQualityReceived) {
     webgpuCtrl.setAdaptiveQuality(adaptiveQualityState);
   }
