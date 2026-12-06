@@ -63,6 +63,7 @@ jobs:
             FLAGS+=(--allow-unsigned)
           fi
           python3 scripts/release_checks.py updater-config --pubkey "${UPDATER_PUBKEY}" "${FLAGS[@]}"
+          python3 scripts/verify_release_readiness.py --base-ref HEAD
           echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
           echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
           echo "allow_unsigned=${ALLOW_UNSIGNED}" >> "$GITHUB_OUTPUT"

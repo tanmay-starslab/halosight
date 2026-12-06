@@ -276,6 +276,8 @@ pub struct RunRtRequest {
     #[serde(default)]
     pub observed_spectrum_text: Option<String>,
     #[serde(default)]
+    pub smart_params: Option<serde_json::Value>,
+    #[serde(default)]
     pub params: GenerateDeckRequest,
 }
 
@@ -377,6 +379,11 @@ type StatusCacheEntry = (
 fn status_cache() -> &'static Mutex<Option<StatusCacheEntry>> {
     static CACHE: OnceLock<Mutex<Option<StatusCacheEntry>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// Clear the cached `GET /api/upstream-rt/status` probe (e.g. after `/api/backends/install`).
+pub async fn invalidate_status_cache() {
+    *status_cache().lock().await = None;
 }
 
 fn validate_finite_range(name: &str, val: f64, lo: f64, hi: f64) -> Result<(), String> {
@@ -506,7 +513,7 @@ async fn read_bounded<R: AsyncRead + Unpin>(
 }
 
 /// `python` is the interpreter and its managed env group (`None`: the default interpreter).
-async fn invoke_rt_worker(
+pub(crate) async fn invoke_rt_worker(
     (python, group): (&str, Option<&str>),
     subcommand: &str,
     stdin_json: Option<&[u8]>,
@@ -1069,6 +1076,7 @@ pub async fn upstream_rt_run_handler(
         "deck_text": final_deck,
         "observed_lines": req.observed_lines,
         "observed_spectrum_text": req.observed_spectrum_text,
+        "smart_params": req.smart_params,
         "params": validated_params,
     });
 
@@ -1336,6 +1344,7 @@ mod tests {
             "params": { "engine": "radmc3d", "inclination_deg": 35.0 }
         });
         let resp = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -1359,5 +1368,46 @@ mod tests {
             .unwrap_or("")
             .contains("Analytical Preview"));
         assert!(!r3d_res.engine_steps.is_empty());
+
+        // 5. Run smart engine with smart_params forwarding
+        let smart_req = serde_json::json!({
+            "engine": "smart",
+            "prefer_upstream": false,
+            "smart_params": {
+                "preset_id": "ceers_obscured_agn",
+                "redshift": 2.4,
+                "n_walkers": 16,
+                "n_steps": 320,
+                "seed": 42,
+                "initial_params": {
+                    "log10_m_star": 10.65,
+                    "log10_sfr": 2.05,
+                    "f_agn": 0.42,
+                    "tau_v": 5.2,
+                    "inclination_deg": 72.0
+                }
+            },
+            "params": { "engine": "smart", "model_name": "ceers_obscured_agn", "redshift": 2.4 }
+        });
+        let smart_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/upstream-rt/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&smart_req).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(smart_resp.status(), StatusCode::OK);
+        let smart_body = axum::body::to_bytes(smart_resp.into_body(), 2 * 1024 * 1024)
+            .await
+            .unwrap();
+        let smart_res: RunRtResponse = serde_json::from_slice(&smart_body).unwrap();
+        assert_eq!(smart_res.engine, "smart");
+        assert_eq!(smart_res.engine_mode, "builtin_preview");
+        assert!(smart_res.deck_text.contains("preset_id: ceers_obscured_agn"));
+        assert!(smart_res.deck_text.contains("n_walkers: 16"));
     }
 }

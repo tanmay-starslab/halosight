@@ -142,12 +142,16 @@ def build_updater_config(
     )
 
 
+REQUIRED_RELEASE_URL_PREFIX = "https://github.com/tanmay-starslab/halosight/releases/download/"
+
+
 def check_release_assets(
     assets_dir: Path,
     *,
     expected_version: str | None = None,
     allow_unsigned: bool = False,
     required_targets: tuple[str, ...] = REQUIRED_UPDATER_TARGETS,
+    expected_url_prefix: str = REQUIRED_RELEASE_URL_PREFIX,
 ) -> str | None:
     """Verify downloaded release assets (including latest.json and .sig files) before publishing."""
     if not assets_dir.is_dir():
@@ -187,8 +191,8 @@ def check_release_assets(
         if not isinstance(entry, dict):
             return f"latest.json platform {plat_key!r} must be an object"
         url = entry.get("url")
-        if not isinstance(url, str) or not url.startswith("https://"):
-            return f"latest.json platform {plat_key!r} must have an https:// url"
+        if not isinstance(url, str) or not url.startswith(expected_url_prefix):
+            return f"latest.json platform {plat_key!r} url must start with {expected_url_prefix!r}"
         sig = entry.get("signature")
         if not isinstance(sig, str):
             return f"latest.json platform {plat_key!r} is missing signature"
@@ -200,8 +204,18 @@ def check_release_assets(
             return f"latest.json platform {plat_key!r} url has no filename: {url!r}"
         if not (assets_dir / asset_name).is_file():
             return f"latest.json references missing asset {asset_name!r} for {plat_key!r}"
-        if not (assets_dir / f"{asset_name}.sig").is_file():
+        sig_path = assets_dir / f"{asset_name}.sig"
+        if not sig_path.is_file():
             return f"missing signature file {asset_name}.sig for {plat_key!r}"
+        try:
+            sig_file_text = sig_path.read_text(encoding="utf-8").strip()
+        except (OSError, UnicodeDecodeError) as exc:
+            return f"unreadable signature file {asset_name}.sig for {plat_key!r}: {exc}"
+        file_sig_err = validate_minisign_signature(sig_file_text)
+        if file_sig_err is not None:
+            return f"signature file {asset_name}.sig for {plat_key!r} invalid: {file_sig_err}"
+        if sig_file_text != sig.strip():
+            return f"signature file {asset_name}.sig does not match latest.json signature for {plat_key!r}"
 
     return None
 

@@ -116,7 +116,7 @@ ENGINE_METADATA: Dict[str, Dict[str, str]] = {
         "kind": "python",
         "deck_filename": "parameters_model.py",
         "format": "python_config",
-        "install_hint": "Install with: pip install git+https://github.com/dnarayanan/powderday.git hyperion",
+        "install_hint": "Install with: pip install git+https://github.com/dnarayanan/powderday.git fsps hyperion",
         "bibtex": (
             "@article{Narayanan2021,\n"
             "  author = {Narayanan, D. and Turk, M. J. and Robitaille, T. and others},\n"
@@ -146,7 +146,7 @@ ENGINE_METADATA: Dict[str, Dict[str, str]] = {
         "kind": "python",
         "deck_filename": "smart_config.yaml",
         "format": "yaml_config",
-        "install_hint": "Download SMART v1.0 archive from https://github.com/ch-var/SMART (not distributed on PyPI).",
+        "install_hint": "No pip package: install SMART from https://github.com/ch-var/SMART (not distributed on PyPI).",
         "bibtex": (
             "@article{Varnava2024,\n"
             "  author = {Varnava, Charalambia and Efstathiou, Andreas},\n"
@@ -236,8 +236,12 @@ def probe_status() -> Dict[str, Any]:
     pyneb_ok, pyneb_ver = _pkg_version("pyneb", ("PyNeb",))
     hyperion_ok, hyperion_ver = _pkg_version("hyperion", ("Hyperion",))
     powderday_ok, powderday_ver = _pkg_version("powderday", ("powderday",))
-    pd_avail = bool(powderday_ok or hyperion_ok)
-    pd_ver = powderday_ver or hyperion_ver
+    pd_avail = bool(powderday_ok)
+    pd_ver = (
+        f"{powderday_ver} + hyperion {hyperion_ver}"
+        if (powderday_ok and hyperion_ok and hyperion_ver)
+        else powderday_ver
+    )
 
     thor_ok, thor_ver = _pkg_version("thor", ("thor",))
     if not thor_ok:
@@ -310,7 +314,7 @@ def probe_status() -> Dict[str, Any]:
             "available": pd_avail,
             "version": pd_ver,
             "executable": Path(sys.executable).name if pd_avail else None,
-            "default_mode": "builtin_preview",  # run() has no Powderday execution path yet
+            "default_mode": "upstream" if pd_avail else "builtin_preview",
             "install_hint": ENGINE_METADATA["powderday"]["install_hint"],
             "deck_filename": ENGINE_METADATA["powderday"]["deck_filename"],
         },
@@ -332,7 +336,7 @@ def probe_status() -> Dict[str, Any]:
             "available": smart_ok,
             "version": smart_ver,
             "executable": Path(sys.executable).name if smart_ok else None,
-            "default_mode": "builtin_preview",  # run() has no SMART execution path yet
+            "default_mode": "upstream" if smart_ok else "builtin_preview",
             "install_hint": ENGINE_METADATA["smart"]["install_hint"],
             "deck_filename": ENGINE_METADATA["smart"]["deck_filename"],
         },
@@ -478,10 +482,12 @@ def _build_reproducible_script(eng: str, p: Dict[str, Any], deck_text: str) -> s
             "subprocess.run(['rascas', 'params_RASCAS.cfg'], check=True)\n"
         )
     if eng == "powderday":
+        master_text = _build_powderday_parameters_master(p)
         return (
             "#!/usr/bin/env python3\n"
             f'"""Launch Powderday / Hyperion RT for {name}."""\n'
             "import subprocess, pathlib\n\n"
+            f"pathlib.Path('parameters_master.py').write_text({master_text!r}, encoding='utf-8')\n"
             f"pathlib.Path('parameters_model.py').write_text({deck_text!r}, encoding='utf-8')\n"
             "subprocess.run(['pd_front_end.py', '.', 'parameters_master', 'parameters_model'], check=True)\n"
         )
@@ -722,21 +728,39 @@ def generate_deck(payload: Dict[str, Any]) -> Dict[str, Any]:
         )
 
     else:  # smart
+        smart_p = payload.get("smart_params") if isinstance(payload.get("smart_params"), dict) else {}
+        init_p = smart_p.get("initial_params") if isinstance(smart_p.get("initial_params"), dict) else {}
+        preset_id = str(smart_p.get("preset_id") or name)
+        z_val = float(smart_p.get("redshift", p["redshift"]))
+        n_walkers = int(smart_p.get("n_walkers", 16))
+        n_steps = int(smart_p.get("n_steps", 320))
+        seed = int(smart_p.get("seed", 42))
+        tau_v = float(init_p.get("tau_v", p["tau_dust"]))
+        inc_deg = float(init_p.get("inclination_deg", p["inclination_deg"]))
+        log_mstar = float(init_p.get("log10_m_star", 10.65))
+        log_sfr = float(init_p.get("log10_sfr", 2.05))
+        f_agn = float(init_p.get("f_agn", 0.42))
+        phot_list = smart_p.get("photometry") if isinstance(smart_p.get("photometry"), list) else []
         deck_text = (
-            f"# HaloSight Phase B3 Reproducible SMART Config ({name})\n"
+            f"# HaloSight Reproducible SMART RT-SED Config ({preset_id})\n"
             f"model_name: {name}\n"
-            f"redshift: {p['redshift']:.4f}\n"
-            f"radiation_field: {p['radiation_field']}\n"
-            f"inclination_deg: {p['inclination_deg']:.2f}\n"
-            f"log_u: {p['log_u']:.3f}\n"
-            f"log_z_solar: {p['log_z_solar']:.3f}\n"
-            f"tau_dust: {p['tau_dust']:.4f}\n"
-            f"dust_to_gas_ratio: {p['dust_to_gas_ratio']:.5f}\n"
-            f"temperature_k: {p['temperature_k']:.2f}\n"
+            f"preset_id: {preset_id}\n"
+            f"redshift: {z_val:.4f}\n"
+            f"initial_params:\n"
+            f"  log10_m_star: {log_mstar:.4f}\n"
+            f"  log10_sfr: {log_sfr:.4f}\n"
+            f"  f_agn: {f_agn:.4f}\n"
+            f"  tau_v: {tau_v:.4f}\n"
+            f"  inclination_deg: {inc_deg:.2f}\n"
+            f"mcmc:\n"
+            f"  n_walkers: {n_walkers}\n"
+            f"  n_steps: {n_steps}\n"
+            f"  seed: {seed}\n"
+            f"n_photometry_bands: {len(phot_list)}\n"
             "wavelength_grid_um:\n"
-            "  min: 0.1\n"
-            "  max: 1000.0\n"
-            "  n_points: 100\n"
+            "  min: 0.09\n"
+            "  max: 2500.0\n"
+            "  n_points: 160\n"
         )
 
     repro_script = _build_reproducible_script(eng, p, deck_text)
@@ -1310,6 +1334,132 @@ def _try_run_real_pyneb(
     return str(ver), rows, msg, diag_info
 
 
+def _build_powderday_parameters_master(p: Dict[str, Any]) -> str:
+    """Build a canonical Powderday parameters_master.py paired with parameters_model.py."""
+    z = float(p.get("redshift", 0.5))
+    dgr = float(p.get("dust_to_gas_ratio", 0.01))
+    n_phot = int(p.get("n_photons", 50000))
+    return (
+        "# Generated by HaloSight Upstream RT Workbench (Powderday master parameters)\n"
+        "SED = True\n"
+        "IMAGING = False\n"
+        "add_neb_emission = True\n"
+        "add_agb_dust_model = True\n"
+        f"dust_to_gas_ratio = {dgr:.6g}\n"
+        f"n_photons_initial = {n_phot}\n"
+        f"n_photons_imaging = {n_phot}\n"
+        f"n_photons_raytracing_sources = {n_phot}\n"
+        f"n_photons_raytracing_dust = {n_phot}\n"
+        f"TCMB = {2.7255 * (1.0 + max(0.0, z)):.4f}\n"
+    )
+
+
+def _normalize_powderday_sed_rows(
+    wavelengths_um: Any, fluxes: Any
+) -> List[Dict[str, Any]]:
+    """Convert wavelength [um] and SED flux/luminosity arrays into emergent_spectrum rows."""
+    pairs: List[Tuple[float, float]] = []
+    for lam_raw, flux_raw in zip(wavelengths_um, fluxes):
+        lam = float(lam_raw)
+        val = max(float(flux_raw), 0.0)
+        if lam > 0.0 and math.isfinite(lam) and math.isfinite(val):
+            pairs.append((lam, val))
+    if not pairs:
+        return []
+    peak = max((v for _, v in pairs), default=1.0) or 1.0
+    return [
+        {
+            "coord": round(lam, 5),
+            "coord_unit": "um",
+            "flux_intrinsic": round(val / peak, 6),
+            "flux_emergent": round(val / peak, 6),
+        }
+        for lam, val in pairs
+    ]
+
+
+def _try_run_real_powderday(
+    p: Dict[str, Any],
+    deck_text: str,
+    observed_spectrum_text: Optional[str] = None,
+) -> Optional[Tuple[str, List[Dict[str, Any]], str, Dict[str, Any]]]:
+    """Run real upstream Powderday / Hyperion when installed and executable."""
+    powderday_ok, powderday_ver = _pkg_version("powderday", ("powderday",))
+    if not powderday_ok:
+        return None
+
+    with tempfile.TemporaryDirectory(prefix="halosight_powderday_") as tmpdir:
+        tmp = Path(tmpdir)
+        master_path = tmp / "parameters_master.py"
+        model_path = tmp / "parameters_model.py"
+        master_path.write_text(_build_powderday_parameters_master(p), encoding="utf-8")
+        model_path.write_text(deck_text, encoding="utf-8")
+
+        # Case A: Direct Python callable exposed by powderday (e.g., run_sed / sed_gen)
+        try:
+            pd_mod = importlib.import_module("powderday")
+            ver = str(getattr(pd_mod, "__version__", powderday_ver or "installed"))
+            run_fn = getattr(pd_mod, "run_sed", None)
+            if callable(run_fn):
+                res = run_fn(
+                    str(tmp),
+                    master_file="parameters_master",
+                    model_file="parameters_model",
+                    params=p,
+                )
+                if isinstance(res, dict) and "wavelength_um" in res and "flux" in res:
+                    rows = _normalize_powderday_sed_rows(res["wavelength_um"], res["flux"])
+                    if rows:
+                        diag = {
+                            "n_sed_points": len(rows),
+                            "dust_to_gas_ratio": p["dust_to_gas_ratio"],
+                            "inclination_deg": p["inclination_deg"],
+                            "redshift": p["redshift"],
+                        }
+                        return ver, rows, f"Powderday {ver} produced {len(rows)} SED points.", diag
+        except Exception:
+            pass
+
+        # Case B: Invoke pd_front_end.py CLI when available on PATH and parse rtout.sed via hyperion
+        pd_cli_ok, pd_cli_full, _ = _find_binary(("pd_front_end.py",), env_var="POWDERDAY_EXE")
+        if pd_cli_ok and pd_cli_full:
+            try:
+                proc = subprocess.run(
+                    [sys.executable, pd_cli_full, ".", "parameters_master", "parameters_model"],
+                    cwd=str(tmp),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=18.0,
+                    check=False,
+                    text=True,
+                )
+                sed_files = sorted(tmp.glob("*.sed")) + sorted(tmp.glob("rtout*.rtout"))
+                if proc.returncode == 0 and sed_files:
+                    hyp_ok, _ = _pkg_version("hyperion", ("Hyperion",))
+                    if hyp_ok:
+                        hyp_model = importlib.import_module("hyperion.model")
+                        mo = hyp_model.ModelOutput(str(sed_files[0]))
+                        sed_obj = mo.get_sed(inclination=0, aperture=-1)
+                        rows = _normalize_powderday_sed_rows(
+                            getattr(sed_obj, "wav", []), getattr(sed_obj, "val", [])
+                        )
+                        if rows:
+                            ver = str(powderday_ver or "installed")
+                            diag = {
+                                "n_sed_points": len(rows),
+                                "dust_to_gas_ratio": p["dust_to_gas_ratio"],
+                                "inclination_deg": p["inclination_deg"],
+                                "redshift": p["redshift"],
+                            }
+                            tail = (proc.stdout + "\n" + proc.stderr).strip()[-400:]
+                            return ver, rows, tail or f"pd_front_end.py produced {len(rows)} SED points.", diag
+            except Exception:
+                pass
+
+    return None
+
+
 def _parse_radmc3d_spectrum_rows(spec_arr: Any) -> List[Dict[str, Any]]:
     """Normalize radmc3dPy.analyze.readSpectrum array (shape [N, 2]: lam_um, f_nu) to emergent_spectrum rows."""
     pairs = []
@@ -1630,6 +1780,98 @@ def handle_upload_input(payload: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _run_upstream_smart(
+    params: Dict[str, Any],
+    smart_params: Optional[Dict[str, Any]],
+    deck_text: str,
+) -> Optional[Tuple[str, List[Dict[str, Any]], str, Dict[str, Any]]]:
+    """Invoke locally installed ch-var/SMART package on validated SED/MCMC parameters."""
+    smart_mod = None
+    smart_ver = "installed"
+    for mod_name in ("SMART", "smart"):
+        ok, ver = _pkg_version(mod_name, ("smart-astro", "smart", "SMART"))
+        if ok:
+            try:
+                smart_mod = importlib.import_module(mod_name)
+                smart_ver = str(getattr(smart_mod, "__version__", None) or ver or "installed")
+                break
+            except Exception:
+                smart_mod = None
+    if smart_mod is None:
+        return None
+
+    cfg: Dict[str, Any] = {
+        "preset_id": (smart_params or {}).get("preset_id") or params.get("model_name", "smart_run"),
+        "redshift": float((smart_params or {}).get("redshift", params.get("redshift", 2.4))),
+        "initial_params": (smart_params or {}).get("initial_params") or {},
+        "photometry": (smart_params or {}).get("photometry") or [],
+        "n_walkers": int((smart_params or {}).get("n_walkers", 16)),
+        "n_steps": int((smart_params or {}).get("n_steps", 320)),
+        "burn_in_frac": float((smart_params or {}).get("burn_in_frac", 0.35)),
+        "seed": int((smart_params or {}).get("seed", 42)),
+        "deck_text": deck_text,
+    }
+
+    raw_out: Any = None
+    for fn_name in ("run_sed_fit", "run_fit", "fit_sed", "fit", "run"):
+        fn = getattr(smart_mod, fn_name, None)
+        if callable(fn):
+            raw_out = fn(cfg)
+            break
+    if raw_out is None:
+        return None
+
+    spectrum_pts: List[Dict[str, Any]] = []
+    if isinstance(raw_out, dict):
+        raw_spec = raw_out.get("sed_curve") or raw_out.get("emergent_spectrum") or raw_out.get("spectrum")
+        if isinstance(raw_spec, list):
+            for pt in raw_spec[:512]:
+                if not isinstance(pt, dict):
+                    continue
+                coord = pt.get("wavelength_obs_um", pt.get("wavelength_um", pt.get("coord")))
+                flux_em = pt.get("total_ujy", pt.get("flux_emergent", pt.get("flux_ujy")))
+                flux_in = pt.get("flux_intrinsic", flux_em)
+                if coord is None or flux_em is None:
+                    continue
+                cf = float(coord)
+                ef = float(flux_em)
+                inf = float(flux_in) if flux_in is not None else ef
+                if math.isfinite(cf) and math.isfinite(ef) and math.isfinite(inf):
+                    spectrum_pts.append(
+                        {
+                            "coord": cf,
+                            "coord_unit": "um",
+                            "flux_intrinsic": inf,
+                            "flux_emergent": ef,
+                        }
+                    )
+
+    if not spectrum_pts:
+        return None
+
+    diag: Dict[str, Any] = {
+        "engine": "smart",
+        "upstream_version": smart_ver,
+        "preset_id": cfg["preset_id"],
+        "redshift": cfg["redshift"],
+        "n_walkers": cfg["n_walkers"],
+        "n_steps": cfg["n_steps"],
+        "n_photometry_bands": len(cfg["photometry"]),
+        "n_sed_points": len(spectrum_pts),
+    }
+    if isinstance(raw_out, dict):
+        if isinstance(raw_out.get("best_fit"), dict):
+            diag["best_fit"] = raw_out["best_fit"]
+        if isinstance(raw_out.get("diagnostics"), dict):
+            diag["upstream_diagnostics"] = raw_out["diagnostics"]
+
+    stdout_tail = (
+        f"Executed upstream SMART ({smart_ver}) for preset={cfg['preset_id']} "
+        f"at z={cfg['redshift']:.4f} ({len(spectrum_pts)} SED points)."
+    )
+    return smart_ver, spectrum_pts, stdout_tail, diag
+
+
 def run_pipeline(payload: Dict[str, Any]) -> Dict[str, Any]:
     """Run upstream RT/photoionization engine or deterministic analytical preview."""
     t0 = time.monotonic()
@@ -1647,7 +1889,11 @@ def run_pipeline(payload: Dict[str, Any]) -> Dict[str, Any]:
         else None
     )
 
-    deck_bundle = generate_deck(p)
+    smart_params = payload.get("smart_params") if isinstance(payload.get("smart_params"), dict) else None
+    deck_input = dict(p)
+    if smart_params is not None:
+        deck_input["smart_params"] = smart_params
+    deck_bundle = generate_deck(deck_input)
     deck_text = payload.get("deck_text")
     custom_deck_provided = isinstance(deck_text, str) and bool(deck_text.strip())
     if custom_deck_provided:
@@ -1769,7 +2015,54 @@ def run_pipeline(payload: Dict[str, Any]) -> Dict[str, Any]:
                         "local binary returned no emergent spectrum without AMR domain dump; "
                         "computed Analytical Preview (HaloSight built-in)."
                     )
-        elif eng in ("powderday", "thor", "smart"):
+        elif eng == "powderday":
+            res_pd = _try_run_real_powderday(p, deck_text, observed_spectrum_text=observed_spectrum_text)
+            if res_pd is not None:
+                upstream_version, pd_spec, stdout_tail, pd_diag = res_pd
+                emergent_spectrum = pd_spec
+                diagnostics = pd_diag
+                _set_step("emergent_spectrum", "powderday", upstream_version)
+                engine_mode = "upstream"
+                provenance_note = (
+                    f"Executed local Powderday ({upstream_version}) radiative transfer on validated "
+                    "parameters_master.py and parameters_model.py."
+                )
+            else:
+                pd_ok, pd_ver = _pkg_version("powderday", ("powderday",))
+                if pd_ok:
+                    upstream_version = pd_ver or "installed"
+                    provenance_note = (
+                        f"Detected local Powderday ({upstream_version}) without a runnable hydro snapshot / SED output; "
+                        "validated parameters_master.py + parameters_model.py and computed Analytical Preview (HaloSight built-in)."
+                    )
+        elif eng == "smart":
+            smart_res = None
+            smart_err: Optional[str] = None
+            try:
+                smart_res = _run_upstream_smart(p, smart_params, deck_text)
+            except Exception as exc:
+                smart_err = str(exc)
+            if smart_res is not None:
+                upstream_version, smart_spec, stdout_tail, diagnostics = smart_res
+                emergent_spectrum = smart_spec
+                _set_step("emergent_spectrum", "smart", upstream_version)
+                engine_mode = "upstream"
+                provenance_note = f"Executed local SMART ({upstream_version}) on validated SED/MCMC parameters."
+            else:
+                st = probe_status()
+                eng_st = next((e for e in st["engines"] if e["id"] == "smart"), None)
+                if eng_st and eng_st["available"]:
+                    upstream_version = eng_st.get("version") or "installed"
+                    reason = (
+                        f"upstream call raised: {smart_err}"
+                        if smart_err
+                        else "no compatible callable SED-fit entrypoint found in installed SMART module"
+                    )
+                    provenance_note = (
+                        f"Detected local SMART ({upstream_version}) but {reason}; "
+                        "fell back to Analytical Preview (HaloSight built-in)."
+                    )
+        elif eng == "thor":
             st = probe_status()
             eng_st = next((e for e in st["engines"] if e["id"] == eng), None)
             if eng_st and eng_st["available"]:

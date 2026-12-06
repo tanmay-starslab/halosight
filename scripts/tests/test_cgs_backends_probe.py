@@ -88,6 +88,11 @@ def test_catalog_covers_all_46_canonical_toolkits_and_core_packages() -> None:
     assert cloudy_spec.kind == "binary"
     assert "cloudy" in cloudy_spec.binary_names
 
+    smart_spec = next(s for s in probe.BACKEND_CATALOG if s.id == "smart")
+    assert smart_spec.install_cmd.startswith("No pip package:")
+    assert "https://github.com/ch-var/SMART" in smart_spec.install_cmd
+    assert "pip install smart-astro" not in smart_spec.install_cmd
+
     rascas_spec = next(s for s in probe.BACKEND_CATALOG if s.id == "rascas")
     assert rascas_spec.kind == "binary"
     assert "rascas" in rascas_spec.binary_names
@@ -169,7 +174,7 @@ def test_cli_main_emits_valid_json(capsys: pytest.CaptureFixture[str]) -> None:
     ("rbcodes", "pip install git+https://github.com/rongmon/rbcodes.git"),
     ("cigale", "pip install git+https://gitlab.lam.fr/cigale/cigale.git"),
     ("radex", "pip install pythonradex"),
-    ("powderday", "pip install git+https://github.com/dnarayanan/powderday.git"),
+    ("powderday", "pip install git+https://github.com/dnarayanan/powderday.git fsps hyperion"),
 ])
 def test_install_cmds_point_at_real_sources(pkg_id: str, expected: str) -> None:
     spec = next(s for s in probe.BACKEND_CATALOG if s.id == pkg_id)

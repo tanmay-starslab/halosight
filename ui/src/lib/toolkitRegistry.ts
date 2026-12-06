@@ -951,7 +951,7 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     upstreamImportProbe: 'powderday',
     minUpstreamVersion: '0.2.0',
     supportedInputExtensions: ['.hdf5', '.h5', '.fits', '.dat', '.csv'],
-    installCmd: 'pip install git+https://github.com/dnarayanan/powderday.git fsps',
+    installCmd: 'pip install git+https://github.com/dnarayanan/powderday.git fsps hyperion',
     canonicalDeckFilename: 'run_powderday_firefly.py',
     supportsPopout: true,
     deepLinkLabId: 'powderday',
@@ -1581,7 +1581,7 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     upstreamImportProbe: 'smart',
     minUpstreamVersion: '1.0.0',
     supportedInputExtensions: ['.fits', '.dat', '.csv'],
-    installCmd: 'pip install git+https://github.com/ch-var/SMART.git emcee astropy',
+    installCmd: 'No pip package: install SMART from https://github.com/ch-var/SMART (not distributed on PyPI)',
     canonicalDeckFilename: 'run_smart.py',
     supportsPopout: true,
     deepLinkLabId: 'smart',
@@ -2113,7 +2113,8 @@ export function generateCanonicalDeckPreview(
         `from cgs_client import CgsClient`,
         `client = CgsClient("http://127.0.0.1:8790")`,
         `res = client.run_smart(preset_id="ceers_obscured_agn", redshift=${z.toFixed(4)}, n_walkers=16, n_steps=320, seed=42)`,
-        `print("logM* =", res["posterior"]["log10_m_star"]["median"], "f_AGN =", res["posterior"]["f_agn"]["median"])`,
+        `post = {p["name"]: p["p50"] for p in res["posteriors"]}`,
+        `print("logM* =", post["log10_m_star"], "f_AGN =", post["f_agn"])`,
       ].join('\n');
 
     case 'thor':
@@ -2365,10 +2366,16 @@ export function generateCanonicalDeckPreview(
         `# ${deckHeaderName} (HaloSight Dual-Engine Bridge: fkeruzore/halox + JAX)`,
         `import jax`,
         `import jax.numpy as jnp`,
-        `from halox import hmf as hx_hmf`,
+        `import jax_cosmo as jc`,
+        `from halox import bias as hx_bias, hmf as hx_hmf`,
         `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
-        `masses = jnp.logspace(10.0, 15.5, 64)`,
-        `jac_s8 = jax.jacfwd(lambda s8: jnp.log(hx_hmf.dn_dlnm(masses, z=${z.toFixed(4)}, sigma8=s8)))(0.8111)`,
+        `masses = jnp.logspace(10.0, 15.5, 64)  # [h^-1 Msun]`,
+        `def log_dn_dlnm(s8):`,
+        `    cosmo = jc.Cosmology(Omega_c=0.2660, Omega_b=0.0493, Omega_k=0.0, h=0.6736, n_s=0.9649, sigma8=s8, w0=-1.0, wa=0.0)`,
+        `    return jnp.log(hx_hmf.tinker08_mass_function(masses, ${z.toFixed(4)}, cosmo, delta_c=200.0))`,
+        `jac_s8 = jax.jacfwd(log_dn_dlnm)(0.8111)`,
+        `cosmo0 = jc.Cosmology(Omega_c=0.2660, Omega_b=0.0493, Omega_k=0.0, h=0.6736, n_s=0.9649, sigma8=0.8111, w0=-1.0, wa=0.0)`,
+        `bias_t10 = hx_bias.tinker10_bias(masses, ${z.toFixed(4)}, cosmo0, delta_c=200.0)`,
       ].join('\n');
 
     case 'dsps':
