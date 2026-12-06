@@ -1,6 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use cgs_core::GasSnapshot;
+use cgs_server::ai_workspace::{
+    start_openrouter_oauth_loopback, OpenRouterLoopbackCallback, OpenRouterLoopbackCancel,
+    OpenRouterLoopbackWaiter,
+};
 use cgs_server::{build_router, default_cache_dir, AppState};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -406,6 +410,99 @@ fn get_embedded_server_config(
     state: tauri::State<'_, EmbeddedServerState>,
 ) -> Result<EmbeddedServerConfig, String> {
     read_embedded_server_config(&state.status)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+struct OpenRouterOAuthListenerStart {
+    listener_id: String,
+    callback_url: String,
+}
+
+#[derive(Default)]
+struct OpenRouterOAuthState {
+    waiter: Arc<Mutex<Option<(String, OpenRouterLoopbackWaiter)>>>,
+    cancel: Arc<Mutex<Option<(String, OpenRouterLoopbackCancel)>>>,
+}
+
+fn cancel_openrouter_oauth_slot(
+    waiter_slot: &Arc<Mutex<Option<(String, OpenRouterLoopbackWaiter)>>>,
+    cancel_slot: &Arc<Mutex<Option<(String, OpenRouterLoopbackCancel)>>>,
+    expected_id: Option<&str>,
+) {
+    if let Ok(mut guard) = waiter_slot.lock() {
+        if expected_id.is_none_or(|id| guard.as_ref().is_some_and(|(cur, _)| cur == id)) {
+            let _ = guard.take();
+        }
+    }
+    if let Ok(mut guard) = cancel_slot.lock() {
+        if expected_id.is_none_or(|id| guard.as_ref().is_some_and(|(cur, _)| cur == id)) {
+            if let Some((_, mut handle)) = guard.take() {
+                handle.cancel();
+            }
+        }
+    }
+}
+
+#[tauri::command]
+async fn start_openrouter_oauth_listener(
+    state: tauri::State<'_, OpenRouterOAuthState>,
+) -> Result<OpenRouterOAuthListenerStart, String> {
+    cancel_openrouter_oauth_slot(&state.waiter, &state.cancel, None);
+    let listener_id = generate_launch_token()?;
+    let started = start_openrouter_oauth_loopback(Duration::from_secs(300)).await?;
+    {
+        let mut guard = state
+            .waiter
+            .lock()
+            .map_err(|_| "OpenRouter OAuth waiter lock poisoned".to_string())?;
+        *guard = Some((listener_id.clone(), started.waiter));
+    }
+    {
+        let mut guard = state
+            .cancel
+            .lock()
+            .map_err(|_| "OpenRouter OAuth cancel lock poisoned".to_string())?;
+        *guard = Some((listener_id.clone(), started.cancel));
+    }
+    Ok(OpenRouterOAuthListenerStart {
+        listener_id,
+        callback_url: started.callback_url,
+    })
+}
+
+#[tauri::command]
+async fn await_openrouter_oauth_callback(
+    state: tauri::State<'_, OpenRouterOAuthState>,
+    listener_id: String,
+) -> Result<OpenRouterLoopbackCallback, String> {
+    let waiter = {
+        let mut guard = state
+            .waiter
+            .lock()
+            .map_err(|_| "OpenRouter OAuth waiter lock poisoned".to_string())?;
+        if guard.as_ref().is_some_and(|(id, _)| id == &listener_id) {
+            guard.take().map(|(_, w)| w)
+        } else {
+            None
+        }
+    }
+    .ok_or_else(|| "No active OpenRouter OAuth listener matches listener_id".to_string())?;
+
+    let res = waiter.wait().await;
+    if let Ok(mut guard) = state.cancel.lock() {
+        if guard.as_ref().is_some_and(|(id, _)| id == &listener_id) {
+            let _ = guard.take();
+        }
+    }
+    res
+}
+
+#[tauri::command]
+fn cancel_openrouter_oauth_listener(
+    state: tauri::State<'_, OpenRouterOAuthState>,
+    listener_id: Option<String>,
+) {
+    cancel_openrouter_oauth_slot(&state.waiter, &state.cancel, listener_id.as_deref());
 }
 
 const DESKTOP_UPDATE_CHECK_TIMEOUT: Duration = Duration::from_secs(15);
@@ -823,11 +920,15 @@ fn main() {
     let server_status_slot: Arc<Mutex<EmbeddedServerStatus>> =
         Arc::new(Mutex::new(EmbeddedServerStatus::Starting));
     let server_status_for_setup = Arc::clone(&server_status_slot);
+    let oauth_state = OpenRouterOAuthState::default();
+    let oauth_waiter_for_exit = Arc::clone(&oauth_state.waiter);
+    let oauth_cancel_for_exit = Arc::clone(&oauth_state.cancel);
 
     let app = tauri::Builder::default()
         .manage(EmbeddedServerState {
             status: server_status_slot,
         })
+        .manage(oauth_state)
         .manage(UpdateInstallState {
             in_flight: Arc::new(AtomicBool::new(false)),
         })
@@ -859,6 +960,9 @@ fn main() {
     let app = app
         .invoke_handler(tauri::generate_handler![
             get_embedded_server_config,
+            start_openrouter_oauth_listener,
+            await_openrouter_oauth_callback,
+            cancel_openrouter_oauth_listener,
             desktop_update_check,
             desktop_update_install
         ])
@@ -924,6 +1028,7 @@ fn main() {
 
     app.run(move |_app_handle, event| {
         if let RunEvent::Exit = event {
+            cancel_openrouter_oauth_slot(&oauth_waiter_for_exit, &oauth_cancel_for_exit, None);
             if let Ok(mut guard) = server_handle_slot.lock() {
                 if let Some(mut handle) = guard.take() {
                     handle.shutdown();
@@ -1239,8 +1344,31 @@ mod tests {
         assert!(!allowed("javascript:alert(1)"));
     }
 
+    #[test]
+    fn test_cancel_openrouter_oauth_slot_respects_expected_id() {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        rt.block_on(async {
+            let started = start_openrouter_oauth_loopback(Duration::from_secs(10))
+                .await
+                .expect("loopback listener");
+            let state = OpenRouterOAuthState::default();
+            *state.waiter.lock().unwrap() = Some(("id-1".to_string(), started.waiter));
+            *state.cancel.lock().unwrap() = Some(("id-1".to_string(), started.cancel));
+
+            // Mismatched ID leaves active listener untouched
+            cancel_openrouter_oauth_slot(&state.waiter, &state.cancel, Some("id-other"));
+            assert!(state.waiter.lock().unwrap().is_some());
+            assert!(state.cancel.lock().unwrap().is_some());
+
+            // Matching ID cancels and clears both slots
+            cancel_openrouter_oauth_slot(&state.waiter, &state.cancel, Some("id-1"));
+            assert!(state.waiter.lock().unwrap().is_none());
+            assert!(state.cancel.lock().unwrap().is_none());
+        });
+    }
+
     /// The main window gets native events, https links, and explicit custom command permissions;
-    /// pop-out windows only get embedded server config (never updater commands) and no core:default.
+    /// pop-out windows only get embedded server config (never updater or OAuth commands) and no core:default.
     #[test]
     fn test_capability_is_least_privilege() {
         let cap: serde_json::Value =
@@ -1254,7 +1382,10 @@ mod tests {
                 { "identifier": "opener:allow-open-url", "allow": [{ "url": "https://*" }] },
                 "allow-get-embedded-server-config",
                 "allow-desktop-update-check",
-                "allow-desktop-update-install"
+                "allow-desktop-update-install",
+                "allow-start-openrouter-oauth-listener",
+                "allow-await-openrouter-oauth-callback",
+                "allow-cancel-openrouter-oauth-listener"
             ])
         );
 

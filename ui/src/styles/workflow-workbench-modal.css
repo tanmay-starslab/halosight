@@ -405,6 +405,14 @@
   scrollbar-width: thin;
 }
 
+.wf-flow-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex: 1 1 0;
+  min-width: 0;
+}
+
 .wf-step-node {
   display: inline-flex;
   align-items: center;

@@ -20,7 +20,7 @@ const DEFAULTS: StandaloneTooltipSettings = {
   tooltipsEnabled: true,
   tooltipDelayMs: 350,
   tooltipShowShortcuts: true,
-  tooltipShowPhysics: true,
+  tooltipShowPhysics: false,
   tooltipShowDetails: false,
   reducedMotion: false,
   mathTypography: 'latex',

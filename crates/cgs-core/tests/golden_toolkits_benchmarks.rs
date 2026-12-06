@@ -1201,11 +1201,51 @@ fn toolkit_17_galfit_sersic_recovery_and_statmorph_morphology() {
 }
 
 // ============================================================================
-// 18. cloudy_toolkit — Photoionization, cooling balance & ion-sum bounds
+// 18. TRIDENT-YT — Multi-Code Light-Ray, Voigt Spectrum & Bandpass Gating
 // ============================================================================
 
 #[test]
-fn toolkit_18_cloudy_photoionization_cooling_and_conservation() {
+fn toolkit_18_trident_yt_impact_scaling_and_bandpass_gating() {
+    use cgs_core::trident_yt_toolkit::{run_trident_yt_toolkit, InstrumentLsf, TridentYtRequest};
+
+    let req_inner = TridentYtRequest {
+        impact_param_kpc: 25.0,
+        redshift: 0.1,
+        instrument: InstrumentLsf::CosG130M,
+        ..TridentYtRequest::default()
+    };
+    let req_outer = TridentYtRequest {
+        impact_param_kpc: 180.0,
+        redshift: 0.1,
+        instrument: InstrumentLsf::CosG130M,
+        ..TridentYtRequest::default()
+    };
+
+    let inner = run_trident_yt_toolkit(&req_inner).expect("trident-yt inner sightline");
+    let outer = run_trident_yt_toolkit(&req_outer).expect("trident-yt outer sightline");
+
+    assert_finite("trident_yt inner ray_length_kpc", inner.ray_length_kpc);
+    assert_finite("trident_yt inner b_over_r200", inner.b_over_r200);
+    assert_eq!(inner.ray_samples.len(), 128);
+    assert_eq!(inner.spectrum.velocity_kms.len(), 361);
+
+    let hi_inner = inner.ion_summaries.iter().find(|i| i.ion == "H I").unwrap();
+    let hi_outer = outer.ion_summaries.iter().find(|i| i.ion == "H I").unwrap();
+    assert!(hi_inner.in_instrument_band, "z=0.1 H I must be in COS-G130M band");
+    assert!(
+        hi_inner.log_n_cm2 > hi_outer.log_n_cm2,
+        "Inner CGM sightline (b=25 kpc, logN={}) must have higher H I column than outer (b=180 kpc, logN={})",
+        hi_inner.log_n_cm2,
+        hi_outer.log_n_cm2
+    );
+}
+
+// ============================================================================
+// 19. cloudy_toolkit — Photoionization, cooling balance & ion-sum bounds
+// ============================================================================
+
+#[test]
+fn toolkit_19_cloudy_photoionization_cooling_and_conservation() {
     use cgs_core::cloudy_toolkit::{
         cloudy_presets, run_cloudy_toolkit, CloudySedKind, CloudyToolkitRequest,
     };

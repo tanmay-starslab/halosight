@@ -1,7 +1,7 @@
 import { hashSeed } from '../utils/sharedHelpers';
 import { resolveSnapshotSuiteLabel } from '../utils/simCodeLabels';
 import { parseSpiceAbsorbers, type SpiceAbsorber } from '../lib/spiceAbsorbers';
-import { APP_VERSION, EMISSION_LINE_MAP, FIELD_MAP, IONS_16 } from '../data/catalog';
+import { APP_VERSION, EMISSION_LINE_MAP, EMISSION_LINES_12, FIELD_MAP, IONS_16 } from '../data/catalog';
 import { volumeDecodeClient } from '../workers/volumeDecodeClient';
 import { getIonAtomicLine, snrPerPixel } from '../lib/kinematics';
 import { BINARY_ACCEPT, isNumericArray, readPayload } from './binaryPayload';
@@ -462,6 +462,62 @@ export async function desktopUpdateInstall(): Promise<void> {
   await invoke<void>('desktop_update_install');
 }
 
+export function hasTauriBridge(): boolean {
+  return tauriInvoke() !== null;
+}
+
+export interface DesktopOpenRouterListenerStart {
+  listener_id: string;
+  callback_url: string;
+}
+
+export interface DesktopOpenRouterCallbackResult {
+  code?: string | null;
+  state?: string | null;
+  error?: string | null;
+  error_description?: string | null;
+}
+
+/** Open an `https://` URL in the OS system browser via Tauri's opener plugin. */
+export async function openExternalHttpsUrl(rawUrl: string): Promise<void> {
+  const invoke = tauriInvoke();
+  if (!invoke) {
+    throw new Error('Desktop external browser bridge is unavailable');
+  }
+  const base = typeof window !== 'undefined' && window.location?.href ? window.location.href : 'https://openrouter.ai/';
+  const safeHref = externalHttpsUrl(rawUrl, base);
+  if (!safeHref) {
+    throw new Error('External browser URL must use https without embedded credentials');
+  }
+  await invoke<void>('plugin:opener|open_url', { url: safeHref });
+}
+
+export async function startDesktopOpenRouterOAuthListener(): Promise<DesktopOpenRouterListenerStart> {
+  const invoke = tauriInvoke();
+  if (!invoke) {
+    throw new Error('Desktop OAuth loopback bridge is unavailable');
+  }
+  return invoke<DesktopOpenRouterListenerStart>('start_openrouter_oauth_listener');
+}
+
+export async function awaitDesktopOpenRouterOAuthCallback(
+  listenerId: string,
+): Promise<DesktopOpenRouterCallbackResult> {
+  const invoke = tauriInvoke();
+  if (!invoke) {
+    throw new Error('Desktop OAuth loopback bridge is unavailable');
+  }
+  return invoke<DesktopOpenRouterCallbackResult>('await_openrouter_oauth_callback', { listenerId });
+}
+
+export async function cancelDesktopOpenRouterOAuthListener(listenerId?: string): Promise<void> {
+  const invoke = tauriInvoke();
+  if (!invoke) return;
+  await invoke<void>('cancel_openrouter_oauth_listener', {
+    listenerId: listenerId ?? null,
+  }).catch(() => undefined);
+}
+
 /** The absolute URL when `raw` leaves the app over https; null for app, loopback, relative, other schemes and userinfo. */
 export function externalHttpsUrl(raw: string, base: string): string | null {
   try {
@@ -851,7 +907,7 @@ function findPackfileMatch(
 function normalizeFloatPayloadToUnit(
   count: number,
   readAt: (index: number) => number,
-): { data: Float32Array<ArrayBuffer>; minVal: number; maxVal: number } {
+): { data: Float32Array<ArrayBuffer>; minVal?: number; maxVal?: number } {
   let minVal = Infinity;
   let maxVal = -Infinity;
   let finiteCount = 0;
@@ -863,16 +919,16 @@ function normalizeFloatPayloadToUnit(
       if (v > maxVal) maxVal = v;
     }
   }
+  const out = new Float32Array(new ArrayBuffer(count * 4));
   if (finiteCount === 0) {
-    minVal = 0;
-    maxVal = 1;
+    out.fill(Number.NaN);
+    return { data: out, minVal: undefined, maxVal: undefined };
   }
   const span = maxVal - minVal || 1;
   const invSpan = 1 / span;
-  const out = new Float32Array(new ArrayBuffer(count * 4));
   for (let i = 0; i < count; i++) {
     const v = readAt(i);
-    out[i] = Number.isFinite(v) ? Math.max(0, Math.min(1, (v - minVal) * invSpan)) : 0;
+    out[i] = Number.isFinite(v) ? Math.max(0, Math.min(1, (v - minVal) * invSpan)) : Number.NaN;
   }
   return { data: out, minVal, maxVal };
 }
@@ -952,6 +1008,246 @@ export function decodePackfileVolumeBytes(
   return null;
 }
 
+const PACKFILE_ION_FIELDS = new Set(['HI', 'MgII', 'CIV', 'OVI', 'NeVIII', 'OVII', 'OVIII']);
+
+function isPackfileFileTruncated(f: PackfileStatusFilePayload | null | undefined): boolean {
+  if (!f || f.valid === false) return false;
+  return (
+    f.entries_truncated === true ||
+    (typeof f.entry_count === 'number' &&
+      f.entry_count > (Array.isArray(f.entries) ? f.entries.length : 0))
+  );
+}
+
+function resolvePackfileEmissionSpec(
+  matchedField: string,
+  fallbackSpec: (typeof EMISSION_LINES_12)[number],
+): (typeof EMISSION_LINES_12)[number] {
+  const raw = matchedField.startsWith('SB_') ? matchedField.slice(3) : matchedField;
+  const direct = EMISSION_LINE_MAP[raw as EmissionLineId];
+  if (direct) return direct;
+  const byPrefix = EMISSION_LINES_12.find(
+    (spec) => spec.id === raw || spec.id.startsWith(`${raw}_`),
+  );
+  return byPrefix ?? fallbackSpec;
+}
+
+function parseFiniteHeaderNumber(raw: string | null): number | undefined {
+  if (raw === null) return undefined;
+  const trimmed = raw.trim();
+  if (!trimmed) return undefined;
+  const parsed = Number(trimmed);
+  return Number.isFinite(parsed) ? parsed : undefined;
+}
+
+/**
+ * Attempt to resolve and decode a local `CGSPACK1` volume entry via `/api/packfile/status`
+ * and `/api/packfile/entry`. Returns `null` when local packs are disabled, unconfigured, or
+ * contain no matching entry so callers can fall back to hosted packs or synthesis cleanly.
+ */
+export async function fetchLocalPackfileVolumeCube(params: {
+  engineMode?: EngineMode;
+  object: CosmicObject;
+  field: FieldId;
+  renderMode?: RenderMode;
+  emissionLine?: EmissionLineId;
+  center: [number, number, number];
+  halfExtent: number;
+  lodLevel: number;
+  signal?: AbortSignal;
+}): Promise<VolumeCube | null> {
+  if (!isPreferLocalOfflinePacksEnabled()) return null;
+  const {
+    engineMode = 'hf-cloud',
+    object,
+    field,
+    renderMode,
+    emissionLine,
+    center,
+    halfExtent,
+    lodLevel,
+    signal,
+  } = params;
+  const t0 = performance.now();
+  const isEmission = renderMode === 'emission';
+  const lineId: EmissionLineId = emissionLine ?? 'Ha_6563';
+  const lineSpec = EMISSION_LINE_MAP[lineId];
+  const candidateFields = isEmission
+    ? [`SB_${lineId}`]
+    : field === 'nH'
+      ? ['nH', 'density']
+      : PACKFILE_ION_FIELDS.has(field)
+        ? [field, `SB_${field}`]
+        : [field];
+
+  try {
+    const packStatus = await fetchPackfileStatusCached(signal);
+    if (!packStatus?.offline_ready || !Array.isArray(packStatus.files)) return null;
+
+    const candidateObjectIds = buildCandidatePackfileObjectIds(object);
+    let match = findPackfileMatch(packStatus, candidateObjectIds, candidateFields, lodLevel);
+    let entryResponse: { res: Response; lod: number; field: string } | null = null;
+
+    if (!match) {
+      const truncatedFiles = packStatus.files.filter(isPackfileFileTruncated);
+      if (truncatedFiles.length > 0 && candidateObjectIds.length > 0) {
+        // Query server-side ?object_id= status filter in parallel so intermediate LODs (1..3)
+        // past the 128-entry default manifest cap are discovered in O(1) RTT without blind 404s.
+        const filteredResponses = await Promise.all(
+          candidateObjectIds.map(async (candObjId) => {
+            try {
+              const statusUrl = `${API_BASE}/api/packfile/status?object_id=${encodeURIComponent(candObjId)}`;
+              const res = await fetch(statusUrl, { signal });
+              if (!res.ok) return null;
+              return (await res.json()) as PackfileStatusPayload;
+            } catch (err) {
+              if (signal?.aborted) throw err;
+              return null;
+            }
+          }),
+        );
+        const mergedFiles: PackfileStatusFilePayload[] = [];
+        const stillTruncatedMap = new Map<string, PackfileStatusFilePayload>();
+        for (const payload of filteredResponses) {
+          if (!payload?.offline_ready || !Array.isArray(payload.files)) continue;
+          for (const f of payload.files) {
+            if (!f || f.valid === false) continue;
+            mergedFiles.push(f);
+            if (isPackfileFileTruncated(f) && !stillTruncatedMap.has(f.filename)) {
+              stillTruncatedMap.set(f.filename, f);
+            }
+          }
+        }
+        if (mergedFiles.length > 0) {
+          match = findPackfileMatch(
+            { offline_ready: true, files: mergedFiles },
+            candidateObjectIds,
+            candidateFields,
+            lodLevel,
+          );
+        }
+        if (!match && stillTruncatedMap.size > 0) {
+          // Bounded fallback only when a file remains truncated even after ?object_id= filtering
+          // (e.g., >128 entries for one object_id or legacy mocks ignoring ?object_id=).
+          const probeLods = lodLevel === 0 ? [0] : [lodLevel, 0];
+          probeLoop: for (const file of stillTruncatedMap.values()) {
+            for (const probeLod of probeLods) {
+              for (const candField of candidateFields) {
+                for (const candObjId of candidateObjectIds) {
+                  const entryParams = new URLSearchParams({
+                    pack: file.filename,
+                    object_id: candObjId,
+                    field: candField,
+                    lod: String(probeLod),
+                  });
+                  const res = await fetch(
+                    `${API_BASE}/api/packfile/entry?${entryParams.toString()}`,
+                    { method: 'GET', signal },
+                  );
+                  if (res.ok) {
+                    entryResponse = { res, lod: probeLod, field: candField };
+                    break probeLoop;
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    if (match && !entryResponse) {
+      const entryParams = new URLSearchParams({
+        pack: match.pack,
+        object_id: match.objectId,
+        field: match.field,
+        lod: String(match.lod),
+      });
+      const res = await fetch(`${API_BASE}/api/packfile/entry?${entryParams.toString()}`, {
+        method: 'GET',
+        signal,
+      });
+      if (res.ok) {
+        entryResponse = { res, lod: match.lod, field: match.field };
+      }
+    }
+
+    if (!entryResponse) return null;
+
+    const { res, lod: matchedLod, field: matchedField } = entryResponse;
+    const buf = await res.arrayBuffer();
+    const decoded = decodePackfileVolumeBytes(
+      buf,
+      res.headers.get('x-cgs-pack-dims'),
+      res.headers.get('x-cgs-pack-dtype'),
+    );
+    if (!decoded || decoded.dims[0] < 1 || decoded.dims[1] < 1 || decoded.dims[2] < 1) {
+      return null;
+    }
+
+    const lookupUs = Number(res.headers.get('x-cgs-pack-lookup-us'));
+    const latencyMs =
+      Number.isFinite(lookupUs) && lookupUs >= 0 ? lookupUs / 1000 : performance.now() - t0;
+    const headerModel = res.headers.get('x-cgs-ionization-model')?.trim() || undefined;
+    const ionizationModel = headerModel ?? 'c17-fg11';
+    const hiSource = res.headers.get('x-cgs-hi-source')?.trim() || undefined;
+    const treatAsEmission = isEmission || matchedField.startsWith('SB_');
+
+    if (treatAsEmission) {
+      const resolvedSpec = resolvePackfileEmissionSpec(matchedField, lineSpec);
+      const sbMin =
+        decoded.minVal !== undefined
+          ? decoded.minVal
+          : (parseFiniteHeaderNumber(res.headers.get('x-cgs-sb-min')) ?? resolvedSpec.sb_min);
+      const sbMax =
+        decoded.maxVal !== undefined
+          ? decoded.maxVal
+          : (parseFiniteHeaderNumber(res.headers.get('x-cgs-sb-max')) ?? resolvedSpec.sb_max);
+      return {
+        dim: decoded.dim,
+        dims: decoded.dims,
+        data: decoded.data,
+        field: matchedField,
+        center,
+        halfExtent,
+        unit: object.unit,
+        lodLevel: matchedLod,
+        minVal: sbMin,
+        maxVal: sbMax,
+        latencyMs,
+        source: engineMode,
+        isPhysicalEmission: true,
+        sbMin,
+        sbMax,
+        ionizationModel,
+        hiSource,
+      };
+    }
+
+    const meta = FIELD_MAP[field];
+    return {
+      dim: decoded.dim,
+      dims: decoded.dims,
+      data: decoded.data,
+      field,
+      center,
+      halfExtent,
+      unit: object.unit,
+      lodLevel: matchedLod,
+      minVal: decoded.minVal ?? meta?.logMin ?? -6,
+      maxVal: decoded.maxVal ?? meta?.logMax ?? 0,
+      latencyMs,
+      source: engineMode,
+      isPhysicalEmission: false,
+      ionizationModel,
+      hiSource,
+    };
+  } catch (err) {
+    if (signal?.aborted) throw err;
+    return null;
+  }
+}
+
 /**
  * Fetch or synthesize a 3D binary float32 volume cube from cgs-server (`/api/volume/voxelize`),
  * local `.cgs-pack` archives (`/api/packfile/entry`), or analytical preview fallback.
@@ -976,7 +1272,6 @@ export async function fetchVolumeCube(params: {
   const lineId: EmissionLineId = emissionLine ?? 'Ha_6563';
   const lineSpec = EMISSION_LINE_MAP[lineId];
 
-  const ION_FIELDS = new Set(['HI', 'MgII', 'CIV', 'OVI', 'NeVIII', 'OVII', 'OVIII']);
   // Send ion density fields (`HI`..`OVIII`, including `NeVIII`) directly to `/api/volume/voxelize`
   // when not in emission mode; keep `SB_${field}` only as a secondary legacy packfile alias.
   const rustField = isEmission ? `SB_${lineId}` : field;
@@ -990,139 +1285,9 @@ export async function fetchVolumeCube(params: {
   const halfExtentKpc = halfExtent * kpcScale;
 
   if (engineMode !== 'rust-local' && isPreferLocalOfflinePacksEnabled()) {
-    // Non-viz-pack objects in hf-cloud mode: check local `.cgs-pack` archive entries via
-    // `/api/packfile/status` -> `/api/packfile/entry` rather than hitting a nonexistent
-    // `/api/hf/volume/...` path.
-    try {
-      const packStatus = await fetchPackfileStatusCached(signal);
-      const candidateObjectIds = buildCandidatePackfileObjectIds(object);
-      const candidateFields = isEmission
-        ? [rustField]
-        : ION_FIELDS.has(field)
-          ? [field, `SB_${field}`]
-          : [field];
-      const match = findPackfileMatch(
-        packStatus,
-        candidateObjectIds,
-        candidateFields,
-        lodLevel,
-      );
-
-      let entryResponse: { res: Response; lod: number } | null = null;
-      if (match) {
-        const entryParams = new URLSearchParams({
-          pack: match.pack,
-          object_id: match.objectId,
-          field: match.field,
-          lod: String(match.lod),
-        });
-        const res = await fetch(`${API_BASE}/api/packfile/entry?${entryParams.toString()}`, {
-          method: 'GET',
-          signal,
-        });
-        if (res.ok) {
-          entryResponse = { res, lod: match.lod };
-        }
-      } else if (packStatus?.offline_ready && Array.isArray(packStatus.files)) {
-        const truncatedFiles = packStatus.files.filter(
-          (f) =>
-            f &&
-            f.valid !== false &&
-            (f.entries_truncated === true ||
-              (typeof f.entry_count === 'number' &&
-                f.entry_count > (Array.isArray(f.entries) ? f.entries.length : 0))),
-        );
-        const probeLods = lodLevel === 0 ? [0] : [lodLevel, 0];
-        probeLoop: for (const file of truncatedFiles) {
-          for (const probeLod of probeLods) {
-            for (const candField of candidateFields) {
-              for (const candObjId of candidateObjectIds) {
-                const entryParams = new URLSearchParams({
-                  pack: file.filename,
-                  object_id: candObjId,
-                  field: candField,
-                  lod: String(probeLod),
-                });
-                const res = await fetch(
-                  `${API_BASE}/api/packfile/entry?${entryParams.toString()}`,
-                  { method: 'GET', signal },
-                );
-                if (res.ok) {
-                  entryResponse = { res, lod: probeLod };
-                  break probeLoop;
-                }
-              }
-            }
-          }
-        }
-      }
-
-      if (entryResponse) {
-        const { res, lod: matchedLod } = entryResponse;
-        const buf = await res.arrayBuffer();
-        const decoded = decodePackfileVolumeBytes(
-          buf,
-          res.headers.get('x-cgs-pack-dims'),
-          res.headers.get('x-cgs-pack-dtype'),
-        );
-        if (decoded && decoded.dims[0] >= 1 && decoded.dims[1] >= 1 && decoded.dims[2] >= 1) {
-          const lookupUs = Number(res.headers.get('x-cgs-pack-lookup-us'));
-          const latencyMs =
-            Number.isFinite(lookupUs) && lookupUs >= 0 ? lookupUs / 1000 : performance.now() - t0;
-          const headerModel = res.headers.get('x-cgs-ionization-model')?.trim() || undefined;
-          const ionizationModel = headerModel ?? 'c17-fg11';
-          const hiSource = res.headers.get('x-cgs-hi-source')?.trim() || undefined;
-          if (isEmission) {
-            const sbMin =
-              decoded.minVal !== undefined
-                ? decoded.minVal
-                : Number(res.headers.get('x-cgs-sb-min') ?? lineSpec.sb_min);
-            const sbMax =
-              decoded.maxVal !== undefined
-                ? decoded.maxVal
-                : Number(res.headers.get('x-cgs-sb-max') ?? lineSpec.sb_max);
-            return {
-              dim: decoded.dim,
-              dims: decoded.dims,
-              data: decoded.data,
-              field: rustField,
-              center,
-              halfExtent,
-              unit: object.unit,
-              lodLevel: matchedLod,
-              minVal: sbMin,
-              maxVal: sbMax,
-              latencyMs,
-              source: engineMode,
-              isPhysicalEmission: true,
-              sbMin,
-              sbMax,
-              ionizationModel,
-              hiSource,
-            };
-          }
-          const meta = FIELD_MAP[field];
-          return {
-            dim: decoded.dim,
-            dims: decoded.dims,
-            data: decoded.data,
-            field,
-            center,
-            halfExtent,
-            unit: object.unit,
-            lodLevel: matchedLod,
-            minVal: decoded.minVal ?? meta?.logMin ?? -6,
-            maxVal: decoded.maxVal ?? meta?.logMax ?? 0,
-            latencyMs,
-            source: engineMode,
-            isPhysicalEmission: false,
-            ionizationModel,
-            hiSource,
-          };
-        }
-      }
-    } catch (err) {
-      if (signal?.aborted) throw err;
+    const packCube = await fetchLocalPackfileVolumeCube(params);
+    if (packCube) {
+      return packCube;
     }
   } else if (engineMode === 'rust-local') {
     try {
