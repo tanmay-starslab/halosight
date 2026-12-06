@@ -32,14 +32,23 @@ use tokio::sync::{Mutex, Semaphore};
 use crate::{resolve_python_executable, security, AppState};
 
 /// Supported upstream photoionization / radiative-transfer engines.
-pub const SUPPORTED_RT_ENGINES: &[&str] =
-    &["cloudy", "pyneb", "rascas", "powderday", "thor", "smart"];
+pub const SUPPORTED_RT_ENGINES: &[&str] = &[
+    "cloudy",
+    "pyneb",
+    "radmc3d",
+    "rascas",
+    "powderday",
+    "thor",
+    "smart",
+];
 /// Supported CLOUDY deck syntax versions.
-pub const SUPPORTED_CLOUDY_VERSIONS: &[&str] = &["c23", "c17"];
+pub const SUPPORTED_CLOUDY_VERSIONS: &[&str] = &["c25", "c23", "c17"];
 /// Supported ionizing radiation field prescriptions.
 pub const SUPPORTED_RADIATION_FIELDS: &[&str] = &["hm12", "fg20", "agn", "blackbody", "starburst"];
 /// Allowed local input deck file extensions when loading via `input_file_path`.
-const ALLOWED_INPUT_EXTENSIONS: &[&str] = &["in", "cfg", "py", "toml", "yaml", "yml", "txt", "dat"];
+const ALLOWED_INPUT_EXTENSIONS: &[&str] = &[
+    "in", "inp", "cfg", "py", "toml", "yaml", "yml", "txt", "dat", "csv", "tsv", "out",
+];
 
 /// Maximum accepted inline deck size (128 KiB).
 pub const MAX_DECK_BYTES: usize = 128 * 1024;
@@ -229,6 +238,30 @@ pub struct GenerateDeckResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ObservedLineInput {
+    #[serde(default)]
+    pub line_id: Option<String>,
+    pub wavelength_aa: f64,
+    pub flux: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UploadRtInputRequest {
+    #[serde(default = "default_upload_rt_filename")]
+    pub file_name: String,
+    pub content: String,
+    #[serde(default = "default_upload_rt_kind")]
+    pub kind: String,
+}
+
+fn default_upload_rt_filename() -> String {
+    "uploaded_input.txt".to_string()
+}
+fn default_upload_rt_kind() -> String {
+    "auto".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunRtRequest {
     #[serde(default = "default_engine")]
     pub engine: String,
@@ -238,6 +271,10 @@ pub struct RunRtRequest {
     pub deck_text: Option<String>,
     #[serde(default)]
     pub input_file_path: Option<String>,
+    #[serde(default)]
+    pub observed_lines: Vec<ObservedLineInput>,
+    #[serde(default)]
+    pub observed_spectrum_text: Option<String>,
     #[serde(default)]
     pub params: GenerateDeckRequest,
 }
@@ -288,11 +325,26 @@ pub struct RunRtSummary {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EngineStepProvenance {
+    pub step: String,
+    pub engine_mode: String,
+    pub package: String,
+    #[serde(default)]
+    pub version: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunRtResponse {
     pub engine: String,
     pub engine_mode: String,
+    #[serde(default)]
+    pub engine_label: Option<String>,
+    #[serde(default)]
+    pub engine_steps: Vec<EngineStepProvenance>,
     pub upstream_version: Option<String>,
     pub provenance_note: String,
+    #[serde(default)]
+    pub diagnostics: Option<Value>,
     pub elapsed_ms: u64,
     pub deck_filename: String,
     pub deck_text: String,
@@ -353,7 +405,7 @@ pub fn validate_deck_params(req: &GenerateDeckRequest) -> Result<GenerateDeckReq
     clean.cloudy_version = clean.cloudy_version.trim().to_ascii_lowercase();
     if !SUPPORTED_CLOUDY_VERSIONS.contains(&clean.cloudy_version.as_str()) {
         return Err(format!(
-            "Unsupported cloudy_version '{}'; expected 'c23' or 'c17'",
+            "Unsupported cloudy_version '{}'; expected 'c25', 'c23' or 'c17'",
             clean.cloudy_version
         ));
     }
@@ -808,6 +860,94 @@ pub async fn upstream_rt_generate_deck_handler(
     }
 }
 
+/// `POST /api/upstream-rt/upload-input` — validate & parse browser-uploaded decks,
+/// PyNeb observed line-flux CSVs, or RADMC-3D `spectrum.out` files.
+pub async fn upstream_rt_upload_input_handler(
+    State(state): State<AppState>,
+    Json(req): Json<UploadRtInputRequest>,
+) -> Response {
+    let (allowed, reason) = state.notebook.execution_policy();
+    if !allowed {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": reason })),
+        )
+            .into_response();
+    }
+
+    let kind = req.kind.trim().to_ascii_lowercase();
+    if !matches!(kind.as_str(), "auto" | "deck" | "observed_lines" | "spectrum_out") {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "kind must be one of: auto, deck, observed_lines, spectrum_out"
+            })),
+        )
+            .into_response();
+    }
+    if req.content.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Uploaded content must not be empty" })),
+        )
+            .into_response();
+    }
+    if req.content.len() > MAX_DECK_BYTES {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(serde_json::json!({
+                "error": format!("Uploaded file exceeds maximum allowed size ({MAX_DECK_BYTES} bytes)")
+            })),
+        )
+            .into_response();
+    }
+    if req.content.as_bytes().contains(&0) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Uploaded file contains forbidden NUL byte" })),
+        )
+            .into_response();
+    }
+
+    let worker_req = serde_json::json!({
+        "file_name": req.file_name,
+        "content": req.content,
+        "kind": kind,
+    });
+    let payload = match serde_json::to_vec(&worker_req) {
+        Ok(b) => b,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("Serialization error: {e}") })),
+            )
+                .into_response();
+        }
+    };
+
+    let default_python = resolve_python_executable();
+    match invoke_rt_worker(
+        (&default_python, None),
+        "upload-input",
+        Some(&payload),
+        DECK_TIMEOUT,
+    )
+    .await
+    {
+        Ok(bytes) => match serde_json::from_slice::<Value>(&bytes) {
+            Ok(val) => (StatusCode::OK, Json(val)).into_response(),
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "error": format!("Failed to parse upload-input response: {e}")
+                })),
+            )
+                .into_response(),
+        },
+        Err((status, msg)) => (status, Json(serde_json::json!({ "error": msg }))).into_response(),
+    }
+}
+
 /// `POST /api/upstream-rt/run`
 pub async fn upstream_rt_run_handler(
     State(state): State<AppState>,
@@ -878,10 +1018,57 @@ pub async fn upstream_rt_run_handler(
         },
     };
 
+    if req.observed_lines.len() > 256 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "At most 256 observed emission lines are supported per run"
+            })),
+        )
+            .into_response();
+    }
+    for (idx, line) in req.observed_lines.iter().enumerate() {
+        if !line.wavelength_aa.is_finite()
+            || !line.flux.is_finite()
+            || line.wavelength_aa <= 0.0
+            || line.flux <= 0.0
+        {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": format!("Observed line #{idx} must have finite positive wavelength_aa and flux")
+                })),
+            )
+                .into_response();
+        }
+    }
+    if let Some(ref spec_txt) = req.observed_spectrum_text {
+        if spec_txt.len() > MAX_DECK_BYTES {
+            return (
+                StatusCode::PAYLOAD_TOO_LARGE,
+                Json(serde_json::json!({
+                    "error": format!("observed_spectrum_text exceeds maximum size ({MAX_DECK_BYTES} bytes)")
+                })),
+            )
+                .into_response();
+        }
+        if spec_txt.as_bytes().contains(&0) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": "observed_spectrum_text contains forbidden NUL byte"
+                })),
+            )
+                .into_response();
+        }
+    }
+
     let worker_req = serde_json::json!({
         "engine": validated_params.engine,
         "prefer_upstream": req.prefer_upstream,
         "deck_text": final_deck,
+        "observed_lines": req.observed_lines,
+        "observed_spectrum_text": req.observed_spectrum_text,
         "params": validated_params,
     });
 
@@ -995,9 +1182,10 @@ mod tests {
             .await
             .unwrap();
         let status: UpstreamRtStatusResponse = serde_json::from_slice(&body).unwrap();
-        assert_eq!(status.engines.len(), 6);
+        assert_eq!(status.engines.len(), 7);
         assert!(status.engines.iter().any(|e| e.id == "cloudy"));
         assert!(status.engines.iter().any(|e| e.id == "pyneb"));
+        assert!(status.engines.iter().any(|e| e.id == "radmc3d"));
         assert!(status.engines.iter().any(|e| e.id == "rascas"));
         assert!(status.engines.iter().any(|e| e.id == "powderday"));
         assert!(status.engines.iter().any(|e| e.id == "thor"));
@@ -1114,5 +1302,62 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+
+        // 3. Upload observed lines CSV via /api/upstream-rt/upload-input
+        let upload_req = serde_json::json!({
+            "file_name": "nebula.csv",
+            "kind": "auto",
+            "content": "line_id,wavelength_aa,flux\nOIII_4363,4363.21,0.08\nOIII_5007,5006.84,5.2\n"
+        });
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/upstream-rt/upload-input")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&upload_req).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let up_json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(up_json["detected_kind"], "observed_lines");
+        assert_eq!(up_json["count"], 2);
+
+        // 4. Run radmc3d engine and verify honest provenance fields
+        let r3d_req = serde_json::json!({
+            "engine": "radmc3d",
+            "prefer_upstream": false,
+            "params": { "engine": "radmc3d", "inclination_deg": 35.0 }
+        });
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/upstream-rt/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&r3d_req).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 2 * 1024 * 1024)
+            .await
+            .unwrap();
+        let r3d_res: RunRtResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(r3d_res.engine, "radmc3d");
+        assert_eq!(r3d_res.engine_mode, "builtin_preview");
+        assert!(r3d_res
+            .engine_label
+            .as_deref()
+            .unwrap_or("")
+            .contains("Analytical Preview"));
+        assert!(!r3d_res.engine_steps.is_empty());
     }
 }

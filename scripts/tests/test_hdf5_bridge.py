@@ -38,10 +38,14 @@ def _expected(flavor: str):
     u_len, u_mass, u_vel = fx.units(flavor)
     a = 1.0 / (1.0 + fx.REDSHIFT)
     h = fx.HUBBLE
-    pos_kpc = f["Coordinates"] * a / h
-    rho_cgs = f["Density"] * u_mass / u_len**3 * h**2 / a**3
-    mu = 4.0 / (1.0 + 3.0 * x_h + 4.0 * x_h * f["ElectronAbundance"])
-    temp = (2.0 / 3.0) * f["InternalEnergy"] * u_vel**2 * mu * M_P / K_B
+    h_coord = 1.0 if flavor == "swift" else h
+    rho_scale = 0.5 if flavor == "swift" else 1.0
+    pos_kpc = f["Coordinates"] * a / h_coord
+    rho_cgs = (rho_scale * f["Density"]) * u_mass / u_len**3 * h_coord**2 / a**3
+    xe = 1.16 if flavor in ("swift", "ramses") else f["ElectronAbundance"]
+    u_scale = u_vel**2 / a**2 if flavor == "swift" else u_vel**2
+    mu = 4.0 / (1.0 + 3.0 * x_h + 4.0 * x_h * xe)
+    temp = (2.0 / 3.0) * f["InternalEnergy"] * u_scale * mu * M_P / K_B
     return {
         "pos_kpc": pos_kpc,
         "nh": rho_cgs * x_h / M_P,
@@ -49,10 +53,14 @@ def _expected(flavor: str):
         "zsun": f["Metallicity"] / Z_SUN,
         "a": a,
         "h": h,
+        "h_coord": h_coord,
     }
 
 
-@pytest.mark.parametrize("flavor,code_type", [("tng", 0), ("fire", 2), ("simba", 3)])
+@pytest.mark.parametrize(
+    "flavor,code_type",
+    [("tng", 0), ("fire", 2), ("simba", 3), ("eagle", 4), ("swift", 1), ("ramses", 6)],
+)
 def test_bridge_converts_units(tmp_path: Path, flavor: str, code_type: int) -> None:
     path = tmp_path / f"{flavor}_cutout.hdf5"
     fx.write_fixture(str(path), flavor)
@@ -68,16 +76,23 @@ def test_bridge_converts_units(tmp_path: Path, flavor: str, code_type: int) -> N
     got_d = np.linalg.norm(pos - pos[0], axis=1)
     exp_d = np.linalg.norm(exp["pos_kpc"] - exp["pos_kpc"][0], axis=1)
     np.testing.assert_allclose(got_d, exp_d, rtol=1e-5, atol=1e-4)
-    # Neighbouring grid cells are 10 ckpc/h apart: 10 * a / h physical kpc.
-    assert got_d[1] == pytest.approx(10.0 * exp["a"] / exp["h"], rel=1e-5)
+    # Neighbouring grid cells are 10 code length steps apart: 10 * a / h_coord physical kpc.
+    assert got_d[1] == pytest.approx(10.0 * exp["a"] / exp["h_coord"], rel=1e-5)
 
     np.testing.assert_allclose(arrays["nh_cm3"], exp["nh"], rtol=1e-5)
     np.testing.assert_allclose(arrays["temp_k"], exp["temp"], rtol=1e-5)
     np.testing.assert_allclose(arrays["z_zsun"], exp["zsun"], rtol=1e-5)
-    np.testing.assert_allclose(arrays["ne_cm3"], exp["nh"] * fx.fixture_fields()["ElectronAbundance"], rtol=1e-5)
-    if flavor in ("fire", "simba"):
+    if "ne_cm3" in arrays:
+        np.testing.assert_allclose(
+            arrays["ne_cm3"], exp["nh"] * fx.fixture_fields()["ElectronAbundance"], rtol=1e-5
+        )
+    if flavor in ("fire", "simba", "eagle"):
         # SmoothingLength wins over SIMBA's AGS-Softening (0.5 ckpc/h).
         np.testing.assert_allclose(arrays["hsml_kpc"], 5.0 * exp["a"] / exp["h"], rtol=1e-5)
+    elif flavor == "swift":
+        np.testing.assert_allclose(
+            arrays["hsml_kpc"], 5.0 * exp["a"] * fx.SWIFT_KERNEL_GAMMA_M4, rtol=1e-5
+        )
     if flavor == "simba":
         # x_HI from NeutralHydrogenAbundance, not GrackleHI (0.5 in the fixture).
         np.testing.assert_allclose(arrays["x_hi"], 0.01 * (1.0 + np.arange(fx.N_CELLS)), rtol=1e-6)
@@ -88,6 +103,19 @@ def test_bridge_converts_units(tmp_path: Path, flavor: str, code_type: int) -> N
         c, n, o, ne, mg, si, _s, _ca, fe = fx.SIMBA_ELEMENTS
         for key, want in (("c", c), ("n", n), ("o", o), ("ne", ne), ("mg", mg), ("si", si), ("fe", fe)):
             np.testing.assert_allclose(arrays[f"elem_{key}_frac"], want, rtol=1e-6)
+    elif flavor == "eagle":
+        short_map = {
+            "Carbon": "c",
+            "Nitrogen": "n",
+            "Oxygen": "o",
+            "Neon": "ne",
+            "Magnesium": "mg",
+            "Silicon": "si",
+            "Iron": "fe",
+        }
+        for el_name, want in fx.EAGLE_ELEMENTS:
+            np.testing.assert_allclose(arrays[f"elem_{short_map[el_name]}_frac"], want, rtol=1e-6)
+        np.testing.assert_allclose(arrays["elem_h_frac"], fx.x_h("eagle"), rtol=1e-6)
 
 
 def test_bridge_cli_streams_cgs1(tmp_path: Path) -> None:

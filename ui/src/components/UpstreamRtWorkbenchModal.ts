@@ -9,8 +9,15 @@ import { UI_MONO, UI_SANS } from '../utils/typography';
 import { iconSvg } from './IconSprite';
 
 import { bindRovingTablist } from '../lib/rovingTablist';
-export type UpstreamRtEngineId = 'cloudy' | 'pyneb' | 'rascas' | 'powderday' | 'thor' | 'smart';
-type CloudyVersion = 'c23' | 'c17';
+export type UpstreamRtEngineId =
+  | 'cloudy'
+  | 'pyneb'
+  | 'radmc3d'
+  | 'rascas'
+  | 'powderday'
+  | 'thor'
+  | 'smart';
+type CloudyVersion = 'c25' | 'c23' | 'c17';
 type RadiationField = 'hm12' | 'fg20' | 'agn' | 'blackbody' | 'starburst';
 type ResultTabId = 'cooling' | 'lines' | 'spectrum' | 'script';
 
@@ -95,11 +102,27 @@ interface EmergentSpectrumPoint {
   flux_emergent: number;
 }
 
+export interface RtEngineStepProvenance {
+  step: string;
+  engine_mode: 'upstream' | 'builtin_preview';
+  package: string;
+  version: string | null;
+}
+
+export interface ObservedLineInput {
+  line_id?: string;
+  wavelength_aa: number;
+  flux: number;
+}
+
 export interface RunRtResponse {
   engine: UpstreamRtEngineId;
   engine_mode: 'upstream' | 'builtin_preview';
+  engine_label?: string;
+  engine_steps?: RtEngineStepProvenance[];
   upstream_version: string | null;
   provenance_note: string;
+  diagnostics?: Record<string, unknown> | null;
   elapsed_ms: number;
   deck_filename: string;
   deck_text: string;
@@ -130,6 +153,7 @@ interface RtPreset {
 const ENGINE_LABELS: Record<UpstreamRtEngineId, string> = {
   cloudy: 'CLOUDY',
   pyneb: 'PyNeb',
+  radmc3d: 'RADMC-3D',
   rascas: 'RASCAS',
   powderday: 'Powderday',
   thor: 'THOR',
@@ -629,6 +653,9 @@ export class UpstreamRtWorkbenchModal {
   private deckText = '';
   private deckFilename = 'cloudy.in';
   private localFilePath = '';
+  private uploadedObservedLines: ObservedLineInput[] = [];
+  private uploadedSpectrumText: string | null = null;
+  private uploadNote = '';
   private preferUpstream = true;
   private lastRun: RunRtResponse | null = null;
   private activeTab: ResultTabId = 'cooling';
@@ -778,6 +805,46 @@ export class UpstreamRtWorkbenchModal {
     }
   }
 
+  private async uploadInputFile(file: File): Promise<void> {
+    try {
+      const content = await file.text();
+      const res = await fetch(`${API_BASE}/api/upstream-rt/upload-input`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          file_name: file.name,
+          content,
+          kind: 'auto',
+        }),
+      });
+      const payload = (await res.json()) as {
+        file_name?: string;
+        detected_kind?: string;
+        count?: number;
+        observed_lines?: ObservedLineInput[];
+        deck_text?: string | null;
+        observed_spectrum_text?: string | null;
+        error?: string;
+      };
+      if (!res.ok) throw new Error(payload.error || `Upload failed (${res.status})`);
+      if (payload.detected_kind === 'observed_lines' && payload.observed_lines?.length) {
+        this.uploadedObservedLines = payload.observed_lines;
+        this.uploadNote = `Uploaded ${payload.count} observed lines from ${payload.file_name}`;
+      } else if (payload.detected_kind === 'spectrum_out' && payload.observed_spectrum_text) {
+        this.uploadedSpectrumText = payload.observed_spectrum_text;
+        this.uploadNote = `Uploaded RADMC-3D spectrum (${payload.count} pts) from ${payload.file_name}`;
+      } else if (payload.deck_text) {
+        this.deckText = payload.deck_text;
+        this.deckFilename = payload.file_name || this.deckFilename;
+        this.uploadNote = `Loaded deck ${this.deckFilename} (${payload.count} lines)`;
+      }
+      this.render();
+      this.options.onNotify?.('Uploaded RT Input', this.uploadNote);
+    } catch (err) {
+      this.options.onNotify?.('Upload Failed', String(err));
+    }
+  }
+
   private async runPipeline(): Promise<void> {
     this.runAbortController?.abort();
     this.runAbortController = new AbortController();
@@ -793,6 +860,8 @@ export class UpstreamRtWorkbenchModal {
           prefer_upstream: this.preferUpstream,
           deck_text: this.localFilePath.trim() ? null : this.deckText,
           input_file_path: this.localFilePath.trim() || null,
+          observed_lines: this.uploadedObservedLines,
+          observed_spectrum_text: this.uploadedSpectrumText,
           params: this.params,
         }),
         signal: this.runAbortController.signal,
@@ -841,9 +910,11 @@ export class UpstreamRtWorkbenchModal {
     const currentMode = this.lastRun?.engine_mode ?? 'builtin_preview';
     const badgeClass = currentMode === 'upstream' ? 'urt-provenance-badge is-upstream' : 'urt-provenance-badge';
     const badgeLabel =
-      currentMode === 'upstream'
-        ? `Upstream (${escapeHtml(this.lastRun?.upstream_version ?? 'local')})`
-        : 'Built-in Preview';
+      this.lastRun?.engine_label
+        ? escapeHtml(this.lastRun.engine_label)
+        : currentMode === 'upstream'
+          ? `Upstream (${escapeHtml(this.lastRun?.upstream_version ?? 'local')})`
+          : 'Analytical Preview (HaloSight built-in)';
 
     const enginesHtml = (Object.keys(ENGINE_LABELS) as UpstreamRtEngineId[])
       .map((eng) => {
@@ -974,6 +1045,12 @@ export class UpstreamRtWorkbenchModal {
             <input id="urt-local-path" type="text" placeholder="/path/to/cloudy.in or params_RASCAS.cfg" value="${escapeHtml(this.localFilePath)}" />
           </label>
 
+          <div class="urt-btn-row">
+            <label for="urt-upload-file" class="urt-btn" data-tooltip="Upload a native deck, PyNeb observed line-flux CSV, or RADMC-3D spectrum.out">Upload Deck / CSV / spectrum.out</label>
+            <input id="urt-upload-file" type="file" accept=".in,.inp,.cfg,.py,.toml,.yaml,.yml,.csv,.tsv,.out,.txt,.dat" style="display:none;" />
+          </div>
+          ${this.uploadNote ? `<div class="urt-status-note">${escapeHtml(this.uploadNote)}</div>` : ''}
+
           <label class="urt-check-row">
             <input id="urt-prefer-upstream" type="checkbox"${this.preferUpstream ? ' checked' : ''} />
             <span>Prefer installed upstream binary/package when available</span>
@@ -996,6 +1073,7 @@ export class UpstreamRtWorkbenchModal {
                 <button type="button" class="urt-btn" id="urt-export-py"${this.lastRun ? '' : ' disabled'} data-tooltip="Download reproducible Python driver script">Export .py</button>
                 <button type="button" class="urt-btn" id="urt-export-csv"${this.lastRun ? '' : ' disabled'} data-tooltip="Download emission line ratio CSV table">Export .csv</button>
                 <button type="button" class="urt-btn" id="urt-export-bib"${this.lastRun ? '' : ' disabled'} data-tooltip="Download BibTeX citation">Export .bib</button>
+                <button type="button" class="urt-btn" id="urt-export-prov"${this.lastRun ? '' : ' disabled'} data-tooltip="Download execution provenance JSON with step-level attribution">Export provenance.json</button>
               </div>
             </div>
             <textarea id="urt-deck-editor" class="urt-deck-textarea" aria-label="Native input deck editor">${escapeHtml(this.deckText)}</textarea>
@@ -1141,6 +1219,34 @@ export class UpstreamRtWorkbenchModal {
     dialog.querySelector('#urt-export-bib')?.addEventListener('click', () => {
       if (!this.lastRun) return;
       downloadTextFile(`${this.params.engine}_citation.bib`, this.lastRun.bibtex + '\n', 'application/x-bibtex');
+    });
+
+    dialog.querySelector('#urt-export-prov')?.addEventListener('click', () => {
+      if (!this.lastRun) return;
+      const prov = {
+        engine: this.lastRun.engine,
+        engine_mode: this.lastRun.engine_mode,
+        engine_label: this.lastRun.engine_label ?? 'Analytical Preview (HaloSight built-in)',
+        engine_steps: this.lastRun.engine_steps ?? [],
+        upstream_version: this.lastRun.upstream_version,
+        provenance_note: this.lastRun.provenance_note,
+        diagnostics: this.lastRun.diagnostics ?? null,
+        summary: this.lastRun.summary,
+      };
+      downloadTextFile(
+        `${this.params.model_name}_${this.params.engine}_provenance.json`,
+        JSON.stringify(prov, null, 2) + '\n',
+        'application/json',
+      );
+    });
+
+    const uploadInput = dialog.querySelector<HTMLInputElement>('#urt-upload-file');
+    uploadInput?.addEventListener('change', () => {
+      const file = uploadInput.files?.[0];
+      if (file) {
+        void this.uploadInputFile(file);
+        uploadInput.value = '';
+      }
     });
 
     dialog.querySelectorAll<HTMLButtonElement>('.urt-tab').forEach((tab) => {
