@@ -48,14 +48,14 @@
 .arch-backdrop > .arch-card,
 .ion-zoom-backdrop > .ion-zoom-card,
 .vo-backdrop > .vo-card {
-  max-height: calc(100vh - 32px) !important;
+  max-height: calc(var(--vh, 100vh) - 32px) !important;
   display: flex;
   flex-direction: column;
   overflow: hidden;
 }
 
 .modal-backdrop > .sim-modal-card {
-  max-height: calc(100vh - 32px) !important;
+  max-height: calc(var(--vh, 100vh) - 32px) !important;
   display: flex;
   flex-direction: column;
   overflow-x: hidden;
@@ -64,7 +64,7 @@
 }
 
 .modal-backdrop > .agent-ws-dialog {
-  max-height: calc(100vh - 32px) !important;
+  max-height: calc(var(--vh, 100vh) - 32px) !important;
   overflow: hidden;
 }
 

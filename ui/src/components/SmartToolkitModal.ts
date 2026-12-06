@@ -408,7 +408,7 @@ export class SmartToolkitModal {
         font-family: var(--font-sans);
       }
       .sm-tk-overlay.sm-tk-popout .sm-tk-dialog {
-        width: 100vw; height: 100vh; border-radius: 0; border: none;
+        width: 100vw; height: var(--vh, 100vh); border-radius: 0; border: none;
       }
       .sm-tk-header {
         display: flex; align-items: center; justify-content: space-between;

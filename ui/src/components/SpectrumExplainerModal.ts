@@ -85,7 +85,7 @@ function ensureExplainerModalStyles(): void {
       width: min(94vw, 1520px);
       height: min(90vh, 960px);
       max-width: calc(100vw - 24px);
-      max-height: calc(100vh - 24px);
+      max-height: calc(var(--vh, 100vh) - 24px);
       display: flex;
       flex-direction: column;
       overflow: hidden;
@@ -110,9 +110,9 @@ function ensureExplainerModalStyles(): void {
     .explainer-card.is-fullscreen,
     .explainer-card:fullscreen {
       width: 100vw;
-      height: 100vh;
+      height: var(--vh, 100vh);
       max-width: 100vw;
-      max-height: 100vh;
+      max-height: var(--vh, 100vh);
       border-radius: 0;
       border: 0;
       box-shadow: none;
