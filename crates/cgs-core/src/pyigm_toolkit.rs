@@ -1560,8 +1560,10 @@ mod tests {
             res.summary.omega_hi_1e3
         );
         // At z = 4.0, CDDF-integrated lambda_mfp should be within 2x of Worseck+14 (~35 pMpc)
-        let mut req_z4 = PyigmToolkitRequest::default();
-        req_z4.redshift = 4.0;
+        let req_z4 = PyigmToolkitRequest {
+            redshift: 4.0,
+            ..Default::default()
+        };
         let res_z4 = run_pyigm_toolkit(&req_z4).expect("z=4.0 run should succeed");
         let ratio_z4 = res_z4.summary.lambda_mfp_cddf_pmpc / res_z4.summary.lambda_mfp_w14_pmpc;
         assert!(
