@@ -8469,6 +8469,41 @@ with h5py.File(path, "w") as f:
         assert!(j_eng.get("radmc3d_cli_path").is_none());
     }
 
+    #[test]
+    fn test_skirt_detect_local_rt_engines_honors_env_overrides_without_freezing() {
+        static SKIRT_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = SKIRT_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = crate::test_temp::TestTempDir::new("skirt-exe-probe");
+        let fake_skirt = dir.path().join("skirt");
+        let fake_radmc = dir.path().join("radmc3d");
+        std::fs::write(&fake_skirt, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::write(&fake_radmc, "#!/bin/sh\nexit 0\n").unwrap();
+
+        let prev_skirt = std::env::var_os("SKIRT_EXE");
+        let prev_radmc = std::env::var_os("RADMC3D_EXE");
+
+        std::env::remove_var("SKIRT_EXE");
+        std::env::remove_var("RADMC3D_EXE");
+        let baseline = cgs_core::skirt_toolkit::detect_local_rt_engines();
+        assert_eq!(baseline.active_engine, "native_rust");
+
+        std::env::set_var("SKIRT_EXE", &fake_skirt);
+        std::env::set_var("RADMC3D_EXE", &fake_radmc);
+        let both_detected = cgs_core::skirt_toolkit::detect_local_rt_engines();
+        assert!(both_detected.skirt_cli_detected);
+        assert!(both_detected.radmc3d_cli_detected);
+        assert_eq!(both_detected.dual_engine_mode, "native_plus_local_cli");
+
+        match prev_skirt {
+            Some(v) => std::env::set_var("SKIRT_EXE", v),
+            None => std::env::remove_var("SKIRT_EXE"),
+        }
+        match prev_radmc {
+            Some(v) => std::env::set_var("RADMC3D_EXE", v),
+            None => std::env::remove_var("RADMC3D_EXE"),
+        }
+    }
+
     #[tokio::test]
     async fn test_vpfit_toolkit_run_endpoint() {
         let state = AppState::new(PathBuf::from("nonexistent_ui"), std::env::temp_dir());
