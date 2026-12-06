@@ -12,7 +12,17 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist } from '../lib/rovingTablist';
-import { setDetectedOnlyBadge } from '../lib/engineLabel';
+import {
+  TOOLKIT_UPLOAD_ACCEPT,
+  exportToolkitCsv,
+  exportToolkitJson,
+  extractNumericPairs,
+  formatEngineProvenance,
+  parseUploadedToolkitFile,
+  triggerToolkitEnvInstall,
+  type EngineProvenanceMode,
+  type UploadedToolkitDataset,
+} from '../lib/toolkitRealTools';
 export type ColossusMassDef = '200m' | '200c' | 'vir';
 export type ColossusHmfModel = 'tinker08' | 'despali16';
 export type ColossusConcModel = 'diemer19' | 'dutton14' | 'ishiyama21';
@@ -95,7 +105,18 @@ interface ColossusExternalBridgeStatus {
   scipy_available: boolean;
   external_bridge_ready: boolean;
   engine_mode: string;
+  env_group?: string | null;
   install_command: string;
+}
+
+interface ColossusUpstreamResult {
+  ok: boolean;
+  engine_mode: EngineProvenanceMode;
+  package?: string;
+  version?: string;
+  summary?: Record<string, number>;
+  uploaded_results?: Array<Record<string, number>>;
+  error?: string;
 }
 
 interface ColossusToolkitResponse {
@@ -477,6 +498,10 @@ export class ColossusToolkitModal {
   private activeTab: ColossusTabId = 'profiles';
   private lastResult: ColossusToolkitResponse | null = null;
   private bridgeStatus: ColossusExternalBridgeStatus | null = null;
+  private activeEngineMode: EngineProvenanceMode = 'analytical_preview';
+  private upstreamResult: ColossusUpstreamResult | null = null;
+  private uploadedDataset: UploadedToolkitDataset | null = null;
+  private installBusy = false;
   private abortCtrl: AbortController | null = null;
   private statusAbortCtrl: AbortController | null = null;
   private runDebounceTimer: ReturnType<typeof setTimeout> | null = null;
@@ -606,7 +631,9 @@ export class ColossusToolkitModal {
           <div class="colossus-tk-header-left">
             <span aria-hidden="true">${iconSvg('scatter', 14)}</span>
             <h2 class="colossus-tk-title" id="colossus-tk-heading">COLOSSUS Cosmology, Concentration &amp; Splashback Studio</h2>
-            <span class="colossus-tk-badge" data-slot="engine" role="status" aria-live="polite">Native Rust Engine</span>
+            <span class="colossus-tk-badge" data-slot="engine" role="status" aria-live="polite">Analytical Preview</span>
+            <button type="button" class="colossus-tk-btn" data-action="install-env" style="display:none;">Install Managed Env (cgm)</button>
+            <button type="button" class="colossus-tk-btn" data-action="run-upstream" style="display:none;">Run Upstream</button>
           </div>
           <div class="colossus-tk-header-right">
             <label for="colossus-preset-select" class="sr-only">Preset</label>
@@ -617,7 +644,9 @@ export class ColossusToolkitModal {
               <option value="wmap9_group">WMAP9 Galaxy Group (z=0.2)</option>
               <option value="bolshoi_highz">Bolshoi Protocluster (z=2.0)</option>
             </select>
-            <button type="button" class="colossus-tk-btn" data-action="export-py">Export run_colossus.py</button>
+            <button type="button" class="colossus-tk-btn" data-action="export-py">Export Python</button>
+            <button type="button" class="colossus-tk-btn" data-action="export-json">Export JSON</button>
+            <button type="button" class="colossus-tk-btn" data-action="export-csv">Export CSV</button>
             <button type="button" class="colossus-tk-btn" data-action="copy-bib">Copy BibTeX</button>
             <button type="button" class="colossus-tk-btn" data-action="popout" aria-label="Pop out COLOSSUS Studio">Pop Out</button>
             <button type="button" class="colossus-tk-btn" data-action="close" aria-label="Close COLOSSUS Studio">Close</button>
@@ -663,6 +692,16 @@ export class ColossusToolkitModal {
                 <option value="dutton14">Dutton &amp; Maccio (2014)</option>
                 <option value="ishiyama21">Ishiyama et al. (2021)</option>
               </select>
+            </div>
+
+            <div class="colossus-tk-section-title">User Halo / Profile Data</div>
+            <div class="colossus-tk-field">
+              <input id="colossus-upload-input" type="file" accept="${TOOLKIT_UPLOAD_ACCEPT}" data-ctrl="upload-file" style="display:none;" />
+              <div style="display:flex;gap:6px;">
+                <button type="button" class="colossus-tk-btn" data-action="upload-file" style="flex:1;">Upload CSV / FITS / JSON</button>
+                <button type="button" class="colossus-tk-btn" data-action="clear-upload" style="display:none;">Clear</button>
+              </div>
+              <div class="colossus-tk-val" data-slot="upload-status" style="font-size:11px;color:var(--text-muted, #9299a8);white-space:normal;">No user dataset loaded</div>
             </div>
           </aside>
 
@@ -812,6 +851,28 @@ export class ColossusToolkitModal {
 
     root.querySelector('[data-action="close"]')?.addEventListener('click', () => this.close());
     root.querySelector('[data-action="export-py"]')?.addEventListener('click', () => this.downloadPythonScript());
+    root.querySelector('[data-action="export-json"]')?.addEventListener('click', () => this.downloadJsonExport());
+    root.querySelector('[data-action="export-csv"]')?.addEventListener('click', () => this.downloadCsvExport());
+    root.querySelector('[data-action="install-env"]')?.addEventListener('click', () => {
+      void this.installManagedEnv();
+    });
+    root.querySelector('[data-action="run-upstream"]')?.addEventListener('click', () => {
+      void this.runUpstreamModel();
+    });
+    const uploadInput = root.querySelector<HTMLInputElement>('[data-ctrl="upload-file"]');
+    root.querySelector('[data-action="upload-file"]')?.addEventListener('click', () => {
+      uploadInput?.click();
+    });
+    uploadInput?.addEventListener('change', () => {
+      const file = uploadInput.files?.[0];
+      if (file) void this.handleUploadedFile(file);
+      uploadInput.value = '';
+    });
+    root.querySelector('[data-action="clear-upload"]')?.addEventListener('click', () => {
+      this.uploadedDataset = null;
+      this.syncUploadUi();
+      if (this.lastResult) this.renderPlots();
+    });
     root.querySelector('[data-action="copy-py"]')?.addEventListener('click', () => {
       if (this.lastResult?.run_colossus_py) {
         void copyTextToClipboard(this.lastResult.run_colossus_py).then((ok) => {
@@ -902,6 +963,177 @@ export class ColossusToolkitModal {
     this.opts.onNotify?.('Exported run_colossus.py', 'Synced with current cosmology and halo parameters');
   }
 
+  private downloadJsonExport(): void {
+    if (!this.lastResult) return;
+    const prov = this.currentProvenance();
+    exportToolkitJson(
+      `colossus_${this.params.cosmology_name}_z${this.params.redshift.toFixed(2)}.json`,
+      {
+        toolkit: 'colossus',
+        engine_mode: prov.mode,
+        engine_label: prov.badgeText,
+        env_group: this.bridgeStatus?.env_group ?? 'cgm',
+        upstream_version: this.bridgeStatus?.colossus_version ?? null,
+        uploaded_file: this.uploadedDataset?.filename ?? null,
+        uploaded_rows: this.uploadedDataset?.rowCount ?? 0,
+      },
+      this.params,
+      {
+        analytical_preview: this.lastResult,
+        upstream: this.upstreamResult,
+      },
+    );
+    this.opts.onNotify?.('Exported COLOSSUS JSON', prov.badgeText);
+  }
+
+  private downloadCsvExport(): void {
+    if (!this.lastResult) return;
+    const r = this.lastResult;
+    if (this.activeTab === 'power') {
+      exportToolkitCsv(
+        'colossus_power_spectrum.csv',
+        ['k_h_mpc', 'log10_k', 'pk_z', 'pk_no_wiggle_z', 'delta2_k'],
+        r.power_spectrum.map((p) => [p.k_h_mpc, p.log10_k, p.pk_z, p.pk_no_wiggle_z, p.delta2_k]),
+      );
+    } else if (this.activeTab === 'hmf') {
+      exportToolkitCsv(
+        'colossus_hmf.csv',
+        ['log10_mass', 'sigma_m', 'nu', 'dn_dlnm_tinker08', 'dn_dlnm_despali16', 'n_gt_m_primary'],
+        r.hmf_curve.map((p) => [
+          p.log10_mass,
+          p.sigma_m,
+          p.nu,
+          p.dn_dlnm_tinker08,
+          p.dn_dlnm_despali16,
+          p.n_gt_m_primary,
+        ]),
+      );
+    } else if (this.activeTab === 'concentration') {
+      exportToolkitCsv(
+        'colossus_concentration.csv',
+        ['log10_mass', 'nu', 'n_eff', 'c_diemer19', 'c_dutton14', 'c_ishiyama21'],
+        r.concentration_curve.map((p) => [
+          p.log10_mass,
+          p.nu,
+          p.n_eff,
+          p.c_diemer19,
+          p.c_dutton14,
+          p.c_ishiyama21,
+        ]),
+      );
+    } else {
+      exportToolkitCsv(
+        'colossus_profiles.csv',
+        ['r_over_r200m', 'r_kpc_h', 'rho_nfw', 'rho_einasto', 'rho_dk14', 'slope_nfw', 'slope_einasto', 'slope_dk14'],
+        r.profile_curve.map((p) => [
+          p.r_over_r200m,
+          p.r_kpc_h,
+          p.rho_nfw,
+          p.rho_einasto,
+          p.rho_dk14,
+          p.slope_nfw,
+          p.slope_einasto,
+          p.slope_dk14,
+        ]),
+      );
+    }
+    this.opts.onNotify?.('Exported COLOSSUS CSV', `Active tab: ${this.activeTab}`);
+  }
+
+  private async handleUploadedFile(file: File): Promise<void> {
+    try {
+      const ds = await parseUploadedToolkitFile(file);
+      this.uploadedDataset = ds;
+      this.syncUploadUi();
+      if (this.lastResult) this.renderPlots();
+      this.opts.onNotify?.('Loaded user data', ds.summary);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      const slot = this.backdrop?.querySelector<HTMLElement>('[data-slot="upload-status"]');
+      if (slot) slot.textContent = `Upload error: ${msg}`;
+      this.opts.onNotify?.('Upload failed', msg);
+    }
+  }
+
+  private syncUploadUi(): void {
+    const slot = this.backdrop?.querySelector<HTMLElement>('[data-slot="upload-status"]');
+    const clearBtn = this.backdrop?.querySelector<HTMLButtonElement>('[data-action="clear-upload"]');
+    if (slot) {
+      slot.textContent = this.uploadedDataset ? this.uploadedDataset.summary : 'No user dataset loaded';
+    }
+    if (clearBtn) {
+      clearBtn.style.display = this.uploadedDataset ? 'inline-block' : 'none';
+    }
+  }
+
+  private currentProvenance() {
+    return formatEngineProvenance({
+      toolkitName: 'COLOSSUS',
+      packageLabel: 'colossus',
+      envGroup: this.bridgeStatus?.env_group ?? 'cgm',
+      activeMode: this.activeEngineMode,
+      upstreamInstalled: Boolean(this.bridgeStatus?.colossus_available),
+      upstreamVersion: this.bridgeStatus?.colossus_version ?? this.upstreamResult?.version ?? null,
+    });
+  }
+
+  private async installManagedEnv(): Promise<void> {
+    if (this.installBusy) return;
+    this.installBusy = true;
+    const btn = this.backdrop?.querySelector<HTMLButtonElement>('[data-action="install-env"]');
+    const badge = this.backdrop?.querySelector<HTMLElement>('[data-slot="engine"]');
+    if (btn) btn.disabled = true;
+    const envGroup = this.bridgeStatus?.env_group ?? 'cgm';
+    const res = await triggerToolkitEnvInstall({
+      envGroup,
+      onProgress: (txt) => {
+        if (badge) badge.textContent = `Installing ${envGroup}: ${txt.slice(0, 48)}`;
+      },
+    });
+    this.installBusy = false;
+    if (btn) btn.disabled = false;
+    if (res.ok) {
+      this.opts.onNotify?.('Managed env installed', `colossus ready in '${envGroup}'`);
+      await this.fetchBridgeStatus();
+    } else {
+      this.opts.onNotify?.('Install failed', res.error ?? 'Unknown error');
+      this.renderBridgeBadge();
+    }
+  }
+
+  private async runUpstreamModel(): Promise<void> {
+    const badge = this.backdrop?.querySelector<HTMLElement>('[data-slot="engine"]');
+    if (badge) badge.textContent = 'Running upstream colossus...';
+    try {
+      const resp = await fetch(`${API_BASE}/api/toolkits/colossus/upstream`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...this.params,
+          uploaded_rows: this.uploadedDataset?.rows.slice(0, 250) ?? [],
+        }),
+      });
+      const data = (await resp.json()) as ColossusUpstreamResult;
+      if (resp.ok && data.ok && data.engine_mode === 'upstream') {
+        this.upstreamResult = data;
+        this.activeEngineMode = 'upstream';
+        this.renderBridgeBadge();
+        this.opts.onNotify?.(
+          `Upstream colossus v${data.version ?? ''}`,
+          `c=${formatColossusNumber(data.summary?.concentration, 2)}, R_sp/R_200m=${formatColossusNumber(data.summary?.r_sp_over_r200m, 3)}`,
+        );
+      } else {
+        this.activeEngineMode = 'analytical_preview';
+        this.renderBridgeBadge();
+        this.opts.onNotify?.('Upstream unavailable', data.error ?? 'Falling back to Analytical Preview');
+      }
+    } catch (err) {
+      this.activeEngineMode = 'analytical_preview';
+      this.renderBridgeBadge();
+      this.opts.onNotify?.('Upstream error', err instanceof Error ? err.message : String(err));
+    }
+  }
+
   private async fetchBridgeStatus(): Promise<void> {
     this.statusAbortCtrl?.abort();
     const ctrl = new AbortController();
@@ -926,13 +1158,18 @@ export class ColossusToolkitModal {
 
   private renderBridgeBadge(): void {
     const el = this.backdrop?.querySelector<HTMLElement>('[data-slot="engine"]');
-    if (!el || !this.bridgeStatus) return;
-    if (this.bridgeStatus.colossus_available) {
-      const ver = this.bridgeStatus.colossus_version ? ` v${this.bridgeStatus.colossus_version}` : '';
-      setDetectedOnlyBadge(el, `colossus${ver}`);
-    } else {
-      el.textContent = 'Native Rust Engine';
-      el.dataset.tooltip = `Optional local bridge: ${this.bridgeStatus.install_command}`;
+    const installBtn = this.backdrop?.querySelector<HTMLButtonElement>('[data-action="install-env"]');
+    const upstreamBtn = this.backdrop?.querySelector<HTMLButtonElement>('[data-action="run-upstream"]');
+    if (!el) return;
+    const prov = this.currentProvenance();
+    el.textContent = prov.badgeText;
+    el.dataset.tooltip = prov.tooltip;
+    if (installBtn) {
+      installBtn.style.display = prov.installVisible ? 'inline-block' : 'none';
+      installBtn.textContent = prov.installLabel;
+    }
+    if (upstreamBtn) {
+      upstreamBtn.style.display = prov.upstreamInstalled ? 'inline-block' : 'none';
     }
   }
 
@@ -954,6 +1191,8 @@ export class ColossusToolkitModal {
       const data = (await resp.json()) as ColossusToolkitResponse;
       if (gen !== this.requestGen) return;
       this.lastResult = data;
+      this.activeEngineMode = 'analytical_preview';
+      this.renderBridgeBadge();
       if (this.pendingPresetId) {
         const pending = this.pendingPresetId;
         this.pendingPresetId = null;
@@ -1021,6 +1260,13 @@ export class ColossusToolkitModal {
       leftTitle.textContent = 'Halo Density Profiles (NFW, Einasto, DK14)';
       rightTitle.textContent = 'Logarithmic Slope d ln \u03c1 / d ln r (Splashback Caustic)';
       const xs = r.profile_curve.map((p) => Math.log10(Math.max(p.r_over_r200m, 1e-4)));
+      const uploadedPairs = this.uploadedDataset
+        ? extractNumericPairs(
+            this.uploadedDataset,
+            ['log10_mass', 'log_m', 'log10_r', 'r_over_r200m', 'log10_k', 'k'],
+            ['c200c', 'concentration', 'log10_rho', 'dn_dlnm', 'log10_pk', 'pk'],
+          )
+        : null;
       this.drawMultiLine(leftCanvas, {
         xLabel: 'log\u2081\u2080(r / R200m)',
         yLabel: 'log\u2081\u2080 \u03c1 [h\u00b2 M\u2609 kpc\u207b\u00b3]',
@@ -1028,6 +1274,9 @@ export class ColossusToolkitModal {
           { label: 'DK14', color: '#f2b84b', xs, ys: r.profile_curve.map((p) => p.log10_rho_dk14) },
           { label: 'Einasto', color: '#58c4dd', xs, ys: r.profile_curve.map((p) => p.log10_rho_einasto) },
           { label: 'NFW', color: '#a78bfa', xs, ys: r.profile_curve.map((p) => p.log10_rho_nfw) },
+          ...(uploadedPairs
+            ? [{ label: `User (${uploadedPairs.yCol})`, color: '#34d399', xs: uploadedPairs.xs, ys: uploadedPairs.ys }]
+            : []),
         ],
         vLines: [
           { x: 0, label: 'R200m', color: 'rgba(255,255,255,0.4)' },

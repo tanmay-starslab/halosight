@@ -4,7 +4,7 @@ import '../styles/studio-workspace.css';
 import { getLabGlassIcon } from '../icons/labGlassIcons';
 import { renderControlGlassIcon } from '../icons/renderGlassIcons';
 import { renderShellGlassIcon } from '../icons/shellGlassIcons';
-import { syncSwipePillIndicator } from '../lib/swipePill';
+import { disconnectSwipePillIndicator, syncSwipePillIndicator } from '../lib/swipePill';
 import {
   favoriteKeyForLab,
   getLabFavorites,
@@ -537,6 +537,7 @@ export class StudioWorkspace {
   destroy(): void {
     this.unsubFavorites?.();
     this.unsubFavorites = null;
+    disconnectSwipePillIndicator(this.catsEl);
     this.el.remove();
   }
 }
