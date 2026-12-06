@@ -389,3 +389,49 @@ def test_cli_demo_verify_particles_and_cube(
     cube_out = json.loads(capsys.readouterr().out)
     assert cube_out["header"]["splat_count"] == 64
     assert math.isclose(cube_out["header"]["total_weight"], 1.0e4 * (40.0**3), rel_tol=1e-14)
+
+
+def test_validate_rejects_f32_overflow_and_scale_underflow() -> None:
+    base_kwargs = dict(
+        position_kpc=(0.0, 0.0, 0.0),
+        scale_kpc=(1.0, 1.0, 1.0),
+        quat=(0.0, 0.0, 0.0, 1.0),
+        weight=1.0e6,
+        temperature_k=1.0e5,
+        metallicity_zsun=0.5,
+        opacity_kappa=0.0,
+        phase=bsp.SplatPhase.GAS,
+    )
+
+    for bad_field in (
+        {"position_kpc": (1.0e39, 0.0, 0.0)},
+        {"temperature_k": 1.0e39},
+        {"metallicity_zsun": 1.0e39},
+        {"opacity_kappa": 1.0e39},
+        {"scale_kpc": (1.0e-50, 1.0, 1.0)},
+    ):
+        kw = {**base_kwargs, **bad_field}
+        splat = bsp.AstroGaussianSplat(**kw)
+        with pytest.raises(bsp.SplatFormatError):
+            splat.validate()
+        with pytest.raises(bsp.SplatFormatError):
+            bsp.encode_splat_record(splat)
+
+
+def test_splats_from_particles_rejects_non_integer_phases() -> None:
+    pos = np.array([[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]])
+    for bad_phases in (
+        np.array([1.7, 0.0]),
+        1.7,
+        np.array([float("nan"), 0.0]),
+        np.array([True, False]),
+    ):
+        with pytest.raises(bsp.SplatFormatError):
+            bsp.splats_from_particles(
+                positions_kpc=pos,
+                smoothing_h_kpc=1.0,
+                masses_msun=1.0e7,
+                temps_k=1.0e5,
+                metallicities_zsun=0.3,
+                phases=bad_phases,
+            )

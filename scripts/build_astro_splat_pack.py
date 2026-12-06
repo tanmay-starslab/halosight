@@ -57,6 +57,17 @@ SPLAT_PACK_HEADER_SIZE: int = 40
 SPLAT_RECORD_BYTES: int = 64
 DEFAULT_MAX_SPLAT_COUNT: int = 50_000_000
 MIN_SCALE_KPC: float = 1.0e-12
+_F32_MAX: float = float(np.finfo(np.float32).max)
+
+
+def _is_finite_f32(val: float) -> bool:
+    v = float(val)
+    return math.isfinite(v) and abs(v) <= _F32_MAX and math.isfinite(float(np.float32(v)))
+
+
+def _is_positive_f32(val: float) -> bool:
+    v = float(val)
+    return _is_finite_f32(v) and v > 0.0 and float(np.float32(v)) > 0.0
 
 # Header: magic(8s), version(H), flags(H), splat_count(I), record_bytes(I),
 #         payload_crc32(I), total_weight(d), bounding_radius_kpc(f),
@@ -180,14 +191,14 @@ class AstroGaussianSplat:
 
     def validate(self) -> None:
         if len(self.position_kpc) != 3 or not all(
-            math.isfinite(v) for v in self.position_kpc
+            _is_finite_f32(v) for v in self.position_kpc
         ):
-            raise SplatFormatError("position_kpc must contain 3 finite values")
+            raise SplatFormatError("position_kpc must contain 3 finite float32-representable values")
         if len(self.scale_kpc) != 3 or not all(
-            math.isfinite(v) and v > 0.0 for v in self.scale_kpc
+            _is_positive_f32(v) for v in self.scale_kpc
         ):
             raise SplatFormatError(
-                "scale_kpc must contain 3 finite strictly positive values"
+                "scale_kpc must contain 3 finite strictly positive float32-representable values"
             )
         if len(self.quat) != 4 or not all(math.isfinite(v) for v in self.quat):
             raise SplatFormatError("quat must contain 4 finite values")
@@ -196,12 +207,12 @@ class AstroGaussianSplat:
             raise SplatFormatError("quat must have non-zero norm")
         if not math.isfinite(self.weight):
             raise SplatFormatError("weight must be finite")
-        if not math.isfinite(self.temperature_k) or self.temperature_k < 0.0:
-            raise SplatFormatError("temperature_k must be finite and non-negative")
-        if not math.isfinite(self.metallicity_zsun) or self.metallicity_zsun < 0.0:
-            raise SplatFormatError("metallicity_zsun must be finite and non-negative")
-        if not math.isfinite(self.opacity_kappa) or self.opacity_kappa < 0.0:
-            raise SplatFormatError("opacity_kappa must be finite and non-negative")
+        if not _is_finite_f32(self.temperature_k) or self.temperature_k < 0.0:
+            raise SplatFormatError("temperature_k must be finite float32-representable and non-negative")
+        if not _is_finite_f32(self.metallicity_zsun) or self.metallicity_zsun < 0.0:
+            raise SplatFormatError("metallicity_zsun must be finite float32-representable and non-negative")
+        if not _is_finite_f32(self.opacity_kappa) or self.opacity_kappa < 0.0:
+            raise SplatFormatError("opacity_kappa must be finite float32-representable and non-negative")
         try:
             SplatPhase(self.phase)
         except ValueError as exc:
@@ -424,6 +435,14 @@ def splats_from_particles(
     kappas = _broadcast_1d(opacity_kappa, n, "opacity_kappa")
 
     phase_arr = np.asarray(phases)
+    if np.issubdtype(phase_arr.dtype, np.bool_):
+        raise SplatFormatError("phases must contain integer SplatPhase values, got bool")
+    if np.issubdtype(phase_arr.dtype, np.floating):
+        if not np.all(np.isfinite(phase_arr)) or not np.all(phase_arr == np.floor(phase_arr)):
+            raise SplatFormatError("phases must contain finite integer values, got non-integer float")
+    elif not np.issubdtype(phase_arr.dtype, np.integer):
+        raise SplatFormatError(f"phases must have integer dtype, got {phase_arr.dtype}")
+
     if phase_arr.ndim == 0:
         phase_ints = np.full(n, int(SplatPhase(int(phase_arr))), dtype=np.int64)
     elif phase_arr.shape == (n,):
@@ -1012,20 +1031,20 @@ def build_demo_halo_splats(
 
 
 def _cmd_particles(args: argparse.Namespace) -> int:
-    data = np.load(args.input)
-    splats = splats_from_particles(
-        positions_kpc=data["positions_kpc"],
-        smoothing_h_kpc=data["smoothing_h_kpc"],
-        masses_msun=data["masses_msun"],
-        temps_k=data["temps_k"],
-        metallicities_zsun=data["metallicities_zsun"],
-        covariances_kpc2=data["covariances_kpc2"] if "covariances_kpc2" in data else None,
-        velocities_kms=data["velocities_kms"] if "velocities_kms" in data else None,
-        opacity_kappa=data["opacity_kappa"] if "opacity_kappa" in data else 0.0,
-        phases=data["phases"] if "phases" in data else SplatPhase.GAS,
-        hsml_to_sigma=args.hsml_to_sigma,
-        min_scale_kpc=args.min_scale_kpc,
-    )
+    with np.load(args.input, allow_pickle=False) as data:
+        splats = splats_from_particles(
+            positions_kpc=data["positions_kpc"],
+            smoothing_h_kpc=data["smoothing_h_kpc"],
+            masses_msun=data["masses_msun"],
+            temps_k=data["temps_k"],
+            metallicities_zsun=data["metallicities_zsun"],
+            covariances_kpc2=data["covariances_kpc2"] if "covariances_kpc2" in data else None,
+            velocities_kms=data["velocities_kms"] if "velocities_kms" in data else None,
+            opacity_kappa=data["opacity_kappa"] if "opacity_kappa" in data else 0.0,
+            phases=data["phases"] if "phases" in data else SplatPhase.GAS,
+            hsml_to_sigma=args.hsml_to_sigma,
+            min_scale_kpc=args.min_scale_kpc,
+        )
     header = write_splat_pack(args.output, splats)
     summary = {
         "mode": "particles",
@@ -1038,12 +1057,12 @@ def _cmd_particles(args: argparse.Namespace) -> int:
 
 
 def _cmd_cube(args: argparse.Namespace) -> int:
-    data = np.load(args.input)
-    density = data["density_cube"]
-    temps = data["temp_cube"] if "temp_cube" in data else args.default_temp_k
-    metals = (
-        data["metallicity_cube"] if "metallicity_cube" in data else args.default_metallicity
-    )
+    with np.load(args.input, allow_pickle=False) as data:
+        density = data["density_cube"]
+        temps = data["temp_cube"] if "temp_cube" in data else args.default_temp_k
+        metals = (
+            data["metallicity_cube"] if "metallicity_cube" in data else args.default_metallicity
+        )
     splats = splats_from_cube(
         density,
         temps,

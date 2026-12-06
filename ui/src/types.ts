@@ -325,6 +325,7 @@ export type CloudyModelId = 'c17-fg11' | 'c23-fg20';
 
 export interface VolumeCube {
   dim: number;
+  dims?: [number, number, number];
   data: Float32Array<ArrayBuffer>;
   field: string;
   center: [number, number, number];
