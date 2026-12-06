@@ -10,6 +10,7 @@
 
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -143,6 +144,16 @@ impl SimFormat {
         }
     }
 
+    /// Whether this simulation format stores axis-aligned Cartesian/AMR grid cells
+    /// (`AthenaPP`, `Ramses`, `Enzo`) rather than SPH particles or unstructured Voronoi cells.
+    ///
+    /// Volume deposition integrates exact cube-voxel overlap for these formats instead of
+    /// spherical M4 kernels, eliminating the 4-voxel coarse-lattice ripple while leaving
+    /// `hsml_kpc` (used by the ray caster) untouched.
+    pub const fn is_cartesian_grid(self) -> bool {
+        matches!(self, Self::AthenaPP | Self::Ramses | Self::Enzo)
+    }
+
     /// Hydrogen number-density floor `n_H` [cm^-3] for cells with `SFR > 0` to be classified as
     /// eEOS star-forming gas.
     ///
@@ -200,12 +211,78 @@ pub struct SnapshotMeta {
     /// synthetic presets, non-cosmological runs). See [`SnapshotMeta::cosmology_or_planck18`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cosmology: Option<crate::cosmology::FlatLcdmCosmology>,
+    /// Per-field count of non-finite or out-of-range particle values replaced during load
+    /// or sanitization (CONTRIBUTING invariant 5). Empty when all inputs were clean.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub sanitized_counts: BTreeMap<String, usize>,
 }
 
 impl SnapshotMeta {
     /// Header cosmology, else Planck 2018 (Planck Collaboration VI 2020, Table 2).
     pub fn cosmology_or_planck18(&self) -> crate::cosmology::FlatLcdmCosmology {
         self.cosmology.unwrap_or(crate::cosmology::FlatLcdmCosmology::PLANCK18)
+    }
+}
+
+/// Element-wise sanitization rule shared by fused `read_cgs1` decode and `sanitize_particles`.
+#[derive(Clone, Copy)]
+enum SanitizeRule {
+    /// Non-finite -> 0.
+    Finite,
+    /// Non-finite or negative -> 0.
+    NonNeg,
+    /// Non-finite or non-positive -> fallback.
+    Positive(f32),
+    /// Non-finite -> 0, else clamp to [0, 1].
+    Unit,
+}
+
+impl SanitizeRule {
+    #[inline(always)]
+    fn apply_one(self, v: f32) -> (f32, bool) {
+        match self {
+            Self::Finite => {
+                if !v.is_finite() {
+                    (0.0, true)
+                } else {
+                    (v, false)
+                }
+            }
+            Self::NonNeg => {
+                if !v.is_finite() || v < 0.0 {
+                    (0.0, true)
+                } else {
+                    (v, false)
+                }
+            }
+            Self::Positive(fallback) => {
+                if !v.is_finite() || v <= 0.0 {
+                    (fallback, true)
+                } else {
+                    (v, false)
+                }
+            }
+            Self::Unit => {
+                if !v.is_finite() {
+                    (0.0, true)
+                } else if !(0.0..=1.0).contains(&v) {
+                    (v.clamp(0.0, 1.0), true)
+                } else {
+                    (v.clamp(0.0, 1.0), false)
+                }
+            }
+        }
+    }
+
+    #[inline]
+    fn apply_slice(self, slice: &mut [f32]) -> usize {
+        let mut replaced = 0usize;
+        for v in slice.iter_mut() {
+            let (out, changed) = self.apply_one(*v);
+            *v = out;
+            replaced += usize::from(changed);
+        }
+        replaced
     }
 }
 
@@ -1211,7 +1288,9 @@ impl GasSnapshot {
             0u32
         };
 
-        let read_vec = |reader: &mut R, n: usize| -> Result<Vec<f32>, SnapshotError> {
+        let mut sanitized_counts = BTreeMap::<String, usize>::new();
+
+        let read_vec_raw = |reader: &mut R, n: usize| -> Result<Vec<f32>, SnapshotError> {
             let _total_bytes = n.checked_mul(4).ok_or_else(|| {
                 SnapshotError::InvalidFormat(format!("CGS1 vector length overflow: {n}"))
             })?;
@@ -1231,55 +1310,89 @@ impl GasSnapshot {
             Ok(out)
         };
 
-        let x_kpc = read_vec(&mut r, num_cells)?;
-        let y_kpc = read_vec(&mut r, num_cells)?;
-        let z_kpc = read_vec(&mut r, num_cells)?;
-        let vx_kms = read_vec(&mut r, num_cells)?;
-        let vy_kms = read_vec(&mut r, num_cells)?;
-        let vz_kms = read_vec(&mut r, num_cells)?;
-        let nh_cm3 = read_vec(&mut r, num_cells)?;
-        let temp_k = read_vec(&mut r, num_cells)?;
-        let metallicity_zsun = read_vec(&mut r, num_cells)?;
-        let hsml_kpc = read_vec(&mut r, num_cells)?;
-        let mass_msun = read_vec(&mut r, num_cells)?;
-        let x_hi = read_vec(&mut r, num_cells)?;
+        // Fused decode + sanitize in 64 KiB L1-resident chunks, eliminating a second full-RAM
+        // pass over all particle arrays while recording per-field replacement counts in `meta`.
+        let mut read_vec = |reader: &mut R,
+                            n: usize,
+                            field: &'static str,
+                            rule: SanitizeRule|
+         -> Result<Vec<f32>, SnapshotError> {
+            let _total_bytes = n.checked_mul(4).ok_or_else(|| {
+                SnapshotError::InvalidFormat(format!("CGS1 vector length overflow: {n}"))
+            })?;
+            const CHUNK_ELEMS: usize = 16_384; // 64 KiB
+            let mut out = Vec::with_capacity(n.min(65_536));
+            let mut buf = vec![0u8; n.min(CHUNK_ELEMS) * 4];
+            let mut remaining = n;
+            let mut replaced = 0usize;
+            while remaining > 0 {
+                let take = remaining.min(CHUNK_ELEMS);
+                let byte_len = take * 4;
+                reader.read_exact(&mut buf[..byte_len])?;
+                for chunk in buf[..byte_len].as_chunks::<4>().0 {
+                    let (v, changed) = rule.apply_one(f32::from_le_bytes(*chunk));
+                    out.push(v);
+                    replaced += usize::from(changed);
+                }
+                remaining -= take;
+            }
+            if replaced > 0 {
+                sanitized_counts.insert(field.to_string(), replaced);
+            }
+            Ok(out)
+        };
+
+        use SanitizeRule::{Finite, NonNeg, Positive, Unit};
+
+        let x_kpc = read_vec(&mut r, num_cells, "x_kpc", Finite)?;
+        let y_kpc = read_vec(&mut r, num_cells, "y_kpc", Finite)?;
+        let z_kpc = read_vec(&mut r, num_cells, "z_kpc", Finite)?;
+        let vx_kms = read_vec(&mut r, num_cells, "vx_kms", Finite)?;
+        let vy_kms = read_vec(&mut r, num_cells, "vy_kms", Finite)?;
+        let vz_kms = read_vec(&mut r, num_cells, "vz_kms", Finite)?;
+        let nh_cm3 = read_vec(&mut r, num_cells, "nh_cm3", Positive(1.0e-12))?;
+        let temp_k = read_vec(&mut r, num_cells, "temp_k", Positive(1.0e4))?;
+        let metallicity_zsun = read_vec(&mut r, num_cells, "metallicity_zsun", NonNeg)?;
+        let hsml_kpc = read_vec(&mut r, num_cells, "hsml_kpc", Positive(1.0e-3))?;
+        let mass_msun = read_vec(&mut r, num_cells, "mass_msun", Positive(1.0))?;
+        let x_hi = read_vec(&mut r, num_cells, "x_hi", Unit)?;
 
         let (bx_ug, by_ug, bz_ug) = if version >= 3 && (flags & CGS1_FLAG_BFIELD != 0) {
             (
-                read_vec(&mut r, num_cells)?,
-                read_vec(&mut r, num_cells)?,
-                read_vec(&mut r, num_cells)?,
+                read_vec(&mut r, num_cells, "bx_ug", Finite)?,
+                read_vec(&mut r, num_cells, "by_ug", Finite)?,
+                read_vec(&mut r, num_cells, "bz_ug", Finite)?,
             )
         } else {
             (Vec::new(), Vec::new(), Vec::new())
         };
         let ne_cm3 = if version >= 3 && (flags & CGS1_FLAG_NE != 0) {
-            read_vec(&mut r, num_cells)?
+            read_vec(&mut r, num_cells, "ne_cm3", NonNeg)?
         } else {
             Vec::new()
         };
         let sfr_msun_yr = if version >= 3 && (flags & CGS1_FLAG_SFR != 0) {
-            read_vec(&mut r, num_cells)?
+            read_vec(&mut r, num_cells, "sfr_msun_yr", NonNeg)?
         } else {
             Vec::new()
         };
         let dust_msun = if version >= 3 && (flags & CGS1_FLAG_DUST != 0) {
-            read_vec(&mut r, num_cells)?
+            read_vec(&mut r, num_cells, "dust_msun", NonNeg)?
         } else {
             Vec::new()
         };
         let element_abundances =
             if version >= 4 && (flags & CGS1_FLAG_ELEMENT_ABUNDANCES != 0) {
                 Some(ElementAbundances {
-                    c_frac: read_vec(&mut r, num_cells)?,
-                    n_frac: read_vec(&mut r, num_cells)?,
-                    o_frac: read_vec(&mut r, num_cells)?,
-                    ne_frac: read_vec(&mut r, num_cells)?,
-                    mg_frac: read_vec(&mut r, num_cells)?,
-                    si_frac: read_vec(&mut r, num_cells)?,
-                    fe_frac: read_vec(&mut r, num_cells)?,
+                    c_frac: read_vec_raw(&mut r, num_cells)?,
+                    n_frac: read_vec_raw(&mut r, num_cells)?,
+                    o_frac: read_vec_raw(&mut r, num_cells)?,
+                    ne_frac: read_vec_raw(&mut r, num_cells)?,
+                    mg_frac: read_vec_raw(&mut r, num_cells)?,
+                    si_frac: read_vec_raw(&mut r, num_cells)?,
+                    fe_frac: read_vec_raw(&mut r, num_cells)?,
                     h_frac: if flags & CGS1_FLAG_H_MASS_FRACTION != 0 {
-                        read_vec(&mut r, num_cells)?
+                        read_vec_raw(&mut r, num_cells)?
                     } else {
                         Vec::new()
                     },
@@ -1320,22 +1433,22 @@ impl GasSnapshot {
             }
             let num_stars = num_stars_u64 as usize;
             let stars_opt = if num_stars > 0 {
-                let sx = read_vec(&mut r, num_stars)?;
-                let sy = read_vec(&mut r, num_stars)?;
-                let sz = read_vec(&mut r, num_stars)?;
-                let sh = read_vec(&mut r, num_stars)?;
-                let slg = read_vec(&mut r, num_stars)?;
-                let slr = read_vec(&mut r, num_stars)?;
-                let sli = read_vec(&mut r, num_stars)?;
+                let sx = read_vec(&mut r, num_stars, "stars.x_kpc", Finite)?;
+                let sy = read_vec(&mut r, num_stars, "stars.y_kpc", Finite)?;
+                let sz = read_vec(&mut r, num_stars, "stars.z_kpc", Finite)?;
+                let sh = read_vec(&mut r, num_stars, "stars.hsml_kpc", Positive(1.0e-3))?;
+                let slg = read_vec(&mut r, num_stars, "stars.lum_g", NonNeg)?;
+                let slr = read_vec(&mut r, num_stars, "stars.lum_r", NonNeg)?;
+                let sli = read_vec(&mut r, num_stars, "stars.lum_i", NonNeg)?;
                 let (svx, svy, svz, smass, sage, smet) =
                     if version >= 3 && (flags & CGS1_FLAG_STAR_KINEMATICS != 0) {
                         (
-                            read_vec(&mut r, num_stars)?,
-                            read_vec(&mut r, num_stars)?,
-                            read_vec(&mut r, num_stars)?,
-                            read_vec(&mut r, num_stars)?,
-                            read_vec(&mut r, num_stars)?,
-                            read_vec(&mut r, num_stars)?,
+                            read_vec(&mut r, num_stars, "stars.vx_kms", Finite)?,
+                            read_vec(&mut r, num_stars, "stars.vy_kms", Finite)?,
+                            read_vec(&mut r, num_stars, "stars.vz_kms", Finite)?,
+                            read_vec(&mut r, num_stars, "stars.mass_msun", NonNeg)?,
+                            read_vec(&mut r, num_stars, "stars.age_gyr", NonNeg)?,
+                            read_vec(&mut r, num_stars, "stars.metallicity_zsun", NonNeg)?,
                         )
                     } else {
                         (
@@ -1380,17 +1493,22 @@ impl GasSnapshot {
             let num_bh = num_bh_u64 as usize;
             if num_bh > 0 {
                 Some(BlackHoleParticles {
-                    x_kpc: read_vec(&mut r, num_bh)?,
-                    y_kpc: read_vec(&mut r, num_bh)?,
-                    z_kpc: read_vec(&mut r, num_bh)?,
-                    vx_kms: read_vec(&mut r, num_bh)?,
-                    vy_kms: read_vec(&mut r, num_bh)?,
-                    vz_kms: read_vec(&mut r, num_bh)?,
-                    mass_msun: read_vec(&mut r, num_bh)?,
-                    mdot_msun_yr: read_vec(&mut r, num_bh)?,
-                    cum_egy_therm: read_vec(&mut r, num_bh)?,
-                    cum_egy_kin: read_vec(&mut r, num_bh)?,
-                    eddington_ratio: read_vec(&mut r, num_bh)?,
+                    x_kpc: read_vec(&mut r, num_bh, "black_holes.x_kpc", Finite)?,
+                    y_kpc: read_vec(&mut r, num_bh, "black_holes.y_kpc", Finite)?,
+                    z_kpc: read_vec(&mut r, num_bh, "black_holes.z_kpc", Finite)?,
+                    vx_kms: read_vec(&mut r, num_bh, "black_holes.vx_kms", Finite)?,
+                    vy_kms: read_vec(&mut r, num_bh, "black_holes.vy_kms", Finite)?,
+                    vz_kms: read_vec(&mut r, num_bh, "black_holes.vz_kms", Finite)?,
+                    mass_msun: read_vec(&mut r, num_bh, "black_holes.mass_msun", NonNeg)?,
+                    mdot_msun_yr: read_vec(&mut r, num_bh, "black_holes.mdot_msun_yr", NonNeg)?,
+                    cum_egy_therm: read_vec(&mut r, num_bh, "black_holes.cum_egy_therm", NonNeg)?,
+                    cum_egy_kin: read_vec(&mut r, num_bh, "black_holes.cum_egy_kin", NonNeg)?,
+                    eddington_ratio: read_vec(
+                        &mut r,
+                        num_bh,
+                        "black_holes.eddington_ratio",
+                        NonNeg,
+                    )?,
                 })
             } else {
                 None
@@ -1399,7 +1517,7 @@ impl GasSnapshot {
             None
         };
 
-        let mut snap = Self {
+        let snap = Self {
             meta: SnapshotMeta {
                 periodic: false,
                 name,
@@ -1415,6 +1533,7 @@ impl GasSnapshot {
                 yhat,
                 lhat,
                 cosmology: None,
+                sanitized_counts,
             },
             x_kpc,
             y_kpc,
@@ -1438,101 +1557,91 @@ impl GasSnapshot {
             black_holes,
             element_abundances,
         };
-        snap.sanitize_particles();
         Ok(snap)
     }
 
     /// Sanitize all particle arrays in place so non-finite (`NaN`/`Inf`) or physically
     /// invalid (non-positive density/temperature/smoothing-length/mass) entries cannot
     /// poison downstream SVO, voxelization, or bounding-box kernels.
+    ///
+    /// Per-field replacement counts are recorded in `self.meta.sanitized_counts`
+    /// (CONTRIBUTING invariant 5).
     pub fn sanitize_particles(&mut self) {
         use rayon::prelude::*;
-        #[derive(Clone, Copy)]
-        enum Rule {
-            /// Non-finite -> 0.
-            Finite,
-            /// Non-finite or negative -> 0.
-            NonNeg,
-            /// Non-finite or non-positive -> fallback.
-            Positive(f32),
-            /// Non-finite -> 0, else clamp to [0, 1].
-            Unit,
-        }
-        fn apply(slice: &mut [f32], rule: Rule) {
-            for v in slice.iter_mut() {
-                match rule {
-                    Rule::Finite if !v.is_finite() => *v = 0.0,
-                    Rule::NonNeg if !v.is_finite() || *v < 0.0 => *v = 0.0,
-                    Rule::Positive(fallback) if !v.is_finite() || *v <= 0.0 => *v = fallback,
-                    Rule::Unit => {
-                        *v = if v.is_finite() {
-                            v.clamp(0.0, 1.0)
-                        } else {
-                            0.0
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-        use Rule::{Finite, NonNeg, Positive, Unit};
+        use SanitizeRule::{Finite, NonNeg, Positive, Unit};
 
         // One task per array in a single fork-join: each element is fixed independently, so the
         // result is bit-identical to the serial pass whatever the thread count.
-        let mut jobs: Vec<(&mut [f32], Rule)> = vec![
-            (&mut self.x_kpc, Finite),
-            (&mut self.y_kpc, Finite),
-            (&mut self.z_kpc, Finite),
-            (&mut self.vx_kms, Finite),
-            (&mut self.vy_kms, Finite),
-            (&mut self.vz_kms, Finite),
-            (&mut self.nh_cm3, Positive(1.0e-12)),
-            (&mut self.temp_k, Positive(1.0e4)),
-            (&mut self.metallicity_zsun, NonNeg),
-            (&mut self.hsml_kpc, Positive(1.0e-3)),
-            (&mut self.mass_msun, Positive(1.0)),
-            (&mut self.x_hi, Unit),
-            (&mut self.bx_ug, Finite),
-            (&mut self.by_ug, Finite),
-            (&mut self.bz_ug, Finite),
-            (&mut self.ne_cm3, NonNeg),
-            (&mut self.sfr_msun_yr, NonNeg),
-            (&mut self.dust_msun, NonNeg),
+        let mut jobs: Vec<(&'static str, &mut [f32], SanitizeRule)> = vec![
+            ("x_kpc", &mut self.x_kpc, Finite),
+            ("y_kpc", &mut self.y_kpc, Finite),
+            ("z_kpc", &mut self.z_kpc, Finite),
+            ("vx_kms", &mut self.vx_kms, Finite),
+            ("vy_kms", &mut self.vy_kms, Finite),
+            ("vz_kms", &mut self.vz_kms, Finite),
+            ("nh_cm3", &mut self.nh_cm3, Positive(1.0e-12)),
+            ("temp_k", &mut self.temp_k, Positive(1.0e4)),
+            ("metallicity_zsun", &mut self.metallicity_zsun, NonNeg),
+            ("hsml_kpc", &mut self.hsml_kpc, Positive(1.0e-3)),
+            ("mass_msun", &mut self.mass_msun, Positive(1.0)),
+            ("x_hi", &mut self.x_hi, Unit),
+            ("bx_ug", &mut self.bx_ug, Finite),
+            ("by_ug", &mut self.by_ug, Finite),
+            ("bz_ug", &mut self.bz_ug, Finite),
+            ("ne_cm3", &mut self.ne_cm3, NonNeg),
+            ("sfr_msun_yr", &mut self.sfr_msun_yr, NonNeg),
+            ("dust_msun", &mut self.dust_msun, NonNeg),
         ];
         if let Some(stars) = &mut self.stars {
             jobs.extend([
-                (&mut stars.x_kpc[..], Finite),
-                (&mut stars.y_kpc, Finite),
-                (&mut stars.z_kpc, Finite),
-                (&mut stars.hsml_kpc, Positive(1.0e-3)),
-                (&mut stars.lum_g, NonNeg),
-                (&mut stars.lum_r, NonNeg),
-                (&mut stars.lum_i, NonNeg),
-                (&mut stars.vx_kms, Finite),
-                (&mut stars.vy_kms, Finite),
-                (&mut stars.vz_kms, Finite),
-                (&mut stars.mass_msun, NonNeg),
-                (&mut stars.age_gyr, NonNeg),
-                (&mut stars.metallicity_zsun, NonNeg),
+                ("stars.x_kpc", &mut stars.x_kpc[..], Finite),
+                ("stars.y_kpc", &mut stars.y_kpc, Finite),
+                ("stars.z_kpc", &mut stars.z_kpc, Finite),
+                ("stars.hsml_kpc", &mut stars.hsml_kpc, Positive(1.0e-3)),
+                ("stars.lum_g", &mut stars.lum_g, NonNeg),
+                ("stars.lum_r", &mut stars.lum_r, NonNeg),
+                ("stars.lum_i", &mut stars.lum_i, NonNeg),
+                ("stars.vx_kms", &mut stars.vx_kms, Finite),
+                ("stars.vy_kms", &mut stars.vy_kms, Finite),
+                ("stars.vz_kms", &mut stars.vz_kms, Finite),
+                ("stars.mass_msun", &mut stars.mass_msun, NonNeg),
+                ("stars.age_gyr", &mut stars.age_gyr, NonNeg),
+                ("stars.metallicity_zsun", &mut stars.metallicity_zsun, NonNeg),
             ]);
         }
         if let Some(bhs) = &mut self.black_holes {
             jobs.extend([
-                (&mut bhs.x_kpc[..], Finite),
-                (&mut bhs.y_kpc, Finite),
-                (&mut bhs.z_kpc, Finite),
-                (&mut bhs.vx_kms, Finite),
-                (&mut bhs.vy_kms, Finite),
-                (&mut bhs.vz_kms, Finite),
-                (&mut bhs.mass_msun, NonNeg),
-                (&mut bhs.mdot_msun_yr, NonNeg),
-                (&mut bhs.cum_egy_therm, NonNeg),
-                (&mut bhs.cum_egy_kin, NonNeg),
-                (&mut bhs.eddington_ratio, NonNeg),
+                ("black_holes.x_kpc", &mut bhs.x_kpc[..], Finite),
+                ("black_holes.y_kpc", &mut bhs.y_kpc, Finite),
+                ("black_holes.z_kpc", &mut bhs.z_kpc, Finite),
+                ("black_holes.vx_kms", &mut bhs.vx_kms, Finite),
+                ("black_holes.vy_kms", &mut bhs.vy_kms, Finite),
+                ("black_holes.vz_kms", &mut bhs.vz_kms, Finite),
+                ("black_holes.mass_msun", &mut bhs.mass_msun, NonNeg),
+                ("black_holes.mdot_msun_yr", &mut bhs.mdot_msun_yr, NonNeg),
+                ("black_holes.cum_egy_therm", &mut bhs.cum_egy_therm, NonNeg),
+                ("black_holes.cum_egy_kin", &mut bhs.cum_egy_kin, NonNeg),
+                (
+                    "black_holes.eddington_ratio",
+                    &mut bhs.eddington_ratio,
+                    NonNeg,
+                ),
             ]);
         }
-        jobs.into_par_iter()
-            .for_each(|(slice, rule)| apply(slice, rule));
+        let counts: Vec<(&'static str, usize)> = jobs
+            .into_par_iter()
+            .filter_map(|(name, slice, rule)| {
+                let replaced = rule.apply_slice(slice);
+                (replaced > 0).then_some((name, replaced))
+            })
+            .collect();
+        for (name, count) in counts {
+            *self
+                .meta
+                .sanitized_counts
+                .entry(name.to_string())
+                .or_insert(0) += count;
+        }
     }
 
     pub fn load_cgs1_file(path: &Path) -> Result<Self, SnapshotError> {
@@ -1735,6 +1844,7 @@ impl GasSnapshot {
                 yhat: default_yhat(),
                 lhat: default_lhat(),
                 cosmology: None,
+                sanitized_counts: Default::default(),
             },
             x_kpc,
             y_kpc,
@@ -2040,6 +2150,7 @@ impl GasSnapshot {
                 yhat: default_yhat(),
                 lhat: default_lhat(),
                 cosmology: None,
+                sanitized_counts: Default::default(),
             },
             x_kpc,
             y_kpc,
@@ -2171,6 +2282,7 @@ impl GasSnapshot {
                 yhat: default_yhat(),
                 lhat: default_lhat(),
                 cosmology: None,
+                sanitized_counts: Default::default(),
             },
             x_kpc,
             y_kpc,
@@ -2290,6 +2402,7 @@ impl GasSnapshot {
                 yhat: default_yhat(),
                 lhat: default_lhat(),
                 cosmology: None,
+                sanitized_counts: Default::default(),
             },
             x_kpc,
             y_kpc,
@@ -2410,6 +2523,7 @@ impl GasSnapshot {
                 yhat: default_yhat(),
                 lhat: default_lhat(),
                 cosmology: None,
+                sanitized_counts: Default::default(),
             },
             x_kpc,
             y_kpc,
