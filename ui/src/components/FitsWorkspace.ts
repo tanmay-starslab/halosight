@@ -88,7 +88,7 @@ import {
   prepareStretchContext,
   type StretchContext,
 } from './Observatory2DInspector';
-import { BINARY_ACCEPT, readPayload } from '../api/binaryPayload';
+import { BINARY_ACCEPT, isNumericArray, readPayload } from '../api/binaryPayload';
 
 function axisGlassIcon(axis: Map2DAxisId): RenderGlassIconName {
   if (axis === 'xz') return 'map-axis-xz';
@@ -306,7 +306,7 @@ interface BackendFieldMapResponse {
   half_extent_kpc?: number;
   p5?: number;
   p99?: number;
-  values: Array<number | null>;
+  values: ArrayLike<number | null>;
 }
 
 let fitsWorkspaceStylesInjected = false;
@@ -1968,7 +1968,7 @@ export class FitsWorkspace {
         h <= 0 ||
         w > 4096 ||
         h > 4096 ||
-        !Array.isArray(resp.values) ||
+        !isNumericArray(resp.values) ||
         resp.values.length < w * h
       ) {
         throw new Error('Invalid backend 2D map payload');

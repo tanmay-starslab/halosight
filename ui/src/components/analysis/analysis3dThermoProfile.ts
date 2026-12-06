@@ -42,6 +42,8 @@ export interface RayCastRequestPayload {
     run_voigt_fit: boolean;
   };
   include_samples: true;
+  include_flux_true: false;
+  include_flux_lsf: false;
 }
 
 export interface ParsedRustRayThermodynamics {
@@ -173,6 +175,8 @@ export function buildRayCastRequestPayload(
       run_voigt_fit: false,
     },
     include_samples: true,
+    include_flux_true: false,
+    include_flux_lsf: false,
   };
 }
 

@@ -1653,3 +1653,36 @@ def test_mcp_phase_abc_readonly_tools_parity() -> None:
     )
     assert blocked is not None and blocked["result"]["isError"] is True
     assert blocked["result"]["structuredContent"]["requires_confirmation"] is True
+
+
+def test_mcp_binary_payload_negotiation_and_decoding() -> None:
+    from unittest import mock
+
+    fixture = Path(__file__).resolve().parents[2] / "crates/cgs-server/tests/fixtures/binary_payload"
+    raw_bin = (fixture / "payload.bin").read_bytes()
+    expected = json.loads((fixture / "payload.json").read_text(encoding="utf-8"))
+
+    # 1. default_http_request decodes application/x-cgs-bin responses transparently
+    bin_resp = mock.MagicMock()
+    bin_resp.__enter__.return_value = bin_resp
+    bin_resp.status = 200
+    bin_resp.headers = {"Content-Type": mcp.BINARY_MIME}
+    bin_resp.read.return_value = raw_bin
+    fake_opener = mock.MagicMock()
+    fake_opener.open.return_value = bin_resp
+    with mock.patch("urllib.request.build_opener", return_value=fake_opener):
+        status, body = mcp.default_http_request(
+            "POST",
+            "http://127.0.0.1:8790/api/maps/panel-grid",
+            {"panels": ["T"]},
+            {"Accept": mcp.BINARY_ACCEPT},
+            5.0,
+        )
+    assert status == 200
+    assert body == expected
+
+    # 2. CgsMcpServer(binary=True) advertises application/x-cgs-bin in Accept header
+    server_bin = mcp.CgsMcpServer(base_url="http://127.0.0.1:8790", binary=True)
+    assert server_bin._headers()["Accept"].startswith(mcp.BINARY_MIME)
+    server_json = mcp.CgsMcpServer(base_url="http://127.0.0.1:8790", binary=False)
+    assert server_json._headers()["Accept"] == "application/json"
