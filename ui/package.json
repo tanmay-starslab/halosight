@@ -8,7 +8,8 @@
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview --port 4173",
     "typecheck": "tsc --noEmit",
-    "test": "node scripts/run-tests.mjs"
+    "test": "node scripts/run-tests.mjs",
+    "build:tooltip": "node scripts/build-standalone-tooltip.mjs"
   },
   "devDependencies": {
     "esbuild": "^0.25.12",
