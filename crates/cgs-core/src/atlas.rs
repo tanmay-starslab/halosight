@@ -47,6 +47,23 @@ pub const DISK_CACHE_SUBDIRS: &[&str] = &[
     "zoom_multifile",
 ];
 
+/// Subdirectories directly owned and pruned by [`DiskCache`] (excluding `"derived"` and
+/// `"snapcache"`, which are managed by their own [`crate::derived_cache::DerivedDiskCache`]
+/// instances with independent LRU maps and budgets).
+pub const DISK_CACHE_OWNED_SUBDIRS: &[&str] = &[
+    "hf",
+    "ism",
+    "cgm",
+    "icm",
+    "igm",
+    "portals-fallback",
+    "tng",
+    "tng-spectra",
+    "obs_archive",
+    "tap",
+    "zoom_multifile",
+];
+
 static DISK_CACHE_TMP_COUNTER: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -423,6 +440,7 @@ pub struct DiskCache {
     prune_interval: Duration,
     last_prune: Arc<Mutex<Option<Instant>>>,
     bytes_written_since_prune: Arc<AtomicU64>,
+    evictions: Arc<AtomicU64>,
     pinned: Arc<Mutex<HashMap<PathBuf, usize>>>,
 }
 
@@ -436,6 +454,7 @@ impl DiskCache {
             prune_interval: DEFAULT_DISK_CACHE_PRUNE_INTERVAL,
             last_prune: Arc::new(Mutex::new(None)),
             bytes_written_since_prune: Arc::new(AtomicU64::new(0)),
+            evictions: Arc::new(AtomicU64::new(0)),
             pinned: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -469,7 +488,8 @@ impl DiskCache {
             let canon_root = canonicalize_best_effort(&self.root);
             match path.strip_prefix(&canon_root) {
                 Ok(r) => (canon_root, r.to_path_buf()),
-                Err(_) => return false,
+                // Fail closed: any path outside `self.root` / `canon_root` must be refused.
+                Err(_) => return true,
             }
         };
         for comp in rel.components() {
@@ -530,6 +550,10 @@ impl DiskCache {
 
     pub fn set_max_bytes(&self, max_bytes: u64) {
         self.max_bytes.store(max_bytes, Ordering::Relaxed);
+    }
+
+    pub fn evictions(&self) -> u64 {
+        self.evictions.load(Ordering::Relaxed)
     }
 
     fn snapshot_pinned_paths(&self, canonical_root: Option<&Path>) -> Option<HashSet<PathBuf>> {
@@ -841,7 +865,7 @@ impl DiskCache {
         let mut dirs: Vec<PathBuf> = Vec::new();
         let mut live: Vec<Candidate> = Vec::new();
 
-        for sub in DISK_CACHE_SUBDIRS {
+        for sub in DISK_CACHE_OWNED_SUBDIRS {
             let sub_path = walk_root.join(sub);
             let Ok(meta) = fs::symlink_metadata(&sub_path) else {
                 continue;
@@ -902,6 +926,7 @@ impl DiskCache {
                         }
                         report.expired_removed += 1;
                         report.bytes_freed = report.bytes_freed.saturating_add(size);
+                        self.evictions.fetch_add(1, Ordering::Relaxed);
                     }
                     continue;
                 }
@@ -941,6 +966,7 @@ impl DiskCache {
                     total_bytes = total_bytes.saturating_sub(cand.size);
                     report.lru_removed += 1;
                     report.bytes_freed = report.bytes_freed.saturating_add(cand.size);
+                    self.evictions.fetch_add(1, Ordering::Relaxed);
                 }
             }
         }
@@ -979,6 +1005,17 @@ impl DiskCache {
     /// Safely remove unpinned regular cached files (and empty subdirectories strictly inside
     /// `self.root`), skipping symlinks, active temp/partial download files, and pinned paths.
     pub fn clear_unpinned(&self) -> (u64, u64) {
+        self.clear_unpinned_in(DISK_CACHE_SUBDIRS)
+    }
+
+    /// Like [`Self::clear_unpinned`], scoped strictly to [`DISK_CACHE_OWNED_SUBDIRS`] so
+    /// `"derived"` and `"snapcache"` can be cleared through their own [`crate::derived_cache::DerivedDiskCache`]
+    /// instances without desynchronizing in-memory LRU maps.
+    pub fn clear_unpinned_owned(&self) -> (u64, u64) {
+        self.clear_unpinned_in(DISK_CACHE_OWNED_SUBDIRS)
+    }
+
+    fn clear_unpinned_in(&self, subdirs: &[&str]) -> (u64, u64) {
         let Some(canonical_root) = validate_walkable_cache_root(&self.root) else {
             return (0, 0);
         };
@@ -991,7 +1028,7 @@ impl DiskCache {
         let mut dirs_to_visit = Vec::new();
         let mut subdirs_postorder = Vec::new();
 
-        for sub in DISK_CACHE_SUBDIRS {
+        for sub in subdirs {
             let sub_path = canonical_root.join(sub);
             let Ok(meta) = fs::symlink_metadata(&sub_path) else {
                 continue;
@@ -1060,19 +1097,50 @@ impl DiskCache {
             }
         }
 
-        for dir in subdirs_postorder.into_iter().rev() {
-            if dir != canonical_root && dir.starts_with(&canonical_root) {
-                let _ = fs::remove_dir(&dir);
-            }
-        }
+        self.remove_empty_unprotected_dirs(
+            &canonical_root,
+            subdirs_postorder,
+            pinned_paths.as_ref(),
+        );
 
         (cleared_files, freed_bytes)
     }
 
-    /// Update `max_bytes` and evict oldest-modified unpinned files beneath `self.root` until
+    fn remove_empty_unprotected_dirs(
+        &self,
+        canonical_root: &Path,
+        mut dirs: Vec<PathBuf>,
+        initial_pinned: Option<&HashSet<PathBuf>>,
+    ) {
+        let fresh_pinned = self.snapshot_pinned_paths(Some(canonical_root));
+        let is_protected_dir = |dir: &Path| {
+            initial_pinned.is_some_and(|set| set.iter().any(|pin| pin.starts_with(dir)))
+                || fresh_pinned
+                    .as_ref()
+                    .is_some_and(|set| set.iter().any(|pin| pin.starts_with(dir)))
+        };
+        dirs.sort_by_cached_key(|d| std::cmp::Reverse(d.components().count()));
+        for dir in dirs {
+            if dir != canonical_root && dir.starts_with(canonical_root) && !is_protected_dir(&dir) {
+                let _ = fs::remove_dir(&dir);
+            }
+        }
+    }
+
+    /// Update `max_bytes` and evict least-recently-used unpinned files beneath `self.root` until
     /// total disk usage is `<= max_bytes`, skipping symlinks and active temp/partial files.
     pub fn enforce_quota(&self, max_bytes: u64) -> (u64, u64, u64) {
         self.set_max_bytes(max_bytes);
+        self.enforce_quota_in(max_bytes, DISK_CACHE_SUBDIRS)
+    }
+
+    /// Evict least-recently-used unpinned files strictly under [`DISK_CACHE_OWNED_SUBDIRS`]
+    /// until their total usage is `<= target_bytes`, without mutating `self.max_bytes`.
+    pub fn enforce_quota_owned(&self, target_bytes: u64) -> (u64, u64, u64) {
+        self.enforce_quota_in(target_bytes, DISK_CACHE_OWNED_SUBDIRS)
+    }
+
+    fn enforce_quota_in(&self, max_bytes: u64, subdirs: &[&str]) -> (u64, u64, u64) {
         let Some(canonical_root) = validate_walkable_cache_root(&self.root) else {
             return (0, 0, 0);
         };
@@ -1080,12 +1148,12 @@ impl DiskCache {
         let is_pinned = |p: &Path| pinned_paths.as_ref().is_some_and(|set| set.contains(p));
         let now = SystemTime::now();
 
-        let mut files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+        let mut files: Vec<(PathBuf, u64, SystemTime, SystemTime)> = Vec::new();
         let mut dirs_to_visit = Vec::new();
         let mut subdirs_postorder = Vec::new();
         let mut total_bytes = 0_u64;
 
-        for sub in DISK_CACHE_SUBDIRS {
+        for sub in subdirs {
             let sub_path = canonical_root.join(sub);
             let Ok(meta) = fs::symlink_metadata(&sub_path) else {
                 continue;
@@ -1140,8 +1208,10 @@ impl DiskCache {
                     }
                     let len = meta.len();
                     let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                    let atime = meta.accessed().unwrap_or(mtime);
+                    let lru_time = if atime > mtime { atime } else { mtime };
                     total_bytes = total_bytes.saturating_add(len);
-                    files.push((path, len, mtime));
+                    files.push((path, len, lru_time, mtime));
                 }
             }
         }
@@ -1151,11 +1221,17 @@ impl DiskCache {
         }
 
         let snapcache = canonical_root.join("snapcache");
-        files.sort_by_key(|(path, _, mtime)| (!path.starts_with(&snapcache), *mtime));
+        files.sort_by(|a, b| {
+            (!a.0.starts_with(&snapcache))
+                .cmp(&(!b.0.starts_with(&snapcache)))
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.3.cmp(&b.3))
+                .then_with(|| a.0.cmp(&b.0))
+        });
 
         let mut evicted_files = 0_u64;
         let mut freed_bytes = 0_u64;
-        for (path, len, _) in files {
+        for (path, len, _, _) in files {
             if total_bytes <= max_bytes {
                 break;
             }
@@ -1169,14 +1245,15 @@ impl DiskCache {
                 evicted_files += 1;
                 freed_bytes = freed_bytes.saturating_add(len);
                 total_bytes = total_bytes.saturating_sub(len);
+                self.evictions.fetch_add(1, Ordering::Relaxed);
             }
         }
 
-        for dir in subdirs_postorder.into_iter().rev() {
-            if dir != canonical_root && dir.starts_with(&canonical_root) {
-                let _ = fs::remove_dir(&dir);
-            }
-        }
+        self.remove_empty_unprotected_dirs(
+            &canonical_root,
+            subdirs_postorder,
+            pinned_paths.as_ref(),
+        );
 
         (evicted_files, freed_bytes, total_bytes)
     }
@@ -1935,7 +2012,112 @@ mod tests {
             .prune_if_due_excluding(None)
             .expect("prune_if_due_excluding must recover from poisoned last_prune mutex");
         assert!(rep.remaining_bytes <= 100);
+        assert!(cache.evictions() >= 1);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_disk_cache_rejects_out_of_root_read_and_write() {
+        let root = std::env::temp_dir().join(format!(
+            "cgs-diskcache-root-{}-{}",
+            std::process::id(),
+            DISK_CACHE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let outside_dir = std::env::temp_dir().join(format!(
+            "cgs-diskcache-outside-{}-{}",
+            std::process::id(),
+            DISK_CACHE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside_dir);
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+
+        let outside_file = outside_dir.join("secret.bin");
+        fs::write(&outside_file, b"OUTSIDE_SECRET").unwrap();
+
+        let cache = DiskCache::new(&root);
+        assert!(
+            cache.read_path_checked(&outside_file).is_none(),
+            "read_path_checked must fail closed on out-of-root paths"
+        );
+        let write_target = outside_dir.join("escaped.bin");
+        let err = cache
+            .write_path_atomic(&write_target, b"BAD")
+            .expect_err("write_path_atomic must reject out-of-root paths");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(!write_target.exists());
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside_dir);
+    }
+
+    #[test]
+    fn test_disk_cache_enforce_quota_and_clear_preserve_pinned_parent_dirs() {
+        let root = std::env::temp_dir().join(format!(
+            "cgs-diskcache-pin-dir-{}-{}",
+            std::process::id(),
+            DISK_CACHE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let cache = DiskCache::new(&root);
+
+        let unpinned = root.join("hf/old.bin");
+        let pinned_dir = root.join("hf/pinned_sub/nested");
+        let pinned_future = pinned_dir.join("in_flight.bin");
+        fs::create_dir_all(&pinned_dir).unwrap();
+        fs::write(&unpinned, &[1u8; 4096]).unwrap();
+
+        // Pin a not-yet-created path under `pinned_dir` (simulating an in-flight writer)
+        let _pin = cache.pin_path(&pinned_future);
+
+        let (evicted, _, _) = cache.enforce_quota(100);
+        assert_eq!(evicted, 1);
+        assert!(
+            pinned_dir.exists(),
+            "enforce_quota must not remove empty ancestor directory of a pinned path"
+        );
+
+        let _ = cache.clear_unpinned();
+        assert!(
+            pinned_dir.exists(),
+            "clear_unpinned must not remove empty ancestor directory of a pinned path"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_disk_cache_prune_now_does_not_truncate_derived_or_snapcache() {
+        let root = std::env::temp_dir().join(format!(
+            "cgs-diskcache-owned-prune-{}-{}",
+            std::process::id(),
+            DISK_CACHE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let cache = DiskCache::new(&root).with_max_bytes(512);
+
+        let hf_file = root.join("hf/a.bin");
+        let derived_file = root.join("derived/ab/entry.cgsbin");
+        let snap_file = root.join("snapcache/cd/entry.cgsbin");
+        for p in [&hf_file, &derived_file, &snap_file] {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, &[7u8; 1024]).unwrap();
+        }
+
+        let rep = cache.prune_now();
+        assert_eq!(rep.lru_removed, 1);
+        assert!(!hf_file.exists(), "owned hf/ file over quota must be pruned");
+        assert!(
+            derived_file.exists(),
+            "DiskCache::prune_now must not delete DerivedDiskCache files in derived/"
+        );
+        assert!(
+            snap_file.exists(),
+            "DiskCache::prune_now must not delete snap_cache files in snapcache/"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
