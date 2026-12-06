@@ -313,6 +313,13 @@ export function buildSvoBrickAtlas(bricks, opts = {}) {
   if (!Array.isArray(bricks) || bricks.length === 0) return null;
 
   const maxTexDim3d = Math.max(32, Math.floor(opts.maxTexDim3d || 256));
+  const rawCenter =
+    Array.isArray(opts.domainCenterKpc) && opts.domainCenterKpc.length === 3
+      ? opts.domainCenterKpc
+      : [0, 0, 0];
+  const dcx = Number.isFinite(Number(rawCenter[0])) ? Number(rawCenter[0]) : 0;
+  const dcy = Number.isFinite(Number(rawCenter[1])) ? Number(rawCenter[1]) : 0;
+  const dcz = Number.isFinite(Number(rawCenter[2])) ? Number(rawCenter[2]) : 0;
   const valid = [];
   let inferredDomainHalf = 0;
   let maxDepth = 0;
@@ -340,9 +347,9 @@ export function buildSvoBrickAtlas(bricks, opts = {}) {
     const cz = Number(b.center_kpc[2]) || 0;
     inferredDomainHalf = Math.max(
       inferredDomainHalf,
-      Math.abs(cx) + halfSize,
-      Math.abs(cy) + halfSize,
-      Math.abs(cz) + halfSize,
+      Math.abs(cx - dcx) + halfSize,
+      Math.abs(cy - dcy) + halfSize,
+      Math.abs(cz - dcz) + halfSize,
     );
     const depth = Math.max(0, Math.min(5, Math.floor(Number(b.depth) || 0)));
     if (depth > maxDepth) maxDepth = depth;
@@ -363,12 +370,23 @@ export function buildSvoBrickAtlas(bricks, opts = {}) {
 
   if (valid.length === 0) return null;
 
+  // Exclude the global depth-0 root brick whenever finer bricks are present so it does not
+  // stamp 100% of pageTable (defeating empty-space skipping in WGSL and stretching valueRange).
+  const hasFinerBricks = valid.some((b) => b.depth > 0);
+  const activeBricks =
+    hasFinerBricks && !opts.includeRootFallback
+      ? valid.filter((b) => b.depth > 0)
+      : valid;
+
   // Sort coarse-to-fine so fine leaf bricks override coarse ancestor fallback bricks in the page table
-  valid.sort((a, b) => a.depth - b.depth);
+  activeBricks.sort((a, b) => a.depth - b.depth);
 
   const maxSlotsPerAxis = Math.max(1, Math.floor(maxTexDim3d / paddedDim));
   const maxAtlasBricks = maxSlotsPerAxis * maxSlotsPerAxis * maxSlotsPerAxis;
-  const selected = valid.length > maxAtlasBricks ? valid.slice(valid.length - maxAtlasBricks) : valid;
+  const selected =
+    activeBricks.length > maxAtlasBricks
+      ? activeBricks.slice(activeBricks.length - maxAtlasBricks)
+      : activeBricks;
   const brickCount = selected.length;
 
   const domainHalfSizeKpc =
@@ -421,9 +439,9 @@ export function buildSvoBrickAtlas(bricks, opts = {}) {
     const oy = sy * paddedDim;
     const oz = sz * paddedDim;
 
-    const minU = (b.cx - b.halfSize) * invDomainSpan + 0.5;
-    const minV = (b.cy - b.halfSize) * invDomainSpan + 0.5;
-    const minW = (b.cz - b.halfSize) * invDomainSpan + 0.5;
+    const minU = (b.cx - dcx - b.halfSize) * invDomainSpan + 0.5;
+    const minV = (b.cy - dcy - b.halfSize) * invDomainSpan + 0.5;
+    const minW = (b.cz - dcz - b.halfSize) * invDomainSpan + 0.5;
     const extent = b.halfSize / domainHalfSizeKpc;
 
     const mOff = i * 8;
@@ -524,6 +542,7 @@ export function buildSvoBrickAtlas(bricks, opts = {}) {
     logicalDim,
     paddedDim,
     brickCount,
+    domainCenterKpc: [dcx, dcy, dcz],
     domainHalfSizeKpc,
     occupiedCellCount: occupiedCells,
     emptyCellCount: pageTable.length - occupiedCells,
