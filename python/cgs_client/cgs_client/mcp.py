@@ -2409,9 +2409,9 @@ class CgsMcpServer:
             dag_id = arguments.get("dag_id")
             if not isinstance(dag_id, str) or not dag_id.strip():
                 return self._err(req_id, JSONRPC_INVALID_PARAMS, f"{tool_name} requires non-empty 'dag_id'")
-            action = "run" if tool_name == "halosight_orchestrator_run_dag" else "cancel"
+            dag_action = "run" if tool_name == "halosight_orchestrator_run_dag" else "cancel"
             http_method = "POST"
-            path = f"/api/orchestrator/dags/{urllib.parse.quote(dag_id.strip(), safe='')}/{action}"
+            path = f"/api/orchestrator/dags/{urllib.parse.quote(dag_id.strip(), safe='')}/{dag_action}"
             payload = {}
         elif tool_name == "halosight_orchestrator_approve_node":
             dag_id = arguments.get("dag_id")
