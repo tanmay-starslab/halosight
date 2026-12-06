@@ -52,8 +52,11 @@ export function parseExportCube(raw: unknown): ExportCube | string {
   if (![c.half, c.vmin, c.vmax, c.lo, c.hi, c.opacity, c.volK, c.volGain, c.stride, c.mask].every(finite)) return 'Cube metadata is incomplete';
   if (!Number.isInteger(c.stride) || (c.stride as number) < 1 || (c.mask as number) < 0) return 'Cube metadata is incomplete';
   if (!((c.vmax as number) > (c.vmin as number)) || !((c.half as number) > 0)) return 'Cube metadata is incomplete';
+  if ((c.opacity as number) < 0 || (c.volK as number) < 0 || (c.volGain as number) < 0) return 'Cube metadata is incomplete';
   const cam = c.camera as ExportCube['camera'] | undefined;
   if (!cam || !vec3(cam.pos) || !vec3(cam.target) || !vec3(cam.up) || !finite(cam.fov)) return 'Camera is missing';
+  if (!(cam.fov > 0 && cam.fov < 180)) return 'Camera is missing';
+  if (!(Math.hypot(cam.up[0], cam.up[1], cam.up[2]) > 0)) return 'Camera is missing';
   const g = (c.galaxy && typeof c.galaxy === 'object' ? c.galaxy : {}) as Record<string, unknown>;
   return {
     n,
@@ -84,11 +87,13 @@ export function parseExportCube(raw: unknown): ExportCube | string {
 }
 
 function toBase64(bytes: Uint8Array): string {
-  let s = '';
-  for (let i = 0; i < bytes.length; i += 0x8000) {
-    s += String.fromCharCode.apply(null, Array.from(bytes.subarray(i, i + 0x8000)));
+  // Chunk at a multiple of 3 (24 KiB) so each slice base64-encodes without mid-stream '=' padding
+  // and without allocating an intermediate number[] via Array.from or a huge binary string.
+  const chunks: string[] = [];
+  for (let i = 0; i < bytes.length; i += 0x6000) {
+    chunks.push(btoa(String.fromCharCode.apply(null, bytes.subarray(i, i + 0x6000) as unknown as number[])));
   }
-  return btoa(s);
+  return chunks.join('');
 }
 
 const escHtml = (s: string) =>
@@ -153,11 +158,19 @@ canvas{display:block;width:100vw;height:100vh;touch-action:none;cursor:grab}
 <script>
 (function () {
   "use strict";
+  var errEl = document.getElementById("err");
+  function showErr(msg) {
+    if (!errEl) return;
+    errEl.textContent = msg;
+    errEl.style.display = "flex";
+  }
+  try {
   var M = JSON.parse(document.getElementById("meta").textContent);
   var b64 = function (id) { var s = atob(document.getElementById(id).textContent.trim()), a = new Uint8Array(s.length);
     for (var i = 0; i < s.length; i++) a[i] = s.charCodeAt(i); return a; };
   var cv = document.getElementById("v"), gl = cv.getContext("webgl2", {antialias: false, preserveDrawingBuffer: true});
-  if (!gl) { document.getElementById("err").style.display = "flex"; return; }
+  if (!gl) { showErr("This file needs a browser with WebGL2."); return; }
+  cv.addEventListener("webglcontextlost", function (e) { e.preventDefault(); showErr("3D WebGL2 context was lost."); });
   var VS = "#version 300 es\\nout vec2 vUv;void main(){vec2 p=vec2(float((gl_VertexID<<1)&2),float(gl_VertexID&2));vUv=p;gl_Position=vec4(p*2.0-1.0,0.0,1.0);}";
   var FS = "#version 300 es\\nprecision highp float;precision highp usampler3D;" +
     "uniform usampler3D uVol;uniform sampler2D uLut;uniform vec3 uEye,uFwd,uRight,uUp;uniform float uTanF,uAsp,uH,uN,uK,uG;" +
@@ -167,7 +180,7 @@ canvas{display:block;width:100vw;height:100vh;touch-action:none;cursor:grab}
     "for(int i=0;i<8;i++){ivec3 d=ivec3(i&1,(i>>1)&1,(i>>2)&1);vec3 w=mix(1.0-f,f,vec3(d));" +
     "v+=w.x*w.y*w.z*dec(texelFetch(uVol,clamp(b+d,ivec3(0),hi),0).r);}return v;}" +
     "void main(){vec2 s=vUv*2.0-1.0;vec3 rd=normalize(uFwd+s.x*uTanF*uAsp*uRight+s.y*uTanF*uUp);" +
-    "vec3 inv=1.0/rd,t0=(-uH-uEye)*inv,t1=(uH-uEye)*inv,tn=min(t0,t1),tf=max(t0,t1);" +
+    "vec3 rds=mix(rd,vec3(1e-7),lessThan(abs(rd),vec3(1e-7))),inv=1.0/rds,t0=(-uH-uEye)*inv,t1=(uH-uEye)*inv,tn=min(t0,t1),tf=max(t0,t1);" +
     "float a=max(max(max(tn.x,tn.y),tn.z),0.0),e=min(min(tf.x,tf.y),tf.z);vec3 bg=vec3(0.0902);if(e<=a){o=vec4(bg,1.0);return;}" +
     "float vox=2.0*uH/uN,dt=0.5*vox;vec3 c=vec3(0.0);float al=0.0;" +
     "for(int i=0;i<2048;i++){float t=a+(float(i)+0.5)*dt;if(t>e||al>0.995)break;float v=samp(uEye+t*rd);if(v<=0.0)continue;" +
@@ -175,9 +188,9 @@ canvas{display:block;width:100vw;height:100vh;touch-action:none;cursor:grab}
     "vec3 col=texture(uLut,vec2((x*255.0+0.5)/256.0,0.5)).rgb;float sa=1.0-exp(-uK*x*x*dt);c+=(1.0-al)*sa*col;al+=(1.0-al)*sa;}" +
     "vec3 g=min(c*uG,vec3(1.0))+(1.0-al)*bg;if(uM>0.0)g=mix(bg,g,1.0-smoothstep(0.75*uM,uM,length(cross(uEye,rd))));o=vec4(g,1.0);}";
   function sh(t, src) { var s = gl.createShader(t); gl.shaderSource(s, src); gl.compileShader(s);
-    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s)); return s; }
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(s) || "Shader compile failed"); return s; }
   var pr = gl.createProgram(); gl.attachShader(pr, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(pr, sh(gl.FRAGMENT_SHADER, FS));
-  gl.linkProgram(pr); if (!gl.getProgramParameter(pr, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(pr));
+  gl.linkProgram(pr); if (!gl.getProgramParameter(pr, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(pr) || "Program link failed");
   gl.useProgram(pr); gl.bindVertexArray(gl.createVertexArray());
   var n = M.n, vol = gl.createTexture(); gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_3D, vol);
   gl.pixelStorei(gl.UNPACK_ALIGNMENT, 1);
@@ -203,7 +216,7 @@ canvas{display:block;width:100vw;height:100vh;touch-action:none;cursor:grab}
     off[0] * up0[0] + off[1] * up0[1] + off[2] * up0[2]]);
   var az = Math.atan2(dirL[1], dirL[0]), el = Math.asin(Math.max(-1, Math.min(1, dirL[2])));
   function draw() {
-    var dpr = Math.min(window.devicePixelRatio || 1, 2), w = Math.round(cv.clientWidth * dpr), h = Math.round(cv.clientHeight * dpr);
+    var dpr = Math.min(window.devicePixelRatio || 1, 2), w = Math.max(1, Math.round(cv.clientWidth * dpr)), h = Math.max(1, Math.round(cv.clientHeight * dpr));
     if (cv.width !== w || cv.height !== h) { cv.width = w; cv.height = h; }
     gl.viewport(0, 0, w, h);
     var ce = Math.cos(el), dl = [ce * Math.cos(az), ce * Math.sin(az), Math.sin(el)];
@@ -225,6 +238,9 @@ canvas{display:block;width:100vw;height:100vh;touch-action:none;cursor:grab}
   cv.addEventListener("wheel", function (e) { e.preventDefault(); r = Math.max(0.05 * M.half, Math.min(20 * M.half, r * Math.exp(e.deltaY * 0.001))); req(); }, {passive: false});
   window.addEventListener("resize", req);
   draw();
+  } catch (e) {
+    showErr("Could not render the 3D view: " + (e && e.message ? e.message : String(e)));
+  }
 })();
 </script>
 </body>

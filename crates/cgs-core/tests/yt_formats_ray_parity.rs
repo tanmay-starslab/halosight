@@ -166,6 +166,11 @@ fn ytdata_native_hi_ray_matches_yt_within_1_percent() {
 }
 
 #[test]
+fn ramses_native_amr_ray_matches_yt_within_1_percent() {
+    check_format_ray_parity("ramses", SimFormat::Ramses, 0.01);
+}
+
+#[test]
 fn enzo_amr_ray_matches_yt_within_1_percent() {
     check_format_ray_parity("enzo", SimFormat::Enzo, 0.01);
 }
