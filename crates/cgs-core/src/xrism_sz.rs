@@ -4315,6 +4315,7 @@ mod tests {
     }
 
     /// Helper to construct a synthetic spherical cluster `GasSnapshot` for ActiveSnapshot tests.
+    #[allow(clippy::too_many_arguments)]
     fn make_synthetic_cluster_snapshot(
         n_cells: usize,
         box_size_kpc: f64,
@@ -4356,7 +4357,7 @@ mod tests {
         snap.black_holes = None;
         snap.element_abundances = None;
         let t_k = (kt_kev / XRISM_KB_KEV_K) as f32;
-        let mut rng = SplitMix64::new(0xC0FFEE_1856);
+        let mut rng = SplitMix64::new(0x00C0_FFEE_1856);
         for i in 0..n_cells {
             let fi = (i as f64 + 0.5) / (n_cells as f64);
             let r = 25.0 + fi.powf(1.2) * 850.0;
