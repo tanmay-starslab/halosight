@@ -10,7 +10,7 @@ import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
 import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS } from '../utils/typography';
 import { getPlotTheme, type PlotTheme } from '../utils/plotTheme';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 export type GalDynTabId = 'orbit' | 'gaia' | 'rotation' | 'catalog';
 export type GalDynPresetId =
   | 'gd1_stream'
@@ -395,16 +395,16 @@ export class GalacticDynamicsModal {
         </header>
 
         <nav class="gal-dyn-tabs" role="tablist" aria-label="Galactic Dynamics Views">
-          <button type="button" class="gal-dyn-tab-btn active" role="tab" aria-selected="true" data-tab="orbit">
+          <button type="button" class="gal-dyn-tab-btn active" role="tab" tabindex="0" aria-selected="true" data-tab="orbit">
             1. 3D Galactocentric Orbit &amp; Tidal Stream
           </button>
-          <button type="button" class="gal-dyn-tab-btn" role="tab" aria-selected="false" data-tab="gaia">
+          <button type="button" class="gal-dyn-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="gaia">
             2. Gaia DR3 (<i>E</i>, <i>L</i><sub>z</sub>) &amp; Toomre Plane
           </button>
-          <button type="button" class="gal-dyn-tab-btn" role="tab" aria-selected="false" data-tab="rotation">
+          <button type="button" class="gal-dyn-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="rotation">
             3. Rotation Curve <i>v</i><sub>c</sub>(<i>R</i>) &amp; Action-Angles
           </button>
-          <button type="button" class="gal-dyn-tab-btn" role="tab" aria-selected="false" data-tab="catalog">
+          <button type="button" class="gal-dyn-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="catalog">
             4. Halo Catalog &amp; Symplectic Diagnostics
           </button>
         </nav>
@@ -508,7 +508,7 @@ export class GalacticDynamicsModal {
                     <span class="gal-dyn-badge mono" data-slot="badge-xy">Fardal+15 Spray</span>
                   </div>
                   <div class="gal-dyn-canvas-wrap gal-dyn-tall-wrap">
-                    <canvas class="gal-dyn-canvas" data-canvas="xy"></canvas>
+                    <canvas role="img" class="gal-dyn-canvas" data-canvas="xy" aria-label="Galactic Dynamics xy plot"></canvas>
                   </div>
                 </div>
 
@@ -518,7 +518,7 @@ export class GalacticDynamicsModal {
                     <span class="gal-dyn-badge mono" data-slot="badge-rz">Rosette Envelope</span>
                   </div>
                   <div class="gal-dyn-canvas-wrap gal-dyn-tall-wrap">
-                    <canvas class="gal-dyn-canvas" data-canvas="rz"></canvas>
+                    <canvas role="img" class="gal-dyn-canvas" data-canvas="rz" aria-label="Galactic Dynamics rz plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -533,7 +533,7 @@ export class GalacticDynamicsModal {
                     <span class="gal-dyn-badge mono" data-slot="badge-lindblad">12 Benchmarks</span>
                   </div>
                   <div class="gal-dyn-canvas-wrap gal-dyn-tall-wrap">
-                    <canvas class="gal-dyn-canvas" data-canvas="lindblad"></canvas>
+                    <canvas role="img" class="gal-dyn-canvas" data-canvas="lindblad" aria-label="Galactic Dynamics lindblad plot"></canvas>
                   </div>
                 </div>
 
@@ -543,7 +543,7 @@ export class GalacticDynamicsModal {
                     <span class="gal-dyn-badge mono" data-slot="badge-toomre">Disk vs. Halo</span>
                   </div>
                   <div class="gal-dyn-canvas-wrap gal-dyn-tall-wrap">
-                    <canvas class="gal-dyn-canvas" data-canvas="toomre"></canvas>
+                    <canvas role="img" class="gal-dyn-canvas" data-canvas="toomre" aria-label="Galactic Dynamics toomre plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -558,7 +558,7 @@ export class GalacticDynamicsModal {
                     <span class="gal-dyn-badge mono" data-slot="badge-rot">MWPotential</span>
                   </div>
                   <div class="gal-dyn-canvas-wrap gal-dyn-tall-wrap">
-                    <canvas class="gal-dyn-canvas" data-canvas="rot"></canvas>
+                    <canvas role="img" class="gal-dyn-canvas" data-canvas="rot" aria-label="Galactic Dynamics rot plot"></canvas>
                   </div>
                 </div>
 
@@ -568,7 +568,7 @@ export class GalacticDynamicsModal {
                     <span class="gal-dyn-badge mono" data-slot="badge-actions">Loop Integrals</span>
                   </div>
                   <div class="gal-dyn-canvas-wrap gal-dyn-tall-wrap">
-                    <canvas class="gal-dyn-canvas" data-canvas="actions"></canvas>
+                    <canvas role="img" class="gal-dyn-canvas" data-canvas="actions" aria-label="Galactic Dynamics actions plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -582,7 +582,7 @@ export class GalacticDynamicsModal {
                   <span class="gal-dyn-badge mono" data-slot="badge-energy">Symplectic Verified</span>
                 </div>
                 <div class="gal-dyn-canvas-wrap gal-dyn-energy-wrap">
-                  <canvas class="gal-dyn-canvas" data-canvas="energy"></canvas>
+                  <canvas role="img" class="gal-dyn-canvas" data-canvas="energy" aria-label="Galactic Dynamics energy plot"></canvas>
                 </div>
               </div>
 
@@ -819,11 +819,7 @@ export class GalacticDynamicsModal {
   }
 
   private syncTabButtons(): void {
-    this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
-      const active = btn.dataset.tab === this.activeTab;
-      btn.classList.toggle('active', active);
-      btn.setAttribute('aria-selected', active ? 'true' : 'false');
-    });
+    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]')), (btn) => btn.dataset.tab === this.activeTab);
     this.el.querySelectorAll<HTMLElement>('[data-panel]').forEach((panel) => {
       panel.classList.toggle('active', panel.dataset.panel === this.activeTab);
     });

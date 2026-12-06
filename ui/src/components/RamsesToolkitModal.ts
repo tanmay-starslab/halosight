@@ -634,8 +634,8 @@ export class RamsesToolkitModal {
     void this.runSimulation();
   }
 
-  public close(): void {
-    this.focusTrap?.deactivate();
+  public close(opts?: { silent?: boolean }): void {
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.isOpenFlag) return;
     this.isOpenFlag = false;
     this.clearTimersAndRequests();
@@ -866,7 +866,7 @@ export class RamsesToolkitModal {
             </div>
 
             <div class="ramses-plot-wrap">
-              <canvas class="ramses-canvas" aria-label="RAMSES AMR Diagnostic Plot"></canvas>
+              <canvas role="img" class="ramses-canvas" aria-label="RAMSES AMR Diagnostic Plot"></canvas>
             </div>
 
             <div class="ramses-lower">

@@ -8,7 +8,7 @@ import { iconSvg } from './IconSprite';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 import { getPlotTheme, type PlotTheme } from '../utils/plotTheme';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 export type CrTransportMode = 'combined' | 'diffusion' | 'streaming';
 export type CrTabId = 'support' | 'calorimetry' | 'instability' | 'spectrum';
 
@@ -872,7 +872,7 @@ export class CosmicRaysModal {
           <button
             type="button"
             class="cr-tab-btn active"
-            role="tab"
+            role="tab" tabindex="0"
             aria-selected="true"
             data-tab="support"
             data-tip-title="Radial Pressure Support"
@@ -881,7 +881,7 @@ export class CosmicRaysModal {
           <button
             type="button"
             class="cr-tab-btn"
-            role="tab"
+            role="tab" tabindex="-1"
             aria-selected="false"
             data-tab="calorimetry"
             data-tip-title="Fermi-LAT and CTA Calorimetry"
@@ -890,7 +890,7 @@ export class CosmicRaysModal {
           <button
             type="button"
             class="cr-tab-btn"
-            role="tab"
+            role="tab" tabindex="-1"
             aria-selected="false"
             data-tab="instability"
             data-tip-title="Thermal Instability and Ion Shift"
@@ -899,7 +899,7 @@ export class CosmicRaysModal {
           <button
             type="button"
             class="cr-tab-btn"
-            role="tab"
+            role="tab" tabindex="-1"
             aria-selected="false"
             data-tab="spectrum"
             data-tip-title="CR Spectrum and Timescales"
@@ -910,7 +910,7 @@ export class CosmicRaysModal {
         <div class="cr-body">
           <div class="cr-canvas-pane">
             <div class="cr-canvas-host">
-              <canvas class="cr-canvas" data-slot="canvas"></canvas>
+              <canvas role="img" class="cr-canvas" data-slot="canvas" aria-label="Cosmic Rays diagnostic plot"></canvas>
             </div>
             <div class="cr-caption-bar" data-slot="caption">
               <span>Computing radial cosmic ray transport...</span>
@@ -1012,11 +1012,7 @@ export class CosmicRaysModal {
   }
 
   private syncTabButtons(): void {
-    this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
-      const active = btn.dataset.tab === this.activeTab;
-      btn.classList.toggle('active', active);
-      btn.setAttribute('aria-selected', String(active));
-    });
+    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]')), (btn) => btn.dataset.tab === this.activeTab);
   }
 
   private syncModeButtons(): void {

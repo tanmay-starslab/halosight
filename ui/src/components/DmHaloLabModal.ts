@@ -381,7 +381,7 @@ export class DmHaloLabModal {
               <span class="dmh-panel-readout mono" data-slot="dmh-rot-readout">Hover radius to inspect</span>
             </div>
             <div class="dmh-canvas-wrap">
-              <canvas class="dmh-canvas" data-slot="dmh-rot-canvas"></canvas>
+              <canvas role="img" class="dmh-canvas" data-slot="dmh-rot-canvas" aria-label="Dm Halo Lab dmh rot plot"></canvas>
             </div>
             <div class="dmh-panel-foot" data-slot="dmh-rot-legend"></div>
           </section>
@@ -400,7 +400,7 @@ export class DmHaloLabModal {
               <span class="dmh-panel-readout mono" data-slot="dmh-rho-readout">NFW vs Einasto vs Core-NFW vs Burkert</span>
             </div>
             <div class="dmh-canvas-wrap">
-              <canvas class="dmh-canvas" data-slot="dmh-rho-canvas"></canvas>
+              <canvas role="img" class="dmh-canvas" data-slot="dmh-rho-canvas" aria-label="Dm Halo Lab dmh rho plot"></canvas>
             </div>
           </section>
 
@@ -413,7 +413,7 @@ export class DmHaloLabModal {
               <span class="dmh-panel-readout mono" data-slot="dmh-rar-readout">McGaugh+16 empirical locus</span>
             </div>
             <div class="dmh-canvas-wrap">
-              <canvas class="dmh-canvas" data-slot="dmh-rar-canvas"></canvas>
+              <canvas role="img" class="dmh-canvas" data-slot="dmh-rar-canvas" aria-label="Dm Halo Lab dmh rar plot"></canvas>
             </div>
           </section>
 

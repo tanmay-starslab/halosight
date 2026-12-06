@@ -117,6 +117,22 @@ describe('camera path keyframes', () => {
       fov: 40,
     });
   });
+
+  it('constructs a unit orthogonal up vector when interpolated up becomes collinear with view', () => {
+    // k1 looks along -X with up=+Z; k2 looks along -Z with up=+X -> at u=0.5, view=[1,0,1]/sqrt(2) and upRaw=[1,0,1]/sqrt(2) are collinear!
+    const keys = [
+      key([100, 0, 0], 2, [0, 0, 0], [0, 0, 1], 40),
+      key([0, 0, 100], 2, [0, 0, 0], [1, 0, 0], 40),
+    ];
+    const p = poseAtTime(keys, 1);
+    const viewRaw: Vec3 = [p.position[0] - p.target[0], p.position[1] - p.target[1], p.position[2] - p.target[2]];
+    const vNorm = Math.hypot(...viewRaw);
+    const view: Vec3 = [viewRaw[0] / vNorm, viewRaw[1] / vNorm, viewRaw[2] / vNorm];
+    const upNorm = Math.hypot(...p.up);
+    assert.ok(Math.abs(upNorm - 1) < 1e-9, `expected unit up, got ${upNorm}`);
+    const parallel = Math.abs(view[0] * p.up[0] + view[1] * p.up[1] + view[2] * p.up[2]);
+    assert.ok(parallel < 1e-9, `up must remain orthogonal to view, got dot=${parallel}`);
+  });
 });
 
 describe('camera path wiring', () => {

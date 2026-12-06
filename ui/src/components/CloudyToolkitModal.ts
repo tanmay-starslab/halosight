@@ -566,7 +566,7 @@ export class CloudyToolkitModal {
   }
 
   close(opts?: { silent?: boolean }): void {
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
     if (this.fetchTimer !== null) {
@@ -722,14 +722,14 @@ export class CloudyToolkitModal {
                   <span>Ionization Fractions vs. log<sub>10</sub>(<i>T</i> / K)</span>
                   <span style="font-weight:400;opacity:0.75">10 CGM/ISM Ions</span>
                 </div>
-                <canvas class="cloudy-tk-canvas" data-canvas="ions"></canvas>
+                <canvas role="img" class="cloudy-tk-canvas" data-canvas="ions" aria-label="Cloudy ions plot"></canvas>
               </div>
               <div class="cloudy-tk-plot-box">
                 <div class="cloudy-tk-plot-head">
                   <span>Cooling &amp; Heating &Lambda;(<i>T</i>, <i>n</i><sub>H</sub>, <i>Z</i>, <i>U</i>)</span>
                   <span style="font-weight:400;opacity:0.75">erg cm<sup>3</sup> s<sup>&minus;1</sup></span>
                 </div>
-                <canvas class="cloudy-tk-canvas" data-canvas="cooling"></canvas>
+                <canvas role="img" class="cloudy-tk-canvas" data-canvas="cooling" aria-label="Cloudy cooling plot"></canvas>
               </div>
             </div>
 
@@ -783,7 +783,8 @@ export class CloudyToolkitModal {
         toolkit: 'cloudy',
         toolkitName: 'CLOUDY Photoionization & Cooling Studio',
         upstreamLabel: 'CLOUDY c23/c25',
-        envGroup: 'cgm',
+        envGroup: null,
+        externalInstallHint: 'External binary: conda install -c conda-forge cloudy',
         onUploadInspected: (res: ToolkitUploadInspectResult) => {
           this.applyUploadedCloudyParams(res);
         },
@@ -796,7 +797,7 @@ export class CloudyToolkitModal {
             toolkit: 'cloudy',
             toolkitName: 'CLOUDY Photoionization & Cooling Studio',
             provenance: this.realBridge!.getProvenance(),
-            envGroup: 'cgm',
+            envGroup: null,
             params: { ...this.params },
             upload: this.realBridge!.getUpload(),
             scriptFilename: 'run_cloudy.sh',
@@ -1084,7 +1085,7 @@ export class CloudyToolkitModal {
         upstreamLabel: 'CLOUDY',
         upstreamExecuted: false,
         upstreamDetected: d.external_bridge.available,
-        envGroup: 'cgm',
+        envGroup: null,
       });
       this.engineBadgeEl.textContent = prov.badgeText;
       this.engineBadgeEl.dataset.tooltip = d.external_bridge.binary_path

@@ -275,6 +275,98 @@ pub struct LoadedSnapshot {
     pub version: u64,
 }
 
+/// Fast O(1) deterministic SHA-256 fingerprint of an active `GasSnapshot`'s subvolume geometry,
+/// frame orientation, cell/star counts, and evenly-spaced particle samples.
+fn snapshot_content_fingerprint(snap: &GasSnapshot) -> String {
+    #[inline]
+    fn push_f64(buf: &mut Vec<u8>, v: f64) {
+        let norm = if v == 0.0 { 0.0 } else { v };
+        buf.extend_from_slice(&norm.to_bits().to_le_bytes());
+    }
+    #[inline]
+    fn push_f32(buf: &mut Vec<u8>, v: f32) {
+        let norm = if v == 0.0 { 0.0 } else { v };
+        buf.extend_from_slice(&norm.to_bits().to_le_bytes());
+    }
+
+    let mut buf = Vec::with_capacity(1024);
+    buf.extend_from_slice(b"cgs-snap-fp-v1\0");
+    buf.extend_from_slice(snap.meta.name.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(&(snap.len() as u64).to_le_bytes());
+    let num_stars = snap.stars.as_ref().map_or(0usize, |s| s.len());
+    buf.extend_from_slice(&(num_stars as u64).to_le_bytes());
+    push_f64(&mut buf, snap.meta.box_size_kpc);
+    for c in snap.meta.center_kpc {
+        push_f64(&mut buf, c);
+    }
+    push_f64(&mut buf, snap.meta.rvir_kpc);
+    push_f64(&mut buf, snap.meta.redshift);
+    for vec3 in [snap.meta.xhat, snap.meta.yhat, snap.meta.lhat] {
+        for c in vec3 {
+            push_f64(&mut buf, c);
+        }
+    }
+    if let Some(basis) = snap.meta.file_to_local_basis {
+        buf.push(1);
+        for row in basis {
+            for c in row {
+                push_f64(&mut buf, c);
+            }
+        }
+    } else {
+        buf.push(0);
+    }
+    if let Some(vsys) = snap.meta.vsys_kms {
+        buf.push(1);
+        for c in vsys {
+            push_f64(&mut buf, c);
+        }
+    } else {
+        buf.push(0);
+    }
+
+    let n = snap.len();
+    if n > 0 {
+        const SAMPLES: usize = 16;
+        let count = n.min(SAMPLES);
+        for k in 0..count {
+            let idx = if count == 1 {
+                0
+            } else {
+                (k * (n - 1)) / (count - 1)
+            };
+            push_f32(&mut buf, snap.x_kpc[idx]);
+            push_f32(&mut buf, snap.y_kpc[idx]);
+            push_f32(&mut buf, snap.z_kpc[idx]);
+            push_f32(&mut buf, snap.nh_cm3[idx]);
+            push_f32(&mut buf, snap.temp_k[idx]);
+            push_f32(&mut buf, snap.metallicity_zsun[idx]);
+        }
+    }
+
+    if let Some(ref stars) = snap.stars {
+        let ns = stars.len();
+        if ns > 0 {
+            const STAR_SAMPLES: usize = 8;
+            let count = ns.min(STAR_SAMPLES);
+            for k in 0..count {
+                let idx = if count == 1 {
+                    0
+                } else {
+                    (k * (ns - 1)) / (count - 1)
+                };
+                push_f32(&mut buf, stars.x_kpc[idx]);
+                push_f32(&mut buf, stars.y_kpc[idx]);
+                push_f32(&mut buf, stars.z_kpc[idx]);
+                push_f32(&mut buf, stars.hsml_kpc[idx]);
+            }
+        }
+    }
+
+    cgs_core::derived_cache::sha256_hex(&buf)
+}
+
 const NONE_F64_SENTINEL: u64 = u64::MAX;
 
 #[derive(Debug)]
@@ -740,23 +832,52 @@ impl AppState {
         }
     }
 
-    /// Build a persistent derived-cache key incorporating local source file `size` & `mtime_ns`
-    /// when `loaded.source` points to a file on disk, or deterministic snapshot metadata otherwise.
+    /// Build a persistent derived-cache key incorporating local source file/shard `size` &
+    /// `mtime_ns` (across all shards of multi-file snapshots and `snapdir` directories) plus
+    /// a deterministic fingerprint of the active subvolume/crop, orientation frame, and cell
+    /// budget so different crops or modified shards never collide or serve stale results.
     pub fn derived_cache_key_for_snapshot(
         loaded: &LoadedSnapshot,
         query_params: &str,
     ) -> DerivedCacheKey {
+        let snap_fp = snapshot_content_fingerprint(&loaded.snapshot);
+        let full_query = format!("{query_params}|snap_fp={snap_fp}");
         let src_path = std::path::Path::new(&loaded.source);
-        if src_path.is_file() {
-            if let Ok(key) = DerivedCacheKey::from_path(src_path, query_params) {
-                return key;
+        if src_path.exists() {
+            if let Ok(shard_set) = cgs_core::io::multifile::resolve_snapshot_shards(src_path) {
+                if !shard_set.shards.is_empty() {
+                    if let Ok(key) =
+                        DerivedCacheKey::from_paths(&shard_set.shards, full_query.as_str())
+                    {
+                        return key;
+                    }
+                }
+            }
+            if src_path.is_file() {
+                if let Ok(key) = DerivedCacheKey::from_path(src_path, full_query.as_str()) {
+                    return key;
+                }
+            } else if src_path.is_dir() {
+                if let Ok(entries) = std::fs::read_dir(src_path) {
+                    let mut files: Vec<PathBuf> = entries
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|p| p.is_file())
+                        .collect();
+                    files.sort();
+                    if !files.is_empty() {
+                        if let Ok(key) = DerivedCacheKey::from_paths(&files, full_query.as_str()) {
+                            return key;
+                        }
+                    }
+                }
             }
         }
         DerivedCacheKey::from_parts(
             format!("{}|{}", loaded.source, loaded.snapshot.meta.name),
             loaded.snapshot.len() as u64,
             0,
-            query_params,
+            full_query,
         )
     }
 
@@ -3114,7 +3235,7 @@ async fn reject_unmatched_api_ws_fallback_middleware(
     next.run(req).await
 }
 
-/// Global configurable HTTP request timeout middleware (skips WebSocket upgrades).
+/// Global configurable HTTP request timeout middleware (skips WebSocket upgrades and long movie encode/download routes).
 async fn request_timeout_middleware(
     axum::extract::State(state): axum::extract::State<AppState>,
     req: axum::extract::Request,
@@ -3124,18 +3245,21 @@ async fn request_timeout_middleware(
     let Some(timeout) = state.http_request_timeout else {
         return next.run(req).await;
     };
+    let path = req.uri().path();
     let is_ws = req
         .headers()
         .get(axum::http::header::UPGRADE)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
-        || path_matches_segment(req.uri().path(), "/ws")
-        || req.uri().path() == "/api/terminal/pty";
+        || path_matches_segment(path, "/ws")
+        || path == "/api/terminal/pty";
     // `POST /api/remote/connect` has its own bounded `QUEUE_TIMEOUT_SECS` (1800s) and
     // explicit cancellation via `POST /api/remote/disconnect`; do not abort it at 300s.
-    let is_long_running_connect = req.method() == axum::http::Method::POST
-        && req.uri().path() == "/api/remote/connect";
-    if is_ws || is_long_running_connect {
+    let is_long_running_connect =
+        req.method() == axum::http::Method::POST && path == "/api/remote/connect";
+    // Movie encode runs up to FFMPEG_TIMEOUT (1800s) and multi-GB 4K MP4 downloads stream via ReaderStream.
+    let is_movie_long_op = path == "/api/movie/finish" || path == "/api/movie/mp4";
+    if is_ws || is_long_running_connect || is_movie_long_op {
         return next.run(req).await;
     }
     match tokio::time::timeout(timeout, next.run(req)).await {

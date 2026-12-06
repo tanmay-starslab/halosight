@@ -22,7 +22,7 @@ import { iconSvg } from './IconSprite';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { downloadTextFile as triggerDownload } from '../lib/exportUtils';
 import { UI_SANS, UI_MONO } from '../utils/typography';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 export type BlindFinderTabId = 'continuum' | 'ranker' | 'deblend' | 'export';
 export type BlindFinderPresetId =
   | 'cos_ovi_civ'
@@ -861,19 +861,19 @@ export class BlindFinderModal {
 
           <div class="bf-header-right">
             <div class="bf-tabs" role="tablist" aria-label="Blind Finder tabs">
-              <button class="bf-tab-btn active" role="tab" data-tab="continuum" aria-selected="true"
+              <button class="bf-tab-btn active" role="tab" tabindex="0" data-tab="continuum" aria-selected="true"
                 data-tip-title="Continuum & Matched-Filter Detections"
                 data-tip="Inspect raw flux, iterative sigma-clipped Chebyshev continuum, and multi-scale matched-filter S/N detections."
               >1. Continuum &amp; Detections</button>
-              <button class="bf-tab-btn" role="tab" data-tab="ranker" aria-selected="false"
+              <button class="bf-tab-btn" role="tab" tabindex="-1" data-tab="ranker" aria-selected="false"
                 data-tip-title="Doublet Redshift Ranker"
                 data-tip="Ranked candidate absorber redshifts with Mg II, C IV, Si IV, O VI, N V, Fe II & H I doublet EW ratio checks."
               >2. Doublet Ranker</button>
-              <button class="bf-tab-btn" role="tab" data-tab="deblend" aria-selected="false"
+              <button class="bf-tab-btn" role="tab" tabindex="-1" data-tab="deblend" aria-selected="false"
                 data-tip-title="BIC Auto-Voigt Deblender"
                 data-tip="Velocity-space multi-component Voigt fit and BIC(k) = chi^2 + 3k ln(N_pix) component selection curve."
               >3. BIC Voigt Deblender</button>
-              <button class="bf-tab-btn" role="tab" data-tab="export" aria-selected="false"
+              <button class="bf-tab-btn" role="tab" tabindex="-1" data-tab="export" aria-selected="false"
                 data-tip-title="Publication Line-List Export"
                 data-tip="Complete Voigt line list table with one-click CSV and ApJ deluxetable* LaTeX export."
               >4. Line-List Export</button>
@@ -968,7 +968,7 @@ export class BlindFinderModal {
             </div>
           </aside>
 
-          <section class="bf-main" data-slot="main" aria-live="polite"></section>
+          <section class="bf-main" data-slot="main"></section>
         </div>
       </div>
     `;
@@ -1052,11 +1052,7 @@ export class BlindFinderModal {
 
   private setActiveTab(tab: BlindFinderTabId): void {
     this.activeTab = tab;
-    this.el.querySelectorAll<HTMLButtonElement>('.bf-tab-btn').forEach((b) => {
-      const active = b.dataset.tab === tab;
-      b.classList.toggle('active', active);
-      b.setAttribute('aria-selected', active ? 'true' : 'false');
-    });
+    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('.bf-tab-btn')), (b) => b.dataset.tab === tab);
     if (tab === 'export' && !this.exportBundle && this.result) {
       void this.refreshExportBundle();
     }
@@ -1354,7 +1350,7 @@ export class BlindFinderModal {
           <span class="bf-panel-note">${escapeHtml(res.instrument)} | ${res.wave_a.length} px | Kept ${(res.continuum.kept_fraction * 100).toFixed(1)}% continuum px | ${res.continuum.iterations} clip iters</span>
         </div>
         <div class="bf-canvas-wrap">
-          <canvas class="bf-canvas" data-canvas="continuum"></canvas>
+          <canvas role="img" class="bf-canvas" data-canvas="continuum" aria-label="Blind Finder continuum plot"></canvas>
         </div>
       </div>
 
@@ -1573,10 +1569,10 @@ export class BlindFinderModal {
         </div>
         <div class="bf-deblend-grid">
           <div class="bf-canvas-wrap" style="min-height:365px;">
-            <canvas class="bf-canvas" style="min-height:365px;" data-canvas="voigt-fit"></canvas>
+            <canvas role="img" class="bf-canvas" style="min-height:365px;" data-canvas="voigt-fit" aria-label="Blind Finder voigt fit plot"></canvas>
           </div>
           <div class="bf-canvas-wrap" style="min-height:365px;">
-            <canvas class="bf-canvas" style="min-height:365px;" data-canvas="bic-curve"></canvas>
+            <canvas role="img" class="bf-canvas" style="min-height:365px;" data-canvas="bic-curve" aria-label="Blind Finder bic curve plot"></canvas>
           </div>
         </div>
       </div>

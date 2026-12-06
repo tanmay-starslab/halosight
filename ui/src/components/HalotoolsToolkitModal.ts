@@ -9,7 +9,7 @@ import { UI_SANS } from '../utils/typography';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import {
   TOOLKIT_UPLOAD_ACCEPT,
   exportToolkitCsv,
@@ -660,9 +660,9 @@ export class HalotoolsToolkitModal {
       this._bindRovingTablists();
   }
 
-  public close(): void {
+  public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     this.abortPendingRequests();
     this.isOpenFlag = false;
     if (typeof document !== 'undefined') {
@@ -867,9 +867,9 @@ export class HalotoolsToolkitModal {
             </div>
 
             <div class="ht-tabs" role="tablist" aria-label="halotools studio views">
-              <button type="button" class="ht-tab" role="tab" id="ht-tab-charts" aria-selected="true" aria-controls="ht-panel-charts">HOD &amp; Clustering</button>
-              <button type="button" class="ht-tab" role="tab" id="ht-tab-script" aria-selected="false" aria-controls="ht-panel-script">run_halotools.py</button>
-              <button type="button" class="ht-tab" role="tab" id="ht-tab-bibtex" aria-selected="false" aria-controls="ht-panel-bibtex">BibTeX</button>
+              <button type="button" class="ht-tab" role="tab" tabindex="0" id="ht-tab-charts" aria-selected="true" aria-controls="ht-panel-charts">HOD &amp; Clustering</button>
+              <button type="button" class="ht-tab" role="tab" tabindex="-1" id="ht-tab-script" aria-selected="false" aria-controls="ht-panel-script">run_halotools.py</button>
+              <button type="button" class="ht-tab" role="tab" tabindex="-1" id="ht-tab-bibtex" aria-selected="false" aria-controls="ht-panel-bibtex">BibTeX</button>
               <span class="ht-status-line" id="ht-status-line" aria-live="polite">Ready</span>
             </div>
 
@@ -877,15 +877,15 @@ export class HalotoolsToolkitModal {
               <div class="ht-charts-grid">
                 <div class="ht-chart-card">
                   <h4 class="ht-chart-title">Zheng+07 Halo Occupation &lt;N(M)&gt;</h4>
-                  <canvas class="ht-canvas" id="ht-canvas-hod" width="520" height="245"></canvas>
+                  <canvas role="img" class="ht-canvas" id="ht-canvas-hod" width="520" height="245" aria-label="Halotools ht diagnostic hod plot"></canvas>
                 </div>
                 <div class="ht-chart-card">
                   <h4 class="ht-chart-title">Projected Correlation w<sub>p</sub>(r<sub>p</sub>)</h4>
-                  <canvas class="ht-canvas" id="ht-canvas-wp" width="520" height="245"></canvas>
+                  <canvas role="img" class="ht-canvas" id="ht-canvas-wp" width="520" height="245" aria-label="Halotools ht diagnostic wp plot"></canvas>
                 </div>
                 <div class="ht-chart-card wide">
                   <h4 class="ht-chart-title">1-Halo + 2-Halo Galaxy Power Spectrum P<sub>gg</sub>(k)</h4>
-                  <canvas class="ht-canvas" id="ht-canvas-pk" width="1060" height="245"></canvas>
+                  <canvas role="img" class="ht-canvas" id="ht-canvas-pk" width="1060" height="245" aria-label="Halotools ht diagnostic pk plot"></canvas>
                 </div>
               </div>
             </div>
@@ -1049,12 +1049,15 @@ export class HalotoolsToolkitModal {
     for (const [tabId, btnSel] of tabMap) {
       q(btnSel)?.addEventListener('click', () => {
         this.activeTab = tabId;
+        const tabEls: HTMLButtonElement[] = [];
         for (const [tid, bSel, pSel] of tabMap) {
+          const btnEl = q<HTMLButtonElement>(bSel);
+          if (btnEl) tabEls.push(btnEl);
           const active = tid === this.activeTab;
-          q(bSel)?.setAttribute('aria-selected', active ? 'true' : 'false');
           const panel = q<HTMLElement>(pSel);
           if (panel) panel.hidden = !active;
         }
+        syncRovingTablistState(tabEls, (b) => b.id === btnSel.slice(1));
         if (this.activeTab === 'charts') {
           this.renderCharts();
         }

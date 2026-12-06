@@ -9,7 +9,7 @@ import { UI_SANS } from '../utils/typography';
 import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { setDetectedOnlyBadge } from '../lib/engineLabel';
 export type VoigtfitLsfMode = 'gaussian' | 'cos_g130m_lp4' | 'cos_g160m_lp4';
 
@@ -1121,7 +1121,7 @@ export class VoigtfitToolkitModal {
 
   public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     this.abortPendingRequests();
     this.el.setAttribute('aria-hidden', 'true');
     this.el.style.display = 'none';
@@ -1282,7 +1282,7 @@ export class VoigtfitToolkitModal {
                 <div id="vf-line-pills" class="vf-tk-line-pills" aria-label="Transition selector"></div>
               </div>
               <div id="vf-canvas-wrap" class="vf-tk-canvas-wrap">
-                <canvas id="vf-canvas"></canvas>
+                <canvas role="img" id="vf-canvas" aria-label="Multi-Component Velocity Profile & Normalized Residuals plot"></canvas>
               </div>
             </section>
 
@@ -1331,10 +1331,10 @@ export class VoigtfitToolkitModal {
             <section class="vf-tk-section">
               <div class="vf-tk-tabs">
                 <div class="vf-tk-tablist" role="tablist" aria-label="VoigtFit export formats">
-                  <button type="button" class="vf-tk-tab" role="tab" aria-selected="true" data-vf-tab="latex">LaTeX Table</button>
-                  <button type="button" class="vf-tk-tab" role="tab" aria-selected="false" data-vf-tab="csv">CSV Table</button>
-                  <button type="button" class="vf-tk-tab" role="tab" aria-selected="false" data-vf-tab="python">run_voigtfit.py</button>
-                  <button type="button" class="vf-tk-tab" role="tab" aria-selected="false" data-vf-tab="bibtex">BibTeX</button>
+                  <button type="button" class="vf-tk-tab" role="tab" tabindex="0" aria-selected="true" data-vf-tab="latex">LaTeX Table</button>
+                  <button type="button" class="vf-tk-tab" role="tab" tabindex="-1" aria-selected="false" data-vf-tab="csv">CSV Table</button>
+                  <button type="button" class="vf-tk-tab" role="tab" tabindex="-1" aria-selected="false" data-vf-tab="python">run_voigtfit.py</button>
+                  <button type="button" class="vf-tk-tab" role="tab" tabindex="-1" aria-selected="false" data-vf-tab="bibtex">BibTeX</button>
                 </div>
                 <div style="display:flex;gap:6px;">
                   <button type="button" id="vf-copy-export" class="vf-tk-btn" data-tooltip="Copy current export to clipboard">Copy</button>
@@ -1428,9 +1428,7 @@ export class VoigtfitToolkitModal {
         const tab = btn.dataset.vfTab as ExportTab;
         if (!tab) return;
         this.exportTab = tab;
-        backdrop.querySelectorAll<HTMLButtonElement>('[data-vf-tab]').forEach((b) => {
-          b.setAttribute('aria-selected', b.dataset.vfTab === tab ? 'true' : 'false');
-        });
+        syncRovingTablistState(Array.from(backdrop.querySelectorAll<HTMLButtonElement>('[data-vf-tab]')), (b) => b.dataset.vfTab === tab);
         this.renderExportPane();
       });
     });
@@ -1585,7 +1583,7 @@ export class VoigtfitToolkitModal {
         const bytes = new Uint8Array(buf);
         let bin = '';
         for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-        const res = await fetch(`${API_BASE}/api/voigt/import`, {
+        const res = await fetch(`${API_BASE}/api/voigt/parse-spectrum`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({
