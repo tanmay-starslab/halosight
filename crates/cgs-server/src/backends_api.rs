@@ -50,6 +50,7 @@ pub const UPSTREAM_EXEC_BACKENDS: &[&str] = &[
     "rebound",
     "cloudy",
     "pyneb",
+    "powderday",
     "radmc3d",
     "radex",
     "rockstar",
@@ -57,6 +58,7 @@ pub const UPSTREAM_EXEC_BACKENDS: &[&str] = &[
     "gala",
     "galpy",
     "colossus",
+    "halox",
     "halotools",
     "pyigm",
     "camb-class",
@@ -650,6 +652,14 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
                     "No conda/pip package: build VPFIT v12+ from source (https://people.ast.cam.ac.uk/~rfc/vpfit.html)".to_string(),
                     "No conda/pip package: build VPFIT v12+ from source (https://people.ast.cam.ac.uk/~rfc/vpfit.html)".to_string(),
                     format!("mamba install -c conda-forge {pip_package}"),
+                ),
+                "powderday" => (
+                    "pip install git+https://github.com/dnarayanan/powderday.git fsps hyperion"
+                        .to_string(),
+                    "pip install --upgrade git+https://github.com/dnarayanan/powderday.git fsps hyperion"
+                        .to_string(),
+                    "pip install git+https://github.com/dnarayanan/powderday.git fsps hyperion"
+                        .to_string(),
                 ),
                 "skirt" => (
                     "mamba install -c conda-forge skirt".to_string(),

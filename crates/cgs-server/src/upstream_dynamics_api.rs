@@ -102,8 +102,10 @@ const VALID_COMPONENT_KINDS: &[&str] = &[
     "isothermal",
     "jaffe",
 ];
-const VALID_HMF_MODELS: &[&str] = &["tinker08", "sheth99", "watson13", "press74"];
-const VALID_MDEFS: &[&str] = &["200m", "200c", "vir"];
+const VALID_HMF_MODELS: &[&str] = &["tinker08", "tinker10", "sheth99", "watson13", "press74"];
+const VALID_MDEFS: &[&str] = &["200m", "200c", "500c", "vir"];
+const VALID_CONC_MODELS: &[&str] = &["diemer19", "dutton14"];
+const VALID_MASS_UNITS: &[&str] = &["msun", "msun_h"];
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct LoadIcRequest {
@@ -175,6 +177,22 @@ pub struct CosmologySpec {
     pub hmf_model: String,
     #[serde(default = "default_mdef")]
     pub mdef: String,
+    #[serde(default = "default_omega_m")]
+    pub omega_m: f64,
+    #[serde(default = "default_omega_b")]
+    pub omega_b: f64,
+    #[serde(default = "default_h")]
+    pub h: f64,
+    #[serde(default = "default_sigma8")]
+    pub sigma8: f64,
+    #[serde(default = "default_n_s")]
+    pub n_s: f64,
+    #[serde(default = "default_conc_model")]
+    pub conc_model: String,
+    #[serde(default = "default_include_bao")]
+    pub include_bao: bool,
+    #[serde(default = "default_mass_unit")]
+    pub mass_unit: String,
 }
 
 fn default_log10_m_min() -> f64 {
@@ -192,6 +210,30 @@ fn default_hmf_model() -> String {
 fn default_mdef() -> String {
     "200m".to_string()
 }
+fn default_omega_m() -> f64 {
+    0.3153
+}
+fn default_omega_b() -> f64 {
+    0.0493
+}
+fn default_h() -> f64 {
+    0.6736
+}
+fn default_sigma8() -> f64 {
+    0.8111
+}
+fn default_n_s() -> f64 {
+    0.9649
+}
+fn default_conc_model() -> String {
+    "diemer19".to_string()
+}
+fn default_include_bao() -> bool {
+    true
+}
+fn default_mass_unit() -> String {
+    "msun".to_string()
+}
 
 impl Default for CosmologySpec {
     fn default() -> Self {
@@ -202,6 +244,14 @@ impl Default for CosmologySpec {
             n_mass_bins: default_n_mass_bins(),
             hmf_model: default_hmf_model(),
             mdef: default_mdef(),
+            omega_m: default_omega_m(),
+            omega_b: default_omega_b(),
+            h: default_h(),
+            sigma8: default_sigma8(),
+            n_s: default_n_s(),
+            conc_model: default_conc_model(),
+            include_bao: default_include_bao(),
+            mass_unit: default_mass_unit(),
         }
     }
 }
@@ -386,8 +436,8 @@ pub fn validate_run_request(req: &UpstreamDynamicsRunRequest) -> Result<(), Stri
     {
         return Err("cosmology mass range must satisfy 6 <= log10_m_min < log10_m_max <= 17".to_string());
     }
-    if !(12..=120).contains(&c.n_mass_bins) {
-        return Err("cosmology.n_mass_bins must be within [12, 120]".to_string());
+    if !(12..=128).contains(&c.n_mass_bins) {
+        return Err("cosmology.n_mass_bins must be within [12, 128]".to_string());
     }
     let hmf_model = c.hmf_model.trim().to_ascii_lowercase();
     if !VALID_HMF_MODELS.contains(&hmf_model.as_str()) {
@@ -396,6 +446,32 @@ pub fn validate_run_request(req: &UpstreamDynamicsRunRequest) -> Result<(), Stri
     let mdef = c.mdef.trim().to_ascii_lowercase();
     if !VALID_MDEFS.contains(&mdef.as_str()) {
         return Err(format!("Unsupported mdef '{}'", c.mdef));
+    }
+    if !c.omega_m.is_finite() || !(0.10..=0.60).contains(&c.omega_m) {
+        return Err("cosmology.omega_m must be finite and within [0.10, 0.60]".to_string());
+    }
+    if !c.omega_b.is_finite() || !(0.01..=0.12).contains(&c.omega_b) {
+        return Err("cosmology.omega_b must be finite and within [0.01, 0.12]".to_string());
+    }
+    if c.omega_b >= c.omega_m - 0.01 {
+        return Err("cosmology.omega_b must be less than omega_m - 0.01".to_string());
+    }
+    if !c.h.is_finite() || !(0.45..=0.95).contains(&c.h) {
+        return Err("cosmology.h must be finite and within [0.45, 0.95]".to_string());
+    }
+    if !c.sigma8.is_finite() || !(0.40..=1.30).contains(&c.sigma8) {
+        return Err("cosmology.sigma8 must be finite and within [0.40, 1.30]".to_string());
+    }
+    if !c.n_s.is_finite() || !(0.80..=1.15).contains(&c.n_s) {
+        return Err("cosmology.n_s must be finite and within [0.80, 1.15]".to_string());
+    }
+    let conc_model = c.conc_model.trim().to_ascii_lowercase();
+    if !VALID_CONC_MODELS.contains(&conc_model.as_str()) {
+        return Err(format!("Unsupported conc_model '{}'", c.conc_model));
+    }
+    let mass_unit = c.mass_unit.trim().to_ascii_lowercase();
+    if !VALID_MASS_UNITS.contains(&mass_unit.as_str()) {
+        return Err(format!("Unsupported mass_unit '{}'", c.mass_unit));
     }
 
     if req.observed_rotation_curve.len() > 2000 {
@@ -1217,6 +1293,82 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("colossus"));
+
+        // 3b. HMF run (halox) with tinker10, 500c, 128 bins, and full cosmology parameters
+        let req_halox_10 = Request::builder()
+            .method("POST")
+            .uri("/api/upstream-dynamics/run")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "engine": "halox",
+                    "workflow": "hmf",
+                    "cosmology": {
+                        "z": 0.5,
+                        "log10_m_min": 12.5,
+                        "log10_m_max": 15.5,
+                        "n_mass_bins": 128,
+                        "hmf_model": "tinker10",
+                        "mdef": "500c",
+                        "omega_m": 0.339,
+                        "omega_b": 0.0486,
+                        "h": 0.681,
+                        "sigma8": 0.733,
+                        "n_s": 0.965,
+                        "conc_model": "diemer19",
+                        "include_bao": false,
+                        "mass_unit": "msun_h"
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp_halox_10 = app.clone().oneshot(req_halox_10).await.unwrap();
+        assert_eq!(resp_halox_10.status(), StatusCode::OK);
+        let val_halox_10: serde_json::Value = serde_json::from_slice(
+            &resp_halox_10.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(val_halox_10["engine_requested"], "halox");
+        assert_eq!(val_halox_10["hmf"].as_array().unwrap().len(), 128);
+        assert!(val_halox_10["reproducible_script"]
+            .as_str()
+            .unwrap()
+            .contains("tinker08_mass_function"));
+        assert!(val_halox_10["bibtex"]
+            .as_str()
+            .unwrap()
+            .contains("fkeruzore/halox"));
+
+        // 3c. HMF run (halox) with tinker08 and 200m
+        let req_halox_08 = Request::builder()
+            .method("POST")
+            .uri("/api/upstream-dynamics/run")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "engine": "halox",
+                    "workflow": "hmf",
+                    "cosmology": {
+                        "z": 0.0,
+                        "log10_m_min": 10.0,
+                        "log10_m_max": 15.5,
+                        "n_mass_bins": 32,
+                        "hmf_model": "tinker08",
+                        "mdef": "200m",
+                        "mass_unit": "msun_h"
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp_halox_08 = app.clone().oneshot(req_halox_08).await.unwrap();
+        assert_eq!(resp_halox_08.status(), StatusCode::OK);
+        let val_halox_08: serde_json::Value = serde_json::from_slice(
+            &resp_halox_08.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(val_halox_08["hmf"].as_array().unwrap().len(), 32);
 
         // 4. Invalid request returns 400
         let bad_req = Request::builder()

@@ -594,27 +594,91 @@ def test_galpy_and_gala_stream_dispatch_and_halox_tinker08(monkeypatch: pytest.M
         assert res["engine_label"] == f"{eng} 1.9-{eng}"
         assert len(res["stream"]) == len(fake_stream)
 
-    # 2. halox real tinker08_mass_function API
+    # 2. halox real 2.1.1 tinker08_mass_function + bias + sigma_M API (mocked when halox is absent)
     fake_halox = types.ModuleType("halox")
     fake_hmf = types.ModuleType("halox.hmf")
+    fake_lss = types.ModuleType("halox.lss")
+    fake_bias = types.ModuleType("halox.bias")
+    fake_cm = types.ModuleType("halox.cm")
     fake_cosmo = types.ModuleType("halox.cosmology")
     fake_cosmo.Planck18 = object()  # type: ignore[attr-defined]
     seen_calls = []
 
-    def fake_tinker08(masses, z, cosmo):
-        seen_calls.append((len(masses), z, cosmo is fake_cosmo.Planck18))
+    def fake_tinker08(masses, z, cosmo, delta_c=200.0):
+        seen_calls.append((len(masses), z, round(float(delta_c), 2)))
         return 1e-2 * (masses / 1e12) ** (-1.9)
 
     fake_hmf.tinker08_mass_function = fake_tinker08  # type: ignore[attr-defined]
+    fake_lss.overdensity_m_to_c = lambda dm, z, c: 120.0  # type: ignore[attr-defined]
+    fake_lss.sigma_M = lambda m, z, c: 1.5 * (m / 1e12) ** (-0.25)  # type: ignore[attr-defined]
+    fake_bias.tinker10_bias = lambda m, z, c, delta_c=200.0: 1.2 * (m / 1e12) ** 0.15  # type: ignore[attr-defined]
+    fake_cm.duffy08 = lambda: (lambda m, z: 5.71 * (m / 2e12) ** (-0.084) * (1.0 + z) ** (-0.47))  # type: ignore[attr-defined]
     fake_halox.hmf = fake_hmf  # type: ignore[attr-defined]
+    fake_halox.lss = fake_lss  # type: ignore[attr-defined]
+    fake_halox.bias = fake_bias  # type: ignore[attr-defined]
+    fake_halox.cm = fake_cm  # type: ignore[attr-defined]
     fake_halox.cosmology = fake_cosmo  # type: ignore[attr-defined]
     fake_halox.__version__ = "2.1.1"  # type: ignore[attr-defined]
     monkeypatch.setitem(sys.modules, "halox", fake_halox)
     monkeypatch.setitem(sys.modules, "halox.hmf", fake_hmf)
+    monkeypatch.setitem(sys.modules, "halox.lss", fake_lss)
+    monkeypatch.setitem(sys.modules, "halox.bias", fake_bias)
+    monkeypatch.setitem(sys.modules, "halox.cm", fake_cm)
     monkeypatch.setitem(sys.modules, "halox.cosmology", fake_cosmo)
+    # Force fallback branch without real jax_cosmo so fake_tinker08 receives delta_c
+    monkeypatch.setitem(sys.modules, "jax_cosmo", None)
 
-    res_hx = udw.handle_run({"engine": "halox", "workflow": "hmf", "cosmology": {"n_mass_bins": 16, "z": 0.2}})
-    assert seen_calls == [(16, 0.2, True)]
+    res_hx = udw.handle_run({
+        "engine": "halox",
+        "workflow": "hmf",
+        "cosmology": {"n_mass_bins": 16, "z": 0.2, "mdef": "500c", "hmf_model": "tinker08", "mass_unit": "msun_h"},
+    })
+    assert seen_calls == [(16, 0.2, 500.0)]
     assert res_hx["engine_mode"] == "upstream"
     assert res_hx["engine_label"] == "halox 2.1.1"
-    assert any(s["step"] == "hmf_dn_dlog10m" and s["engine_mode"] == "upstream" for s in res_hx["engine_steps"])
+    assert "fkeruzore/halox" in res_hx["bibtex"]
+    assert all(s["engine_mode"] == "upstream" for s in res_hx["engine_steps"] if s["step"].startswith("hmf_"))
+
+    # Requesting tinker10 with halox must honestly fall back to builtin_preview (never mislabel tinker08)
+    res_hx10 = udw.handle_run({
+        "engine": "halox",
+        "workflow": "hmf",
+        "cosmology": {"n_mass_bins": 16, "z": 0.5, "mdef": "500c", "hmf_model": "tinker10"},
+    })
+    assert res_hx10["engine_mode"] == "builtin_preview"
+    assert "tinker08" in (res_hx10["fallback_reason"] or "")
+
+
+def test_halox_hmf_executes_upstream_when_installed() -> None:
+    """Issue #1956: real halox 2.1.1 in the managed jax env must execute upstream."""
+    pytest.importorskip("halox")
+    pytest.importorskip("jax_cosmo")
+    rc, out, err = _run_worker(
+        "run",
+        {
+            "engine": "halox",
+            "workflow": "hmf",
+            "cosmology": {
+                "z": 0.5,
+                "log10_m_min": 12.5,
+                "log10_m_max": 15.5,
+                "n_mass_bins": 16,
+                "hmf_model": "tinker08",
+                "mdef": "500c",
+                "omega_m": 0.3153,
+                "omega_b": 0.0493,
+                "h": 0.6736,
+                "sigma8": 0.8111,
+                "n_s": 0.9649,
+                "mass_unit": "msun_h",
+            },
+        },
+    )
+    assert rc == 0, err
+    res = json.loads(out)
+    assert res["engine_mode"] == "upstream", res.get("fallback_reason")
+    assert res["engine_used"] == "halox"
+    assert len(res["hmf"]) == 16
+    assert all(r["dn_dlnm_h3_mpc3"] > 0 and r["sigma_m"] > 0 and r["bias"] > 0 for r in res["hmf"])
+    assert res["hmf"][-1]["dln_hmf_dsigma8"] > 0
+    assert "fkeruzore/halox" in res["bibtex"]
