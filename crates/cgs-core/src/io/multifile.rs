@@ -1733,6 +1733,21 @@ fn load_hdf5_subvolume_impl(
     cache: Option<&DerivedDiskCache>,
     defer_star_hsml: Option<&Path>,
 ) -> Result<(GasSnapshot, StreamingLoadStats, Option<DerivedCacheKey>), SnapshotError> {
+    let bridge_script = find_hdf5_bridge_script().ok_or_else(|| {
+        SnapshotError::Hdf5Bridge(
+            "Could not locate scripts/hdf5_mmap_bridge.py; set CGS_HDF5_BRIDGE env var".into(),
+        )
+    })?;
+    load_hdf5_subvolume_with_bridge(path, filter, cache, defer_star_hsml, &bridge_script)
+}
+
+fn load_hdf5_subvolume_with_bridge(
+    path: &Path,
+    filter: &SubvolumeFilter,
+    cache: Option<&DerivedDiskCache>,
+    defer_star_hsml: Option<&Path>,
+    bridge_script: &Path,
+) -> Result<(GasSnapshot, StreamingLoadStats, Option<DerivedCacheKey>), SnapshotError> {
     let t0 = Instant::now();
     let shard_set = resolve_snapshot_shards(path)
         .map_err(|e| SnapshotError::InvalidFormat(e.to_string()))?;
@@ -1773,16 +1788,10 @@ fn load_hdf5_subvolume_impl(
         }
     }
 
-    let bridge_script = find_hdf5_bridge_script().ok_or_else(|| {
-        SnapshotError::Hdf5Bridge(
-            "Could not locate scripts/hdf5_mmap_bridge.py; set CGS_HDF5_BRIDGE env var".into(),
-        )
-    })?;
-
     let python = resolve_python_executable();
     let mut cmd = subvolume_bridge_command(
         &python,
-        &bridge_script,
+        bridge_script,
         path,
         &clean,
         cull_plan.as_ref(),
@@ -1792,7 +1801,7 @@ fn load_hdf5_subvolume_impl(
 
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let (mut snap, stderr_text, star_hsml_slot) =
-        bridge_snapshot_via_cache_slot(cache, cmd, &shard_set, &bridge_script, |mut cmd| {
+        bridge_snapshot_via_cache_slot(cache, cmd, &shard_set, bridge_script, |mut cmd| {
             let output = cmd.output().map_err(|e| {
                 SnapshotError::Hdf5Bridge(format!("Failed to launch {python} HDF5 bridge: {e}"))
             })?;
@@ -1818,7 +1827,7 @@ fn load_hdf5_subvolume_impl(
             raw_cells_scanned: snap.len(),
             cells_loaded: snap.len(),
             cropped_by_radius: clean.radius_kpc.is_some(),
-            strided_by_budget: clean.max_cells.is_some_and(|m| snap.len() <= m),
+            strided_by_budget: false,
             elapsed_ms,
             unit_warnings: Vec::new(),
         }
@@ -2761,5 +2770,43 @@ mod tests {
         let bh = snap.black_holes.expect("valid in-radius BH must remain");
         assert_eq!(bh.len(), 1);
         assert!(bh.x_kpc[0].is_finite());
+    }
+
+    #[test]
+    fn test_bridge_without_stats_line_reports_strided_by_budget_false() {
+        let dir = make_temp_dir("stub_bridge_no_stats");
+        let h5_path = dir.join("dummy.hdf5");
+        let mut f = fs::File::create(&h5_path).unwrap();
+        f.write_all(super::super::HDF5_SIGNATURE).unwrap();
+        f.write_all(&[0u8; 64]).unwrap();
+
+        let snap = GasSnapshot::generate_synthetic_cgm(16, 7);
+        let cgs1 = snap.to_cgs1_bytes().unwrap();
+        let cgs1_path = dir.join("payload.cgs1");
+        fs::write(&cgs1_path, &cgs1).unwrap();
+
+        // Stub bridge emits CGS1 on stdout and prints no CGS_STREAM_STATS line on stderr.
+        let stub = dir.join("stub_bridge.py");
+        fs::write(
+            &stub,
+            format!(
+                "import sys\nsys.stdout.buffer.write(open({:?}, 'rb').read())\n",
+                cgs1_path.to_string_lossy()
+            ),
+        )
+        .unwrap();
+
+        let filter = SubvolumeFilter {
+            center_kpc: None,
+            radius_kpc: None,
+            max_cells: Some(100),
+        };
+        let (loaded, stats, _) =
+            load_hdf5_subvolume_with_bridge(&h5_path, &filter, None, None, &stub).unwrap();
+        assert_eq!(loaded.len(), 16);
+        assert_eq!(stats.cells_loaded, 16);
+        assert!(!stats.strided_by_budget);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
