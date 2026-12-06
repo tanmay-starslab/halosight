@@ -2552,7 +2552,8 @@ mod tests {
         let mut req = RascasToolkitRequest::default();
         assert!(validate_request(&req).is_ok());
 
-        let cases: &[(&str, fn(&mut RascasToolkitRequest))] = &[
+        type RascasMutator = (&'static str, fn(&mut RascasToolkitRequest));
+        let cases: &[RascasMutator] = &[
             ("v_exp_kms low", |r| r.v_exp_kms = -600.0),
             ("v_exp_kms high", |r| r.v_exp_kms = 600.0),
             ("v_turb_kms low", |r| r.v_turb_kms = 1.0),
