@@ -602,7 +602,7 @@ export class FigureComposerModal {
             </div>
 
             <div class="composer-preview-wrap">
-              <canvas
+              <canvas role="img"
                 class="composer-preview-canvas"
                 width="1065"
                 height="768"

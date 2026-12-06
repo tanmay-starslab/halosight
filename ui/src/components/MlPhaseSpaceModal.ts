@@ -513,7 +513,7 @@ export class MlPhaseSpaceModal {
               </label>
             </div>
             <div class="mlps-canvas-wrap">
-              <canvas class="mlps-canvas" data-slot="scatter-canvas"></canvas>
+              <canvas role="img" class="mlps-canvas" data-slot="scatter-canvas" aria-label="Ml Phase Space scatter plot"></canvas>
             </div>
             <div class="mlps-hover-bar mono" data-slot="hover-bar">
               Hover any gas parcel to inspect phase coordinates, cluster membership, and Bayesian outlier probability.
@@ -533,7 +533,7 @@ export class MlPhaseSpaceModal {
               </div>
             </div>
             <div class="mlps-canvas-wrap">
-              <canvas class="mlps-canvas" data-slot="diag-canvas"></canvas>
+              <canvas role="img" class="mlps-canvas" data-slot="diag-canvas" aria-label="Ml Phase Space diag plot"></canvas>
             </div>
           </section>
 

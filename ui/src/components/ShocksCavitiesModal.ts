@@ -8,7 +8,7 @@ import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { sampleRgb, type RgbStop } from '../utils/colorScale';
 import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS, UI_MONO } from '../utils/typography';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 export type ShocksModalTab = 'shocks' | 'rps' | 'cavities';
 export type ShocksPresetId = 'active' | 'demo_icm_merger' | 'demo_cgm_outflow';
 export type RpsPresetId = 'active' | 'demo_jellyfish';
@@ -847,9 +847,9 @@ export class ShocksCavitiesModal {
           </div>
           <div class="sc-header-right">
             <div class="sc-seg" role="tablist" aria-label="Analysis tabs">
-              <button type="button" class="sc-seg-btn active" role="tab" data-sc-tab="shocks">3D Shocks</button>
-              <button type="button" class="sc-seg-btn" role="tab" data-sc-tab="rps">Jellyfish / RPS</button>
-              <button type="button" class="sc-seg-btn" role="tab" data-sc-tab="cavities">X-Ray Cavities</button>
+              <button type="button" class="sc-seg-btn active" role="tab" tabindex="0" data-sc-tab="shocks">3D Shocks</button>
+              <button type="button" class="sc-seg-btn" role="tab" tabindex="-1" data-sc-tab="rps">Jellyfish / RPS</button>
+              <button type="button" class="sc-seg-btn" role="tab" tabindex="-1" data-sc-tab="cavities">X-Ray Cavities</button>
             </div>
             <button type="button" class="sc-btn" data-action="export-csv" data-tooltip="Download active tab table as CSV">
               ${iconSvg('download', 12)}<span>CSV</span>
@@ -903,11 +903,7 @@ export class ShocksCavitiesModal {
   }
 
   private syncTabButtons(): void {
-    this.el.querySelectorAll<HTMLButtonElement>('[data-sc-tab]').forEach((btn) => {
-      const isAct = btn.dataset.scTab === this.activeTab;
-      btn.classList.toggle('active', isAct);
-      btn.setAttribute('aria-selected', String(isAct));
-    });
+    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-sc-tab]')), (btn) => btn.dataset.scTab === this.activeTab);
   }
 
   private renderSubbar(): void {
@@ -1266,7 +1262,7 @@ export class ShocksCavitiesModal {
               <span class="sc-panel-meta">${d.elapsed_ms.toFixed(1)} ms</span>
             </div>
             <div class="sc-canvas-wrap">
-              <canvas class="sc-canvas" data-canvas="shock-spectrum"></canvas>
+              <canvas role="img" class="sc-canvas" data-canvas="shock-spectrum" aria-label="Shocks Cavities shock spectrum plot"></canvas>
             </div>
           </div>
           <div class="sc-panel">
@@ -1275,7 +1271,7 @@ export class ShocksCavitiesModal {
               <span class="sc-panel-meta">&plusmn;${d.half_extent_kpc.toFixed(0)} kpc</span>
             </div>
             <div class="sc-canvas-wrap">
-              <canvas class="sc-canvas" data-canvas="shock-map"></canvas>
+              <canvas role="img" class="sc-canvas" data-canvas="shock-map" aria-label="Shocks Cavities shock 2D spatial map plot"></canvas>
             </div>
           </div>
         </div>
@@ -1336,7 +1332,7 @@ export class ShocksCavitiesModal {
               <span class="sc-panel-meta">${formatMathHtml(`R_strip = ${d.r_strip_kpc.toFixed(2)} kpc`)}</span>
             </div>
             <div class="sc-canvas-wrap">
-              <canvas class="sc-canvas" data-canvas="rps-profile"></canvas>
+              <canvas role="img" class="sc-canvas" data-canvas="rps-profile" aria-label="Shocks Cavities rps profile plot"></canvas>
             </div>
           </div>
           <div class="sc-right-col">
@@ -1346,7 +1342,7 @@ export class ShocksCavitiesModal {
                 <span class="sc-panel-meta">offset ${d.tail_offset_kpc.toFixed(1)} kpc</span>
               </div>
               <div class="sc-canvas-wrap">
-                <canvas class="sc-canvas" data-canvas="rps-compass"></canvas>
+                <canvas role="img" class="sc-canvas" data-canvas="rps-compass" aria-label="Shocks Cavities rps compass plot"></canvas>
               </div>
             </div>
             <div class="sc-table-wrap" style="flex: 0.9 1 0;">
@@ -1426,7 +1422,7 @@ export class ShocksCavitiesModal {
                 <span class="sc-panel-meta">&plusmn;${d.half_extent_kpc.toFixed(0)} kpc</span>
               </div>
               <div class="sc-canvas-wrap">
-                <canvas class="sc-canvas" data-canvas="cav-raw"></canvas>
+                <canvas role="img" class="sc-canvas" data-canvas="cav-raw" aria-label="Shocks Cavities cav raw plot"></canvas>
               </div>
             </div>
             <div class="sc-panel">
@@ -1435,7 +1431,7 @@ export class ShocksCavitiesModal {
                 <span class="sc-panel-meta">Cavity contours &lt; &minus;${d.sigma_thresh.toFixed(1)}&sigma;</span>
               </div>
               <div class="sc-canvas-wrap">
-                <canvas class="sc-canvas" data-canvas="cav-residual"></canvas>
+                <canvas role="img" class="sc-canvas" data-canvas="cav-residual" aria-label="Shocks Cavities cav residual plot"></canvas>
               </div>
             </div>
           </div>

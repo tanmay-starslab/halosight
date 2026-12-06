@@ -330,7 +330,7 @@ export class ArepoSublinkToolkitModal {
 
   close(opts?: { silent?: boolean }): void {
     if (!this.openFlag) {
-      this.focusTrap?.deactivate();
+      this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
       return;
     }
     this.openFlag = false;
@@ -351,7 +351,7 @@ export class ArepoSublinkToolkitModal {
 
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!opts?.silent) uisfx.play('popover-close');
     this.opts.onClose?.();
   }
@@ -400,7 +400,7 @@ export class ArepoSublinkToolkitModal {
             <span class="arepo-icon">${iconSvg('history-tree')}</span>
             <div>
               <h2>AREPO / SubLink Voronoi &amp; Merger-Tree Studio</h2>
-              <span class="arepo-subtitle" role="status" aria-live="polite">Springel (2010), Rodriguez-Gomez+15, Weinberger+17, Nelson+19</span>
+              <span class="arepo-subtitle">Springel (2010), Rodriguez-Gomez+15, Weinberger+17, Nelson+19</span>
             </div>
           </div>
           <div class="arepo-header-actions">
@@ -591,7 +591,7 @@ export class ArepoSublinkToolkitModal {
             </div>
 
             <div class="arepo-plot-wrap" id="arepo-plot-panel" role="tabpanel" aria-labelledby="arepo-tab-voronoi" data-role="plot-panel">
-              <canvas class="arepo-canvas" aria-label="AREPO and SubLink Diagnostic Plot"></canvas>
+              <canvas role="img" class="arepo-canvas" aria-label="AREPO and SubLink Diagnostic Plot"></canvas>
             </div>
 
             <div class="arepo-lower-grid">
@@ -628,7 +628,7 @@ export class ArepoSublinkToolkitModal {
         </div>
 
         <footer class="arepo-footer">
-          <span data-role="engine-status">Analytical Preview | Checking local AREPO and illustris_python bridge...</span>
+          <span data-role="engine-status" role="status" aria-live="polite">Analytical Preview | Checking local AREPO and illustris_python bridge...</span>
           <span data-role="conservation-status">Exact mass and volume conservation verified</span>
         </footer>
       </div>

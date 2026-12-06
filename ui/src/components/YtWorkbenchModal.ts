@@ -17,7 +17,7 @@ import { workspaceRouter } from '../state/workspaceRouter';
 import { escapeHtml } from '../utils/mathFormat';
 import { safeFixed } from '../utils/safeFormat';
 
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 export const YT_PLOT_MODES = [
   'slice',
   'projection',
@@ -766,9 +766,9 @@ export class YtWorkbenchModal {
     void this.loadDataset(trimmed);
   }
 
-  public close(): void {
+  public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     this.isOpenFlag = false;
     this.abortPendingRequests();
     this.backdropEl?.classList.remove('open');
@@ -810,11 +810,11 @@ export class YtWorkbenchModal {
         </div>
 
         <div class="ytwb-tabs" role="tablist" aria-label="yt Workbench workflow steps">
-          <button type="button" class="ytwb-tab" role="tab" data-tab="dataset" aria-selected="true" data-tooltip="Browse local simulation outputs and open with yt.load()">1. Dataset Browser</button>
-          <button type="button" class="ytwb-tab" role="tab" data-tab="container" aria-selected="false" data-tooltip="Build declarative yt data containers, cut_region filters, and boolean regions">2. Container Builder</button>
-          <button type="button" class="ytwb-tab" role="tab" data-tab="derived" aria-selected="false" data-tooltip="Define AST-whitelisted unyt-validated derived fields">3. Derived Fields</button>
-          <button type="button" class="ytwb-tab" role="tab" data-tab="plot" aria-selected="false" data-tooltip="Render Slice, Projection, 1D Profile, 2D Phase, Particle, or Volume Stats with live hover readout">4. Plot Canvas</button>
-          <button type="button" class="ytwb-tab" role="tab" data-tab="export" aria-selected="false" data-tooltip="Inspect and export reproducible PEP 8 import yt scripts and Jupyter notebooks">5. Script Export</button>
+          <button type="button" class="ytwb-tab" role="tab" tabindex="0" data-tab="dataset" aria-selected="true" data-tooltip="Browse local simulation outputs and open with yt.load()">1. Dataset Browser</button>
+          <button type="button" class="ytwb-tab" role="tab" tabindex="-1" data-tab="container" aria-selected="false" data-tooltip="Build declarative yt data containers, cut_region filters, and boolean regions">2. Container Builder</button>
+          <button type="button" class="ytwb-tab" role="tab" tabindex="-1" data-tab="derived" aria-selected="false" data-tooltip="Define AST-whitelisted unyt-validated derived fields">3. Derived Fields</button>
+          <button type="button" class="ytwb-tab" role="tab" tabindex="-1" data-tab="plot" aria-selected="false" data-tooltip="Render Slice, Projection, 1D Profile, 2D Phase, Particle, or Volume Stats with live hover readout">4. Plot Canvas</button>
+          <button type="button" class="ytwb-tab" role="tab" tabindex="-1" data-tab="export" aria-selected="false" data-tooltip="Inspect and export reproducible PEP 8 import yt scripts and Jupyter notebooks">5. Script Export</button>
         </div>
 
         <div class="ytwb-body">
@@ -1010,7 +1010,7 @@ export class YtWorkbenchModal {
             </div>
 
             <div class="ytwb-canvas-wrap" data-slot="canvas-wrap">
-              <canvas class="ytwb-canvas" data-slot="plot-canvas" width="560" height="460" aria-label="Interactive yt plot canvas"></canvas>
+              <canvas role="img" class="ytwb-canvas" data-slot="plot-canvas" width="560" height="460" aria-label="Interactive yt plot canvas"></canvas>
               <div class="ytwb-hud ytwb-mono" data-slot="hover-hud">Load a dataset and click Execute in yt to render</div>
             </div>
 
@@ -1057,9 +1057,7 @@ export class YtWorkbenchModal {
   }
 
   private switchTab(tab: StepTabId): void {
-    this.backdropEl?.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
-      btn.setAttribute('aria-selected', btn.dataset.tab === tab ? 'true' : 'false');
-    });
+    syncRovingTablistState(Array.from(this.backdropEl?.querySelectorAll<HTMLButtonElement>('[data-tab]') ?? []), (btn) => btn.dataset.tab === tab);
     this.backdropEl?.querySelectorAll<HTMLElement>('[data-pane]').forEach((pane) => {
       pane.classList.toggle('active', pane.dataset.pane === tab);
     });

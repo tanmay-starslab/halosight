@@ -751,7 +751,7 @@ export class RascasToolkitModal {
     void this.runSimulation();
   }
 
-  public close(): void {
+  public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
     this.openState = false;
     this.abortPendingRequests();
@@ -761,9 +761,10 @@ export class RascasToolkitModal {
       this.backdrop.setAttribute('aria-hidden', 'true');
     }
     if (this.focusTrap) {
-      this.focusTrap.deactivate();
+      this.focusTrap.deactivate({ restoreFocus: !opts?.silent });
       this.previouslyFocused = null;
     } else if (
+      !opts?.silent &&
       this.previouslyFocused &&
       this.previouslyFocused.isConnected &&
       this.previouslyFocused !== document.body &&
@@ -780,7 +781,7 @@ export class RascasToolkitModal {
     this.focusTrap?.destroy();
     this.realBridge?.destroy();
     this.realBridge = null;
-    this.close();
+    this.close({ silent: true });
     this.backdrop?.remove();
     this.backdrop = null;
   }
@@ -909,28 +910,28 @@ export class RascasToolkitModal {
               <div class="rascas-tk-canvas-grid">
                 <div class="rascas-tk-panel">
                   <div class="rascas-tk-panel-title">Narrowband Surface Brightness</div>
-                  <canvas class="rascas-tk-canvas" data-canvas="sb"></canvas>
+                  <canvas role="img" class="rascas-tk-canvas" data-canvas="sb" aria-label="Narrowband Surface Brightness plot"></canvas>
                 </div>
                 <div class="rascas-tk-panel">
                   <div class="rascas-tk-panel-title">Moment-1 Velocity (km/s)</div>
-                  <canvas class="rascas-tk-canvas" data-canvas="m1"></canvas>
+                  <canvas role="img" class="rascas-tk-canvas" data-canvas="m1" aria-label="Rascas m1 plot"></canvas>
                 </div>
                 <div class="rascas-tk-panel">
                   <div class="rascas-tk-panel-title">Moment-2 Dispersion (km/s)</div>
-                  <canvas class="rascas-tk-canvas" data-canvas="m2"></canvas>
+                  <canvas role="img" class="rascas-tk-canvas" data-canvas="m2" aria-label="Rascas m2 plot"></canvas>
                 </div>
               </div>
             </div>
             <div role="tabpanel" id="rascas-panel-spectrum" aria-labelledby="rascas-tab-spectrum" tabindex="0" data-tabpanel="spectrum" hidden>
               <div class="rascas-tk-panel">
                 <div class="rascas-tk-panel-title">Spatially Integrated Resonant-Line Profile (Observed LSF vs Intrinsic MCRT)</div>
-                <canvas class="rascas-tk-canvas-wide" data-canvas="spectrum"></canvas>
+                <canvas role="img" class="rascas-tk-canvas-wide" data-canvas="spectrum" aria-label="Rascas spectrum plot"></canvas>
               </div>
             </div>
             <div role="tabpanel" id="rascas-panel-radial" aria-labelledby="rascas-tab-radial" tabindex="0" data-tabpanel="radial" hidden>
               <div class="rascas-tk-panel">
                 <div class="rascas-tk-panel-title">Azimuthally Averaged Radial Surface Brightness Profile</div>
-                <canvas class="rascas-tk-canvas-wide" data-canvas="radial"></canvas>
+                <canvas role="img" class="rascas-tk-canvas-wide" data-canvas="radial" aria-label="Azimuthally Averaged Radial Surface Brightness Profile plot"></canvas>
               </div>
             </div>
             <div role="tabpanel" id="rascas-panel-export" aria-labelledby="rascas-tab-export" tabindex="0" data-tabpanel="export" hidden>
@@ -1037,7 +1038,8 @@ export class RascasToolkitModal {
         toolkit: 'rascas',
         toolkitName: 'RASCAS / COLT Resonant-Line MCRT & Mock IFU Studio',
         upstreamLabel: 'RASCAS / COLT',
-        envGroup: 'cgm',
+        envGroup: null,
+        externalInstallHint: 'External binaries: RASCAS (Fortran/MPI) or COLT (C++/MPI)',
         onUploadInspected: (res: ToolkitUploadInspectResult) => {
           const dp = res.detected_params;
           let changed = false;
@@ -1091,7 +1093,7 @@ export class RascasToolkitModal {
             toolkit: 'rascas',
             toolkitName: 'RASCAS / COLT Resonant-Line MCRT & Mock IFU Studio',
             provenance: this.realBridge!.getProvenance(),
-            envGroup: 'cgm',
+            envGroup: null,
             params: { ...this.req },
             upload: this.realBridge!.getUpload(),
             scriptFilename: 'run_rascas_colt.py',
@@ -1165,7 +1167,7 @@ export class RascasToolkitModal {
       upstreamLabel: 'RASCAS / COLT',
       upstreamExecuted,
       upstreamDetected: anyUpstream,
-      envGroup: 'cgm',
+      envGroup: null,
     });
     badge.textContent = prov.badgeText;
     badge.dataset.tooltip = prov.tooltip;
