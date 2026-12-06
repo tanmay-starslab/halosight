@@ -3146,14 +3146,12 @@ mod tests {
     #[test]
     #[ignore = "needs local HPC HDF5 data (set HALOSIGHT_TEST_TNG50_CUTOUT or CGS_SOL_DATA_DIR)"]
     fn test_real_tng50_cutout_cgs1_v3_bridge_if_available() {
-        let tng_path = std::env::var("HALOSIGHT_TEST_TNG50_CUTOUT")
-            .map(std::path::PathBuf::from)
-            .unwrap_or_else(|_| {
-                let base = std::env::var("CGS_SOL_DATA_DIR")
-                    .unwrap_or_else(|_| "/data/simulations".to_string());
-                std::path::PathBuf::from(base).join("FIRE_FINESST/cutout_590218.hdf5")
-            });
-        assert!(tng_path.exists(), "needs local HDF5 data: {}", tng_path.display());
+        let Some(tng_path) = crate::sol_test::sol_data_path(
+            "HALOSIGHT_TEST_TNG50_CUTOUT",
+            "FIRE_FINESST/cutout_590218.hdf5",
+        ) else {
+            return;
+        };
         let snap = GasSnapshot::load_hdf5_via_bridge(&tng_path, Some(25_000))
             .expect("TNG50-1 cutout_590218.hdf5 should stream cleanly via CGS1 v3 bridge");
         assert!(snap.len() > 1_000 && snap.len() <= 25_000);
