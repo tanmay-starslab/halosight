@@ -384,9 +384,46 @@ pub struct WorkerRuntimeState {
     inner: Arc<WorkerRuntimeInner>,
 }
 
+const TRACKED_SLURM_JOBS_FILENAME: &str = "tracked_slurm_jobs.json";
+
+fn load_tracked_slurm_jobs(slots_root: &Path) -> HashSet<String> {
+    let path = slots_root.join(TRACKED_SLURM_JOBS_FILENAME);
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return HashSet::new();
+    };
+    serde_json::from_str::<Vec<String>>(&raw)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|id| {
+            !id.is_empty()
+                && id.len() <= 64
+                && id
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
+        })
+        .collect()
+}
+
+fn save_tracked_slurm_jobs(slots_root: &Path, jobs: &HashSet<String>) {
+    if std::fs::create_dir_all(slots_root).is_err() {
+        return;
+    }
+    let mut sorted: Vec<&String> = jobs.iter().collect();
+    sorted.sort();
+    let Ok(json) = serde_json::to_string_pretty(&sorted) else {
+        return;
+    };
+    let path = slots_root.join(TRACKED_SLURM_JOBS_FILENAME);
+    let tmp = slots_root.join(format!("{TRACKED_SLURM_JOBS_FILENAME}.tmp"));
+    if std::fs::write(&tmp, json).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
 impl WorkerRuntimeState {
     pub fn new(cache_root: PathBuf) -> Self {
         let slots_root = cache_root.join("worker_slots");
+        let tracked = load_tracked_slurm_jobs(&slots_root);
         Self {
             inner: Arc::new(WorkerRuntimeInner {
                 slots_root,
@@ -396,7 +433,7 @@ impl WorkerRuntimeState {
                 next_message_seq: AtomicU64::new(1),
                 slots: RwLock::new(HashMap::new()),
                 order: RwLock::new(VecDeque::new()),
-                tracked_slurm_jobs: RwLock::new(HashSet::new()),
+                tracked_slurm_jobs: RwLock::new(tracked),
             }),
         }
     }
@@ -1193,7 +1230,9 @@ impl WorkerRuntimeState {
     #[cfg(test)]
     pub fn track_slurm_job_for_test(&self, job_id: &str) {
         if let Ok(mut jobs) = self.inner.tracked_slurm_jobs.write() {
-            jobs.insert(job_id.to_string());
+            if jobs.insert(job_id.to_string()) {
+                save_tracked_slurm_jobs(&self.inner.slots_root, &jobs);
+            }
         }
     }
 
@@ -1214,7 +1253,9 @@ impl WorkerRuntimeState {
         if is_sbatch {
             if let Some(job_id) = extract_submitted_slurm_job_id(line) {
                 if let Ok(mut jobs) = self.inner.tracked_slurm_jobs.write() {
-                    jobs.insert(job_id);
+                    if jobs.insert(job_id) {
+                        save_tracked_slurm_jobs(&self.inner.slots_root, &jobs);
+                    }
                 }
             }
         }
@@ -3609,5 +3650,29 @@ mod tests {
         // 4. Cleanly terminate worker outside slots write lock
         let killed = rt.kill_worker(&rec.id).unwrap();
         assert_eq!(killed.status, WorkerStatus::Killed);
+    }
+
+    #[test]
+    fn tracked_slurm_jobs_persist_across_restart() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-worker-slurm-persist-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        {
+            let rt1 = WorkerRuntimeState::new(tmp.clone());
+            rt1.track_slurm_job_for_test("998877");
+        }
+        let rt2 = WorkerRuntimeState::new(tmp.clone());
+        let jobs = rt2.inner.tracked_slurm_jobs.read().unwrap();
+        assert!(
+            jobs.contains("998877"),
+            "tracked Slurm job ID must survive WorkerRuntimeState restart"
+        );
+        drop(jobs);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
