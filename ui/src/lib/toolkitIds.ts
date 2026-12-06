@@ -203,6 +203,13 @@ export function unregisterKnownToolkitId(id: string): void {
   knownToolkitIds.delete(id);
 }
 
+export function resetKnownToolkitIds(): void {
+  knownToolkitIds.clear();
+  for (const id of BUILTIN_TOOLKIT_IDS) {
+    knownToolkitIds.add(id);
+  }
+}
+
 export function normalizeToolkitId(raw: string | null | undefined): string | null {
   if (!raw) return null;
   const cleaned = raw.trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '');

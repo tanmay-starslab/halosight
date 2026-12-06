@@ -201,8 +201,8 @@ pub use atlas::{
 };
 pub use bagpipes_toolkit::{
     bagpipes_bibtex, calzetti_k_lambda, cosmic_age_gyr as bagpipes_cosmic_age_gyr,
-    detect_local_bagpipes_engine, dust_attenuation_ratio as bagpipes_dust_attenuation_ratio,
-    generate_bagpipes_python_script,
+    detect_local_bagpipes_engine, detect_local_bagpipes_engine_with_python,
+    dust_attenuation_ratio as bagpipes_dust_attenuation_ratio, generate_bagpipes_python_script,
     luminosity_distance_mpc as bagpipes_luminosity_distance_mpc,
     redshift_from_cosmic_age as bagpipes_redshift_from_cosmic_age, run_bagpipes_studio,
     BagpipesDustLaw, BagpipesEngineStatus, BagpipesPhotometryPoint, BagpipesPosteriorParam,
@@ -843,7 +843,8 @@ pub use phoebe_toolkit::{
     PhoebeRunResponse, PhoebeRvPoint, RocheContourPoint,
 };
 pub use prospector_toolkit::{
-    compute_sfh_bins, detect_prospector_bridge, generate_run_prospector_py, kriek_conroy_tau,
+    compute_sfh_bins, detect_prospector_bridge, detect_prospector_bridge_with_python,
+    generate_run_prospector_py, kriek_conroy_tau,
     prospector_age_of_universe_gyr, prospector_luminosity_distance_mpc, run_prospector_studio,
     ObservedPhotometryPoint, ProspectorBridgeStatus, ProspectorDerivedProperties,
     ProspectorPhotometryBand, ProspectorPosteriorParam, ProspectorRunRequest,
@@ -1100,6 +1101,7 @@ pub use skirt_toolkit::{
     SkirtInclinationPoint, SkirtPresetSpec, SkirtSedPoint, SkirtToolkitRequest,
     SkirtToolkitResponse, SKIRT_RADMC3D_BIBTEX,
 };
+pub use subprocess_probe::python_env_cache_key;
 pub use vpfit_toolkit::{
     builtin_vpfit_presets, evaluate_vpfit_studio, format_voigtfit_py, format_vpfit_f26,
     lookup_vpfit_ion, recover_thermal_turbulent, supported_vpfit_ions, synthesize_ion_flux,

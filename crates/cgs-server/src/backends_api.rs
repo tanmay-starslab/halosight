@@ -539,7 +539,7 @@ fn canonical_import_name(id: &str) -> &'static str {
         "cigale" => "pcigale",
         "skirt" => "pts",
         "radmc3d" => "radmc3dPy",
-        "radex" => "spectralradex",
+        "radex" => "pythonradex",
         "eazy-sextractor" => "eazy",
         "mesa" => "mesa_reader",
         "camb-class" => "camb",
@@ -563,7 +563,7 @@ fn canonical_pip_package(id: &str) -> &'static str {
         "galapy" => "galapy-fit",
         "skirt" => "skirt-pts",
         "radmc3d" => "radmc3dPy",
-        "radex" => "spectralradex",
+        "radex" => "pythonradex",
         "eazy-sextractor" => "eazy",
         "mesa" => "mesa_reader",
         "xspec" => "pyxspec",
@@ -1585,6 +1585,10 @@ mod tests {
 
         let swift = fb.packages.iter().find(|p| p.id == "swift").unwrap();
         assert_eq!(swift.import_name, "swiftsimio");
+
+        let radex = fb.packages.iter().find(|p| p.id == "radex").unwrap();
+        assert_eq!(radex.import_name, "pythonradex");
+        assert_eq!(radex.pip_package, "pythonradex");
 
         // Verify engine provenance flips cleanly with apply_modes_overlay
         let mut resp = fb;

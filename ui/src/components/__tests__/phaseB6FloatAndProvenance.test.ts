@@ -113,16 +113,23 @@ describe('Phase B6: Backend Provenance Resolution & Live Status Cache', () => {
     settingsStore.reset();
   });
 
-  it('normalizes aliased toolkit slugs and matches split multi-package toolkits', () => {
+  it('normalizes aliased toolkit slugs and isolates trident vs yt-workbench while preserving trident-yt multi-package matching', () => {
     assert.equal(normalizeBackendToolkitKey('trident-yt'), 'trident-yt');
     assert.equal(normalizeBackendToolkitKey('trident'), 'trident-yt');
     assert.equal(normalizeBackendToolkitKey('CLOUDY-TOOLKIT'), 'cloudy');
     assert.equal(normalizeBackendToolkitKey('galpy'), 'galpy-gala');
 
     const payload = makeMockPayload();
-    const matched = matchPackagesForToolkit('trident', payload.packages);
     assert.deepEqual(
-      matched.map((p) => p.id),
+      matchPackagesForToolkit('trident', payload.packages).map((p) => p.id),
+      ['trident'],
+    );
+    assert.deepEqual(
+      matchPackagesForToolkit('yt-workbench', payload.packages).map((p) => p.id),
+      ['yt'],
+    );
+    assert.deepEqual(
+      matchPackagesForToolkit('trident-yt', payload.packages).map((p) => p.id),
       ['yt', 'trident'],
     );
   });
@@ -139,11 +146,35 @@ describe('Phase B6: Backend Provenance Resolution & Live Status Cache', () => {
     assert.ok(pynebNative.tooltip.includes('v1.1.19'));
     assert.ok(pynebNative.tooltip.includes('Scientific Backends'));
 
-    // Multi-package alias toolkit (trident -> trident-yt where yt is installed) -> Native Upstream
-    const tridentNative = resolveToolkitBackendProvenance('trident', payload, {});
-    assert.equal(tridentNative.kind, 'native');
-    assert.equal(tridentNative.label, 'Native Upstream');
-    assert.equal(tridentNative.version, '4.3.1');
+    // Trident must NOT report Native Upstream when only yt is installed and trident is missing
+    const tridentWithoutPkg = resolveToolkitBackendProvenance('trident', payload, {});
+    assert.equal(tridentWithoutPkg.kind, 'preview');
+    assert.equal(tridentWithoutPkg.label, 'Built-in Preview');
+    assert.equal(tridentWithoutPkg.installed, false);
+
+    // Native yt Workbench reports Native Upstream when yt is installed
+    const ytNative = resolveToolkitBackendProvenance('yt-workbench', payload, {});
+    assert.equal(ytNative.kind, 'native');
+    assert.equal(ytNative.label, 'Native Upstream');
+    assert.equal(ytNative.version, '4.3.1');
+
+    // Explicit { trident: 'preview' } override forces Built-in Preview even when trident + yt are installed
+    const bothInstalled = {
+      ...payload,
+      packages: payload.packages.map((p) =>
+        p.id === 'trident' ? { ...p, installed: true, version: '1.4.2' } : p,
+      ),
+    };
+    const tridentForcedPreview = resolveToolkitBackendProvenance('trident', bothInstalled, {
+      trident: 'preview',
+    });
+    assert.equal(tridentForcedPreview.kind, 'preview');
+    assert.equal(tridentForcedPreview.label, 'Built-in Preview');
+    assert.equal(tridentForcedPreview.mode, 'preview');
+    assert.equal(
+      resolveToolkitBackendProvenance('yt-workbench', bothInstalled, { trident: 'preview' }).kind,
+      'native',
+    );
 
     // User forces Fast Preview in settings -> Built-in Preview even though installed
     const pynebForcedPreview = resolveToolkitBackendProvenance('pyneb', payload, {
@@ -188,8 +219,16 @@ describe('Phase B6: Backend Provenance Resolution & Live Status Cache', () => {
     const res = resolveToolkitBackendProvenance('prospector', detectedOnly, {});
     assert.equal(res.kind, 'preview');
     assert.equal(res.label, 'Built-in Preview');
+    assert.equal(res.mode, 'auto');
     assert.equal(res.installed, true);
     assert.ok(res.tooltip.includes('still runs the built-in engine'));
+    // Preserves explicit upstream mode when upstream_exec is false.
+    const resUpstream = resolveToolkitBackendProvenance('prospector', detectedOnly, {
+      prospector: 'upstream',
+    });
+    assert.equal(resUpstream.kind, 'preview');
+    assert.equal(resUpstream.mode, 'upstream');
+    assert.equal(resUpstream.installed, true);
     // Servers that predate upstream_exec keep the old behaviour.
     assert.equal(resolveToolkitBackendProvenance('pyneb', payload, {}).kind, 'native');
   });

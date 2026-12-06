@@ -16,7 +16,9 @@ import {
   settingsStore,
   type BackendExecutionMode,
 } from '../state/settings';
-import { TOOLKIT_ID_ALIASES } from './toolkitIds';
+import { BUILTIN_TOOLKIT_IDS, TOOLKIT_ID_ALIASES } from './toolkitIds';
+
+const BUILTIN_TOOLKIT_SET = new Set<string>(BUILTIN_TOOLKIT_IDS);
 
 export type BackendProvenanceKind = 'native' | 'preview';
 
@@ -74,12 +76,17 @@ export function matchPackagesForToolkit(
   return packages.filter((pkg) => {
     const pkgId = pkg.id.trim().toLowerCase();
     const pkgToolkit = pkg.toolkit_id.trim().toLowerCase();
-    return (
-      pkgId === rawKey ||
-      pkgToolkit === rawKey ||
-      normalizeBackendToolkitKey(pkgId) === canonicalKey ||
-      normalizeBackendToolkitKey(pkgToolkit) === canonicalKey
-    );
+    const pkgCanonical = normalizeBackendToolkitKey(pkgId);
+    if (pkgId === rawKey || pkgCanonical === canonicalKey) {
+      return true;
+    }
+    if (pkgToolkit === rawKey) {
+      return true;
+    }
+    if (normalizeBackendToolkitKey(pkgToolkit) === canonicalKey) {
+      return !BUILTIN_TOOLKIT_SET.has(pkgCanonical) || pkgCanonical === canonicalKey;
+    }
+    return false;
   });
 }
 
@@ -119,7 +126,7 @@ function resolveModeForPackage(
   };
   pushUnique(pkgId);
   for (const k of [pkgTk, rawKey, canonicalKey]) {
-    if (k && (k === pkgId || !otherPkgIds.has(k))) {
+    if (k && (k === pkgId || k === rawKey || !otherPkgIds.has(k))) {
       pushUnique(k);
     }
   }
@@ -224,13 +231,18 @@ export function resolveToolkitBackendProvenance(
   }
 
   if (installed) {
-    // At least one matched package is installed, yet none are native -> all installed packages are forced to preview.
+    // At least one matched package is installed, yet none are native (forced to preview or non-executable).
     const version = pickVersion(installedStates);
+    const mode: BackendExecutionMode = installedStates.every((s) => s.mode === 'preview')
+      ? 'preview'
+      : installedStates.some((s) => s.mode === 'upstream')
+        ? 'upstream'
+        : 'auto';
     return {
       toolkitId,
       kind: 'preview',
       label: 'Built-in Preview',
-      mode: 'preview',
+      mode,
       installed: true,
       probed,
       version,
