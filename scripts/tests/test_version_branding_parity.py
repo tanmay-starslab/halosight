@@ -41,7 +41,7 @@ def test_cross_package_versions_match_workspace_cargo_toml() -> None:
     m_init = re.search(r'(?m)^__version__\s*=\s*"([^"]+)"', py_init)
     assert m_init and m_init.group(1) == expected
 
-    mcp_py = _read("scripts/cgs_mcp_server.py")
+    mcp_py = _read("python/cgs_client/cgs_client/mcp.py")
     m_mcp = re.search(r'(?m)^SERVER_VERSION\s*=\s*"([^"]+)"', mcp_py)
     assert m_mcp and m_mcp.group(1) == expected
 
