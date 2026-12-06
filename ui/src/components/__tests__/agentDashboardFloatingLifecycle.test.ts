@@ -88,4 +88,146 @@ describe('AgentDashboardModal floating window lifecycle integration', () => {
       }
     });
   });
+
+  it('pauses terminal polling on close when docked, preserves floated AstroOrcaPanel requests on close, and preserves WorkerSupervisorPanel DOM across refreshAll', async () => {
+    await withDom(async ({ document }) => {
+      const mgr = new FloatingWindowManager({
+        broadcastChannelFactory: () => null,
+        getViewport: () => ({ width: 1280, height: 800, topInset: 48, bottomInset: 56, sideInset: 12 }),
+        syncStore: false,
+      });
+
+      let workerFetches = 0;
+      let templatesAbortSignal: AbortSignal | undefined;
+      let resolveTemplates!: (res: Response) => void;
+      let holdTemplates = false;
+
+      const fetchImpl: typeof fetch = (input, init) => {
+        const url = String(input);
+        if (url.endsWith('/api/workers')) {
+          workerFetches += 1;
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                workers: [
+                  {
+                    id: 'w-1',
+                    name: 'voigt-01',
+                    role: 'analyst',
+                    kind: 'python_science',
+                    workdir: '/tmp/w1',
+                    status: 'running',
+                    heartbeat_ms: 1,
+                    heartbeat_age_ms: 500,
+                    created_at_ms: 1,
+                    command_preview: 'python3 -m platform',
+                    stdout_tail: ['ready'],
+                    artifacts: [],
+                    messages: [],
+                  },
+                ],
+                total: 1,
+                running: 1,
+                stalled: 0,
+                idle: 0,
+                completed: 0,
+                failed: 0,
+                killed: 0,
+                stall_threshold_ms: 30000,
+              }),
+              { status: 200 },
+            ),
+          );
+        }
+        if (url.endsWith('/api/orchestrator/templates') && holdTemplates) {
+          templatesAbortSignal = init?.signal ?? undefined;
+          return new Promise<Response>((resolve) => {
+            resolveTemplates = resolve;
+          });
+        }
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              ok: true,
+              templates: [],
+              dags: [],
+              tasks: [],
+              artifacts: [],
+              skills: [],
+              automations: [],
+              tools: [],
+              active_jobs: [],
+              sessions: [],
+            }),
+            { status: 200 },
+          ),
+        );
+      };
+
+      const modal = new AgentDashboardModal({
+        apiBase: 'http://127.0.0.1:8790',
+        fetchImpl,
+        floatingWindowManager: mgr,
+      });
+      document.body.appendChild(modal.el);
+
+      try {
+        // 1. Closing modal while terminal tab is active & docked calls pausePolling()
+        modal.open('terminal');
+        const terminalPanel = modal.getTerminalPanel()!;
+        let pauseCalls = 0;
+        const origPause = terminalPanel.pausePolling.bind(terminalPanel);
+        terminalPanel.pausePolling = () => {
+          pauseCalls += 1;
+          origPause();
+        };
+        modal.close();
+        assert.equal(pauseCalls, 1, 'modal.close() must pause terminal polling when docked');
+
+        // 2. Floated AstroOrcaPanel in-flight request is NOT aborted when modal opens & closes
+        modal.open('orchestrator');
+        const orca = modal.getOrcaPanel();
+        const orcaHandle = orca.floatStudio();
+        assert.ok(orcaHandle);
+        holdTemplates = true;
+        const refreshPromise = orca.refresh();
+        modal.open('tasks');
+        modal.close();
+        assert.equal(
+          templatesAbortSignal?.aborted,
+          false,
+          'modal.close() must NOT abort in-flight requests of a floated AstroOrcaPanel',
+        );
+        holdTemplates = false;
+        resolveTemplates(new Response(JSON.stringify({ templates: [] }), { status: 200 }));
+        await refreshPromise;
+        orcaHandle.close();
+
+        // 3. open('workers') + refreshAll() preserves mounted WorkerSupervisorPanel DOM & input value
+        workerFetches = 0;
+        modal.open('workers');
+        await new Promise((r) => setTimeout(r, 20));
+        const msgInput = modal.el.querySelector<HTMLInputElement>('[data-worker-message-input]')!;
+        assert.ok(msgInput, 'WorkerSupervisorPanel message input must be mounted');
+        msgInput.value = 'keep this draft';
+        msgInput.dispatchEvent(new Event('input', { bubbles: true }));
+        await modal.refreshAll();
+        const msgInputAfter = modal.el.querySelector<HTMLInputElement>('[data-worker-message-input]')!;
+        assert.equal(
+          msgInputAfter,
+          msgInput,
+          'refreshAll() must preserve the mounted WorkerSupervisorPanel DOM node',
+        );
+        assert.equal(msgInputAfter.value, 'keep this draft');
+        assert.equal(
+          workerFetches,
+          1,
+          'open(workers) + refreshAll() must not trigger duplicate /api/workers mount fetches',
+        );
+      } finally {
+        modal.destroy();
+        mgr.dispose();
+      }
+    });
+  });
 });
