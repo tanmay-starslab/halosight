@@ -1592,7 +1592,6 @@ export class Viewport3D {
     // Advance load generation immediately so any stale postMessage from the outgoing iframe is dropped
     this.activeLoadId += 1;
     const wasReady = this.iframeReady;
-    this.iframeReady = false;
     const targetLoadId = this.activeLoadId;
 
     if (this.reloadTimer !== null) {
@@ -1612,6 +1611,8 @@ export class Viewport3D {
       const { reset: _dropReset, ...persistentCamera } = this.pendingStudioCamera;
       this.pendingStudioCamera = { ...persistentCamera, bookmark: null };
     }
+    this.stopHandsFree();
+    this.iframeReady = false;
     this.syncActivePresetUI(null);
     this.updatePresetPillVisibility();
 
@@ -2432,6 +2433,14 @@ export class Viewport3D {
         }
       }
       store.patch({ handsFree: Boolean(msg.active) });
+    } else if (msg.type === 'cgs-step-sightline') {
+      const rawDelta = Number((msg as { delta?: unknown }).delta);
+      const delta: -1 | 1 | null = rawDelta === 1 ? 1 : rawDelta === -1 ? -1 : null;
+      if (delta !== null) {
+        window.dispatchEvent(
+          new CustomEvent<{ delta: -1 | 1 }>('cgs:step-sightline', { detail: { delta } }),
+        );
+      }
     } else if (msg.type === 'cgs-orbit-state') {
       const active = Boolean(msg.active);
       this.renderStudioPanel?.syncExternalState({ autoOrbit: active });
@@ -3106,6 +3115,9 @@ export class Viewport3D {
     const next = Boolean(visible);
     if (this.paneVisible === next) return;
     this.paneVisible = next;
+    if (!next) {
+      this.stopHandsFree();
+    }
     this.postRaw({ type: 'cgs:set-render-paused', paused: !next });
   }
 
@@ -3179,6 +3191,12 @@ export class Viewport3D {
     });
   }
 
+  isHandsFreeActiveOrOpen(): boolean {
+    if (store.get().handsFree) return true;
+    const st = this.handsFreeBridge?.getState();
+    return Boolean(st && (st.active || st.starting || st.error));
+  }
+
   stopHandsFree(): void {
     if (this.handsFreeBridge) {
       this.handsFreeBridge.stop();
@@ -3186,6 +3204,13 @@ export class Viewport3D {
       void this.handsFreeBridgeLoading.then((bridge) => {
         bridge?.stop();
       });
+    } else {
+      if (this.iframeReady) {
+        this.postRaw({ type: 'cgs-handsfree-stop' });
+      }
+      if (store.get().handsFree) {
+        store.patch({ handsFree: false });
+      }
     }
   }
 
