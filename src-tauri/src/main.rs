@@ -661,11 +661,8 @@ fn is_app_origin(url: &tauri::Url, server_port: Option<u16>, dev: bool) -> bool 
 /// Port of the running embedded server; `None` until setup has started it.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn embedded_server_port<R: tauri::Runtime, M: Manager<R>>(manager: &M) -> Option<u16> {
-    let guard = manager
-        .try_state::<EmbeddedServerState>()?
-        .status
-        .lock()
-        .ok()?;
+    let state = manager.try_state::<EmbeddedServerState>()?;
+    let guard = state.status.lock().ok()?;
     match &*guard {
         EmbeddedServerStatus::Ready(c) => Some(c.port),
         EmbeddedServerStatus::Starting | EmbeddedServerStatus::Failed(_) => None,
