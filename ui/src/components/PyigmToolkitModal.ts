@@ -10,7 +10,15 @@ import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { bindRovingTablist } from '../lib/rovingTablist';
-import { setDetectedOnlyBadge } from '../lib/engineLabel';
+import {
+  TOOLKIT_UPLOAD_ACCEPT,
+  exportToolkitJson,
+  formatEngineProvenance,
+  parseUploadedToolkitFile,
+  triggerToolkitEnvInstall,
+  type EngineProvenanceMode,
+  type UploadedToolkitDataset,
+} from '../lib/toolkitRealTools';
 export type PyigmCddfModel = 'prochaska2014' | 'inoue2014' | 'double_power_law';
 export type PyigmGalaxyPopulation = 'star_forming' | 'quiescent' | 'all';
 
@@ -104,8 +112,20 @@ export interface PyigmBridgeStatus {
   pyigm_version: string | null;
   astropy_version: string | null;
   python_version: string | null;
+  env_group?: string | null;
+  engine_mode?: string;
   install_command: string;
   status_summary: string;
+}
+
+interface PyigmUpstreamResult {
+  ok: boolean;
+  engine_mode: EngineProvenanceMode;
+  package?: string;
+  version?: string;
+  summary?: Record<string, number>;
+  cddf_sample?: Array<{ log_nhi: number; log_f_nx: number }>;
+  error?: string;
 }
 
 export interface PyigmToolkitResult {
@@ -563,6 +583,11 @@ export class PyigmToolkitModal {
   private readonly opts: PyigmToolkitModalOptions;
   private req: PyigmToolkitRequest = defaultPyigmRequest();
   private result: PyigmToolkitResult | null = null;
+  private bridgeStatus: PyigmBridgeStatus | null = null;
+  private activeEngineMode: EngineProvenanceMode = 'analytical_preview';
+  private upstreamResult: PyigmUpstreamResult | null = null;
+  private uploadedDataset: UploadedToolkitDataset | null = null;
+  private installBusy = false;
   private activeTab: PyigmTab = 'cddf';
   private isOpen = false;
   private statusAbort: AbortController | null = null;
@@ -599,7 +624,9 @@ export class PyigmToolkitModal {
             <div class="pyigm-tk-subtitle">H I CDDF f(N_HI, X), cosmic incidence l(z), Worseck+14 mean free path, and radial CGM covering fraction</div>
           </div></div>
           <div class="pyigm-tk-actions">
-            <span class="pyigm-tk-badge" data-slot="bridge-badge">Native Rust Engine</span>
+            <span class="pyigm-tk-badge" data-slot="bridge-badge">Analytical Preview</span>
+            <button type="button" class="pyigm-tk-btn" data-action="install-env" style="display:none;">Install Managed Env (cgm)</button>
+            <button type="button" class="pyigm-tk-btn" data-action="run-upstream" style="display:none;">Run Upstream</button>
             <button type="button" class="pyigm-tk-btn" data-action="export-csv" data-tooltip="Download CDDF, incidence, and CGM tables as CSV">CSV</button>
             <button type="button" class="pyigm-tk-btn" data-action="export-json" data-tooltip="Download full calculation payload as JSON">JSON</button>
             <button type="button" class="pyigm-tk-btn" data-action="export-py" data-tooltip="Download canonical runnable Python pyigm script">Python</button>
@@ -668,6 +695,16 @@ export class PyigmToolkitModal {
             </div>
 
             <button type="button" class="pyigm-tk-btn primary" data-action="run" data-tooltip="Recompute IGM/CGM statistics">Run pyigm Model</button>
+
+            <div class="pyigm-tk-section-title">User Absorber / Sightline Data</div>
+            <div class="pyigm-tk-field">
+              <input id="pyigm-upload-input" type="file" accept="${TOOLKIT_UPLOAD_ACCEPT}" data-input="upload-file" style="display:none;" />
+              <div style="display:flex;gap:6px;">
+                <button type="button" class="pyigm-tk-btn" data-action="upload-file" style="flex:1;">Upload CSV / FITS / JSON</button>
+                <button type="button" class="pyigm-tk-btn" data-action="clear-upload" style="display:none;">Clear</button>
+              </div>
+              <div class="pyigm-tk-val" data-slot="upload-status" style="font-size:11px;">No user dataset loaded</div>
+            </div>
           </aside>
 
           <main class="pyigm-tk-main">
@@ -737,6 +774,15 @@ export class PyigmToolkitModal {
         this.exportJson();
       } else if (action === 'export-py') {
         this.exportPython();
+      } else if (action === 'install-env') {
+        void this.installManagedEnv();
+      } else if (action === 'run-upstream') {
+        void this.runUpstreamModel();
+      } else if (action === 'upload-file') {
+        this.overlay.querySelector<HTMLInputElement>('[data-input="upload-file"]')?.click();
+      } else if (action === 'clear-upload') {
+        this.uploadedDataset = null;
+        this.syncUploadUi();
       }
     });
 
@@ -744,6 +790,12 @@ export class PyigmToolkitModal {
       const el = e.target as HTMLInputElement | HTMLSelectElement | null;
       if (!el?.dataset.input) return;
       const key = el.dataset.input;
+      if (key === 'upload-file' && el instanceof HTMLInputElement) {
+        const file = el.files?.[0];
+        if (file) void this.handleUploadedFile(file);
+        el.value = '';
+        return;
+      }
       if (key === 'preset_id') {
         const preset = PRESET_CONFIGS[el.value];
         if (preset) {
@@ -910,20 +962,112 @@ export class PyigmToolkitModal {
       });
       if (!resp.ok || gen !== this.statusRequestGen) return;
       const st = (await resp.json()) as PyigmBridgeStatus;
-      const badge = this.overlay.querySelector<HTMLElement>('[data-slot="bridge-badge"]');
-      if (badge) {
-        if (st.python_bridge_available && st.pyigm_version) {
-          badge.classList.add('bridge-ready');
-          setDetectedOnlyBadge(badge, `pyigm ${st.pyigm_version}`);
-        } else {
-          badge.classList.remove('bridge-ready');
-          const pyTag = st.python_version ? ` (Python ${st.python_version})` : '';
-          badge.textContent = `Native Rust Engine${pyTag}`;
-          badge.dataset.tooltip = st.status_summary;
-        }
-      }
+      this.bridgeStatus = st;
+      this.renderBridgeBadge();
     } catch {
       // Aborted or offline
+    }
+  }
+
+  private currentProvenance() {
+    return formatEngineProvenance({
+      toolkitName: 'pyigm',
+      packageLabel: 'pyigm',
+      envGroup: this.bridgeStatus?.env_group ?? 'cgm',
+      activeMode: this.activeEngineMode,
+      upstreamInstalled: Boolean(this.bridgeStatus?.python_bridge_available),
+      upstreamVersion: this.upstreamResult?.version ?? this.bridgeStatus?.pyigm_version ?? null,
+    });
+  }
+
+  private renderBridgeBadge(): void {
+    const badge = this.overlay.querySelector<HTMLElement>('[data-slot="bridge-badge"]');
+    const installBtn = this.overlay.querySelector<HTMLButtonElement>('[data-action="install-env"]');
+    const upstreamBtn = this.overlay.querySelector<HTMLButtonElement>('[data-action="run-upstream"]');
+    const prov = this.currentProvenance();
+    if (badge) {
+      badge.classList.toggle('bridge-ready', prov.isUpstream || prov.upstreamInstalled);
+      badge.textContent = prov.badgeText;
+      badge.dataset.tooltip = prov.tooltip;
+    }
+    if (installBtn) {
+      installBtn.style.display = prov.installVisible ? 'inline-block' : 'none';
+      installBtn.textContent = prov.installLabel;
+    }
+    if (upstreamBtn) {
+      upstreamBtn.style.display = prov.upstreamInstalled ? 'inline-block' : 'none';
+    }
+  }
+
+  private async handleUploadedFile(file: File): Promise<void> {
+    try {
+      const ds = await parseUploadedToolkitFile(file);
+      this.uploadedDataset = ds;
+      this.syncUploadUi();
+      this.setError('');
+    } catch (err) {
+      this.setError(`Upload failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  private syncUploadUi(): void {
+    const slot = this.overlay.querySelector<HTMLElement>('[data-slot="upload-status"]');
+    const clr = this.overlay.querySelector<HTMLButtonElement>('[data-action="clear-upload"]');
+    if (slot) slot.textContent = this.uploadedDataset ? this.uploadedDataset.summary : 'No user dataset loaded';
+    if (clr) clr.style.display = this.uploadedDataset ? 'inline-block' : 'none';
+  }
+
+  private async installManagedEnv(): Promise<void> {
+    if (this.installBusy) return;
+    this.installBusy = true;
+    const btn = this.overlay.querySelector<HTMLButtonElement>('[data-action="install-env"]');
+    const badge = this.overlay.querySelector<HTMLElement>('[data-slot="bridge-badge"]');
+    if (btn) btn.disabled = true;
+    const envGroup = this.bridgeStatus?.env_group ?? 'cgm';
+    const res = await triggerToolkitEnvInstall({
+      envGroup,
+      onProgress: (txt) => {
+        if (badge) badge.textContent = `Installing ${envGroup}: ${txt.slice(0, 48)}`;
+      },
+    });
+    this.installBusy = false;
+    if (btn) btn.disabled = false;
+    if (res.ok) {
+      this.setError('');
+      await this.fetchBridgeStatus();
+    } else {
+      this.setError(`Managed env install failed: ${res.error ?? 'Unknown error'}`);
+      this.renderBridgeBadge();
+    }
+  }
+
+  private async runUpstreamModel(): Promise<void> {
+    this.setError('');
+    const badge = this.overlay.querySelector<HTMLElement>('[data-slot="bridge-badge"]');
+    if (badge) badge.textContent = 'Running upstream pyigm...';
+    try {
+      const resp = await fetch(`${API_BASE}/api/toolkits/pyigm/upstream`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          ...this.req,
+          uploaded_rows: this.uploadedDataset?.rows.slice(0, 250) ?? [],
+        }),
+      });
+      const data = (await resp.json()) as PyigmUpstreamResult;
+      if (resp.ok && data.ok && data.engine_mode === 'upstream') {
+        this.upstreamResult = data;
+        this.activeEngineMode = 'upstream';
+        this.renderBridgeBadge();
+      } else {
+        this.activeEngineMode = 'analytical_preview';
+        this.renderBridgeBadge();
+        this.setError(data.error ?? 'Upstream pyigm is not installed; Analytical Preview active');
+      }
+    } catch (err) {
+      this.activeEngineMode = 'analytical_preview';
+      this.renderBridgeBadge();
+      this.setError(err instanceof Error ? err.message : 'Upstream pyigm request failed');
     }
   }
 
@@ -950,6 +1094,8 @@ export class PyigmToolkitModal {
         return;
       }
       this.result = (await resp.json()) as PyigmToolkitResult;
+      this.activeEngineMode = 'analytical_preview';
+      this.renderBridgeBadge();
       this.renderSummary();
       this.renderExportPanels();
       if (this.activeTab !== 'export') {
@@ -1460,9 +1606,23 @@ export class PyigmToolkitModal {
 
   private exportJson(): void {
     if (!this.result) return;
-    triggerBlobDownload(
-      new Blob([JSON.stringify(this.result, null, 2)], { type: 'application/json;charset=utf-8' }),
+    const prov = this.currentProvenance();
+    exportToolkitJson(
       `halosight_pyigm_${this.req.preset_id}.json`,
+      {
+        toolkit: 'pyigm',
+        engine_mode: prov.mode,
+        engine_label: prov.badgeText,
+        env_group: this.bridgeStatus?.env_group ?? 'cgm',
+        upstream_version: this.upstreamResult?.version ?? this.bridgeStatus?.pyigm_version ?? null,
+        uploaded_file: this.uploadedDataset?.filename ?? null,
+        uploaded_rows: this.uploadedDataset?.rowCount ?? 0,
+      },
+      this.req,
+      {
+        analytical_preview: this.result,
+        upstream: this.upstreamResult,
+      },
     );
   }
 
