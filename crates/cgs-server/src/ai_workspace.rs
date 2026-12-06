@@ -3407,6 +3407,182 @@ pub async fn openrouter_pkce_exchange_handler(
     .into_response()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenRouterLoopbackCallback {
+    pub code: Option<String>,
+    pub state: Option<String>,
+    pub error: Option<String>,
+    pub error_description: Option<String>,
+}
+
+pub struct OpenRouterLoopbackCancel {
+    cancel_tx: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl OpenRouterLoopbackCancel {
+    pub fn cancel(&mut self) {
+        if let Some(tx) = self.cancel_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+impl Drop for OpenRouterLoopbackCancel {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+pub struct OpenRouterLoopbackWaiter {
+    result_rx: tokio::sync::oneshot::Receiver<Result<OpenRouterLoopbackCallback, String>>,
+}
+
+impl OpenRouterLoopbackWaiter {
+    pub async fn wait(self) -> Result<OpenRouterLoopbackCallback, String> {
+        self.result_rx
+            .await
+            .map_err(|_| "OpenRouter OAuth loopback listener terminated unexpectedly".to_string())?
+    }
+}
+
+pub struct OpenRouterLoopbackStarted {
+    pub callback_url: String,
+    pub waiter: OpenRouterLoopbackWaiter,
+    pub cancel: OpenRouterLoopbackCancel,
+}
+
+fn non_empty_query_param(params: &HashMap<String, String>, key: &str) -> Option<String> {
+    params
+        .get(key)
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Bind an ephemeral loopback HTTP server (`127.0.0.1:0`) to receive a single
+/// OpenRouter OAuth PKCE redirect on `GET /oauth/openrouter/callback`.
+/// Used by the Tauri desktop shell so the system browser handles sign-in and
+/// returns the authorization code without navigating the app WebView away.
+pub async fn start_openrouter_oauth_loopback(
+    timeout: Duration,
+) -> Result<OpenRouterLoopbackStarted, String> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|err| format!("Failed to bind OAuth loopback listener on 127.0.0.1:0: {err}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|err| format!("Failed to inspect OAuth loopback address: {err}"))?
+        .port();
+    let callback_url = format!("http://127.0.0.1:{port}/oauth/openrouter/callback");
+
+    let (result_tx, result_rx) =
+        tokio::sync::oneshot::channel::<Result<OpenRouterLoopbackCallback, String>>();
+    let result_slot = Arc::new(Mutex::new(Some(result_tx)));
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let shutdown_slot = Arc::new(Mutex::new(Some(shutdown_tx)));
+
+    let handler_result_slot = Arc::clone(&result_slot);
+    let handler_shutdown_slot = Arc::clone(&shutdown_slot);
+
+    let app = axum::Router::new().route(
+        "/oauth/openrouter/callback",
+        axum::routing::get(move |Query(params): Query<HashMap<String, String>>| {
+            let result_slot = Arc::clone(&handler_result_slot);
+            let shutdown_slot = Arc::clone(&handler_shutdown_slot);
+            async move {
+                let callback = OpenRouterLoopbackCallback {
+                    code: non_empty_query_param(&params, "code"),
+                    state: non_empty_query_param(&params, "state"),
+                    error: non_empty_query_param(&params, "error"),
+                    error_description: non_empty_query_param(&params, "error_description"),
+                };
+                let is_error = callback.error.is_some() || callback.code.is_none();
+                if let Ok(mut guard) = result_slot.lock() {
+                    if let Some(tx) = guard.take() {
+                        let _ = tx.send(Ok(callback));
+                    }
+                }
+                if let Ok(mut guard) = shutdown_slot.lock() {
+                    if let Some(tx) = guard.take() {
+                        let _ = tx.send(());
+                    }
+                }
+                let heading = if is_error {
+                    "OpenRouter sign-in was not completed"
+                } else {
+                    "OpenRouter sign-in received"
+                };
+                let detail = if is_error {
+                    "You may close this browser tab and return to HaloSight to retry."
+                } else {
+                    "You may close this browser tab and return to HaloSight."
+                };
+                let html = format!(
+                    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>HaloSight OpenRouter Sign-In</title><style>body{{font-family:system-ui,-apple-system,sans-serif;background:#111418;color:#f3f4f6;display:flex;min-height:100vh;align-items:center;justify-content:center;margin:0}}.card{{max-width:420px;padding:24px 28px;border-radius:12px;border:1px solid #2b313a;background:#191d24}}h1{{font-size:18px;margin:0 0 8px}}p{{font-size:14px;color:#cbd5e1;margin:0;line-height:1.5}}</style></head><body><div class=\"card\"><h1>{heading}</h1><p>{detail}</p></div></body></html>"
+                );
+                (
+                    StatusCode::OK,
+                    [
+                        ("content-type", "text/html; charset=utf-8"),
+                        ("cache-control", "no-store"),
+                        ("content-security-policy", "default-src 'none'; style-src 'unsafe-inline'"),
+                        ("connection", "close"),
+                    ],
+                    html,
+                )
+            }
+        }),
+    );
+
+    let ctrl_result_slot = Arc::clone(&result_slot);
+    let ctrl_shutdown_slot = Arc::clone(&shutdown_slot);
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = cancel_rx => {
+                if let Ok(mut guard) = ctrl_result_slot.lock() {
+                    if let Some(tx) = guard.take() {
+                        let _ = tx.send(Err("OpenRouter OAuth sign-in cancelled".to_string()));
+                    }
+                }
+                if let Ok(mut guard) = ctrl_shutdown_slot.lock() {
+                    if let Some(tx) = guard.take() {
+                        let _ = tx.send(());
+                    }
+                }
+            }
+            _ = tokio::time::sleep(timeout) => {
+                if let Ok(mut guard) = ctrl_result_slot.lock() {
+                    if let Some(tx) = guard.take() {
+                        let _ = tx.send(Err("OpenRouter OAuth sign-in timed out waiting for browser callback".to_string()));
+                    }
+                }
+                if let Ok(mut guard) = ctrl_shutdown_slot.lock() {
+                    if let Some(tx) = guard.take() {
+                        let _ = tx.send(());
+                    }
+                }
+            }
+        }
+    });
+
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await;
+    });
+
+    Ok(OpenRouterLoopbackStarted {
+        callback_url,
+        waiter: OpenRouterLoopbackWaiter { result_rx },
+        cancel: OpenRouterLoopbackCancel {
+            cancel_tx: Some(cancel_tx),
+        },
+    })
+}
+
 fn extract_server_env_client_key(
     state: &AppState,
     extensions: &Extensions,
@@ -10052,6 +10228,89 @@ mod tests {
                 .is_err()
         );
         assert!(build_loopback_probe_client("cosmic-gas-studio-test").is_ok());
+    }
+
+    #[tokio::test]
+    async fn openrouter_oauth_loopback_listener_handles_callback_error_cancel_and_timeout() {
+        let client = reqwest::Client::new();
+
+        // 1. Happy path: ignores unrelated /favicon.ico, captures code + state on /oauth/openrouter/callback
+        let started = start_openrouter_oauth_loopback(Duration::from_secs(10))
+            .await
+            .expect("loopback listener should bind");
+        assert!(started.callback_url.starts_with("http://127.0.0.1:"));
+        assert!(started.callback_url.ends_with("/oauth/openrouter/callback"));
+
+        let favicon_url = started
+            .callback_url
+            .replace("/oauth/openrouter/callback", "/favicon.ico");
+        let fav_resp = client.get(&favicon_url).send().await.unwrap();
+        assert_eq!(fav_resp.status(), StatusCode::NOT_FOUND);
+
+        let cb_resp = client
+            .get(format!(
+                "{}?code=or_code_123&state=csrf_nonce_abc",
+                started.callback_url
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cb_resp.status(), StatusCode::OK);
+        assert_eq!(
+            cb_resp.headers().get("cache-control").and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        let html = cb_resp.text().await.unwrap();
+        assert!(html.contains("OpenRouter sign-in received"));
+        assert!(!html.contains("or_code_123"));
+
+        let result = started.waiter.wait().await.unwrap();
+        assert_eq!(result.code.as_deref(), Some("or_code_123"));
+        assert_eq!(result.state.as_deref(), Some("csrf_nonce_abc"));
+        assert_eq!(result.error, None);
+        drop(started.cancel);
+
+        // 2. Error callback path: captures error and error_description without reflecting HTML
+        let started_err = start_openrouter_oauth_loopback(Duration::from_secs(10))
+            .await
+            .expect("loopback listener should bind");
+        let err_resp = client
+            .get(format!(
+                "{}?error=access_denied&error_description=%3Cscript%3Ealert(1)%3C%2Fscript%3E&state=s2",
+                started_err.callback_url
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(err_resp.status(), StatusCode::OK);
+        let err_html = err_resp.text().await.unwrap();
+        assert!(err_html.contains("OpenRouter sign-in was not completed"));
+        assert!(!err_html.contains("<script>"));
+
+        let err_result = started_err.waiter.wait().await.unwrap();
+        assert_eq!(err_result.error.as_deref(), Some("access_denied"));
+        assert_eq!(
+            err_result.error_description.as_deref(),
+            Some("<script>alert(1)</script>")
+        );
+        assert_eq!(err_result.state.as_deref(), Some("s2"));
+        drop(started_err.cancel);
+
+        // 3. Explicit cancellation path
+        let mut started_cancel = start_openrouter_oauth_loopback(Duration::from_secs(10))
+            .await
+            .expect("loopback listener should bind");
+        started_cancel.cancel.cancel();
+        let cancelled = started_cancel.waiter.wait().await;
+        assert!(cancelled.is_err());
+
+        // 4. Timeout path
+        let started_timeout = start_openrouter_oauth_loopback(Duration::from_millis(25))
+            .await
+            .expect("loopback listener should bind");
+        let timed_out = started_timeout.waiter.wait().await;
+        assert!(timed_out.is_err());
+        drop(started_timeout.cancel);
     }
 
 

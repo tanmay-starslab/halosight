@@ -15,6 +15,7 @@ import {
   buildAllowedExecuteToolsList,
   buildAutomationRunRequestPayload,
   buildMcpBridgeConfig,
+  computeGoalRunnerReadiness,
   filterAgentManifest,
   formatAgentStepChain,
   formatAutomationLastRun,
@@ -360,6 +361,22 @@ describe('AgentDashboardModal (Orca-Style AI Science Workspace)', () => {
       false,
       'must return false when server_env_allowed is false',
     );
+
+    // When server_env_allowed is false, env keys must not be treated as usable
+    const lockedDetected = { ...detected, server_env_allowed: false };
+    assert.equal(hasDetectedEnvKeyForProvider(lockedDetected, 'anthropic'), false);
+    assert.equal(hasDetectedEnvKeyForProvider(lockedDetected, 'gemini'), false);
+
+    const lockedReadiness = computeGoalRunnerReadiness({
+      provider: 'anthropic',
+      formApiKey: '',
+      sessionApiKey: '',
+      settingsProvider: 'anthropic',
+      useServerEnv: true,
+      detectedProviders: lockedDetected,
+    });
+    assert.equal(lockedReadiness.mode, 'missing_server_key');
+    assert.match(lockedReadiness.label, /locked/i);
 
     // 6. Verify AgentDashboardModal wires getAiSessionApiKey, settingsStore, detectLocalAiProviders, and use_server_env
     const code = readSrc('components/AgentDashboardModal.ts');

@@ -354,7 +354,10 @@ export function computeGoalRunnerReadiness(opts: {
     if (opts.detectedProviders) {
       return {
         mode: 'missing_server_key',
-        label: `Mode: ${provider} server key missing (configure key or disable server env)`,
+        label:
+          opts.detectedProviders.server_env_allowed === false
+            ? `Mode: ${provider} server env locked (enable CGS_AI_ALLOW_SERVER_ENV=1 or CGS_AUTH_TOKEN, or set API key)`
+            : `Mode: ${provider} server key missing (configure key or disable server env)`,
       };
     }
     return { mode: 'live_llm', label: `Mode: Live LLM (${provider}, server env)` };
@@ -645,11 +648,11 @@ export const ENV_KEY_PROVIDERS: ReadonlySet<string> = new Set([
   'openrouter',
 ]);
 
-export function hasDetectedEnvKeyForProvider(
+function hasRawEnvKeyForProvider(
   detected: DetectedAiProviders | null,
   provider: string,
 ): boolean {
-  if (!detected || detected.server_env_allowed === false) return false;
+  if (!detected) return false;
   switch (provider) {
     case 'anthropic':
       return Boolean(detected.env_keys.anthropic);
@@ -662,6 +665,14 @@ export function hasDetectedEnvKeyForProvider(
     default:
       return false;
   }
+}
+
+export function hasDetectedEnvKeyForProvider(
+  detected: DetectedAiProviders | null,
+  provider: string,
+): boolean {
+  if (!detected || detected.server_env_allowed === false) return false;
+  return hasRawEnvKeyForProvider(detected, provider);
 }
 
 /**
@@ -2884,6 +2895,9 @@ export class AgentDashboardModal {
     const supportsEnvKey = ENV_KEY_PROVIDERS.has(this.provider);
     const serverEnvAllowed = this.detectedProviders?.server_env_allowed !== false;
     const envKeyDetected = hasDetectedEnvKeyForProvider(this.detectedProviders, this.provider);
+    const envKeyLocked =
+      this.detectedProviders?.server_env_allowed === false &&
+      hasRawEnvKeyForProvider(this.detectedProviders, this.provider);
     const apiKeyPlaceholder =
       this.useServerEnv && supportsEnvKey && serverEnvAllowed
         ? 'Using server environment key (optional override)'
@@ -2935,13 +2949,15 @@ export class AgentDashboardModal {
                <label class="agent-ws-check">
                  <input type="checkbox" name="use_server_env" ${this.useServerEnv && serverEnvAllowed ? 'checked' : ''} ${serverEnvAllowed ? '' : 'disabled'} />
                  <span>Use server environment API key${
-                   !serverEnvAllowed
-                     ? ' (disabled on server without CGS_AUTH_TOKEN or CGS_AI_ALLOW_SERVER_ENV)'
-                     : envKeyDetected
-                       ? ' (detected)'
-                       : this.detectedProviders
-                         ? ' (not detected on server)'
-                         : ''
+                   envKeyDetected
+                     ? ' (detected)'
+                     : envKeyLocked
+                       ? ' (locked: enable CGS_AI_ALLOW_SERVER_ENV=1 or CGS_AUTH_TOKEN)'
+                       : !serverEnvAllowed
+                         ? ' (disabled on server without CGS_AUTH_TOKEN or CGS_AI_ALLOW_SERVER_ENV)'
+                         : this.detectedProviders
+                           ? ' (not detected on server)'
+                           : ''
                  }</span>
                </label>
                ${
