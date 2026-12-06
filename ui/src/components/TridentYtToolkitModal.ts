@@ -647,6 +647,7 @@ export class TridentYtToolkitModal {
   private statusRequestGen = 0;
   private unsubscribeTheme: (() => void) | null = null;
   private resizeObserver: ResizeObserver | null = null;
+  private previouslyFocused: HTMLElement | null = null;
   private realToolsBar: Wave3dRealToolsBar | null = null;
   private readonly onKeyDown: (ev: KeyboardEvent) => void;
 
@@ -698,6 +699,14 @@ export class TridentYtToolkitModal {
   }
 
   public open(options?: { popout?: boolean }): void {
+    const activeEl = document.activeElement;
+    this.previouslyFocused =
+      activeEl instanceof HTMLElement &&
+      activeEl !== document.body &&
+      activeEl !== document.documentElement &&
+      !this.el.contains(activeEl)
+        ? activeEl
+        : null;
     this.popoutMode = Boolean(options?.popout);
     this.el.classList.toggle('tyt-popout', this.popoutMode);
     this.el.classList.add('open');
@@ -727,7 +736,12 @@ export class TridentYtToolkitModal {
       this.el.classList.remove('open');
       this.el.setAttribute('aria-hidden', 'true');
     }
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: false });
+    const opener = this.previouslyFocused;
+    this.previouslyFocused = null;
+    if (wasOpen && opener && opener.isConnected && opener !== document.body && !opener.hidden) {
+      opener.focus();
+    }
     if (!wasOpen) return;
     this.opts.onClose?.();
   }
