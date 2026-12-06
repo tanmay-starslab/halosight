@@ -261,7 +261,7 @@ def test_run_pipeline_reproducible_script_embeds_submitted_custom_deck() -> None
 
 
 def test_probe_status_never_claims_upstream_for_engines_without_a_run_path(monkeypatch) -> None:
-    """Powderday, THOR and SMART have no execution path in run_pipeline(), so an installed
+    """Powderday and THOR have no execution path in run_pipeline(), so an installed
     package must not advertise upstream as the default mode (89C honest labelling)."""
     monkeypatch.setattr(worker, "_pkg_version", lambda *_a, **_k: (True, "9.9.9"))
     monkeypatch.setattr(worker, "_find_binary", lambda *_a, **_k: (True, "/opt/bin/x", "x"))
@@ -274,7 +274,7 @@ def test_probe_status_never_claims_upstream_for_engines_without_a_run_path(monke
         "rascas": "upstream",
         "powderday": "builtin_preview",
         "thor": "builtin_preview",
-        "smart": "builtin_preview",
+        "smart": "upstream",
     }
 
 
@@ -450,6 +450,74 @@ def test_run_pipeline_thor_static_infalling_low_nh_and_line_selection() -> None:
     blue_i = sum(p["flux_emergent"] for p in spec_i if p["coord"] < 0)
     red_i = sum(p["flux_emergent"] for p in spec_i if p["coord"] > 0)
     assert blue_i > red_i
+
+
+def test_run_pipeline_smart_executes_upstream_when_installed_and_falls_back_honestly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import types
+
+    captured: dict = {}
+    fake_smart = types.ModuleType("SMART")
+    fake_smart.__version__ = "1.0.4"  # type: ignore[attr-defined]
+
+    def _run_sed_fit(cfg: dict) -> dict:
+        captured.update(cfg)
+        return {
+            "sed_curve": [
+                {"wavelength_obs_um": 1.0, "total_ujy": 2.5},
+                {"wavelength_obs_um": 10.0, "total_ujy": 15.0},
+                {"wavelength_obs_um": 100.0, "total_ujy": 120.0},
+            ],
+            "best_fit": {"log10_m_star": 10.7, "f_agn": 0.45},
+        }
+
+    fake_smart.run_sed_fit = _run_sed_fit  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "SMART", fake_smart)
+    monkeypatch.setattr(
+        worker,
+        "_pkg_version",
+        lambda name, _dists=(): (True, "1.0.4") if name in ("SMART", "smart") else (False, None),
+    )
+
+    res = worker.run_pipeline(
+        {
+            "engine": "smart",
+            "prefer_upstream": True,
+            "smart_params": {
+                "preset_id": "ceers_obscured_agn",
+                "redshift": 2.4,
+                "n_walkers": 16,
+                "n_steps": 240,
+                "seed": 99,
+                "initial_params": {"log10_m_star": 10.65, "f_agn": 0.42},
+                "photometry": [{"band": "F444W", "flux_ujy": 7.8, "err_ujy": 0.7}],
+            },
+            "params": {"engine": "smart", "model_name": "ceers_obscured_agn", "redshift": 2.4},
+        }
+    )
+    assert res["engine"] == "smart"
+    assert res["engine_mode"] == "upstream"
+    assert res["upstream_version"] == "1.0.4"
+    assert len(res["emergent_spectrum"]) == 3
+    assert res["emergent_spectrum"][0]["coord_unit"] == "um"
+    assert captured["preset_id"] == "ceers_obscured_agn"
+    assert captured["n_walkers"] == 16
+    assert captured["seed"] == 99
+
+    # When SMART has no compatible entrypoint, fall back honestly to builtin_preview
+    empty_smart = types.ModuleType("SMART")
+    empty_smart.__version__ = "1.0.4"  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "SMART", empty_smart)
+    fallback = worker.run_pipeline(
+        {
+            "engine": "smart",
+            "prefer_upstream": True,
+            "params": {"engine": "smart", "model_name": "ceers_obscured_agn", "redshift": 2.4},
+        }
+    )
+    assert fallback["engine_mode"] == "builtin_preview"
+    assert "Analytical Preview" in fallback["provenance_note"]
 
 
 def test_radmc3d_binary_case_b_runs_mctherm_before_sed_and_writes_grid_inputs(

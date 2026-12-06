@@ -65,6 +65,7 @@ pub const UPSTREAM_EXEC_BACKENDS: &[&str] = &[
     "sep",
     "swift",
     "enzo-grackle",
+    "smart",
     "emcee",
     "dynesty",
     "astropy",
@@ -667,6 +668,11 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
                         .to_string(),
                     "No pip package: build THOR from source (https://github.com/cbyrohl/thor)"
                         .to_string(),
+                ),
+                "smart" => (
+                    "No pip package: install SMART from https://github.com/ch-var/SMART (not distributed on PyPI)".to_string(),
+                    "No pip package: update SMART from https://github.com/ch-var/SMART".to_string(),
+                    "No pip package: install SMART from https://github.com/ch-var/SMART".to_string(),
                 ),
                 _ => (
                     format!("pip install {pip_package}"),

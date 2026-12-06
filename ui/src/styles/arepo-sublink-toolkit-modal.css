@@ -145,13 +145,50 @@
   color: var(--text-secondary);
 }
 
-.arepo-field select {
+.arepo-field select,
+.arepo-field input[type="text"],
+.arepo-field input[type="number"] {
   padding: 6px 8px;
   border-radius: 6px;
   border: 1px solid var(--border-subtle);
   background: var(--bg-canvas);
   color: var(--text-primary);
   font-size: var(--fs-xs);
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.arepo-upstream-box {
+  margin-top: 4px;
+  padding: 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-elevated);
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.arepo-upstream-box h4 {
+  margin: 0;
+  font-size: var(--fs-xs);
+  color: var(--text-primary);
+}
+
+.arepo-upstream-row {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
+
+.arepo-upstream-result {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 84px;
+  overflow-y: auto;
 }
 
 .arepo-slider-group {
