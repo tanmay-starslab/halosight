@@ -86,11 +86,121 @@ def test_release_workflow_wiring():
     assert tauri["with"]["releaseDraft"] is True
     guard = " ".join(s.get("run", "") for s in jobs["prepare-release"]["steps"])
     assert "release_checks.py ref" in guard and "GITHUB_REF" in guard
+    assert "release_checks.py updater-config" in guard
+    assert any("release_checks.py updater-config" in s.get("run", "") for s in steps)
     assert any("release_checks.py glibc --max 2.35" in s.get("run", "") for s in steps)
-    publish = " ".join(s.get("run", "") for s in jobs["publish-release"]["steps"])
-    assert publish.index("SHA256SUMS") < publish.index("--draft=false")
+    publish_steps = jobs["publish-release"]["steps"]
+    assert any(str(s.get("uses", "")).startswith("actions/checkout@") for s in publish_steps)
+    publish = " ".join(s.get("run", "") for s in publish_steps)
+    assert publish.index("release_checks.py release-assets") < publish.index("SHA256SUMS") < publish.index("--draft=false")
     ci = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
     assert "workflow_call" in ci[True]  # PyYAML reads the "on" key as True
+
+
+def _sample_minisign_pubkey_b64() -> str:
+    import base64
+
+    return base64.b64encode(
+        b"untrusted comment: minisign public key\nRWQf6LRCGA9i53mlYecO4IzT51TGPpvWucNSCh1CBM0QTaLn73Y7GFO3"
+    ).decode("ascii")
+
+
+def _sample_minisign_sig_b64() -> str:
+    import base64
+
+    sig_lines = "\n".join(
+        [
+            "untrusted comment: signature from minisign secret key",
+            base64.b64encode(b"ED" + b"\x01" * 72).decode("ascii"),
+            "trusted comment: timestamp:1700000000\tfile:HaloSight.tar.gz\tversion:0.8.2",
+            base64.b64encode(b"\x02" * 64).decode("ascii"),
+        ]
+    )
+    return base64.b64encode(sig_lines.encode("utf-8")).decode("ascii")
+
+
+def test_updater_config_validation_and_json_escaping(tmp_path):
+    import base64
+    import json
+
+    valid_pub = _sample_minisign_pubkey_b64()
+    assert release_checks.validate_minisign_pubkey(valid_pub) is None
+
+    # Empty, non-base64, 1-line, wrong-prefix, and truncated keys must be rejected.
+    assert release_checks.validate_minisign_pubkey("") is not None
+    assert release_checks.validate_minisign_pubkey("not-base64!!!") is not None
+    one_line = base64.b64encode(b"untrusted comment: minisign").decode("ascii")
+    assert release_checks.validate_minisign_pubkey(one_line) is not None
+    bad_prefix = base64.b64encode(
+        b"untrusted comment: k\n" + base64.b64encode(b"\x00\x00" + b"\x01" * 40)
+    ).decode("ascii")
+    assert release_checks.validate_minisign_pubkey(bad_prefix) is not None
+
+    # Partial signing configuration must fail even if allow_unsigned=True.
+    _, err_only_priv = release_checks.build_updater_config(pubkey="", has_private_key=True, allow_unsigned=True)
+    assert err_only_priv is not None
+    _, err_only_pub = release_checks.build_updater_config(pubkey=valid_pub, has_private_key=False, allow_unsigned=True)
+    assert err_only_pub is not None
+
+    # Missing both fails by default, succeeds only with allow_unsigned=True.
+    _, err_none = release_checks.build_updater_config(pubkey="", has_private_key=False, allow_unsigned=False)
+    assert err_none is not None
+    cfg_unsigned, err_unsigned = release_checks.build_updater_config(pubkey="", has_private_key=False, allow_unsigned=True)
+    assert cfg_unsigned is None and err_unsigned is None
+
+    # CLI writes valid JSON when both keys are valid.
+    out_path = tmp_path / "updater.conf.json"
+    rc = release_checks.main(
+        ["updater-config", "--pubkey", valid_pub, "--has-private-key", "--out", str(out_path)]
+    )
+    assert rc == 0
+    parsed = json.loads(out_path.read_text(encoding="utf-8"))
+    assert parsed == {
+        "bundle": {"createUpdaterArtifacts": True},
+        "plugins": {"updater": {"pubkey": valid_pub}},
+    }
+
+
+def test_release_assets_manifest_verification(tmp_path):
+    import json
+
+    sig_b64 = _sample_minisign_sig_b64()
+    targets = {
+        "darwin-aarch64": "HaloSight_aarch64.app.tar.gz",
+        "darwin-x86_64": "HaloSight_x64.app.tar.gz",
+        "windows-x86_64": "HaloSight_0.8.2_x64-setup.exe",
+        "linux-x86_64": "HaloSight_0.8.2_amd64.AppImage",
+    }
+    platforms = {}
+    for target, fname in targets.items():
+        (tmp_path / fname).write_bytes(b"binary")
+        (tmp_path / f"{fname}.sig").write_text("sig", encoding="utf-8")
+        platforms[target] = {
+            "url": f"https://github.com/tanmay-starslab/halosight/releases/download/v0.8.2/{fname}",
+            "signature": sig_b64,
+        }
+
+    latest_path = tmp_path / "latest.json"
+    latest_path.write_text(
+        json.dumps({"version": "0.8.2", "notes": "Notes", "platforms": platforms}),
+        encoding="utf-8",
+    )
+    assert release_checks.main(["release-assets", "--dir", str(tmp_path), "--version", "0.8.2"]) == 0
+
+    # Missing .sig fails.
+    (tmp_path / "HaloSight_0.8.2_amd64.AppImage.sig").unlink()
+    assert release_checks.main(["release-assets", "--dir", str(tmp_path), "--version", "0.8.2"]) == 1
+    (tmp_path / "HaloSight_0.8.2_amd64.AppImage.sig").write_text("sig", encoding="utf-8")
+
+    # Missing target platform fails.
+    bad_platforms = {k: v for k, v in platforms.items() if k != "linux-x86_64"}
+    latest_path.write_text(json.dumps({"version": "0.8.2", "platforms": bad_platforms}), encoding="utf-8")
+    assert release_checks.main(["release-assets", "--dir", str(tmp_path), "--version", "0.8.2"]) == 1
+
+    # Missing latest.json fails unless --allow-unsigned.
+    latest_path.unlink()
+    assert release_checks.main(["release-assets", "--dir", str(tmp_path), "--version", "0.8.2"]) == 1
+    assert release_checks.main(["release-assets", "--dir", str(tmp_path), "--version", "0.8.2", "--allow-unsigned"]) == 0
 
 
 # ---------------------------------------------------------------- Apptainer runscript
