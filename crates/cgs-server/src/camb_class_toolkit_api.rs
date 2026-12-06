@@ -8,14 +8,16 @@
 //!   (`<= 2.5s`), path-free local `camb` / `classy` Python probe in `spawn_blocking`.
 
 use crate::api_helpers::{bad_request, internal_error};
-use crate::cosmo_igm_upstream::probe_managed_packages;
+use crate::backends_api::BackendExecutionMode;
+use crate::cosmo_igm_upstream::{probe_managed_packages, run_upstream_cosmo_igm_worker_value};
 use crate::AppState;
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use cgs_core::camb_class_toolkit::{
-    run_camb_class_toolkit, BoltzmannCodeTarget, CambClassPreset, CambClassRequest, NonlinearModel,
+    run_camb_class_toolkit, BoltzmannCodeTarget, CambClassPreset, CambClassRequest,
+    CmbSpectrumSample, MatterPkSample, NonlinearModel,
 };
 use serde_json::{Map, Value};
 
@@ -158,17 +160,168 @@ fn parse_camb_class_payload(payload: Value) -> Result<CambClassRequest, String> 
 }
 
 /// `POST /api/toolkits/camb-class/run`
-pub async fn camb_class_toolkit_run_handler(Json(payload): Json<Value>) -> Response {
+pub async fn camb_class_toolkit_run_handler(
+    State(state): State<AppState>,
+    Json(payload): Json<Value>,
+) -> Response {
+    let backend_pref = state.backends.mode_for("camb-class");
+    let prefer_upstream = match backend_pref {
+        BackendExecutionMode::Preview => false,
+        BackendExecutionMode::Upstream => true,
+        BackendExecutionMode::Auto => {
+            payload
+                .get("prefer_upstream")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false)
+                || payload
+                    .get("engine_mode")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| s.eq_ignore_ascii_case("upstream"))
+        }
+    };
+    let uploaded_rows = payload.get("uploaded_rows").cloned();
+
     let req = match parse_camb_class_payload(payload) {
         Ok(r) => r,
         Err(msg) => return bad_request(msg),
     };
 
-    match tokio::task::spawn_blocking(move || run_camb_class_toolkit(&req)).await {
-        Ok(Ok(resp)) => (StatusCode::OK, Json(resp)).into_response(),
-        Ok(Err(msg)) => bad_request(msg),
-        Err(_) => internal_error("CAMB/CLASS solver worker task panicked"),
+    let req_clone = req.clone();
+    let mut resp = match tokio::task::spawn_blocking(move || run_camb_class_toolkit(&req_clone)).await
+    {
+        Ok(Ok(resp)) => resp,
+        Ok(Err(msg)) => return bad_request(msg),
+        Err(_) => return internal_error("CAMB/CLASS solver worker task panicked"),
+    };
+
+    let mut engine_mode = "analytical_preview".to_string();
+    let mut upstream_package: Option<String> = None;
+    let mut upstream_version: Option<String> = None;
+    let mut uploaded_evaluation: Option<Value> = None;
+
+    if prefer_upstream {
+        let mut upstream_req = serde_json::json!({
+            "code_target": req.code_target.as_str(),
+            "nonlinear_model": req.nonlinear_model.as_str(),
+            "h0": req.h0,
+            "omega_b_h2": req.omega_b_h2,
+            "omega_c_h2": req.omega_c_h2,
+            "tau_reio": req.tau_reio,
+            "ln10_10_as": req.ln10_10_as,
+            "n_s": req.n_s,
+            "sum_mnu_ev": req.sum_mnu_ev,
+            "n_eff": req.n_eff,
+            "w0": req.w0,
+            "wa": req.wa,
+            "r_tensor": req.r_tensor,
+            "redshift_pk": req.redshift_pk,
+            "l_max": req.l_max,
+            "num_k": req.num_k,
+        });
+        if let (Some(obj), Some(rows)) = (upstream_req.as_object_mut(), uploaded_rows) {
+            obj.insert("uploaded_rows".to_string(), rows);
+        }
+        let (status, val) =
+            run_upstream_cosmo_igm_worker_value(&state, "camb-class", upstream_req).await;
+        if status == StatusCode::OK
+            && val.get("ok").and_then(|v| v.as_bool()) == Some(true)
+            && val.get("engine_mode").and_then(|v| v.as_str()) == Some("upstream")
+        {
+            engine_mode = "upstream".to_string();
+            upstream_package = val
+                .get("package")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            upstream_version = val
+                .get("version")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string());
+            uploaded_evaluation = val.get("uploaded_evaluation").cloned();
+
+            if let Some(d) = val.get("derived").and_then(|v| v.as_object()) {
+                if let Some(v) = d.get("r_d_mpc").and_then(|x| x.as_f64()).filter(|x| x.is_finite())
+                {
+                    resp.derived.r_d_mpc = v;
+                }
+                if let Some(v) = d
+                    .get("theta_star_100")
+                    .and_then(|x| x.as_f64())
+                    .filter(|x| x.is_finite())
+                {
+                    resp.derived.theta_star_100 = v;
+                }
+                if let Some(v) = d
+                    .get("sigma_8_z0")
+                    .and_then(|x| x.as_f64())
+                    .filter(|x| x.is_finite())
+                {
+                    resp.derived.sigma_8_z0 = v;
+                }
+                if let Some(v) = d.get("s_8").and_then(|x| x.as_f64()).filter(|x| x.is_finite()) {
+                    resp.derived.s_8 = v;
+                }
+                if let Some(v) = d.get("age_gyr").and_then(|x| x.as_f64()).filter(|x| x.is_finite())
+                {
+                    resp.derived.age_gyr = v;
+                }
+                if let Some(v) = d.get("omega_m").and_then(|x| x.as_f64()).filter(|x| x.is_finite())
+                {
+                    resp.derived.omega_m = v;
+                }
+                if let Some(v) = d.get("z_star").and_then(|x| x.as_f64()).filter(|x| x.is_finite())
+                {
+                    resp.derived.z_star = v;
+                }
+                if let Some(v) = d.get("z_drag").and_then(|x| x.as_f64()).filter(|x| x.is_finite())
+                {
+                    resp.derived.z_drag = v;
+                }
+                if let Some(v) = d
+                    .get("da_star_mpc")
+                    .and_then(|x| x.as_f64())
+                    .filter(|x| x.is_finite())
+                {
+                    resp.derived.da_star_mpc = v;
+                }
+            }
+            if let Some(cmb) = val
+                .get("cmb")
+                .and_then(|v| serde_json::from_value::<Vec<CmbSpectrumSample>>(v.clone()).ok())
+            {
+                if cmb.len() >= 2 {
+                    resp.cmb = cmb;
+                }
+            }
+            if let Some(pk) = val
+                .get("matter_pk")
+                .and_then(|v| serde_json::from_value::<Vec<MatterPkSample>>(v.clone()).ok())
+            {
+                if pk.len() >= 2 {
+                    resp.matter_pk = pk;
+                }
+            }
+        }
     }
+
+    let mut out = match serde_json::to_value(&resp) {
+        Ok(v) => v,
+        Err(_) => return internal_error("Failed to serialize CAMB/CLASS response"),
+    };
+    if let Some(obj) = out.as_object_mut() {
+        obj.insert("engine_mode".to_string(), Value::String(engine_mode));
+        if let Some(pkg) = upstream_package {
+            obj.insert("upstream_package".to_string(), Value::String(pkg));
+        }
+        if let Some(ver) = upstream_version {
+            obj.insert("upstream_version".to_string(), Value::String(ver));
+        }
+        if let Some(eval) = uploaded_evaluation {
+            if !eval.is_null() {
+                obj.insert("uploaded_evaluation".to_string(), eval);
+            }
+        }
+    }
+    (StatusCode::OK, Json(out)).into_response()
 }
 
 /// `GET /api/toolkits/camb-class/status`
@@ -267,7 +420,7 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("def run_class():"));
-        assert!(json["params_ini"].as_str().unwrap().contains("wa = -0.7500"));
+        assert!(json["params_ini"].as_str().unwrap().contains("wa_fld = -0.7500"));
         assert!(json["bibtex"].as_str().unwrap().contains("Blas2011CLASS"));
     }
 
@@ -373,5 +526,132 @@ mod tests {
         assert!(json["classy_available"].is_boolean());
         assert!(json["external_available"].is_boolean());
         assert!(json.get("python_executable").is_none());
+    }
+
+    #[tokio::test]
+    async fn run_endpoint_covers_all_presets_domain_rejections_and_label_sanitization() {
+        let app = test_router();
+
+        // All 5 presets succeed and emit valid engine-specific params.ini
+        for (preset, code_target, expected_ini_token) in [
+            ("planck18_lcdm", "camb", "hubble ="),
+            ("desi_dr1_w0wa", "class", "wa_fld = -0.7500"),
+            ("massive_neutrinos_03ev", "camb", "hubble ="),
+            ("hubble_tension_sh0es", "class", "omega_b ="),
+            ("inflation_r003_bicep", "camb", "get_tensor_cls = T"),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/toolkits/camb-class/run")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "preset": preset,
+                                "code_target": code_target,
+                                "num_k": 40,
+                                "l_max": 1200
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "preset {preset} failed");
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            let json: Value = serde_json::from_slice(&body).unwrap();
+            assert_eq!(json["preset_id"], preset);
+            assert_eq!(json["engine_mode"], "analytical_preview");
+            assert!(
+                json["params_ini"]
+                    .as_str()
+                    .unwrap()
+                    .contains(expected_ini_token),
+                "preset {preset} missing '{expected_ini_token}' in params_ini"
+            );
+        }
+
+        // Early-DE CPL (w0 + wa >= 0) -> 400
+        let early_de = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/camb-class/run")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({ "preset": null, "w0": -0.5, "wa": 0.6 }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(early_de.status(), StatusCode::BAD_REQUEST);
+
+        // Omega_m >= 0.96 -> 400 (low H0 + high omega_c_h2 + high sum_mnu_ev)
+        let high_om = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/camb-class/run")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "preset": null,
+                            "h0": 45.0,
+                            "omega_c_h2": 0.25,
+                            "omega_b_h2": 0.035
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(high_om.status(), StatusCode::BAD_REQUEST);
+
+        // Wrong-type numeric field -> 400
+        let wrong_type = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/camb-class/run")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(serde_json::json!({ "h0": "sixty-seven" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrong_type.status(), StatusCode::BAD_REQUEST);
+
+        // run_label sanitization
+        let label_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/camb-class/run")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "preset": null,
+                            "run_label": "test; rm -rf / && $(id)",
+                            "num_k": 32
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(label_resp.status(), StatusCode::OK);
+        let label_body = label_resp.into_body().collect().await.unwrap().to_bytes();
+        let label_json: Value = serde_json::from_slice(&label_body).unwrap();
+        assert!(!label_json["run_camb_class_py"].as_str().unwrap().contains("rm -rf"));
+        assert!(!label_json["params_ini"].as_str().unwrap().contains("rm -rf"));
     }
 }
