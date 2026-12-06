@@ -7,15 +7,23 @@
 //!   `400 Bad Request` on invalid input or `500 Internal Server Error` on task join failure.
 
 use crate::api_helpers::{bad_request, internal_error};
+use crate::AppState;
+use axum::extract::{Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use cgs_core::arepo_sublink_toolkit::{
-    probe_arepo_sublink_external_status, run_arepo_sublink_toolkit, ArepoSublinkPreset,
+    probe_arepo_sublink_external_status_for_python, run_arepo_sublink_toolkit, ArepoSublinkPreset,
     ArepoSublinkRequest,
 };
 use serde::Deserialize;
 use serde_json::Value;
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+pub struct ArepoSublinkStatusQuery {
+    pub refresh: Option<String>,
+}
 
 #[derive(Debug, Deserialize, Default)]
 #[serde(default)]
@@ -39,9 +47,24 @@ struct ArepoSublinkApiOverrides {
     num_density_bins: Option<usize>,
 }
 
-/// Handler for `GET /api/toolkits/arepo-sublink/status`.
-pub async fn arepo_sublink_status_handler() -> Response {
-    match tokio::task::spawn_blocking(probe_arepo_sublink_external_status).await {
+/// Handler for `GET /api/toolkits/arepo-sublink/status[?refresh=1]`.
+pub async fn arepo_sublink_status_handler(
+    State(state): State<AppState>,
+    Query(query): Query<ArepoSublinkStatusQuery>,
+) -> Response {
+    let refresh = query
+        .refresh
+        .as_deref()
+        .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes"));
+    let (py_bin, managed_group) = state
+        .envs
+        .toolkit_python("arepo-sublink", crate::backends_api::resolve_python_executable);
+    let isolate_managed = managed_group.is_some();
+    match tokio::task::spawn_blocking(move || {
+        probe_arepo_sublink_external_status_for_python(Some(&py_bin), isolate_managed, refresh)
+    })
+    .await
+    {
         Ok(status) => (StatusCode::OK, Json(status)).into_response(),
         Err(err) => internal_error(format!(
             "AREPO/SubLink external status probe failed to join: {err}"
@@ -167,6 +190,8 @@ mod tests {
     use tower::ServiceExt;
 
     fn test_router() -> Router {
+        let tmp = crate::test_temp::unique_test_dir("arepo-sublink-api");
+        let state = AppState::new(tmp.clone(), tmp.join("ui"));
         Router::new()
             .route(
                 "/api/toolkits/arepo-sublink/status",
@@ -176,6 +201,7 @@ mod tests {
                 "/api/toolkits/arepo-sublink/run",
                 post(arepo_sublink_run_handler),
             )
+            .with_state(state)
     }
 
     #[tokio::test]
@@ -311,5 +337,109 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(res_str.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn run_endpoint_covers_bcg_quenching_dwarf_disk_and_rejects_invalid_numerics() {
+        let app = test_router();
+
+        // TNG300 BCG cluster -> quenched + BoxSize 205000.0
+        let res_bcg = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/arepo-sublink/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"preset":"tng300_bcg_cluster"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_bcg.status(), StatusCode::OK);
+        let bcg: Value =
+            serde_json::from_slice(&res_bcg.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(bcg["preset_id"], "tng300_bcg_cluster");
+        assert_eq!(bcg["summary"]["is_quenched"], true);
+        assert!(bcg["summary"]["quenching_redshift"].is_number());
+        assert!(bcg["param_arepo_txt"]
+            .as_str()
+            .unwrap()
+            .contains("205000.0"));
+
+        // TNG50 dwarf disk -> star-forming
+        let res_dwarf = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/arepo-sublink/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(r#"{"preset":"tng50_dwarf_disk"}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_dwarf.status(), StatusCode::OK);
+        let dwarf: Value =
+            serde_json::from_slice(&res_dwarf.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(dwarf["preset_id"], "tng50_dwarf_disk");
+        assert_eq!(dwarf["summary"]["is_quenched"], false);
+
+        // Negative target_gas_mass_msun / courant_fac / f_edd_now -> 400
+        for bad_body in [
+            r#"{"preset":null,"target_gas_mass_msun":-100.0}"#,
+            r#"{"preset":null,"courant_fac":0.0}"#,
+            r#"{"preset":null,"f_edd_now":-0.1}"#,
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/toolkits/arepo-sublink/run")
+                        .header("content-type", "application/json")
+                        .body(Body::from(bad_body))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "Expected 400 for payload {bad_body}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn status_endpoint_supports_refresh_and_cgm_env_group_mapping() {
+        assert_eq!(crate::envs::group_for_toolkit("arepo-sublink"), Some("cgm"));
+        assert_eq!(crate::envs::group_for_toolkit("illustris_python"), Some("cgm"));
+
+        let app = test_router();
+        let res = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/toolkits/arepo-sublink/status?refresh=1")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let body: Value =
+            serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(body["toolkit"], "arepo-sublink");
+        assert_eq!(body["native_available"], true);
+        if body["illustris_python_available"] == Value::Bool(true) {
+            let ver = body["illustris_python_version"].as_str().unwrap_or("");
+            assert_ne!(
+                ver, "installed",
+                "illustris_python version should resolve via importlib.metadata, not generic 'installed'"
+            );
+        }
     }
 }

@@ -10,13 +10,12 @@ import { iconSvg } from './IconSprite';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
-import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import {
   TOOLKIT_UPLOAD_ACCEPT,
   exportToolkitCsv,
   exportToolkitJson,
-  extractNumericPairs,
+  findMatchingColumn,
   formatEngineProvenance,
   parseUploadedToolkitFile,
   triggerToolkitEnvInstall,
@@ -115,6 +114,10 @@ interface ColossusUpstreamResult {
   package?: string;
   version?: string;
   summary?: Record<string, number>;
+  power_spectrum?: PowerSpectrumPoint[];
+  hmf_curve?: HmfPoint[];
+  concentration_curve?: ConcentrationPoint[];
+  profile_curve?: ProfilePoint[];
   uploaded_results?: Array<Record<string, number>>;
   error?: string;
 }
@@ -163,11 +166,11 @@ interface ColossusToolkitResponse {
 
 export const DEFAULT_COLOSSUS_PARAMS: ColossusToolkitParams = {
   cosmology_name: 'planck18',
-  omega_m: 0.3111,
-  omega_b: 0.04897,
-  h: 0.6766,
-  sigma8: 0.8102,
-  n_s: 0.9665,
+  omega_m: 0.3153,
+  omega_b: 0.0493,
+  h: 0.6736,
+  sigma8: 0.8111,
+  n_s: 0.9649,
   redshift: 0.0,
   log10_halo_mass: 14.0,
   gamma_accretion: 2.0,
@@ -501,6 +504,7 @@ export class ColossusToolkitModal {
   private activeEngineMode: EngineProvenanceMode = 'analytical_preview';
   private upstreamResult: ColossusUpstreamResult | null = null;
   private uploadedDataset: UploadedToolkitDataset | null = null;
+  private uploadedHdf5Summary: string | null = null;
   private installBusy = false;
   private abortCtrl: AbortController | null = null;
   private statusAbortCtrl: AbortController | null = null;
@@ -508,8 +512,7 @@ export class ColossusToolkitModal {
   private pendingPresetId: string | null = null;
   private requestGen = 0;
   private isOpen = false;
-  private previouslyFocused: HTMLElement | null = null;
-  private keyHandler: ((e: KeyboardEvent) => void) | null = null;
+  private popoutMode = false;
   private resizeObserver: ResizeObserver | null = null;
   private unsubSettings: (() => void) | null = null;
 
@@ -553,12 +556,17 @@ export class ColossusToolkitModal {
       );
     }
 
-    this.previouslyFocused =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
-    this.backdrop.classList.toggle('popout', Boolean(opts?.popout));
+    this.popoutMode = Boolean(opts?.popout);
+    this.backdrop.classList.toggle('popout', this.popoutMode);
+    const popoutBtn = this.backdrop.querySelector<HTMLButtonElement>('[data-action="popout"]');
+    if (popoutBtn) popoutBtn.style.display = this.popoutMode ? 'none' : '';
     this.backdrop.classList.add('open');
-    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.backdrop.setAttribute('aria-hidden', 'false');
+    (this.focusTrap ??= new ModalFocusTrap(this.el, {
+      onEscape: () => {
+        if (!this.popoutMode) this.close();
+      },
+    })).activate();
     this.isOpen = true;
     const dialog = this.backdrop.querySelector<HTMLElement>('.colossus-tk-card') ?? this.backdrop;
     if (!dialog.hasAttribute('tabindex')) dialog.setAttribute('tabindex', '-1');
@@ -592,10 +600,6 @@ export class ColossusToolkitModal {
       this.backdrop.classList.remove('open');
       this.backdrop.setAttribute('aria-hidden', 'true');
     }
-    if (this.previouslyFocused && document.contains(this.previouslyFocused)) {
-      this.previouslyFocused.focus();
-    }
-    this.previouslyFocused = null;
     if (this.isOpen) {
       this.isOpen = false;
       uisfx.play('popover-close');
@@ -611,10 +615,6 @@ export class ColossusToolkitModal {
     this.unsubSettings = null;
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
-    if (this.keyHandler) {
-      window.removeEventListener('keydown', this.keyHandler);
-      this.keyHandler = null;
-    }
     this.backdrop?.remove();
     this.backdrop = null;
   }
@@ -632,6 +632,7 @@ export class ColossusToolkitModal {
             <span aria-hidden="true">${iconSvg('scatter', 14)}</span>
             <h2 class="colossus-tk-title" id="colossus-tk-heading">COLOSSUS Cosmology, Concentration &amp; Splashback Studio</h2>
             <span class="colossus-tk-badge" data-slot="engine" role="status" aria-live="polite">Analytical Preview</span>
+            <span class="colossus-tk-val" data-slot="run-status" role="status" aria-live="polite" style="display:none;color:#f87171;"></span>
             <button type="button" class="colossus-tk-btn" data-action="install-env" style="display:none;">Install Managed Env (cgm)</button>
             <button type="button" class="colossus-tk-btn" data-action="run-upstream" style="display:none;">Run Upstream</button>
           </div>
@@ -643,6 +644,7 @@ export class ColossusToolkitModal {
               <option value="high_z_cluster">Fast-Accreting Cluster (z=0.5)</option>
               <option value="wmap9_group">WMAP9 Galaxy Group (z=0.2)</option>
               <option value="bolshoi_highz">Bolshoi Protocluster (z=2.0)</option>
+              <option value="custom" disabled hidden>Custom (Manual)</option>
             </select>
             <button type="button" class="colossus-tk-btn" data-action="export-py">Export Python</button>
             <button type="button" class="colossus-tk-btn" data-action="export-json">Export JSON</button>
@@ -655,20 +657,21 @@ export class ColossusToolkitModal {
         <div class="colossus-tk-body">
           <aside class="colossus-tk-sidebar" aria-label="Cosmology and halo parameters">
             <div class="colossus-tk-section-title">Flat LambdaCDM Cosmology</div>
-            ${this.sliderField('omega_m', '\u03a9m', 0.12, 0.55, 0.005, this.params.omega_m, 4)}
-            ${this.sliderField('omega_b', '\u03a9b', 0.015, 0.09, 0.001, this.params.omega_b, 4)}
-            ${this.sliderField('h', 'h (H0 / 100)', 0.55, 0.85, 0.005, this.params.h, 4)}
-            ${this.sliderField('sigma8', '\u03c38', 0.55, 1.10, 0.005, this.params.sigma8, 4)}
-            ${this.sliderField('n_s', 'ns', 0.86, 1.06, 0.005, this.params.n_s, 4)}
+            ${this.sliderField('omega_m', '\u03a9m', 0.08, 0.95, 0.0001, this.params.omega_m, 4)}
+            ${this.sliderField('omega_b', '\u03a9b', 0.005, 0.25, 0.00001, this.params.omega_b, 5)}
+            ${this.sliderField('h', 'h (H0 / 100)', 0.45, 0.95, 0.0001, this.params.h, 4)}
+            ${this.sliderField('sigma8', '\u03c38', 0.40, 1.30, 0.0001, this.params.sigma8, 4)}
+            ${this.sliderField('n_s', 'ns', 0.80, 1.15, 0.0001, this.params.n_s, 4)}
             <label class="colossus-tk-check" for="colossus-ctrl-bao">
               <input id="colossus-ctrl-bao" type="checkbox" data-ctrl="include_bao" ${this.params.include_bao ? 'checked' : ''} />
               Include Eisenstein &amp; Hu (1998) BAO wiggles
             </label>
 
             <div class="colossus-tk-section-title">Halo &amp; Splashback</div>
-            ${this.sliderField('redshift', 'Redshift z', 0.0, 4.0, 0.05, this.params.redshift, 2)}
-            ${this.sliderField('log10_halo_mass', 'log\u2081\u2080(M / h\u207b\u00b9 M\u2609)', 10.5, 15.5, 0.1, this.params.log10_halo_mass, 2)}
-            ${this.sliderField('gamma_accretion', 'Accretion rate \u0393', 0.2, 5.0, 0.1, this.params.gamma_accretion, 2)}
+            ${this.sliderField('redshift', 'Redshift z', 0.0, 10.0, 0.05, this.params.redshift, 2)}
+            ${this.sliderField('log10_halo_mass', 'log\u2081\u2080(M / h\u207b\u00b9 M\u2609)', 9.0, 15.8, 0.05, this.params.log10_halo_mass, 2)}
+            ${this.sliderField('gamma_accretion', 'Accretion rate \u0393', 0.1, 6.0, 0.1, this.params.gamma_accretion, 2)}
+            ${this.sliderField('grid_points', 'Grid points', 24, 160, 4, this.params.grid_points, 0)}
 
             <div class="colossus-tk-field">
               <label class="colossus-tk-field-row" for="colossus-ctrl-mdef">Mass definition</label>
@@ -726,6 +729,8 @@ export class ColossusToolkitModal {
               </div>
             </section>
 
+            <section class="colossus-tk-code-box" data-slot="upstream-uploaded" aria-label="Upstream COLOSSUS evaluation of uploaded catalog" style="display:none;"></section>
+
             <section class="colossus-tk-export-grid" aria-label="Reproducible script and citations">
               <div class="colossus-tk-code-box">
                 <div class="colossus-tk-plot-head">
@@ -748,19 +753,8 @@ export class ColossusToolkitModal {
     `;
 
     backdrop.addEventListener('click', (e) => {
-      if (e.target === backdrop) this.close();
+      if (e.target === backdrop && !this.popoutMode) this.close();
     });
-
-    this.keyHandler = (e: KeyboardEvent) => {
-      if (!e.defaultPrevented && this.isOpen && e.key === 'Escape') {
-        consumeEscapeEvent(e);
-        e.preventDefault();
-        e.stopPropagation();
-        e.stopImmediatePropagation();
-        this.close();
-      }
-    };
-    window.addEventListener('keydown', this.keyHandler);
 
     this.bindEvents(backdrop);
     document.body.appendChild(backdrop);
@@ -789,13 +783,22 @@ export class ColossusToolkitModal {
   }
 
   private bindEvents(root: HTMLDivElement): void {
+    const cosmoKeys = new Set<keyof ColossusToolkitParams>(['omega_m', 'omega_b', 'h', 'sigma8', 'n_s']);
+    const markCustomCosmology = () => {
+      this.params.cosmology_name = 'custom';
+      const presetSel = root.querySelector<HTMLSelectElement>('[data-ctrl="preset"]');
+      if (presetSel) presetSel.value = 'custom';
+    };
     root.querySelectorAll<HTMLInputElement>('input[type="range"][data-ctrl]').forEach((input) => {
       const updateSliderParam = () => {
         const key = input.dataset.ctrl as keyof ColossusToolkitParams;
         const digits = Number(input.dataset.digits ?? '2');
         const val = Number(input.value);
         if (!Number.isFinite(val)) return false;
-        (this.params as unknown as Record<string, unknown>)[key] = val;
+        (this.params as unknown as Record<string, unknown>)[key] = key === 'grid_points' ? Math.round(val) : val;
+        if (cosmoKeys.has(key)) {
+          markCustomCosmology();
+        }
         const readout = root.querySelector<HTMLElement>(`[data-val="${key}"]`);
         if (readout) readout.textContent = formatColossusNumber(val, digits);
         return true;
@@ -814,6 +817,7 @@ export class ColossusToolkitModal {
     const baoCheck = root.querySelector<HTMLInputElement>('[data-ctrl="include_bao"]');
     baoCheck?.addEventListener('change', () => {
       this.params.include_bao = baoCheck.checked;
+      markCustomCosmology();
       void this.runModel();
     });
 
@@ -868,6 +872,7 @@ export class ColossusToolkitModal {
     });
     root.querySelector('[data-action="clear-upload"]')?.addEventListener('click', () => {
       this.uploadedDataset = null;
+      this.uploadedHdf5Summary = null;
       this.syncUploadUi();
       if (this.lastResult) this.renderPlots();
     });
@@ -950,6 +955,7 @@ export class ColossusToolkitModal {
     url.searchParams.delete('workflow');
     url.searchParams.delete('step');
     url.searchParams.delete('lab');
+    url.searchParams.set('popout', '1');
     const win = window.open(url.toString(), '_blank', 'noopener');
     if (win) win.opener = null;
   }
@@ -1040,8 +1046,43 @@ export class ColossusToolkitModal {
 
   private async handleUploadedFile(file: File): Promise<void> {
     try {
+      const lower = file.name.toLowerCase();
+      if (lower.endsWith('.hdf5') || lower.endsWith('.h5')) {
+        const buf = await file.arrayBuffer();
+        const resp = await fetch(
+          `${API_BASE}/api/toolkit-upload/inspect?toolkit=colossus&filename=${encodeURIComponent(file.name)}`,
+          {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/octet-stream' },
+            body: buf,
+          },
+        );
+        if (!resp.ok) {
+          let errText = `Upload failed (HTTP ${resp.status})`;
+          try {
+            const j = (await resp.json()) as { error?: string };
+            if (j.error) errText = j.error;
+          } catch {
+            // keep HTTP status fallback
+          }
+          throw new Error(errText);
+        }
+        const inspected = (await resp.json()) as {
+          summary: string;
+          h5_datasets?: Array<{ path: string; shape: number[]; dtype: string }>;
+        };
+        const dsCount = inspected.h5_datasets?.length ?? 0;
+        this.uploadedDataset = null;
+        this.uploadedHdf5Summary = `${inspected.summary}${dsCount > 0 ? ` (${dsCount} datasets)` : ''}`;
+        this.syncUploadUi();
+        if (this.lastResult) this.renderPlots();
+        this.opts.onNotify?.('Inspected HDF5 file', this.uploadedHdf5Summary);
+        return;
+      }
+
       const ds = await parseUploadedToolkitFile(file);
       this.uploadedDataset = ds;
+      this.uploadedHdf5Summary = null;
       this.syncUploadUi();
       if (this.lastResult) this.renderPlots();
       this.opts.onNotify?.('Loaded user data', ds.summary);
@@ -1056,11 +1097,14 @@ export class ColossusToolkitModal {
   private syncUploadUi(): void {
     const slot = this.backdrop?.querySelector<HTMLElement>('[data-slot="upload-status"]');
     const clearBtn = this.backdrop?.querySelector<HTMLButtonElement>('[data-action="clear-upload"]');
+    const hasUpload = Boolean(this.uploadedDataset || this.uploadedHdf5Summary);
     if (slot) {
-      slot.textContent = this.uploadedDataset ? this.uploadedDataset.summary : 'No user dataset loaded';
+      slot.textContent = this.uploadedDataset
+        ? this.uploadedDataset.summary
+        : (this.uploadedHdf5Summary ?? 'No user dataset loaded');
     }
     if (clearBtn) {
-      clearBtn.style.display = this.uploadedDataset ? 'inline-block' : 'none';
+      clearBtn.style.display = hasUpload ? 'inline-block' : 'none';
     }
   }
 
@@ -1115,6 +1159,45 @@ export class ColossusToolkitModal {
       if (resp.ok && data.ok && data.engine_mode === 'upstream') {
         this.upstreamResult = data;
         this.activeEngineMode = 'upstream';
+        this.setRunStatus(null);
+        if (this.lastResult) {
+          const s = data.summary ?? {};
+          const numOr = (k: string, cur: number) =>
+            typeof s[k] === 'number' && Number.isFinite(s[k]) ? s[k] : cur;
+          this.lastResult = {
+            ...this.lastResult,
+            growth_factor_d: numOr('growth_factor_d', this.lastResult.growth_factor_d),
+            growth_rate_f: numOr('growth_rate_f', this.lastResult.growth_rate_f),
+            target_nu: numOr('target_nu', this.lastResult.target_nu),
+            target_c200c: numOr('target_c200c', numOr('concentration', this.lastResult.target_c200c)),
+            target_c200m: numOr('target_c200m', this.lastResult.target_c200m),
+            target_r200c_kpc_h: numOr('target_r200c_kpc_h', this.lastResult.target_r200c_kpc_h),
+            target_r200m_kpc_h: numOr('target_r200m_kpc_h', this.lastResult.target_r200m_kpc_h),
+            target_rs_kpc_h: numOr('target_rs_kpc_h', this.lastResult.target_rs_kpc_h),
+            target_r_sp_kpc_h: numOr('target_r_sp_kpc_h', this.lastResult.target_r_sp_kpc_h),
+            r_sp_over_r200m: numOr('r_sp_over_r200m', this.lastResult.r_sp_over_r200m),
+            r_steep_over_r200m: numOr('r_steep_over_r200m', this.lastResult.r_steep_over_r200m),
+            min_dk14_slope: numOr('min_dk14_slope', this.lastResult.min_dk14_slope),
+            power_spectrum:
+              Array.isArray(data.power_spectrum) && data.power_spectrum.length > 0
+                ? data.power_spectrum
+                : this.lastResult.power_spectrum,
+            hmf_curve:
+              Array.isArray(data.hmf_curve) && data.hmf_curve.length > 0
+                ? data.hmf_curve
+                : this.lastResult.hmf_curve,
+            concentration_curve:
+              Array.isArray(data.concentration_curve) && data.concentration_curve.length > 0
+                ? data.concentration_curve
+                : this.lastResult.concentration_curve,
+            profile_curve:
+              Array.isArray(data.profile_curve) && data.profile_curve.length > 0
+                ? data.profile_curve
+                : this.lastResult.profile_curve,
+          };
+          this.renderAll();
+        }
+        this.renderUpstreamUploadedTable();
         this.renderBridgeBadge();
         this.opts.onNotify?.(
           `Upstream colossus v${data.version ?? ''}`,
@@ -1171,6 +1254,58 @@ export class ColossusToolkitModal {
     }
   }
 
+  private setRunStatus(errorMessage: string | null): void {
+    const el = this.backdrop?.querySelector<HTMLElement>('[data-slot="run-status"]');
+    if (!el) return;
+    if (errorMessage) {
+      el.textContent = errorMessage;
+      el.style.display = 'inline-block';
+    } else {
+      el.textContent = '';
+      el.style.display = 'none';
+    }
+  }
+
+  private renderUpstreamUploadedTable(): void {
+    const host = this.backdrop?.querySelector<HTMLElement>('[data-slot="upstream-uploaded"]');
+    if (!host) return;
+    const rows = this.upstreamResult?.uploaded_results ?? [];
+    if (rows.length === 0) {
+      host.innerHTML = '';
+      host.style.display = 'none';
+      return;
+    }
+    const bodyRows = rows
+      .slice(0, 25)
+      .map(
+        (row) => `
+          <tr>
+            <td>${escapeHtml(formatColossusNumber(row.log10_mass, 2))}</td>
+            <td>${escapeHtml(formatColossusNumber(row.z, 2))}</td>
+            <td>${escapeHtml(formatColossusNumber(row.concentration, 3))}</td>
+            <td>${escapeHtml(typeof row.dn_dlnm === 'number' && Number.isFinite(row.dn_dlnm) ? row.dn_dlnm.toExponential(2) : 'N/A')}</td>
+            <td>${escapeHtml(formatColossusNumber(row.r_sp_over_r200m, 3))}</td>
+          </tr>`,
+      )
+      .join('');
+    host.innerHTML = `
+      <div class="colossus-tk-plot-head">
+        <span>Upstream COLOSSUS Uploaded Catalog Evaluation (${rows.length} rows)</span>
+      </div>
+      <div style="overflow:auto;max-height:160px;padding:6px 10px;">
+        <table style="width:100%;border-collapse:collapse;font-family:var(--font-mono, ${UI_MONO});font-size:11px;">
+          <thead>
+            <tr style="text-align:left;color:var(--text-muted, #9299a8);border-bottom:1px solid var(--border-hairline, rgba(255,255,255,0.1));">
+              <th>log10 M</th><th>z</th><th>c(M, z)</th><th>dn/dlnM</th><th>Rsp / R200m</th>
+            </tr>
+          </thead>
+          <tbody>${bodyRows}</tbody>
+        </table>
+      </div>
+    `;
+    host.style.display = 'flex';
+  }
+
   private async runModel(): Promise<void> {
     this.clearDebounceTimer();
     this.abortCtrl?.abort();
@@ -1185,12 +1320,27 @@ export class ColossusToolkitModal {
         body: JSON.stringify(this.params),
         signal: ctrl.signal,
       });
-      if (!resp.ok) return;
+      if (!resp.ok) {
+        if (gen !== this.requestGen) return;
+        let msg = `Server returned HTTP ${resp.status}`;
+        try {
+          const errBody = (await resp.json()) as { error?: string };
+          if (errBody.error) msg = errBody.error;
+        } catch {
+          // non-JSON body
+        }
+        this.setRunStatus(msg);
+        this.opts.onNotify?.('COLOSSUS run failed', msg);
+        return;
+      }
       const data = (await resp.json()) as ColossusToolkitResponse;
       if (gen !== this.requestGen) return;
+      this.setRunStatus(null);
       this.lastResult = data;
+      this.upstreamResult = null;
       this.activeEngineMode = 'analytical_preview';
       this.renderBridgeBadge();
+      this.renderUpstreamUploadedTable();
       if (this.pendingPresetId) {
         const pending = this.pendingPresetId;
         this.pendingPresetId = null;
@@ -1202,6 +1352,10 @@ export class ColossusToolkitModal {
       this.renderAll();
     } catch (err) {
       if ((err as { name?: string })?.name === 'AbortError') return;
+      if (gen !== this.requestGen) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      this.setRunStatus(msg);
+      this.opts.onNotify?.('COLOSSUS run failed', msg);
     }
   }
 
@@ -1239,6 +1393,35 @@ export class ColossusToolkitModal {
     this.renderPlots();
   }
 
+  private extractTabOverlay(
+    xCandidates: readonly string[],
+    yCandidates: readonly string[],
+    xTransform: (colLower: string, v: number) => number,
+    yTransform: (colLower: string, v: number) => number,
+  ): { yCol: string; xs: number[]; ys: number[] } | null {
+    if (!this.uploadedDataset) return null;
+    const xCol = findMatchingColumn(this.uploadedDataset, xCandidates);
+    const yCol = findMatchingColumn(this.uploadedDataset, yCandidates);
+    if (!xCol || !yCol || xCol === yCol) return null;
+    const xLow = xCol.trim().toLowerCase();
+    const yLow = yCol.trim().toLowerCase();
+    const xs: number[] = [];
+    const ys: number[] = [];
+    for (const row of this.uploadedDataset.rows) {
+      const rx = row[xCol];
+      const ry = row[yCol];
+      if (typeof rx === 'number' && Number.isFinite(rx) && typeof ry === 'number' && Number.isFinite(ry)) {
+        const tx = xTransform(xLow, rx);
+        const ty = yTransform(yLow, ry);
+        if (Number.isFinite(tx) && Number.isFinite(ty)) {
+          xs.push(tx);
+          ys.push(ty);
+        }
+      }
+    }
+    return xs.length > 0 ? { yCol, xs, ys } : null;
+  }
+
   private renderPlots(): void {
     if (!this.backdrop || !this.lastResult) return;
     const r = this.lastResult;
@@ -1254,17 +1437,32 @@ export class ColossusToolkitModal {
     plotsHost.classList.toggle('single', single);
     rightBox.style.display = single ? 'none' : 'flex';
 
+    const logIfLinear = (colLower: string, v: number) => {
+      if (colLower.startsWith('log')) return v;
+      return v > 0 ? Math.log10(v) : Number.NaN;
+    };
+    const logMassTransform = (colLower: string, v: number) => {
+      if (colLower.startsWith('log')) return v;
+      if (v > 30) return Math.log10(v);
+      return v;
+    };
+
     if (this.activeTab === 'profiles') {
       leftTitle.textContent = 'Halo Density Profiles (NFW, Einasto, DK14)';
       rightTitle.textContent = 'Logarithmic Slope d ln \u03c1 / d ln r (Splashback Caustic)';
       const xs = r.profile_curve.map((p) => Math.log10(Math.max(p.r_over_r200m, 1e-4)));
-      const uploadedPairs = this.uploadedDataset
-        ? extractNumericPairs(
-            this.uploadedDataset,
-            ['log10_mass', 'log_m', 'log10_r', 'r_over_r200m', 'log10_k', 'k'],
-            ['c200c', 'concentration', 'log10_rho', 'dn_dlnm', 'log10_pk', 'pk'],
-          )
-        : null;
+      const uploadedPairs = this.extractTabOverlay(
+        ['log10_r_over_r200m', 'log10_r', 'log_r', 'r_over_r200m', 'r_kpc_h', 'r_kpc'],
+        ['log10_rho', 'log10_rho_dk14', 'log10_rho_nfw', 'log_rho', 'rho_dk14', 'rho_nfw', 'rho'],
+        (colLower, v) => {
+          if (colLower.startsWith('log')) return v;
+          if (colLower.startsWith('r_kpc')) {
+            return v > 0 && r.target_r200m_kpc_h > 0 ? Math.log10(v / r.target_r200m_kpc_h) : Number.NaN;
+          }
+          return v > 0 ? Math.log10(v) : Number.NaN;
+        },
+        logIfLinear,
+      );
       this.drawMultiLine(leftCanvas, {
         xLabel: 'log\u2081\u2080(r / R200m)',
         yLabel: 'log\u2081\u2080 \u03c1 [h\u00b2 M\u2609 kpc\u207b\u00b3]',
@@ -1273,7 +1471,7 @@ export class ColossusToolkitModal {
           { label: 'Einasto', color: '#58c4dd', xs, ys: r.profile_curve.map((p) => p.log10_rho_einasto) },
           { label: 'NFW', color: '#a78bfa', xs, ys: r.profile_curve.map((p) => p.log10_rho_nfw) },
           ...(uploadedPairs
-            ? [{ label: `User (${uploadedPairs.yCol})`, color: '#34d399', xs: uploadedPairs.xs, ys: uploadedPairs.ys }]
+            ? [{ label: `User (${uploadedPairs.yCol})`, color: '#34d399', xs: uploadedPairs.xs, ys: uploadedPairs.ys, scatter: true }]
             : []),
         ],
         vLines: [
@@ -1297,6 +1495,12 @@ export class ColossusToolkitModal {
       leftTitle.textContent = 'Linear Matter Power Spectrum P(k, z)';
       rightTitle.textContent = 'RMS Variance \u03c3(M, z) & Peak Height \u03bd(M, z)';
       const ks = r.power_spectrum.map((p) => p.log10_k);
+      const uploadedPk = this.extractTabOverlay(
+        ['log10_k', 'log_k', 'k_h_mpc', 'k'],
+        ['log10_pk', 'log10_pk_z', 'log_pk', 'pk_z', 'pk', 'p_k'],
+        logIfLinear,
+        logIfLinear,
+      );
       this.drawMultiLine(leftCanvas, {
         xLabel: 'log\u2081\u2080(k / h Mpc\u207b\u00b9)',
         yLabel: 'log\u2081\u2080 P(k, z)',
@@ -1308,6 +1512,9 @@ export class ColossusToolkitModal {
             xs: ks,
             ys: r.power_spectrum.map((p) => Math.log10(Math.max(p.pk_no_wiggle_z, 1e-30))),
           },
+          ...(uploadedPk
+            ? [{ label: `User (${uploadedPk.yCol})`, color: '#34d399', xs: uploadedPk.xs, ys: uploadedPk.ys, scatter: true }]
+            : []),
         ],
       });
       const ms = r.hmf_curve.map((p) => p.log10_mass);
@@ -1324,6 +1531,18 @@ export class ColossusToolkitModal {
       leftTitle.textContent = 'Halo Mass Function dn / d ln M';
       rightTitle.textContent = 'Cumulative Halo Abundance n(>M)';
       const ms = r.hmf_curve.map((p) => p.log10_mass);
+      const uploadedHmf = this.extractTabOverlay(
+        ['log10_mass', 'log_m', 'logm', 'log10_m200m', 'log10_m200c', 'm_halo', 'mass'],
+        ['log10_dn_dlnm', 'log_dn_dlnm', 'dn_dlnm', 'dndlnm'],
+        logMassTransform,
+        logIfLinear,
+      );
+      const uploadedCdf = this.extractTabOverlay(
+        ['log10_mass', 'log_m', 'logm', 'log10_m200m', 'log10_m200c', 'm_halo', 'mass'],
+        ['log10_n_gt_m', 'n_gt_m', 'n_gt_m_primary'],
+        logMassTransform,
+        logIfLinear,
+      );
       this.drawMultiLine(leftCanvas, {
         xLabel: 'log\u2081\u2080(M / h\u207b\u00b9 M\u2609)',
         yLabel: 'log\u2081\u2080(dn/d ln M) [h\u00b3 Mpc\u207b\u00b3]',
@@ -1340,6 +1559,9 @@ export class ColossusToolkitModal {
             xs: ms,
             ys: r.hmf_curve.map((p) => Math.log10(Math.max(p.dn_dlnm_despali16, 1e-12))),
           },
+          ...(uploadedHmf
+            ? [{ label: `User (${uploadedHmf.yCol})`, color: '#34d399', xs: uploadedHmf.xs, ys: uploadedHmf.ys, scatter: true }]
+            : []),
         ],
         vLines: [{ x: r.log10_halo_mass, label: 'Target M', color: '#f87171' }],
       });
@@ -1353,12 +1575,21 @@ export class ColossusToolkitModal {
             xs: ms,
             ys: r.hmf_curve.map((p) => Math.log10(Math.max(p.n_gt_m_primary, 1e-12))),
           },
+          ...(uploadedCdf
+            ? [{ label: `User (${uploadedCdf.yCol})`, color: '#34d399', xs: uploadedCdf.xs, ys: uploadedCdf.ys, scatter: true }]
+            : []),
         ],
         vLines: [{ x: r.log10_halo_mass, label: 'Target M', color: '#f87171' }],
       });
     } else {
       leftTitle.textContent = 'Concentration-Mass Relation c200c(M, z)';
       const ms = r.concentration_curve.map((p) => p.log10_mass);
+      const uploadedConc = this.extractTabOverlay(
+        ['log10_mass', 'log_m', 'logm', 'log10_m200m', 'log10_m200c', 'm_halo', 'mass'],
+        ['c200c', 'c200m', 'concentration', 'c_diemer19', 'c_dutton14', 'c_ishiyama21'],
+        logMassTransform,
+        (_colLower, v) => v,
+      );
       this.drawMultiLine(leftCanvas, {
         xLabel: 'log\u2081\u2080(M / h\u207b\u00b9 M\u2609)',
         yLabel: 'Concentration c200c',
@@ -1366,6 +1597,9 @@ export class ColossusToolkitModal {
           { label: 'Diemer & Joyce 2019', color: '#f2b84b', xs: ms, ys: r.concentration_curve.map((p) => p.c_diemer19) },
           { label: 'Dutton & Maccio 2014', color: '#58c4dd', xs: ms, ys: r.concentration_curve.map((p) => p.c_dutton14) },
           { label: 'Ishiyama+21', color: '#a78bfa', xs: ms, ys: r.concentration_curve.map((p) => p.c_ishiyama21) },
+          ...(uploadedConc
+            ? [{ label: `User (${uploadedConc.yCol})`, color: '#34d399', xs: uploadedConc.xs, ys: uploadedConc.ys, scatter: true }]
+            : []),
         ],
         vLines: [{ x: r.log10_halo_mass, label: 'Target M', color: '#f87171' }],
       });
@@ -1377,16 +1611,38 @@ export class ColossusToolkitModal {
     cfg: {
       xLabel: string;
       yLabel: string;
-      series: Array<{ label: string; color: string; xs: number[]; ys: number[] }>;
+      series: Array<{ label: string; color: string; xs: number[]; ys: number[]; scatter?: boolean }>;
       vLines?: Array<{ x: number; label: string; color: string }>;
     },
   ): void {
     const setup = prepareHiDpiCanvas(canvas, { minSize: 16 });
     if (!setup) return;
     const { ctx, w, h } = setup;
-    const pad = { left: 56, right: 16, top: 24, bottom: 36 };
-    const pw = w - pad.left - pad.right;
-    const ph = h - pad.top - pad.bottom;
+
+    ctx.font = `10.5px ${UI_SANS}`;
+    const measureTextWidth = (txt: string) =>
+      typeof ctx.measureText === 'function' ? ctx.measureText(txt).width : txt.length * 6.5;
+
+    const padLeft = 70;
+    const padRight = 16;
+    const pw = Math.max(40, w - padLeft - padRight);
+
+    // Pre-wrap legend rows so they never overflow canvas width
+    const legendPlacements: Array<{ label: string; color: string; x: number; y: number }> = [];
+    let lx = padLeft + 6;
+    let legendRow = 0;
+    for (const s of cfg.series) {
+      const itemW = 14 + measureTextWidth(s.label) + 14;
+      if (lx > padLeft + 6 && lx + itemW > padLeft + pw) {
+        lx = padLeft + 6;
+        legendRow += 1;
+      }
+      legendPlacements.push({ label: s.label, color: s.color, x: lx, y: 12 + legendRow * 14 });
+      lx += itemW;
+    }
+
+    const pad = { left: padLeft, right: padRight, top: 10 + (legendRow + 1) * 14, bottom: 36 };
+    const ph = Math.max(40, h - pad.top - pad.bottom);
 
     ctx.clearRect(0, 0, w, h);
     ctx.fillStyle = '#0d0f14';
@@ -1433,11 +1689,12 @@ export class ColossusToolkitModal {
       ctx.stroke();
     }
 
-    // Vertical markers (e.g., R200m, Rsp, Target M)
+    // Vertical markers (e.g., R200m, Rsp, Target M) with non-overlapping staggered label rows
     if (cfg.vLines) {
       ctx.save();
       ctx.setLineDash([4, 4]);
       ctx.font = `10px ${UI_MONO}`;
+      const placedBoxes: Array<{ x0: number; x1: number; row: number }> = [];
       for (const vl of cfg.vLines) {
         if (vl.x < xMin || vl.x > xMax) continue;
         const px = mapX(vl.x);
@@ -1446,14 +1703,35 @@ export class ColossusToolkitModal {
         ctx.moveTo(px, pad.top);
         ctx.lineTo(px, pad.top + ph);
         ctx.stroke();
+        const lw = Math.max(24, measureTextWidth(vl.label));
+        const tx = Math.max(pad.left + 2, Math.min(px + 4, pad.left + pw - lw - 4));
+        let row = 0;
+        while (placedBoxes.some((b) => b.row === row && tx < b.x1 + 6 && tx + lw > b.x0 - 6)) {
+          row += 1;
+        }
+        placedBoxes.push({ x0: tx, x1: tx + lw, row });
         ctx.fillStyle = vl.color;
-        ctx.fillText(vl.label, Math.min(px + 4, w - 48), pad.top + 13);
+        ctx.fillText(vl.label, tx, pad.top + 13 + row * 13);
       }
       ctx.restore();
     }
 
-    // Curves
+    // Curves and scatter overlays
     for (const s of cfg.series) {
+      if (s.scatter) {
+        ctx.fillStyle = s.color;
+        for (let i = 0; i < s.xs.length; i++) {
+          const x = s.xs[i];
+          const y = s.ys[i];
+          if (!Number.isFinite(x) || !Number.isFinite(y)) continue;
+          const px = mapX(x);
+          const py = mapY(y);
+          ctx.beginPath();
+          ctx.arc(px, py, 3.5, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        continue;
+      }
       ctx.strokeStyle = s.color;
       ctx.lineWidth = 2;
       ctx.beginPath();
@@ -1485,29 +1763,33 @@ export class ColossusToolkitModal {
     for (let i = 0; i <= 4; i++) {
       const xv = xMin + ((xMax - xMin) * i) / 4;
       const yv = yMax - ((yMax - yMin) * i) / 4;
-      ctx.fillText(formatColossusNumber(xv, 1), pad.left + (pw * i) / 4 - 12, pad.top + ph + 14);
-      ctx.fillText(formatColossusNumber(yv, 1), 6, pad.top + (ph * i) / 4 + 4);
+      ctx.textAlign = 'center';
+      ctx.fillText(formatColossusNumber(xv, 1), pad.left + (pw * i) / 4, pad.top + ph + 14);
+      ctx.textAlign = 'right';
+      ctx.fillText(formatColossusNumber(yv, 1), pad.left - 6, pad.top + (ph * i) / 4 + 4);
     }
+    ctx.textAlign = 'left';
 
     // Axis titles
     ctx.fillStyle = '#d3d8e2';
     ctx.font = `11px ${UI_SANS}`;
-    ctx.fillText(cfg.xLabel, pad.left + pw * 0.36, h - 6);
+    ctx.textAlign = 'center';
+    ctx.fillText(cfg.xLabel, pad.left + pw * 0.5, h - 6);
+    ctx.textAlign = 'left';
     ctx.save();
-    ctx.translate(14, pad.top + ph * 0.72);
+    ctx.translate(13, pad.top + ph * 0.5);
     ctx.rotate(-Math.PI / 2);
+    ctx.textAlign = 'center';
     ctx.fillText(cfg.yLabel, 0, 0);
     ctx.restore();
 
-    // Legend
-    let lx = pad.left + 8;
+    // Wrapped Legend
     ctx.font = `10.5px ${UI_SANS}`;
-    for (const s of cfg.series) {
-      ctx.fillStyle = s.color;
-      ctx.fillRect(lx, 7, 10, 3);
+    for (const item of legendPlacements) {
+      ctx.fillStyle = item.color;
+      ctx.fillRect(item.x, item.y - 5, 10, 3);
       ctx.fillStyle = '#d3d8e2';
-      ctx.fillText(s.label, lx + 14, 12);
-      lx += 14 + s.label.length * 6.5 + 14;
+      ctx.fillText(item.label, item.x + 14, item.y);
     }
   }
 }
