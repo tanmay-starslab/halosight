@@ -8,11 +8,15 @@ network access.
 
 from __future__ import annotations
 
+import io
 import json
 import re
 import sys
+import tempfile
 import unittest
+import urllib.error
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts"))
@@ -138,6 +142,183 @@ class TestMatcher(unittest.TestCase):
         self.assertEqual(cbd.first_surname("Brendan Boyd and Devin Silvia"), "Boyd")
         self.assertEqual(cbd.first_surname("{Byrohl}, Chris"), "{Byrohl}")
         self.assertTrue(re.fullmatch(r"\w+", cbd.normalize("{Byrohl}")))
+
+    def test_ascl_titles_match_handles_spacing_and_subtitles(self) -> None:
+        self.assertTrue(
+            cbd.titles_match(
+                "{FIREstudio}: Visualization software for {FIRE} simulations",
+                "FIRE Studio: Movie making utilities for the FIRE simulations",
+                source="ascl",
+            )
+        )
+        self.assertFalse(
+            cbd.titles_match(
+                "Completely Different Tool: Description",
+                "FIRE Studio: Movie making utilities for the FIRE simulations",
+                source="ascl",
+            )
+        )
+
+
+class _FakeResponse:
+    def __init__(self, body: bytes, status: int = 200, headers: dict[str, str] | None = None) -> None:
+        self._body = body
+        self.status = status
+        self.headers = headers or {}
+
+    def read(self) -> bytes:
+        return self._body
+
+    def __enter__(self) -> "_FakeResponse":
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        return None
+
+
+class TestFetchAndCli(unittest.TestCase):
+    def test_fetch_record_retries_429_and_transient_urlerror_timeout(self) -> None:
+        payload = json.dumps({"title": ["Some Title"], "author": [{"literal": "Jane Doe"}]}).encode("utf-8")
+        err_429 = urllib.error.HTTPError("https://doi.org/x", 429, "Too Many Requests", {"Retry-After": "1"}, None)
+        side_effects = [
+            err_429,
+            urllib.error.URLError("temporary dns glitch"),
+            TimeoutError("read timed out"),
+            _FakeResponse(payload),
+        ]
+        with mock.patch("urllib.request.urlopen", side_effect=side_effects), mock.patch("time.sleep") as sleep_mock:
+            rec = cbd.fetch_record("10.1234/example")
+        self.assertEqual(rec, {"title": "Some Title", "first_author": "Jane Doe"})
+        self.assertEqual([call.args[0] for call in sleep_mock.call_args_list], [1.0, 4.0, 8.0])
+
+    def test_fetch_record_fails_immediately_on_404_and_after_max_timeouts(self) -> None:
+        err_404 = urllib.error.HTTPError("https://doi.org/x", 404, "Not Found", {}, None)
+        with mock.patch("urllib.request.urlopen", side_effect=err_404), mock.patch("time.sleep") as sleep_mock:
+            with self.assertRaises(urllib.error.HTTPError):
+                cbd.fetch_record("10.1234/missing")
+        sleep_mock.assert_not_called()
+
+        with mock.patch("urllib.request.urlopen", side_effect=TimeoutError("timed out")), mock.patch(
+            "time.sleep"
+        ) as sleep_mock:
+            with self.assertRaises(TimeoutError):
+                cbd.fetch_record("10.1234/slow")
+        self.assertEqual(sleep_mock.call_count, 5)
+
+    def test_verify_non_doi_entry_branches(self) -> None:
+        arxiv_entry = {
+            "key": "K2018",
+            "doi": None,
+            "title": "VoigtFit: A Python package for Voigt profile fitting",
+            "first_author": "Krogager",
+            "eprint": "1803.01187",
+            "archive_prefix": "arXiv",
+            "url": None,
+        }
+        csl = json.dumps(
+            {"title": "VoigtFit: A Python package for Voigt profile fitting", "author": [{"family": "Krogager"}]}
+        ).encode("utf-8")
+        with mock.patch("urllib.request.urlopen", return_value=_FakeResponse(csl)):
+            self.assertEqual(cbd.verify_non_doi_entry(arxiv_entry), [])
+
+        ascl_entry = {
+            "key": "Carswell2014",
+            "doi": None,
+            "title": "VPFIT: Voigt profile fitting program",
+            "first_author": "Carswell",
+            "eprint": "ascl:1408.015",
+            "archive_prefix": None,
+            "url": "https://ui.adsabs.harvard.edu/abs/2014ascl.soft08015C",
+        }
+        ascl_html = (
+            b'<span class="title">VPFIT: Voigt profile fitting program</span>'
+            b'<div class="credit"><a href="/x">Carswell, R. F.</a>; <a href="/y">Webb, J. K.</a></div>'
+        )
+        with mock.patch("urllib.request.urlopen", return_value=_FakeResponse(ascl_html)):
+            self.assertEqual(cbd.verify_non_doi_entry(ascl_entry), [])
+
+        ads_entry = {
+            "key": "Beaumont2015",
+            "doi": None,
+            "title": "Hackable User Interfaces in Astronomy with Glue",
+            "first_author": "Beaumont",
+            "eprint": None,
+            "archive_prefix": None,
+            "url": "https://ui.adsabs.harvard.edu/abs/2015ASPC..495..101B",
+        }
+        asp_html = b"Paper: Hackable User Interfaces In Astronomy with Glue\nAuthors: Beaumont, C.; Goodman, A.\n"
+        with mock.patch(
+            "urllib.request.urlopen",
+            side_effect=[
+                _FakeResponse(b"", status=202, headers={"x-amzn-waf-action": "challenge"}),
+                _FakeResponse(asp_html, status=200),
+            ],
+        ):
+            self.assertEqual(cbd.verify_non_doi_entry(ads_entry), [])
+
+        gh_entry = {
+            "key": "NelsonTemet",
+            "doi": None,
+            "title": "temet: Cosmological hydrodynamical simulation analysis and visualization toolkit",
+            "first_author": "Nelson",
+            "eprint": None,
+            "archive_prefix": None,
+            "url": "https://github.com/dnelson/temet",
+        }
+        gh_html = b"<title>GitHub - dnelson/temet: temet simulation analysis framework</title>"
+        with mock.patch("urllib.request.urlopen", return_value=_FakeResponse(gh_html)):
+            self.assertEqual(cbd.verify_non_doi_entry(gh_entry), [])
+
+        bare_entry = {"key": "Bare", "doi": None, "title": "X", "first_author": "Y", "eprint": None, "url": None}
+        self.assertEqual(cbd.verify_non_doi_entry(bare_entry), ["missing doi, eprint, and url"])
+
+    def test_main_write_manifest_and_failure_exit_codes(self) -> None:
+        bib_content = (
+            "@article{Valid2025,\n"
+            "  author = {Doe, Jane},\n"
+            "  title = {A Verified Paper},\n"
+            "  year = {2025},\n"
+            "  doi = {10.1234/ok}\n"
+            "}\n"
+            "@misc{Ascl2025,\n"
+            "  author = {Smith, Alex},\n"
+            "  title = {SkyTool: Analysis Package},\n"
+            "  year = {2025},\n"
+            "  eprint = {ascl:2501.001}\n"
+            "}\n"
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_dir = Path(tmp)
+            bib_path = tmp_dir / "test.bib"
+            manifest_path = tmp_dir / "manifest.json"
+            bib_path.write_text(bib_content, encoding="utf-8")
+
+            with (
+                mock.patch.object(cbd, "BIB_PATHS", [bib_path]),
+                mock.patch.object(cbd, "MANIFEST_PATH", manifest_path),
+                mock.patch.object(
+                    cbd, "fetch_record", return_value={"title": "A Verified Paper", "first_author": "Doe"}
+                ),
+                mock.patch.object(cbd, "verify_non_doi_entry", return_value=[]),
+                mock.patch("sys.argv", ["check_bib_dois.py", "--write-manifest"]),
+                mock.patch("sys.stdout", new_callable=io.StringIO),
+            ):
+                rc = cbd.main()
+            self.assertEqual(rc, 0)
+            written = json.loads(manifest_path.read_text(encoding="utf-8"))
+            self.assertEqual(written, {"10.1234/ok": {"title": "A Verified Paper", "first_author": "Doe"}})
+
+            with (
+                mock.patch.object(cbd, "BIB_PATHS", [bib_path]),
+                mock.patch.object(
+                    cbd, "fetch_record", return_value={"title": "Completely Different Title", "first_author": "Other"}
+                ),
+                mock.patch.object(cbd, "verify_non_doi_entry", return_value=["title mismatch"]),
+                mock.patch("sys.argv", ["check_bib_dois.py"]),
+                mock.patch("sys.stdout", new_callable=io.StringIO),
+            ):
+                rc_fail = cbd.main()
+            self.assertEqual(rc_fail, 1)
 
 
 if __name__ == "__main__":
