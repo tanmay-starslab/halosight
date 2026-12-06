@@ -758,7 +758,7 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     upstreamPackage: 'pynbody',
     upstreamImportProbe: 'pynbody',
     minUpstreamVersion: '1.6.0',
-    supportedInputExtensions: ['.hdf5', '.h5', '.dat', '.csv'],
+    supportedInputExtensions: ['.hdf5', '.h5', '.dat', '.csv', '.txt'],
     installCmd: 'pip install pynbody tangos',
     canonicalDeckFilename: 'run_pynbody_tangos.py',
     supportsPopout: true,

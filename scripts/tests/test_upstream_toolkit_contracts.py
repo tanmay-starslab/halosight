@@ -340,9 +340,12 @@ def test_backends_upstream_exec_list_matches_matrix() -> None:
         "eazy-sextractor",
         "swift",
         "enzo-grackle",
+        "pynbody-tangos",
     }
     assert (REPO_ROOT / "scripts/upstream_rebound_worker.py").is_file()
     assert (REPO_ROOT / "scripts/upstream_grizli_worker.py").is_file()
+    wave3d_src = (REPO_ROOT / "scripts/upstream_wave3d_worker.py").read_text(encoding="utf-8")
+    assert '"pynbody"' in wave3d_src, "pynbody missing from upstream_wave3d_worker.py"
     cosmo_src = (REPO_ROOT / "scripts/upstream_cosmo_igm_worker.py").read_text(encoding="utf-8")
     for tid in ("halotools", "pyigm", "camb-class", "cigale"):
         assert f'"{tid}"' in cosmo_src, f"{tid} missing from upstream_cosmo_igm_worker.py"

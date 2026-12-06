@@ -396,3 +396,214 @@ def test_trident_yt_real_spectrum_synthesis_and_honest_engine_reporting():
             assert out_h5["engine_mode"] == "upstream"
             assert out_h5["result"]["input_source"] == "uploaded_hdf5_dataset"
             assert out_h5["result"]["engine"] in ("yt", "yt+trident")
+
+
+def test_pynbody_worker_rejects_bad_tables_and_centers_aligns_snapshots(monkeypatch):
+    import importlib.util
+    import math
+    import types
+    import numpy as np  # type: ignore
+    import pytest
+
+    spec = importlib.util.spec_from_file_location("upstream_wave3d_worker", str(WORKER))
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    # Lightweight pynbody mock that executes real NumPy coordinates, centering, rotation, and profiling
+    calls: list[str] = []
+
+    class FakeUnitArray(np.ndarray):
+        def __new__(cls, arr, units=""):
+            obj = np.asarray(arr, dtype=float).view(cls)
+            obj.units = units
+            return obj
+
+        def in_units(self, _u):
+            return np.asarray(self, dtype=float)
+
+    class FakeFamilySlice:
+        def __init__(self, parent, sl):
+            self._parent = parent
+            self._sl = sl
+
+        def __getitem__(self, key):
+            return FakeUnitArray(self._parent._data[key][self._sl])
+
+        def __setitem__(self, key, val):
+            self._parent._data[key][self._sl] = np.asarray(val, dtype=float)
+
+    class FakeSimSnap:
+        def __init__(self, dm=0, star=0, gas=0):
+            total = dm + star + gas
+            self._counts = [("dm", 0, dm), ("star", dm, dm + star), ("gas", dm + star, total)]
+            self._data = {
+                "pos": np.zeros((total, 3), dtype=float),
+                "vel": np.zeros((total, 3), dtype=float),
+                "mass": np.ones(total, dtype=float),
+            }
+            self.dm = FakeFamilySlice(self, slice(0, dm))
+            self.star = FakeFamilySlice(self, slice(dm, dm + star))
+            self.gas = FakeFamilySlice(self, slice(dm + star, total))
+
+        def __len__(self):
+            return len(self._data["mass"])
+
+        def __getitem__(self, key):
+            if isinstance(key, str):
+                return FakeUnitArray(self._data[key])
+            return self
+
+        def __setitem__(self, key, val):
+            self._data[key] = FakeUnitArray(val)
+
+        def families(self):
+            return [types.SimpleNamespace(name=n) for n, a, b in self._counts if b > a]
+
+        def rotate(self, mat):
+            calls.append("rotate")
+            self._data["pos"] = self._data["pos"] @ np.asarray(mat, dtype=float).T
+            self._data["vel"] = self._data["vel"] @ np.asarray(mat, dtype=float).T
+
+        def physical_units(self):
+            pass
+
+    def fake_center(snap, mode="ssc"):
+        calls.append(f"halo.center:{mode}")
+        pos = snap._data["pos"]
+        m = snap._data["mass"]
+        com = np.average(pos, axis=0, weights=np.maximum(m, 1e-30))
+        snap._data["pos"] = pos - com
+
+    def fake_faceon(snap, cen_size="10 kpc"):
+        calls.append(f"angmom.faceon:{cen_size}")
+        fake_center(snap, mode="ssc")
+
+    def fake_sideon(snap, cen_size="10 kpc"):
+        calls.append(f"angmom.sideon:{cen_size}")
+        fake_center(snap, mode="ssc")
+
+    class FakeProfile:
+        def __init__(self, snap, ndim=3, type="log", rmin=None, rmax=None, nbins=16):
+            calls.append(f"Profile:{nbins}")
+            pos = snap._data["pos"]
+            m = snap._data["mass"]
+            r = np.linalg.norm(pos, axis=1)
+            r_lo = max(0.2, float(np.percentile(r, 5)) if r.size else 0.2)
+            r_hi = max(r_lo * 2.0, float(np.percentile(r, 95)) if r.size else 50.0)
+            edges = np.geomspace(r_lo, r_hi, nbins + 1)
+            rbins = 0.5 * (edges[:-1] + edges[1:])
+            m_enc = np.array([float(np.sum(m[r <= rb])) for rb in rbins])
+            vol = (4.0 / 3.0) * math.pi * (edges[1:] ** 3 - edges[:-1] ** 3)
+            m_shell = np.array([float(np.sum(m[(r >= edges[i]) & (r < edges[i + 1])])) for i in range(nbins)])
+            dens = m_shell / np.maximum(vol, 1e-9)
+            self._cols = {
+                "rbins": FakeUnitArray(rbins, "kpc"),
+                "density": FakeUnitArray(dens, "Msol kpc**-3"),
+                "mass_enc": FakeUnitArray(m_enc, "Msol"),
+                "v_circ": FakeUnitArray(np.sqrt(4.3009e-6 * m_enc / np.maximum(rbins, 1e-3)), "km s**-1"),
+            }
+
+        def __getitem__(self, k):
+            return self._cols[k]
+
+    fake_pynbody = types.ModuleType("pynbody")
+    fake_pynbody.new = lambda dm=0, star=0, gas=0: FakeSimSnap(dm=dm, star=star, gas=gas)
+    fake_pynbody.filt = types.SimpleNamespace(Sphere=lambda s: s)
+    fake_pynbody.analysis = types.SimpleNamespace(
+        halo=types.SimpleNamespace(center=fake_center),
+        angmom=types.SimpleNamespace(faceon=fake_faceon, sideon=fake_sideon),
+        profile=types.SimpleNamespace(Profile=FakeProfile),
+    )
+    monkeypatch.setitem(sys.modules, "pynbody", fake_pynbody)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        # 1. Missing x/y/z columns must raise ValueError instead of falling back
+        bad_csv = Path(tmp) / "not_particles.csv"
+        bad_csv.write_text("ra,dec,flux\n10.0,20.0,1.5\n" * 20, encoding="utf-8")
+        with pytest.raises(ValueError, match="lacks required particle coordinate"):
+            mod._run_pynbody({"alignment": "face_on"}, str(bad_csv))
+
+        # 2. Fewer than 16 rows must raise ValueError
+        tiny_csv = Path(tmp) / "tiny.csv"
+        tiny_csv.write_text("x,y,z,mass\n1,2,3,1e8\n4,5,6,1e8\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="need at least 16 rows"):
+            mod._run_pynbody({"alignment": "face_on"}, str(tiny_csv))
+
+        # 3. Off-center particle CSV (centered around (1000, -500, 250) kpc) gets centered + aligned
+        off_csv = Path(tmp) / "offcenter.csv"
+        rng = np.random.default_rng(7)
+        lines = ["x_kpc,y_kpc,z_kpc,mass_msun,vx_kms,vy_kms,vz_kms"]
+        for _ in range(32):
+            x = 1000.0 + float(rng.normal(0.0, 5.0))
+            y = -500.0 + float(rng.normal(0.0, 5.0))
+            z = 250.0 + float(rng.normal(0.0, 1.5))
+            lines.append(f"{x:.4f},{y:.4f},{z:.4f},1e8,0.0,120.0,0.0")
+        off_csv.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        calls.clear()
+        out_face = mod._run_pynbody({"alignment": "face_on", "n_bins": 12}, str(off_csv))
+        assert out_face["input_source"] == "uploaded_table"
+        assert out_face["center_shift_kpc"] > 1000.0
+        assert out_face["alignment_method"] == "pynbody.analysis.angmom.faceon"
+        assert any(c.startswith("angmom.faceon:") for c in calls)
+        assert len(out_face["profile_bins"]) == 12
+
+        calls.clear()
+        out_edge = mod._run_pynbody({"alignment": "edge_on", "n_bins": 12}, str(off_csv))
+        assert out_edge["alignment_method"] == "pynbody.analysis.angmom.sideon"
+        assert any(c.startswith("angmom.sideon:") for c in calls)
+
+        calls.clear()
+        out_pa = mod._run_pynbody({"alignment": "principal_axes", "n_bins": 12}, str(off_csv))
+        assert out_pa["alignment_method"] == "pynbody.analysis.halo.center + principal_axes_rotate"
+        assert "rotate" in calls
+
+        # 4. Preset NFW sampling respects concentration & preset
+        out_c_lo = mod._run_pynbody({"preset": "tng50_highz_disk", "concentration": 4.0, "n_bins": 16}, None)
+        out_c_hi = mod._run_pynbody({"preset": "tng50_highz_disk", "concentration": 18.0, "n_bins": 16}, None)
+        assert out_c_lo["input_source"] == "preset_nfw_simsnap:tng50_highz_disk"
+        assert out_c_lo["alignment"] == "edge_on"
+        assert out_c_lo["concentration"] == 4.0
+        assert out_c_hi["concentration"] == 18.0
+        assert out_c_hi["profile_bins"][2]["density_msun_kpc3"] > out_c_lo["profile_bins"][2]["density_msun_kpc3"]
+
+
+def test_pynbody_real_upstream_when_installed():
+    import pytest
+
+    pytest.importorskip("pynbody")
+    with tempfile.TemporaryDirectory() as tmp:
+        bad_csv = Path(tmp) / "bad.csv"
+        bad_csv.write_text("foo,bar\n1,2\n" * 20, encoding="utf-8")
+        proc = subprocess.run(
+            [sys.executable, str(WORKER), "--mode", "run", "--toolkit", "pynbody"],
+            input=json.dumps({"file_path": str(bad_csv), "params": {}}),
+            text=True,
+            capture_output=True,
+        )
+        assert proc.returncode != 0
+        assert "lacks required particle coordinate" in proc.stderr
+
+        off_csv = Path(tmp) / "particles.csv"
+        import math
+
+        rows = ["x,y,z,mass,vx,vy,vz"]
+        for i in range(40):
+            ang = 2.0 * math.pi * i / 40.0
+            r = 2.0 + (i % 8) * 1.5
+            rows.append(
+                f"{500.0 + r * math.cos(ang):.3f},"
+                f"{-300.0 + r * math.sin(ang):.3f},"
+                f"{100.0 + (i % 5 - 2) * 0.4:.3f},1e8,{-120.0 * math.sin(ang):.2f},{120.0 * math.cos(ang):.2f},5.0"
+            )
+        off_csv.write_text("\n".join(rows) + "\n", encoding="utf-8")
+        out = _run_worker(
+            "run",
+            "pynbody",
+            {"file_path": str(off_csv), "params": {"alignment": "principal_axes", "n_bins": 10}},
+        )
+        assert out["engine_mode"] == "upstream"
+        assert out["result"]["input_source"] == "uploaded_table"
+        assert out["result"]["center_shift_kpc"] > 500.0
+        assert out["result"]["alignment"] == "principal_axes"

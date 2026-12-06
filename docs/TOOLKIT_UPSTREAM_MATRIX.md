@@ -53,7 +53,7 @@ installed and are not verified.
 | ppxf | ppxf 9.6.2 | upstream (9.6.2) / analytical_preview | sed ppxf | upstream (9.6.2)<br>builtin_preview |
 | prospector | astro-prospector 1.4.1 | native Rust | sed prospector | builtin_preview |
 | pyigm | not installed | native Rust / upstream via POST /api/toolkits/pyigm/upstream | cosmo_igm pyigm | analytical_preview |
-| pynbody-tangos | pynbody 2.8.0 | native Rust | none | - |
+| pynbody-tangos | pynbody 2.8.0 | native Rust | wave3d pynbody | analytical_preview |
 | pyneb | PyNeb 1.1.32 | native Rust or upstream (observed `external_pyneb`) | rt pyneb | upstream (1.1.32) |
 | radex | pythonradex 3.0.2 | upstream (3.0.2) / analytical_preview | none | - |
 | ramses | not installed | native Rust | none | - |

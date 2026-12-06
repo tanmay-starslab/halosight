@@ -97,6 +97,9 @@ ROUTES = {
     "galfit": [
         ("upstream_mcmc_sim_worker.py", ["--mode", "run", "--toolkit", "galfit"], {"params": {"preset": "exp_disk_n1", "psf_fwhm_px": 2.2, "snr": 80.0}}, "mcmc-sim galfit"),
     ],
+    "pynbody-tangos": [
+        ("upstream_wave3d_worker.py", ["--mode", "run", "--toolkit", "pynbody"], {"params": {"preset": "nihao_mw", "alignment": "face_on", "n_bins": 16, "log10_m200": 12.08, "concentration": 10.5, "r200_kpc": 212.0}}, "wave3d pynbody"),
+    ],
 }
 # Backend probe toolkit ids that differ from the UI id.
 PROBE_ALIAS = {"trident-yt": "trident", "athena-read": "athena", "smart-astro": "smart", "thor-orbit": "thor"}

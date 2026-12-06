@@ -11,7 +11,7 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 import { formatFinite } from '../utils/safeFormat';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { setDetectedOnlyBadge } from '../lib/engineLabel';
 import { Wave3dRealToolsBar } from '../lib/wave3dRealTools';
 export { formatFinite };
@@ -368,6 +368,7 @@ function ensureStyles(): void {
 .pynbody-tk-tab:focus-visible,
 .pynbody-tk-preset:focus-visible,
 .pynbody-tk-input:focus-visible,
+.pynbody-tk-range:focus-visible,
 .pynbody-tk-select:focus-visible {
   outline: 2px solid #60a5fa;
   outline-offset: 2px;
@@ -665,7 +666,11 @@ export class PynbodyToolkitModal {
     if (typeof this.el?.querySelectorAll !== 'function') return;
     this._rovingTablistCleanups = Array.from(
       this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
-    ).map((tl) => bindRovingTablist(tl));
+    ).map((tl) => {
+      const tabs = Array.from(tl.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+      syncRovingTablistState(tabs, (btn) => btn.dataset.tab === this.activeTab);
+      return bindRovingTablist(tl);
+    });
   }
   private _unbindRovingTablists(): void {
     if (Array.isArray(this._rovingTablistCleanups)) {
@@ -715,14 +720,21 @@ export class PynbodyToolkitModal {
 
   public open(options?: { popout?: boolean; presetId?: string }): void {
     ensureStyles();
+    const active = document.activeElement;
     this.previouslyFocused =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      active instanceof HTMLElement && active !== document.body ? active : null;
     this.isPopout = Boolean(options?.popout);
     this.isOpen = true;
     this.backdrop?.classList.add('open');
-    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.backdrop?.classList.toggle('popout', this.isPopout);
     this.backdrop?.setAttribute('aria-hidden', 'false');
+    (this.focusTrap ??= new ModalFocusTrap(this.el, {
+      onEscape: () => {
+        if (this.isOpen && !this.isPopout) {
+          this.close();
+        }
+      },
+    })).activate();
     document.addEventListener('keydown', this.keydownHandler);
     const dialog = this.backdrop?.querySelector<HTMLElement>('.pynbody-tk-card') ?? this.backdrop;
     if (dialog) {
@@ -750,13 +762,15 @@ export class PynbodyToolkitModal {
     void this.fetchBridgeStatus();
     void this.realToolsBar?.refreshEnvStatus();
     void this.runModel();
-      this._bindRovingTablists();
+    this._bindRovingTablists();
   }
 
   public close(): void {
     this._unbindRovingTablists();
-    this.focusTrap?.deactivate();
-    if (!this.isOpen) return;
+    if (!this.isOpen) {
+      this.focusTrap?.deactivate();
+      return;
+    }
     this.isOpen = false;
     this.pendingPresetId = null;
     if (this.fetchTimer !== null) {
@@ -771,7 +785,13 @@ export class PynbodyToolkitModal {
     document.removeEventListener('keydown', this.keydownHandler);
     this.backdrop?.classList.remove('open');
     this.backdrop?.setAttribute('aria-hidden', 'true');
-    if (this.previouslyFocused && document.contains(this.previouslyFocused)) {
+    if (this.focusTrap) {
+      this.focusTrap.deactivate();
+    } else if (
+      this.previouslyFocused &&
+      this.previouslyFocused !== document.body &&
+      document.contains(this.previouslyFocused)
+    ) {
       this.previouslyFocused.focus();
     }
     this.previouslyFocused = null;
@@ -828,6 +848,12 @@ export class PynbodyToolkitModal {
             </div>
 
             <div class="pynbody-tk-field">
+              <label for="pynbody-target" class="pynbody-tk-field-row">Target Label</label>
+              <input id="pynbody-target" type="text" class="pynbody-tk-input" data-ctrl="target_name"
+                aria-label="Human-readable simulation target label" value="NIHAO g8.26e11 Milky Way Analog" />
+            </div>
+
+            <div class="pynbody-tk-field">
               <label for="pynbody-format" class="pynbody-tk-field-row">Snapshot Format</label>
               <select id="pynbody-format" class="pynbody-tk-select" data-ctrl="sim_format">
                 <option value="tipsy">Tipsy / ChaNGa / GASOLINE2</option>
@@ -838,12 +864,33 @@ export class PynbodyToolkitModal {
             </div>
 
             <div class="pynbody-tk-field">
+              <label for="pynbody-snap-path" class="pynbody-tk-field-row">Snapshot Path</label>
+              <input id="pynbody-snap-path" type="text" class="pynbody-tk-input" data-ctrl="snapshot_path"
+                aria-label="Relative simulation snapshot path" value="snapshots/g8.26e11.01024" />
+            </div>
+
+            <div class="pynbody-tk-field">
+              <label for="pynbody-halo-id" class="pynbody-tk-field-row">Halo Catalog ID</label>
+              <input id="pynbody-halo-id" type="number" class="pynbody-tk-input" data-ctrl="halo_id"
+                aria-label="Halo catalog ID" min="0" max="10000000" step="1" value="1" />
+            </div>
+
+            <div class="pynbody-tk-field">
               <label for="pynbody-align" class="pynbody-tk-field-row">Alignment Frame</label>
               <select id="pynbody-align" class="pynbody-tk-select" data-ctrl="alignment">
                 <option value="face_on">Face-On (L along +z)</option>
                 <option value="edge_on">Edge-On (L along +y)</option>
                 <option value="principal_axes">Principal Inertia Axes</option>
               </select>
+            </div>
+
+            <div class="pynbody-tk-field">
+              <div class="pynbody-tk-field-row">
+                <label for="pynbody-align-r">Alignment Radius R<sub>align</sub> (kpc)</label>
+                <span class="pynbody-tk-field-val" data-val="align_radius_kpc">10.0</span>
+              </div>
+              <input id="pynbody-align-r" type="range" class="pynbody-tk-range" data-ctrl="align_radius_kpc"
+                aria-label="Angular momentum alignment radius in kiloparsecs" min="1" max="50" step="0.5" value="10.0" />
             </div>
 
             <div class="pynbody-tk-field">
@@ -893,6 +940,15 @@ export class PynbodyToolkitModal {
 
             <div class="pynbody-tk-field">
               <div class="pynbody-tk-field-row">
+                <label for="pynbody-ab">Bulge Scale Radius a<sub>b</sub> (kpc)</label>
+                <span class="pynbody-tk-field-val" data-val="bulge_scale_kpc">0.90</span>
+              </div>
+              <input id="pynbody-ab" type="range" class="pynbody-tk-range" data-ctrl="bulge_scale_kpc"
+                aria-label="Hernquist bulge scale radius in kiloparsecs" min="0.2" max="8.0" step="0.05" value="0.90" />
+            </div>
+
+            <div class="pynbody-tk-field">
+              <div class="pynbody-tk-field-row">
                 <label for="pynbody-fgas">Cold Gas Fraction f<sub>gas</sub></label>
                 <span class="pynbody-tk-field-val" data-val="gas_fraction">0.14</span>
               </div>
@@ -911,6 +967,48 @@ export class PynbodyToolkitModal {
 
             <div class="pynbody-tk-field">
               <div class="pynbody-tk-field-row">
+                <label for="pynbody-spin">Halo Spin &lambda;&prime;</label>
+                <span class="pynbody-tk-field-val" data-val="spin_lambda">0.042</span>
+              </div>
+              <input id="pynbody-spin" type="range" class="pynbody-tk-range" data-ctrl="spin_lambda"
+                aria-label="Bullock halo spin parameter lambda prime" min="0.005" max="0.15" step="0.005" value="0.042" />
+            </div>
+
+            <div class="pynbody-tk-field">
+              <div class="pynbody-tk-field-row">
+                <label for="pynbody-nbins">Radial Profile Bins</label>
+                <span class="pynbody-tk-field-val" data-val="n_radial_bins">40</span>
+              </div>
+              <input id="pynbody-nbins" type="range" class="pynbody-tk-range" data-ctrl="n_radial_bins"
+                aria-label="Number of logarithmic radial profile bins" min="16" max="80" step="2" value="40" />
+            </div>
+
+            <div class="pynbody-tk-field">
+              <div class="pynbody-tk-field-row">
+                <label for="pynbody-rmax">Max Radius R<sub>max</sub> (kpc)</label>
+                <span class="pynbody-tk-field-val" data-val="r_max_kpc">35.0</span>
+              </div>
+              <input id="pynbody-rmax" type="range" class="pynbody-tk-range" data-ctrl="r_max_kpc"
+                aria-label="Maximum radial profile extent in kiloparsecs" min="5" max="300" step="1" value="35" />
+            </div>
+
+            <div class="pynbody-tk-field">
+              <label for="pynbody-tangos-db" class="pynbody-tk-field-row">Tangos DB Name</label>
+              <input id="pynbody-tangos-db" type="text" class="pynbody-tk-input" data-ctrl="tangos_db_name"
+                aria-label="Tangos SQLite database identifier" value="nihao_mw.db" />
+            </div>
+
+            <div class="pynbody-tk-field">
+              <div class="pynbody-tk-field-row">
+                <label for="pynbody-tree-steps">Merger Tree Steps</label>
+                <span class="pynbody-tk-field-val" data-val="n_tree_steps">20</span>
+              </div>
+              <input id="pynbody-tree-steps" type="range" class="pynbody-tk-range" data-ctrl="n_tree_steps"
+                aria-label="Number of Tangos merger-tree progenitor steps" min="8" max="32" step="1" value="20" />
+            </div>
+
+            <div class="pynbody-tk-field">
+              <div class="pynbody-tk-field-row">
                 <label for="pynbody-z">Snapshot Redshift z</label>
                 <span class="pynbody-tk-field-val" data-val="redshift">0.00</span>
               </div>
@@ -924,7 +1022,7 @@ export class PynbodyToolkitModal {
                 <span class="pynbody-tk-field-val" data-val="major_merger_z">1.40</span>
               </div>
               <input id="pynbody-mergerz" type="range" class="pynbody-tk-range" data-ctrl="major_merger_z"
-                aria-label="Redshift of last major merger" min="0.0" max="3.5" step="0.1" value="1.4" />
+                aria-label="Redshift of last major merger" min="0.0" max="6.0" step="0.1" value="1.4" />
             </div>
           </aside>
 
@@ -957,21 +1055,21 @@ export class PynbodyToolkitModal {
             </section>
 
             <div class="pynbody-tk-tablist" role="tablist" aria-label="pynbody and Tangos Analysis Views">
-              <button type="button" role="tab" class="pynbody-tk-tab" data-tab="profiles" aria-selected="true">
+              <button type="button" role="tab" id="pynbody-tab-profiles" class="pynbody-tk-tab active" data-tab="profiles" aria-selected="true" aria-controls="pynbody-panel-profiles" tabindex="0">
                 Rotation &amp; Toomre Q
               </button>
-              <button type="button" role="tab" class="pynbody-tk-tab" data-tab="circularity" aria-selected="false">
+              <button type="button" role="tab" id="pynbody-tab-circularity" class="pynbody-tk-tab" data-tab="circularity" aria-selected="false" aria-controls="pynbody-panel-circularity" tabindex="-1">
                 Circularity &amp; Alignment
               </button>
-              <button type="button" role="tab" class="pynbody-tk-tab" data-tab="tangos" aria-selected="false">
+              <button type="button" role="tab" id="pynbody-tab-tangos" class="pynbody-tk-tab" data-tab="tangos" aria-selected="false" aria-controls="pynbody-panel-tangos" tabindex="-1">
                 Tangos Merger Tree
               </button>
-              <button type="button" role="tab" class="pynbody-tk-tab" data-tab="export" aria-selected="false">
+              <button type="button" role="tab" id="pynbody-tab-export" class="pynbody-tk-tab" data-tab="export" aria-selected="false" aria-controls="pynbody-panel-export" tabindex="-1">
                 Python &amp; BibTeX
               </button>
             </div>
 
-            <div class="pynbody-tk-panel" data-panel="profiles" role="tabpanel">
+            <div id="pynbody-panel-profiles" class="pynbody-tk-panel" data-panel="profiles" role="tabpanel" aria-labelledby="pynbody-tab-profiles" tabindex="0">
               <div class="pynbody-tk-canvas-grid">
                 <div class="pynbody-tk-canvas-box">
                   <div class="pynbody-tk-canvas-title">Multi-Component Rotation Curve v_circ(r)</div>
@@ -984,7 +1082,7 @@ export class PynbodyToolkitModal {
               </div>
             </div>
 
-            <div class="pynbody-tk-panel" data-panel="circularity" role="tabpanel" hidden>
+            <div id="pynbody-panel-circularity" class="pynbody-tk-panel" data-panel="circularity" role="tabpanel" aria-labelledby="pynbody-tab-circularity" tabindex="0" hidden>
               <div class="pynbody-tk-canvas-grid">
                 <div class="pynbody-tk-canvas-box">
                   <div class="pynbody-tk-canvas-title">Stellar Circularity Distribution P(j_z / j_circ)</div>
@@ -997,7 +1095,7 @@ export class PynbodyToolkitModal {
               </div>
             </div>
 
-            <div class="pynbody-tk-panel" data-panel="tangos" role="tabpanel" hidden>
+            <div id="pynbody-panel-tangos" class="pynbody-tk-panel" data-panel="tangos" role="tabpanel" aria-labelledby="pynbody-tab-tangos" tabindex="0" hidden>
               <div class="pynbody-tk-canvas-grid">
                 <div class="pynbody-tk-canvas-box">
                   <div class="pynbody-tk-canvas-title">Tangos Progenitor Mass Assembly (M200, Mstar, MBH)</div>
@@ -1010,14 +1108,14 @@ export class PynbodyToolkitModal {
               </div>
             </div>
 
-            <div class="pynbody-tk-panel" data-panel="export" role="tabpanel" hidden>
+            <div id="pynbody-panel-export" class="pynbody-tk-panel" data-panel="export" role="tabpanel" aria-labelledby="pynbody-tab-export" tabindex="0" hidden>
               <div class="pynbody-tk-canvas-box">
                 <div class="pynbody-tk-canvas-title">run_pynbody_tangos.py</div>
-                <pre class="pynbody-tk-code" data-slot="python-code"></pre>
+                <pre class="pynbody-tk-code" data-slot="python-code" tabindex="0"></pre>
               </div>
               <div class="pynbody-tk-canvas-box">
                 <div class="pynbody-tk-canvas-title">BibTeX Citations (Pontzen+13, Pontzen &amp; Tremmel 2018)</div>
-                <pre class="pynbody-tk-code" data-slot="bibtex-code"></pre>
+                <pre class="pynbody-tk-code" data-slot="bibtex-code" tabindex="0"></pre>
               </div>
             </div>
 
@@ -1042,14 +1140,31 @@ export class PynbodyToolkitModal {
         upstreamLabel: 'pynbody + tangos',
         acceptExtensions: ['.hdf5', '.h5', '.std', '.tipsy', '.csv', '.tsv', '.txt', '.dat', '.json'],
         uploadHint: 'HDF5 / Tipsy / Particle CSV',
-        getParams: () => ({
-          preset: this.activePresetId,
-          alignment: this.params.alignment,
-          n_bins: 16,
-          log10_m200: this.params.log_m200_msun,
-          concentration: this.params.concentration,
-          r200_kpc: this.lastResponse?.r200_kpc ?? 200.0,
-        }),
+        getParams: () => {
+          this.readControlsIntoParams();
+          return {
+            preset: this.activePresetId,
+            sim_format: this.params.sim_format,
+            halo_id: this.params.halo_id,
+            alignment: this.params.alignment,
+            align_radius_kpc: this.params.align_radius_kpc,
+            n_bins: this.params.n_radial_bins,
+            log10_m200: this.params.log_m200_msun,
+            concentration: this.params.concentration,
+            log10_mstar: this.params.log_mstar_msun,
+            bulge_fraction: this.params.bulge_fraction,
+            disk_scale_kpc: this.params.disk_scale_kpc,
+            bulge_scale_kpc: this.params.bulge_scale_kpc,
+            gas_fraction: this.params.gas_fraction,
+            sigma_gas_kms: this.params.sigma_gas_kms,
+            spin_lambda: this.params.spin_lambda,
+            redshift: this.params.redshift,
+            r_max_kpc: this.params.r_max_kpc,
+            r200_kpc: this.lastResponse?.r200_kpc ?? 200.0,
+            n_tree_steps: this.params.n_tree_steps,
+            major_merger_z: this.params.major_merger_z,
+          };
+        },
         getScriptExport: () =>
           this.lastResponse
             ? { filename: 'run_pynbody_tangos.py', content: this.lastResponse.run_pynbody_tangos_py }
@@ -1155,9 +1270,8 @@ export class PynbodyToolkitModal {
   private switchTab(tab: ActiveTab): void {
     this.activeTab = tab;
     if (!this.backdrop) return;
-    this.backdrop.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
-      btn.setAttribute('aria-selected', String(btn.dataset.tab === tab));
-    });
+    const tabs = Array.from(this.backdrop.querySelectorAll<HTMLButtonElement>('[data-tab]'));
+    syncRovingTablistState(tabs, (btn) => btn.dataset.tab === tab);
     this.backdrop.querySelectorAll<HTMLElement>('[data-panel]').forEach((panel) => {
       panel.hidden = panel.dataset.panel !== tab;
     });
@@ -1177,21 +1291,32 @@ export class PynbodyToolkitModal {
 
   private syncControlsFromParams(): void {
     if (!this.backdrop) return;
+    const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
     const setVal = (ctrl: string, val: string) => {
       const el = this.backdrop?.querySelector<HTMLInputElement | HTMLSelectElement>(`[data-ctrl="${ctrl}"]`);
-      if (el) el.value = val;
+      if (el && el !== activeEl) el.value = val;
       const readout = this.backdrop?.querySelector<HTMLElement>(`[data-val="${ctrl}"]`);
       if (readout) readout.textContent = val;
     };
+    setVal('target_name', this.params.target_name);
     setVal('sim_format', this.params.sim_format);
+    setVal('snapshot_path', this.params.snapshot_path);
+    setVal('halo_id', String(this.params.halo_id));
     setVal('alignment', this.params.alignment);
+    setVal('align_radius_kpc', this.params.align_radius_kpc.toFixed(1));
     setVal('log_m200_msun', this.params.log_m200_msun.toFixed(2));
     setVal('concentration', this.params.concentration.toFixed(1));
     setVal('log_mstar_msun', this.params.log_mstar_msun.toFixed(2));
     setVal('bulge_fraction', this.params.bulge_fraction.toFixed(2));
     setVal('disk_scale_kpc', this.params.disk_scale_kpc.toFixed(1));
+    setVal('bulge_scale_kpc', this.params.bulge_scale_kpc.toFixed(2));
     setVal('gas_fraction', this.params.gas_fraction.toFixed(2));
     setVal('sigma_gas_kms', this.params.sigma_gas_kms.toFixed(1));
+    setVal('spin_lambda', this.params.spin_lambda.toFixed(3));
+    setVal('n_radial_bins', String(this.params.n_radial_bins));
+    setVal('r_max_kpc', this.params.r_max_kpc.toFixed(1));
+    setVal('tangos_db_name', this.params.tangos_db_name);
+    setVal('n_tree_steps', String(this.params.n_tree_steps));
     setVal('redshift', this.params.redshift.toFixed(2));
     setVal('major_merger_z', this.params.major_merger_z === null ? '0.0' : this.params.major_merger_z.toFixed(2));
 
@@ -1211,16 +1336,31 @@ export class PynbodyToolkitModal {
       const el = this.backdrop?.querySelector<HTMLSelectElement>(`[data-ctrl="${ctrl}"]`);
       return el?.value || fallback;
     };
+    const txt = (ctrl: string, fallback: string): string => {
+      const el = this.backdrop?.querySelector<HTMLInputElement>(`[data-ctrl="${ctrl}"]`);
+      const val = el?.value?.trim() ?? '';
+      return val.length > 0 ? val : fallback;
+    };
 
+    this.params.target_name = txt('target_name', DEFAULT_PYNBODY_PARAMS.target_name);
     this.params.sim_format = sel('sim_format', 'tipsy') as SimulationFormat;
+    this.params.snapshot_path = txt('snapshot_path', DEFAULT_PYNBODY_PARAMS.snapshot_path);
+    this.params.halo_id = Math.max(0, Math.round(num('halo_id', 1)));
     this.params.alignment = sel('alignment', 'face_on') as AlignmentMode;
+    this.params.align_radius_kpc = num('align_radius_kpc', 10.0);
     this.params.log_m200_msun = num('log_m200_msun', 12.08);
     this.params.concentration = num('concentration', 10.5);
     this.params.log_mstar_msun = num('log_mstar_msun', 10.74);
     this.params.bulge_fraction = num('bulge_fraction', 0.22);
     this.params.disk_scale_kpc = num('disk_scale_kpc', 3.4);
+    this.params.bulge_scale_kpc = num('bulge_scale_kpc', 0.9);
     this.params.gas_fraction = num('gas_fraction', 0.14);
     this.params.sigma_gas_kms = num('sigma_gas_kms', 14.0);
+    this.params.spin_lambda = num('spin_lambda', 0.042);
+    this.params.n_radial_bins = Math.min(80, Math.max(16, Math.round(num('n_radial_bins', 40))));
+    this.params.r_max_kpc = num('r_max_kpc', 35.0);
+    this.params.tangos_db_name = txt('tangos_db_name', DEFAULT_PYNBODY_PARAMS.tangos_db_name);
+    this.params.n_tree_steps = Math.min(32, Math.max(8, Math.round(num('n_tree_steps', 20))));
     this.params.redshift = num('redshift', 0.0);
     const mz = num('major_merger_z', 1.4);
     this.params.major_merger_z = mz > this.params.redshift + 0.08 ? mz : null;
@@ -1470,12 +1610,20 @@ export class PynbodyToolkitModal {
       yMax: number;
       xDigits?: number;
       yDigits?: number;
+      rightAxis?: {
+        label: string;
+        yMin: number;
+        yMax: number;
+        yDigits?: number;
+        color?: string;
+      };
     },
   ): { x0: number; y0: number; pw: number; ph: number } {
     const pal = this.getCanvasPalette();
     const x0 = 56;
     const y0 = 18;
-    const pw = w - x0 - 18;
+    const rightPad = domain?.rightAxis ? 54 : 18;
+    const pw = w - x0 - rightPad;
     const ph = h - y0 - 44;
     ctx.strokeStyle = pal.axis;
     ctx.lineWidth = 1;
@@ -1521,6 +1669,20 @@ export class PynbodyToolkitModal {
         ctx.textAlign = 'right';
         ctx.textBaseline = 'middle';
         ctx.fillText(yv.toFixed(yd), x0 - 7, y);
+
+        if (domain.rightAxis) {
+          const ryd = domain.rightAxis.yDigits ?? 1;
+          const ryv = domain.rightAxis.yMin + f * (domain.rightAxis.yMax - domain.rightAxis.yMin);
+          ctx.strokeStyle = pal.axis;
+          ctx.beginPath();
+          ctx.moveTo(x0 + pw, y);
+          ctx.lineTo(x0 + pw + 4, y);
+          ctx.stroke();
+          ctx.fillStyle = domain.rightAxis.color ?? pal.muted;
+          ctx.textAlign = 'left';
+          ctx.textBaseline = 'middle';
+          ctx.fillText(ryv.toFixed(ryd), x0 + pw + 7, y);
+        }
       }
     }
 
@@ -1535,7 +1697,47 @@ export class PynbodyToolkitModal {
     ctx.rotate(-Math.PI / 2);
     ctx.fillText(yLabel, 0, 0);
     ctx.restore();
+
+    if (domain?.rightAxis) {
+      ctx.save();
+      ctx.fillStyle = domain.rightAxis.color ?? pal.text;
+      ctx.font = `10.5px ${UI_SANS}`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'alphabetic';
+      ctx.translate(w - 11, y0 + ph / 2);
+      ctx.rotate(Math.PI / 2);
+      ctx.fillText(domain.rightAxis.label, 0, 0);
+      ctx.restore();
+    }
     return { x0, y0, pw, ph };
+  }
+
+  private drawWrappedLegend(
+    ctx: CanvasRenderingContext2D,
+    items: ReadonlyArray<{ label: string; color: string }>,
+    x0: number,
+    y0: number,
+    pw: number,
+  ): void {
+    ctx.font = `10.5px ${UI_MONO}`;
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'alphabetic';
+    let lx = x0 + 8;
+    let ly = y0 + 14;
+    const maxX = x0 + pw - 6;
+    const rowHeight = 13;
+    for (const item of items) {
+      const measured =
+        typeof ctx.measureText === 'function' ? ctx.measureText(item.label).width : item.label.length * 6.5;
+      const itemW = Math.max(measured, item.label.length * 6.0) + 12;
+      if (lx > x0 + 8 && lx + itemW > maxX) {
+        lx = x0 + 8;
+        ly += rowHeight;
+      }
+      ctx.fillStyle = item.color;
+      ctx.fillText(item.label, lx, ly);
+      lx += itemW;
+    }
   }
 
   private drawRotationCurve(pts: RadialProfilePoint[]): void {
@@ -1577,13 +1779,7 @@ export class PynbodyToolkitModal {
       ctx.stroke();
     }
 
-    ctx.font = `10.5px ${UI_MONO}`;
-    ctx.textAlign = 'left';
-    series.forEach((s, idx) => {
-      const lx = x0 + 10 + idx * 66;
-      ctx.fillStyle = s.color;
-      ctx.fillText(s.label, lx, y0 + 14);
-    });
+    this.drawWrappedLegend(ctx, series, x0, y0, pw);
   }
 
   private drawToomreAndSfr(pts: RadialProfilePoint[]): void {
@@ -1593,6 +1789,11 @@ export class PynbodyToolkitModal {
     const pal = this.getCanvasPalette();
     const rMax = Math.max(...pts.map((p) => p.r_kpc), 1);
     const qMax = 12.0;
+    const logSfrVals = pts.map((p) => Math.log10(Math.max(p.sigma_sfr_msun_yr_kpc2, 1e-8)));
+    const sfrMin = Math.floor(Math.min(...logSfrVals, -4.5));
+    const sfrMax = Math.ceil(Math.max(...logSfrVals, -0.5));
+    const sfrSpan = Math.max(1.0, sfrMax - sfrMin);
+
     const { x0, y0, pw, ph } = this.drawAxes(ctx, w, h, 'Radius r (kpc)', 'Toomre Q', {
       xMin: 0,
       xMax: rMax,
@@ -1600,9 +1801,18 @@ export class PynbodyToolkitModal {
       yMax: qMax,
       xDigits: 0,
       yDigits: 0,
+      rightAxis: {
+        label: 'log\u2081\u2080(\u03a3SFR / M\u2609 yr\u207b\u00b9 kpc\u207b\u00b2)',
+        yMin: sfrMin,
+        yMax: sfrMin + sfrSpan,
+        yDigits: 1,
+        color: pal.amber,
+      },
     });
     const mapX = (r: number) => x0 + (r / rMax) * pw;
     const mapY = (q: number) => y0 + ph - (Math.min(q, qMax) / qMax) * ph;
+    const mapSfrY = (logSfr: number) =>
+      y0 + ph - (Math.min(Math.max(logSfr, sfrMin), sfrMin + sfrSpan) - sfrMin) / sfrSpan * ph;
 
     // Q = 1 stability threshold line
     const yOne = mapY(1.0);
@@ -1614,30 +1824,37 @@ export class PynbodyToolkitModal {
     ctx.stroke();
     ctx.setLineDash([]);
 
-    const drawCurve = (color: string, fn: (p: RadialProfilePoint) => number) => {
+    const drawCurve = (color: string, fn: (p: RadialProfilePoint) => number, yMapper: (v: number) => number, dashed = false) => {
       ctx.beginPath();
       ctx.strokeStyle = color;
       ctx.lineWidth = 2;
+      if (dashed) ctx.setLineDash([5, 3]);
       pts.forEach((p, idx) => {
         const x = mapX(p.r_kpc);
-        const y = mapY(fn(p));
+        const y = yMapper(fn(p));
         if (idx === 0) ctx.moveTo(x, y);
         else ctx.lineTo(x, y);
       });
       ctx.stroke();
+      if (dashed) ctx.setLineDash([]);
     };
 
-    drawCurve(pal.cyan, (p) => p.toomre_q_eff);
-    drawCurve(pal.purple, (p) => p.toomre_q_gas);
+    drawCurve(pal.cyan, (p) => p.toomre_q_eff, mapY);
+    drawCurve(pal.purple, (p) => p.toomre_q_gas, mapY);
+    drawCurve(pal.amber, (p) => Math.log10(Math.max(p.sigma_sfr_msun_yr_kpc2, 1e-8)), mapSfrY, true);
 
-    ctx.font = `10.5px ${UI_MONO}`;
-    ctx.textAlign = 'left';
-    ctx.fillStyle = pal.cyan;
-    ctx.fillText('Qeff', x0 + 10, y0 + 14);
-    ctx.fillStyle = pal.purple;
-    ctx.fillText('Qgas', x0 + 62, y0 + 14);
-    ctx.fillStyle = pal.danger;
-    ctx.fillText('Q = 1 unstable', x0 + 118, y0 + 14);
+    this.drawWrappedLegend(
+      ctx,
+      [
+        { label: 'Qeff', color: pal.cyan },
+        { label: 'Qgas', color: pal.purple },
+        { label: 'log\u2081\u2080 \u03a3SFR', color: pal.amber },
+        { label: 'Q = 1 unstable', color: pal.danger },
+      ],
+      x0,
+      y0,
+      pw,
+    );
   }
 
   private drawCircularity(circ: CircularitySummary): void {
@@ -1689,12 +1906,7 @@ export class PynbodyToolkitModal {
       ctx.stroke();
     }
 
-    ctx.font = `10.5px ${UI_MONO}`;
-    ctx.textAlign = 'left';
-    curves.forEach((c, idx) => {
-      ctx.fillStyle = c.color;
-      ctx.fillText(c.label, x0 + 8 + idx * 78, y0 + 14);
-    });
+    this.drawWrappedLegend(ctx, curves, x0, y0, pw);
   }
 
   private drawTangosMass(track: TangosTrackPoint[]): void {
@@ -1749,12 +1961,7 @@ export class PynbodyToolkitModal {
       ctx.stroke();
     }
 
-    ctx.font = `10.5px ${UI_MONO}`;
-    ctx.textAlign = 'left';
-    curves.forEach((c, idx) => {
-      ctx.fillStyle = c.color;
-      ctx.fillText(c.label, x0 + 10 + idx * 62, y0 + 14);
-    });
+    this.drawWrappedLegend(ctx, curves, x0, y0, pw);
   }
 
   private drawTangosDt(track: TangosTrackPoint[]): void {
@@ -1764,6 +1971,11 @@ export class PynbodyToolkitModal {
     const pal = this.getCanvasPalette();
     const tMin = track[0].cosmic_time_gyr;
     const tMax = Math.max(track[track.length - 1].cosmic_time_gyr, tMin + 0.5);
+    const ssfrVals = track.map((p) => p.log_ssfr_inv_yr).filter((v) => Number.isFinite(v));
+    const ssfrMin = ssfrVals.length ? Math.floor(Math.min(...ssfrVals, -12.5)) : -13;
+    const ssfrMax = ssfrVals.length ? Math.ceil(Math.max(...ssfrVals, -8.5)) : -8;
+    const ssfrSpan = Math.max(1.0, ssfrMax - ssfrMin);
+
     const { x0, y0, pw, ph } = this.drawAxes(ctx, w, h, 'Cosmic Time (Gyr)', 'Disk Fraction D/T', {
       xMin: tMin,
       xMax: tMax,
@@ -1771,9 +1983,18 @@ export class PynbodyToolkitModal {
       yMax: 1,
       xDigits: 1,
       yDigits: 2,
+      rightAxis: {
+        label: 'log\u2081\u2080(sSFR / yr\u207b\u00b9)',
+        yMin: ssfrMin,
+        yMax: ssfrMin + ssfrSpan,
+        yDigits: 1,
+        color: pal.cyan,
+      },
     });
     const mapX = (t: number) => x0 + ((t - tMin) / (tMax - tMin)) * pw;
     const mapY = (dt: number) => y0 + ph - Math.min(Math.max(dt, 0), 1) * ph;
+    const mapSsfrY = (val: number) =>
+      y0 + ph - ((Math.min(Math.max(val, ssfrMin), ssfrMin + ssfrSpan) - ssfrMin) / ssfrSpan) * ph;
 
     ctx.beginPath();
     ctx.strokeStyle = pal.emerald;
@@ -1786,10 +2007,29 @@ export class PynbodyToolkitModal {
     });
     ctx.stroke();
 
-    ctx.font = `10.5px ${UI_MONO}`;
-    ctx.textAlign = 'left';
-    ctx.fillStyle = pal.emerald;
-    ctx.fillText('Kinematic D/T(t)', x0 + 10, y0 + 14);
+    ctx.beginPath();
+    ctx.strokeStyle = pal.cyan;
+    ctx.lineWidth = 1.9;
+    ctx.setLineDash([5, 3]);
+    track.forEach((p, idx) => {
+      const x = mapX(p.cosmic_time_gyr);
+      const y = mapSsfrY(p.log_ssfr_inv_yr);
+      if (idx === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+    ctx.setLineDash([]);
+
+    this.drawWrappedLegend(
+      ctx,
+      [
+        { label: 'Kinematic D/T(t)', color: pal.emerald },
+        { label: 'log\u2081\u2080 sSFR', color: pal.cyan },
+      ],
+      x0,
+      y0,
+      pw,
+    );
   }
 
   private exportPython(): void {
