@@ -146,18 +146,28 @@ export function encodeTF(state, ctx = null) {
   if (state.win) t.push(`W${num(state.win[0])}_${num(state.win[1])}`);
   if (state.gmax && state.gmax !== GMAX_DEFAULT) t.push("G" + num(state.gmax));
   if (state.field) t.push("F" + state.field);
-  return t.join("~"); }
+  return t.length ? t.join("~") : "X"; }
 /* -> state, or null if s is not a valid encoding. ctx is needed for P tokens and supplies the default window. */
 export function decodeTF(s, ctx = null) {
   if (typeof s !== "string" || !s) return null;
   if (s[0] === "P") { const n = s.slice(1); return PRESETS.includes(n) && ctx ? preset(n, ctx) : null; }
   const st = {twoD: false, shade: 0, emis: "", gamma: 1, win: ctx ? [ctx.vmin, ctx.vmax] : null, gmax: GMAX_DEFAULT, bands: [], ramp: null};
   const F = x => { const v = Number(x); if (x === "" || !Number.isFinite(v)) throw 0; return v; };
-  const G = (p, i) => (p.length >= i + 2 ? [clamp01(F(p[i])), clamp01(F(p[i + 1]))] : null);
+  const G = (p, i) => {
+    if (p.length < i + 2) return null;
+    const a = clamp01(F(p[i])), b = clamp01(F(p[i + 1]));
+    return a <= b ? [a, b] : [b, a];
+  };
   try {
     for (const tok of s.split("~")) {
       const k = tok[0], p = tok.slice(1).split("_");
-      if (k === "R") { st.ramp = {lo: F(p[0]), hi: F(p[1]), a: clamp01(F(p[2]))}; const g = G(p, 3); if (g) st.ramp.g = g; }
+      if (k === "X" && tok.length === 1) continue;
+      else if (k === "R") {
+        let lo = F(p[0]), hi = F(p[1]);
+        if (lo > hi) [lo, hi] = [hi, lo];
+        st.ramp = {lo, hi, a: clamp01(F(p[2]))};
+        const g = G(p, 3); if (g) st.ramp.g = g;
+      }
       else if (k === "B") { if (st.bands.length >= MAX_BANDS) continue;
         if (!(p[3] === "m" || /^[0-9a-f]{6}$/i.test(p[3] || ""))) throw 0;
         const b = {c: F(p[0]), w: Math.max(W_MIN, Math.abs(F(p[1]))), a: clamp01(F(p[2])), rgb: p[3] === "m" ? null : [0, 2, 4].map(i => parseInt(p[3].slice(i, i + 2), 16))};
@@ -170,7 +180,78 @@ export function decodeTF(s, ctx = null) {
       else if (k === "F") { if (!/^[A-Za-z][A-Za-z0-9]*$/.test(p[0] || "")) throw 0; st.field = p[0]; }
       else throw 0; }
   } catch { return null; }
+  if (ctx && Number.isFinite(ctx.vmin) && Number.isFinite(ctx.vmax) && ctx.vmax > ctx.vmin) {
+    if (st.win) {
+      const lo = Math.max(ctx.vmin, Math.min(ctx.vmax, st.win[0]));
+      const hi = Math.max(ctx.vmin, Math.min(ctx.vmax, st.win[1]));
+      st.win = hi > lo ? [lo, hi] : [ctx.vmin, ctx.vmax];
+    }
+    if (st.ramp) {
+      const lo = Math.max(ctx.vmin, Math.min(ctx.vmax, st.ramp.lo));
+      const hi = Math.max(ctx.vmin, Math.min(ctx.vmax, st.ramp.hi));
+      st.ramp.lo = Math.min(lo, hi);
+      st.ramp.hi = Math.max(lo, hi);
+    }
+  }
   return st; }
+export function sanitizeTF(state, ctx = null) {
+  const hasCtx = Boolean(ctx && Number.isFinite(ctx.vmin) && Number.isFinite(ctx.vmax) && ctx.vmax > ctx.vmin);
+  const vmin = hasCtx ? ctx.vmin : -Infinity, vmax = hasCtx ? ctx.vmax : Infinity;
+  const clampV = x => Math.max(vmin, Math.min(vmax, x));
+  const fixG = g => {
+    if (!Array.isArray(g) || g.length < 2) return undefined;
+    const a = Number(g[0]), b = Number(g[1]);
+    if (!Number.isFinite(a) || !Number.isFinite(b)) return undefined;
+    const c0 = clamp01(a), c1 = clamp01(b);
+    return c0 <= c1 ? [c0, c1] : [c1, c0];
+  };
+  let win = hasCtx ? [ctx.vmin, ctx.vmax] : [-6, 0];
+  if (Array.isArray(state?.win) && state.win.length >= 2 && Number.isFinite(+state.win[0]) && Number.isFinite(+state.win[1])) {
+    let w0 = +state.win[0], w1 = +state.win[1];
+    if (w0 > w1) [w0, w1] = [w1, w0];
+    if (hasCtx) { w0 = clampV(w0); w1 = clampV(w1); }
+    const minW = hasCtx ? Math.min(0.05, vmax - vmin) : 0.05;
+    if (w1 - w0 < minW) {
+      w1 = hasCtx ? Math.min(vmax, w0 + minW) : w0 + minW;
+      if (w1 - w0 < minW && hasCtx) w0 = Math.max(vmin, w1 - minW);
+    }
+    win = w1 > w0 ? [w0, w1] : (hasCtx ? [ctx.vmin, ctx.vmax] : [w0, w0 + 0.1]);
+  }
+  let ramp = null;
+  if (state?.ramp && typeof state.ramp === "object") {
+    let lo = Number.isFinite(+state.ramp.lo) ? +state.ramp.lo : win[0];
+    let hi = Number.isFinite(+state.ramp.hi) ? +state.ramp.hi : win[1];
+    if (lo > hi) [lo, hi] = [hi, lo];
+    if (hasCtx) { lo = clampV(lo); hi = clampV(hi); }
+    const minR = hasCtx ? Math.min(0.05, vmax - vmin) : 0.05;
+    if (hi - lo < minR) {
+      hi = hasCtx ? Math.min(vmax, lo + minR) : lo + minR;
+      if (hi - lo < minR && hasCtx) lo = Math.max(vmin, hi - minR);
+    }
+    const g = fixG(state.ramp.g);
+    ramp = {lo, hi, a: clamp01(Number.isFinite(+state.ramp.a) ? +state.ramp.a : 1), ...(g ? {g} : {})};
+  }
+  const bands = Array.isArray(state?.bands) ? state.bands.slice(0, MAX_BANDS).map(b => {
+    const c = Number.isFinite(+b?.c) ? +b.c : (win[0] + win[1]) * 0.5;
+    const w = Math.max(W_MIN, Number.isFinite(+b?.w) ? Math.abs(+b.w) : 0.1);
+    const a = clamp01(Number.isFinite(+b?.a) ? +b.a : 0.8);
+    const rgb = Array.isArray(b?.rgb) && b.rgb.length >= 3 && b.rgb.slice(0, 3).every(n => Number.isFinite(+n))
+      ? b.rgb.slice(0, 3).map(n => Math.max(0, Math.min(255, Math.round(+n)))) : null;
+    const g = fixG(b?.g);
+    return {c, w, a, rgb, ...(g ? {g} : {})};
+  }) : [];
+  return {
+    ...state,
+    twoD: Boolean(state?.twoD),
+    shade: clamp01(Number.isFinite(+state?.shade) ? +state.shade : 0),
+    emis: typeof state?.emis === "string" ? state.emis : "",
+    gamma: Math.max(0, Math.min(4, Number.isFinite(+state?.gamma) ? +state.gamma : 1)),
+    gmax: Number.isFinite(+state?.gmax) && +state.gmax > 0 ? +state.gmax : GMAX_DEFAULT,
+    win,
+    ramp,
+    bands,
+  };
+}
 function sameState(a, b) { return encodeTF({...a, preset: null}) === encodeTF({...b, preset: null}); }
 
 /* ---- histograms of a loaded u8 log cube (q 0 = empty, q 1..255 -> log v = vmin + (q − 1)(vmax − vmin)/254) ----
@@ -179,7 +260,7 @@ function sameState(a, b) { return encodeTF({...a, preset: null}) === encodeTF({.
 export function histogram(cube, vmin, vmax, win = [vmin, vmax], bins = 128, stride = 1) {
   const qc = new Float64Array(256);
   for (let i = 0; i < cube.length; i += stride) qc[cube[i]]++;
-  const counts = new Float64Array(bins), s = (vmax - vmin) / 254, ws = win[1] - win[0];
+  const counts = new Float64Array(bins), s = (vmax - vmin) / 254, ws = Math.max(win[1] - win[0], 1e-9);
   for (let q = 1; q < 256; q++) { if (!qc[q]) continue; const v = vmin + (q - 1) * s, x = (v - win[0]) / ws;
     if (x < 0 || x > 1) continue; counts[Math.min(bins - 1, Math.floor(x * bins))] += qc[q]; }
   return {counts, logc: normLog(counts)}; }
@@ -197,13 +278,13 @@ export function gradAt(cube, n, vmin, vmax, x, y, z) {
 /* 2D histogram (value × normalised gradient) for the 2D editor: counts[gb][vb] over win × [0, gmax], logc as above;
    p99 = the 99th percentile of |∇ log v| (a suggested gmax). stride subsamples along each axis. */
 export function histogram2D(cube, n, vmin, vmax, win = [vmin, vmax], gmax = GMAX_DEFAULT, vbins = 128, gbins = 32, stride = 2) {
-  const counts = new Float64Array(vbins * gbins), s = (vmax - vmin) / 254, ws = win[1] - win[0], gh = new Float64Array(1024);
+  const counts = new Float64Array(vbins * gbins), s = (vmax - vmin) / 254, ws = Math.max(win[1] - win[0], 1e-9), gm = Math.max(gmax, 1e-9), gh = new Float64Array(1024);
   let ng = 0;
   for (let z = 1; z < n - 1; z += stride) for (let y = 1; y < n - 1; y += stride) for (let x = 1; x < n - 1; x += stride) {
     const g = gradAt(cube, n, vmin, vmax, x, y, z); if (g < 0) continue;
     gh[Math.min(1023, Math.floor(g / 4 * 1024))]++; ng++;          /* percentile table over 0..4 dex/voxel */
     const v = vmin + (cube[(z * n + y) * n + x] - 1) * s, xv = (v - win[0]) / ws; if (xv < 0 || xv > 1) continue;
-    const vb = Math.min(vbins - 1, Math.floor(xv * vbins)), gb = Math.min(gbins - 1, Math.floor(Math.min(g / gmax, 1) * gbins));
+    const vb = Math.min(vbins - 1, Math.floor(xv * vbins)), gb = Math.min(gbins - 1, Math.floor(Math.min(g / gm, 1) * gbins));
     counts[gb * vbins + vb]++; }
   let p99 = 0, acc = 0; for (let i = 0; i < 1024; i++) { acc += gh[i]; if (acc >= 0.99 * ng) { p99 = (i + 1) / 1024 * 4; break; } }
   return {counts, logc: normLog(counts), vbins, gbins, p99}; }

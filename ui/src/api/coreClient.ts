@@ -2745,6 +2745,7 @@ export async function castSightlineRay(params: {
   rayEndpoints?: { p0: [number, number, number]; p1: [number, number, number] } | null;
   model?: 'c17-fg11' | 'c23-fg20';
   bypassLsf?: boolean;
+  zObs?: number;
   signal?: AbortSignal;
 }): Promise<CastSightlineResult> {
   const {
@@ -2758,6 +2759,7 @@ export async function castSightlineRay(params: {
     rayEndpoints,
     model,
     bypassLsf = false,
+    zObs,
     signal,
   } = params;
   const t0 = performance.now();
@@ -2857,6 +2859,12 @@ export async function castSightlineRay(params: {
           ...(!bypassLsf && controls.uvLsf && (controls.bandFilter === 'ALL' || controls.bandFilter === 'UV')
             ? { lsf: controls.uvLsf }
             : {}),
+          redshift:
+            typeof zObs === 'number' && Number.isFinite(zObs) && zObs > 0
+              ? zObs
+              : Number.isFinite(object.redshift) && object.redshift > 0
+                ? object.redshift
+                : 0,
           snr: controls.snr,
           noise_seed: 42,
           run_voigt_fit: false,
@@ -3153,6 +3161,24 @@ export interface VelocityXcorrResult {
   aligned: boolean;
 }
 
+function interpSortedLocal(xs: number[], ys: number[], x: number): number {
+  const n = xs.length;
+  if (n === 0) return 0;
+  if (x <= xs[0]) return ys[0];
+  if (x >= xs[n - 1]) return ys[n - 1];
+  let lo = 0;
+  let hi = n - 1;
+  while (hi - lo > 1) {
+    const mid = (lo + hi) >> 1;
+    if (xs[mid] <= x) lo = mid;
+    else hi = mid;
+  }
+  const span = xs[hi] - xs[lo];
+  if (span <= 0) return ys[lo];
+  const t = (x - xs[lo]) / span;
+  return ys[lo] + t * (ys[hi] - ys[lo]);
+}
+
 /**
  * Pure TypeScript fallback mirror of `cgs_core::kinematics::compute_velocity_xcorr`
  * used only when `POST /api/kinematics/xcorr` is unavailable (static/offline mode).
@@ -3163,30 +3189,78 @@ export function computeVelocityXcorrLocal(
   fluxB: ArrayLike<number>,
   maxLagKms = 250,
 ): VelocityXcorrResult {
-  const n = Math.min(velKms.length, fluxA.length, fluxB.length);
+  const nRaw = Math.min(velKms.length, fluxA.length, fluxB.length);
+  if (nRaw < 3) {
+    return { dv_peak_kms: 0, r_max: 0, fwhm_kms: 0, lags_kms: [], xi: [], aligned: false };
+  }
+
+  // Collect finite velocity samples and absorption decrements d(v) = max(0, 1 - F(v))
+  const samples: Array<[number, number, number]> = [];
+  for (let i = 0; i < nRaw; i++) {
+    const v = Number(velKms[i]);
+    if (!Number.isFinite(v)) continue;
+    const fa = Number.isFinite(fluxA[i]) ? Number(fluxA[i]) : 1;
+    const fb = Number.isFinite(fluxB[i]) ? Number(fluxB[i]) : 1;
+    samples.push([v, Math.max(0, 1 - fa), Math.max(0, 1 - fb)]);
+  }
+  const n = samples.length;
   if (n < 3) {
     return { dv_peak_kms: 0, r_max: 0, fwhm_kms: 0, lags_kms: [], xi: [], aligned: false };
   }
-  const v0 = Number(velKms[0]);
-  const v1 = Number(velKms[n - 1]);
-  const ascending = v1 >= v0;
-  const span = Math.abs(v1 - v0);
+
+  let ascending = true;
+  let descending = true;
+  for (let i = 1; i < n; i++) {
+    if (samples[i][0] < samples[i - 1][0]) ascending = false;
+    if (samples[i][0] > samples[i - 1][0]) descending = false;
+  }
+  if (!ascending) {
+    if (descending) {
+      samples.reverse();
+    } else {
+      samples.sort((a, b) => a[0] - b[0]);
+    }
+  }
+
+  const vStart = samples[0][0];
+  const vEnd = samples[n - 1][0];
+  const span = vEnd - vStart;
   if (!Number.isFinite(span) || span <= 1e-9) {
     return { dv_peak_kms: 0, r_max: 0, fwhm_kms: 0, lags_kms: [], xi: [], aligned: false };
   }
   const dv = span / (n - 1);
+
+  let uniform = true;
+  for (let i = 1; i < n; i++) {
+    const step = samples[i][0] - samples[i - 1][0];
+    if (step <= 0 || Math.abs(step - dv) > 0.01 * dv) {
+      uniform = false;
+      break;
+    }
+  }
+
   const da = new Float64Array(n);
   const db = new Float64Array(n);
   let meanAAll = 0;
   let meanBAll = 0;
-  for (let i = 0; i < n; i++) {
-    const idx = ascending ? i : n - 1 - i;
-    const fa = Number.isFinite(fluxA[idx]) ? Number(fluxA[idx]) : 1;
-    const fb = Number.isFinite(fluxB[idx]) ? Number(fluxB[idx]) : 1;
-    da[i] = Math.max(0, 1 - fa);
-    db[i] = Math.max(0, 1 - fb);
-    meanAAll += da[i];
-    meanBAll += db[i];
+  if (uniform) {
+    for (let i = 0; i < n; i++) {
+      da[i] = samples[i][1];
+      db[i] = samples[i][2];
+      meanAAll += da[i];
+      meanBAll += db[i];
+    }
+  } else {
+    const xs = samples.map((s) => s[0]);
+    const ya = samples.map((s) => s[1]);
+    const yb = samples.map((s) => s[2]);
+    for (let i = 0; i < n; i++) {
+      const v = vStart + i * dv;
+      da[i] = interpSortedLocal(xs, ya, v);
+      db[i] = interpSortedLocal(xs, yb, v);
+      meanAAll += da[i];
+      meanBAll += db[i];
+    }
   }
   meanAAll /= n;
   meanBAll /= n;
@@ -3267,26 +3341,38 @@ export function computeVelocityXcorrLocal(
   if (rMax > 1e-9 && xi.length >= 3) {
     const half = 0.5 * rMax;
     let vLeft = lags[0];
+    let leftCrossed = false;
     for (let i = bestIdx; i > 0; i--) {
       if (xi[i - 1] <= half) {
         const yHi = xi[i];
         const yLo = xi[i - 1];
         const frac = Math.abs(yHi - yLo) > 1e-12 ? Math.max(0, Math.min(1, (yHi - half) / (yHi - yLo))) : 0.5;
         vLeft = lags[i] - frac * (lags[i] - lags[i - 1]);
+        leftCrossed = true;
         break;
       }
     }
     let vRight = lags[xi.length - 1];
+    let rightCrossed = false;
     for (let j = bestIdx; j + 1 < xi.length; j++) {
       if (xi[j + 1] <= half) {
         const yHi = xi[j];
         const yLo = xi[j + 1];
         const frac = Math.abs(yHi - yLo) > 1e-12 ? Math.max(0, Math.min(1, (yHi - half) / (yHi - yLo))) : 0.5;
         vRight = lags[j] + frac * (lags[j + 1] - lags[j]);
+        rightCrossed = true;
         break;
       }
     }
-    fwhm = Math.max(0, vRight - vLeft);
+    if (leftCrossed && rightCrossed) {
+      fwhm = Math.max(0, vRight - vLeft);
+    } else if (leftCrossed) {
+      fwhm = Math.max(0, 2 * (dvPeak - vLeft));
+    } else if (rightCrossed) {
+      fwhm = Math.max(0, 2 * (vRight - dvPeak));
+    } else {
+      fwhm = 0;
+    }
   }
 
   return {

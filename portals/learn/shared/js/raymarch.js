@@ -6,6 +6,7 @@ void main() { vPos = position; gl_Position = projectionMatrix * modelViewMatrix 
 export const FRAG = `precision highp float; precision highp int; precision highp sampler3D;
 uniform sampler3D uGas0, uGas1, uGas2, uW0, uW1, uW2, uStar0, uStar1, uStar2;
 uniform vec3 uHalf; uniform float uN;
+uniform float uL1Half;
 uniform vec3 uGasHave, uWHave, uStarHave;
 uniform vec2 uGasRange, uWRange, uStarRange0, uStarRange1, uStarRange2;
 uniform float uMask0, uRedshift;
@@ -110,7 +111,7 @@ float velQ(vec3 v, vec3 p, vec3 d) {
 float qAt(vec3 t, int l) { return (l == 0 ? texture(uGas0, t).r : l == 1 ? texture(uGas1, t).r : texture(uGas2, t).r) * 255.0; }
 vec3 gradAt(vec3 p, int l) {
   vec3 t = p / (2.0 * hl(l)) + 0.5; float e = 1.0 / uN, s = 0.5 * (uGasRange.y - uGasRange.x) / 254.0;
-  s *= hl(1) / hl(l);
+  s *= uL1Half / hl(l);
   return s * vec3(qAt(t + vec3(e, 0.0, 0.0), l) - qAt(t - vec3(e, 0.0, 0.0), l), qAt(t + vec3(0.0, e, 0.0), l) - qAt(t - vec3(0.0, e, 0.0), l),
                   qAt(t + vec3(0.0, 0.0, e), l) - qAt(t - vec3(0.0, 0.0, e), l)); }
 /* TF lookup at normalised value x and gradient magnitude gn (row 0 when the TF is 1D: all rows are equal) */
@@ -303,7 +304,7 @@ export function makeMaterial(T, opts = {}) {
   const u = v => ({value: v}), V2 = (a, b) => new T.Vector2(a, b), V3 = (a, b, c) => new T.Vector3(a, b, c);
   const uniforms = {
     uGas0: u(e1), uGas1: u(e1), uGas2: u(e1), uW0: u(e1), uW1: u(e1), uW2: u(e1), uStar0: u(e4), uStar1: u(e4), uStar2: u(e4),
-    uHalf: u(V3(400, 100, 25)), uN: u(opts.n || 256),
+    uHalf: u(V3(400, 100, 25)), uL1Half: u(100), uN: u(opts.n || 256),
     uGasHave: u(V3(0, 0, 0)), uWHave: u(V3(0, 0, 0)), uStarHave: u(V3(0, 0, 0)),
     uGasRange: u(V2(0, 1)), uWRange: u(V2(0, 1)), uStarRange0: u(V2(0, 1)), uStarRange1: u(V2(0, 1)), uStarRange2: u(V2(0, 1)),
     uMask0: u(400), uRedshift: u(0.0), uCamDisk: u(V3(0, 0, 1000)), uMode: u(0), uKind: u(0), uWin: u(V2(0, 1)), uLut: u(lutTex),

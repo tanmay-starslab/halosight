@@ -3537,6 +3537,7 @@ mod tests {
             elapsed_ms: 0.0,
             uvb_warning: None,
             data,
+            uvb_warning: None,
         };
         let q = cube.to_u8_quantized();
         assert!(q[..16].iter().all(|&b| b == 0), "NaN void must remain 0");

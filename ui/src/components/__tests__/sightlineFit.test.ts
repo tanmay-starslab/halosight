@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
+import { continuumPixelSnr, photonSigma } from '../../lib/lsf';
+import { computeKinematics } from '../../lib/kinematics';
 import {
   FIT_FLAGS,
   buildFitRequest,
@@ -188,5 +190,33 @@ describe('sightline fit flags and readout', () => {
     // lower limit: no fitted log N, no errors, logN_lower filled and below the fitted 15.8
     assert.deepEqual([row[0], row[3], row[4], row[5], row[9]], ['CIV 1548', '', '', '', 'sat']);
     assert.ok(Number(row[6]) > 12 && Number(row[6]) < 15.8, row[6]);
+  });
+
+  it('buildFitRequest forwards observed redshift for COS LSF table gating', () => {
+    const req = buildFitRequest(
+      input(spectrum(), { lsf: 'cos_g160m_lp4', resolvingPower: 18000, redshift: 0.5 }),
+    ) as Record<string, any>;
+    assert.equal(req.lsf, 'cos_g160m_lp4');
+    assert.equal(req.redshift, 0.5);
+  });
+
+  it('continuumPixelSnr and caliper errors under uvLsf match spec.fluxErr regardless of rUV', () => {
+    const snrPixBackend = 11.47;
+    const n = 121;
+    const velocity = Float32Array.from({ length: n }, (_, i) => -300 + i * 5);
+    const voigtFit = Float32Array.from(velocity, (v) => Math.exp(-1.5 * Math.exp(-((v / 25) ** 2))));
+    const fluxErr = Float32Array.from(voigtFit, (f) => photonSigma(f, snrPixBackend));
+    const spec = spectrum({ velocity, intrinsic: voigtFit, voigtFit, noisy: voigtFit, fluxErr });
+
+    const snrAt18k = continuumPixelSnr(spec, 25, 18000);
+    const snrAt150k = continuumPixelSnr(spec, 25, 150000);
+    assert.ok(Math.abs(snrAt18k - snrPixBackend) < 1e-4, `rUV=18k: got ${snrAt18k}`);
+    assert.ok(Math.abs(snrAt150k - snrPixBackend) < 1e-4, `rUV=150k: got ${snrAt150k}`);
+
+    const kin18k = computeKinematics(Array.from(velocity), Array.from(voigtFit), 1031.9261, 0.1325, snrAt18k);
+    const kin150k = computeKinematics(Array.from(velocity), Array.from(voigtFit), 1031.9261, 0.1325, snrAt150k);
+    const kinRef = computeKinematics(Array.from(velocity), Array.from(voigtFit), 1031.9261, 0.1325, snrPixBackend);
+    assert.ok(Math.abs(kin18k.ewErrMa - kinRef.ewErrMa) < 1e-4);
+    assert.ok(Math.abs(kin150k.ewErrMa - kinRef.ewErrMa) < 1e-4);
   });
 });

@@ -6,6 +6,7 @@ import { resolve } from 'node:path';
 import {
   BLINK_NEEDS_REFERENCE_REASON,
   COLUMN_INTENSIVE_REASON,
+  COS_SEGMENT_GAP_A,
   FIELD_NEEDS_SNAPSHOT_REASON,
   FITS_MODE_REASON,
   FRAME_REST_ONLY_REASON,
@@ -16,6 +17,8 @@ import {
   NOISE_OFF_REASON,
   PV_NONE_REASON,
   SALSA_FIXED_REASON,
+  cosInSegmentGap,
+  cosTableCovers,
   SLICE_DEPTH_REASON,
   axisPlaneLabel,
   cosGratingReason,
@@ -180,6 +183,19 @@ describe('Spectra rule table (audit c4 edge-2d-spectra)', () => {
   it('finding 14: frame toggle needs z_obs > 0, S/N needs the noise layer', () => {
     assert.equal(spectraControlRules(spectra({ zObs: 0 })).frame, FRAME_REST_ONLY_REASON);
     assert.equal(spectraControlRules(spectra({ showNoise: false })).snr, NOISE_OFF_REASON);
+  });
+
+  it('pins COS table coverage and FUVB/FUVA detector segment gaps', () => {
+    assert.deepEqual(COS_SEGMENT_GAP_A.cos_g130m_lp4, [1274, 1310]);
+    assert.deepEqual(COS_SEGMENT_GAP_A.cos_g160m_lp4, [1580, 1617]);
+    assert.equal(cosTableCovers('cos_g130m_lp4', 1215.67), true);
+    assert.equal(cosTableCovers('cos_g130m_lp4', 1548.20), false);
+    assert.equal(cosTableCovers('cos_g160m_lp4', 1031.93 * 1.5), true);
+    assert.equal(cosTableCovers('cos_g160m_lp4', 1548.20 * 1.5), false);
+    assert.equal(cosInSegmentGap('cos_g130m_lp4', 1302.17), true);
+    assert.equal(cosInSegmentGap('cos_g130m_lp4', 1274), false);
+    assert.equal(cosInSegmentGap('cos_g160m_lp4', 1600), true);
+    assert.equal(cosInSegmentGap('cos_g160m_lp4', 1548.2), false);
   });
 });
 

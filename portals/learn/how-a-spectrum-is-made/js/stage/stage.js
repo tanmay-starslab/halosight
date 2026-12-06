@@ -96,7 +96,7 @@ export async function createStage({canvas, T, manifest, base = "", fallbackBase 
   /* ---- volume ---- */
   const RM = makeStoryMaterial(T, {n: manifest?.levels?.L0?.n || 256}), U = RM.uniforms;
   const H = L => core.levelHalf(L);
-  U.uHalf.value.set(H("L0"), H("L1"), H("L2")); U.uMask0.value = manifest?.levels?.L0?.r_mask_kpc ?? 400;
+  U.uHalf.value.set(H("L0"), H("L1"), H("L2")); if (U.uL1Half) U.uL1Half.value = H("L1"); U.uMask0.value = manifest?.levels?.L0?.r_mask_kpc ?? 400;
   U.uBg.value.set(0, 0, 0); U.uMode.value = 1; U.uGasMix.value = 1; U.uStarMix.value = 0; U.uLodC.value.set(1.0, 0); U.uNear.value.set(0.35, 0.6);
   const volScene = new T.Scene(), volMesh = new T.Mesh(new T.BoxGeometry(2 * H("L0"), 2 * H("L0"), 2 * H("L0")), RM.material);
   volMesh.frustumCulled = false; volScene.add(volMesh);
