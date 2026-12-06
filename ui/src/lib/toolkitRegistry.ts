@@ -1092,7 +1092,7 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     upstreamPackage: 'athena-read',
     upstreamImportProbe: 'athena_read',
     minUpstreamVersion: '0.1.0',
-    supportedInputExtensions: ['.hdf5', '.h5', '.dat', '.csv'],
+    supportedInputExtensions: ['.athdf', '.hdf5', '.h5', '.dat', '.csv'],
     installCmd: 'git clone https://github.com/PrincetonUniversity/athena.git',
     canonicalDeckFilename: 'athinput.mhd',
     supportsPopout: true,
