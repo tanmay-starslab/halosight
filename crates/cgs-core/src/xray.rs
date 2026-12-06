@@ -36,7 +36,7 @@ pub const FWHM_TO_SIGMA: f64 = 1.0 / 2.354_820_045_030_949_3;
 pub const KPC_TO_CM: f64 = 3.085_677_581_491_367e21;
 pub const KPC3_TO_CM3: f64 = KPC_TO_CM * KPC_TO_CM * KPC_TO_CM;
 pub const M_P_G: f64 = 1.672_621_923_69e-24;
-pub const MSUN_G: f64 = 1.988_47e33;
+pub const MSUN_G: f64 = crate::cosmology::MSUN_G;
 pub const X_HYDROGEN: f64 = 0.76;
 /// 1 steradian in arcmin^2: `(180 * 60 / pi)^2`.
 pub const ARCMIN2_PER_SR: f64 = 1.181_810_286_004_227e7;

@@ -47,6 +47,7 @@ pub const UPSTREAM_EXEC_BACKENDS: &[&str] = &[
     "lenstronomy",
     "cloudy",
     "pyneb",
+    "radex",
     "agama",
     "gala",
     "galpy",

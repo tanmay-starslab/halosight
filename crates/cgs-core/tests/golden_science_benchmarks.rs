@@ -19,18 +19,23 @@ use cgs_core::io::schema::SimCodeKind;
 use cgs_core::io::trident::{trident_lightray_to_raycast, TridentLightRayPayload};
 use cgs_core::ionization::{
     all_16_ion_densities_with_elements, ion_fraction_cloudy_with_model, ElementMassFractions,
-    IonId, IonizationModel,
+    IonId, IonizationModel, NUM_IONS,
 };
 use cgs_core::kinematics::{
     compute_cog_curves, compute_kinematics, compute_windowed_kinematics, curve_of_growth_ew_ma,
 };
+use cgs_core::raycast::RayCellSample;
 use cgs_core::snapshot::{
     ElementAbundances, GasSnapshot, SimFormat, SnapshotMeta, CGS1_FLAG_ELEMENT_ABUNDANCES,
 };
-use cgs_core::voigt::{convolve_lsf, voigt_profile_scalar};
+use cgs_core::voigt::{
+    synthesize_ion_spectrum, voigt_profile_scalar, SynthesisConfig, AMU_G,
+};
 use cgs_core::voigt_fit::{
-    compute_aod_profile, fit_voigt_lm, parse_observed_spectrum, AodRequest, AodTransitionInput,
-    TransitionSpectrumInput, VoigtComponentGuess, VoigtLmRequest, MASKED_FLUX_ERR,
+    compute_aod_profile, evaluate_voigt_transition_flux,
+    evaluate_voigt_transition_flux_with_lsf_at_z, fit_voigt_lm, lookup_line,
+    parse_observed_spectrum, AodRequest, AodTransitionInput, TransitionSpectrumInput,
+    VoigtComponentGuess, VoigtLmRequest, MASKED_FLUX_ERR,
 };
 use cgs_core::voigtfit_toolkit::{thermal_b_kms, total_b_kms};
 
@@ -231,49 +236,83 @@ fn golden_06_cloudy_pie_hi_self_shielding_z0() {
 // 2. Trident (Hummels et al. 2017; Morton 2003; Draine 2011 Eq. 9.15 & 9.27)
 // ============================================================================
 
-fn synth_single_voigt(
-    vel_kms: &[f64],
-    v0_kms: f64,
-    n_cm2: f64,
-    b_kms: f64,
-    lambda_rest_a: f64,
-    f_osc: f64,
-    gamma_s: f64,
-) -> (Vec<f64>, Vec<f64>) {
-    // Exact Draine (2011) Eq. 9.15 / Trident prefactor: sqrt(pi) * e^2 / (m_e * c) [cm^2 / s]
-    const SQRT_PI_E2_OVER_MEC: f64 = 0.014_971_475_36;
-    let lambda_cm = lambda_rest_a * 1.0e-8;
-    let b_cms = b_kms * 1.0e5;
-    let a = (gamma_s * lambda_cm) / (4.0 * std::f64::consts::PI * b_cms);
-    let tau0_scale = SQRT_PI_E2_OVER_MEC * f_osc * lambda_cm * n_cm2 / b_cms;
-    let mut tau = Vec::with_capacity(vel_kms.len());
-    let mut flux = Vec::with_capacity(vel_kms.len());
-    for &v in vel_kms {
-        let u = (v - v0_kms) / b_kms;
-        let t = tau0_scale * voigt_profile_scalar(u, a);
-        tau.push(t);
-        flux.push((-t).exp());
-    }
-    (tau, flux)
-}
-
-fn integrate_ew_and_tau0(
-    lambda_rest_a: f64,
-    f_osc: f64,
-    gamma_s: f64,
+/// Synthesize a single-cell absorber through production `voigt::synthesize_ion_spectrum`
+/// with exact Doppler parameter `b_kms` and no LSF/noise, returning `(ew_a, ew_lin_a, tau0)`.
+fn prod_synthesize_ew_and_tau0(
+    ion: IonId,
     n_cm2: f64,
     b_kms: f64,
     v_half_kms: f64,
     n_pix: usize,
 ) -> (f64, f64, f64) {
+    const KPC_TO_CM: f64 = 3.085_677_581_491_367e21;
+    const K_B_ERG: f64 = 1.380_649e-16;
+    let spec = ion.spec();
+    let temp_k = 10.0;
+    let b_th_sq_kms2 = ((2.0 * K_B_ERG * temp_k) / (spec.mass_amu * AMU_G)) * 1.0e-10;
+    let b_turb_kms = (b_kms * b_kms - b_th_sq_kms2).max(0.0).sqrt();
+    let dl_kpc = 1.0;
+    let mut ion_densities = [0.0_f64; NUM_IONS];
+    ion_densities[ion.index()] = n_cm2 / (dl_kpc * KPC_TO_CM);
+    let sample = RayCellSample {
+        cell_index: 0,
+        s_kpc: 0.5,
+        dl_kpc,
+        v_los_kms: 0.0,
+        nh_cm3: 1.0e-3,
+        temp_k,
+        z_zsun: 1.0,
+        ion_densities,
+    };
+    let cfg = SynthesisConfig {
+        v_min_kms: -v_half_kms,
+        v_max_kms: v_half_kms,
+        num_pixels: n_pix,
+        b_turb_kms,
+        resolving_power: None,
+        lsf: None,
+        redshift: 0.0,
+        resolving_power_euv: None,
+        resolving_power_xray: None,
+        snr: None,
+        noise_seed: 0,
+        run_voigt_fit: false,
+    };
+    let spec_out = synthesize_ion_spectrum(ion, &[sample], &cfg);
+    let n = spec_out.velocity_kms.len();
+    let tau0 = spec_out.tau[n / 2];
+    let dlam_per_dv = spec.lambda_a / C_KMS;
+    let mut ew_lin_a = 0.0;
+    for i in 0..(n - 1) {
+        let dv = (spec_out.velocity_kms[i + 1] - spec_out.velocity_kms[i]).abs();
+        ew_lin_a += 0.5 * (spec_out.tau[i] + spec_out.tau[i + 1]) * dv * dlam_per_dv;
+    }
+    (spec_out.ew_angstrom, ew_lin_a, tau0)
+}
+
+fn integrate_transition_ew_and_tau0(
+    line_id: &str,
+    n_cm2: f64,
+    b_kms: f64,
+    v_half_kms: f64,
+    n_pix: usize,
+) -> (f64, f64, f64) {
+    let entry = lookup_line(line_id).expect("line in LINE_ID_CATALOG");
     let dv = (2.0 * v_half_kms) / ((n_pix - 1) as f64);
     let vel: Vec<f64> = (0..n_pix).map(|i| -v_half_kms + (i as f64) * dv).collect();
-    let (tau, flux) = synth_single_voigt(&vel, 0.0, n_cm2, b_kms, lambda_rest_a, f_osc, gamma_s);
+    let flux = evaluate_voigt_transition_flux(
+        entry.lambda_rest_a,
+        entry.f_osc,
+        entry.gamma_s,
+        &vel,
+        &[(0.0, n_cm2.log10(), b_kms)],
+        None,
+    );
+    let tau: Vec<f64> = flux.iter().map(|&f| -(f.max(1e-300)).ln()).collect();
     let tau0 = tau[n_pix / 2];
-    // Trapezoidal integral of (1 - F) dlambda_rest and linear-CoG integral int tau dlambda_rest
     let mut ew_a = 0.0;
     let mut ew_lin_a = 0.0;
-    let dlam_per_dv = lambda_rest_a / C_KMS;
+    let dlam_per_dv = entry.lambda_rest_a / C_KMS;
     for i in 0..(n_pix - 1) {
         let y0 = 1.0 - flux[i];
         let y1 = 1.0 - flux[i + 1];
@@ -285,8 +324,7 @@ fn integrate_ew_and_tau0(
 
 #[test]
 fn golden_07_trident_optthin_hi_lya() {
-    let (w0, w_lin, tau0) =
-        integrate_ew_and_tau0(1215.6701, 0.4164, 6.265e8, 1.0e12, 20.0, 300.0, 2001);
+    let (w0, w_lin, tau0) = prod_synthesize_ew_and_tau0(IonId::HI, 1.0e12, 20.0, 300.0, 2001);
     // Linear CoG W_lin = (pi e^2 / m_e c^2) N lambda^2 f = 5.447833e-3 A; exact CoG = W_lin * (1 - tau0/(2*sqrt(2)))
     let w0_exact = 5.447_833e-3 * (1.0 - tau0 / (2.0 * std::f64::consts::SQRT_2));
     assert_rel_close("Trident HI Lya W_lin [A]", w_lin, 5.447_833e-3, 0.005);
@@ -297,9 +335,9 @@ fn golden_07_trident_optthin_hi_lya() {
 #[test]
 fn golden_08_trident_optthin_ovi_doublet() {
     let (w1031, w1031_lin, tau1031) =
-        integrate_ew_and_tau0(1031.9261, 0.1325, 4.17e8, 1.0e13, 25.0, 300.0, 2001);
+        prod_synthesize_ew_and_tau0(IonId::OVI, 1.0e13, 25.0, 300.0, 2001);
     let (w1037, w1037_lin, tau1037) =
-        integrate_ew_and_tau0(1037.6167, 0.06580, 4.09e8, 1.0e13, 25.0, 300.0, 2001);
+        integrate_transition_ew_and_tau0("OVI_1038", 1.0e13, 25.0, 300.0, 2001);
     let w1031_exact = 1.249_093e-2 * (1.0 - tau1031 / (2.0 * std::f64::consts::SQRT_2));
     let w1037_exact = 6.271_644e-3 * (1.0 - tau1037 / (2.0 * std::f64::consts::SQRT_2));
     assert_rel_close("Trident OVI 1031 W_lin [A]", w1031_lin, 1.249_093e-2, 0.005);
@@ -314,8 +352,7 @@ fn golden_08_trident_optthin_ovi_doublet() {
 fn golden_09_trident_optthin_mgii_2796_z05() {
     let z = 0.5;
     let n_cm2 = 10.0_f64.powf(11.5);
-    let (w0, w_lin, tau0) =
-        integrate_ew_and_tau0(2796.3543, 0.6155, 2.625e8, n_cm2, 15.0, 300.0, 2001);
+    let (w0, w_lin, tau0) = prod_synthesize_ew_and_tau0(IonId::MgII, n_cm2, 15.0, 300.0, 2001);
     let w0_exact = 1.347_392e-2 * (1.0 - tau0 / (2.0 * std::f64::consts::SQRT_2));
     let w_obs_lin = (1.0 + z) * w_lin;
     assert_rel_close("Trident MgII 2796 W_lin [A]", w_lin, 1.347_392e-2, 0.005);
@@ -330,7 +367,7 @@ fn golden_10_trident_dla_lya_sqrt_cog() {
     // Wide velocity window (+/- 100,000 km/s) to capture Lorentzian damping wings to <0.5%
     let n_cm2 = 10.0_f64.powf(20.3);
     let (w0, _w_lin, _tau0) =
-        integrate_ew_and_tau0(1215.6701, 0.4164, 6.265e8, n_cm2, 15.0, 100_000.0, 40_001);
+        integrate_transition_ew_and_tau0("HI_1216", n_cm2, 15.0, 100_000.0, 40_001);
     assert_rel_close("Trident DLA Lya W0 [A]", w0, 10.3371, 0.01);
 }
 
@@ -411,10 +448,24 @@ fn golden_14_voigtfit_civ_doublet_lm_and_aod_parity() {
     let true_n = 10.0_f64.powf(true_log_n);
     let true_b = 20.0;
     let r_pow = 45_000.0;
-    let (_t1, f1_raw) = synth_single_voigt(&vel, 0.0, true_n, true_b, 1548.204, 0.1899, 2.65e8);
-    let (_t2, f2_raw) = synth_single_voigt(&vel, 0.0, true_n, true_b, 1550.781, 0.09475, 2.64e8);
-    let f1 = convolve_lsf(&f1_raw, 1.0, r_pow);
-    let f2 = convolve_lsf(&f2_raw, 1.0, r_pow);
+    let civ1 = lookup_line("CIV_1548").unwrap();
+    let civ2 = lookup_line("CIV_1551").unwrap();
+    let f1 = evaluate_voigt_transition_flux(
+        civ1.lambda_rest_a,
+        civ1.f_osc,
+        civ1.gamma_s,
+        &vel,
+        &[(0.0, true_log_n, true_b)],
+        Some(r_pow),
+    );
+    let f2 = evaluate_voigt_transition_flux(
+        civ2.lambda_rest_a,
+        civ2.f_osc,
+        civ2.gamma_s,
+        &vel,
+        &[(0.0, true_log_n, true_b)],
+        Some(r_pow),
+    );
     let err = vec![1.0e-3; n_pix];
 
     let req = VoigtLmRequest {
@@ -422,30 +473,33 @@ fn golden_14_voigtfit_civ_doublet_lm_and_aod_parity() {
             TransitionSpectrumInput {
                 line_id: Some("CIV_1548".into()),
                 label: Some("C IV 1548".into()),
-                lambda_rest_a: Some(1548.204),
-                f_osc: Some(0.1899),
-                gamma_s: Some(2.65e8),
+                lambda_rest_a: Some(civ1.lambda_rest_a),
+                f_osc: Some(civ1.f_osc),
+                gamma_s: Some(civ1.gamma_s),
                 vel_kms: vel.clone(),
                 flux: f1.clone(),
                 flux_err: err.clone(),
                 resolving_power: Some(r_pow),
                 lsf: None,
+                redshift: None,
             },
             TransitionSpectrumInput {
-                line_id: Some("CIV_1550".into()),
-                label: Some("C IV 1550".into()),
-                lambda_rest_a: Some(1550.781),
-                f_osc: Some(0.09475),
-                gamma_s: Some(2.64e8),
+                line_id: Some("CIV_1551".into()),
+                label: Some("C IV 1551".into()),
+                lambda_rest_a: Some(civ2.lambda_rest_a),
+                f_osc: Some(civ2.f_osc),
+                gamma_s: Some(civ2.gamma_s),
                 vel_kms: vel.clone(),
                 flux: f2.clone(),
                 flux_err: err.clone(),
                 resolving_power: Some(r_pow),
                 lsf: None,
+                redshift: None,
             },
         ],
         resolving_power: Some(r_pow),
         lsf: None,
+        redshift: None,
         initial_components: vec![VoigtComponentGuess {
             v_center_kms: 2.0,
             log10_n_cm2: 13.3,
@@ -495,42 +549,69 @@ fn golden_15_voigtfit_cos_lsf_saturated_ovi_recovery() {
     let true_log_n = 14.8;
     let true_n = 10.0_f64.powf(true_log_n);
     let true_b = 15.0;
+    // z = 0.2 places O VI 1031.93 / 1037.62 at 1238.31 / 1245.14 A, squarely inside
+    // HST/COS G130M/1291 LP4 tabulated coverage (1134 - 1430 A).
+    let z = 0.2;
     let lsf = CosLsf::CosG130mLp4;
-    let (_t1, f1_raw) = synth_single_voigt(&vel, 0.0, true_n, true_b, 1031.9261, 0.1325, 4.17e8);
-    let (_t2, f2_raw) = synth_single_voigt(&vel, 0.0, true_n, true_b, 1037.6167, 0.06580, 4.09e8);
-    let f1 = lsf.convolve(&f1_raw, 1.0, 1031.9261);
-    let f2 = lsf.convolve(&f2_raw, 1.0, 1037.6167);
+    let ovi1 = lookup_line("OVI_1032").unwrap();
+    let ovi2 = lookup_line("OVI_1038").unwrap();
+    assert!(lsf.table_covers(ovi1.lambda_rest_a * (1.0 + z)));
+    assert!(lsf.table_covers(ovi2.lambda_rest_a * (1.0 + z)));
+
+    let f1 = evaluate_voigt_transition_flux_with_lsf_at_z(
+        ovi1.lambda_rest_a,
+        ovi1.f_osc,
+        ovi1.gamma_s,
+        &vel,
+        &[(0.0, true_log_n, true_b)],
+        None,
+        Some(lsf),
+        z,
+    );
+    let f2 = evaluate_voigt_transition_flux_with_lsf_at_z(
+        ovi2.lambda_rest_a,
+        ovi2.f_osc,
+        ovi2.gamma_s,
+        &vel,
+        &[(0.0, true_log_n, true_b)],
+        None,
+        Some(lsf),
+        z,
+    );
     let err = vec![2.0e-3; n_pix];
 
     let req = VoigtLmRequest {
         transitions: vec![
             TransitionSpectrumInput {
-                line_id: Some("OVI_1031".into()),
-                label: Some("O VI 1031".into()),
-                lambda_rest_a: Some(1031.9261),
-                f_osc: Some(0.1325),
-                gamma_s: Some(4.17e8),
+                line_id: Some("OVI_1032".into()),
+                label: Some("O VI 1032".into()),
+                lambda_rest_a: Some(ovi1.lambda_rest_a),
+                f_osc: Some(ovi1.f_osc),
+                gamma_s: Some(ovi1.gamma_s),
                 vel_kms: vel.clone(),
                 flux: f1,
                 flux_err: err.clone(),
                 resolving_power: None,
                 lsf: Some(lsf),
+                redshift: Some(z),
             },
             TransitionSpectrumInput {
-                line_id: Some("OVI_1037".into()),
-                label: Some("O VI 1037".into()),
-                lambda_rest_a: Some(1037.6167),
-                f_osc: Some(0.06580),
-                gamma_s: Some(4.09e8),
+                line_id: Some("OVI_1038".into()),
+                label: Some("O VI 1038".into()),
+                lambda_rest_a: Some(ovi2.lambda_rest_a),
+                f_osc: Some(ovi2.f_osc),
+                gamma_s: Some(ovi2.gamma_s),
                 vel_kms: vel,
                 flux: f2,
                 flux_err: err,
                 resolving_power: None,
                 lsf: Some(lsf),
+                redshift: Some(z),
             },
         ],
         resolving_power: None,
         lsf: Some(lsf),
+        redshift: Some(z),
         initial_components: vec![VoigtComponentGuess {
             v_center_kms: 1.5,
             log10_n_cm2: 14.6,
@@ -548,6 +629,7 @@ fn golden_15_voigtfit_cos_lsf_saturated_ovi_recovery() {
         object_name: Some("Golden COS OVI".into()),
     };
     let fit = fit_voigt_lm(&req).expect("COS LSF saturated OVI LM fit must converge");
+    assert!(fit.warnings.is_empty(), "in-band COS LSF at z=0.2 should emit no warning: {:?}", fit.warnings);
     let c0 = &fit.components[0];
     let n_fit = 10.0_f64.powf(c0.log10_n_cm2);
     assert_rel_close("COS G130M LP4 saturated OVI N", n_fit, true_n, 0.01);

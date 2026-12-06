@@ -156,7 +156,7 @@ def test_cli_main_emits_valid_json(capsys: pytest.CaptureFixture[str]) -> None:
     ("pyigm", "pip install git+https://github.com/pyigm/pyigm.git"),
     ("rbcodes", "pip install git+https://github.com/rongmon/rbcodes.git"),
     ("cigale", "pip install git+https://gitlab.lam.fr/cigale/cigale.git"),
-    ("radex", "pip install spectralradex"),
+    ("radex", "pip install pythonradex"),
     ("powderday", "pip install git+https://github.com/dnarayanan/powderday.git"),
 ])
 def test_install_cmds_point_at_real_sources(pkg_id: str, expected: str) -> None:

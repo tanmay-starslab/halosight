@@ -120,7 +120,7 @@ fn lock_changes_lists_only_moved_packages() {
 fn bundled_groups_are_complete_pinned_and_self_testable() {
     let groups = bundled_groups();
     let ids: Vec<&str> = groups.iter().map(|g| g.id.as_str()).collect();
-    assert_eq!(ids, ["cgm", "sed", "dyn", "jax", "ppxf"]);
+    assert_eq!(ids, ["cgm", "sed", "dyn", "jax", "ppxf", "radex"]);
     for g in &groups {
         assert!(
             g.pyproject.contains("requires-python = \"==3.12.*\""),

@@ -602,18 +602,28 @@ export function computeZScale(
     return { z1: 0, z2: 1, zmin: 0, zmax: 1, median: 0.5, slope: 0, nSamples: 0, converged: false };
   }
 
-  // Evenly stride across the full image to gather representative samples
-  const stride = Math.max(1, Math.floor(n / maxSamples));
-  const samples: number[] = [];
-  for (let i = 0; i < n; i += stride) {
+  // Collect finite pixels before striding so sparse/masked 2D maps are not starved of samples
+  const finite: number[] = [];
+  for (let i = 0; i < n; i++) {
     const v = values[i];
     if (v !== null && v !== undefined && Number.isFinite(v)) {
-      samples.push(v);
+      finite.push(v);
     }
   }
 
-  if (samples.length === 0) {
+  if (finite.length === 0) {
     return { z1: 0, z2: 1, zmin: 0, zmax: 1, median: 0.5, slope: 0, nSamples: 0, converged: false };
+  }
+
+  let samples: number[];
+  if (finite.length <= maxSamples) {
+    samples = finite;
+  } else {
+    samples = [];
+    const step = finite.length / maxSamples;
+    for (let k = 0; k < maxSamples; k++) {
+      samples.push(finite[Math.min(finite.length - 1, Math.floor(k * step))]);
+    }
   }
 
   samples.sort((a, b) => a - b);
@@ -754,7 +764,7 @@ function parseDs9Length(
  * tangent-plane offsets `(dWestArcsec, dNorthArcsec)` where West = -East and North = +Dec.
  * For standard North-up East-left WCS (`CD = [[-s, 0], [0, s]]`), this equals `[[s, 0], [0, s]]`.
  */
-function computeLocalSkyJacobian(
+export function computeLocalSkyJacobian(
   wcs: WcsParams,
   px: number,
   py: number,
@@ -786,7 +796,7 @@ function computeLocalSkyJacobian(
   return [a11, a12, a21, a22];
 }
 
-function invert2x2(
+export function invert2x2(
   m: [number, number, number, number],
 ): [number, number, number, number] | null {
   const [a, b, c, d] = m;
@@ -809,7 +819,7 @@ function normalizeAngle360(deg: number): number {
  * Transform an ellipse `(rx, ry, angleDeg)` through an arbitrary invertible 2x2 matrix `m`
  * using the exact singular value decomposition of `m * E`.
  */
-function transformEllipse2x2(
+export function transformEllipse2x2(
   m: [number, number, number, number],
   rx: number,
   ry: number,
@@ -852,7 +862,7 @@ function transformEllipse2x2(
  * Returns `isBox: true` when transformed edge vectors remain orthogonal; otherwise returns
  * the exact transformed half-edge vectors `u`, `v` for parallelogram / polygon representation.
  */
-function transformBox2x2(
+export function transformBox2x2(
   m: [number, number, number, number],
   width: number,
   height: number,
@@ -889,6 +899,36 @@ function transformBox2x2(
     angleDeg: isBox ? normalizeAngle360(Math.atan2(uy, ux) * RAD2DEG) : 0,
     u: [ux, uy],
     v: [vx, vy],
+  };
+}
+
+/**
+ * Compute normalized canvas-space North and East compass unit vectors from the local WCS Jacobian.
+ * When `yUp` is true (FITS convention: pixel y=0 at bottom), pixel +dy maps to canvas -dy.
+ */
+export function computeWcsCompassVectors(
+  wcs: WcsParams,
+  px: number,
+  py: number,
+  yUp = true,
+): { north: [number, number]; east: [number, number] } {
+  const jac = computeLocalSkyJacobian(wcs, px, py);
+  const inv = jac ? invert2x2(jac) : null;
+  if (!inv) {
+    return { north: [0, -1], east: [-1, 0] };
+  }
+  const ySign = yUp ? -1 : 1;
+  // inv maps (dWest, dNorth) -> (dx_px, dy_px)
+  // North = (0, +1) -> (inv[1], inv[3]); East = (-1, 0) -> (-inv[0], -inv[2])
+  const nx = inv[1];
+  const ny = inv[3] * ySign;
+  const nLen = Math.hypot(nx, ny) || 1;
+  const ex = -inv[0];
+  const ey = -inv[2] * ySign;
+  const eLen = Math.hypot(ex, ey) || 1;
+  return {
+    north: [nx / nLen, ny / nLen],
+    east: [ex / eLen, ey / eLen],
   };
 }
 

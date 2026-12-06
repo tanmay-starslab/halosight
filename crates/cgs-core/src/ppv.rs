@@ -113,6 +113,9 @@ pub struct PpvCube {
     /// True when sky East is the camera `right` (`right x up` points away from the observer).
     #[serde(skip)]
     pub east_is_right: bool,
+    /// Explicit warning when the embedded `z = 0` FG11 UVB emissivity table is evaluated at `z > 0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uvb_warning: Option<String>,
     /// FITS order `ix + n * (iy + n * k)`, in [`PPV_BUNIT`]; `ix` along the camera `right`.
     #[serde(skip)]
     pub data: Vec<f64>,
@@ -407,6 +410,7 @@ fn render_with_dv(snap: &GasSnapshot, req: &PpvRequest, dv_kms: f64) -> Result<P
         flux_in_window: if acc.total > 0.0 { acc.inside / acc.total } else { 1.0 },
         view: req.camera.view_label.to_string(),
         east_is_right,
+        uvb_warning: crate::emissivity::uvb_redshift_warning(z),
         data,
     })
 }
