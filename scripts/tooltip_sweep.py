@@ -26,11 +26,39 @@ import collections
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import time
 import urllib.request
 from pathlib import Path
+from typing import Optional
+
+try:
+    from _cgs_http_common import (
+        attach_origin_scoped_auth,
+        is_same_origin,
+        validate_auth_token,
+        validate_base_url,
+    )
+except ImportError:
+    try:
+        from scripts._cgs_http_common import (
+            attach_origin_scoped_auth,
+            is_same_origin,
+            validate_auth_token,
+            validate_base_url,
+        )
+    except ImportError:
+        _script_dir = str(Path(__file__).resolve().parent)
+        if _script_dir not in sys.path:
+            sys.path.insert(0, _script_dir)
+        from _cgs_http_common import (
+            attach_origin_scoped_auth,
+            is_same_origin,
+            validate_auth_token,
+            validate_base_url,
+        )
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -303,7 +331,72 @@ def js_click(page, selector):
     return False
 
 
-def build_states(ctx, base):
+def parse_shard(raw: str) -> tuple[int, int]:
+    parts = raw.strip().split("/")
+    if len(parts) != 2:
+        raise ValueError(f"Invalid --shard {raw!r}: expected 'k/n'")
+    try:
+        k, n = int(parts[0]), int(parts[1])
+    except ValueError as exc:
+        raise ValueError(f"Invalid --shard {raw!r}: expected integer 'k/n'") from exc
+    if n < 1 or k < 0 or k >= n:
+        raise ValueError(f"Invalid --shard {raw!r}: require n >= 1 and 0 <= k < n")
+    return k, n
+
+
+def _probe_url_status(
+    url: str,
+    base_url: str,
+    auth_token: Optional[str] = None,
+    timeout: float = 10.0,
+) -> int:
+    headers: dict[str, str] = {}
+    if auth_token and is_same_origin(url, base_url):
+        headers["Authorization"] = f"Bearer {auth_token}"
+    req = urllib.request.Request(url, headers=headers)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return int(resp.status)
+    except Exception:
+        return 0
+
+
+def _stop_server(server: subprocess.Popen[bytes] | subprocess.Popen[str]) -> None:
+    if server.poll() is not None:
+        return
+    if os.name == "posix":
+        try:
+            pgid = os.getpgid(server.pid)
+            if pgid != os.getpgrp():
+                os.killpg(pgid, signal.SIGTERM)
+            else:
+                server.terminate()
+        except ProcessLookupError:
+            return
+        except Exception:
+            server.terminate()
+    else:
+        server.terminate()
+    try:
+        server.wait(timeout=10)
+    except subprocess.TimeoutExpired:
+        if os.name == "posix":
+            try:
+                pgid = os.getpgid(server.pid)
+                if pgid != os.getpgrp():
+                    os.killpg(pgid, signal.SIGKILL)
+                else:
+                    server.kill()
+            except ProcessLookupError:
+                return
+            except Exception:
+                server.kill()
+        else:
+            server.kill()
+        server.wait(timeout=5)
+
+
+def build_states(ctx, base, auth_token: Optional[str] = None):
     """(name, path, [selectors to click]) for every surface."""
     states = [(f"tab:{w}", "/", [f"#cgs-ws-tab-{w}"]) for w in WORKSPACES]
     states += [(f"menu:{m}", "/", [f'.menu-trigger[data-menu="{m}"]']) for m in ("file", "view", "help")]
@@ -320,24 +413,27 @@ def build_states(ctx, base):
     page.close()
     states += [(f"lab:{lab}", "/", [".menu-trigger[data-cmd=open-labs-hub]", f'.labs-hub-window [data-lab-id="{lab}"][data-action-key]']) for lab in labs]
     for path in PORTAL_PAGES:
-        try:
-            code = urllib.request.urlopen(base + path, timeout=10).status
-        except Exception:
-            code = 0
+        code = _probe_url_status(base + path, base, auth_token=auth_token, timeout=10)
         if code == 200:
             states.append((f"page:{path}", path, []))
     return states
 
 
-def run(base, max_anchors, wait_ms, shard, only, report_path, live_3d=False):
+def run(base, max_anchors, wait_ms, shard, only, report_path, live_3d=False, auth_token: Optional[str] = None):
     from playwright.sync_api import sync_playwright
 
     all_dups, all_missing, total = [], [], 0
+    block_rx = re.compile(HEAVY if live_3d else OFFHOST)
     with sync_playwright() as pw:
         browser = pw.chromium.launch()
         ctx = browser.new_context(viewport={"width": 1440, "height": 900})
-        ctx.route(re.compile(HEAVY if live_3d else OFFHOST), lambda r: r.abort())
-        states = build_states(ctx, base)
+        if auth_token:
+            attach_origin_scoped_auth(ctx, base, auth_token)
+        ctx.route(
+            lambda url: bool(block_rx.match(str(url))) and not is_same_origin(str(url), base),
+            lambda r: r.abort(),
+        )
+        states = build_states(ctx, base, auth_token=auth_token)
         if only:
             states = [s for s in states if re.search(only, s[0])]
         k, n = shard
@@ -376,7 +472,7 @@ def run(base, max_anchors, wait_ms, shard, only, report_path, live_3d=False):
     return all_dups, all_missing
 
 
-def main() -> int:
+def main(argv: Optional[list[str]] = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--url", help="base URL of a running cgs-server")
     ap.add_argument("--server-bin", help="boot this cgs-server binary instead of --url")
@@ -388,27 +484,44 @@ def main() -> int:
     ap.add_argument("--report", help="write a JSON report here")
     ap.add_argument("--live-3d", action="store_true", help="let three.js load so the 3D scene renders (slow under software GL)")
     ap.add_argument("--allow-missing", action="store_true", help="do not fail when a hovered anchor shows no tooltip")
-    a = ap.parse_args()
-    k, n = (int(x) for x in a.shard.split("/"))
+    a = ap.parse_args(argv)
+    if not (1 <= a.port <= 65535):
+        raise ValueError(f"Invalid --port {a.port}: must be in 1..=65535")
+    k, n = parse_shard(a.shard)
+    auth_token = validate_auth_token(os.environ.get("CGS_AUTH_TOKEN"))
 
     server = None
-    base = (a.url or f"http://127.0.0.1:{a.port}").rstrip("/")
+    base = validate_base_url(a.url) if a.url else f"http://127.0.0.1:{a.port}"
     if a.server_bin:
         env = dict(os.environ, CGS_BIND=f"127.0.0.1:{a.port}", CGS_UI_DIR=str(ROOT / "ui/dist"),
                    CGS_PORTALS_DIR=str(ROOT / "portals"), CGS_CACHE_DIR=f"/tmp/cgs-tooltip-sweep-{a.port}")
-        server = subprocess.Popen([a.server_bin], env=env, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        server = subprocess.Popen(
+            [a.server_bin],
+            env=env,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
         for _ in range(60):
-            try:
-                urllib.request.urlopen(base + "/", timeout=2)
+            if server.poll() is not None:
+                raise RuntimeError(f"cgs-server exited prematurely with code {server.returncode}")
+            if _probe_url_status(base + "/", base, auth_token=auth_token, timeout=2) == 200:
                 break
-            except Exception:
-                time.sleep(1)
+            time.sleep(1)
     try:
-        dups, missing = run(base, a.max_anchors, a.wait_ms, (k, n), a.only, a.report, a.live_3d)
+        dups, missing = run(
+            base,
+            a.max_anchors,
+            a.wait_ms,
+            (k, n),
+            a.only,
+            a.report,
+            a.live_3d,
+            auth_token=auth_token,
+        )
     finally:
         if server:
-            server.terminate()
-            server.wait(timeout=10)
+            _stop_server(server)
     return 1 if dups or (missing and not a.allow_missing) else 0
 
 

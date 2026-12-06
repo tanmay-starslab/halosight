@@ -155,3 +155,53 @@ def validate_base_url(raw_url: str, *, allow_query: bool = True) -> str:
     if port is not None and not (1 <= port <= 65535):
         raise ValueError(f"Invalid port {port} in CGS_URL '{raw_url}': must be in 1..=65535")
     return cleaned.rstrip("/")
+
+
+def validate_auth_token(auth_token: Optional[str]) -> Optional[str]:
+    """Validate optional Bearer token (rejecting CR/LF injection; empty returns None)."""
+    if not auth_token:
+        return None
+    _validate_no_crlf(auth_token, "CGS_AUTH_TOKEN")
+    return auth_token
+
+
+def _origin_tuple(url: str) -> Optional[tuple[str, str, int]]:
+    """Return normalized (scheme, hostname, effective_port) for http(s) URLs, else None."""
+    parsed = urllib.parse.urlparse(url)
+    scheme = parsed.scheme.lower()
+    if scheme not in ("http", "https") or not parsed.hostname:
+        return None
+    try:
+        port = parsed.port if parsed.port is not None else (443 if scheme == "https" else 80)
+    except ValueError:
+        return None
+    return (scheme, parsed.hostname.lower(), port)
+
+
+def is_same_origin(request_url: str, base_url: str) -> bool:
+    """Return True iff request_url shares scheme, hostname, and effective port with base_url."""
+    req_origin = _origin_tuple(request_url)
+    base_origin = _origin_tuple(base_url)
+    return req_origin is not None and req_origin == base_origin
+
+
+def attach_origin_scoped_auth(context: object, base_url: str, auth_token: str) -> Any:
+    """Attach Authorization: Bearer <token> only to requests matching base_url's origin."""
+    _validate_no_crlf(auth_token, "CGS_AUTH_TOKEN")
+    target_origin = _origin_tuple(validate_base_url(base_url))
+    if target_origin is None:
+        raise ValueError(f"Invalid server URL {base_url!r}")
+
+    def _route_handler(route: object) -> None:
+        req = getattr(route, "request")
+        req_url = str(getattr(req, "url", ""))
+        if _origin_tuple(req_url) == target_origin:
+            headers = dict(getattr(req, "headers", {}) or {})
+            if not any(k.lower() == "authorization" for k in headers):
+                headers["Authorization"] = f"Bearer {auth_token}"
+            getattr(route, "continue_")(headers=headers)
+        else:
+            getattr(route, "continue_")()
+
+    getattr(context, "route")("**/*", _route_handler)
+    return _route_handler
