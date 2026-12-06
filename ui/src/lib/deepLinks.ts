@@ -308,6 +308,41 @@ export interface ParsedDeepLinkParams {
   palette?: ColormapId;
   lab?: string;
   preset?: string;
+  cam?: string;
+  pv?: string;
+  proj?: 'persp' | 'ortho';
+  fov?: number;
+  oz?: number;
+  ot?: number;
+}
+
+export function normalizeDeepLinkCam(rawCam: string | null | undefined): string | null {
+  const parts = String(rawCam ?? '').split(',').map((x) => x.trim());
+  if (parts.length !== 6 || parts.some((x) => x === '')) return null;
+  const nums = parts.map(Number);
+  if (!nums.every(Number.isFinite)) return null;
+  const uLen = Math.hypot(nums[3], nums[4], nums[5]);
+  if (uLen < 1e-6) return null;
+  const r2 = (x: number) => {
+    const v = Math.round(x * 100) / 100;
+    return Object.is(v, -0) ? 0 : v;
+  };
+  return [
+    ...nums.slice(0, 3).map(r2),
+    ...nums.slice(3, 6).map((x) => r2(x / uLen)),
+  ].join(',');
+}
+
+export function normalizeDeepLinkPivot(rawPv: string | null | undefined): string | null {
+  const parts = String(rawPv ?? '').split(',').map((x) => x.trim());
+  if (parts.length !== 3 || parts.some((x) => x === '')) return null;
+  const nums = parts.map(Number);
+  if (!nums.every(Number.isFinite)) return null;
+  const r1 = (x: number) => {
+    const v = Math.round(x * 10) / 10;
+    return Object.is(v, -0) ? 0 : v;
+  };
+  return nums.map(r1).join(',');
 }
 
 /** Normalize a lab deep-link identifier (or alias) to its canonical slug, or null if unsupported. */
@@ -381,6 +416,42 @@ export function parseDeepLinkParams(search: string): ParsedDeepLinkParams {
     }
   }
 
+  const cam = normalizeDeepLinkCam(params.get('cam'));
+  if (cam) {
+    out.cam = cam;
+  }
+  const pv = normalizeDeepLinkPivot(params.get('pv'));
+  if (pv) {
+    out.pv = pv;
+  }
+  const rawProj = (params.get('proj') ?? '').trim().toLowerCase();
+  if (rawProj === 'ortho' || rawProj === 'orthographic') {
+    out.proj = 'ortho';
+  } else if (rawProj === 'persp' || rawProj === 'perspective') {
+    out.proj = 'persp';
+  }
+  const rawFov = params.get('fov');
+  if (rawFov !== null && rawFov.trim() !== '') {
+    const fov = Number(rawFov);
+    if (Number.isFinite(fov) && fov >= 15 && fov <= 90) {
+      out.fov = Math.round(fov);
+    }
+  }
+  const rawOz = params.get('oz');
+  if (rawOz !== null && rawOz.trim() !== '') {
+    const oz = Number(rawOz);
+    if (Number.isFinite(oz) && oz >= 0.05 && oz <= 200) {
+      out.oz = Number(oz.toFixed(4));
+    }
+  }
+  const rawOt = params.get('ot');
+  if (rawOt !== null && rawOt.trim() !== '') {
+    const ot = Number(rawOt);
+    if (Number.isFinite(ot) && ot > 0 && ot <= 1e7) {
+      out.ot = Number(ot.toFixed(4));
+    }
+  }
+
   return out;
 }
 
@@ -411,6 +482,26 @@ export function formatDeepLinkQuery(input: ParsedDeepLinkParams): string {
     if (input.preset && /^[A-Za-z0-9._-]+$/.test(input.preset.trim())) {
       sp.set('preset', input.preset.trim());
     }
+  }
+  const cam = normalizeDeepLinkCam(input.cam);
+  if (cam) {
+    sp.set('cam', cam);
+  }
+  const pv = normalizeDeepLinkPivot(input.pv);
+  if (pv) {
+    sp.set('pv', pv);
+  }
+  if (input.proj === 'ortho' || input.proj === 'persp') {
+    sp.set('proj', input.proj);
+  }
+  if (typeof input.fov === 'number' && Number.isFinite(input.fov) && input.fov >= 15 && input.fov <= 90) {
+    sp.set('fov', String(Math.round(input.fov)));
+  }
+  if (typeof input.oz === 'number' && Number.isFinite(input.oz) && input.oz >= 0.05 && input.oz <= 200) {
+    sp.set('oz', String(Number(input.oz.toFixed(4))));
+  }
+  if (typeof input.ot === 'number' && Number.isFinite(input.ot) && input.ot > 0 && input.ot <= 1e7) {
+    sp.set('ot', String(Number(input.ot.toFixed(4))));
   }
   const serialized = sp.toString();
   return serialized ? `?${serialized}` : '';
