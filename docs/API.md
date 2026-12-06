@@ -171,30 +171,31 @@ with HaloSightLiveClient("ws://127.0.0.1:8790/ws/live") as client:
 
 `CgsClient` exposes **95 public methods**, including `CANONICAL_TOOLKIT_SLUGS` (all 46 slugs), generic `toolkit_status(slug)` and `toolkit_run(slug, payload)` helpers, 16 dedicated toolkit convenience pairs (`agama`, `dsps`, `galapy`, `galax`, `grizli`, `halox`, `linetools`, `msaexp`, `pianistpy`, `powderday`, `pyigm`, `rascas`, `rbcodes`, `smart`, `thor`, `voigtfit`), and Phase A/B/C status & orchestration helpers (`backends_status`, `cluster_status`, `orchestrator_templates`, `yt_workbench_status`, `upstream_spec_status`, `upstream_rt_status`, `upstream_dynamics_status`, `upstream_sed_status`). See [`python/cgs_client/README.md`](../python/cgs_client/README.md) for quickstart examples.
 
-### MCP Server (`scripts/cgs_mcp_server.py`, 38 Tools)
+### MCP Server (`scripts/cgs_mcp_server.py`, 49 Tools)
 
-`scripts/cgs_mcp_server.py` exposes **38 MCP tools** for AI agents and automated scientific workflows over `cgs-server`:
+`scripts/cgs_mcp_server.py` exposes **49 MCP tools** for AI agents and automated scientific workflows over `cgs-server`:
 
 | Category | MCP Tools |
 | :--- | :--- |
 | **Agent &amp; Task Orchestration (3)** | `halosight_agent_plan_and_run`, `halosight_ai_tasks`, `halosight_ai_task_cancel` |
 | **Phase A/B/C Backends, HPC, Orchestrator &amp; Upstream Status (8)** | `halosight_backends_status`, `halosight_cluster_status`, `halosight_orchestrator_templates`, `halosight_yt_workbench_status`, `halosight_upstream_spec_status`, `halosight_upstream_rt_status`, `halosight_upstream_dynamics_status`, `halosight_upstream_sed_status` |
+| **Managed Envs &amp; Real-Tool Labs (7)** | `halosight_envs_status`, `halosight_envs_action`, `halosight_envs_op_cancel`, `halosight_labs_list`, `halosight_lab_run`, `halosight_lab_job_status`, `halosight_lab_job_cancel` |
 | **Observational Archives &amp; JWST Nebular (4)** | `halosight_obs_archive_catalog`, `halosight_obs_archive_fetch`, `halosight_jwst_nebular_presets`, `halosight_jwst_nebular_analyze` |
-| **CAMELS &amp; 2D Field Maps (5)** | `halosight_camels_analyze`, `halosight_camels_export`, `halosight_maps_render`, `halosight_maps_fits`, `halosight_maps_panel_grid` |
+| **CAMELS, 2D/3D Maps, Sightlines &amp; FITS Exports (9)** | `halosight_camels_analyze`, `halosight_camels_export`, `halosight_maps_render`, `halosight_maps_fits`, `halosight_maps_panel_grid`, `halosight_export_fits_2d`, `halosight_export_fits_cube`, `halosight_spectrum_export`, `halosight_raycast_two_point` |
 | **Generic Dual-Engine Toolkits (2)** | `halosight_toolkit_status`, `halosight_toolkit_run` |
 | **Dedicated Toolkit Runners (16)** | `halosight_agama_run`, `halosight_dsps_run`, `halosight_galapy_run`, `halosight_galax_run`, `halosight_grizli_run`, `halosight_halox_run`, `halosight_linetools_run`, `halosight_msaexp_run`, `halosight_pianistpy_run`, `halosight_powderday_run`, `halosight_pyigm_run`, `halosight_rascas_run`, `halosight_rbcodes_run`, `halosight_smart_run`, `halosight_thor_run`, `halosight_voigtfit_run` |
 
 ---
 
-## 6. Headless CLI (`cgs`) — 28 Subcommands
+## 6. Headless CLI (`cgs`) — 30 Subcommands
 
-`crates/cgs-cli` (`cgs`) provides **12 core/workflow commands** (`serve`, `raycast`, `radial-stats`, `bench`, `toolkit`, `maps`, `camels`, `voxelize`, `completions`, `backends`, `cluster`, `orchestrator`) and **16 dedicated Dual-Engine toolkit subcommands** with `--preset` and `--json` across all 16 subcommands (plus `--status` and `--python` / `--python-script` where supported):
+`crates/cgs-cli` (`cgs`) provides **14 core/workflow commands** (`serve`, `raycast`, `radial-stats`, `bench`, `toolkit`, `maps`, `camels`, `voxelize`, `completions`, `backends`, `cluster`, `orchestrator`, `envs`, `labs`) and **16 dedicated Dual-Engine toolkit subcommands** with `--preset` and `--json` across all 16 subcommands (plus `--status` and `--python` / `--python-script` where supported):
 
-### Core &amp; Workflow Commands (12)
+### Core &amp; Workflow Commands (14)
 
-- `cgs serve`, `cgs raycast`, `cgs radial-stats`, `cgs bench` — workstation server, Voronoi sightline ray-casting, radial statistics, and benchmarks
-- `cgs toolkit`, `cgs maps`, `cgs camels`, `cgs voxelize`, `cgs completions` — generic 46-toolkit dispatcher, 2D projected field maps, CAMELS suite analysis, `N^3` volume voxelization, and dynamic `bash`/`zsh`/`fish` shell completions
-- `cgs backends`, `cgs cluster`, `cgs orchestrator` — local Python/native scientific backend probe (`--refresh`, `--json`), host &amp; Slurm HPC cluster status (`--json`), and Agent Orchestrator workflow DAG templates (`--json`)
+- `cgs serve`, `cgs raycast`, `cgs radial-stats`, `cgs bench` — workstation server, Voronoi sightline ray-casting (origin+direction or two-point `--p0`/`--p1`, optional `--out` FITS/ASCII spectrum export), radial statistics, and benchmarks
+- `cgs toolkit`, `cgs maps`, `cgs camels`, `cgs voxelize`, `cgs completions` — generic 46-toolkit dispatcher, 2D projected field maps (`--deposition`, `--fits-2d`, `--out`), CAMELS suite analysis, `N^3` volume voxelization (`--out` FITS 4.0 cube), and dynamic `bash`/`zsh`/`fish` shell completions
+- `cgs backends`, `cgs cluster`, `cgs orchestrator`, `cgs envs`, `cgs labs` — local Python/native scientific backend probe (`--refresh`, `--json`), host &amp; Slurm HPC cluster status (`--json`), Agent Orchestrator workflow DAG templates (`--json`), managed uv environment lifecycle (`status`, `install`, `update`, `repair`, `remove`, `clear-cache`), and manifest-backed real-tool labs (`list`, `inspect`, `run`, `jobs`, `job`)
 
 ```bash
 # Start workstation server
