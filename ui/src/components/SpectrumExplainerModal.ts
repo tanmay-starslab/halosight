@@ -2,6 +2,7 @@ import '../styles/spectrum-explainer-modal.css';
 import { toServerAssetUrl } from '../api/client';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { settingsStore } from '../state/settings';
 import { store } from '../state/store';
 import type { ScaleId } from '../types';
 import { uisfx } from '../utils/uisfx';
@@ -51,6 +52,9 @@ function buildStoryUrl(caseId: StoryCaseId, theme: 'dark' | 'light'): string {
   }
   params.set('embed', '1');
   params.set('theme', theme);
+  if (!settingsStore.get().tooltipsEnabled) {
+    params.set('tooltips', '0');
+  }
   return toServerAssetUrl(`${STORY_BASE_PATH}/index.html?${params.toString()}`);
 }
 
@@ -292,6 +296,7 @@ export class SpectrumExplainerModal {
   private previousFocus: HTMLElement | null = null;
   private themeObserver: MutationObserver | null = null;
   private unsubscribeStore: (() => void) | null = null;
+  private unsubscribeSettings: (() => void) | null = null;
 
   private readonly onKeyDownBound: (e: KeyboardEvent) => void;
   private readonly onFullscreenChangeBound: () => void;
@@ -389,6 +394,7 @@ export class SpectrumExplainerModal {
 
     this.frameEl.addEventListener('load', () => {
       this.syncThemeToFrame();
+      this.syncSettingsToFrame();
     });
 
     document.addEventListener('fullscreenchange', this.onFullscreenChangeBound);
@@ -397,6 +403,12 @@ export class SpectrumExplainerModal {
     this.unsubscribeStore = store.subscribe((_state, changed) => {
       if (changed.has('theme') && this.openState) {
         this.syncThemeToFrame();
+      }
+    });
+
+    this.unsubscribeSettings = settingsStore.subscribe(() => {
+      if (this.openState) {
+        this.syncSettingsToFrame();
       }
     });
 
@@ -415,6 +427,18 @@ export class SpectrumExplainerModal {
 
   private currentTheme(): 'dark' | 'light' {
     return document.documentElement.getAttribute('data-theme') === 'light' ? 'light' : 'dark';
+  }
+
+  private syncSettingsToFrame(): void {
+    try {
+      const targetOrigin = resolveStoryFrameOrigin() || window.location.origin;
+      this.frameEl.contentWindow?.postMessage(
+        settingsStore.getIframeSyncPayload(),
+        targetOrigin,
+      );
+    } catch {
+      // Ignore cross-frame timing errors before navigation completes
+    }
   }
 
   private syncThemeToFrame(): void {
@@ -656,6 +680,8 @@ export class SpectrumExplainerModal {
     this.themeObserver = null;
     this.unsubscribeStore?.();
     this.unsubscribeStore = null;
+    this.unsubscribeSettings?.();
+    this.unsubscribeSettings = null;
     this.el.remove();
   }
 
@@ -736,6 +762,8 @@ export class SpectrumExplainerModal {
     this.close({ silent: true });
     this.unsubscribeStore?.();
     this.unsubscribeStore = null;
+    this.unsubscribeSettings?.();
+    this.unsubscribeSettings = null;
     this.el.remove();
   }
 }

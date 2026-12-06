@@ -10,7 +10,8 @@ import {createSpectra} from "./spectra.js?v=20261124c";
 import {createGallery, kindOf, nShow, sightLabel, sightTip, copyText} from "./gallery.js?v=20261124c";
 import {createInstrument} from "./instrument.js?v=20261124c";
 import * as FITM from "./fit.js?v=20261124c";
-import {initTips, ION_TIPS} from "./tips.js?v=20261124c";
+import {installUnifiedTooltip} from "./unifiedTooltip.js?v=20261124c";
+import {ION_TIPS} from "./ionTips.js?v=20261124c";
 import {initFeatures} from "./features.js?v=20261124c";   /* ux4 features: share, keys, random, undo, solo, CSV, loading */
 import {initLiquidTabs, initLiquidSeg, initLiquidButtons} from "./liquidtabs.js?v=20261124c";   /* CSS-only liquid drop (tabs, segmented rows) and glossy top-bar buttons */
 import {initLiquidBg} from "./liquidbg.js?v=20261124c";   /* liquid metal shader background (3D tab; Spectra only with SPECTRA_BG) */
@@ -1597,7 +1598,7 @@ const FEAT = initFeatures({get S() { return S; }, ION, note, save, writeHash, op
 window.tngApp._debug.features = FEAT;
 
 /* ---------------- start ---------------- */
-initTips();
+installUnifiedTooltip();
 (async function init() {
   if (new URLSearchParams(location.search).has("debug")) document.body.classList.add("debug");   // shows the 3D LOD line (B_fix F8)
   const H = parseHash(location.hash, reg, S); const hashId = H.id; Object.assign(S, H, {id: null, tab: "spectra"});

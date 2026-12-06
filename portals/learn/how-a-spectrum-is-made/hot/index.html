@@ -143,6 +143,7 @@
 <link rel="modulepreload" href="js/scenes/lsf.js">
 <link rel="modulepreload" href="js/scenes/noise.js">
 <link rel="modulepreload" href="../../js/fit.js">
+<link rel="modulepreload" href="../../js/unifiedTooltip.js">
 <link rel="modulepreload" href="js/scenes/fit.js">
 <link rel="modulepreload" href="js/scenes/yourturn.js">
 <link rel="modulepreload" href="js/core/timewarp.js">
@@ -193,7 +194,7 @@ var s=document.createElement("script");s.type="importmap";s.textContent=JSON.str
   <div id="hud">
     <button id="act-chip" class="hud-pill" type="button" data-noscrub data-chrome="act" ><span class="vh">Chapter: </span><span class="act-l"></span></button>
     <button id="phase-pill" class="hud-pill" type="button" data-noscrub data-chrome="phase" hidden></button>
-    <a id="back-btn" class="hud-btn" href="./" data-noscrub data-chrome="back" aria-label="Back to the start" title="Back to the start">
+    <a id="back-btn" class="hud-btn" href="./" data-noscrub data-chrome="back" aria-label="Back to the start" data-tooltip="Back to the start">
       <svg viewBox="0 0 20 20" aria-hidden="true"><path d="M12.5 4.5 7 10l5.5 5.5"/></svg>
     </a>
     <button id="sound-btn" class="hud-pill snd msw" type="button" role="switch" aria-checked="false" data-noscrub data-chrome="sound">

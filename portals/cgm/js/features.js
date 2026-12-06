@@ -1,5 +1,5 @@
 // Small page features of the TNG50 explorer (UX round 4, spec section C). Every feature uses data the page has already
-// loaded; each new control carries a one-line data-tip (tips.js). app.js passes a context object (initFeatures(ctx)).
+// loaded; each new control carries a one-line data-tip (unifiedTooltip.js). app.js passes a context object (initFeatures(ctx)).
 //   1 copy a link to the current view (#share, key l): the URL hash already holds the whole state
 //   2 keyboard shortcuts overlay (#keys-open, key ?): a popover listing every key of the page and the 3D view
 //   3 random sightline (#rand, key d): from the gallery's current filter, never the selected one

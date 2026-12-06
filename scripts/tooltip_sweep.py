@@ -56,7 +56,7 @@ FRAME_JS = r"""
 (() => {
   if (window.__ts) return;
   const ANCHORS = '[data-tooltip],[data-tip],[data-tip-title],[data-cgs-title],[title]';
-  // .pop: the portal info popovers open on hover and are those buttons' explanation (tips.js header);
+  // .pop: the portal info popovers open on hover and are those buttons' explanation;
   // .menu-dropdown.open: hovering another menu trigger while a menu is open switches menus.
   // Both count as the one surface, so a tooltip shown on top of them is a duplicate.
   const SURFACES = '[role="tooltip"],[data-cgs-tooltip],.tip,[class*="tooltip" i],[id*="tooltip" i],.pop,.menu-dropdown.open';
@@ -266,7 +266,7 @@ def sweep_state(page, name, max_anchors, wait_ms):
             continue
         page.wait_for_timeout(wait_ms)
         found = each_frame(page, "window.__ts.count()")
-        if not found:  # tips.js fades in on rAF, which a loading WebGL scene can starve: one more dwell
+        if not found:  # unifiedTooltip fades in with delay/transition, which a loading WebGL scene can starve: one more dwell
             page.wait_for_timeout(wait_ms)
             found = each_frame(page, "window.__ts.count()")
         checked += 1
