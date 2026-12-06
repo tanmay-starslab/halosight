@@ -33,7 +33,7 @@ const KM_S_TO_CM_S: f64 = 1.0e5;
 /// Gaussian profile factor sqrt(pi / (4 ln 2)) relating FWHM to integrated area.
 const GAUSS_PROFILE_FACTOR: f64 = 1.064_467_019_431_226_2;
 /// Maximum statistical equilibrium fixed-point iterations.
-const MAX_EQ_ITERATIONS: usize = 120;
+const MAX_EQ_ITERATIONS: usize = 400;
 /// Convergence tolerance on fractional level populations.
 const POP_CONVERGENCE_TOL: f64 = 1.0e-7;
 /// Convergence tolerance on optical depth.
@@ -45,7 +45,7 @@ const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 /// Explicit identifier for the native solver's analytic collisional rate approximation.
 pub const COLLISION_RATE_MODEL_NATIVE: &str = "analytic_lamda_calibrated_approximation";
 /// Explicit provenance disclosure for the native solver's collisional rate model.
-pub const COLLISION_RATE_PROVENANCE_NOTE: &str = "Native Rust solver uses an analytic LAMDA-calibrated H2 collisional rate approximation rather than state- and temperature-resolved LAMDA tables. Export radex.inp or run_despotic.py for exact LAMDA-table radiative transfer.";
+pub const COLLISION_RATE_PROVENANCE_NOTE: &str = "Analytical Preview (Built-in Rust): uses an analytic LAMDA-calibrated H2 collisional rate approximation rather than state- and temperature-resolved LAMDA tables. Install the managed radex env for upstream pythonradex or export radex.inp / run_despotic.py for exact LAMDA-table radiative transfer.";
 
 /// Canonical BibTeX citations for RADEX and DESPOTIC.
 pub const RADEX_DESPOTIC_BIBTEX: &str = r#"@article{vanderTak2007Radex,
@@ -126,7 +126,7 @@ impl RadexMolecule {
         }
     }
 
-    /// Maximum rotational quantum number J_max solved in the ladder.
+    /// Maximum rotational quantum number J_max reported in the canonical observable ladder.
     pub fn j_max(self) -> usize {
         match self {
             Self::Co => 12,
@@ -134,6 +134,17 @@ impl RadexMolecule {
             Self::HcoPlus => 8,
             Self::Cs => 10,
         }
+    }
+
+    /// Dynamically sized internal rotational ladder upper bound for statistical equilibrium
+    /// so the partition function remains converged at high kinetic temperatures (up to 2000 K).
+    pub fn j_max_for_temperature(self, t_kin_k: f64) -> usize {
+        let base = self.j_max();
+        let (b0_ghz, _, _, _, _) = self.spec_params();
+        let b_k = H_OVER_K * b0_ghz * 1.0e9;
+        let target_jj1 = (12.0 * t_kin_k.max(5.0) / b_k.max(0.1)).max(0.0);
+        let j_needed = ((-1.0 + (1.0 + 4.0 * target_jj1).sqrt()) * 0.5).ceil() as usize;
+        j_needed.clamp(base, 80)
     }
 
     /// Spectroscopic parameters: (B0_ghz, D0_ghz, dipole_debye, k10_100k_cm3_s, temp_exp).
@@ -184,6 +195,47 @@ impl RadexGeometry {
     }
 }
 
+/// Single observed SLED transition point uploaded from CSV / FITS / HDF5.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ObservedSledPoint {
+    pub j_upper: usize,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub freq_ghz: Option<f64>,
+    #[serde(default)]
+    pub flux_cgs: Option<f64>,
+    #[serde(default)]
+    pub integrated_intensity_k_kms: Option<f64>,
+    #[serde(default)]
+    pub t_r_k: Option<f64>,
+    #[serde(default)]
+    pub uncertainty: Option<f64>,
+}
+
+/// Per-line residual between an uploaded observed SLED and the RADEX model.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ObservedSledResidual {
+    pub j_upper: usize,
+    pub label: String,
+    pub observed: f64,
+    pub model: f64,
+    pub residual: f64,
+    #[serde(default)]
+    pub uncertainty: Option<f64>,
+}
+
+/// Summary of model-vs-data comparison against an uploaded observed SLED.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ObservedSledComparison {
+    pub matched_lines: usize,
+    pub quantity: String,
+    pub rms_residual: f64,
+    #[serde(default)]
+    pub reduced_chi2: Option<f64>,
+    pub residuals: Vec<ObservedSledResidual>,
+}
+
 /// Request payload for `POST /api/toolkits/radex/run`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -206,6 +258,18 @@ pub struct RadexRunRequest {
     pub line_width_kms: f64,
     /// Background radiation temperature T_bg in Kelvin [2.725, 100.0] (e.g. 2.7255*(1+z)).
     pub t_bg_k: f64,
+    /// Requested execution mode: `"auto"` | `"upstream"` | `"preview"`.
+    #[serde(default)]
+    pub engine_mode: Option<String>,
+    /// Optional uploaded LAMDA `.dat` file content for real upstream execution.
+    #[serde(default)]
+    pub lamda_dat_content: Option<String>,
+    /// Optional sanitized filename for an uploaded LAMDA `.dat` file.
+    #[serde(default)]
+    pub lamda_filename: Option<String>,
+    /// Optional uploaded observed SLED points for residual / chi-squared comparison.
+    #[serde(default)]
+    pub observed_sled: Option<Vec<ObservedSledPoint>>,
 }
 
 impl Default for RadexRunRequest {
@@ -228,6 +292,10 @@ impl RadexRunRequest {
                 log_col_density: 18.8,
                 line_width_kms: 18.0,
                 t_bg_k: 2.7255,
+                engine_mode: None,
+                lamda_dat_content: None,
+                lamda_filename: None,
+                observed_sled: None,
             },
             "dense_core_hcn" => Self {
                 preset: Some("dense_core_hcn".to_string()),
@@ -239,6 +307,10 @@ impl RadexRunRequest {
                 log_col_density: 14.5,
                 line_width_kms: 3.0,
                 t_bg_k: 2.7255,
+                engine_mode: None,
+                lamda_dat_content: None,
+                lamda_filename: None,
+                observed_sled: None,
             },
             "highz_smg_z4" => Self {
                 preset: Some("highz_smg_z4".to_string()),
@@ -250,6 +322,10 @@ impl RadexRunRequest {
                 log_col_density: 18.3,
                 line_width_kms: 25.0,
                 t_bg_k: 13.6275, // 2.7255 * (1 + 4)
+                engine_mode: None,
+                lamda_dat_content: None,
+                lamda_filename: None,
+                observed_sled: None,
             },
             _ => Self {
                 preset: Some("gmc_milky_way".to_string()),
@@ -261,6 +337,10 @@ impl RadexRunRequest {
                 log_col_density: 17.5,
                 line_width_kms: 2.5,
                 t_bg_k: 2.7255,
+                engine_mode: None,
+                lamda_dat_content: None,
+                lamda_filename: None,
+                observed_sled: None,
             },
         }
     }
@@ -284,6 +364,17 @@ impl RadexRunRequest {
             log_col_density: clamp_finite(self.log_col_density, 10.0, 21.0, 17.0),
             line_width_kms: clamp_finite(self.line_width_kms, 0.1, 200.0, 2.5),
             t_bg_k: clamp_finite(self.t_bg_k, 2.725, 100.0, 2.7255),
+            engine_mode: self
+                .engine_mode
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty()),
+            lamda_dat_content: self.lamda_dat_content.clone(),
+            lamda_filename: self
+                .lamda_filename
+                .as_deref()
+                .map(|s| sanitize_identifier(s, "custom_lamda")),
+            observed_sled: self.observed_sled.clone(),
         }
     }
 }
@@ -339,11 +430,23 @@ pub struct RadexSummaryMetrics {
 pub struct RadexRunResponse {
     pub toolkit_id: String,
     pub engine_mode: String,
+    #[serde(default)]
+    pub engine_used: String,
+    #[serde(default)]
+    pub engine_label: String,
+    #[serde(default)]
+    pub upstream_version: Option<String>,
+    #[serde(default)]
+    pub env_group: Option<String>,
+    #[serde(default)]
+    pub fallback_reason: Option<String>,
     pub collision_rate_model: String,
     pub provenance_note: String,
     pub config: RadexRunRequest,
     pub summary: RadexSummaryMetrics,
     pub transitions: Vec<RadexTransitionResult>,
+    #[serde(default)]
+    pub observed_comparison: Option<ObservedSledComparison>,
     pub radex_inp: String,
     pub run_despotic_py: String,
     pub bibtex: String,
@@ -359,10 +462,16 @@ pub struct RadexBridgeStatus {
     pub collision_rate_model: String,
     pub external_available: bool,
     pub radex_available: bool,
+    #[serde(default)]
+    pub pythonradex_available: bool,
     pub despotic_available: bool,
     pub spectralradex_available: bool,
+    #[serde(default)]
+    pub pythonradex_version: Option<String>,
     pub despotic_version: Option<String>,
     pub spectralradex_version: Option<String>,
+    #[serde(default)]
+    pub env_group: Option<String>,
     pub active_mode: String,
     pub install_hint: String,
 }
@@ -476,15 +585,16 @@ fn downward_collision_rate(molecule: RadexMolecule, u: usize, l: usize, t_kin_k:
 
 /// Photon escape probability beta(tau) for the chosen geometry (van der Tak+07 Eqs. 19-21).
 ///
-/// Smoothly uses Taylor expansions near tau = 0 and clamps extreme negative tau (masers)
-/// to keep all outputs finite and well-conditioned.
+/// Smoothly uses Taylor expansions near tau = 0 and applies RADEX-style maser saturation
+/// (`tau >= -2.0` for LVG / sphere, `3*tau >= -2.0` for plane-parallel slab) so negative
+/// optical depths cannot blow up exponentially and destabilize statistical equilibrium.
 pub fn escape_probability(geometry: RadexGeometry, tau_raw: f64) -> f64 {
     if !tau_raw.is_finite() {
         return 1.0;
     }
-    let tau = tau_raw.clamp(-5.0, 1.0e6);
     match geometry {
         RadexGeometry::Lvg => {
+            let tau = tau_raw.clamp(-2.0, 1.0e6);
             if tau.abs() < 1.0e-4 {
                 1.0 - 0.5 * tau + (tau * tau) / 6.0 - (tau * tau * tau) / 24.0
             } else {
@@ -492,6 +602,7 @@ pub fn escape_probability(geometry: RadexGeometry, tau_raw: f64) -> f64 {
             }
         }
         RadexGeometry::UniformSphere => {
+            let tau = tau_raw.clamp(-2.0, 1.0e6);
             if tau.abs() < 1.0e-2 {
                 1.0 - 0.375 * tau + 0.1 * tau * tau - (tau * tau * tau) / 48.0
             } else {
@@ -503,7 +614,7 @@ pub fn escape_probability(geometry: RadexGeometry, tau_raw: f64) -> f64 {
             }
         }
         RadexGeometry::PlaneParallelSlab => {
-            let x = 3.0 * tau;
+            let x = (3.0 * tau_raw).clamp(-2.0, 3.0e6);
             if x.abs() < 1.0e-4 {
                 1.0 - 0.5 * x + (x * x) / 6.0 - (x * x * x) / 24.0
             } else {
@@ -527,12 +638,14 @@ fn photon_occupation(nu_hz: f64, temp_k: f64) -> f64 {
 }
 
 /// Compute excitation temperature T_ex (K) from statistical-weight population ratio
-/// `(n_l * g_u) / (n_u * g_l)`.
+/// `(n_l * g_u) / (n_u * g_l)` for diagnostic display only.
 ///
 /// Preserves the negative sign for weak population inversions (`-1e-7 < ln(ratio) < 0`)
-/// so that negative optical depth (`tau < 0`) yields positive maser emission rather than
-/// spurious absorption.
+/// and returns `0.0` when the upper level is completely unpopulated (`ratio -> +inf`).
 fn excitation_temperature_from_ratio(t_nu: f64, ratio: f64, t_bg_k: f64) -> f64 {
+    if ratio.is_infinite() && ratio.is_sign_positive() {
+        return 0.0;
+    }
     if ratio > 0.0 && ratio.is_finite() {
         let ln_r = ratio.ln();
         if ln_r.abs() < 1.0e-7 {
@@ -547,6 +660,117 @@ fn excitation_temperature_from_ratio(t_nu: f64, ratio: f64, t_bg_k: f64) -> f64 
     } else {
         t_bg_k
     }
+}
+
+/// Compute background-subtracted radiation temperature T_R (K) directly from level
+/// populations and optical depth, preserving exact analytical cancellation of
+/// `(J_ex - J_bg) * (1 - exp(-tau))` across `ratio -> 1` (`T_ex -> +-infinity`).
+pub fn compute_radiation_temperature_k(
+    t_nu: f64,
+    tau_coeff: f64,
+    tau: f64,
+    pop_u: f64,
+    pop_l: f64,
+    g_u: f64,
+    g_l: f64,
+    j_bg: f64,
+) -> f64 {
+    let tau_clamped = tau.clamp(-50.0, 50.0);
+    let one_minus_e = -(-tau_clamped).exp_m1();
+    if pop_u <= 0.0 || !pop_u.is_finite() {
+        return -j_bg * one_minus_e;
+    }
+    let ratio = (pop_l * g_u) / (pop_u * g_l);
+    let delta = ratio - 1.0;
+    if !delta.is_finite() {
+        return -j_bg * one_minus_e;
+    }
+    let emission_term = if delta.abs() < 1.0e-6 {
+        let tau_0 = tau_coeff * pop_u;
+        let phi = if tau_clamped.abs() < 1.0e-4 {
+            1.0 - 0.5 * tau_clamped + (tau_clamped * tau_clamped) / 6.0
+                - (tau_clamped * tau_clamped * tau_clamped) / 24.0
+        } else {
+            one_minus_e / tau_clamped
+        };
+        t_nu * tau_0 * phi
+    } else {
+        let j_ex = t_nu / delta;
+        j_ex * one_minus_e
+    };
+    emission_term - j_bg * one_minus_e
+}
+
+/// Compute model-vs-data residuals and optional reduced chi-squared against an uploaded observed SLED.
+pub fn compute_observed_sled_comparison(
+    transitions: &[RadexTransitionResult],
+    observed: &[ObservedSledPoint],
+) -> Option<ObservedSledComparison> {
+    if observed.is_empty() || transitions.is_empty() {
+        return None;
+    }
+    let mut residuals = Vec::new();
+    let mut sum_sq = 0.0_f64;
+    let mut chi2_sum = 0.0_f64;
+    let mut chi2_count = 0usize;
+    let mut quantity = "surface_flux_cgs";
+
+    for obs in observed {
+        let Some(tr) = transitions.iter().find(|t| t.j_upper == obs.j_upper) else {
+            continue;
+        };
+        let (obs_val, mod_val, q) = if let Some(f) = obs.flux_cgs.filter(|v| v.is_finite()) {
+            (f, tr.surface_flux_cgs, "surface_flux_cgs")
+        } else if let Some(w) = obs
+            .integrated_intensity_k_kms
+            .filter(|v| v.is_finite())
+        {
+            (w, tr.integrated_intensity_k_kms, "integrated_intensity_k_kms")
+        } else if let Some(t_r) = obs.t_r_k.filter(|v| v.is_finite()) {
+            (t_r, tr.t_r_k, "t_r_k")
+        } else {
+            continue;
+        };
+        quantity = q;
+        let diff = obs_val - mod_val;
+        sum_sq += diff * diff;
+        let unc = obs.uncertainty.filter(|u| u.is_finite() && *u > 0.0);
+        if let Some(sigma) = unc {
+            let z = diff / sigma;
+            chi2_sum += z * z;
+            chi2_count += 1;
+        }
+        residuals.push(ObservedSledResidual {
+            j_upper: tr.j_upper,
+            label: obs
+                .label
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| tr.label.clone()),
+            observed: obs_val,
+            model: mod_val,
+            residual: diff,
+            uncertainty: unc,
+        });
+    }
+
+    if residuals.is_empty() {
+        return None;
+    }
+    let rms_residual = (sum_sq / (residuals.len() as f64)).sqrt();
+    let reduced_chi2 = if chi2_count > 0 {
+        Some(chi2_sum / (chi2_count as f64))
+    } else {
+        None
+    };
+
+    Some(ObservedSledComparison {
+        matched_lines: residuals.len(),
+        quantity: quantity.to_string(),
+        rms_residual,
+        reduced_chi2,
+        residuals,
+    })
 }
 
 /// Radiation temperature function J_nu(T) = (h nu / k_B) / (exp(h nu / k_B T) - 1) in Kelvin.
@@ -644,17 +868,19 @@ fn boltzmann_populations(energies_k: &[f64], weights: &[f64], temp_k: f64) -> Ve
 // Main RADEX / DESPOTIC Non-LTE Solver
 // ---------------------------------------------------------------------------
 
-/// Run the native Rust RADEX / DESPOTIC non-LTE statistical equilibrium solver.
+/// Run the native Rust RADEX / DESPOTIC non-LTE statistical equilibrium solver
+/// (Analytical Preview mode).
 pub fn run_radex_studio(raw_req: &RadexRunRequest) -> RadexRunResponse {
     let req = raw_req.sanitized();
     let mol = req.molecule;
-    let j_max = mol.j_max();
-    let n_levels = j_max + 1;
+    let j_report = mol.j_max();
+    let j_solve = mol.j_max_for_temperature(req.t_kin_k);
+    let n_levels = j_solve + 1;
 
     let energies_k: Vec<f64> = (0..n_levels).map(|j| rotational_energy_k(mol, j)).collect();
     let weights: Vec<f64> = (0..n_levels).map(|j| (2 * j + 1) as f64).collect();
-    let freqs_ghz: Vec<f64> = (1..=j_max).map(|j| transition_freq_ghz(mol, j)).collect();
-    let a_ul: Vec<f64> = (1..=j_max)
+    let freqs_ghz: Vec<f64> = (1..=j_solve).map(|j| transition_freq_ghz(mol, j)).collect();
+    let a_ul: Vec<f64> = (1..=j_solve)
         .map(|j| einstein_a_linear_rotor(mol, j))
         .collect();
     let n_bg: Vec<f64> = freqs_ghz
@@ -703,11 +929,11 @@ pub fn run_radex_studio(raw_req: &RadexRunRequest) -> RadexRunResponse {
     // Hoist loop-invariant radiative and optical-depth coefficients outside fixed-point loop.
     let n_mol_over_gauss_dv = n_mol / (GAUSS_PROFILE_FACTOR * dv_cms);
     let c3_over_8pi = C_LIGHT_CGS_CUBED / (8.0 * std::f64::consts::PI);
-    let mut g_ratios = Vec::with_capacity(j_max);
-    let mut r_down_base = Vec::with_capacity(j_max);
-    let mut r_up_base = Vec::with_capacity(j_max);
-    let mut tau_coeffs = Vec::with_capacity(j_max);
-    for idx in 0..j_max {
+    let mut g_ratios = Vec::with_capacity(j_solve);
+    let mut r_down_base = Vec::with_capacity(j_solve);
+    let mut r_up_base = Vec::with_capacity(j_solve);
+    let mut tau_coeffs = Vec::with_capacity(j_solve);
+    for idx in 0..j_solve {
         let u = idx + 1;
         let l = idx;
         let g_rat = weights[u] / weights[l];
@@ -721,17 +947,21 @@ pub fn run_radex_studio(raw_req: &RadexRunRequest) -> RadexRunResponse {
 
     // Initialize from optically-thin Boltzmann guess between T_bg and T_kin.
     let mut pops = boltzmann_populations(&energies_k, &weights, req.t_bg_k.max(0.5 * req.t_kin_k));
-    let mut taus = vec![0.0; j_max];
-    let mut betas = vec![1.0; j_max];
+    let mut taus = vec![0.0; j_solve];
+    let mut betas = vec![1.0; j_solve];
 
     // Reusable scratch buffers for zero-allocation fixed-point iterations.
     let mut mat_buf = vec![0.0_f64; n_levels * n_levels];
     let mut rhs_buf = vec![0.0_f64; n_levels];
     let mut x_new = vec![0.0_f64; n_levels];
+    let mut prev_dp = vec![0.0_f64; n_levels];
+    let mut curr_dp = vec![0.0_f64; n_levels];
 
     let mut converged = false;
     let mut iterations = 0usize;
     let mut max_pop_residual = 0.0;
+    let mut omega = 0.55_f64;
+    let mut prev_max_dp = f64::INFINITY;
 
     for iter in 0..MAX_EQ_ITERATIONS {
         iterations = iter + 1;
@@ -741,7 +971,7 @@ pub fn run_radex_studio(raw_req: &RadexRunRequest) -> RadexRunResponse {
         rhs_buf.fill(0.0);
 
         // Add radiative dipole transitions (Delta J = +-1) weighted by escape probability beta(tau).
-        for idx in 0..j_max {
+        for idx in 0..j_solve {
             let u = idx + 1;
             let l = idx;
             let beta = betas[idx];
@@ -764,10 +994,13 @@ pub fn run_radex_studio(raw_req: &RadexRunRequest) -> RadexRunResponse {
             x_new.copy_from_slice(&fallback);
         }
 
-        // Clamp tiny numerical negatives and renormalize so sum(x) == 1 exactly.
+        // Clamp only negative numerical undershoots at 0.0 (preserving true cold-gas Boltzmann
+        // tails down to IEEE f64 subnormals without artificial 1e-30 flooring) and renormalize.
         let mut sum_new = 0.0;
         for v in &mut x_new {
-            *v = v.max(1.0e-30);
+            if !v.is_finite() || *v < 0.0 {
+                *v = 0.0;
+            }
             sum_new += *v;
         }
         if sum_new > 0.0 {
@@ -777,14 +1010,34 @@ pub fn run_radex_studio(raw_req: &RadexRunRequest) -> RadexRunResponse {
             }
         }
 
-        // Under-relaxation for stable convergence at high optical depth (tau >> 1).
-        let omega = if iter == 0 { 1.0 } else { 0.55 };
-        let one_minus_omega = 1.0 - omega;
-        let mut max_dp = 0.0_f64;
+        // Measure raw fixed-point residual and detect 2-cycle oscillations (dot < 0).
+        let mut max_raw_dp = 0.0_f64;
+        let mut dot = 0.0_f64;
+        for i in 0..n_levels {
+            let dp = x_new[i] - pops[i];
+            curr_dp[i] = dp;
+            max_raw_dp = max_raw_dp.max(dp.abs());
+            dot += dp * prev_dp[i];
+        }
+
+        let step_omega = if iter == 0 {
+            1.0
+        } else {
+            if iter >= 2 && dot < 0.0 {
+                // Direction reversal indicates Picard 2-cycle oscillation; damp aggressively.
+                omega = (omega * 0.60).max(0.05);
+            } else if iter >= 2 && dot > 0.0 && max_raw_dp < prev_max_dp {
+                omega = (omega * 1.05).min(0.70);
+            }
+            omega
+        };
+        prev_dp.copy_from_slice(&curr_dp);
+        prev_max_dp = max_raw_dp;
+
+        let one_minus_omega = 1.0 - step_omega;
         let mut renorm = 0.0_f64;
         for i in 0..n_levels {
-            let next_p = one_minus_omega * pops[i] + omega * x_new[i];
-            max_dp = max_dp.max((next_p - pops[i]).abs());
+            let next_p = (one_minus_omega * pops[i] + step_omega * x_new[i]).max(0.0);
             pops[i] = next_p;
             renorm += next_p;
         }
@@ -795,26 +1048,27 @@ pub fn run_radex_studio(raw_req: &RadexRunRequest) -> RadexRunResponse {
             }
         }
 
-        // Update optical depths and escape probabilities.
+        // Update optical depths (with RADEX maser saturation floor tau >= -2.0) and escape probs.
         let mut max_dtau = 0.0_f64;
-        for idx in 0..j_max {
+        for idx in 0..j_solve {
             let u = idx + 1;
             let l = idx;
-            let tau_new = (tau_coeffs[idx] * (pops[l] * g_ratios[idx] - pops[u])).clamp(-5.0, 1.0e6);
+            let tau_new = (tau_coeffs[idx] * (pops[l] * g_ratios[idx] - pops[u])).clamp(-2.0, 1.0e6);
             max_dtau = max_dtau.max((tau_new - taus[idx]).abs() / (1.0 + taus[idx].abs()));
             taus[idx] = tau_new;
             betas[idx] = escape_probability(req.geometry, tau_new);
         }
 
-        max_pop_residual = max_dp;
-        if iter > 0 && max_dp < POP_CONVERGENCE_TOL && max_dtau < TAU_CONVERGENCE_TOL {
+        max_pop_residual = max_raw_dp;
+        if iter > 0 && max_raw_dp < POP_CONVERGENCE_TOL && max_dtau < TAU_CONVERGENCE_TOL {
             converged = true;
             break;
         }
     }
 
-    // Build per-transition diagnostic outputs.
-    let mut transitions = Vec::with_capacity(j_max);
+    // Build per-transition diagnostic outputs for canonical observable ladder (1..=j_report)
+    // and accumulate total cooling across all solved levels (1..=j_solve).
+    let mut transitions = Vec::with_capacity(j_report);
     let mut total_cooling = 0.0_f64;
     let mut peak_sled_j = 1usize;
     let mut peak_sled_flux = -1.0_f64;
@@ -823,30 +1077,14 @@ pub fn run_radex_studio(raw_req: &RadexRunRequest) -> RadexRunResponse {
     let flux_prefactor =
         (2.0 * std::f64::consts::PI * K_BOLTZ_CGS / C_LIGHT_CGS_CUBED) * GAUSS_PROFILE_FACTOR * dv_cms;
 
-    for idx in 0..j_max {
+    for idx in 0..j_solve {
         let u = idx + 1;
         let l = idx;
         let freq_ghz = freqs_ghz[idx];
         let nu_hz = freq_ghz * 1.0e9;
-        let wavelength_um = (C_LIGHT_CGS / nu_hz) * 1.0e4;
-        let t_nu = H_OVER_K * nu_hz;
-
         let pop_u = pops[u];
         let pop_l = pops[l];
-        let ratio = (pop_l * weights[u]) / (pop_u * weights[l]).max(1.0e-300);
-        let t_ex_k = excitation_temperature_from_ratio(t_nu, ratio, req.t_bg_k);
-
-        let tau = taus[idx];
         let beta = betas[idx];
-        let j_ex = planck_j_nu_k(nu_hz, t_ex_k);
-        let j_bg = planck_j_nu_k(nu_hz, req.t_bg_k);
-        let one_minus_e = -(-tau).clamp(-50.0, 50.0).exp_m1();
-        let t_r_k = (j_ex - j_bg) * one_minus_e;
-        let w_k_kms = w_prefactor * t_r_k;
-
-        // Surface flux in erg s^-1 cm^-2 (van der Tak+07 Eq. 25):
-        // F = (2 pi k_B nu^3 / c^3) * 1.0645 * dv_cms * T_R
-        let surface_flux_cgs = flux_prefactor * (nu_hz * nu_hz * nu_hz) * t_r_k;
 
         // DESPOTIC Eq. 4 net radiative cooling rate per molecule (erg s^-1 mol^-1):
         let cooling_rate = H_PLANCK_CGS
@@ -855,6 +1093,40 @@ pub fn run_radex_studio(raw_req: &RadexRunRequest) -> RadexRunResponse {
             * beta
             * (pop_u * (1.0 + n_bg[idx]) - pop_l * g_ratios[idx] * n_bg[idx]);
         total_cooling += cooling_rate;
+
+        if idx >= j_report {
+            continue;
+        }
+
+        let wavelength_um = (C_LIGHT_CGS / nu_hz) * 1.0e4;
+        let t_nu = H_OVER_K * nu_hz;
+
+        let ratio = if pop_u > 0.0 {
+            (pop_l * weights[u]) / (pop_u * weights[l])
+        } else if pop_l > 0.0 {
+            f64::INFINITY
+        } else {
+            f64::NAN
+        };
+        let t_ex_k = excitation_temperature_from_ratio(t_nu, ratio, req.t_bg_k);
+
+        let tau = taus[idx];
+        let j_bg = planck_j_nu_k(nu_hz, req.t_bg_k);
+        let t_r_k = compute_radiation_temperature_k(
+            t_nu,
+            tau_coeffs[idx],
+            tau,
+            pop_u,
+            pop_l,
+            weights[u],
+            weights[l],
+            j_bg,
+        );
+        let w_k_kms = w_prefactor * t_r_k;
+
+        // Surface flux in erg s^-1 cm^-2 (van der Tak+07 Eq. 25):
+        // F = (2 pi k_B nu^3 / c^3) * 1.0645 * dv_cms * T_R
+        let surface_flux_cgs = flux_prefactor * (nu_hz * nu_hz * nu_hz) * t_r_k;
 
         // Critical density n_crit = A_ul / sum_{k < u} K_{u -> k}(T_kin)
         let k_down_sum = k_down_sums[u];
@@ -930,17 +1202,28 @@ pub fn run_radex_studio(raw_req: &RadexRunRequest) -> RadexRunResponse {
         effective_redshift_cmb,
     };
 
+    let observed_comparison = req
+        .observed_sled
+        .as_deref()
+        .and_then(|obs| compute_observed_sled_comparison(&transitions, obs));
+
     let radex_inp = generate_radex_inp(&req);
     let run_despotic_py = generate_run_despotic_py(&req);
 
     RadexRunResponse {
         toolkit_id: "radex".to_string(),
-        engine_mode: "native_analytic_lamda_approx".to_string(),
+        engine_mode: "analytical_preview".to_string(),
+        engine_used: "builtin_rust".to_string(),
+        engine_label: "Analytical Preview (Built-in Rust)".to_string(),
+        upstream_version: None,
+        env_group: None,
+        fallback_reason: None,
         collision_rate_model: COLLISION_RATE_MODEL_NATIVE.to_string(),
         provenance_note: COLLISION_RATE_PROVENANCE_NOTE.to_string(),
         config: req,
         summary,
         transitions,
+        observed_comparison,
         radex_inp,
         run_despotic_py,
         bibtex: RADEX_DESPOTIC_BIBTEX.to_string(),
@@ -993,7 +1276,7 @@ pub fn generate_run_despotic_py(raw_req: &RadexRunRequest) -> String {
     let n_h2 = 10.0_f64.powf(req.log_n_h2);
     let n_mol = 10.0_f64.powf(req.log_col_density);
     let x_mol = mol.fiducial_abundance();
-    let n_h_col = (n_mol / x_mol).clamp(1.0e18, 1.0e26);
+    let n_h_col = n_mol / x_mol;
     // Convert FWHM km/s to 1D velocity dispersion sigma_NT in cm/s: sigma = FWHM / 2.35482
     let sigma_nt_cms = (req.line_width_kms * KM_S_TO_CM_S) / 2.354_820_045;
 
@@ -1060,31 +1343,54 @@ fn run_bounded_probe(program: &str, args: &[&str], timeout: Duration) -> Option<
     String::from_utf8(output.stdout).ok()
 }
 
-/// Probe local `radex` binary and Python `despotic` / `spectralradex` packages.
-///
-/// Results are cached for 60 seconds and bounded to <= 3s per probe. Never exposes
-/// `sys.executable` or any host filesystem paths.
-pub fn detect_radex_bridge() -> RadexBridgeStatus {
-    static CACHE: OnceLock<Mutex<Option<(Instant, RadexBridgeStatus)>>> = OnceLock::new();
-    let lock = CACHE.get_or_init(|| Mutex::new(None));
-
-    if let Ok(guard) = lock.lock() {
-        if let Some((ts, ref cached)) = *guard {
-            if ts.elapsed() < PROBE_CACHE_TTL {
-                return cached.clone();
-            }
+/// Probe whether a Fortran `radex` binary is executable without passing `--version`
+/// (Fortran RADEX has no `--version` flag and exits non-zero on EOF).
+pub fn probe_radex_binary(program: &str, timeout: Duration) -> bool {
+    let mut cmd = Command::new(program);
+    let deadline = Instant::now() + timeout;
+    match crate::subprocess_probe::run_bounded_command_until_with_stdin(
+        &mut cmd,
+        Some(b"\n".to_vec()),
+        deadline,
+        4096,
+        4096,
+    ) {
+        Ok(output) => {
+            output.status.success() || !output.stdout.is_empty() || !output.stderr.is_empty()
         }
+        Err(_) => false,
     }
+}
 
-    // 1. Check if `radex` binary is executable (bounded <= 3s, stdin closed so it exits immediately).
-    let radex_available = run_bounded_probe("radex", &["--version"], PROBE_TIMEOUT).is_some();
+/// Probe local `radex` binary and Python `pythonradex` / `despotic` / `spectralradex` packages
+/// using an explicit Python executable (or `CGS_PYTHON` / `python3`) and optional `radex` binary path.
+///
+/// Never exposes `sys.executable` or any host filesystem paths in the returned status.
+pub fn detect_radex_bridge_with_python(
+    python_exe: Option<&str>,
+    env_group: Option<&str>,
+    radex_bin: Option<&str>,
+) -> RadexBridgeStatus {
+    let radex_program = radex_bin.unwrap_or("radex");
+    let radex_available = probe_radex_binary(radex_program, PROBE_TIMEOUT);
 
-    // 2. Check Python `despotic` and `spectralradex` without leaking any paths.
+    let resolved_python: String = python_exe
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            std::env::var("CGS_PYTHON")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "python3".to_string());
+
     let probe_script = "import importlib.util as u, json, sys\n\
 _out = sys.stdout\n\
 sys.stdout = sys.stderr\n\
-out = {'despotic': None, 'spectralradex': None}\n\
-for pkg in ('despotic', 'spectralradex'):\n\
+out = {'pythonradex': None, 'despotic': None, 'spectralradex': None}\n\
+for pkg in ('pythonradex', 'despotic', 'spectralradex'):\n\
     if u.find_spec(pkg) is not None:\n\
         try:\n\
             m = __import__(pkg)\n\
@@ -1094,11 +1400,17 @@ for pkg in ('despotic', 'spectralradex'):\n\
 _out.write(json.dumps(out) + '\\n')\n\
 _out.flush()\n";
 
+    let mut pythonradex_version = None;
     let mut despotic_version = None;
     let mut spectralradex_version = None;
 
-    if let Some(stdout) = run_bounded_probe("python3", &["-c", probe_script], PROBE_TIMEOUT) {
+    if let Some(stdout) = run_bounded_probe(&resolved_python, &["-c", probe_script], PROBE_TIMEOUT)
+    {
         if let Ok(v) = serde_json::from_str::<serde_json::Value>(stdout.trim()) {
+            pythonradex_version = v
+                .get("pythonradex")
+                .and_then(|x| x.as_str())
+                .and_then(sanitize_version_string);
             despotic_version = v
                 .get("despotic")
                 .and_then(|x| x.as_str())
@@ -1110,31 +1422,56 @@ _out.flush()\n";
         }
     }
 
+    let pythonradex_available = pythonradex_version.is_some();
     let despotic_available = despotic_version.is_some();
     let spectralradex_available = spectralradex_version.is_some();
-    let external_available = radex_available || despotic_available || spectralradex_available;
+    let external_available =
+        radex_available || pythonradex_available || despotic_available || spectralradex_available;
     let active_mode = if external_available {
-        "dual_engine_local_bridge_ready".to_string()
+        "upstream_ready".to_string()
     } else {
-        "native_analytic_lamda_approx".to_string()
+        "analytical_preview".to_string()
     };
 
-    let status = RadexBridgeStatus {
+    RadexBridgeStatus {
         toolkit_id: "radex".to_string(),
         native_engine: "cgs-core::radex_toolkit".to_string(),
         collision_rate_model: COLLISION_RATE_MODEL_NATIVE.to_string(),
         external_available,
         radex_available,
+        pythonradex_available,
         despotic_available,
         spectralradex_available,
+        pythonradex_version,
         despotic_version,
         spectralradex_version,
+        env_group: env_group.map(ToOwned::to_owned),
         active_mode,
-        install_hint: "pip install despotic spectralradex".to_string(),
-    };
+        install_hint: "Install the managed radex uv env (or pip install pythonradex)".to_string(),
+    }
+}
+
+/// Probe local `radex` binary and Python `pythonradex` / `despotic` / `spectralradex` packages.
+///
+/// Results are cached for 60 seconds and bounded to <= 3s per probe. Honors `CGS_PYTHON` and
+/// never exposes `sys.executable` or any host filesystem paths.
+pub fn detect_radex_bridge() -> RadexBridgeStatus {
+    static CACHE: OnceLock<Mutex<Option<(Instant, String, RadexBridgeStatus)>>> = OnceLock::new();
+    let lock = CACHE.get_or_init(|| Mutex::new(None));
+    let cache_key = std::env::var("CGS_PYTHON").unwrap_or_default();
+
+    if let Ok(guard) = lock.lock() {
+        if let Some((ts, ref key, ref cached)) = *guard {
+            if ts.elapsed() < PROBE_CACHE_TTL && *key == cache_key {
+                return cached.clone();
+            }
+        }
+    }
+
+    let status = detect_radex_bridge_with_python(None, None, None);
 
     if let Ok(mut guard) = lock.lock() {
-        *guard = Some((Instant::now(), status.clone()));
+        *guard = Some((Instant::now(), cache_key, status.clone()));
     }
     status
 }
@@ -1297,6 +1634,7 @@ mod tests {
             log_col_density: f64::NEG_INFINITY,
             line_width_kms: -5.0,
             t_bg_k: f64::NAN,
+            ..Default::default()
         };
         let res = run_radex_studio(&hostile);
 
@@ -1475,5 +1813,273 @@ mod tests {
                 tr.label
             );
         }
+    }
+
+    #[test]
+    fn r12_picard_solver_converges_across_full_432_point_grid_and_maser_cases() {
+        // Explicit audit repro cases that previously entered permanent 2-cycle oscillation
+        let repro_cases = [
+            RadexRunRequest {
+                molecule: RadexMolecule::Co,
+                geometry: RadexGeometry::PlaneParallelSlab,
+                t_kin_k: 150.0,
+                log_n_h2: 2.0,
+                log_col_density: 17.0,
+                line_width_kms: 2.0,
+                t_bg_k: 2.7255,
+                ..Default::default()
+            },
+            RadexRunRequest {
+                molecule: RadexMolecule::Co,
+                geometry: RadexGeometry::Lvg,
+                t_kin_k: 200.0,
+                log_n_h2: 4.5,
+                log_col_density: 19.0,
+                line_width_kms: 1.0,
+                t_bg_k: 2.7255,
+                ..Default::default()
+            },
+        ];
+        for (idx, req) in repro_cases.iter().enumerate() {
+            let res = run_radex_studio(req);
+            assert!(
+                res.summary.converged,
+                "Repro case {idx} failed to converge (iter={}, max_res={:e})",
+                res.summary.iterations,
+                res.summary.max_pop_residual
+            );
+            assert!(
+                res.summary.max_pop_residual < 1.0e-6,
+                "Repro case {idx} residual too large: {:e}",
+                res.summary.max_pop_residual
+            );
+        }
+
+        // Full 432-point UI parameter grid: 4 T_kin x 3 log_n_h2 x 3 log_N x 4 molecules x 3 geometries
+        let mut non_converged = 0usize;
+        for &mol in &[
+            RadexMolecule::Co,
+            RadexMolecule::Hcn,
+            RadexMolecule::HcoPlus,
+            RadexMolecule::Cs,
+        ] {
+            for &geom in &[
+                RadexGeometry::Lvg,
+                RadexGeometry::UniformSphere,
+                RadexGeometry::PlaneParallelSlab,
+            ] {
+                for &t_kin in &[15.0_f64, 50.0, 150.0, 300.0] {
+                    for &log_n_h2 in &[2.0_f64, 4.0, 6.0] {
+                        for &log_col in &[14.0_f64, 17.0, 19.0] {
+                            let res = run_radex_studio(&RadexRunRequest {
+                                molecule: mol,
+                                geometry: geom,
+                                t_kin_k: t_kin,
+                                log_n_h2,
+                                log_col_density: log_col,
+                                line_width_kms: 2.0,
+                                t_bg_k: 2.7255,
+                                ..Default::default()
+                            });
+                            if !res.summary.converged || res.summary.max_pop_residual >= 1.0e-6 {
+                                non_converged += 1;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            non_converged, 0,
+            "All 432 UI grid points must converge with max_pop_residual < 1e-6 (failed: {non_converged})"
+        );
+    }
+
+    #[test]
+    fn r12_radiation_temperature_is_continuous_across_ratio_unity_without_tex_clamping() {
+        let nu_hz = transition_freq_ghz(RadexMolecule::Co, 12) * 1.0e9;
+        let t_nu = H_OVER_K * nu_hz;
+        let j_bg = planck_j_nu_k(nu_hz, 2.7255);
+        let tau_coeff = 500.0_f64;
+        let pop_u = 1.0e-3_f64;
+        let g_u = 25.0_f64;
+        let g_l = 23.0_f64;
+
+        // 1. Continuity across ratio = 1 + eps and ratio = 1 - eps (eps = 1e-8)
+        let eps = 1.0e-8_f64;
+        let pop_l_pos = pop_u * (g_l / g_u) * (1.0 + eps);
+        let pop_l_neg = pop_u * (g_l / g_u) * (1.0 - eps);
+        let tau_pos = tau_coeff * pop_u * eps;
+        let tau_neg = tau_coeff * pop_u * (-eps);
+
+        let tr_pos =
+            compute_radiation_temperature_k(t_nu, tau_coeff, tau_pos, pop_u, pop_l_pos, g_u, g_l, j_bg);
+        let tr_neg =
+            compute_radiation_temperature_k(t_nu, tau_coeff, tau_neg, pop_u, pop_l_neg, g_u, g_l, j_bg);
+        let exact_limit = t_nu * tau_coeff * pop_u;
+
+        assert!(
+            (tr_pos - exact_limit).abs() / exact_limit < 1.0e-5,
+            "T_R(1+eps)={tr_pos} should match exact limit {exact_limit}"
+        );
+        assert!(
+            (tr_neg - exact_limit).abs() / exact_limit < 1.0e-5,
+            "T_R(1-eps)={tr_neg} should match exact limit {exact_limit}"
+        );
+        assert!(
+            (tr_pos - tr_neg).abs() / exact_limit < 1.0e-5,
+            "T_R must be continuous across ratio == 1: pos={tr_pos}, neg={tr_neg}"
+        );
+
+        // 2. Near-inversion ratio = 0.9999 must not suffer 66x T_ex clamping error
+        let ratio_inv = 0.9999_f64;
+        let pop_l_inv = pop_u * (g_l / g_u) * ratio_inv;
+        let tau_inv = tau_coeff * pop_u * (ratio_inv - 1.0);
+        let tr_inv = compute_radiation_temperature_k(
+            t_nu, tau_coeff, tau_inv, pop_u, pop_l_inv, g_u, g_l, j_bg,
+        );
+        let expected_j_ex = t_nu / (ratio_inv - 1.0);
+        let expected_tr = (expected_j_ex - j_bg) * (-(-tau_inv).exp_m1());
+        assert!(
+            (tr_inv - expected_tr).abs() / expected_tr.abs().max(1e-12) < 1.0e-10,
+            "T_R at ratio=0.9999 must use exact J_ex without T_ex clamping: got {tr_inv}, expected {expected_tr}"
+        );
+    }
+
+    #[test]
+    fn r12_cold_5k_lte_has_no_spurious_800k_tex_and_300k_hcn_partition_is_untruncated() {
+        // 1. Cold 5 K LTE gas: CO J=12-11 must not jump to ~800 K from 1e-30 population floor
+        let cold = run_radex_studio(&RadexRunRequest {
+            molecule: RadexMolecule::Co,
+            geometry: RadexGeometry::Lvg,
+            t_kin_k: 5.0,
+            log_n_h2: 8.0,
+            log_col_density: 15.0,
+            line_width_kms: 2.0,
+            t_bg_k: 2.7255,
+            ..Default::default()
+        });
+        assert!(cold.summary.converged);
+        let j12_11 = &cold.transitions[11];
+        assert!(
+            j12_11.t_ex_k < 10.0 && j12_11.t_ex_k >= 0.0,
+            "CO J=12-11 T_ex in 5 K LTE gas must stay near 5 K (not ~800 K), got {:.3} K",
+            j12_11.t_ex_k
+        );
+
+        // 2. High-T_kin optically thin LTE: CO at 300 K, log_n_h2=8.0 matches full Z = kT/(hB) + 1/3
+        let co_hot = run_radex_studio(&RadexRunRequest {
+            molecule: RadexMolecule::Co,
+            geometry: RadexGeometry::Lvg,
+            t_kin_k: 300.0,
+            log_n_h2: 8.0,
+            log_col_density: 12.0,
+            line_width_kms: 2.0,
+            t_bg_k: 2.7255,
+            ..Default::default()
+        });
+        assert!(co_hot.summary.converged);
+        let (co_b0, _, _, _, _) = RadexMolecule::Co.spec_params();
+        let co_z_full = 300.0 / (H_OVER_K * co_b0 * 1.0e9) + 1.0 / 3.0;
+        let co_pop0_expected = 1.0 / co_z_full;
+        assert!(
+            (co_hot.transitions[0].pop_lower - co_pop0_expected).abs() / co_pop0_expected < 0.02,
+            "CO J=0 LTE population at 300 K must match full partition function: got {:.5}, expected {:.5}",
+            co_hot.transitions[0].pop_lower,
+            co_pop0_expected
+        );
+
+        // 3. HCN at 300 K, log_n_h2=9.0: dynamic j_solve avoids >2x J_max=8 truncation inflation (1/62=0.0161)
+        let hcn_hot = run_radex_studio(&RadexRunRequest {
+            molecule: RadexMolecule::Hcn,
+            geometry: RadexGeometry::Lvg,
+            t_kin_k: 300.0,
+            log_n_h2: 9.0,
+            log_col_density: 12.0,
+            line_width_kms: 2.0,
+            t_bg_k: 2.7255,
+            ..Default::default()
+        });
+        assert!(hcn_hot.summary.converged);
+        assert_eq!(hcn_hot.transitions.len(), 8);
+        assert!(
+            hcn_hot.transitions[0].pop_lower < 0.011,
+            "HCN J=0 at 300 K, log_n_h2=9 must not be inflated by J_max=8 truncation (>0.016), got {:.5}",
+            hcn_hot.transitions[0].pop_lower
+        );
+    }
+
+    #[test]
+    fn r12_generate_run_despotic_py_preserves_unclamped_col_den() {
+        let co_low = generate_run_despotic_py(&RadexRunRequest {
+            molecule: RadexMolecule::Co,
+            log_col_density: 12.0,
+            ..Default::default()
+        });
+        assert!(
+            co_low.contains("c.colDen = 1.0000e16"),
+            "CO log_N=12 must export N_H = 1e16 without clamping: {co_low}"
+        );
+
+        let hcn_high = generate_run_despotic_py(&RadexRunRequest {
+            molecule: RadexMolecule::Hcn,
+            log_col_density: 20.0,
+            ..Default::default()
+        });
+        // HCN fiducial_abundance = 2e-8 => 1e20 / 2e-8 = 5e27
+        assert!(
+            hcn_high.contains("c.colDen = 5.0000e27"),
+            "HCN log_N=20 must export N_H = 5e27 without clamping: {hcn_high}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r12_bridge_probe_detects_stdin_radex_binary_and_custom_python() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!(
+            "cgs_radex_probe_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+
+        // Mock Fortran radex binary: fails if --version is passed, prints prompt on stdin EOF and exits 1
+        let mock_radex = dir.join("mock_radex");
+        std::fs::write(
+            &mock_radex,
+            "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then exit 2; fi\necho \"Molecular data file ?\"\nexit 1\n",
+        )
+        .expect("write mock radex");
+        std::fs::set_permissions(&mock_radex, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod mock radex");
+
+        assert!(
+            probe_radex_binary(mock_radex.to_str().unwrap(), Duration::from_secs(2)),
+            "probe_radex_binary must detect Fortran-style radex binary reading stdin without --version"
+        );
+
+        // Mock Python executable reporting pythonradex 3.0.2
+        let mock_py = dir.join("mock_python");
+        std::fs::write(
+            &mock_py,
+            "#!/bin/sh\necho '{\"pythonradex\": \"3.0.2\", \"despotic\": null, \"spectralradex\": null}'\n",
+        )
+        .expect("write mock python");
+        std::fs::set_permissions(&mock_py, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod mock python");
+
+        let status = detect_radex_bridge_with_python(
+            Some(mock_py.to_str().unwrap()),
+            Some("radex"),
+            Some(mock_radex.to_str().unwrap()),
+        );
+        assert!(status.radex_available);
+        assert!(status.pythonradex_available);
+        assert_eq!(status.pythonradex_version.as_deref(), Some("3.0.2"));
+        assert_eq!(status.env_group.as_deref(), Some("radex"));
+        assert_eq!(status.active_mode, "upstream_ready");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
