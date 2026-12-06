@@ -64,6 +64,10 @@ pub struct ImageFitsMeta {
     pub map_kind: String,
     /// Viewing orientation (`VIEW` card, e.g. `"face"`, `"edge"`, `"xy"`).
     pub view: String,
+    /// Optional SPH kernel deposition (`DEPOSIT` card). Omitted for `"fast"` or `None` so fast
+    /// FITS output remains byte-identical.
+    #[serde(default)]
+    pub deposition: Option<String>,
 }
 
 impl Default for ImageFitsMeta {
@@ -84,6 +88,7 @@ impl Default for ImageFitsMeta {
             redshift: 0.0,
             map_kind: "map".to_string(),
             view: "face".to_string(),
+            deposition: None,
         }
     }
 }
@@ -527,7 +532,7 @@ pub fn write_image_fits_2d(
         0.0
     };
 
-    let cards: Vec<[u8; FITS_CARD_BYTES]> = vec![
+    let mut cards: Vec<[u8; FITS_CARD_BYTES]> = vec![
         card_logical("SIMPLE", true, "Conforms to FITS standard"),
         card_int("BITPIX", -32, "IEEE single-precision floating point"),
         card_int("NAXIS", 2, "2D multi-messenger sky projection map"),
@@ -550,8 +555,16 @@ pub fn write_image_fits_2d(
         card_string("MAPKIND", map_kind_str, "Projected physical observable"),
         card_string("VIEW", view_str, "Projection viewing orientation"),
         card_string("ORIGIN", "HaloSight", "FITS file originator"),
-        finalize_card("END"),
     ];
+    if let Some(dep) = meta
+        .deposition
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("fast"))
+    {
+        cards.push(card_string("DEPOSIT", dep, "SPH kernel deposition method"));
+    }
+    cards.push(finalize_card("END"));
 
     let header_raw_bytes = cards.len() * FITS_CARD_BYTES;
     let header_blocks = header_raw_bytes.div_ceil(FITS_BLOCK_BYTES);
@@ -809,6 +822,7 @@ mod tests {
             redshift: 0.05,
             map_kind: "faraday_rm".to_string(),
             view: "face".to_string(),
+            deposition: None,
         };
 
         let bytes = write_image_fits_2d(&data, w, h, &meta);

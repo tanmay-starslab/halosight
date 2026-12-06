@@ -54,7 +54,7 @@ SED_WORKER = SCRIPTS_DIR / "upstream_sed_worker.py"
 BACKENDS_PROBE = SCRIPTS_DIR / "cgs_backends_probe.py"
 UPSTREAM_INSPECT = SCRIPTS_DIR / "cgs_upstream_inspect.py"
 
-VALID_ENGINE_MODES = {"upstream", "builtin_preview"}
+VALID_ENGINE_MODES = {"upstream", "builtin_preview", "analytical_preview"}
 
 
 # ---------------------------------------------------------------------------
@@ -466,7 +466,7 @@ def test_upstream_spec_worker_e2e_fits_csv_hdf5_and_confinement(
         "ion": "C IV 1548",
         "filename": "qso_spec.fits" if e2e_workspace.get("spec_fits") is not None else "qso_spec.csv",
     }
-    for step in ("continuum_fit", "line_id", "aodm", "voigt_fit", "trident_ray", "ew_limit"):
+    for step in ("continuum_fit", "line_id", "aodm", "voigt_fit", "trident_ray", "salsa_absorbers", "ew_limit"):
         payload = dict(base_spec, step=step)
         proc = run_worker(SPEC_WORKER, ["--run-step"], stdin_payload=payload)
         assert proc.returncode == 0, f"step={step}: {proc.stderr}"

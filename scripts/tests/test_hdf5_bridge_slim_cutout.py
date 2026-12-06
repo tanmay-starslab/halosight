@@ -80,6 +80,10 @@ def test_slim_cutout_code_comes_from_provenance_not_field_names(br, tmp_path: Pa
     _write(path, np.zeros((10, 3)), 100.0, source=source, header_extra=header_extra)
     with h5py.File(path, "r") as f:
         assert br.detect_sim_code(f, str(path))[0] == code
+    manifest = br.inspect_path(str(path))
+    assert manifest["sim_code"] == code
+    assert manifest["cutout_source"] == (source or "").lower()
+    assert manifest["simulation_name"] == (header_extra or {}).get("SimulationName", "")
 
 
 def _two_clumps(box: float):

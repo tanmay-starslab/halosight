@@ -687,7 +687,7 @@ mod fake_uv {
     /// A fake `uv`: `python install` succeeds; `sync` creates `venv/bin/python` (itself a fake that
     /// writes the self-test JSON) unless the mode file says `fail` or `sleep`.
     /// Temp dir removed on drop.
-    pub struct Tmp(PathBuf);
+    pub struct Tmp(pub PathBuf);
     impl std::ops::Deref for Tmp {
         type Target = Path;
         fn deref(&self) -> &Path {
@@ -1710,4 +1710,164 @@ async fn real_pinned_uv_archives_verify_and_bootstrap_an_install() {
     assert_eq!(g["state"], "ready");
     assert_eq!(g["selftest"]["imports"]["colossus"], "ok");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn parse_env_flag_recognizes_opt_in_values() {
+    for raw in ["1", " 1 ", "true", "TRUE", "yes", "on"] {
+        assert!(parse_env_flag(raw), "{raw:?} should enable shared mode");
+    }
+    for raw in ["", "0", "false", "no", "off", "2", "shared"] {
+        assert!(!parse_env_flag(raw), "{raw:?} should keep private 0700 mode");
+    }
+    let default_mgr = EnvsManager::new(None, Vec::new());
+    assert!(!default_mgr.is_shared());
+    assert_eq!(default_mgr.status(false)["shared"], false);
+    let shared_mgr = default_mgr.with_shared(true);
+    assert!(shared_mgr.is_shared());
+    assert_eq!(shared_mgr.status(false)["shared"], true);
+}
+
+#[cfg(unix)]
+#[test]
+fn default_private_mode_forces_0700_and_tightens_existing_0750_root() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = fake_uv::Tmp(crate::test_temp::unique_test_dir("envs-private-0700"));
+    let root = dir.join("root");
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o750)).unwrap();
+
+    let m = EnvsManager::new(Some(root.clone()), vec![mini()]);
+    assert_eq!(m.ensure_root().unwrap(), root);
+    assert_eq!(dir_mode(&root).unwrap() & 0o777, 0o700);
+
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let err = m.ensure_root().unwrap_err();
+    assert!(err.contains("world-writable"), "{err}");
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn shared_mode_uses_0750_and_preserves_setgid_2750() {
+    use std::os::unix::fs::PermissionsExt;
+    let (dir, uv) = fake_uv::setup("envs-shared-0750");
+    let root = dir.join("root");
+    let m = Arc::new(
+        EnvsManager::new(Some(root.clone()), vec![mini()])
+            .with_shared(true)
+            .with_uv(uv)
+            .with_net_check(NetCheck::Fixed(Ok(()))),
+    );
+    assert_eq!(m.status(false)["shared"], true);
+    let op = m.start("mini", "install").await.unwrap();
+    let done = fake_uv::wait_done(&m, &op).await;
+    assert_eq!(done["ok"], true, "{done}");
+
+    for p in [
+        root.clone(),
+        root.join("ops"),
+        root.join("locks"),
+        root.join("envs"),
+        root.join("envs").join("mini"),
+        m.current_dir("mini").unwrap(),
+    ] {
+        assert_eq!(
+            dir_mode(&p).unwrap() & 0o777,
+            0o750,
+            "{} must be 0750",
+            p.display()
+        );
+    }
+
+    // Pre-existing SGID 2750 root must keep both group access and setgid bit.
+    let sgid_root = dir.join("sgid-root");
+    std::fs::create_dir_all(&sgid_root).unwrap();
+    std::fs::set_permissions(&sgid_root, std::fs::Permissions::from_mode(0o2750)).unwrap();
+    let m_sgid = EnvsManager::new(Some(sgid_root.clone()), vec![mini()]).with_shared(true);
+    m_sgid.ensure_root().unwrap();
+    assert_eq!(dir_mode(&sgid_root).unwrap() & 0o2777, 0o2750);
+
+    // Pre-existing 0755 root tightens world access to 0750 while preserving group read/exec.
+    let world_read_root = dir.join("world-read-root");
+    std::fs::create_dir_all(&world_read_root).unwrap();
+    std::fs::set_permissions(&world_read_root, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let m_wr = EnvsManager::new(Some(world_read_root.clone()), vec![mini()]).with_shared(true);
+    m_wr.ensure_root().unwrap();
+    assert_eq!(dir_mode(&world_read_root).unwrap() & 0o777, 0o750);
+}
+
+#[cfg(unix)]
+#[test]
+fn shared_mode_refuses_group_writable_and_world_writable_roots() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = fake_uv::Tmp(crate::test_temp::unique_test_dir("envs-shared-refuse"));
+
+    for bad_mode in [0o770, 0o2770, 0o775] {
+        let root = dir.join(format!("group-write-{bad_mode:o}"));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(bad_mode)).unwrap();
+        let m = EnvsManager::new(Some(root.clone()), vec![mini()]).with_shared(true);
+        let err = m.ensure_root().unwrap_err();
+        assert!(err.contains("group-writable"), "{bad_mode:o}: {err}");
+        assert!(
+            !root.join("ops").exists(),
+            "refused root must not be mutated"
+        );
+    }
+
+    let ww_root = dir.join("world-write");
+    std::fs::create_dir_all(&ww_root).unwrap();
+    std::fs::set_permissions(&ww_root, std::fs::Permissions::from_mode(0o777)).unwrap();
+    let m = EnvsManager::new(Some(ww_root.clone()), vec![mini()]).with_shared(true);
+    let err = m.ensure_root().unwrap_err();
+    assert!(err.contains("world-writable"), "{err}");
+    std::fs::set_permissions(&ww_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn find_uv_and_managed_python_refuse_unsafe_roots() {
+    use std::os::unix::fs::PermissionsExt;
+    if std::env::var_os("CGS_PYTHON").is_some() {
+        return;
+    }
+    let dir = fake_uv::Tmp(crate::test_temp::unique_test_dir("envs-exec-guard"));
+    let root = dir.join("root");
+    let tools_uv = root.join("tools").join("uv").join("uv");
+    std::fs::create_dir_all(tools_uv.parent().unwrap()).unwrap();
+    std::fs::write(&tools_uv, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&tools_uv, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let env_name = format!("{}-{}", lock_hash("a"), lock_hash("b"));
+    let env_dir = root.join("envs").join("cgm").join(&env_name);
+    let py = venv_python(&env_dir);
+    std::fs::create_dir_all(py.parent().unwrap()).unwrap();
+    std::fs::write(root.join("envs").join("cgm").join("current"), &env_name).unwrap();
+    std::fs::write(&py, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&py, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Shared 0750 root is safe to read and execute from.
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o750)).unwrap();
+    let safe_shared = EnvsManager::new(Some(root.clone()), Vec::new())
+        .with_uv_bootstrap_only(None, None)
+        .with_shared(true);
+    assert_eq!(safe_shared.find_uv(), Some(tools_uv.clone()));
+    assert_eq!(safe_shared.managed_python_for_group("cgm"), Some(py.clone()));
+
+    // Group-writable shared root must not execute uv or python.
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o770)).unwrap();
+    assert_eq!(safe_shared.find_uv(), None);
+    assert_eq!(safe_shared.managed_python_for_group("cgm"), None);
+
+    // World-writable root must never execute uv or python in either mode.
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o777)).unwrap();
+    assert_eq!(safe_shared.find_uv(), None);
+    assert_eq!(safe_shared.managed_python_for_group("cgm"), None);
+    let private_mgr =
+        EnvsManager::new(Some(root.clone()), Vec::new()).with_uv_bootstrap_only(None, None);
+    assert_eq!(private_mgr.find_uv(), None);
+    assert_eq!(private_mgr.managed_python_for_group("cgm"), None);
+
+    std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
 }

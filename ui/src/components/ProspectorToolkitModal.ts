@@ -134,6 +134,10 @@ interface ProspectorBridgeStatus {
 export interface ProspectorToolkitModalOptions {
   onNotify?: (message: string, sub?: string) => void;
   onClose?: () => void;
+  onRunUpstream?: (handoff: {
+    redshift: number;
+    points: Array<{ label: string; wave_um: number; flux_ujy: number; err_ujy: number }>;
+  }) => void;
 }
 
 
@@ -390,7 +394,7 @@ export class ProspectorToolkitModal {
     if (this.bridgeStatus?.external_available) {
       setDetectedOnlyBadge(this.bridgeBadgeEl, `Prospector ${this.bridgeStatus.prospect_version ?? ''}`);
     } else {
-      this.bridgeBadgeEl.textContent = 'Native Rust FSPS Engine (Export run_prospector.py for dynesty)';
+      this.bridgeBadgeEl.textContent = 'Analytical Preview (HaloSight Rust model, not Prospector/FSPS)';
     }
   }
 
@@ -549,9 +553,10 @@ export class ProspectorToolkitModal {
         <div class="modal-header prospector-modal-header">
           <div class="prospector-title-group">
             <h2 class="modal-title">Prospector SED Studio</h2>
-            <span class="prospector-subtitle prospector-bridge-badge">Native Rust FSPS Engine (Export run_prospector.py for dynesty)</span>
+            <span class="prospector-subtitle prospector-bridge-badge">Analytical Preview (HaloSight Rust model, not Prospector/FSPS)</span>
           </div>
           <div class="prospector-header-actions">
+            ${this.opts.onRunUpstream ? '<button type="button" class="btn-secondary prospector-btn-run-upstream" data-tooltip="Hand off photometry and redshift to the real upstream Prospector Python runner in the managed sed env">Run Upstream</button>' : ''}
             <button type="button" class="btn-secondary prospector-btn-copy-py" data-tooltip="Copy canonical run_prospector.py">Copy run_prospector.py</button>
             <button type="button" class="btn-secondary prospector-btn-dl-py" data-tooltip="Download canonical run_prospector.py">Download .py</button>
             <button type="button" class="btn-secondary prospector-btn-popout" data-tooltip="Open in full-window tab">Pop Out</button>
@@ -700,6 +705,17 @@ export class ProspectorToolkitModal {
     });
 
     overlay.querySelector('.prospector-btn-close')?.addEventListener('click', () => this.close());
+    overlay.querySelector('.prospector-btn-run-upstream')?.addEventListener('click', () => {
+      if (!this.opts.onRunUpstream) return;
+      const pts = (this.result?.photometry ?? []).map((p) => ({
+        label: p.band_name,
+        wave_um: p.lambda_eff_um,
+        flux_ujy: p.obs_flux_ujy,
+        err_ujy: Math.max(p.obs_err_ujy, 1e-4),
+      }));
+      this.close();
+      this.opts.onRunUpstream({ redshift: this.config.redshift, points: pts });
+    });
 
     const copyPy = (): void => {
       if (!this.result) return;
