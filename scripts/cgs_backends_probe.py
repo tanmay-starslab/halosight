@@ -711,7 +711,7 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         upgrade_cmd="pip install --upgrade pynbody tangos",
         mamba_cmd="mamba install -c conda-forge pynbody tangos",
         min_version="1.6.0",
-        supported_extensions=(".hdf5", ".h5", ".dat", ".csv"),
+        supported_extensions=(".hdf5", ".h5", ".dat", ".csv", ".txt"),
     ),
     BackendSpec(
         id="ramses",

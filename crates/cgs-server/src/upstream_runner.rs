@@ -154,7 +154,7 @@ pub const BROWSE_FILE_EXTENSIONS: &[&str] = &[
 /// snapshots are always permitted once root-confined).
 pub const SUPPORTED_UPSTREAM_FILE_EXTENSIONS: &[&str] = &[
     "h5", "hdf5", "athdf", "fits", "fit", "fts", "csv", "tsv", "dat", "data", "txt", "asc", "ascii", "in",
-    "cfg", "toml", "yaml", "yml", "ini", "param", "feedme", "json", "npz", "npy",
+    "cfg", "toml", "yaml", "yml", "ini", "param", "feedme", "json", "npz", "npy", "std", "tipsy",
 ];
 
 /// Recognizes extensionless Enzo parameter entrypoints (`DDxxxx` / `RDxxxx`).

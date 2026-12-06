@@ -746,7 +746,7 @@ mod tests {
                 .to_string(),
             ))
             .unwrap();
-        let galpy_resp = app.oneshot(galpy_req).await.unwrap();
+        let galpy_resp = app.clone().oneshot(galpy_req).await.unwrap();
         assert_eq!(galpy_resp.status(), StatusCode::OK);
         let galpy_body = galpy_resp.into_body().collect().await.unwrap().to_bytes();
         let galpy_val: Value = serde_json::from_slice(&galpy_body).unwrap();
@@ -755,6 +755,100 @@ mod tests {
         assert_eq!(galpy_val["env_group"], "dyn");
         if galpy_mode == "upstream" {
             assert_eq!(galpy_val["result"]["engine"], "galpy");
+        }
+
+        // 6. Inspect-upload + upstream-run on pynbody returns honest cgm provenance
+        let pynbody_csv = b"x_kpc,y_kpc,z_kpc,mass_msun\n1.0,2.0,0.5,1e8\n-1.5,0.5,-0.2,1e8\n";
+        let pynbody_b64 = {
+            const TBL: &[u8; 64] =
+                b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let mut out = String::new();
+            for chunk in pynbody_csv.chunks(3) {
+                let b0 = chunk[0] as u32;
+                let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+                let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+                let n = (b0 << 16) | (b1 << 8) | b2;
+                out.push(TBL[((n >> 18) & 63) as usize] as char);
+                out.push(TBL[((n >> 12) & 63) as usize] as char);
+                out.push(if chunk.len() > 1 { TBL[((n >> 6) & 63) as usize] as char } else { '=' });
+                out.push(if chunk.len() > 2 { TBL[(n & 63) as usize] as char } else { '=' });
+            }
+            out
+        };
+        let pynbody_inspect_req = Request::builder()
+            .method("POST")
+            .uri("/api/wave3d/inspect-upload")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "toolkit": "pynbody",
+                    "filename": "particles.csv",
+                    "content_base64": pynbody_b64,
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let pynbody_inspect_resp = app.clone().oneshot(pynbody_inspect_req).await.unwrap();
+        assert_eq!(pynbody_inspect_resp.status(), StatusCode::OK);
+        let pynbody_inspect_body = pynbody_inspect_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        let pynbody_inspect_val: Value = serde_json::from_slice(&pynbody_inspect_body).unwrap();
+        assert_eq!(pynbody_inspect_val["format"], "csv");
+        assert_eq!(pynbody_inspect_val["row_count"], 2);
+        assert_eq!(
+            pynbody_inspect_val["columns"].as_array().unwrap(),
+            &vec![
+                json!("x_kpc"),
+                json!("y_kpc"),
+                json!("z_kpc"),
+                json!("mass_msun")
+            ]
+        );
+
+        let pynbody_run_req = Request::builder()
+            .method("POST")
+            .uri("/api/wave3d/upstream-run")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "toolkit": "pynbody",
+                    "params": {
+                        "preset": "romulus25_etg",
+                        "alignment": "principal_axes",
+                        "n_bins": 16,
+                        "log10_m200": 12.93,
+                        "concentration": 7.2,
+                        "r200_kpc": 405.0
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let pynbody_run_resp = app.oneshot(pynbody_run_req).await.unwrap();
+        assert_eq!(pynbody_run_resp.status(), StatusCode::OK);
+        let pynbody_run_body = pynbody_run_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        let pynbody_run_val: Value = serde_json::from_slice(&pynbody_run_body).unwrap();
+        let pynbody_mode = pynbody_run_val["engine_mode"].as_str().unwrap();
+        assert!(pynbody_mode == "upstream" || pynbody_mode == "analytical_preview");
+        assert_eq!(pynbody_run_val["env_group"], "cgm");
+        if pynbody_mode == "upstream" {
+            assert!(
+                matches!(
+                    pynbody_run_val["result"]["engine"].as_str(),
+                    Some("pynbody" | "pynbody+tangos")
+                ),
+                "unexpected pynbody upstream engine: {:?}",
+                pynbody_run_val["result"]["engine"]
+            );
         }
 
         let _ = std::fs::remove_dir_all(&tmp);

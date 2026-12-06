@@ -21,6 +21,7 @@
 //!    bounded-timeout local `pynbody` / `tangos` Python bridge probe.
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::f64::consts::PI;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -1416,7 +1417,11 @@ def pkg_ver(name):
         return "installed"
 print(json.dumps({"python_available": True, "pynbody": pkg_ver("pynbody"), "tangos": pkg_ver("tangos")}))"#;
 
-static SYNC_BRIDGE_CACHE: OnceLock<Mutex<Option<(Instant, PynbodyBridgeStatus)>>> = OnceLock::new();
+type BridgeCacheKey = Vec<(String, bool)>;
+
+static SYNC_BRIDGE_CACHE: OnceLock<
+    Mutex<HashMap<BridgeCacheKey, (Instant, PynbodyBridgeStatus)>>,
+> = OnceLock::new();
 
 /// Parse JSON output from [`PYNBODY_PROBE_CODE`] into [`PynbodyBridgeStatus`].
 pub fn parse_bridge_probe_output(stdout: &[u8]) -> Option<PynbodyBridgeStatus> {
@@ -1436,28 +1441,34 @@ pub fn parse_bridge_probe_output(stdout: &[u8]) -> Option<PynbodyBridgeStatus> {
     })
 }
 
-/// Cached, bounded-timeout (`<= 3s`) read-only local bridge probe for `pynbody` & `tangos`.
-pub fn detect_local_pynbody_bridge() -> PynbodyBridgeStatus {
-    let cache = SYNC_BRIDGE_CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = cache.lock() {
-        if let Some((cached_at, ref status)) = *guard {
-            if cached_at.elapsed() < BRIDGE_CACHE_TTL {
-                return status.clone();
-            }
+/// Clear the cached pynbody/Tangos bridge probe results (e.g., after installing `cgm` or in tests).
+pub fn clear_pynbody_bridge_cache() {
+    if let Some(cache) = SYNC_BRIDGE_CACHE.get() {
+        if let Ok(mut guard) = cache.lock() {
+            guard.clear();
         }
     }
-
-    let status = probe_local_python_sync(BRIDGE_PROBE_TIMEOUT).unwrap_or_else(fallback_native_bridge_status);
-
-    if let Ok(mut guard) = cache.lock() {
-        *guard = Some((Instant::now(), status.clone()));
-    }
-    status
 }
 
-fn probe_local_python_sync(timeout: Duration) -> Option<PynbodyBridgeStatus> {
-    let mut cmd = std::process::Command::new("python3");
-    cmd.args(["-I", "-c", PYNBODY_PROBE_CODE]);
+fn run_probe_with_timeout(
+    program: &str,
+    args: &[&str],
+    isolate_managed: bool,
+    timeout: Duration,
+) -> Option<Vec<u8>> {
+    let mut cmd = std::process::Command::new(program);
+    cmd.args(args);
+    if isolate_managed {
+        for var in [
+            "PYTHONPATH",
+            "PYTHONHOME",
+            "PYTHONSTARTUP",
+            "PYTHONUSERBASE",
+        ] {
+            cmd.env_remove(var);
+        }
+        cmd.env("PYTHONNOUSERSITE", "1");
+    }
     let output = crate::subprocess_probe::run_bounded_command_timeout(
         &mut cmd,
         timeout,
@@ -1468,7 +1479,125 @@ fn probe_local_python_sync(timeout: Duration) -> Option<PynbodyBridgeStatus> {
     if !output.status.success() {
         return None;
     }
-    parse_bridge_probe_output(&output.stdout)
+    Some(output.stdout)
+}
+
+fn resolve_env_python_candidates() -> Vec<(String, bool)> {
+    let mut candidates: Vec<(String, bool)> = Vec::new();
+    let mut push_unique = |exe: String, iso: bool| {
+        let trimmed = exe.trim().to_string();
+        if !trimmed.is_empty() && !candidates.iter().any(|(p, _)| p == &trimmed) {
+            candidates.push((trimmed, iso));
+        }
+    };
+
+    if let Ok(py) = std::env::var("CGS_PYTHON") {
+        if !py.trim().is_empty() {
+            push_unique(py, false);
+        }
+    }
+    for var in ["CGS_PYTHON_ENV", "VIRTUAL_ENV", "CONDA_PREFIX"] {
+        if let Ok(root) = std::env::var(var) {
+            let trimmed = root.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let base = std::path::Path::new(trimmed);
+            if base.is_file() {
+                push_unique(base.to_string_lossy().into_owned(), false);
+            } else {
+                for rel in ["bin/python3", "bin/python", "Scripts/python.exe"] {
+                    let cand = base.join(rel);
+                    if cand.is_file() {
+                        push_unique(cand.to_string_lossy().into_owned(), false);
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    push_unique("python3".to_string(), false);
+    push_unique("python".to_string(), false);
+    candidates
+}
+
+/// Safe, interpreter-scoped cached (`OnceLock` + 60s TTL), bounded-timeout (`<= 3s`) read-only
+/// probe checking whether `pynbody` and `tangos` are installed in the given candidate Python
+/// executables (`(program, isolate_managed)`).
+///
+/// Managed `uv` environments pass `isolate_managed = true` (strips `PYTHONPATH` and disables
+/// user site-packages without stripping venv site-packages via `-I`). Non-managed fallback
+/// interpreters pass `isolate_managed = false` so `CGS_PYTHON_ENV`/`VIRTUAL_ENV`/`CONDA_PREFIX`
+/// site-packages remain visible. Passing `force_refresh = true` bypasses the 60s cache read.
+pub fn probe_pynbody_bridge_candidates(
+    candidates: &[(&str, bool)],
+    force_refresh: bool,
+) -> PynbodyBridgeStatus {
+    let cache_key: BridgeCacheKey = candidates
+        .iter()
+        .map(|(p, iso)| ((*p).to_string(), *iso))
+        .collect();
+    let cache = SYNC_BRIDGE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if !force_refresh {
+        if let Ok(guard) = cache.lock() {
+            if let Some((cached_at, ref status)) = guard.get(&cache_key) {
+                if cached_at.elapsed() < BRIDGE_CACHE_TTL {
+                    return status.clone();
+                }
+            }
+        }
+    }
+
+    let mut first_valid: Option<PynbodyBridgeStatus> = None;
+    let mut partial_pynbody: Option<PynbodyBridgeStatus> = None;
+    let mut resolved: Option<PynbodyBridgeStatus> = None;
+
+    for &(program, isolate_managed) in candidates {
+        let Some(stdout) =
+            run_probe_with_timeout(program, &["-c", PYNBODY_PROBE_CODE], isolate_managed, BRIDGE_PROBE_TIMEOUT)
+        else {
+            continue;
+        };
+        let Some(status) = parse_bridge_probe_output(&stdout) else {
+            continue;
+        };
+        if status.external_bridge_ready {
+            resolved = Some(status);
+            break;
+        }
+        if status.pynbody_available && partial_pynbody.is_none() {
+            partial_pynbody = Some(status.clone());
+        }
+        if first_valid.is_none() {
+            first_valid = Some(status);
+        }
+    }
+
+    let status = resolved
+        .or(partial_pynbody)
+        .or(first_valid)
+        .unwrap_or_else(fallback_native_bridge_status);
+
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() > 32 {
+            guard.retain(|_, (ts, _)| ts.elapsed() < BRIDGE_CACHE_TTL);
+        }
+        guard.insert(cache_key, (Instant::now(), status.clone()));
+    }
+    status
+}
+
+/// Cached, bounded-timeout (`<= 3s`) read-only local bridge probe for `pynbody` & `tangos`,
+/// honoring `CGS_PYTHON`, `CGS_PYTHON_ENV`, `VIRTUAL_ENV`, and `CONDA_PREFIX` before `"python3"`.
+pub fn detect_local_pynbody_bridge_with_refresh(refresh: bool) -> PynbodyBridgeStatus {
+    let owned = resolve_env_python_candidates();
+    let refs: Vec<(&str, bool)> = owned.iter().map(|(p, iso)| (p.as_str(), *iso)).collect();
+    probe_pynbody_bridge_candidates(&refs, refresh)
+}
+
+/// Cached, bounded-timeout (`<= 3s`) read-only local bridge probe for `pynbody` & `tangos`.
+pub fn detect_local_pynbody_bridge() -> PynbodyBridgeStatus {
+    detect_local_pynbody_bridge_with_refresh(false)
 }
 
 #[cfg(test)]
@@ -1872,5 +2001,92 @@ mod tests {
         }
         let rel_sfr = (res.sfr_total_msun_yr - sfr_ref.max(1e-5)).abs() / sfr_ref.max(1e-5);
         assert!(rel_sfr <= 1e-12, "Kennicutt-Schmidt SFR parity drift: {rel_sfr}");
+    }
+
+    #[test]
+    fn exported_python_scripts_pass_ast_parse_for_all_alignment_modes() {
+        for mode in [
+            AlignmentMode::FaceOn,
+            AlignmentMode::EdgeOn,
+            AlignmentMode::PrincipalAxes,
+        ] {
+            let req = PynbodyToolkitRequest {
+                alignment: mode,
+                ..PynbodyToolkitRequest::default()
+            };
+            let res = run_pynbody_toolkit(&req).expect("default run should succeed");
+            let mut cmd = std::process::Command::new("python3");
+            cmd.args([
+                "-c",
+                "import ast, sys; ast.parse(sys.stdin.read())",
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+            let mut child = cmd.spawn().expect("python3 must spawn for ast.parse check");
+            if let Some(mut stdin) = child.stdin.take() {
+                use std::io::Write;
+                stdin
+                    .write_all(res.run_pynbody_tangos_py.as_bytes())
+                    .expect("write script to stdin");
+            }
+            let out = child.wait_with_output().expect("wait for python3 ast.parse");
+            assert!(
+                out.status.success(),
+                "ast.parse failed for mode={mode:?}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_pynbody_bridge_candidates_scopes_cache_and_honors_refresh() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-pynbody-bridge-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let fake_py = tmp.join("fake-cgm-python");
+        std::fs::write(
+            &fake_py,
+            "#!/bin/sh\necho '{\"python_available\":true,\"pynbody\":\"2.8.0\",\"tangos\":\"1.13.0\"}'\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&fake_py).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_py, perms).unwrap();
+
+        clear_pynbody_bridge_cache();
+        let py_str = fake_py.to_string_lossy().to_string();
+        let status = probe_pynbody_bridge_candidates(&[(py_str.as_str(), true)], false);
+        assert!(status.native_available);
+        assert!(status.python_available);
+        assert!(status.pynbody_available);
+        assert_eq!(status.pynbody_version.as_deref(), Some("2.8.0"));
+        assert!(status.tangos_available);
+        assert_eq!(status.tangos_version.as_deref(), Some("1.13.0"));
+        assert!(status.external_bridge_ready);
+
+        // Overwrite mock script to simulate env removal/upgrade; cached read returns old until refresh=true
+        std::fs::write(
+            &fake_py,
+            "#!/bin/sh\necho '{\"python_available\":true,\"pynbody\":null,\"tangos\":null}'\n",
+        )
+        .unwrap();
+        let cached = probe_pynbody_bridge_candidates(&[(py_str.as_str(), true)], false);
+        assert!(cached.external_bridge_ready);
+
+        let refreshed = probe_pynbody_bridge_candidates(&[(py_str.as_str(), true)], true);
+        assert!(!refreshed.pynbody_available);
+        assert!(!refreshed.tangos_available);
+        assert!(!refreshed.external_bridge_ready);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

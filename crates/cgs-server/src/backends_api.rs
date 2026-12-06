@@ -70,6 +70,7 @@ pub const UPSTREAM_EXEC_BACKENDS: &[&str] = &[
     "swift",
     "enzo-grackle",
     "smart",
+    "pynbody-tangos",
     "gizmo-fire",
     "emcee",
     "dynesty",
