@@ -1057,6 +1057,12 @@ fn enable_webkit_media_stream(webview: &tauri::Webview<tauri::Wry>) {
     });
 }
 
+/// Single expansion site for `tauri::generate_context!()` so macOS does not emit duplicate
+/// `_EMBED_INFO_PLIST` symbols when compiling both `main()` and unit tests.
+fn desktop_context() -> tauri::Context<tauri::Wry> {
+    tauri::generate_context!()
+}
+
 fn main() {
     let server_handle_slot: Arc<Mutex<Option<EmbeddedServerHandle>>> = Arc::new(Mutex::new(None));
     let server_status_slot: Arc<Mutex<EmbeddedServerStatus>> =
@@ -1205,7 +1211,7 @@ fn main() {
             }
             Ok(())
         })
-        .build(tauri::generate_context!())
+        .build(desktop_context())
         .expect("error while building HaloSight desktop application");
 
     app.run(move |_app_handle, event| {
@@ -1637,7 +1643,7 @@ mod tests {
 
     #[test]
     fn test_app_manifest_enforces_updater_acl_on_main_window_only() {
-        let mut ctx: tauri::Context<tauri::Wry> = tauri::generate_context!();
+        let mut ctx: tauri::Context<tauri::Wry> = desktop_context();
         let authority = ctx.runtime_authority_mut();
 
         assert!(authority
