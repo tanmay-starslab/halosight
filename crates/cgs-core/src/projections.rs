@@ -296,6 +296,15 @@ impl ProjectionCamera {
             _ => Self::from_basis(xh, yh, lh, "face"),
         }
     }
+
+    /// Whether `+right` points toward celestial East for an observer at `-los` (`+los` receding)
+    /// with North along `+up`.
+    ///
+    /// On the sky, East × North points away from the observer (`+los`), so East = `+right`
+    /// iff `(right × up) · los > 0`, which gives `CDELT1 > 0` (matching `ppv_cube_fits`).
+    pub fn east_is_right(&self) -> bool {
+        vec_dot(vec_cross(self.right, self.up), self.los) > 0.0
+    }
 }
 
 /// Request parameters for 2D sky projection bundle computation.
@@ -1866,6 +1875,97 @@ mod tests {
             let (ref_p5, ref_p99) = scale_invariant_percentiles(&m_sub.values, 5.0, 99.0);
             assert!((m_sub.p5 - ref_p5).abs() <= 1e-12 * ref_p5.abs().max(1.0));
             assert!((m_sub.p99 - ref_p99).abs() <= 1e-12 * ref_p99.abs().max(1.0));
+        }
+    }
+
+    #[test]
+    fn test_2d_map_sky_parity_east_lands_at_larger_ra() {
+        // Issue #1524: Observer at -los (+los receding), North along +up.
+        // On the sky, East x North points away from the observer (+los), so East = up x los.
+        // A gas cell placed toward East must land at larger RA in the exported 2D FITS WCS
+        // for every named view, orbit camera, and left-handed camera.
+        let base = build_uniform_slab_snapshot(4, 4, 4, 20.0, 20.0, 1e-2, 1.16e-2, 1e6, 0.0, 0.0);
+        let mut cameras: Vec<(&str, ProjectionCamera)> = ["face", "edge", "xy", "xz", "yz"]
+            .into_iter()
+            .map(|v| (v, ProjectionCamera::from_view_name(&base, v)))
+            .collect();
+        cameras.push(("orbit", ProjectionCamera::from_angles(35.0, 20.0, 15.0)));
+        cameras.push((
+            "left_handed",
+            ProjectionCamera::from_basis([1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, 1.0], "lh"),
+        ));
+
+        for (label, cam) in cameras {
+            let (u, l) = (cam.up, cam.los);
+            // East = up x los (so East x North = (up x los) x up = +los for orthonormal up, los)
+            let east = vec_cross(u, l);
+            let p = [10.0 * east[0], 10.0 * east[1], 10.0 * east[2]];
+            let q = [-p[0], -p[1], -p[2]];
+
+            // Two cells symmetric about the origin so effective_center_kpc() stays at [0, 0, 0],
+            // with the East cell 10^6x denser than its mirror.
+            let mut snap = build_uniform_slab_snapshot(2, 1, 1, 20.0, 20.0, 1e-2, 1.16e-2, 1e6, 0.0, 0.0);
+            snap.meta.redshift = 0.2;
+            snap.x_kpc = vec![p[0] as f32, q[0] as f32];
+            snap.y_kpc = vec![p[1] as f32, q[1] as f32];
+            snap.z_kpc = vec![p[2] as f32, q[2] as f32];
+            snap.nh_cm3 = vec![1e-1, 1e-7];
+            snap.ne_cm3 = vec![1.16e-1, 1.16e-7];
+            snap.mass_msun = vec![1e6, 1.0];
+            snap.hsml_kpc = vec![2.0, 2.0];
+            snap.meta.center_kpc = [0.0, 0.0, 0.0];
+
+            let n = 32usize;
+            let half = 20.0_f64;
+            let cfg = ProjectionConfig {
+                maps: vec![ProjectionMapKind::FrbDm],
+                size: n,
+                half_extent_kpc: half,
+                camera: cam,
+            };
+            let bundle = project_multi_messenger_maps(&snap, &cfg);
+            let map = &bundle.maps[0];
+            assert_eq!(map.width, n);
+            assert_eq!(map.height, n);
+            let kpc_per_arcsec = crate::regions::wcs_kpc_per_arcsec(0.2);
+            let pix_deg = bundle.pixel_scale_kpc / kpc_per_arcsec / 3600.0;
+            let meta = crate::fits_export::FitsWcsMetadata::sky_tan_2d(
+                "East-Parity",
+                "DM",
+                "pc cm^-3",
+                n,
+                n,
+                180.0,
+                0.0,
+                pix_deg,
+                0.2,
+            )
+            .with_east_is_right(cam.east_is_right());
+            let bytes = crate::fits_export::write_fits_2d(&map.values, n, n, &meta).unwrap();
+            let (hdr, pix) = crate::fits_export::read_fits_f32_pixels(&bytes).unwrap();
+
+            let col_sum = |ix: usize| -> f64 { (0..n).map(|iy| pix[iy * n + ix] as f64).sum() };
+            let left_sum: f64 = (0..n / 2).map(col_sum).sum();
+            let right_sum: f64 = (n / 2..n).map(col_sum).sum();
+            assert!(
+                right_sum > 1e3 * left_sum || left_sum > 1e3 * right_sum,
+                "{label}: left={left_sum} right={right_sum}"
+            );
+            let east_on_high_x = right_sum > left_sum;
+            // RA increases with pixel x iff CDELT1 > 0, so the East cell lands at larger RA
+            // iff east_on_high_x == (CDELT1 > 0).
+            assert_eq!(
+                east_on_high_x,
+                hdr.cdelt[0] > 0.0,
+                "{label}: east_on_high_x={east_on_high_x}, cdelt1={}",
+                hdr.cdelt[0]
+            );
+            // Verify explicit expected parity for right-handed vs left-handed cameras.
+            if label == "left_handed" {
+                assert!(hdr.cdelt[0] < 0.0, "left-handed camera must have CDELT1 < 0");
+            } else {
+                assert!(hdr.cdelt[0] > 0.0, "{label}: right-handed camera must have CDELT1 > 0");
+            }
         }
     }
 }

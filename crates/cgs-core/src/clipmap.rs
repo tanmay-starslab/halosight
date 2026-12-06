@@ -18,8 +18,6 @@ use std::time::Instant;
 const PROTON_MASS_G: f64 = 1.67262192369e-24;
 const MSUN_G: f64 = 1.98847e33;
 const KPC_CM: f64 = 3.08567758e21;
-const HYDROGEN_MASS_FRAC: f64 = 0.76;
-const PROTON_OVER_XH: f64 = PROTON_MASS_G / HYDROGEN_MASS_FRAC;
 const MSUN_OVER_KPC3: f64 = MSUN_G / (KPC_CM * KPC_CM * KPC_CM);
 const THREE_OVER_FOUR_PI: f64 = 3.0 / (4.0 * std::f64::consts::PI);
 
@@ -178,6 +176,7 @@ impl AdaptiveClipmapBrick {
                 snapshot.mass_msun[cid],
                 snapshot.nh_cm3[cid],
                 snapshot.hsml_kpc[cid],
+                snapshot.cell_x_h(cid),
             );
             let raw_rad_vox = ((h_kpc * inv_dx) as f32).max(GAS_H_MIN_VOX);
 
@@ -317,19 +316,36 @@ impl AdaptiveClipmapBrick {
                 // because classify_cell re-tests every candidate. The query centre is rounded to f32,
                 // so far from the origin also add that rounding (|c| * f32::EPSILON per axis).
                 let max_rad = idx.max_kernel_kpc.max(GAS_H_MIN_VOX as f64 * voxel_size_kpc);
-                // Periodic queries are centred up to one period away from the brick centre.
+                // Periodic queries wrap center_kpc into the same period as idx.center_kpc so
+                // the 27 [-1, 0, 1]*L shifts cover every cell even when center_kpc is shifted by
+                // multiple box lengths from the stored coordinates.
+                let query_center = if periodic {
+                    [
+                        center_kpc[0]
+                            - ((center_kpc[0] - idx.center_kpc[0]) / period_kpc).round()
+                                * period_kpc,
+                        center_kpc[1]
+                            - ((center_kpc[1] - idx.center_kpc[1]) / period_kpc).round()
+                                * period_kpc,
+                        center_kpc[2]
+                            - ((center_kpc[2] - idx.center_kpc[2]) / period_kpc).round()
+                                * period_kpc,
+                    ]
+                } else {
+                    center_kpc
+                };
                 let shift_max = if periodic { period_kpc } else { 0.0 };
                 let c_abs =
-                    center_kpc.iter().fold(0.0_f64, |a, c| a.max(c.abs())) + shift_max;
+                    query_center.iter().fold(0.0_f64, |a, c| a.max(c.abs())) + shift_max;
                 let cull_r = (3.0_f64.sqrt() * (hw + max_rad + c_abs * f32::EPSILON as f64)
                     * (1.0 + 1e-5)
                     + voxel_size_kpc) as f32;
                 let query = |shift: [f64; 3]| {
                     idx.within_radius(
                         [
-                            (center_kpc[0] + shift[0]) as f32,
-                            (center_kpc[1] + shift[1]) as f32,
-                            (center_kpc[2] + shift[2]) as f32,
+                            (query_center[0] + shift[0]) as f32,
+                            (query_center[1] + shift[1]) as f32,
+                            (query_center[2] + shift[2]) as f32,
                         ],
                         cull_r,
                     )
@@ -799,12 +815,17 @@ fn build_z_buckets_csr(cells: &[ActiveBrickCell], num_slices: usize) -> (Vec<usi
 }
 
 #[inline]
-fn cell_volume_and_hsml_kpc(mass_msun: f32, nh_cm3: f32, hsml_kpc: f32) -> (Option<f64>, f64) {
+fn cell_volume_and_hsml_kpc(
+    mass_msun: f32,
+    nh_cm3: f32,
+    hsml_kpc: f32,
+    x_h: f64,
+) -> (Option<f64>, f64) {
     let m = mass_msun as f64;
     let nh = nh_cm3 as f64;
     let hsml = hsml_kpc as f64;
     if m > 0.0 && m.is_finite() && nh > 0.0 && nh.is_finite() {
-        let rho_cgs = (nh * PROTON_OVER_XH).max(1e-40);
+        let rho_cgs = (nh * PROTON_MASS_G / x_h).max(1e-40);
         let vol_kpc3 = (m * MSUN_OVER_KPC3) / rho_cgs;
         let vol_opt = if vol_kpc3.is_finite() && vol_kpc3 > 0.0 {
             Some(vol_kpc3)
@@ -825,15 +846,16 @@ fn cell_volume_and_hsml_kpc(mass_msun: f32, nh_cm3: f32, hsml_kpc: f32) -> (Opti
     (None, if hsml.is_finite() && hsml > 0.0 { hsml } else { 0.0 })
 }
 
-/// Cell volume `m / rho` [kpc^3], evaluated exactly as in `cell_volume_and_hsml_kpc` (same
-/// validity checks, density floor and operation order), or `0` for a cell without a gas kernel.
+/// Cell volume `m / rho` [kpc^3] using per-cell hydrogen mass fraction `x_h`, evaluated exactly
+/// as in `cell_volume_and_hsml_kpc` (same validity checks, density floor and operation order),
+/// or `0` for a cell without a gas kernel.
 /// Rounding is monotone, so `gas_kernel_kpc` of the maximum bounds every cell's `h_gas` exactly.
 #[inline]
-pub(crate) fn cell_gas_volume_kpc3(mass_msun: f32, nh_cm3: f32) -> f64 {
+pub(crate) fn cell_gas_volume_kpc3(mass_msun: f32, nh_cm3: f32, x_h: f64) -> f64 {
     let m = mass_msun as f64;
     let nh = nh_cm3 as f64;
     if m > 0.0 && m.is_finite() && nh > 0.0 && nh.is_finite() {
-        let vol_kpc3 = (m * MSUN_OVER_KPC3) / (nh * PROTON_OVER_XH).max(1e-40);
+        let vol_kpc3 = (m * MSUN_OVER_KPC3) / (nh * PROTON_MASS_G / x_h).max(1e-40);
         if vol_kpc3.is_finite() {
             return vol_kpc3;
         }
@@ -849,8 +871,8 @@ pub(crate) fn gas_kernel_kpc(vol_kpc3: f64) -> f64 {
 
 #[cfg(test)]
 #[inline]
-fn cell_volume_kpc3(mass_msun: f32, nh_cm3: f32, hsml_kpc: f32) -> f64 {
-    let (vol_opt, _) = cell_volume_and_hsml_kpc(mass_msun, nh_cm3, hsml_kpc);
+fn cell_volume_kpc3(mass_msun: f32, nh_cm3: f32, hsml_kpc: f32, x_h: f64) -> f64 {
+    let (vol_opt, _) = cell_volume_and_hsml_kpc(mass_msun, nh_cm3, hsml_kpc, x_h);
     if let Some(v) = vol_opt {
         return v;
     }
@@ -860,8 +882,8 @@ fn cell_volume_kpc3(mass_msun: f32, nh_cm3: f32, hsml_kpc: f32) -> f64 {
 
 #[cfg(test)]
 #[inline]
-fn gas_smoothing_length_kpc(mass_msun: f32, nh_cm3: f32, hsml_kpc: f32) -> f64 {
-    cell_volume_and_hsml_kpc(mass_msun, nh_cm3, hsml_kpc).1
+fn gas_smoothing_length_kpc(mass_msun: f32, nh_cm3: f32, hsml_kpc: f32, x_h: f64) -> f64 {
+    cell_volume_and_hsml_kpc(mass_msun, nh_cm3, hsml_kpc, x_h).1
 }
 
 #[inline]
@@ -956,6 +978,10 @@ fn sample_coarse_trilinear(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ionization::X_H_DEFAULT;
+    use crate::snapshot::ElementAbundances;
+
+    const PROTON_OVER_XH_DEFAULT: f64 = PROTON_MASS_G / X_H_DEFAULT;
 
     fn make_mixed_fine_coarse_snapshot() -> GasSnapshot {
         let mut snap = GasSnapshot::load_preset("demo-cgm", Some(48)).unwrap();
@@ -1025,6 +1051,7 @@ mod tests {
                     snap.mass_msun[cid],
                     snap.nh_cm3[cid],
                     snap.hsml_kpc[cid],
+                    snap.cell_x_h(cid),
                 );
                 let raw_rad_vox = ((h_kpc * inv_dx) as f32).max(GAS_H_MIN_VOX);
                 if gx + raw_rad_vox < 0.0
@@ -1046,6 +1073,7 @@ mod tests {
                         snap.mass_msun[cid],
                         snap.nh_cm3[cid],
                         snap.hsml_kpc[cid],
+                        snap.cell_x_h(cid),
                     );
                     (val_lin * vol, vol)
                 } else {
@@ -1200,8 +1228,8 @@ mod tests {
             let m = snap.mass_msun[i];
             let nh = snap.nh_cm3[i];
             let h = snap.hsml_kpc[i];
-            let (vol_opt, h_got) = cell_volume_and_hsml_kpc(m, nh, h);
-            let rho_ref = (nh as f64 * PROTON_MASS_G) / HYDROGEN_MASS_FRAC;
+            let (vol_opt, h_got) = cell_volume_and_hsml_kpc(m, nh, h, snap.cell_x_h(i));
+            let rho_ref = (nh as f64 * PROTON_MASS_G) / X_H_DEFAULT;
             let vol_ref = (m as f64 * MSUN_G) / rho_ref.max(1e-40) / (KPC_CM * KPC_CM * KPC_CM);
             let h_ref = (2.0 * ((3.0 * vol_ref) / (4.0 * std::f64::consts::PI)).cbrt()).max(h as f64);
             let vol_got = vol_opt.unwrap();
@@ -1358,8 +1386,12 @@ mod tests {
         ] {
             let idx = SpatialIndex::build(&snap);
             for i in 0..snap.len() {
-                let (_, h) =
-                    cell_volume_and_hsml_kpc(snap.mass_msun[i], snap.nh_cm3[i], snap.hsml_kpc[i]);
+                let (_, h) = cell_volume_and_hsml_kpc(
+                    snap.mass_msun[i],
+                    snap.nh_cm3[i],
+                    snap.hsml_kpc[i],
+                    snap.cell_x_h(i),
+                );
                 assert!(h <= idx.max_kernel_kpc, "cell {i}: h={h} > bound {}", idx.max_kernel_kpc);
             }
         }
@@ -1451,7 +1483,7 @@ mod tests {
                     snap.z_kpc[c] = (origin[2] + l as f64 * s) as f32;
                     snap.nh_cm3[c] = nh(parity) as f32;
                     snap.mass_msun[c] =
-                        (vol(parity) * nh(parity) * PROTON_OVER_XH / MSUN_OVER_KPC3) as f32;
+                        (vol(parity) * nh(parity) * PROTON_OVER_XH_DEFAULT / MSUN_OVER_KPC3) as f32;
                     snap.hsml_kpc[c] = 0.0;
                 }
             }
@@ -1483,7 +1515,11 @@ mod tests {
             let hw = brick.half_size_kpc;
             assert_eq!(brick.non_empty_voxels, n * n * n, "hw {hw} kpc has empty voxels");
             let worst = worst_dex(brick, truth);
-            assert!(worst < 0.01, "hw {hw} kpc: worst |d log n_H| = {worst}");
+            // Uniform medium must be flat to f32 machine precision (no kernel ripple or deep-zoom drop).
+            assert!(
+                worst < 1e-5,
+                "hw {hw} kpc: worst |d log n_H| = {worst:.3e} (expected < 1e-5)"
+            );
         }
     }
 
@@ -1596,7 +1632,7 @@ mod tests {
         snap.nh_cm3.push(1e-2);
         snap.temp_k.push(1e4);
         snap.metallicity_zsun.push(0.3);
-        snap.mass_msun.push((vol * 1e-2 * PROTON_OVER_XH / MSUN_OVER_KPC3) as f32);
+        snap.mass_msun.push((vol * 1e-2 * PROTON_OVER_XH_DEFAULT / MSUN_OVER_KPC3) as f32);
         snap.hsml_kpc.push(hsml_kpc);
         snap
     }
@@ -1615,12 +1651,26 @@ mod tests {
             a.values.iter().zip(&b.values).map(|(x, y)| (x - y).abs() as f64).fold(0.0, f64::max)
         };
         // Same 1.3% kernel change on the coarse grid alone: the step any kernel change makes.
-        let across = max_step(15.9, 16.1);
+        let across_lo = max_step(11.9, 12.1);
+        let across_mid = max_step(15.9, 16.1);
+        let across_hi = max_step(19.9, 20.1);
         let coarse_only = max_step(21.9, 22.1);
-        assert!(
-            across < 0.01 && across < 1.5 * coarse_only,
-            "step across the split {across} dex, coarse-only step {coarse_only} dex"
-        );
+        for (label, step) in [
+            ("11.9->12.1 (enter blend)", across_lo),
+            ("15.9->16.1 (mid blend)", across_mid),
+            ("19.9->20.1 (leave blend)", across_hi),
+        ] {
+            assert!(
+                step < 0.01 && step < 1.5 * coarse_only,
+                "{label}: step {step} dex, coarse-only step {coarse_only} dex"
+            );
+        }
+        // Cell count stays invariant across all blend regimes (no double-counting in the blend band).
+        let active_lo = brick_1kpc(&medium_with_big_cell(11.9, true)).active_cells_used;
+        let active_mid = brick_1kpc(&medium_with_big_cell(16.0, true)).active_cells_used;
+        let active_hi = brick_1kpc(&medium_with_big_cell(20.1, true)).active_cells_used;
+        assert_eq!(active_lo, active_mid);
+        assert_eq!(active_mid, active_hi);
 
         // Isolated cell: its value is constant over the footprint, and the physical footprint
         // grows only as the kernel volume does.
@@ -1646,7 +1696,14 @@ mod tests {
         snap.meta.box_size_kpc = box_kpc;
         let truth = (1e-3_f32 as f64).log10();
         let n = 32;
-        let centres = [[50.0, 50.0, 50.0], [0.0, 50.0, 50.0], [0.0, 0.0, 0.0], [100.0, 99.0, 1.0]];
+        let centres = [
+            [50.0, 50.0, 50.0],
+            [0.0, 50.0, 50.0],
+            [0.0, 0.0, 0.0],
+            [100.0, 99.0, 1.0],
+            [200.0, -100.0, 50.0],
+            [-100.0, 200.0, 200.0],
+        ];
         for periodic in [true, false] {
             snap.meta.periodic = periodic;
             let idx = SpatialIndex::build(&snap);
@@ -1661,13 +1718,123 @@ mod tests {
                 let full = a.non_empty_voxels == n * n * n;
                 if periodic {
                     assert!(full, "{c:?}: {} empty voxels", n * n * n - a.non_empty_voxels);
-                    assert!(worst_dex(&a, truth) < 1e-4, "{c:?}");
+                    assert!(worst_dex(&a, truth) < 1e-5, "{c:?}");
                 } else if c != [50.0, 50.0, 50.0] {
                     // Same bricks without the wrap: part of each lies outside the gas.
                     assert!(!full, "{c:?} should be partly empty without periodic wrap");
                 }
             }
         }
+    }
+
+    fn attach_h_frac(snap: &mut GasSnapshot, h_frac: Vec<f32>) {
+        let n = snap.len();
+        snap.element_abundances = Some(ElementAbundances {
+            c_frac: vec![0.0; n],
+            n_frac: vec![0.0; n],
+            o_frac: vec![0.0; n],
+            ne_frac: vec![0.0; n],
+            mg_frac: vec![0.0; n],
+            si_frac: vec![0.0; n],
+            fe_frac: vec![0.0; n],
+            h_frac,
+        });
+    }
+
+    #[test]
+    fn per_cell_x_h_removes_fixed_076_volume_and_mixing_bias() {
+        // Issue #1580 item 3: V = m / (n_H m_p / X_H) must use each cell's own X_H.
+        // For X_H = 0.70, using a fixed 0.76 inflates V by 0.76 / 0.70 = 1.0857 (+8.6%).
+        let vol_true = 125.0_f64;
+        let nh0 = 2e-3_f64;
+        let xh0 = 0.70_f64;
+        let m0 = (vol_true * nh0 * (PROTON_MASS_G / xh0) / MSUN_OVER_KPC3) as f32;
+        let (vol_got, _) = cell_volume_and_hsml_kpc(m0, nh0 as f32, 0.0, xh0);
+        let rel_vol_err = (vol_got.unwrap() / vol_true - 1.0).abs();
+        assert!(rel_vol_err < 1e-6, "exact X_H=0.70 volume rel err {rel_vol_err:.3e}");
+
+        // Two co-located cells of identical physical volume V_0 and identical hsml (dominating
+        // 2 r_eq), but different X_H (0.70 vs 0.76) and n_H (2e-3 vs 1e-3).
+        // Exact volume-weighted mean is (2e-3 + 1e-3) / 2 = 1.5e-3; fixed X_H = 0.76 would bias
+        // the X_H = 0.70 cell's volume weight by +8.6%, giving 1.5205e-3 (+0.0059 dex).
+        let mut snap = uniform_snapshot(2);
+        let v0 = 8.0_f64;
+        let nh1 = 1e-3_f64;
+        let xh1 = 0.76_f64;
+        snap.nh_cm3[0] = nh0 as f32;
+        snap.mass_msun[0] = (v0 * nh0 * (PROTON_MASS_G / xh0) / MSUN_OVER_KPC3) as f32;
+        snap.hsml_kpc[0] = 6.0;
+        snap.nh_cm3[1] = nh1 as f32;
+        snap.mass_msun[1] = (v0 * nh1 * (PROTON_MASS_G / xh1) / MSUN_OVER_KPC3) as f32;
+        snap.hsml_kpc[1] = 6.0;
+        attach_h_frac(&mut snap, vec![xh0 as f32, xh1 as f32]);
+
+        let brick = AdaptiveClipmapBrick::build(&snap, None, [0.0; 3], 2.0, 16, VolumeField::NH, None);
+        assert_eq!(brick.non_empty_voxels, 16 * 16 * 16);
+        let expected_mean = (0.5 * (nh0 as f32 as f64 + nh1 as f32 as f64)).log10();
+        let worst = worst_dex(&brick, expected_mean);
+        assert!(worst < 1e-5, "mixed X_H volume-weighted mean deviation {worst:.3e} dex");
+
+        // VolumeField::Sfr on an X_H = 0.70 cell must also recover exact SFR / V_0.
+        snap.sfr_msun_yr = vec![1e-2, 1e-2];
+        let sfr_brick =
+            AdaptiveClipmapBrick::build(&snap, None, [0.0; 3], 2.0, 16, VolumeField::Sfr, None);
+        let expected_sfr = (1e-2_f32 as f64 / v0).log10();
+        let sfr_worst = worst_dex(&sfr_brick, expected_sfr);
+        assert!(sfr_worst < 1e-5, "X_H=0.70 SFR density deviation {sfr_worst:.3e} dex");
+
+        // Cell with X_H = 0.95 (> 0.76) has a larger gas kernel than X_H = 0.76 would predict;
+        // SpatialIndex::max_kernel_kpc must still bound it and match full-scan bit-for-bit.
+        let mut high_xh = uniform_snapshot(2);
+        high_xh.x_kpc[0] = 0.0;
+        high_xh.x_kpc[1] = 35.0;
+        high_xh.nh_cm3[1] = 1e-6;
+        high_xh.mass_msun[1] = 1e6;
+        high_xh.hsml_kpc[1] = 0.1;
+        attach_h_frac(&mut high_xh, vec![0.76, 0.95]);
+        let idx = SpatialIndex::build(&high_xh);
+        let (_, h_cell1) = cell_volume_and_hsml_kpc(
+            high_xh.mass_msun[1],
+            high_xh.nh_cm3[1],
+            high_xh.hsml_kpc[1],
+            high_xh.cell_x_h(1),
+        );
+        assert!(
+            h_cell1 <= idx.max_kernel_kpc,
+            "X_H=0.95 kernel {h_cell1} exceeded SpatialIndex bound {}",
+            idx.max_kernel_kpc
+        );
+        let a = AdaptiveClipmapBrick::build(&high_xh, Some(&idx), [0.0; 3], 5.0, 16, VolumeField::NH, None);
+        let b = AdaptiveClipmapBrick::build(&high_xh, None, [0.0; 3], 5.0, 16, VolumeField::NH, None);
+        assert_eq!(a.active_cells_used, b.active_cells_used);
+        assert!(a.values.iter().zip(&b.values).all(|(x, y)| x.to_bits() == y.to_bits()));
+
+        // Invalid or absent X_H falls back cleanly to X_H_DEFAULT (0.76).
+        let mut fb = uniform_snapshot(4);
+        assert_eq!(fb.cell_x_h(0), X_H_DEFAULT);
+        attach_h_frac(&mut fb, vec![f32::NAN, 0.05, 1.25, 0.70]);
+        assert_eq!(fb.cell_x_h(0), X_H_DEFAULT);
+        assert_eq!(fb.cell_x_h(1), X_H_DEFAULT);
+        assert_eq!(fb.cell_x_h(2), X_H_DEFAULT);
+        assert!((fb.cell_x_h(3) - 0.70_f32 as f64).abs() < 1e-12);
+    }
+
+    #[test]
+    fn uniform_medium_with_varying_x_h_is_flat_to_machine_precision() {
+        let s = 5.0;
+        let mut snap = lattice_snapshot(12, s, [-27.5; 3], |_| s * s * s, |_| 1e-3);
+        let mut h_frac = Vec::with_capacity(snap.len());
+        for (i, mass) in snap.mass_msun.iter_mut().enumerate() {
+            let xh = 0.68 + 0.10 * ((i % 5) as f64 / 4.0);
+            h_frac.push(xh as f32);
+            *mass = ((s * s * s) * 1e-3 * (PROTON_MASS_G / xh) / MSUN_OVER_KPC3) as f32;
+        }
+        attach_h_frac(&mut snap, h_frac);
+        let truth = (1e-3_f32 as f64).log10();
+        let brick = AdaptiveClipmapBrick::build(&snap, None, [0.5; 3], 9.0, 24, VolumeField::NH, None);
+        assert_eq!(brick.non_empty_voxels, 24 * 24 * 24);
+        let worst = worst_dex(&brick, truth);
+        assert!(worst < 1e-5, "uniform n_H with varying X_H: worst {worst:.3e} dex");
     }
 
     #[test]

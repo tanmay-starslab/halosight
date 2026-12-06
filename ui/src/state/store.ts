@@ -64,6 +64,11 @@ export function isValidExperienceMode(v: unknown): v is ExperienceMode {
   return v === 'guided' || v === 'advanced';
 }
 
+/** Matches the `max-width: 820px` block in studio.css where the rail drawer becomes an overlay sheet. */
+export function isNarrowViewport(): boolean {
+  return typeof window !== 'undefined' && typeof window.matchMedia === 'function' && window.matchMedia('(max-width: 820px)').matches;
+}
+
 function parseBoolFlag(raw: string | null): boolean | undefined {
   if (!raw) return undefined;
   const v = raw.trim().toLowerCase();
@@ -325,7 +330,8 @@ function resolveInitialWorkspace(): {
     savedLayoutMode: savedState.layoutMode,
   });
   const swapPanes: boolean = Boolean(hashState.swapPanes ?? savedState.swapPanes ?? false);
-  const railCollapsed: boolean = Boolean(savedState.railCollapsed ?? false);
+  // At <=820px the open rail drawer covers the workspace, so a first visit starts with it closed.
+  const railCollapsed: boolean = Boolean(savedState.railCollapsed ?? isNarrowViewport());
   const uiMode: UiMode = queryUiMode ?? hashState.uiMode ?? persistedUiMode ?? savedState.uiMode ?? 'research';
   const experienceMode: ExperienceMode =
     persistedExperienceMode ?? savedState.experienceMode ?? 'advanced';

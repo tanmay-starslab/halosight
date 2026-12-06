@@ -96,6 +96,7 @@ pub struct NotebookBridgeState {
     scripts_dir: PathBuf,
     allow_override: Option<bool>,
     token_protected: bool,
+    embedded_desktop: bool,
     probe_cache: Arc<RwLock<Option<PythonEnvProbe>>>,
     exec_semaphore: Arc<Semaphore>,
     max_concurrent_cells: usize,
@@ -116,6 +117,7 @@ impl NotebookBridgeState {
             scripts_dir: discover_scripts_dir(),
             allow_override: None,
             token_protected: false,
+            embedded_desktop: false,
             probe_cache: Arc::new(RwLock::new(None)),
             exec_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_CELLS)),
             max_concurrent_cells: MAX_CONCURRENT_CELLS,
@@ -176,6 +178,14 @@ impl NotebookBridgeState {
         self
     }
 
+    /// Mark this server as the Tauri desktop app's embedded loopback server, protected by an
+    /// app-generated per-launch bearer token rather than a remote-worker `CGS_AUTH_TOKEN`.
+    /// Local Python execution is still restricted to loopback bindings (`127.0.0.1` / `[::1]`).
+    pub fn with_embedded_desktop(mut self, embedded: bool) -> Self {
+        self.embedded_desktop = embedded;
+        self
+    }
+
     /// Override the scripts directory where `cgs_live_client.py` lives.
     pub fn with_scripts_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.scripts_dir = dir.into();
@@ -214,6 +224,13 @@ impl NotebookBridgeState {
             return (true, "CGS_ALLOW_LOCAL_PYTHON=1".to_string());
         }
 
+        let addr = self.bind_addr();
+        let loopback = is_loopback_bind_addr(&addr);
+
+        if self.embedded_desktop && loopback {
+            return (true, format!("embedded-desktop-loopback ({addr})"));
+        }
+
         if self.token_protected || auth_token_env_set {
             return (
                 false,
@@ -221,8 +238,7 @@ impl NotebookBridgeState {
             );
         }
 
-        let addr = self.bind_addr();
-        if is_loopback_bind_addr(&addr) {
+        if loopback {
             return (true, format!("loopback-workstation ({addr})"));
         }
 
@@ -1564,6 +1580,34 @@ mod tests {
         // Open loopback workstation without auth token allows execution
         let (open_allowed, _) = open.execution_policy_with_env(false, false);
         assert!(open_allowed);
+    }
+
+    #[test]
+    fn test_embedded_desktop_allows_loopback_but_still_refuses_non_loopback() {
+        let desktop = NotebookBridgeState::new().with_embedded_desktop(true);
+        desktop.set_bind_addr("127.0.0.1:49152");
+
+        // Embedded desktop on loopback allows local Python execution even when ambient
+        // CGS_AUTH_TOKEN is exported in the user's shell environment.
+        let (allowed, reason) = desktop.execution_policy_with_env(false, false);
+        assert!(allowed, "expected desktop loopback allowed, got: {reason}");
+        assert!(reason.contains("embedded-desktop-loopback"));
+
+        let (allowed_ambient, reason_ambient) = desktop.execution_policy_with_env(false, true);
+        assert!(
+            allowed_ambient,
+            "expected desktop loopback allowed with ambient CGS_AUTH_TOKEN, got: {reason_ambient}"
+        );
+
+        // Non-loopback bind MUST still refuse even when embedded_desktop is set.
+        desktop.set_bind_addr("0.0.0.0:49152");
+        let (non_loopback_allowed, non_loopback_reason) =
+            desktop.execution_policy_with_env(false, false);
+        assert!(
+            !non_loopback_allowed,
+            "non-loopback bind must be refused even for embedded desktop"
+        );
+        assert!(non_loopback_reason.contains("non-loopback"));
     }
 
     fn require_live_python_or_skip(probe: &PythonEnvProbe) -> bool {

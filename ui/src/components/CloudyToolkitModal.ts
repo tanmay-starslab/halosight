@@ -162,7 +162,7 @@ function ensureStyles(): void {
 }
 .cloudy-tk-backdrop.popout .cloudy-tk-card {
   width: 100vw;
-  height: 100vh;
+  height: var(--vh, 100vh);
   border-radius: 0;
   border: none;
 }

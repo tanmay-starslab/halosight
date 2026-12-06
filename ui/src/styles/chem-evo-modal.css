@@ -7,8 +7,8 @@
 
 .ce-card {
   width: min(1280px, calc(100vw - 24px));
-  height: min(820px, calc(100vh - 24px));
-  max-height: calc(100vh - 24px);
+  height: min(820px, calc(var(--vh, 100vh) - 24px));
+  max-height: calc(var(--vh, 100vh) - 24px);
   background: var(--bg-glass-strong);
   backdrop-filter: var(--glass-blur);
   -webkit-backdrop-filter: var(--glass-blur);
