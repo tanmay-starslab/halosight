@@ -2328,6 +2328,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/toolkits/radex/status",
             get(radex_toolkit_api::radex_status_handler),
         )
+        .route(
+            "/api/toolkits/radex/upload",
+            post(radex_toolkit_api::radex_upload_handler),
+        )
         // External Astronomy Toolkits: PHOEBE Eclipsing Binary Studio
         .route(
             "/api/toolkits/phoebe/status",
