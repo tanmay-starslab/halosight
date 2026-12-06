@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import re
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 THEME_DOCS = ("ARCHITECTURE.md", "CONTRIBUTING.md", "DEMO.md", "docs/GUIDE.md", "docs/QA.md", "paper/paper.md")
+CONTRIB_DOCS = ("CONTRIBUTING.md", "ARCHITECTURE.md", "DEMO.md", "CODE_OF_CONDUCT.md", "CHANGELOG.md", "SECURITY.md")
 
 
 def _read(rel: str) -> str:
@@ -34,11 +36,69 @@ def _qa_step_count() -> int:
     return len(set(re.findall(r"record_step\(\s*[\"']([^\"']+)", _read("scripts/qa_visual_suite.py"))))
 
 
+def _core_pub_mod_count() -> int:
+    return len(re.findall(r"^pub mod\s+\w+;", _read("crates/cgs-core/src/lib.rs"), re.M))
+
+
+def _server_rs_file_count() -> int:
+    return len(list((ROOT / "crates" / "cgs-server" / "src").rglob("*.rs")))
+
+
+def _server_toolkit_route_count() -> int:
+    lib_rs = _read("crates/cgs-server/src/lib.rs")
+    m_router = re.search(r"pub fn build_router_with_cors_origins.*?\n\}", lib_rs, re.S)
+    assert m_router is not None, "build_router_with_cors_origins not found in cgs-server/src/lib.rs"
+    return len(re.findall(r'\.route\(\s*"(/api/toolkits/[^"]+)"', m_router.group(0)))
+
+
+def _cli_subcommands() -> list[str]:
+    cli_rs = _read("crates/cgs-cli/src/main.rs")
+    cmd_m = re.search(r"enum Commands\s*\{(.*?)\n\}", cli_rs, re.S)
+    assert cmd_m is not None, "Commands enum not found in cgs-cli/src/main.rs"
+    variants = re.findall(r"^\s*(?:#\[.*?\]\s*)*([A-Z][A-Za-z0-9]+)\s*(?:\{|\(|,)", cmd_m.group(1), re.M)
+    return [re.sub(r"(?<!^)(?=[A-Z])", "-", v).lower() for v in variants]
+
+
 def test_architecture_counts_match_code() -> None:
     arch = _read("ARCHITECTURE.md")
     assert f"**{_icon_style_count()}-Style live-switchable Icon System**" in arch
     assert f"**{_labs_hub_count()} Labs Hub tools**" in arch
     assert f"**{_lazy_modal_count()} registered lazy-split modals**" in arch
+
+    core_mods = _core_pub_mod_count()
+    server_files = _server_rs_file_count()
+    toolkit_routes = _server_toolkit_route_count()
+    cli_cmds = _cli_subcommands()
+    assert f"**{core_mods} public scientific modules**" in arch
+    assert f"Modular **{server_files}-file** Axum 0.8 router (`{toolkit_routes}` `/api/toolkits/*`" in arch
+    assert f"**{len(cli_cmds)} CLI subcommands**" in arch
+    for cmd in cli_cmds:
+        assert f"`{cmd}`" in arch, f"Missing CLI subcommand `{cmd}` in ARCHITECTURE.md"
+
+    assert "`cgs:camera-preset`" in arch
+    assert "cgs-camera-preset" not in arch
+    assert "(`File | Edit | View | Scale | Help`)" in arch
+    assert "`cloudy_ions_16_c23_fg20.bin`" in arch
+    assert "cos_lsf/" in arch
+    assert "G130M_1291_LP4.txt" in arch
+    assert "G160M_1611_LP4.txt" in arch
+    assert "CGS_AUTH_TOKEN" in arch
+
+    arch_mmd = _read("assets/diagrams/architecture.mmd")
+    arch_svg = _read("assets/diagrams/architecture.svg")
+    pipe_mmd = _read("assets/diagrams/physics-pipeline.mmd")
+    pipe_svg = _read("assets/diagrams/physics-pipeline.svg")
+    assert "X-CGS-Cache: HIT (&lt; 1 ms)" in arch_mmd
+    assert "&lt; 2 ms" not in arch_mmd
+    for label, text in (
+        ("architecture.mmd", arch_mmd),
+        ("architecture.svg", arch_svg),
+        ("physics-pipeline.mmd", pipe_mmd),
+        ("physics-pipeline.svg", pipe_svg),
+    ):
+        assert "c23" in text, f"{label} omits CLOUDY c23.01"
+    for svg_path in sorted((ROOT / "assets" / "diagrams").glob("*.svg")):
+        ET.fromstring(svg_path.read_text(encoding="utf-8"))
 
 
 def test_guide_and_contributing_counts_match_code() -> None:
@@ -84,10 +144,95 @@ def test_make_check_runs_every_ci_command() -> None:
         "test --locked --manifest-path src-tauri/Cargo.toml",
         "scripts/audit_ui_invariants.py",
         "-m pytest -q scripts/tests python/cgs_client/tests scripts/test_cgs_live_client.py",
+        "scripts/verify_release_readiness.py",
         "scripts/benchmark_astro_3dgs.py --counts 2000 --ratios 1 4 16 --grid-size 64",
     ):
         assert cmd in ci, f"ci.yml no longer runs {cmd!r}; update this test"
         assert cmd in check, f"make check is missing {cmd!r}"
+
+
+def test_contributing_commands_and_portals_accurate() -> None:
+    contrib = _read("CONTRIBUTING.md")
+    assert "--bin cgs-server -- --port" not in contrib
+    assert "CGS_BIND=127.0.0.1:8790 cargo run --bin cgs-server" in contrib
+    assert "portals/** linguist-vendored" in _read(".gitattributes")
+    assert "`portals/**`" in contrib
+    assert "SYNC_MANIFEST.json" in contrib
+    for omitted in ("CGS_REQUIRE_H5=1", "build-flag-parity", "python-sdk", "grizli-signatures", "docs-site", "ui-e2e"):
+        assert omitted in contrib, f"CONTRIBUTING.md omits CI job {omitted!r} from make check caveats"
+
+
+def test_demo_md_shortcuts_and_analysis_tabs_match_code() -> None:
+    main_ts = _read("ui/src/main.ts")
+    assert "store.patch({ layoutMode: 'split' })" in main_ts
+    assert "store.patch({ railCollapsed: !st.railCollapsed })" in main_ts
+    assert "applyCameraPreset('face-on')" in main_ts
+    assert "applyCameraPreset('edge-on')" in main_ts
+    assert "openExportStudio('figure')" in main_ts
+    assert "toggleCurrentFavorite()" in main_ts
+
+    analysis_ts = _read("ui/src/components/AnalysisView.ts")
+    assert ">Radial &amp; Phase</button>" in analysis_ts
+    assert ">Covering &amp; Ratios</button>" in analysis_ts
+
+    demo = _read("DEMO.md")
+    assert "Split layout (`Alt+1`)" in demo
+    assert "Object Rail open (`\\`)" in demo
+    assert "**`Edge`** (`2`) then **`Face`** (`1`)" in demo
+    assert "(`Radial & Phase`)" in demo
+    assert "**`Covering & Ratios`**" in demo
+    assert "`Alt+1` for Split layout" in demo
+    for stale in (
+        "Split layout (`1`)",
+        "`1` for Split layout",
+        "open (`[`)",
+        "**`Edge`** (`E`)",
+        "**`Face`** (`F`)",
+        "Radial + Phase",
+        "f_c + Ion-Ion",
+    ):
+        assert stale not in demo, f"DEMO.md still contains stale cue {stale!r}"
+
+
+def test_security_policy_and_changelog_subsections() -> None:
+    sec_path = ROOT / "SECURITY.md"
+    assert sec_path.is_file(), "Root SECURITY.md is missing"
+    sec = sec_path.read_text(encoding="utf-8")
+    assert sec.strip()
+    for token in ("CGS_AUTH_TOKEN", "CGS_LIVE_TOKEN", "CGS_TRUSTED_PROXIES"):
+        assert token in sec
+
+    changelog = _read("CHANGELOG.md")
+    section_re = re.compile(r"(?m)^##\s+\[([^\]]+)\]")
+    matches = list(section_re.finditer(changelog))
+    assert matches, "No release sections found in CHANGELOG.md"
+    for idx, m in enumerate(matches):
+        start = m.end()
+        end = matches[idx + 1].start() if idx + 1 < len(matches) else len(changelog)
+        body = changelog[start:end]
+        subs = re.findall(r"(?m)^###\s+(.+?)\s*$", body)
+        assert len(subs) == len(set(subs)), f"Duplicate Keep-a-Changelog subsections in [{m.group(1)}]: {subs}"
+
+
+def test_contributor_markdown_links_and_typography() -> None:
+    md_link_re = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)")
+    html_link_re = re.compile(r"""(?:src|srcset|href)=["']([^"']+)["']""")
+    broken: list[str] = []
+    for rel in CONTRIB_DOCS:
+        doc = ROOT / rel
+        assert doc.is_file(), f"Missing contributor doc {rel}"
+        text = doc.read_text(encoding="utf-8")
+        if rel != "CONTRIBUTING.md":
+            assert "\u00b7" not in text and "\u2022" not in text, f"Forbidden middle dot/bullet in {rel}"
+        for link in md_link_re.findall(text) + html_link_re.findall(text):
+            if link.startswith(("http://", "https://", "mailto:", "data:", "#")):
+                continue
+            clean = link.split("#", 1)[0].split("?", 1)[0].strip()
+            if not clean:
+                continue
+            if not (doc.parent / clean).resolve().exists():
+                broken.append(f"{rel}: broken link '{link}'")
+    assert broken == [], "\n".join(broken)
 
 
 def test_ci_runs_on_every_pull_request_base() -> None:
