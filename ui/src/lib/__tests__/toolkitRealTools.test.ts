@@ -262,7 +262,7 @@ describe('toolkitRealTools upload parsing, provenance, managed-env install, and 
     assert.equal(ds.metadata.hdf5_verified, true);
     assert.ok(ds.summary.includes('HDF5 v2'));
 
-    assert.throws(() => parseUploadedBuffer('bad.h5', new Uint8Array([1, 2, 3, 4])), /magic signature/);
+    assert.throws(() => parseUploadedBuffer('bad.h5', new Uint8Array([1, 2, 3, 4])), /superblock signature/);
 
     const ready = await probeToolkitEnvReady('jax', {
       apiBase: 'http://127.0.0.1:8080',

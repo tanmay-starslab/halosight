@@ -751,7 +751,7 @@ export function parseFitsBytes(filename: string, bytes: Uint8Array): UploadedToo
  */
 export function parseHdf5Bytes(filename: string, bytes: Uint8Array): UploadedToolkitDataset {
   if (!hasHdf5Magic(bytes)) {
-    throw new Error(`${filename} is not a valid HDF5 file (missing 8-byte HDF5 magic signature)`);
+    throw new Error(`HDF5 file ${filename} is missing the standard 8-byte HDF5 superblock signature`);
   }
   const superblockVersion = bytes.length > 8 ? bytes[8] : 0;
   const sizeKb = (bytes.length / 1024).toFixed(1);
