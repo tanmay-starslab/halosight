@@ -240,44 +240,55 @@ fn resolve_docs_dir(app: &tauri::App) -> PathBuf {
     resolved
 }
 
-fn resolve_toolkits_dir_from_candidates(candidates: &[PathBuf]) -> Option<PathBuf> {
-    // Same marker cgs_server::labs_api::locate_toolkits_dir checks.
+/// The first candidate holding `marker` (the file or folder the server checks for).
+fn resolve_bundled_dir_from_candidates(candidates: &[PathBuf], marker: &str) -> Option<PathBuf> {
     candidates
         .iter()
-        .find(|dir| dir.join("_runtime").is_dir())
+        .find(|dir| dir.join(marker).exists())
         .cloned()
 }
 
-/// Points the embedded server's lab framework at the bundled `toolkits/` unless the user's
-/// `CGS_TOOLKITS_DIR` already names a valid one; its fallbacks are cwd-relative, which a shipped app lacks.
-fn export_toolkits_dir(app: &tauri::App) {
-    let user_set = std::env::var_os("CGS_TOOLKITS_DIR")
-        .is_some_and(|p| PathBuf::from(p).join("_runtime").is_dir());
-    if user_set {
-        return;
-    }
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(res_dir) = app.path().resource_dir() {
-        candidates.push(res_dir.join("toolkits"));
-        candidates.push(res_dir.join("_up_").join("toolkits"));
-        candidates.push(res_dir.join("resources").join("toolkits"));
-    }
-    if let Ok(exe_path) = std::env::current_exe() {
-        if let Some(exe_dir) = exe_path.parent() {
-            candidates.push(exe_dir.join("toolkits"));
-            candidates.push(exe_dir.join("../Resources/toolkits"));
-            candidates.push(exe_dir.join("../Resources/_up_/toolkits"));
-            candidates.push(exe_dir.join("../lib/HaloSight/toolkits"));
-            candidates.push(exe_dir.join("../lib/halosight/toolkits"));
+/// Bundled folders the embedded server finds through an env var: (folder, var, marker).
+/// `_runtime` is the marker `cgs_server::labs_api::locate_toolkits_dir` checks; the scripts marker
+/// is one of the upstream workers the server spawns.
+const BUNDLED_DIRS: &[(&str, &str, &str)] = &[
+    ("toolkits", "CGS_TOOLKITS_DIR", "_runtime"),
+    ("scripts", "CGS_SCRIPTS_DIR", "upstream_spec_worker.py"),
+];
+
+/// Points the embedded server at the bundled `toolkits/` (lab framework, env locks, pinned uv
+/// archive) and `scripts/` (upstream workers, bridges) unless the user's env var already names a
+/// valid one; the server's fallbacks are cwd-relative, which a shipped app lacks.
+fn export_bundled_dirs(app: &tauri::App) {
+    for (folder, var, marker) in BUNDLED_DIRS {
+        let user_set =
+            std::env::var_os(var).is_some_and(|p| PathBuf::from(p).join(marker).exists());
+        if user_set {
+            continue;
         }
-    }
-    candidates.push(PathBuf::from("../toolkits"));
-    candidates.push(PathBuf::from("toolkits"));
-    match resolve_toolkits_dir_from_candidates(&candidates) {
-        Some(dir) => std::env::set_var("CGS_TOOLKITS_DIR", dir),
-        None => eprintln!(
-            "HaloSight desktop warning: no bundled toolkits/ folder found; upstream labs are unavailable"
-        ),
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Ok(res_dir) = app.path().resource_dir() {
+            candidates.push(res_dir.join(folder));
+            candidates.push(res_dir.join("_up_").join(folder));
+            candidates.push(res_dir.join("resources").join(folder));
+        }
+        if let Ok(exe_path) = std::env::current_exe() {
+            if let Some(exe_dir) = exe_path.parent() {
+                candidates.push(exe_dir.join(folder));
+                candidates.push(exe_dir.join("../Resources").join(folder));
+                candidates.push(exe_dir.join("../Resources/_up_").join(folder));
+                candidates.push(exe_dir.join("../lib/HaloSight").join(folder));
+                candidates.push(exe_dir.join("../lib/halosight").join(folder));
+            }
+        }
+        candidates.push(PathBuf::from("..").join(folder));
+        candidates.push(PathBuf::from(folder));
+        match resolve_bundled_dir_from_candidates(&candidates, marker) {
+            Some(dir) => std::env::set_var(var, dir),
+            None => eprintln!(
+                "HaloSight desktop warning: no bundled {folder}/ folder found; upstream labs are unavailable"
+            ),
+        }
     }
 }
 
@@ -627,7 +638,7 @@ fn main() {
             let portals_dir = resolve_portals_dir(app);
             let docs_dir = resolve_docs_dir(app);
             // Before the server thread starts, so no other thread reads the environment meanwhile.
-            export_toolkits_dir(app);
+            export_bundled_dirs(app);
             let handle =
                 start_embedded_server(portals_dir, docs_dir, Some(100_000)).map_err(|err| {
                     std::io::Error::other(format!("HaloSight embedded server startup failed: {err}"))
@@ -899,7 +910,7 @@ mod tests {
     }
 
     #[test]
-    fn test_resolve_toolkits_dir_needs_runtime_folder() {
+    fn test_resolve_bundled_dirs_need_their_marker() {
         let stamp = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
@@ -909,14 +920,26 @@ mod tests {
         let bundled = root.join("_up_").join("toolkits");
         std::fs::create_dir_all(&empty).unwrap();
         std::fs::create_dir_all(bundled.join("_runtime")).unwrap();
-
         assert_eq!(
-            resolve_toolkits_dir_from_candidates(std::slice::from_ref(&empty)),
+            resolve_bundled_dir_from_candidates(std::slice::from_ref(&empty), "_runtime"),
             None
         );
         assert_eq!(
-            resolve_toolkits_dir_from_candidates(&[empty, bundled.clone()]),
+            resolve_bundled_dir_from_candidates(&[empty, bundled.clone()], "_runtime"),
             Some(bundled)
+        );
+
+        let scripts = root.join("_up_").join("scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        let (_, _, marker) = BUNDLED_DIRS.iter().find(|d| d.0 == "scripts").unwrap();
+        assert_eq!(
+            resolve_bundled_dir_from_candidates(std::slice::from_ref(&scripts), marker),
+            None
+        );
+        std::fs::write(scripts.join(marker), "").unwrap();
+        assert_eq!(
+            resolve_bundled_dir_from_candidates(std::slice::from_ref(&scripts), marker),
+            Some(scripts)
         );
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -927,6 +950,16 @@ mod tests {
         let conf: serde_json::Value =
             serde_json::from_str(include_str!("../tauri.conf.json")).expect("tauri.conf.json");
         assert_eq!(conf["bundle"]["resources"]["../toolkits"], "toolkits");
+        // Upstream workers and bridges; the server finds them through CGS_SCRIPTS_DIR.
+        assert_eq!(conf["bundle"]["resources"]["../scripts"], "scripts");
+        for (_, _, marker) in BUNDLED_DIRS {
+            let repo = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+            assert!(
+                repo.join("toolkits").join(marker).exists()
+                    || repo.join("scripts").join(marker).exists(),
+                "{marker} is not in the repo"
+            );
+        }
     }
 
     #[test]

@@ -2,6 +2,7 @@ import { escapeHtml } from '../utils/mathFormat';
 import {
   cancelEnvOp,
   clearEnvCache,
+  envsUvAvailable,
   fetchEnvs,
   followEnvOp,
   formatBytes,
@@ -178,7 +179,7 @@ export class ManagedEnvsSection {
           ? 'Build the environment from this release’s lock; the current one stays until it passes its self-test'
           : primary === 'repair'
             ? 'Rebuild the environment from the bundled lock'
-            : `Install ${g.locked_packages} pinned packages with uv into an isolated environment. Labs do not run in it yet`;
+            : `Install ${g.locked_packages} pinned packages with uv into an isolated environment. Its toolkits run in it once installed`;
       buttons.push(
         `<button type="button" class="mini-pill-btn settings-env-btn" data-env-action="${primary}" data-env-group="${id}" data-tooltip="${escapeHtml(uvMissing ? 'uv was not found on the server' : tip)}" ${uvMissing || busy ? 'disabled' : ''}>${ACTION_LABEL[primary]}</button>`,
       );
@@ -263,7 +264,7 @@ export class ManagedEnvsSection {
       this.host.innerHTML = `<div class="settings-backends-empty">${escapeHtml(this.loadError ? `Environments unavailable (${this.loadError})` : 'Loading environments...')}</div>`;
       return;
     }
-    const uvMissing = !s.uv;
+    const uvMissing = !envsUvAvailable(s);
     const ready = s.groups.filter((g) => g.state === 'ready' || g.state === 'update-available').length;
     const notes: string[] = [];
     if (!s.root) notes.push('No app data directory on the server. Set CGS_ENVS_DIR.');
@@ -278,7 +279,7 @@ export class ManagedEnvsSection {
       <div class="settings-backends-env-head">
         <div class="settings-backends-env-title">
           <span class="settings-row-title">Managed Environments</span>
-          <span class="settings-backends-env-pill" data-tooltip="${escapeHtml(s.root ? `Installed under ${s.root}` : 'Not available')}">uv, Python ${escapeHtml(s.python)}</span>
+          <span class="settings-backends-env-pill" data-tooltip="${escapeHtml(s.root ? `Installed under ${s.root}${!s.uv && s.uv_bootstrap ? `. The first install fetches uv ${s.uv_bootstrap} (sha256-checked)` : ''}` : 'Not available')}">uv, Python ${escapeHtml(s.python)}</span>
         </div>
         <div class="settings-backends-summary-pill" role="status">${ready} of ${s.groups.length} installed</div>
       </div>

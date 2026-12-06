@@ -445,6 +445,13 @@
   color: var(--text-primary);
 }
 
+/* Posterior row not constrained by the data (shows the prior). */
+.sps-row-prior td,
+.sps-row-prior td strong {
+  color: var(--text-muted);
+  font-style: italic;
+}
+
 .sps-row-highlight td {
   background: var(--accent-soft);
   color: var(--text-primary);

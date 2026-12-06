@@ -96,6 +96,17 @@ fn check_flavor(flavor: &str, format_ok: fn(&SimFormat) -> bool) {
 
     let rel =|got: f32, want: f64| ((got as f64 - want) / want).abs();
     let gizmo_metals = flavor == "fire" || flavor == "simba";
+    // GIZMO element fractions carry the per-cell X_H block (CGS1 flag 1 << 7, #1448); the trailer
+    // after it (disk frame, star count) must still decode.
+    let el = snap.element_abundances.as_ref();
+    assert_eq!(el.is_some(), gizmo_metals, "{flavor}: element block");
+    if let Some(el) = el {
+        assert_eq!(el.h_frac.len(), 64, "{flavor}: X_H block");
+        assert_eq!(snap.abundance_source(), cgs_core::snapshot::ABUNDANCE_SOURCE_TRACKED);
+    }
+    let unit = |v: [f64; 3]| (v.iter().map(|x| x * x).sum::<f64>().sqrt() - 1.0).abs() < 1e-6;
+    assert!(unit(snap.meta.xhat) && unit(snap.meta.lhat), "{flavor}: disk frame after X_H block");
+    assert!(snap.stars.as_ref().is_none_or(|s| s.is_empty()), "{flavor}: star trailer");
     let (unit_mass_g, unit_vel_cms) = if flavor == "simba" {
         (GIZMO_UNIT_MASS_G, GIZMO_UNIT_VEL_CMS)
     } else {
@@ -160,6 +171,10 @@ fn check_flavor(flavor: &str, format_ok: fn(&SimFormat) -> bool) {
             assert!(rel(snap.x_hi[i], 0.01 * (1.0 + fi)) < 1e-6, "simba cell {i}: x_HI");
             let dust = 1e-7 * GIZMO_UNIT_MASS_G / 1.98847e33 / H;
             assert!(rel(snap.dust_msun[i], dust) < 1e-5, "simba cell {i}: dust");
+        }
+
+        if let Some(el) = snap.element_abundances.as_ref() {
+            assert!(rel(el.h_frac[i], x_h) < 1e-6, "{flavor} cell {i}: X_H={}", el.h_frac[i]);
         }
 
         if gizmo_metals {
@@ -296,6 +311,12 @@ fn hdf5_bridge_snapshot_cache_parity() {
         assert_eq!(strip(&fresh.1), strip(&other.1), "{label}: stats differ");
     }
     assert!(fresh.0.meta.cosmology.is_some(), "cosmology must survive the cache");
+    // The fixture has no Velocities, so the bridge warns; the hit's stats (compared above) keep it.
+    assert!(
+        fresh.1.unit_warnings.iter().any(|w| w.contains("Velocities")),
+        "unit_warnings must reach StreamingLoadStats: {:?}",
+        fresh.1.unit_warnings
+    );
 
     let f = std::fs::File::options().write(true).open(&path).unwrap();
     f.set_modified(std::time::SystemTime::now() + std::time::Duration::from_secs(5))

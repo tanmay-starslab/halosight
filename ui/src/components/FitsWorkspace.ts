@@ -13,6 +13,7 @@ import {
   unitToKpcFactor,
 } from '../api/client';
 import type { HostedSightlineEntry } from '../api/client';
+import { customRayFor, projectEndpointsTo2DMap } from '../lib/customRays';
 import { lut } from '../engine/colormaps';
 import {
   decompressGzipBuffer,
@@ -2403,6 +2404,7 @@ export class FitsWorkspace {
     let proj: ProjectedRay2D;
     let bText: string;
     let bProjText: string;
+    const customRay = customRayFor(obj.id, store.getSelectedSightlineId());
     if (hasHostedVizPack(obj)) {
       // Catalog object: draw the selected hosted ray (the one in Spectra and 3D View) on its own cube, or nothing.
       const rows =
@@ -2414,6 +2416,11 @@ export class FitsWorkspace {
       proj = projectHostedRayTo2D(entry.p0, entry.p1, rows, axis, mapHalfExtentKpc);
       bText = formatHostedImpactKpc(entry.b_kpc, obj);
       bProjText = formatHostedImpactKpc(proj.bProjNorm * mapHalfExtentKpc, obj);
+    } else if (customRay?.p0 && customRay.p1) {
+      // Two-point ray picked in 3D: draw its exact segment, not a full-box line through its b.
+      proj = projectEndpointsTo2DMap(customRay.p0, customRay.p1, axis, mapHalfExtentKpc);
+      bText = formatPhysicalLength(customRay.b_kpc, 'kpc', true);
+      bProjText = formatPhysicalLength(proj.bProjNorm * mapHalfExtentKpc, 'kpc', true);
     } else {
       proj = projectRayTo2DMap(st.ray, axis, bounds.halfBox * bounds.toKpc, mapHalfExtentKpc);
       const bPhys = st.ray.impactB * bounds.halfBox;

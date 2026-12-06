@@ -238,6 +238,14 @@ pub struct FitsExport2DRequest {
     /// has it, such as a PPV cube; default `false` writes the usual East-left `CDELT1 < 0`.
     #[serde(default)]
     pub ra_increases_with_x: bool,
+    /// Distance [Mpc] that sets the angular scale of a celestial WCS built from
+    /// `half_extent_kpc`; takes precedence over `redshift` for that scale.
+    #[serde(default)]
+    pub distance_mpc: Option<f64>,
+    /// Source-image pixel scale [deg/px] (`CDELT1`, `CDELT2`). With `ra_deg`/`dec_deg` it is
+    /// written as given, so a loaded sky image keeps its own scale and parity.
+    #[serde(default)]
+    pub cdelt_deg: Option<[f64; 2]>,
 }
 
 /// Request payload for `POST /api/export/fits-cube`.
@@ -345,16 +353,14 @@ pub async fn export_fits_2d_handler(
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or(&layer_raw),
         );
-        let bunit_raw = sanitize_fits_ascii(
-            req.bunit
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or("dimensionless"),
-        );
-        let bunit = if bunit_raw.trim().is_empty() {
-            "dimensionless".to_string()
+        // A dimensionless quantity has BUNIT = '' in FITS; astropy rejects 'dimensionless'.
+        let bunit = sanitize_fits_ascii(req.bunit.as_deref().unwrap_or(""))
+            .trim()
+            .to_string();
+        let bunit = if bunit.eq_ignore_ascii_case("dimensionless") {
+            String::new()
         } else {
-            bunit_raw
+            bunit
         };
         if let Some(h) = req.half_extent_kpc {
             if !h.is_finite() || h <= 0.0 {
@@ -411,9 +417,64 @@ pub async fn export_fits_2d_handler(
             }
             (None, None) => None,
         };
-        let half_kpc = req.half_extent_kpc.unwrap_or(100.0);
-        let redshift = req.redshift.unwrap_or(0.0);
-        let ra_increases_with_x = req.ra_increases_with_x;
+        // No hidden geometry: a sky WCS needs the source pixel scale, or an extent plus a
+        // distance or redshift; without either a physical extent the WCS is pixel-only.
+        let half_kpc = req.half_extent_kpc;
+        let redshift = req.redshift;
+        let bad = |msg: String| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response()
+        };
+        if let Some(d) = req.distance_mpc {
+            if !d.is_finite() || d <= 0.0 {
+                return bad(format!(
+                    "distance_mpc must be a finite positive number, got {d}"
+                ));
+            }
+        }
+        // (cdelt1, cdelt2) in deg/px plus a COMMENT naming where the scale came from.
+        let sky_scale: Option<([f64; 2], String)> = match (celestial_wcs, req.cdelt_deg) {
+            (None, _) => None,
+            (Some(_), Some([c1, c2])) => {
+                if !c1.is_finite() || !c2.is_finite() || c1 == 0.0 || c2 == 0.0 {
+                    return bad(format!(
+                        "cdelt_deg must be two finite non-zero numbers, got [{c1}, {c2}]"
+                    ));
+                }
+                Some((
+                    [c1, c2],
+                    "Angular pixel scale taken from the source image WCS".to_string(),
+                ))
+            }
+            (Some(_), None) => {
+                let Some(h) = half_kpc else {
+                    return bad("A celestial WCS needs cdelt_deg, or half_extent_kpc plus distance_mpc or redshift".to_string());
+                };
+                let (kpc_per_arcsec, note) = match (req.distance_mpc, redshift) {
+                    (Some(d), _) => (
+                        cgs_core::regions::wcs_kpc_per_arcsec_or_distance(0.0, d),
+                        format!("Angular scale: D = {d} Mpc (supplied distance)"),
+                    ),
+                    // the helper uses the Planck18 angular-diameter distance above z = 1e-4
+                    (None, Some(z)) if z > 1e-4 => (
+                        cgs_core::regions::wcs_kpc_per_arcsec_or_distance(z, f64::NAN),
+                        format!("Angular scale: z = {z} (Planck18 angular-diameter distance)"),
+                    ),
+                    _ => {
+                        return bad("A celestial WCS from half_extent_kpc needs distance_mpc or redshift > 1e-4".to_string());
+                    }
+                };
+                let sign_x = if req.ra_increases_with_x { 1.0 } else { -1.0 };
+                let deg = |n: usize| ((2.0 * h) / (n as f64)) / kpc_per_arcsec / 3600.0;
+                Some((
+                    [sign_x * deg(nx), deg(ny)],
+                    format!("{note}, half_extent = {h} kpc"),
+                ))
+            }
+        };
         let axis_ctypes = direct_axis_ctypes(req.axis.as_deref());
         let axis_label = req
             .axis
@@ -435,29 +496,39 @@ pub async fn export_fits_2d_handler(
                 "CosmicGasStudio",
                 nx,
                 ny,
-                half_kpc,
-                half_kpc,
+                half_kpc.unwrap_or(1.0),
+                half_kpc.unwrap_or(1.0),
                 [0.0, 0.0],
                 axis_ctypes,
-                redshift,
+                redshift.unwrap_or(0.0),
             );
-            if let Some((ra_deg, dec_deg)) = celestial_wcs {
-                let kpc_per_arcsec =
-                    cgs_core::regions::wcs_kpc_per_arcsec_or_distance(redshift, 20.0).max(1e-6);
-                let deg_per_px_x = ((2.0 * half_kpc) / (nx as f64)) / kpc_per_arcsec / 3600.0;
-                let deg_per_px_y = ((2.0 * half_kpc) / (ny as f64)) / kpc_per_arcsec / 3600.0;
+            // REDSHIFT is written only when the caller knows it.
+            meta.redshift = redshift;
+            if let (Some((ra_deg, dec_deg)), Some((cdelt, note))) = (celestial_wcs, sky_scale) {
                 meta.ctype = [
                     "RA---TAN".to_string(),
                     "DEC--TAN".to_string(),
                     "Z-KPC".to_string(),
                 ];
                 meta.crval = [ra_deg, dec_deg, 0.0];
-                let sign_x = if ra_increases_with_x { 1.0 } else { -1.0 };
-                meta.cdelt = [sign_x * deg_per_px_x, deg_per_px_y, 1.0];
+                meta.cdelt = [cdelt[0], cdelt[1], 1.0];
                 meta.cunit = ["deg".to_string(), "deg".to_string(), "kpc".to_string()];
                 meta.comments.push(format!(
-                    "Celestial TAN WCS centered at RA={ra_deg:.6} deg Dec={dec_deg:.6} deg (half_extent={half_kpc:.2} kpc)"
+                    "Celestial TAN WCS centered at RA={ra_deg:.6} deg Dec={dec_deg:.6} deg"
                 ));
+                meta.comments.push(note);
+            } else if half_kpc.is_none() {
+                meta.ctype = [
+                    "PIXEL".to_string(),
+                    "PIXEL".to_string(),
+                    "PIXEL".to_string(),
+                ];
+                meta.crpix = [1.0, 1.0, 1.0];
+                meta.crval = [1.0, 1.0, 1.0];
+                meta.cdelt = [1.0, 1.0, 1.0];
+                meta.cunit = ["pix".to_string(), "pix".to_string(), "pix".to_string()];
+                meta.comments
+                    .push("No physical extent supplied: pixel-only WCS".to_string());
             }
             if let Some(ax) = axis_label {
                 meta.comments.push(format!(
@@ -1166,6 +1237,14 @@ mod tests {
         assert!((hdr_sky.crval[0] - 184.7396).abs() < 1e-4);
         assert!((hdr_sky.crval[1] - 47.3037).abs() < 1e-4);
         assert!(hdr_sky.cdelt[0] < 0.0, "default East-left parity");
+        // z = 0.01 > 1e-4: the scale is the Planck18 D_A one, not a fallback distance.
+        let want = (100.0 / 8.0) / cgs_core::regions::wcs_kpc_per_arcsec(0.01) / 3600.0;
+        assert!(
+            (hdr_sky.cdelt[1] / want - 1.0).abs() < 1e-6,
+            "{:?}",
+            hdr_sky.cdelt
+        );
+        assert!((hdr_sky.cdelt[0] / -want - 1.0).abs() < 1e-6);
 
         // 3. A source cube with RA growing along x (PPV) keeps that parity on export.
         let resp_ppv = app
@@ -1319,6 +1398,130 @@ mod tests {
         );
         drop(p1);
         drop(p2);
+    }
+
+    async fn post_direct_2d(app: &axum::Router, body: serde_json::Value) -> (StatusCode, Vec<u8>) {
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/export/fits-2d")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let status = resp.status();
+        let bytes = resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec();
+        (status, bytes)
+    }
+
+    fn header_text(bytes: &[u8]) -> String {
+        let end = bytes
+            .chunks(80)
+            .position(|c| c.starts_with(b"END     "))
+            .map(|i| (i + 1) * 80)
+            .unwrap_or(bytes.len().min(FITS_BLOCK_BYTES));
+        String::from_utf8_lossy(&bytes[..end]).into_owned()
+    }
+
+    #[tokio::test]
+    async fn direct_2d_without_extent_or_redshift_writes_pixel_wcs_and_no_redshift() {
+        let app = test_router();
+        let (status, bytes) = post_direct_2d(
+            &app,
+            serde_json::json!({ "nx": 4, "ny": 4, "bunit": "dimensionless", "values": vec![1.0f32; 16] }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let hdr = header_text(&bytes);
+        assert!(hdr.contains("CTYPE1  = 'PIXEL"), "{hdr}");
+        assert!(hdr.contains("CUNIT1  = 'pix"), "{hdr}");
+        assert!(!hdr.contains("kpc"), "no invented physical scale: {hdr}");
+        assert!(
+            !hdr.contains("REDSHIFT="),
+            "unknown redshift must not be written: {hdr}"
+        );
+        // FITS spells a dimensionless unit as the empty string
+        let summary = inspect_fits_header(&bytes).unwrap();
+        assert_eq!(summary.bunit, "");
+        assert!(!hdr.contains("dimensionless"), "{hdr}");
+    }
+
+    #[tokio::test]
+    async fn direct_2d_celestial_wcs_requires_a_stated_scale() {
+        let app = test_router();
+        let vals = vec![1.0f32; 16];
+        let base = |extra: serde_json::Value| {
+            let mut b = serde_json::json!({
+                "nx": 4, "ny": 4, "ra_deg": 150.0, "dec_deg": 2.0, "values": vals
+            });
+            b.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            b
+        };
+        for extra in [
+            serde_json::json!({}),
+            serde_json::json!({ "redshift": 0.1 }),
+            serde_json::json!({ "half_extent_kpc": 50.0 }),
+            serde_json::json!({ "half_extent_kpc": 50.0, "redshift": 0.0 }),
+            serde_json::json!({ "half_extent_kpc": 50.0, "distance_mpc": -3.0 }),
+            serde_json::json!({ "cdelt_deg": [0.0, 1e-4] }),
+        ] {
+            let (status, body) = post_direct_2d(&app, base(extra.clone())).await;
+            assert_eq!(
+                status,
+                StatusCode::BAD_REQUEST,
+                "{extra}: {}",
+                String::from_utf8_lossy(&body)
+            );
+        }
+
+        // A supplied distance sets the scale and is recorded in the header.
+        let (status, bytes) = post_direct_2d(
+            &app,
+            base(serde_json::json!({ "half_extent_kpc": 50.0, "distance_mpc": 16.5 })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let summary = inspect_fits_header(&bytes).unwrap();
+        // small-angle scale: kpc/arcsec = D[kpc] / 206264.806 arcsec per radian
+        let kpc_per_arcsec = 16.5e3 / (180.0 * 3600.0 / std::f64::consts::PI);
+        let want = (100.0 / 4.0) / kpc_per_arcsec / 3600.0;
+        assert!(
+            (summary.cdelt[0] + want).abs() < 1e-6 * want,
+            "{:?} vs {want}",
+            summary.cdelt
+        );
+        assert!((summary.cdelt[1] - want).abs() < 1e-6 * want);
+        let hdr = header_text(&bytes);
+        assert!(hdr.contains("D = 16.5 Mpc"), "{hdr}");
+        assert!(!hdr.contains("REDSHIFT="), "{hdr}");
+
+        // The source image's own scale is written as given, parity included.
+        let (status, bytes) = post_direct_2d(
+            &app,
+            base(serde_json::json!({ "cdelt_deg": [2.5e-4, 3.0e-4] })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let summary = inspect_fits_header(&bytes).unwrap();
+        assert!(
+            (summary.cdelt[0] - 2.5e-4).abs() < 1e-12,
+            "{:?}",
+            summary.cdelt
+        );
+        assert!((summary.cdelt[1] - 3.0e-4).abs() < 1e-12);
+        assert_eq!(summary.ctype[0], "RA---TAN");
     }
 
     #[test]

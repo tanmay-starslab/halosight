@@ -180,6 +180,283 @@ fn bundled_groups_are_complete_pinned_and_self_testable() {
 }
 
 #[test]
+fn every_self_test_import_maps_to_its_own_group() {
+    let groups = bundled_groups();
+    for g in &groups {
+        let line = g
+            .pyproject
+            .lines()
+            .find(|l| l.starts_with("selftest-imports"))
+            .unwrap();
+        for m in line.split('"').skip(1).step_by(2) {
+            assert_eq!(group_for_toolkit(m), Some(g.id.as_str()), "{m}");
+        }
+    }
+    for (k, grp) in TOOLKIT_GROUPS {
+        assert_eq!(k.to_ascii_lowercase(), *k);
+        assert!(
+            groups.iter().any(|g| g.id == *grp),
+            "{k}: unknown group {grp}"
+        );
+    }
+    assert_eq!(group_for_toolkit("linetools.lists.linelist"), Some("cgm"));
+    assert_eq!(group_for_toolkit(" VoigtFit "), Some("cgm"));
+    assert_eq!(group_for_toolkit("prospector"), Some("sed"));
+    for none in ["agama", "auto", "cloudy", "ramses", "pymses", "", "../cgm"] {
+        assert_eq!(group_for_toolkit(none), None, "{none}");
+    }
+}
+
+#[test]
+fn a_toolkit_runs_in_its_group_env_only_once_installed() {
+    if std::env::var_os("CGS_PYTHON").is_some() {
+        return; // the override wins for every group by design
+    }
+    let root = std::env::temp_dir().join(format!("envs-toolkit-py-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let m = EnvsManager::new(Some(root.clone()), Vec::new());
+    let py = |id: &str| m.managed_python_for_toolkit(id);
+    assert_eq!(py("linetools"), None, "not installed");
+    let name = format!("{}-{}", lock_hash("a"), lock_hash("b"));
+    let env = root.join("envs/cgm").join(&name);
+    std::fs::create_dir_all(venv_python(&env).parent().unwrap()).unwrap();
+    std::fs::write(root.join("envs/cgm/current"), &name).unwrap();
+    assert_eq!(py("linetools"), None, "no interpreter yet");
+    std::fs::write(venv_python(&env), "").unwrap();
+    assert_eq!(py("linetools.lists"), Some(("cgm", venv_python(&env))));
+    assert_eq!(py("galpy"), None, "other groups stay absent");
+    assert_eq!(py("agama"), None, "no group");
+    let fallback = || "fallback-python".to_string();
+    let managed = (
+        venv_python(&env).to_string_lossy().into_owned(),
+        Some("cgm"),
+    );
+    assert_eq!(m.toolkit_python("VoigtFit", fallback), managed);
+    assert_eq!(
+        m.toolkit_python("galpy", fallback),
+        ("fallback-python".into(), None)
+    );
+    assert_eq!(
+        m.toolkit_python("", fallback),
+        ("fallback-python".into(), None)
+    );
+    let groups = m.managed_groups(["trident", "agama", "linetools", "galpy"]);
+    assert_eq!(
+        groups,
+        vec![("cgm", managed.0.clone())],
+        "once per installed group"
+    );
+    std::fs::remove_dir_all(&root).unwrap();
+}
+
+#[test]
+fn lab_manifests_name_the_group_their_package_maps_to() {
+    let dir = crate::labs_api::locate_toolkits_dir().expect("toolkits/");
+    let mut seen = 0;
+    for entry in std::fs::read_dir(&dir).unwrap().flatten() {
+        let Ok(text) = std::fs::read_to_string(entry.path().join("toolkit.toml")) else {
+            continue;
+        };
+        let field = |k: &str| {
+            text.lines()
+                .find(|l| l.trim_start().starts_with(&format!("{k} ")))
+                .and_then(|l| l.split('"').nth(1))
+                .map(str::to_string)
+        };
+        let (env, import) = (field("env"), field("import").unwrap());
+        assert_eq!(
+            env.as_deref(),
+            group_for_toolkit(&import),
+            "{:?}",
+            entry.path()
+        );
+        seen += 1;
+    }
+    assert!(seen > 0);
+}
+
+#[test]
+fn status_overlay_takes_routed_rows_from_the_group_probe() {
+    let mut base = json!({
+        "packages": [
+            { "name": "VoigtFit", "installed": false, "version": null },
+            { "name": "agama", "installed": true, "version": "1.0" },
+            { "name": "trident", "installed": true, "version": "1.3" },
+        ],
+        "libraries": { "pyneb": { "name": "pyneb", "available": false } },
+    });
+    let probe = Ok(json!({
+        "packages": [
+            { "name": "VoigtFit", "installed": true, "version": "3.23.2" },
+            { "name": "agama", "installed": false, "version": null },
+        ],
+        "libraries": { "pyneb": { "name": "pyneb", "available": true, "version": "1.1.32" } },
+    }));
+    let keys = ("packages", "name", "installed");
+    overlay_status_rows(&mut base, &probe, "cgm", keys, group_for_toolkit);
+    let rows = &base["packages"];
+    assert_eq!(rows[0]["installed"], true);
+    assert_eq!(rows[0]["version"], "3.23.2");
+    assert_eq!(rows[0]["env_group"], "cgm");
+    assert_eq!(
+        rows[1]["installed"], true,
+        "agama has no group: default interpreter"
+    );
+    assert!(rows[1].get("env_group").is_none());
+    assert_eq!(rows[2]["installed"], false, "missing from the env probe");
+    let keys = ("libraries", "name", "available");
+    overlay_status_rows(&mut base, &probe, "cgm", keys, group_for_toolkit);
+    assert_eq!(base["libraries"]["pyneb"]["available"], true);
+    let failed = Err("crashed".to_string());
+    overlay_status_rows(
+        &mut base,
+        &failed,
+        "cgm",
+        ("packages", "name", "installed"),
+        |_| Some("cgm"),
+    );
+    assert!(base["packages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|r| r["installed"] == false));
+}
+
+#[test]
+fn a_managed_interpreter_does_not_inherit_the_parents_python_path() {
+    let envs = |group| {
+        let mut cmd = tokio::process::Command::new("python");
+        isolate_managed_python(&mut cmd, group);
+        cmd.as_std()
+            .get_envs()
+            .map(|(k, v)| (k.to_string_lossy().into_owned(), v.map(|v| v.to_owned())))
+            .collect::<Vec<_>>()
+    };
+    let managed = envs(Some("cgm"));
+    for var in ["PYTHONPATH", "PYTHONHOME", "PYTHONUSERBASE"] {
+        assert!(managed.contains(&(var.to_string(), None)), "{var} removed");
+    }
+    assert!(managed.contains(&("PYTHONNOUSERSITE".to_string(), Some("1".into()))));
+    assert!(
+        envs(None).is_empty(),
+        "the default interpreter is left as before"
+    );
+}
+
+/// A managed env whose interpreter is a script: it answers the lab probe (`-I -c`) with a
+/// version, worker `status` with fixed rows and any other worker call with a marker.
+#[cfg(unix)]
+fn fake_installed_env(root: &Path, group: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let name = format!("{}-{}", lock_hash(group), lock_hash("fake"));
+    let env = root.join("envs").join(group).join(&name);
+    let py = venv_python(&env);
+    std::fs::create_dir_all(py.parent().unwrap()).unwrap();
+    std::fs::write(
+        &py,
+        r#"#!/bin/sh
+case "$1" in -I) echo 9.9.9; exit 0;; esac
+case "$2" in
+  status|--status) echo '{"python_version":"3.12.14","any_upstream_installed":true,"libraries":[{"name":"colossus","installed":true,"version":"9.9.9"}]}';;
+  *) cat >/dev/null; echo '{"engine_mode":"fake-managed-env"}';;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&py, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::write(root.join("envs").join(group).join("current"), &name).unwrap();
+    py
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn labs_and_workers_run_in_the_installed_group_env_and_report_it() {
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+    if std::env::var_os("CGS_PYTHON").is_some() {
+        return; // the override wins for every group by design
+    }
+    let root = crate::test_temp::unique_test_dir("envs-wired-root");
+    fake_installed_env(&root, "cgm");
+    let app_dir = crate::test_temp::unique_test_dir("envs-wired-app");
+    let app = crate::build_router(
+        AppState::new(app_dir.join("ui-nonexistent"), app_dir.join("cache"))
+            .with_envs_manager(EnvsManager::new(Some(root.clone()), Vec::new())),
+    );
+    let call = |method: &str, uri: &str, body: Option<Value>| {
+        let req = axum::http::Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(axum::body::Body::from(
+                body.map_or(String::new(), |b| b.to_string()),
+            ))
+            .unwrap();
+        let app = app.clone();
+        async move {
+            let resp = app.oneshot(req).await.unwrap();
+            let code = resp.status();
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            (
+                code,
+                serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+            )
+        }
+    };
+
+    // colossus is a cgm member (`auto` + HMF resolves to it): the run uses the managed env.
+    let (code, v) = call(
+        "POST",
+        "/api/upstream-dynamics/run",
+        Some(json!({ "engine": "auto", "workflow": "hmf" })),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["engine_mode"], "fake-managed-env");
+    assert_eq!(v["env_group"], "cgm");
+
+    let wave: Vec<f64> = (0..64).map(|i| 1260.0 + i as f64 * 0.05).collect();
+    let (code, v) = call(
+        "POST",
+        "/api/upstream-spec/run-step",
+        Some(json!({ "step": "voigt_fit", "wave_a": wave, "flux": vec![1.0; 64] })),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["engine_mode"], "fake-managed-env");
+    assert_eq!(v["env_group"], "cgm");
+
+    // The lab probe reports the managed env, and the manifest's group.
+    let (code, v) = call("GET", "/api/labs/pyneb", None).await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_eq!(v["engine"]["version"], "9.9.9");
+    assert_eq!(v["engine"]["env_group"], "cgm");
+    assert_eq!(v["engine"]["env"], "cgm");
+
+    // Status: the colossus row comes from the cgm env; rows of other engines do not.
+    let (code, v) = call("GET", "/api/upstream-dynamics/status?refresh=true", None).await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    let rows = v["libraries"].as_array().unwrap();
+    let row = |n: &str| rows.iter().find(|r| r["name"] == n).unwrap().clone();
+    assert_eq!(row("colossus")["version"], "9.9.9");
+    assert_eq!(row("colossus")["env_group"], "cgm");
+    assert!(row("galpy").get("env_group").is_none());
+    assert_eq!(v["any_upstream_installed"], true);
+
+    // dyn is not installed: galpy keeps the default interpreter and says so.
+    let (code, v) = call(
+        "POST",
+        "/api/upstream-dynamics/run",
+        Some(json!({ "engine": "galpy", "workflow": "orbit", "t_max_gyr": 0.2, "n_steps": 40 })),
+    )
+    .await;
+    assert_eq!(code, StatusCode::OK, "{v}");
+    assert_ne!(v["engine_mode"], "fake-managed-env");
+    assert_eq!(v["env_group"], Value::Null);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
 fn plan_is_frozen_managed_and_confined_to_the_env_dir() {
     let root = PathBuf::from("/managed/root");
     let m = EnvsManager::new(Some(root.clone()), vec![mini()]);
@@ -269,6 +546,136 @@ fn ids_and_paths_from_requests_are_validated() {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Pinned uv bootstrap
+// ---------------------------------------------------------------------------------------------
+
+#[test]
+fn uv_pins_cover_every_desktop_target_with_a_sha256() {
+    let assets = [
+        "uv-x86_64-unknown-linux-musl.tar.gz",
+        "uv-aarch64-unknown-linux-musl.tar.gz",
+        "uv-x86_64-apple-darwin.tar.gz",
+        "uv-aarch64-apple-darwin.tar.gz",
+        "uv-x86_64-pc-windows-msvc.zip",
+        "uv-aarch64-pc-windows-msvc.zip",
+    ];
+    for a in assets {
+        let pin = uv_pin_for(UV_PINS, a).unwrap_or_else(|| panic!("{a} is not pinned"));
+        assert_eq!(pin.sha256.len(), 64);
+        assert!(
+            pin.version.split('.').all(|n| n.parse::<u32>().is_ok()),
+            "{pin:?}"
+        );
+        assert_eq!(
+            pin.url,
+            format!(
+                "https://github.com/astral-sh/uv/releases/download/{}/{a}",
+                pin.version
+            )
+        );
+    }
+    if let Some(a) = host_uv_asset() {
+        assert!(assets.contains(&a));
+        assert_eq!(
+            EnvsManager::new(None, vec![]).uv_pin,
+            uv_pin_for(UV_PINS, a)
+        );
+    }
+    assert_eq!(uv_pin_for(UV_PINS, "uv-sparc.tar.gz"), None);
+    assert_eq!(uv_pin_for("1.0\nnot-hex  uv-x.zip\n", "uv-x.zip"), None);
+}
+
+fn test_pin(bytes: &[u8], asset: &str, url: String) -> UvPin {
+    UvPin {
+        version: "9.9.9".into(),
+        asset: asset.into(),
+        sha256: cgs_core::derived_cache::sha256_hex(bytes),
+        url,
+    }
+}
+
+#[test]
+fn uv_zip_member_is_found_by_file_name_only() {
+    use std::io::Write as _;
+    let mut w = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+    let opt = zip::write::SimpleFileOptions::default();
+    w.start_file("uvx.exe", opt).unwrap();
+    w.write_all(b"not me").unwrap();
+    w.start_file("uv.exe", opt).unwrap();
+    w.write_all(b"MZ fake uv").unwrap();
+    let zip = w.finish().unwrap().into_inner();
+    assert_eq!(
+        archive_member(&zip, "uv-x.zip", "uv.exe").unwrap(),
+        b"MZ fake uv"
+    );
+    assert!(archive_member(&zip, "uv-x.zip", "uvw.exe").is_err());
+}
+
+/// `uv-test/uv` (the script given) plus a decoy `uvx`, packed by the system tar.
+#[cfg(unix)]
+fn fake_uv_tarball(dir: &Path, script: &[u8]) -> Vec<u8> {
+    let src = dir.join("pack").join("uv-test");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("uv"), script).unwrap();
+    std::fs::write(src.join("uvx"), b"decoy").unwrap();
+    let out = dir.join("uv-test.tar.gz");
+    let st = std::process::Command::new("tar")
+        .arg("-czf")
+        .arg(&out)
+        .arg("-C")
+        .arg(dir.join("pack"))
+        .arg("uv-test")
+        .status()
+        .unwrap();
+    assert!(st.success());
+    std::fs::read(out).unwrap()
+}
+
+#[cfg(unix)]
+#[test]
+fn uv_archive_is_sha256_checked_before_anything_is_unpacked() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = crate::test_temp::unique_test_dir("envs-uv-archive");
+    let tgz = fake_uv_tarball(&dir, b"#!/bin/sh\necho uv 9.9.9\n");
+    let tools = dir.join("tools");
+    std::fs::create_dir_all(&tools).unwrap();
+    let pin = test_pin(&tgz, "uv-test.tar.gz", String::new());
+
+    let mut bad = tgz.clone();
+    let n = bad.len() - 1;
+    bad[n] ^= 1;
+    let err = install_uv_archive(&bad, &pin, &tools, "op1").unwrap_err();
+    assert!(err.contains("sha256"), "{err}");
+    assert_eq!(
+        std::fs::read_dir(&tools).unwrap().count(),
+        0,
+        "a mismatch leaves nothing"
+    );
+
+    let exe = install_uv_archive(&tgz, &pin, &tools, "op1").unwrap();
+    assert_eq!(exe, tools.join("9.9.9").join("uv"));
+    assert_eq!(std::fs::read(&exe).unwrap(), b"#!/bin/sh\necho uv 9.9.9\n");
+    assert_eq!(
+        std::fs::metadata(&exe).unwrap().permissions().mode() & 0o777,
+        0o755
+    );
+    let names: Vec<_> = std::fs::read_dir(&tools)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name())
+        .collect();
+    assert_eq!(names, ["9.9.9"], "no staging dir left behind");
+    assert_eq!(
+        std::fs::read_dir(tools.join("9.9.9")).unwrap().count(),
+        1,
+        "only uv"
+    );
+    // A second op (or a racing one) keeps the installed copy.
+    assert_eq!(install_uv_archive(&tgz, &pin, &tools, "op2").unwrap(), exe);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------------------------
 // Manager behaviour with a fake uv (unix shell scripts)
 // ---------------------------------------------------------------------------------------------
 
@@ -309,6 +716,7 @@ case "$1" in
     echo "Resolved 3 packages"
     if [ "$MODE" = fail ]; then echo "error: hash mismatch" >&2; exit 1; fi
     if [ "$MODE" = sleep ]; then echo "syncing"; sleep 30; fi
+    if [ "$MODE" = latin1 ]; then printf 'caf\351 compiler note\n'; printf 'warn \377\n' >&2; sleep 0.3; fi
     mkdir -p "$UV_PROJECT_ENVIRONMENT/bin"
     printf '#!/bin/sh\nfor last; do :; done\necho "{{\\"ok\\": true}}" > "$last"\necho "import numpy: ok"\n' > "$UV_PROJECT_ENVIRONMENT/bin/python"
     chmod +x "$UV_PROJECT_ENVIRONMENT/bin/python"
@@ -420,7 +828,10 @@ async fn install_runs_every_phase_then_activates_and_reports_ready() {
     let cur = m.current_dir("mini").unwrap();
     assert!(venv_python(&cur).is_file());
     if std::env::var_os("CGS_PYTHON").is_none() {
-        assert_eq!(m.python_for_group("mini").unwrap(), venv_python(&cur));
+        assert_eq!(
+            m.managed_python_for_group("mini").unwrap(),
+            venv_python(&cur)
+        );
     }
     #[cfg(unix)]
     {
@@ -448,6 +859,28 @@ async fn a_failed_install_leaves_nothing_behind() {
     );
     assert!(fake_uv::env_dirs(&m, "mini").is_empty());
     assert_eq!(fake_uv::state(&m), "absent");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn non_utf8_build_output_is_logged_and_does_not_break_the_install() {
+    // Compilers in a non-UTF-8 locale (MSVC code pages, latin-1) must not end the pipe reader:
+    // a closed pipe kills the build with SIGPIPE on its next write.
+    let (dir, uv) = fake_uv::setup("envs-latin1");
+    std::fs::write(dir.join("mode"), "latin1").unwrap();
+    let m = fake_uv::manager(&dir, &uv, mini());
+    let op = m.start("mini", "install").await.unwrap();
+    let done = fake_uv::wait_done(&m, &op).await;
+    assert_eq!(done["ok"], true, "{done}");
+    let log = std::fs::read_to_string(m.op_log_path(&op).unwrap()).unwrap();
+    for line in [
+        "caf\u{FFFD} compiler note",
+        "warn \u{FFFD}",
+        "Installed 3 packages",
+    ] {
+        assert!(log.contains(line), "missing {line:?} in {log}");
+    }
+    assert_eq!(fake_uv::state(&m), "ready");
 }
 
 #[cfg(unix)]
@@ -731,6 +1164,114 @@ async fn routes_are_gated_and_events_replay_the_op_log() {
     assert_eq!(body, body2);
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn a_missing_uv_is_fetched_from_the_bundle_or_the_release_then_installs() {
+    let (dir, fake) = fake_uv::setup("envs-uv-bootstrap");
+    let tgz = fake_uv_tarball(&dir, &std::fs::read(&fake).unwrap());
+
+    // 1. The archive shipped with the app (toolkits/envs) is used without any download.
+    let bundle = dir.join("bundle");
+    std::fs::create_dir_all(&bundle).unwrap();
+    std::fs::write(bundle.join("uv-test.tar.gz"), &tgz).unwrap();
+    let pin = test_pin(
+        &tgz,
+        "uv-test.tar.gz",
+        "http://127.0.0.1:9/unreachable".into(),
+    );
+    let m = Arc::new(
+        EnvsManager::new(Some(dir.join("root")), vec![mini()])
+            .with_uv_bootstrap_only(Some(pin.clone()), Some(bundle))
+            .with_net_check(NetCheck::Fixed(Ok(()))),
+    );
+    assert_eq!(m.find_uv(), None);
+    assert_eq!(
+        m.status(false)["uv_bootstrap"],
+        "9.9.9",
+        "the UI enables Install"
+    );
+    let op = m.start("mini", "install").await.unwrap();
+    let done = fake_uv::wait_done(&m, &op).await;
+    let log = std::fs::read_to_string(m.op_log_path(&op).unwrap()).unwrap();
+    assert_eq!(done["ok"], true, "{log}");
+    assert!(m.status(false)["uv_bootstrap"].is_null());
+    assert!(
+        log.contains(r#"{"of":5,"phase":"uv","step":1,"t":"phase"}"#),
+        "{log}"
+    );
+    assert!(
+        log.contains(r#"{"of":5,"phase":"selftest","step":5,"t":"phase"}"#),
+        "{log}"
+    );
+    assert!(log.contains("Using the bundled uv 9.9.9"), "{log}");
+    let managed = dir
+        .join("root")
+        .join("tools")
+        .join("uv")
+        .join("9.9.9")
+        .join("uv");
+    assert_eq!(m.find_uv(), Some(managed.clone()));
+    assert_eq!(fake_uv::state(&m), "ready");
+
+    // 2. No bundle: downloaded from the pinned URL; a wrong hash installs nothing.
+    let served = tgz.clone();
+    let app = axum::Router::new().route(
+        "/uv-test.tar.gz",
+        axum::routing::get(move || {
+            let b = served.clone();
+            async move { b }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    let url = format!("http://{addr}/uv-test.tar.gz");
+    let mut wrong = test_pin(&tgz, "uv-test.tar.gz", url.clone());
+    wrong.sha256 = "0".repeat(64);
+    let m2 = Arc::new(
+        EnvsManager::new(Some(dir.join("root2")), vec![mini()])
+            .with_uv_bootstrap_only(Some(wrong), None)
+            .with_net_check(NetCheck::Fixed(Ok(()))),
+    );
+    let op = m2.start("mini", "install").await.unwrap();
+    let done = fake_uv::wait_done(&m2, &op).await;
+    assert!(done["error"].as_str().unwrap().contains("sha256"), "{done}");
+    assert_eq!(m2.find_uv(), None);
+    assert_eq!(
+        std::fs::read_dir(dir.join("root2").join("tools").join("uv"))
+            .unwrap()
+            .count(),
+        0
+    );
+    assert_eq!(fake_uv::state(&m2), "absent");
+
+    let m3 = Arc::new(
+        EnvsManager::new(Some(dir.join("root2")), vec![mini()])
+            .with_uv_bootstrap_only(Some(test_pin(&tgz, "uv-test.tar.gz", url)), None)
+            .with_net_check(NetCheck::Fixed(Ok(()))),
+    );
+    let op = m3.start("mini", "install").await.unwrap();
+    let done = fake_uv::wait_done(&m3, &op).await;
+    let log = std::fs::read_to_string(m3.op_log_path(&op).unwrap()).unwrap();
+    assert_eq!(done["ok"], true, "{log}");
+    assert!(log.contains("downloading uv 9.9.9"), "{log}");
+    assert_eq!(fake_uv::state(&m3), "ready");
+
+    // 3. No pin for this host and no uv: refused up front, as before.
+    let m4 = Arc::new(
+        EnvsManager::new(Some(dir.join("root3")), vec![mini()])
+            .with_uv_bootstrap_only(None, None)
+            .with_net_check(NetCheck::Fixed(Ok(()))),
+    );
+    assert!(m4.status(false)["uv_bootstrap"].is_null());
+    assert_eq!(
+        m4.start("mini", "install").await.unwrap_err().0,
+        StatusCode::CONFLICT
+    );
+}
+
 // ---------------------------------------------------------------------------------------------
 // Real uv + PyPI (opt-in: CGS_ENVS_NETWORK_TEST=1; skipped without uv)
 // ---------------------------------------------------------------------------------------------
@@ -847,4 +1388,90 @@ async fn fake_uv_free_wait(m: &EnvsManager, op: &str) -> Value {
         tokio::time::sleep(Duration::from_millis(100)).await;
     }
     panic!("op {op} never finished");
+}
+
+/// Every pinned archive downloads, matches its sha256 and unpacks; then a fresh root with no uv
+/// anywhere bootstraps the host's pinned uv inside an install and builds a real env with it.
+#[tokio::test]
+async fn real_pinned_uv_archives_verify_and_bootstrap_an_install() {
+    if std::env::var("CGS_ENVS_NETWORK_TEST").as_deref() != Ok("1") {
+        eprintln!("skipped: set CGS_ENVS_NETWORK_TEST=1 to run the real uv bootstrap test");
+        return;
+    }
+    let dir = crate::test_temp::unique_test_dir("envs-real-pins");
+    let assets: Vec<&str> = UV_PINS
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+        .filter_map(|l| l.split_once("  ").map(|(_, a)| a.trim()))
+        .collect();
+    assert_eq!(assets.len(), 6);
+    for a in &assets {
+        let pin = uv_pin_for(UV_PINS, a).unwrap();
+        let bytes = download_capped(&pin.url).await.unwrap();
+        let name = if a.ends_with(".zip") { "uv.exe" } else { "uv" };
+        let exe = archive_member(&bytes, a, name).unwrap();
+        assert!(exe.len() > 1 << 20, "{a}: {} bytes", exe.len());
+        assert_eq!(
+            cgs_core::derived_cache::sha256_hex(&bytes),
+            pin.sha256,
+            "{a}"
+        );
+    }
+
+    let Some(host) = host_uv_asset() else { return };
+    let pin = uv_pin_for(UV_PINS, host).unwrap();
+    let pyproject = "[project]\nname = \"halosight-env-tiny\"\nversion = \"0\"\ndescription = \"Bootstrap test group\"\nrequires-python = \"==3.12.*\"\ndependencies = [\n    \"colossus==1.4.0\",\n]\n\n[tool.halosight]\nselftest-imports = [\"colossus\"]\n";
+    // Lock with a separately fetched copy, so the manager's root starts with no uv at all.
+    let lockgen = dir.join("lockgen");
+    std::fs::create_dir_all(&lockgen).unwrap();
+    let bytes = download_capped(&pin.url).await.unwrap();
+    let uv = install_uv_archive(&bytes, &pin, &lockgen, "lock").unwrap();
+    std::fs::write(lockgen.join("pyproject.toml"), pyproject).unwrap();
+    let out = std::process::Command::new(&uv)
+        .args(["lock", "--python", "3.12", "--no-progress"])
+        .current_dir(&lockgen)
+        .env("UV_NO_CONFIG", "1")
+        .env("UV_CACHE_DIR", dir.join("lockcache"))
+        .output()
+        .unwrap();
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let lock = std::fs::read_to_string(lockgen.join("uv.lock")).unwrap();
+
+    let m = Arc::new(
+        EnvsManager::new(
+            Some(dir.join("root")),
+            vec![GroupSpec::new("tiny", pyproject, &lock)],
+        )
+        .with_uv_bootstrap_only(Some(pin.clone()), None),
+    );
+    assert_eq!(m.find_uv(), None);
+    let op = m
+        .start("tiny", "install")
+        .await
+        .unwrap_or_else(|e| panic!("{e:?}"));
+    let done = fake_uv_free_wait(&m, &op).await;
+    let log = std::fs::read_to_string(m.op_log_path(&op).unwrap()).unwrap();
+    assert_eq!(done["ok"], true, "{log}");
+    assert!(log.contains("sha256 ok"), "{log}");
+    let managed = m.find_uv().unwrap();
+    assert!(managed.starts_with(
+        m.root()
+            .unwrap()
+            .join("tools")
+            .join("uv")
+            .join(&pin.version)
+    ));
+    let ver = std::process::Command::new(&managed)
+        .arg("--version")
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&ver.stdout).contains(&pin.version));
+    let g = m.status(false)["groups"][0].clone();
+    assert_eq!(g["state"], "ready");
+    assert_eq!(g["selftest"]["imports"]["colossus"], "ok");
+    let _ = std::fs::remove_dir_all(&dir);
 }

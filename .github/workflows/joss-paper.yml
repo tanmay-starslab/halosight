@@ -3,16 +3,26 @@ name: JOSS paper draft
 on:
   push:
     branches: [main]
-    paths: ["paper/**"]
+    paths: ["paper/**", "scripts/check_bib_dois.py"]
   pull_request:
-    paths: ["paper/**"]
+    paths: ["paper/**", "scripts/check_bib_dois.py"]
+  schedule:
+    - cron: "17 6 * * 1"  # weekly: registry records can change after publication
   workflow_dispatch:
 
 permissions:
   contents: read
 
 jobs:
+  bib-dois:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - name: Check every bib DOI against its registry title and first author
+        run: python3 scripts/check_bib_dois.py
+
   paper:
+    if: github.event_name != 'schedule'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6

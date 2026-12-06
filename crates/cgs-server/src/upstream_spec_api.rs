@@ -2,12 +2,12 @@
 //!
 //! Endpoints:
 //! - `GET  /api/upstream-spec/status`        — Probes real installed versions of `trident`,
-//!   `linetools`, `VoigtFit`, `rbcodes`, `pyigm`, `pianistpy`, and `astropy`.
+//!   `linetools`, `VoigtFit`, `rbcodes`, `pyigm`, and `astropy`.
 //! - `POST /api/upstream-spec/load-spectrum` — Path-confined loader for real local FITS
 //!   (`x1d`/`spec1d`/1D WCS/table), HDF5, or ASCII/CSV/TSV spectra returning
 //!   `{wave_a, flux, err, continuum, snr_median, metadata}`.
 //! - `POST /api/upstream-spec/run-step`      — Executes step-by-step spectroscopy operations
-//!   (`continuum_fit`, `line_id`, `aodm`, `voigt_fit`, `trident_ray`, `pianist_ew`) using
+//!   (`continuum_fit`, `line_id`, `aodm`, `voigt_fit`, `trident_ray`, `ew_limit`) using
 //!   the real installed upstream Python package when available, with explicit
 //!   `engine_mode: "upstream" | "builtin_preview"` provenance and reproducible Python script.
 
@@ -42,7 +42,7 @@ const ALLOWED_STEPS: &[&str] = &[
     "aodm",
     "voigt_fit",
     "trident_ray",
-    "pianist_ew",
+    "ew_limit",
 ];
 
 #[derive(Debug, Deserialize, Default)]
@@ -86,7 +86,7 @@ pub struct RunStepRequest {
     pub n_iter: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub basis: Option<String>,
-    // Line ID / AODM / Voigt / Trident / PIANIST params
+    // Line ID / AODM / Voigt / Trident / EW-limit params
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub z_abs: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -122,8 +122,12 @@ fn worker_semaphore() -> &'static Semaphore {
     SEM.get_or_init(|| Semaphore::new(MAX_CONCURRENT_WORKERS))
 }
 
-fn status_cache() -> &'static Mutex<Option<(Instant, serde_json::Value)>> {
-    static CACHE: OnceLock<Mutex<Option<(Instant, serde_json::Value)>>> = OnceLock::new();
+/// Cached status with the managed envs it was probed in, so an env install or removal is seen
+/// at once rather than after the TTL.
+type StatusCacheEntry = (Instant, Vec<(&'static str, String)>, serde_json::Value);
+
+fn status_cache() -> &'static Mutex<Option<StatusCacheEntry>> {
+    static CACHE: OnceLock<Mutex<Option<StatusCacheEntry>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(None))
 }
 
@@ -134,13 +138,7 @@ fn locate_worker_script() -> Option<PathBuf> {
             return Some(p);
         }
     }
-    let mut candidates = vec![
-        PathBuf::from("scripts/upstream_spec_worker.py"),
-        PathBuf::from("../scripts/upstream_spec_worker.py"),
-        PathBuf::from("../../scripts/upstream_spec_worker.py"),
-    ];
-    let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    candidates.push(manifest_dir.join("../../scripts/upstream_spec_worker.py"));
+    let candidates = crate::api_helpers::script_candidates("upstream_spec_worker.py");
     candidates.into_iter().find(|c| c.is_file())
 }
 
@@ -162,7 +160,29 @@ fn is_allowed_spectrum_extension(path: &Path) -> bool {
     )
 }
 
+/// Package each step runs in upstream: picks the managed env a step runs in (`envs`).
+const STEP_TOOLKITS: &[(&str, &str)] = &[
+    ("continuum_fit", "linetools"),
+    ("line_id", "linetools"),
+    ("aodm", "rbcodes"),
+    ("voigt_fit", "VoigtFit"),
+    ("trident_ray", "trident"),
+    ("pianist_ew", "pianistpy"),
+];
+
+/// Upstream packages the status rows describe (the worker's `UPSTREAM_PACKAGES`).
+const STATUS_TOOLKITS: &[&str] = &[
+    "trident",
+    "linetools",
+    "VoigtFit",
+    "rbcodes",
+    "pyigm",
+    "pianistpy",
+];
+
+/// `python` is the interpreter and its managed env group (`None`: the default interpreter).
 async fn invoke_worker(
+    (python_bin, group): (&str, Option<&str>),
     flag: &str,
     stdin_payload: Option<Vec<u8>>,
 ) -> Result<serde_json::Value, (StatusCode, String)> {
@@ -188,9 +208,7 @@ async fn invoke_worker(
             )
         })?;
 
-    let python_bin = crate::resolve_python_executable();
-
-    let mut cmd = tokio::process::Command::new(&python_bin);
+    let mut cmd = tokio::process::Command::new(python_bin);
     cmd.arg(&script)
         .arg(flag)
         .stdin(Stdio::piped())
@@ -198,6 +216,7 @@ async fn invoke_worker(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     crate::security::prepare_isolated_subprocess(&mut cmd);
+    crate::envs::isolate_managed_python(&mut cmd, group);
 
     let mut child = cmd.spawn().map_err(|e| {
         (
@@ -429,20 +448,42 @@ pub async fn upstream_spec_status_handler(
             .into_response();
     }
 
+    let groups = state.envs.managed_groups(STATUS_TOOLKITS.iter().copied());
     if !query.refresh {
         if let Ok(guard) = status_cache().lock() {
-            if let Some((ts, ref cached)) = *guard {
-                if ts.elapsed() < STATUS_CACHE_TTL {
+            if let Some((ts, ref g, ref cached)) = *guard {
+                if ts.elapsed() < STATUS_CACHE_TTL && *g == groups {
                     return (StatusCode::OK, Json(cached.clone())).into_response();
                 }
             }
         }
     }
 
-    match invoke_worker("--status", None).await {
-        Ok(val) => {
+    let default_python = crate::resolve_python_executable();
+    match invoke_worker((&default_python, None), "--status", None).await {
+        Ok(mut val) => {
+            // Rows of packages that run in an installed managed env describe that env.
+            for (g, py) in &groups {
+                let probe = invoke_worker((py, Some(g)), "--status", None)
+                    .await
+                    .map_err(|(_, e)| e);
+                crate::envs::overlay_status_rows(
+                    &mut val,
+                    &probe,
+                    g,
+                    ("packages", "name", "installed"),
+                    crate::envs::group_for_toolkit,
+                );
+            }
+            if !groups.is_empty() {
+                let n = val["packages"]
+                    .as_object()
+                    .map_or(0, |o| o.values().filter(|p| p["installed"] == true).count());
+                val["native_packages_count"] = serde_json::json!(n);
+                val["any_upstream_available"] = serde_json::json!(n > 0);
+            }
             if let Ok(mut guard) = status_cache().lock() {
-                *guard = Some((Instant::now(), val.clone()));
+                *guard = Some((Instant::now(), groups, val.clone()));
             }
             (StatusCode::OK, Json(val)).into_response()
         }
@@ -540,7 +581,15 @@ pub async fn upstream_spec_load_spectrum_handler(
         }
     };
 
-    match invoke_worker("--load-spectrum", Some(payload_bytes)).await {
+    // Reading a file needs no toolkit: the default interpreter, as before.
+    let default_python = crate::resolve_python_executable();
+    match invoke_worker(
+        (&default_python, None),
+        "--load-spectrum",
+        Some(payload_bytes),
+    )
+    .await
+    {
         Ok(val) => (StatusCode::OK, Json(val)).into_response(),
         Err((code, msg)) => (code, Json(serde_json::json!({ "error": msg }))).into_response(),
     }
@@ -640,8 +689,20 @@ pub async fn upstream_spec_run_step_handler(
         }
     };
 
-    match invoke_worker("--run-step", Some(payload_bytes)).await {
-        Ok(val) => (StatusCode::OK, Json(val)).into_response(),
+    let toolkit = STEP_TOOLKITS
+        .iter()
+        .find(|(st, _)| req.step.trim().eq_ignore_ascii_case(st))
+        .map_or("", |(_, t)| *t);
+    let (python, group) = state
+        .envs
+        .toolkit_python(toolkit, crate::resolve_python_executable);
+    match invoke_worker((&python, group), "--run-step", Some(payload_bytes)).await {
+        Ok(mut val) => {
+            if let Some(o) = val.as_object_mut() {
+                o.insert("env_group".into(), serde_json::json!(group));
+            }
+            (StatusCode::OK, Json(val)).into_response()
+        }
         Err((code, msg)) => (code, Json(serde_json::json!({ "error": msg }))).into_response(),
     }
 }
@@ -690,7 +751,7 @@ mod tests {
     async fn api_upstream_spec_status_load_and_pipeline_steps() {
         let (app, tmp) = make_test_app();
 
-        // 1. GET /api/upstream-spec/status probes all 7 packages
+        // 1. GET /api/upstream-spec/status probes all 6 packages
         let status_req = Request::builder()
             .method("GET")
             .uri("/api/upstream-spec/status")
@@ -706,7 +767,6 @@ mod tests {
             "VoigtFit",
             "rbcodes",
             "pyigm",
-            "pianistpy",
             "astropy",
         ] {
             assert!(
@@ -714,7 +774,7 @@ mod tests {
                 "Missing package probe entry for {pkg}"
             );
         }
-        assert_eq!(status_val["total_packages_count"], 7);
+        assert_eq!(status_val["total_packages_count"], 6);
 
         // 2. POST /api/upstream-spec/load-spectrum with real CSV file inside allowed roots
         let csv_path = write_sample_csv(&tmp);
@@ -780,7 +840,7 @@ mod tests {
             "aodm",
             "voigt_fit",
             "trident_ray",
-            "pianist_ew",
+            "ew_limit",
         ] {
             let step_body = serde_json::json!({
                 "step": step,

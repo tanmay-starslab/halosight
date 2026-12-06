@@ -1007,6 +1007,7 @@ export class Hdf5Modal {
   private selectedPath: string | null = null;
   private lastInspection: NormalizedInspection | null = null;
   private lastStreamingSummary: string | null = null;
+  private lastLoadWarnings: string[] = [];
   private budgetMode: 'auto' | '250k' | '1m' | '4m' | 'unlimited' = 'auto';
   private browseReqId = 0;
   private inspectReqId = 0;
@@ -1033,7 +1034,7 @@ export class Hdf5Modal {
       this.el.setAttribute('aria-hidden', open ? 'false' : 'true');
       if (open) {
         this.openerEl = document.activeElement instanceof HTMLElement ? document.activeElement : null;
-        this.feedbackEl.textContent = this.lastStreamingSummary ?? '';
+        this.renderLoadFeedback();
         this.feedbackEl.classList.remove('is-error');
         void this.browseDir(this.currentDir ?? undefined);
         void this.refreshAttachedCatalogs();
@@ -2180,6 +2181,20 @@ export class Hdf5Modal {
     return filter;
   }
 
+  /** Last load summary, plus the bridge's unit/placeholder warnings behind one hover target. */
+  private renderLoadFeedback(): void {
+    this.feedbackEl.textContent = this.lastStreamingSummary ?? '';
+    const n = this.lastLoadWarnings.length;
+    if (n === 0) return;
+    const warn = document.createElement('span');
+    warn.className = 'hdf5-load-warn';
+    warn.tabIndex = 0;
+    warn.textContent = `${n} import ${n === 1 ? 'warning' : 'warnings'}`;
+    warn.setAttribute('data-tip-title', 'Not read from the file');
+    warn.setAttribute('data-tip', this.lastLoadWarnings.join('\n'));
+    this.feedbackEl.append(' ', warn);
+  }
+
   private formatStreamingTelemetry(
     stats: StreamingLoadStats | undefined,
     filter: SubvolumeFilterOptions,
@@ -2348,8 +2363,9 @@ export class Hdf5Modal {
       wallMs ?? latencyMs,
     );
     this.lastStreamingSummary = summary;
+    this.lastLoadWarnings = streamingStats?.unit_warnings ?? [];
     this.feedbackEl.classList.remove('is-error');
-    this.feedbackEl.textContent = summary;
+    this.renderLoadFeedback();
     if (streamingStats) {
       this.feedbackEl.dataset.streamingStats = JSON.stringify(streamingStats);
     }

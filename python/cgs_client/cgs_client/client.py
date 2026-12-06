@@ -1933,7 +1933,7 @@ class CgsClient:
         payload: dict[str, Any] | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        """Solve a velocity-anisotropic phase-space-truncated equilibrium halo and sample N-body ICs (`POST /api/toolkits/pianistpy/run`)."""
+        """Solve a velocity-anisotropic, radially tapered equilibrium halo and sample N-body ICs (`POST /api/toolkits/pianistpy/run`)."""
         body: dict[str, Any] = dict(payload) if payload is not None else {}
         body.update(kwargs)
         return self.toolkit_run("pianistpy", body)

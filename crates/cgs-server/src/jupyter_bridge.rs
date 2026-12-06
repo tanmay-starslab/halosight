@@ -269,7 +269,11 @@ fn env_flag_enabled(var: &str) -> bool {
 
 /// Locate the repository `scripts/` directory containing `cgs_live_client.py`.
 fn discover_scripts_dir() -> PathBuf {
-    let mut candidates: Vec<PathBuf> = Vec::new();
+    let mut candidates: Vec<PathBuf> = std::env::var_os("CGS_SCRIPTS_DIR")
+        .filter(|d| !d.is_empty())
+        .map(PathBuf::from)
+        .into_iter()
+        .collect();
     if let Ok(cwd) = std::env::current_dir() {
         candidates.push(cwd.join("scripts"));
         if let Some(parent) = cwd.parent() {

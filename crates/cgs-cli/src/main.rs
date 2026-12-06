@@ -6,7 +6,7 @@
 
 use cgs_core::{
     compute_kinematics, compute_radial_ensemble_stats, format_radial_ensemble_csv,
-    format_radial_ensemble_latex, snr_per_pixel, synthesize_all_16_ions,
+    format_radial_ensemble_latex, synthesize_all_16_ions,
     synthesize_all_16_ions_scalar, voxelize_cube, DerivedCacheKey, DerivedDiskCache,
     EnsembleSightlineSample, GasSnapshot, IonId, RadialEnsembleStats, RaySpec, SpatialIndex,
     SpectrumKinematics, SynthesisConfig, VolumeField, VolumeRequest, ENGINE_VERSION,
@@ -453,7 +453,7 @@ enum Commands {
         #[arg(long, default_value_t = false, conflicts_with_all = ["json", "status"])]
         python: bool,
     },
-    /// Solve spherical velocity-anisotropic phase-space-truncated equilibrium halos and sample N-body ICs (PIANISTpy).
+    /// Solve spherical velocity-anisotropic equilibrium halos (radial density taper at r_t) and sample N-body ICs (PIANISTpy).
     Pianistpy {
         /// Optional preset ID (mw_nfw_om, dwarf_hernquist_iso, cuspy_dehnen_cuddeford, cluster_plummer_tangential).
         #[arg(long)]
@@ -467,7 +467,7 @@ enum Commands {
         /// Optional scale radius r_s override in kpc.
         #[arg(long, allow_negative_numbers = true)]
         r_s_kpc: Option<f64>,
-        /// Optional Dehnen inner logarithmic slope gamma override in [0, 2.5].
+        /// Optional Dehnen inner logarithmic slope gamma override in [0, 2).
         #[arg(long, allow_negative_numbers = true)]
         dehnen_gamma: Option<f64>,
         /// Optional velocity anisotropy model override: isotropic, osipkov_merritt, cuddeford.
@@ -479,7 +479,7 @@ enum Commands {
         /// Optional central anisotropy beta_0 override for Cuddeford model in [-0.5, 0.5].
         #[arg(long, allow_hyphen_values = true)]
         beta_0: Option<f64>,
-        /// Optional phase-space / energy truncation radius r_t override in kpc.
+        /// Optional outer radius r_t (density taper reaches zero) override in kpc.
         #[arg(long, allow_negative_numbers = true)]
         r_t_kpc: Option<f64>,
         /// Disable smooth truncation taper approaching r_t.
@@ -1959,7 +1959,7 @@ async fn run(cli: Cli) -> Result<(), CliError> {
                     let spec = sp.ion.spec();
                     let v = &sp.velocity_kms;
                     let dv = if v.len() > 1 { (v[1] - v[0]).abs() } else { 0.0 };
-                    let snr_pix = snr_per_pixel(snr, dv, cfg.resel_resolving_power(spec.lambda_a));
+                    let snr_pix = cfg.snr_pixel_for(spec.lambda_a, dv).unwrap_or(0.0);
                     compute_kinematics(v, &sp.flux_lsf, spec.lambda_a, spec.f_osc, snr_pix)
                 })
                 .collect();

@@ -1728,6 +1728,12 @@ def handle_run(payload: Dict[str, Any]) -> Dict[str, Any]:
             f"and exported a reproducible {engine} Python script."
         )
     provenance_note += msaexp_skip_note
+    if sampler_req in ("emcee", "dynesty") and sampler_used != sampler_req:
+        # A managed env may lack the sampler the server's own interpreter has: say so.
+        provenance_note += (
+            f" Requested sampler '{sampler_req}' is not installed in this Python environment; "
+            f"used {sampler_used} instead."
+        )
 
     return {
         "engine": engine,

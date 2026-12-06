@@ -203,11 +203,7 @@ fn locate_hdf5_bridge_script() -> Option<PathBuf> {
             return Some(p);
         }
     }
-    let candidates = [
-        PathBuf::from("scripts/hdf5_mmap_bridge.py"),
-        PathBuf::from("../scripts/hdf5_mmap_bridge.py"),
-        PathBuf::from("../../scripts/hdf5_mmap_bridge.py"),
-    ];
+    let candidates = crate::api_helpers::script_candidates("hdf5_mmap_bridge.py");
     candidates.into_iter().find(|c| c.exists())
 }
 
@@ -838,6 +834,7 @@ fn load_hdf5_via_bridge_generalized(
         cropped_by_radius: clean.radius_kpc.is_some(),
         strided_by_budget: clean.max_cells.is_some(),
         elapsed_ms,
+        unit_warnings: Vec::new(),
     });
     stats.shards_total = shards_total;
     stats.cells_loaded = snap.len();
@@ -1289,6 +1286,7 @@ fn open_simulation_blocking(
                     cropped_by_radius: false,
                     strided_by_budget: false,
                     elapsed_ms: 0.0,
+                    unit_warnings: Vec::new(),
                 },
             )
         };
@@ -1352,6 +1350,7 @@ fn open_simulation_blocking(
                         cropped_by_radius: false,
                         strided_by_budget: loaded < raw_voxels,
                         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                        unit_warnings: Vec::new(),
                     },
                 )
             };
