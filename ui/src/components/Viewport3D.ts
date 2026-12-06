@@ -775,6 +775,7 @@ export class Viewport3D {
   private telemetrySubscribed = false;
   private telemetryConsumerKeys = new Set<string>();
   private paneVisible = true;
+  private pendingDeferredReload = false;
   private readonly onNotify?: (msg: string, sub?: string) => void;
   private telemetryListeners = new Set<
     (data: { fps: number; frameMs: number; renderer: string }) => void
@@ -808,8 +809,9 @@ export class Viewport3D {
   private unsubscribe: () => void;
   private unsubSettings: () => void;
 
-  constructor(opts?: { onNotify?: (msg: string, sub?: string) => void }) {
+  constructor(opts?: { onNotify?: (msg: string, sub?: string) => void; deferInitialMount?: boolean }) {
     this.onNotify = opts?.onNotify;
+    this.paneVisible = !opts?.deferInitialMount;
     const initialSettings = settingsStore.get();
     this.fpsGovernor = new AdaptiveFpsGovernor(
       probeBrowserDeviceCapabilities({
@@ -961,7 +963,9 @@ export class Viewport3D {
     };
     window.addEventListener('cgs:set-splat-render-mode', this.onSplatRenderModeEventBound);
 
-    this.ensureMounted(store.get());
+    if (!opts?.deferInitialMount) {
+      this.ensureMounted(store.get());
+    }
     this.mountCameraPresetPill();
     this.mountRenderStudioTogglePlaceholder();
     if (typeof ResizeObserver !== 'undefined') {
@@ -970,7 +974,12 @@ export class Viewport3D {
     }
 
     this.unsubscribe = store.subscribe((state, changed) => {
-      if (!this.iframe) return;
+      if (!this.iframe) {
+        if (changed.has('activeField') && state.uiMode !== 'explorer') {
+          this.pendingSpecies = state.activeField;
+        }
+        return;
+      }
 
       if (changed.has('theme')) {
         this.iframe.style.background = state.theme === 'light' ? '#ecece8' : '#05070b';
@@ -1061,8 +1070,12 @@ export class Viewport3D {
         const nextKey = this.objectReloadKey(state.activeObject, state.cloudyModel);
         if (nextKey !== this.mountedKey) {
           this.pendingLocalSurvey = null;
-          this.mountedKey = nextKey;
-          this.scheduleReload();
+          if (!this.paneVisible) {
+            this.pendingDeferredReload = true;
+          } else {
+            this.mountedKey = nextKey;
+            this.scheduleReload();
+          }
         }
       }
 
@@ -1220,7 +1233,11 @@ export class Viewport3D {
 
   private ensureMounted(state: StudioState): void {
     if (this.iframe) return;
+    this.pendingDeferredReload = false;
     this.mountedKey = this.objectReloadKey(state.activeObject, state.cloudyModel);
+    if (state.uiMode !== 'explorer' && !this.pendingSpecies && state.activeField !== 'nH') {
+      this.pendingSpecies = state.activeField;
+    }
     this.syncCloudyGridBadge(state);
     this.activeLoadId += 1;
     this.iframeReady = false;
@@ -1236,7 +1253,11 @@ export class Viewport3D {
     iframe.allow = 'camera; fullscreen; accelerometer; gyroscope';
     iframe.src = this.buildIframeUrl(state, this.activeLoadId);
     this.iframe = iframe;
-    this.el.appendChild(iframe);
+    if (typeof this.el.insertBefore === 'function' && this.el.firstChild) {
+      this.el.insertBefore(iframe, this.el.firstChild);
+    } else {
+      this.el.appendChild(iframe);
+    }
   }
 
   private mountCameraPresetPill(): void {
@@ -3106,7 +3127,31 @@ export class Viewport3D {
     const next = Boolean(visible);
     if (this.paneVisible === next) return;
     this.paneVisible = next;
-    this.postRaw({ type: 'cgs:set-render-paused', paused: !next });
+    if (!next) {
+      if (this.reloadTimer !== null) {
+        window.clearTimeout(this.reloadTimer);
+        this.reloadTimer = null;
+        this.pendingDeferredReload = true;
+      }
+      this.postRaw({ type: 'cgs:set-render-paused', paused: true });
+      return;
+    }
+    if (!this.iframe) {
+      if (!this.disposed && !this.destroyed) {
+        this.ensureMounted(store.get());
+      }
+      return;
+    }
+    if (this.pendingDeferredReload) {
+      this.pendingDeferredReload = false;
+      const latest = store.get();
+      const nextKey = this.objectReloadKey(latest.activeObject, latest.cloudyModel);
+      if (nextKey !== this.mountedKey || !this.iframeReady) {
+        this.mountedKey = nextKey;
+        this.scheduleReload();
+      }
+    }
+    this.postRaw({ type: 'cgs:set-render-paused', paused: false });
   }
 
   isPaneVisible(): boolean {
