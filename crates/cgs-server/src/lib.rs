@@ -514,6 +514,9 @@ pub struct AppState {
     pub fits_2d_export_sem: Arc<tokio::sync::Semaphore>,
     /// When set (`CGS_AUTH_TOKEN`, used by remote workers), every API/WS/portal route requires it.
     pub auth_token: Option<String>,
+    /// Optional Hugging Face Hub Bearer token (`HF_TOKEN` or `HUGGINGFACE_HUB_TOKEN`) sent only
+    /// on initial requests to `https://huggingface.co/...` (never forwarded on CDN redirects).
+    pub hf_token: Option<String>,
     /// Short-lived, single-use browser authentication handoff tickets minted via
     /// `POST /api/auth/embed-ticket` and redeemed via `GET /auth/embed`.
     pub embed_auth_tickets: Arc<Mutex<HashMap<String, Instant>>>,
@@ -609,6 +612,11 @@ impl AppState {
             .ok()
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty());
+        let hf_token = std::env::var("HF_TOKEN")
+            .ok()
+            .or_else(|| std::env::var("HUGGINGFACE_HUB_TOKEN").ok())
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
         let trusted_proxies = std::env::var("CGS_TRUSTED_PROXIES")
             .map(|raw| parse_trusted_proxies_env(&raw))
             .unwrap_or_default();
@@ -693,6 +701,7 @@ impl AppState {
             envs: Arc::new(envs::EnvsManager::from_env()),
             fits_2d_export_sem: Arc::new(tokio::sync::Semaphore::new(2)),
             auth_token,
+            hf_token,
             embed_auth_tickets: Arc::new(Mutex::new(HashMap::new())),
             embed_sessions: Arc::new(Mutex::new(HashMap::new())),
             trusted_proxies: Arc::new(trusted_proxies),
@@ -795,6 +804,13 @@ impl AppState {
 
     pub fn with_circuit_breaker(mut self, cb: cache::CircuitBreakerRegistry) -> Self {
         self.circuit_breaker = cb;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_hf_token(mut self, token: impl Into<String>) -> Self {
+        let trimmed = token.into().trim().to_string();
+        self.hf_token = (!trimmed.is_empty()).then_some(trimmed);
         self
     }
 
@@ -5389,55 +5405,61 @@ pub struct CigaleEngineStatus {
     pub external_version: Option<String>,
     pub export_format: String,
     pub mode: String,
+    #[serde(default)]
+    pub env_group: Option<String>,
 }
 
-async fn detect_local_pcigale() -> CigaleEngineStatus {
+async fn probe_pcigale_cli_version(python_exe: &str) -> Option<String> {
+    let py_path = std::path::Path::new(python_exe);
+    let candidate = py_path.parent()?.join("pcigale");
+    if !candidate.is_file() {
+        return None;
+    }
+    let probed = crate::pyneb_toolkit_api::run_bounded_command(
+        &candidate,
+        &["--version"],
+        std::time::Duration::from_secs(2),
+        crate::pyneb_toolkit_api::TOOLKIT_PROBE_MAX_STDOUT_BYTES,
+        8 * 1024,
+    )
+    .await
+    .ok()?;
+    if !probed.status.success() {
+        return None;
+    }
+    let combined = if !probed.stdout.is_empty() {
+        String::from_utf8_lossy(&probed.stdout).into_owned()
+    } else {
+        String::from_utf8_lossy(&probed.stderr).into_owned()
+    };
+    combined
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(|l| l.chars().take(120).collect())
+}
+
+/// `GET /api/toolkits/cigale/status` — Report Dual-Engine availability (Analytical Preview + optional `pcigale`
+/// in the exact Python interpreter that `POST /api/toolkits/cigale/upstream` executes).
+pub async fn cigale_toolkit_status_handler(
+    axum::extract::State(state): axum::extract::State<AppState>,
+) -> axum::Json<CigaleEngineStatus> {
+    let probe = cosmo_igm_upstream::probe_managed_packages(&state, "cigale", &["pcigale"]).await;
     let mut external_available = false;
-    let mut external_version: Option<String> = None;
-
-    if let Some(path_var) = std::env::var_os("PATH") {
-        let mut checked = 0usize;
-        for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join("pcigale");
-            if !candidate.is_file() {
-                continue;
-            }
-            checked += 1;
-            if checked > 16 {
-                break;
-            }
-            let probed = crate::pyneb_toolkit_api::run_bounded_command(
-                &candidate,
-                &["--version"],
-                std::time::Duration::from_secs(2),
-                crate::pyneb_toolkit_api::TOOLKIT_PROBE_MAX_STDOUT_BYTES,
-                8 * 1024,
-            )
-            .await;
-
-            if let Ok(output) = probed {
-                if output.status.success() {
-                    external_available = true;
-                    let combined = if !output.stdout.is_empty() {
-                        String::from_utf8_lossy(&output.stdout).into_owned()
-                    } else {
-                        String::from_utf8_lossy(&output.stderr).into_owned()
-                    };
-                    if let Some(line) = combined
-                        .lines()
-                        .map(str::trim)
-                        .find(|l| !l.is_empty())
-                    {
-                        let bounded: String = line.chars().take(120).collect();
-                        external_version = Some(bounded);
-                    }
-                    break;
-                }
+    let mut external_version = probe.packages.get("pcigale").cloned().flatten();
+    if external_version.is_some() {
+        external_available = true;
+        if external_version.as_deref() == Some("installed") {
+            let (python_exe, _) = state
+                .envs
+                .toolkit_python("cigale", crate::resolve_python_executable);
+            if let Some(cli_ver) = probe_pcigale_cli_version(&python_exe).await {
+                external_version = Some(cli_ver);
             }
         }
     }
 
-    CigaleEngineStatus {
+    axum::Json(CigaleEngineStatus {
         toolkit: "cigale".to_string(),
         native_engine: "cgs-core::cigale_toolkit".to_string(),
         native_available: true,
@@ -5452,23 +5474,8 @@ async fn detect_local_pcigale() -> CigaleEngineStatus {
         external_version,
         export_format: "pcigale.ini".to_string(),
         mode: "dual_engine".to_string(),
-    }
-}
-
-/// `GET /api/toolkits/cigale/status` — Report Dual-Engine availability (Analytical Preview + optional local `pcigale`).
-pub async fn cigale_toolkit_status_handler(
-    axum::extract::State(state): axum::extract::State<AppState>,
-) -> axum::Json<CigaleEngineStatus> {
-    let mut status = detect_local_pcigale().await;
-    if !status.external_available {
-        let probe = cosmo_igm_upstream::probe_managed_packages(&state, "cigale", &["pcigale"]).await;
-        if let Some(ver) = probe.packages.get("pcigale").cloned().flatten() {
-            status.external_available = true;
-            status.external_binary = Some("pcigale".to_string());
-            status.external_version = Some(ver);
-        }
-    }
-    axum::Json(status)
+        env_group: probe.env_group.map(str::to_string),
+    })
 }
 
 

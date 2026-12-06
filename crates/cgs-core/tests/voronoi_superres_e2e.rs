@@ -711,3 +711,108 @@ fn test_centered_hdf5_nonzero_meta_center_and_interior_ortho_alignment() {
         );
     }
 }
+
+#[test]
+fn test_voronoi_frame_analytic_bmag_beta_sz_h2_sfr() {
+    let box_len = 100.0_f64;
+    let half = 0.5 * box_len;
+    let grid_n = 6usize;
+    let dx = box_len / grid_n as f64;
+    let nh = 1.0e-1_f32;
+    let temp = 1.0e5_f32;
+    let z_met = 1.0_f32;
+    let mut cells = Vec::with_capacity(grid_n * grid_n * grid_n);
+    for iz in 0..grid_n {
+        let z = -half + (iz as f64 + 0.5) * dx;
+        for iy in 0..grid_n {
+            let y = -half + (iy as f64 + 0.5) * dx;
+            for ix in 0..grid_n {
+                let x = -half + (ix as f64 + 0.5) * dx;
+                cells.push((x as f32, y as f32, z as f32, nh, temp, z_met, dx as f32));
+            }
+        }
+    }
+    let mut snap = make_snapshot_from_cells("uniform-multi-voronoi", box_len, [0.0, 0.0, 0.0], &cells);
+    let n = snap.len();
+    let v_cell_kpc3 = dx * dx * dx;
+    let cell_mass_msun =
+        ((nh as f64) * 1.67262192369e-24 / 0.76 * v_cell_kpc3 * KPC_TO_CM.powi(3)) / 1.98847e33;
+    snap.mass_msun = vec![cell_mass_msun as f32; n];
+    snap.vz_kms = vec![200.0; n];
+    snap.bx_ug = vec![3.0; n];
+    snap.by_ug = vec![4.0; n];
+    snap.bz_ug = vec![0.0; n]; // |B| = 5.0 uG
+    snap.ne_cm3 = vec![1.16e-1; n];
+    snap.x_hi = vec![0.5; n];
+    snap.sfr_msun_yr = vec![0.02; n];
+
+    let idx = LocalVoronoiIndex::build(&snap, [0.0, 0.0, 0.0], None);
+    let base_cam = |field: VoronoiField| VoronoiCamera {
+        eye_kpc: [0.0, 0.0, -200.0],
+        target_kpc: [0.0, 0.0, 0.0],
+        up: [0.0, 1.0, 0.0],
+        fov_deg: 22.0,
+        ortho: true,
+        ortho_half_height_kpc: 35.0,
+        width: 16,
+        height: 16,
+        depth_start_frac: 0.0,
+        depth_end_frac: 1.0,
+        field,
+    };
+
+    // 1. Bmag: mass-weighted log10(|B| / uG) = log10(5.0)
+    let f_bmag = render_voronoi_frame(&idx, &snap, &base_cam(VoronoiField::Bmag), 1, None, 1).unwrap();
+    let exp_bmag = 5.0_f64.log10();
+    for &v in &f_bmag.values {
+        assert!((v as f64 - exp_bmag).abs() < 1e-3, "Bmag got {v}, expected {exp_bmag}");
+    }
+
+    // 2. PlasmaBeta: P_th / P_B = ((1.0789 n_H + n_e) * k_B * T) / (B_G^2 / 8pi)
+    let f_beta = render_voronoi_frame(&idx, &snap, &base_cam(VoronoiField::PlasmaBeta), 1, None, 1).unwrap();
+    let p_th = (1.0789 * (nh as f64) + 1.16e-1) * 1.380649e-16 * (temp as f64);
+    let b_g = 5.0e-6_f64;
+    let p_b = (b_g * b_g) / (8.0 * std::f64::consts::PI);
+    let exp_beta = (p_th / p_b).clamp(1e-6, 1e10).log10();
+    for &v in &f_beta.values {
+        assert!((v as f64 - exp_beta).abs() < 1e-3, "PlasmaBeta got {v}, expected {exp_beta}");
+    }
+
+    // 3. ComptonY: log10( (sigma_T k_B / m_e c^2) * n_e * T * L_cm )
+    let f_y = render_voronoi_frame(&idx, &snap, &base_cam(VoronoiField::ComptonY), 1, None, 1).unwrap();
+    let y_pref = (6.6524587321e-25 * 1.380649e-16) / 8.1871057769e-7;
+    let exp_y = (y_pref * 1.16e-1 * (temp as f64) * box_len * KPC_TO_CM).log10();
+    for &v in &f_y.values {
+        assert!((v as f64 - exp_y).abs() < 0.02, "ComptonY got {v}, expected {exp_y}");
+    }
+
+    // 4. Ksz: linear integrated -sigma_T * (v_los / c) * n_e * L_cm (check consistent non-zero finite value)
+    let f_ksz = render_voronoi_frame(&idx, &snap, &base_cam(VoronoiField::Ksz), 1, None, 1).unwrap();
+    let ksz0 = f_ksz.values[0] as f64;
+    assert!(ksz0.is_finite() && ksz0.abs() > 0.0, "Ksz must be finite non-zero, got {ksz0}");
+    for &v in &f_ksz.values {
+        assert!(((v as f64) - ksz0).abs() / ksz0.abs() < 0.02, "Ksz pixel {v} vs {ksz0}");
+    }
+
+    // 5. H2: log10(N_H2) from uniform cold-gas cell_n_h2_cm3_br06 * L_cm
+    let mut cold_snap = snap.clone();
+    cold_snap.nh_cm3.fill(10.0);
+    cold_snap.temp_k.fill(500.0);
+    cold_snap.x_hi.fill(0.8);
+    let cold_idx = LocalVoronoiIndex::build(&cold_snap, [0.0, 0.0, 0.0], None);
+    let f_h2 = render_voronoi_frame(&cold_idx, &cold_snap, &base_cam(VoronoiField::H2), 1, None, 1).unwrap();
+    let n_h2 = cgs_core::hih2::cell_n_h2_cm3_br06(10.0, 500.0, 0.8, z_met as f64, 0.0);
+    assert!(n_h2 > 0.0, "cold dense gas must produce positive H2 density");
+    let exp_h2 = (n_h2 * box_len * KPC_TO_CM).log10();
+    for &v in &f_h2.values {
+        assert!((v as f64 - exp_h2).abs() < 0.02, "H2 got {v}, expected {exp_h2}");
+    }
+
+    // 6. Sfr: log10(Sigma_SFR [Msun/yr/kpc^2]) = log10(rho_SFR * L_kpc)
+    let f_sfr = render_voronoi_frame(&idx, &snap, &base_cam(VoronoiField::Sfr), 1, None, 1).unwrap();
+    let rho_sfr = cgs_core::hih2::cell_sfr_density_msun_yr_kpc3(&snap, 0);
+    let exp_sfr = (rho_sfr * box_len).max(1e-30).log10();
+    for &v in &f_sfr.values {
+        assert!((v as f64 - exp_sfr).abs() < 0.02, "Sfr got {v}, expected {exp_sfr}");
+    }
+}
