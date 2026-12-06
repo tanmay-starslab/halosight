@@ -145,7 +145,7 @@ def test_python_sdk_ci_tests_sdist_wheel_and_halosight_mcp() -> None:
 
 def test_workflow_actions_pinned_to_commit_shas_and_supply_chain_audited() -> None:
     sha_re = re.compile(r"^[^@]+@[0-9a-f]{40}$")
-    for wf_file in ("ci.yml", "ruff.yml", "release.yml", "joss-paper.yml"):
+    for wf_file in ("ci.yml", "ruff.yml", "release.yml", "joss-paper.yml", "tooltip-sweep.yml"):
         wf = _load_yaml(WORKFLOWS / wf_file)
         for job_id, job in wf["jobs"].items():
             if "uses" in job:
@@ -184,8 +184,14 @@ def test_ci_no_duplicate_tag_trigger_and_full_tooltip_sweep_sharded() -> None:
     assert "tags" not in on_block["push"], "ci.yml must not double-trigger on v* tags (release.yml calls ci.yml)"
     assert "workflow_call" in on_block
 
-    sweep = ci["jobs"]["tooltip-sweep"]
-    assert sweep["strategy"]["matrix"]["shard"] == [0, 1, 2, 3]
+    ui_e2e_runs = "\n".join(str(s.get("run", "")) for s in ci["jobs"]["ui-e2e"]["steps"])
+    assert "scripts/tooltip_sweep.py" in ui_e2e_runs
+    assert "--max-anchors" not in ui_e2e_runs
+
+    sweep_wf = _load_yaml(WORKFLOWS / "tooltip-sweep.yml")
+    assert "schedule" in sweep_wf[True]
+    sweep = sweep_wf["jobs"]["sweep"]
+    assert sweep["strategy"]["matrix"]["shard"] == [0, 1, 2, 3, 4, 5, 6, 7]
     sweep_runs = "\n".join(str(s.get("run", "")) for s in sweep["steps"])
     assert "scripts/tooltip_sweep.py" in sweep_runs
     assert "--shard" in sweep_runs

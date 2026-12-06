@@ -111,7 +111,7 @@ pub async fn run_pip<F: FnMut(String)>(
     mut on_line: F,
 ) -> Result<Option<i32>, String> {
     let mut child = cmd.spawn().map_err(|e| format!("Could not start pip: {e}"))?;
-    let pid = child.id();
+    let _pid = child.id();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<String>();
     for pipe in [
         child.stdout.take().map(|s| Box::new(s) as Box<dyn tokio::io::AsyncRead + Unpin + Send>),
@@ -144,7 +144,7 @@ pub async fn run_pip<F: FnMut(String)>(
             Ok(None) => break,
             Err(_) => {
                 #[cfg(unix)]
-                if let Some(pid) = pid.and_then(|p| i32::try_from(p).ok()).filter(|p| *p > 1) {
+                if let Some(pid) = _pid.and_then(|p| i32::try_from(p).ok()).filter(|p| *p > 1) {
                     extern "C" {
                         fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
                     }

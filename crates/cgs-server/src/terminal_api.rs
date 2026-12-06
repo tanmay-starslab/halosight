@@ -4781,7 +4781,6 @@ mod tests {
         std::fs::create_dir_all(&allowed).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
         let canon_allowed = std::fs::canonicalize(&allowed).unwrap();
-        let canon_outside = std::fs::canonicalize(&outside).unwrap();
         let roots = vec![canon_allowed.clone()];
 
         // UNC, verbatim, and parent traversal must be rejected pre-canonicalize.
@@ -4802,6 +4801,7 @@ mod tests {
         // In-root symlink pointing outside must be rejected without leaking the resolved target path.
         #[cfg(unix)]
         {
+            let canon_outside = std::fs::canonicalize(&outside).unwrap();
             let link = canon_allowed.join("escape_link");
             std::os::unix::fs::symlink(&canon_outside, &link).unwrap();
             let err = validate_confined_cwd(&link, &roots)
