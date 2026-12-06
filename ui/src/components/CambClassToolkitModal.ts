@@ -9,7 +9,16 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
-import { setDetectedOnlyBadge } from '../lib/engineLabel';
+import {
+  TOOLKIT_UPLOAD_ACCEPT,
+  exportToolkitCsv,
+  exportToolkitJson,
+  formatEngineProvenance,
+  parseUploadedToolkitFile,
+  triggerToolkitEnvInstall,
+  type EngineProvenanceMode,
+  type UploadedToolkitDataset,
+} from '../lib/toolkitRealTools';
 export type CambClassPresetId =
   | 'planck18_lcdm'
   | 'desi_dr1_w0wa'
@@ -97,8 +106,18 @@ interface CambClassEngineStatus {
   classy_available: boolean;
   classy_version: string | null;
   external_available: boolean;
+  env_group?: string | null;
   mode: string;
   message: string;
+}
+
+interface CambClassUpstreamResult {
+  ok: boolean;
+  engine_mode: EngineProvenanceMode;
+  package?: string;
+  version?: string;
+  summary?: Record<string, number | string>;
+  error?: string;
 }
 
 export interface CambClassToolkitModalOptions {
@@ -486,6 +505,11 @@ export class CambClassToolkitModal {
   private activeCmbChannel: CmbChannelId = 'tt';
   private activeExportKind: 'python' | 'ini' | 'bibtex' = 'python';
   private lastResponse: CambClassResponse | null = null;
+  private engineStatus: CambClassEngineStatus | null = null;
+  private activeEngineMode: EngineProvenanceMode = 'analytical_preview';
+  private upstreamResult: CambClassUpstreamResult | null = null;
+  private uploadedDataset: UploadedToolkitDataset | null = null;
+  private installBusy = false;
   private isOpenState = false;
   private previouslyFocused: HTMLElement | null = null;
   private runAbortController: AbortController | null = null;
@@ -670,7 +694,9 @@ export class CambClassToolkitModal {
             <div class="camb-modal-sub">CMB TT/TE/EE/BB, lensing potential, and matter P(k, z) with massive neutrinos and w<sub>0</sub>&ndash;w<sub>a</sub> dark energy</div>
           </div>
           <div class="camb-modal-actions">
-            <span id="camb-status-pill" class="camb-status-pill">Native Rust Solver</span>
+            <span id="camb-status-pill" class="camb-status-pill">Analytical Preview</span>
+            <button type="button" id="camb-install-env-btn" class="camb-chip-btn" style="display:none;">Install Managed Env (dyn)</button>
+            <button type="button" id="camb-run-upstream-btn" class="camb-chip-btn" style="display:none;">Run Upstream</button>
             <button type="button" class="camb-close-btn" aria-label="Close CAMB / CLASS Studio">
               ${iconSvg('close', 16)}
             </button>
@@ -716,6 +742,15 @@ export class CambClassToolkitModal {
             ${this.sliderMarkup('wa', 'Dark Energy w<sub>a</sub>', -1.5, 1.0, 0.02, this.params.wa)}
             ${this.sliderMarkup('rTensor', 'Tensor-to-Scalar r', 0.0, 0.1, 0.002, this.params.rTensor)}
             ${this.sliderMarkup('redshiftPk', 'P(k) Redshift z', 0.0, 3.0, 0.05, this.params.redshiftPk)}
+            <div class="camb-field">
+              <div class="camb-field-row"><span>User CMB / P(k) Data</span></div>
+              <input id="camb-upload-input" type="file" accept="${TOOLKIT_UPLOAD_ACCEPT}" style="display:none;" />
+              <div style="display:flex;gap:6px;">
+                <button type="button" id="camb-upload-btn" class="camb-chip-btn" style="flex:1;">Upload CSV / FITS / JSON</button>
+                <button type="button" id="camb-upload-clear" class="camb-chip-btn" style="display:none;">Clear</button>
+              </div>
+              <div id="camb-upload-status" class="camb-modal-sub">No user dataset loaded</div>
+            </div>
           </aside>
           <section class="camb-main">
             <div id="camb-error-box" class="camb-error" style="display:none;" role="alert"></div>
@@ -782,6 +817,8 @@ export class CambClassToolkitModal {
                 <button type="button" class="camb-chip-btn" data-export-kind="bibtex">BibTeX</button>
                 <button type="button" id="camb-copy-btn" class="camb-chip-btn">Copy</button>
                 <button type="button" id="camb-download-btn" class="camb-chip-btn">Download</button>
+                <button type="button" id="camb-export-json-btn" class="camb-chip-btn">Export JSON</button>
+                <button type="button" id="camb-export-csv-btn" class="camb-chip-btn">Export CSV</button>
               </div>
               <pre id="camb-export-pre" class="camb-code-pre"></pre>
             </div>
@@ -930,6 +967,36 @@ export class CambClassToolkitModal {
       this.opts.onNotify?.('Downloaded export', this.currentExportFilename());
     });
 
+    this.root.querySelector('#camb-export-json-btn')?.addEventListener('click', () => {
+      this.exportJson();
+    });
+
+    this.root.querySelector('#camb-export-csv-btn')?.addEventListener('click', () => {
+      this.exportCsv();
+    });
+
+    this.root.querySelector('#camb-install-env-btn')?.addEventListener('click', () => {
+      void this.installManagedEnv();
+    });
+
+    this.root.querySelector('#camb-run-upstream-btn')?.addEventListener('click', () => {
+      void this.runUpstreamModel();
+    });
+
+    const uploadInput = this.root.querySelector<HTMLInputElement>('#camb-upload-input');
+    this.root.querySelector('#camb-upload-btn')?.addEventListener('click', () => {
+      uploadInput?.click();
+    });
+    uploadInput?.addEventListener('change', () => {
+      const file = uploadInput.files?.[0];
+      if (file) void this.handleUploadedFile(file);
+      uploadInput.value = '';
+    });
+    this.root.querySelector('#camb-upload-clear')?.addEventListener('click', () => {
+      this.uploadedDataset = null;
+      this.syncUploadUi();
+    });
+
   }
 
   private syncControlsFromParams(): void {
@@ -1011,21 +1078,183 @@ export class CambClassToolkitModal {
       if (!this.isOpenState || !res.ok || gen !== this.statusRequestGen) return;
       const data = (await res.json()) as CambClassEngineStatus;
       if (!this.isOpenState || gen !== this.statusRequestGen) return;
-      const pill = this.root?.querySelector<HTMLElement>('#camb-status-pill');
-      if (pill) {
-        if (data.camb_available && data.classy_available) {
-          setDetectedOnlyBadge(pill, `CAMB ${data.camb_version ?? ''}, CLASS ${data.classy_version ?? ''}`);
-        } else if (data.camb_available) {
-          setDetectedOnlyBadge(pill, `CAMB ${data.camb_version ?? ''}`);
-        } else if (data.classy_available) {
-          setDetectedOnlyBadge(pill, `CLASS ${data.classy_version ?? ''}`);
-        } else {
-          pill.textContent = 'Native Rust Boltzmann Solver';
-        }
-      }
+      this.engineStatus = data;
+      this.renderStatusBadge();
     } catch {
       // Ignore abort or transient offline status
     }
+  }
+
+  private currentProvenance() {
+    const st = this.engineStatus;
+    const pkgLabel =
+      st?.camb_available && st?.classy_available
+        ? 'CAMB/CLASS'
+        : st?.camb_available
+          ? 'CAMB'
+          : st?.classy_available
+            ? 'CLASS'
+            : 'camb/classy';
+    const ver =
+      this.upstreamResult?.version ??
+      (this.params.codeTarget === 'class' ? st?.classy_version : st?.camb_version) ??
+      st?.camb_version ??
+      st?.classy_version ??
+      null;
+    return formatEngineProvenance({
+      toolkitName: 'CAMB / CLASS',
+      packageLabel: pkgLabel,
+      envGroup: st?.env_group ?? 'dyn',
+      activeMode: this.activeEngineMode,
+      upstreamInstalled: Boolean(st?.external_available),
+      upstreamVersion: ver,
+    });
+  }
+
+  private renderStatusBadge(): void {
+    const pill = this.root?.querySelector<HTMLElement>('#camb-status-pill');
+    const installBtn = this.root?.querySelector<HTMLButtonElement>('#camb-install-env-btn');
+    const upstreamBtn = this.root?.querySelector<HTMLButtonElement>('#camb-run-upstream-btn');
+    const prov = this.currentProvenance();
+    if (pill) {
+      pill.textContent = prov.badgeText;
+      pill.dataset.tooltip = prov.tooltip;
+    }
+    if (installBtn) {
+      installBtn.style.display = prov.installVisible ? 'inline-block' : 'none';
+      installBtn.textContent = prov.installLabel;
+    }
+    if (upstreamBtn) {
+      upstreamBtn.style.display = prov.upstreamInstalled ? 'inline-block' : 'none';
+    }
+  }
+
+  private async handleUploadedFile(file: File): Promise<void> {
+    try {
+      const ds = await parseUploadedToolkitFile(file);
+      this.uploadedDataset = ds;
+      this.syncUploadUi();
+      this.showError(null);
+      this.opts.onNotify?.('Loaded user data', ds.summary);
+    } catch (err) {
+      this.showError(`Upload failed: ${err instanceof Error ? err.message : String(err)}`);
+    }
+  }
+
+  private syncUploadUi(): void {
+    const status = this.root?.querySelector<HTMLElement>('#camb-upload-status');
+    const clr = this.root?.querySelector<HTMLButtonElement>('#camb-upload-clear');
+    if (status) status.textContent = this.uploadedDataset ? this.uploadedDataset.summary : 'No user dataset loaded';
+    if (clr) clr.style.display = this.uploadedDataset ? 'inline-block' : 'none';
+  }
+
+  private async installManagedEnv(): Promise<void> {
+    if (this.installBusy) return;
+    this.installBusy = true;
+    const btn = this.root?.querySelector<HTMLButtonElement>('#camb-install-env-btn');
+    const pill = this.root?.querySelector<HTMLElement>('#camb-status-pill');
+    if (btn) btn.disabled = true;
+    const envGroup = this.engineStatus?.env_group ?? 'dyn';
+    const res = await triggerToolkitEnvInstall({
+      envGroup,
+      onProgress: (txt) => {
+        if (pill) pill.textContent = `Installing ${envGroup}: ${txt.slice(0, 48)}`;
+      },
+    });
+    this.installBusy = false;
+    if (btn) btn.disabled = false;
+    if (res.ok) {
+      this.showError(null);
+      await this.fetchStatus();
+    } else {
+      this.showError(`Managed env install failed: ${res.error ?? 'Unknown error'}`);
+      this.renderStatusBadge();
+    }
+  }
+
+  private async runUpstreamModel(): Promise<void> {
+    this.showError(null);
+    const pill = this.root?.querySelector<HTMLElement>('#camb-status-pill');
+    if (pill) pill.textContent = `Running upstream ${this.params.codeTarget.toUpperCase()}...`;
+    try {
+      const resp = await fetch(`${API_BASE}/api/toolkits/camb-class/upstream`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          code_target: this.params.codeTarget,
+          h0: this.params.h0,
+          omega_b_h2: this.params.omegaBH2,
+          omega_c_h2: this.params.omegaCH2,
+          tau_reio: this.params.tauReio,
+          ln10_10_as: this.params.ln10As,
+          n_s: this.params.nS,
+          sum_mnu_ev: this.params.sumMnuEv,
+          r_tensor: this.params.rTensor,
+          redshift_pk: this.params.redshiftPk,
+          l_max: this.params.lMax,
+          uploaded_rows: this.uploadedDataset?.rows.slice(0, 250) ?? [],
+        }),
+      });
+      const data = (await resp.json()) as CambClassUpstreamResult;
+      if (resp.ok && data.ok && data.engine_mode === 'upstream') {
+        this.upstreamResult = data;
+        this.activeEngineMode = 'upstream';
+        this.renderStatusBadge();
+        this.opts.onNotify?.(`Upstream ${data.package ?? this.params.codeTarget}`, `v${data.version ?? ''}`);
+      } else {
+        this.activeEngineMode = 'analytical_preview';
+        this.renderStatusBadge();
+        this.showError(data.error ?? 'Upstream CAMB/CLASS unavailable; Analytical Preview active');
+      }
+    } catch (err) {
+      this.activeEngineMode = 'analytical_preview';
+      this.renderStatusBadge();
+      this.showError(err instanceof Error ? err.message : 'Upstream CAMB/CLASS request failed');
+    }
+  }
+
+  private exportJson(): void {
+    if (!this.lastResponse) return;
+    const prov = this.currentProvenance();
+    exportToolkitJson(
+      `camb_class_${this.lastResponse.preset_id}.json`,
+      {
+        toolkit: 'camb-class',
+        engine_mode: prov.mode,
+        engine_label: prov.badgeText,
+        env_group: this.engineStatus?.env_group ?? 'dyn',
+        upstream_version:
+          this.upstreamResult?.version ??
+          this.engineStatus?.camb_version ??
+          this.engineStatus?.classy_version ??
+          null,
+        uploaded_file: this.uploadedDataset?.filename ?? null,
+        uploaded_rows: this.uploadedDataset?.rowCount ?? 0,
+      },
+      this.params,
+      {
+        analytical_preview: this.lastResponse,
+        upstream: this.upstreamResult,
+      },
+    );
+    this.opts.onNotify?.('Exported CAMB/CLASS JSON', prov.badgeText);
+  }
+
+  private exportCsv(): void {
+    if (!this.lastResponse) return;
+    exportToolkitCsv(
+      `camb_class_${this.lastResponse.preset_id}_cmb.csv`,
+      ['ell', 'd_tt_uk2', 'd_te_uk2', 'd_ee_uk2', 'd_bb_uk2', 'd_phiphi_1e7'],
+      this.lastResponse.cmb.map((s) => [
+        s.ell,
+        s.d_tt_uk2,
+        s.d_te_uk2,
+        s.d_ee_uk2,
+        s.d_bb_uk2,
+        s.d_phiphi_1e7,
+      ]),
+    );
+    this.opts.onNotify?.('Exported CAMB/CLASS CSV', `${this.lastResponse.cmb.length} multipoles`);
   }
 
   private async runModel(): Promise<void> {
@@ -1073,6 +1302,8 @@ export class CambClassToolkitModal {
       const data = (await res.json()) as CambClassResponse;
       if (!this.isOpenState || gen !== this.runRequestGen) return;
       this.lastResponse = data;
+      this.activeEngineMode = 'analytical_preview';
+      this.renderStatusBadge();
       this.showError(null);
       this.updateKpis();
       this.renderCmbCanvas();
