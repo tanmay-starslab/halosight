@@ -1200,12 +1200,9 @@ export async function fetchVolumeCube(params: {
   const lineId: EmissionLineId = emissionLine ?? 'Ha_6563';
   const lineSpec = EMISSION_LINE_MAP[lineId];
 
-  const ION_FIELDS = new Set(['HI', 'MgII', 'CIV', 'OVI', 'NeVIII', 'OVII', 'OVIII']);
-  const rustField = isEmission
-    ? `SB_${lineId}`
-    : ION_FIELDS.has(field)
-      ? `SB_${field}`
-      : field;
+  // Send ion density fields (`HI`..`OVIII`, including `NeVIII`) directly to `/api/volume/voxelize`
+  // when not in emission mode; keep `SB_${field}` only as a secondary legacy packfile alias.
+  const rustField = isEmission ? `SB_${lineId}` : field;
 
   const kpcScale = unitToKpcFactor(getCanonicalUnit(object));
   const centerKpc: [number, number, number] = [
@@ -1241,9 +1238,11 @@ export async function fetchVolumeCube(params: {
         const contentType = res.headers.get('content-type') || '';
         if (contentType.includes('application/octet-stream')) {
           const buf = await res.arrayBuffer();
+          const alreadyScaled = isEmission && res.headers.get('x-cgs-eps-ref') !== null;
           const decoded = await volumeDecodeClient.decodeVolumeBuffer(buf, {
             levelCount: 1,
             isEmission,
+            alreadyScaled,
             encoding: 'f32',
           });
           const level0 = decoded.levels[0];

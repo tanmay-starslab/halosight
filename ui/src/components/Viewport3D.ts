@@ -425,8 +425,12 @@ export interface AdaptiveLodViewportState {
   wireframeEnabled: boolean;
   progressiveStreaming: boolean;
   refinementMode: 'simulation_driven' | 'origin_pinned';
+  field?: string;
+  maxDepth?: number;
+  brickSize?: number;
   vramBudgetMb: number;
   beerLambertStepRefKpc: number;
+  domainCenterKpc?: [number, number, number];
   domainHalfSizeKpc: number;
   bricks: AdaptiveLodBrick3D[];
   focusHotspot?: {

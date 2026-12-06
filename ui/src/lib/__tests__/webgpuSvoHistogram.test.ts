@@ -260,7 +260,7 @@ test('buildSvoBrickAtlas packs coarse+fine (B+2)^3 ghost-apron bricks with exact
         quantized_u8: coarseVoxels,
       },
     ],
-    { domainHalfSizeKpc: domainHalf },
+    { domainHalfSizeKpc: domainHalf, excludeRootFallback: true },
   );
 
   assert.ok(atlas);
@@ -404,4 +404,107 @@ test('WebGpuRaymarchEngine reuses histogram staging buffer and switches cleanly 
   engine.destroy();
   const afterDestroy = env.stats();
   assert.ok(afterDestroy.bufferDestroyCount >= 7, 'destroy() releases all GPU buffers including staging and SVO buffers');
+});
+
+test('buildSvoBrickAtlas excludes depth-0 root when finer bricks exist so empty-space skipping works', () => {
+  const B = 8;
+  const P = B + 2;
+  const domainHalf = 200;
+  const rootVox = new Uint8Array(P * P * P).fill(20);
+  const fineVox = new Uint8Array(P * P * P).fill(200);
+
+  // plan_streaming_bricks-shaped payload: depth-0 root brick + 2 sparse depth-3 leaf bricks
+  const atlas = buildSvoBrickAtlas(
+    [
+      {
+        depth: 0,
+        center_kpc: [0, 0, 0],
+        half_size_kpc: domainHalf,
+        logical_dim: B,
+        padded_dim: P,
+        min_val: -10,
+        max_val: 0,
+        quantized_u8: rootVox,
+      },
+      {
+        depth: 3,
+        center_kpc: [25, 25, 25],
+        half_size_kpc: 25,
+        logical_dim: B,
+        padded_dim: P,
+        min_val: -4,
+        max_val: -1,
+        quantized_u8: fineVox,
+      },
+      {
+        depth: 3,
+        center_kpc: [75, 75, 25],
+        half_size_kpc: 25,
+        logical_dim: B,
+        padded_dim: P,
+        min_val: -3.5,
+        max_val: -1.5,
+        quantized_u8: fineVox,
+      },
+    ],
+    { domainHalfSizeKpc: domainHalf, excludeRootFallback: true },
+  );
+
+  assert.ok(atlas);
+  assert.equal(atlas.brickCount, 2, 'depth-0 root brick excluded when finer bricks exist');
+  assert.ok(atlas.emptyCellCount > 500, `expected >500 empty cells out of 512, got ${atlas.emptyCellCount}`);
+  assert.ok(atlas.occupancyFraction < 0.05, `expected sparse occupancy, got ${atlas.occupancyFraction}`);
+  // valueRange must reflect only the rendered fine bricks, not stretched to -10..0 by the root brick
+  assert.deepEqual(atlas.valueRange, [-4, -1]);
+
+  // Root-only payload (no finer bricks) must still build a valid 1-brick atlas
+  const rootOnly = buildSvoBrickAtlas(
+    [
+      {
+        depth: 0,
+        center_kpc: [0, 0, 0],
+        half_size_kpc: domainHalf,
+        logical_dim: B,
+        padded_dim: P,
+        quantized_u8: rootVox,
+      },
+    ],
+    { domainHalfSizeKpc: domainHalf, excludeRootFallback: true },
+  );
+  assert.ok(rootOnly);
+  assert.equal(rootOnly.brickCount, 1);
+  assert.equal(rootOnly.occupancyFraction, 1);
+});
+
+test('buildSvoBrickAtlas maps bricks accurately for non-zero domainCenterKpc', () => {
+  const B = 8;
+  const P = B + 2;
+  const domainCenter: [number, number, number] = [100, 100, 100];
+  const domainHalf = 100; // [0, 200]^3 periodic box
+  const vox = new Uint8Array(P * P * P).fill(160);
+
+  // Depth-2 brick at [100..150]^3 -> center [125, 125, 125], half_size 25 -> normalized uvw [0.5..0.75]^3
+  const atlas = buildSvoBrickAtlas(
+    [
+      {
+        depth: 2,
+        center_kpc: [125, 125, 125],
+        half_size_kpc: 25,
+        logical_dim: B,
+        padded_dim: P,
+        quantized_u8: vox,
+      },
+    ],
+    { domainHalfSizeKpc: domainHalf, domainCenterKpc: domainCenter },
+  );
+
+  assert.ok(atlas);
+  assert.deepEqual(atlas.domainCenterKpc, domainCenter);
+  assert.equal(atlas.pageTableDim, 4);
+  assert.equal(atlas.occupiedCellCount, 1);
+  // Cell (2, 2, 2) covers uvw [0.5..0.75]^3
+  const sampleInside = sampleSvoBrickAtlasCpu(atlas, [0.625, 0.625, 0.625]);
+  assert.ok(Math.abs(sampleInside - 160 / 255) < 1e-4, `expected 160/255, got ${sampleInside}`);
+  // Cell (0, 0, 0) must be empty
+  assert.equal(sampleSvoBrickAtlasCpu(atlas, [0.1, 0.1, 0.1]), 0);
 });

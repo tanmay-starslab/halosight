@@ -117,8 +117,39 @@ describe('CLOUDY ionization grid parity across 2D Maps, 3D View, and coreClient 
       assert.ok(captured[0].url.endsWith('/api/volume/voxelize'));
       const sentBody = JSON.parse(captured[0].body ?? '{}') as { model?: string; field?: string };
       assert.equal(sentBody.model, 'c23-fg20');
+      assert.equal(sentBody.field, 'OVI', 'non-emission ion density request must send OVI, not SB_OVI');
       assert.equal(localCube.ionizationModel, 'c23-fg20');
       assert.equal(localCube.hiSource, 'cloudy_table');
+
+      // NeVIII non-emission request must send field: 'NeVIII' (never 'SB_NeVIII' which 400s)
+      const ne8Cube = await fetchVolumeCube({
+        engineMode: 'rust-local',
+        object: obj,
+        field: 'NeVIII',
+        center: [0, 0, 0],
+        halfExtent: 100,
+        lodLevel: 2,
+        model: 'c23-fg20',
+      });
+      const ne8Body = JSON.parse(captured[captured.length - 1].body ?? '{}') as { field?: string };
+      assert.equal(ne8Body.field, 'NeVIII');
+      assert.equal(ne8Cube.source, 'rust-local');
+
+      // Emission mode must send field: 'SB_Ha_6563'
+      const emCube = await fetchVolumeCube({
+        engineMode: 'rust-local',
+        object: obj,
+        field: 'OVI',
+        renderMode: 'emission',
+        emissionLine: 'Ha_6563',
+        center: [0, 0, 0],
+        halfExtent: 100,
+        lodLevel: 2,
+        model: 'c17-fg11',
+      });
+      const emBody = JSON.parse(captured[captured.length - 1].body ?? '{}') as { field?: string };
+      assert.equal(emBody.field, 'SB_Ha_6563');
+      assert.equal(emCube.isPhysicalEmission, true);
 
       const hostedCube = await fetchVolumeCube({
         engineMode: 'hf-cloud',

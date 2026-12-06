@@ -800,6 +800,11 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
     let (p5, p99) = scale_invariant_percentiles(&values, 5.0, 99.0);
     let unit = column.map_or(field.weighted_unit(), |(_, u)| u).to_string();
 
+    let effective_model = if is_sb {
+        crate::ionization::IonizationModel::Cloudy17Fg11
+    } else {
+        req.model
+    };
     Ok(FieldMap {
         snapshot_name: snap.meta.name.clone(),
         field: field.name(),
@@ -825,11 +830,11 @@ pub fn render_field_map(snap: &GasSnapshot, req: &MapRequest) -> Result<FieldMap
         p99,
         values,
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-        model: req.model.id(),
-        model_label: req.model.label(),
+        model: effective_model.id(),
+        model_label: effective_model.label(),
         hi_source: snap.hi_source(),
         uvb_warning: if is_sb {
-            crate::emissivity::uvb_redshift_warning(z)
+            crate::emissivity::sb_line_warning(z, req.model)
         } else {
             None
         },
@@ -2379,11 +2384,19 @@ pub fn render_panel_grid(
                     p99,
                     values,
                     elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
-                    model: req.model.id(),
-                    model_label: req.model.label(),
+                    model: if is_sb {
+                        crate::ionization::IonizationModel::Cloudy17Fg11.id()
+                    } else {
+                        req.model.id()
+                    },
+                    model_label: if is_sb {
+                        crate::ionization::IonizationModel::Cloudy17Fg11.label()
+                    } else {
+                        req.model.label()
+                    },
                     hi_source,
                     uvb_warning: if is_sb {
-                        crate::emissivity::uvb_redshift_warning(z)
+                        crate::emissivity::sb_line_warning(z, req.model)
                     } else {
                         None
                     },
@@ -3005,6 +3018,14 @@ mod tests {
             "{} vs {expect}",
             centre(&m)
         );
+
+        // Requesting c23-fg20 for SB_<line> must honestly report c17-fg11 and warn.
+        let mut r23 = req(&snap, "SB_OVI_1032", MapMethod::Column);
+        r23.model = crate::ionization::IonizationModel::Cloudy23Fg20;
+        let m23 = render_field_map(&snap, &r23).unwrap();
+        assert_eq!(m23.model, "c17-fg11");
+        let warn = m23.uvb_warning.as_deref().expect("expected SbLine c23-fg20 warning");
+        assert!(warn.contains("c23-fg20") && warn.contains("c17.03"), "warn={warn}");
     }
 
     #[test]
