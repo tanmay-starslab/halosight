@@ -1004,6 +1004,10 @@ async fn handle_ws_telemetry_with_timeouts(
     idle_timeout: Duration,
     send_timeout: Duration,
 ) {
+    let mut shutdown_rx = state.subscribe_shutdown();
+    if *shutdown_rx.borrow() {
+        return;
+    }
     let mut interval = tokio::time::interval(push_interval);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_activity = tokio::time::Instant::now();
@@ -1015,6 +1019,15 @@ async fn handle_ws_telemetry_with_timeouts(
 
     loop {
         tokio::select! {
+            _ = AppState::wait_for_shutdown(&mut shutdown_rx) => {
+                let _ = send_telemetry_ws_message(
+                    &mut socket,
+                    Message::Close(None),
+                    Duration::from_millis(250),
+                )
+                .await;
+                break;
+            }
             _ = ping_interval.tick() => {
                 if tokio::time::Instant::now().saturating_duration_since(last_activity) >= idle_timeout {
                     break;

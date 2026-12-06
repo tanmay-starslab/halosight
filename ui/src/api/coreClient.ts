@@ -170,6 +170,8 @@ export function isTauriRuntime(): boolean {
 
 let configuredApiBase: string | null = null;
 let desktopAuthToken = '';
+let desktopBackendError: string | null = null;
+let desktopBackendFailed = false;
 const wrappedFetchWindows = new WeakSet<object>();
 
 /**
@@ -178,6 +180,7 @@ const wrappedFetchWindows = new WeakSet<object>();
  */
 export function getApiBase(): string {
   if (configuredApiBase !== null) return configuredApiBase;
+  if (desktopBackendFailed) return '';
   if (typeof window === 'undefined') return '';
   return isTauriRuntime() ? 'http://127.0.0.1:8790' : '';
 }
@@ -186,6 +189,10 @@ export let API_BASE = getApiBase();
 
 export function getDesktopAuthToken(): string {
   return desktopAuthToken;
+}
+
+export function getDesktopBackendError(): string | null {
+  return desktopBackendError;
 }
 
 function installDesktopFetchAuth(): void {
@@ -258,6 +265,8 @@ export function configureEmbeddedServer(baseUrl: string, token = ''): void {
   configuredApiBase = cleanBase ? cleanBase : null;
   API_BASE = cleanBase;
   desktopAuthToken = token.trim();
+  desktopBackendError = null;
+  desktopBackendFailed = false;
   if (desktopAuthToken) {
     installDesktopFetchAuth();
   }
@@ -267,6 +276,10 @@ export interface EmbeddedServerConfig {
   port: number;
   base_url: string;
   token: string;
+  portals_ready?: boolean;
+  docs_ready?: boolean;
+  toolkits_ready?: boolean;
+  scripts_ready?: boolean;
 }
 
 /**
@@ -286,6 +299,8 @@ function tauriInvoke(): TauriInvoke | null {
 }
 
 export async function initDesktopBackend(): Promise<EmbeddedServerConfig | null> {
+  desktopBackendError = null;
+  desktopBackendFailed = false;
   const invoke = tauriInvoke();
   if (!invoke) return null;
   try {
@@ -294,10 +309,23 @@ export async function initDesktopBackend(): Promise<EmbeddedServerConfig | null>
       configureEmbeddedServer(cfg.base_url, typeof cfg.token === 'string' ? cfg.token : '');
       return cfg;
     }
-  } catch {
-    // Keep default fallback if Tauri host command is unavailable in tests or older shells.
+    desktopBackendFailed = true;
+    desktopBackendError = 'Embedded server returned an empty configuration.';
+    configuredApiBase = '';
+    API_BASE = '';
+    desktopAuthToken = '';
+    return null;
+  } catch (err) {
+    desktopBackendFailed = true;
+    desktopBackendError =
+      err instanceof Error ? err.message : String(err || 'Embedded server failed to start.');
+    // Never fall back to an unauthenticated hardcoded :8790 port inside Tauri,
+    // which could route desktop requests to an unrelated local process.
+    configuredApiBase = '';
+    API_BASE = '';
+    desktopAuthToken = '';
+    return null;
   }
-  return null;
 }
 
 export interface HealthResponse {
