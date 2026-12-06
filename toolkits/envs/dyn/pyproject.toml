@@ -16,7 +16,8 @@ dependencies = [
     "halomod",
     "hmf",
     "phoebe",
+    "mesa-reader",
 ]
 
 [tool.halosight]
-selftest-imports = ["galpy", "gala", "camb", "classy", "lenstronomy", "rebound", "halotools", "halomod", "hmf", "phoebe"]
+selftest-imports = ["galpy", "gala", "camb", "classy", "lenstronomy", "rebound", "halotools", "halomod", "hmf", "phoebe", "mesa_reader"]
