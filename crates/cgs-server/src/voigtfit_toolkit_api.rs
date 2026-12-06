@@ -1,9 +1,11 @@
-//! Axum HTTP handlers for the Dual-Engine VoigtFit QSO / CGM / DLA Multi-Component Fitter:
-//! - `GET /api/toolkits/voigtfit/status`: Dual-Engine local bridge probe reporting native
+//! Axum HTTP handlers for the VoigtFit QSO / CGM / DLA Multi-Component Fitter:
+//! - `GET /api/toolkits/voigtfit/status`: Local bridge probe reporting native
 //!   Rust Faddeeva Voigt + LM engine readiness and optional local Python `VoigtFit` availability.
 //! - `POST /api/toolkits/voigtfit/run`: Runs multi-component, multi-ion tied-kinematics Voigt
 //!   profile synthesis + Levenberg-Marquardt fitting with thermal+turbulent b-parameter
 //!   decomposition, reduced chi^2, residuals, LaTeX/CSV parameter tables, and `run_voigtfit.py`.
+//! - `POST /api/toolkits/voigtfit/upstream`: Runs the native fit and cross-checks it against
+//!   local upstream Python `VoigtFit` on the exact same data, LSF kernels, and atomic data.
 
 use axum::{
     http::StatusCode,
@@ -11,8 +13,8 @@ use axum::{
     Json,
 };
 use cgs_core::voigtfit_toolkit::{
-    detect_local_voigtfit_bridge, run_voigtfit_toolkit, VoigtfitToolkitRequest,
-    VoigtfitToolkitResult,
+    detect_local_voigtfit_bridge, run_upstream_voigtfit_comparison, run_voigtfit_toolkit,
+    VoigtfitToolkitRequest, VoigtfitToolkitResult,
 };
 
 /// `GET /api/toolkits/voigtfit/status`
@@ -45,6 +47,34 @@ pub async fn voigtfit_run_handler(Json(req): Json<VoigtfitToolkitRequest>) -> Re
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": format!("voigtfit worker failed: {e}") })),
+        )
+            .into_response(),
+    }
+}
+
+/// `POST /api/toolkits/voigtfit/upstream`
+pub async fn voigtfit_upstream_handler(Json(req): Json<VoigtfitToolkitRequest>) -> Response {
+    let res = tokio::task::spawn_blocking(move || -> Result<VoigtfitToolkitResult, (StatusCode, String)> {
+        let mut native = run_voigtfit_toolkit(&req).map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        let comparison = run_upstream_voigtfit_comparison(&native).map_err(|e| {
+            let status = if e.contains("not installed") {
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
+            (status, e)
+        })?;
+        native.upstream_comparison = Some(comparison);
+        Ok(native)
+    })
+    .await;
+
+    match res {
+        Ok(Ok(payload)) => (StatusCode::OK, Json(payload)).into_response(),
+        Ok(Err((status, msg))) => (status, Json(serde_json::json!({ "error": msg }))).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("voigtfit upstream worker failed: {e}") })),
         )
             .into_response(),
     }

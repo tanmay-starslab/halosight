@@ -114,6 +114,8 @@ export interface CosmicObject {
   cells: number;
   isNativeBenchmark?: boolean;
   hdf5Path?: string;
+  /** Bridge reader string when opened via an external reader (e.g. `"yt 4.4.0 (flash_hdf5)"`). */
+  reader?: string;
   /** Hosted catalog & spectra base URL (HF repo or local `/portals/{scale}/data/`). */
   baseUrl?: string;
   /** Hosted 5-level 256^3 3D cube base URL (always ends in `/`). */
@@ -319,6 +321,8 @@ export interface UpdateCheckResult {
   status: string;
 }
 
+export type CloudyModelId = 'c17-fg11' | 'c23-fg20';
+
 export interface VolumeCube {
   dim: number;
   data: Float32Array<ArrayBuffer>;
@@ -334,6 +338,10 @@ export interface VolumeCube {
   isPhysicalEmission?: boolean;
   sbMin?: number;
   sbMax?: number;
+  /** CLOUDY ionization grid ID used to compute ion fields (`c17-fg11` or `c23-fg20`). */
+  ionizationModel?: string;
+  /** H I source (`snapshot_x_HI` or `cloudy_table`) reported by the server. */
+  hiSource?: string;
 }
 
 export interface MultiLevelVolume {
@@ -401,6 +409,7 @@ export interface StudioState {
   renderMode: RenderMode;
   activeField: FieldId;
   activeEmissionLine: EmissionLineId;
+  cloudyModel: CloudyModelId;
   layers: LayerState;
   transfer: TransferState;
   autoOrbit: boolean;

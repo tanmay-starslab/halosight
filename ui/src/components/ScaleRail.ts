@@ -1077,8 +1077,11 @@ export class ScaleRail {
     const isLocal = Boolean(obj.hdf5Path) || obj.id.startsWith('native-');
     const isFav = this.favorites.has(obj.id);
     const safeName = escapeHtml(obj.name);
-    const safeSuite = escapeHtml(shortSuiteLabel(obj.suite));
-    const fullSuite = escapeHtml(obj.suite);
+    const safeSuite = escapeHtml(shortSuiteLabel(obj.reader ?? obj.suite));
+    const fullSuite = escapeHtml(
+      obj.reader && obj.reader !== obj.suite ? `${obj.suite} (${obj.reader})` : (obj.reader ?? obj.suite),
+    );
+    const suiteMetricLabel = obj.reader ? 'Reader' : 'Suite';
     const formattedMass = formatCatalogMassHtml(obj.massLabel);
 
     this.activeCardEl.innerHTML = `
@@ -1096,7 +1099,7 @@ export class ScaleRail {
       </div>
       <div class="rail-active-metrics">
         <div class="rail-metric">
-          <span class="rail-metric-label">Suite</span>
+          <span class="rail-metric-label">${suiteMetricLabel}</span>
           <span class="rail-metric-val" data-tooltip="${fullSuite}">${safeSuite}</span>
         </div>
         <div class="rail-metric">

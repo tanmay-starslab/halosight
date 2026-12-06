@@ -1,0 +1,348 @@
+"""Minimal valid offline yt dataset writers for bridge and Rust E2E parity tests.
+
+Formats:
+- ``flash``: Astrophysical FLASH 4 HDF5 checkpoint (80 kpc Cartesian CGM box, kpc/CGM units).
+- ``amrex``: AMReX / BoxLib plotfile directory (``plt00000/`` with ``Header`` and ``Level_0/``).
+- ``cholla``: Cholla HDF5 grid (80 kpc Cartesian CGM box).
+- ``gadget_multi``: Multi-file Gadget-1 binary snapshot (``snapshot_000.0`` + ``snapshot_000.1``).
+- ``ytdata_hi``: ytdata HDF5 grid carrying explicit ``H_p0_number_density`` (``x_HI = 0.25``).
+
+CLI usage (for Rust E2E tests):
+    python3 scripts/tests/yt_formats_fixture.py <format> <out_dir>
+Prints a single JSON line with ``path``, ``dataset_type``, ``ray_nh_cm2``, ``ray_nhi_cm2``,
+``ray_start_kpc``, ``ray_end_kpc`` (in snapshot-centred coordinates), and ``box_kpc``.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import struct
+import sys
+
+import h5py
+import numpy as np
+
+KPC_CM = 3.0856775814913673e21
+MSUN_G = 1.988409870698051e33
+PROTON_MASS_G = 1.67262192369e-24
+XH_DEFAULT = 0.76
+
+
+def write_gadget_binary(
+    path: str,
+    pos_kpc: np.ndarray,
+    vel_kms: np.ndarray,
+    mass_1e10msun: np.ndarray,
+    u_kms2: np.ndarray,
+    rho: np.ndarray,
+    hsml_kpc: np.ndarray,
+    box_kpc: float,
+    *,
+    n_total: int | None = None,
+    num_files: int = 1,
+) -> str:
+    """Write a Gadget format-1 binary shard (h = 1, a = 1; code units kpc, 1e10 Msun, km/s)."""
+    n = len(pos_kpc)
+    ntot = n if n_total is None else n_total
+
+    def block(payload: bytes) -> bytes:
+        return struct.pack("<i", len(payload)) + payload + struct.pack("<i", len(payload))
+
+    header = struct.pack(
+        "<6i6dddii6iiidddd",
+        n, 0, 0, 0, 0, 0,
+        *([0.0] * 6),
+        1.0, 0.0, 0, 0,
+        ntot, 0, 0, 0, 0, 0,
+        0, num_files, box_kpc, 0.0, 0.0, 1.0,
+    )
+    header += b"\0" * (256 - len(header))
+    f4 = lambda a: np.ascontiguousarray(a, dtype="<f4").tobytes()  # noqa: E731
+    with open(path, "wb") as f:
+        f.write(block(header))
+        f.write(block(f4(pos_kpc)))
+        f.write(block(f4(vel_kms)))
+        f.write(block(np.arange(n, dtype="<u4").tobytes()))
+        f.write(block(f4(mass_1e10msun)))
+        for arr in (u_kms2, rho, hsml_kpc):
+            f.write(block(f4(arr)))
+    return path
+
+
+def write_gadget_multi(out_dir: str, box_kpc: float = 80.0, seed: int = 7) -> str:
+    """Write a 2-shard uniform-grid-placed Gadget-1 binary snapshot (snapshot_000.0, .1)."""
+    os.makedirs(out_dir, exist_ok=True)
+    # Place SPH particles on a regular 10^3 lattice so SPH smoothing yields a smooth column.
+    n1d = 10
+    dx = box_kpc / n1d
+    g = (np.arange(n1d) + 0.5) * dx
+    xx, yy, zz = np.meshgrid(g, g, g, indexing="ij")
+    pos = np.stack([xx.ravel(), yy.ravel(), zz.ravel()], axis=1)
+    n_total = len(pos)
+    rng = np.random.default_rng(seed)
+    vel = np.zeros_like(pos)
+    vel[:, 0] = 35.0
+    # Target rho = 1e-26 g/cm^3 -> in 1e10 Msun / kpc^3:
+    rho_cgs = 1e-26
+    rho_code = rho_cgs * (KPC_CM**3) / (1e10 * MSUN_G)
+    cell_mass_code = rho_code * (dx**3)
+    mass = np.full(n_total, cell_mass_code)
+    u = np.full(n_total, 300.0)
+    rho = np.full(n_total, rho_code)
+    # Standard SPH smoothing length (~33 neighbors on a regular lattice) so yt's kernel deposition
+    # reproduces the uniform density without undersampling bias.
+    hsml = np.full(n_total, 2.0 * dx)
+    # Split deterministically across 2 shards (400 + 600 particles).
+    perm = rng.permutation(n_total)
+    splits = (perm[:400], perm[400:])
+    shard0 = os.path.join(out_dir, "snapshot_000.0")
+    for idx, sl in enumerate(splits):
+        write_gadget_binary(
+            os.path.join(out_dir, f"snapshot_000.{idx}"),
+            pos[sl], vel[sl], mass[sl], u[sl], rho[sl], hsml[sl],
+            box_kpc, n_total=n_total, num_files=len(splits),
+        )
+    return shard0
+
+
+def write_flash_astro(out_dir: str, box_kpc: float = 80.0, n: int = 8) -> str:
+    """Write an astrophysical FLASH 4 HDF5 checkpoint (kpc domain, CGM density & temperature)."""
+    os.makedirs(out_dir, exist_ok=True)
+    path = os.path.join(out_dir, "cgm_hdf5_chk_0001")
+    L = box_kpc * KPC_CM
+    ip_dt = np.dtype([("name", "S80"), ("value", "<i4")])
+    rp_dt = np.dtype([("name", "S80"), ("value", "<f8")])
+    sp_dt = np.dtype([("name", "S80"), ("value", "S80")])
+    lp_dt = np.dtype([("name", "S80"), ("value", "<i4")])
+    sim_info_dt = np.dtype([
+        ("file format version", "<i4"),
+        ("setup call", "S400"),
+        ("file creation time", "S80"),
+        ("flash version", "S80"),
+        ("build date", "S80"),
+        ("build dir", "S80"),
+        ("build machine", "S80"),
+        ("cflags", "S400"),
+        ("fflags", "S400"),
+        ("setup time stamp", "S80"),
+        ("build time stamp", "S80"),
+    ])
+    # Varying density along z so the ray integral is non-trivial.
+    z_prof = np.linspace(0.6e-26, 1.8e-26, n, dtype=np.float64)
+    dens = np.broadcast_to(z_prof[:, None, None], (n, n, n)).copy()[None, ...]
+    with h5py.File(path, "w") as f:
+        si = np.zeros(1, dtype=sim_info_dt)
+        si["file format version"] = 9
+        f.create_dataset("sim info", data=si)
+        f.create_dataset("integer scalars", data=np.array([
+            (b"dimensionality", 3), (b"nxb", n), (b"nyb", n), (b"nzb", n),
+            (b"globalnumblocks", 1), (b"nstep", 10),
+        ], dtype=ip_dt))
+        f.create_dataset("real scalars", data=np.array([
+            (b"time", 1e16), (b"redshift", 0.2),
+        ], dtype=rp_dt))
+        f.create_dataset("integer runtime parameters", data=np.array([
+            (b"nblockx", 1), (b"nblocky", 1), (b"nblockz", 1),
+            (b"lrefine_max", 1), (b"lrefine_min", 1),
+        ], dtype=ip_dt))
+        f.create_dataset("real runtime parameters", data=np.array([
+            (b"xmin", 0.0), (b"xmax", L),
+            (b"ymin", 0.0), (b"ymax", L),
+            (b"zmin", 0.0), (b"zmax", L),
+            (b"gamma", 5.0 / 3.0),
+        ], dtype=rp_dt))
+        f.create_dataset("string runtime parameters", data=np.array([
+            (b"geometry", b"cartesian"),
+            (b"xl_boundary_type", b"periodic"), (b"xr_boundary_type", b"periodic"),
+            (b"yl_boundary_type", b"periodic"), (b"yr_boundary_type", b"periodic"),
+            (b"zl_boundary_type", b"periodic"), (b"zr_boundary_type", b"periodic"),
+        ], dtype=sp_dt))
+        f.create_dataset("logical runtime parameters", data=np.array([(b"usecosmology", 0)], dtype=lp_dt))
+        f.create_dataset("bounding box", data=np.array([[[0.0, L], [0.0, L], [0.0, L]]], dtype=np.float64))
+        f.create_dataset("coordinates", data=np.array([[0.5 * L, 0.5 * L, 0.5 * L]], dtype=np.float64))
+        f.create_dataset("block size", data=np.array([[L, L, L]], dtype=np.float64))
+        f.create_dataset("refine level", data=np.array([1], dtype=np.int32))
+        f.create_dataset("node type", data=np.array([1], dtype=np.int32))
+        f.create_dataset("gid", data=np.full((1, 15), -1, dtype=np.int32))
+        f.create_dataset("unknown names", data=np.array([[b"dens"], [b"temp"], [b"velx"], [b"vely"], [b"velz"]], dtype="S4"))
+        f.create_dataset("dens", data=dens)
+        f.create_dataset("temp", data=np.full((1, n, n, n), 2.5e5, dtype=np.float64))
+        f.create_dataset("velx", data=np.full((1, n, n, n), 4e6, dtype=np.float64))
+        f.create_dataset("vely", data=np.zeros((1, n, n, n), dtype=np.float64))
+        f.create_dataset("velz", data=np.zeros((1, n, n, n), dtype=np.float64))
+    return path
+
+
+def write_amrex_plotfile(out_dir: str, box_kpc: float = 80.0, n: int = 8) -> str:
+    """Write a minimal valid AMReX / BoxLib plotfile directory (HyperCLaw-V1.1, little-endian)."""
+    plt = os.path.join(out_dir, "plt00000")
+    lvl = os.path.join(plt, "Level_0")
+    os.makedirs(lvl, exist_ok=True)
+    L = box_kpc * KPC_CM
+    dx = L / n
+    fields = ["density", "Temp", "xmom", "ymom", "zmom"]
+    with open(os.path.join(plt, "Header"), "w", encoding="ascii") as f:
+        f.write("HyperCLaw-V1.1\n")
+        f.write(f"{len(fields)}\n")
+        for name in fields:
+            f.write(f"{name}\n")
+        f.write("3\n0.0\n0\n0.0 0.0 0.0\n")
+        f.write(f"{L} {L} {L}\n\n")
+        f.write(f"((0,0,0) ({n-1},{n-1},{n-1}) (0,0,0))\n0\n")
+        f.write(f"{dx} {dx} {dx}\n0\n0\n0 1 0.0\n0\n")
+        f.write(f"0.0 {L}\n0.0 {L}\n0.0 {L}\nLevel_0/Cell\n")
+
+    z_prof = np.linspace(0.8e-26, 2.0e-26, n, dtype="<f8")
+    rho = np.broadcast_to(z_prof[None, None, :], (n, n, n)).copy()
+    temp = np.full((n, n, n), 2.0e5, dtype="<f8")
+    xmom = rho * 3.0e6
+    ymom = np.zeros((n, n, n), dtype="<f8")
+    zmom = np.zeros((n, n, n), dtype="<f8")
+    # Little-endian IEEE-754 double byte-order tuple: (8 7 6 5 4 3 2 1)
+    fab_header = (
+        f"FAB ((8, (64 11 52 0 1 12 0 1023)),(8, (8 7 6 5 4 3 2 1)))"
+        f"((0,0,0) ({n-1},{n-1},{n-1}) (0,0,0)) {len(fields)}\n"
+    ).encode("ascii")
+    payload = b"".join(arr.ravel(order="F").tobytes() for arr in (rho, temp, xmom, ymom, zmom))
+    with open(os.path.join(lvl, "Cell_D_00000"), "wb") as f:
+        f.write(fab_header)
+        f.write(payload)
+
+    with open(os.path.join(lvl, "Cell_H"), "w", encoding="ascii") as f:
+        f.write(
+            f"1\n1\n{len(fields)}\n0\n(1 0\n((0,0,0) ({n-1},{n-1},{n-1}) (0,0,0))\n)\n"
+            f"1\nFabOnDisk: Cell_D_00000 0\n\n"
+            f"1,{len(fields)}\n{rho.min()},{temp.min()},{xmom.min()},{ymom.min()},{zmom.min()},\n\n"
+            f"1,{len(fields)}\n{rho.max()},{temp.max()},{xmom.max()},{ymom.max()},{zmom.max()},\n"
+        )
+    return plt
+
+
+def write_cholla_hdf5(out_dir: str, box_kpc: float = 80.0, n: int = 8) -> str:
+    """Write a minimal valid Cholla HDF5 grid in kpc / CGM units."""
+    os.makedirs(out_dir, exist_ok=True)
+    path = os.path.join(out_dir, "0.h5")
+    dx = box_kpc / n
+    z_prof = np.linspace(0.5, 1.5, n, dtype=np.float64)
+    rho = np.broadcast_to(z_prof[None, None, :], (n, n, n)).copy()
+    # Choose GasEnergy so T = (gamma - 1) * mu * m_p * e_int / k_B ~ 2e5 K.
+    # With velocity_unit = 1e5 cm/s, energy_unit = density_unit * velocity_unit^2:
+    # u_specific = 2e5 * k_B / ((2/3) * 0.6 * m_p) ~ 4.1e13 erg/g -> / (1e5)^2 = 4100 code units.
+    e_int = rho * 4100.0
+    vx = 50.0  # km/s
+    e_tot = e_int + 0.5 * rho * (vx**2)
+    with h5py.File(path, "w") as f:
+        f.attrs["bounds"] = np.array([0.0, 0.0, 0.0], dtype=np.float64)
+        f.attrs["domain"] = np.array([box_kpc, box_kpc, box_kpc], dtype=np.float64)
+        f.attrs["dims"] = np.array([n, n, n], dtype=np.int64)
+        f.attrs["dx"] = np.array([dx, dx, dx], dtype=np.float64)
+        f.attrs["t"] = np.array([0.0], dtype=np.float64)
+        f.attrs["gamma"] = np.array([5.0 / 3.0], dtype=np.float64)
+        f.attrs["length_unit"] = np.array([KPC_CM], dtype=np.float64)
+        f.attrs["mass_unit"] = np.array([MSUN_G], dtype=np.float64)
+        f.attrs["time_unit"] = np.array([3.15576e13], dtype=np.float64)
+        f.attrs["density_unit"] = np.array([1e-26], dtype=np.float64)
+        f.attrs["velocity_unit"] = np.array([1e5], dtype=np.float64)
+        f.attrs["energy_unit"] = np.array([1e-26 * 1e10], dtype=np.float64)
+        f.create_dataset("density", data=rho)
+        f.create_dataset("momentum_x", data=rho * vx)
+        f.create_dataset("momentum_y", data=np.zeros((n, n, n), dtype=np.float64))
+        f.create_dataset("momentum_z", data=np.zeros((n, n, n), dtype=np.float64))
+        f.create_dataset("Energy", data=e_tot)
+        f.create_dataset("GasEnergy", data=e_int)
+    return path
+
+
+def write_ytdata_with_hi(out_dir: str, box_kpc: float = 80.0, n: int = 8, x_hi: float = 0.25) -> str:
+    """Write a ytdata HDF5 grid that includes explicit H_p0_number_density."""
+    import yt
+
+    yt.set_log_level(40)
+    os.makedirs(out_dir, exist_ok=True)
+    z_prof = np.linspace(0.8e-26, 2.4e-26, n, dtype=np.float64)
+    rho = np.broadcast_to(z_prof[None, None, :], (n, n, n)).copy()
+    nh = rho * XH_DEFAULT / PROTON_MASS_G
+    data = {
+        "density": (rho, "g/cm**3"),
+        "temperature": (np.full((n, n, n), 1.5e4), "K"),
+        "velocity_x": (np.zeros((n, n, n)), "km/s"),
+        "velocity_y": (np.zeros((n, n, n)), "km/s"),
+        "velocity_z": (np.zeros((n, n, n)), "km/s"),
+        "H_p0_number_density": (nh * x_hi, "1/cm**3"),
+    }
+    bbox = np.array([[0.0, box_kpc]] * 3)
+    src = yt.load_uniform_grid(data, (n, n, n), length_unit="kpc", bbox=bbox)
+    cg = src.covering_grid(0, src.domain_left_edge, src.domain_dimensions)
+    return cg.save_as_dataset(
+        os.path.join(out_dir, "grid_hi.h5"),
+        fields=[
+            ("gas", "density"),
+            ("gas", "temperature"),
+            ("gas", "velocity_x"),
+            ("gas", "velocity_y"),
+            ("gas", "velocity_z"),
+            ("stream", "H_p0_number_density"),
+        ],
+    )
+
+
+def yt_ray_columns(ds, start_kpc: tuple[float, float, float], end_kpc: tuple[float, float, float]) -> dict:
+    """Integrate total H and (when present) H I column densities along a yt ds.ray."""
+    ray = ds.ray(ds.arr(start_kpc, "kpc"), ds.arr(end_kpc, "kpc"))
+    # ds.ray stores `dts` as fraction of total ray length; physical path length is dts * |end - start|.
+    length_cm = float(np.linalg.norm(np.asarray(end_kpc) - np.asarray(start_kpc))) * KPC_CM
+    dl_cm = np.asarray(ray["dts"].d, dtype=np.float64) * length_cm
+    rho = np.asarray(ray["gas", "density"].to("g/cm**3").d, dtype=np.float64)
+    nh = rho * XH_DEFAULT / PROTON_MASS_G
+    col_nh = float(np.sum(nh * dl_cm))
+    col_nhi = None
+    for f in (("gas", "H_p0_number_density"), ("stream", "H_p0_number_density")):
+        if f in ds.derived_field_list:
+            n_hi = np.asarray(ray[f].to("1/cm**3").d, dtype=np.float64)
+            col_nhi = float(np.sum(n_hi * dl_cm))
+            break
+    return {"ray_nh_cm2": col_nh, "ray_nhi_cm2": col_nhi}
+
+
+def main() -> int:
+    if len(sys.argv) != 3:
+        sys.stderr.write("usage: yt_formats_fixture.py <flash|amrex|cholla|gadget_multi|ytdata_hi> <out_dir>\n")
+        return 2
+    kind, out_dir = sys.argv[1], sys.argv[2]
+    import yt
+
+    yt.set_log_level(40)
+    writers = {
+        "flash": write_flash_astro,
+        "amrex": write_amrex_plotfile,
+        "cholla": write_cholla_hdf5,
+        "gadget_multi": write_gadget_multi,
+        "ytdata_hi": write_ytdata_with_hi,
+    }
+    if kind not in writers:
+        sys.stderr.write(f"unknown fixture kind: {kind}\n")
+        return 2
+    path = writers[kind](out_dir)
+    ds = yt.load(path)
+    box_kpc = float(np.max(ds.domain_width.to("kpc").d))
+    center = ds.domain_center.to("kpc").d
+    # Fixed ray spanning the full z domain through (cx + 2, cy - 2) (off cell faces; full-box span
+    # ensures yt's SPH octree ray integrates the exact same path length as grid datasets).
+    start = (float(center[0] + 2.0), float(center[1] - 2.0), 0.0)
+    end = (float(center[0] + 2.0), float(center[1] - 2.0), float(box_kpc))
+    cols = yt_ray_columns(ds, start, end)
+    out = {
+        "path": path,
+        "dataset_type": str(ds.dataset_type),
+        "box_kpc": box_kpc,
+        "ray_start_centered_kpc": [start[i] - float(center[i]) for i in range(3)],
+        "ray_end_centered_kpc": [end[i] - float(center[i]) for i in range(3)],
+        **cols,
+    }
+    sys.stdout.write(json.dumps(out) + "\n")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
