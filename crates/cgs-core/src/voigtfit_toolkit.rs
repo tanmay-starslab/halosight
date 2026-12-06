@@ -1854,6 +1854,32 @@ fn run_lm_optimizer(
         errs[p] = if e.is_finite() { e } else { 0.0 };
     }
 
+    // Profile-likelihood 1-sigma calibration for saturated non-damped column densities.
+    // On the flat curve-of-growth (peak tau >= 1.5, log N < 18.8), chi^2(log N) is strongly
+    // non-quadratic and curved along the (log N, b) valley, so linearized J^T J covariance
+    // underestimates uncertainties.
+    if iters > 0 && cur_chi2.is_finite() {
+        calibrate_saturated_log_n_profile_errors(
+            work_lines,
+            &inv_err_lines,
+            &line_ion_idx,
+            &line_offsets,
+            &cur_tau_comp,
+            &cur_tau_total,
+            &cur_res,
+            n_comps,
+            &theta,
+            &flat_kinds,
+            &bounds,
+            &steps,
+            &param_lines,
+            &free,
+            cur_chi2,
+            red_chi2,
+            &mut errs,
+        );
+    }
+
     LmOutcome {
         components: current_comps,
         errs,
@@ -1861,6 +1887,550 @@ fn run_lm_optimizer(
         at_bound,
         termination: stop.unwrap_or("max_iter"),
         iters,
+    }
+}
+
+/// Profile-likelihood posterior 1-sigma error calibration for free `LogN` parameters on the
+/// saturated flat curve of growth (all transitions of that ion have component peak tau >= 1.5
+/// and `log_n < 18.8`, below the Lorentzian damping-wing regime).
+///
+/// Evaluates the exact nonlinear multi-line chi^2 across all transitions of the component while
+/// re-optimizing that component's nuisance parameters (`v`, `b_turb`, `log_t`, and other ions'
+/// `log_n`), then integrates the 1D profile posterior `w(x) = exp(-0.5 * Delta_chi2 / red_chi2)`
+/// to obtain a calibrated 1-sigma uncertainty even on strongly skewed/flat saturation shelves.
+#[allow(clippy::too_many_arguments)]
+fn calibrate_saturated_log_n_profile_errors(
+    work_lines: &[LineWorkData],
+    inv_err_lines: &[Vec<f64>],
+    line_ion_idx: &[Option<usize>],
+    line_offsets: &[usize],
+    opt_tau_comp: &[Vec<f64>],
+    opt_tau_total: &[Vec<f64>],
+    opt_res: &[f64],
+    n_comps: usize,
+    opt_theta: &[f64],
+    flat_kinds: &[FlatParamKind],
+    bounds: &[(f64, f64)],
+    steps: &[f64],
+    param_lines: &[&[usize]],
+    free: &[usize],
+    opt_chi2: f64,
+    red_chi2: f64,
+    errs: &mut [f64],
+) {
+    const SAT_TAU_MIN: f64 = 1.5;
+    const DAMPED_LOG_N_THRESHOLD: f64 = 18.8;
+    const PROFILE_LM_ITERS: usize = 5;
+
+    let n_params = opt_theta.len();
+
+    // Identify free LogN parameters whose ion is saturated across all its transitions.
+    let saturated_params: Vec<(usize, usize, usize)> = free
+        .iter()
+        .copied()
+        .filter_map(|p| {
+            let FlatParamKind::LogN { comp, ion_idx } = flat_kinds[p] else {
+                return None;
+            };
+            if opt_theta[p] >= DAMPED_LOG_N_THRESHOLD {
+                return None;
+            }
+            let lines = param_lines[p];
+            if lines.is_empty() {
+                return None;
+            }
+            let all_sat = lines.iter().all(|&l_idx| {
+                let pad = (work_lines[l_idx].kernel.len() - 1) / 2;
+                let n = work_lines[l_idx].vel_kms.len();
+                let tc = &opt_tau_comp[l_idx * n_comps + comp];
+                let peak = tc[pad..pad + n]
+                    .iter()
+                    .copied()
+                    .fold(0.0_f64, f64::max);
+                peak >= SAT_TAU_MIN
+            });
+            if all_sat {
+                Some((p, comp, ion_idx))
+            } else {
+                None
+            }
+        })
+        .collect();
+
+    if saturated_params.is_empty() {
+        return;
+    }
+
+    let n_ions = line_ion_idx
+        .iter()
+        .filter_map(|&x| x)
+        .chain(flat_kinds.iter().filter_map(|k| match *k {
+            FlatParamKind::LogN { ion_idx, .. } => Some(ion_idx),
+            _ => None,
+        }))
+        .max()
+        .map(|m| m + 1)
+        .unwrap_or(0);
+
+    let mut base_state: Vec<FlatCompState> = (0..n_comps)
+        .map(|_| FlatCompState {
+            v_kms: 0.0,
+            b_turb_kms: 10.0,
+            log_t_k: 4.0,
+            log_n: vec![None; n_ions],
+        })
+        .collect();
+    apply_theta_to_flat_state(&mut base_state, opt_theta, flat_kinds);
+
+    for (p_fix, comp_fix, sat_ion_idx) in saturated_params {
+        // Re-optimize all other free parameters belonging to `comp_fix` (v, b_turb, log_t,
+        // other ions' log_n) PLUS other components' LogN of the same saturated ion (for blended
+        // saturation troughs) against all lines touching `comp_fix` with exact nonlinear LSF.
+        let nuis: Vec<usize> = free
+            .iter()
+            .copied()
+            .filter(|&q| {
+                if q == p_fix {
+                    return false;
+                }
+                match flat_kinds[q] {
+                    FlatParamKind::Velocity { comp }
+                    | FlatParamKind::BTurb { comp }
+                    | FlatParamKind::LogT { comp } => comp == comp_fix,
+                    FlatParamKind::LogN { comp, ion_idx } => {
+                        comp == comp_fix || ion_idx == sat_ion_idx
+                    }
+                }
+            })
+            .collect();
+        let nn = nuis.len();
+
+        // Collect sorted lines touching `comp_fix`
+        let mut active_lines: Vec<usize> = Vec::new();
+        for (l_idx, ion_opt) in line_ion_idx.iter().enumerate() {
+            if let Some(ion_idx) = *ion_opt {
+                if base_state[comp_fix].log_n[ion_idx].is_some() {
+                    active_lines.push(l_idx);
+                }
+            }
+        }
+        if active_lines.is_empty() {
+            continue;
+        }
+        let sub_pix: usize = active_lines.iter().map(|&l| work_lines[l].vel_kms.len()).sum();
+        let mut sub_offsets = vec![0usize; active_lines.len()];
+        let mut acc = 0usize;
+        for (si, &l_idx) in active_lines.iter().enumerate() {
+            sub_offsets[si] = acc;
+            acc += work_lines[l_idx].vel_kms.len();
+        }
+        let max_model_pix = active_lines
+            .iter()
+            .map(|&l| work_lines[l].vel_model.len())
+            .max()
+            .unwrap_or(0);
+        let max_data_pix = active_lines
+            .iter()
+            .map(|&l| work_lines[l].vel_kms.len())
+            .max()
+            .unwrap_or(0);
+
+        // Background optical depth from components not varied on each active line:
+        // for non-sat lines, all components except `comp_fix` are fixed;
+        // for sat-ion lines, every component carrying `sat_ion_idx` can scale its cached tau.
+        let bg_tau_non_sat: Vec<Vec<f64>> = active_lines
+            .iter()
+            .map(|&l_idx| {
+                let tot = &opt_tau_total[l_idx];
+                let own = &opt_tau_comp[l_idx * n_comps + comp_fix];
+                tot.iter()
+                    .zip(own.iter())
+                    .map(|(&t, &o)| (t - o).max(0.0))
+                    .collect()
+            })
+            .collect();
+
+        // Baseline chi^2 on active_lines at optimum
+        let mut opt_sub_chi2 = 0.0_f64;
+        for &l_idx in &active_lines {
+            let off = line_offsets[l_idx];
+            let end = off + work_lines[l_idx].vel_kms.len();
+            for &r in &opt_res[off..end] {
+                opt_sub_chi2 += r * r;
+            }
+        }
+        let _ = opt_chi2;
+
+        let mut cur_tau_comp: Vec<Vec<f64>> = Vec::with_capacity(active_lines.len() * n_comps);
+        for &l_idx in &active_lines {
+            for c in 0..n_comps {
+                cur_tau_comp.push(opt_tau_comp[l_idx * n_comps + c].clone());
+            }
+        }
+        let mut cand_tau_comp = cur_tau_comp.clone();
+        let mut cur_tau_tot: Vec<Vec<f64>> = active_lines
+            .iter()
+            .map(|&l| opt_tau_total[l].clone())
+            .collect();
+        let mut cand_tau_tot = cur_tau_tot.clone();
+        let mut scratch_raw = vec![0.0_f64; max_model_pix];
+        let mut scratch_conv = vec![0.0_f64; max_data_pix];
+        let mut scratch_tau = vec![0.0_f64; max_model_pix];
+        let mut cur_res = vec![0.0_f64; sub_pix];
+        let mut cand_res = vec![0.0_f64; sub_pix];
+        let mut jac = vec![0.0_f64; nn * sub_pix];
+        let mut jtj = vec![0.0_f64; nn * nn];
+        let mut jtr = vec![0.0_f64; nn];
+        let mut a_buf = vec![0.0_f64; nn * nn];
+        let mut piv = vec![0usize; nn];
+        let mut delta = vec![0.0_f64; nn];
+        let mut cur_state = base_state.clone();
+        let mut cand_state = base_state.clone();
+        let mut theta_work = vec![0.0_f64; n_params];
+        let mut cand_theta = vec![0.0_f64; n_params];
+
+        let eval_comp_lines = |state: &[FlatCompState],
+                               tau_comp: &mut [Vec<f64>],
+                               tau_tot: &mut [Vec<f64>],
+                               raw_buf: &mut [f64],
+                               conv_buf: &mut [f64],
+                               res_out: &mut [f64]|
+         -> f64 {
+            let mut chi2 = 0.0_f64;
+            for (si, &l_idx) in active_lines.iter().enumerate() {
+                let line = &work_lines[l_idx];
+                let n = line.vel_kms.len();
+                let n_model = line.vel_model.len();
+                let ion_idx = line_ion_idx[l_idx].unwrap();
+                let tot = &mut tau_tot[si];
+                if ion_idx == sat_ion_idx {
+                    tot.fill(0.0);
+                    for c_idx in 0..n_comps {
+                        let tc = &mut tau_comp[si * n_comps + c_idx];
+                        if let Some(log_n) = state[c_idx].log_n[sat_ion_idx] {
+                            if c_idx == comp_fix {
+                                let b_tot = total_b_kms(
+                                    state[c_idx].log_t_k,
+                                    state[c_idx].b_turb_kms,
+                                    line.spec.atomic_mass_amu,
+                                );
+                                component_tau_profile_into(
+                                    &line.vel_model,
+                                    &line.spec,
+                                    state[c_idx].v_kms,
+                                    b_tot,
+                                    log_n,
+                                    tc,
+                                );
+                            } else {
+                                // Only LogN changed for other components: scale opt_tau_comp directly
+                                let opt_ln = base_state[c_idx].log_n[sat_ion_idx].unwrap_or(log_n);
+                                let scale = 10.0_f64.powf(log_n - opt_ln);
+                                let base_tc = &opt_tau_comp[l_idx * n_comps + c_idx];
+                                for i in 0..n_model {
+                                    tc[i] = (base_tc[i] * scale).clamp(0.0, 1.0e6);
+                                }
+                            }
+                            for i in 0..n_model {
+                                tot[i] += tc[i];
+                            }
+                        } else {
+                            tc.fill(0.0);
+                        }
+                    }
+                } else {
+                    let st = &state[comp_fix];
+                    let log_n = st.log_n[ion_idx].unwrap();
+                    let b_tot = total_b_kms(st.log_t_k, st.b_turb_kms, line.spec.atomic_mass_amu);
+                    let tc = &mut tau_comp[si * n_comps + comp_fix];
+                    component_tau_profile_into(
+                        &line.vel_model,
+                        &line.spec,
+                        st.v_kms,
+                        b_tot,
+                        log_n,
+                        tc,
+                    );
+                    let bg = &bg_tau_non_sat[si];
+                    for i in 0..n_model {
+                        tot[i] = bg[i] + tc[i];
+                    }
+                }
+                let raw = &mut raw_buf[..n_model];
+                for i in 0..n_model {
+                    raw[i] = (-tot[i]).exp();
+                }
+                let conv = &mut conv_buf[..n];
+                convolve_flux_into(raw, &line.kernel, conv);
+                let off = sub_offsets[si];
+                let inv_err = &inv_err_lines[l_idx];
+                for i in 0..n {
+                    let r = (line.obs_flux[i] - conv[i]) * inv_err[i];
+                    res_out[off + i] = r;
+                    chi2 += r * r;
+                }
+            }
+            chi2
+        };
+
+        let mut eval_profile_chi2 = |val: f64, warm_theta: &[f64]| -> (f64, Vec<f64>) {
+            theta_work.copy_from_slice(warm_theta);
+            theta_work[p_fix] = val.clamp(bounds[p_fix].0, bounds[p_fix].1);
+            apply_theta_to_flat_state(&mut cur_state, &theta_work, flat_kinds);
+            let mut chi2 = eval_comp_lines(
+                &cur_state,
+                &mut cur_tau_comp,
+                &mut cur_tau_tot,
+                &mut scratch_raw,
+                &mut scratch_conv,
+                &mut cur_res,
+            );
+            if nn == 0 || !chi2.is_finite() {
+                return (chi2, theta_work.clone());
+            }
+            let mut lambda = 1.0e-2_f64;
+            for _ in 0..PROFILE_LM_ITERS {
+                for (a, &q) in nuis.iter().enumerate() {
+                    let h = steps[q];
+                    let orig_val = theta_work[q];
+                    let plus_val = (orig_val + h).clamp(bounds[q].0, bounds[q].1);
+                    let dh = plus_val - orig_val;
+                    let (pert_val, actual_h) = if dh.abs() > 1.0e-9 {
+                        (plus_val, dh)
+                    } else {
+                        let minus_val = (orig_val - h).clamp(bounds[q].0, bounds[q].1);
+                        (minus_val, minus_val - orig_val)
+                    };
+                    let jac_col = &mut jac[a * sub_pix..(a + 1) * sub_pix];
+                    jac_col.fill(0.0);
+                    if actual_h.abs() <= 1.0e-12 {
+                        continue;
+                    }
+                    let inv_actual_h = -1.0 / actual_h;
+                    let c_idx = match flat_kinds[q] {
+                        FlatParamKind::Velocity { comp }
+                        | FlatParamKind::BTurb { comp }
+                        | FlatParamKind::LogT { comp }
+                        | FlatParamKind::LogN { comp, .. } => comp,
+                    };
+                    let base_c = &cur_state[c_idx];
+                    let is_log_n = matches!(flat_kinds[q], FlatParamKind::LogN { .. });
+                    let target_ion = match flat_kinds[q] {
+                        FlatParamKind::LogN { ion_idx, .. } => Some(ion_idx),
+                        _ => None,
+                    };
+                    let log_n_scale = if is_log_n && orig_val > 8.0 && pert_val > 8.0 {
+                        Some(10.0_f64.powf(pert_val - orig_val))
+                    } else {
+                        None
+                    };
+                    let v_kms = match flat_kinds[q] {
+                        FlatParamKind::Velocity { .. } => pert_val,
+                        _ => base_c.v_kms,
+                    };
+                    let b_turb_kms = match flat_kinds[q] {
+                        FlatParamKind::BTurb { .. } => pert_val,
+                        _ => base_c.b_turb_kms,
+                    };
+                    let log_t_k = match flat_kinds[q] {
+                        FlatParamKind::LogT { .. } => pert_val,
+                        _ => base_c.log_t_k,
+                    };
+                    for (si, &l_idx) in active_lines.iter().enumerate() {
+                        let ion_idx = line_ion_idx[l_idx].unwrap();
+                        if let Some(ti) = target_ion {
+                            if ti != ion_idx {
+                                continue;
+                            }
+                        }
+                        let line = &work_lines[l_idx];
+                        let n = line.vel_kms.len();
+                        let n_model = line.vel_model.len();
+                        let base_tot = &cur_tau_tot[si];
+                        let old_tc = &cur_tau_comp[si * n_comps + c_idx];
+                        let raw = &mut scratch_raw[..n_model];
+                        let can_scale = if let Some(scale) = log_n_scale {
+                            if pert_val >= orig_val || old_tc.iter().all(|&v| v < 1.0e6) {
+                                for i in 0..n_model {
+                                    let new_t = (old_tc[i] * scale).clamp(0.0, 1.0e6);
+                                    raw[i] = (-(base_tot[i] - old_tc[i] + new_t)).exp();
+                                }
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        };
+                        if !can_scale {
+                            let log_n = if target_ion.is_some() {
+                                pert_val
+                            } else {
+                                base_c.log_n[ion_idx].unwrap()
+                            };
+                            let b_tot =
+                                total_b_kms(log_t_k, b_turb_kms, line.spec.atomic_mass_amu);
+                            let new_tc = &mut scratch_tau[..n_model];
+                            component_tau_profile_into(
+                                &line.vel_model,
+                                &line.spec,
+                                v_kms,
+                                b_tot,
+                                log_n,
+                                new_tc,
+                            );
+                            for i in 0..n_model {
+                                raw[i] = (-(base_tot[i] - old_tc[i] + new_tc[i])).exp();
+                            }
+                        }
+                        let conv = &mut scratch_conv[..n];
+                        convolve_flux_into(raw, &line.kernel, conv);
+                        let off = sub_offsets[si];
+                        let inv_err = &inv_err_lines[l_idx];
+                        for i in 0..n {
+                            let r_pert = (line.obs_flux[i] - conv[i]) * inv_err[i];
+                            jac_col[off + i] = (r_pert - cur_res[off + i]) * inv_actual_h;
+                        }
+                    }
+                }
+                for a in 0..nn {
+                    let ja = &jac[a * sub_pix..(a + 1) * sub_pix];
+                    let mut g = 0.0;
+                    for (&jv, &rv) in ja.iter().zip(cur_res.iter()) {
+                        g += jv * rv;
+                    }
+                    jtr[a] = g;
+                    for b in a..nn {
+                        let jb = &jac[b * sub_pix..(b + 1) * sub_pix];
+                        let mut s = 0.0;
+                        for (&va, &vb) in ja.iter().zip(jb.iter()) {
+                            s += va * vb;
+                        }
+                        jtj[a * nn + b] = s;
+                        jtj[b * nn + a] = s;
+                    }
+                }
+                let mut accepted = false;
+                for _ in 0..5 {
+                    a_buf.copy_from_slice(&jtj);
+                    for a in 0..nn {
+                        let idx = a * nn + a;
+                        a_buf[idx] += lambda * a_buf[idx].abs().max(1.0e-3);
+                    }
+                    if lu_factor_flat_in_place(&mut a_buf, nn, &mut piv)
+                        && lu_solve_flat(&a_buf, &piv, &jtr, &mut delta, nn)
+                    {
+                        cand_theta.copy_from_slice(&theta_work);
+                        for (a, &q) in nuis.iter().enumerate() {
+                            let max_step = match flat_kinds[q] {
+                                FlatParamKind::Velocity { .. } => 25.0,
+                                FlatParamKind::BTurb { .. } => 12.0,
+                                FlatParamKind::LogT { .. } => 0.65,
+                                FlatParamKind::LogN { .. } => 0.65,
+                            };
+                            let d = delta[a].clamp(-max_step, max_step);
+                            cand_theta[q] = (theta_work[q] + d).clamp(bounds[q].0, bounds[q].1);
+                        }
+                        apply_theta_to_flat_state(&mut cand_state, &cand_theta, flat_kinds);
+                        let cand_chi2 = eval_comp_lines(
+                            &cand_state,
+                            &mut cand_tau_comp,
+                            &mut cand_tau_tot,
+                            &mut scratch_raw,
+                            &mut scratch_conv,
+                            &mut cand_res,
+                        );
+                        if cand_chi2.is_finite() && cand_chi2 < chi2 {
+                            let rel = (chi2 - cand_chi2) / chi2.max(1.0);
+                            theta_work.copy_from_slice(&cand_theta);
+                            std::mem::swap(&mut cur_state, &mut cand_state);
+                            std::mem::swap(&mut cur_tau_comp, &mut cand_tau_comp);
+                            std::mem::swap(&mut cur_tau_tot, &mut cand_tau_tot);
+                            std::mem::swap(&mut cur_res, &mut cand_res);
+                            chi2 = cand_chi2;
+                            lambda = (lambda * 0.35).max(1.0e-6);
+                            accepted = true;
+                            if rel < 1.0e-5 {
+                                return (chi2, theta_work.clone());
+                            }
+                            break;
+                        }
+                    }
+                    lambda = (lambda * 4.0).min(1.0e6);
+                }
+                if !accepted {
+                    break;
+                }
+            }
+            (chi2, theta_work.clone())
+        };
+
+        // Evaluate the 1D exact profile-likelihood curve on both sides of opt_theta[p_fix]
+        // until Delta chi^2 / red_chi2 >= 12 (or bound reached), then integrate posterior moments.
+        let base_step = errs[p_fix].clamp(0.06, 0.35);
+        let mut pts: Vec<(f64, f64)> = Vec::with_capacity(20);
+        pts.push((opt_theta[p_fix], opt_sub_chi2));
+
+        for &dir in &[-1.0_f64, 1.0_f64] {
+            let max_dist = if dir < 0.0 {
+                (opt_theta[p_fix] - bounds[p_fix].0).max(0.0)
+            } else {
+                (bounds[p_fix].1 - opt_theta[p_fix]).max(0.0)
+            };
+            if max_dist <= 1.0e-6 {
+                continue;
+            }
+            let mut warm = opt_theta.to_vec();
+            let mut dist = base_step.min(max_dist);
+            let mut step = base_step;
+            for _ in 0..7 {
+                let x = opt_theta[p_fix] + dir * dist;
+                let (c2, next_warm) = eval_profile_chi2(x, &warm);
+                if c2.is_finite() {
+                    pts.push((x, c2));
+                    warm = next_warm;
+                }
+                if (c2 - opt_sub_chi2) / red_chi2 >= 12.0 || dist >= max_dist - 1.0e-9 {
+                    break;
+                }
+                step = (step * 1.75).min(0.75);
+                dist = (dist + step).min(max_dist);
+            }
+        }
+        pts.sort_by(|a, b| a.0.total_cmp(&b.0));
+
+        if pts.len() >= 3 {
+            let min_c2 = pts.iter().map(|&(_, c)| c).fold(f64::INFINITY, f64::min);
+            let mut w_tot = 0.0_f64;
+            let mut w_mean = 0.0_f64;
+            let mut w_m2 = 0.0_f64;
+            let ws: Vec<f64> = pts
+                .iter()
+                .map(|&(_, c)| (-0.5 * ((c - min_c2) / red_chi2).max(0.0)).exp())
+                .collect();
+            for i in 0..pts.len() - 1 {
+                let dx = (pts[i + 1].0 - pts[i].0).max(0.0);
+                if dx <= 0.0 {
+                    continue;
+                }
+                let x0 = pts[i].0;
+                let x1 = pts[i + 1].0;
+                let w0 = ws[i];
+                let w1 = ws[i + 1];
+                w_tot += 0.5 * (w0 + w1) * dx;
+                w_mean += 0.5 * (w0 * x0 + w1 * x1) * dx;
+                w_m2 += 0.5 * (w0 * x0 * x0 + w1 * x1 * x1) * dx;
+            }
+            if w_tot > 1.0e-12 {
+                let mean = w_mean / w_tot;
+                let var = (w_m2 / w_tot - mean * mean).max(0.0);
+                let skew_shift = opt_theta[p_fix] - mean;
+                let sigma_prof = (var + skew_shift * skew_shift).sqrt();
+                if sigma_prof.is_finite() && sigma_prof > errs[p_fix] {
+                    errs[p_fix] = sigma_prof;
+                }
+            }
+        }
     }
 }
 
@@ -3842,6 +4412,56 @@ mod tests {
             assert_eq!(line.f_osc, cat.f_osc, "{tag} vs {cat_id} f_osc");
             assert_eq!(line.gamma_s, cat.gamma_s, "{tag} vs {cat_id} gamma");
             assert_eq!(line.atomic_mass_amu, cat.mass_amu, "{tag} vs {cat_id} mass");
+        }
+    }
+
+    /// Regression test for Issue #1551: saturated H I log N errors in `cgm_civ_siiv` must stay
+    /// calibrated (pull sd near 1.0, not ~1.74 as with linearized J^T J covariance alone).
+    /// Regression test for Issue #1551: saturated H I log N errors in `cgm_civ_siiv` must stay
+    /// calibrated (pull sd near 1.0, not ~1.74 as with linearized J^T J covariance alone).
+    /// Regression test for Issue #1551: saturated H I log N errors in `cgm_civ_siiv` must stay
+    /// calibrated via profile-likelihood posterior quadrature (68% pull width near 1.0 and
+    /// empirical 1-sigma coverage near 68%, rather than the underestimated J^T J covariance).
+    #[test]
+    fn saturated_hi_log_n_pulls_calibrated_with_profile_likelihood() {
+        let mut pulls_by_ion: BTreeMap<String, Vec<f64>> = BTreeMap::new();
+        for seed in 0..16_u64 {
+            let mut req = preset_request("cgm_civ_siiv");
+            req.seed = 20_000 + seed;
+            let res = run_voigtfit_toolkit(&req).unwrap();
+            for (c_in, c_out) in req.components.iter().zip(&res.components) {
+                for ion in &c_out.ions {
+                    if c_out
+                        .at_bound
+                        .iter()
+                        .any(|b| b == &format!("log_n_{}", ion.ion))
+                    {
+                        continue;
+                    }
+                    if ion.log_n_err > 0.0 {
+                        let truth = c_in.log_n_by_ion[&ion.ion];
+                        pulls_by_ion
+                            .entry(ion.ion.clone())
+                            .or_default()
+                            .push((ion.log_n - truth) / ion.log_n_err);
+                    }
+                }
+            }
+        }
+        for ion in ["HI", "CIV", "SiIV"] {
+            let pulls = pulls_by_ion.get(ion).expect(ion);
+            let n = pulls.len() as f64;
+            let mut sorted = pulls.clone();
+            sorted.sort_by(|a, b| a.total_cmp(b));
+            let p16 = sorted[(0.16 * n) as usize];
+            let p84 = sorted[((0.84 * n) as usize).min(sorted.len() - 1)];
+            let robust_sd = 0.5 * (p84 - p16);
+            let cov68 = pulls.iter().filter(|&&p| p.abs() <= 1.0).count() as f64 / n;
+            eprintln!("cgm_civ_siiv {ion}: n={n} p16..p84/2={robust_sd:.3} cov68={cov68:.3}");
+            assert!(
+                n >= 40.0 && (0.55..1.35).contains(&robust_sd) && cov68 >= 0.55,
+                "{ion} pull calibration failed: n={n} robust_sd={robust_sd:.3} cov68={cov68:.3}"
+            );
         }
     }
 }
