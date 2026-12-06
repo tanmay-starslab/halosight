@@ -1864,11 +1864,26 @@ use std::io::Read;
 
         std::fs::create_dir_all(tmp_cache.join("hf/cgm-atlas")).unwrap();
         std::fs::create_dir_all(tmp_cache.join("ism/nested")).unwrap();
+        std::fs::create_dir_all(tmp_cache.join("cgm")).unwrap();
+        std::fs::create_dir_all(tmp_cache.join("labs/jobs/lab-1")).unwrap();
+        std::fs::create_dir_all(tmp_cache.join("slurm_jobs")).unwrap();
         std::fs::create_dir_all(&external_dir).unwrap();
 
         std::fs::write(tmp_cache.join("hf/cgm-atlas/cube.bin"), vec![1_u8; 4096]).unwrap();
         std::fs::write(tmp_cache.join("ism/nested/meta.json"), vec![b'a'; 2048]).unwrap();
-        std::fs::write(tmp_cache.join("top.bin"), vec![9_u8; 1024]).unwrap();
+        std::fs::write(tmp_cache.join("cgm/top.bin"), vec![9_u8; 1024]).unwrap();
+
+        // Persistent user/lab state in shared cache_dir must NEVER be deleted by /api/cache/clear.
+        let persistent_files = [
+            tmp_cache.join("remote_profiles.json"),
+            tmp_cache.join("backends_modes.json"),
+            tmp_cache.join("orchestrator_dags.json"),
+            tmp_cache.join("slurm_jobs/job-1.json"),
+            tmp_cache.join("labs/jobs/lab-1/state.json"),
+        ];
+        for p in &persistent_files {
+            std::fs::write(p, br#"{"keep":true}"#).unwrap();
+        }
 
         let external_file = external_dir.join("do_not_delete.txt");
         std::fs::write(&external_file, b"precious").unwrap();
@@ -1941,6 +1956,13 @@ use std::io::Read;
         assert_eq!(stats.cache_mb, 0.0);
         assert!(external_file.exists(), "external file outside cache_dir must never be touched");
         assert!(tmp_cache.exists(), "cache_dir root directory should remain intact");
+        for p in &persistent_files {
+            assert!(
+                p.is_file(),
+                "persistent state file must survive POST /api/cache/clear: {}",
+                p.display()
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&tmp_cache);
         let _ = std::fs::remove_dir_all(&external_dir);
@@ -2658,7 +2680,7 @@ use std::io::Read;
         std::fs::create_dir_all(tmp_cache.join("hf/cgm-atlas")).unwrap();
         std::fs::write(tmp_cache.join("hf/cgm-atlas/a.bin"), vec![1_u8; 4096]).unwrap();
         std::fs::write(tmp_cache.join("hf/cgm-atlas/b.bin"), vec![2_u8; 8192]).unwrap();
-        std::fs::write(tmp_cache.join("meta.json"), vec![b'z'; 2048]).unwrap();
+        std::fs::write(tmp_cache.join("hf/cgm-atlas/meta.json"), vec![b'z'; 2048]).unwrap();
 
         let app = build_router(AppState::new("ui/dist", &tmp_cache));
 
@@ -9782,6 +9804,32 @@ use std::io::Read;
             let mode = std::fs::metadata(&port_file).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
+    }
+
+    #[test]
+    fn fallback_private_temp_cache_dir_is_scoped_and_0700() {
+        let dir = fallback_private_temp_cache_dir();
+        let name = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .expect("fallback dir must have a file name");
+        assert_ne!(
+            name, "cosmic-gas-studio-cache",
+            "fallback dir must not use predictable shared name"
+        );
+        assert!(
+            name.contains(&std::process::id().to_string()),
+            "fallback dir should be process-scoped: {name}"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let meta = std::fs::symlink_metadata(&dir).expect("fallback dir must exist");
+            assert!(!meta.file_type().is_symlink());
+            assert!(meta.is_dir());
+            assert_eq!(meta.permissions().mode() & 0o777, 0o700);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
 
