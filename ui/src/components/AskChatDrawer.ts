@@ -2026,7 +2026,7 @@ function answerLocally(question: string, ctx: AskStudioContext): AskReplyBlock {
         {
           label: '1. 3D Voronoi / Particle Ray-Tracing (SALSA, THOR, Trident)',
           detail:
-            'A straight ray at impact parameter b traverses the AREPO Voronoi mesh (TNG50, TNG-Cluster, Auriga via THOR or Rust KD-Tree Voronoi stepping) or SPH / MFM kernels (FIRE-2, SIMBA, EAGLE via Trident), sampling path length dl, density nH, temperature T, metallicity Z, and line-of-sight velocity v_los.',
+            'A straight ray at impact parameter b traverses the AREPO Voronoi mesh (TNG50, TNG-Cluster, Auriga via SALSA Voronoi stepping or Rust KD-Tree Voronoi stepping) or SPH / MFM kernels (FIRE-2, SIMBA, EAGLE via Trident), sampling path length dl, density nH, temperature T, metallicity Z, and line-of-sight velocity v_los.',
         },
         {
           label: '2. CLOUDY c17.03 Ionization Balance',
@@ -2045,7 +2045,8 @@ function answerLocally(question: string, ctx: AskStudioContext): AskReplyBlock {
         },
       ],
       citations: [
-        'Byrohl & Nelson (2025) THOR',
+        'Nelson et al. (2026) SALSA',
+        'Byrohl & Nelson (2026) THOR',
         'Hummels et al. (2017) Trident',
         'Ferland et al. (2017) CLOUDY c17.03',
       ],
@@ -2489,7 +2490,7 @@ function answerLocally(question: string, ctx: AskStudioContext): AskReplyBlock {
     return {
       heading: 'Four Cosmic Gas Scales (901 Objects Across 12+ Simulation Suites)',
       paragraphs: [
-        `HaloSight unifies four astrophysical portals spanning 10 orders of magnitude in physical length. You are currently in ${scale} viewing ${ctx.galaxyName} (${ctx.suite}).`,
+        `HaloSight unifies four astrophysical portals spanning 12 orders of magnitude in physical length (31 AU to 303 Mpc). You are currently in ${scale} viewing ${ctx.galaxyName} (${ctx.suite}).`,
       ],
       points: [
         {

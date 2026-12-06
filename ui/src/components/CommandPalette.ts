@@ -1171,7 +1171,7 @@ export class CommandPalette {
     this.pushItem(
       items,
       'Actions',
-      'Cosmic Scale Ladder (16 Orders of Magnitude)',
+      'Cosmic Scale Ladder (18 Orders of Magnitude)',
       'Interactive logarithmic ruler from 10⁴ km exoplanets to 1 Gpc cosmic web with 1-click Science Lab launchers',
       'scale ladder cosmic ruler orders of magnitude powers of ten exoplanet protodisk gmc ism smbh cgm icm cosmic web navigator',
       34,
@@ -1669,7 +1669,7 @@ export class CommandPalette {
       items,
       'Actions',
       'Guided Science Workflows & Linked Research Workbench',
-      `${SCIENCE_WORKFLOWS.length} curated multi-lab astrophysics pipelines across 16 orders of magnitude with floating stepper, ?workflow= links & Python export`,
+      `${SCIENCE_WORKFLOWS.length} curated multi-lab astrophysics pipelines across 21 orders of magnitude (10 km to 303+ Mpc) with floating stepper, ?workflow= links & Python export`,
       'guided science workflows linked research workbench pipeline multi-lab stepper deep link python cgs_client',
       33,
       () => this.extraActions.onOpenWorkflowWorkbench?.(),

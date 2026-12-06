@@ -582,7 +582,7 @@ const SURVEY_TOGGLES = [
 
 const MODULE_TOGGLES = [
   { id: 'radial', label: 'Radial Profiles (Voit+15 / Mazzotta+04)' },
-  { id: 'voronoi', label: 'Voronoi Render (Byrohl+25)' },
+  { id: 'voronoi', label: 'Voronoi Ray-Stepping (Nelson+26)' },
   { id: 'radio', label: 'Radio Faraday (Burn 1966)' },
   { id: 'shocks', label: 'Mach Shocks (Kang+07)' },
   { id: 'rps', label: 'Ram Pressure (Gunn & Gott 1972)' },

@@ -845,7 +845,7 @@ pub fn frb_bibtex_entries() -> String {
         "",
         "@article{Khrykin2024FLIMFLAM,",
         "  author  = {Khrykin, I. S. and Lee, K.-G. and Ata, M. and others},",
-        "  title   = {FLIMFLAM DR1: The First Constraints on the Cosmic Baryon Distribution from Eight Foreground-mapped Localized FRBs},",
+        "  title   = {FLIMFLAM DR1: The First Constraints on the Cosmic Baryon Distribution from Eight Fast Radio Burst Sight Lines},",
         "  journal = {ApJ},",
         "  year    = {2024},",
         "  volume  = {973},",

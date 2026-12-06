@@ -908,16 +908,16 @@ pub fn canonical_bibtex() -> String {
 }
 
 @ARTICLE{Boyd2020,
-       author = {{Boyd}, Brendan and {Hummels}, Cameron and {Silvia}, Devin and {O'Shea}, Brian W.},
-        title = "{SALSA: Synthetic Absorption Line Surveyor Application}",
-      journal = {\apjs},
+       author = {{Boyd}, Brendan and {Silvia}, Devin and {O'Shea}, Brian and {Tumlinson}, Jason and {Peeples}, Molly and {Earl}, Nicholas},
+        title = "{SALSA: A Python Package for Constructing Synthetic Quasar Absorption Line Catalogs from Astrophysical Hydrodynamic Simulations}",
+      journal = {Journal of Open Source Software},
          year = 2020,
-        month = nov,
-       volume = {251},
-       number = {2},
-          eid = {16},
-        pages = {16},
-          doi = {10.3847/1538-4365/abbc19}
+        month = aug,
+       volume = {5},
+       number = {52},
+          eid = {2581},
+        pages = {2581},
+          doi = {10.21105/joss.02581}
 }"#
     .to_string()
 }
@@ -1007,7 +1007,7 @@ Impact Parameter: b = {b_kpc:.1} kpc (R200c = {r200:.1} kpc, z = {z:.3})
 References (BibTeX keys):
   - Turk2011   : Turk et al. (2011), ApJS, 192, 9 (yt)
   - Hummels2017: Hummels et al. (2017), ApJ, 847, 59 (Trident)
-  - Boyd2020   : Boyd et al. (2020), ApJS, 251, 16 (SALSA)
+  - Boyd2020   : Boyd et al. (2020), JOSS, 5, 2581 (SALSA)
 """
 
 import numpy as np
@@ -1128,7 +1128,7 @@ Extractor Method: {method} (min log10 N = {min_log_n:.2})
 References (BibTeX keys):
   - Turk2011   : Turk et al. (2011), ApJS, 192, 9 (yt)
   - Hummels2017: Hummels et al. (2017), ApJ, 847, 59 (Trident)
-  - Boyd2020   : Boyd et al. (2020), ApJS, 251, 16 (SALSA)
+  - Boyd2020   : Boyd et al. (2020), JOSS, 5, 2581 (SALSA)
 """
 
 import numpy as np
