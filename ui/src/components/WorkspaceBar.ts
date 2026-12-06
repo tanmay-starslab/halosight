@@ -425,6 +425,11 @@ export class WorkspaceBar {
   private unsubWs: (() => void) | null = null;
   private unsubPeers: (() => void) | null = null;
   private unbindRoving: (() => void) | null = null;
+  private ro: ResizeObserver | null = null;
+  private readonly repositionActiveIndicator = (): void => {
+    const effective = resolveEffectiveWorkspaceTab(workspaceRouter.getActive());
+    this.positionIndicator(this.tabEls.get(effective) ?? null);
+  };
 
   constructor(actions: WorkspaceBarActions) {
     ensureWorkspaceBarStyles();
@@ -438,6 +443,13 @@ export class WorkspaceBar {
 
     this.unsubWs = workspaceRouter.subscribe((ws) => this.syncActive(ws));
     this.unsubPeers = workspaceRouter.onPeerCountChange((count) => this.syncPeers(count));
+    if (typeof ResizeObserver !== 'undefined') {
+      this.ro = new ResizeObserver(() => this.repositionActiveIndicator());
+      this.ro.observe(this.tablistEl);
+    }
+    if (typeof window !== 'undefined' && typeof window.addEventListener === 'function') {
+      window.addEventListener('resize', this.repositionActiveIndicator);
+    }
   }
 
   private render(): void {
@@ -541,6 +553,11 @@ export class WorkspaceBar {
     this.unsubWs?.();
     this.unsubPeers?.();
     this.unbindRoving?.();
+    this.ro?.disconnect();
+    this.ro = null;
+    if (typeof window !== 'undefined' && typeof window.removeEventListener === 'function') {
+      window.removeEventListener('resize', this.repositionActiveIndicator);
+    }
   }
 }
 

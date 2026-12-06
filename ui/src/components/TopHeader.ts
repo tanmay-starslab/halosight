@@ -131,6 +131,10 @@ export interface TopHeaderActions {
   onToggleSplitView?: () => void;
   onSelectWorkspace?: (ws: WorkspaceId) => void;
   onPopOutWorkspace?: (ws?: WorkspaceId) => void;
+  onExportFigure?: () => void;
+  onExportSession?: () => void;
+  onCopyLink?: () => void;
+  onOpenShortcuts?: () => void;
 }
 
 type MenuName = 'file' | 'view' | 'help' | null;
@@ -350,7 +354,12 @@ export class TopHeader {
     if (this.openMenu) this.applyMenuDom(this.openMenu);
   };
   private readonly onWindowKeyDown = (e: KeyboardEvent): void => {
-    if (e.key === 'Escape' && !e.defaultPrevented && this.openMenu && !hasOpenModalOverlay()) {
+    if (
+      e.key === 'Escape' &&
+      !e.defaultPrevented &&
+      (this.openMenu || this.pendingMenu) &&
+      !hasOpenModalOverlay()
+    ) {
       consumeEscapeEvent(e);
       this.closeMenuAndRestoreFocus();
     }
@@ -452,6 +461,18 @@ export class TopHeader {
               </button>
               <button class="menu-option" role="menuitem" data-cmd="open-project-bundler">
                 <span>Project Bundler (.cgsproj) &amp; Deep Links…</span>
+              </button>
+              <button class="menu-option" role="menuitem" data-cmd="export-figure">
+                <span>Export Publication Figure…</span>
+                <span class="menu-kbd">${formatShortcutLabel('Mod+Shift+E')}</span>
+              </button>
+              <button class="menu-option" role="menuitem" data-cmd="export-session">
+                <span>Save / Load Research Session…</span>
+                <span class="menu-kbd">${formatShortcutLabel('Mod+S')}</span>
+              </button>
+              <button class="menu-option" role="menuitem" data-cmd="copy-link">
+                <span>Copy Link (Shareable URL)</span>
+                <span class="menu-kbd">L</span>
               </button>
               <div class="menu-divider"></div>
               <button class="menu-option" role="menuitem" data-cmd="open-settings">
@@ -601,11 +622,15 @@ export class TopHeader {
               <button class="menu-option" role="menuitem" data-cmd="open-docs-portal">
                 <span>Searchable Documentation (/docs)</span>
               </button>
+              <button class="menu-option" role="menuitem" data-cmd="open-shortcuts">
+                <span>Keyboard Shortcuts</span>
+                <span class="menu-kbd">?</span>
+              </button>
               <button class="menu-option" role="menuitem" data-cmd="help-docs">
                 <span>Documentation &amp; User Guide</span>
               </button>
               <button class="menu-option" role="menuitem" data-cmd="help-shortcuts">
-                <span>Keyboard Shortcuts</span>
+                <span>Shortcuts &amp; Deep-Link Guide</span>
               </button>
               <button class="menu-option" role="menuitem" data-cmd="help-credits">
                 <span>Data Credits &amp; Citations</span>
@@ -841,7 +866,7 @@ export class TopHeader {
           } else {
             this.focusMenuTrigger(targetMenu);
           }
-        } else if (e.key === 'Escape' && this.openMenu) {
+        } else if (e.key === 'Escape' && (this.openMenu || this.pendingMenu)) {
           e.preventDefault();
           e.stopPropagation();
           this.closeMenuAndRestoreFocus();
@@ -895,13 +920,31 @@ export class TopHeader {
       });
     });
 
+    const boundMenuBtns = new WeakSet<HTMLElement>();
     this.el.querySelectorAll<HTMLButtonElement>('[data-cmd]').forEach((btn) => {
+      boundMenuBtns.add(btn);
       btn.addEventListener('click', (e) => {
         e.stopPropagation();
         if (btn.getAttribute('aria-disabled') === 'true') return;
         const cmd = btn.dataset.cmd!;
         this.setMenu(null, false);
         this.runCommand(cmd);
+      });
+    });
+
+    this.el.querySelectorAll<HTMLElement>('.menu-dropdown').forEach((dd) => {
+      dd.addEventListener('click', (e) => {
+        const target = e.target as HTMLElement | null;
+        const btn =
+          target && typeof target.closest === 'function'
+            ? target.closest<HTMLButtonElement>('.menu-option, [data-cmd]')
+            : null;
+        if (!btn || boundMenuBtns.has(btn)) return;
+        e.stopPropagation();
+        if (btn.getAttribute('aria-disabled') === 'true') return;
+        this.setMenu(null, false);
+        const cmd = btn.dataset.cmd;
+        if (cmd) this.runCommand(cmd);
       });
     });
 
@@ -930,7 +973,11 @@ export class TopHeader {
   private getMenuItems(menu: OpenMenuName): HTMLButtonElement[] {
     const dd = this.el.querySelector<HTMLElement>(`[data-dropdown="${menu}"]`);
     if (!dd) return [];
-    return Array.from(dd.querySelectorAll<HTMLButtonElement>('[role="menuitem"]:not([disabled])'));
+    return Array.from(
+      dd.querySelectorAll<HTMLButtonElement>(
+        '[role="menuitem"]:not([disabled]), [role="menuitemcheckbox"]:not([disabled])',
+      ),
+    );
   }
 
   private focusMenuTrigger(menu: OpenMenuName): void {
@@ -946,7 +993,7 @@ export class TopHeader {
   }
 
   private closeMenuAndRestoreFocus(fallbackMenu?: OpenMenuName): void {
-    const targetMenu = this.openMenu ?? fallbackMenu ?? null;
+    const targetMenu = this.openMenu ?? this.pendingMenu ?? fallbackMenu ?? null;
     this.setMenu(null);
     if (targetMenu) {
       this.focusMenuTrigger(targetMenu);
@@ -1066,7 +1113,9 @@ export class TopHeader {
             workspaceRouter.setActive(ws);
           }
         };
-        if (effectiveLayout === 'spectra') {
+        if (activeWs !== 'cgm' && activeWs !== 'spectra') {
+          selectWs('cgm');
+        } else if (effectiveLayout === 'spectra') {
           if (activeWs !== 'cgm') selectWs('cgm');
           store.patch({ layoutMode: 'split' });
         } else {
@@ -1085,8 +1134,9 @@ export class TopHeader {
             workspaceRouter.setActive(ws);
           }
         };
-        if (effectiveLayout === '3d') {
-          if (activeWs !== 'cgm') selectWs('cgm');
+        if (activeWs !== 'cgm' && activeWs !== 'spectra') {
+          selectWs('spectra');
+        } else if (effectiveLayout === '3d') {
           store.patch({ layoutMode: 'split' });
         } else {
           if (activeWs !== 'cgm') selectWs('cgm');
@@ -1399,6 +1449,27 @@ export class TopHeader {
       case 'open-project-bundler':
         this.actions.onOpenProjectBundler?.();
         break;
+      case 'export-figure':
+        if (this.actions.onExportFigure) {
+          this.actions.onExportFigure();
+        } else {
+          this.actions.onOpenFigureComposer?.();
+        }
+        break;
+      case 'export-session':
+        this.actions.onExportSession?.();
+        break;
+      case 'copy-link':
+        this.actions.onCopyLink?.();
+        break;
+      case 'open-shortcuts':
+        if (this.actions.onOpenShortcuts) {
+          this.actions.onOpenShortcuts();
+        } else {
+          uisfx.play('popover-open');
+          store.openHelp('shortcuts');
+        }
+        break;
       case 'open-docs-portal':
         uisfx.play('popover-open');
         this.actions.onOpenDocs?.();
@@ -1522,10 +1593,11 @@ export class TopHeader {
       if (node) node.textContent = checked ? '✓' : '';
       this.el.querySelector(`[data-cmd="${cmd}"]`)?.setAttribute('aria-checked', String(checked));
     };
+    const isSplitHostActive = activeWs === 'cgm' || activeWs === 'spectra';
     const effectiveLayout = resolveEffectiveSplitLayout(activeWs, state.layoutMode);
     syncViewToggle('railVisible', 'toggle-rail', !state.railCollapsed);
-    syncViewToggle('pane3d', 'toggle-3d-pane', effectiveLayout !== 'spectra');
-    syncViewToggle('paneSpectra', 'toggle-spectra-pane', effectiveLayout !== '3d');
+    syncViewToggle('pane3d', 'toggle-3d-pane', isSplitHostActive && effectiveLayout !== 'spectra');
+    syncViewToggle('paneSpectra', 'toggle-spectra-pane', isSplitHostActive && effectiveLayout !== '3d');
     syncViewToggle('swapPanes', 'swap-panes', state.swapPanes);
   }
 
