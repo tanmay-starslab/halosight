@@ -21,8 +21,16 @@ import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { UI_MONO, UI_SANS } from '../utils/typography';
 import { uisfx } from '../utils/uisfx';
 
-export type DynamicsEngineId = 'agama' | 'galax' | 'gala' | 'galpy' | 'halox' | 'colossus';
-export type DynamicsWorkflowId = 'orbit' | 'actions' | 'stream' | 'potential' | 'hmf';
+export type DynamicsEngineId =
+  | 'agama'
+  | 'galax'
+  | 'gala'
+  | 'galpy'
+  | 'halox'
+  | 'colossus'
+  | 'emcee'
+  | 'dynesty';
+export type DynamicsWorkflowId = 'orbit' | 'actions' | 'stream' | 'potential' | 'hmf' | 'fit';
 export type DynamicsCanvasTabId = 'orbit' | 'actions' | 'rotation' | 'hmf' | 'script';
 export type PotentialKindId =
   | 'hernquist'
@@ -72,6 +80,12 @@ export interface LoadedIcStar extends InitialConditionSpec {
   v_tot_kms: number;
 }
 
+export interface ObservedRotationPoint {
+  r_kpc: number;
+  v_circ_kms: number;
+  v_err_kms: number;
+}
+
 export interface LoadIcResponse {
   file_name: string;
   format: string;
@@ -83,6 +97,7 @@ export interface LoadIcResponse {
   median_v_kms: number;
   columns: string[];
   stars: LoadedIcStar[];
+  observed_rotation_curve?: ObservedRotationPoint[];
 }
 
 export interface CosmologySpec {
@@ -105,6 +120,7 @@ export interface UpstreamDynamicsRunRequest {
   progenitor_mass_msun: number;
   seed: number;
   cosmology: CosmologySpec;
+  observed_rotation_curve?: ObservedRotationPoint[];
 }
 
 export interface PotentialProfilePoint {
@@ -165,10 +181,19 @@ export interface HmfPoint {
   bias: number;
 }
 
+export interface EngineStepProvenance {
+  step: string;
+  engine_mode: 'upstream' | 'builtin_preview';
+  package: string;
+  version: string | null;
+}
+
 export interface UpstreamDynamicsRunResponse {
   engine_requested: string;
   engine_used: string;
   engine_mode: 'upstream' | 'builtin_preview';
+  engine_label?: string;
+  engine_steps?: EngineStepProvenance[];
   upstream_version: string | null;
   fallback_reason: string | null;
   workflow: DynamicsWorkflowId;
@@ -178,6 +203,7 @@ export interface UpstreamDynamicsRunResponse {
   actions: ActionAngleRecord[];
   stream: StreamParticle[];
   hmf: HmfPoint[];
+  fit_result?: Record<string, unknown> | null;
   summary: {
     v_circ_solar_kms: number;
     n_orbits: number;
@@ -207,6 +233,8 @@ export const DYNAMICS_ENGINES: readonly {
   { id: 'galpy', label: 'galpy', tagline: 'MWPotential2014 & Staeckel actions' },
   { id: 'halox', label: 'halox', tagline: 'JAX dark matter halo models' },
   { id: 'colossus', label: 'colossus', tagline: 'Cosmology, HMF & concentration' },
+  { id: 'emcee', label: 'emcee', tagline: 'Affine-invariant MCMC potential fit' },
+  { id: 'dynesty', label: 'dynesty', tagline: 'Nested sampling & Bayesian evidence' },
 ] as const;
 
 export const DYNAMICS_PRESET_IDS = [
@@ -654,8 +682,72 @@ export class UpstreamDynamicsWorkbenchModal {
         vy_kms: s.vy_kms,
         vz_kms: s.vz_kms,
       }));
-      this.icLoadSummary = `Loaded ${loaded.count} stars from ${loaded.file_name} (${loaded.detected_frame})`;
+      this.icLoadSummary =
+        loaded.detected_frame === 'rotation_curve' && loaded.observed_rotation_curve?.length
+          ? `Loaded ${loaded.count} rotation-curve points from ${loaded.file_name}`
+          : `Loaded ${loaded.count} stars from ${loaded.file_name} (${loaded.detected_frame})`;
+      if (loaded.detected_frame === 'rotation_curve' && loaded.observed_rotation_curve?.length) {
+        this.requestState.observed_rotation_curve = loaded.observed_rotation_curve;
+      }
       this.opts.onNotify?.('Initial conditions loaded', this.icLoadSummary);
+      ok = true;
+    } catch (err) {
+      if (err instanceof DOMException && err.name === 'AbortError') return false;
+      if (reqId !== this.icReqId) return false;
+      this.errorBanner = err instanceof Error ? err.message : String(err);
+    } finally {
+      if (reqId === this.icReqId) {
+        if (this.icAbort === ctrl) this.icAbort = null;
+        this.isLoadingIc = false;
+        this.renderShell();
+      }
+    }
+    return ok;
+  }
+
+  private async uploadInitialConditionsFile(file: File): Promise<boolean> {
+    this.icAbort?.abort();
+    const ctrl = new AbortController();
+    this.icAbort = ctrl;
+    const reqId = ++this.icReqId;
+    this.isLoadingIc = true;
+    this.errorBanner = null;
+    this.renderShell();
+    let ok = false;
+    try {
+      const content = await file.text();
+      const resp = await fetch(`${API_BASE}/api/upstream-dynamics/upload-ic`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          file_name: file.name,
+          content,
+          frame: this.icFrameValue,
+        }),
+        signal: ctrl.signal,
+      });
+      if (!resp.ok) {
+        const errBody = await resp.json().catch(() => ({}));
+        throw new Error(errBody.error || `Upload IC failed (${resp.status})`);
+      }
+      const loaded = (await resp.json()) as LoadIcResponse;
+      if (reqId !== this.icReqId) return false;
+      if (loaded.detected_frame === 'rotation_curve' && loaded.observed_rotation_curve?.length) {
+        this.requestState.observed_rotation_curve = loaded.observed_rotation_curve;
+        this.icLoadSummary = `Uploaded ${loaded.count} rotation-curve points from ${loaded.file_name}`;
+      } else {
+        this.requestState.initial_conditions = loaded.stars.map((s) => ({
+          label: s.label,
+          x_kpc: s.x_kpc,
+          y_kpc: s.y_kpc,
+          z_kpc: s.z_kpc,
+          vx_kms: s.vx_kms,
+          vy_kms: s.vy_kms,
+          vz_kms: s.vz_kms,
+        }));
+        this.icLoadSummary = `Uploaded ${loaded.count} stars from ${loaded.file_name} (${loaded.detected_frame})`;
+      }
+      this.opts.onNotify?.('Uploaded table', this.icLoadSummary);
       ok = true;
     } catch (err) {
       if (err instanceof DOMException && err.name === 'AbortError') return false;
@@ -941,7 +1033,11 @@ export class UpstreamDynamicsWorkbenchModal {
                 <option value="icrs" ${this.icFrameValue === 'icrs' ? 'selected' : ''}>ICRS</option>
               </select>
             </div>
-            <button type="button" id="udw-load-ic" ${this.isLoadingIc ? 'disabled' : ''} data-tooltip="Load path-confined local CSV or FITS initial conditions" style="padding:7px 10px;border-radius:8px;font-size:12px;font-weight:600;background:rgba(148,163,184,0.16);color:#f1f5f9;border:1px solid rgba(148,163,184,0.28);cursor:pointer;">${this.isLoadingIc ? 'Loading IC...' : 'Load CSV / FITS Initial Conditions'}</button>
+            <div style="display:flex;gap:6px;">
+              <button type="button" id="udw-load-ic" ${this.isLoadingIc ? 'disabled' : ''} data-tooltip="Load path-confined local CSV or FITS initial conditions" style="flex:1;padding:7px 10px;border-radius:8px;font-size:12px;font-weight:600;background:rgba(148,163,184,0.16);color:#f1f5f9;border:1px solid rgba(148,163,184,0.28);cursor:pointer;">${this.isLoadingIc ? 'Loading IC...' : 'Load Local Path'}</button>
+              <label for="udw-upload-ic-file" data-tooltip="Upload CSV, TSV, or DAT initial conditions or rotation-curve observations from your computer" style="padding:7px 10px;border-radius:8px;font-size:12px;font-weight:600;background:rgba(14,165,233,0.18);color:#bae6fd;border:1px solid rgba(56,189,248,0.35);cursor:pointer;">Upload CSV</label>
+              <input type="file" id="udw-upload-ic-file" accept=".csv,.tsv,.dat,.txt" style="display:none;" />
+            </div>
             <div style="font-size:11px;color:#94a3b8;">${escapeHtml(this.icLoadSummary)}</div>
 
             <div style="display:grid;grid-template-columns:1fr 1fr;gap:6px;font-size:11px;">
@@ -974,6 +1070,7 @@ export class UpstreamDynamicsWorkbenchModal {
               <button type="button" id="udw-export-py" data-tooltip="Download reproducible upstream Python script" style="padding:6px 10px;border-radius:8px;font-size:11px;font-weight:600;background:rgba(15,23,42,0.75);color:#e2e8f0;border:1px solid rgba(148,163,184,0.26);cursor:pointer;">Export .py</button>
               <button type="button" id="udw-export-csv" data-tooltip="Download computed orbits, actions, stream, or HMF as CSV" style="padding:6px 10px;border-radius:8px;font-size:11px;font-weight:600;background:rgba(15,23,42,0.75);color:#e2e8f0;border:1px solid rgba(148,163,184,0.26);cursor:pointer;">Export .csv</button>
               <button type="button" id="udw-export-bib" data-tooltip="Download BibTeX citation for selected upstream library" style="padding:6px 10px;border-radius:8px;font-size:11px;font-weight:600;background:rgba(15,23,42,0.75);color:#e2e8f0;border:1px solid rgba(148,163,184,0.26);cursor:pointer;">Export .bib</button>
+              <button type="button" id="udw-export-prov" data-tooltip="Download execution provenance JSON with engine mode and step attribution" style="padding:6px 10px;border-radius:8px;font-size:11px;font-weight:600;background:rgba(15,23,42,0.75);color:#e2e8f0;border:1px solid rgba(148,163,184,0.26);cursor:pointer;">Export provenance.json</button>
               <button type="button" id="udw-export-png" data-tooltip="Download current canvas figure as PNG" style="padding:6px 10px;border-radius:8px;font-size:11px;font-weight:600;background:rgba(15,23,42,0.75);color:#e2e8f0;border:1px solid rgba(148,163,184,0.26);cursor:pointer;">Export .png</button>
             </div>
           </div>
@@ -1124,6 +1221,15 @@ export class UpstreamDynamicsWorkbenchModal {
       void this.loadInitialConditions();
     });
 
+    const uploadInput = panel.querySelector('#udw-upload-ic-file') as HTMLInputElement | null;
+    uploadInput?.addEventListener('change', () => {
+      const file = uploadInput.files?.[0];
+      if (file) {
+        void this.uploadInitialConditionsFile(file);
+        uploadInput.value = '';
+      }
+    });
+
     const tmax = panel.querySelector('#udw-tmax') as HTMLInputElement | null;
     tmax?.addEventListener('change', () => {
       const v = Number(tmax.value);
@@ -1194,6 +1300,30 @@ export class UpstreamDynamicsWorkbenchModal {
         `halosight_${this.resultData.engine_requested}.bib`,
       );
       this.opts.onNotify?.('Exported BibTeX citation');
+    });
+
+    panel.querySelector('#udw-export-prov')?.addEventListener('click', () => {
+      if (!this.resultData) return;
+      const prov = {
+        engine_requested: this.resultData.engine_requested,
+        engine_used: this.resultData.engine_used,
+        engine_mode: this.resultData.engine_mode,
+        engine_label:
+          this.resultData.engine_label ??
+          (this.resultData.engine_mode === 'upstream'
+            ? `${this.resultData.engine_requested} ${this.resultData.upstream_version ?? ''}`.trim()
+            : 'Analytical Preview (HaloSight built-in)'),
+        engine_steps: this.resultData.engine_steps ?? [],
+        upstream_version: this.resultData.upstream_version,
+        fallback_reason: this.resultData.fallback_reason,
+        workflow: this.resultData.workflow,
+        summary: this.resultData.summary,
+      };
+      triggerBlobDownload(
+        new Blob([JSON.stringify(prov, null, 2)], { type: 'application/json' }),
+        `halosight_${this.resultData.engine_requested}_${this.resultData.workflow}_provenance.json`,
+      );
+      this.opts.onNotify?.('Exported provenance.json');
     });
 
     panel.querySelector('#udw-export-png')?.addEventListener('click', () => {
