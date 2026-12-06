@@ -66,9 +66,7 @@ describe('Wave 50B Final-6 Dual-Engine Toolkit Modals Hardening', () => {
     const camb = readComponent('CambClassToolkitModal.ts');
     assert.match(camb, /open\([^)]*\): void \{[\s\S]*?this\.attachGlobalListeners\(\);/);
     assert.match(camb, /close\([^)]*\): void \{[\s\S]*?this\.detachGlobalListeners\(\);/);
-    assert.match(camb, /const inside = active !== null && this\.root\.contains\(active\);/);
-    assert.match(camb, /if \(e\.shiftKey && \(!inside \|\| active === first\)\)/);
-    assert.match(camb, /else if \(!e\.shiftKey && \(!inside \|\| active === last\)\)/);
+    assert.match(camb, /new ModalFocusTrap\(this\.el,\s*\{[\s\S]*?onEscape:/);
 
     const emcee = readComponent('EmceeDynestyToolkitModal.ts');
     assert.match(emcee, /open\([^)]*\): void \{[\s\S]*?this\.attachGlobalListeners\(\);/);
@@ -125,8 +123,7 @@ describe('Wave 50B Final-6 Dual-Engine Toolkit Modals Hardening', () => {
 
   it('Finding #8: Re-entrant open() preserves previousFocus across all 5 toolkit modals and CambClassToolkitModal checks document.contains on close', () => {
     const camb = readComponent('CambClassToolkitModal.ts');
-    assert.match(camb, /if \(!this\.isOpenState\) \{\s*this\.previouslyFocused =/);
-    assert.match(camb, /if \(this\.previouslyFocused && document\.contains\(this\.previouslyFocused\)\)/);
+    assert.match(camb, /this\.focusTrap\?\.deactivate\(\s*(?:\{\s*restoreFocus:\s*!opts\?\.silent\s*\})?\s*\);/);
 
     const emcee = readComponent('EmceeDynestyToolkitModal.ts');
     assert.match(emcee, /if \(!this\.isOpen\) \{\s*this\.previouslyFocused =/);

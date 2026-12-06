@@ -74,6 +74,7 @@ export class WorkflowWorkbenchModal {
     this.el = document.createElement('div');
     this.el.className = 'modal-backdrop wf-backdrop';
     this.el.setAttribute('data-workflow-workbench', '');
+    this.el.setAttribute('aria-hidden', 'true');
     this.renderShell();
 
     this.unsubWorkflow = workflowEngine.subscribe(() => {
@@ -497,20 +498,22 @@ export class WorkflowWorkbenchModal {
   }
 
   open(): void {
-    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.openState = true;
     this.renderDynamic();
     this.el.classList.add('open');
+    this.el.setAttribute('aria-hidden', 'false');
+    (this._focusTrap ??= new ModalFocusTrap(this.el, { onEscape: () => this.close() })).activate();
     uisfx.play('popover-open');
-      this._bindRovingTablists();
+    this._bindRovingTablists();
   }
 
   close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
+    this.el.classList.remove('open');
+    this.el.setAttribute('aria-hidden', 'true');
     if (!this.openState) return;
     this.openState = false;
-    this.el.classList.remove('open');
     if (!opts?.silent) {
       uisfx.play('popover-close');
     }

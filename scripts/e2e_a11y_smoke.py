@@ -14,6 +14,7 @@ Audited surfaces:
   - Settings modal (`[data-settings-modal]`) in dark & light
   - Labs Hub modal (`[data-labs-hub-modal]`) in dark & light
   - Project Bundler modal (`.pb-backdrop.open`) in dark & light
+  - Static documentation portal (`/docs/` at 1440x900 & 390x844 in dark & light)
 
 Usage:
   python3 scripts/e2e_a11y_smoke.py --url http://127.0.0.1:8790
@@ -555,6 +556,18 @@ def main(argv: Optional[List[str]] = None) -> int:
                 u3d_page.close()
             page.set_viewport_size({"width": 1440, "height": 900})
             set_theme(page, "dark", timeout_ms)
+
+            for theme in ("dark", "light"):
+                page.goto(f"{base_url}/docs/?theme={theme}", wait_until="domcontentloaded", timeout=timeout_ms)
+                page.locator("#docs-search").wait_for(state="visible", timeout=timeout_ms)
+                page.wait_for_timeout(150)
+                for vp_name, vp in (("desktop", {"width": 1440, "height": 900}), ("mobile", {"width": 390, "height": 844})):
+                    page.set_viewport_size(vp)
+                    page.wait_for_timeout(150)
+                    dcnt, dissues = audit_surface(page, axe_path, f"docs:{vp_name}:{theme}")
+                    total_controls += dcnt
+                    all_issues.extend(dissues)
+                    print(f"[{'PASS' if not dissues else 'FAIL'}] docs:{vp_name}:{theme} (controls={dcnt}, issues={len(dissues)})")
         finally:
             context.close()
             browser.close()

@@ -265,6 +265,40 @@ class AmrCellsFromYtTest(unittest.TestCase):
             float(np.sum(arrays["mass_msun"], dtype=np.float64)), rho * (80.0 * kpc_cm) ** 3 / msun_g, rtol=1e-4
         )
 
+    def test_periodic_flag_and_native_ramses_mhd_via_yt(self):
+        # 1. Full-box periodic yt dataset sets meta["periodic"] == True -> CGS1_FLAG_PERIODIC;
+        # cropped loads clear meta["periodic"].
+        ds_u, _ = self._uniform_ds()
+        meta_full, arrays_full, _, _ = bridge.amr_cells_from_yt(ds_u, code_type=6)
+        self.assertTrue(meta_full["periodic"])
+        buf = io.BytesIO()
+        bridge.write_cgs1(buf, meta_full, arrays_full)
+        flags = struct.unpack_from("<4sIQddddddII", buf.getvalue())[10]
+        self.assertTrue(flags & bridge.CGS1_FLAG_PERIODIC)
+
+        meta_crop, _, _, _ = bridge.amr_cells_from_yt(
+            ds_u, code_type=6, center_kpc=(40.0, 40.0, 40.0), radius_kpc=25.0
+        )
+        self.assertFalse(meta_crop["periodic"])
+
+        # 2. Native RAMSES output_00001/ with MHD B-fields opened end-to-end via yt.load
+        import yt_formats_fixture as fx
+
+        with tempfile.TemporaryDirectory() as root:
+            info_path = fx.write_ramses_output(root, box_kpc=80.0, levelmin=3, mhd=True)
+            meta, arrays, stars, stats = bridge.load_amr_via_yt(info_path)
+            self.assertIsNone(stars)
+            self.assertEqual(meta["code_type"], 6)
+            self.assertEqual(meta["num_cells"], 512)
+            self.assertTrue(meta["periodic"])
+            self.assertIn("ramses", stats["reader"])
+            self.assertIn("bx_ug", arrays)
+            self.assertIn("by_ug", arrays)
+            self.assertIn("bz_ug", arrays)
+            np.testing.assert_allclose(arrays["bx_ug"], 3.5, rtol=1e-4)
+            np.testing.assert_allclose(arrays["by_ug"], -7.0, rtol=1e-4)
+            np.testing.assert_allclose(arrays["bz_ug"], 1.75, rtol=1e-4)
+
 
 @unittest.skipIf(yt is None, "yt not installed")
 class EnzoYtLoadE2ETest(unittest.TestCase):

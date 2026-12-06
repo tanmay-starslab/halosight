@@ -66,6 +66,7 @@ interface DustPolSynthResult {
   sigma_v_kms: number;
   alfven_mach: number;
   inclination_deg: number;
+  n_rat_cm2?: number;
   stokes_i_mjy_sr: number[];
   stokes_q_mjy_sr: number[];
   stokes_u_mjy_sr: number[];
@@ -395,8 +396,9 @@ export class DustPolarizationModal {
   }
 
   open(tab?: DustPolTabId): void {
+    if (this.destroyed) return;
     if (this.resizeObserver && this._roTargetEl) this.resizeObserver.observe(this._roTargetEl);
-    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
+    (this._focusTrap ??= new ModalFocusTrap(this.el, { onEscape: () => this.close() })).activate();
     if (tab) this.activeTab = tab;
     this.openFlag = true;
     this.el.classList.add('open');
@@ -478,16 +480,16 @@ export class DustPolarizationModal {
         </header>
 
         <nav class="dustpol-tabs" role="tablist" aria-label="Dust polarization analysis views">
-          <button type="button" class="dustpol-tab-btn active" role="tab" tabindex="0" aria-selected="true" data-tab="stokes">
+          <button type="button" id="dustpol-tab-stokes" class="dustpol-tab-btn active" role="tab" aria-selected="true" aria-controls="dustpol-pane-stokes" tabindex="0" data-tab="stokes">
             <span>1. ${formatMathHtml('Stokes $I/Q/U$ & $B_{\\rm POS}$ Drapery Map')}</span>
           </button>
-          <button type="button" class="dustpol-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="hro_rat">
+          <button type="button" id="dustpol-tab-hro_rat" class="dustpol-tab-btn" role="tab" aria-selected="false" aria-controls="dustpol-pane-hro_rat" tabindex="-1" data-tab="hro_rat">
             <span>2. ${formatMathHtml('HRO $\\xi(N_H)$ & RAT Depolarization $p(N_H)$')}</span>
           </button>
-          <button type="button" class="dustpol-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="dcf_st21">
+          <button type="button" id="dustpol-tab-dcf_st21" class="dustpol-tab-btn" role="tab" aria-selected="false" aria-controls="dustpol-pane-dcf_st21" tabindex="-1" data-tab="dcf_st21">
             <span>3. ${formatMathHtml('DCF vs. ST21 vs. True $B$-Field Diagnostics')}</span>
           </button>
-          <button type="button" class="dustpol-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="zeeman">
+          <button type="button" id="dustpol-tab-zeeman" class="dustpol-tab-btn" role="tab" aria-selected="false" aria-controls="dustpol-pane-zeeman" tabindex="-1" data-tab="zeeman">
             <span>4. ${formatMathHtml('Zeeman $B_{\\rm LOS}$–$n_H$ Crutcher+12 Plane')}</span>
           </button>
         </nav>
@@ -560,7 +562,7 @@ export class DustPolarizationModal {
                 <label for="dustpol-sigmav">${formatMathHtml('Turbulence $\\sigma_v$')}</label>
                 <span class="mono" data-val="sigmav">1.15 km s<sup>&minus;1</sup></span>
               </div>
-              <input id="dustpol-sigmav" type="range" min="0.25" max="12.0" step="0.05" value="1.15" data-param="sigmav" />
+              <input id="dustpol-sigmav" type="range" min="0.25" max="12.0" step="0.01" value="1.15" data-param="sigmav" />
             </div>
 
             <div class="dustpol-slider-row">
@@ -568,7 +570,7 @@ export class DustPolarizationModal {
                 <label for="dustpol-ma">${formatMathHtml('Alfvén Mach $M_A$')}</label>
                 <span class="mono" data-val="ma">0.82</span>
               </div>
-              <input id="dustpol-ma" type="range" min="0.20" max="2.40" step="0.02" value="0.82" data-param="ma" />
+              <input id="dustpol-ma" type="range" min="0.20" max="2.40" step="0.01" value="0.82" data-param="ma" />
             </div>
 
             <div class="dustpol-slider-row">
@@ -608,7 +610,7 @@ export class DustPolarizationModal {
             <div class="dustpol-kpi-strip" data-slot="kpi-strip"></div>
 
             <!-- Tab 1: Stokes I/Q/U & B_POS Drapery Map -->
-            <section class="dustpol-tab-pane active" data-pane="stokes">
+            <section id="dustpol-pane-stokes" class="dustpol-tab-pane active" role="tabpanel" aria-labelledby="dustpol-tab-stokes" data-pane="stokes">
               <div class="dustpol-stokes-grid">
                 <div class="dustpol-panel-card dustpol-main-map-card">
                   <div class="dustpol-panel-head">
@@ -643,7 +645,7 @@ export class DustPolarizationModal {
             </section>
 
             <!-- Tab 2: HRO xi(N_H) & RAT Depolarization p(N_H) -->
-            <section class="dustpol-tab-pane" data-pane="hro_rat">
+            <section id="dustpol-pane-hro_rat" class="dustpol-tab-pane" role="tabpanel" aria-labelledby="dustpol-tab-hro_rat" data-pane="hro_rat" hidden>
               <div class="dustpol-grid-2">
                 <div class="dustpol-panel-card">
                   <div class="dustpol-panel-head">
@@ -673,7 +675,7 @@ export class DustPolarizationModal {
             </section>
 
             <!-- Tab 3: DCF vs ST21 vs True B-Field Diagnostics -->
-            <section class="dustpol-tab-pane" data-pane="dcf_st21">
+            <section id="dustpol-pane-dcf_st21" class="dustpol-tab-pane" role="tabpanel" aria-labelledby="dustpol-tab-dcf_st21" data-pane="dcf_st21" hidden>
               <div class="dustpol-grid-2">
                 <div class="dustpol-panel-card">
                   <div class="dustpol-panel-head">
@@ -713,7 +715,7 @@ export class DustPolarizationModal {
             </section>
 
             <!-- Tab 4: Zeeman B_LOS - n_H Crutcher+12 Plane -->
-            <section class="dustpol-tab-pane" data-pane="zeeman">
+            <section id="dustpol-pane-zeeman" class="dustpol-tab-pane" role="tabpanel" aria-labelledby="dustpol-tab-zeeman" data-pane="zeeman" hidden>
               <div class="dustpol-panel-card">
                 <div class="dustpol-panel-head">
                   <span class="dustpol-card-title">${formatMathHtml('Zeeman $|B_{\\rm LOS}|$ vs. $n_H$ Crutcher (2012) Scaling ($B_{\\max} \\propto n_H^{0.65}$ above $n_0 = 300\\,\\mathrm{cm}^{-3}$)')}</span>
@@ -928,9 +930,12 @@ export class DustPolarizationModal {
   }
 
   private syncTabButtons(): void {
-    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]')), (btn) => btn.dataset.tab === this.activeTab);
+    const tabs = Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]'));
+    syncRovingTablistState(tabs, (btn) => btn.dataset.tab === this.activeTab);
     this.el.querySelectorAll<HTMLElement>('[data-pane]').forEach((pane) => {
-      pane.classList.toggle('active', pane.dataset.pane === this.activeTab);
+      const active = pane.dataset.pane === this.activeTab;
+      pane.classList.toggle('active', active);
+      pane.hidden = !active;
     });
   }
 
@@ -972,13 +977,7 @@ export class DustPolarizationModal {
 
     try {
       const jobs: Promise<Response>[] = [
-        fetch(`${API_BASE}/api/dust-pol/synthesize`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: payload,
-          signal: controller.signal,
-        }),
-        fetch(`${API_BASE}/api/dust-pol/hro-dcf`, {
+        fetch(`${API_BASE}/api/dust-pol/analyze`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: payload,
@@ -992,14 +991,14 @@ export class DustPolarizationModal {
       const responses = await Promise.all(jobs);
       if (this.destroyed || controller.signal.aborted || seq !== this.reqSeq) return;
 
-      if (!responses[0].ok || !responses[1].ok) {
-        throw new Error(`HTTP ${responses[0].status} / ${responses[1].status}`);
+      if (!responses[0].ok) {
+        throw new Error(`HTTP ${responses[0].status}`);
       }
 
-      const synth: DustPolSynthResult = await responses[0].json();
-      const hroDcf: HroDcfAnalysisResult = await responses[1].json();
-      if (responses[2]?.ok) {
-        this.benchmarks = await responses[2].json();
+      const { synth, hro_dcf: hroDcf }: { synth: DustPolSynthResult; hro_dcf: HroDcfAnalysisResult } =
+        await responses[0].json();
+      if (responses[1]?.ok) {
+        this.benchmarks = await responses[1].json();
       }
       if (this.destroyed || controller.signal.aborted || seq !== this.reqSeq) return;
 
@@ -1317,28 +1316,64 @@ export class DustPolarizationModal {
       ctx.drawImage(off, ox, oy, side, side);
     }
 
-    // Column-density contours
-    if (this.showContours) {
+    // Column-density contours (marching squares with linear edge interpolation)
+    if (this.showContours && n >= 2) {
       const nhSpan = Math.max(s.log10_nh_max - s.log10_nh_min, 0.2);
       const levels = [0.35, 0.58, 0.78].map((f) => s.log10_nh_min + f * nhSpan);
       ctx.save();
       ctx.strokeStyle = th.isLight ? 'rgba(15, 20, 30, 0.36)' : 'rgba(255, 255, 255, 0.32)';
       ctx.lineWidth = 0.9;
       const cellPx = side / n;
+      const interp = (va: number, vb: number, lvl: number) => {
+        const d = vb - va;
+        if (Math.abs(d) < 1e-12) return 0.5;
+        return Math.min(1, Math.max(0, (lvl - va) / d));
+      };
       for (const lvl of levels) {
         ctx.beginPath();
         for (let iy = 0; iy < n - 1; iy++) {
+          const y0 = oy + side - (iy + 0.5) * cellPx;
+          const y1 = y0 - cellPx;
           for (let ix = 0; ix < n - 1; ix++) {
+            const x0 = ox + (ix + 0.5) * cellPx;
+            const x1 = x0 + cellPx;
             const v00 = s.log10_nh_cm2[iy * n + ix];
             const v10 = s.log10_nh_cm2[iy * n + ix + 1];
+            const v11 = s.log10_nh_cm2[(iy + 1) * n + ix + 1];
             const v01 = s.log10_nh_cm2[(iy + 1) * n + ix];
-            const crossX = (v00 < lvl) !== (v10 < lvl);
-            const crossY = (v00 < lvl) !== (v01 < lvl);
-            if (crossX && crossY) {
-              const px = ox + (ix + 0.5) * cellPx;
-              const py = oy + side - (iy + 0.5) * cellPx;
-              ctx.moveTo(px - cellPx * 0.35, py);
-              ctx.lineTo(px + cellPx * 0.35, py);
+            const mask =
+              (v00 >= lvl ? 1 : 0) |
+              (v10 >= lvl ? 2 : 0) |
+              (v11 >= lvl ? 4 : 0) |
+              (v01 >= lvl ? 8 : 0);
+            if (mask === 0 || mask === 15) continue;
+
+            const edgePt = (edge: number): [number, number] => {
+              if (edge === 0) return [x0 + interp(v00, v10, lvl) * cellPx, y0];
+              if (edge === 1) return [x1, y0 - interp(v10, v11, lvl) * cellPx];
+              if (edge === 2) return [x0 + interp(v01, v11, lvl) * cellPx, y1];
+              return [x0, y0 - interp(v00, v01, lvl) * cellPx];
+            };
+
+            let segs: Array<[number, number]>;
+            if (mask === 1 || mask === 14) segs = [[3, 0]];
+            else if (mask === 2 || mask === 13) segs = [[0, 1]];
+            else if (mask === 3 || mask === 12) segs = [[3, 1]];
+            else if (mask === 4 || mask === 11) segs = [[1, 2]];
+            else if (mask === 6 || mask === 9) segs = [[0, 2]];
+            else if (mask === 7 || mask === 8) segs = [[3, 2]];
+            else if (mask === 5) {
+              const center = 0.25 * (v00 + v10 + v11 + v01);
+              segs = center >= lvl ? [[3, 2], [0, 1]] : [[3, 0], [1, 2]];
+            } else {
+              const center = 0.25 * (v00 + v10 + v11 + v01);
+              segs = center >= lvl ? [[3, 0], [1, 2]] : [[3, 2], [0, 1]];
+            }
+            for (const [e0, e1] of segs) {
+              const [px0, py0] = edgePt(e0);
+              const [px1, py1] = edgePt(e1);
+              ctx.moveTo(px0, py0);
+              ctx.lineTo(px1, py1);
             }
           }
         }
@@ -1680,18 +1715,38 @@ export class DustPolarizationModal {
 
     const xMin = Math.min(20.6, d.hro_bins[0].log10_nh_center - 0.15);
     const xMax = Math.max(23.5, d.hro_bins[d.hro_bins.length - 1].log10_nh_center + 0.15);
-    const yMin = -0.3; // log10(0.5%)
-    const yMax = 1.45; // log10(28%)
+    const dataPcts: number[] = [];
+    for (const b of d.hro_bins) {
+      if (Number.isFinite(b.pol_frac_p16_pct) && b.pol_frac_p16_pct > 0) dataPcts.push(b.pol_frac_p16_pct);
+      if (Number.isFinite(b.pol_frac_median_pct) && b.pol_frac_median_pct > 0) dataPcts.push(b.pol_frac_median_pct);
+      if (Number.isFinite(b.pol_frac_p84_pct) && b.pol_frac_p84_pct > 0) dataPcts.push(b.pol_frac_p84_pct);
+      if (Number.isFinite(b.rat_model_pct) && b.rat_model_pct > 0) dataPcts.push(b.rat_model_pct);
+    }
+    if (this.showBenchmarks && this.benchmarks) {
+      for (const b of this.benchmarks.polarimetric_benchmarks) {
+        if (b.log10_nh_cm2 >= xMin && b.log10_nh_cm2 <= xMax && Number.isFinite(b.pol_frac_pct) && b.pol_frac_pct > 0) {
+          dataPcts.push(b.pol_frac_pct);
+        }
+      }
+    }
+    const minDataPct = dataPcts.length > 0 ? Math.min(...dataPcts) : 0.5;
+    const maxDataPct = dataPcts.length > 0 ? Math.max(...dataPcts) : 28;
+    const yMin = Math.min(-0.3, Math.floor((Math.log10(Math.max(0.02, minDataPct)) - 0.08) * 10) / 10);
+    const yMax = Math.max(1.45, Math.ceil((Math.log10(Math.max(1, maxDataPct)) + 0.08) * 10) / 10);
     const toX = (x: number) => padL + ((x - xMin) / Math.max(xMax - xMin, 0.2)) * pw;
     const toY = (pct: number) => {
-      const ly = Math.log10(Math.max(0.4, pct));
-      return padT + ((yMax - ly) / (yMax - yMin)) * ph;
+      const ly = Math.min(yMax, Math.max(yMin, Math.log10(Math.max(1e-3, pct))));
+      return padT + ((yMax - ly) / Math.max(yMax - yMin, 0.2)) * ph;
     };
 
     // Grid
+    const yTicks = [0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 40].filter((pv) => {
+      const ly = Math.log10(pv);
+      return ly >= yMin - 1e-6 && ly <= yMax + 1e-6;
+    });
     ctx.strokeStyle = th.grid;
     ctx.lineWidth = 1;
-    for (const pv of [1, 2, 5, 10, 20]) {
+    for (const pv of yTicks) {
       const py = toY(pv);
       ctx.beginPath();
       ctx.moveTo(padL, py);
@@ -1785,7 +1840,7 @@ export class DustPolarizationModal {
       ctx.textBaseline = 'top';
       ctx.fillText(x.toFixed(1), toX(x), padT + ph + 5);
     }
-    for (const pv of [1, 2, 5, 10, 20]) {
+    for (const pv of yTicks) {
       ctx.textAlign = 'right';
       ctx.textBaseline = 'middle';
       ctx.fillText(`${pv}%`, padL - 6, toY(pv));
