@@ -161,7 +161,7 @@ class TestPackagingArtifacts(unittest.TestCase):
         )
         self.assertEqual(dry_app.returncode, 0, f"Apptainer dry-run failed: {dry_app.stderr}")
         tunnel_match = re.search(
-            r"ssh -N -L (\d+):127\.0\.0\.1:(\d+) -J astrouser@sol\.asu\.edu astrouser@c042",
+            r"ssh -N -L (\d+):127\.0\.0\.1:(\d+) -J astrouser@sol\.asu\.edu -- astrouser@c042",
             dry_app.stdout,
         )
         self.assertIsNotNone(tunnel_match, f"Missing expected jump-host ssh -N -L line in:\n{dry_app.stdout}")
@@ -192,7 +192,7 @@ class TestPackagingArtifacts(unittest.TestCase):
         )
         self.assertEqual(dry_bin.returncode, 0, f"Local binary dry-run failed: {dry_bin.stderr}")
         self.assertIn(
-            "ssh -N -L 19876:127.0.0.1:19876 -J astrouser@perlmutter.nersc.gov astrouser@c042",
+            "ssh -N -L 19876:127.0.0.1:19876 -J astrouser@perlmutter.nersc.gov -- astrouser@c042",
             dry_bin.stdout,
         )
         self.assertIn("CGS_BIND=127.0.0.1:19876", dry_bin.stdout)
@@ -219,7 +219,7 @@ class TestPackagingArtifacts(unittest.TestCase):
             check=False,
         )
         self.assertEqual(dry_net.returncode, 0, f"Non-loopback dry-run failed: {dry_net.stderr}")
-        self.assertIn("ssh -N -L 19877:c042:19877 astrouser@perlmutter.nersc.gov", dry_net.stdout)
+        self.assertIn("ssh -N -L 19877:c042:19877 -- astrouser@perlmutter.nersc.gov", dry_net.stdout)
         self.assertIn("CGS_BIND=0.0.0.0:19877", dry_net.stdout)
 
     def test_deployment_doc_coverage_and_links(self) -> None:
