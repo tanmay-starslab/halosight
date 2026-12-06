@@ -206,12 +206,12 @@ class TestDocsAccuracy(unittest.TestCase):
         for slug in slugs:
             self.assertIn(f"`{slug}`", api_md, f"Missing toolkit slug '{slug}' in docs/API.md")
 
-        # 2. All 30 cgs-cli Commands variants
+        # 2. All 31 cgs-cli Commands variants
         cli_rs = (ROOT / "crates" / "cgs-cli" / "src" / "main.rs").read_text(encoding="utf-8")
         cmd_m = re.search(r"enum Commands\s*\{(.*?)\n\}", cli_rs, re.S)
         self.assertIsNotNone(cmd_m)
         variants = re.findall(r"^\s*(?:#\[.*?\]\s*)*([A-Z][A-Za-z0-9]+)\s*(?:\{|\(|,)", cmd_m.group(1), re.M)
-        self.assertEqual(len(variants), 30)
+        self.assertEqual(len(variants), 31)
         for v in variants:
             cli_name = re.sub(r"(?<!^)(?=[A-Z])", "-", v).lower()
             self.assertIn(f"cgs {cli_name}", api_md, f"Missing CLI subcommand 'cgs {cli_name}' in docs/API.md")
@@ -424,6 +424,27 @@ class TestDocsAccuracy(unittest.TestCase):
             "10.1093/mnras/staa302",
         ):
             self.assertIn(marker, useofdata, f"Missing '{marker}' in USEOFDATA.md")
+
+    def test_ac_astro3dgs_manuscript_matches_webgpu_and_range_streaming(self) -> None:
+        manuscript = (ROOT / "paper" / "ac_astro3dgs" / "manuscript.tex").read_text(encoding="utf-8")
+        webgpu_js = (ROOT / "portals" / "shared" / "js" / "gaussianSplatWebGPU.js").read_text(encoding="utf-8")
+        stage_js = (ROOT / "portals" / "shared" / "js" / "astroSplatStageController.js").read_text(encoding="utf-8")
+
+        stride_f32 = re.search(r"ASTRO_SPLAT_STORAGE_STRIDE_F32\s*=\s*(\d+)", webgpu_js)
+        proj_bytes = re.search(r"ASTRO_SPLAT_PROJECTED_STRIDE_BYTES\s*=\s*(\d+)", webgpu_js)
+        self.assertIsNotNone(stride_f32)
+        self.assertIsNotNone(proj_bytes)
+        storage_bytes = int(stride_f32.group(1)) * 4
+        projected_bytes = int(proj_bytes.group(1))
+
+        self.assertIn(f"{storage_bytes}-byte aligned storage records", manuscript)
+        self.assertIn(f"{stride_f32.group(1)} x f32", manuscript)
+        self.assertIn(f"{projected_bytes}-byte", manuscript)
+        self.assertIn("/api/splats/range", stage_js)
+        self.assertIn("/api/splats/range", manuscript)
+        self.assertIn("payloadCrc32", manuscript)
+        self.assertNotIn("payload CRC32 at header offset~32", manuscript)
+        self.assertNotIn("pre-colored \\texttt{16 x f32}", manuscript)
 
 
 if __name__ == "__main__":

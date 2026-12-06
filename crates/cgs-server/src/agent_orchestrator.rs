@@ -1335,16 +1335,235 @@ fn synthesize_node_artifact(
         ),
     };
 
+    let mut payload = payload;
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert("simulated".to_string(), json!(true));
+        obj.insert("execution_mode".to_string(), json!("simulated"));
+        obj.insert("provenance".to_string(), json!("synthetic_stub"));
+    }
+
     SharedArtifact::new(NodeArtifact {
         id: format!("art-{dag_id}-{}", node.id),
         node_id: node.id.clone(),
         name,
         kind: kind.to_string(),
         mime_type: "application/json".to_string(),
-        summary,
+        summary: format!("[SIMULATED] {summary}"),
         payload,
         produced_at_ms: ts,
     })
+}
+
+fn recompute_dag_state(dag: &mut WorkflowDag) {
+    let any_running = dag
+        .nodes
+        .iter()
+        .any(|n| n.status == NodeStatus::Running);
+    let any_pending_approval = dag
+        .nodes
+        .iter()
+        .any(|n| n.status == NodeStatus::PendingApproval);
+    let any_failed = dag
+        .nodes
+        .iter()
+        .any(|n| matches!(n.status, NodeStatus::Failed | NodeStatus::Rejected));
+    let all_completed = dag
+        .nodes
+        .iter()
+        .all(|n| n.status == NodeStatus::Completed);
+    let ready = compute_ready_nodes(dag);
+
+    if any_running {
+        dag.status = WorkerState::Running;
+        dag.worker_state = WorkerState::Running;
+    } else if any_pending_approval {
+        dag.status = WorkerState::WaitingApproval;
+        dag.worker_state = WorkerState::WaitingApproval;
+    } else if any_failed && ready.is_empty() {
+        dag.status = WorkerState::Failed;
+        dag.worker_state = WorkerState::Failed;
+    } else if all_completed {
+        dag.status = WorkerState::Completed;
+        dag.worker_state = WorkerState::Completed;
+    } else {
+        dag.status = WorkerState::Idle;
+        dag.worker_state = WorkerState::Idle;
+    }
+
+    dag.ready_nodes = ready;
+    dag.updated_at_ms = now_ms();
+}
+
+/// Extract velocity/flux arrays from the most recent upstream raycast artifact when a
+/// downstream `voigt_fit` or `export` node relies on chained spectrum handoff.
+fn extract_upstream_spectrum(
+    upstream_artifacts: &[SharedArtifact],
+) -> Option<(Value, Value, Option<Value>, Option<String>)> {
+    for art in upstream_artifacts.iter().rev() {
+        let root = art.payload.get("result").unwrap_or(&art.payload);
+        if let Some(spectra) = root.get("spectra").and_then(Value::as_array) {
+            if let Some(first) = spectra.first() {
+                let vel = first.get("velocity_kms").or_else(|| first.get("vel_kms"));
+                let flux = first
+                    .get("flux_observed")
+                    .or_else(|| first.get("flux"))
+                    .or_else(|| first.get("flux_lsf"))
+                    .or_else(|| first.get("flux_true"));
+                if let (Some(v), Some(f)) = (vel, flux) {
+                    let flux_err = first.get("flux_err").cloned();
+                    let ion = first
+                        .get("ion")
+                        .or_else(|| first.get("name"))
+                        .or_else(|| first.get("species"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    return Some((v.clone(), f.clone(), flux_err, ion));
+                }
+            }
+        }
+        let vel = root.get("velocity_kms").or_else(|| root.get("vel_kms"));
+        let flux = root
+            .get("flux_observed")
+            .or_else(|| root.get("flux"))
+            .or_else(|| root.get("flux_lsf"))
+            .or_else(|| root.get("flux_true"));
+        if let (Some(v), Some(f)) = (vel, flux) {
+            let flux_err = root.get("flux_err").cloned();
+            let ion = root
+                .get("ion")
+                .or_else(|| root.get("name"))
+                .and_then(Value::as_str)
+                .map(str::to_string);
+            return Some((v.clone(), f.clone(), flux_err, ion));
+        }
+    }
+    None
+}
+
+fn prepare_live_tool_args(
+    canonical_tool: &str,
+    params: &Value,
+    upstream_artifacts: &[SharedArtifact],
+) -> Value {
+    let mut args = if params.is_object() {
+        params.clone()
+    } else {
+        json!({})
+    };
+    let Some(obj) = args.as_object_mut() else {
+        return args;
+    };
+    match canonical_tool {
+        "raycast" => {
+            if !obj.contains_key("impact_kpc") {
+                if let Some(b) = obj.get("impact_parameter_kpc").cloned() {
+                    obj.insert("impact_kpc".to_string(), b);
+                }
+            }
+        }
+        "voigt_fit" => {
+            let missing_spec = !obj.contains_key("velocity_kms") || !obj.contains_key("flux");
+            if missing_spec {
+                if let Some((vel, flux, flux_err, ion)) =
+                    extract_upstream_spectrum(upstream_artifacts)
+                {
+                    obj.entry("velocity_kms".to_string()).or_insert(vel);
+                    obj.entry("flux".to_string()).or_insert(flux);
+                    if let Some(err) = flux_err {
+                        obj.entry("flux_err".to_string()).or_insert(err);
+                    }
+                    if let Some(ion_name) = ion {
+                        obj.entry("ion".to_string()).or_insert_with(|| json!(ion_name));
+                    }
+                }
+            }
+        }
+        "export" => {
+            let fmt = obj
+                .get("format")
+                .and_then(Value::as_str)
+                .map(|s| s.trim().to_ascii_lowercase())
+                .unwrap_or_default();
+            let needs_spec = !matches!(fmt.as_str(), "bibtex" | "markdown" | "methods");
+            let missing_spec = !obj.contains_key("vel_kms")
+                && !obj.contains_key("velocity_kms")
+                || !obj.contains_key("flux");
+            if needs_spec && missing_spec {
+                if let Some((vel, flux, _flux_err, ion)) =
+                    extract_upstream_spectrum(upstream_artifacts)
+                {
+                    obj.entry("vel_kms".to_string()).or_insert(vel);
+                    obj.entry("flux".to_string()).or_insert(flux);
+                    if let Some(ion_name) = ion {
+                        obj.entry("ion".to_string()).or_insert_with(|| json!(ion_name));
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+    args
+}
+
+async fn execute_live_local_node(
+    state: &AppState,
+    dag_id: &str,
+    node_id: &str,
+    node_label: &str,
+    node_tool: &str,
+    node_params: &Value,
+    upstream_artifacts: &[SharedArtifact],
+) -> Result<SharedArtifact, String> {
+    let Some(canonical_tool) = crate::ai_workspace::resolve_live_dag_tool(node_tool) else {
+        let supported = crate::ai_workspace::live_dag_tool_names().join(", ");
+        return Err(format!(
+            "Local tool '{node_tool}' has no live local executor (supported live local tools: {supported}; or set execution_target='slurm')."
+        ));
+    };
+
+    let args = prepare_live_tool_args(canonical_tool, node_params, upstream_artifacts);
+    let task_id = format!("dag-{dag_id}-{node_id}");
+    let (status, result_val, _created_art) =
+        crate::ai_workspace::execute_scientific_tool(state, canonical_tool, &args, &task_id).await;
+
+    if !status.is_success() {
+        let detail = result_val
+            .get("error")
+            .or_else(|| result_val.get("detail"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| result_val.to_string());
+        return Err(format!(
+            "Live local tool '{canonical_tool}' for node '{node_label}' failed (HTTP {}): {detail}",
+            status.as_u16()
+        ));
+    }
+
+    let ts = now_ms();
+    let upstream_ids: Vec<&str> = upstream_artifacts.iter().map(|a| a.id.as_str()).collect();
+    let summary = format!(
+        "Executed live local tool '{canonical_tool}' for '{node_label}' (HTTP {}).",
+        status.as_u16()
+    );
+    Ok(SharedArtifact::new(NodeArtifact {
+        id: format!("art-{dag_id}-{node_id}"),
+        node_id: node_id.to_string(),
+        name: format!("{node_id}-{canonical_tool}.json"),
+        kind: format!("live_{canonical_tool}_result"),
+        mime_type: "application/json".to_string(),
+        summary,
+        payload: json!({
+            "simulated": false,
+            "execution_mode": "live",
+            "execution_target": "local",
+            "tool": canonical_tool,
+            "http_status": status.as_u16(),
+            "upstream_artifacts": upstream_ids,
+            "params": args,
+            "result": result_val,
+        }),
+        produced_at_ms: ts,
+    }))
 }
 
 /// Advance a DAG as far as possible across ready nodes, pausing at any unapproved
@@ -1893,20 +2112,31 @@ impl AgentOrchestratorState {
             (StatusCode::BAD_REQUEST, body)
         })?;
 
-        // Live mode currently only executes real Slurm-targeted nodes; reject local nodes
-        // up front so simulated artifacts are never presented as live scientific runs.
-        if execution_mode == ExecutionMode::Live
-            && nodes
-                .iter()
-                .any(|n| n.execution_target == ExecutionTarget::Local)
-        {
-            return Err((
-                StatusCode::BAD_REQUEST,
-                json!({
-                    "error": "Live execution_mode currently supports Slurm-targeted nodes only; local nodes run in simulated mode.",
-                    "code": "LIVE_LOCAL_EXECUTION_UNSUPPORTED",
-                }),
-            ));
+        // In Live mode, every ExecutionTarget::Local node must map to a real executable tool
+        // in ai_workspace::execute_scientific_tool so simulated stubs are never presented as live runs.
+        if execution_mode == ExecutionMode::Live {
+            for node in &nodes {
+                if node.execution_target == ExecutionTarget::Local
+                    && crate::ai_workspace::resolve_live_dag_tool(&node.tool).is_none()
+                {
+                    let supported = crate::ai_workspace::live_dag_tool_names();
+                    return Err((
+                        StatusCode::BAD_REQUEST,
+                        json!({
+                            "error": format!(
+                                "Live execution_mode local node '{}' uses unsupported tool '{}'; supported live local tools: {}. Use execution_target='slurm' for external HPC tools.",
+                                node.id,
+                                node.tool,
+                                supported.join(", ")
+                            ),
+                            "code": "LIVE_LOCAL_TOOL_UNSUPPORTED",
+                            "node_id": node.id,
+                            "tool": node.tool,
+                            "supported_tools": supported,
+                        }),
+                    ));
+                }
+            }
         }
 
         // Validate Slurm job specifications up front so shell injection or invalid
@@ -2658,21 +2888,20 @@ impl AgentOrchestratorState {
                     }),
                     produced_at_ms: ts,
                 }));
-                // Do not mark completed on an unavailable host: the script is prepared for
-                // external HPC submission, and downstream dependents must not advance yet.
-                node.status = NodeStatus::Running;
-                node.worker_state = WorkerState::Idle;
+                // Transition out of Running so the DAG cannot wedge permanently when Slurm is
+                // unavailable on this host. The prepared sbatch script remains attached as an
+                // artifact, and the node can be retried once Slurm is reachable.
+                node.status = NodeStatus::Failed;
+                node.worker_state = WorkerState::Failed;
+                node.error = Some(reason.clone());
                 node.completed_at_ms = None;
-                dag.status = WorkerState::Idle;
-                dag.worker_state = WorkerState::Idle;
-                dag.ready_nodes = compute_ready_nodes(dag);
-                dag.updated_at_ms = ts;
+                recompute_dag_state(dag);
                 dag.push_log(ExecutionLogEntry {
                     timestamp_ms: ts,
                     node_id: Some(node_id.to_string()),
                     event: "slurm_unavailable".to_string(),
                     message: format!(
-                        "Approved '{node_label}' by {decided_by}; Slurm is unavailable on this host (status=slurm_unavailable). Ready-to-run sbatch script '{}' attached as artifact.",
+                        "Approved '{node_label}' by {decided_by}; Slurm is unavailable on this host (status=slurm_unavailable). Ready-to-run sbatch script '{}' attached as artifact; node marked failed and retryable.",
                         preview.script_filename
                     ),
                 });
@@ -2933,6 +3162,620 @@ impl AgentOrchestratorState {
         self.persist_current_state();
         Ok(result)
     }
+
+    /// Run/advance a DAG using full `AppState` so `ExecutionMode::Live` local nodes
+    /// execute real scientific tools via `ai_workspace::execute_scientific_tool`.
+    pub async fn run_dag_with_state(
+        &self,
+        dag_id: &str,
+        state: &AppState,
+    ) -> Result<WorkflowDag, (StatusCode, Value)> {
+        let mode = {
+            let guard = self.dags.read().map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "error": "Orchestrator state lock poisoned." }),
+                )
+            })?;
+            let Some(dag) = guard.iter().find(|d| d.id == dag_id) else {
+                return Err((
+                    StatusCode::NOT_FOUND,
+                    json!({ "error": format!("Workflow DAG '{dag_id}' not found.") }),
+                ));
+            };
+            if dag.status == WorkerState::Cancelled {
+                return Err((
+                    StatusCode::CONFLICT,
+                    json!({
+                        "error": format!("Workflow DAG '{dag_id}' has been cancelled and cannot be resumed."),
+                        "code": "DAG_CANCELLED"
+                    }),
+                ));
+            }
+            if dag.status == WorkerState::Failed {
+                return Err((
+                    StatusCode::CONFLICT,
+                    json!({
+                        "error": format!("Workflow DAG '{dag_id}' is in failed state."),
+                        "code": "DAG_FAILED"
+                    }),
+                ));
+            }
+            if dag.status == WorkerState::Completed {
+                return Ok(dag.clone());
+            }
+            dag.execution_mode
+        };
+
+        if mode == ExecutionMode::Simulated {
+            let orchestrator = self.clone();
+            let id_owned = dag_id.to_string();
+            let jobs_dir = state.slurm_cluster.jobs_dir.clone();
+            return tokio::task::spawn_blocking(move || {
+                orchestrator.run_dag_with_slurm_dir(&id_owned, &jobs_dir)
+            })
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "error": format!("Orchestrator run task failed: {e}") }),
+                )
+            })?;
+        }
+
+        // ExecutionMode::Live — execute local nodes asynchronously via execute_scientific_tool
+        // without holding the RwLock across `.await` points.
+        let slurm_jobs_dir = state.slurm_cluster.jobs_dir.clone();
+        loop {
+            let next_local_task: Option<(String, String, String, Value, Vec<SharedArtifact>)> = {
+                let mut guard = self.dags.write().map_err(|_| {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({ "error": "Orchestrator state lock poisoned." }),
+                    )
+                })?;
+                let Some(dag) = guard.iter_mut().find(|d| d.id == dag_id) else {
+                    return Err((
+                        StatusCode::NOT_FOUND,
+                        json!({ "error": format!("Workflow DAG '{dag_id}' not found.") }),
+                    ));
+                };
+                if matches!(dag.status, WorkerState::Cancelled | WorkerState::Failed) {
+                    dag.ready_nodes.clear();
+                    break;
+                }
+
+                let ready = compute_ready_nodes(dag);
+                if ready.is_empty() {
+                    recompute_dag_state(dag);
+                    break;
+                }
+
+                let mut spawned_local = None;
+                let mut made_sync_progress = false;
+
+                for node_id in ready {
+                    let upstream_ids: Vec<String> = dag
+                        .edges
+                        .iter()
+                        .filter(|e| e.to == node_id)
+                        .map(|e| e.from.clone())
+                        .collect();
+                    let upstream_artifacts: Vec<SharedArtifact> = dag
+                        .nodes
+                        .iter()
+                        .filter(|n| upstream_ids.contains(&n.id))
+                        .filter_map(|n| n.output_artifact.clone())
+                        .collect();
+
+                    let Some(node_idx) = dag.nodes.iter().position(|n| n.id == node_id) else {
+                        continue;
+                    };
+                    let ts = now_ms();
+                    let is_slurm = dag.nodes[node_idx].execution_target == ExecutionTarget::Slurm;
+                    let needs_approval = is_slurm
+                        || dag.nodes[node_idx]
+                            .approval_gate
+                            .as_ref()
+                            .is_some_and(|g| g.required && g.status == ApprovalDecision::Pending);
+
+                    if is_slurm {
+                        let dag_id_clone = dag.id.clone();
+                        let node = &mut dag.nodes[node_idx];
+                        node.started_at_ms = Some(ts);
+                        node.input_artifacts = upstream_artifacts.clone();
+                        let sbatch_req = build_sbatch_request_for_node(&dag_id_clone, node);
+                        match slurm_cluster::preview_sbatch_for_spec(&sbatch_req, &slurm_jobs_dir) {
+                            Ok(preview) => {
+                                let upstream_art_ids: Vec<&str> =
+                                    upstream_artifacts.iter().map(|a| a.id.as_str()).collect();
+                                let summary = format!(
+                                    "Validated Slurm sbatch preview for {} ({}N, {} CPUs, {} GB, {}, partition={}).",
+                                    preview.toolkit,
+                                    preview.nodes,
+                                    preview.cpus_per_task,
+                                    preview.mem_gb,
+                                    preview.walltime,
+                                    preview.partition
+                                );
+                                node.output_artifact = Some(SharedArtifact::new(NodeArtifact {
+                                    id: format!("art-{dag_id_clone}-{}-sbatch", node.id),
+                                    node_id: node.id.clone(),
+                                    name: preview.script_filename.clone(),
+                                    kind: "slurm_sbatch_preview".to_string(),
+                                    mime_type: "text/x-shellscript".to_string(),
+                                    summary: summary.clone(),
+                                    payload: json!({
+                                        "simulated": false,
+                                        "execution_mode": "live",
+                                        "execution_target": "slurm",
+                                        "slurm_status": "preview_ready",
+                                        "toolkit": preview.toolkit,
+                                        "job_name": preview.job_name,
+                                        "partition": preview.partition,
+                                        "nodes": preview.nodes,
+                                        "cpus": preview.cpus_per_task,
+                                        "cpus_per_task": preview.cpus_per_task,
+                                        "mem_gb": preview.mem_gb,
+                                        "gpus": preview.gpus,
+                                        "walltime": preview.walltime,
+                                        "output_dir": preview.output_dir,
+                                        "script_filename": preview.script_filename,
+                                        "estimated_command": preview.estimated_command,
+                                        "warnings": preview.warnings,
+                                        "script": preview.script,
+                                        "upstream_artifacts": upstream_art_ids,
+                                    }),
+                                    produced_at_ms: ts,
+                                }));
+                                node.slurm_status = Some("preview_ready".to_string());
+                                node.status = NodeStatus::PendingApproval;
+                                node.worker_state = WorkerState::WaitingApproval;
+                                let prompt = node
+                                    .approval_gate
+                                    .as_ref()
+                                    .map(|g| g.prompt.clone())
+                                    .unwrap_or_else(|| {
+                                        "Review validated Slurm sbatch script before dispatch."
+                                            .to_string()
+                                    });
+                                dag.push_log(ExecutionLogEntry {
+                                    timestamp_ms: ts,
+                                    node_id: Some(node_id.clone()),
+                                    event: "pending_approval".to_string(),
+                                    message: format!(
+                                        "Generated validated Slurm sbatch preview ({summary}). Paused at approval gate: {prompt}"
+                                    ),
+                                });
+                            }
+                            Err(err_msg) => {
+                                node.slurm_status = Some("invalid_spec".to_string());
+                                node.status = NodeStatus::Failed;
+                                node.worker_state = WorkerState::Failed;
+                                node.error = Some(err_msg.clone());
+                                dag.push_log(ExecutionLogEntry {
+                                    timestamp_ms: ts,
+                                    node_id: Some(node_id.clone()),
+                                    event: "slurm_spec_invalid".to_string(),
+                                    message: format!("Slurm sbatch validation failed: {err_msg}"),
+                                });
+                            }
+                        }
+                        made_sync_progress = true;
+                        continue;
+                    }
+
+                    if needs_approval {
+                        let dag_id_clone = dag.id.clone();
+                        let node = &mut dag.nodes[node_idx];
+                        node.started_at_ms = Some(ts);
+                        node.input_artifacts = upstream_artifacts.clone();
+                        let upstream_art_ids: Vec<&str> =
+                            upstream_artifacts.iter().map(|a| a.id.as_str()).collect();
+                        let prompt = node
+                            .approval_gate
+                            .as_ref()
+                            .map(|g| g.prompt.clone())
+                            .unwrap_or_else(|| "Human approval required before live execution.".to_string());
+                        node.output_artifact = Some(SharedArtifact::new(NodeArtifact {
+                            id: format!("art-{dag_id_clone}-{}-preview", node.id),
+                            node_id: node.id.clone(),
+                            name: format!("{}-live-preview.json", node.id),
+                            kind: "live_execution_preview".to_string(),
+                            mime_type: "application/json".to_string(),
+                            summary: format!(
+                                "Awaiting approval to execute live local tool '{}' for '{}'.",
+                                node.tool, node.label
+                            ),
+                            payload: json!({
+                                "simulated": false,
+                                "execution_mode": "live",
+                                "execution_target": "local",
+                                "status": "pending_approval",
+                                "tool": node.tool,
+                                "params": node.params,
+                                "upstream_artifacts": upstream_art_ids,
+                            }),
+                            produced_at_ms: ts,
+                        }));
+                        let node_label = node.label.clone();
+                        node.status = NodeStatus::PendingApproval;
+                        node.worker_state = WorkerState::WaitingApproval;
+                        dag.push_log(ExecutionLogEntry {
+                            timestamp_ms: ts,
+                            node_id: Some(node_id.clone()),
+                            event: "pending_approval".to_string(),
+                            message: format!(
+                                "Paused before live local execution of '{node_label}': {prompt}"
+                            ),
+                        });
+                        made_sync_progress = true;
+                        continue;
+                    }
+
+                    // Reserve this local node for async live execution outside the lock.
+                    let node = &mut dag.nodes[node_idx];
+                    node.status = NodeStatus::Running;
+                    node.worker_state = WorkerState::Running;
+                    node.started_at_ms = Some(ts);
+                    node.input_artifacts = upstream_artifacts.clone();
+                    dag.status = WorkerState::Running;
+                    dag.worker_state = WorkerState::Running;
+                    spawned_local = Some((
+                        node.id.clone(),
+                        node.label.clone(),
+                        node.tool.clone(),
+                        node.params.clone(),
+                        upstream_artifacts,
+                    ));
+                    break;
+                }
+
+                if spawned_local.is_none() && !made_sync_progress {
+                    recompute_dag_state(dag);
+                    break;
+                }
+                spawned_local
+            };
+
+            let Some((node_id, node_label, node_tool, node_params, upstream_artifacts)) =
+                next_local_task
+            else {
+                continue;
+            };
+
+            let exec_res = execute_live_local_node(
+                state,
+                dag_id,
+                &node_id,
+                &node_label,
+                &node_tool,
+                &node_params,
+                &upstream_artifacts,
+            )
+            .await;
+
+            let end_ts = now_ms();
+            let mut guard = self.dags.write().map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "error": "Orchestrator state lock poisoned." }),
+                )
+            })?;
+            let Some(dag) = guard.iter_mut().find(|d| d.id == dag_id) else {
+                return Err((
+                    StatusCode::NOT_FOUND,
+                    json!({ "error": format!("Workflow DAG '{dag_id}' not found.") }),
+                ));
+            };
+            if dag.status == WorkerState::Cancelled {
+                break;
+            }
+            if let Some(node) = dag.nodes.iter_mut().find(|n| n.id == node_id) {
+                match exec_res {
+                    Ok(artifact) => {
+                        let summary = artifact.summary.clone();
+                        node.output_artifact = Some(artifact);
+                        node.status = NodeStatus::Completed;
+                        node.worker_state = WorkerState::Completed;
+                        node.completed_at_ms = Some(end_ts);
+                        node.error = None;
+                        dag.push_log(ExecutionLogEntry {
+                            timestamp_ms: end_ts,
+                            node_id: Some(node_id.clone()),
+                            event: "node_completed".to_string(),
+                            message: format!(
+                                "Completed live local node '{}' (handed off {} upstream artifact(s)): {}",
+                                node_label,
+                                upstream_artifacts.len(),
+                                summary
+                            ),
+                        });
+                    }
+                    Err(err_msg) => {
+                        node.status = NodeStatus::Failed;
+                        node.worker_state = WorkerState::Failed;
+                        node.completed_at_ms = Some(end_ts);
+                        node.error = Some(err_msg.clone());
+                        dag.push_log(ExecutionLogEntry {
+                            timestamp_ms: end_ts,
+                            node_id: Some(node_id.clone()),
+                            event: "node_failed".to_string(),
+                            message: err_msg,
+                        });
+                    }
+                }
+            }
+            recompute_dag_state(dag);
+        }
+
+        let result = {
+            let mut guard = self.dags.write().map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "error": "Orchestrator state lock poisoned." }),
+                )
+            })?;
+            let Some(dag) = guard.iter_mut().find(|d| d.id == dag_id) else {
+                return Err((
+                    StatusCode::NOT_FOUND,
+                    json!({ "error": format!("Workflow DAG '{dag_id}' not found.") }),
+                ));
+            };
+            recompute_dag_state(dag);
+            dag.clone()
+        };
+        self.persist_current_state_async().await;
+        Ok(result)
+    }
+
+    /// Approve/reject a node with full `AppState` support: dispatches Slurm jobs for
+    /// Slurm-targeted nodes and executes real local tools for `ExecutionMode::Live` local nodes.
+    pub async fn approve_node_with_state(
+        &self,
+        dag_id: &str,
+        node_id: &str,
+        req: ApproveNodeRequest,
+        state: &AppState,
+    ) -> Result<WorkflowDag, (StatusCode, Value)> {
+        let is_live_local_approve = {
+            let guard = self.dags.read().map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "error": "Orchestrator state lock poisoned." }),
+                )
+            })?;
+            guard
+                .iter()
+                .find(|d| d.id == dag_id)
+                .is_some_and(|dag| {
+                    req.approved
+                        && dag.execution_mode == ExecutionMode::Live
+                        && dag.nodes.iter().any(|n| {
+                            n.id == node_id && n.execution_target == ExecutionTarget::Local
+                        })
+                })
+        };
+
+        if !is_live_local_approve {
+            return self
+                .approve_node_with_slurm(dag_id, node_id, req, &state.slurm_cluster)
+                .await;
+        }
+
+        // Validate field lengths before mutating state.
+        if req.note.as_deref().is_some_and(|s| s.len() > MAX_TEXT_FIELD_LEN) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                json!({
+                    "error": format!("Approval note exceeds maximum length ({MAX_TEXT_FIELD_LEN} bytes)."),
+                    "code": "FIELD_TOO_LARGE"
+                }),
+            ));
+        }
+        if req.decided_by.as_deref().is_some_and(|s| s.len() > MAX_SHORT_FIELD_LEN) {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                json!({
+                    "error": format!("Approval decided_by exceeds maximum length ({MAX_SHORT_FIELD_LEN} bytes)."),
+                    "code": "FIELD_TOO_LARGE"
+                }),
+            ));
+        }
+
+        let decided_by = req
+            .decided_by
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("astronomer")
+            .to_string();
+        let ts = now_ms();
+
+        let (node_label, node_tool, node_params, upstream_artifacts) = {
+            let mut guard = self.dags.write().map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "error": "Orchestrator state lock poisoned." }),
+                )
+            })?;
+            let Some(dag) = guard.iter_mut().find(|d| d.id == dag_id) else {
+                return Err((
+                    StatusCode::NOT_FOUND,
+                    json!({ "error": format!("Workflow DAG '{dag_id}' not found.") }),
+                ));
+            };
+            if dag.status == WorkerState::Cancelled {
+                return Err((
+                    StatusCode::CONFLICT,
+                    json!({
+                        "error": format!("Workflow DAG '{dag_id}' has been cancelled."),
+                        "code": "DAG_CANCELLED"
+                    }),
+                ));
+            }
+            if dag.status == WorkerState::Failed {
+                return Err((
+                    StatusCode::CONFLICT,
+                    json!({
+                        "error": format!("Workflow DAG '{dag_id}' is in failed state."),
+                        "code": "DAG_FAILED"
+                    }),
+                ));
+            }
+            let Some(node_idx) = dag.nodes.iter().position(|n| n.id == node_id) else {
+                return Err((
+                    StatusCode::NOT_FOUND,
+                    json!({ "error": format!("Node '{node_id}' not found in DAG '{dag_id}'.") }),
+                ));
+            };
+            if dag.nodes[node_idx].status != NodeStatus::PendingApproval {
+                return Err((
+                    StatusCode::CONFLICT,
+                    json!({
+                        "error": format!("Node '{node_id}' is not waiting for approval."),
+                        "code": "NODE_NOT_PENDING_APPROVAL"
+                    }),
+                ));
+            }
+            let node = &mut dag.nodes[node_idx];
+            if let Some(gate) = node.approval_gate.as_mut() {
+                gate.status = ApprovalDecision::Approved;
+                gate.decided_by = Some(decided_by.clone());
+                gate.decided_at_ms = Some(ts);
+                gate.note = req.note.clone();
+            }
+            node.status = NodeStatus::Running;
+            node.worker_state = WorkerState::Running;
+            if node.started_at_ms.is_none() {
+                node.started_at_ms = Some(ts);
+            }
+            dag.status = WorkerState::Running;
+            dag.worker_state = WorkerState::Running;
+            dag.updated_at_ms = ts;
+            (
+                node.label.clone(),
+                node.tool.clone(),
+                node.params.clone(),
+                node.input_artifacts.clone(),
+            )
+        };
+
+        let exec_res = execute_live_local_node(
+            state,
+            dag_id,
+            node_id,
+            &node_label,
+            &node_tool,
+            &node_params,
+            &upstream_artifacts,
+        )
+        .await;
+
+        let end_ts = now_ms();
+        let (dag_after, should_resume) = {
+            let mut guard = self.dags.write().map_err(|_| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    json!({ "error": "Orchestrator state lock poisoned." }),
+                )
+            })?;
+            let Some(dag) = guard.iter_mut().find(|d| d.id == dag_id) else {
+                return Err((
+                    StatusCode::NOT_FOUND,
+                    json!({ "error": format!("Workflow DAG '{dag_id}' not found.") }),
+                ));
+            };
+            let succeeded = if let Some(node) = dag.nodes.iter_mut().find(|n| n.id == node_id) {
+                match exec_res {
+                    Ok(artifact) => {
+                        let summary = artifact.summary.clone();
+                        node.output_artifact = Some(artifact);
+                        node.status = NodeStatus::Completed;
+                        node.worker_state = WorkerState::Completed;
+                        node.completed_at_ms = Some(end_ts);
+                        node.error = None;
+                        dag.push_log(ExecutionLogEntry {
+                            timestamp_ms: end_ts,
+                            node_id: Some(node_id.to_string()),
+                            event: "gate_approved".to_string(),
+                            message: format!(
+                                "Approval gate for '{node_label}' approved by {decided_by}; executed live local tool: {summary}"
+                            ),
+                        });
+                        true
+                    }
+                    Err(err_msg) => {
+                        node.status = NodeStatus::Failed;
+                        node.worker_state = WorkerState::Failed;
+                        node.completed_at_ms = Some(end_ts);
+                        node.error = Some(err_msg.clone());
+                        dag.push_log(ExecutionLogEntry {
+                            timestamp_ms: end_ts,
+                            node_id: Some(node_id.to_string()),
+                            event: "node_failed".to_string(),
+                            message: err_msg,
+                        });
+                        false
+                    }
+                }
+            } else {
+                false
+            };
+            recompute_dag_state(dag);
+            (dag.clone(), succeeded && req.auto_resume)
+        };
+
+        self.persist_current_state_async().await;
+        if should_resume {
+            self.run_dag_with_state(dag_id, state).await
+        } else {
+            Ok(dag_after)
+        }
+    }
+
+    /// Retry a failed/rejected node and resume in Live or Simulated mode.
+    pub async fn retry_node_with_state(
+        &self,
+        dag_id: &str,
+        node_id: &str,
+        req: RetryNodeRequest,
+        state: &AppState,
+    ) -> Result<WorkflowDag, (StatusCode, Value)> {
+        let auto_resume = req.auto_resume;
+        let is_live = self
+            .dags
+            .read()
+            .ok()
+            .and_then(|g| g.iter().find(|d| d.id == dag_id).map(|d| d.execution_mode))
+            == Some(ExecutionMode::Live);
+
+        let reset_req = RetryNodeRequest {
+            params: req.params,
+            auto_resume: if is_live { false } else { auto_resume },
+        };
+
+        let orchestrator = self.clone();
+        let dag_id_owned = dag_id.to_string();
+        let node_id_owned = node_id.to_string();
+        let jobs_dir = state.slurm_cluster.jobs_dir.clone();
+        let dag = tokio::task::spawn_blocking(move || {
+            orchestrator.retry_node(&dag_id_owned, &node_id_owned, reset_req, &jobs_dir)
+        })
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json!({ "error": format!("Orchestrator retry task failed: {e}") }),
+            )
+        })??;
+
+        if is_live && auto_resume {
+            self.run_dag_with_state(dag_id, state).await
+        } else {
+            Ok(dag)
+        }
+    }
 }
 
 fn mirror_dag_artifacts_to_workspace(state: &AppState, dag: &WorkflowDag) {
@@ -3000,18 +3843,11 @@ pub async fn dag_run_handler(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, (StatusCode, Json<Value>)> {
-    let orchestrator = state.agent_orchestrator.clone();
-    let jobs_dir = state.slurm_cluster.jobs_dir.clone();
-    let res =
-        tokio::task::spawn_blocking(move || orchestrator.run_dag_with_slurm_dir(&id, &jobs_dir))
-            .await
-            .map_err(|e| {
-                (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({ "error": format!("Orchestrator run task failed: {e}") })),
-                )
-            })?;
-    match res {
+    match state
+        .agent_orchestrator
+        .run_dag_with_state(&id, &state)
+        .await
+    {
         Ok(dag) => {
             mirror_dag_artifacts_to_workspace(&state, &dag);
             Ok(Json(json!({ "dag": dag })))
@@ -3048,7 +3884,7 @@ pub async fn dag_node_approve_handler(
     };
     match state
         .agent_orchestrator
-        .approve_node_with_slurm(&id, &node_id, req, &state.slurm_cluster)
+        .approve_node_with_state(&id, &node_id, req, &state)
         .await
     {
         Ok(dag) => {
@@ -3068,19 +3904,11 @@ pub async fn dag_node_retry_handler(
         params: None,
         auto_resume: true,
     });
-    let orchestrator = state.agent_orchestrator.clone();
-    let jobs_dir = state.slurm_cluster.jobs_dir.clone();
-    let res = tokio::task::spawn_blocking(move || {
-        orchestrator.retry_node(&id, &node_id, req, &jobs_dir)
-    })
-    .await
-    .map_err(|e| {
-        (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(json!({ "error": format!("Orchestrator retry task failed: {e}") })),
-        )
-    })?;
-    match res {
+    match state
+        .agent_orchestrator
+        .retry_node_with_state(&id, &node_id, req, &state)
+        .await
+    {
         Ok(dag) => {
             mirror_dag_artifacts_to_workspace(&state, &dag);
             Ok(Json(json!({ "dag": dag })))
@@ -3932,14 +4760,14 @@ mod tests {
         let approved: Value =
             serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1024 * 1024).await.unwrap())
                 .unwrap();
-        assert_eq!(approved["dag"]["status"], "idle");
+        assert_eq!(approved["dag"]["status"], "failed");
         let done_node = approved["dag"]["nodes"]
             .as_array()
             .unwrap()
             .iter()
             .find(|n| n["id"] == "cloudy-hpc")
             .unwrap();
-        assert_eq!(done_node["status"], "running");
+        assert_eq!(done_node["status"], "failed");
         assert_eq!(done_node["slurm_status"], "slurm_unavailable");
         assert!(done_node["slurm_job_id"].is_null());
         assert_eq!(done_node["output_artifact"]["kind"], "slurm_script_ready");
@@ -4598,5 +5426,199 @@ mod tests {
         assert_eq!(paused_retry["dag"]["status"], "waiting_approval");
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn live_local_dag_executes_real_raycast_and_chained_voigt_fit() {
+        let tmp = std::env::temp_dir().join(format!("cgs-live-local-dag-{}", now_ms()));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let app_state = AppState::new(&tmp, &tmp);
+        let app = crate::build_router(app_state);
+
+        // Load a real CGM demo snapshot so live raycast executes against physical gas cells.
+        let open_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/snapshot/open")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "path_or_preset": "demo-cgm",
+                            "num_cells": 4000
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(open_res.status(), StatusCode::OK);
+
+        // 1. Create a Live DAG with two local nodes: raycast -> gated voigt_fit.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri("/api/orchestrator/dags")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "name": "Live Local Raycast -> VoigtFit",
+                            "execution_mode": "live",
+                            "nodes": [
+                                {
+                                    "id": "ray-1",
+                                    "label": "Real Raycast",
+                                    "tool": "raycast",
+                                    "role": "Spectroscopy",
+                                    "description": "Cast a real physical sightline",
+                                    "params": { "impact_kpc": 50.0, "ions": ["HI"], "snr": 25.0 },
+                                    "execution_target": "local"
+                                },
+                                {
+                                    "id": "voigt-1",
+                                    "label": "Real VoigtFit",
+                                    "tool": "voigt_fit",
+                                    "role": "Fitter",
+                                    "description": "Fit Voigt profile to upstream raycast spectrum",
+                                    "params": { "max_components": 2 },
+                                    "execution_target": "local",
+                                    "approval_gate": {
+                                        "required": true,
+                                        "prompt": "Approve live Voigt profile fitting."
+                                    }
+                                }
+                            ],
+                            "edges": [
+                                { "from": "ray-1", "to": "voigt-1" }
+                            ]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+        let created: Value =
+            serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 1024 * 1024).await.unwrap())
+                .unwrap();
+        let dag_id = created["dag"]["id"].as_str().unwrap().to_string();
+        assert_eq!(created["dag"]["execution_mode"], "live");
+
+        // 2. Run DAG: ray-1 executes real raycast; voigt-1 pauses at approval gate.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/orchestrator/dags/{dag_id}/run"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let ran: Value =
+            serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 4 * 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(
+            ran["dag"]["status"],
+            "waiting_approval",
+            "unexpected dag state: {}",
+            serde_json::to_string_pretty(&ran["dag"]).unwrap()
+        );
+        let ray_node = ran["dag"]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == "ray-1")
+            .unwrap();
+        assert_eq!(ray_node["status"], "completed");
+        assert_eq!(ray_node["output_artifact"]["payload"]["simulated"], false);
+        assert_eq!(ray_node["output_artifact"]["payload"]["execution_mode"], "live");
+        assert_eq!(ray_node["output_artifact"]["payload"]["tool"], "raycast");
+        assert_eq!(ray_node["output_artifact"]["payload"]["http_status"], 200);
+        assert!(ray_node["output_artifact"]["payload"]["result"].is_object());
+
+        let voigt_paused = ran["dag"]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == "voigt-1")
+            .unwrap();
+        assert_eq!(voigt_paused["status"], "pending_approval");
+        assert_eq!(voigt_paused["output_artifact"]["kind"], "live_execution_preview");
+        assert_eq!(voigt_paused["output_artifact"]["payload"]["simulated"], false);
+
+        // 3. Approve voigt-1 -> executes real voigt_fit using upstream raycast spectrum.
+        let res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("/api/orchestrator/dags/{dag_id}/nodes/voigt-1/approve"))
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "approved": true }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let completed: Value =
+            serde_json::from_slice(&axum::body::to_bytes(res.into_body(), 4 * 1024 * 1024).await.unwrap())
+                .unwrap();
+        assert_eq!(completed["dag"]["status"], "completed");
+        let voigt_done = completed["dag"]["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|n| n["id"] == "voigt-1")
+            .unwrap();
+        assert_eq!(voigt_done["status"], "completed");
+        assert_eq!(voigt_done["output_artifact"]["payload"]["simulated"], false);
+        assert_eq!(voigt_done["output_artifact"]["payload"]["tool"], "voigt_fit");
+        assert_eq!(voigt_done["output_artifact"]["payload"]["http_status"], 200);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn live_local_dag_rejects_unsupported_tool_and_simulated_marks_artifacts() {
+        let state = AgentOrchestratorState::new();
+
+        // Live mode rejects local node with unsupported external tool (e.g. cloudy).
+        let err = state
+            .create_dag(CreateDagRequest {
+                template_id: None,
+                name: Some("Invalid Live Local".into()),
+                description: None,
+                execution_mode: Some(ExecutionMode::Live),
+                nodes: Some(vec![make_node("c1", "cloudy", false)]),
+                edges: Some(vec![]),
+            })
+            .unwrap_err();
+        assert_eq!(err.0, StatusCode::BAD_REQUEST);
+        assert_eq!(err.1["code"], "LIVE_LOCAL_TOOL_UNSUPPORTED");
+
+        // Simulated mode explicitly marks every artifact payload with simulated=true.
+        let sim_dag = state
+            .create_dag(CreateDagRequest {
+                template_id: None,
+                name: Some("Simulated Test".into()),
+                description: None,
+                execution_mode: Some(ExecutionMode::Simulated),
+                nodes: Some(vec![make_node("y1", "yt", false)]),
+                edges: Some(vec![]),
+            })
+            .unwrap();
+        let ran = state.run_dag(&sim_dag.id).unwrap();
+        let art = ran.nodes[0].output_artifact.as_ref().unwrap();
+        assert_eq!(art.payload["simulated"], json!(true));
+        assert_eq!(art.payload["execution_mode"], json!("simulated"));
+        assert!(art.summary.starts_with("[SIMULATED]"));
     }
 }

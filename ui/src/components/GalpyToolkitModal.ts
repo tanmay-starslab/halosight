@@ -11,6 +11,7 @@ import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist } from '../lib/rovingTablist';
 import { setDetectedOnlyBadge } from '../lib/engineLabel';
+import { Wave3dRealToolsBar } from '../lib/wave3dRealTools';
 export { fmtSci };
 export type GalpyIntegratorKind = 'leapfrog' | 'rk4';
 
@@ -583,6 +584,7 @@ export class GalpyToolkitModal {
 
   private previouslyFocused: HTMLElement | null = null;
   private resizeObserver: ResizeObserver | null = null;
+  private realToolsBar: Wave3dRealToolsBar | null = null;
 
   constructor(opts: GalpyToolkitModalOptions = {}) {
     this.opts = opts;
@@ -621,6 +623,7 @@ export class GalpyToolkitModal {
     (firstFocusable ?? dialog).focus();
     uisfx.play('popover-open');
     void this.fetchBridgeStatus();
+    void this.realToolsBar?.refreshEnvStatus();
     void this.runSimulation();
       this._bindRovingTablists();
   }
@@ -649,6 +652,8 @@ export class GalpyToolkitModal {
     document.removeEventListener('keydown', this.onKeyDown);
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
+    this.realToolsBar?.dispose();
+    this.realToolsBar = null;
     this.backdrop.remove();
   }
 
@@ -684,13 +689,14 @@ export class GalpyToolkitModal {
             <p class="galpy-tk-sub">MWPotential2014 + Rotating Bar, Staeckel Actions (J_R, L_z, J_z), Fardal+15 Tidal Streams</p>
           </div>
           <div class="galpy-tk-actions">
-            <span id="galpy-tk-bridge-badge" class="galpy-tk-badge" aria-live="polite">Native Rust Engine</span>
+            <span id="galpy-tk-bridge-badge" class="galpy-tk-badge" aria-live="polite">Analytical Preview</span>
             <button type="button" class="galpy-tk-btn" id="galpy-tk-export-py" aria-label="Download run_galpy_gala.py">Export Python</button>
             <button type="button" class="galpy-tk-btn" id="galpy-tk-export-bib" aria-label="Copy BibTeX citations">BibTeX</button>
             <button type="button" class="galpy-tk-btn" id="galpy-tk-popout" aria-label="Pop out galpy / gala toolkit">Pop Out</button>
             <button type="button" class="galpy-tk-btn" id="galpy-tk-close" aria-label="Close galpy / gala toolkit">Close</button>
           </div>
         </header>
+        <div data-galpy-realtools-slot></div>
 
         <div class="galpy-tk-body">
           <aside class="galpy-tk-sidebar" aria-label="Galactic dynamics parameters">
@@ -837,6 +843,101 @@ export class GalpyToolkitModal {
     document.body.appendChild(backdrop);
     this.backdrop = backdrop;
     this.syncInputsFromRequest();
+    const rtSlot = this.q<HTMLElement>('[data-galpy-realtools-slot]');
+    if (rtSlot) {
+      this.realToolsBar = new Wave3dRealToolsBar({
+        toolkit: 'galpy',
+        envGroup: 'dyn',
+        upstreamLabel: 'galpy + gala',
+        acceptExtensions: ['.csv', '.tsv', '.txt', '.dat', '.ecsv', '.fits', '.fit', '.json'],
+        uploadHint: '6D Phase-Space CSV / FITS',
+        getParams: () => ({
+          preset_id: this.req.preset_id,
+          t_max_gyr: this.req.t_total_gyr,
+          n_steps: this.req.n_steps,
+          include_bar: this.req.potential.include_bar,
+          bar_omega_kms_kpc: this.req.potential.bar_pattern_speed_kms_kpc,
+          ic: {
+            x_kpc: this.req.initial.x_kpc,
+            y_kpc: this.req.initial.y_kpc,
+            z_kpc: this.req.initial.z_kpc,
+            vx_kms: this.req.initial.vx_kms,
+            vy_kms: this.req.initial.vy_kms,
+            vz_kms: this.req.initial.vz_kms,
+            r_kpc: Math.hypot(this.req.initial.x_kpc, this.req.initial.y_kpc) || 8.2,
+            vr_kms: this.req.initial.vx_kms,
+            vt_kms: this.req.initial.vy_kms,
+          },
+        }),
+        getScriptExport: () =>
+          this.result
+            ? { filename: 'run_galpy_gala.py', content: this.result.run_galpy_gala_py }
+            : null,
+        getJsonExport: (_prov, _upload, upstreamResult) =>
+          this.result || upstreamResult?.result
+            ? { filename: `galpy_${this.req.preset_id}.json`, data: this.result }
+            : null,
+        getCsvExport: (_upload, upstreamResult) => {
+          const upSamples = upstreamResult?.engine_mode === 'upstream'
+            ? (upstreamResult.result?.orbit_samples as Array<Record<string, unknown>> | undefined)
+            : undefined;
+          if (Array.isArray(upSamples) && upSamples.length > 0) {
+            return {
+              filename: `galpy_upstream_orbit_${this.req.preset_id}.csv`,
+              headers: ['t_gyr', 'x_kpc', 'y_kpc', 'r_kpc', 'z_kpc'],
+              rows: upSamples.map((pt) => [
+                Number(pt.t_gyr ?? 0),
+                Number(pt.x_kpc ?? 0),
+                Number(pt.y_kpc ?? 0),
+                Number(pt.r_kpc ?? 0),
+                Number(pt.z_kpc ?? 0),
+              ]),
+            };
+          }
+          if (!this.result) return null;
+          return {
+            filename: `galpy_orbit_${this.req.preset_id}.csv`,
+            headers: [
+              't_gyr',
+              'x_kpc',
+              'y_kpc',
+              'z_kpc',
+              'r_cyl_kpc',
+              'vx_kms',
+              'vy_kms',
+              'vz_kms',
+              'energy_kms2',
+              'lz_kpc_kms',
+            ],
+            rows: this.result.orbit.map((pt) => [
+              pt.t_gyr,
+              pt.x_kpc,
+              pt.y_kpc,
+              pt.z_kpc,
+              pt.r_cyl_kpc,
+              pt.vx_kms,
+              pt.vy_kms,
+              pt.vz_kms,
+              pt.energy_kms2,
+              pt.lz_kpc_kms,
+            ]),
+          };
+        },
+        onStatusChanged: (mode, label) => {
+          const badge = this.q('#galpy-tk-bridge-badge');
+          if (!badge) return;
+          if (mode === 'upstream') {
+            badge.className = 'galpy-tk-badge bridge-ready';
+            badge.textContent = label;
+          } else {
+            this.renderBridgeBadge();
+          }
+        },
+        onNotify: (msg, detail) => this.opts.onNotify?.(msg, detail),
+      });
+      rtSlot.appendChild(this.realToolsBar.el);
+    }
+
     this.bindEvents();
   }
 
@@ -974,17 +1075,21 @@ export class GalpyToolkitModal {
 
   private renderBridgeBadge(): void {
     const badge = this.q<HTMLSpanElement>('#galpy-tk-bridge-badge');
-    if (!badge || !this.bridgeStatus) return;
+    if (!badge) return;
+    if (this.realToolsBar?.getEngineMode() === 'upstream') {
+      return;
+    }
     const s = this.bridgeStatus;
-    if (s.external_bridge_ready) {
+    if (s?.external_bridge_ready) {
       const parts: string[] = [];
       if (s.galpy_available) parts.push(`galpy ${s.galpy_version ?? ''}`.trim());
       if (s.gala_available) parts.push(`gala ${s.gala_version ?? ''}`.trim());
       badge.className = 'galpy-tk-badge bridge-ready';
       setDetectedOnlyBadge(badge, parts.join(', '));
+      badge.textContent = `Analytical Preview (${parts.join(', ')} detected)`;
     } else {
       badge.className = 'galpy-tk-badge';
-      badge.textContent = 'Native Rust Engine (Script Bridge)';
+      badge.textContent = 'Analytical Preview';
     }
   }
 

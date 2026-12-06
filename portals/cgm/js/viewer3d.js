@@ -1946,7 +1946,7 @@ void main() {
     const v = emis ? null : velView(species); U.uVq.value = v ? v.q : 0;
     if (v) { const f = fld(boundW); U.uKind.value = 0; U.uFadeDex.value = fadeDex(boundW); U.uVolGain.value = 1;   // gain 1: the velocity LUT is already light; 1.8 clipped its hues toward white
       if (mode === "volume") U.uWWin.value.set(...f.vol_window); else { const lo = WIN_DEFAULT[boundW]?.lo ?? f.proj.vmin; U.uWWin.value.set(lo, Math.max(lo + 1, WIN_DEFAULT[boundW]?.hi ?? f.proj.vmax)); } }
-    if (s.cmap !== lastCmap) { RM.lutTex.image.data.set(lut(s.cmap)); RM.lutTex.needsUpdate = true; lastCmap = s.cmap; }
+    if (s.cmap !== lastCmap && (lastCmap !== "__studio_custom__" || !!v)) { RM.lutTex.image.data.set(lut(s.cmap)); RM.lutTex.needsUpdate = true; lastCmap = s.cmap; }
     applyTfMode(); legend(); aria(); render(); }
   /* ---- tf3d: transfer-function volume mode ----
      uTF = tf.js buildTF(state, colour map, state.win) (256 values x 64 gradient rows); the other uniforms from tfUniforms.
@@ -2117,12 +2117,12 @@ void main() {
       const v = velView(species), s = fieldTf(species), names = v.signed ? VEL_NAMES.signed : VEL_NAMES.unsigned;
       if (o.W !== undefined && o.W !== null && Number.isFinite(+o.W)) s.W = Math.min(Math.max(+o.W, VEL_WMIN), Math.max(VEL_WMIN, VELI.V));
       if (o.opacity !== undefined && o.opacity !== null && Number.isFinite(+o.opacity)) s.opacity = Math.min(Math.max(+o.opacity, 0), 1);
-      if (o.cmap && names.includes(o.cmap)) s.cmap = o.cmap;
+      if (o.cmap && names.includes(o.cmap)) { if (o.cmap !== s.cmap && lastCmap === "__studio_custom__") lastCmap = null; s.cmap = o.cmap; }
       s.lo = v.signed ? -s.W : 0; s.hi = s.W; syncTfInputs(); applyTf(); return; }
     const s = fieldTf(species), [a, b] = winRange(species);
     for (const k of ["lo", "hi", "opacity"]) if (o[k] !== undefined && o[k] !== null && Number.isFinite(+o[k])) s[k] = +o[k];
     s.lo = Math.min(Math.max(s.lo, a), b); s.hi = Math.min(Math.max(s.hi, a), b); s.opacity = Math.min(Math.max(s.opacity, 0), 1);
-    if (o.cmap && CMAPS.includes(o.cmap)) s.cmap = o.cmap; if (s.lo > s.hi) [s.lo, s.hi] = [s.hi, s.lo];
+    if (o.cmap && CMAPS.includes(o.cmap)) { if (o.cmap !== s.cmap && lastCmap === "__studio_custom__") lastCmap = null; s.cmap = o.cmap; } if (s.lo > s.hi) [s.lo, s.hi] = [s.hi, s.lo];
     const minSpan = Math.min(0.05, Math.max(0, b - a));
     if (minSpan > 0 && s.hi - s.lo < minSpan) { s.hi = Math.min(b, s.lo + minSpan); if (s.hi - s.lo < minSpan) s.lo = Math.max(a, s.hi - minSpan); }
     /* tf3d: in volume mode the low / high window also moves the TF ramp (Default ramp, Clouds), so they keep working */
@@ -3548,18 +3548,12 @@ void main() {
   }
 
   /* ---- Render Studio Pro Controls Engine Bridge ---- */
-  const EXTRA_STUDIO_LUTS = {
-    plasma: [[13, 8, 135], [126, 3, 168], [204, 71, 120], [248, 149, 64], [240, 249, 33]],
-    turbo: [[48, 18, 59], [40, 187, 236], [162, 252, 60], [251, 128, 34], [122, 4, 3]],
-    "ice-fire": [[6, 24, 56], [29, 120, 200], [229, 238, 245], [235, 122, 40], [110, 16, 8]],
-  };
   let turntableSweepOn = false;
   let turntablePhase = 0;
 
   function buildStudioLutBytes(cmapId, gammaVal, scaleMode, isoEnabled, isoThreshold) {
     const out = new Uint8Array(256 * 4);
-    const stops = EXTRA_STUDIO_LUTS[cmapId];
-    const base = stops ? null : lut(cmapId === "ice-fire" ? "tng_ice" : cmapId, 256);
+    const base = lut(cmapId, 256);
     const g = Math.max(0.25, Math.min(3.5, Number(gammaVal) || 1.0));
     const isLin = scaleMode === "linear";
     const isoOn = Boolean(isoEnabled);
@@ -3568,18 +3562,8 @@ void main() {
       let t = i / 255;
       if (isLin) t = Math.pow(t, 0.72);
       t = Math.max(0, Math.min(1, Math.pow(t, 1 / g)));
-      let r = 0, gr = 0, b = 0;
-      if (stops) {
-        const pos = t * (stops.length - 1);
-        const idx = Math.min(stops.length - 2, Math.floor(pos));
-        const frac = pos - idx;
-        r = stops[idx][0] + (stops[idx + 1][0] - stops[idx][0]) * frac;
-        gr = stops[idx][1] + (stops[idx + 1][1] - stops[idx][1]) * frac;
-        b = stops[idx][2] + (stops[idx + 1][2] - stops[idx][2]) * frac;
-      } else {
-        const src = Math.min(255, Math.round(t * 255)) * 4;
-        r = base[src]; gr = base[src + 1]; b = base[src + 2];
-      }
+      const src = Math.min(255, Math.round(t * 255)) * 4;
+      let r = base[src], gr = base[src + 1], b = base[src + 2];
       if (isoOn) {
         const dist = (i / 255) - isoT;
         const band = Math.exp(-(dist * dist) / (2 * 0.032 * 0.032));
@@ -3751,21 +3735,25 @@ void main() {
         if (volLo !== undefined) tfPatch.lo = volLo;
         if (volHi !== undefined) tfPatch.hi = volHi;
       }
+      const resolvedCmap = typeof v.colormap === "string" ? v.colormap : "inferno";
       if (typeof v.colormap === "string" && CMAPS.includes(v.colormap)) tfPatch.cmap = v.colormap;
       if (Object.keys(tfPatch).length > 0) setTransfer(tfPatch);
       if (v.quality === "draft") studioQualitySpv = 0.65;
       else if (v.quality === "ultra") studioQualitySpv = 2.2;
       else if (v.quality === "balanced") studioQualitySpv = null;
       if (studioQualitySpv !== null && U.uSpv) U.uSpv.value = studioQualitySpv;
-      const needsCustomLut =
-        (typeof v.colormap === "string" && v.colormap !== "inferno") ||
+      const hasCustomTransform =
         Math.abs((v.gamma ?? 1.0) - 1.0) > 1e-3 ||
         (v.scaleMode ?? "log") !== "log" ||
         Boolean(v.isoEnabled) ||
+        !CMAPS.includes(resolvedCmap);
+      const needsCustomLut =
+        hasCustomTransform ||
+        resolvedCmap !== "inferno" ||
         lastCmap === "__studio_custom__";
       if (needsCustomLut) {
         const lutBytes = buildStudioLutBytes(
-          typeof v.colormap === "string" ? v.colormap : "inferno",
+          resolvedCmap,
           v.gamma ?? 1.0,
           v.scaleMode ?? "log",
           v.isoEnabled ?? false,
@@ -3773,7 +3761,7 @@ void main() {
         );
         RM.lutTex.image.data.set(lutBytes);
         RM.lutTex.needsUpdate = true;
-        lastCmap = "__studio_custom__";
+        lastCmap = hasCustomTransform ? "__studio_custom__" : resolvedCmap;
       }
       if (studioTf2d?.enabled) applyStudioTf2dUniforms();
       else if (U.uShade) U.uShade.value = v.isoEnabled ? 0.55 : 0.0;
