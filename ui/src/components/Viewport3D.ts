@@ -1,9 +1,11 @@
 import {
+  API_BASE,
   fetchHostedCatalog,
   selectHostedSightlineEntry,
   toServerAssetUrl,
   type HostedSightlineEntry,
 } from '../api/coreClient';
+import { resolveViewportExpectedOrigin } from '../lib/mainLifecycleGuards';
 import { hasHostedVizPack } from '../lib/hostedVizCube';
 import { isIon2DField } from '../lib/fitsWorkspaceSync';
 import { customRaySupport, validateCustomRay, type CustomRayRequest } from '../lib/customRays';
@@ -1121,6 +1123,12 @@ export class Viewport3D {
       ) {
         this.post(settingsStore.getIframeSyncPayload());
       }
+      if (changed.has('defaultCameraProjection')) {
+        const mode: ProjectionMode =
+          _settings.defaultCameraProjection === 'orthographic' ? 'ortho' : 'persp';
+        this.pendingProjection = this.iframeReady ? null : { mode };
+        this.post({ type: 'cgs:set-projection', mode });
+      }
     });
   }
 
@@ -1638,9 +1646,18 @@ export class Viewport3D {
     }, RAPID_SWITCH_DEBOUNCE_MS);
   }
 
+  private resolveIframeTargetOrigin(): string {
+    const hostOrigin =
+      typeof window !== 'undefined' && window.location ? window.location.origin : '';
+    const iframeSrc = this.iframe?.getAttribute?.('src') ?? this.iframe?.src;
+    return resolveViewportExpectedOrigin(hostOrigin, iframeSrc, API_BASE);
+  }
+
   private postRaw(payload: Record<string, unknown>): void {
     try {
-      this.iframe?.contentWindow?.postMessage(payload, '*');
+      const targetOrigin = this.resolveIframeTargetOrigin();
+      const safeOrigin = targetOrigin && targetOrigin !== 'null' ? targetOrigin : '/';
+      this.iframe?.contentWindow?.postMessage(payload, safeOrigin);
     } catch {
       // ignore cross-frame race during reload
     }
@@ -1736,6 +1753,11 @@ export class Viewport3D {
       const proj = this.pendingProjection;
       this.pendingProjection = null;
       this.post({ type: 'cgs:set-projection', mode: proj.mode, fov: proj.fov });
+    } else if (
+      !this.pendingStudioCamera?.projection &&
+      settingsStore.get().defaultCameraProjection === 'orthographic'
+    ) {
+      this.post({ type: 'cgs:set-projection', mode: 'ortho' });
     }
     if (this.pendingFov !== null) {
       const fov = this.pendingFov;
@@ -2292,6 +2314,22 @@ export class Viewport3D {
 
   private handleMessage(ev: MessageEvent): void {
     if (!this.iframe || ev.source !== this.iframe.contentWindow) return;
+    const expectedOrigin = this.resolveIframeTargetOrigin();
+    if (typeof ev.origin === 'string' && ev.origin.length > 0) {
+      if (expectedOrigin && expectedOrigin !== 'null') {
+        if (ev.origin !== expectedOrigin) return;
+      } else if (ev.origin !== 'null') {
+        return;
+      }
+    } else if (
+      typeof window !== 'undefined' &&
+      typeof window.MessageEvent === 'function' &&
+      ev instanceof window.MessageEvent &&
+      expectedOrigin &&
+      expectedOrigin !== 'null'
+    ) {
+      return;
+    }
     const msg = ev.data;
     if (!msg || typeof msg !== 'object') return;
 

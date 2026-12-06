@@ -691,6 +691,36 @@ struct InterpCoords4D {
     f_t: f64,
 }
 
+#[inline]
+fn is_valid_physical_gas_state(n_h_cm3: f64, temp_k: f64) -> bool {
+    n_h_cm3.is_finite() && n_h_cm3 > 0.0 && temp_k.is_finite() && temp_k > 0.0
+}
+
+#[inline]
+fn sanitize_metallicity_zsun(metallicity_zsun: f64) -> f64 {
+    if metallicity_zsun.is_finite() {
+        metallicity_zsun.max(0.0)
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+fn round6(v: f64) -> f64 {
+    let r = (v * 1_000_000.0).round() / 1_000_000.0;
+    if r == 0.0 {
+        0.0
+    } else {
+        r
+    }
+}
+
+fn embedded_axis(min: f64, max: f64, len: usize) -> Vec<f64> {
+    (0..len)
+        .map(|i| round6(min + (max - min) * (i as f64) / ((len - 1) as f64)))
+        .collect()
+}
+
 impl InterpCoords4D {
     #[inline]
     fn redshift_coords(redshift: f64) -> (usize, f64) {
@@ -713,11 +743,19 @@ impl InterpCoords4D {
     }
 
     #[inline]
-    fn from_physical(n_h_cm3: f64, temp_k: f64, metallicity_zsun: f64, redshift: f64) -> Self {
+    fn from_physical(n_h_cm3: f64, temp_k: f64, metallicity_zsun: f64, redshift: f64) -> Option<Self> {
+        if !is_valid_physical_gas_state(n_h_cm3, temp_k) {
+            return None;
+        }
         let log_nh = n_h_cm3.max(1e-12).log10().clamp(NH_MIN, NH_MAX);
-        let log_z = metallicity_zsun.max(1e-6).log10().clamp(Z_MIN, Z_MAX);
+        let z_pos = sanitize_metallicity_zsun(metallicity_zsun);
+        let log_z = if z_pos > 0.0 {
+            z_pos.max(1e-6).log10().clamp(Z_MIN, Z_MAX)
+        } else {
+            Z_MIN
+        };
         let log_t = temp_k.max(10.0).log10().clamp(T_MIN, T_MAX);
-        Self::from_log(log_nh, log_z, log_t, redshift)
+        Some(Self::from_log(log_nh, log_z, log_t, redshift))
     }
 
     #[inline]
@@ -890,6 +928,7 @@ fn eval_fraction_model(
 }
 
 /// Exact CLOUDY c17.03 4D quadrilinear ionization fraction `f_ion(n_H, T, Z, z)` in `[0, 1]`.
+/// Returns `0.0` for non-finite or non-positive `n_H` or `T`.
 #[inline]
 pub fn ion_fraction_cloudy(
     ion: IonId,
@@ -898,11 +937,14 @@ pub fn ion_fraction_cloudy(
     metallicity_zsun: f64,
     redshift: f64,
 ) -> f64 {
-    let coords = InterpCoords4D::from_physical(n_h_cm3, temp_k, metallicity_zsun, redshift);
+    let Some(coords) = InterpCoords4D::from_physical(n_h_cm3, temp_k, metallicity_zsun, redshift) else {
+        return 0.0;
+    };
     coords.eval_fraction(ion.index())
 }
 
 /// Ionization fraction `f_ion(n_H, T, Z, z)` in `[0, 1]` using the specified [`IonizationModel`].
+/// Returns `0.0` for non-finite or non-positive `n_H` or `T`.
 ///
 /// For [`IonizationModel::Cloudy17Fg11`], this is 100% bit-exact with [`ion_fraction_cloudy`].
 #[inline]
@@ -919,8 +961,10 @@ pub fn ion_fraction_cloudy_with_model(
             ion_fraction_cloudy(ion, n_h_cm3, temp_k, metallicity_zsun, redshift)
         }
         IonizationModel::Cloudy23Fg20 => {
-            InterpCoords4D::from_physical(n_h_cm3, temp_k, metallicity_zsun, redshift)
-                .eval_fraction_in(model.lut(), ion.index())
+            let Some(coords) = InterpCoords4D::from_physical(n_h_cm3, temp_k, metallicity_zsun, redshift) else {
+                return 0.0;
+            };
+            coords.eval_fraction_in(model.lut(), ion.index())
         }
     }
 }
@@ -1086,7 +1130,14 @@ impl FixedRedshiftCloudyLut {
         (i_z0, f_z, i_t0, f_t)
     }
 
+    /// Return `true` if `ion` was included when this fixed-redshift LUT slice was constructed.
+    #[inline]
+    pub fn contains(&self, ion: IonId) -> bool {
+        self.ion_offsets[ion.index()] != usize::MAX
+    }
+
     /// Evaluate `log10(f_ion)` clamped to `[LOGF_MIN, LOGF_MAX]` using 8-corner trilinear interpolation.
+    /// Returns `LOGF_MIN` if `ion` was not included in this pre-sliced LUT.
     #[inline]
     pub fn log10_ion_fraction_clamped(
         &self,
@@ -1096,7 +1147,9 @@ impl FixedRedshiftCloudyLut {
         log_t: f64,
     ) -> f64 {
         let offset = self.ion_offsets[ion.index()];
-        debug_assert!(offset != usize::MAX, "ion {:?} was not included in FixedRedshiftCloudyLut", ion);
+        if offset == usize::MAX {
+            return LOGF_MIN;
+        }
 
         let log_nh_safe = if log_nh.is_finite() { log_nh } else { NH_MIN };
         let log_t_safe = if log_t.is_finite() { log_t } else { T_MIN };
@@ -1129,6 +1182,7 @@ impl FixedRedshiftCloudyLut {
     }
 
     /// Evaluate ion number density `n_ion [cm^-3]` using the pre-sliced 3D LUT.
+    /// Returns `0.0` for non-finite/non-positive `n_H` or `T`, or if `ion` was not sliced.
     #[inline]
     pub fn ion_number_density(
         &self,
@@ -1137,25 +1191,26 @@ impl FixedRedshiftCloudyLut {
         temp_k: f64,
         metallicity_zsun: f64,
     ) -> f64 {
-        let nh_pos = n_h_cm3.max(0.0);
-        if nh_pos == 0.0 {
+        if !is_valid_physical_gas_state(n_h_cm3, temp_k) {
             return 0.0;
         }
         let spec = ion.spec();
-        let log_nh = nh_pos.max(1e-12).log10().clamp(NH_MIN, NH_MAX);
-        let log_z = metallicity_zsun.max(1e-6).log10().clamp(Z_MIN, Z_MAX);
+        let z_pos = sanitize_metallicity_zsun(metallicity_zsun);
+        let log_nh = n_h_cm3.max(1e-12).log10().clamp(NH_MIN, NH_MAX);
+        let log_z = if z_pos > 0.0 {
+            z_pos.max(1e-6).log10().clamp(Z_MIN, Z_MAX)
+        } else {
+            Z_MIN
+        };
         let log_t = temp_k.max(10.0).log10().clamp(T_MIN, T_MAX);
         let f_ion = self.ion_fraction_from_log(ion, log_nh, log_z, log_t);
-        let z_factor = if spec.scales_with_z {
-            metallicity_zsun.max(0.0)
-        } else {
-            1.0
-        };
-        nh_pos * spec.solar_abundance * z_factor * f_ion
+        let z_factor = if spec.scales_with_z { z_pos } else { 1.0 };
+        n_h_cm3 * spec.solar_abundance * z_factor * f_ion
     }
 
     /// Evaluate a fixed-size batch of `N` ion number densities `[cm^-3]` at identical `(n_H, T, Z)`,
     /// computing `log10` and trilinear grid coordinates once per cell.
+    /// Returns `0.0` for non-finite/non-positive `n_H` or `T`, or for any ion not included in the slice.
     #[inline]
     pub fn ion_number_densities<const N: usize>(
         &self,
@@ -1165,13 +1220,16 @@ impl FixedRedshiftCloudyLut {
         metallicity_zsun: f64,
     ) -> [f64; N] {
         let mut out = [0.0_f64; N];
-        let nh_pos = n_h_cm3.max(0.0);
-        if nh_pos == 0.0 {
+        if !is_valid_physical_gas_state(n_h_cm3, temp_k) {
             return out;
         }
-        let z_pos = metallicity_zsun.max(0.0);
-        let log_nh = nh_pos.max(1e-12).log10().clamp(NH_MIN, NH_MAX);
-        let log_z = metallicity_zsun.max(1e-6).log10().clamp(Z_MIN, Z_MAX);
+        let z_pos = sanitize_metallicity_zsun(metallicity_zsun);
+        let log_nh = n_h_cm3.max(1e-12).log10().clamp(NH_MIN, NH_MAX);
+        let log_z = if z_pos > 0.0 {
+            z_pos.max(1e-6).log10().clamp(Z_MIN, Z_MAX)
+        } else {
+            Z_MIN
+        };
         let log_t = temp_k.max(10.0).log10().clamp(T_MIN, T_MAX);
         let (i_z0, f_z, i_t0, f_t) = Self::zt_axis_coords(log_z, log_t);
         let zt_off = i_z0 * Self::Z_STRIDE + i_t0;
@@ -1180,17 +1238,15 @@ impl FixedRedshiftCloudyLut {
         let base_rel = i_nh0 * Self::NH_STRIDE + zt_off;
         for (k, &ion) in ions.iter().enumerate() {
             let offset = self.ion_offsets[ion.index()];
-            debug_assert!(
-                offset != usize::MAX,
-                "ion {:?} was not included in FixedRedshiftCloudyLut",
-                ion
-            );
+            if offset == usize::MAX {
+                continue;
+            }
             let log_f = self.trilinear_at_rel(offset, base_rel, f_nh, f_z, f_t);
             if log_f > LOGF_MIN + 1e-12 {
                 let spec = ion.spec();
                 let f_ion = (log_f * std::f64::consts::LN_10).exp().clamp(0.0, 1.0);
                 let z_factor = if spec.scales_with_z { z_pos } else { 1.0 };
-                out[k] = nh_pos * spec.solar_abundance * z_factor * f_ion;
+                out[k] = n_h_cm3 * spec.solar_abundance * z_factor * f_ion;
             }
         }
         out
@@ -1242,6 +1298,7 @@ pub fn ion_fraction_with_model(
 }
 
 /// Ion number density n_ion [cm^-3] given (n_H [cm^-3], T [K], Z [Zsun], redshift).
+/// Returns `0.0` for non-finite or non-positive `n_H` or `T`.
 #[inline]
 pub fn ion_number_density(
     ion: IonId,
@@ -1250,17 +1307,21 @@ pub fn ion_number_density(
     metallicity_zsun: f64,
     redshift: f64,
 ) -> f64 {
+    if !is_valid_physical_gas_state(n_h_cm3, temp_k) {
+        return 0.0;
+    }
     let spec = ion.spec();
     let f_ion = ion_fraction_cloudy(ion, n_h_cm3, temp_k, metallicity_zsun, redshift);
     let z_factor = if spec.scales_with_z {
-        metallicity_zsun.max(0.0)
+        sanitize_metallicity_zsun(metallicity_zsun)
     } else {
         1.0
     };
-    n_h_cm3.max(0.0) * spec.solar_abundance * z_factor * f_ion
+    n_h_cm3 * spec.solar_abundance * z_factor * f_ion
 }
 
 /// Ion number density n_ion [cm^-3] under the specified [`IonizationModel`].
+/// Returns `0.0` for non-finite or non-positive `n_H` or `T`.
 #[inline]
 pub fn ion_number_density_with_model(
     ion: IonId,
@@ -1270,14 +1331,17 @@ pub fn ion_number_density_with_model(
     redshift: f64,
     model: IonizationModel,
 ) -> f64 {
+    if !is_valid_physical_gas_state(n_h_cm3, temp_k) {
+        return 0.0;
+    }
     let spec = ion.spec();
     let f_ion = ion_fraction_cloudy_with_model(ion, n_h_cm3, temp_k, metallicity_zsun, redshift, model);
     let z_factor = if spec.scales_with_z {
-        metallicity_zsun.max(0.0)
+        sanitize_metallicity_zsun(metallicity_zsun)
     } else {
         1.0
     };
-    n_h_cm3.max(0.0) * spec.solar_abundance * z_factor * f_ion
+    n_h_cm3 * spec.solar_abundance * z_factor * f_ion
 }
 
 /// Compute all 16 ion number densities [cm^-3] in one pass using exact 4D CLOUDY interpolation.
@@ -1300,16 +1364,14 @@ fn all_16_ion_densities_lut(
     redshift: f64,
 ) -> [f64; NUM_IONS] {
     let mut out = [0.0_f64; NUM_IONS];
-    let nh_pos = n_h_cm3.max(0.0);
-    if nh_pos == 0.0 {
+    let Some(coords) = InterpCoords4D::from_physical(n_h_cm3, temp_k, metallicity_zsun, redshift) else {
         return out;
-    }
-    let z_pos = metallicity_zsun.max(0.0);
-    let coords = InterpCoords4D::from_physical(nh_pos, temp_k, metallicity_zsun, redshift);
+    };
+    let z_pos = sanitize_metallicity_zsun(metallicity_zsun);
     for (idx, spec) in ION_SPECS.iter().enumerate() {
         let f_ion = coords.eval_fraction_in(lut, idx);
         let z_factor = if spec.scales_with_z { z_pos } else { 1.0 };
-        out[idx] = nh_pos * spec.solar_abundance * z_factor * f_ion;
+        out[idx] = n_h_cm3 * spec.solar_abundance * z_factor * f_ion;
     }
     out
 }
@@ -1368,11 +1430,10 @@ pub fn all_16_ion_densities_with_elements(
     let Some(el) = elements else {
         return out;
     };
-    let nh_pos = n_h_cm3.max(0.0);
-    if nh_pos == 0.0 {
+    if !is_valid_physical_gas_state(n_h_cm3, temp_k) {
         return out;
     }
-    let z_pos = metallicity_zsun.max(0.0);
+    let z_pos = sanitize_metallicity_zsun(metallicity_zsun);
     for (idx, spec) in ION_SPECS.iter().enumerate() {
         let Some(n_x_over_n_h) = tracked_number_ratio(spec.id, x_h_mass_frac, el) else {
             continue;
@@ -1382,13 +1443,13 @@ pub fn all_16_ion_densities_with_elements(
         } else {
             let f_ion = ion_fraction_cloudy_with_model(
                 spec.id,
-                nh_pos,
+                n_h_cm3,
                 temp_k,
                 metallicity_zsun,
                 redshift,
                 model,
             );
-            out[idx] = nh_pos * n_x_over_n_h * f_ion;
+            out[idx] = n_h_cm3 * n_x_over_n_h * f_ion;
         }
     }
     out
@@ -1503,13 +1564,8 @@ pub fn ion_fraction_slice_with_model(
         0.0
     };
 
-    let round6 = |v: f64| (v * 1_000_000.0).round() / 1_000_000.0;
-    let log_nh_axis: Vec<f64> = (0..NH_LEN)
-        .map(|i| round6(NH_MIN + (NH_MAX - NH_MIN) * (i as f64) / ((NH_LEN - 1) as f64)))
-        .collect();
-    let log_t_axis: Vec<f64> = (0..T_LEN)
-        .map(|i| round6(T_MIN + (T_MAX - T_MIN) * (i as f64) / ((T_LEN - 1) as f64)))
-        .collect();
+    let log_nh_axis = embedded_axis(NH_MIN, NH_MAX, NH_LEN);
+    let log_t_axis = embedded_axis(T_MIN, T_MAX, T_LEN);
 
     let mut grid = Vec::with_capacity(T_LEN);
     let mut f_max = 0.0_f64;
@@ -1688,22 +1744,12 @@ pub fn compute_cloudy_ion_ratio_with_model(
         -0.5
     };
 
-    let round6 = |v: f64| {
-        let r = (v * 1_000_000.0).round() / 1_000_000.0;
-        if r == 0.0 { 0.0 } else { r }
-    };
-
-    let mut log_nh_axis = [0.0_f64; NH_LEN];
+    let log_nh_axis = embedded_axis(NH_MIN, NH_MAX, NH_LEN);
     let mut nh_coords = [(0usize, 0.0_f64); NH_LEN];
-    for i in 0..NH_LEN {
-        let log_nh = round6(NH_MIN + (NH_MAX - NH_MIN) * (i as f64) / ((NH_LEN - 1) as f64));
-        log_nh_axis[i] = log_nh;
+    for (i, &log_nh) in log_nh_axis.iter().enumerate() {
         nh_coords[i] = FixedRedshiftCloudyLut::nh_axis_coords(log_nh);
     }
-    let mut log_t_axis = [0.0_f64; T_LEN];
-    for (i, slot) in log_t_axis.iter_mut().enumerate() {
-        *slot = round6(T_MIN + (T_MAX - T_MIN) * (i as f64) / ((T_LEN - 1) as f64));
-    }
+    let log_t_axis = embedded_axis(T_MIN, T_MAX, T_LEN);
 
     let z_scale = 10.0_f64.powf(log_z_eff);
     let abund_num = num_spec.solar_abundance * if num_spec.scales_with_z { z_scale } else { 1.0 };
@@ -1927,22 +1973,44 @@ pub struct IonFractionPoint {
     pub log_f_ion: f64,
 }
 
-/// Exact 16-ion CLOUDY c17.03 ionization fraction vector at `(log10 nH, log10 T, z)`.
+/// Exact 16-ion CLOUDY ionization fraction vector at `(log10 nH, log10 T, log10 Z/Zsun, z)`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CloudyIonFractionsResponse {
     pub log_nh: f64,
     pub log_t: f64,
+    #[serde(default)]
+    pub log_z: f64,
     pub z: f64,
+    #[serde(default = "default_model_id")]
+    pub model: String,
+    #[serde(default = "default_model_label")]
+    pub model_label: String,
+    #[serde(default = "default_model_provenance")]
+    pub provenance: String,
     pub fractions: Vec<IonFractionPoint>,
 }
 
 /// Evaluate all 16 CLOUDY c17.03 ionization fractions at `(log10 nH, log10 T, z)` (at solar
-/// metallicity `log10 Z/Z_sun = 0.0`) via exact trilinear interpolation over `(z, log10 nH, log10 T)`
-/// from the embedded `cloudy_ions_16.bin` lookup table.
+/// metallicity `log10 Z/Z_sun = 0.0`) via exact quadrilinear interpolation from the embedded
+/// `cloudy_ions_16.bin` lookup table.
+///
+/// Backward-compatible wrapper around [`evaluate_all_ion_fractions_with_model`].
+pub fn evaluate_all_ion_fractions(log_nh: f64, log_t: f64, z: f64) -> CloudyIonFractionsResponse {
+    evaluate_all_ion_fractions_with_model(log_nh, log_t, 0.0, z, IonizationModel::Cloudy17Fg11)
+}
+
+/// Evaluate all 16 CLOUDY ionization fractions at `(log10 nH, log10 T, log10 Z/Z_sun, z)` under
+/// the specified [`IonizationModel`] via exact 4D quadrilinear interpolation.
 ///
 /// Out-of-bounds coordinates are gracefully clamped to valid table limits
-/// (`log_nh in [-7, +4]`, `log_t in [3, 9]`, `z in [0, 3]`).
-pub fn evaluate_all_ion_fractions(log_nh: f64, log_t: f64, z: f64) -> CloudyIonFractionsResponse {
+/// (`log_nh in [-7, +4]`, `log_t in [3, 9]`, `log_z in [-3, +1]`, `z in [0, 3]`).
+pub fn evaluate_all_ion_fractions_with_model(
+    log_nh: f64,
+    log_t: f64,
+    log_z_sun: f64,
+    z: f64,
+    model: IonizationModel,
+) -> CloudyIonFractionsResponse {
     let log_nh_eff = if log_nh.is_finite() {
         log_nh.clamp(NH_MIN, NH_MAX)
     } else {
@@ -1953,17 +2021,23 @@ pub fn evaluate_all_ion_fractions(log_nh: f64, log_t: f64, z: f64) -> CloudyIonF
     } else {
         T_MIN
     };
+    let log_z_eff = if log_z_sun.is_finite() {
+        log_z_sun.clamp(Z_MIN, Z_MAX)
+    } else {
+        0.0
+    };
     let z_eff = if z.is_finite() {
         z.clamp(REDSHIFT_GRID[0], REDSHIFT_GRID[Z_RED_LEN - 1])
     } else {
         0.0
     };
 
-    let coords = InterpCoords4D::from_log(log_nh_eff, 0.0, log_t_eff, z_eff);
+    let coords = InterpCoords4D::from_log(log_nh_eff, log_z_eff, log_t_eff, z_eff);
+    let lut = model.lut();
     let mut fractions = Vec::with_capacity(NUM_IONS);
 
     for (idx, spec) in ION_SPECS.iter().enumerate() {
-        let (f_ion, log_f_ion) = match coords.eval_log10_fraction(idx) {
+        let (f_ion, log_f_ion) = match coords.eval_log10_fraction_in(lut, idx) {
             None => (0.0, LOGF_MIN),
             Some(log_f) if log_f <= LOGF_MIN + 1e-12 => (0.0, LOGF_MIN),
             Some(log_f) => {
@@ -1981,7 +2055,11 @@ pub fn evaluate_all_ion_fractions(log_nh: f64, log_t: f64, z: f64) -> CloudyIonF
     CloudyIonFractionsResponse {
         log_nh: log_nh_eff,
         log_t: log_t_eff,
+        log_z: log_z_eff,
         z: z_eff,
+        model: model.id().to_string(),
+        model_label: model.label().to_string(),
+        provenance: model.provenance().to_string(),
         fractions,
     }
 }
@@ -2131,15 +2209,9 @@ impl ExternalCloudyGridTable {
     /// external `grid_ions.hdf5` / binary table is configured.
     pub fn from_embedded_fallback(model: IonizationModel) -> Self {
         let redshifts = REDSHIFT_GRID.to_vec();
-        let log_nh: Vec<f64> = (0..NH_LEN)
-            .map(|i| NH_MIN + (NH_MAX - NH_MIN) * (i as f64) / ((NH_LEN - 1) as f64))
-            .collect();
-        let log_z: Vec<f64> = (0..Z_LEN)
-            .map(|i| Z_MIN + (Z_MAX - Z_MIN) * (i as f64) / ((Z_LEN - 1) as f64))
-            .collect();
-        let log_t: Vec<f64> = (0..T_LEN)
-            .map(|i| T_MIN + (T_MAX - T_MIN) * (i as f64) / ((T_LEN - 1) as f64))
-            .collect();
+        let log_nh = embedded_axis(NH_MIN, NH_MAX, NH_LEN);
+        let log_z = embedded_axis(Z_MIN, Z_MAX, Z_LEN);
+        let log_t = embedded_axis(T_MIN, T_MAX, T_LEN);
 
         let total = NUM_IONS * Z_RED_LEN * NH_LEN * Z_LEN * T_LEN;
         let mut log10_fractions = Vec::with_capacity(total);
@@ -2723,12 +2795,20 @@ buf.write(np.ascontiguousarray(log_t, dtype="<f8").tobytes())
 buf.write(np.ascontiguousarray(out, dtype="<f8").tobytes())
 "#;
 
-    let output = std::process::Command::new("python3")
+    let python = crate::snapshot::resolve_python_executable();
+    let mut cmd = std::process::Command::new(&python);
+    cmd.env("PYTHONDONTWRITEBYTECODE", "1")
         .arg("-c")
         .arg(PY_SCRIPT)
-        .arg(path)
-        .output()
-        .map_err(|e| format!("Failed to invoke python3 HDF5 reader for CLOUDY grid: {e}"))?;
+        .arg(path);
+
+    let output = run_bounded_command_capture(
+        &mut cmd,
+        std::time::Duration::from_secs(EXTERNAL_CLOUDY_PY_TIMEOUT_SECS),
+        EXTERNAL_CLOUDY_PY_MAX_STDOUT_BYTES,
+        EXTERNAL_CLOUDY_PY_MAX_STDERR_BYTES,
+    )
+    .map_err(|e| format!("Failed to invoke Python HDF5 reader ('{python}') for CLOUDY grid: {e}"))?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -2740,6 +2820,139 @@ buf.write(np.ascontiguousarray(out, dtype="<f8").tobytes())
     }
 
     ExternalCloudyGridTable::from_binary_bytes(&output.stdout, source_path)
+}
+
+const EXTERNAL_CLOUDY_PY_TIMEOUT_SECS: u64 = 60;
+const EXTERNAL_CLOUDY_PY_MAX_STDOUT_BYTES: usize = 64 * 1024 * 1024;
+const EXTERNAL_CLOUDY_PY_MAX_STDERR_BYTES: usize = 64 * 1024;
+
+/// Run a child process with an explicit wall-clock timeout and strict byte caps on captured
+/// `stdout` and `stderr`, terminating and reaping the child if either limit is exceeded.
+fn run_bounded_command_capture(
+    cmd: &mut std::process::Command,
+    timeout: std::time::Duration,
+    max_stdout_bytes: usize,
+    max_stderr_bytes: usize,
+) -> Result<std::process::Output, String> {
+    use std::io::Read;
+    use std::process::Stdio;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|e| format!("failed to spawn subprocess: {e}"))?;
+
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| "failed to capture subprocess stdout".to_string())?;
+    let stderr_pipe = child
+        .stderr
+        .take()
+        .ok_or_else(|| "failed to capture subprocess stderr".to_string())?;
+
+    let stdout_exceeded = Arc::new(AtomicBool::new(false));
+    let stdout_exceeded_reader = Arc::clone(&stdout_exceeded);
+
+    let stdout_handle = std::thread::spawn(move || -> Vec<u8> {
+        let mut reader = stdout_pipe;
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    if buf.len().saturating_add(n) > max_stdout_bytes {
+                        stdout_exceeded_reader.store(true, Ordering::Release);
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        buf
+    });
+
+    let stderr_handle = std::thread::spawn(move || -> Vec<u8> {
+        let mut reader = stderr_pipe;
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            match reader.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let remaining = max_stderr_bytes.saturating_sub(buf.len());
+                    if remaining > 0 {
+                        buf.extend_from_slice(&chunk[..n.min(remaining)]);
+                    }
+                    // Continue draining stderr to avoid blocking the child if stderr is chatty,
+                    // without retaining more than max_stderr_bytes.
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(_) => break,
+            }
+        }
+        buf
+    });
+
+    let start = std::time::Instant::now();
+    let status = loop {
+        if stdout_exceeded.load(Ordering::Acquire) {
+            let _ = child.kill();
+            let _ = child.wait();
+            let _ = stdout_handle.join();
+            let _ = stderr_handle.join();
+            return Err(format!(
+                "subprocess stdout exceeded {max_stdout_bytes} byte limit"
+            ));
+        }
+
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if start.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = stdout_handle.join();
+                    let _ = stderr_handle.join();
+                    return Err(format!(
+                        "subprocess timed out after {:.2}s",
+                        timeout.as_secs_f64()
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
+                return Err(format!("failed waiting on subprocess: {e}"));
+            }
+        }
+    };
+
+    let stdout = stdout_handle.join().unwrap_or_default();
+    let stderr = stderr_handle.join().unwrap_or_default();
+
+    if stdout_exceeded.load(Ordering::Acquire) {
+        return Err(format!(
+            "subprocess stdout exceeded {max_stdout_bytes} byte limit"
+        ));
+    }
+
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
 }
 
 // ============================================================================
@@ -5213,5 +5426,248 @@ with h5py.File(out_path, "w") as hf:
                 }
             }
         }
+    }
+
+    #[test]
+    fn test_issue1761_nan_and_nonpositive_physical_inputs_return_zero() {
+        let fallback_c17 = ExternalCloudyGridTable::from_embedded_fallback(IonizationModel::Cloudy17Fg11);
+        let fallback_c23 = ExternalCloudyGridTable::from_embedded_fallback(IonizationModel::Cloudy23Fg20);
+        let lut_c17 = FixedRedshiftCloudyLut::new(0.0, IonizationModel::Cloudy17Fg11, &ALL_IONS);
+        let lut_c23 = FixedRedshiftCloudyLut::new(0.0, IonizationModel::Cloudy23Fg20, &ALL_IONS);
+
+        let invalid_states = [
+            (f64::NAN, f64::NAN, f64::NAN),
+            (1.0, f64::NAN, 1.0),
+            (f64::NAN, 1.0e4, 1.0),
+            (1.0, 0.0, 1.0),
+            (1.0, -50.0, 1.0),
+            (0.0, 1.0e4, 1.0),
+            (-1.0, 1.0e4, 1.0),
+            (f64::INFINITY, 1.0e4, 1.0),
+            (1.0, f64::INFINITY, 1.0),
+            (f64::NEG_INFINITY, 1.0e4, 1.0),
+            (1.0, f64::NEG_INFINITY, 1.0),
+        ];
+
+        for &(nh, temp_k, z_sun) in &invalid_states {
+            assert_eq!(
+                ion_fraction_cloudy(IonId::HI, nh, temp_k, z_sun, 0.0),
+                0.0,
+                "ion_fraction_cloudy(HI) should be 0.0 for (nh={nh}, T={temp_k}, Z={z_sun})"
+            );
+            assert_eq!(
+                ion_fraction_cloudy(IonId::HI, nh, temp_k, z_sun, 0.0),
+                fallback_c17.eval_fraction(IonId::HI, nh, temp_k, z_sun, 0.0)
+            );
+            assert_eq!(
+                ion_fraction_cloudy_with_model(
+                    IonId::HI,
+                    nh,
+                    temp_k,
+                    z_sun,
+                    0.0,
+                    IonizationModel::Cloudy23Fg20
+                ),
+                0.0
+            );
+            assert_eq!(
+                ion_fraction_cloudy_with_model(
+                    IonId::HI,
+                    nh,
+                    temp_k,
+                    z_sun,
+                    0.0,
+                    IonizationModel::Cloudy23Fg20
+                ),
+                fallback_c23.eval_fraction(IonId::HI, nh, temp_k, z_sun, 0.0)
+            );
+            assert_eq!(ion_number_density(IonId::HI, nh, temp_k, z_sun, 0.0), 0.0);
+            assert_eq!(
+                ion_number_density_with_model(
+                    IonId::OVI,
+                    nh,
+                    temp_k,
+                    z_sun,
+                    0.0,
+                    IonizationModel::Cloudy23Fg20
+                ),
+                0.0
+            );
+            assert_eq!(all_16_ion_densities(nh, temp_k, z_sun, 0.0), [0.0; NUM_IONS]);
+            assert_eq!(
+                all_16_ion_densities_with_model(
+                    nh,
+                    temp_k,
+                    z_sun,
+                    0.0,
+                    IonizationModel::Cloudy23Fg20
+                ),
+                [0.0; NUM_IONS]
+            );
+            assert_eq!(
+                all_16_ion_densities_with_elements(
+                    nh,
+                    temp_k,
+                    z_sun,
+                    0.0,
+                    IonizationModel::Cloudy23Fg20,
+                    0.76,
+                    Some(ElementMassFractions {
+                        c: 2.3e-3,
+                        n: 6.9e-4,
+                        o: 5.7e-3,
+                        ne: 1.2e-3,
+                        mg: 7.1e-4,
+                        si: 6.7e-4,
+                        fe: 1.3e-3,
+                    }),
+                ),
+                [0.0; NUM_IONS]
+            );
+            assert_eq!(lut_c17.ion_number_density(IonId::HI, nh, temp_k, z_sun), 0.0);
+            assert_eq!(lut_c23.ion_number_density(IonId::HI, nh, temp_k, z_sun), 0.0);
+            assert_eq!(
+                lut_c17.ion_number_densities([IonId::HI, IonId::OVI], nh, temp_k, z_sun),
+                [0.0, 0.0]
+            );
+            assert_eq!(lut_c23.all_16_ion_densities(nh, temp_k, z_sun), [0.0; NUM_IONS]);
+        }
+
+        // Non-finite metallicity with valid (nH, T) must yield finite, zero metal density and valid HI.
+        let n_ovi_inf_z = ion_number_density(IonId::OVI, 1e-4, 3.0e5, f64::INFINITY, 0.0);
+        assert_eq!(n_ovi_inf_z, 0.0);
+        let n_ovi_nan_z = ion_number_density(IonId::OVI, 1e-4, 3.0e5, f64::NAN, 0.0);
+        assert_eq!(n_ovi_nan_z, 0.0);
+        let n_hi_nan_z = ion_number_density(IonId::HI, 1.0, 1.0e4, f64::NAN, 0.0);
+        assert!(n_hi_nan_z.is_finite() && n_hi_nan_z > 0.0);
+    }
+
+    #[test]
+    fn test_issue1761_fixed_redshift_lut_unsliced_ion_no_panic() {
+        let lut = FixedRedshiftCloudyLut::new(0.0, IonizationModel::Cloudy23Fg20, &[IonId::OVI]);
+        assert!(lut.contains(IonId::HI));
+        assert!(lut.contains(IonId::OVI));
+        assert!(!lut.contains(IonId::CIV));
+
+        // Querying an un-sliced ion must not panic in debug OR release builds.
+        assert_eq!(lut.log10_ion_fraction_clamped(IonId::CIV, -4.0, 0.0, 5.0), LOGF_MIN);
+        assert_eq!(lut.ion_fraction_from_log(IonId::CIV, -4.0, 0.0, 5.0), 0.0);
+        assert_eq!(lut.ion_number_density(IonId::CIV, 1e-4, 1e5, 1.0), 0.0);
+
+        let batch = lut.ion_number_densities([IonId::OVI, IonId::CIV], 1e-4, 3.0e5, 1.0);
+        assert!(batch[0] > 0.0 && batch[0].is_finite());
+        assert_eq!(batch[1], 0.0);
+    }
+
+    #[test]
+    fn test_issue1761_evaluate_all_ion_fractions_with_model_and_metallicity() {
+        let c17 = evaluate_all_ion_fractions_with_model(
+            -4.0,
+            4.3,
+            0.0,
+            0.0,
+            IonizationModel::Cloudy17Fg11,
+        );
+        let c23_sol = evaluate_all_ion_fractions_with_model(
+            -4.0,
+            4.3,
+            0.0,
+            0.0,
+            IonizationModel::Cloudy23Fg20,
+        );
+        let c23_low_z = evaluate_all_ion_fractions_with_model(
+            -4.0,
+            4.3,
+            -1.0,
+            0.0,
+            IonizationModel::Cloudy23Fg20,
+        );
+
+        assert_eq!(c17.model, "c17-fg11");
+        assert_eq!(c23_sol.model, "c23-fg20");
+        assert_eq!(c23_low_z.model, "c23-fg20");
+        assert!((c23_low_z.log_z - (-1.0)).abs() < 1e-12);
+        assert_eq!(c23_low_z.provenance, IonizationModel::Cloudy23Fg20.provenance());
+        assert_eq!(c23_low_z.fractions.len(), NUM_IONS);
+
+        // Model selection must actually change ionization fractions in the photoionized CGM regime.
+        let any_model_diff = c17
+            .fractions
+            .iter()
+            .zip(c23_sol.fractions.iter())
+            .any(|(a, b)| (a.f_ion - b.f_ion).abs() > 1e-4);
+        assert!(any_model_diff, "c17-fg11 and c23-fg20 should differ at log_nh=-4, log_t=4.3");
+
+        // Backward-compatible wrapper matches c17-fg11 at log_z = 0.0.
+        let legacy = evaluate_all_ion_fractions(-4.0, 4.3, 0.0);
+        assert_eq!(legacy.model, c17.model);
+        assert!((legacy.log_z - 0.0).abs() < 1e-12);
+        for (a, b) in legacy.fractions.iter().zip(c17.fractions.iter()) {
+            assert_eq!(a.f_ion.to_bits(), b.f_ion.to_bits());
+        }
+    }
+
+    #[test]
+    fn test_issue1761_canonical_embedded_axes_match_endpoints() {
+        let table = ExternalCloudyGridTable::from_embedded_fallback(IonizationModel::Cloudy23Fg20);
+        assert_eq!(*table.log_nh.first().unwrap(), NH_MIN);
+        assert_eq!(*table.log_nh.last().unwrap(), NH_MAX);
+        assert_eq!(*table.log_z.first().unwrap(), Z_MIN);
+        assert_eq!(*table.log_z.last().unwrap(), Z_MAX);
+        assert_eq!(*table.log_t.first().unwrap(), T_MIN);
+        assert_eq!(*table.log_t.last().unwrap(), T_MAX);
+
+        let slice = ion_fraction_slice_with_model("OVI", 0.0, IonizationModel::Cloudy23Fg20)
+            .expect("OVI slice");
+        assert_eq!(slice.log_nh_axis, table.log_nh);
+        assert_eq!(slice.log_t_axis, table.log_t);
+    }
+
+    #[test]
+    fn test_issue1761_bounded_subprocess_timeout_and_stdout_cap() {
+        let python = crate::snapshot::resolve_python_executable();
+
+        // 1. Normal fast command succeeds.
+        let mut ok_cmd = std::process::Command::new(&python);
+        ok_cmd.args(["-c", "import sys; sys.stdout.buffer.write(b'ok')"]);
+        let ok_out = run_bounded_command_capture(
+            &mut ok_cmd,
+            std::time::Duration::from_secs(5),
+            1024,
+            1024,
+        )
+        .expect("fast command should succeed");
+        assert!(ok_out.status.success());
+        assert_eq!(ok_out.stdout, b"ok");
+
+        // 2. Slow command is killed when exceeding timeout.
+        let mut slow_cmd = std::process::Command::new(&python);
+        slow_cmd.args(["-c", "import time; time.sleep(10)"]);
+        let timeout_err = run_bounded_command_capture(
+            &mut slow_cmd,
+            std::time::Duration::from_millis(200),
+            1024,
+            1024,
+        )
+        .expect_err("slow command must time out");
+        assert!(
+            timeout_err.contains("timed out"),
+            "expected timeout error, got: {timeout_err}"
+        );
+
+        // 3. Oversized stdout is rejected and child terminated.
+        let mut big_cmd = std::process::Command::new(&python);
+        big_cmd.args(["-c", "import sys; sys.stdout.buffer.write(b'x' * 65536)"]);
+        let cap_err = run_bounded_command_capture(
+            &mut big_cmd,
+            std::time::Duration::from_secs(5),
+            1024,
+            1024,
+        )
+        .expect_err("oversized stdout must be rejected");
+        assert!(
+            cap_err.contains("exceeded"),
+            "expected stdout cap error, got: {cap_err}"
+        );
     }
 }

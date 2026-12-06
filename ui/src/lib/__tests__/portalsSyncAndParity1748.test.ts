@@ -508,6 +508,11 @@ describe('Issue #1748 — Portal dedup, ICM/IGM/ISM viewer3d parity & local3d St
   });
 
   it('wires local3d/index.html to studioHostBridge without wildcard postMessage and handles all Studio/movie/capture messages', async () => {
+    const unifiedHtml = readRepo('portals/unified3d/index.html');
+    const gpuDeclIdx = unifiedHtml.indexOf('let activeGpuMode = "webgl2";');
+    const gpuSyncIdx = unifiedHtml.indexOf('activeGpuMode === "webgpu"');
+    assert.ok(gpuDeclIdx >= 0 && gpuDeclIdx < gpuSyncIdx, 'unified3d must declare activeGpuMode before cgs-settings-sync uses it');
+
     const localHtml = readRepo('portals/local3d/index.html');
     assert.ok(localHtml.includes('studioHostBridge.js'), 'local3d/index.html must import studioHostBridge.js');
     assert.ok(localHtml.includes('studioBridge.handleStudioMessage(msg)'), 'local3d must delegate Studio messages to bridge');

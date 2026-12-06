@@ -5590,6 +5590,8 @@ const adaptiveLodState = {
   bricks: [],
   focusHotspot: null,
 };
+let lastSyncedCameraProjection = null;
+let activeGpuMode = "webgl2";
 let svoWireframeGroup = null;
 let syncWebGpuSvoBricksHook = null;
 let disableWebGpuHook = null;
@@ -9408,6 +9410,20 @@ window.addEventListener("message", (ev) => {
     }
   } else if (msg.type === "cgs-settings-sync") {
     applyStandaloneTooltipSettings(msg);
+    const budgetMb = Number(msg.svoBrickBudgetMb);
+    if (Number.isFinite(budgetMb) && budgetMb >= 64 && adaptiveLodState.vramBudgetMb !== budgetMb) {
+      adaptiveLodState.vramBudgetMb = budgetMb;
+      if (typeof syncWebGpuSvoBricksHook === "function" && activeGpuMode === "webgpu") {
+        void syncWebGpuSvoBricksHook();
+      }
+    }
+    if (msg.defaultCameraProjection === "orthographic" || msg.defaultCameraProjection === "perspective") {
+      if (lastSyncedCameraProjection !== msg.defaultCameraProjection) {
+        lastSyncedCameraProjection = msg.defaultCameraProjection;
+        cancelCameraPresetAnimation({ clearActive: false });
+        viewer?.setProjectionMode?.(msg.defaultCameraProjection === "orthographic" ? "ortho" : "persp");
+      }
+    }
   } else if (msg.type === "cgs:set-parttype-layer") {
     if (msg.layer === "dm" || msg.layer === "smbh") {
       setPartTypeLayer(msg.layer, Boolean(msg.enabled), { silent: Boolean(msg.silent) });
@@ -9752,7 +9768,6 @@ var webgpuUsable = false;
     toggleRow.style.display = "";
   }
 
-  let activeGpuMode = "webgl2";
   let svoSyncSeq = 0;
   const webgpuCamScratch = {
     cameraPos: [0, 0.6, 2.7],
