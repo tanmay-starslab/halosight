@@ -11,6 +11,13 @@ import { UI_SANS } from '../utils/typography';
 import { fmtSciHtml } from '../utils/safeFormat';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import {
+  augmentScriptWithUpload,
+  createRealDataBridgeBar,
+  resolveHonestEngineProvenance,
+  type RealDataBridgeBarHandle,
+  type ToolkitUploadInspectResult,
+} from '../lib/toolkitRealDataBridge';
 export { fmtSciHtml };
 export type ArepoSublinkPresetId =
   | 'tng50_mw_analog'
@@ -272,6 +279,7 @@ export class ArepoSublinkToolkitModal {
   private reqSeq = 0;
   private runAbort: AbortController | null = null;
   private statusAbort: AbortController | null = null;
+  private realBridge: RealDataBridgeBarHandle | null = null;
   private previouslyFocused: HTMLElement | null = null;
   private unbindTablist: (() => void) | null = null;
   private unbindExportTablist: (() => void) | null = null;
@@ -348,6 +356,8 @@ export class ArepoSublinkToolkitModal {
 
   destroy(): void {
     this.focusTrap?.destroy();
+    this.realBridge?.destroy();
+    this.realBridge = null;
     this.close({ silent: true });
     this.unbindTablist?.();
     this.unbindTablist = null;
@@ -563,11 +573,76 @@ export class ArepoSublinkToolkitModal {
         </div>
 
         <footer class="arepo-footer">
-          <span data-role="engine-status">Checking local AREPO and illustris_python bridge...</span>
+          <span data-role="engine-status">Analytical Preview | Checking local AREPO and illustris_python bridge...</span>
           <span data-role="conservation-status">Exact mass and volume conservation verified</span>
         </footer>
       </div>
     `;
+
+    const card = this.el.querySelector<HTMLElement>('.arepo-card');
+    const bodyEl = this.el.querySelector<HTMLElement>('.arepo-body');
+    if (card && bodyEl) {
+      this.realBridge?.destroy();
+      this.realBridge = createRealDataBridgeBar({
+        toolkit: 'arepo-sublink',
+        toolkitName: 'AREPO / SubLink Voronoi & Merger-Tree Studio',
+        upstreamLabel: 'AREPO / illustris_python',
+        envGroup: 'cgm',
+        onUploadInspected: (res: ToolkitUploadInspectResult) => {
+          const dp = res.detected_params;
+          let changed = false;
+          if (typeof dp.redshift === 'number' && Number.isFinite(dp.redshift)) {
+            this.params.zFinal = Math.max(0, Math.min(6, dp.redshift));
+            this.params.preset = null;
+            changed = true;
+          }
+          if (typeof dp.courant_fac === 'number' && Number.isFinite(dp.courant_fac)) {
+            this.params.courantFac = Math.max(0.05, Math.min(0.8, dp.courant_fac));
+            this.params.preset = null;
+            changed = true;
+          }
+          if (
+            typeof dp.target_gas_mass_msun === 'number' &&
+            Number.isFinite(dp.target_gas_mass_msun) &&
+            dp.target_gas_mass_msun > 0
+          ) {
+            this.params.targetGasMassLog10 = Math.max(
+              4,
+              Math.min(8, Math.log10(dp.target_gas_mass_msun)),
+            );
+            this.params.preset = null;
+            changed = true;
+          }
+          if (changed) {
+            this.syncControlsFromParams();
+            this.scheduleRun();
+          }
+        },
+        onEnvReady: () => {
+          void this.fetchStatus();
+        },
+        onExportHandoff: () => {
+          if (!this.lastResponse) return null;
+          return {
+            toolkit: 'arepo-sublink',
+            toolkitName: 'AREPO / SubLink Voronoi & Merger-Tree Studio',
+            provenance: this.realBridge!.getProvenance(),
+            envGroup: 'cgm',
+            params: { ...this.params },
+            upload: this.realBridge!.getUpload(),
+            scriptFilename: 'run_sublink.py',
+            scriptContent: augmentScriptWithUpload(
+              this.lastResponse.run_sublink_py,
+              this.realBridge!.getUpload(),
+              'python',
+            ),
+            bibtex: this.lastResponse.bibtex,
+          };
+        },
+        onNotify: (title, subtitle) => this.opts.onNotify?.(title, subtitle),
+      });
+      card.insertBefore(this.realBridge.element, bodyEl);
+    }
   }
 
   private bindEvents(): void {
@@ -581,7 +656,16 @@ export class ArepoSublinkToolkitModal {
         const action = btn.dataset.action;
         if (action === 'close') this.close();
         if (action === 'download-param') this.downloadTextFile('param_arepo.txt', this.lastResponse?.param_arepo_txt);
-        if (action === 'download-sublink') this.downloadTextFile('run_sublink.py', this.lastResponse?.run_sublink_py);
+        if (action === 'download-sublink') {
+          const script = this.lastResponse
+            ? augmentScriptWithUpload(
+                this.lastResponse.run_sublink_py,
+                this.realBridge?.getUpload() ?? null,
+                'python',
+              )
+            : undefined;
+          this.downloadTextFile('run_sublink.py', script);
+        }
         if (action === 'copy-bibtex') void this.copyBibtex();
         return;
       }
@@ -714,6 +798,14 @@ export class ArepoSublinkToolkitModal {
       const data = (await res.json()) as ArepoSublinkExternalStatus;
       if (!this.openFlag || this.statusAbort !== ac) return;
       const el = this.el.querySelector<HTMLElement>('[data-role="engine-status"]');
+      const anyUpstream = data.arepo_available || data.illustris_python_available;
+      const prov = resolveHonestEngineProvenance({
+        upstreamLabel: 'AREPO / illustris_python',
+        upstreamExecuted: false,
+        upstreamDetected: anyUpstream,
+        upstreamVersion: data.illustris_python_version ?? data.arepo_version,
+        envGroup: 'cgm',
+      });
       if (el) {
         const arepoTag = data.arepo_available
           ? `AREPO${data.arepo_version ? ` ${data.arepo_version}` : ''} detected`
@@ -721,8 +813,14 @@ export class ArepoSublinkToolkitModal {
         const pyTag = data.illustris_python_available
           ? `illustris_python${data.illustris_python_version ? ` ${data.illustris_python_version}` : ''} detected`
           : 'illustris_python offline';
-        el.textContent = `Native Rust | ${arepoTag} | ${pyTag}`;
+        el.textContent = `${prov.modeLabel} | ${arepoTag} | ${pyTag}`;
       }
+      this.realBridge?.setProvenance({
+        upstreamExecuted: false,
+        upstreamDetected: anyUpstream,
+        upstreamVersion: data.illustris_python_version ?? data.arepo_version,
+      });
+      void this.realBridge?.refreshEnvStatus();
     } catch (err) {
       if ((err as Error).name === 'AbortError') return;
     }

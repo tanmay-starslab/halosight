@@ -43,7 +43,7 @@ installed and are not verified.
 | grizli | grizli 1.14.3 | native Rust | sed grizli | builtin_preview |
 | halotools | halotools 0.9.5 | native Rust | none | - |
 | halox | halox 2.1.1 | native Rust | dynamics halox hmf | builtin_preview |
-| lenstronomy | lenstronomy 1.14.3 | native Rust | none | - |
+| lenstronomy | lenstronomy 1.14.3 | upstream (1.14.3) / analytical_preview | none | - |
 | linetools | linetools 0.3.2 | native Rust | spec line_id | upstream (0.3.2) |
 | mesa | not installed | native Rust | none | - |
 | msaexp | msaexp 0.9.20 | native Rust | sed msaexp | upstream (0.9.20) |
