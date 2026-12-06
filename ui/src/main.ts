@@ -815,7 +815,7 @@ function bootstrap(): () => void {
   let openAgamaToolkit = (_opts?: { preset?: string; popout?: boolean }): void => {};
   let openLinetoolsToolkit = (_opts?: { popout?: boolean }): void => {};
   let openRascasToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
-  let openSmartToolkit = (_opts?: { popout?: boolean }): void => {};
+  let openSmartToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
   let openThorToolkit = (_opts?: { popout?: boolean; presetId?: string | null }): void => {};
   let openVoigtLab = (): void => {};
   let openVoigtfitToolkit = (_opts?: { popout?: boolean }): void => {};
@@ -3251,7 +3251,7 @@ function bootstrap(): () => void {
       case 'smart-toolkit':
       case 'smart-sed':
       case 'ch-var-smart':
-        openSmartToolkit();
+        openSmartToolkit({ presetId: presetId ?? null });
         return true;
       case 'thor':
       case 'thor-toolkit':
@@ -3890,7 +3890,7 @@ function bootstrap(): () => void {
     void rascasToolkitModal.open(opts);
   };
 
-  openSmartToolkit = (opts?: { popout?: boolean }) => {
+  openSmartToolkit = (opts?: { popout?: boolean; presetId?: string | null }) => {
     void smartToolkitModal.open(opts);
   };
 
