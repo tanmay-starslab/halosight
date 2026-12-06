@@ -1564,6 +1564,7 @@ export class Hdf5Modal {
 
     this.dropzone.addEventListener('dragover', (e) => {
       e.preventDefault();
+      e.stopPropagation();
       this.dropzone.classList.add('dragover');
     });
     this.dropzone.addEventListener('dragleave', () => {
@@ -1571,6 +1572,7 @@ export class Hdf5Modal {
     });
     this.dropzone.addEventListener('drop', (e) => {
       e.preventDefault();
+      e.stopPropagation();
       this.dropzone.classList.remove('dragover');
       const file = e.dataTransfer?.files?.[0];
       if (!file) return;

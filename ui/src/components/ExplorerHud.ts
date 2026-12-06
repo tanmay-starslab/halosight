@@ -3,16 +3,31 @@ import '../styles/explorer-hud.css';
 import { CATALOG_OBJECTS, NATIVE_BENCHMARK_CLUSTER, NATIVE_BENCHMARK_GALAXY } from '../data/catalog';
 import { renderShellGlassIcon } from '../icons/shellGlassIcons';
 import { store } from '../state/store';
+import {
+  activityStore,
+  BACKGROUND_ACTIVITY_DRAWER_ID,
+  type ActivitySnapshot,
+} from '../state/activityStore';
 import type { CosmicObject, FieldId, StudioState } from '../types';
 import { escapeHtml } from '../utils/mathFormat';
-import { gateControl, latestView3dRules, VIEW3D_RULES_EVENT, type View3dRulesMessage } from '../lib/controlGate';
+import {
+  gateControl,
+  latestView3dRules,
+  VIEW3D_RULES_EVENT,
+  type View3dRulesMessage,
+  type View3dView,
+} from '../lib/controlGate';
+import { consumeEscapeEvent, hasOpenModalOverlay } from '../lib/modalOverlayGuard';
 import { uisfx } from '../utils/uisfx';
 import type { CameraPreset, ExplorerLayerId } from './Viewport3D';
 import {
   beamCardState,
+  buildActivityChipReadout,
   buildBeamReadout,
+  buildLayerLegendReadout,
   EXPLORER_LAYER_STORE_FIELD,
   explorerEntryLayer,
+  nextPickerOptionIndex,
   SPECTRA_CAST_EVENT,
   type SpectraCastDetail,
 } from './explorerHudModel';
@@ -43,9 +58,6 @@ interface CuratedStop {
 interface LayerSpec {
   id: ExplorerLayerId;
   label: string;
-  lowLabel: string;
-  highLabel: string;
-  gradient: string;
   blurb: string;
 }
 
@@ -131,49 +143,31 @@ const LAYER_SPECS: readonly LayerSpec[] = [
   {
     id: 'density',
     label: 'Gas Density',
-    lowLabel: 'Wispy Outer Halo',
-    highLabel: 'Dense Star-Forming Clouds',
-    gradient: 'linear-gradient(90deg, #1b0c41 0%, #641a80 30%, #b73779 58%, #f7705c 80%, #fcfdbf 100%)',
     blurb: 'Bright knots trace cold, dense clouds where new stars are born; softer curtains reveal the diffuse halo.',
   },
   {
     id: 'temperature',
     label: 'Temperature',
-    lowLabel: 'Cooler Clouds',
-    highLabel: 'Hotter Halo Gas',
-    gradient: 'linear-gradient(90deg, #0b0724 0%, #57106e 28%, #bb3754 58%, #f98e09 82%, #fcffa4 100%)',
     blurb: 'Dark cool pockets hold star-forming fuel, while glowing amber regions are heated above a million degrees.',
   },
   {
     id: 'starlight',
     label: 'Starlight',
-    lowLabel: 'Faint Outer Stars',
-    highLabel: 'Bright Galactic Core & Dust',
-    gradient: 'linear-gradient(90deg, #1b2a4a 0%, #5273a8 38%, #d7c7a2 72%, #fff3cf 100%)',
     blurb: 'Shows the golden spiral arms, young blue star clusters, and dark cosmic dust lanes in optical light.',
   },
   {
     id: 'metals',
     label: 'Heavy Elements',
-    lowLabel: 'Pristine Hydrogen Gas',
-    highLabel: 'Enriched Oxygen & Iron',
-    gradient: 'linear-gradient(90deg, #0d0887 0%, #7e03a8 32%, #cc4778 62%, #f89540 84%, #f0f921 100%)',
     blurb: 'Highlights oxygen, carbon, and iron forged inside stars and blown outward into the surrounding halo.',
   },
   {
     id: 'velocity',
     label: 'Gas Velocity',
-    lowLabel: 'Calm Drifting Gas',
-    highLabel: 'Fast Galactic Winds',
-    gradient: 'linear-gradient(90deg, #2b6cb0 0%, #63b3ed 34%, #cbd5e1 52%, #f6ad55 76%, #dd6b20 100%)',
     blurb: 'Reveals how fast cosmic gas rotates in the disk, falls inward along streams, or rockets out in galactic winds.',
   },
   {
     id: 'magnetic',
     label: 'Magnetic Fields',
-    lowLabel: 'Weak Halo Fields',
-    highLabel: 'Magnetized Filaments',
-    gradient: 'linear-gradient(90deg, #0b0820 0%, #51127c 32%, #b73779 62%, #fb8861 84%, #fcfdbf 100%)',
     blurb: 'Traces pressurized and magnetized structures that thread through spiral arms and support cosmic gas clouds.',
   },
 ];
@@ -320,10 +314,12 @@ export class ExplorerHud {
   private lastCast: SpectraCastDetail | null = null;
   private beamPending = false;
 
+  private pickerWrapEl!: HTMLElement;
   private pickerTriggerEl!: HTMLButtonElement;
   private pickerTitleEl!: HTMLElement;
   private pickerSubEl!: HTMLElement;
   private pickerPopoverEl!: HTMLElement;
+  private pickerItems: HTMLButtonElement[] = [];
   private storyCardEl!: HTMLElement;
   private storyCollapseBtn!: HTMLButtonElement;
   private storyBodyEl!: HTMLElement;
@@ -346,13 +342,21 @@ export class ExplorerHud {
   private beamTempEl!: HTMLElement;
   private beamSourceEl!: HTMLElement;
   private beamElementsEl!: HTMLElement;
+  private legendStripEl!: HTMLElement;
   private legendLowEl!: HTMLElement;
   private legendHighEl!: HTMLElement;
+  private legendUnitEl!: HTMLElement;
   private legendBarEl!: HTMLElement;
+  private activityChipBtn!: HTMLButtonElement;
+  private activityLabelEl!: HTMLElement;
+  private activityFillEl!: HTMLElement;
   private orbitBtn!: HTMLButtonElement;
   private camButtons = new Map<CameraPreset, HTMLButtonElement>();
   private layerButtons = new Map<ExplorerLayerId, HTMLButtonElement>();
+  private view3dView: View3dView | null = null;
   private unsubStore: (() => void) | null = null;
+  private unsubActivity: (() => void) | null = null;
+  private activityPollTimer: number | null = null;
   private readonly onSpectraCast = (ev: Event): void => {
     const detail = (ev as CustomEvent<SpectraCastDetail>).detail;
     if (!detail) return;
@@ -362,18 +366,26 @@ export class ExplorerHud {
   };
   /** Disable layers whose quantity this dataset lacks (view3d_rules "explorer:<layer>"); none is shown as another. */
   private readonly onView3dRules = (ev: Event): void => {
-    const rules = (ev as CustomEvent<View3dRulesMessage>).detail?.rules;
-    if (!rules) return;
-    for (const [id, btn] of this.layerButtons) gateControl(btn, rules[`explorer:${id}`]);
-    this.el.querySelectorAll<HTMLButtonElement>('[data-exp-cam]').forEach((btn) => gateControl(btn, rules.halo));
+    const detail = (ev as CustomEvent<View3dRulesMessage>).detail;
+    if (!detail?.rules) return;
+    this.view3dView = detail.view ?? null;
+    for (const [id, btn] of this.layerButtons) gateControl(btn, detail.rules[`explorer:${id}`]);
+    this.el.querySelectorAll<HTMLButtonElement>('[data-exp-cam]').forEach((btn) => gateControl(btn, detail.rules.halo));
+    this.syncLayerUi();
   };
 
   private readonly onWindowClick = (ev: MouseEvent): void => {
     if (!this.pickerOpen) return;
     const target = ev.target as Node | null;
-    if (target && !this.el.querySelector('.exp-picker-wrap')?.contains(target)) {
+    if (target && !this.pickerWrapEl?.contains(target)) {
       this.setPickerOpen(false);
     }
+  };
+
+  private readonly onWindowKeyDown = (ev: KeyboardEvent): void => {
+    if (ev.key !== 'Escape' || !this.pickerOpen || ev.defaultPrevented || hasOpenModalOverlay()) return;
+    consumeEscapeEvent(ev);
+    this.setPickerOpen(false, { restoreFocus: true });
   };
 
   constructor(actions: ExplorerHudActions) {
@@ -384,6 +396,7 @@ export class ExplorerHud {
     this.el.setAttribute('aria-label', 'Explorer Mode Controls');
     this.render();
     this.sync(store.get());
+    this.syncActivity(activityStore.get());
 
     this.unsubStore = store.subscribe((state, changed) => {
       this.sync(state);
@@ -392,16 +405,26 @@ export class ExplorerHud {
         this.beamPending = true;
         this.refreshBeamReadout();
       }
-      if (changed.has('uiMode') && state.uiMode === 'explorer') {
-        this.setPickerOpen(false);
-        this.applyEntryLayer();
+      if (changed.has('uiMode')) {
+        if (state.uiMode === 'explorer') {
+          this.setPickerOpen(false);
+          this.applyEntryLayer();
+          void activityStore.pollNow();
+        } else {
+          this.clearActivityPollTimer();
+        }
       }
     });
+    this.unsubActivity = activityStore.subscribe((snap) => this.syncActivity(snap));
     // Mounted after uiMode already flipped (hash, mission, ?mode=explorer): no uiMode change will follow.
-    if (store.get().uiMode === 'explorer') this.applyEntryLayer();
+    if (store.get().uiMode === 'explorer') {
+      this.applyEntryLayer();
+      void activityStore.pollNow();
+    }
 
     window.addEventListener(SPECTRA_CAST_EVENT, this.onSpectraCast);
     window.addEventListener('click', this.onWindowClick);
+    window.addEventListener('keydown', this.onWindowKeyDown);
     window.addEventListener(VIEW3D_RULES_EVENT, this.onView3dRules);
     const rules = latestView3dRules();
     if (rules) this.onView3dRules(new CustomEvent(VIEW3D_RULES_EVENT, { detail: rules }));
@@ -410,7 +433,7 @@ export class ExplorerHud {
   private render(): void {
     const curatedRows = CURATED_STOPS.map((stop) => {
       return `
-        <button type="button" class="exp-picker-item" data-exp-stop="${escapeHtml(stop.key)}">
+        <button type="button" role="option" aria-selected="false" class="exp-picker-item" data-exp-stop="${escapeHtml(stop.key)}">
           <div class="exp-picker-item-head">
             <span class="exp-picker-item-title">${escapeHtml(stop.title)}</span>
             <span class="exp-picker-item-scale mono">${escapeHtml(stop.scaleSummary)}</span>
@@ -434,12 +457,13 @@ export class ExplorerHud {
 
     this.el.innerHTML = `
       <!-- Top-Left: Friendly Galaxy & Universe Picker -->
-      <div class="exp-picker-wrap">
+      <div class="exp-picker-wrap" data-slot="picker-wrap">
         <button
           type="button"
           class="exp-glass exp-picker-trigger"
           data-slot="picker-trigger"
           aria-haspopup="listbox"
+          aria-controls="exp-picker-listbox"
           aria-expanded="false"
         >
           <span class="exp-picker-dot" aria-hidden="true"></span>
@@ -452,10 +476,26 @@ export class ExplorerHud {
           </svg>
         </button>
 
-        <div class="exp-glass exp-picker-popover" data-slot="picker-popover" role="listbox" aria-label="Choose a cosmic destination" hidden>
-          <div class="exp-picker-list">${curatedRows}</div>
+        <div class="exp-glass exp-picker-popover" data-slot="picker-popover" hidden>
+          <div id="exp-picker-listbox" class="exp-picker-list" role="listbox" aria-label="Choose a cosmic destination">${curatedRows}</div>
         </div>
       </div>
+
+      <!-- Background Jobs Progress Chip (visible while jobs are running or drawer is open) -->
+      <button
+        type="button"
+        class="exp-glass exp-activity-chip"
+        data-slot="activity-chip"
+        data-action="toggle-activity"
+        aria-controls="${BACKGROUND_ACTIVITY_DRAWER_ID}"
+        aria-expanded="false"
+        data-tooltip="Background activity"
+        hidden
+      >
+        <span class="exp-activity-dot" aria-hidden="true"></span>
+        <span class="exp-activity-label" data-slot="activity-label">Activity</span>
+        <span class="exp-activity-track" aria-hidden="true"><span class="exp-activity-fill" data-slot="activity-fill"></span></span>
+      </button>
 
       <!-- Top-Right: Collapsible "What Am I Seeing?" Story Card & 5-Step Guided Tour -->
       <aside class="exp-glass exp-story-card" data-slot="story-card" aria-label="What am I seeing guide">
@@ -580,19 +620,22 @@ export class ExplorerHud {
           <div class="exp-layer-pills" role="group" aria-label="Choose what to see">
             ${layerPills}
           </div>
-          <div class="exp-legend-strip">
-            <span class="exp-legend-label" data-slot="legend-low">Wispy Outer Halo</span>
+          <div class="exp-legend-strip" data-slot="legend-strip">
+            <span class="exp-legend-label mono" data-slot="legend-low">—</span>
             <span class="exp-legend-bar" data-slot="legend-bar" aria-hidden="true"></span>
-            <span class="exp-legend-label exp-legend-label-hi" data-slot="legend-high">Dense Star-Forming Clouds</span>
+            <span class="exp-legend-label exp-legend-label-hi mono" data-slot="legend-high">—</span>
+            <span class="exp-legend-unit" data-slot="legend-unit"></span>
           </div>
         </div>
       </div>
     `;
 
+    this.pickerWrapEl = this.el.querySelector('[data-slot="picker-wrap"]')!;
     this.pickerTriggerEl = this.el.querySelector('[data-slot="picker-trigger"]')!;
     this.pickerTitleEl = this.el.querySelector('[data-slot="picker-title"]')!;
     this.pickerSubEl = this.el.querySelector('[data-slot="picker-sub"]')!;
     this.pickerPopoverEl = this.el.querySelector('[data-slot="picker-popover"]')!;
+    this.pickerItems = Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-exp-stop]'));
     this.storyCardEl = this.el.querySelector('[data-slot="story-card"]')!;
     this.storyCollapseBtn = this.el.querySelector('[data-slot="story-collapse"]')!;
     this.storyBodyEl = this.el.querySelector('[data-slot="story-body"]')!;
@@ -615,9 +658,14 @@ export class ExplorerHud {
     this.beamTempEl = this.el.querySelector('[data-slot="beam-temp"]')!;
     this.beamSourceEl = this.el.querySelector('[data-slot="beam-source"]')!;
     this.beamElementsEl = this.el.querySelector('[data-slot="beam-elements"]')!;
+    this.legendStripEl = this.el.querySelector('[data-slot="legend-strip"]')!;
     this.legendLowEl = this.el.querySelector('[data-slot="legend-low"]')!;
     this.legendHighEl = this.el.querySelector('[data-slot="legend-high"]')!;
+    this.legendUnitEl = this.el.querySelector('[data-slot="legend-unit"]')!;
     this.legendBarEl = this.el.querySelector('[data-slot="legend-bar"]')!;
+    this.activityChipBtn = this.el.querySelector('[data-slot="activity-chip"]')!;
+    this.activityLabelEl = this.el.querySelector('[data-slot="activity-label"]')!;
+    this.activityFillEl = this.el.querySelector('[data-slot="activity-fill"]')!;
     this.orbitBtn = this.el.querySelector('[data-slot="orbit-btn"]')!;
 
     this.pickerTriggerEl.addEventListener('click', (ev) => {
@@ -626,7 +674,50 @@ export class ExplorerHud {
       this.setPickerOpen(!this.pickerOpen);
     });
 
-    this.el.querySelectorAll<HTMLButtonElement>('[data-exp-stop]').forEach((btn) => {
+    this.pickerTriggerEl.addEventListener('keydown', (ev) => {
+      if (ev.key === 'ArrowDown' || ev.key === 'ArrowUp') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        if (!this.pickerOpen) {
+          uisfx.play('click');
+          this.setPickerOpen(true, { focusEdge: ev.key === 'ArrowUp' ? 'last' : 'first' });
+        } else {
+          this.focusPickerOption(ev.key === 'ArrowUp' ? this.pickerItems.length - 1 : 0);
+        }
+      }
+    });
+
+    this.pickerWrapEl.addEventListener('keydown', (ev) => {
+      if (!this.pickerOpen) return;
+      if (ev.key === 'Escape') {
+        ev.preventDefault();
+        ev.stopPropagation();
+        this.setPickerOpen(false, { restoreFocus: true });
+        return;
+      }
+      if (this.pickerItems.length === 0) return;
+      const activeIdx = this.pickerItems.findIndex((item) => item === document.activeElement);
+      if (
+        ev.key === 'ArrowDown' ||
+        ev.key === 'ArrowUp' ||
+        ev.key === 'Home' ||
+        ev.key === 'End'
+      ) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        this.focusPickerOption(nextPickerOptionIndex(activeIdx, this.pickerItems.length, ev.key));
+      }
+    });
+
+    this.pickerWrapEl.addEventListener('focusout', (ev) => {
+      if (!this.pickerOpen) return;
+      const next = ev.relatedTarget as Node | null;
+      if (next && !this.pickerWrapEl.contains(next)) {
+        this.setPickerOpen(false);
+      }
+    });
+
+    this.pickerItems.forEach((btn) => {
       const key = btn.dataset.expStop!;
       btn.addEventListener('click', (ev) => {
         ev.stopPropagation();
@@ -635,8 +726,13 @@ export class ExplorerHud {
         uisfx.play('select');
         const targetObj = resolveCuratedObject(stop);
         store.selectObject(targetObj);
-        this.setPickerOpen(false);
+        this.setPickerOpen(false, { restoreFocus: true });
       });
+    });
+
+    this.activityChipBtn.addEventListener('click', () => {
+      const opened = activityStore.toggle();
+      uisfx.play(opened ? 'popover-open' : 'click');
     });
 
     this.storyCollapseBtn.addEventListener('click', () => {
@@ -748,13 +844,30 @@ export class ExplorerHud {
     this.syncLayerUi();
   }
 
-  private setPickerOpen(open: boolean): void {
+  private focusPickerOption(index: number): void {
+    const target = this.pickerItems[index];
+    target?.focus({ preventScroll: true });
+  }
+
+  private setPickerOpen(
+    open: boolean,
+    opts?: { restoreFocus?: boolean; focusEdge?: 'first' | 'last' },
+  ): void {
     this.pickerOpen = open;
     this.pickerPopoverEl.hidden = !open;
     // The popover drops over the beam card at 1280x720; hide the card while choosing.
     this.beamCardEl.hidden = open || !this.beamCardOpen;
     this.pickerTriggerEl.setAttribute('aria-expanded', String(open));
     this.pickerTriggerEl.classList.toggle('open', open);
+    if (open && this.pickerItems.length > 0) {
+      let targetIdx = this.pickerItems.findIndex((btn) => btn.getAttribute('aria-selected') === 'true');
+      if (opts?.focusEdge === 'last') targetIdx = this.pickerItems.length - 1;
+      else if (opts?.focusEdge === 'first' && targetIdx < 0) targetIdx = 0;
+      if (targetIdx < 0) targetIdx = 0;
+      this.focusPickerOption(targetIdx);
+    } else if (!open && opts?.restoreFocus) {
+      this.pickerTriggerEl.focus({ preventScroll: true });
+    }
   }
 
   selectLayer(layerId: ExplorerLayerId): void {
@@ -785,10 +898,44 @@ export class ExplorerHud {
       btn.classList.toggle('active', active);
       btn.setAttribute('aria-pressed', String(active));
     }
-    this.legendLowEl.textContent = spec.lowLabel;
-    this.legendHighEl.textContent = spec.highLabel;
-    this.legendBarEl.style.background = spec.gradient;
+    const legend = buildLayerLegendReadout(spec.id, this.view3dView);
+    this.legendLowEl.textContent = legend.lowLabel;
+    this.legendHighEl.textContent = legend.highLabel;
+    this.legendUnitEl.textContent = legend.unitLabel;
+    this.legendUnitEl.hidden = !legend.unitLabel;
+    this.legendBarEl.style.background = legend.gradient;
+    this.legendBarEl.classList.toggle('is-empty', !legend.hasData);
+    this.legendStripEl.setAttribute('data-tooltip', legend.tooltip);
     this.storyLayerBlurbEl.textContent = spec.blurb;
+  }
+
+  private clearActivityPollTimer(): void {
+    if (this.activityPollTimer !== null) {
+      window.clearInterval(this.activityPollTimer);
+      this.activityPollTimer = null;
+    }
+  }
+
+  private syncActivity(snap: ActivitySnapshot): void {
+    const readout = buildActivityChipReadout(snap);
+    this.activityChipBtn.hidden = !readout.visible;
+    this.activityChipBtn.setAttribute('aria-expanded', String(snap.isOpen));
+    this.activityChipBtn.classList.toggle('is-busy', readout.busy);
+    this.activityChipBtn.setAttribute('data-tooltip', readout.tooltip);
+    this.activityLabelEl.textContent = readout.label || 'Activity';
+    this.activityFillEl.classList.toggle('is-indeterminate', readout.busy && readout.progressPct === null);
+    this.activityFillEl.style.width =
+      readout.progressPct !== null ? `${readout.progressPct}%` : readout.busy ? '35%' : '0%';
+
+    if (store.get().uiMode === 'explorer' && snap.totalActiveCount > 0 && !snap.isOpen) {
+      if (this.activityPollTimer === null) {
+        this.activityPollTimer = window.setInterval(() => {
+          void activityStore.pollNow();
+        }, 3000);
+      }
+    } else {
+      this.clearActivityPollTimer();
+    }
   }
 
   private syncCameraButtons(): void {
@@ -948,10 +1095,14 @@ export class ExplorerHud {
   }
 
   destroy(): void {
+    this.clearActivityPollTimer();
+    this.unsubActivity?.();
+    this.unsubActivity = null;
     window.removeEventListener(SPECTRA_CAST_EVENT, this.onSpectraCast);
     this.unsubStore?.();
     this.unsubStore = null;
     window.removeEventListener('click', this.onWindowClick);
+    window.removeEventListener('keydown', this.onWindowKeyDown);
     window.removeEventListener(VIEW3D_RULES_EVENT, this.onView3dRules);
     this.el.remove();
   }

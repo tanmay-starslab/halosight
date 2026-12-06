@@ -1,13 +1,13 @@
-// Optional music for "How a spectrum is made": two tracks (media/music.json, scripts/story_music.py), Hans Zimmer's Day One
-// (Interstellar, 2014) by default and Beethoven's Symphony No. 7, II. Allegretto as the second choice.
+// Optional ambient music for "How a spectrum is made": two procedural Web Audio tracks
+// ("Nebula Pad" by default and "Harmonic Drift" as the second choice; see media/music.json and media/MUSIC_LICENSE.txt).
 //
-// Off by default (owner, 2026-11-13), with the toggle highlighted until the reader has made a choice (class "invite":
-// accent ring and a short glow). Nothing is downloaded until it is turned on (each track is a seamless loop of about
-// 1.5 MB, fetched the first time it plays). The on/off choice and the track are remembered (localStorage); a remembered
-// "on" starts at the reader's first click, tap or key, since browsers do not let a page start sound by itself. Web Audio
-// (not <audio loop>) so the loop has no gap and the fades work on every browser, including iOS where an <audio> element
-// ignores its volume. The sound fades out when the tab is hidden and back in when it returns. Switching track while the
-// music plays crossfades (XFADE s).
+// Off by default, with the toggle highlighted until the reader has made a choice (class "invite":
+// accent ring and a short glow). Both tracks are synthesized locally in memory on first play — zero
+// external audio files or network downloads. The on/off choice and the track are remembered
+// (localStorage); a remembered "on" starts at the reader's first click, tap or key, since browsers do
+// not let a page start sound by itself. Web Audio AudioBufferSourceNode loops seamlessly and fades
+// out when the tab is hidden and back in when it returns. Switching track while the music plays
+// crossfades (XFADE s).
 //
 // Pure: musicLabel(on, copy), trackById(id), nextTrack(id), trackCredit(t).
 // DOM: createSound({copy, onChange, onTrack}) -> {toggle(), set(on), on(), bind(button), track(), setTrack(id), cycleTrack(),
@@ -15,11 +15,33 @@
 
 export const STORE_KEY = "tngStory.music";
 export const TRACK_KEY = "tngStory.musicTrack";
-export const VOLUME = 1.0;   /* full level: 0.55 was too faint over laptop speakers (owner 2026-11-16); the tracks peak at -7 (Day One) and -4 dBFS (Beethoven), so 1.0 cannot clip */
+export const VOLUME = 0.45;
 export const XFADE = 1.0;
 export const TRACKS = Object.freeze([
-  Object.freeze({id: "dayone", label: "Day One", src: "media/music_dayone.m4a", credit: "Hans Zimmer, Day One (Interstellar, 2014)"}),
-  Object.freeze({id: "beethoven", label: "Beethoven", src: "media/music_loop.m4a", credit: "Beethoven, Symphony No. 7, II. Allegretto (orchestral recording)"}),
+  Object.freeze({
+    id: "nebula",
+    label: "Nebula Pad",
+    credit: "Synthesized Web Audio ambient pad (HaloSight, CC0-1.0)",
+    partials: Object.freeze([
+      [110.0, 0.28, 0.125],
+      [165.0, 0.20, 0.25],
+      [220.0, 0.14, 0.125],
+      [277.0, 0.08, 0.375],
+      [330.0, 0.06, 0.25],
+    ]),
+  }),
+  Object.freeze({
+    id: "harmonic",
+    label: "Harmonic Drift",
+    credit: "Synthesized Web Audio harmonic drift (HaloSight, CC0-1.0)",
+    partials: Object.freeze([
+      [98.0, 0.26, 0.125],
+      [147.0, 0.20, 0.25],
+      [196.0, 0.14, 0.375],
+      [247.0, 0.09, 0.25],
+      [294.0, 0.06, 0.5],
+    ]),
+  }),
 ]);
 export const DEFAULT_TRACK = TRACKS[0].id;
 
@@ -31,6 +53,32 @@ export const MUSIC_CREDIT = trackCredit(DEFAULT_TRACK);
 export function musicLabel(on, copy) {
   const ui = (copy && copy.ui) || {};
   return on ? (ui.music_on || "Music on") : (ui.music_off || "Music off");
+}
+
+function synthesizePadBuffer(ctx, trackDef) {
+  const duration = 8.0;
+  const sr = ctx.sampleRate || 44100;
+  const len = Math.max(1, Math.round(sr * duration));
+  const buf = ctx.createBuffer(1, len, sr);
+  const data = buf.getChannelData(0);
+  const twoPi = 2 * Math.PI;
+  // Quantize each partial frequency to an exact integer cycle count over `duration`
+  // so sample[len - 1] wraps seamlessly into sample[0] with zero loop click.
+  const partials = trackDef.partials.map(([hz, amp, modHz]) => ({
+    cycles: Math.max(1, Math.round(hz * duration)),
+    amp,
+    modCycles: Math.max(1, Math.round(modHz * duration)),
+  }));
+  for (let i = 0; i < len; i++) {
+    const u = i / len;
+    let s = 0;
+    for (const p of partials) {
+      const lfo = 0.7 + 0.3 * Math.sin(twoPi * p.modCycles * u);
+      s += p.amp * lfo * Math.sin(twoPi * p.cycles * u);
+    }
+    data[i] = Math.max(-0.9, Math.min(0.9, s * 0.45));
+  }
+  return buf;
 }
 
 export function createSound({copy = null, win = window, onChange = null, onTrack = null} = {}) {
@@ -69,10 +117,9 @@ export function createSound({copy = null, win = window, onChange = null, onTrack
     if (bufs.has(id)) return Promise.resolve(bufs.get(id));
     if (!loading.has(id)) loading.set(id, (async () => {
       context();
-      const src = trackById(id).src, r = await win.fetch(src); if (!r.ok) throw new Error(src + ": HTTP " + r.status);
-      const ab = await r.arrayBuffer();
-      const b = await new Promise((res, rej) => { const p = ctx.decodeAudioData(ab, res, rej); if (p && p.then) p.then(res, rej); });
-      bufs.set(id, b); return b;
+      const b = synthesizePadBuffer(ctx, trackById(id));
+      bufs.set(id, b);
+      return b;
     })().catch(e => { loading.delete(id); throw e; }));
     return loading.get(id);
   }
@@ -129,8 +176,8 @@ export function createSound({copy = null, win = window, onChange = null, onTrack
   }
   const toggle = () => set(!on);
 
-  // choose the track (remembered). While the music plays the new track is fetched and crossfaded in; while it is off only
-  // the choice changes, and nothing is downloaded until it is turned on.
+  // choose the track (remembered). While the music plays the new track is synthesized and crossfaded in; while it is off only
+  // the choice changes.
   function setTrack(id) {
     const t = trackById(id).id;
     store.set(TRACK_KEY, t);

@@ -2174,7 +2174,8 @@
   /* Controls view3d_rules switches off (tooltip gives the reason) */
   .v3d-render-btn:disabled,
   .v3d-pill-btn:disabled,
-  #v3d-controls .v3c-btn:disabled {
+  #v3d-controls .v3c-btn:disabled,
+  #v3d-controls select:disabled {
     opacity: 0.42;
     cursor: not-allowed;
   }
@@ -2629,7 +2630,7 @@
 
 <script type="module">
 import { ION_FALLBACK, velocityInfo } from "/portals/cgm/js/vizdata.js";
-import { view3dControlRules, firstExplorerField, gateControl, gasLayerMix, EXPLORER_LAYERS, VELOCITY_VIEWS, DEFAULT_BACKDROP } from "/portals/shared/js/view3d_rules.js";
+import { COLORBLIND_CMAP_REASON, view3dControlRules, firstExplorerField, gateControl, gasLayerMix, EXPLORER_LAYERS, VELOCITY_VIEWS, DEFAULT_BACKDROP } from "/portals/shared/js/view3d_rules.js";
 import { sfx } from "/portals/cgm/js/uisound.js";
 import { lut as colormapLut } from "/portals/shared/js/colormaps.js";
 import { createAstroSplatStageController } from "/portals/shared/js/astroSplatStageController.js";
@@ -3515,13 +3516,17 @@ function applyColorblindSafeMode(enabled) {
       sel.dispatchEvent(new Event("change", { bubbles: true }));
     }
     viewer?.setCmap?.("cividis");
-  } else if (priorCmapBeforeCvd) {
-    if (sel && Array.from(sel.options).some((o) => o.value === priorCmapBeforeCvd)) {
-      sel.value = priorCmapBeforeCvd;
-      sel.dispatchEvent(new Event("change", { bubbles: true }));
+    gateControl(sel, COLORBLIND_CMAP_REASON);
+  } else {
+    gateControl(sel, null);
+    if (priorCmapBeforeCvd) {
+      if (sel && Array.from(sel.options).some((o) => o.value === priorCmapBeforeCvd)) {
+        sel.value = priorCmapBeforeCvd;
+        sel.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+      viewer?.setCmap?.(priorCmapBeforeCvd);
+      priorCmapBeforeCvd = null;
     }
-    viewer?.setCmap?.(priorCmapBeforeCvd);
-    priorCmapBeforeCvd = null;
   }
   if (currentRenderMode !== "clipmap" && superresLastFrame) {
     paintSuperresFrame(superresLastFrame);
@@ -3530,6 +3535,7 @@ function applyColorblindSafeMode(enabled) {
     cmpFrameLru.clear();
     scheduleCompareCapture(40);
   }
+  scheduleView3dRules();
 }
 
 // Wave 23B True Real-Galaxy 256^3 Live WebGL2 GPU Field Comparator (Swipe | Blink | Δ Diff)
@@ -9700,6 +9706,7 @@ app.loadHostedCatalog().finally(() => {
         if (cmp3dMode !== "off") {
           scheduleCompareCapture(CMP_SETTLE_MS);
         }
+        scheduleView3dRules();
         postToParent({ type: "cgs:colorbar-autorange-changed", ...info });
       };
       v.hooks.onSelect = () => {
@@ -9876,7 +9883,10 @@ window.addEventListener("message", (ev) => {
         for (const cand of EXPLORER_LAYERS[layerId].fields) {
           if (seq !== explorerLayerSeq || cancelled) return;
           try {
-            if (await viewer.setSpecies(cand)) return;
+            if (await viewer.setSpecies(cand)) {
+              scheduleView3dRules();
+              return;
+            }
           } catch {}
         }
       })();
@@ -9939,7 +9949,10 @@ window.addEventListener("message", (ev) => {
     applyCameraPreset(msg.preset, { silent: Boolean(msg.silent) });
   } else if (msg.type === "cgs:renderStudio") {
     if (msg.state && typeof msg.state === "object") {
-      viewer?.applyRenderStudio?.(msg.state);
+      const studioState = colorblindSafeMode && msg.state.volume
+        ? { ...msg.state, volume: { ...msg.state.volume, colormap: "cividis" } }
+        : msg.state;
+      viewer?.applyRenderStudio?.(studioState);
       syncOverlaysRailBtn();
     }
   } else if (msg.type === "cgs:camera") {
@@ -10523,6 +10536,7 @@ const VIEW3D_RULE_TARGETS = {
   halo: ['#v3d-controls [data-p="face-on"]', '#v3d-controls [data-p="edge-on"]', "#v3-dm-halo"],
   smbh: ["#v3-smbh"],
   fov: ["#v3-fov"],
+  colorblindSafe: ["#v3-cmap"],
   starDependents: ["#v3-starmix", "#v3-mu0", "#v3-dust"],
   dustDependents: ["#v3-dust-law"],
   rangeSmooth: ["[data-v3d-range-smooth]"],
@@ -10550,19 +10564,54 @@ function view3dFacts() {
   const fieldB = cmpFieldBSelect?.value || "";
   const unitA = renderMode === "emission" ? null : gasFields[fieldA]?.units;
   const starsCb = el("#v3-stars"), dustCb = el("#v3-dust");
+  const snap = viewer?.getSceneSnapshot?.() || null;
+  const activeSpecies = snap?.species || viewer?.species || fieldA;
+  const fallbackLegendFor = (sp) => {
+    if (!sp || !m) return null;
+    if (snap?.species === sp && snap?.transfer && Number.isFinite(Number(snap.transfer.lo)) && Number.isFinite(Number(snap.transfer.hi))) {
+      const isVelSp = VELOCITY_VIEWS.includes(sp) && renderMode !== "emission";
+      const fm = gasFields[sp];
+      const weighted = fm?.kind === "mass_weighted" || fm?.proj?.kind === "weighted_mean";
+      const units = renderMode === "emission" ? "erg s^-1 cm^-2 arcsec^-2"
+        : isVelSp ? (viewer?.velocity?.units || "km/s")
+        : renderMode === "integral" && !weighted ? (fm?.proj?.units || "cm^-2") : (fm?.units || "");
+      return {
+        species: sp,
+        mode: renderMode,
+        cmap: snap.transfer.cmap || el("#v3-cmap")?.value || "tng_dusk",
+        lo: Number(snap.transfer.lo),
+        hi: Number(snap.transfer.hi),
+        isLog: !isVelSp,
+        units,
+        words: null,
+      };
+    }
+    return null;
+  };
+  const activeLegend = typeof viewer?.getFieldLegend === "function"
+    ? viewer.getFieldLegend(activeSpecies, renderMode)
+    : fallbackLegendFor(activeSpecies);
+  const explorerLegends = {};
+  for (const layerId of Object.keys(EXPLORER_LAYERS)) {
+    const cand = firstExplorerField(layerId, fields);
+    explorerLegends[layerId] = cand
+      ? (typeof viewer?.getFieldLegend === "function" ? viewer.getFieldLegend(cand, renderMode) : fallbackLegendFor(cand))
+      : null;
+  }
   return {
     scale,
     hostR200cKpc: hostR200cKpc(),
     blackHole: resolveSmbhReadoutInfo() !== null,
     mode: renderMode,
-    species: viewer?.species || fieldA,
+    species: activeSpecies,
     projection: viewer?.projectionMode || (pressed('[data-v3d-proj="ortho"]') ? "ortho" : "persp"),
     fov: Number(el("#v3-fov")?.value) || null,
     starsAvailable: viewer?.manifest ? Boolean(viewer.manifest.stars) : null,
     starsOn: Boolean(starsCb?.checked) && !starsCb?.disabled,
     dustOn: Boolean(dustCb?.checked),
     dustLaw: el("#v3-dust-law")?.value || null,
-    cmap: el("#v3-cmap")?.value || null,
+    colorblindSafe: colorblindSafeMode,
+    cmap: activeLegend?.cmap || el("#v3-cmap")?.value || null,
     opacity: Number(el("#v3-op")?.value) || null,
     orbitSpeed: Number(el("#v3-orbit-speed")?.value),
     rangeAuto: pressed("[data-v3d-range-auto]"),
@@ -10577,6 +10626,8 @@ function view3dFacts() {
     // Bricks sit in the loaded (disk) frame like the cube (rebuildSvoWireframe3D); the WGSL camera does not rotate into it yet (#1446)
     webgpuFrameRotated: diskFrameRotated(isLocalViz ? viewer?.frame : null),
     fields,
+    legend: activeLegend,
+    explorerLegends,
   };
 }
 
@@ -10589,6 +10640,13 @@ function applyView3dRules() {
   view3dRulesNow = rules;
   for (const [key, sels] of Object.entries(VIEW3D_RULE_TARGETS)) {
     for (const sel of sels) document.querySelectorAll(sel).forEach((node) => gateControl(node, rules[key]));
+  }
+  if (rules.colorblindSafe) {
+    const cmapSel = document.getElementById("v3-cmap");
+    if (cmapSel && cmapSel.value !== "cividis" && Array.from(cmapSel.options).some((o) => o.value === "cividis")) {
+      cmapSel.value = "cividis";
+      cmapSel.dispatchEvent(new Event("change", { bubbles: true }));
+    }
   }
   // A control that stops applying also stops acting.
   if (rules.halo && partTypeState.dm) setPartTypeLayer("dm", false, { silent: true });
@@ -10625,6 +10683,8 @@ function applyView3dRules() {
     orbitSpeed: facts.orbitSpeed,
     orbitOn: facts.orbitOn,
     mode: facts.mode,
+    legend: facts.legend,
+    explorerLegends: facts.explorerLegends,
   };
   const json = JSON.stringify({ rules, view });
   if (json !== view3dRulesPosted) {

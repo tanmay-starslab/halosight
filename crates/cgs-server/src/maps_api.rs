@@ -278,6 +278,7 @@ fn is_stars_gri_name(name: &str) -> bool {
 /// sharing identical camera, halo-centric `box_rvir`/`half_extent_kpc`, and orientation.
 pub async fn maps_panel_grid_handler(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<PanelGridApiRequest>,
 ) -> Response {
     if req.panels.is_empty() || req.panels.len() > MAX_PANEL_GRID_PANELS {
@@ -401,7 +402,7 @@ pub async fn maps_panel_grid_handler(
     .await;
 
     match res {
-        Ok(Ok(grid)) => Json(grid).into_response(),
+        Ok(Ok(grid)) => crate::binary_payload::respond(&headers, grid),
         Ok(Err(msg)) => *bad_request(msg),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,

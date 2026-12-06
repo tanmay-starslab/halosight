@@ -1,11 +1,13 @@
-//! Dual-Engine GalaPy Panchromatic UV-to-Radio SED Modeling & Dust Attenuation Studio
-//! (Ronconi et al. 2024, A&A, 688, A118; Pantoni et al. 2019, ApJ, 880, 129;
+//! GalaPy-Inspired Panchromatic UV-to-Radio SED Modeling & Dust Attenuation Studio
+//! (Ronconi et al. 2024, A&A, 685, A161; Pantoni et al. 2019, ApJ, 880, 129;
 //!  Charlot & Fall 2000, ApJ, 539, 718).
 //!
-//! Provides a self-contained, physically authentic native Rust panchromatic SED
+//! Provides a self-contained native Rust analytical panchromatic SED preview
 //! engine paired with canonical `run_galapy.py` script export, BibTeX citations,
-//! and a safe, cached, bounded-timeout local Python (`galapy`) bridge probe via
-//! `crate::subprocess_probe`:
+//! and a safe, cached, bounded-timeout local Python (`galapy`) detection probe
+//! via `crate::subprocess_probe` (honoring `CGS_PYTHON` before `PATH`).
+//! Interactive runs execute the built-in Rust analytical preview; the local
+//! Python `galapy` package is probed for exported `run_galapy.py` readiness.
 //!
 //! - **Parametric Star Formation Histories (SFH)**:
 //!   In-situ (Lapi et al. 2017 / Pantoni et al. 2019), Delayed-Exponential, and
@@ -174,7 +176,7 @@ impl Default for GalapyToolkitRequest {
     }
 }
 
-/// Dual-Engine local Python bridge probe result (`GET /api/toolkits/galapy/status`).
+/// Local Python `galapy` detection probe result (`GET /api/toolkits/galapy/status`).
 /// Deliberately omits raw host filesystem paths.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GalapyBridgeStatus {
@@ -778,22 +780,33 @@ fn charlot_fall_optical_depths(lambda_um: f64, req: &GalapyToolkitRequest) -> (f
     (tau_bc.clamp(0.0, 200.0), tau_ism.clamp(0.0, 200.0))
 }
 
-/// Madau (1995) approximate IGM transmission shortward of rest-frame Ly-alpha (0.1216 um).
+/// Madau (1995, ApJ, 441, 18) IGM Lyman-series line blanketing and Lyman-continuum
+/// transmission shortward of rest-frame Ly-alpha (0.121567 um).
 fn igm_transmission(lambda_rest_um: f64, z: f64) -> f64 {
-    if z <= 0.05 || lambda_rest_um >= 0.1216 {
+    const LYMAN_SERIES: [(f64, f64); 4] = [
+        (0.121567, 0.0036),  // Ly-alpha (n=2 -> 1)
+        (0.102572, 0.0017),  // Ly-beta  (n=3 -> 1)
+        (0.097254, 0.0012),  // Ly-gamma (n=4 -> 1)
+        (0.094974, 0.00093), // Ly-delta (n=5 -> 1)
+    ];
+
+    if z <= 0.0 || !z.is_finite() || lambda_rest_um >= 0.121567 {
         return 1.0;
     }
     if lambda_rest_um < 0.0912 {
         let zp1 = 1.0 + z;
         return (-2.0 * zp1 * zp1).exp().clamp(0.0, 1.0);
     }
-    // Ly-alpha forest mean optical depth tau_eff ~ 0.0036 * (1 + z_abs)^3.46
-    let z_abs = (lambda_rest_um * (1.0 / 0.1216)) * (1.0 + z) - 1.0;
-    if z_abs <= 0.0 {
-        return 1.0;
+
+    let lambda_obs_um = lambda_rest_um * (1.0 + z);
+    let mut tau_eff = 0.0;
+    for (lam_line_um, coeff) in LYMAN_SERIES {
+        if lambda_rest_um < lam_line_um && lambda_obs_um > lam_line_um {
+            let zp1_abs = lambda_obs_um / lam_line_um;
+            tau_eff += coeff * zp1_abs.powf(3.46);
+        }
     }
-    let tau_lya = 0.0036 * (1.0 + z_abs).powf(3.46);
-    (-tau_lya).exp().clamp(0.0, 1.0)
+    (-tau_eff).exp().clamp(0.0, 1.0)
 }
 
 /// Unnormalized MIR PAH emission template as a sum of Drude profiles (Draine & Li 2007).
@@ -1156,7 +1169,7 @@ fn build_sfh_time_edges(age_gyr: f64, t_esc_gyr: f64) -> Vec<f64> {
     edges
 }
 
-/// Run the native Rust Dual-Engine GalaPy panchromatic SED model.
+/// Run the native Rust analytical GalaPy-inspired panchromatic SED preview model.
 pub fn run_galapy_toolkit(req: &GalapyToolkitRequest) -> Result<GalapyToolkitResult, String> {
     validate_galapy_request(req)?;
 
@@ -1634,7 +1647,7 @@ pub fn run_galapy_toolkit(req: &GalapyToolkitRequest) -> Result<GalapyToolkitRes
 
     Ok(GalapyToolkitResult {
         preset_id: req.preset_id.clone(),
-        engine_used: "cgs-core native Rust GalaPy panchromatic SED engine".to_string(),
+        engine_used: "cgs-core native Rust analytical panchromatic SED preview".to_string(),
         request: req.clone(),
         summary,
         sfh_curve,
@@ -1698,7 +1711,7 @@ HALOSIGHT_PARAMS = {{
     "include_igm": {include_igm_py},
 }}
 
-# Initialize GalaPy galaxy model (Ronconi et al. 2024, A&A, 688, A118)
+# Initialize GalaPy galaxy model (Ronconi et al. 2024, A&A, 685, A161)
 gxy = GXY(
     age={age_yr:.4e},           # Galaxy age [yr]
     redshift={redshift:.4},
@@ -1771,13 +1784,13 @@ print(f"Computed GalaPy SED: {{len(wl_angstrom)}} wavelength points, peak flux =
 /// Canonical BibTeX entries for GalaPy & Charlot-Fall dust attenuation.
 pub fn galapy_bibtex() -> &'static str {
     r#"@article{Ronconi2024galapy,
-  author  = {{Ronconi}, Tommaso and {Lapi}, Andrea and {Torsello}, Marco and {Bressan}, Alessandro and {Pantoni}, Lara and {Boco}, Lorenzo},
+  author  = {{Ronconi}, T. and {Lapi}, A. and {Torsello}, M. and {Bressan}, A. and {Donevski}, D. and {Pantoni}, L. and {Behiri}, M. and {Boco}, L. and {Cimatti}, A. and {D'Amato}, Q. and {Danese}, L. and {Giulietti}, M. and {Perrotta}, F. and {Silva}, L. and {Talia}, M. and {Massardi}, M.},
   title   = {{GalaPy: A highly optimised C++/Python spectral modelling tool for galaxies}},
   journal = {Astronomy \& Astrophysics},
   year    = {2024},
-  volume  = {688},
-  pages   = {A118},
-  doi     = {10.1051/0004-6361/202348241}
+  volume  = {685},
+  pages   = {A161},
+  doi     = {10.1051/0004-6361/202346978}
 }
 
 @article{Charlot2000dust,
@@ -1792,18 +1805,38 @@ pub fn galapy_bibtex() -> &'static str {
 }"#
 }
 
-/// Safely probe optional local Python `galapy` and `astropy` packages via `subprocess_probe`.
-/// Cached for 60 seconds and never leaks host filesystem paths.
-pub fn detect_local_galapy_bridge() -> GalapyBridgeStatus {
-    let cache = BRIDGE_CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = cache.lock() {
-        if let Some((ts, ref cached)) = *guard {
-            if ts.elapsed() < BRIDGE_CACHE_TTL {
-                return cached.clone();
-            }
+/// Interpreters the status probe tries, in order: `CGS_PYTHON` (when set and non-empty),
+/// then `python3` and `python` on `PATH` (deduplicated).
+fn galapy_probe_interpreters(cgs_python: Option<String>) -> Vec<String> {
+    let mut list = Vec::with_capacity(3);
+    if let Some(py) = cgs_python
+        .map(|p| p.trim().to_string())
+        .filter(|p| !p.is_empty())
+    {
+        list.push(py);
+    }
+    for fallback in ["python3", "python"] {
+        if !list.iter().any(|existing| existing == fallback) {
+            list.push(fallback.to_string());
         }
     }
+    list
+}
 
+fn sanitize_probe_version(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if !trimmed.is_empty()
+        && trimmed.len() <= 48
+        && !trimmed.contains('/')
+        && !trimmed.contains('\\')
+    {
+        trimmed.to_string()
+    } else {
+        "installed".to_string()
+    }
+}
+
+fn probe_galapy_interpreters(interpreters: &[String]) -> GalapyBridgeStatus {
     let probe_script = concat!(
         "import json\n",
         "res = {'galapy': None, 'astropy': False}\n",
@@ -1823,7 +1856,7 @@ pub fn detect_local_galapy_bridge() -> GalapyBridgeStatus {
     let mut galapy_ver: Option<String> = None;
     let mut astropy_ok = false;
 
-    for bin in ["python3", "python"] {
+    for bin in interpreters {
         let mut cmd = Command::new(bin);
         cmd.arg("-c").arg(probe_script);
         if let Ok(output) = crate::subprocess_probe::run_bounded_command_timeout(
@@ -1838,7 +1871,7 @@ pub fn detect_local_galapy_bridge() -> GalapyBridgeStatus {
                         galapy_ver = val
                             .get("galapy")
                             .and_then(|v| v.as_str())
-                            .map(|s| s.to_string());
+                            .map(sanitize_probe_version);
                         astropy_ok = val
                             .get("astropy")
                             .and_then(|v| v.as_bool())
@@ -1852,17 +1885,21 @@ pub fn detect_local_galapy_bridge() -> GalapyBridgeStatus {
 
     let python_galapy_available = galapy_ver.is_some();
     let active_engine = if python_galapy_available {
-        "Dual-Engine (Native Rust + Local Python galapy)".to_string()
+        "Native Rust Analytical Preview (local Python galapy detected for exported scripts)"
+            .to_string()
     } else {
-        "Native Rust Built-in Engine (GalaPy physics)".to_string()
+        "Native Rust Analytical Preview (built-in GalaPy-inspired SED model)".to_string()
     };
     let probe_notes = if let Some(ref v) = galapy_ver {
-        format!("Local Python galapy ({v}) detected; native Rust engine ready for sub-ms interactive SED modeling.")
+        format!(
+            "Local Python galapy ({v}) detected for exported run_galapy.py scripts; interactive Run executes the built-in analytical Rust SED preview."
+        )
     } else {
-        "Native Rust GalaPy engine active; optional local Python galapy package not detected (install with pip install galapy-fit).".to_string()
+        "Interactive Run executes the built-in analytical Rust SED preview; optional local Python galapy not detected (install with pip install galapy-fit to run exported run_galapy.py)."
+            .to_string()
     };
 
-    let status = GalapyBridgeStatus {
+    GalapyBridgeStatus {
         toolkit: "galapy".to_string(),
         native_available: true,
         native_engine: "cgs-core::galapy_toolkit".to_string(),
@@ -1872,7 +1909,23 @@ pub fn detect_local_galapy_bridge() -> GalapyBridgeStatus {
         active_engine,
         install_command: "pip install galapy-fit astropy".to_string(),
         probe_notes,
-    };
+    }
+}
+
+/// Safely probe optional local Python `galapy` and `astropy` packages via `subprocess_probe`.
+/// Honors `CGS_PYTHON` before `PATH`, caches for 60 seconds, and never leaks host filesystem paths.
+pub fn detect_local_galapy_bridge() -> GalapyBridgeStatus {
+    let cache = BRIDGE_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((ts, ref cached)) = *guard {
+            if ts.elapsed() < BRIDGE_CACHE_TTL {
+                return cached.clone();
+            }
+        }
+    }
+
+    let interpreters = galapy_probe_interpreters(std::env::var("CGS_PYTHON").ok());
+    let status = probe_galapy_interpreters(&interpreters);
 
     if let Ok(mut guard) = cache.lock() {
         *guard = Some((Instant::now(), status.clone()));
@@ -1979,9 +2032,102 @@ mod tests {
         assert!(status.native_available);
         assert_eq!(status.toolkit, "galapy");
         let serialized = serde_json::to_string(&status).unwrap();
-        assert!(!serialized.contains("/home/"));
-        assert!(!serialized.contains("/Users/"));
-        assert!(!serialized.contains("/usr/bin/"));
+        assert!(
+            !serialized.contains("/home/")
+                && !serialized.contains("/Users/")
+                && !serialized.contains("/usr/bin/")
+        );
+        assert!(
+            !status.active_engine.to_ascii_lowercase().contains("dual-engine"),
+            "active_engine must not claim Dual-Engine: {}",
+            status.active_engine
+        );
+    }
+
+    #[test]
+    fn galapy_probe_interpreters_honors_cgs_python_first_and_deduplicates() {
+        let with_custom = galapy_probe_interpreters(Some("  /opt/custom/bin/python3  ".to_string()));
+        assert_eq!(
+            with_custom,
+            vec!["/opt/custom/bin/python3", "python3", "python"]
+        );
+
+        let with_py3 = galapy_probe_interpreters(Some("python3".to_string()));
+        assert_eq!(with_py3, vec!["python3", "python"]);
+
+        let with_blank = galapy_probe_interpreters(Some("   ".to_string()));
+        assert_eq!(with_blank, vec!["python3", "python"]);
+
+        let with_none = galapy_probe_interpreters(None);
+        assert_eq!(with_none, vec!["python3", "python"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_galapy_interpreters_executes_cgs_python_shim_and_stays_honest() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-galapy-probe-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let shim = tmp.join("fake_cgs_python.sh");
+        std::fs::write(
+            &shim,
+            "#!/bin/sh\necho '{\"galapy\": \"1.2.3\", \"astropy\": true}'\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&shim).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&shim, perms).unwrap();
+
+        let interpreters = galapy_probe_interpreters(Some(shim.to_string_lossy().into_owned()));
+        let status = probe_galapy_interpreters(&interpreters);
+
+        assert!(status.native_available);
+        assert!(status.python_galapy_available);
+        assert_eq!(status.python_galapy_version.as_deref(), Some("1.2.3"));
+        assert!(status.python_astropy_available);
+        assert!(
+            !status.active_engine.to_ascii_lowercase().contains("dual-engine"),
+            "must not claim Dual-Engine when Run is native Rust preview: {}",
+            status.active_engine
+        );
+        assert!(
+            status.probe_notes.contains("run_galapy.py"),
+            "probe_notes should explain exported script vs interactive preview: {}",
+            status.probe_notes
+        );
+        let serialized = serde_json::to_string(&status).unwrap();
+        assert!(!serialized.contains(&tmp.to_string_lossy().to_string()));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn igm_transmission_shows_madau1995_lyman_series_steps_at_z3() {
+        let z = 3.0;
+        let t_above_lya = igm_transmission(0.130, z);
+        let t_lya_only = igm_transmission(0.110, z); // between Ly-beta (0.1026) and Ly-alpha (0.1216)
+        let t_lya_lyb = igm_transmission(0.100, z); // between Ly-gamma (0.0973) and Ly-beta (0.1026)
+        let t_lya_lyb_lyg = igm_transmission(0.096, z); // between Ly-delta (0.0950) and Ly-gamma (0.0973)
+        let t_all_four = igm_transmission(0.093, z); // between Lyman limit (0.0912) and Ly-delta (0.0950)
+        let t_lyc = igm_transmission(0.085, z); // below Lyman limit (0.0912)
+
+        assert_eq!(t_above_lya, 1.0);
+        assert!(
+            t_above_lya > t_lya_only
+                && t_lya_only > t_lya_lyb
+                && t_lya_lyb > t_lya_lyb_lyg
+                && t_lya_lyb_lyg > t_all_four
+                && t_all_four > t_lyc,
+            "Expected strictly decreasing Madau (1995) transmission steps across Lyman series at z=3: above_lya={t_above_lya}, lya={t_lya_only}, lyb={t_lya_lyb}, lyg={t_lya_lyb_lyg}, lyd={t_all_four}, lyc={t_lyc}"
+        );
+        assert_eq!(igm_transmission(0.100, 0.0), 1.0);
     }
 
     #[test]

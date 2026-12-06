@@ -3,7 +3,7 @@ import { parseSpiceAbsorbers, type SpiceAbsorber } from '../lib/spiceAbsorbers';
 import { APP_VERSION, EMISSION_LINE_MAP, FIELD_MAP, IONS_16 } from '../data/catalog';
 import { volumeDecodeClient } from '../workers/volumeDecodeClient';
 import { getIonAtomicLine, snrPerPixel } from '../lib/kinematics';
-import { BINARY_ACCEPT, readPayload } from './binaryPayload';
+import { BINARY_ACCEPT, isNumericArray, readPayload } from './binaryPayload';
 
 import type {
   CosmicObject,
@@ -521,6 +521,26 @@ export interface SimulationInspectResult {
   recommended_mode?: string;
   inspect_ms?: number;
   [key: string]: unknown;
+}
+
+export interface LocalTextFileReadResponse {
+  path: string;
+  filename: string;
+  size_bytes: number;
+  content: string;
+}
+
+/**
+ * Read a confined local astronomy text file (.csv, .tsv, .dat, .ecsv, .reg)
+ * via `GET /api/fs/read` (used by desktop/Tauri native drag-and-drop).
+ */
+export async function readLocalTextFile(filePath: string): Promise<LocalTextFileReadResponse> {
+  const res = await fetch(`${API_BASE}/api/fs/read?path=${encodeURIComponent(filePath)}`);
+  if (!res.ok) {
+    const body = (await res.json().catch(() => ({}))) as { error?: string };
+    throw new Error(body.error ?? `HTTP ${res.status}`);
+  }
+  return (await res.json()) as LocalTextFileReadResponse;
 }
 
 /**
@@ -2347,7 +2367,7 @@ export function mapRustSpectraPayload(rawSpectra: Array<Record<string, unknown>>
       | { model_flux?: number[]; components?: Array<Record<string, number>> }
       | null
       | undefined;
-    const fluxLsf = (s.flux_lsf as number[]) ?? (s.voigt_fit as number[]) ?? [];
+    const fluxLsf = (s.flux_lsf as ArrayLike<number>) ?? (s.voigt_fit as ArrayLike<number>) ?? [];
     return {
       ionId: String(meta?.id ?? s.name ?? s.ion_id ?? s.ionId ?? `ion-${idx}`),
       label: String(s.label ?? meta?.label ?? `Ion ${idx}`),
@@ -2355,10 +2375,10 @@ export function mapRustSpectraPayload(rawSpectra: Array<Record<string, unknown>>
       wavelengthA: Number(
         s.lambda_a ?? s.wavelength_a ?? s.wavelengthA ?? meta?.wavelengthA ?? 1215.67,
       ),
-      velocity: new Float32Array(((s.velocity_kms ?? s.velocity) as number[]) ?? []),
-      intrinsic: new Float32Array(((s.flux_true ?? s.intrinsic) as number[]) ?? []),
-      noisy: new Float32Array(((s.flux_observed ?? s.noisy) as number[]) ?? []),
-      ...(Array.isArray(s.flux_err) ? { fluxErr: new Float32Array(s.flux_err as number[]) } : {}),
+      velocity: new Float32Array(((s.velocity_kms ?? s.velocity) as ArrayLike<number>) ?? []),
+      intrinsic: new Float32Array(((s.flux_true ?? s.intrinsic) as ArrayLike<number>) ?? []),
+      noisy: new Float32Array(((s.flux_observed ?? s.noisy) as ArrayLike<number>) ?? []),
+      ...(isNumericArray(s.flux_err) ? { fluxErr: new Float32Array(s.flux_err) } : {}),
       voigtFit: new Float32Array(fitObj?.model_flux ?? fluxLsf),
       logNTotal: Number(s.log10_n_cm2 ?? s.log_n_total ?? s.logNTotal ?? 0),
       ewMilliA: Number(

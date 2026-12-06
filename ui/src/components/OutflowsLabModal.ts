@@ -291,6 +291,8 @@ export class OutflowsLabModal {
   private coneHalfAngleDeg = 55;
   private vCutKms = 25;
   private inclinationDeg = 15;
+  private rShellKpc: number | null = null;
+  private activePhases: string[] = [];
 
   private data: OutflowsAnalyzeApiResponse | null = null;
   private hoverLoadingBinIdx: number | null = null;
@@ -889,6 +891,29 @@ export class OutflowsLabModal {
     }
   }
 
+  /** Apply recorded macro parameters (r_shell_kpc, v_cut_kms, phases) and recompute. */
+  applyMacroParams(params: {
+    rShellKpc?: number;
+    vCutKms?: number;
+    phases?: string[];
+  }): void {
+    if (typeof params.vCutKms === 'number' && Number.isFinite(params.vCutKms)) {
+      const clamped = Math.max(0, Math.min(500, Math.round(params.vCutKms)));
+      this.vCutKms = clamped;
+      if (this.vcutSliderEl) this.vcutSliderEl.value = String(clamped);
+      if (this.vcutValEl) this.vcutValEl.textContent = `${clamped}`;
+    }
+    if (typeof params.rShellKpc === 'number' && Number.isFinite(params.rShellKpc) && params.rShellKpc > 0) {
+      this.rShellKpc = params.rShellKpc;
+    }
+    if (Array.isArray(params.phases)) {
+      this.activePhases = [...params.phases];
+    }
+    if (this.openState) {
+      void this.fetchFullAnalysis();
+    }
+  }
+
   close(opts?: { silent?: boolean }): void {
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
@@ -918,6 +943,8 @@ export class OutflowsLabModal {
           v_cut_kms: this.vCutKms,
           inclination_deg: this.inclinationDeg,
           dtb_ion: this.dtbIon,
+          ...(this.rShellKpc !== null ? { r_shell_kpc: this.rShellKpc } : {}),
+          ...(this.activePhases.length > 0 ? { phases: this.activePhases } : {}),
           map_size: 72,
           n_radial_bins: 20,
         }),

@@ -716,6 +716,7 @@ case "$1" in
     echo "Resolved 3 packages"
     if [ "$MODE" = fail ]; then echo "error: hash mismatch" >&2; exit 1; fi
     if [ "$MODE" = sleep ]; then echo "syncing"; sleep 30; fi
+    if [ "$MODE" = slow ]; then echo "syncing"; sleep 0.5; fi
     if [ "$MODE" = latin1 ]; then printf 'caf\351 compiler note\n'; printf 'warn \377\n' >&2; sleep 0.3; fi
     mkdir -p "$UV_PROJECT_ENVIRONMENT/bin"
     printf '#!/bin/sh\nfor last; do :; done\necho "{{\\"ok\\": true}}" > "$last"\necho "import numpy: ok"\n' > "$UV_PROJECT_ENVIRONMENT/bin/python"
@@ -1270,6 +1271,241 @@ async fn a_missing_uv_is_fetched_from_the_bundle_or_the_release_then_installs() 
         m4.start("mini", "install").await.unwrap_err().0,
         StatusCode::CONFLICT
     );
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn two_managers_on_one_root_respect_the_per_group_lock() {
+    let (dir, uv) = fake_uv::setup("envs-two-mgrs");
+    let other = GroupSpec::new("other", MINI_PYPROJECT, MINI_LOCK);
+    let make = || {
+        Arc::new(
+            EnvsManager::new(Some(dir.join("root")), vec![mini(), other.clone()])
+                .with_uv(uv.clone())
+                .with_net_check(NetCheck::Fixed(Ok(()))),
+        )
+    };
+    let a = make();
+    let b = make();
+
+    // Seed a leftover dir in `other` and a file in `cache` to test per-group isolation and cache lock.
+    let other_leftover =
+        dir.join("root/envs/other")
+            .join(format!("{}-{}", lock_hash("x"), lock_hash("y")));
+    std::fs::create_dir_all(&other_leftover).unwrap();
+    let cache_file = dir.join("root/cache/uv/wheel.whl");
+    std::fs::create_dir_all(cache_file.parent().unwrap()).unwrap();
+    std::fs::write(&cache_file, b"cached").unwrap();
+
+    std::fs::write(dir.join("mode"), "sleep").unwrap();
+    let op = a.start("mini", "install").await.unwrap();
+    fake_uv::wait_for_line(&a, &op, "syncing").await;
+    let staging = fake_uv::env_dirs(&a, "mini");
+    assert_eq!(staging.len(), 1, "a created its staging dir");
+
+    // Manager B must skip sweeping `mini`, refuse `remove`/`start` on `mini`, and refuse `clear_cache`,
+    // while still sweeping the unlocked `other` group.
+    let _ = b.status(false);
+    assert_eq!(
+        fake_uv::env_dirs(&a, "mini"),
+        staging,
+        "B's status sweep must preserve A's staging dir"
+    );
+    assert!(
+        !other_leftover.exists(),
+        "unlocked group `other` is still swept"
+    );
+    assert_eq!(b.remove("mini").unwrap_err().0, StatusCode::CONFLICT);
+    assert_eq!(
+        fake_uv::env_dirs(&a, "mini"),
+        staging,
+        "refused remove must preserve A's staging dir"
+    );
+    assert_eq!(
+        b.start("mini", "install").await.unwrap_err().0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(b.clear_cache().unwrap_err().0, StatusCode::CONFLICT);
+    assert!(cache_file.is_file(), "cache must survive while A runs");
+
+    assert!(a.cancel(&op));
+    let done = fake_uv::wait_done(&a, &op).await;
+    assert_eq!(done["cancelled"], true);
+    assert!(fake_uv::env_dirs(&a, "mini").is_empty());
+
+    // Once A finishes, B can acquire the lock and install, clear cache, and remove.
+    std::fs::write(dir.join("mode"), "ok").unwrap();
+    let op2 = b.start("mini", "install").await.unwrap();
+    assert_eq!(fake_uv::wait_done(&b, &op2).await["ok"], true);
+    assert_eq!(fake_uv::state(&a), "ready");
+    assert_eq!(fake_uv::state(&b), "ready");
+    assert!(b.clear_cache().unwrap() > 0);
+    assert!(a.remove("mini").unwrap() > 0);
+    assert_eq!(fake_uv::state(&b), "absent");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn slow_repair_survives_status_and_remove_on_second_manager_and_commits() {
+    let (dir, uv) = fake_uv::setup("envs-slow-repair");
+    let make = || {
+        Arc::new(
+            EnvsManager::new(Some(dir.join("root")), vec![mini()])
+                .with_uv(uv.clone())
+                .with_net_check(NetCheck::Fixed(Ok(()))),
+        )
+    };
+    let a = make();
+    let b = make();
+
+    let op1 = a.start("mini", "install").await.unwrap();
+    assert_eq!(fake_uv::wait_done(&a, &op1).await["ok"], true);
+    assert_eq!(fake_uv::state(&a), "ready");
+
+    std::fs::write(dir.join("mode"), "slow").unwrap();
+    let op2 = a.start("mini", "repair").await.unwrap();
+    fake_uv::wait_for_line(&a, &op2, "syncing").await;
+    assert_eq!(fake_uv::env_dirs(&a, "mini").len(), 2);
+
+    // Repeated status and remove calls on B while A finishes repairing must not delete the staging dir.
+    let b_status = b.clone();
+    let status_task = tokio::task::spawn_blocking(move || {
+        for _ in 0..8 {
+            let _ = b_status.status(false);
+            std::thread::sleep(Duration::from_millis(50));
+        }
+    });
+    assert_eq!(b.remove("mini").unwrap_err().0, StatusCode::CONFLICT);
+    status_task.await.unwrap();
+
+    let done = fake_uv::wait_done(&a, &op2).await;
+    assert_eq!(done["ok"], true, "{done}");
+    assert_eq!(fake_uv::state(&b), "ready");
+    assert_eq!(fake_uv::env_dirs(&b, "mini").len(), 2);
+    if std::env::var_os("CGS_PYTHON").is_none() {
+        assert!(b.managed_python_for_group("mini").is_some());
+    }
+}
+
+#[test]
+fn cross_process_lock_helper() {
+    let Some(lock_path) = std::env::var_os("CGS_TEST_LOCK_PATH") else {
+        return;
+    };
+    let path = PathBuf::from(lock_path);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&path)
+        .unwrap();
+    file.try_lock().expect("child should acquire group lock");
+    {
+        use std::io::Write;
+        let mut out = std::io::stdout();
+        writeln!(out, "LOCKED").unwrap();
+        out.flush().unwrap();
+    }
+    let mut buf = Vec::new();
+    let _ = std::io::Read::read_to_end(&mut std::io::stdin(), &mut buf);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn cross_process_lock_blocks_sweep_remove_start_and_clear_cache() {
+    use std::io::BufRead;
+    let (dir, uv) = fake_uv::setup("envs-xproc-lock");
+    let m = fake_uv::manager(&dir, &uv, mini());
+    let root = m.root().unwrap();
+    let staging = root
+        .join("envs/mini")
+        .join(format!("{}-{}", lock_hash("1"), lock_hash("2")));
+    std::fs::create_dir_all(&staging).unwrap();
+    let cache_file = root.join("cache/uv/pkg.whl");
+    std::fs::create_dir_all(cache_file.parent().unwrap()).unwrap();
+    std::fs::write(&cache_file, b"data").unwrap();
+
+    let exe = std::env::current_exe().unwrap();
+    let lock_path = root.join("locks/mini.lock");
+    let mut child = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "envs::tests::cross_process_lock_helper",
+            "--nocapture",
+        ])
+        .env("CGS_TEST_LOCK_PATH", &lock_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let mut stdout = std::io::BufReader::new(child.stdout.take().unwrap());
+    loop {
+        let mut line = String::new();
+        let n = stdout.read_line(&mut line).unwrap();
+        assert!(n > 0, "child exited before locking {lock_path:?}");
+        if line.trim() == "LOCKED" {
+            break;
+        }
+    }
+
+    let _ = m.status(false);
+    assert!(
+        staging.is_dir(),
+        "status sweep must skip a group locked by another OS process"
+    );
+    assert_eq!(m.remove("mini").unwrap_err().0, StatusCode::CONFLICT);
+    assert!(staging.is_dir());
+    assert_eq!(
+        m.start("mini", "install").await.unwrap_err().0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(m.clear_cache().unwrap_err().0, StatusCode::CONFLICT);
+
+    // Release child's lock by closing stdin and waiting for it to exit.
+    drop(child.stdin.take());
+    let _ = std::io::copy(&mut stdout, &mut std::io::sink());
+    assert!(child.wait().unwrap().success());
+
+    let _ = m.status(false);
+    assert!(
+        !staging.exists(),
+        "once the other process exits, status sweeps the unreferenced dir"
+    );
+    assert!(m.clear_cache().unwrap() > 0);
+    let op = m.start("mini", "install").await.unwrap();
+    assert_eq!(fake_uv::wait_done(&m, &op).await["ok"], true);
+    assert_eq!(fake_uv::state(&m), "ready");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn concurrent_in_process_status_and_remove_do_not_corrupt_install() {
+    let (dir, uv) = fake_uv::setup("envs-inproc-race");
+    std::fs::write(dir.join("mode"), "slow").unwrap();
+    let m = fake_uv::manager(&dir, &uv, mini());
+
+    let op = m.start("mini", "install").await.unwrap();
+    let mut handles = Vec::new();
+    for _ in 0..4 {
+        let m2 = m.clone();
+        handles.push(tokio::task::spawn_blocking(move || {
+            for _ in 0..15 {
+                let _ = m2.status(false);
+                if let Err((code, _)) = m2.remove("mini") {
+                    assert_eq!(code, StatusCode::CONFLICT);
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        }));
+    }
+    let done = fake_uv::wait_done(&m, &op).await;
+    assert_eq!(done["ok"], true, "{done}");
+    for h in handles {
+        h.await.unwrap();
+    }
 }
 
 // ---------------------------------------------------------------------------------------------

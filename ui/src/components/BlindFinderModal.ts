@@ -90,6 +90,7 @@ interface MatchedSystemLine {
   significance_sigma: number;
   ew_rest_ma: number;
   ew_rest_err_ma: number;
+  is_saturated?: boolean;
 }
 
 interface DoubletRatioCheck {
@@ -143,6 +144,7 @@ interface DeblendedComponent {
   b_err_kms: number;
   ew_rest_ma: number;
   ew_rest_err_ma: number;
+  is_saturated?: boolean;
 }
 
 interface TransitionFitOutput {
@@ -176,6 +178,7 @@ interface AutoDeblendResult {
   log10_n_total_err: number;
   converged: boolean;
   bic_curve: BicModelPoint[];
+  bic_null?: number;
   components: DeblendedComponent[];
   transitions: TransitionFitOutput[];
   elapsed_ms: number;
@@ -1165,6 +1168,7 @@ export class BlindFinderModal {
           max_components: this.maxComponents,
           delta_bic_threshold: this.deltaBicThreshold,
           object_name: this.result.object_name,
+          null_test: true,
         }),
         signal: ctrl.signal,
       });
@@ -1176,10 +1180,12 @@ export class BlindFinderModal {
       }
       this.deblend = json;
       this.exportBundle = null;
+      const nullSuffix =
+        this.deblend.optimal_n_comp === 0 ? ' (null model — no significant absorption)' : '';
       this.setStatus(
         `<strong>BIC Deblend Complete</strong><br/>` +
           `${escapeHtml(this.deblend.ion)} at z = ${this.deblend.redshift.toFixed(5)} | ` +
-          `N_comp = ${this.deblend.optimal_n_comp} | ` +
+          `N_comp = ${this.deblend.optimal_n_comp}${nullSuffix} | ` +
           `&chi;&sup2;/&nu; = ${this.deblend.chi2_red.toFixed(2)} (${this.deblend.elapsed_ms.toFixed(1)} ms)`,
       );
       void this.refreshExportBundle();
@@ -1276,7 +1282,7 @@ export class BlindFinderModal {
           data-tip="Optimal Voigt component count minimizing BIC(k) = chi^2 + 3k ln(N_pix) with stopping rule Delta BIC > -6."
         >
           <div class="bf-kpi-label">${formatMathHtml('BIC Optimal $N_{\\rm comp}$')}</div>
-          <div class="bf-kpi-val">${deb ? `${deb.optimal_n_comp} comp` : 'Pending'}</div>
+          <div class="bf-kpi-val">${deb ? (deb.optimal_n_comp === 0 ? '0 comp (null)' : `${deb.optimal_n_comp} comp`) : 'Pending'}</div>
           <div class="bf-kpi-sub">${deb ? `BIC = ${deb.bic.toFixed(1)} | &chi;&sup2;/&nu; = ${deb.chi2_red.toFixed(2)}` : 'Click Deblend System'}</div>
         </div>
         <div class="bf-kpi-card"
@@ -1284,7 +1290,15 @@ export class BlindFinderModal {
           data-tip="Summed column density across all BIC-selected Voigt components with propagated Jacobian covariance uncertainty."
         >
           <div class="bf-kpi-label">${formatMathHtml('Total $\\log_{10} N$ (cm$^{-2}$)')}</div>
-          <div class="bf-kpi-val">${deb ? `${deb.log10_n_total.toFixed(2)} &plusmn; ${deb.log10_n_total_err.toFixed(2)}` : 'N/A'}</div>
+          <div class="bf-kpi-val">${
+            !deb
+              ? 'N/A'
+              : deb.optimal_n_comp === 0
+                ? 'None'
+                : deb.components.some((c) => this.isComponentSaturated(c, deb))
+                  ? `&gt; ${deb.log10_n_total.toFixed(2)}`
+                  : `${deb.log10_n_total.toFixed(2)} &plusmn; ${deb.log10_n_total_err.toFixed(2)}`
+          }</div>
           <div class="bf-kpi-sub">${deb ? `${escapeHtml(deb.ion)} (${deb.line_ids.join(' + ')})` : 'Run deblender'}</div>
         </div>
       </div>
@@ -1495,6 +1509,23 @@ export class BlindFinderModal {
     `;
   }
 
+  private isComponentSaturated(c: DeblendedComponent, deb: AutoDeblendResult): boolean {
+    if (typeof c.is_saturated === 'boolean') return c.is_saturated;
+    if (c.log10_n_cm2 >= 19.0 || deb.transitions.length === 0) return false;
+    return deb.transitions.every((tr) => {
+      const tau0 =
+        (1.4975e-15 * 10 ** c.log10_n_cm2 * tr.f_osc * tr.lambda_rest_a) / Math.max(c.b_kms, 1e-3);
+      return tau0 >= 5.0;
+    });
+  }
+
+  private formatComponentLogN(c: DeblendedComponent, deb: AutoDeblendResult): string {
+    if (this.isComponentSaturated(c, deb)) {
+      return `&gt; ${c.log10_n_cm2.toFixed(2)} <span style="font-size:10px;opacity:0.8;" data-tooltip="Saturated component — column density is a lower limit">(sat)</span>`;
+    }
+    return `${c.log10_n_cm2.toFixed(2)} &plusmn; ${c.log_n_err_dex.toFixed(2)}`;
+  }
+
   private buildDeblendTabHtml(res: BlindFindResult, deb: AutoDeblendResult | null): string {
     const activeSys = res.systems[this.selectedSystemIdx] ?? res.systems[0] ?? null;
     const doubletChips = activeSys
@@ -1516,20 +1547,23 @@ export class BlindFinderModal {
       `;
     }
 
-    const compRows = deb.components
-      .map(
-        (c) => `
+    const compRows =
+      deb.optimal_n_comp === 0 || deb.components.length === 0
+        ? `<tr><td colspan="6" style="text-align:center;color:var(--text-muted);">Null model selected by BIC (no statistically significant absorption component; BIC(0) = ${(deb.bic_null ?? deb.bic).toFixed(1)}).</td></tr>`
+        : deb.components
+            .map(
+              (c) => `
           <tr>
             <td class="bf-mono">c${c.index}</td>
             <td class="bf-mono">${c.z_comp.toFixed(6)}</td>
             <td class="bf-mono">${c.v_center_kms >= 0 ? '+' : ''}${c.v_center_kms.toFixed(1)} &plusmn; ${c.v_err_kms.toFixed(1)}</td>
-            <td class="bf-mono">${c.log10_n_cm2.toFixed(2)} &plusmn; ${c.log_n_err_dex.toFixed(2)}</td>
+            <td class="bf-mono">${this.formatComponentLogN(c, deb)}</td>
             <td class="bf-mono">${c.b_kms.toFixed(1)} &plusmn; ${c.b_err_kms.toFixed(1)}</td>
             <td class="bf-mono">${c.ew_rest_ma.toFixed(1)} &plusmn; ${c.ew_rest_err_ma.toFixed(1)}</td>
           </tr>
         `,
-      )
-      .join('');
+            )
+            .join('');
 
     return `
       <div class="bf-panel">
@@ -1580,7 +1614,7 @@ export class BlindFinderModal {
                 <td class="bf-mono">${c.z_comp.toFixed(5)}</td>
                 <td>${escapeHtml(deb.ion)} (c${c.index})</td>
                 <td class="bf-mono">${c.v_center_kms >= 0 ? '+' : ''}${c.v_center_kms.toFixed(1)} &plusmn; ${c.v_err_kms.toFixed(1)}</td>
-                <td class="bf-mono">${c.log10_n_cm2.toFixed(2)} &plusmn; ${c.log_n_err_dex.toFixed(2)}</td>
+                <td class="bf-mono">${this.formatComponentLogN(c, deb)}</td>
                 <td class="bf-mono">${c.b_kms.toFixed(1)} &plusmn; ${c.b_err_kms.toFixed(1)}</td>
                 <td class="bf-mono">${c.ew_rest_ma.toFixed(1)} &plusmn; ${c.ew_rest_err_ma.toFixed(1)}</td>
                 <td class="bf-mono">${deb.chi2_red.toFixed(2)}</td>
@@ -1590,19 +1624,21 @@ export class BlindFinderModal {
           .join('')
       : '';
 
-    const totalRow = deb
-      ? `
+    const hasSat = deb ? deb.components.some((c) => this.isComponentSaturated(c, deb)) : false;
+    const totalRow =
+      deb && deb.optimal_n_comp > 0
+        ? `
         <tr style="font-weight:650;background:var(--bg-surface-2);">
           <td class="bf-mono">${deb.redshift.toFixed(5)}</td>
           <td>${escapeHtml(deb.ion)} Total (N=${deb.optimal_n_comp})</td>
           <td class="bf-mono">--</td>
-          <td class="bf-mono">${deb.log10_n_total.toFixed(2)} &plusmn; ${deb.log10_n_total_err.toFixed(2)}</td>
+          <td class="bf-mono">${hasSat ? `&gt; ${deb.log10_n_total.toFixed(2)}` : `${deb.log10_n_total.toFixed(2)} &plusmn; ${deb.log10_n_total_err.toFixed(2)}`}</td>
           <td class="bf-mono">--</td>
           <td class="bf-mono">--</td>
           <td class="bf-mono">BIC ${deb.bic.toFixed(1)}</td>
         </tr>
       `
-      : '';
+        : '';
 
     const previewText = this.exportBundle
       ? this.exportPreviewMode === 'latex'

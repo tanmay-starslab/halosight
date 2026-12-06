@@ -1932,6 +1932,7 @@ fn run_spectra_bridge_blocking(args: &[String]) -> Result<String, ApiError> {
     })?;
     let python = resolve_python_executable();
     let mut cmd = std::process::Command::new(&python);
+    crate::security::prepare_isolated_std_subprocess(&mut cmd);
     cmd.arg(&bridge).args(args);
     let output = cgs_core::run_bounded_command_timeout(
         &mut cmd,
@@ -2582,8 +2583,7 @@ pub async fn tng_spectra_fetch_handler(
                     let nearest_idx = tokio::task::spawn_blocking(move || {
                         let canonical = validate_local_hdf5_path_blocking(&lp, &allowed_roots)?;
                         let args = vec![
-                            "--match-subhalo".to_string(),
-                            canonical.display().to_string(),
+                            format!("--match-subhalo={}", canonical.display()),
                             "--pos".to_string(),
                             format!("{},{},{}", sub[0], sub[1], sub[2]),
                             "--box-size".to_string(),
@@ -2672,8 +2672,7 @@ pub async fn tng_spectra_fetch_handler(
                     let nearest_idx = tokio::task::spawn_blocking(move || {
                         let canonical = validate_local_hdf5_path_blocking(&lp, &allowed_roots)?;
                         let args = vec![
-                            "--match-subhalo".to_string(),
-                            canonical.display().to_string(),
+                            format!("--match-subhalo={}", canonical.display()),
                             "--pos".to_string(),
                             format!("{},{},{}", sub[0], sub[1], sub[2]),
                             "--box-size".to_string(),
@@ -2726,8 +2725,7 @@ pub async fn tng_spectra_fetch_handler(
         let raw_json = tokio::task::spawn_blocking(move || {
             let canonical = validate_local_hdf5_path_blocking(&lp, &allowed_roots)?;
             let args = vec![
-                "--extract".to_string(),
-                canonical.display().to_string(),
+                format!("--extract={}", canonical.display()),
                 "--index".to_string(),
                 idx.to_string(),
             ];
@@ -3007,8 +3005,7 @@ async fn compute_tng_spectra_sightlines(
         let hdf5_str = hdf5_path.display().to_string();
         let raw_json = tokio::task::spawn_blocking(move || {
             let args = vec![
-                "--match-subhalo".to_string(),
-                hdf5_str,
+                format!("--match-subhalo={hdf5_str}"),
                 "--pos".to_string(),
                 format!("{},{},{}", sub_pos[0], sub_pos[1], sub_pos[2]),
                 "--box-size".to_string(),
@@ -3280,7 +3277,7 @@ pub async fn tng_spectra_load_local_handler(
         "inspect" => {
             let path_str = canonical.display().to_string();
             let raw_json = tokio::task::spawn_blocking(move || {
-                run_spectra_bridge_blocking(&["--inspect".to_string(), path_str])
+                run_spectra_bridge_blocking(&[format!("--inspect={path_str}")])
             })
             .await
             .map_err(|e| ApiError::internal(format!("Bridge inspect task failed: {e}")))??;
@@ -3313,8 +3310,7 @@ pub async fn tng_spectra_load_local_handler(
                 .to_string();
             let raw_json = tokio::task::spawn_blocking(move || {
                 run_spectra_bridge_blocking(&[
-                    "--extract".to_string(),
-                    path_str,
+                    format!("--extract={path_str}"),
                     "--index".to_string(),
                     idx.to_string(),
                 ])
@@ -3402,8 +3398,7 @@ pub async fn tng_spectra_load_local_handler(
 
             let path_str = canonical.display().to_string();
             let mut args = vec![
-                "--match-subhalo".to_string(),
-                path_str,
+                format!("--match-subhalo={path_str}"),
                 "--pos".to_string(),
                 format!("{},{},{}", sub_pos[0], sub_pos[1], sub_pos[2]),
                 "--max-b-kpc".to_string(),

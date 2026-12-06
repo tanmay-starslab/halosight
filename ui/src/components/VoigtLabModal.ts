@@ -404,6 +404,14 @@ export class VoigtLabModal {
 
   private spectrum: LoadedSpectrumData | null = null;
   private components: ComponentRowState[] = [];
+  private pendingMacroParams: {
+    ion?: string;
+    components?: number;
+    vMinKms?: number;
+    vMaxKms?: number;
+    resolvingPower?: number;
+    tiedKinematics?: boolean;
+  } | null = null;
   private fitResult: VoigtFitApiResponse | null = null;
   private aodResult: AodApiResponse | null = null;
   private continuumNodes: ContinuumNode[] = [];
@@ -913,6 +921,30 @@ export class VoigtLabModal {
     });
   }
 
+  /** Apply recorded macro parameters, open the Voigt Lab, and configure fitting controls. */
+  openWithMacroParams(params: {
+    ion: string;
+    components: number;
+    vMinKms: number;
+    vMaxKms: number;
+    resolvingPower: number;
+    tiedKinematics: boolean;
+  }): void {
+    this.pendingMacroParams = { ...params };
+    const cleanIon = params.ion.trim().toLowerCase();
+    const activeSpecs = this.opts.getActiveSpectra?.() ?? [];
+    const matchingActive = activeSpecs.find(
+      (s) => s.ionId.toLowerCase() === cleanIon || s.label.toLowerCase().includes(cleanIon),
+    );
+    const initialSource: VoigtLabSourceId =
+      cleanIon === 'mgii'
+        ? 'demo_hires_mgii'
+        : matchingActive
+          ? 'active_ion'
+          : 'demo_cos_ovi';
+    this.open(initialSource);
+  }
+
   /** Open the Voigt Lab directly from IonZoomModal with the active sightline ion spectrum. */
   openWithIonSpectrum(spec: IonSpectrum, state?: StudioState): void {
     this.openState = true;
@@ -1097,6 +1129,49 @@ export class VoigtLabModal {
       b_err_kms: null,
       fixed: Boolean(c.fixed),
     }));
+
+    if (this.pendingMacroParams) {
+      const mp = this.pendingMacroParams;
+      this.pendingMacroParams = null;
+      if (typeof mp.resolvingPower === 'number' && Number.isFinite(mp.resolvingPower) && mp.resolvingPower > 10) {
+        this.resolvingPower = mp.resolvingPower;
+        const presetVals = [18000, 45000, 60000];
+        const nearest = presetVals.reduce((best, v) =>
+          Math.abs(v - mp.resolvingPower!) < Math.abs(best - mp.resolvingPower!) ? v : best,
+        );
+        this.rSelEl.value = String(nearest);
+      }
+      if (typeof mp.tiedKinematics === 'boolean') {
+        this.jointDoublet = mp.tiedKinematics;
+      }
+      const targetCount =
+        typeof mp.components === 'number' && Number.isFinite(mp.components)
+          ? Math.max(1, Math.min(8, Math.round(mp.components)))
+          : this.components.length;
+      const vLo =
+        typeof mp.vMinKms === 'number' && Number.isFinite(mp.vMinKms) ? mp.vMinKms : -200;
+      const vHi =
+        typeof mp.vMaxKms === 'number' && Number.isFinite(mp.vMaxKms) ? mp.vMaxKms : 200;
+      const lo = Math.min(vLo, vHi);
+      const hi = Math.max(vLo, vHi);
+      if (this.components.length > targetCount) {
+        this.components = this.components.slice(0, targetCount);
+      } else {
+        while (this.components.length < targetCount) {
+          const frac = targetCount === 1 ? 0.5 : this.components.length / (targetCount - 1);
+          const v = Number((lo + (hi - lo) * frac * 0.5).toFixed(1));
+          this.components.push({
+            v_center_kms: v,
+            v_err_kms: null,
+            log10_n_cm2: 13.8,
+            log_n_err_dex: null,
+            b_kms: 20,
+            b_err_kms: null,
+            fixed: false,
+          });
+        }
+      }
+    }
 
     this.uploadLamInputEl.value = data.lambda_rest_a.toFixed(2);
     this.uploadZInputEl.value = data.redshift.toFixed(4);

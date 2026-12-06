@@ -47,9 +47,8 @@ const LSF_DOMAIN_UM: (f64, f64) = (0.55, 5.5);
 const COARSE_STEP_SIGMA: f64 = 1.0;
 /// Hard cap on the coarse grid (bounds runtime; a warning is emitted when it binds).
 const MAX_Z_GRID: usize = 40_000;
-/// Coarse local minima within this delta chi2 of the coarse best are refined.
-const DCHI2_REFINE: f64 = 100.0;
-const MAX_REFINED_MINIMA: usize = 24;
+/// Maximum number of deepest coarse local minima refined on a fine sub-grid.
+const MAX_REFINED_MINIMA: usize = 48;
 /// Grid points in the adaptive posterior window around the best minimum.
 const N_POSTERIOR_WINDOW: usize = 201;
 /// The posterior window grows until both edges have at least this delta chi2.
@@ -108,6 +107,74 @@ pub fn parse_jwst_fits_spectrum(raw_bytes: &[u8]) -> Result<JwstSpectrum1D, Stri
     Ok((wave_um, flux_ujy, err_ujy))
 }
 
+/// Parse a CSV / TSV / whitespace-delimited 1D JWST NIRSpec spectrum into
+/// `(wave_um, flux_ujy, err_ujy)`.
+///
+/// Accepts 2-column `(wave, flux)` or 3+-column `(wave, flux, err, ...)` tables
+/// with optional `#` comments and header rows (including HaloSight's own exported
+/// `wave_um,flux_ujy,err_ujy,...` CSV). Wavelengths with median `> 100` are treated
+/// as Angstroms and converted to microns; rows are sorted by ascending wavelength.
+pub fn parse_jwst_csv_spectrum(text: &str) -> Result<JwstSpectrum1D, String> {
+    let mut rows: Vec<(f64, f64, Option<f64>)> = Vec::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let tokens: Vec<&str> = if line.contains(',') {
+            line.split(',').map(str::trim).filter(|s| !s.is_empty()).collect()
+        } else {
+            line.split_whitespace().collect()
+        };
+        if tokens.len() < 2 {
+            continue;
+        }
+        let Ok(w) = tokens[0].parse::<f64>() else {
+            continue; // skip header row
+        };
+        let Ok(f) = tokens[1].parse::<f64>() else {
+            continue;
+        };
+        let e = tokens.get(2).and_then(|t| t.parse::<f64>().ok());
+        if w.is_finite() && w > 0.0 && f.is_finite() {
+            rows.push((w, f, e.filter(|v| v.is_finite() && *v > 0.0)));
+        }
+    }
+    if rows.len() < MIN_CUSTOM_POINTS {
+        return Err(format!(
+            "CSV/ASCII spectrum has only {} valid numeric rows (minimum {MIN_CUSTOM_POINTS})",
+            rows.len()
+        ));
+    }
+    rows.sort_by(|a, b| a.0.total_cmp(&b.0));
+    rows.dedup_by(|a, b| (a.0 - b.0).abs() <= 1e-12);
+    if rows.len() < MIN_CUSTOM_POINTS {
+        return Err(format!(
+            "CSV/ASCII spectrum has only {} unique wavelength points (minimum {MIN_CUSTOM_POINTS})",
+            rows.len()
+        ));
+    }
+    if rows.len() > MAX_CUSTOM_POINTS {
+        return Err(format!(
+            "CSV/ASCII spectrum has {} points (maximum {MAX_CUSTOM_POINTS})",
+            rows.len()
+        ));
+    }
+    let median_w = rows[rows.len() / 2].0;
+    let wave_scale = if median_w > 100.0 { 1.0e-4 } else { 1.0 };
+
+    let mut wave_um = Vec::with_capacity(rows.len());
+    let mut flux_ujy = Vec::with_capacity(rows.len());
+    let mut err_ujy = Vec::with_capacity(rows.len());
+    for (w, f, e_opt) in rows {
+        let e = e_opt.unwrap_or_else(|| (f.abs() * 0.05).max(1e-3));
+        wave_um.push(w * wave_scale);
+        flux_ujy.push(f);
+        err_ujy.push(e.max(1e-9));
+    }
+    Ok((wave_um, flux_ujy, err_ujy))
+}
+
 /// JWST NIRSpec MSA disperser / filter combination.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -150,13 +217,14 @@ impl NirspecGrating {
         }
     }
 
-    /// Nominal pixel count across the NIRSpec MSA detector for this disperser.
+    /// Native pixel count across the NIRSpec MSA detector for this disperser
+    /// (~435 pixels for PRISM/CLEAR, ~1661 pixels for medium-resolution gratings).
     pub fn n_pixels(self) -> usize {
         match self {
-            Self::PrismClear => 380,
-            Self::G140mF100lp => 520,
-            Self::G235mF170lp => 520,
-            Self::G395mF290lp => 520,
+            Self::PrismClear => 435,
+            Self::G140mF100lp => 1661,
+            Self::G235mF170lp => 1661,
+            Self::G395mF290lp => 1661,
         }
     }
 
@@ -174,42 +242,43 @@ impl NirspecGrating {
 
 /// Evaluate the wavelength-dependent JWST NIRSpec MSA spectral resolving power
 /// `R(lambda) = lambda / FWHM_LSF(lambda)` for a given grating and compact-source
-/// shutter scaling factor `lsf_scale` (`1.0` = uniform illumination JDox curve;
-/// `1.3-1.8` = compact point-source under-filling the 0.20" MSA shutter).
+/// shutter scaling factor `lsf_scale` (`1.0` = uniform illumination STScI JDox
+/// `jwst_nirspec_*_disp.fits` curve; `1.3-1.8` = compact point-source under-filling
+/// the 0.20" MSA shutter).
+///
+/// Curves are linearly interpolated from the embedded STScI JWST NIRSpec dispersion
+/// reference tables (`jwst_nirspec_prism_disp.fits`, `jwst_nirspec_g140m_disp.fits`,
+/// `jwst_nirspec_g235m_disp.fits`, `jwst_nirspec_g395m_disp.fits`), identical to the
+/// tables loaded by `gbrammer/msaexp` (`SpectrumSampler(...).spec["R"]`).
 pub fn nirspec_lsf_r(grating: NirspecGrating, wave_um: f64, lsf_scale: f64) -> f64 {
-    let w = wave_um.clamp(0.55, 5.5);
-    let r_base = match grating {
-        // Piecewise smooth approximation to JDox NIRSpec PRISM/CLEAR R(lambda):
-        // ~100 at 0.6 um, minimum ~31 near 1.15 um, rising smoothly to ~300 at 5.0 um.
-        NirspecGrating::PrismClear => {
-            if w < 1.15 {
-                31.0 + 69.0 * ((1.15 - w) / 0.55).powf(1.65)
-            } else {
-                31.0 + 275.0 * ((w - 1.15) / 3.95).powf(1.42)
-            }
-        }
-        // Medium-resolution gratings: R ~ 1000 * (lambda / lambda_ref)
-        NirspecGrating::G140mF100lp => 1000.0 * (w / 1.40),
-        NirspecGrating::G235mF170lp => 1000.0 * (w / 2.35),
-        NirspecGrating::G395mF290lp => 1000.0 * (w / 3.95),
+    let table = match grating {
+        NirspecGrating::PrismClear => crate::msaexp_disp_data::PRISM_DISP,
+        NirspecGrating::G140mF100lp => crate::msaexp_disp_data::G140M_DISP,
+        NirspecGrating::G235mF170lp => crate::msaexp_disp_data::G235M_DISP,
+        NirspecGrating::G395mF290lp => crate::msaexp_disp_data::G395M_DISP,
     };
+    let (r_base, _) = crate::msaexp_disp_data::interp_disp(table, wave_um);
     (r_base * lsf_scale).max(15.0)
 }
 
 /// Generate the native JWST NIRSpec MSA wavelength grid in microns for `grating`.
+///
+/// Uses the embedded STScI `DLDS(lambda)` dispersion curve for `PRISM/CLEAR`
+/// (non-linear prism dispersion, 435 native pixels) and linear dispersion across
+/// 1661 native pixels for the medium-resolution gratings (`G140M`, `G235M`, `G395M`).
 pub fn nirspec_wave_grid_um(grating: NirspecGrating) -> Vec<f64> {
     let (wmin, wmax) = grating.wave_bounds_um();
     let n = grating.n_pixels();
     match grating {
         NirspecGrating::PrismClear => {
-            // Non-linear PRISM dispersion: integrate dlambda ~ lambda / (2.2 * R(lambda))
+            // Non-linear PRISM dispersion: integrate STScI DLDS(lambda) [um/pix]
             let mut raw = Vec::with_capacity(n);
             let mut w = wmin;
             raw.push(w);
             for _ in 1..n {
-                let r = nirspec_lsf_r(grating, w, 1.0);
-                let dw = (w / (2.2 * r)).max(0.0025);
-                w += dw;
+                let (_, dlds) =
+                    crate::msaexp_disp_data::interp_disp(crate::msaexp_disp_data::PRISM_DISP, w);
+                w += dlds.max(0.002);
                 raw.push(w);
             }
             let last = *raw.last().unwrap_or(&wmax);
@@ -237,9 +306,12 @@ struct EmissionLineSpec {
     fiducial_rel_flux: f64,
 }
 
-const N_LINES: usize = 10;
+/// Extended vacuum rest-frame nebular emission-line catalog aligned with
+/// `gbrammer/msaexp` (`msaexp/data/linelist.ecsv`) and NIST ASD vacuum wavelengths.
+const N_LINES: usize = 32;
 
 const EMISSION_LINES: [EmissionLineSpec; N_LINES] = [
+    // Rest-UV
     EmissionLineSpec {
         name: "lya",
         label: "Ly-alpha",
@@ -247,10 +319,83 @@ const EMISSION_LINES: [EmissionLineSpec; N_LINES] = [
         fiducial_rel_flux: 0.45,
     },
     EmissionLineSpec {
+        name: "civ_1549",
+        label: "CIV 1549",
+        rest_wave_um: 0.154_948,
+        fiducial_rel_flux: 0.08,
+    },
+    EmissionLineSpec {
+        name: "heii_1640",
+        label: "HeII 1640",
+        rest_wave_um: 0.164_039,
+        fiducial_rel_flux: 0.04,
+    },
+    EmissionLineSpec {
+        name: "oiii_1663",
+        label: "OIII]1663",
+        rest_wave_um: 0.166_585,
+        fiducial_rel_flux: 0.03,
+    },
+    EmissionLineSpec {
+        name: "ciii_1908",
+        label: "CIII]1908",
+        rest_wave_um: 0.190_873,
+        fiducial_rel_flux: 0.12,
+    },
+    EmissionLineSpec {
+        name: "mgii_2799",
+        label: "MgII 2799",
+        rest_wave_um: 0.279_994,
+        fiducial_rel_flux: 0.06,
+    },
+    // Blue optical (Balmer series + [OII]/[NeIII]/[OIII]4363/HeI/HeII)
+    EmissionLineSpec {
         name: "oii_3727",
         label: "[OII]3727",
         rest_wave_um: 0.372_848,
         fiducial_rel_flux: 0.42,
+    },
+    EmissionLineSpec {
+        name: "neiii_3869",
+        label: "[NeIII]3869",
+        rest_wave_um: 0.386_986,
+        fiducial_rel_flux: 0.14,
+    },
+    EmissionLineSpec {
+        name: "hei_3889",
+        label: "HeI+H8 3889",
+        rest_wave_um: 0.388_975,
+        fiducial_rel_flux: 0.05,
+    },
+    EmissionLineSpec {
+        name: "hepsilon",
+        label: "H-epsilon",
+        rest_wave_um: 0.397_120,
+        fiducial_rel_flux: 0.06,
+    },
+    EmissionLineSpec {
+        name: "hdelta",
+        label: "H-delta",
+        rest_wave_um: 0.410_290,
+        fiducial_rel_flux: 0.09,
+    },
+    EmissionLineSpec {
+        name: "hgamma",
+        label: "H-gamma",
+        rest_wave_um: 0.434_168,
+        fiducial_rel_flux: 0.16,
+    },
+    EmissionLineSpec {
+        name: "oiii_4363",
+        label: "[OIII]4363",
+        rest_wave_um: 0.436_444,
+        fiducial_rel_flux: 0.04,
+    },
+    EmissionLineSpec {
+        name: "heii_4686",
+        label: "HeII 4686",
+        rest_wave_um: 0.468_687,
+        fiducial_rel_flux: 0.02,
     },
     EmissionLineSpec {
         name: "hbeta",
@@ -269,6 +414,25 @@ const EMISSION_LINES: [EmissionLineSpec; N_LINES] = [
         label: "[OIII]5007",
         rest_wave_um: 0.500_824,
         fiducial_rel_flux: 1.72,
+    },
+    // Red optical
+    EmissionLineSpec {
+        name: "hei_5876",
+        label: "HeI 5876",
+        rest_wave_um: 0.587_725,
+        fiducial_rel_flux: 0.04,
+    },
+    EmissionLineSpec {
+        name: "oi_6300",
+        label: "[OI]6300",
+        rest_wave_um: 0.630_205,
+        fiducial_rel_flux: 0.03,
+    },
+    EmissionLineSpec {
+        name: "nii_6548",
+        label: "[NII]6548",
+        rest_wave_um: 0.654_986,
+        fiducial_rel_flux: 0.06,
     },
     EmissionLineSpec {
         name: "halpha",
@@ -297,10 +461,53 @@ const EMISSION_LINES: [EmissionLineSpec; N_LINES] = [
         fiducial_rel_flux: 0.06,
     },
     EmissionLineSpec {
+        name: "ariii_7136",
+        label: "[ArIII]7136",
+        rest_wave_um: 0.713_777,
+        fiducial_rel_flux: 0.03,
+    },
+    // Rest-NIR ([SIII], HeI 10830, Paschen & Brackett series)
+    EmissionLineSpec {
+        name: "siii_9069",
+        label: "[SIII]9069",
+        rest_wave_um: 0.907_110,
+        fiducial_rel_flux: 0.08,
+    },
+    EmissionLineSpec {
+        name: "siii_9532",
+        label: "[SIII]9532",
+        rest_wave_um: 0.953_320,
+        fiducial_rel_flux: 0.20,
+    },
+    EmissionLineSpec {
+        name: "hei_10830",
+        label: "HeI 10830",
+        rest_wave_um: 1.083_330,
+        fiducial_rel_flux: 0.10,
+    },
+    EmissionLineSpec {
+        name: "pa_gamma",
+        label: "Pa-gamma",
+        rest_wave_um: 1.094_109,
+        fiducial_rel_flux: 0.04,
+    },
+    EmissionLineSpec {
+        name: "pa_beta",
+        label: "Pa-beta",
+        rest_wave_um: 1.282_159,
+        fiducial_rel_flux: 0.08,
+    },
+    EmissionLineSpec {
         name: "pa_alpha",
         label: "Pa-alpha",
         rest_wave_um: 1.875_610,
         fiducial_rel_flux: 0.16,
+    },
+    EmissionLineSpec {
+        name: "br_gamma",
+        label: "Br-gamma",
+        rest_wave_um: 2.166_120,
+        fiducial_rel_flux: 0.02,
     },
 ];
 
@@ -971,23 +1178,141 @@ pub fn validate_request(req: &MsaexpToolkitRequest) -> Result<(), String> {
     Ok(())
 }
 
-/// Evaluate IGM Gunn-Peterson Lyman-alpha break transmission at observed `wave_um`
-/// for redshift `z`.
-fn igm_lyman_transmission(wave_um: f64, z: f64) -> f64 {
-    if z < 1.5 {
+/// Inoue et al. (2014, MNRAS, 442, 1805, Table 2) Lyman-series LAF & DLA
+/// coefficients for transitions `n = 2..=40`: `(lambda_A, A_LAF1, A_LAF2, A_LAF3, A_DLA1, A_DLA2)`.
+const INOUE14_LYMAN_SERIES: &[(f64, f64, f64, f64, f64, f64)] = &[
+    (1215.670, 1.68976e-02, 2.35379e-03, 1.02611e-04, 1.61698e-04, 5.38995e-05),
+    (1025.720, 4.69229e-03, 6.53625e-04, 2.84940e-05, 1.54539e-04, 5.15129e-05),
+    (972.537, 2.23898e-03, 3.11884e-04, 1.35962e-05, 1.49767e-04, 4.99222e-05),
+    (949.743, 1.31901e-03, 1.83735e-04, 8.00974e-06, 1.46031e-04, 4.86769e-05),
+    (937.803, 8.70656e-04, 1.21280e-04, 5.28707e-06, 1.42893e-04, 4.76312e-05),
+    (930.748, 6.17843e-04, 8.60640e-05, 3.75186e-06, 1.40159e-04, 4.67196e-05),
+    (926.226, 4.60924e-04, 6.42055e-05, 2.79897e-06, 1.37714e-04, 4.59048e-05),
+    (923.150, 3.56887e-04, 4.97135e-05, 2.16720e-06, 1.35495e-04, 4.51650e-05),
+    (920.963, 2.84278e-04, 3.95992e-05, 1.72628e-06, 1.33452e-04, 4.44841e-05),
+    (919.352, 2.31771e-04, 3.22851e-05, 1.40743e-06, 1.31561e-04, 4.38536e-05),
+    (918.129, 1.92348e-04, 2.67936e-05, 1.16804e-06, 1.29785e-04, 4.32617e-05),
+    (917.181, 1.62155e-04, 2.25878e-05, 9.84689e-07, 1.28117e-04, 4.27056e-05),
+    (916.429, 1.38498e-04, 1.92925e-05, 8.41033e-07, 1.26540e-04, 4.21799e-05),
+    (915.824, 1.19611e-04, 1.66615e-05, 7.26340e-07, 1.25041e-04, 4.16804e-05),
+    (915.329, 1.04314e-04, 1.45306e-05, 6.33446e-07, 1.23614e-04, 4.12046e-05),
+    (914.919, 9.17397e-05, 1.27791e-05, 5.57091e-07, 1.22248e-04, 4.07494e-05),
+    (914.576, 8.12784e-05, 1.13219e-05, 4.93564e-07, 1.20938e-04, 4.03127e-05),
+    (914.286, 7.25069e-05, 1.01000e-05, 4.40299e-07, 1.19681e-04, 3.98938e-05),
+    (914.039, 6.50549e-05, 9.06198e-06, 3.95047e-07, 1.18469e-04, 3.94896e-05),
+    (913.826, 5.86816e-05, 8.17421e-06, 3.56345e-07, 1.17298e-04, 3.90995e-05),
+    (913.641, 5.31918e-05, 7.40949e-06, 3.23008e-07, 1.16167e-04, 3.87225e-05),
+    (913.480, 4.84261e-05, 6.74563e-06, 2.94068e-07, 1.15071e-04, 3.83572e-05),
+    (913.339, 4.42740e-05, 6.16726e-06, 2.68854e-07, 1.14011e-04, 3.80037e-05),
+    (913.215, 4.06311e-05, 5.65981e-06, 2.46733e-07, 1.12983e-04, 3.76609e-05),
+    (913.104, 3.73821e-05, 5.20723e-06, 2.27003e-07, 1.11972e-04, 3.73241e-05),
+    (913.006, 3.45377e-05, 4.81102e-06, 2.09731e-07, 1.11002e-04, 3.70005e-05),
+    (912.918, 3.19891e-05, 4.45601e-06, 1.94255e-07, 1.10051e-04, 3.66836e-05),
+    (912.839, 2.97110e-05, 4.13867e-06, 1.80421e-07, 1.09125e-04, 3.63749e-05),
+    (912.768, 2.76635e-05, 3.85346e-06, 1.67987e-07, 1.08220e-04, 3.60734e-05),
+    (912.703, 2.58178e-05, 3.59636e-06, 1.56779e-07, 1.07337e-04, 3.57789e-05),
+    (912.645, 2.41479e-05, 3.36374e-06, 1.46638e-07, 1.06473e-04, 3.54909e-05),
+    (912.592, 2.26347e-05, 3.15296e-06, 1.37450e-07, 1.05629e-04, 3.52096e-05),
+    (912.543, 2.12567e-05, 2.96100e-06, 1.29081e-07, 1.04802e-04, 3.49340e-05),
+    (912.499, 1.99967e-05, 2.78549e-06, 1.21430e-07, 1.03991e-04, 3.46636e-05),
+    (912.458, 1.88476e-05, 2.62543e-06, 1.14452e-07, 1.03198e-04, 3.43994e-05),
+    (912.420, 1.77928e-05, 2.47850e-06, 1.08047e-07, 1.02420e-04, 3.41402e-05),
+    (912.385, 1.68222e-05, 2.34330e-06, 1.02153e-07, 1.01657e-04, 3.38856e-05),
+    (912.353, 1.59286e-05, 2.21882e-06, 9.67268e-08, 1.00908e-04, 3.36359e-05),
+    (912.324, 1.50996e-05, 2.10334e-06, 9.16925e-08, 1.00168e-04, 3.33895e-05),
+];
+
+/// Evaluate the published Inoue et al. (2014, MNRAS, 442, 1805, DOI:10.1093/mnras/stu936)
+/// analytic IGM transmission `exp(-tau_IGM)` at observed wavelength `wave_um` (microns)
+/// for source redshift `z`, matching `eazy.igm.Inoue14` / `msaexp.resample_numba.compute_igm`.
+pub fn inoue14_igm_transmission(wave_um: f64, z: f64) -> f64 {
+    if z <= 0.0 || !wave_um.is_finite() || wave_um <= 0.0 {
         return 1.0;
     }
-    let lya_obs = 0.121_567 * (1.0 + z);
-    let lyc_obs = 0.091_175 * (1.0 + z);
-    if wave_um >= lya_obs {
-        1.0
-    } else if wave_um <= lyc_obs {
-        0.005
-    } else {
-        // Effective Ly-alpha forest optical depth tau_eff ~ 0.0036 * (1+z)^3.46
-        let tau = (0.0036 * (1.0 + z).powf(3.46)).min(12.0);
-        (-tau).exp().max(0.01)
+    let wi = wave_um * 1.0e4; // observed wavelength in Angstroms
+    let one_plus_z = 1.0 + z;
+    if wi >= 1215.670 * one_plus_z {
+        return 1.0;
     }
+
+    const Z1_LAF: f64 = 1.2;
+    const Z2_LAF: f64 = 4.7;
+    const Z1_DLA: f64 = 2.0;
+    const LAM_L: f64 = 911.8;
+
+    let mut tau = 0.0_f64;
+
+    // 1. Lyman series (n = 2..40): LAF + DLA (Inoue+ 2014 Eqs. 20-21 & Table 2)
+    for &(lsj, alaf1, alaf2, alaf3, adla1, adla2) in INOUE14_LYMAN_SERIES {
+        if wi < lsj * one_plus_z {
+            let x = wi / lsj;
+            if wi < lsj * (1.0 + Z1_LAF) {
+                tau += alaf1 * x.powf(1.2);
+            } else if wi < lsj * (1.0 + Z2_LAF) {
+                tau += alaf2 * x.powf(3.7);
+            } else {
+                tau += alaf3 * x.powf(5.5);
+            }
+
+            if wi < lsj * (1.0 + Z1_DLA) {
+                tau += adla1 * x * x;
+            } else {
+                tau += adla2 * x * x * x;
+            }
+        }
+    }
+
+    // 2. Lyman continuum (lambda_obs < 911.8 * (1 + z)): DLA + LAF (Inoue+ 2014 Eqs. 25-29)
+    if wi < LAM_L * one_plus_z {
+        let xl = wi / LAM_L;
+        // LC DLA
+        if z < Z1_DLA {
+            tau += 0.2113 * one_plus_z.powi(2)
+                - 0.07661 * one_plus_z.powf(2.3) * xl.powf(-0.3)
+                - 0.1347 * xl.powi(2);
+        } else if wi >= LAM_L * (1.0 + Z1_DLA) {
+            tau += 0.04696 * one_plus_z.powi(3)
+                - 0.01779 * one_plus_z.powf(3.3) * xl.powf(-0.3)
+                - 0.02916 * xl.powi(3);
+        } else {
+            tau += 0.6340
+                + 0.04696 * one_plus_z.powi(3)
+                - 0.01779 * one_plus_z.powf(3.3) * xl.powf(-0.3)
+                - 0.1347 * xl.powi(2)
+                - 0.2905 * xl.powf(-0.3);
+        }
+
+        // LC LAF
+        if z < Z1_LAF {
+            tau += 0.3248 * (xl.powf(1.2) - one_plus_z.powf(-0.9) * xl.powf(2.1));
+        } else if z < Z2_LAF {
+            if wi >= LAM_L * (1.0 + Z1_LAF) {
+                tau += 2.545e-2 * (one_plus_z.powf(1.6) * xl.powf(2.1) - xl.powf(3.7));
+            } else {
+                tau += 2.545e-2 * one_plus_z.powf(1.6) * xl.powf(2.1)
+                    + 0.3248 * xl.powf(1.2)
+                    - 0.2496 * xl.powf(2.1);
+            }
+        } else if wi > LAM_L * (1.0 + Z2_LAF) {
+            tau += 5.221e-4 * (one_plus_z.powf(3.4) * xl.powf(2.1) - xl.powf(5.5));
+        } else if wi >= LAM_L * (1.0 + Z1_LAF) {
+            tau += 5.221e-4 * one_plus_z.powf(3.4) * xl.powf(2.1)
+                + 0.2182 * xl.powf(2.1)
+                - 2.545e-2 * xl.powf(3.7);
+        } else {
+            tau += 5.221e-4 * one_plus_z.powf(3.4) * xl.powf(2.1)
+                + 0.3248 * xl.powf(1.2)
+                - 3.140e-2 * xl.powf(2.1);
+        }
+    }
+
+    (-tau.max(0.0)).exp()
+}
+
+/// Evaluate IGM Lyman-alpha forest & Lyman-continuum transmission at observed `wave_um`
+/// for redshift `z` using Inoue et al. (2014, MNRAS, 442, 1805).
+fn igm_lyman_transmission(wave_um: f64, z: f64) -> f64 {
+    inoue14_igm_transmission(wave_um, z)
 }
 
 /// Abramowitz & Stegun (1964) Eq. 7.1.26 error function `erf(x)` (max error < 1.5e-7).
@@ -1544,6 +1869,8 @@ struct MsaexpFitWorkspace {
     /// Per active line: `(line_idx, i_lo, i_hi, val_offset)`.
     line_meta: Vec<(usize, usize, usize, usize)>,
     model_buf: Vec<f64>,
+    /// Per-pixel Inoue+ (2014) IGM transmission buffer for pixels blueward of Ly-alpha.
+    igm_buf: Vec<f64>,
 }
 
 impl MsaexpFitWorkspace {
@@ -1563,6 +1890,7 @@ impl MsaexpFitWorkspace {
             line_vals: Vec::with_capacity(n_w),
             line_meta: Vec::with_capacity(EMISSION_LINES.len()),
             model_buf: vec![0.0_f64; n_w],
+            igm_buf: vec![1.0_f64; n_w],
         }
     }
 }
@@ -1608,11 +1936,15 @@ fn fit_at_redshift(
     for (idx, line) in EMISSION_LINES.iter().enumerate() {
         let obs_w = line.rest_wave_um * one_plus_z;
         if obs_w >= wmin + 0.002 && obs_w <= wmax - 0.002 {
-            line_in_cov[idx] = true;
             let r_eff = nirspec_lsf_r(grating, obs_w, lsf_scale);
             let sig_lsf = obs_w / (FWHM_TO_SIGMA * r_eff);
             let sig_vel = obs_w * vel_over_c;
             let sig_tot = (sig_lsf * sig_lsf + sig_vel * sig_vel).sqrt().max(1e-5);
+            let edge_margin = (3.0 * sig_tot).max(0.002);
+            if obs_w < wmin + edge_margin || obs_w > wmax - edge_margin {
+                continue;
+            }
+            line_in_cov[idx] = true;
             let inv_sqrt2_sig = 1.0 / (std::f64::consts::SQRT_2 * sig_tot);
             let half_win = 6.0 * sig_tot;
             let win_lo = obs_w - half_win;
@@ -1640,29 +1972,16 @@ fn fit_at_redshift(
     let n_lines = ws.line_meta.len();
     let n_basis = n_spline + n_lines;
 
-    // IGM piecewise-constant transmission parameters for this trial z
-    let (lya_idx, lyc_idx, t_forest) = if z >= 1.5 {
-        let lya_obs = 0.121_567 * (1.0 + z);
-        if lya_obs > wmin {
-            let lyc_obs = 0.091_175 * (1.0 + z);
-            let lya_i = wave.partition_point(|&w| w < lya_obs);
-            let lyc_i = wave.partition_point(|&w| w <= lyc_obs);
-            let tau = (0.0036 * (1.0 + z).powf(3.46)).min(12.0);
-            (lya_i, lyc_i, (-tau).exp().max(0.01))
-        } else {
-            (0, 0, 1.0)
+    // Inoue et al. (2014) IGM transmission for pixels blueward of Ly-alpha (0.121567 * (1 + z))
+    let lya_obs = 0.121_567 * one_plus_z;
+    let lya_idx = if z > 0.0 && lya_obs > wmin {
+        let idx = wave.partition_point(|&w| w < lya_obs);
+        for (i, slot) in ws.igm_buf[..idx].iter_mut().enumerate() {
+            *slot = inoue14_igm_transmission(wave[i], z);
         }
+        idx
     } else {
-        (0, 0, 1.0)
-    };
-    let igm_at = |i: usize| -> f64 {
-        if i >= lya_idx {
-            1.0
-        } else if i < lyc_idx {
-            0.005
-        } else {
-            t_forest
-        }
+        0
     };
 
     // Assemble normal equations: ATA = B^T W B + ridge * I, ATy = B^T W y
@@ -1676,33 +1995,23 @@ fn fit_at_redshift(
             ws.ata[a * n_basis + b] = ctx.base_spline_ata[a * n_spline + b];
         }
     }
-    if lya_idx > 0 {
-        let lyc_end = lyc_idx.min(lya_idx);
-        for &(range_start, range_end, igm) in &[
-            (0usize, lyc_end, 0.005_f64),
-            (lyc_end, lya_idx, t_forest),
-        ] {
-            if range_start >= range_end {
+    for i in 0..lya_idx {
+        let igm = ws.igm_buf[i];
+        let d_igm = igm - 1.0;
+        let d_igm2 = igm * igm - 1.0;
+        let iv_d = ctx.inv_var[i] * d_igm2;
+        let yw_d = ctx.yw[i] * d_igm;
+        for a in 0..n_spline {
+            let ba = ctx.raw_spline[a * n_w + i];
+            if ba == 0.0 {
                 continue;
             }
-            let d_igm = igm - 1.0;
-            let d_igm2 = igm * igm - 1.0;
-            for i in range_start..range_end {
-                let iv_d = ctx.inv_var[i] * d_igm2;
-                let yw_d = ctx.yw[i] * d_igm;
-                for a in 0..n_spline {
-                    let ba = ctx.raw_spline[a * n_w + i];
-                    if ba == 0.0 {
-                        continue;
-                    }
-                    ws.aty[a] += ba * yw_d;
-                    let ba_iv = ba * iv_d;
-                    for b in a..n_spline {
-                        let bb = ctx.raw_spline[b * n_w + i];
-                        if bb != 0.0 {
-                            ws.ata[a * n_basis + b] += ba_iv * bb;
-                        }
-                    }
+            ws.aty[a] += ba * yw_d;
+            let ba_iv = ba * iv_d;
+            for b in a..n_spline {
+                let bb = ctx.raw_spline[b * n_w + i];
+                if bb != 0.0 {
+                    ws.ata[a * n_basis + b] += ba_iv * bb;
                 }
             }
         }
@@ -1724,7 +2033,7 @@ fn fit_at_redshift(
             aty_a += ga * ctx.yw[i];
             let ga_iv = ga * ctx.inv_var[i];
             diag_a += ga_iv * ga;
-            let igm = igm_at(i);
+            let igm = if i < lya_idx { ws.igm_buf[i] } else { 1.0 };
             let ga_iv_igm = ga_iv * igm;
             for s in 0..n_spline {
                 let bs = ctx.raw_spline[s * n_w + i];
@@ -1837,14 +2146,8 @@ fn fit_at_redshift(
             *dst += ck * sv;
         }
     }
-    if lya_idx > 0 {
-        let lyc_end = lyc_idx.min(lya_idx);
-        for slot in &mut ws.model_buf[..lyc_end] {
-            *slot *= 0.005;
-        }
-        for slot in &mut ws.model_buf[lyc_end..lya_idx] {
-            *slot *= t_forest;
-        }
+    for (slot, &igm) in ws.model_buf[..lya_idx].iter_mut().zip(ws.igm_buf[..lya_idx].iter()) {
+        *slot *= igm;
     }
 
     let continuum = if compute_full_outputs {
@@ -2043,6 +2346,17 @@ pub fn msaexp_bibtex() -> String {
   volume       = 661,
   pages        = {A81},
   doi          = {10.1051/0004-6361/202142673}
+}
+
+@article{Inoue2014IGM,
+  author       = {{Inoue}, Akio K. and {Shimizu}, Ikkoh and {Iwata}, Ikuru and {Tanaka}, Masayuki},
+  title        = {{An updated analytic model for attenuation by the intergalactic medium}},
+  journal      = {\mnras},
+  year         = 2014,
+  volume       = 442,
+  number       = 2,
+  pages        = {1805--1820},
+  doi          = {10.1093/mnras/stu936}
 }"#
     .to_string()
 }
@@ -2132,14 +2446,12 @@ pub fn run_msaexp_toolkit(req: &MsaexpToolkitRequest) -> Result<MsaexpToolkitRes
         .collect();
     let coarse_chi2: Vec<f64> = coarse_z.iter().map(|&z| chi2_at(z, &mut fit_ws)).collect();
 
-    // 2. Refine every coarse local minimum within DCHI2_REFINE of the coarse best.
-    let coarse_best = coarse_chi2.iter().copied().fold(f64::INFINITY, f64::min);
+    // 2. Refine the deepest coarse local minima (up to MAX_REFINED_MINIMA) so competing
+    //    line identifications are never missed even when a high-SNR line falls mid-step on the coarse grid.
     let mut minima: Vec<usize> = (0..n_coarse)
         .filter(|&k| {
             let c = coarse_chi2[k];
-            c <= coarse_best + DCHI2_REFINE
-                && (k == 0 || c < coarse_chi2[k - 1])
-                && (k + 1 == n_coarse || c <= coarse_chi2[k + 1])
+            (k == 0 || c < coarse_chi2[k - 1]) && (k + 1 == n_coarse || c <= coarse_chi2[k + 1])
         })
         .collect();
     minima.sort_by(|&a, &b| coarse_chi2[a].total_cmp(&coarse_chi2[b]));
@@ -2906,7 +3218,20 @@ mod tests {
             ..Default::default()
         };
         let res = run_msaexp_toolkit(&req).unwrap();
-        assert_ne!(res.z_quality, "ok", "single-line spectrum reported ok (z={})", res.z_spec);
+        assert_ne!(
+            res.z_quality,
+            "ok",
+            "single-line spectrum reported ok (z={}, note={}, alt={:?}, dchi2_alt={:?}, lines={:?})",
+            res.z_spec,
+            res.z_quality_note,
+            res.z_alt,
+            res.dchi2_alt,
+            res.lines
+                .iter()
+                .filter(|l| l.snr >= 2.5)
+                .map(|l| (l.name.as_str(), l.snr))
+                .collect::<Vec<_>>()
+        );
         assert!(res.trace_2d.synthetic_from_1d, "2D trace from 1D input must be flagged");
         assert!(!run_msaexp_toolkit(&ceers()).unwrap().trace_2d.synthetic_from_1d);
     }
@@ -2968,6 +3293,152 @@ mod tests {
         let sii: Vec<_> = res.lines.iter().filter(|l| l.name.starts_with("sii_")).collect();
         assert_eq!(sii.len(), 2);
         assert!((sii[0].rest_wave_um - 0.671_829).abs() < 1e-6 && (sii[1].rest_wave_um - 0.673_267).abs() < 1e-6);
+    }
+
+    #[test]
+    fn stsci_dispersion_curves_match_reference_fits_for_every_disperser() {
+        // Reference values from STScI jwst_nirspec_*_disp.fits (identical to msaexp 0.9.20 SpectrumSampler.spec["R"]).
+        let prism_ref = [
+            (0.60, 63.98),
+            (1.00, 31.82),
+            (1.20, 30.09),
+            (1.50, 33.62),
+            (2.00, 48.67),
+            (2.50, 71.59),
+            (3.40, 129.58),
+            (5.00, 285.80),
+        ];
+        for (w, expected) in prism_ref {
+            let got = nirspec_lsf_r(NirspecGrating::PrismClear, w, 1.0);
+            assert!(
+                ((got - expected) / expected).abs() < 0.005,
+                "PRISM R({w} um): got {got:.2}, expected STScI {expected:.2}"
+            );
+        }
+
+        let g140m_ref = [(1.0, 712.50), (1.4, 999.60), (1.8, 1289.46)];
+        for (w, expected) in g140m_ref {
+            let got = nirspec_lsf_r(NirspecGrating::G140mF100lp, w, 1.0);
+            assert!(
+                ((got - expected) / expected).abs() < 0.002,
+                "G140M R({w} um): got {got:.2}, expected STScI {expected:.2}"
+            );
+        }
+
+        let g235m_ref = [(1.7, 722.15), (2.35, 1000.33), (3.1, 1324.58)];
+        for (w, expected) in g235m_ref {
+            let got = nirspec_lsf_r(NirspecGrating::G235mF170lp, w, 1.0);
+            assert!(
+                ((got - expected) / expected).abs() < 0.002,
+                "G235M R({w} um): got {got:.2}, expected STScI {expected:.2}"
+            );
+        }
+
+        let g395m_ref = [(2.9, 732.68), (3.95, 1000.00), (5.2, 1321.45)];
+        for (w, expected) in g395m_ref {
+            let got = nirspec_lsf_r(NirspecGrating::G395mF290lp, w, 1.0);
+            assert!(
+                ((got - expected) / expected).abs() < 0.002,
+                "G395M R({w} um): got {got:.2}, expected STScI {expected:.2}"
+            );
+        }
+    }
+
+    #[test]
+    fn native_nirspec_pixel_counts_and_extended_line_list() {
+        assert_eq!(NirspecGrating::PrismClear.n_pixels(), 435);
+        assert_eq!(nirspec_wave_grid_um(NirspecGrating::PrismClear).len(), 435);
+        for g in [
+            NirspecGrating::G140mF100lp,
+            NirspecGrating::G235mF170lp,
+            NirspecGrating::G395mF290lp,
+        ] {
+            assert_eq!(g.n_pixels(), 1661);
+            assert_eq!(nirspec_wave_grid_um(g).len(), 1661);
+        }
+
+        assert!(EMISSION_LINES.len() >= 30);
+        for req_name in [
+            "lya",
+            "civ_1549",
+            "ciii_1908",
+            "mgii_2799",
+            "oii_3727",
+            "neiii_3869",
+            "hdelta",
+            "hgamma",
+            "oiii_4363",
+            "hbeta",
+            "oiii_4959",
+            "oiii_5007",
+            "nii_6548",
+            "halpha",
+            "nii_6583",
+            "sii_6716",
+            "sii_6731",
+            "siii_9069",
+            "siii_9532",
+            "hei_10830",
+            "pa_beta",
+            "pa_alpha",
+            "br_gamma",
+        ] {
+            assert!(
+                EMISSION_LINES.iter().any(|l| l.name == req_name),
+                "missing expected msaexp line {req_name}"
+            );
+        }
+    }
+
+    #[test]
+    fn inoue14_igm_matches_published_model_and_has_no_ad_hoc_floor() {
+        // Reference values from Inoue et al. (2014, MNRAS 442, 1805) / msaexp compute_igm
+        let cases = [
+            (0.5, 0.0800 * 1.5, 8.573712e-01),
+            (0.5, 0.1100 * 1.5, 9.756245e-01),
+            (2.0, 0.0800 * 3.0, 5.570370e-01),
+            (2.0, 0.1100 * 3.0, 9.085425e-01),
+            (3.0, 0.0900 * 4.0, 5.463458e-01),
+            (3.0, 0.1100 * 4.0, 7.579250e-01),
+            (5.0, 0.0800 * 6.0, 2.553245e-03),
+            (5.0, 0.1100 * 6.0, 2.894893e-01),
+            (7.0, 0.0900 * 8.0, 4.687187e-05),
+            (7.0, 0.1100 * 8.0, 4.055059e-03),
+            (7.0, 0.1250 * 8.0, 1.0),
+        ];
+        for (z, w_obs_um, expected) in cases {
+            let got = inoue14_igm_transmission(w_obs_um, z);
+            assert!(
+                ((got - expected) / expected.max(1e-30)).abs() < 1e-4,
+                "Inoue14(z={z}, w_obs={w_obs_um} um): got {got:.6e}, expected {expected:.6e}"
+            );
+        }
+        // At z = 10, transmission below Ly-alpha must drop far below the old ad-hoc 0.01 / 0.005 floors.
+        let t_z10_lyaf = inoue14_igm_transmission(0.1100 * 11.0, 10.0);
+        assert!(t_z10_lyaf < 1e-10, "expected deep z=10 IGM trough, got {t_z10_lyaf:e}");
+        let bib = msaexp_bibtex();
+        assert!(bib.contains("Inoue2014IGM") && bib.contains("10.1093/mnras/stu936"));
+    }
+
+    #[test]
+    fn parse_jwst_csv_spectrum_parses_microns_and_angstroms() {
+        let mut csv = String::from("# HaloSight export\nwave_um,flux_ujy,err_ujy\n");
+        for i in 0..30 {
+            csv.push_str(&format!("{:.4},{:.4},{:.4}\n", 1.0 + i as f64 * 0.05, 0.5, 0.02));
+        }
+        let (w, f, e) = parse_jwst_csv_spectrum(&csv).expect("valid CSV should parse");
+        assert_eq!(w.len(), 30);
+        assert!((w[0] - 1.0).abs() < 1e-9 && (f[0] - 0.5).abs() < 1e-9 && (e[0] - 0.02).abs() < 1e-9);
+
+        // Angstrom wavelengths (> 100) auto-convert to microns
+        let mut ang = String::new();
+        for i in 0..24 {
+            ang.push_str(&format!("{:.1} {:.4} {:.4}\n", 10000.0 + i as f64 * 500.0, 1.2, 0.05));
+        }
+        let (wa, _, _) = parse_jwst_csv_spectrum(&ang).expect("Angstrom ASCII should parse");
+        assert!((wa[0] - 1.0).abs() < 1e-9);
+
+        assert!(parse_jwst_csv_spectrum("1.0,2.0,0.1\n").is_err());
     }
 
     /// Executes the exported `run_msaexp.py` against real msaexp on a SPEC1D file written

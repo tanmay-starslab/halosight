@@ -11,6 +11,7 @@ import {
   installDesktopLinkRouting,
   isTauriRuntime,
   openNativeSnapshot,
+  readLocalTextFile,
   toServerAssetUrl,
 } from './api/coreClient';
 import { initLiveRpcSync, liveRpcClient } from './api/liveRpc';
@@ -54,13 +55,24 @@ import {
   basenameOf,
   extractNativePathFromDrop,
   findFirstObjectForScale,
-  hasDraggedFiles,
   readFavoriteIds,
   unitToKpcFactor,
   writeFavoriteIds,
 } from './lib/appOrchestration';
+import {
+  createWindowDndController,
+  hasOpenModalDropzone,
+  type GlobalDropRouteHandlers,
+} from './lib/windowDndController';
 import { normalizeDeepLinkLabId } from './lib/deepLinks';
 import { createLazyModal } from './lib/lazyModal';
+import {
+  applyMacroCastSightline,
+  applyMacroLabOrExportStep,
+  applyMacroSetCamera,
+  applyMacroSetRendering,
+  type MacroReplayDeps,
+} from './lib/macroReplay';
 import {
   bindTauriEventSafe,
   disposeTauriListenerBag,
@@ -123,7 +135,6 @@ import {
 import type {
   ColormapId,
   CosmicObject,
-  EmissionLineId,
   FieldId,
   ScaleId,
   SpectraViewMode,
@@ -527,65 +538,13 @@ interface TauriGlobalLike {
   };
 }
 
-interface GlobalDropRouteHandlers {
-  onActivateWorkspace: (ws: WorkspaceId) => void;
-  onRouteFitsFile: (file: File) => void;
-  onRouteDs9RegionFile: (file: File) => void;
-  onRouteSpectrumTableFile: (file: File) => void;
-  onRouteNativeFitsPath: (fullPath: string) => void;
-}
-
 function installWindowHdf5DropOverlay(
   root: HTMLElement,
   ensureHdf5Modal: () => Promise<{ el: HTMLElement }>,
   showToast: (message: string, sub?: string) => void,
   handlers: GlobalDropRouteHandlers,
+  isUniversalImporterOpen?: () => boolean,
 ): () => void {
-  let overlay: HTMLElement | null = null;
-  let overlayLoading: Promise<HTMLElement | null> | null = null;
-  let disposed = false;
-  let dragDepth = 0;
-  let visible = false;
-
-  const ensureOverlayMounted = (): Promise<HTMLElement | null> => {
-    if (overlay) return Promise.resolve(overlay);
-    if (!overlayLoading) {
-      overlayLoading = import('./lib/dndOverlay')
-        .then(({ mountWindowDndOverlay }) => {
-          const el = mountWindowDndOverlay(root);
-          if (disposed) {
-            el.remove();
-            return null;
-          }
-          overlay = el;
-          el.classList.toggle('visible', visible);
-          el.setAttribute('aria-hidden', String(!visible));
-          return el;
-        })
-        .catch(() => {
-          overlayLoading = null;
-          return null;
-        });
-    }
-    return overlayLoading;
-  };
-
-  const setVisible = (next: boolean) => {
-    if (visible === next) return;
-    visible = next;
-    if (overlay) {
-      overlay.classList.toggle('visible', next);
-      overlay.setAttribute('aria-hidden', String(!next));
-    } else if (next) {
-      void ensureOverlayMounted();
-    }
-  };
-
-  const resetOverlay = () => {
-    dragDepth = 0;
-    setVisible(false);
-  };
-
   const openHdf5ModalPrefilled = (filename: string, errorMessage?: string) => {
     store.closeAllModals();
     store.patch({ hdf5ModalOpen: true });
@@ -653,134 +612,37 @@ function installWindowHdf5DropOverlay(
     }
   };
 
-  const handleNativePaths = (paths: string[]) => {
-    const cleaned = paths.filter((p): p is string => typeof p === 'string' && p.trim().length > 0);
-    if (cleaned.length === 0) return;
-    void import('./lib/fileDropRouter').then(({ pickPrimaryDroppedFile }) => {
-      const primary = pickPrimaryDroppedFile(cleaned);
-      if (!primary) return;
-      const targetPath = cleaned.find((p) => basenameOf(p) === primary.filename) ?? cleaned[0];
-
-      if (primary.category === 'fits') {
-        handlers.onActivateWorkspace('fits');
-        handlers.onRouteNativeFitsPath(targetPath);
-        return;
-      }
-      if (primary.category === 'hdf5' || primary.category === 'numpy-volume') {
-        handlers.onActivateWorkspace('cgm');
-        void loadNativePath(targetPath);
-        return;
-      }
-      if (primary.category === 'spectrum-table') {
-        handlers.onActivateWorkspace('spectra');
-        showToast('Routed to Spectra workspace', primary.filename);
-        return;
-      }
-      if (primary.category === 'ds9-region') {
-        handlers.onActivateWorkspace('fits');
-        showToast('Routed to 2D Maps workspace', primary.filename);
-        return;
-      }
-      uisfx.play('click');
-      showToast('Drop a supported file (.fits, .hdf5, .h5, .csv, .tsv, .reg)', basenameOf(targetPath));
-    });
-  };
-
-  const onDragEnter = (e: DragEvent) => {
-    if (!hasDraggedFiles(e)) return;
-    e.preventDefault();
-    dragDepth += 1;
-    setVisible(true);
-  };
-
-  const onDragOver = (e: DragEvent) => {
-    if (!hasDraggedFiles(e)) return;
-    e.preventDefault();
-    if (e.dataTransfer) {
-      e.dataTransfer.dropEffect = 'copy';
-    }
-    if (!visible) setVisible(true);
-  };
-
-  const onDragLeave = (e: DragEvent) => {
-    if (!visible && dragDepth === 0) return;
-    dragDepth = Math.max(0, dragDepth - 1);
-    if (dragDepth === 0 || e.relatedTarget === null) {
-      resetOverlay();
-    }
-  };
-
-  const onDrop = (e: DragEvent) => {
-    const dt = e.dataTransfer;
-    const files = Array.from(dt?.files ?? []);
-    const dtNativePath = extractNativePathFromDrop(null, dt);
-    const isFileDrop = hasDraggedFiles(e) || files.length > 0 || dtNativePath !== null;
-    resetOverlay();
-    if (!isFileDrop) return;
-
-    e.preventDefault();
-    e.stopPropagation();
-
-    if (files.length === 0) {
-      if (dtNativePath) {
-        handleNativePaths([dtNativePath]);
-      }
-      return;
-    }
-
-    void import('./lib/fileDropRouter').then(({ classifyDroppedFile, pickPrimaryDroppedFile }) => {
+  const controller = createWindowDndController({
+    root,
+    showToast,
+    playSound: (kind) => uisfx.play(kind),
+    handlers,
+    loadNativeSimulationPath: loadNativePath,
+    openHdf5ModalPrefilled,
+    readNativeTextFile: (fullPath) => readLocalTextFile(fullPath),
+    isUniversalImporterOpen,
+    resolveBrowserNativePaths: async (files, _dt, dtNativePath) => {
+      const { pickPrimaryDroppedFile } = await import('./lib/fileDropRouter');
       const primaryRoute = pickPrimaryDroppedFile(files.map((f) => f.name));
       const targetFile = primaryRoute
         ? files.find((f) => f.name === primaryRoute.filename) ?? files[0] ?? null
         : files[0] ?? null;
       const nativePath = extractNativePathFromDrop(targetFile, null) ?? dtNativePath;
-      if (nativePath) {
-        handleNativePaths([nativePath]);
-        return;
-      }
-      if (!targetFile) return;
+      if (!nativePath) return null;
+      const allPaths = files
+        .map((f) => extractNativePathFromDrop(f, null))
+        .filter((p): p is string => Boolean(p));
+      return allPaths.length > 0 ? allPaths : [nativePath];
+    },
+  });
 
-      const route = classifyDroppedFile(targetFile.name);
-      if (!route.supported) {
-        uisfx.play('click');
-        showToast('Drop a supported file (.fits, .hdf5, .h5, .csv, .tsv, .reg)', targetFile.name);
-        return;
-      }
-
-      if (route.category === 'fits') {
-        uisfx.play('select');
-        handlers.onActivateWorkspace('fits');
-        handlers.onRouteFitsFile(targetFile);
-      } else if (route.category === 'ds9-region') {
-        uisfx.play('select');
-        handlers.onActivateWorkspace('fits');
-        handlers.onRouteDs9RegionFile(targetFile);
-      } else if (route.category === 'spectrum-table') {
-        uisfx.play('select');
-        handlers.onActivateWorkspace('spectra');
-        handlers.onRouteSpectrumTableFile(targetFile);
-      } else {
-        uisfx.play('popover-open');
-        handlers.onActivateWorkspace('cgm');
-        openHdf5ModalPrefilled(targetFile.name);
-        showToast('Simulation file ready to load', targetFile.name);
-      }
-    });
-  };
-
-  const onKeyDown = (e: KeyboardEvent) => {
-    if (e.key === 'Escape' && visible) {
-      resetOverlay();
-    }
-  };
-
-  window.addEventListener('dragenter', onDragEnter, true);
-  window.addEventListener('dragover', onDragOver, true);
-  window.addEventListener('dragleave', onDragLeave, true);
-  window.addEventListener('drop', onDrop, true);
-  window.addEventListener('dragend', resetOverlay, true);
-  window.addEventListener('blur', resetOverlay);
-  window.addEventListener('keydown', onKeyDown, true);
+  window.addEventListener('dragenter', controller.onDragEnter, true);
+  window.addEventListener('dragover', controller.onDragOver, true);
+  window.addEventListener('dragleave', controller.onDragLeave, true);
+  window.addEventListener('drop', controller.onDrop, true);
+  window.addEventListener('dragend', controller.resetOverlay, true);
+  window.addEventListener('blur', controller.resetOverlay);
+  window.addEventListener('keydown', controller.onKeyDown, true);
 
   // Optional Tauri v2/v1 desktop native file-drop event integration (no npm package required)
   const tauriBag: TauriListenerBag = { disposed: false, unlisteners: [] };
@@ -790,37 +652,41 @@ function installWindowHdf5DropOverlay(
       bindTauriEventSafe(tauriListen, eventName, handler, tauriBag);
     };
 
-    bindTauri('tauri://drag-enter', () => setVisible(true));
-    bindTauri('tauri://drag-over', () => setVisible(true));
-    bindTauri('tauri://drag-leave', () => resetOverlay());
+    bindTauri('tauri://drag-enter', () => {
+      if (!hasOpenModalDropzone(root)) controller.setVisible(true);
+    });
+    bindTauri('tauri://drag-over', () => {
+      if (!hasOpenModalDropzone(root)) controller.setVisible(true);
+    });
+    bindTauri('tauri://drag-leave', () => controller.resetOverlay());
     bindTauri('tauri://drag-drop', (ev) => {
-      resetOverlay();
+      controller.resetOverlay();
       const payload = ev.payload as TauriDragPayload | string[] | undefined;
       const paths = Array.isArray(payload) ? payload : Array.isArray(payload?.paths) ? payload.paths : [];
-      handleNativePaths(paths);
+      void controller.handleNativePaths(paths);
     });
     // Tauri v1 event aliases
-    bindTauri('tauri://file-drop-hover', () => setVisible(true));
-    bindTauri('tauri://file-drop-cancelled', () => resetOverlay());
+    bindTauri('tauri://file-drop-hover', () => {
+      if (!hasOpenModalDropzone(root)) controller.setVisible(true);
+    });
+    bindTauri('tauri://file-drop-cancelled', () => controller.resetOverlay());
     bindTauri('tauri://file-drop', (ev) => {
-      resetOverlay();
+      controller.resetOverlay();
       const paths = Array.isArray(ev.payload) ? (ev.payload as string[]) : [];
-      handleNativePaths(paths);
+      void controller.handleNativePaths(paths);
     });
   }
 
   return () => {
-    window.removeEventListener('dragenter', onDragEnter, true);
-    window.removeEventListener('dragover', onDragOver, true);
-    window.removeEventListener('dragleave', onDragLeave, true);
-    window.removeEventListener('drop', onDrop, true);
-    window.removeEventListener('dragend', resetOverlay, true);
-    window.removeEventListener('blur', resetOverlay);
-    window.removeEventListener('keydown', onKeyDown, true);
-    disposed = true;
+    window.removeEventListener('dragenter', controller.onDragEnter, true);
+    window.removeEventListener('dragover', controller.onDragOver, true);
+    window.removeEventListener('dragleave', controller.onDragLeave, true);
+    window.removeEventListener('drop', controller.onDrop, true);
+    window.removeEventListener('dragend', controller.resetOverlay, true);
+    window.removeEventListener('blur', controller.resetOverlay);
+    window.removeEventListener('keydown', controller.onKeyDown, true);
     disposeTauriListenerBag(tauriBag);
-    overlay?.remove();
-    overlay = null;
+    controller.dispose();
   };
 }
 
@@ -2462,6 +2328,90 @@ function bootstrap(): void {
     return !signal?.aborted;
   };
 
+  const macroReplayDeps: MacroReplayDeps = {
+    getState: () => store.get(),
+    patchStore: (patch) => store.patch(patch),
+    updateRay: (patch) => store.updateRay(patch),
+    updateTransfer: (patch) => store.updateTransfer(patch),
+    updateSpectraControls: (patch) => store.updateSpectraControls(patch),
+    unitToKpcFactor,
+    setCameraPreset: (preset) => viewport.setCameraPreset(preset),
+    setProjection: (mode, fov) => viewport.setProjection(mode, fov),
+    setFov: (fov) => viewport.setFov(fov),
+    stepCamera: (step) => viewport.stepCamera(step),
+    setCloudyModel: (model) => {
+      spectra.setSelectedCloudyModel(model);
+    },
+    setSelectedIon: (ionId) => {
+      spectra.selectIonBySpecies(ionId);
+    },
+    castRay: () => spectra.castRay(),
+    findReplayObject,
+    selectAndAwaitObject,
+    getAllObjects: () => [...store.get().nativeSnapshots, ...CATALOG_OBJECTS],
+    setAnalysisTab: () => setActiveRightTab(spectra.el, 'analysis'),
+    openArchiveCollector: () => openArchiveCollector(),
+    openVoigtLabWithParams: async (params) => {
+      await voigtLabModal.openWith((m) => m.openWithMacroParams(params));
+    },
+    openDiskIsmWithParams: async (params) => {
+      await diskIsmModal.openWith((m) => {
+        m.open();
+        m.applyMacroParams(params);
+      });
+    },
+    openBayesianWithParams: async (params) => {
+      await bayesianAbsorberModal.openWith(async (m) => {
+        await m.open();
+        m.applyMacroParams(params);
+      });
+    },
+    openOutflowsWithParams: async (params) => {
+      await outflowsLabModal.openWith((m) => {
+        m.open();
+        m.applyMacroParams(params);
+      });
+    },
+    openDmHaloWithParams: async (params) => {
+      await dmHaloLabModal.openWith((m) => {
+        m.open();
+        m.applyMacroParams(params);
+      });
+    },
+    openIgmP1dWithParams: async (params) => {
+      await igmEorModal.openWith((m) => {
+        m.open('lya_p1d');
+        m.applyMacroParams(params);
+      });
+    },
+    openMhdWithParams: async (params) => {
+      await mhdTopologyModal.openWith((m) => {
+        m.open();
+        m.applyMacroParams(params);
+      });
+    },
+    openFitsExportWithParams: async (params) => {
+      if (params.field) {
+        store.patch({ activeField: params.field as FieldId });
+      }
+      activateWorkspace('fits');
+      const fw = await ensureFitsWorkspaceLoaded();
+      fw.applyMacroExportConfig(params);
+    },
+    openVoInteropWithParams: async (params) => {
+      await voInteropModal.openWith((m) => {
+        m.open(params.broadcastSamp ? 'samp' : 'votable');
+        m.applyMacroParams(params);
+      });
+    },
+    openProjectBibtexWithParams: async (params) => {
+      await projectBundleModal.openWith((m) => {
+        m.open('reproducibility');
+        m.applyMacroParams(params);
+      });
+    },
+  };
+
   const replayMacroStep = async (
     step: MacroStep,
     signal?: AbortSignal,
@@ -2499,95 +2449,16 @@ function bootstrap(): void {
         return { applied: true, detail: `${k.sim} #${k.subhalo_id}` };
       }
       case 'set_camera': {
-        if (
-          k.preset === 'face-on' ||
-          k.preset === 'edge-on' ||
-          k.preset === 'iso' ||
-          k.preset === 'reset'
-        ) {
-          viewport.setCameraPreset(k.preset as CameraPreset);
-        }
-        if (typeof k.azimuth_deg === 'number' || typeof k.elevation_deg === 'number') {
-          store.updateRay({
-            ...(typeof k.azimuth_deg === 'number' && Number.isFinite(k.azimuth_deg)
-              ? { azimuthDeg: k.azimuth_deg }
-              : {}),
-            ...(typeof k.elevation_deg === 'number' && Number.isFinite(k.elevation_deg)
-              ? { inclinationDeg: 90 - k.elevation_deg }
-              : {}),
-          });
-        }
-        return { applied: true };
+        return applyMacroSetCamera(k, macroReplayDeps);
       }
       case 'set_rendering': {
-        const renderMode =
-          k.render_mode === 'absorption' ||
-          k.render_mode === 'emission' ||
-          k.render_mode === 'volume' ||
-          k.render_mode === 'slice'
-            ? k.render_mode
-            : st.renderMode;
-        store.patch({
-          renderMode,
-          activeField: k.field as FieldId,
-          ...(k.emission_line
-            ? { activeEmissionLine: k.emission_line as EmissionLineId }
-            : {}),
-        });
-        if (k.colormap || typeof k.density_gain === 'number' || typeof k.gamma === 'number') {
-          store.updateTransfer({
-            ...(k.colormap ? { colormap: k.colormap as import('./types').ColormapId } : {}),
-            ...(typeof k.density_gain === 'number' && Number.isFinite(k.density_gain)
-              ? { densityGain: k.density_gain }
-              : {}),
-            ...(typeof k.gamma === 'number' && Number.isFinite(k.gamma)
-              ? { gamma: k.gamma }
-              : {}),
-          });
-        }
-        return { applied: true };
+        return applyMacroSetRendering(k, macroReplayDeps);
       }
       case 'cast_sightline': {
-        if (k.object_id) {
-          const targetObj = findReplayObject(k.object_id);
-          if (!targetObj) {
-            return { applied: false, detail: `Object "${k.object_id}" not found` };
-          }
-          const ok = await selectAndAwaitObject(targetObj, signal);
-          if (!ok) {
-            return {
-              applied: false,
-              detail: signal?.aborted ? 'Cancelled' : `Object "${k.object_id}" failed to load`,
-            };
-          }
-        }
-        const obj = store.get().activeObject;
-        const halfBoxKpc = Math.max(1e-3, obj.boxSize * 0.5 * unitToKpcFactor(obj.unit));
-        const impactB = Number.isFinite(k.impact_kpc)
-          ? Math.max(0, Math.min(0.95, k.impact_kpc / halfBoxKpc))
-          : store.get().ray.impactB;
-        store.updateRay({
-          impactB,
-          azimuthDeg: k.azimuth_deg,
-          inclinationDeg: k.inclination_deg,
-        });
-        store.updateSpectraControls({
-          rUV: k.resolving_power,
-          uvLsf: k.lsf ?? undefined,
-          snr: k.snr,
-        });
-        await spectra.castRay();
-        return { applied: !signal?.aborted };
+        return applyMacroCastSightline(k, macroReplayDeps, signal);
       }
       case 'fit_voigt_multiplet': {
-        const velWin = Math.max(Math.abs(k.v_min_kms), Math.abs(k.v_max_kms));
-        store.updateSpectraControls({
-          rUV: k.resolving_power,
-          snr: k.snr,
-          ...(Number.isFinite(velWin) && velWin > 0 ? { velWindow: velWin } : {}),
-        });
-        openVoigtLab();
-        return { applied: true, detail: k.ion };
+        return applyMacroLabOrExportStep(k, macroReplayDeps, signal);
       }
       case 'compute_radial_profiles': {
         if (k.object_id) {
@@ -2603,76 +2474,31 @@ function bootstrap(): void {
         return { applied: true, detail: `${k.n_bins} shells` };
       }
       case 'compute_galaxy_props': {
-        if (k.object_id) {
-          const ok = await selectAndAwaitObject(findReplayObject(k.object_id), signal);
-          if (!ok) {
-            return {
-              applied: false,
-              detail: signal?.aborted ? 'Cancelled' : `Object "${k.object_id}" unavailable`,
-            };
-          }
-        }
-        openDiskIsmLab();
-        return { applied: true };
+        return applyMacroLabOrExportStep(k, macroReplayDeps, signal);
       }
       case 'run_bayesian_absorber': {
-        openBayesianLab();
-        return { applied: true, detail: k.ion };
+        return applyMacroLabOrExportStep(k, macroReplayDeps, signal);
       }
       case 'run_outflow_analysis': {
-        if (k.object_id) {
-          const ok = await selectAndAwaitObject(findReplayObject(k.object_id), signal);
-          if (!ok) {
-            return {
-              applied: false,
-              detail: signal?.aborted ? 'Cancelled' : `Object "${k.object_id}" unavailable`,
-            };
-          }
-        }
-        openOutflowsLab();
-        return { applied: true };
+        return applyMacroLabOrExportStep(k, macroReplayDeps, signal);
       }
       case 'run_dm_halo_fit': {
-        if (k.object_id) {
-          const ok = await selectAndAwaitObject(findReplayObject(k.object_id), signal);
-          if (!ok) {
-            return {
-              applied: false,
-              detail: signal?.aborted ? 'Cancelled' : `Object "${k.object_id}" unavailable`,
-            };
-          }
-        }
-        openDmHaloLab();
-        return { applied: true, detail: k.profile_model };
+        return applyMacroLabOrExportStep(k, macroReplayDeps, signal);
       }
       case 'run_igm_p1d': {
-        openIgmEor();
-        return { applied: true };
+        return applyMacroLabOrExportStep(k, macroReplayDeps, signal);
       }
       case 'run_mhd_topology': {
-        if (k.object_id) {
-          const ok = await selectAndAwaitObject(findReplayObject(k.object_id), signal);
-          if (!ok) {
-            return {
-              applied: false,
-              detail: signal?.aborted ? 'Cancelled' : `Object "${k.object_id}" unavailable`,
-            };
-          }
-        }
-        openMhdTopology();
-        return { applied: true };
+        return applyMacroLabOrExportStep(k, macroReplayDeps, signal);
       }
       case 'export_fits': {
-        activateWorkspace('fits');
-        return { applied: true, detail: k.output_path };
+        return applyMacroLabOrExportStep(k, macroReplayDeps, signal);
       }
       case 'export_votable': {
-        openVoInterop(k.broadcast_samp ? 'samp' : 'votable');
-        return { applied: true, detail: k.output_path };
+        return applyMacroLabOrExportStep(k, macroReplayDeps, signal);
       }
       case 'generate_bibtex': {
-        openProjectBundler('reproducibility');
-        return { applied: true, detail: k.suite };
+        return applyMacroLabOrExportStep(k, macroReplayDeps, signal);
       }
       default: {
         const _exhaustive: never = k;
@@ -6828,48 +6654,67 @@ function bootstrap(): void {
     });
   });
 
-  installWindowHdf5DropOverlay(root, () => hdf5Modal.ensureLoaded(), showToast, {
-    onActivateWorkspace: (ws) => activateWorkspace(ws),
-    onRouteFitsFile: (file) => {
-      void ensureFitsWorkspaceLoaded().then((fw) => fw.loadFitsFile(file));
+  installWindowHdf5DropOverlay(
+    root,
+    () => hdf5Modal.ensureLoaded(),
+    showToast,
+    {
+      onActivateWorkspace: (ws) => activateWorkspace(ws),
+      onRouteFitsFile: (file) => ensureFitsWorkspaceLoaded().then((fw) => fw.loadFitsFile(file)),
+      onRouteDs9RegionFile: (file) =>
+        ensureFitsWorkspaceLoaded().then((fw) => fw.loadDs9RegionsFile(file)),
+      onRouteSpectrumTableFile: (file) =>
+        import('./lib/fileDropRouter')
+          .then(
+            async ({
+              MAX_DROPPED_TEXT_BYTES,
+              parseSpectrumTableText,
+              spectrumTableToIonSpectrum,
+            }) => {
+              if (file.size > MAX_DROPPED_TEXT_BYTES) {
+                const limitMb = Math.round(MAX_DROPPED_TEXT_BYTES / (1024 * 1024));
+                showToast('Spectrum table too large', `${file.name} exceeds ${limitMb} MB limit`);
+                return;
+              }
+              const text = await file.text();
+              const parsed = parseSpectrumTableText(text, file.name);
+              if (parsed) {
+                const spec = spectrumTableToIonSpectrum(parsed);
+                spectra.loadImportedSpectrumTable(parsed, spec);
+                showToast(
+                  'Loaded 1D Spectrum Table',
+                  `${parsed.filename} (${parsed.rowCount} samples: ${parsed.xLabel} vs ${parsed.yLabel})`,
+                );
+              } else {
+                void universalImporterModal.openWith((m) => m.openWithFile(file));
+                showToast('Opened Universal Importer', file.name);
+              }
+            },
+          )
+          .catch((err) => {
+            const msg = err instanceof Error ? err.message : String(err);
+            showToast('Failed to read spectrum file', msg);
+          }),
+      onRouteUniversalImporterFile: (file) => {
+        void universalImporterModal.openWith((m) => m.openWithFile(file));
+        showToast('Opened Universal Importer', file.name);
+      },
+      onRouteNativeFitsPath: (fullPath) => {
+        openIfuViewer(fullPath);
+        showToast('Opening FITS in 2D / IFU Inspector', basenameOf(fullPath));
+      },
+      onRouteNativeUniversalImporterPath: (fullPath) => {
+        void universalImporterModal.openWith((m) => m.openWithPath(fullPath));
+        showToast('Opened Universal Importer', basenameOf(fullPath));
+      },
+      onLoadParsedSpectrumTable: (parsed, spec) => {
+        spectra.loadImportedSpectrumTable(parsed, spec);
+      },
+      onLoadNativeDs9RegionText: (text, filename) =>
+        ensureFitsWorkspaceLoaded().then((fw) => fw.loadDs9RegionsText(text, filename)),
     },
-    onRouteDs9RegionFile: (file) => {
-      void ensureFitsWorkspaceLoaded().then((fw) => fw.loadDs9RegionsFile(file));
-    },
-    onRouteSpectrumTableFile: (file) => {
-      void import('./lib/fileDropRouter')
-        .then(
-          async ({ MAX_DROPPED_TEXT_BYTES, parseSpectrumTableText, spectrumTableToIonSpectrum }) => {
-            if (file.size > MAX_DROPPED_TEXT_BYTES) {
-              const limitMb = Math.round(MAX_DROPPED_TEXT_BYTES / (1024 * 1024));
-              showToast('Spectrum table too large', `${file.name} exceeds ${limitMb} MB limit`);
-              return;
-            }
-            const text = await file.text();
-            const parsed = parseSpectrumTableText(text, file.name);
-            if (parsed) {
-              const spec = spectrumTableToIonSpectrum(parsed);
-              spectra.loadImportedSpectrumTable(parsed, spec);
-              showToast(
-                'Loaded 1D Spectrum Table',
-                `${parsed.filename} (${parsed.rowCount} samples: ${parsed.xLabel} vs ${parsed.yLabel})`,
-              );
-            } else {
-              openUniversalImporter();
-              showToast('Opened Universal Importer', file.name);
-            }
-          },
-        )
-        .catch((err) => {
-          const msg = err instanceof Error ? err.message : String(err);
-          showToast('Failed to read spectrum file', msg);
-        });
-    },
-    onRouteNativeFitsPath: (fullPath) => {
-      openIfuViewer(fullPath);
-      showToast('Opening FITS in 2D / IFU Inspector', basenameOf(fullPath));
-    },
-  });
+    () => universalImporterModal.isOpen(),
+  );
 
   // Activate URL-selected workspace (?workspace=cgm|fits|spectra|studio) on boot
   const initialWs = workspaceRouter.getActive();

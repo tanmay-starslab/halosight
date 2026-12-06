@@ -136,8 +136,8 @@ describe('UniversalImporterModal flow', () => {
     assert.ok(status.some((s) => s.isError && s.msg.includes('Enter its path')));
   });
 
-  it('points native snapshots to the path field instead of uploading them', async () => {
-    for (const name of ['snap_099.hdf5', 'cut.h5', 'grid.npz', 'box.cgs-snap']) {
+  it('points native snapshots including .npy to the path field instead of calling file.text()', async () => {
+    for (const name of ['snap_099.hdf5', 'cut.h5', 'grid.npz', 'cube.npy', 'box.cgs-snap']) {
       const { modal, status } = makeModal();
       const file = fakeFile(name, 10);
       await modal.handleUploadedFile(file);

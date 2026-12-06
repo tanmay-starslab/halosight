@@ -832,7 +832,7 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
   title     = {galax: Galactic Dynamics in JAX},
   year      = {2024},
   publisher = {Zenodo},
-  doi       = {10.5281/zenodo.10887574}
+  doi       = {10.5281/zenodo.11553485}
 }`,
     nativeEngineLabel: 'Instant Rust Symplectic Dual-Number Engine',
     externalCodeName: 'galax + JAX',
@@ -1564,15 +1564,15 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     domainLabel: 'SED & Stellar Populations',
     summary:
       'Bayesian MCMC radiative-transfer SED fitter for JWST-era galaxies (z = 0..15): starburst, AGN torus, and cirrus-host decomposition across NIRCam, MIRI, HST, and ALMA bands.',
-    citation: 'Varnava & Efstathiou (2024), MNRAS, 528, 6997; Efstathiou et al. (2022), MNRAS, 512, 5183',
+    citation: 'Varnava & Efstathiou (2024), MNRAS, 531, 2304; Efstathiou et al. (2022), MNRAS, 512, 5183',
     bibtex: `@article{Varnava2024SMART,
   author  = {Varnava, Charalambia and Efstathiou, Andreas},
-  title   = {SMART: Spectral energy distribution Markov chain Monte Carlo analysis with radiative transfer models},
+  title   = {SMART: spectral energy distributions Markov chain analysis with radiative transfer models},
   journal = {MNRAS},
   year    = {2024},
-  volume  = {528},
-  pages   = {6997--7017},
-  doi     = {10.1093/mnras/stae419}
+  volume  = {531},
+  pages   = {2304--2329},
+  doi     = {10.1093/mnras/stae1141}
 }`,
     nativeEngineLabel: 'Instant Rust RT-SED + Ensemble MCMC Core',
     externalCodeName: 'ch-var/SMART + emcee',
@@ -1607,15 +1607,15 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     domainLabel: 'Panchromatic UV-to-Radio SED Modeling',
     summary:
       'In-situ, delayed-exponential, and log-normal SFHs with two-component Charlot & Fall (2000) birth-cloud + diffuse ISM dust attenuation, energy-balanced MBB + PAH FIR/sub-mm re-emission, and free-free + synchrotron radio continuum.',
-    citation: 'Ronconi et al. (2024), A&A, 688, A118; Charlot & Fall (2000), ApJ, 539, 718; Pantoni et al. (2019), ApJ, 880, 129',
+    citation: 'Ronconi et al. (2024), A&A, 685, A161; Charlot & Fall (2000), ApJ, 539, 718; Pantoni et al. (2019), ApJ, 880, 129',
     bibtex: `@article{Ronconi2024galapy,
-  author  = {{Ronconi}, Tommaso and {Lapi}, Andrea and {Torsello}, Marco and {Bressan}, Alessandro and {Pantoni}, Lara and {Boco}, Lorenzo},
+  author  = {{Ronconi}, T. and {Lapi}, A. and {Torsello}, M. and {Bressan}, A. and {Donevski}, D. and {Pantoni}, L. and {Behiri}, M. and {Boco}, L. and {Cimatti}, A. and {D'Amato}, Q. and {Danese}, L. and {Giulietti}, M. and {Perrotta}, F. and {Silva}, L. and {Talia}, M. and {Massardi}, M.},
   title   = {{GalaPy: A highly optimised C++/Python spectral modelling tool for galaxies}},
   journal = {Astronomy \\& Astrophysics},
   year    = {2024},
-  volume  = {688},
-  pages   = {A118},
-  doi     = {10.1051/0004-6361/202348241}
+  volume  = {685},
+  pages   = {A161},
+  doi     = {10.1051/0004-6361/202346978}
 }`,
     nativeEngineLabel: 'Instant Rust Panchromatic SED & Dust Core',
     externalCodeName: 'TommasoRonconi/galapy + Astropy',
@@ -1651,15 +1651,14 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     domainLabel: 'Voronoi Resonant-Line MCRT',
     summary:
       'Byrohl & Nelson GPU/MPI Voronoi Monte Carlo radiative transfer for Ly-α, Mg II 2796/2803, and C IV 1548/1551 CGM halos with core-skipping, f_esc, emergent double-peaked spectra, and SB(r).',
-    citation: 'Byrohl & Nelson (2023), MNRAS, 520, 1724; Byrohl et al. (2021), MNRAS, 506, 5129',
-    bibtex: `@ARTICLE{Byrohl2023THOR,
+    citation: 'Byrohl & Nelson (2026), A&A, arXiv:2507.11603; Byrohl et al. (2021), MNRAS, 506, 5129',
+    bibtex: `@ARTICLE{Byrohl2026,
   author  = {{Byrohl}, Chris and {Nelson}, Dylan},
-  title   = "{The origin and structure of Lyman-alpha haloes in TNG50: THOR Voronoi Monte Carlo radiative transfer}",
-  journal = {\\mnras},
-  year    = 2023,
-  volume  = {520},
-  pages   = {1724-1748},
-  doi     = {10.1093/mnras/stad118}
+  title   = "{THOR: A GPU-accelerated and MPI-parallel radiative transfer code}",
+  journal = {\\aap},
+  year    = 2026,
+  doi     = {10.1051/0004-6361/202556517},
+  eprint  = {2507.11603}
 }`,
     nativeEngineLabel: 'Instant Rust Voronoi MCRT Core',
     externalCodeName: 'THOR (Byrohl & Nelson) GPU/MPI MCRT',
@@ -2393,7 +2392,7 @@ export function generateCanonicalDeckPreview(
 
     case 'grizli':
       return [
-        `# ${deckHeaderName} (HaloSight Dual-Engine Bridge: gbrammer/grizli)`,
+        `# ${deckHeaderName} (HaloSight grizli Bridge: gbrammer/grizli)`,
         `from grizli import multifit, utils`,
         `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
         `mb = multifit.MultiBeam("${target}_00001.beams.fits", fcontam=0.2, psf=True)`,

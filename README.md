@@ -25,14 +25,24 @@
   <a href="https://galaxies.tanmaysingh.uk"><b>Web atlas</b></a>
 </p>
 
-<p align="center">
-  <picture>
-    <source srcset="docs/readme/hero-gas-orbit.webp" type="image/webp">
-    <img src="docs/readme/hero-gas-orbit-poster.jpg" alt="HaloSight 3D View: orbiting FIRE-2 halo m12f, hydrogen column density with resolved g, r, i stars and dust" width="960">
-  </picture>
-  <br>
-  <sub>FIRE-2 m12f, 3D orbit. Hydrogen column density with resolved stars and dust.</sub>
-</p>
+<table>
+<tr>
+<td width="50%" align="center">
+<picture>
+  <source srcset="docs/readme/hero-volume-orbit.webp" type="image/webp">
+  <img src="docs/readme/hero-volume-orbit-poster.jpg" alt="HaloSight 3D View: orbiting FIRE-2 halo m12f in temperature-shells volume render mode" width="100%">
+</picture>
+<p align="center"><sub>FIRE-2 m12f, 3D orbit. Temperature-shells volume render around the stellar and dust disk.</sub></p>
+</td>
+<td width="50%" align="center">
+<picture>
+  <source srcset="docs/readme/hero-gas-orbit.webp" type="image/webp">
+  <img src="docs/readme/hero-gas-orbit-poster.jpg" alt="HaloSight 3D View: orbiting FIRE-2 halo m12f, hydrogen column density with resolved g, r, i stars and dust" width="100%">
+</picture>
+<p align="center"><sub>FIRE-2 m12f, 3D orbit. Hydrogen column density with resolved stars and dust.</sub></p>
+</td>
+</tr>
+</table>
 
 <p align="center"><em>Under active development. Feedback and pull requests are welcome.</em></p>
 
@@ -166,7 +176,7 @@ make dev     # serve on http://127.0.0.1:8790
 
 ## Physics scope
 
-- Ionization uses CLOUDY c17.03 equilibrium tables (collisional plus photoionization) under a uniform Faucher-Gigu&egrave;re (2011) UV background with self-shielding. Non-equilibrium and local radiation fields are not modelled.
+- Ionization uses CLOUDY c17.03 (FG11 UVB) or CLOUDY c23.01 (FG20 UVB) equilibrium tables (collisional plus photoionization) under a uniform metagalactic background with self-shielding. Non-equilibrium and local radiation fields are not modelled.
 - Emission maps assume optically thin gas. Resonant scattering such as Ly&alpha; is not applied.
 - Gaussian splats are used for 3D and 2D rendering only. Spectra always sample the native simulation cells.
 - Synthetic presets are labelled `demo-*` and kept apart from simulation data.
@@ -212,4 +222,4 @@ If HaloSight helps your research, please cite it with [CITATION.cff](CITATION.cf
 
 ## License
 
-MIT. See [LICENSE](LICENSE). Simulation data and tables keep their own terms: [USEOFDATA.md](USEOFDATA.md).
+MIT. See [LICENSE](LICENSE). Bundled third-party software, fonts, and binaries keep their own licenses: [THIRD_PARTY_LICENSES.md](THIRD_PARTY_LICENSES.md). Simulation data and tables keep their own terms: [USEOFDATA.md](USEOFDATA.md).
