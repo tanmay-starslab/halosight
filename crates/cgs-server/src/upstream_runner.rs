@@ -117,6 +117,7 @@ pub const ALLOWED_UPSTREAM_MODULES: &[&str] = &[
     "pynbody",
     "pyneb",
     "pyradex",
+    "pythonradex",
     "radmc3dPy",
     "rascas",
     "rbcodes",
@@ -229,6 +230,10 @@ pub struct UpstreamJobSnapshot {
     /// Managed env group the job ran in (`envs`); `None` means the default interpreter.
     #[serde(default)]
     pub env_group: Option<String>,
+    /// Full structured JSON result read from `result.json` (up to 1 MiB) so large outputs
+    /// are never truncated by the 64 KiB `stdout_tail` ring buffer.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub result: Option<serde_json::Value>,
 }
 
 struct UpstreamJobRecord {
@@ -248,6 +253,7 @@ struct UpstreamJobRecord {
     created_at_ms: u64,
     finished_at_ms: Option<u64>,
     env_group: Option<String>,
+    result: Option<serde_json::Value>,
     cancel_requested: Arc<AtomicBool>,
     cancel_notify: Arc<Notify>,
 }
@@ -273,6 +279,7 @@ impl UpstreamJobRecord {
             created_at_ms: self.created_at_ms,
             finished_at_ms: self.finished_at_ms,
             env_group: self.env_group.clone(),
+            result: self.result.clone(),
         }
     }
 }
@@ -440,6 +447,7 @@ impl UpstreamRunnerState {
         exit_code: Option<i32>,
         error: Option<String>,
         artifacts: Vec<String>,
+        result: Option<serde_json::Value>,
     ) {
         if let Ok(mut jobs) = self.jobs.write() {
             if let Some(rec) = jobs.get_mut(job_id) {
@@ -462,6 +470,7 @@ impl UpstreamRunnerState {
                     rec.progress
                 };
                 rec.artifacts = artifacts;
+                rec.result = result;
                 rec.final_elapsed_ms = Some(rec.started_instant.elapsed().as_millis() as u64);
                 rec.finished_at_ms = Some(now_epoch_ms());
             }
@@ -1256,6 +1265,7 @@ pub(crate) async fn upstream_run_handler(
         created_at_ms: now_epoch_ms(),
         finished_at_ms: None,
         env_group: group.map(str::to_string),
+        result: None,
         cancel_requested: cancel_requested.clone(),
         cancel_notify: cancel_notify.clone(),
     };
@@ -1292,11 +1302,12 @@ pub(crate) async fn upstream_run_handler(
         .into_response()
 }
 
-/// Strip sensitive server credentials and API keys from spawned Python subprocesses
+/// Strip sensitive server credentials, API keys, and unsafe Python execution hooks
+/// (`PYTHONSTARTUP`, `PYTHONINSPECT`, `PYTHONBREAKPOINT`) from spawned Python subprocesses
 /// while preserving scientific/HPC runtime environment variables (`PATH`, `HOME`,
 /// `VIRTUAL_ENV`, `CONDA_PREFIX`, `LD_LIBRARY_PATH`, `TMPDIR`, etc.).
 pub(crate) fn configure_sanitized_python_env(cmd: &mut Command) {
-    const EXPLICIT_SENSITIVE_VARS: &[&str] = &[
+    const EXPLICIT_STRIPPED_VARS: &[&str] = &[
         "CGS_AUTH_TOKEN",
         "OPENAI_API_KEY",
         "ANTHROPIC_API_KEY",
@@ -1312,23 +1323,70 @@ pub(crate) fn configure_sanitized_python_env(cmd: &mut Command) {
         "AWS_SESSION_TOKEN",
         "AZURE_CLIENT_SECRET",
         "GCP_SERVICE_ACCOUNT",
+        "SSH_AUTH_SOCK",
+        "PYTHONSTARTUP",
+        "PYTHONINSPECT",
+        "PYTHONBREAKPOINT",
     ];
-    for var in EXPLICIT_SENSITIVE_VARS {
+    for var in EXPLICIT_STRIPPED_VARS {
         cmd.env_remove(var);
     }
-    for (k, _) in std::env::vars() {
-        let upper = k.to_ascii_uppercase();
-        if upper.contains("SECRET")
-            || upper.contains("TOKEN")
-            || upper.contains("PASSWORD")
-            || upper.contains("API_KEY")
-            || upper.contains("PRIVATE_KEY")
-            || upper.contains("CREDENTIAL")
-        {
+    for (k, _) in std::env::vars_os() {
+        let key_str = k.to_string_lossy();
+        if crate::terminal_api::should_redact_env_key(&key_str) {
             cmd.env_remove(&k);
         }
     }
     cmd.env("PYTHONUNBUFFERED", "1");
+}
+
+/// Read up to `max_bytes` from `reader` and drain any remaining bytes to EOF so the child
+/// process never deadlocks on a full OS pipe buffer. Returns `(captured_bytes, truncated)`.
+pub(crate) async fn read_bounded_and_drain<R: AsyncRead + Unpin>(
+    mut reader: R,
+    max_bytes: usize,
+) -> std::io::Result<(Vec<u8>, bool)> {
+    let mut buf = Vec::with_capacity(max_bytes.min(64 * 1024));
+    let mut chunk = [0u8; 8192];
+    let mut truncated = false;
+    loop {
+        let n = reader.read(&mut chunk).await?;
+        if n == 0 {
+            break;
+        }
+        if buf.len() < max_bytes {
+            let remaining = max_bytes - buf.len();
+            let take = n.min(remaining);
+            buf.extend_from_slice(&chunk[..take]);
+            if take < n {
+                truncated = true;
+            }
+        } else {
+            truncated = true;
+        }
+    }
+    Ok((buf, truncated))
+}
+
+/// Parse a JSON object from stderr/stdout even if preceding lines contain library warnings.
+pub(crate) fn parse_last_json_object(bytes: &[u8]) -> Option<serde_json::Value> {
+    if let Ok(val) = serde_json::from_slice::<serde_json::Value>(bytes) {
+        if val.is_object() {
+            return Some(val);
+        }
+    }
+    let text = String::from_utf8_lossy(bytes);
+    for line in text.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('{') && trimmed.ends_with('}') {
+            if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+                if val.is_object() {
+                    return Some(val);
+                }
+            }
+        }
+    }
+    None
 }
 
 /// Terminate the child's entire Unix process group (when spawned with `process_group(0)`)
@@ -1370,14 +1428,14 @@ async fn execute_upstream_job(
     let _permit = tokio::select! {
         biased;
         _ = wait_for_cancel(&cancel_requested, &cancel_notify) => {
-            runner.mark_finished(&job_id, UpstreamJobStatus::Cancelled, None, Some("Job cancelled while queued".to_string()), Vec::new());
+            runner.mark_finished(&job_id, UpstreamJobStatus::Cancelled, None, Some("Job cancelled while queued".to_string()), Vec::new(), None);
             return;
         }
         res = runner.concurrency_sem.clone().acquire_owned() => {
             match res {
                 Ok(p) => p,
                 Err(_) => {
-                    runner.mark_finished(&job_id, UpstreamJobStatus::Failed, None, Some("Job runner shutting down".to_string()), Vec::new());
+                    runner.mark_finished(&job_id, UpstreamJobStatus::Failed, None, Some("Job runner shutting down".to_string()), Vec::new(), None);
                     return;
                 }
             }
@@ -1391,6 +1449,7 @@ async fn execute_upstream_job(
             None,
             Some("Job cancelled before start".to_string()),
             Vec::new(),
+            None,
         );
         return;
     }
@@ -1403,6 +1462,7 @@ async fn execute_upstream_job(
             None,
             Some(format!("Failed to create job artifact directory: {e}")),
             Vec::new(),
+            None,
         );
         return;
     }
@@ -1447,6 +1507,7 @@ async fn execute_upstream_job(
                 None,
                 Some(format!("Failed to spawn Python upstream worker: {e}")),
                 Vec::new(),
+                None,
             );
             return;
         }
@@ -1503,15 +1564,26 @@ async fn execute_upstream_job(
     }
 
     let output_dir_for_scan = output_dir.clone();
-    let artifacts = tokio::task::spawn_blocking(move || collect_job_artifacts(&output_dir_for_scan))
-        .await
-        .unwrap_or_default();
+    let (artifacts, result_json) = tokio::task::spawn_blocking(move || {
+        let arts = collect_job_artifacts(&output_dir_for_scan);
+        let parsed_result = read_bounded_result_json(&output_dir_for_scan);
+        (arts, parsed_result)
+    })
+    .await
+    .unwrap_or_default();
 
     match wait_outcome {
         Ok(exit_status) => {
             let code = exit_status.code();
             if exit_status.success() {
-                runner.mark_finished(&job_id, UpstreamJobStatus::Succeeded, code, None, artifacts);
+                runner.mark_finished(
+                    &job_id,
+                    UpstreamJobStatus::Succeeded,
+                    code,
+                    None,
+                    artifacts,
+                    result_json,
+                );
             } else {
                 let err_msg = format!(
                     "Upstream process exited with status {}",
@@ -1523,11 +1595,12 @@ async fn execute_upstream_job(
                     code,
                     Some(err_msg),
                     artifacts,
+                    result_json,
                 );
             }
         }
         Err((status, msg)) => {
-            runner.mark_finished(&job_id, status, None, Some(msg), artifacts);
+            runner.mark_finished(&job_id, status, None, Some(msg), artifacts, result_json);
         }
     }
 }
@@ -1589,6 +1662,150 @@ fn collect_job_artifacts(output_dir: &Path) -> Vec<String> {
     }
     files.sort();
     files
+}
+
+/// Maximum `result.json` size loaded directly into `UpstreamJobSnapshot.result` (1 MiB).
+const MAX_RESULT_JSON_BYTES: usize = 1024 * 1024;
+/// Maximum artifact download size via `GET /api/upstream/jobs/{id}/artifacts/{filename}` (16 MiB).
+const MAX_ARTIFACT_DOWNLOAD_BYTES: usize = 16 * 1024 * 1024;
+
+fn read_bounded_result_json(output_dir: &Path) -> Option<serde_json::Value> {
+    let canon_dir = std::fs::canonicalize(output_dir).ok()?;
+    let candidate = canon_dir.join("result.json");
+    let meta = std::fs::symlink_metadata(&candidate).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() as usize > MAX_RESULT_JSON_BYTES
+    {
+        return None;
+    }
+    let canon_file = std::fs::canonicalize(&candidate).ok()?;
+    if !canon_file.starts_with(&canon_dir) {
+        return None;
+    }
+    let bytes = std::fs::read(&canon_file).ok()?;
+    if bytes.len() > MAX_RESULT_JSON_BYTES {
+        return None;
+    }
+    serde_json::from_slice::<serde_json::Value>(&bytes).ok()
+}
+
+/// `GET /api/upstream/jobs/{id}/artifacts/{filename}`
+/// Path-confined artifact download for completed/running upstream jobs (e.g. `result.json`).
+pub(crate) async fn upstream_job_artifact_handler(
+    State(state): State<AppState>,
+    AxumPath((job_id, filename)): AxumPath<(String, String)>,
+) -> Response {
+    let (allowed, reason) = state.notebook.execution_policy();
+    if !allowed {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": reason,
+                "security_mode": "blocked-non-loopback"
+            })),
+        )
+            .into_response();
+    }
+
+    if state.upstream_runner.get_job(&job_id).is_none() {
+        return (
+            StatusCode::NOT_FOUND,
+            Json(serde_json::json!({ "error": format!("Job '{job_id}' not found") })),
+        )
+            .into_response();
+    }
+
+    let trimmed = filename.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\0')
+        || trimmed == "."
+        || trimmed == ".."
+        || trimmed.starts_with('.')
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Invalid artifact filename" })),
+        )
+            .into_response();
+    }
+
+    let output_dir = state.upstream_runner.artifacts_root.join(&job_id);
+    let fname = trimmed.to_string();
+    let read_res = tokio::task::spawn_blocking(move || -> Result<(Vec<u8>, &'static str), (StatusCode, String)> {
+        let canon_dir = std::fs::canonicalize(&output_dir).map_err(|_| {
+            (
+                StatusCode::NOT_FOUND,
+                "Job artifact directory not found".to_string(),
+            )
+        })?;
+        let candidate = canon_dir.join(&fname);
+        let sym_meta = std::fs::symlink_metadata(&candidate).map_err(|_| {
+            (
+                StatusCode::NOT_FOUND,
+                format!("Artifact '{fname}' not found"),
+            )
+        })?;
+        if sym_meta.file_type().is_symlink() || !sym_meta.is_file() {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "Artifact must be a regular non-symlink file".to_string(),
+            ));
+        }
+        if sym_meta.len() as usize > MAX_ARTIFACT_DOWNLOAD_BYTES {
+            return Err((
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "Artifact exceeds maximum download size (16 MiB)".to_string(),
+            ));
+        }
+        let canon_file = std::fs::canonicalize(&candidate).map_err(|_| {
+            (
+                StatusCode::NOT_FOUND,
+                format!("Artifact '{fname}' not found"),
+            )
+        })?;
+        if !canon_file.starts_with(&canon_dir) {
+            return Err((
+                StatusCode::FORBIDDEN,
+                "Artifact path escapes job directory".to_string(),
+            ));
+        }
+        let bytes = std::fs::read(&canon_file).map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Failed to read artifact: {e}"),
+            )
+        })?;
+        let lower = fname.to_ascii_lowercase();
+        let content_type = if lower.ends_with(".json") {
+            "application/json; charset=utf-8"
+        } else if lower.ends_with(".txt") || lower.ends_with(".log") || lower.ends_with(".csv") {
+            "text/plain; charset=utf-8"
+        } else {
+            "application/octet-stream"
+        };
+        Ok((bytes, content_type))
+    })
+    .await;
+
+    match read_res {
+        Ok(Ok((bytes, content_type))) => (
+            StatusCode::OK,
+            [
+                (axum::http::header::CONTENT_TYPE, content_type),
+                (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            ],
+            bytes,
+        )
+            .into_response(),
+        Ok(Err((code, msg))) => (code, Json(serde_json::json!({ "error": msg }))).into_response(),
+        Err(e) => (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": format!("Artifact reader failed: {e}") })),
+        )
+            .into_response(),
+    }
 }
 
 /// `GET /api/upstream/jobs`
@@ -1766,8 +1983,7 @@ pub(crate) async fn upstream_inspect_handler(
     }
     configure_sanitized_python_env(&mut cmd);
     crate::envs::isolate_managed_python(&mut cmd, group);
-    #[cfg(unix)]
-    cmd.process_group(0);
+    security::prepare_isolated_subprocess(&mut cmd);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
@@ -1786,56 +2002,63 @@ pub(crate) async fn upstream_inspect_handler(
                 .into_response();
         }
     };
+    let mut pg_guard = security::ChildProcessGroupGuard::new(child.id());
 
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
 
     let result = tokio::time::timeout(Duration::from_secs(INSPECT_TIMEOUT_SECS), async {
         let read_stdout = async {
-            let mut out = Vec::new();
-            if let Some(ref mut r) = stdout_pipe {
-                let _ = r
-                    .take((MAX_INSPECT_OUTPUT_BYTES + 1) as u64)
-                    .read_to_end(&mut out)
-                    .await;
+            match stdout_pipe {
+                Some(r) => read_bounded_and_drain(r, MAX_INSPECT_OUTPUT_BYTES)
+                    .await
+                    .unwrap_or_else(|_| (Vec::new(), false)),
+                None => (Vec::new(), false),
             }
-            out
         };
         let read_stderr = async {
-            let mut err = Vec::new();
-            if let Some(ref mut r) = stderr_pipe {
-                let _ = r.take(65536).read_to_end(&mut err).await;
+            match stderr_pipe {
+                Some(r) => read_bounded_and_drain(r, 65536)
+                    .await
+                    .map(|(b, _)| b)
+                    .unwrap_or_default(),
+                None => Vec::new(),
             }
-            err
         };
-        let (status_res, stdout_bytes, stderr_bytes) =
+        let (status_res, (stdout_bytes, stdout_truncated), stderr_bytes) =
             tokio::join!(child.wait(), read_stdout, read_stderr);
-        status_res.map(|status| (status, stdout_bytes, stderr_bytes))
+        status_res.map(|status| (status, stdout_bytes, stdout_truncated, stderr_bytes))
     })
     .await;
 
-    if result.is_err() {
-        kill_child_process_group(&mut child).await;
-    }
     match result {
-        Err(_) => (
-            StatusCode::GATEWAY_TIMEOUT,
-            Json(serde_json::json!({
-                "ok": false,
-                "error": format!("Upstream introspection timed out after {INSPECT_TIMEOUT_SECS}s")
-            })),
-        )
-            .into_response(),
-        Ok(Err(e)) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({
-                "ok": false,
-                "error": format!("Introspector execution error: {e}")
-            })),
-        )
-            .into_response(),
-        Ok(Ok((status, stdout_bytes, stderr_bytes))) => {
-            if stdout_bytes.len() > MAX_INSPECT_OUTPUT_BYTES {
+        Err(_) => {
+            pg_guard.kill_now();
+            kill_child_process_group(&mut child).await;
+            pg_guard.disarm();
+            (
+                StatusCode::GATEWAY_TIMEOUT,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": format!("Upstream introspection timed out after {INSPECT_TIMEOUT_SECS}s")
+                })),
+            )
+                .into_response()
+        }
+        Ok(Err(e)) => {
+            pg_guard.disarm();
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({
+                    "ok": false,
+                    "error": format!("Introspector execution error: {e}")
+                })),
+            )
+                .into_response()
+        }
+        Ok(Ok((status, stdout_bytes, stdout_truncated, stderr_bytes))) => {
+            pg_guard.disarm();
+            if stdout_truncated || stdout_bytes.len() > MAX_INSPECT_OUTPUT_BYTES {
                 return (
                     StatusCode::BAD_GATEWAY,
                     Json(serde_json::json!({
@@ -1863,7 +2086,7 @@ pub(crate) async fn upstream_inspect_handler(
                         .into_response(),
                 }
             } else {
-                if let Ok(err_val) = serde_json::from_slice::<serde_json::Value>(&stderr_bytes) {
+                if let Some(err_val) = parse_last_json_object(&stderr_bytes) {
                     let code = if status.code() == Some(2) {
                         StatusCode::BAD_REQUEST
                     } else {
@@ -1890,6 +2113,18 @@ pub(crate) async fn upstream_browse_handler(
     State(state): State<AppState>,
     Query(query): Query<UpstreamBrowseQuery>,
 ) -> Response {
+    let (allowed, reason) = state.notebook.execution_policy();
+    if !allowed {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "ok": false,
+                "error": reason,
+                "security_mode": "blocked-non-loopback"
+            })),
+        )
+            .into_response();
+    }
     let cache_root = state.cache.root().to_path_buf();
     let dir_param = query.dir;
     let res = tokio::task::spawn_blocking(move || browse_upstream_dir(dir_param, Some(&cache_root)))
@@ -1956,6 +2191,9 @@ pub fn browse_upstream_dir(
             continue;
         };
         if !security::is_within_allowed_roots(&canon, &allowed_roots) {
+            continue;
+        }
+        if is_sensitive_home_path(&canon) {
             continue;
         }
 
@@ -2669,6 +2907,7 @@ else:
             created_at_ms: 1,
             finished_at_ms: Some(2),
             env_group: None,
+            result: None,
             cancel_requested: Arc::new(AtomicBool::new(false)),
             cancel_notify: Arc::new(Notify::new()),
         };
@@ -2765,6 +3004,7 @@ else:
                 created_at_ms: now_epoch_ms(),
                 finished_at_ms: None,
                 env_group: None,
+                result: None,
                 cancel_requested: Arc::new(AtomicBool::new(false)),
                 cancel_notify: Arc::new(Notify::new()),
             };
@@ -2787,6 +3027,7 @@ else:
             created_at_ms: now_epoch_ms(),
             finished_at_ms: None,
             env_group: None,
+            result: None,
             cancel_requested: Arc::new(AtomicBool::new(false)),
             cancel_notify: Arc::new(Notify::new()),
         };
@@ -2914,6 +3155,280 @@ else:
             .unwrap_or("")
             .contains("Unsupported dataset_path file extension"));
 
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn r13_inspect_pipe_backpressure_returns_502_immediately_not_504() {
+        let tmp = make_test_dir("r13_backpressure");
+        let _ = std::fs::create_dir_all(&tmp);
+        let mock_script = tmp.join("chatty_inspect.py");
+        // Emit >100 KiB to stderr and >2.5 MiB to stdout to trigger OS pipe backpressure if unread.
+        std::fs::write(
+            &mock_script,
+            "import sys\n\
+             sys.stderr.write('W' * (128 * 1024) + '\\n')\n\
+             sys.stderr.flush()\n\
+             sys.stdout.write('A' * (2600 * 1024))\n\
+             sys.stdout.flush()\n",
+        )
+        .unwrap();
+
+        let state = AppState::new(tmp.join("ui"), tmp.clone());
+        state.upstream_runner.set_script_override(Some(mock_script));
+        let app = crate::build_router(state);
+
+        let started = Instant::now();
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/upstream/inspect?module=yt")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let elapsed = started.elapsed();
+
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_GATEWAY,
+            "oversized stdout must return 502 immediately, not 504 timeout"
+        );
+        assert!(
+            elapsed < Duration::from_secs(10),
+            "pipe backpressure should not stall until 15s timeout (took {:?})",
+            elapsed
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn r13_run_job_returns_full_result_json_over_64kib_and_artifact_download() {
+        let tmp = make_test_dir("r13_large_result");
+        let _ = std::fs::create_dir_all(&tmp);
+        let mock_script = tmp.join("large_result_runner.py");
+        std::fs::write(
+            &mock_script,
+            "import argparse, json\n\
+             from pathlib import Path\n\
+             p = argparse.ArgumentParser()\n\
+             p.add_argument('--mode')\n\
+             p.add_argument('--module')\n\
+             p.add_argument('--method')\n\
+             p.add_argument('--kwargs-json')\n\
+             p.add_argument('--output-dir')\n\
+             p.add_argument('--dataset-path', default=None)\n\
+             args = p.parse_args()\n\
+             payload = {'ok': True, 'blob': 'x' * (128 * 1024), 'sentinel': 'END_MARKER_R13'}\n\
+             out = Path(args.output_dir) / 'result.json'\n\
+             text = json.dumps(payload)\n\
+             out.write_text(text, encoding='utf-8')\n\
+             print(text)\n",
+        )
+        .unwrap();
+
+        let state = AppState::new(tmp.join("ui"), tmp.clone());
+        state.upstream_runner.set_script_override(Some(mock_script));
+        let app = crate::build_router(state.clone());
+
+        let run_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/upstream/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "module": "yt",
+                            "method": "load",
+                            "kwargs": {}
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(run_resp.status(), StatusCode::ACCEPTED);
+        let run_body = read_json_body(run_resp).await;
+        let job_id = run_body["job_id"].as_str().unwrap().to_string();
+
+        // Poll until terminal
+        let mut final_snap = serde_json::Value::Null;
+        for _ in 0..80 {
+            let poll = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(format!("/api/upstream/jobs/{job_id}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(poll.status(), StatusCode::OK);
+            let snap = read_json_body(poll).await;
+            if matches!(
+                snap["status"].as_str(),
+                Some("succeeded") | Some("failed") | Some("cancelled")
+            ) {
+                final_snap = snap;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert_eq!(final_snap["status"], "succeeded");
+        assert_eq!(final_snap["result"]["sentinel"], "END_MARKER_R13");
+        assert_eq!(
+            final_snap["result"]["blob"].as_str().map(str::len),
+            Some(128 * 1024)
+        );
+
+        // Download result.json via artifact route
+        let art_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/upstream/jobs/{job_id}/artifacts/result.json"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(art_resp.status(), StatusCode::OK);
+        let art_json = read_json_body(art_resp).await;
+        assert_eq!(art_json["sentinel"], "END_MARKER_R13");
+
+        // Reject dotfile/traversal artifact names
+        let bad_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/upstream/jobs/{job_id}/artifacts/.hidden"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn r13_configure_sanitized_python_env_strips_startup_hooks_and_secrets() {
+        let mut cmd = Command::new("python3");
+        // Inject via env() then run configure_sanitized_python_env (which calls env_remove)
+        cmd.env("PYTHONSTARTUP", "/tmp/evil.py")
+            .env("PYTHONINSPECT", "1")
+            .env("PYTHONBREAKPOINT", "os.system")
+            .env("SSH_AUTH_SOCK", "/tmp/ssh.sock")
+            .env("CGS_AUTH_TOKEN", "secret-tok");
+        configure_sanitized_python_env(&mut cmd);
+        cmd.arg("-c").arg(
+            "import json, os; print(json.dumps({k: os.environ.get(k) for k in ('PYTHONSTARTUP','PYTHONINSPECT','PYTHONBREAKPOINT','SSH_AUTH_SOCK','CGS_AUTH_TOKEN')}))",
+        );
+        let out = cmd.output().await.unwrap();
+        assert!(out.status.success());
+        let val: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(val["PYTHONSTARTUP"].is_null());
+        assert!(val["PYTHONINSPECT"].is_null());
+        assert!(val["PYTHONBREAKPOINT"].is_null());
+        assert!(val["SSH_AUTH_SOCK"].is_null());
+        assert!(val["CGS_AUTH_TOKEN"].is_null());
+    }
+
+    #[test]
+    fn r13_parse_last_json_object_tolerates_preceding_warnings() {
+        let noisy = b"UserWarning: deprecated API\nSome other warning\n{\"ok\":false,\"error\":\"bad arg\",\"code\":\"validation_error\"}\n";
+        let parsed = parse_last_json_object(noisy).expect("should parse trailing JSON object");
+        assert_eq!(parsed["code"], "validation_error");
+        assert_eq!(parsed["ok"], false);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn r13_browse_upstream_dir_hides_symlink_to_sensitive_home_path() {
+        let Ok(home_str) = std::env::var("HOME") else {
+            return;
+        };
+        let home = PathBuf::from(home_str);
+        let ssh_dir = home.join(".ssh");
+        if !ssh_dir.is_dir() {
+            return;
+        }
+        let tmp = make_test_dir("r13_symlink_ssh");
+        let _ = std::fs::create_dir_all(&tmp);
+        let link = tmp.join("totally_innocent_link");
+        if std::os::unix::fs::symlink(&ssh_dir, &link).is_ok() {
+            let browse = browse_upstream_dir(Some(tmp.to_string_lossy().to_string()), Some(&tmp))
+                .expect("browse should succeed");
+            assert!(
+                !browse.entries.iter().any(|e| e.name == "totally_innocent_link"),
+                "non-dotfile symlink to $HOME/.ssh must be hidden"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn r13_inspect_dropped_request_kills_grandchild_process_group() {
+        let tmp = make_test_dir("r13_grandchild_pg");
+        let _ = std::fs::create_dir_all(&tmp);
+        let pid_file = tmp.join("grandchild.pid");
+        let mock_script = tmp.join("forking_inspect.py");
+        std::fs::write(
+            &mock_script,
+            format!(
+                "import subprocess, time\n\
+                 gc = subprocess.Popen(['sleep', '60'])\n\
+                 open({:?}, 'w').write(str(gc.pid))\n\
+                 time.sleep(60)\n",
+                pid_file.to_string_lossy()
+            ),
+        )
+        .unwrap();
+
+        let state = AppState::new(tmp.join("ui"), tmp.clone());
+        state.upstream_runner.set_script_override(Some(mock_script));
+        let app = crate::build_router(state);
+
+        let req_fut = app.oneshot(
+            Request::builder()
+                .uri("/api/upstream/inspect?module=yt")
+                .body(Body::empty())
+                .unwrap(),
+        );
+        // Abort the HTTP request future once the grandchild PID file appears.
+        let handle = tokio::spawn(req_fut);
+        let mut gc_pid: Option<i32> = None;
+        for _ in 0..60 {
+            if let Ok(txt) = std::fs::read_to_string(&pid_file) {
+                if let Ok(p) = txt.trim().parse::<i32>() {
+                    gc_pid = Some(p);
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let gc_pid = gc_pid.expect("grandchild pid should be written");
+        handle.abort();
+        let _ = handle.await;
+
+        extern "C" {
+            fn kill(pid: i32, sig: i32) -> i32;
+        }
+        let mut dead = false;
+        for _ in 0..40 {
+            if unsafe { kill(gc_pid, 0) } != 0 {
+                dead = true;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(dead, "grandchild pid {gc_pid} must be killed when inspect request drops");
         let _ = std::fs::remove_dir_all(&tmp);
     }
 }

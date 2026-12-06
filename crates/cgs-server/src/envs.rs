@@ -62,7 +62,7 @@ macro_rules! bundled {
             include_str!(concat!("../../../toolkits/envs/", $id, "/uv.lock")))),*]
     };
 }
-const BUNDLED: &[(&str, &str, &str)] = bundled!("cgm", "sed", "dyn", "jax", "ppxf");
+const BUNDLED: &[(&str, &str, &str)] = bundled!("cgm", "sed", "dyn", "jax", "ppxf", "radex");
 
 /// Self-test run inside the new env with `python -I`: import every module listed under
 /// `[tool.halosight] selftest-imports` and record the interpreter version.
@@ -201,6 +201,8 @@ const TOOLKIT_GROUPS: &[(&str, &str)] = &[
     ("diffstar", "jax"),
     ("pianistpy", "jax"),
     ("ppxf", "ppxf"),
+    ("radex", "radex"),
+    ("pythonradex", "radex"),
 ];
 
 /// Env group of a toolkit id, engine name or (dotted) module path.
@@ -960,7 +962,9 @@ impl EnvsManager {
     /// overrides every group, for HPC deployments and fixtures) or the env is not installed;
     /// callers then use their usual resolution, which honours `CGS_PYTHON` first.
     pub fn managed_python_for_group(&self, id: &str) -> Option<PathBuf> {
-        if std::env::var_os("CGS_PYTHON").is_some_and(|v| !v.is_empty()) {
+        if std::env::var_os("CGS_PYTHON")
+            .is_some_and(|v| !v.to_string_lossy().trim().is_empty())
+        {
             return None;
         }
         if !self.root_is_safe_to_execute() {

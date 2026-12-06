@@ -4315,9 +4315,11 @@ fn build_voigt_request(args: &Value) -> Result<cgs_core::voigt_fit::VoigtLmReque
                 flux_err: demo.flux_err,
                 resolving_power: demo.resolving_power,
                 lsf: None,
+                redshift: Some(demo.redshift),
             }],
             resolving_power: demo.resolving_power,
             lsf: None,
+            redshift: Some(demo.redshift),
             initial_components: Vec::new(),
             max_iterations: args
                 .get("max_iterations")
@@ -4362,9 +4364,11 @@ fn build_voigt_request(args: &Value) -> Result<cgs_core::voigt_fit::VoigtLmReque
             flux_err,
             resolving_power: args.get("resolving_power").and_then(Value::as_f64),
             lsf: None,
+            redshift: args.get("redshift").and_then(Value::as_f64),
         }],
         resolving_power: args.get("resolving_power").and_then(Value::as_f64),
         lsf: None,
+        redshift: args.get("redshift").and_then(Value::as_f64),
         initial_components: Vec::new(),
         max_iterations: args
             .get("max_iterations")

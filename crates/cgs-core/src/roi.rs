@@ -1070,6 +1070,7 @@ mod tests {
             b_turb_kms: 8.0,
             resolving_power: None,
             lsf: None,
+            redshift: 0.0,
             resolving_power_euv: None,
             resolving_power_xray: None,
             snr: None,
