@@ -91,4 +91,19 @@ describe('SmartToolkitModal configuration, registration, and UI invariants', () 
     assert.match(mainSrc, /onPopOut:\s*\(\)\s*=>\s*popOutToolkit\('smart'\)/);
     assert.match(mainSrc, /onOpenSmartToolkit:/);
   });
+
+  it('supports Wave 3F photometry upload, honest provenance, 1-click install, upstream RT run, and CSV/JSON export', () => {
+    const modalSrc = src('components/SmartToolkitModal.ts');
+    assert.match(modalSrc, /TOOLKIT_UPLOAD_ACCEPT/);
+    assert.match(modalSrc, /parseUploadedToolkitFile/);
+    assert.match(modalSrc, /type="file"/);
+    assert.match(modalSrc, /uploadedPhotometry/);
+    assert.match(modalSrc, /formatEngineProvenance/);
+    assert.match(modalSrc, /triggerToolkitEnvInstall/);
+    assert.match(modalSrc, /Analytical Preview/);
+    assert.match(modalSrc, /Real Upstream/);
+    assert.match(modalSrc, /\/api\/upstream-rt\/run/);
+    assert.match(modalSrc, /exportToolkitCsv/);
+    assert.match(modalSrc, /exportToolkitJson/);
+  });
 });

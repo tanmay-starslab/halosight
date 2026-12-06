@@ -151,4 +151,18 @@ describe('Dual-Engine Powderday/Firefly Toolkit (UI, Icon, Registry, DeepLinks, 
     assert.equal(Object.keys(POWDERDAY_PRESET_MAP).length, 4);
     assert.equal(POWDERDAY_DEFAULT_REQUEST.snapshot_suite, 'fire2');
   });
+
+  it('supports Wave 3F SED/snapshot upload, honest provenance, 1-click install, upstream RT run, and CSV/JSON export', () => {
+    const src = readSrc('components/PowderdayToolkitModal.ts');
+    assert.ok(src.includes('TOOLKIT_UPLOAD_ACCEPT'), 'missing TOOLKIT_UPLOAD_ACCEPT');
+    assert.ok(src.includes('parseUploadedToolkitFile'), 'missing parseUploadedToolkitFile');
+    assert.ok(src.includes('type="file"'), 'missing file input');
+    assert.ok(src.includes('formatEngineProvenance'), 'missing formatEngineProvenance');
+    assert.ok(src.includes('triggerToolkitEnvInstall'), 'missing triggerToolkitEnvInstall');
+    assert.ok(src.includes('Analytical Preview'), 'missing Analytical Preview');
+    assert.ok(src.includes('Real Upstream'), 'missing Real Upstream');
+    assert.ok(src.includes('/api/upstream-rt/run'), 'missing upstream RT run wiring');
+    assert.ok(src.includes('buildPowderdaySedCsv'), 'missing CSV export');
+    assert.ok(src.includes('exportToolkitJson'), 'missing JSON export');
+  });
 });

@@ -122,4 +122,18 @@ describe('Dual-Engine THOR Voronoi MCRT Toolkit UI', () => {
     assert.ok(csv.includes('spectrum,-200.000,0.250000'));
     assert.ok(csv.includes('sb_profile,10.000,1.500000e-17'));
   });
+
+  it('supports Wave 3F user spectrum/snapshot upload, honest provenance, 1-click install, upstream RT run, and JSON/CSV export', () => {
+    const modalSrc = src('components/ThorToolkitModal.ts');
+    assert.match(modalSrc, /TOOLKIT_UPLOAD_ACCEPT/);
+    assert.match(modalSrc, /parseUploadedToolkitFile/);
+    assert.match(modalSrc, /type="file"/);
+    assert.match(modalSrc, /formatEngineProvenance/);
+    assert.match(modalSrc, /triggerToolkitEnvInstall/);
+    assert.match(modalSrc, /Analytical Preview/);
+    assert.match(modalSrc, /Real Upstream/);
+    assert.match(modalSrc, /\/api\/upstream-rt\/run/);
+    assert.match(modalSrc, /exportToolkitJson/);
+    assert.match(modalSrc, /data-thor-export="csv"/);
+  });
 });

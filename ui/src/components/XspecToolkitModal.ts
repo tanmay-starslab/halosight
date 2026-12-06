@@ -9,7 +9,17 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
-import { setDetectedOnlyBadge } from '../lib/engineLabel';
+import {
+  TOOLKIT_UPLOAD_ACCEPT,
+  exportToolkitCsv,
+  exportToolkitJson,
+  extractNumericPairs,
+  formatEngineProvenance,
+  parseUploadedToolkitFile,
+  triggerToolkitEnvInstall,
+  type EngineProvenanceMode,
+  type UploadedToolkitDataset,
+} from '../lib/toolkitRealTools';
 export type XspecPresetId = 'seyfert_agn' | 'galaxy_cluster' | 'bh_xrb_soft' | 'obscured_agn';
 export type XspecInstrumentId = 'chandra_acis' | 'xmm_epic' | 'xrism_resolve';
 export type XspecStatisticId = 'cstat' | 'chi2';
@@ -488,6 +498,12 @@ export class XspecToolkitModal {
   private scriptTab: XspecScriptTabId = 'xcm';
   private params: XspecModelParams = { ...PRESET_DEFAULTS.seyfert_agn.params };
   private lastResult: XspecToolkitResponse | null = null;
+  private bridgeStatus: XspecBridgeStatus | null = null;
+  private activeEngineMode: EngineProvenanceMode = 'analytical_preview';
+  private upstreamResult: Record<string, unknown> | null = null;
+  private uploadedDataset: UploadedToolkitDataset | null = null;
+  private observedCountsPerSKev: number[] | null = null;
+  private installBusy = false;
   private bridgeChecked = false;
   private openState = false;
   private runAbortController: AbortController | null = null;
@@ -602,7 +618,9 @@ export class XspecToolkitModal {
           <div class="xspec-title-wrap">
             <h2 id="xspec-modal-title" class="xspec-title">XSPEC / Sherpa X-Ray Spectral Fitting Studio</h2>
             <span class="xspec-formula">phabs(N<sub>H</sub>) &times; (apec + powerlaw + diskbb) [0.3&ndash;10 keV]</span>
-            <span class="xspec-engine-badge" data-xspec-engine>Engine: Native Rust</span>
+            <span class="xspec-engine-badge" data-xspec-engine>Analytical Preview</span>
+            <button type="button" class="xspec-btn" data-xspec-install style="display:none;" data-tooltip="Install pyxspec / XSPEC backend package">Install xspec</button>
+            <button type="button" class="xspec-btn" data-xspec-upstream style="display:none;" data-tooltip="Execute fit with real upstream XSPEC / Sherpa">Run Upstream</button>
           </div>
           <button type="button" class="xspec-close-btn" data-xspec-close aria-label="Close XSPEC Spectral Fitting Studio">
             ${iconSvg('close', 14)}
@@ -686,6 +704,16 @@ export class XspecToolkitModal {
               </div>
               <div class="xspec-status" data-xspec-status aria-live="polite">Ready</div>
             </div>
+
+            <div class="xspec-panel">
+              <div class="xspec-panel-title">User X-Ray Spectrum</div>
+              <input id="xspec-upload-input" type="file" accept="${TOOLKIT_UPLOAD_ACCEPT}" data-xspec-file style="display:none;" aria-label="Upload observed X-ray spectrum file" />
+              <div class="xspec-actions">
+                <button type="button" class="xspec-btn" data-xspec-upload data-tooltip="Upload X-ray spectrum (CSV, TSV, JSON, FITS, HDF5)">Upload Data</button>
+                <button type="button" class="xspec-btn" data-xspec-clear-upload style="display:none;">Clear</button>
+              </div>
+              <div class="xspec-status" data-xspec-upload-status aria-live="polite">No user spectrum loaded</div>
+            </div>
           </aside>
 
           <section class="xspec-main">
@@ -709,6 +737,8 @@ export class XspecToolkitModal {
                   <button type="button" role="tab" aria-selected="false" class="xspec-tab" data-xspec-tab="bibtex">BibTeX</button>
                 </div>
                 <div class="xspec-actions">
+                  <button type="button" class="xspec-btn" data-xspec-export-csv data-tooltip="Download folded spectrum and residuals as CSV">Export CSV</button>
+                  <button type="button" class="xspec-btn" data-xspec-export-json data-tooltip="Download full X-ray fit payload with provenance as JSON">Export JSON</button>
                   <button type="button" class="xspec-btn" data-xspec-copy>Copy</button>
                   <button type="button" class="xspec-btn" data-xspec-download>Download</button>
                 </div>
@@ -753,12 +783,46 @@ export class XspecToolkitModal {
     });
 
     this.backdrop.querySelector('[data-xspec-fit]')?.addEventListener('click', () => {
+      this.activeEngineMode = 'analytical_preview';
+      this.renderEngineBadge();
       this.readInputsIntoState();
       void this.runModel(true);
     });
     this.backdrop.querySelector('[data-xspec-eval]')?.addEventListener('click', () => {
+      this.activeEngineMode = 'analytical_preview';
+      this.renderEngineBadge();
       this.readInputsIntoState();
       void this.runModel(false);
+    });
+    this.backdrop.querySelector('[data-xspec-install]')?.addEventListener('click', () => {
+      void this.installXspecBackend();
+    });
+    this.backdrop.querySelector('[data-xspec-upstream]')?.addEventListener('click', () => {
+      this.readInputsIntoState();
+      void this.runUpstreamXspec();
+    });
+    this.backdrop.querySelector('[data-xspec-upload]')?.addEventListener('click', () => {
+      const inp = this.backdrop.querySelector<HTMLInputElement>('[data-xspec-file]');
+      if (inp) {
+        inp.value = '';
+        inp.click();
+      }
+    });
+    this.backdrop.querySelector<HTMLInputElement>('[data-xspec-file]')?.addEventListener('change', (ev) => {
+      const file = (ev.target as HTMLInputElement).files?.[0];
+      if (file) void this.handleUploadedSpectrum(file);
+    });
+    this.backdrop.querySelector('[data-xspec-clear-upload]')?.addEventListener('click', () => {
+      this.uploadedDataset = null;
+      this.observedCountsPerSKev = null;
+      this.syncUploadUi();
+      void this.runModel(true);
+    });
+    this.backdrop.querySelector('[data-xspec-export-csv]')?.addEventListener('click', () => {
+      this.exportCsv();
+    });
+    this.backdrop.querySelector('[data-xspec-export-json]')?.addEventListener('click', () => {
+      this.exportJson();
     });
 
     const tabButtons = Array.from(this.backdrop.querySelectorAll<HTMLButtonElement>('[data-xspec-tab]'));
@@ -847,6 +911,215 @@ export class XspecToolkitModal {
     };
   }
 
+  private currentProvenance() {
+    const installed = Boolean(this.bridgeStatus?.xspec_available || this.bridgeStatus?.sherpa_available);
+    const pkgLabel = this.bridgeStatus?.xspec_available && this.bridgeStatus?.sherpa_available
+      ? 'XSPEC, Sherpa'
+      : this.bridgeStatus?.sherpa_available
+        ? 'Sherpa'
+        : 'XSPEC';
+    return formatEngineProvenance({
+      toolkitName: 'XSPEC / Sherpa',
+      packageLabel: pkgLabel,
+      envGroup: null,
+      activeMode: this.activeEngineMode,
+      upstreamInstalled: installed,
+      upstreamVersion: this.bridgeStatus?.sherpa_version ?? null,
+      upstreamPrefix: 'Real Upstream',
+    });
+  }
+
+  private renderEngineBadge(): void {
+    const prov = this.currentProvenance();
+    const badge = this.backdrop.querySelector<HTMLElement>('[data-xspec-engine]');
+    if (badge) {
+      badge.textContent = prov.badgeText;
+      badge.dataset.tooltip = prov.tooltip;
+    }
+    const installBtn = this.backdrop.querySelector<HTMLButtonElement>('[data-xspec-install]');
+    if (installBtn) {
+      installBtn.style.display = prov.installVisible ? 'inline-block' : 'none';
+      installBtn.textContent = prov.installLabel;
+    }
+    const upstreamBtn = this.backdrop.querySelector<HTMLButtonElement>('[data-xspec-upstream]');
+    if (upstreamBtn) {
+      upstreamBtn.style.display = prov.upstreamInstalled ? 'inline-block' : 'none';
+    }
+  }
+
+  private syncUploadUi(): void {
+    const st = this.backdrop.querySelector<HTMLElement>('[data-xspec-upload-status]');
+    const clr = this.backdrop.querySelector<HTMLButtonElement>('[data-xspec-clear-upload]');
+    if (st) st.textContent = this.uploadedDataset ? this.uploadedDataset.summary : 'No user spectrum loaded';
+    if (clr) clr.style.display = this.uploadedDataset ? 'inline-block' : 'none';
+  }
+
+  private async handleUploadedSpectrum(file: File): Promise<void> {
+    const statusEl = this.backdrop.querySelector<HTMLElement>('[data-xspec-status]');
+    try {
+      const ds = await parseUploadedToolkitFile(file);
+      this.uploadedDataset = ds;
+      const pairs = extractNumericPairs(
+        ds,
+        ['energy_kev', 'energy', 'e_kev', 'keV', 'channel'],
+        ['observed_rate', 'rate', 'counts_per_s_kev', 'counts', 'flux'],
+      );
+      if (pairs && pairs.ys.length >= 10) {
+        const clamped = pairs.ys
+          .slice(0, 300)
+          .map((v) => (Number.isFinite(v) && v >= 0 ? v : 0));
+        if (clamped.length >= 40) {
+          this.observedCountsPerSKev = clamped;
+        } else {
+          // Resample linearly to 80 bins when user spectrum has 10..39 points
+          const out: number[] = [];
+          const nTarget = 80;
+          for (let i = 0; i < nTarget; i += 1) {
+            const pos = (i / (nTarget - 1)) * (clamped.length - 1);
+            const lo = Math.floor(pos);
+            const hi = Math.min(clamped.length - 1, lo + 1);
+            const t = pos - lo;
+            out.push(clamped[lo] * (1 - t) + clamped[hi] * t);
+          }
+          this.observedCountsPerSKev = out;
+        }
+      }
+      this.syncUploadUi();
+      this.options.onNotify?.('Loaded X-ray spectrum', ds.summary);
+      if (this.observedCountsPerSKev) {
+        await this.runModel(true);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (statusEl) statusEl.textContent = `Upload failed: ${msg}`;
+    }
+  }
+
+  private async installXspecBackend(): Promise<void> {
+    if (this.installBusy) return;
+    this.installBusy = true;
+    const btn = this.backdrop.querySelector<HTMLButtonElement>('[data-xspec-install]');
+    if (btn) btn.disabled = true;
+    const st = this.backdrop.querySelector<HTMLElement>('[data-xspec-upload-status]');
+    const res = await triggerToolkitEnvInstall({
+      envGroup: null,
+      backendId: 'xspec',
+      onProgress: (line) => {
+        if (st) st.textContent = `Installing xspec: ${line.slice(0, 72)}`;
+      },
+    });
+    this.installBusy = false;
+    if (btn) btn.disabled = false;
+    if (res.ok) {
+      this.bridgeChecked = false;
+      this.options.onNotify?.('Installed xspec backend', 'Re-probing environment...');
+      await this.fetchBridgeStatus();
+      this.syncUploadUi();
+    } else {
+      if (st) st.textContent = `Install failed: ${res.error ?? 'Unknown error'}`;
+      this.renderEngineBadge();
+    }
+  }
+
+  private async runUpstreamXspec(): Promise<void> {
+    const statusEl = this.backdrop.querySelector<HTMLElement>('[data-xspec-status]');
+    try {
+      const mod = this.bridgeStatus?.sherpa_available ? 'sherpa' : 'xspec';
+      const resp = await fetch(`${API_BASE}/api/upstream/run`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          toolkit: 'xspec',
+          module: mod,
+          params: {
+            preset: this.preset,
+            instrument: this.instrument,
+            statistic: this.statistic,
+            exposure_ks: this.exposureKs,
+            ...this.params,
+          },
+        }),
+      });
+      const out = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
+      if (resp.ok && out.engine_mode === 'upstream') {
+        this.upstreamResult = out;
+        this.activeEngineMode = 'upstream';
+        this.renderEngineBadge();
+        if (statusEl) statusEl.textContent = `Real Upstream ${mod} completed`;
+        return;
+      }
+    } catch {
+      // Fall through to honest Analytical Preview
+    }
+    this.activeEngineMode = 'analytical_preview';
+    this.renderEngineBadge();
+  }
+
+  private exportCsv(): void {
+    if (!this.lastResult) return;
+    exportToolkitCsv(
+      `xspec_${this.lastResult.preset}_${this.lastResult.instrument}.csv`,
+      [
+        'energy_kev',
+        'd_energy_kev',
+        'arf_cm2',
+        'transmission',
+        'observed_rate',
+        'observed_err',
+        'model_rate',
+        'apec_rate',
+        'powerlaw_rate',
+        'diskbb_rate',
+        'ratio',
+        'delta_chi',
+      ],
+      this.lastResult.spectrum.map((b) => [
+        b.energy_kev,
+        b.d_energy_kev,
+        b.arf_cm2,
+        b.transmission,
+        b.observed_rate,
+        b.observed_err,
+        b.model_rate,
+        b.apec_rate,
+        b.powerlaw_rate,
+        b.diskbb_rate,
+        b.ratio,
+        b.delta_chi,
+      ]),
+    );
+    this.options.onNotify?.('Exported XSPEC CSV', `${this.lastResult.preset}.csv`);
+  }
+
+  private exportJson(): void {
+    if (!this.lastResult) return;
+    const prov = this.currentProvenance();
+    exportToolkitJson(
+      `xspec_${this.lastResult.preset}_${this.lastResult.instrument}.json`,
+      {
+        toolkit: 'xspec',
+        engine_mode: prov.mode,
+        engine_label: prov.badgeText,
+        env_group: null,
+        upstream_version: this.bridgeStatus?.sherpa_version ?? null,
+        uploaded_file: this.uploadedDataset?.filename ?? null,
+        uploaded_rows: this.uploadedDataset?.rowCount ?? 0,
+      },
+      {
+        preset: this.preset,
+        instrument: this.instrument,
+        statistic: this.statistic,
+        exposure_ks: this.exposureKs,
+        params: this.params,
+      },
+      {
+        analytical_preview: this.lastResult,
+        upstream: this.upstreamResult,
+      },
+    );
+    this.options.onNotify?.('Exported XSPEC JSON', `${this.lastResult.preset}.json`);
+  }
+
   private async fetchBridgeStatus(): Promise<void> {
     const badge = this.backdrop.querySelector<HTMLElement>('[data-xspec-engine]');
     if (!badge) return;
@@ -862,17 +1135,10 @@ export class XspecToolkitModal {
       const status = (await resp.json()) as XspecBridgeStatus;
       if (controller.signal.aborted || !this.openState) return;
       this.bridgeChecked = true;
-      if (status.xspec_available && status.sherpa_available) {
-        setDetectedOnlyBadge(badge, 'XSPEC, Sherpa');
-      } else if (status.xspec_available) {
-        setDetectedOnlyBadge(badge, 'XSPEC');
-      } else if (status.sherpa_available) {
-        setDetectedOnlyBadge(badge, `Sherpa ${status.sherpa_version ?? ''}`);
-      } else {
-        badge.textContent = 'Engine: Native Rust (script export ready)';
-      }
+      this.bridgeStatus = status;
+      this.renderEngineBadge();
     } catch {
-      // Keep default Native Rust badge if status endpoint is aborted or unreachable
+      this.renderEngineBadge();
     } finally {
       if (this.bridgeAbortController === controller) {
         this.bridgeAbortController = null;
@@ -899,10 +1165,13 @@ export class XspecToolkitModal {
           instrument: this.instrument,
           statistic: this.statistic,
           exposure_ks: this.exposureKs,
-          num_bins: 140,
+          num_bins: this.observedCountsPerSKev ? this.observedCountsPerSKev.length : 140,
           noise_seed: 42,
           run_fit: runFit,
           params: this.params,
+          ...(this.observedCountsPerSKev
+            ? { observed_counts_per_s_kev: this.observedCountsPerSKev }
+            : {}),
         }),
       });
       if (gen !== this.requestGen || controller.signal.aborted || !this.openState) return;

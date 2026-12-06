@@ -377,7 +377,22 @@ pub async fn ws_live_handler(
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
     let expected = state.live_rpc.active_token();
-    if !verify_live_token(expected.as_deref(), query.token.as_deref(), &headers) {
+    let live_matches_auth = match (
+        expected.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        state
+            .auth_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    ) {
+        (Some(live_tok), Some(auth_tok)) => {
+            constant_time_eq(live_tok.as_bytes(), auth_tok.as_bytes())
+        }
+        _ => false,
+    };
+    let live_authed = verify_live_token(expected.as_deref(), query.token.as_deref(), &headers)
+        || (live_matches_auth && state.verify_embed_session_cookie(&headers));
+    if !live_authed {
         return (
             StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({

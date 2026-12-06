@@ -726,7 +726,10 @@ fn bench_10_morton_bvh_and_kdtree_speedup() {
         .collect();
 
     let t_kd = Instant::now();
-    let kd_ids: Vec<usize> = queries.iter().map(|&q| index.nearest_cell(q).0).collect();
+    let kd_ids: Vec<usize> = queries
+        .iter()
+        .map(|&q| index.nearest_cell(q).expect("non-empty index").0)
+        .collect();
     let kd_us = t_kd.elapsed().as_secs_f64() * 1.0e6;
 
     let t_lin = Instant::now();
