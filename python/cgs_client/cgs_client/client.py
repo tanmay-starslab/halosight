@@ -696,6 +696,7 @@ class CgsClient:
         base_url: str | None = None,
         *,
         token: str | None = None,
+        live_token: str | None = None,
         timeout: float = 30.0,
         ssl_context: ssl.SSLContext | None = None,
         ca_bundle: str | os.PathLike[str] | None = None,
@@ -708,6 +709,19 @@ class CgsClient:
             resolved_token: str | None = token or None
         else:
             resolved_token = os.environ.get("CGS_AUTH_TOKEN") or os.environ.get("CGS_LIVE_TOKEN") or None
+        if live_token is not None:
+            resolved_live_token: str | None = live_token or None
+        elif token is not None:
+            resolved_live_token = resolved_token
+        else:
+            resolved_live_token = (
+                os.environ.get("CGS_LIVE_TOKEN") or os.environ.get("CGS_AUTH_TOKEN") or None
+            )
+        self.live_token = (
+            _validate_no_crlf(resolved_live_token, "live_token")
+            if resolved_live_token is not None
+            else None
+        )
         self.token: str | None = _validate_no_crlf(resolved_token, "token") if resolved_token is not None else None
         self.timeout = _validate_timeout(timeout, "timeout")
         if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 0:
@@ -943,68 +957,81 @@ class CgsClient:
     def _rpc(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         """Send a JSON-RPC 2.0 request over `/ws/live` and return the decoded `result`.
 
+        Transparently reconnects once if a previously open WebSocket was closed while idle.
+
         Raises:
             LiveRpcError: When the server returns a JSON-RPC error object.
             PermissionError: When the WebSocket upgrade is rejected (HTTP 401/403).
             ConnectionError / TimeoutError / OSError: On WebSocket transport failures.
             ValueError / json.JSONDecodeError: On malformed, non-object, or non-finite JSON frames.
         """
-        if self._ws is None:
-            ws = _StdlibWebSocket(
-                self._ws_url(),
-                token=self.token,
-                timeout=self.timeout,
-                ssl_context=self._ssl_context,
-            )
-            ws.connect()
-            self._ws = ws
+        ws_token = self.live_token if self.live_token is not None else self.token
+        for attempt in range(2):
+            reused_socket = self._ws is not None
+            if self._ws is None:
+                ws = _StdlibWebSocket(
+                    self._ws_url(),
+                    token=ws_token,
+                    timeout=self.timeout,
+                    ssl_context=self._ssl_context,
+                )
+                ws.connect()
+                self._ws = ws
 
-        req_id = self._rpc_id
-        self._rpc_id += 1
-        deadline = time.monotonic() + self.timeout
-        skipped_notifications = 0
-        try:
-            self._ws.send_text(
-                _json_dumps_strict(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "method": method,
-                        "params": params or {},
-                    }
-                )
-            )
-            while True:
-                if time.monotonic() >= deadline:
-                    raise TimeoutError(f"JSON-RPC call '{method}' timed out")
-                raw_text = (
-                    self._ws.recv_text(deadline=deadline)
-                    if isinstance(_StdlibWebSocket, type) and isinstance(self._ws, _StdlibWebSocket)
-                    else self._ws.recv_text()
-                )
-                msg = json.loads(raw_text, parse_constant=_reject_non_finite_json_constant)
-                if not isinstance(msg, dict):
-                    raise ValueError("Expected JSON-RPC object frame")
-                if msg.get("id") == req_id:
-                    if "error" in msg and msg["error"] is not None:
-                        err = msg["error"]
-                        raise LiveRpcError(
-                            int(err.get("code", -32000)),
-                            str(err.get("message", "Unknown JSON-RPC error")),
-                            err.get("data"),
-                        )
-                    return cast(dict[str, Any], wrap_response(msg.get("result"), endpoint=f"rpc:{method}"))
-                skipped_notifications += 1
-                if skipped_notifications > MAX_SKIPPED_NOTIFICATIONS:
-                    raise ConnectionError(
-                        f"JSON-RPC call '{method}' exceeded {MAX_SKIPPED_NOTIFICATIONS} skipped notifications"
+            req_id = self._rpc_id
+            self._rpc_id += 1
+            deadline = time.monotonic() + self.timeout
+            skipped_notifications = 0
+            received_any_frame = False
+            try:
+                self._ws.send_text(
+                    _json_dumps_strict(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "method": method,
+                            "params": params or {},
+                        }
                     )
-                self.notifications.append(msg)
-        except LiveRpcError:
-            raise
-        except Exception:
-            self.close()
-            raise
+                )
+                while True:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"JSON-RPC call '{method}' timed out")
+                    raw_text = (
+                        self._ws.recv_text(deadline=deadline)
+                        if isinstance(_StdlibWebSocket, type) and isinstance(self._ws, _StdlibWebSocket)
+                        else self._ws.recv_text()
+                    )
+                    received_any_frame = True
+                    msg = json.loads(raw_text, parse_constant=_reject_non_finite_json_constant)
+                    if not isinstance(msg, dict):
+                        raise ValueError("Expected JSON-RPC object frame")
+                    if msg.get("id") == req_id:
+                        if "error" in msg and msg["error"] is not None:
+                            err = msg["error"]
+                            raise LiveRpcError(
+                                int(err.get("code", -32000)),
+                                str(err.get("message", "Unknown JSON-RPC error")),
+                                err.get("data"),
+                            )
+                        return cast(dict[str, Any], wrap_response(msg.get("result"), endpoint=f"rpc:{method}"))
+                    skipped_notifications += 1
+                    if skipped_notifications > MAX_SKIPPED_NOTIFICATIONS:
+                        raise ConnectionError(
+                            f"JSON-RPC call '{method}' exceeded {MAX_SKIPPED_NOTIFICATIONS} skipped notifications"
+                        )
+                    self.notifications.append(msg)
+            except LiveRpcError:
+                raise
+            except (ConnectionError, OSError):
+                self.close()
+                if reused_socket and attempt == 0 and not received_any_frame:
+                    continue
+                raise
+            except Exception:
+                self.close()
+                raise
+        raise ConnectionError(f"JSON-RPC call '{method}' failed after reconnect")
 
     # ── Core REST Methods ──────────────────────────────────────────────────
 

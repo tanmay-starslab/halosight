@@ -613,6 +613,159 @@ def test_gfm_metals_nan_partial_and_missing_metallicity_fallback():
         assert any("GFM_Metals[:, 9]" in w for w in stats2["unit_warnings"])
 
 
+def test_detect_sim_code_gizmo_nonmetal_readme_and_starforge():
+    with tempfile.TemporaryDirectory() as d:
+        # 1. GIZMO without Metallicity (Flag_Sfr + SmoothingLength) -> GIZMO/FIRE-2 + 1e6 Gauss B-field scaling
+        p_nonmetal = os.path.join(d, "gizmo_nonmetal.hdf5")
+        hdr = {
+            "BoxSize": 10000.0,
+            "Redshift": 1.0,
+            "Time": 0.5,
+            "HubbleParam": 0.7,
+            "Flag_Sfr": 1,
+            "UnitLength_in_cm": KPC_CM,
+            "UnitMass_in_g": 1.989e43,
+            "UnitVelocity_in_cm_per_s": 1.0e5,
+        }
+        pt0 = _gas(n=4, coord=10.0)
+        pt0["MagneticField"] = np.tile([3.0e-6, 4.0e-6, 0.0], (4, 1))
+        _write(p_nonmetal, hdr, pt0=pt0)
+        with h5py.File(p_nonmetal, "r") as f:
+            assert br.detect_sim_code(f, p_nonmetal) == ("GIZMO/FIRE-2", 2)
+        meta, arrays, _stars, _stats = br.load_parttype0_multifile(p_nonmetal)
+        assert meta["code_type"] == 2
+        b_mag = np.sqrt(arrays["bx_ug"] ** 2 + arrays["by_ug"] ** 2 + arrays["bz_ug"] ** 2)
+        np.testing.assert_allclose(b_mag, 5.0, rtol=1e-4)
+
+        # 2. ReadMe = "campfire simulation" must NOT trigger GIZMO/FIRE-2 substring match
+        p_campfire = os.path.join(d, "campfire.hdf5")
+        _write(
+            p_campfire,
+            {"BoxSize": 1000.0, "Redshift": 0.0, "Time": 1.0, "HubbleParam": 0.7, "ReadMe": "campfire test"},
+            pt0={"Coordinates": np.zeros((4, 3)), "Density": np.ones(4), "ElectronAbundance": np.ones(4)},
+        )
+        with h5py.File(p_campfire, "r") as f:
+            assert br.detect_sim_code(f, p_campfire) == ("AREPO/TNG", 0)
+
+        p_fire_readme = os.path.join(d, "fire_readme.hdf5")
+        _write(
+            p_fire_readme,
+            {"BoxSize": 1000.0, "Redshift": 0.0, "Time": 1.0, "HubbleParam": 0.7, "ReadMe": "FIRE-2 m12i"},
+            pt0={"Coordinates": np.zeros((4, 3)), "Density": np.ones(4), "ElectronAbundance": np.ones(4)},
+        )
+        with h5py.File(p_fire_readme, "r") as f:
+            assert br.detect_sim_code(f, p_fire_readme) == ("GIZMO/FIRE-2", 2)
+
+        # 3. STARFORGE (PartType5/ProtoStellarStage + SmoothingLength + Metallicity) beats GIZMO/FIRE-2
+        p_sf = os.path.join(d, "starforge.hdf5")
+        pt0_sf = _gas(n=4, coord=1.0)
+        pt0_sf["Metallicity"] = np.full((4, 11), 0.0127)
+        pt0_sf["MagneticField"] = np.tile([0.0, 2.0e-6, 0.0], (4, 1))
+        _write(
+            p_sf,
+            {"BoxSize": 10.0, "Redshift": 0.0, "Time": 0.1, "ComovingIntegrationOn": 0,
+             "UnitLength_in_cm": KPC_CM, "UnitMass_in_g": 1.989e43, "UnitVelocity_in_cm_per_s": 1.0e5},
+            pt0=pt0_sf,
+        )
+        with h5py.File(p_sf, "a") as f:
+            pt5 = f.create_group("PartType5")
+            pt5.create_dataset("Coordinates", data=np.zeros((2, 3)))
+            pt5.create_dataset("ProtoStellarStage", data=np.array([1, 2], dtype=np.int32))
+        with h5py.File(p_sf, "r") as f:
+            assert br.detect_sim_code(f, p_sf) == ("GIZMO/STARFORGE", 2)
+        meta_sf, arr_sf, _stars_sf, _ = br.load_parttype0_multifile(p_sf)
+        assert meta_sf["code_type"] == 2
+        np.testing.assert_allclose(arr_sf["by_ug"], 2.0, rtol=1e-4)
+
+
+def test_fire2_isolated_non_cosmological_and_star_ages():
+    with tempfile.TemporaryDirectory() as d:
+        # Isolated ComovingIntegrationOn=0 GIZMO/FIRE-2 run with PartType4 code-time ages and 11-col Metallicity
+        p_iso = os.path.join(d, "fire_isolated.hdf5")
+        u_len = KPC_CM
+        u_vel = 2.0e5
+        t_now = 0.5
+        sft = np.array([0.1, 0.3], dtype=np.float32)
+        hdr = {
+            "BoxSize": 200.0,
+            "Redshift": 1.5,  # must be ignored for scaling when ComovingIntegrationOn=0
+            "Time": t_now,
+            "HubbleParam": 0.7,
+            "ComovingIntegrationOn": 0,
+            "Compactify_Version": 1,
+            "UnitLength_in_cm": u_len,
+            "UnitMass_in_g": 1.989e43,
+            "UnitVelocity_in_cm_per_s": u_vel,
+        }
+        pt0 = _gas(n=4, coord=10.0)
+        pt0["Coordinates"] = np.array([[10.0, 0.0, 0.0], [20.0, 0.0, 0.0], [10.0, 10.0, 0.0], [10.0, 0.0, 10.0]])
+        met_g = np.zeros((4, 11), dtype=np.float32)
+        met_g[:, 0] = 0.0127
+        met_g[:, 1] = 0.25
+        pt0["Metallicity"] = met_g
+        _write(p_iso, hdr, pt0=pt0)
+        with h5py.File(p_iso, "a") as f:
+            pt4 = f.create_group("PartType4")
+            pt4.create_dataset("Coordinates", data=np.array([[10.0, 0.0, 0.0], [12.0, 0.0, 0.0]], dtype=np.float32))
+            pt4.create_dataset("Velocities", data=np.zeros((2, 3), dtype=np.float32))
+            pt4.create_dataset("Masses", data=np.array([1e-4, 2e-4], dtype=np.float32))
+            pt4.create_dataset("StellarFormationTime", data=sft)
+            met_s = np.zeros((2, 11), dtype=np.float32)
+            met_s[:, 0] = [0.0127, 0.0254]
+            met_s[:, 1] = 0.25
+            pt4.create_dataset("Metallicity", data=met_s)
+
+        meta, arrays, stars, stats = br.load_parttype0_multifile(p_iso)
+        assert meta["code_type"] == 2
+        assert stats["comoving"] is False
+        # Physical coordinates: 10 kpc spacing without a or 1/h scaling
+        pos = np.stack([arrays["x_kpc"], arrays["y_kpc"], arrays["z_kpc"]], axis=1)
+        np.testing.assert_allclose(np.linalg.norm(pos[1] - pos[0]), 10.0, rtol=1e-5)
+        assert stars is not None
+        unit_time_gyr = (u_len / u_vel) / (br.YR_TO_S * 1.0e9)
+        expected_ages = (t_now - sft) * unit_time_gyr
+        np.testing.assert_allclose(stars["age_gyr"], expected_ages, rtol=1e-5)
+        np.testing.assert_allclose(stars["metallicity_zsun"], [1.0, 2.0], rtol=1e-5)
+
+
+def test_fire3_extended_15_col_metallicity():
+    with tempfile.TemporaryDirectory() as d:
+        p_f3 = os.path.join(d, "fire3_15col.hdf5")
+        hdr = {
+            "BoxSize": 1000.0,
+            "Redshift": 0.0,
+            "Time": 1.0,
+            "HubbleParam": 0.7,
+            "ComovingIntegrationOn": 1,
+            "Compactify_Version": 1,
+            "UnitLength_in_cm": KPC_CM,
+            "UnitMass_in_g": br.UNIT_MASS_G,
+            "UnitVelocity_in_cm_per_s": 1.0e5,
+        }
+        pt0 = _gas(n=4, coord=10.0)
+        met15 = np.zeros((4, 15), dtype=np.float32)
+        met15[:, 0] = 0.0127  # Z_tot
+        met15[:, 1] = 0.24    # He
+        met15[:, 2] = 2.2e-3  # C
+        met15[:, 3] = 7.0e-4  # N
+        met15[:, 4] = 5.5e-3  # O
+        met15[:, 5] = 1.1e-3  # Ne
+        met15[:, 6] = 6.5e-4  # Mg
+        met15[:, 7] = 6.0e-4  # Si
+        met15[:, 10] = 1.2e-3 # Fe
+        met15[:, 11:15] = 1e-5  # r-process / AGB extra FIRE-3 tracers
+        pt0["Metallicity"] = met15
+        _write(p_f3, hdr, pt0=pt0)
+
+        meta, arrays, _stars, _stats = br.load_parttype0_multifile(p_f3)
+        assert meta["code_type"] == 2
+        np.testing.assert_allclose(arrays["z_zsun"], 1.0, rtol=1e-5)
+        np.testing.assert_allclose(arrays["elem_h_frac"], 1.0 - 0.0127 - 0.24, rtol=1e-6)
+        np.testing.assert_allclose(arrays["elem_c_frac"], 2.2e-3, rtol=1e-5)
+        np.testing.assert_allclose(arrays["elem_o_frac"], 5.5e-3, rtol=1e-5)
+        np.testing.assert_allclose(arrays["elem_fe_frac"], 1.2e-3, rtol=1e-5)
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

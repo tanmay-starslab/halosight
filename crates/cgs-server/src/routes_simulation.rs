@@ -1214,6 +1214,8 @@ fn map_sim_code_label(label: &str) -> SimCodeKind {
         SimCodeKind::ArepoTng
     } else if low.contains("simba") {
         SimCodeKind::Simba
+    } else if low.contains("starforge") {
+        SimCodeKind::GizmoStarforge
     } else if low.contains("fire") || low.contains("gizmo") {
         SimCodeKind::GizmoFire
     } else if low.contains("eagle") {
@@ -1651,6 +1653,12 @@ fn inspect_simulation_blocking(
                     }
 
                     let gas_refs: Vec<&str> = gas_fields.iter().map(String::as_str).collect();
+                    let bh_prefixed: Vec<String> =
+                        bh_fields.iter().map(|f| format!("PartType5/{f}")).collect();
+                    let mut schema_refs: Vec<&str> =
+                        Vec::with_capacity(gas_refs.len() + bh_prefixed.len());
+                    schema_refs.extend(gas_refs.iter().copied());
+                    schema_refs.extend(bh_prefixed.iter().map(String::as_str));
                     let group_refs: Vec<&str> = top_groups.iter().map(String::as_str).collect();
                     let attr_refs: Vec<&str> = header_attrs.iter().map(String::as_str).collect();
                     let provenance_refs: Vec<&str> = ["cutout_source", "simulation_name"]
@@ -1659,7 +1667,7 @@ fn inspect_simulation_blocking(
                         .filter(|s| !s.is_empty())
                         .collect();
                     let detected = SimCodeKind::detect_from_hdf5_schema_with_provenance(
-                        &gas_refs,
+                        &schema_refs,
                         &group_refs,
                         &attr_refs,
                         &provenance_refs,
@@ -1668,10 +1676,13 @@ fn inspect_simulation_blocking(
                         .get("sim_code")
                         .and_then(|v| v.as_str())
                         .map(map_sim_code_label);
-                    // The bridge also reads SimulationName/ReadMe ("SIMBA", "MUFASA") and drives the
-                    // unit conversion, so its SIMBA verdict wins over the field-only Rust rule.
-                    manifest.sim_code = if bridge_code == Some(SimCodeKind::Simba) {
-                        SimCodeKind::Simba
+                    // The bridge also reads SimulationName/ReadMe ("SIMBA", "MUFASA", "STARFORGE")
+                    // and drives the unit conversion, so its verdict wins over field-only rules.
+                    manifest.sim_code = if let Some(
+                        bc @ (SimCodeKind::Simba | SimCodeKind::GizmoStarforge),
+                    ) = bridge_code
+                    {
+                        bc
                     } else if detected != SimCodeKind::GenericHdf5 {
                         detected
                     } else {
@@ -3058,6 +3069,126 @@ if "--inspect-daemon" in sys.argv:
             "bbox must crop CGS1 cells, got {}",
             cropped_cgs.meta.num_cells
         );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn test_map_sim_code_label_and_field_alias_table_for_gizmo_and_starforge() {
+        assert_eq!(
+            map_sim_code_label("GIZMO/STARFORGE"),
+            SimCodeKind::GizmoStarforge
+        );
+        assert_eq!(map_sim_code_label("GIZMO/FIRE-2"), SimCodeKind::GizmoFire);
+
+        let table = FieldAliasTable::for_code(SimCodeKind::GizmoFire);
+        let discovered = table.discover_fields(&[
+            "Coordinates",
+            "Density",
+            "InternalEnergy",
+            "GFM_Metallicity",
+            "Metallicity",
+            "SmoothingLength",
+        ]);
+        let met = discovered
+            .iter()
+            .find(|f| f.canonical == "metallicity")
+            .expect("metallicity field");
+        assert_eq!(met.source_path, "Metallicity");
+        let hsml = discovered
+            .iter()
+            .find(|f| f.canonical == "smoothing_length")
+            .expect("smoothing_length field");
+        assert_eq!(hsml.source_path, "SmoothingLength");
+    }
+
+    #[test]
+    fn test_inspect_simulation_fire2_header_only_shard0_and_starforge() {
+        let tmp_dir = crate::test_temp::unique_test_dir("cgs-fire2-inspect");
+        let snapdir = tmp_dir.join("snapdir_600");
+        std::fs::create_dir_all(&snapdir).unwrap();
+        let sf_path = tmp_dir.join("starforge_gmc.hdf5");
+
+        let py_script = r#"import sys, h5py, numpy as np
+snapdir, sf_path = sys.argv[1], sys.argv[2]
+with h5py.File(f"{snapdir}/snapshot_600.0.hdf5", "w") as f:
+    h = f.create_group("Header")
+    h.attrs["Redshift"] = 0.0
+    h.attrs["HubbleParam"] = 0.702
+    h.attrs["BoxSize"] = 60000.0
+    h.attrs["NumFilesPerSnapshot"] = 2
+    h.attrs["NumPart_ThisFile"] = np.array([0, 0, 0, 0, 0, 0], dtype=np.int64)
+    h.attrs["NumPart_Total"] = np.array([8, 0, 0, 0, 0, 0], dtype=np.int64)
+with h5py.File(f"{snapdir}/snapshot_600.1.hdf5", "w") as f:
+    h = f.create_group("Header")
+    h.attrs["Redshift"] = 0.0
+    h.attrs["HubbleParam"] = 0.702
+    h.attrs["BoxSize"] = 60000.0
+    h.attrs["NumFilesPerSnapshot"] = 2
+    h.attrs["NumPart_ThisFile"] = np.array([8, 0, 0, 0, 0, 0], dtype=np.int64)
+    h.attrs["NumPart_Total"] = np.array([8, 0, 0, 0, 0, 0], dtype=np.int64)
+    p0 = f.create_group("PartType0")
+    p0.create_dataset("Coordinates", data=np.zeros((8, 3), dtype=np.float32))
+    p0.create_dataset("Density", data=np.ones(8, dtype=np.float32))
+    p0.create_dataset("InternalEnergy", data=np.full(8, 100.0, dtype=np.float32))
+    p0.create_dataset("Masses", data=np.full(8, 1e-5, dtype=np.float32))
+    p0.create_dataset("SmoothingLength", data=np.full(8, 1.0, dtype=np.float32))
+    p0.create_dataset("Metallicity", data=np.full((8, 11), 0.0127, dtype=np.float32))
+with h5py.File(sf_path, "w") as f:
+    h = f.create_group("Header")
+    h.attrs["Redshift"] = 0.0
+    h.attrs["BoxSize"] = 10.0
+    h.attrs["ComovingIntegrationOn"] = 0
+    h.attrs["NumFilesPerSnapshot"] = 1
+    h.attrs["NumPart_ThisFile"] = np.array([4, 0, 0, 0, 0, 2], dtype=np.int64)
+    h.attrs["NumPart_Total"] = np.array([4, 0, 0, 0, 0, 2], dtype=np.int64)
+    p0 = f.create_group("PartType0")
+    p0.create_dataset("Coordinates", data=np.zeros((4, 3), dtype=np.float32))
+    p0.create_dataset("Density", data=np.ones(4, dtype=np.float32))
+    p0.create_dataset("SmoothingLength", data=np.full(4, 0.1, dtype=np.float32))
+    p0.create_dataset("Metallicity", data=np.full((4, 11), 0.0127, dtype=np.float32))
+    p5 = f.create_group("PartType5")
+    p5.create_dataset("Coordinates", data=np.zeros((2, 3), dtype=np.float32))
+    p5.create_dataset("ProtoStellarStage", data=np.array([1, 2], dtype=np.int32))
+"#;
+        let py = resolve_python_executable();
+        let out = std::process::Command::new(&py)
+            .args(["-c", py_script])
+            .arg(&snapdir)
+            .arg(&sf_path)
+            .output();
+        match out {
+            Ok(o) if o.status.success() => {}
+            other => {
+                let why = match other {
+                    Ok(o) => String::from_utf8_lossy(&o.stderr).into_owned(),
+                    Err(e) => e.to_string(),
+                };
+                assert!(
+                    std::env::var_os("CGS_REQUIRE_H5").is_none(),
+                    "CGS_REQUIRE_H5 set but h5py failed: {why}"
+                );
+                let _ = std::fs::remove_dir_all(&tmp_dir);
+                return;
+            }
+        }
+
+        let shard0 = snapdir.join("snapshot_600.0.hdf5");
+        let resp = inspect_simulation_blocking(shard0.to_str().unwrap(), &tmp_dir)
+            .expect("inspect multi-file FIRE-2 shard 0");
+        assert_eq!(resp.manifest.sim_code, SimCodeKind::GizmoFire);
+        assert_eq!(resp.manifest.shard_count, 2);
+        assert_eq!(resp.manifest.part_types.gas, 8);
+        assert!(resp.gas_fields.contains(&"SmoothingLength".to_string()));
+        assert!(resp
+            .manifest
+            .fields
+            .iter()
+            .any(|f| f.canonical == "metallicity" && f.source_path == "Metallicity"));
+
+        let sf_resp = inspect_simulation_blocking(sf_path.to_str().unwrap(), &tmp_dir)
+            .expect("inspect STARFORGE hdf5");
+        assert_eq!(sf_resp.manifest.sim_code, SimCodeKind::GizmoStarforge);
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

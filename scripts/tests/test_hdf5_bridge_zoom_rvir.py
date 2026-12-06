@@ -21,8 +21,9 @@ def _write_zoom_hdf5(
     *,
     box_ckpc_h: float = 58480.0,
     h: float = 0.68,
-    omega_m: float = 0.31,
-    omega_lambda: float = 0.69,
+    omega_m: float | None = 0.31,
+    omega_lambda: float | None = 0.69,
+    comoving_integration_on: int | None = None,
     n_halo_gas: int = 800,
     n_zoom_gas: int = 2400,
     n_halo_dm: int = 1600,
@@ -74,8 +75,12 @@ def _write_zoom_hdf5(
         hdr.attrs["Time"] = 1.0
         hdr.attrs["Redshift"] = 0.0
         hdr.attrs["HubbleParam"] = h
-        hdr.attrs["Omega0"] = omega_m
-        hdr.attrs["OmegaLambda"] = omega_lambda
+        if omega_m is not None:
+            hdr.attrs["Omega0"] = omega_m
+        if omega_lambda is not None:
+            hdr.attrs["OmegaLambda"] = omega_lambda
+        if comoving_integration_on is not None:
+            hdr.attrs["ComovingIntegrationOn"] = comoving_integration_on
         hdr.attrs["Flag_Metals"] = 11
         hdr.attrs["NumFilesPerSnapshot"] = 1
         hdr.attrs["NumPart_ThisFile"] = np.array([c_gas.shape[0], c_dm.shape[0], 0, 0, 0, 0], dtype=np.int64)
@@ -218,3 +223,63 @@ def test_sparse_cutout_n_lt_100_periodic_boundary_centering(tmp_path: pathlib.Pa
     cx = meta["center_kpc"][0]
     assert cx <= 5.0 or cx >= 95.0, f"expected periodic cluster center near 0/100, got {cx}"
     assert float(np.max(np.abs(arrays["x_kpc"]))) < 5.0
+
+
+def test_zoom_in_rvir_missing_omegas_uses_planck_defaults(tmp_path: pathlib.Path) -> None:
+    """Comoving zoom-in with ComovingIntegrationOn=1 and omitted Omega0/OmegaLambda must not crash."""
+    snap = tmp_path / "zoom_missing_omega.hdf5"
+    _write_zoom_hdf5(
+        snap,
+        omega_m=None,
+        omega_lambda=None,
+        comoving_integration_on=1,
+    )
+
+    meta, _arrays, _stars, stats = bridge.load_parttype0_multifile(str(snap))
+    assert stats["omega_m"] is None
+    assert stats["omega_lambda"] is None
+    assert 90.0 <= meta["rvir_kpc"] <= 170.0, f"expected dwarf R200c ~125 kpc, got {meta['rvir_kpc']}"
+    assert meta["box_size_kpc"] <= 600.0, f"expected compact L0 box, got {meta['box_size_kpc']}"
+
+
+def test_estimate_r200c_slab_striding_matches_full_dm(tmp_path: pathlib.Path, monkeypatch) -> None:
+    """_estimate_r200c_kpc must open PartType1 via _open_h5 and stride DM in bounded slabs."""
+    snap = tmp_path / "zoom_slabs.hdf5"
+    _write_zoom_hdf5(snap, n_halo_dm=2000, n_zoom_dm=1000)
+
+    opened_paths: list[str] = []
+    orig_open_h5 = bridge._open_h5
+
+    def spy_open_h5(path: str):
+        opened_paths.append(path)
+        return orig_open_h5(path)
+
+    monkeypatch.setattr(bridge, "_open_h5", spy_open_h5)
+    monkeypatch.setattr(bridge, "SLAB_ROWS", 512)
+
+    with orig_open_h5(str(snap)) as f:
+        c_gas = f["PartType0/Coordinates"][:] / 0.68
+        m_gas = f["PartType0/Masses"][:] * (1.0e10 / 0.68)
+    center = np.array([42000.0, 41000.0, 39000.0], dtype=np.float64)
+    r_gas = np.linalg.norm(c_gas - center, axis=1)
+
+    r200_strided, used_dm = bridge._estimate_r200c_kpc(
+        r_gas_kpc=r_gas,
+        m_gas_msun=m_gas,
+        gas_stride_scale=1.0,
+        shards=[str(snap)],
+        active_shard_indices=[0],
+        coord_scale=1.0 / 0.68,
+        mass_scale_msun=1.0e10 / 0.68,
+        center=center,
+        periodic_box=58480.0 / 0.68,
+        a=1.0,
+        h=0.68,
+        omega_m=0.31,
+        omega_lambda=0.69,
+        r_max_kpc=2500.0,
+        max_dm_samples=500,
+    )
+    assert used_dm is True
+    assert r200_strided is not None and 90.0 <= r200_strided <= 170.0
+    assert len(opened_paths) >= 2, "PartType1 count and read passes must use _open_h5"
