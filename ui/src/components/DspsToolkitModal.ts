@@ -10,7 +10,23 @@ import { uisfx } from '../utils/uisfx';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist } from '../lib/rovingTablist';
-import { setDetectedOnlyBadge } from '../lib/engineLabel';
+import {
+  TOOLKIT_UPLOAD_WITH_HDF5_ACCEPT,
+  exportToolkitJson,
+  formatEngineProvenance,
+  parseUploadedToolkitFile,
+  triggerToolkitEnvInstall,
+  type EngineProvenanceMode,
+  type UploadedToolkitDataset,
+} from '../lib/toolkitRealTools';
+import {
+  extractPhotometryPointsFromDataset,
+  isManagedEnvReady,
+  probeUpstreamSedPackage,
+  runUpstreamSedEngine,
+  type SedPhotometryInputPoint,
+  type UpstreamSedExecutionResult,
+} from '../lib/sedSpectraRealTools';
 export type DspsDustLawKind = 'calzetti' | 'charlot_fall';
 export type DspsFilterSuiteKind = 'all' | 'jwst' | 'hst' | 'sdss' | 'lsst';
 export type DspsTabId = 'sfh' | 'sed' | 'gradients';
@@ -634,6 +650,13 @@ export class DspsToolkitModal {
   private activeTab: DspsTabId = 'sfh';
   private lastResult: DspsToolkitResult | null = null;
   private bridgeStatus: DspsBridgeStatus | null = null;
+  private jaxEnvReady = false;
+  private activeEngineMode: EngineProvenanceMode = 'analytical_preview';
+  private upstreamResult: UpstreamSedExecutionResult | null = null;
+  private uploadedDataset: UploadedToolkitDataset | null = null;
+  private uploadedPoints: SedPhotometryInputPoint[] | null = null;
+  private sspFile = '';
+  private installBusy = false;
   private previouslyFocused: HTMLElement | null = null;
   private isOpen = false;
   private runSeq = 0;
@@ -735,8 +758,10 @@ export class DspsToolkitModal {
             </div>
           </div>
           <div class="dsps-header-actions">
-            <span class="dsps-badge" data-dsps-bridge data-tooltip="Native Rust analytical preview solver (optional local Python JAX dsps/diffstar probed for exported run_dsps.py)" role="status" aria-live="polite">Analytical Preview</span>
-            ${this.options.onRunUpstream ? '<button type="button" class="dsps-btn" data-dsps-run-upstream data-tooltip="Hand off photometry and redshift to the real upstream DSPS/JAX Python runner in the managed jax env">Run Upstream</button>' : ''}
+            <span class="dsps-badge" data-dsps-bridge data-tooltip="HaloSight Analytical Preview solver; install or run managed jax env for real upstream dsps" role="status" aria-live="polite">Analytical Preview</span>
+            <button type="button" class="dsps-btn" data-dsps-install-env style="display:none;" data-tooltip="Install managed Python uv environment 'jax' with DSPS, Diffstar, and JAX">Install Managed Env (jax)</button>
+            <button type="button" class="dsps-btn" data-dsps-run-upstream style="display:none;" data-tooltip="Execute real upstream DSPS/JAX Python SED fitting in the managed jax env">Run Upstream</button>
+            ${this.options.onRunUpstream ? '<button type="button" class="dsps-btn" data-dsps-sed-lab data-tooltip="Open photometry and redshift in Upstream SED Workbench">SED Lab</button>' : ''}
             <button type="button" class="dsps-btn" data-dsps-popout data-tooltip="Open DSPS Diffstar studio in a dedicated pop-out window">Pop Out</button>
             <button type="button" class="dsps-btn" data-dsps-close data-tooltip="Close DSPS Diffstar studio">Close</button>
           </div>
@@ -816,6 +841,21 @@ export class DspsToolkitModal {
               <input id="dsps-n-wave" class="dsps-range" type="range" data-param="n_wave" min="96" max="320" step="16" value="180" />
             </div>
 
+            <div class="dsps-section-label">User Data &amp; Upstream Options</div>
+            <div class="dsps-field">
+              <div class="dsps-field-row"><label for="dsps-upload-input">User SED / Photometry</label></div>
+              <input id="dsps-upload-input" type="file" accept="${TOOLKIT_UPLOAD_WITH_HDF5_ACCEPT}" data-dsps-upload-input style="display:none;" aria-label="Upload user SED or photometry file" />
+              <div style="display:flex;gap:6px;">
+                <button type="button" class="dsps-btn" data-dsps-upload-btn style="flex:1;">Upload CSV / FITS / HDF5</button>
+                <button type="button" class="dsps-btn" data-dsps-upload-clear style="display:none;">Clear</button>
+              </div>
+              <div class="dsps-val" data-dsps-upload-status style="margin-top:4px;font-size:11px;opacity:0.85;">No user dataset loaded</div>
+            </div>
+            <div class="dsps-field">
+              <div class="dsps-field-row"><label for="dsps-ssp-file">Upstream SSP HDF5 (optional)</label></div>
+              <input id="dsps-ssp-file" type="text" class="dsps-select" data-dsps-ssp-file placeholder="Confined ssp_data.h5 path (optional)" />
+            </div>
+
             <button type="button" class="dsps-btn dsps-btn-primary" data-dsps-run data-tooltip="Evaluate Diffstar SFH, SSP SED, photometry, and analytic gradients">Run DSPS Forward Model</button>
             <div class="dsps-export-row">
               <button type="button" class="dsps-btn" data-dsps-export="csv" data-tooltip="Download SED and analytic gradients as CSV">Export CSV</button>
@@ -863,9 +903,15 @@ export class DspsToolkitModal {
       if (ev.target === overlay) this.close();
     });
     overlay.querySelector('[data-dsps-close]')?.addEventListener('click', () => this.close());
+    overlay.querySelector('[data-dsps-install-env]')?.addEventListener('click', () => {
+      void this.installManagedEnv();
+    });
     overlay.querySelector('[data-dsps-run-upstream]')?.addEventListener('click', () => {
+      void this.runUpstreamModel();
+    });
+    overlay.querySelector('[data-dsps-sed-lab]')?.addEventListener('click', () => {
       if (!this.options.onRunUpstream) return;
-      const pts = (this.lastResult?.photometry ?? [])
+      const pts = this.uploadedPoints ?? (this.lastResult?.photometry ?? [])
         .filter((p) => p.obs_flux_ujy > 0)
         .map((p) => ({
           label: p.band_label,
@@ -875,6 +921,25 @@ export class DspsToolkitModal {
         }));
       this.close();
       this.options.onRunUpstream({ redshift: this.state.redshift, points: pts });
+    });
+    const uploadInput = overlay.querySelector<HTMLInputElement>('[data-dsps-upload-input]');
+    overlay.querySelector('[data-dsps-upload-btn]')?.addEventListener('click', () => {
+      if (!uploadInput) return;
+      uploadInput.value = '';
+      uploadInput.click();
+    });
+    uploadInput?.addEventListener('change', () => {
+      const file = uploadInput.files?.[0];
+      if (file) void this.handleFileUpload(file);
+    });
+    overlay.querySelector('[data-dsps-upload-clear]')?.addEventListener('click', () => {
+      this.uploadedDataset = null;
+      this.uploadedPoints = null;
+      this.syncUploadUi();
+      this.drawActiveChart();
+    });
+    overlay.querySelector<HTMLInputElement>('[data-dsps-ssp-file]')?.addEventListener('input', (ev) => {
+      this.sspFile = (ev.target as HTMLInputElement).value.trim();
     });
     overlay.querySelector('[data-dsps-popout]')?.addEventListener('click', () => {
       if (this.options.onPopOut) {
@@ -949,9 +1014,23 @@ export class DspsToolkitModal {
             `dsps_${this.lastResult.preset_id}_sed_gradients.csv`,
           );
         } else if (mode === 'json') {
-          triggerBlobDownload(
-            new Blob([JSON.stringify(this.lastResult, null, 2)], { type: 'application/json;charset=utf-8' }),
+          const prov = this.currentProvenance();
+          exportToolkitJson(
             `dsps_${this.lastResult.preset_id}.json`,
+            {
+              toolkit: 'dsps',
+              engine_mode: prov.mode,
+              engine_label: prov.badgeText,
+              env_group: 'jax',
+              upstream_version: this.upstreamResult?.engine_version ?? this.bridgeStatus?.dsps_version ?? null,
+              uploaded_file: this.uploadedDataset?.filename ?? null,
+              uploaded_rows: this.uploadedDataset?.rowCount ?? 0,
+            },
+            this.state,
+            {
+              analytical_preview: this.lastResult,
+              upstream: this.upstreamResult,
+            },
           );
         } else if (mode === 'python') {
           triggerBlobDownload(
@@ -982,6 +1061,7 @@ export class DspsToolkitModal {
       });
     }
     this.syncControlsFromState();
+    this.renderBridgeBadge();
   }
 
   private syncControlsFromState(): void {
@@ -1023,27 +1103,166 @@ export class DspsToolkitModal {
     el.classList.toggle('error', isError);
   }
 
+  private currentProvenance() {
+    const installed = Boolean(this.bridgeStatus?.external_bridge_ready || this.jaxEnvReady);
+    return formatEngineProvenance({
+      toolkitName: 'DSPS',
+      packageLabel: 'dsps',
+      envGroup: 'jax',
+      activeMode: this.activeEngineMode,
+      upstreamInstalled: installed,
+      upstreamVersion: this.upstreamResult?.engine_version ?? this.bridgeStatus?.dsps_version ?? null,
+    });
+  }
+
+  private renderBridgeBadge(): void {
+    const prov = this.currentProvenance();
+    const badge = this.overlay?.querySelector<HTMLElement>('[data-dsps-bridge]');
+    if (badge) {
+      badge.textContent = prov.badgeText;
+      badge.dataset.tooltip = prov.tooltip;
+    }
+    const installBtn = this.overlay?.querySelector<HTMLButtonElement>('[data-dsps-install-env]');
+    if (installBtn) {
+      installBtn.style.display = prov.installVisible ? 'inline-block' : 'none';
+      installBtn.textContent = prov.installLabel;
+      installBtn.disabled = this.installBusy;
+    }
+    const upstreamBtn = this.overlay?.querySelector<HTMLButtonElement>('[data-dsps-run-upstream]');
+    if (upstreamBtn) {
+      upstreamBtn.style.display = prov.upstreamInstalled ? 'inline-block' : 'none';
+    }
+  }
+
+  private syncUploadUi(): void {
+    const st = this.overlay?.querySelector<HTMLElement>('[data-dsps-upload-status]');
+    const clr = this.overlay?.querySelector<HTMLButtonElement>('[data-dsps-upload-clear]');
+    if (st) {
+      if (this.uploadedDataset) {
+        const ptInfo = this.uploadedPoints ? ` (${this.uploadedPoints.length} SED pts mapped)` : '';
+        st.textContent = `${this.uploadedDataset.summary}${ptInfo}`;
+      } else {
+        st.textContent = 'No user dataset loaded';
+      }
+    }
+    if (clr) clr.style.display = this.uploadedDataset ? 'inline-block' : 'none';
+  }
+
+  private async handleFileUpload(file: File): Promise<void> {
+    try {
+      const ds = await parseUploadedToolkitFile(file);
+      this.uploadedDataset = ds;
+      this.uploadedPoints = extractPhotometryPointsFromDataset(ds);
+      this.syncUploadUi();
+      this.setStatus(`Loaded ${ds.summary}`);
+      this.drawActiveChart();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.setStatus(`Upload failed: ${msg}`, true);
+    }
+  }
+
+  private async installManagedEnv(): Promise<void> {
+    if (this.installBusy) return;
+    this.installBusy = true;
+    this.renderBridgeBadge();
+    const res = await triggerToolkitEnvInstall({
+      envGroup: 'jax',
+      backendId: 'dsps',
+      onProgress: (txt) => {
+        this.setStatus(`Installing jax env: ${txt.slice(0, 64)}`);
+      },
+    });
+    this.installBusy = false;
+    if (res.ok) {
+      this.setStatus('Managed jax environment installed. Re-probing DSPS bridge...');
+      await this.fetchBridgeStatus();
+    } else {
+      this.setStatus(`Install failed: ${res.error ?? 'Unknown error'}`, true);
+      this.renderBridgeBadge();
+    }
+  }
+
+  private async runUpstreamModel(): Promise<void> {
+    const pts =
+      this.uploadedPoints ??
+      (this.lastResult?.photometry ?? [])
+        .filter((p) => p.obs_flux_ujy > 0)
+        .map((p) => ({
+          label: p.band_label,
+          wave_um: p.wave_eff_a / 1e4,
+          flux_ujy: p.obs_flux_ujy,
+          err_ujy: Math.max(p.obs_flux_ujy * 0.08, 1e-4),
+        }));
+    if (pts.length === 0) {
+      this.setStatus('Run preview or upload photometry before running upstream DSPS.', true);
+      return;
+    }
+    this.setStatus('Running real upstream DSPS/JAX in managed jax env...');
+    const zLo = Math.max(0.01, Number((this.state.redshift - 0.5).toFixed(2)));
+    const zHi = Number((this.state.redshift + 0.5).toFixed(2));
+    const res = await runUpstreamSedEngine({
+      engine: 'dsps',
+      sampler: 'auto',
+      dataKind: 'photometry',
+      points: pts,
+      priors: {
+        z: [zLo, zHi],
+        log_mstar: [7.0, 12.5],
+        av_mag: [0.0, 4.0],
+        log_age_gyr: [-1.5, 1.1],
+        log_z_zsun: [-2.0, 0.4],
+      },
+      dustLaw: this.state.dust_law === 'charlot_fall' ? 'cf00' : 'calzetti',
+      sspFile: this.sspFile || undefined,
+    });
+    if (res.ok && res.engine_mode === 'upstream') {
+      this.upstreamResult = res;
+      this.activeEngineMode = 'upstream';
+      this.renderBridgeBadge();
+      const bf = res.best_fit;
+      this.setStatus(
+        `Upstream DSPS v${res.engine_version ?? ''} (${res.sampler_used}): z=${bf?.z.toFixed(3) ?? '--'}, chi2=${res.chi2.toFixed(2)}`,
+      );
+      this.drawActiveChart();
+    } else {
+      this.activeEngineMode = 'analytical_preview';
+      this.renderBridgeBadge();
+      this.setStatus(
+        res.fallback_reason ?? res.error ?? 'Upstream DSPS unavailable; Analytical Preview active',
+        false,
+      );
+    }
+  }
+
   private async fetchBridgeStatus(): Promise<void> {
     if (this.destroyed) return;
     this.statusAbortController?.abort();
     const controller = new AbortController();
     this.statusAbortController = controller;
     try {
-      const resp = await fetch(`${API_BASE}/api/toolkits/dsps/status`, {
-        signal: controller.signal,
-      });
-      if (this.destroyed || controller.signal.aborted || !resp.ok) return;
-      const status = (await resp.json()) as DspsBridgeStatus;
+      const [resp, sedPkg, envReady] = await Promise.all([
+        fetch(`${API_BASE}/api/toolkits/dsps/status`, {
+          signal: controller.signal,
+        }),
+        probeUpstreamSedPackage('dsps', { signal: controller.signal }),
+        isManagedEnvReady('jax', { signal: controller.signal }),
+      ]);
       if (this.destroyed || controller.signal.aborted) return;
-      this.bridgeStatus = status;
-      const badge = this.overlay?.querySelector<HTMLElement>('[data-dsps-bridge]');
-      if (badge && this.bridgeStatus) {
-        if (this.bridgeStatus.external_bridge_ready) {
-          setDetectedOnlyBadge(badge, `dsps ${this.bridgeStatus.dsps_version ?? ''}`);
-        } else {
-          badge.textContent = 'Native Rust Preview';
-        }
+      if (resp.ok) {
+        const status = (await resp.json()) as DspsBridgeStatus;
+        if (this.destroyed || controller.signal.aborted) return;
+        this.bridgeStatus = status;
       }
+      if (sedPkg?.installed && this.bridgeStatus) {
+        this.bridgeStatus = {
+          ...this.bridgeStatus,
+          external_bridge_ready: true,
+          dsps_version: sedPkg.version ?? this.bridgeStatus.dsps_version,
+        };
+      }
+      this.jaxEnvReady = envReady || Boolean(sedPkg?.installed);
+      this.renderBridgeBadge();
     } catch {
       // Non-fatal
     } finally {
@@ -1077,6 +1296,8 @@ export class DspsToolkitModal {
       const data = (await resp.json()) as DspsToolkitResult;
       if (this.destroyed || controller.signal.aborted || seq !== this.runSeq) return;
       this.lastResult = data;
+      this.activeEngineMode = 'analytical_preview';
+      this.renderBridgeBadge();
       this.renderKpis(data);
       this.renderPhotometryTable(data);
       this.drawActiveChart();
@@ -1390,6 +1611,24 @@ export class DspsToolkitModal {
       ctx.beginPath();
       ctx.arc(px, py, 3.6, 0, Math.PI * 2);
       ctx.fill();
+    }
+
+    if (this.uploadedPoints && this.uploadedPoints.length > 0) {
+      const dlCm = Math.max(1.0, res.summary.luminosity_distance_mpc) * 3.08567758e24;
+      const onePlusZ = 1 + Math.max(0, res.redshift);
+      ctx.fillStyle = palette.c3;
+      for (const up of this.uploadedPoints) {
+        if (up.flux_ujy <= 0) continue;
+        const restWaveA = (up.wave_um * 1e4) / onePlusZ;
+        const lgW = Math.log10(Math.max(10, restWaveA));
+        if (lgW < xMin || lgW > xMax) continue;
+        const fnuCgs = up.flux_ujy * 1e-29;
+        const lnu = (4 * Math.PI * dlCm * dlCm * fnuCgs) / onePlusZ;
+        const logLnu = Math.log10(Math.max(1e10, lnu));
+        const px = sx(lgW);
+        const py = sy(logLnu);
+        ctx.fillRect(px - 3, py - 3, 6, 6);
+      }
     }
 
     ctx.font = `600 11px ${UI_SANS}`;

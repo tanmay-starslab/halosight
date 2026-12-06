@@ -24,7 +24,7 @@ import {
   type EnvOpProgress,
 } from './managedEnvs';
 
-export type UploadedFileFormat = 'csv' | 'json' | 'fits';
+export type UploadedFileFormat = 'csv' | 'json' | 'fits' | 'hdf5';
 
 export type UploadedRow = Record<string, number | string | null>;
 
@@ -76,8 +76,10 @@ export interface ToolkitEnvInstallResult {
 }
 
 export const TOOLKIT_UPLOAD_ACCEPT = '.csv,.tsv,.txt,.dat,.ecsv,.json,.fits,.fit';
+export const TOOLKIT_UPLOAD_WITH_HDF5_ACCEPT = '.csv,.tsv,.txt,.dat,.ecsv,.json,.fits,.fit,.hdf5,.h5';
 const MAX_UPLOAD_BYTES = 16 * 1024 * 1024;
 const MAX_PARSED_ROWS = 20_000;
+const HDF5_MAGIC = [0x89, 0x48, 0x44, 0x46, 0x0d, 0x0a, 0x1a, 0x0a] as const;
 
 /**
  * Format an honest engine provenance badge and tooltip.
@@ -201,13 +203,39 @@ export async function triggerToolkitEnvInstall(
  */
 export function detectUploadedFormat(filename: string, bytes?: Uint8Array): UploadedFileFormat {
   const lower = filename.trim().toLowerCase();
+  if (lower.endsWith('.hdf5') || lower.endsWith('.h5')) return 'hdf5';
   if (lower.endsWith('.fits') || lower.endsWith('.fit')) return 'fits';
   if (lower.endsWith('.json')) return 'json';
+  if (bytes && bytes.length >= 8 && HDF5_MAGIC.every((b, idx) => bytes[idx] === b)) {
+    return 'hdf5';
+  }
   if (bytes && bytes.length >= 9) {
     const magic = String.fromCharCode(...bytes.slice(0, 9));
     if (magic === 'SIMPLE  =') return 'fits';
   }
   return 'csv';
+}
+
+/**
+ * Validate an uploaded HDF5 file's 8-byte superblock magic signature without trusting raw bytes.
+ */
+export function parseHdf5Signature(filename: string, bytes: Uint8Array): UploadedToolkitDataset {
+  if (bytes.length < 8 || !HDF5_MAGIC.every((b, idx) => bytes[idx] === b)) {
+    throw new Error(`${filename} is not a valid HDF5 file (missing 8-byte HDF5 superblock signature)`);
+  }
+  return {
+    filename,
+    format: 'hdf5',
+    columns: [],
+    numericColumns: [],
+    rows: [],
+    rowCount: 0,
+    metadata: {
+      valid_hdf5_magic: true,
+      byte_size: bytes.length,
+    },
+    summary: `${filename} (HDF5): ${bytes.length} bytes (valid HDF5 superblock)`,
+  };
 }
 
 function parseCellValue(raw: string): number | string | null {
@@ -714,6 +742,9 @@ export async function parseUploadedToolkitFile(file: File): Promise<UploadedTool
  */
 export function parseUploadedBuffer(filename: string, bytes: Uint8Array): UploadedToolkitDataset {
   const format = detectUploadedFormat(filename, bytes);
+  if (format === 'hdf5') {
+    return parseHdf5Signature(filename, bytes);
+  }
   if (format === 'fits') {
     return parseFitsBytes(filename, bytes);
   }
