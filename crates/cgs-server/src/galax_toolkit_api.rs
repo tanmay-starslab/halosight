@@ -278,9 +278,10 @@ mod tests {
                 .as_nanos()
         ));
         let envs_root = tmp.join("envs_root");
-        let venv_bin = envs_root.join("envs").join("jax").join("mock-jax").join("venv").join("bin");
+        let env_dir_name = "0123456789abcdef-fedcba9876543210";
+        let venv_bin = envs_root.join("envs").join("jax").join(env_dir_name).join("venv").join("bin");
         std::fs::create_dir_all(&venv_bin).unwrap();
-        std::fs::write(envs_root.join("envs").join("jax").join("current"), "mock-jax\n").unwrap();
+        std::fs::write(envs_root.join("envs").join("jax").join("current"), format!("{env_dir_name}\n")).unwrap();
         let mock_py = venv_bin.join("python");
         std::fs::write(
             &mock_py,
@@ -292,7 +293,10 @@ mod tests {
         std::fs::set_permissions(&mock_py, perms).unwrap();
 
         let mut state = AppState::new(tmp.clone(), tmp.join("ui"));
-        state.envs = std::sync::Arc::new(crate::envs::EnvManager::new(envs_root));
+        state.envs = std::sync::Arc::new(crate::envs::EnvsManager::new(
+            Some(envs_root),
+            crate::envs::bundled_groups(),
+        ));
         let app = build_router(state);
 
         let status_req = Request::builder()

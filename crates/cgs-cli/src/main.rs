@@ -735,7 +735,7 @@ struct GalaxArgs {
     #[arg(long, allow_negative_numbers = true)]
     disk_b: Option<f64>,
     /// Custom 6D Galactocentric initial condition: x,y,z,vx,vy,vz (kpc, km/s).
-    #[arg(long, allow_negative_numbers = true)]
+    #[arg(long, allow_hyphen_values = true)]
     ic: Option<String>,
     /// Load 6D initial condition from a CSV, TSV, or JSON file (first row/object).
     #[arg(long)]
