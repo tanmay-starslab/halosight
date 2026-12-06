@@ -416,12 +416,12 @@ function ensureStyles(): void {
       outline-offset: 2px;
     }
     .gp-tk-btn-primary {
-      background: #0284c7;
+      background: #0369a1;
       border-color: #38bdf8;
       color: #ffffff;
     }
     .gp-tk-btn-primary:hover {
-      background: #0369a1;
+      background: #075985;
     }
     .gp-tk-body {
       flex: 1;

@@ -383,7 +383,7 @@ function ensureAnalysisStyles(): void {
         font-size: 10px;
       }
       .analysis-root .analysis-select {
-        height: 22px;
+        height: 24px;
         max-width: 68px;
         padding: 0 3px;
         font-size: 10px;

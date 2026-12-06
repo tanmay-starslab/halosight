@@ -360,7 +360,7 @@ function ensureDiskIsmStyles(): void {
       gap: 1px;
     }
     .diskism-mini-seg button {
-      height: 19px;
+      height: 24px;
       padding: 0 6px;
       border: 0;
       border-radius: 4px;
