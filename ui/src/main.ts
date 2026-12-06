@@ -33,7 +33,7 @@ import type { ExplainerCaseId } from './components/SpectrumExplainerModal';
 import { SplitPane } from './components/SplitPane';
 import { StatusBar } from './components/StatusBar';
 import { activityStore } from './state/activityStore';
-import { installUnifiedTooltip } from './lib/unifiedTooltip';
+import { installUnifiedTooltip, unifiedTooltip } from './lib/unifiedTooltip';
 import { TopHeader } from './components/TopHeader';
 import { PopoutToolbar } from './components/WorkspaceBar';
 import {
@@ -75,7 +75,9 @@ import {
   type MacroReplayDeps,
 } from './lib/macroReplay';
 import {
+  bindPaletteLoaderToStore,
   bindTauriEventSafe,
+  createResilientAsyncCache,
   disposeTauriListenerBag,
   findButtonByDataset,
   hasModalRelevantMutation,
@@ -581,8 +583,8 @@ function installWindowHdf5DropOverlay(
       })
       .catch((err) => {
         store.patch({ hdf5ModalOpen: false });
-        const msg = err instanceof Error ? err.message : String(err);
-        showToast('Failed to load HDF5 modal', msg);
+        // store.subscribe already surfaces the Failed to load HDF5 modal toast when hdf5ModalOpen toggles
+        void err;
       });
   };
 
@@ -806,9 +808,20 @@ function jumpToScale(scale: ScaleId): void {
   }
 }
 
-function bootstrap(): void {
+function bootstrap(): () => void {
   const root = document.getElementById('app');
-  if (!root) return;
+  if (!root) return () => {};
+
+  const disposers: Array<() => void> = [];
+  const bootstrapAc = new AbortController();
+  disposers.push(() => bootstrapAc.abort());
+  const listenWindow = (
+    type: string,
+    listener: EventListenerOrEventListenerObject,
+    options?: AddEventListenerOptions,
+  ): void => {
+    window.addEventListener(type, listener, { ...options, signal: bootstrapAc.signal });
+  };
 
   const shell = document.createElement('div');
   shell.className = 'studio-shell';
@@ -1006,7 +1019,9 @@ function bootstrap(): void {
       );
     },
   });
-  const viewport = new Viewport3D();
+  const viewport = new Viewport3D({
+    onNotify: (msg, sub) => showToast(msg, sub),
+  });
   volumeDecodeClient.warmup();
 
   const initialWsForSpectra = workspaceRouter.getActive();
@@ -1134,7 +1149,10 @@ function bootstrap(): void {
           onNotify: (msg, sub) => showToast(msg, sub),
         }),
       )
-      .catch(() => {});
+      .catch((err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        showToast('OpenRouter sign-in failed', msg);
+      });
   }
 
   const copyShareableLink = async () => {
@@ -1250,7 +1268,11 @@ function bootstrap(): void {
   }
   // Every path into explorer (hash navigation, Labs mission, palette) gets the same entry work as setUiMode.
   wireExplorerEntry({
-    subscribe: (fn) => store.subscribe(fn),
+    subscribe: (fn) => {
+      const unsub = store.subscribe(fn);
+      disposers.push(unsub);
+      return unsub;
+    },
     onEnter: () => {
       modalManager.closeAll({ silent: true, includeNonExclusive: true });
       if (workspaceRouter.getActive() !== 'cgm') activateWorkspace('cgm');
@@ -1290,9 +1312,11 @@ function bootstrap(): void {
   statusBarRef = statusBar;
   const spectraStatus = spectra.getControlStatus();
   if (spectraStatus) statusBar.setSpectraState(spectraStatus);
-  viewport.onTelemetry(({ fps, renderer }) => {
-    statusBar.setTelemetry({ fps, renderer });
-  });
+  disposers.push(
+    viewport.onTelemetry(({ fps, renderer }) => {
+      statusBar.setTelemetry({ fps, renderer });
+    }),
+  );
   viewport.setTelemetrySubscribed(true, 'status-bar');
   let bgActivityDrawerLoaded = false;
   let bgActivityDrawerLoading = false;
@@ -2768,19 +2792,25 @@ function bootstrap(): void {
     if (clampedIdx === 0 && store.get().activeScale !== workflow.targetScale) {
       jumpToScale(workflow.targetScale);
     }
-    void Promise.all([import('./state/workflowEngine'), ensureWorkflowStepperMounted()]).then(
-      ([{ workflowEngine }]) => {
-        workflowEngine.startWorkflow(workflow.id, clampedIdx);
-      },
-    );
     const step = workflow.steps[clampedIdx];
-    if (!step) return;
-    executeWorkflowStepAction(step.actionId);
-    const cleanStepTitle = step.title.replace(/\$/g, '').replace(/\\mathrm\{([^}]*)\}/g, '$1').replace(/\\alpha/g, 'α');
-    showToast(
-      `Step ${clampedIdx + 1}/${workflow.steps.length}: ${cleanStepTitle}`,
-      workflow.title,
-    );
+    void Promise.all([import('./state/workflowEngine'), ensureWorkflowStepperMounted()])
+      .then(([{ workflowEngine }]) => {
+        workflowEngine.startWorkflow(workflow.id, clampedIdx);
+        if (!step) return;
+        executeWorkflowStepAction(step.actionId);
+        const cleanStepTitle = step.title
+          .replace(/\$/g, '')
+          .replace(/\\mathrm\{([^}]*)\}/g, '$1')
+          .replace(/\\alpha/g, 'α');
+        showToast(
+          `Step ${clampedIdx + 1}/${workflow.steps.length}: ${cleanStepTitle}`,
+          workflow.title,
+        );
+      })
+      .catch((err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        showToast('Failed to load science workflow', msg);
+      });
   };
 
   const workflowWorkbenchModal = createLazyModal(
@@ -2892,7 +2922,10 @@ function bootstrap(): void {
       const expLayer = lower as ExplorerLayerId;
       void ensureExplorerHudMounted()
         .then((hud) => hud.selectLayer(expLayer))
-        .catch(() => {});
+        .catch((err: unknown) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          showToast('Failed to load Explorer HUD', msg);
+        });
       return;
     }
     const matchedField = Array.from(VALID_FIELD_IDS).find((f) => f.toLowerCase() === lower);
@@ -4154,18 +4187,23 @@ function bootstrap(): void {
   };
 
   launchWorkflowById = (workflowId: string, stepIndex?: number) => {
-    void import('./state/workflowEngine').then(({ getWorkflowById, workflowEngine }) => {
-      const wf = getWorkflowById(workflowId);
-      if (!wf) {
-        openWorkflowWorkbench();
-        return;
-      }
-      const targetIdx =
-        typeof stepIndex === 'number' && Number.isFinite(stepIndex)
-          ? stepIndex
-          : workflowEngine.getNextIncompleteStepIndex(wf.id);
-      launchWorkflowStep(wf, targetIdx);
-    });
+    void import('./state/workflowEngine')
+      .then(({ getWorkflowById, workflowEngine }) => {
+        const wf = getWorkflowById(workflowId);
+        if (!wf) {
+          openWorkflowWorkbench();
+          return;
+        }
+        const targetIdx =
+          typeof stepIndex === 'number' && Number.isFinite(stepIndex)
+            ? stepIndex
+            : workflowEngine.getNextIncompleteStepIndex(wf.id);
+        launchWorkflowStep(wf, targetIdx);
+      })
+      .catch((err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        showToast('Failed to load science workflow', msg);
+      });
   };
 
   toggleMacroRecording = () => {
@@ -4584,7 +4622,10 @@ function bootstrap(): void {
         const next = inst.toggle();
         uisfx.play(next ? 'toggle-on' : 'toggle-off');
       })
-      .catch(() => {});
+      .catch((err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        showToast('Failed to load performance HUD', msg);
+      });
   };
 
   const toggleVoronoiSuperres = () => {
@@ -4782,22 +4823,33 @@ function bootstrap(): void {
   };
 
   const copy12IonLatexTable = () => {
-    void spectra.copyLatexTable().then(() => {
-      showToast('Copied LaTeX kinematics table', store.get().activeObject.name);
-    });
+    void spectra
+      .copyLatexTable()
+      .then(() => {
+        showToast('Copied LaTeX kinematics table', store.get().activeObject.name);
+      })
+      .catch((err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        showToast('Failed to copy LaTeX table', msg);
+      });
   };
 
   const copyCitationsBibtex = () => {
     const snap = store.get();
-    void import('./data/literatureRegistry').then(({ buildContextCitationsBibtex }) => {
-      const bibtex = buildContextCitationsBibtex({
-        suite: snap.activeObject.suite,
-        scale: snap.activeObject.scale,
+    void import('./data/literatureRegistry')
+      .then(({ buildContextCitationsBibtex }) => {
+        const bibtex = buildContextCitationsBibtex({
+          suite: snap.activeObject.suite,
+          scale: snap.activeObject.scale,
+        });
+        return copyTextToClipboard(bibtex).then(() => {
+          showToast('Copied verified NASA ADS BibTeX', snap.activeObject.name);
+        });
+      })
+      .catch((err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        showToast('Failed to load citations registry', msg);
       });
-      return copyTextToClipboard(bibtex).then(() => {
-        showToast('Copied verified NASA ADS BibTeX', snap.activeObject.name);
-      });
-    });
   };
 
   const handleViewportRayPick = (pick: RayPickResult) => {
@@ -5126,6 +5178,9 @@ function bootstrap(): void {
         })
         .catch((err) => {
           palettePromise = null;
+          if (store.get().paletteOpen) {
+            store.patch({ paletteOpen: false });
+          }
           const msg = err instanceof Error ? err.message : String(err);
           showToast('Failed to load command palette', msg);
           throw err;
@@ -5134,11 +5189,7 @@ function bootstrap(): void {
     return palettePromise;
   };
 
-  store.subscribe((st, changed) => {
-    if (changed.has('paletteOpen') && st.paletteOpen) {
-      void ensurePaletteLoaded();
-    }
-  });
+  disposers.push(bindPaletteLoaderToStore(store, ensurePaletteLoaded));
 
   modalManager.register({
     id: 'palette',
@@ -5291,25 +5342,33 @@ function bootstrap(): void {
       popOutToolkit(toolkitId);
     },
     onFloatToolkit: (toolkitId: string) => {
-      void ensureFloatingWindowManager().then(
-        ({ floatingWindowManager, openFloatingToolkitWindow }) => {
+      void ensureFloatingWindowManager()
+        .then(({ floatingWindowManager, openFloatingToolkitWindow }) => {
           openFloatingToolkitWindow(toolkitId, floatingWindowManager, {
             onOpenBackendSettings: () => openSettingsModal('scientific_backends'),
           });
-        },
-      );
+        })
+        .catch((err: unknown) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          showToast('Failed to load floating window manager', msg);
+        });
     },
     onOpenBackendSettings: () => {
       openSettingsModal('scientific_backends');
     },
     onOpenToolkit: (toolkitId: string) => {
-      void import('./lib/toolkitRegistry').then(({ getToolkitById }) => {
-        const spec = getToolkitById(toolkitId);
-        if (spec?.deepLinkLabId && openLabByDeepLinkId(spec.deepLinkLabId)) {
-          return;
-        }
-        activateToolkitPopout(toolkitId);
-      });
+      void import('./lib/toolkitRegistry')
+        .then(({ getToolkitById }) => {
+          const spec = getToolkitById(toolkitId);
+          if (spec?.deepLinkLabId && openLabByDeepLinkId(spec.deepLinkLabId)) {
+            return;
+          }
+          activateToolkitPopout(toolkitId);
+        })
+        .catch((err: unknown) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          showToast('Failed to load toolkit registry', msg);
+        });
     },
   };
   Object.assign(labsHubActions, labsHubModalOptions);
@@ -5325,7 +5384,7 @@ function bootstrap(): void {
     void labsHubModal.open();
   };
 
-  window.addEventListener('cgs:local-survey-ready', (ev) => {
+  listenWindow('cgs:local-survey-ready', (ev) => {
     const detail = (
       ev as CustomEvent<{
         entries?: import('./api/client').HostedSightlineEntry[];
@@ -5343,7 +5402,7 @@ function bootstrap(): void {
     showToast(`Cast ${nRays} SALSA survey rays`, `${timeStr} (${modelTag})`);
   });
 
-  window.addEventListener('cgs:local-survey-error', (ev) => {
+  listenWindow('cgs:local-survey-error', (ev) => {
     const detail = (ev as CustomEvent<{ message?: string } | null>).detail;
     showToast('Local survey ray-cast failed', detail?.message ?? 'Check local server connection');
   });
@@ -5371,12 +5430,13 @@ function bootstrap(): void {
     }
   }
 
-  // Inject subtle Perf HUD toggle button into StatusBar right group next to engine/cores readout
+  // Inject subtle Perf HUD toggle button into StatusBar right group
   let perfToggleBtn: HTMLButtonElement | null = null;
-  const statusRightGroup = statusBar.el.querySelector<HTMLElement>('.status-group:last-child');
+  const statusRightGroup = statusBar.el.querySelector<HTMLElement>('.status-group-right');
   if (statusRightGroup && !statusRightGroup.querySelector('[data-toggle-perf-hud]')) {
     const sep = document.createElement('span');
-    sep.className = 'status-sep';
+    sep.className = 'status-sep sb-sep';
+    sep.setAttribute('aria-hidden', 'true');
     perfToggleBtn = document.createElement('button');
     perfToggleBtn.type = 'button';
     perfToggleBtn.className = 'status-link-btn status-perf-btn mono';
@@ -5394,14 +5454,7 @@ function bootstrap(): void {
         openPerfProfiler();
       }
     });
-
-    const engineLabel = statusRightGroup.querySelector('[data-slot="engine-label"]');
-    if (engineLabel && engineLabel.nextSibling) {
-      statusRightGroup.insertBefore(sep, engineLabel.nextSibling);
-      statusRightGroup.insertBefore(perfToggleBtn, sep.nextSibling);
-    } else {
-      statusRightGroup.append(sep, perfToggleBtn);
-    }
+    statusRightGroup.append(sep, perfToggleBtn);
   }
 
   let perfTelemetryTimer: number | null = null;
@@ -5446,9 +5499,21 @@ function bootstrap(): void {
     }
   };
 
-  viewport.onTelemetry((data) => {
-    perfHudInstance?.updateGpuTelemetry(data);
+  disposers.push(() => {
+    if (perfTelemetryTimer !== null) {
+      window.clearInterval(perfTelemetryTimer);
+      perfTelemetryTimer = null;
+    }
+    perfTelemetryAbort?.abort();
+    perfTelemetryAbort = null;
+    perfHudInstance?.destroy();
   });
+
+  disposers.push(
+    viewport.onTelemetry((data) => {
+      perfHudInstance?.updateGpuTelemetry(data);
+    }),
+  );
 
   let activeFitsPath: string | null = null;
   let syncActiveFitsPath = (fitsPath: string | null): void => {
@@ -5518,6 +5583,12 @@ function bootstrap(): void {
     return studioWorkspacePromise;
   };
 
+  const syncViewportActiveState = (ws: WorkspaceId = workspaceRouter.getActive()): void => {
+    const is3dVisible = ws === 'cgm' && store.get().layoutMode !== 'spectra';
+    viewport.setTelemetrySubscribed(is3dVisible, 'status-bar');
+    viewport.setPaneVisible(is3dVisible);
+  };
+
   activateWorkspace = (ws: WorkspaceId, opts?: { updateUrl?: boolean }) => {
     const st = store.get();
     if (ws !== 'cgm' && st.uiMode === 'explorer') {
@@ -5534,15 +5605,20 @@ function bootstrap(): void {
     const showSplit = ws === 'cgm' || ws === 'spectra';
     split.el.style.display = showSplit ? '' : 'none';
     spectra.setPaneVisible(showSplit);
+    syncViewportActiveState(ws);
 
     if (ws === 'fits') {
       if (fitsWorkspaceInstance) {
         fitsWorkspaceInstance.setActive(true);
       } else {
-        void ensureFitsWorkspaceLoaded().then((fw) => {
-          fw.setActive(workspaceRouter.getActive() === 'fits');
-          requestAnimationFrame(() => handleResize());
-        });
+        void ensureFitsWorkspaceLoaded()
+          .then((fw) => {
+            fw.setActive(workspaceRouter.getActive() === 'fits');
+            requestAnimationFrame(() => handleResize());
+          })
+          .catch(() => {
+            // Toast already emitted inside ensureFitsWorkspaceLoaded
+          });
       }
     } else {
       fitsWorkspaceInstance?.setActive(false);
@@ -5552,10 +5628,14 @@ function bootstrap(): void {
       if (studioWorkspaceInstance) {
         studioWorkspaceInstance.setActive(true);
       } else {
-        void ensureStudioWorkspaceLoaded().then((sw) => {
-          sw.setActive(workspaceRouter.getActive() === 'studio');
-          requestAnimationFrame(() => handleResize());
-        });
+        void ensureStudioWorkspaceLoaded()
+          .then((sw) => {
+            sw.setActive(workspaceRouter.getActive() === 'studio');
+            requestAnimationFrame(() => handleResize());
+          })
+          .catch(() => {
+            // Toast already emitted inside ensureStudioWorkspaceLoaded
+          });
       }
     } else {
       studioWorkspaceInstance?.setActive(false);
@@ -5656,19 +5736,19 @@ function bootstrap(): void {
   });
 
   activateToolkitPopout = (toolkitId: string | null, opts?: { updateUrl?: boolean }) => {
-    void runActivateToolkitPopout(toolkitId, opts);
+    void runActivateToolkitPopout(toolkitId, opts).catch((err: unknown) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      showToast('Failed to load toolkit popout view', msg);
+    });
   };
 
-  let floatingWindowManagerPromise: Promise<typeof import('./components/FloatingWindowManager')> | null = null;
-  const ensureFloatingWindowManager = () => {
-    if (!floatingWindowManagerPromise) {
-      floatingWindowManagerPromise = import('./components/FloatingWindowManager').then((mod) => {
-        mod.floatingWindowManager.startSync();
-        return mod;
-      });
-    }
-    return floatingWindowManagerPromise;
-  };
+  const floatingWindowManagerCache = createResilientAsyncCache(() =>
+    import('./components/FloatingWindowManager').then((mod) => {
+      mod.floatingWindowManager.startSync();
+      return mod;
+    }),
+  );
+  const ensureFloatingWindowManager = () => floatingWindowManagerCache.get();
 
   popOutToolkit = (toolkitId: string) => {
     const canonicalId = normalizeToolkitId(toolkitId) ?? toolkitId;
@@ -5679,7 +5759,10 @@ function bootstrap(): void {
     }
     const res = workspaceRouter.popOutToolkit(canonicalId);
     if (res.opened) {
-      void ensureFloatingWindowManager();
+      void ensureFloatingWindowManager().catch((err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        showToast('Failed to load floating window manager', msg);
+      });
       showToast(`Opened ${canonicalId} toolkit`, `?toolkit=${canonicalId}`);
     } else {
       void copyTextReliable(res.url);
@@ -5724,7 +5807,8 @@ function bootstrap(): void {
   });
 
   // Live BroadcastChannel sync across popped-out workspace windows
-  store.subscribe((state, changed) => {
+  disposers.push(
+    store.subscribe((state, changed) => {
     if (workspaceRouter.isApplyingRemoteSync()) return;
     const payload: {
       objectId?: string;
@@ -5766,9 +5850,11 @@ function bootstrap(): void {
       }
       workspaceRouter.broadcastState(payload);
     }
-  });
+  }),
+  );
 
-  workspaceRouter.onRemoteSync((payload) => {
+  disposers.push(
+    workspaceRouter.onRemoteSync((payload) => {
     const cur = store.get();
     if (payload.fitsPath) {
       activeFitsPath = payload.fitsPath;
@@ -5799,12 +5885,17 @@ function bootstrap(): void {
       if (candidate) {
         store.selectObject(candidate);
       } else {
-        void ensureFullCatalogLoaded().then(() => {
-          const late = CATALOG_OBJECTS.find((o) => o.id === targetId);
-          if (late && store.get().activeObject.id !== late.id) {
-            store.selectObject(late);
-          }
-        });
+        void ensureFullCatalogLoaded()
+          .then(() => {
+            const late = CATALOG_OBJECTS.find((o) => o.id === targetId);
+            if (late && store.get().activeObject.id !== late.id) {
+              store.selectObject(late);
+            }
+          })
+          .catch((err: unknown) => {
+            const msg = err instanceof Error ? err.message : String(err);
+            showToast('Failed to load full catalog', msg);
+          });
       }
     }
     const afterObj = store.get();
@@ -5821,7 +5912,8 @@ function bootstrap(): void {
         store.patch({ ray: { ...payload.ray } });
       }
     }
-  });
+  }),
+  );
 
   workspaceRouter.setStateProvider(() => {
     const st = store.get();
@@ -5847,15 +5939,19 @@ function bootstrap(): void {
   root.append(shell);
 
   installUnifiedTooltip();
-  installModalFocusTrap();
-  installDelegatedRovingTablist();
-  initLiveRpcSync();
+  disposers.push(() => unifiedTooltip.dispose());
+  disposers.push(installModalFocusTrap());
+  disposers.push(installDelegatedRovingTablist());
+  disposers.push(initLiveRpcSync());
   if (
     initialPopoutMode ||
     Boolean(window.opener) ||
     Boolean(workspaceRouter.getActiveToolkit())
   ) {
-    void ensureFloatingWindowManager();
+    void ensureFloatingWindowManager().catch((err: unknown) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      showToast('Failed to load floating window manager', msg);
+    });
   }
 
   // Lightweight remote compute status probe without eagerly loading RemoteComputeModal chunk
@@ -5889,32 +5985,35 @@ function bootstrap(): void {
       // ignore offline or unconfigured remote compute endpoint
     });
 
-  settingsStore.subscribe((s, changed) => {
-    if (changed.has('defaultSpectraSplitPct')) {
-      const ratio3d = Math.max(0.22, Math.min(0.72, 1 - s.defaultSpectraSplitPct / 100));
-      split.setRatio(ratio3d, true);
-    }
-    if (changed.has('showPerfFooter') || changed.has('uiDensity') || changed.has('fontScale')) {
-      requestAnimationFrame(handleResize);
-    }
-  });
+  disposers.push(
+    settingsStore.subscribe((s, changed) => {
+      if (changed.has('defaultSpectraSplitPct')) {
+        const ratio3d = Math.max(0.22, Math.min(0.72, 1 - s.defaultSpectraSplitPct / 100));
+        split.setRatio(ratio3d, true);
+      }
+      if (changed.has('showPerfFooter') || changed.has('uiDensity') || changed.has('fontScale')) {
+        requestAnimationFrame(handleResize);
+      }
+    }),
+  );
 
   const ro = new ResizeObserver(() => handleResize());
   ro.observe(split.el);
-  window.addEventListener('resize', handleResize);
-  window.addEventListener('hashchange', () => {
+  disposers.push(() => ro.disconnect());
+  listenWindow('resize', handleResize);
+  listenWindow('hashchange', () => {
     store.applyHashNavigation();
   });
   window.addEventListener('cgs:open-export-studio', () => {
     openExportStudio('figure');
-  });
-  window.addEventListener('cgs:copy-link', () => {
+  }, { signal: bootstrapAc.signal });
+  listenWindow('cgs:copy-link', () => {
     void copyShareableLink();
   });
-  window.addEventListener('cgs:open-upstream-spec-pipeline', () => {
+  listenWindow('cgs:open-upstream-spec-pipeline', () => {
     openUpstreamSpecPipeline();
   });
-  window.addEventListener('cgs:open-voigt-lab', (ev) => {
+  listenWindow('cgs:open-voigt-lab', (ev) => {
     const detail = (
       ev as CustomEvent<{
         spec?: import('./types').IonSpectrum;
@@ -5927,17 +6026,17 @@ function bootstrap(): void {
       openVoigtLab();
     }
   });
-  window.addEventListener('cgs:open-bayesian-lab', (ev) => {
+  listenWindow('cgs:open-bayesian-lab', (ev) => {
     const detail = (ev as CustomEvent<{ presetId?: string } | null>).detail;
     openBayesianLab(detail?.presetId);
   });
-  window.addEventListener('cgs:roi-mode-state', (ev) => {
+  listenWindow('cgs:roi-mode-state', (ev) => {
     const detail = (ev as CustomEvent<{ active?: boolean } | null>).detail;
     if (detail && typeof detail.active === 'boolean') {
       roiModeActive = detail.active;
     }
   });
-  window.addEventListener('cgs:projection-changed', (ev) => {
+  listenWindow('cgs:projection-changed', (ev) => {
     const detail = (ev as CustomEvent<{ mode?: string } | null>).detail;
     if (detail && typeof detail.mode === 'string') {
       activeProjectionMode = detail.mode === 'ortho' ? 'ortho' : 'persp';
@@ -5946,7 +6045,7 @@ function bootstrap(): void {
       });
     }
   });
-  window.addEventListener('cgs:depth-bounds-changed', (ev) => {
+  listenWindow('cgs:depth-bounds-changed', (ev) => {
     const detail = (ev as CustomEvent<{ startFrac?: number; endFrac?: number } | null>).detail;
     if (detail && Number.isFinite(detail.startFrac) && Number.isFinite(detail.endFrac)) {
       liveRpcClient.pushUiState({
@@ -5955,7 +6054,7 @@ function bootstrap(): void {
       });
     }
   });
-  window.addEventListener('cgs:parttype-layer-changed', (ev) => {
+  listenWindow('cgs:parttype-layer-changed', (ev) => {
     const detail = (ev as CustomEvent<{ layer?: string; enabled?: boolean } | null>).detail;
     if (!detail || typeof detail.enabled !== 'boolean') return;
     if (detail.layer === 'dm') {
@@ -5964,19 +6063,19 @@ function bootstrap(): void {
       smbhMarkerActive = detail.enabled;
     }
   });
-  window.addEventListener('cgs:doppler-ray-changed', (ev) => {
+  listenWindow('cgs:doppler-ray-changed', (ev) => {
     const detail = (ev as CustomEvent<{ enabled?: boolean } | null>).detail;
     if (detail && typeof detail.enabled === 'boolean') {
       dopplerRayActive = detail.enabled;
     }
   });
-  window.addEventListener('cgs:los-profile-updated', (ev) => {
+  listenWindow('cgs:los-profile-updated', (ev) => {
     const detail = (ev as CustomEvent<DopplerRayProfile | null>).detail;
     if (detail && Array.isArray(detail.parcels) && detail.parcels.length >= 2) {
       viewport.setDopplerRayProfile(detail);
     }
   });
-  window.addEventListener('cgs:ion-selected', (ev) => {
+  listenWindow('cgs:ion-selected', (ev) => {
     const detail = (ev as CustomEvent<{ ionId?: string; ionKey?: string; label?: string } | null>)
       .detail;
     const ionCandidate = detail?.ionId ?? detail?.ionKey ?? detail?.label;
@@ -5990,10 +6089,13 @@ function bootstrap(): void {
             store.patch({ activeField: mappedField });
           }
         })
-        .catch(() => {});
+        .catch((err: unknown) => {
+          const msg = err instanceof Error ? err.message : String(err);
+          showToast('Failed to sync selected ion to 2D Maps', msg);
+        });
     }
   });
-  window.addEventListener('cgs:select-sightline', (ev) => {
+  listenWindow('cgs:select-sightline', (ev) => {
     if (history.isNavigating() || undoStack.isRestoring()) return;
     const detail = (ev as CustomEvent<{ index?: number; objectId?: string; id?: string } | null>).detail;
     const idx = detail?.index;
@@ -6013,7 +6115,7 @@ function bootstrap(): void {
   });
 
   // Track right-pane tab switches (spectra / analysis / detectability) into the Undo/Redo stack
-  spectra.el.addEventListener('click', (ev) => {
+  const onSpectraClick = (ev: MouseEvent) => {
     if (undoStack.isRestoring() || suppressRightTabUndoDepth > 0) return;
     const btn = (ev.target as HTMLElement | null)?.closest<HTMLButtonElement>('[data-view]');
     if (!btn) return;
@@ -6024,9 +6126,12 @@ function bootstrap(): void {
         pushCurrentUndoSnapshot({ rightTab: raw });
       });
     }
-  });
+  };
+  spectra.el.addEventListener('click', onSpectraClick);
+  disposers.push(() => spectra.el.removeEventListener('click', onSpectraClick));
 
-  store.subscribe((state, changed) => {
+  disposers.push(
+    store.subscribe((state, changed) => {
     if (
       changed.has('railCollapsed') ||
       changed.has('layoutMode') ||
@@ -6055,6 +6160,9 @@ function bootstrap(): void {
     } else if (changed.has('layoutMode')) {
       pushCurrentUndoSnapshot();
     }
+    if (changed.has('layoutMode')) {
+      syncViewportActiveState(workspaceRouter.getActive());
+    }
     if (changed.has('telemetry')) {
       perfHudInstance?.updateMemoryMb(state.telemetry.memoryMb);
       perfHudInstance?.updateServerLatencies(
@@ -6070,9 +6178,11 @@ function bootstrap(): void {
 
     if (changed.has('hdf5ModalOpen') && state.hdf5ModalOpen) {
       void hdf5Modal.ensureLoaded().catch((err) => {
-        store.patch({ hdf5ModalOpen: false });
-        const msg = err instanceof Error ? err.message : String(err);
-        showToast('Failed to load HDF5 modal', msg);
+        if (store.get().hdf5ModalOpen) {
+          store.patch({ hdf5ModalOpen: false });
+          const msg = err instanceof Error ? err.message : String(err);
+          showToast('Failed to load HDF5 modal', msg);
+        }
       });
     }
     if (
@@ -6100,7 +6210,8 @@ function bootstrap(): void {
         modalManager.noteOpened(activeStoreModalId, { closeOthers: true });
       }
     }
-  });
+  }),
+  );
 
   // Native Tauri v2 OS Menu Bar listener (safe no-op in browser mode)
   const tauriListen = (window as unknown as { __TAURI__?: TauriGlobalLike }).__TAURI__?.event?.listen;
@@ -6186,7 +6297,8 @@ function bootstrap(): void {
       },
       menuTauriBag,
     );
-    window.addEventListener(
+    disposers.push(() => disposeTauriListenerBag(menuTauriBag));
+    listenWindow(
       'beforeunload',
       () => {
         disposeTauriListenerBag(menuTauriBag);
@@ -6607,7 +6719,7 @@ function bootstrap(): void {
       stopPropagation: () => e.stopPropagation(),
       stopImmediatePropagation: () => e.stopImmediatePropagation(),
     });
-  });
+  }, { signal: bootstrapAc.signal });
 
   // Forward 3D iframe keyboard shortcuts (cgs:keydown) into the unified host keydown pipeline (single listener)
   window.addEventListener('message', (ev: MessageEvent) => {
@@ -6638,7 +6750,9 @@ function bootstrap(): void {
           .then(({ floatingWindowManager }) => {
             floatingWindowManager.closeWindow('docs-portal');
           })
-          .catch(() => {});
+          .catch((err: unknown) => {
+            console.warn('[main] Failed to close docs portal floating window:', err);
+          });
       }
       return;
     }
@@ -6669,68 +6783,70 @@ function bootstrap(): void {
       fromIframe: true,
       preventDefault: () => {},
     });
-  });
+  }, { signal: bootstrapAc.signal });
 
-  installWindowHdf5DropOverlay(
-    root,
-    () => hdf5Modal.ensureLoaded(),
-    showToast,
-    {
-      onActivateWorkspace: (ws) => activateWorkspace(ws),
-      onRouteFitsFile: (file) => ensureFitsWorkspaceLoaded().then((fw) => fw.loadFitsFile(file)),
-      onRouteDs9RegionFile: (file) =>
-        ensureFitsWorkspaceLoaded().then((fw) => fw.loadDs9RegionsFile(file)),
-      onRouteSpectrumTableFile: (file) =>
-        import('./lib/fileDropRouter')
-          .then(
-            async ({
-              MAX_DROPPED_TEXT_BYTES,
-              parseSpectrumTableText,
-              spectrumTableToIonSpectrum,
-            }) => {
-              if (file.size > MAX_DROPPED_TEXT_BYTES) {
-                const limitMb = Math.round(MAX_DROPPED_TEXT_BYTES / (1024 * 1024));
-                showToast('Spectrum table too large', `${file.name} exceeds ${limitMb} MB limit`);
-                return;
-              }
-              const text = await file.text();
-              const parsed = parseSpectrumTableText(text, file.name);
-              if (parsed) {
-                const spec = spectrumTableToIonSpectrum(parsed);
-                spectra.loadImportedSpectrumTable(parsed, spec);
-                showToast(
-                  'Loaded 1D Spectrum Table',
-                  `${parsed.filename} (${parsed.rowCount} samples: ${parsed.xLabel} vs ${parsed.yLabel})`,
-                );
-              } else {
-                void universalImporterModal.openWith((m) => m.openWithFile(file));
-                showToast('Opened Universal Importer', file.name);
-              }
-            },
-          )
-          .catch((err) => {
-            const msg = err instanceof Error ? err.message : String(err);
-            showToast('Failed to read spectrum file', msg);
-          }),
-      onRouteUniversalImporterFile: (file) => {
-        void universalImporterModal.openWith((m) => m.openWithFile(file));
-        showToast('Opened Universal Importer', file.name);
+  disposers.push(
+    installWindowHdf5DropOverlay(
+      root,
+      () => hdf5Modal.ensureLoaded(),
+      showToast,
+      {
+        onActivateWorkspace: (ws) => activateWorkspace(ws),
+        onRouteFitsFile: (file) => ensureFitsWorkspaceLoaded().then((fw) => fw.loadFitsFile(file)),
+        onRouteDs9RegionFile: (file) =>
+          ensureFitsWorkspaceLoaded().then((fw) => fw.loadDs9RegionsFile(file)),
+        onRouteSpectrumTableFile: (file) =>
+          import('./lib/fileDropRouter')
+            .then(
+              async ({
+                MAX_DROPPED_TEXT_BYTES,
+                parseSpectrumTableText,
+                spectrumTableToIonSpectrum,
+              }) => {
+                if (file.size > MAX_DROPPED_TEXT_BYTES) {
+                  const limitMb = Math.round(MAX_DROPPED_TEXT_BYTES / (1024 * 1024));
+                  showToast('Spectrum table too large', `${file.name} exceeds ${limitMb} MB limit`);
+                  return;
+                }
+                const text = await file.text();
+                const parsed = parseSpectrumTableText(text, file.name);
+                if (parsed) {
+                  const spec = spectrumTableToIonSpectrum(parsed);
+                  spectra.loadImportedSpectrumTable(parsed, spec);
+                  showToast(
+                    'Loaded 1D Spectrum Table',
+                    `${parsed.filename} (${parsed.rowCount} samples: ${parsed.xLabel} vs ${parsed.yLabel})`,
+                  );
+                } else {
+                  void universalImporterModal.openWith((m) => m.openWithFile(file));
+                  showToast('Opened Universal Importer', file.name);
+                }
+              },
+            )
+            .catch((err) => {
+              const msg = err instanceof Error ? err.message : String(err);
+              showToast('Failed to read spectrum file', msg);
+            }),
+        onRouteUniversalImporterFile: (file) => {
+          void universalImporterModal.openWith((m) => m.openWithFile(file));
+          showToast('Opened Universal Importer', file.name);
+        },
+        onRouteNativeFitsPath: (fullPath) => {
+          openIfuViewer(fullPath);
+          showToast('Opening FITS in 2D / IFU Inspector', basenameOf(fullPath));
+        },
+        onRouteNativeUniversalImporterPath: (fullPath) => {
+          void universalImporterModal.openWith((m) => m.openWithPath(fullPath));
+          showToast('Opened Universal Importer', basenameOf(fullPath));
+        },
+        onLoadParsedSpectrumTable: (parsed, spec) => {
+          spectra.loadImportedSpectrumTable(parsed, spec);
+        },
+        onLoadNativeDs9RegionText: (text, filename) =>
+          ensureFitsWorkspaceLoaded().then((fw) => fw.loadDs9RegionsText(text, filename)),
       },
-      onRouteNativeFitsPath: (fullPath) => {
-        openIfuViewer(fullPath);
-        showToast('Opening FITS in 2D / IFU Inspector', basenameOf(fullPath));
-      },
-      onRouteNativeUniversalImporterPath: (fullPath) => {
-        void universalImporterModal.openWith((m) => m.openWithPath(fullPath));
-        showToast('Opened Universal Importer', basenameOf(fullPath));
-      },
-      onLoadParsedSpectrumTable: (parsed, spec) => {
-        spectra.loadImportedSpectrumTable(parsed, spec);
-      },
-      onLoadNativeDs9RegionText: (text, filename) =>
-        ensureFitsWorkspaceLoaded().then((fw) => fw.loadDs9RegionsText(text, filename)),
-    },
-    () => universalImporterModal.isOpen(),
+      () => universalImporterModal.isOpen(),
+    ),
   );
 
   // Activate URL-selected workspace (?workspace=cgm|fits|spectra|studio) on boot
@@ -6742,6 +6858,7 @@ function bootstrap(): void {
     activateWorkspace('spectra', { updateUrl: false });
   } else {
     document.documentElement.dataset.workspace = 'cgm';
+    syncViewportActiveState('cgm');
   }
 
   // Activate URL-selected Dual-Engine Toolkit pop-out (?toolkit=<id>) on boot
@@ -6759,17 +6876,22 @@ function bootstrap(): void {
     hasDeepLinkedWorkflow = false;
   }
   if (hasDeepLinkedWorkflow) {
-    void import('./state/workflowEngine').then(({ workflowEngine }) => {
-      const deepLinkedWorkflow = workflowEngine.applyUrlDeepLink();
-      if (deepLinkedWorkflow) {
-        if (store.get().uiMode !== 'research') {
-          setUiMode('research', { silentToast: true });
+    void import('./state/workflowEngine')
+      .then(({ workflowEngine }) => {
+        const deepLinkedWorkflow = workflowEngine.applyUrlDeepLink();
+        if (deepLinkedWorkflow) {
+          if (store.get().uiMode !== 'research') {
+            setUiMode('research', { silentToast: true });
+          }
+          requestAnimationFrame(() => {
+            launchWorkflowStep(deepLinkedWorkflow.workflow, deepLinkedWorkflow.stepIndex);
+          });
         }
-        requestAnimationFrame(() => {
-          launchWorkflowStep(deepLinkedWorkflow.workflow, deepLinkedWorkflow.stepIndex);
-        });
-      }
-    });
+      })
+      .catch((err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        showToast('Failed to load science workflow', msg);
+      });
   }
 
   // Wave 60C Deep-Link Hydration (?mode=&theme=&dataset=&layer=&palette=&lab=&preset=)
@@ -6791,12 +6913,17 @@ function bootstrap(): void {
       if (matched && matched.id !== store.get().activeObject.id) {
         store.selectObject(matched);
       } else if (!matched) {
-        void ensureFullCatalogLoaded().then(() => {
-          const lateMatched = findDataset();
-          if (lateMatched && lateMatched.id !== store.get().activeObject.id) {
-            store.selectObject(lateMatched);
-          }
-        });
+        void ensureFullCatalogLoaded()
+          .then(() => {
+            const lateMatched = findDataset();
+            if (lateMatched && lateMatched.id !== store.get().activeObject.id) {
+              store.selectObject(lateMatched);
+            }
+          })
+          .catch((err: unknown) => {
+            const msg = err instanceof Error ? err.message : String(err);
+            showToast('Failed to load full catalog', msg);
+          });
       }
     }
     if (deep.layer) {
@@ -6826,6 +6953,31 @@ function bootstrap(): void {
       });
     }
   });
+  disposers.push(() => {
+    viewport.dispose();
+    spectra.destroy();
+    rail.destroy();
+    split.destroy();
+    header.destroy();
+    statusBar.destroy();
+    popoutToolbar.destroy();
+  });
+
+  let cleanedUp = false;
+  const cleanup = (): void => {
+    if (cleanedUp) return;
+    cleanedUp = true;
+    for (let i = disposers.length - 1; i >= 0; i -= 1) {
+      try {
+        disposers[i]();
+      } catch {
+        // isolate cleanup failures
+      }
+    }
+    disposers.length = 0;
+  };
+  listenWindow('pagehide', cleanup, { once: true });
+  return cleanup;
 }
 
 if (isTauriRuntime()) {
