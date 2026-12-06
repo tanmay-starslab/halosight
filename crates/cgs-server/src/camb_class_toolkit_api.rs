@@ -8,12 +8,14 @@
 //!   (`<= 2.5s`), path-free local `camb` / `classy` Python probe in `spawn_blocking`.
 
 use crate::api_helpers::{bad_request, internal_error};
+use crate::cosmo_igm_upstream::probe_managed_packages;
+use crate::AppState;
+use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use cgs_core::camb_class_toolkit::{
-    detect_local_camb_class_bridge, run_camb_class_toolkit, BoltzmannCodeTarget, CambClassPreset,
-    CambClassRequest, NonlinearModel,
+    run_camb_class_toolkit, BoltzmannCodeTarget, CambClassPreset, CambClassRequest, NonlinearModel,
 };
 use serde_json::{Map, Value};
 
@@ -170,11 +172,40 @@ pub async fn camb_class_toolkit_run_handler(Json(payload): Json<Value>) -> Respo
 }
 
 /// `GET /api/toolkits/camb-class/status`
-pub async fn camb_class_toolkit_status_handler() -> Response {
-    match tokio::task::spawn_blocking(detect_local_camb_class_bridge).await {
-        Ok(status) => (StatusCode::OK, Json(status)).into_response(),
-        Err(_) => internal_error("CAMB/CLASS status probe task panicked"),
-    }
+pub async fn camb_class_toolkit_status_handler(State(state): State<AppState>) -> Response {
+    let probe = probe_managed_packages(&state, "camb-class", &["camb", "classy"]).await;
+    let camb_version = probe.packages.get("camb").cloned().flatten();
+    let classy_version = probe.packages.get("classy").cloned().flatten();
+    let camb_available = camb_version.is_some();
+    let classy_available = classy_version.is_some();
+    let external_available = camb_available || classy_available;
+    let mode = if external_available {
+        "upstream_ready"
+    } else {
+        "analytical_preview"
+    };
+    let message = if external_available {
+        "Upstream Boltzmann solver ready in managed env"
+    } else {
+        "Analytical Preview active (camb/classy not installed in managed env)"
+    };
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "toolkit": "camb-class",
+            "native_engine": "cgs-core::camb_class_toolkit (Rust Analytical Preview)",
+            "native_available": true,
+            "camb_available": camb_available,
+            "camb_version": camb_version,
+            "classy_available": classy_available,
+            "classy_version": classy_version,
+            "external_available": external_available,
+            "env_group": probe.env_group,
+            "mode": mode,
+            "message": message,
+        })),
+    )
+        .into_response()
 }
 
 #[cfg(test)]
@@ -188,6 +219,9 @@ mod tests {
     use tower::ServiceExt;
 
     fn test_router() -> Router {
+        let tmp = std::env::temp_dir().join("cgs-camb-class-api-unit-test");
+        let _ = std::fs::create_dir_all(&tmp);
+        let state = AppState::new(tmp.clone(), tmp.join("ui"));
         Router::new()
             .route(
                 "/api/toolkits/camb-class/run",
@@ -197,6 +231,7 @@ mod tests {
                 "/api/toolkits/camb-class/status",
                 get(camb_class_toolkit_status_handler),
             )
+            .with_state(state)
     }
 
     #[tokio::test]

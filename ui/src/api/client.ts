@@ -389,12 +389,20 @@ export interface ColumnStatsResponse {
 export async function fetchColumnStats(params: {
   ion: string;
   thresholds: number[];
+  model?: string;
   signal?: AbortSignal;
 }): Promise<ColumnStatsResponse> {
+  const payload: { ion: string; thresholds: number[]; model?: string } = {
+    ion: params.ion,
+    thresholds: params.thresholds,
+  };
+  if (params.model) {
+    payload.model = params.model;
+  }
   const res = await fetch(`${API_BASE}/api/projections/column-stats`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ ion: params.ion, thresholds: params.thresholds }),
+    body: JSON.stringify(payload),
     signal: params.signal,
   });
   if (!res.ok) throw new Error(`column-stats HTTP ${res.status}`);

@@ -6,14 +6,16 @@
 //!   (Worseck+14 + CDDF-integrated), radial CGM covering fraction `f_c(R/R_vir)`, and canonical
 //!   `run_pyigm.py` + BibTeX exports.
 
+use crate::cosmo_igm_upstream::probe_managed_packages;
+use crate::AppState;
 use axum::{
+    extract::State,
     http::StatusCode,
     response::{IntoResponse, Response},
     Json,
 };
 use cgs_core::pyigm_toolkit::{
-    detect_local_pyigm_bridge, pyigm_preset_request, run_pyigm_toolkit, PyigmToolkitRequest,
-    PyigmToolkitResult,
+    pyigm_preset_request, run_pyigm_toolkit, PyigmToolkitRequest, PyigmToolkitResult,
 };
 
 fn merge_json_objects(base: &mut serde_json::Value, overlay: serde_json::Value) {
@@ -54,16 +56,36 @@ fn resolve_pyigm_request(raw: serde_json::Value) -> Result<PyigmToolkitRequest, 
 }
 
 /// `GET /api/toolkits/pyigm/status`
-pub async fn pyigm_status_handler() -> Response {
-    let res = tokio::task::spawn_blocking(detect_local_pyigm_bridge).await;
-    match res {
-        Ok(status) => (StatusCode::OK, Json(status)).into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": format!("pyigm bridge probe failed: {e}") })),
+pub async fn pyigm_status_handler(State(state): State<AppState>) -> Response {
+    let probe = probe_managed_packages(&state, "pyigm", &["pyigm", "astropy"]).await;
+    let pyigm_version = probe.packages.get("pyigm").cloned().flatten();
+    let astropy_version = probe.packages.get("astropy").cloned().flatten();
+    let python_bridge_available = pyigm_version.is_some();
+    let status_summary = if python_bridge_available {
+        format!(
+            "Upstream pyigm ({}) ready in managed env",
+            pyigm_version.as_deref().unwrap_or("installed")
         )
-            .into_response(),
-    }
+    } else {
+        "Analytical Preview active (pyigm not installed in managed env)".to_string()
+    };
+    (
+        StatusCode::OK,
+        Json(serde_json::json!({
+            "toolkit_id": "pyigm",
+            "native_available": true,
+            "native_engine": "cgs-core::pyigm_toolkit (Rust Analytical Preview)",
+            "python_bridge_available": python_bridge_available,
+            "pyigm_version": pyigm_version,
+            "astropy_version": astropy_version,
+            "python_version": probe.python_version,
+            "env_group": probe.env_group,
+            "engine_mode": if python_bridge_available { "upstream_ready" } else { "analytical_preview" },
+            "install_command": "pip install git+https://github.com/pyigm/pyigm.git",
+            "status_summary": status_summary,
+        })),
+    )
+        .into_response()
 }
 
 /// `POST /api/toolkits/pyigm/run`

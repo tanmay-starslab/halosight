@@ -815,6 +815,9 @@ export class ScaleRail {
 
   private handleActivityClick(section: ActivityRailSection): void {
     const st = store.get();
+    if (section === 'favorites' && !this.savedToggleRule(st).enabled) {
+      return;
+    }
     tactileSound.playTab();
     this.activeActivity = section;
     this.updateActivityButtons();

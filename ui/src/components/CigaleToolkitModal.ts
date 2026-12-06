@@ -11,6 +11,16 @@ import { UI_SANS } from '../utils/typography';
 import { fmtSciHtml as fmtSci } from '../utils/safeFormat';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import {
+  TOOLKIT_UPLOAD_ACCEPT,
+  exportToolkitCsv,
+  exportToolkitJson,
+  formatEngineProvenance,
+  parseUploadedToolkitFile,
+  triggerToolkitEnvInstall,
+  type EngineProvenanceMode,
+  type UploadedToolkitDataset,
+} from '../lib/toolkitRealTools';
 export { fmtSci };
 export type CigalePresetId =
   | 'star_forming_spiral'
@@ -85,6 +95,15 @@ interface CigaleEngineStatus {
   external_version: string | null;
   export_format: string;
   mode: string;
+}
+
+interface CigaleUpstreamResult {
+  ok: boolean;
+  engine_mode: EngineProvenanceMode;
+  package?: string;
+  version?: string;
+  summary?: Record<string, string | number>;
+  error?: string;
 }
 
 export interface CigaleToolkitModalOptions {
@@ -278,6 +297,11 @@ export class CigaleToolkitModal {
   private openFlag = false;
   private params: CigaleParams = { ...PRESET_DEFAULTS.star_forming_spiral };
   private data: CigaleResponse | null = null;
+  private engineStatus: CigaleEngineStatus | null = null;
+  private activeEngineMode: EngineProvenanceMode = 'analytical_preview';
+  private upstreamResult: CigaleUpstreamResult | null = null;
+  private uploadedDataset: UploadedToolkitDataset | null = null;
+  private installBusy = false;
   private fetchTimer: number | null = null;
   private reqSeq = 0;
   private runAbort: AbortController | null = null;
@@ -424,7 +448,11 @@ export class CigaleToolkitModal {
             </div>
           </div>
           <div class="cigale-header-actions">
+            <button type="button" class="cigale-btn" data-action="install-env" style="display:none;">Install pcigale</button>
+            <button type="button" class="cigale-btn" data-action="run-upstream" style="display:none;">Run Upstream</button>
             <button type="button" class="cigale-btn cigale-btn-primary" data-action="download-ini">Export pcigale.ini</button>
+            <button type="button" class="cigale-btn" data-action="export-json">Export JSON</button>
+            <button type="button" class="cigale-btn" data-action="export-csv">Export CSV</button>
             <button type="button" class="cigale-btn" data-action="copy-bibtex">Copy BibTeX</button>
             <button type="button" class="cigale-close" data-action="close" aria-label="Close CIGALE Studio">&times;</button>
           </div>
@@ -550,6 +578,16 @@ export class CigaleToolkitModal {
               <label><input type="checkbox" data-layer="agn" checked /> AGN Torus</label>
               <label><input type="checkbox" data-layer="radio" checked /> Radio</label>
             </div>
+
+            <div class="cigale-field">
+              <label for="cigale-upload-input">User Photometry / SED (CSV / FITS / JSON)</label>
+              <input id="cigale-upload-input" type="file" accept="${TOOLKIT_UPLOAD_ACCEPT}" data-input="upload-file" style="display:none;" />
+              <div style="display:flex;gap:6px;">
+                <button type="button" class="cigale-btn" data-action="upload-file" style="flex:1;">Upload File</button>
+                <button type="button" class="cigale-btn" data-action="clear-upload" style="display:none;">Clear</button>
+              </div>
+              <span class="cigale-subtitle" data-role="upload-status">No user photometry loaded</span>
+            </div>
           </aside>
 
           <main class="cigale-stage">
@@ -591,7 +629,7 @@ export class CigaleToolkitModal {
 
         <footer class="cigale-footer">
           <span data-role="status">Ready</span>
-          <span data-role="engine-status">Native Rust Engine</span>
+          <span data-role="engine-status">Analytical Preview</span>
           <span>Strict energy balance: <em>L</em><sub>dust</sub> = <em>L</em><sub>abs</sub></span>
         </footer>
       </div>
@@ -627,6 +665,20 @@ export class CigaleToolkitModal {
       } else if (action === 'download-ini' && this.data) {
         downloadTextFile(this.data.pcigale_ini, 'pcigale.ini');
         this.opts.onNotify?.('Exported pcigale.ini', this.data.preset_label);
+      } else if (action === 'export-json' && this.data) {
+        this.exportJson();
+      } else if (action === 'export-csv' && this.data) {
+        this.exportCsv();
+      } else if (action === 'install-env') {
+        void this.installPcigale();
+      } else if (action === 'run-upstream') {
+        void this.runUpstreamCheck();
+      } else if (action === 'upload-file') {
+        this.el.querySelector<HTMLInputElement>('[data-input="upload-file"]')?.click();
+      } else if (action === 'clear-upload') {
+        this.uploadedDataset = null;
+        this.syncUploadUi();
+        this.drawSed();
       } else if (action === 'copy-ini' && this.data) {
         void copyTextToClipboard(this.data.pcigale_ini).then((ok) => {
           this.opts.onNotify?.(
@@ -674,6 +726,12 @@ export class CigaleToolkitModal {
 
     this.el.addEventListener('change', (ev) => {
       const target = ev.target as HTMLInputElement;
+      if (target.dataset.input === 'upload-file') {
+        const file = target.files?.[0];
+        if (file) void this.handleUploadedFile(file);
+        target.value = '';
+        return;
+      }
       const layer = target.dataset.layer;
       if (!layer) return;
       if (layer === 'total') this.showTotal = target.checked;
@@ -759,21 +817,152 @@ export class CigaleToolkitModal {
       const status = (await resp.json()) as CigaleEngineStatus;
       if (ctrl.signal.aborted || !this.openFlag) return;
       this.engineChecked = true;
-      if (status.external_available) {
-        const ver = status.external_version ? ` (${status.external_version})` : '';
-        this.engineEl.textContent = `Native Rust Engine | Local pcigale detected${ver}`;
-      } else {
-        this.engineEl.textContent = 'Native Rust Engine | Local pcigale not installed (pcigale.ini export ready)';
-      }
+      this.engineStatus = status;
+      this.renderEngineBadge();
     } catch (err) {
       if (ctrl.signal.aborted || (err instanceof Error && err.name === 'AbortError')) return;
       if (!this.openFlag) return;
-      this.engineEl.textContent = 'Native Rust Engine';
+      this.renderEngineBadge();
     } finally {
       if (this.statusAbort === ctrl) {
         this.statusAbort = null;
       }
     }
+  }
+
+  private currentProvenance() {
+    return formatEngineProvenance({
+      toolkitName: 'CIGALE',
+      packageLabel: 'pcigale',
+      envGroup: null,
+      activeMode: this.activeEngineMode,
+      upstreamInstalled: Boolean(this.engineStatus?.external_available),
+      upstreamVersion: this.upstreamResult?.version ?? this.engineStatus?.external_version ?? null,
+    });
+  }
+
+  private renderEngineBadge(): void {
+    const prov = this.currentProvenance();
+    this.engineEl.textContent = prov.badgeText;
+    this.engineEl.dataset.tooltip = prov.tooltip;
+    const installBtn = this.el.querySelector<HTMLButtonElement>('[data-action="install-env"]');
+    const upstreamBtn = this.el.querySelector<HTMLButtonElement>('[data-action="run-upstream"]');
+    if (installBtn) {
+      installBtn.style.display = prov.installVisible ? 'inline-block' : 'none';
+      installBtn.textContent = prov.installLabel;
+    }
+    if (upstreamBtn) {
+      upstreamBtn.style.display = prov.upstreamInstalled ? 'inline-block' : 'none';
+    }
+  }
+
+  private async handleUploadedFile(file: File): Promise<void> {
+    try {
+      const ds = await parseUploadedToolkitFile(file);
+      this.uploadedDataset = ds;
+      this.syncUploadUi();
+      this.statusEl.textContent = `Loaded ${ds.summary}`;
+      this.opts.onNotify?.('Loaded user photometry', ds.summary);
+      if (this.data) this.drawSed();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.statusEl.textContent = `Upload error: ${msg}`;
+      this.opts.onNotify?.('Upload failed', msg);
+    }
+  }
+
+  private syncUploadUi(): void {
+    const st = this.el.querySelector<HTMLElement>('[data-role="upload-status"]');
+    const clr = this.el.querySelector<HTMLButtonElement>('[data-action="clear-upload"]');
+    if (st) st.textContent = this.uploadedDataset ? this.uploadedDataset.summary : 'No user photometry loaded';
+    if (clr) clr.style.display = this.uploadedDataset ? 'inline-block' : 'none';
+  }
+
+  private async installPcigale(): Promise<void> {
+    if (this.installBusy) return;
+    this.installBusy = true;
+    const btn = this.el.querySelector<HTMLButtonElement>('[data-action="install-env"]');
+    if (btn) btn.disabled = true;
+    const res = await triggerToolkitEnvInstall({
+      envGroup: null,
+      backendId: 'cigale',
+      onProgress: (line) => {
+        this.statusEl.textContent = `Installing pcigale: ${line.slice(0, 72)}`;
+      },
+    });
+    this.installBusy = false;
+    if (btn) btn.disabled = false;
+    if (res.ok) {
+      this.engineChecked = false;
+      this.opts.onNotify?.('Installed pcigale', 'Re-probing environment...');
+      await this.checkEngineStatus();
+    } else {
+      this.statusEl.textContent = `Install failed: ${res.error ?? 'Unknown error'}`;
+      this.renderEngineBadge();
+    }
+  }
+
+  private async runUpstreamCheck(): Promise<void> {
+    this.statusEl.textContent = 'Running upstream pcigale check...';
+    try {
+      const resp = await fetch(`${API_BASE}/api/toolkits/cigale/upstream`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          pcigale_ini: this.data?.pcigale_ini ?? '',
+          redshift: this.params.redshift,
+          uploaded_rows: this.uploadedDataset?.rows.slice(0, 250) ?? [],
+        }),
+      });
+      const out = (await resp.json()) as CigaleUpstreamResult;
+      if (resp.ok && out.ok && out.engine_mode === 'upstream') {
+        this.upstreamResult = out;
+        this.activeEngineMode = 'upstream';
+        this.renderEngineBadge();
+        this.statusEl.textContent = `Upstream pcigale v${out.version ?? ''}: ${String(out.summary?.pcigale_check ?? 'OK')}`;
+      } else {
+        this.activeEngineMode = 'analytical_preview';
+        this.renderEngineBadge();
+        this.statusEl.textContent = out.error ?? 'Upstream pcigale unavailable; Analytical Preview active';
+      }
+    } catch (err) {
+      this.activeEngineMode = 'analytical_preview';
+      this.renderEngineBadge();
+      this.statusEl.textContent = err instanceof Error ? err.message : 'Upstream pcigale request failed';
+    }
+  }
+
+  private exportJson(): void {
+    if (!this.data) return;
+    const prov = this.currentProvenance();
+    exportToolkitJson(
+      `cigale_${this.params.preset}_z${this.params.redshift.toFixed(2)}.json`,
+      {
+        toolkit: 'cigale',
+        engine_mode: prov.mode,
+        engine_label: prov.badgeText,
+        env_group: null,
+        upstream_version: this.upstreamResult?.version ?? this.engineStatus?.external_version ?? null,
+        uploaded_file: this.uploadedDataset?.filename ?? null,
+        uploaded_rows: this.uploadedDataset?.rowCount ?? 0,
+      },
+      this.params,
+      {
+        analytical_preview: this.data,
+        upstream: this.upstreamResult,
+      },
+    );
+    this.opts.onNotify?.('Exported CIGALE JSON', prov.badgeText);
+  }
+
+  private exportCsv(): void {
+    if (!this.data) return;
+    exportToolkitCsv(
+      `cigale_${this.params.preset}_photometry.csv`,
+      ['band', 'regime', 'lambda_obs_um', 'f_nu_mjy', 'ab_mag'],
+      this.data.photometry.map((b) => [b.band, b.regime, b.lambda_obs_um, b.f_nu_mjy, b.ab_mag]),
+    );
+    this.opts.onNotify?.('Exported CIGALE CSV', `${this.data.photometry.length} photometric bands`);
   }
 
   private async runModel(): Promise<void> {
@@ -812,6 +1001,8 @@ export class CigaleToolkitModal {
       const payload = (await resp.json()) as CigaleResponse;
       if (seq !== this.reqSeq || ctrl.signal.aborted || !this.openFlag) return;
       this.data = payload;
+      this.activeEngineMode = 'analytical_preview';
+      this.renderEngineBadge();
       this.renderResults();
       this.statusEl.textContent = `${payload.preset_label} (${payload.sed.length} grid points)`;
     } catch (err) {
