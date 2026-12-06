@@ -33,9 +33,9 @@ uniform float uPxAng, uAccW, uStarSat; uniform vec2 uLodC, uNear;
 uniform float uVolK, uVolGain, uStarFloor, uGasW; uniform vec2 uOccRange; uniform int uCompMode;
 uniform sampler3D uVel0, uVel1, uVel2; uniform vec3 uVelHave; uniform float uVelV; uniform int uVq; uniform vec2 uWWin;
 uniform sampler2D uTF; uniform int uTFOn, uTF2D, uTFW; uniform vec2 uTFWin; uniform float uShade, uGradMax, uGamma, uWRef;
-uniform sampler3D uEmisLut; uniform int uEmisOn; uniform vec2 uZRange, uEmisT, uEmisZ, uEmisNH, uEmisEps; uniform vec3 uEmisDim; uniform float uEmisDimZ;
+uniform sampler3D uMacro; uniform int uMacN;
 in vec3 vPos; out vec4 fragColor;
-const float LOG2_10 = 3.321928094887362, LOG10_CM_PER_KPC = 21.489350545189, EMIS_EPS_REF = -25.0, EMIS_LOG10_4PI_ARCSEC2 = 11.7280614585;
+const float LOG2_10 = 3.321928094887362, LOG10_CM_PER_KPC = 21.489350545189;
 
 float dec(float q, vec2 r) { return q < 0.5 ? 0.0 : exp2(LOG2_10 * (r.x + (q - 1.0) * (r.y - r.x) / 254.0)); }
 vec3 dec3(vec3 q, vec2 r) { return vec3(dec(q.r, r), dec(q.g, r), dec(q.b, r)); }
@@ -118,21 +118,6 @@ vec4 velAt(vec3 p, int l) {
   return vec4(-uVelV + (r.rgb - 1.0) * (2.0 * uVelV / 254.0), r.a); }
 vec4 velVal(vec3 p, int l) { vec4 v = velAt(p, l); float f = hv(uVelHave, l);
   if (f < 0.999) { int c = pick(uVelHave, p, l); v = mix(c >= 0 ? velAt(p, c) : vec4(0.0), v, f); } return v; }
-/* CLOUDY c17.03 emission mode: Z cube reuses uVel0..2 (RedFormat) while uVel is idle, and uEmisLut holds the 3D (T, Z, nH) line table */
-float zAt(vec3 p, int l) {
-  if (l == 0 && length(p) > uMask0) return 0.0;
-  float h = hl(l);
-  if (uExact == 1) return l == 0 ? exact1(uVel0, p, h, uZRange) : l == 1 ? exact1(uVel1, p, h, uZRange) : exact1(uVel2, p, h, uZRange);
-  return l == 0 ? fast1(uVel0, p, h, uZRange) : l == 1 ? fast1(uVel1, p, h, uZRange) : fast1(uVel2, p, h, uZRange); }
-float zVal(vec3 p, int l) { float v = zAt(p, l), f = hv(uVelHave, l);
-  if (f < 0.999) { int c = pick(uVelHave, p, l); v = mix(c >= 0 ? zAt(p, c) : 0.0, v, f); } return v; }
-float cloudyLogEps(float lognH, float logZ, float logT) {
-  vec3 uvw = (vec3(
-    clamp((logT - uEmisT.x) / max(uEmisT.y - uEmisT.x, 1e-6), 0.0, 1.0) * (uEmisDim.x - 1.0) + 0.5,
-    clamp((logZ - uEmisZ.x) / max(uEmisZ.y - uEmisZ.x, 1e-6), 0.0, 1.0) * (uEmisDim.y - 1.0) + 0.5,
-    clamp((lognH - uEmisNH.x) / max(uEmisNH.y - uEmisNH.x, 1e-6), 0.0, 1.0) * (uEmisDim.z - 1.0) + 0.5
-  )) / uEmisDim;
-  return mix(uEmisEps.x, uEmisEps.y, texture(uEmisLut, uvw).r); }
 /* the view of one sample (uVq 1 v_los, 2 v_r, 3 v_phi, 4 |v|, 5 σ_los: dot(v, d) here, its moment 2 along the ray at the end).
    Disk frame: ẑ = Lhat, d = the camera ray direction, so v_los > 0 moves away from the camera (redshift) */
 float velQ(vec3 v, vec3 p, vec3 d) {
@@ -149,14 +134,10 @@ float velQ(vec3 v, vec3 p, vec3 d) {
    gas reads as a steep gradient (a real boundary). */
 float qAt(vec3 t, int l) { return (l == 0 ? texture(uGas0, t).r : l == 1 ? texture(uGas1, t).r : texture(uGas2, t).r) * 255.0; }
 vec3 gradAt(vec3 p, int l) {
-  if (l == 0 && length(p) + 2.5 * hl(0) / uN > uMask0) return vec3(0.0);
   vec3 t = p / (2.0 * hl(l)) + 0.5; float e = 1.0 / uN, s = 0.5 * (uGasRange.y - uGasRange.x) / 254.0;
   s *= hl(1) / hl(l);
-  float qxp = qAt(t + vec3(e, 0.0, 0.0), l), qxm = qAt(t - vec3(e, 0.0, 0.0), l);
-  float qyp = qAt(t + vec3(0.0, e, 0.0), l), qym = qAt(t - vec3(0.0, e, 0.0), l);
-  float qzp = qAt(t + vec3(0.0, 0.0, e), l), qzm = qAt(t - vec3(0.0, 0.0, e), l);
-  if (min(min(min(qxp, qxm), min(qyp, qym)), min(qzp, qzm)) < 1.0) return vec3(0.0);
-  return s * vec3(qxp - qxm, qyp - qym, qzp - qzm); }
+  return s * vec3(qAt(t + vec3(e, 0.0, 0.0), l) - qAt(t - vec3(e, 0.0, 0.0), l), qAt(t + vec3(0.0, e, 0.0), l) - qAt(t - vec3(0.0, e, 0.0), l),
+                  qAt(t + vec3(0.0, 0.0, e), l) - qAt(t - vec3(0.0, 0.0, e), l)); }
 /* TF lookup at normalised value x and gradient magnitude gn (row 0 when the TF is 1D: all rows are equal) */
 vec4 tfAt(float x, float gn) { return texture(uTF, vec2((clamp(x, 0.0, 1.0) * 255.0 + 0.5) / 256.0, (clamp(gn, 0.0, 1.0) * 63.0 + 0.5) / 64.0)); }
 /* headlight shading: two-sided Lambert + a soft Blinn-Phong lobe (light = view = −d, so H = −d), normal = the gradient;
@@ -169,6 +150,22 @@ vec3 shadeTF(vec3 c, vec3 g, float gn, vec3 d) {
 
 vec2 slab(vec3 o, vec3 d, float h) { vec3 inv = 1.0 / d, a = (vec3(-h) - o) * inv, b = (vec3(h) - o) * inv;
   vec3 lo = min(a, b), hi = max(a, b); return vec2(max(max(lo.x, lo.y), lo.z), min(min(hi.x, hi.y), hi.z)); }
+/* t range of the r = uMask0 sphere along o + t d (x > y when missed). Outside the L1 box (segments 0 and 4) every layer
+   samples L0, which is zero beyond uMask0, so samples outside this range add exactly nothing */
+vec2 maskT(vec3 o, vec3 d) { float b = dot(o, d), q = b * b - dot(o, o) + uMask0 * uMask0;
+  return q > 0.0 ? vec2(-b - sqrt(q), -b + sqrt(q)) : vec2(1e30, -1e30); }
+/* empty-space skipping: uMacro holds, per 8³-texel macrocell of window slot l (z offset l * uMacN), R = the max gas code and
+   G = 255 where any star texel (colour or dust) is set, both dilated by one cell to cover the trilinear corners (macroMax).
+   Returns the ray's exit t from the macrocell around p when nothing there can contribute (the gas max, rounded up one
+   code, decodes below lfloor and there is no starlight), else -1 */
+float macroExit(vec3 o, vec3 d, vec3 p, int l, bool gasOff, bool starsOn, float lfloor) {
+  float h = hl(l), cw = 16.0 * h / uN; vec3 c = clamp(floor((p + h) / cw), 0.0, float(uMacN - 1)), lo = c * cw - h, hi = lo + cw;
+  vec2 m = texelFetch(uMacro, ivec3(c) + ivec3(0, 0, l * uMacN), 0).rg * 255.0;
+  bool gasEmpty = gasOff || m.r < 0.5 || uGasRange.x + m.r * (uGasRange.y - uGasRange.x) / 254.0 < lfloor - 1e-4;
+  bool starEmpty = !starsOn || m.g < 0.5;
+  if (!gasEmpty || !starEmpty) return -1.0;
+  vec3 a = (lo - o) / d, b = (hi - o) / d;
+  return min(min(max(a.x, b.x), max(a.y, b.y)), max(a.z, b.z)); }
 float hash(vec2 p, float f) { p = fract(p * vec2(0.1031, 0.1030) + f * 0.61803399); p += dot(p, p.yx + 33.33); return fract((p.x + p.y) * p.x); }
 vec3 lutc(float x) { return texture(uLut, vec2((clamp(x, 0.0, 1.0) * 255.0 + 0.5) / 256.0, 0.5)).rgb; }
 float asinhf(float x) { return log(x + sqrt(x * x + 1.0)); }
@@ -190,7 +187,6 @@ void main() {
   float dlen = length(dv);
   if (uOrtho != 1 && dlen < 1e-6) { fragColor = vec4(uBg, uAccW); return; }
   vec3 d = uOrtho == 1 ? normalize(uCamDir) : dv / max(dlen, 1e-6);
-  /* the mesh is the L0 box at every LOD window, so the ortho origin is set back from it by uBoxHalf, not the window's uHalf.x */
   if (uOrtho == 1) { o = vPos - d * (4.0 * uBoxHalf); }
   d = mix(d, vec3(1e-7), vec3(lessThan(abs(d), vec3(1e-7))));
   vec2 tb = slab(o, d, uHalf.x); float t0 = max(tb.x, 0.0), t1 = tb.y;
@@ -205,7 +201,6 @@ void main() {
   vec3 gHave = velMode ? min(uVelHave, uWHave) : uGasHave;
   bool gasOn = uGasMix > 0.0 && (gHave.x + gHave.y + gHave.z) > 0.0, starOn = uStarMix > 0.0 && (uStarHave.x + uStarHave.y + uStarHave.z) > 0.0;
   bool weighted = !velMode && uKind == 1 && uMode == 0;
-  bool emisMode = !velMode && uMode == 2;
   float num2 = 0.0, wspan = max(uWWin.y - uWWin.x, 1e-6);
   /* TF mode: volume mode of a scalar gas field with the transfer function uTF instead of the fixed ramp; tfW: the
      emissivity weight (uW*, e.g. n_H) scales the emitted colour by (w / 10^uWRef)^uGamma */
@@ -220,28 +215,39 @@ void main() {
   /* tune3: kappa = uVolK * opacity² per kpc (was 0.25 * opacity²), so the disk and the inner CGM reach mid-to-high LUT
      brightness at the default opacity; uVolGain scales the emitted colour */
   float span = max(uWin.y - uWin.x, 1e-6), kappa = uVolK * uOpacity * uOpacity;
-  int it = 0;
+  int it = 0; vec2 mk = maskT(o, d);
   for (int s = 0; s < 5; s++) {
     float ta = bp[s], tl = bp[s + 1] - ta; if (tl <= 1e-7 * uHalf.x) continue;
     vec3 pm = o + d * (ta + 0.5 * tl);
-    int lg = gasOn ? pick(gHave, pm, 3) : -1, lw = (weighted || tfW || emisMode) ? pick(uWHave, pm, 3) : -1, ls = starOn ? pick(uStarHave, pm, 3) : -1;
-    int lz = emisMode ? pick(uVelHave, pm, 3) : -1;
-    float fp = uPxAng * max(length(o), 1e-4 * uHalf.x), mg = 1.0, mw = 1.0, ms = 1.0; int cg = -1, cw = -1, cs = -1;
+    int lg = gasOn ? pick(gHave, pm, 3) : -1, lw = (weighted || tfW) ? pick(uWHave, pm, 3) : -1, ls = starOn ? pick(uStarHave, pm, 3) : -1;
+    float fp = uPxAng * max(length(pm - o), 1.0), mg = 1.0, mw = 1.0, ms = 1.0; int cg = -1, cw = -1, cs = -1;
     if (uOrtho == 1) fp = uPxAng;
-    float mz = 1.0; int cz = -1;
     lg = lodLevel(gHave, pm, lg, fp, uLodC.x, cg, mg); lw = lodLevel(uWHave, pm, lw, fp, uLodC.x, cw, mw);
-    lz = lodLevel(uVelHave, pm, lz, fp, uLodC.x, cz, mz);
     ls = lodLevel(uStarHave, pm, ls, fp, uLodC.y, cs, ms);
     bool doGas = lg >= 0 && !(uMode == 1 && A > 0.99);
     if (!doGas && ls < 0) continue;
     float dv = 1e9; if (lg >= 0) dv = min(dv, hl(lg)); if (ls >= 0) dv = min(dv, hl(ls));
     float dt = 2.0 * dv / uN / uSpv; int n = max(1, int(ceil(tl / dt))); float h = tl / float(n);
-    for (int k = 0; k < 4096; k++) {
+    /* L0-only segments march only the samples inside the mask sphere. Empty-space skipping (volume mode, scalar gas): the
+       segment reads one level per layer (no LOD blend, no fade), so samples in macrocells that cannot contribute are stepped
+       over on the same sample grid; both leave the image unchanged */
+    int k0 = 0;
+    if (s == 0 || s == 4) { if (mk.y <= ta || mk.x >= ta + tl) continue;
+      k0 = max(0, int(floor((mk.x - ta) / h - jit))); n = min(n, int(ceil((mk.y - ta) / h - jit)) + 1); }
+    int lm = lg >= 0 ? lg : ls; float lfloor = tfMode ? uTFWin.x : uWin.x;
+    /* macroExit decodes the max code as the highest value, so bound gas needs an increasing code-to-value map */
+    bool skipOk = uMacN > 0 && uMode == 1 && !velMode && lm >= 0 && cg < 0 && cs < 0
+      && (lg < 0 || (hv(gHave, lg) >= 0.999 && uGasRange.y > uGasRange.x))
+      && (ls < 0 || (ls == lm && hv(uStarHave, ls) >= 0.999));
+    for (int k = k0; k < 4096; k++) {
       if (k >= n || it >= 4096) break; it++;
       float tk = ta + (float(k) + jit) * h; vec3 p = o + d * tk;
+      if (skipOk) { float te = macroExit(o, d, p, lm, lg < 0 || A > 0.99, ls >= 0, lfloor);
+        if (te > tk) { k = max(k, int(floor((te - ta) / h - jit))); continue; } }
       /* tune2 near fade: material closer to the camera than uNear.x is left out, fading in by uNear.y, so cells right in
          front of the lens no longer swell into out-of-focus discs when the camera is inside the halo */
-      float hw = h * smoothstep(uNear.x, uNear.y, tk); if (hw <= 0.0) continue;
+      float nearF = uNear.y > uNear.x ? smoothstep(uNear.x, uNear.y, tk) : 1.0;
+      float hw = h * nearF; if (hw <= 0.0) continue;
       if (velMode && lg >= 0 && !(uMode == 1 && A > 0.99)) {
         /* vel3d: weight w (density) and the premultiplied velocity at p, mixed with the coarser level like the gas */
         float w = wVal(p, lg); vec4 m = velVal(p, lg); if (cg >= 0) { w = mix(wVal(p, cg), w, mg); m = mix(velVal(p, cg), m, mg); }
@@ -256,19 +262,6 @@ void main() {
         if (uMode == 0) {
           if (weighted) { float w = lw >= 0 ? wVal(p, lw) : 0.0; if (lw >= 0 && cw >= 0) w = mix(wVal(p, cw), w, mw); num += w * v * hw; den += w * hw; }
           else sumG += v * hw;
-        } else if (emisMode) {
-          if (uEmisOn == 1 && v > 0.0 && lw >= 0) {
-            float tv = wVal(p, lw); if (cw >= 0) tv = mix(wVal(p, cw), tv, mw);
-            if (tv > 0.0) {
-              float zv = lz >= 0 ? zVal(p, lz) : 0.0; if (lz >= 0 && cz >= 0) zv = mix(zVal(p, cz), zv, mz);
-              float lognH = log2(v) / LOG2_10, logT = log2(tv) / LOG2_10, logZ = zv > 0.0 ? log2(zv) / LOG2_10 : 0.0;
-              float logEps = cloudyLogEps(lognH, logZ, logT);
-              sumG += exp2(LOG2_10 * (logEps - EMIS_EPS_REF)) * hw;
-            }
-          } else if (uEmisOn == 0) {
-            float w = lw >= 0 ? wVal(p, lw) : v; if (lw >= 0 && cw >= 0) w = mix(wVal(p, cw), w, mw);
-            sumG += w * v * hw;
-          }
         } else if (tfMode) {
           /* THOR: C = ∫ c μ exp(−∫ μ) ds, front to back. Per step μ = kappa alpha_TF (kappa = uVolK opacity² per kpc,
              as the ramp's kappa x²), opacity a = 1 − exp(−μ h) (= μ h for thin steps), emission (1 − A) a c W with W the
@@ -308,9 +301,7 @@ void main() {
       float lc = den > 0.0 ? log2(den) / LOG2_10 + LOG10_CM_PER_KPC : -1e30;
       gas = mix(uBg, lutc((qv - uWin.x) / span), smoothstep(uWWin.x - max(uFadeDex, 1e-3), uWWin.x, lc));
     } else {
-      float lv = weighted ? (den > 0.0 && num > 0.0 ? log2(num / den) / LOG2_10 : -1e30)
-        : (emisMode && uEmisOn == 1) ? (sumG > 0.0 ? EMIS_EPS_REF + log2(sumG) / LOG2_10 + LOG10_CM_PER_KPC - EMIS_LOG10_4PI_ARCSEC2 - uEmisDimZ : -1e30)
-        : (sumG > 0.0 ? log2(sumG) / LOG2_10 + LOG10_CM_PER_KPC : -1e30);
+      float lv = weighted ? (den > 0.0 && num > 0.0 ? log2(num / den) / LOG2_10 : -1e30) : (sumG > 0.0 ? log2(sumG) / LOG2_10 + LOG10_CM_PER_KPC : -1e30);
       float x = (lv - uWin.x) / span;
       /* tune1: columns below the window fade from LUT(0) into the background over uFadeDex dex (soft floor), so
          empty / masked regions (Σ = 0) leave no silhouette and sparse regions have no hard staircase edge */
@@ -318,7 +309,7 @@ void main() {
     }
     /* tune1: a vignette at the limb of the r = uMask0 sphere (rays whose closest approach to the centre is within the
        outer 25 %; tune2: was 15 %), so wide views show no hard disc edge where the L0 mask cuts the CGM; columns are not changed */
-    if (gHave.x > 0.0) { float bimp = length(cross(o, d)); gas = mix(uBg, gas, 1.0 - smoothstep(0.75 * uMask0, uMask0, bimp)); }
+    if (gHave.x > 0.0 && uMask0 > 0.0) { float bimp = length(cross(o, d)); gas = mix(uBg, gas, 1.0 - smoothstep(0.75 * uMask0, uMask0, bimp)); }
   } else gas = uBg;                  /* gas layer off or not resident yet: stars over the background */
   vec3 star = starOn ? uStarMix * lupton(sumS) : vec3(0.0);
   /* tune3: the faint stellar envelope fades out below a floor of its max channel (uStarFloor .. 3 uStarFloor), so it no
@@ -331,6 +322,7 @@ void main() {
   /* tune2: the gas layer is mixed toward the background (was: scaled toward black), so an empty column inside the
      box is exactly uBg and the box silhouette no longer shows as a darker hexagon */
   float sm = max(star.r, max(star.g, star.b)), occ = uStarOcc * smoothstep(uOccRange.x, uOccRange.y, sm);
+  bool lightBg = dot(uBg, vec3(0.299, 0.587, 0.114)) > 0.5;
   if (uCompMode == 1) {
     /* tune3 composite: bright starlight attenuates the gas layer toward the background (occ), then the stars screen over
        it. No hue replacement, so the faint stellar envelope adds light over the gas instead of tinting it olive, and the
@@ -338,7 +330,7 @@ void main() {
     /* fix-ui V1: uGasW (< 1 in close views, from the viewer) lowers the gas layer under the stars, so a near-white gas
        disk at the top of the LUT leaves the screen blend room for the stellar colours */
     vec3 g = mix(uBg, gas, gm * (starOn ? uGasW : 1.0) * (1.0 - occ));
-    fragColor = vec4(1.0 - (1.0 - g) * (1.0 - star), uAccW);
+    fragColor = vec4(lightBg ? mix(g, star, clamp(sm, 0.0, 1.0)) : (1.0 - (1.0 - g) * (1.0 - star)), uAccW);
     /* #1436: occlusion changes the hue under the stars, never the brightness. The occluded composite is scaled up to the
        Rec. 601 luma of the plain screen of the un-occluded gas layer (recovered from g: occ only scales g - uBg), which is
        monotonic in the starlight, so the isophote where occ ramps up no longer shows as a dark shell around every
@@ -348,12 +340,58 @@ void main() {
       float l = dot(fragColor.rgb, vec3(0.299, 0.587, 0.114)), l0 = dot(c0, vec3(0.299, 0.587, 0.114));
       if (l0 > l && l > 1e-6) fragColor.rgb *= min(l0 / l, 1.0 / max(fragColor.r, max(fragColor.g, fragColor.b))); }
   } else {
-    vec3 base = 1.0 - (1.0 - mix(uBg, gas, gm)) * (1.0 - star);
+    vec3 g0 = mix(uBg, gas, gm);
+    vec3 base = lightBg ? mix(g0, star, clamp(sm, 0.0, 1.0)) : (1.0 - (1.0 - g0) * (1.0 - star));
     vec3 tint = star / max(sm, 1e-4) * max(sm, 0.7 * max(base.r, max(base.g, base.b)));
     /* tune2: alpha = uAccW, the running-mean weight of this refine frame (1 for a single frame) */
     fragColor = vec4(mix(base, tint, occ), uAccW);
   }
 }`;
+
+/* Macrocell maxima of one cube (n³ texels of c = 1 or 4 bytes, x fastest) for macroExit: per B³ block the max code (c = 1)
+   or 255 where any star texel has colour or real dust (c = 4: rgb > 0 or 0 < a < 255; a = 255 is the no-dust sentinel,
+   handled in the shader), then dilated by one block, since a sample's trilinear corners reach one texel past its block */
+export function macroMax(d, n, c = 1, B = 8) {
+  if (B & (B - 1)) throw new Error("macroMax: B must be a power of two");
+  const sh = 31 - Math.clz32(B), M = Math.ceil(n / B), raw = new Uint8Array(M * M * M), out = new Uint8Array(M * M * M);
+  for (let z = 0, i = 0; z < n; z++) for (let y = 0; y < n; y++) {
+    const row = ((z >> sh) * M + (y >> sh)) * M;
+    if (c === 1) for (let x = 0; x < n; x++, i++) { const v = d[i], k = row + (x >> sh); if (v > raw[k]) raw[k] = v; }
+    else for (let x = 0; x < n; x++, i += 4) if (d[i] | d[i + 1] | d[i + 2] || (d[i + 3] > 0 && d[i + 3] < 255)) raw[row + (x >> sh)] = 255;
+  }
+  for (let z = 0; z < M; z++) for (let y = 0; y < M; y++) for (let x = 0; x < M; x++) {
+    let m = 0;
+    for (let zz = Math.max(0, z - 1); zz <= Math.min(M - 1, z + 1); zz++) for (let yy = Math.max(0, y - 1); yy <= Math.min(M - 1, y + 1); yy++)
+      for (let xx = Math.max(0, x - 1); xx <= Math.min(M - 1, x + 1); xx++) { const v = raw[(zz * M + yy) * M + xx]; if (v > m) m = v; }
+    out[(z * M + y) * M + x] = m;
+  }
+  return out;
+}
+/* RG bytes of the uMacro texture (M × M × 3M, slot l at z offset l M) from the macroMax arrays of the 3 gas and star slots;
+   a missing array means "unknown" and is filled with 255, so nothing is skipped there */
+export function packMacro(gas, stars, M) {
+  const S = M * M * M, out = new Uint8Array(2 * 3 * S);
+  for (let l = 0; l < 3; l++) for (let i = 0; i < S; i++) {
+    out[2 * (l * S + i)] = gas[l] ? gas[l][i] : 255; out[2 * (l * S + i) + 1] = stars[l] ? stars[l][i] : 255; }
+  return out;
+}
+
+/* Levels bound to the three shader slots (uHalf.x > uHalf.y > uHalf.z, nested boxes) at sliding-window index winIdx
+   (0..2), prefix "L" (gas) or "S" (stars). Volume mode slides all three. A column (integral or emission mode) is a sum
+   along the whole ray, so slot 0 stays L0/S0 (with the r_mask sphere) and only the two inner slots slide: the column
+   of a pixel then does not change with zoom, and the finest levels still sharpen the view. */
+export function lodWindow(winIdx, column, prefix = "L") {
+  const all = [0, 1, 2, 3, 4].map(i => prefix + i);
+  return column && winIdx > 0 ? [all[0], ...all.slice(winIdx + 1, winIdx + 3)] : all.slice(winIdx, winIdx + 3);
+}
+
+/* Shader patch chain in which every target must exist: a replace that silently matches nothing would drop a
+   declaration and blank the 3D view. strictPatch(src).replace(a, b)...src */
+export function strictPatch(src) {
+  return {src, replace(a, b) {
+    if (!src.includes(a)) throw new Error(`raymarch.js patch target missing: ${String(a).slice(0, 80)}`);
+    return strictPatch(src.replace(a, b)); }};
+}
 
 /* opts: {n} (cube size, default 256). Every sampler starts bound to an empty 1³ texture; the viewer binds levels. */
 export function makeMaterial(T, opts = {}) {
@@ -370,7 +408,7 @@ export function makeMaterial(T, opts = {}) {
     uHalf: u(V3(400, 100, 25)), uBoxHalf: u(400), uN: u(opts.n || 256),
     uGasHave: u(V3(0, 0, 0)), uWHave: u(V3(0, 0, 0)), uStarHave: u(V3(0, 0, 0)),
     uGasRange: u(V2(0, 1)), uWRange: u(V2(0, 1)), uStarRange0: u(V2(0, 1)), uStarRange1: u(V2(0, 1)), uStarRange2: u(V2(0, 1)),
-    uMask0: u(400), uCamDisk: u(V3(0, 0, 1000)), uDepthBounds: u(V2(0, 1)), uOrtho: u(0), uCamDir: u(V3(0, 0, -1)), uMode: u(0), uKind: u(0), uWin: u(V2(0, 1)), uLut: u(lutTex),
+    uMask0: u(400), uRedshift: u(0.0), uCamDisk: u(V3(0, 0, 1000)), uDepthBounds: u(V2(0, 1)), uOrtho: u(0), uCamDir: u(V3(0, 0, -1)), uMode: u(0), uKind: u(0), uWin: u(V2(0, 1)), uLut: u(lutTex),
     uOpacity: u(0.5), uSpv: u(1.0), uExact: u(1), uFrame: u(0),
     uGasMix: u(1.0), uStarMix: u(0.0), uStarQ: u(8.0), uStarS0: u(10 ** (0.4 * (36.57212566588 - 21.5))), uStarBal: u(V3(1, 1, 1)),
     uBg: u(V3(5 / 255, 7 / 255, 11 / 255)),
@@ -382,7 +420,9 @@ export function makeMaterial(T, opts = {}) {
     uVel0: u(e4), uVel1: u(e4), uVel2: u(e4), uVelHave: u(V3(0, 0, 0)), uVelV: u(1), uVq: u(0), uWWin: u(V2(0, 1)),
     /* TF volume mode (tf.js; the 14th texture unit): off by default, so every other mode is unchanged */
     uTF: u(tfTex), uTFOn: u(0), uTFWin: u(V2(0, 1)), uTF2D: u(0), uShade: u(0), uGradMax: u(0.5), uTFW: u(0), uGamma: u(0), uWRef: u(0),
-    /* CLOUDY c17.03 line emissivity LUT (15th texture unit): active only when uMode == 2 and uEmisOn == 1 */
+    /* empty-space skipping (the 15th texture unit): uMacN = macrocells per axis of the bound packMacro texture, 0 = off */
+    uMacro: u(e1), uMacN: u(0),
+    /* CLOUDY c17.03 line emissivity LUT (used when applyEmissionMode(..., "cloudy") is enabled) */
     uEmisLut: u(e1), uEmisOn: u(0), uZRange: u(V2(-3, 1)), uEmisT: u(V2(3, 9)), uEmisZ: u(V2(-3, 1)),
     uEmisNH: u(V2(-7, 4)), uEmisDim: u(V3(61, 6, 56)), uEmisEps: u(V2(-48, -12)), uEmisDimZ: u(0)};
   const mat = new T.ShaderMaterial({glslVersion: T.GLSL3, vertexShader: VERT, fragmentShader: FRAG, uniforms,
@@ -452,7 +492,7 @@ void main() {
   if (s1.x >= s1.y) s1 = vec2(t1); if (s2.x >= s2.y) s2 = vec2(clamp(s1.x, t0, t1));
   float bp[6]; bp[0] = ga; bp[1] = clamp(s1.x, ga, gb); bp[2] = clamp(s2.x, bp[1], gb); bp[3] = clamp(s2.y, bp[2], gb); bp[4] = clamp(s1.y, bp[3], gb); bp[5] = gb;
   float jit = fract(52.9829189 * fract(dot(gl_FragCoord.xy + 5.588238 * float(uFrame & 63), vec2(0.06711056, 0.00583715))));
-  vec3 C = vec3(0.0); float A = 0.0, kappa = uVolK * uOpacity * uOpacity; int it = 0;
+  vec3 C = vec3(0.0); float A = 0.0, kappa = uVolK * uOpacity * uOpacity; int it = 0; vec2 mk = maskT(o, d);
   for (int s = 0; s < 5; s++) {
     float ta = bp[s], tl = bp[s + 1] - ta; if (tl <= 1e-5 || A > 0.99) continue;
     vec3 pm = o + d * (ta + 0.5 * tl);
@@ -461,10 +501,14 @@ void main() {
     lg = lodLevel(gHave, pm, lg, fp, uLodC.x, cg, mg); lw = lodLevel(uWHave, pm, lw, fp, uLodC.x, cw, mw);
     if (lg < 0) continue;
     float dt = 2.0 * hl(lg) / uN / uSpv; int n = max(1, int(ceil(tl / dt))); float h = tl / float(n);
-    for (int k = 0; k < 4096; k++) {
+    int k0 = 0;     /* L0-only segments: only the samples inside the mask sphere (as in main) */
+    if (s == 0 || s == 4) { if (mk.y <= ta || mk.x >= ta + tl) continue;
+      k0 = max(0, int(floor((mk.x - ta) / h - jit))); n = min(n, int(ceil((mk.y - ta) / h - jit)) + 1); }
+    for (int k = k0; k < 4096; k++) {
       if (k >= n || it >= 4096 || A > 0.99) break; it++;
       float tk = ta + (float(k) + jit) * h; vec3 p = o + d * tk;
-      float hw = h * smoothstep(uNear.x, uNear.y, tk) * (1.0 - capF(p)); if (hw <= 0.0) continue;
+      float nearF = uNear.y > uNear.x ? smoothstep(uNear.x, uNear.y, tk) : 1.0;
+      float hw = h * nearF * (1.0 - capF(p)); if (hw <= 0.0) continue;
       float fogw = (uFog.y > uFog.x ? 1.0 - smoothstep(uFog.x, uFog.y, tk) : 1.0) * focW(p);
       if (velMode) {
         float w = wVal(p, lg); vec4 m = velVal(p, lg); if (cg >= 0) { w = mix(wVal(p, cg), w, mg); m = mix(velVal(p, cg), m, mg); }
@@ -512,4 +556,107 @@ export function makeStoryMaterial(T, opts = {}) {
     blendSrcAlpha: T.ConstantAlphaFactor, blendDstAlpha: T.OneMinusConstantAlphaFactor});
   mat.blendAlpha = 1;
   return {...base, material: mat};
+}
+
+export function applyEmissionMode(frag, style = "offset") {
+  let p = strictPatch(frag)
+    .replace("bool weighted = !velMode && uKind == 1 && uMode == 0;",
+      "bool weighted = !velMode && uKind == 1 && uMode == 0;\n  bool emisMode = !velMode && uMode == 2;");
+  if (style === "cloudy") {
+    return p
+      .replace("uniform int uMacN;",
+        "uniform int uMacN;\nuniform sampler3D uEmisLut; uniform int uEmisOn; uniform vec2 uZRange, uEmisT, uEmisZ, uEmisNH, uEmisEps; uniform vec3 uEmisDim; uniform float uEmisDimZ;")
+      .replace("const float LOG2_10 = 3.321928094887362, LOG10_CM_PER_KPC = 21.489350545189;",
+        "const float LOG2_10 = 3.321928094887362, LOG10_CM_PER_KPC = 21.489350545189, EMIS_EPS_REF = -25.0, EMIS_LOG10_4PI_ARCSEC2 = 11.7280614585;")
+      .replace("float velQ(vec3 v, vec3 p, vec3 d) {",
+        `/* CLOUDY c17.03 emission mode: Z cube reuses uVel0..2 (RedFormat) while uVel is idle, and uEmisLut holds the 3D (T, Z, nH) line table */
+float zAt(vec3 p, int l) {
+  if (l == 0 && length(p) > uMask0) return 0.0;
+  float h = hl(l);
+  if (uExact == 1) return l == 0 ? exact1(uVel0, p, h, uZRange) : l == 1 ? exact1(uVel1, p, h, uZRange) : exact1(uVel2, p, h, uZRange);
+  return l == 0 ? fast1(uVel0, p, h, uZRange) : l == 1 ? fast1(uVel1, p, h, uZRange) : fast1(uVel2, p, h, uZRange); }
+float zVal(vec3 p, int l) { float v = zAt(p, l), f = hv(uVelHave, l);
+  if (f < 0.999) { int c = pick(uVelHave, p, l); v = mix(c >= 0 ? zAt(p, c) : 0.0, v, f); } return v; }
+float cloudyLogEps(float lognH, float logZ, float logT) {
+  vec3 uvw = (vec3(
+    clamp((logT - uEmisT.x) / max(uEmisT.y - uEmisT.x, 1e-6), 0.0, 1.0) * (uEmisDim.x - 1.0) + 0.5,
+    clamp((logZ - uEmisZ.x) / max(uEmisZ.y - uEmisZ.x, 1e-6), 0.0, 1.0) * (uEmisDim.y - 1.0) + 0.5,
+    clamp((lognH - uEmisNH.x) / max(uEmisNH.y - uEmisNH.x, 1e-6), 0.0, 1.0) * (uEmisDim.z - 1.0) + 0.5
+  )) / uEmisDim;
+  return mix(uEmisEps.x, uEmisEps.y, texture(uEmisLut, uvw).r); }
+float velQ(vec3 v, vec3 p, vec3 d) {`)
+      .replace("int lg = gasOn ? pick(gHave, pm, 3) : -1, lw = (weighted || tfW) ? pick(uWHave, pm, 3) : -1, ls = starOn ? pick(uStarHave, pm, 3) : -1;",
+        "int lg = gasOn ? pick(gHave, pm, 3) : -1, lw = (weighted || tfW || emisMode) ? pick(uWHave, pm, 3) : -1, ls = starOn ? pick(uStarHave, pm, 3) : -1;\n    int lz = emisMode ? pick(uVelHave, pm, 3) : -1;")
+      .replace("float fp = uPxAng * max(length(pm - o), 1.0), mg = 1.0, mw = 1.0, ms = 1.0;",
+        "float fp = uPxAng * max(length(o), 1e-4 * uHalf.x), mg = 1.0, mw = 1.0, ms = 1.0;")
+      .replace("if (uOrtho == 1) fp = uPxAng;\n    lg = lodLevel(gHave, pm, lg, fp, uLodC.x, cg, mg); lw = lodLevel(uWHave, pm, lw, fp, uLodC.x, cw, mw);",
+        "if (uOrtho == 1) fp = uPxAng;\n    float mz = 1.0; int cz = -1;\n    lg = lodLevel(gHave, pm, lg, fp, uLodC.x, cg, mg); lw = lodLevel(uWHave, pm, lw, fp, uLodC.x, cw, mw);\n    lz = lodLevel(uVelHave, pm, lz, fp, uLodC.x, cz, mz);")
+      .replace(
+        `        if (uMode == 0) {
+          if (weighted) { float w = lw >= 0 ? wVal(p, lw) : 0.0; if (lw >= 0 && cw >= 0) w = mix(wVal(p, cw), w, mw); num += w * v * hw; den += w * hw; }
+          else sumG += v * hw;
+        } else if (tfMode) {`,
+        `        if (uMode == 0) {
+          if (weighted) { float w = lw >= 0 ? wVal(p, lw) : 0.0; if (lw >= 0 && cw >= 0) w = mix(wVal(p, cw), w, mw); num += w * v * hw; den += w * hw; }
+          else sumG += v * hw;
+        } else if (emisMode) {
+          if (uEmisOn == 1 && v > 0.0 && lw >= 0) {
+            float tv = wVal(p, lw); if (cw >= 0) tv = mix(wVal(p, cw), tv, mw);
+            if (tv > 0.0) {
+              float zv = lz >= 0 ? zVal(p, lz) : 0.0; if (lz >= 0 && cz >= 0) zv = mix(zVal(p, cz), zv, mz);
+              float lognH = log2(v) / LOG2_10, logT = log2(tv) / LOG2_10, logZ = zv > 0.0 ? log2(zv) / LOG2_10 : 0.0;
+              float logEps = cloudyLogEps(lognH, logZ, logT);
+              sumG += exp2(LOG2_10 * (logEps - EMIS_EPS_REF)) * hw;
+            }
+          } else if (uEmisOn == 0) {
+            float w = lw >= 0 ? wVal(p, lw) : v; if (lw >= 0 && cw >= 0) w = mix(wVal(p, cw), w, mw);
+            sumG += w * v * hw;
+          }
+        } else if (tfMode) {`)
+      .replace(
+        "float lv = weighted ? (den > 0.0 && num > 0.0 ? log2(num / den) / LOG2_10 : -1e30) : (sumG > 0.0 ? log2(sumG) / LOG2_10 + LOG10_CM_PER_KPC : -1e30);",
+        `float lv = weighted ? (den > 0.0 && num > 0.0 ? log2(num / den) / LOG2_10 : -1e30)
+        : (emisMode && uEmisOn == 1) ? (sumG > 0.0 ? EMIS_EPS_REF + log2(sumG) / LOG2_10 + LOG10_CM_PER_KPC - EMIS_LOG10_4PI_ARCSEC2 - uEmisDimZ : -1e30)
+        : (sumG > 0.0 ? log2(sumG) / LOG2_10 + LOG10_CM_PER_KPC : -1e30);`).src;
+  }
+  if (style === "shift") {
+    return p
+      .replace("uniform int uMode, uKind;", "uniform int uMode, uKind; uniform float uRedshift;")
+      .replace("const float LOG2_10 = 3.321928094887362, LOG10_CM_PER_KPC = 21.489350545189;",
+        "const float LOG2_10 = 3.321928094887362, LOG10_CM_PER_KPC = 21.489350545189, EPS_REF = -25.0, LOG10_4PI_ARCSEC2 = 11.7280614585;")
+      .replace("if (uMode == 0) { float ww = w * hw; num += ww * qv; num2 += ww * qv * qv; den += ww; }",
+        "if (uMode == 0 || uMode == 2) { float ww = (uMode == 2 ? w * w : w) * hw; num += ww * qv; num2 += ww * qv * qv; den += ww; sumG += w * hw; }")
+      .replace("float lc = den > 0.0 ? log2(den) / LOG2_10 + LOG10_CM_PER_KPC : -1e30;",
+        "float colW = uMode == 2 ? sumG : den;\n      float lc = colW > 0.0 ? log2(colW) / LOG2_10 + LOG10_CM_PER_KPC : -1e30;")
+      .replace(
+        `        if (uMode == 0) {
+          if (weighted) { float w = lw >= 0 ? wVal(p, lw) : 0.0; if (lw >= 0 && cw >= 0) w = mix(wVal(p, cw), w, mw); num += w * v * hw; den += w * hw; }
+          else sumG += v * hw;
+        } else if (tfMode) {`,
+        `        if (uMode == 0) {
+          if (weighted) { float w = lw >= 0 ? wVal(p, lw) : 0.0; if (lw >= 0 && cw >= 0) w = mix(wVal(p, cw), w, mw); num += w * v * hw; den += w * hw; }
+          else sumG += v * hw;
+        } else if (emisMode) {
+          sumG += v * hw;
+        } else if (tfMode) {`)
+      .replace(
+        "float lv = weighted ? (den > 0.0 && num > 0.0 ? log2(num / den) / LOG2_10 : -1e30) : (sumG > 0.0 ? log2(sumG) / LOG2_10 + LOG10_CM_PER_KPC : -1e30);",
+        "float lv = emisMode ? (sumG > 0.0 ? EPS_REF + log2(sumG) / LOG2_10 + LOG10_CM_PER_KPC - LOG10_4PI_ARCSEC2 - 4.0 * log2(1.0 + max(uRedshift, 0.0)) / LOG2_10 : -1e30) : weighted ? (den > 0.0 && num > 0.0 ? log2(num / den) / LOG2_10 : -1e30) : (sumG > 0.0 ? log2(sumG) / LOG2_10 + LOG10_CM_PER_KPC : -1e30);").src;
+  }
+  return p
+    .replace("uniform int uMode, uKind;", "uniform int uMode, uKind; uniform float uEmisOffset;")
+    .replace(
+      `        if (uMode == 0) {
+          if (weighted) { float w = lw >= 0 ? wVal(p, lw) : 0.0; if (lw >= 0 && cw >= 0) w = mix(wVal(p, cw), w, mw); num += w * v * hw; den += w * hw; }
+          else sumG += v * hw;
+        } else if (tfMode) {`,
+      `        if (uMode == 0) {
+          if (weighted) { float w = lw >= 0 ? wVal(p, lw) : 0.0; if (lw >= 0 && cw >= 0) w = mix(wVal(p, cw), w, mw); num += w * v * hw; den += w * hw; }
+          else sumG += v * hw;
+        } else if (emisMode) {
+          sumG += v * hw;
+        } else if (tfMode) {`)
+    .replace(
+      "float lv = weighted ? (den > 0.0 && num > 0.0 ? log2(num / den) / LOG2_10 : -1e30) : (sumG > 0.0 ? log2(sumG) / LOG2_10 + LOG10_CM_PER_KPC : -1e30);",
+      "float lv = emisMode ? (sumG > 0.0 ? log2(sumG) / LOG2_10 + uEmisOffset : -1e30) : weighted ? (den > 0.0 && num > 0.0 ? log2(num / den) / LOG2_10 : -1e30) : (sumG > 0.0 ? log2(sumG) / LOG2_10 + LOG10_CM_PER_KPC : -1e30);").src;
 }
