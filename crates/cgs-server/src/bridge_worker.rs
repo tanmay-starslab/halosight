@@ -139,6 +139,7 @@ impl BridgeWorker {
     pub fn spawn(bridge_script: &Path, max_idle_rss_mb: Option<f64>) -> Result<Self, String> {
         let python = resolve_python_executable();
         let mut cmd = Command::new(&python);
+        crate::security::prepare_isolated_std_subprocess(&mut cmd);
         cmd.arg(bridge_script).arg("--bridge-worker");
         if let Some(mb) = max_idle_rss_mb {
             cmd.arg("--max-idle-rss-mb").arg(format!("{mb}"));
@@ -422,6 +423,7 @@ impl BridgeWorker {
 
 impl Drop for BridgeWorker {
     fn drop(&mut self) {
+        crate::security::kill_process_group(self.pid);
         if let Ok(mut child) = self.child.lock() {
             let _ = child.kill();
             let _ = child.wait();

@@ -703,6 +703,194 @@ export const AI_PROVIDER_DEFAULTS: Record<AiProviderId, AiProviderDefaults> = {
   },
 };
 
+export type AiTokenParam = 'max_tokens' | 'max_completion_tokens' | 'maxOutputTokens';
+
+export interface AiModelCapabilities {
+  supportsEffort: boolean;
+  /** Fixed temperature required by the model (e.g. 1), or null when user-configurable. */
+  fixedTemperature: number | null;
+  tokenParam: AiTokenParam;
+}
+
+/**
+ * Per-model capability table for presets in `AI_PROVIDER_DEFAULTS`.
+ * Kept next to `AI_PROVIDER_DEFAULTS` so UI gating and request builders share one source of truth.
+ */
+export const AI_MODEL_CAPABILITIES: Readonly<Record<string, AiModelCapabilities>> = {
+  // Anthropic
+  'claude-sonnet-4-20250514': {
+    supportsEffort: true,
+    fixedTemperature: 1,
+    tokenParam: 'max_tokens',
+  },
+  'claude-opus-4-20250514': {
+    supportsEffort: true,
+    fixedTemperature: 1,
+    tokenParam: 'max_tokens',
+  },
+  'claude-3-7-sonnet-20250219': {
+    supportsEffort: true,
+    fixedTemperature: 1,
+    tokenParam: 'max_tokens',
+  },
+  'claude-3-5-haiku-20241022': {
+    supportsEffort: false,
+    fixedTemperature: null,
+    tokenParam: 'max_tokens',
+  },
+  // OpenAI
+  'gpt-4.1': {
+    supportsEffort: false,
+    fixedTemperature: null,
+    tokenParam: 'max_tokens',
+  },
+  'gpt-4.1-mini': {
+    supportsEffort: false,
+    fixedTemperature: null,
+    tokenParam: 'max_tokens',
+  },
+  'o4-mini': {
+    supportsEffort: true,
+    fixedTemperature: 1,
+    tokenParam: 'max_completion_tokens',
+  },
+  o3: {
+    supportsEffort: true,
+    fixedTemperature: 1,
+    tokenParam: 'max_completion_tokens',
+  },
+  // Google Gemini
+  'gemini-2.5-pro': {
+    supportsEffort: true,
+    fixedTemperature: null,
+    tokenParam: 'maxOutputTokens',
+  },
+  'gemini-2.5-flash': {
+    supportsEffort: true,
+    fixedTemperature: null,
+    tokenParam: 'maxOutputTokens',
+  },
+  'gemini-2.0-flash': {
+    supportsEffort: false,
+    fixedTemperature: null,
+    tokenParam: 'maxOutputTokens',
+  },
+  // OpenRouter
+  'anthropic/claude-sonnet-4': {
+    supportsEffort: true,
+    fixedTemperature: 1,
+    tokenParam: 'max_tokens',
+  },
+  'openai/gpt-4.1': {
+    supportsEffort: false,
+    fixedTemperature: null,
+    tokenParam: 'max_tokens',
+  },
+  'google/gemini-2.5-pro': {
+    supportsEffort: true,
+    fixedTemperature: null,
+    tokenParam: 'max_tokens',
+  },
+  'deepseek/deepseek-r1': {
+    supportsEffort: true,
+    fixedTemperature: null,
+    tokenParam: 'max_tokens',
+  },
+  // Ollama
+  'llama3.1:8b': {
+    supportsEffort: false,
+    fixedTemperature: null,
+    tokenParam: 'max_tokens',
+  },
+  'qwen2.5:14b': {
+    supportsEffort: false,
+    fixedTemperature: null,
+    tokenParam: 'max_tokens',
+  },
+  'deepseek-r1:14b': {
+    supportsEffort: true,
+    fixedTemperature: null,
+    tokenParam: 'max_tokens',
+  },
+  'mistral-nemo:12b': {
+    supportsEffort: false,
+    fixedTemperature: null,
+    tokenParam: 'max_tokens',
+  },
+};
+
+/**
+ * Resolve model capabilities from `AI_MODEL_CAPABILITIES` with family-prefix fallback
+ * for custom model IDs.
+ */
+export function getAiModelCapabilities(
+  provider: string,
+  modelId: string,
+): AiModelCapabilities {
+  const normProvider = provider.trim().toLowerCase();
+  const normModel = modelId.trim().toLowerCase();
+  const defaultTokenParam: AiTokenParam =
+    normProvider === 'gemini' ? 'maxOutputTokens' : 'max_tokens';
+
+  const exact = AI_MODEL_CAPABILITIES[normModel];
+  if (exact) {
+    return {
+      ...exact,
+      tokenParam:
+        normProvider === 'openrouter'
+          ? 'max_tokens'
+          : normProvider === 'gemini'
+            ? 'maxOutputTokens'
+            : exact.tokenParam,
+    };
+  }
+
+  const slashIdx = normModel.indexOf('/');
+  const baseModel = slashIdx >= 0 ? normModel.slice(slashIdx + 1) : normModel;
+
+  if (/^o1-(mini|preview)(?:$|-)/.test(baseModel)) {
+    return {
+      supportsEffort: false,
+      fixedTemperature: 1,
+      tokenParam: normProvider === 'openrouter' ? 'max_tokens' : 'max_completion_tokens',
+    };
+  }
+  if (/^(?:o1|o3|o4|gpt-5)(?:$|-)/.test(baseModel)) {
+    return {
+      supportsEffort: true,
+      fixedTemperature: 1,
+      tokenParam: normProvider === 'openrouter' ? 'max_tokens' : 'max_completion_tokens',
+    };
+  }
+  if (/^claude-(?:3[-.]7-sonnet|sonnet-4|opus-4|haiku-4)(?:$|-)/.test(baseModel)) {
+    return {
+      supportsEffort: true,
+      fixedTemperature: 1,
+      tokenParam: defaultTokenParam,
+    };
+  }
+  if (/^gemini-(?:2\.5|3(?:\.\d+)?)(?:$|-)/.test(baseModel)) {
+    return {
+      supportsEffort: true,
+      fixedTemperature: null,
+      tokenParam: defaultTokenParam,
+    };
+  }
+  if (/^(?:deepseek[-_]r1|deepseek-reasoner|qwq|qwen3)(?:$|:|-)/.test(baseModel)) {
+    return {
+      supportsEffort: true,
+      fixedTemperature: null,
+      tokenParam: defaultTokenParam,
+    };
+  }
+
+  return {
+    supportsEffort: false,
+    fixedTemperature: null,
+    tokenParam: defaultTokenParam,
+  };
+}
+
 export interface AiProviderRuntimeConfig {
   provider: AiProviderId;
   baseUrl: string;

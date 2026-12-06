@@ -231,14 +231,47 @@ function isNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0;
 }
 
-function optString(value: unknown): string | null | undefined {
-  if (value === undefined || value === null) return value;
-  return typeof value === 'string' ? value : undefined;
+type FieldCheck<T> = { ok: true; value: T } | { ok: false; error: string };
+
+function optString(
+  value: unknown,
+  stepType: string,
+  fieldName: string,
+): FieldCheck<string | null | undefined> {
+  if (value === undefined || value === null) return { ok: true, value };
+  if (typeof value === 'string') return { ok: true, value };
+  return { ok: false, error: `${stepType} field "${fieldName}" must be a string` };
 }
 
-function optFiniteNum(value: unknown): number | null | undefined {
-  if (value === undefined || value === null) return value;
-  return isFiniteNum(value) ? value : undefined;
+function optFiniteNum(
+  value: unknown,
+  stepType: string,
+  fieldName: string,
+): FieldCheck<number | null | undefined> {
+  if (value === undefined || value === null) return { ok: true, value };
+  if (isFiniteNum(value)) return { ok: true, value };
+  return { ok: false, error: `${stepType} field "${fieldName}" must be a finite number` };
+}
+
+function optStringArray(
+  value: unknown,
+  stepType: string,
+  fieldName: string,
+): FieldCheck<string[] | null> {
+  if (value === undefined || value === null) return { ok: true, value: null };
+  if (isStringArray(value)) return { ok: true, value: [...value] };
+  return { ok: false, error: `${stepType} field "${fieldName}" must be an array of strings` };
+}
+
+function optBoolean(
+  value: unknown,
+  stepType: string,
+  fieldName: string,
+  fallback: boolean,
+): FieldCheck<boolean> {
+  if (value === undefined || value === null) return { ok: true, value: fallback };
+  if (typeof value === 'boolean') return { ok: true, value };
+  return { ok: false, error: `${stepType} field "${fieldName}" must be a boolean` };
 }
 
 function isStringArray(value: unknown): value is string[] {
@@ -265,23 +298,48 @@ export function validateMacroStepKind(
   }
 
   switch (kind.type as MacroStepKind['type']) {
-    case 'load_snapshot':
+    case 'load_snapshot': {
+      const path = optString(kind.path, 'load_snapshot', 'path');
+      if (!path.ok) return path;
+      const objectId = optString(kind.object_id, 'load_snapshot', 'object_id');
+      if (!objectId.ok) return objectId;
+      const scale = optString(kind.scale, 'load_snapshot', 'scale');
+      if (!scale.ok) return scale;
+      const suite = optString(kind.suite, 'load_snapshot', 'suite');
+      if (!suite.ok) return suite;
+      const maxCells = optFiniteNum(kind.max_cells, 'load_snapshot', 'max_cells');
+      if (!maxCells.ok) return maxCells;
+      const redshift = optFiniteNum(kind.redshift, 'load_snapshot', 'redshift');
+      if (!redshift.ok) return redshift;
+      if (
+        !isNonEmptyString(path.value) &&
+        !isNonEmptyString(objectId.value) &&
+        !isNonEmptyString(scale.value)
+      ) {
+        return {
+          ok: false,
+          error: 'load_snapshot requires at least one non-empty "path", "object_id", or "scale"',
+        };
+      }
       return {
         ok: true,
         value: {
           type: 'load_snapshot',
-          path: optString(kind.path),
-          object_id: optString(kind.object_id),
-          scale: optString(kind.scale),
-          suite: optString(kind.suite),
-          max_cells: optFiniteNum(kind.max_cells),
-          redshift: optFiniteNum(kind.redshift),
+          path: path.value,
+          object_id: objectId.value,
+          scale: scale.value,
+          suite: suite.value,
+          max_cells: maxCells.value,
+          redshift: redshift.value,
         },
       };
-    case 'fetch_tng_subhalo':
+    }
+    case 'fetch_tng_subhalo': {
       if (!isNonEmptyString(kind.sim)) return { ok: false, error: 'fetch_tng_subhalo requires non-empty string "sim"' };
       if (!isFiniteNum(kind.snapshot)) return { ok: false, error: 'fetch_tng_subhalo requires finite number "snapshot"' };
       if (!isFiniteNum(kind.subhalo_id)) return { ok: false, error: 'fetch_tng_subhalo requires finite number "subhalo_id"' };
+      const cutoutFields = optStringArray(kind.cutout_fields, 'fetch_tng_subhalo', 'cutout_fields');
+      if (!cutoutFields.ok) return cutoutFields;
       return {
         ok: true,
         value: {
@@ -289,38 +347,77 @@ export function validateMacroStepKind(
           sim: kind.sim.trim(),
           snapshot: kind.snapshot,
           subhalo_id: kind.subhalo_id,
-          cutout_fields: isStringArray(kind.cutout_fields) ? [...kind.cutout_fields] : null,
+          cutout_fields: cutoutFields.value,
         },
       };
-    case 'set_camera':
+    }
+    case 'set_camera': {
+      const preset = optString(kind.preset, 'set_camera', 'preset');
+      if (!preset.ok) return preset;
+      const projection = optString(kind.projection, 'set_camera', 'projection');
+      if (!projection.ok) return projection;
+      const azimuth = optFiniteNum(kind.azimuth_deg, 'set_camera', 'azimuth_deg');
+      if (!azimuth.ok) return azimuth;
+      const elevation = optFiniteNum(kind.elevation_deg, 'set_camera', 'elevation_deg');
+      if (!elevation.ok) return elevation;
+      const distance = optFiniteNum(kind.distance_kpc, 'set_camera', 'distance_kpc');
+      if (!distance.ok) return distance;
+      const fov = optFiniteNum(kind.fov_deg, 'set_camera', 'fov_deg');
+      if (!fov.ok) return fov;
+      if (
+        !isNonEmptyString(preset.value) &&
+        !isNonEmptyString(projection.value) &&
+        !isFiniteNum(azimuth.value) &&
+        !isFiniteNum(elevation.value) &&
+        !isFiniteNum(distance.value) &&
+        !isFiniteNum(fov.value)
+      ) {
+        return {
+          ok: false,
+          error:
+            'set_camera requires at least one parameter (preset, projection, azimuth_deg, elevation_deg, distance_kpc, or fov_deg)',
+        };
+      }
       return {
         ok: true,
         value: {
           type: 'set_camera',
-          preset: optString(kind.preset),
-          projection: optString(kind.projection),
-          azimuth_deg: optFiniteNum(kind.azimuth_deg),
-          elevation_deg: optFiniteNum(kind.elevation_deg),
-          distance_kpc: optFiniteNum(kind.distance_kpc),
-          fov_deg: optFiniteNum(kind.fov_deg),
+          preset: preset.value,
+          projection: projection.value,
+          azimuth_deg: azimuth.value,
+          elevation_deg: elevation.value,
+          distance_kpc: distance.value,
+          fov_deg: fov.value,
         },
       };
-    case 'set_rendering':
+    }
+    case 'set_rendering': {
       if (!isNonEmptyString(kind.render_mode)) return { ok: false, error: 'set_rendering requires non-empty string "render_mode"' };
       if (!isNonEmptyString(kind.field)) return { ok: false, error: 'set_rendering requires non-empty string "field"' };
+      const colormap = optString(kind.colormap, 'set_rendering', 'colormap');
+      if (!colormap.ok) return colormap;
+      const densityGain = optFiniteNum(kind.density_gain, 'set_rendering', 'density_gain');
+      if (!densityGain.ok) return densityGain;
+      const gamma = optFiniteNum(kind.gamma, 'set_rendering', 'gamma');
+      if (!gamma.ok) return gamma;
+      const cloudyModel = optString(kind.cloudy_model, 'set_rendering', 'cloudy_model');
+      if (!cloudyModel.ok) return cloudyModel;
+      const emissionLine = optString(kind.emission_line, 'set_rendering', 'emission_line');
+      if (!emissionLine.ok) return emissionLine;
       return {
         ok: true,
         value: {
           type: 'set_rendering',
           render_mode: kind.render_mode.trim(),
           field: kind.field.trim(),
-          colormap: optString(kind.colormap),
-          density_gain: optFiniteNum(kind.density_gain),
-          gamma: optFiniteNum(kind.gamma),
-          cloudy_model: optString(kind.cloudy_model),
-          emission_line: optString(kind.emission_line),
+          colormap: colormap.value,
+          density_gain: densityGain.value,
+          gamma: gamma.value,
+          cloudy_model: cloudyModel.value,
+          emission_line: emissionLine.value,
         },
       };
+    }
     case 'cast_sightline': {
       if (!isFiniteNum(kind.impact_kpc)) return { ok: false, error: 'cast_sightline requires finite number "impact_kpc"' };
       if (!isFiniteNum(kind.azimuth_deg)) return { ok: false, error: 'cast_sightline requires finite number "azimuth_deg"' };
@@ -328,32 +425,45 @@ export function validateMacroStepKind(
       if (!isNonEmptyString(kind.ion)) return { ok: false, error: 'cast_sightline requires non-empty string "ion"' };
       if (!isFiniteNum(kind.resolving_power)) return { ok: false, error: 'cast_sightline requires finite number "resolving_power"' };
       if (!isFiniteNum(kind.snr)) return { ok: false, error: 'cast_sightline requires finite number "snr"' };
-      const lsf =
-        kind.lsf === 'cos_g130m_lp4' || kind.lsf === 'cos_g160m_lp4' ? kind.lsf : null;
+      const objectId = optString(kind.object_id, 'cast_sightline', 'object_id');
+      if (!objectId.ok) return objectId;
+      const redshift = optFiniteNum(kind.redshift, 'cast_sightline', 'redshift');
+      if (!redshift.ok) return redshift;
+      const cloudyModel = optString(kind.cloudy_model, 'cast_sightline', 'cloudy_model');
+      if (!cloudyModel.ok) return cloudyModel;
+      let lsf: 'cos_g130m_lp4' | 'cos_g160m_lp4' | null = null;
+      if (kind.lsf !== undefined && kind.lsf !== null) {
+        if (kind.lsf !== 'cos_g130m_lp4' && kind.lsf !== 'cos_g160m_lp4') {
+          return { ok: false, error: 'cast_sightline field "lsf" must be "cos_g130m_lp4" or "cos_g160m_lp4"' };
+        }
+        lsf = kind.lsf;
+      }
       return {
         ok: true,
         value: {
           type: 'cast_sightline',
-          object_id: optString(kind.object_id),
+          object_id: objectId.value,
           impact_kpc: kind.impact_kpc,
           azimuth_deg: kind.azimuth_deg,
           inclination_deg: kind.inclination_deg,
           ion: kind.ion.trim(),
           resolving_power: kind.resolving_power,
           snr: kind.snr,
-          redshift: optFiniteNum(kind.redshift),
-          cloudy_model: optString(kind.cloudy_model),
+          redshift: redshift.value,
+          cloudy_model: cloudyModel.value,
           lsf,
         },
       };
     }
-    case 'fit_voigt_multiplet':
+    case 'fit_voigt_multiplet': {
       if (!isNonEmptyString(kind.ion)) return { ok: false, error: 'fit_voigt_multiplet requires non-empty string "ion"' };
       if (!isFiniteNum(kind.components)) return { ok: false, error: 'fit_voigt_multiplet requires finite number "components"' };
       if (!isFiniteNum(kind.v_min_kms)) return { ok: false, error: 'fit_voigt_multiplet requires finite number "v_min_kms"' };
       if (!isFiniteNum(kind.v_max_kms)) return { ok: false, error: 'fit_voigt_multiplet requires finite number "v_max_kms"' };
       if (!isFiniteNum(kind.resolving_power)) return { ok: false, error: 'fit_voigt_multiplet requires finite number "resolving_power"' };
       if (!isFiniteNum(kind.snr)) return { ok: false, error: 'fit_voigt_multiplet requires finite number "snr"' };
+      const tied = optBoolean(kind.tied_kinematics, 'fit_voigt_multiplet', 'tied_kinematics', true);
+      if (!tied.ok) return tied;
       return {
         ok: true,
         value: {
@@ -364,38 +474,57 @@ export function validateMacroStepKind(
           v_max_kms: kind.v_max_kms,
           resolving_power: kind.resolving_power,
           snr: kind.snr,
-          tied_kinematics: typeof kind.tied_kinematics === 'boolean' ? kind.tied_kinematics : true,
+          tied_kinematics: tied.value,
         },
       };
-    case 'compute_radial_profiles':
+    }
+    case 'compute_radial_profiles': {
       if (!isFiniteNum(kind.n_bins)) return { ok: false, error: 'compute_radial_profiles requires finite number "n_bins"' };
+      const objectId = optString(kind.object_id, 'compute_radial_profiles', 'object_id');
+      if (!objectId.ok) return objectId;
+      const rMin = optFiniteNum(kind.r_min_kpc, 'compute_radial_profiles', 'r_min_kpc');
+      if (!rMin.ok) return rMin;
+      const rMax = optFiniteNum(kind.r_max_kpc, 'compute_radial_profiles', 'r_max_kpc');
+      if (!rMax.ok) return rMax;
+      const sector = optString(kind.sector, 'compute_radial_profiles', 'sector');
+      if (!sector.ok) return sector;
       return {
         ok: true,
         value: {
           type: 'compute_radial_profiles',
-          object_id: optString(kind.object_id),
+          object_id: objectId.value,
           n_bins: kind.n_bins,
-          r_min_kpc: optFiniteNum(kind.r_min_kpc),
-          r_max_kpc: optFiniteNum(kind.r_max_kpc),
-          sector: optString(kind.sector),
+          r_min_kpc: rMin.value,
+          r_max_kpc: rMax.value,
+          sector: sector.value,
         },
       };
-    case 'compute_galaxy_props':
+    }
+    case 'compute_galaxy_props': {
+      const objectId = optString(kind.object_id, 'compute_galaxy_props', 'object_id');
+      if (!objectId.ok) return objectId;
+      const h2Model = optString(kind.h2_model, 'compute_galaxy_props', 'h2_model');
+      if (!h2Model.ok) return h2Model;
+      const computeKs = optBoolean(kind.compute_ks, 'compute_galaxy_props', 'compute_ks', true);
+      if (!computeKs.ok) return computeKs;
       return {
         ok: true,
         value: {
           type: 'compute_galaxy_props',
-          object_id: optString(kind.object_id),
-          h2_model: optString(kind.h2_model),
-          compute_ks: typeof kind.compute_ks === 'boolean' ? kind.compute_ks : true,
+          object_id: objectId.value,
+          h2_model: h2Model.value,
+          compute_ks: computeKs.value,
         },
       };
-    case 'run_bayesian_absorber':
+    }
+    case 'run_bayesian_absorber': {
       if (!isNonEmptyString(kind.ion)) return { ok: false, error: 'run_bayesian_absorber requires non-empty string "ion"' };
       if (!isFinitePair(kind.log_n_prior)) return { ok: false, error: 'run_bayesian_absorber requires finite pair "log_n_prior"' };
       if (!isFinitePair(kind.log_t_prior)) return { ok: false, error: 'run_bayesian_absorber requires finite pair "log_t_prior"' };
       if (!isFiniteNum(kind.n_walkers)) return { ok: false, error: 'run_bayesian_absorber requires finite number "n_walkers"' };
       if (!isFiniteNum(kind.n_steps)) return { ok: false, error: 'run_bayesian_absorber requires finite number "n_steps"' };
+      const cloudyModel = optString(kind.cloudy_model, 'run_bayesian_absorber', 'cloudy_model');
+      if (!cloudyModel.ok) return cloudyModel;
       return {
         ok: true,
         value: {
@@ -405,34 +534,43 @@ export function validateMacroStepKind(
           log_t_prior: [kind.log_t_prior[0], kind.log_t_prior[1]],
           n_walkers: kind.n_walkers,
           n_steps: kind.n_steps,
-          cloudy_model: optString(kind.cloudy_model),
+          cloudy_model: cloudyModel.value,
         },
       };
-    case 'run_outflow_analysis':
+    }
+    case 'run_outflow_analysis': {
       if (!isFiniteNum(kind.r_shell_kpc)) return { ok: false, error: 'run_outflow_analysis requires finite number "r_shell_kpc"' };
       if (!isFiniteNum(kind.v_cut_kms)) return { ok: false, error: 'run_outflow_analysis requires finite number "v_cut_kms"' };
+      const objectId = optString(kind.object_id, 'run_outflow_analysis', 'object_id');
+      if (!objectId.ok) return objectId;
+      const phases = optStringArray(kind.phases, 'run_outflow_analysis', 'phases');
+      if (!phases.ok) return phases;
       return {
         ok: true,
         value: {
           type: 'run_outflow_analysis',
-          object_id: optString(kind.object_id),
+          object_id: objectId.value,
           r_shell_kpc: kind.r_shell_kpc,
           v_cut_kms: kind.v_cut_kms,
-          phases: isStringArray(kind.phases) ? [...kind.phases] : [],
+          phases: phases.value ?? [],
         },
       };
-    case 'run_dm_halo_fit':
+    }
+    case 'run_dm_halo_fit': {
       if (!isNonEmptyString(kind.profile_model)) return { ok: false, error: 'run_dm_halo_fit requires non-empty string "profile_model"' };
       if (!isFiniteNum(kind.r_max_kpc)) return { ok: false, error: 'run_dm_halo_fit requires finite number "r_max_kpc"' };
+      const objectId = optString(kind.object_id, 'run_dm_halo_fit', 'object_id');
+      if (!objectId.ok) return objectId;
       return {
         ok: true,
         value: {
           type: 'run_dm_halo_fit',
-          object_id: optString(kind.object_id),
+          object_id: objectId.value,
           profile_model: kind.profile_model.trim(),
           r_max_kpc: kind.r_max_kpc,
         },
       };
+    }
     case 'run_igm_p1d':
       if (!isFiniteNum(kind.redshift)) return { ok: false, error: 'run_igm_p1d requires finite number "redshift"' };
       if (!isFiniteNum(kind.n_skewers)) return { ok: false, error: 'run_igm_p1d requires finite number "n_skewers"' };
@@ -448,47 +586,60 @@ export function validateMacroStepKind(
           k_max_s_km: kind.k_max_s_km,
         },
       };
-    case 'run_mhd_topology':
+    case 'run_mhd_topology': {
       if (!isNonEmptyString(kind.field)) return { ok: false, error: 'run_mhd_topology requires non-empty string "field"' };
       if (!isFiniteNum(kind.grid_size)) return { ok: false, error: 'run_mhd_topology requires finite number "grid_size"' };
+      const objectId = optString(kind.object_id, 'run_mhd_topology', 'object_id');
+      if (!objectId.ok) return objectId;
+      const computeRm = optBoolean(kind.compute_rm, 'run_mhd_topology', 'compute_rm', false);
+      if (!computeRm.ok) return computeRm;
       return {
         ok: true,
         value: {
           type: 'run_mhd_topology',
-          object_id: optString(kind.object_id),
+          object_id: objectId.value,
           field: kind.field.trim(),
           grid_size: kind.grid_size,
-          compute_rm: typeof kind.compute_rm === 'boolean' ? kind.compute_rm : false,
+          compute_rm: computeRm.value,
         },
       };
-    case 'export_fits':
+    }
+    case 'export_fits': {
       if (!isNonEmptyString(kind.kind)) return { ok: false, error: 'export_fits requires non-empty string "kind"' };
       if (!isNonEmptyString(kind.output_path)) return { ok: false, error: 'export_fits requires non-empty string "output_path"' };
+      const field = optString(kind.field, 'export_fits', 'field');
+      if (!field.ok) return field;
       return {
         ok: true,
         value: {
           type: 'export_fits',
           kind: kind.kind.trim(),
           output_path: kind.output_path.trim(),
-          field: optString(kind.field),
+          field: field.value,
         },
       };
-    case 'export_votable':
+    }
+    case 'export_votable': {
       if (!isNonEmptyString(kind.kind)) return { ok: false, error: 'export_votable requires non-empty string "kind"' };
       if (!isNonEmptyString(kind.output_path)) return { ok: false, error: 'export_votable requires non-empty string "output_path"' };
+      const broadcastSamp = optBoolean(kind.broadcast_samp, 'export_votable', 'broadcast_samp', false);
+      if (!broadcastSamp.ok) return broadcastSamp;
       return {
         ok: true,
         value: {
           type: 'export_votable',
           kind: kind.kind.trim(),
           output_path: kind.output_path.trim(),
-          broadcast_samp: typeof kind.broadcast_samp === 'boolean' ? kind.broadcast_samp : false,
+          broadcast_samp: broadcastSamp.value,
         },
       };
-    case 'generate_bibtex':
+    }
+    case 'generate_bibtex': {
       if (!isNonEmptyString(kind.suite)) return { ok: false, error: 'generate_bibtex requires non-empty string "suite"' };
       if (!isNonEmptyString(kind.scale)) return { ok: false, error: 'generate_bibtex requires non-empty string "scale"' };
       if (!isNonEmptyString(kind.cloudy_model)) return { ok: false, error: 'generate_bibtex requires non-empty string "cloudy_model"' };
+      const activeOverlays = optStringArray(kind.active_overlays, 'generate_bibtex', 'active_overlays');
+      if (!activeOverlays.ok) return activeOverlays;
       return {
         ok: true,
         value: {
@@ -496,9 +647,10 @@ export function validateMacroStepKind(
           suite: kind.suite.trim(),
           scale: kind.scale.trim(),
           cloudy_model: kind.cloudy_model.trim(),
-          active_overlays: isStringArray(kind.active_overlays) ? [...kind.active_overlays] : [],
+          active_overlays: activeOverlays.value ?? [],
         },
       };
+    }
   }
 }
 
@@ -1062,19 +1214,24 @@ export class MacroStore {
       if (!isPlainObject(parsed)) {
         return { ok: false, error: 'JSON root must be an object' };
       }
-      if (parsed.schema_version && parsed.schema_version !== '1.0') {
+      if (parsed.schema_version !== '1.0') {
         return {
           ok: false,
-          error: `Unsupported schema_version "${String(parsed.schema_version)}" (expected "1.0")`,
+          error: `Unsupported or missing schema_version "${String(parsed.schema_version ?? '')}" (expected "1.0")`,
         };
       }
       if (!Array.isArray(parsed.steps)) {
         return { ok: false, error: 'Missing "steps" array in .cgs-macro.json bundle' };
       }
+      if (parsed.steps.length > MAX_STEPS) {
+        return {
+          ok: false,
+          error: `Pipeline has ${parsed.steps.length} steps, exceeding maximum allowed (${MAX_STEPS})`,
+        };
+      }
       const cleanSteps: MacroStep[] = [];
-      const rawSteps = parsed.steps.slice(0, MAX_STEPS);
-      for (let idx = 0; idx < rawSteps.length; idx++) {
-        const validated = validateMacroStep(rawSteps[idx], idx);
+      for (let idx = 0; idx < parsed.steps.length; idx++) {
+        const validated = validateMacroStep(parsed.steps[idx], idx);
         if (!validated.ok) {
           return { ok: false, error: validated.error };
         }

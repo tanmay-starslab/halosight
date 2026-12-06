@@ -47,9 +47,12 @@ export function isVelocityView(f) {
   return f.mode !== "emission" && VELOCITY_VIEWS.includes(f.species);
 }
 
+export const COLORBLIND_CMAP_REASON = "Colorblind-Safe Palette is on (Settings)";
+
 /**
  * @param {object} f live state: scale, hostR200cKpc, blackHole, mode ("integral"|"volume"|"emission"), species,
- *   projection ("persp"|"ortho"), starsAvailable (manifest has stars; null while loading), starsOn, dustOn, rangeAuto, rangeSigmaClip, orbitOn, engineMode, splatPack
+ *   projection ("persp"|"ortho"), starsAvailable (manifest has stars; null while loading), starsOn, dustOn,
+ *   colorblindSafe, rangeAuto, rangeSigmaClip, orbitOn, engineMode, splatPack
  *   (true | false | null while unknown), compareUnitsMatch, backdrop, webgpuSupported, webgpuBricks, fields (keys with cubes)
  * @returns {Record<string, string|null>} control key -> reason it does not apply (shown as its tooltip), or null
  */
@@ -60,6 +63,7 @@ export function view3dControlRules(f) {
     halo: hasHostHalo(f) ? null : f.scale === "IGM" ? "No host halo in a cosmic-web box" : "No host halo in this box",
     smbh: HALO_SCALES.includes(f.scale) && f.blackHole ? null : "No black hole data for this object",
     fov: f.projection === "ortho" ? "Perspective only" : null,
+    colorblindSafe: f.colorblindSafe ? COLORBLIND_CMAP_REASON : null,
     starsToggle: f.starsAvailable === false ? "No star particles in this object" : null,
     starDependents: f.starsOn ? null : "Turn on stars first",
     dustDependents: !f.starsOn ? "Turn on stars first" : !f.dustOn ? "Turn on dust first" : null,
