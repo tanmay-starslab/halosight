@@ -4139,9 +4139,24 @@ fn rewrite_public_cache_control_to_private(raw: &str) -> Option<String> {
     }
 }
 
+fn strip_token_query_param(raw_query: Option<&str>) -> Option<String> {
+    let q = raw_query?;
+    let kept: Vec<&str> = q
+        .split('&')
+        .filter(|part| !part.is_empty() && !part.starts_with("token=") && *part != "token")
+        .collect();
+    if kept.is_empty() {
+        None
+    } else {
+        Some(kept.join("&"))
+    }
+}
+
 /// Reject API/WS requests lacking `CGS_AUTH_TOKEN` (Bearer header, `cgs_token` cookie,
 /// or `?token=` for WebSockets). Public static UI, `/docs/*`, and `/portals/*` bundled
 /// read-only assets stay unauthenticated so cross-site desktop WKWebView iframes can load cleanly.
+/// Opening `GET /?token=<token>` validates the token, sets an `HttpOnly` `cgs_token` cookie,
+/// and redirects (`303 See Other`) to `/` without the secret in the URL.
 /// Unmatched `/api/*`, `/ws*`, and `/live*` paths are intercepted here before any static SPA fallback.
 async fn auth_token_middleware(
     axum::extract::State(state): axum::extract::State<AppState>,
@@ -4155,17 +4170,6 @@ async fn auth_token_middleware(
     // inside `portals_asset_handler` when `CGS_AUTH_TOKEN` is set). All `/api*`, `/ws*`, and
     // `/live*` paths — matched or unmatched — are strictly authenticated here.
     let req_path = req.uri().path().to_string();
-    if !is_protected_api_or_ws_path(&req_path) {
-        return next.run(req).await;
-    }
-    let query_allowed = allows_query_token_auth(&req_path, req.headers());
-    let query = if query_allowed {
-        axum::extract::Query::<AuthTokenQuery>::try_from_uri(req.uri())
-            .ok()
-            .and_then(|q| q.0.token)
-    } else {
-        None
-    };
     let peer_ip = req
         .extensions()
         .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
@@ -4177,6 +4181,94 @@ async fn auth_token_middleware(
         &state.trusted_proxies,
     );
     let auth_enabled = state.is_auth_enabled();
+
+    if req.method() == axum::http::Method::GET
+        && req_path == "/"
+        && auth_enabled
+        && req
+            .uri()
+            .query()
+            .is_some_and(|q| q.split('&').any(|p| p == "token" || p.starts_with("token=")))
+    {
+        let presented = axum::extract::Query::<AuthTokenQuery>::try_from_uri(req.uri())
+            .ok()
+            .and_then(|q| q.0.token);
+        let qtok = presented
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let expected = state
+            .auth_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let matches = matches!(
+            (qtok, expected),
+            (Some(tok), Some(exp)) if live_rpc::constant_time_eq(tok.as_bytes(), exp.as_bytes())
+        );
+        if !matches {
+            let mut resp = (
+                axum::http::StatusCode::UNAUTHORIZED,
+                axum::Json(serde_json::json!({
+                    "error": "Unauthorized: invalid authentication token"
+                })),
+            )
+                .into_response();
+            resp.headers_mut().insert(
+                axum::http::header::CACHE_CONTROL,
+                HeaderValue::from_static("no-store"),
+            );
+            return resp;
+        }
+        let Some(cookie_val) =
+            build_cgs_token_cookie(qtok.unwrap_or_default(), req_is_https, false, None)
+        else {
+            let mut resp = (
+                axum::http::StatusCode::BAD_REQUEST,
+                axum::Json(serde_json::json!({
+                    "error": "CGS_AUTH_TOKEN contains characters invalid in HTTP cookies; use /auth/embed or Authorization: Bearer"
+                })),
+            )
+                .into_response();
+            resp.headers_mut().insert(
+                axum::http::header::CACHE_CONTROL,
+                HeaderValue::from_static("no-store"),
+            );
+            return resp;
+        };
+        let next_loc = match strip_token_query_param(req.uri().query()) {
+            Some(q) => format!("/?{q}"),
+            None => "/".to_string(),
+        };
+        let location_val =
+            HeaderValue::from_str(&next_loc).unwrap_or_else(|_| HeaderValue::from_static("/"));
+        let mut resp = (axum::http::StatusCode::SEE_OTHER, "").into_response();
+        resp.headers_mut()
+            .insert(axum::http::header::LOCATION, location_val);
+        resp.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        );
+        resp.headers_mut().insert(
+            axum::http::header::REFERRER_POLICY,
+            HeaderValue::from_static("no-referrer"),
+        );
+        resp.headers_mut()
+            .append(axum::http::header::SET_COOKIE, cookie_val);
+        return resp;
+    }
+
+    if !is_protected_api_or_ws_path(&req_path) {
+        return next.run(req).await;
+    }
+    let query_allowed = allows_query_token_auth(&req_path, req.headers());
+    let query = if query_allowed {
+        axum::extract::Query::<AuthTokenQuery>::try_from_uri(req.uri())
+            .ok()
+            .and_then(|q| q.0.token)
+    } else {
+        None
+    };
     let root_authed = verify_auth_token(state.auth_token.as_deref(), query.as_deref(), req.headers());
     let embed_authed =
         !root_authed && auth_enabled && state.verify_embed_session_cookie(req.headers());

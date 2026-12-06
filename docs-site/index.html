@@ -267,8 +267,9 @@ export CGS_AUTH_TOKEN="$(openssl rand -hex 24)"
 docker run --rm -p 127.0.0.1:8790:8790 \
   -v /path/to/snapshots:/data:ro \
   -v halosight-cache:/app/.cgs-cache \
-  -e CGS_SNAPSHOT=demo-cgm \
   -e CGS_AUTH_TOKEN="$CGS_AUTH_TOKEN" \
+  -e CGS_CORS_ALLOW_LOCALHOST=1 \
+  -e CGS_SNAPSHOT=demo-cgm \
   halosight:latest
 
 # Verify readiness (pass the bearer token for /api/* routes; for local-only unauthenticated testing pass -e CGS_ALLOW_UNAUTHENTICATED_REMOTE=1)
@@ -276,11 +277,11 @@ curl -fsS -H "Authorization: Bearer $CGS_AUTH_TOKEN" http://127.0.0.1:8790/api/h
           </div>
 
           <div class="callout callout-warn">
-            <strong>Non-Loopback Bind &amp; Auth Guard:</strong> The container image sets <code>CGS_BIND="0.0.0.0:8790"</code>,
+            <strong>Remote &amp; Multi-User Security:</strong> The container image sets <code>CGS_BIND="0.0.0.0:8790"</code>,
             and <code>cgs-server</code> refuses non-loopback binds without <code>CGS_AUTH_TOKEN</code> (unless
             <code>CGS_ALLOW_UNAUTHENTICATED_REMOTE=1</code> is explicitly set for trusted local-only testing). HaloSight also
-            enforces a DNS-rebinding and CORS origin guard (configure trusted non-loopback origins via
-            <code>CGS_CORS_ORIGINS</code>).
+            enforces a DNS-rebinding and CORS origin guard (set <code>CGS_CORS_ALLOW_LOCALHOST=1</code> for Docker localhost
+            port-forwarding, or list public origins in <code>CGS_CORS_ORIGINS</code> alongside <code>CGS_TRUSTED_PROXIES</code>).
           </div>
 
           <h3 id="install-hpc">Apptainer &amp; ASU Sol Slurm HPC</h3>

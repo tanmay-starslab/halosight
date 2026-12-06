@@ -6,6 +6,7 @@ from __future__ import annotations
 import ast
 import json
 import re
+import sys
 import tempfile
 import textwrap
 import unittest
@@ -14,6 +15,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 SKIP_WALK_DIRS = {".git", "node_modules", "target", ".pytest_cache", "__pycache__", "dist"}
+if str(ROOT / "scripts") not in sys.path:
+    sys.path.insert(0, str(ROOT / "scripts"))
 
 
 def _strip_ts_comments(source: str) -> str:
@@ -399,8 +402,51 @@ class TestDocsAccuracy(unittest.TestCase):
             ("docs-site/index.html", docs_html),
         ):
             self.assertNotIn("only pyneb and rbcodes", content.lower(), f"Stale upstream claim in {label}")
-            for tk in ("pyneb", "rbcodes", "lenstronomy", "ppxf", "radex", "phoebe"):
+            for tk in (
+                "camb-class",
+                "pyneb",
+                "rbcodes",
+                "lenstronomy",
+                "ppxf",
+                "radex",
+                "phoebe",
+                "pyigm",
+                "colossus",
+                "grizli",
+                "rebound",
+                "rockstar",
+            ):
                 self.assertIn(tk, content, f"Missing upstream-capable toolkit '{tk}' in {label}")
+
+        # 5. toolkit_upstream_matrix.render() produces up-to-date endpoint upstream coverage
+        import toolkit_upstream_matrix as tm
+
+        self.assertNotIn("?prefer_upstream=true", tm.ENDPOINT_UPSTREAM.get("pyigm", ""))
+        synthetic_obs = {
+            "python": "3.12.9",
+            "host": "test-host",
+            "installed": {},
+            "routes": {},
+            "endpoints": {},
+        }
+        rendered_matrix = tm.render(synthetic_obs, "2026-12-06")
+        self.assertNotIn("only pyneb and rbcodes", rendered_matrix.lower())
+        for tk in (
+            "camb-class",
+            "pyneb",
+            "rbcodes",
+            "lenstronomy",
+            "ppxf",
+            "radex",
+            "phoebe",
+            "pyigm",
+            "colossus",
+            "grizli",
+            "rebound",
+            "rockstar",
+        ):
+            self.assertIn(tk, tm.ENDPOINT_UPSTREAM)
+            self.assertIn(tk, rendered_matrix)
 
         # All upstream-capable /api/toolkits/<slug>/run endpoints must be listed in docs/API.md & docs-site/index.html
         upstream_run_toolkits = (
@@ -543,6 +589,124 @@ class TestDocsAccuracy(unittest.TestCase):
             }
         """)
         self.assertEqual(_server_toolkit_slugs(fake_lib_rs), {"real-tk"})
+
+    def test_api_md_non_toolkit_routes_and_auth_physics_parity(self) -> None:
+        api_md = (ROOT / "docs" / "API.md").read_text(encoding="utf-8")
+        lib_rs = (ROOT / "crates" / "cgs-server" / "src" / "lib.rs").read_text(encoding="utf-8")
+        labs_rs = (ROOT / "crates" / "cgs-server" / "src" / "routes_labs.rs").read_text(encoding="utf-8")
+        server_routes = set(
+            re.findall(r'\.route\(\s*"(/(?:api|ws|auth)/[^"]+)"', lib_rs + "\n" + labs_rs)
+        )
+
+        # Every concrete API/WS path in docs/API.md must map to a mounted Axum route.
+        for path in sorted(set(re.findall(r"`(/(?:api|ws|auth)/[^`\s?]+)", api_md))):
+            if path.endswith("/") or any(ch in path for ch in ("<", "{", "|", "*")):
+                continue
+            self.assertIn(path, server_routes, f"Documented route '{path}' missing from cgs-server")
+
+        self.assertIn("CGS_CORS_ALLOW_LOCALHOST", api_md)
+        ion_frac_line = next(l for l in api_md.splitlines() if "`/api/cloudy/ion-fractions`" in l)
+        emiss_line = next(l for l in api_md.splitlines() if "`/api/cloudy/emissivities`" in l)
+        self.assertIn("c23-fg20", ion_frac_line)
+        self.assertIn("log_z", ion_frac_line)
+        self.assertIn("c23-fg20", emiss_line)
+        self.assertIn("redshift", emiss_line)
+
+        vox_line = next(l for l in api_md.splitlines() if "`/api/volume/voxelize`" in l)
+        self.assertIn("16 ion densities", vox_line)
+        self.assertNotIn("7 ion densities", vox_line)
+
+        for engine_name in (
+            "external_pyneb",
+            "python_rbcodes_bridge",
+            "upstream_pythonradex",
+            "upstream_phoebe",
+            "upstream_pyigm",
+            "upstream_colossus",
+            "native_rust",
+            "native_rust_rbcodes",
+            "native_rust_preview",
+            "builtin_rust",
+        ):
+            self.assertIn(engine_name, api_md, f"Missing engine_used '{engine_name}' in docs/API.md")
+
+        ws_live_sec = api_md.split("## 5. Live JSON-RPC 2.0 WebSocket Bridge", 1)[1].split("## 5B.", 1)[0]
+        self.assertIn("CGS_AUTH_TOKEN", ws_live_sec)
+        self.assertIn("cgs_token", ws_live_sec)
+
+    def test_deployment_md_docker_cors_and_env_parity(self) -> None:
+        deploy_md = (ROOT / "docs" / "DEPLOYMENT.md").read_text(encoding="utf-8")
+        dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn('CGS_BIND="0.0.0.0:8790"', dockerfile)
+
+        docker_block = deploy_md.split("## 1. Docker", 1)[1].split("## 2. Apptainer", 1)[0]
+        self.assertIn("CGS_AUTH_TOKEN", docker_block)
+        self.assertIn("CGS_CORS_ALLOW_LOCALHOST=1", docker_block)
+        self.assertNotIn("starting it without `CGS_AUTH_TOKEN` logs a startup warning", deploy_md)
+
+        for env_var in (
+            "CGS_AUTH_TOKEN",
+            "CGS_ALLOW_UNAUTHENTICATED_REMOTE",
+            "CGS_LIVE_TOKEN",
+            "CGS_CORS_ORIGINS",
+            "CGS_CORS_ALLOW_LOCALHOST",
+            "CGS_TRUSTED_PROXIES",
+            "CGS_DATA_ROOTS",
+            "CGS_DATA_DIR",
+            "CGS_ENABLE_LOCAL_TERMINAL",
+        ):
+            self.assertIn(f"`{env_var}`", deploy_md, f"Missing env var '{env_var}' in docs/DEPLOYMENT.md")
+
+    def test_docs_index_completeness_and_guide_data_roots(self) -> None:
+        docs_readme = (ROOT / "docs" / "README.md").read_text(encoding="utf-8")
+        docs_index = (ROOT / "docs" / "DOCUMENTATION.md").read_text(encoding="utf-8")
+        all_docs = sorted(
+            p.name for p in (ROOT / "docs").glob("*.md") if p.name not in ("README.md", "DOCUMENTATION.md")
+        )
+        for name in all_docs:
+            self.assertIn(name, docs_readme, f"docs/{name} missing from docs/README.md")
+            self.assertIn(name, docs_index, f"docs/{name} missing from docs/DOCUMENTATION.md")
+        for root_doc in ("CHANGELOG.md", "THIRD_PARTY_LICENSES.md"):
+            self.assertIn(root_doc, docs_readme, f"{root_doc} missing from docs/README.md")
+            self.assertIn(root_doc, docs_index, f"{root_doc} missing from docs/DOCUMENTATION.md")
+        for label, content in (("docs/README.md", docs_readme), ("docs/DOCUMENTATION.md", docs_index)):
+            self.assertIn("c17.03", content, f"Missing c17.03 in {label}")
+            self.assertIn("c23.01", content, f"Missing c23.01 in {label}")
+
+        guide = (ROOT / "docs" / "GUIDE.md").read_text(encoding="utf-8")
+        self.assertIn("CGS_DATA_ROOTS", guide)
+        self.assertIn("CGS_DATA_DIR", guide)
+        self.assertIn("/scratch/$USER", guide)
+
+    def test_sph_deposition_and_validation_docs_match_rust(self) -> None:
+        sph_doc = (ROOT / "docs" / "SPH_DEPOSITION.md").read_text(encoding="utf-8")
+        sph_rs = (ROOT / "crates" / "cgs-core" / "src" / "sph_deposit.rs").read_text(encoding="utf-8")
+        self.assertIn("pub const DEFAULT_EXACT_2D_EVAL_BUDGET: u64 = 40_000_000;", sph_rs)
+        self.assertIn("pub const DEFAULT_EXACT_3D_EVAL_BUDGET: u64 = 6_000_000;", sph_rs)
+        self.assertIn("fn splash_style_comparison()", sph_rs)
+        for token in (
+            "DEFAULT_EXACT_2D_EVAL_BUDGET = 40_000_000",
+            "DEFAULT_EXACT_3D_EVAL_BUDGET = 6_000_000",
+            "splash_style_comparison",
+        ):
+            self.assertIn(token, sph_doc, f"Missing '{token}' in docs/SPH_DEPOSITION.md")
+
+        thor_doc = (ROOT / "docs" / "VALIDATION_THOR_SALSA.md").read_text(encoding="utf-8")
+        thor_rs = (ROOT / "crates" / "cgs-core" / "tests" / "thor_salsa_validation.rs").read_text(encoding="utf-8")
+        documented_thor_tests = re.findall(r"`(test_[a-z0-9_]+)`", thor_doc)
+        self.assertGreaterEqual(len(documented_thor_tests), 6)
+        for fn_name in documented_thor_tests:
+            self.assertIn(f"fn {fn_name}(", thor_rs, f"Missing test '{fn_name}' in thor_salsa_validation.rs")
+
+        sol_doc = (ROOT / "docs" / "VALIDATION_SOL_REAL_DATA.md").read_text(encoding="utf-8")
+        sol_rs = "\n".join(
+            (ROOT / "crates" / "cgs-core" / "tests" / p).read_text(encoding="utf-8")
+            for p in ("common/sol.rs", "sol_real_datasets.rs", "sol_cohesion_audit.rs")
+        )
+        sol_vars = sorted(set(re.findall(r"\b(CGS_SOL_DATA_DIR|HALOSIGHT_TEST_[A-Z0-9_]+)\b", sol_rs)))
+        self.assertGreaterEqual(len(sol_vars), 8)
+        for var in sol_vars:
+            self.assertIn(f"`{var}`", sol_doc, f"Missing '{var}' in docs/VALIDATION_SOL_REAL_DATA.md")
 
     def test_docs_site_completeness_and_zero_cdn(self) -> None:
         docs_dir = ROOT / "docs-site"

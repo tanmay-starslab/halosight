@@ -78,7 +78,7 @@ CGS_UI_DIR=ui/dist ./target/release/cgs-server
 
 ## `/ws/live` Python client returns `401 Unauthorized` or `-32001 Superseded`
 
-- **`401 Unauthorized`:** The server was started with `CGS_LIVE_TOKEN`. Pass the matching token as `Authorization: Bearer <token>` or `?token=<token>` in `CosmicGasLiveClient`.
+- **`401 Unauthorized`:** The server was started with `CGS_LIVE_TOKEN` or `CGS_AUTH_TOKEN`. Pass the matching token as `Authorization: Bearer <token>`, `?token=<token>`, or a `cgs_token` cookie in `HaloSightLiveClient` (`CosmicGasLiveClient`).
 - **`-32001 Superseded`:** Expected safety response when an older `sequence` number arrives after a newer command. Increment `sequence` monotonically on each client request.
 
 ---

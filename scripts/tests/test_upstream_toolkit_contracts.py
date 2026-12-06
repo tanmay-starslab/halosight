@@ -303,8 +303,22 @@ def test_matrix_upstream_claims_have_versions_and_endpoint_markers() -> None:
                 assert re.fullmatch(r"upstream \(v?\d[\w.+-]*\)", mode), f"{tid}: upstream without version: {mode}"
                 assert installed != "not installed", f"{tid}: upstream run but package not installed"
         if endpoint != "native Rust":
-            assert tid in ("camb-class", "pyneb", "rbcodes", "ppxf", "lenstronomy", "radex", "pyigm", "halotools", "phoebe", "colossus"), (
-                f"{tid}: only camb-class, pyneb, rbcodes, ppxf, lenstronomy, radex, pyigm, halotools, phoebe, and colossus endpoints can run upstream"
+            assert tid in (
+                "camb-class",
+                "pyneb",
+                "rbcodes",
+                "ppxf",
+                "lenstronomy",
+                "radex",
+                "pyigm",
+                "halotools",
+                "phoebe",
+                "colossus",
+                "grizli",
+                "rebound",
+                "rockstar",
+            ), (
+                f"{tid}: only camb-class, pyneb, rbcodes, ppxf, lenstronomy, radex, pyigm, halotools, phoebe, colossus, grizli, rebound, and rockstar endpoints can run upstream"
             )
     import toolkit_upstream_matrix as tm
 
