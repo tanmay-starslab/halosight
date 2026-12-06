@@ -1496,7 +1496,17 @@ pub fn project_snapshot_2d_fits_field(
                     Fits2DField::Metallicity => (z_met * safe_w, safe_w),
                     Fits2DField::Ion(ion) => {
                         let n_ion = if ion == IonId::HI {
-                            nh * snapshot.neutral_fraction(i)
+                            if let Some(x) = snapshot.snapshot_x_hi(i) {
+                                nh * x
+                            } else {
+                                ion_number_density(
+                                    IonId::HI,
+                                    nh.max(1e-12),
+                                    temp_k.max(10.0),
+                                    z_met.max(1e-6),
+                                    safe_z,
+                                )
+                            }
                         } else {
                             // tracked element fractions as on the in-app map and ray (#1448)
                             ion_number_density(ion, nh, temp_k, z_met, safe_z)
