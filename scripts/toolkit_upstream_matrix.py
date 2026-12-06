@@ -43,12 +43,18 @@ TOOLKITS = {
 # Toolkit run endpoints that can execute the upstream package (everything else is native Rust;
 # the only other subprocesses in crates/cgs-core/src/*_toolkit.rs are install probes).
 ENDPOINT_UPSTREAM = {
-    "colossus": "upstream colossus via POST /api/toolkits/colossus/upstream or POST /api/toolkits/colossus/run with prefer_upstream=true (scripts/upstream_cosmo_igm_worker.py)",
-    "pyigm": "upstream pyigm FNModel via POST /api/toolkits/pyigm/upstream or POST /api/toolkits/pyigm/run?prefer_upstream=true (scripts/upstream_cosmo_igm_worker.py)",
-    "pyneb": "external_pyneb when PyNeb is installed and mode is Upstream (crates/cgs-server/src/pyneb_toolkit_api.rs)",
-    "rbcodes": "python bridge when prefer_python_bridge, Legendre continuum, rbcodes is installed and its line list has the "
+    "colossus": "upstream_colossus (<ver>) via POST /api/toolkits/colossus/upstream or POST /api/toolkits/colossus/run with JSON prefer_upstream=true or engine_mode=\"upstream\" (scripts/upstream_cosmo_igm_worker.py)",
+    "grizli": "engine_mode=\"upstream\" via POST /api/toolkits/grizli/run when beams_fits_path (*.beams.fits) is supplied and backend mode is not preview (scripts/upstream_grizli_worker.py)",
+    "lenstronomy": "engine_used=\"upstream\" / engine_mode=\"upstream\" via POST /api/toolkits/lenstronomy/run when lenstronomy is installed and engine_mode is auto or upstream (scripts/upstream_lenstronomy_worker.py)",
+    "phoebe": "engine_used=\"upstream_phoebe\" / engine_mode=\"upstream\" via POST /api/toolkits/phoebe/run when phoebe is installed and engine_mode is auto or upstream (scripts/upstream_phoebe_worker.py)",
+    "ppxf": "engine_mode=\"upstream\" via POST /api/toolkits/ppxf/run when ppxf is installed and engine_mode is auto or upstream (scripts/upstream_ppxf_worker.py)",
+    "pyigm": "upstream_pyigm (<ver>) via POST /api/toolkits/pyigm/upstream or POST /api/toolkits/pyigm/run with JSON prefer_upstream=true or engine_mode=\"upstream\" (scripts/upstream_cosmo_igm_worker.py)",
+    "pyneb": "external_pyneb when PyNeb is installed and mode is Upstream / external_pyneb (crates/cgs-server/src/pyneb_toolkit_api.rs)",
+    "radex": "engine_used=\"upstream_pythonradex\" / engine_mode=\"upstream\" via POST /api/toolkits/radex/run when pythonradex is installed and engine_mode is auto or upstream (scripts/upstream_radex_worker.py)",
+    "rbcodes": "python_rbcodes_bridge when prefer_python_bridge, Legendre continuum, rbcodes is installed and its line list has the "
                "requested line within one pixel; its log N is used only when rbcodes' own f-value equals the request f_osc "
                "and it is a detection (crates/cgs-core/src/rbcodes_toolkit.rs)",
+    "rebound": "execution_mode=\"upstream\" via POST /api/toolkits/rebound/run when rebound is installed and engine_mode is auto or upstream (scripts/upstream_rebound_worker.py)",
 }
 
 # Workbench routes: toolkit id -> list of (worker, argv, payload, label).
@@ -150,9 +156,11 @@ def _run(worker: str, argv: list[str], payload: dict) -> dict:
 
 
 def _endpoints(server: str) -> dict:
-    """POST the two toolkit endpoints that can run upstream code and record `engine_used`.
+    """POST toolkit `/run` endpoints that can execute upstream code and record their engine field.
 
-    The server must run with the same Python on PATH/CGS_PYTHON and pyneb mode set to Upstream.
+    The server must run with the same Python on PATH/CGS_PYTHON. Note that `grizli` requires a
+    confined `*.beams.fits` path to trigger upstream mode on `/run`, so it is skipped here unless
+    probed separately.
     """
     import urllib.request
 
@@ -160,18 +168,31 @@ def _endpoints(server: str) -> dict:
     keep = [i for i, w in enumerate(full["wave_a"]) if 1530.0 <= w < 1560.0]  # stay under the point cap
     spec = {k: [full[k][i] for i in keep] for k in ("wave_a", "flux", "err")}
     bodies = {
+        "colossus": {"prefer_upstream": True},
+        "lenstronomy": {"engine_mode": "auto"},
+        "phoebe": {"engine_mode": "auto"},
+        "ppxf": {"engine_mode": "auto"},
+        "pyigm": {"prefer_upstream": True},
         "pyneb": {"engine_mode": "external_pyneb"},
+        "radex": {"engine_mode": "auto"},
         "rbcodes": {
             "custom_spectrum": {"wavelength_obs_a": spec["wave_a"], "flux": spec["flux"], "error": spec["err"]},
             "z_abs": 0.0, "rest_wavelength_a": 1548.204, "f_osc": 0.1908, "prefer_python_bridge": True,
         },
+        "rebound": {"engine_mode": "auto"},
     }
     out = {}
     for tid, body in bodies.items():
         req = urllib.request.Request(f"{server}/api/toolkits/{tid}/run", data=json.dumps(body).encode(),
                                      headers={"content-type": "application/json"})
         try:
-            out[tid] = json.load(urllib.request.urlopen(req, timeout=TIMEOUT_S)).get("engine_used")
+            res = json.load(urllib.request.urlopen(req, timeout=TIMEOUT_S))
+            if tid in ("ppxf", "grizli"):
+                out[tid] = res.get("engine_mode") or res.get("engine_used")
+            elif tid == "rebound":
+                out[tid] = res.get("execution_mode") or res.get("engine_used")
+            else:
+                out[tid] = res.get("engine_used") or res.get("engine_mode")
         except Exception as exc:  # report, never hide, an endpoint failure
             out[tid] = f"error: {exc}"[:120]
     return out
@@ -248,7 +269,8 @@ def render(obs: dict, date: str) -> str:
         "Two surfaces run a toolkit:",
         "",
         "- **Toolkit endpoint** (`/api/toolkits/<id>/run` and siblings, the toolkit window): native Rust in `crates/cgs-core`.",
-        "  Only pyneb and rbcodes can hand the computation to the upstream package.",
+        "  Only `pyneb`, `rbcodes`, `lenstronomy`, `ppxf`, `radex`, `phoebe`, `pyigm`, `colossus`, `grizli`, and `rebound`",
+        "  can hand the computation to the upstream package directly.",
         "- **Workbench route** (`scripts/upstream_*_worker.py`, the Upstream workbenches): calls the upstream",
         "  package when it is importable and reports `engine_mode` (`upstream` or `builtin_preview`).",
         "",

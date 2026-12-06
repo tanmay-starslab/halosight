@@ -261,20 +261,25 @@ make setup &amp;&amp; make dev
 docker build -t halosight:latest .
 
 # Run with read-only simulation snapshots and a persistent SSD tile cache
+export CGS_AUTH_TOKEN="$(openssl rand -hex 24)"
 docker run --rm -p 127.0.0.1:8790:8790 \
   -v /path/to/snapshots:/data:ro \
   -v halosight-cache:/app/.cgs-cache \
+  -e CGS_AUTH_TOKEN \
+  -e CGS_CORS_ALLOW_LOCALHOST=1 \
   -e CGS_SNAPSHOT=demo-cgm \
   halosight:latest
 
 # Verify readiness
-curl -fsS http://127.0.0.1:8790/api/health</code></pre>
+curl -fsS -H "Authorization: Bearer ${CGS_AUTH_TOKEN}" http://127.0.0.1:8790/api/health</code></pre>
           </div>
 
           <div class="callout callout-warn">
             <strong>Remote &amp; Multi-User Security:</strong> Set <code>CGS_AUTH_TOKEN="$(openssl rand -hex 24)"</code>
-            whenever binding beyond loopback. HaloSight also enforces a DNS-rebinding and CORS origin guard
-            (configure trusted non-loopback origins via <code>CGS_CORS_ORIGINS</code>).
+            whenever binding beyond loopback (non-loopback binds refuse to start without it unless
+            <code>CGS_ALLOW_UNAUTHENTICATED_REMOTE=1</code>). HaloSight also enforces a DNS-rebinding and CORS origin guard
+            (set <code>CGS_CORS_ALLOW_LOCALHOST=1</code> for Docker localhost port-forwarding, or list public origins in
+            <code>CGS_CORS_ORIGINS</code> alongside <code>CGS_TRUSTED_PROXIES</code>).
           </div>
 
           <h3 id="install-hpc">Apptainer &amp; ASU Sol Slurm HPC</h3>
@@ -680,7 +685,8 @@ annulus(150.1191,2.2058,15",25") # color=yellow text={Background}
             <code>POST /api/toolkits/&lt;slug&gt;/run</code>). Run computes with the pure-Rust kernel in <code>cgs-core</code>
             and reports it in <code>engine_used</code> (and <code>engine_mode</code> where applicable). Each run also returns
             a reproducible upstream script; <code>pyneb</code>, <code>rbcodes</code>, <code>lenstronomy</code>,
-            <code>ppxf</code>, <code>radex</code>, and <code>phoebe</code> can hand the run itself to the upstream package on
+            <code>ppxf</code>, <code>radex</code>, <code>phoebe</code>, <code>pyigm</code>, <code>colossus</code>,
+            <code>grizli</code>, and <code>rebound</code> can hand the run itself to the upstream package on
             <code>POST /api/toolkits/&lt;slug&gt;/run</code>. The Upstream workbenches call an installed package where
             they have a run path for it and report which engine ran in <code>engine_mode</code>.
           </p>
