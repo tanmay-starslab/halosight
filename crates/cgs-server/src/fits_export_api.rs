@@ -183,6 +183,10 @@ fn direct_axis_ctypes(axis: Option<&str>) -> [&'static str; 2] {
     }
 }
 
+fn default_ra_increases_with_x() -> bool {
+    true
+}
+
 /// Request payload for `POST /api/export/fits-2d`.
 #[derive(Debug, Deserialize)]
 pub struct FitsExport2DRequest {
@@ -234,16 +238,28 @@ pub struct FitsExport2DRequest {
     /// Optional celestial Declination [deg] for TAN WCS export of client-supplied 2D arrays.
     #[serde(default)]
     pub dec_deg: Option<f64>,
-    /// Write `CDELT1 > 0` (RA grows with pixel x), keeping the parity of a source cube that
-    /// has it, such as a PPV cube; default `false` writes the usual East-left `CDELT1 < 0`.
-    #[serde(default)]
+    /// Write `CDELT1 > 0` (RA grows with pixel x) for the extent-based celestial WCS route.
+    /// Defaults to `true` to match the `+los` receding (observer at `-los`) convention used by
+    /// right-handed `ProjectionCamera` views and `ppv_cube_fits`; pass `false` for left-handed
+    /// cameras or East-left maps. Ignored when `cd_deg` or `cdelt_deg` is supplied.
+    #[serde(default = "default_ra_increases_with_x")]
     pub ra_increases_with_x: bool,
-    /// Distance [Mpc] that sets the angular scale of a celestial WCS built from
-    /// `half_extent_kpc`; takes precedence over `redshift` for that scale.
+    /// Local fallback distance [Mpc] that sets the angular scale of a celestial WCS built from
+    /// `half_extent_kpc` when `redshift` is absent or `<= 1e-4` (matching
+    /// `wcs_kpc_per_arcsec_or_distance` and the UI `planck18KpcPerArcsec` scale bar).
     #[serde(default)]
     pub distance_mpc: Option<f64>,
-    /// Source-image pixel scale [deg/px] (`CDELT1`, `CDELT2`). With `ra_deg`/`dec_deg` it is
-    /// written as given, so a loaded sky image keeps its own scale and parity.
+    /// Source-image 1-indexed FITS reference pixel `[CRPIX1, CRPIX2]`. When omitted, defaults
+    /// to the image center `[(nx + 1) / 2, (ny + 1) / 2]`.
+    #[serde(default)]
+    pub crpix: Option<[f64; 2]>,
+    /// Source-image 2x2 WCS `CD` matrix `[CD1_1, CD1_2, CD2_1, CD2_2]` in deg/px. With
+    /// `ra_deg`/`dec_deg`, written verbatim as `CD1_1`..`CD2_2` (preserving rotation, shear,
+    /// and parity), taking precedence over `cdelt_deg` and the extent route.
+    #[serde(default)]
+    pub cd_deg: Option<[f64; 4]>,
+    /// Source-image pixel scale [deg/px] (`CDELT1`, `CDELT2`). With `ra_deg`/`dec_deg` (and no
+    /// `cd_deg`) it is written as given, so a loaded sky image keeps its own scale and parity.
     #[serde(default)]
     pub cdelt_deg: Option<[f64; 2]>,
 }
@@ -435,46 +451,87 @@ pub async fn export_fits_2d_handler(
                 ));
             }
         }
-        // (cdelt1, cdelt2) in deg/px plus a COMMENT naming where the scale came from.
-        let sky_scale: Option<([f64; 2], String)> = match (celestial_wcs, req.cdelt_deg) {
-            (None, _) => None,
-            (Some(_), Some([c1, c2])) => {
-                if !c1.is_finite() || !c2.is_finite() || c1 == 0.0 || c2 == 0.0 {
-                    return bad(format!(
-                        "cdelt_deg must be two finite non-zero numbers, got [{c1}, {c2}]"
-                    ));
-                }
-                Some((
-                    [c1, c2],
-                    "Angular pixel scale taken from the source image WCS".to_string(),
-                ))
+        if let Some([px, py]) = req.crpix {
+            if !px.is_finite() || !py.is_finite() {
+                return bad(format!(
+                    "crpix must be two finite numbers, got [{px}, {py}]"
+                ));
             }
-            (Some(_), None) => {
-                let Some(h) = half_kpc else {
-                    return bad("A celestial WCS needs cdelt_deg, or half_extent_kpc plus distance_mpc or redshift".to_string());
-                };
-                let (kpc_per_arcsec, note) = match (req.distance_mpc, redshift) {
-                    (Some(d), _) => (
-                        cgs_core::regions::wcs_kpc_per_arcsec_or_distance(0.0, d),
-                        format!("Angular scale: D = {d} Mpc (supplied distance)"),
-                    ),
-                    // the helper uses the Planck18 angular-diameter distance above z = 1e-4
-                    (None, Some(z)) if z > 1e-4 => (
-                        cgs_core::regions::wcs_kpc_per_arcsec_or_distance(z, f64::NAN),
-                        format!("Angular scale: z = {z} (Planck18 angular-diameter distance)"),
-                    ),
-                    _ => {
-                        return bad("A celestial WCS from half_extent_kpc needs distance_mpc or redshift > 1e-4".to_string());
+        }
+        enum DirectSkyTransform {
+            Cd([f64; 4]),
+            Cdelt([f64; 2]),
+        }
+        // Linear celestial transform (deg/px) plus a COMMENT naming where the scale came from.
+        let sky_scale: Option<(DirectSkyTransform, String)> =
+            match (celestial_wcs, req.cd_deg, req.cdelt_deg) {
+                (None, _, _) => None,
+                (Some(_), Some(cd @ [c11, c12, c21, c22]), _) => {
+                    let det = c11 * c22 - c12 * c21;
+                    if !c11.is_finite()
+                        || !c12.is_finite()
+                        || !c21.is_finite()
+                        || !c22.is_finite()
+                        || !det.is_finite()
+                        || det == 0.0
+                    {
+                        return bad(format!(
+                            "cd_deg must be a finite non-singular 2x2 matrix, got {cd:?}"
+                        ));
                     }
-                };
-                let sign_x = if req.ra_increases_with_x { 1.0 } else { -1.0 };
-                let deg = |n: usize| ((2.0 * h) / (n as f64)) / kpc_per_arcsec / 3600.0;
-                Some((
-                    [sign_x * deg(nx), deg(ny)],
-                    format!("{note}, half_extent = {h} kpc"),
-                ))
-            }
-        };
+                    Some((
+                        DirectSkyTransform::Cd(cd),
+                        "Angular WCS CD matrix taken from the source image WCS".to_string(),
+                    ))
+                }
+                (Some(_), None, Some([c1, c2])) => {
+                    if !c1.is_finite() || !c2.is_finite() || c1 == 0.0 || c2 == 0.0 {
+                        return bad(format!(
+                            "cdelt_deg must be two finite non-zero numbers, got [{c1}, {c2}]"
+                        ));
+                    }
+                    Some((
+                        DirectSkyTransform::Cdelt([c1, c2]),
+                        "Angular pixel scale taken from the source image WCS".to_string(),
+                    ))
+                }
+                (Some(_), None, None) => {
+                    let Some(h) = half_kpc else {
+                        return bad(
+                            "A celestial WCS needs cd_deg, cdelt_deg, or half_extent_kpc plus redshift > 1e-4 or distance_mpc"
+                                .to_string(),
+                        );
+                    };
+                    // Match `wcs_kpc_per_arcsec_or_distance(z, D)` and UI `planck18KpcPerArcsec(z, D)`:
+                    // Planck18 D_A(z) wins when z > 1e-4; distance_mpc is the local fallback.
+                    let (kpc_per_arcsec, note) = match (redshift, req.distance_mpc) {
+                        (Some(z), _) if z > 1e-4 => (
+                            cgs_core::regions::wcs_kpc_per_arcsec_or_distance(z, f64::NAN),
+                            format!("Angular scale: z = {z} (Planck18 angular-diameter distance)"),
+                        ),
+                        (_, Some(d)) => (
+                            cgs_core::regions::wcs_kpc_per_arcsec_or_distance(0.0, d),
+                            format!("Angular scale: D = {d} Mpc (supplied distance)"),
+                        ),
+                        _ => {
+                            return bad(
+                                "A celestial WCS from half_extent_kpc needs redshift > 1e-4 or distance_mpc"
+                                    .to_string(),
+                            );
+                        }
+                    };
+                    let sign_x = if req.ra_increases_with_x { 1.0 } else { -1.0 };
+                    // half_extent_kpc spans the longest axis max(nx, ny), so pixels stay square
+                    // on non-square maps (matching FitsWorkspace and IfuViewerModal).
+                    let max_n = nx.max(ny) as f64;
+                    let pix_deg = ((2.0 * h) / max_n) / kpc_per_arcsec / 3600.0;
+                    Some((
+                        DirectSkyTransform::Cdelt([sign_x * pix_deg, pix_deg]),
+                        format!("{note}, half_extent = {h} kpc"),
+                    ))
+                }
+            };
+        let crpix_req = req.crpix;
         let axis_ctypes = direct_axis_ctypes(req.axis.as_deref());
         let axis_label = req
             .axis
@@ -489,6 +546,10 @@ pub async fn export_fits_2d_handler(
                 pixels.push(opt.filter(|v| v.is_finite()).unwrap_or(f32::NAN));
             }
             drop(raw_vals);
+            let max_n = nx.max(ny) as f64;
+            let h_base = half_kpc.unwrap_or(1.0);
+            let half_x = h_base * (nx as f64) / max_n;
+            let half_y = h_base * (ny as f64) / max_n;
             let mut meta = FitsWcsMetadata::physical_kpc_2d(
                 object_label,
                 layer_raw,
@@ -496,22 +557,32 @@ pub async fn export_fits_2d_handler(
                 "CosmicGasStudio",
                 nx,
                 ny,
-                half_kpc.unwrap_or(1.0),
-                half_kpc.unwrap_or(1.0),
+                half_x,
+                half_y,
                 [0.0, 0.0],
                 axis_ctypes,
                 redshift.unwrap_or(0.0),
             );
             // REDSHIFT is written only when the caller knows it.
             meta.redshift = redshift;
-            if let (Some((ra_deg, dec_deg)), Some((cdelt, note))) = (celestial_wcs, sky_scale) {
+            if let (Some((ra_deg, dec_deg)), Some((transform, note))) = (celestial_wcs, sky_scale) {
                 meta.ctype = [
                     "RA---TAN".to_string(),
                     "DEC--TAN".to_string(),
                     "Z-KPC".to_string(),
                 ];
+                if let Some([px, py]) = crpix_req {
+                    meta.crpix = [px, py, 1.0];
+                }
                 meta.crval = [ra_deg, dec_deg, 0.0];
-                meta.cdelt = [cdelt[0], cdelt[1], 1.0];
+                match transform {
+                    DirectSkyTransform::Cd(cd) => {
+                        meta.cd = Some(cd);
+                    }
+                    DirectSkyTransform::Cdelt(cdelt) => {
+                        meta.cdelt = [cdelt[0], cdelt[1], 1.0];
+                    }
+                }
                 meta.cunit = ["deg".to_string(), "deg".to_string(), "kpc".to_string()];
                 meta.comments.push(format!(
                     "Celestial TAN WCS centered at RA={ra_deg:.6} deg Dec={dec_deg:.6} deg"
@@ -529,6 +600,8 @@ pub async fn export_fits_2d_handler(
                 meta.cunit = ["pix".to_string(), "pix".to_string(), "pix".to_string()];
                 meta.comments
                     .push("No physical extent supplied: pixel-only WCS".to_string());
+            } else if let Some([px, py]) = crpix_req {
+                meta.crpix = [px, py, 1.0];
             }
             if let Some(ax) = axis_label {
                 meta.comments.push(format!(
@@ -1236,7 +1309,8 @@ mod tests {
         assert_eq!(hdr_sky.ctype[1], "DEC--TAN");
         assert!((hdr_sky.crval[0] - 184.7396).abs() < 1e-4);
         assert!((hdr_sky.crval[1] - 47.3037).abs() < 1e-4);
-        assert!(hdr_sky.cdelt[0] < 0.0, "default East-left parity");
+        // Issue #1524: default matches +los receding (observer at -los) right-handed camera parity.
+        assert!(hdr_sky.cdelt[0] > 0.0, "default +los receding parity (CDELT1 > 0)");
         // z = 0.01 > 1e-4: the scale is the Planck18 D_A one, not a fallback distance.
         let want = (100.0 / 8.0) / cgs_core::regions::wcs_kpc_per_arcsec(0.01) / 3600.0;
         assert!(
@@ -1244,10 +1318,10 @@ mod tests {
             "{:?}",
             hdr_sky.cdelt
         );
-        assert!((hdr_sky.cdelt[0] / -want - 1.0).abs() < 1e-6);
+        assert!((hdr_sky.cdelt[0] / want - 1.0).abs() < 1e-6);
 
-        // 3. A source cube with RA growing along x (PPV) keeps that parity on export.
-        let resp_ppv = app
+        // 3. Explicit ra_increases_with_x: false emits East-left CDELT1 < 0.
+        let resp_lh = app
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -1261,7 +1335,7 @@ mod tests {
                             "redshift": 0.01,
                             "ra_deg": 0.0,
                             "dec_deg": 0.0,
-                            "ra_increases_with_x": true,
+                            "ra_increases_with_x": false,
                             "values": vals
                         })
                         .to_string(),
@@ -1270,10 +1344,11 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(resp_ppv.status(), StatusCode::OK);
-        let bytes_ppv = resp_ppv.into_body().collect().await.unwrap().to_bytes();
-        let hdr_ppv = inspect_fits_header(&bytes_ppv).expect("valid celestial direct FITS");
-        assert!((hdr_ppv.cdelt[0] + hdr_sky.cdelt[0]).abs() < 1e-15, "{:?}", hdr_ppv.cdelt);
+        assert_eq!(resp_lh.status(), StatusCode::OK);
+        let bytes_lh = resp_lh.into_body().collect().await.unwrap().to_bytes();
+        let hdr_lh = inspect_fits_header(&bytes_lh).expect("valid celestial direct FITS");
+        assert!(hdr_lh.cdelt[0] < 0.0, "ra_increases_with_x=false must emit CDELT1 < 0");
+        assert!((hdr_lh.cdelt[0] + hdr_sky.cdelt[0]).abs() < 1e-15, "{:?}", hdr_lh.cdelt);
     }
 
     #[tokio::test]
@@ -1498,7 +1573,7 @@ mod tests {
         let kpc_per_arcsec = 16.5e3 / (180.0 * 3600.0 / std::f64::consts::PI);
         let want = (100.0 / 4.0) / kpc_per_arcsec / 3600.0;
         assert!(
-            (summary.cdelt[0] + want).abs() < 1e-6 * want,
+            (summary.cdelt[0] - want).abs() < 1e-6 * want,
             "{:?} vs {want}",
             summary.cdelt
         );
@@ -1522,6 +1597,126 @@ mod tests {
         );
         assert!((summary.cdelt[1] - 3.0e-4).abs() < 1e-12);
         assert_eq!(summary.ctype[0], "RA---TAN");
+    }
+
+    #[tokio::test]
+    async fn direct_2d_preserves_crpix_rotation_nonsquare_extent_and_z_precedence() {
+        let app = test_router();
+
+        // 1. Source CRPIX + rotated CD matrix must round-trip without CDELT1/CDELT2.
+        let scale = 2.5e-4_f64;
+        let theta = 30.0_f64.to_radians();
+        let (s, c) = theta.sin_cos();
+        let cd = [-scale * c, scale * s, scale * s, scale * c];
+        let (status, bytes) = post_direct_2d(
+            &app,
+            serde_json::json!({
+                "nx": 8,
+                "ny": 6,
+                "ra_deg": 150.0,
+                "dec_deg": 2.0,
+                "crpix": [2.25, 5.75],
+                "cd_deg": cd,
+                "values": vec![1.0f32; 48]
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let summary = inspect_fits_header(&bytes).unwrap();
+        assert!((summary.crpix[0] - 2.25).abs() < 1e-12);
+        assert!((summary.crpix[1] - 5.75).abs() < 1e-12);
+        let parsed_cd = summary.cd.expect("rotated CD matrix must be written");
+        for (got, want) in parsed_cd.iter().zip(cd.iter()) {
+            assert!((got - want).abs() < 1e-12, "{got} vs {want}");
+        }
+        let hdr = header_text(&bytes);
+        assert!(hdr.contains("CD1_1   ="), "{hdr}");
+        assert!(!hdr.contains("CDELT1  ="), "CDELT1 must not accompany CDi_j");
+
+        // Singular CD matrix must be rejected with 400.
+        let (bad_status, _) = post_direct_2d(
+            &app,
+            serde_json::json!({
+                "nx": 4,
+                "ny": 4,
+                "ra_deg": 150.0,
+                "dec_deg": 2.0,
+                "cd_deg": [1e-4, 2e-4, 2e-4, 4e-4],
+                "values": vec![1.0f32; 16]
+            }),
+        )
+        .await;
+        assert_eq!(bad_status, StatusCode::BAD_REQUEST);
+
+        // 2. Non-square extent route (nx=16, ny=8): square pixels from max(nx, ny), not 2h/ny.
+        let (status, bytes) = post_direct_2d(
+            &app,
+            serde_json::json!({
+                "nx": 16,
+                "ny": 8,
+                "half_extent_kpc": 50.0,
+                "redshift": 0.01,
+                "ra_deg": 150.0,
+                "dec_deg": 2.0,
+                "values": vec![1.0f32; 128]
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let summary = inspect_fits_header(&bytes).unwrap();
+        let want_deg = (100.0 / 16.0) / cgs_core::regions::wcs_kpc_per_arcsec(0.01) / 3600.0;
+        assert!(
+            (summary.cdelt[0] - want_deg).abs() < 1e-9 * want_deg,
+            "{:?} vs {want_deg}",
+            summary.cdelt
+        );
+        assert!(
+            (summary.cdelt[1] - want_deg).abs() < 1e-9 * want_deg,
+            "shorter axis must keep square pixel scale: {:?} vs {want_deg}",
+            summary.cdelt
+        );
+
+        // Non-square physical kpc export also keeps square pixels.
+        let (status, bytes) = post_direct_2d(
+            &app,
+            serde_json::json!({
+                "nx": 16,
+                "ny": 8,
+                "half_extent_kpc": 50.0,
+                "values": vec![1.0f32; 128]
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let summary = inspect_fits_header(&bytes).unwrap();
+        assert!((summary.cdelt[0] - 6.25).abs() < 1e-12);
+        assert!((summary.cdelt[1] - 6.25).abs() < 1e-12);
+
+        // 3. Distance vs redshift precedence: z > 1e-4 wins over distance_mpc, matching
+        // wcs_kpc_per_arcsec_or_distance(z, D) and UI planck18KpcPerArcsec(z, D).
+        let (status, bytes) = post_direct_2d(
+            &app,
+            serde_json::json!({
+                "nx": 8,
+                "ny": 8,
+                "half_extent_kpc": 50.0,
+                "redshift": 0.05,
+                "distance_mpc": 16.5,
+                "ra_deg": 150.0,
+                "dec_deg": 2.0,
+                "values": vec![1.0f32; 64]
+            }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let summary = inspect_fits_header(&bytes).unwrap();
+        let want_z =
+            (100.0 / 8.0) / cgs_core::regions::wcs_kpc_per_arcsec_or_distance(0.05, 16.5) / 3600.0;
+        assert!(
+            (summary.cdelt[1] - want_z).abs() < 1e-9 * want_z,
+            "z > 1e-4 must win over distance_mpc: {:?} vs {want_z}",
+            summary.cdelt
+        );
     }
 
     #[test]
