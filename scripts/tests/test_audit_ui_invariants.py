@@ -118,6 +118,19 @@ def test_contrast_ratio_matches_wcag_reference() -> None:
 
 def test_repository_passes_owner_rule_checks() -> None:
     root = Path(__file__).resolve().parents[2]
-    for check in CHECKS:
+    for check in [*CHECKS, audit.check_portal_exports_invariant]:
         _, violations = check(root)
         assert violations == [], violations[:5]
+
+
+def test_portal_exports_invariant_flags_missing_export(tmp_path: Path) -> None:
+    tree = _tree(
+        tmp_path,
+        {
+            "portals/cgm/js/viewer3d.js": 'import { multiMessengerList } from "./vizdata.js";\nexport { multiMessengerList };\n',
+            "portals/cgm/js/vizdata.js": "export const SCHEMA = 'tng50-viz/2';\n",
+        },
+    )
+    _, violations = audit.check_portal_exports_invariant(tree)
+    assert len(violations) == 1
+    assert "multiMessengerList" in violations[0]
