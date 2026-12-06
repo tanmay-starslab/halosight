@@ -601,3 +601,210 @@ def test_b1_phys_01_02_04_05_06_hardening(synthetic_yt_worker: yw.YtWorkbenchWor
     assert phase_resp["ok"] is True
     assert phase_resp["result"]["frb"]["x_label"] == "log10(density)"
     assert phase_resp["result"]["frb"]["y_label"] == "log10(temperature)"
+
+
+@pytest.mark.skipif(not HAS_YT, reason="yt/unyt not installed")
+def test_r30_derived_field_safety_center_units_nan_particles_annotations_and_container_kind(
+    synthetic_yt_worker: yw.YtWorkbenchWorker,
+    tmp_path: Path,
+) -> None:
+    # 1. Built-in yt derived field and on-disk field overrides must be rejected without deleting
+    #    the underlying field on subsequent requests.
+    for target_name in ("mass", "density"):
+        resp = synthetic_yt_worker.handle_request(
+            {
+                "id": f"collide-{target_name}",
+                "op": "execute",
+                "params": {
+                    "dataset_id": "syn-ds-1",
+                    "container": {"kind": "all_data"},
+                    "derived_fields": [
+                        {
+                            "ftype": "gas",
+                            "name": target_name,
+                            "formula": "rho * 2.0",
+                            "units": "g/cm**3" if target_name == "density" else "Msun",
+                            "aliases": {"rho": ["gas", "density"]},
+                            "sampling_type": "local",
+                        }
+                    ],
+                    "plot": {"mode": "volume_stats", "field": ["gas", "mass"], "n_bins": 16},
+                },
+            }
+        )
+        assert resp["ok"] is False
+        assert resp["error"]["code"] == "INVALID_FIELD"
+
+    # Built-in ("gas", "mass") must still exist after the failed collision above
+    after_resp = synthetic_yt_worker.handle_request(
+        {
+            "id": "mass-intact",
+            "op": "execute",
+            "params": {
+                "dataset_id": "syn-ds-1",
+                "container": {"kind": "all_data"},
+                "derived_fields": [],
+                "plot": {"mode": "volume_stats", "field": ["gas", "mass"], "n_bins": 16},
+            },
+        }
+    )
+    assert after_resp["ok"] is True, after_resp
+
+    # 2. Self-referential alias must return INVALID_FIELD (not RecursionError)
+    self_alias_resp = synthetic_yt_worker.handle_request(
+        {
+            "id": "self-alias",
+            "op": "execute",
+            "params": {
+                "dataset_id": "syn-ds-1",
+                "container": {"kind": "all_data"},
+                "derived_fields": [
+                    {
+                        "ftype": "gas",
+                        "name": "self_ref_test",
+                        "formula": "x * 2.0",
+                        "units": "g/cm**3",
+                        "aliases": {"x": ["gas", "self_ref_test"]},
+                        "sampling_type": "local",
+                    }
+                ],
+                "plot": {"mode": "volume_stats", "field": ["gas", "density"], "n_bins": 16},
+            },
+        }
+    )
+    assert self_alias_resp["ok"] is False
+    assert self_alias_resp["error"]["code"] == "INVALID_FIELD"
+
+    # 3. Missing container "kind" must return INVALID_CONTAINER (not silently default to all_data)
+    bad_cont_resp = synthetic_yt_worker.handle_request(
+        {
+            "id": "missing-kind",
+            "op": "execute",
+            "params": {
+                "dataset_id": "syn-ds-1",
+                "container": {"type": "all_data"},
+                "derived_fields": [],
+                "plot": {"mode": "volume_stats", "field": ["gas", "density"], "n_bins": 16},
+            },
+        }
+    )
+    assert bad_cont_resp["ok"] is False
+    assert bad_cont_resp["error"]["code"] == "INVALID_CONTAINER"
+
+    # 4. generate_reproducible_script preserves center_units on sphere & disk
+    for kind in ("sphere", "disk"):
+        cont = {
+            "kind": kind,
+            "center": [500.0, 500.0, 500.0],
+            "center_units": "kpc",
+            "radius": 200.0,
+            "radius_units": "kpc",
+            "normal": [0.0, 0.0, 1.0],
+            "height": 50.0,
+            "height_units": "kpc",
+        }
+        script, _ = yw.generate_reproducible_script(
+            "/data/DD0010/DD0010",
+            cont,
+            [],
+            {"mode": "slice", "field": ["gas", "density"], "axis": "z"},
+        )
+        assert "ds.arr([500.0, 500.0, 500.0], 'kpc')" in script
+
+    # 5. Annotations are validated, rendered on slice, and exported to python_script
+    ann_resp = synthetic_yt_worker.handle_request(
+        {
+            "id": "slice-ann",
+            "op": "execute",
+            "params": {
+                "dataset_id": "syn-ds-1",
+                "container": {"kind": "all_data"},
+                "derived_fields": [],
+                "plot": {
+                    "mode": "slice",
+                    "field": ["gas", "density"],
+                    "axis": "z",
+                    "resolution": 64,
+                    "annotations": ["timestamp", "scale", "grids"],
+                },
+            },
+        }
+    )
+    assert ann_resp["ok"] is True, ann_resp
+    assert ann_resp["result"]["annotations"] == ["timestamp", "scale", "grids"]
+    assert "p.annotate_timestamp()" in ann_resp["result"]["python_script"]
+    assert "p.annotate_scale()" in ann_resp["result"]["python_script"]
+    assert "p.annotate_grids()" in ann_resp["result"]["python_script"]
+
+    bad_ann_resp = synthetic_yt_worker.handle_request(
+        {
+            "id": "vol-ann",
+            "op": "execute",
+            "params": {
+                "dataset_id": "syn-ds-1",
+                "container": {"kind": "all_data"},
+                "derived_fields": [],
+                "plot": {
+                    "mode": "volume_stats",
+                    "field": ["gas", "density"],
+                    "annotations": ["timestamp"],
+                },
+            },
+        }
+    )
+    assert bad_ann_resp["ok"] is False
+    assert bad_ann_resp["error"]["code"] == "PLOT_ERROR"
+
+    # 6. Particle mode sanitizes NaN/Inf particle coordinates instead of crashing in np.histogram2d
+    import numpy as np
+    import yt
+
+    n = 8
+    px = np.linspace(100.0, 900.0, 16)
+    py = np.linspace(100.0, 900.0, 16)
+    pz = np.linspace(100.0, 900.0, 16)
+    px[0] = np.nan
+    py[1] = np.inf
+    ds_nan_p = yt.load_uniform_grid(
+        {
+            "density": (np.full((n, n, n), 1e-26), "g/cm**3"),
+            ("io", "particle_position_x"): (px, "kpc"),
+            ("io", "particle_position_y"): (py, "kpc"),
+            ("io", "particle_position_z"): (pz, "kpc"),
+            ("io", "particle_mass"): (np.full(16, 1e6), "Msun"),
+        },
+        (n, n, n),
+        length_unit="kpc",
+        bbox=np.array([[0.0, 1000.0]] * 3),
+    )
+    synthetic_yt_worker.register_dataset_instance("syn-nan-p", ds_nan_p, "syn_nan_p")
+    nan_p_resp = synthetic_yt_worker.handle_request(
+        {
+            "id": "nan-particles",
+            "op": "execute",
+            "params": {
+                "dataset_id": "syn-nan-p",
+                "container": {"kind": "all_data"},
+                "derived_fields": [],
+                "plot": {
+                    "mode": "particle",
+                    "field": ["gas", "density"],
+                    "axis": "z",
+                    "ptype": "io",
+                    "n_bins": 16,
+                },
+            },
+        }
+    )
+    assert nan_p_resp["ok"] is True, nan_p_resp
+    assert nan_p_resp["result"]["png_base64"]
+
+    # 7. _dataset_key reflects child file changes inside directory-based datasets
+    ds_dir = tmp_path / "plt00000"
+    ds_dir.mkdir()
+    hdr = ds_dir / "Header"
+    hdr.write_text("v1\n", encoding="utf-8")
+    key1 = synthetic_yt_worker._dataset_key(ds_dir)
+    hdr.write_text("v2-changed\n", encoding="utf-8")
+    key2 = synthetic_yt_worker._dataset_key(ds_dir)
+    assert key1 != key2

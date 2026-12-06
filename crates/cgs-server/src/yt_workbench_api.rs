@@ -1935,6 +1935,72 @@ mod tests {
         assert!(validate_execute_request(&req).is_ok());
     }
 
+    #[tokio::test]
+    async fn map_worker_response_maps_ok_and_error_codes_to_expected_http_statuses() {
+        let ok_resp = map_worker_response(serde_json::json!({
+            "ok": true,
+            "result": { "dataset_id": "ds-ok" }
+        }));
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let ok_bytes = ok_resp.into_body().collect().await.unwrap().to_bytes();
+        let ok_json: serde_json::Value = serde_json::from_slice(&ok_bytes).unwrap();
+        assert_eq!(ok_json["dataset_id"], "ds-ok");
+
+        let cases = [
+            ("YT_NOT_INSTALLED", StatusCode::SERVICE_UNAVAILABLE),
+            ("INVALID_FIELD", StatusCode::BAD_REQUEST),
+            ("INVALID_CONTAINER", StatusCode::BAD_REQUEST),
+            ("UNIT_ERROR", StatusCode::BAD_REQUEST),
+            ("LOAD_FAILED", StatusCode::UNPROCESSABLE_ENTITY),
+            ("PLOT_ERROR", StatusCode::UNPROCESSABLE_ENTITY),
+            ("INTERNAL_ERROR", StatusCode::INTERNAL_SERVER_ERROR),
+        ];
+        for (code, expected_status) in cases {
+            let resp = map_worker_response(serde_json::json!({
+                "ok": false,
+                "error": { "code": code, "message": format!("msg for {code}") }
+            }));
+            assert_eq!(resp.status(), expected_status, "code {code}");
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["code"], code);
+            if code == "YT_NOT_INSTALLED" {
+                assert_eq!(body["install_command"], "pip install yt unyt");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn worker_manager_ipc_calls_subprocess_and_recycles_when_python_changes() {
+        let mgr = YtWorkerManager::new();
+        let python = resolve_python_executable();
+        let status_val = mgr
+            .call((&python, None), "status", serde_json::json!({}), PROBE_TIMEOUT)
+            .await
+            .expect("worker status call should succeed over stdio IPC");
+        assert_eq!(status_val["ok"], serde_json::json!(true));
+        assert!(status_val["result"].is_object());
+
+        let err_val = mgr
+            .call(
+                (&python, None),
+                "unknown_op",
+                serde_json::json!({}),
+                PROBE_TIMEOUT,
+            )
+            .await
+            .expect("worker unknown_op should return structured JSON error");
+        assert_eq!(err_val["ok"], serde_json::json!(false));
+        assert_eq!(err_val["error"]["code"], serde_json::json!("UNKNOWN_OP"));
+
+        // Switching group recycles the persistent worker cleanly
+        let status_iso = mgr
+            .call((&python, Some("cgm")), "status", serde_json::json!({}), PROBE_TIMEOUT)
+            .await
+            .expect("worker call after recycling with group=Some(cgm) should succeed");
+        assert_eq!(status_iso["ok"], serde_json::json!(true));
+    }
+
     #[cfg(unix)]
     #[tokio::test]
     async fn status_handler_uses_managed_cgm_env_and_invalidates_cache_on_install() {
