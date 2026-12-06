@@ -1240,7 +1240,7 @@ use std::io::Read;
         assert_eq!(resp_spec.status(), StatusCode::OK);
         let body = resp_spec.into_body().collect().await.unwrap().to_bytes();
         let spec: serde_json::Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(spec["provenance"], "THOR · CLOUDY c17.03 (HF SSD)");
+        assert_eq!(spec["provenance"], "Hosted Atlas (HF SSD)");
         assert_eq!(spec["sid"], "rand_b045_a120_s99");
         assert_eq!(spec["tngs_version"], 2);
         assert_eq!(spec["lines"]["OVI"]["n"], 3);
