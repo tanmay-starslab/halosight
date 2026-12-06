@@ -1272,6 +1272,119 @@ def test_write_cgs1_v4_elements_cosmology_periodic_vsys_and_basis():
         assert basis == (0.8, 0.6, 0.0, -0.6, 0.8, 0.0, 0.0, 0.0, 1.0)
 
 
+def test_per_dataset_cgs_conversion_factor_without_units_group_for_idx_center_stars_bh_and_r200c():
+    """Per-dataset CGSConversionFactor (Mpc coords without /Units) must scale consistently across
+    PartType0, build_cgs_idx, _estimate_dense_center, _estimate_r200c_kpc, stars, and BHs."""
+    MPC_CM = 1000.0 * KPC_CM
+    MSUN_G = br.MSUN_G
+    KMS_CMS = br.UNIT_VEL_CMS
+    a = 0.5
+    h = 0.7
+    z = 1.0 / a - 1.0
+
+    def tag_cgs(ds, cgs: float, aexp: float = 0.0, hexp: float = 0.0) -> None:
+        ds.attrs["CGSConversionFactor"] = cgs
+        ds.attrs["aexp-scale-exponent"] = aexp
+        ds.attrs["h-scale-exponent"] = hexp
+
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "mpc_cgs_attr_cutout.hdf5")
+        idx_out = os.path.join(d, "mpc_cgs_attr_cutout.hdf5.cgs-idx")
+        with h5py.File(p, "w") as f:
+            hdr = f.create_group("Header").attrs
+            # BoxSize = 2.0 cMpc/h -> physical ~ 1428.57 kpc, large enough to be > 2.2 * 2 * r_p95
+            # so zoom R200c branch runs if uncropped, and coordinates are in cMpc/h via CGSConversionFactor!
+            hdr["BoxSize"] = 2.0 * 1000.0  # kpc/h header box (approx 1428 kpc)
+            hdr["Redshift"] = z
+            hdr["Time"] = a
+            hdr["HubbleParam"] = h
+            hdr["Omega0"] = 0.3089
+            hdr["OmegaLambda"] = 0.6911
+            hdr["ComovingIntegrationOn"] = 1
+            hdr["NumPart_ThisFile"] = np.array([120, 40, 0, 0, 4, 1], dtype=np.int32)
+            hdr["NumPart_Total"] = np.array([120, 40, 0, 0, 4, 1], dtype=np.uint32)
+
+            # Gas: 120 cells around 0.5 cMpc/h (= 357.143 kpc physical), with dense core tightly at [0.5, 0.5, 0.5]
+            rng = np.random.default_rng(7)
+            c_mpc = np.array([0.5, 0.5, 0.5]) + rng.normal(0.0, 0.02, (120, 3))
+            c_mpc[:20] = np.array([0.5, 0.5, 0.5]) + rng.normal(0.0, 1e-5, (20, 3))
+            pt0 = f.create_group("PartType0")
+            tag_cgs(pt0.create_dataset("Coordinates", data=c_mpc.astype(np.float64)), MPC_CM, 1.0, -1.0)
+            tag_cgs(pt0.create_dataset("Velocities", data=np.zeros((120, 3), dtype=np.float32)), KMS_CMS, 0.5, 0.0)
+            rho_vals = np.full(120, 1e-6, dtype=np.float64)
+            rho_vals[:20] = 1e-1
+            tag_cgs(pt0.create_dataset("Density", data=rho_vals), 1e10 * MSUN_G / (MPC_CM ** 3), -3.0, 2.0)
+            tag_cgs(pt0.create_dataset("Masses", data=np.full(120, 1e-5, dtype=np.float64)), 1e10 * MSUN_G, 0.0, -1.0)
+            tag_cgs(pt0.create_dataset("Temperature", data=np.full(120, 1e4, dtype=np.float32)), 1.0, 0.0, 0.0)
+            tag_cgs(pt0.create_dataset("SmoothingLength", data=np.full(120, 0.005, dtype=np.float32)), MPC_CM, 1.0, -1.0)
+            pt0.create_dataset("Metallicity", data=np.full(120, 0.0127, dtype=np.float32))
+
+            # DM: 40 particles around 0.5 cMpc/h
+            c1_mpc = np.array([0.5, 0.5, 0.5]) + rng.normal(0.0, 0.02, (40, 3))
+            pt1 = f.create_group("PartType1")
+            tag_cgs(pt1.create_dataset("Coordinates", data=c1_mpc.astype(np.float64)), MPC_CM, 1.0, -1.0)
+            tag_cgs(pt1.create_dataset("Masses", data=np.full(40, 1.0, dtype=np.float64)), 1e10 * MSUN_G, 0.0, -1.0)
+
+            # Stars: 4 stars offset by +0.01 cMpc/h from (0.5, 0.5, 0.5)
+            c4_mpc = np.tile([0.51, 0.5, 0.5], (4, 1))
+            pt4 = f.create_group("PartType4")
+            tag_cgs(pt4.create_dataset("Coordinates", data=c4_mpc.astype(np.float64)), MPC_CM, 1.0, -1.0)
+            tag_cgs(pt4.create_dataset("Velocities", data=np.zeros((4, 3), dtype=np.float32)), KMS_CMS, 0.5, 0.0)
+            tag_cgs(pt4.create_dataset("Masses", data=np.full(4, 2e-5, dtype=np.float64)), 1e10 * MSUN_G, 0.0, -1.0)
+            tag_cgs(pt4.create_dataset("StellarHsml", data=np.full(4, 0.002, dtype=np.float32)), MPC_CM, 1.0, -1.0)
+            pt4.create_dataset("StellarFormationTime", data=np.full(4, 0.3, dtype=np.float32))
+            pt4.create_dataset("Metallicity", data=np.full(4, 0.0127, dtype=np.float32))
+
+            # BH: 1 BH offset by -0.01 cMpc/h from (0.5, 0.5, 0.5)
+            pt5 = f.create_group("PartType5")
+            tag_cgs(pt5.create_dataset("Coordinates", data=np.array([[0.49, 0.5, 0.5]], dtype=np.float64)), MPC_CM, 1.0, -1.0)
+            tag_cgs(pt5.create_dataset("Velocities", data=np.zeros((1, 3), dtype=np.float32)), KMS_CMS, 0.5, 0.0)
+            tag_cgs(pt5.create_dataset("BH_Mass", data=np.array([1e-3], dtype=np.float64)), 1e10 * MSUN_G, 0.0, -1.0)
+            tag_cgs(pt5.create_dataset("BH_Mdot", data=np.array([1e-4], dtype=np.float64)), MSUN_G / br.YR_TO_S, 0.0, 0.0)
+
+        mpc_to_kpc = 1000.0 * (a / h)
+        # 1. build_cgs_idx must place domain around 0.5 * 1000 * a / h ~ 357 kpc (not 0.357 kpc!)
+        idx_summary = br.build_cgs_idx(p, idx_out, brick_cells=64)
+        assert idx_summary["domain_min"][0] > 200.0, f"build_cgs_idx ignored CGSConversionFactor: {idx_summary}"
+
+        # 2. _estimate_dense_center (used when radius_kpc is set without center_kpc) must find ~ 357 kpc
+        meta_r, arr_r, stars_r, _stats_r = br.load_parttype0_multifile(p, radius_kpc=50.0)
+        np.testing.assert_allclose(meta_r["center_kpc"], [0.5 * mpc_to_kpc] * 3, rtol=0.05)
+        assert stars_r is not None and len(stars_r["x_kpc"]) == 4
+        star_dist = np.sqrt(stars_r["x_kpc"][0] ** 2 + stars_r["y_kpc"][0] ** 2 + stars_r["z_kpc"][0] ** 2)
+        assert abs(star_dist - 0.01 * mpc_to_kpc) < 2.0, f"star offset wrong (1000x mismatch?): {star_dist}"
+        np.testing.assert_allclose(stars_r["hsml_kpc"], 0.002 * mpc_to_kpc, rtol=1e-4)
+        np.testing.assert_allclose(stars_r["mass_msun"], 2e-5 * 1e10 / h, rtol=1e-4)
+
+        # 3. Black holes loaded with same radius crop must be ~ 0.01 * mpc_to_kpc away, not 1000x off
+        assert "_black_holes" in arr_r and arr_r["_black_holes"] is not None
+        bh = arr_r["_black_holes"]
+        bh_dist = np.sqrt(bh["x_kpc"][0] ** 2 + bh["y_kpc"][0] ** 2 + bh["z_kpc"][0] ** 2)
+        assert abs(bh_dist - 0.01 * mpc_to_kpc) < 2.0, f"BH offset wrong (1000x mismatch?): {bh_dist}"
+        np.testing.assert_allclose(bh["mass_msun"], 1e-3 * 1e10 / h, rtol=1e-4)
+        np.testing.assert_allclose(bh["mdot_msun_yr"], 1e-4, rtol=1e-4)
+
+        # 4. _estimate_r200c_kpc must scale PartType1 Mpc coords and masses via CGSConversionFactor
+        r200, used_dm = br._estimate_r200c_kpc(
+            r_gas_kpc=np.full(120, 10.0),
+            m_gas_msun=np.full(120, 1e5),
+            gas_stride_scale=1.0,
+            shards=[p],
+            active_shard_indices=[0],
+            coord_scale=a / h,  # intentionally kpc fallback to verify PartType1 CGSConversionFactor wins!
+            mass_scale_msun=1e10 / h,
+            center=np.array([0.5 * mpc_to_kpc] * 3),
+            periodic_box=0.0,
+            a=a,
+            h=h,
+            omega_m=0.3089,
+            omega_lambda=0.6911,
+            r_max_kpc=200.0,
+        )
+        assert used_dm is True
+        assert r200 is not None and r200 > 50.0, f"expected realistic R200c from Mpc-scaled DM, got {r200}"
+
+
 def test_multifile_rejects_mismatched_cross_shard_headers():
     for bad_key, bad_val in [
         ("Redshift", 1.5),

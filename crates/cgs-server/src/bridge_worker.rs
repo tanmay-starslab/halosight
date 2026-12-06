@@ -217,20 +217,39 @@ impl BridgeWorker {
             .unwrap_or_default()
     }
 
+    fn kill_and_collect_stderr(&mut self) -> String {
+        kill_child(&self.child);
+        if let Ok(mut guard) = self.child.lock() {
+            let _ = guard.wait();
+        }
+        if let Some(handle) = self.stderr_drain.take() {
+            let _ = handle.join();
+        }
+        self.stderr_snippet()
+    }
+
+    fn transport_error(&mut self, base: impl Into<String>) -> BridgeWorkerError {
+        let base = base.into();
+        let snippet = self.kill_and_collect_stderr();
+        if snippet.is_empty() {
+            BridgeWorkerError::Transport(base)
+        } else {
+            BridgeWorkerError::Transport(format!("{base}: {snippet}"))
+        }
+    }
+
     pub fn execute_request(
         &mut self,
         req: &serde_json::Value,
         timeout: Duration,
         max_payload_bytes: usize,
     ) -> Result<BridgeWorkerReply, BridgeWorkerError> {
-        writeln!(self.stdin, "{req}").map_err(|e| {
-            kill_child(&self.child);
-            BridgeWorkerError::Transport(format!("Failed writing to bridge worker: {e}"))
-        })?;
-        self.stdin.flush().map_err(|e| {
-            kill_child(&self.child);
-            BridgeWorkerError::Transport(format!("Failed flushing bridge worker stdin: {e}"))
-        })?;
+        if let Err(e) = writeln!(self.stdin, "{req}") {
+            return Err(self.transport_error(format!("Failed writing to bridge worker: {e}")));
+        }
+        if let Err(e) = self.stdin.flush() {
+            return Err(self.transport_error(format!("Failed flushing bridge worker stdin: {e}")));
+        }
 
         let done = Arc::new((Mutex::new(false), Condvar::new()));
         let timed_out = Arc::new(AtomicBool::new(false));
@@ -263,8 +282,7 @@ impl BridgeWorker {
                         timeout.as_secs()
                     )));
                 }
-                kill_child(&self.child);
-                return Err(BridgeWorkerError::Transport(err));
+                return Err(self.transport_error(err));
             }
         };
 
@@ -276,19 +294,19 @@ impl BridgeWorker {
         }
 
         if header_line.is_empty() {
-            let snippet = self.stderr_snippet();
-            let detail = if snippet.is_empty() {
-                "Bridge worker terminated unexpectedly before sending response header".to_string()
-            } else {
-                format!("Bridge worker terminated unexpectedly: {snippet}")
-            };
-            return Err(BridgeWorkerError::Transport(detail));
+            return Err(self.transport_error(
+                "Bridge worker terminated unexpectedly before sending response header",
+            ));
         }
 
-        let header: serde_json::Value = serde_json::from_str(header_line.trim()).map_err(|e| {
-            kill_child(&self.child);
-            BridgeWorkerError::Transport(format!("Invalid JSON header from bridge worker: {e}"))
-        })?;
+        let header: serde_json::Value = match serde_json::from_str(header_line.trim()) {
+            Ok(v) => v,
+            Err(e) => {
+                return Err(
+                    self.transport_error(format!("Invalid JSON header from bridge worker: {e}"))
+                );
+            }
+        };
 
         let ok = header.get("ok").and_then(|v| v.as_bool());
         if ok == Some(false) {
@@ -304,10 +322,9 @@ impl BridgeWorker {
             return Err(BridgeWorkerError::Application { message, recycle });
         }
         if ok != Some(true) {
-            kill_child(&self.child);
-            return Err(BridgeWorkerError::Transport(
-                "Missing or invalid ok field in bridge worker header".to_string(),
-            ));
+            return Err(
+                self.transport_error("Missing or invalid ok field in bridge worker header")
+            );
         }
 
         let stats_stderr = match header.get("stats") {
@@ -325,8 +342,7 @@ impl BridgeWorker {
                         timeout.as_secs()
                     )));
                 }
-                kill_child(&self.child);
-                return Err(BridgeWorkerError::Transport(format!(
+                return Err(self.transport_error(format!(
                     "Bridge worker stream interrupted while reading chunk header: {e}"
                 )));
             }
@@ -336,8 +352,7 @@ impl BridgeWorker {
             }
             let new_len = payload.len().saturating_add(chunk_len);
             if new_len > max_payload_bytes {
-                kill_child(&self.child);
-                return Err(BridgeWorkerError::Transport(format!(
+                return Err(self.transport_error(format!(
                     "Bridge worker payload exceeded {max_payload_bytes} byte limit"
                 )));
             }
@@ -350,8 +365,7 @@ impl BridgeWorker {
                         timeout.as_secs()
                     )));
                 }
-                kill_child(&self.child);
-                return Err(BridgeWorkerError::Transport(format!(
+                return Err(self.transport_error(format!(
                     "Bridge worker stream interrupted mid-payload: {e}"
                 )));
             }
@@ -367,8 +381,7 @@ impl BridgeWorker {
                             timeout.as_secs()
                         )));
                     }
-                    kill_child(&self.child);
-                    return Err(BridgeWorkerError::Transport(err));
+                    return Err(self.transport_error(err));
                 }
             };
 
@@ -380,22 +393,22 @@ impl BridgeWorker {
         }
 
         if trailer_line.is_empty() {
-            kill_child(&self.child);
-            return Err(BridgeWorkerError::Transport(
-                "Bridge worker terminated before sending completion trailer".to_string(),
+            return Err(self.transport_error(
+                "Bridge worker terminated before sending completion trailer",
             ));
         }
 
-        let trailer: serde_json::Value = serde_json::from_str(trailer_line.trim()).map_err(|e| {
-            kill_child(&self.child);
-            BridgeWorkerError::Transport(format!("Invalid JSON trailer from bridge worker: {e}"))
-        })?;
+        let trailer: serde_json::Value = match serde_json::from_str(trailer_line.trim()) {
+            Ok(v) => v,
+            Err(e) => {
+                return Err(
+                    self.transport_error(format!("Invalid JSON trailer from bridge worker: {e}"))
+                );
+            }
+        };
 
         if trailer.get("ok").and_then(|v| v.as_bool()) != Some(true) {
-            kill_child(&self.child);
-            return Err(BridgeWorkerError::Transport(
-                "Bridge worker trailer did not confirm ok=true".to_string(),
-            ));
+            return Err(self.transport_error("Bridge worker trailer did not confirm ok=true"));
         }
 
         let rss_mb = trailer.get("rss_mb").and_then(|v| v.as_f64());
@@ -663,39 +676,46 @@ pub fn run_via_slot(
             worker_opt = None;
         }
     }
-    let mut worker = match worker_opt {
-        Some(w) => w,
-        None => BridgeWorker::spawn(bridge_script, max_idle_rss_mb)?,
+    let (mut worker, mut used_pooled) = match worker_opt {
+        Some(w) => (w, true),
+        None => (BridgeWorker::spawn(bridge_script, max_idle_rss_mb)?, false),
     };
 
-    let ipc_timeout = deadline
-        .saturating_duration_since(Instant::now())
-        .max(Duration::from_millis(50));
+    loop {
+        let ipc_timeout = deadline
+            .saturating_duration_since(Instant::now())
+            .max(Duration::from_millis(50));
 
-    match worker.execute_request(req, ipc_timeout, max_payload_bytes) {
-        Ok(reply) => {
-            if !reply.recycle {
-                if let Ok(mut guard) = slot.lock() {
-                    if guard.is_none() {
-                        *guard = Some(worker);
+        match worker.execute_request(req, ipc_timeout, max_payload_bytes) {
+            Ok(reply) => {
+                if !reply.recycle {
+                    if let Ok(mut guard) = slot.lock() {
+                        if guard.is_none() {
+                            *guard = Some(worker);
+                        }
                     }
                 }
+                return Ok(reply);
             }
-            Ok(reply)
-        }
-        Err(BridgeWorkerError::Application { message, recycle }) => {
-            if !recycle {
-                if let Ok(mut guard) = slot.lock() {
-                    if guard.is_none() {
-                        *guard = Some(worker);
+            Err(BridgeWorkerError::Application { message, recycle }) => {
+                if !recycle {
+                    if let Ok(mut guard) = slot.lock() {
+                        if guard.is_none() {
+                            *guard = Some(worker);
+                        }
                     }
                 }
+                return Err(message);
             }
-            Err(message)
-        }
-        Err(BridgeWorkerError::Timeout(msg)) | Err(BridgeWorkerError::Transport(msg)) => {
-            drop(worker);
-            Err(msg)
+            Err(BridgeWorkerError::Transport(_)) if used_pooled => {
+                drop(worker);
+                worker = BridgeWorker::spawn(bridge_script, max_idle_rss_mb)?;
+                used_pooled = false;
+            }
+            Err(BridgeWorkerError::Timeout(msg)) | Err(BridgeWorkerError::Transport(msg)) => {
+                drop(worker);
+                return Err(msg);
+            }
         }
     }
 }
@@ -1151,6 +1171,98 @@ for raw in sys.stdin:
         assert_eq!(rec.payload, b"OK");
         assert!(rec.recycle);
         assert!(slot.lock().unwrap().is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_via_slot_retries_pooled_transport_failure_and_includes_midstream_stderr() {
+        let dir = crate::test_temp::unique_test_dir("cgs-bridge-worker-retry");
+        std::fs::create_dir_all(&dir).unwrap();
+        let mock = dir.join("mock_worker.py");
+        std::fs::write(
+            &mock,
+            r#"import json, os, struct, sys
+out = sys.stdout.buffer
+armed = False
+for raw in sys.stdin:
+    line = raw.strip()
+    if not line:
+        continue
+    req = json.loads(line)
+    mode = req.get('snapshot', '')
+    if mode == 'arm_die':
+        armed = True
+        out.write((json.dumps({"ok": True, "stream": "chunked"}) + "\n").encode())
+        out.write(struct.pack("<I", 5) + b"ARMED")
+        out.write(struct.pack("<I", 0))
+        out.write((json.dumps({"ok": True, "rss_mb": 10.0, "recycle": False}) + "\n").encode())
+        out.flush()
+    elif mode == 'maybe_die':
+        if armed:
+            sys.stderr.write("STALE_WORKER_CRASH\n")
+            sys.stderr.flush()
+            sys.exit(1)
+        out.write((json.dumps({"ok": True, "stream": "chunked"}) + "\n").encode())
+        out.write(struct.pack("<I", 9) + b"RECOVERED")
+        out.write(struct.pack("<I", 0))
+        out.write((json.dumps({"ok": True, "rss_mb": 10.0, "recycle": False}) + "\n").encode())
+        out.flush()
+    elif mode == 'midstream_eof':
+        out.write((json.dumps({"ok": True, "stream": "chunked"}) + "\n").encode())
+        out.write(struct.pack("<I", 10) + b"AB")
+        out.flush()
+        sys.stderr.write("MIDSTREAM_STDERR_DETAIL\n")
+        sys.stderr.flush()
+        sys.exit(1)
+"#,
+        )
+        .unwrap();
+
+        let slot: Mutex<Option<BridgeWorker>> = Mutex::new(None);
+
+        // Warm up and arm the pooled worker to crash on its next request.
+        let armed = run_via_slot(
+            &slot,
+            &mock,
+            &serde_json::json!({"op": "load", "snapshot": "arm_die"}),
+            Duration::from_secs(10),
+            1024,
+            None,
+        )
+        .unwrap();
+        assert_eq!(armed.payload, b"ARMED");
+        let old_pid = slot.lock().unwrap().as_ref().unwrap().pid();
+
+        // Next call hits Transport error on the armed pooled worker and retries once on a fresh worker.
+        let recovered = run_via_slot(
+            &slot,
+            &mock,
+            &serde_json::json!({"op": "load", "snapshot": "maybe_die"}),
+            Duration::from_secs(10),
+            1024,
+            None,
+        )
+        .expect("run_via_slot must retry once on fresh worker after pooled transport failure");
+        assert_eq!(recovered.payload, b"RECOVERED");
+        let new_pid = slot.lock().unwrap().as_ref().unwrap().pid();
+        assert_ne!(new_pid, old_pid, "retried call must run on a fresh worker PID");
+
+        // Mid-stream EOF must attach stderr snippet to the Transport error.
+        let mid_err = run_via_slot(
+            &slot,
+            &mock,
+            &serde_json::json!({"op": "load", "snapshot": "midstream_eof"}),
+            Duration::from_secs(10),
+            1024,
+            None,
+        )
+        .unwrap_err();
+        assert!(
+            mid_err.contains("MIDSTREAM_STDERR_DETAIL"),
+            "mid-stream transport error must include stderr snippet: {mid_err}"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

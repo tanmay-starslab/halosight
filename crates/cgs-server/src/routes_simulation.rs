@@ -18,7 +18,8 @@ use cgs_core::{
         inspect_path_fast,
         multifile::{
             apply_eeos_unless_grid_code, attach_brick_cull_args, bridge_header_cosmology,
-            bridge_snapshot_via_cache_slot, load_hdf5_subvolume_deferring_star_hsml_with_runner,
+            bridge_snapshot_via_cache_slot, canonical_sidecar_index_path, find_sidecar_index,
+            load_hdf5_subvolume_deferring_star_hsml_with_runner,
             load_multifile_subvolume_with_bbox, plan_brick_index_culling_for_bbox,
             resolve_snapshot_shards, FileFormat, SnapshotShardSet, StreamingLoadStats,
             SubvolumeFilter,
@@ -1534,6 +1535,86 @@ fn populate_amr_text_inspect(
     }
 }
 
+fn validate_confined_snapshot_topology(
+    path: &std::path::Path,
+    shard_set: &SnapshotShardSet,
+    allowed_roots: &[PathBuf],
+) -> Result<(), String> {
+    for shard in &shard_set.shards {
+        crate::security::validate_existing_path_confined(shard, allowed_roots, true)?;
+    }
+    if let Some(sidecar) = find_sidecar_index(shard_set) {
+        crate::security::validate_existing_path_confined(&sidecar, allowed_roots, false)?;
+    }
+    let canonical_sidecar = canonical_sidecar_index_path(shard_set);
+    if canonical_sidecar.symlink_metadata().is_ok() {
+        crate::security::validate_existing_path_confined(&canonical_sidecar, allowed_roots, false)?;
+    }
+
+    let target_shard_prefix: Option<String> = if !path.is_dir() {
+        path.file_name()
+            .and_then(|s| s.to_str())
+            .and_then(|name| {
+                let (stem, ext) = name.rsplit_once('.')?;
+                let ext_low = ext.to_ascii_lowercase();
+                if ext_low != "hdf5" && ext_low != "h5" {
+                    return None;
+                }
+                let (prefix, idx) = stem.rsplit_once('.')?;
+                (!prefix.is_empty() && !idx.is_empty() && idx.bytes().all(|b| b.is_ascii_digit()))
+                    .then(|| prefix.to_string())
+            })
+    } else {
+        None
+    };
+
+    let dir = if path.is_dir() {
+        Some(path)
+    } else {
+        path.parent()
+    };
+    if let Some(dir) = dir {
+        let athena_units = dir.join("athena_units.json");
+        if athena_units.symlink_metadata().is_ok() {
+            crate::security::validate_existing_path_confined(&athena_units, allowed_roots, false)?;
+        }
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let ep = entry.path();
+                let low = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                let is_sidecar = low.starts_with("athinput") || low.ends_with(".cgs-idx");
+                let is_dir_dataset = path.is_dir()
+                    && (low.ends_with(".athdf")
+                        || low.ends_with(".hdf5")
+                        || low.ends_with(".h5")
+                        || low.ends_with(".fits")
+                        || low.ends_with(".fit")
+                        || low.ends_with(".npz")
+                        || low.ends_with(".npy")
+                        || low.ends_with(".cgs-snap"));
+                let is_matching_shard_sibling = target_shard_prefix.as_deref().is_some_and(|prefix| {
+                    (low.ends_with(".hdf5") || low.ends_with(".h5"))
+                        && entry
+                            .file_name()
+                            .to_str()
+                            .and_then(|n| n.rsplit_once('.').and_then(|(s, _)| s.rsplit_once('.')))
+                            .is_some_and(|(p, idx)| {
+                                p == prefix
+                                    && !idx.is_empty()
+                                    && idx.bytes().all(|b| b.is_ascii_digit())
+                            })
+                });
+                if is_sidecar {
+                    crate::security::validate_existing_path_confined(&ep, allowed_roots, false)?;
+                } else if is_dir_dataset || is_matching_shard_sibling {
+                    crate::security::validate_existing_path_confined(&ep, allowed_roots, true)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn inspect_simulation_blocking(
     raw_path: &str,
     cache_root: &std::path::Path,
@@ -1556,6 +1637,8 @@ fn inspect_simulation_blocking_with_roots(
         Some(p) => p,
         None => crate::security::validate_confined_local_path(trimmed, allowed_roots, true)?,
     };
+    let shard_set = resolve_snapshot_shards(&path).map_err(|e| e.to_string())?;
+    validate_confined_snapshot_topology(&path, &shard_set, allowed_roots)?;
     let mut manifest = inspect_path_fast(&path).map_err(|e| e.to_string())?;
     if manifest.format == FileFormat::AmrYt {
         crate::security::confine_amr_targets(&path, allowed_roots)?;
@@ -1616,28 +1699,43 @@ fn inspect_simulation_blocking_with_roots(
                     .map(PathBuf::from)
                     .unwrap_or_else(|| path.clone());
                 if manifest.format == FileFormat::Hdf5 {
-                    if let Some(reason) = resolve_snapshot_shards(&path)
-                        .ok()
-                        .and_then(|set| set.incomplete_reason())
-                    {
+                    if let Some(reason) = shard_set.incomplete_reason() {
                         warnings.push(reason);
                     }
                 }
                 let mut bridge = run_bridge_inspect(&inspect_target, true);
                 if manifest.shard_count > 1 {
-                    let shard0_missing_gas = bridge.as_ref().ok().is_some_and(|bj| {
-                        let empty_fields = bj
-                            .get("gas_fields")
+                    let needs_full_inspect = bridge.as_ref().ok().is_some_and(|bj| {
+                        let non_empty_arr = |k: &str| {
+                            bj.get(k)
+                                .and_then(|v| v.as_array())
+                                .is_some_and(|a| !a.is_empty())
+                        };
+                        let count_of = |k: &str| bj.get(k).and_then(|v| v.as_u64()).unwrap_or(0);
+                        let empty_gas = !non_empty_arr("gas_fields") || count_of("gas_count") == 0;
+                        let missing_dm_fields =
+                            count_of("dm_count") > 0 && !non_empty_arr("dm_fields");
+                        let missing_star_fields =
+                            count_of("stars_count") > 0 && !non_empty_arr("star_fields");
+                        let missing_bh_fields =
+                            count_of("bh_count") > 0 && !non_empty_arr("bh_fields");
+                        let has_num_part_total = bj
+                            .get("header_attrs")
                             .and_then(|v| v.as_array())
-                            .is_none_or(|a| a.is_empty());
-                        let zero_gas = bj
-                            .get("gas_count")
-                            .and_then(|v| v.as_u64())
-                            .unwrap_or(0)
-                            == 0;
-                        empty_fields || zero_gas
+                            .is_some_and(|arr| {
+                                arr.iter().any(|x| x.as_str() == Some("NumPart_Total"))
+                            });
+                        let counts_from_header = bj
+                            .get("counts_from_header")
+                            .and_then(|v| v.as_bool())
+                            .unwrap_or(has_num_part_total);
+                        empty_gas
+                            || missing_dm_fields
+                            || missing_star_fields
+                            || missing_bh_fields
+                            || !counts_from_header
                     });
-                    if shard0_missing_gas {
+                    if needs_full_inspect {
                         if let Ok(full_bridge) = run_bridge_inspect(&path, false) {
                             bridge = Ok(full_bridge);
                         }
@@ -2020,6 +2118,7 @@ fn open_simulation_blocking_with_roots(
         None => crate::security::validate_confined_local_path(&clean, allowed_roots, true)?,
     };
     let shard_set = resolve_snapshot_shards(&path).map_err(|e| e.to_string())?;
+    validate_confined_snapshot_topology(&path, &shard_set, allowed_roots)?;
     if shard_set.format == FileFormat::AmrYt {
         crate::security::confine_amr_targets(&path, allowed_roots)?;
     }
@@ -3619,5 +3718,291 @@ with h5py.File(sf_path, "w") as f:
         );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn inspect_and_open_reject_escaping_shard_and_athena_sidecar_symlinks() {
+        use axum::body::Body;
+        use axum::http::{header, Request};
+        use http_body_util::BodyExt;
+        use std::io::Write;
+        use tower::ServiceExt;
+
+        let base = crate::test_temp::unique_test_dir("cgs-shard-symlink-confinement");
+        let allowed = base.join("allowed");
+        let outside = base.join("outside");
+        let snapdir = allowed.join("snapdir_099");
+        let sibling_dir = allowed.join("sibling_shards");
+        let athena_dir = allowed.join("athena_run");
+        std::fs::create_dir_all(&snapdir).unwrap();
+        std::fs::create_dir_all(&sibling_dir).unwrap();
+        std::fs::create_dir_all(&athena_dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+
+        let write_h5_sig = |p: &std::path::Path| {
+            let mut f = std::fs::File::create(p).unwrap();
+            f.write_all(cgs_core::io::HDF5_SIGNATURE).unwrap();
+            f.write_all(&[0u8; 64]).unwrap();
+        };
+
+        // Outside secret files
+        let secret_h5 = outside.join("secret.hdf5");
+        write_h5_sig(&secret_h5);
+        let secret_json = outside.join("secret.json");
+        std::fs::write(&secret_json, r#"{"SECRET_KEY":"leaked"}"#).unwrap();
+
+        // 1. snapdir with allowed shard 0 and escaping symlink shard 1
+        write_h5_sig(&snapdir.join("snap_099.0.hdf5"));
+        std::os::unix::fs::symlink(&secret_h5, snapdir.join("snap_099.1.hdf5")).unwrap();
+
+        // 2. sibling shard file snap.0.hdf5 next to escaping symlink snap.1.hdf5
+        let sib0 = sibling_dir.join("snap.0.hdf5");
+        write_h5_sig(&sib0);
+        std::os::unix::fs::symlink(&secret_h5, sibling_dir.join("snap.1.hdf5")).unwrap();
+
+        // 3. Athena++ dump with escaping athena_units.json symlink
+        let athdf = athena_dir.join("dump.0000.athdf");
+        write_h5_sig(&athdf);
+        std::os::unix::fs::symlink(&secret_json, athena_dir.join("athena_units.json")).unwrap();
+
+        let canon_allowed = std::fs::canonicalize(&allowed).unwrap();
+        let cache_dir = allowed.join("cache");
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let roots = vec![canon_allowed];
+        let state = AppState::new(allowed.join("ui"), cache_dir.clone());
+
+        for bad_target in [&snapdir, &sib0, &athdf, &athena_dir] {
+            let insp_err = inspect_simulation_blocking_with_roots(
+                &bad_target.to_string_lossy(),
+                &cache_dir,
+                &roots,
+            )
+            .expect_err("escaping shard/sidecar symlink must be rejected by inspect");
+            assert!(
+                insp_err.contains("outside allowed data roots"),
+                "unexpected inspect error for {}: {insp_err}",
+                bad_target.display()
+            );
+
+            let open_err = open_simulation_blocking_with_roots(
+                &state,
+                bad_target.to_string_lossy().into_owned(),
+                SubvolumeFilter::default(),
+                None,
+                &roots,
+            )
+            .expect_err("escaping shard/sidecar symlink must be rejected by open");
+            assert!(
+                open_err.contains("outside allowed data roots"),
+                "unexpected open error for {}: {open_err}",
+                bad_target.display()
+            );
+        }
+
+        // Also exercise HTTP endpoints with a symlink to /etc/hosts (outside default roots).
+        let http_dir = allowed.join("http_snapdir");
+        std::fs::create_dir_all(&http_dir).unwrap();
+        write_h5_sig(&http_dir.join("snap_001.0.hdf5"));
+        std::os::unix::fs::symlink("/etc/hosts", http_dir.join("snap_001.1.hdf5")).unwrap();
+        let app = crate::build_router(state);
+        for endpoint in ["/api/simulation/inspect", "/api/simulation/open"] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri(endpoint)
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            serde_json::json!({ "path": http_dir.to_string_lossy() }).to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{endpoint}");
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            let j: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            let err = j["error"].as_str().unwrap_or("");
+            assert!(
+                err.contains("outside allowed data roots"),
+                "{endpoint} unexpected error: {err}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn multi_shard_inspect_falls_back_when_parttype5_in_shard1_or_num_part_total_missing() {
+        let dir = crate::test_temp::unique_test_dir("cgs-multishard-inspect-fallback");
+        std::fs::create_dir_all(&dir).unwrap();
+        let builder = dir.join("make_shards.py");
+        std::fs::write(
+            &builder,
+            r#"import os, sys
+import h5py, numpy as np
+root = sys.argv[1]
+
+# Case A: shard 0 has gas only (with NumPart_Total saying 1 BH), shard 1 has PartType5/ProtoStellarStage
+case_a = os.path.join(root, "starforge_snapdir")
+os.makedirs(case_a, exist_ok=True)
+with h5py.File(os.path.join(case_a, "snap_010.0.hdf5"), "w") as f:
+    h = f.create_group("Header").attrs
+    h["NumFilesPerSnapshot"] = 2
+    h["NumPart_ThisFile"] = np.array([4, 0, 0, 0, 0, 0], dtype=np.int32)
+    h["NumPart_Total"] = np.array([4, 0, 0, 0, 0, 1], dtype=np.uint32)
+    h["BoxSize"] = 10.0
+    h["Time"] = 1.0
+    h["Redshift"] = 0.0
+    pt0 = f.create_group("PartType0")
+    pt0.create_dataset("Coordinates", data=np.zeros((4, 3), dtype=np.float32))
+    pt0.create_dataset("Density", data=np.ones(4, dtype=np.float32))
+    pt0.create_dataset("InternalEnergy", data=np.ones(4, dtype=np.float32))
+    pt0.create_dataset("Masses", data=np.ones(4, dtype=np.float32))
+    pt0.create_dataset("SmoothingLength", data=np.ones(4, dtype=np.float32))
+    pt0.create_dataset("Metallicity", data=np.full(4, 0.0127, dtype=np.float32))
+
+with h5py.File(os.path.join(case_a, "snap_010.1.hdf5"), "w") as f:
+    h = f.create_group("Header").attrs
+    h["NumFilesPerSnapshot"] = 2
+    h["NumPart_ThisFile"] = np.array([0, 0, 0, 0, 0, 1], dtype=np.int32)
+    h["NumPart_Total"] = np.array([4, 0, 0, 0, 0, 1], dtype=np.uint32)
+    pt5 = f.create_group("PartType5")
+    pt5.create_dataset("Coordinates", data=np.zeros((1, 3), dtype=np.float32))
+    pt5.create_dataset("BH_Mass", data=np.ones(1, dtype=np.float32))
+    pt5.create_dataset("ProtoStellarStage", data=np.array([2], dtype=np.int32))
+
+# Case B: multi-shard without Header/NumPart_Total -> shard 0 has 3 cells, shard 1 has 5 cells
+case_b = os.path.join(root, "no_total_snapdir")
+os.makedirs(case_b, exist_ok=True)
+for idx, n in [(0, 3), (1, 5)]:
+    with h5py.File(os.path.join(case_b, f"snap_020.{idx}.hdf5"), "w") as f:
+        h = f.create_group("Header").attrs
+        h["NumFilesPerSnapshot"] = 2
+        h["BoxSize"] = 100.0
+        h["Time"] = 1.0
+        h["Redshift"] = 0.0
+        pt0 = f.create_group("PartType0")
+        pt0.create_dataset("Coordinates", data=np.zeros((n, 3), dtype=np.float32))
+        pt0.create_dataset("Density", data=np.ones(n, dtype=np.float32))
+        pt0.create_dataset("Masses", data=np.ones(n, dtype=np.float32))
+"#,
+        )
+        .unwrap();
+
+        let python = resolve_python_executable();
+        let out = std::process::Command::new(&python)
+            .arg(&builder)
+            .arg(&dir)
+            .output();
+        match out {
+            Ok(o) if o.status.success() => {}
+            other => {
+                let why = match other {
+                    Ok(o) => String::from_utf8_lossy(&o.stderr).into_owned(),
+                    Err(e) => e.to_string(),
+                };
+                assert!(
+                    std::env::var_os("CGS_REQUIRE_H5").is_none(),
+                    "CGS_REQUIRE_H5 is set but h5py fixture failed: {why}"
+                );
+                eprintln!("skipping multi_shard_inspect test (needs h5py): {why}");
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+        }
+
+        let cache = dir.join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        let roots = vec![std::fs::canonicalize(&dir).unwrap()];
+
+        let res_a = inspect_simulation_blocking_with_roots(
+            &dir.join("starforge_snapdir").to_string_lossy(),
+            &cache,
+            &roots,
+        )
+        .expect("inspect starforge_snapdir");
+        assert!(
+            res_a.bh_fields.iter().any(|f| f == "ProtoStellarStage"),
+            "shard-1 PartType5/ProtoStellarStage must be discovered: {:?}",
+            res_a.bh_fields
+        );
+        assert_eq!(res_a.manifest.sim_code, SimCodeKind::GizmoStarforge);
+
+        let res_b = inspect_simulation_blocking_with_roots(
+            &dir.join("no_total_snapdir").to_string_lossy(),
+            &cache,
+            &roots,
+        )
+        .expect("inspect no_total_snapdir");
+        assert_eq!(
+            res_b.manifest.part_types.gas, 8,
+            "missing NumPart_Total must sum gas counts across all shards (3 + 5 = 8)"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn real_bridge_inspect_daemon_handles_synthetic_hdf5_and_missing_path() {
+        let dir = crate::test_temp::unique_test_dir("cgs-real-inspect-daemon");
+        std::fs::create_dir_all(&dir).unwrap();
+        let h5_path = dir.join("tng_cutout.hdf5");
+        let fixture_script = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../scripts/tests/hdf5_fixture.py");
+        let python = resolve_python_executable();
+        let fx_out = std::process::Command::new(&python)
+            .arg(&fixture_script)
+            .arg(&h5_path)
+            .arg("tng")
+            .output();
+        match fx_out {
+            Ok(o) if o.status.success() => {}
+            other => {
+                let why = match other {
+                    Ok(o) => String::from_utf8_lossy(&o.stderr).into_owned(),
+                    Err(e) => e.to_string(),
+                };
+                assert!(
+                    std::env::var_os("CGS_REQUIRE_H5").is_none(),
+                    "CGS_REQUIRE_H5 is set but hdf5_fixture.py failed: {why}"
+                );
+                eprintln!("skipping real_bridge_inspect_daemon test (needs h5py): {why}");
+                let _ = std::fs::remove_dir_all(&dir);
+                return;
+            }
+        }
+
+        let bridge = locate_hdf5_bridge_script().expect("scripts/hdf5_mmap_bridge.py must exist");
+        let slot: Mutex<Option<InspectDaemon>> = Mutex::new(None);
+        let manifest = run_inspect_via_slot(
+            &slot,
+            &bridge,
+            &h5_path,
+            true,
+            Duration::from_secs(10),
+            || panic!("real --inspect-daemon should answer without oneshot fallback"),
+        )
+        .expect("real bridge inspect daemon should inspect synthetic TNG cutout");
+        assert_eq!(manifest["gas_count"].as_u64(), Some(64));
+        assert_eq!(manifest["sim_code"].as_str(), Some("AREPO/TNG"));
+        assert!(slot.lock().unwrap().is_some(), "daemon must remain warm in slot");
+
+        let missing = dir.join("missing.hdf5");
+        let err = run_inspect_via_slot(
+            &slot,
+            &bridge,
+            &missing,
+            true,
+            Duration::from_secs(10),
+            || panic!("application error must not trigger oneshot fallback"),
+        )
+        .expect_err("missing path must return application error");
+        assert!(err.contains("not found"), "unexpected err: {err}");
+        assert!(slot.lock().unwrap().is_some(), "daemon must survive application error");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

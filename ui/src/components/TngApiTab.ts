@@ -2442,6 +2442,10 @@ export class TngApiTab {
         () => {
           if (!item.cutoutPath) return;
           uisfx.play('select');
+          this.setStatus(
+            `Opening ${item.sim} Snap ${item.snap} Subhalo ${item.subhaloId}...`,
+            'loading',
+          );
           void this.onOpenCutout({
             path: item.cutoutPath,
             sim: item.sim,
@@ -2451,6 +2455,8 @@ export class TngApiTab {
             cached: true,
             bytes: item.bytes,
             elapsedMs: 1.0,
+          }).catch((err) => {
+            this.setStatus(err instanceof Error ? err.message : String(err), 'error');
           });
         },
       );

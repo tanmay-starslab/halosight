@@ -231,6 +231,21 @@ def _swift_kernel_gamma(f, warn) -> float:
     return SWIFT_KERNEL_GAMMA_3D[SWIFT_DEFAULT_KERNEL]
 
 
+def _ensure_entry_inside_dir(real_dir: str, candidate: str) -> None:
+    """Reject symlinks inside a snapshot directory whose resolved target escapes `real_dir`."""
+    if not os.path.islink(candidate):
+        return
+    real_cand = os.path.realpath(candidate)
+    try:
+        in_dir = os.path.commonpath([real_dir, real_cand]) == real_dir
+    except ValueError:
+        in_dir = False
+    if not in_dir:
+        raise PermissionError(
+            f"Refusing symlink escaping snapshot directory: {os.path.basename(candidate)}"
+        )
+
+
 def _is_confined_regular_file(real_dir: str, entry: os.DirEntry) -> bool:
     """Return True if `entry` is a regular file, or a symlink to a regular file confined inside `real_dir`."""
     try:
@@ -329,6 +344,8 @@ def discover_hdf5_shards(path: str) -> tuple[list[str], int]:
     # File path: check if it belongs to a multi-file shard series
     parent = os.path.dirname(abs_path)
     base = os.path.basename(abs_path)
+    real_parent = os.path.realpath(parent) if parent else os.path.realpath(".")
+    _ensure_entry_inside_dir(real_parent, abs_path)
     m = SHARD_RE.match(base) if not base.startswith(".") else None
     if m and parent and os.path.isdir(parent):
         real_parent = os.path.realpath(parent)
@@ -711,6 +728,12 @@ def _dataset_cgs_factor(dset, a: float, h: float) -> Optional[float]:
         0.0,
     )
     return cgs * (a ** aexp) * (h ** hexp)
+
+
+def _local_scale(dset, a: float, h: float, denom: float, fallback: float) -> float:
+    """Resolve per-dataset CGS conversion divided by `denom`, falling back to `fallback`."""
+    cgs_f = _dataset_cgs_factor(dset, a, h) if dset is not None else None
+    return (cgs_f / denom) if cgs_f is not None else fallback
 
 
 def _find_eagle_element_group(pt0):
@@ -1903,11 +1926,14 @@ def inspect_path(path: str, primary_only: bool = False) -> dict[str, Any]:
 
         top_set: set[str] = set(str(k) for k in f.keys())
         counts_arr: list[int] = [0] * 6
+        counts_from_header = False
         if n_total and sum(n_total) > 0:
+            counts_from_header = True
             for i in range(min(6, len(n_total))):
                 hi = n_high[i] if i < len(n_high) else 0
                 counts_arr[i] = int(n_total[i]) + (int(hi) << 32)
         elif n_this and sum(n_this) > 0 and len(shards) == 1:
+            counts_from_header = True
             for i in range(min(6, len(n_this))):
                 counts_arr[i] = int(n_this[i])
         else:
@@ -2001,6 +2027,16 @@ def inspect_path(path: str, primary_only: bool = False) -> dict[str, Any]:
                     break
             top_groups = sorted(top_set)
             part_types_present = [k for k in top_groups if k.startswith("PartType")]
+        if (
+            sim_code == "GIZMO/FIRE-2"
+            and (
+                "ProtoStellarStage" in bh_fields
+                or "ProtoStellarRadius_inSolar" in bh_fields
+                or "MolecularMassFraction" in gas_fields
+                or "MolecularMassFraction" in bh_fields
+            )
+        ):
+            sim_code = "GIZMO/STARFORGE"
         header_attrs = sorted(str(k) for k in header.keys())
         cutout_source = _cutout_source(f)
         simulation_name = _attr_str(header, "SimulationName", "")
@@ -2029,6 +2065,7 @@ def inspect_path(path: str, primary_only: bool = False) -> dict[str, Any]:
         "is_cutout": is_cutout,
         "top_groups": top_groups,
         "header_attrs": header_attrs,
+        "counts_from_header": counts_from_header,
         "part_types_present": part_types_present,
         "part_counts": part_counts,
         "gas_count": part_counts["PartType0"],
@@ -2329,7 +2366,13 @@ def _estimate_r200c_kpc(
             try:
                 with _open_h5(sp) as f:
                     pt = f[pt_name]
+                    local_coord_scale = _local_scale(pt["Coordinates"], a, h, UNIT_LENGTH_CM, coord_scale)
                     has_masses = "Masses" in pt
+                    local_mass_scale = (
+                        _local_scale(pt["Masses"], a, h, MSUN_G, mass_scale_msun)
+                        if has_masses
+                        else mass_scale_msun
+                    )
                     m_part = 0.0
                     if not has_masses:
                         mt = f["Header"].attrs.get("MassTable")
@@ -2338,11 +2381,11 @@ def _estimate_r200c_kpc(
                             continue
                     for row0 in range(0, cnt, window):
                         row1 = min(cnt, row0 + window)
-                        c_pt = np.asarray(pt["Coordinates"][row0:row1], dtype=np.float64)[::s1] * coord_scale
+                        c_pt = np.asarray(pt["Coordinates"][row0:row1], dtype=np.float64)[::s1] * local_coord_scale
                         if c_pt.size == 0:
                             continue
                         if has_masses:
-                            m_pt = np.asarray(pt["Masses"][row0:row1], dtype=np.float64)[::s1] * mass_scale_msun * s1
+                            m_pt = np.asarray(pt["Masses"][row0:row1], dtype=np.float64)[::s1] * local_mass_scale * s1
                         else:
                             m_pt = np.full(c_pt.shape[0], m_part * mass_scale_msun * s1, dtype=np.float64)
                         r_pt = np.linalg.norm(_periodic_diff(c_pt, center, periodic_box), axis=1)
@@ -2500,6 +2543,8 @@ def _estimate_dense_center(
     rho_to_cgs: float,
     m0_default: float,
     periodic_box: float = 0.0,
+    a: float = 1.0,
+    h: float = 1.0,
 ):
     """Halo centre for a radius crop with no centre given: stream every active cell in bounded
     chunks, keep the densest 0.5% (at most 1,000,000), then run a periodic shrinking sphere on them,
@@ -2524,21 +2569,32 @@ def _estimate_dense_center(
             pt0 = sf["PartType0"]
             rho_key = _first_present(pt0, ("Density", "Densities"))
             mass_key = _first_present(pt0, ("Masses", "Mass"))
+            local_coord_scale = _local_scale(pt0["Coordinates"], a, h, UNIT_LENGTH_CM, coord_scale)
+            local_rho_to_cgs = (
+                _local_scale(pt0[rho_key], a, h, 1.0, rho_to_cgs)
+                if rho_key is not None
+                else rho_to_cgs
+            )
+            local_mass_scale = (
+                _local_scale(pt0[mass_key], a, h, MSUN_G, mass_scale_msun)
+                if mass_key is not None
+                else mass_scale_msun
+            )
             for s0 in range(0, n_sh, chunk_rows):
                 s1 = min(n_sh, s0 + chunk_rows)
                 rho = (
-                    np.asarray(pt0[rho_key][s0:s1], dtype=np.float64) * rho_to_cgs
+                    np.asarray(pt0[rho_key][s0:s1], dtype=np.float64) * local_rho_to_cgs
                     if rho_key is not None
                     else np.ones(s1 - s0, dtype=np.float64)
                 )
                 keep = np.isfinite(rho) & (rho >= thresh)
                 if not np.any(keep):
                     continue
-                c = np.asarray(pt0["Coordinates"][s0:s1], dtype=np.float64)[keep] * coord_scale
+                c = np.asarray(pt0["Coordinates"][s0:s1], dtype=np.float64)[keep] * local_coord_scale
                 m = (
-                    np.asarray(pt0[mass_key][s0:s1], dtype=np.float64)[keep] * mass_scale_msun
+                    np.asarray(pt0[mass_key][s0:s1], dtype=np.float64)[keep] * local_mass_scale
                     if mass_key is not None
-                    else np.full(int(np.count_nonzero(keep)), m0_default * mass_scale_msun)
+                    else np.full(int(np.count_nonzero(keep)), m0_default * local_mass_scale)
                 )
                 cand_rho = np.concatenate([cand_rho, rho[keep]])
                 cand_c = np.concatenate([cand_c, c])
@@ -2791,9 +2847,26 @@ def _load_stars_multifile(
             if hsml_key is not None:
                 has_explicit_hsml = True
 
+            local_coord_scale = _local_scale(pt4["Coordinates"], a, h, UNIT_LENGTH_CM, coord_scale)
+            local_hsml_scale = (
+                _local_scale(pt4[hsml_key], a, h, UNIT_LENGTH_CM, local_coord_scale)
+                if hsml_key is not None
+                else local_coord_scale
+            )
+            local_mass_scale = (
+                _local_scale(pt4[mass_key], a, h, MSUN_G, mass_scale_msun)
+                if mass_key is not None
+                else mass_scale_msun
+            )
+            local_vel_scale = (
+                _local_scale(pt4[vel_key], a, h, UNIT_VEL_CMS, vel_scale)
+                if vel_key is not None
+                else vel_scale
+            )
+
             for s0, s1, local_stride in plan:
                 c_raw = np.asarray(pt4["Coordinates"][s0:s1], dtype=np.float64)[::local_stride]
-                c_raw = c_raw * coord_scale
+                c_raw = c_raw * local_coord_scale
                 if c_raw.shape[0] == 0:
                     continue
 
@@ -2828,7 +2901,7 @@ def _load_stars_multifile(
 
                 hsml_raw = read_star_field(hsml_key)
                 hsml_sel = (
-                    hsml_raw * coord_scale
+                    hsml_raw * local_hsml_scale
                     if hsml_raw is not None
                     else np.full(ns, 0.35, dtype=np.float64)
                 )
@@ -2837,14 +2910,14 @@ def _load_stars_multifile(
                 if mass_raw is None:
                     warn("Star Masses not found; placeholder 8.5e4 Msun per star particle")
                 mass_sel = (
-                    mass_raw * mass_scale_msun
+                    mass_raw * local_mass_scale
                     if mass_raw is not None
                     else np.full(ns, 8.5e4, dtype=np.float64)
                 )
 
                 vel_raw = read_star_field(vel_key)
                 vel_sel = (
-                    vel_raw * vel_scale
+                    vel_raw * local_vel_scale
                     if vel_raw is not None
                     else np.zeros((ns, 3), dtype=np.float64)
                 )
@@ -2987,6 +3060,8 @@ def _load_black_holes_multifile(
     radius_kpc: Optional[float] = None,
     periodic_box: float = 0.0,
     active_shard_indices: Optional[list[int]] = None,
+    a: float = 1.0,
+    h: float = 1.0,
 ) -> Optional[dict]:
     """Stream & stitch PartType5 supermassive black holes across 1..N shards."""
     import numpy as np
@@ -3005,7 +3080,8 @@ def _load_black_holes_multifile(
             n_bh = int(pt5["Coordinates"].shape[0])
             if n_bh == 0:
                 continue
-            c_raw = np.asarray(pt5["Coordinates"][:], dtype=np.float64) * coord_scale
+            local_coord_scale = _local_scale(pt5["Coordinates"], a, h, UNIT_LENGTH_CM, coord_scale)
+            c_raw = np.asarray(pt5["Coordinates"][:], dtype=np.float64) * local_coord_scale
             mask = np.ones(n_bh, dtype=bool)
             if bbox is not None:
                 mask &= _bbox_mask(c_raw, bbox, periodic_box)
@@ -3019,41 +3095,71 @@ def _load_black_holes_multifile(
             c_sel = c_raw[mask]
             nb = c_sel.shape[0]
             vel_key = _first_present(pt5, ("Velocities", "Velocity"))
+            local_vel_scale = (
+                _local_scale(pt5[vel_key], a, h, UNIT_VEL_CMS, vel_scale)
+                if vel_key is not None
+                else vel_scale
+            )
             v_sel = (
-                np.asarray(pt5[vel_key][:], dtype=np.float64)[mask] * vel_scale
+                np.asarray(pt5[vel_key][:], dtype=np.float64)[mask] * local_vel_scale
                 if vel_key is not None
                 else np.zeros((nb, 3), dtype=np.float64)
             )
             m_key = _first_present(pt5, ("BH_Mass", "SubgridMasses", "Masses", "Mass"))
+            local_mass_scale = (
+                _local_scale(pt5[m_key], a, h, MSUN_G, mass_scale_msun)
+                if m_key is not None
+                else mass_scale_msun
+            )
             m_sel = (
-                np.asarray(pt5[m_key][:], dtype=np.float64)[mask] * mass_scale_msun
+                np.asarray(pt5[m_key][:], dtype=np.float64)[mask] * local_mass_scale
                 if m_key is not None
                 else np.full(nb, 1e6, dtype=np.float64)
             )
             mdot_key = _first_present(pt5, ("BH_Mdot", "AccretionRates"))
+            local_mdot_scale = (
+                _local_scale(pt5[mdot_key], a, h, MSUN_G / YR_TO_S, mdot_scale_msun_yr)
+                if mdot_key is not None
+                else mdot_scale_msun_yr
+            )
             mdot_raw = (
                 np.asarray(pt5[mdot_key][:], dtype=np.float64)[mask]
                 if mdot_key is not None
                 else np.zeros(nb, dtype=np.float64)
             )
-            mdot_sel = np.maximum(mdot_raw * mdot_scale_msun_yr, 0.0)
+            mdot_sel = np.maximum(mdot_raw * local_mdot_scale, 0.0)
 
             eth_key = _first_present(pt5, ("BH_CumEgyInjection_QM", "TotalAccretedEnergyThermal"))
+            local_eth_scale = (
+                _local_scale(pt5[eth_key], a, h, 1.0e53, egy_scale_erg)
+                if eth_key is not None
+                else egy_scale_erg
+            )
             eth_sel = (
-                np.maximum(np.asarray(pt5[eth_key][:], dtype=np.float64)[mask] * egy_scale_erg, 0.0)
+                np.maximum(np.asarray(pt5[eth_key][:], dtype=np.float64)[mask] * local_eth_scale, 0.0)
                 if eth_key is not None
                 else np.zeros(nb, dtype=np.float64)
             )
             ekin_key = _first_present(pt5, ("BH_CumEgyInjection_RM", "TotalAccretedEnergyKinetic"))
+            local_ekin_scale = (
+                _local_scale(pt5[ekin_key], a, h, 1.0e53, egy_scale_erg)
+                if ekin_key is not None
+                else egy_scale_erg
+            )
             ekin_sel = (
-                np.maximum(np.asarray(pt5[ekin_key][:], dtype=np.float64)[mask] * egy_scale_erg, 0.0)
+                np.maximum(np.asarray(pt5[ekin_key][:], dtype=np.float64)[mask] * local_ekin_scale, 0.0)
                 if ekin_key is not None
                 else np.zeros(nb, dtype=np.float64)
             )
             edd_key = _first_present(pt5, ("BH_MdotEddington",))
             if edd_key is not None:
+                local_edd_scale = _local_scale(
+                    pt5[edd_key], a, h, MSUN_G / YR_TO_S, mdot_scale_msun_yr
+                )
                 mdot_edd = np.asarray(pt5[edd_key][:], dtype=np.float64)[mask]
-                edd_sel = np.where(mdot_edd > 0.0, mdot_raw / np.maximum(mdot_edd, 1e-30), 0.0)
+                edd_sel = np.where(
+                    mdot_edd > 0.0, mdot_sel / np.maximum(mdot_edd * local_edd_scale, 1e-30), 0.0
+                )
             else:
                 edd_sel = mdot_sel / np.maximum(2.2e-8 * m_sel, 1e-30)
 
@@ -3333,6 +3439,8 @@ def load_parttype0_multifile(
                 rho_to_cgs,
                 m0_default,
                 periodic_box,
+                a=a,
+                h=h,
             )
 
     has_spatial_filter = bbox is not None or radius_sq is not None
@@ -4032,6 +4140,8 @@ def load_parttype0_multifile(
         radius_kpc=radius_kpc,
         periodic_box=periodic_box,
         active_shard_indices=None,
+        a=a,
+        h=h,
     )
 
     # Particles (coords, vels, bfield, stars, black_holes) are already rotated by `rot_mat` into
@@ -4334,19 +4444,24 @@ def _athena_unit(value) -> tuple[float, str]:
 def _athena_options(path: str, units_file: Optional[str] = None) -> dict:
     """Units, mu, gamma and periodicity for an Athena++ dump, with where each came from."""
     folder = os.path.dirname(os.path.abspath(path))
+    real_folder = os.path.realpath(folder)
     opts: dict[str, Any] = {}
     src: dict[str, str] = {}
     inputs = sorted(n for n in os.listdir(folder) if n.startswith("athinput"))
     if len(inputs) == 1:
-        for k, v in _parse_athinput(os.path.join(folder, inputs[0])).items():
+        inp_path = os.path.join(folder, inputs[0])
+        _ensure_entry_inside_dir(real_folder, inp_path)
+        for k, v in _parse_athinput(inp_path).items():
             opts[k], src[k] = v, inputs[0]
     side = units_file or os.path.join(folder, ATHENA_UNITS_FILE)
+    if units_file is None:
+        _ensure_entry_inside_dir(real_folder, side)
     if units_file or os.path.isfile(side):
         with open(side, encoding="utf-8") as fh:
             user = json.load(fh)
         unknown = set(user) - {*ATHENA_UNIT_KEYS, "mu", "gamma", "iso_sound_speed", "periodicity"}
         if unknown:
-            raise ValueError(f"{side}: unknown keys {sorted(unknown)}")
+            raise ValueError(f"{os.path.basename(side)}: unknown keys {sorted(unknown)}")
         for k, v in user.items():
             opts[k], src[k] = v, os.path.basename(side)
     missing = [k for k in ATHENA_UNIT_KEYS if k not in opts]
@@ -4380,11 +4495,13 @@ def _athena_options(path: str, units_file: Optional[str] = None) -> dict:
 
 def _latest_athena_dump(folder: str) -> Optional[str]:
     """Latest Athena++ dump (by Time, then NumCycles) among the .athdf files of a directory."""
+    real_folder = os.path.realpath(folder)
     best = None
     for name in os.listdir(folder):
         if not name.lower().endswith(".athdf"):
             continue
         p = os.path.join(folder, name)
+        _ensure_entry_inside_dir(real_folder, p)
         attrs = _athena_root_attrs(p)
         if attrs is not None:
             key = (float(attrs.get("Time", 0.0)), int(attrs.get("NumCycles", 0)), name)
@@ -5358,10 +5475,11 @@ def build_cgs_idx(path: str, output_path: str, brick_cells: int = 65536) -> dict
             if "PartType0" not in sf or "Coordinates" not in sf["PartType0"]:
                 continue
             dset = sf["PartType0"]["Coordinates"]
+            local_coord_scale = _local_scale(dset, a, h, UNIT_LENGTH_CM, coord_scale)
             n_sh = int(dset.shape[0])
             for s0 in range(0, n_sh, brick_cells):
                 s1 = min(n_sh, s0 + brick_cells)
-                c = np.asarray(dset[s0:s1], dtype=np.float64) * coord_scale
+                c = np.asarray(dset[s0:s1], dtype=np.float64) * local_coord_scale
                 finite = np.all(np.isfinite(c), axis=1)
                 if not np.any(finite):
                     continue
@@ -5664,19 +5782,27 @@ def main() -> int:
         sys.stderr.write(f"ERROR: failed to load snapshot {target}: {_describe_error(exc, target)}\n")
         return 1
 
-    if args.emit_stats:
-        sys.stderr.write(f"CGS_STREAM_STATS:{_dumps_strict_json(stats)}\n")
-        sys.stderr.flush()
+    try:
+        if args.emit_stats:
+            sys.stderr.write(f"CGS_STREAM_STATS:{_dumps_strict_json(stats)}\n")
+            sys.stderr.flush()
 
-    if args.unix_socket:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
-            sock.connect(args.unix_socket)
-            with sock.makefile("wb") as wf:
-                write_cgs1(wf, meta, arrays, stars)
-                wf.flush()
-    else:
-        write_cgs1(sys.stdout.buffer, meta, arrays, stars)
-        sys.stdout.buffer.flush()
+        if args.unix_socket:
+            if not hasattr(socket, "AF_UNIX"):
+                raise RuntimeError("Unix domain sockets (AF_UNIX) are not supported on this platform")
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as sock:
+                sock.connect(args.unix_socket)
+                with sock.makefile("wb") as wf:
+                    write_cgs1(wf, meta, arrays, stars)
+                    wf.flush()
+        else:
+            write_cgs1(sys.stdout.buffer, meta, arrays, stars)
+            sys.stdout.buffer.flush()
+    except Exception as exc:
+        sys.stderr.write(
+            f"ERROR: failed to write CGS1 output for {target}: {_describe_error(exc, target)}\n"
+        )
+        return 1
     return 0
 
 

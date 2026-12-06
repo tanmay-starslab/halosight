@@ -497,6 +497,35 @@ pub fn validate_confined_local_path(
     Ok(canonical)
 }
 
+/// Validate that an existing filesystem path (following symlinks via `canonicalize`)
+/// resolves inside `allowed_roots` and does not have a leading `-` filename.
+pub fn validate_existing_path_confined(
+    path: &Path,
+    allowed_roots: &[PathBuf],
+    reject_leading_dash: bool,
+) -> Result<PathBuf, String> {
+    let label = sanitized_path_label(path);
+    let canonical = std::fs::canonicalize(path)
+        .map_err(|e| format!("Path '{label}' not found or inaccessible: {e}"))?;
+
+    if !is_within_allowed_roots(&canonical, allowed_roots) {
+        return Err(format!("Path '{label}' is outside allowed data roots"));
+    }
+
+    if reject_leading_dash
+        && canonical
+            .file_name()
+            .and_then(|s| s.to_str())
+            .is_some_and(|n| n.starts_with('-'))
+    {
+        return Err(format!(
+            "Invalid path '{label}': filename starting with '-' is not permitted"
+        ));
+    }
+
+    Ok(canonical)
+}
+
 fn is_ramses_amr_sibling_name(name_lower: &str) -> bool {
     name_lower == "hydro_file_descriptor.txt"
         || name_lower == "namelist.txt"
