@@ -8129,6 +8129,34 @@ with h5py.File(path, "w") as f:
             .unwrap();
         assert!(b_hi > b_civ);
 
+        // 1b. Preset-only request inherits hires_metal_cloud defaults (z_sys=2.15, R=45000, snr=45)
+        let resp_hires = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/vpfit/run")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "preset": "hires_metal_cloud"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_hires.status(), StatusCode::OK);
+        let j_hires: serde_json::Value = serde_json::from_slice(
+            &resp_hires.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(j_hires["preset"], "hires_metal_cloud");
+        assert!((j_hires["z_sys"].as_f64().unwrap() - 2.150).abs() < 1e-9);
+        assert!((j_hires["resolving_power"].as_f64().unwrap() - 45_000.0).abs() < 1e-9);
+        assert!((j_hires["snr"].as_f64().unwrap() - 45.0).abs() < 1e-9);
+
         // 2. Reject unsupported ion with 400
         let resp_bad = app
             .oneshot(
@@ -8186,6 +8214,12 @@ with h5py.File(path, "w") as f:
             .as_str()
             .unwrap()
             .contains("run_voigtfit.py"));
+        // Verify Python VoigtFit detection matches cgs_core::detect_local_voigtfit_bridge()
+        let expected_vf = cgs_core::voigtfit_toolkit::detect_local_voigtfit_bridge();
+        assert_eq!(
+            j["voigtfit"]["available"].as_bool().unwrap(),
+            expected_vf.python_voigtfit_available
+        );
         // Verify no raw host filesystem paths are leaked in executable_path
         for key in ["vpfit", "voigtfit"] {
             if let Some(p) = j[key]["executable_path"].as_str() {

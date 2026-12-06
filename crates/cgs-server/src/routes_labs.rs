@@ -1499,32 +1499,87 @@ pub mod toolkit_upload_api {
             .arg(path)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+            .stderr(Stdio::piped())
+            .kill_on_drop(true);
         configure_sanitized_python_env(&mut cmd);
         isolate_managed_python(&mut cmd, group);
+        crate::security::prepare_isolated_subprocess(&mut cmd);
 
-        let output = match tokio::time::timeout(HDF5_INSPECT_TIMEOUT, cmd.output()).await {
-            Ok(Ok(out)) => out,
-            Ok(Err(err)) => {
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(err) => {
                 warnings.push(format!(
                     "HDF5 signature verified; h5py probe could not spawn ({err})."
                 ));
                 return (false, Vec::new(), Vec::new(), Map::new(), warnings);
             }
-            Err(_) => {
-                warnings.push("HDF5 signature verified; h5py inspection timed out after 10s.".to_string());
-                return (false, Vec::new(), Vec::new(), Map::new(), warnings);
-            }
+        };
+        let mut pg_guard = crate::security::ChildProcessGroupGuard::new(child.id());
+
+        const HDF5_INSPECT_MAX_STDOUT_BYTES: usize = 2 * 1024 * 1024;
+        const HDF5_INSPECT_MAX_STDERR_BYTES: usize = 64 * 1024;
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let io_fut = async {
+            let read_out = async {
+                match stdout_pipe {
+                    Some(s) => crate::upstream_runner::read_bounded_and_drain(
+                        s,
+                        HDF5_INSPECT_MAX_STDOUT_BYTES,
+                    )
+                    .await
+                    .unwrap_or_else(|_| (Vec::new(), false)),
+                    None => (Vec::new(), false),
+                }
+            };
+            let read_err = async {
+                match stderr_pipe {
+                    Some(s) => crate::upstream_runner::read_bounded_and_drain(
+                        s,
+                        HDF5_INSPECT_MAX_STDERR_BYTES,
+                    )
+                    .await
+                    .map(|(b, _)| b)
+                    .unwrap_or_default(),
+                    None => Vec::new(),
+                }
+            };
+            let ((out_buf, out_truncated), _err_buf, status) =
+                tokio::join!(read_out, read_err, child.wait());
+            (status, out_buf, out_truncated)
         };
 
-        if !output.status.success() {
+        let (status, stdout_bytes, stdout_truncated) =
+            match tokio::time::timeout(HDF5_INSPECT_TIMEOUT, io_fut).await {
+                Ok((Ok(status), out_buf, out_truncated)) => {
+                    pg_guard.disarm();
+                    (status, out_buf, out_truncated)
+                }
+                Ok((Err(err), _, _)) => {
+                    pg_guard.disarm();
+                    warnings.push(format!(
+                        "HDF5 signature verified; h5py probe failed ({err})."
+                    ));
+                    return (false, Vec::new(), Vec::new(), Map::new(), warnings);
+                }
+                Err(_) => {
+                    pg_guard.kill_now();
+                    let _ = child.start_kill();
+                    let _ = tokio::time::timeout(Duration::from_millis(300), child.wait()).await;
+                    pg_guard.disarm();
+                    warnings.push("HDF5 signature verified; h5py inspection timed out after 10s.".to_string());
+                    return (false, Vec::new(), Vec::new(), Map::new(), warnings);
+                }
+            };
+
+        if !status.success() || stdout_truncated {
             warnings.push(
                 "HDF5 signature verified; h5py inspection returned a non-zero exit status.".to_string(),
             );
             return (false, Vec::new(), Vec::new(), Map::new(), warnings);
         }
 
-        let Ok(val) = serde_json::from_slice::<Value>(&output.stdout) else {
+        let Ok(val) = serde_json::from_slice::<Value>(&stdout_bytes) else {
             warnings.push("HDF5 signature verified; h5py inspection produced unreadable output.".to_string());
             return (false, Vec::new(), Vec::new(), Map::new(), warnings);
         };
