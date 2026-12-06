@@ -1308,8 +1308,9 @@ mod tests {
                 "GET /ws/live{query} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
             )
             .unwrap();
-            let mut bad_resp = String::new();
-            bad_ws.read_to_string(&mut bad_resp).unwrap();
+            let mut bad_buf = [0u8; 4096];
+            let bad_n = bad_ws.read(&mut bad_buf).expect("read /ws/live rejection");
+            let bad_resp = String::from_utf8_lossy(&bad_buf[..bad_n]);
             assert!(
                 bad_resp.starts_with("HTTP/1.1 401"),
                 "expected 401 on /ws/live{query}, got: {bad_resp}"
