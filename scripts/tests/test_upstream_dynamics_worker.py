@@ -33,7 +33,7 @@ def test_status_probes_all_eight_libraries() -> None:
     assert "python_version" in data
     assert "any_upstream_installed" in data
     names = {lib["name"] for lib in data["libraries"]}
-    for expected in ("agama", "galax", "gala", "galpy", "halox", "colossus", "jax", "astropy"):
+    for expected in ("agama", "galax", "gala", "galpy", "halox", "colossus", "emcee", "dynesty", "jax", "astropy"):
         assert expected in names
 
 
@@ -353,3 +353,109 @@ def test_galpy_orbit_actions_come_from_staeckel_in_kpc_kms() -> None:
     assert actions[0]["j_r_kpc_kms"] == pytest.approx(float(jr[0]) * ro * vo, rel=1e-3)
     assert actions[0]["j_z_kpc_kms"] == pytest.approx(float(jz[0]) * ro * vo, rel=1e-3)
     assert actions[0]["omega_r_kms_kpc"] == pytest.approx(abs(float(omr[0])) * vo / ro, rel=1e-3)
+
+
+def test_upload_ic_supports_cartesian_and_rotation_curve_and_rejects_nul() -> None:
+    rc, out, err = _run_worker(
+        "upload-ic",
+        {
+            "file_name": "mw_rc.csv",
+            "frame": "auto",
+            "content": "r_kpc,v_circ_kms,v_err_kms\n4.0,220.0,5.0\n8.122,232.0,6.0\n15.0,218.0,7.0\n",
+        },
+    )
+    assert rc == 0, err
+    data = json.loads(out)
+    assert data["detected_frame"] == "rotation_curve"
+    assert data["count"] == 3
+    assert len(data["observed_rotation_curve"]) == 3
+
+    rc_bad, _, _ = _run_worker(
+        "upload-ic",
+        {"file_name": "bad.csv", "content": "x,y,z,vx,vy,vz\n1,2,3,4,5,6\x00\n"},
+    )
+    assert rc_bad != 0
+
+
+def test_emcee_and_dynesty_fit_workflow_and_upstream_dispatch(monkeypatch: pytest.MonkeyPatch) -> None:
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import upstream_dynamics_worker as udw  # type: ignore
+
+    obs_rc = [
+        {"r_kpc": 4.0, "v_circ_kms": 218.0, "v_err_kms": 6.0},
+        {"r_kpc": 8.122, "v_circ_kms": 231.0, "v_err_kms": 6.0},
+        {"r_kpc": 14.0, "v_circ_kms": 222.0, "v_err_kms": 6.0},
+        {"r_kpc": 20.0, "v_circ_kms": 212.0, "v_err_kms": 7.0},
+    ]
+
+    # When absent, must honestly label Analytical Preview
+    monkeypatch.setattr(udw, "_try_run_upstream_emcee_fit", lambda *a, **k: None)
+    res_prev = udw.handle_run({"engine": "emcee", "workflow": "fit", "observed_rotation_curve": obs_rc})
+    assert res_prev["engine_mode"] == "builtin_preview"
+    assert "Analytical Preview" in res_prev["engine_label"]
+    assert res_prev["fit_result"]["sampler"] == "analytical_preview_grid"
+    assert "import emcee" in res_prev["reproducible_script"]
+
+    # When upstream sampler runs, must dispatch natively and record step provenance
+    fake_fit = udw._compute_fit_preview(obs_rc, udw.default_potential_components())
+    fake_fit["sampler"] = "dynesty"
+    fake_fit["log_evidence"] = -4.25
+    called = {"dynesty": False}
+
+    def fake_dynesty(*_args, **_kwargs):
+        called["dynesty"] = True
+        return fake_fit, "3.2.0"
+
+    monkeypatch.setattr(udw, "_try_run_upstream_dynesty_fit", fake_dynesty)
+    res_up = udw.handle_run({"engine": "dynesty", "workflow": "fit", "observed_rotation_curve": obs_rc})
+    assert called["dynesty"] is True
+    assert res_up["engine_mode"] == "upstream"
+    assert res_up["engine_label"] == "dynesty 3.2.0"
+    assert any(s["step"] == "fit" and s["engine_mode"] == "upstream" for s in res_up["engine_steps"])
+
+
+def test_galpy_and_gala_stream_dispatch_and_halox_tinker08(monkeypatch: pytest.MonkeyPatch) -> None:
+    import types
+    import numpy as np
+
+    sys.path.insert(0, str(ROOT / "scripts"))
+    import upstream_dynamics_worker as udw  # type: ignore
+
+    # 1. gala & galpy stream dispatch
+    fake_orbs, fake_acts, fake_stream = udw._generate_tidal_stream_spray(
+        udw.default_potential_components(), udw.default_initial_conditions()[0], 0.4, 48, 24, 2.0e4
+    )
+    for eng, fn_name in (
+        ("gala", "_try_run_upstream_gala_stream"),
+        ("galpy", "_try_run_upstream_galpy_stream"),
+    ):
+        monkeypatch.setattr(udw, fn_name, lambda *a, _e=eng, **k: (fake_orbs, fake_acts, fake_stream, f"1.9-{_e}"))
+        res = udw.handle_run({"engine": eng, "workflow": "stream", "t_max_gyr": 0.4, "n_steps": 48, "n_stream_particles": 24})
+        assert res["engine_mode"] == "upstream"
+        assert res["engine_label"] == f"{eng} 1.9-{eng}"
+        assert len(res["stream"]) == len(fake_stream)
+
+    # 2. halox real tinker08_mass_function API
+    fake_halox = types.ModuleType("halox")
+    fake_hmf = types.ModuleType("halox.hmf")
+    fake_cosmo = types.ModuleType("halox.cosmology")
+    fake_cosmo.Planck18 = object()  # type: ignore[attr-defined]
+    seen_calls = []
+
+    def fake_tinker08(masses, z, cosmo):
+        seen_calls.append((len(masses), z, cosmo is fake_cosmo.Planck18))
+        return 1e-2 * (masses / 1e12) ** (-1.9)
+
+    fake_hmf.tinker08_mass_function = fake_tinker08  # type: ignore[attr-defined]
+    fake_halox.hmf = fake_hmf  # type: ignore[attr-defined]
+    fake_halox.cosmology = fake_cosmo  # type: ignore[attr-defined]
+    fake_halox.__version__ = "2.1.1"  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "halox", fake_halox)
+    monkeypatch.setitem(sys.modules, "halox.hmf", fake_hmf)
+    monkeypatch.setitem(sys.modules, "halox.cosmology", fake_cosmo)
+
+    res_hx = udw.handle_run({"engine": "halox", "workflow": "hmf", "cosmology": {"n_mass_bins": 16, "z": 0.2}})
+    assert seen_calls == [(16, 0.2, True)]
+    assert res_hx["engine_mode"] == "upstream"
+    assert res_hx["engine_label"] == "halox 2.1.1"
+    assert any(s["step"] == "hmf_dn_dlog10m" and s["engine_mode"] == "upstream" for s in res_hx["engine_steps"])
