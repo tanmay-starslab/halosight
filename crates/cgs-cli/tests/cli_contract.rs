@@ -439,3 +439,98 @@ fn serve_warns_on_missing_ui_dir_and_non_loopback_without_token_and_names_bind_a
         "bind error should name address 0.0.0.0:{port}: {stderr}"
     );
 }
+
+#[test]
+fn cli_two_point_raycast_fits_exports_and_envs_labs_contract() {
+    let base = std::env::temp_dir().join(format!("cgs-cli-parity-contract-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&base);
+    std::fs::create_dir_all(&base).expect("create temp dir");
+
+    // 1. Two-point raycast + 1D FITS spectrum export + honest engine provenance
+    let spec_fits = base.join("ovi_spec.fits");
+    let ray_out = cgs(&[
+        "raycast",
+        "--demo-cells",
+        "512",
+        "--p0",
+        "-25,0,-100",
+        "--p1",
+        "25,0,100",
+        "--export-ion",
+        "OVI",
+        "--out",
+        spec_fits.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(code(&ray_out), 0, "{}", text(&ray_out.stderr));
+    let ray_json: serde_json::Value = serde_json::from_slice(&ray_out.stdout).expect("ray json");
+    assert_eq!(ray_json["engine"]["kind"], "builtin");
+    assert_eq!(ray_json["ray"]["p0_kpc"], serde_json::json!([-25.0, 0.0, -100.0]));
+    assert_eq!(ray_json["ray"]["p1_kpc"], serde_json::json!([25.0, 0.0, 100.0]));
+    let spec_bytes = std::fs::read(&spec_fits).expect("read spectrum fits");
+    assert!(spec_bytes.starts_with(b"SIMPLE  =                    T"));
+
+    // 2. 2D FITS 4.0 WCS export (--fits-2d) & 3D FITS cube export (voxelize --out)
+    let map_fits = base.join("map2d.fits");
+    let map_out = cgs(&[
+        "maps",
+        "--demo-cells",
+        "512",
+        "--n-pix",
+        "16",
+        "--fits-2d",
+        "--ra-deg",
+        "180.0",
+        "--dec-deg",
+        "25.0",
+        "--out",
+        map_fits.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(code(&map_out), 0, "{}", text(&map_out.stderr));
+    let map_bytes = std::fs::read(&map_fits).expect("read 2d fits");
+    assert!(map_bytes.starts_with(b"SIMPLE  =                    T"));
+    let map_hdr = String::from_utf8_lossy(&map_bytes[..2880]);
+    assert!(map_hdr.contains("X-KPC"), "expected physical kpc WCS: {map_hdr}");
+    assert!(
+        map_hdr.contains("POST /api/export/fits-2d"),
+        "expected /api/export/fits-2d provenance: {map_hdr}"
+    );
+
+    let cube_fits = base.join("cube.fits");
+    let vox_out = cgs(&[
+        "voxelize",
+        "--demo-cells",
+        "512",
+        "--resolution",
+        "16",
+        "--out",
+        cube_fits.to_str().unwrap(),
+        "--json",
+    ]);
+    assert_eq!(code(&vox_out), 0, "{}", text(&vox_out.stderr));
+    let cube_bytes = std::fs::read(&cube_fits).expect("read 3d fits");
+    assert!(cube_bytes.starts_with(b"SIMPLE  =                    T"));
+    let cube_hdr = String::from_utf8_lossy(&cube_bytes[..2880]);
+    assert!(cube_hdr.contains("NAXIS   =                    3"), "expected 3D FITS: {cube_hdr}");
+
+    // 3. Managed envs status & real-tool labs list / inspect
+    let envs_out = cgs(&["envs", "status", "--json"]);
+    assert_eq!(code(&envs_out), 0, "{}", text(&envs_out.stderr));
+    let envs_json: serde_json::Value = serde_json::from_slice(&envs_out.stdout).expect("envs json");
+    assert!(envs_json["groups"].as_array().is_some_and(|g| !g.is_empty()));
+
+    let labs_out = cgs(&["labs", "list", "--json"]);
+    assert_eq!(code(&labs_out), 0, "{}", text(&labs_out.stderr));
+    let labs_json: serde_json::Value = serde_json::from_slice(&labs_out.stdout).expect("labs json");
+    assert!(labs_json["labs"].as_array().is_some_and(|l| l.iter().any(|x| x["id"] == "pyneb")));
+
+    let pyneb_out = cgs(&["labs", "inspect", "pyneb", "--json"]);
+    assert_eq!(code(&pyneb_out), 0, "{}", text(&pyneb_out.stderr));
+    let pyneb_json: serde_json::Value =
+        serde_json::from_slice(&pyneb_out.stdout).expect("pyneb inspect json");
+    assert_eq!(pyneb_json["manifest"]["id"], "pyneb");
+    assert!(pyneb_json["engine"]["available"].is_boolean());
+
+    let _ = std::fs::remove_dir_all(&base);
+}
