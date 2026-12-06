@@ -446,36 +446,34 @@ def main(argv: Optional[List[str]] = None) -> int:
             page.set_viewport_size({"width": 1440, "height": 900})
             page.wait_for_timeout(150)
 
-            # CommandPalette, ArchiveCollectorModal, BayesianAbsorberModal
-            page.locator("header.top-header button.header-breadcrumb").click()
-            page.locator(".palette-backdrop.open").wait_for(state="visible", timeout=timeout_ms)
-            page.wait_for_timeout(150)
+            # CommandPalette, ArchiveCollectorModal, BayesianAbsorberModal (set theme BEFORE opening modal backdrop)
             for theme in ("dark", "light"):
                 set_theme(page, theme, timeout_ms)
+                page.locator("header.top-header button.header-breadcrumb").click()
+                page.locator(".palette-backdrop.open").wait_for(state="visible", timeout=timeout_ms)
+                page.wait_for_timeout(150)
                 cnt, issues = audit_surface(page, axe_path, f"command-palette:{theme}", scope_selector=".palette-backdrop.open")
                 total_controls += cnt
                 report_surface(f"command-palette:{theme}", cnt, issues, all_issues)
-            page.keyboard.press("Escape")
-            page.locator(".palette-backdrop.open").wait_for(state="hidden", timeout=timeout_ms)
+                page.keyboard.press("Escape")
+                page.locator(".palette-backdrop.open").wait_for(state="hidden", timeout=timeout_ms)
 
-            for lab_name, action_key, lab_sel in (
-                ("archive-collector", "onOpenArchiveCollector", "[data-archive-collector-modal].open"),
-                ("bayesian-absorber", "onOpenBayesianLab", ".ba-backdrop.open"),
-            ):
-                open_menu_cmd(page, None, "open-labs-hub", timeout_ms)
-                page.locator("[data-labs-hub-modal='true'].open").wait_for(state="visible", timeout=timeout_ms)
-                page.wait_for_timeout(180)
-                card = page.locator(f"[data-labs-hub-modal='true'].open [data-action-key='{action_key}']").first
-                card.click()
-                page.locator(lab_sel).wait_for(state="visible", timeout=timeout_ms)
-                page.wait_for_timeout(200)
-                for theme in ("dark", "light"):
-                    set_theme(page, theme, timeout_ms)
+                for lab_name, action_key, lab_sel in (
+                    ("archive-collector", "onOpenArchiveCollector", "[data-archive-collector-modal].open"),
+                    ("bayesian-absorber", "onOpenBayesianLab", ".ba-backdrop.open"),
+                ):
+                    open_menu_cmd(page, None, "open-labs-hub", timeout_ms)
+                    page.locator("[data-labs-hub-modal='true'].open").wait_for(state="visible", timeout=timeout_ms)
+                    page.wait_for_timeout(180)
+                    card = page.locator(f"[data-labs-hub-modal='true'].open [data-action-key='{action_key}']").first
+                    card.click()
+                    page.locator(lab_sel).wait_for(state="visible", timeout=timeout_ms)
+                    page.wait_for_timeout(200)
                     cnt, issues = audit_surface(page, axe_path, f"{lab_name}:{theme}", scope_selector=lab_sel)
                     total_controls += cnt
                     report_surface(f"{lab_name}:{theme}", cnt, issues, all_issues)
-                page.keyboard.press("Escape")
-                page.locator(lab_sel).wait_for(state="hidden", timeout=timeout_ms)
+                    page.keyboard.press("Escape")
+                    page.locator(lab_sel).wait_for(state="hidden", timeout=timeout_ms)
 
             # Render Studio drawer on cgm workspace
             rs_toggle = page.locator(".viewport-root [data-rs-toggle]")
