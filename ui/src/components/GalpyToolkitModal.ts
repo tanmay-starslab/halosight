@@ -707,6 +707,7 @@ export class GalpyToolkitModal {
     }
   };
 
+  private previouslyFocused: HTMLElement | null = null;
   private resizeObserver: ResizeObserver | null = null;
   private realToolsBar: Wave3dRealToolsBar | null = null;
 
@@ -730,6 +731,9 @@ export class GalpyToolkitModal {
 
   public open(opts?: { popout?: boolean }): void {
     ensureStyles();
+    const active = document.activeElement;
+    this.previouslyFocused =
+      active instanceof HTMLElement && active !== document.body ? active : null;
     this.isPopout = Boolean(opts?.popout);
     this.backdrop.classList.toggle('popout', this.isPopout);
     this.backdrop.classList.add('open');
@@ -761,7 +765,16 @@ export class GalpyToolkitModal {
     this.backdrop.classList.remove('open');
     this.backdrop.setAttribute('aria-hidden', 'true');
     document.removeEventListener('keydown', this.onKeyDown);
-    this.focusTrap?.deactivate();
+    if (this.focusTrap) {
+      this.focusTrap.deactivate();
+    } else if (
+      this.previouslyFocused &&
+      this.previouslyFocused !== document.body &&
+      document.contains(this.previouslyFocused)
+    ) {
+      this.previouslyFocused.focus();
+    }
+    this.previouslyFocused = null;
     if (!opts?.silent) uisfx.play('popover-close');
     this.opts.onClose?.();
   }
