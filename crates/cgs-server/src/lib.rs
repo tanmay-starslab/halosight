@@ -511,6 +511,22 @@ pub struct AppState {
     /// Short-lived, single-use browser authentication handoff tickets minted via
     /// `POST /api/auth/embed-ticket` and redeemed via `GET /auth/embed`.
     pub embed_auth_tickets: Arc<Mutex<HashMap<String, Instant>>>,
+    /// Scoped, expiring session tokens minted on `GET /auth/embed` redemption.
+    /// Never contains the raw `CGS_AUTH_TOKEN` and cannot invoke privileged host/cluster routes.
+    pub embed_sessions: Arc<Mutex<HashMap<String, Instant>>>,
+    /// Explicit allowlist of trusted reverse-proxy IPs/CIDRs (`CGS_TRUSTED_PROXIES`).
+    /// Empty by default (fail-closed): `X-Forwarded-Proto` / `Forwarded` are ignored unless
+    /// the peer IP matches an entry here.
+    pub trusted_proxies: Arc<Vec<TrustedProxyNet>>,
+    /// Explicit opt-in (`CGS_CORS_ALLOW_LOCALHOST=1`) to permit `http://localhost[:port]` /
+    /// loopback origins with credentials on non-loopback (remote) server binds.
+    pub allow_localhost_cors_remote: bool,
+    /// Optional global HTTP request timeout (`CGS_HTTP_REQUEST_TIMEOUT_SECS`, default 300s; `0` disables).
+    /// WebSocket upgrade requests are excluded.
+    pub http_request_timeout: Option<Duration>,
+    /// Optional global per-peer HTTP token-bucket rate limiter (`CGS_HTTP_RATE_LIMIT_RPS` /
+    /// `CGS_HTTP_RATE_LIMIT_BURST`; `0` disables).
+    pub http_rate_limit: Option<Arc<HttpRateLimiter>>,
     pub ui_dir: PathBuf,
     pub portals_dir: PathBuf,
     pub docs_dir: PathBuf,
@@ -569,6 +585,12 @@ impl AppState {
             .ok()
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty());
+        let trusted_proxies = std::env::var("CGS_TRUSTED_PROXIES")
+            .map(|raw| parse_trusted_proxies_env(&raw))
+            .unwrap_or_default();
+        let allow_localhost_cors_remote = env_flag_truthy("CGS_CORS_ALLOW_LOCALHOST");
+        let http_request_timeout = parse_http_request_timeout_env();
+        let http_rate_limit = parse_http_rate_limit_env().map(Arc::new);
         let pack_dir = std::env::var("CGS_PACK_DIR")
             .ok()
             .map(|p| p.trim().to_string())
@@ -643,6 +665,11 @@ impl AppState {
             fits_2d_export_sem: Arc::new(tokio::sync::Semaphore::new(2)),
             auth_token,
             embed_auth_tickets: Arc::new(Mutex::new(HashMap::new())),
+            embed_sessions: Arc::new(Mutex::new(HashMap::new())),
+            trusted_proxies: Arc::new(trusted_proxies),
+            allow_localhost_cors_remote,
+            http_request_timeout,
+            http_rate_limit,
             ui_dir: ui_dir_buf,
             portals_dir: PathBuf::from("portals"),
             docs_dir: default_docs_dir(),
@@ -783,6 +810,87 @@ impl AppState {
     pub fn with_terminal_enabled(mut self, enabled: bool) -> Self {
         self.terminal = self.terminal.with_enabled_override(enabled);
         self
+    }
+
+    /// Configure explicit trusted reverse-proxy IPs/CIDRs whose `X-Forwarded-Proto` / `Forwarded`
+    /// headers are honored when determining HTTPS.
+    pub fn with_trusted_proxies(mut self, proxies: Vec<TrustedProxyNet>) -> Self {
+        self.trusted_proxies = Arc::new(proxies);
+        self
+    }
+
+    /// Opt in (or out) of allowing `http://localhost[:port]` / loopback CORS origins on remote binds.
+    pub fn with_allow_localhost_cors_remote(mut self, allow: bool) -> Self {
+        self.allow_localhost_cors_remote = allow;
+        self
+    }
+
+    /// Override the global HTTP request timeout (`None` disables the timeout layer).
+    pub fn with_http_request_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.http_request_timeout = timeout;
+        self
+    }
+
+    /// Override the global per-peer HTTP rate limiter (`requests_per_sec`, `burst`).
+    pub fn with_http_rate_limit(mut self, requests_per_sec: f64, burst: f64) -> Self {
+        self.http_rate_limit = Some(Arc::new(HttpRateLimiter::new(requests_per_sec, burst)));
+        self
+    }
+
+    /// Disable the global HTTP rate limiter (useful for high-volume benchmark/fuzz harnesses).
+    pub fn without_http_rate_limit(mut self) -> Self {
+        self.http_rate_limit = None;
+        self
+    }
+
+    /// Returns `true` when `CGS_AUTH_TOKEN` is configured and non-empty.
+    pub fn is_auth_enabled(&self) -> bool {
+        self.auth_token
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|t| !t.is_empty())
+    }
+
+    /// Check whether any `cgs_token` cookie in `headers` matches an active (non-expired)
+    /// embed session token using constant-time comparison.
+    pub(crate) fn verify_embed_session_cookie(&self, headers: &axum::http::HeaderMap) -> bool {
+        let now = Instant::now();
+        let mut guard = self
+            .embed_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, exp| *exp > now);
+        if guard.is_empty() {
+            return false;
+        }
+        for cookie_hdr in headers.get_all(axum::http::header::COOKIE) {
+            let Ok(raw) = cookie_hdr.to_str() else {
+                continue;
+            };
+            for pair in raw.split(';') {
+                if let Some(val) = pair.trim().strip_prefix("cgs_token=") {
+                    let val = val.trim();
+                    if !val.is_empty()
+                        && guard
+                            .keys()
+                            .any(|tok| live_rpc::constant_time_eq(val.as_bytes(), tok.as_bytes()))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Returns `true` if the request carries either a valid root `CGS_AUTH_TOKEN` (Bearer/cookie)
+    /// or a valid, non-expired embed session cookie (or when auth is disabled).
+    pub(crate) fn is_request_authenticated(&self, headers: &axum::http::HeaderMap) -> bool {
+        if !self.is_auth_enabled() {
+            return true;
+        }
+        verify_auth_token(self.auth_token.as_deref(), None, headers)
+            || self.verify_embed_session_cookie(headers)
     }
 
     /// Invalidate the cached `/api/stats` response so the next poll re-scans the cache directory.
@@ -1368,6 +1476,210 @@ impl AppState {
     }
 }
 
+/// Parse a boolean environment flag (`1`, `true`, `yes`, `on`).
+fn env_flag_truthy(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .map(|v| v.trim().to_ascii_lowercase())
+        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"))
+}
+
+/// Default global HTTP request timeout (300 seconds; `CGS_HTTP_REQUEST_TIMEOUT_SECS=0` disables).
+pub const DEFAULT_HTTP_REQUEST_TIMEOUT_SECS: u64 = 300;
+/// Default global per-peer HTTP rate limit (refill rate in requests/sec; `0` disables).
+pub const DEFAULT_HTTP_RATE_LIMIT_RPS: f64 = 300.0;
+/// Default global per-peer HTTP rate limit burst capacity.
+pub const DEFAULT_HTTP_RATE_LIMIT_BURST: f64 = 1200.0;
+/// Maximum number of distinct peer keys tracked in the global HTTP rate limiter map.
+const MAX_RATE_LIMIT_TRACKED_KEYS: usize = 8192;
+
+fn parse_http_request_timeout_env() -> Option<Duration> {
+    match std::env::var("CGS_HTTP_REQUEST_TIMEOUT_SECS") {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed == "0" || trimmed.eq_ignore_ascii_case("off") || trimmed.eq_ignore_ascii_case("none") {
+                None
+            } else {
+                trimmed
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|&s| s > 0)
+                    .map(Duration::from_secs)
+                    .or(Some(Duration::from_secs(DEFAULT_HTTP_REQUEST_TIMEOUT_SECS)))
+            }
+        }
+        Err(_) => Some(Duration::from_secs(DEFAULT_HTTP_REQUEST_TIMEOUT_SECS)),
+    }
+}
+
+fn parse_http_rate_limit_env() -> Option<HttpRateLimiter> {
+    let rps = match std::env::var("CGS_HTTP_RATE_LIMIT_RPS") {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed == "0" || trimmed.eq_ignore_ascii_case("off") || trimmed.eq_ignore_ascii_case("none") {
+                return None;
+            }
+            trimmed
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(DEFAULT_HTTP_RATE_LIMIT_RPS)
+        }
+        Err(_) => DEFAULT_HTTP_RATE_LIMIT_RPS,
+    };
+    let burst = std::env::var("CGS_HTTP_RATE_LIMIT_BURST")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 1.0)
+        .unwrap_or_else(|| (rps * 4.0).max(DEFAULT_HTTP_RATE_LIMIT_BURST));
+    Some(HttpRateLimiter::new(rps, burst))
+}
+
+/// Trusted reverse-proxy IP address or CIDR block (`CGS_TRUSTED_PROXIES`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrustedProxyNet {
+    V4 { network: u32, mask: u32 },
+    V6 { network: u128, mask: u128 },
+}
+
+impl TrustedProxyNet {
+    /// Parse a single IP (`127.0.0.1`, `::1`) or CIDR (`10.0.0.0/8`, `fc00::/7`).
+    pub fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let (ip_str, prefix_opt) = match trimmed.split_once('/') {
+            Some((ip, p)) => (ip.trim(), Some(p.trim())),
+            None => (trimmed, None),
+        };
+        let ip: std::net::IpAddr = ip_str.parse().ok()?;
+        match ip {
+            std::net::IpAddr::V4(v4) => {
+                let prefix = match prefix_opt {
+                    Some(p) => p.parse::<u32>().ok()?,
+                    None => 32,
+                };
+                if prefix > 32 {
+                    return None;
+                }
+                let mask = if prefix == 0 {
+                    0u32
+                } else {
+                    u32::MAX << (32 - prefix)
+                };
+                let network = u32::from(v4) & mask;
+                Some(Self::V4 { network, mask })
+            }
+            std::net::IpAddr::V6(v6) => {
+                let prefix = match prefix_opt {
+                    Some(p) => p.parse::<u32>().ok()?,
+                    None => 128,
+                };
+                if prefix > 128 {
+                    return None;
+                }
+                let mask = if prefix == 0 {
+                    0u128
+                } else {
+                    u128::MAX << (128 - prefix)
+                };
+                let network = u128::from(v6) & mask;
+                Some(Self::V6 { network, mask })
+            }
+        }
+    }
+
+    /// Returns `true` iff `ip` falls within this trusted proxy network.
+    pub fn matches(&self, ip: std::net::IpAddr) -> bool {
+        match (*self, ip) {
+            (Self::V4 { network, mask }, std::net::IpAddr::V4(v4)) => {
+                (u32::from(v4) & mask) == network
+            }
+            (Self::V4 { network, mask }, std::net::IpAddr::V6(v6)) => v6
+                .to_ipv4_mapped()
+                .is_some_and(|v4| (u32::from(v4) & mask) == network),
+            (Self::V6 { network, mask }, std::net::IpAddr::V6(v6)) => {
+                (u128::from(v6) & mask) == network
+            }
+            (Self::V6 { .. }, std::net::IpAddr::V4(_)) => false,
+        }
+    }
+}
+
+/// Parse comma-separated trusted reverse-proxy IPs/CIDRs from `CGS_TRUSTED_PROXIES`.
+pub fn parse_trusted_proxies_env(raw: &str) -> Vec<TrustedProxyNet> {
+    raw.split(',')
+        .filter_map(TrustedProxyNet::parse)
+        .collect()
+}
+
+/// Returns `true` iff `peer_ip` matches at least one configured trusted reverse proxy.
+pub fn is_trusted_proxy_ip(peer_ip: std::net::IpAddr, trusted_proxies: &[TrustedProxyNet]) -> bool {
+    trusted_proxies.iter().any(|net| net.matches(peer_ip))
+}
+
+#[derive(Debug, Clone)]
+struct TokenBucket {
+    tokens: f64,
+    last_refill: Instant,
+}
+
+/// Bounded per-peer token-bucket HTTP rate limiter.
+#[derive(Debug)]
+pub struct HttpRateLimiter {
+    refill_per_sec: f64,
+    burst: f64,
+    buckets: Mutex<HashMap<std::net::IpAddr, TokenBucket>>,
+}
+
+impl HttpRateLimiter {
+    pub fn new(refill_per_sec: f64, burst: f64) -> Self {
+        Self {
+            refill_per_sec: refill_per_sec.max(0.01),
+            burst: burst.max(1.0),
+            buckets: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Attempt to consume one request token for `peer`. Returns `Ok(())` if allowed,
+    /// or `Err(retry_after_secs)` if the bucket is exhausted.
+    pub fn check(&self, peer: std::net::IpAddr) -> Result<(), u64> {
+        let now = Instant::now();
+        let mut guard = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= MAX_RATE_LIMIT_TRACKED_KEYS && !guard.contains_key(&peer) {
+            let stale_cutoff = Duration::from_secs(60);
+            guard.retain(|_, b| now.saturating_duration_since(b.last_refill) < stale_cutoff);
+            if guard.len() >= MAX_RATE_LIMIT_TRACKED_KEYS {
+                if let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, b)| b.last_refill)
+                    .map(|(k, _)| *k)
+                {
+                    guard.remove(&oldest_key);
+                }
+            }
+        }
+        let bucket = guard.entry(peer).or_insert_with(|| TokenBucket {
+            tokens: self.burst,
+            last_refill: now,
+        });
+        let elapsed = now.saturating_duration_since(bucket.last_refill).as_secs_f64();
+        if elapsed > 0.0 {
+            bucket.tokens = (bucket.tokens + elapsed * self.refill_per_sec).min(self.burst);
+            bucket.last_refill = now;
+        }
+        if bucket.tokens >= 1.0 {
+            bucket.tokens -= 1.0;
+            Ok(())
+        } else {
+            let needed = 1.0 - bucket.tokens;
+            let retry_secs = (needed / self.refill_per_sec).ceil().max(1.0) as u64;
+            Err(retry_secs)
+        }
+    }
+}
+
 /// Parse comma-separated extra CORS origins from `CGS_CORS_ORIGINS`.
 pub fn parse_cors_origins_env(raw: &str) -> Vec<String> {
     raw.split(',')
@@ -1381,10 +1693,17 @@ fn is_valid_numeric_port(port: &str) -> bool {
 }
 
 /// Strict CORS origin predicate: permits loopback (`http://localhost[:port]`,
-/// `http://<loopback IP>[:port]`, e.g. `127.0.0.2` or `[::1]`), Tauri desktop origins
-/// (`tauri://localhost`, `https://tauri.localhost`, and Windows Tauri v2 `http://tauri.localhost`),
-/// and explicit entries configured via `CGS_CORS_ORIGINS`. Rejects arbitrary third-party websites.
-pub fn is_cors_origin_allowed(origin: &str, extra_origins: &[String]) -> bool {
+/// `http://<loopback IP>[:port]`, e.g. `127.0.0.2` or `[::1]`) when `allow_loopback_origins` is
+/// `true`, Tauri desktop origins (`tauri://localhost`, `https://tauri.localhost`, and Windows
+/// Tauri v2 `http://tauri.localhost`), and explicit entries configured via `CGS_CORS_ORIGINS`.
+/// Rejects arbitrary third-party websites, and on non-loopback (remote) servers restricts default
+/// `localhost` origins unless explicitly opted in (`CGS_CORS_ALLOW_LOCALHOST=1` or listed in
+/// `CGS_CORS_ORIGINS`).
+pub fn is_cors_origin_allowed_for_bind(
+    origin: &str,
+    extra_origins: &[String],
+    allow_loopback_origins: bool,
+) -> bool {
     let trimmed = origin.trim();
     if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
         return false;
@@ -1392,21 +1711,32 @@ pub fn is_cors_origin_allowed(origin: &str, extra_origins: &[String]) -> bool {
     let normalized = trimmed.trim_end_matches('/').to_ascii_lowercase();
     if matches!(
         normalized.as_str(),
-        "http://localhost" | "tauri://localhost" | "http://tauri.localhost" | "https://tauri.localhost"
+        "tauri://localhost" | "http://tauri.localhost" | "https://tauri.localhost"
     ) {
         return true;
     }
-    if let Some(port) = normalized.strip_prefix("http://localhost:") {
-        return is_valid_numeric_port(port);
-    }
-    if let Some(authority) = normalized.strip_prefix("http://") {
-        if let Some(host) = parse_authority_host(authority) {
-            if is_loopback_ip_host(&host) {
-                return true;
+    if allow_loopback_origins {
+        if normalized == "http://localhost" {
+            return true;
+        }
+        if let Some(port) = normalized.strip_prefix("http://localhost:") {
+            return is_valid_numeric_port(port);
+        }
+        if let Some(authority) = normalized.strip_prefix("http://") {
+            if let Some(host) = parse_authority_host(authority) {
+                if is_loopback_ip_host(&host) {
+                    return true;
+                }
             }
         }
     }
     extra_origins.iter().any(|allowed| allowed == &normalized)
+}
+
+/// Strict CORS origin predicate (loopback-bind default; see [`is_cors_origin_allowed_for_bind`]
+/// for bind-aware enforcement on remote servers).
+pub fn is_cors_origin_allowed(origin: &str, extra_origins: &[String]) -> bool {
+    is_cors_origin_allowed_for_bind(origin, extra_origins, true)
 }
 
 /// Parse and validate the host part of an `authority` (`host[:port]` or `[v6][:port]`),
@@ -1456,13 +1786,16 @@ fn is_loopback_ip_host(host: &str) -> bool {
 ///    A request without `Host` is let through: browsers always send it, so only
 ///    non-browser clients (CLI, tests) omit it. Non-loopback binds skip rule 2 because
 ///    they are reached by arbitrary hostnames and already refuse notebook execution.
-pub fn is_request_host_origin_allowed(
+pub fn is_request_host_origin_allowed_with_policy(
     host: Option<&str>,
     origin: Option<&str>,
     loopback_bind: bool,
     extra_origins: &[String],
+    allow_loopback_origins: bool,
 ) -> bool {
-    if origin.is_some_and(|o| !is_cors_origin_allowed(o, extra_origins)) {
+    if origin.is_some_and(|o| {
+        !is_cors_origin_allowed_for_bind(o, extra_origins, allow_loopback_origins)
+    }) {
         return false;
     }
     let Some(host) = host.filter(|_| loopback_bind) else {
@@ -1478,6 +1811,21 @@ pub fn is_request_host_origin_allowed(
             parse_authority_host(authority.split('/').next().unwrap_or_default())
                 .is_some_and(|allowed_host| allowed_host == host)
         })
+}
+
+pub fn is_request_host_origin_allowed(
+    host: Option<&str>,
+    origin: Option<&str>,
+    loopback_bind: bool,
+    extra_origins: &[String],
+) -> bool {
+    is_request_host_origin_allowed_with_policy(
+        host,
+        origin,
+        loopback_bind,
+        extra_origins,
+        loopback_bind,
+    )
 }
 
 async fn host_origin_guard(
@@ -1498,9 +1846,16 @@ async fn host_origin_guard(
                 .map(|v: &HeaderValue| v.to_str().unwrap_or("\0"))
         };
         let loopback = jupyter_bridge::is_loopback_bind_addr(&state.notebook.bind_addr());
+        let allow_loopback_origins = loopback || state.allow_localhost_cors_remote;
         let host = header(axum::http::header::HOST);
         let origin = header(axum::http::header::ORIGIN);
-        is_request_host_origin_allowed(host, origin, loopback, &extra_origins)
+        is_request_host_origin_allowed_with_policy(
+            host,
+            origin,
+            loopback,
+            &extra_origins,
+            allow_loopback_origins,
+        )
     };
     if allowed {
         return next.run(req).await;
@@ -2459,6 +2814,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route("/api/camels/export", post(camels_api::camels_export_handler));
 
     let guard_state = (state.clone(), Arc::clone(&extra_origins_arc));
+    let cors_state = state.clone();
+    let auth_state = state.clone();
+    let timeout_state = state.clone();
+    let rate_limit_state = state.clone();
     let api = routes_labs::mount_science_lab_routes(core_routes, state.fits_2d_export_sem.clone())
         .layer(axum::middleware::from_fn(toolkit_engine_used_middleware))
         .layer(axum::middleware::from_fn_with_state(
@@ -2469,17 +2828,16 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             state.clone(),
             perf_api::latency_tracking_middleware,
         ))
-        .layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            auth_token_middleware,
-        ))
         .with_state(state);
 
     let router = if ui_dir.exists() {
         let static_service = ServeDir::new(&ui_dir).not_found_service(ServeFile::new(index_html));
         let static_router = Router::new()
             .fallback_service(static_service)
-            .layer(axum::middleware::from_fn(static_ui_cache_headers_middleware));
+            .layer(axum::middleware::from_fn(static_ui_cache_headers_middleware))
+            .layer(axum::middleware::from_fn(
+                reject_unmatched_api_ws_fallback_middleware,
+            ));
         api.fallback_service(static_router)
     } else {
         api
@@ -2563,9 +2921,12 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::predicate(
             move |origin: &HeaderValue, _parts: &axum::http::request::Parts| {
-                origin
-                    .to_str()
-                    .is_ok_and(|o| is_cors_origin_allowed(o, &extra_origins_arc))
+                let loopback =
+                    jupyter_bridge::is_loopback_bind_addr(&cors_state.notebook.bind_addr());
+                let allow_loopback_origins = loopback || cors_state.allow_localhost_cors_remote;
+                origin.to_str().is_ok_and(|o| {
+                    is_cors_origin_allowed_for_bind(o, &extra_origins_arc, allow_loopback_origins)
+                })
             },
         ))
         .allow_methods(AllowMethods::list([
@@ -2581,16 +2942,120 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .expose_headers(ExposeHeaders::list(exposed_headers))
         .allow_credentials(true);
 
+    // Layer order (innermost -> outermost):
+    //   auth_token_middleware -> normalize_api_error_response_middleware ->
+    //   request_timeout_middleware -> CompressionLayer -> http_rate_limit_middleware ->
+    //   CorsLayer -> host_origin_guard
+    //
+    // Critically:
+    // - `auth_token_middleware` wraps BOTH matched routes and `static_router` fallback so
+    //   unmatched `/api/*` and `/ws/*` paths never bypass authentication or return `200 index.html`.
+    // - `host_origin_guard` sits OUTSIDE `CorsLayer` so preflight `OPTIONS` requests from
+    //   disallowed origins or hosts are rejected before CORS processing.
     router
+        .layer(axum::middleware::from_fn_with_state(
+            auth_state,
+            auth_token_middleware,
+        ))
         .layer(axum::middleware::from_fn(
             normalize_api_error_response_middleware,
         ))
         .layer(axum::middleware::from_fn_with_state(
+            timeout_state,
+            request_timeout_middleware,
+        ))
+        .layer(CompressionLayer::new().compress_when(CgsCompressionPredicate::default()))
+        .layer(axum::middleware::from_fn_with_state(
+            rate_limit_state,
+            http_rate_limit_middleware,
+        ))
+        .layer(cors)
+        .layer(axum::middleware::from_fn_with_state(
             guard_state,
             host_origin_guard,
         ))
-        .layer(CompressionLayer::new().compress_when(CgsCompressionPredicate::default()))
-        .layer(cors)
+}
+
+/// Never allow unmatched `/api/*`, `/ws*`, or `/live*` requests to fall back to the SPA
+/// `index.html` (`200 OK`) when `ui_dir` exists; return a clean `404 Not Found` JSON error.
+async fn reject_unmatched_api_ws_fallback_middleware(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if is_protected_api_or_ws_path(req.uri().path()) {
+        return (
+            axum::http::StatusCode::NOT_FOUND,
+            axum::Json(serde_json::json!({ "error": "Not Found" })),
+        )
+            .into_response();
+    }
+    next.run(req).await
+}
+
+/// Global configurable HTTP request timeout middleware (skips WebSocket upgrades).
+async fn request_timeout_middleware(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let Some(timeout) = state.http_request_timeout else {
+        return next.run(req).await;
+    };
+    let is_ws = req
+        .headers()
+        .get(axum::http::header::UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
+        || path_matches_segment(req.uri().path(), "/ws")
+        || req.uri().path() == "/api/terminal/pty";
+    if is_ws {
+        return next.run(req).await;
+    }
+    match tokio::time::timeout(timeout, next.run(req)).await {
+        Ok(resp) => resp,
+        Err(_) => (
+            axum::http::StatusCode::REQUEST_TIMEOUT,
+            axum::Json(serde_json::json!({
+                "error": format!("Request timed out after {}s", timeout.as_secs())
+            })),
+        )
+            .into_response(),
+    }
+}
+
+/// Global configurable per-peer HTTP rate-limiting middleware.
+async fn http_rate_limit_middleware(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let Some(limiter) = state.http_rate_limit.as_ref() else {
+        return next.run(req).await;
+    };
+    let peer_ip = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|ci| ci.0.ip())
+        .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    match limiter.check(peer_ip) {
+        Ok(()) => next.run(req).await,
+        Err(retry_after) => {
+            let mut resp = (
+                axum::http::StatusCode::TOO_MANY_REQUESTS,
+                axum::Json(serde_json::json!({
+                    "error": "Too Many Requests: HTTP rate limit exceeded"
+                })),
+            )
+                .into_response();
+            if let Ok(val) = HeaderValue::from_str(&retry_after.to_string()) {
+                resp.headers_mut().insert(axum::http::header::RETRY_AFTER, val);
+            }
+            resp
+        }
+    }
 }
 
 /// Sanitize plain-text Axum extractor rejections (e.g. `JsonRejection`, `QueryRejection`,
@@ -2647,23 +3112,16 @@ fn sanitize_plain_text_api_error(status: axum::http::StatusCode, raw: &str) -> S
 /// computes in `cgs-core` (docs/TOOLKIT_UPSTREAM_MATRIX.md).
 pub const TOOLKIT_ENGINE_USED_BUILTIN: &str = "builtin_rust";
 
-/// Add `engine_used` to `POST /api/toolkits/<slug>/run` JSON object responses that lack it, so
-/// every toolkit run reports which engine produced the numbers.
-async fn toolkit_engine_used_middleware(
-    req: axum::extract::Request,
-    next: axum::middleware::Next,
+/// Maximum response body size buffered by `toolkit_engine_used_middleware` (16 MiB).
+pub const MAX_TOOLKIT_ENGINE_USED_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+/// Splice `"engine_used":"builtin_rust"` into a 2xx JSON toolkit response using a bounded byte cap.
+pub(crate) async fn apply_toolkit_engine_used_with_limit(
+    resp: axum::response::Response,
+    max_bytes: usize,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    let is_run = req.method() == axum::http::Method::POST && {
-        let path = req.uri().path();
-        // Split prefix: scripts/tests/test_upstream_toolkit_contracts.py treats quoted toolkit paths here as routes.
-        path.strip_prefix("/api/")
-            .and_then(|rest| rest.strip_prefix("toolkits/"))
-            .and_then(|rest| rest.strip_suffix("/run"))
-            .is_some_and(|slug| !slug.is_empty() && !slug.contains('/'))
-    };
-    let resp = next.run(req).await;
-    if !is_run || !resp.status().is_success() {
+    if !resp.status().is_success() {
         return resp;
     }
     let is_json = resp
@@ -2680,13 +3138,33 @@ async fn toolkit_engine_used_middleware(
     if !is_json {
         return resp;
     }
+    if let Some(cl) = resp
+        .headers()
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<usize>().ok())
+    {
+        if cl > max_bytes {
+            return (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(serde_json::json!({
+                    "error": format!(
+                        "Toolkit response body ({cl} bytes) exceeds maximum allowed limit ({max_bytes} bytes)"
+                    )
+                })),
+            )
+                .into_response();
+        }
+    }
     let (mut parts, body) = resp.into_parts();
-    let bytes = match axum::body::to_bytes(body, usize::MAX).await {
+    let bytes = match axum::body::to_bytes(body, max_bytes).await {
         Ok(b) => b,
         Err(e) => {
             return (
                 axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                axum::Json(serde_json::json!({ "error": format!("Toolkit response read failed: {e}") })),
+                axum::Json(serde_json::json!({
+                    "error": format!("Toolkit response read failed (limit {max_bytes} bytes): {e}")
+                })),
             )
                 .into_response();
         }
@@ -2698,6 +3176,27 @@ async fn toolkit_engine_used_middleware(
         }
         None => axum::response::Response::from_parts(parts, axum::body::Body::from(bytes)),
     }
+}
+
+/// Add `engine_used` to `POST /api/toolkits/<slug>/run` JSON object responses that lack it, so
+/// every toolkit run reports which engine produced the numbers.
+async fn toolkit_engine_used_middleware(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let is_run = req.method() == axum::http::Method::POST && {
+        let path = req.uri().path();
+        // Split prefix: scripts/tests/test_upstream_toolkit_contracts.py treats quoted toolkit paths here as routes.
+        path.strip_prefix("/api/")
+            .and_then(|rest| rest.strip_prefix("toolkits/"))
+            .and_then(|rest| rest.strip_suffix("/run"))
+            .is_some_and(|slug| !slug.is_empty() && !slug.contains('/'))
+    };
+    let resp = next.run(req).await;
+    if !is_run {
+        return resp;
+    }
+    apply_toolkit_engine_used_with_limit(resp, MAX_TOOLKIT_ENGINE_USED_BODY_BYTES).await
 }
 
 /// Return `body` with `"engine_used":"builtin_rust"` spliced in as the first key when `body` is a
@@ -3229,10 +3728,20 @@ fn allows_query_token_auth(path: &str, headers: &axum::http::HeaderMap) -> bool 
 }
 
 /// Detect whether the client-facing request arrived over HTTPS (direct scheme or reverse-proxy
-/// `X-Forwarded-Proto: https` / RFC 7239 `Forwarded: proto=https`).
-fn is_request_https(headers: &axum::http::HeaderMap, uri_scheme: Option<&str>) -> bool {
+/// `X-Forwarded-Proto: https` / RFC 7239 `Forwarded: proto=https` ONLY when `peer_ip` matches
+/// an explicit `CGS_TRUSTED_PROXIES` entry).
+pub(crate) fn is_request_https(
+    headers: &axum::http::HeaderMap,
+    uri_scheme: Option<&str>,
+    peer_ip: Option<std::net::IpAddr>,
+    trusted_proxies: &[TrustedProxyNet],
+) -> bool {
     if uri_scheme.is_some_and(|s| s.eq_ignore_ascii_case("https")) {
         return true;
+    }
+    let trusted_peer = peer_ip.is_some_and(|ip| is_trusted_proxy_ip(ip, trusted_proxies));
+    if !trusted_peer {
+        return false;
     }
     if let Some(xfp) = headers
         .get("x-forwarded-proto")
@@ -3268,7 +3777,7 @@ fn is_request_https(headers: &axum::http::HeaderMap, uri_scheme: Option<&str>) -
 
 /// Build the `Set-Cookie` header for `cgs_token`.
 ///
-/// Over HTTPS (direct TLS or behind an HTTPS reverse proxy), sets `; Secure` and uses
+/// Over HTTPS (direct TLS or behind a trusted HTTPS reverse proxy), sets `; Secure` and uses
 /// `SameSite=None; Secure` for cross-site `/auth/embed` iframes so JupyterLab embeds receive
 /// the session cookie. Over plain HTTP (local dev), keeps `SameSite=Lax` without `Secure`
 /// because browsers reject `SameSite=None` without `Secure`.
@@ -3276,6 +3785,7 @@ fn build_cgs_token_cookie(
     token: &str,
     is_https: bool,
     cross_site_embed: bool,
+    max_age_secs: Option<u64>,
 ) -> Option<HeaderValue> {
     let safe_cookie_val = !token
         .bytes()
@@ -3283,12 +3793,57 @@ fn build_cgs_token_cookie(
     if !safe_cookie_val || token.is_empty() {
         return None;
     }
+    let max_age_attr = max_age_secs
+        .map(|s| format!("; Max-Age={s}"))
+        .unwrap_or_default();
     let cookie = match (is_https, cross_site_embed) {
-        (true, true) => format!("cgs_token={token}; Path=/; HttpOnly; SameSite=None; Secure"),
-        (true, false) => format!("cgs_token={token}; Path=/; HttpOnly; SameSite=Lax; Secure"),
-        (false, _) => format!("cgs_token={token}; Path=/; HttpOnly; SameSite=Lax"),
+        (true, true) => {
+            format!("cgs_token={token}; Path=/{max_age_attr}; HttpOnly; SameSite=None; Secure")
+        }
+        (true, false) => {
+            format!("cgs_token={token}; Path=/{max_age_attr}; HttpOnly; SameSite=Lax; Secure")
+        }
+        (false, _) => format!("cgs_token={token}; Path=/{max_age_attr}; HttpOnly; SameSite=Lax"),
     };
     HeaderValue::from_str(&cookie).ok()
+}
+
+fn path_matches_segment(path: &str, prefix: &str) -> bool {
+    path == prefix
+        || path
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Returns `true` for any API, WebSocket, or Live RPC path (matched or unmatched) that must
+/// pass authentication and must never fall back to the SPA `index.html`.
+pub(crate) fn is_protected_api_or_ws_path(path: &str) -> bool {
+    path_matches_segment(path, "/api")
+        || path_matches_segment(path, "/ws")
+        || path_matches_segment(path, "/live")
+}
+
+/// Privileged host/filesystem/cluster/exec/admin routes that scoped `/auth/embed` session
+/// cookies are forbidden from invoking (they require the full root `CGS_AUTH_TOKEN`).
+pub(crate) fn is_embed_session_forbidden_path(path: &str) -> bool {
+    [
+        "/api/auth",
+        "/api/fs",
+        "/api/cluster",
+        "/api/remote",
+        "/api/terminal",
+        "/api/notebook",
+        "/api/backends",
+        "/api/envs",
+        "/api/workers",
+        "/api/upstream",
+        "/api/cache",
+        "/api/orchestrator",
+        "/api/ai",
+        "/api/samp",
+    ]
+    .iter()
+    .any(|prefix| path_matches_segment(path, prefix))
 }
 
 /// Downgrade `public` Cache-Control directives to `private` so token-protected responses
@@ -3316,8 +3871,9 @@ fn rewrite_public_cache_control_to_private(raw: &str) -> Option<String> {
 }
 
 /// Reject API/WS requests lacking `CGS_AUTH_TOKEN` (Bearer header, `cgs_token` cookie,
-/// or `?token=` for WebSockets). Public static UI, `/docs/*`, and `/portals/*` read-only
-/// assets stay unauthenticated so cross-site desktop WKWebView iframes can load cleanly.
+/// or `?token=` for WebSockets). Public static UI, `/docs/*`, and `/portals/*` bundled
+/// read-only assets stay unauthenticated so cross-site desktop WKWebView iframes can load cleanly.
+/// Unmatched `/api/*`, `/ws*`, and `/live*` paths are intercepted here before any static SPA fallback.
 async fn auth_token_middleware(
     axum::extract::State(state): axum::extract::State<AppState>,
     req: axum::extract::Request,
@@ -3325,21 +3881,15 @@ async fn auth_token_middleware(
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
     // `/auth/embed` performs its own constant-time single-use ticket verification before minting
-    // the `HttpOnly` `cgs_token` cookie, so browsers can redeem a ticket without already holding it.
-    // Static documentation under `/docs` and read-only static portal UI assets under `/portals`
-    // are public like the static UI bundle (required for cross-site macOS WKWebView iframes where
-    // ITP blocks third-party `SameSite=Lax` cookies on subresources). All `/api/*`, `/ws*`, and
-    // `/live*` endpoints remain strictly authenticated.
-    let req_path = req.uri().path();
-    if req_path == "/auth/embed"
-        || req_path == "/docs"
-        || req_path.starts_with("/docs/")
-        || req_path == "/portals"
-        || req_path.starts_with("/portals/")
-    {
+    // a scoped, expiring `HttpOnly` `cgs_token` embed session cookie. Static UI assets, `/docs/*`,
+    // and bundled `/portals/*` assets stay public (remote `/portals/*` fallback writes are gated
+    // inside `portals_asset_handler` when `CGS_AUTH_TOKEN` is set). All `/api*`, `/ws*`, and
+    // `/live*` paths — matched or unmatched — are strictly authenticated here.
+    let req_path = req.uri().path().to_string();
+    if !is_protected_api_or_ws_path(&req_path) {
         return next.run(req).await;
     }
-    let query_allowed = allows_query_token_auth(req_path, req.headers());
+    let query_allowed = allows_query_token_auth(&req_path, req.headers());
     let query = if query_allowed {
         axum::extract::Query::<AuthTokenQuery>::try_from_uri(req.uri())
             .ok()
@@ -3347,13 +3897,30 @@ async fn auth_token_middleware(
     } else {
         None
     };
-    let req_is_https = is_request_https(req.headers(), req.uri().scheme_str());
-    let auth_enabled = state
-        .auth_token
-        .as_deref()
-        .map(str::trim)
-        .is_some_and(|t| !t.is_empty());
-    if verify_auth_token(state.auth_token.as_deref(), query.as_deref(), req.headers()) {
+    let peer_ip = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|ci| ci.0.ip());
+    let req_is_https = is_request_https(
+        req.headers(),
+        req.uri().scheme_str(),
+        peer_ip,
+        &state.trusted_proxies,
+    );
+    let auth_enabled = state.is_auth_enabled();
+    let root_authed = verify_auth_token(state.auth_token.as_deref(), query.as_deref(), req.headers());
+    let embed_authed =
+        !root_authed && auth_enabled && state.verify_embed_session_cookie(req.headers());
+    if embed_authed && is_embed_session_forbidden_path(&req_path) {
+        return (
+            axum::http::StatusCode::FORBIDDEN,
+            axum::Json(serde_json::json!({
+                "error": "Forbidden: embed session tokens cannot access privileged host, filesystem, or cluster routes"
+            })),
+        )
+            .into_response();
+    }
+    if root_authed || embed_authed {
         let mut resp = next.run(req).await;
         if auth_enabled {
             if let Some(new_cc) = resp
@@ -3367,18 +3934,22 @@ async fn auth_token_middleware(
                         .insert(axum::http::header::CACHE_CONTROL, val);
                 }
             }
-            if let Some(qtok) = query.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                let matches_expected = state
-                    .auth_token
-                    .as_deref()
-                    .map(str::trim)
-                    .is_some_and(|expected| {
-                        live_rpc::constant_time_eq(qtok.as_bytes(), expected.as_bytes())
-                    });
-                if matches_expected {
-                    if let Some(cookie_val) = build_cgs_token_cookie(qtok, req_is_https, false) {
-                        resp.headers_mut()
-                            .append(axum::http::header::SET_COOKIE, cookie_val);
+            if root_authed {
+                if let Some(qtok) = query.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    let matches_expected = state
+                        .auth_token
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|expected| {
+                            live_rpc::constant_time_eq(qtok.as_bytes(), expected.as_bytes())
+                        });
+                    if matches_expected {
+                        if let Some(cookie_val) =
+                            build_cgs_token_cookie(qtok, req_is_https, false, None)
+                        {
+                            resp.headers_mut()
+                                .append(axum::http::header::SET_COOKIE, cookie_val);
+                        }
                     }
                 }
             }
@@ -3396,6 +3967,9 @@ async fn auth_token_middleware(
 
 const EMBED_AUTH_TICKET_TTL: Duration = Duration::from_secs(60);
 const MAX_PENDING_EMBED_AUTH_TICKETS: usize = 128;
+const EMBED_SESSION_TTL: Duration = Duration::from_secs(3600);
+const MAX_ACTIVE_EMBED_SESSIONS: usize = 256;
+const EMBED_SESSION_PREFIX: &str = "cgs_embed_";
 
 #[derive(Debug, serde::Deserialize)]
 struct EmbedRedeemQuery {
@@ -3500,13 +4074,15 @@ async fn auth_embed_ticket_handler(
     resp
 }
 
-/// Redeem a single-use embed handoff ticket, mint the `HttpOnly` `cgs_token` cookie
-/// (`SameSite=None; Secure` behind HTTPS proxies for cross-site JupyterLab embeds, or
-/// `SameSite=Lax` over plain HTTP), and redirect to the requested local workbench path (`next`).
+/// Redeem a single-use embed handoff ticket, mint a scoped, expiring `HttpOnly` `cgs_token`
+/// session cookie (never exposing the raw `CGS_AUTH_TOKEN`; `SameSite=None; Secure` behind
+/// trusted HTTPS proxies for cross-site JupyterLab embeds, or `SameSite=Lax` over plain HTTP),
+/// and redirect to the requested local workbench path (`next`).
 async fn auth_embed_redeem_handler(
     axum::extract::State(state): axum::extract::State<AppState>,
     headers: axum::http::HeaderMap,
     uri: axum::http::Uri,
+    extensions: axum::http::Extensions,
     axum::extract::Query(query): axum::extract::Query<EmbedRedeemQuery>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
@@ -3514,15 +4090,12 @@ async fn auth_embed_redeem_handler(
     let next_target = sanitize_embed_next(query.next.as_deref());
     let location_val =
         HeaderValue::from_str(&next_target).unwrap_or_else(|_| HeaderValue::from_static("/"));
-    let req_is_https = is_request_https(&headers, uri.scheme_str());
+    let peer_ip = extensions
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|ci| ci.0.ip());
+    let req_is_https = is_request_https(&headers, uri.scheme_str(), peer_ip, &state.trusted_proxies);
 
-    let expected_token = state
-        .auth_token
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-
-    let Some(token) = expected_token else {
+    if !state.is_auth_enabled() {
         let mut resp = (axum::http::StatusCode::SEE_OTHER, "").into_response();
         resp.headers_mut()
             .insert(axum::http::header::LOCATION, location_val);
@@ -3535,7 +4108,7 @@ async fn auth_embed_redeem_handler(
             HeaderValue::from_static("no-referrer"),
         );
         return resp;
-    };
+    }
 
     let Some(presented) = query
         .ticket
@@ -3580,11 +4153,44 @@ async fn auth_embed_redeem_handler(
             .into_response();
     }
 
-    let Some(cookie_val) = build_cgs_token_cookie(token, req_is_https, true) else {
+    let session_secret = match generate_embed_auth_ticket() {
+        Ok(raw) => format!("{EMBED_SESSION_PREFIX}{raw}"),
+        Err(err) => {
+            return (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(serde_json::json!({ "error": err })),
+            )
+                .into_response();
+        }
+    };
+    {
+        let mut guard = state
+            .embed_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, exp| *exp > now);
+        if guard.len() >= MAX_ACTIVE_EMBED_SESSIONS {
+            if let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, exp)| *exp)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
+        }
+        guard.insert(session_secret.clone(), now + EMBED_SESSION_TTL);
+    }
+
+    let Some(cookie_val) = build_cgs_token_cookie(
+        &session_secret,
+        req_is_https,
+        true,
+        Some(EMBED_SESSION_TTL.as_secs()),
+    ) else {
         return (
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
             axum::Json(serde_json::json!({
-                "error": "Server auth token contains characters that cannot be encoded in an HTTP cookie"
+                "error": "Failed to encode embed session cookie"
             })),
         )
             .into_response();
@@ -3752,16 +4358,15 @@ pub fn toolkit_status_subpath(slug: &str) -> &'static str {
     }
 }
 
-/// Invoke an API route on the in-process Axum router without binding a TCP port.
-///
-/// Used by `cgs-cli` for generic `cgs toolkit <slug>` and offline workflow commands so CLI
-/// execution shares identical validation, serialization, and route parity with `cgs-server`.
-pub async fn invoke_local_api_json(
+/// Invoke an API route on the in-process Axum router without binding a TCP port, returning raw
+/// status code, Content-Type header, and response bytes.
+pub async fn invoke_local_api_raw(
     state: AppState,
     method: &str,
     uri: &str,
-    body: Option<serde_json::Value>,
-) -> Result<(u16, serde_json::Value), String> {
+    content_type: Option<&str>,
+    body: Vec<u8>,
+) -> Result<(u16, String, Vec<u8>), String> {
     use axum::body::Body;
     use axum::http::{header, Request};
     use http_body_util::BodyExt;
@@ -3777,13 +4382,13 @@ pub async fn invoke_local_api_json(
     if let Some(bearer) = auth_header {
         req_builder = req_builder.header(header::AUTHORIZATION, bearer);
     }
-    let req_body = if let Some(val) = body {
-        req_builder = req_builder.header(header::CONTENT_TYPE, "application/json");
-        let bytes =
-            serde_json::to_vec(&val).map_err(|e| format!("Failed to serialize JSON body: {e}"))?;
-        Body::from(bytes)
-    } else {
+    if let Some(ctype) = content_type {
+        req_builder = req_builder.header(header::CONTENT_TYPE, ctype);
+    }
+    let req_body = if body.is_empty() {
         Body::empty()
+    } else {
+        Body::from(body)
     };
     let req = req_builder
         .body(req_body)
@@ -3793,12 +4398,50 @@ pub async fn invoke_local_api_json(
         .await
         .map_err(|e| format!("Local API dispatch error: {e}"))?;
     let status = resp.status().as_u16();
+    let resp_ctype = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
     let raw_bytes = resp
         .into_body()
         .collect()
         .await
         .map_err(|e| format!("Failed to read local API response body: {e}"))?
         .to_bytes();
+    Ok((status, resp_ctype, raw_bytes.to_vec()))
+}
+
+/// Invoke an API route with a JSON request body on the in-process Axum router, returning raw
+/// status code, Content-Type header, and response bytes (e.g., FITS or ZIP exports).
+pub async fn invoke_local_api_bytes(
+    state: AppState,
+    method: &str,
+    uri: &str,
+    body: Option<serde_json::Value>,
+) -> Result<(u16, String, Vec<u8>), String> {
+    let (ctype, bytes) = if let Some(val) = body {
+        let vec =
+            serde_json::to_vec(&val).map_err(|e| format!("Failed to serialize JSON body: {e}"))?;
+        (Some("application/json"), vec)
+    } else {
+        (None, Vec::new())
+    };
+    invoke_local_api_raw(state, method, uri, ctype, bytes).await
+}
+
+/// Invoke an API route on the in-process Axum router without binding a TCP port.
+///
+/// Used by `cgs-cli` for generic `cgs toolkit <slug>` and offline workflow commands so CLI
+/// execution shares identical validation, serialization, and route parity with `cgs-server`.
+pub async fn invoke_local_api_json(
+    state: AppState,
+    method: &str,
+    uri: &str,
+    body: Option<serde_json::Value>,
+) -> Result<(u16, serde_json::Value), String> {
+    let (status, _, raw_bytes) = invoke_local_api_bytes(state, method, uri, body).await?;
     if raw_bytes.is_empty() {
         return Ok((status, serde_json::json!({})));
     }
@@ -3880,19 +4523,55 @@ pub(crate) fn write_bound_port_file(path: &std::path::Path, port: u16) -> Result
     Ok(())
 }
 
+/// Validate whether `serve()` may bind `bind_addr` with the given `auth_token`.
+///
+/// Non-loopback binds without `CGS_AUTH_TOKEN` fail closed unless `allow_unauthenticated_remote`
+/// (`CGS_ALLOW_UNAUTHENTICATED_REMOTE=1`) is explicitly set.
+pub(crate) fn validate_non_loopback_auth(
+    bind_addr: &str,
+    auth_token: Option<&str>,
+    allow_unauthenticated_remote: bool,
+) -> Result<Option<String>, String> {
+    let Some(warning) = non_loopback_unauthenticated_warning(bind_addr, auth_token) else {
+        return Ok(None);
+    };
+    if allow_unauthenticated_remote {
+        return Ok(Some(warning));
+    }
+    Err(format!(
+        "Refusing to bind non-loopback address {bind_addr} without CGS_AUTH_TOKEN. Set CGS_AUTH_TOKEN before exposing beyond loopback, or set CGS_ALLOW_UNAUTHENTICATED_REMOTE=1 to explicitly opt in."
+    ))
+}
+
 /// Start the HTTP/WS server on `bind_addr`.
 pub async fn serve(bind_addr: &str, state: AppState) -> Result<(), std::io::Error> {
+    let allow_unauth_remote = env_flag_truthy("CGS_ALLOW_UNAUTHENTICATED_REMOTE");
+    if let Err(err) = validate_non_loopback_auth(
+        bind_addr,
+        state.auth_token.as_deref(),
+        allow_unauth_remote,
+    ) {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, err));
+    }
     routes_simulation::prewarm_bridge_inspect_daemon();
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
     let actual_bind = local_addr.to_string();
-    state.notebook.set_bind_addr(&actual_bind);
-    if let Some(warning) =
-        non_loopback_unauthenticated_warning(&actual_bind, state.auth_token.as_deref())
-    {
-        tracing::warn!("{warning}");
-        eprintln!("WARNING: {warning}");
+    match validate_non_loopback_auth(
+        &actual_bind,
+        state.auth_token.as_deref(),
+        allow_unauth_remote,
+    ) {
+        Ok(Some(warning)) => {
+            tracing::warn!("{warning}");
+            eprintln!("WARNING: {warning}");
+        }
+        Ok(None) => {}
+        Err(err) => {
+            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, err));
+        }
     }
+    state.notebook.set_bind_addr(&actual_bind);
     let router = build_router(state);
     if let Some(port_file) = std::env::var_os("CGS_PORT_FILE").filter(|v| !v.is_empty()) {
         write_bound_port_file(std::path::Path::new(&port_file), local_addr.port())?;

@@ -1221,7 +1221,7 @@ impl EnvsManager {
             .cloned()
     }
 
-    fn is_running(&self, op_id: &str) -> bool {
+    pub fn is_running(&self, op_id: &str) -> bool {
         self.ops
             .lock()
             .ok()

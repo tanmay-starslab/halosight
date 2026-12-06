@@ -258,6 +258,10 @@ export function getBrandLogoOption(id: BrandLogoId): BrandLogoOption {
   return BRAND_LOGO_OPTIONS.find((opt) => opt.id === id) ?? BRAND_LOGO_OPTIONS[0];
 }
 
+export function getBrandLogoSrcSet(opt: BrandLogoOption): string {
+  return `${opt.faviconSrc} 1x, ${opt.src} 2x`;
+}
+
 export type IconStyleId =
   | 'monochrome-integrated'
   | 'liquid-crystal'
@@ -2445,14 +2449,13 @@ export class SettingsStore {
       if (el === document.documentElement && el.style && typeof el.style.setProperty === 'function') {
         el.style.setProperty('--cgs-font-scale', `${(s.fontScale / 100).toFixed(2)}`);
         el.style.setProperty('--cgs-ui-brightness', s.uiBrightness.toFixed(2));
-        if (Math.abs(s.uiBrightness - 1) < 0.01) {
-          if (typeof el.style.removeProperty === 'function') {
-            el.style.removeProperty('filter');
-          } else {
-            el.style.filter = '';
-          }
+        // Never set `filter` on <html>: CSS filter on root creates a containing block
+        // that breaks `position: fixed` modals/tooltips and degrades backdrop-filter blur.
+        // Instead, studio.css applies `--cgs-ui-brightness` on the `.studio-shell` wrapper.
+        if (typeof el.style.removeProperty === 'function') {
+          el.style.removeProperty('filter');
         } else {
-          el.style.filter = `brightness(${s.uiBrightness.toFixed(2)})`;
+          el.style.filter = '';
         }
         if (s.colorblindSafe) {
           if (typeof el.style.removeProperty === 'function') {
@@ -2483,7 +2486,9 @@ export class SettingsStore {
     }
 
     if (typeof document.querySelector === 'function') {
-      let link = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
+      let link =
+        document.querySelector<HTMLLinkElement>('link[rel="icon"][sizes="64x64"]') ??
+        document.querySelector<HTMLLinkElement>('link[rel="icon"]');
       if (!link && document.head && typeof document.createElement === 'function') {
         link = document.createElement('link');
         link.rel = 'icon';
@@ -2493,13 +2498,27 @@ export class SettingsStore {
         link.type = 'image/png';
         link.href = logoOpt.faviconSrc;
       }
+      const hiDpiLink = document.querySelector<HTMLLinkElement>('link[rel="icon"][sizes="256x256"]');
+      if (hiDpiLink) {
+        hiDpiLink.href = logoOpt.src;
+      }
+      const appleTouchLink = document.querySelector<HTMLLinkElement>('link[rel="apple-touch-icon"]');
+      if (appleTouchLink) {
+        appleTouchLink.href = logoOpt.src;
+      }
     }
 
     if (typeof document.querySelectorAll === 'function') {
+      const standardSrcSet = getBrandLogoSrcSet(logoOpt);
       document.querySelectorAll<HTMLImageElement>('.brand-logo-img').forEach((img) => {
-        const desiredSrc = img.dataset.logoSize === 'lg' ? logoOpt.src : logoOpt.faviconSrc;
+        const isLarge = img.dataset.logoSize === 'lg';
+        const desiredSrc = isLarge ? logoOpt.src : logoOpt.faviconSrc;
+        const desiredSrcSet = isLarge ? `${logoOpt.src} 1x, ${logoOpt.src} 2x` : standardSrcSet;
         if (img.getAttribute('src') !== desiredSrc) {
           img.src = desiredSrc;
+        }
+        if (img.srcset !== desiredSrcSet) {
+          img.srcset = desiredSrcSet;
         }
         img.alt = `HaloSight (${logoOpt.label})`;
       });
