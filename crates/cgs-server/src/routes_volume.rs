@@ -331,6 +331,13 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
     // stay on the blocking pool with the voxelizer.
     let res = tokio::task::spawn_blocking(move || {
         let _permit = permit;
+        if matches!(deposition, Deposition::Exact(_)) {
+            let evals = cgs_core::volume::estimate_exact_cube_evals(&loaded.snapshot, &vreq);
+            cgs_core::sph_deposit::check_exact_3d_budget(
+                evals,
+                cgs_core::sph_deposit::DEFAULT_EXACT_3D_EVAL_BUDGET,
+            )?;
+        }
         let mut cube = voxelize_cube_raw_with(&loaded.snapshot, &loaded.index, &vreq, deposition);
         counters.set_last_voxelize_ms(cube.elapsed_ms);
         counters.add_voxelizations(1);
@@ -361,12 +368,19 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
                 cube.to_f32_le_bytes()
             }
         };
-        (cube, z1, z2, body)
+        Ok::<_, String>((cube, z1, z2, body))
     })
     .await;
 
     let (cube, z1, z2, body) = match res {
-        Ok(c) => c,
+        Ok(Ok(c)) => c,
+        Ok(Err(msg)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response()
+        }
         Err(e) => {
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -382,6 +396,7 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
             "x-cgs-stretch",
             HeaderValue::from_static(stretch_mode.as_str()),
         );
+        headers.insert("x-cgs-deposition", HeaderValue::from_static(deposition.name()));
         let _ = HeaderValue::from_str(&format!("{z1:.6}")).map(|v| headers.insert("x-cgs-z1", v));
         let _ = HeaderValue::from_str(&format!("{z2:.6}")).map(|v| headers.insert("x-cgs-z2", v));
         insert_ionization_headers(&mut headers, model, hi_source);

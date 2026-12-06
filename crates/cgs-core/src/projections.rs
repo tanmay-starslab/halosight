@@ -22,7 +22,7 @@
 //! 10. `IonColumn(ion)` (any tracked ion column $N_{\rm ion}$ [cm^-2], e.g. `n_ovi`, `n_mgii`)
 
 use crate::io::fits_writer::{write_image_fits_2d, ImageFitsMeta};
-use crate::ionization::IonId;
+use crate::ionization::{IonId, IonizationModel};
 use crate::snapshot::GasSnapshot;
 use crate::volume::VolumeField;
 use crate::xray::{
@@ -314,6 +314,8 @@ pub struct ProjectionConfig {
     pub size: usize,
     pub half_extent_kpc: f64,
     pub camera: ProjectionCamera,
+    /// CLOUDY ionization table used for [`ProjectionMapKind::IonColumn`] maps.
+    pub ionization_model: IonizationModel,
 }
 
 /// Single calibrated 2D sky projection map.
@@ -333,6 +335,10 @@ pub struct ProjectedMap {
     pub values: Vec<f32>,
 }
 
+fn default_fast_deposition() -> String {
+    crate::sph_deposit::Deposition::Fast.name().to_string()
+}
+
 /// Complete multi-messenger 2D projection bundle result with global cluster/halo integrals.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ProjectionBundleResult {
@@ -340,6 +346,8 @@ pub struct ProjectionBundleResult {
     pub num_cells: usize,
     pub size: usize,
     pub view: String,
+    #[serde(default = "default_fast_deposition")]
+    pub deposition: String,
     pub half_extent_kpc: f64,
     pub pixel_scale_kpc: f64,
     pub redshift: f64,
@@ -406,25 +414,92 @@ pub(crate) fn scale_invariant_percentiles(values: &[f32], lo_pct: f64, hi_pct: f
     scale_invariant_percentiles_into(values, lo_pct, hi_pct, &mut finite)
 }
 
-/// 2D M4 cubic B-spline kernel on normalized radius `q = r / r_max in [0, 1]`.
+/// Projected 3D M4 cubic B-spline kernel on normalized radius `q = r / r_max in [0, 1]`,
+/// normalized so `w(0) = 1` and `w(q >= 1) = 0`.
+///
+/// Uses a fast 512-bin lookup of the closed-form line-of-sight projection of the 3D M4 kernel
+/// ([`crate::sph_deposit::projected_cubic_spline_weight`]), eliminating the `1 - 20/21 = 4.76%`
+/// central column bias of the unprojected 2D M4 profile.
 #[inline]
 pub(crate) fn m4_kernel_weight(q: f64) -> f64 {
-    if q >= 1.0 {
-        0.0
-    } else if q < 0.5 {
-        1.0 - 6.0 * q * q + 6.0 * q * q * q
-    } else {
-        let omq = 1.0 - q;
-        2.0 * omq * omq * omq
-    }
+    crate::sph_deposit::projected_cubic_spline_weight(q)
 }
 
 /// Compute one or more 2D multi-messenger sky projection maps in a single `rayon`-parallel pass
-/// over all gas cells in `snapshot`.
+/// over all gas cells in `snapshot` using the default `fast` deposition.
 pub fn project_multi_messenger_maps(
     snapshot: &GasSnapshot,
     cfg: &ProjectionConfig,
 ) -> ProjectionBundleResult {
+    project_multi_messenger_maps_with(snapshot, cfg, crate::sph_deposit::Deposition::Fast)
+}
+
+/// Estimate exact 2D `(cell, pixel)` quadrature evaluations for [`project_multi_messenger_maps_with`].
+pub fn estimate_exact_projection_evals(snapshot: &GasSnapshot, cfg: &ProjectionConfig) -> u64 {
+    let size = cfg.size.clamp(32, 512);
+    let half_ext = if cfg.half_extent_kpc.is_finite() && cfg.half_extent_kpc > 0.0 {
+        cfg.half_extent_kpc
+    } else {
+        (snapshot.meta.rvir_kpc * 1.15)
+            .max(snapshot.meta.box_size_kpc * 0.5)
+            .max(1.0)
+    };
+    let inv_pix_kpc = size as f64 / (2.0 * half_ext);
+    let center = snapshot.effective_center_kpc();
+    let (right, up) = (cfg.camera.right, cfg.camera.up);
+    (0..snapshot.len())
+        .into_par_iter()
+        .map(|i| {
+            let dx = snapshot.x_kpc[i] as f64 - center[0];
+            let dy = snapshot.y_kpc[i] as f64 - center[1];
+            let dz = snapshot.z_kpc[i] as f64 - center[2];
+            let u = dx * right[0] + dy * right[1] + dz * right[2];
+            let v = dx * up[0] + dy * up[1] + dz * up[2];
+            let (_, h_kpc) = crate::volume::cell_volume_and_h_kpc(
+                snapshot.mass_msun[i],
+                snapshot.nh_cm3[i],
+                snapshot.hsml_kpc[i],
+            );
+            if u + h_kpc < -half_ext
+                || u - h_kpc > half_ext
+                || v + h_kpc < -half_ext
+                || v - h_kpc > half_ext
+            {
+                return 0;
+            }
+            let qx = (u + half_ext) * inv_pix_kpc;
+            let qy = (v + half_ext) * inv_pix_kpc;
+            crate::sph_deposit::exact_2d_pixel_evals(qx, qy, h_kpc * inv_pix_kpc, size)
+        })
+        .reduce(|| 0u64, u64::saturating_add)
+}
+
+/// [`project_multi_messenger_maps_with`] with pre-flight exact work-budget enforcement.
+pub fn try_project_multi_messenger_maps_with(
+    snapshot: &GasSnapshot,
+    cfg: &ProjectionConfig,
+    deposition: crate::sph_deposit::Deposition,
+) -> Result<ProjectionBundleResult, String> {
+    if matches!(deposition, crate::sph_deposit::Deposition::Exact(_)) {
+        let evals = estimate_exact_projection_evals(snapshot, cfg);
+        crate::sph_deposit::check_exact_2d_budget(
+            evals,
+            crate::sph_deposit::DEFAULT_EXACT_2D_EVAL_BUDGET,
+        )?;
+    }
+    Ok(project_multi_messenger_maps_with(snapshot, cfg, deposition))
+}
+
+/// Compute one or more 2D multi-messenger sky projection maps with selectable kernel deposition.
+pub fn project_multi_messenger_maps_with(
+    snapshot: &GasSnapshot,
+    cfg: &ProjectionConfig,
+    deposition: crate::sph_deposit::Deposition,
+) -> ProjectionBundleResult {
+    let exact_kernel = match deposition {
+        crate::sph_deposit::Deposition::Fast => None,
+        crate::sph_deposit::Deposition::Exact(k) => Some(k),
+    };
     let t0 = Instant::now();
     let size = cfg.size.clamp(32, 512);
     let n_pix = size * size;
@@ -540,7 +615,7 @@ pub fn project_multi_messenger_maps(
         } else {
             Some(crate::ionization::FixedRedshiftCloudyLut::new(
                 z,
-                crate::ionization::IonizationModel::Cloudy17Fg11,
+                cfg.ionization_model,
                 &ions,
             ))
         }
@@ -644,68 +719,92 @@ pub fn project_multi_messenger_maps(
             let u = dx * right[0] + dy * right[1] + dz * right[2];
             let v = dx * up[0] + dy * up[1] + dz * up[2];
             // `hsml_kpc` is the full kernel support radius (W = 0 at r = h), as in the voxelizer.
+            let (_, h_exact_kpc) = crate::volume::cell_volume_and_h_kpc(
+                snapshot.mass_msun[i],
+                snapshot.nh_cm3[i],
+                snapshot.hsml_kpc[i],
+            );
             let h_kpc = (snapshot.hsml_kpc[i] as f64).max(min_h_kpc);
             let r_cell_kpc = (vol_kpc3 * INV_FOUR_THIRDS_PI).cbrt();
             let r_max_kpc = h_kpc
                 .max(MIN_KERNEL_SUPPORT_RCELL * r_cell_kpc)
                 .max(min_rmax_kpc)
                 .min(max_rmax_kpc);
+            let r_cull_kpc = if exact_kernel.is_some() {
+                h_exact_kpc
+            } else {
+                r_max_kpc
+            };
 
             // Cull cells completely outside projection viewport + kernel support
-            if u + r_max_kpc < -half_ext
-                || u - r_max_kpc > half_ext
-                || v + r_max_kpc < -half_ext
-                || v - r_max_kpc > half_ext
+            if u + r_cull_kpc < -half_ext
+                || u - r_cull_kpc > half_ext
+                || v + r_cull_kpc < -half_ext
+                || v - r_cull_kpc > half_ext
             {
                 return a;
             }
 
-            let px_f = (u + half_ext) * inv_pix_kpc - 0.5;
-            let py_f = (v + half_ext) * inv_pix_kpc - 0.5;
-            let r_max_pix = r_max_kpc * inv_pix_kpc;
-            let r_pix = r_max_pix.ceil() as i32;
-            let cx = px_f.round() as i32;
-            let cy = py_f.round() as i32;
-            let inv_r_max_pix = pix_kpc / r_max_kpc;
-            let inv_r_max_pix2 = inv_r_max_pix * inv_r_max_pix;
-
-            // Single-pass M4 kernel + sqrt stencil over exact circular chord bounds:
-            // accumulates full unclipped w_sum while recording in-viewport (p_idx, w) pairs.
             a.stencil.clear();
             let mut w_sum = 0.0_f64;
-            for oy in -r_pix..=r_pix {
-                let iy = cy + oy;
-                let dy_p = (iy as f64) - py_f;
-                let ddy2 = (dy_p * dy_p) * inv_r_max_pix2;
-                if ddy2 >= 1.0 {
-                    continue;
-                }
-                let x_half = (1.0 - ddy2).sqrt() * r_max_pix;
-                let ix0 = ((px_f - x_half).floor() as i32).max(cx - r_pix);
-                let ix1 = ((px_f + x_half).ceil() as i32).min(cx + r_pix);
-                if iy >= 0 && iy <= last {
-                    let row_off = (iy as usize) * size;
-                    for ix in ix0..=ix1 {
-                        let dx_p = (ix as f64) - px_f;
-                        let q2 = ddy2 + (dx_p * dx_p) * inv_r_max_pix2;
-                        if q2 < 1.0 {
-                            let w = m4_kernel_weight(q2.sqrt());
-                            if w > 0.0 {
-                                w_sum += w;
-                                if ix >= 0 && ix <= last {
-                                    a.stencil.push((row_off + (ix as usize), w));
+            if let Some(kernel) = exact_kernel {
+                let qx = (u + half_ext) * inv_pix_kpc;
+                let qy = (v + half_ext) * inv_pix_kpc;
+                crate::sph_deposit::pixel_fractions(
+                    kernel,
+                    qx,
+                    qy,
+                    h_exact_kpc * inv_pix_kpc,
+                    size,
+                    &mut a.stencil,
+                );
+                w_sum = 1.0;
+            } else {
+                let px_f = (u + half_ext) * inv_pix_kpc - 0.5;
+                let py_f = (v + half_ext) * inv_pix_kpc - 0.5;
+                let r_max_pix = r_max_kpc * inv_pix_kpc;
+                let r_pix = r_max_pix.ceil() as i32;
+                let cx = px_f.round() as i32;
+                let cy = py_f.round() as i32;
+                let inv_r_max_pix = pix_kpc / r_max_kpc;
+                let inv_r_max_pix2 = inv_r_max_pix * inv_r_max_pix;
+
+                // Single-pass M4 kernel + sqrt stencil over exact circular chord bounds:
+                // accumulates full unclipped w_sum while recording in-viewport (p_idx, w) pairs.
+                for oy in -r_pix..=r_pix {
+                    let iy = cy + oy;
+                    let dy_p = (iy as f64) - py_f;
+                    let ddy2 = (dy_p * dy_p) * inv_r_max_pix2;
+                    if ddy2 >= 1.0 {
+                        continue;
+                    }
+                    let x_half = (1.0 - ddy2).sqrt() * r_max_pix;
+                    let ix0 = ((px_f - x_half).floor() as i32).max(cx - r_pix);
+                    let ix1 = ((px_f + x_half).ceil() as i32).min(cx + r_pix);
+                    if iy >= 0 && iy <= last {
+                        let row_off = (iy as usize) * size;
+                        for ix in ix0..=ix1 {
+                            let dx_p = (ix as f64) - px_f;
+                            let q2 = ddy2 + (dx_p * dx_p) * inv_r_max_pix2;
+                            if q2 < 1.0 {
+                                let w = m4_kernel_weight(q2.sqrt());
+                                if w > 0.0 {
+                                    w_sum += w;
+                                    if ix >= 0 && ix <= last {
+                                        a.stencil.push((row_off + (ix as usize), w));
+                                    }
                                 }
                             }
                         }
-                    }
-                } else {
-                    for ix in ix0..=ix1 {
-                        let dx_p = (ix as f64) - px_f;
-                        let q2 = ddy2 + (dx_p * dx_p) * inv_r_max_pix2;
-                        if q2 < 1.0 {
-                            let w = m4_kernel_weight(q2.sqrt());
-                            if w > 0.0 {
-                                w_sum += w;
+                    } else {
+                        for ix in ix0..=ix1 {
+                            let dx_p = (ix as f64) - px_f;
+                            let q2 = ddy2 + (dx_p * dx_p) * inv_r_max_pix2;
+                            if q2 < 1.0 {
+                                let w = m4_kernel_weight(q2.sqrt());
+                                if w > 0.0 {
+                                    w_sum += w;
+                                }
                             }
                         }
                     }
@@ -905,6 +1004,7 @@ pub fn project_multi_messenger_maps(
         num_cells: snapshot.len(),
         size,
         view: cfg.camera.view_label.to_string(),
+        deposition: deposition.name().to_string(),
         half_extent_kpc: half_ext,
         pixel_scale_kpc: pix_kpc,
         redshift: z,
@@ -939,6 +1039,7 @@ pub fn export_projected_map_fits(bundle: &ProjectionBundleResult, map: &Projecte
         redshift: bundle.redshift,
         map_kind: map.kind.clone(),
         view: bundle.view.clone(),
+        deposition: (bundle.deposition != "fast").then(|| bundle.deposition.clone()),
     };
     write_image_fits_2d(&map.values, map.width, map.height, &meta)
 }
@@ -1043,6 +1144,7 @@ mod tests {
             size: 32,
             half_extent_kpc: 100.0,
             camera: ProjectionCamera::from_view_name(&snap, "xy"),
+            ionization_model: IonizationModel::Cloudy17Fg11,
         };
         let local = project_multi_messenger_maps(&snap, &cfg);
         snap.meta.center_kpc = [31395.65, 39069.73, 35321.87];
@@ -1083,6 +1185,7 @@ mod tests {
             size,
             half_extent_kpc: half_xy,
             camera: ProjectionCamera::from_view_name(&snap, "xy"),
+            ionization_model: IonizationModel::Cloudy17Fg11,
         };
 
         let bundle = project_multi_messenger_maps(&snap, &cfg);
@@ -1200,6 +1303,7 @@ mod tests {
             size: 64,
             half_extent_kpc: half_xy,
             camera: ProjectionCamera::from_view_name(&snap, "xy"),
+            ionization_model: IonizationModel::Cloudy17Fg11,
         };
         let bundle = project_multi_messenger_maps(&snap, &cfg);
         let p_center = 32 * 64 + 32;
@@ -1253,6 +1357,7 @@ mod tests {
             size,
             half_extent_kpc: 100.0,
             camera: ProjectionCamera::from_view_name(&snap, "xy"),
+            ionization_model: IonizationModel::Cloudy17Fg11,
         };
         let bundle = project_multi_messenger_maps(&snap, &cfg);
         let pix = 200.0 / size as f64;
@@ -1301,6 +1406,7 @@ mod tests {
             size,
             half_extent_kpc: half_xy,
             camera: ProjectionCamera::from_view_name(&snap, "xy"),
+            ionization_model: IonizationModel::Cloudy17Fg11,
         };
         let bundle = project_multi_messenger_maps(&snap, &cfg);
         let mid = size / 2;
@@ -1420,6 +1526,7 @@ mod tests {
             size,
             half_extent_kpc: half_ext,
             camera: cam,
+            ionization_model: IonizationModel::Cloudy17Fg11,
         };
         let bundle = project_multi_messenger_maps(&snap, &cfg);
         assert_eq!(bundle.maps.len(), maps.len());
@@ -1668,6 +1775,7 @@ mod tests {
                     size,
                     half_extent_kpc: half_ext,
                     camera: cam,
+                    ionization_model: IonizationModel::Cloudy17Fg11,
                 },
             );
             assert_eq!(
@@ -1726,6 +1834,7 @@ mod tests {
             size: 32,
             half_extent_kpc: 200.0,
             camera: ProjectionCamera::from_angles(0.0, 0.0, 0.0),
+            ionization_model: IonizationModel::Cloudy17Fg11,
         };
         let bundle = project_multi_messenger_maps(&snap, &cfg);
         assert!(bundle.lx_soft_erg_s.is_finite());
@@ -1765,6 +1874,7 @@ mod tests {
             size: 16,
             half_extent_kpc: 200.0,
             camera: ProjectionCamera::from_angles(0.0, 0.0, 0.0),
+            ionization_model: IonizationModel::Cloudy17Fg11,
         };
         let b_base = project_multi_messenger_maps(&base, &cfg);
         let b_nan_z = project_multi_messenger_maps(&with_nan_z, &cfg);
@@ -1841,6 +1951,7 @@ mod tests {
             size: 32,
             half_extent_kpc: 200.0,
             camera: cam,
+            ionization_model: IonizationModel::Cloudy17Fg11,
         };
         let sub_cfg = ProjectionConfig {
             maps: vec![
@@ -1852,6 +1963,7 @@ mod tests {
             size: 32,
             half_extent_kpc: 200.0,
             camera: cam,
+            ionization_model: IonizationModel::Cloudy17Fg11,
         };
         let full = project_multi_messenger_maps(&snap, &full_cfg);
         let sub = project_multi_messenger_maps(&snap, &sub_cfg);
@@ -1923,6 +2035,7 @@ mod tests {
                 size: n,
                 half_extent_kpc: half,
                 camera: cam,
+                ionization_model: IonizationModel::Cloudy17Fg11,
             };
             let bundle = project_multi_messenger_maps(&snap, &cfg);
             let map = &bundle.maps[0];

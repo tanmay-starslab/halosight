@@ -155,6 +155,118 @@ pub fn projected_kernel(kernel: SphKernel, r_proj: f64) -> f64 {
     2.0 * norm_3d(kernel) * total
 }
 
+/// Fast O(1) lookup of the line-of-sight projected 3D cubic-spline (M4) kernel normalised so
+/// `w(0) = 1` and `w(q >= 1) = 0`, using a 512-bin linear-interpolated table of
+/// [`projected_kernel`].
+///
+/// Replaces the unprojected 2D M4 profile in the `fast` 2D map path so well-resolved cells
+/// converge to the exact 3D projected column profile (eliminating the `1 - 20/21 = 4.76%`
+/// central bias while preserving O(1) cost per pixel).
+#[inline]
+pub fn projected_cubic_spline_weight(q: f64) -> f64 {
+    const N_BINS: usize = 512;
+    static LUT: std::sync::OnceLock<[f64; N_BINS + 1]> = std::sync::OnceLock::new();
+    if !(q.is_finite() && q < 1.0) {
+        return 0.0;
+    }
+    if q <= 0.0 {
+        return 1.0;
+    }
+    let lut = LUT.get_or_init(|| {
+        let s0 = projected_kernel(SphKernel::CubicSpline, 0.0);
+        let mut table = [0.0; N_BINS + 1];
+        for (i, slot) in table.iter_mut().enumerate().take(N_BINS) {
+            let r = i as f64 / N_BINS as f64;
+            *slot = projected_kernel(SphKernel::CubicSpline, r) / s0;
+        }
+        table[0] = 1.0;
+        table[N_BINS] = 0.0;
+        table
+    });
+    let u = q * N_BINS as f64;
+    let i = (u as usize).min(N_BINS - 1);
+    let t = u - i as f64;
+    lut[i] + t * (lut[i + 1] - lut[i])
+}
+
+/// Default cap on exact 2D `(cell, pixel)` quadrature evaluations per map request.
+/// Chosen from release-build FIRE-2 benchmarks so interactive requests complete within seconds
+/// and zoomed-in runaway requests fail fast with a clear HTTP 400 error.
+pub const DEFAULT_EXACT_2D_EVAL_BUDGET: u64 = 40_000_000;
+
+/// Default cap on exact 3D `(cell, voxel)` quadrature evaluations per cube request.
+/// At ~180k evals/s in a release build (`exact_cubic` on FIRE-2 `m11i`), 6M evals caps worst-case
+/// runtime at ~33 s.
+pub const DEFAULT_EXACT_3D_EVAL_BUDGET: u64 = 6_000_000;
+
+/// Count the `(cell, pixel)` quadrature evaluations that [`pixel_fractions`] will perform for one
+/// particle at `(px, py)` with support `h` (both in pixel units) on an `n x n` map.
+#[inline]
+pub fn exact_2d_pixel_evals(px: f64, py: f64, h: f64, n: usize) -> u64 {
+    let last = n as i64 - 1;
+    if last < 0 || !(px.is_finite() && py.is_finite()) {
+        return 0;
+    }
+    if !(h.is_finite() && h > 1e-9) {
+        let (ix, iy) = (px.floor() as i64, py.floor() as i64);
+        return u64::from((0..=last).contains(&ix) && (0..=last).contains(&iy));
+    }
+    let (x0, x1) = cell_span(px, h);
+    let (y0, y1) = cell_span(py, h);
+    let nx = (x1.min(last) - x0.max(0) + 1).max(0) as u64;
+    let ny = (y1.min(last) - y0.max(0) + 1).max(0) as u64;
+    nx.saturating_mul(ny)
+}
+
+/// Count the `(cell, voxel)` quadrature evaluations that [`deposit_cube`] will perform for one
+/// particle at `g` with support `h` (both in voxel units) on an `n^3` cube.
+#[inline]
+pub fn exact_3d_voxel_evals(g: [f64; 3], h: f64, n: usize) -> u64 {
+    let last = n as i64 - 1;
+    if last < 0 || g.iter().any(|c| !c.is_finite()) {
+        return 0;
+    }
+    if !(h.is_finite() && h > 1e-9) {
+        let inside = g.iter().all(|&c| {
+            let i = c.floor() as i64;
+            (0..=last).contains(&i)
+        });
+        return u64::from(inside);
+    }
+    let mut prod = 1u64;
+    for &c in &g {
+        let (lo, hi) = cell_span(c, h);
+        let span = (hi.min(last) - lo.max(0) + 1).max(0) as u64;
+        if span == 0 {
+            return 0;
+        }
+        prod = prod.saturating_mul(span);
+    }
+    prod
+}
+
+/// Check an exact 2D map's estimated `(cell, pixel)` evaluation count against `budget`.
+pub fn check_exact_2d_budget(evals: u64, budget: u64) -> Result<(), String> {
+    if evals > budget {
+        return Err(format!(
+            "Exact 2D deposition work budget exceeded: {evals} pixel-cell evaluations (limit {budget}). \
+             Reduce n_pix, widen the field of view, or use deposition='fast'."
+        ));
+    }
+    Ok(())
+}
+
+/// Check an exact 3D cube's estimated `(cell, voxel)` evaluation count against `budget`.
+pub fn check_exact_3d_budget(evals: u64, budget: u64) -> Result<(), String> {
+    if evals > budget {
+        return Err(format!(
+            "Exact 3D deposition work budget exceeded: {evals} voxel-cell evaluations (limit {budget}). \
+             Reduce grid resolution, widen the box, or use deposition='fast'."
+        ));
+    }
+    Ok(())
+}
+
 /// Gauss-Legendre nodes and weights on `[-1, 1]` (Newton iteration on `P_n`).
 fn gauss_legendre(n: usize) -> (Vec<f64>, Vec<f64>) {
     let mut x = vec![0.0; n];
@@ -750,7 +862,35 @@ mod tests {
                 // no pixel centre inside the support: pixel-centre sampling drops the particle
                 assert_eq!(c_sum, 0.0);
             }
+            if h >= 20.0 {
+                // Projected 3D M4 lookup eliminates the 4.8% (1 - 20/21) central bias of 2D M4.
+                assert!(
+                    f_err.abs() < 5e-3,
+                    "fast_pix_err at H/pix={h} should be <0.5%, got {f_err:+.4e}"
+                );
+            }
         }
+    }
+
+    #[test]
+    fn projected_cubic_spline_weight_matches_closed_form_and_budget_checks() {
+        let s0 = projected_kernel(SphKernel::CubicSpline, 0.0);
+        assert_eq!(projected_cubic_spline_weight(0.0), 1.0);
+        assert_eq!(projected_cubic_spline_weight(1.0), 0.0);
+        assert_eq!(projected_cubic_spline_weight(1.5), 0.0);
+        for i in 0..=100 {
+            let q = i as f64 / 100.0;
+            let exact = projected_kernel(SphKernel::CubicSpline, q) / s0;
+            let got = projected_cubic_spline_weight(q);
+            assert!(
+                (got - exact).abs() < 1e-5,
+                "q={q}: got {got}, exact {exact}"
+            );
+        }
+        assert!(check_exact_2d_budget(100, DEFAULT_EXACT_2D_EVAL_BUDGET).is_ok());
+        assert!(check_exact_2d_budget(DEFAULT_EXACT_2D_EVAL_BUDGET + 1, DEFAULT_EXACT_2D_EVAL_BUDGET).is_err());
+        assert!(check_exact_3d_budget(100, DEFAULT_EXACT_3D_EVAL_BUDGET).is_ok());
+        assert!(check_exact_3d_budget(DEFAULT_EXACT_3D_EVAL_BUDGET + 1, DEFAULT_EXACT_3D_EVAL_BUDGET).is_err());
     }
 
     #[test]

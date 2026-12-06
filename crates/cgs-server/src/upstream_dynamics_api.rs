@@ -89,9 +89,11 @@ const SHORT_TIMEOUT_SECS: u64 = 15;
 const RUN_TIMEOUT_SECS: u64 = 60;
 
 const VALID_ENGINES: &[&str] = &[
-    "agama", "galax", "gala", "galpy", "halox", "colossus", "auto",
+    "agama", "galax", "gala", "galpy", "halox", "colossus", "emcee", "dynesty", "auto",
 ];
-const VALID_WORKFLOWS: &[&str] = &["orbit", "actions", "stream", "potential", "hmf"];
+const VALID_WORKFLOWS: &[&str] = &["orbit", "actions", "stream", "potential", "hmf", "fit"];
+/// Maximum uploaded inline CSV/TSV/DAT table size (4 MiB).
+const MAX_UPLOAD_IC_BYTES: usize = 4 * 1024 * 1024;
 const VALID_COMPONENT_KINDS: &[&str] = &[
     "nfw",
     "miyamoto_nagai",
@@ -108,6 +110,26 @@ pub struct LoadIcRequest {
     pub path: String,
     #[serde(default = "default_frame")]
     pub frame: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct UploadIcRequest {
+    #[serde(default = "default_upload_filename")]
+    pub file_name: String,
+    pub content: String,
+    #[serde(default = "default_frame")]
+    pub frame: String,
+}
+
+fn default_upload_filename() -> String {
+    "uploaded_ic.csv".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ObservedRotationPoint {
+    pub r_kpc: f64,
+    pub v_circ_kms: f64,
+    pub v_err_kms: f64,
 }
 
 fn default_frame() -> String {
@@ -206,6 +228,19 @@ pub struct UpstreamDynamicsRunRequest {
     pub seed: u64,
     #[serde(default)]
     pub cosmology: CosmologySpec,
+    #[serde(default)]
+    pub observed_rotation_curve: Vec<ObservedRotationPoint>,
+    #[serde(default = "default_n_walkers")]
+    pub n_walkers: usize,
+    #[serde(default = "default_n_live")]
+    pub n_live: usize,
+}
+
+fn default_n_walkers() -> usize {
+    16
+}
+fn default_n_live() -> usize {
+    80
 }
 
 fn default_engine() -> String {
@@ -363,6 +398,32 @@ pub fn validate_run_request(req: &UpstreamDynamicsRunRequest) -> Result<(), Stri
         return Err(format!("Unsupported mdef '{}'", c.mdef));
     }
 
+    if req.observed_rotation_curve.len() > 2000 {
+        return Err("At most 2000 observed rotation-curve points are supported".to_string());
+    }
+    for (idx, pt) in req.observed_rotation_curve.iter().enumerate() {
+        if !pt.r_kpc.is_finite()
+            || !pt.v_circ_kms.is_finite()
+            || !pt.v_err_kms.is_finite()
+            || pt.r_kpc <= 0.0
+            || pt.r_kpc > 1.0e4
+            || pt.v_circ_kms < 0.0
+            || pt.v_circ_kms > 1.0e4
+            || pt.v_err_kms <= 0.0
+            || pt.v_err_kms > 1.0e4
+        {
+            return Err(format!(
+                "Observed rotation-curve point #{idx} has invalid or non-finite values"
+            ));
+        }
+    }
+    if !(8..=128).contains(&req.n_walkers) {
+        return Err("n_walkers must be within [8, 128]".to_string());
+    }
+    if !(40..=250).contains(&req.n_live) {
+        return Err("n_live must be within [40, 250]".to_string());
+    }
+
     Ok(())
 }
 
@@ -386,11 +447,12 @@ async fn read_bounded<R: AsyncRead + Unpin>(
     Ok(buf)
 }
 
-/// Toolkit a run uses: `auto` is resolved as the worker does (colossus for the HMF, else agama).
+/// Toolkit a run uses: `auto` is resolved as the worker does (colossus for HMF, emcee for fit, else agama).
 fn run_toolkit(req: &UpstreamDynamicsRunRequest) -> String {
     let engine = req.engine.trim().to_ascii_lowercase();
     match engine.as_str() {
         "auto" if req.workflow.trim().eq_ignore_ascii_case("hmf") => "colossus".into(),
+        "auto" if req.workflow.trim().eq_ignore_ascii_case("fit") => "emcee".into(),
         "auto" => "agama".into(),
         _ => engine,
     }
@@ -635,11 +697,14 @@ pub async fn load_ic_handler(
     }
 
     let frame = req.frame.trim().to_ascii_lowercase();
-    if !matches!(frame.as_str(), "auto" | "cartesian" | "icrs") {
+    if !matches!(
+        frame.as_str(),
+        "auto" | "cartesian" | "icrs" | "rotation_curve"
+    ) {
         return (
             StatusCode::BAD_REQUEST,
             Json(serde_json::json!({
-                "error": "frame must be one of: auto, cartesian, icrs"
+                "error": "frame must be one of: auto, cartesian, icrs, rotation_curve"
             })),
         )
             .into_response();
@@ -726,6 +791,87 @@ pub async fn load_ic_handler(
     match run_worker_command(
         (&default_python, None),
         "load-ic",
+        Some(payload_str),
+        SHORT_TIMEOUT_SECS,
+    )
+    .await
+    {
+        Ok(val) => (StatusCode::OK, Json(val)).into_response(),
+        Err((code, msg)) => (code, Json(serde_json::json!({ "error": msg }))).into_response(),
+    }
+}
+
+/// `POST /api/upstream-dynamics/upload-ic` — parse browser-uploaded CSV/TSV/DAT phase-space ICs
+/// or observed rotation-curve tables.
+pub async fn upload_ic_handler(
+    State(state): State<AppState>,
+    Json(req): Json<UploadIcRequest>,
+) -> Response {
+    let (allowed, reason) = state.notebook.execution_policy();
+    if !allowed {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": reason })),
+        )
+            .into_response();
+    }
+
+    let frame = req.frame.trim().to_ascii_lowercase();
+    if !matches!(
+        frame.as_str(),
+        "auto" | "cartesian" | "icrs" | "rotation_curve"
+    ) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "frame must be one of: auto, cartesian, icrs, rotation_curve"
+            })),
+        )
+            .into_response();
+    }
+
+    if req.content.trim().is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Uploaded table content must not be empty" })),
+        )
+            .into_response();
+    }
+    if req.content.len() > MAX_UPLOAD_IC_BYTES {
+        return (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            Json(serde_json::json!({ "error": "Uploaded table exceeds 4 MiB safety limit" })),
+        )
+            .into_response();
+    }
+    if req.content.as_bytes().contains(&0) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "Uploaded table contains forbidden NUL byte" })),
+        )
+            .into_response();
+    }
+
+    let worker_payload = serde_json::json!({
+        "file_name": req.file_name,
+        "content": req.content,
+        "frame": frame,
+    });
+    let payload_str = match serde_json::to_string(&worker_payload) {
+        Ok(s) => s,
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("JSON serialization error: {e}") })),
+            )
+                .into_response();
+        }
+    };
+
+    let default_python = resolve_python_executable();
+    match run_worker_command(
+        (&default_python, None),
+        "upload-ic",
         Some(payload_str),
         SHORT_TIMEOUT_SECS,
     )
@@ -1119,5 +1265,84 @@ mod tests {
         )
         .await;
         assert_eq!(load_res.unwrap_err().0, StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn api_upstream_dynamics_upload_ic_and_fit_workflow_contract() {
+        let state = AppState::new(std::env::temp_dir(), std::env::temp_dir());
+        let app = build_router(state);
+
+        // 1. Upload rotation-curve CSV
+        let upload_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/upstream-dynamics/upload-ic")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "file_name": "mw_rc.csv",
+                            "frame": "auto",
+                            "content": "r_kpc,v_circ_kms,v_err_kms\n4.0,220.0,6.0\n8.122,232.0,6.0\n15.0,218.0,7.0\n"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(upload_resp.status(), StatusCode::OK);
+        let body = upload_resp.into_body().collect().await.unwrap().to_bytes();
+        let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(parsed["detected_frame"], "rotation_curve");
+        assert_eq!(parsed["count"], 3);
+
+        // 2. Reject NUL bytes in upload-ic
+        let bad_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/upstream-dynamics/upload-ic")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "file_name": "bad.csv",
+                            "content": "r_kpc,v_circ_kms\n4.0,220.0\u{0000}\n"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        // 3. Run emcee fit workflow on uploaded rotation-curve points
+        let fit_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/upstream-dynamics/run")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "engine": "emcee",
+                            "workflow": "fit",
+                            "observed_rotation_curve": parsed["observed_rotation_curve"]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fit_resp.status(), StatusCode::OK);
+        let fit_bytes = fit_resp.into_body().collect().await.unwrap().to_bytes();
+        let fit_json: serde_json::Value = serde_json::from_slice(&fit_bytes).unwrap();
+        assert!(fit_json["engine_label"].is_string());
+        assert!(fit_json["engine_steps"].is_array());
+        assert!(fit_json["fit_result"]["parameters"].is_array());
     }
 }

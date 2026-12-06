@@ -844,4 +844,99 @@ describe('Wave 99E: Astro-3DGS Stage Controller', () => {
 
     ctrl.dispose();
   });
+
+  test('R7-1: hybrid-volume-3dgs + optically-thin applies additive compositing without occluding underlying WebGL2 volume', async () => {
+    const gl = createMockWebGL2Context();
+    const webgpuEnv = createMockWebGPUEnv();
+    const webgpuCtx = {
+      configure: () => {},
+      getCurrentTexture: () => ({ createView: () => ({}) }),
+    };
+    const canvas = createMockCanvas(gl, webgpuCtx);
+    const viewer = createMockViewer();
+    const { fetchFn } = createMockFetch('hybrid_splats.cgs-splat', 12);
+    const renderResults: Array<Record<string, unknown>> = [];
+
+    const ctrl = createAstroSplatStageController({
+      canvas,
+      gl,
+      gpu: webgpuEnv.gpu,
+      getViewer: () => viewer,
+      fetchFn,
+      loadBackendModule: async () => splatWebGpuModule,
+      progressiveFractions: [1.0],
+      onRender: (_ms: number, res: Record<string, unknown>) => renderResults.push(res),
+    });
+
+    await ctrl.setRenderMode({
+      engineMode: 'hybrid-volume-3dgs',
+      radiativeTransfer: 'optically-thin',
+    });
+    assert.equal(canvas.style.background, 'transparent');
+    assert.equal(canvas.style.mixBlendMode, 'screen');
+    assert.equal(renderResults.at(-1)?.hybridAdditive, true);
+
+    // Switching to beer-lambert disables screen mixBlendMode and hybridAdditive
+    await ctrl.setRenderMode({ radiativeTransfer: 'beer-lambert' });
+    assert.equal(canvas.style.mixBlendMode, '');
+    assert.equal(renderResults.at(-1)?.hybridAdditive, false);
+
+    // Switching back to astro-3dgs + optically-thin keeps mixBlendMode cleared
+    await ctrl.setRenderMode({ engineMode: 'astro-3dgs', radiativeTransfer: 'optically-thin' });
+    assert.equal(canvas.style.mixBlendMode, '');
+    assert.equal(renderResults.at(-1)?.hybridAdditive, false);
+
+    ctrl.dispose();
+  });
+
+  test('R7-5: mid-session device.lost on a static viewer immediately triggers a WebGL2 fallback render', async () => {
+    const gl = createMockWebGL2Context();
+    const webgpuEnv = createMockWebGPUEnv();
+    const webgpuCtx = {
+      configure: () => {},
+      getCurrentTexture: () => ({ createView: () => ({}) }),
+    };
+    const canvas = createMockCanvas(gl, webgpuCtx);
+    const viewer = createMockViewer();
+    const { fetchFn } = createMockFetch('static_lost.cgs-splat', 16);
+
+    const ctrl = createAstroSplatStageController({
+      canvas,
+      gl,
+      gpu: webgpuEnv.gpu,
+      getViewer: () => viewer,
+      fetchFn,
+      loadBackendModule: async () => splatWebGpuModule,
+      progressiveFractions: [1.0],
+      raf: (cb: FrameRequestCallback) => {
+        cb(0);
+        return 1;
+      },
+      cancelRaf: () => {},
+    });
+
+    await ctrl.setRenderMode({
+      engineMode: 'astro-3dgs',
+      radiativeTransfer: 'optically-thin',
+    });
+    assert.equal(ctrl.getState().backend, 'webgpu');
+    assert.equal(
+      gl.__stats.calls.filter((c) => c.fn === 'drawArraysInstanced').length,
+      0,
+      'WebGL2 should not have drawn while WebGPU is active',
+    );
+
+    // Simulate device.lost on a completely static viewer (no camera move, no manual renderNow)
+    webgpuEnv.triggerDeviceLoss('static frame TDR');
+    await new Promise((r) => setTimeout(r, 15));
+
+    assert.equal(ctrl.getState().backend, 'webgl2');
+    const drawCalls = gl.__stats.calls.filter((c) => c.fn === 'drawArraysInstanced');
+    assert.ok(
+      drawCalls.length >= 1,
+      'onFallback must immediately render the static scene onto the WebGL2 fallback canvas',
+    );
+
+    ctrl.dispose();
+  });
 });
