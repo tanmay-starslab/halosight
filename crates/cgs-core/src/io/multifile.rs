@@ -811,6 +811,14 @@ pub struct SubvolumeChunkAccumulator {
     ne_cm3: Vec<f32>,
     sfr_msun_yr: Vec<f32>,
     dust_msun: Vec<f32>,
+    el_c: Vec<f32>,
+    el_n: Vec<f32>,
+    el_o: Vec<f32>,
+    el_ne: Vec<f32>,
+    el_mg: Vec<f32>,
+    el_si: Vec<f32>,
+    el_fe: Vec<f32>,
+    el_h: Vec<f32>,
 }
 
 impl SubvolumeChunkAccumulator {
@@ -853,6 +861,14 @@ impl SubvolumeChunkAccumulator {
             ne_cm3: Vec::new(),
             sfr_msun_yr: Vec::new(),
             dust_msun: Vec::new(),
+            el_c: Vec::new(),
+            el_n: Vec::new(),
+            el_o: Vec::new(),
+            el_ne: Vec::new(),
+            el_mg: Vec::new(),
+            el_si: Vec::new(),
+            el_fe: Vec::new(),
+            el_h: Vec::new(),
         }
     }
 
@@ -879,6 +895,14 @@ impl SubvolumeChunkAccumulator {
         let has_ne = self.ne_cm3.len() == len;
         let has_sfr = self.sfr_msun_yr.len() == len;
         let has_dust = self.dust_msun.len() == len;
+        let has_el = self.el_c.len() == len
+            && self.el_n.len() == len
+            && self.el_o.len() == len
+            && self.el_ne.len() == len
+            && self.el_mg.len() == len
+            && self.el_si.len() == len
+            && self.el_fe.len() == len;
+        let has_el_h = has_el && self.el_h.len() == len;
         let mut read_idx = 0usize;
         while read_idx < len {
             self.x_kpc[write_idx] = self.x_kpc[read_idx];
@@ -906,6 +930,18 @@ impl SubvolumeChunkAccumulator {
             }
             if has_dust {
                 self.dust_msun[write_idx] = self.dust_msun[read_idx];
+            }
+            if has_el {
+                self.el_c[write_idx] = self.el_c[read_idx];
+                self.el_n[write_idx] = self.el_n[read_idx];
+                self.el_o[write_idx] = self.el_o[read_idx];
+                self.el_ne[write_idx] = self.el_ne[read_idx];
+                self.el_mg[write_idx] = self.el_mg[read_idx];
+                self.el_si[write_idx] = self.el_si[read_idx];
+                self.el_fe[write_idx] = self.el_fe[read_idx];
+                if has_el_h {
+                    self.el_h[write_idx] = self.el_h[read_idx];
+                }
             }
             write_idx += 1;
             read_idx += step;
@@ -935,6 +971,18 @@ impl SubvolumeChunkAccumulator {
         }
         if has_dust {
             self.dust_msun.truncate(write_idx);
+        }
+        if has_el {
+            self.el_c.truncate(write_idx);
+            self.el_n.truncate(write_idx);
+            self.el_o.truncate(write_idx);
+            self.el_ne.truncate(write_idx);
+            self.el_mg.truncate(write_idx);
+            self.el_si.truncate(write_idx);
+            self.el_fe.truncate(write_idx);
+            if has_el_h {
+                self.el_h.truncate(write_idx);
+            }
         }
         self.strided_by_budget = true;
     }
@@ -982,6 +1030,35 @@ impl SubvolumeChunkAccumulator {
         ne_cm3: Option<&[f32]>,
         sfr_msun_yr: Option<&[f32]>,
         dust_msun: Option<&[f32]>,
+    ) {
+        self.push_chunk_full(
+            x, y, z, vx, vy, vz, nh, temp, z_met, hsml, mass, x_hi, bfield, ne_cm3, sfr_msun_yr,
+            dust_msun, None,
+        );
+    }
+
+    /// Ingest one bounded chunk of gas cells including optional CGS1 v3/v4 multi-physics and
+    /// tracked elemental abundance slices `(C, N, O, Ne, Mg, Si, Fe, optional H)`.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    pub fn push_chunk_full(
+        &mut self,
+        x: &[f32],
+        y: &[f32],
+        z: &[f32],
+        vx: &[f32],
+        vy: &[f32],
+        vz: &[f32],
+        nh: &[f32],
+        temp: &[f32],
+        z_met: &[f32],
+        hsml: &[f32],
+        mass: &[f32],
+        x_hi: &[f32],
+        bfield: Option<(&[f32], &[f32], &[f32])>,
+        ne_cm3: Option<&[f32]>,
+        sfr_msun_yr: Option<&[f32]>,
+        dust_msun: Option<&[f32]>,
+        elements: Option<(&[f32], &[f32], &[f32], &[f32], &[f32], &[f32], &[f32], Option<&[f32]>)>,
     ) {
         let n = x.len();
         self.raw_cells_scanned = self.raw_cells_scanned.saturating_add(n);
@@ -1039,6 +1116,18 @@ impl SubvolumeChunkAccumulator {
             }
             if let Some(dust) = dust_msun {
                 self.dust_msun.push(dust[i]);
+            }
+            if let Some((c, n_el, o, ne_el, mg, si, fe, h_opt)) = elements {
+                self.el_c.push(c[i]);
+                self.el_n.push(n_el[i]);
+                self.el_o.push(o[i]);
+                self.el_ne.push(ne_el[i]);
+                self.el_mg.push(mg[i]);
+                self.el_si.push(si[i]);
+                self.el_fe.push(fe[i]);
+                if let Some(h) = h_opt {
+                    self.el_h.push(h[i]);
+                }
             }
 
             if let Some(budget) = self.max_cells {
@@ -1108,6 +1197,18 @@ impl SubvolumeChunkAccumulator {
                 }
                 if self.dust_msun.len() > budget {
                     self.dust_msun.truncate(budget);
+                }
+                if self.el_c.len() > budget {
+                    self.el_c.truncate(budget);
+                    self.el_n.truncate(budget);
+                    self.el_o.truncate(budget);
+                    self.el_ne.truncate(budget);
+                    self.el_mg.truncate(budget);
+                    self.el_si.truncate(budget);
+                    self.el_fe.truncate(budget);
+                    if self.el_h.len() > budget {
+                        self.el_h.truncate(budget);
+                    }
                 }
                 self.strided_by_budget = true;
             }
@@ -1233,6 +1334,33 @@ impl SubvolumeChunkAccumulator {
             if out.is_empty() { None } else { Some(out) }
         });
 
+        let element_abundances = if self.el_c.len() == cells_loaded
+            && self.el_n.len() == cells_loaded
+            && self.el_o.len() == cells_loaded
+            && self.el_ne.len() == cells_loaded
+            && self.el_mg.len() == cells_loaded
+            && self.el_si.len() == cells_loaded
+            && self.el_fe.len() == cells_loaded
+            && cells_loaded > 0
+        {
+            Some(crate::snapshot::ElementAbundances {
+                c_frac: self.el_c,
+                n_frac: self.el_n,
+                o_frac: self.el_o,
+                ne_frac: self.el_ne,
+                mg_frac: self.el_mg,
+                si_frac: self.el_si,
+                fe_frac: self.el_fe,
+                h_frac: if self.el_h.len() == cells_loaded {
+                    self.el_h
+                } else {
+                    Vec::new()
+                },
+            })
+        } else {
+            None
+        };
+
         let mut snap = GasSnapshot {
             meta,
             x_kpc: self.x_kpc,
@@ -1255,7 +1383,7 @@ impl SubvolumeChunkAccumulator {
             dust_msun: self.dust_msun,
             stars: filtered_stars,
             black_holes: filtered_bhs,
-            element_abundances: None,
+            element_abundances,
         };
         apply_eeos_unless_grid_code(&mut snap);
 
@@ -1289,10 +1417,30 @@ pub fn filter_snapshot_subvolume(
     let has_ne = snap.has_ne();
     let has_sfr = snap.has_sfr();
     let has_dust = snap.has_dust();
+    let el_ref = snap
+        .element_abundances
+        .as_ref()
+        .filter(|e| e.is_valid_for(n));
     let mut start = 0usize;
     while start < n {
         let end = (start + DEFAULT_STREAM_CHUNK_CELLS).min(n);
-        acc.push_chunk_ext(
+        let el_chunk = el_ref.map(|e| {
+            (
+                &e.c_frac[start..end],
+                &e.n_frac[start..end],
+                &e.o_frac[start..end],
+                &e.ne_frac[start..end],
+                &e.mg_frac[start..end],
+                &e.si_frac[start..end],
+                &e.fe_frac[start..end],
+                if e.h_frac.len() == n {
+                    Some(&e.h_frac[start..end])
+                } else {
+                    None
+                },
+            )
+        });
+        acc.push_chunk_full(
             &snap.x_kpc[start..end],
             &snap.y_kpc[start..end],
             &snap.z_kpc[start..end],
@@ -1317,6 +1465,7 @@ pub fn filter_snapshot_subvolume(
             if has_ne { Some(&snap.ne_cm3[start..end]) } else { None },
             if has_sfr { Some(&snap.sfr_msun_yr[start..end]) } else { None },
             if has_dust { Some(&snap.dust_msun[start..end]) } else { None },
+            el_chunk,
         );
         start = end;
     }
