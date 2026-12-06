@@ -230,7 +230,7 @@ def probe_status() -> Dict[str, Any]:
     else:
         radmc_ver = None
 
-    rascas_ok, rascas_full, rascas_base = _find_binary(("rascas", "RASCAS"), env_var="RASCAS_EXE")
+    rascas_ok, rascas_full, rascas_base = _find_binary(("rascas", "RASCAS", "colt"), env_var="RASCAS_EXE")
     rascas_ver = "installed" if rascas_ok else None
 
     pyneb_ok, pyneb_ver = _pkg_version("pyneb", ("PyNeb",))
@@ -299,7 +299,7 @@ def probe_status() -> Dict[str, Any]:
             "available": rascas_ok,
             "version": rascas_ver,
             "executable": rascas_base,
-            "default_mode": "builtin_preview",  # run() has no RASCAS execution path yet
+            "default_mode": "upstream" if rascas_ok else "builtin_preview",
             "install_hint": ENGINE_METADATA["rascas"]["install_hint"],
             "deck_filename": ENGINE_METADATA["rascas"]["deck_filename"],
         },
@@ -432,7 +432,7 @@ def validate_params(payload: Dict[str, Any]) -> Dict[str, Any]:
         "redshift": _finite_float(payload, "redshift", 0.5, 0.0, 15.0),
         "bb_temp_k": _finite_float(payload, "bb_temp_k", 40000.0, 2000.0, 1.0e6),
         "n_photons": _bounded_int(payload, "n_photons", 50000, 100, 10_000_000),
-        "v_exp_kms": _finite_float(payload, "v_exp_kms", 150.0, 0.0, 3000.0),
+        "v_exp_kms": _finite_float(payload, "v_exp_kms", 150.0, -1000.0, 3000.0),
         "tau_dust": _finite_float(payload, "tau_dust", 0.2, 0.0, 50.0),
         "dust_to_gas_ratio": _finite_float(payload, "dust_to_gas_ratio", 0.01, 1.0e-5, 0.2),
         "inclination_deg": _finite_float(payload, "inclination_deg", 45.0, 0.0, 90.0),
@@ -648,30 +648,31 @@ def generate_deck(payload: Dict[str, Any]) -> Dict[str, Any]:
     elif eng == "rascas":
         nh_lin = 10.0 ** p["log_nh_stop"]
         deck_text = (
-            f"# HaloSight Phase B3 Reproducible RASCAS Parameter File ({name})\n"
-            "[rascas]\n"
+            f"! HaloSight Phase B3 Reproducible RASCAS Parameter File ({name})\n"
+            "[RASCAS]\n"
             f"  DomDumpDir        = ./{name}_domain/\n"
             f"  PhotonICFile      = ./{name}_photons.ic\n"
             f"  fileout           = ./{name}_rascas.res\n"
-            f"  nbundle           = 100\n"
+            f"  nbundle           = {p['n_photons']}\n"
             f"  verbose           = T\n\n"
             "[gas_composition]\n"
             f"  nscatterer        = 1\n"
             f"  scatterer_names   = HI-1216\n"
             f"  atomic_data_dir   = ./atomic_data/\n"
             f"  dust_model        = SMC\n"
-            f"  tau_dust          = {p['tau_dust']:.4f}\n"
+            f"  tau_dust_target   = {p['tau_dust']:.4f}\n"
+            f"  log_nhi_cm2       = {p['log_nh_stop']:.3f}\n"
             f"  column_density_HI = {nh_lin:.4e}\n"
             f"  temperature_K     = {p['temperature_k']:.2f}\n"
             f"  v_exp_kms         = {p['v_exp_kms']:.2f}\n\n"
             "[PhotonsFromStars]\n"
             f"  nPhotonPackets    = {p['n_photons']}\n"
-            f"  redshift          = {p['redshift']:.4f}\n"
             f"  spec_type         = Gauss\n"
             f"  spec_gauss_l0_ang = 1215.67\n"
             f"  spec_gauss_sigma  = 100.0\n\n"
             "[mock]\n"
             f"  nDirections       = 12\n"
+            f"  redshift          = {p['redshift']:.4f}\n"
             f"  inclination_deg   = {p['inclination_deg']:.2f}\n"
         )
 
@@ -888,22 +889,43 @@ def _compute_emergent_spectrum(p: Dict[str, Any]) -> Tuple[List[Dict[str, Any]],
     """Compute emergent spectrum appropriate for the selected RT engine."""
     eng = p["engine"]
     if eng in ("rascas", "thor"):
-        # Neufeld / expanding-shell Ly-alpha double-peaked emergent profile in velocity space (km/s)
-        v_exp = max(10.0, p["v_exp_kms"])
+        # Neufeld / expanding-or-infalling-shell Ly-alpha double-peaked emergent profile in velocity space (km/s)
+        v_exp_signed = float(p["v_exp_kms"])
+        v_abs = abs(v_exp_signed)
         tau_d = p["tau_dust"]
         f_esc = math.exp(-0.55 * tau_d * (1.0 + 0.08 * max(0.0, p["log_nh_stop"] - 18.0)))
         f_esc = max(0.01, min(0.99, f_esc))
-        v_red = 1.65 * v_exp + 45.0
-        v_blue = -0.85 * v_exp - 35.0
-        sig_red = 0.55 * v_exp + 38.0
-        sig_blue = 0.45 * v_exp + 32.0
-        blue_amp = 0.42 * math.exp(-v_exp / 240.0)
+        v_base = 80.0 + 25.0 * max(0.0, p["log_nh_stop"] - 18.0)
+        if v_abs < 1.0e-6:
+            # Static halo: symmetric double-peaked emergent profile
+            v_red = v_base
+            v_blue = -v_base
+            sig_red = 42.0
+            sig_blue = 42.0
+            red_amp = 1.0
+            blue_amp = 1.0
+        elif v_exp_signed > 0.0:
+            # Expanding outflow: red-peak dominated
+            v_red = 1.65 * v_abs + 45.0
+            v_blue = -0.85 * v_abs - 35.0
+            sig_red = 0.55 * v_abs + 38.0
+            sig_blue = 0.45 * v_abs + 32.0
+            red_amp = 1.0
+            blue_amp = math.exp(-v_abs / 220.0)
+        else:
+            # Cold accretion inflow: blue-peak dominated (mirrored)
+            v_blue = -(1.65 * v_abs + 45.0)
+            v_red = 0.85 * v_abs + 35.0
+            sig_blue = 0.55 * v_abs + 38.0
+            sig_red = 0.45 * v_abs + 32.0
+            blue_amp = 1.0
+            red_amp = math.exp(-v_abs / 220.0)
         rows = []
         for i in range(61):
             v = -900.0 + i * 30.0
             f_int = math.exp(-0.5 * (v / 110.0) ** 2)
             f_em = f_esc * (
-                math.exp(-0.5 * ((v - v_red) / sig_red) ** 2)
+                red_amp * math.exp(-0.5 * ((v - v_red) / sig_red) ** 2)
                 + blue_amp * math.exp(-0.5 * ((v - v_blue) / sig_blue) ** 2)
             )
             rows.append(
@@ -1458,6 +1480,89 @@ def _try_run_real_radmc3d(
     return None
 
 
+def _parse_rascas_velocity_spectrum(text: str) -> Tuple[List[Dict[str, Any]], Optional[float]]:
+    """Parse velocity-space emergent spectrum rows (and optional f_esc) from RASCAS/COLT output."""
+    pts: List[Tuple[float, float, Optional[float]]] = []
+    f_esc_found: Optional[float] = None
+    for raw in text.splitlines():
+        ln = raw.strip()
+        if not ln:
+            continue
+        if ln.startswith(("#", "!")):
+            m = re.search(r"f_esc\s*[:=]\s*([0-9]*\.?[0-9]+(?:[eE][+-]?[0-9]+)?)", ln, re.IGNORECASE)
+            if m:
+                try:
+                    val = float(m.group(1))
+                    if 0.0 < val <= 1.0:
+                        f_esc_found = val
+                except ValueError:
+                    pass
+            continue
+        parts = ln.replace(",", " ").split()
+        if len(parts) >= 2:
+            try:
+                v_kms = float(parts[0])
+                f_em = float(parts[1])
+                f_int = float(parts[2]) if len(parts) >= 3 else None
+                if math.isfinite(v_kms) and math.isfinite(f_em):
+                    pts.append((v_kms, max(0.0, f_em), max(0.0, f_int) if f_int is not None and math.isfinite(f_int) else None))
+            except ValueError:
+                continue
+    if len(pts) < 5:
+        return [], f_esc_found
+    peak = max((p[1] for p in pts), default=1.0) or 1.0
+    rows = [
+        {
+            "coord": round(v, 2),
+            "coord_unit": "km/s",
+            "flux_intrinsic": round((fi / peak) if fi is not None else math.exp(-0.5 * (v / 110.0) ** 2), 5),
+            "flux_emergent": round(fe / peak, 5),
+        }
+        for v, fe, fi in pts
+    ]
+    return rows, f_esc_found
+
+
+def _try_run_real_rascas(
+    p: Dict[str, Any],
+    deck_text: str,
+) -> Optional[Tuple[str, List[Dict[str, Any]], Optional[float], str]]:
+    """Execute a local RASCAS / COLT binary in an isolated TemporaryDirectory with params_RASCAS.cfg."""
+    rascas_ok, rascas_full, rascas_base = _find_binary(("rascas", "RASCAS", "colt"), env_var="RASCAS_EXE")
+    if not rascas_ok or not rascas_full:
+        return None
+    with tempfile.TemporaryDirectory(prefix="halosight_rascas_") as tmpdir:
+        tmp = Path(tmpdir)
+        cfg_file = tmp / "params_RASCAS.cfg"
+        cfg_file.write_text(deck_text, encoding="utf-8")
+        res = _run_isolated_subprocess(
+            [rascas_full, str(cfg_file)],
+            cwd=tmpdir,
+            timeout=UPSTREAM_EXEC_TIMEOUT_SECS,
+        )
+        if res is None:
+            return None
+        returncode, proc_stdout, proc_stderr = res
+        stdout_tail = (proc_stdout + "\n" + proc_stderr)[-4096:]
+        if returncode != 0:
+            return None
+        for candidate in (
+            tmp / "rascas_spectrum.dat",
+            tmp / f"{p['model_name']}_rascas.res",
+            tmp / "rascas_result.dat",
+        ):
+            if candidate.is_file():
+                rows, f_esc_val = _parse_rascas_velocity_spectrum(
+                    candidate.read_text(encoding="utf-8", errors="replace")
+                )
+                if rows:
+                    return f"binary:{rascas_base or 'rascas'}", rows, f_esc_val, stdout_tail
+        rows, f_esc_val = _parse_rascas_velocity_spectrum(proc_stdout)
+        if rows:
+            return f"binary:{rascas_base or 'rascas'}", rows, f_esc_val, stdout_tail
+    return None
+
+
 def handle_upload_input(payload: Dict[str, Any]) -> Dict[str, Any]:
     """Validate and parse browser-uploaded decks, observed line-flux CSVs, or RADMC-3D spectrum.out."""
     content = payload.get("content")
@@ -1644,7 +1749,27 @@ def run_pipeline(payload: Dict[str, Any]) -> Dict[str, Any]:
                         f"Detected radmc3dPy ({radmc_py_ver}) without radmc3d binary or uploaded spectrum.out; "
                         "validated radmc3d.inp and executed Analytical Preview (HaloSight built-in)."
                     )
-        elif eng in ("rascas", "powderday", "thor", "smart"):
+        elif eng == "rascas":
+            res_rascas = _try_run_real_rascas(p, deck_text)
+            if res_rascas is not None:
+                upstream_version, rascas_spec, rascas_fesc, stdout_tail = res_rascas
+                emergent_spectrum = rascas_spec
+                if rascas_fesc is not None:
+                    f_esc = rascas_fesc
+                _set_step("emergent_spectrum", "rascas", upstream_version)
+                engine_mode = "upstream"
+                provenance_note = f"Executed local RASCAS/COLT ({upstream_version}) on params_RASCAS.cfg."
+            else:
+                st = probe_status()
+                eng_st = next((e for e in st["engines"] if e["id"] == "rascas"), None)
+                if eng_st and eng_st["available"]:
+                    upstream_version = eng_st.get("version") or "installed"
+                    provenance_note = (
+                        f"Detected local {ENGINE_METADATA[eng]['name']} ({upstream_version}); "
+                        "local binary returned no emergent spectrum without AMR domain dump; "
+                        "computed Analytical Preview (HaloSight built-in)."
+                    )
+        elif eng in ("powderday", "thor", "smart"):
             st = probe_status()
             eng_st = next((e for e in st["engines"] if e["id"] == eng), None)
             if eng_st and eng_st["available"]:

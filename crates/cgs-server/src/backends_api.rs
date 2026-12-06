@@ -46,6 +46,7 @@ pub const UPSTREAM_EXEC_BACKENDS: &[&str] = &[
     "grizli",
     "ppxf",
     "lenstronomy",
+    "phoebe",
     "rebound",
     "cloudy",
     "pyneb",
@@ -634,7 +635,7 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
             };
             let is_binary = matches!(
                 *id,
-                "cloudy" | "vpfit" | "skirt" | "radmc3d" | "galfit" | "xspec" | "rockstar"
+                "cloudy" | "vpfit" | "skirt" | "radmc3d" | "galfit" | "xspec" | "rockstar" | "rascas"
             );
             let (install_cmd, upgrade_cmd, mamba_cmd) = match *id {
                 "skirt" => (
@@ -646,6 +647,11 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
                     "mamba install -c conda-forge radmc3d".to_string(),
                     "mamba update -c conda-forge radmc3d".to_string(),
                     "mamba install -c conda-forge radmc3d".to_string(),
+                ),
+                "rascas" => (
+                    "No pip package: build RASCAS from source".to_string(),
+                    format!("pip install --upgrade {pip_package}"),
+                    format!("mamba install -c conda-forge {pip_package}"),
                 ),
                 _ => (
                     format!("pip install {pip_package}"),
