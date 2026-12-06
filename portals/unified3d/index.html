@@ -8755,7 +8755,7 @@ function queryGpuRenderer() {
 }
 
 function emitTelemetrySample() {
-  if (cancelled || !telemetryEnabled || document.hidden) return;
+  if (cancelled || !telemetryEnabled || document.hidden || hostRenderPaused) return;
   const canvas = viewer?.canvas || stageEl?.querySelector("canvas") || null;
   let frameMs = 0;
   let fps = 0;

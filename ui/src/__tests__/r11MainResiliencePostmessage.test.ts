@@ -137,10 +137,10 @@ describe('Audit R11 (#1773) — UI shell resilience, postMessage trust, and life
     // No uncaught lazy imports in activateWorkspace, activateToolkitPopout, launchWorkflowById, onOpenToolkit, ?workflow=
     assert.match(mainSrc, /ensureFitsWorkspaceLoaded\(\)[\s\S]{0,200}\.catch\(/);
     assert.match(mainSrc, /ensureStudioWorkspaceLoaded\(\)[\s\S]{0,200}\.catch\(/);
-    assert.match(mainSrc, /activateToolkitPopout[\s\S]{0,600}\.catch\(/);
-    assert.match(mainSrc, /launchWorkflowById[\s\S]{0,500}\.catch\(/);
-    assert.match(mainSrc, /onOpenToolkit:[\s\S]{0,400}\.catch\(/);
-    assert.match(mainSrc, /hasDeepLinkedWorkflow[\s\S]{0,500}\.catch\(/);
+    assert.match(mainSrc, /activateToolkitPopout\s*=\s*\([\s\S]{0,1200}\.catch\(/);
+    assert.match(mainSrc, /launchWorkflowById\s*=\s*\([\s\S]{0,800}\.catch\(/);
+    assert.match(mainSrc, /onOpenToolkit:[\s\S]{0,500}\.catch\(/);
+    assert.match(mainSrc, /if\s*\(hasDeepLinkedWorkflow\)[\s\S]{0,700}\.catch\(/);
 
     // openHdf5ModalPrefilled must not emit a duplicate 'Failed to load HDF5 modal' toast
     const dropStart = mainSrc.indexOf('const openHdf5ModalPrefilled =');
@@ -155,134 +155,140 @@ describe('Audit R11 (#1773) — UI shell resilience, postMessage trust, and life
   });
 
   it('Finding 2a: SpectraPane.handleWindowMessage rejects untrusted origins/sources and accepts only the mounted viewport iframe', async () => {
-    await withDom({ url: 'http://localhost:5173/' }, ({ window, document }) => {
-      const prevRay = { ...store.get().ray };
-      const prevSid = store.getSelectedSightlineId();
+    await withDom(
+      ({ window, document }) => {
+        const prevRay = { ...store.get().ray };
+        const prevSid = store.getSelectedSightlineId();
 
-      const iframe = document.createElement('iframe');
-      iframe.className = 'local3d-iframe';
-      iframe.setAttribute('src', 'http://localhost:5173/portals/unified3d/index.html');
-      const trustedWin = { name: 'trusted-viewport' } as unknown as Window;
-      const evilWin = { name: 'evil-frame' } as unknown as Window;
-      Object.defineProperty(iframe, 'contentWindow', { value: trustedWin, configurable: true });
-      document.body.appendChild(iframe);
+        const iframe = document.createElement('iframe');
+        iframe.className = 'local3d-iframe';
+        iframe.setAttribute('src', 'http://localhost:5173/portals/unified3d/index.html');
+        const trustedWin = { name: 'trusted-viewport' } as unknown as typeof window;
+        const evilWin = { name: 'evil-frame' } as unknown as typeof window;
+        Object.defineProperty(iframe, 'contentWindow', { value: trustedWin, configurable: true });
+        document.body.appendChild(iframe);
 
-      const pane = new SpectraPane({ deferInitialCast: true });
-      document.body.appendChild(pane.el);
+        const pane = new SpectraPane({ deferInitialCast: true });
+        document.body.appendChild(pane.el);
 
-      try {
-        store.updateRay({ impactB: 0.25, azimuthDeg: 45, inclinationDeg: 60, custom: true });
+        try {
+          store.updateRay({ impactB: 0.25, azimuthDeg: 45, inclinationDeg: 60, custom: true });
 
-        // 1. Untrusted origin even with matching contentWindow must be rejected
-        window.dispatchEvent(
-          new window.MessageEvent('message', {
-            origin: 'https://evil.example',
-            source: trustedWin,
-            data: {
-              type: 'cgs-ray-selected',
-              rayId: 'custom-ray',
-              impactB: 0.88,
-              azimuthDeg: 210,
-              inclinationDeg: 15,
-            },
-          }) as unknown as Event,
-        );
-        assert.equal(store.get().ray.impactB, 0.25);
-        assert.equal(store.get().ray.azimuthDeg, 45);
+          // 1. Untrusted origin even with matching contentWindow must be rejected
+          window.dispatchEvent(
+            new window.MessageEvent('message', {
+              origin: 'https://evil.example',
+              source: trustedWin,
+              data: {
+                type: 'cgs-ray-selected',
+                rayId: 'custom-ray',
+                impactB: 0.88,
+                azimuthDeg: 210,
+                inclinationDeg: 15,
+              },
+            }),
+          );
+          assert.equal(store.get().ray.impactB, 0.25);
+          assert.equal(store.get().ray.azimuthDeg, 45);
 
-        // 2. Untrusted source even with trusted origin must be rejected
-        window.dispatchEvent(
-          new window.MessageEvent('message', {
-            origin: 'http://localhost:5173',
-            source: evilWin,
-            data: {
-              type: 'cgs-ray-selected',
-              rayId: 'custom-ray',
-              impactB: 0.77,
-              azimuthDeg: 180,
-              inclinationDeg: 20,
-            },
-          }) as unknown as Event,
-        );
-        assert.equal(store.get().ray.impactB, 0.25);
+          // 2. Untrusted source even with trusted origin must be rejected
+          window.dispatchEvent(
+            new window.MessageEvent('message', {
+              origin: 'http://localhost:5173',
+              source: evilWin,
+              data: {
+                type: 'cgs-ray-selected',
+                rayId: 'custom-ray',
+                impactB: 0.77,
+                azimuthDeg: 180,
+                inclinationDeg: 20,
+              },
+            }),
+          );
+          assert.equal(store.get().ray.impactB, 0.25);
 
-        // 3. Trusted origin + mounted iframe contentWindow updates ray cleanly
-        window.dispatchEvent(
-          new window.MessageEvent('message', {
-            origin: 'http://localhost:5173',
-            source: trustedWin,
-            data: {
-              type: 'cgs-ray-selected',
-              rayId: 'custom-ray',
-              impactB: 0.62,
-              azimuthDeg: 135,
-              inclinationDeg: 75,
-            },
-          }) as unknown as Event,
-        );
-        assert.equal(store.get().ray.impactB, 0.62);
-        assert.equal(store.get().ray.azimuthDeg, 135);
-        assert.equal(store.get().ray.inclinationDeg, 75);
-      } finally {
-        pane.destroy();
-        iframe.remove();
-        store.selectSightline(prevSid, prevRay);
-      }
-    });
+          // 3. Trusted origin + mounted iframe contentWindow updates ray cleanly
+          window.dispatchEvent(
+            new window.MessageEvent('message', {
+              origin: 'http://localhost:5173',
+              source: trustedWin,
+              data: {
+                type: 'cgs-ray-selected',
+                rayId: 'custom-ray',
+                impactB: 0.62,
+                azimuthDeg: 135,
+                inclinationDeg: 75,
+              },
+            }),
+          );
+          assert.equal(store.get().ray.impactB, 0.62);
+          assert.equal(store.get().ray.azimuthDeg, 135);
+          assert.equal(store.get().ray.inclinationDeg, 75);
+        } finally {
+          pane.destroy();
+          iframe.remove();
+          store.selectSightline(prevSid, prevRay);
+        }
+      },
+      { url: 'http://localhost:5173/' },
+    );
   });
 
   it('Finding 2b: Viewport3D requestExportCube/requestViewer reject cross-origin messages, liveRpc avoids wildcard "*", and index.html sets CSP + Referrer-Policy', async () => {
-    await withDom({ url: 'http://localhost:5173/' }, async ({ window, document }) => {
-      const vp = new Viewport3D();
-      document.body.appendChild(vp.el);
-      const iframe = vp.el.querySelector('iframe') as HTMLIFrameElement;
-      iframe.setAttribute('src', 'http://localhost:5173/portals/unified3d/index.html');
-      const posted: Array<{ payload: Record<string, unknown>; targetOrigin: string }> = [];
-      const trustedWin = {
-        postMessage: (payload: Record<string, unknown>, targetOrigin: string) => {
-          posted.push({ payload, targetOrigin });
-        },
-      } as unknown as Window;
-      Object.defineProperty(iframe, 'contentWindow', { value: trustedWin, configurable: true });
+    await withDom(
+      async ({ window, document }) => {
+        const vp = new Viewport3D();
+        document.body.appendChild(vp.el);
+        const iframe = vp.el.querySelector('iframe') as HTMLIFrameElement;
+        iframe.setAttribute('src', 'http://localhost:5173/portals/unified3d/index.html');
+        const posted: Array<{ payload: Record<string, unknown>; targetOrigin: string }> = [];
+        const trustedWin = {
+          postMessage: (payload: Record<string, unknown>, targetOrigin: string) => {
+            posted.push({ payload, targetOrigin });
+          },
+        } as unknown as typeof window;
+        Object.defineProperty(iframe, 'contentWindow', { value: trustedWin, configurable: true });
 
-      try {
-        const exportPromise = vp.requestExportCube(1000);
-        const reqMsg = posted.find((m) => m.payload.type === 'cgs:export-cube');
-        assert.ok(reqMsg);
-        assert.equal(reqMsg.targetOrigin, 'http://localhost:5173');
-        const requestId = reqMsg.payload.requestId as string;
+        try {
+          const exportPromise = vp.requestExportCube(1000);
+          const reqMsg = posted.find((m) => m.payload.type === 'cgs:export-cube');
+          assert.ok(reqMsg);
+          assert.equal(reqMsg.targetOrigin, 'http://localhost:5173');
+          const requestId = reqMsg.payload.requestId as string;
 
-        // Cross-origin spoofed reply with matching source + requestId must be ignored
-        window.dispatchEvent(
-          new window.MessageEvent('message', {
-            origin: 'https://evil.example',
-            source: trustedWin,
-            data: {
-              type: 'cgs:export-cube-result',
-              requestId,
-              cube: { hacked: true },
-            },
-          }) as unknown as Event,
-        );
+          // Cross-origin spoofed reply with matching source + requestId must be ignored
+          window.dispatchEvent(
+            new window.MessageEvent('message', {
+              origin: 'https://evil.example',
+              source: trustedWin,
+              data: {
+                type: 'cgs:export-cube-result',
+                requestId,
+                cube: { hacked: true },
+              },
+            }),
+          );
 
-        // Trusted reply resolves
-        window.dispatchEvent(
-          new window.MessageEvent('message', {
-            origin: 'http://localhost:5173',
-            source: trustedWin,
-            data: {
-              type: 'cgs:export-cube-result',
-              requestId,
-              cube: { ok: true },
-            },
-          }) as unknown as Event,
-        );
-        const cube = await exportPromise;
-        assert.deepEqual(cube, { ok: true });
-      } finally {
-        vp.dispose();
-      }
-    });
+          // Trusted reply resolves
+          window.dispatchEvent(
+            new window.MessageEvent('message', {
+              origin: 'http://localhost:5173',
+              source: trustedWin,
+              data: {
+                type: 'cgs:export-cube-result',
+                requestId,
+                cube: { ok: true },
+              },
+            }),
+          );
+          const cube = await exportPromise;
+          assert.deepEqual(cube, { ok: true });
+        } finally {
+          vp.dispose();
+        }
+      },
+      { url: 'http://localhost:5173/' },
+    );
 
     const liveRpcSrc = readUi('src/api/liveRpc.ts');
     assert.ok(
@@ -301,43 +307,46 @@ describe('Audit R11 (#1773) — UI shell resilience, postMessage trust, and life
   });
 
   it('Finding 3: hidden 3D workspace pauses status-bar telemetry & rendering, bootstrap returns cleanup, and dead wiring is removed', async () => {
-    await withDom({ url: 'http://localhost:5173/' }, ({ document }) => {
-      const vp = new Viewport3D();
-      document.body.appendChild(vp.el);
-      const iframe = vp.el.querySelector('iframe') as HTMLIFrameElement;
-      iframe.setAttribute('src', 'http://localhost:5173/portals/unified3d/index.html');
-      const posted: Array<Record<string, unknown>> = [];
-      Object.defineProperty(iframe, 'contentWindow', {
-        value: {
-          postMessage: (payload: Record<string, unknown>) => posted.push(payload),
-        },
-        configurable: true,
-      });
+    await withDom(
+      ({ document }) => {
+        const vp = new Viewport3D();
+        document.body.appendChild(vp.el);
+        const iframe = vp.el.querySelector('iframe') as HTMLIFrameElement;
+        iframe.setAttribute('src', 'http://localhost:5173/portals/unified3d/index.html');
+        const posted: Array<Record<string, unknown>> = [];
+        Object.defineProperty(iframe, 'contentWindow', {
+          value: {
+            postMessage: (payload: Record<string, unknown>) => posted.push(payload),
+          },
+          configurable: true,
+        });
 
-      try {
-        vp.setTelemetrySubscribed(true, 'status-bar');
-        vp.setPaneVisible(false);
-        vp.setTelemetrySubscribed(false, 'status-bar');
+        try {
+          vp.setTelemetrySubscribed(true, 'status-bar');
+          vp.setPaneVisible(false);
+          vp.setTelemetrySubscribed(false, 'status-bar');
 
-        assert.ok(
-          posted.some((m) => m.type === 'cgs:set-render-paused' && m.paused === true),
-          'setPaneVisible(false) must post cgs:set-render-paused paused=true',
-        );
-        assert.ok(
-          posted.some((m) => m.type === 'cgs:telemetry-subscribe' && m.enabled === false),
-          'unsubscribing status-bar telemetry must post cgs:telemetry-subscribe enabled=false',
-        );
+          assert.ok(
+            posted.some((m) => m.type === 'cgs:set-render-paused' && m.paused === true),
+            'setPaneVisible(false) must post cgs:set-render-paused paused=true',
+          );
+          assert.ok(
+            posted.some((m) => m.type === 'cgs:telemetry-subscribe' && m.enabled === false),
+            'unsubscribing status-bar telemetry must post cgs:telemetry-subscribe enabled=false',
+          );
 
-        vp.setPaneVisible(true);
-        vp.setTelemetrySubscribed(true, 'status-bar');
-        assert.ok(
-          posted.some((m) => m.type === 'cgs:set-render-paused' && m.paused === false),
-          'setPaneVisible(true) must resume rendering with paused=false',
-        );
-      } finally {
-        vp.dispose();
-      }
-    });
+          vp.setPaneVisible(true);
+          vp.setTelemetrySubscribed(true, 'status-bar');
+          assert.ok(
+            posted.some((m) => m.type === 'cgs:set-render-paused' && m.paused === false),
+            'setPaneVisible(true) must resume rendering with paused=false',
+          );
+        } finally {
+          vp.dispose();
+        }
+      },
+      { url: 'http://localhost:5173/' },
+    );
 
     const mainSrc = readUi('src/main.ts');
     assert.match(mainSrc, /syncViewportActiveState/);
