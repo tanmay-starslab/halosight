@@ -222,13 +222,15 @@ export function installDelegatedRovingTablist(
     const hasInvalidZero = tabs.some(
       (t, i) => t.getAttribute('tabindex') === '0' && !availableIndices.includes(i),
     );
-    if (!anyNegative || !hasValidZero || hasInvalidZero) {
-      const activeIdx = availableIndices.find(
-        (i) =>
-          tabs[i].getAttribute('aria-selected') === 'true' ||
-          tabs[i].classList.contains('active') ||
-          tabs[i].classList.contains('is-active'),
-      );
+    const activeIdx = availableIndices.find(
+      (i) =>
+        tabs[i].getAttribute('aria-selected') === 'true' ||
+        tabs[i].classList.contains('active') ||
+        tabs[i].classList.contains('is-active'),
+    );
+    const selectedMismatch =
+      activeIdx !== undefined && tabs[activeIdx].getAttribute('tabindex') !== '0';
+    if (!anyNegative || !hasValidZero || hasInvalidZero || selectedMismatch) {
       const selectedIdx = activeIdx ?? availableIndices[0] ?? -1;
       for (let i = 0; i < tabs.length; i++) {
         const isFocusTarget = i === selectedIdx;

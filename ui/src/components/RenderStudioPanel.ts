@@ -1026,7 +1026,7 @@ function ensureRenderStudioStyles(): void {
   margin: 0;
   accent-color: var(--gold);
   cursor: pointer;
-  height: 18px;
+  height: 24px;
 }
 .cgs-rs-val {
   font-family: var(--font-mono);
@@ -1045,8 +1045,8 @@ function ensureRenderStudioStyles(): void {
 .cgs-rs-switch {
   appearance: none;
   position: relative;
-  width: 34px;
-  height: 19px;
+  width: 36px;
+  height: 24px;
   border-radius: 999px;
   border: 1px solid rgba(255, 255, 255, 0.22);
   background: rgba(255, 255, 255, 0.12);
@@ -1057,10 +1057,10 @@ function ensureRenderStudioStyles(): void {
 .cgs-rs-switch::after {
   content: '';
   position: absolute;
-  top: 2px;
-  left: 2px;
-  width: 13px;
-  height: 13px;
+  top: 3px;
+  left: 3px;
+  width: 16px;
+  height: 16px;
   border-radius: 50%;
   background: #f4f4f5;
   transition: transform 140ms ease;
@@ -1070,7 +1070,7 @@ function ensureRenderStudioStyles(): void {
   border-color: #e5bc66;
 }
 .cgs-rs-switch[aria-checked="true"]::after {
-  transform: translateX(15px);
+  transform: translateX(12px);
   background: #ffffff;
 }
 [data-theme="light"] .cgs-rs-switch {
@@ -1506,29 +1506,45 @@ function ensureRenderStudioStyles(): void {
 .cgs-rs-tf-handle {
   position: absolute;
   top: 50%;
-  width: 14px;
+  width: 24px;
   height: 28px;
   padding: 0;
   margin: 0;
   transform: translate(-50%, -50%);
   border-radius: 6px;
-  border: 1.5px solid var(--cgs-accent, #7db2f0);
-  background: rgba(18, 22, 30, 0.92);
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
+  border: none;
+  background: transparent;
+  box-shadow: none;
   cursor: grab;
   touch-action: none;
   z-index: 2;
 }
+.cgs-rs-tf-handle::before {
+  content: '';
+  position: absolute;
+  left: 5px;
+  top: 0;
+  width: 14px;
+  height: 28px;
+  box-sizing: border-box;
+  border-radius: 6px;
+  border: 1.5px solid var(--cgs-accent, #7db2f0);
+  background: rgba(18, 22, 30, 0.92);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
+}
 .cgs-rs-tf-handle:active,
 .cgs-rs-tf-handle.is-dragging {
   cursor: grabbing;
+}
+.cgs-rs-tf-handle:active::before,
+.cgs-rs-tf-handle.is-dragging::before {
   background: var(--cgs-accent, #7db2f0);
 }
 .cgs-rs-tf-handle:focus-visible {
   outline: 2px solid var(--cgs-accent, #7db2f0);
   outline-offset: 2px;
 }
-:root[data-theme="light"] .cgs-rs-tf-handle {
+:root[data-theme="light"] .cgs-rs-tf-handle::before {
   background: rgba(255, 255, 255, 0.96);
   box-shadow: 0 2px 6px rgba(15, 23, 42, 0.2);
 }

@@ -222,7 +222,7 @@
 
 .sf-range {
   width: 100%;
-  height: 12px;
+  height: 24px;
   margin: 0;
   accent-color: var(--gold);
   cursor: pointer;
