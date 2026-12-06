@@ -956,7 +956,7 @@ fn load_hdf5_via_bridge_generalized(
             cgs_core::snapshot::SnapshotError::Hdf5Bridge(msg) => msg,
             other => other.to_string(),
         })?;
-    snap.meta.cosmology = bridge_header_cosmology(&stderr_text);
+    snap.meta.cosmology = bridge_header_cosmology(&stderr_text).or(snap.meta.cosmology);
     apply_eeos_unless_grid_code(&mut snap);
 
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -2211,6 +2211,8 @@ pub struct CastSurveyResponse {
     pub disk_frame: [[f64; 3]; 3],
     pub center_kpc: [f64; 3],
     pub galaxy: serde_json::Value,
+    #[serde(default)]
+    pub lut_out_of_range: cgs_core::LutOutOfRange,
 }
 
 fn static_all_ion_names() -> &'static [&'static str] {
@@ -2340,6 +2342,7 @@ pub(crate) async fn simulation_cast_survey_handler(
             disk_frame: survey.disk_frame,
             center_kpc: survey.center_kpc,
             galaxy,
+            lut_out_of_range: survey.lut_out_of_range,
         }
     })
     .await;

@@ -294,6 +294,43 @@ class AmrCellsFromYtTest(unittest.TestCase):
         flags_np = struct.unpack_from("<4sIQddddddII", buf_np.getvalue())[10]
         self.assertFalse(flags_np & bridge.CGS1_FLAG_PERIODIC)
 
+    def test_cgs1_cosmology_propagation_from_yt(self):
+        ds, _ = self._uniform_ds()
+        # Non-cosmological dataset must not emit CGS1_FLAG_COSMOLOGY or stats cosmology
+        meta_nc, arrays_nc, _, stats_nc = bridge.amr_cells_from_yt(ds, code_type=6)
+        self.assertNotIn("cosmology", meta_nc)
+        self.assertNotIn("hubble", stats_nc)
+        buf_nc = io.BytesIO()
+        bridge.write_cgs1(buf_nc, meta_nc, arrays_nc)
+        flags_nc = struct.unpack_from("<4sIQddddddII", buf_nc.getvalue())[10]
+        self.assertFalse(flags_nc & bridge.CGS1_FLAG_COSMOLOGY)
+
+        # Cosmological dataset (e.g. TNG/Planck 2015) must propagate cosmology to both
+        # CGS1 v4 trailer (CGS1_FLAG_COSMOLOGY) and CGS_STREAM_STATS
+        ds.cosmological_simulation = 1
+        ds.hubble_constant = 0.6774
+        ds.omega_matter = 0.3089
+        ds.omega_lambda = 0.6911
+        meta_c, arrays_c, _, stats_c = bridge.amr_cells_from_yt(ds, code_type=6)
+        self.assertIn("cosmology", meta_c)
+        self.assertAlmostEqual(meta_c["cosmology"][0], 67.74, places=4)
+        self.assertAlmostEqual(meta_c["cosmology"][1], 0.3089, places=6)
+        self.assertAlmostEqual(meta_c["cosmology"][2], 0.6911, places=6)
+        self.assertTrue(stats_c["comoving"])
+        self.assertAlmostEqual(stats_c["hubble"], 0.6774, places=6)
+        self.assertAlmostEqual(stats_c["omega_m"], 0.3089, places=6)
+        self.assertAlmostEqual(stats_c["omega_lambda"], 0.6911, places=6)
+
+        buf_c = io.BytesIO()
+        bridge.write_cgs1(buf_c, meta_c, arrays_c)
+        raw = buf_c.getvalue()
+        flags_c = struct.unpack_from("<4sIQddddddII", raw)[10]
+        self.assertTrue(flags_c & bridge.CGS1_FLAG_COSMOLOGY)
+        h0, om, ol = struct.unpack_from("<3d", raw, len(raw) - 24)
+        self.assertAlmostEqual(h0, 67.74, places=4)
+        self.assertAlmostEqual(om, 0.3089, places=6)
+        self.assertAlmostEqual(ol, 0.6911, places=6)
+
     def test_periodic_wrapped_and_negative_bbox_queries(self):
         ds, _ = self._uniform_ds()
         # 1. Wrapped periodic bbox: xmin > xmax -> [70, 80] U [0, 10] => 2 * 8 * 8 = 128 cells
