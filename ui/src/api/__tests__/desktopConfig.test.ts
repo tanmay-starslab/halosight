@@ -258,6 +258,9 @@ describe('Tauri desktop dynamic port & token discovery', () => {
       'allow-get-embedded-server-config',
       'allow-desktop-update-check',
       'allow-desktop-update-install',
+      'allow-start-openrouter-oauth-listener',
+      'allow-await-openrouter-oauth-callback',
+      'allow-cancel-openrouter-oauth-listener',
     ]);
     const popoutCap = JSON.parse(readFileSync(join(tauriDir, 'capabilities/popout.json'), 'utf8')) as {
       windows: string[];

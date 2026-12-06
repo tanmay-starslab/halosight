@@ -187,10 +187,11 @@ function classifyFsEntry(entry: FsEntry): {
 
   if (entry.is_hdf5 || rawKind === 'hdf5' || /\.(hdf5|h5|cgs-snap)$/.test(lower)) {
     const isChunk = /\.\d+\.(hdf5|h5)$/.test(lower);
+    const isCgs1 = lower.endsWith('.cgs-snap');
     return {
       kind: 'hdf5',
       isLoadable: true,
-      badgeText: shardCount > 1 ? `${shardCount} shards` : isChunk ? 'Shard' : 'HDF5',
+      badgeText: shardCount > 1 ? `${shardCount} shards` : isCgs1 ? 'CGS1' : isChunk ? 'Shard' : 'HDF5',
       shardCount: Math.max(1, shardCount),
       displayBytes,
     };
