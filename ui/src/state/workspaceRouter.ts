@@ -162,6 +162,8 @@ export function buildWorkspaceUrl(
 ): string {
   try {
     const url = new URL(baseHref);
+    url.searchParams.delete('live_token');
+    url.searchParams.delete('code');
     url.searchParams.set('workspace', workspace);
     if (opts?.popout === true) {
       url.searchParams.set('popout', '1');
@@ -173,6 +175,8 @@ export function buildWorkspaceUrl(
     const [withoutHash, hashPart] = baseHref.split('#');
     const [pathPart, queryPart] = withoutHash.split('?');
     const params = new URLSearchParams(queryPart ?? '');
+    params.delete('live_token');
+    params.delete('code');
     params.set('workspace', workspace);
     if (opts?.popout === true) {
       params.set('popout', '1');
@@ -190,6 +194,8 @@ export function buildMainWindowUrl(
 ): string {
   try {
     const url = new URL(baseHref);
+    url.searchParams.delete('live_token');
+    url.searchParams.delete('code');
     url.searchParams.delete('workspace');
     url.searchParams.delete('ws');
     url.searchParams.delete('tab');
@@ -201,6 +207,8 @@ export function buildMainWindowUrl(
     const [withoutHash, hashPart] = baseHref.split('#');
     const [pathPart, queryPart] = withoutHash.split('?');
     const params = new URLSearchParams(queryPart ?? '');
+    params.delete('live_token');
+    params.delete('code');
     params.delete('workspace');
     params.delete('ws');
     params.delete('tab');
@@ -245,6 +253,8 @@ export function buildToolkitUrl(
   const cleanId = toolkitId.trim().toLowerCase();
   try {
     const url = new URL(baseHref);
+    url.searchParams.delete('live_token');
+    url.searchParams.delete('code');
     url.searchParams.delete('workspace');
     url.searchParams.delete('ws');
     url.searchParams.delete('tab');
@@ -256,6 +266,8 @@ export function buildToolkitUrl(
     const [withoutHash, hashPart] = baseHref.split('#');
     const [pathPart, queryPart] = withoutHash.split('?');
     const params = new URLSearchParams(queryPart ?? '');
+    params.delete('live_token');
+    params.delete('code');
     params.delete('workspace');
     params.delete('ws');
     params.delete('tab');

@@ -1360,6 +1360,11 @@ export class SpectraPane {
   private anomaliesDerived = false;
   private lastProvenance = 'THOR / CLOUDY c17.03 (HF SSD)';
   private activeHosted: HostedSightlineMeta | null = null;
+  private pendingHostedSelection: {
+    objectId: string;
+    target: { sid?: string; index?: number };
+    opts?: { dispatchEvent?: boolean };
+  } | null = null;
   private lastLosProfile: LosProfileSample[] | null = null;
   private sourceBadgeEl!: HTMLElement;
   private provenanceBadgeEl!: HTMLElement;
@@ -1733,6 +1738,9 @@ export class SpectraPane {
           this.syncSalsaBanner();
         }
         this.activeHosted = null;
+        if (this.pendingHostedSelection && this.pendingHostedSelection.objectId !== state.activeObject.id) {
+          this.pendingHostedSelection = null;
+        }
         this.localSurveyAbort?.abort();
         this.localSurveyAbort = null;
         this.localSurveyBusy = false;
@@ -2774,11 +2782,48 @@ export class SpectraPane {
     this.stepSightline(rawDelta < 0 ? -1 : 1);
   }
 
+  clearPendingHostedSightline(): void {
+    this.pendingHostedSelection = null;
+  }
+
+  getActiveHostedSightlineIndex(): number | undefined {
+    const sid = store.getSelectedSightlineId();
+    if (!sid || !this.activeHosted) return undefined;
+    if (this.activeHosted.sid === sid && Number.isFinite(this.activeHosted.sightlineIndex)) {
+      return Math.trunc(this.activeHosted.sightlineIndex);
+    }
+    const idx = this.activeHosted.entryIds.indexOf(sid);
+    return idx >= 0 ? idx : undefined;
+  }
+
+  private flushPendingHostedSelection(objectId: string): void {
+    const pending = this.pendingHostedSelection;
+    if (!pending || pending.objectId !== objectId) return;
+    if (!this.activeHosted || this.activeHosted.entryIds.length === 0) return;
+    this.pendingHostedSelection = null;
+    this.selectHostedSightline(pending.target, pending.opts);
+  }
+
   selectHostedSightline(
     target: { sid?: string; index?: number },
     opts?: { dispatchEvent?: boolean },
   ): void {
-    if (!this.activeHosted || this.activeHosted.entryIds.length === 0) return;
+    if (!this.activeHosted || this.activeHosted.entryIds.length === 0) {
+      const hasIndex = typeof target.index === 'number' && Number.isFinite(target.index);
+      const hasSid = typeof target.sid === 'string' && target.sid.trim().length > 0;
+      if (hasIndex || hasSid) {
+        this.pendingHostedSelection = {
+          objectId: store.get().activeObject.id,
+          target: {
+            ...(hasIndex ? { index: Math.trunc(target.index as number) } : {}),
+            ...(hasSid ? { sid: (target.sid as string).trim() } : {}),
+          },
+          opts: opts ? { ...opts } : undefined,
+        };
+      }
+      return;
+    }
+    this.pendingHostedSelection = null;
     const ids = this.activeHosted.entryIds;
     const n = ids.length;
     let nextIdx = -1;
@@ -6746,6 +6791,7 @@ export class SpectraPane {
       const firstEntry = res.entries[0] ?? null;
       if (firstEntry) {
         this.activeHosted = this.buildLocalSurveyHostedMeta(firstEntry, 0);
+        this.flushPendingHostedSelection(obj.id);
       }
 
       window.dispatchEvent(
@@ -7553,6 +7599,9 @@ export class SpectraPane {
         this.recomputeSightlineFinder();
       } else if (this.sightlineFinderOpen) {
         this.renderSightlineFinderRows();
+      }
+      if (this.activeHosted && this.activeHosted.entryIds.length > 0) {
+        this.flushPendingHostedSelection(st.activeObject.id);
       }
       this.lastLosProfile =
         res.source === 'rust-local' && Array.isArray(res.losProfile) && res.losProfile.length > 0

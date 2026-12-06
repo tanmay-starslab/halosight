@@ -121,23 +121,17 @@ fn parallel_kd_parity_within_radius_and_100_rays() {
             (center[1] + (2.0 * rng.next_f64() - 1.0) * 1.3 * rvir) as f32,
             (center[2] + (2.0 * rng.next_f64() - 1.0) * 1.3 * rvir) as f32,
         ];
-        let (id_p, d_p) = idx_par.nearest_cell(q);
-        let (id_s, d_s) = idx_ser.nearest_cell(q);
+        let (id_p, d_p) = idx_par.nearest_cell(q).expect("non-empty parallel index");
+        let (id_s, d_s) = idx_ser.nearest_cell(q).expect("non-empty serial index");
         assert_eq!(
             d_p.to_bits(),
             d_s.to_bits(),
             "nearest_cell distance mismatch at query {i}"
         );
-        if id_p != id_s {
-            // Only possible on exact equidistant tie; verify both have identical f32 dist2.
-            let dist2 = |id: usize| {
-                let dx = snap.x_kpc[id] - q[0];
-                let dy = snap.y_kpc[id] - q[1];
-                let dz = snap.z_kpc[id] - q[2];
-                dx * dx + dy * dy + dz * dz
-            };
-            assert_eq!(dist2(id_p), dist2(id_s));
-        }
+        assert_eq!(
+            id_p, id_s,
+            "nearest_cell tie-broken ID mismatch at query {i}"
+        );
 
         for k in [1usize, 8, 32] {
             let kp = idx_par.nearest_k(q, k);

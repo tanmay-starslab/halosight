@@ -429,13 +429,15 @@ export function sanitizeProjectBundleRay(
     sightline && typeof sightline.enabled === 'boolean' ? sightline.enabled : undefined;
 
   if (sightline && typeof sightline.impact_kpc === 'number' && Number.isFinite(sightline.impact_kpc)) {
-    rayPatch.impactB = Math.max(0.02, Math.min(0.92, sightline.impact_kpc / safeHalfBox));
+    rayPatch.impactB = Math.max(0, Math.min(0.95, sightline.impact_kpc / safeHalfBox));
   }
   if (sightline && typeof sightline.angle_deg === 'number' && Number.isFinite(sightline.angle_deg)) {
     rayPatch.azimuthDeg = ((sightline.angle_deg % 360) + 360) % 360;
+  } else if (viewport && typeof viewport.azimuth_deg === 'number' && Number.isFinite(viewport.azimuth_deg)) {
+    rayPatch.azimuthDeg = ((viewport.azimuth_deg % 360) + 360) % 360;
   }
   if (viewport && typeof viewport.elevation_deg === 'number' && Number.isFinite(viewport.elevation_deg)) {
-    rayPatch.inclinationDeg = Math.max(10, Math.min(170, 90 - viewport.elevation_deg));
+    rayPatch.inclinationDeg = Math.max(5, Math.min(175, 90 - viewport.elevation_deg));
   }
 
   return { sightlineEnabled, rayPatch };

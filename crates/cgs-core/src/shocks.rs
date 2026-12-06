@@ -544,7 +544,7 @@ pub fn analyze_shocks(
                     (pos_i[1] + mult * step * n_s[1]) as f32,
                     (pos_i[2] + mult * step * n_s[2]) as f32,
                 ];
-                index.nearest_cell(pt).0
+                index.nearest_cell(pt).map_or(i, |(idx, _)| idx)
             };
 
             let up1 = probe_idx(1.0);

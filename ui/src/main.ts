@@ -64,7 +64,7 @@ import {
   hasOpenModalDropzone,
   type GlobalDropRouteHandlers,
 } from './lib/windowDndController';
-import { normalizeDeepLinkLabId } from './lib/deepLinks';
+import { normalizeDeepLinkLabId, parseDeepLinkParams } from './lib/deepLinks';
 import { createLazyModal } from './lib/lazyModal';
 import {
   applyMacroCastSightline,
@@ -707,10 +707,25 @@ function getActiveRightTab(spectraEl: HTMLElement): SpectraViewMode {
   return 'spectra';
 }
 
-function setActiveRightTab(spectraEl: HTMLElement, tab: SpectraViewMode): void {
+let suppressRightTabUndoDepth = 0;
+
+function setActiveRightTab(
+  spectraEl: HTMLElement,
+  tab: SpectraViewMode,
+  opts?: { silent?: boolean },
+): void {
   const target = spectraEl.querySelector<HTMLButtonElement>(`[data-view="${tab}"]`);
   if (target && !target.classList.contains('active')) {
-    target.click();
+    if (opts?.silent) {
+      suppressRightTabUndoDepth += 1;
+      try {
+        target.click();
+      } finally {
+        suppressRightTabUndoDepth = Math.max(0, suppressRightTabUndoDepth - 1);
+      }
+    } else {
+      target.click();
+    }
   }
 }
 
@@ -3350,6 +3365,13 @@ function bootstrap(): () => void {
       const handlers = disp.createProjectBundleHandlers({
         spectra,
         isAdaptiveLodOpen: () => adaptiveLodModal.isOpen(),
+        setAdaptiveLodOpen: (open) => {
+          if (open) {
+            void adaptiveLodModal.open();
+          } else {
+            adaptiveLodModal.close();
+          }
+        },
         setUiMode,
         applyLayerFromParam,
         applyPaletteFromParam,
@@ -4316,6 +4338,11 @@ function bootstrap(): () => void {
       }
       if (typeof entry.sightlineIdx === 'number' && Number.isFinite(entry.sightlineIdx)) {
         spectra.selectHostedSightline({ index: entry.sightlineIdx }, { dispatchEvent: false });
+      } else {
+        spectra.clearPendingHostedSightline();
+        if (store.getSelectedSightlineId() !== null) {
+          store.selectSightline(null);
+        }
       }
     });
     uisfx.play('select');
@@ -4351,11 +4378,15 @@ function bootstrap(): () => void {
   const pushCurrentUndoSnapshot = (extra?: Partial<Omit<UndoSnapshot, 'timestamp'>>) => {
     if (undoStack.isRestoring()) return;
     const st = store.get();
+    const sightlineIdx =
+      extra && 'sightlineIdx' in extra
+        ? extra.sightlineIdx
+        : spectra.getActiveHostedSightlineIndex();
     undoStack.push({
       scale: extra?.scale ?? st.activeScale,
       objectId: extra?.objectId ?? st.activeObject.id,
       objectLabel: extra?.objectLabel ?? st.activeObject.name,
-      sightlineIdx: extra?.sightlineIdx,
+      sightlineIdx,
       sightlineId: extra?.sightlineId !== undefined ? extra.sightlineId : store.getSelectedSightlineId(),
       rightTab: extra?.rightTab ?? getActiveRightTab(spectra.el),
       splitMode: extra?.splitMode ?? st.layoutMode,
@@ -4383,12 +4414,17 @@ function bootstrap(): () => void {
           store.patch({ layoutMode: snap.splitMode });
         }
         if (snap.rightTab !== getActiveRightTab(spectra.el)) {
-          setActiveRightTab(spectra.el, snap.rightTab);
+          setActiveRightTab(spectra.el, snap.rightTab, { silent: true });
         }
         if (typeof snap.sightlineIdx === 'number' && Number.isFinite(snap.sightlineIdx)) {
           spectra.selectHostedSightline({ index: snap.sightlineIdx }, { dispatchEvent: false });
         } else if (snap.sightlineId) {
           spectra.selectHostedSightline({ sid: snap.sightlineId }, { dispatchEvent: false });
+        } else {
+          spectra.clearPendingHostedSightline();
+          if (store.getSelectedSightlineId() !== null) {
+            store.selectSightline(null);
+          }
         }
       });
     });
@@ -6072,11 +6108,13 @@ function bootstrap(): () => void {
 
   // Track right-pane tab switches (spectra / analysis / detectability) into the Undo/Redo stack
   const onSpectraClick = (ev: MouseEvent) => {
+    if (undoStack.isRestoring() || suppressRightTabUndoDepth > 0) return;
     const btn = (ev.target as HTMLElement | null)?.closest<HTMLButtonElement>('[data-view]');
     if (!btn) return;
     const raw = btn.dataset.view;
     if (raw === 'spectra' || raw === 'analysis' || raw === 'detectability') {
       requestAnimationFrame(() => {
+        if (undoStack.isRestoring() || suppressRightTabUndoDepth > 0) return;
         pushCurrentUndoSnapshot({ rightTab: raw });
       });
     }
@@ -6850,27 +6888,15 @@ function bootstrap(): () => void {
 
   // Wave 60C Deep-Link Hydration (?mode=&theme=&dataset=&layer=&palette=&lab=&preset=)
   try {
-    const deepParams = new URLSearchParams(window.location.search);
-    const dlMode = (deepParams.get('mode') ?? '').trim().toLowerCase();
-    if (dlMode === 'explorer' || dlMode === 'research') {
-      if (store.get().uiMode !== dlMode) {
-        setUiMode(dlMode, { silentToast: true });
-      }
+    const deep = parseDeepLinkParams(window.location.search);
+    if (deep.mode && store.get().uiMode !== deep.mode) {
+      setUiMode(deep.mode, { silentToast: true });
     }
-    const dlTheme = (deepParams.get('theme') ?? '').trim().toLowerCase();
-    if (dlTheme === 'dark' || dlTheme === 'light') {
-      if (store.get().theme !== dlTheme) {
-        store.patch({ theme: dlTheme as ThemeMode });
-      }
+    if (deep.theme && store.get().theme !== deep.theme) {
+      store.patch({ theme: deep.theme });
     }
-    const dlDataset = (
-      deepParams.get('dataset') ??
-      deepParams.get('obj') ??
-      deepParams.get('object') ??
-      deepParams.get('objectId') ??
-      ''
-    ).trim();
-    if (dlDataset) {
+    if (deep.dataset) {
+      const dlDataset = deep.dataset;
       const findDataset = () =>
         CATALOG_OBJECTS.find((o) => o.id === dlDataset) ??
         CATALOG_OBJECTS.find((o) => o.id.toLowerCase() === dlDataset.toLowerCase()) ??
@@ -6892,17 +6918,15 @@ function bootstrap(): () => void {
           });
       }
     }
-    const dlLayer = (deepParams.get('layer') ?? deepParams.get('field') ?? '').trim();
-    if (dlLayer) {
-      applyLayerFromParam(dlLayer);
+    if (deep.layer) {
+      applyLayerFromParam(deep.layer);
     }
-    const dlPalette = (deepParams.get('palette') ?? deepParams.get('colormap') ?? '').trim();
-    if (dlPalette) {
-      applyPaletteFromParam(dlPalette);
+    if (deep.palette) {
+      applyPaletteFromParam(deep.palette);
     }
-    const dlLab = normalizeDeepLinkLabId(deepParams.get('lab')) ?? '';
-    const dlPreset = deepParams.get('preset')?.trim() ?? null;
-    if (dlLab && !hasDeepLinkedWorkflow && !initialToolkit) {
+    if (deep.lab && !hasDeepLinkedWorkflow && !initialToolkit) {
+      const dlLab = deep.lab;
+      const dlPreset = deep.preset ?? null;
       requestAnimationFrame(() => {
         openLabByDeepLinkId(dlLab, dlPreset);
       });
