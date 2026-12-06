@@ -789,6 +789,30 @@ def test_real_linetools_line_id_measures_ew_aodm_and_handoff():
     assert cli_out["engine_package"] == "linetools"
 
 
+def test_line_id_exported_script_handles_single_row_dict_and_relativistic_vel():
+    wave = np.linspace(1485.0, 1495.0, 61)
+    z_abs = 0.226
+    obs_w = 1215.6701 * (1.0 + z_abs)
+    vel = 299792.458 * ((wave / obs_w) ** 2 - 1.0) / ((wave / obs_w) ** 2 + 1.0)
+    flux = np.exp(-0.9 * np.exp(-((vel / 25.0) ** 2)))
+    err = np.full_like(wave, 0.03)
+    res = usw.handle_run_step(
+        {
+            "step": "line_id",
+            "wave_a": wave.tolist(),
+            "flux": flux.tolist(),
+            "err": err.tolist(),
+            "z_abs": z_abs,
+            "linelist": "ISM",
+            "velocity_tol_kms": 150.0,
+        }
+    )
+    script = res["python_script"]
+    assert "isinstance(avail, dict)" in script
+    assert "for row in rows:" in script
+    compile(script, "line_id_export.py", "exec")
+
+
 def test_real_trident_and_salsa_on_real_lightray_hdf5(tmp_path: Path):
     yt = pytest.importorskip("yt")
     trident = pytest.importorskip("trident")
