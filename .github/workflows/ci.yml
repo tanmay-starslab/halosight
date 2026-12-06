@@ -102,6 +102,28 @@ jobs:
       - name: Astro-3DGS Moment-Conservation Sanity Gate
         run: python3 scripts/benchmark_astro_3dgs.py --counts 2000 --ratios 1 4 16 --grid-size 64 --json-out /tmp/astro3dgs-ci-bench.json
 
+  grizli-signatures:
+    name: Grizli API Signature Parity
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+          cache: pip
+          cache-dependency-path: .github/workflows/ci.yml
+
+      - name: Install grizli and pytest
+        run: python -m pip install --prefer-binary grizli pytest
+
+      - name: Bind exported grizli calls via inspect.signature
+        env:
+          CGS_REQUIRE_GRIZLI: "1"
+        run: python -m pytest -q scripts/tests/test_upstream_grizli_worker.py scripts/tests/test_upstream_sed_worker.py -k grizli
+
   ui:
     name: Vite TypeScript Build
     runs-on: ubuntu-latest

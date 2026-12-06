@@ -2393,7 +2393,7 @@ export function generateCanonicalDeckPreview(
 
     case 'grizli':
       return [
-        `# ${deckHeaderName} (HaloSight Dual-Engine Bridge: gbrammer/grizli)`,
+        `# ${deckHeaderName} (HaloSight grizli Bridge: gbrammer/grizli)`,
         `from grizli import multifit, utils`,
         `# Target: ${target} | Scale: ${scale} | z=${z.toFixed(4)}`,
         `mb = multifit.MultiBeam("${target}_00001.beams.fits", fcontam=0.2, psf=True)`,
