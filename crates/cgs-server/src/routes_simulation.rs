@@ -18,7 +18,7 @@ use cgs_core::{
         inspect_path_fast,
         multifile::{
             apply_eeos_unless_grid_code, bridge_header_cosmology, bridge_snapshot_via_cache_slot,
-            load_hdf5_subvolume_deferring_star_hsml, load_multifile_subvolume,
+            load_hdf5_subvolume_deferring_star_hsml_with_runner, load_multifile_subvolume,
             resolve_snapshot_shards, FileFormat, SnapshotShardSet, StreamingLoadStats,
             SubvolumeFilter,
         },
@@ -196,7 +196,7 @@ pub(crate) fn resolve_python_executable() -> String {
         .unwrap_or_else(|| "python3".to_string())
 }
 
-fn locate_hdf5_bridge_script() -> Option<PathBuf> {
+pub(crate) fn locate_hdf5_bridge_script() -> Option<PathBuf> {
     if let Ok(env_path) = std::env::var("CGS_HDF5_BRIDGE") {
         let p = PathBuf::from(env_path);
         if p.exists() {
@@ -210,9 +210,7 @@ fn locate_hdf5_bridge_script() -> Option<PathBuf> {
 const INSPECT_DAEMON_TIMEOUT: Duration = Duration::from_secs(30);
 const INSPECT_MAX_STDOUT_BYTES: usize = 16 * 1024 * 1024;
 const BRIDGE_ONESHOT_TIMEOUT: Duration = Duration::from_secs(30);
-const BRIDGE_LOAD_TIMEOUT: Duration = Duration::from_secs(120);
 const BRIDGE_MAX_STDERR_BYTES: usize = 1024 * 1024;
-const BRIDGE_LOAD_MAX_STDOUT_BYTES: usize = 512 * 1024 * 1024;
 
 /// Read a single `\n`-terminated line from `reader` without allowing memory growth past `max_bytes`.
 fn read_bounded_line<R: std::io::BufRead>(
@@ -766,17 +764,30 @@ fn load_hdf5_via_bridge_generalized(
     snap_cache: Option<&cgs_core::derived_cache::DerivedDiskCache>,
     star_coords_npy: &std::path::Path,
 ) -> Result<(GasSnapshot, StreamingLoadStats, Option<DerivedCacheKey>), String> {
+    let bridge = locate_hdf5_bridge_script().ok_or_else(|| {
+        "Could not locate scripts/hdf5_mmap_bridge.py; set CGS_HDF5_BRIDGE".to_string()
+    })?;
     if bbox.is_none() {
-        return load_hdf5_subvolume_deferring_star_hsml(path, subvolume, snap_cache, star_coords_npy)
-            .map(|(snap, stats, _, slot)| (snap, stats, slot))
-            .map_err(|e| e.to_string());
+        return load_hdf5_subvolume_deferring_star_hsml_with_runner(
+            path,
+            subvolume,
+            snap_cache,
+            star_coords_npy,
+            Some(&bridge),
+            |cmd| {
+                crate::bridge_worker::run_load_command_via_worker(&bridge, &cmd)
+                    .map_err(cgs_core::snapshot::SnapshotError::Hdf5Bridge)
+            },
+        )
+        .map(|(snap, stats, _, slot)| (snap, stats, slot))
+        .map_err(|e| match e {
+            cgs_core::snapshot::SnapshotError::Hdf5Bridge(msg) => msg,
+            other => other.to_string(),
+        });
     }
     let shards_total = shard_set.shards.len();
 
     let t0 = Instant::now();
-    let bridge = locate_hdf5_bridge_script().ok_or_else(|| {
-        "Could not locate scripts/hdf5_mmap_bridge.py; set CGS_HDF5_BRIDGE".to_string()
-    })?;
     let clean = subvolume.sanitized();
     let mut cmd = std::process::Command::new(resolve_python_executable());
     cmd.arg(&bridge).arg("--emit-stats");
@@ -796,26 +807,16 @@ fn load_hdf5_via_bridge_generalized(
     cmd.arg("--defer-star-hsml").arg(star_coords_npy);
     cmd.arg("--").arg(path);
     let _ = std::fs::remove_file(star_coords_npy);
-    let (mut snap, stderr_text, star_hsml_slot) = bridge_snapshot_via_cache_slot(snap_cache, cmd, shard_set, &bridge, |cmd| {
-        let output = run_command_bounded_with_timeout(
-            cmd,
-            BRIDGE_LOAD_TIMEOUT,
-            BRIDGE_LOAD_MAX_STDOUT_BYTES,
-            BRIDGE_MAX_STDERR_BYTES,
-            "python3 HDF5 bridge",
-        )
-        .map_err(cgs_core::snapshot::SnapshotError::Hdf5Bridge)?;
-        let stderr_text = String::from_utf8_lossy(&output.stderr).into_owned();
-        if !output.status.success() {
-            return Err(cgs_core::snapshot::SnapshotError::Hdf5Bridge(stderr_text.trim().to_string()));
-        }
-        Ok((output.stdout, stderr_text))
-    })
-    // Keep the bridge's own message, as before the cache existed.
-    .map_err(|e| match e {
-        cgs_core::snapshot::SnapshotError::Hdf5Bridge(msg) => msg,
-        other => other.to_string(),
-    })?;
+    let (mut snap, stderr_text, star_hsml_slot) =
+        bridge_snapshot_via_cache_slot(snap_cache, cmd, shard_set, &bridge, |cmd| {
+            crate::bridge_worker::run_load_command_via_worker(&bridge, &cmd)
+                .map_err(cgs_core::snapshot::SnapshotError::Hdf5Bridge)
+        })
+        // Keep the bridge's own message, as before the cache existed.
+        .map_err(|e| match e {
+            cgs_core::snapshot::SnapshotError::Hdf5Bridge(msg) => msg,
+            other => other.to_string(),
+        })?;
     snap.meta.cosmology = bridge_header_cosmology(&stderr_text);
     apply_eeos_unless_grid_code(&mut snap);
 

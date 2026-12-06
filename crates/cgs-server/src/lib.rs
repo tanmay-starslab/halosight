@@ -103,6 +103,7 @@ pub mod shocks_api;
 pub mod slurm_cluster;
 pub mod smart_toolkit_api;
 pub mod splats_api;
+pub mod bridge_worker;
 pub mod star_hsml;
 pub mod starforge_api;
 pub mod stellar_evo_api;
