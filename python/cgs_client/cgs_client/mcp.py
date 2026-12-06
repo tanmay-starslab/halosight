@@ -1459,7 +1459,8 @@ def _reject_non_finite_json_constant(token: str) -> Any:
 
 def _read_bounded(stream: Any, max_bytes: int = MAX_RESPONSE_BYTES) -> bytes:
     """Read at most `max_bytes` from an HTTP response stream."""
-    data = stream.read(max_bytes + 1)
+    raw_data = stream.read(max_bytes + 1)
+    data = raw_data if isinstance(raw_data, bytes) else bytes(raw_data)
     if len(data) > max_bytes:
         raise RuntimeError(f"HTTP response exceeded {max_bytes} byte limit")
     return data
@@ -1907,9 +1908,9 @@ class CgsMcpServer:
             tool_name_clean = tool_name.strip()
 
             # Policy-gated built-in HaloSight REST bridge tools
-            bridge_spec = BRIDGE_TOOL_SPECS.get(tool_name_clean)
-            if bridge_spec is not None:
-                return self._call_bridge_tool(req_id, tool_name_clean, bridge_spec, clean_arguments, confirmed)
+            matched_bridge_spec = BRIDGE_TOOL_SPECS.get(tool_name_clean)
+            if matched_bridge_spec is not None:
+                return self._call_bridge_tool(req_id, tool_name_clean, matched_bridge_spec, clean_arguments, confirmed)
 
             user_spec = None
             if self.user_tools is not None and self.user_tools.has(tool_name_clean):
@@ -2466,10 +2467,11 @@ class CgsMcpServer:
             try:
                 msg = json.loads(line, parse_constant=_reject_non_finite_json_constant)
             except (json.JSONDecodeError, ValueError) as exc:
-                resp = self._err(None, JSONRPC_PARSE_ERROR, f"Parse error: {exc}")
-                out_stream.write(_json_dumps_strict(resp) + "\n")
+                parse_err_resp = self._err(None, JSONRPC_PARSE_ERROR, f"Parse error: {exc}")
+                out_stream.write(_json_dumps_strict(parse_err_resp) + "\n")
                 out_stream.flush()
                 continue
+            resp: Optional[Dict[str, Any]]
             try:
                 resp = self.handle_message(msg)
             except Exception as exc:  # noqa: BLE001
