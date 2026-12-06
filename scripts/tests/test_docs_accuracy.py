@@ -261,6 +261,7 @@ class TestDocsAccuracy(unittest.TestCase):
         ):
             self.assertNotIn("only pyneb and rbcodes", content.lower(), f"Stale upstream claim in {label}")
             for tk in (
+                "camb-class",
                 "pyneb",
                 "rbcodes",
                 "lenstronomy",
@@ -288,6 +289,7 @@ class TestDocsAccuracy(unittest.TestCase):
         rendered_matrix = tm.render(synthetic_obs, "2026-12-06")
         self.assertNotIn("only pyneb and rbcodes", rendered_matrix.lower())
         for tk in (
+            "camb-class",
             "pyneb",
             "rbcodes",
             "lenstronomy",

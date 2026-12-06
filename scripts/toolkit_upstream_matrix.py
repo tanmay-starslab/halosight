@@ -43,6 +43,7 @@ TOOLKITS = {
 # Toolkit run endpoints that can execute the upstream package (everything else is native Rust;
 # the only other subprocesses in crates/cgs-core/src/*_toolkit.rs are install probes).
 ENDPOINT_UPSTREAM = {
+    "camb-class": "engine_mode=\"upstream\" via POST /api/toolkits/camb-class/upstream or POST /api/toolkits/camb-class/run when backend mode is Upstream or JSON prefer_upstream=true / engine_mode=\"upstream\" (scripts/upstream_cosmo_igm_worker.py)",
     "colossus": "upstream_colossus (<ver>) via POST /api/toolkits/colossus/upstream or POST /api/toolkits/colossus/run with JSON prefer_upstream=true or engine_mode=\"upstream\" (scripts/upstream_cosmo_igm_worker.py)",
     "grizli": "engine_mode=\"upstream\" via POST /api/toolkits/grizli/run when beams_fits_path (*.beams.fits) is supplied and backend mode is not preview (scripts/upstream_grizli_worker.py)",
     "lenstronomy": "engine_used=\"upstream\" / engine_mode=\"upstream\" via POST /api/toolkits/lenstronomy/run when lenstronomy is installed and engine_mode is auto or upstream (scripts/upstream_lenstronomy_worker.py)",
@@ -95,6 +96,7 @@ ROUTES = {
         ("upstream_dynamics_worker.py", ["run"], {"engine": "colossus", "workflow": "hmf"}, "dynamics colossus hmf"),
         ("upstream_cosmo_igm_worker.py", ["--toolkit", "colossus"], {"redshift": 0.2}, "cosmo_igm colossus"),
     ],
+    "camb-class": [("upstream_cosmo_igm_worker.py", ["--toolkit", "camb-class"], {"code_target": "camb", "h0": 67.36, "l_max": 1200, "num_k": 48}, "cosmo_igm camb-class")],
     "pyigm": [("upstream_cosmo_igm_worker.py", ["--toolkit", "pyigm"], {"cddf_model": "prochaska2014", "redshift": 2.4}, "cosmo_igm pyigm")],
     # msaexp fits 1D spectra, so it gets a NIRSpec G235M spectrum rather than photometry.
     "msaexp": [("upstream_sed_worker.py", ["--mode", "run"], _NIRSPEC, "sed msaexp")],
@@ -168,6 +170,7 @@ def _endpoints(server: str) -> dict:
     keep = [i for i, w in enumerate(full["wave_a"]) if 1530.0 <= w < 1560.0]  # stay under the point cap
     spec = {k: [full[k][i] for i in keep] for k in ("wave_a", "flux", "err")}
     bodies = {
+        "camb-class": {"prefer_upstream": True},
         "colossus": {"prefer_upstream": True},
         "lenstronomy": {"engine_mode": "auto"},
         "phoebe": {"engine_mode": "auto"},
@@ -187,7 +190,7 @@ def _endpoints(server: str) -> dict:
                                      headers={"content-type": "application/json"})
         try:
             res = json.load(urllib.request.urlopen(req, timeout=TIMEOUT_S))
-            if tid in ("ppxf", "grizli"):
+            if tid in ("camb-class", "ppxf", "grizli"):
                 out[tid] = res.get("engine_mode") or res.get("engine_used")
             elif tid == "rebound":
                 out[tid] = res.get("execution_mode") or res.get("engine_used")
@@ -269,7 +272,7 @@ def render(obs: dict, date: str) -> str:
         "Two surfaces run a toolkit:",
         "",
         "- **Toolkit endpoint** (`/api/toolkits/<id>/run` and siblings, the toolkit window): native Rust in `crates/cgs-core`.",
-        "  Only `pyneb`, `rbcodes`, `lenstronomy`, `ppxf`, `radex`, `phoebe`, `pyigm`, `colossus`, `grizli`, and `rebound`",
+        "  Only `camb-class`, `pyneb`, `rbcodes`, `lenstronomy`, `ppxf`, `radex`, `phoebe`, `pyigm`, `colossus`, `grizli`, and `rebound`",
         "  can hand the computation to the upstream package directly.",
         "- **Workbench route** (`scripts/upstream_*_worker.py`, the Upstream workbenches): calls the upstream",
         "  package when it is importable and reports `engine_mode` (`upstream` or `builtin_preview`).",

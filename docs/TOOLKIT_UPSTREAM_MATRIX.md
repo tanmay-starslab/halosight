@@ -8,7 +8,7 @@ error on this host), pyigm, pyxspec and sherpa (no distribution); rbcodes came f
 Two surfaces run a toolkit:
 
 - **Toolkit endpoint** (`/api/toolkits/<id>/run` and siblings, the toolkit window): native Rust in `crates/cgs-core`.
-  Only `pyneb`, `rbcodes`, `lenstronomy`, `ppxf`, `radex`, `phoebe`, `pyigm`, `colossus`, `grizli`, and `rebound` can hand the computation to the upstream package directly.
+  Only `camb-class`, `pyneb`, `rbcodes`, `lenstronomy`, `ppxf`, `radex`, `phoebe`, `pyigm`, `colossus`, `grizli`, and `rebound` can hand the computation to the upstream package directly.
 - **Workbench route** (`scripts/upstream_*_worker.py`, the Upstream workbenches): calls the upstream
   package when it is importable and reports `engine_mode` (`upstream` or `builtin_preview`).
 
@@ -27,7 +27,7 @@ installed and are not verified.
 | arepo-sublink | not installed | native Rust | none | - |
 | athena | not installed | native Rust | none | - |
 | bagpipes | bagpipes 1.4.1 | native Rust | sed bagpipes | builtin_preview |
-| camb-class | camb 2.0.5 | native Rust | none | - |
+| camb-class | camb 2.0.5 | native Rust or upstream (when backend mode is `Upstream`, JSON `prefer_upstream=true` / `engine_mode="upstream"`, or `/upstream`) | cosmo_igm camb-class | upstream (2.0.5) |
 | cigale | not installed | native Rust | none | - |
 | cloudy | not installed | native Rust | rt cloudy | builtin_preview |
 | colossus | colossus 1.4.0 | native Rust or upstream (JSON `prefer_upstream=true` / `engine_mode="upstream"`, or `/upstream`) | dynamics colossus hmf | upstream (1.4.0) |
@@ -84,6 +84,7 @@ Installed here but the workbench route did not execute it:
 
 Endpoint upstream conditions:
 
+- camb-class: `engine_mode="upstream"` via `POST /api/toolkits/camb-class/upstream` or `POST /api/toolkits/camb-class/run` when backend mode is `Upstream` or JSON `prefer_upstream=true` / `engine_mode="upstream"` (`crates/cgs-server/src/camb_class_toolkit_api.rs`)
 - colossus: `upstream_colossus (<ver>)` via `POST /api/toolkits/colossus/upstream` or `POST /api/toolkits/colossus/run` with JSON `prefer_upstream=true` or `engine_mode="upstream"` (`crates/cgs-server/src/colossus_toolkit_api.rs`)
 - grizli: `engine_mode="upstream"` via `POST /api/toolkits/grizli/run` when `beams_fits_path` (`*.beams.fits`) is supplied and backend mode is not `preview` (`crates/cgs-server/src/grizli_toolkit_api.rs`)
 - lenstronomy: `engine_used="upstream"` / `engine_mode="upstream"` via `POST /api/toolkits/lenstronomy/run` when `lenstronomy` is installed and `engine_mode` is `auto` or `upstream` (`crates/cgs-server/src/lenstronomy_toolkit_api.rs`)

@@ -1316,7 +1316,11 @@ fn populate_amr_text_inspect(
                     continue;
                 };
                 let key = k.trim().to_ascii_lowercase();
-                let val_str = v.split_whitespace().next().unwrap_or("");
+                let val_str = v
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .replace(['D', 'd'], "e");
                 match key.as_str() {
                     "aexp" => aexp = val_str.parse::<f64>().ok().filter(|x| x.is_finite() && *x > 0.0),
                     "h0" => {
@@ -1534,6 +1538,15 @@ fn inspect_simulation_blocking(
     raw_path: &str,
     cache_root: &std::path::Path,
 ) -> Result<SimulationInspectResponse, String> {
+    let roots = crate::security::allowed_data_roots(Some(cache_root), true);
+    inspect_simulation_blocking_with_roots(raw_path, cache_root, &roots)
+}
+
+fn inspect_simulation_blocking_with_roots(
+    raw_path: &str,
+    cache_root: &std::path::Path,
+    allowed_roots: &[PathBuf],
+) -> Result<SimulationInspectResponse, String> {
     let t0 = Instant::now();
     let trimmed = raw_path.trim();
     if trimmed.is_empty() {
@@ -1541,12 +1554,12 @@ fn inspect_simulation_blocking(
     }
     let path = match crate::tng_api::resolve_logical_tng_cutout_path(cache_root, trimmed) {
         Some(p) => p,
-        None => {
-            let roots = crate::security::allowed_data_roots(Some(cache_root), true);
-            crate::security::validate_confined_local_path(trimmed, &roots, true)?
-        }
+        None => crate::security::validate_confined_local_path(trimmed, allowed_roots, true)?,
     };
     let mut manifest = inspect_path_fast(&path).map_err(|e| e.to_string())?;
+    if manifest.format == FileFormat::AmrYt {
+        crate::security::confine_amr_targets(&path, allowed_roots)?;
+    }
 
     let mut hubble: Option<f64> = None;
     let mut is_cutout = false;
@@ -1933,6 +1946,17 @@ fn open_simulation_blocking(
     subvolume: SubvolumeFilter,
     bbox: Option<[f64; 6]>,
 ) -> Result<SimulationOpenResponse, String> {
+    let roots = crate::security::allowed_data_roots(Some(state.cache.root()), true);
+    open_simulation_blocking_with_roots(state, target, subvolume, bbox, &roots)
+}
+
+fn open_simulation_blocking_with_roots(
+    state: &AppState,
+    target: String,
+    subvolume: SubvolumeFilter,
+    bbox: Option<[f64; 6]>,
+    allowed_roots: &[PathBuf],
+) -> Result<SimulationOpenResponse, String> {
     let clean = target.trim().to_string();
     if clean.is_empty() {
         return Err("Missing 'path' parameter".to_string());
@@ -1993,12 +2017,12 @@ fn open_simulation_blocking(
     //     otherwise confining local paths to allowed data roots and rejecting traversal/leading '-')
     let path = match crate::tng_api::resolve_logical_tng_cutout_path(state.cache.root(), &clean) {
         Some(p) => p,
-        None => {
-            let roots = crate::security::allowed_data_roots(Some(state.cache.root()), true);
-            crate::security::validate_confined_local_path(&clean, &roots, true)?
-        }
+        None => crate::security::validate_confined_local_path(&clean, allowed_roots, true)?,
     };
     let shard_set = resolve_snapshot_shards(&path).map_err(|e| e.to_string())?;
+    if shard_set.format == FileFormat::AmrYt {
+        crate::security::confine_amr_targets(&path, allowed_roots)?;
+    }
     // Checked here, not only in load_hdf5_subvolume, because the bbox path goes to the bridge.
     if let Some(reason) = shard_set.incomplete_reason() {
         return Err(reason);
@@ -3219,6 +3243,95 @@ if "--inspect-daemon" in sys.argv:
         );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_ramses_inspect_fortran_d_exponents_and_inner_symlink_confinement() {
+        let base = crate::test_temp::unique_test_dir("cgs-ramses-inspect-d");
+        let _ = std::fs::remove_dir_all(&base);
+        let allowed = base.join("allowed");
+        let outside = base.join("outside");
+        let out_dir = allowed.join("output_00080");
+        let cache_dir = allowed.join("cache");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let allowed_c = std::fs::canonicalize(&allowed).unwrap();
+        let roots = vec![allowed_c.clone()];
+
+        let info_path = out_dir.join("info_00080.txt");
+        let unit_l_cm = 100.0 * cgs_core::universal_import::KPC_CM;
+        let unit_l_d = format!("{unit_l_cm:.15e}").replace('e', "D");
+        std::fs::write(
+            &info_path,
+            format!(
+                "ncpu        =            1\n\
+                 ndim        =            3\n\
+                 levelmin    =            6\n\
+                 levelmax    =           12\n\
+                 boxlen      =  1.000000000000000D+00\n\
+                 time        =  1.500000000000000d+01\n\
+                 aexp        =  5.000000000000000D-01\n\
+                 H0          =  7.000000000000000d+01\n\
+                 unit_l      =  {unit_l_d}\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(out_dir.join("amr_00080.out00001"), b"dummy").unwrap();
+        std::fs::write(out_dir.join("hydro_00080.out00001"), b"dummy").unwrap();
+
+        let resp = inspect_simulation_blocking_with_roots(
+            out_dir.to_str().unwrap(),
+            &cache_dir,
+            &roots,
+        )
+        .expect("Fortran D/d exponents must parse in populate_amr_text_inspect");
+        assert!((resp.manifest.redshift.unwrap() - 1.0).abs() < 1e-6);
+        assert!((resp.hubble.unwrap() - 0.7).abs() < 1e-6);
+        assert!((resp.manifest.box_size_kpc.unwrap() - 100.0).abs() < 1e-3);
+        assert!((resp.time_code.unwrap() - 15.0).abs() < 1e-6);
+
+        // Symlinked hydro_file_descriptor.txt escaping allowed_roots must be rejected before reading.
+        std::fs::write(outside.join("secret_desc.txt"), "variable # 1: secret_col\n").unwrap();
+        std::os::unix::fs::symlink(
+            outside.join("secret_desc.txt"),
+            out_dir.join("hydro_file_descriptor.txt"),
+        )
+        .unwrap();
+        let err_inspect = inspect_simulation_blocking_with_roots(
+            out_dir.to_str().unwrap(),
+            &cache_dir,
+            &roots,
+        )
+        .unwrap_err();
+        assert!(err_inspect.contains("outside allowed data roots"), "{err_inspect}");
+
+        let state = AppState::new(allowed_c.join("ui"), cache_dir.clone());
+        let err_open = open_simulation_blocking_with_roots(
+            &state,
+            out_dir.to_string_lossy().into_owned(),
+            SubvolumeFilter::default(),
+            None,
+            &roots,
+        )
+        .unwrap_err();
+        assert!(err_open.contains("outside allowed data roots"), "{err_open}");
+
+        // Symlinked info_00080.txt pointing outside allowed_roots must also be rejected.
+        std::fs::remove_file(out_dir.join("hydro_file_descriptor.txt")).unwrap();
+        std::fs::remove_file(&info_path).unwrap();
+        std::fs::write(outside.join("outside_info.txt"), "ncpu = 1\n").unwrap();
+        std::os::unix::fs::symlink(outside.join("outside_info.txt"), &info_path).unwrap();
+        let err_info = inspect_simulation_blocking_with_roots(
+            out_dir.to_str().unwrap(),
+            &cache_dir,
+            &roots,
+        )
+        .unwrap_err();
+        assert!(err_info.contains("outside allowed data roots"), "{err_info}");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]

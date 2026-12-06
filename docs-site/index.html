@@ -684,7 +684,7 @@ annulus(150.1191,2.2058,15",25") # color=yellow text={Background}
             Every toolkit implements a uniform HTTP contract (<code>GET /api/toolkits/&lt;slug&gt;/status</code> and
             <code>POST /api/toolkits/&lt;slug&gt;/run</code>). Run computes with the pure-Rust kernel in <code>cgs-core</code>
             and reports it in <code>engine_used</code> (and <code>engine_mode</code> where applicable). Each run also returns
-            a reproducible upstream script; <code>pyneb</code>, <code>rbcodes</code>, <code>lenstronomy</code>,
+            a reproducible upstream script; <code>camb-class</code>, <code>pyneb</code>, <code>rbcodes</code>, <code>lenstronomy</code>,
             <code>ppxf</code>, <code>radex</code>, <code>phoebe</code>, <code>pyigm</code>, <code>colossus</code>,
             <code>grizli</code>, and <code>rebound</code> can hand the run itself to the upstream package on
             <code>POST /api/toolkits/&lt;slug&gt;/run</code>. The Upstream workbenches call an installed package where
