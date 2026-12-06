@@ -238,8 +238,9 @@ pub async fn pty_ws_handler(
             return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({ "error": err }))).into_response()
         }
     };
+    let shutdown_rx = state.subscribe_shutdown();
     ws.max_message_size(MAX_PTY_FRAME_BYTES)
-        .on_upgrade(move |socket| run_pty_socket(socket, shell, reader, slot))
+        .on_upgrade(move |socket| run_pty_socket(socket, shell, reader, slot, shutdown_rx))
 }
 
 /// Maximum queued stdin frames buffered between the WebSocket and PTY writer thread.
@@ -252,7 +253,17 @@ fn enqueue_pty_input(
     tx.try_send(bytes)
 }
 
-async fn run_pty_socket(mut socket: WebSocket, shell: PtyShell, mut reader: Box<dyn Read + Send>, _slot: PtySlot) {
+async fn run_pty_socket(
+    mut socket: WebSocket,
+    shell: PtyShell,
+    mut reader: Box<dyn Read + Send>,
+    _slot: PtySlot,
+    mut shutdown_rx: tokio::sync::watch::Receiver<bool>,
+) {
+    if *shutdown_rx.borrow() {
+        let _ = tokio::task::spawn_blocking(move || drop(shell)).await;
+        return;
+    }
     let writer = match shell.master.take_writer() {
         Ok(w) => w,
         Err(_) => return,
@@ -286,6 +297,14 @@ async fn run_pty_socket(mut socket: WebSocket, shell: PtyShell, mut reader: Box<
 
     loop {
         tokio::select! {
+            _ = AppState::wait_for_shutdown(&mut shutdown_rx) => {
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_millis(250),
+                    socket.send(Message::Close(None)),
+                )
+                .await;
+                break;
+            }
             out = out_rx.recv() => match out {
                 Some(bytes) => {
                     if socket.send(Message::Binary(bytes.into())).await.is_err() {

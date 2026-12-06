@@ -8,6 +8,7 @@ import {
   externalHttpsUrl,
   getApiBase,
   getDesktopAuthToken,
+  getDesktopBackendError,
   initDesktopBackend,
   installDesktopLinkRouting,
   toServerAssetUrl,
@@ -92,6 +93,36 @@ describe('Tauri desktop dynamic port & token discovery', () => {
     assert.equal(calls.length, 2);
     assert.equal(calls[0].auth, 'Bearer deadbeefcafebabe');
     assert.equal(calls[1].auth, null);
+  });
+
+  it('initDesktopBackend rejection does not leave API_BASE pointing at http://127.0.0.1:8790 and records startup error', async () => {
+    (globalThis as Record<string, unknown>).window = {
+      location: {
+        href: 'tauri://localhost/',
+        protocol: 'tauri:',
+        hostname: 'localhost',
+        host: 'localhost',
+        origin: 'tauri://localhost',
+        search: '',
+      },
+      localStorage: { getItem: () => null },
+      __TAURI__: {
+        core: {
+          invoke: async (cmd: string) => {
+            assert.equal(cmd, 'get_embedded_server_config');
+            throw new Error('failed to bind embedded server on 127.0.0.1:0');
+          },
+        },
+      },
+    };
+
+    const cfg = await initDesktopBackend();
+    assert.equal(cfg, null);
+    assert.equal(API_BASE, '');
+    assert.equal(getApiBase(), '');
+    assert.notEqual(getApiBase(), 'http://127.0.0.1:8790');
+    assert.equal(getDesktopAuthToken(), '');
+    assert.match(getDesktopBackendError() ?? '', /failed to bind embedded server/);
   });
 
   it('portals/unified3d/index.html and cgs-hf-cache.js forward Bearer token on same-origin /api/* without leaking to external hosts', async () => {
