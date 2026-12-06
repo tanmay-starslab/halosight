@@ -18,6 +18,7 @@ function ensureSpectraInspectorStyles(): Promise<boolean> {
   return spectraInspectorCssPromise;
 }
 import { consumeEscapeEvent, hasOpenModalOverlay } from '../lib/modalOverlayGuard';
+import { isTrustedViewportRayMessage } from '../lib/mainLifecycleGuards';
 import {
   API_BASE,
   castLocalSimulationSurvey,
@@ -563,6 +564,8 @@ export interface SpectraPaneOptions {
   deferInitialCast?: boolean;
   /** Effective LSF label and the frame-toggle reason (null when it applies), for the status bar. */
   onControlStatus?: (s: { lsfLabel: string; frameReason: string | null }) => void;
+  /** Optional verifier ensuring `postMessage` events originate from the active 3D viewport iframe. */
+  isTrustedViewportMessage?: (ev: MessageEvent) => boolean;
 }
 
 interface GridLayout {
@@ -1444,6 +1447,7 @@ export class SpectraPane {
   private externalSalsaMode: 'spectra_only' | 'cutout_and_spectra' | null = null;
   private lastControlStatus: { lsfLabel: string; frameReason: string | null } | null = null;
   private onControlStatus?: SpectraPaneOptions['onControlStatus'];
+  private isTrustedViewportMessage?: SpectraPaneOptions['isTrustedViewportMessage'];
   private lastProvenanceCapsule: SightlineProvenanceCapsule | null = null;
   private lastServerSource: string | null = null;
   private lastServerSynthetic = false;
@@ -1544,6 +1548,7 @@ export class SpectraPane {
     this.onOpenExplainer = opts?.onOpenExplainer;
     this.onClearSalsaSightlines = opts?.onClearSalsaSightlines;
     this.onControlStatus = opts?.onControlStatus;
+    this.isTrustedViewportMessage = opts?.isTrustedViewportMessage;
     this.el = document.createElement('div');
     this.el.className = 'spectra-root';
     this.onWindowMessageBound = (ev: MessageEvent) => this.handleWindowMessage(ev);
@@ -2695,6 +2700,14 @@ export class SpectraPane {
   private handleWindowMessage(ev: MessageEvent): void {
     const msg = ev.data;
     if (!msg || typeof msg !== 'object' || msg.type !== 'cgs-ray-selected') return;
+    if (
+      !isTrustedViewportRayMessage(ev, {
+        isTrustedViewportMessage: this.isTrustedViewportMessage,
+        apiBase: API_BASE,
+      })
+    ) {
+      return;
+    }
 
     const rawSid =
       typeof msg.sid === 'string' && msg.sid.trim().length > 0

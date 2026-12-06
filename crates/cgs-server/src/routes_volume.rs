@@ -252,13 +252,36 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
             .into_response();
     };
 
+    let stretch_mode = req
+        .stretch
+        .as_deref()
+        .and_then(StretchMode::from_name)
+        .unwrap_or(StretchMode::Manifest);
+    let requested_res = req.resolution.clamp(16, 256);
+
     // Optional remote HF volume fetch when explicitly requested.
-    // Hosted HF cubes use fast deposition and are precomputed with CLOUDY c17.03 / FG11,
-    // so only serve them when the requested model matches (or for non-ion fields).
+    // Hosted HF cubes are precomputed LE f32 cubes with fast deposition, manifest stretch,
+    // default full-box halo-centered geometry (center [0,0,0], default half_width/box_size/redshift),
+    // and CLOUDY c17.03 / FG11 for ion fields. Bypassing any of these parameters falls back to local voxelization.
     let hosted_cube_matches_model =
         !matches!(field, VolumeField::Ion(_)) || model == IonizationModel::Cloudy17Fg11;
-    if req.remote_hf.unwrap_or(false) && deposition == Deposition::Fast && hosted_cube_matches_model {
-        if let Some(oid) = req.object_id.as_deref().filter(|s| !s.trim().is_empty()) {
+    let is_default_geometry = req.center_kpc.iter().all(|v| v.abs() <= 1e-9)
+        && req.half_width_kpc.is_none()
+        && req.box_size.is_none()
+        && req.redshift.is_none();
+    if req.remote_hf.unwrap_or(false)
+        && deposition == Deposition::Fast
+        && hosted_cube_matches_model
+        && encoding == "f32"
+        && stretch_mode == StretchMode::Manifest
+        && is_default_geometry
+    {
+        if let Some(oid) = req
+            .object_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.contains('/') && !s.contains('\\') && !s.contains(".."))
+        {
             let rel = format!("volumes/{oid}_{}.bin", req.field);
             if let Some(bytes) = try_fetch_remote_hf_bytes(
                 &state,
@@ -268,17 +291,92 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
             )
             .await
             {
-                let mut headers = HeaderMap::new();
-                headers.insert(
-                    header::CONTENT_TYPE,
-                    HeaderValue::from_static("application/octet-stream"),
-                );
-                headers.insert("x-cgs-source", HeaderValue::from_static("hf-remote"));
-                headers.insert(
-                    "x-cgs-ionization-model",
-                    HeaderValue::from_static(IonizationModel::Cloudy17Fg11.id()),
-                );
-                return (StatusCode::OK, headers, bytes).into_response();
+                let expected_bytes = requested_res
+                    .checked_mul(requested_res)
+                    .and_then(|n2| n2.checked_mul(requested_res))
+                    .and_then(|n3| n3.checked_mul(4));
+                if expected_bytes == Some(bytes.len()) {
+                    let mut min_val = f32::INFINITY;
+                    let mut max_val = f32::NEG_INFINITY;
+                    for &chunk in bytes.as_chunks::<4>().0 {
+                        let v = f32::from_le_bytes(chunk);
+                        if v.is_finite() {
+                            if v < min_val {
+                                min_val = v;
+                            }
+                            if v > max_val {
+                                max_val = v;
+                            }
+                        }
+                    }
+                    if !min_val.is_finite() || !max_val.is_finite() {
+                        min_val = 0.0;
+                        max_val = 1.0;
+                    }
+                    let inferred_scale = req
+                        .scale
+                        .as_deref()
+                        .map(|s| s.trim().to_ascii_uppercase())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| {
+                            let low = oid.to_ascii_lowercase();
+                            if low.starts_with("ism") {
+                                "ISM".to_string()
+                            } else if low.starts_with("icm") || low.contains("cluster") {
+                                "ICM".to_string()
+                            } else if low.starts_with("igm") || low.contains("web") {
+                                "IGM".to_string()
+                            } else {
+                                "CGM".to_string()
+                            }
+                        });
+                    let box_size_kpc = match inferred_scale.as_str() {
+                        "ISM" => 1.0_f64,
+                        "ICM" => 3600.0_f64,
+                        "IGM" => 25_000.0_f64,
+                        _ => 550.0_f64,
+                    };
+
+                    let mut headers = HeaderMap::new();
+                    headers.insert(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/octet-stream"),
+                    );
+                    headers.insert("x-cgs-dtype", HeaderValue::from_static("f32"));
+                    headers.insert("x-cgs-stretch", HeaderValue::from_static("manifest"));
+                    headers.insert("x-cgs-deposition", HeaderValue::from_static("fast"));
+                    headers.insert("x-cgs-source", HeaderValue::from_static("hf-remote"));
+                    insert_ionization_headers(&mut headers, IonizationModel::Cloudy17Fg11, "cloudy_table");
+                    let _ = HeaderValue::from_str(&requested_res.to_string())
+                        .map(|v| headers.insert("x-cgs-resolution", v));
+                    let _ = HeaderValue::from_str(&min_val.to_string())
+                        .map(|v| headers.insert("x-cgs-min", v));
+                    let _ = HeaderValue::from_str(&max_val.to_string())
+                        .map(|v| headers.insert("x-cgs-max", v));
+                    let _ = HeaderValue::from_str(&format!("{min_val:.6}"))
+                        .map(|v| headers.insert("x-cgs-z1", v));
+                    let _ = HeaderValue::from_str(&format!("{max_val:.6}"))
+                        .map(|v| headers.insert("x-cgs-z2", v));
+                    let _ = HeaderValue::from_str(field.units())
+                        .map(|v| headers.insert("x-cgs-units", v));
+                    let _ = HeaderValue::from_str(&format!("{box_size_kpc:.6}"))
+                        .map(|v| headers.insert("x-cgs-box-size-kpc", v));
+                    let _ = HeaderValue::from_str(oid)
+                        .map(|v| headers.insert("x-cgs-object-id", v));
+                    if let Some(sc) = req.scale.as_deref().filter(|s| !s.trim().is_empty()) {
+                        let _ = HeaderValue::from_str(sc.trim())
+                            .map(|v| headers.insert("x-cgs-scale", v));
+                    }
+                    if let Some(spec) = field.emission_line_spec() {
+                        let _ = HeaderValue::from_str(spec.id)
+                            .map(|v| headers.insert("x-cgs-line-id", v));
+                        let _ = HeaderValue::from_str(&spec.sb_min.to_string())
+                            .map(|v| headers.insert("x-cgs-sb-min", v));
+                        let _ = HeaderValue::from_str(&spec.sb_max.to_string())
+                            .map(|v| headers.insert("x-cgs-sb-max", v));
+                    }
+                    return (StatusCode::OK, headers, bytes).into_response();
+                }
             }
         }
     }
@@ -308,17 +406,12 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
     let vreq = VolumeRequest {
         center_kpc: req.center_kpc,
         half_width_kpc,
-        resolution: req.resolution.clamp(16, 256),
+        resolution: requested_res,
         field,
         redshift: req.redshift,
         model,
     };
     let hi_source = loaded.snapshot.hi_source();
-    let stretch_mode = req
-        .stretch
-        .as_deref()
-        .and_then(StretchMode::from_name)
-        .unwrap_or(StretchMode::Manifest);
     let counters = state.counters.clone();
 
     let permit = match try_acquire_volume_permit(&state) {
@@ -2307,5 +2400,134 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp_ok.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn remote_hf_shortcut_respects_encoding_geometry_resolution_and_emits_headers() {
+        let dir = crate::test_temp::TestTempDir::new("cgs-r13-remote-hf");
+        let state = AppState::new("ui/dist", dir.path());
+
+        // Pre-populate cached remote HF volume cube (16^3 LE f32) for cgm-488530/nH
+        let cache_path = state
+            .cache
+            .safe_path(cgs_core::atlas::AtlasScale::Cgm, "volumes/cgm-488530_nH.bin")
+            .expect("safe_path for volumes/cgm-488530_nH.bin");
+        std::fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
+        let n = 16usize;
+        let count = n * n * n;
+        let mut raw_bytes = Vec::with_capacity(count * 4);
+        for i in 0..count {
+            let val = -5.5_f32 + (i as f32 / (count - 1) as f32) * 4.5_f32;
+            raw_bytes.extend_from_slice(&val.to_le_bytes());
+        }
+        std::fs::write(&cache_path, &raw_bytes).unwrap();
+
+        let app = build_router(state);
+
+        // 1. Default geometry + f32 + resolution=16 + remote_hf=true serves cached bytes with full x-cgs-* headers
+        let resp_hit = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/volume")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "object_id": "cgm-488530",
+                            "scale": "CGM",
+                            "field": "nH",
+                            "resolution": 16,
+                            "encoding": "f32",
+                            "remote_hf": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_hit.status(), StatusCode::OK);
+        assert_eq!(
+            resp_hit.headers().get("x-cgs-source").and_then(|v| v.to_str().ok()),
+            Some("hf-remote")
+        );
+        assert_eq!(
+            resp_hit.headers().get("x-cgs-dtype").and_then(|v| v.to_str().ok()),
+            Some("f32")
+        );
+        assert_eq!(
+            resp_hit.headers().get("x-cgs-resolution").and_then(|v| v.to_str().ok()),
+            Some("16")
+        );
+        assert!(resp_hit.headers().get("x-cgs-min").is_some());
+        assert!(resp_hit.headers().get("x-cgs-max").is_some());
+        assert!(resp_hit.headers().get("x-cgs-box-size-kpc").is_some());
+        let hit_bytes = resp_hit.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(hit_bytes.as_ref(), raw_bytes.as_slice());
+
+        // 2. encoding: "json" must NOT return raw binary bytes
+        let resp_json = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/volume")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "object_id": "cgm-488530",
+                            "scale": "CGM",
+                            "field": "nH",
+                            "resolution": 16,
+                            "encoding": "json",
+                            "remote_hf": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_json.status(), StatusCode::OK);
+        assert_ne!(
+            resp_json.headers().get("x-cgs-source").and_then(|v| v.to_str().ok()),
+            Some("hf-remote")
+        );
+        let ct = resp_json
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(ct.contains("application/json"), "expected json content-type, got {ct}");
+
+        // 3. Non-default geometry, resolution, redshift, stretch, or u8 encoding bypasses hf-remote shortcut
+        for payload in [
+            serde_json::json!({"object_id":"cgm-488530","scale":"CGM","field":"nH","resolution":16,"encoding":"u8","remote_hf":true}),
+            serde_json::json!({"object_id":"cgm-488530","scale":"CGM","field":"nH","resolution":16,"center_kpc":[10.0,0.0,0.0],"remote_hf":true}),
+            serde_json::json!({"object_id":"cgm-488530","scale":"CGM","field":"nH","resolution":16,"half_width_kpc":50.0,"remote_hf":true}),
+            serde_json::json!({"object_id":"cgm-488530","scale":"CGM","field":"nH","resolution":16,"redshift":0.5,"remote_hf":true}),
+            serde_json::json!({"object_id":"cgm-488530","scale":"CGM","field":"nH","resolution":32,"remote_hf":true}),
+            serde_json::json!({"object_id":"cgm-488530","scale":"CGM","field":"nH","resolution":16,"stretch":"zscale","remote_hf":true}),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/volume")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(payload.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "payload={payload}");
+            assert_ne!(
+                resp.headers().get("x-cgs-source").and_then(|v| v.to_str().ok()),
+                Some("hf-remote"),
+                "remote_hf shortcut must not trigger for {payload}"
+            );
+        }
     }
 }

@@ -1806,7 +1806,8 @@ export class FitsWorkspace {
     signal: AbortSignal,
   ): Promise<VolumeCube> {
     const model = store.get().cloudyModel;
-    const cacheKey = isIon2DField(field) ? `${obj.id}:${field}:${model}` : `${obj.id}:${field}`;
+    const cacheKey =
+      !hasHostedVizPack(obj) && isIon2DField(field) ? `${obj.id}:${field}:${model}` : `${obj.id}:${field}`;
     const cached = this.volumeCubeCache.get(cacheKey);
     if (cached) {
       // Refresh LRU insertion order
@@ -1822,7 +1823,7 @@ export class FitsWorkspace {
           object: obj,
           field,
           center: [0, 0, 0],
-          halfExtent: Math.max(1e-3, obj.boxSize * 0.5),
+          halfExtent: Math.max(1e-9, obj.boxSize * 0.5),
           lodLevel: 4,
           model,
           signal,
@@ -1848,20 +1849,23 @@ export class FitsWorkspace {
     signal?: AbortSignal,
   ): Promise<void> {
     const gen = ++this.projGen;
+    const [nx, ny, nz] = cube.dims ?? [cube.dim, cube.dim, cube.dim];
     const dim = cube.dim;
     const kpcScale = unitToKpcFactor(getCanonicalUnit(obj));
     // Geometry of the cube itself: a hosted cube spans its level's half_kpc, not the object's boxSize.
-    const boxKpc = Math.max(1e-3, 2 * cube.halfExtent * kpcScale);
+    const boxKpc = Math.max(1e-9, 2 * cube.halfExtent * kpcScale);
     const halfExtentKpc = boxKpc * 0.5;
-    const voxelKpc = boxKpc / Math.max(1, dim);
+    const maxDim = Math.max(1, nx, ny, nz);
+    const voxelKpc = boxKpc / maxDim;
     const physicalRange: [number, number] = [cube.minVal, cube.maxVal];
-    const sliceIdx = clampSliceIndex(Math.round(this.sliceOffsetFrac * (dim - 1)), dim);
+    const axisDepth = axis === 'xy' ? nz : axis === 'xz' ? ny : nx;
+    const sliceIdx = clampSliceIndex(Math.round(this.sliceOffsetFrac * Math.max(0, axisDepth - 1)), axisDepth);
 
     const mode = this.ytMode;
     let res: Volume2DResult;
     if (mode === 'slice') {
       cancelVolume2DProjection();
-      res = computeVolumeSlice2D(cube.data, dim, dim, dim, axis, sliceIdx, physicalRange);
+      res = computeVolumeSlice2D(cube.data, nx, ny, nz, axis, sliceIdx, physicalRange);
     } else {
       this.projInFlight++;
       this.syncLoading();
@@ -1869,9 +1873,9 @@ export class FitsWorkspace {
         res = await projectVolume2DOffThread(
           [
             cube.data,
-            dim,
-            dim,
-            dim,
+            nx,
+            ny,
+            nz,
             axis,
             mode,
             voxelKpc,

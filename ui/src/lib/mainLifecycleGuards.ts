@@ -144,6 +144,50 @@ export function isTrustedViewportKeydownMessage(
   return true;
 }
 
+/**
+ * Origin and source verification for `cgs-ray-selected` window messages handled by `SpectraPane`.
+ * Delegates to `isTrustedViewportMessage` when wired by `main.ts`, and otherwise verifies
+ * origin + source against the mounted viewport iframe or host origin.
+ */
+export function isTrustedViewportRayMessage(
+  ev: MessageEvent,
+  opts?: {
+    isTrustedViewportMessage?: (ev: MessageEvent) => boolean;
+    documentRef?: Document | null;
+    windowRef?: Window | null;
+    apiBase?: string;
+  },
+): boolean {
+  if (opts?.isTrustedViewportMessage) {
+    return opts.isTrustedViewportMessage(ev);
+  }
+  const win = opts?.windowRef ?? (typeof window !== 'undefined' ? window : null);
+  const doc = opts?.documentRef ?? (typeof document !== 'undefined' ? document : null);
+  const iframe = doc?.querySelector?.<HTMLIFrameElement>('.viewport-iframe, iframe[src*="unified3d"]') ?? null;
+  const hostOrigin = win?.location ? win.location.origin : '';
+  const iframeSrc = iframe?.getAttribute?.('src') ?? iframe?.src;
+  const expectedOrigin = resolveViewportExpectedOrigin(hostOrigin, iframeSrc, opts?.apiBase);
+  const winMsgCtor =
+    (win as (Window & { MessageEvent?: typeof MessageEvent }) | null)?.MessageEvent ??
+    (typeof MessageEvent === 'function' ? MessageEvent : undefined);
+  const isMsgEvent = typeof winMsgCtor === 'function' && ev instanceof winMsgCtor;
+  if (typeof ev.origin === 'string' && ev.origin.length > 0) {
+    if (expectedOrigin && expectedOrigin !== 'null') {
+      if (ev.origin !== expectedOrigin) return false;
+    } else if (ev.origin !== 'null') {
+      return false;
+    }
+  } else if (win && isMsgEvent && expectedOrigin && expectedOrigin !== 'null') {
+    return false;
+  }
+  if (iframe?.contentWindow) {
+    if (ev.source !== iframe.contentWindow) return false;
+  } else if (win && (ev.source === win || (isMsgEvent && !ev.source))) {
+    return false;
+  }
+  return true;
+}
+
 export interface TauriListenerBag {
   disposed: boolean;
   unlisteners: Array<() => void>;
