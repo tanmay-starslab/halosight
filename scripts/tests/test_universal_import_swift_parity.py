@@ -94,3 +94,27 @@ def test_swift_kernel_gamma_matches_universal_import_constants(tmp_path: Path) -
         g = bridge._swift_kernel_gamma(f, warnings.append)
     assert math.isclose(g, math.sqrt(10.0 / 3.0), rel_tol=1e-9)
     assert len(warnings) == 1
+
+
+def test_swift_smoothed_metal_mass_fractions_parttype0_and_parttype4(tmp_path: Path) -> None:
+    """Verify SWIFT SmoothedMetalMassFractions is read in both PartType0 and PartType4."""
+    snap_path = tmp_path / "swift_smoothed_metals.hdf5"
+    _write_swift_hdf5(snap_path, [0.002, 0.002, 0.002], {"Kernel function": "Cubic spline (M4)"})
+    with h5py.File(snap_path, "a") as f:
+        f.create_group("Code").attrs["Code"] = "SWIFT"
+        # Add unsmoothed MetalMassFractions with a distinct value to confirm Smoothed wins.
+        f["PartType0"].create_dataset("MetalMassFractions", data=np.full(3, 0.00127, dtype=np.float32))
+        pt4 = f.create_group("PartType4")
+        pt4.create_dataset("Coordinates", data=np.array([[0.1, 0.0, 0.0], [0.2, 0.0, 0.0], [0.0, 0.1, 0.0]], dtype=np.float32))
+        pt4.create_dataset("Velocities", data=np.zeros((3, 3), dtype=np.float32))
+        pt4.create_dataset("Masses", data=np.full(3, 1.0e-5, dtype=np.float32))
+        pt4.create_dataset("BirthScaleFactors", data=np.full(3, 0.5, dtype=np.float32))
+        pt4.create_dataset("SmoothedMetalMassFractions", data=np.full(3, 0.0127, dtype=np.float32))
+        pt4.create_dataset("MetalMassFractions", data=np.full(3, 0.00127, dtype=np.float32))
+
+    meta, arrays, stars, stats = bridge.load_parttype0_multifile(str(snap_path))
+    assert meta["code_type"] == 13
+    np.testing.assert_allclose(arrays["z_zsun"], 1.0, rtol=1e-6)
+    assert stars is not None
+    np.testing.assert_allclose(stars["metallicity_zsun"], 1.0, rtol=1e-6)
+    assert not any("Metallicity not found" in w for w in stats["unit_warnings"])
