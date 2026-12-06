@@ -26,8 +26,9 @@ use cgs_core::{
     snapshot::GasSnapshot,
     sph_deposit::Deposition,
     xray::{
-        extract_beam_cells, synthesize_xray_microcalorimeter, XrayInstrument, XrayLineComplex,
-        XrayLineMarker, XraySynthesisConfig, KPC3_TO_CM3, MSUN_G, M_P_G, X_HYDROGEN,
+        extract_beam_cells_with_options, synthesize_xray_microcalorimeter, XrayInstrument,
+        XrayLineComplex, XrayLineMarker, XraySynthesisConfig, KPC3_TO_CM3, MSUN_G, M_P_G,
+        X_HYDROGEN,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -277,7 +278,12 @@ pub struct XrayMicrocalorimeterResponse {
     pub beam_ksz_dt_uk: f64,
     pub x_kpc: f64,
     pub y_kpc: f64,
+    /// Effective extraction aperture radius [kpc] (includes any sparse-pixel adaptive expansion).
     pub aperture_kpc: f64,
+    /// Originally requested extraction aperture radius [kpc].
+    pub requested_aperture_kpc: f64,
+    /// Adaptive aperture expansion factor (`1.0`, `2.25`, or `5.0`).
+    pub aperture_expansion_factor: f64,
     pub beam_cells: usize,
     pub elapsed_ms: f64,
 }
@@ -341,7 +347,20 @@ pub async fn projections_map_handler(
         )
             .into_response();
     };
+    let requested_active = req
+        .demo_scale
+        .as_deref()
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("active"));
     let (loaded, source) = resolve_target_snapshot(&state, req.demo_scale.as_deref());
+    if requested_active && source != "active" {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": "No active snapshot loaded; load a snapshot or select a demo halo (icm / cgm)"
+            })),
+        )
+            .into_response();
+    }
     let view = req.view.clone();
     let half_req = req.half_extent_kpc;
     let right = req.right;
@@ -703,7 +722,20 @@ pub async fn xray_microcalorimeter_handler(
         _ => XrayLineComplex::FeXXV,
     };
 
+    let requested_active = req
+        .demo_scale
+        .as_deref()
+        .is_some_and(|s| s.trim().eq_ignore_ascii_case("active"));
     let (loaded, source) = resolve_target_snapshot(&state, req.demo_scale.as_deref());
+    if requested_active && source != "active" {
+        return (
+            StatusCode::CONFLICT,
+            Json(serde_json::json!({
+                "error": "No active snapshot loaded; load a snapshot or select a demo halo (icm / cgm)"
+            })),
+        )
+            .into_response();
+    }
     let x_kpc = req.x_kpc.filter(|v| v.is_finite()).unwrap_or(0.0);
     let y_kpc = req.y_kpc.filter(|v| v.is_finite()).unwrap_or(0.0);
     let view = req.view.clone();
@@ -718,7 +750,7 @@ pub async fn xray_microcalorimeter_handler(
             .filter(|a| a.is_finite() && *a > 0.0)
             .unwrap_or_else(|| (half_extent * 0.07).max(5.0));
 
-        let cells = extract_beam_cells(
+        let extraction = extract_beam_cells_with_options(
             snap,
             camera.right,
             camera.up,
@@ -726,6 +758,8 @@ pub async fn xray_microcalorimeter_handler(
             x_kpc,
             y_kpc,
             aperture_kpc,
+            Some(half_extent),
+            Some(line_complex),
         );
         let cfg = XraySynthesisConfig {
             instrument,
@@ -733,7 +767,7 @@ pub async fn xray_microcalorimeter_handler(
             redshift: snap.meta.redshift.max(0.0),
             num_bins: 640,
         };
-        let spec = synthesize_xray_microcalorimeter(&cells, &cfg);
+        let spec = synthesize_xray_microcalorimeter(&extraction.cells, &cfg);
 
         // Exact SALSA Voronoi sightline through the beam center for multi-messenger readouts
         let center = snap.effective_center_kpc();
@@ -785,7 +819,9 @@ pub async fn xray_microcalorimeter_handler(
             beam_ksz_dt_uk: mm.ksz_dt_uk,
             x_kpc,
             y_kpc,
-            aperture_kpc,
+            aperture_kpc: extraction.effective_aperture_kpc,
+            requested_aperture_kpc: extraction.requested_aperture_kpc,
+            aperture_expansion_factor: extraction.expansion_factor,
             beam_cells: spec.beam_cells,
             elapsed_ms: spec.elapsed_ms,
         }
@@ -1016,6 +1052,115 @@ mod tests {
         assert!(json["beam_dm_pc_cm3"].as_f64().unwrap() > 10.0);
         assert!(json["beam_compton_y"].as_f64().unwrap() > 0.0);
         assert!(json["recovered_sigma_turb_kms"].as_f64().unwrap() > 100.0);
+        assert!(json["requested_aperture_kpc"].as_f64().unwrap() > 0.0);
+        assert!(json["aperture_expansion_factor"].as_f64().unwrap() >= 1.0);
+    }
+
+    #[tokio::test]
+    async fn test_api_xray_microcalorimeter_validation_active_conflict_and_multi_instrument() {
+        // 1. 400 Bad Request on invalid instrument or line complex
+        let bad_inst = test_router()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/xray/microcalorimeter")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "instrument": "invalid_scope",
+                            "demo_scale": "icm"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_inst.status(), StatusCode::BAD_REQUEST);
+
+        let bad_line = test_router()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/xray/microcalorimeter")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "line_complex": "NeX",
+                            "demo_scale": "icm"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_line.status(), StatusCode::BAD_REQUEST);
+
+        // 2. 409 Conflict when demo_scale == "active" with no loaded snapshot (no silent demo fallback)
+        let active_missing = test_router()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/xray/microcalorimeter")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "instrument": "xrism_resolve",
+                            "line_complex": "FeXXV",
+                            "demo_scale": "active"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(active_missing.status(), StatusCode::CONFLICT);
+
+        // 3. Multi-instrument & multi-complex contract + sparse outer aperture expansion reporting
+        for (inst, line, scale) in [
+            ("athena_xifu", "OVII", "cgm"),
+            ("lem", "OVIII", "cgm"),
+            ("erosita", "FeXVII", "cgm"),
+            ("chandra_acis", "FeXXVI", "icm"),
+        ] {
+            let resp = test_router()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/xray/microcalorimeter")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "instrument": inst,
+                                "line_complex": line,
+                                "demo_scale": scale,
+                                "x_kpc": 0.0,
+                                "y_kpc": 0.0,
+                                "aperture_kpc": 0.5
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "failed for {inst}/{line}");
+            let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+            let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(json["instrument"], inst);
+            assert_eq!(json["line_complex"], line);
+            let req_ap = json["requested_aperture_kpc"].as_f64().unwrap();
+            let eff_ap = json["aperture_kpc"].as_f64().unwrap();
+            let exp_fac = json["aperture_expansion_factor"].as_f64().unwrap();
+            assert!((req_ap - 0.5).abs() < 1e-6);
+            assert!(
+                (eff_ap - req_ap * exp_fac).abs() < 1e-6,
+                "effective_aperture_kpc ({eff_ap}) must equal requested ({req_ap}) * expansion ({exp_fac})"
+            );
+            assert!(json["flux"].as_array().unwrap().iter().all(|v| v.is_number()));
+        }
     }
 
     #[tokio::test]

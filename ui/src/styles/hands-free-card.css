@@ -3,8 +3,9 @@
 /* ===== Wave 88A: Calm Graphite Floating Hands-Free Control Card & Sensitivity Slider ===== */
 .cgs-hf-card {
   position: absolute;
-  top: 12px;
-  right: 12px;
+  bottom: 52px;
+  left: 50%;
+  transform: translateX(-50%);
   z-index: 22;
   width: min(268px, calc(100% - 24px));
   padding: 10px 12px;
@@ -21,6 +22,11 @@
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+[data-ui-mode='explorer'] .cgs-hf-card {
+  top: 76px;
+  bottom: auto;
 }
 
 .cgs-hf-card[hidden] {

@@ -132,24 +132,26 @@ def _json_dumps_strict(obj: Any, **kwargs: Any) -> str:
     return json.dumps(obj, allow_nan=False, **kwargs)
 
 
-def validate_base_url(raw_url: str) -> str:
-    """Validate that a CGS URL uses http:// or https:// with a non-empty host."""
+def validate_base_url(raw_url: str, *, allow_query: bool = True) -> str:
+    """Validate that a CGS URL uses http:// or https:// with a clean host and valid port."""
     if not isinstance(raw_url, str):
         raise ValueError(f"Invalid CGS_URL {raw_url!r}: expected a string")
-    if "\r" in raw_url or "\n" in raw_url or any(ord(ch) < 32 for ch in raw_url):
-        raise ValueError("Invalid CGS_URL: control characters are not permitted")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in raw_url):
+        raise ValueError("Invalid CGS_URL: control characters are not allowed")
     cleaned = raw_url.strip()
     parsed = urllib.parse.urlsplit(cleaned)
     if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc or not parsed.hostname:
         raise ValueError(
             f"Invalid CGS_URL '{raw_url}': only http:// and https:// URLs with a host are allowed"
         )
-    if parsed.username is not None or parsed.password is not None:
-        raise ValueError("Invalid CGS_URL: embedded credentials are not permitted")
+    if parsed.username is not None or parsed.password is not None or "@" in parsed.netloc:
+        raise ValueError("Invalid CGS_URL: embedded credentials (userinfo) are not allowed")
+    if parsed.fragment or (not allow_query and parsed.query):
+        raise ValueError("Invalid CGS_URL: query strings and fragments are not allowed")
     try:
         port = parsed.port
     except ValueError as exc:
-        raise ValueError(f"Invalid CGS_URL port: {exc}") from exc
+        raise ValueError(f"Invalid port in CGS_URL '{raw_url}': {exc}") from exc
     if port is not None and not (1 <= port <= 65535):
-        raise ValueError(f"Invalid CGS_URL port {port}: must be in 1..65535")
+        raise ValueError(f"Invalid port {port} in CGS_URL '{raw_url}': must be in 1..=65535")
     return cleaned.rstrip("/")
