@@ -7,9 +7,9 @@
 //     galaxy/simulation stamp, and wrapped Computer Modern caption block below the figure
 //   - Exact 8-frame sub-pixel accumulated high-DPI render (default 400 dpi at 7.1 in double-column width)
 //   - Zero-dependency vector PDF 1.4 generator (with PNG pHYs 400 dpi metadata on PNGs) + Copy LaTeX figure snippet.
-import {lut} from "./colormaps.js?v=20261124c";
-import {buildTF, TF_W, TF_H} from "./tf.js?v=20261124c";
-import {CM_GLYPHS} from "./cm_font.js?v=20261124c";
+import {lut} from "./colormaps.js";
+import {buildTF, TF_W, TF_H} from "./tf.js";
+import {CM_GLYPHS} from "./cm_font.js";
 
 const BG_HEX = "#05070b";
 const BG_RGB = [5, 7, 11];
@@ -409,15 +409,19 @@ export function sceneMeta(viewer) {
   const galId = (typeof app?.galaxy === "function" ? app.galaxy() : null) ?? g.subhalo_id ?? g.id ?? "galaxy";
   const gixList = cfg.galaxies?.list || [];
   const gixEntry = gixList.find(e => String(e?.id) === String(galId)) || null;
-  const simRaw = String(gixEntry?.sim || g.sim || (/^m\d|^Romeo|^Juliet|^Romulus|^Remus|^Thelma|^Louise/i.test(String(galId)) ? "FIRE-2" : /^simba\d+_/i.test(String(galId)) ? "SIMBA" : /^agora_/i.test(String(galId)) ? "AGORA" : /^camels_/i.test(String(galId)) ? "CAMELS" : "TNG50-1"));
+  const simRaw = String(gixEntry?.sim || g.sim || (/^m\d|^Romeo|^Juliet|^Romulus|^Remus|^Thelma|^Louise/i.test(String(galId)) ? "FIRE-2" : /^simba\d+_/i.test(String(galId)) ? "SIMBA" : /^(?:Au(?:\d+|L\d+|D\d+)(?:_L\d+)?|auriga_)/i.test(String(galId)) ? "Auriga" : /^tng100_/i.test(String(galId)) ? "TNG100-1" : /^tng300_/i.test(String(galId)) ? "TNG300-1" : /^illustris1?_/i.test(String(galId)) ? "Illustris-1" : /^agora_/i.test(String(galId)) ? "AGORA" : /^camels_/i.test(String(galId)) ? "CAMELS" : "TNG50-1"));
   const isFire = /fire/i.test(simRaw);
   const isSimba = /simba/i.test(simRaw) && !/camels/i.test(simRaw);
+  const isAuriga = /auriga/i.test(simRaw);
+  const isTng100 = /tng100/i.test(simRaw);
+  const isTng300 = /tng300/i.test(simRaw);
+  const isIllustris = /illustris/i.test(simRaw) && !/tng|camels/i.test(simRaw);
   const isAgora = /agora/i.test(simRaw);
   const isCamels = /camels|eagle|astrid/i.test(simRaw);
-  const prefix = isFire ? "fire2" : isSimba ? "simba" : isAgora ? "agora" : isCamels ? "camels" : "tng50";
-  const noun = (isFire || isAgora || isCamels) ? "Halo" : isSimba ? "Galaxy" : "Subhalo";
+  const prefix = isFire ? "fire2" : isSimba ? "simba" : isAuriga ? "auriga" : isTng100 ? "tng100" : isTng300 ? "tng300" : isIllustris ? "illustris" : isAgora ? "agora" : isCamels ? "camels" : "tng50";
+  const noun = (isFire || isAuriga || isAgora || isCamels) ? "Halo" : isSimba ? "Galaxy" : "Subhalo";
   const nounLower = noun.toLowerCase();
-  const snapshot = g.snapshot ?? g.snap ?? gixEntry?.snapshot ?? (isFire ? 600 : isSimba ? 151 : isAgora ? 336 : isCamels ? 90 : 99);
+  const snapshot = g.snapshot ?? g.snap ?? gixEntry?.snapshot ?? (isFire ? 600 : isSimba ? 151 : isAuriga ? 127 : isIllustris ? 135 : isAgora ? 336 : isCamels ? 90 : 99);
   const z = g.redshift ?? gixEntry?.redshift ?? 0;
   const species = viewer.species || snap.species || "nH";
   const mode = viewer.mode || snap.mode || "integral";
@@ -479,7 +483,7 @@ export function buildDeepLink(viewer) {
   return `${loc.origin || ""}${loc.pathname || "/tng50/"}${q ? "?" + q : ""}${hash.includes("tab=3d") ? hash : (hash ? hash + "&tab=3d" : "#tab=3d")}`;
 }
 
-export function getFieldTexInfo(species, mode, weight = "nH", emisLine = "OVIII_18.97") {
+export function getFieldTexInfo(species, mode, weight = "nH", emisLine = "Ha_6563") {
   const integ = mode === "integral", emis = mode === "emission";
   const wTex = weight === "nH" ? "n_{\\mathrm{H}}" : `n_{\\mathrm{${ION_TEX[weight] || weight}}}`;
   const isVel = ["vlos", "vr", "vphi", "vmag", "sigmalos"].includes(species);
@@ -493,7 +497,7 @@ export function getFieldTexInfo(species, mode, weight = "nH", emisLine = "OVIII_
       "OVII_21.6": "\\mathrm{O\\,VII}\\ 21.6\\,\\mathrm{\\AA}", "OVIII_18.97": "\\mathrm{O\\,VIII}\\ 18.97\\,\\mathrm{\\AA}",
       "FeXXV_1.85": "\\mathrm{Fe\\,XXV}\\ 1.85\\,\\mathrm{\\AA}",
     };
-    const lt = LINE_TEX[emisLine] || "\\mathrm{O\\,VIII}\\ 18.97\\,\\mathrm{\\AA}";
+    const lt = LINE_TEX[emisLine] || "\\mathrm{H}\\alpha\\ 6563\\,\\mathrm{\\AA}";
     return {
       math: `$${lt}\\ \\log_{10}\\,\\mathrm{SB}\\ [\\mathrm{erg\\,s^{-1}\\,cm^{-2}\\,arcsec^{-2}}]$`,
       desc: `CLOUDY c17.03 $${lt}$ line emission surface brightness $\\log_{10}\\,\\mathrm{SB}$`,
@@ -516,16 +520,16 @@ export function getFieldTexInfo(species, mode, weight = "nH", emisLine = "OVIII_
       : {math: "$\\log_{10} Z\\ [\\mathrm{Z}_{\\odot}]$", desc: "gas metallicity $\\log_{10} Z$", unitTex: "\\mathrm{Z}_{\\odot}"};
   }
   const DER_MAP = {
-    Pth: ["P_{\\mathrm{th}}/k_{\\mathrm{B}}", "ICM thermal pressure", "\\mathrm{K\\,cm^{-3}}"],
-    K: ["K", "ICM adiabatic entropy", "\\mathrm{keV\\,cm^{2}}"],
-    EM: ["n_{\\mathrm{H}}^2 T^{1/2}", "X-ray bremsstrahlung emission measure", "\\mathrm{cm^{-6}\\,K^{1/2}}"],
-    tcool: ["t_{\\mathrm{cool}}", "radiative cooling time", "\\mathrm{Gyr}"],
+    Pth: ["P_{\\mathrm{th}}/k_{\\mathrm{B}}", "thermal pressure", "\\mathrm{K\\,cm^{-3}}"],
+    K: ["K", "adiabatic entropy", "\\mathrm{keV\\,cm^{2}}"],
+    EM: ["n_{\\mathrm{H}}^2 T^{1/2}", "bremsstrahlung emission measure", "\\mathrm{cm^{-6}\\,K^{1/2}}"],
+    tcool: ["t_{\\mathrm{cool}}", "radiative cooling time", "\\mathrm{Myr}"],
     Mach: ["\\mathcal{M}", "thermal Mach number", ""]
   };
   if (DER_MAP[species]) {
     const [sym, name, u] = DER_MAP[species];
     if (species === "EM" && integ) {
-      return {math: "$\\log_{10} \\int n_{\\mathrm{H}}^2 T^{1/2}\\,ds\\ [\\mathrm{cm^{-5}\\,K^{1/2}}]$", desc: "projected X-ray bremsstrahlung emission measure", unitTex: "\\mathrm{cm^{-5}\\,K^{1/2}}"};
+      return {math: "$\\log_{10} \\int n_{\\mathrm{H}}^2 T^{1/2}\\,ds\\ [\\mathrm{cm^{-5}\\,K^{1/2}}]$", desc: "projected bremsstrahlung emission measure", unitTex: "\\mathrm{cm^{-5}\\,K^{1/2}}"};
     }
     const uBr = u ? `\\ [${u}]` : "";
     return integ || emis
@@ -563,7 +567,7 @@ export function getFieldTexInfo(species, mode, weight = "nH", emisLine = "OVIII_
 export function buildLatexCaption(viewer) {
   const m = sceneMeta(viewer);
   const info = getLegendInfo(viewer);
-  const fTex = getFieldTexInfo(m.species, m.mode, m.snap.weight || "nH", viewer.emissionLine || m.snap.emissionLine || "OVIII_18.97");
+  const fTex = getFieldTexInfo(m.species, m.mode, m.snap.weight || "nH", viewer.emissionLine || m.snap.emissionLine || "Ha_6563");
   const cam = m.snap.camera || {position: [0, 0, 520], target: [0, 0, 0]};
   const dist = Math.round(Math.hypot(
     (cam.position?.[0] || 0) - (cam.target?.[0] || 0),
@@ -583,7 +587,7 @@ export function buildLatexCaption(viewer) {
 export function buildFigureVisualCaption(viewer) {
   const m = sceneMeta(viewer);
   const info = getLegendInfo(viewer);
-  const fTex = getFieldTexInfo(m.species, m.mode, m.snap.weight || "nH", viewer.emissionLine || m.snap.emissionLine || "OVIII_18.97");
+  const fTex = getFieldTexInfo(m.species, m.mode, m.snap.weight || "nH", viewer.emissionLine || m.snap.emissionLine || "Ha_6563");
   const cam = m.snap.camera || {position: [0, 0, 520], target: [0, 0, 0]};
   const dist = Math.hypot(
     (cam.position?.[0] || 0) - (cam.target?.[0] || 0),
@@ -681,7 +685,7 @@ export function getLegendInfo(viewer) {
     minorTicks.push({v: +v.toFixed(3), frac});
   }
 
-  const fTex = getFieldTexInfo(species, mode, weight, viewer.emissionLine || snap.emissionLine || "OVIII_18.97");
+  const fTex = getFieldTexInfo(species, mode, weight, viewer.emissionLine || snap.emissionLine || "Ha_6563");
   const titlePlain = domTitle || (isVel
     ? `${species} [km/s] (${mode})`
     : `log10 ${species} [${mode === "integral" ? "cm^-2" : "cm^-3"}]`);
@@ -696,44 +700,60 @@ export function getScaleInfo(viewer, widthPx, heightPx) {
   const fovH = 2 * d * Math.tan((fovDeg * Math.PI) / 360);
   const aspect = (widthPx || 600) / Math.max(1, heightPx || 600);
   const fovW = fovH * aspect;
-  const pxPerKpc = (heightPx || 600) / Math.max(1e-3, fovH);
+  const pxPerKpc = (heightPx || 600) / Math.max(1e-12, fovH);
   const minBarPx = (heightPx || 600) * 0.12;
-  const candidates = [0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 50, 100, 200, 500];
-  const barKpc = candidates.find(v => v * pxPerKpc >= minBarPx) || 100;
+  const candidates = [
+    5e-9, 1e-8, 2e-8, 5e-8, 1e-7, 2e-7, 5e-7,
+    1e-6, 2e-6, 5e-6, 1e-5, 2e-5, 5e-5,
+    1e-4, 2e-4, 5e-4, 1e-3, 2e-3, 5e-3,
+    0.01, 0.02, 0.05, 0.1, 0.2, 0.5,
+    1, 2, 5, 10, 20, 25, 50, 100, 200, 500,
+    1000, 2000, 5000, 10000, 20000, 25000, 50000, 100000, 200000, 500000
+  ];
+  const barKpc = candidates.find(v => v * pxPerKpc >= minBarPx) || 10000;
   const barPx = barKpc * pxPerKpc;
-  const label = barKpc < 1 ? `${Math.round(barKpc * 1000)} pc` : `${barKpc} kpc`;
+  const label = barKpc >= 1000
+    ? `${+(barKpc / 1000).toPrecision(4)} Mpc`
+    : barKpc >= 1
+      ? `${+barKpc.toPrecision(4)} kpc`
+      : barKpc >= 5e-5
+        ? `${+(barKpc * 1000).toPrecision(4)} pc`
+        : `${Math.round(barKpc * 206264806.247)} AU`;
 
   // Compute physical frame major and minor ticks along [-fovW/2, +fovW/2] and [-fovH/2, +fovH/2]
-  const tickStep = [0.05, 0.1, 0.2, 0.5, 1, 2, 5, 10, 20, 25, 50, 100, 200].find(s => fovW / s <= 6.5) || 100;
-  const minorStep = tickStep / (tickStep === 2 || tickStep === 0.2 || tickStep === 20 || tickStep === 200 ? 4 : 5);
-  const usePc = tickStep < 1;
-  const unitLabel = usePc ? "pc" : "kpc";
+  const tickStep = candidates.find(s => fovW / s <= 6.5) || 10000;
+  const minorStep = tickStep / (String(tickStep).startsWith("2") ? 4 : 5);
+  const useAu = tickStep < 5e-5;
+  const usePc = !useAu && tickStep < 1;
+  const useMpc = !useAu && !usePc && tickStep >= 1000;
+  const unitLabel = useAu ? "AU" : usePc ? "pc" : useMpc ? "Mpc" : "kpc";
+  const unitMult = useAu ? 206264806.247 : usePc ? 1000 : useMpc ? 0.001 : 1;
   const xTicks = [], yTicks = [], xMinor = [], yMinor = [];
   const halfW = fovW / 2, halfH = fovH / 2;
 
-  for (let v = Math.ceil(-halfW / tickStep - 1e-9) * tickStep; v <= halfW + 1e-6; v += tickStep) {
-    const val = Math.abs(v) < 1e-6 ? 0 : v;
+  for (let v = Math.ceil(-halfW / tickStep - 1e-9) * tickStep; v <= halfW + 1e-12; v += tickStep) {
+    const val = Math.abs(v) < 1e-12 ? 0 : v;
     const frac = (val + halfW) / fovW;
     if (frac >= 0.03 && frac <= 0.97) {
-      const num = usePc ? Math.round(Math.abs(val) * 1000) : +Math.abs(val).toFixed(1);
-      const sign = val < -1e-6 ? "-" : "";
-      xTicks.push({kpc: val, frac, label: `${sign}${num}`, mathLabel: val < -1e-6 ? `$-$${num}` : `${num}`});
+      const num = useAu ? Math.round(Math.abs(val) * unitMult) : +(Math.abs(val) * unitMult).toPrecision(4);
+      const sign = val < -1e-12 ? "-" : "";
+      xTicks.push({kpc: val, frac, label: `${sign}${num}`, mathLabel: val < -1e-12 ? `$-$${num}` : `${num}`});
     }
   }
-  for (let v = Math.ceil(-halfW / minorStep - 1e-9) * minorStep; v <= halfW + 1e-6; v += minorStep) {
+  for (let v = Math.ceil(-halfW / minorStep - 1e-9) * minorStep; v <= halfW + 1e-12; v += minorStep) {
     const frac = (v + halfW) / fovW;
     if (frac >= 0.01 && frac <= 0.99) xMinor.push({frac});
   }
-  for (let v = Math.ceil(-halfH / tickStep - 1e-9) * tickStep; v <= halfH + 1e-6; v += tickStep) {
-    const val = Math.abs(v) < 1e-6 ? 0 : v;
+  for (let v = Math.ceil(-halfH / tickStep - 1e-9) * tickStep; v <= halfH + 1e-12; v += tickStep) {
+    const val = Math.abs(v) < 1e-12 ? 0 : v;
     const frac = (halfH - val) / fovH; // top = +halfH, bottom = -halfH
     if (frac >= 0.03 && frac <= 0.97) {
-      const num = usePc ? Math.round(Math.abs(val) * 1000) : +Math.abs(val).toFixed(1);
-      const sign = val < -1e-6 ? "-" : "";
-      yTicks.push({kpc: val, frac, label: `${sign}${num}`, mathLabel: val < -1e-6 ? `$-$${num}` : `${num}`});
+      const num = useAu ? Math.round(Math.abs(val) * unitMult) : +(Math.abs(val) * unitMult).toPrecision(4);
+      const sign = val < -1e-12 ? "-" : "";
+      yTicks.push({kpc: val, frac, label: `${sign}${num}`, mathLabel: val < -1e-12 ? `$-$${num}` : `${num}`});
     }
   }
-  for (let v = Math.ceil(-halfH / minorStep - 1e-9) * minorStep; v <= halfH + 1e-6; v += minorStep) {
+  for (let v = Math.ceil(-halfH / minorStep - 1e-9) * minorStep; v <= halfH + 1e-12; v += minorStep) {
     const frac = (halfH - v) / fovH;
     if (frac >= 0.01 && frac <= 0.99) yMinor.push({frac});
   }
@@ -821,7 +841,8 @@ export async function renderHighDPI(viewer, opts = {}) {
     const ctx = cv.getContext("2d");
     if (!transparent) { ctx.fillStyle = BG_HEX; ctx.fillRect(0, 0, W, H); }
     if (viewer.canvas) { try { ctx.drawImage(viewer.canvas, 0, 0, W, H); } catch { /* ignore */ } }
-    return {canvas: cv, width: W, height: H, scale};
+    const finalCv = typeof viewer.compositePostFxToCanvas === "function" ? viewer.compositePostFxToCanvas(cv) : cv;
+    return {canvas: finalCv, width: W, height: H, scale};
   }
 
   if (typeof viewer.drawNow === "function") viewer.drawNow();
@@ -957,7 +978,8 @@ export async function renderHighDPI(viewer, opts = {}) {
     dst.set(outPixels.subarray(srcOff, srcOff + rowBytes), dstOff);
   }
   ctx.putImageData(imgData, 0, 0);
-  return {canvas: cv, width: W, height: H, scale};
+  const finalCv = typeof viewer.compositePostFxToCanvas === "function" ? viewer.compositePostFxToCanvas(cv) : cv;
+  return {canvas: finalCv, width: W, height: H, scale};
 }
 
 /* ---- Publication Figure Layout Geometry (72 pt/inch base, scaled to target DPI) ----
@@ -1804,7 +1826,20 @@ export async function exportHTML(viewer, opts = {}) {
     const info = document.getElementById("sl-info");
     document.querySelectorAll(".sl").forEach(el => {
       const show = () => {
-        info.innerHTML = "ID: <b>" + el.dataset.id + "</b><br>Orientation: <b>" + el.dataset.orient + "</b><br>Impact parameter b: <b>" + el.dataset.b + " kpc</b><br>log10 N [cm^-2]: <b>" + el.dataset.ions + "</b>";
+        info.textContent = "";
+        const rows = [
+          ["ID: ", el.dataset.id || ""],
+          ["Orientation: ", el.dataset.orient || ""],
+          ["Impact parameter b: ", (el.dataset.b || "") + " kpc"],
+          ["log10 N [cm^-2]: ", el.dataset.ions || ""],
+        ];
+        rows.forEach(([label, val], idx) => {
+          if (idx > 0) info.appendChild(document.createElement("br"));
+          info.appendChild(document.createTextNode(label));
+          const b = document.createElement("b");
+          b.textContent = val;
+          info.appendChild(b);
+        });
       };
       el.addEventListener("mouseenter", show);
       el.addEventListener("click", show);

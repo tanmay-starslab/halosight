@@ -5591,6 +5591,7 @@ const adaptiveLodState = {
   focusHotspot: null,
 };
 let lastSyncedCameraProjection = null;
+let activeGpuMode = "webgl2";
 let svoWireframeGroup = null;
 let syncWebGpuSvoBricksHook = null;
 let disableWebGpuHook = null;
@@ -9767,7 +9768,6 @@ var webgpuUsable = false;
     toggleRow.style.display = "";
   }
 
-  let activeGpuMode = "webgl2";
   let svoSyncSeq = 0;
   const webgpuCamScratch = {
     cameraPos: [0, 0.6, 2.7],

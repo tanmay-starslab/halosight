@@ -3,19 +3,14 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 // @ts-expect-error -- plain JS portal modules without type declarations
-import * as cgm from '../../../../portals/cgm/js/raymarch.js';
-// @ts-expect-error -- plain JS portal modules without type declarations
-import * as icm from '../../../../portals/icm/js/raymarch.js';
-// @ts-expect-error -- plain JS portal modules without type declarations
-import * as igm from '../../../../portals/igm/js/raymarch.js';
-// @ts-expect-error -- plain JS portal modules without type declarations
-import * as ism from '../../../../portals/ism/js/raymarch.js';
+import * as shared from '../../../../portals/shared/js/raymarch.js';
 // @ts-expect-error -- plain JS portal modules without type declarations
 import * as learn from '../../../../portals/learn/shared/js/raymarch.js';
 
 const PORTALS = '../portals';
 const read = (rel: string) => readFileSync(resolve(process.cwd(), PORTALS, rel), 'utf8');
-const MODS: Record<string, { FRAG: string; FRAG_STORY?: string }> = { cgm, icm, igm, ism, learn };
+const MODS: Record<string, { FRAG: string; FRAG_STORY?: string }> = { shared, learn };
+const cgm = shared;
 const VIEWER_PORTALS = ['cgm', 'icm', 'igm', 'ism'];
 const HALF: Record<string, number> = { L0: 400, L1: 100, L2: 25, L3: 6.25, L4: 1.5625 };
 
@@ -48,17 +43,17 @@ test('strictPatch throws on a missing target instead of silently dropping the pa
   assert.throws(() => cgm.strictPatch('a b c').replace('b', 'B').replace('zz', 'Z'), /patch target missing: zz/);
 });
 
-/* every RM.material.fragmentShader patch chain of the four viewers, evaluated in order against its portal's FRAG */
+/* every RM.material.fragmentShader patch chain of the four viewers, evaluated in order against shared/js/raymarch.js FRAG */
 function patchedShader(portal: string): { src: string; chains: number } {
   const viewer = read(`${portal}/js/viewer3d.js`);
   const re = /RM\.material\.fragmentShader = (strictPatch\([\s\S]*?\)\.src);/g;
-  let fs = MODS[portal].FRAG, chains = 0, m: RegExpExecArray | null;
+  let fs = shared.FRAG, chains = 0, m: RegExpExecArray | null;
   while ((m = re.exec(viewer))) {
     chains++;
     const RM = { material: { fragmentShader: fs } };
     const mustHave = (t: string) => { if (!RM.material.fragmentShader.includes(t)) throw new Error(`mustHave ${t}`); return t; };
     fs = new Function('strictPatch', 'applyEmissionMode', 'mustHave', 'RM', 'boxScale', `return ${m[1]}`)(
-      cgm.strictPatch, cgm.applyEmissionMode, mustHave, RM, 1);
+      shared.strictPatch, shared.applyEmissionMode, mustHave, RM, 1);
   }
   return { src: fs, chains };
 }
