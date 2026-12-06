@@ -1952,6 +1952,8 @@ def inspect_path(path: str, primary_only: bool = False) -> dict[str, Any]:
 
         gas_fields = list_group_fields(f, "PartType0")
         dm_fields = list_group_fields(f, "PartType1")
+        part2_fields = list_group_fields(f, "PartType2")
+        part3_fields = list_group_fields(f, "PartType3")
         star_fields = list_group_fields(f, "PartType4")
         bh_fields = list_group_fields(f, "PartType5")
 
@@ -1961,6 +1963,8 @@ def inspect_path(path: str, primary_only: bool = False) -> dict[str, Any]:
         need_more_fields = (
             (not gas_fields and (counts_arr[0] > 0 or det_shard != primary))
             or (not dm_fields and counts_arr[1] > 0)
+            or (not part2_fields and counts_arr[2] > 0)
+            or (not part3_fields and counts_arr[3] > 0)
             or (not star_fields and counts_arr[4] > 0)
             or (not bh_fields and counts_arr[5] > 0)
             or _missing_part_types()
@@ -1974,6 +1978,10 @@ def inspect_path(path: str, primary_only: bool = False) -> dict[str, Any]:
                         gas_fields = list_group_fields(fd, "PartType0")
                     if not dm_fields:
                         dm_fields = list_group_fields(fd, "PartType1")
+                    if not part2_fields:
+                        part2_fields = list_group_fields(fd, "PartType2")
+                    if not part3_fields:
+                        part3_fields = list_group_fields(fd, "PartType3")
                     if not star_fields:
                         star_fields = list_group_fields(fd, "PartType4")
                     if not bh_fields:
@@ -1983,6 +1991,8 @@ def inspect_path(path: str, primary_only: bool = False) -> dict[str, Any]:
                 still_missing = (
                     (not gas_fields and counts_arr[0] > 0)
                     or (not dm_fields and counts_arr[1] > 0)
+                    or (not part2_fields and counts_arr[2] > 0)
+                    or (not part3_fields and counts_arr[3] > 0)
                     or (not star_fields and counts_arr[4] > 0)
                     or (not bh_fields and counts_arr[5] > 0)
                     or _missing_part_types()
@@ -2023,12 +2033,16 @@ def inspect_path(path: str, primary_only: bool = False) -> dict[str, Any]:
         "part_counts": part_counts,
         "gas_count": part_counts["PartType0"],
         "dm_count": part_counts["PartType1"],
+        "low_res_dm_count": part_counts["PartType2"] + part_counts["PartType3"],
         "stars_count": part_counts["PartType4"],
         "bh_count": part_counts["PartType5"],
         "total_particles": sum(part_counts.values()),
         "gas_fields": gas_fields,
         "star_fields": star_fields,
         "dm_fields": dm_fields,
+        "part2_fields": part2_fields,
+        "part3_fields": part3_fields,
+        "low_res_dm_fields": sorted(set(part2_fields) | set(part3_fields)),
         "bh_fields": bh_fields,
         "inspect_ms": round(h5_inspect_ms, 3),
         "total_wall_ms": round(total_ms, 3),
@@ -2250,16 +2264,18 @@ def _estimate_r200c_kpc(
     periodic_box: Optional[float],
     a: float,
     h: float,
-    omega_m: float,
-    omega_lambda: float,
+    omega_m: Optional[float],
+    omega_lambda: Optional[float],
     r_max_kpc: float,
     max_dm_samples: int = 150_000,
+    warn: Optional[Any] = None,
 ) -> tuple[Optional[float], bool]:
-    """Estimate spherical-overdensity R200c [kpc] around `center` from gas + PartType1 DM.
+    """Estimate spherical-overdensity R200c [kpc] around `center` from gas + DM (PartType1/2/3).
 
-    Returns `(r200c_kpc, used_dm)`. When `PartType1` dark matter is present, R200c is
+    Returns `(r200c_kpc, used_dm)`. When `PartType1`/`2`/`3` dark matter is present, R200c is
     computed from total (gas + DM) enclosed mass vs `200 * rho_crit(z)`. When no DM is
     present, falls back to gas mass scaled by the cosmic baryon fraction `f_b = 0.157`.
+    Defaults missing `omega_m`/`omega_lambda` to Planck 2018 `(0.3089, 0.6911)`.
     """
     import numpy as np
 
@@ -2267,6 +2283,12 @@ def _estimate_r200c_kpc(
         return None, False
     if a is None or h is None:
         return None, False
+    if omega_m is None or omega_lambda is None:
+        if warn is not None:
+            warn(
+                "Header Omega0/OmegaLambda not found; assuming Planck 2018 "
+                "(Omega_m=0.3089, Omega_lambda=0.6911) for R200c estimate"
+            )
     om_val = 0.3089 if omega_m is None else float(omega_m)
     ol_val = 0.6911 if omega_lambda is None else float(omega_lambda)
     a_safe = max(float(a), 1e-4)
@@ -2280,18 +2302,21 @@ def _estimate_r200c_kpc(
 
     dm_r_parts: list[np.ndarray] = []
     dm_m_parts: list[np.ndarray] = []
-    # Count total PartType1 particles across active shards first so we pick a single uniform stride.
+    # Count total DM particles (PartType1 + PartType2/3 zoom-in boundary DM) across active shards
+    # so we pick a single uniform stride.
     total_dm = 0
-    shard_dm_counts: list[tuple[str, int]] = []
+    shard_dm_counts: list[tuple[str, int, int]] = []
     for s_idx in active_shard_indices:
         sp = shards[s_idx]
         try:
             with _open_h5(sp) as f:
-                if "PartType1" in f and "Coordinates" in f["PartType1"]:
-                    cnt = int(f["PartType1"]["Coordinates"].shape[0])
-                    if cnt > 0:
-                        total_dm += cnt
-                        shard_dm_counts.append((sp, cnt))
+                for pt_idx in (1, 2, 3):
+                    pt_name = f"PartType{pt_idx}"
+                    if pt_name in f and "Coordinates" in f[pt_name]:
+                        cnt = int(f[pt_name]["Coordinates"].shape[0])
+                        if cnt > 0:
+                            total_dm += cnt
+                            shard_dm_counts.append((sp, pt_idx, cnt))
         except Exception:
             continue
 
@@ -2299,29 +2324,30 @@ def _estimate_r200c_kpc(
     if total_dm > 0:
         s1 = max(1, total_dm // max_dm_samples)
         window = -(-SLAB_ROWS // s1) * s1
-        for sp, cnt in shard_dm_counts:
+        for sp, pt_idx, cnt in shard_dm_counts:
+            pt_name = f"PartType{pt_idx}"
             try:
                 with _open_h5(sp) as f:
-                    pt1 = f["PartType1"]
-                    has_masses = "Masses" in pt1
+                    pt = f[pt_name]
+                    has_masses = "Masses" in pt
                     m_part = 0.0
                     if not has_masses:
                         mt = f["Header"].attrs.get("MassTable")
-                        m_part = float(mt[1]) if mt is not None and len(mt) > 1 else 0.0
+                        m_part = float(mt[pt_idx]) if mt is not None and len(mt) > pt_idx else 0.0
                         if m_part <= 0.0:
                             continue
                     for row0 in range(0, cnt, window):
                         row1 = min(cnt, row0 + window)
-                        c1 = np.asarray(pt1["Coordinates"][row0:row1], dtype=np.float64)[::s1] * coord_scale
-                        if c1.size == 0:
+                        c_pt = np.asarray(pt["Coordinates"][row0:row1], dtype=np.float64)[::s1] * coord_scale
+                        if c_pt.size == 0:
                             continue
                         if has_masses:
-                            m1 = np.asarray(pt1["Masses"][row0:row1], dtype=np.float64)[::s1] * mass_scale_msun * s1
+                            m_pt = np.asarray(pt["Masses"][row0:row1], dtype=np.float64)[::s1] * mass_scale_msun * s1
                         else:
-                            m1 = np.full(c1.shape[0], m_part * mass_scale_msun * s1, dtype=np.float64)
-                        r1 = np.linalg.norm(_periodic_diff(c1, center, periodic_box), axis=1)
-                        dm_r_parts.append(r1)
-                        dm_m_parts.append(m1)
+                            m_pt = np.full(c_pt.shape[0], m_part * mass_scale_msun * s1, dtype=np.float64)
+                        r_pt = np.linalg.norm(_periodic_diff(c_pt, center, periodic_box), axis=1)
+                        dm_r_parts.append(r_pt)
+                        dm_m_parts.append(m_pt)
             except Exception:
                 continue
         if dm_r_parts:
@@ -2359,6 +2385,79 @@ def _estimate_r200c_kpc(
             r200 = float(radii[last] * ((radii[last + 1] / radii[last]) ** np.clip(t, 0.0, 1.0)))
             return r200, used_dm
     return float(radii[last]), used_dm
+
+
+def _check_lowres_dm_contamination(
+    shards: list[str],
+    active_shard_indices: list[int],
+    coord_scale: float,
+    center,
+    periodic_box: float,
+    rvir_kpc: float,
+    warn,
+) -> None:
+    """Warn if low-resolution zoom boundary DM particles (PartType2/3) lie within `rvir_kpc`."""
+    import numpy as np
+
+    if rvir_kpc <= 0.0:
+        return
+    rvir_sq = float(rvir_kpc) * float(rvir_kpc)
+    intruding = 0
+    min_r_sq = float("inf")
+    for s_idx in active_shard_indices:
+        sp = shards[s_idx]
+        try:
+            with _open_h5(sp) as f:
+                for pt_name in ("PartType2", "PartType3"):
+                    if pt_name not in f or "Coordinates" not in f[pt_name]:
+                        continue
+                    dset = f[pt_name]["Coordinates"]
+                    cnt = int(dset.shape[0])
+                    if cnt == 0:
+                        continue
+                    for s0 in range(0, cnt, SLAB_ROWS):
+                        s1 = min(cnt, s0 + SLAB_ROWS)
+                        c_pt = np.asarray(dset[s0:s1], dtype=np.float64) * coord_scale
+                        d_vec = _periodic_diff(c_pt, center, periodic_box)
+                        r_sq = (
+                            d_vec[:, 0] * d_vec[:, 0]
+                            + d_vec[:, 1] * d_vec[:, 1]
+                            + d_vec[:, 2] * d_vec[:, 2]
+                        )
+                        hits = r_sq <= rvir_sq
+                        n_hits = int(np.count_nonzero(hits))
+                        if n_hits > 0:
+                            intruding += n_hits
+                            min_r_sq = min(min_r_sq, float(np.min(r_sq[hits])))
+        except Exception:
+            continue
+    if intruding > 0:
+        min_r = math.sqrt(max(min_r_sq, 0.0))
+        warn(
+            f"Zoom-in contamination: {intruding} low-resolution DM (PartType2/3) "
+            f"particle(s) found inside R_vir ({rvir_kpc:.1f} kpc; min_r={min_r:.2f} kpc)"
+        )
+
+
+def _periodic_median_center(coords, masses, periodic_box: float):
+    """Median center for sparse (`n < 100`) cutouts, using circular-mean anchoring when periodic."""
+    import numpy as np
+
+    if periodic_box <= 0.0:
+        return np.median(coords, axis=0)
+    theta = (2.0 * np.pi / periodic_box) * np.remainder(coords, periodic_box)
+    sin_m = np.mean(np.sin(theta), axis=0)
+    cos_m = np.mean(np.cos(theta), axis=0)
+    anchor = np.remainder(
+        np.arctan2(sin_m, cos_m) * (periodic_box / (2.0 * np.pi)),
+        periodic_box,
+    )
+    fallback_pt = np.remainder(coords[int(np.argmax(masses))], periodic_box)
+    anchor = np.where(np.hypot(sin_m, cos_m) < 1e-6, fallback_pt, anchor)
+    return np.remainder(
+        anchor + np.median(_periodic_diff(coords, anchor, periodic_box), axis=0),
+        periodic_box,
+    )
 
 
 def _shrinking_sphere_center(coords, weights, start, periodic_box: float):
@@ -3140,8 +3239,12 @@ def load_parttype0_multifile(
     has_sfr = False
     has_dust = False
     has_elem_abund = False
+    has_lowres_dm = False
     for idx in active_shard_indices:
         with _open_h5(shards[idx]) as sf:
+            for pt_lr in ("PartType2", "PartType3"):
+                if pt_lr in sf and "Coordinates" in sf[pt_lr] and int(sf[pt_lr]["Coordinates"].shape[0]) > 0:
+                    has_lowres_dm = True
             if idx != 0 and "Header" in sf:
                 sh = sf["Header"].attrs
                 sh_name = os.path.basename(shards[idx])
@@ -3186,16 +3289,20 @@ def load_parttype0_multifile(
                         has_sfr = True
                     if _first_present(pt0_meta, ("Dust_Masses", "DustMasses", "DustMass")) is not None:
                         has_dust = True
-                    if any(
-                        k in pt0_meta
-                        and getattr(pt0_meta[k], "ndim", 0) == 2
-                        and pt0_meta[k].shape[1] >= 9
-                        for k in ("GFM_Metals", "SmoothedElementMassFractions", "ElementMassFractions")
-                    ):
+                    for gfm_k in ("GFM_Metals", "SmoothedElementMassFractions", "ElementMassFractions"):
+                        if gfm_k in pt0_meta and getattr(pt0_meta[gfm_k], "ndim", 0) == 2:
+                            ncols = int(pt0_meta[gfm_k].shape[1])
+                            if ncols >= 3:
+                                has_elem_abund = True
+                                if ncols < 9:
+                                    _warn_once(
+                                        f"{gfm_k} has {ncols} columns (< 9); "
+                                        "omitted metal species default to 0.0"
+                                    )
+                                break
+                    if not has_elem_abund and "Metallicity" in pt0_meta and getattr(pt0_meta["Metallicity"], "ndim", 0) == 2 and pt0_meta["Metallicity"].shape[1] >= 11:
                         has_elem_abund = True
-                    elif "Metallicity" in pt0_meta and getattr(pt0_meta["Metallicity"], "ndim", 0) == 2 and pt0_meta["Metallicity"].shape[1] >= 11:
-                        has_elem_abund = True
-                    elif any(_eagle_element_dset(pt0_meta, el)[0] is not None for el in EAGLE_ELEMENT_NAMES):
+                    elif not has_elem_abund and any(_eagle_element_dset(pt0_meta, el)[0] is not None for el in EAGLE_ELEMENT_NAMES):
                         has_elem_abund = True
 
     n_total = sum(shard_counts[idx] for idx in active_shard_indices)
@@ -3453,16 +3560,17 @@ def load_parttype0_multifile(
                     rho_cgs = np.full(ns, 1e-27, dtype=np.float64)
                 xh_sel = None
                 gfm_metals_sel = None
+                gfm_xh_he_sel = None
                 fire_metals_sel = None
                 if xh_key is not None:
                     xh_raw = read_field(xh_key)
-                    if xh_raw is not None and xh_raw.ndim == 2:
+                    if xh_raw is not None and xh_raw.ndim == 2 and xh_raw.shape[1] >= 1:
                         xh_sel = xh_raw[:, 0]
-                        if (
-                            xh_key in ("GFM_Metals", "SmoothedElementMassFractions", "ElementMassFractions")
-                            and xh_raw.shape[1] >= 9
-                        ):
-                            gfm_metals_sel = xh_raw
+                        if xh_key in ("GFM_Metals", "SmoothedElementMassFractions", "ElementMassFractions"):
+                            if xh_raw.shape[1] >= 2:
+                                gfm_xh_he_sel = xh_raw
+                            if xh_raw.shape[1] >= 3:
+                                gfm_metals_sel = xh_raw
                 elif "Hydrogen" in eagle_elem:
                     xh_sel = read_dset(eagle_elem["Hydrogen"])
                 elif z_key is not None and pt0[z_key].ndim == 2 and pt0[z_key].shape[1] >= 11:
@@ -3517,7 +3625,45 @@ def load_parttype0_multifile(
                         if fire_metals_sel is None and z_key == "Metallicity" and z_raw.shape[1] >= 11:
                             fire_metals_sel = z_raw
                         z_raw = z_raw[:, 0]
-                    z_sel = z_raw / Z_SOLAR
+                    z_clean = np.where(np.isfinite(z_raw) & (z_raw >= 0.0), z_raw, 0.0)
+                    z_sel = z_clean / Z_SOLAR
+                elif gfm_xh_he_sel is not None:
+                    if gfm_xh_he_sel.shape[1] >= 10 and np.any(np.isfinite(gfm_xh_he_sel[:, 9])):
+                        z_mass = np.where(
+                            np.isfinite(gfm_xh_he_sel[:, 9]) & (gfm_xh_he_sel[:, 9] >= 0.0),
+                            gfm_xh_he_sel[:, 9],
+                            0.0,
+                        )
+                        _warn_once(
+                            f"Gas Metallicity not found; derived total Z from {xh_key}[:, 9]"
+                        )
+                    else:
+                        h_col = gfm_xh_he_sel[:, 0]
+                        he_col = gfm_xh_he_sel[:, 1]
+                        n_metal_cols = min(9, gfm_xh_he_sel.shape[1]) - 2
+                        if n_metal_cols > 0:
+                            m_cols = gfm_xh_he_sel[:, 2:2 + n_metal_cols]
+                            m_sum = np.sum(
+                                np.where(np.isfinite(m_cols) & (m_cols >= 0.0), m_cols, 0.0),
+                                axis=1,
+                            )
+                        else:
+                            m_sum = np.zeros(ns, dtype=np.float64)
+                        valid_h_he = (
+                            np.isfinite(h_col)
+                            & np.isfinite(he_col)
+                            & (h_col >= 0.0)
+                            & (he_col > 0.0)
+                        )
+                        z_mass = np.where(
+                            valid_h_he,
+                            np.maximum(1.0 - h_col - he_col, 0.0),
+                            m_sum,
+                        )
+                        _warn_once(
+                            f"Gas Metallicity not found; derived total Z from {xh_key} (1 - H - He)"
+                        )
+                    z_sel = z_mass / Z_SOLAR
                 else:
                     _warn_once("Gas Metallicity not found; placeholder Z = 0.3 Zsun for every cell")
                     z_sel = np.full(ns, 0.3, dtype=np.float64)
@@ -3569,20 +3715,25 @@ def load_parttype0_multifile(
                     )
                     dust_parts.append(dust_sel)
                 if has_elem_abund:
-                    # Extract [C, N, O, Ne, Mg, Si, Fe] mass fractions per cell
+                    # Extract [C, N, O, Ne, Mg, Si, Fe] mass fractions per cell, zeroing NaN/Inf.
+                    def _clean_unit_frac(arr):
+                        return np.where(np.isfinite(arr), np.clip(arr, 0.0, 1.0), 0.0)
+
                     elem_sel = np.zeros((ns, 7), dtype=np.float64)
                     if gfm_metals_sel is not None:
-                        # TNG50 GFM_Metals: [H, He, C, N, O, Ne, Mg, Si, Fe, Total]
-                        elem_sel = np.clip(gfm_metals_sel[:, 2:9], 0.0, 1.0)
+                        # TNG50 GFM_Metals: [H, He, C, N, O, Ne, Mg, Si, Fe, Total] (or partial prefix)
+                        n_copy = min(7, max(0, gfm_metals_sel.shape[1] - 2))
+                        if n_copy > 0:
+                            elem_sel[:, :n_copy] = _clean_unit_frac(gfm_metals_sel[:, 2:2 + n_copy])
                     elif fire_metals_sel is not None:
                         # FIRE-2 Metallicity: [Z_tot, He, C, N, O, Ne, Mg, Si, S, Ca, Fe]
-                        elem_sel = np.clip(fire_metals_sel[:, [2, 3, 4, 5, 6, 7, 10]], 0.0, 1.0)
+                        elem_sel = _clean_unit_frac(fire_metals_sel[:, [2, 3, 4, 5, 6, 7, 10]])
                     elif eagle_elem:
                         for j_el, el_name in enumerate(EAGLE_ELEMENT_NAMES):
                             if el_name in eagle_elem:
                                 arr_el = read_dset(eagle_elem[el_name])
                                 if arr_el is not None:
-                                    elem_sel[:, j_el] = np.clip(arr_el, 0.0, 1.0)
+                                    elem_sel[:, j_el] = _clean_unit_frac(arr_el)
                     # 8th column: the X_H used for n_H above (per cell, or XH_DEFAULT)
                     elem_sel = np.column_stack([elem_sel, np.broadcast_to(xh_sel, (ns,))])
                     elem_abund_parts.append(elem_sel)
@@ -3716,7 +3867,7 @@ def load_parttype0_multifile(
         else:
             center = np.median(coords, axis=0)
     else:
-        center = np.median(coords, axis=0)
+        center = _periodic_median_center(coords, masses_msun, periodic_box)
 
     coords = _periodic_diff(coords, center, periodic_box)
     r_all = np.linalg.norm(coords, axis=1)
@@ -3763,6 +3914,7 @@ def load_parttype0_multifile(
                 omega_m=omega_m,
                 omega_lambda=omega_lambda,
                 r_max_kpc=min(max(r_p95, 1.0), 0.5 * header_box_kpc),
+                warn=_warn_once,
             )
             if r200_est is not None and r200_est >= 10.0:
                 if used_dm and r_p90 > 1.8 * r200_est:
@@ -3792,6 +3944,17 @@ def load_parttype0_multifile(
         full_box = (
             units_info["comoving"] and center_kpc is None and cutout_center is None
             and selected_shards is None and brick_ranges is None
+        )
+
+    if has_lowres_dm and n > 0:
+        _check_lowres_dm_contamination(
+            shards=shards,
+            active_shard_indices=active_shard_indices,
+            coord_scale=coord_scale,
+            center=center,
+            periodic_box=periodic_box,
+            rvir_kpc=max(rvir_kpc, 1.0),
+            warn=_warn_once,
         )
 
     # Subtract systemic velocity using inner galaxy gas

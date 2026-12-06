@@ -1906,6 +1906,7 @@ impl SubvolumeChunkAccumulator {
             black_holes: filtered_bhs,
             element_abundances,
         };
+        snap.sanitize_element_abundances();
         apply_eeos_unless_grid_code(&mut snap);
 
         let stride_factor = if self.strided_by_budget && cells_loaded > 0 {
@@ -2590,6 +2591,25 @@ fn run_oneshot_bridge(mut cmd: Command) -> Result<(Vec<u8>, String), SnapshotErr
     Ok((output.stdout, stderr_text))
 }
 
+/// Plans spherical `.cgs-idx` culling when the snapshot's periodic `BoxSize` is not yet known.
+/// If the requested sphere center lies outside the sidecar's recorded `[domain_min, domain_max]`,
+/// skip culling so a periodic snapshot can wrap the center after reading its HDF5 header.
+fn plan_sphere_cull_when_box_unknown(
+    shard_set: &SnapshotShardSet,
+    clean: &SubvolumeFilter,
+) -> Option<BrickCullPlan> {
+    let plan = plan_brick_index_culling(shard_set, clean, None)?;
+    if let Some(c) = clean.center_kpc {
+        let in_domain = load_validated_sidecar_index(shard_set).is_some_and(|(_, dir)| {
+            (0..3).all(|a| c[a] >= dir.domain_min[a] as f64 && c[a] <= dir.domain_max[a] as f64)
+        });
+        if !in_domain {
+            return None;
+        }
+    }
+    Some(plan)
+}
+
 fn load_hdf5_subvolume_impl(
     path: &Path,
     filter: &SubvolumeFilter,
@@ -2622,9 +2642,42 @@ fn load_hdf5_subvolume_impl(
     let clean = filter.sanitized();
     let shards_total = shard_set.shards.len();
     let cull_plan = if let Some(b) = bbox {
-        plan_brick_index_culling_for_bbox(&shard_set, b, None)
+        let bbox_plan = plan_brick_index_culling_for_bbox(&shard_set, b, None);
+        if clean.radius_kpc.is_some() {
+            match (bbox_plan, plan_sphere_cull_when_box_unknown(&shard_set, &clean)) {
+                (Some(bp), Some(sp)) => {
+                    let sp_keys: std::collections::HashSet<(u32, u64)> = sp
+                        .matching_bricks
+                        .iter()
+                        .map(|br| (br.shard_idx, br.cell_offset))
+                        .collect();
+                    let matching_bricks: Vec<SpatialBrick> = bp
+                        .matching_bricks
+                        .into_iter()
+                        .filter(|br| sp_keys.contains(&(br.shard_idx, br.cell_offset)))
+                        .collect();
+                    let mut selected_shards: Vec<u32> = matching_bricks
+                        .iter()
+                        .map(|br| br.shard_idx)
+                        .collect();
+                    selected_shards.sort_unstable();
+                    selected_shards.dedup();
+                    let skipped_shards = shards_total.saturating_sub(selected_shards.len());
+                    Some(BrickCullPlan {
+                        index_path: bp.index_path,
+                        total_shards: bp.total_shards,
+                        selected_shards,
+                        skipped_shards,
+                        matching_bricks,
+                    })
+                }
+                (bp, sp) => bp.or(sp),
+            }
+        } else {
+            bbox_plan
+        }
     } else {
-        plan_brick_index_culling(&shard_set, &clean, None)
+        plan_sphere_cull_when_box_unknown(&shard_set, &clean)
     };
 
     // If a .cgs-idx Morton index proves zero bricks intersect the requested subvolume, skip ALL shards immediately!
@@ -2917,6 +2970,7 @@ pub fn attach_brick_cull_args(
 
 /// Builds the `hdf5_mmap_bridge.py` subvolume command. The snapshot path goes last, after `--`,
 /// so a path starting with `-` can never be parsed as a bridge option (#844).
+#[allow(clippy::too_many_arguments)]
 fn subvolume_bridge_command(
     python: &str,
     bridge_script: &Path,
