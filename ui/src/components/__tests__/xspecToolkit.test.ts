@@ -81,4 +81,18 @@ describe('XspecToolkitModal invariants and Dual-Engine wiring', () => {
       assert.ok(!/\$[^$]+\$/.test(arg), `Raw LaTeX found in canvas fillText(): ${arg}`);
     }
   });
+
+  it('supports Wave 3F X-ray spectrum upload, honest provenance, 1-click install, upstream run, and CSV/JSON export', () => {
+    assert.ok(modalSrc.includes('TOOLKIT_UPLOAD_ACCEPT'), 'missing TOOLKIT_UPLOAD_ACCEPT');
+    assert.ok(modalSrc.includes('parseUploadedToolkitFile'), 'missing parseUploadedToolkitFile');
+    assert.ok(modalSrc.includes('type="file"'), 'missing file input');
+    assert.ok(modalSrc.includes('observed_counts_per_s_kev'), 'missing observed_counts_per_s_kev wiring');
+    assert.ok(modalSrc.includes('formatEngineProvenance'), 'missing formatEngineProvenance');
+    assert.ok(modalSrc.includes('triggerToolkitEnvInstall'), 'missing triggerToolkitEnvInstall');
+    assert.ok(modalSrc.includes('Analytical Preview'), 'missing Analytical Preview');
+    assert.ok(modalSrc.includes('Real Upstream'), 'missing Real Upstream');
+    assert.ok(modalSrc.includes('/api/upstream/run'), 'missing upstream run wiring');
+    assert.ok(modalSrc.includes('exportToolkitCsv'), 'missing CSV export');
+    assert.ok(modalSrc.includes('exportToolkitJson'), 'missing JSON export');
+  });
 });

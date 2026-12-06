@@ -106,9 +106,10 @@ function installFakeDom() {
   const fakeLogoImg = {
     dataset: {} as Record<string, string>,
     src: '/brand/halosight-solar-sapphire-64.png',
+    srcset: '/brand/halosight-solar-sapphire-64.png 1x, /brand/halosight-solar-sapphire.png 2x',
     alt: 'HaloSight (Solar Sapphire)',
     getAttribute(attr: string) {
-      return attr === 'src' ? this.src : null;
+      return attr === 'src' ? this.src : attr === 'srcset' ? this.srcset : null;
     },
   };
   Object.defineProperty(globalThis, 'localStorage', { value: local, configurable: true });
@@ -430,6 +431,10 @@ describe('settingsStore', () => {
       assert.equal(env.fakeFavicon.href, '/brand/halosight-chromatic-glass-64.png');
       assert.equal(env.fakeFavicon.type, 'image/png');
       assert.equal(env.fakeLogoImg.src, '/brand/halosight-chromatic-glass-64.png');
+      assert.equal(
+        env.fakeLogoImg.srcset,
+        '/brand/halosight-chromatic-glass-64.png 1x, /brand/halosight-chromatic-glass.png 2x',
+      );
       assert.equal(env.fakeLogoImg.alt, 'HaloSight (Chromatic Glass)');
 
       const persisted = JSON.parse(env.local.getItem(SETTINGS_STORAGE_KEY) ?? '{}') as Record<string, unknown>;
@@ -440,9 +445,36 @@ describe('settingsStore', () => {
       assert.equal(env.fakeEl.dataset.brandLogo, 'solar_sapphire');
       assert.equal(env.fakeFavicon.href, '/brand/halosight-solar-sapphire-64.png');
       assert.equal(env.fakeLogoImg.src, '/brand/halosight-solar-sapphire-64.png');
+      assert.equal(
+        env.fakeLogoImg.srcset,
+        '/brand/halosight-solar-sapphire-64.png 1x, /brand/halosight-solar-sapphire.png 2x',
+      );
+
+      // uiBrightness must update dataset + CSS token without setting filter on <html>
+      settingsStore.update({ uiBrightness: 1.1 });
+      assert.equal(env.fakeEl.dataset.uiBrightness, '1.10');
+      assert.equal(env.styleProps.get('--cgs-ui-brightness'), '1.10');
+      assert.equal(
+        (env.fakeEl.style as unknown as { filter?: string }).filter ?? '',
+        '',
+        'uiBrightness must NOT set filter on <html> (breaks position: fixed containing block)',
+      );
+      settingsStore.reset();
     } finally {
       env.restore();
     }
+
+    const indexHtml = readFileSync(resolve(process.cwd(), 'index.html'), 'utf8');
+    assert.ok(indexHtml.includes('type="image/svg+xml"'), 'index.html must link SVG brand icon');
+    assert.ok(indexHtml.includes('sizes="256x256"'), 'index.html must link 256x256 HiDPI brand icon');
+    assert.ok(indexHtml.includes('rel="apple-touch-icon"'), 'index.html must link apple-touch-icon');
+
+    const studioCss = readFileSync(resolve(process.cwd(), 'src/styles/studio.css'), 'utf8');
+    assert.match(
+      studioCss,
+      /\[data-ui-brightness\]:not\(\[data-ui-brightness='1\.00'\]\)\s+\.studio-shell\s*\{\s*filter:\s*brightness\(var\(--cgs-ui-brightness,\s*1\)\);/,
+      'studio.css must apply uiBrightness filter to .studio-shell wrapper rather than <html>',
+    );
 
     const modalSrc = readFileSync(resolve(process.cwd(), 'src/components/SettingsModal.ts'), 'utf8');
     assert.ok(modalSrc.includes('data-setting-seg="brandLogo"'), 'SettingsModal must render brandLogo picker tiles');

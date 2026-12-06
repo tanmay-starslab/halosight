@@ -500,7 +500,7 @@ function ensureYtWorkbenchStyles(): void {
       transition: background 120ms ease, border-color 120ms ease, transform 90ms ease;
     }
     .ytwb-btn:hover { background: var(--bg-hover, #273549); }
-    .ytwb-btn:focus-visible { outline: 2px solid var(--accent-primary, #38bdf8); outline-offset: 2px; }
+    .ytwb-btn:focus-visible { outline: 2px solid var(--accent-primary-text, #38bdf8); outline-offset: 2px; }
     .ytwb-btn-primary {
       background: var(--accent-primary, #0284c7); border-color: transparent; color: #ffffff;
     }
@@ -520,10 +520,10 @@ function ensureYtWorkbenchStyles(): void {
     }
     .ytwb-tab[aria-selected="true"] {
       background: var(--bg-surface-2, #1e293b);
-      border-color: var(--accent-primary, #38bdf8);
+      border-color: var(--accent-primary-text, #38bdf8);
       color: var(--text-primary, #ffffff);
     }
-    .ytwb-tab:focus-visible { outline: 2px solid var(--accent-primary, #38bdf8); outline-offset: 2px; }
+    .ytwb-tab:focus-visible { outline: 2px solid var(--accent-primary-text, #38bdf8); outline-offset: 2px; }
     .ytwb-banner {
       display: none; padding: 10px 20px;
       background: rgba(245, 158, 11, 0.12);
@@ -565,7 +565,7 @@ function ensureYtWorkbenchStyles(): void {
       font-family: inherit;
     }
     .ytwb-input:focus-visible, .ytwb-select:focus-visible, .ytwb-textarea:focus-visible {
-      outline: 2px solid var(--accent-primary, #38bdf8); outline-offset: 1px;
+      outline: 2px solid var(--accent-primary-text, #38bdf8); outline-offset: 1px;
     }
     .ytwb-mono { font-family: var(--font-mono); font-size: 12px; }
     .ytwb-browser-list {
@@ -580,7 +580,7 @@ function ensureYtWorkbenchStyles(): void {
       color: var(--text-primary, #f1f5f9); text-align: left; font-size: 12.5px;
     }
     .ytwb-browser-item:hover { background: var(--bg-hover, #1e293b); }
-    .ytwb-browser-item:focus-visible { outline: 2px solid var(--accent-primary, #38bdf8); }
+    .ytwb-browser-item:focus-visible { outline: 2px solid var(--accent-primary-text, #38bdf8); }
     .ytwb-badge {
       font-size: 10.5px; font-weight: 700; padding: 2px 7px; border-radius: 999px;
       background: rgba(56, 189, 248, 0.16); color: #7dd3fc;

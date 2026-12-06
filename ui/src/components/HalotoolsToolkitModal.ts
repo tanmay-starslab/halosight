@@ -343,7 +343,7 @@ function injectStyles(): void {
   cursor: pointer;
 }
 .ht-btn:hover {
-  border-color: var(--accent-primary, #38bdf8);
+  border-color: var(--accent-primary-text, #38bdf8);
 }
 .ht-btn.primary {
   background: var(--accent-primary, #0ea5e9);
@@ -354,7 +354,7 @@ function injectStyles(): void {
 .ht-input:focus-visible,
 .ht-select:focus-visible,
 .ht-tab:focus-visible {
-  outline: 2px solid var(--accent-primary, #38bdf8);
+  outline: 2px solid var(--accent-primary-text, #38bdf8);
   outline-offset: 2px;
 }
 .ht-body {

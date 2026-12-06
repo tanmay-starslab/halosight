@@ -1561,7 +1561,7 @@
 }
 
 .tw-tab.is-active {
-  border-color: var(--accent-primary, #38bdf8);
+  border-color: var(--accent-primary-text, #38bdf8);
   background: var(--bg-surface-solid);
   box-shadow: 0 1px 0 rgba(255, 255, 255, 0.08) inset;
 }
@@ -2038,7 +2038,7 @@
 .tw-crumb:focus-visible,
 .tw-snippet-btn:focus-visible,
 .tw-output:focus-visible {
-  outline: 2px solid var(--accent-primary, #38bdf8);
+  outline: 2px solid var(--accent-primary-text, #38bdf8);
   outline-offset: 2px;
 }
 
