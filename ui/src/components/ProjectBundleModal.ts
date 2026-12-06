@@ -1,6 +1,6 @@
 import '../styles/project-bundle-modal.css';
 import { API_BASE } from '../api/client';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { APP_VERSION, CATALOG_OBJECTS, ensureFullCatalogLoaded, isFullCatalogLoaded } from '../data/catalog';
 import {
   buildLocalFallbackQuery,
@@ -405,13 +405,13 @@ export class ProjectBundleModal {
         </header>
 
         <nav class="pb-tabs" role="tablist" aria-label="Project Bundler sections">
-          <button type="button" class="pb-tab-btn active" role="tab" data-pb-tab="save-restore" aria-selected="true">
+          <button type="button" class="pb-tab-btn active" role="tab" tabindex="0" data-pb-tab="save-restore" aria-selected="true">
             1. Save, Restore &amp; Deep Link
           </button>
-          <button type="button" class="pb-tab-btn" role="tab" data-pb-tab="templates" aria-selected="false">
+          <button type="button" class="pb-tab-btn" role="tab" tabindex="-1" data-pb-tab="templates" aria-selected="false">
             2. Starter Templates &amp; Recent Projects
           </button>
-          <button type="button" class="pb-tab-btn" role="tab" data-pb-tab="reproducibility" aria-selected="false">
+          <button type="button" class="pb-tab-btn" role="tab" tabindex="-1" data-pb-tab="reproducibility" aria-selected="false">
             3. JOSS / ApJ Reproducibility Card
           </button>
         </nav>
@@ -763,11 +763,7 @@ export class ProjectBundleModal {
   }
 
   private syncTabUi(): void {
-    this.el.querySelectorAll<HTMLButtonElement>('[data-pb-tab]').forEach((btn) => {
-      const active = btn.dataset.pbTab === this.activeTab;
-      btn.classList.toggle('active', active);
-      btn.setAttribute('aria-selected', String(active));
-    });
+    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-pb-tab]')), (btn) => btn.dataset.pbTab === this.activeTab);
     this.el.querySelectorAll<HTMLElement>('[data-pb-pane]').forEach((pane) => {
       pane.hidden = pane.dataset.pbPane !== this.activeTab;
     });

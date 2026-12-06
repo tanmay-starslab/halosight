@@ -452,7 +452,7 @@ export class EnzoGrackleToolkitModal {
   }
 
   close(opts?: { silent?: boolean }): void {
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
     this.reqSeq += 1;
@@ -680,7 +680,7 @@ export class EnzoGrackleToolkitModal {
 
             <div class="enzo-panel-wrap">
               <div class="enzo-canvas-wrap" data-role="canvas-wrap">
-                <canvas class="enzo-canvas" aria-label="Enzo and Grackle Cooling and Collapse Diagnostic Plot"></canvas>
+                <canvas role="img" class="enzo-canvas" aria-label="Enzo and Grackle Cooling and Collapse Diagnostic Plot"></canvas>
               </div>
 
               <div id="enzo-panel-cooling" role="tabpanel" aria-labelledby="enzo-tab-cooling" class="enzo-subpanel" data-panel="cooling">

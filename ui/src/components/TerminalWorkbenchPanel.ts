@@ -1972,6 +1972,8 @@ export class TerminalWorkbenchPanel {
       btn.className = 'tw-tab-btn';
       btn.setAttribute('role', 'tab');
       btn.setAttribute('aria-selected', active ? 'true' : 'false');
+      btn.tabIndex = active ? 0 : -1;
+      btn.setAttribute('tabindex', active ? '0' : '-1');
       btn.setAttribute('data-session-id', id);
       btn.textContent = tab.running ? `${tab.session.label} [running]` : tab.session.label;
       btn.addEventListener('click', () => {
@@ -2237,9 +2239,9 @@ export class TerminalWorkbenchDrawer {
     this.panel.focusInput();
   }
 
-  close(): void {
+  close(opts?: { silent?: boolean }): void {
     if (!this.openState) return;
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     this.openState = false;
     this.panel.pausePolling();
     this.el.classList.remove('is-open');

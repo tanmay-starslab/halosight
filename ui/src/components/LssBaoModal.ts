@@ -11,7 +11,7 @@ import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
 import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS } from '../utils/typography';
 import { getPlotTheme } from '../utils/plotTheme';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 export type LssBaoTabId = 'pk' | 'rsd' | 'bao' | 'hmf';
 export type LssPresetId =
   | 'planck18_tng300'
@@ -533,16 +533,16 @@ export class LssBaoModal {
         </header>
 
         <nav class="lss-tabs" role="tablist" aria-label="Large-Scale Structure Observatory Views">
-          <button type="button" class="lss-tab-btn active" role="tab" aria-selected="true" data-tab="pk">
+          <button type="button" class="lss-tab-btn active" role="tab" tabindex="0" aria-selected="true" data-tab="pk">
             1. Matter <i>P</i>(<i>k</i>) &amp; Baryonic Feedback
           </button>
-          <button type="button" class="lss-tab-btn" role="tab" aria-selected="false" data-tab="rsd">
+          <button type="button" class="lss-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="rsd">
             2. 2D RSD <i>P</i>(<i>k</i><sub>⊥</sub>, <i>k</i><sub>∥</sub>) &amp; Multipoles
           </button>
-          <button type="button" class="lss-tab-btn" role="tab" aria-selected="false" data-tab="bao">
+          <button type="button" class="lss-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="bao">
             3. BAO <i>ξ</i>(<i>r</i>) Peak &amp; DESI Y1 <i>f</i><i>σ</i><sub>8</sub>(<i>z</i>)
           </button>
-          <button type="button" class="lss-tab-btn" role="tab" aria-selected="false" data-tab="hmf">
+          <button type="button" class="lss-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="hmf">
             4. Halo Mass Function &amp; Bias
           </button>
         </nav>
@@ -661,7 +661,7 @@ export class LssBaoModal {
                     <span class="lss-card-meta mono" data-slot="pk-badge">EH98 + Halofit</span>
                   </div>
                   <div class="lss-canvas-wrap">
-                    <canvas data-canvas="pk"></canvas>
+                    <canvas role="img" data-canvas="pk" aria-label="Lss Bao pk plot"></canvas>
                   </div>
                 </div>
                 <div class="lss-canvas-card lss-canvas-tall">
@@ -670,7 +670,7 @@ export class LssBaoModal {
                     <span class="lss-card-meta mono" data-slot="sbary-badge">TNG300 | SIMBA | FLAMINGO</span>
                   </div>
                   <div class="lss-canvas-wrap">
-                    <canvas data-canvas="sbary"></canvas>
+                    <canvas role="img" data-canvas="sbary" aria-label="Lss Bao sbary plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -708,7 +708,7 @@ export class LssBaoModal {
                     <span class="lss-card-meta mono" data-slot="rsd2d-badge">Kaiser + FoG</span>
                   </div>
                   <div class="lss-canvas-wrap">
-                    <canvas data-canvas="rsd2d"></canvas>
+                    <canvas role="img" data-canvas="rsd2d" aria-label="Lss Bao rsd2d plot"></canvas>
                   </div>
                 </div>
                 <div class="lss-canvas-card lss-canvas-tall">
@@ -717,7 +717,7 @@ export class LssBaoModal {
                     <span class="lss-card-meta mono" data-slot="rsdmult-badge">Gauss-Legendre</span>
                   </div>
                   <div class="lss-canvas-wrap">
-                    <canvas data-canvas="rsdmult"></canvas>
+                    <canvas role="img" data-canvas="rsdmult" aria-label="Lss Bao rsdmult plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -752,7 +752,7 @@ export class LssBaoModal {
                     <span class="lss-card-meta mono" data-slot="xi-badge">r<sub>BAO</sub> ~ 103 h<sup>−1</sup> Mpc</span>
                   </div>
                   <div class="lss-canvas-wrap">
-                    <canvas data-canvas="xi"></canvas>
+                    <canvas role="img" data-canvas="xi" aria-label="Lss Bao xi plot"></canvas>
                   </div>
                 </div>
                 <div class="lss-canvas-card lss-canvas-tall">
@@ -761,7 +761,7 @@ export class LssBaoModal {
                     <span class="lss-card-meta mono" data-slot="fs8-badge">Exact Growth ODE</span>
                   </div>
                   <div class="lss-canvas-wrap">
-                    <canvas data-canvas="fs8"></canvas>
+                    <canvas role="img" data-canvas="fs8" aria-label="Lss Bao fs8 plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -801,7 +801,7 @@ export class LssBaoModal {
                     <span class="lss-card-meta mono" data-slot="hmf-badge">10<sup>10</sup>–10<sup>16</sup> h<sup>−1</sup> M☉</span>
                   </div>
                   <div class="lss-canvas-wrap">
-                    <canvas data-canvas="hmf"></canvas>
+                    <canvas role="img" data-canvas="hmf" aria-label="Lss Bao hmf plot"></canvas>
                   </div>
                 </div>
                 <div class="lss-canvas-card lss-canvas-tall">
@@ -810,7 +810,7 @@ export class LssBaoModal {
                     <span class="lss-card-meta mono" data-slot="bias-badge">Peak Height ν = δ<sub>c</sub>/σ</span>
                   </div>
                   <div class="lss-canvas-wrap">
-                    <canvas data-canvas="bias"></canvas>
+                    <canvas role="img" data-canvas="bias" aria-label="Lss Bao bias plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -971,11 +971,7 @@ export class LssBaoModal {
   }
 
   private syncTabButtons(): void {
-    this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
-      const isAct = btn.dataset.tab === this.activeTab;
-      btn.classList.toggle('active', isAct);
-      btn.setAttribute('aria-selected', isAct ? 'true' : 'false');
-    });
+    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]')), (btn) => btn.dataset.tab === this.activeTab);
     this.el.querySelectorAll<HTMLElement>('[data-panel]').forEach((panel) => {
       panel.classList.toggle('active', panel.dataset.panel === this.activeTab);
     });
