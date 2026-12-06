@@ -250,6 +250,8 @@ export type SpectraSource = 'rust-local' | 'hf-cloud' | 'synthetic';
 export interface SpectraCastDetail {
   objectId: string;
   source: SpectraSource | null;
+  /** True when the Rust server synthesized spectra from a procedural/demo snapshot instead of real simulation cells. */
+  procedural?: boolean;
   spectra: IonSpectrum[];
   losProfile: LosProfileSample[] | null;
   /** Impact parameter of the sightline actually used (hosted catalog match), in kpc; null when it is the store ray. */
@@ -309,9 +311,15 @@ export function buildBeamReadout(detail: SpectraCastDetail, maxChips = 5): BeamR
     const hi = Math.max(...logTs);
     temperature = lo === hi ? formatKelvin(lo) : `${formatKelvin(lo)} to ${formatKelvin(hi)}`;
   }
+  const sourceLabel =
+    detail.source === 'rust-local' && detail.procedural
+      ? 'Procedural model, not simulation data'
+      : detail.source
+        ? SPECTRA_SOURCE_LABEL[detail.source]
+        : '';
   return {
     chips,
-    sourceLabel: detail.source ? SPECTRA_SOURCE_LABEL[detail.source] : '',
+    sourceLabel,
     temperature,
   };
 }

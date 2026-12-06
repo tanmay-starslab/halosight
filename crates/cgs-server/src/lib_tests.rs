@@ -3466,6 +3466,190 @@ use std::io::Read;
     }
 
     #[tokio::test]
+    async fn test_simulation_inspect_athena_athdf_mesh_domain_and_units_error() {
+        let python = std::env::var("CGS_PYTHON")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "python3".to_string());
+        let has_h5py = std::process::Command::new(&python)
+            .args(["-c", "import h5py, numpy"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !has_h5py {
+            return;
+        }
+        let has_unyt = std::process::Command::new(&python)
+            .args(["-c", "import unyt"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "cgs-server-test-sim-inspect-athdf-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let athdf_path = tmp_dir.join("blast.out1.00010.athdf");
+        let fixture_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../scripts/tests");
+        let status = std::process::Command::new(&python)
+            .args([
+                "-c",
+                "import sys; sys.path.insert(0, sys.argv[1]); from athdf_fixture import write_athdf; write_athdf(sys.argv[2], time=0.75)",
+                fixture_dir.to_str().unwrap(),
+                athdf_path.to_str().unwrap(),
+            ])
+            .status()
+            .expect("invoke python synthetic .athdf writer");
+        assert!(status.success(), "synthetic .athdf writer failed");
+
+        let cache_dir = std::env::temp_dir().join(format!(
+            "cgs-server-test-cache-athdf-ins-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&cache_dir);
+
+        // 1. Without athena_units.json: mesh & code-unit domain arrive, units_error is surfaced
+        let app = build_router(AppState::new("ui/dist", &cache_dir));
+        let req_body = serde_json::json!({ "path": athdf_path.to_string_lossy() });
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/simulation/inspect")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(req_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let parsed: SimulationInspectResponse = serde_json::from_slice(&body).unwrap();
+
+        assert_eq!(parsed.manifest.format, FileFormat::AmrYt);
+        assert_eq!(parsed.manifest.sim_code, SimCodeKind::AthenaGrid);
+        assert_eq!(parsed.manifest.redshift, None);
+        assert_eq!(parsed.manifest.box_size_kpc, None);
+        assert_eq!(parsed.manifest.grid_dims, Some([16, 8, 8]));
+        assert_eq!(parsed.manifest.part_types.gas, 1024);
+        assert_eq!(parsed.coordinates.as_deref(), Some("cartesian"));
+        assert_eq!(parsed.time_code, Some(0.75));
+        assert_eq!(parsed.cycle, Some(10));
+        assert_eq!(parsed.domain_left_code, Some([-1.0, -1.0, -1.0]));
+        assert_eq!(parsed.domain_right_code, Some([1.0, 1.0, 1.0]));
+        assert_eq!(parsed.root_grid_size, Some([16, 8, 8]));
+        assert_eq!(parsed.meshblock_size, Some([8, 8, 8]));
+        assert_eq!(parsed.num_meshblocks, Some(2));
+        assert_eq!(parsed.max_level, Some(0));
+        assert!(parsed.gas_fields.iter().any(|f| f == "rho"));
+        assert!(parsed.gas_fields.iter().any(|f| f == "press"));
+        assert!(parsed.code_units.is_none());
+        assert!(
+            parsed
+                .units_error
+                .as_deref()
+                .is_some_and(|e| e.contains("athena_units.json")),
+            "expected units_error mentioning athena_units.json, got {:?}",
+            parsed.units_error
+        );
+        assert!(
+            parsed.warnings.iter().any(|w| w.contains("athena_units.json")),
+            "expected warnings to surface units_error, got {:?}",
+            parsed.warnings
+        );
+
+        // 2. With athena_units.json, re-inspecting the same .athdf file invalidates the cache
+        //    and inspecting the directory itself resolves the latest .athdf dump.
+        std::fs::write(
+            tmp_dir.join("athena_units.json"),
+            r#"{"length_unit":[1.0,"kpc"],"mass_unit":[1.0e6,"Msun"],"time_unit":[1.0,"Myr"]}"#,
+        )
+        .unwrap();
+        let resp_re = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/simulation/inspect")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(req_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_re.status(), StatusCode::OK);
+        let body_re = resp_re.into_body().collect().await.unwrap().to_bytes();
+        let parsed_re: SimulationInspectResponse = serde_json::from_slice(&body_re).unwrap();
+        assert_eq!(parsed_re.units_error, None);
+        assert!(parsed_re.code_units.is_some());
+        assert!(parsed_re.warnings.is_empty(), "{:?}", parsed_re.warnings);
+
+        let req_dir = serde_json::json!({ "path": tmp_dir.to_string_lossy() });
+        let resp_dir = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/simulation/inspect")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(req_dir.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_dir.status(), StatusCode::OK);
+        let body_dir = resp_dir.into_body().collect().await.unwrap().to_bytes();
+        let parsed_dir: SimulationInspectResponse = serde_json::from_slice(&body_dir).unwrap();
+
+        assert_eq!(parsed_dir.manifest.sim_code, SimCodeKind::AthenaGrid);
+        assert_eq!(parsed_dir.units_error, None);
+        assert!(parsed_dir.code_units.is_some());
+        assert!(parsed_dir.warnings.is_empty(), "{:?}", parsed_dir.warnings);
+        if has_unyt {
+            let bx = parsed_dir
+                .manifest
+                .box_size_kpc
+                .expect("box_size_kpc should be computed when unyt is available");
+            assert!((bx - 2.0).abs() < 1e-9, "expected 2.0 kpc box, got {bx}");
+        }
+
+        // 3. RAMSES output directory must stay RamsesAmr with zero warnings
+        let ramses_dir = tmp_dir.join("output_00001");
+        std::fs::create_dir_all(&ramses_dir).unwrap();
+        std::fs::write(ramses_dir.join("info_00001.txt"), "ncpu = 1\n").unwrap();
+        let app2 = build_router(AppState::new("ui/dist", &cache_dir));
+        let req_ramses = serde_json::json!({ "path": ramses_dir.to_string_lossy() });
+        let resp_ramses = app2
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/simulation/inspect")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(req_ramses.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_ramses.status(), StatusCode::OK);
+        let body_ramses = resp_ramses.into_body().collect().await.unwrap().to_bytes();
+        let parsed_ramses: SimulationInspectResponse =
+            serde_json::from_slice(&body_ramses).unwrap();
+        assert_eq!(parsed_ramses.manifest.sim_code, SimCodeKind::RamsesAmr);
+        assert!(
+            parsed_ramses.warnings.is_empty(),
+            "RAMSES inspect must not emit HDF5 bridge warnings: {:?}",
+            parsed_ramses.warnings
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[tokio::test]
     async fn test_simulation_open_with_bbox_refuses_gappy_multifile_snapshot() {
         let tmp_dir = std::env::temp_dir().join(format!(
             "cgs-server-test-sim-open-gappy-{}",
@@ -4524,6 +4708,111 @@ use std::io::Read;
             rparsed.get("provenance").is_some(),
             "/api/ray/cast must include provenance capsule"
         );
+    }
+
+    #[tokio::test]
+    async fn test_issue_1612_procedural_provenance_on_spectrum_and_ray_cast() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-1612-prov-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_cache);
+
+        // 1. /api/spectrum for catalog / unknown object -> synthetic: true, rust-object-local, snapshot_format=Synthetic
+        let app = build_router(AppState::new("ui/dist", &tmp_cache));
+        let resp_spec = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/spectrum?object_id=cgm-doesnotexist&scale=NOPE&suite=NOPE&box_size=300&remote_hf=true&include_samples=false")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_spec.status(), StatusCode::OK);
+        let bytes = resp_spec.into_body().collect().await.unwrap().to_bytes();
+        let spec_json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(spec_json["source"], "rust-object-local");
+        assert_eq!(spec_json["snapshot_source"], "rust-object:cgm-doesnotexist");
+        assert_eq!(spec_json["synthetic"], true);
+        assert_eq!(spec_json["remote_hf_fallback"], true);
+        assert_eq!(spec_json["provenance"]["snapshot_format"], "Synthetic");
+
+        // 2. /api/ray/cast with object_id -> also synthetic: true and rust-object-local
+        let ray_body = serde_json::json!({
+            "object_id": "cgm-488530",
+            "scale": "CGM",
+            "suite": "TNG50-1",
+            "box_size": 492.8,
+            "include_samples": false,
+            "ray": {
+                "origin_kpc": [-200.0, 15.0, 0.0],
+                "direction": [1.0, 0.0, 0.0],
+                "length_kpc": 400.0,
+                "num_samples": 64
+            }
+        });
+        let resp_ray = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ray/cast")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(ray_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_ray.status(), StatusCode::OK);
+        let rbytes = resp_ray.into_body().collect().await.unwrap().to_bytes();
+        let rjson: serde_json::Value = serde_json::from_slice(&rbytes).unwrap();
+        assert_eq!(rjson["source"], "rust-object-local");
+        assert_eq!(rjson["snapshot_source"], "rust-object:cgm-488530");
+        assert_eq!(rjson["synthetic"], true);
+        assert_eq!(rjson["provenance"]["snapshot_format"], "Synthetic");
+
+        // 3. /api/ray/cast on loaded demo-cgm vs loaded real simulation format
+        let local_ray_body = serde_json::json!({
+            "include_samples": false,
+            "ray": {
+                "origin_kpc": [-150.0, 15.0, 0.0],
+                "direction": [1.0, 0.0, 0.0],
+                "length_kpc": 300.0,
+                "num_samples": 64
+            }
+        });
+        let cases = [
+            (None, "demo-cgm", true, "Synthetic"),
+            (Some(cgs_core::SimFormat::ArepoTng), "/data/cutout.hdf5", false, "ArepoTng"),
+        ];
+        for (fmt, source_label, expect_synth, expect_fmt) in cases {
+            let state = AppState::new("ui/dist", &tmp_cache);
+            let mut snap = cgs_core::GasSnapshot::load_preset("demo-cgm", Some(4_000)).unwrap();
+            if let Some(f) = fmt {
+                snap.meta.format = f;
+            }
+            state.load_snapshot_blocking(snap, source_label.to_string());
+            let resp = build_router(state)
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/ray/cast")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(local_ray_body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let b = resp.into_body().collect().await.unwrap().to_bytes();
+            let j: serde_json::Value = serde_json::from_slice(&b).unwrap();
+            assert_eq!(j["source"], "rust-loaded");
+            assert_eq!(j["snapshot_source"], source_label);
+            assert_eq!(j["synthetic"], expect_synth);
+            assert_eq!(j["provenance"]["snapshot_format"], expect_fmt);
+        }
+        let _ = std::fs::remove_dir_all(&tmp_cache);
     }
 
     #[tokio::test]

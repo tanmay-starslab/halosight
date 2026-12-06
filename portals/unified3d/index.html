@@ -7629,10 +7629,14 @@ function syncPickerInputs(r) {
 function attachRayPicker() {
   const host = document.getElementById("picker-root");
   if (!host) return;
+  const simFormat = String(window.__unified3dViewer?.manifest?.galaxy?.sim ?? "");
+  const isSyntheticLocal = /^synthetic$/i.test(simFormat.trim());
   const note =
     mode === "hosted"
       ? `Click sightline, Shift+Click canvas to aim, or drag sliders — ${scale} 256³ HF Proxy`
-      : "Click sightline, Shift+Click canvas to aim, or drag sliders — Live Rust SALSA + CLOUDY";
+      : isSyntheticLocal
+        ? "Click sightline, Shift+Click canvas to aim, or drag sliders — Procedural object model (not simulation data)"
+        : "Click sightline, Shift+Click canvas to aim, or drag sliders — Live Rust SALSA + CLOUDY";
   host.innerHTML = `
     <div class="local-picker">
       <div class="local-picker-row">

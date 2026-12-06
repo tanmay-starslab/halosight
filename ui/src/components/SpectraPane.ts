@@ -26,6 +26,9 @@ import {
   fetchHostedCatalog,
   formatPhysicalLength,
   getPhysicalRayBounds,
+  isProceduralServerSnapshot,
+  LIVE_RUST_PROVENANCE,
+  PROCEDURAL_OBJECT_PROVENANCE,
   resolveHostedBaseUrl,
   SCALE_PHYSICS,
   toServerAssetUrl,
@@ -1017,6 +1020,247 @@ export function surveyBRange(
   return { b_min_kpc: lo, b_max_kpc: hi };
 }
 
+export interface SpectraProvenanceInput {
+  salsaProv: { badgeText: string; title: string; segments: string[] } | null;
+  hasSpectra: boolean;
+  retryBarVisible: boolean;
+  lastSource: 'rust-local' | 'hf-cloud' | 'synthetic';
+  lastProvenance: string;
+  provenanceCapsule: SightlineProvenanceCapsule | null;
+  serverSource: string | null;
+  serverSynthetic: boolean;
+  isLocal: boolean;
+  isCustomRay: boolean;
+  hasLocalSurvey: boolean;
+  isHostedActive: boolean;
+  activeHosted: HostedSightlineMeta | null;
+  localSurveyCount: number;
+  spectraCount: number;
+  physB: number;
+  unit: CosmicObject['unit'];
+}
+
+export interface SpectraProvenanceDisplay {
+  badgeText: string;
+  badgeColor: string;
+  badgeTipTitle: string;
+  badgeTip: string;
+  detailHtml: string;
+  detailText: string | null;
+  detailTipTitle: string | null;
+  detailTip: string | null;
+  rayId: string;
+}
+
+/**
+ * Pure provenance badge + detail chip resolver for the Spectra footer.
+ * Distinguishes real loaded simulation snapshots (`Live Rust SALSA + CLOUDY`, emerald)
+ * from server procedural/demo snapshots (`Procedural object model`, gold) and offline JS previews.
+ */
+export function resolveSpectraProvenanceDisplay(
+  input: SpectraProvenanceInput,
+): SpectraProvenanceDisplay {
+  const {
+    salsaProv,
+    hasSpectra,
+    retryBarVisible,
+    lastSource,
+    lastProvenance,
+    provenanceCapsule,
+    serverSource,
+    serverSynthetic,
+    isLocal,
+    isCustomRay,
+    hasLocalSurvey,
+    isHostedActive,
+    activeHosted,
+    localSurveyCount,
+    spectraCount,
+    physB,
+    unit,
+  } = input;
+
+  const isSynthetic = !salsaProv && lastSource === 'synthetic';
+  const cleanProvenance = sanitizeDots(lastProvenance || '');
+  // No engine name until a spectrum has arrived: the fall-through below would name the wrong one.
+  const awaitingData = !salsaProv && !hasSpectra;
+  const isServerProcedural =
+    !salsaProv &&
+    !isSynthetic &&
+    !isHostedActive &&
+    !awaitingData &&
+    lastSource === 'rust-local' &&
+    isProceduralServerSnapshot({
+      serverSource,
+      synthetic: serverSynthetic,
+      provenanceCapsule,
+    });
+
+  const badgeText = salsaProv
+    ? salsaProv.badgeText
+    : awaitingData
+      ? ''
+      : isSynthetic
+        ? 'Offline preview'
+        : isHostedActive
+          ? (cleanProvenance || 'THOR / CLOUDY c17.03').replace(' / ', ' + ').replace(/\s*\(HF SSD\)$/, '')
+          : isServerProcedural
+            ? 'Procedural object model'
+            : LIVE_RUST_PROVENANCE;
+
+  const badgeColor = salsaProv
+    ? 'var(--accent-text)'
+    : isSynthetic || isServerProcedural
+      ? 'var(--gold)'
+      : isHostedActive
+        ? 'var(--text-secondary)'
+        : 'var(--emerald)';
+
+  const badgeTipTitle = salsaProv || isSynthetic || isServerProcedural || (isHostedActive && !awaitingData)
+    ? badgeText
+    : '';
+  const badgeTip = salsaProv
+    ? salsaProv.title
+    : isSynthetic || (isHostedActive && !awaitingData)
+      ? cleanProvenance
+      : isServerProcedural
+        ? (cleanProvenance || PROCEDURAL_OBJECT_PROVENANCE)
+        : '';
+
+  const rayId = (isHostedActive || hasLocalSurvey) && activeHosted && !awaitingData ? activeHosted.sid : '';
+  const bTxt = formatPhysicalLength(physB, unit, false);
+
+  if (awaitingData) {
+    return {
+      badgeText,
+      badgeColor,
+      badgeTipTitle,
+      badgeTip,
+      detailHtml: '',
+      detailText: retryBarVisible ? 'No spectra' : 'Loading spectra',
+      detailTipTitle: null,
+      detailTip: null,
+      rayId,
+    };
+  }
+  if (salsaProv) {
+    return {
+      badgeText,
+      badgeColor,
+      badgeTipTitle,
+      badgeTip,
+      detailHtml: salsaProv.segments
+        .map((seg) => `<span>${escapeHtml(seg)}</span>`)
+        .join('<span class="v-sep" aria-hidden="true"></span>'),
+      detailText: null,
+      detailTipTitle: 'SALSA Spectrum Provenance',
+      detailTip: salsaProv.title,
+      rayId,
+    };
+  }
+  if (isSynthetic) {
+    return {
+      badgeText,
+      badgeColor,
+      badgeTipTitle,
+      badgeTip,
+      detailHtml: `<span>JS synthesizer</span><span class="v-sep" aria-hidden="true"></span><span>b = ${escapeHtml(bTxt)}</span>`,
+      detailText: null,
+      detailTipTitle: 'Offline Preview',
+      detailTip: 'No server reached: procedural spectra, not simulation data.',
+      rayId,
+    };
+  }
+  if (isHostedActive && activeHosted) {
+    const compTxt =
+      activeHosted.totalComponents > 0
+        ? `${activeHosted.totalComponents} components`
+        : `${spectraCount} ions`;
+    return {
+      badgeText,
+      badgeColor,
+      badgeTipTitle,
+      badgeTip,
+      detailHtml: `<span>${escapeHtml(compTxt)}</span>`,
+      detailText: null,
+      detailTipTitle: `Sightline ${activeHosted.sid}`,
+      detailTip: `${activeHosted.orientation}, b = ${activeHosted.bKpc.toFixed(2)} kpc, φ = ${Math.round(activeHosted.azimuthDeg)}°, cache: ${activeHosted.cacheStatus}`,
+      rayId,
+    };
+  }
+  if (hasLocalSurvey && activeHosted) {
+    const rayTxt = `${localSurveyCount} ray${localSurveyCount === 1 ? '' : 's'}`;
+    return {
+      badgeText,
+      badgeColor,
+      badgeTipTitle,
+      badgeTip,
+      detailHtml: `<span>b = ${escapeHtml(bTxt)}</span><span class="v-sep" aria-hidden="true"></span><span>${rayTxt}</span>`,
+      detailText: null,
+      detailTipTitle: isServerProcedural
+        ? `Procedural Sightline ${activeHosted.sid}`
+        : `Local SALSA Sightline ${activeHosted.sid}`,
+      detailTip: isServerProcedural
+        ? `Procedural synthetic snapshot: b = ${activeHosted.bKpc.toFixed(2)} kpc, φ = ${Math.round(activeHosted.azimuthDeg)}°`
+        : `b = ${activeHosted.bKpc.toFixed(2)} kpc, φ = ${Math.round(activeHosted.azimuthDeg)}°`,
+      rayId,
+    };
+  }
+  if (isLocal) {
+    if (isServerProcedural) {
+      return {
+        badgeText,
+        badgeColor,
+        badgeTipTitle,
+        badgeTip,
+        detailHtml: `<span>Procedural snapshot</span><span class="v-sep" aria-hidden="true"></span><span>b = ${escapeHtml(bTxt)}</span>`,
+        detailText: null,
+        detailTipTitle: 'Procedural Snapshot',
+        detailTip: 'Procedural synthetic gas snapshot on server, not real simulation data.',
+        rayId,
+      };
+    }
+    return {
+      badgeText,
+      badgeColor,
+      badgeTipTitle,
+      badgeTip,
+      detailHtml: `<span>Local HDF5</span><span class="v-sep" aria-hidden="true"></span><span>b = ${escapeHtml(bTxt)}</span>`,
+      detailText: null,
+      detailTipTitle: 'Local HDF5 Synthesis',
+      detailTip: 'Live Rust KD-tree SALSA + CLOUDY c17.03 synthesis.',
+      rayId,
+    };
+  }
+  if (isServerProcedural) {
+    const chipLabel = isCustomRay ? 'Custom ray (procedural)' : 'Procedural fallback';
+    return {
+      badgeText,
+      badgeColor,
+      badgeTipTitle,
+      badgeTip,
+      detailHtml: `<span>${escapeHtml(chipLabel)}</span><span class="v-sep" aria-hidden="true"></span><span>b = ${escapeHtml(bTxt)}</span>`,
+      detailText: null,
+      detailTipTitle: isCustomRay ? 'Custom Ray (Procedural Gas)' : 'Procedural Object Fallback',
+      detailTip:
+        'Procedural object model (not simulation data): Rust server synthesized cells from object_id, scale, and suite.',
+      rayId,
+    };
+  }
+  const modeLabel = isCustomRay ? 'Custom ray' : 'Rust fallback';
+  return {
+    badgeText,
+    badgeColor,
+    badgeTipTitle,
+    badgeTip,
+    detailHtml: `<span>${escapeHtml(modeLabel)}</span><span class="v-sep" aria-hidden="true"></span><span>b = ${escapeHtml(bTxt)}</span>`,
+    detailText: null,
+    detailTipTitle: modeLabel,
+    detailTip: 'Live Rust SALSA + CLOUDY synthesis.',
+    rayId,
+  };
+}
+
 export class SpectraPane {
   readonly el: HTMLElement;
   onIonFocusChange?: (ionId: string) => void;
@@ -1196,6 +1440,8 @@ export class SpectraPane {
   private lastControlStatus: { lsfLabel: string; frameReason: string | null } | null = null;
   private onControlStatus?: SpectraPaneOptions['onControlStatus'];
   private lastProvenanceCapsule: SightlineProvenanceCapsule | null = null;
+  private lastServerSource: string | null = null;
+  private lastServerSynthetic = false;
   private lastAnomalies: SightlineAnomalyFlag[] = [];
   private lastMultiMessenger: MultiMessengerIntegrals | null = null;
   private lastAbsorbers: SpiceAbsorber[] = [];
@@ -2040,6 +2286,9 @@ export class SpectraPane {
         this.setSelectedIonId(converted[0].ionId);
       }
       this.lastSource = 'rust-local';
+      this.lastServerSource = null;
+      this.lastServerSynthetic = false;
+      this.lastProvenanceCapsule = null;
       this.lastProvenance = sanitizeDots(tng.buildSalsaProvenanceLabel(payload));
       this.viewMode = 'spectra';
       const st = store.get();
@@ -2104,6 +2353,9 @@ export class SpectraPane {
     this.spectra = [spec];
     this.setSelectedIonId(spec.ionId);
     this.lastSource = 'rust-local';
+    this.lastServerSource = null;
+    this.lastServerSynthetic = false;
+    this.lastProvenanceCapsule = null;
     this.lastProvenance = sanitizeDots(`Imported 1D table: ${table.filename} (${table.rowCount} samples)`);
     this.viewMode = 'spectra';
     const st = store.get();
@@ -2146,6 +2398,9 @@ export class SpectraPane {
     this.spectra = [spec];
     this.setSelectedIonId(spec.ionId);
     this.lastSource = 'rust-local';
+    this.lastServerSource = null;
+    this.lastServerSynthetic = false;
+    this.lastProvenanceCapsule = null;
     const modeTag =
       payload.source_mode === 'live_archive'
         ? 'Live Archive'
@@ -2890,6 +3145,7 @@ export class SpectraPane {
     dispatchSpectraCast({
       objectId,
       source: this.lastSource,
+      procedural: this.lastServerSynthetic,
       spectra: this.spectra,
       losProfile,
       hostedImpactKpc,
@@ -6501,100 +6757,60 @@ export class SpectraPane {
       this.activeHosted !== null;
     const isHostedActive =
       !isExternalSalsaOnly && !isLocal && this.lastSource === 'hf-cloud' && this.activeHosted !== null;
-    const isSynthetic = !isExternalSalsaOnly && this.lastSource === 'synthetic';
-
-    const cleanProvenance = sanitizeDots(this.lastProvenance || '');
     const salsaProv =
       isExternalSalsaOnly && this.externalSalsaPayload && this.tngClientMod
         ? this.tngClientMod.buildSalsaSpectraOnlyProvenance(this.externalSalsaPayload)
         : null;
-    // No engine name until a spectrum has arrived: the fall-through below would name the wrong one.
-    const awaitingData = !salsaProv && this.spectra.length === 0;
-    const badgeText = salsaProv
-      ? salsaProv.badgeText
-      : awaitingData
-        ? ''
-        : isSynthetic
-          ? 'Offline preview'
-          : isHostedActive
-            ? (cleanProvenance || 'THOR / CLOUDY c17.03').replace(' / ', ' + ').replace(/\s*\(HF SSD\)$/, '')
-            : 'Live Rust SALSA + CLOUDY';
+    const display = resolveSpectraProvenanceDisplay({
+      salsaProv,
+      hasSpectra: this.spectra.length > 0,
+      retryBarVisible: this.retryBarEl?.hidden === false,
+      lastSource: this.lastSource,
+      lastProvenance: this.lastProvenance,
+      provenanceCapsule: this.lastProvenanceCapsule,
+      serverSource: this.lastServerSource,
+      serverSynthetic: this.lastServerSynthetic,
+      isLocal,
+      isCustomRay: store.isCustomRayActive(),
+      hasLocalSurvey,
+      isHostedActive,
+      activeHosted: this.activeHosted,
+      localSurveyCount: this.localSurveyEntries.length,
+      spectraCount: this.spectra.length,
+      physB: hasLocalSurvey && this.activeHosted ? this.activeHosted.bKpc : physB,
+      unit: hasLocalSurvey ? 'kpc' : bounds.unit,
+    });
+    const badgeText = display.badgeText;
 
     if (this.provenanceBadgeEl) {
       this.provenanceBadgeEl.textContent = badgeText;
-      const badgeTip = salsaProv
-        ? salsaProv.title
-        : isSynthetic || (isHostedActive && !awaitingData)
-          ? cleanProvenance
-          : '';
-      if (badgeTip) {
-        this.provenanceBadgeEl.setAttribute('data-tip-title', badgeText);
-        this.provenanceBadgeEl.setAttribute('data-tip', badgeTip);
+      if (display.badgeTip) {
+        this.provenanceBadgeEl.setAttribute('data-tip-title', display.badgeTipTitle);
+        this.provenanceBadgeEl.setAttribute('data-tip', display.badgeTip);
       } else {
         this.provenanceBadgeEl.removeAttribute('data-tip-title');
         this.provenanceBadgeEl.removeAttribute('data-tip');
       }
-      this.provenanceBadgeEl.style.color = salsaProv
-        ? 'var(--accent-text)'
-        : isSynthetic
-          ? 'var(--gold)'
-          : isHostedActive
-            ? 'var(--text-secondary)'
-            : 'var(--emerald)';
+      this.provenanceBadgeEl.style.color = display.badgeColor;
     }
 
     if (this.provenanceDetailEl) {
-      const rayId = (isHostedActive || hasLocalSurvey) && this.activeHosted && !awaitingData ? this.activeHosted.sid : '';
-      this.rayIdBtn.hidden = !rayId;
-      this.rayIdBtn.dataset.rayId = rayId;
-      this.rayIdBtn.setAttribute('data-tip', rayId);
-      this.rayIdBtn.setAttribute('aria-label', rayId ? `Copy ray ID ${rayId}` : 'Copy ray ID');
-      if (awaitingData) {
-        this.provenanceDetailEl.textContent = this.retryBarEl?.hidden === false ? 'No spectra' : 'Loading spectra';
+      this.rayIdBtn.hidden = !display.rayId;
+      this.rayIdBtn.dataset.rayId = display.rayId;
+      this.rayIdBtn.setAttribute('data-tip', display.rayId);
+      this.rayIdBtn.setAttribute('aria-label', display.rayId ? `Copy ray ID ${display.rayId}` : 'Copy ray ID');
+      if (display.detailText !== null) {
+        this.provenanceDetailEl.textContent = display.detailText;
         this.provenanceDetailEl.removeAttribute('data-tip-title');
         this.provenanceDetailEl.removeAttribute('data-tip');
-      } else if (salsaProv) {
-        this.provenanceDetailEl.innerHTML = salsaProv.segments
-          .map((seg) => `<span>${escapeHtml(seg)}</span>`)
-          .join('<span class="v-sep" aria-hidden="true"></span>');
-        this.provenanceDetailEl.setAttribute('data-tip-title', 'SALSA Spectrum Provenance');
-        this.provenanceDetailEl.setAttribute('data-tip', salsaProv.title);
-      } else if (isSynthetic) {
-        const bTxt = formatPhysicalLength(physB, bounds.unit, false);
-        this.provenanceDetailEl.innerHTML = `<span>JS synthesizer</span><span class="v-sep" aria-hidden="true"></span><span>b = ${escapeHtml(bTxt)}</span>`;
-        this.provenanceDetailEl.setAttribute('data-tip-title', 'Offline Preview');
-        this.provenanceDetailEl.setAttribute('data-tip', 'No server reached: procedural spectra, not simulation data.');
-      } else if (isHostedActive && this.activeHosted) {
-        const compTxt =
-          this.activeHosted.totalComponents > 0
-            ? `${this.activeHosted.totalComponents} components`
-            : `${this.spectra.length} ions`;
-        // The ray ID lives in the copy button; b is already in the spectra header.
-        this.provenanceDetailEl.innerHTML = `<span>${escapeHtml(compTxt)}</span>`;
-        this.provenanceDetailEl.setAttribute('data-tip-title', `Sightline ${this.activeHosted.sid}`);
-        this.provenanceDetailEl.setAttribute(
-          'data-tip',
-          `${this.activeHosted.orientation}, b = ${this.activeHosted.bKpc.toFixed(2)} kpc, φ = ${Math.round(this.activeHosted.azimuthDeg)}°, cache: ${this.activeHosted.cacheStatus}`,
-        );
-      } else if (hasLocalSurvey && this.activeHosted) {
-        const bTxt = this.formatHostedImpact(this.activeHosted.bKpc, state, false);
-        this.provenanceDetailEl.innerHTML = `<span>b = ${escapeHtml(bTxt)}</span><span class="v-sep" aria-hidden="true"></span><span>${this.localSurveyEntries.length} ray${this.localSurveyEntries.length === 1 ? '' : 's'}</span>`;
-        this.provenanceDetailEl.setAttribute('data-tip-title', `Local SALSA Sightline ${this.activeHosted.sid}`);
-        this.provenanceDetailEl.setAttribute(
-          'data-tip',
-          `b = ${this.activeHosted.bKpc.toFixed(2)} kpc, φ = ${Math.round(this.activeHosted.azimuthDeg)}°`,
-        );
-      } else if (isLocal) {
-        const bTxt = formatPhysicalLength(physB, bounds.unit, false);
-        this.provenanceDetailEl.innerHTML = `<span>Local HDF5</span><span class="v-sep" aria-hidden="true"></span><span>b = ${escapeHtml(bTxt)}</span>`;
-        this.provenanceDetailEl.setAttribute('data-tip-title', 'Local HDF5 Synthesis');
-        this.provenanceDetailEl.setAttribute('data-tip', 'Live Rust KD-tree SALSA + CLOUDY c17.03 synthesis.');
       } else {
-        const modeLabel = store.isCustomRayActive() ? 'Custom ray' : 'Rust fallback';
-        const bTxt = formatPhysicalLength(physB, bounds.unit, false);
-        this.provenanceDetailEl.innerHTML = `<span>${escapeHtml(modeLabel)}</span><span class="v-sep" aria-hidden="true"></span><span>b = ${escapeHtml(bTxt)}</span>`;
-        this.provenanceDetailEl.setAttribute('data-tip-title', modeLabel);
-        this.provenanceDetailEl.setAttribute('data-tip', 'Live Rust SALSA + CLOUDY synthesis.');
+        this.provenanceDetailEl.innerHTML = display.detailHtml;
+        if (display.detailTipTitle) {
+          this.provenanceDetailEl.setAttribute('data-tip-title', display.detailTipTitle);
+        }
+        if (display.detailTip) {
+          this.provenanceDetailEl.setAttribute('data-tip', display.detailTip);
+        }
       }
 
       const physSettings = settingsStore.get();
@@ -7039,7 +7255,12 @@ export class SpectraPane {
     const anomalies = this.lastAnomalies;
     const parts: string[] = [];
     if (cap) {
-      const starsTag = cap.stars_source === 'parttype4' ? 'PartType4' : 'Gas-Proxy';
+      const isSynthCap = /^synthetic$/i.test(cap.snapshot_format);
+      const starsTag = isSynthCap
+        ? 'Procedural'
+        : cap.stars_source === 'parttype4'
+          ? 'PartType4'
+          : 'Gas-Proxy';
       parts.push(starsTag);
       if (cap.eeos_applied) parts.push('eEOS');
       if (cap.lut_clamped_fraction > 0.05) {
@@ -7062,7 +7283,7 @@ export class SpectraPane {
     const tipLines: string[] = [];
     if (cap) {
       tipLines.push(
-        `Provenance: ${cap.cloudy_table} | Stars: ${cap.stars_source} | eEOS: ${cap.eeos_applied ? 'applied' : 'off'} | LUT clamped: ${(cap.lut_clamped_fraction * 100).toFixed(1)}%`,
+        `Provenance: ${cap.snapshot_format} | ${cap.cloudy_table} | Stars: ${cap.stars_source} | eEOS: ${cap.eeos_applied ? 'applied' : 'off'} | LUT clamped: ${(cap.lut_clamped_fraction * 100).toFixed(1)}%`,
       );
     }
     for (const a of anomalies) {
@@ -7242,6 +7463,8 @@ export class SpectraPane {
       if (ctrl.signal.aborted) return;
       this.spectra = res.spectra;
       this.lastSource = res.source;
+      this.lastServerSource = res.serverSource ?? null;
+      this.lastServerSynthetic = Boolean(res.serverSynthetic);
       this.lastNoiseSeed = BigInt(res.noiseSeed ?? 42);
       this.lastProvenance = sanitizeDots(res.provenance);
       if (res.error && this.retryBarEl && this.retryMsgEl) {
