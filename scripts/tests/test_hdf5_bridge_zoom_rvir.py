@@ -1,0 +1,136 @@
+"""Regression tests for Issue #1509: cosmological zoom-in R200c sizing in hdf5_mmap_bridge."""
+
+from __future__ import annotations
+
+import pathlib
+import sys
+
+import h5py
+import numpy as np
+import pytest
+
+SCRIPTS_DIR = pathlib.Path(__file__).resolve().parents[1]
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+
+import hdf5_mmap_bridge as bridge  # noqa: E402
+
+
+def _write_zoom_hdf5(
+    path: pathlib.Path,
+    *,
+    box_ckpc_h: float = 58480.0,
+    h: float = 0.68,
+    omega_m: float = 0.31,
+    omega_lambda: float = 0.69,
+    n_halo_gas: int = 800,
+    n_zoom_gas: int = 2400,
+    n_halo_dm: int = 1600,
+    n_zoom_dm: int = 800,
+    use_mass_table_for_dm: bool = False,
+) -> None:
+    """Create a synthetic FIRE-like cosmological zoom-in HDF5 snapshot.
+
+    Places a dwarf halo (M200c ~ 2.2e11 Msun, R200c ~ 125 kpc) at box center,
+    embedded in a 2.5 Mpc high-resolution zoom-in region (r_p90 ~ 1800 kpc).
+    """
+    rng = np.random.default_rng(1509)
+    center_phys = np.array([42000.0, 41000.0, 39000.0], dtype=np.float64)
+
+    def _sphere_pts(n: int, r_lo: float, r_hi: float, power: float = 1.0) -> np.ndarray:
+        u = rng.uniform(0.0, 1.0, size=n) ** power
+        r = r_lo + (r_hi - r_lo) * u
+        cos_t = rng.uniform(-1.0, 1.0, size=n)
+        sin_t = np.sqrt(np.maximum(0.0, 1.0 - cos_t * cos_t))
+        phi = rng.uniform(0.0, 2.0 * np.pi, size=n)
+        return center_phys + r[:, None] * np.stack([sin_t * np.cos(phi), sin_t * np.sin(phi), cos_t], axis=1)
+
+    # Halo gas: ~2e10 Msun within 110 kpc; Zoom-in IGM gas: ~4e10 Msun spread over 300..2300 kpc
+    c_g_halo = _sphere_pts(n_halo_gas, 0.5, 110.0, power=2.0)
+    c_g_zoom = _sphere_pts(n_zoom_gas, 300.0, 2300.0, power=0.6)
+    c_gas = np.vstack([c_g_halo, c_g_zoom])
+    r_gas = np.linalg.norm(c_gas - center_phys, axis=1)
+    m_gas_msun = np.concatenate([
+        np.full(n_halo_gas, 2.0e10 / n_halo_gas),
+        np.full(n_zoom_gas, 4.0e10 / n_zoom_gas),
+    ])
+    rho_cgs = np.where(r_gas < 15.0, 1e-24, np.where(r_gas < 120.0, 1e-27, 1e-30))
+    # Convert physical kpc -> code ckpc/h (at a=1: code = phys * h)
+    # Convert Msun -> code 1e10 Msun/h (code = msun * h / 1e10)
+    coord_to_code = h
+    mass_to_code = h / 1.0e10
+    rho_to_code = (3.085677581491367e21 ** 3) / (1.98847e43 * (h ** 2))
+
+    # Halo DM: ~2.0e11 Msun within 120 kpc; Zoom-in DM: ~2.0e11 Msun over 300..2300 kpc
+    c_dm_halo = _sphere_pts(n_halo_dm, 1.0, 120.0, power=1.5)
+    c_dm_zoom = _sphere_pts(n_zoom_dm, 300.0, 2300.0, power=0.6)
+    c_dm = np.vstack([c_dm_halo, c_dm_zoom])
+    dm_part_msun = 2.0e11 / n_halo_dm
+    m_dm_msun = np.full(c_dm.shape[0], dm_part_msun)
+
+    with h5py.File(path, "w") as f:
+        hdr = f.create_group("Header")
+        hdr.attrs["BoxSize"] = box_ckpc_h
+        hdr.attrs["Time"] = 1.0
+        hdr.attrs["Redshift"] = 0.0
+        hdr.attrs["HubbleParam"] = h
+        hdr.attrs["Omega0"] = omega_m
+        hdr.attrs["OmegaLambda"] = omega_lambda
+        hdr.attrs["Flag_Metals"] = 11
+        hdr.attrs["NumFilesPerSnapshot"] = 1
+        hdr.attrs["NumPart_ThisFile"] = np.array([c_gas.shape[0], c_dm.shape[0], 0, 0, 0, 0], dtype=np.int64)
+        hdr.attrs["NumPart_Total"] = np.array([c_gas.shape[0], c_dm.shape[0], 0, 0, 0, 0], dtype=np.int64)
+        mt = np.zeros(6, dtype=np.float64)
+        if use_mass_table_for_dm:
+            mt[1] = dm_part_msun * mass_to_code
+        hdr.attrs["MassTable"] = mt
+
+        p0 = f.create_group("PartType0")
+        p0.create_dataset("Coordinates", data=(c_gas * coord_to_code).astype(np.float32))
+        p0.create_dataset("Velocities", data=np.zeros_like(c_gas, dtype=np.float32))
+        p0.create_dataset("Masses", data=(m_gas_msun * mass_to_code).astype(np.float32))
+        p0.create_dataset("Density", data=(rho_cgs * rho_to_code).astype(np.float32))
+        p0.create_dataset("InternalEnergy", data=np.full(c_gas.shape[0], 500.0, dtype=np.float32))
+        p0.create_dataset("ElectronAbundance", data=np.full(c_gas.shape[0], 1.15, dtype=np.float32))
+        p0.create_dataset("SmoothingLength", data=np.full(c_gas.shape[0], 2.0, dtype=np.float32))
+
+        p1 = f.create_group("PartType1")
+        p1.create_dataset("Coordinates", data=(c_dm * coord_to_code).astype(np.float32))
+        if not use_mass_table_for_dm:
+            p1.create_dataset("Masses", data=(m_dm_msun * mass_to_code).astype(np.float32))
+
+
+@pytest.mark.parametrize("use_mass_table", [False, True])
+def test_zoom_in_rvir_not_inflated_by_lagrangian_region(tmp_path: pathlib.Path, use_mass_table: bool) -> None:
+    snap = tmp_path / f"zoom_mt_{int(use_mass_table)}.hdf5"
+    _write_zoom_hdf5(snap, use_mass_table_for_dm=use_mass_table)
+
+    meta, _arrays, _stars, _stats = bridge.load_parttype0_multifile(str(snap))
+    assert 90.0 <= meta["rvir_kpc"] <= 170.0, f"expected dwarf R200c ~125 kpc, got {meta['rvir_kpc']}"
+    assert meta["box_size_kpc"] <= 600.0, f"expected compact L0 box, got {meta['box_size_kpc']}"
+    assert abs(meta["box_size_kpc"] - 3.2 * meta["rvir_kpc"]) < 20.0
+
+
+def test_zoom_in_rvir_consistent_under_max_cells_striding(tmp_path: pathlib.Path) -> None:
+    snap = tmp_path / "zoom_strided.hdf5"
+    _write_zoom_hdf5(snap)
+
+    meta_full, _, _, _ = bridge.load_parttype0_multifile(str(snap))
+    meta_strided, _, _, _ = bridge.load_parttype0_multifile(str(snap), max_cells=600)
+    assert abs(meta_strided["rvir_kpc"] - meta_full["rvir_kpc"]) / meta_full["rvir_kpc"] < 0.25
+
+
+def test_tight_subhalo_cutout_keeps_existing_sizing(tmp_path: pathlib.Path) -> None:
+    """A tight TNG-like subhalo cutout (r_p90 ~ R200c) must not be shrunk by zoom-in sizing."""
+    snap = tmp_path / "cutout_tight.hdf5"
+    _write_zoom_hdf5(
+        snap,
+        box_ckpc_h=24000.0,
+        n_halo_gas=1500,
+        n_zoom_gas=20,
+        n_halo_dm=1500,
+        n_zoom_dm=20,
+    )
+    meta, _, _, _ = bridge.load_parttype0_multifile(str(snap))
+    assert 60.0 <= meta["rvir_kpc"] <= 160.0
+    assert meta["box_size_kpc"] <= 600.0
