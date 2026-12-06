@@ -15,13 +15,117 @@ import { getPlotTheme } from '../utils/plotTheme';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist } from '../lib/rovingTablist';
-import { setDetectedOnlyBadge } from '../lib/engineLabel';
 export type PpxfTabId = 'spectrum' | 'losvd-gas' | 'export';
+export type PpxfEngineMode = 'auto' | 'upstream' | 'preview';
 export type PpxfPresetId =
   | 'early_type_elliptical'
   | 'star_forming_spiral'
   | 'seyfert_agn'
   | 'post_starburst_ea';
+
+export interface CustomPpxfSpectrum {
+  name: string;
+  wavelength_a: number[];
+  flux: number[];
+  flux_err?: number[];
+}
+
+/**
+ * Parse a 2- or 3-column ASCII/CSV/TSV spectrum (`wavelength_a, flux[, flux_err]`) or JSON
+ * payload (`{ wavelength_a, flux, flux_err? }`) for custom pPXF fitting.
+ */
+export function parseCustomPpxfSpectrumText(
+  text: string,
+  name = 'custom_spectrum',
+): CustomPpxfSpectrum {
+  const trimmed = text.trim();
+  if (!trimmed) {
+    throw new Error('Custom spectrum file is empty');
+  }
+  if (trimmed.startsWith('{')) {
+    const obj = JSON.parse(trimmed) as {
+      wavelength_a?: unknown;
+      flux?: unknown;
+      flux_err?: unknown;
+    };
+    if (!Array.isArray(obj.wavelength_a) || !Array.isArray(obj.flux)) {
+      throw new Error('JSON spectrum requires wavelength_a and flux arrays');
+    }
+    const wave = obj.wavelength_a.map(Number);
+    const flux = obj.flux.map(Number);
+    const err = Array.isArray(obj.flux_err) ? obj.flux_err.map(Number) : undefined;
+    if (wave.length < 32 || wave.length !== flux.length) {
+      throw new Error('Custom spectrum requires at least 32 equal-length wavelength_a and flux points');
+    }
+    if (err && err.length !== wave.length) {
+      throw new Error('flux_err length must match wavelength_a');
+    }
+    return { name, wavelength_a: wave, flux, flux_err: err };
+  }
+
+  const wave: number[] = [];
+  const flux: number[] = [];
+  const err: number[] = [];
+  let hasErr = true;
+
+  for (const rawLine of trimmed.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const cols = line.split(/[\s,;]+/).filter(Boolean);
+    if (cols.length < 2) continue;
+    const w = Number(cols[0]);
+    const f = Number(cols[1]);
+    if (!Number.isFinite(w) || !Number.isFinite(f)) {
+      // Skip header line if no rows have been parsed yet
+      if (wave.length === 0) continue;
+      throw new Error(`Non-numeric spectrum row: "${line.slice(0, 48)}"`);
+    }
+    wave.push(w);
+    flux.push(f);
+    if (cols.length >= 3) {
+      const e = Number(cols[2]);
+      if (Number.isFinite(e) && e > 0) {
+        err.push(e);
+      } else {
+        throw new Error('flux_err values must be finite and strictly positive');
+      }
+    } else {
+      hasErr = false;
+    }
+  }
+
+  if (wave.length < 32) {
+    throw new Error(`Custom spectrum requires at least 32 valid rows (found ${wave.length})`);
+  }
+  return {
+    name,
+    wavelength_a: wave,
+    flux,
+    flux_err: hasErr && err.length === wave.length ? err : undefined,
+  };
+}
+
+/**
+ * Compute clean dynamic wavelength axis ticks for any spectral range `[xMin, xMax]`.
+ */
+export function computeWavelengthTicks(xMin: number, xMax: number, targetCount = 6): number[] {
+  if (!Number.isFinite(xMin) || !Number.isFinite(xMax) || xMax <= xMin) {
+    return [];
+  }
+  const span = xMax - xMin;
+  const rawStep = span / Math.max(2, targetCount);
+  const mag = 10 ** Math.floor(Math.log10(rawStep));
+  const norm = rawStep / mag;
+  const niceStep = norm <= 1.5 ? mag : norm <= 3.5 ? 2 * mag : norm <= 7.5 ? 5 * mag : 10 * mag;
+  const start = Math.ceil(xMin / niceStep) * niceStep;
+  const ticks: number[] = [];
+  for (let v = start; v <= xMax + niceStep * 1e-6; v += niceStep) {
+    if (v >= xMin - niceStep * 1e-6 && v <= xMax + niceStep * 1e-6) {
+      ticks.push(Math.round(v * 1e6) / 1e6);
+    }
+  }
+  return ticks;
+}
 
 export interface PpxfBridgeStatus {
   native_engine: string;
@@ -29,8 +133,18 @@ export interface PpxfBridgeStatus {
   external_available: boolean;
   external_version: string | null;
   python_bin: string | null;
+  env_group?: string | null;
   install_cmd: string;
   citation: string;
+}
+
+function fmtFlux(val: number): string {
+  if (!Number.isFinite(val)) return '&mdash;';
+  const abs = Math.abs(val);
+  if (abs > 0 && (abs < 1e-3 || abs >= 1e5)) {
+    return val.toExponential(2);
+  }
+  return val.toFixed(3);
 }
 
 function fmtFinite(val: number, digits: number, signed = false): string {
@@ -91,6 +205,10 @@ interface AbsorptionFeatureSpec {
 }
 
 interface PpxfFitResult {
+  engine_mode?: string;
+  engine_label?: string;
+  upstream_version?: string | null;
+  env_group?: string | null;
   preset_id: string;
   preset_label: string;
   velscale_kms: number;
@@ -129,6 +247,8 @@ interface PresetDefaults {
   sigma_kms: number;
   h3: number;
   h4: number;
+  gas_v_kms: number;
+  gas_sigma_kms: number;
 }
 
 export const PPXF_PRESETS: readonly PresetDefaults[] = [
@@ -139,6 +259,8 @@ export const PPXF_PRESETS: readonly PresetDefaults[] = [
     sigma_kms: 115,
     h3: 0.05,
     h4: -0.02,
+    gas_v_kms: -85,
+    gas_sigma_kms: 75,
   },
   {
     id: 'early_type_elliptical',
@@ -147,6 +269,8 @@ export const PPXF_PRESETS: readonly PresetDefaults[] = [
     sigma_kms: 245,
     h3: -0.04,
     h4: 0.05,
+    gas_v_kms: 120,
+    gas_sigma_kms: 140,
   },
   {
     id: 'seyfert_agn',
@@ -155,6 +279,8 @@ export const PPXF_PRESETS: readonly PresetDefaults[] = [
     sigma_kms: 185,
     h3: -0.02,
     h4: 0.03,
+    gas_v_kms: -65,
+    gas_sigma_kms: 195,
   },
   {
     id: 'post_starburst_ea',
@@ -163,6 +289,8 @@ export const PPXF_PRESETS: readonly PresetDefaults[] = [
     sigma_kms: 155,
     h3: 0.01,
     h4: 0.02,
+    gas_v_kms: 190,
+    gas_sigma_kms: 90,
   },
 ];export interface PpxfToolkitModalOptions {
   onNotify?: (msg: string, sub?: string) => void;
@@ -196,15 +324,21 @@ export class PpxfToolkitModal {
 
   // Controls state
   private preset: PpxfPresetId = 'star_forming_spiral';
+  private engineMode: PpxfEngineMode = 'auto';
   private trueV = -85;
   private trueSigma = 115;
   private trueH3 = 0.05;
   private trueH4 = -0.02;
+  private trueGasV = -85;
+  private trueGasSigma = 75;
+  private gasScale = 1.0;
+  private velscaleKms = 65;
   private snr = 45;
   private degree = 2;
   private mdegree = 2;
   private fitGas = true;
   private tieGas = false;
+  private customSpectrum: CustomPpxfSpectrum | null = null;
 
   // Plot layer visibility
   private showData = true;
@@ -354,6 +488,9 @@ export class PpxfToolkitModal {
     this.trueSigma = found.sigma_kms;
     this.trueH3 = found.h3;
     this.trueH4 = found.h4;
+    this.trueGasV = found.gas_v_kms;
+    this.trueGasSigma = found.gas_sigma_kms;
+    this.gasScale = 1.0;
     this.syncControlsFromState();
   }
 
@@ -682,7 +819,7 @@ export class PpxfToolkitModal {
           <div class="ppxf-title-group">
             <h2 class="ppxf-title">pPXF Full-Spectrum Kinematics Studio</h2>
             <span class="ppxf-ref">Cappellari (2017, 2023)</span>
-            <span class="ppxf-engine-badge" data-ppxf-bridge>Native Rust Engine</span>
+            <span class="ppxf-engine-badge" data-ppxf-bridge>Analytical Preview (Rust VarPro-LM)</span>
             <span class="ppxf-status" data-ppxf-status></span>
           </div>
           <div class="ppxf-header-actions">
@@ -702,8 +839,24 @@ export class PpxfToolkitModal {
 
         <div class="ppxf-controls">
           <label class="ppxf-field">
+            <span>Engine</span>
+            <select data-ppxf-engine-mode>
+              <option value="auto" selected>Auto (Upstream if installed)</option>
+              <option value="upstream">Upstream pPXF (Python)</option>
+              <option value="preview">Analytical Preview (Rust)</option>
+            </select>
+          </label>
+          <label class="ppxf-field">
             <span>Galaxy Preset</span>
             <select data-ppxf-preset>${presetOpts}</select>
+          </label>
+          <label class="ppxf-field">
+            <span>Custom Spectrum</span>
+            <div style="display:flex;align-items:center;gap:6px;">
+              <input type="file" accept=".csv,.tsv,.txt,.dat,.ascii,.json" data-ppxf-upload style="max-width:155px;" />
+              <button type="button" class="ppxf-btn" data-ppxf-clear-custom hidden>Clear</button>
+            </div>
+            <span class="ppxf-status" data-ppxf-custom-label></span>
           </label>
           <label class="ppxf-field">
             <span><i>V</i> (km s<sup>&minus;1</sup>)</span>
@@ -720,6 +873,22 @@ export class PpxfToolkitModal {
           <label class="ppxf-field">
             <span><i>h</i><sub>4</sub></span>
             <input type="number" step="0.01" min="-0.25" max="0.25" value="${this.trueH4}" data-ppxf-h4 />
+          </label>
+          <label class="ppxf-field">
+            <span>Gas <i>V</i> (km s<sup>&minus;1</sup>)</span>
+            <input type="number" step="5" min="-600" max="600" value="${this.trueGasV}" data-ppxf-gas-v />
+          </label>
+          <label class="ppxf-field">
+            <span>Gas <i>&sigma;</i> (km s<sup>&minus;1</sup>)</span>
+            <input type="number" step="5" min="25" max="400" value="${this.trueGasSigma}" data-ppxf-gas-sigma />
+          </label>
+          <label class="ppxf-field">
+            <span>Gas scale</span>
+            <input type="number" step="0.1" min="0" max="10" value="${this.gasScale}" data-ppxf-gas-scale />
+          </label>
+          <label class="ppxf-field">
+            <span>&Delta;<i>v</i> (km s<sup>&minus;1</sup>)</span>
+            <input type="number" step="5" min="25" max="150" value="${this.velscaleKms}" data-ppxf-velscale />
           </label>
           <label class="ppxf-field">
             <span>S/N</span>
@@ -786,6 +955,51 @@ export class PpxfToolkitModal {
       void this.runFit();
     });
 
+    this.el.querySelector('[data-ppxf-engine-mode]')?.addEventListener('change', (ev) => {
+      this.engineMode = (ev.target as HTMLSelectElement).value as PpxfEngineMode;
+      void this.runFit();
+    });
+
+    const uploadInput = this.el.querySelector<HTMLInputElement>('[data-ppxf-upload]');
+    const clearBtn = this.el.querySelector<HTMLButtonElement>('[data-ppxf-clear-custom]');
+    const customLbl = this.el.querySelector<HTMLElement>('[data-ppxf-custom-label]');
+    uploadInput?.addEventListener('change', () => {
+      const file = uploadInput.files?.[0];
+      if (!file) return;
+      void file.text().then(
+        (text) => {
+          try {
+            const parsed = parseCustomPpxfSpectrumText(text, file.name);
+            this.customSpectrum = parsed;
+            if (clearBtn) clearBtn.hidden = false;
+            if (customLbl) {
+              const w0 = parsed.wavelength_a[0].toFixed(0);
+              const w1 = parsed.wavelength_a[parsed.wavelength_a.length - 1].toFixed(0);
+              customLbl.textContent = `${parsed.name} (${parsed.wavelength_a.length} px, ${w0}-${w1} A)`;
+            }
+            this.errorMsg = null;
+            this.readControlsToState();
+            void this.runFit();
+          } catch (err) {
+            this.errorMsg = err instanceof Error ? err.message : String(err);
+            this.renderTabBody();
+          }
+        },
+        (err) => {
+          this.errorMsg = err instanceof Error ? err.message : String(err);
+          this.renderTabBody();
+        },
+      );
+    });
+    clearBtn?.addEventListener('click', () => {
+      this.customSpectrum = null;
+      if (uploadInput) uploadInput.value = '';
+      if (clearBtn) clearBtn.hidden = true;
+      if (customLbl) customLbl.textContent = '';
+      this.readControlsToState();
+      void this.runFit();
+    });
+
     const tabButtons = Array.from(
       this.el.querySelectorAll<HTMLButtonElement>('[data-ppxf-tab]'),
     );
@@ -828,11 +1042,16 @@ export class PpxfToolkitModal {
       const el = this.el.querySelector<HTMLInputElement | HTMLSelectElement>(sel);
       if (el) el.value = String(v);
     };
+    setVal('[data-ppxf-engine-mode]', this.engineMode);
     setVal('[data-ppxf-preset]', this.preset);
     setVal('[data-ppxf-v]', this.trueV);
     setVal('[data-ppxf-sigma]', this.trueSigma);
     setVal('[data-ppxf-h3]', this.trueH3);
     setVal('[data-ppxf-h4]', this.trueH4);
+    setVal('[data-ppxf-gas-v]', this.trueGasV);
+    setVal('[data-ppxf-gas-sigma]', this.trueGasSigma);
+    setVal('[data-ppxf-gas-scale]', this.gasScale);
+    setVal('[data-ppxf-velscale]', this.velscaleKms);
     setVal('[data-ppxf-snr]', this.snr);
     setVal('[data-ppxf-deg]', this.degree);
     setVal('[data-ppxf-mdeg]', this.mdegree);
@@ -844,12 +1063,18 @@ export class PpxfToolkitModal {
       const parsed = el ? Number(el.value) : NaN;
       return Number.isFinite(parsed) ? parsed : fallback;
     };
+    const engEl = this.el.querySelector<HTMLSelectElement>('[data-ppxf-engine-mode]');
+    if (engEl) this.engineMode = engEl.value as PpxfEngineMode;
     const presetEl = this.el.querySelector<HTMLSelectElement>('[data-ppxf-preset]');
     if (presetEl) this.preset = presetEl.value as PpxfPresetId;
     this.trueV = num('[data-ppxf-v]', this.trueV);
     this.trueSigma = num('[data-ppxf-sigma]', this.trueSigma);
     this.trueH3 = num('[data-ppxf-h3]', this.trueH3);
     this.trueH4 = num('[data-ppxf-h4]', this.trueH4);
+    this.trueGasV = num('[data-ppxf-gas-v]', this.trueGasV);
+    this.trueGasSigma = num('[data-ppxf-gas-sigma]', this.trueGasSigma);
+    this.gasScale = num('[data-ppxf-gas-scale]', this.gasScale);
+    this.velscaleKms = num('[data-ppxf-velscale]', this.velscaleKms);
     this.snr = num('[data-ppxf-snr]', this.snr);
     this.degree = Math.round(num('[data-ppxf-deg]', this.degree));
     this.mdegree = Math.max(0, Math.round(num('[data-ppxf-mdeg]', this.mdegree)));
@@ -857,6 +1082,30 @@ export class PpxfToolkitModal {
     if (gasEl) this.fitGas = gasEl.checked;
     const tieEl = this.el.querySelector<HTMLInputElement>('[data-ppxf-tie-gas]');
     if (tieEl) this.tieGas = tieEl.checked;
+  }
+
+  private updateEngineBadge(): void {
+    const badge = this.el.querySelector<HTMLElement>('[data-ppxf-bridge]');
+    if (!badge) return;
+    if (this.result?.engine_mode === 'upstream') {
+      badge.textContent =
+        this.result.engine_label ||
+        `Upstream pPXF ${this.result.upstream_version ?? ''}`.trim();
+      badge.setAttribute('data-tooltip', 'Executed via real upstream Python ppxf');
+      return;
+    }
+    if (this.result?.engine_mode === 'analytical_preview') {
+      badge.textContent = 'Analytical Preview (Rust VarPro-LM)';
+      badge.setAttribute('data-tooltip', 'Built-in Rust fallback kernel (not upstream Python ppxf)');
+      return;
+    }
+    if (this.bridgeStatus?.external_available) {
+      badge.textContent = `Upstream pPXF ${this.bridgeStatus.external_version ?? ''} ready`.trim();
+      badge.setAttribute('data-tooltip', 'Local Python ppxf detected and ready for upstream execution');
+    } else {
+      badge.textContent = 'Analytical Preview (Rust VarPro-LM)';
+      badge.setAttribute('data-tooltip', 'Install ppxf (Settings > Managed Environments > ppxf) to run upstream pPXF');
+    }
   }
 
   private async probeBridgeStatus(): Promise<void> {
@@ -871,19 +1120,12 @@ export class PpxfToolkitModal {
       const status = (await resp.json()) as PpxfBridgeStatus;
       if (controller.signal.aborted || !this.openState) return;
       this.bridgeStatus = status;
-      const badge = this.el.querySelector<HTMLElement>('[data-ppxf-bridge]');
-      if (badge && this.bridgeStatus) {
-        if (this.bridgeStatus.external_available) {
-          setDetectedOnlyBadge(badge, `ppxf ${this.bridgeStatus.external_version ?? ''}`);
-        } else {
-          badge.textContent = 'Native Rust Engine (External ppxf optional)';
-        }
-      }
+      this.updateEngineBadge();
       if (this.activeTab === 'export') {
         this.renderTabBody();
       }
     } catch {
-      // Non-fatal: native Rust engine remains available
+      // Non-fatal: built-in Analytical Preview remains available
     } finally {
       if (this.bridgeAbortController === controller) {
         this.bridgeAbortController = null;
@@ -902,23 +1144,38 @@ export class PpxfToolkitModal {
     this.updateStatus('Fitting...');
 
     try {
+      const bodyPayload: Record<string, unknown> = {
+        preset: this.preset,
+        engine_mode: this.engineMode,
+        velscale_kms: this.velscaleKms,
+        degree: this.degree,
+        mdegree: this.mdegree,
+        fit_gas: this.fitGas,
+        tie_gas_kinematics: this.tieGas,
+        fit_moments_4: true,
+      };
+      if (this.customSpectrum) {
+        bodyPayload.wavelength_a = this.customSpectrum.wavelength_a;
+        bodyPayload.flux = this.customSpectrum.flux;
+        if (this.customSpectrum.flux_err) {
+          bodyPayload.flux_err = this.customSpectrum.flux_err;
+        }
+      } else {
+        bodyPayload.true_v_kms = this.trueV;
+        bodyPayload.true_sigma_kms = this.trueSigma;
+        bodyPayload.true_h3 = this.trueH3;
+        bodyPayload.true_h4 = this.trueH4;
+        bodyPayload.true_gas_v_kms = this.trueGasV;
+        bodyPayload.true_gas_sigma_kms = this.trueGasSigma;
+        bodyPayload.gas_scale = this.gasScale;
+        bodyPayload.snr = this.snr;
+      }
+
       const resp = await fetch(`${API_BASE}/api/toolkits/ppxf/run`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         signal: controller.signal,
-        body: JSON.stringify({
-          preset: this.preset,
-          true_v_kms: this.trueV,
-          true_sigma_kms: this.trueSigma,
-          true_h3: this.trueH3,
-          true_h4: this.trueH4,
-          snr: this.snr,
-          degree: this.degree,
-          mdegree: this.mdegree,
-          fit_gas: this.fitGas,
-          tie_gas_kinematics: this.tieGas,
-          fit_moments_4: true,
-        }),
+        body: JSON.stringify(bodyPayload),
       });
       const payload = await resp.json();
       if (reqGen !== this.fitRequestGen || controller.signal.aborted) {
@@ -928,6 +1185,7 @@ export class PpxfToolkitModal {
         throw new Error(payload?.error || `HTTP ${resp.status}`);
       }
       this.result = payload as PpxfFitResult;
+      this.updateEngineBadge();
       this.updateStatus(
         `${this.result.n_pixels} px, ${this.result.iterations} iter (${this.result.elapsed_ms.toFixed(1)} ms)`,
       );
@@ -1001,7 +1259,7 @@ export class PpxfToolkitModal {
       <div class="ppxf-kpi">
         <div class="ppxf-kpi-label">Reduced <i>&chi;</i><sup>2</sup><sub>&nu;</sub></div>
         <div class="ppxf-kpi-val">${fmtFinite(r.reduced_chi2, 3)}</div>
-        <div class="ppxf-kpi-sub">RMS ${fmtFinite(r.rms_residual, 4)}</div>
+        <div class="ppxf-kpi-sub">RMS ${fmtFlux(r.rms_residual)}</div>
       </div>
       <div class="ppxf-kpi">
         <div class="ppxf-kpi-label">Gas <i>V</i> / <i>&sigma;</i> (km s<sup>&minus;1</sup>)</div>
@@ -1046,8 +1304,8 @@ export class PpxfToolkitModal {
           <tr>
             <td>${escapeHtml(line.label)}</td>
             <td>${line.rest_wavelength_a.toFixed(1)}</td>
-            <td>${line.integrated_flux.toFixed(3)}</td>
-            <td>&plusmn; ${line.flux_err.toFixed(3)}</td>
+            <td>${fmtFlux(line.integrated_flux)}</td>
+            <td>&plusmn; ${fmtFlux(line.flux_err)}</td>
             <td>${line.snr.toFixed(1)}</td>
             <td>${line.equivalent_width_a.toFixed(2)}</td>
           </tr>
@@ -1133,6 +1391,7 @@ export class PpxfToolkitModal {
         <div class="ppxf-code-head">
           <span>run_ppxf.py</span>
           <div style="display:flex;gap:8px;">
+            <button type="button" class="ppxf-btn" data-dl-json>Export JSON</button>
             <button type="button" class="ppxf-btn" data-copy-py>Copy</button>
             <button type="button" class="ppxf-btn ppxf-btn-primary" data-dl-py>
               ${iconSvg('download', 13)}
@@ -1151,6 +1410,14 @@ export class PpxfToolkitModal {
       </div>
     `;
 
+    body.querySelector('[data-dl-json]')?.addEventListener('click', () => {
+      if (!this.result) return;
+      const blob = new Blob([JSON.stringify(this.result, null, 2)], {
+        type: 'application/json;charset=utf-8',
+      });
+      triggerBlobDownload(blob, `ppxf_result_${this.preset}.json`);
+      this.opts.onNotify?.('Exported pPXF result JSON');
+    });
     body.querySelector('[data-copy-py]')?.addEventListener('click', () => {
       void copyTextToClipboard(pyCode).then((ok) => {
         this.opts.onNotify?.(
@@ -1250,18 +1517,19 @@ export class PpxfToolkitModal {
     yMax += yPad;
     const yTopToPx = (val: number) => padT + topH - ((val - yMin) / (yMax - yMin)) * topH;
 
-    // Bottom residual y-range
-    let resMax = 0.02;
+    // Bottom residual y-range (scale-invariant for normalized and physical cgs spectra)
+    let resMax = 0;
     for (let i = 0; i < r.residual.length; i++) {
       resMax = Math.max(resMax, Math.abs(r.residual[i]), 2.5 * r.flux_err[i]);
     }
-    resMax *= 1.15;
+    resMax = resMax > 0 ? resMax * 1.15 : 1e-6;
     const yBotToPx = (val: number) => botY + botH * 0.5 - (val / resMax) * (botH * 0.48);
 
-    // Panel frames & grids
+    // Panel frames & dynamic wavelength grid ticks
+    const waveTicks = computeWavelengthTicks(xMin, xMax, 6);
     ctx.strokeStyle = t.grid;
     ctx.lineWidth = 1;
-    for (let lam = 4000; lam <= 6500; lam += 500) {
+    for (const lam of waveTicks) {
       const px = xToPx(lam);
       ctx.beginPath();
       ctx.moveTo(px, padT);
@@ -1336,7 +1604,7 @@ export class PpxfToolkitModal {
     ctx.fillStyle = t.textSec;
     ctx.font = `11px ${UI_MONO}`;
     ctx.textAlign = 'center';
-    for (let lam = 4000; lam <= 6500; lam += 500) {
+    for (const lam of waveTicks) {
       ctx.fillText(`${lam}`, xToPx(lam), h - 14);
     }
     ctx.font = `11.5px ${UI_SANS}`;
@@ -1346,7 +1614,7 @@ export class PpxfToolkitModal {
     ctx.translate(14, padT + topH / 2);
     ctx.rotate(-Math.PI / 2);
     ctx.textAlign = 'center';
-    ctx.fillText('Flux (norm)', 0, 0);
+    ctx.fillText('Flux', 0, 0);
     ctx.restore();
 
     ctx.save();
