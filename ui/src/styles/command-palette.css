@@ -1,6 +1,7 @@
 /* Lazy-loaded Command Palette styles (extracted from studio.css)
- * Note: .palette-card and .modal-backdrop.open .palette-card remain in studio.css
- * because Hdf5Modal and HelpModal.renderUpdate() also render class="palette-card".
+ * Note: .palette-card and .modal-backdrop.open .palette-card were extracted to
+ * ui/src/styles/palette-card-shell.css because Hdf5Modal and HelpModal.renderUpdate()
+ * also render class="palette-card".
  */
 
 .palette-input-wrap {
@@ -115,12 +116,24 @@
   display: none;
   align-items: flex-start;
   justify-content: center;
-  padding-top: 9vh;
+  padding: 9vh 16px 16px;
   z-index: var(--z-palette);
 }
 
-.palette-backdrop.open {
+/* CommandPalette renders class="modal-backdrop palette-backdrop"; out-specify .modal-backdrop / .modal-backdrop.open regardless of chunk load order */
+.modal-backdrop.palette-backdrop {
+  align-items: flex-start;
+  justify-content: center;
+  padding: 9vh 16px 16px;
+  z-index: var(--z-palette);
+}
+
+.palette-backdrop.open,
+.modal-backdrop.palette-backdrop.open {
   display: flex;
+  align-items: flex-start;
+  padding: 9vh 16px 16px;
+  z-index: var(--z-palette);
   animation: modal-scrim-in 180ms var(--ease-flow) both;
 }
 

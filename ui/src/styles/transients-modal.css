@@ -1,7 +1,6 @@
 /* ===== Wave 57B: Supernova Feedback, Kilonovae (GW170817) & TDE Time-Domain Studio ===== */
 .trn-backdrop {
-  align-items: center;
-  padding: 12px;
+  z-index: var(--z-modal);
 }
 
 .trn-card {

@@ -92,6 +92,9 @@ ROUTES = {
         ("upstream_sed_worker.py", ["--mode", "run"], {"engine": "prospector", "sampler": "emcee", **_PHOT}, "sed sampler emcee"),
         ("upstream_sed_worker.py", ["--mode", "run"], {"engine": "prospector", "sampler": "dynesty", **_PHOT}, "sed sampler dynesty"),
     ],
+    "galfit": [
+        ("upstream_mcmc_sim_worker.py", ["--mode", "run", "--toolkit", "galfit"], {"params": {"preset": "exp_disk_n1", "psf_fwhm_px": 2.2, "snr": 80.0}}, "mcmc-sim galfit"),
+    ],
 }
 # Backend probe toolkit ids that differ from the UI id.
 PROBE_ALIAS = {"trident-yt": "trident", "athena-read": "athena", "smart-astro": "smart", "thor-orbit": "thor"}

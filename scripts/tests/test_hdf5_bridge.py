@@ -320,3 +320,81 @@ def test_bridge_ramses_hydro_only_hdf5_physical_units(tmp_path: Path) -> None:
     cli_stats = json.loads(line.split(":", 1)[1])
     assert cli_stats["comoving"] is True
     assert cli_stats["hubble"] == pytest.approx(0.6774)
+
+
+def test_uncropped_auto_centering_ignores_nan_density(tmp_path: Path) -> None:
+    """Uncropped auto-centering (n >= 100) must ignore NaN Density cells rather than anchoring on them."""
+    import h5py
+
+    path = tmp_path / "nan_density_center.hdf5"
+    rng = np.random.default_rng(42)
+    n_dense = 40
+    n_bg = 80
+    # Dense clump near (20, 20, 20); diffuse gas near (20..30); 1 corrupt NaN cell at (950, 950, 950).
+    coords_dense = 20.0 + rng.normal(0.0, 0.2, (n_dense, 3))
+    coords_bg = 20.0 + rng.uniform(-5.0, 5.0, (n_bg, 3))
+    coords_nan = np.array([[950.0, 950.0, 950.0]])
+    coords = np.vstack([coords_dense, coords_bg, coords_nan]).astype(np.float32)
+    n = coords.shape[0]
+    rho = np.concatenate([
+        np.full(n_dense, 1.0e-2, dtype=np.float32),
+        np.full(n_bg, 1.0e-6, dtype=np.float32),
+        np.array([np.nan], dtype=np.float32),
+    ])
+
+    with h5py.File(path, "w") as f:
+        hdr = f.create_group("Header")
+        hdr.attrs["BoxSize"] = 1000.0
+        hdr.attrs["Redshift"] = 0.0
+        hdr.attrs["Time"] = 1.0
+        hdr.attrs["HubbleParam"] = 1.0
+        hdr.attrs["ComovingIntegrationOn"] = 0
+        hdr.attrs["Compactify_Version"] = 1
+        hdr.attrs["UnitLength_in_cm"] = _load_bridge().UNIT_LENGTH_CM
+        hdr.attrs["UnitMass_in_g"] = _load_bridge().UNIT_MASS_G
+        hdr.attrs["UnitVelocity_in_cm_per_s"] = _load_bridge().UNIT_VEL_CMS
+        hdr.attrs["NumPart_ThisFile"] = np.array([n, 0, 0, 0, 0, 0], dtype=np.int64)
+        hdr.attrs["NumPart_Total"] = np.array([n, 0, 0, 0, 0, 0], dtype=np.int64)
+        pt0 = f.create_group("PartType0")
+        pt0.create_dataset("Coordinates", data=coords)
+        pt0.create_dataset("Density", data=rho)
+        pt0.create_dataset("InternalEnergy", data=np.full(n, 100.0, dtype=np.float32))
+        pt0.create_dataset("Masses", data=np.full(n, 1.0e-5, dtype=np.float32))
+        pt0.create_dataset("Metallicity", data=np.full(n, 0.0127, dtype=np.float32))
+        pt0.create_dataset("SmoothingLength", data=np.full(n, 1.0, dtype=np.float32))
+
+    meta, _arrays, _stars, _stats = _load_bridge().load_parttype0_multifile(str(path))
+    center = np.asarray(meta["center_kpc"], dtype=np.float64)
+    assert np.all(np.isfinite(center))
+    assert np.linalg.norm(center - np.array([20.0, 20.0, 20.0])) < 1.5, f"centered on NaN outlier: {center}"
+
+
+def test_xh_validity_floor_matches_rust_0_1(tmp_path: Path) -> None:
+    """Bridge accepts X_H in (0.1, 1.0] (e.g. 0.25) matching Rust snapshot.rs:867, and falls back <= 0.1."""
+    import h5py
+
+    path = tmp_path / "fire_low_xh.hdf5"
+    fx.write_fixture(str(path), "fire")
+    with h5py.File(path, "r+") as f:
+        met = f["PartType0/Metallicity"][:]
+        # Row 0: Z=0.05, He=0.70 -> X_H = 0.25 (must be preserved, > 0.1)
+        met[0, 0] = 0.05
+        met[0, 1] = 0.70
+        # Row 1: Z=0.05, He=0.90 -> X_H = 0.05 (<= 0.1, must fall back to XH_DEFAULT=0.76)
+        met[1, 0] = 0.05
+        met[1, 1] = 0.90
+        f["PartType0/Metallicity"][:] = met
+
+    br = _load_bridge()
+    _meta, arrays, _stars, _stats = br.load_parttype0_multifile(str(path))
+    np.testing.assert_allclose(arrays["elem_h_frac"][0], 0.25, rtol=1e-6)
+    np.testing.assert_allclose(arrays["elem_h_frac"][1], br.XH_DEFAULT, rtol=1e-6)
+
+    u_len, u_mass, _ = fx.units("fire")
+    a = 1.0 / (1.0 + fx.REDSHIFT)
+    h = fx.HUBBLE
+    fields = fx.fixture_fields()
+    rho0 = fields["Density"][0] * u_mass / (u_len**3) * (h**2) / (a**3)
+    rho1 = fields["Density"][1] * u_mass / (u_len**3) * (h**2) / (a**3)
+    np.testing.assert_allclose(arrays["nh_cm3"][0], rho0 * 0.25 / br.PROTON_MASS_G, rtol=1e-5)
+    np.testing.assert_allclose(arrays["nh_cm3"][1], rho1 * br.XH_DEFAULT / br.PROTON_MASS_G, rtol=1e-5)
