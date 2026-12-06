@@ -1379,6 +1379,35 @@ export class FitsWorkspace {
     }
   }
 
+  /** Apply recorded macro FITS export parameters (kind, output_path, field). */
+  applyMacroExportConfig(params: {
+    kind?: string;
+    outputPath?: string;
+    field?: string | null;
+  }): void {
+    if (typeof params.field === 'string' && params.field.trim()) {
+      const f = params.field.trim();
+      if (f in MAP_2D_FIELD_BY_ID) {
+        this.syncCtrl.setField(f as Map2DFieldId);
+        this.needsRefresh = true;
+      }
+    }
+    if (typeof params.kind === 'string' && params.kind.trim()) {
+      const k = params.kind.trim().toLowerCase();
+      if (k === 'density_weighted' || k === 'column') {
+        this.ytModePinnedByUser = true;
+        this.ytMode = k as Volume2DDisplayMode;
+      }
+    }
+    if (typeof params.outputPath === 'string' && params.outputPath.trim()) {
+      this.el.dataset.macroOutputPath = params.outputPath.trim();
+    }
+    this.syncToolbarUi();
+    if (this.active && this.needsRefresh && !this.loadedFits) {
+      this.refreshFromActiveObject();
+    }
+  }
+
   isActive(): boolean {
     return this.active;
   }

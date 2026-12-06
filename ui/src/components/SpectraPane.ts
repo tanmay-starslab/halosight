@@ -1835,6 +1835,22 @@ export class SpectraPane {
     return changed;
   }
 
+  selectIonBySpecies(ion: string): boolean {
+    const needle = ion.trim().toLowerCase();
+    if (!needle) return false;
+    const match = this.spectra.find(
+      (spec) =>
+        spec.ionId.toLowerCase() === needle ||
+        this.getIonSpeciesKey(spec).toLowerCase() === needle,
+    );
+    if (!match) return false;
+    this.setSelectedIonId(match.ionId);
+    this.syncSelectedHighlight();
+    this.syncInspector();
+    this.draw();
+    return true;
+  }
+
   async ensureAnalysisViewLoaded(): Promise<AnalysisView | null> {
     if (this.destroyed) return null;
     if (this.analysisView) return this.analysisView;
