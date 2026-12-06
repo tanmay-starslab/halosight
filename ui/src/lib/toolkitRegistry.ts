@@ -226,7 +226,7 @@ export const FLAGSHIP_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     upstreamImportProbe: 'galfit',
     minUpstreamVersion: '3.0.5',
     supportedInputExtensions: ['.fits', '.dat', '.csv'],
-    installCmd: 'brew install galfit',
+    installCmd: 'mamba install -c conda-forge galfit',
     canonicalDeckFilename: 'galfit.feedme',
     supportsPopout: true,
     deepLinkLabId: 'galfit',
