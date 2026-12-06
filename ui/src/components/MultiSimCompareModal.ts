@@ -731,7 +731,7 @@ export class MultiSimCompareModal {
         <div class="ms-body">
           <div class="ms-stage-col">
             <div class="ms-canvas-card">
-              <canvas class="ms-stage-canvas" data-slot="ms-stage-canvas"></canvas>
+              <canvas role="img" class="ms-stage-canvas" data-slot="ms-stage-canvas" aria-label="Multi Sim Compare ms stage plot"></canvas>
               <div class="ms-readout-bar mono" data-slot="ms-readout">
                 Hover synchronized viewports to inspect matched coordinates and ${formatMathHtml('Δ(A − B)')} residual (wheel = zoom, drag = pan)
               </div>
@@ -752,7 +752,7 @@ export class MultiSimCompareModal {
                 </div>
               </div>
               <div class="ms-diag-canvas-wrap">
-                <canvas class="ms-diag-canvas" data-slot="ms-radial-canvas"></canvas>
+                <canvas role="img" class="ms-diag-canvas" data-slot="ms-radial-canvas" aria-label="Multi Sim Compare ms radial profile plot"></canvas>
               </div>
             </div>
 
@@ -765,7 +765,7 @@ export class MultiSimCompareModal {
                 </div>
               </div>
               <div class="ms-diag-canvas-wrap">
-                <canvas class="ms-diag-canvas" data-slot="ms-bottom-canvas"></canvas>
+                <canvas role="img" class="ms-diag-canvas" data-slot="ms-bottom-canvas" aria-label="Multi Sim Compare ms bottom plot"></canvas>
               </div>
             </div>
           </div>

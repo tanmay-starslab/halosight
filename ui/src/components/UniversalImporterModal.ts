@@ -628,7 +628,7 @@ export class UniversalImporterModal {
             <div class="uimp-kpi-strip" data-slot="kpi-strip"></div>
 
             <div class="uimp-hist-box">
-              <canvas class="uimp-hist-canvas" data-slot="hist-canvas"></canvas>
+              <canvas role="img" class="uimp-hist-canvas" data-slot="hist-canvas" aria-label="Universal Importer histogram plot"></canvas>
             </div>
 
             <div class="uimp-meta-box" data-slot="meta-box"></div>

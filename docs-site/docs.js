@@ -255,10 +255,31 @@
     return ok;
   }
 
+  document.querySelectorAll('.table-wrap').forEach((wrap) => {
+    if (!wrap.hasAttribute('tabindex')) {
+      wrap.setAttribute('tabindex', '0');
+    }
+    if (!wrap.hasAttribute('role')) {
+      wrap.setAttribute('role', 'region');
+    }
+    if (!wrap.hasAttribute('aria-label')) {
+      wrap.setAttribute('aria-label', 'Scrollable data table');
+    }
+  });
+
   document.querySelectorAll('.code-block').forEach((block) => {
     const pre = block.querySelector('pre');
     if (!pre) return;
     const lang = block.getAttribute('data-lang') || 'code';
+    if (!pre.hasAttribute('tabindex')) {
+      pre.setAttribute('tabindex', '0');
+    }
+    if (!pre.hasAttribute('role')) {
+      pre.setAttribute('role', 'region');
+    }
+    if (!pre.hasAttribute('aria-label')) {
+      pre.setAttribute('aria-label', `${lang} code example`);
+    }
     const header = document.createElement('div');
     header.className = 'code-block-header';
 

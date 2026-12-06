@@ -821,7 +821,7 @@ export class GizmoFireToolkitModal {
             </div>
 
             <div class="gizmo-fire-canvas-wrap" id="gf-canvas-wrap" role="tabpanel" aria-labelledby="gf-tab-sfh">
-              <canvas id="gf-canvas" aria-label="GIZMO FIRE-2 scientific plot"></canvas>
+              <canvas role="img" id="gf-canvas" aria-label="GIZMO FIRE-2 scientific plot"></canvas>
             </div>
 
             <div class="gizmo-fire-script-pane" id="gf-script-pane" role="tabpanel" aria-labelledby="gf-tab-script" style="display:none;">

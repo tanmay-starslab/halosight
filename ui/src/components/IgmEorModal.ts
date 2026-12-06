@@ -8,7 +8,7 @@ import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { sampleRgb, type RgbStop } from '../utils/colorScale';
 import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS, UI_MONO } from '../utils/typography';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 export type IgmEorTabId = 'lya_p1d' | 'thermal_tau' | 'eor_power' | 'eor_tomo';
 export type IgmSourceId = 'synthetic_igm' | 'active';
 export type P1dAxisUnit = 'velocity' | 'comoving';
@@ -934,7 +934,7 @@ export class IgmEorModal {
           <button
             type="button"
             class="igm-tab-btn active"
-            role="tab"
+            role="tab" tabindex="0"
             aria-selected="true"
             data-igm-tab="lya_p1d"
             data-tip-title="Ly-alpha 1D Flux Power Spectrum"
@@ -945,7 +945,7 @@ export class IgmEorModal {
           <button
             type="button"
             class="igm-tab-btn"
-            role="tab"
+            role="tab" tabindex="-1"
             aria-selected="false"
             data-igm-tab="thermal_tau"
             data-tip-title="Optical Depth & Thermal State"
@@ -956,7 +956,7 @@ export class IgmEorModal {
           <button
             type="button"
             class="igm-tab-btn"
-            role="tab"
+            role="tab" tabindex="-1"
             aria-selected="false"
             data-igm-tab="eor_power"
             data-tip-title="21 cm EoR Power Spectrum & Wedge"
@@ -967,7 +967,7 @@ export class IgmEorModal {
           <button
             type="button"
             class="igm-tab-btn"
-            role="tab"
+            role="tab" tabindex="-1"
             aria-selected="false"
             data-igm-tab="eor_tomo"
             data-tip-title="EoR Ionized Bubble Tomography"
@@ -1154,7 +1154,7 @@ export class IgmEorModal {
                   </span>
                 </div>
                 <div class="igm-canvas-wrap">
-                  <canvas class="igm-canvas" data-slot="igm-p1d-canvas"></canvas>
+                  <canvas role="img" class="igm-canvas" data-slot="igm-p1d-canvas" aria-label="Igm Eor igm p1d plot"></canvas>
                 </div>
               </section>
 
@@ -1177,7 +1177,7 @@ export class IgmEorModal {
                     <span class="igm-panel-readout">${formatMathHtml('H I 1216 Å vs He II 304 Å')}</span>
                   </div>
                   <div class="igm-canvas-wrap">
-                    <canvas class="igm-canvas" data-slot="igm-skewer-canvas"></canvas>
+                    <canvas role="img" class="igm-canvas" data-slot="igm-skewer-canvas" aria-label="Igm Eor igm skewer plot"></canvas>
                   </div>
                 </section>
               </div>
@@ -1195,7 +1195,7 @@ export class IgmEorModal {
                   <span class="igm-panel-readout">Becker+13 (SDSS) | Bosman+22 (XQR-30)</span>
                 </div>
                 <div class="igm-canvas-wrap">
-                  <canvas class="igm-canvas" data-slot="igm-tau-canvas"></canvas>
+                  <canvas role="img" class="igm-canvas" data-slot="igm-tau-canvas" aria-label="Igm Eor igm tau plot"></canvas>
                 </div>
               </section>
 
@@ -1209,7 +1209,7 @@ export class IgmEorModal {
                   </span>
                 </div>
                 <div class="igm-canvas-wrap">
-                  <canvas class="igm-canvas" data-slot="igm-tdelta-canvas"></canvas>
+                  <canvas role="img" class="igm-canvas" data-slot="igm-tdelta-canvas" aria-label="Igm Eor igm tdelta plot"></canvas>
                 </div>
               </section>
             </div>
@@ -1221,7 +1221,7 @@ export class IgmEorModal {
                   <span class="igm-panel-readout">${formatMathHtml('∫$_0^1 P(F)\\,dF = 1$')}</span>
                 </div>
                 <div class="igm-canvas-wrap">
-                  <canvas class="igm-canvas" data-slot="igm-pdf-canvas"></canvas>
+                  <canvas role="img" class="igm-canvas" data-slot="igm-pdf-canvas" aria-label="Igm Eor igm pdf plot"></canvas>
                 </div>
               </section>
 
@@ -1231,7 +1231,7 @@ export class IgmEorModal {
                   <span class="igm-panel-readout" data-slot="igm-gap-readout">Neutral-island probe</span>
                 </div>
                 <div class="igm-canvas-wrap">
-                  <canvas class="igm-canvas" data-slot="igm-gap-canvas"></canvas>
+                  <canvas role="img" class="igm-canvas" data-slot="igm-gap-canvas" aria-label="Igm Eor igm gap plot"></canvas>
                 </div>
               </section>
 
@@ -1257,7 +1257,7 @@ export class IgmEorModal {
                     <span class="igm-panel-readout">HERA | LOFAR | MWA Limits + SKA1-Low</span>
                   </div>
                   <div class="igm-canvas-wrap">
-                    <canvas class="igm-canvas" data-slot="igm-eor-sph-canvas"></canvas>
+                    <canvas role="img" class="igm-canvas" data-slot="igm-eor-sph-canvas" aria-label="Igm Eor igm eor sph plot"></canvas>
                   </div>
                 </section>
 
@@ -1280,7 +1280,7 @@ export class IgmEorModal {
                   </span>
                 </div>
                 <div class="igm-canvas-wrap">
-                  <canvas class="igm-canvas" data-slot="igm-eor-cyl-canvas"></canvas>
+                  <canvas role="img" class="igm-canvas" data-slot="igm-eor-cyl-canvas" aria-label="Igm Eor igm eor cyl plot"></canvas>
                 </div>
               </section>
             </div>
@@ -1299,7 +1299,7 @@ export class IgmEorModal {
                   </span>
                 </div>
                 <div class="igm-canvas-wrap">
-                  <canvas class="igm-canvas" data-slot="igm-eor-slice-canvas"></canvas>
+                  <canvas role="img" class="igm-canvas" data-slot="igm-eor-slice-canvas" aria-label="Igm Eor igm eor midplane slice plot"></canvas>
                 </div>
               </section>
 
@@ -1313,7 +1313,7 @@ export class IgmEorModal {
                   </span>
                 </div>
                 <div class="igm-canvas-wrap">
-                  <canvas class="igm-canvas" data-slot="igm-eor-bubble-canvas"></canvas>
+                  <canvas role="img" class="igm-canvas" data-slot="igm-eor-bubble-canvas" aria-label="Igm Eor igm eor bubble plot"></canvas>
                 </div>
               </section>
             </div>
@@ -1580,11 +1580,7 @@ export class IgmEorModal {
   }
 
   private syncTabChrome(): void {
-    this.el.querySelectorAll<HTMLButtonElement>('[data-igm-tab]').forEach((btn) => {
-      const active = btn.dataset.igmTab === this.activeTab;
-      btn.classList.toggle('active', active);
-      btn.setAttribute('aria-selected', String(active));
-    });
+    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-igm-tab]')), (btn) => btn.dataset.igmTab === this.activeTab);
     this.el.querySelectorAll<HTMLElement>('[data-igm-pane]').forEach((pane) => {
       pane.classList.toggle('active', pane.dataset.igmPane === this.activeTab);
     });

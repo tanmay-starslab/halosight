@@ -686,12 +686,12 @@ export class MorphEnvModal {
             </div>
             <div class="me-split-body">
               <div class="me-canvas-wrap">
-                <canvas class="me-canvas" data-slot="me-cutout-canvas"></canvas>
+                <canvas role="img" class="me-canvas" data-slot="me-cutout-canvas" aria-label="Morph Env me cutout plot"></canvas>
               </div>
               <div class="me-right-stack">
                 <div class="me-kpi-grid" data-slot="me-morph-kpi"></div>
                 <div class="me-canvas-wrap">
-                  <canvas class="me-canvas" data-slot="me-sersic-canvas"></canvas>
+                  <canvas role="img" class="me-canvas" data-slot="me-sersic-canvas" aria-label="Morph Env me sersic plot"></canvas>
                 </div>
               </div>
             </div>
@@ -706,7 +706,7 @@ export class MorphEnvModal {
               </div>
             </div>
             <div class="me-canvas-wrap">
-              <canvas class="me-canvas" data-slot="me-gini-canvas" style="cursor:crosshair"></canvas>
+              <canvas role="img" class="me-canvas" data-slot="me-gini-canvas" style="cursor:crosshair" aria-label="Morph Env me gini plot"></canvas>
             </div>
           </section>
 
@@ -723,7 +723,7 @@ export class MorphEnvModal {
               </div>
             </div>
             <div class="me-canvas-wrap">
-              <canvas class="me-canvas" data-slot="me-uvj-canvas" style="cursor:crosshair"></canvas>
+              <canvas role="img" class="me-canvas" data-slot="me-uvj-canvas" style="cursor:crosshair" aria-label="Morph Env me uvj plot"></canvas>
             </div>
           </section>
 
@@ -736,7 +736,7 @@ export class MorphEnvModal {
             </div>
             <div class="me-split-body">
               <div class="me-canvas-wrap">
-                <canvas class="me-canvas" data-slot="me-tweb-canvas"></canvas>
+                <canvas role="img" class="me-canvas" data-slot="me-tweb-canvas" aria-label="Morph Env me tweb plot"></canvas>
               </div>
               <div class="me-right-stack">
                 <div class="me-kpi-grid" data-slot="me-tweb-kpi"></div>

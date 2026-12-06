@@ -757,7 +757,7 @@ export class GalpyToolkitModal {
   public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
     if (!this.isOpen) {
-      this.focusTrap?.deactivate();
+      this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
       return;
     }
     this.abortPendingRequests();
@@ -766,8 +766,9 @@ export class GalpyToolkitModal {
     this.backdrop.setAttribute('aria-hidden', 'true');
     document.removeEventListener('keydown', this.onKeyDown);
     if (this.focusTrap) {
-      this.focusTrap.deactivate();
+      this.focusTrap.deactivate({ restoreFocus: !opts?.silent });
     } else if (
+      !opts?.silent &&
       this.previouslyFocused &&
       this.previouslyFocused !== document.body &&
       document.contains(this.previouslyFocused)
@@ -1427,11 +1428,11 @@ export class GalpyToolkitModal {
         <div class="galpy-tk-canvas-row">
           <div class="galpy-tk-canvas-card">
             <div class="galpy-tk-canvas-title"><span>Galactic Plane (X, Y)</span><span>kpc</span></div>
-            <canvas id="galpy-canvas-xy" class="galpy-tk-canvas" width="480" height="300"></canvas>
+            <canvas role="img" id="galpy-canvas-xy" class="galpy-tk-canvas" width="480" height="300" aria-label="Galpy galpy diagnostic xy plot"></canvas>
           </div>
           <div class="galpy-tk-canvas-card">
             <div class="galpy-tk-canvas-title"><span>Meridional Plane (R, z)</span><span>kpc</span></div>
-            <canvas id="galpy-canvas-rz" class="galpy-tk-canvas" width="480" height="300"></canvas>
+            <canvas role="img" id="galpy-canvas-rz" class="galpy-tk-canvas" width="480" height="300" aria-label="Galpy galpy diagnostic rz plot"></canvas>
           </div>
         </div>
       `;
@@ -1442,7 +1443,7 @@ export class GalpyToolkitModal {
       stage.innerHTML = `
         <div class="galpy-tk-canvas-card">
           <div class="galpy-tk-canvas-title"><span>Circular Velocity Decomposition v_c(R)</span><span>km s⁻¹ vs kpc</span></div>
-          <canvas id="galpy-canvas-vc" class="galpy-tk-canvas" width="900" height="310"></canvas>
+          <canvas role="img" id="galpy-canvas-vc" class="galpy-tk-canvas" width="900" height="310" aria-label="Galpy galpy diagnostic vc plot"></canvas>
         </div>
       `;
       this.drawRotationCurve();
@@ -1452,7 +1453,7 @@ export class GalpyToolkitModal {
       stage.innerHTML = `
         <div class="galpy-tk-canvas-card">
           <div class="galpy-tk-canvas-title"><span>Jacobi Integral Conservation ΔE_J / |E_J,0|</span><span>${escapeHtml(this.result.integrator.toUpperCase())}</span></div>
-          <canvas id="galpy-canvas-ej" class="galpy-tk-canvas" width="900" height="240"></canvas>
+          <canvas role="img" id="galpy-canvas-ej" class="galpy-tk-canvas" width="900" height="240" aria-label="Jacobi Integral Conservation ΔE_J / |E_J,0| plot"></canvas>
         </div>
         <div class="galpy-tk-kpis">
           <div class="galpy-tk-kpi"><span class="galpy-tk-kpi-label">Ω_R (Gyr⁻¹)</span><span class="galpy-tk-kpi-val">${escapeHtml(fmtFinite(a.omega_r_gyr_inv, 2))}</span></div>
