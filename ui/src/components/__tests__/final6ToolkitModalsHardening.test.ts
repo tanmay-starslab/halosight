@@ -135,6 +135,10 @@ describe('Wave 50B Final-6 Dual-Engine Toolkit Modals Hardening', () => {
     assert.match(lens, /if \(!this\.openFlag\) \{\s*this\.previousFocus =/);
 
     const arepo = readComponent('ArepoSublinkToolkitModal.ts');
-    assert.match(arepo, /if \(!this\.openFlag\) \{\s*this\.previouslyFocused =/);
+    assert.ok(
+      /if \(!this\.openFlag\) \{\s*this\.previouslyFocused =/.test(arepo) ||
+        (/new ModalFocusTrap\(this\.el\)/.test(arepo) && /this\.focusTrap\?\.deactivate\(\)/.test(arepo)),
+      'ArepoSublinkToolkitModal must preserve and restore focus cleanly via ModalFocusTrap or previouslyFocused',
+    );
   });
 });
