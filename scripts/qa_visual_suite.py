@@ -1772,6 +1772,72 @@ def run_suite(args: argparse.Namespace) -> int:
                         "spectra_canvas": spec_info,
                     }
 
+                def open_header_menu_cmd(menu: str, cmd: str, timeout_ms: int = 15000) -> None:
+                    trigger = page.locator(
+                        f"header.top-header button.menu-trigger[data-menu='{menu}']"
+                    ).first
+                    trigger.wait_for(state="visible", timeout=timeout_ms)
+                    trigger.click(timeout=timeout_ms)
+                    item = page.locator(
+                        f"header.top-header .menu-dropdown[data-dropdown='{menu}'] button[data-cmd='{cmd}']"
+                    ).first
+                    item.wait_for(state="visible", timeout=timeout_ms)
+                    item.click(timeout=timeout_ms)
+
+                def toggle_theme(timeout_ms: int = 25000) -> str:
+                    rail_btn = page.locator("[data-rail-util='toggle-theme']").first
+                    if rail_btn.count() > 0 and rail_btn.is_visible():
+                        rail_btn.click(timeout=timeout_ms)
+                    else:
+                        open_header_menu_cmd("view", "toggle-theme", timeout_ms=timeout_ms)
+                    page.wait_for_timeout(200)
+                    return str(
+                        page.evaluate("() => document.documentElement.getAttribute('data-theme') || 'dark'")
+                    )
+
+                def set_theme(target_theme: str, timeout_ms: int = 25000) -> None:
+                    current = page.evaluate(
+                        "() => document.documentElement.getAttribute('data-theme') || 'dark'"
+                    )
+                    if current == target_theme:
+                        return
+                    toggle_theme(timeout_ms=timeout_ms)
+                    page.wait_for_function(
+                        "(t) => (document.documentElement.getAttribute('data-theme') || 'dark') === t",
+                        arg=target_theme,
+                        timeout=timeout_ms,
+                    )
+                    page.wait_for_timeout(250)
+
+                def ensure_rail_expanded(timeout_ms: int = 15000) -> None:
+                    rail_el = page.locator(".scale-rail").first
+                    if rail_el.count() > 0 and "collapsed" in (rail_el.get_attribute("class") or ""):
+                        page.locator("header.top-header [data-action='toggle-rail']").first.click(
+                            timeout=timeout_ms
+                        )
+                        page.wait_for_timeout(250)
+
+                def select_v3d_drawer_tab(frame: Any, tab_name: str, timeout_ms: int = 15000) -> None:
+                    if frame.locator("#v3d-controls-drawer.open").count() == 0:
+                        frame.locator("#pill-controls").first.click(timeout=timeout_ms)
+                        frame.locator("#v3d-controls-drawer.open").wait_for(
+                            state="visible", timeout=timeout_ms
+                        )
+                        page.wait_for_timeout(250)
+                    active_tab = frame.locator("#v3d-controls-drawer").first.get_attribute(
+                        "data-active-tab"
+                    )
+                    if active_tab != tab_name:
+                        tab_btn = frame.locator(f"#v3d-tab-{tab_name}").first
+                        tab_btn.wait_for(state="visible", timeout=timeout_ms)
+                        tab_btn.click(timeout=timeout_ms)
+                        frame.wait_for_function(
+                            "(t) => document.getElementById('v3d-controls-drawer')?.getAttribute('data-active-tab') === t",
+                            arg=tab_name,
+                            timeout=timeout_ms,
+                        )
+                        page.wait_for_timeout(150)
+
                 try:
                     # Step 2: Initial Load — CGM Scale (Dark Obsidian)
                     def _step_cgm_dark() -> dict[str, Any]:
@@ -1779,7 +1845,7 @@ def run_suite(args: argparse.Namespace) -> int:
                         page.locator(".top-header").wait_for(state="visible")
                         theme = page.evaluate("() => document.documentElement.getAttribute('data-theme')")
                         if theme != "dark":
-                            page.locator("[data-action='toggle-theme']").click()
+                            toggle_theme()
                             page.wait_for_timeout(200)
                         return select_scale("CGM")
 
@@ -1817,11 +1883,7 @@ def run_suite(args: argparse.Namespace) -> int:
                     # Step 5: CLOUDY c17.03 Emission SB mode
                     def _step_cloudy_sb() -> dict[str, Any]:
                         frame = get_3d_frame(page, timeout_ms=int(args.timeout * 1000))
-                        drawer = frame.locator("#v3d-controls-drawer")
-                        if "open" not in (drawer.get_attribute("class") or ""):
-                            frame.locator("#pill-controls").click()
-                            frame.locator("#v3d-controls-drawer.open").wait_for(state="visible")
-                            page.wait_for_timeout(350)
+                        select_v3d_drawer_tab(frame, "render", timeout_ms=15000)
 
                         emis_label = frame.locator("label:has(input[data-testid='v3-mode-emission'])").first
                         emis_label.scroll_into_view_if_needed()
@@ -1887,7 +1949,7 @@ def run_suite(args: argparse.Namespace) -> int:
 
                     # Step 7: Light Alabaster Theme
                     def _step_light_theme() -> dict[str, Any]:
-                        page.locator("[data-action='toggle-theme']").click()
+                        toggle_theme()
                         page.wait_for_timeout(500)
                         host_theme = page.evaluate(
                             "() => document.documentElement.getAttribute('data-theme')"
@@ -1911,7 +1973,7 @@ def run_suite(args: argparse.Namespace) -> int:
                     )
 
                     # Restore Dark Obsidian theme
-                    page.locator("[data-action='toggle-theme']").click()
+                    toggle_theme()
                     page.wait_for_timeout(400)
 
                     # Step 8: Command Palette (Cmd/Ctrl+K)
@@ -1939,7 +2001,7 @@ def run_suite(args: argparse.Namespace) -> int:
 
                     # Step 9: HelpModal + Data Credits (BibTeX)
                     def _step_help_credits() -> dict[str, Any]:
-                        page.locator("[data-action='open-help']").click()
+                        page.locator("[data-rail-util='open-help']").first.click()
                         help_card = page.locator(".help-card")
                         help_card.wait_for(state="visible")
                         help_card.locator("[data-help-tab='credits']").click()
@@ -1962,7 +2024,7 @@ def run_suite(args: argparse.Namespace) -> int:
 
                     # Step 10: Updater Modal
                     def _step_updater() -> dict[str, Any]:
-                        page.locator("[data-action='open-update']").click()
+                        open_header_menu_cmd("help", "check-updates")
                         dialog = page.locator(
                             "[role='dialog'][aria-label='Check for Updates'], "
                             "[role='dialog'][aria-labelledby='cgs-update-title']"
@@ -2226,7 +2288,7 @@ def run_suite(args: argparse.Namespace) -> int:
 
                     # Step 10f: Local Simulation File Browser Modal (GET /api/fs/list -> clickable entries -> screenshot -> Esc)
                     def _step_hdf5_file_browser() -> dict[str, Any]:
-                        page.locator("[data-action='open-hdf5']").click()
+                        open_header_menu_cmd("file", "open-hdf5")
                         dialog = page.locator(
                             "[data-sim-modal], [role='dialog'][aria-label='Open Simulation'], [role='dialog'][aria-label='Open Native HDF5']"
                         ).first
@@ -2785,7 +2847,7 @@ def run_suite(args: argparse.Namespace) -> int:
                             "() => document.documentElement.getAttribute('data-theme')"
                         )
                         if theme_now != "light":
-                            page.locator("[data-action='toggle-theme']").click()
+                            toggle_theme()
                             page.wait_for_timeout(500)
 
                         host_theme = page.evaluate(
@@ -2838,7 +2900,7 @@ def run_suite(args: argparse.Namespace) -> int:
                             "() => document.documentElement.getAttribute('data-theme')"
                         )
                         if cur_theme != "dark":
-                            page.locator("[data-action='toggle-theme']").click()
+                            toggle_theme()
                             page.wait_for_timeout(400)
                         spec_btn = page.locator("[data-view='spectra']").first
                         if spec_btn.count() > 0 and spec_btn.is_visible():
@@ -2859,7 +2921,7 @@ def run_suite(args: argparse.Namespace) -> int:
                     # Safety guard: ensure Dark theme + Spectra view are restored even if analysis_light_theme failed
                     try:
                         if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
-                            page.locator("[data-action='toggle-theme']").click()
+                            toggle_theme()
                             page.wait_for_timeout(300)
                         spec_btn = page.locator("[data-view='spectra']").first
                         if spec_btn.count() > 0 and spec_btn.is_visible() and "active" not in (spec_btn.get_attribute("class") or ""):
@@ -2898,7 +2960,7 @@ def run_suite(args: argparse.Namespace) -> int:
                     # Step 14: Local HDF5 (`cutout_slim_R400_sub488530.hdf5` if present)
                     if hdf5_path is not None and hdf5_path.exists():
                         def _step_local_hdf5() -> dict[str, Any]:
-                            page.locator("[data-action='open-hdf5']").click()
+                            open_header_menu_cmd("file", "open-hdf5")
                             dialog = page.locator(
                                 "[data-sim-modal], [role='dialog'][aria-label='Open Simulation'], [role='dialog'][aria-label='Open Native HDF5']"
                             ).first
@@ -3030,7 +3092,7 @@ def run_suite(args: argparse.Namespace) -> int:
                             "() => document.documentElement.getAttribute('data-theme')"
                         )
                         if cur_theme != "dark":
-                            page.locator("[data-action='toggle-theme']").click()
+                            toggle_theme()
                             page.wait_for_timeout(300)
 
                         split_btn = page.locator("[data-layout='split']").first
@@ -3123,7 +3185,7 @@ def run_suite(args: argparse.Namespace) -> int:
 
                         # Ensure Dark Obsidian theme, Split layout, expanded rail, and CGM scale
                         if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
-                            page.locator("[data-action='toggle-theme']").click()
+                            toggle_theme()
                             page.wait_for_timeout(300)
 
                         split_btn = page.locator("[data-layout='split']").first
@@ -3132,10 +3194,7 @@ def run_suite(args: argparse.Namespace) -> int:
                                 split_btn.click()
                                 page.wait_for_timeout(300)
 
-                        rail_el = page.locator(".scale-rail").first
-                        if rail_el.count() > 0 and "collapsed" in (rail_el.get_attribute("class") or ""):
-                            rail_el.locator("[data-action='collapse']").click()
-                            page.wait_for_timeout(250)
+                        ensure_rail_expanded()
 
                         select_scale("CGM")
 
@@ -3486,7 +3545,7 @@ def run_suite(args: argparse.Namespace) -> int:
                         err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
 
                         if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
-                            page.locator("[data-action='toggle-theme']").click()
+                            toggle_theme()
                             page.wait_for_timeout(350)
 
                         trigger = _open_ion_zoom_for_cgm()
@@ -3678,7 +3737,7 @@ def run_suite(args: argparse.Namespace) -> int:
                         err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
 
                         if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "light":
-                            page.locator("[data-action='toggle-theme']").first.click(timeout=25000)
+                            toggle_theme(timeout_ms=25000)
                             page.wait_for_timeout(500)
 
                         host_theme = page.evaluate(
@@ -3799,7 +3858,7 @@ def run_suite(args: argparse.Namespace) -> int:
                     def _after_light_theme_ion_zoom() -> dict[str, Any]:
                         _close_ion_zoom_modal()
                         if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
-                            page.locator("[data-action='toggle-theme']").first.click(timeout=25000)
+                            toggle_theme(timeout_ms=25000)
                             page.wait_for_timeout(400)
                         restored_theme = page.evaluate(
                             "() => document.documentElement.getAttribute('data-theme')"
@@ -3823,7 +3882,7 @@ def run_suite(args: argparse.Namespace) -> int:
                         try:
                             _close_ion_zoom_modal()
                             if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
-                                page.locator("[data-action='toggle-theme']").first.click(timeout=25000)
+                                toggle_theme(timeout_ms=25000)
                                 page.wait_for_timeout(250)
                         except Exception:  # noqa: BLE001
                             pass
@@ -3860,7 +3919,7 @@ def run_suite(args: argparse.Namespace) -> int:
                         err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
 
                         if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
-                            page.locator("[data-action='toggle-theme']").click()
+                            toggle_theme()
                             page.wait_for_timeout(300)
 
                         split_btn = page.locator("[data-layout='split']").first
@@ -4190,10 +4249,7 @@ def run_suite(args: argparse.Namespace) -> int:
                             raise AssertionError(f"GET /api/stats missing scales map: {stats_payload}")
 
                         # 2. Ensure CGM scale is active and left object rail is expanded
-                        rail_el = page.locator(".scale-rail").first
-                        if rail_el.count() > 0 and "collapsed" in (rail_el.get_attribute("class") or ""):
-                            rail_el.locator("[data-action='collapse']").click()
-                            page.wait_for_timeout(250)
+                        ensure_rail_expanded()
 
                         crumb_scale = page.locator(".header-breadcrumb .crumb-scale").first
                         cur_scale = (crumb_scale.inner_text() or "").strip() if crumb_scale.count() > 0 else ""
@@ -4337,7 +4393,7 @@ def run_suite(args: argparse.Namespace) -> int:
 
                         # 2. Ensure Dark theme, Split layout, and Analysis (Radial + Phase) view
                         if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
-                            page.locator("[data-action='toggle-theme']").click()
+                            toggle_theme()
                             page.wait_for_timeout(300)
 
                         split_btn = page.locator("[data-layout='split']").first
@@ -4473,7 +4529,7 @@ def run_suite(args: argparse.Namespace) -> int:
                         err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
 
                         # 1. Open HelpModal -> Data Credits tab -> verify [data-cache-stats] & [data-cache-clear]
-                        page.locator("[data-action='open-help']").first.click()
+                        page.locator("[data-rail-util='open-help']").first.click()
                         help_card = page.locator(".help-card").first
                         help_card.wait_for(state="visible", timeout=25000)
                         help_card.locator("[data-help-tab='credits']").first.click()
@@ -4553,7 +4609,7 @@ def run_suite(args: argparse.Namespace) -> int:
 
                         # 1. Switch to Light Alabaster theme
                         if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "light":
-                            page.locator("[data-action='toggle-theme']").first.click()
+                            toggle_theme()
                             page.wait_for_timeout(500)
 
                         host_theme = page.evaluate(
@@ -4737,7 +4793,7 @@ def run_suite(args: argparse.Namespace) -> int:
                     def _after_light_theme_detectability() -> dict[str, Any]:
                         obs_reset = _reset_observatory_to_default()
                         if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
-                            page.locator("[data-action='toggle-theme']").first.click()
+                            toggle_theme()
                             page.wait_for_timeout(400)
                         restored_theme = page.evaluate(
                             "() => document.documentElement.getAttribute('data-theme')"
@@ -4761,7 +4817,7 @@ def run_suite(args: argparse.Namespace) -> int:
                         try:
                             _reset_observatory_to_default()
                             if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
-                                page.locator("[data-action='toggle-theme']").first.click()
+                                toggle_theme()
                                 page.wait_for_timeout(250)
                         except Exception:  # noqa: BLE001
                             pass
@@ -4791,10 +4847,7 @@ def run_suite(args: argparse.Namespace) -> int:
                             )
 
                         # Ensure Spectra view & expanded rail for comprehensive visible-text scan
-                        rail_el = page.locator(".scale-rail").first
-                        if rail_el.count() > 0 and "collapsed" in (rail_el.get_attribute("class") or ""):
-                            rail_el.locator("[data-action='collapse']").click()
-                            page.wait_for_timeout(200)
+                        ensure_rail_expanded()
 
                         offenders: list[dict[str, Any]] = []
                         scanned_scopes: list[str] = []
@@ -4950,10 +5003,7 @@ def run_suite(args: argparse.Namespace) -> int:
 
                     # Step 39: Readable Native Typography Scale (>= 13px body, .pane-tab, .galaxy-item; no Inter / JetBrains Mono)
                     def _step_readable_typography_scale() -> dict[str, Any]:
-                        rail_el = page.locator(".scale-rail").first
-                        if rail_el.count() > 0 and "collapsed" in (rail_el.get_attribute("class") or ""):
-                            rail_el.locator("[data-action='collapse']").click()
-                            page.wait_for_timeout(200)
+                        ensure_rail_expanded()
 
                         typo = page.evaluate(
                             r"""() => {
@@ -5051,7 +5101,7 @@ def run_suite(args: argparse.Namespace) -> int:
                             "() => document.documentElement.getAttribute('data-theme')"
                         )
                         if cur_theme != "dark":
-                            page.locator("[data-action='toggle-theme']").first.click()
+                            toggle_theme()
                             page.wait_for_timeout(300)
 
                         split_btn = page.locator("[data-layout='split']").first
@@ -5239,7 +5289,7 @@ def run_suite(args: argparse.Namespace) -> int:
                             "() => document.documentElement.getAttribute('data-theme')"
                         )
                         if cur_theme != "dark":
-                            page.locator("[data-action='toggle-theme']").first.click()
+                            toggle_theme()
                             page.wait_for_timeout(300)
 
                         split_btn = page.locator("[data-layout='split']").first
@@ -5514,7 +5564,7 @@ def run_suite(args: argparse.Namespace) -> int:
                             "() => document.documentElement.getAttribute('data-theme')"
                         )
                         if theme_now != "light":
-                            page.locator("[data-action='toggle-theme']").first.click()
+                            toggle_theme()
                             page.wait_for_timeout(500)
 
                         host_theme = page.evaluate(
@@ -5600,7 +5650,7 @@ def run_suite(args: argparse.Namespace) -> int:
                         except Exception:  # noqa: BLE001
                             pass
                         if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
-                            page.locator("[data-action='toggle-theme']").first.click()
+                            toggle_theme()
                             page.wait_for_timeout(400)
                         restored_theme = page.evaluate(
                             "() => document.documentElement.getAttribute('data-theme')"
@@ -5629,7 +5679,7 @@ def run_suite(args: argparse.Namespace) -> int:
                         try:
                             page.mouse.move(8, 8)
                             if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
-                                page.locator("[data-action='toggle-theme']").first.click()
+                                toggle_theme()
                                 page.wait_for_timeout(250)
                         except Exception:  # noqa: BLE001
                             pass
@@ -5687,7 +5737,7 @@ def run_suite(args: argparse.Namespace) -> int:
 
                         # 2. Ensure Dark Obsidian theme, open Ion Zoom Modal on HI 1216
                         if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
-                            page.locator("[data-action='toggle-theme']").first.click(timeout=25000)
+                            toggle_theme(timeout_ms=25000)
                             page.wait_for_timeout(350)
 
                         trigger = _open_ion_zoom_for_cgm()
@@ -5806,7 +5856,7 @@ def run_suite(args: argparse.Namespace) -> int:
 
                         # 1. Switch to Light Alabaster theme and verify sync across host & 3D iframe
                         if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "light":
-                            page.locator("[data-action='toggle-theme']").first.click(timeout=25000)
+                            toggle_theme(timeout_ms=25000)
                             page.wait_for_timeout(500)
 
                         host_theme = page.evaluate(
@@ -5974,7 +6024,7 @@ def run_suite(args: argparse.Namespace) -> int:
                             )
                         _close_ion_zoom_modal()
                         if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
-                            page.locator("[data-action='toggle-theme']").first.click(timeout=25000)
+                            toggle_theme(timeout_ms=25000)
                             page.wait_for_timeout(400)
                         restored_theme = page.evaluate(
                             "() => document.documentElement.getAttribute('data-theme')"
@@ -6006,7 +6056,7 @@ def run_suite(args: argparse.Namespace) -> int:
                                 page.wait_for_timeout(120)
                             _close_ion_zoom_modal()
                             if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
-                                page.locator("[data-action='toggle-theme']").first.click(timeout=25000)
+                                toggle_theme(timeout_ms=25000)
                                 page.wait_for_timeout(250)
                         except Exception:  # noqa: BLE001
                             pass
@@ -6072,7 +6122,7 @@ def run_suite(args: argparse.Namespace) -> int:
 
                         # 2. Ensure Dark Obsidian theme, Split layout, Analysis -> Covering & Ratios
                         if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
-                            page.locator("[data-action='toggle-theme']").first.click(timeout=25000)
+                            toggle_theme(timeout_ms=25000)
                             page.wait_for_timeout(350)
 
                         split_btn = page.locator("[data-layout='split']").first
@@ -6185,7 +6235,7 @@ def run_suite(args: argparse.Namespace) -> int:
 
                         # Switch to Light Alabaster theme and verify WCAG contrast + 0 overlaps + screenshot
                         if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "light":
-                            page.locator("[data-action='toggle-theme']").first.click(timeout=25000)
+                            toggle_theme(timeout_ms=25000)
                             page.wait_for_timeout(500)
 
                         host_theme = page.evaluate(
@@ -6259,7 +6309,7 @@ def run_suite(args: argparse.Namespace) -> int:
 
                         # Restore Dark Obsidian theme and Spectra tab cleanly
                         if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
-                            page.locator("[data-action='toggle-theme']").first.click(timeout=25000)
+                            toggle_theme(timeout_ms=25000)
                             page.wait_for_timeout(400)
                         restored_theme = page.evaluate(
                             "() => document.documentElement.getAttribute('data-theme')"
@@ -6295,7 +6345,7 @@ def run_suite(args: argparse.Namespace) -> int:
                     finally:
                         try:
                             if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
-                                page.locator("[data-action='toggle-theme']").first.click(timeout=25000)
+                                toggle_theme(timeout_ms=25000)
                                 page.wait_for_timeout(250)
                             spec_btn = page.locator("[data-view='spectra']").first
                             if spec_btn.count() > 0 and spec_btn.is_visible():
@@ -6824,7 +6874,7 @@ def run_suite(args: argparse.Namespace) -> int:
                             )
 
                         if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
-                            page.locator("[data-action='toggle-theme']").first.click(timeout=25000)
+                            toggle_theme(timeout_ms=25000)
                             page.wait_for_timeout(350)
                         restored_theme = page.evaluate(
                             "() => document.documentElement.getAttribute('data-theme')"
@@ -6840,7 +6890,7 @@ def run_suite(args: argparse.Namespace) -> int:
                         err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
 
                         if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
-                            page.locator("[data-action='toggle-theme']").first.click(timeout=25000)
+                            toggle_theme(timeout_ms=25000)
                             page.wait_for_timeout(350)
 
                         split_btn = page.locator("[data-layout='split']").first
@@ -6971,7 +7021,7 @@ def run_suite(args: argparse.Namespace) -> int:
                         err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
 
                         if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "light":
-                            page.locator("[data-action='toggle-theme']").first.click(timeout=25000)
+                            toggle_theme(timeout_ms=25000)
                             page.wait_for_timeout(450)
 
                         host_theme = page.evaluate(
@@ -7061,7 +7111,7 @@ def run_suite(args: argparse.Namespace) -> int:
                         err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
 
                         if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
-                            page.locator("[data-action='toggle-theme']").click(timeout=25000)
+                            toggle_theme(timeout_ms=25000)
                             page.wait_for_timeout(300)
 
                         spec_btn = page.locator("[data-view='spectra']").first
@@ -7192,7 +7242,7 @@ def run_suite(args: argparse.Namespace) -> int:
                         err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
 
                         if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
-                            page.locator("[data-action='toggle-theme']").click(timeout=25000)
+                            toggle_theme(timeout_ms=25000)
                             page.wait_for_timeout(300)
 
                         split_btn = page.locator("[data-layout='split']").first
@@ -7401,7 +7451,7 @@ def run_suite(args: argparse.Namespace) -> int:
                         err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
 
                         if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
-                            page.locator("[data-action='toggle-theme']").click(timeout=25000)
+                            toggle_theme(timeout_ms=25000)
                             page.wait_for_timeout(300)
 
                         split_btn = page.locator("[data-layout='split']").first
@@ -7681,7 +7731,7 @@ def run_suite(args: argparse.Namespace) -> int:
                         err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
 
                         if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
-                            page.locator("[data-action='toggle-theme']").first.click(timeout=25000)
+                            toggle_theme(timeout_ms=25000)
                             page.wait_for_timeout(350)
 
                         # Start from a fresh caliper drag in Stack mode
@@ -7783,7 +7833,7 @@ def run_suite(args: argparse.Namespace) -> int:
                         # 1. Ensure Stack mode + active caliper, then switch to Light Alabaster
                         caliper_state = _ensure_stack_caliper_active()
                         if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "light":
-                            page.locator("[data-action='toggle-theme']").first.click(timeout=25000)
+                            toggle_theme(timeout_ms=25000)
                             page.wait_for_timeout(450)
 
                         host_theme = page.evaluate(
@@ -7918,6 +7968,7 @@ def run_suite(args: argparse.Namespace) -> int:
                     def _restore_thor_depth_ortho() -> dict[str, Any]:
                         try:
                             fr = get_3d_frame(page, timeout_ms=10000)
+                            select_v3d_drawer_tab(fr, "camera", timeout_ms=10000)
                             persp_btn = fr.locator(
                                 "[data-v3d-proj='persp'], [data-v3d-proj='perspective']"
                             ).first
@@ -7961,7 +8012,7 @@ def run_suite(args: argparse.Namespace) -> int:
                         err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
 
                         if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
-                            page.locator("[data-action='toggle-theme']").click(timeout=25000)
+                            toggle_theme(timeout_ms=25000)
                             page.wait_for_timeout(300)
 
                         split_btn = page.locator("[data-layout='split']").first
@@ -7971,12 +8022,7 @@ def run_suite(args: argparse.Namespace) -> int:
                                 page.wait_for_timeout(250)
 
                         frame = get_3d_frame(page, timeout_ms=20000)
-                        if frame.locator("#v3d-controls-drawer.open").count() == 0:
-                            frame.locator("#pill-controls").first.click(timeout=15000)
-                            frame.locator("#v3d-controls-drawer.open").wait_for(
-                                state="visible", timeout=10000
-                            )
-                            page.wait_for_timeout(250)
+                        select_v3d_drawer_tab(frame, "camera", timeout_ms=15000)
 
                         # Expand any collapsed <details> sections inside the drawer holding THOR controls
                         frame.evaluate(
@@ -8030,6 +8076,7 @@ def run_suite(args: argparse.Namespace) -> int:
                         )
                         page.wait_for_timeout(250)
 
+                        select_v3d_drawer_tab(frame, "field", timeout_ms=15000)
                         sigma_btn = frame.locator("[data-v3d-range-sigmaclip]").first
                         sigma_btn.wait_for(state="visible", timeout=10000)
                         sigma_btn.scroll_into_view_if_needed()
@@ -8106,7 +8153,7 @@ def run_suite(args: argparse.Namespace) -> int:
                         err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
 
                         if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
-                            page.locator("[data-action='toggle-theme']").click(timeout=25000)
+                            toggle_theme(timeout_ms=25000)
                             page.wait_for_timeout(300)
 
                         frame = get_3d_frame(page, timeout_ms=20000)
@@ -8559,7 +8606,7 @@ def run_suite(args: argparse.Namespace) -> int:
                             err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
 
                             if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
-                                page.locator("[data-action='toggle-theme']").click(timeout=25000)
+                                toggle_theme(timeout_ms=25000)
                                 page.wait_for_timeout(300)
 
                             split_btn = page.locator("[data-layout='split']").first
@@ -8568,20 +8615,22 @@ def run_suite(args: argparse.Namespace) -> int:
                                     split_btn.click(timeout=25000)
                                     page.wait_for_timeout(250)
 
-                            # Verify generalized toolbar & rail button labels
-                            top_open_btn = page.locator(".header-right [data-cmd='open-hdf5']").first
-                            top_open_btn.wait_for(state="visible", timeout=10000)
-                            top_btn_text = (top_open_btn.inner_text() or "").strip()
-                            if "Open Sim" not in top_btn_text:
-                                raise AssertionError(f"Expected top-right button 'Open Sim', got {top_btn_text!r}")
+                            # Verify generalized File menu command label & open modal
+                            file_trigger = page.locator(
+                                "header.top-header button.menu-trigger[data-menu='file']"
+                            ).first
+                            file_trigger.wait_for(state="visible", timeout=10000)
+                            file_trigger.click(timeout=10000)
 
-                            rail_open_btn = page.locator("[data-action='open-hdf5']").first
-                            rail_open_btn.wait_for(state="visible", timeout=10000)
-                            rail_btn_text = (rail_open_btn.inner_text() or "").strip()
-                            if "Open Simulation" not in rail_btn_text:
-                                raise AssertionError(f"Expected ScaleRail button 'Open Simulation…', got {rail_btn_text!r}")
+                            file_open_btn = page.locator(
+                                "header.top-header .menu-dropdown[data-dropdown='file'] button[data-cmd='open-hdf5']"
+                            ).first
+                            file_open_btn.wait_for(state="visible", timeout=10000)
+                            file_btn_text = (file_open_btn.inner_text() or "").strip()
+                            if "Open Simulation" not in file_btn_text:
+                                raise AssertionError(f"Expected File menu item 'Open Simulation…', got {file_btn_text!r}")
 
-                            rail_open_btn.click(timeout=15000)
+                            file_open_btn.click(timeout=15000)
                             dialog = page.locator(
                                 "[data-sim-modal], [role='dialog'][aria-label='Open Simulation']"
                             ).first
@@ -8670,8 +8719,7 @@ def run_suite(args: argparse.Namespace) -> int:
                                 "target_path": str(modal_inspect_target),
                                 "inspect_screenshot": "open_simulation_inspect.png",
                                 "card_audit": card_audit,
-                                "top_button": top_btn_text,
-                                "rail_button": rail_btn_text,
+                                "file_menu_button": file_btn_text,
                                 "breadcrumb": page.locator(".header-breadcrumb").inner_text().strip(),
                                 "iframe_url": frame.url,
                                 "canvas_box": cbox,
@@ -8901,11 +8949,9 @@ def run_suite(args: argparse.Namespace) -> int:
                     #            `Nested LOD | Exact Voronoi | Voronoi Slice` + Overlay Opacity slider
                     def _restore_clipmap_render_mode() -> dict[str, Any]:
                         fr = get_3d_frame(page, timeout_ms=int(args.timeout * 1000))
+                        select_v3d_drawer_tab(fr, "render", timeout_ms=15000)
                         clip_btn = fr.locator("[data-v3d-render-mode='clipmap']").first
                         if clip_btn.count() > 0 and clip_btn.is_visible():
-                            if fr.locator("#v3d-controls-drawer.open").count() == 0:
-                                fr.locator("#pill-controls").first.click(timeout=15000)
-                                fr.locator("#v3d-controls-drawer.open").wait_for(state="visible", timeout=8000)
                             clip_btn.click(timeout=15000)
                             fr.wait_for_function(
                                 """() => {
@@ -8932,7 +8978,7 @@ def run_suite(args: argparse.Namespace) -> int:
                         err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
 
                         if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
-                            page.locator("[data-action='toggle-theme']").first.click(timeout=25000)
+                            toggle_theme(timeout_ms=25000)
                             page.wait_for_timeout(350)
 
                         split_btn = page.locator("[data-layout='split']").first
@@ -8948,11 +8994,8 @@ def run_suite(args: argparse.Namespace) -> int:
 
                         frame = get_3d_frame(page, timeout_ms=int(args.timeout * 1000))
 
-                        # Open left-docked 3D Controls drawer
-                        if frame.locator("#v3d-controls-drawer.open").count() == 0:
-                            frame.locator("#pill-controls").first.click(timeout=15000)
-                            frame.locator("#v3d-controls-drawer.open").wait_for(state="visible", timeout=10000)
-                            page.wait_for_timeout(300)
+                        # Open left-docked 3D Controls drawer on Render tab
+                        select_v3d_drawer_tab(frame, "render", timeout_ms=15000)
 
                         card_state = frame.evaluate(
                             """() => {
@@ -9151,7 +9194,7 @@ def run_suite(args: argparse.Namespace) -> int:
                         err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
 
                         if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
-                            page.locator("[data-action='toggle-theme']").first.click(timeout=45000)
+                            toggle_theme(timeout_ms=45000)
                             page.wait_for_timeout(300)
 
                         toggle_btn = page.locator("[data-action='toggle-ask']").first
@@ -9338,7 +9381,7 @@ def run_suite(args: argparse.Namespace) -> int:
                         err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
 
                         if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
-                            page.locator("[data-action='toggle-theme']").first.click(timeout=25000)
+                            toggle_theme(timeout_ms=25000)
                             page.wait_for_timeout(300)
 
                         opened_via = _open_explainer_modal_ui()
@@ -9456,7 +9499,7 @@ def run_suite(args: argparse.Namespace) -> int:
                         # Close -> switch to Light Alabaster -> re-open explainer to verify Light contrast
                         _close_explainer_modal_ui()
                         if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "light":
-                            page.locator("[data-action='toggle-theme']").first.click(timeout=25000)
+                            toggle_theme(timeout_ms=25000)
                             page.wait_for_timeout(400)
 
                         host_theme = page.evaluate(
@@ -9563,7 +9606,7 @@ def run_suite(args: argparse.Namespace) -> int:
                         # Close modal cleanly & restore Dark Obsidian theme
                         _close_explainer_modal_ui()
                         if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
-                            page.locator("[data-action='toggle-theme']").first.click(timeout=25000)
+                            toggle_theme(timeout_ms=25000)
                             page.wait_for_timeout(350)
                         restored_theme = page.evaluate(
                             "() => document.documentElement.getAttribute('data-theme')"
@@ -9602,7 +9645,7 @@ def run_suite(args: argparse.Namespace) -> int:
                         try:
                             _close_explainer_modal_ui()
                             if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
-                                page.locator("[data-action='toggle-theme']").first.click(timeout=25000)
+                                toggle_theme(timeout_ms=25000)
                                 page.wait_for_timeout(250)
                         except Exception:  # noqa: BLE001
                             pass
@@ -9648,7 +9691,7 @@ def run_suite(args: argparse.Namespace) -> int:
                         err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
 
                         if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
-                            page.locator("[data-action='toggle-theme']").first.click(timeout=25000)
+                            toggle_theme(timeout_ms=25000)
                             page.wait_for_timeout(350)
 
                         _ensure_cgm_analysis_radial_view()
@@ -9706,7 +9749,7 @@ def run_suite(args: argparse.Namespace) -> int:
 
                         # Switch to Light Alabaster theme and verify WCAG contrast + 0 overlaps
                         if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "light":
-                            page.locator("[data-action='toggle-theme']").first.click(timeout=25000)
+                            toggle_theme(timeout_ms=25000)
                             page.wait_for_timeout(450)
 
                         host_theme = page.evaluate(
@@ -9769,7 +9812,7 @@ def run_suite(args: argparse.Namespace) -> int:
 
                         # Restore Dark Obsidian theme cleanly (stay on Analysis for Step 64)
                         if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
-                            page.locator("[data-action='toggle-theme']").first.click(timeout=25000)
+                            toggle_theme(timeout_ms=25000)
                             page.wait_for_timeout(400)
                         restored_theme = page.evaluate(
                             "() => document.documentElement.getAttribute('data-theme')"
@@ -9808,7 +9851,7 @@ def run_suite(args: argparse.Namespace) -> int:
                     finally:
                         try:
                             if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
-                                page.locator("[data-action='toggle-theme']").first.click(timeout=25000)
+                                toggle_theme(timeout_ms=25000)
                                 page.wait_for_timeout(300)
                         except Exception:  # noqa: BLE001
                             pass
@@ -9872,7 +9915,7 @@ def run_suite(args: argparse.Namespace) -> int:
 
                         # 2. Ensure Dark Obsidian & still on Analysis view (self-heal if Step 63 exited early)
                         if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
-                            page.locator("[data-action='toggle-theme']").first.click(timeout=25000)
+                            toggle_theme(timeout_ms=25000)
                             page.wait_for_timeout(350)
                         _ensure_cgm_analysis_radial_view()
                         wait_for_analysis_canvases(page, timeout_ms=15000)
@@ -10014,7 +10057,7 @@ def run_suite(args: argparse.Namespace) -> int:
 
                         # 2. Ensure Dark theme, Split layout, CGM scale & Analysis (Radial & Phase)
                         if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
-                            page.locator("[data-action='toggle-theme']").click(timeout=25000)
+                            toggle_theme(timeout_ms=25000)
                             page.wait_for_timeout(300)
 
                         split_btn = page.locator("[data-layout='split']").first
@@ -10193,6 +10236,7 @@ def run_suite(args: argparse.Namespace) -> int:
                     def _restore_parttypes_dm_smbh() -> dict[str, Any]:
                         try:
                             fr = get_3d_frame(page, timeout_ms=10000)
+                            select_v3d_drawer_tab(fr, "overlays", timeout_ms=10000)
                             for layer_key in ("dm", "smbh"):
                                 cb = fr.locator(f"[data-v3d-layer='{layer_key}']").first
                                 if cb.count() > 0 and cb.is_checked():
@@ -10211,7 +10255,7 @@ def run_suite(args: argparse.Namespace) -> int:
                         err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
 
                         if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
-                            page.locator("[data-action='toggle-theme']").click(timeout=25000)
+                            toggle_theme(timeout_ms=25000)
                             page.wait_for_timeout(300)
 
                         split_btn = page.locator("[data-layout='split']").first
@@ -10228,12 +10272,7 @@ def run_suite(args: argparse.Namespace) -> int:
                                 page.wait_for_timeout(350)
 
                         frame = get_3d_frame(page, timeout_ms=20000)
-                        if frame.locator("#v3d-controls-drawer.open").count() == 0:
-                            frame.locator("#pill-controls").first.click(timeout=15000)
-                            frame.locator("#v3d-controls-drawer.open").wait_for(
-                                state="visible", timeout=10000
-                            )
-                            page.wait_for_timeout(250)
+                        select_v3d_drawer_tab(frame, "overlays", timeout_ms=15000)
 
                         dm_cb = frame.locator("[data-v3d-layer='dm']").first
                         smbh_cb = frame.locator("[data-v3d-layer='smbh']").first
@@ -10627,7 +10666,7 @@ def run_suite(args: argparse.Namespace) -> int:
                         err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
 
                         if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
-                            page.locator("[data-action='toggle-theme']").first.click(timeout=25000)
+                            toggle_theme(timeout_ms=25000)
                             page.wait_for_timeout(350)
 
                         split_btn = page.locator("[data-layout='split']").first
@@ -10673,7 +10712,7 @@ def run_suite(args: argparse.Namespace) -> int:
                         err_counts_before = (len(console_errors), len(page_errors), len(http_errors))
 
                         if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "light":
-                            page.locator("[data-action='toggle-theme']").first.click(timeout=25000)
+                            toggle_theme(timeout_ms=25000)
                             page.wait_for_timeout(450)
 
                         host_theme = page.evaluate(
@@ -10711,7 +10750,7 @@ def run_suite(args: argparse.Namespace) -> int:
 
                         # Restore Dark Obsidian + Spectra view cleanly
                         if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
-                            page.locator("[data-action='toggle-theme']").first.click(timeout=25000)
+                            toggle_theme(timeout_ms=25000)
                             page.wait_for_timeout(350)
                         restored_theme = page.evaluate(
                             "() => document.documentElement.getAttribute('data-theme')"
@@ -10755,7 +10794,7 @@ def run_suite(args: argparse.Namespace) -> int:
                     finally:
                         try:
                             if page.evaluate("() => document.documentElement.getAttribute('data-theme')") != "dark":
-                                page.locator("[data-action='toggle-theme']").first.click(timeout=25000)
+                                toggle_theme(timeout_ms=25000)
                                 page.wait_for_timeout(250)
                             spec_btn = page.locator("[data-view='spectra']").first
                             if spec_btn.count() > 0 and spec_btn.is_visible():

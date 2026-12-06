@@ -540,6 +540,7 @@ dependencies = [
     { name = "firestudio" },
     { name = "gizmo-analysis" },
     { name = "halo-analysis" },
+    { name = "illustris-python" },
     { name = "impi-rt", marker = "sys_platform == 'win32'" },
     { name = "linetools" },
     { name = "mpich", marker = "sys_platform != 'win32'" },
@@ -565,6 +566,7 @@ requires-dist = [
     { name = "firestudio" },
     { name = "gizmo-analysis" },
     { name = "halo-analysis" },
+    { name = "illustris-python" },
     { name = "impi-rt", marker = "sys_platform == 'win32'" },
     { name = "linetools" },
     { name = "mpich", marker = "sys_platform != 'win32'" },
@@ -597,6 +599,20 @@ source = { registry = "https://pypi.org/simple" }
 sdist = { url = "https://files.pythonhosted.org/packages/7b/f2/49de8a3ad60ecb57466235a74f9446cf644604ae187b9d8bde736ba95a62/idna-3.21.tar.gz", hash = "sha256:13c8b14853c5c336eaab526f3390817e9c8fcd8fa175abdd1a7480a5c94f99cb", size = 225738, upload-time = "2026-12-04T01:41:56.416Z" }
 wheels = [
     { url = "https://files.pythonhosted.org/packages/1a/b2/3b613e8a32f9de30d202ae40031f4946248eb716797a3ecb4fc9d9610ef5/idna-3.21-py3-none-any.whl", hash = "sha256:387ab0bbea1ee7a196ea5b24eb007bad0242cc3127fe96713939942bc9e720d7", size = 69750, upload-time = "2026-12-04T01:41:55.252Z" },
+]
+
+[[package]]
+name = "illustris-python"
+version = "1.1.1"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "h5py" },
+    { name = "numpy" },
+    { name = "six" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/f8/5f/2f721293f1a2209b57c995331d924109c3dfab214078c2b6c0dd8ff19508/illustris_python-1.1.1.tar.gz", hash = "sha256:459e61fb147f4d3897d87f35a5f7f08cd96fa0684c6dbf5dc106e83b4cc3632f", size = 13388, upload-time = "2026-01-30T14:06:10.653Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/a9/a0/cdadc57644ad993a2ffec021bbd3e5d5d127698abfa7eab2a2b374ff4e2d/illustris_python-1.1.1-py3-none-any.whl", hash = "sha256:56b153afb65c6bde449e413d255e67b1ae6cfa86c33dce1ec02331495f2564e2", size = 16647, upload-time = "2026-01-30T14:06:09.644Z" },
 ]
 
 [[package]]

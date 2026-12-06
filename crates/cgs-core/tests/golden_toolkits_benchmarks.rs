@@ -1349,11 +1349,43 @@ fn toolkit_20_skirt_3d_dust_rt_energy_balance_and_inclination_invariance() {
 }
 
 // ============================================================================
-// 21. GIZMO / FIRE-2 — Bursty SFH Mass Conservation, Muratov+15 Loading & KS
+// 21. AREPO / SUBLINK — Voronoi Cell Scaling, SMBH Quenching & MPB Assembly
 // ============================================================================
 
 #[test]
-fn toolkit_21_gizmo_fire_presets_conservation_and_scaling() {
+fn toolkit_21_arepo_sublink_voronoi_smbh_and_mpb_scaling() {
+    use cgs_core::arepo_sublink_toolkit::{run_arepo_sublink_toolkit, ArepoSublinkPreset};
+
+    let mw = run_arepo_sublink_toolkit(&ArepoSublinkPreset::Tng50MwAnalog.default_request())
+        .expect("TNG50 MW analog");
+    let ell = run_arepo_sublink_toolkit(
+        &ArepoSublinkPreset::Tng100QuenchedElliptical.default_request(),
+    )
+    .expect("TNG100 quenched elliptical");
+    let bcg = run_arepo_sublink_toolkit(&ArepoSublinkPreset::Tng300BcgCluster.default_request())
+        .expect("TNG300 BCG cluster");
+
+    for (label, res) in [("mw", &mw), ("ell", &ell), ("bcg", &bcg)] {
+        assert_rel_close(&format!("{label} mass_fraction_sum"), res.summary.mass_fraction_sum, 1.0, 1e-9);
+        assert_rel_close(&format!("{label} volume_fraction_sum"), res.summary.volume_fraction_sum, 1.0, 1e-9);
+        assert!(res.summary.galilean_speedup_factor >= 1.0);
+    }
+
+    assert!(!mw.summary.is_quenched, "MW analog must be star-forming");
+    assert!(ell.summary.is_quenched, "TNG100 elliptical must be quenched");
+    assert!(bcg.summary.is_quenched, "TNG300 BCG must be quenched");
+    assert!(bcg.summary.quenching_redshift.is_some());
+    assert!(mw.summary.f_exsitu_final < ell.summary.f_exsitu_final);
+    assert!(ell.summary.f_exsitu_final < bcg.summary.f_exsitu_final);
+    assert!(bcg.param_arepo_txt.contains("205000.0"));
+}
+
+// ============================================================================
+// 22. GIZMO / FIRE-2 — Bursty SFH Mass Conservation, Muratov+15 Loading & KS
+// ============================================================================
+
+#[test]
+fn toolkit_22_gizmo_fire_presets_conservation_and_scaling() {
     let presets = gizmo_fire_presets();
     assert_eq!(presets.len(), 5, "gizmo-fire must expose all 5 presets");
 
