@@ -351,6 +351,10 @@ pub fn mount_science_lab_routes(
             post(mhd_api::mhd_rm_synthesis_handler),
         )
         .route(
+            "/api/dust-pol/analyze",
+            post(dust_pol_api::dust_pol_analyze_handler),
+        )
+        .route(
             "/api/dust-pol/synthesize",
             post(dust_pol_api::dust_pol_synthesize_handler),
         )
@@ -1011,6 +1015,7 @@ pub mod toolkit_upload_api {
         "powderday",
         "arepo-sublink",
         "gizmo-fire",
+        "rockstar",
         "colossus",
     ];
 

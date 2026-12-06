@@ -69,7 +69,17 @@ describe('WorkflowStepper & SpectrumExplainerModal DOM behavioral tests (happy-d
         stepper.el.querySelector<HTMLButtonElement>('[data-stepper-action="done-next"]')?.click();
         stepper.el.querySelector<HTMLButtonElement>('[data-stepper-action="done-next"]')?.click();
         assert.equal(workflowEngine.getCompletedCount('cgm-absorber-paper'), 4);
-        assert.ok(notices.some((n) => n.msg.includes('Workflow Complete:')));
+        const completeNoticeCount = notices.filter((n) => n.msg.includes('Workflow Complete:')).length;
+        assert.equal(completeNoticeCount, 1);
+
+        // Completed button must be disabled and re-clicking it must be a no-op
+        const doneNextBtn = stepper.el.querySelector<HTMLButtonElement>('[data-stepper-action="done-next"]');
+        assert.ok(doneNextBtn);
+        assert.equal(doneNextBtn.textContent?.trim(), 'Completed ✓');
+        assert.equal(doneNextBtn.disabled, true);
+        assert.equal(doneNextBtn.getAttribute('aria-disabled'), 'true');
+        doneNextBtn.click();
+        assert.equal(notices.filter((n) => n.msg.includes('Workflow Complete:')).length, 1);
 
         // Share URL copies deep link
         stepper.el.querySelector<HTMLButtonElement>('[data-stepper-action="share-url"]')?.click();
