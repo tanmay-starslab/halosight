@@ -306,6 +306,37 @@ function escapeLatexText(raw: string): string {
   return String(raw ?? '').replace(/_/g, '\\_');
 }
 
+/**
+ * Choose decimal places for a posterior quantile so tight uncertainties
+ * (e.g. spectroscopic z error ~5e-5 from msaexp) do not round to +0.000 / -0.000.
+ */
+export function posteriorQuantileDecimals(q: PosteriorQuantile): number {
+  const errUp = Math.max(0, q.p84 - q.p50);
+  const errLo = Math.max(0, q.p50 - q.p16);
+  const posErrs = [errUp, errLo].filter((e) => Number.isFinite(e) && e > 0);
+  if (posErrs.length === 0) return 3;
+  const minErr = Math.min(...posErrs);
+  const needed = Math.floor(-Math.log10(minErr)) + 2;
+  return Math.max(3, Math.min(6, needed));
+}
+
+export function formatPosteriorQuantile(q: PosteriorQuantile): {
+  decimals: number;
+  median: string;
+  errUp: string;
+  errLo: string;
+  bestFit: string;
+} {
+  const decimals = posteriorQuantileDecimals(q);
+  return {
+    decimals,
+    median: q.p50.toFixed(decimals),
+    errUp: Math.max(0, q.p84 - q.p50).toFixed(decimals),
+    errLo: Math.max(0, q.p50 - q.p16).toFixed(decimals),
+    bestFit: q.best_fit.toFixed(decimals),
+  };
+}
+
 export function serializeUpstreamSedCsv(res: UpstreamSedRunResponse): string {
   const lines = [
     '# HaloSight Phase B5 Upstream JWST / SED Workbench Posterior & Residual Export',
@@ -313,8 +344,9 @@ export function serializeUpstreamSedCsv(res: UpstreamSedRunResponse): string {
     'section,name,wave_um,obs_ujy,err_ujy,model_ujy,residual_sigma,p16,p50,p84',
   ];
   for (const q of res.posterior_summary) {
+    const dec = Math.max(4, posteriorQuantileDecimals(q));
     lines.push(
-      `posterior,${escapeCsvField(q.name)},,,,,,${q.p16.toFixed(4)},${q.p50.toFixed(4)},${q.p84.toFixed(4)}`,
+      `posterior,${escapeCsvField(q.name)},,,,,,${q.p16.toFixed(dec)},${q.p50.toFixed(dec)},${q.p84.toFixed(dec)}`,
     );
   }
   for (const r of res.obs_residuals) {
@@ -327,9 +359,8 @@ export function serializeUpstreamSedCsv(res: UpstreamSedRunResponse): string {
 
 export function serializeUpstreamSedLatex(res: UpstreamSedRunResponse): string {
   const rows = res.posterior_summary.map((q) => {
-    const errUp = (q.p84 - q.p50).toFixed(3);
-    const errLo = (q.p50 - q.p16).toFixed(3);
-    return `${escapeLatexText(q.name)} & $${q.p50.toFixed(3)}^{+${errUp}}_{-${errLo}}$ & ${q.best_fit.toFixed(3)} & $[${q.prior_min.toFixed(2)}, ${q.prior_max.toFixed(2)}]$ \\\\`;
+    const fmt = formatPosteriorQuantile(q);
+    return `${escapeLatexText(q.name)} & $${fmt.median}^{+${fmt.errUp}}_{-${fmt.errLo}}$ & ${fmt.bestFit} & $[${q.prior_min.toFixed(2)}, ${q.prior_max.toFixed(2)}]$ \\\\`;
   });
   return [
     '\\begin{deluxetable}{lccc}',
@@ -694,11 +725,13 @@ export class UpstreamSedWorkbenchModal {
       .join('');
 
     const res = this.result;
+    const zQuantile = res?.posterior_summary.find((q) => q.name === 'z');
+    const zDecimals = zQuantile ? posteriorQuantileDecimals(zQuantile) : 3;
     const kpiHtml = res
       ? `<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(135px,1fr));gap:10px;margin-bottom:14px;">
           <div class="used-kpi" style="padding:10px 12px;border-radius:10px;background:var(--bg-elevated,#1a2232);border:1px solid var(--border-subtle,rgba(148,163,184,0.2));">
             <div style="font-size:11px;color:var(--text-secondary,#94a3b8);">Best-Fit Redshift</div>
-            <div style="font-size:18px;font-weight:700;font-family:${UI_MONO};">z = ${res.best_fit.z.toFixed(3)}</div>
+            <div style="font-size:18px;font-weight:700;font-family:${UI_MONO};">z = ${res.best_fit.z.toFixed(zDecimals)}</div>
           </div>
           ${res.best_fit.log_mstar === null ? '' : `          <div class="used-kpi" style="padding:10px 12px;border-radius:10px;background:var(--bg-elevated,#1a2232);border:1px solid var(--border-subtle,rgba(148,163,184,0.2));">
             <div style="font-size:11px;color:var(--text-secondary,#94a3b8);">Stellar Mass</div>
@@ -721,12 +754,11 @@ export class UpstreamSedWorkbenchModal {
 
     const posteriorRowsHtml = (res?.posterior_summary ?? [])
       .map((q) => {
-        const up = (q.p84 - q.p50).toFixed(3);
-        const lo = (q.p50 - q.p16).toFixed(3);
+        const fmt = formatPosteriorQuantile(q);
         return `<tr>
           <td style="padding:6px 8px;border-bottom:1px solid rgba(148,163,184,0.14);font-weight:500;">${escapeHtml(formatParamShortLabel(q.name))}</td>
-          <td style="padding:6px 8px;border-bottom:1px solid rgba(148,163,184,0.14);font-family:${UI_MONO};">${q.p50.toFixed(3)} +${up} / -${lo}</td>
-          <td style="padding:6px 8px;border-bottom:1px solid rgba(148,163,184,0.14);font-family:${UI_MONO};">${q.best_fit.toFixed(3)}</td>
+          <td style="padding:6px 8px;border-bottom:1px solid rgba(148,163,184,0.14);font-family:${UI_MONO};">${fmt.median} +${fmt.errUp} / -${fmt.errLo}</td>
+          <td style="padding:6px 8px;border-bottom:1px solid rgba(148,163,184,0.14);font-family:${UI_MONO};">${fmt.bestFit}</td>
           <td style="padding:6px 8px;border-bottom:1px solid rgba(148,163,184,0.14);font-family:${UI_MONO};color:var(--text-secondary,#94a3b8);">[${q.prior_min.toFixed(2)}, ${q.prior_max.toFixed(2)}]</td>
         </tr>`;
       })

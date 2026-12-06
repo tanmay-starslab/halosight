@@ -581,8 +581,10 @@ pub struct IonSpectrum {
     /// narrower than a pixel the peak is lower than the line-centre tau.
     pub tau: Vec<f64>,
     /// Pixel-mean exp(-tau); not exp(-`tau`) where a line is narrower than a pixel.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub flux_true: Vec<f64>,
     /// `flux_true` convolved with the LSF on the output grid.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub flux_lsf: Vec<f64>,
     pub flux_observed: Vec<f64>,
     pub flux_err: Vec<f64>,

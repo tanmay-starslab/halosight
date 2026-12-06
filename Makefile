@@ -35,18 +35,18 @@ dev:
 	CGS_BIND=127.0.0.1:$(PORT) CGS_UI_DIR=ui/dist CGS_SNAPSHOT=$(SNAPSHOT) $(CARGO) run --release --bin cgs-server
 
 check:
-	$(CARGO) clippy --workspace --all-targets -- -D warnings
-	$(CARGO) test --workspace
+	$(CARGO) clippy --locked --workspace --all-targets -- -D warnings
+	$(CARGO) test --locked --workspace
 	cd ui && $(NPM) run build && $(NPM) test
-	$(CARGO) clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
-	$(CARGO) test --manifest-path src-tauri/Cargo.toml
+	$(CARGO) clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+	$(CARGO) test --locked --manifest-path src-tauri/Cargo.toml
 	$(PYTHON) scripts/audit_ui_invariants.py
 	$(PYTHON) -m pytest -q scripts/tests python/cgs_client/tests scripts/test_cgs_live_client.py
 	$(PYTHON) scripts/benchmark_astro_3dgs.py --counts 2000 --ratios 1 4 16 --grid-size 64 --json-out /tmp/astro3dgs-ci-bench.json
 
 test:
-	$(CARGO) clippy --workspace --all-targets -- -D warnings
-	$(CARGO) test --workspace
+	$(CARGO) clippy --locked --workspace --all-targets -- -D warnings
+	$(CARGO) test --locked --workspace
 
 qa:
 	@if [ ! -d ui/dist ]; then cd ui && $(NPM) run build; fi

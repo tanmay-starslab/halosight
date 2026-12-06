@@ -613,6 +613,29 @@ function isLightTheme(): boolean {
   return document.documentElement.getAttribute('data-theme') === 'light';
 }
 
+/** Maximum uploaded FITS / CSV file size in bytes (16 MiB). */
+export const MAX_MSAEXP_UPLOAD_BYTES = 16 * 1024 * 1024;
+
+/** Chunked O(N) Uint8Array -> base64 encoder avoiding O(N^2) string concatenation. */
+export function encodeMsaexpBytesToBase64(bytes: Uint8Array): string {
+  const CHUNK = 0x8000;
+  const parts: string[] = [];
+  for (let i = 0; i < bytes.length; i += CHUNK) {
+    parts.push(String.fromCharCode(...bytes.subarray(i, i + CHUNK)));
+  }
+  return btoa(parts.join(''));
+}
+
+/** Detect whether an uploaded spectrum file is binary FITS (or .fits.gz) vs CSV/ASCII. */
+export function isFitsUploadFile(filename: string, bytes?: Uint8Array): boolean {
+  if (bytes && bytes.length >= 2 && bytes[0] === 0x1f && bytes[1] === 0x8b) return true;
+  if (bytes && bytes.length >= 9) {
+    const head = String.fromCharCode(...bytes.subarray(0, 9));
+    if (head === 'SIMPLE  =') return true;
+  }
+  return /\.(fits|fit|fts)(\.gz)?$/i.test(filename.trim());
+}
+
 export class MsaexpToolkitModal {
   private readonly options: MsaexpToolkitModalOptions;
   public readonly el: HTMLElement;
@@ -681,6 +704,10 @@ export class MsaexpToolkitModal {
   private destroyed = false;
   private statusAbortController: AbortController | null = null;
   private runAbortController: AbortController | null = null;
+  private uploadedFile:
+    | { filename: string; kind: 'fits'; fits_base64: string }
+    | { filename: string; kind: 'csv'; csv_text: string }
+    | null = null;
 
   private abortPendingRequests(): void {
     this.activeRequestSeq += 1;
@@ -747,6 +774,15 @@ export class MsaexpToolkitModal {
             <section class="msaexp-card">
               <h3>JWST NIRSpec Presets</h3>
               <div class="msaexp-preset-grid" data-slot="presets">${presetButtons}</div>
+            </section>
+            <section class="msaexp-card">
+              <h3>Upload Observed 1D Spectrum</h3>
+              <input type="file" accept=".fits,.fit,.fts,.fits.gz,.csv,.tsv,.txt,.dat" data-slot="file-input" aria-label="Upload JWST FITS or CSV spectrum" style="display:none;" />
+              <div class="msaexp-export-row">
+                <button type="button" class="msaexp-btn" data-action="upload-file" data-tooltip="Load a JWST SPEC1D/EXTRACT1D FITS (.fits, .fits.gz) or CSV/TSV spectrum">Upload FITS / CSV</button>
+                <button type="button" class="msaexp-btn" data-action="clear-upload" data-tooltip="Clear uploaded spectrum and return to preset synthesis" hidden>Clear</button>
+              </div>
+              <div class="msaexp-status-msg" data-slot="upload-label">Using synthetic preset (or upload DJA SPEC1D FITS / CSV)</div>
             </section>
             <section class="msaexp-card">
               <h3>Disperser &amp; Fitting Controls</h3>
@@ -896,10 +932,59 @@ export class MsaexpToolkitModal {
         const presetId = btn.dataset.preset;
         const found = MSAEXP_PRESETS.find((p) => p.id === presetId);
         if (!found) return;
+        this.uploadedFile = null;
+        this.syncUploadSlot();
         this.state = { ...found.request };
         this.syncControlsFromState();
         void this.runFit();
       });
+    });
+
+    const fileInput = backdrop.querySelector<HTMLInputElement>('[data-slot="file-input"]');
+    backdrop.querySelector('[data-action="upload-file"]')?.addEventListener('click', () => {
+      fileInput?.click();
+    });
+    backdrop.querySelector('[data-action="clear-upload"]')?.addEventListener('click', () => {
+      this.uploadedFile = null;
+      if (fileInput) fileInput.value = '';
+      this.syncUploadSlot();
+      void this.runFit();
+    });
+    fileInput?.addEventListener('change', () => {
+      const file = fileInput.files?.[0];
+      if (!file) return;
+      if (file.size > MAX_MSAEXP_UPLOAD_BYTES) {
+        this.setStatusMessage(`Upload rejected: ${file.name} exceeds 16 MiB limit.`);
+        fileInput.value = '';
+        return;
+      }
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (this.destroyed) return;
+        const buf = reader.result;
+        if (!(buf instanceof ArrayBuffer)) return;
+        const bytes = new Uint8Array(buf);
+        if (isFitsUploadFile(file.name, bytes)) {
+          this.uploadedFile = {
+            filename: file.name,
+            kind: 'fits',
+            fits_base64: encodeMsaexpBytesToBase64(bytes),
+          };
+        } else {
+          const text = new TextDecoder('utf-8').decode(bytes);
+          this.uploadedFile = {
+            filename: file.name,
+            kind: 'csv',
+            csv_text: text,
+          };
+        }
+        this.syncUploadSlot();
+        void this.runFit();
+      };
+      reader.onerror = () => {
+        this.setStatusMessage(`Failed to read uploaded file: ${file.name}`);
+      };
+      reader.readAsArrayBuffer(file);
     });
 
     backdrop.querySelectorAll<HTMLInputElement | HTMLSelectElement>('[data-field]').forEach((ctrl) => {
@@ -985,6 +1070,20 @@ export class MsaexpToolkitModal {
     });
   }
 
+  private syncUploadSlot(): void {
+    const label = this.el?.querySelector<HTMLElement>('[data-slot="upload-label"]');
+    const clearBtn = this.el?.querySelector<HTMLButtonElement>('[data-action="clear-upload"]');
+    if (this.uploadedFile) {
+      if (label) {
+        label.textContent = `Loaded ${this.uploadedFile.kind.toUpperCase()}: ${this.uploadedFile.filename}`;
+      }
+      if (clearBtn) clearBtn.hidden = false;
+    } else {
+      if (label) label.textContent = 'Using synthetic preset (or upload DJA SPEC1D FITS / CSV)';
+      if (clearBtn) clearBtn.hidden = true;
+    }
+  }
+
   private setStatusMessage(msg: string): void {
     const slot = this.el?.querySelector<HTMLElement>('[data-slot="status-msg"]');
     if (slot) slot.textContent = msg;
@@ -1026,10 +1125,20 @@ export class MsaexpToolkitModal {
     const seq = ++this.activeRequestSeq;
     this.setStatusMessage('Running JWST NIRSpec MSA extraction and redshift template fit...');
     try {
+      const payload: Record<string, unknown> = this.uploadedFile
+        ? {
+            ...this.state,
+            preset_id: 'custom',
+            filename: this.uploadedFile.filename,
+            ...(this.uploadedFile.kind === 'fits'
+              ? { fits_base64: this.uploadedFile.fits_base64 }
+              : { csv_text: this.uploadedFile.csv_text }),
+          }
+        : { ...this.state };
       const resp = await fetch(`${API_BASE}/api/toolkits/msaexp/run`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(this.state),
+        body: JSON.stringify(payload),
         signal: controller.signal,
       });
       if (this.destroyed || controller.signal.aborted || seq !== this.activeRequestSeq) return;

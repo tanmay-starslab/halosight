@@ -13,11 +13,17 @@ import {
 import {
   MSAEXP_PRESETS,
   defaultMsaexpRequest,
+  encodeMsaexpBytesToBase64,
+  isFitsUploadFile,
   msaexpEbvText,
   msaexpStatusMessage,
   serializeMsaexpCsv,
   type MsaexpToolkitResponse,
 } from '../MsaexpToolkitModal';
+import {
+  formatPosteriorQuantile,
+  posteriorQuantileDecimals,
+} from '../UpstreamSedWorkbenchModal';
 
 function mockResponse(over: Partial<MsaexpToolkitResponse> = {}): MsaexpToolkitResponse {
   return {
@@ -136,5 +142,34 @@ describe('Dual-Engine msaexp JWST NIRSpec MSA Toolkit', () => {
     assert.equal(msaexpEbvText({ ...base, ebv_err_mag: 0.23 }), '0.35 ± 0.23 mag');
     assert.equal(msaexpEbvText(base), '0.350 mag');
     assert.equal(msaexpEbvText({ ...base, available: false }), 'N/A');
+  });
+
+  it('detects FITS/CSV uploads and encodes bytes to base64 cleanly', () => {
+    assert.equal(isFitsUploadFile('rubies_spec.fits'), true);
+    assert.equal(isFitsUploadFile('dja_prism.fits.gz'), true);
+    assert.equal(isFitsUploadFile('spectrum.csv'), false);
+    assert.equal(isFitsUploadFile('unknown.dat', new Uint8Array([0x1f, 0x8b, 0x08])), true);
+    const sample = new Uint8Array([72, 97, 108, 111]);
+    assert.equal(encodeMsaexpBytesToBase64(sample), 'SGFsbw==');
+  });
+
+  it('formats tight msaexp z posterior quantiles without rounding ~5e-5 errors to 0.000', () => {
+    const q = {
+      name: 'z',
+      label: 'Redshift',
+      unit: '',
+      p16: 2.54995,
+      p50: 2.55,
+      p84: 2.55005,
+      best_fit: 2.55001,
+      prior_min: 1.5,
+      prior_max: 3.5,
+    };
+    assert.ok(posteriorQuantileDecimals(q) >= 5);
+    const fmt = formatPosteriorQuantile(q);
+    assert.notEqual(fmt.errUp, '0.000');
+    assert.notEqual(fmt.errLo, '0.000');
+    assert.equal(fmt.errUp, '0.000050');
+    assert.equal(fmt.errLo, '0.000050');
   });
 });

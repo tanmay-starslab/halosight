@@ -25,14 +25,24 @@
   <a href="https://galaxies.tanmaysingh.uk"><b>Web atlas</b></a>
 </p>
 
-<p align="center">
-  <picture>
-    <source srcset="docs/readme/hero-gas-orbit.webp" type="image/webp">
-    <img src="docs/readme/hero-gas-orbit-poster.jpg" alt="HaloSight 3D View: orbiting FIRE-2 halo m12f, hydrogen column density with resolved g, r, i stars and dust" width="960">
-  </picture>
-  <br>
-  <sub>FIRE-2 m12f, 3D orbit. Hydrogen column density with resolved stars and dust.</sub>
-</p>
+<table>
+<tr>
+<td width="50%" align="center">
+<picture>
+  <source srcset="docs/readme/hero-volume-orbit.webp" type="image/webp">
+  <img src="docs/readme/hero-volume-orbit-poster.jpg" alt="HaloSight 3D View: orbiting FIRE-2 halo m12f in temperature-shells volume render mode" width="100%">
+</picture>
+<p align="center"><sub>FIRE-2 m12f, 3D orbit. Temperature-shells volume render around the stellar and dust disk.</sub></p>
+</td>
+<td width="50%" align="center">
+<picture>
+  <source srcset="docs/readme/hero-gas-orbit.webp" type="image/webp">
+  <img src="docs/readme/hero-gas-orbit-poster.jpg" alt="HaloSight 3D View: orbiting FIRE-2 halo m12f, hydrogen column density with resolved g, r, i stars and dust" width="100%">
+</picture>
+<p align="center"><sub>FIRE-2 m12f, 3D orbit. Hydrogen column density with resolved stars and dust.</sub></p>
+</td>
+</tr>
+</table>
 
 <p align="center"><em>Under active development. Feedback and pull requests are welcome.</em></p>
 
