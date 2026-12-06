@@ -260,7 +260,7 @@ test('buildSvoBrickAtlas packs coarse+fine (B+2)^3 ghost-apron bricks with exact
         quantized_u8: coarseVoxels,
       },
     ],
-    { domainHalfSizeKpc: domainHalf },
+    { domainHalfSizeKpc: domainHalf, excludeRootFallback: true },
   );
 
   assert.ok(atlas);
@@ -447,7 +447,7 @@ test('buildSvoBrickAtlas excludes depth-0 root when finer bricks exist so empty-
         quantized_u8: fineVox,
       },
     ],
-    { domainHalfSizeKpc: domainHalf },
+    { domainHalfSizeKpc: domainHalf, excludeRootFallback: true },
   );
 
   assert.ok(atlas);
@@ -469,7 +469,7 @@ test('buildSvoBrickAtlas excludes depth-0 root when finer bricks exist so empty-
         quantized_u8: rootVox,
       },
     ],
-    { domainHalfSizeKpc: domainHalf },
+    { domainHalfSizeKpc: domainHalf, excludeRootFallback: true },
   );
   assert.ok(rootOnly);
   assert.equal(rootOnly.brickCount, 1);

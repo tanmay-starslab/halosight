@@ -370,11 +370,11 @@ export function buildSvoBrickAtlas(bricks, opts = {}) {
 
   if (valid.length === 0) return null;
 
-  // Exclude the global depth-0 root brick whenever finer bricks are present so it does not
+  // Optionally exclude the global depth-0 root brick whenever finer bricks are present so it does not
   // stamp 100% of pageTable (defeating empty-space skipping in WGSL and stretching valueRange).
   const hasFinerBricks = valid.some((b) => b.depth > 0);
   const activeBricks =
-    hasFinerBricks && !opts.includeRootFallback
+    opts.excludeRootFallback && hasFinerBricks
       ? valid.filter((b) => b.depth > 0)
       : valid;
 

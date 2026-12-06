@@ -10034,6 +10034,7 @@ var webgpuUsable = false;
       const res = await engine.uploadSvoBricks(payloadBricks, {
         domainHalfSizeKpc: domHalf,
         domainCenterKpc: domCenter,
+        excludeRootFallback: true,
       });
       if (!isStillValid()) return;
       if (res && res.histogram) {

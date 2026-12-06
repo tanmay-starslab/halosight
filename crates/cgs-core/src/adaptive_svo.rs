@@ -5175,11 +5175,10 @@ mod tests {
             ..Default::default()
         };
         let svo = AdaptiveSvo::build(&snap, cfg);
-        for axis in 0..3 {
+        for (axis, &center) in svo.domain_center_kpc.iter().enumerate() {
             assert!(
-                (svo.domain_center_kpc[axis] - 100.0).abs() < 15.0,
-                "expected domain_center_kpc[{axis}] near 100, got {}",
-                svo.domain_center_kpc[axis]
+                (center - 100.0).abs() < 15.0,
+                "expected domain_center_kpc[{axis}] near 100, got {center}",
             );
         }
         assert!(svo.nodes.iter().any(|n| n.is_leaf && !n.empty));
