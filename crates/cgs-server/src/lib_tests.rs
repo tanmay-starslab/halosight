@@ -5700,9 +5700,9 @@ with h5py.File(path, "w") as f:
             .as_array()
             .unwrap()
             .iter()
-            .find(|a| a["kind"] == "lut_boundary_clamped")
+            .find(|a| a["kind"] == "LutBoundaryClamped")
             .and_then(|a| a["summary"].as_str())
-            .expect("expected lut_boundary_clamped anomaly at z=4.0");
+            .expect("expected LutBoundaryClamped anomaly at z=4.0");
         assert!(
             lut_summary.contains("c23.01"),
             "expected c23.01 in LutBoundaryClamped summary, got: {lut_summary}"
@@ -5712,11 +5712,12 @@ with h5py.File(path, "w") as f:
             "c23-fg20 LutBoundaryClamped summary must not cite c17.03: {lut_summary}"
         );
 
-        // Verify /api/ray/compound?model=c23-fg20 also reports c23 provenance and c23.01 summary
+        // Verify /api/raycast/compound?model=c23-fg20 also reports c23 provenance and c23.01 summary
         let compound_payload = serde_json::json!({
+            "origin_kpc": ray_payload["ray"]["origin_kpc"],
+            "direction": ray_payload["ray"]["direction"],
+            "total_length_kpc": 200.0,
             "z_start": 3.5,
-            "z_end": 3.6,
-            "seed": 7,
             "include_spectra": false,
             "include_samples": false,
         });
@@ -5724,7 +5725,7 @@ with h5py.File(path, "w") as f:
             .oneshot(
                 Request::builder()
                     .method("POST")
-                    .uri("/api/ray/compound?model=c23-fg20")
+                    .uri("/api/raycast/compound?model=c23-fg20")
                     .header(header::CONTENT_TYPE, "application/json")
                     .body(Body::from(compound_payload.to_string()))
                     .unwrap(),
@@ -5744,9 +5745,9 @@ with h5py.File(path, "w") as f:
             .as_array()
             .unwrap()
             .iter()
-            .find(|a| a["kind"] == "lut_boundary_clamped")
+            .find(|a| a["kind"] == "LutBoundaryClamped")
             .and_then(|a| a["summary"].as_str())
-            .expect("expected lut_boundary_clamped anomaly for compound ray at z=3.5..3.6");
+            .expect("expected LutBoundaryClamped anomaly for compound ray at z=3.5..3.6");
         assert!(
             comp_lut.contains("c23.01"),
             "expected c23.01 in compound LutBoundaryClamped summary, got: {comp_lut}"
