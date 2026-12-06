@@ -2911,6 +2911,7 @@ pub fn attach_brick_cull_args(
 
 /// Builds the `hdf5_mmap_bridge.py` subvolume command. The snapshot path goes last, after `--`,
 /// so a path starting with `-` can never be parsed as a bridge option (#844).
+#[allow(clippy::too_many_arguments)]
 fn subvolume_bridge_command(
     python: &str,
     bridge_script: &Path,
