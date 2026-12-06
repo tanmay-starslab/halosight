@@ -230,6 +230,29 @@ export function sampleColorbarStretchFraction(
   return Math.max(0, Math.min(1, evalStretchValue(stretchCtx, val)));
 }
 
+/** Paint a vertical colorbar ramp consistent with `evalStretchValue` and `sampleColorbarStretchFraction`. */
+export function paintStretchColorbarRamp(
+  ctx: CanvasRenderingContext2D,
+  cbX: number,
+  cbY: number,
+  cbW: number,
+  cbH: number,
+  cmapName: string,
+  vLo: number,
+  vHi: number,
+  stretchCtx: StretchContext | null,
+): void {
+  const table = lut(cmapName);
+  const denom = Math.max(1, cbH - 1);
+  for (let i = 0; i < cbH; i++) {
+    const frac = 1 - i / denom;
+    const u = sampleColorbarStretchFraction(stretchCtx, vLo, vHi, frac);
+    const lutIdx = Math.max(0, Math.min(255, Math.round(u * 255))) * 4;
+    ctx.fillStyle = `rgb(${table[lutIdx]},${table[lutIdx + 1]},${table[lutIdx + 2]})`;
+    ctx.fillRect(cbX, cbY + i, cbW, 1);
+  }
+}
+
 /**
  * Compute a clean 1-2-5 physical scalebar length whose exact pixel span
  * fits within `[18, maxBarPx]` without ever distorting the pixel-to-kpc ratio.
@@ -1571,22 +1594,14 @@ export class FitsWorkspace {
         : desc.diverging
           ? 'coolwarm'
           : st.transfer.colormap || 'inferno';
-      const table = lut(cmapName);
       const cbX = mapRect.x + mapRect.w + 18;
       const cbW = 14;
       const cbY = mapRect.y;
       const cbH = mapRect.h;
-      for (let i = 0; i < cbH; i++) {
-        const u = 1 - i / Math.max(1, cbH - 1);
-        const lutIdx = Math.max(0, Math.min(255, Math.round(u * 255))) * 4;
-        ctx.fillStyle = `rgb(${table[lutIdx]},${table[lutIdx + 1]},${table[lutIdx + 2]})`;
-        ctx.fillRect(cbX, cbY + i, cbW, 1);
-      }
-      ctx.strokeStyle = axisStroke;
-      ctx.strokeRect(cbX + 0.5, cbY + 0.5, cbW - 1, cbH - 1);
 
       let vLo: number;
       let vHi: number;
+      let cbStretch: StretchContext | null = null;
       if (
         this.rasterCache &&
         this.rasterCache.map === desc &&
@@ -1596,6 +1611,7 @@ export class FitsWorkspace {
       ) {
         vLo = this.rasterCache.stretchLo;
         vHi = this.rasterCache.stretchHi;
+        cbStretch = this.rasterCache.stretchCtx;
       } else {
         let rawLo = Infinity;
         let rawHi = -Infinity;
@@ -1621,7 +1637,11 @@ export class FitsWorkspace {
         );
         vLo = Number.isFinite(sctx.lo) ? sctx.lo : rawLo;
         vHi = Number.isFinite(sctx.hi) && sctx.hi > vLo ? sctx.hi : rawHi;
+        cbStretch = sctx;
       }
+      paintStretchColorbarRamp(ctx, cbX, cbY, cbW, cbH, cmapName, vLo, vHi, cbStretch);
+      ctx.strokeStyle = axisStroke;
+      ctx.strokeRect(cbX + 0.5, cbY + 0.5, cbW - 1, cbH - 1);
       const fmtCb = (v: number) =>
         Math.abs(v) >= 1e4 || (Math.abs(v) < 1e-2 && v !== 0)
           ? formatSciUnicode(v, 1)
@@ -1712,7 +1732,8 @@ export class FitsWorkspace {
       this.syncCtrl.onFitsLoaded(file.name);
       this.syncToolbarUi();
       this.opts.onFitsChange?.(file.name);
-      const fitsRedshift = parsed.redshift ?? store.get().activeObject.redshift;
+      // Do not attach unrelated active 3D object redshift to standalone dropped FITS files
+      const fitsRedshift = parsed.redshift ?? 0;
       let halfExtentKpc = Math.max(10, Math.max(parsed.width, parsed.height) * 0.25);
       if (parsed.pixScaleKpc && parsed.pixScaleKpc > 0) {
         halfExtentKpc = Math.max(0.1, Math.max(parsed.width, parsed.height) * 0.5 * parsed.pixScaleKpc);
@@ -2299,15 +2320,8 @@ export class FitsWorkspace {
     const { x: cbX, y: cbY, w: cbW, h: cbH } = colorbarBarRect;
     if (cbH < 24 || cbW < 6 || typeof ctx.fillText !== 'function') return;
 
-    const table = lut(cmapName);
     ctx.save();
-    for (let i = 0; i < cbH; i++) {
-      const frac = 1 - i / Math.max(1, cbH - 1);
-      const u = sampleColorbarStretchFraction(stretchCtx, vLo, vHi, frac);
-      const lutIdx = Math.max(0, Math.min(255, Math.round(u * 255))) * 4;
-      ctx.fillStyle = `rgb(${table[lutIdx]},${table[lutIdx + 1]},${table[lutIdx + 2]})`;
-      ctx.fillRect(cbX, cbY + i, cbW, 1);
-    }
+    paintStretchColorbarRamp(ctx, cbX, cbY, cbW, cbH, cmapName, vLo, vHi, stretchCtx);
 
     ctx.strokeStyle = isLight ? 'rgba(23, 23, 23, 0.28)' : 'rgba(255, 255, 255, 0.24)';
     ctx.lineWidth = 1;

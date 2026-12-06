@@ -232,6 +232,7 @@ fn resolve_pixel_arrays(
     error: &[f64],
     tau: &[f64],
     meta: &SpectrumExportMeta,
+    preserve_nan: bool,
 ) -> ResolvedSpectrumArrays {
     let n = vel_kms.len().min(flux.len());
     let lam0 = if meta.lambda_rest_a.is_finite() && meta.lambda_rest_a > 0.0 {
@@ -279,23 +280,31 @@ fn resolve_pixel_arrays(
         } else {
             0.0
         };
-        let f = if flux[i].is_finite() { flux[i] } else { 1.0 };
-        let e = error
-            .get(i)
-            .copied()
-            .filter(|x| x.is_finite() && *x >= 0.0)
-            .unwrap_or(default_err);
-        let t = tau
-            .get(i)
-            .copied()
-            .filter(|x| x.is_finite() && *x >= 0.0)
-            .unwrap_or_else(|| {
-                if f >= 1.0 {
+        let f = if flux[i].is_finite() {
+            flux[i]
+        } else if preserve_nan {
+            f64::NAN
+        } else {
+            1.0
+        };
+        let e = match error.get(i).copied() {
+            Some(x) if x.is_finite() && x >= 0.0 => x,
+            Some(_) if preserve_nan => f64::NAN,
+            _ => default_err,
+        };
+        let t = match tau.get(i).copied() {
+            Some(x) if x.is_finite() && x >= 0.0 => x,
+            Some(_) if preserve_nan => f64::NAN,
+            _ => {
+                if !f.is_finite() && preserve_nan {
+                    f64::NAN
+                } else if f >= 1.0 {
                     0.0
                 } else {
                     -(f.max(EXPORT_TAU_FLUX_FLOOR)).ln()
                 }
-            });
+            }
+        };
         let lam_rest = lam0 * (1.0 + v / C_KMS);
         let lam_obs = lam_rest * (1.0 + z);
 
@@ -342,7 +351,7 @@ pub fn write_spectrum_fits_1d(
         ));
     }
 
-    let resolved = resolve_pixel_arrays(vel_kms, flux, error, tau, meta);
+    let resolved = resolve_pixel_arrays(vel_kms, flux, error, tau, meta, true);
     let v_arr = &resolved.vel;
     let lam_obs = &resolved.lam_obs;
     let f_arr = &resolved.flux;
@@ -430,10 +439,11 @@ pub fn write_spectrum_fits_1d(
     }
     out.resize(header_padded_bytes, b' ');
 
-    // Write 4 rows x n_pix in FITS Fortran order (NAXIS1 fastest = pixel index along each row)
+    // Write 4 rows x n_pix in FITS Fortran order (NAXIS1 fastest = pixel index along each row).
+    // Preserve IEEE NaN for non-finite values per FITS Standard §4.4.1 / §5.3 (BITPIX = -32).
     for row in [lam_obs, f_arr, e_arr, t_arr] {
         for &val in row {
-            let f = if val.is_finite() { val as f32 } else { 0.0_f32 };
+            let f = if val.is_finite() { val as f32 } else { f32::NAN };
             out.extend_from_slice(&f.to_be_bytes());
         }
     }
@@ -570,22 +580,29 @@ pub fn write_image_fits_2d(
     let header_blocks = header_raw_bytes.div_ceil(FITS_BLOCK_BYTES);
     let header_padded_bytes = header_blocks * FITS_BLOCK_BYTES;
 
-    let data_raw_bytes = n_pix * std::mem::size_of::<f32>();
+    let data_raw_bytes = n_pix
+        .checked_mul(std::mem::size_of::<f32>())
+        .expect("2D FITS pixel buffer size overflow");
     let data_blocks = data_raw_bytes.div_ceil(FITS_BLOCK_BYTES);
-    let data_padded_bytes = data_blocks * FITS_BLOCK_BYTES;
+    let data_padded_bytes = data_blocks
+        .checked_mul(FITS_BLOCK_BYTES)
+        .expect("2D FITS padded block size overflow");
+    let total_bytes = header_padded_bytes
+        .checked_add(data_padded_bytes)
+        .expect("2D FITS total byte size overflow");
 
-    let mut out = Vec::with_capacity(header_padded_bytes + data_padded_bytes);
+    let mut out = Vec::with_capacity(total_bytes);
     for card in &cards {
         out.extend_from_slice(card);
     }
     out.resize(header_padded_bytes, b' ');
 
     for i in 0..n_pix {
-        let v = data.get(i).copied().unwrap_or(0.0_f32);
-        let safe = if v.is_finite() { v } else { 0.0_f32 };
+        let v = data.get(i).copied().unwrap_or(f32::NAN);
+        let safe = if v.is_finite() { v } else { f32::NAN };
         out.extend_from_slice(&safe.to_be_bytes());
     }
-    out.resize(header_padded_bytes + data_padded_bytes, 0u8);
+    out.resize(total_bytes, 0u8);
 
     out
 }
@@ -599,7 +616,7 @@ pub fn format_spectrum_ascii(
     tau: &[f64],
     meta: &SpectrumExportMeta,
 ) -> String {
-    let resolved = resolve_pixel_arrays(vel_kms, flux, error, tau, meta);
+    let resolved = resolve_pixel_arrays(vel_kms, flux, error, tau, meta, false);
     let v_arr = &resolved.vel;
     let lam_rest = &resolved.lam_rest;
     let lam_obs = &resolved.lam_obs;
@@ -925,5 +942,54 @@ mod tests {
             assert_eq!(s.len(), FITS_CARD_BYTES);
             assert_eq!(&s[8..10], "= ");
         }
+    }
+
+    #[test]
+    fn test_write_image_fits_2d_and_spectrum_1d_preserve_ieee_nan() {
+        let data = vec![1.5_f32, f32::NAN, -2.0_f32, f32::INFINITY];
+        let meta = ImageFitsMeta {
+            object: "NaNTest".to_string(),
+            bunit: "Jy".to_string(),
+            ctype1: "RA---SIN".to_string(),
+            ctype2: "DEC--SIN".to_string(),
+            cunit1: "deg".to_string(),
+            cunit2: "deg".to_string(),
+            crpix1: 1.5,
+            crpix2: 1.5,
+            crval1: 180.0,
+            crval2: -30.0,
+            cdelt1: -0.001,
+            cdelt2: 0.001,
+            redshift: 0.0,
+            map_kind: "flux".to_string(),
+            view: "face".to_string(),
+            deposition: None,
+        };
+        let bytes = write_image_fits_2d(&data, 2, 2, &meta);
+        let cube = parse_fits_cube_from_bytes(&bytes).unwrap();
+        assert!((cube.get(0, 0, 0).unwrap() - 1.5).abs() < 1e-6);
+        assert!(cube.get(1, 0, 0).unwrap().is_nan(), "NaN pixel must be preserved as IEEE NaN");
+        assert!((cube.get(0, 1, 0).unwrap() - (-2.0)).abs() < 1e-6);
+        assert!(cube.get(1, 1, 0).unwrap().is_nan(), "Inf pixel must be encoded as IEEE NaN, not 0.0");
+
+        let spec_meta = SpectrumExportMeta {
+            object: "QSO".to_string(),
+            ion: "HI".to_string(),
+            lambda_rest_a: 1215.67,
+            redshift: 0.1,
+            resolving_power: 20000.0,
+            snr: 10.0,
+        };
+        let spec_bytes = write_spectrum_fits_1d(
+            &[-10.0, 0.0, 10.0],
+            &[1.0, f64::NAN, 0.5],
+            &[0.1, 0.1, 0.1],
+            &[0.0, f64::NAN, 0.69],
+            &spec_meta,
+        )
+        .unwrap();
+        let spec_cube = parse_fits_cube_from_bytes(&spec_bytes).unwrap();
+        assert!(spec_cube.get(1, 1, 0).unwrap().is_nan(), "1D spectrum flux NaN must be preserved");
+        assert!(spec_cube.get(1, 3, 0).unwrap().is_nan(), "1D spectrum tau NaN must be preserved");
     }
 }

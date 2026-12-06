@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { parseSimpleFits2D, parseSpectrumTableText } from '../fileDropRouter';
-import { pixelToSky } from '../fitsObservatoryMath';
+import { computeWcsCompassVectors, pixelToSky } from '../fitsObservatoryMath';
 import {
   buildIfuSpatialWcs,
   observedLineWavelengthA,
@@ -175,5 +175,126 @@ describe('parseSpectrumTableText empty-cell handling', () => {
     assert.deepEqual(Array.from(parsed.x), [4000, 4002, 4003, 4004]);
     assert.ok(Array.from(parsed.x).every((v) => v !== 0));
     assert.ok(Array.from(parsed.y).every((v) => v !== 0));
+  });
+});
+
+describe('parseSimpleFits2D BLANK, BSCALE/BZERO, escaped quotes, swapped axes, and compass', () => {
+  it('handles BITPIX=16 + BLANK=-32768, empty BSCALE, Fortran D BZERO, and escaped quotes', () => {
+    const cards = [
+      'SIMPLE  =                    T',
+      'BITPIX  =                   16',
+      'NAXIS   =                    2',
+      'NAXIS1  =                    2',
+      'NAXIS2  =                    2',
+      'BLANK   =               -32768',
+      'BSCALE  =                     ',
+      'BZERO   =              1.0D+03',
+      "OBJECT  = 'Barnard''s Galaxy'",
+      'END',
+    ];
+    const headerLen = 2880;
+    const totalLen = 2880 * 2;
+    const buf = new ArrayBuffer(totalLen);
+    const bytes = new Uint8Array(buf);
+    bytes.fill(32, 0, headerLen);
+    for (let i = 0; i < cards.length; i++) {
+      const padded = cards[i].padEnd(80, ' ').slice(0, 80);
+      for (let j = 0; j < 80; j++) bytes[i * 80 + j] = padded.charCodeAt(j);
+    }
+    const view = new DataView(buf, headerLen, 8);
+    view.setInt16(0, -32768, false);
+    view.setInt16(2, 5, false);
+    view.setInt16(4, -10, false);
+    view.setInt16(6, 0, false);
+
+    const parsed = parseSimpleFits2D(buf, 'barnard.fits');
+    assert.ok(parsed !== null);
+    assert.equal(parsed.objectName, "Barnard's Galaxy");
+    assert.ok(Number.isNaN(parsed.values[0]), 'BLANK=-32768 must decode to NaN');
+    assert.equal(parsed.values[1], 1005);
+    assert.equal(parsed.values[2], 990);
+    assert.equal(parsed.values[3], 1000);
+  });
+
+  it('handles swapped DEC--TAN / RA---TAN axes and rejects unsupported -AIT projection', () => {
+    const bufSwapped = makeTestFits2D([
+      "CTYPE1  = 'DEC--TAN'",
+      "CTYPE2  = 'RA---TAN'",
+      'CRPIX1  =                  4.0',
+      'CRPIX2  =                  4.0',
+      'CRVAL1  =                 30.0',
+      'CRVAL2  =                150.0',
+      'CDELT1  =                 0.01',
+      'CDELT2  =                -0.01',
+    ]);
+    const parsed = parseSimpleFits2D(bufSwapped, 'swapped.fits');
+    assert.ok(parsed !== null);
+    assert.equal(parsed.raDeg, 150.0);
+    assert.equal(parsed.decDeg, 30.0);
+    assert.ok(parsed.wcs !== undefined);
+    // Reference pixel (3, 3) -> (RA=150, Dec=30)
+    const refSky = pixelToSky(parsed.wcs, 3, 3);
+    assert.ok(refSky !== null);
+    assert.ok(Math.abs(refSky.raDeg - 150.0) < 1e-9);
+    assert.ok(Math.abs(refSky.decDeg - 30.0) < 1e-9);
+    // Stepping +1 px along FITS axis 1 (x -> 4) must change Dec by +0.01 deg, leaving RA ~150
+    const stepX = pixelToSky(parsed.wcs, 4, 3);
+    assert.ok(stepX !== null);
+    assert.ok(Math.abs(stepX.decDeg - 30.01) < 1e-4);
+    assert.ok(Math.abs(stepX.raDeg - 150.0) < 1e-4);
+
+    // Unsupported -AIT projection must NOT silently route to 'TAN'
+    const bufAit = makeTestFits2D([
+      "CTYPE1  = 'RA---AIT'",
+      "CTYPE2  = 'DEC--AIT'",
+      'CRVAL1  =                180.0',
+      'CRVAL2  =                  0.0',
+      'CDELT1  =                 -0.1',
+      'CDELT2  =                  0.1',
+    ]);
+    const parsedAit = parseSimpleFits2D(bufAit, 'ait.fits');
+    assert.ok(parsedAit !== null);
+    assert.equal(parsedAit.wcs, undefined);
+  });
+
+  it('derives compass North/East vectors from full WCS Jacobian (including CDELT1 > 0 and 90-deg rotation)', () => {
+    const std = computeWcsCompassVectors(
+      { projection: 'TAN', crpix1: 5, crpix2: 5, crval1: 180, crval2: 0, cdelt1: -0.01, cdelt2: 0.01 },
+      4,
+      4,
+      true,
+    );
+    assert.ok(Math.abs(std.north[0]) < 1e-6 && Math.abs(std.north[1] - -1) < 1e-6);
+    assert.ok(Math.abs(std.east[0] - -1) < 1e-6 && Math.abs(std.east[1]) < 1e-6);
+
+    // Flipped RA parity (CDELT1 > 0): East points right (+1, 0)
+    const flipped = computeWcsCompassVectors(
+      { projection: 'TAN', crpix1: 5, crpix2: 5, crval1: 180, crval2: 0, cdelt1: 0.01, cdelt2: 0.01 },
+      4,
+      4,
+      true,
+    );
+    assert.ok(Math.abs(flipped.north[1] - -1) < 1e-6);
+    assert.ok(Math.abs(flipped.east[0] - 1) < 1e-6);
+
+    // 90-deg rotated CD matrix (CD1_2 = +s, CD2_1 = +s): North points right (+1, 0), East points up (0, -1)
+    const rot90 = computeWcsCompassVectors(
+      {
+        projection: 'TAN',
+        crpix1: 5,
+        crpix2: 5,
+        crval1: 180,
+        crval2: 0,
+        cd1_1: 0,
+        cd1_2: 0.01,
+        cd2_1: 0.01,
+        cd2_2: 0,
+      },
+      4,
+      4,
+      true,
+    );
+    assert.ok(Math.abs(rot90.north[0] - 1) < 1e-5 && Math.abs(rot90.north[1]) < 1e-5);
+    assert.ok(Math.abs(rot90.east[0]) < 1e-5 && Math.abs(rot90.east[1] - -1) < 1e-5);
   });
 });

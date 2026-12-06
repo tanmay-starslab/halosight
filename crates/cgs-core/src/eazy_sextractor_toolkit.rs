@@ -2284,10 +2284,19 @@ pub fn export_zphot_param(req: &EazyRequest) -> String {
          PRIOR_FILE           templates/prior_F160W_TAO.dat\n\
          PRIOR_ABZP           23.9\n\
          FIX_ZSPEC            N\n\
-         H0                   67.4\n\
-         OMEGA_M              0.315\n\
-         OMEGA_L              0.685\n",
-        sys_err, preset, preset, z_min, z_max, z_step, apply_prior
+         H0                   {:.2}\n\
+         OMEGA_M              {:.4}\n\
+         OMEGA_L              {:.4}\n",
+        sys_err,
+        preset,
+        preset,
+        z_min,
+        z_max,
+        z_step,
+        apply_prior,
+        crate::cosmology::PLANCK18_H0_KMS_MPC,
+        crate::cosmology::PLANCK18_OMEGA_M,
+        crate::cosmology::PLANCK18_OMEGA_L
     )
 }
 

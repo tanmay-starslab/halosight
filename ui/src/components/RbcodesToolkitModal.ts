@@ -746,6 +746,16 @@ function ensureStyles(): void {
   document.head.appendChild(style);
 }
 
+export function fmtAxisFlux(v: number): string {
+  if (!Number.isFinite(v)) return '--';
+  const abs = Math.abs(v);
+  if (abs > 0 && (abs < 1e-2 || abs >= 1e4)) {
+    const s = v.toExponential(2);
+    return v < 0 ? `\u2212${s.slice(1)}` : s;
+  }
+  return fmtFinite(v, 2);
+}
+
 export class RbcodesToolkitModal {
   private _rovingTablistCleanups: Array<() => void> = [];
   private _bindRovingTablists(): void {
@@ -821,6 +831,7 @@ export class RbcodesToolkitModal {
     this.backdrop.setAttribute('aria-hidden', 'false');
     (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.backdrop.classList.toggle('popout', this.isPopout);
+    this.q<HTMLButtonElement>('#rbc-popout-btn')?.classList.toggle('hidden', this.isPopout);
     this.isOpenFlag = true;
     uisfx.play('popover-open');
     document.addEventListener('keydown', this.boundKeydown);
@@ -969,6 +980,17 @@ export class RbcodesToolkitModal {
               </div>
             </div>
 
+            <div class="rbc-tk-section">
+              <div class="rbc-tk-section-title">Execution Engine</div>
+              <label class="rbc-tk-field" style="flex-direction:row;align-items:center;gap:8px;cursor:pointer;">
+                <input type="checkbox" id="rbc-prefer-python" />
+                <span class="rbc-tk-label">Use Python rbcodes bridge (Legendre)</span>
+              </label>
+              <div id="rbc-install-row" style="margin-top:6px;">
+                <button type="button" class="rbc-tk-btn" id="rbc-install-cgm-btn" data-tooltip="Install managed cgm environment containing rongmon/rbcodes">Install rbcodes Env</button>
+              </div>
+            </div>
+
             <div class="rbc-tk-btn-row">
               <button type="button" class="rbc-tk-btn primary" id="rbc-run-btn">Run Spectroscopy Fit</button>
               <button type="button" class="rbc-tk-btn" id="rbc-csv-btn" data-tooltip="Download velocity profile CSV">Export CSV</button>
@@ -1019,9 +1041,9 @@ export class RbcodesToolkitModal {
             </div>
 
             <div class="rbc-tk-tabs" role="tablist" aria-label="rbcodes analysis views">
-              <button type="button" class="rbc-tk-tab" role="tab" id="rbc-tab-spectrum" aria-selected="true" data-tab="spectrum">Spectrum &amp; Continuum</button>
-              <button type="button" class="rbc-tk-tab" role="tab" id="rbc-tab-aodm" aria-selected="false" data-tab="aodm">AODM &amp; Kinematics</button>
-              <button type="button" class="rbc-tk-tab" role="tab" id="rbc-tab-code" aria-selected="false" data-tab="code">Python &amp; BibTeX</button>
+              <button type="button" class="rbc-tk-tab" role="tab" id="rbc-tab-spectrum" aria-selected="true" tabindex="0" data-tab="spectrum">Spectrum &amp; Continuum</button>
+              <button type="button" class="rbc-tk-tab" role="tab" id="rbc-tab-aodm" aria-selected="false" tabindex="-1" data-tab="aodm">AODM &amp; Kinematics</button>
+              <button type="button" class="rbc-tk-tab" role="tab" id="rbc-tab-code" aria-selected="false" tabindex="-1" data-tab="code">Python &amp; BibTeX</button>
             </div>
 
             <section class="rbc-tk-panel active" id="rbc-panel-spectrum" role="tabpanel" aria-labelledby="rbc-tab-spectrum">
@@ -1150,6 +1172,15 @@ export class RbcodesToolkitModal {
       void this.runAnalysis();
     });
 
+    this.q<HTMLInputElement>('#rbc-prefer-python')?.addEventListener('change', (ev) => {
+      this.request.prefer_python_bridge = (ev.target as HTMLInputElement).checked;
+      void this.runAnalysis();
+    });
+
+    this.q<HTMLButtonElement>('#rbc-install-cgm-btn')?.addEventListener('click', () => {
+      void this.installManagedEnv();
+    });
+
     this.q<HTMLButtonElement>('#rbc-csv-btn')?.addEventListener('click', () => {
       if (!this.lastResult) return;
       const csv = buildRbcodesCsv(this.lastResult);
@@ -1220,10 +1251,11 @@ export class RbcodesToolkitModal {
   private switchTab(tab: ActiveTab): void {
     const tabs: ActiveTab[] = ['spectrum', 'aodm', 'code'];
     for (const t of tabs) {
-      this.q<HTMLButtonElement>(`#rbc-tab-${t}`)?.setAttribute(
-        'aria-selected',
-        t === tab ? 'true' : 'false',
-      );
+      const btn = this.q<HTMLButtonElement>(`#rbc-tab-${t}`);
+      if (btn) {
+        btn.setAttribute('aria-selected', t === tab ? 'true' : 'false');
+        btn.setAttribute('tabindex', t === tab ? '0' : '-1');
+      }
       this.q<HTMLElement>(`#rbc-panel-${t}`)?.classList.toggle('active', t === tab);
     }
     if (this.lastResult) {
@@ -1246,6 +1278,8 @@ export class RbcodesToolkitModal {
     setVal('#rbc-clip-hi', this.request.sigma_clip_high);
     setVal('#rbc-vmin', this.request.v_min_kms);
     setVal('#rbc-vmax', this.request.v_max_kms);
+    const pyToggle = this.q<HTMLInputElement>('#rbc-prefer-python');
+    if (pyToggle) pyToggle.checked = Boolean(this.request.prefer_python_bridge);
   }
 
   private readNum(sel: string, fallback: number): number {
@@ -1264,10 +1298,14 @@ export class RbcodesToolkitModal {
     this.request.z_abs = this.readNum('#rbc-zabs', this.request.z_abs);
     this.request.snr = this.readNum('#rbc-snr', this.request.snr);
     this.request.poly_order = Math.max(0, Math.min(6, Math.round(this.readNum('#rbc-order', this.request.poly_order))));
+    const orderInput = this.q<HTMLInputElement>('#rbc-order');
+    if (orderInput) orderInput.value = String(this.request.poly_order);
     this.request.sigma_clip_low = this.readNum('#rbc-clip-lo', this.request.sigma_clip_low);
     this.request.sigma_clip_high = this.readNum('#rbc-clip-hi', this.request.sigma_clip_high);
     this.request.v_min_kms = this.readNum('#rbc-vmin', this.request.v_min_kms);
     this.request.v_max_kms = this.readNum('#rbc-vmax', this.request.v_max_kms);
+    const pyToggle = this.q<HTMLInputElement>('#rbc-prefer-python');
+    if (pyToggle) this.request.prefer_python_bridge = pyToggle.checked;
   }
 
   private setError(msg: string | null): void {
@@ -1492,6 +1530,8 @@ export class RbcodesToolkitModal {
   }
 
   private renderResult(res: RbcodesToolkitResponse): void {
+    this.activeEngineMode = res.engine_used === 'python_rbcodes_bridge' ? 'upstream' : 'analytical_preview';
+    this.renderEngineBadge();
     const m = res.measurements;
     const c = res.continuum;
 
@@ -1563,6 +1603,14 @@ export class RbcodesToolkitModal {
           `R = ${fmtFinite(res.instrument.resolving_power, 0)} (FWHM ${fmtFinite(res.instrument.fwhm_kms, 1)} km s\u207b\u00b9)`,
           `${res.transition_name} (\u03bb\u2080 = ${fmtFinite(res.rest_wavelength_a, 2)} \u00c5, z = ${fmtFinite(res.z_abs, 4)})`,
         ],
+        [
+          'Execution Engine',
+          res.engine_used === 'python_rbcodes_bridge' ? 'Upstream Python rbcodes' : 'Analytical Preview (Rust)',
+          res.engine_used,
+          res.engine_used === 'python_rbcodes_bridge'
+            ? 'Measured via local rongmon/rbcodes Python bridge'
+            : 'Self-contained Rust continuum/AODM Analytical Preview',
+        ],
       ];
       tbody.innerHTML = rows
         .map(
@@ -1623,12 +1671,14 @@ export class RbcodesToolkitModal {
       if (cont[i] < fMin) fMin = cont[i];
       if (cont[i] > fMax) fMax = cont[i];
     }
-    const ySpan = Math.max(0.2, fMax - fMin);
+    const rawSpan = fMax - fMin;
+    const scaleRef = Math.max(Math.abs(fMax), Math.abs(fMin));
+    const ySpan = rawSpan > 0 ? rawSpan : Math.max(scaleRef * 0.2, 1e-30);
     const yMin = fMin - 0.1 * ySpan;
     const yMax = fMax + 0.12 * ySpan;
 
     const xOf = (v: number) => padL + ((v - vLo) / Math.max(1e-6, vHi - vLo)) * plotW;
-    const yOf = (y: number) => padT + (1 - (y - yMin) / Math.max(1e-6, yMax - yMin)) * plotH;
+    const yOf = (y: number) => padT + (1 - (y - yMin) / Math.max(1e-300, yMax - yMin)) * plotH;
 
     // Velocity window shading
     const wx0 = Math.max(padL, xOf(res.measurements.v_min_kms));
@@ -1683,8 +1733,8 @@ export class RbcodesToolkitModal {
     ctx.textAlign = 'center';
     ctx.fillText('Rest-Frame Velocity (km s\u207b\u00b9)', padL + plotW * 0.5, height - 8);
     ctx.textAlign = 'right';
-    ctx.fillText(fmtFinite(yMax, 2), padL - 6, padT + 10);
-    ctx.fillText(fmtFinite(yMin, 2), padL - 6, padT + plotH);
+    ctx.fillText(fmtAxisFlux(yMax), padL - 6, padT + 10);
+    ctx.fillText(fmtAxisFlux(yMin), padL - 6, padT + plotH);
     ctx.textAlign = 'left';
     ctx.fillText(`${fmtSigned(vLo, 0)}`, padL, padT + plotH + 14);
     ctx.textAlign = 'right';
@@ -1815,7 +1865,7 @@ export class RbcodesToolkitModal {
     ctx.fillRect(0, 0, width, height);
 
     const padL = 56;
-    const padR = 24;
+    const padR = 40;
     const padT = 18;
     const padB = 34;
     const plotW = Math.max(10, width - padL - padR);
@@ -1835,10 +1885,12 @@ export class RbcodesToolkitModal {
 
     const xOf = (v: number) => padL + ((v - vLo) / Math.max(1e-6, vHi - vLo)) * plotW;
     const yOf = (t: number) => padT + (1 - t / maxTau) * plotH;
+    const yOfCdf = (f: number) => padT + (1 - Math.max(0, Math.min(1, f))) * plotH;
 
     // Velocity window shading
-    const wx0 = Math.max(padL, xOf(res.measurements.v_min_kms));
-    const wx1 = Math.min(padL + plotW, xOf(res.measurements.v_max_kms));
+    const m = res.measurements;
+    const wx0 = Math.max(padL, xOf(m.v_min_kms));
+    const wx1 = Math.min(padL + plotW, xOf(m.v_max_kms));
     if (wx1 > wx0) {
       ctx.fillStyle = light ? 'rgba(16, 185, 129, 0.12)' : 'rgba(52, 211, 153, 0.13)';
       ctx.fillRect(wx0, padT, wx1 - wx0, plotH);
@@ -1856,6 +1908,53 @@ export class RbcodesToolkitModal {
     }
     ctx.stroke();
 
+    // Cumulative optical-depth CDF curve inside [v_min_kms, v_max_kms]
+    const winPts: Array<{ v: number; cum: number }> = [];
+    let runningTau = 0;
+    for (let i = 0; i < vel.length; i++) {
+      if (vel[i] < m.v_min_kms || vel[i] > m.v_max_kms) continue;
+      const dv =
+        i === 0
+          ? Math.abs(vel[1] - vel[0])
+          : i === vel.length - 1
+            ? Math.abs(vel[i] - vel[i - 1])
+            : 0.5 * Math.abs(vel[i + 1] - vel[i - 1]);
+      if (winPts.length === 0) {
+        winPts.push({ v: vel[i] - 0.5 * dv, cum: 0 });
+      }
+      runningTau += Math.max(0, tau[i]) * Math.max(dv, 1e-6);
+      winPts.push({ v: vel[i] + 0.5 * dv, cum: runningTau });
+    }
+    if (runningTau > 1e-12 && winPts.length >= 2) {
+      ctx.strokeStyle = light ? '#d97706' : '#fbbf24';
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      for (let i = 0; i < winPts.length; i++) {
+        const x = Math.max(padL, Math.min(padL + plotW, xOf(winPts[i].v)));
+        const y = yOfCdf(winPts[i].cum / runningTau);
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+
+      // v_05, v_50, and v_95 cumulative percentile markers
+      const drawMarker = (v: number, color: string, dashed: boolean) => {
+        const x = xOf(v);
+        if (x < padL || x > padL + plotW) return;
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 1.25;
+        ctx.setLineDash(dashed ? [4, 3] : []);
+        ctx.beginPath();
+        ctx.moveTo(x, padT);
+        ctx.lineTo(x, padT + plotH);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      };
+      drawMarker(m.v_05_kms, light ? '#059669' : '#34d399', true);
+      drawMarker(m.v_50_kms, light ? '#d97706' : '#fbbf24', false);
+      drawMarker(m.v_95_kms, light ? '#059669' : '#34d399', true);
+    }
+
     ctx.strokeStyle = light ? '#cbd5e1' : 'rgba(148, 163, 184, 0.25)';
     ctx.lineWidth = 1;
     ctx.strokeRect(padL, padT, plotW, plotH);
@@ -1867,5 +1966,9 @@ export class RbcodesToolkitModal {
     ctx.textAlign = 'right';
     ctx.fillText(fmtFinite(maxTau, 2), padL - 6, padT + 10);
     ctx.fillText('0.00', padL - 6, padT + plotH);
+    ctx.textAlign = 'left';
+    ctx.fillStyle = light ? '#b45309' : '#fbbf24';
+    ctx.fillText('100%', padL + plotW + 4, padT + 10);
+    ctx.fillText('0%', padL + plotW + 4, padT + plotH);
   }
 }

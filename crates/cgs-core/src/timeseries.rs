@@ -604,6 +604,7 @@ pub fn interpolate_volume_cubes(a: &VolumeCube, b: &VolumeCube, alpha: f64) -> V
         max_val,
         active_cells_used: a.active_cells_used.max(b.active_cells_used),
         elapsed_ms: 0.0,
+        uvb_warning: a.uvb_warning.clone().or_else(|| b.uvb_warning.clone()),
         data,
     }
 }
@@ -2835,6 +2836,7 @@ mod tests {
             max_val: 64.0,
             active_cells_used: 64,
             elapsed_ms: 0.0,
+            uvb_warning: None,
             data: (1..=64).map(|i| i as f32).collect(),
         };
         let cube_b = VolumeCube {
@@ -2847,6 +2849,7 @@ mod tests {
             max_val: 128.0,
             active_cells_used: 64,
             elapsed_ms: 0.0,
+            uvb_warning: None,
             data: (1..=64).map(|i| (i * 2) as f32).collect(),
         };
         let interp = interpolate_volume_cubes(&cube_a, &cube_b, 0.35);
