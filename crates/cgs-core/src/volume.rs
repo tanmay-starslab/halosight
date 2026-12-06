@@ -648,7 +648,7 @@ fn sph_m4_from_q2_fast(q2: f32) -> f32 {
 /// Combined single-pass computation of cell physical volume `V_cell [kpc^3]` and gas smoothing
 /// length `h_gas [kpc]` (eliminates redundant density/volume division per active cell).
 #[inline]
-fn cell_volume_and_h_kpc(mass_msun: f32, nh_cm3: f32, hsml_kpc: f32) -> (f64, f64) {
+pub(crate) fn cell_volume_and_h_kpc(mass_msun: f32, nh_cm3: f32, hsml_kpc: f32) -> (f64, f64) {
     let m = mass_msun as f64;
     let nh = nh_cm3 as f64;
     let hsml = hsml_kpc as f64;
@@ -959,6 +959,53 @@ pub fn voxelize_cube_with(
         cube.min_val = 0.0;
     }
     cube
+}
+
+/// Estimate the exact 3D `(cell, voxel)` quadrature evaluation count for a [`VolumeRequest`].
+pub fn estimate_exact_cube_evals(snapshot: &GasSnapshot, req: &VolumeRequest) -> u64 {
+    let n = req.resolution.clamp(16, 256);
+    let hw = req.half_width_kpc.max(1e-3);
+    let inv_dx = n as f64 / (2.0 * hw);
+    let lo = [
+        req.center_kpc[0] - hw,
+        req.center_kpc[1] - hw,
+        req.center_kpc[2] - hw,
+    ];
+    (0..snapshot.len())
+        .into_par_iter()
+        .map(|cid| {
+            let pos = [snapshot.x_kpc[cid], snapshot.y_kpc[cid], snapshot.z_kpc[cid]];
+            let g: [f64; 3] = std::array::from_fn(|k| (pos[k] as f64 - lo[k]) * inv_dx);
+            let (_, h_kpc) = cell_volume_and_h_kpc(
+                snapshot.mass_msun[cid],
+                snapshot.nh_cm3[cid],
+                snapshot.hsml_kpc[cid],
+            );
+            let h = h_kpc * inv_dx;
+            if g.iter().any(|&c| !c.is_finite() || c + h < 0.0 || c - h > n as f64) {
+                return 0;
+            }
+            crate::sph_deposit::exact_3d_voxel_evals(g, h, n)
+        })
+        .reduce(|| 0u64, u64::saturating_add)
+}
+
+/// [`voxelize_cube_with`] with pre-flight exact work-budget enforcement (returns `Err` when an
+/// exact request exceeds [`crate::sph_deposit::DEFAULT_EXACT_3D_EVAL_BUDGET`]).
+pub fn try_voxelize_cube_with(
+    snapshot: &GasSnapshot,
+    index: &SpatialIndex,
+    req: &VolumeRequest,
+    deposition: Deposition,
+) -> Result<VolumeCube, String> {
+    if matches!(deposition, Deposition::Exact(_)) {
+        let evals = estimate_exact_cube_evals(snapshot, req);
+        crate::sph_deposit::check_exact_3d_budget(
+            evals,
+            crate::sph_deposit::DEFAULT_EXACT_3D_EVAL_BUDGET,
+        )?;
+    }
+    Ok(voxelize_cube_with(snapshot, index, req, deposition))
 }
 
 /// Request parameters for 5-level concentric nested voxelization in `raymarch.js` (`tng50-viz/2`) format.

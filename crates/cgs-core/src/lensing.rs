@@ -2093,6 +2093,7 @@ pub fn export_lensing_fits(result: &LensingMapsResult, layer: LensingFitsLayer) 
         redshift: result.cosmology.z_l,
         map_kind: format!("lensing_{}", layer.id()),
         view: "sky".to_string(),
+        deposition: None,
     };
     write_image_fits_2d(data, n, n, &meta)
 }
