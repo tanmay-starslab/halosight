@@ -58,6 +58,8 @@ function createMockWebGL2Context() {
   const clearColorCalls: Array<[number, number, number, number]> = [];
   const clearCalls: number[] = [];
   const uniformInts = new Map<string, number>();
+  let bufferDataCalls = 0;
+  let bufferSubDataCalls = 0;
 
   const gl = {
     VERTEX_SHADER: 0x8b31,
@@ -128,7 +130,12 @@ function createMockWebGL2Context() {
       return id;
     },
     bindBuffer: () => {},
-    bufferData: () => {},
+    bufferData: () => {
+      bufferDataCalls += 1;
+    },
+    bufferSubData: () => {
+      bufferSubDataCalls += 1;
+    },
     deleteBuffer: (id: number) => {
       deleted.buffers.add(id);
     },
@@ -155,7 +162,19 @@ function createMockWebGL2Context() {
     },
   };
 
-  return { gl, allocated, deleted, blendCalls, drawCalls, viewportCalls, clearColorCalls, clearCalls, uniformInts };
+  return {
+    gl,
+    allocated,
+    deleted,
+    blendCalls,
+    drawCalls,
+    viewportCalls,
+    clearColorCalls,
+    clearCalls,
+    uniformInts,
+    getBufferDataCalls: () => bufferDataCalls,
+    getBufferSubDataCalls: () => bufferSubDataCalls,
+  };
 }
 
 describe('Wave 91B Astro-3DGS WebGL2 Renderer & Mathematical Core', () => {
@@ -537,5 +556,175 @@ describe('Wave 91B Astro-3DGS WebGL2 Renderer & Mathematical Core', () => {
         'float tau = max(0.0, vWeight) * max(0.0, vOpacity) * truncNorm * g;',
       ),
     );
+  });
+
+  test('ASTRO_SPLAT_VERTEX_SHADER branches on orthographic vs perspective Jacobian and matches projectSplatCov2D', () => {
+    assert.ok(
+      ASTRO_SPLAT_VERTEX_SHADER.includes('bool isOrtho = abs(uProjMatrix[2][3]) < 1e-6 && uProjMatrix[3][3] > 0.5;'),
+      'Vertex shader must detect orthographic projection from uProjMatrix',
+    );
+    assert.ok(
+      ASTRO_SPLAT_VERTEX_SHADER.includes('(!isOrtho && !(camPos.z < -1e-4))'),
+      'Vertex shader must skip perspective Z cull in orthographic mode',
+    );
+    assert.ok(
+      ASTRO_SPLAT_VERTEX_SHADER.includes('if (isOrtho)'),
+      'Vertex shader must branch on isOrtho for Jacobian calculation',
+    );
+    assert.ok(
+      ASTRO_SPLAT_VERTEX_SHADER.includes('j00 = uFocal.x;') &&
+      ASTRO_SPLAT_VERTEX_SHADER.includes('j02 = 0.0;') &&
+      ASTRO_SPLAT_VERTEX_SHADER.includes('j11 = uFocal.y;') &&
+      ASTRO_SPLAT_VERTEX_SHADER.includes('j12 = 0.0;'),
+      'Orthographic branch must use depth-independent focal Jacobian with zero shear',
+    );
+
+    // Shader/math parity check with projectSplatCov2D(..., { perspective: false })
+    const cov3d = computeSplatCov3D([6.0, 2.0, 1.0], quatFromAxisAngle([0.4, -0.7, 0.5], 1.1));
+    const viewMat = viewMatrixFromQuatAndTranslation(quatFromAxisAngle([0.2, 0.8, -0.3], 0.6), [12, -8, -50]);
+    const fx = 420.0;
+    const fy = 380.0;
+    const lowPass = 0.3;
+
+    const orthoRef = projectSplatCov2D(cov3d, viewMat, fx, fy, {
+      perspective: false,
+      lowPassVariance: lowPass,
+    });
+
+    // Evaluate the exact shader formulas with orthographic Jacobian (j00=fx, j02=0, j11=fy, j12=0)
+    const w00 = viewMat[0], w01 = viewMat[4], w02 = viewMat[8];
+    const w10 = viewMat[1], w11 = viewMat[5], w12 = viewMat[9];
+    const s = cov3d.matrix3x3;
+    const t00 = w00 * s[0] + w01 * s[1] + w02 * s[2];
+    const t01 = w00 * s[1] + w01 * s[4] + w02 * s[5];
+    const t02 = w00 * s[2] + w01 * s[5] + w02 * s[8];
+    const t10 = w10 * s[0] + w11 * s[1] + w12 * s[2];
+    const t11 = w10 * s[1] + w11 * s[4] + w12 * s[5];
+    const t12 = w10 * s[2] + w11 * s[5] + w12 * s[8];
+    const c00 = t00 * w00 + t01 * w01 + t02 * w02;
+    const c01 = t00 * w10 + t01 * w11 + t02 * w12;
+    const c11 = t10 * w10 + t11 * w11 + t12 * w12;
+
+    const shaderCxx = fx * c00 * fx + lowPass;
+    const shaderCxy = fx * c01 * fy;
+    const shaderCyy = fy * c11 * fy + lowPass;
+    const shaderDet = Math.max(1e-12, shaderCxx * shaderCyy - shaderCxy * shaderCxy);
+    const shaderNorm = 1.0 / (2.0 * Math.PI * Math.sqrt(shaderDet));
+
+    assert.ok(Math.abs(shaderCxx - orthoRef.cxx) < 1e-8);
+    assert.ok(Math.abs(shaderCxy - orthoRef.cxy) < 1e-8);
+    assert.ok(Math.abs(shaderCyy - orthoRef.cyy) < 1e-8);
+    assert.ok(Math.abs(shaderNorm - orthoRef.norm2D) < 1e-12);
+  });
+
+  test('Beer-Lambert WebGL2 shaders pass splat phase and preserve zero-kappa Gas/Star/Filament emitters alongside Dust absorbers', () => {
+    assert.ok(ASTRO_SPLAT_VERTEX_SHADER.includes('layout(location = 7) in float aSplatPhase;'));
+    assert.ok(ASTRO_SPLAT_VERTEX_SHADER.includes('isnan(aSplatPhase) || isinf(aSplatPhase)'));
+    assert.ok(ASTRO_SPLAT_VERTEX_SHADER.includes('vPhase = aSplatPhase;'));
+    assert.ok(ASTRO_SPLAT_FRAGMENT_SHADER.includes('in float vPhase;'));
+    assert.ok(ASTRO_SPLAT_FRAGMENT_SHADER.includes('bool isDust = abs(vPhase - 2.0) < 0.5;'));
+    assert.ok(
+      ASTRO_SPLAT_FRAGMENT_SHADER.includes('fragColor = vec4(vColor.rgb * intensity, 0.0);'),
+      'Zero-kappa emitting splats must emit premultiplied additive RGB with alpha=0 instead of discarding',
+    );
+
+    // Pack mixed Gas (opacityKappa=0), Star (opacityKappa=0), Filament (opacityKappa=0), and Dust (opacityKappa=0.3)
+    const mixedPacked = packCgsSplats([
+      { position: [0, 0, -10], scale: [2, 2, 2], weight: 12, opacityKappa: 0.0, phase: 0 }, // Gas
+      { position: [1, 0, -15], scale: [1, 1, 1], weight: 20, opacityKappa: 0.0, phase: 1 }, // Star
+      { position: [0, 0, -5], scale: [2, 1, 1], weight: 8, opacityKappa: 0.3, phase: 2 },   // Dust
+      { position: [-1, 1, -20], scale: [3, 0.5, 0.5], weight: 9, opacityKappa: 0.0, phase: 3 }, // Filament
+    ]);
+    const decoded = decodeProgressiveSplatPrefix(mixedPacked, 1.0);
+    assert.equal(decoded.count, 4);
+    assert.ok(Array.from(decoded.phases).includes(0));
+    assert.ok(Array.from(decoded.phases).includes(1));
+    assert.ok(Array.from(decoded.phases).includes(2));
+    assert.ok(Array.from(decoded.phases).includes(3));
+
+    const mock = createMockWebGL2Context();
+    const renderer = createAstroSplatWebGL2Renderer(mock.gl as unknown as WebGL2RenderingContext, {
+      mode: ASTRO_SPLAT_MODE_BEER_LAMBERT,
+    });
+    renderer.uploadSplats(decoded);
+    const viewMat = viewMatrixFromQuatAndTranslation([0, 0, 0, 1], [0, 0, -25]);
+    const projMat = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+    const res = renderer.render({
+      viewMatrix: viewMat,
+      projMatrix: projMat,
+      viewport: [800, 600],
+      focal: [400, 300],
+      mode: ASTRO_SPLAT_MODE_BEER_LAMBERT,
+    });
+    assert.equal(res.splatCount, 4);
+    assert.equal(res.sorted, true);
+    assert.deepEqual(mock.blendCalls[0], [mock.gl.ONE, mock.gl.ONE_MINUS_SRC_ALPHA]);
+
+    renderer.dispose();
+    assert.deepEqual(mock.deleted.buffers, mock.allocated.buffers);
+  });
+
+  test('Beer-Lambert caches depth sort on identical viewMatrix with zero redundant GPU uploads and re-sorts via bufferSubData on camera move', () => {
+    const mock = createMockWebGL2Context();
+    const renderer = createAstroSplatWebGL2Renderer(mock.gl as unknown as WebGL2RenderingContext, {
+      mode: ASTRO_SPLAT_MODE_BEER_LAMBERT,
+    });
+
+    const packed = packCgsSplats([
+      { position: [0, 0, -5], scale: [1, 1, 1], weight: 10, opacityKappa: 0.2, phase: 2 },
+      { position: [1, 2, -20], scale: [1, 1, 1], weight: 5, opacityKappa: 0.0, phase: 0 },
+      { position: [-1, 0, -10], scale: [2, 0.5, 0.5], weight: 8, opacityKappa: 0.0, phase: 1 },
+      { position: [0, -1, -3], scale: [0.5, 0.5, 0.5], weight: 4, opacityKappa: 0.4, phase: 2 },
+    ]);
+    renderer.uploadProgressivePrefix(packed, 1.0);
+    const bufferDataAfterUpload = mock.getBufferDataCalls();
+    const bufferSubDataAfterUpload = mock.getBufferSubDataCalls();
+
+    const viewMat = viewMatrixFromQuatAndTranslation([0, 0, 0, 1], [0, 0, -25]);
+    const projMat = new Float32Array([1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]);
+
+    // Frame 1: first Beer-Lambert render sorts and updates VBOs via bufferSubData (zero bufferData reallocation)
+    const frame1 = renderer.render({
+      viewMatrix: viewMat,
+      projMatrix: projMat,
+      viewport: [1280, 720],
+      focal: [640, 640],
+      mode: ASTRO_SPLAT_MODE_BEER_LAMBERT,
+    });
+    assert.equal(frame1.sorted, true);
+    assert.equal(frame1.sortCached, false);
+    assert.equal(mock.getBufferDataCalls(), bufferDataAfterUpload, 'Re-sort must not reallocate VBOs with gl.bufferData');
+    assert.ok(mock.getBufferSubDataCalls() > bufferSubDataAfterUpload, 'Re-sort should update VBOs in place via gl.bufferSubData');
+
+    const subDataAfterFrame1 = mock.getBufferSubDataCalls();
+
+    // Frame 2: identical viewMatrix skips sort and performs zero GPU buffer uploads
+    const frame2 = renderer.render({
+      viewMatrix: viewMat,
+      projMatrix: projMat,
+      viewport: [1280, 720],
+      focal: [640, 640],
+      mode: ASTRO_SPLAT_MODE_BEER_LAMBERT,
+    });
+    assert.equal(frame2.sorted, false, 'Static frame must skip redundant Beer-Lambert depth sort');
+    assert.equal(frame2.sortCached, true);
+    assert.equal(mock.getBufferDataCalls(), bufferDataAfterUpload, 'Zero gl.bufferData calls on cached frame');
+    assert.equal(mock.getBufferSubDataCalls(), subDataAfterFrame1, 'Zero gl.bufferSubData calls on cached frame');
+
+    // Frame 3: rotated camera invalidates view-Z cache and re-sorts via bufferSubData
+    const rotatedView = viewMatrixFromQuatAndTranslation(quatFromAxisAngle([0, 1, 0], Math.PI / 3), [0, 0, -25]);
+    const frame3 = renderer.render({
+      viewMatrix: rotatedView,
+      projMatrix: projMat,
+      viewport: [1280, 720],
+      focal: [640, 640],
+      mode: ASTRO_SPLAT_MODE_BEER_LAMBERT,
+    });
+    assert.equal(frame3.sorted, true, 'Camera rotation must trigger Beer-Lambert re-sort');
+    assert.equal(frame3.sortCached, false);
+    assert.equal(mock.getBufferDataCalls(), bufferDataAfterUpload, 'Re-sort on camera move must still avoid gl.bufferData');
+    assert.ok(mock.getBufferSubDataCalls() > subDataAfterFrame1);
+
+    renderer.dispose();
   });
 });
