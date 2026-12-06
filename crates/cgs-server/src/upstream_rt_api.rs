@@ -1221,8 +1221,11 @@ mod tests {
         assert_eq!(deck.engine, "cloudy");
         assert_eq!(deck.filename, "cloudy.in");
         assert!(deck.deck_text.contains("hden -2.500 log"));
-        assert!(deck.deck_text.contains("ionization parameter -1.800 log"));
-        assert!(deck.deck_text.contains("table HM12 redshift 0.500"));
+        assert!(
+            !deck.deck_text.contains("ionization parameter"),
+            "HM12 deck must not emit conflicting ionization parameter card"
+        );
+        assert!(deck.deck_text.contains("table HM12 redshift 0.500 factor="));
 
         // 3. POST /api/upstream-rt/generate-deck rejects shell injection in model_name
         let bad_req = serde_json::json!({
