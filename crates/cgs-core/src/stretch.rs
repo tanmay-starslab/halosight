@@ -15,6 +15,8 @@ pub const DEFAULT_PERCENTILE_LO: f64 = 1.0;
 pub const DEFAULT_PERCENTILE_HI: f64 = 99.5;
 pub const DEFAULT_CONTRAST: f64 = 1.0;
 pub const DEFAULT_BIAS: f64 = 0.5;
+const MIN_SPAN_F32: f32 = 1e-38;
+const MIN_SPAN_F64: f64 = 1e-300;
 
 /// Auto-stretch transfer mode for 3D volume cubes and 2D projections.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -101,7 +103,7 @@ pub fn minmax_limits(data: &[f32]) -> (f32, f32) {
     }
     if !lo.is_finite() || !hi.is_finite() {
         (0.0, 1.0)
-    } else if (hi - lo).abs() < 1e-6 {
+    } else if (hi - lo).abs() < MIN_SPAN_F32 {
         (lo, lo + 1.0)
     } else {
         (lo, hi)
@@ -151,7 +153,7 @@ pub fn zscale_limits(
     let npix = samples.len();
     let zmin_data = samples[0] as f64;
     let zmax_data = samples[npix - 1] as f64;
-    if (zmax_data - zmin_data).abs() < 1e-12 {
+    if (zmax_data - zmin_data).abs() < MIN_SPAN_F32 as f64 {
         return (zmin_data as f32, (zmin_data + 1.0) as f32);
     }
 
@@ -216,7 +218,7 @@ pub fn zscale_limits(
             rss += resid * resid;
         }
         let sigma = (rss * inv_n).sqrt();
-        if !sigma.is_finite() || sigma <= 1e-12 {
+        if !sigma.is_finite() || sigma <= MIN_SPAN_F64 {
             break;
         }
 
@@ -237,7 +239,7 @@ pub fn zscale_limits(
     let z1 = (median - adj_slope * (midpoint as f64)).max(zmin_data);
     let z2 = (median + adj_slope * ((npix - 1 - midpoint) as f64)).min(zmax_data);
 
-    if !z1.is_finite() || !z2.is_finite() || (z2 - z1) < 1e-6 {
+    if !z1.is_finite() || !z2.is_finite() || (z2 - z1) < MIN_SPAN_F32 as f64 {
         (zmin_data as f32, zmax_data as f32)
     } else {
         (z1 as f32, z2 as f32)
@@ -280,7 +282,7 @@ pub fn percentile_limits(data: &[f32], lo_pct: f64, hi_pct: f64) -> (f32, f32) {
         hi_val
     };
 
-    if (z2 - z1).abs() < 1e-6 {
+    if (z2 - z1).abs() < MIN_SPAN_F32 {
         minmax_limits(&finite)
     } else {
         (z1, z2)
@@ -296,7 +298,7 @@ pub fn asinh_stretch(x: f64, z1: f64, z2: f64, soften: f64) -> f64 {
     if !x.is_finite() || !z1.is_finite() || !z2.is_finite() {
         return 0.0;
     }
-    let span = (z2 - z1).max(1e-12);
+    let span = (z2 - z1).max(MIN_SPAN_F64);
     let u = ((x - z1) / span).clamp(0.0, 1.0);
     let s = soften.clamp(1e-6, 1e3);
     let denom = (1.0 / s).asinh();
@@ -312,7 +314,7 @@ pub fn log_stretch(x: f64, z1: f64, z2: f64, alpha: f64) -> f64 {
     if !x.is_finite() || !z1.is_finite() || !z2.is_finite() {
         return 0.0;
     }
-    let span = (z2 - z1).max(1e-12);
+    let span = (z2 - z1).max(MIN_SPAN_F64);
     let u = ((x - z1) / span).clamp(0.0, 1.0);
     let a = alpha.clamp(1.0, 1e6);
     ((1.0 + a * u).ln() / (1.0 + a).ln()).clamp(0.0, 1.0)
@@ -324,7 +326,7 @@ pub fn sqrt_stretch(x: f64, z1: f64, z2: f64) -> f64 {
     if !x.is_finite() || !z1.is_finite() || !z2.is_finite() {
         return 0.0;
     }
-    let span = (z2 - z1).max(1e-12);
+    let span = (z2 - z1).max(MIN_SPAN_F64);
     let u = ((x - z1) / span).clamp(0.0, 1.0);
     u.sqrt().clamp(0.0, 1.0)
 }
@@ -409,7 +411,13 @@ pub fn compute_stretch_limits(
     manifest_bounds: Option<(f32, f32)>,
 ) -> (f32, f32) {
     match mode {
-        StretchMode::Manifest => manifest_bounds.unwrap_or_else(|| minmax_limits(data)),
+        StretchMode::Manifest => match manifest_bounds {
+            Some((lo, hi)) if lo.is_finite() && hi.is_finite() && (hi - lo) >= MIN_SPAN_F32 => {
+                (lo, hi)
+            }
+            Some((lo, hi)) if lo.is_finite() && hi.is_finite() && hi >= lo => (lo, lo + 1.0),
+            _ => minmax_limits(data),
+        },
         StretchMode::MinMax | StretchMode::Log | StretchMode::Sqrt | StretchMode::HistogramEqualization => {
             minmax_limits(data)
         }
@@ -439,7 +447,7 @@ pub fn quantize_with_stretch_and_transfer(
     let z1_f64 = z1 as f64;
     let z2_f64 = z2 as f64;
     let bounds_finite = z1_f64.is_finite() && z2_f64.is_finite();
-    let inv_span = 1.0 / (z2_f64 - z1_f64).max(1e-12);
+    let inv_span = 1.0 / (z2_f64 - z1_f64).max(MIN_SPAN_F64);
     // Hoist contrast/bias clamping and quantization scaling out of the per-voxel loop.
     let c = if contrast.is_finite() {
         contrast.clamp(0.05, 10.0)
@@ -550,7 +558,7 @@ pub fn quantize_with_stretch_and_transfer(
         | StretchMode::MinMax
         | StretchMode::ZScale
         | StretchMode::Percentile => {
-            let span = ((z2 - z1) as f64).max(1e-12);
+            let span = (z2_f64 - z1_f64).max(MIN_SPAN_F64);
             let inv_lin_span = 1.0 / span;
             for &v in data {
                 if !v.is_finite() {
@@ -1105,6 +1113,75 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn test_sub_micro_linear_emissivity_span_not_crushed() {
+        let mut data = vec![f32::NAN; 128];
+        for (i, slot) in data.iter_mut().enumerate().skip(16) {
+            let frac = ((i - 16) as f32) / 111.0;
+            *slot = 1e-24 + (1e-18 - 1e-24) * frac * frac;
+        }
+        let (lo_mm, hi_mm) = minmax_limits(&data);
+        assert!(lo_mm > 0.0 && lo_mm < 1e-22, "unexpected minmax lo={lo_mm:e}");
+        assert!((hi_mm - 1e-18).abs() < 1e-22, "unexpected minmax hi={hi_mm:e}");
+
+        let (lo_zs, hi_zs) = zscale_limits(
+            &data,
+            DEFAULT_ZSCALE_CONTRAST,
+            DEFAULT_ZSCALE_SAMPLES,
+            DEFAULT_ZSCALE_MAX_REJECT,
+            DEFAULT_ZSCALE_K_REJ,
+        );
+        assert!(hi_zs > lo_zs && hi_zs <= 1e-18, "zscale crushed or bloated: ({lo_zs:e}, {hi_zs:e})");
+
+        let (lo_pct, hi_pct) = percentile_limits(&data, 1.0, 99.0);
+        assert!(hi_pct > lo_pct && hi_pct <= 1e-18, "percentile crushed: ({lo_pct:e}, {hi_pct:e})");
+
+        for mode in [
+            StretchMode::MinMax,
+            StretchMode::ZScale,
+            StretchMode::Asinh,
+            StretchMode::Log,
+            StretchMode::Sqrt,
+            StretchMode::Percentile,
+        ] {
+            let (z1, z2) = compute_stretch_limits(&data, mode, Some((lo_mm, hi_mm)));
+            let q = quantize_with_stretch(&data, mode, z1, z2, true);
+            assert!(q[..16].iter().all(|&b| b == 0), "{mode:?}: NaN voxels must map to 0");
+            let finite_q = &q[16..];
+            let min_q = *finite_q.iter().min().unwrap();
+            let max_q = *finite_q.iter().max().unwrap();
+            assert!(
+                min_q >= 1 && max_q == 255 && max_q > min_q + 50,
+                "{mode:?}: sub-1e-6 dynamic range collapsed: min_q={min_q}, max_q={max_q}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_compute_stretch_limits_manifest_sanitization_and_constant_modes() {
+        let constant = vec![5.0_f32; 32];
+        // Equal manifest bounds must expand to hi > lo
+        let (z1_eq, z2_eq) = compute_stretch_limits(&constant, StretchMode::Manifest, Some((5.0, 5.0)));
+        assert!(z1_eq == 5.0 && z2_eq > z1_eq);
+
+        // NaN or inverted manifest bounds must fall back cleanly
+        let data = vec![2.0_f32, 4.0, 6.0, 8.0];
+        let (z1_nan, z2_nan) =
+            compute_stretch_limits(&data, StretchMode::Manifest, Some((f32::NAN, 5.0)));
+        assert_eq!((z1_nan, z2_nan), (2.0, 8.0));
+        let (z1_inv, z2_inv) =
+            compute_stretch_limits(&data, StretchMode::Manifest, Some((9.0, 1.0)));
+        assert_eq!((z1_inv, z2_inv), (2.0, 8.0));
+
+        // Constant fields across nonlinear modes must remain finite without NaN/panics
+        for mode in [StretchMode::Asinh, StretchMode::Log, StretchMode::Sqrt] {
+            let (z1, z2) = compute_stretch_limits(&constant, mode, None);
+            assert!(z1.is_finite() && z2.is_finite() && z2 > z1);
+            let q = quantize_with_stretch(&constant, mode, z1, z2, true);
+            assert!(q.iter().all(|&b| b >= 1));
         }
     }
 }

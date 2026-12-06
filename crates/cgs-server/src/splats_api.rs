@@ -50,20 +50,71 @@ pub const MAX_PREFIX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 /// Chunk size (64 KiB) used for streaming CRC32 verification during status scans.
 const STATUS_CRC_CHUNK_BYTES: usize = 64 * 1024;
 
-/// Maximum number of directory entries inspected in a single `GET /api/splats/status` scan.
+/// Maximum number of `.cgs-splat` files inspected in a single `GET /api/splats/status` scan.
 pub const MAX_SPLAT_STATUS_SCAN_ENTRIES: usize = 256;
+
+/// Maximum raw directory entries inspected per `GET /api/splats/status` call before
+/// short-circuiting non-splat directory clutter.
+const MAX_SPLAT_STATUS_RAW_SCAN_ENTRIES: usize = MAX_SPLAT_STATUS_SCAN_ENTRIES * 64;
 
 /// Maximum number of cached `.cgs-splat` metadata entries retained per server.
 const MAX_SPLAT_STATUS_CACHE_ENTRIES: usize = 512;
 
-type SplatCacheKey = (PathBuf, u64, Option<SystemTime>);
+/// File metadata fingerprint used to invalidate cached `.cgs-splat` status entries
+/// when a pack file is modified or atomically replaced on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct SplatFileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
 
-/// Metadata-validated cache of verified `.cgs-splat` file status entries keyed by
-/// `(canonical_path, file_len, mtime)` so repeated `GET /api/splats/status` calls do
-/// not re-read or re-hash unchanged pack files.
+impl SplatFileStamp {
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+
+        Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            dev: meta.dev(),
+            #[cfg(unix)]
+            ino: meta.ino(),
+            #[cfg(unix)]
+            ctime: meta.ctime(),
+            #[cfg(unix)]
+            ctime_nsec: meta.ctime_nsec(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CachedSplatStatus {
+    stamp: SplatFileStamp,
+    info: SplatFileInfo,
+    last_used_seq: u64,
+}
+
+#[derive(Debug, Default)]
+struct SplatStatusCacheInner {
+    entries: HashMap<PathBuf, CachedSplatStatus>,
+    seq: u64,
+}
+
+/// Metadata-validated LRU cache of verified `.cgs-splat` file status entries keyed by
+/// canonical path and validated against `(len, mtime, dev, ino, ctime, ctime_nsec)` so
+/// repeated `GET /api/splats/status` calls do not re-read or re-hash unchanged pack files.
 #[derive(Debug, Default)]
 pub struct SplatStatusCache {
-    entries: Mutex<HashMap<SplatCacheKey, SplatFileInfo>>,
+    inner: Mutex<SplatStatusCacheInner>,
 }
 
 impl SplatStatusCache {
@@ -71,22 +122,49 @@ impl SplatStatusCache {
         Self::default()
     }
 
-    pub fn get(&self, key: &SplatCacheKey) -> Option<SplatFileInfo> {
-        let guard = self.entries.lock().ok()?;
-        guard.get(key).cloned()
+    pub fn get(&self, path: &Path, stamp: &SplatFileStamp) -> Option<SplatFileInfo> {
+        let mut guard = self.inner.lock().ok()?;
+        let next_seq = guard.seq.wrapping_add(1);
+        if let Some(entry) = guard.entries.get_mut(path) {
+            if entry.stamp == *stamp {
+                entry.last_used_seq = next_seq;
+                let info = entry.info.clone();
+                guard.seq = next_seq;
+                return Some(info);
+            }
+        }
+        None
     }
 
-    pub fn insert(&self, key: SplatCacheKey, info: SplatFileInfo) {
-        if let Ok(mut guard) = self.entries.lock() {
-            if guard.len() >= MAX_SPLAT_STATUS_CACHE_ENTRIES && !guard.contains_key(&key) {
-                guard.clear();
+    pub fn insert(&self, path: PathBuf, stamp: SplatFileStamp, info: SplatFileInfo) {
+        if let Ok(mut guard) = self.inner.lock() {
+            if !guard.entries.contains_key(&path)
+                && guard.entries.len() >= MAX_SPLAT_STATUS_CACHE_ENTRIES
+            {
+                if let Some(lru_key) = guard
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, entry)| entry.last_used_seq)
+                    .map(|(k, _)| k.clone())
+                {
+                    guard.entries.remove(&lru_key);
+                }
             }
-            guard.insert(key, info);
+            guard.seq = guard.seq.wrapping_add(1);
+            let seq = guard.seq;
+            guard.entries.insert(
+                path,
+                CachedSplatStatus {
+                    stamp,
+                    info,
+                    last_used_seq: seq,
+                },
+            );
         }
     }
 
     pub fn len(&self) -> usize {
-        self.entries.lock().map(|g| g.len()).unwrap_or(0)
+        self.inner.lock().map(|g| g.entries.len()).unwrap_or(0)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -105,36 +183,6 @@ pub const HEADER_SPLAT_START: &str = "x-cgs-splat-start";
 /// [`MAX_PREFIX_RESPONSE_BYTES`] (1,048,575). `astroSplatStageController.js` mirrors it.
 pub const MAX_RANGE_RECORDS: u64 =
     ((MAX_PREFIX_RESPONSE_BYTES - SPLAT_PACK_HEADER_SIZE) / SPLAT_RECORD_BYTES as usize) as u64;
-
-#[cfg(all(
-    target_os = "linux",
-    any(target_arch = "aarch64", target_arch = "arm")
-))]
-const UNIX_O_NOFOLLOW: i32 = 0o100000;
-
-#[cfg(all(
-    target_os = "linux",
-    not(any(
-        target_arch = "aarch64",
-        target_arch = "arm",
-        target_arch = "mips",
-        target_arch = "powerpc",
-        target_arch = "powerpc64",
-        target_arch = "sparc",
-        target_arch = "sparc64"
-    ))
-))]
-const UNIX_O_NOFOLLOW: i32 = 0o400000;
-
-#[cfg(any(
-    target_os = "macos",
-    target_os = "freebsd",
-    target_os = "ios",
-    target_os = "openbsd",
-    target_os = "netbsd",
-    target_os = "dragonfly"
-))]
-const UNIX_O_NOFOLLOW: i32 = 0x0100;
 
 /// Metadata for a single discovered `.cgs-splat` file inside `CGS_SPLAT_DIR`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -286,13 +334,12 @@ fn open_file_nofollow(path: &Path) -> Result<File, OpenNoFollowError> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        opts.custom_flags(UNIX_O_NOFOLLOW);
+        opts.custom_flags(libc::O_NOFOLLOW);
     }
 
     let file = opts.open(path).map_err(|err| {
         #[cfg(unix)]
-        if err.raw_os_error() == Some(40) || err.raw_os_error() == Some(62) {
-            // Linux ELOOP = 40, macOS/BSD ELOOP = 62
+        if err.raw_os_error() == Some(libc::ELOOP) {
             return OpenNoFollowError::SymlinkOrTraversal;
         }
         if err.kind() == std::io::ErrorKind::NotFound {
@@ -409,7 +456,7 @@ fn scan_splat_dir(
     let mut total_splats: u64 = 0;
     let mut total_size_bytes: u64 = 0;
 
-    for dir_entry in read_dir.flatten().take(MAX_SPLAT_STATUS_SCAN_ENTRIES) {
+    for dir_entry in read_dir.flatten().take(MAX_SPLAT_STATUS_RAW_SCAN_ENTRIES) {
         let os_name = dir_entry.file_name();
         let Some(filename) = os_name.to_str() else {
             continue;
@@ -417,22 +464,26 @@ fn scan_splat_dir(
         if validate_splat_filename(filename).is_err() {
             continue;
         }
+        if files.len() >= MAX_SPLAT_STATUS_SCAN_ENTRIES {
+            break;
+        }
         let candidate = canonical_dir.join(filename);
         let Ok(mut file) = open_file_nofollow(&candidate) else {
             continue;
         };
         let meta = file.metadata().ok();
         let size_bytes = meta.as_ref().map(|m| m.len()).unwrap_or(0);
-        let mtime = meta.as_ref().and_then(|m| m.modified().ok());
+        let stamp = meta.as_ref().map(SplatFileStamp::from_metadata);
         total_size_bytes = total_size_bytes.saturating_add(size_bytes);
 
-        let cache_key = (candidate, size_bytes, mtime);
-        if let Some(cached) = cache.get(&cache_key) {
-            if cached.valid {
-                total_splats = total_splats.saturating_add(cached.splat_count as u64);
+        if let Some(ref file_stamp) = stamp {
+            if let Some(cached) = cache.get(&candidate, file_stamp) {
+                if cached.valid {
+                    total_splats = total_splats.saturating_add(cached.splat_count as u64);
+                }
+                files.push(cached);
+                continue;
             }
-            files.push(cached);
-            continue;
         }
 
         let info = match read_splat_pack_header(&mut file, SplatPackLimits::default()) {
@@ -488,7 +539,9 @@ fn scan_splat_dir(
         if info.valid {
             total_splats = total_splats.saturating_add(info.splat_count as u64);
         }
-        cache.insert(cache_key, info.clone());
+        if let Some(file_stamp) = stamp {
+            cache.insert(candidate, file_stamp, info.clone());
+        }
         files.push(info);
     }
 

@@ -2967,6 +2967,10 @@ let currentRenderMode = "clipmap";
 const voronoiOpacityPct = { voronoi: 85, slice: 75 };
 let superresLegendOverridden = false;
 let superresSeq = 0;
+const superresClientId =
+  (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+    ? crypto.randomUUID()
+    : `u3d-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`);
 let superresAbort = null;
 let superresDebounceTimer = 0;
 let superresPointerDown = false;
@@ -3779,6 +3783,24 @@ function activeSuperresField() {
     qs.get("species") ||
     "nH";
   const lower = String(raw).trim().toLowerCase();
+  if (lower === "bmag" || lower === "b" || lower === "bfield" || lower === "b_mag" || lower === "|b|") {
+    return "Bmag";
+  }
+  if (lower === "plasmabeta" || lower === "plasma_beta" || lower === "beta") {
+    return "PlasmaBeta";
+  }
+  if (lower === "comptony" || lower === "compton_y" || lower === "y" || lower === "tsz") {
+    return "ComptonY";
+  }
+  if (lower === "ksz" || lower === "k_sz" || lower === "ne_vlos") {
+    return "Ksz";
+  }
+  if (lower === "h2" || lower === "nh2" || lower === "n_h2" || lower === "molecular_h2") {
+    return "H2";
+  }
+  if (lower === "sfr" || lower === "sfrd" || lower === "sfr_density" || lower === "sigma_sfr") {
+    return "SFR";
+  }
   if (currentRenderMode === "slice") {
     return lower === "t" || lower === "temp" || lower === "temperature" ? "slice_t" : "slice_nh";
   }
@@ -3908,6 +3930,18 @@ function syncSuperresLegendOverride(frame, lo, hi) {
     titleHtml = "log₁₀ ⟨T⟩<sub>M</sub> [K] <span class=\"v3d-tag\">Exact Voronoi</span>";
   } else if (f === "mass_weighted_metallicity") {
     titleHtml = "log₁₀ ⟨Z⟩<sub>M</sub> [Z<sub>☉</sub>] <span class=\"v3d-tag\">Exact Voronoi</span>";
+  } else if (f === "bmag") {
+    titleHtml = "log₁₀ ⟨|B|⟩<sub>M</sub> [μG] <span class=\"v3d-tag\">Exact Voronoi</span>";
+  } else if (f === "plasma_beta") {
+    titleHtml = "log₁₀ ⟨β⟩<sub>M</sub> [P<sub>th</sub>/P<sub>B</sub>] <span class=\"v3d-tag\">Exact Voronoi</span>";
+  } else if (f === "compton_y") {
+    titleHtml = "log₁₀ y [Compton-y] <span class=\"v3d-tag\">Exact Voronoi</span>";
+  } else if (f === "ksz") {
+    titleHtml = "ΔT<sub>kSZ</sub> [μK] <span class=\"v3d-tag\">Exact Voronoi</span>";
+  } else if (f === "h2") {
+    titleHtml = "log₁₀ N<sub>H₂</sub> [cm⁻²] <span class=\"v3d-tag\">Exact Voronoi</span>";
+  } else if (f === "sfr") {
+    titleHtml = "log₁₀ Σ<sub>SFR</sub> [M<sub>☉</sub> yr⁻¹ kpc⁻²] <span class=\"v3d-tag\">Exact Voronoi</span>";
   }
 
   leg.hidden = false;
@@ -3919,11 +3953,18 @@ function syncSuperresLegendOverride(frame, lo, hi) {
   bar.style.background = `linear-gradient(90deg,${stops.join(",")})`;
   tk.textContent = "";
   const span = Math.max(hi - lo, 1e-6);
-  const st = span > 6 ? 2 : span > 2.5 ? 1 : span > 1.2 ? 0.5 : span > 0.5 ? 0.2 : 0.1;
-  for (let v = Math.ceil(lo / st) * st; v <= hi + 1e-9; v += st) {
+  const rawStep = span / 6;
+  const stepMag = Math.pow(10, Math.floor(Math.log10(rawStep)));
+  const stepNorm = rawStep / stepMag;
+  const niceStep = stepNorm <= 1 ? 1 : stepNorm <= 2 ? 2 : stepNorm <= 5 ? 5 : 10;
+  const st = Math.max(niceStep * stepMag, 1e-6);
+  const decimals = st >= 1 ? 0 : st >= 0.1 ? 1 : 2;
+  let tickCount = 0;
+  for (let v = Math.ceil(lo / st) * st; v <= hi + st * 1e-6 && tickCount < 10; v += st, tickCount++) {
     const sp = document.createElement("span");
     sp.style.left = Math.min(96, Math.max(4, (100 * (v - lo)) / span)) + "%";
-    sp.textContent = (v < -1e-9 ? "−" : "") + Math.abs(+v.toFixed(1));
+    const rounded = Number(Math.abs(v).toFixed(decimals));
+    sp.textContent = (v < -1e-9 && rounded > 0 ? "−" : "") + rounded;
     tk.appendChild(sp);
   }
   superresLegendOverridden = true;
@@ -3971,7 +4012,13 @@ function resolveSuperresColorbarRange(frame) {
     (f === "mass_weighted_temp" && viewerMode !== "emission" && viewerSpecies === "T") ||
     (f === "mass_weighted_metallicity" && viewerMode !== "emission" && viewerSpecies === "Z") ||
     (f === "slice_density" && viewerMode === "volume" && viewerSpecies === "nH") ||
-    (f === "slice_temp" && viewerMode !== "emission" && viewerSpecies === "T");
+    (f === "slice_temp" && viewerMode !== "emission" && viewerSpecies === "T") ||
+    (f === "bmag" && viewerMode !== "emission" && viewerSpecies === "Bmag") ||
+    (f === "plasma_beta" && viewerMode !== "emission" && viewerSpecies === "PlasmaBeta") ||
+    (f === "compton_y" && viewerMode === "integral" && viewerSpecies === "ComptonY") ||
+    (f === "ksz" && viewerMode === "integral" && viewerSpecies === "Ksz") ||
+    (f === "h2" && viewerMode === "integral" && viewerSpecies === "H2") ||
+    (f === "sfr" && viewerMode === "integral" && viewerSpecies === "SFR");
 
   if (unitsMatch && hasSliders) {
     const fadeDex =
@@ -4221,6 +4268,7 @@ async function fetchSuperresPass(stride, reqDims, signal) {
     stride,
     field: activeSuperresField(),
     mode: currentRenderMode === "slice" ? "slice" : "projection",
+    client_id: superresClientId,
   };
 
   const t0 = performance.now();
@@ -4341,6 +4389,12 @@ async function runProgressiveSuperres(seq) {
     showToast("Exact Voronoi render unavailable for current view.", { warn: true, durationMs: 2800 });
   } finally {
     if (superresAbort === ac) superresAbort = null;
+    if (seq === superresSeq) {
+      superresBadgeEl?.classList.remove("busy");
+      if (!superresLastFrame) {
+        updateSuperresBadge({ visible: false });
+      }
+    }
   }
 }
 
@@ -5056,9 +5110,11 @@ function kickParcelAnimation() {
   }
 }
 
+let hostRenderPaused = false;
+
 function syncOrbitTrackingLoop() {
   const needsTrack = parcelState.active || partTypeState.dm || partTypeState.smbh;
-  if (orbitActiveNow && needsTrack && !cancelled) {
+  if (orbitActiveNow && needsTrack && !cancelled && !hostRenderPaused) {
     if (!orbitTrackRaf) {
       const tick = () => {
         orbitTrackRaf = 0;
@@ -8753,7 +8809,7 @@ function queryGpuRenderer() {
 }
 
 function emitTelemetrySample() {
-  if (cancelled || !telemetryEnabled || document.hidden) return;
+  if (cancelled || !telemetryEnabled || document.hidden || hostRenderPaused) return;
   const canvas = viewer?.canvas || stageEl?.querySelector("canvas") || null;
   let frameMs = 0;
   let fps = 0;
@@ -8783,7 +8839,7 @@ function emitTelemetrySample() {
 }
 
 function recordTelemetryFrame(renderMs = 0) {
-  if (cancelled || !telemetryEnabled || document.hidden) return;
+  if (cancelled || !telemetryEnabled || document.hidden || hostRenderPaused) return;
   const now = performance.now();
   if (Number.isFinite(renderMs) && renderMs >= 0 && renderMs < 5000) {
     telemetryRenderDurations.push(renderMs);
@@ -8823,7 +8879,7 @@ function setTelemetrySubscribed(enabled) {
   telemetryLastFrameTs = 0;
   telemetryLastEmitTs = performance.now();
   telemetryInitialEmitted = false;
-  if (telemetryEnabled && !cancelled && !document.hidden) {
+  if (telemetryEnabled && !cancelled && !document.hidden && !hostRenderPaused) {
     // Emit one initial snapshot (renderer + viewport size) without starting an idle 60Hz rAF loop;
     // subsequent samples emit only when viewer.draw() or webgpuCtrl.renderNow() actually renders a frame.
     telemetryInitialEmitted = true;
@@ -9348,7 +9404,13 @@ window.addEventListener("message", (ev) => {
     // A direct species request ends any explorer-layer candidate loop still in flight.
     explorerLayerSeq++;
     if (sp && viewer?.setSpecies) {
-      void viewer.setSpecies(sp, { nonBlocking: true });
+      Promise.resolve(viewer.setSpecies(sp, { nonBlocking: true }))
+        .then(() => {
+          if (!cancelled && voronoiInspectorAvailable && currentRenderMode !== "clipmap") {
+            scheduleSuperresRender(SUPERRES_SETTLE_MS);
+          }
+        })
+        .catch(() => {});
     }
   } else if (msg.type === "cgs:set-explorer-layer" && typeof msg.layer === "string") {
     const layerId = msg.layer.trim().toLowerCase();
@@ -9372,6 +9434,9 @@ window.addEventListener("message", (ev) => {
           try {
             if (await viewer.setSpecies(cand)) {
               scheduleView3dRules();
+              if (!cancelled && voronoiInspectorAvailable && currentRenderMode !== "clipmap") {
+                scheduleSuperresRender(SUPERRES_SETTLE_MS);
+              }
               return;
             }
           } catch {}
@@ -9594,6 +9659,14 @@ window.addEventListener("message", (ev) => {
     capture3dFrameToParent(msg.requestId ?? null);
   } else if (msg.type === "cgs:telemetry-subscribe") {
     setTelemetrySubscribed(Boolean(msg.enabled));
+  } else if (msg.type === "cgs:set-render-paused") {
+    hostRenderPaused = Boolean(msg.paused);
+    try { viewer?.setRenderPaused?.(hostRenderPaused); } catch { /* ignore */ }
+    syncOrbitTrackingLoop();
+    if (!hostRenderPaused && telemetryEnabled && !cancelled && !document.hidden && !telemetryInitialEmitted) {
+      telemetryInitialEmitted = true;
+      emitTelemetrySample();
+    }
   } else if (msg.type === "cgs-export-png") {
     const canvas = viewer?.canvas;
     if (canvas) {

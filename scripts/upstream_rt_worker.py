@@ -27,12 +27,14 @@ Security:
 from __future__ import annotations
 
 import ast
+import contextlib
 import csv
 import importlib.metadata
 import importlib.util
 import json
 import math
 import os
+import signal
 import re
 import shutil
 import subprocess
@@ -1117,24 +1119,56 @@ def _parse_cloudy_outputs(tmp: Path, model_prefix: str = "model") -> Dict[str, A
     return out
 
 
+def _run_isolated_subprocess(
+    cmd: List[str],
+    cwd: str,
+    timeout: float,
+) -> Optional[Tuple[int, str, str]]:
+    """Run an external binary in its own session/process group and kill the group on timeout."""
+    kwargs: Dict[str, Any] = {
+        "cwd": cwd,
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.PIPE,
+        "stderr": subprocess.PIPE,
+        "text": True,
+    }
+    if os.name == "posix":
+        kwargs["start_new_session"] = True
+    proc = subprocess.Popen(cmd, **kwargs)
+    try:
+        stdout, stderr = proc.communicate(timeout=timeout)
+        return proc.returncode, stdout or "", stderr or ""
+    except subprocess.TimeoutExpired:
+        try:
+            if os.name == "posix":
+                os.killpg(proc.pid, signal.SIGKILL)
+            else:
+                proc.kill()
+        except OSError:
+            pass
+        try:
+            proc.communicate(timeout=2)
+        except Exception:
+            pass
+        return None
+
+
 def _try_run_real_cloudy(deck_text: str, cloudy_path: str) -> Optional[Tuple[str, Dict[str, Any], str]]:
     """Execute real CLOUDY binary inside an isolated TemporaryDirectory and parse outputs (via pyCloudy if installed)."""
     with tempfile.TemporaryDirectory(prefix="halosight_cloudy_") as tmpdir:
         tmp = Path(tmpdir)
         in_file = tmp / "model.in"
         in_file.write_text(deck_text, encoding="utf-8")
-        proc = subprocess.run(
+        res = _run_isolated_subprocess(
             [cloudy_path, "-r", "model"],
             cwd=tmpdir,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
             timeout=UPSTREAM_EXEC_TIMEOUT_SECS,
-            check=False,
-            text=True,
         )
-        stdout_tail = (proc.stdout + "\n" + proc.stderr)[-4096:]
-        if proc.returncode != 0:
+        if res is None:
+            return None
+        returncode, proc_stdout, proc_stderr = res
+        stdout_tail = (proc_stdout + "\n" + proc_stderr)[-4096:]
+        if returncode != 0:
             return None
 
         parsed = _parse_cloudy_outputs(tmp, model_prefix="model")
@@ -1321,19 +1355,17 @@ def _try_run_real_radmc3d(
                     radmc3dPy.setup.problemSetupDust("ppdisk", binary=False)
                 finally:
                     os.chdir(old_cwd)
-            proc = subprocess.run(
+            res = _run_isolated_subprocess(
                 [radmc_bin_full, "sed", "incl", f"{p['inclination_deg']:.1f}"],
                 cwd=tmpdir,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
                 timeout=UPSTREAM_EXEC_TIMEOUT_SECS,
-                check=False,
-                text=True,
             )
-            stdout_tail = (proc.stdout + "\n" + proc.stderr)[-4096:]
+            if res is None:
+                return None
+            returncode, proc_stdout, proc_stderr = res
+            stdout_tail = (proc_stdout + "\n" + proc_stderr)[-4096:]
             spec_file = tmp / "spectrum.out"
-            if proc.returncode == 0 and spec_file.is_file():
+            if returncode == 0 and spec_file.is_file():
                 if radmc_py_ok:
                     import radmc3dPy  # type: ignore
 
@@ -1601,22 +1633,24 @@ def main(argv: List[str]) -> int:
         return 2
 
     cmd = argv[1]
+    real_stdout = sys.stdout
     try:
-        if cmd == "status":
-            result = probe_status()
-        else:
-            raw_stdin = sys.stdin.read()
-            payload = json.loads(raw_stdin) if raw_stdin.strip() else {}
-            if not isinstance(payload, dict):
-                raise ValueError("Request payload must be a JSON object")
-            if cmd == "generate-deck":
-                result = generate_deck(payload)
-            elif cmd == "upload-input":
-                result = handle_upload_input(payload)
+        with contextlib.redirect_stdout(sys.stderr):
+            if cmd == "status":
+                result = probe_status()
             else:
-                result = run_pipeline(payload)
-        sys.stdout.write(json.dumps(result, allow_nan=False))
-        sys.stdout.flush()
+                raw_stdin = sys.stdin.read()
+                payload = json.loads(raw_stdin) if raw_stdin.strip() else {}
+                if not isinstance(payload, dict):
+                    raise ValueError("Request payload must be a JSON object")
+                if cmd == "generate-deck":
+                    result = generate_deck(payload)
+                elif cmd == "upload-input":
+                    result = handle_upload_input(payload)
+                else:
+                    result = run_pipeline(payload)
+        real_stdout.write(json.dumps(result, allow_nan=False))
+        real_stdout.flush()
         return 0
     except ValueError as exc:
         sys.stderr.write(f"Validation error: {exc}\n")

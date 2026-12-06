@@ -48,11 +48,11 @@ const MJY_CGS: f64 = 1.0e-26;
 /// AB magnitude zero-point in mJy (`3631 Jy = 3.631e6 mJy`).
 const AB_ZP_MJY: f64 = 3.631e6;
 /// Flat LCDM Hubble constant (Planck 2018, km/s/Mpc).
-const H0_KMS_MPC: f64 = 67.4;
+const H0_KMS_MPC: f64 = crate::cosmology::PLANCK18_H0_KMS_MPC;
 /// Flat LCDM matter density parameter.
-const OMEGA_M: f64 = 0.315;
+const OMEGA_M: f64 = crate::cosmology::PLANCK18_OMEGA_M;
 /// Flat LCDM dark energy density parameter.
-const OMEGA_L: f64 = 0.685;
+const OMEGA_L: f64 = crate::cosmology::PLANCK18_OMEGA_L;
 /// CMB temperature at z = 0 in K.
 const T_CMB_0_K: f64 = 2.7255;
 
@@ -1433,7 +1433,7 @@ pub fn run_galapy_toolkit(req: &GalapyToolkitRequest) -> Result<GalapyToolkitRes
     let lnu_850_cgs = lnu_850_lsun_hz * L_SUN_ERG_S;
     let b_850 = planck_b_nu(nu_850, t_ism_eff);
     let kappa_850_cgs = 0.77; // cm^2 / g (0.077 m^2 / kg)
-    let m_sun_g = 1.988_47e33;
+    let m_sun_g = crate::cosmology::MSUN_G;
     let dust_mass_msun = if b_850 > 0.0 {
         (lnu_850_cgs / (4.0 * PI * kappa_850_cgs * b_850) / m_sun_g).max(0.0)
     } else {

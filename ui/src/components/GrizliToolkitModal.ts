@@ -8,7 +8,19 @@ import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { drawMathText } from '../utils/mathFormat';
 import { UI_MONO, UI_SANS } from '../utils/typography';
 import { uisfx } from '../utils/uisfx';
-import { setDetectedOnlyBadge } from '../lib/engineLabel';
+import {
+  TOOLKIT_UPLOAD_WITH_HDF5_ACCEPT,
+  exportToolkitJson,
+  formatEngineProvenance,
+  parseUploadedToolkitFile,
+  triggerToolkitEnvInstall,
+  type EngineProvenanceMode,
+  type UploadedToolkitDataset,
+} from '../lib/toolkitRealTools';
+import {
+  extractSpectrum1dFromDataset,
+  type SedSpectrum1dPoint,
+} from '../lib/sedSpectraRealTools';
 
 export type GrizliGrismId =
   | 'niriss_gr150r'
@@ -59,6 +71,7 @@ export interface GrizliToolkitRequest {
   exposure_s: number;
   snr_scale: number;
   seed: number;
+  beams_fits_path?: string;
 }
 
 export interface GrizliBeam2D {
@@ -154,6 +167,7 @@ export interface GrizliBridgeStatus {
 }
 
 export interface GrizliToolkitResponse {
+  engine_mode?: string;
   preset_id: string;
   grism: GrizliGrismId;
   grism_label: string;
@@ -683,6 +697,11 @@ export class GrizliToolkitModal {
   private req: GrizliToolkitRequest = { ...GRIZLI_PRESET_REQUESTS.niriss_glass_z185 };
   private result: GrizliToolkitResponse | null = null;
   private bridgeStatus: GrizliBridgeStatus | null = null;
+  private activeEngineMode: EngineProvenanceMode = 'analytical_preview';
+  private uploadedDataset: UploadedToolkitDataset | null = null;
+  private uploadedSpectrum: SedSpectrum1dPoint[] | null = null;
+  private beamsFitsPath = '';
+  private installBusy = false;
   private isLoading = false;
   private errorMsg: string | null = null;
   private runSeq = 0;
@@ -780,11 +799,11 @@ export class GrizliToolkitModal {
         this.updateStatusBadge();
       }
     } catch {
-      // Keep default native badge on network error
+      // Keep default analytical preview badge on network error
     }
   }
 
-  private async runSolver(): Promise<void> {
+  private async runSolver(useUpstreamBeams = false): Promise<void> {
     const seq = ++this.runSeq;
     if (this.activeAbortController) {
       this.activeAbortController.abort();
@@ -796,10 +815,13 @@ export class GrizliToolkitModal {
     this.errorMsg = null;
     this.updateErrorBanner();
     try {
+      const payload: GrizliToolkitRequest = useUpstreamBeams && this.beamsFitsPath.trim()
+        ? { ...this.req, beams_fits_path: this.beamsFitsPath.trim() }
+        : { ...this.req };
       const resp = await fetch(`${API_BASE}/api/toolkits/grizli/run`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(this.req),
+        body: JSON.stringify(payload),
         signal: controller?.signal,
       });
       if (seq !== this.runSeq) return;
@@ -811,12 +833,22 @@ export class GrizliToolkitModal {
       const nextResult = (await resp.json()) as GrizliToolkitResponse;
       if (seq !== this.runSeq) return;
       this.result = nextResult;
+      this.activeEngineMode = nextResult.engine_mode === 'upstream' ? 'upstream' : 'analytical_preview';
+      this.updateStatusBadge();
+      if (this.activeEngineMode === 'upstream' && this.result.beams.length === 0 && this.activeTab === 'beams') {
+        this.activeTab = 'spec_pz';
+        this.backdrop?.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((b) => {
+          b.setAttribute('aria-selected', b.dataset.tab === this.activeTab ? 'true' : 'false');
+        });
+      }
       if (this.activePaIndex >= this.result.beams.length) {
         this.activePaIndex = 0;
       }
     } catch (err) {
       if (seq !== this.runSeq) return;
       if (err instanceof Error && err.name === 'AbortError') return;
+      this.activeEngineMode = 'analytical_preview';
+      this.updateStatusBadge();
       this.errorMsg = err instanceof Error ? err.message : String(err);
     } finally {
       if (seq === this.runSeq) {
@@ -843,7 +875,9 @@ export class GrizliToolkitModal {
             </div>
           </div>
           <div class="hs-grizli-actions">
-            <span class="hs-grizli-badge" data-role="bridge-badge" data-tooltip="In-app runs use a synthetic forward model, not upstream grizli. Export run_grizli.py to run grizli on real beams.">Synthetic forward model</span>
+            <span class="hs-grizli-badge" data-role="bridge-badge" data-tooltip="In-app runs use a Synthetic forward model, not upstream grizli. Supply a confined *.beams.fits path and click Run Upstream to run real grizli.">Analytical Preview</span>
+            <button type="button" class="hs-grizli-btn" data-action="install-env" style="display:none;" data-tooltip="Install Python grizli package via HaloSight backend installer">Install grizli</button>
+            <button type="button" class="hs-grizli-btn" data-action="run-upstream" style="display:none;" data-tooltip="Execute real upstream grizli multifit.MultiBeam on the confined *.beams.fits path">Run Upstream</button>
             ${
               this.onPopOut
                 ? '<button type="button" class="hs-grizli-btn" data-action="popout" data-tooltip="Open grizli in a detached studio window">Pop Out</button>'
@@ -912,7 +946,20 @@ export class GrizliToolkitModal {
               <label for="hs-grizli-oii">[OII] 3727 Flux (1e-17 cgs) <output data-out="line_flux_oii_1e17"></output></label>
               <input id="hs-grizli-oii" type="range" min="0" max="40" step="0.5" data-input="line_flux_oii_1e17" />
             </div>
-            <button type="button" class="hs-grizli-btn hs-grizli-btn-primary" data-action="run">Forward-Model & Fit p(z)</button>
+            <div class="hs-grizli-field">
+              <label for="hs-grizli-upload-input">User 1D Spectrum / Grism Data</label>
+              <input id="hs-grizli-upload-input" type="file" accept="${TOOLKIT_UPLOAD_WITH_HDF5_ACCEPT}" data-input="upload-file" style="display:none;" aria-label="Upload user 1D spectrum or grism catalog" />
+              <div style="display:flex;gap:6px;">
+                <button type="button" class="hs-grizli-btn" data-action="upload-file" style="flex:1;">Upload CSV / FITS / HDF5</button>
+                <button type="button" class="hs-grizli-btn" data-action="clear-upload" style="display:none;">Clear</button>
+              </div>
+              <div data-role="upload-status" style="font-size:11px;opacity:0.85;">No user dataset loaded</div>
+            </div>
+            <div class="hs-grizli-field">
+              <label for="hs-grizli-beams-path">Upstream *.beams.fits Path</label>
+              <input id="hs-grizli-beams-path" type="text" class="hs-grizli-select" data-input="beams_fits_path" placeholder="Confined path to *.beams.fits" />
+            </div>
+            <button type="button" class="hs-grizli-btn hs-grizli-btn-primary" data-action="run">Forward-Model &amp; Fit p(z)</button>
             <div class="hs-grizli-export-row">
               <button type="button" class="hs-grizli-btn" data-action="export-csv" data-tooltip="Download optimal 1D extracted grism spectrum as CSV">CSV</button>
               <button type="button" class="hs-grizli-btn" data-action="export-json" data-tooltip="Download full grizli multi-PA JSON payload">JSON</button>
@@ -946,6 +993,39 @@ export class GrizliToolkitModal {
   private bindControls(): void {
     if (!this.backdrop) return;
     this.backdrop.querySelector('[data-action="close"]')?.addEventListener('click', () => this.close());
+    this.backdrop.querySelector('[data-action="install-env"]')?.addEventListener('click', () => {
+      void this.installGrizliBackend();
+    });
+    this.backdrop.querySelector('[data-action="run-upstream"]')?.addEventListener('click', () => {
+      if (!this.beamsFitsPath.trim()) {
+        this.errorMsg = 'Upstream grizli (multifit.MultiBeam) requires a confined *.beams.fits path on the server. Using Synthetic forward model (Analytical Preview).';
+        this.activeEngineMode = 'analytical_preview';
+        this.updateStatusBadge();
+        this.updateErrorBanner();
+        return;
+      }
+      uisfx.play('popover-open');
+      void this.runSolver(true);
+    });
+    const uploadInput = this.backdrop.querySelector<HTMLInputElement>('[data-input="upload-file"]');
+    this.backdrop.querySelector('[data-action="upload-file"]')?.addEventListener('click', () => {
+      if (!uploadInput) return;
+      uploadInput.value = '';
+      uploadInput.click();
+    });
+    uploadInput?.addEventListener('change', () => {
+      const file = uploadInput.files?.[0];
+      if (file) void this.handleFileUpload(file);
+    });
+    this.backdrop.querySelector('[data-action="clear-upload"]')?.addEventListener('click', () => {
+      this.uploadedDataset = null;
+      this.uploadedSpectrum = null;
+      this.syncUploadUi();
+      this.renderActivePanel();
+    });
+    this.backdrop.querySelector<HTMLInputElement>('[data-input="beams_fits_path"]')?.addEventListener('input', (ev) => {
+      this.beamsFitsPath = (ev.target as HTMLInputElement).value.trim();
+    });
     this.backdrop.querySelector('[data-action="popout"]')?.addEventListener('click', () => {
       this.close();
       if (this.onPopOut) this.onPopOut();
@@ -964,9 +1044,20 @@ export class GrizliToolkitModal {
     });
     this.backdrop.querySelector('[data-action="export-json"]')?.addEventListener('click', () => {
       if (!this.result) return;
-      triggerBlobDownload(
-        new Blob([JSON.stringify(this.result, null, 2)], { type: 'application/json;charset=utf-8' }),
+      const prov = this.currentProvenance();
+      exportToolkitJson(
         `grizli_${this.result.preset_id}.json`,
+        {
+          toolkit: 'grizli',
+          engine_mode: prov.mode,
+          engine_label: prov.badgeText,
+          env_group: null,
+          upstream_version: this.bridgeStatus?.grizli_version ?? null,
+          uploaded_file: this.uploadedDataset?.filename ?? null,
+          uploaded_rows: this.uploadedDataset?.rowCount ?? 0,
+        },
+        this.req,
+        this.result,
       );
     });
     this.backdrop.querySelector('[data-action="export-py"]')?.addEventListener('click', () => {
@@ -1096,13 +1187,86 @@ export class GrizliToolkitModal {
     setOut('line_flux_oii_1e17', this.req.line_flux_oii_1e17.toFixed(1));
   }
 
-  private updateStatusBadge(): void {
-    const badge = this.backdrop?.querySelector<HTMLElement>('[data-role="bridge-badge"]');
-    if (!badge || !this.bridgeStatus) return;
-    if (this.bridgeStatus.python_bridge_available) {
-      setDetectedOnlyBadge(badge, `grizli ${this.bridgeStatus.grizli_version ?? ''}`);
+  private currentProvenance() {
+    return formatEngineProvenance({
+      toolkitName: 'grizli',
+      packageLabel: 'grizli',
+      envGroup: null,
+      activeMode: this.activeEngineMode,
+      upstreamInstalled: Boolean(this.bridgeStatus?.python_bridge_available),
+      upstreamVersion: this.bridgeStatus?.grizli_version ?? null,
+    });
+  }
+
+  private syncUploadUi(): void {
+    const st = this.backdrop?.querySelector<HTMLElement>('[data-role="upload-status"]');
+    const clr = this.backdrop?.querySelector<HTMLButtonElement>('[data-action="clear-upload"]');
+    if (st) {
+      if (this.uploadedDataset) {
+        const ptInfo = this.uploadedSpectrum ? ` (${this.uploadedSpectrum.length} spectral pts)` : '';
+        st.textContent = `${this.uploadedDataset.summary}${ptInfo}`;
+      } else {
+        st.textContent = 'No user dataset loaded';
+      }
+    }
+    if (clr) clr.style.display = this.uploadedDataset ? 'inline-block' : 'none';
+  }
+
+  private async handleFileUpload(file: File): Promise<void> {
+    try {
+      const ds = await parseUploadedToolkitFile(file);
+      this.uploadedDataset = ds;
+      this.uploadedSpectrum = extractSpectrum1dFromDataset(ds);
+      this.errorMsg = null;
+      this.syncUploadUi();
+      this.updateErrorBanner();
+      this.renderActivePanel();
+    } catch (err) {
+      this.errorMsg = `Upload failed: ${err instanceof Error ? err.message : String(err)}`;
+      this.updateErrorBanner();
+    }
+  }
+
+  private async installGrizliBackend(): Promise<void> {
+    if (this.installBusy) return;
+    this.installBusy = true;
+    this.updateStatusBadge();
+    const res = await triggerToolkitEnvInstall({
+      envGroup: null,
+      backendId: 'grizli',
+      onProgress: (txt) => {
+        const badge = this.backdrop?.querySelector<HTMLElement>('[data-role="bridge-badge"]');
+        if (badge) badge.textContent = `Installing grizli: ${txt.slice(0, 32)}`;
+      },
+    });
+    this.installBusy = false;
+    if (res.ok) {
+      await this.fetchBridgeStatus();
     } else {
-      badge.textContent = 'Synthetic forward model';
+      this.errorMsg = `Install failed: ${res.error ?? 'Unknown error'}`;
+      this.updateErrorBanner();
+      this.updateStatusBadge();
+    }
+  }
+
+  private updateStatusBadge(): void {
+    const prov = this.currentProvenance();
+    const badge = this.backdrop?.querySelector<HTMLElement>('[data-role="bridge-badge"]');
+    if (badge) {
+      badge.textContent = prov.badgeText;
+      badge.dataset.tooltip = prov.isUpstream
+        ? prov.tooltip
+        : `Synthetic forward model (Analytical Preview, not upstream grizli). ${prov.tooltip}`;
+    }
+    const installBtn = this.backdrop?.querySelector<HTMLButtonElement>('[data-action="install-env"]');
+    if (installBtn) {
+      installBtn.style.display = prov.installVisible ? 'inline-block' : 'none';
+      installBtn.textContent = prov.installLabel;
+      installBtn.disabled = this.installBusy;
+    }
+    const upstreamBtn = this.backdrop?.querySelector<HTMLButtonElement>('[data-action="run-upstream"]');
+    if (upstreamBtn) {
+      upstreamBtn.style.display = prov.upstreamInstalled ? 'inline-block' : 'none';
     }
   }
 
@@ -1366,9 +1530,20 @@ export class GrizliToolkitModal {
     const botH = Math.max(70, h - botY - 28);
 
     // --- TOP: 1D Extracted Spectrum ---
-    const wMin = this.result.wave_min_um;
-    const wMax = this.result.wave_max_um;
+    const wMin = spec.length > 0
+      ? this.result.wave_min_um
+      : this.uploadedSpectrum && this.uploadedSpectrum.length > 0
+        ? Math.min(...this.uploadedSpectrum.map((p) => p.wave_um))
+        : 0.8;
+    const wMax = spec.length > 0
+      ? this.result.wave_max_um
+      : this.uploadedSpectrum && this.uploadedSpectrum.length > 0
+        ? Math.max(...this.uploadedSpectrum.map((p) => p.wave_um))
+        : 2.2;
     const yVals = spec.flatMap((p) => [p.flux_flam_1e19, p.model_flam_1e19]);
+    if (this.uploadedSpectrum) {
+      for (const up of this.uploadedSpectrum) yVals.push(up.flux);
+    }
     const yMin = Math.min(0, ...yVals);
     const yMax = Math.max(1e-3, ...yVals) * 1.15;
 
@@ -1427,6 +1602,26 @@ export class GrizliToolkitModal {
       else ctx.lineTo(x, y);
     });
     ctx.stroke();
+
+    // Uploaded user 1D spectrum overlay
+    if (this.uploadedSpectrum && this.uploadedSpectrum.length > 0) {
+      ctx.strokeStyle = light ? '#059669' : '#34d399';
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      let started = false;
+      for (const up of this.uploadedSpectrum) {
+        if (up.wave_um < wMin || up.wave_um > wMax) continue;
+        const x = xOfWave(up.wave_um);
+        const y = yOfFlux(up.flux);
+        if (!started) {
+          ctx.moveTo(x, y);
+          started = true;
+        } else {
+          ctx.lineTo(x, y);
+        }
+      }
+      ctx.stroke();
+    }
 
     ctx.fillStyle = textPrimary;
     ctx.font = `600 11px ${UI_SANS}`;

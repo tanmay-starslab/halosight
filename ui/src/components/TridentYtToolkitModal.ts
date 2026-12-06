@@ -11,6 +11,7 @@ import { UI_MONO } from '../utils/typography';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist } from '../lib/rovingTablist';
+import { Wave3dRealToolsBar } from '../lib/wave3dRealTools';
 export type SimCodeId =
   | 'IllustrisTNG'
   | 'FIRE-2/GIZMO'
@@ -637,6 +638,7 @@ export class TridentYtToolkitModal {
   private unsubscribeTheme: (() => void) | null = null;
   private resizeObserver: ResizeObserver | null = null;
   private previouslyFocused: HTMLElement | null = null;
+  private realToolsBar: Wave3dRealToolsBar | null = null;
   private readonly onKeyDown: (ev: KeyboardEvent) => void;
 
   constructor(opts: TridentYtToolkitModalOptions = {}) {
@@ -703,6 +705,7 @@ export class TridentYtToolkitModal {
     );
     (firstFocusable ?? dialog).focus();
     void this.fetchEngineStatus();
+    void this.realToolsBar?.refreshEnvStatus();
     void this.runToolkit();
       this._bindRovingTablists();
   }
@@ -732,9 +735,107 @@ export class TridentYtToolkitModal {
     this.unsubscribeTheme = null;
     this.resizeObserver?.disconnect();
     this.resizeObserver = null;
+    this.realToolsBar?.dispose();
+    this.realToolsBar = null;
     if (typeof window !== 'undefined') {
       window.removeEventListener('keydown', this.onKeyDown);
     }
+  }
+
+  private ensureRealToolsBar(): Wave3dRealToolsBar {
+    if (!this.realToolsBar) {
+      this.realToolsBar = new Wave3dRealToolsBar({
+        toolkit: 'trident-yt',
+        envGroup: 'cgm',
+        upstreamLabel: 'yt + Trident',
+        acceptExtensions: ['.hdf5', '.h5', '.fits', '.fit', '.csv', '.tsv', '.txt', '.dat', '.json'],
+        uploadHint: 'HDF5 Dataset / Sightline CSV',
+        getParams: () => ({
+          sim_code: this.req.sim_code,
+          redshift: this.req.redshift,
+          ray_start: this.req.ray_start,
+          ray_end: this.req.ray_end,
+          box_kpc: Math.max(100.0, this.req.r200_kpc * 1.5),
+          log_nh_cm3: -3.5,
+          log_t_k: 5.5,
+        }),
+        getScriptExport: () =>
+          this.result
+            ? { filename: 'run_yt_trident.py', content: this.result.run_yt_trident_py }
+            : null,
+        getJsonExport: (_prov, _upload, upstreamResult) =>
+          this.result || upstreamResult?.result
+            ? { filename: `trident_yt_${this.req.sim_code.toLowerCase().replace(/[^a-z0-9]+/g, '_')}.json`, data: this.result }
+            : null,
+        getCsvExport: (_upload, upstreamResult) => {
+          if (upstreamResult?.engine_mode === 'upstream' && upstreamResult.result) {
+            const r = upstreamResult.result;
+            return {
+              filename: `trident_yt_upstream_${this.req.sim_code.toLowerCase().replace(/[^a-z0-9]+/g, '_')}.csv`,
+              headers: [
+                'engine',
+                'input_source',
+                'yt_version',
+                'trident_installed',
+                'ray_n_cells',
+                'ray_length_kpc',
+                'mean_temperature_k',
+                'log10_h_col_dens_cm2',
+              ],
+              rows: [[
+                String(r.engine ?? 'yt'),
+                String(r.input_source ?? ''),
+                String(r.yt_version ?? ''),
+                Boolean(r.trident_installed),
+                Number(r.ray_n_cells ?? 0),
+                Number(r.ray_length_kpc ?? 0),
+                r.mean_temperature_k === null || r.mean_temperature_k === undefined ? null : Number(r.mean_temperature_k),
+                r.log10_h_col_dens_cm2 === null || r.log10_h_col_dens_cm2 === undefined ? null : Number(r.log10_h_col_dens_cm2),
+              ]],
+            };
+          }
+          if (!this.result) return null;
+          return {
+            filename: `trident_yt_ions_${this.req.sim_code.toLowerCase().replace(/[^a-z0-9]+/g, '_')}.csv`,
+            headers: [
+              'ion',
+              'trident_line',
+              'rest_wave_angstrom',
+              'obs_wave_angstrom',
+              'log_n_cm2',
+              'ew_rest_ma',
+              'v_cen_kms',
+              'dv90_kms',
+              'max_tau',
+              'saturated',
+            ],
+            rows: this.result.ion_summaries.map((ion) => [
+              ion.ion,
+              ion.trident_line,
+              ion.rest_wave_angstrom,
+              ion.obs_wave_angstrom,
+              ion.log_n_cm2,
+              ion.ew_rest_ma,
+              ion.v_cen_kms,
+              ion.dv90_kms,
+              ion.max_tau,
+              ion.saturated,
+            ]),
+          };
+        },
+        onStatusChanged: (mode, label) => {
+          const badge = this.el.querySelector<HTMLElement>('[data-role="engine-badge"]');
+          if (!badge) return;
+          if (mode === 'upstream') {
+            badge.textContent = label;
+          } else {
+            this.updateEngineBadge();
+          }
+        },
+        onNotify: (msg, detail) => this.opts.onNotify?.(msg, detail),
+      });
+    }
+    return this.realToolsBar;
   }
 
   private abortPendingRequests(): void {
@@ -780,16 +881,20 @@ export class TridentYtToolkitModal {
   private updateEngineBadge(): void {
     const badge = this.el.querySelector<HTMLElement>('[data-role="engine-badge"]');
     if (!badge) return;
+    if (this.realToolsBar?.getEngineMode() === 'upstream') {
+      badge.textContent = 'Upstream (yt + Trident)';
+      return;
+    }
     if (!this.engineStatus) {
-      badge.textContent = 'Engine: Native Rust';
+      badge.textContent = 'Analytical Preview';
       return;
     }
     const extLabel = this.engineStatus.external_bridge_ready
       ? `yt ${this.engineStatus.yt_version ?? ''}, Trident ${this.engineStatus.trident_version ?? ''} detected`.replace(/\s+/g, ' ').replace(/ ,/g, ',')
       : 'Local yt/Trident: Script Export';
-    badge.textContent = `Native Rust | ${extLabel}`;
+    badge.textContent = `Analytical Preview | ${extLabel}`;
     badge.dataset.tooltip = this.engineStatus.external_bridge_ready
-      ? `Detected at ${this.engineStatus.python_executable ?? 'python3'}; Run still uses the built-in Rust engine`
+      ? `Detected at ${this.engineStatus.python_executable ?? 'python3'}; click Run Upstream for real yt/Trident execution`
       : `Optional external bridge not detected. Install locally with: ${this.engineStatus.install_command}`;
   }
 
@@ -850,7 +955,7 @@ export class TridentYtToolkitModal {
             <div class="tyt-subtitle">Turk+11 | Hummels+17 | Boyd+20</div>
           </div>
           <div class="tyt-header-actions">
-            <span class="tyt-engine-badge" data-role="engine-badge">Engine: Native Rust</span>
+            <span class="tyt-engine-badge" data-role="engine-badge">Analytical Preview</span>
             <button type="button" class="tyt-btn tyt-btn-primary" data-act="run">Run Preview</button>
             ${
               this.popoutMode
@@ -864,6 +969,7 @@ export class TridentYtToolkitModal {
             }
           </div>
         </div>
+        <div data-tyt-realtools-slot></div>
         <div class="tyt-body">
           <aside class="tyt-sidebar" data-role="sidebar"></aside>
           <section class="tyt-main">
@@ -880,6 +986,10 @@ export class TridentYtToolkitModal {
     `;
 
     this.updateEngineBadge();
+    const rtSlot = this.el.querySelector<HTMLElement>('[data-tyt-realtools-slot]');
+    if (rtSlot) {
+      rtSlot.appendChild(this.ensureRealToolsBar().el);
+    }
 
     this.el.querySelector('[data-act="run"]')?.addEventListener('click', () => {
       void this.runToolkit();
