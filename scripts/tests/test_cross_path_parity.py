@@ -27,7 +27,7 @@ def test_msun_and_unit_mass_constants_are_consistent() -> None:
 
 
 def test_estimate_r200c_handles_none_cosmology(tmp_path: Path) -> None:
-    """_estimate_r200c_kpc must return (None, False) cleanly instead of raising TypeError on None cosmology."""
+    """_estimate_r200c_kpc must handle None a/h cleanly and default None Omega_m/Omega_Lambda to Planck 2018."""
     p = tmp_path / "no_cosmo.hdf5"
     with h5py.File(p, "w") as f:
         hdr = f.create_group("Header")
@@ -35,7 +35,26 @@ def test_estimate_r200c_handles_none_cosmology(tmp_path: Path) -> None:
         p0 = f.create_group("PartType0")
         p0.create_dataset("Coordinates", data=np.array([[0.0, 0.0, 0.0], [10.0, 0.0, 0.0]]))
 
-    r200, used_dm = bridge._estimate_r200c_kpc(
+    r200_no_a, used_dm_no_a = bridge._estimate_r200c_kpc(
+        r_gas_kpc=np.array([1.0, 10.0]),
+        m_gas_msun=np.array([1e9, 1e9]),
+        gas_stride_scale=1.0,
+        shards=[str(p)],
+        active_shard_indices=[0],
+        coord_scale=1.0,
+        mass_scale_msun=1.0,
+        center=np.zeros(3),
+        periodic_box=0.0,
+        a=None,
+        h=0.7,
+        omega_m=None,
+        omega_lambda=None,
+        r_max_kpc=50.0,
+    )
+    assert r200_no_a is None
+    assert used_dm_no_a is False
+
+    r200_def, used_dm_def = bridge._estimate_r200c_kpc(
         r_gas_kpc=np.array([1.0, 10.0]),
         m_gas_msun=np.array([1e9, 1e9]),
         gas_stride_scale=1.0,
@@ -51,8 +70,24 @@ def test_estimate_r200c_handles_none_cosmology(tmp_path: Path) -> None:
         omega_lambda=None,
         r_max_kpc=50.0,
     )
-    assert r200 is None
-    assert used_dm is False
+    r200_exp, used_dm_exp = bridge._estimate_r200c_kpc(
+        r_gas_kpc=np.array([1.0, 10.0]),
+        m_gas_msun=np.array([1e9, 1e9]),
+        gas_stride_scale=1.0,
+        shards=[str(p)],
+        active_shard_indices=[0],
+        coord_scale=1.0,
+        mass_scale_msun=1.0,
+        center=np.zeros(3),
+        periodic_box=0.0,
+        a=1.0,
+        h=0.7,
+        omega_m=0.3089,
+        omega_lambda=0.6911,
+        r_max_kpc=50.0,
+    )
+    assert used_dm_def is False and used_dm_exp is False
+    assert r200_def == pytest.approx(r200_exp, rel=1e-12)
 
 
 def test_eds_zero_omega_lambda_stellar_age(tmp_path: Path) -> None:
@@ -184,3 +219,38 @@ def test_multishard_header_only_shard0_inspect_and_primary_only_cli(tmp_path: Pa
     prim = json.loads(proc.stdout)
     assert prim["shard_count"] == 1
     assert prim["gas_fields"] == []
+
+
+def test_multishard_fire2_star_fields_in_later_shard_discovered(tmp_path: Path) -> None:
+    """When PartType0 is in shard 0 and PartType4 stars live only in shard 1, inspect discovers star_fields."""
+    snapdir = tmp_path / "snapdir_600"
+    snapdir.mkdir()
+    s0 = snapdir / "snapshot_600.0.hdf5"
+    s1 = snapdir / "snapshot_600.1.hdf5"
+    with h5py.File(s0, "w") as f:
+        hdr = f.create_group("Header")
+        hdr.attrs["Redshift"] = 0.0
+        hdr.attrs["HubbleParam"] = 0.702
+        hdr.attrs["BoxSize"] = 60000.0
+        hdr.attrs["NumFilesPerSnapshot"] = 2
+        hdr.attrs["NumPart_ThisFile"] = np.array([4, 0, 0, 0, 0, 0], dtype=np.int64)
+        hdr.attrs["NumPart_Total"] = np.array([4, 0, 0, 0, 3, 0], dtype=np.int64)
+        p0 = f.create_group("PartType0")
+        p0.create_dataset("Coordinates", data=np.zeros((4, 3)))
+        p0.create_dataset("SmoothingLength", data=np.ones(4))
+        p0.create_dataset("Metallicity", data=np.full((4, 11), 0.01))
+    with h5py.File(s1, "w") as f:
+        hdr = f.create_group("Header")
+        hdr.attrs["Redshift"] = 0.0
+        hdr.attrs["HubbleParam"] = 0.702
+        hdr.attrs["BoxSize"] = 60000.0
+        hdr.attrs["NumFilesPerSnapshot"] = 2
+        hdr.attrs["NumPart_ThisFile"] = np.array([0, 0, 0, 0, 3, 0], dtype=np.int64)
+        p4 = f.create_group("PartType4")
+        p4.create_dataset("Coordinates", data=np.ones((3, 3)))
+        p4.create_dataset("StellarFormationTime", data=np.full(3, 0.5))
+
+    manifest = bridge.inspect_path(str(snapdir), primary_only=False)
+    assert manifest["sim_code"] == "GIZMO/FIRE-2"
+    assert manifest["stars_count"] == 3
+    assert "StellarFormationTime" in manifest["star_fields"]

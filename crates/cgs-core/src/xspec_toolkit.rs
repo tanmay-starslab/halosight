@@ -23,8 +23,9 @@
 
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
+use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::OnceLock;
+use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
 /// Conversion factor from keV to erg (`1 keV = 1.602176634e-9 erg`).
@@ -52,8 +53,11 @@ fn finite_clamp(val: f64, default: f64, lo: f64, hi: f64) -> f64 {
 /// Maximum duration allowed for local external-tool availability probes (`<= 3s`).
 const BRIDGE_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Cached local external-tool bridge availability report.
-static BRIDGE_STATUS_CACHE: OnceLock<XspecBridgeStatus> = OnceLock::new();
+/// Time-to-live for cached external-tool availability probe results.
+const BRIDGE_STATUS_CACHE_TTL: Duration = Duration::from_secs(30);
+
+/// TTL-bounded cache for local external-tool bridge availability report.
+static BRIDGE_STATUS_CACHE: Mutex<Option<(Instant, XspecBridgeStatus)>> = Mutex::new(None);
 
 /// Dual-Engine local external-tool availability report for XSPEC / Sherpa.
 ///
@@ -101,6 +105,60 @@ fn run_bounded_stdout_probe(cmd: &mut Command, timeout: Duration) -> Option<Stri
     }
 }
 
+fn push_unique_candidate(out: &mut Vec<PathBuf>, candidate: PathBuf) {
+    if !out.iter().any(|p| p == &candidate) {
+        out.push(candidate);
+    }
+}
+
+fn push_env_python_candidates(out: &mut Vec<PathBuf>, root: &str) {
+    let trimmed = root.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let path = Path::new(trimmed);
+    if path.is_file() {
+        push_unique_candidate(out, path.to_path_buf());
+        return;
+    }
+    push_unique_candidate(out, path.join("bin").join("python3"));
+    push_unique_candidate(out, path.join("bin").join("python"));
+    push_unique_candidate(out, path.join("Scripts").join("python.exe"));
+}
+
+fn resolve_python_candidates_from_env(
+    cgs_python: Option<&str>,
+    cgs_python_env: Option<&str>,
+    virtual_env: Option<&str>,
+    conda_prefix: Option<&str>,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    if let Some(py) = cgs_python.map(str::trim).filter(|s| !s.is_empty()) {
+        push_unique_candidate(&mut out, PathBuf::from(py));
+    }
+    if let Some(env_root) = cgs_python_env {
+        push_env_python_candidates(&mut out, env_root);
+    }
+    if let Some(venv) = virtual_env {
+        push_env_python_candidates(&mut out, venv);
+    }
+    if let Some(conda) = conda_prefix {
+        push_env_python_candidates(&mut out, conda);
+    }
+    push_unique_candidate(&mut out, PathBuf::from("python3"));
+    push_unique_candidate(&mut out, PathBuf::from("python"));
+    out
+}
+
+fn resolve_python_candidates() -> Vec<PathBuf> {
+    resolve_python_candidates_from_env(
+        std::env::var("CGS_PYTHON").ok().as_deref(),
+        std::env::var("CGS_PYTHON_ENV").ok().as_deref(),
+        std::env::var("VIRTUAL_ENV").ok().as_deref(),
+        std::env::var("CONDA_PREFIX").ok().as_deref(),
+    )
+}
+
 fn detect_python_sherpa() -> (bool, Option<String>) {
     const PROBE_CODE: &str = concat!(
         "import importlib.metadata, importlib.util\n",
@@ -111,11 +169,31 @@ fn detect_python_sherpa() -> (bool, Option<String>) {
         "    except importlib.metadata.PackageNotFoundError:\n",
         "        print('installed')\n"
     );
-    let mut cmd = Command::new("python3");
-    cmd.args(["-c", PROBE_CODE]);
-    match run_bounded_stdout_probe(&mut cmd, BRIDGE_PROBE_TIMEOUT) {
-        Some(ver) => (true, Some(ver)),
-        None => (false, None),
+    let deadline = Instant::now() + BRIDGE_PROBE_TIMEOUT;
+    for candidate in resolve_python_candidates() {
+        // Skip explicit filesystem paths that do not exist.
+        if candidate.components().count() > 1 && !candidate.is_file() {
+            continue;
+        }
+        let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+            break;
+        };
+        if remaining.is_zero() {
+            break;
+        }
+        let mut cmd = Command::new(&candidate);
+        cmd.args(["-c", PROBE_CODE]);
+        if let Some(ver) = run_bounded_stdout_probe(&mut cmd, remaining) {
+            return (true, Some(ver));
+        }
+    }
+    (false, None)
+}
+
+/// Clear the TTL-bounded XSPEC/Sherpa bridge status cache so the next call re-probes.
+pub fn invalidate_xspec_bridge_cache() {
+    if let Ok(mut guard) = BRIDGE_STATUS_CACHE.lock() {
+        *guard = None;
     }
 }
 
@@ -147,11 +225,21 @@ fn probe_external_xspec_bridge() -> XspecBridgeStatus {
 
 /// Detect local HEASoft `xspec` and CIAO/Python `sherpa` installations without shell interpolation.
 ///
-/// The probe is bounded to `<= 2 s` and memoized in a process-wide `OnceLock`.
+/// The probe is bounded to `<= 2 s`, respects `CGS_PYTHON`/`CGS_PYTHON_ENV`/`VIRTUAL_ENV`/`CONDA_PREFIX`,
+/// and caches results for `BRIDGE_STATUS_CACHE_TTL` (30 s) rather than permanently.
 pub fn detect_external_xspec_bridge() -> XspecBridgeStatus {
-    BRIDGE_STATUS_CACHE
-        .get_or_init(probe_external_xspec_bridge)
-        .clone()
+    if let Ok(guard) = BRIDGE_STATUS_CACHE.lock() {
+        if let Some((ts, ref cached)) = *guard {
+            if ts.elapsed() < BRIDGE_STATUS_CACHE_TTL {
+                return cached.clone();
+            }
+        }
+    }
+    let fresh = probe_external_xspec_bridge();
+    if let Ok(mut guard) = BRIDGE_STATUS_CACHE.lock() {
+        *guard = Some((Instant::now(), fresh.clone()));
+    }
+    fresh
 }
 
 /// Supported X-ray observatory response matrices.
@@ -571,20 +659,28 @@ pub fn powerlaw_photon_flux(energy_kev: f64, gamma: f64, norm: f64) -> f64 {
     norm * energy_kev.powf(-gamma)
 }
 
+/// Physical XSPEC `apec` thermal bremsstrahlung prefactor for cosmic H+He plasma
+/// (`sum(Z_i^2 n_i)/n_H = 1.4`, `C_ff = 6.842e-38 erg cm^3 s^-1 Hz^-1 K^0.5`):
+/// `10^14 * (C_ff / h) * (1.1604518e7)^(-1/2) * 1.4 * g_ff(1) ≈ 0.4583`,
+/// where `g_ff(E/kT) ≈ 1.08 * (E/kT)^(-0.35)` yields `~0.169 ph cm^-2 s^-1 keV^-1`
+/// at `norm = 1, kT = 1 keV, E = 1 keV` (matching XSPEC `apec` normalization).
+const APEC_BREM_PREFACTOR: f64 = 0.458_3;
+
 /// Optically-thin collisionally ionized thermal plasma (`apec`) photon flux
-/// Major atomic line complexes: `(E_line_keV, T_peak_keV, sigma_T_dex, base_ew_strength, width_keV)`.
+/// Major atomic line complexes: `(E_line_keV, T_peak_keV, sigma_T_dex, base_ew_kev, width_keV)`
+/// where `base_ew_kev` is the physical equivalent width in keV at `Z = 1 Z_sun`, `kT = T_peak`.
 const APEC_LINES: [(f64, f64, f64, f64, f64); 11] = [
-    (0.574, 0.25, 0.35, 0.28, 0.015), // O VII triplet
-    (0.654, 0.35, 0.35, 0.36, 0.015), // O VIII Ly-alpha
-    (0.830, 0.65, 0.30, 0.45, 0.035), // Fe XVII
-    (1.022, 0.90, 0.32, 0.38, 0.025), // Ne X + Fe XXI
-    (1.352, 1.20, 0.35, 0.22, 0.020), // Mg XI
-    (1.472, 1.50, 0.35, 0.18, 0.020), // Mg XII
-    (1.865, 1.80, 0.35, 0.26, 0.022), // Si XIII
-    (2.006, 2.50, 0.35, 0.20, 0.022), // Si XIV
-    (2.460, 2.80, 0.35, 0.15, 0.025), // S XV
-    (6.700, 5.50, 0.42, 0.55, 0.022), // Fe XXV He-alpha complex
-    (6.966, 8.50, 0.42, 0.24, 0.020), // Fe XXVI Ly-alpha
+    (0.574, 0.25, 0.35, 0.35, 0.015), // O VII triplet
+    (0.654, 0.35, 0.35, 0.45, 0.015), // O VIII Ly-alpha
+    (0.830, 0.65, 0.30, 0.55, 0.035), // Fe XVII
+    (1.022, 0.90, 0.32, 0.45, 0.025), // Ne X + Fe XXI
+    (1.352, 1.20, 0.35, 0.25, 0.020), // Mg XI
+    (1.472, 1.50, 0.35, 0.22, 0.020), // Mg XII
+    (1.865, 1.80, 0.35, 0.32, 0.022), // Si XIII
+    (2.006, 2.50, 0.35, 0.25, 0.022), // Si XIV
+    (2.460, 2.80, 0.35, 0.18, 0.025), // S XV
+    (6.700, 5.50, 0.42, 0.80, 0.022), // Fe XXV He-alpha complex (~800 eV EW at Z=1, kT=5.5 keV)
+    (6.966, 8.50, 0.42, 0.38, 0.020), // Fe XXVI Ly-alpha
 ];
 
 /// Precomputed energy-independent APEC line amplitudes and continuum constants.
@@ -594,7 +690,7 @@ struct ApecPrepared {
     ln_kt: f64,
     norm_div_sqrt_kt: f64,
     /// Active lines: `(e0, inv_width, precomputed_coeff)` where
-    /// `precomputed_coeff = z_solar * ion_weight * strength * 0.12 * cont_at_e0 / (width * sqrt(2*pi))`.
+    /// `precomputed_coeff = z_solar * ion_weight * base_ew_kev * cont_at_e0 / (width * sqrt(2*pi))`.
     lines: [(f64, f64, f64); 11],
     n_active_lines: usize,
 }
@@ -614,14 +710,14 @@ impl ApecPrepared {
         let inv_kt = 1.0 / kt_kev;
         let ln_kt = kt_kev.ln();
         let sqrt_kt = kt_kev.sqrt();
-        let norm_div_sqrt_kt = norm / sqrt_kt;
+        let norm_div_sqrt_kt = APEC_BREM_PREFACTOR * norm / sqrt_kt;
         let inv_sqrt_2pi = 1.0 / (2.0 * std::f64::consts::PI).sqrt();
         let mut lines = [(0.0, 0.0, 0.0); 11];
         let mut n_active_lines = 0usize;
 
         if z_solar > 0.0 {
             let log_kt = kt_kev.log10();
-            for &(e0, t_peak, sig_logt, strength, width) in &APEC_LINES {
+            for &(e0, t_peak, sig_logt, base_ew_kev, width) in &APEC_LINES {
                 let d_logt = (log_kt - t_peak.log10()) / sig_logt;
                 let ion_weight = (-0.5 * d_logt * d_logt).exp();
                 if ion_weight < 1.0e-4 {
@@ -631,7 +727,7 @@ impl ApecPrepared {
                     * (e0 * inv_kt).clamp(0.02, 50.0).powf(-0.35)
                     * (-e0 * inv_kt).exp()
                     / e0;
-                let coeff = z_solar * ion_weight * strength * 0.12 * cont_at_e0 * inv_sqrt_2pi / width;
+                let coeff = z_solar * ion_weight * base_ew_kev * cont_at_e0 * inv_sqrt_2pi / width;
                 lines[n_active_lines] = (e0, 1.0 / width, coeff);
                 n_active_lines += 1;
             }
@@ -1224,18 +1320,42 @@ fn pack_params(p: XspecModelParams, free: &[FreeParam]) -> Vec<f64> {
         .collect()
 }
 
+#[inline]
+fn param_packed_bounds(fp: FreeParam) -> (f64, f64) {
+    match fp {
+        FreeParam::Nh => (-12.0, 50.0_f64.ln()),
+        FreeParam::ApecKt => (0.1_f64.ln(), 20.0_f64.ln()),
+        FreeParam::ApecZ => (0.0, 5.0),
+        FreeParam::ApecNorm => (-18.0, 10.0_f64.ln()),
+        FreeParam::PlGamma => (0.5, 4.5),
+        FreeParam::PlNorm => (-18.0, 10.0_f64.ln()),
+        FreeParam::DiskTin => (0.08_f64.ln(), 5.0_f64.ln()),
+        FreeParam::DiskNorm => (-18.0, 1.0e5_f64.ln()),
+    }
+}
+
+#[inline]
+fn project_packed(free: &[FreeParam], x: &mut [f64]) {
+    for (fp, v) in free.iter().zip(x.iter_mut()) {
+        let (lo, hi) = param_packed_bounds(*fp);
+        *v = if v.is_finite() { v.clamp(lo, hi) } else { lo };
+    }
+}
+
 fn unpack_params(base: XspecModelParams, free: &[FreeParam], x: &[f64]) -> XspecModelParams {
     let mut p = base;
     for (fp, &v) in free.iter().zip(x.iter()) {
+        let (lo, hi) = param_packed_bounds(*fp);
+        let vc = v.clamp(lo, hi);
         match fp {
-            FreeParam::Nh => p.nh_1e22 = v.clamp(-12.0, 3.9).exp(),
-            FreeParam::ApecKt => p.apec_kt_kev = v.clamp(-2.3, 3.0).exp(),
-            FreeParam::ApecZ => p.apec_z_solar = v.clamp(0.0, 5.0),
-            FreeParam::ApecNorm => p.apec_norm = v.clamp(-18.0, 2.3).exp(),
-            FreeParam::PlGamma => p.pl_gamma = v.clamp(0.5, 4.5),
-            FreeParam::PlNorm => p.pl_norm = v.clamp(-18.0, 2.3).exp(),
-            FreeParam::DiskTin => p.diskbb_tin_kev = v.clamp(-2.5, 1.6).exp(),
-            FreeParam::DiskNorm => p.diskbb_norm = v.clamp(-18.0, 11.5129).exp(),
+            FreeParam::Nh => p.nh_1e22 = vc.exp(),
+            FreeParam::ApecKt => p.apec_kt_kev = vc.exp(),
+            FreeParam::ApecZ => p.apec_z_solar = vc,
+            FreeParam::ApecNorm => p.apec_norm = vc.exp(),
+            FreeParam::PlGamma => p.pl_gamma = vc,
+            FreeParam::PlNorm => p.pl_norm = vc.exp(),
+            FreeParam::DiskTin => p.diskbb_tin_kev = vc.exp(),
+            FreeParam::DiskNorm => p.diskbb_norm = vc.exp(),
         }
     }
     p.clamped()
@@ -1338,6 +1458,7 @@ pub fn fit_xspec_model(
     let x0_vec = pack_params(initial, &free);
     let mut x0 = [0.0_f64; MAX_DIM];
     x0[..dim].copy_from_slice(&x0_vec);
+    project_packed(&free, &mut x0[..dim]);
 
     let mut simplex: [([f64; MAX_DIM], f64); MAX_DIM + 1] = [([0.0_f64; MAX_DIM], 0.0); MAX_DIM + 1];
     simplex[0] = (x0, eval_obj(&x0[..dim]));
@@ -1348,7 +1469,13 @@ pub fn fit_xspec_model(
             FreeParam::ApecZ => 0.12,
             _ => 0.18,
         };
-        xi[i] += step;
+        let (lo, hi) = param_packed_bounds(free[i]);
+        xi[i] = if x0[i] + step <= hi {
+            x0[i] + step
+        } else {
+            (x0[i] - step).max(lo)
+        };
+        project_packed(&free, &mut xi[..dim]);
         let fi = eval_obj(&xi[..dim]);
         simplex[i + 1] = (xi, fi);
     }
@@ -1363,7 +1490,17 @@ pub fn fit_xspec_model(
 
         let f_best = simplex_slice[0].1;
         let f_worst = simplex_slice[dim].1;
-        if (f_worst - f_best).abs() < 1.0e-6 * (1.0 + f_best.abs()) {
+        let mut max_diam = 0.0_f64;
+        for vertex in &simplex_slice[1..] {
+            for k in 0..dim {
+                let d = (vertex.0[k] - simplex_slice[0].0[k]).abs();
+                if d > max_diam {
+                    max_diam = d;
+                }
+            }
+        }
+        let f_tol = (f_worst - f_best).abs() < 1.0e-6 * (1.0 + f_best.abs());
+        if (f_tol && max_diam < 1.0e-2) || max_diam < 1.0e-5 {
             converged = true;
             break;
         }
@@ -1385,6 +1522,7 @@ pub fn fit_xspec_model(
         for k in 0..dim {
             xr[k] = centroid[k] + (centroid[k] - simplex_slice[dim].0[k]);
         }
+        project_packed(&free, &mut xr[..dim]);
         let fr = eval_obj(&xr[..dim]);
 
         if fr < simplex_slice[0].1 {
@@ -1393,6 +1531,7 @@ pub fn fit_xspec_model(
             for k in 0..dim {
                 xe[k] = centroid[k] + 2.0 * (xr[k] - centroid[k]);
             }
+            project_packed(&free, &mut xe[..dim]);
             let fe = eval_obj(&xe[..dim]);
             if fe < fr {
                 simplex_slice[dim] = (xe, fe);
@@ -1413,6 +1552,7 @@ pub fn fit_xspec_model(
                     xc[k] = centroid[k] + 0.5 * (simplex_slice[dim].0[k] - centroid[k]);
                 }
             }
+            project_packed(&free, &mut xc[..dim]);
             let fc = eval_obj(&xc[..dim]);
             if fc < simplex_slice[dim].1.min(fr) {
                 simplex_slice[dim] = (xc, fc);
@@ -1423,6 +1563,7 @@ pub fn fit_xspec_model(
                     for k in 0..dim {
                         vertex.0[k] = best[k] + 0.5 * (vertex.0[k] - best[k]);
                     }
+                    project_packed(&free, &mut vertex.0[..dim]);
                     vertex.1 = eval_obj(&vertex.0[..dim]);
                 }
             }
@@ -1458,8 +1599,8 @@ pub fn format_xspec_xcm(
     let _ = writeln!(out, "arf 1:1 {}", instrument.arf_filename());
     let _ = writeln!(out, "ignore **-0.3 10.0-**");
     let _ = writeln!(out, "statistic {}", statistic.xspec_name());
-    let _ = writeln!(out, "abund wilm");
-    let _ = writeln!(out, "xsect vern");
+    let _ = writeln!(out, "abund angr");
+    let _ = writeln!(out, "xsect bcmc");
     let _ = write!(out, "model phabs*(");
     let mut first = true;
     if has_apec {
@@ -1651,22 +1792,57 @@ pub fn run_xspec_toolkit(req: &XspecToolkitRequest) -> Result<XspecToolkitRespon
     };
 
     let (fitted_params, fit_iterations, converged, n_free_params) = if run_fit {
-        // Perturb initial guess slightly when fitting synthetic data so optimizer genuinely fits
+        // Perturb only active (`norm > 0` / `nh > 0`) component parameters when fitting
+        // synthetic data so disabled components remain untouched.
         let start = if req.observed_counts_per_s_kev.is_some() {
             input_params
         } else {
             XspecModelParams {
-                nh_1e22: (input_params.nh_1e22 * 1.12).clamp(0.0, 50.0),
-                apec_kt_kev: (input_params.apec_kt_kev * 0.92).clamp(0.1, 20.0),
-                apec_z_solar: (input_params.apec_z_solar * 1.08).clamp(0.0, 5.0),
-                apec_norm: input_params.apec_norm * 0.9,
-                pl_gamma: (input_params.pl_gamma + 0.12).clamp(0.5, 4.5),
-                pl_norm: input_params.pl_norm * 1.1,
-                diskbb_tin_kev: (input_params.diskbb_tin_kev * 0.94).clamp(0.08, 5.0),
-                diskbb_norm: input_params.diskbb_norm * 1.08,
+                nh_1e22: if input_params.nh_1e22 > 0.0 {
+                    (input_params.nh_1e22 * 1.12).clamp(0.0, 50.0)
+                } else {
+                    0.0
+                },
+                apec_kt_kev: if input_params.apec_norm > 0.0 {
+                    (input_params.apec_kt_kev * 0.92).clamp(0.1, 20.0)
+                } else {
+                    input_params.apec_kt_kev
+                },
+                apec_z_solar: if input_params.apec_norm > 0.0 {
+                    (input_params.apec_z_solar * 1.08).clamp(0.0, 5.0)
+                } else {
+                    input_params.apec_z_solar
+                },
+                apec_norm: if input_params.apec_norm > 0.0 {
+                    input_params.apec_norm * 0.9
+                } else {
+                    0.0
+                },
+                pl_gamma: if input_params.pl_norm > 0.0 {
+                    (input_params.pl_gamma + 0.12).clamp(0.5, 4.5)
+                } else {
+                    input_params.pl_gamma
+                },
+                pl_norm: if input_params.pl_norm > 0.0 {
+                    input_params.pl_norm * 1.1
+                } else {
+                    0.0
+                },
+                diskbb_tin_kev: if input_params.diskbb_norm > 0.0 {
+                    (input_params.diskbb_tin_kev * 0.94).clamp(0.08, 5.0)
+                } else {
+                    input_params.diskbb_tin_kev
+                },
+                diskbb_norm: if input_params.diskbb_norm > 0.0 {
+                    input_params.diskbb_norm * 1.08
+                } else {
+                    0.0
+                },
             }
             .clamped()
         };
+        let n_active = active_free_params(start).len();
+        let max_iters = (250 * n_active.max(1)).max(400);
         fit_xspec_model(
             start,
             instrument,
@@ -1676,7 +1852,7 @@ pub fn run_xspec_toolkit(req: &XspecToolkitRequest) -> Result<XspecToolkitRespon
             &arf,
             &obs_counts,
             exposure_s,
-            260,
+            max_iters,
         )
     } else {
         (input_params, 0, true, 0)
@@ -2311,5 +2487,155 @@ mod tests {
                 "folded component linearity mismatch at i={i}"
             );
         }
+    }
+
+    #[test]
+    fn test_r19_apec_normalization_and_fe_xxv_ew_calibration() {
+        // At norm = 1, kT = 1 keV, Z = 0, E = 1 keV, physical XSPEC apec bremsstrahlung
+        // for cosmic H+He plasma is ~0.156–0.187 ph cm^-2 s^-1 keV^-1.
+        let brem_1kev = apec_photon_flux(1.0, 1.0, 0.0, 1.0);
+        assert!(
+            (0.15..=0.20).contains(&brem_1kev),
+            "APEC continuum at norm=1, kT=1, E=1 should be in [0.15, 0.20], got {brem_1kev}"
+        );
+
+        // Fe XXV 6.700 keV He-alpha complex EW at Z = 1, kT = 5.5 keV should be ~700–900 eV
+        let cont_67 = apec_photon_flux(6.700, 5.5, 0.0, 1.0);
+        let n_steps = 400;
+        let e_lo = 6.50;
+        let e_hi = 6.90;
+        let de = (e_hi - e_lo) / (n_steps as f64);
+        let mut line_integral = 0.0;
+        for i in 0..n_steps {
+            let e = e_lo + (i as f64 + 0.5) * de;
+            let total = apec_photon_flux(e, 5.5, 1.0, 1.0);
+            let cont = apec_photon_flux(e, 5.5, 0.0, 1.0);
+            line_integral += (total - cont).max(0.0) * de;
+        }
+        let ew_ev = (line_integral / cont_67) * 1000.0;
+        assert!(
+            (650.0..=950.0).contains(&ew_ev),
+            "Fe XXV 6.700 keV EW at Z=1, kT=5.5 keV should be ~700–900 eV, got {ew_ev:.1} eV"
+        );
+    }
+
+    #[test]
+    fn test_r19_all_presets_converge_and_preserve_disabled_components() {
+        for preset in [
+            XspecPreset::SeyfertAgn,
+            XspecPreset::GalaxyCluster,
+            XspecPreset::BhXrbSoft,
+            XspecPreset::ObscuredAgn,
+        ] {
+            for stat in [FitStatistic::Cstat, FitStatistic::Chi2] {
+                let req = XspecToolkitRequest {
+                    preset: Some(preset),
+                    instrument: Some(preset.default_instrument()),
+                    statistic: Some(stat),
+                    exposure_ks: Some(60.0),
+                    num_bins: Some(120),
+                    noise_seed: Some(42),
+                    run_fit: Some(true),
+                    params: None,
+                    observed_counts_per_s_kev: None,
+                };
+                let resp = run_xspec_toolkit(&req).expect("preset fit should succeed");
+                assert!(
+                    resp.fit_stats.converged,
+                    "Preset {:?} with {:?} failed to converge (iters={})",
+                    preset,
+                    stat,
+                    resp.fit_stats.fit_iterations
+                );
+                // Disabled components (norm == 0) must preserve exact input parameters
+                if resp.input_params.pl_norm == 0.0 {
+                    assert_eq!(
+                        resp.fitted_params.pl_gamma, resp.input_params.pl_gamma,
+                        "Disabled powerlaw pl_gamma was corrupted on {:?}",
+                        preset
+                    );
+                    assert_eq!(resp.fitted_params.pl_norm, 0.0);
+                }
+                if resp.input_params.apec_norm == 0.0 {
+                    assert_eq!(resp.fitted_params.apec_kt_kev, resp.input_params.apec_kt_kev);
+                    assert_eq!(resp.fitted_params.apec_z_solar, resp.input_params.apec_z_solar);
+                    assert_eq!(resp.fitted_params.apec_norm, 0.0);
+                }
+                if resp.input_params.diskbb_norm == 0.0 {
+                    assert_eq!(
+                        resp.fitted_params.diskbb_tin_kev,
+                        resp.input_params.diskbb_tin_kev
+                    );
+                    assert_eq!(resp.fitted_params.diskbb_norm, 0.0);
+                }
+                // XCM export must match Morrison & McCammon (1983) cross sections
+                assert!(resp.xspec_xcm.contains("abund angr"));
+                assert!(resp.xspec_xcm.contains("xsect bcmc"));
+            }
+        }
+    }
+
+    #[test]
+    fn test_r19_custom_observed_spectrum_fit_and_enum_parsers() {
+        let base_req = XspecToolkitRequest {
+            preset: Some(XspecPreset::GalaxyCluster),
+            instrument: Some(XrayInstrument::XrismResolve),
+            statistic: Some(FitStatistic::Chi2),
+            exposure_ks: Some(50.0),
+            num_bins: Some(80),
+            noise_seed: Some(7),
+            run_fit: Some(false),
+            params: None,
+            observed_counts_per_s_kev: None,
+        };
+        let eval_resp = run_xspec_toolkit(&base_req).expect("eval");
+        let obs_rates: Vec<f64> = eval_resp.spectrum.iter().map(|b| b.model_rate).collect();
+
+        let fit_req = XspecToolkitRequest {
+            run_fit: Some(true),
+            observed_counts_per_s_kev: Some(obs_rates),
+            ..base_req
+        };
+        let fit_resp = run_xspec_toolkit(&fit_req).expect("custom observed fit");
+        assert!(fit_resp.fit_stats.converged);
+        assert_eq!(fit_resp.spectrum.len(), 80);
+        assert!(fit_resp.fit_stats.chi2 < 1.0);
+
+        // Enum parser coverage
+        assert_eq!(XspecPreset::from_name("seyfert_agn"), Some(XspecPreset::SeyfertAgn));
+        assert_eq!(XspecPreset::from_name("perseus"), Some(XspecPreset::GalaxyCluster));
+        assert_eq!(XspecPreset::from_name("xrb"), Some(XspecPreset::BhXrbSoft));
+        assert_eq!(XspecPreset::from_name("seyfert2"), Some(XspecPreset::ObscuredAgn));
+        assert_eq!(XspecPreset::from_name("unknown"), None);
+
+        assert_eq!(XrayInstrument::from_name("acis-s"), Some(XrayInstrument::ChandraAcis));
+        assert_eq!(XrayInstrument::from_name("epic-pn"), Some(XrayInstrument::XmmEpic));
+        assert_eq!(XrayInstrument::from_name("resolve"), Some(XrayInstrument::XrismResolve));
+        assert_eq!(XrayInstrument::from_name("invalid"), None);
+
+        assert_eq!(FitStatistic::from_name("cash"), Some(FitStatistic::Cstat));
+        assert_eq!(FitStatistic::from_name("chisq"), Some(FitStatistic::Chi2));
+        assert_eq!(FitStatistic::from_name("invalid"), None);
+    }
+
+    #[test]
+    fn test_r19_python_sherpa_env_candidate_resolution_and_cache_invalidation() {
+        let cands = resolve_python_candidates_from_env(
+            Some("/opt/custom/bin/python3"),
+            Some("/opt/cgs-env"),
+            Some("/opt/venv"),
+            Some("/opt/conda"),
+        );
+        assert_eq!(cands[0], PathBuf::from("/opt/custom/bin/python3"));
+        assert!(cands.contains(&PathBuf::from("/opt/cgs-env/bin/python3")));
+        assert!(cands.contains(&PathBuf::from("/opt/venv/bin/python3")));
+        assert!(cands.contains(&PathBuf::from("/opt/conda/bin/python3")));
+        assert!(cands.contains(&PathBuf::from("python3")));
+
+        // Verify cache invalidation does not panic and returns a valid bridge status
+        invalidate_xspec_bridge_cache();
+        let status = detect_external_xspec_bridge();
+        assert!(status.native_available);
+        assert_eq!(status.native_engine, "cgs-core::xspec_toolkit");
     }
 }

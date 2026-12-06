@@ -2,8 +2,7 @@
  * Wave 57A: Protoplanetary Disks, Snowlines & ALMA DSHARP / MAPS Studio
  * ============================================================================ */
 .pdisk-backdrop {
-  align-items: center;
-  padding: 12px;
+  z-index: var(--z-modal);
 }
 
 .pdisk-card {
