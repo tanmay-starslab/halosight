@@ -240,10 +240,10 @@ class TestDocsAccuracy(unittest.TestCase):
 
         # 4. All mounted /api/toolkits/* routes and 6 upstream-capable toolkit endpoints
         tk_routes = _server_toolkit_routes()
-        self.assertEqual(len(tk_routes), 106)
+        self.assertEqual(len(tk_routes), 107)
         self.assertIn(f"**{len(tk_routes)} HTTP routes**", api_md)
         extra_routes = [r for r in tk_routes if not r.endswith("/status") and not r.endswith("/run")]
-        self.assertEqual(len(extra_routes), 14)
+        self.assertEqual(len(extra_routes), 15)
         for route in extra_routes:
             self.assertIn(route, api_md, f"Missing toolkit route '{route}' in docs/API.md")
 

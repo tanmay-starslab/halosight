@@ -66,6 +66,7 @@ pub const UPSTREAM_EXEC_BACKENDS: &[&str] = &[
     "sep",
     "swift",
     "enzo-grackle",
+    "smart",
     "emcee",
     "dynesty",
     "astropy",
@@ -664,6 +665,11 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
                     "No pip package: build RASCAS from source".to_string(),
                     format!("pip install --upgrade {pip_package}"),
                     format!("mamba install -c conda-forge {pip_package}"),
+                ),
+                "smart" => (
+                    "No pip package: install SMART from https://github.com/ch-var/SMART (not distributed on PyPI)".to_string(),
+                    "No pip package: update SMART from https://github.com/ch-var/SMART".to_string(),
+                    "No pip package: install SMART from https://github.com/ch-var/SMART".to_string(),
                 ),
                 _ if is_binary => (
                     format!("mamba install -c conda-forge {pip_package}"),
