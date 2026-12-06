@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { withDom } from '../../test/domHarness';
+import { store } from '../../state/store';
 import { MultiMessengerModal } from '../MultiMessengerModal';
 
 function makeMockCanvasContext(drawnTexts: string[]) {
@@ -237,6 +238,122 @@ describe('MultiMessengerModal runtime behavior, Y-axis scaling, abort, and WCAG 
       } finally {
         globalThis.fetch = origFetch;
         window.HTMLCanvasElement.prototype.getContext = origGetContext;
+      }
+    });
+  });
+
+  it('resolves duplicate panelKinds by kind and forwards store.cloudyModel in map/FITS requests', async () => {
+    await withDom(async ({ document, window }) => {
+      const prevModel = store.get().cloudyModel;
+      store.patch({ cloudyModel: 'c23-fg20' });
+      const origFetch = globalThis.fetch;
+      const origCreateObjectURL = URL.createObjectURL;
+      const origRevokeObjectURL = URL.revokeObjectURL;
+      URL.createObjectURL = () => 'blob:mock-fits';
+      URL.revokeObjectURL = () => {};
+
+      const mapPayloads: Array<Record<string, unknown>> = [];
+      const fitsPayloads: Array<Record<string, unknown>> = [];
+      (globalThis as unknown as { fetch: typeof fetch }).fetch = (async (
+        input: RequestInfo | URL,
+        init?: RequestInit,
+      ) => {
+        const url = String(input);
+        const body = init?.body ? (JSON.parse(String(init.body)) as Record<string, unknown>) : {};
+        if (url.includes('/api/projections/map')) {
+          mapPayloads.push(body);
+          const reqMaps = (body.maps as string[]) ?? ['xray_soft', 'compton_y', 'frb_dm', 'faraday_rm'];
+          const unique = Array.from(new Set(reqMaps));
+          return new Response(
+            JSON.stringify({
+              snapshot_name: 'demo_icm',
+              source: 'demo-icm',
+              num_cells: 100,
+              size: 4,
+              view: 'face',
+              half_extent_kpc: 100,
+              pixel_scale_kpc: 50,
+              redshift: 0.05,
+              rvir_kpc: 200,
+              r500_kpc: 130,
+              has_bfield: true,
+              lx_soft_erg_s: 1e43,
+              lx_hard_erg_s: 2e42,
+              y500_kpc2: 1e-4,
+              t_sl_global_kev: 3.0,
+              maps: unique.map((kind, i) => ({
+                kind,
+                label: kind,
+                unit: kind === 'frb_dm' ? 'pc cm^-3' : 'erg s^-1 cm^-2 arcmin^-2',
+                diverging: false,
+                width: 4,
+                height: 4,
+                min: 0,
+                max: (i + 1) * 10,
+                p5: 0,
+                p99: (i + 1) * 10,
+                values: Array.from({ length: 16 }, () => (i + 1) * 10),
+              })),
+              elapsed_ms: 1.5,
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } },
+          );
+        }
+        if (url.includes('/api/projections/fits')) {
+          fitsPayloads.push(body);
+          return new Response(new Uint8Array([83, 73, 77, 80, 76, 69]), {
+            status: 200,
+            headers: { 'Content-Type': 'application/fits' },
+          });
+        }
+        return new Response(JSON.stringify(makeFakeSpectrum()), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }) as typeof fetch;
+
+      const modal = new MultiMessengerModal();
+      document.body.appendChild(modal.el);
+      try {
+        modal.open('icm');
+        await new Promise((r) => setTimeout(r, 30));
+
+        assert.ok(mapPayloads.length >= 1, 'expected /api/projections/map request on open');
+        assert.equal(mapPayloads[mapPayloads.length - 1].model, 'c23-fg20');
+
+        // Duplicate 'xray_soft' in panel 1; backend deduplicates to 3 maps
+        const sel1 = modal.el.querySelector<HTMLSelectElement>('[data-mm-select="1"]')!;
+        sel1.value = 'xray_soft';
+        sel1.dispatchEvent(new window.Event('change', { bubbles: true }) as unknown as Event);
+        await new Promise((r) => setTimeout(r, 20));
+
+        const readout0 = modal.el.querySelector('[data-mm-readout="0"]')?.textContent ?? '';
+        const readout1 = modal.el.querySelector('[data-mm-readout="1"]')?.textContent ?? '';
+        const readout2 = modal.el.querySelector('[data-mm-readout="2"]')?.textContent ?? '';
+        const readout3 = modal.el.querySelector('[data-mm-readout="3"]')?.textContent ?? '';
+        assert.equal(readout0, readout1, 'duplicate panels must display the same map readout');
+        assert.ok(readout2.includes('pc'), `panel 2 should show frb_dm readout, got: ${readout2}`);
+        assert.notEqual(readout3, 'Click pixel to extract beam');
+
+        // FITS download forwards cloudyModel
+        const fitsBtn = modal.el.querySelector<HTMLButtonElement>('[data-mm-download-fits]')!;
+        fitsBtn.click();
+        await new Promise((r) => setTimeout(r, 20));
+        assert.equal(fitsPayloads.length, 1);
+        assert.equal(fitsPayloads[0].model, 'c23-fg20');
+
+        // Store cloudyModel update refetches maps with the new model
+        const before = mapPayloads.length;
+        store.patch({ cloudyModel: 'c17-fg11' });
+        await new Promise((r) => setTimeout(r, 20));
+        assert.ok(mapPayloads.length > before, 'cloudyModel change must refetch projection maps');
+        assert.equal(mapPayloads[mapPayloads.length - 1].model, 'c17-fg11');
+      } finally {
+        modal.destroy();
+        store.patch({ cloudyModel: prevModel });
+        globalThis.fetch = origFetch;
+        URL.createObjectURL = origCreateObjectURL;
+        URL.revokeObjectURL = origRevokeObjectURL;
       }
     });
   });

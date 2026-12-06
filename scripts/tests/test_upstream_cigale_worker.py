@@ -1,0 +1,190 @@
+"""Functional unit tests for scripts/upstream_cosmo_igm_worker.py::run_cigale."""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+import subprocess
+import sys
+import types
+from pathlib import Path
+from unittest import mock
+
+import pytest
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+WORKER_PATH = REPO_ROOT / "scripts" / "upstream_cosmo_igm_worker.py"
+
+
+def _load_worker():
+    spec = importlib.util.spec_from_file_location("upstream_cosmo_igm_worker_test", WORKER_PATH)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+SAMPLE_INI = """# HaloSight CIGALE config
+data_file = observations.txt
+parameters_file =
+sed_modules = sfhdelayed, bc03, dustatt_modified_starburst, dl2014, skirtor2016, radio, redshifting
+analysis_method = pdf_analysis
+cores = 4
+bands = galex.FUV, sdss.gp, sdss.rp
+[sed_modules_params]
+  [[redshifting]]
+    redshift = 0.05
+"""
+
+
+def test_run_cigale_fails_cleanly_when_pcigale_missing(capsys: pytest.CaptureFixture[str]) -> None:
+    mod = _load_worker()
+    with mock.patch.dict(sys.modules, {"pcigale": None}):
+        with pytest.raises(SystemExit) as exc:
+            mod.run_cigale({"pcigale_ini": SAMPLE_INI, "redshift": 0.1})
+    assert exc.value.code == 2
+    out = json.loads(capsys.readouterr().out.strip())
+    assert out["ok"] is False
+    assert out["toolkit"] == "cigale"
+    assert out["engine_mode"] == "analytical_preview"
+    assert "pcigale" in out["error"].lower()
+
+
+def test_run_cigale_fails_when_ini_missing(capsys: pytest.CaptureFixture[str]) -> None:
+    mod = _load_worker()
+    fake_pcigale = types.ModuleType("pcigale")
+    fake_pcigale.__version__ = "2022.1"
+    with mock.patch.dict(sys.modules, {"pcigale": fake_pcigale}):
+        with pytest.raises(SystemExit) as exc:
+            mod.run_cigale({"pcigale_ini": "   ", "redshift": 0.1})
+    assert exc.value.code == 2
+    out = json.loads(capsys.readouterr().out.strip())
+    assert out["ok"] is False
+    assert out["engine_mode"] == "analytical_preview"
+
+
+def test_run_cigale_fails_when_pcigale_check_exits_nonzero(capsys: pytest.CaptureFixture[str]) -> None:
+    mod = _load_worker()
+    fake_pcigale = types.ModuleType("pcigale")
+    fake_pcigale.__version__ = "2022.1"
+
+    def fake_run(cmd, cwd, capture_output, text, timeout, check):
+        assert cmd[-2:] == ["pcigale", "check"]
+        return subprocess.CompletedProcess(cmd, 2, stdout="", stderr="invalid module parameter")
+
+    with (
+        mock.patch.dict(sys.modules, {"pcigale": fake_pcigale}),
+        mock.patch.object(mod.subprocess, "run", side_effect=fake_run),
+    ):
+        with pytest.raises(SystemExit) as exc:
+            mod.run_cigale({"pcigale_ini": SAMPLE_INI, "redshift": 0.2})
+    assert exc.value.code == 2
+    out = json.loads(capsys.readouterr().out.strip())
+    assert out["ok"] is False
+    assert out["engine_mode"] == "analytical_preview"
+    assert "invalid module parameter" in out["error"]
+
+
+def test_run_cigale_fails_when_pcigale_run_exits_nonzero(capsys: pytest.CaptureFixture[str]) -> None:
+    mod = _load_worker()
+    fake_pcigale = types.ModuleType("pcigale")
+    fake_pcigale.__version__ = "2022.1"
+
+    calls: list[list[str]] = []
+
+    def fake_run(cmd, cwd, capture_output, text, timeout, check):
+        calls.append(cmd)
+        if cmd[-1] == "check":
+            return subprocess.CompletedProcess(cmd, 0, stdout="check ok", stderr="")
+        return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="database missing")
+
+    with (
+        mock.patch.dict(sys.modules, {"pcigale": fake_pcigale}),
+        mock.patch.object(mod.subprocess, "run", side_effect=fake_run),
+    ):
+        with pytest.raises(SystemExit) as exc:
+            mod.run_cigale({"pcigale_ini": SAMPLE_INI, "redshift": 0.2})
+    assert exc.value.code == 2
+    assert len(calls) == 2
+    out = json.loads(capsys.readouterr().out.strip())
+    assert out["ok"] is False
+    assert out["engine_mode"] == "analytical_preview"
+    assert "database missing" in out["error"]
+
+
+def test_run_cigale_writes_observations_for_uploaded_rows_and_runs_both_steps() -> None:
+    mod = _load_worker()
+    fake_pcigale = types.ModuleType("pcigale")
+    fake_pcigale.__version__ = "2022.1"
+
+    captured: dict[str, object] = {}
+
+    def fake_run(cmd, cwd, capture_output, text, timeout, check):
+        if cmd[-1] == "check":
+            captured["ini"] = (Path(cwd) / "pcigale.ini").read_text(encoding="utf-8")
+            obs_file = Path(cwd) / "observations.txt"
+            captured["obs_exists"] = obs_file.is_file()
+            captured["obs_text"] = obs_file.read_text(encoding="utf-8") if obs_file.is_file() else ""
+            return subprocess.CompletedProcess(cmd, 0, stdout="check ok", stderr="")
+        os.makedirs(Path(cwd) / "out", exist_ok=True)
+        return subprocess.CompletedProcess(cmd, 0, stdout="run ok", stderr="")
+
+    with (
+        mock.patch.dict(sys.modules, {"pcigale": fake_pcigale}),
+        mock.patch.object(mod.subprocess, "run", side_effect=fake_run),
+    ):
+        res = mod.run_cigale(
+            {
+                "pcigale_ini": SAMPLE_INI,
+                "redshift": 0.35,
+                "uploaded_rows": [
+                    {"band": "sdss.gp", "f_nu_mjy": 1.25, "f_nu_err_mjy": 0.12},
+                    {"band": "sdss.rp", "f_nu_mjy": 2.40, "f_nu_err_mjy": 0.20},
+                ],
+            }
+        )
+
+    assert res["ok"] is True
+    assert res["toolkit"] == "cigale"
+    assert res["engine_mode"] == "upstream"
+    assert res["version"] == "2022.1"
+    assert res["summary"]["analysis_method"] == "pdf_analysis"
+    assert res["summary"]["observations_written"] is True
+    assert res["summary"]["uploaded_row_count"] == 2
+    assert captured["obs_exists"] is True
+    obs_text = str(captured["obs_text"])
+    assert "sdss.gp" in obs_text and "sdss.gp_err" in obs_text
+    assert "0.350000" in obs_text
+    ini_text = str(captured["ini"])
+    assert "data_file = observations.txt" in ini_text
+    assert "analysis_method = pdf_analysis" in ini_text
+    assert "cores = 1" in ini_text
+
+
+def test_run_cigale_switches_to_savefluxes_when_no_uploaded_rows() -> None:
+    mod = _load_worker()
+    fake_pcigale = types.ModuleType("pcigale")
+    fake_pcigale.__version__ = "2022.1"
+
+    captured_ini = ""
+
+    def fake_run(cmd, cwd, capture_output, text, timeout, check):
+        nonlocal captured_ini
+        if cmd[-1] == "check":
+            captured_ini = (Path(cwd) / "pcigale.ini").read_text(encoding="utf-8")
+            assert not (Path(cwd) / "observations.txt").exists()
+        return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
+
+    with (
+        mock.patch.dict(sys.modules, {"pcigale": fake_pcigale}),
+        mock.patch.object(mod.subprocess, "run", side_effect=fake_run),
+    ):
+        res = mod.run_cigale({"pcigale_ini": SAMPLE_INI, "redshift": 0.15, "uploaded_rows": []})
+
+    assert res["ok"] is True
+    assert res["summary"]["analysis_method"] == "savefluxes"
+    assert res["summary"]["observations_written"] is False
+    assert "analysis_method = savefluxes" in captured_ini
+    assert "data_file =" in captured_ini
+    assert "cores = 1" in captured_ini

@@ -25,6 +25,7 @@ import importlib.util
 import io
 import json
 import math
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -305,9 +306,87 @@ def inspect_file(path: Path, filename: str, max_rows: int = MAX_PREVIEW_ROWS) ->
     return info
 
 
+def _tokenize_col(name: str) -> list[str]:
+    return [tok for tok in re.split(r"[^a-z0-9]+", name.lower()) if tok]
+
+
+def _pick_xy_columns(cols: list[str]) -> tuple[str | None, str | None, str | None]:
+    """Select (x, y, yerr) columns using exact/token-boundary matches before multi-char
+    substrings, never reusing an already-picked column index."""
+    if not cols:
+        return None, None, None
+    lower = [c.lower().strip() for c in cols]
+    tokens = [_tokenize_col(c) for c in cols]
+    used: set[int] = set()
+
+    def pick(candidates: tuple[str, ...], fallback_idx: int | None) -> str | None:
+        # Tier 1: exact column name match
+        for cand in candidates:
+            for i, name in enumerate(lower):
+                if i not in used and name == cand:
+                    used.add(i)
+                    return cols[i]
+        # Tier 2: token-boundary match (e.g. "v" in "v_circ", "err" in "flux_err")
+        for cand in candidates:
+            for i, toks in enumerate(tokens):
+                if i not in used and cand in toks:
+                    used.add(i)
+                    return cols[i]
+        # Tier 3: multi-character substring match only (never single-letter substrings)
+        for cand in candidates:
+            if len(cand) < 3:
+                continue
+            for i, name in enumerate(lower):
+                if i not in used and cand in name:
+                    used.add(i)
+                    return cols[i]
+        if fallback_idx is not None:
+            if fallback_idx < len(cols) and fallback_idx not in used:
+                used.add(fallback_idx)
+                return cols[fallback_idx]
+            for i in range(len(cols)):
+                if i not in used:
+                    used.add(i)
+                    return cols[i]
+        return None
+
+    x_col = pick(
+        ("x", "time", "t", "phase", "radius", "r", "kpc", "wavelength", "wave", "lambda", "lam", "mag", "m_r", "logm"),
+        0,
+    )
+    y_col = pick(
+        ("y", "rv", "v_circ", "vcirc", "vel", "v", "flux", "phi", "log_phi", "val"),
+        1,
+    )
+    e_col = pick(
+        ("yerr", "y_err", "err", "sigma", "unc", "e_y", "e_flux", "e_rv", "e_v"),
+        2 if len(cols) >= 3 else None,
+    )
+    return x_col, y_col, e_col
+
+
+def _build_xy_vectors(
+    xs_raw: list[Any], ys_raw: list[Any], es_raw: list[Any] | None
+) -> tuple[list[float], list[float], list[float]]:
+    out_x: list[float] = []
+    out_y: list[float] = []
+    out_e: list[float] = []
+    n = min(len(xs_raw), len(ys_raw), MAX_FIT_POINTS)
+    for idx in range(n):
+        x = _safe_float(xs_raw[idx])
+        y = _safe_float(ys_raw[idx])
+        e = _safe_float(es_raw[idx]) if (es_raw is not None and idx < len(es_raw)) else None
+        if x is not None and y is not None:
+            out_x.append(x)
+            out_y.append(y)
+            out_e.append(abs(e) if (e is not None and abs(e) > 0) else max(0.05 * abs(y), 1e-3))
+    return out_x, out_y, out_e
+
+
 def _load_xy_table(path: Path, filename: str) -> tuple[list[float], list[float], list[float], list[str]]:
-    """Load (x, y, yerr) numeric vectors from CSV/TSV/ASCII/ECSV/FITS."""
+    """Load (x, y, yerr) numeric vectors from CSV/TSV/ASCII/ECSV/FITS/HDF5/JSON."""
     ext = Path(filename).suffix.lower()
+
     if ext in (".fits", ".fit") and importlib.util.find_spec("astropy") is not None:
         from astropy.io import fits  # type: ignore
 
@@ -316,19 +395,100 @@ def _load_xy_table(path: Path, filename: str) -> tuple[list[float], list[float],
                 if getattr(hdu, "data", None) is not None and hasattr(hdu, "columns") and hdu.columns is not None:
                     cols = [c.name for c in hdu.columns]
                     if len(cols) >= 2:
-                        xs = [_safe_float(v) for v in hdu.data[cols[0]][:MAX_FIT_POINTS]]
-                        ys = [_safe_float(v) for v in hdu.data[cols[1]][:MAX_FIT_POINTS]]
-                        if len(cols) >= 3:
-                            es = [_safe_float(v) for v in hdu.data[cols[2]][:MAX_FIT_POINTS]]
-                        else:
-                            es = [None] * len(xs)
-                        out_x, out_y, out_e = [], [], []
-                        for x, y, e in zip(xs, ys, es):
-                            if x is not None and y is not None:
-                                out_x.append(x)
-                                out_y.append(y)
-                                out_e.append(abs(e) if (e is not None and abs(e) > 0) else max(0.05 * abs(y), 1e-3))
-                        return out_x, out_y, out_e, cols[:3]
+                        x_col, y_col, e_col = _pick_xy_columns(cols)
+                        if x_col and y_col:
+                            xs_raw = list(hdu.data[x_col][:MAX_FIT_POINTS])
+                            ys_raw = list(hdu.data[y_col][:MAX_FIT_POINTS])
+                            es_raw = list(hdu.data[e_col][:MAX_FIT_POINTS]) if e_col else None
+                            out_x, out_y, out_e = _build_xy_vectors(xs_raw, ys_raw, es_raw)
+                            used = [c for c in (x_col, y_col, e_col) if c]
+                            return out_x, out_y, out_e, used
+        return [], [], [], []
+
+    if ext in (".hdf5", ".h5"):
+        if importlib.util.find_spec("h5py") is None:
+            return [], [], [], []
+        try:
+            import h5py  # type: ignore
+
+            with h5py.File(path, "r") as f:
+                containers: list[Any] = [f]
+                for key in list(f.keys())[:32]:
+                    obj = f[key]
+                    if isinstance(obj, h5py.Group):
+                        containers.append(obj)
+                for container in containers:
+                    ds_1d: dict[str, Any] = {}
+                    for key in list(container.keys())[:64]:
+                        item = container[key]
+                        if (
+                            isinstance(item, h5py.Dataset)
+                            and len(item.shape) == 1
+                            and item.shape[0] >= 4
+                            and item.dtype.kind in ("i", "u", "f")
+                        ):
+                            ds_1d[str(key)] = item
+                    if len(ds_1d) >= 2:
+                        cols = list(ds_1d.keys())
+                        x_col, y_col, e_col = _pick_xy_columns(cols)
+                        if x_col and y_col:
+                            xs_raw = ds_1d[x_col][:MAX_FIT_POINTS].tolist()
+                            ys_raw = ds_1d[y_col][:MAX_FIT_POINTS].tolist()
+                            es_raw = ds_1d[e_col][:MAX_FIT_POINTS].tolist() if e_col else None
+                            out_x, out_y, out_e = _build_xy_vectors(xs_raw, ys_raw, es_raw)
+                            used = [c for c in (x_col, y_col, e_col) if c]
+                            return out_x, out_y, out_e, used
+        except Exception:
+            return [], [], [], []
+        return [], [], [], []
+
+    if ext == ".json":
+        try:
+            obj = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            return [], [], [], []
+        if isinstance(obj, dict):
+            vec_cols = [
+                k for k, v in obj.items()
+                if isinstance(v, list) and len(v) >= 4
+            ]
+            if len(vec_cols) >= 2:
+                x_col, y_col, e_col = _pick_xy_columns(vec_cols)
+                if x_col and y_col:
+                    out_x, out_y, out_e = _build_xy_vectors(
+                        obj[x_col], obj[y_col], obj[e_col] if e_col else None
+                    )
+                    used = [c for c in (x_col, y_col, e_col) if c]
+                    return out_x, out_y, out_e, used
+        elif isinstance(obj, list) and len(obj) >= 4:
+            if isinstance(obj[0], dict):
+                cols = list(obj[0].keys())
+                if len(cols) >= 2:
+                    x_col, y_col, e_col = _pick_xy_columns(cols)
+                    if x_col and y_col:
+                        xs_raw = [r.get(x_col) for r in obj[:MAX_FIT_POINTS] if isinstance(r, dict)]
+                        ys_raw = [r.get(y_col) for r in obj[:MAX_FIT_POINTS] if isinstance(r, dict)]
+                        es_raw = (
+                            [r.get(e_col) for r in obj[:MAX_FIT_POINTS] if isinstance(r, dict)]
+                            if e_col
+                            else None
+                        )
+                        out_x, out_y, out_e = _build_xy_vectors(xs_raw, ys_raw, es_raw)
+                        used = [c for c in (x_col, y_col, e_col) if c]
+                        return out_x, out_y, out_e, used
+            elif isinstance(obj[0], (list, tuple)) and len(obj[0]) >= 2:
+                xs_raw = [r[0] for r in obj[:MAX_FIT_POINTS] if isinstance(r, (list, tuple)) and len(r) >= 2]
+                ys_raw = [r[1] for r in obj[:MAX_FIT_POINTS] if isinstance(r, (list, tuple)) and len(r) >= 2]
+                has_e = all(isinstance(r, (list, tuple)) and len(r) >= 3 for r in obj[:min(len(obj), 8)])
+                es_raw = (
+                    [r[2] for r in obj[:MAX_FIT_POINTS] if isinstance(r, (list, tuple)) and len(r) >= 3]
+                    if has_e
+                    else None
+                )
+                out_x, out_y, out_e = _build_xy_vectors(xs_raw, ys_raw, es_raw)
+                used = ["col_0", "col_1", "col_2"] if has_e else ["col_0", "col_1"]
+                return out_x, out_y, out_e, used
+        return [], [], [], []
 
     info = _inspect_tabular_text(path, max_rows=MAX_FIT_POINTS)
     cols = info["columns"]
@@ -336,30 +496,139 @@ def _load_xy_table(path: Path, filename: str) -> tuple[list[float], list[float],
     if len(cols) < 2 or not rows:
         return [], [], [], cols
 
-    # Prefer named x/y/yerr columns when present
-    lower = [c.lower() for c in cols]
-    def pick(candidates: tuple[str, ...], fallback_idx: int) -> str | None:
-        for cand in candidates:
-            for i, name in enumerate(lower):
-                if name == cand or cand in name:
-                    return cols[i]
-        return cols[fallback_idx] if fallback_idx < len(cols) else None
+    x_col, y_col, e_col = _pick_xy_columns(cols)
+    if not x_col or not y_col:
+        return [], [], [], cols
 
-    x_col = pick(("x", "time", "t", "r", "radius", "wave", "mag", "logm"), 0)
-    y_col = pick(("y", "rv", "vel", "v", "flux", "phi", "val"), 1)
-    e_col = pick(("yerr", "err", "sigma", "unc", "e_"), 2)
-
-    out_x, out_y, out_e = [], [], []
-    for r in rows:
-        x = _safe_float(r.get(x_col or ""))
-        y = _safe_float(r.get(y_col or ""))
-        e = _safe_float(r.get(e_col or "")) if e_col else None
-        if x is not None and y is not None:
-            out_x.append(x)
-            out_y.append(y)
-            out_e.append(abs(e) if (e is not None and abs(e) > 0) else max(0.05 * abs(y), 1e-3))
+    xs_raw = [r.get(x_col) for r in rows]
+    ys_raw = [r.get(y_col) for r in rows]
+    es_raw = [r.get(e_col) for r in rows] if e_col else None
+    out_x, out_y, out_e = _build_xy_vectors(xs_raw, ys_raw, es_raw)
     used = [c for c in (x_col, y_col, e_col) if c]
     return out_x, out_y, out_e, used
+
+
+_ASTRO_MODEL_SPECS: dict[str, dict[str, Any]] = {
+    "exoplanet_rv": {
+        "param_names": ["k_amp", "period_d", "phase_rad"],
+        "param_symbols": ["K", "P", "phi0"],
+        "param_units": ["m/s", "d", "rad"],
+        "bounds": [(10.0, 140.0), (3.4, 5.2), (0.1, 2.6)],
+        "truth": [56.5, 4.23, 1.15],
+        "x_range": (0.2, 16.5),
+        "base_sigma": 9.5,
+        "default_n_data": 24,
+        "columns": ["time_d", "rv_ms", "rv_err_ms"],
+    },
+    "galaxy_rotation": {
+        "param_names": ["log10_m200", "c200", "v_disk"],
+        "param_symbols": ["log M200", "c200", "v_disk"],
+        "param_units": ["Msun", "", "km/s"],
+        "bounds": [(10.8, 12.8), (4.5, 18.5), (60.0, 210.0)],
+        "truth": [11.85, 10.5, 135.0],
+        "x_range": (1.0, 28.0),
+        "base_sigma": 11.5,
+        "default_n_data": 22,
+        "columns": ["r_kpc", "v_circ_kms", "v_err_kms"],
+    },
+    "schechter_lf": {
+        "param_names": ["log10_phi_star", "m_star", "alpha"],
+        "param_symbols": ["log phi*", "M*", "alpha"],
+        "param_units": ["Mpc^-3", "mag", ""],
+        "bounds": [(-3.5, -1.6), (-22.0, -19.8), (-1.75, -0.65)],
+        "truth": [-2.55, -20.85, -1.25],
+        "x_range": (-22.6, -17.2),
+        "base_sigma": 0.16,
+        "default_n_data": 20,
+        "columns": ["M_r_mag", "log10_phi", "log10_phi_err"],
+    },
+    "powerlaw_sed": {
+        "param_names": ["alpha_pl", "t_dust_k", "log10_a_dust"],
+        "param_symbols": ["alpha_PL", "T_dust", "log A_dust"],
+        "param_units": ["", "K", ""],
+        "bounds": [(-2.0, 0.2), (18.0, 58.0), (-0.8, 1.6)],
+        "truth": [-0.85, 34.0, 0.45],
+        "x_range": (-0.5, 2.5),
+        "base_sigma": 0.14,
+        "default_n_data": 24,
+        "columns": ["log10_lambda_um", "log10_nuFnu", "log10_nuFnu_err"],
+    },
+}
+
+
+def _normalize_astro_model(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    key = raw.strip().lower().replace("-", "_")
+    aliases = {
+        "exoplanet_rv": "exoplanet_rv",
+        "rv": "exoplanet_rv",
+        "kepler": "exoplanet_rv",
+        "galaxy_rotation": "galaxy_rotation",
+        "rotation_curve": "galaxy_rotation",
+        "nfw_rotation": "galaxy_rotation",
+        "schechter_lf": "schechter_lf",
+        "schechter": "schechter_lf",
+        "luminosity_function": "schechter_lf",
+        "powerlaw_sed": "powerlaw_sed",
+        "sed": "powerlaw_sed",
+        "power_law_sed": "powerlaw_sed",
+    }
+    return aliases.get(key)
+
+
+def _eval_astro_model(model: str, x: Any, theta: Any) -> Any:
+    import numpy as np  # type: ignore
+
+    if model == "exoplanet_rv":
+        k_amp, period, phase = float(theta[0]), max(float(theta[1]), 0.2), float(theta[2])
+        return k_amp * np.sin(2.0 * np.pi * x / period + phase)
+    if model == "galaxy_rotation":
+        r_kpc = np.maximum(x, 0.2)
+        m200 = 10.0 ** float(theta[0])
+        c200 = max(float(theta[1]), 1.0)
+        v_disk = max(float(theta[2]), 0.0)
+        g_const = 4.30091727003628e-6
+        rho_crit = 125.9219022645529
+        r200 = max((3.0 * m200 / (4.0 * np.pi * 200.0 * rho_crit)) ** (1.0 / 3.0), 1.0)
+        u = np.maximum(r_kpc / r200, 1e-4)
+        cu = c200 * u
+        f_c = max(math.log(1.0 + c200) - c200 / (1.0 + c200), 1e-9)
+        f_cu = np.log1p(cu) - cu / (1.0 + cu)
+        v_nfw_sq = np.maximum((g_const * m200 / r_kpc) * (f_cu / f_c), 0.0)
+        y = r_kpc / 3.2
+        s = np.sqrt(1.0 + 0.55 * y * y)
+        disk_shape = (y / (s * np.sqrt(s))) * 1.48
+        return np.sqrt(v_nfw_sq + (v_disk * disk_shape) ** 2)
+    if model == "schechter_lf":
+        log_phi_star, m_star, alpha = float(theta[0]), float(theta[1]), float(theta[2])
+        dm = 0.4 * (m_star - x)
+        l_ratio = np.power(10.0, np.clip(dm, -6.0, 2.5))
+        return math.log10(0.4 * math.log(10.0)) + log_phi_star + dm * (alpha + 1.0) - l_ratio / math.log(10.0)
+    if model == "powerlaw_sed":
+        alpha_pl = float(theta[0])
+        t_dust = max(float(theta[1]), 5.0)
+        log_a_dust = float(theta[2])
+        lam_um = np.power(10.0, x)
+        pl = 1.2 * np.power(lam_um, alpha_pl)
+        exponent = np.clip(14387.76877 / (lam_um * t_dust), 1e-3, 180.0)
+        bb = np.power(100.0 / lam_um, 4.8) / np.maximum(np.expm1(exponent), 1e-30)
+        dust = (10.0 ** log_a_dust) * 0.85 * bb
+        return np.log10(np.maximum(pl + dust, 1e-12))
+    raise ValueError(f"Unknown astrophysical model: {model}")
+
+
+def _weighted_quantiles_16_50_84(samples_1d: Any, weights: Any) -> list[float]:
+    import numpy as np  # type: ignore
+
+    order = np.argsort(samples_1d)
+    vals = samples_1d[order]
+    w = np.maximum(weights[order], 0.0)
+    total = float(np.sum(w))
+    if total <= 0.0 or not math.isfinite(total):
+        return np.percentile(samples_1d, [16, 50, 84]).tolist()
+    cdf = np.cumsum(w) / total
+    return [float(np.interp(q, cdf, vals)) for q in (0.16, 0.50, 0.84)]
 
 
 def run_emcee_dynesty(file_path: Path | None, filename: str | None, params: dict[str, Any]) -> dict[str, Any]:
@@ -378,31 +647,6 @@ def run_emcee_dynesty(file_path: Path | None, filename: str | None, params: dict
 
     import numpy as np  # type: ignore
 
-    if file_path is not None and filename:
-        xs, ys, es, used_cols = _load_xy_table(file_path, filename)
-        if len(xs) < 4:
-            return {
-                "engine_mode": "analytical_preview",
-                "upstream_available": True,
-                "env_group": "cgm",
-                "packages": probe["packages"],
-                "warnings": [f"Uploaded file '{filename}' has fewer than 4 valid numeric (x, y) rows."],
-                "result": None,
-            }
-        x = np.asarray(xs, dtype=float)
-        y = np.asarray(ys, dtype=float)
-        yerr = np.asarray(es, dtype=float)
-        data_source = f"uploaded:{filename}"
-    else:
-        return {
-            "engine_mode": "analytical_preview",
-            "upstream_available": True,
-            "env_group": "cgm",
-            "packages": probe["packages"],
-            "warnings": ["Upload a CSV/TSV/FITS dataset to run upstream emcee/dynesty on user data."],
-            "result": None,
-        }
-
     seed = int(params.get("seed", 42))
     rng = np.random.default_rng(seed)
     n_walkers = max(12, min(64, int(params.get("n_walkers", 24))))
@@ -410,52 +654,137 @@ def run_emcee_dynesty(file_path: Path | None, filename: str | None, params: dict
         n_walkers += 1
     n_steps = max(80, min(600, int(params.get("n_steps", 200))))
     burn_frac = max(0.1, min(0.6, float(params.get("burn_in_frac", 0.3))))
+    stretch_a = max(1.1, min(4.0, float(params.get("stretch_a", 2.0))))
+    dynamic_nested = bool(params.get("dynamic_nested", False))
 
-    # Fit a general linear model y = m * x + b + jitter_logf on user (x, y, yerr)
-    # using real upstream emcee and/or dynesty
-    w = 1.0 / np.maximum(yerr, 1e-6) ** 2
-    x_mean = float(np.sum(w * x) / np.sum(w))
-    y_mean = float(np.sum(w * y) / np.sum(w))
-    denom = float(np.sum(w * (x - x_mean) ** 2))
-    m0 = float(np.sum(w * (x - x_mean) * (y - y_mean)) / denom) if denom > 0 else 0.0
-    b0 = y_mean - m0 * x_mean
-    scale_m = max(abs(m0) * 5.0, float(np.ptp(y) / max(np.ptp(x), 1e-6)) * 3.0, 1.0)
-    scale_b = max(abs(b0) * 5.0, float(np.std(y)) * 5.0, 1.0)
+    requested_model = _normalize_astro_model(params.get("model") or params.get("preset"))
+
+    if file_path is not None and filename:
+        xs, ys, es, used_cols = _load_xy_table(file_path, filename)
+        if len(xs) < 4:
+            ext = Path(filename).suffix.lower()
+            hint = ""
+            if ext in (".hdf5", ".h5"):
+                hint = " Ensure the HDF5 file contains at least two matching 1D numeric datasets (and h5py is installed)."
+            elif ext == ".json":
+                hint = " Ensure the JSON file is a dict of numeric arrays or list of numeric rows."
+            return {
+                "engine_mode": "analytical_preview",
+                "upstream_available": True,
+                "env_group": "cgm",
+                "packages": probe["packages"],
+                "warnings": [
+                    f"Uploaded file '{filename}' has fewer than 4 valid numeric (x, y) rows.{hint}"
+                ],
+                "result": None,
+            }
+        x = np.asarray(xs, dtype=float)
+        y = np.asarray(ys, dtype=float)
+        yerr = np.asarray(es, dtype=float)
+        data_source = f"uploaded:{filename}"
+        active_model = requested_model if requested_model is not None else "linear_y_eq_mx_plus_b"
+    else:
+        active_model = requested_model or "exoplanet_rv"
+        spec = _ASTRO_MODEL_SPECS[active_model]
+        n_data = max(8, min(120, int(params.get("n_data", spec["default_n_data"]))))
+        noise_scale = max(0.1, min(5.0, float(params.get("noise_scale", 1.0))))
+        x_min, x_max = spec["x_range"]
+        x = np.linspace(x_min, x_max, n_data)
+        y_true = _eval_astro_model(active_model, x, spec["truth"])
+        yerr = np.maximum(spec["base_sigma"] * noise_scale * (0.85 + 0.30 * rng.uniform(size=n_data)), 1e-4)
+        y = y_true + yerr * rng.normal(size=n_data)
+        used_cols = list(spec["columns"])
+        data_source = f"preset:{active_model}"
+
+    # Gaussian log-normalization term (required for unbiased dynesty logZ evidence)
+    log_norm_sum = -0.5 * float(np.sum(np.log(2.0 * np.pi * yerr ** 2)))
+
+    if active_model in _ASTRO_MODEL_SPECS:
+        spec = _ASTRO_MODEL_SPECS[active_model]
+        param_names: list[str] = list(spec["param_names"])
+        param_symbols: list[str] = list(spec["param_symbols"])
+        param_units: list[str] = list(spec["param_units"])
+        bounds: list[tuple[float, float]] = list(spec["bounds"])
+        ndim = len(param_names)
+        center = np.asarray(spec["truth"], dtype=float)
+        half_span = np.asarray([(hi - lo) * 0.5 for lo, hi in bounds], dtype=float)
+
+        def eval_model_vec(theta: Any) -> Any:
+            return _eval_astro_model(active_model, x, theta)
+    else:
+        param_names = ["slope_m", "intercept_b"]
+        param_symbols = ["m", "b"]
+        param_units = ["", ""]
+        w = 1.0 / np.maximum(yerr, 1e-6) ** 2
+        x_mean = float(np.sum(w * x) / np.sum(w))
+        y_mean = float(np.sum(w * y) / np.sum(w))
+        denom = float(np.sum(w * (x - x_mean) ** 2))
+        m0 = float(np.sum(w * (x - x_mean) * (y - y_mean)) / denom) if denom > 0 else 0.0
+        b0 = y_mean - m0 * x_mean
+        scale_m = max(abs(m0) * 5.0, float(np.ptp(y) / max(np.ptp(x), 1e-6)) * 3.0, 1.0)
+        scale_b = max(abs(b0) * 5.0, float(np.std(y)) * 5.0, 1.0)
+        bounds = [(m0 - scale_m, m0 + scale_m), (b0 - scale_b, b0 + scale_b)]
+        ndim = 2
+        center = np.asarray([m0, b0], dtype=float)
+        half_span = np.asarray([scale_m, scale_b], dtype=float)
+
+        def eval_model_vec(theta: Any) -> Any:
+            return float(theta[0]) * x + float(theta[1])
+
+    def log_likelihood(theta: Any) -> float:
+        model_y = eval_model_vec(theta)
+        if not np.all(np.isfinite(model_y)):
+            return -np.inf
+        chi2 = float(np.sum(((y - model_y) / yerr) ** 2))
+        return log_norm_sum - 0.5 * chi2
 
     def log_prob(theta: Any) -> float:
-        m, b = float(theta[0]), float(theta[1])
-        if abs(m - m0) > scale_m or abs(b - b0) > scale_b:
-            return -np.inf
-        model = m * x + b
-        return -0.5 * float(np.sum(((y - model) / yerr) ** 2))
+        for i, (lo, hi) in enumerate(bounds):
+            val = float(theta[i])
+            if not math.isfinite(val) or val < lo or val > hi:
+                return -np.inf
+        return log_likelihood(theta)
 
     result: dict[str, Any] = {
         "data_source": data_source,
         "columns_used": used_cols,
         "n_points": int(len(x)),
-        "model": "linear_y_eq_mx_plus_b",
-        "param_names": ["slope_m", "intercept_b"],
+        "model": active_model,
+        "param_names": param_names,
+        "param_symbols": param_symbols,
+        "param_units": param_units,
     }
+
+    best_theta = center.copy()
 
     if has_emcee:
         import emcee  # type: ignore
 
-        p0 = np.column_stack([
-            m0 + rng.normal(0.0, max(scale_m * 1e-3, 1e-4), size=n_walkers),
-            b0 + rng.normal(0.0, max(scale_b * 1e-3, 1e-4), size=n_walkers),
-        ])
-        sampler = emcee.EnsembleSampler(n_walkers, 2, log_prob)
+        p0 = np.empty((n_walkers, ndim), dtype=float)
+        for d, (lo, hi) in enumerate(bounds):
+            jitter = max(half_span[d] * 1e-2, 1e-4)
+            p0[:, d] = np.clip(center[d] + rng.normal(0.0, jitter, size=n_walkers), lo + 1e-6, hi - 1e-6)
+        sampler = emcee.EnsembleSampler(
+            n_walkers,
+            ndim,
+            log_prob,
+            moves=emcee.moves.StretchMove(a=stretch_a),
+        )
         sampler.run_mcmc(p0, n_steps, progress=False)
         burn = int(n_steps * burn_frac)
         flat = sampler.get_chain(discard=burn, flat=True)
-        q_m = np.percentile(flat[:, 0], [16, 50, 84]).tolist()
-        q_b = np.percentile(flat[:, 1], [16, 50, 84]).tolist()
+        quantiles = {
+            pname: np.percentile(flat[:, idx], [16, 50, 84]).tolist()
+            for idx, pname in enumerate(param_names)
+        }
+        best_theta = np.asarray([quantiles[pname][1] for pname in param_names], dtype=float)
         result["emcee"] = {
             "version": next((p["version"] for p in probe["packages"] if p["name"] == "emcee"), None),
             "n_walkers": n_walkers,
             "n_steps": n_steps,
+            "stretch_a": stretch_a,
             "mean_acceptance_fraction": float(np.mean(sampler.acceptance_fraction)),
-            "quantiles": {"slope_m": q_m, "intercept_b": q_b},
+            "quantiles": quantiles,
             "n_samples": int(flat.shape[0]),
         }
 
@@ -466,23 +795,60 @@ def run_emcee_dynesty(file_path: Path | None, filename: str | None, params: dict
         dlogz = max(0.05, min(2.0, float(params.get("dlogz_tol", 0.25))))
 
         def prior_transform(u: Any) -> Any:
-            return np.array([
-                m0 + (2.0 * u[0] - 1.0) * scale_m,
-                b0 + (2.0 * u[1] - 1.0) * scale_b,
-            ])
+            return np.array([lo + u[i] * (hi - lo) for i, (lo, hi) in enumerate(bounds)], dtype=float)
 
-        dsampler = dynesty.NestedSampler(
-            log_prob, prior_transform, ndim=2, nlive=n_live, rstate=rng
-        )
-        dsampler.run_nested(dlogz=dlogz, print_progress=False)
+        if dynamic_nested:
+            dsampler = dynesty.DynamicNestedSampler(
+                log_likelihood, prior_transform, ndim=ndim, rstate=rng
+            )
+            dsampler.run_nested(nlive_init=n_live, dlogz_init=dlogz, print_progress=False)
+        else:
+            dsampler = dynesty.NestedSampler(
+                log_likelihood, prior_transform, ndim=ndim, nlive=n_live, rstate=rng
+            )
+            dsampler.run_nested(dlogz=dlogz, print_progress=False)
         dres = dsampler.results
+        try:
+            weights = dres.importance_weights()
+        except Exception:
+            weights = np.exp(dres.logwt - dres.logz[-1])
+        d_quantiles = {
+            pname: _weighted_quantiles_16_50_84(dres.samples[:, idx], weights)
+            for idx, pname in enumerate(param_names)
+        }
+        if not has_emcee:
+            best_theta = np.asarray([d_quantiles[pname][1] for pname in param_names], dtype=float)
         result["dynesty"] = {
             "version": next((p["version"] for p in probe["packages"] if p["name"] == "dynesty"), None),
             "n_live": n_live,
+            "dynamic_nested": dynamic_nested,
             "logz": float(dres.logz[-1]),
             "logzerr": float(dres.logzerr[-1]),
             "n_iter": int(dres.niter),
+            "quantiles": d_quantiles,
         }
+
+    # Compute reduced chi-squared and predictive curve from upstream median parameters
+    y_pred_data = eval_model_vec(best_theta)
+    dof = max(1, int(len(x)) - ndim)
+    reduced_chi2 = float(np.sum(((y - y_pred_data) / yerr) ** 2)) / float(dof)
+    result["reduced_chi2"] = reduced_chi2
+
+    # Compact data & predictive series for UI model-fit plotting
+    stride = max(1, len(x) // 200)
+    result["data"] = [
+        {"x": float(x[i]), "y_obs": float(y[i]), "y_err": float(yerr[i])}
+        for i in range(0, len(x), stride)
+    ]
+    x_grid = np.linspace(float(np.min(x)), float(np.max(x)), 64)
+    if active_model in _ASTRO_MODEL_SPECS:
+        y_grid = _eval_astro_model(active_model, x_grid, best_theta)
+    else:
+        y_grid = float(best_theta[0]) * x_grid + float(best_theta[1])
+    result["predictive"] = [
+        {"x": float(x_grid[i]), "y_median": float(y_grid[i])}
+        for i in range(len(x_grid))
+    ]
 
     return {
         "engine_mode": "upstream",
