@@ -232,13 +232,13 @@ impl DtbIonId {
                 lambda_blue_ang: 1548.2040, // Morton (2003, ApJS 149, 205) Table 2
                 f_osc_blue: 0.1899,
                 gamma_blue_s: 2.643e8,
-                lambda_red_ang: 1550.7785,
+                lambda_red_ang: 1550.7810,
                 f_osc_red: 0.09475,
                 gamma_red_s: 2.628e8,
                 atomic_mass_amu: 12.011,
                 is_resonant_doublet: true,
                 fluorescent_label: None,
-                doublet_sep_kms: 498.52,
+                doublet_sep_kms: 499.01,
                 survey_ref: "HST/COS CLASSY & Heckman+15",
             },
             Self::OVI => DtbIonSpec {

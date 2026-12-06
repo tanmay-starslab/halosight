@@ -1661,6 +1661,48 @@
     pointer-events: none;
     display: none;
   }
+  #v3d-splat-boundary-badge {
+    position: absolute;
+    left: 68px;
+    bottom: 52px;
+    z-index: 11;
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    max-width: min(380px, calc(100% - 140px));
+    height: 24px;
+    padding: 0 10px;
+    border-radius: 999px;
+    background: var(--cgs-glass-bg-strong);
+    backdrop-filter: blur(16px) saturate(150%);
+    -webkit-backdrop-filter: blur(16px) saturate(150%);
+    border: 1px solid var(--cgs-gold-border);
+    box-shadow: var(--cgs-glass-hi), 0 6px 18px rgba(0, 0, 0, 0.36);
+    color: var(--cgs-ink);
+    font: 500 11.5px/1 -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Segoe UI', 'Helvetica Neue', system-ui, sans-serif;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    pointer-events: none;
+    box-sizing: border-box;
+  }
+  [data-theme="light"] #v3d-splat-boundary-badge {
+    box-shadow: var(--cgs-glass-hi), 0 6px 16px rgba(24, 24, 27, 0.14);
+  }
+  #v3d-splat-boundary-badge[hidden] {
+    display: none !important;
+  }
+  #v3d-splat-boundary-badge .splat-boundary-dot {
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+    flex-shrink: 0;
+    background: var(--cgs-gold, #d9a036);
+  }
+  #v3d-splat-boundary-badge .splat-boundary-label {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
 
   /* ===== All-PartType 3D Overlays (NFW DM Halo & SMBH) ===== */
   #v3d-parttype-canvas {
@@ -2306,6 +2348,10 @@
     <div id="v3d-root"></div>
     <!-- Wave 99E: Live Astro-3DGS Overlay Canvas (hidden & inactive in default volume-raymarch mode) -->
     <canvas id="v3d-astro-splat-canvas" aria-hidden="true" hidden data-splat-active="false"></canvas>
+    <div id="v3d-splat-boundary-badge" data-v3d-splat-boundary-badge role="status" aria-live="polite" hidden>
+      <span class="splat-boundary-dot" aria-hidden="true"></span>
+      <span class="splat-boundary-label">Qualitative 3DGS display | 1D spectra use native particles</span>
+    </div>
     <!-- All-PartType 3D Scientific Overlay Canvas (NFW DM Halo & SMBH) -->
     <canvas id="v3d-parttype-canvas" aria-hidden="true" data-dm-active="false" data-smbh-active="false"></canvas>
     <!-- Native Voronoi Super-Resolution Progressive R32F LUT Overlay -->
@@ -2596,7 +2642,7 @@ const { mount } = await import(viewerModulePath);
 
 function buildLocalManifestUrl() {
   const mp = new URLSearchParams();
-  for (const k of ["n", "object_id", "scale", "suite", "box_size"]) {
+  for (const k of ["n", "object_id", "scale", "suite", "box_size", "model"]) {
     const v = qs.get(k);
     if (v) mp.set(k, v);
   }
@@ -5836,8 +5882,10 @@ const splatRenderModeState = {
 };
 
 const astroSplatCanvasEl = document.getElementById("v3d-astro-splat-canvas");
+const astroSplatBadgeEl = document.getElementById("v3d-splat-boundary-badge");
 const astroSplatStageController = createAstroSplatStageController({
   canvas: astroSplatCanvasEl,
+  badgeEl: astroSplatBadgeEl,
   stageEl: document.getElementById("v3d-stage"),
   getViewer: () => viewer,
   getApiBase: () => (typeof app?.apiBase === "string" ? app.apiBase : ""),
@@ -10139,7 +10187,7 @@ function scheduleView3dRules() {
 
 function probeSplatPack() {
   splatPackReady = null;
-  void astroSplatStageController.probePack().then((pack) => {
+  void astroSplatStageController.probePack({ refresh: true }).then((pack) => {
     splatPackReady = Boolean(pack);
     scheduleView3dRules();
   });

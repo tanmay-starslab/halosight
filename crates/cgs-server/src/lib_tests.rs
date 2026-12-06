@@ -6590,6 +6590,10 @@ with h5py.File(path, "w") as f:
             "127.0.0.1.nip.io:8790",
             "127.0.0.1]:8790",
             "[[::1]:8790",
+            "localhost:evil",
+            "127.0.0.1:notaport",
+            "[::1]garbage",
+            "[::1]:evil",
             "\0",
         ] {
             assert!(!is_request_host_origin_allowed(Some(host), None, true, &extra), "{host}");
@@ -6821,13 +6825,47 @@ with h5py.File(path, "w") as f:
             .unwrap();
         assert_eq!(resp.status(), StatusCode::OK);
 
-        // WebSocket clients cannot set headers, so `?token=` is accepted too.
+        // General HTTP API routes must reject `?token=` so long-lived tokens are not
+        // leaked into proxy logs, Referer headers, or browser history.
         let resp = gated
             .clone()
             .oneshot(get("/api/health?token=s3cret-token", None, None))
             .await
             .unwrap();
-        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Even a spoofed `Upgrade: websocket` header on `/api/health` cannot bypass the restriction.
+        let spoofed_ws = gated
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/health?token=s3cret-token")
+                    .header(header::UPGRADE, "websocket")
+                    .header(header::CONNECTION, "upgrade")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(spoofed_ws.status(), StatusCode::UNAUTHORIZED);
+
+        // WebSocket routes (`/ws/live`, `/ws/telemetry`, `/api/terminal/pty`) still accept `?token=`.
+        for ws_uri in [
+            "/ws/live?token=s3cret-token",
+            "/ws/telemetry?token=s3cret-token",
+            "/api/terminal/pty?token=s3cret-token",
+        ] {
+            let ws_resp = gated
+                .clone()
+                .oneshot(get(ws_uri, None, None))
+                .await
+                .unwrap();
+            assert_ne!(
+                ws_resp.status(),
+                StatusCode::UNAUTHORIZED,
+                "{ws_uri} should pass auth_token_middleware with valid ?token="
+            );
+        }
 
         // Authenticated remote worker still refuses Python cell execution with 403.
         let exec_resp = gated
@@ -9264,9 +9302,9 @@ with h5py.File(path, "w") as f:
             .unwrap();
         assert_eq!(bearer_ok.status(), StatusCode::OK);
 
-        // 4. `?token=` on /api/health still authenticates and mints HttpOnly SameSite=Lax cookie
-        //    for browser clients that accept cookies.
-        let query_ok = app
+        // 4. `?token=` on general HTTP `/api/*` routes is rejected with 401 (only WebSocket
+        //    routes accept `?token=`; browsers should use `/auth/embed` or `Authorization: Bearer`).
+        let query_rejected = app
             .clone()
             .oneshot(
                 Request::builder()
@@ -9276,17 +9314,9 @@ with h5py.File(path, "w") as f:
             )
             .await
             .unwrap();
-        assert_eq!(query_ok.status(), StatusCode::OK);
-        let set_cookie = query_ok
-            .headers()
-            .get(header::SET_COOKIE)
-            .and_then(|v| v.to_str().ok())
-            .expect("Set-Cookie header should be minted for ?token= API auth");
-        assert!(set_cookie.contains("cgs_token=deadbeefcafebabe"));
-        assert!(set_cookie.contains("HttpOnly"));
-        assert!(set_cookie.contains("SameSite=Lax"));
+        assert_eq!(query_rejected.status(), StatusCode::UNAUTHORIZED);
 
-        // 5. Subsequent API call using that cookie succeeds without ?token=.
+        // 5. Subsequent API call using the `cgs_token` cookie succeeds without `?token=`.
         let cookie_ok = app
             .oneshot(
                 Request::builder()
@@ -9298,6 +9328,302 @@ with h5py.File(path, "w") as f:
             .await
             .unwrap();
         assert_eq!(cookie_ok.status(), StatusCode::OK);
+    }
+
+    /// Issue #1697: `ws_live_handler` must accept `cgs_token` cookie sessions minted via
+    /// `/auth/embed` when `CGS_LIVE_TOKEN` / `with_live_token` is configured alongside
+    /// `CGS_AUTH_TOKEN`, while still rejecting wrong or distinct tokens.
+    #[tokio::test]
+    async fn ws_live_accepts_cgs_token_cookie_from_embed_handoff_and_rejects_mismatch() {
+        let tmp_cache = crate::test_temp::unique_test_dir("cgs_ws_live_cookie");
+        let state = AppState::new("ui/dist", &tmp_cache)
+            .with_auth_token("tok-r6-live")
+            .with_live_token("tok-r6-live");
+        let app = build_router(state);
+
+        // Mint + redeem an embed ticket to obtain the HttpOnly cgs_token cookie.
+        let minted = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/embed-ticket")
+                    .header(header::AUTHORIZATION, "Bearer tok-r6-live")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(minted.status(), StatusCode::OK);
+        let minted_bytes = axum::body::to_bytes(minted.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let minted_json: serde_json::Value = serde_json::from_slice(&minted_bytes).unwrap();
+        let ticket = minted_json["ticket"].as_str().expect("ticket").to_string();
+
+        let redeem = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/auth/embed?ticket={ticket}&next=%2F"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(redeem.status(), StatusCode::SEE_OTHER);
+        let set_cookie = redeem
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .expect("Set-Cookie header")
+            .to_string();
+        let cookie_pair = set_cookie.split(';').next().unwrap().trim().to_string();
+        assert_eq!(cookie_pair, "cgs_token=tok-r6-live");
+
+        // WebSocket upgrade request to /ws/live carrying ONLY Cookie: cgs_token=tok-r6-live
+        // must NOT be rejected with 401.
+        let ws_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/ws/live")
+                    .header(header::COOKIE, format!("theme=dark; {cookie_pair}"))
+                    .header(header::CONNECTION, "upgrade")
+                    .header(header::UPGRADE, "websocket")
+                    .header("sec-websocket-version", "13")
+                    .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_ne!(
+            ws_ok.status(),
+            StatusCode::UNAUTHORIZED,
+            "/ws/live must accept valid cgs_token cookie session"
+        );
+
+        // Wrong cookie must still be rejected with 401.
+        let ws_bad = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/ws/live")
+                    .header(header::COOKIE, "cgs_token=wrong-token")
+                    .header(header::CONNECTION, "upgrade")
+                    .header(header::UPGRADE, "websocket")
+                    .header("sec-websocket-version", "13")
+                    .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ws_bad.status(), StatusCode::UNAUTHORIZED);
+
+        // Distinct live_token must NOT be bypassed by auth_token cookie.
+        let split_state = AppState::new("ui/dist", &tmp_cache)
+            .with_auth_token("auth-only-tok")
+            .with_live_token("separate-live-tok");
+        let split_app = build_router(split_state);
+        let ws_split_rejected = split_app
+            .oneshot(
+                Request::builder()
+                    .uri("/ws/live")
+                    .header(header::COOKIE, "cgs_token=auth-only-tok")
+                    .header(header::CONNECTION, "upgrade")
+                    .header(header::UPGRADE, "websocket")
+                    .header("sec-websocket-version", "13")
+                    .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ws_split_rejected.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    /// Issue #1697: `/auth/embed` behind HTTPS proxies (`X-Forwarded-Proto: https` or
+    /// `Forwarded: proto=https`) must emit `SameSite=None; Secure`, reject un-mintable
+    /// cookie-unsafe tokens with 500, and `CorsLayer` must emit `Access-Control-Allow-Credentials: true`
+    /// with explicit methods/headers for `CGS_CORS_ORIGINS`.
+    #[tokio::test]
+    async fn auth_embed_https_cookie_attributes_and_cors_allow_credentials() {
+        let tmp_cache = crate::test_temp::unique_test_dir("cgs_https_cookie_cors");
+        let state = AppState::new("ui/dist", &tmp_cache).with_auth_token("https-cookie-tok");
+        let extra = parse_cors_origins_env("https://jupyter.example.org");
+        let app = build_router_with_cors_origins(state, extra);
+
+        // Helper to mint a fresh embed ticket.
+        let mint_ticket = |app: Router| async move {
+            let resp = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/auth/embed-ticket")
+                        .header(header::AUTHORIZATION, "Bearer https-cookie-tok")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from("{}"))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(resp.into_body(), 1024 * 64)
+                .await
+                .unwrap();
+            let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            json["ticket"].as_str().unwrap().to_string()
+        };
+
+        // 1. X-Forwarded-Proto: https -> HttpOnly; SameSite=None; Secure
+        let t1 = mint_ticket(app.clone()).await;
+        let r1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/auth/embed?ticket={t1}&next=%2F"))
+                    .header("x-forwarded-proto", "https")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r1.status(), StatusCode::SEE_OTHER);
+        let sc1 = r1
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .expect("Set-Cookie over X-Forwarded-Proto: https");
+        assert!(sc1.contains("cgs_token=https-cookie-tok"), "got {sc1}");
+        assert!(sc1.contains("HttpOnly"), "got {sc1}");
+        assert!(sc1.contains("SameSite=None"), "got {sc1}");
+        assert!(sc1.contains("Secure"), "got {sc1}");
+
+        // 2. RFC 7239 Forwarded: for=10.0.0.1;proto=https -> HttpOnly; SameSite=None; Secure
+        let t2 = mint_ticket(app.clone()).await;
+        let r2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/auth/embed?ticket={t2}&next=%2F"))
+                    .header(header::FORWARDED, "for=10.0.0.1;proto=https")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r2.status(), StatusCode::SEE_OTHER);
+        let sc2 = r2
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .expect("Set-Cookie over Forwarded: proto=https");
+        assert!(sc2.contains("SameSite=None"), "got {sc2}");
+        assert!(sc2.contains("Secure"), "got {sc2}");
+
+        // 3. CORS preflight & GET from CGS_CORS_ORIGINS emit Access-Control-Allow-Credentials: true
+        let preflight = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("OPTIONS")
+                    .uri("/api/health")
+                    .header(header::ORIGIN, "https://jupyter.example.org")
+                    .header(header::ACCESS_CONTROL_REQUEST_METHOD, "POST")
+                    .header(
+                        header::ACCESS_CONTROL_REQUEST_HEADERS,
+                        "authorization, content-type",
+                    )
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            preflight
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_ORIGIN)
+                .and_then(|v| v.to_str().ok()),
+            Some("https://jupyter.example.org")
+        );
+        assert_eq!(
+            preflight
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
+                .and_then(|v| v.to_str().ok()),
+            Some("true")
+        );
+        let allow_methods = preflight
+            .headers()
+            .get(header::ACCESS_CONTROL_ALLOW_METHODS)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        assert!(allow_methods.contains("POST") && allow_methods != "*", "got {allow_methods}");
+
+        let cors_get = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/health")
+                    .header(header::ORIGIN, "https://jupyter.example.org")
+                    .header(header::COOKIE, "cgs_token=https-cookie-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cors_get.status(), StatusCode::OK);
+        assert_eq!(
+            cors_get
+                .headers()
+                .get(header::ACCESS_CONTROL_ALLOW_CREDENTIALS)
+                .and_then(|v| v.to_str().ok()),
+            Some("true")
+        );
+
+        // 4. Cookie-unsafe auth token fails loudly with 500 instead of silently omitting Set-Cookie.
+        let unsafe_state = AppState::new("ui/dist", &tmp_cache).with_auth_token("bad;token");
+        let unsafe_app = build_router(unsafe_state);
+        let t_unsafe = unsafe_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/embed-ticket")
+                    .header(header::AUTHORIZATION, "Bearer bad;token")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from("{}"))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let t_unsafe_bytes = axum::body::to_bytes(t_unsafe.into_body(), 1024 * 64)
+            .await
+            .unwrap();
+        let t_unsafe_json: serde_json::Value = serde_json::from_slice(&t_unsafe_bytes).unwrap();
+        let ticket_unsafe = t_unsafe_json["ticket"].as_str().unwrap().to_string();
+        let r_unsafe = unsafe_app
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/auth/embed?ticket={ticket_unsafe}&next=%2F"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_unsafe.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        // 5. constant_time_eq correctness across equal, different, shorter, longer, and empty inputs.
+        assert!(live_rpc::constant_time_eq(b"secret", b"secret"));
+        assert!(!live_rpc::constant_time_eq(b"secreT", b"secret"));
+        assert!(!live_rpc::constant_time_eq(b"sec", b"secret"));
+        assert!(!live_rpc::constant_time_eq(b"secret-extra", b"secret"));
+        assert!(!live_rpc::constant_time_eq(b"", b"secret"));
+        assert!(live_rpc::constant_time_eq(b"", b""));
     }
 
     #[tokio::test]
