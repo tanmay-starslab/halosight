@@ -23,6 +23,11 @@ Each directory is one environment group that HaloSight installs with one button
 - Regenerate locks with `scripts/lock_envs.sh [--upgrade] [group]`. Never edit a lock by hand.
 - Where envs go: `CGS_ENVS_DIR`, else `$XDG_DATA_HOME/halosight` (Linux),
   `~/Library/Application Support/HaloSight` (macOS) or `%LOCALAPPDATA%\HaloSight` (Windows).
+  On Unix, the root defaults to private `0700` (existing broader permissions are warned about
+  and tightened to `0700`; world-writable roots are refused). For shared cluster installations
+  built by an admin and read by a group, set `CGS_ENVS_SHARED=1`: the root uses `0750`
+  (preserving `2750` setgid if already set) so group members have read/execute access without
+  write access, and group-writable (`g+w`) or world-writable (`o+w`) roots are refused.
   Installs use `uv` from `CGS_UV`, `<root>/tools/uv/<version>/`, `<root>/tools/uv/uv` or `PATH`; uv provides CPython 3.12.
   With none of these, the first install fetches the uv pinned in `uv-pins.txt` (version plus a sha256 per
   platform) into `<root>/tools/uv/<version>/`: from the archive the desktop app ships in this folder, else
