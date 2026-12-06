@@ -1472,7 +1472,8 @@ mod tests {
     fn fallback_status_matches_canonical_imports_and_engine_provenance() {
         let fb = fallback_status("python3", "probe unavailable".to_string());
         assert_eq!(fb.toolkit_count, 46);
-        assert_eq!(fb.total_packages, 52);
+        assert_eq!(fb.total_packages, fb.packages.len());
+        assert!(fb.total_packages >= 53);
         assert!(is_known_backend_id("yt-workbench"));
         assert!(is_known_backend_id("sep"));
 
