@@ -146,7 +146,7 @@ ENGINE_METADATA: Dict[str, Dict[str, str]] = {
         "kind": "python",
         "deck_filename": "smart_config.yaml",
         "format": "yaml_config",
-        "install_hint": "Download SMART v1.0 archive from https://github.com/ch-var/SMART (not distributed on PyPI).",
+        "install_hint": "No pip package: install SMART from https://github.com/ch-var/SMART (not distributed on PyPI).",
         "bibtex": (
             "@article{Varnava2024,\n"
             "  author = {Varnava, Charalambia and Efstathiou, Andreas},\n"
@@ -336,7 +336,7 @@ def probe_status() -> Dict[str, Any]:
             "available": smart_ok,
             "version": smart_ver,
             "executable": Path(sys.executable).name if smart_ok else None,
-            "default_mode": "builtin_preview",  # run() has no SMART execution path yet
+            "default_mode": "upstream" if smart_ok else "builtin_preview",
             "install_hint": ENGINE_METADATA["smart"]["install_hint"],
             "deck_filename": ENGINE_METADATA["smart"]["deck_filename"],
         },
@@ -728,21 +728,39 @@ def generate_deck(payload: Dict[str, Any]) -> Dict[str, Any]:
         )
 
     else:  # smart
+        smart_p = payload.get("smart_params") if isinstance(payload.get("smart_params"), dict) else {}
+        init_p = smart_p.get("initial_params") if isinstance(smart_p.get("initial_params"), dict) else {}
+        preset_id = str(smart_p.get("preset_id") or name)
+        z_val = float(smart_p.get("redshift", p["redshift"]))
+        n_walkers = int(smart_p.get("n_walkers", 16))
+        n_steps = int(smart_p.get("n_steps", 320))
+        seed = int(smart_p.get("seed", 42))
+        tau_v = float(init_p.get("tau_v", p["tau_dust"]))
+        inc_deg = float(init_p.get("inclination_deg", p["inclination_deg"]))
+        log_mstar = float(init_p.get("log10_m_star", 10.65))
+        log_sfr = float(init_p.get("log10_sfr", 2.05))
+        f_agn = float(init_p.get("f_agn", 0.42))
+        phot_list = smart_p.get("photometry") if isinstance(smart_p.get("photometry"), list) else []
         deck_text = (
-            f"# HaloSight Phase B3 Reproducible SMART Config ({name})\n"
+            f"# HaloSight Reproducible SMART RT-SED Config ({preset_id})\n"
             f"model_name: {name}\n"
-            f"redshift: {p['redshift']:.4f}\n"
-            f"radiation_field: {p['radiation_field']}\n"
-            f"inclination_deg: {p['inclination_deg']:.2f}\n"
-            f"log_u: {p['log_u']:.3f}\n"
-            f"log_z_solar: {p['log_z_solar']:.3f}\n"
-            f"tau_dust: {p['tau_dust']:.4f}\n"
-            f"dust_to_gas_ratio: {p['dust_to_gas_ratio']:.5f}\n"
-            f"temperature_k: {p['temperature_k']:.2f}\n"
+            f"preset_id: {preset_id}\n"
+            f"redshift: {z_val:.4f}\n"
+            f"initial_params:\n"
+            f"  log10_m_star: {log_mstar:.4f}\n"
+            f"  log10_sfr: {log_sfr:.4f}\n"
+            f"  f_agn: {f_agn:.4f}\n"
+            f"  tau_v: {tau_v:.4f}\n"
+            f"  inclination_deg: {inc_deg:.2f}\n"
+            f"mcmc:\n"
+            f"  n_walkers: {n_walkers}\n"
+            f"  n_steps: {n_steps}\n"
+            f"  seed: {seed}\n"
+            f"n_photometry_bands: {len(phot_list)}\n"
             "wavelength_grid_um:\n"
-            "  min: 0.1\n"
-            "  max: 1000.0\n"
-            "  n_points: 100\n"
+            "  min: 0.09\n"
+            "  max: 2500.0\n"
+            "  n_points: 160\n"
         )
 
     repro_script = _build_reproducible_script(eng, p, deck_text)
@@ -1762,6 +1780,98 @@ def handle_upload_input(payload: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _run_upstream_smart(
+    params: Dict[str, Any],
+    smart_params: Optional[Dict[str, Any]],
+    deck_text: str,
+) -> Optional[Tuple[str, List[Dict[str, Any]], str, Dict[str, Any]]]:
+    """Invoke locally installed ch-var/SMART package on validated SED/MCMC parameters."""
+    smart_mod = None
+    smart_ver = "installed"
+    for mod_name in ("SMART", "smart"):
+        ok, ver = _pkg_version(mod_name, ("smart-astro", "smart", "SMART"))
+        if ok:
+            try:
+                smart_mod = importlib.import_module(mod_name)
+                smart_ver = str(getattr(smart_mod, "__version__", None) or ver or "installed")
+                break
+            except Exception:
+                smart_mod = None
+    if smart_mod is None:
+        return None
+
+    cfg: Dict[str, Any] = {
+        "preset_id": (smart_params or {}).get("preset_id") or params.get("model_name", "smart_run"),
+        "redshift": float((smart_params or {}).get("redshift", params.get("redshift", 2.4))),
+        "initial_params": (smart_params or {}).get("initial_params") or {},
+        "photometry": (smart_params or {}).get("photometry") or [],
+        "n_walkers": int((smart_params or {}).get("n_walkers", 16)),
+        "n_steps": int((smart_params or {}).get("n_steps", 320)),
+        "burn_in_frac": float((smart_params or {}).get("burn_in_frac", 0.35)),
+        "seed": int((smart_params or {}).get("seed", 42)),
+        "deck_text": deck_text,
+    }
+
+    raw_out: Any = None
+    for fn_name in ("run_sed_fit", "run_fit", "fit_sed", "fit", "run"):
+        fn = getattr(smart_mod, fn_name, None)
+        if callable(fn):
+            raw_out = fn(cfg)
+            break
+    if raw_out is None:
+        return None
+
+    spectrum_pts: List[Dict[str, Any]] = []
+    if isinstance(raw_out, dict):
+        raw_spec = raw_out.get("sed_curve") or raw_out.get("emergent_spectrum") or raw_out.get("spectrum")
+        if isinstance(raw_spec, list):
+            for pt in raw_spec[:512]:
+                if not isinstance(pt, dict):
+                    continue
+                coord = pt.get("wavelength_obs_um", pt.get("wavelength_um", pt.get("coord")))
+                flux_em = pt.get("total_ujy", pt.get("flux_emergent", pt.get("flux_ujy")))
+                flux_in = pt.get("flux_intrinsic", flux_em)
+                if coord is None or flux_em is None:
+                    continue
+                cf = float(coord)
+                ef = float(flux_em)
+                inf = float(flux_in) if flux_in is not None else ef
+                if math.isfinite(cf) and math.isfinite(ef) and math.isfinite(inf):
+                    spectrum_pts.append(
+                        {
+                            "coord": cf,
+                            "coord_unit": "um",
+                            "flux_intrinsic": inf,
+                            "flux_emergent": ef,
+                        }
+                    )
+
+    if not spectrum_pts:
+        return None
+
+    diag: Dict[str, Any] = {
+        "engine": "smart",
+        "upstream_version": smart_ver,
+        "preset_id": cfg["preset_id"],
+        "redshift": cfg["redshift"],
+        "n_walkers": cfg["n_walkers"],
+        "n_steps": cfg["n_steps"],
+        "n_photometry_bands": len(cfg["photometry"]),
+        "n_sed_points": len(spectrum_pts),
+    }
+    if isinstance(raw_out, dict):
+        if isinstance(raw_out.get("best_fit"), dict):
+            diag["best_fit"] = raw_out["best_fit"]
+        if isinstance(raw_out.get("diagnostics"), dict):
+            diag["upstream_diagnostics"] = raw_out["diagnostics"]
+
+    stdout_tail = (
+        f"Executed upstream SMART ({smart_ver}) for preset={cfg['preset_id']} "
+        f"at z={cfg['redshift']:.4f} ({len(spectrum_pts)} SED points)."
+    )
+    return smart_ver, spectrum_pts, stdout_tail, diag
+
+
 def run_pipeline(payload: Dict[str, Any]) -> Dict[str, Any]:
     """Run upstream RT/photoionization engine or deterministic analytical preview."""
     t0 = time.monotonic()
@@ -1779,7 +1889,11 @@ def run_pipeline(payload: Dict[str, Any]) -> Dict[str, Any]:
         else None
     )
 
-    deck_bundle = generate_deck(p)
+    smart_params = payload.get("smart_params") if isinstance(payload.get("smart_params"), dict) else None
+    deck_input = dict(p)
+    if smart_params is not None:
+        deck_input["smart_params"] = smart_params
+    deck_bundle = generate_deck(deck_input)
     deck_text = payload.get("deck_text")
     custom_deck_provided = isinstance(deck_text, str) and bool(deck_text.strip())
     if custom_deck_provided:
@@ -1921,7 +2035,34 @@ def run_pipeline(payload: Dict[str, Any]) -> Dict[str, Any]:
                         f"Detected local Powderday ({upstream_version}) without a runnable hydro snapshot / SED output; "
                         "validated parameters_master.py + parameters_model.py and computed Analytical Preview (HaloSight built-in)."
                     )
-        elif eng in ("thor", "smart"):
+        elif eng == "smart":
+            smart_res = None
+            smart_err: Optional[str] = None
+            try:
+                smart_res = _run_upstream_smart(p, smart_params, deck_text)
+            except Exception as exc:
+                smart_err = str(exc)
+            if smart_res is not None:
+                upstream_version, smart_spec, stdout_tail, diagnostics = smart_res
+                emergent_spectrum = smart_spec
+                _set_step("emergent_spectrum", "smart", upstream_version)
+                engine_mode = "upstream"
+                provenance_note = f"Executed local SMART ({upstream_version}) on validated SED/MCMC parameters."
+            else:
+                st = probe_status()
+                eng_st = next((e for e in st["engines"] if e["id"] == "smart"), None)
+                if eng_st and eng_st["available"]:
+                    upstream_version = eng_st.get("version") or "installed"
+                    reason = (
+                        f"upstream call raised: {smart_err}"
+                        if smart_err
+                        else "no compatible callable SED-fit entrypoint found in installed SMART module"
+                    )
+                    provenance_note = (
+                        f"Detected local SMART ({upstream_version}) but {reason}; "
+                        "fell back to Analytical Preview (HaloSight built-in)."
+                    )
+        elif eng == "thor":
             st = probe_status()
             eng_st = next((e for e in st["engines"] if e["id"] == eng), None)
             if eng_st and eng_st["available"]:

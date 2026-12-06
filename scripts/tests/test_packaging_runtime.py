@@ -87,6 +87,7 @@ def test_release_workflow_wiring():
     guard = " ".join(s.get("run", "") for s in jobs["prepare-release"]["steps"])
     assert "release_checks.py ref" in guard and "GITHUB_REF" in guard
     assert "release_checks.py updater-config" in guard
+    assert "verify_release_readiness.py --base-ref HEAD" in guard
     assert any("release_checks.py updater-config" in s.get("run", "") for s in steps)
     assert any("release_checks.py glibc --max 2.35" in s.get("run", "") for s in steps)
     publish_steps = jobs["publish-release"]["steps"]
@@ -95,6 +96,8 @@ def test_release_workflow_wiring():
     assert publish.index("release_checks.py release-assets") < publish.index("SHA256SUMS") < publish.index("--draft=false")
     ci = yaml.safe_load((ROOT / ".github" / "workflows" / "ci.yml").read_text(encoding="utf-8"))
     assert "workflow_call" in ci[True]  # PyYAML reads the "on" key as True
+    ci_py_runs = " ".join(s.get("run", "") for s in ci["jobs"]["python"]["steps"])
+    assert "verify_release_readiness.py" in ci_py_runs
 
 
 def _sample_minisign_pubkey_b64() -> str:
@@ -174,7 +177,7 @@ def test_release_assets_manifest_verification(tmp_path):
     platforms = {}
     for target, fname in targets.items():
         (tmp_path / fname).write_bytes(b"binary")
-        (tmp_path / f"{fname}.sig").write_text("sig", encoding="utf-8")
+        (tmp_path / f"{fname}.sig").write_text(sig_b64, encoding="utf-8")
         platforms[target] = {
             "url": f"https://github.com/tanmay-starslab/halosight/releases/download/v0.8.2/{fname}",
             "signature": sig_b64,
@@ -187,10 +190,32 @@ def test_release_assets_manifest_verification(tmp_path):
     )
     assert release_checks.main(["release-assets", "--dir", str(tmp_path), "--version", "0.8.2"]) == 0
 
-    # Missing .sig fails.
-    (tmp_path / "HaloSight_0.8.2_amd64.AppImage.sig").unlink()
+    # Invalid .sig content fails.
+    sig_path = tmp_path / "HaloSight_0.8.2_amd64.AppImage.sig"
+    sig_path.write_text("not-a-valid-minisign-sig", encoding="utf-8")
     assert release_checks.main(["release-assets", "--dir", str(tmp_path), "--version", "0.8.2"]) == 1
-    (tmp_path / "HaloSight_0.8.2_amd64.AppImage.sig").write_text("sig", encoding="utf-8")
+
+    # Valid minisign .sig that does NOT match latest.json's signature fails.
+    other_sig = _sample_minisign_sig_b64().replace("A", "B", 1) if "A" in sig_b64 else sig_b64[::-1]
+    if other_sig != sig_b64 and release_checks.validate_minisign_signature(other_sig) is None:
+        sig_path.write_text(other_sig, encoding="utf-8")
+        assert release_checks.main(["release-assets", "--dir", str(tmp_path), "--version", "0.8.2"]) == 1
+
+    # Missing .sig fails.
+    sig_path.unlink()
+    assert release_checks.main(["release-assets", "--dir", str(tmp_path), "--version", "0.8.2"]) == 1
+    sig_path.write_text(sig_b64, encoding="utf-8")
+
+    # Non-GitHub-release URL host fails.
+    bad_url_platforms = {
+        **platforms,
+        "linux-x86_64": {
+            "url": "https://evil.example.com/HaloSight_0.8.2_amd64.AppImage",
+            "signature": sig_b64,
+        },
+    }
+    latest_path.write_text(json.dumps({"version": "0.8.2", "platforms": bad_url_platforms}), encoding="utf-8")
+    assert release_checks.main(["release-assets", "--dir", str(tmp_path), "--version", "0.8.2"]) == 1
 
     # Missing target platform fails.
     bad_platforms = {k: v for k, v in platforms.items() if k != "linux-x86_64"}
