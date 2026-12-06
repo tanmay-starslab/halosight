@@ -681,13 +681,24 @@ export class PynebToolkitModal {
           s2_6731_6716: this.req.ratio_s2_6716_6731 > 0 ? 1 / this.req.ratio_s2_6716_6731 : 0.85,
           ratio_n2_5755_6584: this.req.ratio_n2_5755_6584,
           ratio_o2_3729_3726: this.req.ratio_o2_3729_3726,
+          ratio_ar4_4711_4740: this.req.ratio_ar4_4711_4740,
         }),
         getScriptExport: () =>
           this.data ? { filename: 'run_pyneb.py', content: this.data.run_pyneb_py } : null,
-        getJsonExport: (_prov, _upload, upstreamResult) =>
-          this.data || upstreamResult?.result
+        getJsonExport: (_prov, _upload, upstreamResult) => {
+          if (upstreamResult?.result) {
+            return {
+              filename: `pyneb_upstream_${this.req.preset}.json`,
+              data: {
+                upstream_result: upstreamResult.result,
+                analytical_preview: this.data,
+              },
+            };
+          }
+          return this.data
             ? { filename: `pyneb_${this.req.preset}.json`, data: this.data }
-            : null,
+            : null;
+        },
         getCsvExport: (_upload, upstreamResult) => {
           if (upstreamResult?.engine_mode === 'upstream' && upstreamResult.result) {
             const r = upstreamResult.result;
@@ -877,10 +888,21 @@ export class PynebToolkitModal {
 
     host.querySelectorAll('[data-pyneb-num]').forEach((el) => {
       el.addEventListener('change', (e) => {
+        const input = e.target as HTMLInputElement;
         const key = el.getAttribute('data-pyneb-num') as keyof PynebRequest;
-        const parsed = Number.parseFloat((e.target as HTMLInputElement).value);
-        if (Number.isFinite(parsed) && parsed >= 0) {
+        const parsed = Number.parseFloat(input.value);
+        const isRatio = typeof key === 'string' && key.startsWith('ratio_');
+        const valid = Number.isFinite(parsed) && (isRatio ? parsed > 0 : parsed >= 0);
+        if (valid) {
+          input.setCustomValidity?.('');
           (this.req as unknown as Record<string, number>)[key] = parsed;
+        } else {
+          input.setCustomValidity?.(
+            isRatio
+              ? 'Diagnostic line ratio must be a positive number (> 0).'
+              : 'Line flux must be a non-negative number (>= 0).',
+          );
+          input.reportValidity?.();
         }
       });
     });
@@ -888,6 +910,13 @@ export class PynebToolkitModal {
     host.querySelector('[data-pyneb-run]')?.addEventListener('click', () => {
       void this.runCalculation();
     });
+  }
+
+  private syncRunButton(): void {
+    const runBtn = this.el.querySelector<HTMLButtonElement>('[data-pyneb-run]');
+    if (runBtn) {
+      runBtn.textContent = this.loading ? 'Solving...' : 'Solve Diagnostics';
+    }
   }
 
   private syncEngineBadge(): boolean {
@@ -1057,13 +1086,16 @@ export class PynebToolkitModal {
 
     const tabs = `
       <div class="pyneb-tabs" role="tablist">
-        <button type="button" role="tab" tabindex="${lab ? '0' : '-1'}" aria-selected="${lab ? 'true' : 'false'}" class="pyneb-tab-btn ${lab ? 'active' : ''}" data-pyneb-tab="lab" data-tooltip="Runs PyNeb itself on your line file">Your data</button>
-        <button type="button" role="tab" tabindex="${this.activeTab === 'diagnostics' ? '0' : '-1'}" aria-selected="${this.activeTab === 'diagnostics' ? 'true' : 'false'}" class="pyneb-tab-btn ${this.activeTab === 'diagnostics' ? 'active' : ''}" data-pyneb-tab="diagnostics">T<sub>e</sub> vs n<sub>e</sub> Contours</button>
-        <button type="button" role="tab" tabindex="${this.activeTab === 'abundances' ? '0' : '-1'}" aria-selected="${this.activeTab === 'abundances' ? 'true' : 'false'}" class="pyneb-tab-btn ${this.activeTab === 'abundances' ? 'active' : ''}" data-pyneb-tab="abundances">Ionic Abundances</button>
-        <button type="button" role="tab" tabindex="${this.activeTab === 'script' ? '0' : '-1'}" aria-selected="${this.activeTab === 'script' ? 'true' : 'false'}" class="pyneb-tab-btn ${this.activeTab === 'script' ? 'active' : ''}" data-pyneb-tab="script">run_pyneb.py &amp; BibTeX</button>
+        <button type="button" role="tab" aria-selected="${lab ? 'true' : 'false'}" tabindex="${lab ? '0' : '-1'}" class="pyneb-tab-btn ${lab ? 'active' : ''}" data-pyneb-tab="lab" data-tooltip="Runs PyNeb itself on your line file">Your data</button>
+        <button type="button" role="tab" aria-selected="${this.activeTab === 'diagnostics' ? 'true' : 'false'}" tabindex="${this.activeTab === 'diagnostics' ? '0' : '-1'}" class="pyneb-tab-btn ${this.activeTab === 'diagnostics' ? 'active' : ''}" data-pyneb-tab="diagnostics">T<sub>e</sub> vs n<sub>e</sub> Contours</button>
+        <button type="button" role="tab" aria-selected="${this.activeTab === 'abundances' ? 'true' : 'false'}" tabindex="${this.activeTab === 'abundances' ? '0' : '-1'}" class="pyneb-tab-btn ${this.activeTab === 'abundances' ? 'active' : ''}" data-pyneb-tab="abundances">Ionic Abundances</button>
+        <button type="button" role="tab" aria-selected="${this.activeTab === 'script' ? 'true' : 'false'}" tabindex="${this.activeTab === 'script' ? '0' : '-1'}" class="pyneb-tab-btn ${this.activeTab === 'script' ? 'active' : ''}" data-pyneb-tab="script">run_pyneb.py &amp; BibTeX</button>
       </div>`;
 
     const tabbar = this.el.querySelector('[data-pyneb-tabbar]');
+    const wasTabFocused = Boolean(
+      tabbar && document.activeElement && tabbar.contains(document.activeElement),
+    );
     if (tabbar) tabbar.innerHTML = tabs; // one tab bar above both layouts, so tabs never move
     host.innerHTML = lab ? '<div data-pyneb-lab-host></div>' : `
       <div class="pyneb-kpi-row">
@@ -1095,6 +1127,10 @@ export class PynebToolkitModal {
         this.renderMain();
       });
     });
+    this._bindRovingTablists();
+    if (wasTabFocused) {
+      tabbar?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.focus();
+    }
 
     if (lab) {
       if (!this.labView) {
@@ -1353,7 +1389,14 @@ export class PynebToolkitModal {
       const parsed = (await resp.json()) as PynebExternalEngineStatus;
       if (gen !== this.statusRequestGen || controller.signal.aborted || !this.openFlag) return;
       this.engineStatus = parsed;
-      this.renderSidebar();
+      const extOpt = this.el.querySelector<HTMLOptionElement>('#pyneb-engine option[value="external_pyneb"]');
+      if (extOpt) {
+        extOpt.textContent = parsed.available
+          ? `Local PyNeb (${parsed.pyneb_version ?? 'detected'})`
+          : 'Local PyNeb (auto-fallback to Rust)';
+      } else {
+        this.renderSidebar();
+      }
     } catch {
       // Status probe is optional or was aborted; native Rust solver remains active.
     } finally {
@@ -1373,7 +1416,7 @@ export class PynebToolkitModal {
 
     this.loading = true;
     this.errorMsg = null;
-    this.renderSidebar();
+    this.syncRunButton();
 
     try {
       const resp = await fetch(`${API_BASE}/api/toolkits/pyneb/run`, {
@@ -1384,7 +1427,16 @@ export class PynebToolkitModal {
       });
       if (gen !== this.runRequestGen || controller.signal.aborted || !this.openFlag) return;
       if (!resp.ok) {
-        throw new Error(`HTTP ${resp.status}`);
+        let errDetail = `HTTP ${resp.status}`;
+        try {
+          const errJson = (await resp.json()) as { error?: string };
+          if (typeof errJson?.error === 'string' && errJson.error.trim().length > 0) {
+            errDetail = errJson.error.trim();
+          }
+        } catch {
+          // non-JSON error body; keep HTTP status fallback
+        }
+        throw new Error(errDetail);
       }
       const parsed = (await resp.json()) as PynebResponse;
       if (gen !== this.runRequestGen || controller.signal.aborted || !this.openFlag) return;
@@ -1406,7 +1458,7 @@ export class PynebToolkitModal {
       if (gen === this.runRequestGen) {
         this.loading = false;
         if (this.openFlag) {
-          this.renderSidebar();
+          this.syncRunButton();
           this.renderMain();
         }
       }

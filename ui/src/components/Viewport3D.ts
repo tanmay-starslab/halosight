@@ -310,6 +310,61 @@ export type RenderMode = 'clipmap' | 'voronoi' | 'slice';
 export type ProjectionMode = 'persp' | 'ortho';
 export type PartTypeLayer = 'dm' | 'smbh';
 
+export interface ViewportCameraState {
+  position: [number, number, number];
+  target: [number, number, number];
+  up: [number, number, number];
+  fov: number;
+  projection: ProjectionMode;
+  orthoZoom?: number;
+  orthoTop?: number;
+}
+
+export interface ViewportCameraPoseInput {
+  position?: [number, number, number];
+  target?: [number, number, number];
+  up?: [number, number, number];
+  fov?: number;
+  projection?: ProjectionMode;
+  orthoZoom?: number;
+  orthoTop?: number;
+  azimuthDeg?: number;
+  elevationDeg?: number;
+  zoomKpc?: number;
+  distance?: number;
+  autoOrbit?: boolean;
+}
+
+export function sanitizeViewportCameraState(raw: unknown): ViewportCameraState | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  const isVec3 = (v: unknown): v is [number, number, number] =>
+    Array.isArray(v) && v.length === 3 && v.every((x) => typeof x === 'number' && Number.isFinite(x));
+  if (!isVec3(r.position) || !isVec3(r.target) || !isVec3(r.up)) return null;
+  const dx = r.position[0] - r.target[0];
+  const dy = r.position[1] - r.target[1];
+  const dz = r.position[2] - r.target[2];
+  if (Math.hypot(dx, dy, dz) <= 1e-9) return null;
+  if (Math.hypot(r.up[0], r.up[1], r.up[2]) <= 1e-9) return null;
+  const rawFov = Number(r.fov);
+  const fov = Number.isFinite(rawFov) ? Math.max(15, Math.min(90, rawFov)) : 22;
+  const projection: ProjectionMode = r.projection === 'ortho' ? 'ortho' : 'persp';
+  const out: ViewportCameraState = {
+    position: [r.position[0], r.position[1], r.position[2]],
+    target: [r.target[0], r.target[1], r.target[2]],
+    up: [r.up[0], r.up[1], r.up[2]],
+    fov,
+    projection,
+  };
+  if (typeof r.orthoZoom === 'number' && Number.isFinite(r.orthoZoom) && r.orthoZoom > 0) {
+    out.orthoZoom = Math.max(0.05, Math.min(200, r.orthoZoom));
+  }
+  if (typeof r.orthoTop === 'number' && Number.isFinite(r.orthoTop) && r.orthoTop > 0) {
+    out.orthoTop = r.orthoTop;
+  }
+  return out;
+}
+
 export interface DepthBounds {
   startFrac: number;
   endFrac: number;
@@ -720,6 +775,8 @@ export class Viewport3D {
   private pendingDepthBounds: DepthBounds | null = null;
   private pendingProjection: { mode: ProjectionMode; fov?: number } | null = null;
   private pendingFov: number | null = null;
+  private lastKnownCameraPose: ViewportCameraState | null = null;
+  private pendingCameraPose: ViewportCameraPoseInput | null = null;
   private pendingColorbarAutoRange: ColorbarAutoRangeOptions | null = null;
   private pendingRoiMode: boolean | null = null;
   private pendingPartTypeLayers = new Map<PartTypeLayer, boolean>();
@@ -1143,6 +1200,9 @@ export class Viewport3D {
         const mode: ProjectionMode =
           _settings.defaultCameraProjection === 'orthographic' ? 'ortho' : 'persp';
         this.pendingProjection = this.iframeReady ? null : { mode };
+        if (this.pendingStudioCamera) {
+          this.pendingStudioCamera = { ...this.pendingStudioCamera, projection: mode };
+        }
         this.post({ type: 'cgs:set-projection', mode });
       }
     });
@@ -1706,6 +1766,7 @@ export class Viewport3D {
       const { reset: _dropReset, ...persistentCamera } = this.pendingStudioCamera;
       this.pendingStudioCamera = { ...persistentCamera, bookmark: null };
     }
+    this.lastKnownCameraPose = null;
     this.reprobeWebGpuAdapter({ resetDeviceLoss: true });
     this.stopHandsFree();
     this.iframeReady = false;
@@ -1863,6 +1924,11 @@ export class Viewport3D {
       const fov = this.pendingFov;
       this.pendingFov = null;
       this.post({ type: 'cgs:set-fov', fov });
+    }
+    if (this.pendingCameraPose) {
+      const camPose = this.pendingCameraPose;
+      this.pendingCameraPose = null;
+      this.post({ type: 'cgs:camera', ...camPose });
     }
     if (this.pendingColorbarAutoRange) {
       const cb = this.pendingColorbarAutoRange;
@@ -2793,6 +2859,11 @@ export class Viewport3D {
         this.dopplerRayEnabled = msg.enabled;
       }
       window.dispatchEvent(new CustomEvent(msg.type, { detail: msg }));
+    } else if (msg.type === 'cgs:camera-pose-changed' || msg.type === 'cgs:camera-pose-result') {
+      const parsed = sanitizeViewportCameraState(msg.pose);
+      if (parsed) {
+        this.lastKnownCameraPose = parsed;
+      }
     } else if (msg.type === 'cgs:colorbar-autorange-changed') {
       const lo = Number(msg.lo);
       const hi = Number(msg.hi);
@@ -3037,6 +3108,13 @@ export class Viewport3D {
   setProjection(mode: ProjectionMode, fov?: number): void {
     const next: ProjectionMode = mode === 'ortho' ? 'ortho' : 'persp';
     const nextFov = fov !== undefined && Number.isFinite(fov) ? Math.max(15, Math.min(90, fov)) : undefined;
+    if (this.pendingStudioCamera) {
+      this.pendingStudioCamera = {
+        ...this.pendingStudioCamera,
+        projection: next,
+        ...(nextFov !== undefined ? { fov: nextFov } : {}),
+      };
+    }
     if (!this.iframeReady) {
       this.pendingProjection = { mode: next, fov: nextFov };
       return;
@@ -3047,12 +3125,94 @@ export class Viewport3D {
 
   setFov(fov: number): void {
     const v = Math.max(15, Math.min(90, Number.isFinite(fov) ? fov : 22));
+    if (this.pendingStudioCamera) {
+      this.pendingStudioCamera = { ...this.pendingStudioCamera, fov: v };
+    }
     if (!this.iframeReady) {
       this.pendingFov = v;
       return;
     }
     this.pendingFov = null;
     this.post({ type: 'cgs:set-fov', fov: v });
+  }
+
+  getCameraPose(): ViewportCameraState | null {
+    return this.lastKnownCameraPose
+      ? {
+          ...this.lastKnownCameraPose,
+          position: [...this.lastKnownCameraPose.position],
+          target: [...this.lastKnownCameraPose.target],
+          up: [...this.lastKnownCameraPose.up],
+        }
+      : null;
+  }
+
+  async requestCameraPose(timeoutMs = 2000): Promise<ViewportCameraState | null> {
+    const res = await this.requestViewer('cgs:camera-pose', {}, timeoutMs);
+    const parsed = sanitizeViewportCameraState(res?.pose);
+    if (parsed) this.lastKnownCameraPose = parsed;
+    return parsed ?? this.getCameraPose();
+  }
+
+  applyCameraPose(pose: ViewportCameraPoseInput): void {
+    if (!pose || typeof pose !== 'object') return;
+    const next: ViewportCameraPoseInput = {};
+    const isVec3 = (v: unknown): v is [number, number, number] =>
+      Array.isArray(v) && v.length === 3 && v.every((x) => typeof x === 'number' && Number.isFinite(x));
+    if (isVec3(pose.position)) next.position = [...pose.position];
+    if (isVec3(pose.target)) next.target = [...pose.target];
+    if (isVec3(pose.up)) next.up = [...pose.up];
+    if (typeof pose.fov === 'number' && Number.isFinite(pose.fov)) {
+      next.fov = Math.max(15, Math.min(90, pose.fov));
+    }
+    if (pose.projection === 'persp' || pose.projection === 'ortho') {
+      next.projection = pose.projection;
+    }
+    if (typeof pose.orthoZoom === 'number' && Number.isFinite(pose.orthoZoom) && pose.orthoZoom > 0) {
+      next.orthoZoom = Math.max(0.05, Math.min(200, pose.orthoZoom));
+    }
+    if (typeof pose.orthoTop === 'number' && Number.isFinite(pose.orthoTop) && pose.orthoTop > 0) {
+      next.orthoTop = pose.orthoTop;
+    }
+    if (typeof pose.azimuthDeg === 'number' && Number.isFinite(pose.azimuthDeg)) {
+      next.azimuthDeg = pose.azimuthDeg;
+    }
+    if (typeof pose.elevationDeg === 'number' && Number.isFinite(pose.elevationDeg)) {
+      next.elevationDeg = pose.elevationDeg;
+    }
+    if (typeof pose.zoomKpc === 'number' && Number.isFinite(pose.zoomKpc) && pose.zoomKpc > 0) {
+      next.zoomKpc = pose.zoomKpc;
+    }
+    if (typeof pose.distance === 'number' && Number.isFinite(pose.distance) && pose.distance > 0) {
+      next.distance = pose.distance;
+    }
+    if (typeof pose.autoOrbit === 'boolean') {
+      next.autoOrbit = pose.autoOrbit;
+    }
+    if (Object.keys(next).length === 0) return;
+
+    if (this.pendingStudioCamera) {
+      this.pendingStudioCamera = {
+        ...this.pendingStudioCamera,
+        ...(next.projection ? { projection: next.projection } : {}),
+        ...(next.fov !== undefined ? { fov: next.fov } : {}),
+      };
+    }
+    const fullPose = sanitizeViewportCameraState({
+      ...(this.lastKnownCameraPose ?? {}),
+      ...next,
+      fov: next.fov ?? this.lastKnownCameraPose?.fov ?? 22,
+      projection: next.projection ?? this.lastKnownCameraPose?.projection ?? 'persp',
+    });
+    if (fullPose) {
+      this.lastKnownCameraPose = fullPose;
+    }
+    if (!this.iframeReady) {
+      this.pendingCameraPose = { ...(this.pendingCameraPose ?? {}), ...next };
+      return;
+    }
+    this.pendingCameraPose = null;
+    this.post({ type: 'cgs:camera', ...next });
   }
 
   setColorbarAutoRange(opts: ColorbarAutoRangeOptions): void {

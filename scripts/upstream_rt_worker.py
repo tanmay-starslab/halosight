@@ -1334,6 +1334,64 @@ def _parse_radmc3d_spectrum_rows(spec_arr: Any) -> List[Dict[str, Any]]:
     ]
 
 
+def _write_minimal_radmc3d_inputs(tmp: Path, p: Dict[str, Any]) -> None:
+    """Write minimal self-contained Cartesian RADMC-3D input files when radmc3dPy is unavailable."""
+    n_lam = 24
+    lam_min, lam_max = 0.1, 1000.0
+    step = (math.log(lam_max) - math.log(lam_min)) / (n_lam - 1)
+    lambdas = [math.exp(math.log(lam_min) + i * step) for i in range(n_lam)]
+
+    (tmp / "wavelength_micron.inp").write_text(
+        f"{n_lam}\n" + "".join(f"{val:.6e}\n" for val in lambdas),
+        encoding="utf-8",
+    )
+
+    nx = ny = nz = 4
+    half_cm = 4.0 * 3.08567758e21
+    edges = [(-half_cm + 2.0 * half_cm * i / nx) for i in range(nx + 1)]
+    grid_lines = [
+        "1\n",
+        "0\n",
+        "0\n",
+        "0\n",
+        "1 1 1\n",
+        f"{nx} {ny} {nz}\n",
+    ]
+    for _axis in range(3):
+        grid_lines.extend(f"{e:.6e}\n" for e in edges)
+    (tmp / "amr_grid.inp").write_text("".join(grid_lines), encoding="utf-8")
+
+    n_cells = nx * ny * nz
+    rho0 = 1.0e-25
+    (tmp / "dust_density.inp").write_text(
+        f"1\n{n_cells}\n1\n" + "".join(f"{rho0:.6e}\n" for _ in range(n_cells)),
+        encoding="utf-8",
+    )
+
+    t_star = max(float(p.get("t_eff_k", 5800.0)), 1500.0)
+    (tmp / "stars.inp").write_text(
+        f"2\n1 {n_lam}\n"
+        "6.96e10 1.98847e33 0.0 0.0 0.0\n"
+        + "".join(f"{val:.6e}\n" for val in lambdas)
+        + f"{-t_star:.1f}\n",
+        encoding="utf-8",
+    )
+
+    (tmp / "dustopac.inp").write_text(
+        "2\n1\n============================================================================\n"
+        "1\n0\nhalosight\n----------------------------------------------------------------------------\n",
+        encoding="utf-8",
+    )
+
+    opac_lines = ["3\n", f"{n_lam}\n"]
+    for val in lambdas:
+        k_ext = 3.2e4 * (0.55 / max(val, 0.05)) ** 1.15
+        k_abs = max(k_ext * 0.5, 1e-6)
+        k_sca = max(k_ext * 0.5, 1e-6)
+        opac_lines.append(f"{val:.6e} {k_abs:.6e} {k_sca:.6e} 0.4500\n")
+    (tmp / "dustkappa_halosight.inp").write_text("".join(opac_lines), encoding="utf-8")
+
+
 def _try_run_real_radmc3d(
     p: Dict[str, Any],
     deck_text: str,
@@ -1364,7 +1422,7 @@ def _try_run_real_radmc3d(
                     f"Parsed {len(rows)} wavelength points from user spectrum.out via radmc3dPy {ver}.",
                 )
 
-        # Case B: radmc3d binary is available -> run real radmc3d MCRT + SED in isolated TemporaryDirectory
+        # Case B: radmc3d binary is available -> run real radmc3d mctherm + sed in isolated TemporaryDirectory
         if radmc_bin_ok and radmc_bin_full:
             (tmp / "radmc3d.inp").write_text(deck_text, encoding="utf-8")
             if radmc_py_ok:
@@ -1377,6 +1435,17 @@ def _try_run_real_radmc3d(
                     radmc3dPy.setup.problemSetupDust("ppdisk", binary=False)
                 finally:
                     os.chdir(old_cwd)
+            else:
+                _write_minimal_radmc3d_inputs(tmp, p)
+
+            therm_res = _run_isolated_subprocess(
+                [radmc_bin_full, "mctherm"],
+                cwd=tmpdir,
+                timeout=UPSTREAM_EXEC_TIMEOUT_SECS,
+            )
+            if therm_res is None or therm_res[0] != 0:
+                return None
+
             res = _run_isolated_subprocess(
                 [radmc_bin_full, "sed", "incl", f"{p['inclination_deg']:.1f}"],
                 cwd=tmpdir,
@@ -1385,7 +1454,7 @@ def _try_run_real_radmc3d(
             if res is None:
                 return None
             returncode, proc_stdout, proc_stderr = res
-            stdout_tail = (proc_stdout + "\n" + proc_stderr)[-4096:]
+            stdout_tail = (therm_res[1] + "\n" + proc_stdout + "\n" + proc_stderr)[-4096:]
             spec_file = tmp / "spectrum.out"
             if returncode == 0 and spec_file.is_file():
                 if radmc_py_ok:
