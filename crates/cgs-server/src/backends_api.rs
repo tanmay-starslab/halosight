@@ -57,6 +57,7 @@ pub const UPSTREAM_EXEC_BACKENDS: &[&str] = &[
     "gala",
     "galpy",
     "colossus",
+    "halox",
     "halotools",
     "pyigm",
     "camb-class",
