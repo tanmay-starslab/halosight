@@ -9,7 +9,6 @@ import subprocess
 import sys
 import types
 from pathlib import Path
-from unittest import mock
 
 import pytest
 
@@ -18,10 +17,16 @@ WORKER_PATH = REPO_ROOT / "scripts" / "upstream_cosmo_igm_worker.py"
 
 
 def _load_worker():
-    spec = importlib.util.spec_from_file_location("upstream_cosmo_igm_worker_test", WORKER_PATH)
+    name = "upstream_cosmo_igm_worker_test"
+    spec = importlib.util.spec_from_file_location(name, WORKER_PATH)
     assert spec and spec.loader
     mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
+    sys.modules[name] = mod
+    try:
+        spec.loader.exec_module(mod)
+    except Exception:
+        sys.modules.pop(name, None)
+        raise
     return mod
 
 
@@ -38,11 +43,13 @@ bands = galex.FUV, sdss.gp, sdss.rp
 """
 
 
-def test_run_cigale_fails_cleanly_when_pcigale_missing(capsys: pytest.CaptureFixture[str]) -> None:
+def test_run_cigale_fails_cleanly_when_pcigale_missing(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
     mod = _load_worker()
-    with mock.patch.dict(sys.modules, {"pcigale": None}):
-        with pytest.raises(SystemExit) as exc:
-            mod.run_cigale({"pcigale_ini": SAMPLE_INI, "redshift": 0.1})
+    monkeypatch.setitem(sys.modules, "pcigale", None)
+    with pytest.raises(SystemExit) as exc:
+        mod.run_cigale({"pcigale_ini": SAMPLE_INI, "redshift": 0.1})
     assert exc.value.code == 2
     out = json.loads(capsys.readouterr().out.strip())
     assert out["ok"] is False
@@ -51,20 +58,24 @@ def test_run_cigale_fails_cleanly_when_pcigale_missing(capsys: pytest.CaptureFix
     assert "pcigale" in out["error"].lower()
 
 
-def test_run_cigale_fails_when_ini_missing(capsys: pytest.CaptureFixture[str]) -> None:
+def test_run_cigale_fails_when_ini_missing(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
     mod = _load_worker()
     fake_pcigale = types.ModuleType("pcigale")
     fake_pcigale.__version__ = "2022.1"
-    with mock.patch.dict(sys.modules, {"pcigale": fake_pcigale}):
-        with pytest.raises(SystemExit) as exc:
-            mod.run_cigale({"pcigale_ini": "   ", "redshift": 0.1})
+    monkeypatch.setitem(sys.modules, "pcigale", fake_pcigale)
+    with pytest.raises(SystemExit) as exc:
+        mod.run_cigale({"pcigale_ini": "   ", "redshift": 0.1})
     assert exc.value.code == 2
     out = json.loads(capsys.readouterr().out.strip())
     assert out["ok"] is False
     assert out["engine_mode"] == "analytical_preview"
 
 
-def test_run_cigale_fails_when_pcigale_check_exits_nonzero(capsys: pytest.CaptureFixture[str]) -> None:
+def test_run_cigale_fails_when_pcigale_check_exits_nonzero(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
     mod = _load_worker()
     fake_pcigale = types.ModuleType("pcigale")
     fake_pcigale.__version__ = "2022.1"
@@ -73,12 +84,10 @@ def test_run_cigale_fails_when_pcigale_check_exits_nonzero(capsys: pytest.Captur
         assert cmd[-2:] == ["pcigale", "check"]
         return subprocess.CompletedProcess(cmd, 2, stdout="", stderr="invalid module parameter")
 
-    with (
-        mock.patch.dict(sys.modules, {"pcigale": fake_pcigale}),
-        mock.patch.object(mod.subprocess, "run", side_effect=fake_run),
-    ):
-        with pytest.raises(SystemExit) as exc:
-            mod.run_cigale({"pcigale_ini": SAMPLE_INI, "redshift": 0.2})
+    monkeypatch.setitem(sys.modules, "pcigale", fake_pcigale)
+    monkeypatch.setattr(mod.subprocess, "run", fake_run)
+    with pytest.raises(SystemExit) as exc:
+        mod.run_cigale({"pcigale_ini": SAMPLE_INI, "redshift": 0.2})
     assert exc.value.code == 2
     out = json.loads(capsys.readouterr().out.strip())
     assert out["ok"] is False
@@ -86,7 +95,9 @@ def test_run_cigale_fails_when_pcigale_check_exits_nonzero(capsys: pytest.Captur
     assert "invalid module parameter" in out["error"]
 
 
-def test_run_cigale_fails_when_pcigale_run_exits_nonzero(capsys: pytest.CaptureFixture[str]) -> None:
+def test_run_cigale_fails_when_pcigale_run_exits_nonzero(
+    capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
     mod = _load_worker()
     fake_pcigale = types.ModuleType("pcigale")
     fake_pcigale.__version__ = "2022.1"
@@ -99,12 +110,10 @@ def test_run_cigale_fails_when_pcigale_run_exits_nonzero(capsys: pytest.CaptureF
             return subprocess.CompletedProcess(cmd, 0, stdout="check ok", stderr="")
         return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="database missing")
 
-    with (
-        mock.patch.dict(sys.modules, {"pcigale": fake_pcigale}),
-        mock.patch.object(mod.subprocess, "run", side_effect=fake_run),
-    ):
-        with pytest.raises(SystemExit) as exc:
-            mod.run_cigale({"pcigale_ini": SAMPLE_INI, "redshift": 0.2})
+    monkeypatch.setitem(sys.modules, "pcigale", fake_pcigale)
+    monkeypatch.setattr(mod.subprocess, "run", fake_run)
+    with pytest.raises(SystemExit) as exc:
+        mod.run_cigale({"pcigale_ini": SAMPLE_INI, "redshift": 0.2})
     assert exc.value.code == 2
     assert len(calls) == 2
     out = json.loads(capsys.readouterr().out.strip())
@@ -113,7 +122,9 @@ def test_run_cigale_fails_when_pcigale_run_exits_nonzero(capsys: pytest.CaptureF
     assert "database missing" in out["error"]
 
 
-def test_run_cigale_writes_observations_for_uploaded_rows_and_runs_both_steps() -> None:
+def test_run_cigale_writes_observations_for_uploaded_rows_and_runs_both_steps(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     mod = _load_worker()
     fake_pcigale = types.ModuleType("pcigale")
     fake_pcigale.__version__ = "2022.1"
@@ -130,20 +141,18 @@ def test_run_cigale_writes_observations_for_uploaded_rows_and_runs_both_steps() 
         os.makedirs(Path(cwd) / "out", exist_ok=True)
         return subprocess.CompletedProcess(cmd, 0, stdout="run ok", stderr="")
 
-    with (
-        mock.patch.dict(sys.modules, {"pcigale": fake_pcigale}),
-        mock.patch.object(mod.subprocess, "run", side_effect=fake_run),
-    ):
-        res = mod.run_cigale(
-            {
-                "pcigale_ini": SAMPLE_INI,
-                "redshift": 0.35,
-                "uploaded_rows": [
-                    {"band": "sdss.gp", "f_nu_mjy": 1.25, "f_nu_err_mjy": 0.12},
-                    {"band": "sdss.rp", "f_nu_mjy": 2.40, "f_nu_err_mjy": 0.20},
-                ],
-            }
-        )
+    monkeypatch.setitem(sys.modules, "pcigale", fake_pcigale)
+    monkeypatch.setattr(mod.subprocess, "run", fake_run)
+    res = mod.run_cigale(
+        {
+            "pcigale_ini": SAMPLE_INI,
+            "redshift": 0.35,
+            "uploaded_rows": [
+                {"band": "sdss.gp", "f_nu_mjy": 1.25, "f_nu_err_mjy": 0.12},
+                {"band": "sdss.rp", "f_nu_mjy": 2.40, "f_nu_err_mjy": 0.20},
+            ],
+        }
+    )
 
     assert res["ok"] is True
     assert res["toolkit"] == "cigale"
@@ -162,7 +171,9 @@ def test_run_cigale_writes_observations_for_uploaded_rows_and_runs_both_steps() 
     assert "cores = 1" in ini_text
 
 
-def test_run_cigale_switches_to_savefluxes_when_no_uploaded_rows() -> None:
+def test_run_cigale_switches_to_savefluxes_when_no_uploaded_rows(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     mod = _load_worker()
     fake_pcigale = types.ModuleType("pcigale")
     fake_pcigale.__version__ = "2022.1"
@@ -176,11 +187,9 @@ def test_run_cigale_switches_to_savefluxes_when_no_uploaded_rows() -> None:
             assert not (Path(cwd) / "observations.txt").exists()
         return subprocess.CompletedProcess(cmd, 0, stdout="ok", stderr="")
 
-    with (
-        mock.patch.dict(sys.modules, {"pcigale": fake_pcigale}),
-        mock.patch.object(mod.subprocess, "run", side_effect=fake_run),
-    ):
-        res = mod.run_cigale({"pcigale_ini": SAMPLE_INI, "redshift": 0.15, "uploaded_rows": []})
+    monkeypatch.setitem(sys.modules, "pcigale", fake_pcigale)
+    monkeypatch.setattr(mod.subprocess, "run", fake_run)
+    res = mod.run_cigale({"pcigale_ini": SAMPLE_INI, "redshift": 0.15, "uploaded_rows": []})
 
     assert res["ok"] is True
     assert res["summary"]["analysis_method"] == "savefluxes"
@@ -188,3 +197,28 @@ def test_run_cigale_switches_to_savefluxes_when_no_uploaded_rows() -> None:
     assert "analysis_method = savefluxes" in captured_ini
     assert "data_file =" in captured_ini
     assert "cores = 1" in captured_ini
+
+
+def test_cigale_followed_by_astropy_test_in_same_pytest_process() -> None:
+    """Regression: patching pcigale via monkeypatch must not evict astropy from sys.modules."""
+    pytest.importorskip("astropy.io.fits")
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            "-q",
+            str(REPO_ROOT / "scripts" / "tests" / "test_upstream_cigale_worker.py"),
+            str(REPO_ROOT / "scripts" / "tests" / "test_upstream_lenstronomy_worker.py"),
+            "-k",
+            "test_run_cigale_writes_observations_for_uploaded_rows_and_runs_both_steps "
+            "or test_load_data_parses_fits_cutout_when_astropy_installed",
+        ],
+        cwd=str(REPO_ROOT),
+        capture_output=True,
+        text=True,
+        timeout=60,
+        check=False,
+    )
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+    assert "2 passed" in proc.stdout
