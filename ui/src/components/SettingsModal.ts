@@ -1356,7 +1356,7 @@ export class SettingsModal {
                   </div>
                 </div>
 
-                <div class="settings-row" data-search-row data-search-keywords="ionization table hm12 fg20 cie cloudy uvb">
+                <div class="settings-row" data-search-row data-search-keywords="ionization table fg11 hm12 fg20 cie cloudy uvb">
                   <div class="settings-row-text">
                     <div class="settings-row-title">Ionization Table Default</div>
                     <div class="settings-row-sub">Ion-fraction table for spectra and the CLOUDY toolkit background.</div>
@@ -1364,7 +1364,7 @@ export class SettingsModal {
                   <div class="segmented settings-seg" role="group" aria-label="Ionization table">
                     ${IONIZATION_TABLE_OPTIONS.map(
                       (o) =>
-                        `<button type="button" class="segmented-btn${o.value === 'hm12' ? ' active' : ''}" data-setting-seg="ionizationTable" data-value="${o.value}" data-tooltip="${escapeHtml(o.tip)}">${o.label}</button>`,
+                        `<button type="button" class="segmented-btn${o.value === 'fg11' ? ' active' : ''}" data-setting-seg="ionizationTable" data-value="${o.value}" data-tooltip="${escapeHtml(o.tip)}">${o.label}</button>`,
                     ).join('')}
                   </div>
                 </div>

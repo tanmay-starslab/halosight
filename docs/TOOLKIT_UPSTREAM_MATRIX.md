@@ -37,7 +37,7 @@ installed and are not verified.
 | enzo-grackle | not installed | native Rust | none | - |
 | galapy | galapy-fit 0.6.2 | native Rust | sed galapy | builtin_preview |
 | galax | galax 0.1.0 | native Rust | dynamics galax potential | builtin_preview |
-| galfit | not installed | native Rust | none | - |
+| galfit | not installed | native Rust | mcmc-sim galfit | analytical_preview |
 | galpy-gala | gala 1.13.0, galpy 1.12.2 | native Rust | dynamics galpy orbit<br>dynamics gala orbit | upstream (1.12.2)<br>upstream (1.13.0) |
 | gizmo-fire | not installed | native Rust | none | - |
 | grizli | grizli 1.14.3 | native Rust | sed grizli | builtin_preview |
@@ -52,7 +52,7 @@ installed and are not verified.
 | powderday | not installed | native Rust | rt powderday | builtin_preview |
 | ppxf | ppxf 9.6.2 | upstream (9.6.2) / analytical_preview | sed ppxf | upstream (9.6.2)<br>builtin_preview |
 | prospector | astro-prospector 1.4.1 | native Rust | sed prospector | builtin_preview |
-| pyigm | not installed | native Rust | none | - |
+| pyigm | not installed | native Rust / upstream via POST /api/toolkits/pyigm/upstream | cosmo_igm pyigm | analytical_preview |
 | pynbody-tangos | pynbody 2.8.0 | native Rust | none | - |
 | pyneb | PyNeb 1.1.32 | native Rust or upstream (observed `external_pyneb`) | rt pyneb | upstream (1.1.32) |
 | radex | pythonradex 3.0.2 | upstream (3.0.2) / analytical_preview | none | - |
