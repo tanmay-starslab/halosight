@@ -145,6 +145,8 @@ pub struct GenerateDeckRequest {
     pub dust_to_gas_ratio: f64,
     #[serde(default = "default_inclination_deg")]
     pub inclination_deg: f64,
+    #[serde(default)]
+    pub line: Option<String>,
 }
 
 impl Default for GenerateDeckRequest {
@@ -167,6 +169,7 @@ impl Default for GenerateDeckRequest {
             tau_dust: default_tau_dust(),
             dust_to_gas_ratio: default_dust_to_gas_ratio(),
             inclination_deg: default_inclination_deg(),
+            line: None,
         }
     }
 }
@@ -442,7 +445,8 @@ pub fn validate_deck_params(req: &GenerateDeckRequest) -> Result<GenerateDeckReq
     validate_finite_range("log_hden", clean.log_hden, -8.0, 12.0)?;
     validate_finite_range("log_u", clean.log_u, -6.0, 2.0)?;
     validate_finite_range("log_z_solar", clean.log_z_solar, -4.0, 1.5)?;
-    validate_finite_range("log_nh_stop", clean.log_nh_stop, 14.0, 25.0)?;
+    let log_nh_min = if clean.engine == "thor" { 10.0 } else { 14.0 };
+    validate_finite_range("log_nh_stop", clean.log_nh_stop, log_nh_min, 25.0)?;
     validate_finite_range("temperature_k", clean.temperature_k, 10.0, 1.0e8)?;
     validate_finite_range(
         "electron_density_cm3",
@@ -458,10 +462,26 @@ pub fn validate_deck_params(req: &GenerateDeckRequest) -> Result<GenerateDeckReq
             clean.n_photons
         ));
     }
-    validate_finite_range("v_exp_kms", clean.v_exp_kms, 0.0, 3000.0)?;
+    let v_exp_min = if clean.engine == "thor" { -1000.0 } else { 0.0 };
+    validate_finite_range("v_exp_kms", clean.v_exp_kms, v_exp_min, 3000.0)?;
     validate_finite_range("tau_dust", clean.tau_dust, 0.0, 50.0)?;
     validate_finite_range("dust_to_gas_ratio", clean.dust_to_gas_ratio, 1.0e-5, 0.2)?;
     validate_finite_range("inclination_deg", clean.inclination_deg, 0.0, 90.0)?;
+    if let Some(ref line) = clean.line {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 32
+            || !trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'/'))
+        {
+            return Err(
+                "Parameter 'line' must be 1-32 ASCII alphanumeric, '_', '-', or '/' characters"
+                    .to_string(),
+            );
+        }
+        clean.line = Some(trimmed.to_string());
+    }
 
     Ok(clean)
 }

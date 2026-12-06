@@ -1437,11 +1437,72 @@ fn toolkit_22_swift_baryon_conservation_scaling_and_exports() {
 }
 
 // ============================================================================
-// 23. GIZMO / FIRE-2 — Bursty SFH Mass Conservation, Muratov+15 Loading & KS
+// ============================================================================
+// 23. CAMB / CLASS — Boltzmann Cosmology, Neutrino Suppression & CPL Growth
 // ============================================================================
 
 #[test]
-fn toolkit_23_gizmo_fire_presets_conservation_and_scaling() {
+fn toolkit_23_camb_class_presets_neutrino_and_cpl_scaling() {
+    use cgs_core::camb_class_toolkit::{
+        run_camb_class_toolkit, BoltzmannCodeTarget, CambClassPreset,
+    };
+
+    for preset in CambClassPreset::all() {
+        let req = preset.default_request();
+        let res = run_camb_class_toolkit(&req)
+            .unwrap_or_else(|e| panic!("camb-class preset '{}' failed: {e}", preset.id()));
+        assert_finite("camb-class r_d_mpc", res.derived.r_d_mpc);
+        assert_finite("camb-class theta_star_100", res.derived.theta_star_100);
+        assert_finite("camb-class sigma_8_z0", res.derived.sigma_8_z0);
+        assert_finite("camb-class s_8", res.derived.s_8);
+        assert!(res.derived.r_d_mpc > 130.0 && res.derived.r_d_mpc < 165.0);
+        assert!(res.derived.theta_star_100 > 0.95 && res.derived.theta_star_100 < 1.15);
+        assert!(res.derived.sigma_8_z0 > 0.5 && res.derived.sigma_8_z0 < 1.2);
+        assert!(!res.cmb.is_empty() && !res.matter_pk.is_empty());
+        assert!(res.run_camb_class_py.contains("\"z_max_pk\""));
+        assert!(!res.run_camb_class_py.contains("\"z_pk\": PARAMS[\"z_pk\"]"));
+        if req.code_target == BoltzmannCodeTarget::Class {
+            assert!(res.params_ini.contains("omega_b ="));
+        } else {
+            assert!(res.params_ini.contains("hubble ="));
+        }
+    }
+
+    // Planck18 LambdaCDM anchor check
+    let planck = run_camb_class_toolkit(&CambClassPreset::Planck18Lcdm.default_request())
+        .expect("planck18");
+    assert_rel_close("Planck18 r_d_mpc", planck.derived.r_d_mpc, 147.1, 0.03);
+    assert_rel_close("Planck18 100*theta_*", planck.derived.theta_star_100, 1.0411, 0.02);
+
+    // Massive neutrino suppression: 0.30 eV suppresses small-scale P(k) and sigma_8 relative to 0.06 eV
+    let mnu03 = run_camb_class_toolkit(&CambClassPreset::MassiveNeutrinos03ev.default_request())
+        .expect("mnu 0.3 eV");
+    assert!(
+        mnu03.derived.sigma_8_z0 < planck.derived.sigma_8_z0,
+        "0.30 eV neutrinos must suppress sigma_8"
+    );
+    assert!(
+        mnu03.derived.max_nu_suppression_pct > planck.derived.max_nu_suppression_pct,
+        "0.30 eV neutrinos must have larger P(k) suppression"
+    );
+
+    // Tensor B-mode scaling: r = 0.03 must boost low-ell BB relative to r = 0
+    let bicep = run_camb_class_toolkit(&CambClassPreset::InflationR003Bicep.default_request())
+        .expect("bicep r=0.03");
+    let bb_bicep_80 = bicep.cmb.iter().find(|s| s.ell >= 80).unwrap().d_bb_uk2;
+    let bb_planck_80 = planck.cmb.iter().find(|s| s.ell >= 80).unwrap().d_bb_uk2;
+    assert!(
+        bb_bicep_80 > bb_planck_80 * 1.5,
+        "r=0.03 must boost ell~80 B-modes: {bb_bicep_80} vs {bb_planck_80}"
+    );
+}
+
+// ============================================================================
+// 24. GIZMO / FIRE-2 — Bursty SFH Mass Conservation, Muratov+15 Loading & KS
+// ============================================================================
+
+#[test]
+fn toolkit_24_gizmo_fire_presets_conservation_and_scaling() {
     let presets = gizmo_fire_presets();
     assert_eq!(presets.len(), 5, "gizmo-fire must expose all 5 presets");
 
