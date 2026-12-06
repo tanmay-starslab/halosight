@@ -567,6 +567,50 @@ def test_swift_unit_fallbacks_and_missing_box_size_warn():
         assert meta["box_size_kpc"] <= 1.0
 
 
+def test_gadget4_parameters_cosmology_and_invalid_omega_no_fabrication():
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "g4_params_cosmo.hdf5")
+        _write(
+            p,
+            {"BoxSize": 10000.0, "Redshift": 0.25, "Time": 0.8},
+            params={
+                "HubbleParam": 0.73,
+                "Omega0": 0.25,
+                "OmegaLambda": 0.75,
+                "ComovingIntegrationOn": 1,
+                "UnitLength_in_cm": KPC_CM,
+                "UnitMass_in_g": 1e10 * 1.988409870698051e33,
+                "UnitVelocity_in_cm_per_s": 1e5,
+            },
+            pt0=_gas(),
+        )
+        meta, _arr, stats = _load(p)
+        assert abs(stats["hubble"] - 0.73) < 1e-12
+        assert abs(stats["omega_m"] - 0.25) < 1e-12
+        assert abs(stats["omega_lambda"] - 0.75) < 1e-12
+        assert meta["cosmology"] is not None
+        assert abs(meta["cosmology"][0] - 73.0) < 1e-12
+
+        p_nan = os.path.join(d, "nan_omega.hdf5")
+        _write(
+            p_nan,
+            {
+                "BoxSize": 10000.0,
+                "Redshift": 0.0,
+                "Time": 1.0,
+                "HubbleParam": 0.7,
+                "Omega0": float("nan"),
+                "OmegaLambda": "bad",
+            },
+            params={"ComovingIntegrationOn": 1},
+            pt0=_gas(),
+        )
+        meta_nan, _arr, stats_nan = _load(p_nan)
+        assert stats_nan["omega_m"] is None
+        assert stats_nan["omega_lambda"] is None
+        assert meta_nan["cosmology"] is None
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

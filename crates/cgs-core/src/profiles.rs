@@ -279,19 +279,49 @@ pub fn rho_crit_msun_kpc3(redshift: f64) -> f64 {
     crate::cosmology::planck18_rho_crit_msun_kpc3(redshift)
 }
 
-/// Infer virial mass $M_{200c}$ [$M_\odot$] from $R_{200c}$ [kpc] and redshift $z$.
+/// Infer virial mass $M_{200c}$ [$M_\odot$] from $R_{200c}$ [kpc] and redshift $z$ under
+/// an explicit flat $\Lambda$CDM cosmology.
 #[inline]
-pub fn infer_m200c_from_r200c(r200c_kpc: f64, redshift: f64) -> f64 {
+pub fn infer_m200c_from_r200c_cosmo(
+    r200c_kpc: f64,
+    redshift: f64,
+    cosmo: crate::cosmology::FlatLcdmCosmology,
+) -> f64 {
     let r = r200c_kpc.max(0.1);
-    (4.0 * std::f64::consts::PI / 3.0) * 200.0 * rho_crit_msun_kpc3(redshift) * r * r * r
+    (4.0 * std::f64::consts::PI / 3.0) * 200.0 * cosmo.rho_crit_msun_kpc3(redshift) * r * r * r
 }
 
-/// Infer virial radius $R_{200c}$ [kpc] from $M_{200c}$ [$M_\odot$] and redshift $z$.
+/// Infer virial radius $R_{200c}$ [kpc] from $M_{200c}$ [$M_\odot$] and redshift $z$ under
+/// an explicit flat $\Lambda$CDM cosmology.
+#[inline]
+pub fn infer_r200c_from_m200c_cosmo(
+    m200c_msun: f64,
+    redshift: f64,
+    cosmo: crate::cosmology::FlatLcdmCosmology,
+) -> f64 {
+    let m = m200c_msun.max(1e6);
+    let denom = (4.0 * std::f64::consts::PI / 3.0) * 200.0 * cosmo.rho_crit_msun_kpc3(redshift);
+    (m / denom).cbrt()
+}
+
+/// Infer virial mass $M_{200c}$ [$M_\odot$] from $R_{200c}$ [kpc] and redshift $z$ (Planck 2018).
+#[inline]
+pub fn infer_m200c_from_r200c(r200c_kpc: f64, redshift: f64) -> f64 {
+    infer_m200c_from_r200c_cosmo(
+        r200c_kpc,
+        redshift,
+        crate::cosmology::FlatLcdmCosmology::PLANCK18,
+    )
+}
+
+/// Infer virial radius $R_{200c}$ [kpc] from $M_{200c}$ [$M_\odot$] and redshift $z$ (Planck 2018).
 #[inline]
 pub fn infer_r200c_from_m200c(m200c_msun: f64, redshift: f64) -> f64 {
-    let m = m200c_msun.max(1e6);
-    let denom = (4.0 * std::f64::consts::PI / 3.0) * 200.0 * rho_crit_msun_kpc3(redshift);
-    (m / denom).cbrt()
+    infer_r200c_from_m200c_cosmo(
+        m200c_msun,
+        redshift,
+        crate::cosmology::FlatLcdmCosmology::PLANCK18,
+    )
 }
 
 /// Dutton & Macciò (2014) NFW halo concentration $c_{200c}(M_{200c}, z)$,
@@ -703,10 +733,11 @@ pub fn compute_radial_profiles(
         .r500c_kpc
         .filter(|v| v.is_finite() && *v > 0.0)
         .unwrap_or(0.65 * r200c_kpc);
+    let cosmo = snap.meta.cosmology_or_planck18();
     let m200c_msun = req
         .m200c_msun
         .filter(|v| v.is_finite() && *v > 0.0)
-        .unwrap_or_else(|| infer_m200c_from_r200c(r200c_kpc, redshift));
+        .unwrap_or_else(|| infer_m200c_from_r200c_cosmo(r200c_kpc, redshift, cosmo));
 
     // Determine radial bounds: default 0.01 * R200c .. 1.5 * R200c (or snapshot extent)
     let r_min_default = (0.01 * r200c_kpc).max(1.0e-3);
@@ -3143,5 +3174,33 @@ mod tests {
             assert!((b0.mdot_out_hot - b1.mdot_out_hot).abs() < 1e-6);
             assert!((b0.mdot_net_msun_yr - b1.mdot_net_msun_yr).abs() < 1e-6);
         }
+    }
+
+    #[test]
+    fn r23_compute_radial_profiles_respects_snapshot_cosmology() {
+        let mut snap_p18 = GasSnapshot::load_preset("demo-cgm", Some(256)).unwrap();
+        snap_p18.meta.redshift = 0.0;
+        snap_p18.meta.rvir_kpc = 220.0;
+        snap_p18.meta.cosmology = Some(crate::cosmology::FlatLcdmCosmology::PLANCK18);
+
+        let mut snap_h73 = snap_p18.clone();
+        snap_h73.meta.cosmology =
+            crate::cosmology::FlatLcdmCosmology::from_header(0.73, 0.25, 0.75);
+
+        let req = RadialProfileRequest {
+            n_bins: 10,
+            m200c_msun: None,
+            r200c_kpc: Some(220.0),
+            ..Default::default()
+        };
+        let res_p18 = compute_radial_profiles(&snap_p18, &req);
+        let res_h73 = compute_radial_profiles(&snap_h73, &req);
+
+        let expected_ratio = (73.0_f64 / crate::cosmology::PLANCK18_H0_KMS_MPC).powi(2);
+        let actual_ratio = res_h73.m200c_msun / res_p18.m200c_msun;
+        assert!(
+            (actual_ratio - expected_ratio).abs() / expected_ratio < 1e-12,
+            "expected m200c ratio (73/67.36)^2 = {expected_ratio:.8}, got {actual_ratio:.8}"
+        );
     }
 }

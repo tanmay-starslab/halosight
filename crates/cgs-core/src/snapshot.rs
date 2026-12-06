@@ -1769,15 +1769,7 @@ impl GasSnapshot {
             let h0 = r.read_f64::<LittleEndian>()?;
             let om = r.read_f64::<LittleEndian>()?;
             let ol = r.read_f64::<LittleEndian>()?;
-            if h0.is_finite() && h0 > 0.0 && om.is_finite() && ol.is_finite() {
-                Some(crate::cosmology::FlatLcdmCosmology {
-                    h0_kms_mpc: h0,
-                    omega_m: om,
-                    omega_l: ol,
-                })
-            } else {
-                None
-            }
+            crate::cosmology::FlatLcdmCosmology::from_h0_om_ol(h0, om, ol)
         } else {
             None
         };
@@ -4311,5 +4303,37 @@ mod tests {
         let cs = snap.effective_center_kpc();
         assert!(cs.iter().all(|v| v.is_finite()));
         assert!((cs[0] - 13.0).abs() < 1e-6 && (cs[1] + 5.0).abs() < 1e-6 && (cs[2] - 3.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn r23_read_cgs1_rejects_malformed_cosmology_trailers() {
+        let base = GasSnapshot::load_preset("demo-cgm", Some(16)).unwrap();
+
+        // Valid flat cosmology round-trips intact.
+        let mut valid = base.clone();
+        valid.meta.cosmology = crate::cosmology::FlatLcdmCosmology::from_header(0.702, 0.272, 0.728);
+        let mut buf = Vec::new();
+        valid.write_cgs1(&mut buf).unwrap();
+        let decoded = GasSnapshot::read_cgs1(buf.as_slice(), "valid".into()).unwrap();
+        assert_eq!(decoded.meta.cosmology, valid.meta.cosmology);
+
+        // Malformed trailers (zeroed, negative, non-flat, out-of-range H0) must decode to None.
+        let bad_cases = [
+            crate::cosmology::FlatLcdmCosmology { h0_kms_mpc: 70.0, omega_m: 0.0, omega_l: 0.0 },
+            crate::cosmology::FlatLcdmCosmology { h0_kms_mpc: 70.0, omega_m: -0.3, omega_l: 1.3 },
+            crate::cosmology::FlatLcdmCosmology { h0_kms_mpc: 70.0, omega_m: 0.3, omega_l: 0.5 },
+            crate::cosmology::FlatLcdmCosmology { h0_kms_mpc: 250.0, omega_m: 0.3, omega_l: 0.7 },
+        ];
+        for bad in bad_cases {
+            let mut s = base.clone();
+            s.meta.cosmology = Some(bad);
+            let mut bytes = Vec::new();
+            s.write_cgs1(&mut bytes).unwrap();
+            let rt = GasSnapshot::read_cgs1(bytes.as_slice(), "bad".into()).unwrap();
+            assert_eq!(
+                rt.meta.cosmology, None,
+                "malformed CGS1 cosmology trailer {bad:?} must be rejected to None"
+            );
+        }
     }
 }
