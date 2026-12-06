@@ -594,6 +594,7 @@ fn uv_pins_cover_every_desktop_target_with_a_sha256() {
     assert_eq!(uv_pin_for("1.0\nnot-hex  uv-x.zip\n", "uv-x.zip"), None);
 }
 
+#[cfg(unix)]
 fn test_pin(bytes: &[u8], asset: &str, url: String) -> UvPin {
     UvPin {
         version: "9.9.9".into(),
