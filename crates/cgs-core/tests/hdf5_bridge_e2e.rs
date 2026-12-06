@@ -45,8 +45,9 @@ fn write_fixture(flavor: &str, tag: &str) -> Option<PathBuf> {
 
 /// [`write_fixture`] plus `n_stars` PartType4 stars without `StellarHsml`.
 fn write_fixture_with_stars(flavor: &str, tag: &str, n_stars: usize) -> Option<PathBuf> {
+    let ext = if flavor == "fire_snapdir" { "" } else { ".hdf5" };
     let out = std::env::temp_dir().join(format!(
-        "cgs_bridge_e2e_{}_{tag}_{flavor}.hdf5",
+        "cgs_bridge_e2e_{}_{tag}_{flavor}{ext}",
         std::process::id()
     ));
     let script = repo_root().join("scripts/tests/hdf5_fixture.py");
@@ -468,4 +469,79 @@ fn deferred_star_hsml_survives_the_snapshot_cache() {
         let _ = std::fs::remove_file(p);
     }
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn hdf5_bridge_fire2_multishard_snapdir_with_stars_end_to_end() {
+    let Some(snapdir) = write_fixture_with_stars("fire_snapdir", "snapdir", 24) else {
+        return;
+    };
+    let result = load_hdf5_subvolume(&snapdir, &SubvolumeFilter::default());
+    let _ = std::fs::remove_dir_all(&snapdir);
+    let (snap, stats) = result.expect("multi-shard FIRE-2 snapdir load");
+    assert_eq!(snap.meta.format, SimFormat::GizmoFire);
+    assert_eq!(snap.len(), 64);
+    assert_eq!(stats.shards_total, 2);
+    assert_eq!(stats.shards_read, 2);
+    let stars = snap.stars.as_ref().expect("PartType4 stars from shard 1");
+    assert_eq!(stars.len(), 24);
+    assert!(stars.age_gyr.iter().all(|&a| a.is_finite() && a > 0.0));
+    assert!(stars
+        .metallicity_zsun
+        .iter()
+        .all(|&z| (z - 1.0).abs() < 1e-4));
+}
+
+#[test]
+fn hdf5_bridge_fire2_and_nonmetal_gizmo_skip_eeos_clamp_end_to_end() {
+    for flavor in ["fire_dense", "fire_nonmetal"] {
+        let Some(path) = write_fixture(flavor, "eeos_bypass") else {
+            return;
+        };
+        let result = load_hdf5_subvolume(&path, &SubvolumeFilter::default());
+        let _ = std::fs::remove_file(&path);
+        let (snap, _) = result.expect("dense GIZMO/FIRE-2 load");
+        assert_eq!(snap.meta.format, SimFormat::GizmoFire, "{flavor}");
+        assert_eq!(
+            snap.meta.eeos_reconstructed_cells, 0,
+            "{flavor}: FIRE-2/GIZMO must bypass SH03 eEOS clamp"
+        );
+        assert!(
+            snap.nh_cm3.iter().all(|&nh| nh >= 0.5),
+            "{flavor}: expected high-density gas"
+        );
+        assert!(
+            snap.temp_k.iter().all(|&t| (t - 120.0).abs() < 1e-3),
+            "{flavor}: cold dense gas must keep 120 K without 1000 K eEOS clamp"
+        );
+    }
+}
+
+#[test]
+fn hdf5_bridge_fire2_isolated_and_fire3_15col_end_to_end() {
+    let Some(iso_path) = write_fixture_with_stars("fire_isolated", "iso", 8) else {
+        return;
+    };
+    let iso_res = load_hdf5_subvolume(&iso_path, &SubvolumeFilter::default());
+    let _ = std::fs::remove_file(&iso_path);
+    let (iso_snap, _) = iso_res.expect("isolated ComovingIntegrationOn=0 FIRE-2 load");
+    assert_eq!(iso_snap.meta.format, SimFormat::GizmoFire);
+    let stars = iso_snap.stars.as_ref().expect("isolated FIRE-2 PartType4");
+    assert_eq!(stars.len(), 8);
+    assert!(stars.age_gyr.iter().all(|&a| a.is_finite() && a > 0.0));
+
+    let Some(f3_path) = write_fixture("fire3", "f3") else {
+        return;
+    };
+    let f3_res = load_hdf5_subvolume(&f3_path, &SubvolumeFilter::default());
+    let _ = std::fs::remove_file(&f3_path);
+    let (f3_snap, _) = f3_res.expect("FIRE-3 15-col Metallicity load");
+    assert_eq!(f3_snap.meta.format, SimFormat::GizmoFire);
+    let el = f3_snap
+        .element_abundances
+        .as_ref()
+        .expect("FIRE-3 15-col tracked elements");
+    assert_eq!(el.h_frac.len(), 64);
+    assert!((el.c_frac[0] - 2e-3).abs() < 1e-6);
+    assert!((el.fe_frac[0] - 1.2e-3).abs() < 1e-6);
 }
