@@ -4060,6 +4060,134 @@ use std::io::Read;
             assert_eq!(parsed.manifest.sim_code, want, "flavor {flavor}");
         }
 
+        // EnzoGrid /api/simulation/inspect: cosmological, non-cosmological, and standalone Grid HDF5
+        let enzo_cosmo_dir = tmp_dir.join("DD0046");
+        std::fs::create_dir_all(&enzo_cosmo_dir).unwrap();
+        std::fs::write(
+            enzo_cosmo_dir.join("DD0046"),
+            "ComovingCoordinates = 1\n\
+             CosmologyCurrentRedshift = 1.0 # z=1\n\
+             CosmologyHubbleConstantNow = 0.7 // little h\n\
+             CosmologyComovingBoxSize = 14.0\n\
+             TopGridDimensions = 64 64 64 # root grid\n\
+             InitialTime = 5.5\n\
+             InitialCycleNumber = 42\n",
+        )
+        .unwrap();
+        std::fs::write(enzo_cosmo_dir.join("DD0046.hierarchy"), "Grid = 1\n").unwrap();
+        let req_cosmo = serde_json::json!({ "path": enzo_cosmo_dir.to_string_lossy() });
+        let resp_cosmo = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/simulation/inspect")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(req_cosmo.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_cosmo.status(), StatusCode::OK);
+        let parsed_cosmo: SimulationInspectResponse = serde_json::from_slice(
+            &resp_cosmo.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(parsed_cosmo.manifest.sim_code, SimCodeKind::EnzoGrid);
+        assert_eq!(parsed_cosmo.manifest.redshift, Some(1.0));
+        assert_eq!(parsed_cosmo.hubble, Some(0.7));
+        assert_eq!(parsed_cosmo.root_grid_size, Some([64, 64, 64]));
+        assert_eq!(parsed_cosmo.cycle, Some(42));
+        let bx_cosmo = parsed_cosmo.manifest.box_size_kpc.expect("cosmological enzo box_size_kpc");
+        assert!((bx_cosmo - 10_000.0).abs() < 1e-6, "got {bx_cosmo}");
+        assert!(parsed_cosmo.warnings.is_empty(), "{:?}", parsed_cosmo.warnings);
+
+        let enzo_noncosmo_dir = tmp_dir.join("DD0002");
+        std::fs::create_dir_all(&enzo_noncosmo_dir).unwrap();
+        let len_cm = 80.0 * cgs_core::universal_import::KPC_CM;
+        std::fs::write(
+            enzo_noncosmo_dir.join("DD0002"),
+            format!(
+                "ComovingCoordinates = 0 # isolated box\n\
+                 CosmologyComovingBoxSize = 999.0 # stale value must be ignored\n\
+                 LengthUnits = {len_cm:.12e} // 80 kpc\n\
+                 DomainLeftEdge = -0.5 -0.5 -0.5\n\
+                 DomainRightEdge = 0.5 0.5 0.5\n\
+                 TopGridDimensions = 16 16 16\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(enzo_noncosmo_dir.join("DD0002.hierarchy"), "Grid = 1\n").unwrap();
+        let req_noncosmo = serde_json::json!({ "path": enzo_noncosmo_dir.to_string_lossy() });
+        let resp_noncosmo = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/simulation/inspect")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(req_noncosmo.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_noncosmo.status(), StatusCode::OK);
+        let parsed_noncosmo: SimulationInspectResponse = serde_json::from_slice(
+            &resp_noncosmo.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(parsed_noncosmo.manifest.sim_code, SimCodeKind::EnzoGrid);
+        assert_eq!(parsed_noncosmo.manifest.redshift, None);
+        assert_eq!(parsed_noncosmo.hubble, None);
+        let bx_nc = parsed_noncosmo
+            .manifest
+            .box_size_kpc
+            .expect("non-cosmological enzo box_size_kpc from LengthUnits");
+        assert!((bx_nc - 80.0).abs() < 1e-6, "got {bx_nc}");
+        assert!(parsed_noncosmo.warnings.is_empty(), "{:?}", parsed_noncosmo.warnings);
+
+        let enzo_grid_h5 = tmp_dir.join("enzo_grid_only.hdf5");
+        let enzo_h5_script = r#"
+import sys, h5py, numpy as np
+with h5py.File(sys.argv[1], "w") as f:
+    g = f.create_group("Grid00000001")
+    g.create_dataset("Density", data=np.ones((8, 8, 8), dtype="<f8"))
+    g.create_dataset("Temperature", data=np.full((8, 8, 8), 1e5, dtype="<f8"))
+"#;
+        let st_eh5 = std::process::Command::new(&python)
+            .args(["-c", enzo_h5_script, enzo_grid_h5.to_str().unwrap()])
+            .status()
+            .expect("create standalone Enzo grid hdf5");
+        assert!(st_eh5.success());
+        let req_eh5 = serde_json::json!({ "path": enzo_grid_h5.to_string_lossy() });
+        let resp_eh5 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/simulation/inspect")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(req_eh5.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_eh5.status(), StatusCode::OK);
+        let parsed_eh5: SimulationInspectResponse = serde_json::from_slice(
+            &resp_eh5.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(parsed_eh5.manifest.sim_code, SimCodeKind::EnzoGrid);
+        assert_eq!(parsed_eh5.manifest.part_types.gas, 512);
+        assert_eq!(parsed_eh5.manifest.box_size_kpc, None);
+        assert_eq!(parsed_eh5.manifest.redshift, None);
+        assert_eq!(parsed_eh5.hubble, None);
+        assert!(
+            parsed_eh5.warnings.is_empty(),
+            "standalone Enzo Grid HDF5 must not emit Gadget/PartType0 warnings: {:?}",
+            parsed_eh5.warnings
+        );
+
         // Slimmed cutouts use TNG GFM_* field names; inspect must detect FIRE-2/SIMBA from
         // CutoutInfo.Selection["source"] and Header SimulationName, without matching "campfire".
         let slim_script = r#"
