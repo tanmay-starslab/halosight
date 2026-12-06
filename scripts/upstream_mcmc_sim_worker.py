@@ -572,17 +572,259 @@ def run_galfit(file_path: Path | None, filename: str | None, params: dict[str, A
     }
 
 
+def _parse_photometry_bands(file_path: Path) -> list[dict[str, Any]]:
+    """Parse a photometry table (CSV/TSV/DAT/ECSV/CAT) into EAZY PhotometryBand rows."""
+    raw = file_path.read_text(encoding="utf-8", errors="replace")
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
+    if len(lines) < 2:
+        return []
+
+    first = lines[0]
+    if "," in first:
+        rows = list(csv.reader(lines))
+    elif "\t" in first:
+        rows = list(csv.reader(lines, delimiter="\t"))
+    else:
+        rows = [ln.split() for ln in lines]
+    if len(rows) < 2:
+        return []
+
+    headers = [h.strip().lower() for h in rows[0]]
+
+    def _find_col(candidates: tuple[str, ...]) -> int | None:
+        for cand in candidates:
+            if cand in headers:
+                return headers.index(cand)
+        for idx, h in enumerate(headers):
+            for cand in candidates:
+                if cand in h:
+                    return idx
+        return None
+
+    band_col = _find_col(("band", "filter", "filter_name", "name"))
+    lam_col = _find_col(("lambda_um", "wavelength_um", "lambda", "wavelength", "lam_um", "wave"))
+    flux_col = _find_col(("flux_ujy", "fnu_ujy", "flux", "fnu", "f_nu"))
+    err_col = _find_col(("flux_err_ujy", "flux_err", "fnu_err", "ferr", "err", "sigma"))
+
+    if lam_col is None or flux_col is None:
+        return []
+
+    bands: list[dict[str, Any]] = []
+    for idx, r in enumerate(rows[1:]):
+        if len(bands) >= 64:
+            break
+        if max(lam_col, flux_col) >= len(r):
+            continue
+        lam = _safe_float(r[lam_col])
+        flux = _safe_float(r[flux_col])
+        if lam is None or flux is None or lam <= 0:
+            continue
+        # Convert Angstroms to microns if clearly in Angstroms (> 100)
+        if lam > 100.0:
+            lam = lam * 1e-4
+        err = None
+        if err_col is not None and err_col < len(r):
+            err = _safe_float(r[err_col])
+        if err is None or err <= 0:
+            err = max(abs(flux) * 0.05, 1e-3)
+        band_name = (
+            r[band_col].strip()
+            if band_col is not None and band_col < len(r) and r[band_col].strip()
+            else f"B{idx + 1}"
+        )
+        bands.append({
+            "band": band_name,
+            "lambda_um": float(lam),
+            "flux_ujy": float(flux),
+            "flux_err_ujy": float(err),
+        })
+    return bands
+
+
+def _run_eazy_photoz_upstream(
+    bands: list[dict[str, Any]],
+    filename: str,
+    params: dict[str, Any],
+) -> tuple[dict[str, Any] | None, list[str]]:
+    """Attempt real upstream `eazy` photo-z execution on parsed broadband photometry."""
+    import tempfile
+    import numpy as np  # type: ignore
+
+    try:
+        import eazy  # type: ignore
+        from eazy import photoz as eazy_photoz  # type: ignore
+    except Exception as exc:
+        return None, [f"Failed to import upstream eazy: {exc}"]
+
+    if len(bands) < 2:
+        return None, ["Need at least 2 valid photometric bands (lambda_um, flux_ujy) to run upstream eazy."]
+
+    z_min = max(0.0, min(14.0, float(params.get("z_min", 0.0))))
+    z_max = max(z_min + 0.5, min(15.0, float(params.get("z_max", 12.0))))
+    z_step = max(0.01, min(0.25, float(params.get("z_step", 0.05))))
+    sys_err = max(0.0, min(0.5, float(params.get("sys_err", 0.03))))
+    apply_prior = bool(params.get("apply_prior", False))
+
+    # Locate bundled eazy data directory (templates/FILTER.RES)
+    data_path_fn = getattr(eazy, "utils", None)
+    eazy_data_dir = None
+    if data_path_fn is not None and hasattr(data_path_fn, "path_to_eazy_data"):
+        try:
+            cand = Path(data_path_fn.path_to_eazy_data())
+            if cand.exists():
+                eazy_data_dir = cand
+        except Exception:
+            eazy_data_dir = None
+
+    with tempfile.TemporaryDirectory(prefix="cgs-eazy-") as td:
+        td_path = Path(td)
+        # Build minimal top-hat filter response file matching the uploaded bands
+        filter_res = td_path / "FILTER.RES.custom"
+        res_lines: list[str] = []
+        trans_lines: list[str] = []
+        cat_cols = ["id"]
+        cat_vals = ["1"]
+        for i, b in enumerate(bands, start=1):
+            lam_a = b["lambda_um"] * 1e4
+            dl = max(lam_a * 0.1, 200.0)
+            res_lines.append(f"4 {b['band']} lambda_c={lam_a:.1f}")
+            res_lines.append(f"1 {lam_a - dl:.2f} 0.0")
+            res_lines.append(f"2 {lam_a - 0.5 * dl:.2f} 1.0")
+            res_lines.append(f"3 {lam_a + 0.5 * dl:.2f} 1.0")
+            res_lines.append(f"4 {lam_a + dl:.2f} 0.0")
+            fcol = f"f_{i}"
+            ecol = f"e_{i}"
+            trans_lines.append(f"{fcol} F{i}")
+            trans_lines.append(f"{ecol} E{i}")
+            cat_cols.extend([fcol, ecol])
+            cat_vals.extend([f"{b['flux_ujy']:.6g}", f"{b['flux_err_ujy']:.6g}"])
+        filter_res.write_text("\n".join(res_lines) + "\n", encoding="utf-8")
+        trans_file = td_path / "zphot.translate"
+        trans_file.write_text("\n".join(trans_lines) + "\n", encoding="utf-8")
+        cat_file = td_path / "catalog.dat"
+        cat_file.write_text(
+            "# " + " ".join(cat_cols) + "\n" + " ".join(cat_vals) + "\n",
+            encoding="utf-8",
+        )
+
+        # Prefer installed eazy templates if present; otherwise report missing templates honestly
+        templates_file = None
+        if eazy_data_dir is not None:
+            for cand_name in (
+                "templates/corr_sfhz_13.param",
+                "templates/fsps_full/tweak_fsps_QSF_12_v3.param",
+                "templates/eazy_v1.3.spectra.param",
+            ):
+                p = eazy_data_dir / cand_name
+                if p.exists():
+                    templates_file = str(p)
+                    break
+
+        if templates_file is None:
+            return None, [
+                "Upstream eazy package is installed but EAZY template files were not found in eazy data path; parsed photometry bands returned for Analytical Preview."
+            ]
+
+        ez_params = {
+            "CATALOG_FILE": str(cat_file),
+            "FILTERS_RES": str(filter_res),
+            "TEMPLATES_FILE": templates_file,
+            "Z_MIN": z_min,
+            "Z_MAX": z_max,
+            "Z_STEP": z_step,
+            "Z_STEP_TYPE": 0,
+            "SYS_ERR": sys_err,
+            "APPLY_PRIOR": "y" if apply_prior else "n",
+            "MAIN_OUTPUT_FILE": str(td_path / "photz"),
+            "PRIOR_ABZP": 23.9,
+        }
+        try:
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                pz = eazy_photoz.PhotoZ(
+                    param_file=None,
+                    translate_file=str(trans_file),
+                    zeropoint_file=None,
+                    params=ez_params,
+                    load_prior=apply_prior,
+                    load_products=False,
+                )
+                pz.fit_catalog(idx=np.array([0]), verbose=False)
+                zgrid = np.asarray(pz.zgrid, dtype=np.float64)
+                lnp = np.asarray(pz.lnp[0], dtype=np.float64)
+                lnp = lnp - np.nanmax(lnp)
+                prob = np.exp(np.clip(lnp, -700.0, 0.0))
+                area = float(np.trapezoid(prob, zgrid)) if hasattr(np, "trapezoid") else float(np.trapz(prob, zgrid))
+                if area > 0 and math.isfinite(area):
+                    prob = prob / area
+                dz = np.diff(zgrid, prepend=zgrid[0])
+                cdf = np.cumsum(prob * dz)
+                if cdf[-1] > 0:
+                    cdf = cdf / cdf[-1]
+                peak_idx = int(np.argmax(prob))
+                z_peak = float(zgrid[peak_idx])
+                z_16 = float(np.interp(0.16, cdf, zgrid))
+                z_med = float(np.interp(0.50, cdf, zgrid))
+                z_84 = float(np.interp(0.84, cdf, zgrid))
+                odds_mask = np.abs(zgrid - z_peak) <= 0.1 * (1.0 + z_peak)
+                odds = float(np.sum(prob[odds_mask] * dz[odds_mask]))
+                odds = max(0.0, min(1.0, odds))
+                chi2_val = float(pz.chi2_best[0]) if hasattr(pz, "chi2_best") else 1.0
+                dof = max(1, len(bands) - 1)
+                chi2_red = chi2_val / dof
+                fmodel = np.asarray(pz.fmodel[0], dtype=np.float64) if hasattr(pz, "fmodel") else None
+        except Exception as exc:
+            return None, [f"Upstream eazy execution failed ({exc}); parsed photometry bands returned for Analytical Preview."]
+
+        pz_curve = [
+            {
+                "z": float(zgrid[i]),
+                "p_z": float(prob[i]),
+                "cdf": float(cdf[i]),
+                "chi2": float(pz.chi2_fit[0, i]) if hasattr(pz, "chi2_fit") else 0.0,
+            }
+            for i in range(len(zgrid))
+        ]
+        band_fits = []
+        for i, b in enumerate(bands):
+            mod_f = float(fmodel[i]) if (fmodel is not None and i < len(fmodel) and math.isfinite(float(fmodel[i]))) else b["flux_ujy"]
+            band_fits.append({
+                "band": b["band"],
+                "lambda_um": b["lambda_um"],
+                "flux_obs_ujy": b["flux_ujy"],
+                "flux_err_ujy": b["flux_err_ujy"],
+                "flux_model_ujy": mod_f,
+            })
+
+        return {
+            "mode": "eazy_photoz",
+            "filename": filename,
+            "z_peak": z_peak,
+            "z_med": z_med,
+            "z_16": z_16,
+            "z_84": z_84,
+            "odds": odds,
+            "chi2_red": chi2_red,
+            "pz_integral": 1.0,
+            "pz_curve": pz_curve,
+            "band_fits": band_fits,
+            "bands": bands,
+        }, []
+
+
 def run_eazy_sextractor(file_path: Path | None, filename: str | None, params: dict[str, Any]) -> dict[str, Any]:
     probe = probe_toolkit("eazy-sextractor")
     has_sep = any(p["name"] == "sep" and p["installed"] for p in probe["packages"])
+    has_eazy = any(p["name"] == "eazy" and p["installed"] for p in probe["packages"])
     has_astropy = any(p["name"] == "astropy" and p["installed"] for p in probe["packages"])
-    if not has_sep:
+    upstream_any = has_sep or has_eazy
+
+    if not upstream_any:
         return {
             "engine_mode": "analytical_preview",
             "upstream_available": False,
             "env_group": "sed",
             "packages": probe["packages"],
-            "warnings": ["sep/eazy not installed in managed sed environment."],
+            "warnings": ["eazy/sep not installed in managed sed environment."],
             "result": None,
         }
     if file_path is None or not filename:
@@ -591,20 +833,67 @@ def run_eazy_sextractor(file_path: Path | None, filename: str | None, params: di
             "upstream_available": True,
             "env_group": "sed",
             "packages": probe["packages"],
-            "warnings": ["Upload a 2D FITS image to run upstream SEP source extraction."],
+            "warnings": [
+                "Upload a 2D FITS image (for upstream SEP extraction) or a photometry catalog CSV/DAT (for upstream EAZY photo-z)."
+            ],
             "result": None,
         }
 
     ext = Path(filename).suffix.lower()
-    if ext not in (".fits", ".fit") or not has_astropy:
+    if ext not in (".fits", ".fit"):
         info = inspect_file(file_path, filename)
+        parsed_bands = _parse_photometry_bands(file_path)
+        if has_eazy and len(parsed_bands) >= 2:
+            eazy_res, eazy_warnings = _run_eazy_photoz_upstream(parsed_bands, filename, params)
+            if eazy_res is not None:
+                return {
+                    "engine_mode": "upstream",
+                    "upstream_available": True,
+                    "env_group": "sed",
+                    "packages": probe["packages"],
+                    "warnings": eazy_warnings,
+                    "result": eazy_res,
+                }
+            return {
+                "engine_mode": "analytical_preview",
+                "upstream_available": True,
+                "env_group": "sed",
+                "packages": probe["packages"],
+                "warnings": eazy_warnings,
+                "result": {
+                    "mode": "catalog_bands",
+                    "filename": filename,
+                    "bands": parsed_bands,
+                    "catalog_inspection": info,
+                },
+            }
+        warn_msg = (
+            "Parsed photometry catalog; install eazy in the managed sed env for upstream photo-z or run Analytical Preview."
+            if not has_eazy
+            else "Catalog inspected; need >= 2 bands with wavelength (lambda_um) and flux (flux_ujy) columns for upstream EAZY."
+        )
         return {
             "engine_mode": "analytical_preview",
             "upstream_available": True,
             "env_group": "sed",
             "packages": probe["packages"],
-            "warnings": ["Catalog inspected; upload a 2D FITS image for upstream SEP extraction or use exported zphot.param with eazy."],
-            "result": {"catalog_inspection": info},
+            "warnings": [warn_msg],
+            "result": {
+                "mode": "catalog_bands",
+                "filename": filename,
+                "bands": parsed_bands,
+                "catalog_inspection": info,
+            },
+        }
+
+    if not has_sep or not has_astropy:
+        return {
+            "engine_mode": "analytical_preview",
+            "upstream_available": upstream_any,
+            "env_group": "sed",
+            "packages": probe["packages"],
+            "warnings": ["sep and astropy are required in the managed sed environment for 2D FITS source extraction."],
+            "result": None,
         }
 
     import numpy as np  # type: ignore
@@ -629,23 +918,117 @@ def run_eazy_sextractor(file_path: Path | None, filename: str | None, params: di
 
     img = np.nan_to_num(img, nan=0.0, posinf=0.0, neginf=0.0)
     bw = max(8, min(128, int(params.get("back_size", 32))))
-    thresh = max(0.5, min(20.0, float(params.get("detect_thresh", 2.5))))
+    fw = max(1, min(7, int(params.get("back_filtersize", 3))))
+    thresh = max(0.5, min(25.0, float(params.get("detect_thresh", 2.5))))
     minarea = max(1, min(200, int(params.get("min_area", 5))))
-    bkg = sep.Background(img, bw=bw, bh=bw)
+    deblend_mincont = max(0.0, min(1.0, float(params.get("deblend_mincont", 0.005))))
+    kron_k = max(1.0, min(5.0, float(params.get("kron_k", 2.5))))
+    kron_min_radius = max(1.0, min(6.0, float(params.get("kron_min_radius", 3.5))))
+    mag_zeropoint = max(-50.0, min(50.0, float(params.get("mag_zeropoint", 28.08))))
+    gain = max(0.01, min(1e6, float(params.get("gain", 2.0))))
+
+    bkg = sep.Background(img, bw=bw, bh=bw, fw=fw, fh=fw)
+    rms_2d = bkg.rms()
     data_sub = img - bkg
-    objects = sep.extract(data_sub, thresh, err=bkg.globalrms, minarea=minarea)
+    extracted = sep.extract(
+        data_sub,
+        thresh,
+        err=rms_2d,
+        minarea=minarea,
+        deblend_cont=deblend_mincont,
+        segmentation_map=True,
+    )
+    if isinstance(extracted, tuple):
+        objects, _segmap = extracted
+    else:
+        objects = extracted
+
+    n_obj = len(objects)
+    if n_obj > 0:
+        x_arr = objects["x"]
+        y_arr = objects["y"]
+        a_arr = np.maximum(objects["a"], 1e-3)
+        b_arr = np.maximum(objects["b"], 1e-3)
+        theta_arr = objects["theta"]
+        kronrad, krflag = sep.kron_radius(data_sub, x_arr, y_arr, a_arr, b_arr, theta_arr, 6.0)
+        kron_eff = np.maximum(kronrad, kron_min_radius / kron_k)
+        flux_auto, fluxerr_auto, auto_flag = sep.sum_ellipse(
+            data_sub,
+            x_arr,
+            y_arr,
+            a_arr,
+            b_arr,
+            theta_arr,
+            kron_k * kron_eff,
+            subpix=5,
+            err=rms_2d,
+            gain=gain,
+        )
+        r_half, _ = sep.flux_radius(
+            data_sub,
+            x_arr,
+            y_arr,
+            6.0 * a_arr,
+            0.5,
+            normflux=flux_auto,
+            subpix=5,
+        )
+    else:
+        kron_eff = np.array([], dtype=np.float64)
+        krflag = np.array([], dtype=np.int32)
+        flux_auto = np.array([], dtype=np.float64)
+        fluxerr_auto = np.array([], dtype=np.float64)
+        auto_flag = np.array([], dtype=np.int32)
+        r_half = np.array([], dtype=np.float64)
+
+    global_rms = max(float(bkg.globalrms), 1e-9)
     top = []
-    for i in range(min(50, len(objects))):
+    # Sort by descending flux_auto (matching Rust catalog ordering)
+    order = np.argsort(-flux_auto) if n_obj > 0 else []
+    for rank, idx in enumerate(order[:100], start=1):
+        i = int(idx)
         o = objects[i]
+        a_val = float(max(o["a"], 1e-3))
+        b_val = float(max(o["b"], 1e-3))
+        theta_deg = float(math.degrees(float(o["theta"])))
+        ellip = float(max(0.0, min(1.0, 1.0 - b_val / max(a_val, 1e-6))))
+        kr = float(kron_eff[i])
+        fa = float(flux_auto[i])
+        fe = float(fluxerr_auto[i])
+        mag = float(mag_zeropoint - 2.5 * math.log10(max(fa, 1e-6)))
+        r50 = float(r_half[i]) if math.isfinite(float(r_half[i])) else a_val
+        peak_val = float(o["peak"])
+        obj_flag = int(o["flag"]) if "flag" in objects.dtype.names else 0
+        comb_flag = int(obj_flag | int(krflag[i]) | int(auto_flag[i]))
         top.append({
-            "id": i + 1,
+            "id": rank,
             "x": float(o["x"]),
             "y": float(o["y"]),
+            "a": a_val,
+            "b": b_val,
+            "a_px": a_val,
+            "b_px": b_val,
+            "theta_deg": theta_deg,
+            "ellipticity": ellip,
+            "kron_radius": kr,
+            "kron_a_px": float(kron_k * kr * a_val),
+            "kron_b_px": float(kron_k * kr * b_val),
             "flux": float(o["flux"]),
-            "peak": float(o["peak"]),
-            "a": float(o["a"]),
-            "b": float(o["b"]),
+            "flux_auto": fa,
+            "fluxerr_auto": fe,
+            "mag_auto": mag,
+            "half_light_radius_px": r50,
+            "peak": peak_val,
+            "peak_snr": float(peak_val / global_rms),
+            "deblended": bool(obj_flag & 2),
+            "flags": comb_flag,
         })
+
+    # Compact downsampled preview of background-subtracted image for modal 2D overlay
+    h_img, w_img = int(img.shape[0]), int(img.shape[1])
+    step_y = max(1, math.ceil(h_img / 128))
+    step_x = max(1, math.ceil(w_img / 128))
+    preview_sub = data_sub[::step_y, ::step_x]
     return {
         "engine_mode": "upstream",
         "upstream_available": True,
@@ -653,12 +1036,22 @@ def run_eazy_sextractor(file_path: Path | None, filename: str | None, params: di
         "packages": probe["packages"],
         "warnings": [],
         "result": {
+            "mode": "sep_extract",
             "filename": filename,
-            "shape": [int(img.shape[0]), int(img.shape[1])],
+            "shape": [h_img, w_img],
+            "width": w_img,
+            "height": h_img,
+            "back_size": bw,
+            "deblend_mincont": deblend_mincont,
+            "kron_k": kron_k,
             "global_back": float(bkg.globalback),
             "global_rms": float(bkg.globalrms),
-            "n_sources": int(len(objects)),
+            "n_sources": n_obj,
+            "n_deblended": int(sum(1 for s in top if s["deblended"])),
             "sources": top,
+            "preview_width": int(preview_sub.shape[1]),
+            "preview_height": int(preview_sub.shape[0]),
+            "preview_sub_image": [round(float(v), 4) for v in preview_sub.ravel()],
         },
     }
 

@@ -4677,13 +4677,20 @@ pub async fn serve(bind_addr: &str, state: AppState) -> Result<(), std::io::Erro
 
 /// Handler for `POST /api/toolkits/eazy-sextractor/run`.
 async fn eazy_sextractor_run_handler(
+    axum::extract::State(state): axum::extract::State<AppState>,
     axum::Json(req): axum::Json<cgs_core::eazy_sextractor_toolkit::EazySextractorRequest>,
 ) -> Result<
     axum::Json<cgs_core::eazy_sextractor_toolkit::EazySextractorResponse>,
     (axum::http::StatusCode, axum::Json<serde_json::Value>),
 > {
+    let (python_exe, _) = state
+        .envs
+        .toolkit_python("eazy-sextractor", resolve_python_executable);
     let resp = tokio::task::spawn_blocking(move || {
-        cgs_core::eazy_sextractor_toolkit::run_eazy_sextractor_toolkit(&req)
+        cgs_core::eazy_sextractor_toolkit::run_eazy_sextractor_toolkit_with_python(
+            &req,
+            Some(python_exe.as_str()),
+        )
     })
     .await
     .map_err(|e| {
@@ -4695,15 +4702,21 @@ async fn eazy_sextractor_run_handler(
     Ok(axum::Json(resp))
 }
 
-/// Handler for `GET /api/toolkits/eazy-sextractor/engines`.
+/// Handler for `GET /api/toolkits/eazy-sextractor/engines` (and `/status`).
 async fn eazy_sextractor_engines_handler(
+    axum::extract::State(state): axum::extract::State<AppState>,
 ) -> Result<
     axum::Json<cgs_core::eazy_sextractor_toolkit::ExternalEngineProbe>,
     (axum::http::StatusCode, axum::Json<serde_json::Value>),
 > {
-    let probe = tokio::task::spawn_blocking(
-        cgs_core::eazy_sextractor_toolkit::detect_external_engines,
-    )
+    let (python_exe, _) = state
+        .envs
+        .toolkit_python("eazy-sextractor", resolve_python_executable);
+    let probe = tokio::task::spawn_blocking(move || {
+        cgs_core::eazy_sextractor_toolkit::detect_external_engines_with_python(Some(
+            python_exe.as_str(),
+        ))
+    })
     .await
     .map_err(|e| {
         (

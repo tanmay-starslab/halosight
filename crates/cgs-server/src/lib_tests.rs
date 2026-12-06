@@ -7503,6 +7503,72 @@ with h5py.File(path, "w") as f:
         assert!(probe_body["sep_python"]["name"].is_string());
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_eazy_sextractor_engines_reflects_managed_sed_env_dynamically() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-eazy-managed-env-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let envs_root = tmp.join("envs");
+        let _ = std::fs::create_dir_all(&envs_root);
+
+        let mut state = AppState::new("ui/dist", tmp.join("cache"));
+        state.envs = std::sync::Arc::new(crate::envs::EnvsManager::new(
+            Some(envs_root.clone()),
+            crate::envs::bundled_groups(),
+        ));
+        let app = build_router(state);
+
+        // Install a mock managed `sed` environment python after AppState creation
+        // and verify `/api/toolkits/eazy-sextractor/engines` picks it up without staleness.
+        let env_dir_name = "0123456789abcdef-fedcba9876543210";
+        let sed_bin = envs_root
+            .join("envs")
+            .join("sed")
+            .join(env_dir_name)
+            .join("venv")
+            .join("bin");
+        std::fs::create_dir_all(&sed_bin).unwrap();
+        std::fs::write(
+            envs_root.join("envs").join("sed").join("current"),
+            format!("{env_dir_name}\n"),
+        )
+        .unwrap();
+        let fake_py = sed_bin.join("python");
+        std::fs::write(
+            &fake_py,
+            "#!/bin/sh\ncase \"$2\" in\n  *\"import eazy\"*) echo \"0.8.7-managed\" ;;\n  *\"import sep\"*) echo \"1.4.1-managed\" ;;\n  *) exit 1 ;;\nesac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_py, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/toolkits/eazy-sextractor/engines")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["eazy_py"]["available"].as_bool(), Some(true));
+        assert_eq!(body["eazy_py"]["version_hint"].as_str(), Some("0.8.7-managed"));
+        assert_eq!(body["sep_python"]["available"].as_bool(), Some(true));
+        assert_eq!(body["sep_python"]["version_hint"].as_str(), Some("1.4.1-managed"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     #[tokio::test]
     async fn test_bagpipes_run_seeds_from_preset_and_rejects_out_of_range() {
         let post = |body: serde_json::Value| {
