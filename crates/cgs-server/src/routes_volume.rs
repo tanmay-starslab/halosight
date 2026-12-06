@@ -1965,6 +1965,7 @@ mod tests {
                 yhat: [0.0, 1.0, 0.0],
                 lhat: [0.0, 0.0, 1.0],
                 cosmology: None,
+                sanitized_counts: Default::default(),
             },
             x_kpc,
             y_kpc,
