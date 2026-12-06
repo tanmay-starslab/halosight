@@ -9,7 +9,7 @@
 
 .xrb-card {
   width: min(1420px, calc(100vw - 36px));
-  height: min(880px, calc(100vh - 36px));
+  height: min(880px, calc(var(--vh, 100vh) - 36px));
   border-radius: 14px;
   border: 1px solid var(--border-strong);
   background: var(--bg-surface-solid);

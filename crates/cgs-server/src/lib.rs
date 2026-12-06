@@ -689,7 +689,25 @@ impl AppState {
     pub fn with_auth_token(mut self, token: impl Into<String>) -> Self {
         let t = token.into().trim().to_string();
         self.auth_token = (!t.is_empty()).then_some(t);
-        self.notebook = self.notebook.with_token_protected(self.auth_token.is_some());
+        self.notebook = self
+            .notebook
+            .with_token_protected(self.auth_token.is_some())
+            .with_embedded_desktop(false);
+        self
+    }
+
+    /// Require a per-launch `token` on every API/WS/portal route for the Tauri desktop app's
+    /// embedded loopback server. Unlike `with_auth_token` (remote HPC workers), local Python
+    /// execution remains allowed when bound to loopback (`127.0.0.1` / `[::1]`) and is still
+    /// refused on any non-loopback bind.
+    pub fn with_desktop_launch_token(mut self, token: impl Into<String>) -> Self {
+        let t = token.into().trim().to_string();
+        self.auth_token = (!t.is_empty()).then_some(t);
+        let has_token = self.auth_token.is_some();
+        self.notebook = self
+            .notebook
+            .with_token_protected(false)
+            .with_embedded_desktop(has_token);
         self
     }
 

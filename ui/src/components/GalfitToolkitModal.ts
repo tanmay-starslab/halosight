@@ -158,8 +158,8 @@ function ensureGalfitStyles(): void {
     }
     .gf-card {
       width: min(1320px, calc(100vw - 28px));
-      height: min(820px, calc(100vh - 28px));
-      max-height: calc(100vh - 28px);
+      height: min(820px, calc(var(--vh, 100vh) - 28px));
+      max-height: calc(var(--vh, 100vh) - 28px);
       background: rgba(13, 17, 24, 0.98);
       border: 1px solid var(--border-strong, rgba(255, 255, 255, 0.16));
       border-radius: 14px;
@@ -171,8 +171,8 @@ function ensureGalfitStyles(): void {
     }
     .gf-backdrop.gf-fullwindow .gf-card {
       width: 100vw;
-      height: 100vh;
-      max-height: 100vh;
+      height: var(--vh, 100vh);
+      max-height: var(--vh, 100vh);
       border-radius: 0;
       border: none;
       box-shadow: none;

@@ -46,7 +46,7 @@ LATEX_EXPORT_RE = re.compile(
     r"\\(?:colhead|caption|tablecomments|begin\{|end\{|toprule|midrule|bottomrule|hline|tablehead)"
 )
 MD_LINK_RE = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)")
-HTML_LINK_RE = re.compile(r"""(?:src|href)=["']([^"']+)["']""")
+HTML_LINK_RE = re.compile(r"""(?:src|srcset|href)=["']([^"']+)["']""")
 
 
 def check_no_middle_dots(root: Path) -> Tuple[int, List[str]]:

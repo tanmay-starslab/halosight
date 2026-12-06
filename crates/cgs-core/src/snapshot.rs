@@ -580,6 +580,18 @@ impl GasSnapshot {
         self.element_abundances.as_ref().map_or(f64::NAN, |el| el.h_mass_fraction(i))
     }
 
+    /// Per-cell hydrogen mass fraction `X_H` used when `nh_cm3` was built, falling back to
+    /// [`crate::ionization::X_H_DEFAULT`] (`0.76`) when absent or outside `(0.1, 1.0]`.
+    #[inline]
+    pub fn cell_x_h(&self, i: usize) -> f64 {
+        let x_h = self.h_mass_fraction(i);
+        if x_h.is_finite() && x_h > 0.1 && x_h <= 1.0 {
+            x_h
+        } else {
+            crate::ionization::X_H_DEFAULT
+        }
+    }
+
     /// Tracked element mass fractions of cell `i`, when the snapshot carries a complete set.
     #[inline]
     fn tracked_elements(&self, i: usize) -> Option<crate::ionization::ElementMassFractions> {

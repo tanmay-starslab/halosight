@@ -431,6 +431,7 @@ async fn probe_upstream((python, env_group): (String, Option<String>), m: &LabMa
     let python = python.as_str();
     let mut cmd = Command::new(python);
     cmd.arg("-I")
+        .arg("-B")
         .arg("-c")
         .arg("import sys, importlib.metadata as m\ntry: print(m.version(sys.argv[1]))\nexcept Exception: print('')")
         .arg(&m.upstream.package)
@@ -898,7 +899,7 @@ async fn execute_lab_job(
         Err(e) => return finish(&mut record, "failed", Some(format!("log file: {e}")), None),
     };
     let mut cmd = Command::new(python);
-    cmd.arg("-I").arg(runtime).arg("--job-dir").arg(job_dir);
+    cmd.arg("-I").arg("-B").arg(runtime).arg("--job-dir").arg(job_dir);
     configure_sanitized_python_env(&mut cmd);
     cmd.env("MPLBACKEND", "Agg");
     #[cfg(unix)]
@@ -1701,6 +1702,180 @@ def run_script(action, inputs, options):
         assert_eq!(v["sessions"][0]["id"], sid);
         let (code, _) = call(&app, "PUT", "/api/labs/sessions/BAD", Body::from("{}")).await;
         assert_eq!(code, StatusCode::BAD_REQUEST);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn desktop_launch_token_allows_loopback_lab_run_while_remote_auth_token_refuses() {
+        let root = tmp_dir("policy");
+        let tk = demo_toolkits(&root);
+        let run_body = |input_ref: Option<&str>| {
+            let inputs = match input_ref {
+                Some(r) => json!({ "data": r }),
+                None => json!({}),
+            };
+            Body::from(
+                json!({
+                    "toolkit": "demo",
+                    "action": "echo",
+                    "inputs": inputs,
+                    "options": { "scale": 2.0 },
+                })
+                .to_string(),
+            )
+        };
+        async fn call_with_token(
+            app: axum::Router,
+            method: &str,
+            uri: &str,
+            token: Option<&str>,
+            body: Body,
+        ) -> (StatusCode, Value) {
+            let mut req = Request::builder()
+                .method(method)
+                .uri(uri)
+                .header("content-type", "application/json");
+            if let Some(tok) = token {
+                req = req.header("authorization", format!("Bearer {tok}"));
+            }
+            let resp = app.oneshot(req.body(body).unwrap()).await.unwrap();
+            let status = resp.status();
+            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            (
+                status,
+                serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null),
+            )
+        }
+
+        // 1. Desktop embedded server on loopback: requires Bearer token (401 without),
+        //    and with token passes the execution policy gate and runs Python cleanly
+        //    without writing __pycache__ into the toolkit directory.
+        let desktop_state = AppState::new(root.join("ui"), root.join("cache-desktop"))
+            .with_desktop_launch_token("desktop-launch-secret");
+        desktop_state.notebook.set_bind_addr("127.0.0.1:49152");
+        desktop_state
+            .labs
+            .set_overrides(Some("python3".into()), Some(tk.clone()));
+        let desktop_app = crate::build_router(desktop_state);
+
+        let (unauth_code, _) =
+            call_with_token(desktop_app.clone(), "POST", "/api/labs/run", None, run_body(None))
+                .await;
+        assert_eq!(
+            unauth_code,
+            StatusCode::UNAUTHORIZED,
+            "desktop embedded server must still require its per-launch Bearer token"
+        );
+
+        let sid = "s-desktop-policy-1";
+        let (up_code, up_v) = call_with_token(
+            desktop_app.clone(),
+            "POST",
+            &format!("/api/labs/sessions/{sid}/inputs/data?toolkit=demo&name=lines.dat"),
+            Some("desktop-launch-secret"),
+            Body::from("a b c"),
+        )
+        .await;
+        assert_eq!(up_code, StatusCode::OK, "{up_v}");
+        let input_ref = up_v["ref"].as_str().unwrap().to_string();
+
+        let (desktop_code, desktop_v) = call_with_token(
+            desktop_app.clone(),
+            "POST",
+            "/api/labs/run",
+            Some("desktop-launch-secret"),
+            run_body(Some(&input_ref)),
+        )
+        .await;
+        assert_eq!(
+            desktop_code,
+            StatusCode::ACCEPTED,
+            "desktop embedded loopback server must allow authenticated lab runs: {desktop_v}"
+        );
+        let job_id = desktop_v["job_id"].as_str().unwrap().to_string();
+        let mut terminal = Value::Null;
+        for _ in 0..300 {
+            let (_, v) = call_with_token(
+                desktop_app.clone(),
+                "GET",
+                &format!("/api/labs/jobs/{job_id}"),
+                Some("desktop-launch-secret"),
+                Body::empty(),
+            )
+            .await;
+            if matches!(
+                v["job"]["status"].as_str(),
+                Some("succeeded" | "failed" | "cancelled" | "interrupted")
+            ) {
+                terminal = v;
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(terminal["job"]["status"], "succeeded", "{terminal}");
+        assert!(
+            !tk.join("demo/__pycache__").exists() && !tk.join("_runtime/__pycache__").exists(),
+            "python -B must prevent writing __pycache__ into read-only bundled toolkits"
+        );
+
+        // 2. Desktop launch token on a non-loopback bind must still refuse with 403.
+        let desktop_non_loopback = AppState::new(root.join("ui"), root.join("cache-desktop-nl"))
+            .with_desktop_launch_token("desktop-launch-secret");
+        desktop_non_loopback.notebook.set_bind_addr("0.0.0.0:49152");
+        desktop_non_loopback
+            .labs
+            .set_overrides(Some("python3".into()), Some(tk.clone()));
+        let desktop_nl_app = crate::build_router(desktop_non_loopback);
+
+        let (nl_code, nl_v) = call_with_token(
+            desktop_nl_app,
+            "POST",
+            "/api/labs/run",
+            Some("desktop-launch-secret"),
+            run_body(None),
+        )
+        .await;
+        assert_eq!(
+            nl_code,
+            StatusCode::FORBIDDEN,
+            "non-loopback bind must still be refused: {nl_v}"
+        );
+
+        // 3. Remote worker (with_auth_token / CGS_AUTH_TOKEN) on loopback MUST still
+        //    default-deny Python execution with 403 unless CGS_ALLOW_LOCAL_PYTHON=1.
+        if std::env::var("CGS_ALLOW_LOCAL_PYTHON").ok().as_deref() != Some("1") {
+            let remote_state = AppState::new(root.join("ui"), root.join("cache-remote"))
+                .with_auth_token("remote-hpc-secret");
+            remote_state.notebook.set_bind_addr("127.0.0.1:49153");
+            remote_state
+                .labs
+                .set_overrides(Some("python3".into()), Some(tk));
+            let remote_app = crate::build_router(remote_state);
+
+            let (remote_code, remote_v) = call_with_token(
+                remote_app,
+                "POST",
+                "/api/labs/run",
+                Some("remote-hpc-secret"),
+                run_body(None),
+            )
+            .await;
+            assert_eq!(
+                remote_code,
+                StatusCode::FORBIDDEN,
+                "remote worker with CGS_AUTH_TOKEN must still default-deny lab runs: {remote_v}"
+            );
+            assert!(
+                remote_v["error"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("CGS_AUTH_TOKEN"),
+                "remote worker refusal must still cite CGS_AUTH_TOKEN: {remote_v}"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }

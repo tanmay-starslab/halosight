@@ -282,7 +282,7 @@ function ensureStyles(): void {
 }
 .gizmo-fire-backdrop.gizmo-fire-popout .gizmo-fire-dialog {
   width: 100vw;
-  height: 100vh;
+  height: var(--vh, 100vh);
   border-radius: 0;
   border: none;
 }

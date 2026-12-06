@@ -483,7 +483,7 @@ function ensureScaleLadderStyles(): void {
     }
     .sl-card {
       width: min(1160px, calc(100vw - 36px));
-      max-height: calc(100vh - 36px);
+      max-height: calc(var(--vh, 100vh) - 36px);
       display: flex;
       flex-direction: column;
       background: var(--bg-panel, #11151d);

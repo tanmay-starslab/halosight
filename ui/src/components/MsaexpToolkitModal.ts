@@ -320,7 +320,7 @@ function ensureStyles(): void {
   padding: 0;
   background: transparent;
   backdrop-filter: none;
-  min-height: 100vh;
+  min-height: var(--vh, 100vh);
 }
 .msaexp-dialog {
   width: min(1320px, 96vw);
@@ -337,7 +337,7 @@ function ensureStyles(): void {
 .msaexp-popout .msaexp-dialog {
   width: 100%;
   max-height: none;
-  min-height: 100vh;
+  min-height: var(--vh, 100vh);
   border-radius: 0;
   border: none;
 }
