@@ -2174,7 +2174,8 @@
   /* Controls view3d_rules switches off (tooltip gives the reason) */
   .v3d-render-btn:disabled,
   .v3d-pill-btn:disabled,
-  #v3d-controls .v3c-btn:disabled {
+  #v3d-controls .v3c-btn:disabled,
+  #v3d-controls select:disabled {
     opacity: 0.42;
     cursor: not-allowed;
   }
@@ -2514,7 +2515,7 @@
 
 <script type="module">
 import { ION_FALLBACK, velocityInfo } from "/portals/cgm/js/vizdata.js";
-import { view3dControlRules, firstExplorerField, gateControl, gasLayerMix, EXPLORER_LAYERS, VELOCITY_VIEWS, DEFAULT_BACKDROP } from "/portals/shared/js/view3d_rules.js";
+import { COLORBLIND_CMAP_REASON, view3dControlRules, firstExplorerField, gateControl, gasLayerMix, EXPLORER_LAYERS, VELOCITY_VIEWS, DEFAULT_BACKDROP } from "/portals/shared/js/view3d_rules.js";
 import { sfx } from "/portals/cgm/js/uisound.js";
 import { lut as colormapLut } from "/portals/shared/js/colormaps.js";
 import { createAstroSplatStageController } from "/portals/shared/js/astroSplatStageController.js";
@@ -2952,13 +2953,17 @@ function applyColorblindSafeMode(enabled) {
       sel.dispatchEvent(new Event("change", { bubbles: true }));
     }
     viewer?.setCmap?.("cividis");
-  } else if (priorCmapBeforeCvd) {
-    if (sel && Array.from(sel.options).some((o) => o.value === priorCmapBeforeCvd)) {
-      sel.value = priorCmapBeforeCvd;
-      sel.dispatchEvent(new Event("change", { bubbles: true }));
+    gateControl(sel, COLORBLIND_CMAP_REASON);
+  } else {
+    gateControl(sel, null);
+    if (priorCmapBeforeCvd) {
+      if (sel && Array.from(sel.options).some((o) => o.value === priorCmapBeforeCvd)) {
+        sel.value = priorCmapBeforeCvd;
+        sel.dispatchEvent(new Event("change", { bubbles: true }));
+      }
+      viewer?.setCmap?.(priorCmapBeforeCvd);
+      priorCmapBeforeCvd = null;
     }
-    viewer?.setCmap?.(priorCmapBeforeCvd);
-    priorCmapBeforeCvd = null;
   }
   if (currentRenderMode !== "clipmap" && superresLastFrame) {
     paintSuperresFrame(superresLastFrame);
@@ -2967,6 +2972,7 @@ function applyColorblindSafeMode(enabled) {
     cmpFrameLru.clear();
     scheduleCompareCapture(40);
   }
+  scheduleView3dRules();
 }
 
 // Wave 23B True Real-Galaxy 256^3 Live WebGL2 GPU Field Comparator (Swipe | Blink | Δ Diff)
@@ -9380,7 +9386,10 @@ window.addEventListener("message", (ev) => {
     applyCameraPreset(msg.preset, { silent: Boolean(msg.silent) });
   } else if (msg.type === "cgs:renderStudio") {
     if (msg.state && typeof msg.state === "object") {
-      viewer?.applyRenderStudio?.(msg.state);
+      const studioState = colorblindSafeMode && msg.state.volume
+        ? { ...msg.state, volume: { ...msg.state.volume, colormap: "cividis" } }
+        : msg.state;
+      viewer?.applyRenderStudio?.(studioState);
       syncOverlaysRailBtn();
     }
   } else if (msg.type === "cgs:camera") {
@@ -9964,6 +9973,7 @@ const VIEW3D_RULE_TARGETS = {
   halo: ['#v3d-controls [data-p="face-on"]', '#v3d-controls [data-p="edge-on"]', "#v3-dm-halo"],
   smbh: ["#v3-smbh"],
   fov: ["#v3-fov"],
+  colorblindSafe: ["#v3-cmap"],
   starDependents: ["#v3-starmix", "#v3-mu0", "#v3-dust"],
   dustDependents: ["#v3-dust-law"],
   rangeSmooth: ["[data-v3d-range-smooth]"],
@@ -10037,6 +10047,7 @@ function view3dFacts() {
     starsOn: Boolean(starsCb?.checked) && !starsCb?.disabled,
     dustOn: Boolean(dustCb?.checked),
     dustLaw: el("#v3-dust-law")?.value || null,
+    colorblindSafe: colorblindSafeMode,
     cmap: activeLegend?.cmap || el("#v3-cmap")?.value || null,
     opacity: Number(el("#v3-op")?.value) || null,
     orbitSpeed: Number(el("#v3-orbit-speed")?.value),
@@ -10066,6 +10077,13 @@ function applyView3dRules() {
   view3dRulesNow = rules;
   for (const [key, sels] of Object.entries(VIEW3D_RULE_TARGETS)) {
     for (const sel of sels) document.querySelectorAll(sel).forEach((node) => gateControl(node, rules[key]));
+  }
+  if (rules.colorblindSafe) {
+    const cmapSel = document.getElementById("v3-cmap");
+    if (cmapSel && cmapSel.value !== "cividis" && Array.from(cmapSel.options).some((o) => o.value === "cividis")) {
+      cmapSel.value = "cividis";
+      cmapSel.dispatchEvent(new Event("change", { bubbles: true }));
+    }
   }
   // A control that stops applying also stops acting.
   if (rules.halo && partTypeState.dm) setPartTypeLayer("dm", false, { silent: true });
