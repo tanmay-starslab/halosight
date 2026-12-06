@@ -19,7 +19,7 @@ describe('CloudyToolkitModal helpers and registration invariants', () => {
   });
 
   it('provides physically bounded default CLOUDY studio parameters', () => {
-    assert.equal(DEFAULT_CLOUDY_PARAMS.sed, 'hm12');
+    assert.equal(DEFAULT_CLOUDY_PARAMS.sed, 'fg11');
     assert.ok(DEFAULT_CLOUDY_PARAMS.redshift >= 0 && DEFAULT_CLOUDY_PARAMS.redshift <= 6);
     assert.ok(DEFAULT_CLOUDY_PARAMS.log_nh >= -6 && DEFAULT_CLOUDY_PARAMS.log_nh <= 4);
     assert.ok(DEFAULT_CLOUDY_PARAMS.stop_column_density >= 14 && DEFAULT_CLOUDY_PARAMS.stop_column_density <= 24);

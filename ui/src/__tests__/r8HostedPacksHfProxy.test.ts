@@ -101,7 +101,7 @@ describe('Issue #1729: Hosted packs & HF proxy security/reliability fixes', () =
 
     // 1. Browser window: scrubs ?token= and honors cgs.offline.preferLocalPacks=false
     let replacedUrl = '';
-    const winCalls: Array<{ url: string; auth: string | null }> = [];
+    const winCalls: Array<{ url: string; auth: string | null; custom: string | null }> = [];
     const sandboxWin: Record<string, unknown> = {
       location: {
         href: 'http://127.0.0.1:49152/portals/cgm/index.html?load=1&token=live-portal-tok#view',
@@ -117,7 +117,11 @@ describe('Issue #1729: Hosted packs & HF proxy security/reliability fixes', () =
       fetch: async (input: RequestInfo | URL, init?: RequestInit) => {
         const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
         const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
-        winCalls.push({ url, auth: headers.get('Authorization') });
+        winCalls.push({
+          url,
+          auth: headers.get('Authorization'),
+          custom: headers.get('X-Custom-Header'),
+        });
         return new Response('{}', { status: 200 });
       },
     };
@@ -129,10 +133,49 @@ describe('Issue #1729: Hosted packs & HF proxy security/reliability fixes', () =
     await (sandboxWin.fetch as typeof fetch)(
       'https://huggingface.co/datasets/tanmay-starslab/cgm-atlas/resolve/main/catalog.json',
     );
-    assert.equal(winCalls.length, 1);
+    await (sandboxWin.fetch as typeof fetch)(
+      new URL('https://huggingface.co/datasets/tanmay-starslab/cgm-atlas/resolve/main/cube.bin'),
+    );
+    await (sandboxWin.fetch as typeof fetch)(
+      new Request('https://huggingface.co/datasets/tanmay-starslab/cgm-atlas/resolve/main/req.bin', {
+        headers: { 'X-Custom-Header': 'kept' },
+      }),
+    );
+    assert.equal(winCalls.length, 3);
     assert.match(winCalls[0].url, /\/api\/hf-cache\?url=/);
     assert.match(winCalls[0].url, /prefer_local=0/);
     assert.equal(winCalls[0].auth, 'Bearer live-portal-tok');
+    assert.match(winCalls[1].url, /\/api\/hf-cache\?url=.*cube\.bin/);
+    assert.equal(winCalls[1].auth, 'Bearer live-portal-tok');
+    assert.match(winCalls[2].url, /\/api\/hf-cache\?url=.*req\.bin/);
+    assert.equal(winCalls[2].auth, 'Bearer live-portal-tok');
+    assert.equal(winCalls[2].custom, 'kept');
+
+    // 1b. Restricted localStorage throwing SecurityError falls back to prefer_local=1
+    const restrictedCalls: string[] = [];
+    const restrictedWin: Record<string, unknown> = {
+      __CGS_PORTAL_TOKEN__: 'restricted-tok',
+      location: {
+        href: 'http://127.0.0.1:49152/portals/cgm/index.html',
+        origin: 'http://127.0.0.1:49152',
+        search: '',
+      },
+      fetch: async (input: RequestInfo | URL) => {
+        restrictedCalls.push(typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url);
+        return new Response('{}', { status: 200 });
+      },
+    };
+    const throwingStorage = {
+      getItem: () => {
+        throw new DOMException('Blocked', 'SecurityError');
+      },
+    };
+    new Function('window', 'localStorage', hfCacheJs)(restrictedWin, throwingStorage);
+    await (restrictedWin.fetch as typeof fetch)(
+      'https://huggingface.co/datasets/tanmay-starslab/cgm-atlas/resolve/main/fallback.json',
+    );
+    assert.equal(restrictedCalls.length, 1);
+    assert.match(restrictedCalls[0], /prefer_local=1/);
 
     // 2. Web Worker context (window === undefined, self defined)
     const workerCalls: Array<{ url: string; auth: string | null }> = [];
