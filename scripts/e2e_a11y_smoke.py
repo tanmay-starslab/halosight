@@ -34,15 +34,30 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 try:
-    from _cgs_http_common import validate_base_url
+    from _cgs_http_common import (
+        attach_origin_scoped_auth,
+        is_same_origin,
+        validate_auth_token,
+        validate_base_url,
+    )
 except ImportError:
     try:
-        from scripts._cgs_http_common import validate_base_url
+        from scripts._cgs_http_common import (
+            attach_origin_scoped_auth,
+            is_same_origin,
+            validate_auth_token,
+            validate_base_url,
+        )
     except ImportError:
         _script_dir = str(Path(__file__).resolve().parent)
         if _script_dir not in sys.path:
             sys.path.insert(0, _script_dir)
-        from _cgs_http_common import validate_base_url
+        from _cgs_http_common import (
+            attach_origin_scoped_auth,
+            is_same_origin,
+            validate_auth_token,
+            validate_base_url,
+        )
 
 ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_AXE_JS = ROOT / "ui" / "node_modules" / "axe-core" / "axe.min.js"
@@ -146,24 +161,49 @@ def set_theme(page: Any, theme: str, timeout_ms: int) -> None:
     current = page.evaluate("() => document.documentElement.getAttribute('data-theme') || 'dark'")
     if current == theme:
         return
-    page.evaluate(
-        """(targetTheme) => {
-          const trigger = document.querySelector('header.top-header button.menu-trigger[data-menu="view"]');
-          if (trigger) trigger.click();
-          const item = document.querySelector('header.top-header .menu-dropdown[data-dropdown="view"] button[data-cmd="toggle-theme"]');
-          if (item) item.click();
-          if ((document.documentElement.getAttribute('data-theme') || 'dark') !== targetTheme) {
-            document.documentElement.setAttribute('data-theme', targetTheme);
-          }
-        }""",
-        theme,
-    )
+    rail_btn = page.locator("[data-rail-util='toggle-theme']").first
+    if rail_btn.count() > 0 and rail_btn.is_visible():
+        rail_btn.click(timeout=timeout_ms)
+    else:
+        open_menu_cmd(page, "view", "toggle-theme", timeout_ms)
     page.wait_for_function(
         "(t) => (document.documentElement.getAttribute('data-theme') || 'dark') === t",
         arg=theme,
         timeout=timeout_ms,
     )
     page.wait_for_timeout(150)
+
+
+def find_3d_iframe_frame(page: Any, timeout_ms: int) -> Optional[Any]:
+    loc = page.locator("iframe.local3d-iframe").first
+    if loc.count() == 0:
+        return None
+    try:
+        loc.wait_for(state="visible", timeout=min(timeout_ms, 5000))
+    except Exception:
+        return None
+    handle = loc.element_handle()
+    if handle is None:
+        return None
+    frame = handle.content_frame()
+    if frame is None:
+        return None
+    try:
+        frame.wait_for_load_state("domcontentloaded", timeout=timeout_ms)
+        frame.locator("#v3d-left-rail").wait_for(state="visible", timeout=min(timeout_ms, 8000))
+    except Exception:
+        pass
+    return frame
+
+
+def configure_context_routes(context: Any, base_url: str, auth_token: Optional[str]) -> None:
+    """Attach exact-origin Bearer auth (if set) and abort off-host requests."""
+    if auth_token:
+        attach_origin_scoped_auth(context, base_url, auth_token)
+    context.route(
+        lambda url: bool(OFFHOST_RE.match(str(url))) and not is_same_origin(str(url), base_url),
+        lambda route: route.abort(),
+    )
 
 
 def open_menu_cmd(page: Any, menu: Optional[str], cmd: str, timeout_ms: int) -> None:
@@ -229,7 +269,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         print(f"ERROR: {exc}", file=sys.stderr)
         return 2
 
-    auth_token = os.environ.get("CGS_AUTH_TOKEN") or None
+    auth_token = validate_auth_token(os.environ.get("CGS_AUTH_TOKEN"))
     all_issues: List[str] = []
     total_controls = 0
 
@@ -240,21 +280,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             reduced_motion="reduce",
             bypass_csp=True,
         )
-
-        def _route(route: Any) -> None:
-            url = str(route.request.url)
-            if OFFHOST_RE.match(url):
-                route.abort()
-                return
-            if auth_token and url.startswith(base_url):
-                headers = dict(route.request.headers or {})
-                if not any(k.lower() == "authorization" for k in headers):
-                    headers["Authorization"] = f"Bearer {auth_token}"
-                route.continue_(headers=headers)
-            else:
-                route.continue_()
-
-        context.route("**/*", _route)
+        configure_context_routes(context, base_url, auth_token)
         context.add_init_script("(() => { try { sessionStorage.setItem('tng50.gpuLite', '1'); } catch {} })();")
 
         page = context.new_page()
@@ -264,37 +290,60 @@ def main(argv: Optional[List[str]] = None) -> int:
             page.locator("header.top-header").wait_for(state="visible", timeout=timeout_ms)
             page.wait_for_timeout(400)
 
-            for vp_name, vp in (("desktop", {"width": 1440, "height": 900}), ("mobile", {"width": 390, "height": 844})):
-                page.set_viewport_size(vp)
-                page.wait_for_timeout(150)
-                for theme in ("dark", "light"):
-                    set_theme(page, theme, timeout_ms)
-                    cnt, issues = audit_surface(page, axe_path, f"workspace:{vp_name}:{theme}")
-                    total_controls += cnt
-                    all_issues.extend(issues)
-                    print(f"[{'PASS' if not issues else 'FAIL'}] workspace:{vp_name}:{theme} (controls={cnt}, issues={len(issues)})")
-
-            page.set_viewport_size({"width": 1440, "height": 900})
-            page.wait_for_timeout(150)
-
             surfaces = [
                 ("settings", "file", "open-settings", "[data-settings-modal].open"),
                 ("labs-hub", None, "open-labs-hub", "[data-labs-hub-modal='true'].open"),
                 ("project-bundler", "file", "open-project-bundler", ".pb-backdrop.open"),
             ]
-            for name, menu, cmd, sel in surfaces:
-                open_menu_cmd(page, menu, cmd, timeout_ms)
-                page.locator(sel).wait_for(state="visible", timeout=timeout_ms)
-                page.wait_for_timeout(200)
-                for theme in ("dark", "light"):
-                    set_theme(page, theme, timeout_ms)
+
+            for theme in ("dark", "light"):
+                page.set_viewport_size({"width": 1440, "height": 900})
+                page.wait_for_timeout(150)
+                set_theme(page, theme, timeout_ms)
+
+                for vp_name, vp in (("desktop", {"width": 1440, "height": 900}), ("mobile", {"width": 390, "height": 844})):
+                    page.set_viewport_size(vp)
+                    page.wait_for_timeout(150)
+                    cnt, issues = audit_surface(page, axe_path, f"workspace:{vp_name}:{theme}")
+                    total_controls += cnt
+                    all_issues.extend(issues)
+                    print(f"[{'PASS' if not issues else 'FAIL'}] workspace:{vp_name}:{theme} (controls={cnt}, issues={len(issues)})")
+
+                    if vp_name == "desktop":
+                        iframe_frame = find_3d_iframe_frame(page, timeout_ms)
+                        if iframe_frame is None:
+                            msg = f"[iframe3d:{vp_name}:{theme}] missing iframe.local3d-iframe"
+                            all_issues.append(msg)
+                            print(f"[FAIL] iframe3d:{vp_name}:{theme} (controls=0, issues=1)")
+                        else:
+                            try:
+                                iframe_frame.wait_for_function(
+                                    "(t) => (document.documentElement.getAttribute('data-theme') || 'dark') === t",
+                                    arg=theme,
+                                    timeout=min(timeout_ms, 5000),
+                                )
+                            except Exception:
+                                pass
+                            icnt, iissues = audit_surface(iframe_frame, axe_path, f"iframe3d:{vp_name}:{theme}")
+                            total_controls += icnt
+                            all_issues.extend(iissues)
+                            print(f"[{'PASS' if not iissues else 'FAIL'}] iframe3d:{vp_name}:{theme} (controls={icnt}, issues={len(iissues)})")
+
+                page.set_viewport_size({"width": 1440, "height": 900})
+                page.wait_for_timeout(150)
+
+                for name, menu, cmd, sel in surfaces:
+                    open_menu_cmd(page, menu, cmd, timeout_ms)
+                    page.locator(sel).wait_for(state="visible", timeout=timeout_ms)
+                    page.wait_for_timeout(200)
                     cnt, issues = audit_surface(page, axe_path, f"{name}:{theme}", scope_selector=sel)
                     total_controls += cnt
                     all_issues.extend(issues)
                     print(f"[{'PASS' if not issues else 'FAIL'}] {name}:{theme} (controls={cnt}, issues={len(issues)})")
-                page.keyboard.press("Escape")
-                page.locator(sel).wait_for(state="hidden", timeout=timeout_ms)
+                    page.keyboard.press("Escape")
+                    page.locator(sel).wait_for(state="hidden", timeout=timeout_ms)
 
+            page.set_viewport_size({"width": 1440, "height": 900})
             set_theme(page, "dark", timeout_ms)
         finally:
             context.close()

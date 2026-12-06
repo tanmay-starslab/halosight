@@ -1301,6 +1301,8 @@ pub mod toolkit_upload_api {
         }
 
         // Native parameter extraction for RT / simulation input decks
+        let mut hubble_param: Option<f64> = None;
+        let mut ref_gas_part_mass_code: Option<f64> = None;
         let mut ski_in_source = false;
         let mut ski_in_medium = false;
         let extract_xml_attr = |line: &str, lower_line: &str, attr_lower: &str| -> Option<String> {
@@ -1328,10 +1330,13 @@ pub mod toolkit_upload_api {
                 _ => Some(val / 1000.0),
             }
         };
-
         for raw in &lines {
             let trimmed = raw.trim();
-            if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('!') {
+            if trimmed.is_empty()
+                || trimmed.starts_with('#')
+                || trimmed.starts_with('!')
+                || trimmed.starts_with('%')
+            {
                 continue;
             }
             let lower = trimmed.to_ascii_lowercase();
@@ -1404,7 +1409,7 @@ pub mod toolkit_upload_api {
                 None
             };
             if let Some((k, v_raw)) = kv {
-                let v_clean = v_raw.split(['#', '!']).next().unwrap_or("").trim();
+                let v_clean = v_raw.split(['#', '!', '%']).next().unwrap_or("").trim();
                 let k_lower = k.to_ascii_lowercase();
                 if k_lower == "cosmo" {
                     if v_clean.eq_ignore_ascii_case(".true.") || v_clean.eq_ignore_ascii_case("true") {
@@ -1486,11 +1491,56 @@ pub mod toolkit_upload_api {
                                     detected.insert("eps_star_base".to_string(), Value::from(num));
                                 }
                             }
+                            "timemax" => {
+                                if num > 0.0 && num <= 1.0 && !detected.contains_key("redshift") {
+                                    let z = (1.0 / num - 1.0).max(0.0);
+                                    detected.insert("redshift".to_string(), Value::from(z));
+                                }
+                            }
+                            "timebegin" => {
+                                if num > 0.0 && num <= 1.0 {
+                                    let z_start = (1.0 / num - 1.0).max(0.0);
+                                    detected.insert("z_start".to_string(), Value::from(z_start));
+                                }
+                            }
+                            "hubbleparam" | "hubble_param" => {
+                                if num > 0.0 && num <= 2.0 {
+                                    hubble_param = Some(num);
+                                    detected.insert("hubble_param".to_string(), Value::from(num));
+                                }
+                            }
                             "courantfac" | "courant_fac" => {
                                 detected.insert("courant_fac".to_string(), Value::from(num));
                             }
-                            "targetgasmass" | "referencegaspartmass" => {
-                                detected.insert("target_gas_mass_msun".to_string(), Value::from(num));
+                            "targetgasmass" | "target_gas_mass_msun" => {
+                                if num > 0.0 {
+                                    detected.insert("target_gas_mass_msun".to_string(), Value::from(num));
+                                }
+                            }
+                            "referencegaspartmass" => {
+                                // AREPO internal mass unit is 1e10 Msun/h; converted after loop once HubbleParam is known
+                                if num > 0.0 {
+                                    ref_gas_part_mass_code = Some(num);
+                                    detected.insert(
+                                        "reference_gas_part_mass_code".to_string(),
+                                        Value::from(num),
+                                    );
+                                }
+                            }
+                            "quasarthreshold" => {
+                                if num > 0.0 {
+                                    detected.insert("chi_0".to_string(), Value::from(num));
+                                }
+                            }
+                            "quasarthresholdpower" => {
+                                if num > 0.0 {
+                                    detected.insert("chi_beta".to_string(), Value::from(num));
+                                }
+                            }
+                            "radiofeedbackfactor" => {
+                                if num > 0.0 {
+                                    detected.insert("eps_kin_max".to_string(), Value::from(num));
+                                }
                             }
                             "nphot" | "n_photons" | "nbundle" | "nphotonpackets" => {
                                 detected.insert("n_photons".to_string(), Value::from(num as u64));
@@ -1593,6 +1643,15 @@ pub mod toolkit_upload_api {
                 } else if lower.contains("<drainelidustmix") {
                     detected.insert("dust_mix".to_string(), Value::from("draine_li"));
                 }
+            }
+        }
+
+        // Convert AREPO ReferenceGasPartMass (1e10 Msun/h) -> physical Msun using HubbleParam (default TNG h = 0.6774)
+        if let Some(code_mass) = ref_gas_part_mass_code {
+            let h = hubble_param.unwrap_or(0.6774);
+            let msun = (code_mass * 1.0e10) / h;
+            if msun.is_finite() && msun > 0.0 {
+                detected.insert("target_gas_mass_msun".to_string(), Value::from(msun));
             }
         }
 
@@ -2219,6 +2278,50 @@ pub mod toolkit_upload_api {
                 serde_json::from_slice(&inp_res.into_body().collect().await.unwrap().to_bytes())
                     .unwrap();
             assert_eq!(inp_val["detected_params"]["n_photons"], 2_500_000);
+        }
+
+        #[tokio::test]
+        async fn upload_inspect_round_trips_arepo_reference_gas_part_mass_and_timemax() {
+            let tmp = crate::test_temp::unique_test_dir("toolkit-upload-arepo-param");
+            let state = AppState::new(tmp.clone(), tmp.join("ui"));
+            let app = build_router(state);
+
+            for (preset, expected_msun, expected_z) in [
+                (cgs_core::arepo_sublink_toolkit::ArepoSublinkPreset::Tng50MwAnalog, 8.5e4, 0.0),
+                (cgs_core::arepo_sublink_toolkit::ArepoSublinkPreset::Tng300BcgCluster, 1.1e7, 0.0),
+                (cgs_core::arepo_sublink_toolkit::ArepoSublinkPreset::Tng50HighzStarburst, 8.5e4, 2.0),
+            ] {
+                let req_cfg = preset.default_request();
+                let res_cfg = cgs_core::arepo_sublink_toolkit::run_arepo_sublink_toolkit(&req_cfg)
+                    .expect("preset run");
+                let http_req = Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkit-upload/inspect?toolkit=arepo-sublink&filename=param_arepo.txt")
+                    .body(Body::from(res_cfg.param_arepo_txt))
+                    .unwrap();
+                let resp = app.clone().oneshot(http_req).await.unwrap();
+                assert_eq!(resp.status(), StatusCode::OK);
+                let val: Value =
+                    serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes())
+                        .unwrap();
+                let got_msun = val["detected_params"]["target_gas_mass_msun"]
+                    .as_f64()
+                    .expect("target_gas_mass_msun detected");
+                let rel_err = (got_msun - expected_msun).abs() / expected_msun;
+                assert!(
+                    rel_err < 0.01,
+                    "Preset {:?} ReferenceGasPartMass round-trip mismatch: got {got_msun}, expected {expected_msun}",
+                    preset
+                );
+                let got_z = val["detected_params"]["redshift"]
+                    .as_f64()
+                    .expect("redshift from TimeMax detected");
+                assert!(
+                    (got_z - expected_z).abs() < 1e-3,
+                    "Preset {:?} TimeMax -> redshift mismatch: got {got_z}, expected {expected_z}",
+                    preset
+                );
+            }
         }
     }
 }

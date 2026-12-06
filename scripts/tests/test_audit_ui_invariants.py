@@ -228,3 +228,39 @@ def test_learn_surface_scanned_for_raw_title_and_pseudo_tooltips(tmp_path: Path)
     assert len(title_violations) == 2, title_violations
     _, single_violations = audit.check_single_tooltip_system(tree)
     assert len(single_violations) == 2, single_violations
+
+
+def test_portal_html_inline_style_target_contrast_and_svg_title(tmp_path: Path) -> None:
+    tree = _tree(
+        tmp_path,
+        {
+            "portals/unified3d/index.html": (
+                "<!doctype html><html><head>\n"
+                "<meta charset='utf-8'>\n"
+                "<meta name='viewport' content='width=device-width'>\n"
+                "<meta name='x1' content='1'>\n"
+                "<meta name='x2' content='2'>\n"
+                "<meta name='x3' content='3'>\n"
+                "<meta name='x4' content='4'>\n"
+                "<meta name='x5' content='5'>\n"
+                "<title>Unified 3D Stage</title>\n"
+                "<style>\n"
+                '  :root[data-theme="light"] { --cgs-gold: #b88420; }\n'
+                '  .tiny-btn { height: 18px; }\n'
+                '  [data-theme="light"] .pri { background: var(--cgs-gold); color: #fff; }\n'
+                "</style>\n"
+                "</head><body>\n"
+                '<button class="tiny-btn">Go</button>\n'
+                "<svg><title>Native Tooltip</title></svg>\n"
+                "</body></html>\n"
+            ),
+        },
+    )
+    _, target_v = audit.check_target_size(tree)
+    assert len(target_v) == 1 and "portals/unified3d/index.html:12" in target_v[0], target_v
+
+    _, contrast_v = audit.check_hex_text_contrast(tree)
+    assert len(contrast_v) == 1 and "portals/unified3d/index.html:13" in contrast_v[0], contrast_v
+
+    _, tooltip_v = audit.check_single_tooltip_system(tree)
+    assert len(tooltip_v) == 1 and "portals/unified3d/index.html:17" in tooltip_v[0], tooltip_v
