@@ -2356,7 +2356,7 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/toolkits/camb-class/status",
             get(camb_class_toolkit_api::camb_class_toolkit_status_handler),
         )
-        // lenstronomy Strong Gravitational Lensing Studio (Dual-Engine)
+        // lenstronomy Strong Gravitational Lensing Studio (Upstream + Analytical Preview)
         .route(
             "/api/toolkits/lenstronomy/run",
             post(lenstronomy_toolkit_api::lenstronomy_toolkit_run_handler),
@@ -2364,6 +2364,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/toolkits/lenstronomy/status",
             get(lenstronomy_toolkit_api::lenstronomy_toolkit_status_handler),
+        )
+        .route(
+            "/api/toolkits/lenstronomy/upload",
+            post(lenstronomy_toolkit_api::lenstronomy_toolkit_upload_handler),
         )
         // AREPO / SubLink Moving-Mesh Voronoi & Merger-Tree Studio (Dual-Engine)
         .route(
