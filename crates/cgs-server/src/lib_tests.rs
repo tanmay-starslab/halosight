@@ -2,9 +2,9 @@
 
 use super::*;
 use crate::routes_hosted::C_KMS;
-use crate::routes_system::{
-    is_newer_semver, linux_page_size, linux_process_rss_bytes, linux_total_memory_bytes,
-};
+use crate::routes_system::is_newer_semver;
+#[cfg(target_os = "linux")]
+use crate::routes_system::{linux_page_size, linux_process_rss_bytes, linux_total_memory_bytes};
 use crate::routes_volume::demo_voronoi_benchmark_snapshot;
 use axum::http::{header, HeaderMap, StatusCode};
 use cgs_core::{
