@@ -1726,8 +1726,8 @@ fn eval_component_tau_into(
     h_buf: &mut [f64],
     out_tau: &mut [f64],
 ) {
-    let n_col = 10.0_f64.powf(comp.log10_n_cm2.clamp(8.0, 22.0));
-    let b_kms = comp.b_kms.clamp(2.0, 300.0);
+    let n_col = 10.0_f64.powf(comp.log10_n_cm2.clamp(8.0, crate::voigt_fit::LOG_N_MAX));
+    let b_kms = comp.b_kms.clamp(crate::voigt_fit::B_KMS_MIN, 300.0);
     let inv_b_kms = 1.0 / b_kms;
     let inv_b_cms = inv_b_kms * 1e-5;
     let a_damp = a_prefactor * inv_b_cms;
@@ -1868,10 +1868,13 @@ pub fn fit_voigt_components_with_lsf_at_z(
     }
 
     // Ensure ascending velocity order before convolution so asymmetric COS LSF wings are never
-    // mirror-flipped when a caller passes a descending grid.
-    let descending = v_grid[0].is_finite()
-        && v_grid[n - 1].is_finite()
-        && v_grid[0] > v_grid[n - 1];
+    // mirror-flipped when a caller passes a descending grid (even if endpoints are NaN).
+    let first_finite_v = v_grid[..n].iter().copied().find(|v| v.is_finite());
+    let last_finite_v = v_grid[..n].iter().rev().copied().find(|v| v.is_finite());
+    let descending = match (first_finite_v, last_finite_v) {
+        (Some(a), Some(b)) => a > b,
+        _ => false,
+    };
     let (v_owned, f_owned, e_owned): (Vec<f64>, Vec<f64>, Vec<f64>);
     let (v_slice, flux_in, err_in): (&[f64], &[f64], &[f64]) = if descending {
         v_owned = v_grid[..n].iter().rev().copied().collect();
@@ -1907,6 +1910,28 @@ pub fn fit_voigt_components_with_lsf_at_z(
         .iter()
         .map(|&e| if e.is_finite() && e > 0.0 { e } else { 0.05 })
         .collect();
+    let masked_thresh = crate::voigt_fit::MASKED_FLUX_ERR * 0.5;
+    let continuum_reduced_chi2 = || -> f64 {
+        let mut c2 = 0.0_f64;
+        let mut cnt = 0usize;
+        for i in 0..n {
+            if !v_slice[i].is_finite() || clean_err[i] >= masked_thresh {
+                continue;
+            }
+            let r = (clean_flux[i] - 1.0) / clean_err[i].max(0.005);
+            c2 += r * r;
+            cnt += 1;
+        }
+        c2 / (cnt.max(1) as f64)
+    };
+    if max_components == 0 {
+        return VoigtFitResult {
+            components: Vec::new(),
+            model_flux: vec![1.0; n],
+            reduced_chi2: continuum_reduced_chi2(),
+        };
+    }
+
     let all_v_finite = n_finite == n;
     let v_eval_owned: Option<Vec<f64>> = if all_v_finite {
         None
@@ -1924,32 +1949,41 @@ pub fn fit_voigt_components_with_lsf_at_z(
     let lambda_cm = spec.lambda_a * 1e-8;
     let coeff_tau = SQRT_PI_E2_OVER_MEC * spec.f_osc * lambda_cm;
 
-    // 1. Apparent optical depth peak detection (smoothed via 5-slot stack ring buffer
-    // to suppress continuum photon noise with zero `tau_raw` heap allocation)
-    let mut ring = [0.0_f64; 5];
-    for j in 0..n.min(2) {
-        ring[j] = -(clean_flux[j].clamp(0.005, 1.0)).ln();
-    }
+    // 1. Apparent optical depth peak detection (5-pixel boxcar over valid unmasked pixels,
+    // aligned with `voigt_fit::auto_seed_components`).
+    let valid_px: Vec<bool> = (0..n)
+        .map(|i| v_slice[i].is_finite() && clean_err[i] < masked_thresh)
+        .collect();
+    let tau_raw: Vec<f64> = (0..n)
+        .map(|i| {
+            if valid_px[i] {
+                -(clean_flux[i].clamp(0.005, 1.0)).ln()
+            } else {
+                0.0
+            }
+        })
+        .collect();
     let mut tau_app = vec![0.0_f64; n];
     for (i, slot) in tau_app.iter_mut().enumerate() {
-        if i + 2 < n {
-            ring[(i + 2) % 5] = -(clean_flux[i + 2].clamp(0.005, 1.0)).ln();
-        }
         let i0 = i.saturating_sub(2);
         let i1 = (i + 2).min(n - 1);
         let mut s = 0.0;
+        let mut cnt = 0usize;
         for j in i0..=i1 {
-            s += ring[j % 5];
+            if valid_px[j] {
+                s += tau_raw[j];
+                cnt += 1;
+            }
         }
-        *slot = s / ((i1 - i0 + 1) as f64);
+        *slot = if cnt > 0 { s / (cnt as f64) } else { 0.0 };
     }
 
     let mut peaks: Vec<(usize, f64)> = Vec::with_capacity((n / 4).min(64));
     for i in 2..(n - 2) {
-        if !v_slice[i].is_finite() {
+        if !valid_px[i] {
             continue;
         }
-        let thresh = (4.5 * clean_err[i]).max(0.12);
+        let thresh = (3.5 * clean_err[i]).max(0.10);
         if tau_app[i] > thresh
             && tau_app[i] >= tau_app[i - 1]
             && tau_app[i] >= tau_app[i + 1]
@@ -1971,7 +2005,9 @@ pub fn fit_voigt_components_with_lsf_at_z(
         let b_init = 18.0_f64;
         let n_init = (peak_tau * (b_init * 1e5) / coeff_tau).max(1e10);
         components.push(VoigtComponent {
-            log10_n_cm2: n_init.log10().clamp(10.0, 21.0),
+            log10_n_cm2: n_init
+                .log10()
+                .clamp(crate::voigt_fit::LOG_N_MIN, crate::voigt_fit::LOG_N_MAX),
             b_kms: b_init,
             v_center_kms: vc,
         });
@@ -1980,22 +2016,123 @@ pub fn fit_voigt_components_with_lsf_at_z(
         }
     }
 
+    // Weak-line fallback: if no smoothed peak cleared the 0.10 floor but the deepest valid pixel
+    // is a genuine >3-sigma absorption trough, seed 1 component there (matching `voigt_fit`).
+    if components.is_empty() {
+        if let Some((min_idx, &min_f)) = clean_flux
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| valid_px[i])
+            .min_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
+        {
+            if (1.0 - min_f) > 3.0 * clean_err[min_idx].max(0.005) {
+                let tau_pk = (-(min_f.clamp(0.005, 0.99)).ln()).max(0.05);
+                let b_init = 18.0_f64;
+                let n_init = (tau_pk * (b_init * 1e5) / coeff_tau).max(1e10);
+                components.push(VoigtComponent {
+                    log10_n_cm2: n_init
+                        .log10()
+                        .clamp(crate::voigt_fit::LOG_N_MIN, crate::voigt_fit::LOG_N_MAX),
+                    b_kms: b_init,
+                    v_center_kms: v_slice[min_idx],
+                });
+            }
+        }
+    }
+
     if components.is_empty() {
         return VoigtFitResult {
             components,
             model_flux: vec![1.0; n],
-            reduced_chi2: 1.0,
+            reduced_chi2: continuum_reduced_chi2(),
         };
     }
 
-    // Precompute LSF convolution plan (tabulated COS or Gaussian) once for the entire loop.
+    // Delegate well-formed single-ion fits to `voigt_fit::fit_voigt_lm` so both fitters share
+    // identical bounds, LSF convolution, and Levenberg-Marquardt convergence (handling DLAs
+    // up to logN=22.5 and narrow cold-ISM lines down to b=1 km/s).
+    let z_eff = if redshift.is_finite() { redshift.max(0.0) } else { 0.0 };
+    if all_v_finite
+        && n <= MAX_FIT_PIXELS
+        && components.len() <= crate::voigt_fit::MAX_VOIGT_COMPONENTS
+    {
+        let err_for_lm: Vec<f64> = clean_err
+            .iter()
+            .map(|&e| {
+                if e >= masked_thresh {
+                    crate::voigt_fit::MASKED_FLUX_ERR
+                } else {
+                    e.max(0.005)
+                }
+            })
+            .collect();
+        let lm_req = crate::voigt_fit::VoigtLmRequest {
+            transitions: vec![crate::voigt_fit::TransitionSpectrumInput {
+                line_id: None,
+                label: Some(spec.label.to_string()),
+                lambda_rest_a: Some(spec.lambda_a),
+                f_osc: Some(spec.f_osc),
+                gamma_s: Some(spec.gamma_s),
+                vel_kms: v_slice.to_vec(),
+                flux: clean_flux.clone(),
+                flux_err: err_for_lm,
+                resolving_power,
+                lsf,
+                redshift: Some(z_eff),
+            }],
+            initial_components: components
+                .iter()
+                .map(|c| crate::voigt_fit::VoigtComponentGuess {
+                    v_center_kms: c.v_center_kms,
+                    log10_n_cm2: c.log10_n_cm2,
+                    b_kms: c.b_kms,
+                    fixed: false,
+                    fix_v: false,
+                    fix_log_n: false,
+                    fix_b: false,
+                    tie_v_to: None,
+                    tie_b_to: None,
+                })
+                .collect(),
+            resolving_power,
+            lsf,
+            redshift: Some(z_eff),
+            v_fit_min_kms: None,
+            v_fit_max_kms: None,
+            max_iterations: Some(80),
+            object_name: None,
+        };
+        if let Ok(lm_res) = crate::voigt_fit::fit_voigt_lm(&lm_req) {
+            if let Some(tr_out) = lm_res.transitions.into_iter().next() {
+                let mut model_flux = tr_out.model_flux;
+                if descending {
+                    model_flux.reverse();
+                }
+                let fitted: Vec<VoigtComponent> = lm_res
+                    .components
+                    .into_iter()
+                    .map(|c| VoigtComponent {
+                        log10_n_cm2: c.log10_n_cm2,
+                        b_kms: c.b_kms,
+                        v_center_kms: c.v_center_kms,
+                    })
+                    .collect();
+                return VoigtFitResult {
+                    components: fitted,
+                    model_flux,
+                    reduced_chi2: lm_res.chi2_red,
+                };
+            }
+        }
+    }
+
+    // Precompute LSF convolution plan (tabulated COS or Gaussian) once for the fallback loop.
     let dv_raw = (v_slice[1] - v_slice[0]).abs();
     let dv = if dv_raw.is_finite() && dv_raw > 0.0 {
         dv_raw
     } else {
         (v_hi - v_lo) / ((n - 1) as f64)
     };
-    let z_eff = if redshift.is_finite() { redshift.max(0.0) } else { 0.0 };
     let lambda_obs_a = spec.lambda_a * (1.0 + z_eff);
     let lsf_plan = LsfPlan::build(n, dv, lambda_obs_a, resolving_power, lsf);
     let pad = if all_v_finite {
@@ -2100,7 +2237,8 @@ pub fn fit_voigt_components_with_lsf_at_z(
             // Refine log10_N: tau scales linearly with N, so no Voigt re-evaluation is needed
             for dir in [-1.0, 1.0] {
                 let orig = components[k].log10_n_cm2;
-                let cand = (orig + dir * dn).clamp(9.0, 21.5);
+                let cand = (orig + dir * dn)
+                    .clamp(crate::voigt_fit::LOG_N_MIN, crate::voigt_fit::LOG_N_MAX);
                 if (cand - orig).abs() == 0.0 {
                     continue;
                 }
@@ -2129,7 +2267,8 @@ pub fn fit_voigt_components_with_lsf_at_z(
             // Refine b_kms: re-evaluate only component k
             for dir in [-1.0, 1.0] {
                 let orig = components[k].b_kms;
-                let cand = (orig + dir * db).clamp(3.0, 220.0);
+                let cand = (orig + dir * db)
+                    .clamp(crate::voigt_fit::B_KMS_MIN, crate::voigt_fit::B_KMS_MAX);
                 if (cand - orig).abs() == 0.0 {
                     continue;
                 }
@@ -4178,5 +4317,140 @@ mod tests {
         for (i, (&a, &d)) in fit_asc.model_flux.iter().zip(&model_desc_rev).enumerate() {
             assert!((a - d).abs() < 1e-12, "model_flux[{i}]: {a} vs {d}");
         }
+    }
+
+    #[test]
+    fn r24_cross_fitter_parity_dla_narrow_weak_zero_and_endpoint_nan() {
+        // 1. DLA (logN = 21.8 > 21.5) must NOT be capped at 21.5
+        let v_dla: Vec<f64> = (-600..=600).map(|i| i as f64 * 8.0).collect();
+        let dla_truth = vec![VoigtComponent {
+            log10_n_cm2: 21.8,
+            b_kms: 20.0,
+            v_center_kms: 0.0,
+        }];
+        let f_dla = eval_voigt_model(IonId::HI, &v_dla, &dla_truth, Some(20_000.0));
+        let e_dla = vec![0.02; v_dla.len()];
+        let fit_dla = fit_voigt_components_with_lsf_at_z(
+            IonId::HI,
+            &v_dla,
+            &f_dla,
+            &e_dla,
+            Some(20_000.0),
+            None,
+            0.0,
+            1,
+        );
+        assert_eq!(fit_dla.components.len(), 1);
+        assert!(
+            (fit_dla.components[0].log10_n_cm2 - 21.8).abs() < 0.05,
+            "DLA logN was capped or inaccurate: {}",
+            fit_dla.components[0].log10_n_cm2
+        );
+
+        // 2. Narrow cold-ISM line (b = 1.8 < 3.0) must NOT be capped at 3.0
+        let v_narrow: Vec<f64> = (-200..=200).map(|i| i as f64 * 0.4).collect();
+        let narrow_truth = vec![VoigtComponent {
+            log10_n_cm2: 12.6,
+            b_kms: 1.8,
+            v_center_kms: 5.0,
+        }];
+        let f_narrow = eval_voigt_model(IonId::MgII, &v_narrow, &narrow_truth, None);
+        let e_narrow = vec![0.01; v_narrow.len()];
+        let fit_narrow = fit_voigt_components_with_lsf_at_z(
+            IonId::MgII,
+            &v_narrow,
+            &f_narrow,
+            &e_narrow,
+            None,
+            None,
+            0.0,
+            2,
+        );
+        assert_eq!(fit_narrow.components.len(), 1);
+        assert!(
+            (fit_narrow.components[0].b_kms - 1.8).abs() < 0.15,
+            "narrow cold-ISM b was capped or inaccurate: {}",
+            fit_narrow.components[0].b_kms
+        );
+
+        // 3. Weak line (tau ~ 0.11, below old 0.12 floor) must be detected and fitted
+        let v_weak: Vec<f64> = (-120..=120).map(|i| i as f64 * 2.0).collect();
+        let weak_truth = vec![VoigtComponent {
+            log10_n_cm2: 13.05,
+            b_kms: 18.0,
+            v_center_kms: -10.0,
+        }];
+        let f_weak = eval_voigt_model(IonId::OVI, &v_weak, &weak_truth, Some(20_000.0));
+        let min_f = f_weak.iter().copied().fold(f64::INFINITY, f64::min);
+        let peak_tau = -min_f.ln();
+        assert!(peak_tau > 0.08 && peak_tau < 0.14, "sanity peak_tau={peak_tau}");
+        let e_weak = vec![0.01; v_weak.len()];
+        let fit_weak = fit_voigt_components_with_lsf_at_z(
+            IonId::OVI,
+            &v_weak,
+            &f_weak,
+            &e_weak,
+            Some(20_000.0),
+            None,
+            0.0,
+            2,
+        );
+        assert_eq!(fit_weak.components.len(), 1, "weak tau~0.11 line must be seeded");
+        assert!((fit_weak.components[0].v_center_kms - (-10.0)).abs() < 1.0);
+
+        // 4. max_components == 0 must return 0 components and actual continuum reduced_chi2 (not hardcoded 1.0)
+        let fit_zero = fit_voigt_components_with_lsf_at_z(
+            IonId::OVI,
+            &v_weak,
+            &f_weak,
+            &e_weak,
+            Some(20_000.0),
+            None,
+            0.0,
+            0,
+        );
+        assert!(fit_zero.components.is_empty(), "max_components == 0 must return 0 components");
+        let expected_c2: f64 = f_weak
+            .iter()
+            .zip(e_weak.iter())
+            .map(|(&f, &e)| ((f - 1.0) / e).powi(2))
+            .sum::<f64>()
+            / (v_weak.len() as f64);
+        assert!(
+            (fit_zero.reduced_chi2 - expected_c2).abs() < 1e-10,
+            "max_components == 0 reduced_chi2={} vs expected={expected_c2}",
+            fit_zero.reduced_chi2
+        );
+
+        // 5. Descending grid with NaN endpoint must still detect descending order
+        let v_asc: Vec<f64> = (-120..=120).map(|i| i as f64 * 2.0).collect();
+        let truth_cos = vec![VoigtComponent {
+            log10_n_cm2: 14.2,
+            b_kms: 16.0,
+            v_center_kms: 10.0,
+        }];
+        let f_cos_raw = eval_voigt_model(IonId::CIV, &v_asc, &truth_cos, None);
+        let f_cos_asc = crate::cos_lsf::CosLsf::CosG160mLp4.convolve(
+            &f_cos_raw,
+            2.0,
+            IonId::CIV.spec().lambda_a,
+        );
+        let mut v_nan_desc: Vec<f64> = v_asc.iter().rev().copied().collect();
+        let f_nan_desc: Vec<f64> = f_cos_asc.iter().rev().copied().collect();
+        v_nan_desc[0] = f64::NAN;
+        let err_cos = vec![0.01; v_asc.len()];
+        let fit_nan_desc = fit_voigt_components_with_lsf_at_z(
+            IonId::CIV,
+            &v_nan_desc,
+            &f_nan_desc,
+            &err_cos,
+            Some(18_000.0),
+            Some(crate::cos_lsf::CosLsf::CosG160mLp4),
+            0.0,
+            2,
+        );
+        assert_eq!(fit_nan_desc.components.len(), 1);
+        assert!((fit_nan_desc.components[0].v_center_kms - 10.0).abs() < 1.5);
+        assert!(fit_nan_desc.reduced_chi2.is_finite());
     }
 }
