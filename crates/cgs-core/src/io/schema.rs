@@ -180,6 +180,16 @@ impl SimCodeKind {
             return Self::GizmoStarforge;
         }
 
+        // Explicit Gadget-4 layout: Parameters or Config top-level groups (after FIRE provenance /
+        // Compactify_Version, AREPO/TNG GFM_*, and STARFORGE, and before generic SmoothingLength
+        // + Metallicity / Git_commit heuristics).
+        if has_group("PartType0")
+            && (has_group("Parameters") || has_group("Config"))
+            && !has_group("hydro")
+        {
+            return Self::Gadget4;
+        }
+
         // GIZMO / FIRE-2: SmoothingLength + Metallicity (or FIRE-specific header attrs)
         // Checked before generic `Git_commit` fallback since modern GIZMO/Gadget-4 also write Git_commit.
         if has_field("SmoothingLength")
@@ -910,6 +920,26 @@ mod tests {
                 &["BoxSize", "Redshift"],
             ),
             SimCodeKind::RamsesAmr
+        );
+
+        // Explicit Gadget-4 with Parameters + Config + SmoothingLength + Metallicity + Git_commit + Flag_Sfr
+        // must classify as Gadget4 (NOT GizmoFire or ArepoTng).
+        assert_eq!(
+            SimCodeKind::detect_from_hdf5_schema(
+                &[
+                    "Coordinates",
+                    "Density",
+                    "InternalEnergy",
+                    "Masses",
+                    "SmoothingLength",
+                    "Metallicity",
+                    "MagneticField",
+                    "Potential",
+                ],
+                &["Config", "Header", "Parameters", "PartType0", "PartType1"],
+                &["BoxSize", "Flag_Sfr", "Flag_Metals", "Git_commit", "HubbleParam"],
+            ),
+            SimCodeKind::Gadget4
         );
     }
 

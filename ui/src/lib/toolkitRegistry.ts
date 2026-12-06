@@ -1581,7 +1581,7 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     upstreamImportProbe: 'smart',
     minUpstreamVersion: '1.0.0',
     supportedInputExtensions: ['.fits', '.dat', '.csv'],
-    installCmd: 'pip install git+https://github.com/ch-var/SMART.git emcee astropy',
+    installCmd: 'No pip package: install SMART from https://github.com/ch-var/SMART (not distributed on PyPI)',
     canonicalDeckFilename: 'run_smart.py',
     supportsPopout: true,
     deepLinkLabId: 'smart',
@@ -2113,7 +2113,8 @@ export function generateCanonicalDeckPreview(
         `from cgs_client import CgsClient`,
         `client = CgsClient("http://127.0.0.1:8790")`,
         `res = client.run_smart(preset_id="ceers_obscured_agn", redshift=${z.toFixed(4)}, n_walkers=16, n_steps=320, seed=42)`,
-        `print("logM* =", res["posterior"]["log10_m_star"]["median"], "f_AGN =", res["posterior"]["f_agn"]["median"])`,
+        `post = {p["name"]: p["p50"] for p in res["posteriors"]}`,
+        `print("logM* =", post["log10_m_star"], "f_AGN =", post["f_agn"])`,
       ].join('\n');
 
     case 'thor':
