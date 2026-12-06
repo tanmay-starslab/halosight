@@ -47,6 +47,7 @@ import {createTfEditor, histCodes, histWindow} from "./tfeditor.js?v=20261124c";
 import {installUnifiedTooltip} from "./unifiedTooltip.js?v=20261124c";
 import {sfx} from "./uisound.js?v=20261124c";
 import {attachRenderStudioParity} from "../../cgm/js/renderStudioCompat.js";
+import {createViewerParityMethods} from "../../cgm/js/renderStudioCompat.js";
 
 export {VOL_KEYS, DERIVED_KEYS, decodeU8, gunzipIfNeeded, speciesList, derivedList, velocityList,
   initFastVizWasm, wasm_cast_cube_ray, wasm_synthesize_voigt_12ions, wasm_decode_lut_volume};
@@ -1088,8 +1089,9 @@ vec3 starAt(vec3 p, int l) {`)
     : camera.position.distanceTo(controls.target) * Math.tan(perspCam.fov * Math.PI / 360);
   /* final: footprint ratios of L1/L2/S1/S2 for viewPlan, as the shader's lodLevel computes them (voxel / (C * kpc per
      drawing-buffer pixel)), at the point of each level's box nearest the camera */
+  let movieH = 0, cmpPreloadingVel = false, cmpCapturing = false;
   function ratios(k) {
-    const bufH = Math.max(1, (stage.clientHeight || 400) * exactPR), pxAng = 2 * Math.tan(perspCam.fov * Math.PI / 360) / bufH;
+    const bufH = movieH || Math.max(1, (stage.clientHeight || 400) * exactPR), pxAng = 2 * Math.tan(perspCam.fov * Math.PI / 360) / bufH;
     const fpOrtho = (2 * hVis()) / bufH;
     const c = camera.position, cd = [c.dot(Xv), c.dot(Yv), c.dot(Lv)], cg = lodField(k), out = {};
     for (const [L, C] of [["L1", cg], ["L2", cg], ["L3", cg], ["L4", cg], ["S1", LOD_C.stars], ["S2", LOD_C.stars], ["S3", LOD_C.stars], ["S4", LOD_C.stars]]) {
@@ -1224,7 +1226,7 @@ vec3 starAt(vec3 p, int l) {`)
     finally { PROG.delete(key); progressSoon(); }
     /* the user left the velocity views while this level downloaded: do not upload it (freeVel already ran). A velocity
        view still shown while another field loads keeps it (the user may come back) */
-    if (!isVel(wanted) && !isVel(species)) throw Object.assign(new Error("velocity view left"), {cancelled: true});
+    if (!cmpPreloadingVel && !isVel(wanted) && !isVel(species)) throw Object.assign(new Error("velocity view left"), {cancelled: true});
     const r = {n: rs[0].n, kind: "vel", data: packVelocity(rs[0].data, rs[1].data, rs[2].data)};
     const tex = makeTex(r); uploadTex3D(tex, r.data, r.n, true);
     const it = {tex, bytes: r.data.length, used: performance.now(), format: rs.map(x => x.format).join(","), ms: Math.max(...rs.map(x => x.ms))};
@@ -1261,7 +1263,7 @@ vec3 starAt(vec3 p, int l) {`)
     evict(); return it;
   }
   /* vel3d: leaving the velocity views frees their packed cubes (4 bytes per voxel, the largest gas textures) */
-  function freeVel() { for (const [key, it] of [...TEX]) if (key.startsWith("vel|") && !isBound(key)) { it.tex.dispose(); TEX.delete(key); } }
+  function freeVel() { if (cmpPreloadingVel || cmpCapturing) return; for (const [key, it] of [...TEX]) if (key.startsWith("vel|") && !isBound(key)) { it.tex.dispose(); TEX.delete(key); } }
   function evict() {
     let total = gpuBytes(); if (total <= BUDGET) return;
     const need = new Set(needed().keys), hv = hVis() / boxScale;
@@ -1787,7 +1789,7 @@ vec3 starAt(vec3 p, int l) {`)
     const qSpv = studioParity?.getQualitySpv?.() ?? null;
     const exactSpv = qSpv !== null ? qSpv : (hVis() / boxScale < 30 ? 2.0 : 1.0);
     const moveSpv = qSpv !== null ? Math.min(movingSpv, qSpv) : movingSpv;
-    U.uSpv.value = th ? THUMB.spv : isSoftGL ? 0.35 : exact ? exactSpv : moveSpv; U.uStarFloor.value = STAR_COMP.floor; U.uCompMode.value = STAR_COMP.mode; U.uOccRange.value.set(STAR_CLOSE.occ[0] + (STAR_ZOOM.occWide[0] - STAR_CLOSE.occ[0]) * zw, STAR_CLOSE.occ[1] + (STAR_ZOOM.occWide[1] - STAR_CLOSE.occ[1]) * zw); U.uGasW.value = STAR_CLOSE.gasW + (1 - STAR_CLOSE.gasW) * zw; U.uExact.value = !isSoftGL && (exact || useMovingExact) ? 1 : 0;
+    U.uSpv.value = th ? THUMB.spv : isSoftGL ? (cmpCapturing ? 0.12 : 0.35) : exact ? exactSpv : moveSpv; U.uStarFloor.value = STAR_COMP.floor; U.uCompMode.value = STAR_COMP.mode; U.uOccRange.value.set(STAR_CLOSE.occ[0] + (STAR_ZOOM.occWide[0] - STAR_CLOSE.occ[0]) * zw, STAR_CLOSE.occ[1] + (STAR_ZOOM.occWide[1] - STAR_CLOSE.occ[1]) * zw); U.uGasW.value = STAR_CLOSE.gasW + (1 - STAR_CLOSE.gasW) * zw; U.uExact.value = !isSoftGL && (exact || useMovingExact) ? 1 : 0;
     if (U.uDust) U.uDust.value = layer.dust ? (layer.dustStrength ?? 1.0) : 0.0;
     const trimGrad = !exact && !th && !benching && movingShade < 1 && U.uTFOn.value === 1;
     if (trimGrad) { keepTF2D = U.uTF2D.value; keepShade = U.uShade.value; if (movingShade <= 0) U.uTF2D.value = 0; U.uShade.value = keepShade * movingShade; }
@@ -2088,7 +2090,7 @@ vec3 starAt(vec3 p, int l) {`)
     lod: LOD_C, uniforms: U,
     presetError: null, loadError: null, get manifest() { return manifest; }, get species() { return species; },
     get res() { const lv = levels(); return GAS_L.filter(L => lv.gas[L] === "bound").pop() || null; }, get wanted() { return wanted; },
-    get mode() { return mode; }, get weight() { return velW; }, get weightBound() { return boundW; }, get velocity() { return VELI; }, get message() { return msgEl.textContent; }, get fullscreen() { return isFs(); }, get stars() { return layer.stars; },
+    get mode() { return mode; }, get emissionLine() { return emisLine; }, get weight() { return velW; }, get weightBound() { return boundW; }, get velocity() { return VELI; }, get message() { return msgEl.textContent; }, get fullscreen() { return isFs(); }, get stars() { return layer.stars; },
     get depthBounds() { return [...depthBounds]; }, get projectionMode() { return projMode; }, get fov() { return curFov; },
     tune: {SMOOTH, WIN_DEFAULT, FADE_DEX, VOL, SEL_GAL, CMAP_DEFAULT, STAR_COMP, STAR_ZOOM, STAR_CLOSE, LOD_C}};
   function nearestLine(x, y, maxPx = 8) {
@@ -2599,6 +2601,72 @@ vec3 starAt(vec3 p, int l) {`)
     setOrbit: on => setOrbit(on), getFullOrbit: () => fullOrbit, getOrbitDeg: () => orbitDeg, setOrbitDeg: v => { orbitDeg = v; },
     getMode: () => mode, render,
   });
+  const extraParity = createViewerParityMethods({
+    RM, U, camera, controls, perspCam, orthoCam, renderer, canvas,
+    TEX, PEND, FADE, SLOT, haveOf, lodWindow, half, mask0, calcWinIdx, keyOf, half2, toDisk, lab, fld,
+    isVel, weighted, velView, canShow, modeOk, wKey, emisKey, fieldTf, specOf, fadeDex, VOL, lut, viewPlan,
+    STAR_L, GAS_L, VEL_COMP_KEYS,
+    getWinDefault: () => WIN_DEFAULT,
+    getManifest: () => manifest,
+    getSpecList: () => SPEC,
+    getSpecies: () => species, setSpeciesLocal: v => { species = v; },
+    getWanted: () => wanted,
+    getMode: () => mode, setModeLocal: v => { mode = v; },
+    getEmisLine: () => emisLine, setEmisLineLocal: v => { emisLine = v; },
+    setCurWinIdx: v => { curWinIdx = v; }, setCurWin: v => { curWin = v; },
+    getCurFov: () => curFov, getProjMode: () => projMode,
+    setCurPR: v => { curPR = v; }, getPR: () => PR, getExactPR: () => exactPR, getDocked: () => docked,
+    getFrameNo: () => frameNo, setFrameNo: v => { frameNo = v; }, setAccK: v => { accK = v; },
+    getDisposed: () => disposed, getCtxLost: () => ctxLost, getGaveUp: () => gaveUp, getIsSoftGL: () => isSoftGL, getACC_N: () => ACC_N,
+    getMobile: () => mobile, getH0: () => H0, getBoxScale: () => boxScale,
+    getBoundW: () => boundW, getVELI: () => VELI, getLayerStars: () => layer.stars,
+    getLastCmap: () => lastCmap, setLastCmap: v => { lastCmap = v; },
+    setMovieH: v => { movieH = v; },
+    getSpinRaf: () => spinRaf, clearSpinRaf: () => { spinRaf = 0; },
+    resize, spinKick, draw, stepFades, lodStatus, applyTfMode, hVis, ratios,
+    getLoader: () => loader, ensure, getPlan: () => plan, waitKey, getTex, bindAll,
+    getBudgetDropped: () => budgetDropped,
+    getGalaxyMeta: () => { const g = app?.config?.galaxy || manifest?.galaxy || {}; return {sim: g.sim || "", id: g.subhalo_id ?? g.id ?? "", z: g.redshift ?? null}; },
+    setCmpPreloadingVel: v => { cmpPreloadingVel = !!v; },
+    setCmpCapturing: v => { cmpCapturing = !!v; },
+    studioParity,
+    emission: {
+      lines: () => EMIS_LINES.map(l => ({id: l.id, label: l.label, short: l.short || l.label})),
+      available: () => !!(fld("nH")?.cubes?.L0 && fld("T")?.cubes?.L0),
+      compareKeys: (_lineId, L) => [keyOf("gas", "nH", L), keyOf("gas", "T", L), ...(fld("Z")?.cubes?.[L] ? [keyOf("gas", "Z", L)] : [])],
+      prepare: async specObj => { if (specObj.isEmis) await ensureCloudy(); },
+      bindCompareSlots: ({specObj, gWin, sWin, vel, wk, setSlot}) => {
+        const emis = specObj.isEmis;
+        const boundLevels = [];
+        for (let i = 0; i < 3; i++) {
+          const gL = gWin[i], sL = sWin[i];
+          if (emis) {
+            const gn = TEX.get(keyOf("gas", "nH", gL)); setSlot(SLOT.gas, i, gn?.tex, !!gn);
+            if (gn) boundLevels.push(gL);
+            const gt = TEX.get(keyOf("gas", "T", gL)); setSlot(SLOT.w, i, gt?.tex, !!gt);
+            const gz = TEX.get(keyOf("gas", "Z", gL)); setSlot(SLOT.vel, i, gz?.tex, !!gz);
+          } else {
+            const g = !vel && TEX.get(keyOf("gas", specObj.speciesKey, gL)); setSlot(SLOT.gas, i, g?.tex, !!g);
+            if (g || (vel && TEX.has(keyOf("vel", "", gL)))) boundLevels.push(gL);
+            const w = wk && TEX.get(keyOf("gas", wk, gL)); setSlot(SLOT.w, i, w?.tex, !!w);
+            const v = vel && TEX.get(keyOf("vel", "", gL)); setSlot(SLOT.vel, i, v?.tex, !!v);
+          }
+          const s = layer.stars && TEX.get(keyOf("stars", "", sL));
+          setSlot(SLOT.stars, i, s?.tex, !!s);
+        }
+        if (emis) {
+          if (fld("nH")) U.uGasRange.value.set(fld("nH").vmin, fld("nH").vmax);
+          if (fld("T")) U.uWRange.value.set(fld("T").vmin, fld("T").vmax);
+          if (fld("Z")) U.uZRange.value.set(fld("Z").vmin, fld("Z").vmax);
+          if (!bindCloudyLine(specObj.lineId)) { U.uEmisLut.value = RM.empty1; U.uEmisOn.value = 0; }
+        } else {
+          U.uEmisLut.value = RM.empty1; U.uEmisOn.value = 0;
+          if (!vel) { const f = fld(specObj.speciesKey); if (f) U.uGasRange.value.set(f.vmin, f.vmax); }
+        }
+        return boundLevels;
+      },
+    },
+  });
   function getFieldLegend(k = species, m = mode) {
     if (!manifest || (!k && m !== "emission")) return null;
     if (m === "emission") {
@@ -2625,7 +2693,7 @@ vec3 starAt(vec3 p, int l) {`)
   }
 
   Object.assign(viewer, {getSceneSnapshot, applySceneSnapshot, getFieldLegend, getDeepLink: writeCamUrl, copyCamLink,
-    ...studioParity,
+    ...studioParity, ...extraParity,
     exportPNG, exportSVG, exportPDF, exportHTML, exportJSON,
     drawNow: () => draw(true), volScene, setSpecies, setPreset, setTransfer, setWeight, setLines, select: id => select(id), refreshLines, resize, render, bench, nearestLine,
     setDepthBounds, setProjectionMode, setFov, setColorbarAutoRange, hVis,
