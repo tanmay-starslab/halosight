@@ -128,17 +128,54 @@ struct CachedPackfile {
     last_used_seq: u64,
 }
 
-fn summarize_toc_entries(toc: &[PackTocEntry]) -> Vec<PackfileEntrySummary> {
-    toc.iter()
-        .take(MAX_STATUS_MANIFEST_ENTRIES_PER_FILE)
-        .map(|entry| PackfileEntrySummary {
+fn summarize_toc_entries_filtered(
+    toc: &[PackTocEntry],
+    query: &PackfileStatusQuery,
+) -> (Vec<PackfileEntrySummary>, bool) {
+    let object_filter = query
+        .object_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let offset = query.offset.unwrap_or(0);
+    let limit = query
+        .limit
+        .unwrap_or(MAX_STATUS_MANIFEST_ENTRIES_PER_FILE)
+        .clamp(1, MAX_STATUS_MANIFEST_ENTRIES_PER_FILE);
+
+    let mut collected = Vec::with_capacity(limit);
+    let mut truncated = false;
+    let mut matched_idx = 0usize;
+
+    for entry in toc {
+        if let Some(obj_id) = object_filter {
+            if entry.key.object_id != obj_id {
+                continue;
+            }
+        }
+        if matched_idx < offset {
+            matched_idx += 1;
+            continue;
+        }
+        if collected.len() >= limit {
+            truncated = true;
+            break;
+        }
+        collected.push(PackfileEntrySummary {
             object_id: entry.key.object_id.clone(),
             level: entry.key.level,
             field: entry.key.field.clone(),
             dims: entry.dims,
             dtype: dtype_header_value(entry.dtype).to_string(),
-        })
-        .collect()
+        });
+        matched_idx += 1;
+    }
+
+    (collected, truncated)
+}
+
+fn summarize_toc_entries(toc: &[PackTocEntry]) -> Vec<PackfileEntrySummary> {
+    summarize_toc_entries_filtered(toc, &PackfileStatusQuery::default()).0
 }
 
 #[derive(Default)]
@@ -285,13 +322,13 @@ impl PackfileCache {
         &self,
         canonical_path: &Path,
         stamp: FileStamp,
-    ) -> Option<(PackfileHeader, Vec<PackfileEntrySummary>)> {
+    ) -> Option<(PackfileHeader, Vec<PackfileEntrySummary>, SharedPackfileReader)> {
         let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         guard
             .entries
             .get(canonical_path)
             .filter(|entry| entry.stamp == stamp)
-            .map(|entry| (entry.header, entry.entries.clone()))
+            .map(|entry| (entry.header, entry.entries.clone(), Arc::clone(&entry.reader)))
     }
 
     fn remove(&self, canonical_path: &Path) {
@@ -318,6 +355,28 @@ pub struct PackfileEntrySummary {
     pub dtype: String,
 }
 
+/// Optional query parameters for `GET /api/packfile/status` manifest filtering and pagination.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct PackfileStatusQuery {
+    #[serde(default)]
+    pub object_id: Option<String>,
+    #[serde(default)]
+    pub offset: Option<usize>,
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+impl PackfileStatusQuery {
+    fn is_default(&self) -> bool {
+        self.object_id
+            .as_deref()
+            .map(str::trim)
+            .is_none_or(str::is_empty)
+            && self.offset.is_none()
+            && self.limit.is_none()
+    }
+}
+
 /// Metadata for a single discovered `.cgs-pack` file inside `CGS_PACK_DIR`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PackfileFileInfo {
@@ -328,6 +387,8 @@ pub struct PackfileFileInfo {
     pub valid: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub entries: Vec<PackfileEntrySummary>,
+    #[serde(default)]
+    pub entries_truncated: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
 }
@@ -430,7 +491,7 @@ fn validate_key_part(name: &'static str, value: &str) -> Result<(), String> {
 }
 
 /// Resolve and canonicalize a validated `filename` strictly inside `pack_dir`,
-/// rejecting symlink escapes outside `pack_dir`.
+/// rejecting symlinks and escapes outside `pack_dir` (matching `scan_pack_dir` and `open_regular_nofollow`).
 fn resolve_pack_path(pack_dir: &Path, filename: &str) -> Result<PathBuf, ResolvePackError> {
     let canonical_dir = std::fs::canonicalize(pack_dir).map_err(|_| ResolvePackError::NotFound)?;
     if !canonical_dir.is_dir() {
@@ -438,7 +499,17 @@ fn resolve_pack_path(pack_dir: &Path, filename: &str) -> Result<PathBuf, Resolve
     }
 
     let candidate = canonical_dir.join(filename);
-    if !candidate.exists() {
+    let link_meta = match std::fs::symlink_metadata(&candidate) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            return Err(ResolvePackError::NotFound);
+        }
+        Err(_) => return Err(ResolvePackError::NotFound),
+    };
+    if link_meta.file_type().is_symlink() {
+        return Err(ResolvePackError::TraversalRejected);
+    }
+    if !link_meta.is_file() {
         return Err(ResolvePackError::NotFound);
     }
     let canonical_file =
@@ -457,7 +528,11 @@ enum ResolvePackError {
     TraversalRejected,
 }
 
-fn scan_pack_dir(pack_dir: Option<PathBuf>, cache: Arc<PackfileCache>) -> PackfileStatusResponse {
+fn scan_pack_dir(
+    pack_dir: Option<PathBuf>,
+    cache: Arc<PackfileCache>,
+    query: PackfileStatusQuery,
+) -> PackfileStatusResponse {
     let Some(dir) = pack_dir else {
         return PackfileStatusResponse {
             pack_dir_configured: false,
@@ -545,19 +620,20 @@ fn scan_pack_dir(pack_dir: Option<PathBuf>, cache: Arc<PackfileCache>) -> Packfi
         if !active_files.insert(canonical_file.clone()) {
             continue;
         }
-        if candidates.len() >= MAX_PACK_STATUS_SCAN_ENTRIES {
-            scan_truncated = true;
-            break;
-        }
         candidates.push((filename.to_owned(), canonical_file));
     }
 
     candidates.sort_by(|a, b| a.0.cmp(&b.0));
+    if candidates.len() > MAX_PACK_STATUS_SCAN_ENTRIES {
+        scan_truncated = true;
+        candidates.truncate(MAX_PACK_STATUS_SCAN_ENTRIES);
+    }
 
     // When the directory holds more packfiles than the LRU cache capacity, fully validate
     // uncached files without inserting them into the cache so status polls never thrash the
     // 32-entry LRU while still verifying TOC CRCs and payload bounds before reporting `valid`.
     let bypass_cache_insert = candidates.len() > MAX_CACHED_PACKFILES;
+    let use_default_summary = query.is_default();
 
     let mut files = Vec::with_capacity(candidates.len());
     let mut total_entries: u64 = 0;
@@ -574,31 +650,53 @@ fn scan_pack_dir(pack_dir: Option<PathBuf>, cache: Arc<PackfileCache>) -> Packfi
         let stamp = FileStamp::from_metadata(&meta);
 
         let inspect_result = if bypass_cache_insert {
-            if let Some(summary) = cache.get_cached_summary(&canonical_file, stamp) {
-                Ok(summary)
+            if let Some((header, cached_entries, reader_arc)) =
+                cache.get_cached_summary(&canonical_file, stamp)
+            {
+                if use_default_summary {
+                    let truncated = (header.entry_count as usize) > cached_entries.len();
+                    Ok((header, cached_entries, truncated))
+                } else {
+                    let guard = reader_arc.lock().unwrap_or_else(|p| p.into_inner());
+                    let (entries, truncated) = summarize_toc_entries_filtered(guard.entries(), &query);
+                    Ok((header, entries, truncated))
+                }
             } else {
                 open_regular_nofollow(&canonical_file)
                     .map_err(PackfileError::Io)
                     .and_then(|file| {
-                        PackfileReader::from_reader_with_limits(file, HTTP_PACKFILE_LIMITS)
-                            .map(|reader| (*reader.header(), summarize_toc_entries(reader.entries())))
+                        PackfileReader::from_reader_with_limits(file, HTTP_PACKFILE_LIMITS).map(
+                            |reader| {
+                                let (entries, truncated) =
+                                    summarize_toc_entries_filtered(reader.entries(), &query);
+                                (*reader.header(), entries, truncated)
+                            },
+                        )
                     })
             }
         } else {
             cache.get_or_open(&canonical_file).map(|(header, reader_arc)| {
-                let entries = cache
-                    .get_cached_summary(&canonical_file, stamp)
-                    .map(|(_, e)| e)
-                    .unwrap_or_else(|| {
-                        let guard = reader_arc.lock().unwrap_or_else(|p| p.into_inner());
-                        summarize_toc_entries(guard.entries())
-                    });
-                (header, entries)
+                if use_default_summary {
+                    let entries = cache
+                        .get_cached_summary(&canonical_file, stamp)
+                        .map(|(_, e, _)| e)
+                        .unwrap_or_else(|| {
+                            let guard = reader_arc.lock().unwrap_or_else(|p| p.into_inner());
+                            summarize_toc_entries(guard.entries())
+                        });
+                    let truncated = (header.entry_count as usize) > entries.len();
+                    (header, entries, truncated)
+                } else {
+                    let guard = reader_arc.lock().unwrap_or_else(|p| p.into_inner());
+                    let (entries, truncated) =
+                        summarize_toc_entries_filtered(guard.entries(), &query);
+                    (header, entries, truncated)
+                }
             })
         };
 
         match inspect_result {
-            Ok((header, entries)) => {
+            Ok((header, entries, entries_truncated)) => {
                 total_entries = total_entries.saturating_add(header.entry_count as u64);
                 total_size_bytes = total_size_bytes.saturating_add(size_bytes);
                 files.push(PackfileFileInfo {
@@ -608,6 +706,7 @@ fn scan_pack_dir(pack_dir: Option<PathBuf>, cache: Arc<PackfileCache>) -> Packfi
                     version: header.version,
                     valid: true,
                     entries,
+                    entries_truncated,
                     error: None,
                 });
             }
@@ -620,13 +719,16 @@ fn scan_pack_dir(pack_dir: Option<PathBuf>, cache: Arc<PackfileCache>) -> Packfi
                     version: 0,
                     valid: false,
                     entries: Vec::new(),
+                    entries_truncated: false,
                     error: Some(err.to_string()),
                 });
             }
         }
     }
 
-    cache.retain_in_dir(&canonical_dir, &active_files);
+    if !scan_truncated {
+        cache.retain_in_dir(&canonical_dir, &active_files);
+    }
 
     let file_count = files.len();
     let offline_ready = files.iter().any(|f| f.valid && f.entry_count > 0);
@@ -648,7 +750,10 @@ fn scan_pack_dir(pack_dir: Option<PathBuf>, cache: Arc<PackfileCache>) -> Packfi
 /// Inspects the configured `CGS_PACK_DIR` (if any) on a blocking worker thread guarded by
 /// `packfile_decode_sem` and reports discovered `.cgs-pack` files, total entry count, total
 /// size in bytes, and whether offline packfile lookups are ready.
-pub async fn packfile_status_handler(State(state): State<AppState>) -> Response {
+pub async fn packfile_status_handler(
+    State(state): State<AppState>,
+    Query(query): Query<PackfileStatusQuery>,
+) -> Response {
     let permit = match Arc::clone(&state.packfile_decode_sem).acquire_owned().await {
         Ok(permit) => permit,
         Err(_) => return internal_error("packfile decode semaphore closed"),
@@ -657,7 +762,7 @@ pub async fn packfile_status_handler(State(state): State<AppState>) -> Response 
     let cache = Arc::clone(&state.packfile_cache);
     match tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        scan_pack_dir(pack_dir, cache)
+        scan_pack_dir(pack_dir, cache, query)
     })
     .await
     {
@@ -824,7 +929,7 @@ pub async fn packfile_entry_handler(
         }
         Ok(Err(EntryLookupError::NotFound(msg))) => json_error(StatusCode::NOT_FOUND, msg),
         Ok(Err(EntryLookupError::TraversalRejected)) => {
-            bad_request("pack filename resolves outside configured pack directory")
+            bad_request("pack filename resolves to a symlink or outside configured pack directory")
         }
         Ok(Err(EntryLookupError::CorruptOrIo(msg))) => internal_error(msg),
         Err(err) => internal_error(format!("packfile entry task failed: {err}")),
@@ -917,7 +1022,11 @@ mod tests {
         }
 
         let cache = Arc::new(PackfileCache::new());
-        let status = scan_pack_dir(Some(dir.path().to_path_buf()), Arc::clone(&cache));
+        let status = scan_pack_dir(
+            Some(dir.path().to_path_buf()),
+            Arc::clone(&cache),
+            PackfileStatusQuery::default(),
+        );
         assert!(status.offline_ready);
         assert!(!status.scan_truncated);
         assert_eq!(
