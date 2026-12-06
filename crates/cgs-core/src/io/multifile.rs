@@ -1283,6 +1283,7 @@ fn empty_snapshot_for_skipped_subvolume(
             yhat: [0.0, 1.0, 0.0],
             lhat: [0.0, 0.0, 1.0],
             cosmology: None,
+            sanitized_counts: Default::default(),
         },
         x_kpc: Vec::new(),
         y_kpc: Vec::new(),
@@ -2782,6 +2783,7 @@ mod tests {
             yhat: [0.0, 1.0, 0.0],
             lhat: [0.0, 0.0, 1.0],
             cosmology: None,
+            sanitized_counts: Default::default(),
         };
 
         let (snap, stats) = acc.finish_with_bhs(meta, Some(stars), Some(bhs), 1, 1, 0, 0.0);
