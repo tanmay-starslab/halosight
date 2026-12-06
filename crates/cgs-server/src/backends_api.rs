@@ -49,6 +49,7 @@ pub const UPSTREAM_EXEC_BACKENDS: &[&str] = &[
     "rebound",
     "cloudy",
     "pyneb",
+    "powderday",
     "radex",
     "agama",
     "gala",
@@ -628,6 +629,22 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
             } else {
                 pip_override.to_string()
             };
+            let (install_cmd, upgrade_cmd, mamba_cmd) = if *id == "powderday" {
+                (
+                    "pip install git+https://github.com/dnarayanan/powderday.git fsps hyperion"
+                        .to_string(),
+                    "pip install --upgrade git+https://github.com/dnarayanan/powderday.git fsps hyperion"
+                        .to_string(),
+                    "pip install git+https://github.com/dnarayanan/powderday.git fsps hyperion"
+                        .to_string(),
+                )
+            } else {
+                (
+                    format!("pip install {pip_package}"),
+                    format!("pip install --upgrade {pip_package}"),
+                    format!("mamba install -c conda-forge {pip_package}"),
+                )
+            };
             BackendPackageStatus {
                 id: (*id).to_string(),
                 toolkit_id: match *id {
@@ -659,9 +676,9 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
                 effective_mode: "preview".to_string(),
                 engine: "builtin_rust".to_string(),
                 upstream_exec: false,
-                install_cmd: format!("pip install {pip_package}"),
-                upgrade_cmd: format!("pip install --upgrade {pip_package}"),
-                mamba_cmd: format!("mamba install -c conda-forge {pip_package}"),
+                install_cmd,
+                upgrade_cmd,
+                mamba_cmd,
                 env_group: None,
             }
         })

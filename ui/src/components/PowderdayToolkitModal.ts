@@ -2,10 +2,15 @@ import { API_BASE } from '../api/client';
 import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 import { triggerBlobDownload } from '../lib/exportUtils';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { drawMathText } from '../utils/mathFormat';
 import { UI_MONO, UI_SANS } from '../utils/typography';
+import {
+  augmentScriptWithUpload,
+  uploadAndInspectToolkitFile,
+  type ToolkitUploadInspectResult,
+} from '../lib/toolkitRealDataBridge';
 import {
   TOOLKIT_UPLOAD_ACCEPT,
   exportToolkitJson,
@@ -128,11 +133,134 @@ export interface PowderdayBridgeStatus {
   powderday_available: boolean;
   firefly_available: boolean;
   fsps_available: boolean;
+  hyperion_available?: boolean;
   powderday_version: string | null;
   firefly_version: string | null;
   bridge_mode: string;
   install_command: string;
   status_message: string;
+}
+
+/** Validation bounds matching crates/cgs-core/src/powderday_toolkit.rs `validate_request`. */
+export const POWDERDAY_PARAM_BOUNDS = {
+  log10_mstar_msun: [7.0, 12.5] as const,
+  sfr_msun_yr: [0.01, 2000.0] as const,
+  metallicity_z_solar: [0.01, 3.0] as const,
+  dust_to_metals_ratio: [0.05, 0.7] as const,
+  gas_fraction: [0.02, 0.9] as const,
+  r_eff_kpc: [0.2, 25.0] as const,
+  inclination_deg: [0.0, 90.0] as const,
+  redshift: [0.0, 10.0] as const,
+  firefly_snr: [5.0, 200.0] as const,
+  n_sed_bins: [64, 256] as const,
+  image_size: [16, 48] as const,
+};
+
+function clampFinite(val: number, lo: number, hi: number): number | null {
+  if (!Number.isFinite(val)) return null;
+  return Math.min(hi, Math.max(lo, val));
+}
+
+/** Flat Planck18 LCDM luminosity distance in Mpc (matches powderday_toolkit.rs). */
+export function powderdayLuminosityDistanceMpc(z: number): number {
+  const zEff = Math.max(z, 0.002);
+  const n = 64;
+  const dz = zEff / n;
+  let chi = 0;
+  for (let i = 0; i <= n; i += 1) {
+    const zi = i * dz;
+    const ez = Math.sqrt(0.315 * Math.pow(1 + zi, 3) + 0.685);
+    const w = i === 0 || i === n ? 0.5 : 1.0;
+    chi += w / ez;
+  }
+  const cOverH0Mpc = 299792.458 / 67.4;
+  return (1 + zEff) * cOverH0Mpc * chi * dz;
+}
+
+/**
+ * Convert uploaded SED (wavelength, y) pairs to rest-frame (lambda_um, lambda * L_lambda / L_sun).
+ * Handles `flux_mjy`, `flux_ujy`, `flux_jy`, and raw `flux` (mJy) columns using Planck18 d_L(z),
+ * and converts Angstrom wavelength columns to microns.
+ */
+export function convertUploadedSedToLambdaLLsun(
+  xs: readonly number[],
+  ys: readonly number[],
+  xCol: string,
+  yCol: string,
+  redshift: number,
+): { xs: number[]; ys: number[]; convertedFromFlux: boolean } {
+  const xLower = xCol.toLowerCase();
+  const yLower = yCol.toLowerCase();
+  const isAngstrom = xLower.includes('_aa') || xLower.includes('angstrom');
+  const isLuminosity = yLower.includes('lsun') || yLower.includes('lambda_l') || yLower.includes('l_lambda');
+  const isUjy = yLower.includes('ujy');
+  const isMjy = yLower.includes('mjy');
+  const isJy = !isUjy && !isMjy && (yLower.includes('_jy') || yLower === 'jy');
+  const isGenericFlux = !isLuminosity && !isUjy && !isMjy && !isJy && yLower.includes('flux');
+  const convertedFromFlux = !isLuminosity && (isUjy || isMjy || isJy || isGenericFlux);
+
+  const z = Math.max(0, Number.isFinite(redshift) ? redshift : 0);
+  const dlCm = powderdayLuminosityDistanceMpc(z) * 3.085677581e24;
+  const fourPiDl2 = 4 * Math.PI * dlCm * dlCm;
+  const cUmS = 2.99792458e14;
+  const lSunErgS = 3.828e33;
+
+  // Scale factor from input flux density unit to erg s^-1 cm^-2 Hz^-1
+  const cgsPerUnit = isUjy ? 1e-29 : isJy ? 1e-23 : 1e-26; // mJy default for flux_mjy / flux
+
+  const outX: number[] = [];
+  const outY: number[] = [];
+  for (let i = 0; i < xs.length; i += 1) {
+    const rawX = xs[i];
+    const rawY = ys[i];
+    if (!Number.isFinite(rawX) || !Number.isFinite(rawY) || rawX <= 0 || rawY <= 0) continue;
+    const lamUm = isAngstrom ? rawX / 1e4 : rawX;
+    if (convertedFromFlux) {
+      const lamRestUm = lamUm / (1 + z);
+      const nuRestHz = cUmS / Math.max(lamRestUm, 1e-4);
+      const fNuCgs = rawY * cgsPerUnit;
+      const lNuErgSHz = (fNuCgs * fourPiDl2) / (1 + z);
+      const lamLLsun = (lNuErgSHz * nuRestHz) / lSunErgS;
+      if (Number.isFinite(lamLLsun) && lamLLsun > 0) {
+        outX.push(lamRestUm);
+        outY.push(lamLLsun);
+      }
+    } else {
+      outX.push(lamUm);
+      outY.push(rawY);
+    }
+  }
+  return { xs: outX, ys: outY, convertedFromFlux };
+}
+
+/**
+ * Inject uploaded snapshot filename and server inspection provenance into the exported
+ * `run_powderday_firefly.py` script.
+ */
+export function buildPowderdayExportScript(
+  baseScript: string,
+  uploadedDataset: UploadedToolkitDataset | null,
+  inspectResult: ToolkitUploadInspectResult | null,
+): string {
+  if (!uploadedDataset && !inspectResult) return baseScript;
+  const filename = inspectResult?.filename ?? uploadedDataset?.filename ?? 'snapshot_000.hdf5';
+  const safePath = JSON.stringify(filename);
+  let script = baseScript.replace(
+    'snapshot_path="snapshot_000.hdf5"',
+    `snapshot_path=${safePath}`,
+  );
+  if (inspectResult) {
+    script = augmentScriptWithUpload(script, inspectResult, 'python');
+  } else if (uploadedDataset) {
+    const header = [
+      '# --- HaloSight Uploaded Dataset Provenance ---',
+      `# Uploaded file: ${uploadedDataset.filename} (${uploadedDataset.format}, ${uploadedDataset.rowCount} rows)`,
+      `UPLOADED_DATASET_PATH = ${safePath}`,
+      '',
+    ].join('\n');
+    script = `${header}\n${script}`;
+  }
+  return script;
 }
 
 export interface PowderdayToolkitResult {
@@ -470,7 +598,8 @@ function ensureStyles(): void {
   color: #cbd5e1;
   cursor: pointer;
 }
-.pd-tab.is-active {
+.pd-tab.is-active,
+.pd-tab.active {
   background: rgba(234, 88, 12, 0.22);
   border-color: #fb923c;
   color: #fff7ed;
@@ -573,7 +702,8 @@ function ensureStyles(): void {
   color: #1e293b;
   border-color: #cbd5e1;
 }
-[data-theme="light"] .pd-tab.is-active {
+[data-theme="light"] .pd-tab.is-active,
+[data-theme="light"] .pd-tab.active {
   background: #ffedd5;
   border-color: #c2410c;
   color: #7c2d12;
@@ -610,6 +740,8 @@ export class PowderdayToolkitModal {
   private activeEngineMode: EngineProvenanceMode = 'analytical_preview';
   private upstreamResult: Record<string, unknown> | null = null;
   private uploadedDataset: UploadedToolkitDataset | null = null;
+  private uploadedInspectResult: ToolkitUploadInspectResult | null = null;
+  private preUploadReq: PowderdayToolkitRequest | null = null;
   private uploadedSedOverlay: { xs: number[]; ys: number[] } | null = null;
   private installBusy = false;
   private activeTab: PowderdayTabId = 'sed';
@@ -619,7 +751,6 @@ export class PowderdayToolkitModal {
   private statusAbortController: AbortController | null = null;
   private runRequestSeq = 0;
   private resizeObserver: ResizeObserver | null = null;
-  private previousFocus: HTMLElement | null = null;
   private readonly focusTrap: ModalFocusTrap;
   private unbindTablist: (() => void) | null = null;
 
@@ -683,15 +814,21 @@ export class PowderdayToolkitModal {
                 <option value="smc">SMC Bar (Rv = 2.74)</option>
               </select>
             </div>
-            ${this.sliderHtml('log10_mstar_msun', 'Stellar Mass log<sub>10</sub>(M<sub>&#9737;</sub>)', 7.5, 12.0, 0.1, this.req.log10_mstar_msun, '10.6')}
-            ${this.sliderHtml('sfr_msun_yr', 'Star Formation Rate (M<sub>&#9737;</sub> / yr)', 0.5, 500, 0.5, this.req.sfr_msun_yr, '6.5')}
-            ${this.sliderHtml('metallicity_z_solar', 'Metallicity (Z / Z<sub>&#9737;</sub>)', 0.05, 2.5, 0.05, this.req.metallicity_z_solar, '0.95')}
-            ${this.sliderHtml('dust_to_metals_ratio', 'Dust-to-Metals Ratio (DTM)', 0.1, 0.65, 0.01, this.req.dust_to_metals_ratio, '0.40')}
-            ${this.sliderHtml('gas_fraction', 'Cold Gas Fraction f<sub>gas</sub>', 0.05, 0.85, 0.01, this.req.gas_fraction, '0.22')}
-            ${this.sliderHtml('r_eff_kpc', 'Effective Radius R<sub>eff</sub> (kpc)', 0.5, 12.0, 0.1, this.req.r_eff_kpc, '4.2')}
-            ${this.sliderHtml('inclination_deg', 'Inclination (deg)', 0, 88, 1, this.req.inclination_deg, '45')}
-            ${this.sliderHtml('redshift', 'Redshift z', 0.0, 8.0, 0.05, this.req.redshift, '0.05')}
-            ${this.sliderHtml('firefly_snr', 'Firefly Optical S/N per pixel', 8, 120, 1, this.req.firefly_snr, '40')}
+            ${this.sliderHtml('log10_mstar_msun', 'Stellar Mass log<sub>10</sub>(M<sub>&#9737;</sub>)', 7.0, 12.5, 0.1, this.req.log10_mstar_msun, '10.60')}
+            ${this.sliderHtml('sfr_msun_yr', 'Star Formation Rate (M<sub>&#9737;</sub> / yr)', 0.01, 2000, 0.5, this.req.sfr_msun_yr, '6.50')}
+            ${this.sliderHtml('metallicity_z_solar', 'Metallicity (Z / Z<sub>&#9737;</sub>)', 0.01, 3.0, 0.05, this.req.metallicity_z_solar, '0.95')}
+            ${this.sliderHtml('dust_to_metals_ratio', 'Dust-to-Metals Ratio (DTM)', 0.05, 0.70, 0.01, this.req.dust_to_metals_ratio, '0.40')}
+            ${this.sliderHtml('gas_fraction', 'Cold Gas Fraction f<sub>gas</sub>', 0.02, 0.90, 0.01, this.req.gas_fraction, '0.22')}
+            ${this.sliderHtml('r_eff_kpc', 'Effective Radius R<sub>eff</sub> (kpc)', 0.2, 25.0, 0.1, this.req.r_eff_kpc, '4.20')}
+            ${this.sliderHtml('inclination_deg', 'Inclination (deg)', 0, 90, 1, this.req.inclination_deg, '45')}
+            ${this.sliderHtml('redshift', 'Redshift z', 0.0, 10.0, 0.05, this.req.redshift, '0.05')}
+            ${this.sliderHtml('firefly_snr', 'Firefly Optical S/N per pixel', 5, 200, 1, this.req.firefly_snr, '40')}
+            ${this.sliderHtml('n_sed_bins', 'SED Wavelength Bins', 64, 256, 16, this.req.n_sed_bins, String(this.req.n_sed_bins))}
+            ${this.sliderHtml('image_size', 'Mock Image Grid (px)', 16, 48, 4, this.req.image_size, String(this.req.image_size))}
+            <div class="pd-field">
+              <div class="pd-field-row"><label for="pd-seed-input">PRNG Seed</label></div>
+              <input id="pd-seed-input" class="pd-select" type="number" min="1" max="999999999" step="1" data-pd-seed value="${this.req.seed}" />
+            </div>
             <label class="pd-check-row">
               <input type="checkbox" data-pd-nebular checked />
               <span>Include FSPS/CLOUDY Nebular Lines</span>
@@ -713,13 +850,13 @@ export class PowderdayToolkitModal {
           </aside>
           <section class="pd-main">
             <div class="pd-kpi-grid" data-pd-kpis></div>
-            <div class="pd-tabs" role="tablist">
-              <button type="button" class="pd-tab is-active" data-pd-tab="sed" role="tab" aria-selected="true">Panchromatic Dust-RT SED</button>
-              <button type="button" class="pd-tab" data-pd-tab="images" role="tab" aria-selected="false">Mock Images (UV / Opt / JWST / ALMA)</button>
-              <button type="button" class="pd-tab" data-pd-tab="dust" role="tab" aria-selected="false">3D Dust Temperature T(r)</button>
-              <button type="button" class="pd-tab" data-pd-tab="firefly" role="tab" aria-selected="false">Firefly Full-Spectrum Inversion</button>
+            <div class="pd-tabs" role="tablist" aria-label="Powderday output views">
+              <button type="button" id="pd-tab-sed" class="pd-tab is-active active" data-pd-tab="sed" role="tab" aria-selected="true" aria-controls="pd-tabpanel" tabindex="0">Panchromatic Dust-RT SED</button>
+              <button type="button" id="pd-tab-images" class="pd-tab" data-pd-tab="images" role="tab" aria-selected="false" aria-controls="pd-tabpanel" tabindex="-1">Mock Images (UV / Opt / JWST / ALMA)</button>
+              <button type="button" id="pd-tab-dust" class="pd-tab" data-pd-tab="dust" role="tab" aria-selected="false" aria-controls="pd-tabpanel" tabindex="-1">3D Dust Temperature T(r)</button>
+              <button type="button" id="pd-tab-firefly" class="pd-tab" data-pd-tab="firefly" role="tab" aria-selected="false" aria-controls="pd-tabpanel" tabindex="-1">Firefly Full-Spectrum Inversion</button>
             </div>
-            <div class="pd-canvas-wrap">
+            <div id="pd-tabpanel" class="pd-canvas-wrap" role="tabpanel" aria-labelledby="pd-tab-sed">
               <canvas class="pd-canvas" data-pd-canvas></canvas>
             </div>
             <div class="pd-footer">
@@ -804,11 +941,24 @@ export class PowderdayToolkitModal {
         const key = input.dataset.pdRange as keyof PowderdayToolkitRequest;
         const val = Number(input.value);
         if (!Number.isFinite(val)) return;
-        (this.req as unknown as Record<string, number>)[key] = val;
+        const isInt =
+          key === 'inclination_deg' ||
+          key === 'firefly_snr' ||
+          key === 'n_sed_bins' ||
+          key === 'image_size';
+        (this.req as unknown as Record<string, number>)[key] = isInt ? Math.round(val) : val;
         const valEl = this.backdrop.querySelector(`[data-pd-val="${key}"]`);
-        if (valEl) valEl.textContent = val.toFixed(key === 'inclination_deg' || key === 'firefly_snr' ? 0 : 2);
+        if (valEl) valEl.textContent = isInt ? String(Math.round(val)) : val.toFixed(2);
         this.scheduleRun();
       });
+    });
+
+    const seedInp = this.backdrop.querySelector<HTMLInputElement>('[data-pd-seed]');
+    seedInp?.addEventListener('change', () => {
+      const parsed = Math.max(1, Math.floor(Number(seedInp.value) || 42));
+      this.req.seed = parsed;
+      seedInp.value = String(parsed);
+      this.scheduleRun();
     });
 
     const nebCb = this.backdrop.querySelector('[data-pd-nebular]') as HTMLInputElement | null;
@@ -847,20 +997,22 @@ export class PowderdayToolkitModal {
     });
     this.backdrop.querySelector('[data-pd-clear-upload]')?.addEventListener('click', () => {
       this.uploadedDataset = null;
+      this.uploadedInspectResult = null;
       this.uploadedSedOverlay = null;
+      if (this.preUploadReq) {
+        this.req = { ...this.preUploadReq };
+        this.preUploadReq = null;
+        this.syncControlsFromRequest();
+      }
       this.syncUploadUi();
-      this.renderCanvas();
+      void this.runSolver();
     });
 
     this.backdrop.querySelectorAll<HTMLButtonElement>('[data-pd-tab]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const tab = btn.dataset.pdTab as PowderdayTabId;
         this.activeTab = tab;
-        this.backdrop.querySelectorAll<HTMLButtonElement>('[data-pd-tab]').forEach((b) => {
-          const active = b.dataset.pdTab === tab;
-          b.classList.toggle('is-active', active);
-          b.setAttribute('aria-selected', active ? 'true' : 'false');
-        });
+        this.syncTabState();
         this.renderCanvas();
       });
     });
@@ -897,8 +1049,13 @@ export class PowderdayToolkitModal {
 
     this.backdrop.querySelector('[data-pd-export-py]')?.addEventListener('click', () => {
       if (!this.result) return;
+      const script = buildPowderdayExportScript(
+        this.result.run_powderday_firefly_py,
+        this.uploadedDataset,
+        this.uploadedInspectResult,
+      );
       triggerBlobDownload(
-        new Blob([this.result.run_powderday_firefly_py], { type: 'text/x-python;charset=utf-8' }),
+        new Blob([script], { type: 'text/x-python;charset=utf-8' }),
         'run_powderday_firefly.py',
       );
     });
@@ -911,6 +1068,19 @@ export class PowderdayToolkitModal {
 
     this.unbindTablist?.();
     this.unbindTablist = bindRovingTablist(this.backdrop.querySelector<HTMLElement>('[role="tablist"]'));
+    this.syncTabState();
+  }
+
+  private syncTabState(): void {
+    const tabs = Array.from(this.backdrop.querySelectorAll<HTMLButtonElement>('[data-pd-tab]'));
+    syncRovingTablistState(tabs, (tab) => tab.dataset.pdTab === this.activeTab);
+    for (const tab of tabs) {
+      tab.classList.toggle('is-active', tab.dataset.pdTab === this.activeTab);
+    }
+    const panel = this.backdrop.querySelector<HTMLElement>('#pd-tabpanel');
+    if (panel) {
+      panel.setAttribute('aria-labelledby', `pd-tab-${this.activeTab}`);
+    }
   }
 
   private syncControlsFromRequest(): void {
@@ -933,9 +1103,16 @@ export class PowderdayToolkitModal {
       if (Number.isFinite(val)) {
         input.value = String(val);
         const valEl = this.backdrop.querySelector(`[data-pd-val="${key}"]`);
-        if (valEl) valEl.textContent = val.toFixed(key === 'inclination_deg' || key === 'firefly_snr' ? 0 : 2);
+        const isInt =
+          key === 'inclination_deg' ||
+          key === 'firefly_snr' ||
+          key === 'n_sed_bins' ||
+          key === 'image_size';
+        if (valEl) valEl.textContent = isInt ? String(Math.round(val)) : val.toFixed(2);
       }
     });
+    const seedInp = this.backdrop.querySelector<HTMLInputElement>('[data-pd-seed]');
+    if (seedInp) seedInp.value = String(this.req.seed);
   }
 
   private scheduleRun(): void {
@@ -957,11 +1134,10 @@ export class PowderdayToolkitModal {
         this.syncControlsFromRequest();
       }
     }
-    this.previousFocus =
-      typeof document !== 'undefined' ? (document.activeElement as HTMLElement | null) : null;
     this.isOpen = true;
     this.backdrop.hidden = false;
     this.backdrop.setAttribute('aria-hidden', 'false');
+    this.syncTabState();
     this.focusTrap.activate({ focusFirst: false });
     if (!this.resizeObserver) {
       this.resizeObserver = observeElementResize(this.canvas.parentElement ?? this.canvas, () => {
@@ -987,9 +1163,7 @@ export class PowderdayToolkitModal {
     this.isOpen = false;
     this.backdrop.hidden = true;
     this.backdrop.setAttribute('aria-hidden', 'true');
-    this.focusTrap.deactivate({ restoreFocus: false });
-    this.previousFocus?.focus?.();
-    this.previousFocus = null;
+    this.focusTrap.deactivate();
   }
 
   public destroy(): void {
@@ -1003,19 +1177,27 @@ export class PowderdayToolkitModal {
   }
 
   private currentProvenance() {
-    const installed = Boolean(
-      this.bridgeStatus?.powderday_available || this.bridgeStatus?.firefly_available || this.rtUpstreamAvailable,
-    );
-    const pkgLabel = this.bridgeStatus?.firefly_available && this.bridgeStatus?.powderday_available
-      ? 'powderday, firefly'
-      : 'powderday';
+    const pdInstalled = Boolean(this.bridgeStatus?.powderday_available || this.rtUpstreamAvailable);
+    const ffInstalled = Boolean(this.bridgeStatus?.firefly_available);
+    const installed = pdInstalled || ffInstalled;
+    const pkgLabel =
+      pdInstalled && ffInstalled
+        ? 'powderday, firefly'
+        : ffInstalled && !pdInstalled
+          ? 'firefly'
+          : 'powderday';
+    const upstreamVersion = pdInstalled
+      ? (this.rtUpstreamVersion ?? this.bridgeStatus?.powderday_version ?? null)
+      : ffInstalled
+        ? (this.bridgeStatus?.firefly_version ?? null)
+        : null;
     return formatEngineProvenance({
       toolkitName: 'Powderday / Firefly',
       packageLabel: pkgLabel,
       envGroup: null,
       activeMode: this.activeEngineMode,
       upstreamInstalled: installed,
-      upstreamVersion: this.rtUpstreamVersion ?? this.bridgeStatus?.powderday_version ?? null,
+      upstreamVersion,
       upstreamPrefix: 'Real Upstream',
     });
   }
@@ -1029,39 +1211,109 @@ export class PowderdayToolkitModal {
       installBtn.style.display = prov.installVisible ? 'inline-block' : 'none';
       installBtn.textContent = prov.installLabel;
     }
+    const pdRunnable = Boolean(this.bridgeStatus?.powderday_available || this.rtUpstreamAvailable);
     const runUpstreamBtn = this.backdrop.querySelector<HTMLButtonElement>('[data-pd-run-upstream]');
     if (runUpstreamBtn) {
-      runUpstreamBtn.style.display = prov.upstreamInstalled ? 'inline-block' : 'none';
+      runUpstreamBtn.style.display = pdRunnable ? 'inline-block' : 'none';
     }
   }
 
   private syncUploadUi(): void {
     const st = this.backdrop.querySelector<HTMLElement>('[data-pd-upload-status]');
     const clr = this.backdrop.querySelector<HTMLButtonElement>('[data-pd-clear-upload]');
-    if (st) st.textContent = this.uploadedDataset ? this.uploadedDataset.summary : 'No user dataset loaded';
-    if (clr) clr.style.display = this.uploadedDataset ? 'inline-block' : 'none';
+    if (st) {
+      if (this.uploadedInspectResult) {
+        const dsCount = this.uploadedInspectResult.h5_datasets?.length ?? 0;
+        const extra = dsCount > 0 ? ` (${dsCount} HDF5 datasets)` : '';
+        st.textContent = `${this.uploadedInspectResult.filename}${extra}`;
+      } else {
+        st.textContent = this.uploadedDataset ? this.uploadedDataset.summary : 'No user dataset loaded';
+      }
+    }
+    if (clr) clr.style.display = this.uploadedDataset || this.uploadedInspectResult ? 'inline-block' : 'none';
+  }
+
+  private applyClampedMetadata(meta: Record<string, unknown>): void {
+    const applyNum = (
+      raw: unknown,
+      key: keyof typeof POWDERDAY_PARAM_BOUNDS,
+    ) => {
+      if (typeof raw !== 'number') return;
+      const [lo, hi] = POWDERDAY_PARAM_BOUNDS[key];
+      const clamped = clampFinite(raw, lo, hi);
+      if (clamped !== null) {
+        (this.req as unknown as Record<string, number>)[key] = clamped;
+      }
+    };
+    applyNum(meta.log10_mstar_msun, 'log10_mstar_msun');
+    applyNum(meta.sfr_msun_yr, 'sfr_msun_yr');
+    applyNum(meta.metallicity_z_solar, 'metallicity_z_solar');
+    applyNum(meta.dust_to_metals_ratio, 'dust_to_metals_ratio');
+    applyNum(meta.gas_fraction, 'gas_fraction');
+    applyNum(meta.r_eff_kpc, 'r_eff_kpc');
+    applyNum(meta.inclination_deg, 'inclination_deg');
+    applyNum(meta.firefly_snr, 'firefly_snr');
+    // Honor both `redshift` and FITS `Z` keyword (`meta.z`)
+    const zVal = typeof meta.redshift === 'number' ? meta.redshift : meta.z;
+    applyNum(zVal, 'redshift');
   }
 
   private async handleUploadedFile(file: File): Promise<void> {
     try {
+      if (!this.preUploadReq) {
+        this.preUploadReq = { ...this.req };
+      }
+      const lowerName = file.name.toLowerCase();
+      const isBinaryContainer =
+        lowerName.endsWith('.hdf5') ||
+        lowerName.endsWith('.h5') ||
+        lowerName.endsWith('.fits') ||
+        lowerName.endsWith('.fit') ||
+        lowerName.endsWith('.fits.gz');
+
+      this.uploadedInspectResult = null;
+      if (isBinaryContainer) {
+        try {
+          const inspected = await uploadAndInspectToolkitFile('powderday', file);
+          this.uploadedInspectResult = inspected;
+          if (inspected.detected_params) {
+            this.applyClampedMetadata(inspected.detected_params);
+          }
+        } catch {
+          // Fall back to client-side parsing when inspect endpoint is unavailable
+        }
+      }
+
       const ds = await parseUploadedToolkitFile(file);
       this.uploadedDataset = ds;
-      const meta = ds.metadata;
-      if (typeof meta.log10_mstar_msun === 'number') this.req.log10_mstar_msun = meta.log10_mstar_msun;
-      if (typeof meta.sfr_msun_yr === 'number') this.req.sfr_msun_yr = meta.sfr_msun_yr;
-      if (typeof meta.metallicity_z_solar === 'number') this.req.metallicity_z_solar = meta.metallicity_z_solar;
-      if (typeof meta.gas_fraction === 'number') this.req.gas_fraction = meta.gas_fraction;
-      if (typeof meta.redshift === 'number') this.req.redshift = meta.redshift;
+      this.applyClampedMetadata(ds.metadata as Record<string, unknown>);
+
       const pairs = extractNumericPairs(
         ds,
-        ['wavelength_um', 'wave_um', 'wavelength', 'lambda_um', 'lambda'],
-        ['lambda_l_total_lsun', 'lambda_l_lsun', 'flux_mjy', 'flux_ujy', 'flux'],
+        ['wavelength_um', 'wave_um', 'wavelength_aa', 'wavelength', 'lambda_um', 'lambda'],
+        ['lambda_l_total_lsun', 'lambda_l_lsun', 'flux_mjy', 'flux_ujy', 'flux_jy', 'flux'],
       );
-      this.uploadedSedOverlay = pairs && pairs.xs.length >= 2 ? { xs: pairs.xs, ys: pairs.ys } : null;
+      if (pairs && pairs.xs.length >= 2) {
+        const converted = convertUploadedSedToLambdaLLsun(
+          pairs.xs,
+          pairs.ys,
+          pairs.xCol,
+          pairs.yCol,
+          this.req.redshift,
+        );
+        this.uploadedSedOverlay =
+          converted.xs.length >= 2 ? { xs: converted.xs, ys: converted.ys } : null;
+      } else {
+        this.uploadedSedOverlay = null;
+      }
+
       this.syncControlsFromRequest();
       this.syncUploadUi();
-      this.statusText.textContent = `Loaded ${ds.summary}`;
-      this.options.onNotify?.('Loaded Powderday dataset', ds.summary);
+      const summary = this.uploadedInspectResult
+        ? `${this.uploadedInspectResult.filename} (${this.uploadedInspectResult.format}, ${this.uploadedInspectResult.h5_datasets?.length ?? 0} datasets)`
+        : ds.summary;
+      this.statusText.textContent = `Loaded ${summary}`;
+      this.options.onNotify?.('Loaded Powderday dataset', summary);
       await this.runSolver();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -1085,7 +1337,7 @@ export class PowderdayToolkitModal {
     if (btn) btn.disabled = false;
     if (res.ok) {
       this.options.onNotify?.('Installed powderday backend', 'Re-probing environment...');
-      await this.fetchBridgeStatus();
+      await this.fetchBridgeStatus(true);
     } else {
       this.statusText.textContent = `Install failed: ${res.error ?? 'Unknown error'}`;
       this.renderEngineBadge();
@@ -1094,19 +1346,23 @@ export class PowderdayToolkitModal {
 
   private async runUpstreamPowderday(): Promise<void> {
     this.statusText.textContent = 'Running upstream powderday radiative transfer...';
+    const dgr = Math.min(
+      0.2,
+      Math.max(1e-5, this.req.dust_to_metals_ratio * 0.0142 * this.req.metallicity_z_solar),
+    );
     try {
       const resp = await fetch(`${API_BASE}/api/upstream-rt/run`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           engine: 'powderday',
-          mode: 'upstream',
+          prefer_upstream: true,
           params: {
             engine: 'powderday',
             model_name: this.req.preset_id,
             redshift: this.req.redshift,
             inclination_deg: this.req.inclination_deg,
-            dust_to_gas_ratio: this.req.dust_to_metals_ratio * 0.01,
+            dust_to_gas_ratio: dgr,
           },
         }),
       });
@@ -1114,8 +1370,63 @@ export class PowderdayToolkitModal {
       if (resp.ok && out.engine_mode === 'upstream') {
         this.upstreamResult = out;
         this.activeEngineMode = 'upstream';
+        this.rtUpstreamAvailable = true;
+        if (typeof out.upstream_version === 'string' && out.upstream_version.length > 0) {
+          this.rtUpstreamVersion = out.upstream_version;
+        }
+        // Merge upstream emergent_spectrum into this.result SED if available
+        const spec = Array.isArray(out.emergent_spectrum)
+          ? (out.emergent_spectrum as Array<{
+              coord?: number;
+              flux_intrinsic?: number;
+              flux_emergent?: number;
+            }>)
+          : [];
+        if (this.result && spec.length >= 2) {
+          const peakLum = Math.max(
+            ...this.result.sed.map((p) => p.lambda_l_total_lsun),
+            1e9,
+          );
+          const mergedSed: PowderdaySedPoint[] = spec
+            .filter(
+              (pt) =>
+                typeof pt.coord === 'number' &&
+                Number.isFinite(pt.coord) &&
+                pt.coord > 0 &&
+                typeof pt.flux_emergent === 'number' &&
+                Number.isFinite(pt.flux_emergent),
+            )
+            .map((pt) => {
+              const total = Math.max(1e-10, (pt.flux_emergent ?? 0) * peakLum);
+              const intr = Math.max(1e-10, (pt.flux_intrinsic ?? pt.flux_emergent ?? 0) * peakLum);
+              return {
+                wavelength_um: pt.coord!,
+                lambda_l_intrinsic_lsun: intr,
+                lambda_l_attenuated_lsun: total,
+                lambda_l_dust_lsun: Math.max(0, total - intr),
+                lambda_l_total_lsun: total,
+                optical_depth_tau: 0,
+              };
+            });
+          if (mergedSed.length >= 2) {
+            this.result = {
+              ...this.result,
+              sed: mergedSed,
+              run_powderday_firefly_py:
+                typeof out.reproducible_script === 'string' && out.reproducible_script.length > 0
+                  ? out.reproducible_script
+                  : this.result.run_powderday_firefly_py,
+            };
+          }
+        }
         this.renderEngineBadge();
-        this.statusText.textContent = 'Real Upstream powderday radiative transfer completed.';
+        this.renderKpis();
+        this.renderCanvas();
+        const note =
+          typeof out.provenance_note === 'string' && out.provenance_note.length > 0
+            ? out.provenance_note
+            : 'Real Upstream powderday radiative transfer completed.';
+        this.statusText.textContent = note;
         return;
       }
     } catch {
@@ -1126,14 +1437,15 @@ export class PowderdayToolkitModal {
     this.statusText.textContent = 'Upstream powderday unavailable; Analytical Preview active.';
   }
 
-  private async fetchBridgeStatus(): Promise<void> {
+  private async fetchBridgeStatus(refresh = false): Promise<void> {
     this.statusAbortController?.abort();
     const ctrl = new AbortController();
     this.statusAbortController = ctrl;
+    const qs = refresh ? '?refresh=true' : '';
     try {
       const [resp, rtResp] = await Promise.all([
-        fetch(`${API_BASE}/api/toolkits/powderday/status`, { signal: ctrl.signal }),
-        fetch(`${API_BASE}/api/upstream-rt/status`, { signal: ctrl.signal }).catch(() => null),
+        fetch(`${API_BASE}/api/toolkits/powderday/status${qs}`, { signal: ctrl.signal }),
+        fetch(`${API_BASE}/api/upstream-rt/status${qs}`, { signal: ctrl.signal }).catch(() => null),
       ]);
       if (ctrl.signal.aborted) return;
       if (resp.ok) {
@@ -1296,15 +1608,18 @@ export class PowderdayToolkitModal {
       ctx.fillText(String(yt), pad.l - 8, y + 4);
     }
 
-    // Highlight canonical bands
+    // Highlight canonical observed-frame bands shifted to rest-frame wavelength lambda_obs / (1 + z)
+    const zShift = 1 + Math.max(0, res.redshift);
     const bandMarks: Array<[number, string]> = [
       [0.15, 'FUV'],
       [0.62, 'SDSS r'],
       [4.4, 'JWST'],
       [870, 'ALMA'],
     ];
-    for (const [lam, lbl] of bandMarks) {
-      const x = toX(lam);
+    for (const [lamObs, lbl] of bandMarks) {
+      const lamRest = lamObs / zShift;
+      if (lamRest < 0.09 || lamRest > 2000) continue;
+      const x = toX(lamRest);
       ctx.strokeStyle = light ? 'rgba(194, 65, 12, 0.3)' : 'rgba(251, 146, 60, 0.35)';
       ctx.setLineDash([4, 4]);
       ctx.beginPath();
@@ -1370,22 +1685,32 @@ export class PowderdayToolkitModal {
     drawMathText(ctx, 'log_{10}(λ L_{λ} / L_{⊙})', 0, 0);
     ctx.restore();
 
-    // Legend
+    // Legend (wraps cleanly on narrow canvases)
     const legend: Array<[string, string]> = [
       ['Total Emergent SED', light ? '#0f172a' : '#f8fafc'],
       ['Intrinsic FSPS + Nebular', light ? '#2563eb' : '#60a5fa'],
       ['Dust-Attenuated Stellar', light ? '#0d9488' : '#2dd4bf'],
       ['3D Dust + PAH Re-Emission', light ? '#d97706' : '#fb923c'],
     ];
-    let lx = pad.l + 10;
+    if (this.uploadedSedOverlay && this.uploadedSedOverlay.xs.length > 0) {
+      legend.push(['Uploaded SED', light ? '#dc2626' : '#f43f5e']);
+    }
+    let lx = pad.l + 8;
+    let ly = 14;
+    const maxLx = w - pad.r;
     ctx.font = `11px ${UI_SANS}`;
     ctx.textAlign = 'left';
     for (const [label, col] of legend) {
+      const itemW = ctx.measureText(label).width + 26;
+      if (lx > pad.l + 8 && lx + itemW > maxLx) {
+        lx = pad.l + 8;
+        ly += 14;
+      }
       ctx.fillStyle = col;
-      ctx.fillRect(lx, 10, 12, 3);
+      ctx.fillRect(lx, ly - 4, 12, 3);
       ctx.fillStyle = textColor;
-      ctx.fillText(label, lx + 16, 15);
-      lx += ctx.measureText(label).width + 30;
+      ctx.fillText(label, lx + 16, ly);
+      lx += itemW;
     }
   }
 
@@ -1459,6 +1784,8 @@ export class PowderdayToolkitModal {
     const textColor = light ? '#0f172a' : '#e2e8f0';
     const subColor = light ? '#475569' : '#94a3b8';
 
+    const logSigMax = Math.log10(sigMax);
+    const logSigMin = logSigMax - 3.0;
     ctx.strokeStyle = light ? 'rgba(15, 23, 42, 0.12)' : 'rgba(148, 163, 184, 0.16)';
     ctx.lineWidth = 1;
     for (let i = 0; i <= 5; i++) {
@@ -1472,7 +1799,23 @@ export class PowderdayToolkitModal {
       ctx.font = `11px ${UI_MONO}`;
       ctx.textAlign = 'right';
       ctx.fillText(`${tVal.toFixed(0)} K`, pad.l - 8, y + 4);
+
+      // Right-hand Y-axis ticks for log10(Sigma_dust [M_sun / pc^2])
+      const logSigVal = logSigMax - (i / 5) * (logSigMax - logSigMin);
+      ctx.fillStyle = light ? '#0284c7' : '#38bdf8';
+      ctx.textAlign = 'left';
+      ctx.fillText(`10^${logSigVal.toFixed(1)}`, pad.l + pw + 6, y + 4);
     }
+
+    // Right-hand Y-axis unit label
+    ctx.save();
+    ctx.translate(w - 10, pad.t + ph / 2);
+    ctx.rotate(Math.PI / 2);
+    ctx.fillStyle = light ? '#0284c7' : '#38bdf8';
+    ctx.font = `11px ${UI_SANS}`;
+    ctx.textAlign = 'center';
+    ctx.fillText('M_sun / pc^2', 0, 0);
+    ctx.restore();
 
     // T_dust(r) curve
     ctx.strokeStyle = light ? '#c2410c' : '#fb923c';
@@ -1504,11 +1847,20 @@ export class PowderdayToolkitModal {
     ctx.font = `12px ${UI_SANS}`;
     ctx.textAlign = 'center';
     ctx.fillText('Galactocentric Radius (r / Reff)', pad.l + pw / 2, h - 10);
+    ctx.font = `11px ${UI_SANS}`;
     ctx.fillStyle = light ? '#c2410c' : '#fb923c';
     ctx.textAlign = 'left';
-    drawMathText(ctx, 'Solid: Equilibrium T_{dust}(r) [K]', pad.l + 8, 18);
+    const leg1 = 'Solid: Equilibrium T_{dust}(r) [K]';
+    const leg2 = 'Dashed: Σ_{dust}(r) [M_{⊙}/pc^{2}]';
+    drawMathText(ctx, leg1, pad.l + 8, 16);
+    const leg1W = ctx.measureText('Solid: Equilibrium Tdust(r) [K]').width + 18;
+    const leg2W = ctx.measureText('Dashed: Sdust(r) [Msun/pc2]').width;
     ctx.fillStyle = light ? '#0284c7' : '#38bdf8';
-    drawMathText(ctx, 'Dashed: Dust Surface Density Σ_{dust}(r) [log]', pad.l + 230, 18);
+    if (pad.l + 8 + leg1W + leg2W <= pad.l + pw) {
+      drawMathText(ctx, leg2, pad.l + 8 + leg1W, 16);
+    } else {
+      drawMathText(ctx, leg2, pad.l + 8, 28);
+    }
     ctx.fillStyle = subColor;
     for (let rt = 0; rt <= 5; rt++) {
       ctx.textAlign = 'center';
@@ -1534,6 +1886,31 @@ export class PowderdayToolkitModal {
 
     const textColor = light ? '#0f172a' : '#e2e8f0';
     const subColor = light ? '#475569' : '#94a3b8';
+    const gridColor = light ? 'rgba(15, 23, 42, 0.12)' : 'rgba(148, 163, 184, 0.16)';
+
+    // Horizontal grid lines and Y-axis ticks for optical spectrum
+    ctx.strokeStyle = gridColor;
+    ctx.lineWidth = 1;
+    for (let i = 0; i <= 4; i++) {
+      const y = pad.t + (i / 4) * ph;
+      ctx.beginPath();
+      ctx.moveTo(pad.l, y);
+      ctx.lineTo(pad.l + pw, y);
+      ctx.stroke();
+      const fVal = maxF - (i / 4) * (maxF - minF);
+      ctx.fillStyle = subColor;
+      ctx.font = `11px ${UI_MONO}`;
+      ctx.textAlign = 'right';
+      ctx.fillText(fVal.toFixed(2), pad.l - 6, y + 4);
+    }
+    ctx.save();
+    ctx.translate(14, pad.t + ph / 2);
+    ctx.rotate(-Math.PI / 2);
+    ctx.fillStyle = textColor;
+    ctx.font = `11px ${UI_SANS}`;
+    ctx.textAlign = 'center';
+    ctx.fillText('Normalized Flux', 0, 0);
+    ctx.restore();
 
     // Observed spectrum
     ctx.strokeStyle = light ? 'rgba(51, 65, 85, 0.55)' : 'rgba(148, 163, 184, 0.65)';
@@ -1562,7 +1939,22 @@ export class PowderdayToolkitModal {
     ctx.fillStyle = textColor;
     ctx.font = `bold 12px ${UI_SANS}`;
     ctx.textAlign = 'left';
-    ctx.fillText('Firefly Optical Fit (3500 to 7500 A)', pad.l, 18);
+    ctx.fillText('Firefly Optical Fit (3500 to 7500 A)', pad.l, 16);
+    // Observed vs Model legend
+    ctx.font = `10.5px ${UI_SANS}`;
+    const obsLbl = 'Observed';
+    const modLbl = 'Firefly Model';
+    const modX = pad.l + pw - ctx.measureText(modLbl).width;
+    const obsX = modX - ctx.measureText(obsLbl).width - 28;
+    if (obsX > pad.l + 190) {
+      ctx.fillStyle = light ? 'rgba(51, 65, 85, 0.75)' : 'rgba(148, 163, 184, 0.85)';
+      ctx.fillRect(obsX - 14, 11, 10, 2);
+      ctx.fillText(obsLbl, obsX, 16);
+      ctx.fillStyle = light ? '#c2410c' : '#fb923c';
+      ctx.fillRect(modX - 14, 11, 10, 2.5);
+      ctx.fillText(modLbl, modX, 16);
+    }
+    ctx.fillStyle = textColor;
     ctx.font = `11px ${UI_SANS}`;
     ctx.textAlign = 'center';
     ctx.fillText('Rest Wavelength (Angstrom)', pad.l + pw / 2, h - 10);
@@ -1595,9 +1987,20 @@ export class PowderdayToolkitModal {
     });
 
     ctx.font = `10.5px ${UI_MONO}`;
+    const lightLbl = 'Blue: Light-Weighted';
+    const massLbl = 'Orange: Mass-Weighted';
+    const lightW = ctx.measureText(lightLbl).width + 12;
+    const massW = ctx.measureText(massLbl).width;
     ctx.fillStyle = light ? '#0284c7' : '#38bdf8';
-    ctx.fillText('Blue: Light-Weighted', bx, h - 10);
-    ctx.fillStyle = light ? '#c2410c' : '#fb923c';
-    ctx.fillText('Orange: Mass-Weighted', bx + 135, h - 10);
+    ctx.textAlign = 'left';
+    if (lightW + massW <= bw) {
+      ctx.fillText(lightLbl, bx, h - 10);
+      ctx.fillStyle = light ? '#c2410c' : '#fb923c';
+      ctx.fillText(massLbl, bx + lightW, h - 10);
+    } else {
+      ctx.fillText(lightLbl, bx, h - 22);
+      ctx.fillStyle = light ? '#c2410c' : '#fb923c';
+      ctx.fillText(massLbl, bx, h - 8);
+    }
   }
 }

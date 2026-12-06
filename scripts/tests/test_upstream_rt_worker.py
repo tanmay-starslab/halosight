@@ -203,8 +203,9 @@ def test_run_pipeline_reproducible_script_embeds_submitted_custom_deck() -> None
 
 
 def test_probe_status_never_claims_upstream_for_engines_without_a_run_path(monkeypatch) -> None:
-    """RASCAS, Powderday, THOR and SMART have no execution path in run_pipeline(), so an installed
-    package must not advertise upstream as the default mode (89C honest labelling)."""
+    """RASCAS, THOR and SMART have no execution path in run_pipeline(), so an installed
+    package must not advertise upstream as the default mode (89C honest labelling).
+    Powderday has a real run_pipeline() path, so it reports upstream when installed."""
     monkeypatch.setattr(worker, "_pkg_version", lambda *_a, **_k: (True, "9.9.9"))
     monkeypatch.setattr(worker, "_find_binary", lambda *_a, **_k: (True, "/opt/bin/x", "x"))
     monkeypatch.setattr(worker, "_probe_binary_version", lambda *_a, **_k: "9.9.9")
@@ -214,10 +215,79 @@ def test_probe_status_never_claims_upstream_for_engines_without_a_run_path(monke
         "pyneb": "upstream",
         "radmc3d": "upstream",
         "rascas": "builtin_preview",
-        "powderday": "builtin_preview",
+        "powderday": "upstream",
         "thor": "builtin_preview",
         "smart": "builtin_preview",
     }
+
+
+def test_probe_status_does_not_treat_hyperion_alone_as_powderday_available(monkeypatch) -> None:
+    monkeypatch.setattr(
+        worker,
+        "_pkg_version",
+        lambda name, *_a, **_k: (True, "0.9.10") if name == "hyperion" else (False, None),
+    )
+    monkeypatch.setattr(worker, "_find_binary", lambda *_a, **_k: (False, None, None))
+    pd = next(e for e in worker.probe_status()["engines"] if e["id"] == "powderday")
+    assert pd["available"] is False
+    assert pd["default_mode"] == "builtin_preview"
+
+
+def test_run_pipeline_powderday_preview_and_real_upstream(monkeypatch) -> None:
+    import types
+
+    # 1. Preview mode writes both parameters_master.py and parameters_model.py in reproducible_script
+    res_preview = worker.run_pipeline(
+        {
+            "engine": "powderday",
+            "prefer_upstream": False,
+            "params": {
+                "engine": "powderday",
+                "model_name": "fire2_m12i",
+                "redshift": 0.5,
+                "inclination_deg": 45.0,
+                "dust_to_gas_ratio": 0.0054,
+            },
+        }
+    )
+    assert res_preview["engine"] == "powderday"
+    assert res_preview["engine_mode"] == "builtin_preview"
+    assert "parameters_master.py" in res_preview["reproducible_script"]
+    assert "parameters_model.py" in res_preview["reproducible_script"]
+
+    # 2. Real upstream powderday run via mocked powderday.run_sed
+    fake_pd = types.ModuleType("powderday")
+    fake_pd.__version__ = "0.9.2"
+    fake_pd.run_sed = lambda tmpdir, master_file, model_file, params: {  # type: ignore[attr-defined]
+        "wavelength_um": [0.15, 0.62, 4.4, 100.0, 870.0],
+        "flux": [1.2e9, 4.5e9, 2.8e9, 1.8e10, 6.0e8],
+    }
+    monkeypatch.setitem(sys.modules, "powderday", fake_pd)
+    monkeypatch.setattr(
+        worker,
+        "_pkg_version",
+        lambda name, *_a, **_k: (True, "0.9.2") if name == "powderday" else (False, None),
+    )
+
+    res_up = worker.run_pipeline(
+        {
+            "engine": "powderday",
+            "prefer_upstream": True,
+            "params": {
+                "engine": "powderday",
+                "model_name": "tng50_starburst",
+                "redshift": 2.0,
+                "inclination_deg": 55.0,
+                "dust_to_gas_ratio": 0.004473,
+            },
+        }
+    )
+    assert res_up["engine_mode"] == "upstream"
+    assert res_up["upstream_version"] == "0.9.2"
+    assert len(res_up["emergent_spectrum"]) == 5
+    em_step = next(s for s in res_up["engine_steps"] if s["step"] == "emergent_spectrum")
+    assert em_step["package"] == "powderday"
+    assert em_step["engine_mode"] == "upstream"
 
 
 def test_upload_input_parses_observed_lines_and_spectrum_out_and_rejects_nul() -> None:

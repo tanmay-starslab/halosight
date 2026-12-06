@@ -951,7 +951,7 @@ export const EXTENDED_TOOLKIT_SPECS: readonly ExternalToolkitSpec[] = [
     upstreamImportProbe: 'powderday',
     minUpstreamVersion: '0.2.0',
     supportedInputExtensions: ['.hdf5', '.h5', '.fits', '.dat', '.csv'],
-    installCmd: 'pip install git+https://github.com/dnarayanan/powderday.git fsps',
+    installCmd: 'pip install git+https://github.com/dnarayanan/powderday.git fsps hyperion',
     canonicalDeckFilename: 'run_powderday_firefly.py',
     supportsPopout: true,
     deepLinkLabId: 'powderday',
