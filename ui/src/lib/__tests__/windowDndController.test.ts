@@ -2,11 +2,14 @@ import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import { readLocalTextFile } from '../../api/coreClient';
 import {
+  MAX_DROPPED_TEXT_BYTES,
   classifyDroppedFile,
   getFolderDropRejectionMessage,
   isBrowserDirectoryEntry,
+  parseSpectrumTableText,
   planMultiFileDrop,
 } from '../fileDropRouter';
+import { MAX_UPLOAD_BYTES } from '../../components/UniversalImporterModal';
 import {
   createWindowDndController,
   type GlobalDropRouteHandlers,
@@ -447,5 +450,53 @@ describe('windowDndController P1/P2 fixes', () => {
     );
     assert.equal(controller.isVisible(), false);
     assert.equal(root.classes.has('cgs-dnd-active'), false);
+  });
+
+  it('routes .ecsv and 3D spatial/gas CSV catalogs to UniversalImporterModal in cgm instead of 1D Spectra', async () => {
+    // 1. .ecsv classifies directly to UniversalImporter in cgm workspace
+    const ecsvRoute = classifyDroppedFile('cgm_multiphase_clouds.ecsv');
+    assert.equal(ecsvRoute.category, 'universal-importer');
+    assert.equal(ecsvRoute.targetWorkspace, 'cgm');
+    assert.equal(ecsvRoute.loader, 'universal-importer');
+
+    // 2. MAX_DROPPED_TEXT_BYTES matches UniversalImporterModal MAX_UPLOAD_BYTES (32 MiB)
+    assert.equal(MAX_DROPPED_TEXT_BYTES, MAX_UPLOAD_BYTES);
+
+    // 3. parseSpectrumTableText rejects ECSV headers and 3D x,y,z,n_H,T_K gas catalogs
+    const ecsvText = [
+      '# %ECSV 1.0',
+      '# ---',
+      '# datatype:',
+      '# - {name: x, unit: kpc, datatype: float64}',
+      'x,y,z,n_H,T_K',
+      '1,2,3,0.01,1e4',
+      '4,5,6,0.02,2e4',
+      '7,8,9,0.03,3e4',
+      '10,11,12,0.04,4e4',
+    ].join('\n');
+    assert.equal(parseSpectrumTableText(ecsvText, 'cgm_multiphase_clouds.ecsv'), null);
+
+    const gasCsv = [
+      'x,y,z,n_H,T_K',
+      '1,2,3,0.01,1e4',
+      '4,5,6,0.02,2e4',
+      '7,8,9,0.03,3e4',
+      '10,11,12,0.04,4e4',
+    ].join('\n');
+    assert.equal(parseSpectrumTableText(gasCsv, 'clouds.csv'), null);
+
+    // 4. Native drop of cgm_multiphase_clouds.ecsv and 3D clouds.csv never switches to 'spectra'
+    const { controller, calls } = makeDeps({
+      readNativeTextFile: async () => ({
+        filename: 'clouds.csv',
+        content: gasCsv,
+      }),
+    });
+
+    await controller.handleNativePaths(['/tmp/cgm_multiphase_clouds.ecsv']);
+    await controller.handleNativePaths(['/tmp/clouds.csv']);
+    assert.deepEqual(calls.activated, ['cgm', 'cgm']);
+    assert.deepEqual(calls.loadedSpectra, []);
+    assert.deepEqual(calls.nativeImporter, ['/tmp/cgm_multiphase_clouds.ecsv', '/tmp/clouds.csv']);
   });
 });

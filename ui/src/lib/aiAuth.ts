@@ -10,17 +10,30 @@
  */
 
 import {
+  awaitDesktopOpenRouterOAuthCallback,
+  cancelDesktopOpenRouterOAuthListener,
+  hasTauriBridge,
+  openExternalHttpsUrl,
+  startDesktopOpenRouterOAuthListener,
+  type DesktopOpenRouterCallbackResult,
+  type DesktopOpenRouterListenerStart,
+} from '../api/coreClient';
+import {
   AI_PROVIDER_DEFAULTS,
-  isAiSessionStorageOptIn,
+  getAiKeyStorageMode,
+  getEffectiveAiKeyStorageMode,
   setAiProviderApiKey,
   settingsStore,
+  type EffectiveAiKeyStorageMode,
   type StudioSettings,
 } from '../state/settingsStore';
 
 export const OPENROUTER_AUTH_BASE_URL = 'https://openrouter.ai/auth';
 export const PKCE_VERIFIER_SESSION_KEY = 'cgs_openrouter_pkce_verifier';
+export const OAUTH_STATE_SESSION_KEY = 'cgs_openrouter_oauth_state';
 
 const PKCE_CHARSET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~';
+const OAUTH_STATE_RE = /^[A-Za-z0-9._~-]{16,128}$/;
 
 export interface PkcePair {
   verifier: string;
@@ -124,11 +137,32 @@ export async function createPkcePair(length = 64): Promise<PkcePair> {
   return { verifier, challenge, method: 'S256' };
 }
 
+/** Generate a cryptographically random OAuth `state` CSRF nonce (16..128 unreserved chars). */
+export function generateOAuthState(length = 32): string {
+  const clamped = Math.max(16, Math.min(128, Math.floor(length)));
+  const random = new Uint8Array(clamped);
+  const cryptoObj = globalThis.crypto;
+  if (!cryptoObj || typeof cryptoObj.getRandomValues !== 'function') {
+    throw new Error('Web Crypto API getRandomValues is unavailable');
+  }
+  cryptoObj.getRandomValues(random);
+  let out = '';
+  for (let i = 0; i < clamped; i++) {
+    out += PKCE_CHARSET[random[i] % PKCE_CHARSET.length];
+  }
+  return out;
+}
+
 /**
  * Build the OpenRouter OAuth PKCE authorization URL.
- * Validates callback URL scheme (`http:` or `https:`) and non-empty `S256` challenge.
+ * Validates callback URL scheme (`http:` or `https:`), non-empty `S256` challenge,
+ * and binds a cryptographic `state` CSRF parameter.
  */
-export function buildOpenRouterAuthUrl(callbackUrl: string, codeChallenge: string): string {
+export function buildOpenRouterAuthUrl(
+  callbackUrl: string,
+  codeChallenge: string,
+  state?: string,
+): string {
   const cleanCallback = callbackUrl.trim();
   const cleanChallenge = codeChallenge.trim();
   if (!cleanChallenge || !/^[A-Za-z0-9_-]{32,128}$/.test(cleanChallenge)) {
@@ -144,10 +178,16 @@ export function buildOpenRouterAuthUrl(callbackUrl: string, codeChallenge: strin
     throw new Error('OpenRouter OAuth callback_url must use http or https');
   }
 
+  const resolvedState = state !== undefined ? state.trim() : generateOAuthState();
+  if (!OAUTH_STATE_RE.test(resolvedState)) {
+    throw new Error('Invalid OpenRouter OAuth state parameter');
+  }
+
   const url = new URL(OPENROUTER_AUTH_BASE_URL);
   url.searchParams.set('callback_url', parsedCallback.toString());
   url.searchParams.set('code_challenge', cleanChallenge);
   url.searchParams.set('code_challenge_method', 'S256');
+  url.searchParams.set('state', resolvedState);
   return url.toString();
 }
 
@@ -171,6 +211,27 @@ export function consumePkceVerifier(): string | null {
   }
 }
 
+/** Store the ephemeral OAuth CSRF `state` token in tab-scoped `sessionStorage` only. */
+export function storeOAuthState(state: string): void {
+  try {
+    sessionStorage.setItem(OAUTH_STATE_SESSION_KEY, state);
+  } catch {
+    // sessionStorage unavailable
+  }
+}
+
+/** Read and immediately remove the ephemeral OAuth CSRF `state` token from `sessionStorage`. */
+export function consumeOAuthState(): string | null {
+  try {
+    const val = sessionStorage.getItem(OAUTH_STATE_SESSION_KEY);
+    sessionStorage.removeItem(OAUTH_STATE_SESSION_KEY);
+    const trimmed = val?.trim() ?? '';
+    return OAUTH_STATE_RE.test(trimmed) ? trimmed : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Extract `?code=...` from an OAuth callback query string, if present. */
 export function extractOpenRouterCallbackCode(search: string): string | null {
   try {
@@ -180,6 +241,47 @@ export function extractOpenRouterCallbackCode(search: string): string | null {
   } catch {
     return null;
   }
+}
+
+/** Extract `?state=...` from an OAuth callback query string, if present. */
+export function extractOpenRouterCallbackState(search: string): string | null {
+  try {
+    const params = new URLSearchParams(search);
+    const state = params.get('state')?.trim() ?? '';
+    return state.length > 0 ? state : null;
+  } catch {
+    return null;
+  }
+}
+
+/** Extract `?error=...` and optional `?error_description=...` from an OAuth callback query string. */
+export function extractOpenRouterCallbackError(
+  search: string,
+): { error: string; errorDescription: string | null } | null {
+  try {
+    const params = new URLSearchParams(search);
+    const error = params.get('error')?.trim() ?? '';
+    if (!error) return null;
+    const desc = params.get('error_description')?.trim() ?? '';
+    return { error, errorDescription: desc.length > 0 ? desc : null };
+  } catch {
+    return null;
+  }
+}
+
+function constantTimeEqual(a: string, b: string): boolean {
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+function formatOAuthErrorMessage(error: string, errorDescription?: string | null): string {
+  const cleanErr = error.replace(/[\r\n]+/g, ' ').trim();
+  const cleanDesc = errorDescription ? errorDescription.replace(/[\r\n]+/g, ' ').trim() : '';
+  return cleanDesc ? `${cleanErr}: ${cleanDesc}` : cleanErr;
 }
 
 /**
@@ -269,12 +371,72 @@ export interface CompleteOpenRouterOAuthOptions {
 
 export type OpenRouterOAuthCompletionResult =
   | { status: 'idle' }
-  | { status: 'completed'; provider: 'openrouter'; sessionOptIn: boolean }
+  | {
+      status: 'completed';
+      provider: 'openrouter';
+      sessionOptIn: boolean;
+      storageMode: EffectiveAiKeyStorageMode;
+    }
   | { status: 'failed'; error: string };
 
+async function exchangeAndPersistOpenRouterCode(params: {
+  code: string;
+  verifier: string;
+  apiBase?: string;
+  fetchImpl?: typeof fetch;
+  onNotify?: (title: string, subtitle?: string) => void;
+}): Promise<OpenRouterOAuthCompletionResult> {
+  try {
+    const exchanged = await exchangeOpenRouterPkceCode(
+      params.code,
+      params.verifier,
+      params.apiBase ?? '',
+      params.fetchImpl ?? fetch,
+    );
+    const preferredMode = getAiKeyStorageMode('openrouter');
+    setAiProviderApiKey('openrouter', exchanged.key, preferredMode);
+    const effectiveMode = getEffectiveAiKeyStorageMode('openrouter');
+    const sessionOptIn = effectiveMode === 'session';
+
+    const cur = settingsStore.get();
+    const prevDefaults = AI_PROVIDER_DEFAULTS[cur.aiProvider];
+    const patch: Partial<StudioSettings> = {
+      aiProvider: 'openrouter',
+      aiBaseUrl: AI_PROVIDER_DEFAULTS.openrouter.baseUrl,
+      aiUseServerEnv: false,
+    };
+    if (!cur.aiModelId || cur.aiModelId === prevDefaults.modelId) {
+      patch.aiModelId = AI_PROVIDER_DEFAULTS.openrouter.modelId;
+    }
+    settingsStore.update(patch);
+    const subtitle =
+      effectiveMode === 'device'
+        ? 'OpenRouter key remembered on this device (excluded from JSON exports)'
+        : effectiveMode === 'session'
+          ? 'OAuth PKCE session key stored for this browser session (tab only)'
+          : 'OpenRouter OAuth key held in memory for this session';
+    params.onNotify?.('Signed in with OpenRouter', subtitle);
+    return {
+      status: 'completed',
+      provider: 'openrouter',
+      sessionOptIn,
+      storageMode: effectiveMode,
+    };
+  } catch (err) {
+    params.onNotify?.(
+      'OpenRouter OAuth exchange failed',
+      'Please retry sign-in from Settings',
+    );
+    return {
+      status: 'failed',
+      error: err instanceof Error ? err.message : 'OpenRouter OAuth exchange failed',
+    };
+  }
+}
+
 /**
- * Complete any pending OpenRouter OAuth PKCE redirect (`?code=...`) at application startup
- * before lazy modals are instantiated.
+ * Complete any pending OpenRouter OAuth PKCE redirect (`?code=...`, `?state=...`, `?error=...`)
+ * at application startup before lazy modals are instantiated.
  */
 export async function completePendingOpenRouterOAuth(
   options: CompleteOpenRouterOAuthOptions = {},
@@ -282,16 +444,29 @@ export async function completePendingOpenRouterOAuth(
   const hasWindow = typeof window !== 'undefined';
   const search = options.locationSearch ?? (hasWindow ? window.location.search : '');
   const code = extractOpenRouterCallbackCode(search);
-  if (!code) return { status: 'idle' };
+  const callbackState = extractOpenRouterCallbackState(search);
+  const errorInfo = extractOpenRouterCallbackError(search);
 
-  const verifier = consumePkceVerifier();
-  if (!verifier) return { status: 'idle' };
+  const searchParams = new URLSearchParams(search);
+  const hasOAuthParams =
+    Boolean(code) ||
+    Boolean(callbackState) ||
+    Boolean(errorInfo) ||
+    searchParams.has('code') ||
+    searchParams.has('state') ||
+    searchParams.has('error') ||
+    searchParams.has('error_description');
+
+  if (!hasOAuthParams) return { status: 'idle' };
 
   const href = options.locationHref ?? (hasWindow ? window.location.href : '');
   if (href) {
     try {
       const cleanedUrl = new URL(href);
       cleanedUrl.searchParams.delete('code');
+      cleanedUrl.searchParams.delete('state');
+      cleanedUrl.searchParams.delete('error');
+      cleanedUrl.searchParams.delete('error_description');
       const nextUrl = cleanedUrl.toString();
       if (options.replaceUrl) {
         options.replaceUrl(nextUrl);
@@ -303,38 +478,134 @@ export async function completePendingOpenRouterOAuth(
     }
   }
 
-  try {
-    const exchanged = await exchangeOpenRouterPkceCode(
-      code,
-      verifier,
-      options.apiBase ?? '',
-      options.fetchImpl ?? fetch,
-    );
-    const sessionOptIn = isAiSessionStorageOptIn();
-    setAiProviderApiKey('openrouter', exchanged.key, 'session');
-    const cur = settingsStore.get();
-    const prevDefaults = AI_PROVIDER_DEFAULTS[cur.aiProvider];
-    const patch: Partial<StudioSettings> = {
-      aiProvider: 'openrouter',
-      aiBaseUrl: AI_PROVIDER_DEFAULTS.openrouter.baseUrl,
-    };
-    if (!cur.aiModelId || cur.aiModelId === prevDefaults.modelId) {
-      patch.aiModelId = AI_PROVIDER_DEFAULTS.openrouter.modelId;
+  const verifier = consumePkceVerifier();
+  const expectedState = consumeOAuthState();
+
+  if (errorInfo) {
+    const errMsg = formatOAuthErrorMessage(errorInfo.error, errorInfo.errorDescription);
+    options.onNotify?.('OpenRouter sign-in cancelled or failed', errMsg);
+    return { status: 'failed', error: errMsg };
+  }
+
+  if (!code) {
+    if (expectedState !== null || verifier !== null) {
+      const errMsg = 'OpenRouter OAuth callback missing authorization code';
+      options.onNotify?.('OpenRouter sign-in failed', errMsg);
+      return { status: 'failed', error: errMsg };
     }
-    settingsStore.update(patch);
-    options.onNotify?.(
-      'Signed in with OpenRouter',
-      'OAuth PKCE session key stored for this browser session (tab only)',
+    return { status: 'idle' };
+  }
+
+  if (!verifier) return { status: 'idle' };
+
+  if (expectedState !== null || callbackState !== null) {
+    if (!expectedState || !callbackState || !constantTimeEqual(callbackState, expectedState)) {
+      const errMsg = 'OpenRouter OAuth state mismatch';
+      options.onNotify?.(
+        'OpenRouter OAuth security check failed',
+        'OAuth state mismatch; please retry sign-in from Settings',
+      );
+      return { status: 'failed', error: errMsg };
+    }
+  }
+
+  return exchangeAndPersistOpenRouterCode({
+    code,
+    verifier,
+    apiBase: options.apiBase,
+    fetchImpl: options.fetchImpl,
+    onNotify: options.onNotify,
+  });
+}
+
+export interface DesktopOpenRouterOAuthBridge {
+  hasBridge?: () => boolean;
+  startListener?: () => Promise<DesktopOpenRouterListenerStart>;
+  openExternalUrl?: (url: string) => Promise<void>;
+  awaitCallback?: (listenerId: string) => Promise<DesktopOpenRouterCallbackResult>;
+  cancelListener?: (listenerId?: string) => Promise<void>;
+}
+
+export interface RunDesktopOpenRouterOAuthOptions {
+  apiBase?: string;
+  fetchImpl?: typeof fetch;
+  onNotify?: (title: string, subtitle?: string) => void;
+  onStatus?: (message: string) => void;
+  onListenerStarted?: (listenerId: string) => void;
+  bridge?: DesktopOpenRouterOAuthBridge;
+}
+
+/**
+ * Run OpenRouter OAuth PKCE in the Tauri desktop shell via a loopback HTTP listener
+ * and the OS system browser (`tauri-plugin-opener`), never navigating the app WebView away.
+ */
+export async function runDesktopOpenRouterOAuth(
+  options: RunDesktopOpenRouterOAuthOptions = {},
+): Promise<OpenRouterOAuthCompletionResult> {
+  const bridge = options.bridge ?? {};
+  const hasBridge = bridge.hasBridge ?? hasTauriBridge;
+  if (!hasBridge()) {
+    throw new Error(
+      'OpenRouter OAuth PKCE requires the desktop loopback callback bridge or an http/https browser session',
     );
-    return { status: 'completed', provider: 'openrouter', sessionOptIn };
-  } catch (err) {
-    options.onNotify?.(
-      'OpenRouter OAuth exchange failed',
-      'Please retry sign-in from Settings',
-    );
-    return {
-      status: 'failed',
-      error: err instanceof Error ? err.message : 'OpenRouter OAuth exchange failed',
-    };
+  }
+
+  const startListener = bridge.startListener ?? startDesktopOpenRouterOAuthListener;
+  const openExternal = bridge.openExternalUrl ?? openExternalHttpsUrl;
+  const awaitCallback = bridge.awaitCallback ?? awaitDesktopOpenRouterOAuthCallback;
+  const cancelListener = bridge.cancelListener ?? cancelDesktopOpenRouterOAuthListener;
+
+  const { verifier, challenge } = await createPkcePair(64);
+  const expectedState = generateOAuthState();
+
+  let listenerId = '';
+  try {
+    const started = await startListener();
+    listenerId = started.listener_id;
+    options.onListenerStarted?.(listenerId);
+
+    const authUrl = buildOpenRouterAuthUrl(started.callback_url, challenge, expectedState);
+    options.onStatus?.('Opening OpenRouter sign-in in your system browser...');
+    await openExternal(authUrl);
+    options.onStatus?.('Waiting for OpenRouter sign-in callback in your browser...');
+
+    const callback = await awaitCallback(listenerId);
+    listenerId = '';
+
+    const cbError = callback.error?.trim() ?? '';
+    if (cbError) {
+      const errMsg = formatOAuthErrorMessage(cbError, callback.error_description);
+      options.onNotify?.('OpenRouter sign-in cancelled or failed', errMsg);
+      return { status: 'failed', error: errMsg };
+    }
+
+    const cbCode = callback.code?.trim() ?? '';
+    if (!cbCode) {
+      const errMsg = 'OpenRouter OAuth callback missing authorization code';
+      options.onNotify?.('OpenRouter sign-in failed', errMsg);
+      return { status: 'failed', error: errMsg };
+    }
+
+    const cbState = callback.state?.trim() ?? '';
+    if (!cbState || !constantTimeEqual(cbState, expectedState)) {
+      const errMsg = 'OpenRouter OAuth state mismatch';
+      options.onNotify?.(
+        'OpenRouter OAuth security check failed',
+        'OAuth state mismatch; please retry sign-in from Settings',
+      );
+      return { status: 'failed', error: errMsg };
+    }
+
+    return exchangeAndPersistOpenRouterCode({
+      code: cbCode,
+      verifier,
+      apiBase: options.apiBase,
+      fetchImpl: options.fetchImpl,
+      onNotify: options.onNotify,
+    });
+  } finally {
+    if (listenerId) {
+      await cancelListener(listenerId);
+    }
   }
 }

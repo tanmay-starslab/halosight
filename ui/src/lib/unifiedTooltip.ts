@@ -4,7 +4,7 @@ import { formatShortcutLabel } from './shortcutKeys';
 
 /**
  * Single Unified Tooltip Engine & Vocabulary:
- * - `data-tooltip`: canonical single-string tooltip (supports "Title: body", multiline "Title\nBody",
+ * - `data-tooltip`: canonical single-string tooltip (supports multiline "Title\nBody",
  *   and trailing shortcut hints like "(K)").
  * - `data-tip-title` / `data-tip` / `data-tip-physics` / `data-tip-shortcut` / `data-tip-placement` /
  *   `data-tip-ignore`: structured rich-tooltip slots used in `ui/src/`, `portals/unified3d`, and
@@ -38,19 +38,9 @@ function isLoopbackHost(hostname: string): boolean {
   );
 }
 
-function isAllowedTooltipMessageOrigin(origin: string | undefined, ev: Event): boolean {
-  if (typeof window === 'undefined' || !window.location) {
-    if (typeof origin === 'string' && origin.length > 0) return false;
-    return true;
-  }
+function isAllowedTooltipOrigin(origin: string): boolean {
+  if (typeof window === 'undefined' || !window.location) return false;
   const expected = window.location.origin;
-  if (typeof origin !== 'string' || origin.length === 0) {
-    // Allow minimal non-browser test shims where origin was omitted, but reject real empty-origin MessageEvents
-    if (typeof window.MessageEvent === 'function' && ev instanceof window.MessageEvent) {
-      return false;
-    }
-    return origin === undefined;
-  }
   if (expected === 'null') return origin === 'null';
   if (origin === expected) return true;
   if (isLoopbackHost(window.location.hostname) && TAURI_ORIGINS.has(origin)) {
@@ -68,6 +58,21 @@ function isAllowedTooltipMessageOrigin(origin: string | undefined, ev: Event): b
     }
   }
   return false;
+}
+
+function isAllowedTooltipMessageOrigin(origin: string | undefined, ev: Event): boolean {
+  if (typeof window === 'undefined' || !window.location) {
+    if (typeof origin === 'string' && origin.length > 0) return false;
+    return true;
+  }
+  if (typeof origin !== 'string' || origin.length === 0) {
+    // Allow minimal non-browser test shims where origin was omitted, but reject real empty-origin MessageEvents
+    if (typeof window.MessageEvent === 'function' && ev instanceof window.MessageEvent) {
+      return false;
+    }
+    return origin === undefined;
+  }
+  return isAllowedTooltipOrigin(origin);
 }
 
 function resolveSafePostTargetOrigin(targetUrl?: string | null): string {
@@ -252,22 +257,35 @@ export function promoteAncestorTitles(el: Element | null): void {
   }
 }
 
+const SINGLE_KEY_RE = /^[A-Za-z0-9?\\/\[\],.;'=`~+\-←→↑↓]$/;
+const NAMED_KEY_RE =
+  /^(?:Esc|Escape|Space|Enter|Return|Tab|Backspace|Delete|Del|Insert|Home|End|PageUp|PageDown|Up|Down|Left|Right|ArrowUp|ArrowDown|ArrowLeft|ArrowRight|F(?:[1-9]|1[0-2]))$/i;
+const MODIFIER_PREFIX_RE =
+  /^(?:(?:[⌘⌥⇧⌃]+|(?:Cmd|Ctrl|Control|Alt|Opt|Option|Shift|Meta|Mod|Super)\+)+)(.+)$/i;
+
+function isShortcutToken(token: string): boolean {
+  const t = token.trim();
+  if (!t || t.length > 16) return false;
+  if (SINGLE_KEY_RE.test(t) || NAMED_KEY_RE.test(t)) return true;
+  const modMatch = t.match(MODIFIER_PREFIX_RE);
+  if (!modMatch) return false;
+  const baseKey = modMatch[1].trim();
+  return SINGLE_KEY_RE.test(baseKey) || NAMED_KEY_RE.test(baseKey);
+}
+
 /**
  * Parse a trailing keyboard shortcut like "(⌘K)", "(T)", "(Alt+1)", "(\\ or ⌘B)"
  * from legacy native `title` text when no explicit `data-tip-shortcut` is provided.
+ * Requires leading whitespace before "(" (preserving "P(k)") and validates each token
+ * against real keys/chords so units/formats/paths like "(ms)", "(JSON)", "(/docs)", "(0-99)" stay intact.
  */
 function extractLegacyShortcut(raw: string): { text: string; shortcut: string } {
-  const m = raw.match(
-    /\s*\(([⌘⌥⇧⌃]?[A-Za-z0-9?\\/+,←→-]+(?:\s*(?:or|\/)\s*[⌘⌥⇧⌃]?[A-Za-z0-9?\\/+,←→-]+)?)\)\s*$/,
-  );
+  const m = raw.match(/\s+\(([^()]{1,32})\)\s*$/);
   if (!m) return { text: raw, shortcut: '' };
   const candidate = m[1].trim();
   if (candidate.length > 16) return { text: raw, shortcut: '' };
-  // Avoid mistaking physics units or counts like "(901 objects)" or "(kpc)" for shortcuts
-  if (/^(?:kpc|pc|Mpc|AU|dex|km\/s|CSV|PNG|UV|EUV|X-ray|HF|SSD)$/i.test(candidate)) {
-    return { text: raw, shortcut: '' };
-  }
-  if (/\d+\s+[a-z]/i.test(candidate)) {
+  const parts = candidate.split(/\s+(?:or|\/)\s+/i);
+  if (parts.length > 2 || !parts.every(isShortcutToken)) {
     return { text: raw, shortcut: '' };
   }
   const stripped = raw.slice(0, m.index).trim();
@@ -292,18 +310,6 @@ function parseSingleLineOrMultiline(
     const first = lines[0];
     const parsed = explicitShortcut ? { text: first, shortcut: explicitShortcut } : extractLegacyShortcut(first);
     const shortcut = parsed.shortcut;
-
-    // Split "Title: description" or "Title — description" cleanly
-    const colonMatch = parsed.text.match(/^([^:—]{2,44})(?::|\s+—\s+)\s*(.{4,})$/);
-    if (colonMatch) {
-      return {
-        title: colonMatch[1].trim(),
-        body: colonMatch[2].trim(),
-        physics: explicitPhysics,
-        shortcut,
-        placement,
-      };
-    }
 
     if (parsed.text.length <= 54) {
       return {
@@ -531,6 +537,7 @@ export class UnifiedTooltipController {
   private onBlurBound: () => void;
   private onMessageBound: (e: Event) => void;
   private installedDoc: object | null = null;
+  private verifiedParentOrigin: string | null = null;
 
   constructor() {
     this.onPointerEnterBound = (e) => {
@@ -556,7 +563,9 @@ export class UnifiedTooltipController {
     this.onMessageBound = (e) => {
       const msgEv = e as MessageEvent;
       const data = msgEv?.data;
-      if (!data || typeof data !== 'object' || data.type !== CROSS_FRAME_HIDE_MSG_TYPE) {
+      if (!data || typeof data !== 'object') return;
+      const msgType = (data as { type?: unknown }).type;
+      if (msgType !== CROSS_FRAME_HIDE_MSG_TYPE && msgType !== 'cgs-settings-sync') {
         return;
       }
       if (typeof window !== 'undefined') {
@@ -570,6 +579,7 @@ export class UnifiedTooltipController {
           let isChildFrame = false;
           if (
             !isParentOrSelf &&
+            msgType === CROSS_FRAME_HIDE_MSG_TYPE &&
             typeof document !== 'undefined' &&
             typeof document.querySelectorAll === 'function'
           ) {
@@ -584,17 +594,53 @@ export class UnifiedTooltipController {
           if (!isParentOrSelf && !isChildFrame) {
             return;
           }
+          if (
+            src === window.parent &&
+            window.parent !== window &&
+            typeof origin === 'string' &&
+            origin.length > 0
+          ) {
+            this.verifiedParentOrigin = origin;
+          }
         }
       }
+      if (msgType !== CROSS_FRAME_HIDE_MSG_TYPE) return;
       this.hide();
     };
+  }
+
+  private resolveParentPostTargetOrigin(): string {
+    if (typeof window !== 'undefined' && window.location) {
+      try {
+        const loc = window.location as Location & { ancestorOrigins?: ArrayLike<string> };
+        const ancestorOrigin = loc.ancestorOrigins?.[0];
+        if (ancestorOrigin) {
+          const resolved = resolveSafePostTargetOrigin(ancestorOrigin);
+          if (isAllowedTooltipOrigin(resolved)) {
+            return resolved;
+          }
+        }
+      } catch {
+        // Ignore unavailable ancestorOrigins
+      }
+    }
+    const referrer = typeof document !== 'undefined' ? document.referrer : '';
+    if (referrer) {
+      const resolved = resolveSafePostTargetOrigin(referrer);
+      if (isAllowedTooltipOrigin(resolved)) {
+        return resolved;
+      }
+    }
+    if (this.verifiedParentOrigin && isAllowedTooltipOrigin(this.verifiedParentOrigin)) {
+      return this.verifiedParentOrigin;
+    }
+    return resolveSafePostTargetOrigin(null);
   }
 
   private broadcastHideToChildFrames(): void {
     if (typeof window !== 'undefined' && window.parent && window.parent !== window) {
       try {
-        const referrer = typeof document !== 'undefined' ? document.referrer : '';
-        const parentOrigin = resolveSafePostTargetOrigin(referrer || null);
+        const parentOrigin = this.resolveParentPostTargetOrigin();
         window.parent.postMessage({ type: CROSS_FRAME_HIDE_MSG_TYPE }, parentOrigin);
       } catch {
         // Ignore cross-origin parent postMessage errors
@@ -720,11 +766,87 @@ export class UnifiedTooltipController {
             }
           } else if (
             rec.type === 'attributes' &&
+            (rec.attributeName === 'disabled' ||
+              rec.attributeName === 'hidden' ||
+              rec.attributeName === 'data-tip-ignore') &&
+            isElementLike(rec.target)
+          ) {
+            const affectsActive =
+              this.activeAnchor !== null &&
+              (this.activeAnchor === rec.target ||
+                (typeof rec.target.contains === 'function' && rec.target.contains(this.activeAnchor)));
+            if (affectsActive && this.activeAnchor) {
+              const target = rec.target as Element & { disabled?: boolean; hidden?: boolean };
+              const anchor = this.activeAnchor as Element & { disabled?: boolean; hidden?: boolean };
+              if (
+                rec.attributeName === 'data-tip-ignore' &&
+                (target.hasAttribute('data-tip-ignore') || anchor.hasAttribute('data-tip-ignore'))
+              ) {
+                this.hide();
+              } else if (
+                rec.attributeName === 'hidden' &&
+                (target.hasAttribute('hidden') ||
+                  target.hidden === true ||
+                  anchor.hasAttribute('hidden') ||
+                  anchor.hidden === true)
+              ) {
+                this.hide();
+              } else if (
+                rec.attributeName === 'disabled' &&
+                (rec.target === this.activeAnchor || rec.target.tagName.toUpperCase() === 'FIELDSET') &&
+                (target.hasAttribute('disabled') ||
+                  target.disabled === true ||
+                  anchor.hasAttribute('disabled') ||
+                  anchor.disabled === true)
+              ) {
+                this.hide();
+              }
+            }
+          } else if (
+            rec.type === 'attributes' &&
             rec.attributeName === 'aria-expanded' &&
             isElementLike(rec.target)
           ) {
             if (this.visible && this.activeAnchor === rec.target && anchorPopupOpen(this.activeAnchor)) {
               this.hide();
+            }
+          } else if (
+            rec.type === 'attributes' &&
+            (rec.attributeName === 'disabled' ||
+              rec.attributeName === 'hidden' ||
+              rec.attributeName === 'data-tip-ignore') &&
+            isElementLike(rec.target)
+          ) {
+            const affectsActive =
+              this.activeAnchor !== null &&
+              (this.activeAnchor === rec.target ||
+                (typeof rec.target.contains === 'function' && rec.target.contains(this.activeAnchor)));
+            if (affectsActive && this.activeAnchor) {
+              const target = rec.target as Element & { disabled?: boolean; hidden?: boolean };
+              const anchor = this.activeAnchor as Element & { disabled?: boolean; hidden?: boolean };
+              if (
+                rec.attributeName === 'data-tip-ignore' &&
+                (target.hasAttribute('data-tip-ignore') || anchor.hasAttribute('data-tip-ignore'))
+              ) {
+                this.hide();
+              } else if (
+                rec.attributeName === 'hidden' &&
+                (target.hasAttribute('hidden') ||
+                  target.hidden === true ||
+                  anchor.hasAttribute('hidden') ||
+                  anchor.hidden === true)
+              ) {
+                this.hide();
+              } else if (
+                rec.attributeName === 'disabled' &&
+                (rec.target === this.activeAnchor || rec.target.tagName.toUpperCase() === 'FIELDSET') &&
+                (target.hasAttribute('disabled') ||
+                  target.disabled === true ||
+                  anchor.hasAttribute('disabled') ||
+                  anchor.disabled === true)
+              ) {
+                this.hide();
+              }
             }
           } else if (
             rec.type === 'attributes' &&
@@ -751,6 +873,9 @@ export class UnifiedTooltipController {
             }
           }
         }
+        if (this.activeAnchor && !this.activeAnchor.isConnected) {
+          this.hide();
+        }
       });
       this.observer.observe(observeRoot, {
         subtree: true,
@@ -764,7 +889,10 @@ export class UnifiedTooltipController {
           'data-tip-physics',
           'data-tip-shortcut',
           'data-tip-placement',
+          'data-tip-ignore',
           'aria-expanded',
+          'disabled',
+          'hidden',
         ],
       });
     }
@@ -967,11 +1095,29 @@ export class UnifiedTooltipController {
 
   private handleFocusOut(e: FocusEvent): void {
     if (!this.activeAnchor) return;
+    const target = e.target;
+    const fromAnchor =
+      !target ||
+      target === this.activeAnchor ||
+      (typeof this.activeAnchor.contains === 'function' &&
+        this.activeAnchor.contains(target as Node)) ||
+      findTooltipAnchor(target) === this.activeAnchor;
+    const fromTooltip = Boolean(
+      this.el &&
+        target &&
+        (target === this.el ||
+          (typeof this.el.contains === 'function' && this.el.contains(target as Node))),
+    );
+    if (!fromAnchor && !fromTooltip) return;
     const related = e.relatedTarget;
     if (
       related &&
-      typeof this.activeAnchor.contains === 'function' &&
-      this.activeAnchor.contains(related as Node)
+      ((typeof this.activeAnchor.contains === 'function' &&
+        this.activeAnchor.contains(related as Node)) ||
+        findTooltipAnchor(related) === this.activeAnchor ||
+        (this.el &&
+          typeof this.el.contains === 'function' &&
+          this.el.contains(related as Node)))
     ) {
       return;
     }
@@ -1137,17 +1283,14 @@ export class UnifiedTooltipController {
       }
     }
 
-    let clampedLeft = Math.max(
-      VIEWPORT_MARGIN,
-      Math.min(vw - tipW - VIEWPORT_MARGIN, Math.round(pos.left)),
-    );
+    const maxLeft = Math.max(VIEWPORT_MARGIN, vw - tipW - VIEWPORT_MARGIN);
+    const maxTop = Math.max(VIEWPORT_MARGIN, vh - tipH - VIEWPORT_MARGIN);
+    let clampedLeft = Math.max(VIEWPORT_MARGIN, Math.min(maxLeft, Math.round(pos.left)));
     if (chosenSide === 'right') {
-      clampedLeft = Math.max(rect.right + 6, Math.min(vw - tipW - VIEWPORT_MARGIN, Math.round(pos.left)));
+      clampedLeft = Math.max(rect.right + 6, Math.min(maxLeft, Math.round(pos.left)));
+      clampedLeft = Math.min(maxLeft, clampedLeft);
     }
-    const clampedTop = Math.max(
-      VIEWPORT_MARGIN,
-      Math.min(vh - tipH - VIEWPORT_MARGIN, Math.round(pos.top)),
-    );
+    const clampedTop = Math.max(VIEWPORT_MARGIN, Math.min(maxTop, Math.round(pos.top)));
 
     this.el.setAttribute('data-placement', chosenSide);
     this.el.style.left = `${Math.round(clampedLeft / zoom)}px`;
@@ -1213,6 +1356,7 @@ export class UnifiedTooltipController {
       }
     }
     this.installedDoc = null;
+    this.verifiedParentOrigin = null;
     this.installed = false;
   }
 }

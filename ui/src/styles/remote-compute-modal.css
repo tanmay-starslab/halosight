@@ -2,7 +2,6 @@
 
 .rcm-backdrop {
   z-index: var(--z-modal);
-  padding: 14px;
 }
 
 .rcm-card {
@@ -230,7 +229,33 @@
   color: var(--text-muted);
 }
 
-.rcm-rail-item,
+.rcm-rail-item {
+  width: 100%;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-surface);
+  display: flex;
+  flex-direction: row;
+  align-items: flex-start;
+  gap: 6px;
+  transition: background-color 140ms ease, border-color 140ms ease;
+}
+
+.rcm-rail-select {
+  flex: 1 1 auto;
+  min-width: 0;
+  padding: 0;
+  border: none;
+  background: transparent;
+  color: inherit;
+  text-align: left;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  cursor: pointer;
+}
+
 .rcm-ssh-item {
   width: 100%;
   text-align: left;

@@ -62,7 +62,7 @@ macro_rules! bundled {
             include_str!(concat!("../../../toolkits/envs/", $id, "/uv.lock")))),*]
     };
 }
-const BUNDLED: &[(&str, &str, &str)] = bundled!("cgm", "sed", "dyn", "jax", "ppxf");
+const BUNDLED: &[(&str, &str, &str)] = bundled!("cgm", "sed", "dyn", "jax", "ppxf", "radex", "cigale");
 
 /// Self-test run inside the new env with `python -I`: import every module listed under
 /// `[tool.halosight] selftest-imports` and record the interpreter version.
@@ -160,15 +160,30 @@ const TOOLKIT_GROUPS: &[(&str, &str)] = &[
     ("trident-yt", "cgm"),
     ("salsa", "cgm"),
     ("osyris", "cgm"),
+    ("swift", "cgm"),
     ("swiftsimio", "cgm"),
     ("pynbody", "cgm"),
     ("pynbody-tangos", "cgm"),
     ("tangos", "cgm"),
+    ("ytree", "cgm"),
+    ("rockstar", "cgm"),
+    ("consistent-trees", "cgm"),
     ("pyneb", "cgm"),
     ("colossus", "cgm"),
     ("emcee", "cgm"),
     ("dynesty", "cgm"),
     ("emcee-dynesty", "cgm"),
+    ("arepo-sublink", "cgm"),
+    ("arepo", "cgm"),
+    ("illustris_python", "cgm"),
+    ("enzo-grackle", "cgm"),
+    ("pygrackle", "cgm"),
+    ("gracklepy", "cgm"),
+    ("gizmo-fire", "cgm"),
+    ("gizmo_analysis", "cgm"),
+    ("halo_analysis", "cgm"),
+    ("firestudio", "cgm"),
+    ("fire_studio", "cgm"),
     ("fsps", "sed"),
     ("sedpy", "sed"),
     ("prospect", "sed"),
@@ -179,6 +194,7 @@ const TOOLKIT_GROUPS: &[(&str, &str)] = &[
     ("eazy-sextractor", "sed"),
     ("photutils", "sed"),
     ("statmorph", "sed"),
+    ("galfit", "sed"),
     ("sep", "sed"),
     ("galpy", "dyn"),
     ("gala", "dyn"),
@@ -191,6 +207,10 @@ const TOOLKIT_GROUPS: &[(&str, &str)] = &[
     ("halotools", "dyn"),
     ("halomod", "dyn"),
     ("hmf", "dyn"),
+    ("phoebe", "dyn"),
+    ("mesa", "dyn"),
+    ("mesa_reader", "dyn"),
+    ("py_mesa_reader", "dyn"),
     ("jax", "jax"),
     ("galax", "jax"),
     ("halox", "jax"),
@@ -198,6 +218,10 @@ const TOOLKIT_GROUPS: &[(&str, &str)] = &[
     ("diffstar", "jax"),
     ("pianistpy", "jax"),
     ("ppxf", "ppxf"),
+    ("radex", "radex"),
+    ("pythonradex", "radex"),
+    ("cigale", "cigale"),
+    ("pcigale", "cigale"),
 ];
 
 /// Env group of a toolkit id, engine name or (dotted) module path.
@@ -957,7 +981,9 @@ impl EnvsManager {
     /// overrides every group, for HPC deployments and fixtures) or the env is not installed;
     /// callers then use their usual resolution, which honours `CGS_PYTHON` first.
     pub fn managed_python_for_group(&self, id: &str) -> Option<PathBuf> {
-        if std::env::var_os("CGS_PYTHON").is_some_and(|v| !v.is_empty()) {
+        if std::env::var_os("CGS_PYTHON")
+            .is_some_and(|v| !v.to_string_lossy().trim().is_empty())
+        {
             return None;
         }
         if !self.root_is_safe_to_execute() {
@@ -1220,7 +1246,7 @@ impl EnvsManager {
             .cloned()
     }
 
-    fn is_running(&self, op_id: &str) -> bool {
+    pub fn is_running(&self, op_id: &str) -> bool {
         self.ops
             .lock()
             .ok()

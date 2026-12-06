@@ -10,8 +10,25 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
-import { bindRovingTablist } from '../lib/rovingTablist';
-import { setDetectedOnlyBadge } from '../lib/engineLabel';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import {
+  TOOLKIT_UPLOAD_WITH_HDF5_ACCEPT,
+  exportToolkitCsv,
+  exportToolkitJson,
+  formatEngineProvenance,
+  parseUploadedToolkitFile,
+  triggerToolkitEnvInstall,
+  type EngineProvenanceMode,
+  type UploadedToolkitDataset,
+} from '../lib/toolkitRealTools';
+import {
+  extractPhotometryPointsFromDataset,
+  isManagedEnvReady,
+  probeUpstreamSedPackage,
+  runUpstreamSedEngine,
+  type SedPhotometryInputPoint,
+  type UpstreamSedExecutionResult,
+} from '../lib/sedSpectraRealTools';
 export type ProspectorSfhModel = 'continuity_leja19' | 'delayed_tau';
 export type ProspectorPresetId =
   | 'star_forming_disk'
@@ -272,6 +289,12 @@ export class ProspectorToolkitModal {
   private result: ProspectorRunResponse | null = null;
   private bridgeStatus: ProspectorBridgeStatus | null = null;
   private bridgeProbed = false;
+  private sedEnvReady = false;
+  private activeEngineMode: EngineProvenanceMode = 'analytical_preview';
+  private upstreamResult: UpstreamSedExecutionResult | null = null;
+  private uploadedDataset: UploadedToolkitDataset | null = null;
+  private uploadedPoints: SedPhotometryInputPoint[] | null = null;
+  private installBusy = false;
   private unsubTheme: (() => void) | null = null;
   private runTimer: number | null = null;
   private runAbortController: AbortController | null = null;
@@ -371,17 +394,31 @@ export class ProspectorToolkitModal {
     const controller = new AbortController();
     this.bridgeAbortController = controller;
     try {
-      const resp = await fetch(`${API_BASE}/api/toolkits/prospector/bridge`, {
-        signal: controller.signal,
-      });
-      if (!resp.ok || controller.signal.aborted || !this.openState) return;
-      const status = (await resp.json()) as ProspectorBridgeStatus;
+      const [resp, sedPkg, envReady] = await Promise.all([
+        fetch(`${API_BASE}/api/toolkits/prospector/bridge`, {
+          signal: controller.signal,
+        }),
+        probeUpstreamSedPackage('prospect', { signal: controller.signal }),
+        isManagedEnvReady('sed', { signal: controller.signal }),
+      ]);
       if (controller.signal.aborted || !this.openState) return;
-      this.bridgeStatus = status;
+      if (resp.ok) {
+        const status = (await resp.json()) as ProspectorBridgeStatus;
+        if (controller.signal.aborted || !this.openState) return;
+        this.bridgeStatus = status;
+      }
+      if (sedPkg?.installed && this.bridgeStatus) {
+        this.bridgeStatus = {
+          ...this.bridgeStatus,
+          external_available: true,
+          prospect_version: sedPkg.version ?? this.bridgeStatus.prospect_version,
+        };
+      }
+      this.sedEnvReady = envReady || Boolean(sedPkg?.installed);
       this.bridgeProbed = true;
       this.updateBridgeBadge();
     } catch {
-      // Non-fatal: keep default native engine badge
+      // Non-fatal: keep default analytical preview badge
     } finally {
       if (this.bridgeAbortController === controller) {
         this.bridgeAbortController = null;
@@ -389,18 +426,41 @@ export class ProspectorToolkitModal {
     }
   }
 
+  private currentProvenance() {
+    const installed = Boolean(this.bridgeStatus?.external_available || this.sedEnvReady);
+    return formatEngineProvenance({
+      toolkitName: 'Prospector',
+      packageLabel: 'prospector',
+      envGroup: 'sed',
+      activeMode: this.activeEngineMode,
+      upstreamInstalled: installed,
+      upstreamVersion: this.upstreamResult?.engine_version ?? this.bridgeStatus?.prospect_version ?? null,
+    });
+  }
+
   private updateBridgeBadge(): void {
-    if (!this.bridgeBadgeEl) return;
-    if (this.bridgeStatus?.external_available) {
-      setDetectedOnlyBadge(this.bridgeBadgeEl, `Prospector ${this.bridgeStatus.prospect_version ?? ''}`);
-    } else {
-      this.bridgeBadgeEl.textContent = 'Analytical Preview (HaloSight Rust model, not Prospector/FSPS)';
+    const prov = this.currentProvenance();
+    if (this.bridgeBadgeEl) {
+      this.bridgeBadgeEl.textContent = prov.badgeText;
+      this.bridgeBadgeEl.dataset.tooltip = prov.isUpstream
+        ? prov.tooltip
+        : 'HaloSight Analytical Preview (not Prospector/FSPS). Install or run managed sed env for real upstream Prospector.';
+    }
+    const installBtn = this.el.querySelector<HTMLButtonElement>('.prospector-btn-install-env');
+    if (installBtn) {
+      installBtn.style.display = prov.installVisible ? 'inline-block' : 'none';
+      installBtn.textContent = prov.installLabel;
+      installBtn.disabled = this.installBusy;
+    }
+    const upstreamBtn = this.el.querySelector<HTMLButtonElement>('.prospector-btn-run-upstream');
+    if (upstreamBtn) {
+      upstreamBtn.style.display = prov.upstreamInstalled ? 'inline-block' : 'none';
     }
   }
 
-  public close(): void {
+  public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
     this.openState = false;
     this.el.hidden = true;
@@ -518,6 +578,8 @@ export class ProspectorToolkitModal {
       const data = (await resp.json()) as ProspectorRunResponse;
       if (reqGen !== this.runRequestGen || !this.openState) return;
       this.result = data;
+      this.activeEngineMode = 'analytical_preview';
+      this.updateBridgeBadge();
     } catch (err) {
       if (controller.signal.aborted || reqGen !== this.runRequestGen) return;
       this.errorMsg = err instanceof Error ? err.message : String(err);
@@ -553,10 +615,14 @@ export class ProspectorToolkitModal {
         <div class="modal-header prospector-modal-header">
           <div class="prospector-title-group">
             <h2 class="modal-title">Prospector SED Studio</h2>
-            <span class="prospector-subtitle prospector-bridge-badge">Analytical Preview (HaloSight Rust model, not Prospector/FSPS)</span>
+            <span class="prospector-subtitle prospector-bridge-badge">Analytical Preview</span>
           </div>
           <div class="prospector-header-actions">
-            ${this.opts.onRunUpstream ? '<button type="button" class="btn-secondary prospector-btn-run-upstream" data-tooltip="Hand off photometry and redshift to the real upstream Prospector Python runner in the managed sed env">Run Upstream</button>' : ''}
+            <button type="button" class="btn-secondary prospector-btn-install-env" style="display:none;" data-tooltip="Install managed Python uv environment 'sed' with Prospector and FSPS">Install Managed Env (sed)</button>
+            <button type="button" class="btn-secondary prospector-btn-run-upstream" style="display:none;" data-tooltip="Execute real upstream Prospector Bayesian SED inference in the managed sed env">Run Upstream</button>
+            ${this.opts.onRunUpstream ? '<button type="button" class="btn-secondary prospector-btn-sed-lab" data-tooltip="Hand off photometry and redshift to the Upstream SED Workbench">SED Lab</button>' : ''}
+            <button type="button" class="btn-secondary prospector-btn-export-csv" data-tooltip="Download photometry &amp; residuals as CSV">Export CSV</button>
+            <button type="button" class="btn-secondary prospector-btn-export-json" data-tooltip="Download full Prospector SED payload with provenance as JSON">Export JSON</button>
             <button type="button" class="btn-secondary prospector-btn-copy-py" data-tooltip="Copy canonical run_prospector.py">Copy run_prospector.py</button>
             <button type="button" class="btn-secondary prospector-btn-dl-py" data-tooltip="Download canonical run_prospector.py">Download .py</button>
             <button type="button" class="btn-secondary prospector-btn-popout" data-tooltip="Open in full-window tab">Pop Out</button>
@@ -642,6 +708,16 @@ export class ProspectorToolkitModal {
               </label>
             </div>
 
+            <div class="prospector-control-group" style="margin-top:8px;">
+              <label class="prospector-label" for="prospector-upload-input">User Photometry / Spectrum</label>
+              <input id="prospector-upload-input" type="file" accept="${TOOLKIT_UPLOAD_WITH_HDF5_ACCEPT}" class="prospector-upload-input" style="display:none;" aria-label="Upload user photometry or spectrum file" />
+              <div style="display:flex;gap:6px;">
+                <button type="button" class="btn-secondary prospector-btn-upload" style="flex:1;">Upload CSV / FITS / HDF5</button>
+                <button type="button" class="btn-secondary prospector-btn-clear-upload" style="display:none;">Clear</button>
+              </div>
+              <div class="prospector-upload-status" style="font-size:11px;margin-top:4px;opacity:0.85;">No user dataset loaded</div>
+            </div>
+
             <div class="prospector-status" aria-live="polite"></div>
           </aside>
 
@@ -649,14 +725,14 @@ export class ProspectorToolkitModal {
             <div class="prospector-kpi-strip"></div>
 
             <div class="prospector-tabs" role="tablist" aria-label="Prospector Views">
-              <button type="button" role="tab" class="prospector-tab active" data-tab="sed" aria-selected="true">SED &amp; Residuals</button>
-              <button type="button" role="tab" class="prospector-tab" data-tab="sfh" aria-selected="false">SFH &amp; Posterior</button>
-              <button type="button" role="tab" class="prospector-tab" data-tab="script" aria-selected="false">run_prospector.py</button>
+              <button type="button" role="tab" tabindex="0" class="prospector-tab active" data-tab="sed" aria-selected="true">SED &amp; Residuals</button>
+              <button type="button" role="tab" tabindex="-1" class="prospector-tab" data-tab="sfh" aria-selected="false">SFH &amp; Posterior</button>
+              <button type="button" role="tab" tabindex="-1" class="prospector-tab" data-tab="script" aria-selected="false">run_prospector.py</button>
             </div>
 
             <div class="prospector-panel" data-panel="sed">
               <div class="prospector-canvas-wrap">
-                <canvas class="prospector-sed-canvas"></canvas>
+                <canvas role="img" class="prospector-sed-canvas" aria-label="Prospector diagnostic plot"></canvas>
                 <div class="prospector-hover-readout">Hover SED for wavelength and flux</div>
               </div>
               <div class="prospector-photometry-wrap"></div>
@@ -664,7 +740,7 @@ export class ProspectorToolkitModal {
 
             <div class="prospector-panel" data-panel="sfh" hidden>
               <div class="prospector-canvas-wrap prospector-sfh-wrap">
-                <canvas class="prospector-sfh-canvas"></canvas>
+                <canvas role="img" class="prospector-sfh-canvas" aria-label="Prospector diagnostic plot"></canvas>
               </div>
               <div class="prospector-posterior-wrap"></div>
             </div>
@@ -705,9 +781,15 @@ export class ProspectorToolkitModal {
     });
 
     overlay.querySelector('.prospector-btn-close')?.addEventListener('click', () => this.close());
+    overlay.querySelector('.prospector-btn-install-env')?.addEventListener('click', () => {
+      void this.installManagedEnv();
+    });
     overlay.querySelector('.prospector-btn-run-upstream')?.addEventListener('click', () => {
+      void this.runUpstreamModel();
+    });
+    overlay.querySelector('.prospector-btn-sed-lab')?.addEventListener('click', () => {
       if (!this.opts.onRunUpstream) return;
-      const pts = (this.result?.photometry ?? []).map((p) => ({
+      const pts = this.uploadedPoints ?? (this.result?.photometry ?? []).map((p) => ({
         label: p.band_name,
         wave_um: p.lambda_eff_um,
         flux_ujy: p.obs_flux_ujy,
@@ -716,6 +798,24 @@ export class ProspectorToolkitModal {
       this.close();
       this.opts.onRunUpstream({ redshift: this.config.redshift, points: pts });
     });
+    const uploadInput = overlay.querySelector<HTMLInputElement>('.prospector-upload-input');
+    overlay.querySelector('.prospector-btn-upload')?.addEventListener('click', () => {
+      if (!uploadInput) return;
+      uploadInput.value = '';
+      uploadInput.click();
+    });
+    uploadInput?.addEventListener('change', () => {
+      const file = uploadInput.files?.[0];
+      if (file) void this.handleFileUpload(file);
+    });
+    overlay.querySelector('.prospector-btn-clear-upload')?.addEventListener('click', () => {
+      this.uploadedDataset = null;
+      this.uploadedPoints = null;
+      this.syncUploadUi();
+      if (this.activeTab === 'sed') this.drawSedCanvas();
+    });
+    overlay.querySelector('.prospector-btn-export-csv')?.addEventListener('click', () => this.exportCsv());
+    overlay.querySelector('.prospector-btn-export-json')?.addEventListener('click', () => this.exportJson());
 
     const copyPy = (): void => {
       if (!this.result) return;
@@ -830,11 +930,7 @@ export class ProspectorToolkitModal {
 
   private setTab(tab: ProspectorTabId): void {
     this.activeTab = tab;
-    this.el.querySelectorAll<HTMLButtonElement>('.prospector-tab').forEach((btn) => {
-      const isActive = btn.dataset.tab === tab;
-      btn.classList.toggle('active', isActive);
-      btn.setAttribute('aria-selected', String(isActive));
-    });
+    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('.prospector-tab')), (btn) => btn.dataset.tab === tab);
     this.el.querySelectorAll<HTMLElement>('.prospector-panel').forEach((panel) => {
       panel.hidden = panel.dataset.panel !== tab;
     });
@@ -1192,6 +1288,45 @@ export class ProspectorToolkitModal {
       ctx.fill();
     }
 
+    if (this.upstreamResult?.engine_mode === 'upstream' && this.upstreamResult.sed_curve.length > 1) {
+      ctx.strokeStyle = c.nebular;
+      ctx.lineWidth = 2.0;
+      ctx.beginPath();
+      let started = false;
+      for (const sp of this.upstreamResult.sed_curve) {
+        if (sp.wave_um < 0.12 || sp.wave_um > 25.0) continue;
+        const px = xOf(sp.wave_um);
+        const py = Math.min(padT + sedH, Math.max(padT, yOf(sp.model_ujy)));
+        if (!started) {
+          ctx.moveTo(px, py);
+          started = true;
+        } else {
+          ctx.lineTo(px, py);
+        }
+      }
+      ctx.stroke();
+    }
+
+    if (this.uploadedPoints && this.uploadedPoints.length > 0) {
+      ctx.fillStyle = c.nebular;
+      ctx.strokeStyle = c.nebular;
+      ctx.lineWidth = 1.4;
+      for (const up of this.uploadedPoints) {
+        if (up.wave_um < 0.12 || up.wave_um > 25.0 || up.flux_ujy <= 0) continue;
+        const px = xOf(up.wave_um);
+        const py = Math.min(padT + sedH, Math.max(padT, yOf(up.flux_ujy)));
+        const pyHi = Math.max(padT, yOf(up.flux_ujy + up.err_ujy));
+        const pyLo = Math.min(padT + sedH, yOf(Math.max(1e-9, up.flux_ujy - up.err_ujy)));
+        ctx.beginPath();
+        ctx.moveTo(px, pyHi);
+        ctx.lineTo(px, pyLo);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.rect(px - 3, py - 3, 6, 6);
+        ctx.fill();
+      }
+    }
+
     // Residuals panel
     const yResOf = (sig: number): number => {
       const clamped = Math.max(-4, Math.min(4, sig));
@@ -1340,6 +1475,159 @@ export class ProspectorToolkitModal {
     ctx.rotate(-Math.PI / 2);
     ctx.fillText('SFR (M\u2609 yr\u207b\u00b9)', 0, 0);
     ctx.restore();
+  }
+
+  private syncUploadUi(): void {
+    const st = this.el.querySelector<HTMLElement>('.prospector-upload-status');
+    const clr = this.el.querySelector<HTMLButtonElement>('.prospector-btn-clear-upload');
+    if (st) {
+      if (this.uploadedDataset) {
+        const ptInfo = this.uploadedPoints ? ` (${this.uploadedPoints.length} SED pts mapped)` : '';
+        st.textContent = `${this.uploadedDataset.summary}${ptInfo}`;
+      } else {
+        st.textContent = 'No user dataset loaded';
+      }
+    }
+    if (clr) clr.style.display = this.uploadedDataset ? 'inline-block' : 'none';
+  }
+
+  private async handleFileUpload(file: File): Promise<void> {
+    try {
+      const ds = await parseUploadedToolkitFile(file);
+      this.uploadedDataset = ds;
+      this.uploadedPoints = extractPhotometryPointsFromDataset(ds);
+      this.syncUploadUi();
+      if (this.statusEl) this.statusEl.textContent = `Loaded ${ds.summary}`;
+      this.opts.onNotify?.('Loaded user photometry', ds.summary);
+      if (this.activeTab === 'sed') this.drawSedCanvas();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (this.statusEl) this.statusEl.textContent = `Upload failed: ${msg}`;
+      this.opts.onNotify?.('Upload failed', msg);
+    }
+  }
+
+  private async installManagedEnv(): Promise<void> {
+    if (this.installBusy) return;
+    this.installBusy = true;
+    this.updateBridgeBadge();
+    const res = await triggerToolkitEnvInstall({
+      envGroup: 'sed',
+      backendId: 'prospector',
+      onProgress: (txt) => {
+        if (this.statusEl) this.statusEl.textContent = `Installing sed env: ${txt.slice(0, 64)}`;
+      },
+    });
+    this.installBusy = false;
+    if (res.ok) {
+      this.bridgeProbed = false;
+      this.opts.onNotify?.('Managed env installed', 'Prospector ready in sed env');
+      await this.probeBridgeStatus();
+    } else {
+      if (this.statusEl) this.statusEl.textContent = `Install failed: ${res.error ?? 'Unknown error'}`;
+      this.updateBridgeBadge();
+    }
+  }
+
+  private async runUpstreamModel(): Promise<void> {
+    const pts =
+      this.uploadedPoints ??
+      (this.result?.photometry ?? [])
+        .filter((p) => p.obs_flux_ujy > 0)
+        .map((p) => ({
+          label: p.band_name,
+          wave_um: p.lambda_eff_um,
+          flux_ujy: p.obs_flux_ujy,
+          err_ujy: Math.max(p.obs_err_ujy, 1e-4),
+        }));
+    if (pts.length === 0) {
+      if (this.statusEl) this.statusEl.textContent = 'Run preview or upload photometry before running upstream Prospector.';
+      return;
+    }
+    if (this.statusEl) this.statusEl.textContent = 'Running real upstream Prospector in managed sed env...';
+    const zLo = Math.max(0.01, Number((this.config.redshift - 0.5).toFixed(2)));
+    const zHi = Number((this.config.redshift + 0.5).toFixed(2));
+    const res = await runUpstreamSedEngine({
+      engine: 'prospector',
+      sampler: 'auto',
+      dataKind: 'photometry',
+      points: pts,
+      priors: {
+        z: [zLo, zHi],
+        log_mstar: [7.0, 12.5],
+        av_mag: [0.0, 4.0],
+        log_age_gyr: [-1.5, 1.1],
+        log_z_zsun: [-2.0, 0.4],
+      },
+      sfhModel: this.config.sfh_model === 'delayed_tau' ? 'delayed' : 'continuity_sfh',
+      dustLaw: 'calzetti',
+      seed: this.config.seed,
+    });
+    if (res.ok && res.engine_mode === 'upstream') {
+      this.upstreamResult = res;
+      this.activeEngineMode = 'upstream';
+      this.updateBridgeBadge();
+      if (res.reproducible_script && this.scriptPreEl) {
+        this.scriptPreEl.textContent = res.reproducible_script;
+      }
+      const bf = res.best_fit;
+      if (this.statusEl) {
+        this.statusEl.textContent = `Upstream Prospector v${res.engine_version ?? ''} (${res.sampler_used}): z=${bf?.z.toFixed(3) ?? '--'}, chi2=${res.chi2.toFixed(2)}`;
+      }
+      if (this.activeTab === 'sed') this.drawSedCanvas();
+      this.opts.onNotify?.(
+        `Upstream Prospector v${res.engine_version ?? ''}`,
+        `Reduced chi2 = ${res.reduced_chi2.toFixed(2)}`,
+      );
+    } else {
+      this.activeEngineMode = 'analytical_preview';
+      this.updateBridgeBadge();
+      const msg = res.fallback_reason ?? res.error ?? 'Upstream Prospector unavailable; Analytical Preview active';
+      if (this.statusEl) this.statusEl.textContent = msg;
+      this.opts.onNotify?.('Analytical Preview active', msg);
+    }
+  }
+
+  private exportJson(): void {
+    if (!this.result) return;
+    const prov = this.currentProvenance();
+    exportToolkitJson(
+      `prospector_${this.activePreset}_z${this.config.redshift.toFixed(2)}.json`,
+      {
+        toolkit: 'prospector',
+        engine_mode: prov.mode,
+        engine_label: prov.badgeText,
+        env_group: 'sed',
+        upstream_version: this.upstreamResult?.engine_version ?? this.bridgeStatus?.prospect_version ?? null,
+        uploaded_file: this.uploadedDataset?.filename ?? null,
+        uploaded_rows: this.uploadedDataset?.rowCount ?? 0,
+      },
+      this.config,
+      {
+        analytical_preview: this.result,
+        upstream: this.upstreamResult,
+      },
+    );
+    this.opts.onNotify?.('Exported Prospector JSON', prov.badgeText);
+  }
+
+  private exportCsv(): void {
+    if (!this.result) return;
+    exportToolkitCsv(
+      `prospector_${this.activePreset}_photometry.csv`,
+      ['survey', 'band_name', 'lambda_eff_um', 'obs_flux_ujy', 'obs_err_ujy', 'model_flux_ujy', 'model_ab_mag', 'residual_sigma'],
+      this.result.photometry.map((b) => [
+        b.survey,
+        b.band_name,
+        b.lambda_eff_um,
+        b.obs_flux_ujy,
+        b.obs_err_ujy,
+        b.model_flux_ujy,
+        b.model_ab_mag,
+        b.residual_sigma,
+      ]),
+    );
+    this.opts.onNotify?.('Exported Prospector CSV', `${this.result.photometry.length} bands`);
   }
 
   public dispose(): void {

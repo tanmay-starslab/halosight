@@ -9,7 +9,7 @@ import { uisfx } from '../utils/uisfx';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { setDetectedOnlyBadge } from '../lib/engineLabel';
 export type RadexMoleculeId = 'co' | 'hcn' | 'hco_plus' | 'cs';
 export type RadexGeometryId = 'lvg' | 'uniform_sphere' | 'plane_parallel_slab';
@@ -19,6 +19,35 @@ export type RadexPresetId =
   | 'dense_core_hcn'
   | 'highz_smg_z4';
 export type RadexTabId = 'sled' | 'diagnostics' | 'scripts';
+
+export type RadexEngineMode = 'auto' | 'upstream' | 'preview';
+
+export interface ObservedSledPoint {
+  j_upper: number;
+  label?: string;
+  freq_ghz?: number | null;
+  flux_cgs?: number | null;
+  integrated_intensity_k_kms?: number | null;
+  t_r_k?: number | null;
+  uncertainty?: number | null;
+}
+
+export interface ObservedSledResidual {
+  j_upper: number;
+  label: string;
+  observed: number;
+  model: number;
+  residual: number;
+  uncertainty?: number | null;
+}
+
+export interface ObservedSledComparison {
+  matched_lines: number;
+  quantity: string;
+  rms_residual: number;
+  reduced_chi2?: number | null;
+  residuals: ObservedSledResidual[];
+}
 
 export interface RadexRunConfig {
   preset?: string | null;
@@ -30,6 +59,10 @@ export interface RadexRunConfig {
   log_col_density: number;
   line_width_kms: number;
   t_bg_k: number;
+  engine_mode?: RadexEngineMode;
+  lamda_dat_content?: string | null;
+  lamda_filename?: string | null;
+  observed_sled?: ObservedSledPoint[] | null;
 }
 
 export interface RadexTransitionResult {
@@ -77,11 +110,17 @@ export interface RadexSummaryMetrics {
 export interface RadexRunResponse {
   toolkit_id: string;
   engine_mode: string;
+  engine_used?: string;
+  engine_label?: string;
+  upstream_version?: string | null;
+  env_group?: string | null;
+  fallback_reason?: string | null;
   collision_rate_model?: string;
   provenance_note?: string;
   config: RadexRunConfig;
   summary: RadexSummaryMetrics;
   transitions: RadexTransitionResult[];
+  observed_comparison?: ObservedSledComparison | null;
   radex_inp: string;
   run_despotic_py: string;
   bibtex: string;
@@ -93,10 +132,13 @@ export interface RadexBridgeStatus {
   collision_rate_model?: string;
   external_available: boolean;
   radex_available: boolean;
+  pythonradex_available?: boolean;
   despotic_available: boolean;
   spectralradex_available: boolean;
+  pythonradex_version?: string | null;
   despotic_version: string | null;
   spectralradex_version: string | null;
+  env_group?: string | null;
   active_mode: string;
   install_hint: string;
 }
@@ -120,7 +162,7 @@ export const RADEX_PRESETS: Record<
     log_n_h2: 2.7,
     log_col_density: 17.5,
     line_width_kms: 2.5,
-    t_bg_k: 2.73,
+    t_bg_k: 2.7255,
   },
   starburst_ulirg: {
     label: 'Starburst / ULIRG (CO)',
@@ -131,7 +173,7 @@ export const RADEX_PRESETS: Record<
     log_n_h2: 4.3,
     log_col_density: 18.8,
     line_width_kms: 18.0,
-    t_bg_k: 2.73,
+    t_bg_k: 2.7255,
   },
   dense_core_hcn: {
     label: 'Dense Core (HCN)',
@@ -142,7 +184,7 @@ export const RADEX_PRESETS: Record<
     log_n_h2: 5.5,
     log_col_density: 14.5,
     line_width_kms: 3.0,
-    t_bg_k: 2.73,
+    t_bg_k: 2.7255,
   },
   highz_smg_z4: {
     label: 'High-z SMG (z = 4 CMB)',
@@ -153,7 +195,7 @@ export const RADEX_PRESETS: Record<
     log_n_h2: 3.8,
     log_col_density: 18.3,
     line_width_kms: 25.0,
-    t_bg_k: 13.63,
+    t_bg_k: 13.6275,
   },
 };
 
@@ -216,6 +258,107 @@ export function computeSledYAxisScale(fluxes: number[]): SledYAxisScale {
   };
 }
 
+export interface SignedAxisRange {
+  minVal: number;
+  maxVal: number;
+  hasNegative: boolean;
+  zeroFraction: number;
+}
+
+export function computeSignedAxisRange(values: number[], minPosFloor = 1.5): SignedAxisRange {
+  const finite = values.filter((v) => Number.isFinite(v));
+  const rawMin = finite.length > 0 ? Math.min(...finite) : 0;
+  const rawMax = finite.length > 0 ? Math.max(...finite) : minPosFloor;
+  const hasNegative = rawMin < 0;
+  const maxVal = Math.max(rawMax, hasNegative ? 0.5 : minPosFloor);
+  const minVal = hasNegative ? Math.min(rawMin * 1.1, -0.5) : 0;
+  const span = Math.max(maxVal - minVal, 1e-6);
+  const zeroFraction = maxVal / span;
+  return { minVal, maxVal, hasNegative, zeroFraction };
+}
+
+export function buildRadexPopoutUrl(
+  baseHref: string,
+  config: RadexRunConfig,
+  activePreset: RadexPresetId | null,
+): string {
+  const url = new URL(baseHref);
+  url.searchParams.set('toolkit', 'radex');
+  if (activePreset && config.preset === activePreset) {
+    url.searchParams.set('preset', activePreset);
+    for (const key of [
+      'molecule',
+      'geometry',
+      't_kin_k',
+      'log_n_h2',
+      'log_col_density',
+      'line_width_kms',
+      't_bg_k',
+      'target_name',
+    ]) {
+      url.searchParams.delete(key);
+    }
+  } else {
+    url.searchParams.delete('preset');
+    url.searchParams.set('molecule', config.molecule);
+    url.searchParams.set('geometry', config.geometry);
+    url.searchParams.set('t_kin_k', String(config.t_kin_k));
+    url.searchParams.set('log_n_h2', String(config.log_n_h2));
+    url.searchParams.set('log_col_density', String(config.log_col_density));
+    url.searchParams.set('line_width_kms', String(config.line_width_kms));
+    url.searchParams.set('t_bg_k', String(config.t_bg_k));
+    url.searchParams.set('target_name', config.target_name);
+  }
+  if (config.engine_mode && config.engine_mode !== 'auto') {
+    url.searchParams.set('engine_mode', config.engine_mode);
+  } else {
+    url.searchParams.delete('engine_mode');
+  }
+  return url.toString();
+}
+
+export function formatRadexTransitionsCsv(transitions: RadexTransitionResult[]): string {
+  const header = [
+    'line',
+    'j_upper',
+    'j_lower',
+    'freq_ghz',
+    'wavelength_um',
+    'e_up_k',
+    't_ex_k',
+    'tau',
+    'escape_prob',
+    't_r_k',
+    'integrated_intensity_k_kms',
+    'surface_flux_cgs',
+    'n_crit_cm3',
+    'n_eff_cm3',
+    'pop_upper',
+    'pop_lower',
+  ].join(',');
+  const rows = transitions.map((t) =>
+    [
+      t.label,
+      t.j_upper,
+      t.j_lower,
+      t.freq_ghz,
+      t.wavelength_um,
+      t.e_up_k,
+      t.t_ex_k,
+      t.tau,
+      t.escape_prob,
+      t.t_r_k,
+      t.integrated_intensity_k_kms,
+      t.surface_flux_cgs,
+      t.n_crit_cm3,
+      t.n_eff_cm3,
+      t.pop_upper,
+      t.pop_lower,
+    ].join(','),
+  );
+  return [header, ...rows].join('\n') + '\n';
+}
+
 export function formatRadexParamHtml(name: string): string {
   switch (name) {
     case 't_kin_k':
@@ -255,7 +398,7 @@ export class RadexToolkitModal {
   private openState = false;
   private popoutMode = false;
   private activeTab: RadexTabId = 'sled';
-  private activePreset: RadexPresetId = 'gmc_milky_way';
+  private activePreset: RadexPresetId | null = 'gmc_milky_way';
   private errorMsg: string | null = null;
   private result: RadexRunResponse | null = null;
   private bridgeProbed = false;
@@ -265,9 +408,11 @@ export class RadexToolkitModal {
   private bridgeAbortController: AbortController | null = null;
   private runRequestGen = 0;
   private resizeObserver: ResizeObserver | null = null;
+  private uploadSummaryText = 'No custom LAMDA .dat or observed SLED uploaded.';
 
   private config: RadexRunConfig = {
     preset: 'gmc_milky_way',
+    engine_mode: 'auto',
     ...RADEX_PRESETS.gmc_milky_way,
   };
 
@@ -281,6 +426,8 @@ export class RadexToolkitModal {
   private statusEl: HTMLElement | null = null;
   private bridgeBadgeEl: HTMLElement | null = null;
   private provenanceEl: HTMLElement | null = null;
+  private uploadNoteEl: HTMLElement | null = null;
+  private installEnvBtnEl: HTMLButtonElement | null = null;
   private previouslyFocused: HTMLElement | null = null;
 
   constructor(opts: RadexToolkitModalOptions = {}) {
@@ -314,6 +461,8 @@ export class RadexToolkitModal {
     const requestedPreset = options?.presetId ?? options?.preset ?? null;
     if (requestedPreset && requestedPreset in RADEX_PRESETS) {
       this.applyPreset(requestedPreset as RadexPresetId, false);
+    } else if (typeof window !== 'undefined' && window.location?.search) {
+      this.applyUrlQueryParams(window.location.search);
     }
     this.ensureDom();
     this.el.hidden = false;
@@ -340,9 +489,9 @@ export class RadexToolkitModal {
       this._bindRovingTablists();
   }
 
-  public close(): void {
+  public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
     this.openState = false;
     if (typeof document !== 'undefined') {
@@ -384,11 +533,51 @@ export class RadexToolkitModal {
     this.bridgeAbortController = null;
   }
 
+  private applyUrlQueryParams(search: string): void {
+    const params = new URLSearchParams(search);
+    const numKeys = ['t_kin_k', 'log_n_h2', 'log_col_density', 'line_width_kms', 't_bg_k'] as const;
+    let customized = false;
+    const mol = params.get('molecule');
+    if (mol === 'co' || mol === 'hcn' || mol === 'hco_plus' || mol === 'cs') {
+      this.config.molecule = mol;
+      customized = true;
+    }
+    const geom = params.get('geometry');
+    if (geom === 'lvg' || geom === 'uniform_sphere' || geom === 'plane_parallel_slab') {
+      this.config.geometry = geom;
+      customized = true;
+    }
+    const target = params.get('target_name');
+    if (target && target.trim()) {
+      this.config.target_name = target.trim().slice(0, 64);
+      customized = true;
+    }
+    for (const k of numKeys) {
+      const raw = params.get(k);
+      if (raw !== null) {
+        const val = Number(raw);
+        if (Number.isFinite(val)) {
+          this.config[k] = val;
+          customized = true;
+        }
+      }
+    }
+    const em = params.get('engine_mode');
+    if (em === 'auto' || em === 'upstream' || em === 'preview') {
+      this.config.engine_mode = em;
+    }
+    if (customized) {
+      this.activePreset = null;
+      this.config.preset = null;
+    }
+  }
+
   private applyPreset(presetId: RadexPresetId, triggerRun = true): void {
     const p = RADEX_PRESETS[presetId];
     if (!p) return;
     this.activePreset = presetId;
     this.config = {
+      ...this.config,
       preset: presetId,
       target_name: p.target_name,
       molecule: p.molecule,
@@ -428,27 +617,16 @@ export class RadexToolkitModal {
       )
       .join('');
 
-    if (typeof document !== 'undefined' && typeof document.getElementById === 'function' && document.head && !document.getElementById('cgs-radex-responsive-styles')) {
-      const style = document.createElement('style');
-      style.id = 'cgs-radex-responsive-styles';
-      style.textContent = `
-        @media (max-width: 1024px) {
-          .radex-body { grid-template-columns: 1fr !important; overflow-y: auto; }
-          .radex-controls { max-height: 320px; border-right: none !important; border-bottom: 1px solid var(--border-hairline, rgba(148, 163, 184, 0.2)); }
-          .radex-kpi-strip { grid-template-columns: repeat(2, minmax(0, 1fr)) !important; }
-        }
-      `;
-      document.head.appendChild(style);
-    }
     this.el.innerHTML = `
       <div class="modal-card radex-modal-card">
         <div class="radex-header">
           <div class="radex-header-title-group">
             <h2 class="radex-title">RADEX / DESPOTIC Non-LTE Molecular Line RT Studio</h2>
-            <p class="radex-subtitle">Escape-probability statistical equilibrium (native analytic LAMDA-calibrated approximation; export radex.inp / run_despotic.py for exact LAMDA tables)</p>
+            <p class="radex-subtitle">Escape-probability statistical equilibrium with upstream pythonradex in managed uv env or Analytical Preview fallback</p>
           </div>
           <div class="radex-header-actions">
-            <span class="radex-bridge-badge" data-radex-bridge aria-live="polite">Native Analytic LAMDA Approx</span>
+            <span class="radex-bridge-badge" data-radex-bridge aria-live="polite">Analytical Preview</span>
+            <button type="button" class="radex-action-btn" data-radex-install-env aria-label="Install managed RADEX environment">Install RADEX Env</button>
             <button type="button" class="radex-action-btn" data-radex-popout aria-label="Open in pop-out window">Pop Out</button>
             <button type="button" class="radex-close-btn" data-radex-close aria-label="Close RADEX studio">Close</button>
           </div>
@@ -460,6 +638,20 @@ export class RadexToolkitModal {
 
         <div class="radex-body">
           <aside class="radex-controls" aria-label="Radiative transfer parameters">
+            <div class="radex-field">
+              <label for="radex-engine-mode">Execution Engine</label>
+              <select id="radex-engine-mode" data-radex-input="engine_mode">
+                <option value="auto">Auto (Upstream pythonradex if installed)</option>
+                <option value="upstream">Upstream pythonradex (Managed Env)</option>
+                <option value="preview">Analytical Preview (Built-in Rust)</option>
+              </select>
+            </div>
+
+            <div class="radex-field">
+              <label for="radex-target">Target Name</label>
+              <input id="radex-target" type="text" maxlength="64" value="MW_GMC_Cloud" data-radex-input="target_name" />
+            </div>
+
             <div class="radex-field">
               <label for="radex-molecule">Molecular Species</label>
               <select id="radex-molecule" data-radex-input="molecule">
@@ -482,9 +674,9 @@ export class RadexToolkitModal {
             <div class="radex-field">
               <div class="radex-field-head">
                 <label for="radex-tkin">${formatRadexParamHtml('t_kin_k')}</label>
-                <output for="radex-tkin" data-radex-val="t_kin_k">15.0</output>
+                <output for="radex-tkin" data-radex-val="t_kin_k">15.0 K</output>
               </div>
-              <input id="radex-tkin" type="range" min="5" max="300" step="1" value="15" data-radex-input="t_kin_k" />
+              <input id="radex-tkin" type="range" min="5" max="2000" step="1" value="15" data-radex-input="t_kin_k" />
             </div>
 
             <div class="radex-field">
@@ -492,7 +684,7 @@ export class RadexToolkitModal {
                 <label for="radex-nh2">${formatRadexParamHtml('log_n_h2')}</label>
                 <output for="radex-nh2" data-radex-val="log_n_h2">2.70</output>
               </div>
-              <input id="radex-nh2" type="range" min="1.5" max="8.0" step="0.05" value="2.7" data-radex-input="log_n_h2" />
+              <input id="radex-nh2" type="range" min="1.0" max="9.0" step="0.05" value="2.7" data-radex-input="log_n_h2" />
             </div>
 
             <div class="radex-field">
@@ -500,23 +692,32 @@ export class RadexToolkitModal {
                 <label for="radex-ncol">${formatRadexParamHtml('log_col_density')}</label>
                 <output for="radex-ncol" data-radex-val="log_col_density">17.50</output>
               </div>
-              <input id="radex-ncol" type="range" min="11.0" max="20.0" step="0.1" value="17.5" data-radex-input="log_col_density" />
+              <input id="radex-ncol" type="range" min="10.0" max="21.0" step="0.1" value="17.5" data-radex-input="log_col_density" />
             </div>
 
             <div class="radex-field">
               <div class="radex-field-head">
                 <label for="radex-dv">${formatRadexParamHtml('line_width_kms')}</label>
-                <output for="radex-dv" data-radex-val="line_width_kms">2.5</output>
+                <output for="radex-dv" data-radex-val="line_width_kms">2.5 km s&#8315;&#185;</output>
               </div>
-              <input id="radex-dv" type="range" min="0.5" max="60.0" step="0.5" value="2.5" data-radex-input="line_width_kms" />
+              <input id="radex-dv" type="range" min="0.1" max="200.0" step="0.1" value="2.5" data-radex-input="line_width_kms" />
             </div>
 
             <div class="radex-field">
               <div class="radex-field-head">
                 <label for="radex-tbg">${formatRadexParamHtml('t_bg_k')}</label>
-                <output for="radex-tbg" data-radex-val="t_bg_k">2.73</output>
+                <output for="radex-tbg" data-radex-val="t_bg_k">2.73 K</output>
               </div>
-              <input id="radex-tbg" type="range" min="2.73" max="30.0" step="0.1" value="2.73" data-radex-input="t_bg_k" />
+              <input id="radex-tbg" type="range" min="2.725" max="100.0" step="0.05" value="2.7255" data-radex-input="t_bg_k" />
+            </div>
+
+            <div class="radex-field">
+              <label for="radex-upload">Upload LAMDA .dat / Observed SLED (.csv, .fits, .h5)</label>
+              <div class="radex-upload-row">
+                <input id="radex-upload" type="file" accept=".dat,.csv,.tsv,.txt,.json,.fits,.fit,.hdf5,.h5" data-radex-upload />
+                <button type="button" class="radex-action-btn" data-radex-clear-upload>Clear</button>
+              </div>
+              <span class="radex-upload-note" data-radex-upload-note>No custom LAMDA .dat or observed SLED uploaded.</span>
             </div>
 
             <div class="radex-status-line" data-radex-status aria-live="polite">Ready</div>
@@ -524,26 +725,33 @@ export class RadexToolkitModal {
 
           <section class="radex-main" aria-label="Radiative transfer visualizations and outputs">
             <div class="radex-provenance-note" data-radex-provenance>
-              Native Rust solver uses an analytic LAMDA-calibrated H<sub>2</sub> collisional rate approximation. Export <code>radex.inp</code> or <code>run_despotic.py</code> for exact state-resolved LAMDA tables.
+              Analytical Preview (Built-in Rust): uses an analytic LAMDA-calibrated H<sub>2</sub> collisional rate approximation. Install the managed <code>radex</code> env for upstream <code>pythonradex</code> or export <code>radex.inp</code> / <code>run_despotic.py</code>.
             </div>
             <div class="radex-kpi-strip" data-radex-kpis></div>
 
             <div class="radex-tabs" role="tablist" aria-label="RADEX output views">
-              <button type="button" role="tab" id="radex-tab-sled" aria-selected="true" aria-controls="radex-panel-sled" class="radex-tab-btn is-active" data-radex-tab="sled">Molecular SLED & Table</button>
-              <button type="button" role="tab" id="radex-tab-diagnostics" aria-selected="false" aria-controls="radex-panel-diagnostics" class="radex-tab-btn" data-radex-tab="diagnostics">T_ex & Optical Depth</button>
-              <button type="button" role="tab" id="radex-tab-scripts" aria-selected="false" aria-controls="radex-panel-scripts" class="radex-tab-btn" data-radex-tab="scripts">radex.inp / DESPOTIC / BibTeX</button>
+              <button type="button" role="tab" tabindex="0" id="radex-tab-sled" aria-selected="true" aria-controls="radex-panel-sled" class="radex-tab-btn is-active" data-radex-tab="sled">Molecular SLED & Table</button>
+              <button type="button" role="tab" tabindex="-1" id="radex-tab-diagnostics" aria-selected="false" aria-controls="radex-panel-diagnostics" class="radex-tab-btn" data-radex-tab="diagnostics">T_ex & Optical Depth</button>
+              <button type="button" role="tab" tabindex="-1" id="radex-tab-scripts" aria-selected="false" aria-controls="radex-panel-scripts" class="radex-tab-btn" data-radex-tab="scripts">radex.inp / DESPOTIC / BibTeX</button>
             </div>
 
             <div id="radex-panel-sled" role="tabpanel" aria-labelledby="radex-tab-sled" class="radex-panel" data-radex-panel="sled">
               <div class="radex-canvas-wrap">
-                <canvas class="radex-canvas" data-radex-sled-canvas aria-label="Molecular Spectral Line Energy Distribution chart"></canvas>
+                <canvas role="img" class="radex-canvas" data-radex-sled-canvas aria-label="Molecular Spectral Line Energy Distribution chart"></canvas>
+              </div>
+              <div class="radex-table-toolbar">
+                <span class="radex-upload-note" data-radex-obs-summary></span>
+                <div class="radex-export-btns">
+                  <button type="button" class="radex-action-btn" data-radex-export-csv>Export CSV</button>
+                  <button type="button" class="radex-action-btn" data-radex-export-json>Export JSON</button>
+                </div>
               </div>
               <div class="radex-table-wrap" data-radex-table></div>
             </div>
 
             <div id="radex-panel-diagnostics" role="tabpanel" aria-labelledby="radex-tab-diagnostics" class="radex-panel" data-radex-panel="diagnostics" hidden>
               <div class="radex-canvas-wrap radex-canvas-tall">
-                <canvas class="radex-canvas" data-radex-diag-canvas aria-label="Excitation temperature and optical depth diagnostics chart"></canvas>
+                <canvas role="img" class="radex-canvas" data-radex-diag-canvas aria-label="Excitation temperature and optical depth diagnostics chart"></canvas>
               </div>
             </div>
 
@@ -595,6 +803,8 @@ export class RadexToolkitModal {
     this.statusEl = this.el.querySelector('[data-radex-status]');
     this.bridgeBadgeEl = this.el.querySelector('[data-radex-bridge]');
     this.provenanceEl = this.el.querySelector('[data-radex-provenance]');
+    this.uploadNoteEl = this.el.querySelector('[data-radex-upload-note]');
+    this.installEnvBtnEl = this.el.querySelector('[data-radex-install-env]');
 
     this.bindEvents();
   }
@@ -613,12 +823,53 @@ export class RadexToolkitModal {
 
     this.el.querySelector('[data-radex-popout]')?.addEventListener('click', () => {
       uisfx.play('popover-open');
-      const url = new URL(window.location.href);
-      url.searchParams.set('toolkit', 'radex');
-      if (this.activePreset) {
-        url.searchParams.set('preset', this.activePreset);
+      const popoutUrl = buildRadexPopoutUrl(window.location.href, this.config, this.activePreset);
+      window.open(popoutUrl, '_blank', 'noopener,noreferrer');
+    });
+
+    this.installEnvBtnEl?.addEventListener('click', () => {
+      void this.installManagedRadexEnv();
+    });
+
+    const uploadInput = this.el.querySelector<HTMLInputElement>('[data-radex-upload]');
+    uploadInput?.addEventListener('change', () => {
+      const file = uploadInput.files?.[0];
+      if (file) {
+        void this.handleFileUpload(file);
       }
-      window.open(url.toString(), '_blank', 'noopener,noreferrer');
+    });
+
+    this.el.querySelector('[data-radex-clear-upload]')?.addEventListener('click', () => {
+      this.config.lamda_dat_content = null;
+      this.config.lamda_filename = null;
+      this.config.observed_sled = null;
+      this.uploadSummaryText = 'No custom LAMDA .dat or observed SLED uploaded.';
+      if (uploadInput) uploadInput.value = '';
+      if (this.uploadNoteEl) this.uploadNoteEl.textContent = this.uploadSummaryText;
+      void this.runSolver();
+    });
+
+    this.el.querySelector('[data-radex-export-csv]')?.addEventListener('click', () => {
+      if (!this.result) return;
+      const csv = formatRadexTransitionsCsv(this.result.transitions);
+      const stem = this.config.target_name || 'radex_sled';
+      triggerBlobDownload(new Blob([csv], { type: 'text/csv;charset=utf-8' }), `${stem}_transitions.csv`);
+    });
+
+    this.el.querySelector('[data-radex-export-json]')?.addEventListener('click', () => {
+      if (!this.result) return;
+      const stem = this.config.target_name || 'radex_sled';
+      const payload = JSON.stringify(
+        {
+          config: this.result.config,
+          summary: this.result.summary,
+          transitions: this.result.transitions,
+          observed_comparison: this.result.observed_comparison ?? null,
+        },
+        null,
+        2,
+      );
+      triggerBlobDownload(new Blob([payload], { type: 'application/json;charset=utf-8' }), `${stem}_radex.json`);
     });
 
     this.el.querySelectorAll<HTMLButtonElement>('[data-radex-preset]').forEach((btn) => {
@@ -646,19 +897,26 @@ export class RadexToolkitModal {
       input.addEventListener(eventName, () => {
         const key = input.dataset.radexInput;
         if (!key) return;
-        this.config.preset = null;
-        if (key === 'molecule') {
-          this.config.molecule = input.value as RadexMoleculeId;
-        } else if (key === 'geometry') {
-          this.config.geometry = input.value as RadexGeometryId;
+        if (key === 'engine_mode') {
+          this.config.engine_mode = input.value as RadexEngineMode;
         } else {
-          const val = Number(input.value);
-          if (Number.isFinite(val)) {
-            if (key === 't_kin_k') this.config.t_kin_k = val;
-            else if (key === 'log_n_h2') this.config.log_n_h2 = val;
-            else if (key === 'log_col_density') this.config.log_col_density = val;
-            else if (key === 'line_width_kms') this.config.line_width_kms = val;
-            else if (key === 't_bg_k') this.config.t_bg_k = val;
+          this.config.preset = null;
+          this.activePreset = null;
+          if (key === 'molecule') {
+            this.config.molecule = input.value as RadexMoleculeId;
+          } else if (key === 'geometry') {
+            this.config.geometry = input.value as RadexGeometryId;
+          } else if (key === 'target_name') {
+            this.config.target_name = input.value.trim() || 'Molecular_Cloud';
+          } else {
+            const val = Number(input.value);
+            if (Number.isFinite(val)) {
+              if (key === 't_kin_k') this.config.t_kin_k = val;
+              else if (key === 'log_n_h2') this.config.log_n_h2 = val;
+              else if (key === 'log_col_density') this.config.log_col_density = val;
+              else if (key === 'line_width_kms') this.config.line_width_kms = val;
+              else if (key === 't_bg_k') this.config.t_bg_k = val;
+            }
           }
         }
         this.syncControlsFromConfig();
@@ -709,10 +967,9 @@ export class RadexToolkitModal {
 
   private setActiveTab(tab: RadexTabId): void {
     this.activeTab = tab;
+    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-radex-tab]')), (btn) => btn.dataset.radexTab === tab);
     this.el.querySelectorAll<HTMLButtonElement>('[data-radex-tab]').forEach((btn) => {
-      const isAct = btn.dataset.radexTab === tab;
-      btn.classList.toggle('is-active', isAct);
-      btn.setAttribute('aria-selected', String(isAct));
+      btn.classList.toggle('is-active', ((btn) => btn.dataset.radexTab === tab)(btn));
     });
     this.el.querySelectorAll<HTMLElement>('[data-radex-panel]').forEach((panel) => {
       panel.hidden = panel.dataset.radexPanel !== tab;
@@ -733,6 +990,8 @@ export class RadexToolkitModal {
       if (el) el.textContent = text;
     };
 
+    setVal('engine_mode', this.config.engine_mode ?? 'auto');
+    setVal('target_name', this.config.target_name);
     setVal('molecule', this.config.molecule);
     setVal('geometry', this.config.geometry);
     setVal('t_kin_k', String(this.config.t_kin_k));
@@ -747,9 +1006,85 @@ export class RadexToolkitModal {
     setOut('line_width_kms', `${fmtFinite(this.config.line_width_kms, 1)} km s\u207b\u00b9`);
     setOut('t_bg_k', `${fmtFinite(this.config.t_bg_k, 2)} K`);
 
+    if (this.uploadNoteEl) {
+      this.uploadNoteEl.textContent = this.uploadSummaryText;
+    }
+
     this.el.querySelectorAll<HTMLButtonElement>('[data-radex-preset]').forEach((btn) => {
       btn.classList.toggle('is-active', btn.dataset.radexPreset === this.config.preset);
     });
+  }
+
+  private async installManagedRadexEnv(): Promise<void> {
+    if (!this.installEnvBtnEl) return;
+    this.installEnvBtnEl.disabled = true;
+    this.installEnvBtnEl.textContent = 'Installing RADEX Env...';
+    if (this.statusEl) {
+      this.statusEl.textContent = 'Installing managed radex uv environment (pythonradex)...';
+    }
+    try {
+      const resp = await fetch(`${API_BASE}/api/envs/radex/install`, { method: 'POST' });
+      if (!resp.ok) {
+        const text = await resp.text();
+        throw new Error(text || `HTTP ${resp.status}`);
+      }
+      this.opts.onNotify?.('RADEX env install started', 'pythonradex managed uv environment');
+      this.installEnvBtnEl.textContent = 'Install Started';
+      window.setTimeout(() => {
+        if (this.installEnvBtnEl) {
+          this.installEnvBtnEl.disabled = false;
+          this.installEnvBtnEl.textContent = 'Install RADEX Env';
+        }
+        void this.probeBridge();
+      }, 3000);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Install failed';
+      this.opts.onNotify?.('RADEX env install failed', msg);
+      if (this.statusEl) {
+        this.statusEl.textContent = `Install error: ${msg}`;
+      }
+      this.installEnvBtnEl.disabled = false;
+      this.installEnvBtnEl.textContent = 'Install RADEX Env';
+    }
+  }
+
+  private async handleFileUpload(file: File): Promise<void> {
+    try {
+      const buf = await file.arrayBuffer();
+      const bytes = new Uint8Array(buf);
+      let binary = '';
+      for (let i = 0; i < bytes.length; i++) {
+        binary += String.fromCharCode(bytes[i]);
+      }
+      const content_base64 = btoa(binary);
+      const resp = await fetch(`${API_BASE}/api/toolkits/radex/upload`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ filename: file.name, content_base64 }),
+      });
+      const data = (await resp.json()) as Record<string, unknown>;
+      if (!resp.ok) {
+        throw new Error(typeof data.error === 'string' ? data.error : `HTTP ${resp.status}`);
+      }
+      if (data.kind === 'lamda_dat' && typeof data.lamda_dat_content === 'string') {
+        this.config.lamda_dat_content = data.lamda_dat_content;
+        this.config.lamda_filename = file.name;
+        this.uploadSummaryText = `LAMDA .dat loaded: ${String(data.molecule_name ?? file.name)} (${String(data.n_levels ?? '?')} levels, ${String(data.n_transitions ?? '?')} transitions)`;
+      } else if (data.kind === 'observed_sled' && Array.isArray(data.observed_sled)) {
+        this.config.observed_sled = data.observed_sled as ObservedSledPoint[];
+        this.uploadSummaryText = `Observed SLED loaded: ${file.name} (${data.observed_sled.length} lines)`;
+      }
+      if (this.uploadNoteEl) {
+        this.uploadNoteEl.textContent = this.uploadSummaryText;
+      }
+      void this.runSolver();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Upload failed';
+      this.uploadSummaryText = `Upload error: ${msg}`;
+      if (this.uploadNoteEl) {
+        this.uploadNoteEl.textContent = this.uploadSummaryText;
+      }
+    }
   }
 
   private async probeBridge(): Promise<void> {
@@ -764,15 +1099,22 @@ export class RadexToolkitModal {
       const data = (await resp.json()) as RadexBridgeStatus;
       if (controller.signal.aborted) return;
       if (this.bridgeBadgeEl) {
-        if (data.external_available) {
+        if (data.pythonradex_available) {
+          this.bridgeBadgeEl.textContent = data.pythonradex_version
+            ? `Upstream pythonradex (v${data.pythonradex_version})`
+            : 'Upstream pythonradex Ready';
+        } else if (data.external_available) {
           const parts: string[] = [];
           if (data.radex_available) parts.push('RADEX');
           if (data.despotic_available) parts.push('DESPOTIC');
           if (data.spectralradex_available) parts.push('SpectralRadex');
           setDetectedOnlyBadge(this.bridgeBadgeEl, parts.join(', '));
         } else {
-          this.bridgeBadgeEl.textContent = 'Native Analytic LAMDA Approx';
+          this.bridgeBadgeEl.textContent = 'Analytical Preview';
         }
+      }
+      if (this.installEnvBtnEl) {
+        this.installEnvBtnEl.hidden = Boolean(data.pythonradex_available);
       }
     } catch {
       // Ignore abort or offline probe errors
@@ -824,12 +1166,46 @@ export class RadexToolkitModal {
     const s = res.summary;
 
     if (this.statusEl) {
-      const convLabel = s.converged ? 'Converged' : 'Max iterations reached';
+      const convLabel = s.converged
+        ? 'Converged'
+        : `Warning: did not converge (max residual ${fmtSciFinite(s.max_pop_residual, 2)})`;
+      this.statusEl.classList.toggle('is-warning', !s.converged);
       this.statusEl.textContent = `${convLabel} in ${s.iterations} iter (sum x = ${fmtFinite(s.population_sum, 4)})`;
     }
 
-    if (this.provenanceEl && res.provenance_note) {
-      this.provenanceEl.textContent = res.provenance_note;
+    if (this.bridgeBadgeEl && res.engine_label) {
+      this.bridgeBadgeEl.textContent = res.engine_label;
+    }
+
+    if (this.provenanceEl) {
+      const noteParts: string[] = [];
+      if (!s.converged) {
+        noteParts.push(
+          `Convergence warning: statistical equilibrium did not reach tolerance after ${s.iterations} iterations (max residual ${fmtSciFinite(s.max_pop_residual, 2)}).`,
+        );
+      }
+      if (res.fallback_reason) {
+        noteParts.push(res.fallback_reason);
+      }
+      if (res.provenance_note) {
+        noteParts.push(res.provenance_note);
+      }
+      this.provenanceEl.classList.toggle('is-warning', !s.converged);
+      this.provenanceEl.textContent = noteParts.join(' ');
+    }
+
+    const obsSummaryEl = this.el.querySelector<HTMLElement>('[data-radex-obs-summary]');
+    if (obsSummaryEl) {
+      if (res.observed_comparison) {
+        const oc = res.observed_comparison;
+        const chi2Text =
+          typeof oc.reduced_chi2 === 'number' && Number.isFinite(oc.reduced_chi2)
+            ? `, reduced chi2 = ${fmtFinite(oc.reduced_chi2, 2)}`
+            : '';
+        obsSummaryEl.textContent = `Observed comparison (${oc.quantity}): ${oc.matched_lines} matched lines, RMS = ${fmtSciFinite(oc.rms_residual, 2)}${chi2Text}`;
+      } else {
+        obsSummaryEl.textContent = '';
+      }
     }
 
     if (this.kpiStripEl) {
@@ -1137,29 +1513,66 @@ export class RadexToolkitModal {
 
     ctx.strokeStyle = texColor;
     ctx.lineWidth = 2.2;
+    let penDown = false;
     ctx.beginPath();
     transitions.forEach((t, i) => {
-      const clampedTex = Math.max(0, Math.min(t.t_ex_k, maxTex));
+      if (!Number.isFinite(t.t_ex_k) || t.t_ex_k < 0) {
+        penDown = false;
+        return;
+      }
+      const clampedTex = Math.min(t.t_ex_k, maxTex);
       const x = xAt(i);
       const y = topT + topH * (1 - clampedTex / maxTex);
-      if (i === 0) ctx.moveTo(x, y);
-      else ctx.lineTo(x, y);
+      if (!penDown) {
+        ctx.moveTo(x, y);
+        penDown = true;
+      } else {
+        ctx.lineTo(x, y);
+      }
     });
     ctx.stroke();
+
+    // Render explicit maser/inversion markers where T_ex < 0 instead of clamping to 0
+    const maserColor = isLight ? '#e11d48' : '#fb7185';
+    let hasInvertedTex = false;
+    transitions.forEach((t, i) => {
+      if (Number.isFinite(t.t_ex_k) && t.t_ex_k < 0) {
+        hasInvertedTex = true;
+        const x = xAt(i);
+        const y = topT + 10;
+        ctx.fillStyle = maserColor;
+        ctx.beginPath();
+        ctx.moveTo(x, y - 5);
+        ctx.lineTo(x + 5, y);
+        ctx.lineTo(x, y + 5);
+        ctx.lineTo(x - 5, y);
+        ctx.closePath();
+        ctx.fill();
+        ctx.font = `9px ${UI_MONO}`;
+        ctx.textAlign = 'center';
+        ctx.fillText('INV', x, y + 14);
+      }
+    });
 
     ctx.fillStyle = text;
     ctx.font = `600 12px ${UI_SANS}`;
     ctx.textAlign = 'left';
+    const texTitleSuffix = hasInvertedTex ? ' (Red diamond: T(ex) < 0 inversion)' : '';
     ctx.fillText(
-      `Excitation Temperature T(ex) (K) vs LTE ceiling T(kin) = ${fmtFinite(res.config.t_kin_k, 1)} K`,
+      `Excitation Temperature T(ex) (K) vs LTE ceiling T(kin) = ${fmtFinite(res.config.t_kin_k, 1)} K${texTitleSuffix}`,
       padL,
       16,
     );
 
-    // Bottom panel: Optical depth tau vs J_up
+    // Bottom panel: Signed optical depth tau vs J_up (preserves negative maser tau < 0)
     const botT = midY + 26;
     const botH = cssH - botT - 34;
-    const maxTau = Math.max(...transitions.map((t) => Math.max(0, t.tau)), 1.5);
+    const tauRange = computeSignedAxisRange(
+      transitions.map((t) => (Number.isFinite(t.tau) ? t.tau : 0)),
+      1.5,
+    );
+    const tauSpan = Math.max(tauRange.maxVal - tauRange.minVal, 1e-6);
+    const tauZeroY = botT + botH * tauRange.zeroFraction;
 
     ctx.strokeStyle = grid;
     ctx.lineWidth = 1;
@@ -1169,18 +1582,34 @@ export class RadexToolkitModal {
       ctx.moveTo(padL, y);
       ctx.lineTo(padL + plotW, y);
       ctx.stroke();
+      const tickVal = tauRange.maxVal - (tauSpan * i) / 3;
       ctx.fillStyle = muted;
       ctx.font = `10px ${UI_MONO}`;
       ctx.textAlign = 'right';
-      ctx.fillText((maxTau * (1 - i / 3)).toFixed(1), padL - 6, y + 3);
+      ctx.fillText(tickVal.toFixed(1), padL - 6, y + 3);
+    }
+
+    if (tauRange.hasNegative) {
+      ctx.save();
+      ctx.strokeStyle = isLight ? 'rgba(15,23,42,0.45)' : 'rgba(226,232,240,0.45)';
+      ctx.lineWidth = 1.2;
+      ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      ctx.moveTo(padL, tauZeroY);
+      ctx.lineTo(padL + plotW, tauZeroY);
+      ctx.stroke();
+      ctx.restore();
     }
 
     const barW = Math.max(10, Math.min(28, (plotW / n) * 0.55));
     transitions.forEach((t, i) => {
       const x = xAt(i);
-      const h = (Math.max(0, t.tau) / maxTau) * botH;
-      ctx.fillStyle = tauColor;
-      ctx.fillRect(x - barW / 2, botT + botH - h, barW, h);
+      const tauVal = Number.isFinite(t.tau) ? t.tau : 0;
+      const yVal = botT + botH * ((tauRange.maxVal - tauVal) / tauSpan);
+      const barTop = Math.min(tauZeroY, yVal);
+      const barHeight = Math.max(1, Math.abs(yVal - tauZeroY));
+      ctx.fillStyle = tauVal < 0 ? maserColor : tauColor;
+      ctx.fillRect(x - barW / 2, barTop, barW, barHeight);
 
       ctx.fillStyle = muted;
       ctx.font = `11px ${UI_MONO}`;
@@ -1191,6 +1620,7 @@ export class RadexToolkitModal {
     ctx.fillStyle = text;
     ctx.font = `600 12px ${UI_SANS}`;
     ctx.textAlign = 'left';
-    ctx.fillText('Line Center Optical Depth \u03c4 vs J(up)', padL, midY + 14);
+    const tauTitleSuffix = tauRange.hasNegative ? ' (Red bars: maser \u03c4 < 0)' : '';
+    ctx.fillText(`Line Center Optical Depth \u03c4 vs J(up)${tauTitleSuffix}`, padL, midY + 14);
   }
 }

@@ -354,10 +354,10 @@ export class StudioWorkspace {
             class="cgs-starred-filter-pill"
             data-action="toggle-starred-filter"
             aria-pressed="false"
-            data-tooltip="Show only your starred and pinned labs"
+            data-tooltip="Show only your starred labs (standalone toolkits are starred in Labs Hub)"
           >
             ${renderShellGlassIcon('star-filled', 14)}
-            <span>Starred</span>
+            <span>Starred Labs</span>
             <span class="cgs-starred-count" data-slot="studio-starred-count">0</span>
           </button>
           <div class="cgs-studio-cats cgs-swipe-pills" role="group" aria-label="Lab categories" data-slot="studio-cats">

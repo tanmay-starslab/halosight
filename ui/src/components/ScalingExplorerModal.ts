@@ -51,7 +51,7 @@ import {
   renderScorecardIntoElement,
 } from './ObsOverlayPicker';
 
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 export type ScalingPresetId = 'shmr' | 'virial' | 'sfms' | 'sz' | 'redshift' | 'rays';
 export type ScalingScaleFilter = 'ALL' | ScaleId;
 export type ScalingExplorerMode = 'atlas' | 'supplementary';
@@ -787,10 +787,10 @@ export class ScalingExplorerModal {
           </div>
           <div class="se-header-right">
             <div class="se-mode-switch" role="tablist" aria-label="Catalog data source">
-              <button type="button" class="se-mode-btn active" role="tab" aria-selected="true" data-se-mode="atlas">
+              <button type="button" class="se-mode-btn active" role="tab" tabindex="0" aria-selected="true" data-se-mode="atlas">
                 <span>901-Object Atlas</span>
               </button>
-              <button type="button" class="se-mode-btn" role="tab" aria-selected="false" data-se-mode="supplementary">
+              <button type="button" class="se-mode-btn" role="tab" tabindex="-1" aria-selected="false" data-se-mode="supplementary">
                 <span>Supplementary Catalogs</span>
                 <span class="se-mode-count mono" data-slot="se-supp-count" hidden>0</span>
               </button>
@@ -852,7 +852,7 @@ export class ScalingExplorerModal {
 
         <div class="se-workspace-row">
           <div class="se-plot-wrap" data-slot="se-plot-wrap">
-            <canvas class="se-canvas" data-slot="se-canvas"></canvas>
+            <canvas role="img" class="se-canvas" data-slot="se-canvas" aria-label="Scaling Explorer se plot"></canvas>
             <div class="se-hover-card" data-slot="se-hover-card" hidden></div>
             <div class="se-supp-empty" data-slot="se-supp-empty" hidden>
               <div class="se-supp-empty-title">No Supplementary Catalogs Attached Yet</div>
@@ -1375,11 +1375,7 @@ export class ScalingExplorerModal {
 
   private syncModeUi(): void {
     const isSupp = this.mode === 'supplementary';
-    this.el.querySelectorAll<HTMLButtonElement>('[data-se-mode]').forEach((btn) => {
-      const active = btn.dataset.seMode === this.mode;
-      btn.classList.toggle('active', active);
-      btn.setAttribute('aria-selected', String(active));
-    });
+    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-se-mode]')), (btn) => btn.dataset.seMode === this.mode);
     this.atlasControlsRowEl.hidden = isSupp;
     this.suiteBarEl.hidden = isSupp;
     this.suppControlsEl.hidden = !isSupp;
@@ -1712,9 +1708,10 @@ export class ScalingExplorerModal {
         const rowsHtml = g.fields
           .map((f) => {
             const valText =
-              f.value !== null && Number.isFinite(f.value)
+              f.str_value ??
+              (f.value !== null && Number.isFinite(f.value)
                 ? formatAxisNumber(f.value)
-                : f.str_value ?? 'N/A';
+                : 'N/A');
             const unitHtml = f.unit ? `<span class="se-dossier-unit">${escapeHtml(f.unit)}</span>` : '';
             return `
               <div class="se-dossier-row" data-tooltip="${escapeHtml(f.description || f.key)}">

@@ -36,16 +36,23 @@ pub const FWHM_TO_SIGMA: f64 = 1.0 / 2.354_820_045_030_949_3;
 pub const KPC_TO_CM: f64 = 3.085_677_581_491_367e21;
 pub const KPC3_TO_CM3: f64 = KPC_TO_CM * KPC_TO_CM * KPC_TO_CM;
 pub const M_P_G: f64 = 1.672_621_923_69e-24;
-pub const MSUN_G: f64 = 1.988_47e33;
+pub const MSUN_G: f64 = crate::cosmology::MSUN_G;
 pub const X_HYDROGEN: f64 = 0.76;
 /// 1 steradian in arcmin^2: `(180 * 60 / pi)^2`.
 pub const ARCMIN2_PER_SR: f64 = 1.181_810_286_004_227e7;
-/// Bremsstrahlung emissivity normalization [erg s^-1 cm^3 K^(1/2) keV^-1] for cosmic H+He plasma.
-const BREMS_PREFACTOR_CGS: f64 = 1.924e-20;
+/// Bremsstrahlung emissivity normalization [erg s^-1 cm^3 K^(1/2) keV^-1] for cosmic H+He plasma
+/// (`X_HYDROGEN = 0.76`, `Y = 0.24`, fully ionized He^2+: `sum(Z_i^2 n_i) / n_H = 1 + Y/X = 1.3158`),
+/// from Rybicki & Lightman (1979) Eq. (5.14b): `1.6544e-20 * 1.3158 = 2.177e-20`.
+const BREMS_PREFACTOR_CGS: f64 = 2.177e-20;
+/// `exp(0.5 keV / (10^6.45 K * k_B))` for soft-band (0.5-2.0 keV) metal-line Boltzmann cutoff.
+const SOFT_LINE_BOLTZ_NORM: f64 = 7.835_907_949_936_925;
+/// `exp(2.0 keV / (10^7.65 K * k_B))` for hard-band (2.0-10.0 keV) metal-line Boltzmann cutoff.
+const HARD_LINE_BOLTZ_NORM: f64 = 1.681_267_814_494_025_2;
 /// Minimum gas temperature [K] for thermal X-ray emission.
 pub const XRAY_T_MIN_K: f64 = 1.0e5;
-/// Minimum gas temperature [K] for Mazzotta+04 spectroscopic-like temperature weighting.
-pub const TSL_T_MIN_K: f64 = 5.0e5;
+/// Minimum gas temperature [K] for Mazzotta et al. (2004) spectroscopic-like temperature weighting
+/// (`T > 0.5 keV = 5.802e6 K`, matching `profiles::MAZZOTTA_MIN_TEMP_K`).
+pub const TSL_T_MIN_K: f64 = 0.5 / K_B_KEV_K;
 
 /// Supported X-ray microcalorimeter and CCD comparison instruments.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -231,7 +238,7 @@ impl XrayLineComplex {
             "ovii" | "o7" => Some(Self::OVII),
             "oviii" | "o8" => Some(Self::OVIII),
             "fexvii" | "fe17" => Some(Self::FeXVII),
-            "fexxv" | "fe25" => Some(Self::FeXXV),
+            "fexxv" | "fe25" | "fek" | "feka" => Some(Self::FeXXV),
             "fexxvi" | "fe26" => Some(Self::FeXXVI),
             _ => None,
         }
@@ -323,6 +330,16 @@ impl XrayLineComplex {
     pub fn total_rel_strength(self) -> f64 {
         self.components().iter().map(|c| c.rel_strength).sum()
     }
+
+    /// Representative [`crate::ionization::IonId`] carrying the emitting element (O or Fe)
+    /// for [`GasSnapshot::tracked_abundance_scale`] lookup.
+    pub const fn tracked_element_ion(self) -> crate::ionization::IonId {
+        match self {
+            Self::OVII => crate::ionization::IonId::OVII,
+            Self::OVIII => crate::ionization::IonId::OVIII,
+            Self::FeXVII | Self::FeXXV | Self::FeXXVI => crate::ionization::IonId::FeXVII,
+        }
+    }
 }
 
 const VOL_KPC3_PER_MSUN_PER_NH: f64 = (MSUN_G * X_HYDROGEN) / (M_P_G * KPC3_TO_CM3);
@@ -339,13 +356,21 @@ pub fn cell_volume_kpc3(snapshot: &GasSnapshot, i: usize) -> f64 {
             return vol_kpc3;
         }
     }
-    let r = (snapshot.hsml_kpc[i] as f64 * 0.5).max(1e-4);
+    let hsml = snapshot.hsml_kpc[i] as f64;
+    let r = if hsml.is_finite() {
+        (hsml * 0.5).max(1e-4)
+    } else {
+        1e-4
+    };
     (4.0 / 3.0) * std::f64::consts::PI * r * r * r
 }
 
 /// Thermal bremsstrahlung free-free Gaunt factor approximation $\bar{g}_{\rm ff}(E, T)$.
 #[inline]
 pub fn brems_gaunt_factor(energy_kev: f64, temp_kev: f64) -> f64 {
+    if !energy_kev.is_finite() || !temp_kev.is_finite() || energy_kev <= 0.0 || temp_kev <= 0.0 {
+        return 1.0;
+    }
     let ratio = (temp_kev / energy_kev.max(1e-4)).clamp(1e-3, 1e3);
     (1.0 * ratio.powf(0.30)).clamp(0.75, 2.5)
 }
@@ -353,7 +378,15 @@ pub fn brems_gaunt_factor(energy_kev: f64, temp_kev: f64) -> f64 {
 /// Differential thermal bremsstrahlung emissivity $\epsilon_{\rm ff}(E)$ [erg s^-1 cm^-3 keV^-1].
 #[inline]
 pub fn bremsstrahlung_emissivity_cgs(ne: f64, nh: f64, temp_k: f64, energy_kev: f64) -> f64 {
-    if temp_k < XRAY_T_MIN_K || ne <= 0.0 || nh <= 0.0 || energy_kev <= 0.0 {
+    if !temp_k.is_finite()
+        || !ne.is_finite()
+        || !nh.is_finite()
+        || !energy_kev.is_finite()
+        || temp_k < XRAY_T_MIN_K
+        || ne <= 0.0
+        || nh <= 0.0
+        || energy_kev <= 0.0
+    {
         return 0.0;
     }
     let t_kev = temp_k * K_B_KEV_K;
@@ -368,7 +401,7 @@ pub fn bremsstrahlung_emissivity_cgs(ne: f64, nh: f64, temp_k: f64, energy_kev: 
 /// Soft X-ray (0.5-2.0 keV) cooling function $\Lambda_{\rm soft}(T, Z)$ [erg cm^3 s^-1].
 #[inline]
 pub fn xray_cooling_soft_cgs(temp_k: f64, z_zsun: f64) -> f64 {
-    if temp_k < XRAY_T_MIN_K {
+    if !temp_k.is_finite() || temp_k < XRAY_T_MIN_K {
         return 0.0;
     }
     let t_kev = temp_k * K_B_KEV_K;
@@ -379,17 +412,24 @@ pub fn xray_cooling_soft_cgs(temp_k: f64, z_zsun: f64) -> f64 {
     let lam_ff = BREMS_PREFACTOR_CGS * temp_k.sqrt().recip() * g_ff * t_kev * (e_lo - e_hi).max(0.0);
 
     let log_t = temp_k.log10();
-    let z = z_zsun.max(0.0);
+    let z = if z_zsun.is_finite() {
+        z_zsun.max(0.0)
+    } else {
+        0.0
+    };
     let d1 = (log_t - 6.45) * (1.0 / 0.42);
     let d2 = (log_t - 7.05) * (1.0 / 0.35);
-    let lam_lines = z * (2.8e-23 * (-0.5 * d1 * d1).exp() + 1.6e-23 * (-0.5 * d2 * d2).exp());
+    let boltz_soft = (e_lo * SOFT_LINE_BOLTZ_NORM).min(1.0);
+    let lam_lines = z
+        * boltz_soft
+        * (2.8e-23 * (-0.5 * d1 * d1).exp() + 1.6e-23 * (-0.5 * d2 * d2).exp());
     lam_ff + lam_lines
 }
 
 /// Hard X-ray (2.0-10.0 keV) cooling function $\Lambda_{\rm hard}(T, Z)$ [erg cm^3 s^-1].
 #[inline]
 pub fn xray_cooling_hard_cgs(temp_k: f64, z_zsun: f64) -> f64 {
-    if temp_k < XRAY_T_MIN_K {
+    if !temp_k.is_finite() || temp_k < XRAY_T_MIN_K {
         return 0.0;
     }
     let t_kev = temp_k * K_B_KEV_K;
@@ -401,9 +441,14 @@ pub fn xray_cooling_hard_cgs(temp_k: f64, z_zsun: f64) -> f64 {
         BREMS_PREFACTOR_CGS * temp_k.sqrt().recip() * g_ff * t_kev * (e_lo - e_hi).max(0.0);
 
     let log_t = temp_k.log10();
-    let z = z_zsun.max(0.0);
+    let z = if z_zsun.is_finite() {
+        z_zsun.max(0.0)
+    } else {
+        0.0
+    };
     let d1 = (log_t - 7.65) * (1.0 / 0.35);
-    let lam_lines = z * 4.5e-24 * (-0.5 * d1 * d1).exp();
+    let boltz_hard = (e_lo * HARD_LINE_BOLTZ_NORM).min(1.0);
+    let lam_lines = z * boltz_hard * 4.5e-24 * (-0.5 * d1 * d1).exp();
     lam_ff + lam_lines
 }
 
@@ -416,7 +461,15 @@ pub fn line_complex_emissivity_cgs(
     temp_k: f64,
     z_zsun: f64,
 ) -> f64 {
-    if temp_k < XRAY_T_MIN_K || ne <= 0.0 || nh <= 0.0 || z_zsun <= 0.0 {
+    if !temp_k.is_finite()
+        || !ne.is_finite()
+        || !nh.is_finite()
+        || !z_zsun.is_finite()
+        || temp_k < XRAY_T_MIN_K
+        || ne <= 0.0
+        || nh <= 0.0
+        || z_zsun <= 0.0
+    {
         return 0.0;
     }
     let log_t = temp_k.log10();
@@ -434,7 +487,11 @@ pub struct XrayBeamCell {
     pub ne_cm3: f64,
     pub nh_cm3: f64,
     pub temp_k: f64,
+    /// Total gas-phase metallicity [Zsun] used for broadband X-ray cooling.
     pub metallicity_zsun: f64,
+    /// Line-emitting element metallicity [Zsun] (total Z scaled by tracked O/Fe abundance when
+    /// available) used for line-complex emission.
+    pub line_metallicity_zsun: f64,
     pub v_los_kms: f64,
     /// Physical gas cell volume within the beam [cm^3].
     pub vol_cm3: f64,
@@ -500,9 +557,35 @@ pub struct XrayMicrocalorimeterSpectrum {
     pub elapsed_ms: f64,
 }
 
+/// Result of cylindrical beam cell extraction, including adaptive aperture metadata.
+#[derive(Debug, Clone)]
+pub struct XrayBeamExtraction {
+    pub cells: Vec<XrayBeamCell>,
+    /// Aperture radius originally requested by the caller [kpc].
+    pub requested_aperture_kpc: f64,
+    /// Effective aperture radius actually used after any sparse-pixel adaptive expansion [kpc].
+    pub effective_aperture_kpc: f64,
+    /// Expansion factor (`effective_aperture_kpc / requested_aperture_kpc`: `1.0`, `2.25`, or `5.0`).
+    pub expansion_factor: f64,
+}
+
 /// Extract all gas cells inside a cylindrical sky beam centered at `(x_kpc, y_kpc)` with radius
 /// `aperture_kpc` under orthonormal projection basis `(right, up, los)`.
-pub fn extract_beam_cells(
+///
+/// - Excludes star-forming eEOS ISM cells (`snapshot.is_eeos_star_forming(i)`).
+/// - Subtracts the halo systemic velocity (`snapshot.bulk_velocity_kms()`) so `v_los_kms` is in
+///   the halo rest frame.
+/// - Drops any cell with non-finite coordinates, velocities, density, temperature, metallicity, or
+///   volume.
+/// - Optionally bounds line-of-sight depth to `|w| <= los_half_depth_kpc` (matching `cast_ray`'s
+///   `2 * half_extent` path) and populates `line_metallicity_zsun` using tracked element
+///   abundances (`GFM_Metals` / EAGLE / FIRE-2 O or Fe) for `line_complex` while keeping total
+///   `metallicity_zsun` intact for broadband soft/hard X-ray cooling.
+/// - Wraps cell displacements using `snapshot.delta_kpc` on periodic boxes.
+/// - Reports the effective aperture radius and expansion factor if sparse-pixel adaptive widening
+///   (`2.25x` or `5.0x`) was triggered.
+#[allow(clippy::too_many_arguments)]
+pub fn extract_beam_cells_with_options(
     snapshot: &GasSnapshot,
     right: [f64; 3],
     up: [f64; 3],
@@ -510,33 +593,93 @@ pub fn extract_beam_cells(
     x_kpc: f64,
     y_kpc: f64,
     aperture_kpc: f64,
-) -> Vec<XrayBeamCell> {
+    los_half_depth_kpc: Option<f64>,
+    line_complex: Option<XrayLineComplex>,
+) -> XrayBeamExtraction {
     let center = snapshot.effective_center_kpc();
-    let r_ap = aperture_kpc.max(1e-3);
+    let v_bulk = snapshot.bulk_velocity_kms();
+    let r_ap = if aperture_kpc.is_finite() {
+        aperture_kpc.max(1e-3)
+    } else {
+        1e-3
+    };
+    let x_beam = if x_kpc.is_finite() { x_kpc } else { 0.0 };
+    let y_beam = if y_kpc.is_finite() { y_kpc } else { 0.0 };
+    let los_limit = los_half_depth_kpc.filter(|d| d.is_finite() && *d > 0.0);
     let r_ap2 = r_ap * r_ap;
 
     let collect_with_radius = |rad2: f64| -> Vec<XrayBeamCell> {
         (0..snapshot.len())
             .into_par_iter()
             .filter_map(|i| {
-                let dx = snapshot.x_kpc[i] as f64 - center[0];
-                let dy = snapshot.y_kpc[i] as f64 - center[1];
-                let dz = snapshot.z_kpc[i] as f64 - center[2];
+                if snapshot.is_eeos_star_forming(i) {
+                    return None;
+                }
+                let [dx, dy, dz] = snapshot.delta_kpc(
+                    [
+                        snapshot.x_kpc[i] as f64,
+                        snapshot.y_kpc[i] as f64,
+                        snapshot.z_kpc[i] as f64,
+                    ],
+                    center,
+                );
                 let u = dx * right[0] + dy * right[1] + dz * right[2];
                 let v = dx * up[0] + dy * up[1] + dz * up[2];
-                let du = u - x_kpc;
-                let dv = v - y_kpc;
+                if !u.is_finite() || !v.is_finite() {
+                    return None;
+                }
+                if let Some(half_depth) = los_limit {
+                    let w = dx * los[0] + dy * los[1] + dz * los[2];
+                    if !w.is_finite() || w.abs() > half_depth {
+                        return None;
+                    }
+                }
+                let du = u - x_beam;
+                let dv = v - y_beam;
                 if du * du + dv * dv <= rad2 {
                     let vx = snapshot.vx_kms[i] as f64;
                     let vy = snapshot.vy_kms[i] as f64;
                     let vz = snapshot.vz_kms[i] as f64;
-                    let v_los = vx * los[0] + vy * los[1] + vz * los[2];
+                    if !vx.is_finite() || !vy.is_finite() || !vz.is_finite() {
+                        return None;
+                    }
+                    let v_los = (vx - v_bulk[0]) * los[0]
+                        + (vy - v_bulk[1]) * los[1]
+                        + (vz - v_bulk[2]) * los[2];
+                    if !v_los.is_finite() {
+                        return None;
+                    }
+                    let ne_cm3 = snapshot.electron_density(i);
+                    let nh_raw = snapshot.nh_cm3[i] as f64;
+                    let temp_raw = snapshot.temp_k[i] as f64;
+                    let z_raw = snapshot.metallicity_zsun[i] as f64;
                     let vol_cm3 = cell_volume_kpc3(snapshot, i) * KPC3_TO_CM3;
+                    if !ne_cm3.is_finite()
+                        || !nh_raw.is_finite()
+                        || !temp_raw.is_finite()
+                        || !z_raw.is_finite()
+                        || !vol_cm3.is_finite()
+                    {
+                        return None;
+                    }
+                    let metallicity_zsun = z_raw.max(0.0);
+                    let mut line_metallicity_zsun = metallicity_zsun;
+                    if let Some(complex) = line_complex {
+                        let scale = snapshot.tracked_abundance_scale(
+                            i,
+                            complex.tracked_element_ion(),
+                            metallicity_zsun,
+                        );
+                        if scale.is_finite() && scale >= 0.0 {
+                            line_metallicity_zsun *= scale;
+                        }
+                    }
                     Some(XrayBeamCell {
-                        ne_cm3: snapshot.electron_density(i),
-                        nh_cm3: (snapshot.nh_cm3[i] as f64).max(0.0),
-                        temp_k: (snapshot.temp_k[i] as f64).max(0.0),
-                        metallicity_zsun: (snapshot.metallicity_zsun[i] as f64).max(0.0),
+                        ne_cm3: ne_cm3.max(0.0),
+                        nh_cm3: nh_raw.max(0.0),
+                        temp_k: temp_raw.max(0.0),
+                        metallicity_zsun,
+                        line_metallicity_zsun,
                         v_los_kms: v_los,
                         vol_cm3,
                     })
@@ -548,14 +691,47 @@ pub fn extract_beam_cells(
     };
 
     let mut cells = collect_with_radius(r_ap2);
+    let mut expansion_factor = 1.0_f64;
     // Adaptive expansion if the user clicks a sparse outer pixel
     if cells.len() < 16 {
-        cells = collect_with_radius((r_ap * 2.25).powi(2));
+        expansion_factor = 2.25;
+        cells = collect_with_radius((r_ap * expansion_factor).powi(2));
     }
     if cells.len() < 8 {
-        cells = collect_with_radius((r_ap * 5.0).powi(2));
+        expansion_factor = 5.0;
+        cells = collect_with_radius((r_ap * expansion_factor).powi(2));
     }
-    cells
+    XrayBeamExtraction {
+        cells,
+        requested_aperture_kpc: r_ap,
+        effective_aperture_kpc: r_ap * expansion_factor,
+        expansion_factor,
+    }
+}
+
+/// Extract all gas cells inside a cylindrical sky beam centered at `(x_kpc, y_kpc)` with radius
+/// `aperture_kpc` under orthonormal projection basis `(right, up, los)`.
+pub fn extract_beam_cells(
+    snapshot: &GasSnapshot,
+    right: [f64; 3],
+    up: [f64; 3],
+    los: [f64; 3],
+    x_kpc: f64,
+    y_kpc: f64,
+    aperture_kpc: f64,
+) -> Vec<XrayBeamCell> {
+    extract_beam_cells_with_options(
+        snapshot,
+        right,
+        up,
+        los,
+        x_kpc,
+        y_kpc,
+        aperture_kpc,
+        None,
+        None,
+    )
+    .cells
 }
 
 /// Accumulate `amp * exp(-inv_2s2 * ((e_min + j * de) - mu)^2)` for `j in j0..=j1` on a uniform grid
@@ -637,7 +813,11 @@ pub fn synthesize_xray_microcalorimeter(
     cfg: &XraySynthesisConfig,
 ) -> XrayMicrocalorimeterSpectrum {
     let t0 = Instant::now();
-    let z = cfg.redshift.max(0.0);
+    let z = if cfg.redshift.is_finite() {
+        cfg.redshift.max(0.0)
+    } else {
+        0.0
+    };
     let inv_1pz = 1.0 / (1.0 + z);
     let complex = cfg.line_complex;
     let instrument = cfg.instrument;
@@ -660,7 +840,7 @@ pub fn synthesize_xray_microcalorimeter(
     let half_margin = (0.012 * e0_obs)
         .max(4.5 * sigma_lsf)
         .max(0.008 * e0_obs + 2.5 * sigma_lsf);
-    let e_min = (e_comp_min - half_margin).max(0.05);
+    let e_min = (e_comp_min - half_margin).max(1e-3);
     let e_max = e_comp_max + half_margin;
     let de = (e_max - e_min) / ((n_bins - 1) as f64);
     let energy_kev: Vec<f64> = (0..n_bins).map(|j| e_min + (j as f64) * de).collect();
@@ -770,7 +950,14 @@ pub fn synthesize_xray_microcalorimeter(
         .par_iter()
         .fold(init_acc, |mut a, cell| {
             let t_k = cell.temp_k;
-            if t_k < XRAY_T_MIN_K || cell.ne_cm3 <= 0.0 || cell.nh_cm3 <= 0.0 || cell.vol_cm3 <= 0.0
+            if !t_k.is_finite()
+                || !cell.ne_cm3.is_finite()
+                || !cell.nh_cm3.is_finite()
+                || !cell.vol_cm3.is_finite()
+                || t_k < XRAY_T_MIN_K
+                || cell.ne_cm3 <= 0.0
+                || cell.nh_cm3 <= 0.0
+                || cell.vol_cm3 <= 0.0
             {
                 return a;
             }
@@ -780,7 +967,14 @@ pub fn synthesize_xray_microcalorimeter(
             let t_pow = t_kev.powf(0.30);
             let log_t = t_k.log10();
             let ne_nh_v = cell.ne_cm3 * cell.nh_cm3 * cell.vol_cm3;
-            let z_met = cell.metallicity_zsun.max(0.0);
+            if !ne_nh_v.is_finite() {
+                return a;
+            }
+            let z_met = if cell.metallicity_zsun.is_finite() {
+                cell.metallicity_zsun.max(0.0)
+            } else {
+                0.0
+            };
 
             // Fused soft (0.5-2 keV) and hard (2-10 keV) cooling sharing inv_sqrt_t, t_pow, log_t,
             // and deriving exp(-2/t_kev) = exp(-0.5/t_kev)^4 and exp(-10/t_kev) = exp(-2/t_kev)^5.
@@ -797,13 +991,16 @@ pub fn synthesize_xray_microcalorimeter(
             let d_s1 = (log_t - 6.45) * (1.0 / 0.42);
             let d_s2 = (log_t - 7.05) * (1.0 / 0.35);
             let d_h1 = (log_t - 7.65) * (1.0 / 0.35);
-            let lam_lines_soft =
-                z_met * (2.8e-23 * (-0.5 * d_s1 * d_s1).exp() + 1.6e-23 * (-0.5 * d_s2 * d_s2).exp());
-            let lam_lines_hard = z_met * 4.5e-24 * (-0.5 * d_h1 * d_h1).exp();
+            let boltz_soft = (e_05 * SOFT_LINE_BOLTZ_NORM).min(1.0);
+            let boltz_hard = (e_20 * HARD_LINE_BOLTZ_NORM).min(1.0);
+            let lam_lines_soft = z_met
+                * boltz_soft
+                * (2.8e-23 * (-0.5 * d_s1 * d_s1).exp() + 1.6e-23 * (-0.5 * d_s2 * d_s2).exp());
+            let lam_lines_hard = z_met * boltz_hard * 4.5e-24 * (-0.5 * d_h1 * d_h1).exp();
             a.lx_soft += ne_nh_v * (lam_ff_soft + lam_lines_soft);
             a.lx_hard += ne_nh_v * (lam_ff_hard + lam_lines_hard);
 
-            // Mazzotta+04 T_sl (hot X-ray plasma T > 5e5 K): T^(-0.75) = inv_sqrt_t * sqrt(inv_sqrt_t)
+            // Mazzotta+04 T_sl (hot X-ray plasma T >= 0.5 keV): T^(-0.75) = inv_sqrt_t * sqrt(inv_sqrt_t)
             if t_k >= TSL_T_MIN_K {
                 let w_sl = ne_nh_v * (inv_sqrt_t * inv_sqrt_t.sqrt());
                 a.tsl_num += w_sl * t_kev;
@@ -834,16 +1031,21 @@ pub fn synthesize_xray_microcalorimeter(
                 }
             }
 
-            // Line complex emission (reusing log_t and ne_nh_v)
-            if cell.metallicity_zsun <= 0.0 {
+            // Line complex emission (reusing log_t and ne_nh_v; uses element-scaled line metallicity)
+            let z_line = if cell.line_metallicity_zsun.is_finite() {
+                cell.line_metallicity_zsun.max(0.0)
+            } else {
+                0.0
+            };
+            if z_line <= 0.0 || !cell.v_los_kms.is_finite() {
                 return a;
             }
             let dt = (log_t - peak_log_t) * inv_sigma_log_t;
             if dt.abs() > 6.5 {
                 return a;
             }
-            let l_line = ne_nh_v * cell.metallicity_zsun * peak_lambda_cgs * (-0.5 * dt * dt).exp();
-            if l_line <= 0.0 {
+            let l_line = ne_nh_v * z_line * peak_lambda_cgs * (-0.5 * dt * dt).exp();
+            if !l_line.is_finite() || l_line <= 0.0 {
                 return a;
             }
 
@@ -1334,6 +1536,7 @@ mod tests {
                     nh_cm3: 0.010,
                     temp_k,
                     metallicity_zsun: 0.5,
+                    line_metallicity_zsun: 0.5,
                     v_los_kms: v_los,
                     vol_cm3: 1.0e64,
                 }
@@ -1441,6 +1644,7 @@ mod tests {
                 ne_cm3: 1.5e-3,
                 nh_cm3: 1.2e-3,
                 metallicity_zsun: 0.3,
+                line_metallicity_zsun: 0.3,
                 v_los_kms: -45.0,
                 vol_cm3: 1.0e66,
             },
@@ -1449,6 +1653,7 @@ mod tests {
                 ne_cm3: 3.0e-3,
                 nh_cm3: 2.5e-3,
                 metallicity_zsun: 0.8,
+                line_metallicity_zsun: 0.8,
                 v_los_kms: 110.0,
                 vol_cm3: 2.0e66,
             },
@@ -1457,6 +1662,7 @@ mod tests {
                 ne_cm3: 8.0e-4,
                 nh_cm3: 7.0e-4,
                 metallicity_zsun: 0.5,
+                line_metallicity_zsun: 0.5,
                 v_los_kms: 15.0,
                 vol_cm3: 5.0e65,
             },
@@ -1508,6 +1714,7 @@ mod tests {
             ne_cm3: 2.0e-3,
             nh_cm3: 1.7e-3,
             metallicity_zsun: 0.6,
+            line_metallicity_zsun: 0.6,
             v_los_kms: 45.0,
             vol_cm3: 1.0e66,
         }];
@@ -1565,6 +1772,7 @@ mod tests {
                 ne_cm3: 4.0e-4,
                 nh_cm3: 3.3e-4,
                 metallicity_zsun: 0.25,
+                line_metallicity_zsun: 0.25,
                 v_los_kms: -60.0,
                 vol_cm3: 1.5e65,
             },
@@ -1573,6 +1781,7 @@ mod tests {
                 ne_cm3: 1.8e-3,
                 nh_cm3: 1.5e-3,
                 metallicity_zsun: 0.6,
+                line_metallicity_zsun: 0.6,
                 v_los_kms: 35.0,
                 vol_cm3: 2.0e66,
             },
@@ -1581,6 +1790,7 @@ mod tests {
                 ne_cm3: 3.2e-3,
                 nh_cm3: 2.7e-3,
                 metallicity_zsun: 0.85,
+                line_metallicity_zsun: 0.85,
                 v_los_kms: 145.0,
                 vol_cm3: 3.0e66,
             },
@@ -1589,6 +1799,7 @@ mod tests {
                 ne_cm3: 9.0e-4,
                 nh_cm3: 7.5e-4,
                 metallicity_zsun: 0.4,
+                line_metallicity_zsun: 0.4,
                 v_los_kms: -120.0,
                 vol_cm3: 8.0e65,
             },
@@ -1663,23 +1874,26 @@ mod tests {
         for &(t_k, z_met) in &[(1.5e6, 0.3), (8.0e6, 0.8), (4.5e7, 0.5), (1.2e8, 1.0)] {
             let t_kev = t_k * K_B_KEV_K;
             let log_t = t_k.log10();
+            let boltz_soft = ((-0.5 / t_kev).exp() * SOFT_LINE_BOLTZ_NORM).min(1.0);
             let soft_ref = BREMS_PREFACTOR_CGS
                 * t_k.sqrt().recip()
                 * brems_gaunt_factor(1.0, t_kev)
                 * t_kev
                 * ((-0.5 / t_kev).exp() - (-2.0 / t_kev).exp()).max(0.0)
                 + z_met
+                    * boltz_soft
                     * (2.8e-23 * (-0.5 * ((log_t - 6.45) / 0.42).powi(2)).exp()
                         + 1.6e-23 * (-0.5 * ((log_t - 7.05) / 0.35).powi(2)).exp());
             let soft_opt = xray_cooling_soft_cgs(t_k, z_met);
             assert!((soft_opt - soft_ref).abs() / soft_ref <= 1e-12);
 
+            let boltz_hard = ((-2.0 / t_kev).exp() * HARD_LINE_BOLTZ_NORM).min(1.0);
             let hard_ref = BREMS_PREFACTOR_CGS
                 * t_k.sqrt().recip()
                 * brems_gaunt_factor(4.5, t_kev)
                 * t_kev
                 * ((-2.0 / t_kev).exp() - (-10.0 / t_kev).exp()).max(0.0)
-                + z_met * 4.5e-24 * (-0.5 * ((log_t - 7.65) / 0.35).powi(2)).exp();
+                + z_met * boltz_hard * 4.5e-24 * (-0.5 * ((log_t - 7.65) / 0.35).powi(2)).exp();
             let hard_opt = xray_cooling_hard_cgs(t_k, z_met);
             assert!((hard_opt - hard_ref).abs() / hard_ref <= 1e-12);
         }
@@ -1693,6 +1907,7 @@ mod tests {
                     nh_cm3: 4.3e-3 * (1.0 + 0.2 * phase * phase),
                     temp_k: 4.0e7 * (1.0 + 0.1 * phase),
                     metallicity_zsun: 0.45,
+                    line_metallicity_zsun: 0.45,
                     v_los_kms: 180.0 + 210.0 * phase,
                     vol_cm3: 1.0e66,
                 }
@@ -1794,6 +2009,7 @@ mod tests {
                     nh_cm3: 2.6e-3 * (1.0 + 0.4 * frac),
                     temp_k: 2.5e7 * (0.7 + 0.6 * frac),
                     metallicity_zsun: 0.45 + 0.25 * frac,
+                    line_metallicity_zsun: 0.45 + 0.25 * frac,
                     v_los_kms: 185.0 + 140.0 * ((i as f64 * 0.9).sin()),
                     vol_cm3: 2.0e64 * (1.0 + 0.2 * frac),
                 }
@@ -1844,5 +2060,562 @@ mod tests {
         // Verify kinematic recovery agrees tightly with true beam bulk velocity and turbulence
         assert!((spec.recovered_v_bulk_kms - spec.true_v_bulk_kms).abs() < 5.0);
         assert!((spec.recovered_sigma_turb_kms - spec.true_sigma_turb_kms).abs() < 15.0);
+    }
+
+    #[test]
+    fn test_r20_cooling_boltzmann_suppression_and_brems_prefactor() {
+        // 1. Soft X-ray (0.5-2 keV) cooling must be strongly suppressed for warm 1e5-3.16e5 K gas
+        // where kT <= 27 eV << 0.5 keV (0.5/kT >= 18.3).
+        let peak_soft = xray_cooling_soft_cgs(10.0_f64.powf(6.45), 1.0);
+        let warm_3e5_soft = xray_cooling_soft_cgs(10.0_f64.powf(5.5), 1.0);
+        let warm_1e5_soft = xray_cooling_soft_cgs(1.0e5, 1.0);
+        assert!(peak_soft > 2.0e-23, "peak soft cooling = {peak_soft:e}");
+        assert!(
+            warm_3e5_soft < 1.0e-6 * peak_soft,
+            "3.16e5 K soft cooling must be suppressed << peak: got {warm_3e5_soft:e} vs {peak_soft:e}"
+        );
+        assert!(
+            warm_1e5_soft < 1.0e-20 * peak_soft,
+            "1e5 K soft cooling must be negligible: got {warm_1e5_soft:e}"
+        );
+
+        // 2. Hard X-ray (2-10 keV) cooling must be strongly suppressed at T = 1e6 K (kT = 86 eV << 2 keV).
+        let peak_hard = xray_cooling_hard_cgs(10.0_f64.powf(7.65), 1.0);
+        let cool_1e6_hard = xray_cooling_hard_cgs(1.0e6, 1.0);
+        assert!(peak_hard > 4.0e-24, "peak hard cooling = {peak_hard:e}");
+        assert!(
+            cool_1e6_hard < 1.0e-10 * peak_hard,
+            "1e6 K hard cooling must be suppressed << peak: got {cool_1e6_hard:e} vs {peak_hard:e}"
+        );
+
+        // 3. Cosmic H+He bremsstrahlung normalization matches Rybicki & Lightman Eq. (5.14b)
+        // for X_H = 0.76, Y = 0.24: sum(Z_i^2 n_i)/n_H = 1 + Y/X = 1.3158 -> 2.177e-20.
+        let rl_pure_h = 1.6544e-20_f64;
+        let rl_cosmic = rl_pure_h * (1.0 + (1.0 - X_HYDROGEN) / X_HYDROGEN);
+        let rel_diff = (BREMS_PREFACTOR_CGS - rl_cosmic).abs() / rl_cosmic;
+        assert!(
+            rel_diff < 1e-3,
+            "BREMS_PREFACTOR_CGS ({BREMS_PREFACTOR_CGS:e}) should match Rybicki & Lightman cosmic H+He ({rl_cosmic:e}), diff={rel_diff:e}"
+        );
+
+        // 4. TSL_T_MIN_K matches Mazzotta+04 0.5 keV validity threshold (~5.802e6 K).
+        let tsl_min_kev = TSL_T_MIN_K * K_B_KEV_K;
+        assert!((tsl_min_kev - 0.5).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_r20_non_finite_inputs_do_not_poison_outputs() {
+        // Standalone helpers must return finite 0.0 (or 1.0 for Gaunt) on NaN / Inf.
+        for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(bremsstrahlung_emissivity_cgs(bad, 1e-3, 1e7, 1.0), 0.0);
+            assert_eq!(bremsstrahlung_emissivity_cgs(1e-3, bad, 1e7, 1.0), 0.0);
+            assert_eq!(bremsstrahlung_emissivity_cgs(1e-3, 1e-3, bad, 1.0), 0.0);
+            assert_eq!(bremsstrahlung_emissivity_cgs(1e-3, 1e-3, 1e7, bad), 0.0);
+            assert_eq!(xray_cooling_soft_cgs(bad, 1.0), 0.0);
+            assert_eq!(xray_cooling_hard_cgs(bad, 1.0), 0.0);
+            assert!(xray_cooling_soft_cgs(1e7, bad).is_finite());
+            assert!(xray_cooling_hard_cgs(4e7, bad).is_finite());
+            assert_eq!(
+                line_complex_emissivity_cgs(XrayLineComplex::FeXXV, bad, 1e-3, 4e7, 1.0),
+                0.0
+            );
+            assert_eq!(
+                line_complex_emissivity_cgs(XrayLineComplex::FeXXV, 1e-3, 1e-3, bad, 1.0),
+                0.0
+            );
+            assert_eq!(
+                line_complex_emissivity_cgs(XrayLineComplex::FeXXV, 1e-3, 1e-3, 4e7, bad),
+                0.0
+            );
+            assert!(brems_gaunt_factor(bad, 1.0).is_finite());
+            assert!(brems_gaunt_factor(1.0, bad).is_finite());
+        }
+
+        // cell_volume_kpc3 hsml_kpc fallback with valid and non-finite hsml.
+        let mut snap = GasSnapshot::generate_synthetic_icm(32, 99);
+        snap.mass_msun[0] = 0.0;
+        snap.hsml_kpc[0] = 4.0;
+        let expected_v = (4.0 / 3.0) * std::f64::consts::PI * 2.0_f64.powi(3);
+        assert!((cell_volume_kpc3(&snap, 0) - expected_v).abs() < 1e-9);
+        snap.mass_msun[1] = 0.0;
+        snap.hsml_kpc[1] = f32::INFINITY;
+        let v_inf = cell_volume_kpc3(&snap, 1);
+        assert!(v_inf.is_finite() && v_inf > 0.0);
+        snap.mass_msun[2] = 0.0;
+        snap.hsml_kpc[2] = f32::NAN;
+        let v_nan = cell_volume_kpc3(&snap, 2);
+        assert!(v_nan.is_finite() && v_nan > 0.0);
+
+        // Poison snapshot cells with NaN/Inf velocities and thermo fields; extract_beam_cells must drop them.
+        snap.vx_kms[3] = f32::NAN;
+        snap.vy_kms[4] = f32::INFINITY;
+        snap.temp_k[5] = f32::NAN;
+        snap.nh_cm3[6] = f32::INFINITY;
+        snap.metallicity_zsun[7] = f32::NAN;
+        let extracted = extract_beam_cells(
+            &snap,
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            0.0,
+            0.0,
+            500.0,
+        );
+        assert!(!extracted.is_empty());
+        for c in &extracted {
+            assert!(c.ne_cm3.is_finite());
+            assert!(c.nh_cm3.is_finite());
+            assert!(c.temp_k.is_finite());
+            assert!(c.metallicity_zsun.is_finite());
+            assert!(c.v_los_kms.is_finite());
+            assert!(c.vol_cm3.is_finite());
+        }
+
+        // Direct synthesis with poisoned XrayBeamCell entries alongside valid cells must stay finite.
+        let mut cells = synthetic_turbulent_beam(128, 120.0, 180.0, 4.0);
+        cells.push(XrayBeamCell {
+            ne_cm3: f64::NAN,
+            nh_cm3: 1e-3,
+            temp_k: 4e7,
+            metallicity_zsun: 0.5,
+            line_metallicity_zsun: 0.5,
+            v_los_kms: 0.0,
+            vol_cm3: 1e65,
+        });
+        cells.push(XrayBeamCell {
+            ne_cm3: 1e-3,
+            nh_cm3: 1e-3,
+            temp_k: f64::INFINITY,
+            metallicity_zsun: 0.5,
+            line_metallicity_zsun: 0.5,
+            v_los_kms: 0.0,
+            vol_cm3: 1e65,
+        });
+        cells.push(XrayBeamCell {
+            ne_cm3: 1e-3,
+            nh_cm3: 1e-3,
+            temp_k: 4e7,
+            metallicity_zsun: f64::INFINITY,
+            line_metallicity_zsun: f64::INFINITY,
+            v_los_kms: f64::NAN,
+            vol_cm3: 1e65,
+        });
+        let spec = synthesize_xray_microcalorimeter(&cells, &XraySynthesisConfig::default());
+        assert!(spec.flux.iter().all(|v| v.is_finite()));
+        assert!(spec.intrinsic_flux.iter().all(|v| v.is_finite()));
+        assert!(spec.continuum.iter().all(|v| v.is_finite()));
+        assert!(spec.recovered_v_bulk_kms.is_finite());
+        assert!(spec.recovered_sigma_turb_kms.is_finite());
+        assert!(spec.true_v_bulk_kms.is_finite());
+        assert!(spec.true_sigma_turb_kms.is_finite());
+        assert!(spec.t_sl_kev.is_finite());
+        assert!(spec.t_mw_kev.is_finite());
+        assert!(spec.lx_soft_erg_s.is_finite());
+        assert!(spec.lx_hard_erg_s.is_finite());
+    }
+
+    #[test]
+    fn test_r20_eeos_exclusion_bulk_vel_los_bound_and_adaptive_aperture() {
+        let mut snap = GasSnapshot::generate_synthetic_icm(64, 77);
+        snap.meta.format = crate::snapshot::SimFormat::ArepoTng;
+        snap.meta.vsys_kms = Some([0.0, 0.0, 2500.0]);
+        snap.sfr_msun_yr = vec![0.0_f32; snap.len()];
+        // Place 20 cells near origin with v_z = 2650 km/s (so halo-frame v_los = +150 km/s).
+        for i in 0..20 {
+            snap.x_kpc[i] = (i as f32) * 0.4;
+            snap.y_kpc[i] = 0.0;
+            snap.z_kpc[i] = (i as f32) * 2.0;
+            snap.vx_kms[i] = 0.0;
+            snap.vy_kms[i] = 0.0;
+            snap.vz_kms[i] = 2650.0;
+            snap.nh_cm3[i] = 1e-3;
+            snap.temp_k[i] = 4.0e7;
+            snap.metallicity_zsun[i] = 0.5;
+        }
+        // Mark cell 0 as eEOS star-forming (high nh + SFR > 0) — must be excluded.
+        snap.nh_cm3[0] = 0.5;
+        snap.sfr_msun_yr[0] = 1.0;
+        assert!(snap.is_eeos_star_forming(0));
+
+        // Place cell 19 far along LOS (z = 500 kpc) — excluded when los_half_depth_kpc = 100.
+        snap.z_kpc[19] = 500.0;
+
+        // Move remaining cells far away in sky plane so we can test adaptive aperture expansion.
+        for i in 20..snap.len() {
+            snap.x_kpc[i] = 5000.0;
+            snap.y_kpc[i] = 5000.0;
+        }
+
+        let ext = extract_beam_cells_with_options(
+            &snap,
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            0.0,
+            0.0,
+            10.0,
+            Some(100.0),
+            Some(XrayLineComplex::FeXXV),
+        );
+        // 18 valid cells (cells 1..=18), so >= 16 -> no expansion needed.
+        assert_eq!(ext.cells.len(), 18);
+        assert!((ext.expansion_factor - 1.0).abs() < 1e-9);
+        assert!((ext.effective_aperture_kpc - 10.0).abs() < 1e-9);
+        assert!((ext.requested_aperture_kpc - 10.0).abs() < 1e-9);
+        // Systemic velocity (2500 km/s) subtracted -> v_los == +150 km/s.
+        for c in &ext.cells {
+            assert!((c.v_los_kms - 150.0).abs() < 1e-4, "got v_los={}", c.v_los_kms);
+        }
+
+        // With a tiny requested aperture (1.0 kpc, only 2 cells inside), adaptive expansion triggers!
+        let ext_sparse = extract_beam_cells_with_options(
+            &snap,
+            [1.0, 0.0, 0.0],
+            [0.0, 1.0, 0.0],
+            [0.0, 0.0, 1.0],
+            0.0,
+            0.0,
+            1.0,
+            Some(100.0),
+            None,
+        );
+        assert!(
+            ext_sparse.expansion_factor > 1.5,
+            "expected adaptive expansion > 1.5, got {}",
+            ext_sparse.expansion_factor
+        );
+        assert!(
+            (ext_sparse.effective_aperture_kpc
+                - ext_sparse.requested_aperture_kpc * ext_sparse.expansion_factor)
+                .abs()
+                < 1e-9
+        );
+    }
+
+    #[test]
+    fn test_r20_parsers_all_complexes_empty_and_high_z_broad_lsf() {
+        // 1. Instrument & line complex parser coverage
+        assert_eq!(XrayInstrument::from_name("xrism"), Some(XrayInstrument::XrismResolve));
+        assert_eq!(XrayInstrument::from_name("XRISM-Resolve"), Some(XrayInstrument::XrismResolve));
+        assert_eq!(XrayInstrument::from_name("x-ifu"), Some(XrayInstrument::AthenaXifu));
+        assert_eq!(XrayInstrument::from_name("lem"), Some(XrayInstrument::Lem));
+        assert_eq!(XrayInstrument::from_name("eROSITA"), Some(XrayInstrument::Erosita));
+        assert_eq!(XrayInstrument::from_name("Chandra ACIS"), Some(XrayInstrument::ChandraAcis));
+        assert_eq!(XrayInstrument::from_name("unknown_inst"), None);
+
+        assert_eq!(XrayLineComplex::from_name("O VII"), Some(XrayLineComplex::OVII));
+        assert_eq!(XrayLineComplex::from_name("o8"), Some(XrayLineComplex::OVIII));
+        assert_eq!(XrayLineComplex::from_name("Fe-XVII"), Some(XrayLineComplex::FeXVII));
+        assert_eq!(XrayLineComplex::from_name("fe25"), Some(XrayLineComplex::FeXXV));
+        assert_eq!(XrayLineComplex::from_name("fe_k"), Some(XrayLineComplex::FeXXV));
+        assert_eq!(XrayLineComplex::from_name("Fe XXVI"), Some(XrayLineComplex::FeXXVI));
+        assert_eq!(XrayLineComplex::from_name("NeX"), None);
+
+        // 2. Empty beam returns clean finite zeros
+        let empty = synthesize_xray_microcalorimeter(&[], &XraySynthesisConfig::default());
+        assert_eq!(empty.beam_cells, 0);
+        assert_eq!(empty.flux.len(), 640);
+        assert!(empty.flux.iter().all(|&v| v == 0.0));
+        assert_eq!(empty.recovered_v_bulk_kms, 0.0);
+        assert_eq!(empty.t_sl_kev, 0.0);
+
+        // 3. All 5 complexes synthesize cleanly and recover bulk velocity accurately
+        let complex_temps_kev = [
+            (XrayLineComplex::OVII, 0.17),
+            (XrayLineComplex::OVIII, 0.27),
+            (XrayLineComplex::FeXVII, 0.43),
+            (XrayLineComplex::FeXXV, 3.5),
+            (XrayLineComplex::FeXXVI, 6.5),
+        ];
+        for (complex, t_kev) in complex_temps_kev {
+            let cells = synthetic_turbulent_beam(1_000, -140.0, 160.0, t_kev);
+            let spec = synthesize_xray_microcalorimeter(
+                &cells,
+                &XraySynthesisConfig {
+                    instrument: XrayInstrument::AthenaXifu,
+                    line_complex: complex,
+                    redshift: 0.02,
+                    num_bins: 512,
+                },
+            );
+            assert!(
+                (spec.recovered_v_bulk_kms - spec.true_v_bulk_kms).abs() < 15.0,
+                "{}: recovered v_bulk {} vs true {}",
+                complex.id(),
+                spec.recovered_v_bulk_kms,
+                spec.true_v_bulk_kms
+            );
+            assert!(
+                (spec.recovered_sigma_turb_kms - spec.true_sigma_turb_kms).abs() < 35.0,
+                "{}: recovered sigma_turb {} vs true {}",
+                complex.id(),
+                spec.recovered_sigma_turb_kms,
+                spec.true_sigma_turb_kms
+            );
+        }
+
+        // 4. Broad-LSF CCD (eROSITA, Chandra ACIS) still recovers bulk velocity centroid accurately
+        let hot_cells = synthetic_turbulent_beam(1_500, 260.0, 200.0, 4.0);
+        for inst in [XrayInstrument::Erosita, XrayInstrument::ChandraAcis] {
+            let spec = synthesize_xray_microcalorimeter(
+                &hot_cells,
+                &XraySynthesisConfig {
+                    instrument: inst,
+                    line_complex: XrayLineComplex::FeXXV,
+                    redshift: 0.0,
+                    num_bins: 512,
+                },
+            );
+            assert!(
+                (spec.recovered_v_bulk_kms - spec.true_v_bulk_kms).abs() < 30.0,
+                "{}: broad-LSF v_bulk error too large: got {} vs {}",
+                inst.label(),
+                spec.recovered_v_bulk_kms,
+                spec.true_v_bulk_kms
+            );
+        }
+
+        // 5. High-z broad-LSF grid does not hard-clip e_min at 0.05 keV
+        let ovii_cells = synthetic_turbulent_beam(200, 0.0, 100.0, 0.2);
+        let high_z = synthesize_xray_microcalorimeter(
+            &ovii_cells,
+            &XraySynthesisConfig {
+                instrument: XrayInstrument::ChandraAcis,
+                line_complex: XrayLineComplex::OVII,
+                redshift: 1.6,
+                num_bins: 256,
+            },
+        );
+        assert!(
+            high_z.energy_kev[0] < 0.05,
+            "high-z Chandra+OVII e_min should extend below 0.05 keV, got {}",
+            high_z.energy_kev[0]
+        );
+        assert!(high_z.flux.iter().all(|v| v.is_finite() && *v >= 0.0));
+    }
+
+    #[test]
+    fn tracked_element_abundances_do_not_corrupt_broadband_lx_and_line_tracks_element() {
+        let mut snap = GasSnapshot::generate_synthetic_icm(64, 30);
+        let n = snap.len();
+        for i in 0..n {
+            snap.x_kpc[i] = ((i % 4) as f32 - 1.5) * 2.0;
+            snap.y_kpc[i] = (((i / 4) % 4) as f32 - 1.5) * 2.0;
+            snap.z_kpc[i] = ((i / 16) as f32 - 1.5) * 5.0;
+            snap.nh_cm3[i] = 2.0e-3;
+            snap.ne_cm3[i] = 2.32e-3;
+            snap.temp_k[i] = 3.5e7; // ~3 keV: both soft and hard bands active
+            snap.metallicity_zsun[i] = 0.5;
+            snap.sfr_msun_yr[i] = 0.0;
+        }
+
+        // Solar reference snapshot (no tracked element_abundances)
+        let (r, u, l) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+        let ext_solar_o = extract_beam_cells_with_options(
+            &snap,
+            r,
+            u,
+            l,
+            0.0,
+            0.0,
+            25.0,
+            None,
+            Some(XrayLineComplex::OVII),
+        );
+        let spec_solar_o = synthesize_xray_microcalorimeter(
+            &ext_solar_o.cells,
+            &XraySynthesisConfig {
+                instrument: XrayInstrument::XrismResolve,
+                line_complex: XrayLineComplex::OVII,
+                redshift: 0.0,
+                num_bins: 256,
+            },
+        );
+        let ext_solar_fe = extract_beam_cells_with_options(
+            &snap,
+            r,
+            u,
+            l,
+            0.0,
+            0.0,
+            25.0,
+            None,
+            Some(XrayLineComplex::FeXXV),
+        );
+        let spec_solar_fe = synthesize_xray_microcalorimeter(
+            &ext_solar_fe.cells,
+            &XraySynthesisConfig {
+                instrument: XrayInstrument::XrismResolve,
+                line_complex: XrayLineComplex::FeXXV,
+                redshift: 0.0,
+                num_bins: 256,
+            },
+        );
+
+        // Non-solar [O/Fe] != 0: 4x oxygen, 0.2x iron, same total Z = 0.5 Zsun
+        let mut snap_ns = snap.clone();
+        let o_spec = crate::ionization::IonId::OVII.spec();
+        let fe_spec = crate::ionization::IonId::FeXVII.spec();
+        let solar_o_at_05 = (0.5 * o_spec.solar_abundance * 0.76 * (o_spec.mass_amu / 1.00794)) as f32;
+        let solar_fe_at_05 = (0.5 * fe_spec.solar_abundance * 0.76 * (fe_spec.mass_amu / 1.00794)) as f32;
+        snap_ns.element_abundances = Some(crate::snapshot::ElementAbundances {
+            c_frac: vec![0.001; n],
+            n_frac: vec![0.0004; n],
+            o_frac: vec![solar_o_at_05 * 4.0; n],
+            ne_frac: vec![0.0006; n],
+            mg_frac: vec![0.0003; n],
+            si_frac: vec![0.0003; n],
+            fe_frac: vec![solar_fe_at_05 * 0.2; n],
+            h_frac: vec![0.76; n],
+        });
+
+        let ext_ns_o = extract_beam_cells_with_options(
+            &snap_ns,
+            r,
+            u,
+            l,
+            0.0,
+            0.0,
+            25.0,
+            None,
+            Some(XrayLineComplex::OVII),
+        );
+        let spec_ns_o = synthesize_xray_microcalorimeter(
+            &ext_ns_o.cells,
+            &XraySynthesisConfig {
+                instrument: XrayInstrument::XrismResolve,
+                line_complex: XrayLineComplex::OVII,
+                redshift: 0.0,
+                num_bins: 256,
+            },
+        );
+        let ext_ns_fe = extract_beam_cells_with_options(
+            &snap_ns,
+            r,
+            u,
+            l,
+            0.0,
+            0.0,
+            25.0,
+            None,
+            Some(XrayLineComplex::FeXXV),
+        );
+        let spec_ns_fe = synthesize_xray_microcalorimeter(
+            &ext_ns_fe.cells,
+            &XraySynthesisConfig {
+                instrument: XrayInstrument::XrismResolve,
+                line_complex: XrayLineComplex::FeXXV,
+                redshift: 0.0,
+                num_bins: 256,
+            },
+        );
+
+        // 1. Broadband lx_soft and lx_hard must remain invariant across OVII vs FeXXV and match total Z
+        assert!(
+            (spec_ns_o.lx_soft_erg_s - spec_ns_fe.lx_soft_erg_s).abs()
+                <= 1e-12 * spec_ns_o.lx_soft_erg_s
+        );
+        assert!(
+            (spec_ns_o.lx_hard_erg_s - spec_ns_fe.lx_hard_erg_s).abs()
+                <= 1e-12 * spec_ns_o.lx_hard_erg_s
+        );
+        assert!(
+            (spec_ns_o.lx_soft_erg_s - spec_solar_o.lx_soft_erg_s).abs()
+                <= 1e-12 * spec_solar_o.lx_soft_erg_s
+        );
+        assert!(
+            (spec_ns_fe.lx_hard_erg_s - spec_solar_fe.lx_hard_erg_s).abs()
+                <= 1e-12 * spec_solar_fe.lx_hard_erg_s
+        );
+
+        // 2. Line-only emission (flux - continuum) must track O (~4x) and Fe (~0.2x)
+        let line_int = |s: &XrayMicrocalorimeterSpectrum| -> f64 {
+            s.flux
+                .iter()
+                .zip(&s.continuum)
+                .map(|(f, c)| (f - c).max(0.0))
+                .sum()
+        };
+        let o_ratio = line_int(&spec_ns_o) / line_int(&spec_solar_o);
+        let fe_ratio = line_int(&spec_ns_fe) / line_int(&spec_solar_fe);
+        assert!(
+            (o_ratio - 4.0).abs() < 0.05,
+            "OVII line flux should scale ~4x with O abundance, got {o_ratio}"
+        );
+        assert!(
+            (fe_ratio - 0.2).abs() < 0.01,
+            "FeXXV line flux should scale ~0.2x with Fe abundance, got {fe_ratio}"
+        );
+    }
+
+    #[test]
+    fn extract_beam_cells_wraps_periodic_box_seam() {
+        let box_l = 100.0_f64;
+        let build = |center: [f64; 3]| {
+            let mut snap = GasSnapshot::generate_synthetic_icm(64, 31);
+            snap.meta.periodic = true;
+            snap.meta.box_size_kpc = box_l;
+            snap.meta.center_kpc = center;
+            snap.meta.vsys_kms = Some([0.0, 0.0, 0.0]);
+            snap.sfr_msun_yr.fill(0.0);
+            for i in 0..snap.len() {
+                let lx = ((i % 4) as f64 - 1.5) * 3.0;
+                let ly = (((i / 4) % 4) as f64 - 1.5) * 3.0;
+                let lz = ((i / 16) as f64 - 1.5) * 6.0;
+                snap.x_kpc[i] = (lx + center[0]).rem_euclid(box_l) as f32;
+                snap.y_kpc[i] = (ly + center[1]).rem_euclid(box_l) as f32;
+                snap.z_kpc[i] = (lz + center[2]).rem_euclid(box_l) as f32;
+                snap.nh_cm3[i] = 1.5e-3;
+                snap.ne_cm3[i] = 1.74e-3;
+                snap.temp_k[i] = 4.0e7;
+                snap.metallicity_zsun[i] = 0.4;
+                snap.vx_kms[i] = 0.0;
+                snap.vy_kms[i] = 0.0;
+                snap.vz_kms[i] = 120.0;
+            }
+            snap
+        };
+
+        let centered = build([50.0, 50.0, 50.0]);
+        let seam = build([1.0, 99.0, 1.0]);
+        let (r, u, l) = ([1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+
+        let ext_c = extract_beam_cells_with_options(
+            &centered,
+            r,
+            u,
+            l,
+            0.0,
+            0.0,
+            10.0,
+            Some(25.0),
+            Some(XrayLineComplex::FeXXV),
+        );
+        let ext_s = extract_beam_cells_with_options(
+            &seam,
+            r,
+            u,
+            l,
+            0.0,
+            0.0,
+            10.0,
+            Some(25.0),
+            Some(XrayLineComplex::FeXXV),
+        );
+        assert_eq!(ext_c.cells.len(), 64);
+        assert_eq!(ext_s.cells.len(), ext_c.cells.len());
+        assert!((ext_s.expansion_factor - ext_c.expansion_factor).abs() < 1e-12);
+
+        let cfg = XraySynthesisConfig {
+            instrument: XrayInstrument::XrismResolve,
+            line_complex: XrayLineComplex::FeXXV,
+            redshift: 0.0,
+            num_bins: 256,
+        };
+        let spec_c = synthesize_xray_microcalorimeter(&ext_c.cells, &cfg);
+        let spec_s = synthesize_xray_microcalorimeter(&ext_s.cells, &cfg);
+        assert!((spec_c.lx_soft_erg_s - spec_s.lx_soft_erg_s).abs() <= 1e-12 * spec_c.lx_soft_erg_s);
+        assert!((spec_c.lx_hard_erg_s - spec_s.lx_hard_erg_s).abs() <= 1e-12 * spec_c.lx_hard_erg_s);
+        assert!((spec_c.recovered_v_bulk_kms - spec_s.recovered_v_bulk_kms).abs() < 1e-6);
     }
 }

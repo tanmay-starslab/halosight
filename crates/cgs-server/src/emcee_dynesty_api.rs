@@ -15,19 +15,33 @@ use axum::{
     Json,
 };
 use cgs_core::emcee_dynesty_toolkit::{
-    probe_emcee_dynesty_bridge, run_emcee_dynesty_toolkit, EmceeDynestyPreset, EmceeDynestyRequest,
+    probe_emcee_dynesty_bridge_for_python, run_emcee_dynesty_toolkit, EmceeDynestyPreset,
+    EmceeDynestyRequest,
 };
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 /// `GET /api/toolkits/emcee-dynesty/status`
-pub async fn emcee_dynesty_status_handler() -> Response {
-    match tokio::task::spawn_blocking(probe_emcee_dynesty_bridge).await {
+pub async fn emcee_dynesty_status_handler(State(state): State<AppState>) -> Response {
+    let (python, group) = state
+        .envs
+        .toolkit_python("emcee-dynesty", resolve_python_executable);
+    let installed = state.envs.installed_envs();
+    let isolate_managed = group.is_some();
+    let cache_key = format!("{python}|{isolate_managed}|{installed:?}");
+    match tokio::task::spawn_blocking(move || {
+        probe_emcee_dynesty_bridge_for_python(
+            Some((python.as_str(), isolate_managed)),
+            Some(cache_key.as_str()),
+        )
+    })
+    .await
+    {
         Ok(status) => (StatusCode::OK, Json(status)).into_response(),
         Err(err) => internal_error(format!("emcee/dynesty status probe worker failed: {err}")),
     }
@@ -230,7 +244,7 @@ fn validate_mcmc_sim_toolkit(raw: &str) -> Result<&'static str, String> {
 fn toolkit_env_lookup_key(toolkit: &str) -> &str {
     match toolkit {
         "emcee-dynesty" => "emcee-dynesty",
-        "galfit" => "statmorph",
+        "galfit" => "galfit",
         "eazy-sextractor" => "eazy-sextractor",
         "swift" => "swiftsimio",
         "enzo-grackle" => "yt",
@@ -401,6 +415,49 @@ fn rust_fallback_inspect(filename: &str, bytes: &[u8], max_rows: usize) -> Value
             }],
         });
     }
+    if ext == "param" {
+        let text = String::from_utf8_lossy(bytes);
+        let mut cards = serde_json::Map::new();
+        let mut preview = Vec::new();
+        for raw_line in text.lines() {
+            let trimmed = raw_line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let no_comment = trimmed
+                .split("//")
+                .next()
+                .unwrap_or("")
+                .split('#')
+                .next()
+                .unwrap_or("")
+                .trim();
+            if let Some((k, v)) = no_comment.split_once('=') {
+                let key = k.trim();
+                let val = v.trim();
+                if !key.is_empty() {
+                    cards.insert(key.to_string(), Value::String(val.to_string()));
+                    if preview.len() < max_rows {
+                        preview.push(json!({ "parameter": key, "value": val }));
+                    }
+                }
+            }
+        }
+        if let Some(legacy) = cards.get("LW_background_J21").cloned() {
+            cards.entry("LWbackground_intensity".to_string()).or_insert(legacy);
+        }
+        let row_count = cards.len();
+        return json!({
+            "format": "enzo_param",
+            "filename": filename,
+            "byte_size": bytes.len(),
+            "header_cards": cards,
+            "columns": ["parameter", "value"],
+            "row_count": row_count,
+            "preview_rows": preview,
+            "warnings": [],
+        });
+    }
     let text = String::from_utf8_lossy(bytes);
     let lines: Vec<&str> = text
         .lines()
@@ -460,7 +517,7 @@ fn rust_fallback_inspect(filename: &str, bytes: &[u8], max_rows: usize) -> Value
     })
 }
 
-async fn run_mcmc_sim_worker(
+pub(crate) async fn run_mcmc_sim_worker(
     state: &AppState,
     toolkit: &str,
     mode: &str,
@@ -493,18 +550,16 @@ async fn run_mcmc_sim_worker(
         }
     }
     envs::isolate_managed_python(&mut cmd, group);
+    crate::security::prepare_isolated_subprocess(&mut cmd);
 
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to spawn upstream worker: {e}"))?;
+    let mut pg_guard = crate::security::ChildProcessGroupGuard::new(child.id());
 
-    if let Some(mut stdin) = child.stdin.take() {
-        let bytes = serde_json::to_vec(stdin_payload)
-            .map_err(|e| format!("Failed to serialize worker payload: {e}"))?;
-        let _ = stdin.write_all(&bytes).await;
-        let _ = stdin.shutdown().await;
-    }
-
+    let stdin_bytes = serde_json::to_vec(stdin_payload)
+        .map_err(|e| format!("Failed to serialize worker payload: {e}"))?;
+    let stdin_pipe = child.stdin.take();
     let stdout = child
         .stdout
         .take()
@@ -514,25 +569,41 @@ async fn run_mcmc_sim_worker(
         .take()
         .ok_or_else(|| "Worker stderr unavailable.".to_string())?;
 
-    let read_future = async move {
-        let mut out_buf = Vec::new();
-        let mut err_buf = Vec::new();
-        let out_res = stdout
-            .take((MAX_WORKER_STDOUT_BYTES + 1) as u64)
-            .read_to_end(&mut out_buf)
-            .await;
-        let _ = stderr.take(16 * 1024).read_to_end(&mut err_buf).await;
-        let status = child.wait().await;
-        (out_res, out_buf, err_buf, status)
+    let read_future = async {
+        let write_fut = async {
+            if let Some(mut stdin) = stdin_pipe {
+                let _ = stdin.write_all(&stdin_bytes).await;
+                let _ = stdin.shutdown().await;
+            }
+        };
+        let (_, out_res, err_res, status) = tokio::join!(
+            write_fut,
+            crate::upstream_runner::read_bounded_and_drain(stdout, MAX_WORKER_STDOUT_BYTES),
+            crate::upstream_runner::read_bounded_and_drain(stderr, 16 * 1024),
+            child.wait()
+        );
+        let err_buf = err_res.map(|(b, _)| b).unwrap_or_default();
+        (out_res, err_buf, status)
     };
 
-    let (out_res, out_buf, _err_buf, status) =
-        tokio::time::timeout(Duration::from_secs(timeout_secs), read_future)
-            .await
-            .map_err(|_| format!("Upstream worker timed out after {timeout_secs}s."))?;
+    let (out_res, _err_buf, status) =
+        match tokio::time::timeout(Duration::from_secs(timeout_secs), read_future).await {
+            Ok(tuple) => {
+                pg_guard.disarm();
+                tuple
+            }
+            Err(_) => {
+                pg_guard.kill_now();
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout(Duration::from_millis(300), child.wait()).await;
+                pg_guard.disarm();
+                return Err(format!("Upstream worker timed out after {timeout_secs}s."));
+            }
+        };
 
-    out_res.map_err(|e| format!("Failed reading worker stdout: {e}"))?;
-    if out_buf.len() > MAX_WORKER_STDOUT_BYTES {
+    let (out_buf, out_truncated) =
+        out_res.map_err(|e| format!("Failed reading worker stdout: {e}"))?;
+    if out_truncated || out_buf.len() > MAX_WORKER_STDOUT_BYTES {
         return Err("Upstream worker output exceeded 4 MiB safety limit.".to_string());
     }
     let exit_ok = status.map(|s| s.success()).unwrap_or(false);
@@ -682,6 +753,12 @@ mod tests {
     use tower::ServiceExt;
 
     fn test_router() -> Router {
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-emcee-dynesty-router-test-{}",
+            TEMP_UPLOAD_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let state = AppState::new(tmp.clone(), tmp.join("ui"));
         Router::new()
             .route(
                 "/api/toolkits/emcee-dynesty/status",
@@ -691,6 +768,7 @@ mod tests {
                 "/api/toolkits/emcee-dynesty/run",
                 post(emcee_dynesty_run_handler),
             )
+            .with_state(state)
     }
 
     #[tokio::test]
@@ -865,8 +943,395 @@ mod tests {
                 .to_string(),
             ))
             .unwrap();
-        let resp_ext = app.oneshot(bad_ext).await.unwrap();
+        let resp_ext = app.clone().oneshot(bad_ext).await.unwrap();
         assert_eq!(resp_ext.status(), StatusCode::BAD_REQUEST);
+
+        // 4. GALFIT inspect-upload on a 2D FITS cutout
+        let mut fits_bytes = Vec::with_capacity(5760);
+        for card in [
+            format!("{:<80}", "SIMPLE  =                    T / standard FITS"),
+            format!("{:<80}", "BITPIX  =                    8 / byte"),
+            format!("{:<80}", "NAXIS   =                    2 / 2D"),
+            format!("{:<80}", "NAXIS1  =                   16 / width"),
+            format!("{:<80}", "NAXIS2  =                   16 / height"),
+            format!("{:<80}", "END"),
+        ] {
+            fits_bytes.extend_from_slice(card.as_bytes());
+        }
+        fits_bytes.resize(2880, b' ');
+        fits_bytes.resize(5760, 0);
+        const B64_TBL: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut fits_b64 = String::with_capacity(fits_bytes.len().div_ceil(3) * 4);
+        for chunk in fits_bytes.chunks(3) {
+            let b0 = chunk[0] as u32;
+            let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };
+            let b2 = if chunk.len() > 2 { chunk[2] as u32 } else { 0 };
+            let n = (b0 << 16) | (b1 << 8) | b2;
+            fits_b64.push(B64_TBL[((n >> 18) & 63) as usize] as char);
+            fits_b64.push(B64_TBL[((n >> 12) & 63) as usize] as char);
+            fits_b64.push(if chunk.len() > 1 { B64_TBL[((n >> 6) & 63) as usize] as char } else { '=' });
+            fits_b64.push(if chunk.len() > 2 { B64_TBL[(n & 63) as usize] as char } else { '=' });
+        }
+        let galfit_inspect = Request::builder()
+            .method("POST")
+            .uri("/api/mcmc-sim/inspect-upload")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "toolkit": "galfit",
+                    "filename": "cutout.fits",
+                    "content_base64": fits_b64
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp_gf = app.clone().oneshot(galfit_inspect).await.unwrap();
+        assert_eq!(resp_gf.status(), StatusCode::OK);
+        let gf_body = resp_gf.into_body().collect().await.unwrap().to_bytes();
+        let gf_val: Value = serde_json::from_slice(&gf_body).unwrap();
+        assert_eq!(gf_val["format"], "fits");
+        assert_eq!(gf_val["header_cards"]["NAXIS1"], "16");
+
+        // 5. GALFIT upstream-run endpoint accepts preset params and returns honest engine_mode
+        let galfit_run = Request::builder()
+            .method("POST")
+            .uri("/api/mcmc-sim/upstream-run")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "toolkit": "galfit",
+                    "params": { "preset": "exp_disk_n1", "psf_fwhm_px": 2.0, "snr": 80.0 }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp_gf_run = app.clone().oneshot(galfit_run).await.unwrap();
+        assert_eq!(resp_gf_run.status(), StatusCode::OK);
+        let gf_run_body = resp_gf_run.into_body().collect().await.unwrap().to_bytes();
+        let gf_run_val: Value = serde_json::from_slice(&gf_run_body).unwrap();
+        assert!(matches!(
+            gf_run_val["engine_mode"].as_str(),
+            Some("upstream") | Some("analytical_preview")
+        ));
+        assert_eq!(gf_run_val["env_group"], "sed");
+
+        // 6. eazy-sextractor CSV photometry inspect-upload
+        let ez_csv_req = Request::builder()
+            .method("POST")
+            .uri("/api/mcmc-sim/inspect-upload")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "toolkit": "eazy-sextractor",
+                    "filename": "photometry.csv",
+                    "content_base64": "YmFuZCxsYW1iZGFfdW0sZmx1eF91anktLGZsdXhfZXJyX3VqeQpGLDAuOSwyLjUsMC4yCkYxNTBXLDMuMCw1LjAsMC4zCg=="
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let ez_csv_resp = app.clone().oneshot(ez_csv_req).await.unwrap();
+        assert_eq!(ez_csv_resp.status(), StatusCode::OK);
+        let ez_csv_body = ez_csv_resp.into_body().collect().await.unwrap().to_bytes();
+        let ez_csv_val: Value = serde_json::from_slice(&ez_csv_body).unwrap();
+        assert_eq!(ez_csv_val["format"], "csv");
+        assert_eq!(ez_csv_val["row_count"], 2);
+
+        // 7. eazy-sextractor upstream-run returns honest engine_mode provenance
+        let ez_run_req = Request::builder()
+            .method("POST")
+            .uri("/api/mcmc-sim/upstream-run")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "toolkit": "eazy-sextractor",
+                    "params": {
+                        "detect_thresh": 2.5,
+                        "min_area": 5,
+                        "back_size": 24,
+                        "deblend_mincont": 0.005,
+                        "kron_k": 2.5
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let ez_run_resp = app.oneshot(ez_run_req).await.unwrap();
+        assert_eq!(ez_run_resp.status(), StatusCode::OK);
+        let ez_run_body = ez_run_resp.into_body().collect().await.unwrap().to_bytes();
+        let ez_run_val: Value = serde_json::from_slice(&ez_run_body).unwrap();
+        assert_eq!(ez_run_val["env_group"], "sed");
+        assert!(
+            matches!(
+                ez_run_val["engine_mode"].as_str(),
+                Some("upstream" | "analytical_preview")
+            ),
+            "Unexpected engine_mode: {:?}",
+            ez_run_val["engine_mode"]
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn mcmc_sim_upstream_run_accepts_valid_emcee_dynesty_with_staged_csv() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-mcmc-sim-valid-run-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let state = AppState::new(tmp.clone(), tmp.join("ui"));
+        let app = crate::build_router(state);
+
+        // 5 rows of (x, y, yerr) CSV in base64:
+        // "x,y,yerr\n1,3.1,0.1\n2,5.0,0.1\n3,7.1,0.1\n4,8.9,0.1\n5,11.0,0.1\n"
+        let csv_b64 = "eCx5LHllcnIKMSwzLjEsMC4xCjIsNS4wLDAuMQozLDcuMSwwLjEKNCw4LjksMC4xCjUsMTEuMCwwLjEK";
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/mcmc-sim/upstream-run")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "toolkit": "emcee-dynesty",
+                    "filename": "linear.csv",
+                    "content_base64": csv_b64,
+                    "params": {
+                        "n_walkers": 12,
+                        "n_steps": 80,
+                        "n_live": 25,
+                        "stretch_a": 2.0,
+                        "dynamic_nested": false,
+                        "seed": 42
+                    }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let resp = app.oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let val: Value = serde_json::from_slice(&body).unwrap();
+        assert!(
+            matches!(
+                val["engine_mode"].as_str(),
+                Some("upstream") | Some("analytical_preview")
+            ),
+            "unexpected engine_mode: {val}"
+        );
+        assert_eq!(val["env_group"], "cgm");
+        assert!(val["packages"].is_array());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn mcmc_sim_endpoints_enforce_auth_middleware() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-mcmc-sim-auth-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let token = "test-secret-bearer-token-1865";
+        let state = AppState::new(tmp.clone(), tmp.join("ui")).with_auth_token(token);
+        let app = crate::build_router(state);
+
+        let inspect_body = json!({
+            "toolkit": "emcee-dynesty",
+            "filename": "rv.csv",
+            "content_base64": "eCx5LHllcnIKMS4wLDIuNSwwLjEKMi4wLDQuNSwwLjIK"
+        })
+        .to_string();
+
+        // Unauthenticated inspect-upload -> 401
+        let unauth_inspect = Request::builder()
+            .method("POST")
+            .uri("/api/mcmc-sim/inspect-upload")
+            .header("content-type", "application/json")
+            .body(Body::from(inspect_body.clone()))
+            .unwrap();
+        let r1 = app.clone().oneshot(unauth_inspect).await.unwrap();
+        assert_eq!(r1.status(), StatusCode::UNAUTHORIZED);
+
+        // Authenticated inspect-upload -> 200
+        let auth_inspect = Request::builder()
+            .method("POST")
+            .uri("/api/mcmc-sim/inspect-upload")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::from(inspect_body))
+            .unwrap();
+        let r2 = app.clone().oneshot(auth_inspect).await.unwrap();
+        assert_eq!(r2.status(), StatusCode::OK);
+
+        // Unauthenticated upstream-run -> 401
+        let unauth_run = Request::builder()
+            .method("POST")
+            .uri("/api/mcmc-sim/upstream-run")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({ "toolkit": "emcee-dynesty", "params": {} }).to_string(),
+            ))
+            .unwrap();
+        let r3 = app.clone().oneshot(unauth_run).await.unwrap();
+        assert_eq!(r3.status(), StatusCode::UNAUTHORIZED);
+
+        // Authenticated upstream-run -> 200
+        let auth_run = Request::builder()
+            .method("POST")
+            .uri("/api/mcmc-sim/upstream-run")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {token}"))
+            .body(Body::from(
+                json!({ "toolkit": "emcee-dynesty", "params": {} }).to_string(),
+            ))
+            .unwrap();
+        let r4 = app.oneshot(auth_run).await.unwrap();
+        assert_eq!(r4.status(), StatusCode::OK);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn status_endpoint_uses_managed_cgm_env_and_refreshes_on_install() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-emcee-managed-status-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let envs_root = tmp.join("managed_envs");
+        std::fs::create_dir_all(&envs_root).unwrap();
+        std::fs::set_permissions(&envs_root, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+        let mut state = AppState::new(tmp.clone(), tmp.join("ui"));
+        state.envs = std::sync::Arc::new(crate::envs::EnvsManager::new(
+            Some(envs_root.clone()),
+            crate::envs::bundled_groups(),
+        ));
+        let app = Router::new()
+            .route(
+                "/api/toolkits/emcee-dynesty/status",
+                get(emcee_dynesty_status_handler),
+            )
+            .with_state(state);
+
+        // 1. Before installing managed cgm env, status responds cleanly
+        let r_before = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/toolkits/emcee-dynesty/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_before.status(), StatusCode::OK);
+
+        // 2. Simulate installing the managed `cgm` env with a fake python executable
+        // that prints emcee 3.1.6 and dynesty 3.2.0 when probed.
+        let env_dir_name = "0123456789abcdef-0123456789abcdef";
+        let cgm_group_dir = envs_root.join("envs").join("cgm");
+        let cgm_bin_dir = cgm_group_dir.join(env_dir_name).join("venv").join("bin");
+        std::fs::create_dir_all(&cgm_bin_dir).unwrap();
+        let fake_py = cgm_bin_dir.join("python");
+        std::fs::write(&fake_py, "#!/bin/sh\nprintf '3.1.6|3.2.0\\n'\n").unwrap();
+        std::fs::set_permissions(&fake_py, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(cgm_group_dir.join("current"), format!("{env_dir_name}\n")).unwrap();
+
+        // 3. Status endpoint must immediately invalidate cache and detect managed cgm packages
+        let r_after = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/toolkits/emcee-dynesty/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_after.status(), StatusCode::OK);
+        let body = r_after.into_body().collect().await.unwrap().to_bytes();
+        let json: Value = serde_json::from_slice(&body).unwrap();
+        // If CGS_PYTHON is set in the ambient test runner env, managed_python_for_group yields None;
+        // otherwise it must resolve our managed cgm python immediately.
+        if std::env::var_os("CGS_PYTHON")
+            .map(|v| v.to_string_lossy().trim().is_empty())
+            .unwrap_or(true)
+        {
+            assert_eq!(json["emcee_available"], true);
+            assert_eq!(json["dynesty_available"], true);
+            assert_eq!(json["emcee_version"], "3.1.6");
+            assert_eq!(json["dynesty_version"], "3.2.0");
+            assert_eq!(json["mode"], "dual_engine_ready");
+        }
+        assert!(json.get("python_executable").is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn api_mcmc_sim_swift_hdf5_inspect_and_upstream_run() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-swift-mcmc-sim-test-{}",
+            TEMP_UPLOAD_SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let state = AppState::new(tmp.clone(), tmp.join("ui"));
+        let app = crate::build_router(state);
+
+        // 1. Valid HDF5 upload inspection for toolkit: "swift"
+        let h5_req = Request::builder()
+            .method("POST")
+            .uri("/api/mcmc-sim/inspect-upload")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "toolkit": "swift",
+                    "filename": "flamingo_snap.hdf5",
+                    // "\x89HDF\r\n\x1a\n" + 8 zero bytes
+                    "content_base64": "iUhERg0KGgoAAAAAAAAAAA=="
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let h5_resp = app.clone().oneshot(h5_req).await.unwrap();
+        assert_eq!(h5_resp.status(), StatusCode::OK);
+        let h5_body = h5_resp.into_body().collect().await.unwrap().to_bytes();
+        let h5_val: Value = serde_json::from_slice(&h5_body).unwrap();
+        assert_eq!(h5_val["format"], "hdf5");
+
+        // 2. POST /api/mcmc-sim/upstream-run for toolkit: "swift" returns valid provenance payload
+        let swift_up_req = Request::builder()
+            .method("POST")
+            .uri("/api/mcmc-sim/upstream-run")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                json!({
+                    "toolkit": "swift",
+                    "params": { "preset": "flamingo_l1_m8", "redshift": 0.0 }
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let swift_up_resp = app.oneshot(swift_up_req).await.unwrap();
+        assert_eq!(swift_up_resp.status(), StatusCode::OK);
+        let swift_up_body = swift_up_resp.into_body().collect().await.unwrap().to_bytes();
+        let swift_up_val: Value = serde_json::from_slice(&swift_up_body).unwrap();
+        assert_eq!(swift_up_val["env_group"], "cgm");
+        assert!(matches!(
+            swift_up_val["engine_mode"].as_str(),
+            Some("upstream" | "analytical_preview")
+        ));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

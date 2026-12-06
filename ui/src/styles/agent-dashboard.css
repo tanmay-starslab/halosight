@@ -5,15 +5,12 @@
    ============================================================================ */
 
 .agent-ws-backdrop {
-  position: fixed;
-  inset: 0;
   z-index: var(--z-modal);
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  padding: 20px;
-  background: var(--modal-scrim);
+}
+
+.modal-backdrop.agent-ws-backdrop {
   backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
 }
 
 .agent-ws-dialog {
@@ -1147,6 +1144,26 @@
 [data-theme='light'] .astro-orca-pill.is-rejected {
   background: #fee2e2;
   color: #7f1d1d;
+}
+
+.astro-orca-pill.is-simulated-mode {
+  background: #78350f;
+  color: #fffbeb;
+}
+
+.astro-orca-pill.is-live-mode {
+  background: #14532d;
+  color: #f0fdf4;
+}
+
+[data-theme='light'] .astro-orca-pill.is-simulated-mode {
+  background: #fef3c7;
+  color: #78350f;
+}
+
+[data-theme='light'] .astro-orca-pill.is-live-mode {
+  background: #dcfce7;
+  color: #14532d;
 }
 
 .astro-orca-gate-box {
@@ -2324,9 +2341,24 @@
   border-color: var(--accent);
 }
 
-.worker-sup-card:focus-visible {
+.worker-sup-card:focus-visible,
+.worker-sup-card-select:focus-visible {
   outline: 2px solid var(--accent);
   outline-offset: 2px;
+}
+
+.worker-sup-card-select {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
 }
 
 .worker-sup-card.is-selected {

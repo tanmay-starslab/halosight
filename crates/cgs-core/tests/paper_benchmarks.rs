@@ -182,6 +182,25 @@ fn bench_02_planck18_cosmology() {
         lens_cosmo.sigma_crit_msun_kpc2
     );
 
+    // Cross-check canonical cgs_core::cosmology::FlatLcdmCosmology::PLANCK18 kernel parity
+    let core_cosmo = cgs_core::cosmology::FlatLcdmCosmology::PLANCK18;
+    let core_dm_z1 = core_cosmo.luminosity_distance_mpc(1.0) / 2.0;
+    let core_dm_rel_err = (core_dm_z1 - dm_z1_ref).abs() / dm_z1_ref;
+    assert!(
+        core_dm_rel_err < 1.0e-7,
+        "cosmology::FlatLcdmCosmology D_M(z=1) mismatch: got={core_dm_z1}, ref={dm_z1_ref}, rel_err={core_dm_rel_err:e}"
+    );
+    let age_z1 = core_cosmo.cosmic_age_gyr(1.0);
+    let z_rt = core_cosmo.redshift_from_cosmic_age(age_z1);
+    assert!(
+        (z_rt - 1.0).abs() < 1.0e-10,
+        "cosmology::FlatLcdmCosmology inverse age round-trip failed: {z_rt}"
+    );
+    assert!(
+        (core_cosmo.rho_crit_msun_kpc3(0.0) - 125.92863).abs() / 125.92863 < 1.0e-4,
+        "cosmology::FlatLcdmCosmology rho_crit(0) out of tolerance"
+    );
+
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
     emit_benchmark(BenchmarkRecord {
         id: "planck18_cosmology",
@@ -726,7 +745,10 @@ fn bench_10_morton_bvh_and_kdtree_speedup() {
         .collect();
 
     let t_kd = Instant::now();
-    let kd_ids: Vec<usize> = queries.iter().map(|&q| index.nearest_cell(q).0).collect();
+    let kd_ids: Vec<usize> = queries
+        .iter()
+        .map(|&q| index.nearest_cell(q).expect("non-empty index").0)
+        .collect();
     let kd_us = t_kd.elapsed().as_secs_f64() * 1.0e6;
 
     let t_lin = Instant::now();

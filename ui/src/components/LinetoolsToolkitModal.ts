@@ -11,7 +11,18 @@ import { UI_SANS } from '../utils/typography';
 import { fmtSciExp as fmtSci } from '../utils/safeFormat';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { bindRovingTablist } from '../lib/rovingTablist';
+import {
+  Wave3dRealToolsBar,
+  type UploadedDatasetInspection,
+  type UpstreamRunResponse,
+} from '../lib/wave3dRealTools';
 export { fmtSci };
+
+export interface ObservedSpectrum1D {
+  wavelength_obs_a: number[];
+  flux: number[];
+  error: number[];
+}
 export interface AtomicTransition {
   id: string;
   ion: string;
@@ -110,6 +121,7 @@ export interface LinetoolsToolkitRequest {
   snr: number;
   seed: number;
   catalog_query?: string | null;
+  spectrum?: ObservedSpectrum1D | null;
 }
 
 export interface LinetoolsPreset {
@@ -183,6 +195,254 @@ export function fmtFinite(val: number | null | undefined, digits = 2): string {
   if (val === null || val === undefined || !Number.isFinite(val)) return '--';
   const fixed = val.toFixed(digits);
   return val < 0 ? `\u2212${fixed.slice(1)}` : fixed;
+}
+
+export const LINETOOLS_CSV_HEADERS: readonly string[] = [
+  'transition',
+  'ion',
+  'lambda_rest_A',
+  'lambda_obs_A',
+  'W_r_mA',
+  'sigma_W_r_mA',
+  'log10_N_a',
+  'sigma_log10_N_a',
+  'dv90_kms',
+  'v_centroid_kms',
+  'flag',
+] as const;
+
+export function buildLinetoolsCsvRows(
+  res: LinetoolsToolkitResult,
+): Array<Array<string | number>> {
+  return res.analyses.map((a) => [
+    a.transition.id,
+    a.transition.ion,
+    Number(a.transition.lambda_rest_a.toFixed(4)),
+    Number(a.lambda_obs_center_a.toFixed(4)),
+    Number(a.ew_rest_ma.toFixed(2)),
+    Number(a.sigma_ew_rest_ma.toFixed(2)),
+    Number(a.log_n_a.toFixed(3)),
+    Number(a.sigma_log_n_a.toFixed(3)),
+    Number(a.dv90_kms.toFixed(2)),
+    Number(a.v_centroid_kms.toFixed(2)),
+    a.flag,
+  ]);
+}
+
+const WAVE_COL_ALIASES = [
+  'wavelength',
+  'wave',
+  'lambda',
+  'wave_angstrom',
+  'lam',
+  'lambda_obs_a',
+  'wavelength_obs_a',
+  'wave_a',
+  'lambda_a',
+  'wl',
+  'wavelength_a',
+];
+const FLUX_COL_ALIASES = [
+  'flux',
+  'norm_flux',
+  'normalized_flux',
+  'flam',
+  'f_lambda',
+  'intensity',
+];
+const ERR_COL_ALIASES = [
+  'sigma',
+  'err',
+  'error',
+  'flux_err',
+  'flux_error',
+  'err_flux',
+  'error_flux',
+  'sig',
+];
+const CONT_COL_ALIASES = ['continuum', 'cont', 'co', 'cont_flux'];
+
+function findColIndex(headers: string[], aliases: string[]): number {
+  const lowered = headers.map((h) => h.trim().toLowerCase());
+  for (const alias of aliases) {
+    const idx = lowered.indexOf(alias);
+    if (idx !== -1) return idx;
+  }
+  for (const alias of aliases) {
+    const idx = lowered.findIndex((h) => h.includes(alias));
+    if (idx !== -1) return idx;
+  }
+  return -1;
+}
+
+function decodeBase64Utf8(b64: string): string | null {
+  if (!b64) return null;
+  try {
+    if (typeof atob === 'function') {
+      return atob(b64);
+    }
+    if (typeof Buffer !== 'undefined') {
+      return Buffer.from(b64, 'base64').toString('utf8');
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function finalizeSpectrumArrays(
+  waves: number[],
+  fluxes: number[],
+  errors: number[],
+  conts?: number[],
+): ObservedSpectrum1D | null {
+  const pts: Array<[number, number, number]> = [];
+  const n = Math.min(waves.length, fluxes.length);
+  for (let i = 0; i < n; i++) {
+    const w = waves[i];
+    let f = fluxes[i];
+    let e = i < errors.length && Number.isFinite(errors[i]) && errors[i] > 0 ? errors[i] : 0.05;
+    if (conts && i < conts.length) {
+      const c = conts[i];
+      if (!Number.isFinite(c) || c <= 0) continue;
+      f /= c;
+      e /= c;
+    }
+    if (Number.isFinite(w) && w > 0 && Number.isFinite(f) && Number.isFinite(e) && e > 0) {
+      pts.push([w, f, Math.max(e, 1e-4)]);
+    }
+  }
+  if (pts.length < 5) return null;
+  pts.sort((a, b) => a[0] - b[0]);
+  const wavelength_obs_a: number[] = [];
+  const flux: number[] = [];
+  const error: number[] = [];
+  let lastW = Number.NEGATIVE_INFINITY;
+  for (const [w, f, e] of pts) {
+    if (w > lastW + 1e-7) {
+      wavelength_obs_a.push(w);
+      flux.push(f);
+      error.push(e);
+      lastW = w;
+      if (wavelength_obs_a.length >= 60_000) break;
+    }
+  }
+  return wavelength_obs_a.length >= 5 ? { wavelength_obs_a, flux, error } : null;
+}
+
+/**
+ * Parse a 1D observed spectrum from an uploaded CSV/TSV/DAT/ECSV/TXT/JSON dataset
+ * so it flows directly into `POST /api/toolkits/linetools/run`.
+ * Returns `null` for binary FITS files (handled by the upstream Python worker) or unparseable tables.
+ */
+export function parseUploadedSpectrum1D(
+  upload: UploadedDatasetInspection | null,
+): ObservedSpectrum1D | null {
+  if (!upload || !upload.contentBase64) return null;
+  const ext = (upload.filename.split('.').pop() ?? '').toLowerCase();
+  if (ext === 'fits' || ext === 'fit') return null;
+
+  const text = decodeBase64Utf8(upload.contentBase64);
+  if (!text) return null;
+
+  if (ext === 'json' || upload.format === 'json') {
+    try {
+      const parsed = JSON.parse(text) as unknown;
+      if (Array.isArray(parsed) && parsed.length >= 5 && typeof parsed[0] === 'object' && parsed[0] !== null) {
+        const keys = Object.keys(parsed[0] as Record<string, unknown>);
+        const iw = findColIndex(keys, WAVE_COL_ALIASES);
+        const ifl = findColIndex(keys, FLUX_COL_ALIASES);
+        const ie = findColIndex(keys, ERR_COL_ALIASES);
+        const ic = findColIndex(keys, CONT_COL_ALIASES);
+        if (iw === -1 || ifl === -1) return null;
+        const kw = keys[iw];
+        const kf = keys[ifl];
+        const ke = ie !== -1 ? keys[ie] : null;
+        const kc = ic !== -1 ? keys[ic] : null;
+        const waves: number[] = [];
+        const fluxes: number[] = [];
+        const errs: number[] = [];
+        const conts: number[] | undefined = kc ? [] : undefined;
+        for (const row of parsed) {
+          if (!row || typeof row !== 'object') continue;
+          const rec = row as Record<string, unknown>;
+          waves.push(Number(rec[kw]));
+          fluxes.push(Number(rec[kf]));
+          errs.push(ke ? Number(rec[ke]) : 0.05);
+          if (conts && kc) conts.push(Number(rec[kc]));
+        }
+        return finalizeSpectrumArrays(waves, fluxes, errs, conts);
+      }
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const root = parsed as Record<string, unknown>;
+        const obj =
+          root.spectrum && typeof root.spectrum === 'object' && !Array.isArray(root.spectrum)
+            ? (root.spectrum as Record<string, unknown>)
+            : root;
+        const keys = Object.keys(obj);
+        const iw = findColIndex(keys, WAVE_COL_ALIASES);
+        const ifl = findColIndex(keys, FLUX_COL_ALIASES);
+        const ie = findColIndex(keys, ERR_COL_ALIASES);
+        const ic = findColIndex(keys, CONT_COL_ALIASES);
+        if (iw === -1 || ifl === -1) return null;
+        const rawW = obj[keys[iw]];
+        const rawF = obj[keys[ifl]];
+        if (!Array.isArray(rawW) || !Array.isArray(rawF)) return null;
+        const rawE = ie !== -1 && Array.isArray(obj[keys[ie]]) ? (obj[keys[ie]] as unknown[]) : [];
+        const rawC = ic !== -1 && Array.isArray(obj[keys[ic]]) ? (obj[keys[ic]] as unknown[]) : undefined;
+        return finalizeSpectrumArrays(
+          rawW.map(Number),
+          rawF.map(Number),
+          rawE.map(Number),
+          rawC ? rawC.map(Number) : undefined,
+        );
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
+  const lines = text
+    .split(/\r?\n/)
+    .map((ln) => ln.trim())
+    .filter((ln) => ln.length > 0 && !ln.startsWith('#'));
+  if (lines.length < 5) return null;
+
+  const first = lines[0];
+  const delim = first.includes('\t') ? '\t' : first.includes(',') ? ',' : null;
+  const splitRow = (line: string): string[] =>
+    delim ? line.split(delim).map((s) => s.trim()) : line.split(/\s+/);
+
+  const firstTokens = splitRow(first);
+  const hasHeader = firstTokens.some((tok) => Number.isNaN(Number(tok)));
+  let iw = 0;
+  let ifl = 1;
+  let ie = 2;
+  let ic = -1;
+  let startIdx = 0;
+  if (hasHeader) {
+    iw = findColIndex(firstTokens, WAVE_COL_ALIASES);
+    ifl = findColIndex(firstTokens, FLUX_COL_ALIASES);
+    ie = findColIndex(firstTokens, ERR_COL_ALIASES);
+    ic = findColIndex(firstTokens, CONT_COL_ALIASES);
+    if (iw === -1 || ifl === -1) return null;
+    startIdx = 1;
+  }
+
+  const waves: number[] = [];
+  const fluxes: number[] = [];
+  const errs: number[] = [];
+  const conts: number[] | undefined = ic !== -1 ? [] : undefined;
+  for (let i = startIdx; i < lines.length; i++) {
+    const toks = splitRow(lines[i]);
+    if (toks.length <= Math.max(iw, ifl)) continue;
+    waves.push(Number(toks[iw]));
+    fluxes.push(Number(toks[ifl]));
+    errs.push(ie !== -1 && ie < toks.length ? Number(toks[ie]) : 0.05);
+    if (conts && ic !== -1 && ic < toks.length) conts.push(Number(toks[ic]));
+  }
+  return finalizeSpectrumArrays(waves, fluxes, errs, conts);
 }
 
 type LinetoolsTab = 'stack' | 'aodm' | 'catalog' | 'export';
@@ -634,6 +894,7 @@ export class LinetoolsToolkitModal {
   private resizeObserver: ResizeObserver | null = null;
   private keydownHandler: ((e: KeyboardEvent) => void) | null = null;
   private previouslyFocused: HTMLElement | null = null;
+  private realToolsBar: Wave3dRealToolsBar | null = null;
 
   constructor(opts: LinetoolsToolkitModalOptions = {}) {
     this.opts = opts;
@@ -670,20 +931,28 @@ export class LinetoolsToolkitModal {
     uisfx.play('popover-open');
     this.render();
     void this.fetchStatus();
+    void this.realToolsBar?.refreshEnvStatus();
     void this.runAnalysis();
       this._bindRovingTablists();
   }
 
+  public isModalOpen(): boolean {
+    return this.isOpen;
+  }
+
   public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     this.abortPendingRequests();
+    if (!this.isOpen) return;
     this.isOpen = false;
     this.el.style.display = 'none';
     this.el.setAttribute('aria-hidden', 'true');
-    if (!opts?.silent) uisfx.play('popover-close');
-    if (this.previouslyFocused && typeof this.previouslyFocused.focus === 'function') {
-      this.previouslyFocused.focus();
+    if (!opts?.silent) {
+      uisfx.play('popover-close');
+      if (this.previouslyFocused && typeof this.previouslyFocused.focus === 'function') {
+        this.previouslyFocused.focus();
+      }
     }
     this.previouslyFocused = null;
   }
@@ -700,6 +969,8 @@ export class LinetoolsToolkitModal {
       window.removeEventListener('keydown', this.keydownHandler);
       this.keydownHandler = null;
     }
+    this.realToolsBar?.dispose();
+    this.realToolsBar = null;
     this.el.remove();
     this.isOpen = false;
   }
@@ -715,6 +986,27 @@ export class LinetoolsToolkitModal {
     }
   }
 
+  private syncEngineBadge(overrideMode?: 'upstream' | 'analytical_preview', overrideLabel?: string): void {
+    const badge = this.el.querySelector<HTMLElement>('[data-lt-engine-badge]');
+    if (!badge) return;
+    const bridgeReady = Boolean(this.bridgeStatus?.python_bridge_available);
+    const mode = overrideMode ?? (this.realToolsBar?.getEngineMode() === 'upstream' ? 'upstream' : 'analytical_preview');
+    const upstreamActive = mode === 'upstream';
+    const label = upstreamActive
+      ? (overrideLabel || 'Upstream (linetools + specutils)')
+      : bridgeReady
+        ? `Analytical Preview (linetools ${this.bridgeStatus?.linetools_version ?? 'detected'})`
+        : (overrideLabel || 'Analytical Preview');
+    badge.textContent = label;
+    badge.classList.toggle('bridge-ready', upstreamActive || bridgeReady);
+    badge.setAttribute(
+      'data-tooltip',
+      upstreamActive
+        ? 'Real upstream linetools + specutils execution active'
+        : (this.bridgeStatus?.probe_note ?? 'Analytical Preview active; run upstream for real linetools execution'),
+    );
+  }
+
   private async fetchStatus(): Promise<void> {
     if (this.statusController) this.statusController.abort();
     const ctrl = new AbortController();
@@ -727,7 +1019,7 @@ export class LinetoolsToolkitModal {
       });
       if (!resp.ok || gen !== this.statusRequestGen) return;
       this.bridgeStatus = (await resp.json()) as LinetoolsBridgeStatus;
-      this.render();
+      this.syncEngineBadge();
     } catch {
       // Keep native badge fallback silently when aborted or offline
     }
@@ -767,13 +1059,9 @@ export class LinetoolsToolkitModal {
 
   private exportCsv(): void {
     if (!this.result) return;
-    const header =
-      'transition,ion,lambda_rest_A,lambda_obs_A,W_r_mA,sigma_W_r_mA,log10_N_a,sigma_log10_N_a,dv90_kms,v_centroid_kms,flag\n';
-    const rows = this.result.analyses
-      .map(
-        (a) =>
-          `${a.transition.id},${a.transition.ion},${a.transition.lambda_rest_a.toFixed(4)},${a.lambda_obs_center_a.toFixed(4)},${a.ew_rest_ma.toFixed(2)},${a.sigma_ew_rest_ma.toFixed(2)},${a.log_n_a.toFixed(3)},${a.sigma_log_n_a.toFixed(3)},${a.dv90_kms.toFixed(2)},${a.v_centroid_kms.toFixed(2)},${a.flag}`,
-      )
+    const header = `${LINETOOLS_CSV_HEADERS.join(',')}\n`;
+    const rows = buildLinetoolsCsvRows(this.result)
+      .map((row) => row.join(','))
       .join('\n');
     triggerBlobDownload(
       new Blob([`${header}${rows}\n`], { type: 'text/csv;charset=utf-8' }),
@@ -810,11 +1098,26 @@ export class LinetoolsToolkitModal {
       this.resizeObserver = null;
     }
 
+    // Preserve focused element identity across full re-renders
+    const activeEl =
+      typeof document !== 'undefined' && document.activeElement instanceof HTMLElement && this.el.contains(document.activeElement)
+        ? document.activeElement
+        : null;
+    const focusedId = activeEl?.id || null;
+    const focusedTab = activeEl?.getAttribute('data-tab') || null;
+    const focusedSelStart =
+      activeEl instanceof HTMLInputElement ? activeEl.selectionStart : null;
+    const focusedSelEnd =
+      activeEl instanceof HTMLInputElement ? activeEl.selectionEnd : null;
+
     const res = this.result;
     const bridgeReady = Boolean(this.bridgeStatus?.python_bridge_available);
-    const bridgeLabel = bridgeReady
-      ? `Python linetools ${escapeHtml(this.bridgeStatus?.linetools_version ?? 'ready')}`
-      : 'Native Rust AODM Engine';
+    const upstreamActive = this.realToolsBar?.getEngineMode() === 'upstream';
+    const bridgeLabel = upstreamActive
+      ? 'Upstream (linetools + specutils)'
+      : bridgeReady
+        ? `Analytical Preview (linetools ${escapeHtml(this.bridgeStatus?.linetools_version ?? 'detected')})`
+        : 'Analytical Preview';
 
     const presets = res?.presets ?? [
       { id: 'cos_halos_lstar', name: 'COS-Halos L* Multi-Phase CGM', summary: '', request: defaultLinetoolsRequest() },
@@ -825,6 +1128,7 @@ export class LinetoolsToolkitModal {
     ];
 
     const iconSvg = getToolkitGlassIcon('linetools', 30);
+    const singleTransition = this.request.transitions.length <= 1;
 
     this.el.innerHTML = `
       <div class="lt-tk-dialog" role="dialog" aria-modal="true" aria-label="linetools UV and Optical CGM Absorption Line Studio">
@@ -837,7 +1141,7 @@ export class LinetoolsToolkitModal {
             </div>
           </div>
           <div class="lt-tk-header-actions">
-            <span class="lt-tk-badge ${bridgeReady ? 'bridge-ready' : ''}" data-tooltip="${escapeHtml(this.bridgeStatus?.probe_note ?? 'Instant Rust linetools engine active')}">${bridgeLabel}</span>
+            <span class="lt-tk-badge ${bridgeReady || upstreamActive ? 'bridge-ready' : ''}" data-lt-engine-badge data-tooltip="${escapeHtml(this.bridgeStatus?.probe_note ?? 'Analytical Preview active; run upstream for real linetools execution')}">${bridgeLabel}</span>
             ${
               !this.popoutMode && this.opts.onPopOut
                 ? '<button type="button" class="lt-tk-btn" data-act="popout" data-tooltip="Open linetools in a dedicated window">Pop Out</button>'
@@ -850,6 +1154,7 @@ export class LinetoolsToolkitModal {
             }
           </div>
         </header>
+        <div data-lt-realtools-slot></div>
 
         <div class="lt-tk-body">
           <aside class="lt-tk-sidebar">
@@ -904,7 +1209,7 @@ export class LinetoolsToolkitModal {
                 ${this.request.transitions
                   .map(
                     (id) =>
-                      `<button type="button" class="lt-tk-chip" data-remove-line="${escapeHtml(id)}" data-tooltip="Remove ${escapeHtml(id)} from sightline">${escapeHtml(id)} &times;</button>`,
+                      `<button type="button" class="lt-tk-chip" data-remove-line="${escapeHtml(id)}" ${singleTransition ? 'disabled aria-disabled="true"' : ''} data-tooltip="${singleTransition ? 'At least one transition is required' : `Remove ${escapeHtml(id)} from sightline`}">${escapeHtml(id)} &times;</button>`,
                   )
                   .join('')}
               </div>
@@ -942,13 +1247,13 @@ export class LinetoolsToolkitModal {
             </div>
 
             <div class="lt-tk-tabs" role="tablist" aria-label="linetools analysis views">
-              <button type="button" class="lt-tk-tab" role="tab" data-tab="stack" aria-selected="${this.activeTab === 'stack'}">Velocity Stack</button>
-              <button type="button" class="lt-tk-tab" role="tab" data-tab="aodm" aria-selected="${this.activeTab === 'aodm'}">AODM N<sub>a</sub>(v) &amp; AbsSystem</button>
-              <button type="button" class="lt-tk-tab" role="tab" data-tab="catalog" aria-selected="${this.activeTab === 'catalog'}">Atomic Line Catalog</button>
-              <button type="button" class="lt-tk-tab" role="tab" data-tab="export" aria-selected="${this.activeTab === 'export'}">Python &amp; BibTeX</button>
+              <button type="button" id="lt-tab-stack" class="lt-tk-tab" role="tab" data-tab="stack" aria-controls="lt-panel-stack" tabindex="${this.activeTab === 'stack' ? '0' : '-1'}" aria-selected="${this.activeTab === 'stack'}">Velocity Stack</button>
+              <button type="button" id="lt-tab-aodm" class="lt-tk-tab" role="tab" data-tab="aodm" aria-controls="lt-panel-aodm" tabindex="${this.activeTab === 'aodm' ? '0' : '-1'}" aria-selected="${this.activeTab === 'aodm'}">AODM N<sub>a</sub>(v) &amp; AbsSystem</button>
+              <button type="button" id="lt-tab-catalog" class="lt-tk-tab" role="tab" data-tab="catalog" aria-controls="lt-panel-catalog" tabindex="${this.activeTab === 'catalog' ? '0' : '-1'}" aria-selected="${this.activeTab === 'catalog'}">Atomic Line Catalog</button>
+              <button type="button" id="lt-tab-export" class="lt-tk-tab" role="tab" data-tab="export" aria-controls="lt-panel-export" tabindex="${this.activeTab === 'export' ? '0' : '-1'}" aria-selected="${this.activeTab === 'export'}">Python &amp; BibTeX</button>
             </div>
 
-            <div class="lt-tk-panel">
+            <div class="lt-tk-panel" role="tabpanel" id="lt-panel-${this.activeTab}" aria-labelledby="lt-tab-${this.activeTab}">
               ${this.renderTabContent()}
             </div>
           </section>
@@ -957,7 +1262,26 @@ export class LinetoolsToolkitModal {
     `;
 
     this.bindEvents();
+    this._unbindRovingTablists();
+    this._bindRovingTablists();
     this.drawCanvases();
+
+    if (focusedTab) {
+      const restoredTab = this.el.querySelector<HTMLElement>(`[role="tab"][data-tab="${focusedTab}"]`);
+      restoredTab?.focus();
+    } else if (focusedId) {
+      const restored = this.el.querySelector<HTMLElement>(`#${CSS.escape(focusedId)}`);
+      if (restored) {
+        restored.focus();
+        if (restored instanceof HTMLInputElement && focusedSelStart !== null && focusedSelEnd !== null) {
+          try {
+            restored.setSelectionRange(focusedSelStart, focusedSelEnd);
+          } catch {
+            // number inputs do not support setSelectionRange
+          }
+        }
+      }
+    }
   }
 
   private renderTabContent(): string {
@@ -970,7 +1294,7 @@ export class LinetoolsToolkitModal {
       return `
         <div class="lt-tk-canvas-card">
           <div class="lt-tk-canvas-title">Multi-Ion Rest-Frame Velocity Stack (Normalized Flux vs Velocity)</div>
-          <canvas id="lt-stack-canvas" class="lt-tk-canvas" style="height: ${Math.max(300, res.analyses.length * 76)}px"></canvas>
+          <canvas role="img" id="lt-stack-canvas" class="lt-tk-canvas" style="height: ${Math.max(300, res.analyses.length * 76)}px" aria-label="Linetools lt stack plot"></canvas>
         </div>
         <div class="lt-tk-canvas-card">
           <div class="lt-tk-canvas-title">Transition Measurements (W<sub>r</sub>, AODM log<sub>10</sub> N<sub>a</sub>, Kinematics)</div>
@@ -1014,7 +1338,7 @@ export class LinetoolsToolkitModal {
       return `
         <div class="lt-tk-canvas-card">
           <div class="lt-tk-canvas-title">Apparent Column Density Profile log<sub>10</sub> N<sub>a</sub>(v) vs Velocity</div>
-          <canvas id="lt-aodm-canvas" class="lt-tk-canvas"></canvas>
+          <canvas role="img" id="lt-aodm-canvas" class="lt-tk-canvas" aria-label="Linetools lt aodm plot"></canvas>
         </div>
         <div class="lt-tk-canvas-card">
           <div class="lt-tk-canvas-title">Reconciled CGM AbsSystem: ${escapeHtml(res.abs_system.name)} (${res.abs_system.n_ions} ions)</div>
@@ -1098,7 +1422,7 @@ export class LinetoolsToolkitModal {
       return `
         <div class="lt-tk-canvas-card">
           <div class="lt-tk-field" style="margin-bottom: 10px;">
-            <label class="lt-tk-label" for="lt-cat-filter">Filter Morton 2003 / Cashman+17 Transitions (${filtered.length} shown)</label>
+            <label id="lt-cat-filter-label" class="lt-tk-label" for="lt-cat-filter">Filter Morton 2003 / Cashman+17 Transitions (${filtered.length} shown)</label>
             <input id="lt-cat-filter" class="lt-tk-input" type="text" placeholder="Search ion, wavelength, or source (e.g. OVI, SiII, Cashman)..." value="${escapeHtml(this.catalogFilter)}" />
           </div>
           <table class="lt-tk-table">
@@ -1113,22 +1437,8 @@ export class LinetoolsToolkitModal {
                 <th>Sightline</th>
               </tr>
             </thead>
-            <tbody>
-              ${filtered
-                .map((t) => {
-                  const active = this.request.transitions.includes(t.id);
-                  const lObs = t.lambda_rest_a * (1 + this.request.z_abs);
-                  return `<tr>
-                    <td><strong>${escapeHtml(t.id)}</strong></td>
-                    <td>${escapeHtml(t.ion)}</td>
-                    <td>${fmtFinite(t.lambda_rest_a, 4)}</td>
-                    <td>${fmtFinite(lObs, 2)}</td>
-                    <td>${fmtFinite(t.f_osc, 4)}</td>
-                    <td>${escapeHtml(t.source)}</td>
-                    <td><button type="button" class="lt-tk-btn" data-toggle-line="${escapeHtml(t.id)}">${active ? 'Remove' : 'Add'}</button></td>
-                  </tr>`;
-                })
-                .join('')}
+            <tbody id="lt-cat-tbody">
+              ${this.renderCatalogRows(filtered)}
             </tbody>
           </table>
         </div>
@@ -1147,8 +1457,316 @@ export class LinetoolsToolkitModal {
     `;
   }
 
+  private renderCatalogRows(filtered: AtomicTransition[]): string {
+    const singleTransition = this.request.transitions.length <= 1;
+    return filtered
+      .map((t) => {
+        const active = this.request.transitions.includes(t.id);
+        const disableRemove = active && singleTransition;
+        const lObs = t.lambda_rest_a * (1 + this.request.z_abs);
+        return `<tr>
+          <td><strong>${escapeHtml(t.id)}</strong></td>
+          <td>${escapeHtml(t.ion)}</td>
+          <td>${fmtFinite(t.lambda_rest_a, 4)}</td>
+          <td>${fmtFinite(lObs, 2)}</td>
+          <td>${fmtFinite(t.f_osc, 4)}</td>
+          <td>${escapeHtml(t.source)}</td>
+          <td><button type="button" class="lt-tk-btn" data-toggle-line="${escapeHtml(t.id)}" ${disableRemove ? 'disabled aria-disabled="true"' : ''}>${active ? 'Remove' : 'Add'}</button></td>
+        </tr>`;
+      })
+      .join('');
+  }
+
+  private applyUpstreamResult(res: UpstreamRunResponse): void {
+    if (res.engine_mode !== 'upstream' || !res.result || !this.result) return;
+    const payload = res.result;
+    const rawList = Array.isArray(payload.transitions)
+      ? (payload.transitions as Array<Record<string, unknown>>)
+      : [payload];
+    if (rawList.length === 0) return;
+
+    let updatedCount = 0;
+    const updatedAnalyses = this.result.analyses.map((a) => {
+      const match = rawList.find((row) => {
+        const rowId = typeof row.id === 'string' ? row.id.trim().toLowerCase() : '';
+        const rowTrans = typeof row.transition === 'string' ? row.transition.trim().toLowerCase() : '';
+        const rowWrest = Number(row.wrest_angstrom);
+        return (
+          (rowId && rowId === a.transition.id.toLowerCase()) ||
+          (rowTrans && rowTrans === a.transition.id.toLowerCase()) ||
+          (Number.isFinite(rowWrest) && Math.abs(rowWrest - a.transition.lambda_rest_a) < 0.15)
+        );
+      });
+      if (!match) return a;
+      updatedCount += 1;
+      const ewA = Number(match.rest_ew_angstrom);
+      const sigEwA = Number(match.rest_ew_err_angstrom);
+      const ewMa = Number.isFinite(Number(match.ew_rest_ma))
+        ? Number(match.ew_rest_ma)
+        : Number.isFinite(ewA)
+          ? ewA * 1000
+          : a.ew_rest_ma;
+      const sigEwMa = Number.isFinite(Number(match.sigma_ew_rest_ma))
+        ? Number(match.sigma_ew_rest_ma)
+        : Number.isFinite(sigEwA)
+          ? sigEwA * 1000
+          : a.sigma_ew_rest_ma;
+      const logN = match.log_n_aodm !== null && match.log_n_aodm !== undefined && Number.isFinite(Number(match.log_n_aodm))
+        ? Number(match.log_n_aodm)
+        : a.log_n_a;
+      const sigLogN = match.log_n_err !== null && match.log_n_err !== undefined && Number.isFinite(Number(match.log_n_err))
+        ? Number(match.log_n_err)
+        : a.sigma_log_n_a;
+      const flagN = Number(match.flag_n);
+      const flag =
+        flagN === 2 ? 'saturated' : flagN === 3 ? 'upper_limit' : flagN === 1 ? 'detected' : a.flag;
+      return {
+        ...a,
+        ew_rest_a: Number.isFinite(ewA) ? ewA : a.ew_rest_a,
+        ew_rest_ma: ewMa,
+        sigma_ew_rest_ma: sigEwMa,
+        log_n_a: logN,
+        sigma_log_n_a: sigLogN,
+        flag,
+      };
+    });
+
+    if (updatedCount === 0) return;
+
+    const nDetected = updatedAnalyses.filter((a) => a.flag === 'detected').length;
+    const nSaturated = updatedAnalyses.filter((a) => a.flag === 'saturated').length;
+    const nUpper = updatedAnalyses.filter((a) => a.flag === 'upper_limit').length;
+    const updatedIons = this.result.abs_system.ions.map((ion) => {
+      const group = updatedAnalyses.filter((a) => a.transition.ion_key === ion.ion_key);
+      if (group.length === 0) return ion;
+      const det = group.filter((a) => a.flag === 'detected');
+      if (det.length > 0) {
+        const meanLogN = det.reduce((acc, a) => acc + a.log_n_a, 0) / det.length;
+        const meanSig = det.reduce((acc, a) => acc + a.sigma_log_n_a, 0) / det.length;
+        return { ...ion, adopted_log_n: meanLogN, sigma_log_n: meanSig, measurement_flag: 'detected' };
+      }
+      const sat = group.filter((a) => a.flag === 'saturated');
+      if (sat.length > 0) {
+        const best = sat.reduce((acc, a) => (a.log_n_a > acc.log_n_a ? a : acc), sat[0]);
+        return { ...ion, adopted_log_n: best.log_n_a, sigma_log_n: best.sigma_log_n_a, measurement_flag: 'lower_limit' };
+      }
+      const bestUl = group.reduce((acc, a) => (a.log_n_a < acc.log_n_a ? a : acc), group[0]);
+      return { ...ion, adopted_log_n: bestUl.log_n_a, sigma_log_n: 0, measurement_flag: 'upper_limit' };
+    });
+
+    this.result = {
+      ...this.result,
+      engine: 'upstream_linetools',
+      analyses: updatedAnalyses,
+      abs_system: {
+        ...this.result.abs_system,
+        n_detected: nDetected,
+        n_saturated: nSaturated,
+        n_upper_limits: nUpper,
+        ions: updatedIons,
+      },
+    };
+    this.render();
+  }
+
+  private ensureRealToolsBar(): Wave3dRealToolsBar {
+    if (!this.realToolsBar) {
+      this.realToolsBar = new Wave3dRealToolsBar({
+        toolkit: 'linetools',
+        envGroup: 'cgm',
+        upstreamLabel: 'linetools + specutils',
+        acceptExtensions: ['.fits', '.fit', '.csv', '.tsv', '.txt', '.dat', '.ecsv', '.json'],
+        uploadHint: '1D Spectrum FITS / CSV',
+        getParams: () => {
+          this.readInputsIntoRequest();
+          return {
+            preset_id: this.request.preset_id,
+            z_abs: this.request.z_abs,
+            v_window_kms: this.request.v_window_kms,
+            v_min_kms: this.request.v_int_min_kms,
+            v_max_kms: this.request.v_int_max_kms,
+            resolving_power: this.request.resolving_power,
+            snr: this.request.snr,
+            seed: this.request.seed,
+            transitions: [...this.request.transitions],
+            wrest_angstrom: this.result?.analyses[0]?.transition.lambda_rest_a ?? 1215.6701,
+          };
+        },
+        getScriptExport: () =>
+          this.result
+            ? { filename: 'run_linetools.py', content: this.result.run_linetools_py }
+            : null,
+        getJsonExport: (_prov, _upload, upstreamResult) =>
+          this.result || upstreamResult?.result
+            ? { filename: `linetools_${this.request.preset_id}.json`, data: this.result }
+            : null,
+        getCsvExport: (_upload, upstreamResult) => {
+          if (this.result) {
+            const prefix = upstreamResult?.engine_mode === 'upstream' ? 'linetools_upstream' : 'linetools';
+            return {
+              filename: `${prefix}_${this.request.preset_id}.csv`,
+              headers: [...LINETOOLS_CSV_HEADERS],
+              rows: buildLinetoolsCsvRows(this.result),
+            };
+          }
+          if (upstreamResult?.engine_mode === 'upstream' && upstreamResult.result) {
+            const r = upstreamResult.result;
+            const list = Array.isArray(r.transitions)
+              ? (r.transitions as Array<Record<string, unknown>>)
+              : [r];
+            return {
+              filename: `linetools_upstream_${this.request.preset_id}.csv`,
+              headers: [...LINETOOLS_CSV_HEADERS],
+              rows: list.map((row) => {
+                const w0 = Number(row.wrest_angstrom ?? 0);
+                const z = Number(row.z_abs ?? this.request.z_abs);
+                const ewMa = Number.isFinite(Number(row.ew_rest_ma))
+                  ? Number(row.ew_rest_ma)
+                  : Number(row.rest_ew_angstrom ?? 0) * 1000;
+                const sigEwMa = Number.isFinite(Number(row.sigma_ew_rest_ma))
+                  ? Number(row.sigma_ew_rest_ma)
+                  : Number(row.rest_ew_err_angstrom ?? 0) * 1000;
+                const tid = String(row.id ?? row.transition ?? '');
+                return [
+                  tid,
+                  tid.split(' ')[0] || tid,
+                  w0,
+                  Number((w0 * (1 + z)).toFixed(4)),
+                  ewMa,
+                  sigEwMa,
+                  row.log_n_aodm === null || row.log_n_aodm === undefined ? null : Number(row.log_n_aodm),
+                  row.log_n_err === null || row.log_n_err === undefined ? null : Number(row.log_n_err),
+                  0,
+                  0,
+                  'detected',
+                ];
+              }),
+            };
+          }
+          return null;
+        },
+        onUploadChanged: (upload) => {
+          this.readInputsIntoRequest();
+          if (!upload) {
+            this.request.spectrum = undefined;
+            void this.runAnalysis();
+            return;
+          }
+          const parsed = parseUploadedSpectrum1D(upload);
+          if (parsed) {
+            this.request.spectrum = parsed;
+            void this.runAnalysis();
+          } else {
+            this.request.spectrum = undefined;
+          }
+        },
+        onUpstreamResult: (res) => {
+          this.applyUpstreamResult(res);
+        },
+        onStatusChanged: (mode, label) => {
+          this.syncEngineBadge(mode, label);
+        },
+        onNotify: (msg, detail) => this.opts.onNotify?.(msg, detail),
+      });
+    }
+    return this.realToolsBar;
+  }
+
+  private switchTab(next: LinetoolsTab): void {
+    if (next === this.activeTab) return;
+    this.readInputsIntoRequest();
+    this.activeTab = next;
+
+    this.el.querySelectorAll<HTMLButtonElement>('[role="tab"][data-tab]').forEach((tabBtn) => {
+      const selected = tabBtn.dataset.tab === next;
+      tabBtn.setAttribute('aria-selected', String(selected));
+      tabBtn.setAttribute('tabindex', selected ? '0' : '-1');
+    });
+
+    const panel = this.el.querySelector<HTMLElement>('.lt-tk-panel');
+    if (panel) {
+      if (this.resizeObserver) {
+        this.resizeObserver.disconnect();
+        this.resizeObserver = null;
+      }
+      panel.id = `lt-panel-${next}`;
+      panel.setAttribute('aria-labelledby', `lt-tab-${next}`);
+      panel.innerHTML = this.renderTabContent();
+      this.bindPanelEvents();
+      this.drawCanvases();
+    } else {
+      this.render();
+    }
+  }
+
+  private bindPanelEvents(): void {
+    const panel = this.el.querySelector<HTMLElement>('.lt-tk-panel');
+    if (!panel) return;
+
+    panel.querySelectorAll<HTMLButtonElement>('[data-toggle-line]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = btn.dataset.toggleLine;
+        if (!id) return;
+        this.readInputsIntoRequest();
+        if (this.request.transitions.includes(id)) {
+          if (this.request.transitions.length > 1) {
+            this.request.transitions = this.request.transitions.filter((t) => t !== id);
+            void this.runAnalysis();
+          }
+        } else if (this.request.transitions.length < 24) {
+          this.request.transitions = [...this.request.transitions, id];
+          void this.runAnalysis();
+        }
+      });
+    });
+
+    const catInput = panel.querySelector<HTMLInputElement>('#lt-cat-filter');
+    catInput?.addEventListener('input', () => {
+      this.readInputsIntoRequest();
+      this.catalogFilter = catInput.value;
+      const res = this.result;
+      const tbody = panel.querySelector<HTMLElement>('#lt-cat-tbody');
+      const label = panel.querySelector<HTMLElement>('#lt-cat-filter-label');
+      if (res && tbody) {
+        const q = this.catalogFilter.trim().toLowerCase();
+        const filtered = res.catalog_matches.filter((t) => {
+          if (!q) return true;
+          return (
+            t.id.toLowerCase().includes(q) ||
+            t.ion.toLowerCase().includes(q) ||
+            t.source.toLowerCase().includes(q)
+          );
+        });
+        if (label) {
+          label.textContent = `Filter Morton 2003 / Cashman+17 Transitions (${filtered.length} shown)`;
+        }
+        tbody.innerHTML = this.renderCatalogRows(filtered);
+        tbody.querySelectorAll<HTMLButtonElement>('[data-toggle-line]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const id = btn.dataset.toggleLine;
+            if (!id) return;
+            this.readInputsIntoRequest();
+            if (this.request.transitions.includes(id)) {
+              if (this.request.transitions.length > 1) {
+                this.request.transitions = this.request.transitions.filter((t) => t !== id);
+                void this.runAnalysis();
+              }
+            } else if (this.request.transitions.length < 24) {
+              this.request.transitions = [...this.request.transitions, id];
+              void this.runAnalysis();
+            }
+          });
+        });
+      }
+    });
+  }
+
   private bindEvents(): void {
     const root = this.el;
+    const rtSlot = root.querySelector<HTMLElement>('[data-lt-realtools-slot]');
+    if (rtSlot) {
+      rtSlot.appendChild(this.ensureRealToolsBar().el);
+    }
 
     root.querySelector('[data-act="close"]')?.addEventListener('click', () => this.close());
     root.querySelector('[data-act="popout"]')?.addEventListener('click', () => {
@@ -1169,8 +1787,13 @@ export class LinetoolsToolkitModal {
     const presetEl = root.querySelector<HTMLSelectElement>('#lt-preset');
     presetEl?.addEventListener('change', () => {
       const chosen = this.result?.presets.find((p) => p.id === presetEl.value);
+      const currentSpec = this.request.spectrum;
       if (chosen) {
-        this.request = { ...chosen.request, transitions: [...chosen.request.transitions] };
+        this.request = {
+          ...chosen.request,
+          transitions: [...chosen.request.transitions],
+          spectrum: currentSpec,
+        };
       } else {
         this.request.preset_id = presetEl.value;
       }
@@ -1180,9 +1803,8 @@ export class LinetoolsToolkitModal {
     root.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
       btn.addEventListener('click', () => {
         const next = btn.dataset.tab as LinetoolsTab | undefined;
-        if (next && next !== this.activeTab) {
-          this.activeTab = next;
-          this.render();
+        if (next) {
+          this.switchTab(next);
         }
       });
     });
@@ -1191,37 +1813,14 @@ export class LinetoolsToolkitModal {
       btn.addEventListener('click', () => {
         const id = btn.dataset.removeLine;
         if (id && this.request.transitions.length > 1) {
+          this.readInputsIntoRequest();
           this.request.transitions = this.request.transitions.filter((t) => t !== id);
           void this.runAnalysis();
         }
       });
     });
 
-    root.querySelectorAll<HTMLButtonElement>('[data-toggle-line]').forEach((btn) => {
-      btn.addEventListener('click', () => {
-        const id = btn.dataset.toggleLine;
-        if (!id) return;
-        if (this.request.transitions.includes(id)) {
-          if (this.request.transitions.length > 1) {
-            this.request.transitions = this.request.transitions.filter((t) => t !== id);
-          }
-        } else if (this.request.transitions.length < 24) {
-          this.request.transitions = [...this.request.transitions, id];
-        }
-        void this.runAnalysis();
-      });
-    });
-
-    const catInput = root.querySelector<HTMLInputElement>('#lt-cat-filter');
-    catInput?.addEventListener('input', () => {
-      this.catalogFilter = catInput.value;
-      this.render();
-      const restored = this.el.querySelector<HTMLInputElement>('#lt-cat-filter');
-      if (restored) {
-        restored.focus();
-        restored.setSelectionRange(restored.value.length, restored.value.length);
-      }
-    });
+    this.bindPanelEvents();
   }
 
   private readInputsIntoRequest(): void {
@@ -1377,9 +1976,12 @@ export class LinetoolsToolkitModal {
 
     const padL = 62;
     const padR = 20;
-    const padT = 22;
-    const padB = 40;
     const plotW = Math.max(80, w - padL - padR);
+    const legendCols = Math.max(1, Math.floor((plotW - 12) / 96));
+    const legendColW = Math.floor((plotW - 12) / legendCols);
+    const legendRows = Math.max(1, Math.ceil(res.analyses.length / legendCols));
+    const padT = 12 + legendRows * 15;
+    const padB = 40;
     const plotH = Math.max(80, h - padT - padB);
     const vMin = res.v_int_min_kms - 40;
     const vMax = res.v_int_max_kms + 40;
@@ -1388,7 +1990,7 @@ export class LinetoolsToolkitModal {
     let yMax = 13.8;
     for (const a of res.analyses) {
       for (const p of a.slice) {
-        if (p.in_window && p.n_a_v > 0) {
+        if (p.v_kms >= vMin && p.v_kms <= vMax && p.n_a_v > 0) {
           const lg = Math.log10(p.n_a_v);
           if (Number.isFinite(lg)) {
             yMin = Math.min(yMin, Math.floor(lg));
@@ -1401,21 +2003,39 @@ export class LinetoolsToolkitModal {
     const xOf = (v: number) => padL + ((v - vMin) / Math.max(1, vMax - vMin)) * plotW;
     const yOf = (lg: number) => padT + plotH - ((lg - yMin) / Math.max(0.5, yMax - yMin)) * plotH;
 
-    // Grid
+    // Integration window highlight [v_int_min_kms, v_int_max_kms]
+    const xInt0 = xOf(res.v_int_min_kms);
+    const xInt1 = xOf(res.v_int_max_kms);
+    ctx.fillStyle = light ? 'rgba(2, 132, 199, 0.08)' : 'rgba(56, 189, 248, 0.10)';
+    ctx.fillRect(xInt0, padT, xInt1 - xInt0, plotH);
+
+    // Grid border
     ctx.strokeStyle = light ? '#e2e8f0' : 'rgba(148, 163, 184, 0.16)';
     ctx.lineWidth = 1;
     ctx.strokeRect(padL, padT, plotW, plotH);
 
-    // Curves
+    // Curves (break path across continuum noise gaps where n_a_v <= 0)
     res.analyses.forEach((a, idx) => {
-      ctx.strokeStyle = palette[idx % palette.length];
+      const color = palette[idx % palette.length];
+      ctx.strokeStyle = color;
       ctx.lineWidth = 1.8;
       ctx.beginPath();
       let started = false;
+      const satPts: Array<[number, number]> = [];
       for (const p of a.slice) {
-        if (p.v_kms < vMin || p.v_kms > vMax || p.n_a_v <= 0) continue;
+        if (p.v_kms < vMin || p.v_kms > vMax) {
+          started = false;
+          continue;
+        }
+        if (p.n_a_v <= 0) {
+          started = false;
+          continue;
+        }
         const lg = Math.log10(p.n_a_v);
-        if (!Number.isFinite(lg)) continue;
+        if (!Number.isFinite(lg)) {
+          started = false;
+          continue;
+        }
         const x = xOf(p.v_kms);
         const y = yOf(Math.max(yMin, Math.min(yMax, lg)));
         if (!started) {
@@ -1424,13 +2044,31 @@ export class LinetoolsToolkitModal {
         } else {
           ctx.lineTo(x, y);
         }
+        if (p.saturated) {
+          satPts.push([x, y]);
+        }
       }
       ctx.stroke();
 
-      // Legend chip
-      const lx = padL + 10 + (idx % 4) * 110;
-      const ly = padT + 14 + Math.floor(idx / 4) * 15;
-      ctx.fillStyle = palette[idx % palette.length];
+      // Mark saturated pixels with upward-pointing lower-limit triangles
+      if (satPts.length > 0) {
+        ctx.fillStyle = color;
+        for (const [sx, sy] of satPts) {
+          ctx.beginPath();
+          ctx.moveTo(sx, sy - 4);
+          ctx.lineTo(sx - 3, sy + 2);
+          ctx.lineTo(sx + 3, sy + 2);
+          ctx.closePath();
+          ctx.fill();
+        }
+      }
+
+      // Wrapped legend chip inside reserved top band (never clips off narrow canvases)
+      const col = idx % legendCols;
+      const row = Math.floor(idx / legendCols);
+      const lx = padL + 6 + col * legendColW;
+      const ly = 14 + row * 15;
+      ctx.fillStyle = color;
       ctx.fillRect(lx, ly - 8, 10, 3);
       ctx.fillStyle = light ? '#0f172a' : '#e2e8f0';
       ctx.font = `600 10px ${UI_SANS}`;

@@ -9,6 +9,8 @@ const MODAL_BACKDROP_OPEN_SELECTOR =
 const MODAL_BACKDROP_ANY_SELECTOR =
   '.modal-backdrop, .vo-backdrop, .ion-zoom-backdrop, .palette-backdrop, .obs2d-ds9-overlay';
 const MODAL_DIALOG_SELECTOR = '[role="dialog"][aria-modal="true"]';
+const MENU_DROPDOWN_OPEN_SELECTOR = '.menu-dropdown.open';
+const NON_MODAL_DRAWER_SELECTOR = '[role="dialog"][aria-modal="false"]';
 
 const INTERACTIVE_SPACE_SELECTOR = [
   'button',
@@ -82,6 +84,37 @@ export function hasOpenMenuOverlay(): boolean {
   )) {
     if (isOverlayVisible(el)) return true;
   }
+  return false;
+}
+
+/**
+ * Returns true if any open header menu dropdown (`.menu-dropdown.open`) or
+ * non-modal drawer (`[role="dialog"][aria-modal="false"]`, excluding floating windows)
+ * is currently visible so lower-precedence Escape listeners yield cleanly.
+ */
+export function hasOpenMenuOrNonModalDrawer(excludeEl?: HTMLElement | null): boolean {
+  if (typeof document === 'undefined') return false;
+
+  const isExcluded = (el: HTMLElement): boolean =>
+    Boolean(excludeEl && (el === excludeEl || excludeEl.contains(el)));
+
+  for (const menu of document.querySelectorAll<HTMLElement>(MENU_DROPDOWN_OPEN_SELECTOR)) {
+    if (isExcluded(menu)) continue;
+    if (isOverlayVisible(menu)) return true;
+  }
+
+  for (const dialog of document.querySelectorAll<HTMLElement>(NON_MODAL_DRAWER_SELECTOR)) {
+    if (isExcluded(dialog)) continue;
+    if (
+      dialog.classList?.contains('cgs-fw-window') ||
+      dialog.className?.split(/\s+/).includes('cgs-fw-window') ||
+      Boolean(dialog.dataset?.floatingWindowId)
+    ) {
+      continue;
+    }
+    if (isOverlayVisible(dialog)) return true;
+  }
+
   return false;
 }
 

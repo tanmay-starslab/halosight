@@ -141,6 +141,53 @@ export function isTrustedViewportKeydownMessage(
   if (expectedOrigin !== 'null' && ev.origin !== expectedOrigin) {
     return false;
   }
+  if (expectedOrigin === 'null' && ev.origin && ev.origin !== 'null') {
+    return false;
+  }
+  return true;
+}
+
+/**
+ * Origin and source verification for `cgs-ray-selected` window messages handled by `SpectraPane`.
+ * Delegates to `isTrustedViewportMessage` when wired by `main.ts`, and otherwise verifies
+ * origin + source against the mounted viewport iframe or host origin.
+ */
+export function isTrustedViewportRayMessage(
+  ev: MessageEvent,
+  opts?: {
+    isTrustedViewportMessage?: (ev: MessageEvent) => boolean;
+    documentRef?: Document | null;
+    windowRef?: Window | null;
+    apiBase?: string;
+  },
+): boolean {
+  if (opts?.isTrustedViewportMessage) {
+    return opts.isTrustedViewportMessage(ev);
+  }
+  const win = opts?.windowRef ?? (typeof window !== 'undefined' ? window : null);
+  const doc = opts?.documentRef ?? (typeof document !== 'undefined' ? document : null);
+  const iframe = doc?.querySelector?.<HTMLIFrameElement>('.viewport-iframe, iframe[src*="unified3d"]') ?? null;
+  const hostOrigin = win?.location ? win.location.origin : '';
+  const iframeSrc = iframe?.getAttribute?.('src') ?? iframe?.src;
+  const expectedOrigin = resolveViewportExpectedOrigin(hostOrigin, iframeSrc, opts?.apiBase);
+  const winMsgCtor =
+    (win as (Window & { MessageEvent?: typeof MessageEvent }) | null)?.MessageEvent ??
+    (typeof MessageEvent === 'function' ? MessageEvent : undefined);
+  const isMsgEvent = typeof winMsgCtor === 'function' && ev instanceof winMsgCtor;
+  if (typeof ev.origin === 'string' && ev.origin.length > 0) {
+    if (expectedOrigin && expectedOrigin !== 'null') {
+      if (ev.origin !== expectedOrigin) return false;
+    } else if (ev.origin !== 'null') {
+      return false;
+    }
+  } else if (win && isMsgEvent && expectedOrigin && expectedOrigin !== 'null') {
+    return false;
+  }
+  if (iframe?.contentWindow) {
+    if (ev.source !== iframe.contentWindow) return false;
+  } else if (win && (ev.source === win || (isMsgEvent && !ev.source))) {
+    return false;
+  }
   return true;
 }
 
@@ -206,6 +253,72 @@ export function disposeTauriListenerBag(bag: TauriListenerBag): void {
       // ignore
     }
   }
+}
+
+export interface ResilientAsyncCache<T> {
+  get: () => Promise<T>;
+  reset: () => void;
+}
+
+/**
+ * Caches an in-flight/resolved async loader promise while clearing failed attempts
+ * on rejection so subsequent calls can retry cleanly after transient chunk errors.
+ */
+export function createResilientAsyncCache<T>(loader: () => Promise<T>): ResilientAsyncCache<T> {
+  let pending: Promise<T> | null = null;
+  let resolved: T | null = null;
+  let hasResolved = false;
+
+  return {
+    get: () => {
+      if (hasResolved) return Promise.resolve(resolved as T);
+      if (!pending) {
+        pending = loader()
+          .then((val) => {
+            resolved = val;
+            hasResolved = true;
+            return val;
+          })
+          .catch((err) => {
+            pending = null;
+            throw err;
+          });
+      }
+      return pending;
+    },
+    reset: () => {
+      pending = null;
+      resolved = null;
+      hasResolved = false;
+    },
+  };
+}
+
+export interface PaletteOpenStoreLike {
+  get: () => { paletteOpen: boolean };
+  patch: (partial: { paletteOpen: boolean }) => void;
+  subscribe: (
+    fn: (state: { paletteOpen: boolean }, changed: ReadonlySet<string>) => void,
+  ) => () => void;
+}
+
+/**
+ * Subscribe to `paletteOpen` transitions and ensure chunk-load failures reset
+ * `paletteOpen: false` without raising unhandled promise rejections.
+ */
+export function bindPaletteLoaderToStore<T>(
+  storeLike: PaletteOpenStoreLike,
+  ensurePaletteLoaded: () => Promise<T>,
+): () => void {
+  return storeLike.subscribe((st, changed) => {
+    if (changed.has('paletteOpen') && st.paletteOpen) {
+      void ensurePaletteLoaded().catch(() => {
+        if (storeLike.get().paletteOpen) {
+          storeLike.patch({ paletteOpen: false });
+        }
+      });
+    }
+  });
 }
 
 /**
@@ -360,13 +473,15 @@ export function sanitizeProjectBundleRay(
     sightline && typeof sightline.enabled === 'boolean' ? sightline.enabled : undefined;
 
   if (sightline && typeof sightline.impact_kpc === 'number' && Number.isFinite(sightline.impact_kpc)) {
-    rayPatch.impactB = Math.max(0.02, Math.min(0.92, sightline.impact_kpc / safeHalfBox));
+    rayPatch.impactB = Math.max(0, Math.min(0.95, sightline.impact_kpc / safeHalfBox));
   }
   if (sightline && typeof sightline.angle_deg === 'number' && Number.isFinite(sightline.angle_deg)) {
     rayPatch.azimuthDeg = ((sightline.angle_deg % 360) + 360) % 360;
+  } else if (viewport && typeof viewport.azimuth_deg === 'number' && Number.isFinite(viewport.azimuth_deg)) {
+    rayPatch.azimuthDeg = ((viewport.azimuth_deg % 360) + 360) % 360;
   }
   if (viewport && typeof viewport.elevation_deg === 'number' && Number.isFinite(viewport.elevation_deg)) {
-    rayPatch.inclinationDeg = Math.max(10, Math.min(170, 90 - viewport.elevation_deg));
+    rayPatch.inclinationDeg = Math.max(5, Math.min(175, 90 - viewport.elevation_deg));
   }
 
   return { sightlineEnabled, rayPatch };

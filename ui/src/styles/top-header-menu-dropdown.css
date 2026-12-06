@@ -1,5 +1,9 @@
 /* TopHeader Application Menu Bar Dropdowns — lazy-loaded on first menu open (Wave-108F) */
 
+.top-header.has-open-menu {
+  z-index: calc(var(--z-modal) - 10);
+}
+
 .menu-dropdown {
   position: absolute;
   top: 34px;

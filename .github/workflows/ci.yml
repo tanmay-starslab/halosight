@@ -23,26 +23,26 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@v1
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: 1.100.1
           components: clippy
 
       - name: Cache Cargo registry & build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Setup Python for the HDF5 bridge
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.12"
           cache: pip
           cache-dependency-path: .github/workflows/ci.yml
 
       - name: Install HDF5 bridge dependencies
-        run: python -m pip install numpy h5py scipy
+        run: python -m pip install numpy h5py scipy "yt>=4.3,<5"
 
       - name: Run cargo clippy
         run: cargo clippy --locked --workspace --all-targets -- -D warnings
@@ -50,6 +50,7 @@ jobs:
       - name: Run cargo test
         env:
           CGS_REQUIRE_H5: "1"
+          CGS_REQUIRE_YT: "1"
         run: cargo test --locked --workspace
 
   build-flag-parity:
@@ -57,15 +58,15 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@v1
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: 1.100.1
 
       - name: Cache Cargo registry & build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       # Release outputs must not depend on the CPU level: the desktop installers are built for
       # the x86-64 baseline, everything else for x86-64-v2 (.cargo/config.toml).
@@ -85,12 +86,12 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           fetch-depth: 0
 
       - name: Setup Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.12"
           cache: pip
@@ -102,18 +103,85 @@ jobs:
       - name: Run pytest
         run: python -m pytest -q scripts/tests python/cgs_client/tests scripts/test_cgs_live_client.py
 
+      - name: Verify release readiness invariants
+        run: python3 scripts/verify_release_readiness.py
+
       - name: Astro-3DGS Moment-Conservation Sanity Gate
-        run: python3 scripts/benchmark_astro_3dgs.py --counts 2000 --ratios 1 4 16 --grid-size 64 --json-out /tmp/astro3dgs-ci-bench.json
+        run: |
+          python3 scripts/benchmark_astro_3dgs.py --counts 2000 --ratios 1 4 16 --grid-size 64 --json-out /tmp/astro3dgs-ci-bench.json
+          python3 scripts/generate_ac_paper_figures.py --bench-json /tmp/astro3dgs-ci-bench.json --out-dir /tmp/astro3dgs-ci-figures --quiet
+
+  python-sdk:
+    name: Python SDK (Py ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - python-version: "3.9"
+            os: ubuntu-22.04
+          - python-version: "3.12"
+            os: ubuntu-latest
+          - python-version: "3.13"
+            os: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+
+      - name: Setup Python ${{ matrix.python-version }}
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+          cache-dependency-path: .github/workflows/ci.yml
+
+      - name: Install SDK test & build tools
+        run: |
+          python -m pip install --upgrade pip build pytest
+          if [ "${{ matrix.python-version }}" != "3.9" ]; then
+            python -m pip install numpy h5py mypy
+          fi
+
+      - name: Verify standalone pytest collection and run SDK tests
+        run: |
+          for test_file in python/cgs_client/tests/test_*.py; do
+            python -m pytest -q "$test_file"
+          done
+          python -m pytest -q python/cgs_client/tests
+
+      - name: Type-check cgs_client with mypy --strict
+        if: matrix.python-version != '3.9'
+        run: python -m mypy --strict python/cgs_client/cgs_client
+
+      - name: Build sdist/wheel and verify isolated package install
+        run: |
+          python -m build --outdir "${RUNNER_TEMP}/cgs-dist" python/cgs_client
+          python -m venv "${RUNNER_TEMP}/cgs-smoke"
+          "${RUNNER_TEMP}/cgs-smoke/bin/pip" install --no-cache-dir "${RUNNER_TEMP}"/cgs-dist/*.whl
+          "${RUNNER_TEMP}/cgs-smoke/bin/python" - <<'PY'
+          import os
+          import pathlib
+          os.chdir(os.environ["RUNNER_TEMP"])
+          import cgs_client
+          from cgs_client import CgsClient, HaloSightWidget, ToolRegistry, halosight_tool
+          assert (pathlib.Path(cgs_client.__file__).resolve().parent / "py.typed").is_file()
+          reg = ToolRegistry()
+          @halosight_tool(registry=reg)
+          def ping(x: int) -> dict:
+              return {"x": x}
+          assert reg.call("ping", {"x": 2}) == {"x": 2}
+          assert isinstance(CgsClient("http://127.0.0.1:8790").embed(), HaloSightWidget)
+          PY
 
   grizli-signatures:
     name: Grizli API Signature Parity
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Setup Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.11"
           cache: pip
@@ -135,10 +203,10 @@ jobs:
         working-directory: ui
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Setup Node.js
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: "22"
           cache: npm
@@ -196,7 +264,7 @@ jobs:
           PY
 
       - name: Upload built UI bundle for browser smoke
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: ui-e2e-bundle
           path: ui/dist
@@ -209,32 +277,32 @@ jobs:
     timeout-minutes: 12
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Download built UI bundle
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: ui-e2e-bundle
           path: ui/dist
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@v1
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: 1.100.1
 
       - name: Cache Cargo registry & build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Build cgs-server (debug)
         run: cargo build --locked --bin cgs-server
 
       - name: Setup Node.js for axe-core
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
         with:
           node-version: "22"
 
       - name: Setup Python
-        uses: actions/setup-python@v6
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
           python-version: "3.12"
           cache: pip
@@ -272,10 +340,10 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@v1
+        uses: dtolnay/rust-toolchain@683b588c487a69d01f6c6ddf40f036ff682cc2c8 # v1
         with:
           toolchain: 1.100.1
           components: clippy
@@ -286,7 +354,7 @@ jobs:
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libssl-dev xdg-utils
 
       - name: Cache Cargo registry & build artifacts
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: |
             . -> target

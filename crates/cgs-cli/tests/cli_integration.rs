@@ -334,3 +334,108 @@ fn test_cli_completions_bash_zsh_fish_include_all_core_and_toolkit_subcommands()
         "invalid shell must exit non-zero"
     );
 }
+
+#[test]
+fn cgs_smart_flags_status_python_and_error_exit() {
+    // 1. --status --json
+    let st_out = Command::new(cgs_bin())
+        .args(["smart", "--status", "--json"])
+        .output()
+        .expect("run cgs smart --status --json");
+    assert!(
+        st_out.status.success(),
+        "cgs smart --status --json failed: {}",
+        String::from_utf8_lossy(&st_out.stderr)
+    );
+    let st_val: serde_json::Value =
+        serde_json::from_slice(&st_out.stdout).expect("valid status JSON");
+    assert_eq!(st_val["toolkit_id"], "smart");
+    assert_eq!(st_val["native_available"], true);
+
+    // 2. --python with explicit preset/z/walkers/steps/seed
+    let py_out = Command::new(cgs_bin())
+        .args([
+            "smart",
+            "--preset",
+            "local_ulirg_arp220",
+            "--z",
+            "0.018",
+            "--walkers",
+            "8",
+            "--steps",
+            "100",
+            "--seed",
+            "77",
+            "--python",
+        ])
+        .output()
+        .expect("run cgs smart --python");
+    assert!(
+        py_out.status.success(),
+        "cgs smart --python failed: {}",
+        String::from_utf8_lossy(&py_out.stderr)
+    );
+    let py_src = String::from_utf8_lossy(&py_out.stdout);
+    assert!(py_src.contains("PRESET_ID = \"local_ulirg_arp220\""));
+    assert!(py_src.contains("SEED = 77"));
+
+    // 3. Invalid preset returns non-zero exit code
+    let bad_out = Command::new(cgs_bin())
+        .args(["smart", "--preset", "nonexistent_preset"])
+        .output()
+        .expect("run cgs smart with invalid preset");
+    assert!(
+        !bad_out.status.success(),
+        "expected non-zero exit for unknown SMART preset"
+    );
+}
+
+#[test]
+fn cli_rascas_subflags_status_python_cfg_and_invalid_args() {
+    let status_out = Command::new(cgs_bin())
+        .args(["rascas", "--status"])
+        .output()
+        .expect("run cgs rascas --status");
+    assert!(
+        status_out.status.success(),
+        "cgs rascas --status failed: {}",
+        String::from_utf8_lossy(&status_out.stderr)
+    );
+    let status_txt = String::from_utf8_lossy(&status_out.stdout);
+    assert!(status_txt.contains("rascas") || status_txt.contains("RASCAS"));
+
+    let py_out = Command::new(cgs_bin())
+        .args(["rascas", "--python", "--line", "civ", "--instrument", "kcwi_medium"])
+        .output()
+        .expect("run cgs rascas --python");
+    assert!(
+        py_out.status.success(),
+        "cgs rascas --python failed: {}",
+        String::from_utf8_lossy(&py_out.stderr)
+    );
+    let py_txt = String::from_utf8_lossy(&py_out.stdout);
+    assert!(py_txt.contains("synthesize_mock_ifu_cube"));
+    assert!(py_txt.contains("LINE_KEY = \"civ\""));
+
+    let cfg_out = Command::new(cgs_bin())
+        .args(["rascas", "--cfg", "--line", "mgii"])
+        .output()
+        .expect("run cgs rascas --cfg");
+    assert!(
+        cfg_out.status.success(),
+        "cgs rascas --cfg failed: {}",
+        String::from_utf8_lossy(&cfg_out.stderr)
+    );
+    let cfg_txt = String::from_utf8_lossy(&cfg_out.stdout);
+    assert!(cfg_txt.contains("[RASCAS]"));
+    assert!(cfg_txt.contains("MgII-2796-2803"));
+
+    let bad_out = Command::new(cgs_bin())
+        .args(["rascas", "--line", "invalid_line"])
+        .output()
+        .expect("run cgs rascas invalid line");
+    assert!(
+        !bad_out.status.success(),
+        "invalid --line must exit non-zero"
+    );
+}

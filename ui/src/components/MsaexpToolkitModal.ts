@@ -674,6 +674,10 @@ export class MsaexpToolkitModal {
     return this.isOpen;
   }
 
+  public isModalOpen(): boolean {
+    return this.isOpen;
+  }
+
   public getBridgeStatus(): MsaexpBridgeStatus | null {
     return this.bridgeStatus;
   }
@@ -717,16 +721,18 @@ export class MsaexpToolkitModal {
     this.runAbortController = null;
   }
 
-  public close(): void {
+  public close(opts?: { silent?: boolean }): void {
     this.abortPendingRequests();
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.isOpen) return;
     this.isOpen = false;
     window.removeEventListener('keydown', this.handleKeyDown);
     this.el.classList.add('hidden');
     this.el.setAttribute('aria-hidden', 'true');
-    uisfx.play('popover-close');
-    this.previouslyFocused?.focus();
+    if (!opts?.silent) {
+      uisfx.play('popover-close');
+      this.previouslyFocused?.focus();
+    }
     this.previouslyFocused = null;
     this.options.onClose?.();
   }
@@ -875,13 +881,13 @@ export class MsaexpToolkitModal {
             <section class="msaexp-card">
               <h3>2D Rectified MSA Trace &amp; 1D Optimal Extraction Spectrum</h3>
               <div class="msaexp-canvas-wrap">
-                <canvas class="msaexp-canvas" data-canvas="spectrum"></canvas>
+                <canvas role="img" class="msaexp-canvas" data-canvas="spectrum" aria-label="2D Rectified MSA Trace & 1D Optimal Extraction Spectrum"></canvas>
               </div>
             </section>
             <section class="msaexp-card">
               <h3>Redshift Posterior p(z)</h3>
               <div class="msaexp-canvas-wrap msaexp-pz-wrap">
-                <canvas class="msaexp-canvas" data-canvas="pz"></canvas>
+                <canvas role="img" class="msaexp-canvas" data-canvas="pz" aria-label="Msaexp pz plot"></canvas>
               </div>
             </section>
             <section class="msaexp-card">

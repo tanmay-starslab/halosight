@@ -4,7 +4,6 @@
 
 .mhd-backdrop {
   z-index: var(--z-modal);
-  padding: 12px;
 }
 
 .mhd-card {

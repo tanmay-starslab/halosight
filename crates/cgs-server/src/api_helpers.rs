@@ -234,18 +234,18 @@ pub mod cosmo_igm_upstream {
         let names_json = serde_json::to_string(package_names).unwrap_or_else(|_| "[]".to_string());
         let probe_code = format!(
             r#"import importlib.metadata as md, importlib.util as iu, json, sys
-    names = {names_json}
-    out = {{}}
-    for name in names:
-        if iu.find_spec(name) is None:
-            out[name] = None
-            continue
-        try:
-            out[name] = md.version(name)
-        except Exception:
-            out[name] = "installed"
-    ver = f"{{sys.version_info.major}}.{{sys.version_info.minor}}.{{sys.version_info.micro}}"
-    print(json.dumps({{"python_version": ver, "packages": out}}))"#
+names = {names_json}
+out = {{}}
+for name in names:
+    if iu.find_spec(name) is None:
+        out[name] = None
+        continue
+    try:
+        out[name] = md.version(name)
+    except Exception:
+        out[name] = "installed"
+ver = f"{{sys.version_info.major}}.{{sys.version_info.minor}}.{{sys.version_info.micro}}"
+print(json.dumps({{"python_version": ver, "packages": out}}))"#
         );
 
         let mut cmd = tokio::process::Command::new(&python_exe);
@@ -304,23 +304,23 @@ pub mod cosmo_igm_upstream {
         )
     }
 
-    /// Execute the real upstream Python worker for one of the Wave 3a toolkits.
-    pub async fn run_upstream_cosmo_igm_worker(
+    /// Execute the real upstream Python worker for one of the Wave 3a toolkits,
+    /// returning `(StatusCode, serde_json::Value)` for callers that inspect or merge the JSON.
+    pub async fn run_upstream_cosmo_igm_worker_value(
         state: &AppState,
         toolkit_id: &str,
         payload: Value,
-    ) -> Response {
+    ) -> (StatusCode, Value) {
         if !payload.is_object() {
             return (
                 StatusCode::BAD_REQUEST,
-                Json(json!({
+                json!({
                     "ok": false,
                     "toolkit": toolkit_id,
                     "engine_mode": "analytical_preview",
                     "error": "Upstream request body must be a JSON object"
-                })),
-            )
-                .into_response();
+                }),
+            );
         }
 
         let script = match locate_worker_script() {
@@ -328,14 +328,13 @@ pub mod cosmo_igm_upstream {
             Err(msg) => {
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({
+                    json!({
                         "ok": false,
                         "toolkit": toolkit_id,
                         "engine_mode": "analytical_preview",
                         "error": msg
-                    })),
-                )
-                    .into_response();
+                    }),
+                );
             }
         };
 
@@ -351,71 +350,115 @@ pub mod cosmo_igm_upstream {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        crate::upstream_runner::configure_sanitized_python_env(&mut cmd);
         crate::envs::isolate_managed_python(&mut cmd, managed_group);
+        crate::security::prepare_isolated_subprocess(&mut cmd);
 
         let mut child = match cmd.spawn() {
             Ok(c) => c,
             Err(e) => {
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({
+                    json!({
                         "ok": false,
                         "toolkit": toolkit_id,
                         "engine_mode": "analytical_preview",
                         "error": format!("Failed to spawn upstream worker for {toolkit_id}: {e}")
-                    })),
-                )
-                    .into_response();
+                    }),
+                );
             }
         };
+        let mut pg_guard = crate::security::ChildProcessGroupGuard::new(child.id());
 
-        if let Some(mut stdin) = child.stdin.take() {
-            let bytes = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
-            let _ = stdin.write_all(&bytes).await;
-            let _ = stdin.shutdown().await;
-        }
+        let stdin_pipe = child.stdin.take();
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
+        let stdin_bytes = serde_json::to_vec(&payload).unwrap_or_else(|_| b"{}".to_vec());
 
-        let output = match tokio::time::timeout(WORKER_TIMEOUT, child.wait_with_output()).await {
-            Ok(Ok(out)) => out,
-            Ok(Err(e)) => {
-                return (
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({
-                        "ok": false,
-                        "toolkit": toolkit_id,
-                        "engine_mode": "analytical_preview",
-                        "error": format!("Upstream worker I/O error: {e}")
-                    })),
-                )
-                    .into_response();
-            }
-            Err(_) => {
-                return (
-                    StatusCode::GATEWAY_TIMEOUT,
-                    Json(json!({
-                        "ok": false,
-                        "toolkit": toolkit_id,
-                        "engine_mode": "analytical_preview",
-                        "error": format!("Upstream {toolkit_id} worker timed out after {}s", WORKER_TIMEOUT.as_secs())
-                    })),
-                )
-                    .into_response();
-            }
+        let io_fut = async {
+            let write_fut = async {
+                if let Some(mut stdin) = stdin_pipe {
+                    let _ = stdin.write_all(&stdin_bytes).await;
+                    let _ = stdin.shutdown().await;
+                }
+            };
+            let read_out = async {
+                match stdout_pipe {
+                    Some(s) => crate::upstream_runner::read_bounded_and_drain(
+                        s,
+                        MAX_WORKER_STDOUT_BYTES,
+                    )
+                    .await
+                    .unwrap_or_else(|_| (Vec::new(), false)),
+                    None => (Vec::new(), false),
+                }
+            };
+            let read_err = async {
+                match stderr_pipe {
+                    Some(s) => crate::upstream_runner::read_bounded_and_drain(s, 64 * 1024)
+                        .await
+                        .map(|(b, _)| b)
+                        .unwrap_or_default(),
+                    None => Vec::new(),
+                }
+            };
+            let (_, (out_buf, out_truncated), err_buf, status) =
+                tokio::join!(write_fut, read_out, read_err, child.wait());
+            (status, out_buf, out_truncated, err_buf)
         };
 
-        if output.stdout.len() > MAX_WORKER_STDOUT_BYTES {
+        let (status, out_buf, out_truncated, err_buf) =
+            match tokio::time::timeout(WORKER_TIMEOUT, io_fut).await {
+                Ok((Ok(status), out_buf, out_truncated, err_buf)) => {
+                    pg_guard.disarm();
+                    (status, out_buf, out_truncated, err_buf)
+                }
+                Ok((Err(e), _, _, _)) => {
+                    pg_guard.disarm();
+                    return (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({
+                            "ok": false,
+                            "toolkit": toolkit_id,
+                            "engine_mode": "analytical_preview",
+                            "error": format!("Upstream worker I/O error: {e}")
+                        }),
+                    );
+                }
+                Err(_) => {
+                    pg_guard.kill_now();
+                    let _ = child.start_kill();
+                    let _ = tokio::time::timeout(Duration::from_millis(300), child.wait()).await;
+                    pg_guard.disarm();
+                    return (
+                        StatusCode::GATEWAY_TIMEOUT,
+                        json!({
+                            "ok": false,
+                            "toolkit": toolkit_id,
+                            "engine_mode": "analytical_preview",
+                            "error": format!("Upstream {toolkit_id} worker timed out after {}s", WORKER_TIMEOUT.as_secs())
+                        }),
+                    );
+                }
+            };
+
+        if out_truncated || out_buf.len() > MAX_WORKER_STDOUT_BYTES {
             return (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({
+                StatusCode::BAD_GATEWAY,
+                json!({
                     "ok": false,
                     "toolkit": toolkit_id,
                     "engine_mode": "analytical_preview",
                     "error": "Upstream worker output exceeded 8 MiB limit"
-                })),
-            )
-                .into_response();
+                }),
+            );
         }
 
+        let output = std::process::Output {
+            status,
+            stdout: out_buf,
+            stderr: err_buf,
+        };
         let parsed: Option<Value> = serde_json::from_slice(&output.stdout).ok();
         if output.status.success() {
             if let Some(mut val) = parsed {
@@ -428,43 +471,110 @@ pub mod cosmo_igm_upstream {
                         },
                     );
                 }
-                return (StatusCode::OK, Json(val)).into_response();
+                return (StatusCode::OK, val);
             }
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({
+                json!({
                     "ok": false,
                     "toolkit": toolkit_id,
                     "engine_mode": "analytical_preview",
                     "error": "Upstream worker returned malformed JSON"
-                })),
-            )
-                .into_response();
+                }),
+            );
         }
 
         if let Some(val) = parsed {
-            return (StatusCode::BAD_REQUEST, Json(val)).into_response();
+            return (StatusCode::BAD_REQUEST, val);
         }
 
         let stderr_tail = String::from_utf8_lossy(&output.stderr);
-        let err_msg = if stderr_tail.trim().is_empty() {
+        let sanitized_stderr = sanitize_worker_stderr(&stderr_tail);
+        let err_msg = if sanitized_stderr.is_empty() {
             format!("Upstream {toolkit_id} package is not installed in the managed environment")
         } else {
-            format!(
-                "Upstream {toolkit_id} worker failed: {}",
-                stderr_tail.trim().chars().take(400).collect::<String>()
-            )
+            format!("Upstream {toolkit_id} worker failed: {sanitized_stderr}")
         };
         (
             StatusCode::BAD_REQUEST,
-            Json(json!({
+            json!({
                 "ok": false,
                 "toolkit": toolkit_id,
                 "engine_mode": "analytical_preview",
                 "error": err_msg
-            })),
+            }),
         )
-            .into_response()
+    }
+
+    /// Sanitize Python worker stderr so raw host filesystem paths from tracebacks
+    /// are never returned in HTTP error payloads.
+    pub(crate) fn sanitize_worker_stderr(raw: &str) -> String {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        // If stderr is a Python traceback, keep only the final exception line (skipping File "..." frames).
+        let candidate = if trimmed.contains("Traceback (most recent call last):") {
+            trimmed
+                .lines()
+                .rev()
+                .find(|l| !l.trim().is_empty() && !l.trim_start().starts_with("File "))
+                .unwrap_or(trimmed)
+                .trim()
+        } else {
+            trimmed
+        };
+        let mut out = String::with_capacity(candidate.len().min(400));
+        let mut i = 0;
+        let bytes = candidate.as_bytes();
+        while i < bytes.len() && out.chars().count() < 400 {
+            let ch = candidate[i..].chars().next().unwrap();
+            let prev_is_delim = i == 0
+                || matches!(
+                    bytes[i - 1],
+                    b' ' | b'\t' | b'\n' | b'"' | b'\'' | b'(' | b'=' | b':'
+                );
+            if prev_is_delim && ch == '/' {
+                let end = candidate[i..]
+                    .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ',' | ';'))
+                    .map(|off| i + off)
+                    .unwrap_or(candidate.len());
+                let token = &candidate[i..end];
+                if token.matches('/').count() >= 2 {
+                    let base = token.rsplit('/').find(|s| !s.is_empty()).unwrap_or("file");
+                    out.push_str(base);
+                    i = end;
+                    continue;
+                }
+            }
+            if prev_is_delim
+                && ch.is_ascii_alphabetic()
+                && candidate[i..].get(1..3) == Some(":\\")
+            {
+                let end = candidate[i..]
+                    .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | ',' | ';'))
+                    .map(|off| i + off)
+                    .unwrap_or(candidate.len());
+                let token = &candidate[i..end];
+                let base = token.rsplit('\\').find(|s| !s.is_empty()).unwrap_or("file");
+                out.push_str(base);
+                i = end;
+                continue;
+            }
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        out.chars().take(400).collect()
+    }
+
+    /// Execute the real upstream Python worker for one of the Wave 3a toolkits.
+    pub async fn run_upstream_cosmo_igm_worker(
+        state: &AppState,
+        toolkit_id: &str,
+        payload: Value,
+    ) -> Response {
+        let (status, val) = run_upstream_cosmo_igm_worker_value(state, toolkit_id, payload).await;
+        (status, Json(val)).into_response()
     }
 
     /// `POST /api/toolkits/colossus/upstream`
@@ -549,7 +659,88 @@ pub mod cosmo_igm_upstream {
                 assert_eq!(val["engine_mode"], "analytical_preview");
             }
 
+            // Missing-package or invalid-parameter halotools upstream call returns 400 with analytical_preview mode
+            let ht_bad = Request::builder()
+                .method("POST")
+                .uri("/api/toolkits/halotools/upstream")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(
+                    serde_json::json!({ "redshift": 99.0, "omega_m": 0.31 }).to_string(),
+                ))
+                .unwrap();
+            let ht_resp = app.clone().oneshot(ht_bad).await.unwrap();
+            assert_eq!(ht_resp.status(), StatusCode::BAD_REQUEST);
+            let ht_bytes = ht_resp.into_body().collect().await.unwrap().to_bytes();
+            let ht_val: serde_json::Value = serde_json::from_slice(&ht_bytes).unwrap();
+            assert_eq!(ht_val["ok"], false);
+            assert_eq!(ht_val["engine_mode"], "analytical_preview");
+
             let _ = std::fs::remove_dir_all(&tmp);
+        }
+
+        #[tokio::test]
+        async fn probe_managed_packages_executes_valid_python_and_reports_version() {
+            let tmp = std::env::temp_dir().join(format!(
+                "cgs-probe-managed-pkgs-test-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            ));
+            let _ = std::fs::create_dir_all(&tmp);
+            let state = AppState::new(tmp.clone(), tmp.join("ui"));
+            let probe = super::probe_managed_packages(
+                &state,
+                "cigale",
+                &["json", "__definitely_missing_halosight_pkg__"],
+            )
+            .await;
+            assert_eq!(probe.env_group, Some("cigale"));
+            assert!(
+                probe.python_available,
+                "probe_managed_packages must execute valid Python without IndentationError"
+            );
+            let py_ver = probe
+                .python_version
+                .as_deref()
+                .expect("python_version should be populated");
+            assert!(
+                py_ver.split('.').count() == 3
+                    && py_ver.split('.').all(|part| part.parse::<u32>().is_ok()),
+                "unexpected python_version: {py_ver}"
+            );
+            assert!(
+                probe
+                    .packages
+                    .get("json")
+                    .and_then(|v| v.as_deref())
+                    .is_some(),
+                "stdlib json module must be detected as installed"
+            );
+            assert!(
+                probe
+                    .packages
+                    .get("__definitely_missing_halosight_pkg__")
+                    .and_then(|v| v.as_deref())
+                    .is_none(),
+                "nonexistent package must probe as None"
+            );
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+
+        #[test]
+        fn sanitize_worker_stderr_strips_traceback_and_host_paths() {
+            let tb = concat!(
+                "Traceback (most recent call last):\n",
+                "  File \"/home/alice/repos/halosight/scripts/upstream_cosmo_igm_worker.py\", line 103, in run_colossus\n",
+                "    r_sp = splashback.splashbackRadius(z)\n",
+                "ValueError: Either R or M must be passed in /var/tmp/cgs/run/cache.hdf5\n",
+            );
+            let cleaned = super::sanitize_worker_stderr(tb);
+            assert!(!cleaned.contains("/home/alice"));
+            assert!(!cleaned.contains("/var/tmp/cgs"));
+            assert!(cleaned.contains("ValueError: Either R or M must be passed"));
+            assert!(cleaned.contains("cache.hdf5"));
         }
     }
 }

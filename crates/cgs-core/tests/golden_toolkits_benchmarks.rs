@@ -1,7 +1,7 @@
-//! Golden Physics, Conservation, and Scaling Benchmark Suite for the 16 Dual-Engine Toolkits
-//! (Wave-81E).
+//! Golden Physics, Conservation, and Scaling Benchmark Suite for ALL 46 Dual-Engine Toolkits.
 //!
-//! Covers all 16 newest Dual-Engine Toolkits in `cgs-core`:
+//! Covers all 46 Dual-Engine Toolkits in `cgs-core` (`1..=46`), testing conservation laws,
+//! analytical limits, monotonic physical scaling, and parameter recovery:
 //! 1.  `pianistpy_toolkit` — Eddington DF halo ICs, virial equilibrium, mass scaling
 //! 2.  `linetools_toolkit` — Atomic absorption lines, relativistic velocity, EW growth
 //! 3.  `voigtfit_toolkit`  — Voigt profile fitting, thermal/turbulent broadening, EW growth
@@ -18,6 +18,36 @@
 //! 14. `powderday_toolkit` — Dust RT + Firefly inversion, energy balance, dust & inclination scaling
 //! 15. `grizli_toolkit`    — Slitless grism 2D forward modeling, redshift recovery, exposure scaling
 //! 16. `dsps_toolkit`      — Differentiable SPS, stellar mass conservation, dust & quenching scaling
+//! 17. `galfit_toolkit`    — 2D Sersic recovery & Lotz+08 CAS/Gini-M20 morphology
+//! 18. `cigale_toolkit`    — UV-to-radio energy balance, dust/AGN models & physical scaling
+//! 19. `trident_yt_toolkit` — Multi-code light-ray, Voigt spectrum & bandpass gating
+//! 20. `galpy_toolkit`     — Orbit conservation, Staeckel actions & potential scaling
+//! 21. `skirt_toolkit`     — 3D dust RT energy balance & inclination invariance
+//! 22. `arepo_sublink_toolkit` — Voronoi refinement, SMBH kinetic feedback & MPB scaling
+//! 23. `swift_toolkit`     — Baryon conservation, scaling relations & exports
+//! 24. `camb_class_toolkit` — Boltzmann cosmology, neutrino & CPL scaling
+//! 25. `rockstar_toolkit`  — 6D phase-space FOF, virial scaling & comoving config
+//! 26. `athena_toolkit`    — MHD/hydro mass, momentum & energy conservation
+//! 27. `bagpipes_toolkit`  — SFH surviving mass conservation & redshift distance scaling
+//! 28. `cloudy_toolkit`    — Ionization parameter & metallicity radiative cooling scaling
+//! 29. `colossus_toolkit`  — Flatness, Tinker+08 HMF sigma8 & Diemer+19 c-M scaling
+//! 30. `eazy_sextractor_toolkit` — P(z) normalization, redshift quantiles & SEP thresholding
+//! 31. `emcee_dynesty_toolkit` — MCMC R-hat convergence, ESS scaling & nested log(Z)
+//! 32. `enzo_grackle_toolkit` — Free-fall scaling t_ff ~ n_H^(-1/2) & metal cooling enhancement
+//! 33. `gizmo_fire_toolkit` — Virial M^(1/3) scaling, Kennicutt-Schmidt & feedback mass loading
+//! 34. `halotools_toolkit` — Zheng+07 HOD n_cen + n_sat conservation & NFW u(k->0) -> 1
+//! 35. `lenstronomy_toolkit` — Einstein radius & enclosed mass theta_E^2 scaling
+//! 36. `mesa_toolkit`      — ZAMS mass-luminosity scaling & wind mass conservation
+//! 37. `phoebe_toolkit`    — Keplerian mass sum, Eggleton Roche lobe & Kepler solver residual
+//! 38. `ppxf_toolkit`      — Synthetic stellar LOSVD velocity/dispersion recovery
+//! 39. `prospector_toolkit` — Kriek+Conroy dust monotonicity & mass-luminosity scaling
+//! 40. `pynbody_toolkit`   — Kinematic circularity histogram normalization & virial bounds
+//! 41. `pyneb_toolkit`     — [O III] Te and [S II] ne diagnostic monotonicity
+//! 42. `radex_toolkit`     — Non-LTE level population sum=1 conservation & thermal excitation
+//! 43. `ramses_toolkit`    — AMR dynamic range 2^levelmax & comoving (1+z)^(-1) box scaling
+//! 44. `rebound_toolkit`   — Symplectic energy & angular momentum conservation
+//! 45. `vpfit_toolkit`     — Thermal/turbulent b quadrature & multi-ion Voigt residuals
+//! 46. `xspec_toolkit`     — Photoelectric cross-section energy scaling & exposure count scaling
 //!
 //! Run with:
 //! `cargo test -p cgs-core --test golden_toolkits_benchmarks`
@@ -25,6 +55,12 @@
 use std::collections::BTreeMap;
 
 use cgs_core::agama_toolkit::{agama_presets, run_agama_toolkit};
+use cgs_core::athena_toolkit::{
+    run_athena_studio, AthenaProblemPreset, AthenaRunRequest, RiemannSolverKind, SlopeLimiterKind,
+};
+use cgs_core::cigale_toolkit::{
+    run_cigale_sed, CigaleAgnModel, CigaleDustModel, CigalePreset,
+};
 use cgs_core::dsps_toolkit::{
     calzetti_k_over_rv, cosmic_age_gyr as dsps_cosmic_age_gyr, curated_dsps_presets,
     luminosity_distance_mpc as dsps_dl_mpc, run_dsps_toolkit,
@@ -34,6 +70,13 @@ use cgs_core::galapy_toolkit::{
     luminosity_distance_mpc as galapy_dl_mpc, run_galapy_toolkit,
 };
 use cgs_core::galax_toolkit::{preset_request as galax_preset_request, run_galax_toolkit};
+use cgs_core::galfit_toolkit::{
+    classify_lotz08_morphology, run_galfit_toolkit, GalfitToolkitRequest,
+};
+use cgs_core::galpy_toolkit::{builtin_presets as galpy_presets, run_galpy_toolkit};
+use cgs_core::gizmo_fire_toolkit::{
+    compute_fire2_loading_factors, gizmo_fire_presets, run_gizmo_fire_toolkit, GizmoFireRequest,
+};
 use cgs_core::grizli_toolkit::{grizli_presets, run_grizli_toolkit};
 use cgs_core::halox_toolkit::{halox_presets, run_halox_toolkit};
 use cgs_core::linetools_toolkit::{
@@ -53,6 +96,7 @@ use cgs_core::smart_toolkit::{
     evaluate_rt_sed_components_ujy, luminosity_distance_mpc as smart_dl_mpc, run_smart_toolkit,
     smart_presets,
 };
+use cgs_core::swift_toolkit::{run_swift_toolkit, SwiftPresetId, SwiftToolkitRequest, COSMIC_F_BARYON};
 use cgs_core::thor_toolkit::{run_thor_toolkit, thor_presets};
 use cgs_core::voigtfit_toolkit::{
     preset_request as voigtfit_preset_request, run_voigtfit_toolkit, thermal_b_kms, total_b_kms,
@@ -1047,4 +1091,1342 @@ fn toolkit_16_dsps_presets_conservation_dust_and_quenching() {
     assert!(r_q.summary.mass_weighted_age_gyr > r_sf.summary.mass_weighted_age_gyr);
     assert!(r_q.summary.dn4000 > r_sf.summary.dn4000);
     assert!(r_q.summary.sfr_now_msun_yr < r_sf.summary.sfr_now_msun_yr);
+}
+
+// ============================================================================
+// 18. CIGALE — UV-to-Radio Energy Balance, Dust/AGN Models & Physical Scaling
+// ============================================================================
+
+#[test]
+fn toolkit_18_cigale_presets_energy_balance_and_scaling() {
+    let all_presets = [
+        CigalePreset::StarFormingSpiral,
+        CigalePreset::UlirgStarburst,
+        CigalePreset::Type1QuasarHost,
+        CigalePreset::Type2ObscuredAgn,
+        CigalePreset::HighzSmg,
+    ];
+
+    for preset in all_presets {
+        let req = preset.default_request();
+        let res = run_cigale_sed(&req);
+        let s = &res.summary;
+
+        assert_finite("l_stellar_int_lsun", s.l_stellar_int_lsun);
+        assert_finite("l_stellar_att_lsun", s.l_stellar_att_lsun);
+        assert_finite("l_abs_lsun", s.l_abs_lsun);
+        assert_finite("l_dust_lsun", s.l_dust_lsun);
+        assert_finite("energy_balance_rel_err", s.energy_balance_rel_err);
+        assert_finite("l_radio_1p4ghz_w_hz", s.l_radio_1p4ghz_w_hz);
+        assert_finite("luminosity_distance_mpc", s.luminosity_distance_mpc);
+
+        assert!(s.l_stellar_int_lsun > 0.0);
+        assert!(s.l_abs_lsun > 0.0);
+        assert!(s.l_dust_lsun > 0.0);
+        assert!(
+            s.energy_balance_rel_err < 1e-3,
+            "cigale preset {:?} violated energy balance: rel_err={}",
+            preset,
+            s.energy_balance_rel_err
+        );
+        assert_rel_close("cigale L_dust == L_abs", s.l_dust_lsun, s.l_abs_lsun, 1e-3);
+
+        // Monotonic wavelength grid spanning 0.1 um to 1 m
+        assert_eq!(res.sed.len(), req.num_points);
+        assert_rel_close("lambda_min_um", res.sed.first().unwrap().lambda_rest_um, 0.1, 1e-6);
+        assert_rel_close("lambda_max_um", res.sed.last().unwrap().lambda_rest_um, 1.0e6, 1e-3);
+        for pair in res.sed.windows(2) {
+            assert!(pair[1].lambda_rest_um > pair[0].lambda_rest_um);
+            assert!(pair[0].nu_l_nu_total_lsun.is_finite() && pair[0].nu_l_nu_total_lsun >= 0.0);
+        }
+
+        // Dust mass populated iff Draine & Li 2014
+        match req.dust_model {
+            CigaleDustModel::DraineLi2014 => {
+                let md = s.m_dust_msun.expect("dl2014 must report m_dust_msun");
+                assert!(md > 0.0 && md.is_finite());
+            }
+            CigaleDustModel::Dale2014 => assert!(s.m_dust_msun.is_none()),
+        }
+        assert!(res.pcigale_ini.contains("sed_modules ="));
+    }
+
+    // Attenuation scaling: higher A_V -> larger L_abs and L_dust
+    let mut low_av = CigalePreset::StarFormingSpiral.default_request();
+    low_av.av_mag = 0.2;
+    let mut high_av = low_av.clone();
+    high_av.av_mag = 3.0;
+    let r_low = run_cigale_sed(&low_av);
+    let r_high = run_cigale_sed(&high_av);
+    assert!(r_high.summary.l_abs_lsun > r_low.summary.l_abs_lsun);
+    assert!(r_high.summary.l_dust_lsun > r_low.summary.l_dust_lsun);
+
+    // AGN fraction scaling & Fritz2006 vs Skirtor2016
+    let mut low_agn = CigalePreset::Type1QuasarHost.default_request();
+    low_agn.frac_agn = 0.05;
+    let mut high_agn = low_agn.clone();
+    high_agn.frac_agn = 0.65;
+    high_agn.agn_model = CigaleAgnModel::Fritz2006;
+    let r_agn_lo = run_cigale_sed(&low_agn);
+    let r_agn_hi = run_cigale_sed(&high_agn);
+    assert!(r_agn_hi.summary.l_agn_bol_lsun > r_agn_lo.summary.l_agn_bol_lsun);
+    assert!(r_agn_hi.pcigale_ini.contains("[[fritz2006]]"));
+
+    // Cosmology scaling: higher redshift -> larger luminosity distance
+    let mut z_lo = CigalePreset::StarFormingSpiral.default_request();
+    z_lo.redshift = 0.1;
+    let mut z_hi = z_lo.clone();
+    z_hi.redshift = 2.0;
+    assert!(
+        run_cigale_sed(&z_hi).summary.luminosity_distance_mpc
+            > run_cigale_sed(&z_lo).summary.luminosity_distance_mpc
+    );
+}
+
+// ============================================================================
+// 17. GALFIT / statmorph — 2D Sersic Recovery & Lotz+08 CAS/Gini-M20 Benchmark
+// ============================================================================
+
+#[test]
+fn toolkit_17_galfit_sersic_recovery_and_statmorph_morphology() {
+    let make_req = |preset: &str, max_iter: usize| -> GalfitToolkitRequest {
+        serde_json::from_value(serde_json::json!({
+            "preset": preset,
+            "width": 48,
+            "height": 48,
+            "psf_fwhm_px": 2.0,
+            "snr": 0.0,
+            "max_iter": max_iter
+        }))
+        .expect("valid galfit request")
+    };
+
+    // 1. Exponential disk (n = 1.0) recovery and symmetric CAS bounds
+    let disk = run_galfit_toolkit(&make_req("exp_disk_n1", 40)).expect("galfit exp_disk_n1");
+    assert_rel_close("galfit exp_disk n", disk.fitted_model.sersic.n, 1.0, 0.08);
+    assert!(disk.statmorph.asymmetry_a >= 0.0 && disk.statmorph.asymmetry_a < 1e-3);
+    assert!(disk.statmorph.smoothness_s >= 0.0 && disk.statmorph.smoothness_s < 0.15);
+    assert_finite("galfit disk gini", disk.statmorph.gini);
+    assert_finite("galfit disk m20", disk.statmorph.m20);
+
+    // 2. de Vaucouleurs elliptical (n = 4.0) has higher concentration than n = 1 disk
+    let ellip = run_galfit_toolkit(&make_req("devaucouleurs_n4", 40)).expect("galfit devaucouleurs_n4");
+    assert!(
+        ellip.fitted_model.sersic.n > disk.fitted_model.sersic.n + 1.5,
+        "de Vaucouleurs n={} should exceed disk n={}",
+        ellip.fitted_model.sersic.n,
+        disk.fitted_model.sersic.n
+    );
+    assert!(
+        ellip.statmorph.concentration_c > disk.statmorph.concentration_c,
+        "de Vaucouleurs C={} should exceed disk C={}",
+        ellip.statmorph.concentration_c,
+        disk.statmorph.concentration_c
+    );
+
+    // 3. Merger preset exhibits elevated asymmetry and merger classification
+    let merger = run_galfit_toolkit(&make_req("merger_asymmetric", 35)).expect("galfit merger_asymmetric");
+    assert!(
+        merger.statmorph.asymmetry_a > disk.statmorph.asymmetry_a + 0.1,
+        "merger A={} should exceed symmetric disk A={}",
+        merger.statmorph.asymmetry_a,
+        disk.statmorph.asymmetry_a
+    );
+    assert_eq!(
+        classify_lotz08_morphology(3.2, 0.51, -2.2, false),
+        "Early-Type (E/S0)"
+    );
+}
+
+// ============================================================================
+// 19. TRIDENT-YT — Multi-Code Light-Ray, Voigt Spectrum & Bandpass Gating
+// ============================================================================
+
+#[test]
+fn toolkit_19_trident_yt_impact_scaling_and_bandpass_gating() {
+    use cgs_core::trident_yt_toolkit::{run_trident_yt_toolkit, InstrumentLsf, TridentYtRequest};
+
+    let req_inner = TridentYtRequest {
+        impact_param_kpc: 25.0,
+        redshift: 0.1,
+        instrument: InstrumentLsf::CosG130M,
+        ..TridentYtRequest::default()
+    };
+    let req_outer = TridentYtRequest {
+        impact_param_kpc: 180.0,
+        redshift: 0.1,
+        instrument: InstrumentLsf::CosG130M,
+        ..TridentYtRequest::default()
+    };
+
+    let inner = run_trident_yt_toolkit(&req_inner).expect("trident-yt inner sightline");
+    let outer = run_trident_yt_toolkit(&req_outer).expect("trident-yt outer sightline");
+
+    assert_finite("trident_yt inner ray_length_kpc", inner.ray_length_kpc);
+    assert_finite("trident_yt inner b_over_r200", inner.b_over_r200);
+    assert_eq!(inner.ray_samples.len(), 128);
+    assert_eq!(inner.spectrum.velocity_kms.len(), 361);
+
+    let hi_inner = inner.ion_summaries.iter().find(|i| i.ion == "H I").unwrap();
+    let hi_outer = outer.ion_summaries.iter().find(|i| i.ion == "H I").unwrap();
+    assert!(hi_inner.in_instrument_band, "z=0.1 H I must be in COS-G130M band");
+    assert!(
+        hi_inner.log_n_cm2 > hi_outer.log_n_cm2,
+        "Inner CGM sightline (b=25 kpc, logN={}) must have higher H I column than outer (b=180 kpc, logN={})",
+        hi_inner.log_n_cm2,
+        hi_outer.log_n_cm2
+    );
+}
+
+// ============================================================================
+// 20. GALPY / GALA — MWPotential2014 Orbits, Jacobi Conservation & Staeckel Actions
+// ============================================================================
+
+#[test]
+fn toolkit_20_galpy_gala_presets_conservation_and_staeckel_actions() {
+    let presets = galpy_presets();
+    assert_eq!(presets.len(), 5, "galpy-gala must expose all 5 presets");
+
+    for preset in &presets {
+        let mut req = preset.request.clone();
+        if req.stream.enabled {
+            req.stream.n_particles = req.stream.n_particles.min(40);
+        }
+        let res = run_galpy_toolkit(&req)
+            .unwrap_or_else(|e| panic!("galpy preset '{}' failed: {e}", preset.id));
+
+        assert_finite("v_circ_solar_kms", res.v_circ_solar_kms);
+        assert!(
+            (res.v_circ_solar_kms - 220.0).abs() < 25.0,
+            "MWPotential2014 v_c(8 kpc) should be near 220 km/s, got {}",
+            res.v_circ_solar_kms
+        );
+        assert_finite("j_r_kpc_kms", res.actions.j_r_kpc_kms);
+        assert_finite("l_z_kpc_kms", res.actions.l_z_kpc_kms);
+        assert_finite("j_z_kpc_kms", res.actions.j_z_kpc_kms);
+        assert!(res.actions.j_r_kpc_kms >= 0.0);
+        assert!(res.actions.j_z_kpc_kms >= 0.0);
+        assert!(
+            res.actions.r_apo_kpc >= res.actions.r_peri_kpc,
+            "r_apo ({}) must be >= r_peri ({}) for {}",
+            res.actions.r_apo_kpc,
+            res.actions.r_peri_kpc,
+            preset.id
+        );
+        assert!(
+            res.actions.max_rel_jacobi_drift < 1e-2,
+            "Jacobi integral drift too large for {}: {}",
+            preset.id,
+            res.actions.max_rel_jacobi_drift
+        );
+        assert!(res.run_galpy_gala_py.contains("STAECKEL_DELTA_KPC"));
+        assert!(res.bibtex.contains("Bovy2015galpy"));
+    }
+}
+
+// ============================================================================
+// 21. SKIRT / RADMC-3D — 3D Dust Radiative Transfer Energy Balance & Exporters
+// ============================================================================
+
+#[test]
+fn toolkit_21_skirt_3d_dust_rt_energy_balance_and_inclination_invariance() {
+    use cgs_core::skirt_toolkit::{builtin_skirt_presets, run_skirt_toolkit, SkirtToolkitRequest};
+
+    let presets = builtin_skirt_presets();
+    assert!(presets.len() >= 5, "Expected >= 5 built-in SKIRT presets");
+
+    for p in &presets {
+        let res = run_skirt_toolkit(&SkirtToolkitRequest {
+            preset: p.id.clone(),
+            inclination_deg: p.inclination_deg,
+            log10_mstar_msun: p.log10_mstar_msun,
+            sfr_msun_yr: p.sfr_msun_yr,
+            dust_to_metal_ratio: p.dust_to_metal_ratio,
+            log10_mdust_msun: Some(p.log10_mdust_msun),
+            scale_radius_kpc: p.scale_radius_kpc,
+            dust_scale_height_kpc: p.dust_scale_height_kpc,
+            stellar_scale_height_kpc: p.stellar_scale_height_kpc,
+            dust_mix: p.dust_mix.clone(),
+            dust_beta: p.dust_beta,
+            redshift: p.redshift,
+            alma_band_um: p.alma_band_um,
+            map_size: 24,
+            ..Default::default()
+        });
+        assert_finite("skirt t_dust_k", res.t_dust_k);
+        assert_finite("skirt energy_balance_ratio", res.energy_balance_ratio);
+        assert_finite("skirt alma_flux_mjy", res.alma_flux_mjy);
+        assert_rel_close("skirt energy balance", res.energy_balance_ratio, 1.0, 1e-4);
+        assert!(res.t_dust_k >= 14.0 && res.t_dust_k <= 75.0);
+        assert_eq!(res.sed.len(), 80);
+        assert_eq!(res.optical_map.len(), 24 * 24);
+        assert!(res.skirt_ski_xml.contains("<skirt-simulation-hierarchy"));
+        assert!(res.radmc3d_inp.contains("nphot ="));
+        assert!(res.run_radmc3d_py.contains("image_optical.out"));
+        assert!(res.run_radmc3d_py.contains("image_alma.out"));
+    }
+
+    // Inclination scaling: A_V(edge-on) > A_V(face-on), while intrinsic T_dust & sub-mm flux stay invariant.
+    let face = run_skirt_toolkit(&SkirtToolkitRequest {
+        inclination_deg: 0.0,
+        map_size: 16,
+        ..Default::default()
+    });
+    let edge = run_skirt_toolkit(&SkirtToolkitRequest {
+        inclination_deg: 89.0,
+        map_size: 16,
+        ..Default::default()
+    });
+    assert!(edge.a_v_mag > face.a_v_mag);
+    assert_rel_close("skirt T_dust inclination invariance", face.t_dust_k, edge.t_dust_k, 1e-9);
+    assert_rel_close("skirt ALMA flux inclination invariance", face.alma_flux_mjy, edge.alma_flux_mjy, 1e-3);
+}
+
+// ============================================================================
+// 22. AREPO / SUBLINK — Voronoi Cell Scaling, SMBH Quenching & MPB Assembly
+// ============================================================================
+
+#[test]
+fn toolkit_22_arepo_sublink_voronoi_smbh_and_mpb_scaling() {
+    use cgs_core::arepo_sublink_toolkit::{run_arepo_sublink_toolkit, ArepoSublinkPreset};
+
+    let mw = run_arepo_sublink_toolkit(&ArepoSublinkPreset::Tng50MwAnalog.default_request())
+        .expect("TNG50 MW analog");
+    let ell = run_arepo_sublink_toolkit(
+        &ArepoSublinkPreset::Tng100QuenchedElliptical.default_request(),
+    )
+    .expect("TNG100 quenched elliptical");
+    let bcg = run_arepo_sublink_toolkit(&ArepoSublinkPreset::Tng300BcgCluster.default_request())
+        .expect("TNG300 BCG cluster");
+
+    for (label, res) in [("mw", &mw), ("ell", &ell), ("bcg", &bcg)] {
+        assert_rel_close(&format!("{label} mass_fraction_sum"), res.summary.mass_fraction_sum, 1.0, 1e-9);
+        assert_rel_close(&format!("{label} volume_fraction_sum"), res.summary.volume_fraction_sum, 1.0, 1e-9);
+        assert!(res.summary.galilean_speedup_factor >= 1.0);
+    }
+
+    assert!(!mw.summary.is_quenched, "MW analog must be star-forming");
+    assert!(ell.summary.is_quenched, "TNG100 elliptical must be quenched");
+    assert!(bcg.summary.is_quenched, "TNG300 BCG must be quenched");
+    assert!(bcg.summary.quenching_redshift.is_some());
+    assert!(mw.summary.f_exsitu_final < ell.summary.f_exsitu_final);
+    assert!(ell.summary.f_exsitu_final < bcg.summary.f_exsitu_final);
+    assert!(bcg.param_arepo_txt.contains("205000.0"));
+}
+
+// ============================================================================
+// 23. SWIFT / SWIFTSIMIO — Halo Baryon Conservation, Virial Scaling & Exports
+// ============================================================================
+
+#[test]
+fn toolkit_23_swift_baryon_conservation_scaling_and_exports() {
+    for preset in [
+        SwiftPresetId::EagleXl,
+        SwiftPresetId::Colibre,
+        SwiftPresetId::FlamingoL1M8,
+        SwiftPresetId::FlamingoL2p8M9,
+        SwiftPresetId::FlamingoJetFgasM8,
+    ] {
+        let req = SwiftToolkitRequest::from_preset(preset);
+        let res = run_swift_toolkit(&req)
+            .unwrap_or_else(|e| panic!("swift preset '{preset:?}' failed: {e}"));
+        assert_eq!(res.engine_mode, "analytical_preview");
+        assert_finite("r500c_kpc", res.kpi.r500c_kpc);
+        assert_finite("t500c_kev", res.kpi.t500c_kev);
+        assert!(res.kpi.target_f_baryon_500c <= COSMIC_F_BARYON + 1e-12);
+        assert_rel_close(
+            "f_gas + f_star == f_baryon",
+            res.kpi.target_f_gas_500c + res.kpi.target_f_star_500c,
+            res.kpi.target_f_baryon_500c,
+            1e-9,
+        );
+        let grid_sum: f64 = res.phase_diagram.mass_fraction_grid.iter().sum();
+        assert_rel_close("phase_diagram sum", grid_sum, 1.0, 1e-9);
+        assert!(res.kpi.n_gas_particles_r500c > 0.0);
+        assert!(res.kpi.box_volume_cmpc3 > 0.0);
+        assert!(res.run_swiftsimio_py.contains("import swiftsimio as sw"));
+        assert!(res.swift_params_yml.contains("SimulationBox:"));
+        assert!(res.bibtex.contains("Schaller2024SWIFT"));
+    }
+
+    // Virial scaling: increasing M500c by 1 dex increases R500c by 10^(1/3) and T500c by 10^(2/3)
+    let mut base = SwiftToolkitRequest::from_preset(SwiftPresetId::FlamingoL1M8);
+    base.log_m500c_msun = 13.5;
+    let r_low = run_swift_toolkit(&base).unwrap();
+    base.log_m500c_msun = 14.5;
+    let r_high = run_swift_toolkit(&base).unwrap();
+    assert_rel_close(
+        "R500c M^(1/3) scaling",
+        r_high.kpi.r500c_kpc / r_low.kpi.r500c_kpc,
+        10.0_f64.cbrt(),
+        1e-9,
+    );
+    assert_rel_close(
+        "T500c M^(2/3) scaling",
+        r_high.kpi.t500c_kev / r_low.kpi.t500c_kev,
+        10.0_f64.powf(2.0 / 3.0),
+        1e-9,
+    );
+}
+
+// ============================================================================
+// 24. CAMB / CLASS — Boltzmann Cosmology, Neutrino Suppression & CPL Growth
+// ============================================================================
+
+#[test]
+fn toolkit_24_camb_class_presets_neutrino_and_cpl_scaling() {
+    use cgs_core::camb_class_toolkit::{
+        run_camb_class_toolkit, BoltzmannCodeTarget, CambClassPreset,
+    };
+
+    for preset in CambClassPreset::all() {
+        let req = preset.default_request();
+        let res = run_camb_class_toolkit(&req)
+            .unwrap_or_else(|e| panic!("camb-class preset '{}' failed: {e}", preset.id()));
+        assert_finite("camb-class r_d_mpc", res.derived.r_d_mpc);
+        assert_finite("camb-class theta_star_100", res.derived.theta_star_100);
+        assert_finite("camb-class sigma_8_z0", res.derived.sigma_8_z0);
+        assert_finite("camb-class s_8", res.derived.s_8);
+        assert!(res.derived.r_d_mpc > 130.0 && res.derived.r_d_mpc < 165.0);
+        assert!(res.derived.theta_star_100 > 0.95 && res.derived.theta_star_100 < 1.15);
+        assert!(res.derived.sigma_8_z0 > 0.5 && res.derived.sigma_8_z0 < 1.2);
+        assert!(!res.cmb.is_empty() && !res.matter_pk.is_empty());
+        assert!(res.run_camb_class_py.contains("\"z_max_pk\""));
+        assert!(!res.run_camb_class_py.contains("\"z_pk\": PARAMS[\"z_pk\"]"));
+        if req.code_target == BoltzmannCodeTarget::Class {
+            assert!(res.params_ini.contains("omega_b ="));
+        } else {
+            assert!(res.params_ini.contains("hubble ="));
+        }
+    }
+
+    // Planck18 LambdaCDM anchor check
+    let planck = run_camb_class_toolkit(&CambClassPreset::Planck18Lcdm.default_request())
+        .expect("planck18");
+    assert_rel_close("Planck18 r_d_mpc", planck.derived.r_d_mpc, 147.1, 0.03);
+    assert_rel_close("Planck18 100*theta_*", planck.derived.theta_star_100, 1.0411, 0.02);
+
+    // Massive neutrino suppression: 0.30 eV suppresses small-scale P(k) and sigma_8 relative to 0.06 eV
+    let mnu03 = run_camb_class_toolkit(&CambClassPreset::MassiveNeutrinos03ev.default_request())
+        .expect("mnu 0.3 eV");
+    assert!(
+        mnu03.derived.sigma_8_z0 < planck.derived.sigma_8_z0,
+        "0.30 eV neutrinos must suppress sigma_8"
+    );
+    assert!(
+        mnu03.derived.max_nu_suppression_pct > planck.derived.max_nu_suppression_pct,
+        "0.30 eV neutrinos must have larger P(k) suppression"
+    );
+
+    // Tensor B-mode scaling: r = 0.03 must boost low-ell BB relative to r = 0
+    let bicep = run_camb_class_toolkit(&CambClassPreset::InflationR003Bicep.default_request())
+        .expect("bicep r=0.03");
+    let bb_bicep_80 = bicep.cmb.iter().find(|s| s.ell >= 80).unwrap().d_bb_uk2;
+    let bb_planck_80 = planck.cmb.iter().find(|s| s.ell >= 80).unwrap().d_bb_uk2;
+    assert!(
+        bb_bicep_80 > bb_planck_80 * 1.5,
+        "r=0.03 must boost ell~80 B-modes: {bb_bicep_80} vs {bb_planck_80}"
+    );
+}
+
+// ============================================================================
+// 25. ROCKSTAR — 6D Phase-Space FOF, Virial Scaling & Comoving Config
+// ============================================================================
+
+#[test]
+fn toolkit_25_rockstar_presets_virial_comoving_and_mass_scaling() {
+    use cgs_core::rockstar_toolkit::{
+        generate_rockstar_cfg, rockstar_presets, run_rockstar_toolkit, RockstarToolkitRequest,
+    };
+
+    let presets = rockstar_presets();
+    assert_eq!(presets.len(), 5, "rockstar must expose all 5 presets");
+
+    for preset in &presets {
+        let mut req = preset.params.clone();
+        req.n_particles = req.n_particles.min(800);
+        let res = run_rockstar_toolkit(&req);
+        assert_finite("rockstar host m_vir_msun", res.host_halo.m_vir_msun);
+        assert_finite("rockstar host r_vir_kpc", res.host_halo.r_vir_kpc);
+        assert_finite("rockstar host v_max_kms", res.host_halo.v_max_kms);
+        assert_finite("rockstar shmf_slope_alpha", res.shmf_slope_alpha);
+        assert!(res.host_halo.m_vir_msun >= res.host_halo.m_200c_msun);
+        assert!(res.host_halo.m_200c_msun >= res.host_halo.m_500c_msun);
+        assert!(res.host_halo.r_vir_kpc >= res.host_halo.r_200c_kpc);
+        assert!(res.host_halo.r_200c_kpc >= res.host_halo.r_500c_kpc);
+        assert!(res.mah_track.len() == req.mah_snapshots);
+    }
+
+    // Virial scaling: +1.0 dex in host mass -> 10^(1/3) in R_vir and V_max
+    let low_req = RockstarToolkitRequest {
+        log_host_mass: 11.5,
+        n_particles: 900,
+        ..RockstarToolkitRequest::default()
+    };
+    let high_req = RockstarToolkitRequest {
+        log_host_mass: 12.5,
+        n_particles: 900,
+        ..RockstarToolkitRequest::default()
+    };
+    let r_low = run_rockstar_toolkit(&low_req);
+    let r_high = run_rockstar_toolkit(&high_req);
+    let expected_scale = 10.0_f64.cbrt();
+    assert_rel_close(
+        "rockstar R_vir ~ M^(1/3)",
+        r_high.host_halo.r_vir_kpc / r_low.host_halo.r_vir_kpc,
+        expected_scale,
+        0.12,
+    );
+    assert_rel_close(
+        "rockstar V_max ~ M^(1/3)",
+        r_high.host_halo.v_max_kms / r_low.host_halo.v_max_kms,
+        expected_scale,
+        0.12,
+    );
+
+    // Comoving (1+z) scaling in rockstar.cfg
+    let cfg_z0 = generate_rockstar_cfg(&low_req, &r_low.host_halo);
+    let mut z2_req = low_req;
+    z2_req.redshift = 2.0;
+    let cfg_z2 = generate_rockstar_cfg(&z2_req, &r_low.host_halo);
+    let fres = |cfg: &str| -> f64 {
+        cfg.lines()
+            .find_map(|ln| ln.trim().strip_prefix("FORCE_RES")?.trim().strip_prefix('=')?.trim().parse::<f64>().ok())
+            .expect("FORCE_RES")
+    };
+    assert_rel_close("rockstar FORCE_RES comoving (1+z)", fres(&cfg_z2) / fres(&cfg_z0), 3.0, 0.02);
+}
+
+// ============================================================================
+// 26. ATHENA / PLUTO — MHD/Hydro Conservation, Riemann Parity & Sedov Scaling
+// ============================================================================
+
+#[test]
+fn toolkit_26_athena_conservation_and_resolution_scaling() {
+    let mut req_lo = AthenaRunRequest::from_preset(AthenaProblemPreset::SodShockTube);
+    req_lo.nx = 64;
+    let res_lo = run_athena_studio(&req_lo).expect("athena sod nx=64");
+    assert_finite("athena mass_rel_error", res_lo.diagnostics.mass_rel_error);
+    assert_finite("athena energy_rel_error", res_lo.diagnostics.energy_rel_error);
+    assert!(res_lo.diagnostics.mass_rel_error < 1e-4);
+    assert!(res_lo.diagnostics.energy_rel_error < 1e-4);
+    assert!(res_lo.diagnostics.peak_mach > 0.0 && res_lo.diagnostics.peak_mach.is_finite());
+
+    let mut req_hi = req_lo.clone();
+    req_hi.nx = 128;
+    let res_hi = run_athena_studio(&req_hi).expect("athena sod nx=128");
+    assert_eq!(res_hi.profile_1d.len(), 128);
+    assert!(res_hi.diagnostics.energy_rel_error < 1e-4);
+
+    let brio = run_athena_studio(&AthenaRunRequest::from_preset(AthenaProblemPreset::BrioWuMhd))
+        .expect("athena brio-wu");
+    assert!(brio.diagnostics.magnetic_energy > 0.0);
+    assert!(brio.diagnostics.mass_rel_error < 1e-4);
+
+    // Exact Riemann plateau parity on 1D Sod Shock Tube (gamma = 1.4, t = 0.20)
+    let mut sod_req = AthenaRunRequest::from_preset(AthenaProblemPreset::SodShockTube);
+    sod_req.nx = 400;
+    sod_req.riemann_solver = RiemannSolverKind::Hlld;
+    sod_req.slope_limiter = SlopeLimiterKind::Mc;
+    let sod = run_athena_studio(&sod_req).expect("Sod shock tube benchmark should succeed");
+    assert!(sod.diagnostics.reached_t_end);
+    assert!(sod.diagnostics.mass_rel_error < 1e-10);
+    assert!(sod.diagnostics.energy_rel_error < 1e-10);
+    assert!(sod.diagnostics.momentum_x_abs_error < 1e-10);
+
+    let left_star: Vec<_> = sod
+        .profile_1d
+        .iter()
+        .filter(|s| (0.54..=0.63).contains(&s.x))
+        .collect();
+    let right_star: Vec<_> = sod
+        .profile_1d
+        .iter()
+        .filter(|s| (0.73..=0.80).contains(&s.x))
+        .collect();
+    assert!(!left_star.is_empty() && !right_star.is_empty());
+
+    let mean = |xs: &[&cgs_core::athena_toolkit::Profile1DSample], f: fn(&cgs_core::athena_toolkit::Profile1DSample) -> f64| {
+        xs.iter().map(|s| f(s)).sum::<f64>() / (xs.len() as f64)
+    };
+    assert_rel_close("Sod rho_*L", mean(&left_star, |s| s.rho), 0.42632, 0.03);
+    assert_rel_close("Sod p_*L", mean(&left_star, |s| s.pressure), 0.30313, 0.03);
+    assert_rel_close("Sod u_*L", mean(&left_star, |s| s.vx), 0.92745, 0.03);
+    assert_rel_close("Sod rho_*R", mean(&right_star, |s| s.rho), 0.26557, 0.03);
+    assert_rel_close("Sod p_*R", mean(&right_star, |s| s.pressure), 0.30313, 0.03);
+    assert_rel_close("Sod u_*R", mean(&right_star, |s| s.vx), 0.92745, 0.03);
+
+    // 2D Sedov-Taylor blast energy scaling
+    let mut sedov_lo = AthenaRunRequest::from_preset(AthenaProblemPreset::SedovTaylorBlast);
+    sedov_lo.nx = 32;
+    sedov_lo.ny = 32;
+    sedov_lo.t_end = 0.05;
+    sedov_lo.perturbation = 0.5;
+    let mut sedov_hi = sedov_lo.clone();
+    sedov_hi.perturbation = 2.0;
+
+    let r_lo = run_athena_studio(&sedov_lo).expect("Sedov low energy should succeed");
+    let r_hi = run_athena_studio(&sedov_hi).expect("Sedov high energy should succeed");
+    assert!(r_lo.diagnostics.reached_t_end);
+    assert!(r_hi.diagnostics.reached_t_end);
+    assert!(r_lo.diagnostics.energy_rel_error < 1e-10);
+    assert!(r_hi.diagnostics.energy_rel_error < 1e-10);
+    assert!(
+        r_hi.diagnostics.final_total_energy > r_lo.diagnostics.final_total_energy + 1.4,
+        "Higher blast energy must deposit higher total energy"
+    );
+    assert!(
+        r_hi.diagnostics.kinetic_energy > r_lo.diagnostics.kinetic_energy * 2.5,
+        "Higher blast energy must drive stronger blast kinetic energy"
+    );
+}
+
+// ============================================================================
+// 27. BAGPIPES — SFH Stellar Mass Conservation & Redshift Scaling
+// ============================================================================
+
+#[test]
+fn toolkit_27_bagpipes_mass_conservation_and_cosmology_scaling() {
+    use cgs_core::bagpipes_toolkit::{run_bagpipes_studio, BagpipesRunRequest};
+
+    let mut req_z05 = BagpipesRunRequest::preset("star_forming_z2");
+    req_z05.redshift = 0.5;
+    let res_z05 = run_bagpipes_studio(&req_z05);
+    assert!(res_z05.summary.log10_mstar_msun < res_z05.summary.log10_mass_formed_msun);
+    assert!(res_z05.summary.return_fraction > 0.0 && res_z05.summary.return_fraction < 1.0);
+    assert_finite("bagpipes dl_mpc", res_z05.summary.luminosity_distance_mpc);
+
+    let mut req_z2 = req_z05.clone();
+    req_z2.redshift = 2.0;
+    let res_z2 = run_bagpipes_studio(&req_z2);
+    assert!(res_z2.summary.luminosity_distance_mpc > res_z05.summary.luminosity_distance_mpc);
+    assert!(res_z2.summary.cosmic_age_gyr < res_z05.summary.cosmic_age_gyr);
+}
+
+// ============================================================================
+// 28. CLOUDY — Ionization Parameter & Metallicity Cooling Scaling
+// ============================================================================
+
+#[test]
+fn toolkit_28_cloudy_ionization_parameter_and_cooling_scaling() {
+    use cgs_core::cloudy_toolkit::{run_cloudy_toolkit, CloudyToolkitRequest};
+
+    let req_dense = CloudyToolkitRequest {
+        log_nh: -1.0,
+        log_z_sun: -2.0,
+        log_t_eval: 5.0,
+        ..Default::default()
+    };
+    let res_dense = run_cloudy_toolkit(&req_dense);
+
+    let mut req_diffuse = req_dense.clone();
+    req_diffuse.log_nh = -3.0;
+    let res_diffuse = run_cloudy_toolkit(&req_diffuse);
+    // U = phi / (n_H * c) -> lowering n_H by 2 dex increases log U by 2 dex
+    assert_rel_close(
+        "cloudy log U inverse n_H scaling",
+        res_diffuse.log_u_effective - res_dense.log_u_effective,
+        2.0,
+        1e-3,
+    );
+
+    let mut req_metal = req_dense.clone();
+    req_metal.log_z_sun = 0.3;
+    let res_metal = run_cloudy_toolkit(&req_metal);
+    assert_finite("cloudy t_cool_myr", res_metal.t_cool_myr);
+    assert!(res_metal.t_cool_myr < res_dense.t_cool_myr);
+}
+
+// ============================================================================
+// 29. COLOSSUS — Flatness, HMF sigma8 Sensitivity & c-M Relation
+// ============================================================================
+
+#[test]
+fn toolkit_29_colossus_flatness_hmf_and_concentration_scaling() {
+    use cgs_core::colossus_toolkit::{
+        c200c_diemer19, c200c_dutton14, f_sigma_tinker08, run_colossus_toolkit,
+        ColossusToolkitRequest,
+    };
+
+    let req_z0 = ColossusToolkitRequest {
+        redshift: 0.0,
+        ..Default::default()
+    };
+    let res_z0 = run_colossus_toolkit(&req_z0).expect("colossus z=0");
+    assert_rel_close(
+        "colossus flat omega_m + omega_lambda",
+        res_z0.omega_m + res_z0.omega_lambda,
+        1.0,
+        1e-4,
+    );
+
+    let mut req_z2 = req_z0.clone();
+    req_z2.redshift = 2.0;
+    let res_z2 = run_colossus_toolkit(&req_z2).expect("colossus z=2");
+    assert!(res_z2.growth_factor_d < res_z0.growth_factor_d);
+
+    let f_lo = f_sigma_tinker08(0.6, 200.0, 0.0);
+    let f_hi = f_sigma_tinker08(1.2, 200.0, 0.0);
+    assert!(f_lo.is_finite() && f_hi.is_finite() && f_hi > f_lo);
+
+    let c_dwarf = c200c_dutton14(1e11, 0.0);
+    let c_cluster = c200c_dutton14(1e15, 0.0);
+    assert!(c_dwarf > c_cluster);
+    let c_dj19 = c200c_diemer19(0.8, -2.2, 1.0);
+    assert!(c_dj19.is_finite() && c_dj19 > 2.0);
+}
+
+// ============================================================================
+// 30. EAZY + SEXTRACTOR — P(z) Normalization & Source Detection Thresholding
+// ============================================================================
+
+#[test]
+fn toolkit_30_eazy_sextractor_pz_normalization_and_threshold_scaling() {
+    use cgs_core::eazy_sextractor_toolkit::{
+        run_eazy_sextractor_toolkit, EazySextractorRequest, SextractorRequest,
+    };
+
+    let req_lo = EazySextractorRequest {
+        sextractor: SextractorRequest {
+            detect_thresh: 2.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let res_lo = run_eazy_sextractor_toolkit(&req_lo);
+    assert_rel_close("eazy pz_integral", res_lo.eazy.pz_integral, 1.0, 0.05);
+    assert!(res_lo.eazy.z_16 <= res_lo.eazy.z_med && res_lo.eazy.z_med <= res_lo.eazy.z_84);
+    assert!(res_lo.sextractor.n_detected > 0);
+
+    let mut req_hi = req_lo.clone();
+    req_hi.sextractor.detect_thresh = 10.0;
+    let res_hi = run_eazy_sextractor_toolkit(&req_hi);
+    assert!(res_hi.sextractor.n_detected <= res_lo.sextractor.n_detected);
+}
+
+// ============================================================================
+// 31. EMCEE / DYNESTY — MCMC Convergence, Sample Scaling & Nested Evidence
+// ============================================================================
+
+#[test]
+fn toolkit_31_emcee_dynesty_convergence_and_sample_scaling() {
+    use cgs_core::emcee_dynesty_toolkit::{run_emcee_dynesty_toolkit, EmceeDynestyPreset};
+
+    let mut req_short = EmceeDynestyPreset::ExoplanetRv.default_request();
+    req_short.n_walkers = 24;
+    req_short.n_steps = 180;
+    let res_short = run_emcee_dynesty_toolkit(&req_short).expect("emcee_dynesty short");
+    assert!(res_short.summary.mcmc_acceptance_fraction > 0.05 && res_short.summary.mcmc_acceptance_fraction < 0.95);
+    assert_finite("mcmc_max_r_hat", res_short.summary.mcmc_max_r_hat);
+    assert_finite("nested_log_z", res_short.summary.nested_log_z);
+
+    req_short.n_steps = 360;
+    let res_long = run_emcee_dynesty_toolkit(&req_short).expect("emcee_dynesty long");
+    assert!(res_long.summary.mcmc_total_samples > res_short.summary.mcmc_total_samples);
+    assert!(res_long.summary.mcmc_max_r_hat < 1.25);
+}
+
+// ============================================================================
+// 32. ENZO / GRACKLE — Free-Fall Scaling & Metal Cooling Enhancement
+// ============================================================================
+
+#[test]
+fn toolkit_32_enzo_grackle_free_fall_and_metallicity_cooling() {
+    use cgs_core::enzo_grackle_toolkit::{run_enzo_grackle_toolkit, EnzoGrackleRequest};
+
+    let req_prim = EnzoGrackleRequest {
+        log10_nh_cm3: 0.0,
+        temperature_k: 1.0e5,
+        log10_z_solar: -6.0,
+        metal_cooling: false,
+        ..Default::default()
+    };
+    let res_prim = run_enzo_grackle_toolkit(&req_prim).expect("grackle primordial");
+
+    // +2 dex in density -> t_ff drops by 10x (t_ff ~ n_H^-1/2)
+    let mut req_dense = req_prim.clone();
+    req_dense.log10_nh_cm3 = 2.0;
+    let res_dense = run_enzo_grackle_toolkit(&req_dense).expect("grackle dense");
+    assert_rel_close(
+        "grackle t_ff ~ n_H^(-1/2)",
+        res_prim.summary.reference_t_ff_myr / res_dense.summary.reference_t_ff_myr,
+        10.0,
+        0.02,
+    );
+    assert!(res_dense.summary.reference_jeans_mass_msun < res_prim.summary.reference_jeans_mass_msun);
+
+    let mut req_metal = req_prim.clone();
+    req_metal.log10_z_solar = 0.0;
+    req_metal.metal_cooling = true;
+    let res_metal = run_enzo_grackle_toolkit(&req_metal).expect("grackle metal");
+    assert!(res_metal.summary.reference_lambda_total > res_prim.summary.reference_lambda_total);
+    assert!(res_metal.summary.reference_t_cool_myr < res_prim.summary.reference_t_cool_myr);
+
+    // Preset 9-species H conservation, LW suppression, Jeans scaling & AMR resolution
+    use cgs_core::enzo_grackle_toolkit::{
+        jeans_mass_and_length, solve_primordial_9species, EnzoGracklePreset,
+    };
+    for preset in [
+        EnzoGracklePreset::Pop3Minihalo,
+        EnzoGracklePreset::DcbhLwHalo,
+        EnzoGracklePreset::FirstGalaxyEnriched,
+        EnzoGracklePreset::CgmMilkyWayAmr,
+        EnzoGracklePreset::ClusterCoolCore,
+    ] {
+        let p_req = preset.default_request();
+        let p_res = run_enzo_grackle_toolkit(&p_req)
+            .unwrap_or_else(|e| panic!("enzo-grackle preset '{}' failed: {e}", preset.id()));
+        assert_finite("reference_mu", p_res.summary.reference_mu);
+        assert_finite("reference_t_cool_myr", p_res.summary.reference_t_cool_myr);
+        assert_finite("collapse_t_min_k", p_res.summary.collapse_t_min_k);
+        assert!(p_res.summary.reference_mu >= 0.55 && p_res.summary.reference_mu <= 2.40);
+        assert!(p_res.summary.finest_dx_physical_pc > 0.0);
+        assert!(p_res.enzo_param.contains("LWbackground_intensity"));
+        assert!(p_res.run_grackle_py.contains("chem.H2_self_shielding = 3"));
+        assert!(p_res.bibtex.contains("Bryan2014ApJS..211...19B"));
+
+        let sp = &p_res.species_at_ref;
+        let h_sum = sp.x_hi + sp.x_hii + sp.x_hm + 2.0 * sp.x_h2 + 2.0 * sp.x_h2p;
+        assert_rel_close("enzo H conservation", h_sum, 1.0, 1e-9);
+        assert_eq!(p_res.amr_levels.len(), p_req.max_amr_level as usize + 1);
+        for pair in p_res.amr_levels.windows(2) {
+            assert_rel_close(
+                "enzo AMR dx factor of 2",
+                pair[0].dx_physical_pc / pair[1].dx_physical_pc,
+                2.0,
+                1e-9,
+            );
+        }
+    }
+
+    let pop3 = run_enzo_grackle_toolkit(&EnzoGracklePreset::Pop3Minihalo.default_request()).unwrap();
+    let dcbh = run_enzo_grackle_toolkit(&EnzoGracklePreset::DcbhLwHalo.default_request()).unwrap();
+    assert!(pop3.summary.collapse_t_min_k < 500.0);
+    assert!(dcbh.summary.collapse_t_min_k > 4000.0);
+
+    let (mj_1, lj_1) = jeans_mass_and_length(1000.0, 1.0e3, 1.22);
+    let (mj_4t, lj_4t) = jeans_mass_and_length(4000.0, 1.0e3, 1.22);
+    assert_rel_close("Jeans length T^(1/2) scaling", lj_4t / lj_1, 2.0, 1e-9);
+    assert_rel_close("Jeans mass T^(3/2) scaling", mj_4t / mj_1, 8.0, 1e-9);
+
+    let sp = solve_primordial_9species(1000.0, 1.0e3, 20.0, 0.0, false, 2);
+    assert!(sp.x_h2 > 1.0e-5);
+}
+
+// ============================================================================
+// 33. GIZMO / FIRE-2 — Bursty SFH Conservation, Muratov+15 Loading, KS & Virial Scaling
+// ============================================================================
+
+#[test]
+fn toolkit_33_gizmo_fire_virial_ks_and_loading_scaling() {
+    use cgs_core::gizmo_fire_toolkit::evaluate_ks_point;
+
+    let presets = gizmo_fire_presets();
+    assert_eq!(presets.len(), 5, "gizmo-fire must expose all 5 presets");
+
+    let mut eta_m_by_id = BTreeMap::new();
+    for preset in &presets {
+        let res = run_gizmo_fire_toolkit(&GizmoFireRequest {
+            preset: Some(preset.id.to_string()),
+            ..Default::default()
+        })
+        .unwrap_or_else(|e| panic!("gizmo-fire preset '{}' failed: {e}", preset.id));
+
+        assert_eq!(res.toolkit_id, "gizmo-fire");
+        assert_eq!(res.engine_mode, "analytical_preview");
+        assert!(!res.upstream_executed);
+        assert_finite("r_vir_kpc", res.summary.r_vir_kpc);
+        assert_finite("v_vir_kms", res.summary.v_vir_kms);
+        assert_finite("eta_m_025rvir", res.summary.eta_m_025rvir);
+        assert_finite("eta_e_025rvir", res.summary.eta_e_025rvir);
+        assert_finite("eta_z_025rvir", res.summary.eta_z_025rvir);
+        assert_finite("t_dep_gyr", res.summary.t_dep_gyr);
+
+        // Energy and metal loading conservation bounds: (0, 1]
+        assert!(res.summary.eta_e_025rvir > 0.0 && res.summary.eta_e_025rvir <= 1.0);
+        assert!(res.summary.eta_z_025rvir > 0.0 && res.summary.eta_z_025rvir <= 1.0);
+
+        // Exact SFH discrete mass conservation: sum(SFR_10 * dt) == stellar_mass_formed_msun
+        let dt_yr = (res.config.sfh_window_gyr / (res.sfh_timeline.len() as f64)) * 1.0e9;
+        let m_int: f64 = res.sfh_timeline.iter().map(|p| p.sfr_10myr_msun_yr * dt_yr).sum();
+        assert_rel_close(
+            "sfh_stellar_mass_conservation",
+            m_int,
+            res.summary.stellar_mass_formed_msun,
+            1e-10,
+        );
+
+        // Exact KS unit identity: t_dep [Gyr] == 1e-3 * Sigma_gas / Sigma_SFR
+        assert_rel_close(
+            "ks_depletion_time_identity",
+            res.summary.t_dep_gyr,
+            1.0e-3 * res.config.sigma_gas_msun_pc2 / res.summary.sigma_sfr_msun_yr_kpc2,
+            1e-10,
+        );
+
+        // Multiphase velocity ordering across CGM radial profile
+        for pt in &res.radial_profile {
+            assert!(pt.v_out_hot_kms >= pt.v_out_warm_kms);
+            assert!(pt.v_out_warm_kms >= pt.v_out_cool_kms);
+        }
+
+        assert!(res.run_gizmo_analysis_py.contains("gizmo.io.Read.read_snapshots"));
+        assert!(res.run_fire_studio_py.contains("GasStudio("));
+        assert!(res.bibtex.contains("Hopkins2015GIZMO"));
+        eta_m_by_id.insert(preset.id, res.summary.eta_m_025rvir);
+    }
+
+    // Muratov+15 scaling across z=0 presets: isolated dwarf m10q > bright dwarf m11q > Latte MW m12i
+    assert!(eta_m_by_id["m10q_isolated_dwarf"] > eta_m_by_id["m11q_dwarf_starburst"]);
+    assert!(eta_m_by_id["m11q_dwarf_starburst"] > eta_m_by_id["m12i_latte_mw"]);
+
+    // Fixed (z=0, Z=1, boost=1, cr=false) monotonic Muratov+15 mass-loading scaling with v_circ
+    let (eta_40, _, _) = compute_fire2_loading_factors(40.0, 0.0, 1.0, 1.0, false);
+    let (eta_120, _, _) = compute_fire2_loading_factors(120.0, 0.0, 1.0, 1.0, false);
+    let (eta_220, _, _) = compute_fire2_loading_factors(220.0, 0.0, 1.0, 1.0, false);
+    let (eta_320, _, _) = compute_fire2_loading_factors(320.0, 0.0, 1.0, 1.0, false);
+    assert!(eta_40 > eta_120 && eta_120 > eta_220 && eta_220 > eta_320);
+
+    // Virial scaling M^(1/3), feedback boost & KS surface-density monotonicity
+    let req_lo = GizmoFireRequest {
+        log_mvir_msun: Some(11.0),
+        feedback_boost: Some(1.0),
+        ..GizmoFireRequest::default()
+    };
+    let req_hi = GizmoFireRequest {
+        log_mvir_msun: Some(12.0),
+        feedback_boost: Some(1.0),
+        ..GizmoFireRequest::default()
+    };
+    let req_boost = GizmoFireRequest {
+        log_mvir_msun: Some(11.0),
+        feedback_boost: Some(2.0),
+        ..GizmoFireRequest::default()
+    };
+    let r_lo = run_gizmo_fire_toolkit(&req_lo).expect("gizmo_fire lo");
+    let r_hi = run_gizmo_fire_toolkit(&req_hi).expect("gizmo_fire hi");
+    let r_boost = run_gizmo_fire_toolkit(&req_boost).expect("gizmo_fire boost");
+    let expected = 10.0_f64.cbrt();
+    assert_rel_close("gizmo r_vir ~ M^(1/3)", r_hi.summary.r_vir_kpc / r_lo.summary.r_vir_kpc, expected, 0.02);
+    assert_rel_close("gizmo v_vir ~ M^(1/3)", r_hi.summary.v_vir_kms / r_lo.summary.v_vir_kms, expected, 0.02);
+    assert!(r_boost.summary.eta_m_025rvir > r_lo.summary.eta_m_025rvir);
+
+    let ks_lo = evaluate_ks_point(10.0, 0.2, 1.0, 1.0);
+    let ks_hi = evaluate_ks_point(100.0, 0.2, 1.0, 1.0);
+    assert!(ks_hi.sigma_sfr_fire_msun_yr_kpc2 > ks_lo.sigma_sfr_fire_msun_yr_kpc2);
+}
+
+// ============================================================================
+// 34. HALOTOOLS — Zheng+07 HOD Conservation & NFW Fourier Profile
+// ============================================================================
+
+#[test]
+fn toolkit_34_halotools_hod_conservation_and_nfw_fourier_limit() {
+    use cgs_core::halotools_toolkit::{
+        halotools_preset_request, nfw_fourier_u, run_halotools_toolkit, zheng07_n_cen,
+        HaloModelFamily, HalotoolsRequest, HodSurveyPreset,
+    };
+
+    let req = HalotoolsRequest::default();
+    let res = run_halotools_toolkit(&req).expect("halotools default");
+    assert_rel_close(
+        "halotools n_gal == n_cen + n_sat",
+        res.summary.n_gal_h3_mpc3,
+        res.summary.n_cen_h3_mpc3 + res.summary.n_sat_h3_mpc3,
+        1e-6,
+    );
+    assert!(res.summary.f_sat >= 0.0 && res.summary.f_sat <= 1.0);
+    assert_rel_close(
+        "halotools f_sat == n_sat / n_gal",
+        res.summary.f_sat,
+        res.summary.n_sat_h3_mpc3 / res.summary.n_gal_h3_mpc3,
+        1e-6,
+    );
+
+    assert!(zheng07_n_cen(10.0, 12.0, 0.3) < zheng07_n_cen(14.0, 12.0, 0.3));
+    assert_rel_close("nfw_fourier_u(k->0) == 1", nfw_fourier_u(1e-4, 0.2, 8.0), 1.0, 1e-3);
+
+    for preset in HodSurveyPreset::ALL {
+        let p_req = halotools_preset_request(preset);
+        let p_res = run_halotools_toolkit(&p_req)
+            .unwrap_or_else(|e| panic!("halotools preset '{preset:?}' failed: {e}"));
+
+        assert_finite("n_gal_h3_mpc3", p_res.summary.n_gal_h3_mpc3);
+        assert_finite("b_gal", p_res.summary.b_gal);
+        assert_finite("f_sat", p_res.summary.f_sat);
+        assert_finite("r0_mpc_h", p_res.summary.r0_mpc_h);
+        assert_finite("k_cross_h_mpc", p_res.summary.k_cross_h_mpc);
+        assert!(p_res.summary.n_gal_h3_mpc3 > 0.0);
+        assert!((0.0..=1.0).contains(&p_res.summary.f_sat));
+        assert!(p_res.summary.b_gal > 0.5);
+        assert_rel_close(
+            "halotools n_cen + n_sat == n_gal",
+            p_res.summary.n_cen_h3_mpc3 + p_res.summary.n_sat_h3_mpc3,
+            p_res.summary.n_gal_h3_mpc3,
+            1e-9,
+        );
+        assert!(!p_res.hod_curve.is_empty());
+        assert!(!p_res.power_spectrum.is_empty());
+        assert!(!p_res.projected_corr.is_empty());
+        assert!(p_res.run_halotools_py.contains("TracerHaloModel"));
+        assert!(p_res.bibtex.contains("Hearin2017Halotools"));
+    }
+
+    // Higher sigma_8 increases linear growth / power amplitude
+    let mut req_lo = halotools_preset_request(HodSurveyPreset::BossCmass);
+    req_lo.sigma_8 = 0.72;
+    let mut req_hi = req_lo.clone();
+    req_hi.sigma_8 = 0.90;
+    let r_lo = run_halotools_toolkit(&req_lo).expect("halotools low sigma8");
+    let r_hi = run_halotools_toolkit(&req_hi).expect("halotools high sigma8");
+    assert!(r_hi.power_spectrum[0].p_lin > r_lo.power_spectrum[0].p_lin);
+
+    // Higher sat_conc_ratio concentrates satellites, boosting 1-halo P_gg(k) at high k (k ~ 10 h/Mpc)
+    let mut req_c_lo = halotools_preset_request(HodSurveyPreset::SdssMr21);
+    req_c_lo.sat_conc_ratio = 0.5;
+    let mut req_c_hi = req_c_lo.clone();
+    req_c_hi.sat_conc_ratio = 2.0;
+    let r_c_lo = run_halotools_toolkit(&req_c_lo).expect("halotools low sat_conc_ratio");
+    let r_c_hi = run_halotools_toolkit(&req_c_hi).expect("halotools high sat_conc_ratio");
+    let p1h_lo = r_c_lo.power_spectrum.iter().rev().nth(8).unwrap().p_1h;
+    let p1h_hi = r_c_hi.power_spectrum.iter().rev().nth(8).unwrap().p_1h;
+    assert!(
+        p1h_hi > p1h_lo,
+        "Higher sat_conc_ratio must raise small-scale 1-halo P(k): lo={p1h_lo}, hi={p1h_hi}"
+    );
+
+    // ShethTormen variant succeeds with valid finite curves
+    let mut req_st = halotools_preset_request(HodSurveyPreset::DesiElg);
+    req_st.halo_model = HaloModelFamily::ShethTormen;
+    req_st.modulate_with_cen = false;
+    let r_st = run_halotools_toolkit(&req_st).expect("halotools ShethTormen");
+    assert!(r_st.run_halotools_py.contains("hmf_model=\"SMT\""));
+    assert!(r_st.run_halotools_py.contains("MODULATE_WITH_CEN = False"));
+}
+
+// ============================================================================
+// 35. LENSTRONOMY — Einstein Radius & Enclosed Mass theta_E^2 Scaling
+// ============================================================================
+
+#[test]
+fn toolkit_35_lenstronomy_einstein_mass_scaling_and_magnification() {
+    use cgs_core::lenstronomy_toolkit::{run_lenstronomy_toolkit, LenstronomyToolkitRequest};
+
+    let req_1 = LenstronomyToolkitRequest {
+        theta_e_arcsec: 1.0,
+        ..Default::default()
+    };
+    let res_1 = run_lenstronomy_toolkit(&req_1).expect("lenstronomy theta_E=1");
+
+    let mut req_2 = req_1.clone();
+    req_2.theta_e_arcsec = 2.0;
+    let res_2 = run_lenstronomy_toolkit(&req_2).expect("lenstronomy theta_E=2");
+
+    assert_rel_close(
+        "lenstronomy R_E ~ theta_E",
+        res_2.cosmology.r_einstein_kpc / res_1.cosmology.r_einstein_kpc,
+        2.0,
+        1e-6,
+    );
+    assert_rel_close(
+        "lenstronomy M_E ~ theta_E^2",
+        res_2.cosmology.m_einstein_msun / res_1.cosmology.m_einstein_msun,
+        4.0,
+        1e-6,
+    );
+    assert!(res_1.summary.total_magnification >= 1.0);
+}
+
+// ============================================================================
+// 36. MESA — ZAMS Mass-Luminosity Scaling & Wind Mass Conservation
+// ============================================================================
+
+#[test]
+fn toolkit_36_mesa_zams_scaling_and_mass_conservation() {
+    use cgs_core::mesa_toolkit::{mesa_preset_request, run_mesa_toolkit};
+
+    let req_1m = mesa_preset_request("solar_1msun").expect("solar_1msun preset");
+    let res_1m = run_mesa_toolkit(&req_1m);
+    assert_rel_close(
+        "mesa 1Msun mass conservation",
+        res_1m.summary.final_mass_msun + res_1m.summary.total_mass_lost_msun,
+        req_1m.initial_mass_msun,
+        1e-4,
+    );
+
+    let req_5m = mesa_preset_request("intermediate_5msun").expect("intermediate_5msun preset");
+    let res_5m = run_mesa_toolkit(&req_5m);
+    assert_rel_close(
+        "mesa 5Msun mass conservation",
+        res_5m.summary.final_mass_msun + res_5m.summary.total_mass_lost_msun,
+        req_5m.initial_mass_msun,
+        1e-4,
+    );
+    assert!(res_5m.summary.zams_log_l > res_1m.summary.zams_log_l + 2.0);
+    assert!(res_5m.summary.ms_lifetime_myr < res_1m.summary.ms_lifetime_myr * 0.05);
+}
+
+// ============================================================================
+// 37. PHOEBE — Kepler Solver, Eggleton Roche Lobe & Mass Conservation
+// ============================================================================
+
+#[test]
+fn toolkit_37_phoebe_kepler_roche_and_mass_conservation() {
+    use cgs_core::phoebe_toolkit::{
+        eggleton_roche_radius, run_phoebe_toolkit, solve_kepler_equation, PhoebeRunRequest,
+    };
+
+    let mut req = PhoebeRunRequest::from_preset("detached_kepler");
+    req.engine_mode = Some("preview".to_string());
+    let res = run_phoebe_toolkit(&req).expect("phoebe detached_kepler");
+    assert_rel_close(
+        "phoebe total_mass == m1 + m2",
+        res.derived.total_mass_msun,
+        res.derived.m1_msun + res.derived.m2_msun,
+        1e-6,
+    );
+    assert!(!res.light_curve.is_empty() && !res.rv_curve.is_empty());
+
+    // Eggleton (1983) equal-mass Roche radius R_L / a ~ 0.3789
+    assert_rel_close("eggleton q=1", eggleton_roche_radius(1.0), 0.3789, 0.02);
+
+    let ecc = 0.45;
+    let m_anom = 1.234;
+    let e_anom = solve_kepler_equation(m_anom, ecc);
+    assert!((e_anom - ecc * e_anom.sin() - m_anom).abs() < 1e-10);
+}
+
+// ============================================================================
+// 38. PPXF — Full-Spectrum Stellar LOSVD Velocity & Dispersion Recovery
+// ============================================================================
+
+#[test]
+fn toolkit_38_ppxf_synthetic_losvd_kinematics_recovery() {
+    use cgs_core::ppxf_toolkit::{run_ppxf_fit, PpxfFitRequest};
+
+    let req = PpxfFitRequest {
+        true_v_kms: Some(140.0),
+        true_sigma_kms: Some(185.0),
+        snr: Some(80.0),
+        ..Default::default()
+    };
+    let res = run_ppxf_fit(&req).expect("ppxf fit");
+
+    assert!((res.stellar.v_kms - 140.0).abs() < 20.0, "got v={}", res.stellar.v_kms);
+    assert!((res.stellar.sigma_kms - 185.0).abs() < 35.0, "got sigma={}", res.stellar.sigma_kms);
+    assert!(res.reduced_chi2 > 0.0 && res.reduced_chi2 < 3.0);
+    let weight_sum: f64 = res.template_weights.iter().map(|w| w.weight).sum();
+    assert!(weight_sum > 0.0 && weight_sum.is_finite());
+}
+
+// ============================================================================
+// 39. PROSPECTOR — Dust Curve Monotonicity & Mass-Luminosity Scaling
+// ============================================================================
+
+#[test]
+fn toolkit_39_prospector_dust_monotonicity_and_mass_scaling() {
+    use cgs_core::prospector_toolkit::{
+        kriek_conroy_tau, run_prospector_studio, ProspectorRunRequest,
+    };
+
+    assert!(kriek_conroy_tau(0.15, 1.0, 0.0) > kriek_conroy_tau(0.55, 1.0, 0.0));
+    assert!(kriek_conroy_tau(0.55, 1.0, 0.0) > kriek_conroy_tau(1.2, 1.0, 0.0));
+
+    let mut req_lo = ProspectorRunRequest::from_preset("star_forming_disk");
+    req_lo.log_mass = 9.5;
+    req_lo.redshift = 0.2;
+    let res_lo = run_prospector_studio(&req_lo);
+
+    let mut req_hi = req_lo.clone();
+    req_hi.log_mass = 10.5;
+    req_hi.redshift = 1.5;
+    let res_hi = run_prospector_studio(&req_hi);
+
+    assert!(res_hi.derived.l_bol_lsun > res_lo.derived.l_bol_lsun * 5.0);
+    assert!(res_hi.derived.luminosity_distance_mpc > res_lo.derived.luminosity_distance_mpc);
+    assert!(res_hi.derived.age_universe_gyr < res_lo.derived.age_universe_gyr);
+}
+
+// ============================================================================
+// 40. PYNBODY / TANGOS — Circularity Normalization & Virial Bounds
+// ============================================================================
+
+#[test]
+fn toolkit_40_pynbody_circularity_normalization_and_virial_bounds() {
+    use cgs_core::pynbody_toolkit::{run_pynbody_toolkit, PynbodyToolkitRequest};
+
+    let req = PynbodyToolkitRequest::default();
+    let res = run_pynbody_toolkit(&req).expect("pynbody default");
+    assert!(res.r200_kpc > 0.0 && res.r200_kpc.is_finite());
+    assert!(res.v200_kms > 0.0 && res.v_max_kms >= res.v200_kms * 0.8);
+    assert!(res.circularity.disk_to_total_kin >= res.circularity.thin_disk_fraction);
+    assert!(res.circularity.disk_to_total_kin <= 1.0);
+    assert!(res.circularity.bulge_to_total_abadi >= 0.0 && res.circularity.bulge_to_total_abadi <= 1.0);
+    assert!(!res.circularity.bins.is_empty());
+}
+
+// ============================================================================
+// 41. PYNEB — [O III] Temperature & [S II] Density Diagnostic Monotonicity
+// ============================================================================
+
+#[test]
+fn toolkit_41_pyneb_atomic_diagnostic_monotonicity_and_run() {
+    use cgs_core::pyneb_toolkit::{
+        ratio_o3_4363_5007, ratio_s2_6716_6731, run_pyneb_toolkit, PynebToolkitRequest,
+    };
+
+    // Higher Te populates 1S0 upper level -> higher [O III] 4363/5007 ratio
+    assert!(ratio_o3_4363_5007(20_000.0, 100.0) > ratio_o3_4363_5007(8_000.0, 100.0));
+    // Higher ne collisionally de-excites 2D5/2 -> lower [S II] 6716/6731 ratio
+    let s2_low = ratio_s2_6716_6731(10_000.0, 10.0);
+    let s2_high = ratio_s2_6716_6731(10_000.0, 100_000.0);
+    assert!(s2_low > 1.3 && s2_high < 0.55 && s2_low > s2_high);
+
+    let res = run_pyneb_toolkit(&PynebToolkitRequest::preset("orion"));
+    assert!(res.te_primary_k > 4_000.0 && res.te_primary_k < 25_000.0);
+    assert!(res.ne_primary_cm3 > 10.0 && res.ne_primary_cm3 < 1e7);
+    assert!(res.total_abundances.log12_o_h > 6.0 && res.total_abundances.log12_o_h < 10.0);
+}
+
+// ============================================================================
+// 42. RADEX / DESPOTIC — Statistical Equilibrium Population Conservation
+// ============================================================================
+
+#[test]
+fn toolkit_42_radex_population_conservation_and_thermal_excitation() {
+    use cgs_core::radex_toolkit::{
+        escape_probability, run_radex_studio, RadexGeometry, RadexRunRequest,
+    };
+
+    assert_rel_close("radex beta(tau->0) -> 1", escape_probability(RadexGeometry::UniformSphere, 1e-6), 1.0, 1e-4);
+
+    let mut req_cold = RadexRunRequest::from_preset("gmc_milky_way");
+    req_cold.t_kin_k = 15.0;
+    let res_cold = run_radex_studio(&req_cold);
+    assert!(res_cold.summary.converged);
+    assert_rel_close("radex sum(n_i) == 1", res_cold.summary.population_sum, 1.0, 1e-4);
+    assert!(res_cold.summary.max_pop_residual < 1e-5);
+
+    let mut req_warm = req_cold.clone();
+    req_warm.t_kin_k = 120.0;
+    let res_warm = run_radex_studio(&req_warm);
+    assert!(res_warm.summary.converged);
+    assert_rel_close("radex warm sum(n_i) == 1", res_warm.summary.population_sum, 1.0, 1e-4);
+    assert!(res_warm.summary.r21_ratio > res_cold.summary.r21_ratio);
+}
+
+// ============================================================================
+// 43. RAMSES / PYMSES — AMR Dynamic Range & Comoving Box Scaling
+// ============================================================================
+
+#[test]
+fn toolkit_43_ramses_dynamic_range_and_comoving_scaling() {
+    use cgs_core::ramses_toolkit::{run_ramses_toolkit, RamsesToolkitRequest};
+
+    let req_z0 = RamsesToolkitRequest {
+        cosmo_enabled: Some(true),
+        redshift: 0.0,
+        levelmin: 8,
+        levelmax: 12,
+        ..Default::default()
+    };
+    let res_z0 = run_ramses_toolkit(&req_z0).expect("ramses z=0");
+    assert_eq!(res_z0.summary.dynamic_range, 1u64 << (req_z0.levelmax - req_z0.levelmin));
+
+    let mut req_z1 = req_z0.clone();
+    req_z1.redshift = 1.0;
+    req_z1.levelmax = 13;
+    let res_z1 = run_ramses_toolkit(&req_z1).expect("ramses z=1");
+    assert_rel_close(
+        "ramses comoving box_len ~ 1/(1+z)",
+        res_z0.summary.box_len_phys_kpc / res_z1.summary.box_len_phys_kpc,
+        2.0,
+        1e-6,
+    );
+    assert_rel_close(
+        "ramses dx_min halves per level and scales 1/(1+z)",
+        res_z0.summary.dx_min_pc / res_z1.summary.dx_min_pc,
+        4.0,
+        1e-5,
+    );
+}
+
+// ============================================================================
+// 44. REBOUND — Symplectic Energy & Angular Momentum Conservation
+// ============================================================================
+
+#[test]
+fn toolkit_44_rebound_symplectic_energy_and_angmom_conservation() {
+    use cgs_core::rebound_toolkit::{
+        run_rebound_toolkit, ReboundIntegrator, ReboundPresetId, ReboundToolkitRequest,
+    };
+
+    let req = ReboundToolkitRequest {
+        preset: ReboundPresetId::SolarSystemGiants,
+        integrator: ReboundIntegrator::Whfast,
+        dt: 0.05,
+        t_end: 25.0,
+        n_samples: 100,
+        ..Default::default()
+    };
+    let res = run_rebound_toolkit(&req);
+    assert!(res.diagnostics.max_rel_energy_error < 1e-4);
+    assert!(res.diagnostics.max_rel_angmom_error < 1e-6);
+
+    let mut req_fine = req.clone();
+    req_fine.dt = 0.01;
+    let res_fine = run_rebound_toolkit(&req_fine);
+    assert!(res_fine.diagnostics.max_rel_energy_error <= res.diagnostics.max_rel_energy_error * 1.1 + 1e-12);
+}
+
+// ============================================================================
+// 45. VPFIT / VOIGTFIT — Thermal/Turbulent Quadrature & Multi-Ion Fit
+// ============================================================================
+
+#[test]
+fn toolkit_45_vpfit_thermal_turbulent_quadrature_and_fit() {
+    use cgs_core::vpfit_toolkit::{
+        evaluate_vpfit_studio, recover_thermal_turbulent, thermal_turbulent_b_kms, VpfitRequest,
+    };
+
+    let b_c4 = thermal_turbulent_b_kms(100_000.0, 12.0, 12.011);
+    let b_si4 = thermal_turbulent_b_kms(100_000.0, 12.0, 28.0855);
+    assert!(b_c4 > b_si4);
+    let (t_rec, b_turb_rec) = recover_thermal_turbulent(b_c4, 12.011, b_si4, 28.0855)
+        .expect("recover thermal/turbulent");
+    assert_rel_close("vpfit recovered T_K", t_rec, 100_000.0, 1e-6);
+    assert_rel_close("vpfit recovered b_turb", b_turb_rec, 12.0, 1e-6);
+
+    let res = evaluate_vpfit_studio(&VpfitRequest::default()).expect("vpfit default");
+    assert_finite("vpfit chi2_red", res.chi2_red);
+    assert!(!res.ion_spectra.is_empty());
+    assert!(res.ion_spectra[0].flux_model.iter().all(|&f| (-1e-6..=1.05).contains(&f)));
+}
+
+// ============================================================================
+// 46. XSPEC / SHERPA — Photoelectric Cross-Section & Exposure Scaling
+// ============================================================================
+
+#[test]
+fn toolkit_46_xspec_absorption_monotonicity_and_exposure_scaling() {
+    use cgs_core::xspec_toolkit::{
+        phabs_transmission, run_xspec_toolkit, XspecPreset, XspecToolkitRequest,
+    };
+
+    assert!(phabs_transmission(5.0, 1.0) > phabs_transmission(0.5, 1.0));
+    assert!(phabs_transmission(1.0, 0.01) > phabs_transmission(1.0, 5.0));
+
+    let req_lo = XspecToolkitRequest {
+        preset: Some(XspecPreset::SeyfertAgn),
+        exposure_ks: Some(25.0),
+        ..Default::default()
+    };
+    let res_lo = run_xspec_toolkit(&req_lo).expect("xspec 25ks");
+
+    let mut req_hi = req_lo.clone();
+    req_hi.exposure_ks = Some(100.0);
+    let res_hi = run_xspec_toolkit(&req_hi).expect("xspec 100ks");
+
+    assert!(res_lo.fluxes.unabsorbed_2_10_cgs > 0.0 && res_lo.fluxes.unabsorbed_2_10_cgs.is_finite());
+    assert!(res_hi.fit_stats.total_counts > res_lo.fit_stats.total_counts * 3.0);
 }

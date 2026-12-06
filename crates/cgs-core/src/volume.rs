@@ -33,10 +33,9 @@ const SIGMA_T_CM2: f64 = 6.6524587321e-25;
 const ME_C2_ERG: f64 = 8.1871057769e-7;
 const PROTON_MASS_G: f64 = 1.67262192369e-24;
 const GYR_TO_S: f64 = 3.15576e16;
-const MSUN_G: f64 = 1.98847e33;
+const MSUN_G: f64 = crate::cosmology::MSUN_G;
 const KPC_CM: f64 = 3.08567758e21;
 const HYDROGEN_MASS_FRAC: f64 = 0.76;
-const Z_SOLAR_MASS_FRAC: f64 = crate::snapshot::Z_SOLAR_MASS_FRAC;
 const INV_8PI: f64 = 1.0 / (8.0 * std::f64::consts::PI);
 const COMPTON_Y_PREF: f64 = K_B_ERG * (SIGMA_T_CM2 / ME_C2_ERG) * KPC_CM;
 const TCOOL_PREF: f64 = (1.5 * 2.25 * K_B_ERG) / GYR_TO_S;
@@ -273,10 +272,19 @@ pub struct VolumeCube {
     pub max_val: f32,
     pub active_cells_used: usize,
     pub elapsed_ms: f64,
+    /// Explicit warning when an emission-line volume cube (`VolumeField::SbLine`) uses the
+    /// embedded `z = 0` FG11 UVB CLOUDY emissivity table at `z > 0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uvb_warning: Option<String>,
     /// Flat x-fastest `[ix + N * (iy + N * iz)]` array of length `resolution^3`.
     #[serde(skip_serializing)]
     pub data: Vec<f32>,
 }
+
+/// Reference log10 emissivity shift (`-25.0` dex, i.e. scaling linear emissivity by `1e25`)
+/// applied to `VolumeField::SbLine` `f32` cubes so `log10(eps) in [-48.0, -12.0]` stays inside
+/// normal IEEE-754 `f32` range `[1e-23, 1e13]` without subnormal loss or underflow to `0.0`.
+pub const EMISSIVITY_F32_REF_DEX: f32 = -25.0;
 
 impl VolumeCube {
     /// Zero-copy-friendly little-endian `f32` byte stream for HTTP binary responses.
@@ -294,7 +302,10 @@ impl VolumeCube {
     /// `[min_val, max_val]` onto `1..=255` so empty void never collides with
     /// valid `min_val` voxels.
     pub fn to_u8_quantized(&self) -> Vec<u8> {
-        let span = (self.max_val - self.min_val).max(1e-6);
+        let bounds_ok = self.min_val.is_finite() && self.max_val.is_finite();
+        let min_f64 = if bounds_ok { self.min_val as f64 } else { 0.0 };
+        let max_f64 = if bounds_ok { self.max_val as f64 } else { 1.0 };
+        let span = (max_f64 - min_f64).max(1e-300);
         let inv = 254.0 / span;
         self.data
             .iter()
@@ -302,14 +313,15 @@ impl VolumeCube {
                 if !v.is_finite() {
                     0u8
                 } else {
-                    (1.0 + ((v - self.min_val) * inv).clamp(0.0, 254.0)).round() as u8
+                    (1.0 + (((v as f64) - min_f64) * inv).clamp(0.0, 254.0)).round() as u8
                 }
             })
             .collect()
     }
 
     /// Quantize to `u8` using an explicit [`StretchMode`], returning `(bytes, z1, z2)`.
-    /// Filters strictly finite voxels before computing stretch limits.
+    /// Filters strictly finite voxels before computing stretch limits, reserving `0` for
+    /// non-finite/empty voxels and mapping finite values onto `1..=255`.
     pub fn to_u8_stretched(
         &self,
         mode: StretchMode,
@@ -320,7 +332,7 @@ impl VolumeCube {
             mode,
             manifest_bounds.or(Some((self.min_val, self.max_val))),
         );
-        let bytes = quantize_with_stretch(&self.data, mode, z1, z2, false);
+        let bytes = quantize_with_stretch(&self.data, mode, z1, z2, true);
         (bytes, z1, z2)
     }
 }
@@ -876,7 +888,7 @@ pub fn voxelize_cube_raw_with(
     deposition: Deposition,
 ) -> VolumeCube {
     let t0 = Instant::now();
-    let n = req.resolution.clamp(16, 256);
+    let n = req.resolution.clamp(8, 256);
     let hw = req.half_width_kpc.max(1e-3);
     let z_red = req.redshift.unwrap_or(snapshot.meta.redshift);
     let raw = match deposition {
@@ -910,7 +922,7 @@ pub fn voxelize_cube_raw_with(
     for v in &mut data {
         if v.is_finite() {
             if is_emission {
-                *v = (*v * std::f32::consts::LN_10).exp();
+                *v = ((*v - EMISSIVITY_F32_REF_DEX) * std::f32::consts::LN_10).exp();
             }
             if *v < min_val {
                 min_val = *v;
@@ -926,6 +938,11 @@ pub fn voxelize_cube_raw_with(
     }
 
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let uvb_warning = if matches!(req.field, VolumeField::SbLine(_)) {
+        crate::emissivity::sb_line_warning(z_red, req.model)
+    } else {
+        None
+    };
     VolumeCube {
         resolution: n,
         center_kpc: req.center_kpc,
@@ -936,6 +953,7 @@ pub fn voxelize_cube_raw_with(
         max_val,
         active_cells_used: raw.active_cells_used,
         elapsed_ms,
+        uvb_warning,
         data,
     }
 }
@@ -973,7 +991,7 @@ pub fn voxelize_cube_with(
 
 /// Estimate the exact 3D `(cell, voxel)` quadrature evaluation count for a [`VolumeRequest`].
 pub fn estimate_exact_cube_evals(snapshot: &GasSnapshot, req: &VolumeRequest) -> u64 {
-    let n = req.resolution.clamp(16, 256);
+    let n = req.resolution.clamp(8, 256);
     let hw = req.half_width_kpc.max(1e-3);
     let inv_dx = n as f64 / (2.0 * hw);
     let lo = [
@@ -1557,7 +1575,7 @@ fn deposit_gas_level(
     );
 
     let n_max = (n - 1) as isize;
-    let nc = (n / 4).max(16);
+    let nc = (n / 4).max(16).min(n);
     let nc_max = (nc - 1) as isize;
     let coarse_scale = nc as f64 / n as f64;
     let coarse_v_vox_kpc3 = v_vox_kpc3 / (coarse_scale * coarse_scale * coarse_scale);
@@ -2431,8 +2449,8 @@ fn build_stars_and_dust_emitters(
             let dense_n = ((nh.max(1e-12).log10() - (-1.3_f64)) / 0.5_f64).clamp(0.0, 1.0);
             let dust_gate = cold_t.max(dense_n);
             let dust_smooth = dust_gate * dust_gate * (3.0 - 2.0 * dust_gate);
-            let z_mass = (snapshot.metallicity_zsun[cid] as f64).max(1e-5) * Z_SOLAR_MASS_FRAC;
-            let kappa_v = 2.41 * nh * (z_mass / 0.02) * dust_smooth;
+            let z_zsun = (snapshot.metallicity_zsun[cid] as f64).max(1e-5);
+            let kappa_v = 2.41 * nh * z_zsun * dust_smooth;
             if kappa_v <= 1e-10 || !kappa_v.is_finite() {
                 return None;
             }
@@ -3083,6 +3101,31 @@ pub fn voxelize_single_level_with_stretch(
     fixed_star_bounds: Option<&[(f32, f32); 5]>,
     stretch: StretchMode,
 ) -> Option<(MultilevelLevel, f64)> {
+    voxelize_single_level_with_stretch_and_bounds(
+        snapshot,
+        index,
+        req,
+        level_idx,
+        fixed_gas_bounds,
+        fixed_star_bounds,
+        stretch,
+        None,
+    )
+}
+
+/// Generate a single nested level (`level_idx` in `0..5`) using an explicit [`StretchMode`]
+/// and optional shared global `[z1, z2]` bounds across levels (`stretch_bounds_override`).
+#[allow(clippy::too_many_arguments)]
+pub fn voxelize_single_level_with_stretch_and_bounds(
+    snapshot: &GasSnapshot,
+    index: &SpatialIndex,
+    req: &MultilevelVolumeRequest,
+    level_idx: usize,
+    fixed_gas_bounds: Option<(f32, f32)>,
+    fixed_star_bounds: Option<&[(f32, f32); 5]>,
+    stretch: StretchMode,
+    stretch_bounds_override: Option<(f32, f32)>,
+) -> Option<(MultilevelLevel, f64)> {
     let &frac = MULTILEVEL_HALF_FRACTIONS.get(level_idx)?;
     let t0 = Instant::now();
     let n = req.resolution.clamp(16, 256);
@@ -3151,7 +3194,10 @@ pub fn voxelize_single_level_with_stretch(
                 (rl.min_val, rl.max_val)
             }
         }
-        other_mode => compute_stretch_limits(&rl.data, other_mode, fixed_gas_bounds),
+        other_mode => match stretch_bounds_override {
+            Some((glo, ghi)) if glo.is_finite() && ghi.is_finite() && ghi > glo => (glo, ghi),
+            _ => compute_stretch_limits(&rl.data, other_mode, fixed_gas_bounds),
+        },
     };
     let is_vel = req.field.is_linear_velocity();
     let level = if stretch != StretchMode::Manifest && !is_vel {
@@ -3452,6 +3498,7 @@ mod tests {
             max_val: hi,
             active_cells_used: 0,
             elapsed_ms: 0.0,
+            uvb_warning: None,
             data,
         };
         for mode in [
@@ -3462,10 +3509,126 @@ mod tests {
             StretchMode::Log,
         ] {
             let (z1, z2) = compute_stretch_limits(&cube.data, mode, Some((lo, hi)));
-            let single = quantize_with_stretch(&cube.data, mode, z1, z2, false);
+            let single = quantize_with_stretch(&cube.data, mode, z1, z2, true);
             let (twice, _, _) = cube.to_u8_stretched(mode, Some((z1, z2)));
             assert_eq!(single, twice, "{mode:?}");
+            // Void NaNs must stay 0 while finite min_val stays >= 1
+            for (i, &v) in cube.data.iter().enumerate() {
+                if !v.is_finite() {
+                    assert_eq!(twice[i], 0, "{mode:?} void voxel must map to 0");
+                } else {
+                    assert!(twice[i] >= 1, "{mode:?} finite voxel must map to >= 1");
+                }
+            }
         }
+    }
+
+    #[test]
+    fn to_u8_quantized_preserves_sub_micro_emissivity_dynamic_range() {
+        let mut data = vec![f32::NAN; 64];
+        for i in 0..48 {
+            let frac = (i as f32) / 47.0;
+            data[16 + i] = 1e-24 + (1e-18 - 1e-24) * frac;
+        }
+        let cube = VolumeCube {
+            resolution: 4,
+            center_kpc: [0.0; 3],
+            half_width_kpc: 10.0,
+            field: VolumeField::SbLine(0),
+            units: VolumeField::SbLine(0).units().to_string(),
+            min_val: 1e-24,
+            max_val: 1e-18,
+            active_cells_used: 48,
+            elapsed_ms: 0.0,
+            uvb_warning: None,
+            data,
+        };
+        let q = cube.to_u8_quantized();
+        assert!(q[..16].iter().all(|&b| b == 0), "NaN void must remain 0");
+        assert_eq!(q[16], 1, "min emissivity must map to 1");
+        assert_eq!(q[63], 255, "max emissivity must map to 255");
+        assert!(q[40] > 100 && q[40] < 160, "mid emissivity quantized unexpectedly: {}", q[40]);
+    }
+
+    #[test]
+    fn test_r19_sb_line_f32_no_underflow_and_model_provenance() {
+        // Gas cell with low emissivity log10(eps) in [-48.0, -40.0] (previously underflowed to 0.0_f32)
+        let log_nh = -6.0_f64;
+        let log_z = -2.0_f64;
+        let log_t = 4.2_f64;
+        let log_eps = crate::emissivity::log10_emissivity(0, log_nh, log_z, log_t);
+        assert!(
+            (-48.0..=-35.0).contains(&log_eps),
+            "Expected faint Ha emissivity in [-48, -35], got {log_eps:.2}"
+        );
+        let snap = GasSnapshot {
+            meta: crate::snapshot::SnapshotMeta {
+                name: "faint-sb-test".to_string(),
+                format: crate::snapshot::SimFormat::Synthetic,
+                num_cells: 1,
+                redshift: 0.0,
+                box_size_kpc: 40.0,
+                periodic: false,
+                center_kpc: [0.0; 3],
+                rvir_kpc: 20.0,
+                eeos_reconstructed_cells: 0,
+                eeos_cold_fraction: 0.0,
+                xhat: [1.0, 0.0, 0.0],
+                yhat: [0.0, 1.0, 0.0],
+                lhat: [0.0, 0.0, 1.0],
+                cosmology: None,
+                vsys_kms: None,
+                file_to_local_basis: None,
+                sanitized_counts: Default::default(),
+            },
+            x_kpc: vec![0.0],
+            y_kpc: vec![0.0],
+            z_kpc: vec![0.0],
+            vx_kms: vec![0.0],
+            vy_kms: vec![0.0],
+            vz_kms: vec![0.0],
+            nh_cm3: vec![10.0_f64.powf(log_nh) as f32],
+            temp_k: vec![10.0_f64.powf(log_t) as f32],
+            metallicity_zsun: vec![10.0_f64.powf(log_z) as f32],
+            hsml_kpc: vec![5.0],
+            mass_msun: vec![1.0e6],
+            x_hi: vec![0.0],
+            bx_ug: Vec::new(),
+            by_ug: Vec::new(),
+            bz_ug: Vec::new(),
+            ne_cm3: Vec::new(),
+            sfr_msun_yr: Vec::new(),
+            dust_msun: Vec::new(),
+            stars: None,
+            black_holes: None,
+            element_abundances: None,
+        };
+        let idx = SpatialIndex::build(&snap);
+        let cube = voxelize_cube(
+            &snap,
+            &idx,
+            &VolumeRequest {
+                center_kpc: [0.0; 3],
+                half_width_kpc: 20.0,
+                resolution: 16,
+                field: VolumeField::SbLine(0),
+                redshift: Some(0.0),
+                model: crate::ionization::IonizationModel::Cloudy23Fg20,
+            },
+        );
+        let max_v = cube.data.iter().copied().fold(0.0_f32, f32::max);
+        assert!(
+            max_v > 0.0 && max_v.is_finite(),
+            "Faint SbLine f32 cube must not underflow to 0.0_f32 (log_eps={log_eps:.2}, max_v={max_v:e})"
+        );
+        let warn = cube
+            .uvb_warning
+            .as_deref()
+            .expect("Requesting c23-fg20 for SbLine must emit provenance warning");
+        assert!(
+            warn.contains("c23-fg20") && warn.contains("c17.03"),
+            "Unexpected SbLine warning: {warn}"
+        );
     }
 
     #[test]
@@ -4763,6 +4926,7 @@ mod tests {
             max_val: 2.0,
             active_cells_used: 5,
             elapsed_ms: 0.1,
+            uvb_warning: None,
             data: vec![
                 f32::NAN,
                 f32::INFINITY,
@@ -4815,5 +4979,60 @@ mod tests {
         let taken = mv.take_concatenated_bytes();
         assert_eq!(taken, expected);
         assert!(mv.levels.iter().all(|l| l.data.is_empty()));
+    }
+
+    #[test]
+    fn test_ramses_cartesian_grid_deposition_full_cell_coverage() {
+        use crate::universal_import::{
+            convert_to_gas_snapshot, inspect_parsed_dataset, parse_ramses_dataset, DEFAULT_XH,
+            KPC_CM, M_PROTON_G,
+        };
+
+        let unit_l = 10.0 * KPC_CM;
+        let target_nh = 0.25_f64;
+        let unit_d = target_nh * M_PROTON_G / DEFAULT_XH;
+        let unit_t = unit_l / 1.0e7;
+        let mut payload = format!(
+            "ncpu = 1\nndim = 3\nlevelmin = 1\nlevelmax = 1\nboxlen = 1.0\n\
+             aexp = 1.0\nH0 = 1.0\nunit_l = {unit_l:.12e}\nunit_d = {unit_d:.12e}\nunit_t = {unit_t:.12e}\n\
+             # HYDRO_TABLE\nx,y,z,rho,P,dx\n"
+        );
+        // Uniform 2x2x2 grid covering [-0.5, 0.5]^3 (centered at 0) with cell width dx = 0.5 (= 5 kpc).
+        for ix in [0, 1] {
+            for iy in [0, 1] {
+                for iz in [0, 1] {
+                    let x = -0.25 + 0.5 * ix as f64;
+                    let y = -0.25 + 0.5 * iy as f64;
+                    let z = -0.25 + 0.5 * iz as f64;
+                    payload.push_str(&format!("{x},{y},{z},1.0,1.0,0.5\n"));
+                }
+            }
+        }
+        let raw = parse_ramses_dataset(&payload, "ramses_grid").unwrap();
+        let rep = inspect_parsed_dataset(&raw, None, None).unwrap();
+        let (snap, _) =
+            convert_to_gas_snapshot(&raw, &rep.suggested_mapping, &rep.suggested_units, None)
+                .unwrap();
+
+        let index = crate::raycast::SpatialIndex::build(&snap);
+        let level = deposit_gas_level_cartesian_grid(
+            &snap,
+            &index,
+            [0.0, 0.0, 0.0],
+            5.0,
+            8,
+            VolumeField::NH,
+            0.0,
+            1, // non-root level skips radial mask so every voxel in [-5, 5]^3 is tested
+            crate::ionization::IonizationModel::default(),
+        );
+        let expected_log_nh = target_nh.log10() as f32;
+        assert_eq!(level.data.len(), 8 * 8 * 8);
+        for (idx, &v) in level.data.iter().enumerate() {
+            assert!(
+                v.is_finite() && (v - expected_log_nh).abs() < 1e-3,
+                "voxel {idx} expected log10(nH)={expected_log_nh} with zero cell-gap shrinkage, got {v}"
+            );
+        }
     }
 }

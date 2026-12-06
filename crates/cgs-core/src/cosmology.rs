@@ -36,12 +36,15 @@ pub const PLANCK18_RHO_CRIT_0_MSUN_KPC3: f64 = RHO_CRIT_0_H2_MSUN_KPC3
     * (PLANCK18_H0_KMS_MPC / 100.0)
     * (PLANCK18_H0_KMS_MPC / 100.0);
 
+/// IAU 2015 Resolution B3 nominal solar mass $M_\odot = (GM_\odot)^{\mathrm{N}} / G$ in grams.
+pub const MSUN_G: f64 = 1.988_409_870_698_051e33;
+
 /// Exact pure-hydrogen Eddington luminosity per solar mass [$\mathrm{erg\,s^{-1}\,M_\odot^{-1}}$]:
-/// $L_{\mathrm{Edd}} / M_\odot = 4 \pi G M_\odot m_p c / \sigma_T \approx 1.257104 \times 10^{38}\,\mathrm{erg\,s^{-1}\,M_\odot^{-1}}$.
+/// $L_{\mathrm{Edd}} / M_\odot = 4 \pi G M_\odot m_p c / \sigma_T \approx 1.257066 \times 10^{38}\,\mathrm{erg\,s^{-1}\,M_\odot^{-1}}$.
 pub const L_EDD_PER_MSUN_EXACT_CGS: f64 = (4.0
     * std::f64::consts::PI
     * 6.674_30e-8
-    * 1.988_47e33
+    * MSUN_G
     * 1.672_621_923_69e-24
     * 2.997_924_58e10)
     / 6.652_458_732_1e-25;
@@ -89,7 +92,7 @@ const GL16_HALF_W: [f64; 8] = [
 ];
 
 impl FlatLcdmCosmology {
-    /// Canonical Planck 2018 flat $\Lambda$CDM cosmology ($H_0 = 67.4$, $\Omega_m = 0.315$, $\Omega_\Lambda = 0.685$).
+    /// Canonical Planck 2018 flat $\Lambda$CDM cosmology ($H_0 = 67.36$, $\Omega_m = 0.3153$, $\Omega_\Lambda = 0.6847$).
     pub const PLANCK18: Self = Self {
         h0_kms_mpc: PLANCK18_H0_KMS_MPC,
         omega_m: PLANCK18_OMEGA_M,
@@ -108,16 +111,23 @@ impl FlatLcdmCosmology {
     /// this type has no curvature term. A flat header gets $\Omega_\Lambda = 1 - \Omega_m$ so
     /// that $E(0) = 1$ exactly despite rounding in the stored attributes.
     pub fn from_header(hubble_h: f64, omega_m: f64, omega_l: f64) -> Option<Self> {
-        let physical = hubble_h.is_finite()
-            && hubble_h > 0.0
-            && hubble_h < 2.0
+        Self::from_h0_om_ol(100.0 * hubble_h, omega_m, omega_l)
+    }
+
+    /// Validate and construct a flat $\Lambda$CDM cosmology from `(H0 [km/s/Mpc], Omega_m, Omega_L)`.
+    /// Enforces the same physicality and flatness invariants as [`Self::from_header`]:
+    /// `0 < H0 < 200`, `0 < Omega_m <= 1`, `Omega_L >= 0`, and `|Omega_m + Omega_L - 1| <= 1e-3`.
+    pub fn from_h0_om_ol(h0_kms_mpc: f64, omega_m: f64, omega_l: f64) -> Option<Self> {
+        let physical = h0_kms_mpc.is_finite()
+            && h0_kms_mpc > 0.0
+            && h0_kms_mpc < 200.0
             && omega_m.is_finite()
             && omega_m > 0.0
             && omega_m <= 1.0
             && omega_l.is_finite()
             && omega_l >= 0.0;
         (physical && (omega_m + omega_l - 1.0).abs() <= 1.0e-3).then_some(Self {
-            h0_kms_mpc: 100.0 * hubble_h,
+            h0_kms_mpc,
             omega_m,
             omega_l: 1.0 - omega_m,
         })
@@ -139,7 +149,7 @@ impl FlatLcdmCosmology {
     /// Dimensionless Hubble parameter $E(z) = H(z) / H_0 = \sqrt{\Omega_m (1+z)^3 + \Omega_\Lambda}$.
     #[inline]
     pub fn e_z(self, z: f64) -> f64 {
-        self.e_z_sq(z).sqrt()
+        self.e_z_sq(z).max(0.0).sqrt()
     }
 
     /// Luminosity distance $d_L(z)$ in Mpc via 16-point Gauss-Legendre quadrature
@@ -153,6 +163,13 @@ impl FlatLcdmCosmology {
     /// redshift-invariant Hubble distance `c / H0` hoisted by the caller.
     #[inline]
     fn luminosity_distance_kernel(self, z: f64, hubble_distance_mpc: f64) -> f64 {
+        if !hubble_distance_mpc.is_finite()
+            || hubble_distance_mpc <= 0.0
+            || !self.omega_m.is_finite()
+            || !self.omega_l.is_finite()
+        {
+            return 0.0;
+        }
         let z_clamped = z.max(1.0e-5);
         let sqrt_zp1 = (1.0 + z_clamped).sqrt();
         let w_lo = 1.0 / sqrt_zp1;
@@ -169,8 +186,13 @@ impl FlatLcdmCosmology {
             let wp = w_mid + dw;
             let wm2 = wm * wm;
             let wp2 = wp * wp;
-            let sm = (om + ol * wm2 * wm2 * wm2).sqrt();
-            let sp = (om + ol * wp2 * wp2 * wp2).sqrt();
+            let rad_m = om + ol * wm2 * wm2 * wm2;
+            let rad_p = om + ol * wp2 * wp2 * wp2;
+            if rad_m <= 0.0 || rad_p <= 0.0 {
+                return 0.0;
+            }
+            let sm = rad_m.sqrt();
+            let sp = rad_p.sqrt();
             // 1/sm + 1/sp = (sm + sp) / (sm * sp): halves the divisions in the inner loop
             sum += GL16_HALF_W[i] * ((sm + sp) / (sm * sp));
         }
@@ -232,19 +254,20 @@ impl FlatLcdmCosmology {
     /// clamped to `[0.0, 40.0]`.
     #[inline]
     pub fn redshift_from_cosmic_age(self, t_gyr: f64) -> f64 {
-        if t_gyr <= 0.05 {
-            // Preserve t_gyr >= t0 precedence when t0 <= 0.05 (degenerate cosmology)
-            if self.omega_m <= 0.0 {
-                return 0.0;
-            }
-            let t0 = self.cosmic_age_gyr(0.0);
-            if t_gyr >= t0 {
-                return 0.0;
-            }
+        if !t_gyr.is_finite()
+            || !self.h0_kms_mpc.is_finite()
+            || self.h0_kms_mpc <= 0.0
+            || !self.omega_m.is_finite()
+            || self.omega_m <= 0.0
+            || !self.omega_l.is_finite()
+        {
+            return 0.0;
+        }
+        if t_gyr <= 0.0 {
             return 40.0;
         }
         let t_h = self.t_hubble_gyr();
-        let a = if self.omega_l > 0.0 && self.omega_m > 0.0 {
+        let a = if self.omega_l > 0.0 {
             let sqrt_ol = self.omega_l.sqrt();
             let sqrt_ol_over_om = (self.omega_l / self.omega_m).sqrt();
             let t0 = (2.0 * t_h / (3.0 * sqrt_ol)) * sqrt_ol_over_om.asinh();
@@ -254,7 +277,7 @@ impl FlatLcdmCosmology {
             let s = (1.5 * sqrt_ol * t_gyr / t_h).sinh();
             let a_3_2 = s / sqrt_ol_over_om;
             (a_3_2 * a_3_2).cbrt()
-        } else if self.omega_m > 0.0 {
+        } else {
             let sqrt_om = self.omega_m.sqrt();
             let t0 = 2.0 * t_h / (3.0 * sqrt_om);
             if t_gyr >= t0 {
@@ -262,8 +285,6 @@ impl FlatLcdmCosmology {
             }
             let a_3_2 = 1.5 * sqrt_om * t_gyr / t_h;
             (a_3_2 * a_3_2).cbrt()
-        } else {
-            return 0.0;
         };
         if a <= 0.0 || !a.is_finite() {
             return 40.0;
@@ -284,6 +305,9 @@ impl FlatLcdmCosmology {
         const THREE_OVER_800PI: f64 = 3.0 / (4.0 * std::f64::consts::PI * 200.0);
         let m = m200c_msun.max(1.0);
         let rho_c = self.rho_crit_msun_kpc3(z);
+        if !rho_c.is_finite() || rho_c <= 0.0 {
+            return 0.0;
+        }
         (THREE_OVER_800PI * m / rho_c).cbrt()
     }
 
@@ -295,6 +319,9 @@ impl FlatLcdmCosmology {
         let zp1 = 1.0 + z.max(0.0);
         let om_z_num = self.omega_m * zp1 * zp1 * zp1;
         let ez2 = om_z_num + self.omega_l;
+        if !ez2.is_finite() || ez2 <= 0.0 {
+            return EIGHTEEN_PI2;
+        }
         let x = (om_z_num / ez2) - 1.0;
         EIGHTEEN_PI2 + 82.0 * x - 39.0 * x * x
     }
@@ -308,11 +335,22 @@ impl FlatLcdmCosmology {
         let zp1 = 1.0 + z.max(0.0);
         let om_z_num = self.omega_m * zp1 * zp1 * zp1;
         let ez2 = om_z_num + self.omega_l;
+        if !ez2.is_finite()
+            || ez2 <= 0.0
+            || !self.h0_kms_mpc.is_finite()
+            || self.h0_kms_mpc <= 0.0
+        {
+            return 0.0;
+        }
         let x = (om_z_num / ez2) - 1.0;
         let delta = EIGHTEEN_PI2 + 82.0 * x - 39.0 * x * x;
         let h = self.h0_kms_mpc * 0.01;
         let rho_c = RHO_CRIT_0_H2_MSUN_KPC3 * h * h * ez2;
-        (THREE_OVER_4PI * m / (delta * rho_c)).cbrt()
+        let denom = delta * rho_c;
+        if !denom.is_finite() || denom <= 0.0 {
+            return 0.0;
+        }
+        (THREE_OVER_4PI * m / denom).cbrt()
     }
 
     /// Virial temperature $T_{200c} = \frac{\mu m_p G M_{200c}}{2 k_B R_{200c}}$ in K
@@ -537,7 +575,7 @@ mod tests {
 
         // 4. Exact pure-H Eddington luminosity parity across agn_smbh, xray_binary, transients
         assert!(
-            (L_EDD_PER_MSUN_EXACT_CGS - 1.257_104e38).abs() / 1.257_104e38 < 1e-5,
+            (L_EDD_PER_MSUN_EXACT_CGS - 1.257_066e38).abs() / 1.257_066e38 < 1e-5,
             "L_Edd exact = {L_EDD_PER_MSUN_EXACT_CGS:.6e}"
         );
         assert_eq!(crate::agn_smbh::L_EDD_PER_MSUN_CGS, L_EDD_PER_MSUN_EXACT_CGS);
@@ -584,15 +622,13 @@ mod tests {
                     "cosmic_age_gyr mismatch at z={z} ({cosmo:?}): got={t_got} vs ref={t_ref} (rel={t_rel:.3e})"
                 );
 
-                // Exact inverse round-trip for ages above the 0.05 Gyr clamp
-                if t_got > 0.05 {
-                    let z_back = cosmo.redshift_from_cosmic_age(t_got);
-                    let z_err = (z_back - z).abs() / z.abs().max(1.0);
-                    assert!(
-                        z_err <= 1e-12,
-                        "redshift_from_cosmic_age round-trip error at z={z} ({cosmo:?}): got={z_back} (err={z_err:.3e})"
-                    );
-                }
+                // Exact inverse round-trip (no 0.05 Gyr skip)
+                let z_back = cosmo.redshift_from_cosmic_age(t_got);
+                let z_err = (z_back - z).abs() / z.abs().max(1.0);
+                assert!(
+                    z_err <= 1e-12,
+                    "redshift_from_cosmic_age round-trip error at z={z} ({cosmo:?}): got={z_back} (err={z_err:.3e})"
+                );
             }
 
             // 16-point Gauss-Legendre luminosity_distance_mpc vs 16384-point Simpson reference
@@ -655,15 +691,13 @@ mod tests {
                     );
                 }
 
-                // Inverse age boundary & interior checks
+                // Inverse age boundary & interior checks (no 0.05 Gyr skip)
                 let t = cosmo.cosmic_age_gyr(z);
-                if t > 0.05 {
-                    let z_rec = cosmo.redshift_from_cosmic_age(t);
-                    assert!(
-                        (z_rec - z).abs() <= 1e-12 * (1.0 + z),
-                        "redshift_from_cosmic_age parity failed at z={z}: got {z_rec}"
-                    );
-                }
+                let z_rec = cosmo.redshift_from_cosmic_age(t);
+                assert!(
+                    (z_rec - z).abs() <= 1e-12 * (1.0 + z),
+                    "redshift_from_cosmic_age parity failed at z={z}: got {z_rec}"
+                );
             }
             assert_eq!(cosmo.redshift_from_cosmic_age(100.0), 0.0);
             assert_eq!(cosmo.redshift_from_cosmic_age(0.01), 40.0);
@@ -739,5 +773,59 @@ mod tests {
         FlatLcdmCosmology::PLANCK18.cosmic_ages_gyr_into(&[], &mut ages);
         FlatLcdmCosmology::PLANCK18.luminosity_distances_mpc_into(&[], &mut dls);
         assert!(ages.is_empty() && dls.is_empty());
+    }
+
+    #[test]
+    fn r23_redshift_from_cosmic_age_sub_005_gyr_and_degenerate_guards() {
+        // EdS at z=35 has t(35) = 0.04311 Gyr <= 0.05; must invert to 35.0, not clamp to 40.0.
+        let eds = FlatLcdmCosmology {
+            h0_kms_mpc: 70.0,
+            omega_m: 1.0,
+            omega_l: 0.0,
+        };
+        let t_eds_35 = eds.cosmic_age_gyr(35.0);
+        assert!(t_eds_35 < 0.05, "expected EdS t(35) < 0.05 Gyr, got {t_eds_35}");
+        let z_eds_35 = eds.redshift_from_cosmic_age(t_eds_35);
+        assert!(
+            (z_eds_35 - 35.0).abs() < 1e-10,
+            "EdS z(t(35)) must be 35.0, got {z_eds_35}"
+        );
+
+        // High-H0 flat LCDM (h0=100, om=0.3, ol=0.7) at z=38 and z=40 has t <= 0.05 Gyr.
+        let high_h0 = FlatLcdmCosmology {
+            h0_kms_mpc: 100.0,
+            omega_m: 0.3,
+            omega_l: 0.7,
+        };
+        for z in [38.0_f64, 40.0] {
+            let t = high_h0.cosmic_age_gyr(z);
+            assert!(t < 0.05, "expected high-H0 t({z}) < 0.05 Gyr, got {t}");
+            let z_rt = high_h0.redshift_from_cosmic_age(t);
+            assert!(
+                (z_rt - z).abs() < 1e-10,
+                "high-H0 z(t({z})) must round-trip, got {z_rt}"
+            );
+        }
+        assert_eq!(eds.redshift_from_cosmic_age(0.0), 40.0);
+        assert_eq!(eds.redshift_from_cosmic_age(-0.1), 40.0);
+        assert_eq!(eds.redshift_from_cosmic_age(f64::NAN), 0.0);
+
+        // Degenerate cosmologies (om=0, ol=0 or negative) must never produce NaN or Inf.
+        for deg in [
+            FlatLcdmCosmology { h0_kms_mpc: 70.0, omega_m: 0.0, omega_l: 0.0 },
+            FlatLcdmCosmology { h0_kms_mpc: 70.0, omega_m: -0.3, omega_l: -0.7 },
+            FlatLcdmCosmology { h0_kms_mpc: 0.0, omega_m: 0.3, omega_l: 0.7 },
+        ] {
+            for z in [0.0, 1.0, 5.0] {
+                assert!(deg.e_z(z).is_finite());
+                assert!(deg.luminosity_distance_mpc(z).is_finite());
+                assert!(deg.bryan_norman_delta_vir(z).is_finite());
+                assert!(deg.r_vir_bryan_norman_kpc(1e12, z).is_finite());
+                assert!(deg.r200c_kpc(1e12, z).is_finite());
+                assert!(deg.t200c_k(1e12, z).is_finite());
+                assert!(deg.t_vir_bryan_norman_k(1e12, z).is_finite());
+            }
+            assert!(deg.redshift_from_cosmic_age(1.0).is_finite());
+        }
     }
 }

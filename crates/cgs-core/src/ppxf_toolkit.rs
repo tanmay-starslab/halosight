@@ -564,6 +564,10 @@ pub struct PpxfFitResult {
     pub upstream_version: Option<String>,
     #[serde(default)]
     pub env_group: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fallback_reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     pub preset_id: String,
     pub preset_label: String,
     pub velscale_kms: f64,
@@ -2634,6 +2638,8 @@ pub fn run_ppxf_fit(req: &PpxfFitRequest) -> Result<PpxfFitResult, String> {
         engine_label: PPXF_ANALYTICAL_PREVIEW_LABEL.to_string(),
         upstream_version: None,
         env_group: None,
+        fallback_reason: None,
+        warnings: Vec::new(),
         preset_id: preset.id().to_string(),
         preset_label: preset.label().to_string(),
         velscale_kms,

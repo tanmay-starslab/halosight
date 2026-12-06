@@ -16,7 +16,7 @@ import { iconSvg } from './IconSprite';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { UI_SANS, UI_MONO } from '../utils/typography';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 export type ScaleLadderLabAction =
   | 'exoplanetSpec'
   | 'protoDisk'
@@ -465,6 +465,21 @@ const COSMIC_RUNGS: readonly CosmicScaleRung[] = [
 
 function findNearestRung(log10Pc: number): CosmicScaleRung {
   return COSMIC_RUNGS[findNearestRungIndex(log10Pc, COSMIC_RUNGS)];
+}
+
+const RUNG_TO_WORKBENCH_SCALE: Readonly<Partial<Record<string, ScaleId>>> = {
+  ism: 'ISM',
+  cgm: 'CGM',
+  icm: 'ICM',
+  cosmicweb: 'IGM',
+};
+
+function prefersReducedMotion(): boolean {
+  return (
+    typeof window !== 'undefined' &&
+    typeof window.matchMedia === 'function' &&
+    window.matchMedia('(prefers-reduced-motion: reduce)').matches
+  );
 }
 
 
@@ -1182,6 +1197,7 @@ export class ScaleLadderModal {
   private displayMode: UiMode = 'research';
   private rafId: number | null = null;
   private animPhase = 0;
+  private lastDetailKey = '';
 
   private scrubberInput!: HTMLInputElement;
   private readoutPrimaryEl!: HTMLElement;
@@ -1266,6 +1282,9 @@ export class ScaleLadderModal {
         <button
           type="button"
           class="sl-rung-node"
+          role="tab"
+          aria-selected="false"
+          tabindex="-1"
           data-rung-id="${escapeHtml(rung.id)}"
           style="--rung-accent: ${rung.accentDark};"
           data-tooltip="${escapeHtml(rung.title)} (${escapeHtml(rung.scaleRangeLabel)})"
@@ -1305,7 +1324,7 @@ export class ScaleLadderModal {
           <div class="sl-ruler-header">
             <div class="sl-ruler-readout">
               <span>Current Scale:</span>
-              <span class="sl-ruler-primary mono" data-slot="readout-primary">158 kpc</span>
+              <span class="sl-ruler-primary mono" data-slot="readout-primary" role="status" aria-live="polite">158 kpc</span>
               <span class="mono" data-slot="readout-secondary">10<sup>5.2</sup> pc | Light travel: 517 kyr</span>
             </div>
             <div class="sl-ruler-step-btns">
@@ -1344,7 +1363,7 @@ export class ScaleLadderModal {
         <div class="sl-body">
           <div class="sl-visual-col">
             <div class="sl-canvas-frame">
-              <canvas class="sl-canvas" data-slot="viewport-canvas" aria-label="Animated nested cosmic scale schematic"></canvas>
+              <canvas role="img" class="sl-canvas" data-slot="viewport-canvas" aria-label="Animated nested cosmic scale schematic"></canvas>
             </div>
 
             <div class="sl-converter-card" aria-label="Live astronomical unit converter">
@@ -1353,7 +1372,7 @@ export class ScaleLadderModal {
             </div>
           </div>
 
-          <section class="sl-detail-col" data-slot="detail-col" aria-live="polite"></section>
+          <section class="sl-detail-col" data-slot="detail-col"></section>
         </div>
       </div>
     `;
@@ -1425,7 +1444,19 @@ export class ScaleLadderModal {
     });
 
     this.detailColEl.addEventListener('click', (e) => {
-      const btn = (e.target as HTMLElement | null)?.closest<HTMLButtonElement>('[data-launch-action]');
+      const targetEl = e.target as HTMLElement | null;
+      const jumpBtn = targetEl?.closest<HTMLButtonElement>('[data-jump-scale]');
+      if (jumpBtn) {
+        const scale = jumpBtn.dataset.jumpScale as ScaleId | undefined;
+        if (!scale) return;
+        const rung = findNearestRung(this.targetLogPc);
+        uisfx.play('select');
+        this.close({ silent: true });
+        this.opts.onJumpScale?.(scale);
+        this.opts.onNotify?.(`Switched to ${scale} scale`, rung.title);
+        return;
+      }
+      const btn = targetEl?.closest<HTMLButtonElement>('[data-launch-action]');
       if (!btn) return;
       const action = btn.dataset.launchAction as ScaleLadderLabAction | undefined;
       if (!action) return;
@@ -1470,14 +1501,14 @@ export class ScaleLadderModal {
     this.readoutPrimaryEl.textContent = units.dominantSpanLabel;
     this.readoutSecondaryEl.innerHTML = `10<sup>${escapeHtml(logPc.toFixed(1))}</sup> pc | Light travel: ${escapeHtml(lightTime)}`;
 
+    const rungTabs: HTMLButtonElement[] = [];
     for (const rung of COSMIC_RUNGS) {
       const btn = this.rungButtons.get(rung.id);
       if (!btn) continue;
-      const isSelected = rung.id === active.id;
-      btn.classList.toggle('active', isSelected);
-      btn.setAttribute('aria-selected', String(isSelected));
       btn.style.setProperty('--rung-accent', isLight ? rung.accentLight : rung.accentDark);
+      rungTabs.push(btn);
     }
+    syncRovingTablistState(rungTabs, (btn) => btn.dataset.rungId === active.id);
 
     const cells: Array<{ key: string; label: string; value: string; highlight?: boolean }> = [
       { key: 'km', label: 'Kilometers', value: `${formatSciValue(km)} km`, highlight: dominantUnit === 'km' },
@@ -1505,6 +1536,9 @@ export class ScaleLadderModal {
   private renderActiveRungDetail(): void {
     const rung = findNearestRung(this.targetLogPc);
     const isLight = store.get().theme === 'light';
+    const detailKey = `${rung.id}|${this.displayMode}|${isLight ? 'light' : 'dark'}|${Boolean(this.opts.onJumpScale)}`;
+    if (detailKey === this.lastDetailKey) return;
+    this.lastDetailKey = detailKey;
     const accent = isLight ? rung.accentLight : rung.accentDark;
     const isExplorer = this.displayMode === 'explorer';
 
@@ -1542,7 +1576,23 @@ export class ScaleLadderModal {
       .map((t) => `<span class="sl-chip">${escapeHtml(t)}</span>`)
       .join('');
 
-    const launchButtonsHtml = rung.launches
+    const workbenchScale = this.opts.onJumpScale ? RUNG_TO_WORKBENCH_SCALE[rung.id] : undefined;
+    const jumpScaleHtml = workbenchScale
+      ? `
+          <button
+            type="button"
+            class="sl-launch-btn"
+            data-jump-scale="${workbenchScale}"
+          >
+            <span>Switch 3D Viewport to ${workbenchScale}</span>
+            <span class="sl-launch-badge mono">${workbenchScale}</span>
+            <span aria-hidden="true">→</span>
+          </button>
+        `
+      : '';
+
+    const launchButtonsHtml =
+      rung.launches
       .map(
         (btn) => `
           <button
@@ -1556,7 +1606,7 @@ export class ScaleLadderModal {
           </button>
         `,
       )
-      .join('');
+      .join('') + jumpScaleHtml;
 
     this.detailColEl.style.setProperty('--rung-accent', accent);
     this.detailColEl.innerHTML = `
@@ -1602,8 +1652,21 @@ export class ScaleLadderModal {
 
   private startAnimationLoop(): void {
     this.stopAnimationLoop();
+    if (prefersReducedMotion()) {
+      this.currentLogPc = this.targetLogPc;
+      this.syncScrubberAndReadout();
+      this.drawViewport();
+      return;
+    }
     const tick = () => {
       if (!this.openFlag) return;
+      if (prefersReducedMotion()) {
+        this.rafId = null;
+        this.currentLogPc = this.targetLogPc;
+        this.syncScrubberAndReadout();
+        this.drawViewport();
+        return;
+      }
       this.animPhase += 0.018;
       const diff = this.targetLogPc - this.currentLogPc;
       if (Math.abs(diff) > 0.004) {

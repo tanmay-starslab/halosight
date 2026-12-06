@@ -75,13 +75,13 @@ describe('Dual-Engine DSPS / Diffstar Toolkit (UI, Icon, Registry, DeepLinks, CS
     assert.ok(src.includes('role="tab" aria-selected="true"'), 'Expected initial aria-selected="true" on active tab');
     assert.ok(src.includes('role="tab" aria-selected="false"'), 'Expected initial aria-selected="false" on inactive tabs');
     assert.ok(
-      src.includes("b.setAttribute('aria-selected', isSelected ? 'true' : 'false')"),
-      'Expected aria-selected toggle on tab click',
+      src.includes("syncRovingTablistState(Array.from(overlay.querySelectorAll<HTMLButtonElement>('[data-dsps-tab]'))"),
+      'Expected syncRovingTablistState update on tab click',
     );
     assert.ok(src.includes('data-param="lg_eps_ms"'), 'Expected lg_eps_ms control');
     assert.ok(src.includes('data-param="n_time"'), 'Expected n_time control');
     assert.ok(src.includes('data-param="n_wave"'), 'Expected n_wave control');
-    assert.ok(src.includes('Native Rust Preview'), 'Expected honest Native Rust Preview badge label');
+    assert.ok(src.includes('Analytical Preview'), 'Expected honest Analytical Preview badge label');
   });
 
   it('exports valid CSV rows with SED fluxes and analytic parameter gradients', () => {

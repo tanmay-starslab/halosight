@@ -3,12 +3,16 @@ import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import {
+  clearHostedVizManifestCache,
   decodeLog10U8,
   fetchHostedGasCube,
   gasAtlasToRaw,
   formatHostedImpactKpc,
+  gunzipIfNeeded,
   hostedCubeFrame,
   projectHostedRayTo2D,
+  sha256Hex,
+  sha256Js,
 } from '../hostedVizCube';
 import { computeVolumeProjection2D } from '../volume2dProjection';
 import { hostedEntryInclinationDeg, hostedSelectionRay, selectHostedSightlineEntry } from '../../api/client';
@@ -220,11 +224,224 @@ describe('one sightline for 2D Maps and Spectra', () => {
 
 describe('2D Maps never shows the server demo snapshot as a catalog object', () => {
   const ws = src('src/components/FitsWorkspace.ts');
-  it('hosted objects load their own cubes and keep the cube geometry', () => {
-    assert.match(method(ws, 'getOrFetchVolumeCube'), /hasHostedVizPack\(obj\)\s*\?\s*await fetchHostedGasCube\(obj, field, signal\)/);
+  it('hosted objects prefer local CGSPACK1 when enabled, fall back to hosted cubes, and keep the cube geometry', () => {
+    const getOrFetch = method(ws, 'getOrFetchVolumeCube');
+    assert.match(getOrFetch, /fetchLocalPackfileVolumeCube\(/);
+    assert.match(getOrFetch, /await fetchHostedGasCube\(obj, field, signal\)/);
     assert.match(method(ws, 'applyVolumeCubeMap'), /2 \* cube\.halfExtent \* kpcScale/);
   });
   it('a backend-demo response becomes an empty state', () => {
     assert.match(ws, /identity\.dataSource === 'backend-demo' && !isLocalSnapshot\) \{[\s\S]{0,160}this\.showNoMap\(obj, meta\.label\);/);
+  });
+
+  it('allows <1 pc cubes without clamping to 1e-3 kpc and omits model from hosted cacheKey (Finding 6)', () => {
+    const getOrFetch = method(ws, 'getOrFetchVolumeCube');
+    assert.match(getOrFetch, /!hasHostedVizPack\(obj\)\s*&&\s*isIon2DField\(field\)/);
+    assert.match(getOrFetch, /Math\.max\(1e-9,\s*obj\.boxSize \* 0\.5\)/);
+    const apply = method(ws, 'applyVolumeCubeMap');
+    assert.match(apply, /Math\.max\(1e-9,\s*2 \* cube\.halfExtent \* kpcScale\)/);
+    assert.doesNotMatch(apply, /Math\.max\(1e-3/);
+
+    // Verify sub-parsec ISM L4 geometry (halfExtent = 1e-4 kpc) projects with exact 2e-4 kpc depth
+    const n = 2;
+    const halfKpc = 1e-4;
+    const voxelKpc = (2 * halfKpc) / n;
+    const cube = new Float32Array(n * n * n).fill(0); // norm=0 -> log10 v = vmin = -4
+    const res = computeVolumeProjection2D(cube, n, n, n, 'xy', 'column', voxelKpc, [-4, -1]);
+    const expectedLogN = Math.log10(1e-4 * (2 * halfKpc) * KPC_CM);
+    assert.ok(Math.abs(res.values[0] - expectedLogN) < 1e-6, `${res.values[0]} vs ${expectedLogN}`);
+  });
+});
+
+describe('R13 Finding 1, 5 & 7: hostedVizCube manifest validation, HTTP sha256 fallback, uncompressed cap, and ray guard', () => {
+  const n = 2;
+  const raw = new Uint8Array(n * n * n).fill(128);
+  const rows = [
+    [1, 0, 0],
+    [0, 1, 0],
+    [0, 0, 1],
+  ];
+  const baseObj = {
+    id: 'cgm-488530',
+    rawId: '488530',
+    name: 'Subhalo 488530',
+    scale: 'CGM',
+    suite: 'TNG50-1',
+    redshift: 0,
+    unit: 'kpc',
+    boxSize: 492.8,
+    vizBaseUrl: 'https://huggingface.co/datasets/tanmay-starslab/test-r13/resolve/main/',
+    vizManifestUrl: 'https://huggingface.co/datasets/tanmay-starslab/test-r13/resolve/main/manifest_v2.json',
+  } as unknown as CosmicObject;
+
+  it('rejects bad schema, mismatched galaxy.subhalo_id/redshift, vmax <= vmin, and linear encoding', async () => {
+    const sha = await sha256(raw);
+    const gz = await gzip(raw);
+    const origFetch = globalThis.fetch;
+    const runWithManifest = async (urlSuffix: string, m: Record<string, unknown>) => {
+      clearHostedVizManifestCache();
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const u = String(input);
+        if (u.includes('manifest') || u.includes('.json')) return new Response(JSON.stringify(m));
+        if (u.includes('.gz')) return new Response(gz);
+        return new Response('', { status: 404 });
+      }) as typeof fetch;
+      return fetchHostedGasCube(
+        { ...baseObj, vizManifestUrl: `${baseObj.vizBaseUrl}${urlSuffix}` },
+        m.targetField ? String(m.targetField) : 'nH',
+        new AbortController().signal,
+      );
+    };
+
+    try {
+      const validManifest = () => ({
+        schema: 'tng50-viz/2',
+        encoding: { type: 'log10-u8' },
+        galaxy: { subhalo_id: 488530, snapshot: 99, redshift: 0 },
+        frame: { rows },
+        levels: {
+          L0: { half_kpc: 400, n, voxel_kpc: 400 },
+          L4: { half_kpc: 1.5, n, voxel_kpc: 1.5 },
+        },
+        gas: {
+          levels: ['L4', 'L0'], // finest-first ordering
+          fields: {
+            nH: {
+              encoding: 'log10-u8',
+              cubes: {
+                L4: { vmin: -6, vmax: 0, raw_bytes: n ** 3, raw_sha256: sha, gz: { path: 'gas/L4/nH.u8.gz' } },
+                L0: { vmin: -6, vmax: 0, raw_bytes: n ** 3, raw_sha256: sha, gz: { path: 'gas/L0/nH.u8.gz' } },
+              },
+            },
+            vx: {
+              encoding: 'linear',
+              cubes: {
+                L0: { vmin: -600, vmax: 600, raw_bytes: n ** 3, raw_sha256: sha, gz: { path: 'gas/L0/vx.u8.gz' } },
+              },
+            },
+          },
+        },
+      });
+
+      // Finest-first levels must still pick coarsest L0 (half_kpc = 400)
+      const coarsestCube = await runWithManifest('m_finest_first.json', validManifest());
+      assert.equal(coarsestCube.halfExtent, 400);
+      assert.equal(coarsestCube.lodLevel, 1);
+
+      // Wrong schema
+      const badSchema = { ...validManifest(), schema: 'tng50-viz/1' };
+      await assert.rejects(() => runWithManifest('m_schema.json', badSchema), /schema/i);
+
+      // Mismatched subhalo_id
+      const badSubhalo = { ...validManifest(), galaxy: { subhalo_id: 999999, snapshot: 99, redshift: 0 } };
+      await assert.rejects(() => runWithManifest('m_sub.json', badSubhalo), /subhalo_id/i);
+
+      // Mismatched redshift
+      const badZ = { ...validManifest(), galaxy: { subhalo_id: 488530, snapshot: 99, redshift: 2.0 } };
+      await assert.rejects(() => runWithManifest('m_z.json', badZ), /redshift/i);
+
+      // vmax <= vmin
+      const badBounds = validManifest();
+      badBounds.gas.fields.nH.cubes.L0.vmax = -6;
+      badBounds.gas.fields.nH.cubes.L4.vmax = -7;
+      await assert.rejects(() => runWithManifest('m_bounds.json', badBounds), /vmax/i);
+
+      // encoding: 'linear' must not be decoded as log10-u8
+      await assert.rejects(
+        () => runWithManifest('m_linear.json', { ...validManifest(), targetField: 'vx' }),
+        /encoding/i,
+      );
+    } finally {
+      globalThis.fetch = origFetch;
+      clearHostedVizManifestCache();
+    }
+  });
+
+  it('enforces maxBytes on uncompressed payloads in gunzipIfNeeded and Content-Length before buffering', async () => {
+    const uncompressed = new Uint8Array(64).fill(42);
+    await assert.rejects(() => gunzipIfNeeded(uncompressed, 32), /exceeds limit/i);
+    const ok = await gunzipIfNeeded(uncompressed, 64);
+    assert.equal(ok.length, 64);
+
+    // Content-Length > limit aborts before .arrayBuffer() is called
+    clearHostedVizManifestCache();
+    const origFetch = globalThis.fetch;
+    let arrayBufferCalled = false;
+    try {
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const u = String(input);
+        if (u.includes('manifest') || u.includes('.json')) {
+          return new Response(
+            JSON.stringify({
+              schema: 'tng50-viz/2',
+              frame: { rows },
+              levels: { L0: { half_kpc: 400, n, voxel_kpc: 400 } },
+              gas: {
+                levels: ['L0'],
+                fields: { nH: { cubes: { L0: { vmin: -6, vmax: 0, raw_bytes: 8, gz: { path: 'a.gz' } } } } },
+              },
+            }),
+          );
+        }
+        return {
+          ok: true,
+          status: 200,
+          headers: new Headers({ 'content-length': '1048576' }),
+          body: null,
+          arrayBuffer: async () => {
+            arrayBufferCalled = true;
+            return new ArrayBuffer(8);
+          },
+        } as unknown as Response;
+      }) as typeof fetch;
+
+      await assert.rejects(
+        () =>
+          fetchHostedGasCube(
+            { ...baseObj, vizManifestUrl: `${baseObj.vizBaseUrl}m_cl.json` },
+            'nH',
+            new AbortController().signal,
+          ),
+        /Content-Length.*exceeds limit/i,
+      );
+      assert.equal(arrayBufferCalled, false);
+    } finally {
+      globalThis.fetch = origFetch;
+      clearHostedVizManifestCache();
+    }
+  });
+
+  it('sha256Hex falls back to pure-JS SHA-256 when crypto.subtle is unavailable', async () => {
+    for (const len of [0, 1, 55, 56, 64, 65, 256]) {
+      const sample = new Uint8Array(len).map((_, i) => (i * 31 + 7) & 0xff);
+      const webHex = await sha256(sample);
+      const jsHex = sha256Js(sample);
+      assert.equal(jsHex, webHex, `mismatch at len=${len}`);
+    }
+
+    const origCrypto = globalThis.crypto;
+    try {
+      Object.defineProperty(globalThis, 'crypto', {
+        value: {},
+        configurable: true,
+      });
+      const expected = await sha256Js(raw);
+      const got = await sha256Hex(raw);
+      assert.equal(got, expected);
+    } finally {
+      Object.defineProperty(globalThis, 'crypto', {
+        value: origCrypto,
+        configurable: true,
+      });
+    }
+  });
+
+  it('projectHostedRayTo2D rejects non-positive or non-finite mapHalfKpc', () => {
+    for (const bad of [0, -10, Number.NaN, Number.POSITIVE_INFINITY]) {
+      assert.throws(
+        () => projectHostedRayTo2D([0, 0, -10], [0, 0, 10], [[1, 0, 0], [0, 1, 0], [0, 0, 1]], 'xy', bad),
+        /mapHalfKpc/i,
+      );
+    }
   });
 });

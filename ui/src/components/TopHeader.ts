@@ -116,7 +116,8 @@ function ensureTopHeaderStyles(): void {
       opacity: 0.7;
       flex-shrink: 0;
     }
-    .top-header.menu-open {
+    .top-header.menu-open,
+    .top-header.has-open-menu {
       z-index: var(--z-floating-dock, 180);
     }
     .menu-option:focus-visible {
@@ -950,14 +951,39 @@ export class TopHeader {
     });
 
     const boundMenuBtns = new WeakSet<HTMLElement>();
+    const activateMenuCommandBtn = (btn: HTMLButtonElement, cmd: string): void => {
+      const menuWrap = typeof btn.closest === 'function' ? btn.closest<HTMLElement>('.menu-item-wrap') : null;
+      const trigger = menuWrap?.querySelector<HTMLButtonElement>('.menu-trigger') ?? null;
+      const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+      const activeInDropdown =
+        activeEl !== null &&
+        (activeEl === btn ||
+          (typeof (activeEl as HTMLElement).closest === 'function' &&
+            Boolean((activeEl as HTMLElement).closest('.menu-dropdown'))));
+      const hadOpenMenu = this.openMenu !== null || this.pendingMenu !== null;
+      this.setMenu(null, false);
+      if (
+        (activeInDropdown || hadOpenMenu) &&
+        trigger &&
+        trigger.isConnected &&
+        typeof trigger.focus === 'function'
+      ) {
+        try {
+          trigger.focus({ preventScroll: true });
+        } catch {
+          // Ignore in headless/mock DOM
+        }
+      }
+      this.runCommand(cmd);
+    };
+
     this.el.querySelectorAll<HTMLButtonElement>('[data-cmd]').forEach((btn) => {
       boundMenuBtns.add(btn);
       btn.addEventListener('click', (e) => {
         e.stopPropagation();
         if (btn.getAttribute('aria-disabled') === 'true') return;
         const cmd = btn.dataset.cmd!;
-        this.setMenu(null, false);
-        this.runCommand(cmd);
+        activateMenuCommandBtn(btn, cmd);
       });
     });
 
@@ -971,9 +997,12 @@ export class TopHeader {
         if (!btn || boundMenuBtns.has(btn)) return;
         e.stopPropagation();
         if (btn.getAttribute('aria-disabled') === 'true') return;
-        this.setMenu(null, false);
         const cmd = btn.dataset.cmd;
-        if (cmd) this.runCommand(cmd);
+        if (cmd) {
+          activateMenuCommandBtn(btn, cmd);
+        } else {
+          this.setMenu(null, false);
+        }
       });
     });
 
@@ -1072,6 +1101,7 @@ export class TopHeader {
 
   private applyMenuDom(name: MenuName): void {
     this.el.classList.toggle('menu-open', name !== null);
+    this.el.classList.toggle('has-open-menu', name !== null);
     this.el.querySelectorAll<HTMLButtonElement>('[data-menu]').forEach((btn) => {
       const isOpen = btn.dataset.menu === name;
       btn.classList.toggle('open', isOpen);

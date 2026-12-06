@@ -43,15 +43,18 @@ import {VOL_KEYS, ION_KEYS, decodeU8, gunzipIfNeeded, loadManifestV2, viewPlan, 
   initFastVizWasm, wasm_cast_cube_ray, wasm_synthesize_voigt_12ions, wasm_decode_lut_volume} from "./vizdata.js?v=20261124c";
 import {makeMaterial, applyEmissionMode, lodWindow, strictPatch} from "./raymarch.js?v=20261124c";
 import {makeLoader, HostError, fetchText} from "./vizload.js?v=20261124c";
-import {preset as tfPreset, encodeTF, decodeTF, buildTF, tfUniforms, defaultWRef, histogram2D, GMAX_DEFAULT, THOR, NELSON16, TF_W, TF_H} from "./tf.js?v=20261124c";
+import {preset as tfPreset, encodeTF, decodeTF, sanitizeTF, buildTF, tfUniforms, defaultWRef, histogram2D, GMAX_DEFAULT, THOR, NELSON16, TF_W, TF_H} from "./tf.js?v=20261124c";
 import {createTfEditor, histCodes, histWindow} from "./tfeditor.js?v=20261124c";
 import {installUnifiedTooltip} from "./unifiedTooltip.js?v=20261124c";
 import {sfx} from "./uisound.js?v=20261124c";
 import {attachRenderStudioParity} from "../../cgm/js/renderStudioCompat.js";
 import {createViewerParityMethods} from "../../cgm/js/renderStudioCompat.js";
+import {MOVING_LADDER, pickMovingRung, createMovingGovernor,
+  createAdaptiveQualityController} from "../../shared/js/adaptiveQuality.js";
 
 export {VOL_KEYS, decodeU8, gunzipIfNeeded, speciesList, derivedList, velocityList,
-  initFastVizWasm, wasm_cast_cube_ray, wasm_synthesize_voigt_12ions, wasm_decode_lut_volume};
+  initFastVizWasm, wasm_cast_cube_ray, wasm_synthesize_voigt_12ions, wasm_decode_lut_volume,
+  MOVING_LADDER, pickMovingRung, createMovingGovernor};
 
 /* ---- ux4 pivot: the orbit centre (OrbitControls target), scene kpc. Default the galaxy centre; the user moves it by
    double-clicking the stage (densest sample of the current field along the ray), to the selected sightline (closest
@@ -117,41 +120,7 @@ export function pickAlongRay(o, d, cubes, qmin = 1) {
   return best;
 }
 
-/* ---- moving-frame FPS & quality governor: 5-rung ladder from 60 fps crisp down to 24 fps smooth on constrained GPUs ----
-   Each rung sets {scale (fraction of PR), spv (ray samples per voxel), exact (1 = 8-fetch linear trilinear, 0 = 1-fetch
-   hardware trilinear), shade (multiplier on 2D TF gradient / headlight shading while moving)}. 4 consecutive slow frames
-   (> targetMs * 1.15) step down one rung; 40 consecutive fast frames (< targetMs * 0.72) step up one rung. */
-export const MOVING_LADDER = Object.freeze([
-  {name: "24fps-lite",   fps: 24, scale: 0.50, spv: 0.50, exact: 0, shade: 0},
-  {name: "30fps-fast",   fps: 30, scale: 0.65, spv: 0.65, exact: 0, shade: 0},
-  {name: "30fps-balanced", fps: 30, scale: 0.75, spv: 0.80, exact: 0, shade: 0.5},
-  {name: "60fps-fast",   fps: 60, scale: 0.85, spv: 1.00, exact: 0, shade: 1},
-  {name: "60fps-crisp",  fps: 60, scale: 1.00, spv: 1.00, exact: 1, shade: 1},
-]);
-export function pickMovingRung(ms, {lowTier = false, fs = false} = {}) {
-  if (lowTier) return 0;
-  const k = fs ? 1.35 : 1, t = Number.isFinite(ms) && ms > 0 ? ms * k : 18;
-  return t <= 7 ? 4 : t <= 14 ? 3 : t <= 22 ? 2 : t <= 33 ? 1 : 0;
-}
-export function createMovingGovernor({ladder = MOVING_LADDER, start = 3, targetMs = 16.7, slowN = 4, fastN = 40, slowF = 1.15, fastF = 0.72, min = 0, max = ladder.length - 1} = {}) {
-  let i = Math.max(min, Math.min(max, start)), slow = 0, fast = 0, drops = 0, raises = 0, ema = targetMs;
-  return {
-    push(dtMs) {
-      if (!(dtMs > 0) || dtMs > 250) return ladder[i];
-      ema = ema ? 0.85 * ema + 0.15 * dtMs : dtMs;
-      const goal = Math.max(targetMs, 1000 / (ladder[i].fps || 60));
-      if (dtMs > goal * slowF) { slow++; fast = 0; }
-      else if (dtMs < targetMs * fastF) { fast++; slow = 0; }
-      else { slow = 0; fast = 0; }
-      if (slow >= slowN && i > min) { i--; slow = fast = 0; drops++; }
-      else if (fast >= fastN && i < max) { i++; slow = fast = 0; raises++; }
-      return ladder[i];
-    },
-    get rung() { return ladder[i]; }, get index() { return i; },
-    reset(k = start) { i = Math.max(min, Math.min(max, k)); slow = fast = 0; },
-    state: () => ({...ladder[i], index: i, drops, raises, emaMs: +ema.toFixed(1), estFps: Math.min(60, Math.round(1000 / Math.max(8, ema)))})
-  };
-}
+/* ---- moving-frame FPS & quality governor (shared in portals/shared/js/adaptiveQuality.js) ---- */
 /* fix-ui V8: no literal underscores; COL_HTML is the colour-bar title with real subscripts (plain text elsewhere) */
 const COL_HTML = {nH: "N<sub>H</sub>", T: "⟨T⟩ (n<sub>H</sub>-weighted)", Z: "⟨Z⟩ (n<sub>H</sub>-weighted)",
   Pth: "⟨P<sub>th</sub>/k<sub>B</sub>⟩", K: "⟨K⟩", EM: "∫ n<sub>H</sub>² T<sup>1/2</sup> ds", tcool: "⟨t<sub>cool</sub>⟩", Mach: "⟨ℳ⟩"};
@@ -717,17 +686,23 @@ async function create(app, opts = {}) {
      and on a DPR ≥ 1.5 screen its multisampled backbuffer is large while the aliasing is hardly visible); the pixel ratio
      is re-read on resize / DPR change, and exact frames drop to exactPR when they measure slower than EXACT_MS */
   const AA = (devicePixelRatio || 1) < 1.5;
-  const renderer = new T.WebGLRenderer({canvas, antialias: AA, alpha: false, powerPreference: "high-performance"});
+  const renderer = new T.WebGLRenderer({canvas, antialias: AA, alpha: false, preserveDrawingBuffer: true, powerPreference: "high-performance"});
   renderer.outputColorSpace = T.LinearSRGBColorSpace; renderer.setClearColor(new T.Color(BG), 1);
   const gl0 = renderer.getContext?.(), dbg0 = gl0?.getExtension?.("WEBGL_debug_renderer_info");
-  const isSoftGL = /SwiftShader|llvmpipe|softpipe/i.test(String((dbg0 ? gl0.getParameter(dbg0.UNMASKED_RENDERER_WEBGL) : gl0?.getParameter?.(gl0.RENDERER)) || ""));
+  const isSoftGL = /SwiftShader|llvmpipe|softpipe|lavapipe/i.test(String((dbg0 ? gl0.getParameter(dbg0.UNMASKED_RENDERER_WEBGL) : gl0?.getParameter?.(gl0.RENDERER)) || ""));
   /* the page's CSS zoom on <html> (112 % on large screens) stretches the canvas: render that many more pixels so the 3D view
      stays sharp; the per-device cap (1.0 phones, 1.5 desktop) still bounds the cost */
   const cssZoom = () => parseFloat(getComputedStyle(document.documentElement).zoom) || 1;
   let prCap = Infinity;
-  const calcPR = () => Math.min(prCap, Math.min(devicePixelRatio || 1, isSoftGL ? 0.5 : lowTier ? 0.75 : mobile ? 1.0 : 1.5) * (isSoftGL ? 1 : cssZoom()));
+  const baseMaxRung = lowTier ? 1 : MOVING_LADDER.length - 1;
+  const adaptiveCtl = createAdaptiveQualityController({baseMaxRung});
+  const calcPR = () => {
+    const base = Math.min(prCap, Math.min(devicePixelRatio || 1, isSoftGL ? 0.5 : lowTier ? 0.75 : mobile ? 1.0 : 1.5) * (isSoftGL ? 1 : cssZoom()));
+    const dprCap = adaptiveCtl.getDprCap();
+    return dprCap !== null ? Math.min(base, dprCap) : base;
+  };
   let PR = calcPR(), exactPR = PR, accMax = isSoftGL ? 1 : 8;
-  const movGov = createMovingGovernor({start: lowTier ? 0 : mobile ? 2 : 3, max: lowTier ? 1 : MOVING_LADDER.length - 1});
+  const movGov = createMovingGovernor({start: lowTier ? 0 : mobile ? 2 : 3, max: baseMaxRung});
   let movingPR = Math.min(PR * movGov.rung.scale, exactPR), movingSpv = movGov.rung.spv, movingShade = movGov.rung.shade;
   const EXACT_MS = 100;
   renderer.setPixelRatio(PR);
@@ -749,7 +724,18 @@ async function create(app, opts = {}) {
   let camera = perspCam, projMode = "persp", curFov = FOV, depthBounds = [0, 1];
   const controls = new OrbitControls(camera, canvas); controls.enableDamping = false;
   controls.minDistance = H0 === 400 ? 0.4 : 0.25 * finestHalf; controls.maxDistance = H0 === 400 ? 5600 : 14 * H0;
+  controls.minPolarAngle = 0.02; controls.maxPolarAngle = Math.PI - 0.02;
+  controls.minZoom = 0.05; controls.maxZoom = 200;
   controls.zoomSpeed = 1.2; controls.keys = {};
+  const syncPerspectiveNearPlane = () => {
+    const dist = Math.max(1e-4, perspCam.position.distanceTo(controls.target));
+    const farLimit = Math.max(1e-4, (perspCam.far || 20000) * 1e-4);
+    const nextNear = Math.min(camNear, Math.max(1e-4, Math.min(farLimit, dist * 1e-3)));
+    if (Math.abs(perspCam.near - nextNear) > Math.max(1e-6, nextNear * 0.05)) {
+      perspCam.near = nextNear;
+      perspCam.updateProjectionMatrix();
+    }
+  };
   const nCube = manifest ? (manifest.levels.L1?.n || manifest.levels.L0?.n || 256) : 256;
   /* Wavelength-dependent A_lambda/A_V at SDSS (i, r, g) = (0.748, 0.617, 0.469) um; pinned to ui/src/data/catalog.ts (#1604):
      - skirt:    Jones+17 (A&A 602, A46) / Camps & Baes 2020 THEMIS 3-band WebGL effective approx + HG scattering
@@ -772,17 +758,18 @@ async function create(app, opts = {}) {
   RM.uniforms.uDustObj = {value: String(manifest?.generator?.stars || "").startsWith("cgs-core.stars_gri") ? 1 : 0};
   RM.uniforms.uDustVec = {value: new T.Vector3(...DUST_LAWS.skirt.vec)};
   RM.uniforms.uDustScat = {value: DUST_LAWS.skirt.scat};
+  RM.uniforms.uL1Half = {value: 100.0 * boxScale};
   RM.material.fragmentShader = strictPatch(applyEmissionMode(RM.material.fragmentShader, "shift"))
     .replace("in vec3 vPos;", "uniform float uDust, uDustScat; uniform vec3 uDustVec; uniform int uDustObj; in vec3 vPos;")
     .replace(`vec3 gradAt(vec3 p, int l) {
   vec3 t = p / (2.0 * hl(l)) + 0.5; float e = 1.0 / uN, s = 0.5 * (uGasRange.y - uGasRange.x) / 254.0;
-  s *= hl(1) / hl(l);
+  s *= uL1Half / hl(l);
   return s * vec3(qAt(t + vec3(e, 0.0, 0.0), l) - qAt(t - vec3(e, 0.0, 0.0), l), qAt(t + vec3(0.0, e, 0.0), l) - qAt(t - vec3(0.0, e, 0.0), l),
                   qAt(t + vec3(0.0, 0.0, e), l) - qAt(t - vec3(0.0, 0.0, e), l)); }`,
       `vec3 gradAt(vec3 p, int l) {
   if (l == 0 && length(p) + 2.5 * hl(0) / uN > uMask0) return vec3(0.0);
   vec3 t = p / (2.0 * hl(l)) + 0.5; float e = 1.0 / uN, s = 0.5 * (uGasRange.y - uGasRange.x) / 254.0;
-  s *= ${(100.0 * boxScale).toFixed(4)} / hl(l);
+  s *= uL1Half / hl(l);
   float qxp = qAt(t + vec3(e, 0.0, 0.0), l), qxm = qAt(t - vec3(e, 0.0, 0.0), l);
   float qyp = qAt(t + vec3(0.0, e, 0.0), l), qym = qAt(t - vec3(0.0, e, 0.0), l);
   float qzp = qAt(t + vec3(0.0, 0.0, e), l), qzm = qAt(t - vec3(0.0, 0.0, e), l);
@@ -848,7 +835,7 @@ vec3 starAt(vec3 p, int l) {`)
       "float sm = max(star.r, max(star.g, star.b)), sm0 = max(star0.r, max(star0.g, star0.b)), occ = uStarOcc * smoothstep(uOccRange.x, uOccRange.y, max(sm, sm0)), s0Tot = sumS0.r + sumS0.g + sumS0.b, rawDustT = (starOn && uDust > 0.0 && s0Tot > 1e-30) ? clamp((sumS.r + sumS.g + sumS.b) / s0Tot, 0.0, 1.0) : 1.0, dustT = mix(1.0, rawDustT, smoothstep(0.015, 0.09, sm0));")
     .replace("vec3 g = mix(uBg, gas, gm * (starOn ? uGasW : 1.0) * (1.0 - occ));",
       "vec3 g = mix(uBg, gas, gm * (starOn ? uGasW * dustT : 1.0) * (1.0 - occ));").src;
-  U.uHalf.value.set(half("L0"), half("L1"), half("L2"));
+  U.uHalf.value.set(half("L0"), half("L1"), half("L2")); if (U.uL1Half) U.uL1Half.value = half("L1");
   if (!U.uBoxHalf) U.uBoxHalf = {value: half("L0")}; else U.uBoxHalf.value = half("L0");
   U.uMask0.value = mask0();
   U.uBg.value.set(5 / 255, 7 / 255, 11 / 255);
@@ -1381,7 +1368,7 @@ vec3 starAt(vec3 p, int l) {`)
     for (const [key, it] of [...TEX]) if (!it.tex.image?.data) TEX.delete(key);
     for (const sl of [...SLOT.gas, ...SLOT.w]) U[sl].value = RM.empty1; for (const sl of [...SLOT.stars, ...SLOT.vel]) U[sl].value = RM.empty4;
     U.uGasHave.value.set(0, 0, 0); U.uWHave.value.set(0, 0, 0); U.uStarHave.value.set(0, 0, 0); U.uVelHave.value.set(0, 0, 0); FADE.clear();
-    lastCmap = null; calibrated = ""; accK = 0;
+    lastCmap = null; lastCmapSpecies = null; calibrated = ""; accK = 0;
     if (!manifest || !species) { say(""); render(); return; }
     bindAll(); applyTf();
     ensure().then(() => { bindAll(); say(""); }).catch(x => { if (x instanceof HostError) hostMessage(x); else say(`Could not restore the 3D view: ${x.message}`, true); }); };
@@ -1518,7 +1505,7 @@ vec3 starAt(vec3 p, int l) {`)
     q("#v3-lo").value = s.lo; q("#v3-hi").value = s.hi; q("#v3-op").value = s.opacity; q("#v3-cmap").value = s.cmap;
     q("#v3-lo-o").textContent = (+s.lo).toFixed(1); q("#v3-hi-o").textContent = (+s.hi).toFixed(1); q("#v3-op-o").textContent = (+s.opacity).toFixed(2);
     q("#v3-op").disabled = mode !== "volume"; fillRanges(); syncTfCard(); }
-  let lastCmap = null;
+  let lastCmap = null, lastCmapSpecies = null;
   function applyTf() { if (!manifest || !species) return; const s = fieldTf(species);
     U.uWin.value.set(s.lo, s.hi); U.uOpacity.value = +s.opacity; U.uMode.value = mode === "volume" ? 1 : mode === "emission" ? 2 : 0;
     U.uKind.value = mode === "emission" ? 0 : (weighted(species) ? 1 : 0);
@@ -1529,7 +1516,9 @@ vec3 starAt(vec3 p, int l) {`)
     const v = velView(species); U.uVq.value = v ? v.q : 0;
     if (v) { const f = fld(boundW); U.uKind.value = 0; U.uFadeDex.value = fadeDex(boundW); U.uVolGain.value = 1;   // gain 1: the velocity LUT is already light; 1.8 clipped its hues toward white
       if (mode === "volume") U.uWWin.value.set(...f.vol_window); else { const lo = winDef[boundW]?.lo ?? f.proj.vmin; U.uWWin.value.set(lo, Math.max(lo + 1, winDef[boundW]?.hi ?? f.proj.vmax)); } }
-    if (s.cmap !== lastCmap) { RM.lutTex.image.data.set(lut(s.cmap)); RM.lutTex.needsUpdate = true; lastCmap = s.cmap; }
+    if (species !== lastCmapSpecies && lastCmap === "__studio_custom__") lastCmap = null;
+    if (s.cmap !== lastCmap && (lastCmap !== "__studio_custom__" || !!v)) { RM.lutTex.image.data.set(lut(s.cmap)); RM.lutTex.needsUpdate = true; lastCmap = s.cmap; }
+    lastCmapSpecies = species;
     applyTfMode(); legend(); aria(); render(); }
   /* ---- tf3d: transfer-function volume mode ----
      uTF = tf.js buildTF(state, colour map, state.win) (256 values x 64 gradient rows); the other uniforms from tfUniforms.
@@ -1539,7 +1528,7 @@ vec3 starAt(vec3 p, int l) {`)
   const tfTex = RM.tfTex || (() => { const t = new T.DataTexture(new Uint8Array(TF_W * TF_H * 4), TF_W, TF_H, T.RGBAFormat, T.UnsignedByteType);
     t.minFilter = t.magFilter = T.LinearFilter; t.wrapS = t.wrapT = T.ClampToEdgeWrapping; t.needsUpdate = true; if (U.uTF) U.uTF.value = t; return t; })();
   let tfBaked = "", tfRow = null;
-  function applyTfMode() { const on = !!manifest && tfOn();
+  function applyTfMode() { if (studioParity?.isStudioTf2dActive?.()) { studioParity.applyStudioTf2dUniforms(); return; } const on = !!manifest && tfOn();
     if (U.uTFOn) U.uTFOn.value = on ? 1 : 0; if (!on) return;
     const st = tfs[species], f = fld(species), cm = fieldTf(species, "volume").cmap, key = encodeTF(st) + "|" + cm;
     if (key !== tfBaked) { const b = buildTF(st, lut(cm), st.win); tfTex.image.data.set(b); tfTex.needsUpdate = true; tfBaked = key;
@@ -1623,12 +1612,14 @@ vec3 starAt(vec3 p, int l) {`)
       const v = velView(species), s = fieldTf(species), names = v.signed ? VEL_NAMES.signed : VEL_NAMES.unsigned;
       if (o.W !== undefined && o.W !== null && Number.isFinite(+o.W)) s.W = Math.min(Math.max(+o.W, VEL_WMIN), Math.max(VEL_WMIN, VELI.V));
       if (o.opacity !== undefined && o.opacity !== null && Number.isFinite(+o.opacity)) s.opacity = Math.min(Math.max(+o.opacity, 0), 1);
-      if (o.cmap && names.includes(o.cmap)) s.cmap = o.cmap;
+      if (o.cmap && names.includes(o.cmap)) { if (o.cmap !== s.cmap && lastCmap === "__studio_custom__") lastCmap = null; s.cmap = o.cmap; }
       s.lo = v.signed ? -s.W : 0; s.hi = s.W; syncTfInputs(); applyTf(); return; }
     const s = fieldTf(species), [a, b] = winRange(species);
     for (const k of ["lo", "hi", "opacity"]) if (o[k] !== undefined && o[k] !== null && Number.isFinite(+o[k])) s[k] = +o[k];
     s.lo = Math.min(Math.max(s.lo, a), b); s.hi = Math.min(Math.max(s.hi, a), b); s.opacity = Math.min(Math.max(s.opacity, 0), 1);
-    if (o.cmap && CMAPS.includes(o.cmap)) s.cmap = o.cmap; if (s.lo > s.hi) [s.lo, s.hi] = [s.hi, s.lo];
+    if (o.cmap && CMAPS.includes(o.cmap)) { if (o.cmap !== s.cmap && lastCmap === "__studio_custom__") lastCmap = null; s.cmap = o.cmap; } if (s.lo > s.hi) [s.lo, s.hi] = [s.hi, s.lo];
+    const minSpan = Math.min(0.05, Math.max(0, b - a));
+    if (minSpan > 0 && s.hi - s.lo < minSpan) { s.hi = Math.min(b, s.lo + minSpan); if (s.hi - s.lo < minSpan) s.lo = Math.max(a, s.hi - minSpan); }
     /* tf3d: in volume mode the low / high window also moves the TF ramp (Default ramp, Clouds), so they keep working */
     const ts = mode === "volume" && tfs[species]; if (ts?.ramp) { const was = tfOn(); ts.ramp.lo = s.lo; ts.ramp.hi = s.hi; if (!was && ts.preset !== "ramp") ts.preset = "custom"; }
     syncTfInputs(); applyTf(); }
@@ -1708,20 +1699,26 @@ vec3 starAt(vec3 p, int l) {`)
   let rq = false, rqId = 0, moving = false, quietT = null, frameNo = 0, curPR = PR, accK = 0, accT = 0, lastMoveRaf = 0, benching = false;
   function syncMovingRung(r = movGov.rung) {
     const fsScale = isFs() && r.scale > 0.85 ? 0.85 : r.scale;
-    movingPR = Math.min(PR * fsScale, exactPR); movingSpv = r.spv; movingShade = r.shade;
+    const rawMovePR = Math.min(PR * fsScale, exactPR);
+    const iDprCap = adaptiveCtl.getInteractiveDprCap();
+    const iSpvCap = adaptiveCtl.getInteractiveSpvCap();
+    movingPR = iDprCap !== null ? Math.min(rawMovePR, iDprCap) : rawMovePR;
+    movingSpv = iSpvCap !== null ? Math.min(r.spv, iSpvCap) : r.spv;
+    movingShade = r.shade;
     if (!benching) useMovingExact = r.exact === 1;
   }
   function stepGov(now) {
     if (lastMoveRaf > 0) { const dt = now - lastMoveRaf; if (dt > 2 && dt < 250) syncMovingRung(movGov.push(dt)); }
     lastMoveRaf = now;
   }
-  function render() { if (disposed) return; accK = 0; if (accT) { cancelAnimationFrame(accT); accT = 0; } if (rq) return; rq = true;
-    rqId = requestAnimationFrame(now => { rq = false; rqId = 0; if (disposed) return; if (moving) stepGov(now); else lastMoveRaf = 0; draw(!moving); if (stepFades(now)) render(); else if (!moving) refineLater(); }); }
+  let hostPaused = false;
+  function render() { if (disposed) return; if (hostPaused) return; accK = 0; if (accT) { cancelAnimationFrame(accT); accT = 0; } if (rq) return; rq = true;
+    rqId = requestAnimationFrame(now => { rq = false; rqId = 0; if (disposed) return; if (hostPaused) return; if (moving) stepGov(now); else lastMoveRaf = 0; draw(!moving); if (stepFades(now)) render(); else if (!moving) refineLater(); }); }
   /* tune2: progressive refine frames while the view is still (each blends 1/(k+1) into the accumulation target) */
   function refineLater() { if (disposed || accT) return; accT = requestAnimationFrame(() => { accT = 0;
-    if (disposed || moving || rq || accK === 0 || accK >= Math.min(ACC_N, docked === "thumb" ? THUMB.acc : accMax) || spinRaf || document.hidden || ctxLost) return; draw(true, true); refineLater(); }); }
+    if (disposed || moving || rq || accK === 0 || accK >= Math.min(ACC_N, docked === "thumb" ? THUMB.acc : accMax) || spinRaf || document.hidden || hostPaused || ctxLost) return; draw(true, true); refineLater(); }); }
   function setPR(pr) { if (Math.abs(pr - curPR) < 1e-6) return; curPR = pr; renderer.setPixelRatio(pr); renderer.setSize(stage.clientWidth || 600, stage.clientHeight || 400, false); }
-  function motion() { if (disposed) return; if (!moving) lastMoveRaf = 0; moving = true; clearTimeout(quietT); quietT = setTimeout(() => { if (disposed) return; moving = false; lastMoveRaf = 0; render(); }, 150); render(); }
+  function motion() { if (disposed) return; syncPerspectiveNearPlane(); if (!moving) lastMoveRaf = 0; moving = true; clearTimeout(quietT); quietT = setTimeout(() => { if (disposed) return; moving = false; lastMoveRaf = 0; render(); }, 150); render(); }
   const accSize = new T.Vector2();
   const _vdScratch = new T.Vector3();
   let keepTF2D = 0, keepShade = 0;
@@ -1736,8 +1733,8 @@ vec3 starAt(vec3 p, int l) {`)
        scale resolution, ray steps, and 2D gradient fetches adaptively with the FPS governor and freeze uFrame so dither noise never boils */
     const zw = zoomW();
     const qSpv = studioParity?.getQualitySpv?.() ?? null;
-    const exactSpv = qSpv !== null ? qSpv : (hVis() / boxScale < 30 ? 2.0 : 1.0);
-    const moveSpv = qSpv !== null ? Math.min(movingSpv, qSpv) : movingSpv;
+    const baseExactSpv = hVis() / boxScale < 30 ? 2.0 : 1.0;
+    const {exactSpv, moveSpv} = adaptiveCtl.computeEffectiveSpv({baseExactSpv, movingSpv, studioQualitySpv: qSpv});
     U.uSpv.value = th ? THUMB.spv : isSoftGL ? (cmpCapturing ? 0.12 : 0.35) : exact ? exactSpv : moveSpv; U.uStarFloor.value = STAR_COMP.floor; U.uCompMode.value = STAR_COMP.mode; U.uOccRange.value.set(STAR_CLOSE.occ[0] + (STAR_ZOOM.occWide[0] - STAR_CLOSE.occ[0]) * zw, STAR_CLOSE.occ[1] + (STAR_ZOOM.occWide[1] - STAR_CLOSE.occ[1]) * zw); U.uGasW.value = STAR_CLOSE.gasW + (1 - STAR_CLOSE.gasW) * zw; U.uExact.value = !isSoftGL && (exact || useMovingExact) ? 1 : 0;
     if (U.uDust) U.uDust.value = layer.dust ? (layer.dustStrength ?? 1.0) : 0.0;
     const trimGrad = !exact && !th && !benching && movingShade < 1 && U.uTFOn.value === 1;
@@ -1797,7 +1794,7 @@ vec3 starAt(vec3 p, int l) {`)
     const w = (best * pxPerKpc).toFixed(1) + "px"; if (w !== scaleW) sc.querySelector("i").style.width = scaleW = w;
     if (best !== scaleL) { scaleL = best; sc.querySelector("span").textContent = best < 1 ? `${Math.round(best * 1000)} pc` : `${best} kpc`; } }
   function resize() { const p = calcPR(); scaleH = stage.clientHeight || 400;
-    if (Math.abs(p - PR) > 1e-6) { PR = exactPR = p; syncMovingRung(); calibrated = ""; }
+    if (Math.abs(p - PR) > 1e-6) { PR = exactPR = p; adaptiveCtl.clearCalibrationExactPR(); syncMovingRung(); calibrated = ""; }
     const w = stage.clientWidth || 600, h = scaleH, aspect = w / Math.max(h, 1); curPR = exactPR; renderer.setPixelRatio(exactPR); renderer.setSize(w, h, false);
     perspCam.aspect = aspect; perspCam.updateProjectionMatrix();
     const oTop = orthoCam.top || 100; orthoCam.left = -oTop * aspect; orthoCam.right = oTop * aspect; orthoCam.updateProjectionMatrix();
@@ -1830,10 +1827,12 @@ vec3 starAt(vec3 p, int l) {`)
     if (bufPx > 1.3e6 && Number.isFinite(te)) {
       if (te > EXACT_MS) exactPR = Math.max(Math.min(PR, 0.75), Math.min(PR, pr0 * Math.sqrt(EXACT_MS / te)));
       accMax = te * (exactPR / pr0) ** 2 > 1.5 * EXACT_MS ? 3 : ACC_N;
+      adaptiveCtl.recordCalibrationExactPR(te > EXACT_MS ? exactPR : null);
       Object.assign(stats.calibration = {moving_exact_ms: t, moving_path: t <= 1000 / 30 ? "exact" : "fast"}, {exact_ms: te, exact_pr: exactPR, refine_frames: accMax});
     } else {
-      exactPR = PR; accMax = isSoftGL ? 1 : ACC_N; stats.calibration = {moving_exact_ms: t, moving_path: t <= 1000 / 30 ? "exact" : "fast"};
+      exactPR = PR; accMax = isSoftGL ? 1 : ACC_N; adaptiveCtl.clearCalibrationExactPR(); stats.calibration = {moving_exact_ms: t, moving_path: t <= 1000 / 30 ? "exact" : "fast"};
     }
+    movGov.configure({targetMs: adaptiveCtl.getTargetMs(), max: adaptiveCtl.getMaxMovingRung(baseMaxRung)});
     movGov.reset(pickMovingRung(t, {lowTier, fs: isFs()})); syncMovingRung();
     Object.assign(stats.calibration, {moving_pr: movingPR, moving_spv: movingSpv, moving_rung: movGov.rung.name, governor: movGov.state()});
   }
@@ -1924,10 +1923,29 @@ vec3 starAt(vec3 p, int l) {`)
   const DEF_AZ = 60 * Math.PI / 180;
   const DEF_DIR = Lv.clone().multiplyScalar(0.5).addScaledVector(Xv, 0.866 * Math.cos(DEF_AZ)).addScaledVector(Yv, 0.866 * Math.sin(DEF_AZ)).normalize();
   const upFor = dir => { const u = Lv.clone().addScaledVector(dir, -Lv.dot(dir)); return u.length() > 1e-6 ? u.normalize() : Yv.clone(); };
+  function slerpDir(d0, d1, t, fallbackAxis) {
+    const dot = Math.max(-1, Math.min(1, d0.dot(d1)));
+    if (dot > 0.9998) return d1.clone();
+    if (dot < -0.9998) {
+      let axis = new T.Vector3().crossVectors(d0, fallbackAxis);
+      if (axis.lengthSq() < 1e-6) axis = new T.Vector3().crossVectors(d0, new T.Vector3(0, 1, 0));
+      if (axis.lengthSq() < 1e-6) axis = new T.Vector3(1, 0, 0);
+      axis.normalize();
+      return d0.clone().applyAxisAngle(axis, Math.PI * t).normalize();
+    }
+    const omega = Math.acos(dot), sinO = Math.sin(omega);
+    return d0.clone().multiplyScalar(Math.sin((1 - t) * omega) / sinO).addScaledVector(d1, Math.sin(t * omega) / sinO).normalize();
+  }
   function goTo(pos, target, up) {
     const id = ++anim, p0 = camera.position.clone(), t0 = controls.target.clone(), u0 = camera.up.clone(), start = performance.now(), dur = reduced() ? 0 : 550;
+    const off0 = p0.clone().sub(t0), off1 = pos.clone().sub(target);
+    const r0 = Math.max(1e-3, off0.length()), r1 = Math.max(1e-3, off1.length());
+    const d0 = off0.lengthSq() > 1e-8 ? off0.clone().normalize() : Lv.clone();
+    const d1 = off1.lengthSq() > 1e-8 ? off1.clone().normalize() : Lv.clone();
     const step = now => { if (id !== anim) return; const f = dur ? Math.min(1, (now - start) / dur) : 1, e = f < 0.5 ? 2 * f * f : 1 - (-2 * f + 2) ** 2 / 2;
-      camera.position.lerpVectors(p0, pos, e); controls.target.lerpVectors(t0, target, e);
+      const dir = slerpDir(d0, d1, e, Yv), r = r0 + (r1 - r0) * e;
+      controls.target.lerpVectors(t0, target, e);
+      camera.position.copy(controls.target).addScaledVector(dir, r);
       camera.up.lerpVectors(u0, up, e);
       if (camera.up.lengthSq() < 1e-8) {
         const ref = Math.abs(u0.x) < 0.9 ? new T.Vector3(1, 0, 0) : new T.Vector3(0, 1, 0);
@@ -1941,9 +1959,10 @@ vec3 starAt(vec3 p, int l) {`)
         }
       }
       camera.up.normalize();
+      syncPerspectiveNearPlane();
       camera.lookAt(controls.target); controls.update(); if (f < 1) requestAnimationFrame(step);
       else { clearTimeout(quietT); moving = false; render(); if (selId) select(selId, true); if (manifest && species) ensure().catch(() => {}); syncPivot(true); } };
-    requestAnimationFrame(step);
+    if (dur === 0) step(start); else requestAnimationFrame(step);
   }
   function setPreset(p) {
     /* ux4 pivot: face-on and edge-on turn about the current orbit centre; Reset also brings it back to the galaxy */
@@ -1957,7 +1976,15 @@ vec3 starAt(vec3 p, int l) {`)
       if (side.length() < 1e-6) side = new T.Vector3(1, 0, 0).cross(n); side.normalize();
       let up = Lv.clone().sub(side.clone().multiplyScalar(Lv.dot(side))); if (up.length() < 1e-6) up = n.clone(); up.normalize();
       goTo(c.clone().addScaledVector(side, Math.max(D, 1100 * boxScale)), c, up); }
-    else goTo(DEF_DIR.clone().multiplyScalar(DEF_D), o, upFor(DEF_DIR));
+    else {
+      if (orthoCam) {
+        const aspect = (stage.clientWidth || 600) / Math.max(stage.clientHeight || 400, 1);
+        const defHv = DEF_D * Math.tan(FOV * Math.PI / 360);
+        orthoCam.top = defHv; orthoCam.bottom = -defHv; orthoCam.left = -defHv * aspect; orthoCam.right = defHv * aspect;
+        orthoCam.zoom = 1; orthoCam.updateProjectionMatrix();
+      }
+      goTo(DEF_DIR.clone().multiplyScalar(DEF_D), o, upFor(DEF_DIR));
+    }
     return true;
   }
   camera.position.copy(DEF_DIR.clone().multiplyScalar(DEF_D)); camera.up.copy(upFor(DEF_DIR)); camera.lookAt(0, 0, 0); controls.update(); lastH = hVis();
@@ -2024,7 +2051,7 @@ vec3 starAt(vec3 p, int l) {`)
     if (boot) { const t = V3(boot); camera.position.copy(t).addScaledVector(DEF_DIR, DEF_D); controls.target.copy(t); camera.lookAt(t); controls.update(); pivotUrlLast = formatPivot(boot); }
     const camBoot = (() => { try { const raw = location.search.replace(/^\?/, "").split("&").find(x => x.startsWith("cam="));
       return raw ? parseCam(decodeURIComponent(raw.slice(4))) : null; } catch { return null; } })();
-    if (camBoot) { camera.position.set(...camBoot.p); camera.up.set(...camBoot.u).normalize(); camera.lookAt(controls.target); controls.update(); } }
+    if (camBoot) { camera.position.set(...camBoot.p); camera.up.set(...camBoot.u).normalize(); camera.lookAt(controls.target); controls.update(); syncPerspectiveNearPlane(); } }
 
   /* ---- picking a line: nearest within 8 px in screen space ---- */
   const viewer = {webgl2: true, THREE: T, get camera() { return camera; }, scene, renderer, controls, frame, canvas, el: stage, app, hooks: {}, picking: false, stats,
@@ -2337,6 +2364,26 @@ vec3 starAt(vec3 p, int l) {`)
     viewer?.hooks?.onDepthBoundsChanged?.([...depthBounds]);
     return [...depthBounds];
   }
+  {
+    const qsBoot = new URLSearchParams(location.search);
+    const fovBoot = Number(qsBoot.get("fov"));
+    if (Number.isFinite(fovBoot) && fovBoot >= 15 && fovBoot <= 90) setFov(fovBoot);
+    const projBoot = (qsBoot.get("proj") || "").trim().toLowerCase();
+    if (projBoot === "ortho" || projBoot === "orthographic") {
+      setProjectionMode("ortho");
+      const otBoot = Number(qsBoot.get("ot"));
+      if (Number.isFinite(otBoot) && otBoot > 0) {
+        const aspect = (stage.clientWidth || 600) / Math.max(stage.clientHeight || 400, 1);
+        orthoCam.top = otBoot; orthoCam.bottom = -otBoot; orthoCam.left = -otBoot * aspect; orthoCam.right = otBoot * aspect;
+      }
+      const ozBoot = Number(qsBoot.get("oz"));
+      if (Number.isFinite(ozBoot) && ozBoot > 0) {
+        orthoCam.zoom = Math.max(controls.minZoom || 0.05, Math.min(controls.maxZoom || 200, ozBoot));
+      }
+      orthoCam.updateProjectionMatrix();
+      controls.update();
+    }
+  }
 
   q("#v3-lo").addEventListener("input", ev => { rangeState.auto = false; rangeState.sigmaClip = false; syncRangeBtns(); if (tfWinMode()) setTfWin(+ev.target.value, null); else { setTransfer({lo: Math.min(+ev.target.value, fieldTf(species).hi - 0.1)}); rangeState.emaLo = fieldTf(species).lo; } });
   q("#v3-hi").addEventListener("input", ev => { rangeState.auto = false; rangeState.sigmaClip = false; syncRangeBtns(); if (tfWinMode()) setTfWin(null, +ev.target.value); else { setTransfer({hi: Math.max(+ev.target.value, fieldTf(species).lo + 0.1)}); rangeState.emaHi = fieldTf(species).hi; } });
@@ -2399,7 +2446,8 @@ vec3 starAt(vec3 p, int l) {`)
   const onGal = () => idBadge(); addEventListener("tng:galaxy", onGal); idBadge();
   /* tf3d API: setTf("ramp" | "thor" | "nelson16" | "iso" | "clouds" | state) for the current field; tfState() a copy; tfOn() */
   function setTf(x) { if (typeof x === "string") return tfApplyPreset(x); if (!x || !tfOk(species)) return false;
-    onTfEdit({...tfState(species), ...x, preset: x.preset || "custom"}, {commit: true, reason: "api"}); syncTfCard(); return true; }
+    const sanitized = sanitizeTF({...tfState(species), ...x, preset: x.preset || "custom"}, tfCtx(species));
+    onTfEdit(sanitized, {commit: true, reason: "api"}); syncTfCard(); return true; }
   Object.assign(viewer, {setTf, tfState: () => (species && tfs[species] ? JSON.parse(JSON.stringify(tfs[species])) : null), tfOn: () => tfOn(), tfEditor: tfEd});
   /* ux4 pivot API: viewer.pivot -> [x, y, z] kpc; setPivot([x, y, z] | "galaxy" | "ray") -> bool; pickPivot(x, y) -> Vector3 | null
      (CSS px in the canvas, no move) */
@@ -2419,13 +2467,17 @@ vec3 starAt(vec3 p, int l) {`)
       weight: velW,
       transfer: tr,
       tf: tfSt,
+      tfs: JSON.parse(JSON.stringify(tfs)),
       tfEncoded: tfEnc,
+      transferFunction2dPreset: studioParity?.getStudioTf2dPresetId?.() ?? null,
       camera: {
         position: camera.position.toArray().map(r2),
         target: controls.target.toArray().map(r2),
         up: camera.up.toArray().map(r2),
         fov: curFov,
-        projection: projMode
+        projection: projMode,
+        orthoZoom: Number((orthoCam.zoom || 1).toFixed(4)),
+        orthoTop: Number((orthoCam.top || 100).toFixed(4))
       },
       depthBounds: [...depthBounds],
       pivot: pivotArr().map(r1),
@@ -2441,11 +2493,34 @@ vec3 starAt(vec3 p, int l) {`)
     if (snap.emissionLine) setEmissionLine(snap.emissionLine);
     if (snap.mode && ["integral", "emission", "volume"].includes(snap.mode)) setMode(snap.mode);
     if (snap.weight) setWeight(snap.weight);
+    if (snap.tfs && typeof snap.tfs === "object") {
+      for (const [fk, fv] of Object.entries(snap.tfs)) {
+        if (tfOk(fk) && fv && typeof fv === "object") tfs[fk] = sanitizeTF(fv, tfCtx(fk));
+      }
+    }
     if (snap.transfer && typeof snap.transfer === "object") setTransfer(snap.transfer);
     if (snap.tf) setTf(snap.tf);
+    else if (snap.tfEncoded && tfOk(species)) { const dec = decodeTF(snap.tfEncoded, tfCtx(species)); if (dec) setTf(dec); }
+    if (snap.transferFunction2dPreset === null && studioParity?.isStudioTf2dActive?.()) studioParity.setTransferFunction2D({ enabled: false });
     if (snap.layers && typeof snap.layers === "object") {
-      setStars({on: snap.layers.stars, dust: snap.layers.dust, dustLaw: snap.layers.dustLaw, gasMix: snap.layers.gasMix, mix: snap.layers.starMix, mu0: snap.layers.mu0, Q: snap.layers.Q, sat: snap.layers.sat});
+      setStars({
+        on: snap.layers.stars,
+        dust: snap.layers.dust,
+        dustLaw: snap.layers.dustLaw,
+        dustStrength: snap.layers.dustStrength,
+        gasMix: snap.layers.gasMix,
+        mix: snap.layers.starMix,
+        mu0: snap.layers.mu0,
+        Q: snap.layers.Q,
+        sat: snap.layers.sat,
+        crispness: snap.layers.starCrispness,
+        pointSize: snap.layers.starPointSize,
+        bloomStrength: snap.layers.starBloom,
+      });
       setGuides({ring: snap.layers.guides, scale: snap.layers.scaleBar});
+    }
+    if (Array.isArray(snap.depthBounds) && snap.depthBounds.length === 2) {
+      setDepthBounds(+snap.depthBounds[0], +snap.depthBounds[1]);
     }
     if (snap.linesMode) setLines(snap.linesMode);
     if (snap.selectedSightline !== undefined) select(snap.selectedSightline);
@@ -2454,9 +2529,28 @@ vec3 starAt(vec3 p, int l) {`)
       controls.target.set(+snap.pivot[0] || 0, +snap.pivot[1] || 0, +snap.pivot[2] || 0);
     }
     if (snap.camera && typeof snap.camera === "object") {
+      if (Number.isFinite(+snap.camera.fov)) {
+        setFov(+snap.camera.fov);
+      }
       if (Array.isArray(snap.camera.target) && snap.camera.target.length === 3) controls.target.set(...snap.camera.target);
       if (Array.isArray(snap.camera.position) && snap.camera.position.length === 3) camera.position.set(...snap.camera.position);
       if (Array.isArray(snap.camera.up) && snap.camera.up.length === 3) camera.up.set(...snap.camera.up).normalize();
+      if (snap.camera.projection === "ortho" || snap.camera.projection === "persp") {
+        setProjectionMode(snap.camera.projection);
+      }
+      if (Array.isArray(snap.camera.target) && snap.camera.target.length === 3) controls.target.set(...snap.camera.target);
+      if (Array.isArray(snap.camera.position) && snap.camera.position.length === 3) camera.position.set(...snap.camera.position);
+      if (Array.isArray(snap.camera.up) && snap.camera.up.length === 3) camera.up.set(...snap.camera.up).normalize();
+      if (Number.isFinite(+snap.camera.orthoTop) && +snap.camera.orthoTop > 0) {
+        const aspect = (stage.clientWidth || 600) / Math.max(stage.clientHeight || 400, 1);
+        const hv = +snap.camera.orthoTop;
+        orthoCam.top = hv; orthoCam.bottom = -hv; orthoCam.left = -hv * aspect; orthoCam.right = hv * aspect;
+      }
+      if (Number.isFinite(+snap.camera.orthoZoom) && +snap.camera.orthoZoom > 0) {
+        orthoCam.zoom = Math.max(controls.minZoom || 0.05, Math.min(controls.maxZoom || 200, +snap.camera.orthoZoom));
+      }
+      orthoCam.updateProjectionMatrix();
+      syncPerspectiveNearPlane();
       camera.lookAt(controls.target);
       controls.update();
     }
@@ -2470,10 +2564,16 @@ vec3 starAt(vec3 p, int l) {`)
     const tfOnNow = !!species && mode === "volume" && (tfOk(species) || isVel(species));
     const tfVal = tfOnNow ? (species + "~" + (tfOk(species) ? encodeTF(tfState(species), tfCtx(species)) : "")).replace(/~$/, "") : "";
     try {
-      const parts = location.search.replace(/^\?/, "").split("&").filter(x => x && !/^(cam|pv|tf)=/.test(x));
+      const parts = location.search.replace(/^\?/, "").split("&").filter(x => x && !/^(cam|pv|tf|proj|fov|oz|ot)=/.test(x));
       if (camVal) parts.push("cam=" + camVal);
       if (pvVal) parts.push("pv=" + pvVal);
       if (tfVal) parts.push("tf=" + tfVal);
+      if (projMode === "ortho") {
+        parts.push("proj=ortho");
+        if (Number.isFinite(orthoCam.zoom) && Math.abs(orthoCam.zoom - 1) > 1e-4) parts.push("oz=" + (+orthoCam.zoom.toFixed(4)));
+        if (Number.isFinite(orthoCam.top) && orthoCam.top > 0) parts.push("ot=" + (+orthoCam.top.toFixed(4)));
+      }
+      if (Math.round(curFov) !== FOV) parts.push("fov=" + Math.round(curFov));
       const search = parts.length ? "?" + parts.join("&") : "";
       if (search !== location.search) history.replaceState(history.state, "", location.pathname + search + location.hash);
     } catch { /* sandboxed */ }
@@ -2543,10 +2643,12 @@ vec3 starAt(vec3 p, int l) {`)
     getLastCmap: () => lastCmap, setLastCmap: v => { lastCmap = v; },
     setTransfer, baseSetStars: setStars, setGuides, setLines, setProjectionMode, setFov,
     setOrbit: on => setOrbit(on), getFullOrbit: () => fullOrbit, getOrbitDeg: () => orbitDeg, setOrbitDeg: v => { orbitDeg = v; },
-    getMode: () => mode, render,
+    getMode: () => mode, setMode, applyTfMode, invalidateTfBaked: () => { tfBaked = ""; }, fieldTf, getSpecies: () => species, render, adaptiveCtl,
+    getCamera: () => camera, getControls: () => controls, getPerspCam: () => perspCam, getOrthoCam: () => orthoCam,
+    getDiskBasis: () => ({Lv, Xv, Yv}), getStageEl: () => stage, syncNearPlane: syncPerspectiveNearPlane,
   });
   const extraParity = createViewerParityMethods({
-    RM, U, camera, controls, perspCam, orthoCam, renderer, canvas,
+    RM, U, camera, controls, perspCam, orthoCam, renderer, canvas, getCamera: () => camera,
     TEX, PEND, FADE, SLOT, haveOf, lodWindow, half, mask0, calcWinIdx, keyOf, half2, toDisk, lab, fld,
     isVel, weighted, velView, canShow, modeOk, wKey, emisKey, fieldTf, specOf, fadeDex, VOL, lut, viewPlan,
     STAR_L, GAS_L, VEL_COMP_KEYS,
@@ -2574,6 +2676,15 @@ vec3 starAt(vec3 p, int l) {`)
     setCmpPreloadingVel: v => { cmpPreloadingVel = !!v; },
     setCmpCapturing: v => { cmpCapturing = !!v; },
     studioParity,
+    onMovieActiveChange: (active) => {
+      const changed = adaptiveCtl.setMovieActive(active);
+      if (!active && changed) {
+        movGov.configure({targetMs: adaptiveCtl.getTargetMs(), max: adaptiveCtl.getMaxMovingRung(baseMaxRung)});
+        PR = calcPR();
+        exactPR = adaptiveCtl.resolveExactPR(PR);
+        syncMovingRung();
+      }
+    },
     emission: {
       lines: () => Object.entries(EMIS_LINE_LABEL).map(([id, label]) => ({id, label, short: label.split(" ")[0]})),
       available: () => !!(fld("nH")?.cubes?.L0 && fld("T")?.cubes?.L0),
@@ -2629,12 +2740,25 @@ vec3 starAt(vec3 p, int l) {`)
     return { species: k, mode: m, cmap: s.cmap, lo, hi, isLog: true, units, words: null };
   }
 
+  function setAdaptiveQuality(directive) {
+    if (disposed || !directive || typeof directive !== "object") return;
+    const snap = adaptiveCtl.applyDirective(directive);
+    if (!snap || adaptiveCtl.isMovieActive()) return;
+    movGov.configure({targetMs: adaptiveCtl.getTargetMs(), max: adaptiveCtl.getMaxMovingRung(baseMaxRung)});
+    PR = calcPR();
+    exactPR = adaptiveCtl.resolveExactPR(PR);
+    syncMovingRung();
+    setPR(exactPR);
+    render();
+  }
+
   Object.assign(viewer, {getSceneSnapshot, applySceneSnapshot, getFieldLegend, getDeepLink: writeCamUrl, copyCamLink,
     ...studioParity, ...extraParity,
+    setAdaptiveQuality, getAdaptiveQuality: () => adaptiveCtl.getSnapshot(),
     exportPNG, exportSVG, exportPDF, exportHTML, exportJSON,
     drawNow: () => draw(true), volScene, setSpecies, setPreset, setTransfer, setWeight, setLines, select: id => select(id), refreshLines, resize, render, bench, nearestLine,
     setDepthBounds, setProjectionMode, setFov, setColorbarAutoRange, hVis,
-    setMode, setStars: studioParity.setStars, setGuides, toggleFullscreen, levels, gpuBytes, texKeys: () => [...TEX.keys()], movingQuality: () => movGov.state(),
+    setMode, setStars: studioParity.setStars, setGuides, setRenderPaused, toggleFullscreen, levels, gpuBytes, texKeys: () => [...TEX.keys()], movingQuality: () => movGov.state(),
     dispose() { disposed = true; clearTimeout(restoreTimer); loadTok++; anim++; progMsg = null; ENGINE = null; io?.disconnect(); if (spinRaf) cancelAnimationFrame(spinRaf); spinRaf = 0;
       if (rqId) cancelAnimationFrame(rqId); rqId = 0; rq = false; clearTimeout(endT); endT = 0;
       canvas.removeEventListener("webglcontextlost", onCtxLost);
@@ -2703,7 +2827,7 @@ vec3 starAt(vec3 p, int l) {`)
   function thumbLabel() { const t = q(".v3d-tt .f"); if (t) t.textContent = species ? lab(species) : ""; }
   /* the thumbnail's slow turn about the disk normal: only while it is docked, on screen, the page visible, motion allowed */
   let fullOrbit = false;   // the full stage's orbit button (O): the same slow turn as the thumbnail, started by the user
-  const spinning = () => !!species && !document.hidden && !ctxLost && (docked === "thumb" ? thumbSpin && !reduced() && (io ? vis.thumb : true) : fullOrbit);
+  const spinning = () => !!species && !document.hidden && !hostPaused && !ctxLost && (docked === "thumb" ? thumbSpin && !reduced() && (io ? vis.thumb : true) : fullOrbit);
   const ORBIT_SVG = '<path d="M13.5 8A5.5 5.5 0 1 1 8 2.5"/><path d="M8 .8 10.2 2.5 8 4.2"/>', STOP_SVG = '<rect x="4" y="4" width="8" height="8" rx="1.5" fill="currentColor" stroke="none"/>';
   let orbitDeg = 20, orbitAxis = "auto";
   /* owner 2026-11-14: the orbit axis, fixed when the orbit starts (or the axis changes) so the turn is one smooth rotation.
@@ -2730,14 +2854,27 @@ vec3 starAt(vec3 p, int l) {`)
   function setOrbit(on) { const was = fullOrbit; fullOrbit = !!on; if (fullOrbit !== was) orbitAxisNow = null; const b = q("#v3-orbit"); if (b) { b.setAttribute("aria-pressed", String(fullOrbit)); b.querySelector("span").textContent = fullOrbit ? "stop" : "orbit";
       b.querySelector("svg").innerHTML = fullOrbit ? STOP_SVG : ORBIT_SVG; b.setAttribute("aria-label", fullOrbit ? "Stop orbit" : "Orbit"); orbitTip(); }
     spinKick(); }
+  function setRenderPaused(paused) {
+    const next = Boolean(paused);
+    if (hostPaused === next) return;
+    hostPaused = next;
+    if (hostPaused) {
+      if (spinRaf) { cancelAnimationFrame(spinRaf); spinRaf = 0; }
+      if (rqId) { cancelAnimationFrame(rqId); rqId = 0; rq = false; }
+      if (accT) { cancelAnimationFrame(accT); accT = 0; }
+    } else {
+      spinKick();
+      render();
+    }
+  }
   function spinKick() {
     if (spinning()) { if (!spinRaf) { spinLast = 0; spinRaf = requestAnimationFrame(spinTick); } }
     else if (spinRaf) { cancelAnimationFrame(spinRaf); spinRaf = 0; render(); } }
   const _spinOff = new T.Vector3();
   function spinTick(now) {
     spinRaf = 0; if (!spinning()) { lastMoveRaf = 0; render(); return; }
-    const th = docked === "thumb", minDt = th ? 1000 / THUMB.fps - 2 : 0;
-    if (!spinLast) spinLast = now - (th ? 1000 / THUMB.fps : 16);
+    const th = docked === "thumb", minDt = adaptiveCtl.computeSpinMinDt(th, THUMB.fps);
+    if (!spinLast) spinLast = now - (th ? 1000 / THUMB.fps : adaptiveCtl.getTargetMs());
     const dt = now - spinLast;
     if (dt >= minDt) {
       if (!th) stepGov(now);
@@ -2795,7 +2932,8 @@ vec3 starAt(vec3 p, int l) {`)
       if (!manifest) { say(viz ? `3D data not available${manErr ? ` (${manErr})` : ""}. Sightlines, ray picking and the spectra still work.` : "3D data not published for this build. Sightlines, ray picking and the spectra still work."); return false; }
       /* tf3d: ?tf=<field>~<state> restores volume mode with that field's transfer function */
       if (tfBoot && canShow(tfBoot.k) && modeOk(tfBoot.k, "volume")) { k = tfBoot.k; mode = "volume"; markMode("volume"); speciesUnits();
-        if (tfOk(k) && tfBoot.enc) { const st = decodeTF(tfBoot.enc, tfCtx(k)); if (st) tfs[k] = {...st, preset: st.preset || "custom"}; } }
+        if (tfOk(k) && tfBoot.enc) { const st = decodeTF(tfBoot.enc, tfCtx(k)); if (st) { tfs[k] = {...st, preset: st.preset || "custom"};
+          if (st.ramp) { const s = fieldTf(k, "volume"), f = fld(k); s.lo = Math.max(f.vmin, Math.min(st.ramp.lo, f.vmax)); s.hi = Math.max(s.lo, Math.min(st.ramp.hi, f.vmax)); } } } }
       return setSpecies(k && canShow(k) ? k : fld("nH") ? "nH" : Object.keys(manifest.gas.fields)[0]);
     })();
   }

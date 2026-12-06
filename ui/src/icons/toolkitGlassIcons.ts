@@ -1,20 +1,20 @@
 /**
- * HaloSight Glossy Prismatic-Glass Icon System — Pack I3 (ALL 30 Dual-Engine Toolkits).
+ * HaloSight Glossy Prismatic-Glass Icon System — Pack I3 (ALL 47 Dual-Engine Toolkits).
  *
- * Every one of HaloSight's 30 registered Dual-Engine Toolkits receives a bespoke,
+ * Every one of HaloSight's 47 registered Dual-Engine Toolkits receives a bespoke,
  * storytelling glossy liquid-glass SVG emblem crafted to match HaloSight's master
  * prismatic halo aesthetic:
  *  - Sculpted 48x48 liquid-glass squircle chassis with multi-stop cosmic gradients
  *  - Crisp top specular glass rim and curved dome highlight (luminous in Dark & Light themes)
  *  - Intricate astrophysical foreground art depicting the physics of each code
- *  - Strictly globally unique SVG <defs> IDs prefixed `hstk-<slug>-...` so all 30
+ *  - Strictly globally unique SVG <defs> IDs prefixed `hstk-<slug>-...` so all 47
  *    icons render simultaneously with zero gradient or clip-path collisions.
  */
 
 export type ToolkitGlassIconId =
   | 'prospector'
   | 'cloudy'
-  | 'trident'
+  | 'trident-yt'
   | 'galfit'
   | 'voigtfit'
   | 'vpfit'
@@ -192,8 +192,8 @@ export const TOOLKIT_GLASS_ICONS: Readonly<Record<ToolkitGlassIconId, string>> =
   ),
 
   // 3. Trident — Synthetic Quasar Absorption Ray Piercing a CGM Halo
-  trident: buildGlassIcon(
-    'trident',
+  'trident-yt': buildGlassIcon(
+    'trident-yt',
     {
       bg0: '#132f55',
       bg1: '#0c1c36',
@@ -203,20 +203,20 @@ export const TOOLKIT_GLASS_ICONS: Readonly<Record<ToolkitGlassIconId, string>> =
       rim1: '#2dd4bf',
       bounce: '#22d3ee',
     },
-    `<radialGradient id="hstk-trident-halo" cx="0.5" cy="0.5" r="0.5">
+    `<radialGradient id="hstk-trident-yt-halo" cx="0.5" cy="0.5" r="0.5">
       <stop offset="0%" stop-color="#2dd4bf" stop-opacity="0.72"/>
       <stop offset="52%" stop-color="#0ea5e9" stop-opacity="0.34"/>
       <stop offset="100%" stop-color="#0284c7" stop-opacity="0"/>
     </radialGradient>
-    <linearGradient id="hstk-trident-ray" x1="7" y1="34" x2="41" y2="14" gradientUnits="userSpaceOnUse">
+    <linearGradient id="hstk-trident-yt-ray" x1="7" y1="34" x2="41" y2="14" gradientUnits="userSpaceOnUse">
       <stop offset="0%" stop-color="#fde047"/>
       <stop offset="50%" stop-color="#ffffff"/>
       <stop offset="100%" stop-color="#67e8f9"/>
     </linearGradient>`,
-    `<circle cx="24" cy="24.5" r="13.5" fill="url(#hstk-trident-halo)"/>
+    `<circle cx="24" cy="24.5" r="13.5" fill="url(#hstk-trident-yt-halo)"/>
      <circle cx="24" cy="24.5" r="10.5" stroke="#5eead4" stroke-opacity="0.48" stroke-width="1.15"/>
      <circle cx="24" cy="24.5" r="4.2" fill="#e0f2fe" fill-opacity="0.24" stroke="#bae6fd" stroke-width="1.1"/>
-     <line x1="8" y1="34" x2="39.5" y2="15" stroke="url(#hstk-trident-ray)" stroke-width="2.1" stroke-linecap="round"/>
+     <line x1="8" y1="34" x2="39.5" y2="15" stroke="url(#hstk-trident-yt-ray)" stroke-width="2.1" stroke-linecap="round"/>
      <path d="M29.5 34.5H33L34.4 39L35.8 34.5H40" stroke="#67e8f9" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round"/>
      <circle cx="9.2" cy="33.3" r="2.6" fill="#fef08a" stroke="#ffffff" stroke-width="0.75"/>
      <circle cx="21.4" cy="25.9" r="1.7" fill="#2dd4bf"/>
@@ -1457,7 +1457,8 @@ const TOOLKIT_ICON_ALIASES: Readonly<Record<string, ToolkitGlassIconId>> = {
   'wfss-grizli': 'grizli',
   'prospector-toolkit': 'prospector',
   'cloudy-toolkit': 'cloudy',
-  'trident-yt': 'trident',
+  trident: 'trident-yt',
+  'trident-toolkit': 'trident-yt',
   'galfit-toolkit': 'galfit',
   'voigtfit-toolkit': 'voigtfit',
   'voigtfit-studio': 'voigtfit',

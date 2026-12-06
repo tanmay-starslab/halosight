@@ -11,7 +11,6 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 
 import { getPlotTheme } from '../utils/plotTheme';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
-import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import {
   augmentScriptWithUpload,
   createRealDataBridgeBar,
@@ -19,7 +18,7 @@ import {
   type RealDataBridgeBarHandle,
   type ToolkitUploadInspectResult,
 } from '../lib/toolkitRealDataBridge';
-export type CloudySedKind = 'hm12' | 'fg20' | 'agn_power_law' | 'blackbody' | 'cie';
+export type CloudySedKind = 'fg11' | 'hm12' | 'fg20' | 'agn_power_law' | 'blackbody' | 'cie';
 
 export interface CloudyToolkitParams {
   title: string;
@@ -38,6 +37,7 @@ export interface CloudyToolkitParams {
   agn_alpha_ox: number;
   constant_temperature_log: number | null;
   t_grid_points: number;
+  prefer_upstream?: boolean;
 }
 
 interface CloudyPreset {
@@ -74,6 +74,9 @@ interface CloudyExternalBridgeStatus {
   binary_path: string | null;
   engine_mode: string;
   install_hint: string;
+  upstream_executed?: boolean;
+  upstream_version?: string | null;
+  upstream_note?: string | null;
 }
 
 interface CloudyToolkitResponse {
@@ -103,7 +106,7 @@ interface CloudyToolkitResponse {
 
 export const DEFAULT_CLOUDY_PARAMS: CloudyToolkitParams = {
   title: 'HaloSight CGM Photoionization Model',
-  sed: 'hm12',
+  sed: 'fg11',
   redshift: 0.2,
   log_nh: -3.0,
   log_z_sun: -0.5,
@@ -259,7 +262,10 @@ function ensureStyles(): void {
 .cloudy-tk-btn:focus-visible,
 .cloudy-tk-select:focus-visible,
 .cloudy-tk-close:focus-visible,
-.cloudy-tk-range:focus-visible {
+.cloudy-tk-range:focus-visible,
+.cloudy-tk-check input:focus-visible,
+.cloudy-tk-pre:focus-visible,
+.cloudy-tk-table-scroll:focus-visible {
   outline: 2px solid var(--accent-border, #e2b56b);
   outline-offset: 2px;
 }
@@ -472,6 +478,7 @@ export class CloudyToolkitModal {
   private popoutFlag = false;
   private previousFocus: HTMLElement | null = null;
   private params: CloudyToolkitParams = { ...DEFAULT_CLOUDY_PARAMS };
+  private preUploadParams: CloudyToolkitParams | null = null;
   private unsubStore: (() => void) | null = null;
   private unsubSettings: (() => void) | null = null;
   private useCustomU = false;
@@ -488,17 +495,9 @@ export class CloudyToolkitModal {
   private ionTableBody!: HTMLElement;
   private deckPre!: HTMLElement;
   private presetSelect!: HTMLSelectElement;
+  private runUpstreamBtn: HTMLButtonElement | null = null;
   private resizeObserver: ResizeObserver | null = null;
   private realBridge: RealDataBridgeBarHandle | null = null;
-  private readonly onKeyDown = (e: KeyboardEvent): void => {
-    if (!e.defaultPrevented && e.key === 'Escape' && this.openFlag && !this.popoutFlag) {
-      consumeEscapeEvent(e);
-      e.preventDefault();
-      e.stopPropagation();
-      e.stopImmediatePropagation();
-      this.close();
-    }
-  };
 
   constructor(private opts: CloudyToolkitModalOptions = {}) {
     ensureStyles();
@@ -526,7 +525,7 @@ export class CloudyToolkitModal {
 
   private applyIonizationTableDefault(table: IonizationTableId): void {
     const nextSed: CloudySedKind =
-      table === 'cie' ? 'cie' : table === 'fg20' ? 'fg20' : 'hm12';
+      table === 'cie' ? 'cie' : table === 'fg20' ? 'fg20' : 'fg11';
     const includeCmb = table !== 'cie';
     this.params.sed = nextSed;
     this.params.include_cmb = includeCmb;
@@ -554,19 +553,20 @@ export class CloudyToolkitModal {
         : null;
     this.openFlag = true;
     this.el.classList.add('open');
-    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.el.setAttribute('aria-hidden', 'false');
-    if (typeof window !== 'undefined') {
-      window.addEventListener('keydown', this.onKeyDown);
-    }
+    (this.focusTrap ??= new ModalFocusTrap(this.el, {
+      onEscape: () => {
+        if (!this.popoutFlag) this.close();
+      },
+    })).activate();
     uisfx.play('popover-open');
     this.attachResizeObserver();
     this.el.querySelector<HTMLElement>('[data-slot="preset"]')?.focus();
+    void this.realBridge?.refreshEnvStatus();
     void this.runModel(options?.presetId);
   }
 
   close(opts?: { silent?: boolean }): void {
-    this.focusTrap?.deactivate();
     if (!this.openFlag) return;
     this.openFlag = false;
     if (this.fetchTimer !== null) {
@@ -578,13 +578,21 @@ export class CloudyToolkitModal {
     this.abortCtrl = null;
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
-    if (typeof window !== 'undefined') {
-      window.removeEventListener('keydown', this.onKeyDown);
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
+    const opener = this.previousFocus;
+    this.previousFocus = null;
+    if (
+      !opts?.silent &&
+      opener &&
+      opener.isConnected &&
+      typeof document !== 'undefined' &&
+      opener !== document.body &&
+      document.activeElement !== opener
+    ) {
+      opener.focus();
     }
     if (!opts?.silent) uisfx.play('popover-close');
     this.detachResizeObserver();
-    this.previousFocus?.focus?.();
-    this.previousFocus = null;
     this.opts.onClose?.();
   }
 
@@ -600,12 +608,13 @@ export class CloudyToolkitModal {
           </div>
           <div class="cloudy-tk-header-controls">
             <select class="cloudy-tk-select" data-slot="preset" aria-label="Model Preset">
-              <option value="cgm_cool_cloud">Cool CGM Absorber (HM12)</option>
+              <option value="cgm_cool_cloud">Cool CGM Absorber (FG11)</option>
               <option value="cgm_warm_hot">Warm-Hot O VI Halo (FG20)</option>
               <option value="agn_nlr">AGN Narrow-Line Cloud</option>
               <option value="hii_starburst">Starburst H II Region</option>
               <option value="high_z_dla">High-z Lyman Limit / DLA</option>
             </select>
+            <button type="button" class="cloudy-tk-btn cloudy-tk-btn-primary" data-action="run-upstream" style="display:none" data-tooltip="Run the detected local CLOUDY binary on halosight_cloudy.in">Run Local CLOUDY</button>
             <button type="button" class="cloudy-tk-btn cloudy-tk-btn-primary" data-action="export-in">Export .in</button>
             <button type="button" class="cloudy-tk-btn" data-action="export-sh">run_cloudy.sh</button>
             <button type="button" class="cloudy-tk-btn" data-action="export-bib">BibTeX</button>
@@ -621,8 +630,9 @@ export class CloudyToolkitModal {
                 <label for="cloudy-sed">Incident SED</label>
               </div>
               <select id="cloudy-sed" class="cloudy-tk-select" data-ctrl="sed">
-                <option value="hm12">HM12 UVB (Haardt &amp; Madau 2012)</option>
+                <option value="fg11">FG11 UVB (Faucher-Gigu&egrave;re et al. 2009/2011)</option>
                 <option value="fg20">FG20 UVB (Faucher-Gigu&egrave;re 2020)</option>
+                <option value="hm12">HM12 UVB (Haardt &amp; Madau 2012, deck)</option>
                 <option value="agn_power_law">AGN Power-Law Continuum</option>
                 <option value="blackbody">Stellar Blackbody</option>
                 <option value="cie">CIE (Collisional Ionization Equilibrium)</option>
@@ -721,14 +731,14 @@ export class CloudyToolkitModal {
                   <span>Ionization Fractions vs. log<sub>10</sub>(<i>T</i> / K)</span>
                   <span style="font-weight:400;opacity:0.75">10 CGM/ISM Ions</span>
                 </div>
-                <canvas class="cloudy-tk-canvas" data-canvas="ions"></canvas>
+                <canvas role="img" class="cloudy-tk-canvas" data-canvas="ions" aria-label="Cloudy ions plot"></canvas>
               </div>
               <div class="cloudy-tk-plot-box">
                 <div class="cloudy-tk-plot-head">
                   <span>Cooling &amp; Heating &Lambda;(<i>T</i>, <i>n</i><sub>H</sub>, <i>Z</i>, <i>U</i>)</span>
                   <span style="font-weight:400;opacity:0.75">erg cm<sup>3</sup> s<sup>&minus;1</sup></span>
                 </div>
-                <canvas class="cloudy-tk-canvas" data-canvas="cooling"></canvas>
+                <canvas role="img" class="cloudy-tk-canvas" data-canvas="cooling" aria-label="Cloudy cooling plot"></canvas>
               </div>
             </div>
 
@@ -737,7 +747,7 @@ export class CloudyToolkitModal {
                 <div class="cloudy-tk-plot-head">
                   <span>Ionization State at Eval <i>T</i></span>
                 </div>
-                <div style="overflow:auto;flex:1">
+                <div class="cloudy-tk-table-scroll" style="overflow:auto;flex:1" tabindex="0" aria-label="Ionization state table">
                   <table class="cloudy-tk-table">
                     <thead>
                       <tr>
@@ -757,7 +767,7 @@ export class CloudyToolkitModal {
                   <span>halosight_cloudy.in</span>
                   <button type="button" class="cloudy-tk-btn" data-action="copy-in" style="height:24px;font-size:11px">Copy</button>
                 </div>
-                <pre class="cloudy-tk-pre" data-slot="deck"></pre>
+                <pre class="cloudy-tk-pre" data-slot="deck" tabindex="0" aria-label="Generated halosight_cloudy.in deck"></pre>
               </div>
             </div>
           </section>
@@ -773,6 +783,7 @@ export class CloudyToolkitModal {
     this.ionTableBody = this.el.querySelector<HTMLElement>('[data-slot="ion-table"]')!;
     this.deckPre = this.el.querySelector<HTMLElement>('[data-slot="deck"]')!;
     this.presetSelect = this.el.querySelector<HTMLSelectElement>('[data-slot="preset"]')!;
+    this.runUpstreamBtn = this.el.querySelector<HTMLButtonElement>('[data-action="run-upstream"]');
 
     const card = this.el.querySelector<HTMLElement>('.cloudy-tk-card');
     const bodyEl = this.el.querySelector<HTMLElement>('.cloudy-tk-body');
@@ -782,9 +793,18 @@ export class CloudyToolkitModal {
         toolkit: 'cloudy',
         toolkitName: 'CLOUDY Photoionization & Cooling Studio',
         upstreamLabel: 'CLOUDY c23/c25',
-        envGroup: 'cgm',
+        envGroup: null,
+        externalInstallHint: 'Install CLOUDY binary: mamba install -c conda-forge cloudy',
         onUploadInspected: (res: ToolkitUploadInspectResult) => {
           this.applyUploadedCloudyParams(res);
+        },
+        onUploadCleared: () => {
+          if (this.preUploadParams) {
+            const restored = this.preUploadParams;
+            this.preUploadParams = null;
+            this.applyParams(restored);
+            this.scheduleRun();
+          }
         },
         onEnvReady: () => {
           if (this.openFlag) void this.runModel();
@@ -795,7 +815,7 @@ export class CloudyToolkitModal {
             toolkit: 'cloudy',
             toolkitName: 'CLOUDY Photoionization & Cooling Studio',
             provenance: this.realBridge!.getProvenance(),
-            envGroup: 'cgm',
+            envGroup: null,
             params: { ...this.params },
             upload: this.realBridge!.getUpload(),
             scriptFilename: 'run_cloudy.sh',
@@ -815,7 +835,7 @@ export class CloudyToolkitModal {
 
   private applyUploadedCloudyParams(res: ToolkitUploadInspectResult): void {
     const dp = res.detected_params;
-    const next = { ...this.params };
+    const next: CloudyToolkitParams = { ...this.params };
     let changed = false;
     if (typeof dp.log_nh === 'number' && Number.isFinite(dp.log_nh)) {
       next.log_nh = Math.max(-6, Math.min(4, dp.log_nh));
@@ -829,17 +849,48 @@ export class CloudyToolkitModal {
       next.redshift = Math.max(0, Math.min(6, dp.redshift));
       changed = true;
     }
+    if (typeof dp.log_u === 'number' && Number.isFinite(dp.log_u)) {
+      next.log_u = Math.max(-5.5, Math.min(1.5, dp.log_u));
+      changed = true;
+    }
     if (typeof dp.stop_column_density === 'number' && Number.isFinite(dp.stop_column_density)) {
       next.stop_column_density = Math.max(14, Math.min(24, dp.stop_column_density));
       changed = true;
     }
+    if (typeof dp.stop_temperature_k === 'number' && Number.isFinite(dp.stop_temperature_k)) {
+      next.stop_temperature_k = Math.max(10, Math.min(1e5, dp.stop_temperature_k));
+      changed = true;
+    }
+    if (typeof dp.blackbody_temp_k === 'number' && Number.isFinite(dp.blackbody_temp_k)) {
+      next.blackbody_temp_k = Math.max(5_000, Math.min(500_000, dp.blackbody_temp_k));
+      changed = true;
+    }
+    if (typeof dp.agn_alpha_ox === 'number' && Number.isFinite(dp.agn_alpha_ox)) {
+      next.agn_alpha_ox = Math.max(-2.2, Math.min(-0.8, dp.agn_alpha_ox));
+      changed = true;
+    }
+    if (typeof dp.log_t_eval === 'number' && Number.isFinite(dp.log_t_eval)) {
+      next.log_t_eval = Math.max(3.5, Math.min(8.5, dp.log_t_eval));
+      changed = true;
+    }
+    if (
+      typeof dp.constant_temperature_log === 'number' &&
+      Number.isFinite(dp.constant_temperature_log)
+    ) {
+      next.constant_temperature_log = Math.max(3.5, Math.min(8.5, dp.constant_temperature_log));
+      changed = true;
+    }
     if (
       typeof dp.sed === 'string' &&
-      (['hm12', 'fg20', 'agn_power_law', 'blackbody', 'cie'] as const).includes(
+      (['fg11', 'hm12', 'fg20', 'agn_power_law', 'blackbody', 'cie'] as const).includes(
         dp.sed as CloudySedKind,
       )
     ) {
       next.sed = dp.sed as CloudySedKind;
+      changed = true;
+    }
+    if (typeof dp.include_cmb === 'boolean') {
+      next.include_cmb = dp.include_cmb;
       changed = true;
     }
     if (typeof dp.cosmic_rays === 'boolean') {
@@ -851,6 +902,9 @@ export class CloudyToolkitModal {
       changed = true;
     }
     if (changed) {
+      if (!this.preUploadParams) {
+        this.preUploadParams = { ...this.params };
+      }
       this.applyParams(next);
       this.scheduleRun();
     }
@@ -864,6 +918,9 @@ export class CloudyToolkitModal {
     });
 
     this.el.querySelector('[data-action="close"]')?.addEventListener('click', () => this.close());
+    this.runUpstreamBtn?.addEventListener('click', () => {
+      if (this.openFlag) void this.runModel(undefined, true);
+    });
 
     this.el.querySelector('[data-action="popout"]')?.addEventListener('click', () => {
       const url = new URL(buildToolkitUrl('cloudy'));
@@ -992,6 +1049,10 @@ export class CloudyToolkitModal {
     this.params.include_cmb = chk('include_cmb');
     this.params.cosmic_rays = chk('cosmic_rays');
     this.params.grains = chk('grains');
+    // Sync constant_temperature_log with log_t_eval in CIE mode and clear it for photoionization SEDs
+    // so switching away from CIE never leaks a stale `constant temperature ... log` card.
+    this.params.constant_temperature_log =
+      this.params.sed === 'cie' ? this.params.log_t_eval : null;
   }
 
   private syncControlLabels(): void {
@@ -1024,18 +1085,19 @@ export class CloudyToolkitModal {
     }, 60);
   }
 
-  private async runModel(initialPresetId?: string): Promise<void> {
+  private async runModel(initialPresetId?: string, preferUpstream = false): Promise<void> {
     if (!this.openFlag) return;
     const seq = ++this.reqSeq;
     this.abortCtrl?.abort();
     const ctrl = new AbortController();
     this.abortCtrl = ctrl;
-    this.statusEl.textContent = 'Running...';
+    this.statusEl.textContent = preferUpstream ? 'Running local CLOUDY...' : 'Running...';
     try {
+      const payload: CloudyToolkitParams = { ...this.params, prefer_upstream: preferUpstream };
       const resp = await fetch(`${API_BASE}/api/toolkits/cloudy/run`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(this.params),
+        body: JSON.stringify(payload),
         signal: ctrl.signal,
       });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
@@ -1079,31 +1141,37 @@ export class CloudyToolkitModal {
     if (!d) return;
 
     if (d.external_bridge) {
+      const executed = Boolean(d.external_bridge.upstream_executed);
       const prov = resolveHonestEngineProvenance({
         upstreamLabel: 'CLOUDY',
-        upstreamExecuted: false,
+        upstreamExecuted: executed,
         upstreamDetected: d.external_bridge.available,
-        envGroup: 'cgm',
+        upstreamVersion: d.external_bridge.upstream_version ?? null,
+        envGroup: null,
       });
       this.engineBadgeEl.textContent = prov.badgeText;
-      this.engineBadgeEl.dataset.tooltip = d.external_bridge.binary_path
-        ? `${prov.tooltip} Local binary: ${d.external_bridge.binary_path}`
+      this.engineBadgeEl.dataset.tooltip = d.external_bridge.upstream_note
+        ? `${prov.tooltip} ${d.external_bridge.upstream_note}`
         : `${prov.tooltip} ${d.external_bridge.install_hint}`;
       this.realBridge?.setProvenance({
-        upstreamExecuted: false,
+        upstreamExecuted: executed,
         upstreamDetected: d.external_bridge.available,
+        upstreamVersion: d.external_bridge.upstream_version ?? null,
       });
+      if (this.runUpstreamBtn) {
+        this.runUpstreamBtn.style.display = d.external_bridge.available ? '' : 'none';
+      }
     }
-    void this.realBridge?.refreshEnvStatus();
 
     const netSign = d.lambda_net_eval < 0 ? 'Heat ' : 'Cool ';
     const logNet = Math.log10(Math.max(Math.abs(d.lambda_net_eval), 1e-30));
     const hasEq = d.log_t_eq !== null && Number.isFinite(d.log_t_eq);
+    const isCie = this.params.sed === 'cie' || d.sed_label.startsWith('CIE');
 
     this.kpiEl.innerHTML = `
       <div class="cloudy-tk-kpi">
         <div class="cloudy-tk-kpi-label">log<sub>10</sub> <i>U</i></div>
-        <div class="cloudy-tk-kpi-value">${formatSigned(d.log_u_effective)}</div>
+        <div class="cloudy-tk-kpi-value">${isCie ? 'N/A' : formatSigned(d.log_u_effective)}</div>
       </div>
       <div class="cloudy-tk-kpi">
         <div class="cloudy-tk-kpi-label">log<sub>10</sub>(<i>T</i><sub>eq</sub> / K)</div>

@@ -6,7 +6,6 @@ import { detectLocalAiProviders, type DetectedAiProviders } from '../lib/aiAuth'
 import {
   AI_PROVIDER_DEFAULTS,
   AI_PROVIDER_ORDER,
-  AI_TOOL_ORDER,
   filterAllowedAiTools,
   findBlockedAiTools,
   getAiModelCapabilities,
@@ -25,6 +24,7 @@ import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { AstroOrcaPanel } from './AstroOrcaPanel';
 import { isSlurmTargetedNode, type DagNodeHandoffTarget } from './AstroOrcaPanel';
+import type { FloatingWindowManager } from './FloatingWindowManager';
 import { ClusterWorkbenchPanel } from './ClusterWorkbenchPanel';
 import { WorkerSupervisorPanel } from './WorkerSupervisorPanel';
 import type { WorkerRecord } from './WorkerSupervisorPanel';
@@ -201,6 +201,8 @@ export interface AgentPlanAndRunInput {
   policy?: 'ask' | 'auto_readonly' | 'full_auto';
   confirmed?: boolean;
   taskId?: string;
+  taskTitle?: string;
+  skillId?: string;
   confirmedTool?: string;
   maxSteps?: number;
   allowlist?: Record<AiToolId, boolean>;
@@ -222,6 +224,8 @@ export interface AgentPlanAndRunPayload {
   tool_policy: 'ask' | 'auto_readonly' | 'full_auto';
   confirmed: boolean;
   task_id?: string;
+  task_title?: string;
+  skill_id?: string;
   confirmed_tool?: string;
   max_steps: number;
   tool_allowlist?: Record<AiToolId, boolean>;
@@ -252,6 +256,12 @@ export function buildAgentPlanAndRunPayload(
   };
   if (input.taskId?.trim()) {
     payload.task_id = input.taskId.trim();
+  }
+  if (input.taskTitle?.trim()) {
+    payload.task_title = input.taskTitle.trim();
+  }
+  if (input.skillId?.trim()) {
+    payload.skill_id = input.skillId.trim();
   }
   if (input.confirmed && input.confirmedTool?.trim()) {
     payload.confirmed_tool = input.confirmedTool.trim();
@@ -344,7 +354,10 @@ export function computeGoalRunnerReadiness(opts: {
     if (opts.detectedProviders) {
       return {
         mode: 'missing_server_key',
-        label: `Mode: ${provider} server key missing (configure key or disable server env)`,
+        label:
+          opts.detectedProviders.server_env_allowed === false
+            ? `Mode: ${provider} server env locked (enable CGS_AI_ALLOW_SERVER_ENV=1 or CGS_AUTH_TOKEN, or set API key)`
+            : `Mode: ${provider} server key missing (configure key or disable server env)`,
       };
     }
     return { mode: 'live_llm', label: `Mode: Live LLM (${provider}, server env)` };
@@ -374,6 +387,7 @@ export interface AgentDashboardModalOptions {
   onClose?: () => void;
   onToggleFloatingTerminal?: () => void;
   getToolAllowlist?: () => Record<AiToolId, boolean>;
+  floatingWindowManager?: FloatingWindowManager;
 }
 
 export type ToolAllowlistCheckResult =
@@ -391,12 +405,12 @@ export function validateAgentTaskExecution(
 ): ToolAllowlistCheckResult {
   const requiredTools: string[] = [];
   if (payload.tool && payload.tool.trim()) {
-    requiredTools.push(payload.tool.trim());
+    requiredTools.push(normalizeToolForAllowlist(payload.tool));
   }
   if (payload.skill_id && payload.skill_id.trim()) {
     const skill = skills.find((s) => s.id === payload.skill_id?.trim());
     if (skill) {
-      requiredTools.push(...skill.tools);
+      requiredTools.push(...skill.tools.map(normalizeToolForAllowlist));
     }
   }
   const blockedTools = findBlockedAiTools(requiredTools, allowlist);
@@ -416,12 +430,83 @@ const EXECUTABLE_TOOL_ALLOWLIST_MAP: Record<string, AiToolId> = {
   obs_crossmatch: 'survey',
   export_citations: 'export',
   save_artifact: 'export',
+  spectrum_export: 'export',
+  export_fits_2d: 'export',
+  export_fits_cube: 'export',
+  maps_render: 'field_map',
+  maps_fits: 'field_map',
   list_artifacts: 'raycast',
 };
 
-function normalizeToolForAllowlist(toolName: string): string {
+const ALL_EXECUTE_TOOL_NAMES: ReadonlyArray<string> = [
+  'raycast',
+  'voigt_fit',
+  'tng_spectra',
+  'field_map',
+  'survey',
+  'export',
+  'tng_spectra_catalog',
+  'obs_crossmatch',
+  'survey_catalog',
+  'export_citations',
+  'list_artifacts',
+  'save_artifact',
+  'maps_render',
+  'maps_fits',
+  'export_fits_2d',
+  'export_fits_cube',
+  'spectrum_export',
+];
+
+export function normalizeToolForAllowlist(toolName: string): string {
   const trimmed = toolName.trim().toLowerCase();
   return EXECUTABLE_TOOL_ALLOWLIST_MAP[trimmed] ?? trimmed;
+}
+
+/**
+ * Expand the Settings `aiToolAllowlist` map into the canonical executable tool names
+ * accepted by `POST /api/ai/execute`'s `allowed_tools` filter.
+ */
+export function buildAllowedExecuteToolsList(allowlist: Record<AiToolId, boolean>): string[] {
+  return ALL_EXECUTE_TOOL_NAMES.filter((name) =>
+    isAiToolAllowed(normalizeToolForAllowlist(name), allowlist),
+  );
+}
+
+/**
+ * Resolve a Tasks-tab or allowlist tool identifier into a canonical executable
+ * `POST /api/ai/execute` tool name and sensible default arguments.
+ */
+export function resolveExecutableToolForTask(
+  toolName: string,
+): { tool: string; defaultArgs: Record<string, unknown> } | null {
+  const normalized = toolName.trim().toLowerCase();
+  if (!normalized || normalized === 'slurm') {
+    return null;
+  }
+  const canonical =
+    normalized === 'tng_spectra'
+      ? 'tng_spectra_catalog'
+      : normalized === 'survey'
+        ? 'survey_catalog'
+        : normalized === 'export'
+          ? 'export_citations'
+          : normalized;
+
+  const preset = EXECUTABLE_TOOL_PRESETS.find((p) => p.name === canonical);
+  if (preset) {
+    return { tool: preset.name, defaultArgs: { ...preset.defaultArgs } };
+  }
+  if (canonical === 'field_map' || canonical === 'maps_render') {
+    return {
+      tool: canonical,
+      defaultArgs: { view: 'face', n_pix: 64, half_extent_kpc: 120 },
+    };
+  }
+  if (ALL_EXECUTE_TOOL_NAMES.includes(canonical)) {
+    return { tool: canonical, defaultArgs: {} };
+  }
+  return null;
 }
 
 /**
@@ -462,15 +547,18 @@ export function buildAutomationRunRequestPayload(input: {
   policy?: 'ask' | 'auto_readonly' | 'full_auto';
   confirmed?: boolean;
   allowlist?: Record<AiToolId, boolean>;
+  taskId?: string;
 }): {
   tool_policy: 'ask' | 'auto_readonly' | 'full_auto';
   confirmed: boolean;
   aiToolAllowlist?: Record<AiToolId, boolean>;
+  task_id?: string;
 } {
   return {
     tool_policy: input.policy ?? 'auto_readonly',
     confirmed: Boolean(input.confirmed),
     ...(input.allowlist ? { aiToolAllowlist: { ...input.allowlist } } : {}),
+    ...(input.taskId?.trim() ? { task_id: input.taskId.trim() } : {}),
   };
 }
 
@@ -560,7 +648,7 @@ export const ENV_KEY_PROVIDERS: ReadonlySet<string> = new Set([
   'openrouter',
 ]);
 
-export function hasDetectedEnvKeyForProvider(
+function hasRawEnvKeyForProvider(
   detected: DetectedAiProviders | null,
   provider: string,
 ): boolean {
@@ -577,6 +665,14 @@ export function hasDetectedEnvKeyForProvider(
     default:
       return false;
   }
+}
+
+export function hasDetectedEnvKeyForProvider(
+  detected: DetectedAiProviders | null,
+  provider: string,
+): boolean {
+  if (!detected || detected.server_env_allowed === false) return false;
+  return hasRawEnvKeyForProvider(detected, provider);
 }
 
 /**
@@ -797,6 +893,7 @@ export class AgentDashboardModal {
   private readonly onClose?: () => void;
   private readonly onToggleFloatingTerminal?: () => void;
   private readonly getToolAllowlist: () => Record<AiToolId, boolean>;
+  private readonly windowManager?: FloatingWindowManager;
   private terminalPanel: TerminalWorkbenchPanel | null = null;
   private floatingTerminalDrawer: TerminalWorkbenchDrawer | null = null;
 
@@ -838,6 +935,14 @@ export class AgentDashboardModal {
   private execLog: AiExecutionLogEntry[] = [];
   private runningAutomationId: string | null = null;
   private pendingConfirmAutomationId: string | null = null;
+  private taskBusy = false;
+  private pendingConfirmTask: {
+    title: string;
+    skill_id?: string;
+    tool?: string;
+    taskId?: string;
+    confirmedTool?: string;
+  } | null = null;
 
   // Multi-step Autonomous Goal Runner state
   private agentGoal =
@@ -858,8 +963,10 @@ export class AgentDashboardModal {
   private agentAbortCtrl: AbortController | null = null;
   private activeAgentTaskId: string | null = null;
   private automationAbortCtrl: AbortController | null = null;
+  private activeAutomationTaskId: string | null = null;
   private proxyAbortCtrl: AbortController | null = null;
   private execAbortCtrl: AbortController | null = null;
+  private activeExecTaskId: string | null = null;
   private refreshSeq = 0;
   private destroyed = false;
   private clusterPanel: ClusterWorkbenchPanel;
@@ -876,10 +983,17 @@ export class AgentDashboardModal {
     this.onNotify = options.onNotify;
     this.onClose = options.onClose;
     this.onToggleFloatingTerminal = options.onToggleFloatingTerminal;
+    this.windowManager = options.floatingWindowManager;
     this.orcaPanel = new AstroOrcaPanel({
       apiBase: this.apiBase,
       fetchImpl: this.fetchImpl,
       onNotify: this.onNotify,
+      floatingWindowManager: this.windowManager,
+      onBeforeFloat: () => {
+        if (this.openState) {
+          this.close({ silent: true, restoreFocus: false });
+        }
+      },
       onDagCountChange: (count) => {
         this.orcaDagCount = count;
         if (this.openState && !this.destroyed) this.renderNav();
@@ -1017,7 +1131,9 @@ export class AgentDashboardModal {
     const profile = settings.aiProfiles[fallback];
     const defaults = PROVIDER_DEFAULTS[fallback] ?? PROVIDER_DEFAULTS.ollama;
     const storedKey = getAiProviderApiKey(fallback) ?? '';
+    const serverEnvAllowed = this.detectedProviders?.server_env_allowed !== false;
     const canUseEnv =
+      serverEnvAllowed &&
       ENV_KEY_PROVIDERS.has(fallback) &&
       (hasDetectedEnvKeyForProvider(this.detectedProviders, fallback) ||
         Boolean(settings.aiUseServerEnv));
@@ -1036,6 +1152,11 @@ export class AgentDashboardModal {
   }
 
   private syncDefaultUseServerEnv(): void {
+    const serverEnvAllowed = this.detectedProviders?.server_env_allowed !== false;
+    if (!serverEnvAllowed) {
+      this.useServerEnv = false;
+      return;
+    }
     if (this.useServerEnvTouched) return;
     const settings = settingsStore.get();
     const resolvedKey = this.resolveStoredSessionKey(this.provider);
@@ -1212,9 +1333,7 @@ export class AgentDashboardModal {
       this._bindRovingTablists();
   }
 
-  private cancelActiveAgentTask(): void {
-    const taskId = this.activeAgentTaskId;
-    this.activeAgentTaskId = null;
+  private cancelServerTask(taskId: string | null): void {
     if (!taskId) return;
     void this.fetchImpl(this.apiUrl(`/api/ai/tasks/${encodeURIComponent(taskId)}/cancel`), {
       method: 'POST',
@@ -1223,8 +1342,62 @@ export class AgentDashboardModal {
     });
   }
 
+  private cancelActiveAgentTask(): void {
+    const taskId = this.activeAgentTaskId;
+    this.activeAgentTaskId = null;
+    this.cancelServerTask(taskId);
+  }
+
+  private cancelActiveAutomationTask(): void {
+    const taskId = this.activeAutomationTaskId;
+    this.activeAutomationTaskId = null;
+    this.cancelServerTask(taskId);
+  }
+
+  private cancelActiveExecTask(): void {
+    const taskId = this.activeExecTaskId;
+    this.activeExecTaskId = null;
+    this.cancelServerTask(taskId);
+  }
+
+  private async preRegisterServerTask(
+    payload: { title: string; summary: string; skill_id?: string; automation_id?: string },
+    signal: AbortSignal,
+  ): Promise<string | null> {
+    try {
+      const taskRes = await this.fetchImpl(this.apiUrl('/api/ai/tasks'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          title: payload.title,
+          status: 'running',
+          summary: payload.summary,
+          ...(payload.skill_id ? { skill_id: payload.skill_id } : {}),
+          ...(payload.automation_id ? { automation_id: payload.automation_id } : {}),
+        }),
+        signal,
+      });
+      if (taskRes.ok) {
+        const taskData = (await taskRes.json().catch(() => null)) as {
+          task?: { id?: string };
+        } | null;
+        if (typeof taskData?.task?.id === 'string' && taskData.task.id.trim()) {
+          return taskData.task.id.trim();
+        }
+      }
+    } catch {
+      if (signal.aborted) {
+        throw new Error('Aborted');
+      }
+      // Fall back to server-allocated task_id if pre-registration is unavailable.
+    }
+    return null;
+  }
+
   private abortActiveRequests(): void {
     this.cancelActiveAgentTask();
+    this.cancelActiveAutomationTask();
+    this.cancelActiveExecTask();
     this.refreshAbortCtrl?.abort();
     this.refreshAbortCtrl = null;
     this.agentAbortCtrl?.abort();
@@ -1241,15 +1414,22 @@ export class AgentDashboardModal {
     this.execBusy = false;
   }
 
-  close(opts?: { silent?: boolean }): void {
+  close(opts?: { silent?: boolean; restoreFocus?: boolean }): void {
     this._unbindRovingTablists();
     this.focusTrap?.deactivate({ restoreFocus: false });
     this.el.setAttribute('aria-hidden', 'true');
     if (!this.openState) return;
     this.openState = false;
-    this.orcaPanel?.unmount();
+    if (!this.orcaPanel?.isFloated()) {
+      this.orcaPanel?.unmount();
+    } else {
+      this.orcaPanel.detachContainer();
+    }
     this.clusterPanel?.unmount();
     this.workerPanel?.unmount();
+    if (!this.terminalPanel?.isFloated()) {
+      this.terminalPanel?.pausePolling();
+    }
     this.abortActiveRequests();
     this.refreshSeq += 1;
     this.el.hidden = true;
@@ -1257,7 +1437,7 @@ export class AgentDashboardModal {
     if (!opts?.silent) {
       this.onClose?.();
     }
-    if (this.openerEl && document.contains(this.openerEl)) {
+    if (opts?.restoreFocus !== false && this.openerEl && document.contains(this.openerEl)) {
       this.openerEl.focus();
     }
     this.openerEl = null;
@@ -1319,7 +1499,18 @@ export class AgentDashboardModal {
         apiBase: this.apiBase,
         fetchImpl: this.fetchImpl,
         mode: 'embedded',
+        floatingWindowManager: this.windowManager,
         onNotify: this.onNotify,
+        onBeforeFloat: () => {
+          if (this.openState) {
+            this.close({ silent: true, restoreFocus: false });
+          }
+        },
+        onFloatChange: (floated) => {
+          if (!floated && this.openState && !this.destroyed && this.activeTab === 'terminal') {
+            this.renderBody();
+          }
+        },
         onToggleFloatingDrawer: () => this.toggleFloatingTerminal(),
       });
     }
@@ -1505,6 +1696,22 @@ export class AgentDashboardModal {
         );
       }
 
+      if (this.activeTab !== 'workers') {
+        panelSyncPromises.push(
+          abortableFetch(this.apiUrl('/api/workers'))
+            .then(async (res) => {
+              if (!res.ok || !isCurrent()) return;
+              const data = (await res.json()) as { workers?: WorkerRecord[] };
+              if (isCurrent() && Array.isArray(data.workers)) {
+                this.activeWorkerCount = data.workers.filter(
+                  (w) => w.status === 'running' || w.status === 'stalled',
+                ).length;
+              }
+            })
+            .catch(() => undefined),
+        );
+      }
+
       await Promise.all(panelSyncPromises);
       if (!isCurrent()) return;
     } catch {
@@ -1616,12 +1823,16 @@ export class AgentDashboardModal {
       this.clusterPanel?.unmount();
     }
     if (this.activeTab !== 'orchestrator') {
-      this.orcaPanel?.unmount();
+      if (!this.orcaPanel?.isFloated()) {
+        this.orcaPanel?.unmount();
+      } else {
+        this.orcaPanel.detachContainer();
+      }
     }
     if (this.activeTab !== 'workers') {
       this.workerPanel?.unmount();
     }
-    if (this.activeTab !== 'terminal') {
+    if (this.activeTab !== 'terminal' && !this.terminalPanel?.isFloated()) {
       this.terminalPanel?.pausePolling();
     }
 
@@ -1632,6 +1843,21 @@ export class AgentDashboardModal {
       return;
     }
     if (this.activeTab === 'orchestrator' && this.orcaPanel.isMountedIn(this.bodyEl)) {
+      this.bodyEl.setAttribute('data-active-tab', this.activeTab);
+      this.bodyEl.setAttribute('aria-labelledby', agentDashboardTabId(this.activeTab));
+      return;
+    }
+    if (this.activeTab === 'workers' && this.workerPanel.isMountedIn(this.bodyEl)) {
+      this.bodyEl.setAttribute('data-active-tab', this.activeTab);
+      this.bodyEl.setAttribute('aria-labelledby', agentDashboardTabId(this.activeTab));
+      return;
+    }
+    if (
+      this.activeTab === 'terminal' &&
+      this.terminalPanel &&
+      !this.terminalPanel.isFloated() &&
+      this.terminalPanel.el.parentNode === this.bodyEl
+    ) {
       this.bodyEl.setAttribute('data-active-tab', this.activeTab);
       this.bodyEl.setAttribute('aria-labelledby', agentDashboardTabId(this.activeTab));
       return;
@@ -1692,6 +1918,46 @@ export class AgentDashboardModal {
 
   private renderTerminalPane(): void {
     const panel = this.ensureTerminalPanel();
+    if (panel.isFloated()) {
+      const card = document.createElement('section');
+      card.className = 'agent-ws-card tw-floated-placeholder';
+      card.setAttribute('data-terminal-floated-placeholder', '');
+      card.setAttribute('aria-label', 'Floating Science Terminal Status');
+
+      const title = document.createElement('h4');
+      title.textContent = 'Science Terminal Workbench is Floating';
+
+      const desc = document.createElement('p');
+      desc.className = 'agent-ws-muted';
+      desc.textContent =
+        'The live terminal workbench is active in a floating window alongside the 3D Render Studio.';
+
+      const actions = document.createElement('div');
+      actions.className = 'agent-ws-card-actions';
+
+      const focusBtn = document.createElement('button');
+      focusBtn.type = 'button';
+      focusBtn.className = 'agent-ws-btn is-primary';
+      focusBtn.textContent = 'Focus Floating Window';
+      focusBtn.setAttribute('data-terminal-focus-float', '');
+      focusBtn.addEventListener('click', () => {
+        panel.focusFloatingWindow();
+      });
+
+      const dockBtn = document.createElement('button');
+      dockBtn.type = 'button';
+      dockBtn.className = 'agent-ws-btn';
+      dockBtn.textContent = 'Dock Back Here';
+      dockBtn.setAttribute('data-terminal-dock-here', '');
+      dockBtn.addEventListener('click', () => {
+        panel.toggleFloatWindow();
+      });
+
+      actions.append(focusBtn, dockBtn);
+      card.append(title, desc, actions);
+      this.bodyEl.append(card);
+      return;
+    }
     this.bodyEl.append(panel.el);
     if (!this.suppressNextTerminalAutoRefresh) {
       void panel.refresh().then(() => {
@@ -2098,18 +2364,27 @@ export class AgentDashboardModal {
   private renderTasksPane(): void {
     this.renderGoalRunnerCard();
 
-    const allowedTools = AI_TOOL_ORDER.filter((t) => isAiToolAllowed(t, this.toolAllowlist));
+    const taskToolCandidates = [
+      ...EXECUTABLE_TOOL_PRESETS.map((p) => ({ name: p.name, label: `${p.label} (${p.name})` })),
+      { name: 'field_map', label: 'Field Map Projection (field_map)' },
+    ];
+    const allowedTools = taskToolCandidates.filter((t) =>
+      isAiToolAllowed(normalizeToolForAllowlist(t.name), this.toolAllowlist),
+    );
     const hasAllowedTools = allowedTools.length > 0;
-    const toolOptionsHtml = AI_TOOL_ORDER.map((toolId) => {
-      const allowed = isAiToolAllowed(toolId, this.toolAllowlist);
-      const selected = allowed && toolId === allowedTools[0] ? ' selected' : '';
-      const disabled = allowed ? '' : ' disabled';
-      const label = allowed ? toolId : `${toolId} (disabled in Settings)`;
-      return `<option value="${escapeHtml(toolId)}"${selected}${disabled}>${escapeHtml(label)}</option>`;
-    }).join('');
+    const toolOptionsHtml = taskToolCandidates
+      .map((entry) => {
+        const allowed = isAiToolAllowed(normalizeToolForAllowlist(entry.name), this.toolAllowlist);
+        const selected = allowed && entry.name === allowedTools[0]?.name ? ' selected' : '';
+        const disabled = allowed ? '' : ' disabled';
+        const label = allowed ? entry.label : `${entry.label} (disabled in Settings)`;
+        return `<option value="${escapeHtml(entry.name)}"${selected}${disabled}>${escapeHtml(label)}</option>`;
+      })
+      .join('');
 
     const form = document.createElement('form');
     form.className = 'agent-ws-form-card';
+    form.setAttribute('data-task-create-form', '');
     form.innerHTML = `
       <div class="agent-ws-section-head">
         <h4>Start Background Task</h4>
@@ -2138,9 +2413,20 @@ export class AgentDashboardModal {
           </select>
         </label>
         <div class="agent-ws-form-actions">
-          <button type="submit" class="agent-ws-btn agent-ws-btn-primary" ${hasAllowedTools ? '' : 'disabled'}>Create Task</button>
+          <button type="submit" class="agent-ws-btn agent-ws-btn-primary" ${hasAllowedTools && !this.taskBusy ? '' : 'disabled'}>${this.taskBusy ? 'Running...' : 'Create Task'}</button>
         </div>
       </div>
+      ${
+        this.pendingConfirmTask
+          ? `<div class="agent-ws-goal-confirm" role="alert" data-task-confirm-banner>
+               <span>Confirmation required to run <strong>${escapeHtml(this.pendingConfirmTask.title)}</strong> under policy <code class="agent-ws-code">${escapeHtml(this.execPolicy)}</code>.</span>
+               <div class="agent-ws-card-actions">
+                 <button type="button" class="agent-ws-btn agent-ws-btn-primary" data-task-confirm-run ${this.taskBusy ? 'disabled' : ''}>Confirm and Run</button>
+                 <button type="button" class="agent-ws-btn" data-task-confirm-dismiss>Dismiss</button>
+               </div>
+             </div>`
+          : ''
+      }
     `;
     form.addEventListener('submit', async (ev) => {
       ev.preventDefault();
@@ -2150,6 +2436,17 @@ export class AgentDashboardModal {
       const skill_id = String(fd.get('skill_id') ?? '').trim() || undefined;
       const tool = String(fd.get('tool') ?? '').trim() || undefined;
       await this.createTask({ title, skill_id, tool });
+    });
+    form.querySelector<HTMLButtonElement>('[data-task-confirm-run]')?.addEventListener('click', () => {
+      const pending = this.pendingConfirmTask;
+      if (!pending) return;
+      void this.createTask({ ...pending, confirmed: true });
+    });
+    form.querySelector<HTMLButtonElement>('[data-task-confirm-dismiss]')?.addEventListener('click', () => {
+      this.pendingConfirmTask = null;
+      this.errorBanner = '';
+      this.updateStatusBanner();
+      this.renderBody();
     });
     this.bodyEl.append(form);
 
@@ -2325,13 +2622,16 @@ export class AgentDashboardModal {
 
     for (const skill of this.skills) {
       const expanded = this.expandedSkillId === skill.id;
-      const blockedTools = findBlockedAiTools(skill.tools, this.toolAllowlist);
+      const blockedTools = findBlockedAiTools(
+        skill.tools.map(normalizeToolForAllowlist),
+        this.toolAllowlist,
+      );
       const isBlocked = blockedTools.length > 0;
       const card = document.createElement('article');
       card.className = 'agent-ws-card';
       const toolsHtml = skill.tools
         .map((t) => {
-          const allowed = isAiToolAllowed(t, this.toolAllowlist);
+          const allowed = isAiToolAllowed(normalizeToolForAllowlist(t), this.toolAllowlist);
           return `<code class="agent-ws-code${allowed ? '' : ' is-blocked'}">${escapeHtml(allowed ? t : `${t} (blocked)`)}</code>`;
         })
         .join('');
@@ -2360,8 +2660,8 @@ export class AgentDashboardModal {
           title: `Skill: ${skill.title}`,
           skill_id: skill.id,
           tool: skill.tools[0] ?? 'raycast',
-        }).then((ok) => {
-          if (ok) this.setTab('tasks');
+        }).then((ran) => {
+          if (ran || this.pendingConfirmTask) this.setTab('tasks');
         });
       });
       list.append(card);
@@ -2499,6 +2799,7 @@ export class AgentDashboardModal {
         void this.runAutomation(auto, needsConfirm);
       });
       card.querySelector<HTMLButtonElement>('[data-cancel-auto]')?.addEventListener('click', () => {
+        this.cancelActiveAutomationTask();
         this.automationAbortCtrl?.abort();
       });
       card
@@ -2592,14 +2893,20 @@ export class AgentDashboardModal {
     const hasMatchingSessionKey =
       resolvedKey.settingsProvider === this.provider && Boolean(resolvedKey.key);
     const supportsEnvKey = ENV_KEY_PROVIDERS.has(this.provider);
+    const serverEnvAllowed = this.detectedProviders?.server_env_allowed !== false;
     const envKeyDetected = hasDetectedEnvKeyForProvider(this.detectedProviders, this.provider);
+    const envKeyLocked =
+      this.detectedProviders?.server_env_allowed === false &&
+      hasRawEnvKeyForProvider(this.detectedProviders, this.provider);
     const apiKeyPlaceholder =
-      this.useServerEnv && supportsEnvKey
+      this.useServerEnv && supportsEnvKey && serverEnvAllowed
         ? 'Using server environment key (optional override)'
         : hasMatchingSessionKey
           ? 'Using active session key from Settings / OAuth'
           : supportsEnvKey
-            ? 'Enter API key or enable server env key below'
+            ? serverEnvAllowed
+              ? 'Enter API key or enable server env key below'
+              : 'Enter API key (server env keys disabled)'
             : 'Optional for local loopback';
 
     const proxyCard = document.createElement('form');
@@ -2640,13 +2947,17 @@ export class AgentDashboardModal {
         supportsEnvKey
           ? `<div class="agent-ws-form-row agent-ws-align-center">
                <label class="agent-ws-check">
-                 <input type="checkbox" name="use_server_env" ${this.useServerEnv ? 'checked' : ''} />
+                 <input type="checkbox" name="use_server_env" ${this.useServerEnv && serverEnvAllowed ? 'checked' : ''} ${serverEnvAllowed ? '' : 'disabled'} />
                  <span>Use server environment API key${
                    envKeyDetected
                      ? ' (detected)'
-                     : this.detectedProviders
-                       ? ' (not detected on server)'
-                       : ''
+                     : envKeyLocked
+                       ? ' (locked: enable CGS_AI_ALLOW_SERVER_ENV=1 or CGS_AUTH_TOKEN)'
+                       : !serverEnvAllowed
+                         ? ' (disabled on server without CGS_AUTH_TOKEN or CGS_AI_ALLOW_SERVER_ENV)'
+                         : this.detectedProviders
+                           ? ' (not detected on server)'
+                           : ''
                  }</span>
                </label>
                ${
@@ -2723,7 +3034,9 @@ export class AgentDashboardModal {
       this.model = String(fd.get('model') ?? '').trim();
       this.endpointUrl = String(fd.get('endpoint_url') ?? '').trim();
       this.sessionApiKey = String(fd.get('api_key') ?? '');
-      this.useServerEnv = fd.get('use_server_env') === 'on';
+      this.useServerEnv =
+        this.detectedProviders?.server_env_allowed !== false &&
+        fd.get('use_server_env') === 'on';
       this.proxyPrompt = String(fd.get('prompt') ?? '').trim();
       if (!this.model || !this.proxyPrompt) return;
       await this.sendProxyPrompt();
@@ -2735,10 +3048,13 @@ export class AgentDashboardModal {
     const runnerCard = document.createElement('form');
     runnerCard.className = 'agent-ws-form-card';
     runnerCard.setAttribute('data-tool-runner', '');
-    const toolOptionsHtml = EXECUTABLE_TOOL_PRESETS.map(
-      (preset) =>
-        `<option value="${escapeHtml(preset.name)}" ${this.execTool === preset.name ? 'selected' : ''}>${escapeHtml(preset.label)} (${escapeHtml(preset.name)})</option>`,
-    ).join('');
+    const toolOptionsHtml = EXECUTABLE_TOOL_PRESETS.map((preset) => {
+      const allowed = isAiToolAllowed(normalizeToolForAllowlist(preset.name), this.toolAllowlist);
+      const label = allowed
+        ? `${preset.label} (${preset.name})`
+        : `${preset.label} (${preset.name} - blocked in Settings)`;
+      return `<option value="${escapeHtml(preset.name)}" ${this.execTool === preset.name ? 'selected' : ''}>${escapeHtml(label)}</option>`;
+    }).join('');
     const logHtml =
       this.execLog.length > 0
         ? `<div class="agent-ws-list" data-exec-log>
@@ -2803,6 +3119,7 @@ export class AgentDashboardModal {
     `;
 
     runnerCard.querySelector<HTMLButtonElement>('[data-exec-cancel-btn]')?.addEventListener('click', () => {
+      this.cancelActiveExecTask();
       this.execAbortCtrl?.abort();
     });
 
@@ -2885,6 +3202,9 @@ export class AgentDashboardModal {
     title: string;
     skill_id?: string;
     tool?: string;
+    confirmed?: boolean;
+    taskId?: string;
+    confirmedTool?: string;
   }): Promise<boolean> {
     this.toolAllowlist = { ...this.getToolAllowlist() };
     const check = validateAgentTaskExecution(payload, this.skills, this.toolAllowlist);
@@ -2894,25 +3214,177 @@ export class AgentDashboardModal {
       this.onNotify?.('Blocked by AI tool allowlist', check.blockedTools.join(', '));
       return false;
     }
+    if (this.destroyed || this.taskBusy) return false;
+
+    const skill = payload.skill_id
+      ? this.skills.find((s) => s.id === payload.skill_id?.trim())
+      : undefined;
+    const isMultiToolSkill = Boolean(skill && skill.tools.length > 1);
+    const confirmed = Boolean(payload.confirmed ?? this.execConfirmed);
+
+    this.taskBusy = true;
+    this.errorBanner = '';
+    this.pendingConfirmTask = null;
+    this.updateStatusBanner();
+    if (this.openState && this.activeTab === 'tasks') {
+      this.renderBody();
+    }
 
     try {
-      const res = await this.fetchImpl(this.apiUrl('/api/ai/tasks'), {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(payload),
-      });
-      if (!res.ok) {
-        const err = (await res.json().catch(() => ({}))) as { error?: string };
-        this.errorBanner = err.error ?? 'Failed to create task';
+      if (isMultiToolSkill && skill) {
+        const goal = `Execute skill "${skill.title}" (${skill.id}): ${skill.description}. Tools: ${skill.tools.join(', ')}. Task: ${payload.title}`;
+        const settings = settingsStore.get();
+        const profile = settings.aiProfiles[this.provider as AiProviderId];
+        const resolvedKey = this.resolveStoredSessionKey(this.provider);
+        const planPayload = buildAgentPlanAndRunPayload({
+          goal,
+          policy: this.execPolicy,
+          confirmed,
+          taskId: payload.taskId,
+          confirmedTool: payload.confirmedTool,
+          maxSteps: Math.max(1, Math.min(5, skill.tools.length)),
+          allowlist: this.toolAllowlist,
+          taskTitle: payload.title,
+          skillId: skill.id,
+          provider: this.provider,
+          model: this.model,
+          baseUrl: this.endpointUrl,
+          formApiKey: this.sessionApiKey,
+          sessionApiKey: resolvedKey.key,
+          settingsProvider: resolvedKey.settingsProvider,
+          useServerEnv:
+            this.detectedProviders?.server_env_allowed !== false && this.useServerEnv,
+          reasoningEffort: profile?.reasoningEffort,
+          temperature: profile?.temperature,
+          maxOutputTokens: profile?.maxOutputTokens,
+          tokenBudget: settings.aiTokenBudget,
+        });
+
+        const res = await this.fetchImpl(this.apiUrl('/api/ai/agent/plan-and-run'), {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(planPayload),
+        });
+        const data = (await res.json().catch(() => ({}))) as Partial<AgentPlanAndRunResult>;
+        if (res.status === 409 && data.requires_confirmation) {
+          this.pendingConfirmTask = {
+            title: payload.title,
+            skill_id: payload.skill_id,
+            tool: payload.tool,
+            taskId: data.task?.id,
+            confirmedTool: data.pending_step?.tool,
+          };
+          this.agentResult = {
+            ok: false,
+            mode: data.mode === 'llm' ? 'llm' : 'offline_planner',
+            status: 'awaiting_confirmation',
+            goal: data.goal ?? goal,
+            policy: data.policy ?? this.execPolicy,
+            max_steps: data.max_steps ?? skill.tools.length,
+            steps_executed: data.steps_executed ?? 0,
+            latency_ms: data.latency_ms ?? 0,
+            synthesis: data.synthesis ?? '',
+            task: data.task,
+            steps: Array.isArray(data.steps) ? data.steps : [],
+            artifacts: Array.isArray(data.artifacts) ? data.artifacts : [],
+            artifact: data.artifact ?? null,
+            requires_confirmation: true,
+            pending_step: data.pending_step,
+            error: data.error,
+          };
+          this.errorBanner =
+            data.error ?? `Confirmation required to run ${payload.title}`;
+          this.updateStatusBanner();
+          if (this.openState && !this.destroyed) {
+            this.renderBody();
+          }
+          return false;
+        }
+        if (!res.ok || data.ok === false) {
+          this.errorBanner = data.error ?? `Failed to execute skill task (HTTP ${res.status})`;
+          this.updateStatusBanner();
+          if (this.openState && !this.destroyed) {
+            await this.refreshAll();
+          }
+          return false;
+        }
+        this.onNotify?.(
+          `Completed ${payload.title}`,
+          data.artifact
+            ? `Artifact ${data.artifact.name} v${data.artifact.version}`
+            : `${data.steps_executed ?? skill.tools.length} step(s) executed`,
+        );
+        await this.refreshAll();
+        return true;
+      }
+
+      const rawTool = payload.tool?.trim() || skill?.tools[0]?.trim() || 'raycast';
+      const resolved = resolveExecutableToolForTask(rawTool);
+      if (!resolved) {
+        this.errorBanner = `Tool '${rawTool}' is not directly executable in Tasks; use Orchestrator DAG or Cluster / Slurm for HPC jobs.`;
         this.updateStatusBanner();
         return false;
       }
+
+      const res = await this.fetchImpl(this.apiUrl('/api/ai/execute'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          tool: resolved.tool,
+          arguments: resolved.defaultArgs,
+          policy: this.execPolicy,
+          confirmed,
+          allowed_tools: buildAllowedExecuteToolsList(this.toolAllowlist),
+          task_title: payload.title,
+          ...(payload.skill_id ? { skill_id: payload.skill_id } : {}),
+        }),
+      });
+      const data = (await res.json().catch(() => ({}))) as {
+        ok?: boolean;
+        requires_confirmation?: boolean;
+        error?: string;
+        artifact?: AiArtifact;
+        task?: AiTask;
+      };
+      if (res.status === 409 && data.requires_confirmation) {
+        this.pendingConfirmTask = {
+          title: payload.title,
+          skill_id: payload.skill_id,
+          tool: resolved.tool,
+        };
+        this.errorBanner =
+          data.error ?? `Confirmation required to run ${resolved.tool}`;
+        this.updateStatusBanner();
+        if (this.openState && !this.destroyed) {
+          this.renderBody();
+        }
+        return false;
+      }
+      if (!res.ok || data.ok === false) {
+        this.errorBanner = data.error ?? 'Failed to execute task';
+        this.updateStatusBanner();
+        if (this.openState && !this.destroyed) {
+          await this.refreshAll();
+        }
+        return false;
+      }
+      this.onNotify?.(
+        `Completed ${payload.title}`,
+        data.artifact
+          ? `Artifact ${data.artifact.name} v${data.artifact.version}`
+          : `Executed ${resolved.tool}`,
+      );
       await this.refreshAll();
       return true;
     } catch {
-      this.errorBanner = 'Failed to create task';
+      this.errorBanner = 'Failed to execute task';
       this.updateStatusBanner();
       return false;
+    } finally {
+      this.taskBusy = false;
+      if (this.openState && !this.destroyed && this.activeTab === 'tasks') {
+        this.renderBody();
+      }
     }
   }
 
@@ -3033,12 +3505,14 @@ export class AgentDashboardModal {
     }
 
     if (this.destroyed) return false;
+    this.cancelActiveAutomationTask();
     this.automationAbortCtrl?.abort();
     const ctrl = new AbortController();
     this.automationAbortCtrl = ctrl;
     let timedOut = false;
     const timer = window.setTimeout(() => {
       timedOut = true;
+      this.cancelActiveAutomationTask();
       ctrl.abort();
     }, AUTOMATION_RUN_TIMEOUT_MS);
 
@@ -3049,10 +3523,28 @@ export class AgentDashboardModal {
 
     let restoreFocusToAutoId: string | null = null;
     try {
+      const resolvedTaskId = await this.preRegisterServerTask(
+        {
+          title: `Automation: ${auto.name}`,
+          summary: `Running automation '${auto.name}'`,
+          automation_id: auto.id,
+        },
+        ctrl.signal,
+      );
+      if (this.destroyed || ctrl.signal.aborted) {
+        if (resolvedTaskId) {
+          this.activeAutomationTaskId = resolvedTaskId;
+          this.cancelActiveAutomationTask();
+        }
+        return false;
+      }
+      this.activeAutomationTaskId = resolvedTaskId;
+
       const payload = buildAutomationRunRequestPayload({
         policy: this.execPolicy,
         confirmed,
         allowlist: this.toolAllowlist,
+        taskId: resolvedTaskId ?? undefined,
       });
       const res = await this.fetchImpl(
         this.apiUrl(`/api/ai/automations/${encodeURIComponent(auto.id)}/run`),
@@ -3074,6 +3566,7 @@ export class AgentDashboardModal {
       if (this.destroyed || ctrl.signal.aborted) return false;
 
       if (res.status === 409 && data.requires_confirmation) {
+        this.cancelActiveAutomationTask();
         this.pendingConfirmAutomationId = auto.id;
         restoreFocusToAutoId = auto.id;
         this.errorBanner =
@@ -3119,6 +3612,7 @@ export class AgentDashboardModal {
       window.clearTimeout(timer);
       if (this.automationAbortCtrl === ctrl) {
         this.automationAbortCtrl = null;
+        this.activeAutomationTaskId = null;
         this.runningAutomationId = null;
         if (!this.destroyed && this.openState) {
           this.updateStatusBanner();
@@ -3253,6 +3747,15 @@ export class AgentDashboardModal {
 
   private async runQuickTool(): Promise<void> {
     if (this.destroyed) return;
+    this.toolAllowlist = { ...this.getToolAllowlist() };
+    const normalizedTool = normalizeToolForAllowlist(this.execTool);
+    if (!isAiToolAllowed(normalizedTool, this.toolAllowlist)) {
+      this.errorBanner = `Blocked by AI tool allowlist: ${normalizedTool} disabled in Settings (AI & Agent Providers).`;
+      this.updateStatusBanner();
+      this.onNotify?.('Blocked by AI tool allowlist', normalizedTool);
+      return;
+    }
+
     let parsedArgs: Record<string, unknown> = {};
     const trimmed = this.execArgsText.trim();
     if (trimmed) {
@@ -3271,12 +3774,14 @@ export class AgentDashboardModal {
       }
     }
 
+    this.cancelActiveExecTask();
     this.execAbortCtrl?.abort();
     const ctrl = new AbortController();
     this.execAbortCtrl = ctrl;
     let timedOut = false;
     const timer = window.setTimeout(() => {
       timedOut = true;
+      this.cancelActiveExecTask();
       ctrl.abort();
     }, TOOL_EXEC_TIMEOUT_MS);
 
@@ -3286,6 +3791,22 @@ export class AgentDashboardModal {
     this.renderBody();
 
     try {
+      const resolvedTaskId = await this.preRegisterServerTask(
+        {
+          title: `Execute ${this.execTool}`,
+          summary: `Running tool ${this.execTool}`,
+        },
+        ctrl.signal,
+      );
+      if (this.destroyed || ctrl.signal.aborted) {
+        if (resolvedTaskId) {
+          this.activeExecTaskId = resolvedTaskId;
+          this.cancelActiveExecTask();
+        }
+        return;
+      }
+      this.activeExecTaskId = resolvedTaskId;
+
       const res = await this.fetchImpl(this.apiUrl('/api/ai/execute'), {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -3294,6 +3815,8 @@ export class AgentDashboardModal {
           arguments: parsedArgs,
           policy: this.execPolicy,
           confirmed: this.execConfirmed,
+          allowed_tools: buildAllowedExecuteToolsList(this.toolAllowlist),
+          ...(resolvedTaskId ? { task_id: resolvedTaskId } : {}),
         }),
         signal: ctrl.signal,
       });
@@ -3309,6 +3832,7 @@ export class AgentDashboardModal {
       if (this.destroyed || ctrl.signal.aborted) return;
       const entryId = `exec-${Date.now()}-${this.execLog.length + 1}`;
       if (res.status === 409 && data.requires_confirmation) {
+        this.cancelActiveExecTask();
         this.execLog.unshift({
           id: entryId,
           tool: this.execTool,
@@ -3368,6 +3892,7 @@ export class AgentDashboardModal {
       window.clearTimeout(timer);
       if (this.execAbortCtrl === ctrl) {
         this.execAbortCtrl = null;
+        this.activeExecTaskId = null;
         this.execBusy = false;
         if (!this.destroyed && this.openState) {
           this.updateStatusBanner();

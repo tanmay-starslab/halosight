@@ -9,7 +9,119 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
-import { setDetectedOnlyBadge } from '../lib/engineLabel';
+import {
+  TOOLKIT_UPLOAD_ACCEPT,
+  exportToolkitCsv,
+  exportToolkitJson,
+  extractNumericPairs,
+  formatEngineProvenance,
+  parseUploadedToolkitFile,
+  type EngineProvenanceMode,
+  type UploadedToolkitDataset,
+} from '../lib/toolkitRealTools';
+
+const XSPEC_ENERGY_MIN_KEV = 0.3;
+const XSPEC_ENERGY_MAX_KEV = 10.0;
+const XSPEC_MIN_BINS = 40;
+const XSPEC_MAX_BINS = 300;
+export const XSPEC_BINARY_INSTALL_CMD = 'mamba install -c conda-forge heasoft';
+
+/**
+ * Rebin/interpolate arbitrary `(energy_kev, rate)` samples onto the canonical
+ * logarithmic `0.3–10.0 keV` grid used by `crates/cgs-core/src/xspec_toolkit.rs`.
+ * Handles unsorted/descending energies, linear grids, sub-range spectra, and >300-row PHA tables.
+ */
+export function rebinSpectrumToCanonicalGrid(
+  xs: readonly number[],
+  ys: readonly number[],
+  targetBins?: number,
+): number[] | null {
+  const n = Math.min(xs.length, ys.length);
+  const valid: Array<{ e: number; r: number }> = [];
+  for (let i = 0; i < n; i += 1) {
+    const e = xs[i];
+    const r = ys[i];
+    if (Number.isFinite(e) && e > 0 && Number.isFinite(r)) {
+      valid.push({ e, r: Math.max(0, r) });
+    }
+  }
+  if (valid.length < 10) return null;
+
+  valid.sort((a, b) => a.e - b.e);
+  const dedup: Array<{ e: number; r: number }> = [];
+  for (let i = 0; i < valid.length; ) {
+    let j = i + 1;
+    let sumR = valid[i].r;
+    while (j < valid.length && Math.abs(valid[j].e - valid[i].e) <= 1e-12) {
+      sumR += valid[j].r;
+      j += 1;
+    }
+    dedup.push({ e: valid[i].e, r: sumR / (j - i) });
+    i = j;
+  }
+  if (dedup.length < 2) return null;
+
+  const minE = dedup[0].e;
+  const maxE = dedup[dedup.length - 1].e;
+  if (maxE < XSPEC_ENERGY_MIN_KEV || minE > XSPEC_ENERGY_MAX_KEV) {
+    return null;
+  }
+
+  const inRangeCount = dedup.filter(
+    (p) => p.e >= XSPEC_ENERGY_MIN_KEV && p.e <= XSPEC_ENERGY_MAX_KEV,
+  ).length;
+  if (inRangeCount < 2) return null;
+
+  const numBins = Math.max(
+    XSPEC_MIN_BINS,
+    Math.min(
+      XSPEC_MAX_BINS,
+      targetBins ?? (inRangeCount < XSPEC_MIN_BINS ? 80 : inRangeCount),
+    ),
+  );
+
+  const lnMin = Math.log(XSPEC_ENERGY_MIN_KEV);
+  const lnMax = Math.log(XSPEC_ENERGY_MAX_KEV);
+  const dLn = (lnMax - lnMin) / numBins;
+
+  const out: number[] = new Array(numBins).fill(0);
+  let cursor = 0;
+  for (let b = 0; b < numBins; b += 1) {
+    const eLo = Math.exp(lnMin + b * dLn);
+    const eHi = Math.exp(lnMin + (b + 1) * dLn);
+    const eMid = 0.5 * (eLo + eHi);
+
+    while (cursor < dedup.length && dedup[cursor].e < eLo) {
+      cursor += 1;
+    }
+    let sum = 0;
+    let count = 0;
+    let k = cursor;
+    while (k < dedup.length && (b === numBins - 1 ? dedup[k].e <= eHi : dedup[k].e < eHi)) {
+      sum += dedup[k].r;
+      count += 1;
+      k += 1;
+    }
+    if (count > 0) {
+      out[b] = sum / count;
+    } else if (eMid >= minE && eMid <= maxE) {
+      const hiIdx = Math.min(dedup.length - 1, cursor);
+      const loIdx = Math.max(0, hiIdx - 1);
+      const p0 = dedup[loIdx];
+      const p1 = dedup[hiIdx];
+      const span = p1.e - p0.e;
+      if (span > 0) {
+        const t = Math.max(0, Math.min(1, (eMid - p0.e) / span));
+        out[b] = p0.r * (1 - t) + p1.r * t;
+      } else {
+        out[b] = p0.r;
+      }
+    } else {
+      out[b] = 0;
+    }
+  }
+  return out;
+}
 export type XspecPresetId = 'seyfert_agn' | 'galaxy_cluster' | 'bh_xrb_soft' | 'obscured_agn';
 export type XspecInstrumentId = 'chandra_acis' | 'xmm_epic' | 'xrism_resolve';
 export type XspecStatisticId = 'cstat' | 'chi2';
@@ -488,6 +600,11 @@ export class XspecToolkitModal {
   private scriptTab: XspecScriptTabId = 'xcm';
   private params: XspecModelParams = { ...PRESET_DEFAULTS.seyfert_agn.params };
   private lastResult: XspecToolkitResponse | null = null;
+  private bridgeStatus: XspecBridgeStatus | null = null;
+  private activeEngineMode: EngineProvenanceMode = 'analytical_preview';
+  private upstreamResult: Record<string, unknown> | null = null;
+  private uploadedDataset: UploadedToolkitDataset | null = null;
+  private observedCountsPerSKev: number[] | null = null;
   private bridgeChecked = false;
   private openState = false;
   private runAbortController: AbortController | null = null;
@@ -539,12 +656,17 @@ export class XspecToolkitModal {
   }
 
   public open(): void {
+    const active = document.activeElement;
     this.previouslyFocused =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      active instanceof HTMLElement &&
+      active !== document.body &&
+      active !== document.documentElement
+        ? active
+        : null;
     this.openState = true;
     this.backdrop.classList.add('open');
-    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.backdrop.setAttribute('aria-hidden', 'false');
+    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate({ focusFirst: false });
     const dialog = this.backdrop.querySelector<HTMLElement>('[role="dialog"], .xspec-modal, .xspec-card') ?? this.backdrop;
     if (!dialog.hasAttribute('tabindex')) dialog.setAttribute('tabindex', '-1');
     const firstFocusable = dialog.querySelector<HTMLElement>(
@@ -563,7 +685,6 @@ export class XspecToolkitModal {
   }
 
   public close(): void {
-    this.focusTrap?.deactivate();
     if (!this.openState) return;
     this.openState = false;
     this.requestGen += 1;
@@ -573,10 +694,18 @@ export class XspecToolkitModal {
     this.bridgeAbortController = null;
     this.backdrop.classList.remove('open');
     this.backdrop.setAttribute('aria-hidden', 'true');
-    if (this.previouslyFocused && document.contains(this.previouslyFocused)) {
-      this.previouslyFocused.focus();
-    }
+    this.focusTrap?.deactivate({ restoreFocus: false });
+    const opener = this.previouslyFocused;
     this.previouslyFocused = null;
+    if (
+      opener &&
+      opener !== document.body &&
+      opener !== document.documentElement &&
+      document.contains(opener) &&
+      !opener.hidden
+    ) {
+      opener.focus({ preventScroll: true });
+    }
     uisfx.play('popover-close');
     this.options.onClose?.();
   }
@@ -602,7 +731,9 @@ export class XspecToolkitModal {
           <div class="xspec-title-wrap">
             <h2 id="xspec-modal-title" class="xspec-title">XSPEC / Sherpa X-Ray Spectral Fitting Studio</h2>
             <span class="xspec-formula">phabs(N<sub>H</sub>) &times; (apec + powerlaw + diskbb) [0.3&ndash;10 keV]</span>
-            <span class="xspec-engine-badge" data-xspec-engine>Engine: Native Rust</span>
+            <span class="xspec-engine-badge" data-xspec-engine>Analytical Preview</span>
+            <button type="button" class="xspec-btn" data-xspec-install style="display:none;" data-tooltip="Copy HEASoft XSPEC binary install command">Install XSPEC</button>
+            <button type="button" class="xspec-btn" data-xspec-upstream style="display:none;" disabled data-tooltip="No server-side XSPEC/Sherpa worker is available yet; export xspec_fit.xcm or run_sherpa.py to run locally">Run Upstream</button>
           </div>
           <button type="button" class="xspec-close-btn" data-xspec-close aria-label="Close XSPEC Spectral Fitting Studio">
             ${iconSvg('close', 14)}
@@ -657,7 +788,7 @@ export class XspecToolkitModal {
                 </div>
                 <div class="xspec-field">
                   <label for="xspec-plnorm">PL norm</label>
-                  <input id="xspec-plnorm" type="number" min="0" max="5" step="any" value="0.012" />
+                  <input id="xspec-plnorm" type="number" min="0" max="10" step="any" value="0.012" />
                 </div>
                 <div class="xspec-field">
                   <label for="xspec-kt">kT (keV)</label>
@@ -669,7 +800,7 @@ export class XspecToolkitModal {
                 </div>
                 <div class="xspec-field">
                   <label for="xspec-apecnorm">APEC norm</label>
-                  <input id="xspec-apecnorm" type="number" min="0" max="5" step="any" value="0.004" />
+                  <input id="xspec-apecnorm" type="number" min="0" max="10" step="any" value="0.004" />
                 </div>
                 <div class="xspec-field">
                   <label for="xspec-tin">T<sub>in</sub> (keV)</label>
@@ -686,6 +817,16 @@ export class XspecToolkitModal {
               </div>
               <div class="xspec-status" data-xspec-status aria-live="polite">Ready</div>
             </div>
+
+            <div class="xspec-panel">
+              <div class="xspec-panel-title">User X-Ray Spectrum</div>
+              <input id="xspec-upload-input" type="file" accept="${TOOLKIT_UPLOAD_ACCEPT}" data-xspec-file style="display:none;" aria-label="Upload observed X-ray spectrum file" />
+              <div class="xspec-actions">
+                <button type="button" class="xspec-btn" data-xspec-upload data-tooltip="Upload X-ray spectrum (CSV, TSV, JSON, FITS, HDF5)">Upload Data</button>
+                <button type="button" class="xspec-btn" data-xspec-clear-upload style="display:none;">Clear</button>
+              </div>
+              <div class="xspec-status" data-xspec-upload-status aria-live="polite">No user spectrum loaded</div>
+            </div>
           </aside>
 
           <section class="xspec-main">
@@ -698,22 +839,24 @@ export class XspecToolkitModal {
             </div>
 
             <div class="xspec-canvas-wrap">
-              <canvas data-xspec-canvas aria-label="Folded X-ray spectrum and Data/Model residual ratio"></canvas>
+              <canvas role="img" data-xspec-canvas aria-label="Folded X-ray spectrum and Data/Model residual ratio"></canvas>
             </div>
 
             <div class="xspec-script-box">
               <div class="xspec-script-bar">
                 <div class="xspec-tabs" role="tablist" aria-label="Script exports">
-                  <button type="button" role="tab" aria-selected="true" class="xspec-tab active" data-xspec-tab="xcm">xspec_fit.xcm</button>
-                  <button type="button" role="tab" aria-selected="false" class="xspec-tab" data-xspec-tab="sherpa">run_sherpa.py</button>
-                  <button type="button" role="tab" aria-selected="false" class="xspec-tab" data-xspec-tab="bibtex">BibTeX</button>
+                  <button type="button" id="xspec-tab-xcm" role="tab" tabindex="0" aria-selected="true" aria-controls="xspec-script-panel" class="xspec-tab active" data-xspec-tab="xcm">xspec_fit.xcm</button>
+                  <button type="button" id="xspec-tab-sherpa" role="tab" tabindex="-1" aria-selected="false" aria-controls="xspec-script-panel" class="xspec-tab" data-xspec-tab="sherpa">run_sherpa.py</button>
+                  <button type="button" id="xspec-tab-bibtex" role="tab" tabindex="-1" aria-selected="false" aria-controls="xspec-script-panel" class="xspec-tab" data-xspec-tab="bibtex">BibTeX</button>
                 </div>
                 <div class="xspec-actions">
+                  <button type="button" class="xspec-btn" data-xspec-export-csv data-tooltip="Download folded spectrum and residuals as CSV">Export CSV</button>
+                  <button type="button" class="xspec-btn" data-xspec-export-json data-tooltip="Download full X-ray fit payload with provenance as JSON">Export JSON</button>
                   <button type="button" class="xspec-btn" data-xspec-copy>Copy</button>
                   <button type="button" class="xspec-btn" data-xspec-download>Download</button>
                 </div>
               </div>
-              <pre class="xspec-code" data-xspec-code></pre>
+              <pre id="xspec-script-panel" class="xspec-code" role="tabpanel" aria-labelledby="xspec-tab-xcm" tabindex="0" data-xspec-code></pre>
             </div>
           </section>
         </div>
@@ -734,6 +877,7 @@ export class XspecToolkitModal {
       this.preset = next;
       this.instrument = PRESET_DEFAULTS[next].instrument;
       this.params = { ...PRESET_DEFAULTS[next].params };
+      this.clearUpstreamState();
       this.syncInputsFromState();
       void this.runModel(true);
     });
@@ -742,6 +886,7 @@ export class XspecToolkitModal {
     instSel?.addEventListener('change', () => {
       this.readInputsIntoState();
       this.instrument = instSel.value as XspecInstrumentId;
+      this.clearUpstreamState();
       void this.runModel(this.runFit);
     });
 
@@ -749,27 +894,65 @@ export class XspecToolkitModal {
     statSel?.addEventListener('change', () => {
       this.readInputsIntoState();
       this.statistic = statSel.value as XspecStatisticId;
+      this.clearUpstreamState();
       void this.runModel(this.runFit);
     });
 
     this.backdrop.querySelector('[data-xspec-fit]')?.addEventListener('click', () => {
+      this.clearUpstreamState();
       this.readInputsIntoState();
       void this.runModel(true);
     });
     this.backdrop.querySelector('[data-xspec-eval]')?.addEventListener('click', () => {
+      this.clearUpstreamState();
       this.readInputsIntoState();
       void this.runModel(false);
     });
+    this.backdrop.querySelector('[data-xspec-install]')?.addEventListener('click', () => {
+      void this.showBinaryInstallGuide();
+    });
+    this.backdrop.querySelector('[data-xspec-upstream]')?.addEventListener('click', () => {
+      this.notifyUpstreamExportOnly();
+    });
+    this.backdrop.querySelector('[data-xspec-upload]')?.addEventListener('click', () => {
+      const inp = this.backdrop.querySelector<HTMLInputElement>('[data-xspec-file]');
+      if (inp) {
+        inp.value = '';
+        inp.click();
+      }
+    });
+    this.backdrop.querySelector<HTMLInputElement>('[data-xspec-file]')?.addEventListener('change', (ev) => {
+      const file = (ev.target as HTMLInputElement).files?.[0];
+      if (file) void this.handleUploadedSpectrum(file);
+    });
+    this.backdrop.querySelector('[data-xspec-clear-upload]')?.addEventListener('click', () => {
+      this.uploadedDataset = null;
+      this.observedCountsPerSKev = null;
+      this.syncUploadUi();
+      void this.runModel(true);
+    });
+    this.backdrop.querySelector('[data-xspec-export-csv]')?.addEventListener('click', () => {
+      this.exportCsv();
+    });
+    this.backdrop.querySelector('[data-xspec-export-json]')?.addEventListener('click', () => {
+      this.exportJson();
+    });
 
     const tabButtons = Array.from(this.backdrop.querySelectorAll<HTMLButtonElement>('[data-xspec-tab]'));
+    const codePanel = this.backdrop.querySelector<HTMLPreElement>('[data-xspec-code]');
     const activateTab = (tab: XspecScriptTabId, focusBtn?: HTMLButtonElement) => {
       this.scriptTab = tab;
+      let activeId = 'xspec-tab-xcm';
       tabButtons.forEach((b) => {
         const active = b.dataset.xspecTab === tab;
         b.classList.toggle('active', active);
         b.setAttribute('aria-selected', String(active));
         b.tabIndex = active ? 0 : -1;
+        if (active && b.id) activeId = b.id;
       });
+      if (codePanel) {
+        codePanel.setAttribute('aria-labelledby', activeId);
+      }
       focusBtn?.focus();
       this.renderScriptPreview();
     };
@@ -847,6 +1030,186 @@ export class XspecToolkitModal {
     };
   }
 
+  private currentProvenance() {
+    const installed = Boolean(this.bridgeStatus?.xspec_available || this.bridgeStatus?.sherpa_available);
+    const pkgLabel = this.bridgeStatus?.xspec_available && this.bridgeStatus?.sherpa_available
+      ? 'XSPEC, Sherpa'
+      : this.bridgeStatus?.sherpa_available
+        ? 'Sherpa'
+        : 'XSPEC';
+    return formatEngineProvenance({
+      toolkitName: 'XSPEC / Sherpa',
+      packageLabel: pkgLabel,
+      envGroup: null,
+      activeMode: this.activeEngineMode,
+      upstreamInstalled: installed,
+      upstreamVersion: this.bridgeStatus?.sherpa_version ?? null,
+      upstreamPrefix: 'Real Upstream',
+    });
+  }
+
+  private clearUpstreamState(): void {
+    this.upstreamResult = null;
+    this.activeEngineMode = 'analytical_preview';
+    this.renderEngineBadge();
+  }
+
+  private renderEngineBadge(): void {
+    const prov = this.currentProvenance();
+    const badge = this.backdrop.querySelector<HTMLElement>('[data-xspec-engine]');
+    if (badge) {
+      badge.textContent = prov.badgeText;
+      badge.dataset.tooltip = prov.upstreamInstalled
+        ? `${prov.tooltip} Export xspec_fit.xcm or run_sherpa.py to execute in your local installation.`
+        : prov.tooltip;
+    }
+    const installBtn = this.backdrop.querySelector<HTMLButtonElement>('[data-xspec-install]');
+    if (installBtn) {
+      installBtn.style.display = prov.installVisible ? 'inline-block' : 'none';
+      installBtn.textContent = 'Install XSPEC';
+      installBtn.dataset.tooltip = `Binary install: ${XSPEC_BINARY_INSTALL_CMD}`;
+    }
+    // No server-side XSPEC/Sherpa upstream worker exists in UPSTREAM_EXEC_BACKENDS;
+    // keep the upstream execution button hidden rather than issuing a 422 request.
+    const upstreamBtn = this.backdrop.querySelector<HTMLButtonElement>('[data-xspec-upstream]');
+    if (upstreamBtn) {
+      upstreamBtn.style.display = 'none';
+      upstreamBtn.disabled = true;
+    }
+  }
+
+  private syncUploadUi(): void {
+    const st = this.backdrop.querySelector<HTMLElement>('[data-xspec-upload-status]');
+    const clr = this.backdrop.querySelector<HTMLButtonElement>('[data-xspec-clear-upload]');
+    if (st) st.textContent = this.uploadedDataset ? this.uploadedDataset.summary : 'No user spectrum loaded';
+    if (clr) clr.style.display = this.uploadedDataset ? 'inline-block' : 'none';
+  }
+
+  private async handleUploadedSpectrum(file: File): Promise<void> {
+    const statusEl = this.backdrop.querySelector<HTMLElement>('[data-xspec-status]');
+    const uploadStatusEl = this.backdrop.querySelector<HTMLElement>('[data-xspec-upload-status]');
+    try {
+      const ds = await parseUploadedToolkitFile(file);
+      const pairs = extractNumericPairs(
+        ds,
+        ['energy_kev', 'energy', 'e_kev', 'keV', 'channel'],
+        ['observed_rate', 'rate', 'counts_per_s_kev', 'counts', 'flux'],
+      );
+      const rebinned = pairs ? rebinSpectrumToCanonicalGrid(pairs.xs, pairs.ys) : null;
+      if (!rebinned) {
+        this.uploadedDataset = null;
+        this.observedCountsPerSKev = null;
+        this.clearUpstreamState();
+        this.syncUploadUi();
+        const msg = `No usable (energy, rate) spectrum in ${file.name}; using synthetic spectrum`;
+        if (uploadStatusEl) uploadStatusEl.textContent = msg;
+        if (statusEl) statusEl.textContent = msg;
+        this.options.onNotify?.('Spectrum upload ignored', msg);
+        await this.runModel(true);
+        return;
+      }
+      this.uploadedDataset = ds;
+      this.observedCountsPerSKev = rebinned;
+      this.clearUpstreamState();
+      this.syncUploadUi();
+      this.options.onNotify?.('Loaded X-ray spectrum', `${ds.summary} (rebinned to ${rebinned.length} log bins)`);
+      await this.runModel(true);
+    } catch (err) {
+      this.uploadedDataset = null;
+      this.observedCountsPerSKev = null;
+      this.syncUploadUi();
+      const msg = err instanceof Error ? err.message : String(err);
+      if (statusEl) statusEl.textContent = `Upload failed: ${msg}`;
+    }
+  }
+
+  private async showBinaryInstallGuide(): Promise<void> {
+    const statusEl = this.backdrop.querySelector<HTMLElement>('[data-xspec-status]');
+    const uploadStatusEl = this.backdrop.querySelector<HTMLElement>('[data-xspec-upload-status]');
+    const copied = await copyTextToClipboard(XSPEC_BINARY_INSTALL_CMD).catch(() => false);
+    const msg = copied
+      ? `XSPEC is a binary package (copied): ${XSPEC_BINARY_INSTALL_CMD}`
+      : `XSPEC is a binary package; install with: ${XSPEC_BINARY_INSTALL_CMD}`;
+    if (statusEl) statusEl.textContent = msg;
+    if (uploadStatusEl && !this.uploadedDataset) uploadStatusEl.textContent = msg;
+    this.options.onNotify?.('XSPEC binary install command', XSPEC_BINARY_INSTALL_CMD);
+  }
+
+  private notifyUpstreamExportOnly(): void {
+    const statusEl = this.backdrop.querySelector<HTMLElement>('[data-xspec-status]');
+    this.clearUpstreamState();
+    const msg = 'No server-side XSPEC/Sherpa worker yet; export xspec_fit.xcm or run_sherpa.py to run locally';
+    if (statusEl) statusEl.textContent = msg;
+    this.options.onNotify?.('Export script for local XSPEC/Sherpa', 'xspec_fit.xcm / run_sherpa.py');
+  }
+
+  private exportCsv(): void {
+    if (!this.lastResult) return;
+    exportToolkitCsv(
+      `xspec_${this.lastResult.preset}_${this.lastResult.instrument}.csv`,
+      [
+        'energy_kev',
+        'd_energy_kev',
+        'arf_cm2',
+        'transmission',
+        'observed_rate',
+        'observed_err',
+        'model_rate',
+        'apec_rate',
+        'powerlaw_rate',
+        'diskbb_rate',
+        'ratio',
+        'ratio_err',
+        'delta_chi',
+      ],
+      this.lastResult.spectrum.map((b) => [
+        b.energy_kev,
+        b.d_energy_kev,
+        b.arf_cm2,
+        b.transmission,
+        b.observed_rate,
+        b.observed_err,
+        b.model_rate,
+        b.apec_rate,
+        b.powerlaw_rate,
+        b.diskbb_rate,
+        b.ratio,
+        b.ratio_err,
+        b.delta_chi,
+      ]),
+    );
+    this.options.onNotify?.('Exported XSPEC CSV', `${this.lastResult.preset}.csv`);
+  }
+
+  private exportJson(): void {
+    if (!this.lastResult) return;
+    const prov = this.currentProvenance();
+    exportToolkitJson(
+      `xspec_${this.lastResult.preset}_${this.lastResult.instrument}.json`,
+      {
+        toolkit: 'xspec',
+        engine_mode: prov.mode,
+        engine_label: prov.badgeText,
+        env_group: null,
+        upstream_version: this.bridgeStatus?.sherpa_version ?? null,
+        uploaded_file: this.uploadedDataset?.filename ?? null,
+        uploaded_rows: this.uploadedDataset?.rowCount ?? 0,
+      },
+      {
+        preset: this.preset,
+        instrument: this.instrument,
+        statistic: this.statistic,
+        exposure_ks: this.exposureKs,
+        params: this.params,
+      },
+      {
+        analytical_preview: this.lastResult,
+        upstream: this.upstreamResult,
+      },
+    );
+    this.options.onNotify?.('Exported XSPEC JSON', `${this.lastResult.preset}.json`);
+  }
+
   private async fetchBridgeStatus(): Promise<void> {
     const badge = this.backdrop.querySelector<HTMLElement>('[data-xspec-engine]');
     if (!badge) return;
@@ -862,17 +1225,10 @@ export class XspecToolkitModal {
       const status = (await resp.json()) as XspecBridgeStatus;
       if (controller.signal.aborted || !this.openState) return;
       this.bridgeChecked = true;
-      if (status.xspec_available && status.sherpa_available) {
-        setDetectedOnlyBadge(badge, 'XSPEC, Sherpa');
-      } else if (status.xspec_available) {
-        setDetectedOnlyBadge(badge, 'XSPEC');
-      } else if (status.sherpa_available) {
-        setDetectedOnlyBadge(badge, `Sherpa ${status.sherpa_version ?? ''}`);
-      } else {
-        badge.textContent = 'Engine: Native Rust (script export ready)';
-      }
+      this.bridgeStatus = status;
+      this.renderEngineBadge();
     } catch {
-      // Keep default Native Rust badge if status endpoint is aborted or unreachable
+      this.renderEngineBadge();
     } finally {
       if (this.bridgeAbortController === controller) {
         this.bridgeAbortController = null;
@@ -881,6 +1237,9 @@ export class XspecToolkitModal {
   }
 
   private async runModel(runFit: boolean): Promise<void> {
+    this.upstreamResult = null;
+    this.activeEngineMode = 'analytical_preview';
+    this.renderEngineBadge();
     this.runAbortController?.abort();
     const controller = new AbortController();
     this.runAbortController = controller;
@@ -899,10 +1258,13 @@ export class XspecToolkitModal {
           instrument: this.instrument,
           statistic: this.statistic,
           exposure_ks: this.exposureKs,
-          num_bins: 140,
+          num_bins: this.observedCountsPerSKev ? this.observedCountsPerSKev.length : 140,
           noise_seed: 42,
           run_fit: runFit,
           params: this.params,
+          ...(this.observedCountsPerSKev
+            ? { observed_counts_per_s_kev: this.observedCountsPerSKev }
+            : {}),
         }),
       });
       if (gen !== this.requestGen || controller.signal.aborted || !this.openState) return;
@@ -941,6 +1303,16 @@ export class XspecToolkitModal {
     const s = res.fit_stats;
     const f = res.fluxes;
     const p = res.fitted_params;
+    const primaryParamLabel = p.apec_norm > 0 && p.pl_norm <= 0 && p.diskbb_norm <= 0
+      ? 'Fitted kT / N<sub>H</sub> (keV / 10<sup>22</sup>)'
+      : p.diskbb_norm > 0 && p.apec_norm <= 0
+        ? 'Fitted T<sub>in</sub> / N<sub>H</sub> (keV / 10<sup>22</sup>)'
+        : 'Fitted &Gamma; / N<sub>H</sub> (10<sup>22</sup> cm<sup>&minus;2</sup>)';
+    const primaryParamVal = p.apec_norm > 0 && p.pl_norm <= 0 && p.diskbb_norm <= 0
+      ? `${escapeHtml(safeFixed(p.apec_kt_kev, 2))} / ${escapeHtml(safeFixed(p.nh_1e22, 2))}`
+      : p.diskbb_norm > 0 && p.apec_norm <= 0
+        ? `${escapeHtml(safeFixed(p.diskbb_tin_kev, 2))} / ${escapeHtml(safeFixed(p.nh_1e22, 2))}`
+        : `${escapeHtml(safeFixed(p.pl_gamma, 2))} / ${escapeHtml(safeFixed(p.nh_1e22, 2))}`;
     row.innerHTML = `
       <div class="xspec-kpi">
         <div class="xspec-kpi-label">C-stat / dof</div>
@@ -959,8 +1331,8 @@ export class XspecToolkitModal {
         <div class="xspec-kpi-val">${escapeHtml(safeExp(f.unabsorbed_2_10_cgs, 2))}</div>
       </div>
       <div class="xspec-kpi">
-        <div class="xspec-kpi-label">Fitted &Gamma; / N<sub>H</sub> (10<sup>22</sup> cm<sup>&minus;2</sup>)</div>
-        <div class="xspec-kpi-val">${escapeHtml(safeFixed(p.pl_gamma, 2))} / ${escapeHtml(safeFixed(p.nh_1e22, 2))}</div>
+        <div class="xspec-kpi-label">${primaryParamLabel}</div>
+        <div class="xspec-kpi-val">${primaryParamVal}</div>
       </div>
     `;
   }
@@ -1151,7 +1523,7 @@ export class XspecToolkitModal {
     drawCurve((b) => b.diskbb_rate, colors.disk, 1.3, [3, 3]);
     drawCurve((b) => b.model_rate, colors.model, 2.1, []);
 
-    // Residual ratio points (bottom panel)
+    // Residual ratio points (bottom panel) with out-of-range triangle markers
     ctx.strokeStyle = colors.model;
     ctx.fillStyle = colors.model;
     ctx.lineWidth = 1;
@@ -1165,7 +1537,25 @@ export class XspecToolkitModal {
       ctx.moveTo(x, yHi);
       ctx.lineTo(x, yLo);
       ctx.stroke();
-      ctx.fillRect(x - 1.5, y - 1.5, 3, 3);
+      if (b.ratio > ratioMax) {
+        // Out-of-range high marker (upward triangle at top border)
+        ctx.beginPath();
+        ctx.moveTo(x, botY + 2);
+        ctx.lineTo(x - 3, botY + 7);
+        ctx.lineTo(x + 3, botY + 7);
+        ctx.closePath();
+        ctx.fill();
+      } else if (b.ratio < ratioMin) {
+        // Out-of-range low marker (downward triangle at bottom border)
+        ctx.beginPath();
+        ctx.moveTo(x, botY + botH - 2);
+        ctx.lineTo(x - 3, botY + botH - 7);
+        ctx.lineTo(x + 3, botY + botH - 7);
+        ctx.closePath();
+        ctx.fill();
+      } else {
+        ctx.fillRect(x - 1.5, y - 1.5, 3, 3);
+      }
     }
 
     // Axes & labels (Unicode math, zero raw LaTeX)
@@ -1219,23 +1609,39 @@ export class XspecToolkitModal {
     ctx.fillText('Data / Model', 0, 0);
     ctx.restore();
 
-    // Compact legend (top-right inside spectrum panel)
+    // Compact legend (clamped & wrapped strictly inside [padL + 6, padL + plotW - 6])
+    const fp = this.lastResult.fitted_params;
     const legendItems: Array<[string, string]> = [
+      ['Observed', colors.data],
       ['Total', colors.model],
-      ['apec', colors.apec],
-      ['powerlaw', colors.pl],
-      ['diskbb', colors.disk],
     ];
+    if (fp.apec_norm > 0) legendItems.push(['apec', colors.apec]);
+    if (fp.pl_norm > 0) legendItems.push(['powerlaw', colors.pl]);
+    if (fp.diskbb_norm > 0) legendItems.push(['diskbb', colors.disk]);
+
     ctx.font = `11px ${UI_SANS}`;
     ctx.textAlign = 'left';
-    let lx = padL + plotW - 235;
-    const ly = padT + 14;
-    for (const [label, col] of legendItems) {
+    const itemWidths = legendItems.map(([label]) => {
+      const tw = typeof ctx.measureText === 'function' ? ctx.measureText(label).width : label.length * 6.5;
+      return Math.ceil(14 + tw + 10);
+    });
+    const totalW = itemWidths.reduce((a, b) => a + b, 0);
+    const minX = padL + 6;
+    const maxX = padL + plotW - 6;
+    let lx = Math.max(minX, maxX - totalW);
+    let ly = padT + 14;
+    for (let i = 0; i < legendItems.length; i += 1) {
+      const [label, col] = legendItems[i];
+      const iw = itemWidths[i];
+      if (lx > minX && lx + iw > maxX) {
+        lx = minX;
+        ly += 14;
+      }
       ctx.fillStyle = col;
       ctx.fillRect(lx, ly - 7, 10, 3);
       ctx.fillStyle = colors.text;
       ctx.fillText(label, lx + 14, ly);
-      lx += 58;
+      lx += iw;
     }
   }
 }

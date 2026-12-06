@@ -43,14 +43,34 @@ pub const UPSTREAM_EXEC_BACKENDS: &[&str] = &[
     "linetools",
     "rbcodes",
     "msaexp",
+    "grizli",
     "ppxf",
     "lenstronomy",
+    "phoebe",
+    "rebound",
     "cloudy",
     "pyneb",
+    "powderday",
+    "radmc3d",
+    "radex",
+    "rockstar",
     "agama",
     "gala",
     "galpy",
     "colossus",
+    "halox",
+    "halotools",
+    "halomod",
+    "pyigm",
+    "camb-class",
+    "cigale",
+    "galfit",
+    "eazy-sextractor",
+    "sep",
+    "swift",
+    "enzo-grackle",
+    "smart",
+    "gizmo-fire",
     "emcee",
     "dynesty",
     "astropy",
@@ -93,9 +113,12 @@ pub const KNOWN_BACKEND_IDS: &[&str] = &[
     "galapy",
     "powderday",
     "skirt",
+    "radmc3d",
     "radex",
     "galfit",
+    "statmorph",
     "eazy-sextractor",
+    "sep",
     "mesa",
     "phoebe",
     "agama",
@@ -109,6 +132,7 @@ pub const KNOWN_BACKEND_IDS: &[&str] = &[
     "colossus",
     "camb-class",
     "halotools",
+    "halomod",
     "rebound",
     "smart",
     "thor",
@@ -119,6 +143,7 @@ pub const KNOWN_BACKEND_IDS: &[&str] = &[
     "pynbody-tangos",
     "ramses",
     "rockstar",
+    "ytree",
     "swift",
     "emcee",
     "dynesty",
@@ -403,20 +428,28 @@ pub fn is_known_backend_id(id: &str) -> bool {
 }
 
 /// Pure helper for resolving the active Python executable from environment variables.
-pub fn resolve_python_from_env(
+/// Precedence: `CGS_PYTHON` -> `CGS_PYTHON_ENV` -> `VIRTUAL_ENV` -> `CONDA_PREFIX` -> `"python3"`.
+pub fn resolve_python_from_env_full(
     cgs_python: Option<&str>,
+    cgs_python_env: Option<&str>,
     virtual_env: Option<&str>,
     conda_prefix: Option<&str>,
 ) -> String {
     if let Some(py) = cgs_python.map(str::trim).filter(|s| !s.is_empty()) {
         return py.to_string();
     }
-    for env_root in [virtual_env, conda_prefix].into_iter().flatten() {
+    for env_root in [cgs_python_env, virtual_env, conda_prefix]
+        .into_iter()
+        .flatten()
+    {
         let trimmed = env_root.trim();
         if trimmed.is_empty() {
             continue;
         }
         let base = Path::new(trimmed);
+        if base.is_file() {
+            return base.to_string_lossy().into_owned();
+        }
         for rel in ["bin/python3", "bin/python", "Scripts/python.exe"] {
             let candidate = base.join(rel);
             if candidate.is_file() {
@@ -427,11 +460,26 @@ pub fn resolve_python_from_env(
     "python3".to_string()
 }
 
+/// Pure helper for resolving the active Python executable from environment variables.
+pub fn resolve_python_from_env(
+    cgs_python: Option<&str>,
+    virtual_env: Option<&str>,
+    conda_prefix: Option<&str>,
+) -> String {
+    resolve_python_from_env_full(cgs_python, None, virtual_env, conda_prefix)
+}
+
 pub fn resolve_python_executable() -> String {
     let cgs_py = std::env::var("CGS_PYTHON").ok();
+    let cgs_py_env = std::env::var("CGS_PYTHON_ENV").ok();
     let venv = std::env::var("VIRTUAL_ENV").ok();
     let conda = std::env::var("CONDA_PREFIX").ok();
-    resolve_python_from_env(cgs_py.as_deref(), venv.as_deref(), conda.as_deref())
+    resolve_python_from_env_full(
+        cgs_py.as_deref(),
+        cgs_py_env.as_deref(),
+        venv.as_deref(),
+        conda.as_deref(),
+    )
 }
 
 fn materialize_embedded_probe(cache_dir: &Path) -> Option<PathBuf> {
@@ -490,7 +538,8 @@ fn canonical_import_name(id: &str) -> &'static str {
         "prospector" => "prospect",
         "cigale" => "pcigale",
         "skirt" => "pts",
-        "radex" => "spectralradex",
+        "radmc3d" => "radmc3dPy",
+        "radex" => "pythonradex",
         "eazy-sextractor" => "eazy",
         "mesa" => "mesa_reader",
         "camb-class" => "camb",
@@ -513,13 +562,12 @@ fn canonical_pip_package(id: &str) -> &'static str {
         "cigale" => "pcigale",
         "galapy" => "galapy-fit",
         "skirt" => "skirt-pts",
-        "radex" => "spectralradex",
+        "radmc3d" => "radmc3dPy",
+        "radex" => "pythonradex",
         "eazy-sextractor" => "eazy",
         "mesa" => "mesa_reader",
         "xspec" => "pyxspec",
         "camb-class" => "camb",
-        "smart" => "smart-astro",
-        "thor" => "thor-orbit",
         "arepo-sublink" => "illustris_python",
         "athena" => "athena-read",
         "enzo-grackle" => "pygrackle",
@@ -591,28 +639,110 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
             } else {
                 pip_override.to_string()
             };
+            let is_binary = matches!(
+                *id,
+                "cloudy"
+                    | "vpfit"
+                    | "skirt"
+                    | "radmc3d"
+                    | "galfit"
+                    | "xspec"
+                    | "rockstar"
+                    | "rascas"
+                    | "thor"
+            );
+            let binary_name = if is_binary { Some((*id).to_string()) } else { None };
+            let resolved_pip = if *id == "cloudy" { String::new() } else { pip_package.clone() };
+            let (install_cmd, upgrade_cmd, mamba_cmd) = match *id {
+                "cloudy" => (
+                    "mamba install -c conda-forge cloudy".to_string(),
+                    "mamba update -c conda-forge cloudy".to_string(),
+                    "mamba install -c conda-forge cloudy".to_string(),
+                ),
+                "rockstar" => (
+                    "mamba install -c conda-forge rockstar".to_string(),
+                    "mamba update -c conda-forge rockstar".to_string(),
+                    "mamba install -c conda-forge rockstar".to_string(),
+                ),
+                "vpfit" => (
+                    "No conda/pip package: build VPFIT v12+ from source (https://people.ast.cam.ac.uk/~rfc/vpfit.html)".to_string(),
+                    "No conda/pip package: build VPFIT v12+ from source (https://people.ast.cam.ac.uk/~rfc/vpfit.html)".to_string(),
+                    format!("mamba install -c conda-forge {pip_package}"),
+                ),
+                "powderday" => (
+                    "pip install git+https://github.com/dnarayanan/powderday.git fsps hyperion"
+                        .to_string(),
+                    "pip install --upgrade git+https://github.com/dnarayanan/powderday.git fsps hyperion"
+                        .to_string(),
+                    "pip install git+https://github.com/dnarayanan/powderday.git fsps hyperion"
+                        .to_string(),
+                ),
+                "skirt" => (
+                    "mamba install -c conda-forge skirt".to_string(),
+                    "mamba update -c conda-forge skirt".to_string(),
+                    "mamba install -c conda-forge skirt".to_string(),
+                ),
+                "radmc3d" => (
+                    "mamba install -c conda-forge radmc3d".to_string(),
+                    "mamba update -c conda-forge radmc3d".to_string(),
+                    "mamba install -c conda-forge radmc3d".to_string(),
+                ),
+                "rascas" => (
+                    "No pip package: build RASCAS from source".to_string(),
+                    format!("pip install --upgrade {pip_package}"),
+                    format!("mamba install -c conda-forge {pip_package}"),
+                ),
+                "halotools" | "halomod" => (
+                    "pip install halotools halomod".to_string(),
+                    "pip install --upgrade halotools halomod".to_string(),
+                    format!("mamba install -c conda-forge {pip_package}"),
+                ),
+                "thor" => (
+                    "No pip package: build THOR from source (https://github.com/cbyrohl/thor)"
+                        .to_string(),
+                    "No pip package: build THOR from source (https://github.com/cbyrohl/thor)"
+                        .to_string(),
+                    "No pip package: build THOR from source (https://github.com/cbyrohl/thor)"
+                        .to_string(),
+                ),
+                "smart" => (
+                    "No pip package: install SMART from https://github.com/ch-var/SMART (not distributed on PyPI)".to_string(),
+                    "No pip package: update SMART from https://github.com/ch-var/SMART".to_string(),
+                    "No pip package: install SMART from https://github.com/ch-var/SMART".to_string(),
+                ),
+                _ if is_binary => (
+                    format!("mamba install -c conda-forge {pip_package}"),
+                    format!("mamba update -c conda-forge {pip_package}"),
+                    format!("mamba install -c conda-forge {pip_package}"),
+                ),
+                _ => (
+                    format!("pip install {pip_package}"),
+                    format!("pip install --upgrade {pip_package}"),
+                    format!("mamba install -c conda-forge {pip_package}"),
+                ),
+            };
             BackendPackageStatus {
                 id: (*id).to_string(),
                 toolkit_id: match *id {
                     "yt" | "trident" => "trident-yt".to_string(),
                     "gala" | "galpy" => "galpy-gala".to_string(),
                     "emcee" | "dynesty" => "emcee-dynesty".to_string(),
+                    "halomod" => "halotools".to_string(),
+                    "ytree" => "rockstar".to_string(),
+                    "radmc3d" => "skirt".to_string(),
                     "astropy" | "scipy" => "core".to_string(),
                     other => other.to_string(),
                 },
                 name: (*id).to_string(),
                 category: "Astrophysics".to_string(),
-                kind: if matches!(
-                    *id,
-                    "cloudy" | "vpfit" | "skirt" | "galfit" | "xspec" | "rockstar"
-                ) {
+                kind: if is_binary {
                     "binary".to_string()
                 } else {
                     "python".to_string()
                 },
                 import_name,
-                pip_package: pip_package.clone(),
-                binary_name: None,
+                pip_package: resolved_pip,
+                binary_name,
                 binary_path: None,
                 installed: false,
                 version: None,
@@ -622,9 +752,9 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
                 effective_mode: "preview".to_string(),
                 engine: "builtin_rust".to_string(),
                 upstream_exec: false,
-                install_cmd: format!("pip install {pip_package}"),
-                upgrade_cmd: format!("pip install --upgrade {pip_package}"),
-                mamba_cmd: format!("mamba install -c conda-forge {pip_package}"),
+                install_cmd,
+                upgrade_cmd,
+                mamba_cmd,
                 env_group: None,
             }
         })
@@ -647,14 +777,10 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
     }
 }
 
-/// Env group a catalog row is probed in. The samplers stay on the server's interpreter: SED
-/// workbench runs use them from there (or from their engine's env), so their row and its pip
-/// install keep describing that interpreter.
+/// Env group a catalog row is probed in, matching `envs::group_for_toolkit`.
 fn package_group(p: &BackendPackageStatus) -> Option<&'static str> {
-    if matches!(p.id.as_str(), "emcee" | "dynesty") {
-        return None;
-    }
     crate::envs::group_for_toolkit(&p.import_name)
+        .or_else(|| crate::envs::group_for_toolkit(&p.id))
 }
 
 /// Replace `installed`/`version` of the rows in `group` with that group interpreter's probe.
@@ -1106,7 +1232,10 @@ mod tests {
         assert_eq!(r("linetools").env_group.as_deref(), Some("cgm"));
         assert!(!r("trident").installed, "absent from the cgm probe");
         assert_eq!(r("trident").env_group.as_deref(), Some("cgm"));
-        for id in ["emcee", "dynesty", "agama", "galpy"] {
+        for id in ["emcee", "dynesty"] {
+            assert_eq!(r(id).env_group.as_deref(), Some("cgm"), "{id} runs in cgm managed env");
+        }
+        for id in ["agama", "galpy"] {
             assert!(r(id).installed, "{id} keeps the server interpreter's answer");
             assert_eq!(r(id).env_group, None, "{id}");
         }
@@ -1436,8 +1565,10 @@ mod tests {
     fn fallback_status_matches_canonical_imports_and_engine_provenance() {
         let fb = fallback_status("python3", "probe unavailable".to_string());
         assert_eq!(fb.toolkit_count, 46);
-        assert_eq!(fb.total_packages, 51);
+        assert_eq!(fb.total_packages, fb.packages.len());
+        assert!(fb.total_packages >= 53);
         assert!(is_known_backend_id("yt-workbench"));
+        assert!(is_known_backend_id("sep"));
 
         for pkg in &fb.packages {
             assert_eq!(pkg.engine, "builtin_rust");
@@ -1454,6 +1585,10 @@ mod tests {
 
         let swift = fb.packages.iter().find(|p| p.id == "swift").unwrap();
         assert_eq!(swift.import_name, "swiftsimio");
+
+        let radex = fb.packages.iter().find(|p| p.id == "radex").unwrap();
+        assert_eq!(radex.import_name, "pythonradex");
+        assert_eq!(radex.pip_package, "pythonradex");
 
         // Verify engine provenance flips cleanly with apply_modes_overlay
         let mut resp = fb;
@@ -1554,5 +1689,74 @@ mod tests {
             state.backends.mode_for("yt-workbench"),
             BackendExecutionMode::Preview
         );
+    }
+
+    #[test]
+    fn r13_resolve_python_from_env_full_honors_cgs_python_env_and_trims_whitespace() {
+        let dir_env = crate::test_temp::unique_test_dir("cgs_r13_py_env");
+        let dir_venv = crate::test_temp::unique_test_dir("cgs_r13_venv");
+        let dir_conda = crate::test_temp::unique_test_dir("cgs_r13_conda");
+        for d in [&dir_env, &dir_venv, &dir_conda] {
+            std::fs::create_dir_all(d.join("bin")).unwrap();
+            std::fs::write(d.join("bin/python3"), "#!/bin/sh\n").unwrap();
+        }
+        let s_env = dir_env.to_string_lossy().into_owned();
+        let s_venv = dir_venv.to_string_lossy().into_owned();
+        let s_conda = dir_conda.to_string_lossy().into_owned();
+
+        // Whitespace-only CGS_PYTHON falls through to CGS_PYTHON_ENV
+        assert_eq!(
+            resolve_python_from_env_full(Some("   "), Some(&s_env), Some(&s_venv), Some(&s_conda)),
+            dir_env.join("bin/python3").to_string_lossy()
+        );
+        // CGS_PYTHON_ENV omitted -> VIRTUAL_ENV beats CONDA_PREFIX
+        assert_eq!(
+            resolve_python_from_env_full(None, Some("  "), Some(&s_venv), Some(&s_conda)),
+            dir_venv.join("bin/python3").to_string_lossy()
+        );
+        // Only CONDA_PREFIX set
+        assert_eq!(
+            resolve_python_from_env_full(None, None, None, Some(&s_conda)),
+            dir_conda.join("bin/python3").to_string_lossy()
+        );
+        let _ = std::fs::remove_dir_all(&dir_env);
+        let _ = std::fs::remove_dir_all(&dir_venv);
+        let _ = std::fs::remove_dir_all(&dir_conda);
+    }
+
+    #[test]
+    fn r13_package_group_maps_emcee_dynesty_to_cgm_and_upstream_exec_synced() {
+        for id in ["rebound", "grizli", "halotools", "pyigm", "camb-class", "cigale"] {
+            assert!(
+                UPSTREAM_EXEC_BACKENDS.contains(&id),
+                "{id} should be in UPSTREAM_EXEC_BACKENDS"
+            );
+        }
+        let fb = fallback_status("python3", "offline".to_string());
+        for sampler in ["emcee", "dynesty"] {
+            let pkg = fb
+                .packages
+                .iter()
+                .find(|p| p.id == sampler)
+                .unwrap_or_else(|| panic!("{sampler} missing from catalog"));
+            assert_eq!(package_group(pkg), Some("cgm"));
+        }
+    }
+
+    #[test]
+    fn r27_thor_fallback_status_is_binary_without_thor_orbit() {
+        let fb = fallback_status("python3", "offline".to_string());
+        let thor = fb
+            .packages
+            .iter()
+            .find(|p| p.id == "thor")
+            .expect("thor missing from fallback catalog");
+        assert_eq!(thor.kind, "binary");
+        assert_eq!(thor.pip_package, "thor");
+        assert_eq!(thor.binary_name.as_deref(), Some("thor"));
+        assert!(!thor.install_cmd.contains("thor-orbit"));
+        assert!(!thor.upgrade_cmd.contains("thor-orbit"));
+        assert!(!thor.mamba_cmd.contains("thor-orbit"));
+        assert!(thor.install_cmd.contains("cbyrohl/thor"));
     }
 }

@@ -11,6 +11,8 @@ import array
 import base64
 import collections
 import hashlib
+import http.client
+import importlib
 import json
 import math
 import numbers
@@ -24,7 +26,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Callable, Iterable, Mapping, Sequence, cast
 
 from .jupyter import (
     CgsResponse,  # noqa: F401  (re-exported for `from cgs_client.client import CgsResponse`)
@@ -34,8 +36,9 @@ from .jupyter import (
     wrap_response,
 )
 
+_np: Any = None
 try:
-    import numpy as _np  # type: ignore[import-not-found]
+    _np = importlib.import_module("numpy")
 except ImportError:  # pragma: no cover
     _np = None
 
@@ -231,6 +234,23 @@ def _validate_finite_float(
     return fval
 
 
+def _validate_int(
+    value: Any,
+    name: str,
+    *,
+    min_val: int | None = None,
+    max_val: int | None = None,
+) -> int:
+    if isinstance(value, bool) or not isinstance(value, numbers.Integral):
+        raise ValueError(f"{name} must be an integer, got {value!r}")
+    ival = int(value)
+    if min_val is not None and ival < min_val:
+        raise ValueError(f"{name} must be >= {min_val}, got {ival}")
+    if max_val is not None and ival > max_val:
+        raise ValueError(f"{name} must be <= {max_val}, got {ival}")
+    return ival
+
+
 def _validate_positive_int(
     value: Any,
     name: str,
@@ -239,12 +259,7 @@ def _validate_positive_int(
 ) -> int:
     if isinstance(value, bool) or not isinstance(value, numbers.Integral):
         raise ValueError(f"{name} must be a positive integer, got {value!r}")
-    ival = int(value)
-    if ival < 1:
-        raise ValueError(f"{name} must be >= 1, got {ival}")
-    if max_val is not None and ival > max_val:
-        raise ValueError(f"{name} must be <= {max_val}, got {ival}")
-    return ival
+    return _validate_int(value, name, min_val=1, max_val=max_val)
 
 
 def _validate_vec3(value: Sequence[float], name: str) -> list[float]:
@@ -271,7 +286,7 @@ def validate_base_url(raw_url: str) -> str:
     """Validate that a HaloSight URL uses http:// or https:// with a clean host/path."""
     if not isinstance(raw_url, str):
         raise ValueError(f"Invalid CGS_URL {raw_url!r}: expected a string")
-    if "\r" in raw_url or "\n" in raw_url or any(ord(ch) < 32 for ch in raw_url):
+    if "\r" in raw_url or "\n" in raw_url or any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_url):
         raise ValueError(f"Invalid CGS_URL {raw_url!r}: control characters are not permitted")
     cleaned = raw_url.strip()
     parsed = urllib.parse.urlsplit(cleaned)
@@ -283,6 +298,12 @@ def validate_base_url(raw_url: str) -> str:
         raise ValueError("Invalid CGS_URL: embedded credentials are not permitted")
     if parsed.query or parsed.fragment:
         raise ValueError("Invalid CGS_URL: query strings and fragments are not permitted in base URL")
+    try:
+        port = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Invalid CGS_URL '{raw_url}': invalid port ({exc})") from exc
+    if port is not None and port < 1:
+        raise ValueError(f"Invalid CGS_URL '{raw_url}': port must be between 1 and 65535")
     return cleaned.rstrip("/")
 
 
@@ -298,7 +319,7 @@ def validate_toolkit_id(toolkit_id: str) -> str:
 class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
     """Block cross-origin or scheme-changing redirects to prevent Bearer token leaks."""
 
-    def redirect_request(  # type: ignore[override]
+    def redirect_request(
         self,
         req: urllib.request.Request,
         fp: Any,
@@ -310,9 +331,18 @@ class _SameOriginRedirectHandler(urllib.request.HTTPRedirectHandler):
         resolved = urllib.parse.urljoin(req.full_url, newurl)
         orig = urllib.parse.urlsplit(req.full_url)
         dest = urllib.parse.urlsplit(resolved)
-        orig_port = orig.port or (443 if orig.scheme.lower() == "https" else 80)
-        dest_port = dest.port or (443 if dest.scheme.lower() == "https" else 80)
-        if dest.scheme.lower() not in ("http", "https") or (
+        try:
+            orig_port = orig.port if orig.port is not None else (443 if orig.scheme.lower() == "https" else 80)
+            dest_port = dest.port if dest.port is not None else (443 if dest.scheme.lower() == "https" else 80)
+        except ValueError as exc:
+            raise urllib.error.HTTPError(
+                req.full_url,
+                code,
+                f"Blocked invalid redirect URL {resolved}: {exc}",
+                headers,
+                fp,
+            ) from exc
+        if dest_port < 1 or dest.scheme.lower() not in ("http", "https") or (
             dest.scheme.lower(),
             (dest.hostname or "").lower(),
             dest_port,
@@ -343,7 +373,7 @@ class CgsError(RuntimeError):
 
 def _read_bounded(stream: Any, max_bytes: int = MAX_RESPONSE_BYTES) -> bytes:
     """Read at most `max_bytes` from an HTTP response stream."""
-    data = stream.read(max_bytes + 1)
+    data = bytes(stream.read(max_bytes + 1))
     if len(data) > max_bytes:
         raise CgsError(0, f"HTTP response exceeded {max_bytes} byte limit")
     return data
@@ -592,13 +622,21 @@ def _encode_f32_le_b64(values: Sequence[float] | Any) -> tuple[str, tuple[int, i
         return base64.b64encode(arr.tobytes()).decode("ascii"), (nx, ny, nz)
 
     # Pure-Python 3D nested list/tuple fallback (zero NumPy required)
+    if isinstance(values, (str, bytes)) or not isinstance(values, Sequence):
+        raise ValueError("Expected 3D sequence for volume")
     nx = len(values)
     if nx == 0:
         raise ValueError("3D volume cannot be empty")
-    ny = len(values[0])
+    first_plane = values[0]
+    if isinstance(first_plane, (str, bytes)) or not isinstance(first_plane, Sequence):
+        raise ValueError("Expected 3D sequence for volume")
+    ny = len(first_plane)
     if ny == 0:
         raise ValueError("3D volume cannot be empty")
-    nz = len(values[0][0])
+    first_row = first_plane[0]
+    if isinstance(first_row, (str, bytes)) or not isinstance(first_row, Sequence):
+        raise ValueError("Expected 3D sequence for volume")
+    nz = len(first_row)
     if nz == 0:
         raise ValueError("3D volume cannot be empty")
     if nx * ny * nz > MAX_VOLUME_VOXELS:
@@ -608,10 +646,10 @@ def _encode_f32_le_b64(values: Sequence[float] | Any) -> tuple[str, tuple[int, i
 
     flat = array.array("f")
     for plane in values:
-        if len(plane) != ny:
+        if isinstance(plane, (str, bytes)) or not isinstance(plane, Sequence) or len(plane) != ny:
             raise ValueError("Ragged 3D volume along axis 1")
         for row in plane:
-            if len(row) != nz:
+            if isinstance(row, (str, bytes)) or not isinstance(row, Sequence) or len(row) != nz:
                 raise ValueError("Ragged 3D volume along axis 2")
             for v in row:
                 fv = _validate_finite_float(v, "volume voxel")
@@ -622,7 +660,10 @@ def _encode_f32_le_b64(values: Sequence[float] | Any) -> tuple[str, tuple[int, i
 
 
 def _decode_f32_le_b64(b64_str: str, shape: tuple[int, int] | None = None, as_numpy: bool = True) -> Any:
-    raw = base64.b64decode(b64_str)
+    try:
+        raw = base64.b64decode(b64_str, validate=True)
+    except (ValueError, TypeError) as exc:
+        raise ValueError(f"Invalid base64 float32 buffer: {exc}") from exc
     if len(raw) > MAX_WS_FRAME_BYTES:
         raise ValueError(
             f"Decoded float32 buffer length {len(raw)} exceeds {MAX_WS_FRAME_BYTES} byte limit"
@@ -640,7 +681,11 @@ def _decode_f32_le_b64(b64_str: str, shape: tuple[int, int] | None = None, as_nu
     vals.frombytes(raw)
     if sys.byteorder != "little":
         vals.byteswap()
-    return list(vals)
+    flat = list(vals)
+    if shape is not None and shape[0] > 0 and shape[1] > 0 and len(flat) == shape[0] * shape[1]:
+        cols = shape[1]
+        return [flat[i * cols : (i + 1) * cols] for i in range(shape[0])]
+    return flat
 
 
 class CgsClient:
@@ -651,6 +696,7 @@ class CgsClient:
         base_url: str | None = None,
         *,
         token: str | None = None,
+        live_token: str | None = None,
         timeout: float = 30.0,
         ssl_context: ssl.SSLContext | None = None,
         ca_bundle: str | os.PathLike[str] | None = None,
@@ -663,6 +709,19 @@ class CgsClient:
             resolved_token: str | None = token or None
         else:
             resolved_token = os.environ.get("CGS_AUTH_TOKEN") or os.environ.get("CGS_LIVE_TOKEN") or None
+        if live_token is not None:
+            resolved_live_token: str | None = live_token or None
+        elif token is not None:
+            resolved_live_token = resolved_token
+        else:
+            resolved_live_token = (
+                os.environ.get("CGS_LIVE_TOKEN") or os.environ.get("CGS_AUTH_TOKEN") or None
+            )
+        self.live_token = (
+            _validate_no_crlf(resolved_live_token, "live_token")
+            if resolved_live_token is not None
+            else None
+        )
         self.token: str | None = _validate_no_crlf(resolved_token, "token") if resolved_token is not None else None
         self.timeout = _validate_timeout(timeout, "timeout")
         if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 0:
@@ -736,15 +795,25 @@ class CgsClient:
         resolved_status = status if status is not None else ("connected" if self._ws is not None else "ready")
         auth_ticket: str | None = None
         auth_redeem_path = "/auth/embed"
+        ticket_refresher: Callable[[], str | None] | None = None
         if self.token and authenticate:
-            ticket_resp = self.create_embed_ticket()
-            if isinstance(ticket_resp, Mapping):
-                raw_ticket = ticket_resp.get("ticket")
-                if isinstance(raw_ticket, str) and raw_ticket.strip():
-                    auth_ticket = raw_ticket.strip()
-                raw_redeem = ticket_resp.get("redeem_path")
-                if isinstance(raw_redeem, str) and raw_redeem.strip():
-                    auth_redeem_path = raw_redeem.strip()
+            def _mint_ticket() -> tuple[str | None, str | None]:
+                resp = self.create_embed_ticket()
+                if not isinstance(resp, Mapping):
+                    return None, None
+                raw_t = resp.get("ticket")
+                t_val = raw_t.strip() if isinstance(raw_t, str) and raw_t.strip() else None
+                raw_r = resp.get("redeem_path")
+                r_val = raw_r.strip() if isinstance(raw_r, str) and raw_r.strip() else None
+                return t_val, r_val
+
+            auth_ticket, minted_redeem = _mint_ticket()
+            if minted_redeem is not None:
+                auth_redeem_path = minted_redeem
+            def _refresh_ticket() -> str | None:
+                return _mint_ticket()[0]
+
+            ticket_refresher = _refresh_ticket
         return embed_workbench(
             self.base_url,
             workspace=workspace,
@@ -758,6 +827,7 @@ class CgsClient:
             extra_params=extra_params,
             auth_ticket=auth_ticket,
             auth_redeem_path=auth_redeem_path,
+            _ticket_refresher=ticket_refresher,
         )
 
     def _ws_url(self) -> str:
@@ -769,13 +839,14 @@ class CgsClient:
         base_path = parsed.path.rstrip("/")
         return f"{scheme}://{host_fmt}{port}{base_path}/ws/live"
 
-    def _request_json(
+    def _execute_request(
         self,
         method: str,
         path: str,
-        body: dict[str, Any] | None = None,
-        query: dict[str, Any] | None = None,
-        binary: bool = False,
+        body: dict[str, Any] | None,
+        query: dict[str, Any] | None,
+        headers: dict[str, str],
+        response_handler: Callable[[Any, str], Any],
     ) -> Any:
         url = f"{self.base_url}{path}"
         if query:
@@ -783,31 +854,22 @@ class CgsClient:
             if clean_q:
                 url = f"{url}?{urllib.parse.urlencode(clean_q)}"
 
-        headers = {"Accept": _BINARY_ACCEPT if binary else "application/json"}
+        req_headers = dict(headers)
         data: bytes | None = None
         if body is not None:
-            headers["Content-Type"] = "application/json"
+            req_headers["Content-Type"] = "application/json"
             data = _json_dumps_strict(body).encode("utf-8")
         if self.token:
             _validate_no_crlf(self.token, "token")
-            headers["Authorization"] = f"Bearer {self.token}"
+            req_headers["Authorization"] = f"Bearer {self.token}"
 
-        can_retry = _is_retryable_request(method, headers)
+        can_retry = _is_retryable_request(method, req_headers)
         attempt = 0
         while True:
-            req = urllib.request.Request(url, data=data, headers=headers, method=method)
+            req = urllib.request.Request(url, data=data, headers=req_headers, method=method)
             try:
                 with self._opener.open(req, timeout=self.timeout) as resp:
-                    raw = _read_bounded(resp, MAX_RESPONSE_BYTES)
-                    if binary and raw and _content_type(resp) == BINARY_MIME:
-                        parsed = decode_binary_payload(raw)
-                    else:
-                        parsed = (
-                            json.loads(raw.decode("utf-8"), parse_constant=_reject_non_finite_json_constant)
-                            if raw
-                            else {}
-                        )
-                    return wrap_response(parsed, endpoint=path)
+                    return response_handler(resp, url)
             except urllib.error.HTTPError as exc:
                 try:
                     raw_bytes = exc.read(MAX_RESPONSE_BYTES) if exc.fp is not None else b""
@@ -841,7 +903,7 @@ class CgsClient:
                     attempt += 1
                     continue
                 raise CgsError(0, f"Unable to reach HaloSight at {url}: {exc.reason}") from exc
-            except (TimeoutError, OSError) as exc:
+            except (TimeoutError, OSError, http.client.HTTPException) as exc:
                 if can_retry and attempt < self.max_retries:
                     delay = self.retry_backoff_s * (2**attempt)
                     if delay > 0.0:
@@ -849,8 +911,33 @@ class CgsClient:
                     attempt += 1
                     continue
                 raise CgsError(0, f"Transport error reaching HaloSight at {url}: {exc}") from exc
+
+    def _request_json(
+        self,
+        method: str,
+        path: str,
+        body: dict[str, Any] | None = None,
+        query: dict[str, Any] | None = None,
+        binary: bool = False,
+    ) -> dict[str, Any]:
+        headers = {"Accept": _BINARY_ACCEPT if binary else "application/json"}
+
+        def _handle_json(resp: Any, url: str) -> dict[str, Any]:
+            raw = _read_bounded(resp, MAX_RESPONSE_BYTES)
+            try:
+                if binary and raw and _content_type(resp) == BINARY_MIME:
+                    parsed = decode_binary_payload(raw)
+                else:
+                    parsed = (
+                        json.loads(raw.decode("utf-8"), parse_constant=_reject_non_finite_json_constant)
+                        if raw
+                        else {}
+                    )
             except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
                 raise CgsError(0, f"Invalid JSON response from HaloSight at {url}: {exc}") from exc
+            return cast(dict[str, Any], wrap_response(parsed, endpoint=path))
+
+        return cast(dict[str, Any], self._execute_request(method, path, body, query, headers, _handle_json))
 
     def _request_bytes(
         self,
@@ -860,72 +947,17 @@ class CgsClient:
         query: dict[str, Any] | None = None,
         accept: str = "application/octet-stream",
     ) -> bytes:
-        url = f"{self.base_url}{path}"
-        if query:
-            clean_q = _encode_query_params(query)
-            if clean_q:
-                url = f"{url}?{urllib.parse.urlencode(clean_q)}"
-
         headers = {"Accept": accept}
-        data: bytes | None = None
-        if body is not None:
-            headers["Content-Type"] = "application/json"
-            data = _json_dumps_strict(body).encode("utf-8")
-        if self.token:
-            _validate_no_crlf(self.token, "token")
-            headers["Authorization"] = f"Bearer {self.token}"
 
-        can_retry = _is_retryable_request(method, headers)
-        attempt = 0
-        while True:
-            req = urllib.request.Request(url, data=data, headers=headers, method=method)
-            try:
-                with self._opener.open(req, timeout=self.timeout) as resp:
-                    return _read_bounded(resp, MAX_RESPONSE_BYTES)
-            except urllib.error.HTTPError as exc:
-                try:
-                    raw_bytes = exc.read(MAX_RESPONSE_BYTES) if exc.fp is not None else b""
-                finally:
-                    try:
-                        exc.close()
-                    except Exception:  # noqa: BLE001
-                        pass
-                if can_retry and exc.code in _TRANSIENT_HTTP_STATUSES and attempt < self.max_retries:
-                    delay = self.retry_backoff_s * (2**attempt)
-                    if delay > 0.0:
-                        time.sleep(delay)
-                    attempt += 1
-                    continue
-                raw_err = raw_bytes.decode("utf-8", errors="replace")
-                try:
-                    err_payload = json.loads(raw_err, parse_constant=_reject_non_finite_json_constant)
-                    if isinstance(err_payload, dict):
-                        msg = str(err_payload.get("error", raw_err))
-                    else:
-                        msg = raw_err or str(exc.reason)
-                except Exception:  # noqa: BLE001
-                    err_payload = raw_err
-                    msg = raw_err or str(exc.reason)
-                raise CgsError(exc.code, msg, err_payload) from exc
-            except urllib.error.URLError as exc:
-                if can_retry and attempt < self.max_retries:
-                    delay = self.retry_backoff_s * (2**attempt)
-                    if delay > 0.0:
-                        time.sleep(delay)
-                    attempt += 1
-                    continue
-                raise CgsError(0, f"Unable to reach HaloSight at {url}: {exc.reason}") from exc
-            except (TimeoutError, OSError) as exc:
-                if can_retry and attempt < self.max_retries:
-                    delay = self.retry_backoff_s * (2**attempt)
-                    if delay > 0.0:
-                        time.sleep(delay)
-                    attempt += 1
-                    continue
-                raise CgsError(0, f"Transport error reaching HaloSight at {url}: {exc}") from exc
+        def _handle_bytes(resp: Any, _url: str) -> bytes:
+            return _read_bounded(resp, MAX_RESPONSE_BYTES)
 
-    def _rpc(self, method: str, params: dict[str, Any] | None = None) -> Any:
+        return cast(bytes, self._execute_request(method, path, body, query, headers, _handle_bytes))
+
+    def _rpc(self, method: str, params: dict[str, Any] | None = None) -> dict[str, Any]:
         """Send a JSON-RPC 2.0 request over `/ws/live` and return the decoded `result`.
+
+        Transparently reconnects once if a previously open WebSocket was closed while idle.
 
         Raises:
             LiveRpcError: When the server returns a JSON-RPC error object.
@@ -933,62 +965,73 @@ class CgsClient:
             ConnectionError / TimeoutError / OSError: On WebSocket transport failures.
             ValueError / json.JSONDecodeError: On malformed, non-object, or non-finite JSON frames.
         """
-        if self._ws is None:
-            ws = _StdlibWebSocket(
-                self._ws_url(),
-                token=self.token,
-                timeout=self.timeout,
-                ssl_context=self._ssl_context,
-            )
-            ws.connect()
-            self._ws = ws
+        ws_token = self.live_token if self.live_token is not None else self.token
+        for attempt in range(2):
+            reused_socket = self._ws is not None
+            if self._ws is None:
+                ws = _StdlibWebSocket(
+                    self._ws_url(),
+                    token=ws_token,
+                    timeout=self.timeout,
+                    ssl_context=self._ssl_context,
+                )
+                ws.connect()
+                self._ws = ws
 
-        req_id = self._rpc_id
-        self._rpc_id += 1
-        deadline = time.monotonic() + self.timeout
-        skipped_notifications = 0
-        try:
-            self._ws.send_text(
-                _json_dumps_strict(
-                    {
-                        "jsonrpc": "2.0",
-                        "id": req_id,
-                        "method": method,
-                        "params": params or {},
-                    }
-                )
-            )
-            while True:
-                if time.monotonic() >= deadline:
-                    raise TimeoutError(f"JSON-RPC call '{method}' timed out")
-                raw_text = (
-                    self._ws.recv_text(deadline=deadline)
-                    if isinstance(_StdlibWebSocket, type) and isinstance(self._ws, _StdlibWebSocket)
-                    else self._ws.recv_text()
-                )
-                msg = json.loads(raw_text, parse_constant=_reject_non_finite_json_constant)
-                if not isinstance(msg, dict):
-                    raise ValueError("Expected JSON-RPC object frame")
-                if msg.get("id") == req_id:
-                    if "error" in msg and msg["error"] is not None:
-                        err = msg["error"]
-                        raise LiveRpcError(
-                            int(err.get("code", -32000)),
-                            str(err.get("message", "Unknown JSON-RPC error")),
-                            err.get("data"),
-                        )
-                    return wrap_response(msg.get("result"), endpoint=f"rpc:{method}")
-                skipped_notifications += 1
-                if skipped_notifications > MAX_SKIPPED_NOTIFICATIONS:
-                    raise ConnectionError(
-                        f"JSON-RPC call '{method}' exceeded {MAX_SKIPPED_NOTIFICATIONS} skipped notifications"
+            req_id = self._rpc_id
+            self._rpc_id += 1
+            deadline = time.monotonic() + self.timeout
+            skipped_notifications = 0
+            received_any_frame = False
+            try:
+                self._ws.send_text(
+                    _json_dumps_strict(
+                        {
+                            "jsonrpc": "2.0",
+                            "id": req_id,
+                            "method": method,
+                            "params": params or {},
+                        }
                     )
-                self.notifications.append(msg)
-        except LiveRpcError:
-            raise
-        except Exception:
-            self.close()
-            raise
+                )
+                while True:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(f"JSON-RPC call '{method}' timed out")
+                    raw_text = (
+                        self._ws.recv_text(deadline=deadline)
+                        if isinstance(_StdlibWebSocket, type) and isinstance(self._ws, _StdlibWebSocket)
+                        else self._ws.recv_text()
+                    )
+                    received_any_frame = True
+                    msg = json.loads(raw_text, parse_constant=_reject_non_finite_json_constant)
+                    if not isinstance(msg, dict):
+                        raise ValueError("Expected JSON-RPC object frame")
+                    if msg.get("id") == req_id:
+                        if "error" in msg and msg["error"] is not None:
+                            err = msg["error"]
+                            raise LiveRpcError(
+                                int(err.get("code", -32000)),
+                                str(err.get("message", "Unknown JSON-RPC error")),
+                                err.get("data"),
+                            )
+                        return cast(dict[str, Any], wrap_response(msg.get("result"), endpoint=f"rpc:{method}"))
+                    skipped_notifications += 1
+                    if skipped_notifications > MAX_SKIPPED_NOTIFICATIONS:
+                        raise ConnectionError(
+                            f"JSON-RPC call '{method}' exceeded {MAX_SKIPPED_NOTIFICATIONS} skipped notifications"
+                        )
+                    self.notifications.append(msg)
+            except LiveRpcError:
+                raise
+            except (ConnectionError, OSError):
+                self.close()
+                if reused_socket and attempt == 0 and not received_any_frame:
+                    continue
+                raise
+            except Exception:
+                self.close()
+                raise
+        raise ConnectionError(f"JSON-RPC call '{method}' failed after reconnect")
 
     # ── Core REST Methods ──────────────────────────────────────────────────
 
@@ -1048,7 +1091,7 @@ class CgsClient:
             ]
             result["entries"] = filtered
             result["count"] = len(filtered)
-        return wrap_response(result, endpoint="/api/catalogs")
+        return cast(dict[str, Any], wrap_response(result, endpoint="/api/catalogs"))
 
     def load_snapshot(
         self,
@@ -1061,14 +1104,54 @@ class CgsClient:
         if demo is not None:
             payload: dict[str, Any] = {"path_or_preset": demo}
             if max_cells is not None:
-                payload["max_cells"] = int(max_cells)
+                payload["max_cells"] = _validate_positive_int(max_cells, "max_cells")
             return self._request_json("POST", "/api/snapshot/open", payload)
         if path is None:
             raise ValueError("load_snapshot() requires either 'path' or 'demo'")
         payload = {"path": path}
         if max_cells is not None:
-            payload["max_cells"] = int(max_cells)
+            payload["max_cells"] = _validate_positive_int(max_cells, "max_cells")
         return self._request_json("POST", "/api/simulation/open", payload)
+
+    @staticmethod
+    def _build_synthesis_params(
+        *,
+        resolving_power: float | None,
+        snr: float | None,
+        b_turb_kms: float,
+        v_min_kms: float,
+        v_max_kms: float,
+        num_pixels: int,
+        noise_seed: int,
+        run_voigt_fit: bool,
+    ) -> dict[str, Any]:
+        b_turb_val = _validate_finite_float(b_turb_kms, "b_turb_kms", min_val=0.0)
+        rp_val = (
+            _validate_finite_float(resolving_power, "resolving_power", min_val=0.0, exclusive_min=True)
+            if resolving_power is not None
+            else None
+        )
+        snr_val = (
+            _validate_finite_float(snr, "snr", min_val=0.0, exclusive_min=True)
+            if snr is not None
+            else None
+        )
+        v_min_val = _validate_finite_float(v_min_kms, "v_min_kms")
+        v_max_val = _validate_finite_float(v_max_kms, "v_max_kms")
+        if v_max_val <= v_min_val:
+            raise ValueError(f"v_max_kms ({v_max_val}) must be > v_min_kms ({v_min_val})")
+        num_pixels_val = _validate_positive_int(num_pixels, "num_pixels")
+        noise_seed_val = _validate_int(noise_seed, "noise_seed", min_val=0)
+        return {
+            "v_min_kms": v_min_val,
+            "v_max_kms": v_max_val,
+            "num_pixels": num_pixels_val,
+            "b_turb_kms": b_turb_val,
+            "resolving_power": rp_val,
+            "snr": snr_val,
+            "noise_seed": noise_seed_val,
+            "run_voigt_fit": bool(run_voigt_fit),
+        }
 
     def cast_ray(
         self,
@@ -1104,44 +1187,26 @@ class CgsClient:
         if math.sqrt(dir_vec[0] ** 2 + dir_vec[1] ** 2 + dir_vec[2] ** 2) <= 1e-12:
             raise ValueError("direction must be non-zero")
         length_val = _validate_finite_float(length_kpc, "length_kpc", min_val=0.0, exclusive_min=True)
-        b_turb_val = _validate_finite_float(b_turb_kms, "b_turb_kms", min_val=0.0)
         ray: dict[str, Any] = {
             "origin_kpc": origin_vec,
             "direction": dir_vec,
             "length_kpc": length_val,
         }
         if step_kpc is not None:
-            ray["step_kpc"] = float(step_kpc)
+            ray["step_kpc"] = _validate_finite_float(step_kpc, "step_kpc", min_val=0.0, exclusive_min=True)
         if redshift is not None:
             ray["redshift"] = _validate_finite_float(redshift, "redshift", min_val=0.0)
 
-        rp_val = (
-            _validate_finite_float(resolving_power, "resolving_power", min_val=0.0, exclusive_min=True)
-            if resolving_power is not None
-            else None
+        synthesis = self._build_synthesis_params(
+            resolving_power=resolving_power,
+            snr=snr,
+            b_turb_kms=b_turb_kms,
+            v_min_kms=v_min_kms,
+            v_max_kms=v_max_kms,
+            num_pixels=num_pixels,
+            noise_seed=noise_seed,
+            run_voigt_fit=run_voigt_fit,
         )
-        snr_val = (
-            _validate_finite_float(snr, "snr", min_val=0.0, exclusive_min=True)
-            if snr is not None
-            else None
-        )
-
-        v_min_val = _validate_finite_float(v_min_kms, "v_min_kms")
-        v_max_val = _validate_finite_float(v_max_kms, "v_max_kms")
-        if v_max_val <= v_min_val:
-            raise ValueError(f"v_max_kms ({v_max_val}) must be > v_min_kms ({v_min_val})")
-        num_pixels_val = _validate_positive_int(num_pixels, "num_pixels")
-
-        synthesis: dict[str, Any] = {
-            "v_min_kms": v_min_val,
-            "v_max_kms": v_max_val,
-            "num_pixels": num_pixels_val,
-            "b_turb_kms": b_turb_val,
-            "resolving_power": rp_val,
-            "snr": snr_val,
-            "noise_seed": int(noise_seed),
-            "run_voigt_fit": bool(run_voigt_fit),
-        }
         body: dict[str, Any] = {
             "ray": ray,
             "synthesis": synthesis,
@@ -1158,7 +1223,9 @@ class CgsClient:
         if model is not None:
             body["model"] = model
         # Default calls keep the plain signature that callers and test doubles rely on.
-        return self._request_json("POST", "/api/ray/cast", body, **({"binary": True} if binary else {}))
+        if binary:
+            return self._request_json("POST", "/api/ray/cast", body, binary=True)
+        return self._request_json("POST", "/api/ray/cast", body)
 
     def radial_profiles(
         self,
@@ -1182,7 +1249,7 @@ class CgsClient:
         if resolved_demo_scale is not None:
             body["demo_scale"] = resolved_demo_scale
         r_min_val = (
-            _validate_finite_float(r_min_kpc, "r_min_kpc", min_val=0.0)
+            _validate_finite_float(r_min_kpc, "r_min_kpc", min_val=0.0, exclusive_min=True)
             if r_min_kpc is not None
             else None
         )
@@ -1227,13 +1294,13 @@ class CgsClient:
         """Load a supplementary TNG / CAESAR / SIMBA HDF5 catalog (`POST /api/catalog/load`)."""
         if path is None and demo_bundle is None:
             raise ValueError("load_catalog() requires 'path' (str or sequence of paths) or 'demo_bundle'")
-        body: dict[str, Any] = {"max_rows": int(max_rows)}
+        body: dict[str, Any] = {"max_rows": _validate_positive_int(max_rows, "max_rows")}
         if path is not None:
             body["paths"] = [path] if isinstance(path, str) else [str(p) for p in path]
         if demo_bundle is not None:
             body["demo_bundle"] = demo_bundle
         if snapshot is not None:
-            body["snapshot"] = int(snapshot)
+            body["snapshot"] = _validate_int(snapshot, "snapshot")
         if group is not None:
             body["group"] = group
         if join_mode is not None:
@@ -1261,18 +1328,19 @@ class CgsClient:
         include_samples: bool = False,
     ) -> dict[str, Any]:
         """Import a `yt`/`Trident` `.h5` or JSON LightRay into CGS's 16-ion exact Voigt synthesizer."""
+        synthesis = self._build_synthesis_params(
+            resolving_power=resolving_power,
+            snr=snr,
+            b_turb_kms=b_turb_kms,
+            v_min_kms=v_min_kms,
+            v_max_kms=v_max_kms,
+            num_pixels=num_pixels,
+            noise_seed=noise_seed,
+            run_voigt_fit=run_voigt_fit,
+        )
         body: dict[str, Any] = {
             "include_samples": bool(include_samples),
-            "synthesis": {
-                "v_min_kms": float(v_min_kms),
-                "v_max_kms": float(v_max_kms),
-                "num_pixels": int(num_pixels),
-                "b_turb_kms": float(b_turb_kms),
-                "resolving_power": resolving_power,
-                "snr": snr,
-                "noise_seed": int(noise_seed),
-                "run_voigt_fit": bool(run_voigt_fit),
-            },
+            "synthesis": synthesis,
         }
         if path is not None:
             body["path"] = path
@@ -1290,7 +1358,7 @@ class CgsClient:
         sigma_clip: float = 2.5,
     ) -> dict[str, Any]:
         """Load a 3D FITS IFU/radio datacube (MUSE, KCWI, MaNGA, ALMA, VLA) or `demo='muse_halpha'`."""
-        body: dict[str, Any] = {"sigma_clip": float(sigma_clip)}
+        body: dict[str, Any] = {"sigma_clip": _validate_finite_float(sigma_clip, "sigma_clip", min_val=0.0)}
         if path is not None:
             body["path"] = path
         elif demo is not None:
@@ -1308,13 +1376,13 @@ class CgsClient:
         sigma_clip: float = 2.5,
     ) -> dict[str, Any]:
         """Recompute Moment-0/1/2 maps and channel slice on the active IFU datacube."""
-        body: dict[str, Any] = {"sigma_clip": float(sigma_clip)}
+        body: dict[str, Any] = {"sigma_clip": _validate_finite_float(sigma_clip, "sigma_clip", min_val=0.0)}
         if ch_min is not None:
-            body["ch_min"] = int(ch_min)
+            body["ch_min"] = _validate_int(ch_min, "ch_min", min_val=0)
         if ch_max is not None:
-            body["ch_max"] = int(ch_max)
+            body["ch_max"] = _validate_int(ch_max, "ch_max", min_val=0)
         if channel is not None:
-            body["channel"] = int(channel)
+            body["channel"] = _validate_int(channel, "channel", min_val=0)
         return self._request_json("POST", "/api/ifu/moments", body)
 
     def ifu_spaxel(
@@ -1327,11 +1395,15 @@ class CgsClient:
         ch_max: int | None = None,
     ) -> dict[str, Any]:
         """Extract 1D spaxel spectrum at `(x, y)` averaged over `(2*box_radius + 1)^2` pixels."""
-        body: dict[str, Any] = {"x": int(x), "y": int(y), "box_radius": int(box_radius)}
+        body: dict[str, Any] = {
+            "x": _validate_int(x, "x", min_val=0),
+            "y": _validate_int(y, "y", min_val=0),
+            "box_radius": _validate_int(box_radius, "box_radius", min_val=0),
+        }
         if ch_min is not None:
-            body["ch_min"] = int(ch_min)
+            body["ch_min"] = _validate_int(ch_min, "ch_min", min_val=0)
         if ch_max is not None:
-            body["ch_max"] = int(ch_max)
+            body["ch_max"] = _validate_int(ch_max, "ch_max", min_val=0)
         return self._request_json("POST", "/api/ifu/spaxel", body)
 
     def push_numpy_volume(
@@ -1409,9 +1481,9 @@ class CgsClient:
         if projection is not None:
             params["projection"] = projection
         if start_dist is not None:
-            params["start_dist"] = float(start_dist)
+            params["start_dist"] = _validate_finite_float(start_dist, "start_dist")
         if dist_max is not None:
-            params["dist_max"] = float(dist_max)
+            params["dist_max"] = _validate_finite_float(dist_max, "dist_max")
         return self._rpc("set_field", params)
 
     def sync_ui_state(
@@ -1438,9 +1510,9 @@ class CgsClient:
         if projection is not None:
             params["projection"] = projection
         if start_dist is not None:
-            params["start_dist"] = float(start_dist)
+            params["start_dist"] = _validate_finite_float(start_dist, "start_dist")
         if dist_max is not None:
-            params["dist_max"] = float(dist_max)
+            params["dist_max"] = _validate_finite_float(dist_max, "dist_max")
         return self._rpc("sync_ui_state", params)
 
     def set_sightline(
@@ -1454,11 +1526,11 @@ class CgsClient:
         """Broadcast a sightline update via `/ws/live` `set_sightline`."""
         params: dict[str, Any] = {}
         if impact_b_kpc is not None:
-            params["impact_b_kpc"] = float(impact_b_kpc)
+            params["impact_b_kpc"] = _validate_finite_float(impact_b_kpc, "impact_b_kpc")
         if azimuth_deg is not None:
-            params["azimuth_deg"] = float(azimuth_deg)
+            params["azimuth_deg"] = _validate_finite_float(azimuth_deg, "azimuth_deg")
         if inclination_deg is not None:
-            params["inclination_deg"] = float(inclination_deg)
+            params["inclination_deg"] = _validate_finite_float(inclination_deg, "inclination_deg")
         if sightline_id is not None:
             params["sightline_id"] = sightline_id
         return self._rpc("set_sightline", params)
@@ -1473,11 +1545,11 @@ class CgsClient:
         """Update live 3D raymarch projection depth bounds over `/ws/live` JSON-RPC 2.0."""
         params: dict[str, Any] = {}
         if start_dist is not None:
-            params["start_dist"] = float(start_dist)
+            params["start_dist"] = _validate_finite_float(start_dist, "start_dist")
         if dist_max is not None:
-            params["dist_max"] = float(dist_max)
+            params["dist_max"] = _validate_finite_float(dist_max, "dist_max")
         if sequence is not None:
-            params["sequence"] = int(sequence)
+            params["sequence"] = _validate_int(sequence, "sequence", min_val=0)
         return self._rpc("set_projection_bounds", params)
 
     def set_camera(
@@ -1504,17 +1576,17 @@ class CgsClient:
         if projection is not None:
             params["projection"] = projection
         if fov is not None:
-            params["fov"] = float(fov)
+            params["fov"] = _validate_finite_float(fov, "fov")
         if azimuth is not None:
-            params["azimuth"] = float(azimuth)
+            params["azimuth"] = _validate_finite_float(azimuth, "azimuth")
         if elevation is not None:
-            params["elevation"] = float(elevation)
+            params["elevation"] = _validate_finite_float(elevation, "elevation")
         if distance is not None:
-            params["distance"] = float(distance)
+            params["distance"] = _validate_finite_float(distance, "distance")
         has_camera_params = bool(params)
         has_bounds_params = start_dist is not None or dist_max is not None
         if sequence is not None:
-            params["sequence"] = int(sequence)
+            params["sequence"] = _validate_int(sequence, "sequence", min_val=0)
         if has_camera_params or not has_bounds_params:
             res = self._rpc("set_camera", params)
             if has_bounds_params:
@@ -1558,7 +1630,7 @@ class CgsClient:
             out["value"] = _decode_f32_le_b64(res["value_f32_b64"], shape=shape, as_numpy=as_numpy)
         if "weight_f32_b64" in res:
             out["weight"] = _decode_f32_le_b64(res["weight_f32_b64"], shape=shape, as_numpy=as_numpy)
-        return out
+        return cast(dict[str, Any], wrap_response(out, endpoint="rpc:get_frame"))
 
     # ── AI Workspace, CAMELS, Obs Archive, JWST Nebular & Toolkits ─────────
 
@@ -1587,7 +1659,7 @@ class CgsClient:
         if confirmed_tool is not None:
             body["confirmed_tool"] = confirmed_tool
         if max_steps is not None:
-            body["max_steps"] = int(max_steps)
+            body["max_steps"] = _validate_positive_int(max_steps, "max_steps")
         if provider is not None:
             body["provider"] = provider
         if model is not None:
@@ -1717,7 +1789,9 @@ class CgsClient:
         if deposition is not None:
             body["deposition"] = deposition
         # Default calls keep the plain signature that callers and test doubles rely on.
-        return self._request_json("POST", "/api/maps/render", body, **({"binary": True} if binary else {}))
+        if binary:
+            return self._request_json("POST", "/api/maps/render", body, binary=True)
+        return self._request_json("POST", "/api/maps/render", body)
 
     def maps_fits(
         self,
@@ -1749,12 +1823,9 @@ class CgsClient:
         body.update(kwargs)
         if deposition is not None:
             body["deposition"] = deposition
-        return self._request_json(
-            "POST",
-            "/api/maps/panel-grid",
-            body,
-            **({"binary": True} if binary else {}),
-        )
+        if binary:
+            return self._request_json("POST", "/api/maps/panel-grid", body, binary=True)
+        return self._request_json("POST", "/api/maps/panel-grid", body)
 
     def projections_map(
         self,
@@ -1769,7 +1840,9 @@ class CgsClient:
         body.update(kwargs)
         if deposition is not None:
             body["deposition"] = deposition
-        return self._request_json("POST", "/api/projections/map", body, **({"binary": True} if binary else {}))
+        if binary:
+            return self._request_json("POST", "/api/projections/map", body, binary=True)
+        return self._request_json("POST", "/api/projections/map", body)
 
     def projections_fits(
         self,
@@ -2093,7 +2166,6 @@ class CgsClient:
     ) -> dict[str, Any]:
         """Run Dual-Engine VoigtFit QSO/CGM/DLA multi-component fitting (`POST /api/toolkits/voigtfit/run`)."""
         body: dict[str, Any] = dict(payload) if payload is not None else {}
-        body.update(kwargs)
         if preset_id is not None:
             body["preset_id"] = preset_id
         if z_sys is not None:

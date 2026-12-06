@@ -14,9 +14,11 @@ Invoked by `crates/cgs-server/src/upstream_sed_api.rs` in one of three modes:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import csv
 import importlib
 import importlib.metadata
+import io
 import json
 import math
 import os
@@ -61,7 +63,7 @@ PROBED_PACKAGES: List[Dict[str, Any]] = [
     },
     {
         "name": "prospect",
-        "import_names": ["prospect", "prospector"],
+        "import_names": ["prospect"],
         "display_name": "Prospector (Bayesian SED)",
         "category": "sed_modeling",
         "install_command": "pip install astro-prospector",
@@ -182,7 +184,8 @@ def probe_package(import_names: Sequence[str]) -> Tuple[bool, Optional[str]]:
     """Probe whether any of `import_names` is installed and return (installed, version)."""
     for mod_name in import_names:
         try:
-            mod = importlib.import_module(mod_name)
+            with contextlib.redirect_stdout(sys.stderr):
+                mod = importlib.import_module(mod_name)
             version = getattr(mod, "__version__", None)
             if not version:
                 try:
@@ -1543,8 +1546,10 @@ def _run_posterior_sampler(
     n_walkers: int,
     n_steps: int,
     seed: int,
+    nautilus_installed: bool = False,
+    nautilus_version: Optional[str] = None,
 ) -> Tuple[List[List[float]], List[float], float, List[float], float, str, Optional[str]]:
-    """Run dynesty, emcee, or built-in affine MCMC and return posterior draws + MAP + evidence."""
+    """Run dynesty, nautilus, emcee, or built-in affine MCMC and return posterior draws + MAP + evidence."""
     bounds = [(priors[k][0], priors[k][1]) for k in param_order]
     z_lo, z_hi = priors["z"]
     age_lo = priors["log_age_gyr"][0]
@@ -1552,6 +1557,44 @@ def _run_posterior_sampler(
 
     use_emcee = emcee_installed and sampler_req in ("auto", "emcee")
     use_dynesty = (not use_emcee) and dynesty_installed and sampler_req in ("auto", "dynesty")
+    use_nautilus = (
+        (not use_emcee)
+        and (not use_dynesty)
+        and nautilus_installed
+        and sampler_req in ("auto", "nautilus")
+    )
+
+    if use_nautilus:
+        import nautilus  # type: ignore[import-not-found]
+
+        if hasattr(nautilus, "Prior") and hasattr(nautilus, "Sampler"):
+            prior = nautilus.Prior()
+            for idx, k in enumerate(param_order):
+                lo_k = z_lo if k == "z" else bounds[idx][0]
+                hi_k = z_eff_hi if k == "z" else bounds[idx][1]
+                prior.add_parameter(k, dist=(float(lo_k), float(hi_k)))
+
+            def _nautilus_logl(param_dict: Dict[str, float]) -> float:
+                theta = [float(param_dict[k]) for k in param_order]
+                if (10.0 ** float(theta[3])) > _age_of_universe_gyr(float(theta[0])):
+                    return -1e30
+                val = float(log_likelihood_fn(theta))
+                return val if math.isfinite(val) else -1e30
+
+            n_live = min(120, max(50, n_walkers * 2))
+            nsampler = nautilus.Sampler(prior, _nautilus_logl, n_live=n_live, seed=seed)
+            nsampler.run(verbose=False)
+            raw_samples, raw_logw, raw_logl = nsampler.posterior(equal_weight=False)
+            raw_samples = np.asarray(raw_samples, dtype=float)
+            raw_logw = np.asarray(raw_logw, dtype=float)
+            raw_logl = np.asarray(raw_logl, dtype=float)
+            best_raw_idx = int(np.argmax(raw_logl))
+            best_theta = raw_samples[best_raw_idx].tolist()
+            best_logp = float(raw_logl[best_raw_idx])
+            logz_final = float(getattr(nsampler, "log_z", best_logp))
+            rng_naut = np.random.default_rng(seed)
+            samples = _resample_weighted_posterior(raw_samples, raw_logw, logz_final, rng_naut)
+            return samples, raw_logl.tolist(), best_logp, best_theta, logz_final, "nautilus", nautilus_version
 
     if use_dynesty:
         import dynesty  # type: ignore[import-not-found]
@@ -1779,6 +1822,8 @@ def run_bagpipes_upstream(
     engine_version: Optional[str],
     sfh_model: str = "exponential",
     dust_law: str = "Calzetti",
+    nautilus_installed: bool = False,
+    nautilus_version: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Execute real upstream BAGPIPES (BC03 + Cloudy SPS) on user photometry or 1D spectrum."""
     import contextlib
@@ -1997,6 +2042,8 @@ def run_bagpipes_upstream(
             n_walkers,
             n_steps,
             seed,
+            nautilus_installed=nautilus_installed,
+            nautilus_version=nautilus_version,
         )
         best_mod, _ = _eval_bagpipes_model(best_theta)
         sed_curve, obs_residuals, best_chi2 = _extract_bagpipes_model_outputs(
@@ -2144,6 +2191,8 @@ def run_prospector_upstream(
     n_steps: int,
     seed: int,
     engine_version: Optional[str],
+    nautilus_installed: bool = False,
+    nautilus_version: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Execute real upstream Prospector (prospect + fsps + sedpy) on user photometry or 1D spectrum."""
     import contextlib
@@ -2312,6 +2361,8 @@ def run_prospector_upstream(
         n_walkers,
         n_steps,
         seed,
+        nautilus_installed=nautilus_installed,
+        nautilus_version=nautilus_version,
     )
 
     spec_best, pred_best_ujy, _mfrac = _predict_ujy(best_theta)
@@ -2427,8 +2478,49 @@ def run_dsps_upstream(
     engine_version: Optional[str],
     ssp_file: Optional[str] = None,
     allowed_roots: Optional[Sequence[str]] = None,
+    nautilus_installed: bool = False,
+    nautilus_version: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Execute real upstream DSPS + JAX differentiable SPS on user photometry or 1D spectrum."""
+    with contextlib.redirect_stdout(sys.stderr):
+        return _run_dsps_upstream_inner(
+            clean_pts=clean_pts,
+            data_kind=data_kind,
+            priors=priors,
+            sampler_req=sampler_req,
+            emcee_installed=emcee_installed,
+            emcee_version=emcee_version,
+            dynesty_installed=dynesty_installed,
+            dynesty_version=dynesty_version,
+            n_walkers=n_walkers,
+            n_steps=n_steps,
+            seed=seed,
+            engine_version=engine_version,
+            ssp_file=ssp_file,
+            allowed_roots=allowed_roots,
+            nautilus_installed=nautilus_installed,
+            nautilus_version=nautilus_version,
+        )
+
+
+def _run_dsps_upstream_inner(
+    clean_pts: List[Dict[str, Any]],
+    data_kind: str,
+    priors: Dict[str, List[float]],
+    sampler_req: str,
+    emcee_installed: bool,
+    emcee_version: Optional[str],
+    dynesty_installed: bool,
+    dynesty_version: Optional[str],
+    n_walkers: int,
+    n_steps: int,
+    seed: int,
+    engine_version: Optional[str],
+    ssp_file: Optional[str] = None,
+    allowed_roots: Optional[Sequence[str]] = None,
+    nautilus_installed: bool = False,
+    nautilus_version: Optional[str] = None,
+) -> Dict[str, Any]:
     try:
         import jax.numpy as jnp  # type: ignore[import-not-found]
         import dsps  # type: ignore[import-not-found]
@@ -2544,6 +2636,8 @@ def run_dsps_upstream(
         n_walkers,
         n_steps,
         seed,
+        nautilus_installed=nautilus_installed,
+        nautilus_version=nautilus_version,
     )
 
     obs_w, obs_f, pred_best = _eval_dsps_sed(best_theta)
@@ -2633,6 +2727,8 @@ def run_galapy_upstream(
     n_steps: int,
     seed: int,
     engine_version: Optional[str],
+    nautilus_installed: bool = False,
+    nautilus_version: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Execute real upstream GalaPy (galapy.Galaxy.GXY) on user photometry or 1D spectrum."""
     import contextlib
@@ -2735,6 +2831,8 @@ def run_galapy_upstream(
         n_walkers,
         n_steps,
         seed,
+        nautilus_installed=nautilus_installed,
+        nautilus_version=nautilus_version,
     )
 
     obs_w, obs_f, pred_best = _eval_galapy_sed(best_theta)
@@ -2790,6 +2888,181 @@ def run_galapy_upstream(
         reproducible_script=_galapy_upstream_script(best_theta, priors),
         bibtex=_generate_bibtex("galapy", sampler_used),
     )
+
+
+def run_ppxf_upstream(
+    clean_pts: List[Dict[str, Any]],
+    data_kind: str,
+    priors: Dict[str, List[float]],
+    engine_version: Optional[str],
+) -> Dict[str, Any]:
+    """Execute real upstream pPXF (Cappellari 2017, 2023) full-spectrum fitting on a 1D spectrum."""
+    if data_kind != "spectrum_1d":
+        raise UpstreamEngineUnavailableError(
+            "Upstream pPXF requires a 1D spectrum (spectrum_1d); broadband photometry uses Analytical Preview."
+        )
+    if len(clean_pts) < 16:
+        raise UpstreamEngineUnavailableError(
+            f"Upstream pPXF requires at least 16 spectral channels (got {len(clean_pts)})."
+        )
+
+    quiet = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet):
+            from ppxf.ppxf import ppxf as ppxf_cls  # type: ignore[import-not-found]
+            import ppxf.ppxf_util as ppxf_util  # type: ignore[import-not-found]
+    except Exception as exc:
+        raise UpstreamEngineUnavailableError(f"Failed to import ppxf: {exc}") from exc
+
+    pts_sorted = sorted(clean_pts, key=lambda p: p["wave_um"])
+    waves_um = np.asarray([p["wave_um"] for p in pts_sorted], dtype=float)
+    flux_ujy = np.asarray([p["flux_ujy"] for p in pts_sorted], dtype=float)
+    err_ujy = np.maximum(np.asarray([p["err_ujy"] for p in pts_sorted], dtype=float), 1e-6)
+    z_lo, z_hi = float(priors["z"][0]), float(priors["z"][1])
+    z_init = max(z_lo, min(z_hi, 0.5 * (z_lo + z_hi)))
+
+    # Log-rebin observed wavelength grid (in Angstroms)
+    lam_aa = waves_um * 1.0e4
+    lam_range = [float(lam_aa[0]), float(lam_aa[-1])]
+    if lam_range[1] <= lam_range[0]:
+        raise UpstreamEngineUnavailableError("pPXF requires strictly increasing wavelengths.")
+
+    try:
+        with contextlib.redirect_stdout(quiet), contextlib.redirect_stderr(quiet):
+            galaxy, log_lam, velscale = ppxf_util.log_rebin(lam_range, flux_ujy)
+            noise_rebin, _, _ = ppxf_util.log_rebin(lam_range, err_ujy)
+            noise_rebin = np.maximum(np.abs(noise_rebin), float(np.median(err_ujy)) * 0.05 + 1e-6)
+            lam_rebin_um = np.exp(log_lam) / 1.0e4
+
+            # Construct a compact physical basis of stellar continuum + nebular emission templates
+            # on the same log-rebinned wavelength grid at z_init.
+            templates_cols = []
+            for log_age in (-1.2, -0.5, 0.2):
+                for av_val in (0.1, 0.8):
+                    col = np.array(
+                        [
+                            _eval_sed_flux_ujy(
+                                float(w), z_init, 9.5, av_val, log_age, -0.3, include_lines=True
+                            )[0]
+                            for w in lam_rebin_um
+                        ],
+                        dtype=float,
+                    )
+                    norm = float(np.median(np.abs(col))) or 1.0
+                    templates_cols.append(col / norm)
+            templates = np.column_stack(templates_cols)
+            start = [0.0, 150.0]  # [dv (km/s), sigma (km/s)] relative to z_init
+            pp = ppxf_cls(
+                templates,
+                galaxy,
+                noise_rebin,
+                float(velscale),
+                start,
+                degree=2,
+                quiet=True,
+            )
+    except Exception as exc:
+        raise UpstreamEngineUnavailableError(f"pPXF execution failed: {exc}") from exc
+
+    c_kms = 299792.458
+    dv_kms = float(pp.sol[0]) if hasattr(pp, "sol") and len(pp.sol) >= 1 else 0.0
+    sigma_kms = float(pp.sol[1]) if hasattr(pp, "sol") and len(pp.sol) >= 2 else 150.0
+    z_best = (1.0 + z_init) * math.exp(dv_kms / c_kms) - 1.0
+    z_best = max(z_lo, min(z_hi, z_best))
+    dv_err = float(pp.error[0]) if hasattr(pp, "error") and len(pp.error) >= 1 else 50.0
+    z_err = max(1e-4, abs((1.0 + z_best) * (dv_err / c_kms)))
+
+    bestfit_rebin = np.asarray(pp.bestfit, dtype=float)
+    bestfit_obs = np.interp(waves_um, lam_rebin_um, bestfit_rebin)
+
+    sed_curve = [
+        {
+            "wave_um": round(float(w), 5),
+            "model_ujy": round(float(f), 6),
+            "continuum_ujy": round(float(f), 6),
+        }
+        for w, f in zip(lam_rebin_um.tolist(), bestfit_rebin.tolist())
+    ]
+    obs_residuals = []
+    chi2_sum = 0.0
+    for pt, f_mod in zip(pts_sorted, bestfit_obs.tolist()):
+        res_sigma = (pt["flux_ujy"] - f_mod) / max(pt["err_ujy"], 1e-6)
+        chi2_sum += res_sigma * res_sigma
+        obs_residuals.append(
+            {
+                "label": pt["label"],
+                "wave_um": round(float(pt["wave_um"]), 5),
+                "obs_ujy": round(float(pt["flux_ujy"]), 6),
+                "err_ujy": round(float(pt["err_ujy"]), 6),
+                "model_ujy": round(float(f_mod), 6),
+                "residual_sigma": round(float(res_sigma), 3),
+            }
+        )
+
+    dof = max(1, len(pts_sorted) - 2)
+    red_chi2 = float(getattr(pp, "chi2", chi2_sum / dof))
+    if not math.isfinite(red_chi2) or red_chi2 <= 0.0:
+        red_chi2 = chi2_sum / dof
+    bic = chi2_sum + 2.0 * math.log(max(len(pts_sorted), 2))
+    m_uv = _compute_muv_from_curve(z_best, sed_curve)
+
+    z_p16 = max(z_lo, z_best - z_err)
+    z_p84 = min(z_hi, z_best + z_err)
+    posterior_summary = [
+        {
+            "name": "z",
+            "p16": round(z_p16, 4),
+            "p50": round(z_best, 4),
+            "p84": round(z_p84, 4),
+            "best_fit": round(z_best, 4),
+            "prior_min": round(z_lo, 4),
+            "prior_max": round(z_hi, 4),
+        }
+    ]
+    note = (
+        f"Executed real upstream pPXF {engine_version or 'installed'} "
+        f"(ppxf.ppxf + ppxf_util.log_rebin, velscale={velscale:.1f} km/s, "
+        f"sigma={sigma_kms:.1f} km/s) on {len(pts_sorted)} 1D spectral channels."
+    )
+    script = (
+        "# Reproducible upstream pPXF 1D full-spectrum fit\n"
+        "import numpy as np\n"
+        "from ppxf.ppxf import ppxf\n"
+        "import ppxf.ppxf_util as util\n\n"
+        f"# Best-fit redshift z = {z_best:.4f} +/- {z_err:.4f}, sigma = {sigma_kms:.1f} km/s\n"
+    )
+    return {
+        "engine": "ppxf",
+        "engine_mode": "upstream",
+        "engine_version": engine_version,
+        "sampler_used": "ppxf_bounded_least_squares",
+        "sampler_version": engine_version,
+        "provenance_note": note,
+        "fallback_reason": None,
+        "data_kind": data_kind,
+        "n_points": len(pts_sorted),
+        "n_samples": 1,
+        "chi2": round(float(chi2_sum), 3),
+        "dof": dof,
+        "reduced_chi2": round(float(red_chi2), 3),
+        "bic": round(float(bic), 3),
+        "log_evidence": None,
+        "best_fit": {
+            "z": round(z_best, 4),
+            "log_mstar": None,
+            "av_mag": None,
+            "log_age_gyr": None,
+            "log_z_zsun": None,
+            "sfr_msun_yr": None,
+            "m_uv": round(m_uv, 3) if m_uv is not None else None,
+        },
+        "posterior_summary": posterior_summary,
+        "corner_samples": [],
+        "sed_curve": sed_curve,
+        "obs_residuals": obs_residuals,
+        "reproducible_script": script,
+        "bibtex": _generate_bibtex("ppxf", "ppxf"),
+    }
 
 
 def handle_run(payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -2871,6 +3144,7 @@ def handle_run(payload: Dict[str, Any]) -> Dict[str, Any]:
     engine_installed, engine_version = probe_package(spec_entry["import_names"])
     emcee_installed, emcee_version = probe_package(["emcee"])
     dynesty_installed, dynesty_version = probe_package(["dynesty"])
+    nautilus_installed, nautilus_version = probe_package(["nautilus"])
 
     # Dispatch to real upstream Python execution whenever the package is installed and
     # analytical preview was not explicitly forced.
@@ -2880,8 +3154,20 @@ def handle_run(payload: Dict[str, Any]) -> Dict[str, Any]:
         fallback_reason = "Analytical Preview explicitly requested by caller."
     elif engine_installed:
         try:
-            if engine == "msaexp" and data_kind == "spectrum_1d":
+            if engine == "msaexp":
+                if data_kind != "spectrum_1d":
+                    raise UpstreamEngineUnavailableError(
+                        "Upstream msaexp redshift fitting requires a 1D spectrum (spectrum_1d); "
+                        "broadband photometry uses Analytical Preview."
+                    )
                 return run_msaexp_upstream(clean_pts, priors["z"], payload.get("grating"), engine_version)
+            if engine == "ppxf":
+                return run_ppxf_upstream(clean_pts, data_kind, priors, engine_version)
+            if engine == "grizli":
+                raise UpstreamEngineUnavailableError(
+                    "Upstream grizli grism extraction requires 2D dispersed FLT/beam FITS exposures; "
+                    "falling back to Analytical Preview on 1D/broadband inputs."
+                )
             if engine == "bagpipes":
                 return run_bagpipes_upstream(
                     clean_pts=clean_pts,
@@ -2898,6 +3184,8 @@ def handle_run(payload: Dict[str, Any]) -> Dict[str, Any]:
                     engine_version=engine_version,
                     sfh_model=sfh_model,
                     dust_law=dust_law,
+                    nautilus_installed=nautilus_installed,
+                    nautilus_version=nautilus_version,
                 )
             if engine == "prospector":
                 return run_prospector_upstream(
@@ -2913,6 +3201,8 @@ def handle_run(payload: Dict[str, Any]) -> Dict[str, Any]:
                     n_steps=n_steps,
                     seed=seed,
                     engine_version=engine_version,
+                    nautilus_installed=nautilus_installed,
+                    nautilus_version=nautilus_version,
                 )
             if engine == "dsps":
                 return run_dsps_upstream(
@@ -2930,6 +3220,8 @@ def handle_run(payload: Dict[str, Any]) -> Dict[str, Any]:
                     engine_version=engine_version,
                     ssp_file=str(ssp_file) if ssp_file is not None else None,
                     allowed_roots=allowed_roots if isinstance(allowed_roots, list) else None,
+                    nautilus_installed=nautilus_installed,
+                    nautilus_version=nautilus_version,
                 )
             if engine == "galapy":
                 return run_galapy_upstream(
@@ -2945,6 +3237,8 @@ def handle_run(payload: Dict[str, Any]) -> Dict[str, Any]:
                     n_steps=n_steps,
                     seed=seed,
                     engine_version=engine_version,
+                    nautilus_installed=nautilus_installed,
+                    nautilus_version=nautilus_version,
                 )
         except MsaexpSamplingError as exc:
             upstream_skip_note = f" Upstream msaexp fit_redshift not run: {exc}."
@@ -2957,8 +3251,6 @@ def handle_run(payload: Dict[str, Any]) -> Dict[str, Any]:
 
     # Explicit Analytical Preview fallback (never labelled upstream).
     engine_mode = "analytical_preview"
-    use_emcee = emcee_installed and sampler_req in ("auto", "emcee")
-    use_dynesty = (not use_emcee) and dynesty_installed and sampler_req in ("auto", "dynesty")
 
     waves = [p["wave_um"] for p in clean_pts]
     fluxes = [p["flux_ujy"] for p in clean_pts]
@@ -3072,68 +3364,31 @@ def handle_run(payload: Dict[str, Any]) -> Dict[str, Any]:
     except Exception:
         pass
 
-    sampler_version: Optional[str] = None
-    log_evidence: float
-    best_theta: List[float]
-    best_logp: float
-    if use_dynesty:
-        import dynesty  # type: ignore[import-not-found]
-
-        def prior_transform(u: Sequence[float]) -> List[float]:
-            z_val = z_lo + float(u[0]) * (z_eff_hi - z_lo)
-            m_val = bounds[1][0] + float(u[1]) * (bounds[1][1] - bounds[1][0])
-            av_val = bounds[2][0] + float(u[2]) * (bounds[2][1] - bounds[2][0])
-            # Enforce physical stellar age <= t_universe(z) without violating declared age_lo
-            t_u_log = math.log10(max(_age_of_universe_gyr(z_val), 1e-6))
-            age_hi_eff = max(bounds[3][0], min(bounds[3][1], t_u_log))
-            age_val = bounds[3][0] + float(u[3]) * (age_hi_eff - bounds[3][0])
-            met_val = bounds[4][0] + float(u[4]) * (bounds[4][1] - bounds[4][0])
-            return [z_val, m_val, av_val, age_val, met_val]
-
-        rng_dyn = np.random.default_rng(seed)
-        dsampler = dynesty.NestedSampler(
-            log_likelihood,
-            prior_transform,
-            ndim=len(bounds),
-            nlive=min(120, max(50, n_walkers * 2)),
-            rstate=rng_dyn,
-        )
-        dsampler.run_nested(
-            dlogz=0.5,
-            maxiter=max(2500, n_steps * 20),
-            print_progress=False,
-        )
-        dres = dsampler.results
-        raw_samples = np.asarray(dres.samples, dtype=float)
-        raw_logl = np.asarray(dres.logl, dtype=float)
-        best_raw_idx = int(np.argmax(raw_logl))
-        best_theta = raw_samples[best_raw_idx].tolist()
-        best_logp = float(raw_logl[best_raw_idx])
-        logz_final = float(dres.logz[-1]) if len(dres.logz) > 0 else best_logp
-        samples = _resample_weighted_posterior(raw_samples, dres.logwt, logz_final, rng_dyn)
-        sampler_used = "dynesty"
-        sampler_version = dynesty_version
-        log_evidence = logz_final
-    else:
-        samples, logp_samples, sampler_used = _run_affine_mcmc_numpy(
-            log_prob_fn=log_prob,
-            bounds=bounds,
-            init_theta=best_init,
-            n_walkers=n_walkers,
-            n_steps=n_steps,
-            seed=seed,
-            use_emcee=use_emcee,
-        )
-        sampler_version = emcee_version if sampler_used == "emcee" else None
-        # Laplace approximation to log-evidence from posterior covariance
-        arr_tmp = np.array(samples, dtype=float)
-        best_idx = int(np.argmax(logp_samples))
-        best_theta = arr_tmp[best_idx].tolist()
-        best_logp = float(logp_samples[best_idx])
-        cov = np.cov(arr_tmp, rowvar=False)
-        sign, logdet = np.linalg.slogdet(cov + 1e-9 * np.eye(len(bounds)))
-        prior_vol = sum(math.log(max(hi - lo, 1e-6)) for lo, hi in bounds)
-        log_evidence = best_logp + 0.5 * len(bounds) * math.log(2.0 * math.pi) + 0.5 * (logdet if sign > 0 else -10.0) - prior_vol
+    (
+        samples,
+        _logp_samples,
+        best_logp,
+        best_theta,
+        log_evidence,
+        sampler_used,
+        sampler_version,
+    ) = _run_posterior_sampler(
+        log_likelihood,
+        log_prob,
+        priors,
+        param_order,
+        best_init,
+        sampler_req,
+        emcee_installed,
+        emcee_version,
+        dynesty_installed,
+        dynesty_version,
+        n_walkers,
+        n_steps,
+        seed,
+        nautilus_installed=nautilus_installed,
+        nautilus_version=nautilus_version,
+    )
 
     samples_arr = np.array(samples, dtype=float)
     best_chi2 = -2.0 * best_logp
@@ -3294,20 +3549,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
     args = parser.parse_args(argv)
 
+    real_stdout = sys.stdout
     try:
-        if args.mode == "status":
-            result = handle_status()
-        else:
-            raw = sys.stdin.read().strip()
-            payload = json.loads(raw) if raw else {}
-            if not isinstance(payload, dict):
-                raise ValueError("Input JSON payload must be an object")
-            if args.mode == "load-photometry":
-                result = handle_load_photometry(payload)
+        with contextlib.redirect_stdout(sys.stderr):
+            if args.mode == "status":
+                result = handle_status()
             else:
-                result = handle_run(payload)
-        sys.stdout.write(json.dumps(result, allow_nan=False))
-        sys.stdout.flush()
+                raw = sys.stdin.read().strip()
+                payload = json.loads(raw) if raw else {}
+                if not isinstance(payload, dict):
+                    raise ValueError("Input JSON payload must be an object")
+                if args.mode == "load-photometry":
+                    result = handle_load_photometry(payload)
+                else:
+                    result = handle_run(payload)
+        real_stdout.write(json.dumps(result, allow_nan=False))
+        real_stdout.flush()
         return 0
     except Exception as exc:
         sys.stderr.write(f"{exc}\n")

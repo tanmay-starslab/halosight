@@ -1,12 +1,18 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use cgs_core::GasSnapshot;
+use cgs_server::ai_workspace::{
+    start_openrouter_oauth_loopback, OpenRouterLoopbackCallback, OpenRouterLoopbackCancel,
+    OpenRouterLoopbackWaiter,
+};
 use cgs_server::{build_router, default_cache_dir, AppState};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 use tauri::menu::{Menu, MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
 use tauri::{Emitter, Manager, RunEvent};
+use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_updater::UpdaterExt;
 
 fn build_native_menu(app: &tauri::App) -> tauri::Result<Menu<tauri::Wry>> {
@@ -125,6 +131,31 @@ fn build_native_menu(app: &tauri::App) -> tauri::Result<Menu<tauri::Wry>> {
         .build()
 }
 
+fn canonicalize_or_self(path: &std::path::Path) -> PathBuf {
+    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn non_empty_env_path(var: &str) -> Option<PathBuf> {
+    std::env::var_os(var).and_then(|raw| {
+        let trimmed = raw.to_string_lossy().trim().to_string();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(PathBuf::from(trimmed))
+        }
+    })
+}
+
+fn resolve_cache_dir_from_env(env_val: Option<&std::ffi::OsStr>) -> PathBuf {
+    if let Some(raw) = env_val {
+        let trimmed = raw.to_string_lossy().trim().to_string();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    default_cache_dir()
+}
+
 fn has_complete_portals_bundle(dir: &std::path::Path) -> bool {
     dir.join("unified3d").join("index.html").is_file()
         && dir
@@ -135,30 +166,29 @@ fn has_complete_portals_bundle(dir: &std::path::Path) -> bool {
         && dir.join("learn").join("shared").join("js").is_dir()
 }
 
-fn resolve_portals_dir_from_candidates(candidates: &[PathBuf]) -> PathBuf {
+fn resolve_portals_dir_from_candidates(candidates: &[PathBuf]) -> Option<PathBuf> {
     // 1. Prefer a candidate containing both 3D portals and the complete offline story bundle
     if let Some(complete) = candidates
         .iter()
         .find(|dir| has_complete_portals_bundle(dir))
     {
-        return complete.clone();
+        return Some(canonicalize_or_self(complete));
     }
     // 2. Fall back to a candidate containing at least unified3d/index.html
     if let Some(with_3d) = candidates
         .iter()
         .find(|dir| dir.join("unified3d").join("index.html").is_file())
     {
-        return with_3d.clone();
+        return Some(canonicalize_or_self(with_3d));
     }
-    // 3. Fall back to any existing directory
-    if let Some(existing) = candidates.iter().find(|dir| dir.is_dir()) {
-        return existing.clone();
-    }
-    PathBuf::from("portals")
+    None
 }
 
-fn resolve_portals_dir(app: &tauri::App) -> PathBuf {
+fn resolve_portals_dir(app: &tauri::App) -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(env_dir) = non_empty_env_path("CGS_PORTALS_DIR") {
+        candidates.push(env_dir);
+    }
     if let Ok(res_dir) = app.path().resource_dir() {
         candidates.push(res_dir.join("portals"));
         // Tauri v2 on some platforms preserves relative `_up_/portals` structure
@@ -179,11 +209,15 @@ fn resolve_portals_dir(app: &tauri::App) -> PathBuf {
     candidates.push(PathBuf::from("portals"));
 
     let resolved = resolve_portals_dir_from_candidates(&candidates);
-    if !has_complete_portals_bundle(&resolved) {
-        eprintln!(
+    match resolved.as_ref() {
+        Some(dir) if has_complete_portals_bundle(dir) => {}
+        Some(dir) => eprintln!(
             "HaloSight desktop warning: resolved portals_dir ({}) is missing offline story bundle portals/learn/how-a-spectrum-is-made/index.html",
-            resolved.display()
-        );
+            dir.display()
+        ),
+        None => eprintln!(
+            "HaloSight desktop warning: no valid portals/ bundle found; offline 3D portals and stories are unavailable"
+        ),
     }
     resolved
 }
@@ -194,24 +228,24 @@ fn has_complete_docs_bundle(dir: &std::path::Path) -> bool {
         && dir.join("styles.css").is_file()
 }
 
-fn resolve_docs_dir_from_candidates(candidates: &[PathBuf]) -> PathBuf {
+fn resolve_docs_dir_from_candidates(candidates: &[PathBuf]) -> Option<PathBuf> {
     if let Some(complete) = candidates.iter().find(|dir| has_complete_docs_bundle(dir)) {
-        return complete.clone();
+        return Some(canonicalize_or_self(complete));
     }
     if let Some(with_index) = candidates
         .iter()
         .find(|dir| dir.join("index.html").is_file())
     {
-        return with_index.clone();
+        return Some(canonicalize_or_self(with_index));
     }
-    if let Some(existing) = candidates.iter().find(|dir| dir.is_dir()) {
-        return existing.clone();
-    }
-    PathBuf::from("docs-site")
+    None
 }
 
-fn resolve_docs_dir(app: &tauri::App) -> PathBuf {
+fn resolve_docs_dir(app: &tauri::App) -> Option<PathBuf> {
     let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(env_dir) = non_empty_env_path("CGS_DOCS_DIR") {
+        candidates.push(env_dir);
+    }
     if let Ok(res_dir) = app.path().resource_dir() {
         candidates.push(res_dir.join("docs-site"));
         candidates.push(res_dir.join("_up_").join("docs-site"));
@@ -231,21 +265,25 @@ fn resolve_docs_dir(app: &tauri::App) -> PathBuf {
     candidates.push(PathBuf::from("docs-site"));
 
     let resolved = resolve_docs_dir_from_candidates(&candidates);
-    if !has_complete_docs_bundle(&resolved) {
-        eprintln!(
+    match resolved.as_ref() {
+        Some(dir) if has_complete_docs_bundle(dir) => {}
+        Some(dir) => eprintln!(
             "HaloSight desktop warning: resolved docs_dir ({}) is missing docs-site bundle (index.html / docs.js / styles.css)",
-            resolved.display()
-        );
+            dir.display()
+        ),
+        None => eprintln!(
+            "HaloSight desktop warning: no valid docs-site/ bundle found; offline documentation is unavailable"
+        ),
     }
     resolved
 }
 
-/// The first candidate holding `marker` (the file or folder the server checks for).
+/// The first candidate holding `marker` (the file or folder the server checks for), canonicalized.
 fn resolve_bundled_dir_from_candidates(candidates: &[PathBuf], marker: &str) -> Option<PathBuf> {
     candidates
         .iter()
         .find(|dir| dir.join(marker).exists())
-        .cloned()
+        .map(|dir| canonicalize_or_self(dir))
 }
 
 /// Bundled folders the embedded server finds through an env var: (folder, var, marker).
@@ -256,16 +294,50 @@ const BUNDLED_DIRS: &[(&str, &str, &str)] = &[
     ("scripts", "CGS_SCRIPTS_DIR", "upstream_spec_worker.py"),
 ];
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct BundleReadiness {
+    portals_ready: bool,
+    docs_ready: bool,
+    toolkits_ready: bool,
+    scripts_ready: bool,
+}
+
+fn resolve_and_export_bundled_dir(
+    folder: &str,
+    var: &str,
+    marker: &str,
+    candidates: &[PathBuf],
+    set_env: &mut dyn FnMut(&str, &std::path::Path),
+) -> bool {
+    if let Some(env_dir) = non_empty_env_path(var) {
+        if env_dir.join(marker).exists() {
+            let canon = canonicalize_or_self(&env_dir);
+            set_env(var, &canon);
+            return true;
+        }
+    }
+    match resolve_bundled_dir_from_candidates(candidates, marker) {
+        Some(dir) => {
+            set_env(var, &dir);
+            true
+        }
+        None => {
+            eprintln!(
+                "HaloSight desktop warning: no bundled {folder}/ folder found; upstream labs are unavailable"
+            );
+            false
+        }
+    }
+}
+
 /// Points the embedded server at the bundled `toolkits/` (lab framework, env locks, pinned uv
 /// archive) and `scripts/` (upstream workers, bridges) unless the user's env var already names a
 /// valid one; the server's fallbacks are cwd-relative, which a shipped app lacks.
-fn export_bundled_dirs(app: &tauri::App) {
+/// Returns `(toolkits_ready, scripts_ready)`.
+fn export_bundled_dirs(app: &tauri::App) -> (bool, bool) {
+    let mut toolkits_ready = false;
+    let mut scripts_ready = false;
     for (folder, var, marker) in BUNDLED_DIRS {
-        let user_set =
-            std::env::var_os(var).is_some_and(|p| PathBuf::from(p).join(marker).exists());
-        if user_set {
-            continue;
-        }
         let mut candidates: Vec<PathBuf> = Vec::new();
         if let Ok(res_dir) = app.path().resource_dir() {
             candidates.push(res_dir.join(folder));
@@ -283,13 +355,20 @@ fn export_bundled_dirs(app: &tauri::App) {
         }
         candidates.push(PathBuf::from("..").join(folder));
         candidates.push(PathBuf::from(folder));
-        match resolve_bundled_dir_from_candidates(&candidates, marker) {
-            Some(dir) => std::env::set_var(var, dir),
-            None => eprintln!(
-                "HaloSight desktop warning: no bundled {folder}/ folder found; upstream labs are unavailable"
-            ),
+        let ready = resolve_and_export_bundled_dir(
+            folder,
+            var,
+            marker,
+            &candidates,
+            &mut |k, v| std::env::set_var(k, v),
+        );
+        if *folder == "toolkits" {
+            toolkits_ready = ready;
+        } else if *folder == "scripts" {
+            scripts_ready = ready;
         }
     }
+    (toolkits_ready, scripts_ready)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
@@ -297,23 +376,213 @@ struct EmbeddedServerConfig {
     port: u16,
     base_url: String,
     token: String,
+    portals_ready: bool,
+    docs_ready: bool,
+    toolkits_ready: bool,
+    scripts_ready: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum EmbeddedServerStatus {
+    Starting,
+    Ready(EmbeddedServerConfig),
+    Failed(String),
 }
 
 struct EmbeddedServerState {
-    config: Arc<Mutex<Option<EmbeddedServerConfig>>>,
+    status: Arc<Mutex<EmbeddedServerStatus>>,
+}
+
+fn read_embedded_server_config(
+    status: &Arc<Mutex<EmbeddedServerStatus>>,
+) -> Result<EmbeddedServerConfig, String> {
+    let guard = status
+        .lock()
+        .map_err(|_| "embedded server state lock poisoned".to_string())?;
+    match &*guard {
+        EmbeddedServerStatus::Ready(cfg) => Ok(cfg.clone()),
+        EmbeddedServerStatus::Starting => Err("embedded server is not ready".to_string()),
+        EmbeddedServerStatus::Failed(err) => Err(err.clone()),
+    }
 }
 
 #[tauri::command]
 fn get_embedded_server_config(
     state: tauri::State<'_, EmbeddedServerState>,
 ) -> Result<EmbeddedServerConfig, String> {
-    let guard = state
-        .config
-        .lock()
-        .map_err(|_| "embedded server state lock poisoned".to_string())?;
-    guard
-        .clone()
-        .ok_or_else(|| "embedded server is not ready".to_string())
+    read_embedded_server_config(&state.status)
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+struct OpenRouterOAuthListenerStart {
+    listener_id: String,
+    callback_url: String,
+}
+
+#[derive(Default)]
+struct OpenRouterOAuthState {
+    waiter: Arc<Mutex<Option<(String, OpenRouterLoopbackWaiter)>>>,
+    cancel: Arc<Mutex<Option<(String, OpenRouterLoopbackCancel)>>>,
+}
+
+fn cancel_openrouter_oauth_slot(
+    waiter_slot: &Arc<Mutex<Option<(String, OpenRouterLoopbackWaiter)>>>,
+    cancel_slot: &Arc<Mutex<Option<(String, OpenRouterLoopbackCancel)>>>,
+    expected_id: Option<&str>,
+) {
+    if let Ok(mut guard) = waiter_slot.lock() {
+        if expected_id.is_none_or(|id| guard.as_ref().is_some_and(|(cur, _)| cur == id)) {
+            let _ = guard.take();
+        }
+    }
+    if let Ok(mut guard) = cancel_slot.lock() {
+        if expected_id.is_none_or(|id| guard.as_ref().is_some_and(|(cur, _)| cur == id)) {
+            if let Some((_, mut handle)) = guard.take() {
+                handle.cancel();
+            }
+        }
+    }
+}
+
+#[tauri::command]
+async fn start_openrouter_oauth_listener(
+    state: tauri::State<'_, OpenRouterOAuthState>,
+) -> Result<OpenRouterOAuthListenerStart, String> {
+    cancel_openrouter_oauth_slot(&state.waiter, &state.cancel, None);
+    let listener_id = generate_launch_token()?;
+    let started = start_openrouter_oauth_loopback(Duration::from_secs(300)).await?;
+    {
+        let mut guard = state
+            .waiter
+            .lock()
+            .map_err(|_| "OpenRouter OAuth waiter lock poisoned".to_string())?;
+        *guard = Some((listener_id.clone(), started.waiter));
+    }
+    {
+        let mut guard = state
+            .cancel
+            .lock()
+            .map_err(|_| "OpenRouter OAuth cancel lock poisoned".to_string())?;
+        *guard = Some((listener_id.clone(), started.cancel));
+    }
+    Ok(OpenRouterOAuthListenerStart {
+        listener_id,
+        callback_url: started.callback_url,
+    })
+}
+
+#[tauri::command]
+async fn await_openrouter_oauth_callback(
+    state: tauri::State<'_, OpenRouterOAuthState>,
+    listener_id: String,
+) -> Result<OpenRouterLoopbackCallback, String> {
+    let waiter = {
+        let mut guard = state
+            .waiter
+            .lock()
+            .map_err(|_| "OpenRouter OAuth waiter lock poisoned".to_string())?;
+        if guard.as_ref().is_some_and(|(id, _)| id == &listener_id) {
+            guard.take().map(|(_, w)| w)
+        } else {
+            None
+        }
+    }
+    .ok_or_else(|| "No active OpenRouter OAuth listener matches listener_id".to_string())?;
+
+    let res = waiter.wait().await;
+    if let Ok(mut guard) = state.cancel.lock() {
+        if guard.as_ref().is_some_and(|(id, _)| id == &listener_id) {
+            let _ = guard.take();
+        }
+    }
+    res
+}
+
+#[tauri::command]
+fn cancel_openrouter_oauth_listener(
+    state: tauri::State<'_, OpenRouterOAuthState>,
+    listener_id: Option<String>,
+) {
+    cancel_openrouter_oauth_slot(&state.waiter, &state.cancel, listener_id.as_deref());
+}
+
+const DESKTOP_UPDATE_CHECK_TIMEOUT: Duration = Duration::from_secs(15);
+const DESKTOP_UPDATE_INSTALL_TIMEOUT: Duration = Duration::from_secs(300);
+
+fn decode_base64_byte(ch: u8) -> Option<u8> {
+    match ch {
+        b'A'..=b'Z' => Some(ch - b'A'),
+        b'a'..=b'z' => Some(ch - b'a' + 26),
+        b'0'..=b'9' => Some(ch - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+fn decode_base64_standard(input: &str) -> Option<Vec<u8>> {
+    let bytes = input.as_bytes();
+    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+        return None;
+    }
+    let (chunks, remainder) = bytes.as_chunks::<4>();
+    if !remainder.is_empty() {
+        return None;
+    }
+    let mut out = Vec::with_capacity(chunks.len() * 3);
+    for (idx, chunk) in chunks.iter().enumerate() {
+        let is_last = idx + 1 == chunks.len();
+        let a = decode_base64_byte(chunk[0])?;
+        let b = decode_base64_byte(chunk[1])?;
+        let c_pad = chunk[2] == b'=';
+        let d_pad = chunk[3] == b'=';
+        if (c_pad || d_pad) && !is_last {
+            return None;
+        }
+        if c_pad && !d_pad {
+            return None;
+        }
+        let c = if c_pad { 0 } else { decode_base64_byte(chunk[2])? };
+        let d = if d_pad { 0 } else { decode_base64_byte(chunk[3])? };
+        out.push((a << 2) | (b >> 4));
+        if !c_pad {
+            out.push((b << 4) | (c >> 2));
+        }
+        if !d_pad {
+            out.push((c << 6) | d);
+        }
+    }
+    Some(out)
+}
+
+/// Validates that `raw` is a Tauri-encoded minisign public key: standard base64 decoding
+/// to a two-line UTF-8 `minisign.pub` payload whose second line decodes to a 42-byte
+/// `Ed` (`0x45 0x64`) or `ED` (`0x45 0x44`) public key.
+fn is_valid_tauri_updater_pubkey(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let Some(outer) = decode_base64_standard(trimmed) else {
+        return false;
+    };
+    let Ok(decoded) = std::str::from_utf8(&outer) else {
+        return false;
+    };
+    let mut lines = decoded.lines();
+    let Some(comment_line) = lines.next() else {
+        return false;
+    };
+    if comment_line.trim().is_empty() {
+        return false;
+    }
+    let Some(key_b64) = lines.next() else {
+        return false;
+    };
+    let Some(key_bytes) = decode_base64_standard(key_b64.trim()) else {
+        return false;
+    };
+    key_bytes.len() == 42 && key_bytes[0] == 0x45 && matches!(key_bytes[1], 0x64 | 0x44)
 }
 
 /// Release builds get the real public key merged into `plugins.updater.pubkey` by the release
@@ -324,10 +593,34 @@ fn updater_pubkey_configured(plugins: &tauri::utils::config::PluginConfig) -> bo
         .get("updater")
         .and_then(|u| u.get("pubkey"))
         .and_then(|k| k.as_str())
-        .is_some_and(|k| !k.trim().is_empty())
+        .is_some_and(is_valid_tauri_updater_pubkey)
 }
 
-#[derive(Clone, Debug, serde::Serialize)]
+struct UpdateInstallState {
+    in_flight: Arc<AtomicBool>,
+}
+
+struct UpdateInstallInFlight(Arc<AtomicBool>);
+
+impl UpdateInstallInFlight {
+    fn try_acquire(flag: &Arc<AtomicBool>) -> Result<Self, String> {
+        if flag
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return Err("an update installation is already in progress".to_string());
+        }
+        Ok(Self(Arc::clone(flag)))
+    }
+}
+
+impl Drop for UpdateInstallInFlight {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
 struct DesktopUpdateStatus {
     enabled: bool,
     available: bool,
@@ -335,25 +628,60 @@ struct DesktopUpdateStatus {
     notes: Option<String>,
 }
 
-#[tauri::command]
-async fn desktop_update_check(app: tauri::AppHandle) -> Result<DesktopUpdateStatus, String> {
-    if !updater_pubkey_configured(&app.config().plugins) {
-        return Ok(DesktopUpdateStatus {
+fn check_update_preflight(
+    plugins: &tauri::utils::config::PluginConfig,
+) -> Option<DesktopUpdateStatus> {
+    if updater_pubkey_configured(plugins) {
+        None
+    } else {
+        Some(DesktopUpdateStatus {
             enabled: false,
             available: false,
             version: None,
             notes: None,
-        });
+        })
+    }
+}
+
+fn install_update_preflight(
+    plugins: &tauri::utils::config::PluginConfig,
+    in_flight: &Arc<AtomicBool>,
+) -> Result<UpdateInstallInFlight, String> {
+    if !updater_pubkey_configured(plugins) {
+        return Err("in-app updates are not enabled in this build".to_string());
+    }
+    UpdateInstallInFlight::try_acquire(in_flight)
+}
+
+async fn run_with_timeout<F, T, E>(timeout: Duration, label: &str, fut: F) -> Result<T, String>
+where
+    F: std::future::Future<Output = Result<T, E>>,
+    E: std::fmt::Display,
+{
+    match tokio::time::timeout(timeout, fut).await {
+        Ok(Ok(val)) => Ok(val),
+        Ok(Err(err)) => Err(err.to_string()),
+        Err(_) => Err(format!("{label} timed out after {}s", timeout.as_secs())),
+    }
+}
+
+#[tauri::command]
+async fn desktop_update_check(app: tauri::AppHandle) -> Result<DesktopUpdateStatus, String> {
+    if let Some(disabled) = check_update_preflight(&app.config().plugins) {
+        return Ok(disabled);
     }
     // Bounded so the dialog never sits on "Checking" when the network stalls (no default timeout).
-    let update = app
+    let updater = app
         .updater_builder()
-        .timeout(Duration::from_secs(15))
+        .timeout(DESKTOP_UPDATE_CHECK_TIMEOUT)
         .build()
-        .map_err(|e| e.to_string())?
-        .check()
-        .await
         .map_err(|e| e.to_string())?;
+    let update = run_with_timeout(
+        DESKTOP_UPDATE_CHECK_TIMEOUT,
+        "update check",
+        updater.check(),
+    )
+    .await?;
     Ok(DesktopUpdateStatus {
         enabled: true,
         available: update.is_some(),
@@ -362,24 +690,112 @@ async fn desktop_update_check(app: tauri::AppHandle) -> Result<DesktopUpdateStat
     })
 }
 
-/// Downloads the update, verifies its minisign signature against the embedded public key,
-/// installs it and restarts the app.
-#[tauri::command]
-async fn desktop_update_install(app: tauri::AppHandle) -> Result<(), String> {
-    if !updater_pubkey_configured(&app.config().plugins) {
-        return Err("in-app updates are not enabled in this build".to_string());
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize)]
+struct DesktopUpdateProgress {
+    stage: &'static str,
+    downloaded_bytes: u64,
+    total_bytes: Option<u64>,
+}
+
+fn verify_expected_update_version(expected: Option<&str>, actual: &str) -> Result<(), String> {
+    if let Some(expected_ver) = expected.map(str::trim).filter(|s| !s.is_empty()) {
+        if expected_ver != actual {
+            return Err(format!(
+                "available update changed from v{expected_ver} to v{actual}; re-check before installing"
+            ));
+        }
     }
-    let update = app
-        .updater()
-        .map_err(|e| e.to_string())?
-        .check()
-        .await
-        .map_err(|e| e.to_string())?
-        .ok_or_else(|| "no update available".to_string())?;
-    update
-        .download_and_install(|_, _| {}, || {})
-        .await
+    Ok(())
+}
+
+/// Downloads the update, verifies its minisign signature against the embedded public key,
+/// emits progress events, shuts down background services, installs it and restarts the app.
+#[tauri::command]
+async fn desktop_update_install(
+    app: tauri::AppHandle,
+    expected_version: Option<String>,
+) -> Result<(), String> {
+    let _guard = install_update_preflight(
+        &app.config().plugins,
+        &app.state::<UpdateInstallState>().in_flight,
+    )?;
+    let updater = app
+        .updater_builder()
+        .timeout(DESKTOP_UPDATE_CHECK_TIMEOUT)
+        .build()
         .map_err(|e| e.to_string())?;
+    let mut update = run_with_timeout(
+        DESKTOP_UPDATE_CHECK_TIMEOUT,
+        "update check",
+        updater.check(),
+    )
+    .await?
+    .ok_or_else(|| "no update available".to_string())?;
+    verify_expected_update_version(expected_version.as_deref(), &update.version)?;
+    update.timeout = Some(DESKTOP_UPDATE_INSTALL_TIMEOUT);
+
+    let app_for_chunk = app.clone();
+    let app_for_finish = app.clone();
+    let downloaded = Arc::new(AtomicU64::new(0));
+    let downloaded_for_chunk = Arc::clone(&downloaded);
+    let downloaded_for_finish = Arc::clone(&downloaded);
+    let mut last_pct: Option<u64> = None;
+
+    run_with_timeout(
+        DESKTOP_UPDATE_INSTALL_TIMEOUT,
+        "update download and install",
+        update.download_and_install(
+            move |chunk_len, content_length| {
+                let total_dl = downloaded_for_chunk
+                    .fetch_add(chunk_len as u64, Ordering::Relaxed)
+                    .saturating_add(chunk_len as u64);
+                let pct = content_length
+                    .filter(|&total| total > 0)
+                    .map(|total| total_dl.saturating_mul(100) / total);
+                let should_emit = match (pct, last_pct) {
+                    (Some(p), Some(prev)) => p != prev,
+                    (Some(_), None) => true,
+                    (None, _) => {
+                        total_dl == chunk_len as u64
+                            || total_dl % (64 * 1024) < chunk_len as u64
+                    }
+                };
+                if should_emit {
+                    last_pct = pct;
+                    let _ = app_for_chunk.emit(
+                        "cgs-update-progress",
+                        DesktopUpdateProgress {
+                            stage: "downloading",
+                            downloaded_bytes: total_dl,
+                            total_bytes: content_length,
+                        },
+                    );
+                }
+            },
+            move || {
+                let _ = app_for_finish.emit(
+                    "cgs-update-progress",
+                    DesktopUpdateProgress {
+                        stage: "installing",
+                        downloaded_bytes: downloaded_for_finish.load(Ordering::Relaxed),
+                        total_bytes: None,
+                    },
+                );
+            },
+        ),
+    )
+    .await?;
+
+    let _ = app.emit(
+        "cgs-update-progress",
+        DesktopUpdateProgress {
+            stage: "restarting",
+            downloaded_bytes: downloaded.load(Ordering::Relaxed),
+            total_bytes: None,
+        },
+    );
+    app.state::<DesktopRuntimeCleanup>()
+        .shutdown_background_services();
     app.restart()
 }
 
@@ -419,8 +835,9 @@ impl Drop for EmbeddedServerHandle {
 }
 
 fn start_embedded_server(
-    portals_dir: PathBuf,
-    docs_dir: PathBuf,
+    portals_dir: Option<PathBuf>,
+    docs_dir: Option<PathBuf>,
+    readiness: BundleReadiness,
     demo_cells: Option<usize>,
 ) -> Result<EmbeddedServerHandle, String> {
     let launch_token = generate_launch_token()?;
@@ -463,10 +880,14 @@ fn start_embedded_server(
                 let bind_addr = format!("127.0.0.1:{port}");
                 let base_url = format!("http://{bind_addr}");
 
-                let cache_dir = default_cache_dir();
+                let cache_dir =
+                    resolve_cache_dir_from_env(std::env::var_os("CGS_CACHE_DIR").as_deref());
                 let _ = std::fs::create_dir_all(&cache_dir);
-                let ui_dir = std::env::temp_dir().join("halosight-ui-unused");
-                let state = AppState::new(ui_dir, cache_dir)
+                let missing_portals = cache_dir.join(".missing-portals-bundle");
+                let missing_docs = cache_dir.join(".missing-docs-bundle");
+                let portals_dir = portals_dir.unwrap_or(missing_portals);
+                let docs_dir = docs_dir.unwrap_or(missing_docs);
+                let state = AppState::without_ui_dir(&cache_dir)
                     .with_portals_dir(portals_dir)
                     .with_docs_dir(docs_dir)
                     .with_desktop_launch_token(&launch_token)
@@ -478,11 +899,13 @@ fn start_embedded_server(
                     }
                 }
 
+                let state_for_shutdown = state.clone();
                 let router = build_router(state);
                 let (stop_tx, mut stop_rx_server) = tokio::sync::watch::channel(false);
                 let mut stop_rx_deadline = stop_tx.subscribe();
                 tokio::spawn(async move {
                     let _ = shutdown_rx.await;
+                    state_for_shutdown.trigger_shutdown();
                     let _ = stop_tx.send(true);
                 });
 
@@ -499,6 +922,10 @@ fn start_embedded_server(
                     port,
                     base_url,
                     token: launch_token,
+                    portals_ready: readiness.portals_ready,
+                    docs_ready: readiness.docs_ready,
+                    toolkits_ready: readiness.toolkits_ready,
+                    scripts_ready: readiness.scripts_ready,
                 }));
 
                 // Bound graceful shutdown so hung streaming/long-running requests cannot block
@@ -557,29 +984,127 @@ fn is_app_origin(url: &tauri::Url, server_port: Option<u16>, dev: bool) -> bool 
 }
 
 /// Port of the running embedded server; `None` until setup has started it.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn embedded_server_port<R: tauri::Runtime, M: Manager<R>>(manager: &M) -> Option<u16> {
-    manager
-        .try_state::<EmbeddedServerState>()?
-        .config
-        .lock()
-        .ok()?
-        .as_ref()
-        .map(|c| c.port)
+    let state = manager.try_state::<EmbeddedServerState>()?;
+    let guard = state.status.lock().ok()?;
+    match &*guard {
+        EmbeddedServerStatus::Ready(c) => Some(c.port),
+        EmbeddedServerStatus::Starting | EmbeddedServerStatus::Failed(_) => None,
+    }
+}
+
+fn is_desktop_or_server_origin(url: &tauri::Url, server_port: Option<u16>, dev: bool) -> bool {
+    match (url.scheme(), url.host_str()) {
+        ("tauri", Some("localhost")) => true,
+        ("http", Some("tauri.localhost")) => true,
+        ("http", Some("127.0.0.1")) => server_port.is_some() && url.port() == server_port,
+        ("http", Some("localhost")) => dev && url.port() == Some(5173),
+        _ => false,
+    }
+}
+
+/// Route external `https://` navigations triggered inside pop-out windows (such as `/docs/`) or
+/// `/docs` views to the system browser instead of navigating the desktop WebView off-origin.
+fn should_open_external_url_from_navigation(
+    webview_label: &str,
+    current_url: Option<&tauri::Url>,
+    target_url: &tauri::Url,
+    server_port: Option<u16>,
+    dev: bool,
+) -> bool {
+    if target_url.scheme() != "https"
+        || !target_url.username().is_empty()
+        || target_url.password().is_some()
+        || is_desktop_or_server_origin(target_url, server_port, dev)
+    {
+        return false;
+    }
+    let in_popout_window = webview_label != "main";
+    let in_docs_view = current_url.is_some_and(|u| {
+        is_desktop_or_server_origin(u, server_port, dev) && u.path().starts_with("/docs")
+    });
+    in_popout_window || in_docs_view
+}
+
+#[derive(Clone)]
+struct DesktopRuntimeCleanup {
+    exit_requested: Arc<AtomicBool>,
+    server_handle: Arc<Mutex<Option<EmbeddedServerHandle>>>,
+    oauth_waiter: Arc<Mutex<Option<(String, OpenRouterLoopbackWaiter)>>>,
+    oauth_cancel: Arc<Mutex<Option<(String, OpenRouterLoopbackCancel)>>>,
+}
+
+impl DesktopRuntimeCleanup {
+    fn shutdown_background_services(&self) {
+        self.exit_requested.store(true, Ordering::SeqCst);
+        cancel_openrouter_oauth_slot(&self.oauth_waiter, &self.oauth_cancel, None);
+        if let Ok(mut guard) = self.server_handle.lock() {
+            if let Some(mut handle) = guard.take() {
+                handle.shutdown();
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn enable_webkit_media_stream(webview: &tauri::Webview<tauri::Wry>) {
+    // WebKitGTK ships with MediaStream off, which leaves navigator.mediaDevices undefined.
+    let _ = webview.with_webview(|platform_webview| {
+        use webkit2gtk::{SettingsExt, WebViewExt};
+        if let Some(settings) = platform_webview.inner().settings() {
+            settings.set_enable_media_stream(true);
+        }
+    });
 }
 
 fn main() {
     let server_handle_slot: Arc<Mutex<Option<EmbeddedServerHandle>>> = Arc::new(Mutex::new(None));
-    let server_handle_for_setup = Arc::clone(&server_handle_slot);
-    let server_config_slot: Arc<Mutex<Option<EmbeddedServerConfig>>> = Arc::new(Mutex::new(None));
-    let server_config_for_setup = Arc::clone(&server_config_slot);
+    let server_status_slot: Arc<Mutex<EmbeddedServerStatus>> =
+        Arc::new(Mutex::new(EmbeddedServerStatus::Starting));
+    let server_status_for_setup = Arc::clone(&server_status_slot);
+    let oauth_state = OpenRouterOAuthState::default();
+    let runtime_cleanup = DesktopRuntimeCleanup {
+        exit_requested: Arc::new(AtomicBool::new(false)),
+        server_handle: Arc::clone(&server_handle_slot),
+        oauth_waiter: Arc::clone(&oauth_state.waiter),
+        oauth_cancel: Arc::clone(&oauth_state.cancel),
+    };
+    let runtime_cleanup_for_exit = runtime_cleanup.clone();
 
     let app = tauri::Builder::default()
         .manage(EmbeddedServerState {
-            config: server_config_slot,
+            status: server_status_slot,
+        })
+        .manage(oauth_state)
+        .manage(runtime_cleanup)
+        .manage(UpdateInstallState {
+            in_flight: Arc::new(AtomicBool::new(false)),
         })
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .plugin(tauri_plugin_opener::init());
+        .plugin(tauri_plugin_opener::init())
+        .plugin(
+            tauri::plugin::Builder::<tauri::Wry, ()>::new("halosight-external-links")
+                .on_webview_ready(|#[allow(unused_variables)] webview| {
+                    #[cfg(target_os = "linux")]
+                    enable_webkit_media_stream(&webview);
+                })
+                .on_navigation(|webview, url| {
+                    let current = webview.url().ok();
+                    let port = embedded_server_port(webview);
+                    if should_open_external_url_from_navigation(
+                        webview.label(),
+                        current.as_ref(),
+                        url,
+                        port,
+                        cfg!(debug_assertions),
+                    ) {
+                        let _ = webview.opener().open_url(url.as_str(), None::<&str>);
+                        return false;
+                    }
+                    true
+                })
+                .build(),
+        );
 
     // Grant the camera only, and only while the webview shows the app's own pages (it can still navigate to
     // external sites, e.g. the OpenRouter OAuth page). Linux: WebKitGTK has no prompt and denies unhandled
@@ -606,23 +1131,13 @@ fn main() {
     let app = app
         .invoke_handler(tauri::generate_handler![
             get_embedded_server_config,
+            start_openrouter_oauth_listener,
+            await_openrouter_oauth_callback,
+            cancel_openrouter_oauth_listener,
             desktop_update_check,
             desktop_update_install
         ])
         .setup(move |app| {
-            // WebKitGTK ships with MediaStream off, which leaves navigator.mediaDevices undefined.
-            #[cfg(target_os = "linux")]
-            {
-                if let Some(window) = app.get_webview_window("main") {
-                    let _ = window.with_webview(|webview| {
-                        use webkit2gtk::{SettingsExt, WebViewExt};
-                        if let Some(settings) = webview.inner().settings() {
-                            settings.set_enable_media_stream(true);
-                        }
-                    });
-                }
-            }
-
             let menu = build_native_menu(app)?;
             app.set_menu(menu)?;
             app.on_menu_event(|app_handle, event| {
@@ -638,17 +1153,55 @@ fn main() {
             let portals_dir = resolve_portals_dir(app);
             let docs_dir = resolve_docs_dir(app);
             // Before the server thread starts, so no other thread reads the environment meanwhile.
-            export_bundled_dirs(app);
-            let handle =
-                start_embedded_server(portals_dir, docs_dir, Some(100_000)).map_err(|err| {
-                    std::io::Error::other(format!("HaloSight embedded server startup failed: {err}"))
-                })?;
-            let config = handle.config.clone();
-            if let Ok(mut guard) = server_config_for_setup.lock() {
-                *guard = Some(config);
-            }
-            if let Ok(mut guard) = server_handle_for_setup.lock() {
-                *guard = Some(handle);
+            let (toolkits_ready, scripts_ready) = export_bundled_dirs(app);
+            let readiness = BundleReadiness {
+                portals_ready: portals_dir
+                    .as_deref()
+                    .is_some_and(has_complete_portals_bundle),
+                docs_ready: docs_dir.as_deref().is_some_and(has_complete_docs_bundle),
+                toolkits_ready,
+                scripts_ready,
+            };
+            let cleanup_for_setup = app.state::<DesktopRuntimeCleanup>().inner().clone();
+            let server_status_for_thread = Arc::clone(&server_status_for_setup);
+            if let Err(err) = std::thread::Builder::new()
+                .name("halosight-embedded-server-init".to_string())
+                .spawn(move || {
+                    match start_embedded_server(portals_dir, docs_dir, readiness, Some(100_000)) {
+                        Ok(handle) => {
+                            let config = handle.config.clone();
+                            let mut shutdown_after_unlock = false;
+                            if let Ok(mut guard) = cleanup_for_setup.server_handle.lock() {
+                                if cleanup_for_setup.exit_requested.load(Ordering::SeqCst) {
+                                    shutdown_after_unlock = true;
+                                } else {
+                                    *guard = Some(handle);
+                                }
+                            } else {
+                                shutdown_after_unlock = true;
+                            }
+                            if shutdown_after_unlock {
+                                // Only reachable when RunEvent::Exit raced startup or lock was poisoned.
+                                return;
+                            }
+                            if let Ok(mut guard) = server_status_for_thread.lock() {
+                                *guard = EmbeddedServerStatus::Ready(config);
+                            }
+                        }
+                        Err(err) => {
+                            eprintln!("HaloSight embedded server startup failed: {err}");
+                            if let Ok(mut guard) = server_status_for_thread.lock() {
+                                *guard = EmbeddedServerStatus::Failed(err);
+                            }
+                        }
+                    }
+                })
+            {
+                let msg = format!("failed to spawn embedded server init thread: {err}");
+                eprintln!("HaloSight embedded server startup failed: {msg}");
+                if let Ok(mut guard) = server_status_for_setup.lock() {
+                    *guard = EmbeddedServerStatus::Failed(msg);
+                }
             }
             Ok(())
         })
@@ -657,11 +1210,7 @@ fn main() {
 
     app.run(move |_app_handle, event| {
         if let RunEvent::Exit = event {
-            if let Ok(mut guard) = server_handle_slot.lock() {
-                if let Some(mut handle) = guard.take() {
-                    handle.shutdown();
-                }
-            }
+            runtime_cleanup_for_exit.shutdown_background_services();
         }
     });
 }
@@ -693,8 +1242,9 @@ mod tests {
         .unwrap();
         std::fs::create_dir_all(complete.join("learn/shared/js")).unwrap();
 
-        let picked = resolve_portals_dir_from_candidates(&[partial.clone(), complete.clone()]);
-        assert_eq!(picked, complete);
+        let picked = resolve_portals_dir_from_candidates(&[partial.clone(), complete.clone()])
+            .expect("should pick complete portals bundle");
+        assert_eq!(picked, canonicalize_or_self(&complete));
         assert!(has_complete_portals_bundle(&picked));
 
         let _ = std::fs::remove_dir_all(&root);
@@ -718,9 +1268,45 @@ mod tests {
         std::fs::write(complete.join("docs.js"), "console.log('ok');").unwrap();
         std::fs::write(complete.join("styles.css"), "body {}").unwrap();
 
-        let picked = resolve_docs_dir_from_candidates(&[partial.clone(), complete.clone()]);
-        assert_eq!(picked, complete);
+        let picked = resolve_docs_dir_from_candidates(&[partial.clone(), complete.clone()])
+            .expect("should pick complete docs bundle");
+        assert_eq!(picked, canonicalize_or_self(&complete));
         assert!(has_complete_docs_bundle(&picked));
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_resolve_portals_and_docs_skip_empty_dirs_and_cache_env_override() {
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("cgs-tauri-empty-test-{stamp}"));
+        let empty_dir = root.join("empty");
+        std::fs::create_dir_all(&empty_dir).unwrap();
+
+        assert_eq!(
+            resolve_portals_dir_from_candidates(std::slice::from_ref(&empty_dir)),
+            None,
+            "empty directories must not be accepted as portals_dir"
+        );
+        assert_eq!(
+            resolve_docs_dir_from_candidates(std::slice::from_ref(&empty_dir)),
+            None,
+            "empty directories must not be accepted as docs_dir"
+        );
+
+        let custom_cache = root.join("custom-cache");
+        assert_eq!(
+            resolve_cache_dir_from_env(Some(custom_cache.as_os_str())),
+            custom_cache
+        );
+        assert_eq!(
+            resolve_cache_dir_from_env(Some(std::ffi::OsStr::new("   "))),
+            default_cache_dir()
+        );
+        assert_eq!(resolve_cache_dir_from_env(None), default_cache_dir());
 
         let _ = std::fs::remove_dir_all(&root);
     }
@@ -744,15 +1330,28 @@ mod tests {
             PathBuf::from("../docs-site"),
             PathBuf::from("docs-site"),
         ]);
-        let mut h1 = start_embedded_server(PathBuf::from("portals"), docs_dir.clone(), Some(128))
+        let portals_dir = resolve_portals_dir_from_candidates(&[
+            PathBuf::from("../portals"),
+            PathBuf::from("portals"),
+        ]);
+        let readiness = BundleReadiness {
+            portals_ready: portals_dir
+                .as_deref()
+                .is_some_and(has_complete_portals_bundle),
+            docs_ready: docs_dir.as_deref().is_some_and(has_complete_docs_bundle),
+            toolkits_ready: true,
+            scripts_ready: true,
+        };
+        let mut h1 = start_embedded_server(portals_dir.clone(), docs_dir.clone(), readiness, Some(128))
             .expect("first embedded server should start");
-        let mut h2 = start_embedded_server(PathBuf::from("portals"), docs_dir, Some(128))
+        let mut h2 = start_embedded_server(portals_dir, docs_dir, readiness, Some(128))
             .expect("second concurrent embedded server should bind distinct port");
 
         assert_ne!(h1.config.port, 0);
         assert_ne!(h2.config.port, 0);
         assert_ne!(h1.config.port, h2.config.port);
         assert_eq!(h1.config.base_url, format!("http://127.0.0.1:{}", h1.config.port));
+        assert!(h1.config.docs_ready);
 
         // Unauthenticated request must be rejected with 401
         let mut stream = TcpStream::connect(("127.0.0.1", h1.config.port)).expect("connect");
@@ -922,7 +1521,88 @@ mod tests {
         assert!(!allowed("javascript:alert(1)"));
     }
 
-    /// The main window gets native events and https links only; no core:default (menu, tray, window, webview).
+    #[test]
+    fn test_external_navigation_routing_for_popout_and_docs_views() {
+        let arxiv = tauri::Url::parse("https://arxiv.org/abs/2510.19904").unwrap();
+        let docs = tauri::Url::parse("http://127.0.0.1:49152/docs/?desktop=1").unwrap();
+        let app_root = tauri::Url::parse("tauri://localhost/").unwrap();
+        let evil_creds = tauri::Url::parse("https://user:pass@arxiv.org/abs/2510.19904").unwrap();
+        let plain_http = tauri::Url::parse("http://arxiv.org/abs/2510.19904").unwrap();
+
+        // Pop-out /docs window navigates external https links via opener plugin
+        assert!(should_open_external_url_from_navigation(
+            "main-created-1",
+            Some(&docs),
+            &arxiv,
+            Some(49152),
+            false,
+        ));
+        // Even if current_url is /docs inside any window, https external links route out
+        assert!(should_open_external_url_from_navigation(
+            "main",
+            Some(&docs),
+            &arxiv,
+            Some(49152),
+            false,
+        ));
+        // Main workbench window leaves direct external navigations untouched (uses JS opener)
+        assert!(!should_open_external_url_from_navigation(
+            "main",
+            Some(&app_root),
+            &arxiv,
+            Some(49152),
+            false,
+        ));
+        // App & embedded server URLs remain in-app
+        assert!(!should_open_external_url_from_navigation(
+            "main-created-1",
+            Some(&docs),
+            &docs,
+            Some(49152),
+            false,
+        ));
+        // Credentialed HTTPS and non-HTTPS URLs are not forwarded
+        assert!(!should_open_external_url_from_navigation(
+            "main-created-1",
+            Some(&docs),
+            &evil_creds,
+            Some(49152),
+            false,
+        ));
+        assert!(!should_open_external_url_from_navigation(
+            "main-created-1",
+            Some(&docs),
+            &plain_http,
+            Some(49152),
+            false,
+        ));
+    }
+
+    #[test]
+    fn test_cancel_openrouter_oauth_slot_respects_expected_id() {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        rt.block_on(async {
+            let started = start_openrouter_oauth_loopback(Duration::from_secs(10))
+                .await
+                .expect("loopback listener");
+            let state = OpenRouterOAuthState::default();
+            *state.waiter.lock().unwrap() = Some(("id-1".to_string(), started.waiter));
+            *state.cancel.lock().unwrap() = Some(("id-1".to_string(), started.cancel));
+
+            // Mismatched ID leaves active listener untouched
+            cancel_openrouter_oauth_slot(&state.waiter, &state.cancel, Some("id-other"));
+            assert!(state.waiter.lock().unwrap().is_some());
+            assert!(state.cancel.lock().unwrap().is_some());
+
+            // Matching ID cancels and clears both slots
+            cancel_openrouter_oauth_slot(&state.waiter, &state.cancel, Some("id-1"));
+            assert!(state.waiter.lock().unwrap().is_none());
+            assert!(state.cancel.lock().unwrap().is_none());
+        });
+    }
+
+    /// The main window gets native events, https links, and explicit custom command permissions;
+    /// pop-out windows only get embedded server config (never updater or OAuth commands) and no core:default.
     #[test]
     fn test_capability_is_least_privilege() {
         let cap: serde_json::Value =
@@ -933,23 +1613,318 @@ mod tests {
             serde_json::json!([
                 "core:event:allow-listen",
                 "core:event:allow-unlisten",
+                { "identifier": "opener:allow-open-url", "allow": [{ "url": "https://*" }] },
+                "allow-get-embedded-server-config",
+                "allow-desktop-update-check",
+                "allow-desktop-update-install",
+                "allow-start-openrouter-oauth-listener",
+                "allow-await-openrouter-oauth-callback",
+                "allow-cancel-openrouter-oauth-listener"
+            ])
+        );
+
+        let popout: serde_json::Value =
+            serde_json::from_str(include_str!("../capabilities/popout.json")).expect("popout");
+        assert_eq!(popout["windows"], serde_json::json!(["main-created-*"]));
+        assert_eq!(
+            popout["permissions"],
+            serde_json::json!([
+                "allow-get-embedded-server-config",
                 { "identifier": "opener:allow-open-url", "allow": [{ "url": "https://*" }] }
             ])
         );
     }
 
     #[test]
-    fn test_updater_requires_nonempty_pubkey() {
+    fn test_app_manifest_enforces_updater_acl_on_main_window_only() {
+        let mut ctx: tauri::Context<tauri::Wry> = tauri::generate_context!();
+        let authority = ctx.runtime_authority_mut();
+
+        assert!(authority
+            .resolve_access("desktop_update_check", "main", "main", &tauri::ipc::Origin::Local)
+            .is_some());
+        assert!(authority
+            .resolve_access(
+                "desktop_update_install",
+                "main",
+                "main",
+                &tauri::ipc::Origin::Local
+            )
+            .is_some());
+        assert!(authority
+            .resolve_access(
+                "get_embedded_server_config",
+                "main",
+                "main",
+                &tauri::ipc::Origin::Local
+            )
+            .is_some());
+        assert!(authority
+            .resolve_access(
+                "plugin:opener|open_url",
+                "main",
+                "main",
+                &tauri::ipc::Origin::Local
+            )
+            .is_some());
+
+        // Pop-out windows can discover the embedded server and open external https links,
+        // but must not be permitted to check/install updates or manage OAuth listeners.
+        assert!(authority
+            .resolve_access(
+                "desktop_update_check",
+                "main-created-1",
+                "main-created-1",
+                &tauri::ipc::Origin::Local
+            )
+            .is_none());
+        assert!(authority
+            .resolve_access(
+                "desktop_update_install",
+                "main-created-1",
+                "main-created-1",
+                &tauri::ipc::Origin::Local
+            )
+            .is_none());
+        assert!(authority
+            .resolve_access(
+                "start_openrouter_oauth_listener",
+                "main-created-1",
+                "main-created-1",
+                &tauri::ipc::Origin::Local
+            )
+            .is_none());
+        assert!(authority
+            .resolve_access(
+                "await_openrouter_oauth_callback",
+                "main-created-1",
+                "main-created-1",
+                &tauri::ipc::Origin::Local
+            )
+            .is_none());
+        assert!(authority
+            .resolve_access(
+                "cancel_openrouter_oauth_listener",
+                "main-created-1",
+                "main-created-1",
+                &tauri::ipc::Origin::Local
+            )
+            .is_none());
+        assert!(authority
+            .resolve_access(
+                "get_embedded_server_config",
+                "main-created-1",
+                "main-created-1",
+                &tauri::ipc::Origin::Local
+            )
+            .is_some());
+        assert!(authority
+            .resolve_access(
+                "plugin:opener|open_url",
+                "main-created-1",
+                "main-created-1",
+                &tauri::ipc::Origin::Local
+            )
+            .is_some());
+
+        // Remote origins must never access any custom IPC command or opener plugin.
+        let remote = tauri::ipc::Origin::Remote {
+            url: tauri::Url::parse("https://evil.example/").expect("url"),
+        };
+        assert!(authority
+            .resolve_access("desktop_update_check", "main", "main", &remote)
+            .is_none());
+        assert!(authority
+            .resolve_access("desktop_update_install", "main", "main", &remote)
+            .is_none());
+        assert!(authority
+            .resolve_access("get_embedded_server_config", "main", "main", &remote)
+            .is_none());
+        assert!(authority
+            .resolve_access("plugin:opener|open_url", "main-created-1", "main-created-1", &remote)
+            .is_none());
+    }
+
+    #[test]
+    fn test_updater_requires_valid_minisign_pubkey() {
         let parse = |v: &str| {
             tauri::utils::config::PluginConfig(serde_json::from_str(v).expect("plugin json"))
         };
+        // Missing / blank / malformed keys must be treated as unconfigured.
         assert!(!updater_pubkey_configured(&parse("{}")));
         assert!(!updater_pubkey_configured(&parse(
             r#"{"updater":{"pubkey":"  "}}"#
         )));
-        assert!(updater_pubkey_configured(&parse(
+        assert!(!updater_pubkey_configured(&parse(
+            r#"{"updater":{"pubkey":"not-base64!!!"}}"#
+        )));
+        // Single-line base64 ("untrusted comment: minisign") lacks the key payload line.
+        assert!(!updater_pubkey_configured(&parse(
             r#"{"updater":{"pubkey":"dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWdu"}}"#
         )));
+        // Two lines, wrong minisign algorithm prefix (0x00 instead of 'E').
+        assert!(!updater_pubkey_configured(&parse(
+            r#"{"updater":{"pubkey":"dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXkKQUVRZjZMUkNHQTlpNTNtbFllY080SXpUNTFUR1Bwdld1Y05TQ2gxQ0JNMFFUYUxuNzNZN0dGTzM="}}"#
+        )));
+        // Two lines, truncated 41-byte key payload.
+        assert!(!updater_pubkey_configured(&parse(
+            r#"{"updater":{"pubkey":"dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXkKUlVRZjZMUkNHQTlpNTNtbFllY080SXpUNTFUR1Bwdld1Y05TQ2gxQ0JNMFFUYUxuNzNZN0dGTT0="}}"#
+        )));
+        // Valid standard Ed (0x45 0x64) and prehashed ED (0x45 0x44) minisign public keys.
+        assert!(updater_pubkey_configured(&parse(
+            r#"{"updater":{"pubkey":"dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXkKUldRZjZMUkNHQTlpNTNtbFllY080SXpUNTFUR1Bwdld1Y05TQ2gxQ0JNMFFUYUxuNzNZN0dGTzM="}}"#
+        )));
+        assert!(updater_pubkey_configured(&parse(
+            r#"{"updater":{"pubkey":"dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXkKUlVRZjZMUkNHQTlpNTNtbFllY080SXpUNTFUR1Bwdld1Y05TQ2gxQ0JNMFFUYUxuNzNZN0dGTzM="}}"#
+        )));
+    }
+
+    #[test]
+    fn test_updater_preflight_unconfigured_and_concurrency_guard() {
+        let parse = |v: &str| {
+            tauri::utils::config::PluginConfig(serde_json::from_str(v).expect("plugin json"))
+        };
+        let empty_cfg = parse("{}");
+        let bad_cfg = parse(r#"{"updater":{"pubkey":"dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWdu"}}"#);
+        let valid_cfg = parse(
+            r#"{"updater":{"pubkey":"dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXkKUldRZjZMUkNHQTlpNTNtbFllY080SXpUNTFUR1Bwdld1Y05TQ2gxQ0JNMFFUYUxuNzNZN0dGTzM="}}"#,
+        );
+
+        assert_eq!(
+            check_update_preflight(&empty_cfg),
+            Some(DesktopUpdateStatus {
+                enabled: false,
+                available: false,
+                version: None,
+                notes: None,
+            })
+        );
+        assert_eq!(
+            check_update_preflight(&bad_cfg),
+            Some(DesktopUpdateStatus {
+                enabled: false,
+                available: false,
+                version: None,
+                notes: None,
+            })
+        );
+        assert_eq!(check_update_preflight(&valid_cfg), None);
+
+        let flag = Arc::new(AtomicBool::new(false));
+        assert_eq!(
+            install_update_preflight(&empty_cfg, &flag).err(),
+            Some("in-app updates are not enabled in this build".to_string())
+        );
+        assert!(!flag.load(Ordering::SeqCst));
+
+        let guard = install_update_preflight(&valid_cfg, &flag).expect("first install acquires");
+        assert!(flag.load(Ordering::SeqCst));
+        let err = install_update_preflight(&valid_cfg, &flag)
+            .err()
+            .expect("concurrent install rejected");
+        assert!(err.contains("already in progress"), "unexpected err: {err}");
+
+        drop(guard);
+        assert!(!flag.load(Ordering::SeqCst));
+        assert!(install_update_preflight(&valid_cfg, &flag).is_ok());
+    }
+
+    #[test]
+    fn test_run_with_timeout_bounds_hung_updater_futures() {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        rt.block_on(async {
+            let ok = run_with_timeout(
+                Duration::from_secs(1),
+                "update check",
+                async { Ok::<_, &str>(42usize) },
+            )
+            .await;
+            assert_eq!(ok, Ok(42));
+
+            let timed_out: Result<(), String> = run_with_timeout(
+                Duration::from_millis(20),
+                "update download and install",
+                std::future::pending::<Result<(), &str>>(),
+            )
+            .await;
+            let err = timed_out.expect_err("hung future must time out");
+            assert!(err.contains("timed out"), "unexpected timeout err: {err}");
+        });
+    }
+
+    #[test]
+    fn test_update_install_in_flight_releases_on_async_error_and_checks_version() {
+        assert_eq!(verify_expected_update_version(None, "0.9.0"), Ok(()));
+        assert_eq!(verify_expected_update_version(Some("  "), "0.9.0"), Ok(()));
+        assert_eq!(
+            verify_expected_update_version(Some("0.9.0"), "0.9.0"),
+            Ok(())
+        );
+        let mismatch = verify_expected_update_version(Some("0.9.0"), "0.9.1")
+            .expect_err("mismatched version must fail");
+        assert!(mismatch.contains("0.9.0") && mismatch.contains("0.9.1"));
+
+        let cfg = tauri::utils::config::PluginConfig(
+            serde_json::from_str(
+                r#"{"updater":{"pubkey":"dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXkKUldRZjZMUkNHQTlpNTNtbFllY080SXpUNTFUR1Bwdld1Y05TQ2gxQ0JNMFFUYUxuNzNZN0dGTzM="}}"#,
+            )
+            .expect("plugin json"),
+        );
+        let flag = Arc::new(AtomicBool::new(false));
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        rt.block_on(async {
+            async fn failing_install(
+                cfg: &tauri::utils::config::PluginConfig,
+                flag: &Arc<AtomicBool>,
+            ) -> Result<(), String> {
+                let _guard = install_update_preflight(cfg, flag)?;
+                assert!(flag.load(Ordering::SeqCst));
+                run_with_timeout(
+                    Duration::from_secs(1),
+                    "update download and install",
+                    async { Err::<(), &str>("signature verification failed") },
+                )
+                .await
+            }
+
+            let err = failing_install(&cfg, &flag)
+                .await
+                .expect_err("failing future must propagate error");
+            assert!(err.contains("signature verification failed"));
+            assert!(
+                !flag.load(Ordering::SeqCst),
+                "UpdateInstallInFlight Drop must release lock after async failure"
+            );
+            assert!(install_update_preflight(&cfg, &flag).is_ok());
+        });
+    }
+
+    #[test]
+    fn test_desktop_runtime_cleanup_shuts_down_server_and_oauth() {
+        let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+        let started = rt
+            .block_on(start_openrouter_oauth_loopback(Duration::from_secs(10)))
+            .expect("loopback listener");
+        let handle = start_embedded_server(None, None, BundleReadiness::default(), Some(64))
+            .expect("embedded server should start");
+        let port = handle.config.port;
+
+        let cleanup = DesktopRuntimeCleanup {
+            exit_requested: Arc::new(AtomicBool::new(false)),
+            server_handle: Arc::new(Mutex::new(Some(handle))),
+            oauth_waiter: Arc::new(Mutex::new(Some(("oauth-1".to_string(), started.waiter)))),
+            oauth_cancel: Arc::new(Mutex::new(Some(("oauth-1".to_string(), started.cancel)))),
+        };
+
+        cleanup.shutdown_background_services();
+        assert!(cleanup.exit_requested.load(Ordering::SeqCst));
+        assert!(cleanup.server_handle.lock().unwrap().is_none());
+        assert!(cleanup.oauth_waiter.lock().unwrap().is_none());
+        assert!(cleanup.oauth_cancel.lock().unwrap().is_none());
+        assert!(
+            std::net::TcpStream::connect(("127.0.0.1", port)).is_err(),
+            "embedded server port {port} must be closed after shutdown_background_services()"
+        );
     }
 
     #[test]
@@ -969,7 +1944,7 @@ mod tests {
         );
         assert_eq!(
             resolve_bundled_dir_from_candidates(&[empty, bundled.clone()], "_runtime"),
-            Some(bundled)
+            Some(canonicalize_or_self(&bundled))
         );
 
         let scripts = root.join("_up_").join("scripts");
@@ -982,9 +1957,231 @@ mod tests {
         std::fs::write(scripts.join(marker), "").unwrap();
         assert_eq!(
             resolve_bundled_dir_from_candidates(std::slice::from_ref(&scripts), marker),
-            Some(scripts)
+            Some(canonicalize_or_self(&scripts))
         );
+
+        // Verify resolve_and_export_bundled_dir canonicalizes relative paths and reports missing bundles.
+        let mut exported: Vec<(String, PathBuf)> = Vec::new();
+        let rel_candidate = PathBuf::from("../toolkits");
+        let found = resolve_and_export_bundled_dir(
+            "toolkits",
+            "CGS_TEST_UNUSED_TOOLKITS_VAR",
+            "_runtime",
+            std::slice::from_ref(&rel_candidate),
+            &mut |k, v| exported.push((k.to_string(), v.to_path_buf())),
+        );
+        assert!(found, "repo ../toolkits should be found from src-tauri");
+        assert_eq!(exported.len(), 1);
+        assert!(
+            exported[0].1.is_absolute(),
+            "exported bundled dir must be canonicalized absolute path, got: {:?}",
+            exported[0].1
+        );
+
+        let missing = resolve_and_export_bundled_dir(
+            "toolkits",
+            "CGS_TEST_UNUSED_MISSING_VAR",
+            "_runtime",
+            std::slice::from_ref(&root.join("does-not-exist")),
+            &mut |_, _| panic!("should not export missing dir"),
+        );
+        assert!(!missing);
+
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_embedded_server_does_not_serve_tmp_halosight_ui_unused() {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+
+        let tmp_ui = std::env::temp_dir().join("halosight-ui-unused");
+        let created_dir = !tmp_ui.exists();
+        std::fs::create_dir_all(&tmp_ui).unwrap();
+        let injected_index = tmp_ui.join("index.html");
+        std::fs::write(&injected_index, "<html><body>INJECTED_TMP_XSS</body></html>").unwrap();
+
+        struct Cleanup {
+            dir: PathBuf,
+            index: PathBuf,
+            created_dir: bool,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.index);
+                if self.created_dir {
+                    let _ = std::fs::remove_dir(&self.dir);
+                }
+            }
+        }
+        let _cleanup = Cleanup {
+            dir: tmp_ui,
+            index: injected_index,
+            created_dir,
+        };
+
+        let mut handle = start_embedded_server(
+            None,
+            None,
+            BundleReadiness::default(),
+            Some(64),
+        )
+        .expect("embedded server should start");
+        assert!(!handle.config.portals_ready);
+        assert!(!handle.config.docs_ready);
+        assert!(!handle.config.toolkits_ready);
+        assert!(!handle.config.scripts_ready);
+
+        // Unauthenticated GET / must return 404 (never serve /tmp/halosight-ui-unused)
+        let mut unauth_stream = TcpStream::connect(("127.0.0.1", handle.config.port)).expect("connect");
+        unauth_stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        write!(
+            unauth_stream,
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n\r\n",
+            handle.config.port
+        )
+        .unwrap();
+        let mut unauth_resp = String::new();
+        unauth_stream.read_to_string(&mut unauth_resp).unwrap();
+        assert!(
+            unauth_resp.starts_with("HTTP/1.1 404"),
+            "unauthenticated GET / on embedded server must return 404, got: {unauth_resp}"
+        );
+        assert!(!unauth_resp.contains("INJECTED_TMP_XSS"));
+
+        // Authenticated GET / must return 404 (no static ui_dir mounted)
+        let mut stream = TcpStream::connect(("127.0.0.1", handle.config.port)).expect("connect");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        write!(
+            stream,
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\nConnection: close\r\n\r\n",
+            handle.config.port, handle.config.token
+        )
+        .unwrap();
+        let mut resp = String::new();
+        stream.read_to_string(&mut resp).unwrap();
+        assert!(
+            resp.starts_with("HTTP/1.1 404"),
+            "authenticated GET / on embedded server must return 404 and never serve /tmp/halosight-ui-unused, got: {resp}"
+        );
+        assert!(!resp.contains("INJECTED_TMP_XSS"));
+
+        handle.shutdown();
+    }
+
+    #[test]
+    fn test_embedded_server_ws_live_auth_origin_guard_and_fast_graceful_shutdown() {
+        use std::io::{Read, Write};
+        use std::net::TcpStream;
+        use std::time::Instant;
+
+        let mut handle = start_embedded_server(
+            None,
+            None,
+            BundleReadiness::default(),
+            Some(64),
+        )
+        .expect("embedded server should start");
+        let port = handle.config.port;
+        let token = handle.config.token.clone();
+
+        // 1. Foreign Origin header must be rejected with 403 by host_origin_guard
+        let mut evil_origin = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+        evil_origin
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        write!(
+            evil_origin,
+            "GET /api/health HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: https://evil.example\r\nAuthorization: Bearer {token}\r\nConnection: close\r\n\r\n"
+        )
+        .unwrap();
+        let mut origin_resp = String::new();
+        evil_origin.read_to_string(&mut origin_resp).unwrap();
+        assert!(
+            origin_resp.starts_with("HTTP/1.1 403"),
+            "expected 403 for foreign Origin on embedded server, got: {origin_resp}"
+        );
+
+        // 2. /ws/live without token or with stale/wrong token must be rejected with 401
+        for query in ["", "?token=stale-old-launch-token"] {
+            let mut bad_ws = TcpStream::connect(("127.0.0.1", port)).expect("connect");
+            bad_ws
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            write!(
+                bad_ws,
+                "GET /ws/live{query} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            )
+            .unwrap();
+            let mut bad_buf = [0u8; 4096];
+            let bad_n = bad_ws.read(&mut bad_buf).expect("read /ws/live rejection");
+            let bad_resp = String::from_utf8_lossy(&bad_buf[..bad_n]);
+            assert!(
+                bad_resp.starts_with("HTTP/1.1 401"),
+                "expected 401 on /ws/live{query}, got: {bad_resp}"
+            );
+        }
+
+        // 3. Open an authenticated /ws/live WebSocket and keep it open across handle.shutdown()
+        let mut ws_stream = TcpStream::connect(("127.0.0.1", port)).expect("connect ws");
+        ws_stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        write!(
+            ws_stream,
+            "GET /ws/live?token={token} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: tauri://localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        )
+        .unwrap();
+        let mut buf = [0u8; 4096];
+        let n = ws_stream.read(&mut buf).expect("read ws upgrade response");
+        let head = String::from_utf8_lossy(&buf[..n]);
+        assert!(
+            head.starts_with("HTTP/1.1 101"),
+            "expected 101 Switching Protocols on authenticated /ws/live, got: {head}"
+        );
+
+        // Keep ws_stream alive while shutting down: graceful shutdown must finish well under 5s.
+        let started = Instant::now();
+        handle.shutdown();
+        let elapsed = started.elapsed();
+        drop(ws_stream);
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "embedded server shutdown with active /ws/live socket took {elapsed:?} (must be < 2s, not the 5s timeout)"
+        );
+    }
+
+    #[test]
+    fn test_read_embedded_server_config_states() {
+        let starting = Arc::new(Mutex::new(EmbeddedServerStatus::Starting));
+        assert_eq!(
+            read_embedded_server_config(&starting),
+            Err("embedded server is not ready".to_string())
+        );
+
+        let failed = Arc::new(Mutex::new(EmbeddedServerStatus::Failed(
+            "failed to bind 127.0.0.1:0".to_string(),
+        )));
+        assert_eq!(
+            read_embedded_server_config(&failed),
+            Err("failed to bind 127.0.0.1:0".to_string())
+        );
+
+        let cfg = EmbeddedServerConfig {
+            port: 49152,
+            base_url: "http://127.0.0.1:49152".to_string(),
+            token: "abc123".to_string(),
+            portals_ready: true,
+            docs_ready: true,
+            toolkits_ready: false,
+            scripts_ready: true,
+        };
+        let ready = Arc::new(Mutex::new(EmbeddedServerStatus::Ready(cfg.clone())));
+        assert_eq!(read_embedded_server_config(&ready), Ok(cfg));
     }
 
     /// The desktop bundle ships the lab framework, else the PyNeb window opens on a 503.

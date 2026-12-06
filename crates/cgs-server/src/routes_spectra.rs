@@ -10,7 +10,10 @@ use axum::{
 };
 use cgs_core::{
     absorbers::{spice_extract_ions, Absorber, SpiceConfig},
-    diagnostics::{flag_sightline_anomalies, AnomalyFlag, ProvenanceCapsule},
+    diagnostics::{
+        flag_compound_ray_anomalies_with_model, flag_sightline_anomalies_with_model, AnomalyFlag,
+        ProvenanceCapsule,
+    },
     emissivity::{evaluate_all_emissivities_at_z_with_model, CloudyEmissivitiesResponse},
     io::fits_writer::{format_spectrum_ascii, write_spectrum_fits_1d, SpectrumExportMeta},
     ionization::{
@@ -1675,17 +1678,22 @@ pub(crate) async fn ray_cast_handler(
             gate.synthesis_reached.store(true, Ordering::Release);
         }
         let t_voigt = std::time::Instant::now();
-        let raw_spectra = synthesize_all_16_ions(&rc.samples, &req.synthesis);
-        let spectra = attach_kinematics(raw_spectra, &req.synthesis);
+        let mut synthesis = req.synthesis.clone();
+        if !(synthesis.redshift.is_finite() && synthesis.redshift > 0.0) && z_red.is_finite() && z_red > 0.0 {
+            synthesis.redshift = z_red;
+        }
+        let raw_spectra = synthesize_all_16_ions(&rc.samples, &synthesis);
+        let spectra = attach_kinematics(raw_spectra, &synthesis);
         let spec_refs: Vec<&IonSpectrum> = spectra.iter().map(|s| &s.spectrum).collect();
         let kin_refs: Vec<&SpectrumKinematics> =
             spectra.iter().map(|s| &s.kinematics).collect();
-        let diag = flag_sightline_anomalies(
+        let diag = flag_sightline_anomalies_with_model(
             &loaded.snapshot,
             &rc.samples,
             &spec_refs,
             Some(&kin_refs),
             req.ray.redshift,
+            model,
         );
         let attribution = req.attribution.as_ref().map(|a| {
             cgs_core::tau_attribution::attribute_tau(
@@ -1994,13 +2002,14 @@ pub(crate) async fn compound_ray_cast_handler(
                 spectra.iter().flatten().map(|s| &s.spectrum).collect();
             let kin_refs: Vec<&SpectrumKinematics> =
                 spectra.iter().flatten().map(|s| &s.kinematics).collect();
-            cgs_core::diagnostics::flag_compound_ray_anomalies(
+            flag_compound_ray_anomalies_with_model(
                 &loaded.snapshot,
                 &compound.ray.samples,
                 &compound.sample_redshifts,
                 &spec_refs,
                 Some(&kin_refs),
                 compound.z_start,
+                model,
             )
         };
 
@@ -2391,6 +2400,8 @@ pub struct SpectrumQueryRequest {
     pub resolving_power: Option<f64>,
     #[serde(default)]
     pub lsf: Option<cgs_core::cos_lsf::CosLsf>,
+    #[serde(default, alias = "redshift")]
+    pub z_obs: Option<f64>,
     #[serde(default)]
     pub snr: Option<f64>,
     #[serde(default)]
@@ -2718,16 +2729,21 @@ async fn execute_spectrum_request(
             return None;
         }
         let t_voigt = std::time::Instant::now();
+        let mut synthesis = synthesis;
+        if !(synthesis.redshift.is_finite() && synthesis.redshift > 0.0) && z_red.is_finite() && z_red > 0.0 {
+            synthesis.redshift = z_red;
+        }
         let spectra = attach_kinematics(synthesize_all_16_ions(&rc.samples, &synthesis), &synthesis);
         let spec_refs: Vec<&IonSpectrum> = spectra.iter().map(|s| &s.spectrum).collect();
         let kin_refs: Vec<&SpectrumKinematics> =
             spectra.iter().map(|s| &s.kinematics).collect();
-        let diag = flag_sightline_anomalies(
+        let diag = flag_sightline_anomalies_with_model(
             &loaded.snapshot,
             &rc.samples,
             &spec_refs,
             Some(&kin_refs),
             ray.redshift,
+            model,
         );
         let attribution = attribution_req.map(|a| {
             cgs_core::tau_attribution::attribute_tau(
@@ -2853,6 +2869,9 @@ pub(crate) async fn spectrum_get_handler(
         synth.resolving_power = Some(r);
     }
     synth.lsf = q.lsf;
+    if let Some(z) = q.z_obs.filter(|v| v.is_finite() && *v >= 0.0) {
+        synth.redshift = z;
+    }
     if let Some(snr) = q.snr {
         synth.snr = Some(snr);
     }

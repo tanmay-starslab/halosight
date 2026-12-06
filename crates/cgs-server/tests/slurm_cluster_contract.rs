@@ -527,3 +527,253 @@ async fn cluster_cancel_sacct_history_and_outage_recovery() {
     );
     let _ = std::fs::remove_dir_all(fail_dir.parent().unwrap());
 }
+
+#[tokio::test]
+async fn orchestrator_slurm_node_approval_enforces_execution_policy() {
+    let tmp = std::env::temp_dir().join(format!(
+        "cgs-r30-orch-policy-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let jobs_dir = tmp.join("slurm_jobs");
+    std::fs::create_dir_all(&jobs_dir).unwrap();
+    let mut state = AppState::new(tmp.join("no-ui"), tmp.clone());
+    state.slurm_cluster =
+        SlurmClusterState::with_backend(jobs_dir.clone(), Arc::new(MockOnlineSlurmBackend));
+    state.notebook =
+        cgs_server::jupyter_bridge::NotebookBridgeState::new().with_allow_override(false);
+
+    let dag = state
+        .agent_orchestrator
+        .create_dag(cgs_server::agent_orchestrator::CreateDagRequest {
+            name: Some("Slurm Policy Gate Test".to_string()),
+            nodes: Some(vec![cgs_server::agent_orchestrator::DagTemplateNodeSpec {
+                id: "slurm-step".to_string(),
+                label: "Slurm Dispatch".to_string(),
+                tool: "yt".to_string(),
+                role: "HPC".to_string(),
+                description: "Requires execution policy".to_string(),
+                params: serde_json::json!({}),
+                execution_target: cgs_server::agent_orchestrator::ExecutionTarget::Slurm,
+                slurm_spec: None,
+                approval_gate: None,
+            }]),
+            edges: Some(vec![]),
+            ..Default::default()
+        })
+        .unwrap();
+    let paused = state
+        .agent_orchestrator
+        .run_dag_with_slurm_dir(&dag.id, &jobs_dir)
+        .unwrap();
+    assert_eq!(
+        paused.status,
+        cgs_server::agent_orchestrator::WorkerState::WaitingApproval
+    );
+
+    let app = build_router(state);
+
+    // Approving a Slurm node while execution_policy() is disabled must return 403 Forbidden
+    let (status, json) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri(format!(
+                "/api/orchestrator/dags/{}/nodes/slurm-step/approve",
+                dag.id
+            ))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({ "approved": true }).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "resp={json}");
+    assert_eq!(json["code"], "EXECUTION_POLICY_DISABLED");
+
+    // Rejecting the Slurm node must still succeed (not blocked by execution policy)
+    let (rej_status, rej_json) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri(format!(
+                "/api/orchestrator/dags/{}/nodes/slurm-step/approve",
+                dag.id
+            ))
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({ "approved": false, "note": "rejected" }).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(rej_status, StatusCode::OK, "rej_json={rej_json}");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn slurm_mutation_semaphore_saturation_returns_429() {
+    let tmp = std::env::temp_dir().join(format!(
+        "cgs-r30-sem429-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    let jobs_dir = tmp.join("slurm_jobs");
+    std::fs::create_dir_all(&jobs_dir).unwrap();
+    let mut state = AppState::new(tmp.join("no-ui"), tmp.clone());
+    state.slurm_cluster =
+        SlurmClusterState::with_backend(jobs_dir.clone(), Arc::new(MockOnlineSlurmBackend));
+
+    // Track job 420001 so cancel reaches the semaphore acquisition path
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
+    state
+        .slurm_cluster
+        .record_submitted_job(cgs_server::slurm_cluster::SubmittedJobRecord {
+            job_id: "420001".to_string(),
+            job_name: "sat_job".to_string(),
+            toolkit: "yt".to_string(),
+            script_path: jobs_dir.join("sat_job.sbatch"),
+            log_path: jobs_dir.join("halosight-sat_job-420001.out"),
+            err_path: jobs_dir.join("halosight-sat_job-420001.err"),
+            submitted_at_ms: now_ms,
+        });
+
+    // Exhaust all permits on the mutation semaphore
+    let sem = state.slurm_cluster.mutation_semaphore.clone();
+    let avail = sem.available_permits();
+    let _held = sem.acquire_many(avail as u32).await.unwrap();
+
+    let app = build_router(state);
+
+    let submit_fut = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/cluster/sbatch/submit")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "toolkit": "yt",
+                    "job_name": "sem_test",
+                    "confirm": true
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    );
+    let cancel_fut = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/cluster/jobs/420001/cancel")
+            .body(Body::empty())
+            .unwrap(),
+    );
+
+    let ((sub_status, sub_json), (can_status, can_json)) = tokio::join!(submit_fut, cancel_fut);
+    assert_eq!(sub_status, StatusCode::TOO_MANY_REQUESTS, "sub={sub_json}");
+    assert_eq!(can_status, StatusCode::TOO_MANY_REQUESTS, "can={can_json}");
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[tokio::test]
+async fn job_logs_handler_clamps_tail_lines_and_max_bytes_and_fresh_jobs_dir_works() {
+    // 1. Fresh uncreated jobs_dir works on preview & submit
+    let tmp = std::env::temp_dir().join(format!(
+        "cgs-r30-fresh-logs-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp).unwrap();
+    let uncreated_jobs_dir = tmp.join("slurm_jobs");
+    assert!(!uncreated_jobs_dir.exists());
+    let mut state = AppState::new(tmp.join("no-ui"), tmp.clone());
+    state.slurm_cluster = SlurmClusterState::with_backend(
+        uncreated_jobs_dir.clone(),
+        Arc::new(MockOnlineSlurmBackend),
+    );
+    let app = build_router(state);
+
+    let (prev_status, prev_json) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/cluster/sbatch/preview")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({ "toolkit": "yt", "job_name": "fresh_prev" }).to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(prev_status, StatusCode::OK, "prev={prev_json}");
+
+    let (sub_status, sub_json) = send_json(
+        &app,
+        Request::builder()
+            .method("POST")
+            .uri("/api/cluster/sbatch/submit")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "toolkit": "yt",
+                    "job_name": "fresh_sub",
+                    "confirm": true
+                })
+                .to_string(),
+            ))
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(sub_status, StatusCode::OK, "sub={sub_json}");
+
+    // 2. Write a 4 KiB multi-line log and verify tail_lines / max_bytes clamping
+    let log_path = PathBuf::from(sub_json["log_path"].as_str().unwrap());
+    let lines: Vec<String> = (1..=80)
+        .map(|i| format!("line-{i:03}-{}", "x".repeat(40)))
+        .collect();
+    std::fs::write(&log_path, lines.join("\n")).unwrap();
+
+    // tail_lines=0 clamps to 1, max_bytes=10 clamps to 1024
+    let (st_lo, json_lo) = send_json(
+        &app,
+        Request::builder()
+            .method("GET")
+            .uri("/api/cluster/jobs/420099/logs?tail_lines=0&max_bytes=10")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_lo, StatusCode::OK, "lo={json_lo}");
+    assert_eq!(json_lo["tail_lines"], 1);
+    assert_eq!(json_lo["stdout_truncated"], true);
+    assert_eq!(json_lo["stdout"].as_str().unwrap().lines().count(), 1);
+
+    // tail_lines=99999 clamps to MAX_TAIL_LINES (1000), max_bytes=99999999 clamps cleanly
+    let (st_hi, json_hi) = send_json(
+        &app,
+        Request::builder()
+            .method("GET")
+            .uri("/api/cluster/jobs/420099/logs?tail_lines=99999&max_bytes=99999999")
+            .body(Body::empty())
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st_hi, StatusCode::OK, "hi={json_hi}");
+    assert_eq!(json_hi["tail_lines"], 1000);
+    assert_eq!(json_hi["stdout"].as_str().unwrap().lines().count(), 80);
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}

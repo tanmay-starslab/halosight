@@ -1,6 +1,6 @@
 import { API_BASE, unitToKpcFactor } from '../api/client';
 import { copyTextToClipboard } from '../lib/kinematics';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { store } from '../state/store';
 import type { IonSpectrum } from '../types';
 import { formatMathHtml, escapeHtml } from '../utils/mathFormat';
@@ -590,6 +590,8 @@ const MODULE_TOGGLES = [
   { id: 'morph', label: 'Morphology (Lotz+04)' },
 ] as const;
 
+const MAX_VO_SESSION_BYTES = 2 * 1024 * 1024;
+
 export class VoInteropModal {
   private _focusTrap: ModalFocusTrap | null = null;
   readonly el: HTMLElement;
@@ -770,9 +772,9 @@ export class VoInteropModal {
           </div>
           <div class="vo-header-right">
             <div class="vo-tabs" role="tablist" aria-label="VO Interoperability sections">
-              <button type="button" class="vo-tab-btn active" role="tab" aria-selected="true" data-vo-tab="votable">IVOA VOTable &amp; SAMP Hub</button>
-              <button type="button" class="vo-tab-btn" role="tab" aria-selected="false" data-vo-tab="session">Session Bundle (.cgs.json)</button>
-              <button type="button" class="vo-tab-btn" role="tab" aria-selected="false" data-vo-tab="bibtex">Auto-BibTeX &amp; Methods</button>
+              <button type="button" class="vo-tab-btn active" role="tab" tabindex="0" aria-selected="true" data-vo-tab="votable">IVOA VOTable &amp; SAMP Hub</button>
+              <button type="button" class="vo-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-vo-tab="session">Session Bundle (.cgs.json)</button>
+              <button type="button" class="vo-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-vo-tab="bibtex">Auto-BibTeX &amp; Methods</button>
             </div>
             <button type="button" class="icon-btn" data-vo-close aria-label="Close Virtual Observatory Studio" data-tooltip="Close (Esc)">
               ${iconSvg('close', 14)}
@@ -1130,11 +1132,7 @@ export class VoInteropModal {
   private setTab(tab: VoInteropTabId): void {
     const resolved: VoInteropTabId = tab === 'samp' ? 'votable' : tab;
     this.activeTab = resolved;
-    this.el.querySelectorAll<HTMLButtonElement>('[data-vo-tab]').forEach((btn) => {
-      const active = btn.dataset.voTab === resolved;
-      btn.classList.toggle('active', active);
-      btn.setAttribute('aria-selected', String(active));
-    });
+    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-vo-tab]')), (btn) => btn.dataset.voTab === resolved);
     this.el.querySelectorAll<HTMLElement>('[data-vo-panel]').forEach((panel) => {
       panel.hidden = panel.dataset.voPanel !== resolved;
     });
@@ -1646,8 +1644,19 @@ export class VoInteropModal {
   }
 
   private async restoreFromFile(file: File): Promise<void> {
+    if (file.size > MAX_VO_SESSION_BYTES) {
+      this.sessionValStatusEl.textContent = `Rejected ${file.name}: exceeds maximum allowed size of ${Math.round(MAX_VO_SESSION_BYTES / (1024 * 1024))} MiB (${file.size} bytes).`;
+      this.sessionValStatusEl.className = 'vo-status-msg warn';
+      return;
+    }
     try {
       const text = await file.text();
+      const textBytes = new TextEncoder().encode(text).byteLength;
+      if (textBytes > MAX_VO_SESSION_BYTES) {
+        this.sessionValStatusEl.textContent = `Rejected ${file.name}: exceeds maximum allowed size of ${Math.round(MAX_VO_SESSION_BYTES / (1024 * 1024))} MiB (${textBytes} bytes).`;
+        this.sessionValStatusEl.className = 'vo-status-msg warn';
+        return;
+      }
       this.sessionPasteEl.value = text;
       await this.validateAndRestoreJsonText(text, file.name);
     } catch (err) {
@@ -1661,6 +1670,12 @@ export class VoInteropModal {
     const trimmed = rawText.trim();
     if (!trimmed) {
       this.sessionValStatusEl.textContent = 'Paste or drop a .cgs.json file first.';
+      this.sessionValStatusEl.className = 'vo-status-msg warn';
+      return;
+    }
+    const byteLength = new TextEncoder().encode(trimmed).byteLength;
+    if (byteLength > MAX_VO_SESSION_BYTES) {
+      this.sessionValStatusEl.textContent = `Rejected ${sourceLabel}: exceeds maximum allowed size of ${Math.round(MAX_VO_SESSION_BYTES / (1024 * 1024))} MiB (${byteLength} bytes).`;
       this.sessionValStatusEl.className = 'vo-status-msg warn';
       return;
     }

@@ -75,3 +75,18 @@ test('rotated CD, PC+CDELT, and CROTA2+CDELT matrices are carried as cd_deg', ()
   assert.ok(Math.abs(crota.cd_deg[2] - -s * n) < 1e-15);
   assert.ok(Math.abs(crota.cd_deg[3] - s * c) < 1e-15);
 });
+
+test('preserves source WCS projection (SIN / CAR) in directFitsSkyFields', () => {
+  const sin = directFitsSkyFields({
+    ...sky,
+    redshift: 0,
+    wcs: { projection: 'SIN', crpix1: 10, crpix2: 10, cdelt1: -1e-4, cdelt2: 1e-4 },
+  });
+  assert.equal(sin.wcs_projection, 'SIN');
+  const car = directFitsSkyFields({
+    ...sky,
+    redshift: 0,
+    wcs: { projection: 'CAR', crpix1: 10, crpix2: 10, cdelt1: -1e-4, cdelt2: 1e-4 },
+  });
+  assert.equal(car.wcs_projection, 'CAR');
+});

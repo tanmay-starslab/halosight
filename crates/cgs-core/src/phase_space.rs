@@ -133,6 +133,25 @@ pub struct PhaseSpaceRequest {
     /// HI-to-stellar mass ratio $M_{\rm HI} / M_\star$ threshold below which a satellite is HI-poor (default `0.05`).
     #[serde(default = "default_hi_poor_frac")]
     pub hi_poor_threshold: f64,
+    /// Optional host halo virial mass $M_{200c}$ [$M_\odot$] for `"session_catalog"` normalization.
+    #[serde(default)]
+    pub m200c_msun: Option<f64>,
+    /// Optional host halo virial radius $R_{200c}$ [kpc] for `"session_catalog"` normalization.
+    #[serde(default)]
+    pub r200c_kpc: Option<f64>,
+    /// Optional host halo NFW concentration $c_{200c}$ for `"session_catalog"` caustic envelope.
+    #[serde(default)]
+    pub c200c: Option<f64>,
+    /// Optional host halo 1D velocity dispersion $\sigma_v$ [km/s] for `"session_catalog"` normalization.
+    #[serde(default)]
+    pub sigma_v_kms: Option<f64>,
+    /// Optional host halo redshift $z$ for `"session_catalog"` virial scaling (default: read from catalog or `0.0`).
+    #[serde(default)]
+    pub redshift: Option<f64>,
+    /// Optional flat $\Lambda$CDM cosmology for `"session_catalog"` unit conversions (`Mpc/h`),
+    /// $H(z)$, and NFW virial/concentration scaling (default: Planck 2018).
+    #[serde(default)]
+    pub cosmology: Option<crate::cosmology::FlatLcdmCosmology>,
 }
 
 fn default_quench_log_ssfr() -> f64 {
@@ -148,6 +167,12 @@ impl Default for PhaseSpaceRequest {
             preset: Some("tng_cluster".to_string()),
             quench_log_ssfr: default_quench_log_ssfr(),
             hi_poor_threshold: default_hi_poor_frac(),
+            m200c_msun: None,
+            r200c_kpc: None,
+            c200c: None,
+            sigma_v_kms: None,
+            redshift: None,
+            cosmology: None,
         }
     }
 }
@@ -505,10 +530,52 @@ fn generate_realistic_satellites(
     sats
 }
 
+/// Floor for $\log_{10}(\mathrm{sSFR}/\mathrm{yr}^{-1})$ assigned to quenched galaxies with
+/// $\mathrm{SFR} \le 0$ (well below any physical quenching threshold, preventing low-mass dwarfs
+/// with $\log M_\star < 7$ from crossing $-11.0$ via a fixed linear SFR floor).
+const QUENCHED_LOG_SSFR_FLOOR: f64 = -14.0;
+
+fn finite_median(vals: &[f64]) -> Option<f64> {
+    let mut finite: Vec<f64> = vals.iter().copied().filter(|v| v.is_finite()).collect();
+    if finite.is_empty() {
+        return None;
+    }
+    Some(median_f64(&mut finite))
+}
+
+/// Hubble parameter $H(z)$ in $\mathrm{km\,s^{-1}\,kpc^{-1}}$ under the given flat $\Lambda$CDM cosmology.
+#[inline]
+fn hubble_kms_per_kpc(z: f64, cosmo: crate::cosmology::FlatLcdmCosmology) -> f64 {
+    (cosmo.h0_kms_mpc * cosmo.e_z(z)) / 1000.0
+}
+
+/// Dutton & Maccio (2014) NFW concentration-mass relation $c_{200c}(M_{200c}, z)$.
+#[inline]
+fn dutton_maccio_c200c(
+    m200c_msun: f64,
+    z: f64,
+    cosmo: crate::cosmology::FlatLcdmCosmology,
+) -> f64 {
+    let h = cosmo.h0_kms_mpc / 100.0;
+    let m12_h = (m200c_msun.max(1e9) * h) / 1.0e12;
+    let log_c0 = 0.905 - 0.101 * m12_h.log10();
+    let c0 = 10.0_f64.powf(log_c0);
+    let c_z = c0 * (1.0 + z.max(0.0)).powf(-0.5);
+    c_z.clamp(2.5, 18.0)
+}
+
 /// Attempt to extract real satellite phase-space entries from the active joined session catalog.
+///
+/// Host halo virial scales `(m200c_msun, r200c_kpc, c200c, sigma_v_kms, redshift)` are resolved
+/// from explicit request overrides, host metadata columns in the catalog, or dynamically derived
+/// from the catalog's own physical velocity dispersion / projected radii via the NFW virial
+/// relation $V_{200c} = \sqrt{2}\sigma_v = 10 H(z) R_{200c} = \sqrt{G M_{200c} / R_{200c}}$.
+#[allow(clippy::type_complexity)]
 fn extract_from_session_catalog(
     catalog: Option<&JoinedCatalogStore>,
-) -> Option<(Vec<RawSatellite>, f64, f64, f64, f64, String)> {
+    req: &PhaseSpaceRequest,
+    quench_thresh: f64,
+) -> Option<(Vec<RawSatellite>, f64, f64, f64, f64, f64, String)> {
     let store = catalog?;
     if store.is_empty() || store.row_ids.len() < 12 {
         return None;
@@ -534,11 +601,6 @@ fn extract_from_session_catalog(
     let ssfr_col = find_col(&["log_ssfr", "ssfr"]).map(|(_, v)| v);
     let sfr_col = find_col(&["sfr", "subhalo_sfr"]).map(|(_, v)| v);
     let fhi_col = find_col(&["f_hi", "m_hi_over_mstar", "hi_frac"]).map(|(_, v)| v);
-
-    let r200c_kpc = 1850.0_f64;
-    let m200c_msun = 8.5e14_f64;
-    let c200c = 4.4_f64;
-    let sigma_v_kms = 980.0_f64;
 
     // Decide physical vs. normalized units once for the entire column rather than per-row,
     // so core satellites (r < 10 kpc) and low-|v| satellites (|v| <= 12 km/s) in physical
@@ -568,8 +630,160 @@ fn extract_from_session_catalog(
         .fold(0.0_f64, |acc, v| acc.max(v.abs()));
     let v_is_physical = matches!(v_name, "v_los_kms" | "vel_z") || v_max_abs > 12.0;
 
+    // Resolve host redshift from request override, catalog metadata column, or default z = 0.0.
+    let redshift = req
+        .redshift
+        .filter(|z| z.is_finite() && *z >= 0.0)
+        .or_else(|| {
+            find_col(&["redshift", "z", "z_spec", "z_halo", "host_z"])
+                .and_then(|(_, c)| finite_median(c))
+                .filter(|z| z.is_finite() && *z >= 0.0)
+        })
+        .unwrap_or(0.0);
+
+    let m200c_opt = req
+        .m200c_msun
+        .filter(|m| m.is_finite() && *m > 0.0)
+        .or_else(|| {
+            find_col(&[
+                "m200c_msun",
+                "m200c",
+                "m200",
+                "host_m200c",
+                "group_m_crit200",
+                "log_m200c",
+                "log_m200",
+            ])
+            .and_then(|(name, c)| {
+                let med = finite_median(c)?;
+                if name.starts_with("log_") || (6.0..=18.0).contains(&med) {
+                    Some(10.0_f64.powf(med))
+                } else if med > 0.0 {
+                    Some(med)
+                } else {
+                    None
+                }
+            })
+        });
+    let r200c_opt = req
+        .r200c_kpc
+        .filter(|r| r.is_finite() && *r > 0.0)
+        .or_else(|| {
+            find_col(&["r200c_kpc", "r200c", "r200", "host_r200c", "group_r_crit200"])
+                .and_then(|(_, c)| finite_median(c))
+                .filter(|r| r.is_finite() && *r > 0.0)
+        });
+    let sigma_v_opt = req
+        .sigma_v_kms
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .or_else(|| {
+            find_col(&["sigma_v_kms", "sigma_v", "host_sigma_v"])
+                .and_then(|(_, c)| finite_median(c))
+                .filter(|s| s.is_finite() && *s > 0.0)
+        });
+    let c200c_opt = req
+        .c200c
+        .filter(|c| c.is_finite() && *c > 0.0)
+        .or_else(|| {
+            find_col(&["c200c", "c200", "host_c200c"])
+                .and_then(|(_, c)| finite_median(c))
+                .filter(|c| c.is_finite() && *c > 0.0)
+        });
+
+    let cosmo = req
+        .cosmology
+        .and_then(|c| {
+            crate::cosmology::FlatLcdmCosmology::from_h0_om_ol(c.h0_kms_mpc, c.omega_m, c.omega_l)
+        })
+        .unwrap_or(crate::cosmology::FlatLcdmCosmology::PLANCK18);
+    let little_h = cosmo.h0_kms_mpc / 100.0;
+    let hz_kpc = hubble_kms_per_kpc(redshift, cosmo);
+    let (m200c_msun, r200c_kpc, sigma_v_kms) = match (m200c_opt, r200c_opt, sigma_v_opt) {
+        (Some(m), Some(r), Some(s)) => (m, r, s),
+        (Some(m), Some(r), None) => {
+            let v200 = (G_KPC_KMS2_PER_MSUN * m / r).sqrt();
+            (m, r, v200 / std::f64::consts::SQRT_2)
+        }
+        (Some(m), None, Some(s)) => {
+            let r = cosmo.r200c_kpc(m, redshift);
+            (m, r, s)
+        }
+        (Some(m), None, None) => {
+            let r = cosmo.r200c_kpc(m, redshift);
+            let v200 = (G_KPC_KMS2_PER_MSUN * m / r).sqrt();
+            (m, r, v200 / std::f64::consts::SQRT_2)
+        }
+        (None, Some(r), Some(s)) => {
+            let v200 = s * std::f64::consts::SQRT_2;
+            let m = (v200 * v200 * r / G_KPC_KMS2_PER_MSUN).max(1e9);
+            (m, r, s)
+        }
+        (None, Some(r), None) => {
+            let v200 = 10.0 * hz_kpc * r;
+            let m = (v200 * v200 * r / G_KPC_KMS2_PER_MSUN).max(1e9);
+            (m, r, v200 / std::f64::consts::SQRT_2)
+        }
+        (None, None, Some(s)) => {
+            let v200 = s * std::f64::consts::SQRT_2;
+            let r = (v200 / (10.0 * hz_kpc)).max(20.0);
+            let m = (v200 * v200 * r / G_KPC_KMS2_PER_MSUN).max(1e9);
+            (m, r, s)
+        }
+        (None, None, None) => {
+            if v_is_physical {
+                let finite_v: Vec<f64> = v_col.iter().copied().filter(|v| v.is_finite()).collect();
+                let n_v = finite_v.len().max(1) as f64;
+                let mean_v = finite_v.iter().sum::<f64>() / n_v;
+                let var_v = if finite_v.len() > 1 {
+                    finite_v
+                        .iter()
+                        .map(|&v| (v - mean_v) * (v - mean_v))
+                        .sum::<f64>()
+                        / (n_v - 1.0)
+                } else {
+                    100.0 * 100.0
+                };
+                let s = var_v.sqrt().max(15.0);
+                let v200 = s * std::f64::consts::SQRT_2;
+                let r = (v200 / (10.0 * hz_kpc)).max(20.0);
+                let m = (v200 * v200 * r / G_KPC_KMS2_PER_MSUN).max(1e9);
+                (m, r, s)
+            } else if !matches!(r_units, RadiusUnits::Normalized) {
+                let scale = match r_units {
+                    RadiusUnits::MpcOverH => 1000.0 / little_h,
+                    RadiusUnits::Kpc => 1.0,
+                    RadiusUnits::Normalized => 1.0,
+                };
+                let mut r_phys: Vec<f64> = r_col
+                    .iter()
+                    .copied()
+                    .filter(|v| v.is_finite())
+                    .map(|v| v.abs() * scale)
+                    .collect();
+                r_phys.sort_by(f64::total_cmp);
+                let r = if r_phys.is_empty() {
+                    250.0
+                } else {
+                    let p75_idx = ((r_phys.len() - 1) * 3) / 4;
+                    r_phys[p75_idx].max(20.0)
+                };
+                let v200 = 10.0 * hz_kpc * r;
+                let m = (v200 * v200 * r / G_KPC_KMS2_PER_MSUN).max(1e9);
+                (m, r, v200 / std::f64::consts::SQRT_2)
+            } else {
+                // Dimensionless normalized catalog with no host metadata: use fiducial group scale
+                // for caustic overlay without distorting already-normalized coordinates.
+                let m = 1.0e14;
+                let r = cosmo.r200c_kpc(m, redshift);
+                let v200 = (G_KPC_KMS2_PER_MSUN * m / r).sqrt();
+                (m, r, v200 / std::f64::consts::SQRT_2)
+            }
+        }
+    };
+    let c200c = c200c_opt.unwrap_or_else(|| dutton_maccio_c200c(m200c_msun, redshift, cosmo));
+
     let inv_r200c = 1.0 / r200c_kpc;
-    let mpc_h_to_r200 = (1000.0 / crate::merger_tree::PLANCK15_LITTLE_H) * inv_r200c;
+    let mpc_h_to_r200 = (1000.0 / little_h) * inv_r200c;
     let inv_sigma_v = 1.0 / sigma_v_kms;
     let mut sats = Vec::with_capacity(store.row_ids.len());
     for (idx, &sid) in store.row_ids.iter().enumerate() {
@@ -595,9 +809,19 @@ fn extract_from_session_catalog(
             .map(|v| if v > 100.0 { v.log10() } else { v })
             .unwrap_or(10.1);
         let log_ssfr = if let Some(v) = ssfr_col.and_then(|c| c.get(idx).copied()).filter(|v| v.is_finite()) {
-            if v > 0.0 { v.log10() } else { v }
+            if v > 0.0 {
+                v.log10().max(QUENCHED_LOG_SSFR_FLOOR)
+            } else if v == 0.0 {
+                QUENCHED_LOG_SSFR_FLOOR
+            } else {
+                v
+            }
         } else if let Some(sfr) = sfr_col.and_then(|c| c.get(idx).copied()).filter(|v| v.is_finite()) {
-            sfr.max(1e-4).log10() - log_mstar
+            if sfr <= 0.0 {
+                QUENCHED_LOG_SSFR_FLOOR
+            } else {
+                (sfr.log10() - log_mstar).max(QUENCHED_LOG_SSFR_FLOOR)
+            }
         } else {
             match zone {
                 RheeZone::ZoneE | RheeZone::ZoneD => -11.8,
@@ -608,7 +832,7 @@ fn extract_from_session_catalog(
         let f_hi = fhi_col
             .and_then(|c| c.get(idx).copied())
             .filter(|v| v.is_finite() && *v >= 0.0)
-            .unwrap_or_else(|| if log_ssfr < -11.0 { 0.01 } else { 0.22 });
+            .unwrap_or(if log_ssfr < quench_thresh { 0.01 } else { 0.22 });
         let t_infall = match zone {
             RheeZone::ZoneA => 0.7,
             RheeZone::ZoneB => 2.2,
@@ -638,6 +862,7 @@ fn extract_from_session_catalog(
         r200c_kpc,
         c200c,
         sigma_v_kms,
+        redshift,
         format!("Session Joined Catalog ({n_sats} satellites)"),
     ))
 }
@@ -694,7 +919,8 @@ pub fn analyze_phase_space(
                 )
             }
             "session_catalog" | "catalog" | "active" => {
-                if let Some((sats, m200, r200, c, sig, lbl)) = extract_from_session_catalog(catalog)
+                if let Some((sats, m200, r200, c, sig, z_cat, lbl)) =
+                    extract_from_session_catalog(catalog, req, quench_thresh)
                 {
                     (
                         sats,
@@ -702,7 +928,7 @@ pub fn analyze_phase_space(
                         r200,
                         c,
                         sig,
-                        0.05,
+                        z_cat,
                         "session_catalog".to_string(),
                         lbl,
                         true,
@@ -1096,6 +1322,7 @@ mod tests {
             Some(&store),
             &PhaseSpaceRequest {
                 preset: Some("session_catalog".to_string()),
+                r200c_kpc: Some(1850.0),
                 ..Default::default()
             },
         );
@@ -1167,15 +1394,17 @@ mod tests {
             Some(&store),
             &PhaseSpaceRequest {
                 preset: Some("session_catalog".to_string()),
+                r200c_kpc: Some(1850.0),
                 ..Default::default()
             },
         );
         assert!(res.from_catalog);
         assert_eq!(res.n_satellites, n);
 
-        // id = 5 has d_node = 1.0 cMpc/h -> ~0.798 R200
+        // id = 5 has d_node = 1.0 cMpc/h -> ~0.802 R200 under Planck 2018 (h = 0.6736)
         let sat_mid = res.satellites.iter().find(|s| s.id == 5).unwrap();
-        let expected = (1.0 * (1000.0 / crate::merger_tree::PLANCK15_LITTLE_H)) / 1850.0;
+        let expected =
+            (1.0 * (1000.0 / (crate::cosmology::PLANCK18_H0_KMS_MPC / 100.0))) / 1850.0;
         assert!(
             (sat_mid.r_over_r200 - expected).abs() < 1e-3,
             "expected d_node=1.0 cMpc/h -> r/R200 ~ {expected:.4}, got {:.4}",
@@ -1222,5 +1451,66 @@ mod tests {
         let res = analyze_phase_space(None, &PhaseSpaceRequest::default());
         let sum_counts: usize = res.zone_stats.iter().map(|z| z.count).sum();
         assert_eq!(sum_counts, res.n_satellites);
+    }
+
+    #[test]
+    fn r23_phase_space_uses_consistent_cosmology_for_mpc_h_and_hz() {
+        use crate::{CatalogColumn, CatalogFamily, CatalogTable, JoinMode};
+        let n = 16usize;
+        let row_ids: Vec<i64> = (1..=n as i64).collect();
+        let d_node: Vec<f64> = (0..n).map(|i| 0.25 * (i as f64 + 1.0)).collect(); // Mpc/h
+        let v_kms: Vec<f64> = (0..n).map(|i| ((i as f64) - 7.5) * 40.0).collect();
+        let table = CatalogTable {
+            id: "ps_cosmo".into(),
+            name: "cosmo_phase_space".to_string(),
+            path: "/test".into(),
+            family: CatalogFamily::TngDisperse,
+            snapshot_num: Some(99),
+            id_column: "SubfindID".into(),
+            row_ids,
+            row_count: n,
+            columns: vec![
+                CatalogColumn::from_f64("d_node", CatalogFamily::TngDisperse, d_node, None, None),
+                CatalogColumn::from_f64("v_los_kms", CatalogFamily::GenericTabular, v_kms, None, None),
+            ],
+        };
+        let store = JoinedCatalogStore::join_tables(vec![table], JoinMode::Left).unwrap();
+        let h73 = crate::cosmology::FlatLcdmCosmology::from_header(0.73, 0.25, 0.75).unwrap();
+
+        let res_p18 = analyze_phase_space(
+            Some(&store),
+            &PhaseSpaceRequest {
+                preset: Some("session_catalog".to_string()),
+                r200c_kpc: Some(1500.0),
+                redshift: Some(0.0),
+                ..Default::default()
+            },
+        );
+        let res_h73 = analyze_phase_space(
+            Some(&store),
+            &PhaseSpaceRequest {
+                preset: Some("session_catalog".to_string()),
+                r200c_kpc: Some(1500.0),
+                redshift: Some(0.0),
+                cosmology: Some(h73),
+                ..Default::default()
+            },
+        );
+
+        // M200c inferred from fixed R200c via V200 = 10 H(z) R200 must scale as (H0_h73 / H0_p18)^2.
+        let m_ratio = res_h73.m200c_msun / res_p18.m200c_msun;
+        let expected_m_ratio = (73.0_f64 / crate::cosmology::PLANCK18_H0_KMS_MPC).powi(2);
+        assert!(
+            (m_ratio - expected_m_ratio).abs() / expected_m_ratio < 1e-12,
+            "expected M200c scaling (73/67.36)^2 = {expected_m_ratio:.8}, got {m_ratio:.8}"
+        );
+
+        // d_node = 1.0 Mpc/h (id = 4) must scale inversely with the SAME h = H0/100.
+        let sat_p18 = res_p18.satellites.iter().find(|s| s.id == 4).unwrap();
+        let sat_h73 = res_h73.satellites.iter().find(|s| s.id == 4).unwrap();
+        let expected_r_p18 = (1000.0 / (crate::cosmology::PLANCK18_H0_KMS_MPC / 100.0)) / 1500.0;
+        let expected_r_h73 = (1000.0 / 0.73) / 1500.0;
+        assert!((sat_p18.r_over_r200 - expected_r_p18).abs() < 1e-9);
+        assert!((sat_h73.r_over_r200 - expected_r_h73).abs() < 1e-9);
     }
 }

@@ -8,6 +8,7 @@ import {
   externalHttpsUrl,
   getApiBase,
   getDesktopAuthToken,
+  getDesktopBackendError,
   initDesktopBackend,
   installDesktopLinkRouting,
   toServerAssetUrl,
@@ -92,6 +93,36 @@ describe('Tauri desktop dynamic port & token discovery', () => {
     assert.equal(calls.length, 2);
     assert.equal(calls[0].auth, 'Bearer deadbeefcafebabe');
     assert.equal(calls[1].auth, null);
+  });
+
+  it('initDesktopBackend rejection does not leave API_BASE pointing at http://127.0.0.1:8790 and records startup error', async () => {
+    (globalThis as Record<string, unknown>).window = {
+      location: {
+        href: 'tauri://localhost/',
+        protocol: 'tauri:',
+        hostname: 'localhost',
+        host: 'localhost',
+        origin: 'tauri://localhost',
+        search: '',
+      },
+      localStorage: { getItem: () => null },
+      __TAURI__: {
+        core: {
+          invoke: async (cmd: string) => {
+            assert.equal(cmd, 'get_embedded_server_config');
+            throw new Error('failed to bind embedded server on 127.0.0.1:0');
+          },
+        },
+      },
+    };
+
+    const cfg = await initDesktopBackend();
+    assert.equal(cfg, null);
+    assert.equal(API_BASE, '');
+    assert.equal(getApiBase(), '');
+    assert.notEqual(getApiBase(), 'http://127.0.0.1:8790');
+    assert.equal(getDesktopAuthToken(), '');
+    assert.match(getDesktopBackendError() ?? '', /failed to bind embedded server/);
   });
 
   it('portals/unified3d/index.html and cgs-hf-cache.js forward Bearer token on same-origin /api/* without leaking to external hosts', async () => {
@@ -218,11 +249,26 @@ describe('Tauri desktop dynamic port & token discovery', () => {
       windows: string[];
       permissions: unknown[];
     };
-    // Exact label: pop-out windows are labelled main-created-N and get no permissions.
+    // Exact label: pop-out windows are labelled main-created-N and must not receive updater or plugin permissions.
     assert.deepEqual(cap.windows, ['main']);
     assert.deepEqual(cap.permissions, [
       'core:event:allow-listen',
       'core:event:allow-unlisten',
+      { identifier: 'opener:allow-open-url', allow: [{ url: 'https://*' }] },
+      'allow-get-embedded-server-config',
+      'allow-desktop-update-check',
+      'allow-desktop-update-install',
+      'allow-start-openrouter-oauth-listener',
+      'allow-await-openrouter-oauth-callback',
+      'allow-cancel-openrouter-oauth-listener',
+    ]);
+    const popoutCap = JSON.parse(readFileSync(join(tauriDir, 'capabilities/popout.json'), 'utf8')) as {
+      windows: string[];
+      permissions: unknown[];
+    };
+    assert.deepEqual(popoutCap.windows, ['main-created-*']);
+    assert.deepEqual(popoutCap.permissions, [
+      'allow-get-embedded-server-config',
       { identifier: 'opener:allow-open-url', allow: [{ url: 'https://*' }] },
     ]);
     const mainRs = readFileSync(join(tauriDir, 'src/main.rs'), 'utf8');
@@ -317,6 +363,130 @@ describe('Tauri desktop dynamic port & token discovery', () => {
       invoked.map((c) => c.args?.url),
       ['https://github.com/tanmay-starslab/halosight', release],
     );
+  });
+
+  it('installDesktopLinkRouting is idempotent across repeated calls on the same window', () => {
+    const invoked: Array<{ cmd: string; args?: Record<string, unknown> }> = [];
+    const clickListeners: Array<(ev: unknown) => void> = [];
+    const win = {
+      location: { href: 'tauri://localhost/?toolkit=phoebe', protocol: 'tauri:', hostname: 'localhost', search: '?toolkit=phoebe' },
+      __TAURI__: {
+        core: {
+          invoke: async (cmd: string, args?: Record<string, unknown>) => {
+            invoked.push({ cmd, args });
+          },
+        },
+      },
+      open: () => null,
+      document: {
+        addEventListener: (type: string, fn: (ev: unknown) => void) => {
+          if (type === 'click') clickListeners.push(fn);
+        },
+      },
+    };
+    (globalThis as Record<string, unknown>).window = win;
+    assert.equal(installDesktopLinkRouting(win as unknown as Window), true);
+    const wrappedOpen = win.open;
+    assert.equal(installDesktopLinkRouting(win as unknown as Window), true);
+    assert.equal(win.open, wrappedOpen, 'second call must not double-wrap win.open');
+    assert.equal(clickListeners.length, 1, 'second call must not stack duplicate click listeners');
+
+    let prevented = false;
+    const targetUrl = 'https://arxiv.org/abs/2510.19904';
+    clickListeners[0]({
+      defaultPrevented: false,
+      button: 0,
+      target: {
+        closest: () => ({
+          href: targetUrl,
+          target: '_blank',
+          hasAttribute: () => false,
+        }),
+      },
+      preventDefault: () => {
+        prevented = true;
+      },
+    });
+    assert.equal(prevented, true);
+    assert.equal(invoked.length, 1);
+    assert.deepEqual(invoked[0], { cmd: 'plugin:opener|open_url', args: { url: targetUrl } });
+  });
+
+  it('initDesktopBackend retries transient "embedded server is not ready" errors, bounds failure, and keeps configureEmbeddedServer("", "") consistent', async () => {
+    let attempts = 0;
+    const calls: Array<{ url: string; auth: string | null }> = [];
+    const mockFetch = async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+      const headers = new Headers(init?.headers ?? (input instanceof Request ? input.headers : undefined));
+      calls.push({ url, auth: headers.get('Authorization') });
+      return new Response('{}', { status: 200 });
+    };
+
+    (globalThis as Record<string, unknown>).window = {
+      location: {
+        href: 'tauri://localhost/',
+        protocol: 'tauri:',
+        hostname: 'localhost',
+        host: 'localhost',
+        origin: 'tauri://localhost',
+        search: '',
+      },
+      localStorage: { getItem: () => null },
+      fetch: mockFetch,
+      __TAURI__: {
+        core: {
+          invoke: async () => {
+            attempts += 1;
+            if (attempts < 3) {
+              throw new Error('embedded server is not ready');
+            }
+            return {
+              port: 49200,
+              base_url: 'http://127.0.0.1:49200',
+              token: 'tok-retry-ok',
+            };
+          },
+        },
+      },
+    };
+
+    const cfg = await initDesktopBackend({ maxWaitMs: 500, initialDelayMs: 5 });
+    assert.ok(cfg);
+    assert.equal(attempts, 3);
+    assert.equal(API_BASE, 'http://127.0.0.1:49200');
+    assert.equal(getApiBase(), 'http://127.0.0.1:49200');
+
+    // installDesktopFetchAuth rewrites root-relative /live and /live/* as well as /api/*
+    const winFetch = (globalThis as unknown as { window: { fetch: typeof fetch } }).window.fetch;
+    await winFetch('/live');
+    await winFetch('/live/state?detail=1');
+    await winFetch('https://example.com/live/state');
+    assert.equal(calls.length, 3);
+    assert.equal(calls[0].url, 'http://127.0.0.1:49200/live');
+    assert.equal(calls[0].auth, 'Bearer tok-retry-ok');
+    assert.equal(calls[1].url, 'http://127.0.0.1:49200/live/state?detail=1');
+    assert.equal(calls[1].auth, 'Bearer tok-retry-ok');
+    assert.equal(calls[2].url, 'https://example.com/live/state');
+    assert.equal(calls[2].auth, null);
+
+    // configureEmbeddedServer('', '') must keep getApiBase() and API_BASE aligned inside Tauri
+    configureEmbeddedServer('', '');
+    assert.equal(API_BASE, '');
+    assert.equal(getApiBase(), '');
+
+    // Exhausted retry budget fails cleanly
+    let timeoutAttempts = 0;
+    ((globalThis as Record<string, unknown>).window as { __TAURI__: { core: { invoke: () => Promise<never> } } }).__TAURI__.core.invoke =
+      async () => {
+        timeoutAttempts += 1;
+        throw new Error('embedded server is not ready');
+      };
+    const failedCfg = await initDesktopBackend({ maxWaitMs: 25, initialDelayMs: 5 });
+    assert.equal(failedCfg, null);
+    assert.ok(timeoutAttempts >= 2);
+    assert.equal(API_BASE, '');
+    assert.equal(getApiBase(), '');
+    assert.match(getDesktopBackendError() ?? '', /not ready/);
   });
 
   it('installDesktopLinkRouting is a no-op in the browser', () => {

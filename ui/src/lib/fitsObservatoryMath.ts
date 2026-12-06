@@ -87,7 +87,7 @@ export interface ZScaleResult {
 export type Ds9CoordFrame = 'image' | 'fk5' | 'icrs';
 
 export type Ds9Region =
-  | { kind: 'circle'; cx: number; cy: number; r: number; label?: string; color?: string }
+  | { kind: 'circle'; cx: number; cy: number; r: number; label?: string; color?: string; exclude?: boolean }
   | {
       kind: 'annulus';
       cx: number;
@@ -96,6 +96,7 @@ export type Ds9Region =
       r_outer: number;
       label?: string;
       color?: string;
+      exclude?: boolean;
     }
   | {
       kind: 'box';
@@ -106,6 +107,7 @@ export type Ds9Region =
       angle_deg: number;
       label?: string;
       color?: string;
+      exclude?: boolean;
     }
   | {
       kind: 'ellipse';
@@ -116,12 +118,14 @@ export type Ds9Region =
       angle_deg: number;
       label?: string;
       color?: string;
+      exclude?: boolean;
     }
   | {
       kind: 'polygon';
       vertices: Array<[number, number]>;
       label?: string;
       color?: string;
+      exclude?: boolean;
     }
   | {
       kind: 'slit';
@@ -132,6 +136,7 @@ export type Ds9Region =
       width_px: number;
       label?: string;
       color?: string;
+      exclude?: boolean;
     };
 
 export interface Ds9ParseResult {
@@ -602,18 +607,28 @@ export function computeZScale(
     return { z1: 0, z2: 1, zmin: 0, zmax: 1, median: 0.5, slope: 0, nSamples: 0, converged: false };
   }
 
-  // Evenly stride across the full image to gather representative samples
-  const stride = Math.max(1, Math.floor(n / maxSamples));
-  const samples: number[] = [];
-  for (let i = 0; i < n; i += stride) {
+  // Collect finite pixels before striding so sparse/masked 2D maps are not starved of samples
+  const finite: number[] = [];
+  for (let i = 0; i < n; i++) {
     const v = values[i];
     if (v !== null && v !== undefined && Number.isFinite(v)) {
-      samples.push(v);
+      finite.push(v);
     }
   }
 
-  if (samples.length === 0) {
+  if (finite.length === 0) {
     return { z1: 0, z2: 1, zmin: 0, zmax: 1, median: 0.5, slope: 0, nSamples: 0, converged: false };
+  }
+
+  let samples: number[];
+  if (finite.length <= maxSamples) {
+    samples = finite;
+  } else {
+    samples = [];
+    const step = finite.length / maxSamples;
+    for (let k = 0; k < maxSamples; k++) {
+      samples.push(finite[Math.min(finite.length - 1, Math.floor(k * step))]);
+    }
   }
 
   samples.sort((a, b) => a - b);
@@ -754,7 +769,7 @@ function parseDs9Length(
  * tangent-plane offsets `(dWestArcsec, dNorthArcsec)` where West = -East and North = +Dec.
  * For standard North-up East-left WCS (`CD = [[-s, 0], [0, s]]`), this equals `[[s, 0], [0, s]]`.
  */
-function computeLocalSkyJacobian(
+export function computeLocalSkyJacobian(
   wcs: WcsParams,
   px: number,
   py: number,
@@ -786,7 +801,7 @@ function computeLocalSkyJacobian(
   return [a11, a12, a21, a22];
 }
 
-function invert2x2(
+export function invert2x2(
   m: [number, number, number, number],
 ): [number, number, number, number] | null {
   const [a, b, c, d] = m;
@@ -809,7 +824,7 @@ function normalizeAngle360(deg: number): number {
  * Transform an ellipse `(rx, ry, angleDeg)` through an arbitrary invertible 2x2 matrix `m`
  * using the exact singular value decomposition of `m * E`.
  */
-function transformEllipse2x2(
+export function transformEllipse2x2(
   m: [number, number, number, number],
   rx: number,
   ry: number,
@@ -852,7 +867,7 @@ function transformEllipse2x2(
  * Returns `isBox: true` when transformed edge vectors remain orthogonal; otherwise returns
  * the exact transformed half-edge vectors `u`, `v` for parallelogram / polygon representation.
  */
-function transformBox2x2(
+export function transformBox2x2(
   m: [number, number, number, number],
   width: number,
   height: number,
@@ -889,6 +904,36 @@ function transformBox2x2(
     angleDeg: isBox ? normalizeAngle360(Math.atan2(uy, ux) * RAD2DEG) : 0,
     u: [ux, uy],
     v: [vx, vy],
+  };
+}
+
+/**
+ * Compute normalized canvas-space North and East compass unit vectors from the local WCS Jacobian.
+ * When `yUp` is true (FITS convention: pixel y=0 at bottom), pixel +dy maps to canvas -dy.
+ */
+export function computeWcsCompassVectors(
+  wcs: WcsParams,
+  px: number,
+  py: number,
+  yUp = true,
+): { north: [number, number]; east: [number, number] } {
+  const jac = computeLocalSkyJacobian(wcs, px, py);
+  const inv = jac ? invert2x2(jac) : null;
+  if (!inv) {
+    return { north: [0, -1], east: [-1, 0] };
+  }
+  const ySign = yUp ? -1 : 1;
+  // inv maps (dWest, dNorth) -> (dx_px, dy_px)
+  // North = (0, +1) -> (inv[1], inv[3]); East = (-1, 0) -> (-inv[0], -inv[2])
+  const nx = inv[1];
+  const ny = inv[3] * ySign;
+  const nLen = Math.hypot(nx, ny) || 1;
+  const ex = -inv[0];
+  const ey = -inv[2] * ySign;
+  const eLen = Math.hypot(ex, ey) || 1;
+  return {
+    north: [nx / nLen, ny / nLen],
+    east: [ex / eLen, ey / eLen],
   };
 }
 
@@ -960,14 +1005,20 @@ export function parseDs9Regions(text: string, wcs?: WcsParams): Ds9ParseResult {
         continue;
       }
 
-      const m = stmt.match(/^[+-]?([a-zA-Z]+)\s*\(([^)]+)\)$/);
+      const m = stmt.match(/^([+-])?\s*([a-zA-Z]+)\s*\(([^)]+)\)$/);
       if (!m) {
         warnings.push(`Line ${lineIdx + 1}: unrecognized syntax "${stmt}"`);
         continue;
       }
-      const shape = m[1].toLowerCase();
-      const args = m[2].split(',').map((a) => a.trim());
+      const exclude = m[1] === '-';
+      const shape = m[2].toLowerCase();
+      const args = m[3].split(',').map((a) => a.trim());
       const isSky = frame === 'fk5' || frame === 'icrs';
+      const metaFields = {
+        ...(label !== undefined ? { label } : {}),
+        ...(color !== undefined ? { color } : {}),
+        ...(exclude ? { exclude: true } : {}),
+      };
 
       if (isSky && !wcs) {
         warnings.push(`Line ${lineIdx + 1}: WCS required to convert ${frame} region "${shape}"`);
@@ -982,7 +1033,7 @@ export function parseDs9Regions(text: string, wcs?: WcsParams): Ds9ParseResult {
           continue;
         }
         if (!isSky || rLen.unit === 'px') {
-          regions.push({ kind: 'circle', cx: pt.x, cy: pt.y, r: rLen.value, label, color });
+          regions.push({ kind: 'circle', cx: pt.x, cy: pt.y, r: rLen.value, ...metaFields });
         } else {
           const jac = computeLocalSkyJacobian(wcs!, pt.x, pt.y);
           const inv = jac ? invert2x2(jac) : null;
@@ -992,7 +1043,7 @@ export function parseDs9Regions(text: string, wcs?: WcsParams): Ds9ParseResult {
           }
           const t = transformEllipse2x2(inv, rLen.value, rLen.value, 0);
           if (t.isCircular) {
-            regions.push({ kind: 'circle', cx: pt.x, cy: pt.y, r: 0.5 * (t.rx + t.ry), label, color });
+            regions.push({ kind: 'circle', cx: pt.x, cy: pt.y, r: 0.5 * (t.rx + t.ry), ...metaFields });
           } else {
             regions.push({
               kind: 'ellipse',
@@ -1001,8 +1052,7 @@ export function parseDs9Regions(text: string, wcs?: WcsParams): Ds9ParseResult {
               rx: t.rx,
               ry: t.ry,
               angle_deg: t.angleDeg,
-              label,
-              color,
+              ...metaFields,
             });
           }
         }
@@ -1024,7 +1074,7 @@ export function parseDs9Regions(text: string, wcs?: WcsParams): Ds9ParseResult {
         const r1 = r1Len.unit === 'arcsec' ? r1Len.value * localPxPerArcsec : r1Len.value;
         const r2 = r2Len.unit === 'arcsec' ? r2Len.value * localPxPerArcsec : r2Len.value;
         if (r2 > r1 && r1 >= 0) {
-          regions.push({ kind: 'annulus', cx: pt.x, cy: pt.y, r_inner: r1, r_outer: r2, label, color });
+          regions.push({ kind: 'annulus', cx: pt.x, cy: pt.y, r_inner: r1, r_outer: r2, ...metaFields });
         } else {
           warnings.push(`Line ${lineIdx + 1}: invalid annulus arguments`);
         }
@@ -1045,8 +1095,7 @@ export function parseDs9Regions(text: string, wcs?: WcsParams): Ds9ParseResult {
             width: wLen.value,
             height: hLen.value,
             angle_deg: angle,
-            label,
-            color,
+            ...metaFields,
           });
         } else {
           const jac = computeLocalSkyJacobian(wcs!, pt.x, pt.y);
@@ -1067,8 +1116,7 @@ export function parseDs9Regions(text: string, wcs?: WcsParams): Ds9ParseResult {
               width: t.width,
               height: t.height,
               angle_deg: t.angleDeg,
-              label,
-              color,
+              ...metaFields,
             });
           } else {
             const [ux, uy] = t.u;
@@ -1081,8 +1129,7 @@ export function parseDs9Regions(text: string, wcs?: WcsParams): Ds9ParseResult {
                 [pt.x + ux + vx, pt.y + uy + vy],
                 [pt.x - ux + vx, pt.y - uy + vy],
               ],
-              label,
-              color,
+              ...metaFields,
             });
           }
         }
@@ -1103,8 +1150,7 @@ export function parseDs9Regions(text: string, wcs?: WcsParams): Ds9ParseResult {
             rx: rxLen.value,
             ry: ryLen.value,
             angle_deg: angle,
-            label,
-            color,
+            ...metaFields,
           });
         } else {
           const jac = computeLocalSkyJacobian(wcs!, pt.x, pt.y);
@@ -1124,8 +1170,7 @@ export function parseDs9Regions(text: string, wcs?: WcsParams): Ds9ParseResult {
             rx: t.rx,
             ry: t.ry,
             angle_deg: t.angleDeg,
-            label,
-            color,
+            ...metaFields,
           });
         }
       } else if (shape === 'polygon' && args.length >= 6 && args.length % 2 === 0) {
@@ -1140,7 +1185,7 @@ export function parseDs9Regions(text: string, wcs?: WcsParams): Ds9ParseResult {
           verts.push([pt.x, pt.y]);
         }
         if (valid && verts.length >= 3) {
-          regions.push({ kind: 'polygon', vertices: verts, label, color });
+          regions.push({ kind: 'polygon', vertices: verts, ...metaFields });
         } else {
           warnings.push(`Line ${lineIdx + 1}: invalid polygon arguments`);
         }
@@ -1150,7 +1195,7 @@ export function parseDs9Regions(text: string, wcs?: WcsParams): Ds9ParseResult {
         const wMatch = meta.match(/\bwidth\s*=\s*([0-9.]+)/i);
         const widthPx = wMatch ? Math.max(1, Number(wMatch[1])) : 3.0;
         if (p0 && p1) {
-          regions.push({ kind: 'slit', x0: p0.x, y0: p0.y, x1: p1.x, y1: p1.y, width_px: widthPx, label, color });
+          regions.push({ kind: 'slit', x0: p0.x, y0: p0.y, x1: p1.x, y1: p1.y, width_px: widthPx, ...metaFields });
         } else {
           warnings.push(`Line ${lineIdx + 1}: invalid line arguments`);
         }
@@ -1204,20 +1249,21 @@ export function exportDs9Regions(
   };
 
   for (const reg of regions) {
+    const prefix = reg.exclude ? '-' : '';
     if (reg.kind === 'circle') {
       const pt = fmtPoint(reg.cx, reg.cy);
       if (!pt) continue;
       if (!isSky || !wcs) {
-        lines.push(`circle(${pt},${reg.r.toFixed(4)})${fmtMeta(reg)}`);
+        lines.push(`${prefix}circle(${pt},${reg.r.toFixed(4)})${fmtMeta(reg)}`);
       } else {
         const jac = computeLocalSkyJacobian(wcs, reg.cx, reg.cy);
         if (!jac) continue;
         const t = transformEllipse2x2(jac, reg.r, reg.r, 0);
         if (t.isCircular) {
-          lines.push(`circle(${pt},${fmtArcsec(0.5 * (t.rx + t.ry))})${fmtMeta(reg)}`);
+          lines.push(`${prefix}circle(${pt},${fmtArcsec(0.5 * (t.rx + t.ry))})${fmtMeta(reg)}`);
         } else {
           lines.push(
-            `ellipse(${pt},${fmtArcsec(t.rx)},${fmtArcsec(t.ry)},${t.angleDeg.toFixed(2)})${fmtMeta(reg)}`,
+            `${prefix}ellipse(${pt},${fmtArcsec(t.rx)},${fmtArcsec(t.ry)},${t.angleDeg.toFixed(2)})${fmtMeta(reg)}`,
           );
         }
       }
@@ -1225,13 +1271,13 @@ export function exportDs9Regions(
       const pt = fmtPoint(reg.cx, reg.cy);
       if (!pt) continue;
       if (!isSky || !wcs) {
-        lines.push(`annulus(${pt},${reg.r_inner.toFixed(4)},${reg.r_outer.toFixed(4)})${fmtMeta(reg)}`);
+        lines.push(`${prefix}annulus(${pt},${reg.r_inner.toFixed(4)},${reg.r_outer.toFixed(4)})${fmtMeta(reg)}`);
       } else {
         const jac = computeLocalSkyJacobian(wcs, reg.cx, reg.cy);
         if (!jac) continue;
         const localArcsecPerPx = Math.sqrt(Math.abs(jac[0] * jac[3] - jac[1] * jac[2]));
         lines.push(
-          `annulus(${pt},${fmtArcsec(reg.r_inner * localArcsecPerPx)},${fmtArcsec(reg.r_outer * localArcsecPerPx)})${fmtMeta(reg)}`,
+          `${prefix}annulus(${pt},${fmtArcsec(reg.r_inner * localArcsecPerPx)},${fmtArcsec(reg.r_outer * localArcsecPerPx)})${fmtMeta(reg)}`,
         );
       }
     } else if (reg.kind === 'box') {
@@ -1239,7 +1285,7 @@ export function exportDs9Regions(
       if (!pt) continue;
       if (!isSky || !wcs) {
         lines.push(
-          `box(${pt},${reg.width.toFixed(4)},${reg.height.toFixed(4)},${reg.angle_deg.toFixed(2)})${fmtMeta(reg)}`,
+          `${prefix}box(${pt},${reg.width.toFixed(4)},${reg.height.toFixed(4)},${reg.angle_deg.toFixed(2)})${fmtMeta(reg)}`,
         );
       } else {
         const jac = computeLocalSkyJacobian(wcs, reg.cx, reg.cy);
@@ -1247,7 +1293,7 @@ export function exportDs9Regions(
         const t = transformBox2x2(jac, reg.width, reg.height, reg.angle_deg);
         if (t.isBox) {
           lines.push(
-            `box(${pt},${fmtArcsec(t.width)},${fmtArcsec(t.height)},${t.angleDeg.toFixed(2)})${fmtMeta(reg)}`,
+            `${prefix}box(${pt},${fmtArcsec(t.width)},${fmtArcsec(t.height)},${t.angleDeg.toFixed(2)})${fmtMeta(reg)}`,
           );
         } else {
           const theta = reg.angle_deg * DEG2RAD;
@@ -1269,7 +1315,7 @@ export function exportDs9Regions(
             if (p) pts.push(p);
           }
           if (pts.length === 4) {
-            lines.push(`polygon(${pts.join(',')})${fmtMeta(reg)}`);
+            lines.push(`${prefix}polygon(${pts.join(',')})${fmtMeta(reg)}`);
           }
         }
       }
@@ -1278,14 +1324,14 @@ export function exportDs9Regions(
       if (!pt) continue;
       if (!isSky || !wcs) {
         lines.push(
-          `ellipse(${pt},${reg.rx.toFixed(4)},${reg.ry.toFixed(4)},${reg.angle_deg.toFixed(2)})${fmtMeta(reg)}`,
+          `${prefix}ellipse(${pt},${reg.rx.toFixed(4)},${reg.ry.toFixed(4)},${reg.angle_deg.toFixed(2)})${fmtMeta(reg)}`,
         );
       } else {
         const jac = computeLocalSkyJacobian(wcs, reg.cx, reg.cy);
         if (!jac) continue;
         const t = transformEllipse2x2(jac, reg.rx, reg.ry, reg.angle_deg);
         lines.push(
-          `ellipse(${pt},${fmtArcsec(t.rx)},${fmtArcsec(t.ry)},${t.angleDeg.toFixed(2)})${fmtMeta(reg)}`,
+          `${prefix}ellipse(${pt},${fmtArcsec(t.rx)},${fmtArcsec(t.ry)},${t.angleDeg.toFixed(2)})${fmtMeta(reg)}`,
         );
       }
     } else if (reg.kind === 'polygon' && reg.vertices.length >= 3) {
@@ -1295,14 +1341,14 @@ export function exportDs9Regions(
         if (p) pts.push(p);
       }
       if (pts.length >= 3) {
-        lines.push(`polygon(${pts.join(',')})${fmtMeta(reg)}`);
+        lines.push(`${prefix}polygon(${pts.join(',')})${fmtMeta(reg)}`);
       }
     } else if (reg.kind === 'slit') {
       const p0 = fmtPoint(reg.x0, reg.y0);
       const p1 = fmtPoint(reg.x1, reg.y1);
       if (p0 && p1) {
         lines.push(
-          `line(${p0},${p1})${fmtMeta(reg, `line=0 0 width=${reg.width_px.toFixed(2)}`)}`,
+          `${prefix}line(${p0},${p1})${fmtMeta(reg, `line=0 0 width=${reg.width_px.toFixed(2)}`)}`,
         );
       }
     }

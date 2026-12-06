@@ -5,8 +5,9 @@
 //! in which case the missing toolchain is a failure.
 
 use cgs_core::io::multifile::{
-    compute_deferred_star_hsml, load_hdf5_subvolume_deferring_star_hsml,
-    store_deferred_star_hsml, DEFERRED_STAR_HSML_PLACEHOLDER_KPC,
+    build_sidecar_index, compute_deferred_star_hsml, load_hdf5_subvolume_deferring_star_hsml,
+    load_multifile_subvolume_with_bbox, store_deferred_star_hsml,
+    DEFERRED_STAR_HSML_PLACEHOLDER_KPC,
 };
 use cgs_core::{load_hdf5_subvolume, SimFormat, SubvolumeFilter};
 use std::path::{Path, PathBuf};
@@ -22,12 +23,12 @@ const FIRE_HELIUM: f64 = 0.25;
 /// App-wide solar metallicity convention, applied to every code (Asplund et al. 2009, as adopted
 /// by Pillepich et al. 2018 for TNG). FIRE-2 papers normalise to 0.02 (Hopkins et al. 2018).
 const Z_SUN: f64 = 0.0127;
-const UNIT_LENGTH_CM: f64 = 3.085_678e21;
+const UNIT_LENGTH_CM: f64 = 3.085_677_581_491_367e21;
 // Mass and velocity units are 2x the Gadget defaults on purpose (see hdf5_fixture.py).
-const UNIT_MASS_G: f64 = 2.0 * 1.989e43;
+const UNIT_MASS_G: f64 = 2.0 * 1.988_409_870_698_051e43;
 const UNIT_VEL_CMS: f64 = 2.0e5;
 // The SIMBA fixture has no Unit* attributes, like real SIMBA snapshots: GIZMO defaults apply.
-const GIZMO_UNIT_MASS_G: f64 = 1.989e43;
+const GIZMO_UNIT_MASS_G: f64 = 1.988_409_870_698_051e43;
 const GIZMO_UNIT_VEL_CMS: f64 = 1.0e5;
 const SWIFT_KERNEL_GAMMA_M4: f64 = 1.825_741_858_350_553_8; // sqrt(10 / 3)
 const A: f64 = 0.5; // Redshift = 1
@@ -45,8 +46,9 @@ fn write_fixture(flavor: &str, tag: &str) -> Option<PathBuf> {
 
 /// [`write_fixture`] plus `n_stars` PartType4 stars without `StellarHsml`.
 fn write_fixture_with_stars(flavor: &str, tag: &str, n_stars: usize) -> Option<PathBuf> {
+    let ext = if flavor == "fire_snapdir" { "" } else { ".hdf5" };
     let out = std::env::temp_dir().join(format!(
-        "cgs_bridge_e2e_{}_{tag}_{flavor}.hdf5",
+        "cgs_bridge_e2e_{}_{tag}_{flavor}{ext}",
         std::process::id()
     ));
     let script = repo_root().join("scripts/tests/hdf5_fixture.py");
@@ -96,7 +98,7 @@ fn check_flavor(flavor: &str, format_ok: fn(&SimFormat) -> bool) {
     assert_eq!((cosmo.h0_kms_mpc, cosmo.omega_m), (100.0 * H, 0.3089));
 
     let rel = |got: f32, want: f64| ((got as f64 - want) / want).abs();
-    let has_elem_block = matches!(flavor, "fire" | "simba" | "eagle");
+    let has_elem_block = matches!(flavor, "fire" | "simba" | "eagle" | "swift");
     let has_per_cell_xh = matches!(flavor, "fire" | "simba" | "eagle" | "swift");
     // GIZMO/EAGLE element fractions carry the per-cell X_H block (CGS1 flag 1 << 7, #1448); the
     // trailer after it (disk frame, star count) must still decode.
@@ -201,7 +203,7 @@ fn check_flavor(flavor: &str, format_ok: fn(&SimFormat) -> bool) {
                 rel(snap.x_hi[i], 0.01 * (1.0 + fi)) < 1e-6,
                 "simba cell {i}: x_HI"
             );
-            let dust = 1e-7 * GIZMO_UNIT_MASS_G / 1.98847e33 / H;
+            let dust = 1e-7 * GIZMO_UNIT_MASS_G / cgs_core::universal_import::MSUN_G / H;
             assert!(rel(snap.dust_msun[i], dust) < 1e-5, "simba cell {i}: dust");
         }
 
@@ -213,7 +215,7 @@ fn check_flavor(flavor: &str, format_ok: fn(&SimFormat) -> bool) {
             );
         }
 
-        if matches!(flavor, "fire" | "simba" | "eagle") {
+        if matches!(flavor, "fire" | "simba" | "eagle" | "gadget4") {
             // SmoothingLength = 5 ckpc/h (SIMBA: wins over AGS-Softening = 0.5).
             assert!(
                 rel(snap.hsml_kpc[i], 5.0 * A / H) < 1e-5,
@@ -236,6 +238,24 @@ fn check_flavor(flavor: &str, format_ok: fn(&SimFormat) -> bool) {
                 rel(snap.hsml_kpc[i], want_hsml) < 1e-5,
                 "ramses cell {i}: hsml={} want {want_hsml}",
                 snap.hsml_kpc[i]
+            );
+        } else if flavor == "gadget4" {
+            let b_scale =
+                (H / (A * A)) * (unit_mass_g / UNIT_LENGTH_CM.powi(3)).sqrt() * unit_vel_cms * 1.0e6;
+            assert!(
+                rel(snap.bx_ug[i], 3.0e-6 * b_scale) < 1e-5,
+                "gadget4 cell {i}: bx_ug={}",
+                snap.bx_ug[i]
+            );
+            assert!(
+                rel(snap.by_ug[i], 4.0e-6 * b_scale) < 1e-5,
+                "gadget4 cell {i}: by_ug={}",
+                snap.by_ug[i]
+            );
+            assert!(
+                snap.bz_ug[i].abs() < 1e-12,
+                "gadget4 cell {i}: bz_ug={}",
+                snap.bz_ug[i]
             );
         }
     }
@@ -263,12 +283,18 @@ fn hdf5_bridge_eagle_cutout_units_end_to_end() {
 
 #[test]
 fn hdf5_bridge_swift_cutout_units_end_to_end() {
-    check_flavor("swift", |f| matches!(f, SimFormat::Gadget4));
+    check_flavor("swift", |f| matches!(f, SimFormat::Swift));
 }
 
 #[test]
 fn hdf5_bridge_ramses_cutout_units_end_to_end() {
     check_flavor("ramses", |f| matches!(f, SimFormat::Ramses));
+}
+
+#[test]
+fn hdf5_bridge_gadget4_cutout_units_end_to_end() {
+    assert!(SimFormat::Gadget4.uses_eeos());
+    check_flavor("gadget4", |f| matches!(f, SimFormat::Gadget4));
 }
 
 /// #1412: the core loader passes `--center x,y,z` as its own argv entry, and a negative first
@@ -468,4 +494,399 @@ fn deferred_star_hsml_survives_the_snapshot_cache() {
         let _ = std::fs::remove_file(p);
     }
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn swift_native_direct_format_id_eeos_parity_and_virtual_shard_multifile() {
+    use cgs_core::universal_import::{
+        convert_to_gas_snapshot, inspect_parsed_dataset, load_native_snapshot_direct,
+        parse_dataset_path, MPC_CM, MSUN_G, M_PROTON_G,
+    };
+
+    let python = std::env::var("CGS_PYTHON").unwrap_or_else(|_| "python3".into());
+    let dir = std::env::temp_dir().join(format!("cgs_swift_e2e_{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let h5_path = dir.join("swift_eeos.hdf5");
+    let json_path = dir.join("swift_eeos.swift.json");
+    let shard_dir = dir.join("colibre_snap");
+    let _ = std::fs::create_dir_all(&shard_dir);
+
+    let yr_to_s = cgs_core::reionization::YR_TO_S;
+    let gyr_s = 1.0e9 * yr_to_s;
+    let u_m = 1.0e10 * MSUN_G;
+    let u_l = MPC_CM;
+    let u_rho = u_m / (u_l * u_l * u_l);
+    // n_H = 0.05 cm^-3 with Z = 1.5 Z_sun: below Gadget4's 0.085 floor, above EAGLE/SWIFT's ~0.021 floor!
+    let nh_target = 0.05_f64;
+    let x_h = 0.76_f64;
+    let a = 0.5_f64;
+    let rho_code = (nh_target * M_PROTON_G / x_h) * a.powi(3) / u_rho;
+    let z_mass_frac = 1.5 * cgs_core::snapshot::Z_SOLAR_MASS_FRAC;
+
+    let script = r#"
+import sys, h5py, numpy as np
+h5_path, shard_dir, u_l, u_m, gyr_s, rho_code, z_frac = (
+    sys.argv[1], sys.argv[2], float(sys.argv[3]), float(sys.argv[4]),
+    float(sys.argv[5]), float(sys.argv[6]), float(sys.argv[7]),
+)
+def write_swift_h5(path, coords, is_virtual=False):
+    with h5py.File(path, "w") as f:
+        hdr = f.create_group("Header")
+        hdr.attrs["Redshift"] = 1.0
+        hdr.attrs["Scale-factor"] = 0.5
+        hdr.attrs["BoxSize"] = np.array([2.0, 2.0, 2.0], dtype=np.float64)
+        hdr.attrs["NumFilesPerSnapshot"] = 1 if is_virtual else 2
+        hdr.attrs["NumPart_ThisFile"] = np.array([len(coords), 0, 0, 0, 0, 0], dtype=np.int64)
+        hdr.attrs["NumPart_Total"] = np.array([8 if not is_virtual else 8, 0, 0, 0, 0, 0], dtype=np.int64)
+        hdr.attrs["Cosmological run"] = 1
+        f.create_group("Code").attrs["Code"] = "SWIFT"
+        u = f.create_group("Units")
+        u.attrs["Unit length in cgs (U_L)"] = u_l
+        u.attrs["Unit mass in cgs (U_M)"] = u_m
+        u.attrs["Unit time in cgs (U_t)"] = gyr_s
+        c = f.create_group("Cosmology")
+        c.attrs["h"] = 0.6777
+        c.attrs["Omega_m"] = 0.307
+        c.attrs["Omega_lambda"] = 0.693
+        c.attrs["Redshift"] = 1.0
+        c.attrs["Scale-factor"] = 0.5
+        f.create_group("HydroScheme").attrs["Kernel function"] = "Cubic spline (M4)"
+        p0 = f.create_group("PartType0")
+        n = len(coords)
+        p0.create_dataset("Coordinates", data=np.array(coords, dtype=np.float64))
+        p0.create_dataset("Velocities", data=np.zeros((n, 3), dtype=np.float64))
+        p0.create_dataset("Densities", data=np.full(n, rho_code, dtype=np.float64))
+        p0.create_dataset("Temperatures", data=np.full(n, 1.0e6, dtype=np.float64))
+        p0.create_dataset("Masses", data=np.full(n, 1.0e-4, dtype=np.float64))
+        p0.create_dataset("SmoothingLengths", data=np.full(n, 0.002, dtype=np.float64))
+        p0.create_dataset("SmoothedMetalMassFractions", data=np.full(n, z_frac, dtype=np.float64))
+        p0.create_dataset("StarFormationRates", data=np.full(n, 0.25, dtype=np.float64))
+
+write_swift_h5(h5_path, [[0.1, 0.1, 0.1], [0.9, 0.1, 0.1], [0.1, 0.9, 0.1], [0.1, 0.1, 0.9]], is_virtual=True)
+# Virtual master + 2 shards in shard_dir
+import os
+write_swift_h5(os.path.join(shard_dir, "colibre_0010.hdf5"), [[0.5, 0.5, 0.5]], is_virtual=True)
+write_swift_h5(os.path.join(shard_dir, "colibre_0010.0.hdf5"), [[0.1, 0.1, 0.1], [0.2, 0.1, 0.1], [0.1, 0.2, 0.1], [0.1, 0.1, 0.2]])
+write_swift_h5(os.path.join(shard_dir, "colibre_0010.1.hdf5"), [[0.3, 0.1, 0.1], [0.4, 0.1, 0.1], [0.3, 0.2, 0.1], [0.3, 0.1, 0.2]])
+"#;
+    let out = std::process::Command::new(&python)
+        .arg("-c")
+        .arg(script)
+        .arg(&h5_path)
+        .arg(&shard_dir)
+        .arg(u_l.to_string())
+        .arg(u_m.to_string())
+        .arg(gyr_s.to_string())
+        .arg(rho_code.to_string())
+        .arg(z_mass_frac.to_string())
+        .output();
+    match out {
+        Ok(o) if o.status.success() => {}
+        other => {
+            eprintln!("skipping swift e2e test (needs python3 + h5py + numpy): {other:?}");
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+    }
+
+    // 1. load_native_snapshot_direct reports format_id == "swift_hdf5", SimFormat::Swift, and eEOS clamps
+    let (snap_h5, diag_h5) = load_native_snapshot_direct(&h5_path, None, None).unwrap();
+    assert_eq!(snap_h5.meta.format, SimFormat::Swift);
+    assert_eq!(diag_h5.format_id, "swift_hdf5");
+    assert_eq!(snap_h5.meta.eeos_reconstructed_cells, 4);
+    assert!(snap_h5.temp_k.iter().all(|&t| t < 1.0e5));
+    assert!((snap_h5.metallicity_zsun[0] as f64 - 1.5).abs() < 1e-4);
+    assert!((snap_h5.sfr_msun_yr[0] as f64 - 2.5).abs() < 1e-4);
+
+    // 2. Identical .swift.json produces matching SimFormat::Swift and eEOS clamping
+    let swift_json = serde_json::json!({
+        "code": "SWIFT",
+        "Header": { "Redshift": 1.0, "Scale-factor": 0.5, "BoxSize": [2.0, 2.0, 2.0], "Cosmological run": 1 },
+        "Units": { "Unit length in cgs (U_L)": u_l, "Unit mass in cgs (U_M)": u_m, "Unit time in cgs (U_t)": gyr_s },
+        "Cosmology": { "h": 0.6777, "Omega_m": 0.307, "Omega_lambda": 0.693, "Redshift": 1.0, "Scale-factor": 0.5 },
+        "HydroScheme": { "Kernel function": "Cubic spline (M4)" },
+        "PartType0": {
+            "Coordinates": [[0.1, 0.1, 0.1], [0.9, 0.1, 0.1], [0.1, 0.9, 0.1], [0.1, 0.1, 0.9]],
+            "Velocities": vec![[0.0, 0.0, 0.0]; 4],
+            "Densities": vec![rho_code; 4],
+            "Temperatures": vec![1.0e6; 4],
+            "Masses": vec![1.0e-4; 4],
+            "SmoothingLengths": vec![0.002; 4],
+            "SmoothedMetalMassFractions": vec![z_mass_frac; 4],
+            "StarFormationRates": vec![0.25; 4]
+        }
+    });
+    std::fs::write(&json_path, swift_json.to_string()).unwrap();
+    let raw_json = parse_dataset_path(&json_path).unwrap();
+    let rep_json = inspect_parsed_dataset(&raw_json, None, None).unwrap();
+    let (mut snap_json, diag_json) =
+        convert_to_gas_snapshot(&raw_json, &rep_json.suggested_mapping, &rep_json.suggested_units, None)
+            .unwrap();
+    let _ = snap_json.apply_eeos_cold_phase();
+    assert_eq!(snap_json.meta.format, SimFormat::Swift);
+    assert_eq!(diag_json.format_id, "swift_hdf5");
+    assert_eq!(snap_json.meta.eeos_reconstructed_cells, snap_h5.meta.eeos_reconstructed_cells);
+    assert!(((snap_json.temp_k[0] - snap_h5.temp_k[0]) / snap_h5.temp_k[0]).abs() < 1e-4);
+    assert!(((snap_json.sfr_msun_yr[0] - snap_h5.sfr_msun_yr[0]) / snap_h5.sfr_msun_yr[0]).abs() < 1e-4);
+    assert!(((snap_json.meta.box_size_kpc - snap_h5.meta.box_size_kpc) / snap_h5.meta.box_size_kpc).abs() < 1e-5);
+
+    // 3. SWIFT multi-file virtual .hdf5 + .0.hdf5..1.hdf5 shards load cleanly
+    let (snap_multi, stats_multi) = load_hdf5_subvolume(&shard_dir, &SubvolumeFilter::default()).unwrap();
+    assert_eq!(stats_multi.shards_total, 2);
+    assert_eq!(stats_multi.shards_read, 2);
+    assert_eq!(snap_multi.len(), 8);
+    assert_eq!(snap_multi.meta.format, SimFormat::Swift);
+    assert!((snap_multi.metallicity_zsun[0] as f64 - 1.5).abs() < 1e-4);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn hdf5_bridge_fire2_multishard_snapdir_with_stars_end_to_end() {
+    let Some(snapdir) = write_fixture_with_stars("fire_snapdir", "snapdir", 24) else {
+        return;
+    };
+    let result = load_hdf5_subvolume(&snapdir, &SubvolumeFilter::default());
+    let _ = std::fs::remove_dir_all(&snapdir);
+    let (snap, stats) = result.expect("multi-shard FIRE-2 snapdir load");
+    assert_eq!(snap.meta.format, SimFormat::GizmoFire);
+    assert_eq!(snap.len(), 64);
+    assert_eq!(stats.shards_total, 2);
+    assert_eq!(stats.shards_read, 2);
+    let stars = snap.stars.as_ref().expect("PartType4 stars from shard 1");
+    assert_eq!(stars.len(), 24);
+    assert!(stars.age_gyr.iter().all(|&a| a.is_finite() && a > 0.0));
+    assert!(stars
+        .metallicity_zsun
+        .iter()
+        .all(|&z| (z - 1.0).abs() < 1e-4));
+}
+
+#[test]
+fn hdf5_bridge_fire2_and_nonmetal_gizmo_skip_eeos_clamp_end_to_end() {
+    for flavor in ["fire_dense", "fire_nonmetal"] {
+        let Some(path) = write_fixture(flavor, "eeos_bypass") else {
+            return;
+        };
+        let result = load_hdf5_subvolume(&path, &SubvolumeFilter::default());
+        let _ = std::fs::remove_file(&path);
+        let (snap, _) = result.expect("dense GIZMO/FIRE-2 load");
+        assert_eq!(snap.meta.format, SimFormat::GizmoFire, "{flavor}");
+        assert_eq!(
+            snap.meta.eeos_reconstructed_cells, 0,
+            "{flavor}: FIRE-2/GIZMO must bypass SH03 eEOS clamp"
+        );
+        assert!(
+            snap.nh_cm3.iter().all(|&nh| nh >= 0.5),
+            "{flavor}: expected high-density gas"
+        );
+        assert!(
+            snap.temp_k.iter().all(|&t| (t - 120.0).abs() < 1e-3),
+            "{flavor}: cold dense gas must keep 120 K without 1000 K eEOS clamp"
+        );
+    }
+}
+
+#[test]
+fn hdf5_bridge_fire2_isolated_and_fire3_15col_end_to_end() {
+    let Some(iso_path) = write_fixture_with_stars("fire_isolated", "iso", 8) else {
+        return;
+    };
+    let iso_res = load_hdf5_subvolume(&iso_path, &SubvolumeFilter::default());
+    let _ = std::fs::remove_file(&iso_path);
+    let (iso_snap, _) = iso_res.expect("isolated ComovingIntegrationOn=0 FIRE-2 load");
+    assert_eq!(iso_snap.meta.format, SimFormat::GizmoFire);
+    let stars = iso_snap.stars.as_ref().expect("isolated FIRE-2 PartType4");
+    assert_eq!(stars.len(), 8);
+    assert!(stars.age_gyr.iter().all(|&a| a.is_finite() && a > 0.0));
+
+    let Some(f3_path) = write_fixture("fire3", "f3") else {
+        return;
+    };
+    let f3_res = load_hdf5_subvolume(&f3_path, &SubvolumeFilter::default());
+    let _ = std::fs::remove_file(&f3_path);
+    let (f3_snap, _) = f3_res.expect("FIRE-3 15-col Metallicity load");
+    assert_eq!(f3_snap.meta.format, SimFormat::GizmoFire);
+    let el = f3_snap
+        .element_abundances
+        .as_ref()
+        .expect("FIRE-3 15-col tracked elements");
+    assert_eq!(el.h_frac.len(), 64);
+    assert!((el.c_frac[0] - 2e-3).abs() < 1e-6);
+    assert!((el.fe_frac[0] - 1.2e-3).abs() < 1e-6);
+}
+
+#[test]
+fn hdf5_bridge_cgs_idx_culling_retains_stars_and_bhs_in_non_gas_shard() {
+    let dir = std::env::temp_dir().join(format!(
+        "cgs_r33_cgs_idx_stars_bh_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let python = std::env::var("CGS_PYTHON").unwrap_or_else(|_| "python3".into());
+    let script = r#"
+import sys, numpy as np, h5py
+d = sys.argv[1]
+def write_hdr(f, n_this):
+    h = f.create_group("Header")
+    h.attrs["BoxSize"] = 200.0
+    h.attrs["Redshift"] = 0.0
+    h.attrs["Time"] = 1.0
+    h.attrs["HubbleParam"] = 1.0
+    h.attrs["Omega0"] = 0.3
+    h.attrs["OmegaLambda"] = 0.7
+    h.attrs["ComovingIntegrationOn"] = 0
+    h.attrs["NumFilesPerSnapshot"] = 2
+    h.attrs["NumPart_ThisFile"] = np.array(n_this, dtype=np.int64)
+    h.attrs["NumPart_Total"] = np.array([12, 0, 0, 0, 5, 2], dtype=np.int64)
+    h.attrs["UnitLength_in_cm"] = 3.085677581491367e21
+    h.attrs["UnitMass_in_g"] = 1.988409870698051e43
+    h.attrs["UnitVelocity_in_cm_per_s"] = 1.0e5
+
+# Shard 0: PartType0 gas ONLY near (10, 10, 10)
+with h5py.File(f"{d}/snap_010.0.hdf5", "w") as f:
+    write_hdr(f, [12, 0, 0, 0, 0, 0])
+    pt0 = f.create_group("PartType0")
+    coords = np.array([[10.0 + 0.2 * i, 10.0, 10.0] for i in range(12)], dtype=np.float32)
+    pt0.create_dataset("Coordinates", data=coords)
+    pt0.create_dataset("Velocities", data=np.zeros((12, 3), dtype=np.float32))
+    pt0.create_dataset("Masses", data=np.full(12, 1e-4, dtype=np.float32))
+    pt0.create_dataset("Density", data=np.full(12, 1e-4, dtype=np.float32))
+    pt0.create_dataset("InternalEnergy", data=np.full(12, 100.0, dtype=np.float32))
+    pt0.create_dataset("SmoothingLength", data=np.full(12, 0.5, dtype=np.float32))
+
+# Shard 1: PartType4 stars + PartType5 BHs near (10, 10, 10), NO PartType0 at all!
+with h5py.File(f"{d}/snap_010.1.hdf5", "w") as f:
+    write_hdr(f, [0, 0, 0, 0, 5, 2])
+    pt4 = f.create_group("PartType4")
+    pt4.create_dataset("Coordinates", data=np.array([[10.5 + 0.1 * i, 10.0, 10.0] for i in range(5)], dtype=np.float32))
+    pt4.create_dataset("Velocities", data=np.zeros((5, 3), dtype=np.float32))
+    pt4.create_dataset("Masses", data=np.full(5, 1e-5, dtype=np.float32))
+    pt4.create_dataset("StellarFormationTime", data=np.full(5, 0.5, dtype=np.float32))
+    pt4.create_dataset("StellarHsml", data=np.full(5, 0.5, dtype=np.float32))
+    pt5 = f.create_group("PartType5")
+    pt5.create_dataset("Coordinates", data=np.array([[10.2, 10.0, 10.0], [10.4, 10.0, 10.0]], dtype=np.float32))
+    pt5.create_dataset("Velocities", data=np.zeros((2, 3), dtype=np.float32))
+    pt5.create_dataset("BH_Mass", data=np.full(2, 1e-3, dtype=np.float32))
+"#;
+    let out = Command::new(&python)
+        .arg("-c")
+        .arg(script)
+        .arg(&dir)
+        .output();
+    match out {
+        Ok(o) if o.status.success() => {}
+        _ => {
+            if std::env::var_os("CGS_REQUIRE_H5").is_some() {
+                panic!("python3+h5py required when CGS_REQUIRE_H5 is set");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+    }
+
+    // Build .cgs-idx sidecar on multi-shard HDF5 (only shard 0 has PartType0 bricks)
+    let (idx_path, bdir) = build_sidecar_index(&dir, 8).expect("build_sidecar_index on multi-shard HDF5");
+    assert!(idx_path.is_file());
+    assert_eq!(bdir.shard_count, 2);
+    assert_eq!(bdir.total_cells, 12);
+
+    // Sphere query triggers .cgs-idx culling to shard 0 for gas, yet must retain stars & BHs in shard 1!
+    let filter = SubvolumeFilter {
+        center_kpc: Some([10.0, 10.0, 10.0]),
+        radius_kpc: Some(15.0),
+        max_cells: None,
+    };
+    let (snap, stats) = load_hdf5_subvolume(&dir, &filter).expect("culled multi-shard load");
+    assert_eq!(snap.len(), 12);
+    assert_eq!(stats.shards_total, 2);
+    assert_eq!(stats.shards_read, 1);
+    assert_eq!(stats.shards_skipped, 1);
+    let stars = snap
+        .stars
+        .as_ref()
+        .expect("PartType4 stars in non-gas shard 1 must not be dropped by .cgs-idx culling");
+    assert_eq!(stars.len(), 5);
+    let bhs = snap
+        .black_holes
+        .as_ref()
+        .expect("PartType5 BHs in non-gas shard 1 must not be dropped by .cgs-idx culling");
+    assert_eq!(bhs.len(), 2);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn hdf5_bridge_load_multifile_subvolume_with_bbox_culls_and_crops() {
+    let dir = std::env::temp_dir().join(format!(
+        "cgs_r33_bbox_cull_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let python = std::env::var("CGS_PYTHON").unwrap_or_else(|_| "python3".into());
+    let script = r#"
+import sys, numpy as np, h5py
+d = sys.argv[1]
+for idx, base in [(0, 10.0), (1, 150.0)]:
+    with h5py.File(f"{d}/snap_020.{idx}.hdf5", "w") as f:
+        h = f.create_group("Header")
+        h.attrs["BoxSize"] = 200.0
+        h.attrs["Redshift"] = 0.0
+        h.attrs["Time"] = 1.0
+        h.attrs["HubbleParam"] = 1.0
+        h.attrs["ComovingIntegrationOn"] = 0
+        h.attrs["NumFilesPerSnapshot"] = 2
+        h.attrs["NumPart_ThisFile"] = np.array([10, 0, 0, 0, 0, 0], dtype=np.int64)
+        h.attrs["NumPart_Total"] = np.array([20, 0, 0, 0, 0, 0], dtype=np.int64)
+        h.attrs["UnitLength_in_cm"] = 3.085677581491367e21
+        h.attrs["UnitMass_in_g"] = 1.988409870698051e43
+        h.attrs["UnitVelocity_in_cm_per_s"] = 1.0e5
+        pt0 = f.create_group("PartType0")
+        coords = np.array([[base + 0.5 * i, base, base] for i in range(10)], dtype=np.float32)
+        pt0.create_dataset("Coordinates", data=coords)
+        pt0.create_dataset("Velocities", data=np.zeros((10, 3), dtype=np.float32))
+        pt0.create_dataset("Masses", data=np.full(10, 1e-4, dtype=np.float32))
+        pt0.create_dataset("Density", data=np.full(10, 1e-4, dtype=np.float32))
+        pt0.create_dataset("InternalEnergy", data=np.full(10, 100.0, dtype=np.float32))
+        pt0.create_dataset("SmoothingLength", data=np.full(10, 0.5, dtype=np.float32))
+"#;
+    let out = Command::new(&python)
+        .arg("-c")
+        .arg(script)
+        .arg(&dir)
+        .output();
+    match out {
+        Ok(o) if o.status.success() => {}
+        _ => {
+            if std::env::var_os("CGS_REQUIRE_H5").is_some() {
+                panic!("python3+h5py required when CGS_REQUIRE_H5 is set");
+            }
+            let _ = std::fs::remove_dir_all(&dir);
+            return;
+        }
+    }
+
+    let (idx_path, bdir) = build_sidecar_index(&dir, 8).expect("build_sidecar_index");
+    assert!(idx_path.is_file());
+    assert_eq!(bdir.shard_count, 2);
+    assert_eq!(bdir.total_cells, 20);
+
+    // Bbox around shard 0 only: [5, 5, 5, 25, 25, 25] must cull shard 1 via .cgs-idx and crop via --bbox.
+    let (snap, stats) = load_multifile_subvolume_with_bbox(
+        &dir,
+        &SubvolumeFilter::default(),
+        Some([5.0, 5.0, 5.0, 25.0, 25.0, 25.0]),
+    )
+    .expect("load_multifile_subvolume_with_bbox");
+    assert_eq!(snap.len(), 10);
+    assert_eq!(stats.shards_total, 2);
+    assert_eq!(stats.shards_read, 1);
+    assert_eq!(stats.shards_skipped, 1);
+    assert!(stats.cropped_by_radius);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

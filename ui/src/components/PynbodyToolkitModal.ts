@@ -11,8 +11,9 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 import { formatFinite } from '../utils/safeFormat';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { setDetectedOnlyBadge } from '../lib/engineLabel';
+import { Wave3dRealToolsBar } from '../lib/wave3dRealTools';
 export { formatFinite };
 export type SimulationFormat = 'tipsy' | 'gadget' | 'ramses' | 'arepo';
 export type AlignmentMode = 'face_on' | 'edge_on' | 'principal_axes';
@@ -689,6 +690,7 @@ export class PynbodyToolkitModal {
   private fetchTimer: ReturnType<typeof setTimeout> | null = null;
   private requestGen = 0;
   private previouslyFocused: HTMLElement | null = null;
+  private realToolsBar: Wave3dRealToolsBar | null = null;
   private readonly keydownHandler = (e: KeyboardEvent): void => {
     if (!e.defaultPrevented && this.isOpen && e.key === 'Escape' && !this.isPopout) {
       consumeEscapeEvent(e);
@@ -746,13 +748,14 @@ export class PynbodyToolkitModal {
       this.pendingPresetId = null;
     }
     void this.fetchBridgeStatus();
+    void this.realToolsBar?.refreshEnvStatus();
     void this.runModel();
       this._bindRovingTablists();
   }
 
-  public close(): void {
+  public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.isOpen) return;
     this.isOpen = false;
     this.pendingPresetId = null;
@@ -781,6 +784,8 @@ export class PynbodyToolkitModal {
     this.focusTrap?.destroy();
     this.close();
     document.removeEventListener('keydown', this.keydownHandler);
+    this.realToolsBar?.dispose();
+    this.realToolsBar = null;
     this.el.remove();
     this.backdrop = null;
   }
@@ -797,7 +802,7 @@ export class PynbodyToolkitModal {
         <header class="pynbody-tk-header">
           <div class="pynbody-tk-title-wrap">
             <h2 id="pynbody-tk-title" class="pynbody-tk-title">pynbody / Tangos Halo &amp; Disk Profiler</h2>
-            <span class="pynbody-tk-engine-badge" data-slot="engine" aria-live="polite">Rust Native Engine</span>
+            <span class="pynbody-tk-engine-badge" data-slot="engine" aria-live="polite">Analytical Preview</span>
           </div>
           <div class="pynbody-tk-actions">
             <button type="button" class="pynbody-tk-btn" data-action="export-py">Export Python Script</button>
@@ -808,6 +813,7 @@ export class PynbodyToolkitModal {
             </button>
           </div>
         </header>
+        <div data-pynbody-realtools-slot></div>
 
         <div class="pynbody-tk-body">
           <aside class="pynbody-tk-sidebar" aria-label="Simulation Halo and Disk Controls">
@@ -951,16 +957,16 @@ export class PynbodyToolkitModal {
             </section>
 
             <div class="pynbody-tk-tablist" role="tablist" aria-label="pynbody and Tangos Analysis Views">
-              <button type="button" role="tab" class="pynbody-tk-tab" data-tab="profiles" aria-selected="true">
+              <button type="button" role="tab" tabindex="0" class="pynbody-tk-tab" data-tab="profiles" aria-selected="true">
                 Rotation &amp; Toomre Q
               </button>
-              <button type="button" role="tab" class="pynbody-tk-tab" data-tab="circularity" aria-selected="false">
+              <button type="button" role="tab" tabindex="-1" class="pynbody-tk-tab" data-tab="circularity" aria-selected="false">
                 Circularity &amp; Alignment
               </button>
-              <button type="button" role="tab" class="pynbody-tk-tab" data-tab="tangos" aria-selected="false">
+              <button type="button" role="tab" tabindex="-1" class="pynbody-tk-tab" data-tab="tangos" aria-selected="false">
                 Tangos Merger Tree
               </button>
-              <button type="button" role="tab" class="pynbody-tk-tab" data-tab="export" aria-selected="false">
+              <button type="button" role="tab" tabindex="-1" class="pynbody-tk-tab" data-tab="export" aria-selected="false">
                 Python &amp; BibTeX
               </button>
             </div>
@@ -969,11 +975,11 @@ export class PynbodyToolkitModal {
               <div class="pynbody-tk-canvas-grid">
                 <div class="pynbody-tk-canvas-box">
                   <div class="pynbody-tk-canvas-title">Multi-Component Rotation Curve v_circ(r)</div>
-                  <canvas class="pynbody-tk-canvas" data-canvas="vcirc" aria-label="Multi-component rotation curve plot"></canvas>
+                  <canvas role="img" class="pynbody-tk-canvas" data-canvas="vcirc" aria-label="Multi-component rotation curve plot"></canvas>
                 </div>
                 <div class="pynbody-tk-canvas-box">
                   <div class="pynbody-tk-canvas-title">Toomre Q Stability &amp; SFR Surface Density</div>
-                  <canvas class="pynbody-tk-canvas" data-canvas="toomre" aria-label="Toomre Q and star formation surface density plot"></canvas>
+                  <canvas role="img" class="pynbody-tk-canvas" data-canvas="toomre" aria-label="Toomre Q and star formation surface density plot"></canvas>
                 </div>
               </div>
             </div>
@@ -982,7 +988,7 @@ export class PynbodyToolkitModal {
               <div class="pynbody-tk-canvas-grid">
                 <div class="pynbody-tk-canvas-box">
                   <div class="pynbody-tk-canvas-title">Stellar Circularity Distribution P(j_z / j_circ)</div>
-                  <canvas class="pynbody-tk-canvas" data-canvas="circ" aria-label="Stellar kinematic circularity histogram"></canvas>
+                  <canvas role="img" class="pynbody-tk-canvas" data-canvas="circ" aria-label="Stellar kinematic circularity histogram"></canvas>
                 </div>
                 <div class="pynbody-tk-canvas-box">
                   <div class="pynbody-tk-canvas-title">Angular Momentum &amp; Reduced Inertia Alignment</div>
@@ -995,11 +1001,11 @@ export class PynbodyToolkitModal {
               <div class="pynbody-tk-canvas-grid">
                 <div class="pynbody-tk-canvas-box">
                   <div class="pynbody-tk-canvas-title">Tangos Progenitor Mass Assembly (M200, Mstar, MBH)</div>
-                  <canvas class="pynbody-tk-canvas" data-canvas="tangos-mass" aria-label="Tangos progenitor mass evolution plot"></canvas>
+                  <canvas role="img" class="pynbody-tk-canvas" data-canvas="tangos-mass" aria-label="Tangos progenitor mass evolution plot"></canvas>
                 </div>
                 <div class="pynbody-tk-canvas-box">
                   <div class="pynbody-tk-canvas-title">Morphology D/T &amp; sSFR Along Merger Tree</div>
-                  <canvas class="pynbody-tk-canvas" data-canvas="tangos-dt" aria-label="Tangos disk to total and sSFR evolution plot"></canvas>
+                  <canvas role="img" class="pynbody-tk-canvas" data-canvas="tangos-dt" aria-label="Tangos disk to total and sSFR evolution plot"></canvas>
                 </div>
               </div>
             </div>
@@ -1028,6 +1034,86 @@ export class PynbodyToolkitModal {
     });
 
     backdrop.querySelector('[data-action="close"]')?.addEventListener('click', () => this.close());
+    const rtSlot = backdrop.querySelector<HTMLElement>('[data-pynbody-realtools-slot]');
+    if (rtSlot) {
+      this.realToolsBar = new Wave3dRealToolsBar({
+        toolkit: 'pynbody',
+        envGroup: 'cgm',
+        upstreamLabel: 'pynbody + tangos',
+        acceptExtensions: ['.hdf5', '.h5', '.std', '.tipsy', '.csv', '.tsv', '.txt', '.dat', '.json'],
+        uploadHint: 'HDF5 / Tipsy / Particle CSV',
+        getParams: () => ({
+          preset: this.activePresetId,
+          alignment: this.params.alignment,
+          n_bins: 16,
+          log10_m200: this.params.log_m200_msun,
+          concentration: this.params.concentration,
+          r200_kpc: this.lastResponse?.r200_kpc ?? 200.0,
+        }),
+        getScriptExport: () =>
+          this.lastResponse
+            ? { filename: 'run_pynbody_tangos.py', content: this.lastResponse.run_pynbody_tangos_py }
+            : null,
+        getJsonExport: (_prov, _upload, upstreamResult) =>
+          this.lastResponse || upstreamResult?.result
+            ? { filename: `pynbody_${this.activePresetId}.json`, data: this.lastResponse }
+            : null,
+        getCsvExport: (_upload, upstreamResult) => {
+          const bins = upstreamResult?.engine_mode === 'upstream'
+            ? (upstreamResult.result?.profile_bins as Array<Record<string, unknown>> | undefined)
+            : undefined;
+          if (Array.isArray(bins) && bins.length > 0) {
+            return {
+              filename: `pynbody_upstream_profile_${this.activePresetId}.csv`,
+              headers: ['r_kpc', 'density_msun_kpc3', 'mass_enc_msun'],
+              rows: bins.map((pt) => [
+                Number(pt.r_kpc ?? 0),
+                Number(pt.density_msun_kpc3 ?? 0),
+                Number(pt.mass_enc_msun ?? 0),
+              ]),
+            };
+          }
+          if (!this.lastResponse) return null;
+          return {
+            filename: `pynbody_profile_${this.activePresetId}.csv`,
+            headers: [
+              'r_kpc',
+              'rho_dm_msun_kpc3',
+              'sigma_star_msun_kpc2',
+              'sigma_gas_msun_kpc2',
+              'v_circ_kms',
+              'v_dm_kms',
+              'v_disk_kms',
+              'v_gas_kms',
+              'toomre_q_eff',
+            ],
+            rows: this.lastResponse.radial_profile.map((pt) => [
+              pt.r_kpc,
+              pt.rho_dm_msun_kpc3,
+              pt.sigma_star_msun_kpc2,
+              pt.sigma_gas_msun_kpc2,
+              pt.v_circ_kms,
+              pt.v_dm_kms,
+              pt.v_disk_kms,
+              pt.v_gas_kms,
+              pt.toomre_q_eff,
+            ]),
+          };
+        },
+        onStatusChanged: (mode, label) => {
+          const badge = backdrop.querySelector<HTMLElement>('[data-slot="engine"]');
+          if (!badge) return;
+          if (mode === 'upstream') {
+            badge.classList.add('bridge-ready');
+            badge.textContent = label;
+          } else {
+            this.renderEngineBadge();
+          }
+        },
+        onNotify: (msg, detail) => this.opts.onNotify?.(msg, detail),
+      });
+      rtSlot.appendChild(this.realToolsBar.el);
+    }
     backdrop.querySelector('[data-action="export-py"]')?.addEventListener('click', () => this.exportPython());
     backdrop.querySelector('[data-action="copy-bibtex"]')?.addEventListener('click', () => this.copyBibtex());
     backdrop.querySelector('[data-action="popout"]')?.addEventListener('click', () => this.openPopoutWindow());
@@ -1069,9 +1155,7 @@ export class PynbodyToolkitModal {
   private switchTab(tab: ActiveTab): void {
     this.activeTab = tab;
     if (!this.backdrop) return;
-    this.backdrop.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
-      btn.setAttribute('aria-selected', String(btn.dataset.tab === tab));
-    });
+    syncRovingTablistState(Array.from(this.backdrop.querySelectorAll<HTMLButtonElement>('[data-tab]')), (btn) => btn.dataset.tab === tab);
     this.backdrop.querySelectorAll<HTMLElement>('[data-panel]').forEach((panel) => {
       panel.hidden = panel.dataset.panel !== tab;
     });
@@ -1173,14 +1257,20 @@ export class PynbodyToolkitModal {
 
   private renderEngineBadge(): void {
     const badge = this.backdrop?.querySelector<HTMLElement>('[data-slot="engine"]');
-    if (!badge || !this.bridgeStatus) return;
-    if (this.bridgeStatus.external_bridge_ready) {
+    if (!badge) return;
+    if (this.realToolsBar?.getEngineMode() === 'upstream') {
+      return;
+    }
+    if (this.bridgeStatus?.external_bridge_ready) {
       badge.classList.add('bridge-ready');
       setDetectedOnlyBadge(badge, `pynbody ${this.bridgeStatus.pynbody_version ?? ''}, tangos ${this.bridgeStatus.tangos_version ?? ''}`);
+      badge.textContent = `Analytical Preview (pynbody ${this.bridgeStatus.pynbody_version ?? ''} detected)`.replace(/\s+/g, ' ');
     } else {
       badge.classList.remove('bridge-ready');
-      badge.textContent = 'Rust Native Engine (Python export ready)';
-      badge.dataset.tooltip = `Install local bridge: ${this.bridgeStatus.install_command}`;
+      badge.textContent = 'Analytical Preview (Python export ready)';
+      if (this.bridgeStatus?.install_command) {
+        badge.dataset.tooltip = `Install local bridge: ${this.bridgeStatus.install_command}`;
+      }
     }
   }
 

@@ -6,7 +6,7 @@
 //! poor multi-component Voigt fits) with explicit `Option<f64>` fields and human-readable reasons.
 
 use crate::ionization::{
-    IonId, CLOUDY_ION_PROVENANCE, NH_MAX, NH_MIN, REDSHIFT_GRID, T_MAX, T_MIN, Z_MAX, Z_MIN,
+    IonId, IonizationModel, NH_MAX, NH_MIN, REDSHIFT_GRID, T_MAX, T_MIN, Z_MAX, Z_MIN,
 };
 use crate::kinematics::SpectrumKinematics;
 use crate::raycast::RayCellSample;
@@ -164,7 +164,8 @@ pub fn is_eeos_cell(snapshot: &GasSnapshot, cell: &RayCellSample, eeos_applied: 
     }
 }
 
-/// Evaluate provenance capsule and all 6 automated sightline anomaly detectors in `< 0.1 ms`.
+/// Evaluate provenance capsule and all 6 automated sightline anomaly detectors in `< 0.1 ms`
+/// using the default CLOUDY c17.03 / FG11 ionization model.
 pub fn flag_sightline_anomalies(
     snapshot: &GasSnapshot,
     samples: &[RayCellSample],
@@ -172,7 +173,35 @@ pub fn flag_sightline_anomalies(
     kinematics: Option<&[&SpectrumKinematics]>,
     redshift_override: Option<f64>,
 ) -> SightlineDiagnostics {
-    flag_anomalies_impl(snapshot, samples, None, spectra, kinematics, redshift_override)
+    flag_sightline_anomalies_with_model(
+        snapshot,
+        samples,
+        spectra,
+        kinematics,
+        redshift_override,
+        IonizationModel::Cloudy17Fg11,
+    )
+}
+
+/// Evaluate provenance capsule and all 6 automated sightline anomaly detectors in `< 0.1 ms`,
+/// recording provenance and LUT-boundary warnings for the specified `model`.
+pub fn flag_sightline_anomalies_with_model(
+    snapshot: &GasSnapshot,
+    samples: &[RayCellSample],
+    spectra: &[&IonSpectrum],
+    kinematics: Option<&[&SpectrumKinematics]>,
+    redshift_override: Option<f64>,
+    model: IonizationModel,
+) -> SightlineDiagnostics {
+    flag_anomalies_impl(
+        snapshot,
+        samples,
+        None,
+        spectra,
+        kinematics,
+        redshift_override,
+        model,
+    )
 }
 
 /// [`flag_sightline_anomalies`] for a compound light-ray whose ions were evaluated at each
@@ -185,7 +214,37 @@ pub fn flag_compound_ray_anomalies(
     kinematics: Option<&[&SpectrumKinematics]>,
     z_start: f64,
 ) -> SightlineDiagnostics {
-    flag_anomalies_impl(snapshot, samples, Some(sample_redshifts), spectra, kinematics, Some(z_start))
+    flag_compound_ray_anomalies_with_model(
+        snapshot,
+        samples,
+        sample_redshifts,
+        spectra,
+        kinematics,
+        z_start,
+        IonizationModel::Cloudy17Fg11,
+    )
+}
+
+/// [`flag_compound_ray_anomalies`] with an explicit [`IonizationModel`] for provenance and
+/// LUT-boundary diagnostic messages.
+pub fn flag_compound_ray_anomalies_with_model(
+    snapshot: &GasSnapshot,
+    samples: &[RayCellSample],
+    sample_redshifts: &[f64],
+    spectra: &[&IonSpectrum],
+    kinematics: Option<&[&SpectrumKinematics]>,
+    z_start: f64,
+    model: IonizationModel,
+) -> SightlineDiagnostics {
+    flag_anomalies_impl(
+        snapshot,
+        samples,
+        Some(sample_redshifts),
+        spectra,
+        kinematics,
+        Some(z_start),
+        model,
+    )
 }
 
 fn flag_anomalies_impl(
@@ -195,6 +254,7 @@ fn flag_anomalies_impl(
     spectra: &[&IonSpectrum],
     kinematics: Option<&[&SpectrumKinematics]>,
     redshift_override: Option<f64>,
+    model: IonizationModel,
 ) -> SightlineDiagnostics {
     let t0 = Instant::now();
     let z_eval = redshift_override.unwrap_or(snapshot.meta.redshift);
@@ -330,7 +390,7 @@ fn flag_anomalies_impl(
     };
 
     let provenance = ProvenanceCapsule {
-        cloudy_table: CLOUDY_ION_PROVENANCE.to_string(),
+        cloudy_table: model.provenance().to_string(),
         stars_source,
         eeos_applied,
         eeos_sightline_fraction,
@@ -372,10 +432,11 @@ fn flag_anomalies_impl(
         });
     }
 
-    // 2. LutBoundaryClamped: > 5% of sightline cells outside CLOUDY c17.03 LUT grid, or any cell
+    // 2. LutBoundaryClamped: > 5% of sightline cells outside CLOUDY LUT grid, or any cell
     //    whose UV background was taken at the table's edge redshift.
     if lut_clamped_fraction > 0.05 || lut_z_clamped {
         let pct = (lut_clamped_fraction as f64) * 100.0;
+        let model_label = model.label();
         anomalies.push(AnomalyFlag {
             kind: AnomalyKind::LutBoundaryClamped,
             severity: if lut_clamped_fraction > 0.25 || lut_z_clamped {
@@ -387,10 +448,10 @@ fn flag_anomalies_impl(
             metric_value: Some(pct),
             summary: if lut_z_clamped {
                 format!(
-                    "{pct:.0}% of sightline cells clamped at CLOUDY c17.03 LUT boundary; UV background redshift outside z = {z_min} to {z_max} held at the table edge"
+                    "{pct:.0}% of sightline cells clamped at {model_label} LUT boundary; UV background redshift outside z = {z_min} to {z_max} held at the table edge"
                 )
             } else {
-                format!("{pct:.0}% of sightline cells clamped at CLOUDY c17.03 LUT boundary")
+                format!("{pct:.0}% of sightline cells clamped at {model_label} LUT boundary")
             },
         });
     }
@@ -565,6 +626,7 @@ mod tests {
                 model_flux: vec![1.0, (-tau_peak).exp(), 1.0],
                 reduced_chi2: c,
             }),
+            lsf_warning: None,
         }
     }
 
@@ -1021,5 +1083,68 @@ mod tests {
                 (ref_clamped as f32) / (count as f32)
             );
         }
+    }
+
+    #[test]
+    fn flag_anomalies_with_c23_model_reports_c23_provenance_and_lut_label() {
+        let snap = GasSnapshot::generate_synthetic_cgm(32, 11);
+        let clamped = RayCellSample {
+            s_kpc: 5.0,
+            dl_kpc: 1.0,
+            v_los_kms: 0.0,
+            nh_cm3: 1e-9, // below NH_MIN -> triggers LutBoundaryClamped
+            temp_k: 1e4,
+            z_zsun: 0.5,
+            cell_index: 0,
+            ion_densities: [0.0; NUM_IONS],
+        };
+        let diag = flag_sightline_anomalies_with_model(
+            &snap,
+            std::slice::from_ref(&clamped),
+            &[],
+            None,
+            Some(0.5),
+            IonizationModel::Cloudy23Fg20,
+        );
+        assert_eq!(
+            diag.provenance.cloudy_table,
+            crate::ionization::CLOUDY_C23_FG20_PROVENANCE
+        );
+        let lut_flag = diag
+            .anomalies
+            .iter()
+            .find(|a| a.kind == AnomalyKind::LutBoundaryClamped)
+            .expect("expected LutBoundaryClamped flag");
+        assert!(
+            lut_flag.summary.contains("c23.01"),
+            "expected c23.01 in LutBoundaryClamped summary, got: {}",
+            lut_flag.summary
+        );
+        assert!(
+            !lut_flag.summary.contains("c17.03"),
+            "c23-fg20 summary must not mention c17.03: {}",
+            lut_flag.summary
+        );
+
+        let comp = flag_compound_ray_anomalies_with_model(
+            &snap,
+            &[clamped],
+            &[3.5],
+            &[],
+            None,
+            3.5,
+            IonizationModel::Cloudy23Fg20,
+        );
+        assert_eq!(
+            comp.provenance.cloudy_table,
+            crate::ionization::CLOUDY_C23_FG20_PROVENANCE
+        );
+        let comp_lut = comp
+            .anomalies
+            .iter()
+            .find(|a| a.kind == AnomalyKind::LutBoundaryClamped)
+            .expect("expected LutBoundaryClamped flag for compound ray");
+        assert!(comp_lut.summary.contains("c23.01"));
+        assert!(!comp_lut.summary.contains("c17.03"));
     }
 }

@@ -3,7 +3,7 @@ import '../styles/export-modal.css';
 import { API_BASE } from '../api/client';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import {
   escapeCsvCell,
   escapePythonString,
@@ -71,7 +71,7 @@ const FOCUSABLE_SELECTOR = [
   '[tabindex]:not([tabindex="-1"])',
 ].join(', ');
 
-function injectPngDpi(pngBytes: Uint8Array, dpi: number): Uint8Array {
+export function injectPngDpi(pngBytes: Uint8Array, dpi: number): Uint8Array {
   if (
     pngBytes.length < 33 ||
     pngBytes[0] !== 0x89 ||
@@ -99,6 +99,23 @@ function injectPngDpi(pngBytes: Uint8Array, dpi: number): Uint8Array {
   out.set(phys, 33);
   out.set(pngBytes.subarray(33), 54);
   return out;
+}
+
+function dataUrlToPngBytes(dataUrl: string): Uint8Array | null {
+  const prefix = 'data:image/png;base64,';
+  if (!dataUrl.startsWith(prefix) || typeof atob !== 'function') {
+    return null;
+  }
+  try {
+    const bin = atob(dataUrl.slice(prefix.length));
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) {
+      bytes[i] = bin.charCodeAt(i);
+    }
+    return bytes.length >= 33 ? bytes : null;
+  } catch {
+    return null;
+  }
 }
 
 function sanitizeFilenameSlug(raw: string): string {
@@ -1051,6 +1068,8 @@ function ensureExportModalStyles(): void {
   document.head.appendChild(style);
 }
 
+const MAX_SESSION_FILE_BYTES = 2 * 1024 * 1024;
+
 export class ExportModal {
   readonly el: HTMLElement;
 
@@ -1145,30 +1164,42 @@ export class ExportModal {
             <div class="export-mode-seg" role="tablist" aria-label="Export mode">
               <button
                 type="button"
+                id="cgs-export-tab-figure"
                 class="export-mode-btn active"
-                role="tab"
+                role="tab" tabindex="0"
                 aria-selected="true"
+                aria-controls="cgs-export-panel-figure"
+                tabindex="0"
                 data-export-mode="figure"
               >Publication Figure</button>
               <button
                 type="button"
+                id="cgs-export-tab-ensemble"
                 class="export-mode-btn"
-                role="tab"
+                role="tab" tabindex="-1"
                 aria-selected="false"
+                aria-controls="cgs-export-panel-ensemble"
+                tabindex="-1"
                 data-export-mode="ensemble"
               >Halo Ensemble</button>
               <button
                 type="button"
+                id="cgs-export-tab-session"
                 class="export-mode-btn"
-                role="tab"
+                role="tab" tabindex="-1"
                 aria-selected="false"
+                aria-controls="cgs-export-panel-session"
+                tabindex="-1"
                 data-export-mode="session"
               >Research Session</button>
               <button
                 type="button"
+                id="cgs-export-tab-script"
                 class="export-mode-btn"
-                role="tab"
+                role="tab" tabindex="-1"
                 aria-selected="false"
+                aria-controls="cgs-export-panel-script"
+                tabindex="-1"
                 data-export-mode="script"
               >Python / CLI</button>
             </div>
@@ -1184,9 +1215,10 @@ export class ExportModal {
 
         <div class="export-body">
           <section
+            id="cgs-export-panel-figure"
             class="export-panel"
             role="tabpanel"
-            aria-label="Publication Figure PNG"
+            aria-labelledby="cgs-export-tab-figure"
             data-export-panel="figure"
           >
             <div class="export-toolbar">
@@ -1245,7 +1277,7 @@ export class ExportModal {
             </div>
 
             <div class="export-preview-frame">
-              <canvas
+              <canvas role="img"
                 class="export-preview-canvas"
                 width="${FIGURE_BASE_W}"
                 height="${FIGURE_BASE_H}"
@@ -1263,9 +1295,10 @@ export class ExportModal {
           </section>
 
           <section
+            id="cgs-export-panel-ensemble"
             class="export-panel"
             role="tabpanel"
-            aria-label="Halo Ensemble Table"
+            aria-labelledby="cgs-export-tab-ensemble"
             data-export-panel="ensemble"
             hidden
           >
@@ -1381,9 +1414,10 @@ export class ExportModal {
           </section>
 
           <section
+            id="cgs-export-panel-session"
             class="export-panel"
             role="tabpanel"
-            aria-label="Research Session JSON"
+            aria-labelledby="cgs-export-tab-session"
             data-export-panel="session"
             hidden
           >
@@ -1405,9 +1439,10 @@ export class ExportModal {
           </section>
 
           <section
+            id="cgs-export-panel-script"
             class="export-panel"
             role="tabpanel"
-            aria-label="Reproducible Python SDK and CLI Script"
+            aria-labelledby="cgs-export-tab-script"
             data-export-panel="script"
             hidden
           >
@@ -1835,6 +1870,7 @@ export class ExportModal {
   private focusTrap: ModalFocusTrap | null = null;
 
   open(initialMode?: ExportModalMode): void {
+    if (this.destroyed) return;
     const wasOpen = this.openState;
     if (!wasOpen) {
       this.previousFocus =
@@ -1856,7 +1892,6 @@ export class ExportModal {
     if (initialMode) {
       this.activeMode = initialMode;
     }
-    this.syncModeUI();
     this.updateHeaderSubtitle(ctx);
     this.updateFigureMetaLine();
     this.renderSessionSummary(ctx);
@@ -1873,6 +1908,9 @@ export class ExportModal {
     this.openState = true;
     this.el.classList.add('open');
     this.el.setAttribute('aria-hidden', 'false');
+    // Sync roving tablist attributes after revealing the dialog (`aria-hidden="false"`)
+    // so `isRovingTabAvailable` does not treat every tab as hidden.
+    this.syncModeUI();
     (this.focusTrap ??= new ModalFocusTrap(this.el)).activate({ focusFirst: false });
 
     if (!wasOpen) {
@@ -1899,16 +1937,22 @@ export class ExportModal {
   }
 
   private destroyed = false;
+  private pngExportGen = 0;
   private fitsAbortController: AbortController | null = null;
   private packageAbortController: AbortController | null = null;
   private copyCitationsTimer: number | null = null;
   private focusRafId: number | null = null;
 
   private abortPendingExports(): void {
+    this.pngExportGen++;
     this.fitsAbortController?.abort();
     this.fitsAbortController = null;
     this.packageAbortController?.abort();
     this.packageAbortController = null;
+    if (this.downloadPngBtn) this.downloadPngBtn.disabled = false;
+    if (this.paperPackageBtn) this.paperPackageBtn.disabled = false;
+    if (this.fits2dBtn) this.fits2dBtn.disabled = false;
+    if (this.fitsCubeBtn) this.fitsCubeBtn.disabled = false;
   }
 
   private clearPreviewCache(): void {
@@ -1948,6 +1992,7 @@ export class ExportModal {
   }
 
   setMode(mode: ExportModalMode): void {
+    if (this.destroyed) return;
     this.activeMode = mode;
     this.syncModeUI();
     const ctx = this.opts.getContext();
@@ -2055,11 +2100,11 @@ export class ExportModal {
     this.downloadPngBtn.className = isFigure ? 'primary-btn' : 'mini-pill-btn';
     this.downloadPngBtn.style.height = isFigure ? '' : '28px';
     this.downloadPngBtn.style.padding = isFigure ? '' : '0 11px';
-    this.el.querySelectorAll<HTMLButtonElement>('[data-export-mode]').forEach((btn) => {
-      const active = btn.dataset.exportMode === this.activeMode;
-      btn.classList.toggle('active', active);
-      btn.setAttribute('aria-selected', String(active));
+    const modeBtns = Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-export-mode]'));
+    modeBtns.forEach((btn) => {
+      btn.classList.toggle('active', btn.dataset.exportMode === this.activeMode);
     });
+    syncRovingTablistState(modeBtns, (btn) => btn.dataset.exportMode === this.activeMode);
   }
 
   private syncThemeButtons(): void {
@@ -2516,6 +2561,7 @@ export class ExportModal {
   }
 
   async refreshPreview(): Promise<void> {
+    if (this.destroyed) return;
     const reqId = ++this.previewReqId;
     const ctx = this.opts.getContext();
     this.updateHeaderSubtitle(ctx);
@@ -2527,9 +2573,10 @@ export class ExportModal {
     } catch {
       dataUrl = null;
     }
+    if (this.destroyed || reqId !== this.previewReqId) return;
 
     const img3d = await loadImageFromDataUrl(dataUrl);
-    if (reqId !== this.previewReqId) return;
+    if (this.destroyed || reqId !== this.previewReqId) return;
 
     let rightCanvases: HTMLCanvasElement[] = [];
     try {
@@ -2561,6 +2608,9 @@ export class ExportModal {
   }
 
   private async downloadPublicationPng(): Promise<void> {
+    if (this.destroyed) return;
+    const exportGen = ++this.pngExportGen;
+    const isStale = () => this.destroyed || exportGen !== this.pngExportGen;
     const ctx = this.opts.getContext();
     this.downloadPngBtn.disabled = true;
     this.setFigureStatus('Rendering PNG…');
@@ -2568,6 +2618,7 @@ export class ExportModal {
     try {
       if (!this.cached3dDataUrl && !this.cached3dImg) {
         await this.refreshPreview();
+        if (isStale()) return;
       }
 
       const outCanvas = document.createElement('canvas');
@@ -2587,29 +2638,45 @@ export class ExportModal {
       const blob = await new Promise<Blob | null>((resolve) => {
         outCanvas.toBlob((b) => resolve(b), 'image/png');
       });
+      if (isStale()) return;
 
       if (blob) {
         const rawBytes = new Uint8Array(await blob.arrayBuffer());
+        if (isStale()) return;
         const withDpi = injectPngDpi(rawBytes, dpi);
         const dpiCopy = new Uint8Array(withDpi.byteLength);
         dpiCopy.set(withDpi);
         triggerBlobDownload(new Blob([dpiCopy], { type: 'image/png' }), filename);
       } else {
         const dataUrl = outCanvas.toDataURL('image/png');
-        const a = document.createElement('a');
-        a.href = dataUrl;
-        a.download = filename;
-        document.body.appendChild(a);
-        a.click();
-        a.remove();
+        const rawFromUrl = dataUrlToPngBytes(dataUrl);
+        if (rawFromUrl) {
+          const withDpi = injectPngDpi(rawFromUrl, dpi);
+          const dpiCopy = new Uint8Array(withDpi.byteLength);
+          dpiCopy.set(withDpi);
+          triggerBlobDownload(new Blob([dpiCopy], { type: 'image/png' }), filename);
+        } else if (dataUrl && dataUrl.startsWith('data:image/')) {
+          const a = document.createElement('a');
+          a.href = dataUrl;
+          a.download = filename;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+        } else {
+          throw new Error('Canvas PNG encoding returned empty output');
+        }
       }
 
+      if (isStale()) return;
       this.setFigureStatus(`Saved ${filename}`, 'ok');
     } catch (err) {
+      if (isStale()) return;
       const msg = err instanceof Error ? err.message : String(err);
       this.setFigureStatus(`PNG export failed: ${msg}`, 'error');
     } finally {
-      this.downloadPngBtn.disabled = false;
+      if (!this.destroyed && exportGen === this.pngExportGen) {
+        this.downloadPngBtn.disabled = false;
+      }
     }
   }
 
@@ -3210,6 +3277,13 @@ export class ExportModal {
   }
 
   private async handleSessionFileSelected(file: File): Promise<void> {
+    if (file.size > MAX_SESSION_FILE_BYTES) {
+      this.setSessionStatus(
+        `Session file "${file.name}" exceeds maximum allowed size of ${Math.round(MAX_SESSION_FILE_BYTES / (1024 * 1024))} MiB (${file.size} bytes).`,
+        'error',
+      );
+      return;
+    }
     this.setSessionStatus(`Reading ${file.name}…`);
     let text = '';
     try {
@@ -3217,6 +3291,14 @@ export class ExportModal {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       this.setSessionStatus(`Could not read file: ${msg}`, 'error');
+      return;
+    }
+    const textBytes = new TextEncoder().encode(text).byteLength;
+    if (textBytes > MAX_SESSION_FILE_BYTES) {
+      this.setSessionStatus(
+        `Session file "${file.name}" exceeds maximum allowed size of ${Math.round(MAX_SESSION_FILE_BYTES / (1024 * 1024))} MiB (${textBytes} bytes).`,
+        'error',
+      );
       return;
     }
 

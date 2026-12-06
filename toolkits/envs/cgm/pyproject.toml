@@ -21,12 +21,17 @@ dependencies = [
     "swiftsimio",
     "pynbody",
     "tangos",
+    "ytree",
     "PyNeb",
     "colossus",
     "emcee",
     "dynesty",
+    "illustris_python",
+    "gizmo-analysis",
+    "halo-analysis",
+    "firestudio",
 ]
 
 [tool.halosight]
 # trident is checked by version only: its first import writes a config and may prompt to download the ion table.
-selftest-imports = ["specutils", "linetools", "VoigtFit", "rbcodes", "pyigm", "yt", "salsa", "osyris", "swiftsimio", "pynbody", "tangos", "pyneb", "colossus", "emcee", "dynesty"]
+selftest-imports = ["specutils", "linetools", "VoigtFit", "rbcodes", "pyigm", "yt", "salsa", "osyris", "swiftsimio", "pynbody", "tangos", "ytree", "pyneb", "colossus", "emcee", "dynesty", "illustris_python", "gizmo_analysis", "halo_analysis", "firestudio"]

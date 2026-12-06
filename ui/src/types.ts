@@ -299,6 +299,7 @@ export interface TransferState {
   shade: number;         // 0.0..1.0 Blinn-Phong headlight shading
   gmax: number;          // 0.1..2.0 2D gradient normalizer (dex/voxel)
   colormap: ColormapId;
+  stretch?: 'log' | 'asinh' | 'linear' | 'sqrt';
   sliceEnabled: boolean;
   slicePos: number;      // -0.5..0.5
 }
@@ -325,6 +326,7 @@ export type CloudyModelId = 'c17-fg11' | 'c23-fg20';
 
 export interface VolumeCube {
   dim: number;
+  dims?: [number, number, number];
   data: Float32Array<ArrayBuffer>;
   field: string;
   center: [number, number, number];

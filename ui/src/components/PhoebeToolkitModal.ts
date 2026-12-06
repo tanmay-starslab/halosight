@@ -6,10 +6,11 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { setDetectedOnlyBadge } from '../lib/engineLabel';
 export type PhoebeMorphology = 'detached' | 'semi_detached' | 'contact';
 export type PhoebePassband = 'johnson_v' | 'johnson_b' | 'tess' | 'kepler' | 'sloan_g' | 'sloan_r';
+export type PhoebeEngineMode = 'auto' | 'upstream' | 'preview';
 export type PhoebePresetId =
   | 'detached_kepler'
   | 'semi_detached_algol'
@@ -17,8 +18,60 @@ export type PhoebePresetId =
   | 'eccentric_eb';
 export type PhoebeTabId = 'lc_rv' | 'roche' | 'script' | 'bibtex';
 
+export interface ObservedLcPoint {
+  phase: number;
+  flux: number;
+  err: number;
+}
+
+export interface ObservedRvPoint {
+  phase: number;
+  rv1_kms?: number | null;
+  rv2_kms?: number | null;
+  err_kms: number;
+}
+
+export interface ObservedLcResidual {
+  phase: number;
+  obs_flux: number;
+  model_flux: number;
+  residual: number;
+  err: number;
+}
+
+export interface ObservedRvResidual {
+  phase: number;
+  obs_rv1_kms: number | null;
+  model_rv1_kms: number;
+  residual1_kms: number | null;
+  obs_rv2_kms: number | null;
+  model_rv2_kms: number;
+  residual2_kms: number | null;
+  err_kms: number;
+}
+
+export interface PhoebeObservedComparison {
+  dataset_name: string;
+  n_lc_points: number;
+  n_rv_points: number;
+  lc_rms: number | null;
+  lc_reduced_chi2: number | null;
+  rv_rms_kms: number | null;
+  rv_reduced_chi2: number | null;
+  lc_residuals: ObservedLcResidual[];
+  rv_residuals: ObservedRvResidual[];
+}
+
+export interface ParsedObservedPhoebeData {
+  dataset_name: string;
+  observed_lc: ObservedLcPoint[];
+  observed_rv: ObservedRvPoint[];
+  warnings: string[];
+}
+
 export interface PhoebeRunConfig {
   preset?: string | null;
+  engine_mode?: PhoebeEngineMode;
   target_name: string;
   morphology: PhoebeMorphology;
   passband: PhoebePassband;
@@ -48,6 +101,9 @@ export interface PhoebeRunConfig {
   lc_noise_ppm: number;
   rv_noise_kms: number;
   seed: number;
+  observed_lc?: ObservedLcPoint[] | null;
+  observed_rv?: ObservedRvPoint[] | null;
+  observed_dataset_name?: string | null;
 }
 
 interface PhoebeLightCurvePoint {
@@ -126,14 +182,20 @@ interface PhoebeDerivedMetrics {
   rv_reduced_chi2: number;
 }
 
-interface PhoebeRunResponse {
+export interface PhoebeRunResponse {
   toolkit_id: string;
   engine_mode: string;
+  engine_used: string;
+  engine_label: string;
+  upstream_version: string | null;
+  fallback_reason: string | null;
+  env_group: string | null;
   config: PhoebeRunConfig;
   roche: PhoebeRocheGeometry;
   derived: PhoebeDerivedMetrics;
   light_curve: PhoebeLightCurvePoint[];
   rv_curve: PhoebeRvPoint[];
+  observed_comparison: PhoebeObservedComparison | null;
   run_phoebe_py: string;
   bibtex: string;
 }
@@ -147,6 +209,9 @@ interface PhoebeBridgeStatus {
   phoebe_version: string | null;
   scipy_available: boolean;
   emcee_available: boolean;
+  env_group: string | null;
+  mode: string;
+  message: string;
   install_command: string;
   probe_cached: boolean;
 }
@@ -320,6 +385,131 @@ export function resolvePhoebePresetId(raw: string | null | undefined): PhoebePre
   return null;
 }
 
+const POPOUT_NUMERIC_KEYS: Array<keyof PhoebeRunConfig> = [
+  'period_days',
+  'm1_msun',
+  'mass_ratio_q',
+  'r1_rsun',
+  'r2_rsun',
+  'fillout_factor',
+  'teff1_k',
+  'teff2_k',
+  'inclination_deg',
+  'eccentricity',
+  'omega_deg',
+  'gamma_kms',
+  'third_light',
+];
+
+const POPOUT_BOOL_KEYS: Array<keyof PhoebeRunConfig> = [
+  'include_ellipsoidal',
+  'include_reflection',
+  'include_beaming',
+];
+
+export function serializePhoebePopoutConfig(config: PhoebeRunConfig): string {
+  const out: Record<string, unknown> = {
+    morphology: config.morphology,
+    passband: config.passband,
+    engine_mode: config.engine_mode ?? 'auto',
+    target_name: config.target_name,
+  };
+  for (const k of POPOUT_NUMERIC_KEYS) {
+    out[k] = config[k];
+  }
+  for (const k of POPOUT_BOOL_KEYS) {
+    out[k] = config[k];
+  }
+  return JSON.stringify(out);
+}
+
+export function parsePhoebePopoutConfig(raw: string | null | undefined): Partial<PhoebeRunConfig> | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object') return null;
+    const out: Partial<PhoebeRunConfig> = {};
+    if (
+      parsed.morphology === 'detached' ||
+      parsed.morphology === 'semi_detached' ||
+      parsed.morphology === 'contact'
+    ) {
+      out.morphology = parsed.morphology;
+    }
+    if (
+      parsed.passband === 'johnson_v' ||
+      parsed.passband === 'johnson_b' ||
+      parsed.passband === 'tess' ||
+      parsed.passband === 'kepler' ||
+      parsed.passband === 'sloan_g' ||
+      parsed.passband === 'sloan_r'
+    ) {
+      out.passband = parsed.passband;
+    }
+    if (
+      parsed.engine_mode === 'auto' ||
+      parsed.engine_mode === 'upstream' ||
+      parsed.engine_mode === 'preview'
+    ) {
+      out.engine_mode = parsed.engine_mode;
+    }
+    if (typeof parsed.target_name === 'string' && parsed.target_name.trim()) {
+      out.target_name = parsed.target_name.trim().slice(0, 64);
+    }
+    for (const k of POPOUT_NUMERIC_KEYS) {
+      const v = parsed[k];
+      if (typeof v === 'number' && Number.isFinite(v)) {
+        (out as Record<string, unknown>)[k] = v;
+      }
+    }
+    for (const k of POPOUT_BOOL_KEYS) {
+      const v = parsed[k];
+      if (typeof v === 'boolean') {
+        (out as Record<string, unknown>)[k] = v;
+      }
+    }
+    return Object.keys(out).length > 0 ? out : null;
+  } catch {
+    return null;
+  }
+}
+
+export function buildPhoebeLcRvCsv(data: PhoebeRunResponse): string {
+  const header =
+    'phase,flux_norm,flux_eclipse_only,delta_ellipsoidal,delta_reflection,delta_beaming,delta_mag,rv1_kms,rv2_kms,sky_sep_rsun';
+  const rows = data.light_curve.map((lc, i) => {
+    const rv = data.rv_curve[i];
+    return [
+      lc.phase.toFixed(6),
+      lc.flux_norm.toFixed(6),
+      lc.flux_eclipse_only.toFixed(6),
+      lc.delta_ellipsoidal.toFixed(6),
+      lc.delta_reflection.toFixed(6),
+      lc.delta_beaming.toFixed(6),
+      lc.delta_mag.toFixed(6),
+      rv ? rv.rv1_kms.toFixed(4) : '',
+      rv ? rv.rv2_kms.toFixed(4) : '',
+      lc.sky_sep_rsun.toFixed(5),
+    ].join(',');
+  });
+  return [header, ...rows].join('\n') + '\n';
+}
+
+export function buildPhoebeRocheCsv(data: PhoebeRunResponse): string {
+  const header = 'contour,x_a,y_a';
+  const rows: string[] = [];
+  const pushSeries = (name: string, pts: RocheContourPoint[]) => {
+    for (const pt of pts) {
+      rows.push(`${name},${pt.x.toFixed(6)},${pt.y.toFixed(6)}`);
+    }
+  };
+  pushSeries('primary', data.roche.primary_contour);
+  pushSeries('secondary', data.roche.secondary_contour);
+  pushSeries('lobe1', data.roche.lobe1_contour);
+  pushSeries('lobe2', data.roche.lobe2_contour);
+  return [header, ...rows].join('\n') + '\n';
+}
+
 export interface PhoebeToolkitModalCallbacks {
   onNotify?: (message: string, sub?: string) => void;
 }
@@ -353,7 +543,6 @@ export class PhoebeToolkitModal {
   private activeTab: PhoebeTabId = 'lc_rv';
   private config: PhoebeRunConfig = { ...PHOEBE_PRESETS.detached_kepler.config };
   private lastResult: PhoebeRunResponse | null = null;
-  private bridgeStatus: PhoebeBridgeStatus | null = null;
   private runAbortController: AbortController | null = null;
   private bridgeAbortController: AbortController | null = null;
   private runRequestGen = 0;
@@ -379,6 +568,17 @@ export class PhoebeToolkitModal {
     if (requested) {
       this.activePreset = requested;
       this.config = { ...PHOEBE_PRESETS[requested].config };
+    }
+    if (typeof window !== 'undefined' && typeof window.location?.search === 'string') {
+      try {
+        const params = new URLSearchParams(window.location.search);
+        const restored = parsePhoebePopoutConfig(params.get('phoebe_cfg'));
+        if (restored) {
+          this.config = { ...this.config, ...restored, preset: null };
+        }
+      } catch {
+        // Ignore malformed URL query strings
+      }
     }
 
     if (!this.overlay) {
@@ -425,9 +625,14 @@ export class PhoebeToolkitModal {
       this._bindRovingTablists();
   }
 
-  public close(): void {
+  public isModalOpen(): boolean {
+    return this.isOpen;
+  }
+
+  public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
+    if (!this.isOpen) return;
     this.isOpen = false;
     this.clearPendingTimersAndRequests();
     this.detachKeyHandler();
@@ -436,7 +641,7 @@ export class PhoebeToolkitModal {
       this.overlay.classList.remove('open');
       this.overlay.setAttribute('aria-hidden', 'true');
     }
-    if (this.previouslyFocused && document.contains(this.previouslyFocused)) {
+    if (!opts?.silent && this.previouslyFocused && document.contains(this.previouslyFocused)) {
       this.previouslyFocused.focus();
     }
     this.previouslyFocused = null;
@@ -549,6 +754,14 @@ export class PhoebeToolkitModal {
         <div class="phoebe-body">
           <aside class="phoebe-controls" aria-label="Binary parameters" style="display:flex;flex-direction:column;gap:10px;padding-right:6px;">
             <div class="phoebe-field">
+              <label for="phoebe-engine-mode">Execution Engine</label>
+              <select id="phoebe-engine-mode" style="width:100%;">
+                <option value="auto">Auto (Upstream PHOEBE -&gt; Native Preview)</option>
+                <option value="upstream">Upstream PHOEBE (Python)</option>
+                <option value="preview">Analytical Preview (Native Rust)</option>
+              </select>
+            </div>
+            <div class="phoebe-field">
               <label for="phoebe-morphology">Roche Morphology</label>
               <select id="phoebe-morphology" style="width:100%;">
                 <option value="detached">Detached</option>
@@ -629,26 +842,44 @@ export class PhoebeToolkitModal {
                 <input id="phoebe-beaming" type="checkbox" checked /> Relativistic Doppler beaming
               </label>
             </fieldset>
+
+            <fieldset style="border:1px solid rgba(148,163,184,0.22);border-radius:8px;padding:8px 10px;display:flex;flex-direction:column;gap:6px;">
+              <legend style="font-size:0.75rem;padding:0 4px;">Observed LC / RV Data</legend>
+              <input id="phoebe-obs-file" type="file" accept=".csv,.tsv,.dat,.txt,.json" aria-label="Upload observed LC or RV CSV/JSON file" style="font-size:0.74rem;width:100%;" />
+              <textarea id="phoebe-obs-paste" rows="3" placeholder="phase,flux,err,rv1,rv2,rv_err" aria-label="Paste observed LC or RV CSV/JSON data" style="width:100%;font-size:0.72rem;font-family:var(--font-mono,monospace);background:var(--bg-elevated,var(--bg-subtle));color:var(--text-primary);border:1px solid var(--border-hairline);border-radius:6px;padding:4px 6px;"></textarea>
+              <div style="display:flex;gap:6px;">
+                <button type="button" id="phoebe-obs-apply-btn" class="btn-secondary" style="font-size:0.72rem;padding:4px 8px;flex:1;">Load Pasted</button>
+                <button type="button" id="phoebe-obs-clear-btn" class="btn-secondary" style="font-size:0.72rem;padding:4px 8px;">Clear</button>
+              </div>
+              <div id="phoebe-obs-summary" aria-live="polite" style="font-size:0.72rem;opacity:0.82;">No observed dataset loaded (mock noise only).</div>
+            </fieldset>
           </aside>
 
           <section style="display:flex;flex-direction:column;gap:12px;min-width:0;">
             <div id="phoebe-kpi-grid" aria-live="polite" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(130px,1fr));gap:8px;"></div>
 
-            <div role="tablist" aria-label="PHOEBE analysis views" style="display:flex;gap:6px;border-bottom:1px solid rgba(148,163,184,0.2);padding-bottom:6px;">
-              <button type="button" role="tab" id="phoebe-tab-lc_rv" data-tab="lc_rv" aria-selected="true" aria-controls="phoebe-panel-lc_rv">Light Curve &amp; RVs</button>
-              <button type="button" role="tab" id="phoebe-tab-roche" data-tab="roche" aria-selected="false" aria-controls="phoebe-panel-roche">Roche Geometry</button>
-              <button type="button" role="tab" id="phoebe-tab-script" data-tab="script" aria-selected="false" aria-controls="phoebe-panel-script">run_phoebe.py</button>
-              <button type="button" role="tab" id="phoebe-tab-bibtex" data-tab="bibtex" aria-selected="false" aria-controls="phoebe-panel-bibtex">BibTeX</button>
+            <div style="display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;border-bottom:1px solid rgba(148,163,184,0.2);padding-bottom:6px;">
+              <div role="tablist" aria-label="PHOEBE analysis views" style="display:flex;gap:6px;">
+                <button type="button" role="tab" tabindex="0" id="phoebe-tab-lc_rv" data-tab="lc_rv" aria-selected="true" aria-controls="phoebe-panel-lc_rv">Light Curve &amp; RVs</button>
+                <button type="button" role="tab" tabindex="-1" id="phoebe-tab-roche" data-tab="roche" aria-selected="false" aria-controls="phoebe-panel-roche">Roche Geometry</button>
+                <button type="button" role="tab" tabindex="-1" id="phoebe-tab-script" data-tab="script" aria-selected="false" aria-controls="phoebe-panel-script">run_phoebe.py</button>
+                <button type="button" role="tab" tabindex="-1" id="phoebe-tab-bibtex" data-tab="bibtex" aria-selected="false" aria-controls="phoebe-panel-bibtex">BibTeX</button>
+              </div>
+              <div style="display:flex;gap:6px;flex-wrap:wrap;">
+                <button type="button" id="phoebe-export-lc-rv-csv" class="btn-secondary" style="min-height:24px;font-size:0.72rem;padding:4px 8px;">Export LC/RV CSV</button>
+                <button type="button" id="phoebe-export-roche-csv" class="btn-secondary" style="min-height:24px;font-size:0.72rem;padding:4px 8px;">Export Roche CSV</button>
+                <button type="button" id="phoebe-export-json" class="btn-secondary" style="min-height:24px;font-size:0.72rem;padding:4px 8px;">Export JSON</button>
+              </div>
             </div>
 
             <div id="phoebe-status-line" aria-live="polite" style="font-size:0.78rem;min-height:18px;opacity:0.82;"></div>
 
             <div id="phoebe-panel-lc_rv" role="tabpanel" aria-labelledby="phoebe-tab-lc_rv">
-              <canvas id="phoebe-lc-rv-canvas" width="760" height="460" aria-label="Phase-folded eclipsing binary light curve and radial velocity curves" style="width:100%;height:auto;border-radius:10px;background:#0b1120;border:1px solid rgba(148,163,184,0.2);"></canvas>
+              <canvas role="img" id="phoebe-lc-rv-canvas" width="760" height="460" aria-label="Phase-folded eclipsing binary light curve and radial velocity curves" style="width:100%;height:auto;border-radius:10px;background:#0b1120;border:1px solid rgba(148,163,184,0.2);"></canvas>
             </div>
 
             <div id="phoebe-panel-roche" role="tabpanel" aria-labelledby="phoebe-tab-roche" hidden>
-              <canvas id="phoebe-roche-canvas" width="760" height="420" aria-label="Equatorial Roche-potential binary cross-section" style="width:100%;height:auto;border-radius:10px;background:#0b1120;border:1px solid rgba(148,163,184,0.2);"></canvas>
+              <canvas role="img" id="phoebe-roche-canvas" width="760" height="420" aria-label="Equatorial Roche-potential binary cross-section" style="width:100%;height:auto;border-radius:10px;background:#0b1120;border:1px solid rgba(148,163,184,0.2);"></canvas>
             </div>
 
             <div id="phoebe-panel-script" role="tabpanel" aria-labelledby="phoebe-tab-script" hidden>
@@ -692,6 +923,7 @@ export class PhoebeToolkitModal {
       const url = new URL(window.location.href);
       url.searchParams.set('toolkit', 'phoebe');
       url.searchParams.set('preset', this.activePreset);
+      url.searchParams.set('phoebe_cfg', serializePhoebePopoutConfig(this.config));
       window.open(url.toString(), '_blank', 'noopener,noreferrer');
     });
 
@@ -700,8 +932,18 @@ export class PhoebeToolkitModal {
       btn.addEventListener('click', () => {
         const pid = resolvePhoebePresetId(btn.dataset.preset);
         if (!pid) return;
+        const prevObsLc = this.config.observed_lc;
+        const prevObsRv = this.config.observed_rv;
+        const prevObsName = this.config.observed_dataset_name;
+        const prevEngine = this.config.engine_mode ?? 'auto';
         this.activePreset = pid;
-        this.config = { ...PHOEBE_PRESETS[pid].config };
+        this.config = {
+          ...PHOEBE_PRESETS[pid].config,
+          engine_mode: prevEngine,
+          observed_lc: prevObsLc,
+          observed_rv: prevObsRv,
+          observed_dataset_name: prevObsName,
+        };
         this.syncControlsFromConfig();
         void this.runModel();
       });
@@ -717,8 +959,19 @@ export class PhoebeToolkitModal {
     });
 
     // Select & checkbox controls
+    this.overlay.querySelector<HTMLSelectElement>('#phoebe-engine-mode')?.addEventListener('change', (e) => {
+      this.config.engine_mode = (e.target as HTMLSelectElement).value as PhoebeEngineMode;
+      void this.runModel();
+    });
     this.overlay.querySelector<HTMLSelectElement>('#phoebe-morphology')?.addEventListener('change', (e) => {
-      this.config.morphology = (e.target as HTMLSelectElement).value as PhoebeMorphology;
+      const morph = (e.target as HTMLSelectElement).value as PhoebeMorphology;
+      this.config.morphology = morph;
+      if (morph === 'contact') {
+        this.config.eccentricity = 0.0;
+        if (this.config.fillout_factor <= 0) {
+          this.config.fillout_factor = 0.25;
+        }
+      }
       this.config.preset = null;
       this.syncControlsFromConfig();
       void this.runModel();
@@ -776,7 +1029,57 @@ export class PhoebeToolkitModal {
       });
     }
 
+    // Observed LC/RV upload & paste handlers
+    this.overlay.querySelector<HTMLInputElement>('#phoebe-obs-file')?.addEventListener('change', (e) => {
+      const input = e.target as HTMLInputElement;
+      const file = input.files?.[0];
+      if (!file) return;
+      void file.text().then((content) => this.uploadObservedTable(file.name, content));
+    });
+
+    this.overlay.querySelector('#phoebe-obs-apply-btn')?.addEventListener('click', () => {
+      const ta = this.overlay?.querySelector<HTMLTextAreaElement>('#phoebe-obs-paste');
+      const content = ta?.value?.trim() ?? '';
+      if (!content) return;
+      void this.uploadObservedTable('pasted_observations.csv', content);
+    });
+
+    this.overlay.querySelector('#phoebe-obs-clear-btn')?.addEventListener('click', () => {
+      this.config.observed_lc = null;
+      this.config.observed_rv = null;
+      this.config.observed_dataset_name = null;
+      const fileEl = this.overlay?.querySelector<HTMLInputElement>('#phoebe-obs-file');
+      if (fileEl) fileEl.value = '';
+      const pasteEl = this.overlay?.querySelector<HTMLTextAreaElement>('#phoebe-obs-paste');
+      if (pasteEl) pasteEl.value = '';
+      const sumEl = this.overlay?.querySelector<HTMLElement>('#phoebe-obs-summary');
+      if (sumEl) sumEl.textContent = 'No observed dataset loaded (mock noise only).';
+      void this.runModel();
+    });
+
     // Export buttons
+    this.overlay.querySelector('#phoebe-export-lc-rv-csv')?.addEventListener('click', () => {
+      if (!this.lastResult) return;
+      const csv = buildPhoebeLcRvCsv(this.lastResult);
+      const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+      triggerBlobDownload(blob, `${this.lastResult.config.target_name}_lc_rv.csv`);
+    });
+
+    this.overlay.querySelector('#phoebe-export-roche-csv')?.addEventListener('click', () => {
+      if (!this.lastResult) return;
+      const csv = buildPhoebeRocheCsv(this.lastResult);
+      const blob = new Blob([csv], { type: 'text/csv;charset=utf-8' });
+      triggerBlobDownload(blob, `${this.lastResult.config.target_name}_roche.csv`);
+    });
+
+    this.overlay.querySelector('#phoebe-export-json')?.addEventListener('click', () => {
+      if (!this.lastResult) return;
+      const blob = new Blob([JSON.stringify(this.lastResult, null, 2)], {
+        type: 'application/json;charset=utf-8',
+      });
+      triggerBlobDownload(blob, `${this.lastResult.config.target_name}_phoebe.json`);
+    });
+
     this.overlay.querySelector('#phoebe-copy-script')?.addEventListener('click', () => {
       if (!this.lastResult) return;
       const write = navigator.clipboard?.writeText(this.lastResult.run_phoebe_py);
@@ -820,13 +1123,14 @@ export class PhoebeToolkitModal {
     this.activeTab = tab;
     if (!this.overlay) return;
     const tabs: PhoebeTabId[] = ['lc_rv', 'roche', 'script', 'bibtex'];
+    const tabBtns: HTMLButtonElement[] = [];
     for (const t of tabs) {
       const btn = this.overlay.querySelector<HTMLButtonElement>(`#phoebe-tab-${t}`);
       const panel = this.overlay.querySelector<HTMLElement>(`#phoebe-panel-${t}`);
-      const active = t === tab;
-      btn?.setAttribute('aria-selected', active ? 'true' : 'false');
-      if (panel) panel.hidden = !active;
+      if (btn) tabBtns.push(btn);
+      if (panel) panel.hidden = t !== tab;
     }
+    syncRovingTablistState(tabBtns, (b) => b.id === `phoebe-tab-${tab}`);
     if (this.lastResult) {
       if (tab === 'lc_rv') this.drawLightCurveAndRv(this.lastResult);
       if (tab === 'roche') this.drawRocheGeometry(this.lastResult);
@@ -844,6 +1148,12 @@ export class PhoebeToolkitModal {
       if (el) el.textContent = txt;
     };
 
+    const setDisabled = (sel: string, disabled: boolean) => {
+      const el = this.overlay?.querySelector<HTMLInputElement | HTMLSelectElement>(sel);
+      if (el) el.disabled = disabled;
+    };
+
+    setVal('#phoebe-engine-mode', this.config.engine_mode ?? 'auto');
     setVal('#phoebe-morphology', this.config.morphology);
     setVal('#phoebe-passband', this.config.passband);
     setVal('#phoebe-period', String(this.config.period_days));
@@ -871,6 +1181,15 @@ export class PhoebeToolkitModal {
     setVal('#phoebe-l3', String(this.config.third_light));
     setTxt('#phoebe-l3-val', this.config.third_light.toFixed(2));
 
+    // Disable morphology-constrained controls so UI never desyncs from backend physics
+    const isSemiDetached = this.config.morphology === 'semi_detached';
+    const isContact = this.config.morphology === 'contact';
+    setDisabled('#phoebe-r1', isContact);
+    setDisabled('#phoebe-r2', isSemiDetached || isContact);
+    setDisabled('#phoebe-fillout', !isContact);
+    setDisabled('#phoebe-ecc', isContact);
+    setDisabled('#phoebe-omega', isContact);
+
     const setChk = (sel: string, v: boolean) => {
       const el = this.overlay?.querySelector<HTMLInputElement>(sel);
       if (el) el.checked = v;
@@ -894,17 +1213,75 @@ export class PhoebeToolkitModal {
       });
       if (!resp.ok) return;
       const status = (await resp.json()) as PhoebeBridgeStatus;
-      this.bridgeStatus = status;
       const badge = this.overlay?.querySelector<HTMLElement>('#phoebe-bridge-badge');
       if (badge) {
         if (status.phoebe_available) {
           setDetectedOnlyBadge(badge, `PHOEBE ${status.phoebe_version ?? ''}`);
         } else {
-          badge.textContent = 'Native Rust Engine (Local PHOEBE Optional)';
+          badge.textContent = 'Analytical Preview (Native Rust)';
         }
       }
     } catch (err) {
       if ((err as Error)?.name === 'AbortError') return;
+    }
+  }
+
+  private async uploadObservedTable(filename: string, content: string): Promise<void> {
+    const sumEl = this.overlay?.querySelector<HTMLElement>('#phoebe-obs-summary');
+    if (sumEl) sumEl.textContent = `Parsing ${filename}...`;
+    try {
+      const resp = await fetch(`${API_BASE}/api/toolkits/phoebe/upload`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          filename,
+          content,
+          period_days: this.config.period_days,
+        }),
+      });
+      if (!resp.ok) {
+        const errBody = await resp.json().catch(() => ({ error: resp.statusText }));
+        if (sumEl) sumEl.textContent = `Upload error: ${errBody.error ?? resp.statusText}`;
+        return;
+      }
+      const parsed = (await resp.json()) as ParsedObservedPhoebeData;
+      this.config.observed_lc = parsed.observed_lc.length > 0 ? parsed.observed_lc : null;
+      this.config.observed_rv = parsed.observed_rv.length > 0 ? parsed.observed_rv : null;
+      this.config.observed_dataset_name = parsed.dataset_name;
+      if (sumEl) {
+        sumEl.textContent = `Loaded ${parsed.dataset_name}: ${parsed.observed_lc.length} LC pts, ${parsed.observed_rv.length} RV pts.`;
+      }
+      void this.runModel();
+    } catch (err) {
+      if (sumEl) {
+        sumEl.textContent = `Upload failed: ${(err as Error)?.message ?? 'network error'}`;
+      }
+    }
+  }
+
+  private clearResultsOnError(errorMessage: string): void {
+    this.lastResult = null;
+    if (!this.overlay) return;
+    const kpiGrid = this.overlay.querySelector<HTMLElement>('#phoebe-kpi-grid');
+    if (kpiGrid) {
+      kpiGrid.innerHTML = `<div style="grid-column:1/-1;padding:8px 10px;border-radius:8px;background:rgba(239,68,68,0.12);border:1px solid rgba(239,68,68,0.35);font-size:0.8rem;">${escapeHtml(errorMessage)}</div>`;
+    }
+    const scriptPre = this.overlay.querySelector<HTMLElement>('#phoebe-script-pre');
+    if (scriptPre) scriptPre.textContent = '';
+    const bibtexPre = this.overlay.querySelector<HTMLElement>('#phoebe-bibtex-pre');
+    if (bibtexPre) bibtexPre.textContent = '';
+
+    for (const sel of ['#phoebe-lc-rv-canvas', '#phoebe-roche-canvas']) {
+      const canvas = this.overlay.querySelector<HTMLCanvasElement>(sel);
+      const setup = prepareHiDpiCanvas(canvas, { minSize: 16 });
+      if (!setup) continue;
+      const { ctx, w, h } = setup;
+      ctx.clearRect(0, 0, w, h);
+      ctx.fillStyle = '#0b1120';
+      ctx.fillRect(0, 0, w, h);
+      ctx.fillStyle = '#fca5a5';
+      ctx.font = `13px ${UI_SANS}`;
+      ctx.fillText(errorMessage.slice(0, 120), 20, Math.max(36, h * 0.45));
     }
   }
 
@@ -928,7 +1305,9 @@ export class PhoebeToolkitModal {
 
       if (!resp.ok) {
         const errBody = await resp.json().catch(() => ({ error: resp.statusText }));
-        if (statusLine) statusLine.textContent = `Error: ${errBody.error ?? resp.statusText}`;
+        const msg = `Error: ${errBody.error ?? resp.statusText}`;
+        if (statusLine) statusLine.textContent = msg;
+        this.clearResultsOnError(msg);
         return;
       }
 
@@ -936,6 +1315,26 @@ export class PhoebeToolkitModal {
       if (reqGen !== this.runRequestGen) return;
 
       this.lastResult = data;
+      // Sync backend-enforced config & Roche-clamped radii back into UI controls
+      this.config.morphology = data.config.morphology;
+      this.config.eccentricity = data.config.eccentricity;
+      this.config.omega_deg = data.config.omega_deg;
+      this.config.r1_rsun = data.roche.r1_eff_rsun;
+      this.config.r2_rsun = data.roche.r2_eff_rsun;
+      if (data.config.morphology === 'contact') {
+        this.config.fillout_factor = data.roche.fillout_factor;
+      }
+      this.syncControlsFromConfig();
+
+      const badge = this.overlay?.querySelector<HTMLElement>('#phoebe-bridge-badge');
+      if (badge) {
+        badge.textContent = data.engine_label || (
+          data.engine_used === 'upstream_phoebe'
+            ? `Upstream PHOEBE ${data.upstream_version ?? ''}`.trim()
+            : 'Analytical Preview (Native Rust)'
+        );
+      }
+
       this.renderResults(data);
       if (statusLine) {
         const eclipseTag = data.derived.is_total_eclipse
@@ -943,14 +1342,15 @@ export class PhoebeToolkitModal {
           : data.derived.is_eclipsing
             ? 'Partial Eclipse'
             : 'Non-Eclipsing Ellipsoidal';
-        statusLine.textContent = `${data.config.target_name} | ${eclipseTag} | Bridge: ${
-          this.bridgeStatus?.phoebe_available ? 'PHOEBE detected' : 'Native Rust'
-        }`;
+        const fallbackNote = data.fallback_reason ? ` | Fallback: ${data.fallback_reason}` : '';
+        statusLine.textContent = `${data.config.target_name} | ${eclipseTag} | Engine: ${data.engine_label}${fallbackNote}`;
       }
     } catch (err) {
       if ((err as Error)?.name === 'AbortError') return;
       if (reqGen !== this.runRequestGen) return;
-      if (statusLine) statusLine.textContent = `Solver request failed: ${(err as Error)?.message ?? 'network error'}`;
+      const msg = `Solver request failed: ${(err as Error)?.message ?? 'network error'}`;
+      if (statusLine) statusLine.textContent = msg;
+      this.clearResultsOnError(msg);
     }
   }
 
@@ -967,6 +1367,26 @@ export class PhoebeToolkitModal {
         ['Mass Function f(M\u2082)', `${formatFiniteKpi(d.mass_function_msun, 3)} M\u2609`],
         ['Ellipsoidal Amp', `${formatFiniteKpi(d.ellipsoidal_amp_ppm, 0)} ppm`],
       ];
+      if (data.observed_comparison) {
+        const cmp = data.observed_comparison;
+        if (cmp.lc_reduced_chi2 !== null) {
+          kpis.push(['Obs LC chi2_nu', `${formatFiniteKpi(cmp.lc_reduced_chi2, 2)} (n=${cmp.n_lc_points})`]);
+        }
+        if (cmp.rv_reduced_chi2 !== null) {
+          kpis.push(['Obs RV chi2_nu', `${formatFiniteKpi(cmp.rv_reduced_chi2, 2)} (n=${cmp.n_rv_points})`]);
+        }
+        const sumEl = this.overlay.querySelector<HTMLElement>('#phoebe-obs-summary');
+        if (sumEl) {
+          const parts = [`Dataset ${cmp.dataset_name}:`];
+          if (cmp.n_lc_points > 0) {
+            parts.push(`LC n=${cmp.n_lc_points}, chi2_nu=${formatFiniteKpi(cmp.lc_reduced_chi2, 2)}`);
+          }
+          if (cmp.n_rv_points > 0) {
+            parts.push(`RV n=${cmp.n_rv_points}, chi2_nu=${formatFiniteKpi(cmp.rv_reduced_chi2, 2)}`);
+          }
+          sumEl.textContent = parts.join(' ');
+        }
+      }
       kpiGrid.innerHTML = kpis
         .map(
           ([label, value]) => `
@@ -1012,7 +1432,11 @@ export class PhoebeToolkitModal {
     const xOfPhase = (phase: number) => padL + ((phase + 0.5) / 1.0) * plotW;
 
     // --- Top Panel: Normalized Light Curve ---
-    const fluxes = data.light_curve.map((p) => p.flux_norm);
+    const obsLc = data.observed_comparison?.lc_residuals ?? [];
+    const fluxes = [
+      ...data.light_curve.map((p) => p.flux_norm),
+      ...obsLc.map((p) => p.obs_flux),
+    ];
     const fMin = Math.max(0, Math.min(...fluxes) - 0.05);
     const fMax = Math.max(...fluxes, 1.02) + 0.04;
     const yOfFlux = (f: number) => 26 + topH - ((f - fMin) / Math.max(fMax - fMin, 1e-4)) * topH;
@@ -1021,13 +1445,33 @@ export class PhoebeToolkitModal {
     ctx.lineWidth = 1;
     ctx.strokeRect(padL, 26, plotW, topH);
 
-    // Mock observation scatter
-    ctx.fillStyle = 'rgba(148,163,184,0.42)';
-    for (let i = 0; i < data.light_curve.length; i += 2) {
-      const pt = data.light_curve[i];
-      ctx.beginPath();
-      ctx.arc(xOfPhase(pt.phase), yOfFlux(pt.obs_flux), 1.8, 0, Math.PI * 2);
-      ctx.fill();
+    // Uploaded observed LC scatter with error bars, or all synthetic mock points
+    if (obsLc.length > 0) {
+      ctx.strokeStyle = 'rgba(251,191,36,0.55)';
+      ctx.fillStyle = '#fbbf24';
+      ctx.lineWidth = 1.1;
+      for (let i = 0; i < obsLc.length; i += 1) {
+        const pt = obsLc[i];
+        const x = xOfPhase(pt.phase);
+        const y = yOfFlux(pt.obs_flux);
+        const yHi = yOfFlux(pt.obs_flux + pt.err);
+        const yLo = yOfFlux(pt.obs_flux - pt.err);
+        ctx.beginPath();
+        ctx.moveTo(x, yHi);
+        ctx.lineTo(x, yLo);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(x, y, 2.4, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    } else {
+      ctx.fillStyle = 'rgba(148,163,184,0.42)';
+      for (let i = 0; i < data.light_curve.length; i += 1) {
+        const pt = data.light_curve[i];
+        ctx.beginPath();
+        ctx.arc(xOfPhase(pt.phase), yOfFlux(pt.obs_flux), 1.8, 0, Math.PI * 2);
+        ctx.fill();
+      }
     }
 
     // Eclipse-only dashed curve
@@ -1065,7 +1509,13 @@ export class PhoebeToolkitModal {
     ctx.fillText(fMin.toFixed(2), 14, 26 + topH);
 
     // --- Bottom Panel: Radial Velocity Curves ---
-    const allRvs = data.rv_curve.flatMap((p) => [p.rv1_kms, p.rv2_kms]);
+    const obsRv = data.observed_comparison?.rv_residuals ?? [];
+    const obsRvVals: number[] = [];
+    for (const p of obsRv) {
+      if (p.obs_rv1_kms !== null) obsRvVals.push(p.obs_rv1_kms);
+      if (p.obs_rv2_kms !== null) obsRvVals.push(p.obs_rv2_kms);
+    }
+    const allRvs = [...data.rv_curve.flatMap((p) => [p.rv1_kms, p.rv2_kms]), ...obsRvVals];
     const rvMin = Math.min(...allRvs) - 15;
     const rvMax = Math.max(...allRvs) + 15;
     const yOfRv = (rv: number) => botY + botH - ((rv - rvMin) / Math.max(rvMax - rvMin, 1.0)) * botH;
@@ -1106,6 +1556,26 @@ export class PhoebeToolkitModal {
       else ctx.lineTo(x, y);
     });
     ctx.stroke();
+
+    // Uploaded observed RV points
+    if (obsRv.length > 0) {
+      for (let i = 0; i < obsRv.length; i += 1) {
+        const pt = obsRv[i];
+        const x = xOfPhase(pt.phase);
+        if (pt.obs_rv1_kms !== null) {
+          ctx.fillStyle = '#93c5fd';
+          ctx.beginPath();
+          ctx.arc(x, yOfRv(pt.obs_rv1_kms), 2.8, 0, Math.PI * 2);
+          ctx.fill();
+        }
+        if (pt.obs_rv2_kms !== null) {
+          ctx.fillStyle = '#fdba74';
+          ctx.beginPath();
+          ctx.arc(x, yOfRv(pt.obs_rv2_kms), 2.8, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+    }
 
     ctx.fillStyle = '#e2e8f0';
     ctx.font = `12px ${UI_SANS}`;

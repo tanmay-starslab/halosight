@@ -10,7 +10,7 @@ import { iconSvg } from './IconSprite';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { escapeHtml } from '../utils/mathFormat';
 import { UI_SANS, UI_MONO } from '../utils/typography';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 export type PerfTabId = 'telemetry' | 'benchmarks' | 'memory' | 'hdf5';
 
 interface ActiveSnapshotPerf {
@@ -179,6 +179,7 @@ interface Hdf5StreamingPlan {
 export interface PerfProfilerModalOptions {
   onToggleCompactHud?: () => void;
   onNotify?: (message: string, sub?: string) => void;
+  onOpen?: () => void;
   onClose?: () => void;
 }
 
@@ -377,6 +378,7 @@ export class PerfProfilerModal {
     }
     requestAnimationFrame(() => this.redrawVisibleCharts());
       this._bindRovingTablists();
+    this.options.onOpen?.();
   }
 
   close(opts?: { silent?: boolean }): void {
@@ -459,19 +461,19 @@ export class PerfProfilerModal {
         </div>
 
         <div class="pp-tabs" role="tablist" aria-label="Profiler Studio Views">
-          <button type="button" class="pp-tab active" role="tab" aria-selected="true" data-tab="telemetry"
+          <button type="button" class="pp-tab active" role="tab" tabindex="0" aria-selected="true" data-tab="telemetry"
             data-tip-title="Live Telemetry &amp; Latency Waterfall"
             data-tip="Inspect server process RSS, Rayon worker pool, active snapshot memory, GPU capabilities, and per-API p50/p95 latencies."
           >Live Telemetry &amp; Latency</button>
-          <button type="button" class="pp-tab" role="tab" aria-selected="false" data-tab="benchmarks"
+          <button type="button" class="pp-tab" role="tab" tabindex="-1" aria-selected="false" data-tab="benchmarks"
             data-tip-title="Engine Micro-Benchmarks"
             data-tip="Run a bounded pure-Rust benchmark suite testing Morton Z-order BVH, Rayon tile projection, vectorized Voigt, and Radix-2 FFT."
           >Engine Micro-Benchmarks</button>
-          <button type="button" class="pp-tab" role="tab" aria-selected="false" data-tab="memory"
+          <button type="button" class="pp-tab" role="tab" tabindex="-1" aria-selected="false" data-tab="memory"
             data-tip-title="Memory &amp; Cache Breakdown"
             data-tip="Visualize process RSS segments across gas buffers, spatial index, LRU caches, and persistent derived disk cache hit rates."
           >Memory &amp; Cache Breakdown</button>
-          <button type="button" class="pp-tab" role="tab" aria-selected="false" data-tab="hdf5"
+          <button type="button" class="pp-tab" role="tab" tabindex="-1" aria-selected="false" data-tab="hdf5"
             data-tip-title="Streaming HDF5 Planner"
             data-tip="Estimate Full-Load vs. Streaming Partial-Chunk RAM budgets and optimal hyperslab stride for TNG50-1, FIRE-2, and SIMBA-100."
           >Streaming HDF5 Planner</button>
@@ -522,7 +524,7 @@ export class PerfProfilerModal {
                 <button type="button" class="pp-btn" data-action="goto-bench">Open Micro-Benchmarks</button>
               </div>
               <div class="pp-canvas-wrap">
-                <canvas class="pp-canvas tall" data-canvas="latency"></canvas>
+                <canvas role="img" class="pp-canvas tall" data-canvas="latency" aria-label="Perf Profiler latency plot"></canvas>
               </div>
               <table class="pp-table" aria-label="Endpoint family latency summary">
                 <thead>
@@ -601,7 +603,7 @@ export class PerfProfilerModal {
                   <div class="pp-section-sub">Higher is faster (dashed line = 1.0x parity)</div>
                 </div>
                 <div class="pp-canvas-wrap">
-                  <canvas class="pp-canvas" data-canvas="bench-speedup"></canvas>
+                  <canvas role="img" class="pp-canvas" data-canvas="bench-speedup" aria-label="Perf Profiler bench speedup plot"></canvas>
                 </div>
               </div>
               <div class="pp-section">
@@ -610,7 +612,7 @@ export class PerfProfilerModal {
                   <div class="pp-section-sub">Measured wall-clock throughput across Rayon workers</div>
                 </div>
                 <div class="pp-canvas-wrap">
-                  <canvas class="pp-canvas" data-canvas="bench-throughput"></canvas>
+                  <canvas role="img" class="pp-canvas" data-canvas="bench-throughput" aria-label="Perf Profiler bench throughput plot"></canvas>
                 </div>
               </div>
             </div>
@@ -710,7 +712,7 @@ export class PerfProfilerModal {
                   <div class="pp-section-sub">Snapshot SoA columns, spatial BVH/KD index, LRU caches &amp; runtime</div>
                 </div>
                 <div class="pp-canvas-wrap">
-                  <canvas class="pp-canvas tall" data-canvas="memory-donut"></canvas>
+                  <canvas role="img" class="pp-canvas tall" data-canvas="memory-donut" aria-label="Process RSS Memory Breakdown plot"></canvas>
                 </div>
               </div>
               <div class="pp-section">
@@ -719,7 +721,7 @@ export class PerfProfilerModal {
                   <div class="pp-section-sub">Live resident memory vs. active HDF5 streaming savings projection</div>
                 </div>
                 <div class="pp-canvas-wrap">
-                  <canvas class="pp-canvas tall" data-canvas="memory-stacked"></canvas>
+                  <canvas role="img" class="pp-canvas tall" data-canvas="memory-stacked" aria-label="Memory Budget Allocation & Streaming Savings plot"></canvas>
                 </div>
               </div>
             </div>
@@ -817,7 +819,7 @@ export class PerfProfilerModal {
                 <div class="pp-section-sub" data-slot="plan-dataset-title">--</div>
               </div>
               <div class="pp-canvas-wrap">
-                <canvas class="pp-canvas" data-canvas="hdf5-plan"></canvas>
+                <canvas role="img" class="pp-canvas" data-canvas="hdf5-plan" aria-label="Full-Load vs. Streaming Partial-Chunk RAM Comparison plot"></canvas>
               </div>
               <ul class="pp-notes" data-slot="plan-notes"></ul>
             </div>
@@ -1025,11 +1027,7 @@ export class PerfProfilerModal {
   }
 
   private syncActiveTabUi(): void {
-    this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
-      const isAct = btn.dataset.tab === this.activeTab;
-      btn.classList.toggle('active', isAct);
-      btn.setAttribute('aria-selected', String(isAct));
-    });
+    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]')), (btn) => btn.dataset.tab === this.activeTab);
     this.el.querySelectorAll<HTMLElement>('[data-panel]').forEach((panel) => {
       panel.classList.toggle('active', panel.dataset.panel === this.activeTab);
     });

@@ -1187,10 +1187,10 @@ import numpy as np
 from astropy.io import fits
 
 # Load spectrum: {fname}
-# For rbcodes interactive continuum fitting:
-#   from rbcodes.IGM import rb_spec
+# For rbcodes 3.x continuum fitting (non-interactive Legendre basis):
+#   from rbcodes.GUIs.rb_spec import rb_spec
 #   sp = rb_spec.from_data(wave_a, flux, err)
-#   sp.fit_continuum(order={poly_order}, sigma_low={sigma_low}, sigma_high={sigma_high})
+#   sp.fit_continuum(Legendre={poly_order}, use_weights=True)
 poly_order = {poly_order}
 basis = "{basis}"
 sigma_low = {sigma_low}
@@ -1315,7 +1315,8 @@ def _step_line_id(payload: Dict[str, Any]) -> Dict[str, Any]:
                     obs_w = rest_w * (1.0 + z_abs)
                     if obs_w < w_min or obs_w > w_max:
                         continue
-                    vel = C_KMS * (wave - obs_w) / obs_w
+                    r_w = wave / obs_w
+                    vel = C_KMS * (r_w * r_w - 1.0) / (r_w * r_w + 1.0)
                     in_win = np.abs(vel) <= vel_tol_kms
                     if int(np.sum(in_win)) < 2:
                         continue
@@ -1400,7 +1401,8 @@ def _step_line_id(payload: Dict[str, Any]) -> Dict[str, Any]:
             obs_w = rest_w * (1.0 + z_abs)
             if obs_w < w_min or obs_w > w_max:
                 continue
-            vel = C_KMS * (wave - obs_w) / obs_w
+            r_w = wave / obs_w
+            vel = C_KMS * (r_w * r_w - 1.0) / (r_w * r_w + 1.0)
             in_win = np.abs(vel) <= vel_tol_kms
             if int(np.sum(in_win)) < 2:
                 continue
@@ -1480,7 +1482,8 @@ llist = LineList({json.dumps(linelist_name)})
 z_abs = {z_abs:.6f}
 vlim = [{-vel_tol_kms:.1f}, {vel_tol_kms:.1f}] * u.km / u.s
 avail = llist.available_transitions((sp.wvmin / (1 + z_abs), sp.wvmax / (1 + z_abs)), n_max_tuple=None)
-for row in (avail or []):
+rows = [] if avail is None else ([avail] if isinstance(avail, dict) else list(avail))
+for row in rows:
     al = AbsLine(float(row["wrest"]) * u.AA, z=z_abs, linelist=llist)
     al.analy["spec"] = sp
     al.limits.set(vlim)
@@ -1563,20 +1566,12 @@ def _step_aodm(payload: Dict[str, Any]) -> Dict[str, Any]:
     vel, w_sub, nf, ne = _extract_velocity_window(wave, flux, err, cont, rest_wave_a, z_abs, v_min, v_max)
     in_win = (vel >= v_min) & (vel <= v_max)
 
-    rb_ok, _ = _probe_module("rbcodes", "rbcodes")
+    rb_ok, rb_ver = _probe_module("rbcodes", "rbcodes")
     lt_ok, _ = _probe_module("linetools", "linetools")
     warnings: List[str] = []
     engine_mode = "builtin_preview"
     engine_package = "rbcodes"
     engine_version: Optional[str] = None
-    if rb_ok or lt_ok:
-        warnings.append(
-            "Executed Built-in Preview Savage & Sembach (1991) AODM integration; export the reproducible Python script to run rbcodes/linetools directly."
-        )
-    else:
-        warnings.append(
-            "rbcodes/linetools not installed locally; executed Built-in Preview Savage & Sembach (1991) AODM integration."
-        )
 
     # Savage & Sembach (1991) signed apparent optical depth tau_a(v) = -ln(F_norm)
     # Preserving negative tau_a for F > 1 ensures upward continuum noise cancels in N_a.
@@ -1607,41 +1602,130 @@ def _step_aodm(payload: Dict[str, Any]) -> Dict[str, Any]:
     col_n_raw = float(np.sum(na_w * dv_arr))
     col_n_err = float(np.sqrt(np.sum((na_err_w * dv_arr) ** 2)))
     is_detection_3sigma = bool(col_n_err > 0.0 and (col_n_raw / col_n_err) >= 3.0)
-    col_n = max(col_n_raw, 1e8)
-    log_n = math.log10(col_n)
-    log_n_err = col_n_err / (col_n * math.log(10.0)) if col_n > 0 else 0.0
     log_n_3sigma_upper = math.log10(max(3.0 * col_n_err, 1e8))
+    if is_detection_3sigma and col_n_raw > 1.0:
+        log_n = math.log10(col_n_raw)
+        log_n_err = min(col_n_err / (col_n_raw * math.log(10.0)), 2.0)
+    else:
+        log_n = log_n_3sigma_upper
+        log_n_err = 0.0
 
     # Velocity centroid and v_90 (Prochaska & Wolfe 1997):
     # Preserve signed tau_a for column-density integration above, but build the
-    # centroid/v_90 distribution from non-negative optical depth weights so
-    # upward continuum noise pixels (F > 1 => tau_a < 0) cannot distort the CDF.
+    # centroid/v_90 distribution from non-negative optical depth weights on pixel
+    # edges so upward continuum noise pixels (F > 1 => tau_a < 0) cannot distort the CDF
+    # and symmetric profiles have zero half-pixel (-dv/2) bias.
     tau_sum = float(np.sum(tau_w * dv_arr))
     tau_pos_weight = np.maximum(tau_w, 0.0) * np.maximum(dv_arr, 0.0)
     tau_pos_sum = float(np.sum(tau_pos_weight))
     if tau_sum > 1e-9 and tau_pos_sum > 1e-9 and (is_detection_3sigma or col_n_raw > col_n_err):
         v_centroid = float(np.sum(v_w * tau_pos_weight) / tau_pos_sum)
-        cdf = np.cumsum(tau_pos_weight) / tau_pos_sum
-        v_05 = float(np.interp(0.05, cdf, v_w))
-        v_95 = float(np.interp(0.95, cdf, v_w))
+        v_edges = np.empty(v_w.size + 1, dtype=float)
+        v_edges[0] = v_w[0] - 0.5 * dv_arr[0]
+        if v_w.size > 1:
+            v_edges[1:-1] = 0.5 * (v_w[:-1] + v_w[1:])
+        v_edges[-1] = v_w[-1] + 0.5 * dv_arr[-1]
+        cdf_edges = np.concatenate(([0.0], np.cumsum(tau_pos_weight) / tau_pos_sum))
+        v_05 = float(np.interp(0.05, cdf_edges, v_edges))
+        v_50 = float(np.interp(0.50, cdf_edges, v_edges))
+        v_95 = float(np.interp(0.95, cdf_edges, v_edges))
         v_90 = max(0.0, v_95 - v_05)
     else:
         v_centroid = 0.0
+        v_05 = 0.0
+        v_50 = 0.0
+        v_95 = 0.0
         v_90 = 0.0
+
+    # Execute real upstream rbcodes.GUIs.rb_spec when installed, with the same
+    # line-match, fval, and non-detection guards as crates/cgs-core/src/rbcodes_toolkit.rs.
+    if rb_ok:
+        try:
+            norm_full_flux = flux / np.maximum(cont, 1e-30)
+            norm_full_err = err / np.maximum(cont, 1e-30)
+            half_w = max(abs(v_min), abs(v_max), 200.0) + 100.0
+            with contextlib.redirect_stdout(io.StringIO()):
+                from rbcodes.GUIs.rb_spec import rb_spec  # type: ignore
+
+                sp = rb_spec.from_data(wave, norm_full_flux, norm_full_err)
+                sp.shift_spec(float(z_abs))
+                sp.slice_spec(float(rest_wave_a), -float(half_w), float(half_w), use_vel=True)
+                if hasattr(sp, "flux_slice"):
+                    sp.cont = np.ones_like(sp.flux_slice, dtype=float)
+                    sp.fnorm = np.asarray(sp.flux_slice, dtype=float)
+                    sp.enorm = np.asarray(sp.error_slice, dtype=float)
+                else:
+                    sp.fit_continuum(mask=[float(v_min), float(v_max)], Legendre=0, use_weights=True)
+                sp.compute_EW(float(rest_wave_a), vmin=float(v_min), vmax=float(v_max), SNR=True)
+
+            trans_wave = getattr(sp, "trans_wave", None)
+            dv_pix = (
+                abs(float(vel[-1] - vel[0])) / max(vel.size - 1, 1)
+                if vel.size >= 2
+                else 0.0
+            )
+            line_matches = (
+                trans_wave is not None
+                and math.isfinite(float(trans_wave))
+                and abs((float(trans_wave) - rest_wave_a) / rest_wave_a) * C_KMS <= dv_pix
+            )
+            w_val = float(getattr(sp, "W", float("nan")))
+            w_err = abs(float(getattr(sp, "W_e", float("nan"))))
+            if line_matches and math.isfinite(w_val) and math.isfinite(w_err):
+                ew_rest_ma = w_val * 1000.0
+                ew_rest_err_ma = w_err * 1000.0
+                fval = getattr(sp, "fval", None)
+                rb_logn = float(getattr(sp, "logN", 0.0))
+                rb_logn_e = abs(float(getattr(sp, "logN_e", 0.0)))
+                fval_matches = (
+                    fval is not None
+                    and math.isfinite(float(fval))
+                    and abs(float(fval) - f_osc) <= 1e-6 * max(1.0, abs(f_osc))
+                )
+                if fval_matches and math.isfinite(rb_logn) and rb_logn > 0.0 and is_detection_3sigma:
+                    log_n = rb_logn
+                    log_n_err = min(rb_logn_e, 2.0) if math.isfinite(rb_logn_e) else 0.0
+                vc_rb = getattr(sp, "vel_centroid", None)
+                if vc_rb is not None and math.isfinite(float(vc_rb)) and is_detection_3sigma:
+                    v_centroid = float(vc_rb)
+                v90_rb = getattr(sp, "v90", None)
+                if v90_rb is not None and math.isfinite(float(v90_rb)) and is_detection_3sigma:
+                    v_90 = max(0.0, float(v90_rb))
+                engine_mode = "upstream"
+                engine_package = "rbcodes"
+                engine_version = rb_ver or "installed"
+            else:
+                warnings.append(
+                    "rbcodes line-list transition did not match requested rest_wave_a within 1 pixel; used Built-in Preview AODM."
+                )
+        except Exception as exc:
+            warnings.append(
+                f"Upstream rbcodes execution failed ({exc}); fell back to Built-in Preview Savage & Sembach (1991) AODM integration."
+            )
+    elif lt_ok:
+        warnings.append(
+            "rbcodes not installed (only linetools detected); executed Built-in Preview Savage & Sembach (1991) AODM integration."
+        )
+    else:
+        warnings.append(
+            "rbcodes/linetools not installed locally; executed Built-in Preview Savage & Sembach (1991) AODM integration."
+        )
 
     max_tau = float(np.max(tau_w)) if tau_w.size else 0.0
     is_saturated = bool(np.any(nf_w <= floor[in_win]) or max_tau >= 3.0)
     model_flux = np.exp(-np.maximum(0.0, tau_a))
     residual = nf - model_flux
 
-    script = f'''"""Reproducible AODM Measurement Script (Phase B2 - rbcodes / linetools)."""
-from rbcodes.IGM import rb_spec
+    script = f'''"""Reproducible AODM Measurement Script (Phase B2 - rbcodes 3.x)."""
+from rbcodes.GUIs.rb_spec import rb_spec
 
 # Load real spectrum {fname} and measure {ion_name} at z={z_abs:.6f}
 sp = rb_spec.from_file({json.dumps(fname)})
 sp.shift_spec({z_abs:.6f})
 sp.slice_spec({rest_wave_a:.4f}, {v_min:.1f}, {v_max:.1f}, use_vel=True)
-sp.compute_EW({rest_wave_a:.4f}, vmin={v_min:.1f}, vmax={v_max:.1f})
+sp.fit_continuum(mask=[{v_min:.1f}, {v_max:.1f}], Legendre=1, use_weights=True)
+# Note: rbcodes 3.x compute_EW uses f_osc from its built-in atomic line list (requested f_osc={f_osc:.5f}).
+sp.compute_EW({rest_wave_a:.4f}, vmin={v_min:.1f}, vmax={v_max:.1f}, SNR=True)
 print("W_r (mA):", sp.W * 1e3, "log10 N_a:", sp.logN)
 '''
 
@@ -1662,6 +1746,9 @@ print("W_r (mA):", sp.W * 1e3, "log10 N_a:", sp.logN)
             "log_n_3sigma_upper": round(log_n_3sigma_upper, 3),
             "is_detection_3sigma": is_detection_3sigma,
             "v_centroid_kms": round(v_centroid, 2),
+            "v_05_kms": round(v_05, 2),
+            "v_50_kms": round(v_50, 2),
+            "v_95_kms": round(v_95, 2),
             "v_90_kms": round(v_90, 2),
             "max_tau_a": round(max_tau, 3),
             "is_saturated": is_saturated,
@@ -2032,7 +2119,8 @@ def _step_trident_ray(payload: Dict[str, Any]) -> Dict[str, Any]:
                 sg.make_spectrum(ray, lines=[trident_ion_query], ly_continuum=False)
                 width_pix = 0
                 if fwhm_kms > 0.5:
-                    width_pix = max(1, int(round((obs_wave * fwhm_kms / C_KMS) / dlambda_a)))
+                    # trident.LSF(function="gaussian", width=...) passes width as sigma to astropy Gaussian1DKernel
+                    width_pix = max(1, int(round((obs_wave * fwhm_kms / C_KMS) / (2.354820045 * dlambda_a))))
                     sg.apply_lsf(function="gaussian", width=width_pix)
                 if snr_val is not None:
                     sg.add_gaussian_noise(snr_val)
@@ -2678,20 +2766,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     group.add_argument("--run-step", action="store_true", help="Run a spectroscopy pipeline step")
     args = parser.parse_args(argv)
 
+    real_stdout = sys.stdout
     try:
-        if args.status:
-            out = handle_status()
-        else:
-            raw_stdin = sys.stdin.read()
-            payload = json.loads(raw_stdin) if raw_stdin.strip() else {}
-            if not isinstance(payload, dict):
-                raise ValueError("Worker stdin payload must be a JSON object")
-            if args.load_spectrum:
-                out = handle_load_spectrum(payload)
+        with contextlib.redirect_stdout(sys.stderr):
+            if args.status:
+                out = handle_status()
             else:
-                out = handle_run_step(payload)
-        sys.stdout.write(json.dumps(out, allow_nan=False))
-        sys.stdout.flush()
+                raw_stdin = sys.stdin.read()
+                payload = json.loads(raw_stdin) if raw_stdin.strip() else {}
+                if not isinstance(payload, dict):
+                    raise ValueError("Worker stdin payload must be a JSON object")
+                if args.load_spectrum:
+                    out = handle_load_spectrum(payload)
+                else:
+                    out = handle_run_step(payload)
+        real_stdout.write(json.dumps(out, allow_nan=False))
+        real_stdout.flush()
         return 0
     except Exception as exc:
         sys.stderr.write(f"{type(exc).__name__}: {exc}\n")

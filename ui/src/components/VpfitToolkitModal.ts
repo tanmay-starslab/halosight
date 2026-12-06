@@ -8,8 +8,19 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
-import { bindRovingTablist } from '../lib/rovingTablist';
-import { detectedOnlyLabel } from '../lib/engineLabel';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import { fetchEnvs } from '../lib/managedEnvs';
+import {
+  TOOLKIT_UPLOAD_ACCEPT,
+  exportToolkitCsv,
+  exportToolkitJson,
+  extractNumericTriplets,
+  formatEngineProvenance,
+  parseUploadedToolkitFile,
+  triggerToolkitEnvInstall,
+  type EngineProvenanceMode,
+  type UploadedToolkitDataset,
+} from '../lib/toolkitRealTools';
 export interface VpfitToolkitModalOptions {
   onNotify?: (message: string, sub?: string) => void;
   onClose?: () => void;
@@ -497,12 +508,20 @@ export class VpfitToolkitModal {
   private presets: VpfitPresetSpec[] = [];
   private lastResult: VpfitApiResult | null = null;
   private bridgeStatus: VpfitBridgeStatus | null = null;
+  private cgmEnvReady = false;
+  private activeEngineMode: EngineProvenanceMode = 'analytical_preview';
+  private upstreamResult: Record<string, unknown> | null = null;
+  private uploadedDataset: UploadedToolkitDataset | null = null;
+  private observedSpectraUpload: Array<{ ion: string; vel_kms: number[]; flux_obs: number[]; flux_err: number[] }> | null = null;
+  private installBusy = false;
   private exportTab: ExportTabId = 'f26';
   private pendingTimer: number | null = null;
   private fetchSeq = 0;
   private bridgeSeq = 0;
+  private nextCompSeq = 1;
   private evalAbort: AbortController | null = null;
   private bridgeAbort: AbortController | null = null;
+  private resizeObserver: ResizeObserver | null = null;
   private unsubscribeStore: (() => void) | null = null;
   private previouslyFocused: HTMLElement | null = null;
   private readonly handleKeyDown = (e: KeyboardEvent): void => {
@@ -564,12 +583,27 @@ export class VpfitToolkitModal {
               <input class="vpfit-input vpfit-input-num" type="number" step="1" min="5" max="200" value="32" data-vpfit-snr aria-label="Signal to noise ratio">
             </label>
             <button type="button" class="vpfit-btn vpfit-btn-primary" data-vpfit-run>Evaluate</button>
+            <button type="button" class="vpfit-btn" data-vpfit-install-env style="display:none;" data-tooltip="Install managed cgm environment with VoigtFit">Install Managed Env (cgm)</button>
+            <button type="button" class="vpfit-btn" data-vpfit-run-upstream style="display:none;" data-tooltip="Execute Voigt profile fit with real upstream VoigtFit">Run Upstream</button>
             <button type="button" class="vpfit-btn" data-vpfit-popout data-tooltip="Open full-window toolkit">Pop-out</button>
             <button type="button" class="vpfit-btn" data-vpfit-close aria-label="Close">Close</button>
           </div>
         </header>
 
         <div class="vpfit-metrics" data-vpfit-metrics></div>
+
+        <div class="vpfit-header" style="padding:6px 14px;gap:8px;">
+          <div class="vpfit-controls">
+            <input type="file" accept="${TOOLKIT_UPLOAD_ACCEPT}" data-vpfit-file style="display:none;" aria-label="Upload user absorber spectrum" />
+            <button type="button" class="vpfit-btn" data-vpfit-upload data-tooltip="Upload observed 1D spectrum (CSV, TSV, JSON, FITS, HDF5)">Upload Spectrum (CSV / FITS / JSON / HDF5)</button>
+            <button type="button" class="vpfit-btn" data-vpfit-clear-upload style="display:none;">Clear File</button>
+            <span class="vpfit-cite-tag" data-vpfit-upload-status aria-live="polite">No user spectrum loaded</span>
+          </div>
+          <div class="vpfit-controls">
+            <button type="button" class="vpfit-btn" data-vpfit-export-csv data-tooltip="Download fitted components and spectrum as CSV">Export CSV</button>
+            <button type="button" class="vpfit-btn" data-vpfit-export-json data-tooltip="Download full VPFIT/VoigtFit payload with provenance as JSON">Export JSON</button>
+          </div>
+        </div>
 
         <div class="vpfit-body">
           <div class="vpfit-left">
@@ -628,16 +662,16 @@ export class VpfitToolkitModal {
                 <span class="vpfit-cite-tag">Velocity space (km s<sup>&minus;1</sup>)</span>
               </div>
               <div class="vpfit-canvas-wrap">
-                <canvas class="vpfit-canvas" data-vpfit-canvas></canvas>
+                <canvas role="img" class="vpfit-canvas" data-vpfit-canvas aria-label="Multi-Ion Profiles & Normalized Residuals plot"></canvas>
               </div>
             </section>
 
             <section class="vpfit-section">
               <div class="vpfit-tabs">
                 <div class="vpfit-tab-list" role="tablist">
-                  <button type="button" class="vpfit-tab active" role="tab" aria-selected="true" data-vpfit-tab="f26">vpfit.f26</button>
-                  <button type="button" class="vpfit-tab" role="tab" aria-selected="false" data-vpfit-tab="voigtfit">run_voigtfit.py</button>
-                  <button type="button" class="vpfit-tab" role="tab" aria-selected="false" data-vpfit-tab="bibtex">BibTeX</button>
+                  <button type="button" class="vpfit-tab active" role="tab" tabindex="0" aria-selected="true" data-vpfit-tab="f26">vpfit.f26</button>
+                  <button type="button" class="vpfit-tab" role="tab" tabindex="-1" aria-selected="false" data-vpfit-tab="voigtfit">run_voigtfit.py</button>
+                  <button type="button" class="vpfit-tab" role="tab" tabindex="-1" aria-selected="false" data-vpfit-tab="bibtex">BibTeX</button>
                 </div>
                 <div class="vpfit-controls">
                   <button type="button" class="vpfit-btn" data-vpfit-copy>Copy</button>
@@ -676,7 +710,37 @@ export class VpfitToolkitModal {
 
     this.el.querySelector('[data-vpfit-close]')?.addEventListener('click', () => this.close());
     this.el.querySelector('[data-vpfit-run]')?.addEventListener('click', () => {
+      this.activeEngineMode = 'analytical_preview';
       void this.evaluateNow();
+    });
+    this.el.querySelector('[data-vpfit-install-env]')?.addEventListener('click', () => {
+      void this.installManagedEnv();
+    });
+    this.el.querySelector('[data-vpfit-run-upstream]')?.addEventListener('click', () => {
+      void this.runUpstreamVoigtFit();
+    });
+    this.el.querySelector('[data-vpfit-upload]')?.addEventListener('click', () => {
+      const inp = this.el.querySelector<HTMLInputElement>('[data-vpfit-file]');
+      if (inp) {
+        inp.value = '';
+        inp.click();
+      }
+    });
+    this.el.querySelector<HTMLInputElement>('[data-vpfit-file]')?.addEventListener('change', (ev) => {
+      const file = (ev.target as HTMLInputElement).files?.[0];
+      if (file) void this.handleUploadedSpectrum(file);
+    });
+    this.el.querySelector('[data-vpfit-clear-upload]')?.addEventListener('click', () => {
+      this.uploadedDataset = null;
+      this.observedSpectraUpload = null;
+      this.syncUploadUi();
+      void this.evaluateNow();
+    });
+    this.el.querySelector('[data-vpfit-export-csv]')?.addEventListener('click', () => {
+      this.exportCsv();
+    });
+    this.el.querySelector('[data-vpfit-export-json]')?.addEventListener('click', () => {
+      this.exportJson();
     });
     this.el.querySelector('[data-vpfit-popout]')?.addEventListener('click', () => {
       if (this.opts.onPopOut) {
@@ -702,9 +766,15 @@ export class VpfitToolkitModal {
     });
 
     const onHeaderNumChange = () => {
-      this.zSys = Math.max(0, Number(this.zInputEl.value) || 0);
-      this.resolvingPower = Math.max(1000, Number(this.rInputEl.value) || 20000);
-      this.snr = Math.max(5, Number(this.snrInputEl.value) || 30);
+      const zRaw = Number(this.zInputEl.value);
+      const rRaw = Number(this.rInputEl.value);
+      const sRaw = Number(this.snrInputEl.value);
+      this.zSys = Number.isFinite(zRaw) ? Math.min(20, Math.max(0, zRaw)) : 0;
+      this.resolvingPower = Number.isFinite(rRaw) ? Math.min(250000, Math.max(1000, rRaw)) : 20000;
+      this.snr = Number.isFinite(sRaw) ? Math.min(500, Math.max(3, sRaw)) : 32;
+      this.zInputEl.value = String(this.zSys);
+      this.rInputEl.value = String(this.resolvingPower);
+      this.snrInputEl.value = String(this.snr);
       this.scheduleEvaluate();
     };
     this.zInputEl.addEventListener('change', onHeaderNumChange);
@@ -725,10 +795,9 @@ export class VpfitToolkitModal {
     });
 
     this.el.querySelector('[data-vpfit-add-comp]')?.addEventListener('click', () => {
-      const idx = this.components.length + 1;
       const defaultGroup = this.tieGroups[0]?.group_id ?? null;
       this.components.push({
-        id: `c${idx}`,
+        id: this.nextComponentId(),
         ion: 'CIV',
         log10_n_cm2: 13.5,
         v_kms: 0,
@@ -747,11 +816,7 @@ export class VpfitToolkitModal {
       btn.addEventListener('click', () => {
         const tab = (btn.dataset.vpfitTab as ExportTabId) ?? 'f26';
         this.exportTab = tab;
-        this.tabButtons.forEach((b) => {
-          const active = b.dataset.vpfitTab === tab;
-          b.classList.toggle('active', active);
-          b.setAttribute('aria-selected', String(active));
-        });
+        syncRovingTablistState(Array.from(this.tabButtons), (b) => b.dataset.vpfitTab === tab);
         this.renderExportDeck();
       });
     });
@@ -778,6 +843,19 @@ export class VpfitToolkitModal {
         this.drawPlot();
       }
     });
+  }
+
+  private nextComponentId(): string {
+    let maxId = this.nextCompSeq - 1;
+    for (const c of this.components) {
+      const m = /^c(\d+)$/i.exec(c.id.trim());
+      if (m) {
+        maxId = Math.max(maxId, Number(m[1]));
+      }
+    }
+    const assigned = maxId + 1;
+    this.nextCompSeq = assigned + 1;
+    return `c${assigned}`;
   }
 
   private nextTieGroupCode(): string {
@@ -839,12 +917,31 @@ export class VpfitToolkitModal {
     } else {
       this.drawPlot();
     }
-      this._bindRovingTablists();
+    this.attachResizeObserver();
+    this._bindRovingTablists();
+  }
+
+  private attachResizeObserver(): void {
+    this.detachResizeObserver();
+    if (typeof ResizeObserver === 'undefined') return;
+    const target = this.canvasEl.parentElement ?? this.canvasEl;
+    this.resizeObserver = new ResizeObserver(() => {
+      if (this.openState && this.lastResult) {
+        this.drawPlot();
+      }
+    });
+    this.resizeObserver.observe(target);
+  }
+
+  private detachResizeObserver(): void {
+    this.resizeObserver?.disconnect();
+    this.resizeObserver = null;
   }
 
   close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    this.focusTrap?.deactivate();
+    this.detachResizeObserver();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openState) return;
     this.openState = false;
     document.removeEventListener('keydown', this.handleKeyDown);
@@ -872,6 +969,7 @@ export class VpfitToolkitModal {
 
   dispose(): void {
     this._unbindRovingTablists();
+    this.detachResizeObserver();
     this.focusTrap?.destroy();
     this.openState = false;
     document.removeEventListener('keydown', this.handleKeyDown);
@@ -909,14 +1007,17 @@ export class VpfitToolkitModal {
     try {
       const payload: Record<string, unknown> = {
         preset: this.presetId,
-        z_sys: this.zSys,
-        resolving_power: this.resolvingPower,
-        snr: this.snr,
       };
       if (!hydrateFromPreset) {
+        payload.z_sys = this.zSys;
+        payload.resolving_power = this.resolvingPower;
+        payload.snr = this.snr;
         payload.tie_groups = this.tieGroups;
         payload.components = this.components;
         payload.allow_empty_components = true;
+      }
+      if (this.observedSpectraUpload && this.observedSpectraUpload.length > 0) {
+        payload.observed_spectra = this.observedSpectraUpload;
       }
 
       const res = await fetch(`${API_BASE}/api/toolkits/vpfit/run`, {
@@ -994,19 +1095,224 @@ export class VpfitToolkitModal {
     }
   }
 
+  private currentProvenance() {
+    const installed = Boolean(
+      this.bridgeStatus?.vpfit.available || this.bridgeStatus?.voigtfit.available || this.cgmEnvReady,
+    );
+    const pkgLabel = this.bridgeStatus?.vpfit.available && !this.bridgeStatus?.voigtfit.available
+      ? 'VPFIT'
+      : 'VoigtFit';
+    return formatEngineProvenance({
+      toolkitName: 'VPFIT / VoigtFit',
+      packageLabel: pkgLabel,
+      envGroup: 'cgm',
+      activeMode: this.activeEngineMode,
+      upstreamInstalled: installed,
+      upstreamVersion: null,
+      upstreamPrefix: 'Real Upstream',
+    });
+  }
+
+  private syncUploadUi(): void {
+    const statusEl = this.el.querySelector<HTMLElement>('[data-vpfit-upload-status]');
+    const clearBtn = this.el.querySelector<HTMLButtonElement>('[data-vpfit-clear-upload]');
+    if (statusEl) {
+      statusEl.textContent = this.uploadedDataset ? this.uploadedDataset.summary : 'No user spectrum loaded';
+    }
+    if (clearBtn) {
+      clearBtn.style.display = this.uploadedDataset ? 'inline-block' : 'none';
+    }
+  }
+
+  private syncEngineButtons(): void {
+    const prov = this.currentProvenance();
+    const installBtn = this.el.querySelector<HTMLButtonElement>('[data-vpfit-install-env]');
+    const upstreamBtn = this.el.querySelector<HTMLButtonElement>('[data-vpfit-run-upstream]');
+    if (installBtn) {
+      installBtn.style.display = prov.installVisible ? 'inline-block' : 'none';
+      installBtn.textContent = prov.installLabel;
+    }
+    if (upstreamBtn) {
+      upstreamBtn.style.display = prov.upstreamInstalled ? 'inline-block' : 'none';
+    }
+  }
+
+  private async handleUploadedSpectrum(file: File): Promise<void> {
+    this.errorEl.hidden = true;
+    try {
+      const ds = await parseUploadedToolkitFile(file);
+      this.uploadedDataset = ds;
+      const tri = extractNumericTriplets(
+        ds,
+        ['vel', 'velocity', 'vel_kms', 'wave_a', 'wavelength', 'wave', 'lambda'],
+        ['flux', 'flux_obs', 'norm_flux', 'normalized_flux', 'value'],
+        ['err', 'flux_err', 'error', 'sigma'],
+      );
+      if (tri && tri.xs.length >= 8) {
+        const isWave = tri.xCol.toLowerCase().includes('wav') || tri.xCol.toLowerCase().includes('lam');
+        const ionId = this.lastResult?.ion_spectra[0]?.ion ?? this.components[0]?.ion ?? 'HI';
+        const lambdaRest = this.lastResult?.ion_spectra[0]?.lambda_rest_a ?? 1215.6701;
+        const obsCenter = lambdaRest * (1 + this.zSys);
+        const cKms = 299792.458;
+        const velKms = isWave
+          ? tri.xs.map((w) => cKms * ((w - obsCenter) / Math.max(obsCenter, 1e-6)))
+          : tri.xs;
+        this.observedSpectraUpload = [
+          {
+            ion: ionId,
+            vel_kms: velKms,
+            flux_obs: tri.ys,
+            flux_err: tri.errs,
+          },
+        ];
+      }
+      this.syncUploadUi();
+      this.opts.onNotify?.('Loaded user absorber spectrum', ds.summary);
+      if (this.observedSpectraUpload) {
+        await this.evaluateNow();
+      }
+    } catch (err) {
+      this.errorEl.textContent = `Upload failed: ${err instanceof Error ? err.message : String(err)}`;
+      this.errorEl.hidden = false;
+    }
+  }
+
+  private async installManagedEnv(): Promise<void> {
+    if (this.installBusy) return;
+    this.installBusy = true;
+    const btn = this.el.querySelector<HTMLButtonElement>('[data-vpfit-install-env]');
+    if (btn) btn.disabled = true;
+    const statusEl = this.el.querySelector<HTMLElement>('[data-vpfit-upload-status]');
+    const res = await triggerToolkitEnvInstall({
+      envGroup: 'cgm',
+      backendId: 'voigtfit',
+      onProgress: (line) => {
+        if (statusEl) statusEl.textContent = `Installing cgm env: ${line.slice(0, 72)}`;
+      },
+    });
+    this.installBusy = false;
+    if (btn) btn.disabled = false;
+    if (res.ok) {
+      this.opts.onNotify?.('Installed cgm environment', 'Re-probing VoigtFit...');
+      await this.probeBridgeStatus();
+      this.syncUploadUi();
+    } else {
+      this.errorEl.textContent = `Managed env install failed: ${res.error ?? 'Unknown error'}`;
+      this.errorEl.hidden = false;
+      this.syncUploadUi();
+    }
+  }
+
+  private async runUpstreamVoigtFit(): Promise<void> {
+    if (!this.lastResult || this.lastResult.ion_spectra.length === 0) return;
+    const spec = this.lastResult.ion_spectra[0];
+    const cKms = 299792.458;
+    const obsCenter = spec.lambda_rest_a * (1 + this.zSys);
+    const waveA = spec.vel_kms.map((v) => obsCenter * (1 + v / cKms));
+    try {
+      const resp = await fetch(`${API_BASE}/api/upstream-spec/run-step`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          step: 'voigt_fit',
+          wave_a: waveA,
+          flux: spec.flux_obs,
+          err: spec.flux_err,
+          z_abs: this.zSys,
+          rest_wave_a: spec.lambda_rest_a,
+          n_components: Math.max(1, Math.min(6, this.components.length || 1)),
+          fwhm_kms: this.lastResult.lsf_fwhm_kms,
+        }),
+      });
+      const out = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
+      if (resp.ok && out.engine_mode === 'upstream') {
+        this.upstreamResult = out;
+        this.activeEngineMode = 'upstream';
+        this.renderMetrics();
+        this.opts.onNotify?.('Real Upstream VoigtFit completed', 'Fitted in managed cgm env');
+      } else {
+        this.activeEngineMode = 'analytical_preview';
+        this.renderMetrics();
+        this.opts.onNotify?.('Analytical Preview active', String(out.note ?? 'VoigtFit upstream execution unavailable'));
+      }
+    } catch {
+      this.activeEngineMode = 'analytical_preview';
+      this.renderMetrics();
+    }
+  }
+
+  private exportCsv(): void {
+    if (!this.lastResult) return;
+    const rows: Array<Array<string | number>> = [];
+    for (const spec of this.lastResult.ion_spectra) {
+      for (let i = 0; i < spec.vel_kms.length; i += 1) {
+        rows.push([
+          spec.ion,
+          spec.lambda_rest_a,
+          spec.vel_kms[i],
+          spec.flux_obs[i],
+          spec.flux_err[i],
+          spec.flux_model[i],
+          spec.residuals_sigma[i],
+        ]);
+      }
+    }
+    exportToolkitCsv(
+      `vpfit_${this.presetId}.csv`,
+      ['ion', 'lambda_rest_a', 'vel_kms', 'flux_obs', 'flux_err', 'flux_model', 'residual_sigma'],
+      rows,
+    );
+    this.opts.onNotify?.('Exported CSV', `vpfit_${this.presetId}.csv`);
+  }
+
+  private exportJson(): void {
+    if (!this.lastResult) return;
+    const prov = this.currentProvenance();
+    exportToolkitJson(
+      `vpfit_${this.presetId}.json`,
+      {
+        toolkit: 'vpfit',
+        engine_mode: prov.mode,
+        engine_label: prov.badgeText,
+        env_group: 'cgm',
+        upstream_version: null,
+        uploaded_file: this.uploadedDataset?.filename ?? null,
+        uploaded_rows: this.uploadedDataset?.rowCount ?? 0,
+      },
+      {
+        preset: this.presetId,
+        z_sys: this.zSys,
+        resolving_power: this.resolvingPower,
+        snr: this.snr,
+        tie_groups: this.tieGroups,
+        components: this.components,
+      },
+      {
+        analytical_preview: this.lastResult,
+        upstream: this.upstreamResult,
+      },
+    );
+    this.opts.onNotify?.('Exported JSON', `vpfit_${this.presetId}.json`);
+  }
+
   private async probeBridgeStatus(): Promise<void> {
     this.bridgeAbort?.abort();
     const controller = new AbortController();
     this.bridgeAbort = controller;
     const seq = ++this.bridgeSeq;
     try {
-      const res = await fetch(`${API_BASE}/api/toolkits/vpfit/bridge`, {
-        signal: controller.signal,
-      });
-      if (!res.ok) return;
-      const status = (await res.json()) as VpfitBridgeStatus;
+      const [res, envs] = await Promise.all([
+        fetch(`${API_BASE}/api/toolkits/vpfit/bridge`, { signal: controller.signal }),
+        fetchEnvs(false, { signal: controller.signal }).catch(() => null),
+      ]);
       if (seq !== this.bridgeSeq || controller.signal.aborted || !this.openState) return;
-      this.bridgeStatus = status;
+      if (envs) {
+        const cgm = envs.groups.find((g) => g.id === 'cgm');
+        this.cgmEnvReady = cgm?.state === 'ready';
+      }
+      if (res.ok) {
+        this.bridgeStatus = (await res.json()) as VpfitBridgeStatus;
+      }
       this.renderMetrics();
     } catch (err) {
       if (
@@ -1025,24 +1331,14 @@ export class VpfitToolkitModal {
   }
 
   private renderMetrics(): void {
+    this.syncEngineButtons();
     const r = this.lastResult;
     if (!r) return;
-    const bridgeLabel = this.bridgeStatus
-      ? this.bridgeStatus.vpfit.available || this.bridgeStatus.voigtfit.available
-        ? detectedOnlyLabel(
-            [
-              this.bridgeStatus.vpfit.available ? 'VPFIT' : null,
-              this.bridgeStatus.voigtfit.available ? 'VoigtFit' : null,
-            ]
-              .filter(Boolean)
-              .join(', '),
-          )
-        : 'Native Rust (Export Ready)'
-      : 'Native Rust';
+    const prov = this.currentProvenance();
     this.metricsEl.innerHTML = `
       <span class="vpfit-metric">
         <span class="vpfit-metric-label">Engine</span>
-        <span class="vpfit-metric-val">${escapeHtml(bridgeLabel)}</span>
+        <span class="vpfit-metric-val" data-vpfit-engine-badge data-tooltip="${escapeHtml(prov.tooltip)}">${escapeHtml(prov.badgeText)}</span>
       </span>
       <span class="vpfit-metric">
         <span class="vpfit-metric-label">&chi;<sup>2</sup><sub>&nu;</sub></span>
@@ -1088,7 +1384,9 @@ export class VpfitToolkitModal {
           const field = inp.dataset.gField as 'v_kms' | 'temp_k' | 'b_turb_kms';
           const val = Number(inp.value);
           if (Number.isFinite(val)) {
-            this.tieGroups[idx][field] = field === 'v_kms' ? val : Math.max(0, val);
+            const clamped = field === 'v_kms' ? val : Math.max(0, val);
+            this.tieGroups[idx][field] = clamped;
+            inp.value = String(field === 'temp_k' ? Math.round(clamped) : clamped);
             this.scheduleEvaluate();
           }
         });
@@ -1118,13 +1416,18 @@ export class VpfitToolkitModal {
       this.compTbodyEl.appendChild(emptyTr);
       return;
     }
+    const resolvedList = this.lastResult?.resolved_components ?? [];
     const resolvedById = new Map<string, VpfitResolvedComponent>();
-    for (const rc of this.lastResult?.resolved_components ?? []) {
+    for (const rc of resolvedList) {
       resolvedById.set(rc.id, rc);
     }
 
     this.components.forEach((c, idx) => {
-      const rc = resolvedById.get(c.id);
+      const byIdx =
+        resolvedList.length === this.components.length && resolvedList[idx]?.id === c.id
+          ? resolvedList[idx]
+          : undefined;
+      const rc = byIdx ?? resolvedById.get(c.id);
       const shownV = c.tie_z_group && rc ? rc.v_kms : c.v_kms;
       const shownB = c.tie_b_group && rc ? rc.b_total_kms : c.b_kms;
 
@@ -1184,9 +1487,12 @@ export class VpfitToolkitModal {
         }
       });
       tr.querySelector<HTMLInputElement>('[data-c-b]')?.addEventListener('change', (e) => {
-        const val = Number((e.target as HTMLInputElement).value);
+        const inp = e.target as HTMLInputElement;
+        const val = Number(inp.value);
         if (Number.isFinite(val)) {
-          this.components[idx].b_kms = Math.max(0.5, val);
+          const clamped = Math.max(0.5, val);
+          this.components[idx].b_kms = clamped;
+          inp.value = clamped.toFixed(2);
           this.scheduleEvaluate();
         }
       });
@@ -1309,16 +1615,29 @@ export class VpfitToolkitModal {
       ctx.strokeRect(padLeft, yTop, plotW, fluxH);
       ctx.strokeRect(padLeft, residTop, plotW, residH);
 
+      // Clip flux panel contents to the flux frame
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(padLeft, yTop, plotW, fluxH);
+      ctx.clip();
+
       // Observed flux (stepped)
       ctx.strokeStyle = dataColor;
       ctx.lineWidth = 1.1;
       ctx.beginPath();
-      ionSpec.vel_kms.forEach((v, i) => {
-        const x = xOf(v);
-        const y = yFlux(ionSpec.flux_obs[i]);
-        if (i === 0) ctx.moveTo(x, y);
-        else ctx.lineTo(x, y);
-      });
+      const vArr = ionSpec.vel_kms;
+      for (let i = 0; i < vArr.length; i++) {
+        const xCurr = xOf(vArr[i]);
+        const yCurr = yFlux(ionSpec.flux_obs[i]);
+        const xPrev = i > 0 ? 0.5 * (xOf(vArr[i - 1]) + xCurr) : xCurr;
+        const xNext = i + 1 < vArr.length ? 0.5 * (xCurr + xOf(vArr[i + 1])) : xCurr;
+        if (i === 0) {
+          ctx.moveTo(xPrev, yCurr);
+        } else {
+          ctx.lineTo(xPrev, yCurr);
+        }
+        ctx.lineTo(xNext, yCurr);
+      }
       ctx.stroke();
 
       // Model Voigt curve
@@ -1344,6 +1663,7 @@ export class VpfitToolkitModal {
         ctx.lineTo(x, yTop + 11);
         ctx.stroke();
       }
+      ctx.restore();
 
       // Residual +/- 1 sigma lines
       ctx.strokeStyle = gridColor;
@@ -1356,7 +1676,11 @@ export class VpfitToolkitModal {
       }
       ctx.stroke();
 
-      // Normalized residuals
+      // Normalized residuals (clipped to residual panel)
+      ctx.save();
+      ctx.beginPath();
+      ctx.rect(padLeft, residTop, plotW, residH);
+      ctx.clip();
       ctx.strokeStyle = residColor;
       ctx.lineWidth = 1.1;
       ctx.beginPath();
@@ -1367,6 +1691,7 @@ export class VpfitToolkitModal {
         else ctx.lineTo(x, y);
       });
       ctx.stroke();
+      ctx.restore();
 
       // Ion label + stats
       ctx.font = `600 11px ${UI_SANS}`;

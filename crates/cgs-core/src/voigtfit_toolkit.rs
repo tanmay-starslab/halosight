@@ -58,7 +58,8 @@ const MAX_PRESET_ID_LEN: usize = 64;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const BRIDGE_CACHE_TTL: Duration = Duration::from_secs(60);
 
-static BRIDGE_CACHE: OnceLock<Mutex<Option<(Instant, VoigtfitBridgeStatus)>>> = OnceLock::new();
+static BRIDGE_CACHE: OnceLock<Mutex<Option<(String, Instant, VoigtfitBridgeStatus)>>> =
+    OnceLock::new();
 
 /// LSF convolution kernel mode.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -1069,7 +1070,9 @@ fn padded_model_grid(vel_kms: &[f64], dv_kms: f64, radius: usize) -> Vec<f64> {
 }
 
 /// Valid-mode convolution: `flux` lives on the padded model grid (`out.len() + kernel.len() - 1`
-/// pixels) and `out[i]` is the kernel-weighted sum centred on padded pixel `i + radius`.
+/// pixels) and `out[i]` is the true discrete convolution
+/// `(flux * kernel)[i] = sum_{k=-r}^{r} flux[i + r - k] * kernel[r + k]`,
+/// preserving asymmetric COS LSF wing orientation (`L(+k * dv)` at `out[i0 + k]`).
 fn convolve_flux_into(flux: &[f64], kernel: &[f64], out: &mut [f64]) {
     let n = out.len();
     debug_assert_eq!(flux.len(), n + kernel.len() - 1);
@@ -1083,12 +1086,17 @@ fn convolve_flux_into(flux: &[f64], kernel: &[f64], out: &mut [f64]) {
     }
     for (i, slot) in out.iter_mut().enumerate() {
         let win = &flux[i..i + kernel.len()];
-        *slot = win.iter().zip(kernel).map(|(&f, &w)| f * w).sum();
+        *slot = win
+            .iter()
+            .zip(kernel.iter().rev())
+            .map(|(&f, &w)| f * w)
+            .sum();
     }
 }
 
-/// FFT form of [`convolve_flux_into`]: the same correlation `out[i] = sum_j flux[i + j] kernel[j]`
-/// (kernel order kept, so asymmetric COS kernels are exact). A circular length >= `flux.len()`
+/// FFT form of [`convolve_flux_into`]: true discrete convolution
+/// `out[i] = sum_{j=0}^{k-1} flux[i + k - 1 - j] * kernel[j]`
+/// (matching `CosLsf::convolve` for asymmetric COS wings). A circular length >= `flux.len()`
 /// only wraps into full-convolution indices below `kernel.len() - 1`, which are discarded.
 fn convolve_flux_fft_into(flux: &[f64], kernel: &[f64], out: &mut [f64]) {
     let (m, k) = (flux.len(), kernel.len());
@@ -1097,9 +1105,7 @@ fn convolve_flux_fft_into(flux: &[f64], kernel: &[f64], out: &mut [f64]) {
     let (mut f_re, mut f_im) = (vec![0.0_f64; len], vec![0.0_f64; len]);
     let (mut k_re, mut k_im) = (vec![0.0_f64; len], vec![0.0_f64; len]);
     f_re[..m].copy_from_slice(flux);
-    for (j, &w) in kernel.iter().rev().enumerate() {
-        k_re[j] = w;
-    }
+    k_re[..k].copy_from_slice(kernel);
     plan.fft_inplace::<false>(&mut f_re, &mut f_im);
     plan.fft_inplace::<false>(&mut k_re, &mut k_im);
     for i in 0..len {
@@ -2849,21 +2855,27 @@ fn voigtfit_probe_interpreters(cgs_python: Option<String>) -> Vec<String> {
         .collect()
 }
 
-/// Safe, cached, bounded-timeout probe for optional local Python `VoigtFit` package.
+/// Safe, cached, bounded-timeout probe for optional local Python `VoigtFit` package using an
+/// optional preferred Python interpreter (e.g. managed `cgm` uv env), `CGS_PYTHON`,
+/// `CGS_PYTHON_ENV`, `VIRTUAL_ENV`, `CONDA_PREFIX`, or `PATH`.
 /// Never leaks raw host filesystem paths.
-pub fn detect_local_voigtfit_bridge() -> VoigtfitBridgeStatus {
+pub fn detect_local_voigtfit_bridge_with_python(
+    preferred_python: Option<&str>,
+) -> VoigtfitBridgeStatus {
+    let cache_key = crate::subprocess_probe::python_env_cache_key(preferred_python);
     let cache = BRIDGE_CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(guard) = cache.lock() {
-        if let Some((ts, ref cached)) = *guard {
-            if ts.elapsed() < BRIDGE_CACHE_TTL {
+        if let Some((ref cached_key, ts, ref cached)) = *guard {
+            if *cached_key == cache_key && ts.elapsed() < BRIDGE_CACHE_TTL {
                 return cached.clone();
             }
         }
     }
 
     let mut python_version: Option<String> = None;
-    for py in voigtfit_probe_interpreters(std::env::var("CGS_PYTHON").ok()) {
+    for (py, isolate) in crate::subprocess_probe::resolve_python_candidates(preferred_python) {
         let mut cmd = Command::new(py);
+        crate::subprocess_probe::apply_isolated_python_env(&mut cmd, isolate);
         cmd.args([
             "-c",
             "import VoigtFit; print(getattr(VoigtFit, '__version__', 'installed'))",
@@ -2905,9 +2917,15 @@ pub fn detect_local_voigtfit_bridge() -> VoigtfitBridgeStatus {
     };
 
     if let Ok(mut guard) = cache.lock() {
-        *guard = Some((Instant::now(), status.clone()));
+        *guard = Some((cache_key, Instant::now(), status.clone()));
     }
     status
+}
+
+/// Safe, cached, bounded-timeout probe for optional local Python `VoigtFit` package.
+/// Never leaks raw host filesystem paths.
+pub fn detect_local_voigtfit_bridge() -> VoigtfitBridgeStatus {
+    detect_local_voigtfit_bridge_with_python(None)
 }
 
 /// Run the VoigtFit synthesizer + Levenberg-Marquardt fitter.
@@ -3991,7 +4009,7 @@ mod tests {
                     .iter()
                     .enumerate()
                     .map(|(k, &w)| {
-                        let idx = centre as isize + k as isize - r as isize;
+                        let idx = centre as isize - (k as isize - r as isize);
                         let f = if idx < 0 || idx >= flux.len() as isize {
                             1.0
                         } else {
@@ -4148,13 +4166,75 @@ mod tests {
             let sum: f64 = raw.iter().sum();
             let kernel: Vec<f64> = raw.iter().map(|w| w / sum).collect();
             let direct: Vec<f64> = (0..=m - k)
-                .map(|i| flux[i..i + k].iter().zip(&kernel).map(|(f, w)| f * w).sum())
+                .map(|i| {
+                    flux[i..i + k]
+                        .iter()
+                        .zip(kernel.iter().rev())
+                        .map(|(f, w)| f * w)
+                        .sum()
+                })
                 .collect();
             let mut fft = vec![0.0; m - k + 1];
             convolve_flux_fft_into(&flux, &kernel, &mut fft);
             for (i, (a, b)) in fft.iter().zip(&direct).enumerate() {
                 assert!((a - b).abs() < 1.0e-12, "m={m} k={k} pixel {i}: {a} vs {b}");
             }
+        }
+    }
+
+    #[test]
+    fn r13_convolve_flux_preserves_asymmetric_impulse_and_cos_g160m_parity() {
+        // 1. Unit impulse orientation: kernel [L(-dv), L(0), L(+dv)] = [0.05, 0.20, 0.75].
+        // True convolution (f * L)[i] = sum_k f[i - k] * L(k * dv) puts L(+dv) = 0.75 at i0 + 1
+        // and L(-dv) = 0.05 at i0 - 1 (cross-correlation would mirror-flip them).
+        let asym_k = [0.05_f64, 0.20, 0.75];
+        let mut impulse = vec![0.0_f64; 9]; // n = 7, radius = 1 => padded len 9
+        let i0 = 3usize; // output index 3 corresponds to padded index 3 + 1 = 4
+        impulse[i0 + 1] = 1.0;
+        let got_dir = convolve_flux(&impulse, &asym_k);
+        let mut got_fft = vec![0.0_f64; 7];
+        convolve_flux_fft_into(&impulse, &asym_k, &mut got_fft);
+        for (label, got) in [("direct", &got_dir), ("fft", &got_fft)] {
+            assert!((got[i0 - 1] - 0.05).abs() < 1e-14, "{label} left wing: {}", got[i0 - 1]);
+            assert!((got[i0] - 0.20).abs() < 1e-14, "{label} core: {}", got[i0]);
+            assert!((got[i0 + 1] - 0.75).abs() < 1e-14, "{label} right wing: {}", got[i0 + 1]);
+        }
+
+        // 2. Asymmetric HST/COS G160M LP4 parity against CosLsf::convolve in the interior.
+        let lam = 1548.2040;
+        let dv = 2.0;
+        let (kernel, used_cos) =
+            build_lsf_kernel(lam, dv, 18_000.0, VoigtfitLsfMode::CosG160mLp4).unwrap();
+        assert!(used_cos);
+        let radius = (kernel.len() - 1) / 2;
+        let n = 601usize;
+        let vel: Vec<f64> = (0..n).map(|i| -600.0 + i as f64 * dv).collect();
+        let vel_padded = padded_model_grid(&vel, dv, radius);
+        let flux_at = |v: f64| -> f64 { (-10.0 * (-(v / 15.0).powi(2)).exp()).exp() };
+        let flux_padded: Vec<f64> = vel_padded.iter().map(|&v| flux_at(v)).collect();
+        let flux_unpadded: Vec<f64> = vel.iter().map(|&v| flux_at(v)).collect();
+
+        let tk_direct = convolve_flux(&flux_padded, &kernel);
+        let mut tk_fft = vec![0.0_f64; n];
+        convolve_flux_fft_into(&flux_padded, &kernel, &mut tk_fft);
+        let cos_ref = CosLsf::CosG160mLp4.convolve(&flux_unpadded, dv, lam);
+
+        // Interior pixels >= radius from both edges have no boundary clamping difference.
+        for i in radius..(n - radius) {
+            assert!(
+                (tk_direct[i] - cos_ref[i]).abs() < 1e-12,
+                "direct vs CosLsf mismatch at i={i} (v={}): {} vs {}",
+                vel[i],
+                tk_direct[i],
+                cos_ref[i]
+            );
+            assert!(
+                (tk_fft[i] - cos_ref[i]).abs() < 1e-12,
+                "fft vs CosLsf mismatch at i={i} (v={}): {} vs {}",
+                vel[i],
+                tk_fft[i],
+                cos_ref[i]
+            );
         }
     }
 

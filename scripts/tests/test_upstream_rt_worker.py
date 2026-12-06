@@ -120,6 +120,64 @@ def test_run_pipeline_rascas_emergent_spectrum_is_velocity_space() -> None:
     )
     assert res["engine"] == "rascas"
     assert res["emergent_spectrum"][0]["coord_unit"] == "km/s"
+    assert res["deck_text"].startswith("!")
+    assert "nbundle" in res["deck_text"]
+
+
+def test_run_pipeline_rascas_static_and_inflow_symmetry() -> None:
+    static_res = worker.run_pipeline(
+        {
+            "engine": "rascas",
+            "prefer_upstream": False,
+            "params": {"engine": "rascas", "v_exp_kms": 0.0, "tau_dust": 0.2},
+        }
+    )
+    spec = static_res["emergent_spectrum"]
+    blue_sum = sum(r["flux_emergent"] for r in spec if r["coord"] < 0)
+    red_sum = sum(r["flux_emergent"] for r in spec if r["coord"] > 0)
+    assert blue_sum == pytest.approx(red_sum, rel=1e-4)
+
+    inflow_res = worker.run_pipeline(
+        {
+            "engine": "rascas",
+            "prefer_upstream": False,
+            "params": {"engine": "rascas", "v_exp_kms": -150.0, "tau_dust": 0.2},
+        }
+    )
+    in_spec = inflow_res["emergent_spectrum"]
+    in_blue = sum(r["flux_emergent"] for r in in_spec if r["coord"] < 0)
+    in_red = sum(r["flux_emergent"] for r in in_spec if r["coord"] > 0)
+    assert in_blue > in_red
+
+
+def test_run_pipeline_rascas_executes_local_binary_via_env(tmp_path: Path, monkeypatch) -> None:
+    fake_bin = tmp_path / "fake_rascas.sh"
+    fake_bin.write_text(
+        "#!/bin/sh\n"
+        "cat <<'EOF' > rascas_spectrum.dat\n"
+        "! f_esc = 0.62\n"
+        "-300.0 0.1\n"
+        "-150.0 0.3\n"
+        "0.0 0.2\n"
+        "150.0 0.9\n"
+        "300.0 0.25\n"
+        "EOF\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    fake_bin.chmod(0o755)
+    monkeypatch.setenv("RASCAS_EXE", str(fake_bin))
+
+    res = worker.run_pipeline(
+        {
+            "engine": "rascas",
+            "prefer_upstream": True,
+            "params": {"engine": "rascas", "v_exp_kms": 150.0, "tau_dust": 0.2},
+        }
+    )
+    assert res["engine_mode"] == "upstream"
+    assert res["summary"]["escape_fraction"] == pytest.approx(0.62, rel=1e-3)
+    assert len(res["emergent_spectrum"]) == 5
 
 
 def test_cli_status_and_generate_deck_roundtrip() -> None:
@@ -203,8 +261,9 @@ def test_run_pipeline_reproducible_script_embeds_submitted_custom_deck() -> None
 
 
 def test_probe_status_never_claims_upstream_for_engines_without_a_run_path(monkeypatch) -> None:
-    """RASCAS, Powderday, THOR and SMART have no execution path in run_pipeline(), so an installed
-    package must not advertise upstream as the default mode (89C honest labelling)."""
+    """THOR has no execution path in run_pipeline(), so an installed package must not advertise
+    upstream as the default mode (89C honest labelling). RASCAS, Powderday, and SMART have real
+    run_pipeline() paths, so they report upstream when installed."""
     monkeypatch.setattr(worker, "_pkg_version", lambda *_a, **_k: (True, "9.9.9"))
     monkeypatch.setattr(worker, "_find_binary", lambda *_a, **_k: (True, "/opt/bin/x", "x"))
     monkeypatch.setattr(worker, "_probe_binary_version", lambda *_a, **_k: "9.9.9")
@@ -213,11 +272,80 @@ def test_probe_status_never_claims_upstream_for_engines_without_a_run_path(monke
         "cloudy": "upstream",
         "pyneb": "upstream",
         "radmc3d": "upstream",
-        "rascas": "builtin_preview",
-        "powderday": "builtin_preview",
+        "rascas": "upstream",
+        "powderday": "upstream",
         "thor": "builtin_preview",
-        "smart": "builtin_preview",
+        "smart": "upstream",
     }
+
+
+def test_probe_status_does_not_treat_hyperion_alone_as_powderday_available(monkeypatch) -> None:
+    monkeypatch.setattr(
+        worker,
+        "_pkg_version",
+        lambda name, *_a, **_k: (True, "0.9.10") if name == "hyperion" else (False, None),
+    )
+    monkeypatch.setattr(worker, "_find_binary", lambda *_a, **_k: (False, None, None))
+    pd = next(e for e in worker.probe_status()["engines"] if e["id"] == "powderday")
+    assert pd["available"] is False
+    assert pd["default_mode"] == "builtin_preview"
+
+
+def test_run_pipeline_powderday_preview_and_real_upstream(monkeypatch) -> None:
+    import types
+
+    # 1. Preview mode writes both parameters_master.py and parameters_model.py in reproducible_script
+    res_preview = worker.run_pipeline(
+        {
+            "engine": "powderday",
+            "prefer_upstream": False,
+            "params": {
+                "engine": "powderday",
+                "model_name": "fire2_m12i",
+                "redshift": 0.5,
+                "inclination_deg": 45.0,
+                "dust_to_gas_ratio": 0.0054,
+            },
+        }
+    )
+    assert res_preview["engine"] == "powderday"
+    assert res_preview["engine_mode"] == "builtin_preview"
+    assert "parameters_master.py" in res_preview["reproducible_script"]
+    assert "parameters_model.py" in res_preview["reproducible_script"]
+
+    # 2. Real upstream powderday run via mocked powderday.run_sed
+    fake_pd = types.ModuleType("powderday")
+    fake_pd.__version__ = "0.9.2"
+    fake_pd.run_sed = lambda tmpdir, master_file, model_file, params: {  # type: ignore[attr-defined]
+        "wavelength_um": [0.15, 0.62, 4.4, 100.0, 870.0],
+        "flux": [1.2e9, 4.5e9, 2.8e9, 1.8e10, 6.0e8],
+    }
+    monkeypatch.setitem(sys.modules, "powderday", fake_pd)
+    monkeypatch.setattr(
+        worker,
+        "_pkg_version",
+        lambda name, *_a, **_k: (True, "0.9.2") if name == "powderday" else (False, None),
+    )
+
+    res_up = worker.run_pipeline(
+        {
+            "engine": "powderday",
+            "prefer_upstream": True,
+            "params": {
+                "engine": "powderday",
+                "model_name": "tng50_starburst",
+                "redshift": 2.0,
+                "inclination_deg": 55.0,
+                "dust_to_gas_ratio": 0.004473,
+            },
+        }
+    )
+    assert res_up["engine_mode"] == "upstream"
+    assert res_up["upstream_version"] == "0.9.2"
+    assert len(res_up["emergent_spectrum"]) == 5
+    em_step = next(s for s in res_up["engine_steps"] if s["step"] == "emergent_spectrum")
+    assert em_step["package"] == "powderday"
+    assert em_step["engine_mode"] == "upstream"
 
 
 def test_upload_input_parses_observed_lines_and_spectrum_out_and_rejects_nul() -> None:
@@ -348,3 +476,351 @@ def test_parse_cloudy_outputs_uses_pycloudy_when_installed(tmp_path: Path, monke
     assert len(parsed["cooling_curve"]) == 2
     assert len(parsed["ionization_fractions"]) == 4
     assert len(parsed["emergent_spectrum"]) == 3
+
+
+def test_cloudy_hm12_deck_omits_conflicting_ionization_parameter() -> None:
+    deck_default = worker.generate_deck(
+        {"engine": "cloudy", "radiation_field": "hm12", "redshift": 1.0}
+    )["deck_text"]
+    assert "table HM12 redshift 1.000" in deck_default
+    assert "ionization parameter" not in deck_default
+
+    deck_scaled = worker.generate_deck(
+        {"engine": "cloudy", "radiation_field": "hm12", "redshift": 1.0, "log_u": -1.5, "log_hden": -3.0}
+    )["deck_text"]
+    assert "table HM12 redshift 1.000 factor=" in deck_scaled
+    assert "ionization parameter" not in deck_scaled
+
+    # Non-HM12 SEDs still emit ionization parameter
+    deck_fg20 = worker.generate_deck(
+        {"engine": "cloudy", "radiation_field": "fg20", "redshift": 1.0, "log_u": -1.5}
+    )["deck_text"]
+    assert "ionization parameter -1.500 log" in deck_fg20
+
+
+def test_cloudy_real_execution_parses_all_outputs_with_model_name_prefix(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Mock a real CLOUDY binary run with custom model_name and verify prefix matching,
+    real coolant split, line_ratios, ionization_fractions, emergent_spectrum, and summary cooling."""
+    model_name = "cgm_custom_prefix"
+    captured_cmd: list[str] = []
+
+    def fake_subprocess(cmd: list[str], cwd: str, timeout: float):
+        captured_cmd.extend(cmd)
+        tmp = Path(cwd)
+        assert (tmp / f"{model_name}.in").is_file()
+        (tmp / f"{model_name}.ovr").write_text(
+            "#depth\tTe\tHtot\thden\teden\n"
+            "1.0e18\t12000.0\t5.0e-23\t1.0e-2\t1.1e-2\n"
+            "2.0e18\t12500.0\t4.8e-23\t1.0e-2\t1.1e-2\n",
+            encoding="utf-8",
+        )
+        # Real coolant breakdown: 20% H 1, 80% O 3 (must NOT be hardcoded 55%/45%)
+        (tmp / f"{model_name}.cool").write_text(
+            "#depth\tTemp\tHtot\tCtot\tcoolant1\tfrac1\tcoolant2\tfrac2\n"
+            "1.0e18\t12000.0\t5.0e-23\t6.0e-23\tH  1\t0.20\tO  3\t0.80\n"
+            "2.0e18\t12500.0\t4.8e-23\t5.5e-23\tH  1\t0.25\tO  3\t0.75\n",
+            encoding="utf-8",
+        )
+        (tmp / f"{model_name}.con").write_text(
+            "#cont\tincid\ttrans\tdiff\tnet\tref\ttotal\n"
+            "1216.0\t1.0\t0.5\t0.2\t0.7\t0.1\t0.8\n"
+            "5007.0\t2.0\t1.5\t0.4\t1.9\t0.1\t2.0\n"
+            "10000.0\t1.2\t1.0\t0.1\t1.1\t0.0\t1.1\n",
+            encoding="utf-8",
+        )
+        (tmp / f"{model_name}.hyd").write_text(
+            "#depth\tH1\tH2\n1.0e18\t0.05\t0.95\n",
+            encoding="utf-8",
+        )
+        (tmp / f"{model_name}.oxy").write_text(
+            "#depth\tO1\tO2\tO3\tO4\tO5\tO6\n1.0e18\t0.0\t0.1\t0.65\t0.1\t0.05\t0.10\n",
+            encoding="utf-8",
+        )
+        (tmp / f"{model_name}.lin").write_text(
+            "#depth\tH  1 4861.33A\tO  3 5006.84A\tN  2 6583.45A\n"
+            "1.0e18\t1.0e-21\t4.5e-21\t0.3e-21\n",
+            encoding="utf-8",
+        )
+        return 0, "Cloudy OK", ""
+
+    monkeypatch.setattr(worker, "_find_binary", lambda *_a, **_k: (True, "/usr/local/bin/cloudy", "cloudy"))
+    monkeypatch.setattr(worker, "_probe_binary_version", lambda *_a, **_k: "c23.01")
+    monkeypatch.setattr(worker, "_run_isolated_subprocess", fake_subprocess)
+
+    res = worker.run_pipeline(
+        {
+            "engine": "cloudy",
+            "prefer_upstream": True,
+            "params": {
+                "engine": "cloudy",
+                "model_name": model_name,
+                "radiation_field": "hm12",
+                "log_hden": -2.0,
+                "log_z_solar": -0.3,
+                "redshift": 0.5,
+            },
+        }
+    )
+    assert captured_cmd == ["/usr/local/bin/cloudy", "-r", model_name]
+    assert res["engine_mode"] == "upstream"
+    assert res["summary"]["equilibrium_temp_k"] == pytest.approx(12250.0, rel=1e-3)
+    assert res["summary"]["total_cooling_erg_cm3_s"] == pytest.approx(6.0e-23, rel=0.15)
+    assert len(res["cooling_curve"]) == 2
+    # Verify real 20%/80% coolant split rather than hardcoded 55%/45%
+    c0 = res["cooling_curve"][0]
+    assert c0["log_lambda_metals"] > c0["log_lambda_h_he"]
+    assert c0["log_lambda_h_he"] == pytest.approx(-22.9208, abs=0.01)
+    assert c0["log_lambda_metals"] == pytest.approx(-22.3188, abs=0.01)
+    assert len(res["ionization_fractions"]) == 4
+    assert len(res["line_ratios"]) == 3
+    o3_line = next(r for r in res["line_ratios"] if "5006.84" in r["line_id"])
+    assert o3_line["flux_over_hb"] == pytest.approx(4.5, rel=1e-3)
+    assert len(res["emergent_spectrum"]) == 3
+    steps = {s["step"]: s["engine_mode"] for s in res["engine_steps"]}
+    assert steps == {
+        "cooling_curve": "upstream",
+        "ionization_fractions": "upstream",
+        "line_ratios": "upstream",
+        "emergent_spectrum": "upstream",
+    }
+
+
+def test_cloudy_real_execution_empty_outputs_stays_builtin_preview(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(worker, "_find_binary", lambda *_a, **_k: (True, "/usr/local/bin/cloudy", "cloudy"))
+    monkeypatch.setattr(worker, "_probe_binary_version", lambda *_a, **_k: "c23.01")
+    monkeypatch.setattr(worker, "_run_isolated_subprocess", lambda *_a, **_k: (0, "empty", ""))
+
+    res = worker.run_pipeline(
+        {
+            "engine": "cloudy",
+            "prefer_upstream": True,
+            "params": {"engine": "cloudy", "model_name": "empty_test"},
+        }
+    )
+    assert res["engine_mode"] == "builtin_preview"
+    assert "Analytical Preview" in res["engine_label"]
+
+
+def test_run_pipeline_thor_static_infalling_low_nh_and_line_selection() -> None:
+    # 1. Static halo (v_exp = 0.0) produces symmetric double-peaked emergent spectrum
+    res_static = worker.run_pipeline(
+        {
+            "engine": "thor",
+            "prefer_upstream": False,
+            "params": {
+                "engine": "thor",
+                "line": "lya",
+                "log_nh_stop": 19.5,
+                "v_exp_kms": 0.0,
+                "tau_dust": 0.1,
+            },
+        }
+    )
+    assert res_static["engine"] == "thor"
+    assert res_static["engine_mode"] == "builtin_preview"
+    spec_s = res_static["emergent_spectrum"]
+    assert spec_s[0]["coord_unit"] == "km/s"
+    blue_sum = sum(p["flux_emergent"] for p in spec_s if p["coord"] < 0)
+    red_sum = sum(p["flux_emergent"] for p in spec_s if p["coord"] > 0)
+    assert blue_sum == pytest.approx(red_sum, rel=1e-4)
+
+    # 2. Infalling halo (v_exp < 0) produces blue-dominated spectrum
+    res_infall = worker.run_pipeline(
+        {
+            "engine": "thor",
+            "prefer_upstream": False,
+            "params": {
+                "engine": "thor",
+                "line": "mgii",
+                "log_nh_stop": 12.5,
+                "v_exp_kms": -150.0,
+                "tau_dust": 0.15,
+            },
+        }
+    )
+    assert 'line = "MgII-2796/2803"' in res_infall["deck_text"]
+    spec_i = res_infall["emergent_spectrum"]
+    blue_i = sum(p["flux_emergent"] for p in spec_i if p["coord"] < 0)
+    red_i = sum(p["flux_emergent"] for p in spec_i if p["coord"] > 0)
+    assert blue_i > red_i
+
+
+def test_run_pipeline_smart_executes_upstream_when_installed_and_falls_back_honestly(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import types
+
+    captured: dict = {}
+    fake_smart = types.ModuleType("SMART")
+    fake_smart.__version__ = "1.0.4"  # type: ignore[attr-defined]
+
+    def _run_sed_fit(cfg: dict) -> dict:
+        captured.update(cfg)
+        return {
+            "sed_curve": [
+                {"wavelength_obs_um": 1.0, "total_ujy": 2.5},
+                {"wavelength_obs_um": 10.0, "total_ujy": 15.0},
+                {"wavelength_obs_um": 100.0, "total_ujy": 120.0},
+            ],
+            "best_fit": {"log10_m_star": 10.7, "f_agn": 0.45},
+        }
+
+    fake_smart.run_sed_fit = _run_sed_fit  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "SMART", fake_smart)
+    monkeypatch.setattr(
+        worker,
+        "_pkg_version",
+        lambda name, _dists=(): (True, "1.0.4") if name in ("SMART", "smart") else (False, None),
+    )
+
+    res = worker.run_pipeline(
+        {
+            "engine": "smart",
+            "prefer_upstream": True,
+            "smart_params": {
+                "preset_id": "ceers_obscured_agn",
+                "redshift": 2.4,
+                "n_walkers": 16,
+                "n_steps": 240,
+                "seed": 99,
+                "initial_params": {"log10_m_star": 10.65, "f_agn": 0.42},
+                "photometry": [{"band": "F444W", "flux_ujy": 7.8, "err_ujy": 0.7}],
+            },
+            "params": {"engine": "smart", "model_name": "ceers_obscured_agn", "redshift": 2.4},
+        }
+    )
+    assert res["engine"] == "smart"
+    assert res["engine_mode"] == "upstream"
+    assert res["upstream_version"] == "1.0.4"
+    assert len(res["emergent_spectrum"]) == 3
+    assert res["emergent_spectrum"][0]["coord_unit"] == "um"
+    assert captured["preset_id"] == "ceers_obscured_agn"
+    assert captured["n_walkers"] == 16
+    assert captured["seed"] == 99
+
+    # When SMART has no compatible entrypoint, fall back honestly to builtin_preview
+    empty_smart = types.ModuleType("SMART")
+    empty_smart.__version__ = "1.0.4"  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "SMART", empty_smart)
+    fallback = worker.run_pipeline(
+        {
+            "engine": "smart",
+            "prefer_upstream": True,
+            "params": {"engine": "smart", "model_name": "ceers_obscured_agn", "redshift": 2.4},
+        }
+    )
+    assert fallback["engine_mode"] == "builtin_preview"
+    assert "Analytical Preview" in fallback["provenance_note"]
+
+
+def test_radmc3d_binary_case_b_runs_mctherm_before_sed_and_writes_grid_inputs(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fake_bin = tmp_path / "radmc3d"
+    fake_bin.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+    fake_bin.chmod(0o755)
+
+    calls: list[list[str]] = []
+    seen_files: set[str] = set()
+
+    def fake_run_subprocess(cmd: list[str], cwd: str, timeout: int):
+        calls.append(cmd)
+        work = Path(cwd)
+        if cmd[1] == "mctherm":
+            for req in (
+                "radmc3d.inp",
+                "wavelength_micron.inp",
+                "amr_grid.inp",
+                "dust_density.inp",
+                "stars.inp",
+                "dustopac.inp",
+                "dustkappa_halosight.inp",
+            ):
+                if (work / req).is_file():
+                    seen_files.add(req)
+            (work / "dust_temperature.dat").write_text("1\n64\n1\n", encoding="utf-8")
+            return 0, "mctherm ok", ""
+        if cmd[1] == "sed":
+            assert (work / "dust_temperature.dat").is_file(), "mctherm must run before sed"
+            (work / "spectrum.out").write_text(
+                "1\n3\n\n0.55 1.2e-12\n2.20 3.4e-12\n870.0 9.5e-11\n",
+                encoding="utf-8",
+            )
+            return 0, "sed ok", ""
+        return 1, "", "unexpected subcommand"
+
+    monkeypatch.setattr(worker, "_pkg_version", lambda *a, **k: (False, None))
+    monkeypatch.setattr(worker, "_find_binary", lambda names, env_var=None: (True, str(fake_bin), "radmc3d"))
+    monkeypatch.setattr(worker, "_run_isolated_subprocess", fake_run_subprocess)
+
+    res = worker.run_pipeline(
+        {
+            "engine": "radmc3d",
+            "prefer_upstream": True,
+            "params": {"engine": "radmc3d", "inclination_deg": 65.0},
+        }
+    )
+    assert res["engine_mode"] == "upstream"
+    assert [c[1] for c in calls] == ["mctherm", "sed"]
+    assert {
+        "radmc3d.inp",
+        "wavelength_micron.inp",
+        "amr_grid.inp",
+        "dust_density.inp",
+        "stars.inp",
+        "dustopac.inp",
+        "dustkappa_halosight.inp",
+    }.issubset(seen_files)
+    assert len(res["emergent_spectrum"]) == 3
+
+
+def test_pyneb_real_path_responds_to_metallicity_and_ionization_param(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Verify _try_run_real_pyneb applies log_z_solar and log_u when no observed_lines are supplied."""
+    import sys
+    import types
+
+    class FakeAtom:
+        def __init__(self, elem, spec):
+            self.elem = elem
+            self.spec = spec
+
+        def getEmissivity(self, te, ne, wave=None, label=None):
+            return 1.0e-21
+
+    fake_pyneb = types.ModuleType("pyneb")
+    fake_pyneb.__version__ = "1.1.18-fake"
+    fake_pyneb.Atom = FakeAtom
+    fake_pyneb.RecAtom = FakeAtom
+    monkeypatch.setitem(sys.modules, "pyneb", fake_pyneb)
+
+    base_params = worker.validate_params(
+        {"engine": "pyneb", "log_z_solar": 0.0, "log_u": -2.5, "temperature_k": 10000.0, "electron_density_cm3": 100.0}
+    )
+    low_z_params = worker.validate_params(
+        {"engine": "pyneb", "log_z_solar": -1.0, "log_u": -2.5, "temperature_k": 10000.0, "electron_density_cm3": 100.0}
+    )
+    high_u_params = worker.validate_params(
+        {"engine": "pyneb", "log_z_solar": 0.0, "log_u": -1.0, "temperature_k": 10000.0, "electron_density_cm3": 100.0}
+    )
+
+    _, rows_base, _, _ = worker._try_run_real_pyneb(base_params, None)
+    _, rows_low_z, _, _ = worker._try_run_real_pyneb(low_z_params, None)
+    _, rows_high_u, _, _ = worker._try_run_real_pyneb(high_u_params, None)
+
+    o3_base = next(r["flux_over_hb"] for r in rows_base if r["line_id"] == "[O III] 5007")
+    o3_low_z = next(r["flux_over_hb"] for r in rows_low_z if r["line_id"] == "[O III] 5007")
+    o3_high_u = next(r["flux_over_hb"] for r in rows_high_u if r["line_id"] == "[O III] 5007")
+    o2_base = next(r["flux_over_hb"] for r in rows_base if r["line_id"] == "[O II] 3726")
+    o2_high_u = next(r["flux_over_hb"] for r in rows_high_u if r["line_id"] == "[O II] 3726")
+
+    assert o3_low_z < o3_base, "Lower metallicity must reduce metal-line flux/H-beta"
+    assert o3_high_u > o3_base, "Higher log U must increase [O III] 5007/H-beta"
+    assert o2_high_u < o2_base, "Higher log U must decrease low-ionization [O II] 3726/H-beta"
+

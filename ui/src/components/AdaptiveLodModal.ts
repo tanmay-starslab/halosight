@@ -18,7 +18,6 @@ import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
 import { drawMathText, escapeHtml, formatMathHtml } from '../utils/mathFormat';
 import { safeFixed } from '../utils/safeFormat';
 import { uisfx } from '../utils/uisfx';
-import { volumeDecodeClient } from '../workers/volumeDecodeClient';
 import { iconSvg } from './IconSprite';
 import type { AdaptiveLodBrick3D, AdaptiveLodViewportState } from './Viewport3D';
 
@@ -142,7 +141,7 @@ interface StreamedBrickPayload {
   beer_lambert_step_scale: number;
   min_val: number;
   max_val: number;
-  non_empty_voxels: number;
+  non_empty_voxels?: number;
   vram_bytes: number;
 }
 
@@ -150,6 +149,8 @@ interface SvoBricksResponse {
   source_label: string;
   field: string;
   refinement_mode: string;
+  domain_center_kpc?: [number, number, number];
+  domain_half_size_kpc?: number;
   total_non_empty_bricks: number;
   frustum_visible_bricks: number;
   frustum_culled_bricks: number;
@@ -785,13 +786,13 @@ export class AdaptiveLodModal {
                 <span class="svo-ctrl-val" data-slot="mode-val">Simulation-Driven</span>
               </div>
               <div class="svo-seg" role="group" aria-label="Refinement Mode">
-                <button type="button" class="svo-seg-btn active" data-mode="simulation_driven">
+                <button type="button" class="svo-seg-btn active" data-mode="simulation_driven" aria-pressed="true">
                   ${formatMathHtml('Simulation-Driven ($h + |\\nabla|$)')}
                 </button>
-                <button type="button" class="svo-seg-btn" data-mode="origin_pinned">
+                <button type="button" class="svo-seg-btn" data-mode="origin_pinned" aria-pressed="false">
                   ${formatMathHtml('Origin-Pinned ($r = 0$)')}
                 </button>
-                <button type="button" class="svo-seg-btn" data-mode="split_compare">
+                <button type="button" class="svo-seg-btn" data-mode="split_compare" aria-pressed="false">
                   Split Compare
                 </button>
               </div>
@@ -820,10 +821,10 @@ export class AdaptiveLodModal {
                 <span class="svo-ctrl-val" data-slot="depth-val">L4 (256³)</span>
               </div>
               <div class="svo-seg" role="group" aria-label="Max Octree Depth">
-                <button type="button" class="svo-seg-btn" data-depth="2">L2</button>
-                <button type="button" class="svo-seg-btn" data-depth="3">L3</button>
-                <button type="button" class="svo-seg-btn active" data-depth="4">L4</button>
-                <button type="button" class="svo-seg-btn" data-depth="5">L5</button>
+                <button type="button" class="svo-seg-btn" data-depth="2" aria-pressed="false">L2</button>
+                <button type="button" class="svo-seg-btn" data-depth="3" aria-pressed="false">L3</button>
+                <button type="button" class="svo-seg-btn active" data-depth="4" aria-pressed="true">L4</button>
+                <button type="button" class="svo-seg-btn" data-depth="5" aria-pressed="false">L5</button>
               </div>
             </div>
 
@@ -841,10 +842,10 @@ export class AdaptiveLodModal {
                 <span class="svo-ctrl-val" data-slot="vram-val">256 MB</span>
               </div>
               <div class="svo-seg" role="group" aria-label="VRAM Budget">
-                <button type="button" class="svo-seg-btn" data-vram="64">64</button>
-                <button type="button" class="svo-seg-btn" data-vram="128">128</button>
-                <button type="button" class="svo-seg-btn active" data-vram="256">256</button>
-                <button type="button" class="svo-seg-btn" data-vram="512">512</button>
+                <button type="button" class="svo-seg-btn" data-vram="64" aria-pressed="false">64</button>
+                <button type="button" class="svo-seg-btn" data-vram="128" aria-pressed="false">128</button>
+                <button type="button" class="svo-seg-btn active" data-vram="256" aria-pressed="true">256</button>
+                <button type="button" class="svo-seg-btn" data-vram="512" aria-pressed="false">512</button>
               </div>
             </div>
 
@@ -866,7 +867,7 @@ export class AdaptiveLodModal {
                 <span class="svo-panel-meta" data-slot="slice-meta">Loading…</span>
               </div>
               <div class="svo-canvas-wrap">
-                <canvas class="svo-canvas" data-canvas="slice"></canvas>
+                <canvas role="img" class="svo-canvas" data-canvas="slice" aria-label="Midplane Slice & Adaptive Octree Brick Wireframe plot"></canvas>
               </div>
             </div>
 
@@ -876,7 +877,7 @@ export class AdaptiveLodModal {
                 <span class="svo-panel-meta" data-slot="hist-meta">Loading…</span>
               </div>
               <div class="svo-canvas-wrap">
-                <canvas class="svo-canvas" data-canvas="hist"></canvas>
+                <canvas role="img" class="svo-canvas" data-canvas="hist" aria-label="Octree Level Histogram & VRAM Savings plot"></canvas>
               </div>
             </div>
           </div>
@@ -973,8 +974,11 @@ export class AdaptiveLodModal {
       btn.addEventListener('click', () => {
         const m = btn.dataset.mode;
         uisfx.play('select');
-        this.el.querySelectorAll('[data-mode]').forEach((b) => b.classList.remove('active'));
-        btn.classList.add('active');
+        this.el.querySelectorAll<HTMLButtonElement>('[data-mode]').forEach((b) => {
+          const isActive = b === btn;
+          b.classList.toggle('active', isActive);
+          b.setAttribute('aria-pressed', String(isActive));
+        });
         const modeVal = this.el.querySelector('[data-slot="mode-val"]');
         if (m === 'split_compare') {
           this.compareSplit = true;
@@ -1011,8 +1015,11 @@ export class AdaptiveLodModal {
         const d = Number(btn.dataset.depth) || 4;
         this.maxDepth = d;
         uisfx.play('select');
-        this.el.querySelectorAll('[data-depth]').forEach((b) => b.classList.remove('active'));
-        btn.classList.add('active');
+        this.el.querySelectorAll<HTMLButtonElement>('[data-depth]').forEach((b) => {
+          const isActive = b === btn;
+          b.classList.toggle('active', isActive);
+          b.setAttribute('aria-pressed', String(isActive));
+        });
         const eff = 16 * (1 << d);
         const valEl = this.el.querySelector('[data-slot="depth-val"]');
         if (valEl) valEl.textContent = `L${d} (${eff}³)`;
@@ -1034,10 +1041,16 @@ export class AdaptiveLodModal {
       btn.addEventListener('click', () => {
         this.vramBudgetMb = Number(btn.dataset.vram) || 256;
         uisfx.play('select');
-        this.el.querySelectorAll('[data-vram]').forEach((b) => b.classList.remove('active'));
-        btn.classList.add('active');
+        this.el.querySelectorAll<HTMLButtonElement>('[data-vram]').forEach((b) => {
+          const isActive = b === btn;
+          b.classList.toggle('active', isActive);
+          b.setAttribute('aria-pressed', String(isActive));
+        });
         const valEl = this.el.querySelector('[data-slot="vram-val"]');
         if (valEl) valEl.textContent = `${this.vramBudgetMb} MB`;
+        if (this.wireframe3dEnabled) {
+          this.pushViewportLodState(null);
+        }
         void this.fetchBricksOnly();
         this.redrawHistogramCanvas();
       });
@@ -1050,6 +1063,9 @@ export class AdaptiveLodModal {
       if (valEl) valEl.textContent = `${this.sightlineBoost.toFixed(1)}x`;
     });
     this.el.querySelector<HTMLInputElement>('[data-input="boost"]')?.addEventListener('change', () => {
+      if (this.wireframe3dEnabled) {
+        this.pushViewportLodState(null);
+      }
       void this.fetchBricksOnly();
     });
   }
@@ -1067,8 +1083,12 @@ export class AdaptiveLodModal {
       wireframeEnabled: this.wireframe3dEnabled,
       progressiveStreaming: this.progressiveStreamingEnabled,
       refinementMode: this.refinementMode,
+      field: this.field,
+      maxDepth: this.maxDepth,
+      brickSize: m?.brick_size ?? 16,
       vramBudgetMb: this.vramBudgetMb,
       beerLambertStepRefKpc: this.bricksPlan?.beer_lambert_step_ref_kpc ?? m?.finest_voxel_kpc ?? 1.0,
+      domainCenterKpc: m?.domain_center_kpc ?? [0, 0, 0],
       domainHalfSizeKpc: m?.domain_half_size_kpc ?? 200,
       bricks: m?.wireframe_bricks ?? [],
       focusHotspot: focusHotspot
@@ -1082,10 +1102,14 @@ export class AdaptiveLodModal {
     };
   }
 
-  private pushViewportLodState(focusHotspot: RefinementHotspot | null): void {
+  private pushViewportLodState(focusHotspot: RefinementHotspot | null): AdaptiveLodViewportState {
     const st = this.buildViewportLodState(focusHotspot);
-    this.opts.onSyncViewportLod?.(st);
-    window.dispatchEvent(new CustomEvent('cgs:set-adaptive-lod', { detail: st }));
+    if (this.opts.onSyncViewportLod) {
+      this.opts.onSyncViewportLod(st);
+    } else {
+      window.dispatchEvent(new CustomEvent('cgs:set-adaptive-lod', { detail: st }));
+    }
+    return st;
   }
 
   isOpen(): boolean {
@@ -1237,20 +1261,6 @@ export class AdaptiveLodModal {
       if (!res.ok) throw new Error(`HTTP ${res.status}`);
       const parsed = (await res.json()) as SvoBricksResponse;
       if (this.destroyed || controller.signal.aborted || seq !== this.requestSeq) return;
-      // Offload any quantized ghost-apron brick payloads to the WebWorker decoder
-      const firstPacked = parsed.bricks.find(
-        (b) => Array.isArray((b as { quantized_u8?: number[] }).quantized_u8),
-      ) as (StreamedBrickPayload & { quantized_u8?: number[] }) | undefined;
-      if (firstPacked?.quantized_u8 && firstPacked.quantized_u8.length > 0) {
-        const brickBuf = new Uint8Array(firstPacked.quantized_u8).buffer;
-        void volumeDecodeClient
-          .decodeSvoBrickBuffer(brickBuf, {
-            paddedDim: firstPacked.padded_dim,
-            minVal: firstPacked.min_val,
-            maxVal: firstPacked.max_val,
-          })
-          .catch(() => {});
-      }
       this.bricksPlan = parsed;
       this.renderStreamStrip();
     } catch (err) {
@@ -1355,10 +1365,8 @@ export class AdaptiveLodModal {
         this.wireframe3dEnabled = true;
         this.syncToggleButtons();
         uisfx.play('select');
-        const lodState = this.buildViewportLodState(hotspot);
-        this.opts.onSyncViewportLod?.(lodState);
+        const lodState = this.pushViewportLodState(hotspot);
         this.opts.onInspectHotspot?.(hotspot, lodState);
-        window.dispatchEvent(new CustomEvent('cgs:set-adaptive-lod', { detail: lodState }));
         this.renderHotspotsTable();
         this.redrawSliceCanvas();
         this.opts.onNotify?.(

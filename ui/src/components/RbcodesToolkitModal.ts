@@ -10,6 +10,17 @@ import { UI_SANS } from '../utils/typography';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { bindRovingTablist } from '../lib/rovingTablist';
+import { fetchEnvs } from '../lib/managedEnvs';
+import {
+  TOOLKIT_UPLOAD_ACCEPT,
+  exportToolkitJson,
+  extractNumericTriplets,
+  formatEngineProvenance,
+  parseUploadedToolkitFile,
+  triggerToolkitEnvInstall,
+  type EngineProvenanceMode,
+  type UploadedToolkitDataset,
+} from '../lib/toolkitRealTools';
 export type RbcodesContinuumBasis = 'legendre' | 'chebyshev';
 export type RbcodesInstrumentId = 'cos' | 'hires' | 'uves' | 'muse' | 'jwst';
 
@@ -38,6 +49,11 @@ export interface RbcodesToolkitRequest {
   snr: number;
   seed: number;
   components: RbcodesAbsorberComponent[];
+  custom_spectrum?: {
+    wavelength_obs_a: number[];
+    flux: number[];
+    error: number[];
+  } | null;
   prefer_python_bridge: boolean;
 }
 
@@ -730,6 +746,16 @@ function ensureStyles(): void {
   document.head.appendChild(style);
 }
 
+export function fmtAxisFlux(v: number): string {
+  if (!Number.isFinite(v)) return '--';
+  const abs = Math.abs(v);
+  if (abs > 0 && (abs < 1e-2 || abs >= 1e4)) {
+    const s = v.toExponential(2);
+    return v < 0 ? `\u2212${s.slice(1)}` : s;
+  }
+  return fmtFinite(v, 2);
+}
+
 export class RbcodesToolkitModal {
   private _rovingTablistCleanups: Array<() => void> = [];
   private _bindRovingTablists(): void {
@@ -753,6 +779,12 @@ export class RbcodesToolkitModal {
   private isPopout = false;
   private request: RbcodesToolkitRequest = defaultRbcodesRequest();
   private lastResult: RbcodesToolkitResponse | null = null;
+  private bridgeStatus: RbcodesBridgeStatus | null = null;
+  private cgmEnvReady = false;
+  private activeEngineMode: EngineProvenanceMode = 'analytical_preview';
+  private upstreamResult: Record<string, unknown> | null = null;
+  private uploadedDataset: UploadedToolkitDataset | null = null;
+  private installBusy = false;
 
   private runAbortController: AbortController | null = null;
   private statusAbortController: AbortController | null = null;
@@ -799,6 +831,7 @@ export class RbcodesToolkitModal {
     this.backdrop.setAttribute('aria-hidden', 'false');
     (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.backdrop.classList.toggle('popout', this.isPopout);
+    this.q<HTMLButtonElement>('#rbc-popout-btn')?.classList.toggle('hidden', this.isPopout);
     this.isOpenFlag = true;
     uisfx.play('popover-open');
     document.addEventListener('keydown', this.boundKeydown);
@@ -811,7 +844,7 @@ export class RbcodesToolkitModal {
 
   public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.isOpenFlag) return;
     this.abortPendingRequests();
     this.isOpenFlag = false;
@@ -869,7 +902,9 @@ export class RbcodesToolkitModal {
             </div>
           </div>
           <div class="rbc-tk-header-actions">
-            <span class="rbc-tk-badge" id="rbc-bridge-badge">Instant Rust Engine</span>
+            <span class="rbc-tk-badge" id="rbc-bridge-badge">Analytical Preview</span>
+            <button type="button" class="rbc-tk-btn" id="rbc-install-env-btn" data-action="install-env" data-tooltip="Install managed cgm Python environment with rbcodes" style="display:none;">Install Managed Env (cgm)</button>
+            <button type="button" class="rbc-tk-btn" id="rbc-run-upstream-btn" data-action="run-upstream" data-tooltip="Execute with real upstream Python rbcodes package" style="display:none;">Run Upstream</button>
             <button type="button" class="rbc-tk-icon-btn" id="rbc-popout-btn" data-tooltip="Open rbcodes in dedicated window">Pop Out</button>
             <button type="button" class="rbc-tk-icon-btn" id="rbc-close-btn" data-tooltip="Close rbcodes toolkit (Esc)" aria-label="Close">Close</button>
           </div>
@@ -945,12 +980,33 @@ export class RbcodesToolkitModal {
               </div>
             </div>
 
+            <div class="rbc-tk-section">
+              <div class="rbc-tk-section-title">Execution Engine</div>
+              <label class="rbc-tk-field" style="flex-direction:row;align-items:center;gap:8px;cursor:pointer;">
+                <input type="checkbox" id="rbc-prefer-python" />
+                <span class="rbc-tk-label">Use Python rbcodes bridge (Legendre)</span>
+              </label>
+              <div id="rbc-install-row" style="margin-top:6px;">
+                <button type="button" class="rbc-tk-btn" id="rbc-install-cgm-btn" data-tooltip="Install managed cgm environment containing rongmon/rbcodes">Install rbcodes Env</button>
+              </div>
+            </div>
+
             <div class="rbc-tk-btn-row">
               <button type="button" class="rbc-tk-btn primary" id="rbc-run-btn">Run Spectroscopy Fit</button>
               <button type="button" class="rbc-tk-btn" id="rbc-csv-btn" data-tooltip="Download velocity profile CSV">Export CSV</button>
               <button type="button" class="rbc-tk-btn" id="rbc-json-btn" data-tooltip="Download full analysis JSON">Export JSON</button>
               <button type="button" class="rbc-tk-btn" id="rbc-py-btn" data-tooltip="Download reproducible run_rbcodes.py">Export Python</button>
               <button type="button" class="rbc-tk-btn" id="rbc-bib-btn" data-tooltip="Copy BibTeX citations">Copy BibTeX</button>
+            </div>
+
+            <div class="rbc-tk-section">
+              <div class="rbc-tk-section-title">User Spectrum Data</div>
+              <input id="rbc-upload-input" type="file" accept="${TOOLKIT_UPLOAD_ACCEPT}" data-input="upload-file" style="display:none;" />
+              <div style="display:flex;gap:6px;">
+                <button type="button" class="rbc-tk-btn" id="rbc-upload-btn" data-action="upload-file" style="flex:1;" data-tooltip="Upload 1D spectrum CSV, TSV, JSON, FITS, or HDF5">Upload CSV / FITS / JSON / HDF5</button>
+                <button type="button" class="rbc-tk-btn" id="rbc-clear-upload-btn" data-action="clear-upload" style="display:none;">Clear</button>
+              </div>
+              <div class="rbc-tk-label" id="rbc-upload-status" data-role="upload-status">No user spectrum loaded</div>
             </div>
           </aside>
 
@@ -985,22 +1041,22 @@ export class RbcodesToolkitModal {
             </div>
 
             <div class="rbc-tk-tabs" role="tablist" aria-label="rbcodes analysis views">
-              <button type="button" class="rbc-tk-tab" role="tab" id="rbc-tab-spectrum" aria-selected="true" data-tab="spectrum">Spectrum &amp; Continuum</button>
-              <button type="button" class="rbc-tk-tab" role="tab" id="rbc-tab-aodm" aria-selected="false" data-tab="aodm">AODM &amp; Kinematics</button>
-              <button type="button" class="rbc-tk-tab" role="tab" id="rbc-tab-code" aria-selected="false" data-tab="code">Python &amp; BibTeX</button>
+              <button type="button" class="rbc-tk-tab" role="tab" id="rbc-tab-spectrum" aria-selected="true" tabindex="0" data-tab="spectrum">Spectrum &amp; Continuum</button>
+              <button type="button" class="rbc-tk-tab" role="tab" id="rbc-tab-aodm" aria-selected="false" tabindex="-1" data-tab="aodm">AODM &amp; Kinematics</button>
+              <button type="button" class="rbc-tk-tab" role="tab" id="rbc-tab-code" aria-selected="false" tabindex="-1" data-tab="code">Python &amp; BibTeX</button>
             </div>
 
             <section class="rbc-tk-panel active" id="rbc-panel-spectrum" role="tabpanel" aria-labelledby="rbc-tab-spectrum">
               <div class="rbc-tk-canvas-card">
                 <div class="rbc-tk-canvas-title" id="rbc-raw-title">Raw Flux &amp; Sigma-Clipped Polynomial Continuum</div>
                 <div class="rbc-tk-canvas-wrap">
-                  <canvas class="rbc-tk-canvas" id="rbc-raw-canvas"></canvas>
+                  <canvas role="img" class="rbc-tk-canvas" id="rbc-raw-canvas" aria-label="Raw Flux & Sigma-Clipped Polynomial Continuum plot"></canvas>
                 </div>
               </div>
               <div class="rbc-tk-canvas-card">
                 <div class="rbc-tk-canvas-title" id="rbc-norm-title">Continuum-Normalized Flux, Equivalent Width Window &amp; v<sub>90</sub> Calipers</div>
                 <div class="rbc-tk-canvas-wrap">
-                  <canvas class="rbc-tk-canvas" id="rbc-norm-canvas"></canvas>
+                  <canvas role="img" class="rbc-tk-canvas" id="rbc-norm-canvas" aria-label="Continuum-Normalized Flux, Equivalent Width Window & v 90 Calipers plot"></canvas>
                 </div>
               </div>
             </section>
@@ -1009,7 +1065,7 @@ export class RbcodesToolkitModal {
               <div class="rbc-tk-canvas-card">
                 <div class="rbc-tk-canvas-title">Apparent Optical Depth &tau;<sub>a</sub>(v) &amp; Cumulative Profile</div>
                 <div class="rbc-tk-canvas-wrap tall">
-                  <canvas class="rbc-tk-canvas" id="rbc-aodm-canvas"></canvas>
+                  <canvas role="img" class="rbc-tk-canvas" id="rbc-aodm-canvas" aria-label="Rbcodes rbc aodm plot"></canvas>
                 </div>
               </div>
               <div class="rbc-tk-canvas-card">
@@ -1081,7 +1137,48 @@ export class RbcodesToolkitModal {
 
     this.q<HTMLButtonElement>('#rbc-run-btn')?.addEventListener('click', () => {
       this.readInputsIntoRequest();
+      this.request.prefer_python_bridge = false;
+      this.activeEngineMode = 'analytical_preview';
+      this.renderEngineBadge();
       void this.runAnalysis();
+    });
+
+    this.q<HTMLButtonElement>('#rbc-install-env-btn')?.addEventListener('click', () => {
+      void this.installManagedEnv();
+    });
+
+    this.q<HTMLButtonElement>('#rbc-run-upstream-btn')?.addEventListener('click', () => {
+      this.readInputsIntoRequest();
+      void this.runUpstreamRbcodes();
+    });
+
+    this.q<HTMLButtonElement>('#rbc-upload-btn')?.addEventListener('click', () => {
+      const inp = this.q<HTMLInputElement>('#rbc-upload-input');
+      if (inp) {
+        inp.value = '';
+        inp.click();
+      }
+    });
+
+    this.q<HTMLInputElement>('#rbc-upload-input')?.addEventListener('change', (ev) => {
+      const file = (ev.target as HTMLInputElement).files?.[0];
+      if (file) void this.handleUploadedFile(file);
+    });
+
+    this.q<HTMLButtonElement>('#rbc-clear-upload-btn')?.addEventListener('click', () => {
+      this.uploadedDataset = null;
+      this.request.custom_spectrum = null;
+      this.syncUploadUi();
+      void this.runAnalysis();
+    });
+
+    this.q<HTMLInputElement>('#rbc-prefer-python')?.addEventListener('change', (ev) => {
+      this.request.prefer_python_bridge = (ev.target as HTMLInputElement).checked;
+      void this.runAnalysis();
+    });
+
+    this.q<HTMLButtonElement>('#rbc-install-cgm-btn')?.addEventListener('click', () => {
+      void this.installManagedEnv();
     });
 
     this.q<HTMLButtonElement>('#rbc-csv-btn')?.addEventListener('click', () => {
@@ -1096,9 +1193,23 @@ export class RbcodesToolkitModal {
 
     this.q<HTMLButtonElement>('#rbc-json-btn')?.addEventListener('click', () => {
       if (!this.lastResult) return;
-      triggerBlobDownload(
-        new Blob([JSON.stringify(this.lastResult, null, 2)], { type: 'application/json' }),
+      const prov = this.currentProvenance();
+      exportToolkitJson(
         `rbcodes_${this.lastResult.preset_id}.json`,
+        {
+          toolkit: 'rbcodes',
+          engine_mode: prov.mode,
+          engine_label: prov.badgeText,
+          env_group: 'cgm',
+          upstream_version: this.bridgeStatus?.rbcodes_version ?? null,
+          uploaded_file: this.uploadedDataset?.filename ?? null,
+          uploaded_rows: this.uploadedDataset?.rowCount ?? 0,
+        },
+        this.request,
+        {
+          analytical_preview: this.lastResult,
+          upstream: this.upstreamResult,
+        },
       );
       this.opts.onNotify?.('Exported JSON', `rbcodes_${this.lastResult.preset_id}.json`);
     });
@@ -1140,10 +1251,11 @@ export class RbcodesToolkitModal {
   private switchTab(tab: ActiveTab): void {
     const tabs: ActiveTab[] = ['spectrum', 'aodm', 'code'];
     for (const t of tabs) {
-      this.q<HTMLButtonElement>(`#rbc-tab-${t}`)?.setAttribute(
-        'aria-selected',
-        t === tab ? 'true' : 'false',
-      );
+      const btn = this.q<HTMLButtonElement>(`#rbc-tab-${t}`);
+      if (btn) {
+        btn.setAttribute('aria-selected', t === tab ? 'true' : 'false');
+        btn.setAttribute('tabindex', t === tab ? '0' : '-1');
+      }
       this.q<HTMLElement>(`#rbc-panel-${t}`)?.classList.toggle('active', t === tab);
     }
     if (this.lastResult) {
@@ -1166,6 +1278,8 @@ export class RbcodesToolkitModal {
     setVal('#rbc-clip-hi', this.request.sigma_clip_high);
     setVal('#rbc-vmin', this.request.v_min_kms);
     setVal('#rbc-vmax', this.request.v_max_kms);
+    const pyToggle = this.q<HTMLInputElement>('#rbc-prefer-python');
+    if (pyToggle) pyToggle.checked = Boolean(this.request.prefer_python_bridge);
   }
 
   private readNum(sel: string, fallback: number): number {
@@ -1184,10 +1298,14 @@ export class RbcodesToolkitModal {
     this.request.z_abs = this.readNum('#rbc-zabs', this.request.z_abs);
     this.request.snr = this.readNum('#rbc-snr', this.request.snr);
     this.request.poly_order = Math.max(0, Math.min(6, Math.round(this.readNum('#rbc-order', this.request.poly_order))));
+    const orderInput = this.q<HTMLInputElement>('#rbc-order');
+    if (orderInput) orderInput.value = String(this.request.poly_order);
     this.request.sigma_clip_low = this.readNum('#rbc-clip-lo', this.request.sigma_clip_low);
     this.request.sigma_clip_high = this.readNum('#rbc-clip-hi', this.request.sigma_clip_high);
     this.request.v_min_kms = this.readNum('#rbc-vmin', this.request.v_min_kms);
     this.request.v_max_kms = this.readNum('#rbc-vmax', this.request.v_max_kms);
+    const pyToggle = this.q<HTMLInputElement>('#rbc-prefer-python');
+    if (pyToggle) this.request.prefer_python_bridge = pyToggle.checked;
   }
 
   private setError(msg: string | null): void {
@@ -1202,6 +1320,157 @@ export class RbcodesToolkitModal {
     }
   }
 
+  private currentProvenance() {
+    const installed = Boolean(this.bridgeStatus?.rbcodes_installed || this.cgmEnvReady);
+    return formatEngineProvenance({
+      toolkitName: 'rbcodes',
+      packageLabel: 'rbcodes',
+      envGroup: 'cgm',
+      activeMode: this.activeEngineMode,
+      upstreamInstalled: installed,
+      upstreamVersion: this.bridgeStatus?.rbcodes_version ?? null,
+      upstreamPrefix: 'Real Upstream',
+    });
+  }
+
+  private renderEngineBadge(): void {
+    const prov = this.currentProvenance();
+    const badge = this.q<HTMLElement>('#rbc-bridge-badge');
+    if (badge) {
+      badge.classList.toggle('bridge-ready', prov.isUpstream);
+      badge.textContent = prov.badgeText;
+      badge.setAttribute('data-tooltip', prov.tooltip);
+    }
+    const installBtn = this.q<HTMLButtonElement>('#rbc-install-env-btn');
+    if (installBtn) {
+      installBtn.style.display = prov.installVisible ? 'inline-block' : 'none';
+      installBtn.textContent = prov.installLabel;
+    }
+    const runUpstreamBtn = this.q<HTMLButtonElement>('#rbc-run-upstream-btn');
+    if (runUpstreamBtn) {
+      runUpstreamBtn.style.display = prov.upstreamInstalled ? 'inline-block' : 'none';
+    }
+  }
+
+  private syncUploadUi(): void {
+    const st = this.q<HTMLElement>('#rbc-upload-status');
+    const clr = this.q<HTMLButtonElement>('#rbc-clear-upload-btn');
+    if (st) {
+      st.textContent = this.uploadedDataset ? this.uploadedDataset.summary : 'No user spectrum loaded';
+    }
+    if (clr) {
+      clr.style.display = this.uploadedDataset ? 'inline-block' : 'none';
+    }
+  }
+
+  private async handleUploadedFile(file: File): Promise<void> {
+    this.setError(null);
+    try {
+      const ds = await parseUploadedToolkitFile(file);
+      this.uploadedDataset = ds;
+      const tri = extractNumericTriplets(
+        ds,
+        ['wave_a', 'wavelength', 'wave', 'lambda', 'vel', 'velocity'],
+        ['flux', 'norm_flux', 'normalized_flux', 'value'],
+        ['err', 'error', 'flux_err', 'sigma'],
+      );
+      if (tri && tri.xs.length >= 10) {
+        const isVel = tri.xCol.toLowerCase().includes('vel');
+        const cKms = 299792.458;
+        const obsCenter = this.request.rest_wavelength_a * (1 + this.request.z_abs);
+        const waveA = isVel
+          ? tri.xs.map((v) => obsCenter * (1 + v / cKms))
+          : tri.xs;
+        this.request.custom_spectrum = {
+          wavelength_obs_a: waveA,
+          flux: tri.ys,
+          error: tri.errs,
+        };
+      }
+      this.syncUploadUi();
+      this.opts.onNotify?.('Loaded user spectrum', ds.summary);
+      if (this.request.custom_spectrum) {
+        await this.runAnalysis();
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.setError(`Upload failed: ${msg}`);
+    }
+  }
+
+  private async installManagedEnv(): Promise<void> {
+    if (this.installBusy) return;
+    this.installBusy = true;
+    const btn = this.q<HTMLButtonElement>('#rbc-install-env-btn');
+    if (btn) btn.disabled = true;
+    const res = await triggerToolkitEnvInstall({
+      envGroup: 'cgm',
+      backendId: 'rbcodes',
+      onProgress: (line) => {
+        const st = this.q<HTMLElement>('#rbc-upload-status');
+        if (st) st.textContent = `Installing cgm env: ${line.slice(0, 72)}`;
+      },
+    });
+    this.installBusy = false;
+    if (btn) btn.disabled = false;
+    if (res.ok) {
+      this.opts.onNotify?.('Installed cgm environment', 'Re-probing rbcodes...');
+      await this.fetchBridgeStatus();
+      this.syncUploadUi();
+    } else {
+      this.setError(`Managed env install failed: ${res.error ?? 'Unknown error'}`);
+      this.syncUploadUi();
+    }
+  }
+
+  private async runUpstreamRbcodes(): Promise<void> {
+    this.setError(null);
+    this.request.prefer_python_bridge = true;
+    await this.runAnalysis();
+    if (this.lastResult?.engine_used === 'python_rbcodes_bridge') {
+      this.activeEngineMode = 'upstream';
+      this.upstreamResult = {
+        engine_used: this.lastResult.engine_used,
+        measurements: this.lastResult.measurements,
+      };
+      this.renderEngineBadge();
+      return;
+    }
+    if (this.lastResult) {
+      try {
+        const resp = await fetch(`${API_BASE}/api/upstream-spec/run-step`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            step: 'aodm',
+            wave_a: this.lastResult.wavelength_obs_a,
+            flux: this.lastResult.raw_flux,
+            err: this.lastResult.raw_error,
+            continuum: this.lastResult.continuum_flux,
+            z_abs: this.lastResult.z_abs,
+            rest_wave_a: this.lastResult.rest_wavelength_a,
+            f_osc: this.lastResult.f_osc,
+            gamma_s_inv: this.lastResult.gamma_s_inv,
+            v_min_kms: this.request.v_min_kms,
+            v_max_kms: this.request.v_max_kms,
+          }),
+        });
+        const out = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
+        if (resp.ok && out.engine_mode === 'upstream') {
+          this.upstreamResult = out;
+          this.activeEngineMode = 'upstream';
+          this.renderEngineBadge();
+          this.opts.onNotify?.('Real Upstream rbcodes completed', 'AODM measured in managed cgm env');
+          return;
+        }
+      } catch {
+        // Fall through to honest Analytical Preview
+      }
+    }
+    this.activeEngineMode = 'analytical_preview';
+    this.renderEngineBadge();
+  }
+
   private async fetchBridgeStatus(): Promise<void> {
     this.statusAbortController?.abort();
     const ctrl = new AbortController();
@@ -1209,23 +1478,22 @@ export class RbcodesToolkitModal {
     const gen = ++this.statusRequestGen;
 
     try {
-      const resp = await fetch(`${API_BASE}/api/toolkits/rbcodes/status`, { signal: ctrl.signal });
-      if (!resp.ok || gen !== this.statusRequestGen) return;
-      const status = (await resp.json()) as RbcodesBridgeStatus;
+      const [resp, envs] = await Promise.all([
+        fetch(`${API_BASE}/api/toolkits/rbcodes/status`, { signal: ctrl.signal }),
+        fetchEnvs(false, { signal: ctrl.signal }).catch(() => null),
+      ]);
       if (gen !== this.statusRequestGen) return;
-      const badge = this.q<HTMLElement>('#rbc-bridge-badge');
-      if (badge) {
-        if (status.python_bridge_available) {
-          badge.classList.add('bridge-ready');
-          badge.textContent = `Rust + Python rbcodes ${status.rbcodes_version ?? ''}`.trim();
-        } else {
-          badge.classList.remove('bridge-ready');
-          badge.textContent = 'Instant Rust rbcodes Engine';
-        }
-        badge.setAttribute('data-tooltip', status.notes);
+      if (envs) {
+        const cgm = envs.groups.find((g) => g.id === 'cgm');
+        this.cgmEnvReady = cgm?.state === 'ready';
       }
+      if (resp.ok) {
+        this.bridgeStatus = (await resp.json()) as RbcodesBridgeStatus;
+      }
+      this.renderEngineBadge();
     } catch {
       // Ignore abort or offline probe errors
+      this.renderEngineBadge();
     }
   }
 
@@ -1252,6 +1520,8 @@ export class RbcodesToolkitModal {
       const data = (await resp.json()) as RbcodesToolkitResponse;
       if (gen !== this.runRequestGen) return;
       this.lastResult = data;
+      this.activeEngineMode = data.engine_used === 'python_rbcodes_bridge' ? 'upstream' : 'analytical_preview';
+      this.renderEngineBadge();
       this.renderResult(data);
     } catch (err) {
       if ((err as Error)?.name === 'AbortError') return;
@@ -1260,6 +1530,8 @@ export class RbcodesToolkitModal {
   }
 
   private renderResult(res: RbcodesToolkitResponse): void {
+    this.activeEngineMode = res.engine_used === 'python_rbcodes_bridge' ? 'upstream' : 'analytical_preview';
+    this.renderEngineBadge();
     const m = res.measurements;
     const c = res.continuum;
 
@@ -1331,6 +1603,14 @@ export class RbcodesToolkitModal {
           `R = ${fmtFinite(res.instrument.resolving_power, 0)} (FWHM ${fmtFinite(res.instrument.fwhm_kms, 1)} km s\u207b\u00b9)`,
           `${res.transition_name} (\u03bb\u2080 = ${fmtFinite(res.rest_wavelength_a, 2)} \u00c5, z = ${fmtFinite(res.z_abs, 4)})`,
         ],
+        [
+          'Execution Engine',
+          res.engine_used === 'python_rbcodes_bridge' ? 'Upstream Python rbcodes' : 'Analytical Preview (Rust)',
+          res.engine_used,
+          res.engine_used === 'python_rbcodes_bridge'
+            ? 'Measured via local rongmon/rbcodes Python bridge'
+            : 'Self-contained Rust continuum/AODM Analytical Preview',
+        ],
       ];
       tbody.innerHTML = rows
         .map(
@@ -1391,12 +1671,14 @@ export class RbcodesToolkitModal {
       if (cont[i] < fMin) fMin = cont[i];
       if (cont[i] > fMax) fMax = cont[i];
     }
-    const ySpan = Math.max(0.2, fMax - fMin);
+    const rawSpan = fMax - fMin;
+    const scaleRef = Math.max(Math.abs(fMax), Math.abs(fMin));
+    const ySpan = rawSpan > 0 ? rawSpan : Math.max(scaleRef * 0.2, 1e-30);
     const yMin = fMin - 0.1 * ySpan;
     const yMax = fMax + 0.12 * ySpan;
 
     const xOf = (v: number) => padL + ((v - vLo) / Math.max(1e-6, vHi - vLo)) * plotW;
-    const yOf = (y: number) => padT + (1 - (y - yMin) / Math.max(1e-6, yMax - yMin)) * plotH;
+    const yOf = (y: number) => padT + (1 - (y - yMin) / Math.max(1e-300, yMax - yMin)) * plotH;
 
     // Velocity window shading
     const wx0 = Math.max(padL, xOf(res.measurements.v_min_kms));
@@ -1451,8 +1733,8 @@ export class RbcodesToolkitModal {
     ctx.textAlign = 'center';
     ctx.fillText('Rest-Frame Velocity (km s\u207b\u00b9)', padL + plotW * 0.5, height - 8);
     ctx.textAlign = 'right';
-    ctx.fillText(fmtFinite(yMax, 2), padL - 6, padT + 10);
-    ctx.fillText(fmtFinite(yMin, 2), padL - 6, padT + plotH);
+    ctx.fillText(fmtAxisFlux(yMax), padL - 6, padT + 10);
+    ctx.fillText(fmtAxisFlux(yMin), padL - 6, padT + plotH);
     ctx.textAlign = 'left';
     ctx.fillText(`${fmtSigned(vLo, 0)}`, padL, padT + plotH + 14);
     ctx.textAlign = 'right';
@@ -1583,7 +1865,7 @@ export class RbcodesToolkitModal {
     ctx.fillRect(0, 0, width, height);
 
     const padL = 56;
-    const padR = 24;
+    const padR = 40;
     const padT = 18;
     const padB = 34;
     const plotW = Math.max(10, width - padL - padR);
@@ -1603,10 +1885,12 @@ export class RbcodesToolkitModal {
 
     const xOf = (v: number) => padL + ((v - vLo) / Math.max(1e-6, vHi - vLo)) * plotW;
     const yOf = (t: number) => padT + (1 - t / maxTau) * plotH;
+    const yOfCdf = (f: number) => padT + (1 - Math.max(0, Math.min(1, f))) * plotH;
 
     // Velocity window shading
-    const wx0 = Math.max(padL, xOf(res.measurements.v_min_kms));
-    const wx1 = Math.min(padL + plotW, xOf(res.measurements.v_max_kms));
+    const m = res.measurements;
+    const wx0 = Math.max(padL, xOf(m.v_min_kms));
+    const wx1 = Math.min(padL + plotW, xOf(m.v_max_kms));
     if (wx1 > wx0) {
       ctx.fillStyle = light ? 'rgba(16, 185, 129, 0.12)' : 'rgba(52, 211, 153, 0.13)';
       ctx.fillRect(wx0, padT, wx1 - wx0, plotH);
@@ -1624,6 +1908,53 @@ export class RbcodesToolkitModal {
     }
     ctx.stroke();
 
+    // Cumulative optical-depth CDF curve inside [v_min_kms, v_max_kms]
+    const winPts: Array<{ v: number; cum: number }> = [];
+    let runningTau = 0;
+    for (let i = 0; i < vel.length; i++) {
+      if (vel[i] < m.v_min_kms || vel[i] > m.v_max_kms) continue;
+      const dv =
+        i === 0
+          ? Math.abs(vel[1] - vel[0])
+          : i === vel.length - 1
+            ? Math.abs(vel[i] - vel[i - 1])
+            : 0.5 * Math.abs(vel[i + 1] - vel[i - 1]);
+      if (winPts.length === 0) {
+        winPts.push({ v: vel[i] - 0.5 * dv, cum: 0 });
+      }
+      runningTau += Math.max(0, tau[i]) * Math.max(dv, 1e-6);
+      winPts.push({ v: vel[i] + 0.5 * dv, cum: runningTau });
+    }
+    if (runningTau > 1e-12 && winPts.length >= 2) {
+      ctx.strokeStyle = light ? '#d97706' : '#fbbf24';
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      for (let i = 0; i < winPts.length; i++) {
+        const x = Math.max(padL, Math.min(padL + plotW, xOf(winPts[i].v)));
+        const y = yOfCdf(winPts[i].cum / runningTau);
+        if (i === 0) ctx.moveTo(x, y);
+        else ctx.lineTo(x, y);
+      }
+      ctx.stroke();
+
+      // v_05, v_50, and v_95 cumulative percentile markers
+      const drawMarker = (v: number, color: string, dashed: boolean) => {
+        const x = xOf(v);
+        if (x < padL || x > padL + plotW) return;
+        ctx.strokeStyle = color;
+        ctx.lineWidth = 1.25;
+        ctx.setLineDash(dashed ? [4, 3] : []);
+        ctx.beginPath();
+        ctx.moveTo(x, padT);
+        ctx.lineTo(x, padT + plotH);
+        ctx.stroke();
+        ctx.setLineDash([]);
+      };
+      drawMarker(m.v_05_kms, light ? '#059669' : '#34d399', true);
+      drawMarker(m.v_50_kms, light ? '#d97706' : '#fbbf24', false);
+      drawMarker(m.v_95_kms, light ? '#059669' : '#34d399', true);
+    }
+
     ctx.strokeStyle = light ? '#cbd5e1' : 'rgba(148, 163, 184, 0.25)';
     ctx.lineWidth = 1;
     ctx.strokeRect(padL, padT, plotW, plotH);
@@ -1635,5 +1966,9 @@ export class RbcodesToolkitModal {
     ctx.textAlign = 'right';
     ctx.fillText(fmtFinite(maxTau, 2), padL - 6, padT + 10);
     ctx.fillText('0.00', padL - 6, padT + plotH);
+    ctx.textAlign = 'left';
+    ctx.fillStyle = light ? '#b45309' : '#fbbf24';
+    ctx.fillText('100%', padL + plotW + 4, padT + 10);
+    ctx.fillText('0%', padL + plotW + 4, padT + plotH);
   }
 }

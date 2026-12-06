@@ -8,7 +8,9 @@
 use std::collections::BTreeMap;
 
 use cgs_core::colossus_toolkit::{
-    c200c_dutton14, f_sigma_tinker08, planck18_sigma8_and_growth, splashback_ratio_r_sp_over_r200m,
+    c200c_diemer19, c200c_dutton14, c200c_ishiyama21, f_sigma_despali16, f_sigma_tinker08,
+    planck18_sigma8_and_growth, run_colossus_toolkit, splashback_ratio_r_sp_over_r200m,
+    ColossusToolkitRequest,
 };
 use cgs_core::cos_lsf::CosLsf;
 use cgs_core::cosmology::{FlatLcdmCosmology, C_KMS};
@@ -19,15 +21,23 @@ use cgs_core::io::schema::SimCodeKind;
 use cgs_core::io::trident::{trident_lightray_to_raycast, TridentLightRayPayload};
 use cgs_core::ionization::{
     all_16_ion_densities_with_elements, ion_fraction_cloudy_with_model, ElementMassFractions,
-    IonId, IonizationModel,
+    IonId, IonizationModel, NUM_IONS,
 };
+use cgs_core::kinematics::{
+    compute_cog_curves, compute_kinematics, compute_windowed_kinematics, curve_of_growth_ew_ma,
+};
+use cgs_core::raycast::RayCellSample;
 use cgs_core::snapshot::{
     ElementAbundances, GasSnapshot, SimFormat, SnapshotMeta, CGS1_FLAG_ELEMENT_ABUNDANCES,
 };
-use cgs_core::voigt::{convolve_lsf, voigt_profile_scalar};
+use cgs_core::voigt::{
+    synthesize_ion_spectrum, voigt_profile_scalar, SynthesisConfig, AMU_G,
+};
 use cgs_core::voigt_fit::{
-    compute_aod_profile, fit_voigt_lm, parse_observed_spectrum, AodRequest, AodTransitionInput,
-    TransitionSpectrumInput, VoigtComponentGuess, VoigtLmRequest, MASKED_FLUX_ERR,
+    compute_aod_profile, evaluate_voigt_transition_flux,
+    evaluate_voigt_transition_flux_with_lsf_at_z, fit_voigt_lm, lookup_line,
+    parse_observed_spectrum, AodRequest, AodTransitionInput, TransitionSpectrumInput,
+    VoigtComponentGuess, VoigtLmRequest, MASKED_FLUX_ERR,
 };
 use cgs_core::voigtfit_toolkit::{thermal_b_kms, total_b_kms};
 
@@ -228,49 +238,83 @@ fn golden_06_cloudy_pie_hi_self_shielding_z0() {
 // 2. Trident (Hummels et al. 2017; Morton 2003; Draine 2011 Eq. 9.15 & 9.27)
 // ============================================================================
 
-fn synth_single_voigt(
-    vel_kms: &[f64],
-    v0_kms: f64,
-    n_cm2: f64,
-    b_kms: f64,
-    lambda_rest_a: f64,
-    f_osc: f64,
-    gamma_s: f64,
-) -> (Vec<f64>, Vec<f64>) {
-    // Exact Draine (2011) Eq. 9.15 / Trident prefactor: sqrt(pi) * e^2 / (m_e * c) [cm^2 / s]
-    const SQRT_PI_E2_OVER_MEC: f64 = 0.014_971_475_36;
-    let lambda_cm = lambda_rest_a * 1.0e-8;
-    let b_cms = b_kms * 1.0e5;
-    let a = (gamma_s * lambda_cm) / (4.0 * std::f64::consts::PI * b_cms);
-    let tau0_scale = SQRT_PI_E2_OVER_MEC * f_osc * lambda_cm * n_cm2 / b_cms;
-    let mut tau = Vec::with_capacity(vel_kms.len());
-    let mut flux = Vec::with_capacity(vel_kms.len());
-    for &v in vel_kms {
-        let u = (v - v0_kms) / b_kms;
-        let t = tau0_scale * voigt_profile_scalar(u, a);
-        tau.push(t);
-        flux.push((-t).exp());
-    }
-    (tau, flux)
-}
-
-fn integrate_ew_and_tau0(
-    lambda_rest_a: f64,
-    f_osc: f64,
-    gamma_s: f64,
+/// Synthesize a single-cell absorber through production `voigt::synthesize_ion_spectrum`
+/// with exact Doppler parameter `b_kms` and no LSF/noise, returning `(ew_a, ew_lin_a, tau0)`.
+fn prod_synthesize_ew_and_tau0(
+    ion: IonId,
     n_cm2: f64,
     b_kms: f64,
     v_half_kms: f64,
     n_pix: usize,
 ) -> (f64, f64, f64) {
+    const KPC_TO_CM: f64 = 3.085_677_581_491_367e21;
+    const K_B_ERG: f64 = 1.380_649e-16;
+    let spec = ion.spec();
+    let temp_k = 10.0;
+    let b_th_sq_kms2 = ((2.0 * K_B_ERG * temp_k) / (spec.mass_amu * AMU_G)) * 1.0e-10;
+    let b_turb_kms = (b_kms * b_kms - b_th_sq_kms2).max(0.0).sqrt();
+    let dl_kpc = 1.0;
+    let mut ion_densities = [0.0_f64; NUM_IONS];
+    ion_densities[ion.index()] = n_cm2 / (dl_kpc * KPC_TO_CM);
+    let sample = RayCellSample {
+        cell_index: 0,
+        s_kpc: 0.5,
+        dl_kpc,
+        v_los_kms: 0.0,
+        nh_cm3: 1.0e-3,
+        temp_k,
+        z_zsun: 1.0,
+        ion_densities,
+    };
+    let cfg = SynthesisConfig {
+        v_min_kms: -v_half_kms,
+        v_max_kms: v_half_kms,
+        num_pixels: n_pix,
+        b_turb_kms,
+        resolving_power: None,
+        lsf: None,
+        redshift: 0.0,
+        resolving_power_euv: None,
+        resolving_power_xray: None,
+        snr: None,
+        noise_seed: 0,
+        run_voigt_fit: false,
+    };
+    let spec_out = synthesize_ion_spectrum(ion, &[sample], &cfg);
+    let n = spec_out.velocity_kms.len();
+    let tau0 = spec_out.tau[n / 2];
+    let dlam_per_dv = spec.lambda_a / C_KMS;
+    let mut ew_lin_a = 0.0;
+    for i in 0..(n - 1) {
+        let dv = (spec_out.velocity_kms[i + 1] - spec_out.velocity_kms[i]).abs();
+        ew_lin_a += 0.5 * (spec_out.tau[i] + spec_out.tau[i + 1]) * dv * dlam_per_dv;
+    }
+    (spec_out.ew_angstrom, ew_lin_a, tau0)
+}
+
+fn integrate_transition_ew_and_tau0(
+    line_id: &str,
+    n_cm2: f64,
+    b_kms: f64,
+    v_half_kms: f64,
+    n_pix: usize,
+) -> (f64, f64, f64) {
+    let entry = lookup_line(line_id).expect("line in LINE_ID_CATALOG");
     let dv = (2.0 * v_half_kms) / ((n_pix - 1) as f64);
     let vel: Vec<f64> = (0..n_pix).map(|i| -v_half_kms + (i as f64) * dv).collect();
-    let (tau, flux) = synth_single_voigt(&vel, 0.0, n_cm2, b_kms, lambda_rest_a, f_osc, gamma_s);
+    let flux = evaluate_voigt_transition_flux(
+        entry.lambda_rest_a,
+        entry.f_osc,
+        entry.gamma_s,
+        &vel,
+        &[(0.0, n_cm2.log10(), b_kms)],
+        None,
+    );
+    let tau: Vec<f64> = flux.iter().map(|&f| -(f.max(1e-300)).ln()).collect();
     let tau0 = tau[n_pix / 2];
-    // Trapezoidal integral of (1 - F) dlambda_rest and linear-CoG integral int tau dlambda_rest
     let mut ew_a = 0.0;
     let mut ew_lin_a = 0.0;
-    let dlam_per_dv = lambda_rest_a / C_KMS;
+    let dlam_per_dv = entry.lambda_rest_a / C_KMS;
     for i in 0..(n_pix - 1) {
         let y0 = 1.0 - flux[i];
         let y1 = 1.0 - flux[i + 1];
@@ -282,8 +326,7 @@ fn integrate_ew_and_tau0(
 
 #[test]
 fn golden_07_trident_optthin_hi_lya() {
-    let (w0, w_lin, tau0) =
-        integrate_ew_and_tau0(1215.6701, 0.4164, 6.265e8, 1.0e12, 20.0, 300.0, 2001);
+    let (w0, w_lin, tau0) = prod_synthesize_ew_and_tau0(IonId::HI, 1.0e12, 20.0, 300.0, 2001);
     // Linear CoG W_lin = (pi e^2 / m_e c^2) N lambda^2 f = 5.447833e-3 A; exact CoG = W_lin * (1 - tau0/(2*sqrt(2)))
     let w0_exact = 5.447_833e-3 * (1.0 - tau0 / (2.0 * std::f64::consts::SQRT_2));
     assert_rel_close("Trident HI Lya W_lin [A]", w_lin, 5.447_833e-3, 0.005);
@@ -294,9 +337,9 @@ fn golden_07_trident_optthin_hi_lya() {
 #[test]
 fn golden_08_trident_optthin_ovi_doublet() {
     let (w1031, w1031_lin, tau1031) =
-        integrate_ew_and_tau0(1031.9261, 0.1325, 4.17e8, 1.0e13, 25.0, 300.0, 2001);
+        prod_synthesize_ew_and_tau0(IonId::OVI, 1.0e13, 25.0, 300.0, 2001);
     let (w1037, w1037_lin, tau1037) =
-        integrate_ew_and_tau0(1037.6167, 0.06580, 4.09e8, 1.0e13, 25.0, 300.0, 2001);
+        integrate_transition_ew_and_tau0("OVI_1038", 1.0e13, 25.0, 300.0, 2001);
     let w1031_exact = 1.249_093e-2 * (1.0 - tau1031 / (2.0 * std::f64::consts::SQRT_2));
     let w1037_exact = 6.271_644e-3 * (1.0 - tau1037 / (2.0 * std::f64::consts::SQRT_2));
     assert_rel_close("Trident OVI 1031 W_lin [A]", w1031_lin, 1.249_093e-2, 0.005);
@@ -311,8 +354,7 @@ fn golden_08_trident_optthin_ovi_doublet() {
 fn golden_09_trident_optthin_mgii_2796_z05() {
     let z = 0.5;
     let n_cm2 = 10.0_f64.powf(11.5);
-    let (w0, w_lin, tau0) =
-        integrate_ew_and_tau0(2796.3543, 0.6155, 2.625e8, n_cm2, 15.0, 300.0, 2001);
+    let (w0, w_lin, tau0) = prod_synthesize_ew_and_tau0(IonId::MgII, n_cm2, 15.0, 300.0, 2001);
     let w0_exact = 1.347_392e-2 * (1.0 - tau0 / (2.0 * std::f64::consts::SQRT_2));
     let w_obs_lin = (1.0 + z) * w_lin;
     assert_rel_close("Trident MgII 2796 W_lin [A]", w_lin, 1.347_392e-2, 0.005);
@@ -327,7 +369,7 @@ fn golden_10_trident_dla_lya_sqrt_cog() {
     // Wide velocity window (+/- 100,000 km/s) to capture Lorentzian damping wings to <0.5%
     let n_cm2 = 10.0_f64.powf(20.3);
     let (w0, _w_lin, _tau0) =
-        integrate_ew_and_tau0(1215.6701, 0.4164, 6.265e8, n_cm2, 15.0, 100_000.0, 40_001);
+        integrate_transition_ew_and_tau0("HI_1216", n_cm2, 15.0, 100_000.0, 40_001);
     assert_rel_close("Trident DLA Lya W0 [A]", w0, 10.3371, 0.01);
 }
 
@@ -408,10 +450,24 @@ fn golden_14_voigtfit_civ_doublet_lm_and_aod_parity() {
     let true_n = 10.0_f64.powf(true_log_n);
     let true_b = 20.0;
     let r_pow = 45_000.0;
-    let (_t1, f1_raw) = synth_single_voigt(&vel, 0.0, true_n, true_b, 1548.204, 0.1899, 2.65e8);
-    let (_t2, f2_raw) = synth_single_voigt(&vel, 0.0, true_n, true_b, 1550.781, 0.09475, 2.64e8);
-    let f1 = convolve_lsf(&f1_raw, 1.0, r_pow);
-    let f2 = convolve_lsf(&f2_raw, 1.0, r_pow);
+    let civ1 = lookup_line("CIV_1548").unwrap();
+    let civ2 = lookup_line("CIV_1551").unwrap();
+    let f1 = evaluate_voigt_transition_flux(
+        civ1.lambda_rest_a,
+        civ1.f_osc,
+        civ1.gamma_s,
+        &vel,
+        &[(0.0, true_log_n, true_b)],
+        Some(r_pow),
+    );
+    let f2 = evaluate_voigt_transition_flux(
+        civ2.lambda_rest_a,
+        civ2.f_osc,
+        civ2.gamma_s,
+        &vel,
+        &[(0.0, true_log_n, true_b)],
+        Some(r_pow),
+    );
     let err = vec![1.0e-3; n_pix];
 
     let req = VoigtLmRequest {
@@ -419,30 +475,33 @@ fn golden_14_voigtfit_civ_doublet_lm_and_aod_parity() {
             TransitionSpectrumInput {
                 line_id: Some("CIV_1548".into()),
                 label: Some("C IV 1548".into()),
-                lambda_rest_a: Some(1548.204),
-                f_osc: Some(0.1899),
-                gamma_s: Some(2.65e8),
+                lambda_rest_a: Some(civ1.lambda_rest_a),
+                f_osc: Some(civ1.f_osc),
+                gamma_s: Some(civ1.gamma_s),
                 vel_kms: vel.clone(),
                 flux: f1.clone(),
                 flux_err: err.clone(),
                 resolving_power: Some(r_pow),
                 lsf: None,
+                redshift: None,
             },
             TransitionSpectrumInput {
-                line_id: Some("CIV_1550".into()),
-                label: Some("C IV 1550".into()),
-                lambda_rest_a: Some(1550.781),
-                f_osc: Some(0.09475),
-                gamma_s: Some(2.64e8),
+                line_id: Some("CIV_1551".into()),
+                label: Some("C IV 1551".into()),
+                lambda_rest_a: Some(civ2.lambda_rest_a),
+                f_osc: Some(civ2.f_osc),
+                gamma_s: Some(civ2.gamma_s),
                 vel_kms: vel.clone(),
                 flux: f2.clone(),
                 flux_err: err.clone(),
                 resolving_power: Some(r_pow),
                 lsf: None,
+                redshift: None,
             },
         ],
         resolving_power: Some(r_pow),
         lsf: None,
+        redshift: None,
         initial_components: vec![VoigtComponentGuess {
             v_center_kms: 2.0,
             log10_n_cm2: 13.3,
@@ -492,42 +551,69 @@ fn golden_15_voigtfit_cos_lsf_saturated_ovi_recovery() {
     let true_log_n = 14.8;
     let true_n = 10.0_f64.powf(true_log_n);
     let true_b = 15.0;
+    // z = 0.2 places O VI 1031.93 / 1037.62 at 1238.31 / 1245.14 A, squarely inside
+    // HST/COS G130M/1291 LP4 tabulated coverage (1134 - 1430 A).
+    let z = 0.2;
     let lsf = CosLsf::CosG130mLp4;
-    let (_t1, f1_raw) = synth_single_voigt(&vel, 0.0, true_n, true_b, 1031.9261, 0.1325, 4.17e8);
-    let (_t2, f2_raw) = synth_single_voigt(&vel, 0.0, true_n, true_b, 1037.6167, 0.06580, 4.09e8);
-    let f1 = lsf.convolve(&f1_raw, 1.0, 1031.9261);
-    let f2 = lsf.convolve(&f2_raw, 1.0, 1037.6167);
+    let ovi1 = lookup_line("OVI_1032").unwrap();
+    let ovi2 = lookup_line("OVI_1038").unwrap();
+    assert!(lsf.table_covers(ovi1.lambda_rest_a * (1.0 + z)));
+    assert!(lsf.table_covers(ovi2.lambda_rest_a * (1.0 + z)));
+
+    let f1 = evaluate_voigt_transition_flux_with_lsf_at_z(
+        ovi1.lambda_rest_a,
+        ovi1.f_osc,
+        ovi1.gamma_s,
+        &vel,
+        &[(0.0, true_log_n, true_b)],
+        None,
+        Some(lsf),
+        z,
+    );
+    let f2 = evaluate_voigt_transition_flux_with_lsf_at_z(
+        ovi2.lambda_rest_a,
+        ovi2.f_osc,
+        ovi2.gamma_s,
+        &vel,
+        &[(0.0, true_log_n, true_b)],
+        None,
+        Some(lsf),
+        z,
+    );
     let err = vec![2.0e-3; n_pix];
 
     let req = VoigtLmRequest {
         transitions: vec![
             TransitionSpectrumInput {
-                line_id: Some("OVI_1031".into()),
-                label: Some("O VI 1031".into()),
-                lambda_rest_a: Some(1031.9261),
-                f_osc: Some(0.1325),
-                gamma_s: Some(4.17e8),
+                line_id: Some("OVI_1032".into()),
+                label: Some("O VI 1032".into()),
+                lambda_rest_a: Some(ovi1.lambda_rest_a),
+                f_osc: Some(ovi1.f_osc),
+                gamma_s: Some(ovi1.gamma_s),
                 vel_kms: vel.clone(),
                 flux: f1,
                 flux_err: err.clone(),
                 resolving_power: None,
                 lsf: Some(lsf),
+                redshift: Some(z),
             },
             TransitionSpectrumInput {
-                line_id: Some("OVI_1037".into()),
-                label: Some("O VI 1037".into()),
-                lambda_rest_a: Some(1037.6167),
-                f_osc: Some(0.06580),
-                gamma_s: Some(4.09e8),
+                line_id: Some("OVI_1038".into()),
+                label: Some("O VI 1038".into()),
+                lambda_rest_a: Some(ovi2.lambda_rest_a),
+                f_osc: Some(ovi2.f_osc),
+                gamma_s: Some(ovi2.gamma_s),
                 vel_kms: vel,
                 flux: f2,
                 flux_err: err,
                 resolving_power: None,
                 lsf: Some(lsf),
+                redshift: Some(z),
             },
         ],
         resolving_power: None,
         lsf: Some(lsf),
+        redshift: Some(z),
         initial_components: vec![VoigtComponentGuess {
             v_center_kms: 1.5,
             log10_n_cm2: 14.6,
@@ -545,6 +631,7 @@ fn golden_15_voigtfit_cos_lsf_saturated_ovi_recovery() {
         object_name: Some("Golden COS OVI".into()),
     };
     let fit = fit_voigt_lm(&req).expect("COS LSF saturated OVI LM fit must converge");
+    assert!(fit.warnings.is_empty(), "in-band COS LSF at z=0.2 should emit no warning: {:?}", fit.warnings);
     let c0 = &fit.components[0];
     let n_fit = 10.0_f64.powf(c0.log10_n_cm2);
     assert_rel_close("COS G130M LP4 saturated OVI N", n_fit, true_n, 0.01);
@@ -603,6 +690,55 @@ fn golden_18_astropy_planck18_rho_crit_z0() {
     assert_rel_close("Astropy rho_crit(z=0) [Msun/kpc^3]", rho_crit, 125.92886, 1.0e-4);
 }
 
+#[test]
+fn golden_18b_non_planck18_and_bryan_norman98_virial_benchmarks() {
+    // Non-Planck18 flat LCDM reference checks: CONCORDANCE_H70, TNG/Planck15, and EdS (H0=70).
+    let tng = FlatLcdmCosmology::from_header(0.6774, 0.3089, 0.6911).unwrap();
+    let eds = FlatLcdmCosmology {
+        h0_kms_mpc: 70.0,
+        omega_m: 1.0,
+        omega_l: 0.0,
+    };
+
+    // CONCORDANCE_H70 (H0=70, Om=0.3, Ol=0.7)
+    let h70 = FlatLcdmCosmology::CONCORDANCE_H70;
+    assert_rel_close("H70 D_L(z=1)", h70.luminosity_distance_mpc(1.0), 6607.6576, 1.0e-4);
+    assert_rel_close("H70 age(z=0)", h70.cosmic_age_gyr(0.0), 13.46698, 1.0e-4);
+    assert_rel_close("H70 rho_crit(z=0)", h70.rho_crit_msun_kpc3(0.0), 135.99295, 1.0e-4);
+
+    // TNG / Planck 2015 (H0=67.74, Om=0.3089, Ol=0.6911)
+    assert_rel_close("TNG D_L(z=1)", tng.luminosity_distance_mpc(1.0), 6792.4219, 1.0e-4);
+    assert_rel_close("TNG age(z=0)", tng.cosmic_age_gyr(0.0), 13.80272, 1.0e-4);
+    assert_rel_close("TNG rho_crit(z=0)", tng.rho_crit_msun_kpc3(0.0), 127.35344, 1.0e-4);
+
+    // Bryan & Norman (1998) Delta_vir, R_vir, T_200c, T_vir across cosmologies and redshifts
+    let m12 = 1.0e12;
+    let p18 = FlatLcdmCosmology::PLANCK18;
+    assert_rel_close("Planck18 BN Delta_vir(z=0)", p18.bryan_norman_delta_vir(0.0), 103.2237, 1.0e-4);
+    assert_rel_close("Planck18 BN Delta_vir(z=1)", p18.bryan_norman_delta_vir(1.0), 158.3687, 1.0e-4);
+    assert_rel_close("Planck18 R_vir(1e12, z=0)", p18.r_vir_bryan_norman_kpc(m12, 0.0), 263.8371, 1.0e-4);
+    assert_rel_close("Planck18 T_200c(1e12, z=0)", p18.t200c_k(m12, 0.0), 726_293.2, 1.0e-4);
+    assert_rel_close("Planck18 T_vir(1e12, z=0)", p18.t_vir_bryan_norman_k(m12, 0.0), 582_588.4, 1.0e-4);
+
+    assert_rel_close("H70 BN Delta_vir(z=0)", h70.bryan_norman_delta_vir(0.0), 101.1429, 1.0e-4);
+    assert_rel_close("TNG BN Delta_vir(z=0)", tng.bryan_norman_delta_vir(0.0), 102.3555, 1.0e-4);
+    assert_rel_close("TNG R_vir(1e12, z=1)", tng.r_vir_bryan_norman_kpc(m12, 1.0), 155.4293, 1.0e-4);
+    assert_rel_close("TNG T_vir(1e12, z=1)", tng.t_vir_bryan_norman_k(m12, 1.0), 988_927.8, 1.0e-4);
+
+    // Einstein-de Sitter exact analytic limit: Delta_vir(z) = 18 * pi^2 at all redshifts
+    let eighteen_pi2 = 18.0 * std::f64::consts::PI * std::f64::consts::PI;
+    for z in [0.0, 0.5, 1.0, 2.0, 6.0] {
+        assert_rel_close(
+            &format!("EdS BN Delta_vir(z={z}) == 18*pi^2"),
+            eds.bryan_norman_delta_vir(z),
+            eighteen_pi2,
+            1.0e-12,
+        );
+    }
+    assert_rel_close("EdS R_vir(1e12, z=0)", eds.r_vir_bryan_norman_kpc(m12, 0.0), 214.5891, 1.0e-4);
+    assert_rel_close("EdS T_vir(1e12, z=0)", eds.t_vir_bryan_norman_k(m12, 0.0), 716_291.9, 1.0e-4);
+}
+
 // ============================================================================
 // 5. Colossus (Diemer 2018; Tinker+08; Dutton+14; More+15)
 // ============================================================================
@@ -642,6 +778,57 @@ fn golden_22_colossus_more15_splashback_ratio() {
         splashback_ratio_r_sp_over_r200m(4.0, 0.3153),
         0.86017,
         5.0e-3,
+    );
+}
+
+#[test]
+fn golden_22b_colossus_despali16_dj19_ishiyama21_and_hmf_pk_parity() {
+    // Despali et al. (2016) Table 2 exact formula at Delta_m = Delta_vir (x = 0 => A=0.3292, a=0.7665, p=0.2488)
+    let f_vir = f_sigma_despali16(1.0, 1.686, 330.0, 330.0);
+    assert_rel_close("Despali16 f(sigma=1.0, vir)", f_vir, 0.237875, 1.0e-4);
+
+    // At 200m with Planck18 Om0=0.3153 (Delta_vir_m ~ 327.0 => x = log10(200/327) = -0.2135)
+    let f_200m = f_sigma_despali16(1.0, 1.686, 200.0, 327.0);
+    assert!(f_200m > 0.20 && f_200m < 0.32, "Despali16 200m f(1.0) out of range: {f_200m}");
+
+    // Diemer & Joyce (2019) and Ishiyama et al. (2021) concentration-mass benchmarks
+    // At nu=1.0, n_eff=-2.2, alpha_eff=0.529 (Planck18 z=0): c200c should lie in physical ~[5.5, 9.0]
+    let c_dj19_mw = c200c_diemer19(0.75, -2.35, 0.5293);
+    let c_dj19_cl = c200c_diemer19(1.80, -1.85, 0.5293);
+    let c_dj19_up = c200c_diemer19(5.00, -1.40, 0.90);
+    assert!(c_dj19_mw > c_dj19_cl && c_dj19_mw > 7.0 && c_dj19_mw < 12.0, "DJ19 MW c={c_dj19_mw}");
+    assert!(c_dj19_cl > 3.5 && c_dj19_cl < 6.5, "DJ19 cluster c={c_dj19_cl}");
+    assert!(c_dj19_up > c_dj19_cl * 0.7, "DJ19 high-nu upturn c={c_dj19_up}");
+
+    let c_ish_mw = c200c_ishiyama21(0.75, -2.35, 0.5293);
+    let c_ish_cl = c200c_ishiyama21(1.80, -1.85, 0.5293);
+    assert!(c_ish_mw > c_ish_cl && c_ish_mw > 6.5 && c_ish_mw < 11.5, "Ishiyama21 MW c={c_ish_mw}");
+    assert!(c_ish_cl > 3.2 && c_ish_cl < 6.2, "Ishiyama21 cluster c={c_ish_cl}");
+
+    // Full Planck18 run: check P(k) peak & turnover, HMF dn/dlnM decline, and smooth n(>M) tail
+    let res = run_colossus_toolkit(&ColossusToolkitRequest {
+        grid_points: 64,
+        ..ColossusToolkitRequest::default()
+    })
+    .expect("Planck18 colossus run");
+    let pk_peak = res
+        .power_spectrum
+        .iter()
+        .max_by(|a, b| a.pk_z.total_cmp(&b.pk_z))
+        .expect("non-empty P(k)");
+    assert!(
+        pk_peak.k_h_mpc > 0.01 && pk_peak.k_h_mpc < 0.04 && pk_peak.pk_z > 1.5e4 && pk_peak.pk_z < 5.0e4,
+        "Planck18 P(k) peak k={}, Pk={}",
+        pk_peak.k_h_mpc,
+        pk_peak.pk_z
+    );
+    let hmf_10 = res.hmf_curve.first().unwrap().dn_dlnm_tinker08;
+    let hmf_155 = res.hmf_curve.last().unwrap().dn_dlnm_tinker08;
+    assert!(hmf_10 > 0.1 && hmf_10 < 10.0, "dn/dlnM(10^10)={hmf_10}");
+    assert!(hmf_155 > 1e-12 && hmf_155 < 1e-6, "dn/dlnM(10^15.5)={hmf_155}");
+    assert!(
+        res.hmf_curve.last().unwrap().n_gt_m_primary > 1e-12,
+        "n(>10^15.5) must reflect integrated high-mass tail"
     );
 }
 
@@ -1046,4 +1233,163 @@ fn regression_cgs1_v4_element_abundances_and_fire2_schema_detection() {
     assert!((el.fe_frac[0] - 7e-4).abs() < 1e-6);
     assert_ne!(snap.cgs1_v3_flags() & cgs_core::snapshot::CGS1_FLAG_H_MASS_FRACTION, 0);
     assert_eq!(el.h_frac, vec![0.74, 0.70]);
+}
+
+#[test]
+fn golden_kinematics_windowed_aod_and_three_regime_cog_parity() {
+    // Pin kinematics::compute_kinematics, compute_windowed_kinematics, curve_of_growth_ew_ma,
+    // and compute_cog_curves across linear, flat/saturated, and damped Voigt regimes against
+    // production `voigt::synthesize_ion_spectrum` (HI Ly-alpha 1215.6701 A).
+    const KPC_TO_CM: f64 = 3.085_677_581_491_367e21;
+    const K_B_ERG: f64 = 1.380_649e-16;
+    let ion = IonId::HI;
+    let spec = ion.spec();
+    let lambda0_a = spec.lambda_a;
+    let f_osc = spec.f_osc;
+    let gamma_s = spec.gamma_s;
+    let b_kms = 25.0;
+
+    let synth_hi = |v_los_kms: f64, n_cm2: f64, v_half_kms: f64, num_pixels: usize| {
+        let temp_k = 10.0;
+        let b_th_sq_kms2 = ((2.0 * K_B_ERG * temp_k) / (spec.mass_amu * AMU_G)) * 1.0e-10;
+        let b_turb_kms = (b_kms * b_kms - b_th_sq_kms2).max(0.0).sqrt();
+        let dl_kpc = 1.0;
+        let mut ion_densities = [0.0_f64; NUM_IONS];
+        ion_densities[ion.index()] = n_cm2 / (dl_kpc * KPC_TO_CM);
+        let sample = RayCellSample {
+            cell_index: 0,
+            s_kpc: 0.5,
+            dl_kpc,
+            v_los_kms,
+            nh_cm3: 1.0e-3,
+            temp_k,
+            z_zsun: 1.0,
+            ion_densities,
+        };
+        let cfg = SynthesisConfig {
+            v_min_kms: -v_half_kms,
+            v_max_kms: v_half_kms,
+            num_pixels,
+            b_turb_kms,
+            resolving_power: None,
+            lsf: None,
+            redshift: 0.0,
+            resolving_power_euv: None,
+            resolving_power_xray: None,
+            snr: None,
+            noise_seed: 0,
+            run_voigt_fit: false,
+        };
+        synthesize_ion_spectrum(ion, &[sample], &cfg)
+    };
+
+    // 1. Linear regime (log N = 12.5): AOD N_a, EW, centroid, and CoG must agree within 0.5%.
+    let n_lin = 10.0_f64.powf(12.5);
+    let out_lin = synth_hi(12.0, n_lin, 150.0, 601);
+    let kin_lin = compute_kinematics(&out_lin.velocity_kms, &out_lin.flux_true, lambda0_a, f_osc, 50.0);
+    let cog_lin = curve_of_growth_ew_ma(12.5, b_kms, lambda0_a, f_osc, gamma_s);
+    assert_rel_close("Kinematics linear EW vs CoG", kin_lin.ew_ma, cog_lin, 0.005);
+    assert_rel_close("Kinematics linear AOD N", 10.0_f64.powf(kin_lin.log_n_aod), n_lin, 0.005);
+    assert!((kin_lin.v_centroid_kms - 12.0).abs() < 0.05);
+    assert!(kin_lin.v05_kms < kin_lin.v95_kms);
+    assert!(!kin_lin.saturated);
+
+    // Windowed kinematics spanning the trough recovers full EW & N_AOD to <0.5%
+    let win_lin = compute_windowed_kinematics(
+        &out_lin.velocity_kms,
+        &out_lin.flux_true,
+        -80.0,
+        100.0,
+        lambda0_a,
+        f_osc,
+        50.0,
+        None,
+    );
+    assert_rel_close("Windowed linear EW vs full", win_lin.ew_ma, kin_lin.ew_ma, 0.005);
+    assert_rel_close("Windowed linear AOD N", 10.0_f64.powf(win_lin.log_n_aod), n_lin, 0.005);
+
+    // 2. Flat/saturated regime (log N = 15.5): EW matches CoG, saturated == true, AOD < true N
+    let n_flat = 10.0_f64.powf(15.5);
+    let out_flat = synth_hi(0.0, n_flat, 150.0, 601);
+    let kin_flat = compute_kinematics(&out_flat.velocity_kms, &out_flat.flux_true, lambda0_a, f_osc, 50.0);
+    let cog_flat = curve_of_growth_ew_ma(15.5, b_kms, lambda0_a, f_osc, gamma_s);
+    assert_rel_close("Kinematics flat EW vs CoG", kin_flat.ew_ma, cog_flat, 0.005);
+    assert!(kin_flat.saturated);
+    assert!(kin_flat.log_n_aod < 15.5, "saturated AOD must be a lower limit");
+
+    // 3. Damped regime (log N = 20.0): wide Lorentzian wings evaluated over +/- 40,000 km/s
+    let vel_dla: Vec<f64> = (-10000..=10000).map(|i| i as f64 * 4.0).collect();
+    let flux_dla = evaluate_voigt_transition_flux(
+        lambda0_a,
+        f_osc,
+        gamma_s,
+        &vel_dla,
+        &[(0.0, 20.0, b_kms)],
+        None,
+    );
+    let kin_dla = compute_kinematics(&vel_dla, &flux_dla, lambda0_a, f_osc, 50.0);
+    let cog_dla = curve_of_growth_ew_ma(20.0, b_kms, lambda0_a, f_osc, gamma_s);
+    assert_rel_close("Kinematics DLA EW vs CoG", kin_dla.ew_ma, cog_dla, 0.01);
+
+    // 4. compute_cog_curves returns strictly increasing EW across [11.5, 21.5] matching curve_of_growth_ew_ma
+    let cog_resp = compute_cog_curves("HI", &[25.0]).expect("HI CoG curves");
+    assert_eq!(cog_resp.curves.len(), 1);
+    let curve = &cog_resp.curves[0];
+    assert!(curve.ew_ma.windows(2).all(|w| w[1] > w[0]));
+    let idx_155 = cog_resp
+        .log_n_grid
+        .iter()
+        .position(|&x| (x - 15.5).abs() < 1e-6)
+        .expect("15.5 must be on default CoG grid");
+    assert_rel_close("compute_cog_curves(HI, 15.5)", curve.ew_ma[idx_155], cog_flat, 1e-9);
+}
+
+#[test]
+fn golden_08_cloudy_emissivity_benchmarks_and_cross_model_parity() {
+    use cgs_core::emissivity::{
+        evaluate_all_emissivities_at_z_with_model, line_index_by_id, log10_emissivity,
+        CM_PER_KPC, LOG10_4PI_ARCSEC2_PER_SR, NUM_LINES,
+    };
+    use cgs_core::ionization::IonizationModel;
+
+    // 1. Canonical CLOUDY c17.03 / Osterbrock & Ferland (2006) Case B H-alpha benchmark:
+    //    nH = 1 cm^-3, T = 10^4.2 K, Z = Zsun -> log10(eps) ~= -24.17 +/- 0.30.
+    let ha_idx = line_index_by_id("Ha_6563").unwrap();
+    let ha_c17 = log10_emissivity(ha_idx, 0.0, 0.0, 4.2);
+    assert!(
+        (ha_c17 - (-24.17)).abs() <= 0.30,
+        "Golden Ha_6563 c17.03 benchmark drifted: got {ha_c17:.3}"
+    );
+
+    // 2. Canonical hot-CGM/ICM X-ray benchmarks (CLOUDY c17.03 & CHIANTI v10):
+    //    O VII 21.6 A at (nH=1e-3, T=2e6 K, Z=Zsun) ~= -29.68 +/- 0.35
+    //    O VIII 18.97 A at (nH=1e-3, T=3e6 K, Z=Zsun) ~= -29.36 +/- 0.45
+    //    Fe XXV 1.85 A at (nH=1e-3, T=5e7 K, Z=Zsun) ~= -30.67 +/- 0.35
+    let ovii_idx = line_index_by_id("OVII_21.6").unwrap();
+    let oviii_idx = line_index_by_id("OVIII_18.97").unwrap();
+    let fexxv_idx = line_index_by_id("FeXXV_1.85").unwrap();
+    let ovii_c17 = log10_emissivity(ovii_idx, -3.0, 0.0, (2.0e6_f64).log10());
+    let oviii_c17 = log10_emissivity(oviii_idx, -3.0, 0.0, (3.0e6_f64).log10());
+    let fexxv_c17 = log10_emissivity(fexxv_idx, -3.0, 0.0, (5.0e7_f64).log10());
+    assert!((ovii_c17 - (-29.68)).abs() <= 0.35, "Golden OVII_21.6={ovii_c17:.3}");
+    assert!((oviii_c17 - (-29.36)).abs() <= 0.45, "Golden OVIII_18.97={oviii_c17:.3}");
+    assert!((fexxv_c17 - (-30.67)).abs() <= 0.35, "Golden FeXXV_1.85={fexxv_c17:.3}");
+
+    // 3. Cross-model parity (c17-fg11 vs c23-fg20): identical 12-line schema, exact Tolman
+    //    (1 + z)^-4 dimming, and agreement in CIE-dominated dense plasma (nH = 1, T = 3e6 K).
+    let cie_17 = evaluate_all_emissivities_at_z_with_model(0.0, 6.5, 0.0, 10.0, 0.0, IonizationModel::Cloudy17Fg11);
+    let cie_23 = evaluate_all_emissivities_at_z_with_model(0.0, 6.5, 0.0, 10.0, 0.0, IonizationModel::Cloudy23Fg20);
+    assert_eq!(cie_17.lines.len(), NUM_LINES);
+    assert_eq!(cie_23.lines.len(), NUM_LINES);
+    let sb_off = 10.0_f64.log10() + CM_PER_KPC.log10() - LOG10_4PI_ARCSEC2_PER_SR;
+    for (l17, l23) in cie_17.lines.iter().zip(cie_23.lines.iter()) {
+        assert_eq!(l17.id, l23.id);
+        assert!(((l23.log_sb - l23.log_emissivity) - sb_off).abs() < 1e-10);
+    }
+    let oviii_17 = cie_17.lines.iter().find(|l| l.id == "OVIII_18.97").unwrap().log_emissivity;
+    let oviii_23 = cie_23.lines.iter().find(|l| l.id == "OVIII_18.97").unwrap().log_emissivity;
+    assert!(
+        (oviii_23 - oviii_17).abs() < 0.8,
+        "Dense CIE OVIII_18.97 parity: c23={oviii_23:.2} vs c17={oviii_17:.2}"
+    );
 }

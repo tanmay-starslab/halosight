@@ -19,12 +19,13 @@ import {
   installFailureLine,
 } from './backendInstall';
 import {
+  fetchEnvs,
   followEnvOp,
   startEnvAction,
   type EnvOpProgress,
 } from './managedEnvs';
 
-export type UploadedFileFormat = 'csv' | 'json' | 'fits';
+export type UploadedFileFormat = 'csv' | 'json' | 'fits' | 'hdf5';
 
 export type UploadedRow = Record<string, number | string | null>;
 
@@ -58,6 +59,7 @@ export interface FormatProvenanceOptions {
   readonly activeMode: EngineProvenanceMode;
   readonly upstreamInstalled: boolean;
   readonly upstreamVersion?: string | null;
+  readonly upstreamPrefix?: string;
 }
 
 export interface ToolkitEnvInstallOptions {
@@ -75,7 +77,8 @@ export interface ToolkitEnvInstallResult {
   readonly error: string | null;
 }
 
-export const TOOLKIT_UPLOAD_ACCEPT = '.csv,.tsv,.txt,.dat,.ecsv,.json,.fits,.fit';
+export const TOOLKIT_UPLOAD_ACCEPT = '.csv,.tsv,.txt,.dat,.ecsv,.json,.fits,.fit,.hdf5,.h5,.athdf';
+export const TOOLKIT_UPLOAD_WITH_HDF5_ACCEPT = TOOLKIT_UPLOAD_ACCEPT;
 const MAX_UPLOAD_BYTES = 16 * 1024 * 1024;
 const MAX_PARSED_ROWS = 20_000;
 
@@ -91,9 +94,10 @@ export function formatEngineProvenance(opts: FormatProvenanceOptions): EnginePro
   const groupNote = opts.envGroup ? `managed uv env '${opts.envGroup}'` : 'local Python environment';
 
   if (opts.activeMode === 'upstream') {
+    const prefix = opts.upstreamPrefix?.trim() || 'Upstream';
     return {
       mode: 'upstream',
-      badgeText: `Upstream (${pkgWithVer})`,
+      badgeText: `${prefix} (${pkgWithVer})`,
       tooltip: `Executed with real upstream ${pkgWithVer} in ${groupNote}.`,
       isUpstream: true,
       upstreamInstalled: true,
@@ -197,15 +201,57 @@ export async function triggerToolkitEnvInstall(
 }
 
 /**
- * Detect uploaded file format from extension (or FITS magic header).
+ * Probe whether a managed `uv` environment group is currently installed and ready.
+ */
+export async function probeToolkitEnvReady(
+  envGroup: string,
+  opts: { apiBase?: string; fetchImpl?: typeof fetch; signal?: AbortSignal } = {},
+): Promise<boolean> {
+  try {
+    const status = await fetchEnvs(false, opts);
+    const group = status.groups.find((g) => g.id === envGroup);
+    return group?.state === 'ready';
+  } catch {
+    return false;
+  }
+}
+
+const HDF5_MAGIC = [0x89, 0x48, 0x44, 0x46, 0x0d, 0x0a, 0x1a, 0x0a] as const;
+
+function hasHdf5Magic(bytes?: Uint8Array): boolean {
+  if (!bytes || bytes.length < HDF5_MAGIC.length) return false;
+  for (let i = 0; i < HDF5_MAGIC.length; i += 1) {
+    if (bytes[i] !== HDF5_MAGIC[i]) return false;
+  }
+  return true;
+}
+
+/**
+ * Detect uploaded file format from extension (or FITS / HDF5 magic header).
  */
 export function detectUploadedFormat(filename: string, bytes?: Uint8Array): UploadedFileFormat {
   const lower = filename.trim().toLowerCase();
+  if (lower.endsWith('.hdf5') || lower.endsWith('.h5') || lower.endsWith('.athdf')) return 'hdf5';
   if (lower.endsWith('.fits') || lower.endsWith('.fit')) return 'fits';
   if (lower.endsWith('.json')) return 'json';
+  if (hasHdf5Magic(bytes)) return 'hdf5';
   if (bytes && bytes.length >= 9) {
     const magic = String.fromCharCode(...bytes.slice(0, 9));
     if (magic === 'SIMPLE  =') return 'fits';
+  }
+  if (
+    bytes &&
+    bytes.length >= 8 &&
+    bytes[0] === 0x89 &&
+    bytes[1] === 0x48 &&
+    bytes[2] === 0x44 &&
+    bytes[3] === 0x46 &&
+    bytes[4] === 0x0d &&
+    bytes[5] === 0x0a &&
+    bytes[6] === 0x1a &&
+    bytes[7] === 0x0a
+  ) {
+    return 'hdf5';
   }
   return 'csv';
 }
@@ -699,7 +745,33 @@ export function parseFitsBytes(filename: string, bytes: Uint8Array): UploadedToo
 }
 
 /**
- * Parse an uploaded browser `File` (CSV, TSV, ECSV, JSON, or FITS).
+ * Validate an uploaded HDF5 file (`.hdf5` / `.h5`) by checking its 8-byte
+ * superblock signature and extracting container metadata.
+ */
+export function parseHdf5Bytes(filename: string, bytes: Uint8Array): UploadedToolkitDataset {
+  if (!hasHdf5Magic(bytes)) {
+    throw new Error(`HDF5 file ${filename} is missing the standard 8-byte HDF5 superblock signature`);
+  }
+  const superblockVersion = bytes.length > 8 ? bytes[8] : 0;
+  const sizeKb = (bytes.length / 1024).toFixed(1);
+  return {
+    filename,
+    format: 'hdf5',
+    columns: [],
+    numericColumns: [],
+    rows: [],
+    rowCount: 0,
+    metadata: {
+      hdf5_verified: true,
+      superblock_version: superblockVersion,
+      byte_size: bytes.length,
+    },
+    summary: `${filename} (HDF5 v${superblockVersion}): ${sizeKb} KB, valid signature`,
+  };
+}
+
+/**
+ * Parse an uploaded browser `File` (CSV, TSV, ECSV, JSON, FITS, or HDF5).
  */
 export async function parseUploadedToolkitFile(file: File): Promise<UploadedToolkitDataset> {
   if (file.size > MAX_UPLOAD_BYTES) {
@@ -710,10 +782,13 @@ export async function parseUploadedToolkitFile(file: File): Promise<UploadedTool
 }
 
 /**
- * Parse raw bytes of an uploaded CSV, JSON, or FITS file.
+ * Parse raw bytes of an uploaded CSV, JSON, FITS, or HDF5 file.
  */
 export function parseUploadedBuffer(filename: string, bytes: Uint8Array): UploadedToolkitDataset {
   const format = detectUploadedFormat(filename, bytes);
+  if (format === 'hdf5') {
+    return parseHdf5Bytes(filename, bytes);
+  }
   if (format === 'fits') {
     return parseFitsBytes(filename, bytes);
   }
@@ -775,6 +850,46 @@ export function extractNumericPairs(
   }
   if (xs.length === 0) return null;
   return { xCol, yCol, xs, ys };
+}
+
+/**
+ * Extract finite numeric (x, y, err) triplets from an uploaded dataset.
+ * Synthesizes conservative 5% floor uncertainties when no error column is present.
+ */
+export function extractNumericTriplets(
+  dataset: UploadedToolkitDataset,
+  xCandidates: readonly string[],
+  yCandidates: readonly string[],
+  errCandidates: readonly string[],
+): { xCol: string; yCol: string; errCol: string | null; xs: number[]; ys: number[]; errs: number[] } | null {
+  const xCol = findMatchingColumn(dataset, xCandidates) ?? dataset.numericColumns[0] ?? null;
+  const yCol =
+    findMatchingColumn(dataset, yCandidates) ??
+    dataset.numericColumns.find((c) => c !== xCol) ??
+    null;
+  if (!xCol || !yCol) return null;
+  const matchedErr = findMatchingColumn(dataset, errCandidates);
+  const errCol = matchedErr && matchedErr !== xCol && matchedErr !== yCol ? matchedErr : null;
+
+  const xs: number[] = [];
+  const ys: number[] = [];
+  const errs: number[] = [];
+  for (const row of dataset.rows) {
+    const xv = row[xCol];
+    const yv = row[yCol];
+    if (typeof xv === 'number' && Number.isFinite(xv) && typeof yv === 'number' && Number.isFinite(yv)) {
+      const evRaw = errCol ? row[errCol] : null;
+      const ev =
+        typeof evRaw === 'number' && Number.isFinite(evRaw) && evRaw > 0
+          ? evRaw
+          : Math.max(1e-6, Math.abs(yv) * 0.05);
+      xs.push(xv);
+      ys.push(yv);
+      errs.push(ev);
+    }
+  }
+  if (xs.length === 0) return null;
+  return { xCol, yCol, errCol, xs, ys, errs };
 }
 
 export interface ProvenanceExportMeta {

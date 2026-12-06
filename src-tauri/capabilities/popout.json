@@ -1,0 +1,10 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "popout",
+  "description": "HaloSight pop-out windows: embedded server config and external https links (never updater commands)",
+  "windows": ["main-created-*"],
+  "permissions": [
+    "allow-get-embedded-server-config",
+    { "identifier": "opener:allow-open-url", "allow": [{ "url": "https://*" }] }
+  ]
+}

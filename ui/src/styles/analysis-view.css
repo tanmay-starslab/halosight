@@ -245,6 +245,8 @@
 }
 
 .analysis-root .analysis-toolbar .segmented-btn {
+  min-width: 24px;
+  min-height: 24px;
   padding: 0 6.5px;
   font-size: 11.5px;
 }
@@ -261,140 +263,7 @@
   gap: 4px;
 }
 
-@container (max-width: 660px) {
-
-  .analysis-root .analysis-toolbar-row {
-    gap: 4px 5px;
-  }
-
-  .analysis-root .analysis-toolbar-group {
-    gap: 4px;
-  }
-
-  .analysis-root .analysis-field {
-    gap: 3px;
-    font-size: 11px;
-  }
-
-  .analysis-root .analysis-chip {
-    height: 23px;
-    padding: 0 5px;
-    font-size: 11px;
-    gap: 3px;
-  }
-
-  .analysis-root [data-slot='fc-thresh-slider'] {
-    width: 48px !important;
-  }
-
-  .analysis-root [data-slot='fc-thresh-val'] {
-    min-width: 24px !important;
-    font-size: 11px;
-  }
-
-}
-
-@container (max-width: 560px) {
-  .analysis-root .analysis-toolbar .segmented-btn {
-    padding: 0 4.5px;
-    font-size: 10.5px;
-  }
-
-  .analysis-root .analysis-chip {
-    padding: 0 4.5px;
-    font-size: 10.5px;
-  }
-}
-
-@container (max-width: 530px) {
-  .analysis-root [data-slot='ray-count'] {
-    display: none;
-  }
-}
-
-@container (max-width: 500px) {
-  .analysis-root .analysis-toolbar {
-    padding: 4px 6px;
-  }
-
-  .analysis-root .analysis-toolbar-row {
-    gap: 3px 4px;
-  }
-
-  .analysis-root .analysis-toolbar-group {
-    gap: 3px;
-  }
-
-  .analysis-root .analysis-toolbar .segmented-btn {
-    padding: 0 3.5px;
-    font-size: 10px;
-    letter-spacing: -0.02em;
-  }
-
-  .analysis-root .analysis-chip {
-    padding: 0 4px;
-    font-size: 10px;
-    gap: 2px;
-  }
-
-  .analysis-root [data-compare-pin] span {
-    display: none;
-  }
-}
-
-@container (max-width: 440px) {
-  .analysis-root .analysis-toolbar .segmented-btn {
-    padding: 0 3px;
-    font-size: 9.5px;
-    letter-spacing: -0.02em;
-  }
-
-  .analysis-root [data-action='export-png'] span {
-    display: none;
-  }
-}
-
-@media (max-width: 1180px) {
-  /* Compact Right AnalysisView Toolbar & Grid */
-  .analysis-toolbar {
-    padding: 6px 10px;
-    gap: 5px 8px;
-  }
-
-  .analysis-toolbar-group {
-    gap: 5px;
-  }
-
-  .analysis-toolbar select,
-  .analysis-select {
-    height: 26px;
-    padding: 0 7px;
-    font-size: 12px;
-  }
-
-  .analysis-toolbar button:not(.segmented-btn),
-  .analysis-chip {
-    height: 26px;
-    padding: 0 8px;
-    font-size: 12px;
-    gap: 4px;
-  }
-
-  .analysis-toolbar .segmented-btn {
-    height: 24px;
-    padding: 0 8px;
-    font-size: 12px;
-  }
-
-  .analysis-toolbar-meta {
-    font-size: 11.5px;
-  }
-
-  .analysis-grid {
-    gap: 6px;
-    padding: 6px;
-  }
-}
+/* Container-query and media-query responsive overrides are placed after base rules in descending breakpoint order below. */
 
 /* CLOUDY c17.03 f_ion Contour & CIE/PIE Ratio Toggle Pills */
 .analysis-toolbar [data-cloudy-contour-toggle],
@@ -551,6 +420,46 @@
 }
 
 @media (max-width: 1180px) {
+  /* Compact Right AnalysisView Toolbar & Grid */
+  .analysis-toolbar {
+    padding: 6px 10px;
+    gap: 5px 8px;
+  }
+
+  .analysis-toolbar-group {
+    gap: 5px;
+  }
+
+  .analysis-toolbar select,
+  .analysis-select {
+    height: 26px;
+    padding: 0 7px;
+    font-size: 12px;
+  }
+
+  .analysis-toolbar button:not(.segmented-btn),
+  .analysis-chip {
+    height: 26px;
+    padding: 0 8px;
+    font-size: 12px;
+    gap: 4px;
+  }
+
+  .analysis-toolbar .segmented-btn {
+    height: 24px;
+    padding: 0 8px;
+    font-size: 12px;
+  }
+
+  .analysis-toolbar-meta {
+    font-size: 11.5px;
+  }
+
+  .analysis-grid {
+    gap: 6px;
+    padding: 6px;
+  }
+
   .analysis-toolbar [data-cloudy-contour-toggle],
   .analysis-toolbar [data-cloudy-ratio-toggle] {
     height: 24px;
@@ -643,6 +552,7 @@
 @container (max-width: 660px) {
   .analysis-root .analysis-toolbar [data-cloudy-model] {
     height: 24px;
+    min-height: 24px;
     min-width: 88px;
     max-width: 98px;
     padding: 0 17px 0 5px;
@@ -654,7 +564,8 @@
 
 @media (max-width: 1180px) {
   .analysis-root .analysis-toolbar [data-cloudy-model] {
-    height: 22px;
+    height: 24px;
+    min-height: 24px;
     min-width: 86px;
     max-width: 98px;
     padding: 0 17px 0 5px;
@@ -682,13 +593,16 @@
   align-items: center;
   flex-wrap: nowrap;
   flex-shrink: 0;
-  height: 27px;
+  min-height: 28px;
+  height: 30px;
   padding: 2px;
   border-radius: 7px;
 }
 
 .analysis-root [data-slot='phase-color-group'] [data-phase-color] {
-  height: 21px;
+  min-width: 24px;
+  min-height: 24px;
+  height: 24px;
   padding: 0 7px;
   font-size: 11.5px;
   font-weight: 500;
@@ -759,6 +673,35 @@
     gap: 5px;
   }
 
+  .analysis-root .analysis-toolbar-row {
+    gap: 4px 5px;
+  }
+
+  .analysis-root .analysis-toolbar-group {
+    gap: 4px;
+  }
+
+  .analysis-root .analysis-field {
+    gap: 3px;
+    font-size: 11px;
+  }
+
+  .analysis-root .analysis-chip {
+    height: 24px;
+    padding: 0 5px;
+    font-size: 11px;
+    gap: 3px;
+  }
+
+  .analysis-root [data-slot='fc-thresh-slider'] {
+    width: 48px !important;
+  }
+
+  .analysis-root [data-slot='fc-thresh-val'] {
+    min-width: 24px !important;
+    font-size: 11px;
+  }
+
   .analysis-root .analysis-toolbar-row.is-secondary {
     gap: 4px 5px;
   }
@@ -775,12 +718,15 @@
   }
 
   .analysis-root [data-slot='phase-color-group'] {
-    height: 24px;
+    min-height: 28px;
+    height: 30px;
     padding: 2px;
   }
 
   .analysis-root [data-slot='phase-color-group'] [data-phase-color] {
-    height: 18px;
+    min-width: 24px;
+    min-height: 24px;
+    height: 24px;
     padding: 0 5.5px;
     font-size: 11px;
   }
@@ -794,5 +740,74 @@
 
   .analysis-root [data-slot='ray-count'] {
     font-size: 11px;
+  }
+}
+
+@container (max-width: 560px) {
+  .analysis-root .analysis-toolbar .segmented-btn {
+    padding: 0 4.5px;
+    font-size: 10.5px;
+  }
+
+  .analysis-root .analysis-chip {
+    padding: 0 4.5px;
+    font-size: 10.5px;
+  }
+}
+
+@container (max-width: 530px) {
+  .analysis-root [data-slot='ray-count'] {
+    display: none;
+  }
+}
+
+@container (max-width: 500px) {
+  .analysis-root .analysis-toolbar {
+    padding: 4px 6px;
+  }
+
+  .analysis-root .analysis-toolbar-row {
+    gap: 3px 4px;
+  }
+
+  .analysis-root .analysis-toolbar-group {
+    gap: 3px;
+  }
+
+  .analysis-root .analysis-toolbar .segmented-btn {
+    padding: 0 3.5px;
+    font-size: 10px;
+    letter-spacing: -0.02em;
+  }
+
+  .analysis-root .analysis-chip {
+    padding: 0 4px;
+    font-size: 10px;
+    gap: 2px;
+  }
+
+  .analysis-root [data-compare-pin] span {
+    display: none;
+  }
+}
+
+@container (max-width: 440px) {
+  .analysis-root .analysis-toolbar-row,
+  .analysis-root .analysis-toolbar-row.is-secondary,
+  .analysis-root .analysis-toolbar-group,
+  .analysis-root .analysis-toolbar-row.is-secondary > .analysis-toolbar-group {
+    flex-wrap: wrap;
+  }
+
+  .analysis-root .analysis-toolbar .segmented-btn {
+    min-width: 24px;
+    min-height: 24px;
+    padding: 0 3px;
+    font-size: 9.5px;
+    letter-spacing: -0.02em;
+  }
+
+  .analysis-root [data-action='export-png'] span {
+    display: none;
   }
 }

@@ -17,13 +17,18 @@ import {
 import {
   buildTangentWcs,
   computeAperturePhotometry,
+  computeLocalSkyJacobian,
+  computeWcsCompassVectors,
   computeWcsGridLines,
   computeZScale,
   exportDs9Regions,
   formatDecSexagesimal,
   formatRaSexagesimal,
+  invert2x2,
   pixelToSky,
   skyToPixel,
+  transformBox2x2,
+  transformEllipse2x2,
   wcsPixelScaleArcsec,
   type AperturePhotometryResult,
   type Ds9CoordFrame,
@@ -518,6 +523,7 @@ export class Observatory2DInspector {
   private yProfBuf: number[] = [];
   private pvRasterBuf: ReusableRasterBuffer | null = null;
   private pvRasterValuesRef: readonly number[] | Float32Array | null = null;
+  private pvRasterVelRef: readonly number[] | null = null;
   private pvRasterCmapRef: string | null = null;
   private readonly pvCmapLutCache = new WeakMap<object, Map<number, Uint8ClampedArray>>();
   private readonly pvCmapKeyMap = new Map<string, object>();
@@ -959,6 +965,52 @@ export class Observatory2DInspector {
     }
   }
 
+  private clearPvCanvas(): void {
+    const canvas = this.pvCanvas;
+    if (canvas && typeof canvas.getContext === 'function') {
+      const ctx = canvas.getContext('2d');
+      if (ctx && typeof ctx.clearRect === 'function') {
+        ctx.setTransform?.(1, 0, 0, 1, 0, 0);
+        ctx.clearRect(0, 0, canvas.width || 0, canvas.height || 0);
+      }
+    }
+    if (this.pvRasterBuf) {
+      this.pvRasterBuf.cacheKey = '';
+    }
+    this.pvRasterValuesRef = null;
+    this.pvRasterVelRef = null;
+  }
+
+  private hasActiveOrPendingPv(): boolean {
+    return Boolean(
+      this.lastPv !== null ||
+        this.pvAbort !== null ||
+        this.pvRafId != null ||
+        this.pvPanelEl?.classList?.contains('visible'),
+    );
+  }
+
+  private clearPvState(opts?: { hidePanel?: boolean; metaText?: string }): void {
+    this.pvReqSeq = (this.pvReqSeq ?? 0) + 1;
+    this.pvAbort?.abort();
+    this.pvAbort = null;
+    if (this.pvRafId != null && typeof cancelAnimationFrame === 'function') {
+      cancelAnimationFrame(this.pvRafId);
+    }
+    this.pvRafId = null;
+    this.lastPv = null;
+    this.lastPvCubeName = '';
+    this.lastPvUnit = '';
+    this.clearPvCanvas();
+    if (opts?.hidePanel !== false) {
+      this.pvPanelEl?.classList?.remove('visible');
+    }
+    if (opts?.metaText !== undefined && this.pvMetaEl) {
+      this.pvMetaEl.textContent = opts.metaText;
+    }
+    this.opts?.onPvChange?.(null);
+  }
+
   clearRegions(): void {
     this.regions = [];
     this.activeRegionIdx = -1;
@@ -966,9 +1018,7 @@ export class Observatory2DInspector {
     this.polyDraftVerts = [];
     this.clearRegionStats('Select Circle / Box / Annulus / Poly');
     this.lastPhotometry = null;
-    this.lastPv = null;
-    this.pvPanelEl.classList.remove('visible');
-    this.opts.onPvChange?.(null);
+    this.clearPvState({ hidePanel: true });
     this.renderStatsPanel();
     this.opts.onRedraw();
   }
@@ -1002,10 +1052,15 @@ export class Observatory2DInspector {
       }
       if (active.kind === 'slit' && this.opts.enablePvSlit) {
         void this.fetchPvSlice(active);
+      } else if (this.hasActiveOrPendingPv()) {
+        this.clearPvState({ hidePanel: true });
       }
     } else {
       this.clearRegionStats('Select Circle / Box / Annulus / Poly');
       this.lastPhotometry = null;
+      if (this.hasActiveOrPendingPv()) {
+        this.clearPvState({ hidePanel: true });
+      }
       this.renderStatsPanel();
     }
   }
@@ -1422,34 +1477,41 @@ export class Observatory2DInspector {
       lastDecY = b.y;
     }
 
-    // Crisp N / E astronomical compass in top-right corner
-    const compX = x + w - 16;
-    const compY = y + 30;
+    // Crisp N / E astronomical compass derived from full WCS Jacobian in top-right corner
     const arm = 12;
+    const compX = x + w - arm - 14;
+    const compY = y + arm + 16;
+    const compass = computeWcsCompassVectors(
+      wcs,
+      (map.width - 1) * 0.5,
+      (map.height - 1) * 0.5,
+      map.yUp,
+    );
+    const [nxU, nyU] = compass.north;
+    const [exU, eyU] = compass.east;
+
     ctx.fillStyle = isLight ? 'rgba(255, 255, 255, 0.92)' : 'rgba(23, 23, 23, 0.86)';
     ctx.beginPath();
-    ctx.roundRect(compX - arm - 10, compY - arm - 10, arm + 18, arm + 18, 4);
+    ctx.roundRect(compX - arm - 10, compY - arm - 10, 2 * arm + 20, 2 * arm + 20, 4);
     ctx.fill();
 
     ctx.strokeStyle = isLight ? '#171717' : '#ececec';
     ctx.lineWidth = 1.3;
     ctx.beginPath();
-    // North (up)
+    // North vector from WCS Jacobian
     ctx.moveTo(compX, compY);
-    ctx.lineTo(compX, compY - arm);
-    // East (left, IAU standard)
+    ctx.lineTo(compX + nxU * arm, compY + nyU * arm);
+    // East vector from WCS Jacobian
     ctx.moveTo(compX, compY);
-    ctx.lineTo(compX - arm, compY);
+    ctx.lineTo(compX + exU * arm, compY + eyU * arm);
     ctx.stroke();
 
     ctx.fillStyle = isLight ? '#855505' : '#f2cf80';
     ctx.font = `700 8.5px ${UI_MONO}`;
     ctx.textAlign = 'center';
-    ctx.textBaseline = 'bottom';
-    ctx.fillText('N', compX, compY - arm - 1);
-    ctx.textAlign = 'right';
     ctx.textBaseline = 'middle';
-    ctx.fillText('E', compX - arm - 2, compY);
+    ctx.fillText('N', compX + nxU * (arm + 5.5), compY + nyU * (arm + 5.5));
+    ctx.fillText('E', compX + exU * (arm + 5.5), compY + eyU * (arm + 5.5));
 
     // Dual physical + angular Planck18 scalebar in bottom-right corner (never collides with bottom-left kpc scalebar)
     const fovKpc = 2 * halfKpc;
@@ -1889,8 +1951,8 @@ export class Observatory2DInspector {
           <span class="obs2d-card-meta" data-obs2d-prof-meta>Hover map | Press F to freeze</span>
         </div>
         <div class="obs2d-profiler-body">
-          <canvas class="obs2d-spark-canvas" width="200" height="72" data-obs2d-x-spark aria-label="Horizontal X cross-section intensity profile"></canvas>
-          <canvas class="obs2d-spark-canvas" width="200" height="72" data-obs2d-y-spark aria-label="Vertical Y cross-section intensity profile"></canvas>
+          <canvas role="img" class="obs2d-spark-canvas" width="200" height="72" data-obs2d-x-spark aria-label="Horizontal X cross-section intensity profile"></canvas>
+          <canvas role="img" class="obs2d-spark-canvas" width="200" height="72" data-obs2d-y-spark aria-label="Vertical Y cross-section intensity profile"></canvas>
         </div>
       </div>
 
@@ -1908,7 +1970,7 @@ export class Observatory2DInspector {
             <div class="obs2d-kpi-item"><span class="obs2d-kpi-lbl">MAD RMS</span><span class="obs2d-kpi-val">--</span></div>
             <div class="obs2d-kpi-item"><span class="obs2d-kpi-lbl">Peak / SNR</span><span class="obs2d-kpi-val">--</span></div>
           </div>
-          <canvas class="obs2d-hist-canvas" width="200" height="72" data-obs2d-hist aria-label="Region 64-bin intensity histogram"></canvas>
+          <canvas role="img" class="obs2d-hist-canvas" width="200" height="72" data-obs2d-hist aria-label="Region 64-bin intensity histogram"></canvas>
         </div>
       </div>
     `;
@@ -1935,15 +1997,13 @@ export class Observatory2DInspector {
         </div>
       </div>
       <div class="obs2d-pv-canvas-wrap">
-        <canvas class="obs2d-pv-canvas" data-obs2d-pv-canvas aria-label="Position-Velocity slit diagram"></canvas>
+        <canvas role="img" class="obs2d-pv-canvas" data-obs2d-pv-canvas aria-label="Position-Velocity slit diagram"></canvas>
       </div>
     `;
     this.pvCanvas = panel.querySelector('[data-obs2d-pv-canvas]')!;
     this.pvMetaEl = panel.querySelector('[data-obs2d-pv-meta]')!;
     panel.querySelector('[data-obs2d-pv-close]')?.addEventListener('click', () => {
-      this.lastPv = null;
-      panel.classList.remove('visible');
-      this.opts.onPvChange?.(null);
+      this.clearPvState({ hidePanel: true });
     });
     return panel;
   }
@@ -2531,28 +2591,34 @@ export class Observatory2DInspector {
 
   private async fetchPvSlice(slit: Extract<Region2D, { kind: 'slit' }>): Promise<void> {
     const map = this.opts.getActiveMap();
+    if (!map) {
+      this.clearPvState({ hidePanel: true, metaText: 'Draw PV Slit across rotating disk' });
+      return;
+    }
+
+    if (map?.pvSource === 'none') {
+      this.clearPvState({
+        hidePanel: false,
+        metaText:
+          map.pvNoneReason ??
+          'PV diagram unavailable: 2D FITS image has no velocity axis (switch to 3D Sync or IFU Cube)',
+      });
+      this.pvPanelEl?.classList?.add('visible');
+      return;
+    }
+
     const seq = ++this.pvReqSeq;
     this.pvAbort?.abort();
     const controller = new AbortController();
     this.pvAbort = controller;
 
-    if (map?.pvSource === 'none') {
-      this.lastPv = null;
-      this.lastPvCubeName = '';
-      this.lastPvUnit = '';
-      this.pvPanelEl.classList.add('visible');
-      this.pvMetaEl.textContent =
-        map.pvNoneReason ??
-        'PV diagram unavailable: 2D FITS image has no velocity axis (switch to 3D Sync or IFU Cube)';
-      this.opts.onPvChange?.(null);
-      return;
+    this.pvPanelEl?.classList?.add('visible');
+    if (this.pvMetaEl) {
+      this.pvMetaEl.textContent = 'Extracting Position-Velocity slit...';
     }
 
-    this.pvPanelEl.classList.add('visible');
-    this.pvMetaEl.textContent = 'Extracting Position-Velocity slit...';
-
-    const isSnapshot = map?.pvSource === 'snapshot' && Boolean(map.pvSnapshot);
-    const payload = isSnapshot && map?.pvSnapshot
+    const isSnapshot = map.pvSource === 'snapshot' && Boolean(map.pvSnapshot);
+    const payload = isSnapshot && map.pvSnapshot
       ? {
           slit: {
             x0: slit.x0,
@@ -2570,6 +2636,7 @@ export class Observatory2DInspector {
           demo_scale: map.pvSnapshot.demoScale,
           use_demo_if_unloaded: false,
           redshift: map.redshift ?? 0.05,
+          distance_mpc: map.distanceMpc,
         }
       : {
           slit: {
@@ -2579,12 +2646,13 @@ export class Observatory2DInspector {
             y1: slit.y1,
             width_px: slit.width_px,
           },
-          map_width: map?.width,
-          map_height: map?.height,
+          map_width: map.width,
+          map_height: map.height,
           use_demo_if_unloaded: true,
-          redshift: map?.redshift ?? 0.05,
-          ch_min: map?.chMin,
-          ch_max: map?.chMax,
+          redshift: map.redshift ?? 0.05,
+          distance_mpc: map.distanceMpc,
+          ch_min: map.chMin,
+          ch_max: map.chMax,
         };
 
     try {
@@ -2607,21 +2675,37 @@ export class Observatory2DInspector {
       this.lastPv = json.pv;
       this.lastPvCubeName = json.cube_name;
       this.lastPvUnit = json.flux_unit;
-      this.pvMetaEl.textContent = `L = ${json.pv.slit_length_kpc.toFixed(1)} kpc | PA ${json.pv.slit_pa_deg.toFixed(0)}° | w = ${json.pv.width_px.toFixed(0)} px | ${json.elapsed_ms.toFixed(1)} ms`;
+      const wStr = Number.isInteger(json.pv.width_px) ? json.pv.width_px.toFixed(0) : json.pv.width_px.toFixed(2);
+      if (this.pvMetaEl) {
+        this.pvMetaEl.textContent = `L = ${json.pv.slit_length_kpc.toFixed(1)} kpc | PA ${json.pv.slit_pa_deg.toFixed(0)}° | w = ${wStr} px | ${json.elapsed_ms.toFixed(1)} ms`;
+      }
       this.opts.onPvChange?.(json.pv, json.cube_name, json.flux_unit);
-      if (this.pvRafId !== null) {
+      if (this.pvRafId !== null && typeof cancelAnimationFrame === 'function') {
         cancelAnimationFrame(this.pvRafId);
         this.pvRafId = null;
       }
-      this.pvRafId = requestAnimationFrame(() => {
-        this.pvRafId = null;
-        if (this.destroyed) return;
-        this.drawPvDiagram();
-      });
+      if (typeof requestAnimationFrame === 'function') {
+        this.pvRafId = requestAnimationFrame(() => {
+          this.pvRafId = null;
+          if (this.destroyed || seq !== this.pvReqSeq) return;
+          this.drawPvDiagram();
+        });
+      }
     } catch (err) {
       if (controller.signal.aborted || seq !== this.pvReqSeq) return;
       const msg = err instanceof Error ? err.message : String(err);
-      this.pvMetaEl.textContent = `PV error: ${msg}`;
+      this.lastPv = null;
+      this.lastPvCubeName = '';
+      this.lastPvUnit = '';
+      if (this.pvRafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(this.pvRafId);
+      }
+      this.pvRafId = null;
+      this.clearPvCanvas();
+      if (this.pvMetaEl) {
+        this.pvMetaEl.textContent = `PV error: ${msg}`;
+      }
+      this.opts.onPvChange?.(null);
     }
   }
 
@@ -2658,24 +2742,74 @@ export class Observatory2DInspector {
     const plotW = Math.max(30, W - padL - padR);
     const plotH = Math.max(30, H - padT - padB);
 
-    // Rasterize PV 2D array to reusable cached offscreen canvas + ImageData with 256-entry RGB LUT
     if (!isValidImageDataDimensions(pv.n_pos, pv.n_vel)) return;
-    const pvCacheKey = `${pv.n_pos}x${pv.n_vel}|${pv.vmin}|${pv.vmax}|${this.stretch}|${this.contrast}|${this.bias}|${cmapName}`;
+    const nPos = pv.n_pos;
+    const nVel = pv.n_vel;
+
+    // Sort finite velocity channels ascending and determine whether velocity spacing is uniform
+    const velAxis = pv.velocity_kms;
+    const finiteOrder: number[] = [];
+    for (let iv = 0; iv < nVel; iv++) {
+      if (Number.isFinite(velAxis[iv])) {
+        finiteOrder.push(iv);
+      }
+    }
+    if (finiteOrder.length === 0) return;
+    finiteOrder.sort((a, b) => velAxis[a] - velAxis[b]);
+    const vMin = velAxis[finiteOrder[0]];
+    const vMax = velAxis[finiteOrder[finiteOrder.length - 1]];
+    const vSpan = Math.max(vMax - vMin, 1e-6);
+
+    let isUniform = finiteOrder.length === nVel;
+    if (isUniform && nVel > 2) {
+      const avgStep = (vMax - vMin) / (nVel - 1);
+      const tol = Math.max(1e-6, Math.abs(avgStep) * 1e-3);
+      for (let k = 1; k < nVel; k++) {
+        const dv = velAxis[finiteOrder[k]] - velAxis[finiteOrder[k - 1]];
+        if (Math.abs(dv - avgStep) > tol) {
+          isUniform = false;
+          break;
+        }
+      }
+    }
+
+    const desiredNonUniformH = Math.max(nVel, Math.min(512, Math.max(nVel * 4, Math.round(plotH))));
+    const rasterH =
+      nVel === 1
+        ? 1
+        : isUniform
+          ? nVel
+          : typeof document === 'undefined' &&
+              this.pvRasterBuf &&
+              this.pvRasterBuf.width === nPos &&
+              this.pvRasterBuf.height === nVel
+            ? nVel
+            : desiredNonUniformH;
+
+    // Rasterize PV 2D array in physical velocity space onto uniform ascending rows
+    if (!isValidImageDataDimensions(nPos, rasterH)) return;
+    const pvCacheKey = `${nPos}x${rasterH}|${pv.vmin}|${pv.vmax}|${vMin}|${vMax}|${this.stretch}|${this.contrast}|${this.bias}|${cmapName}`;
     const pvCacheHit =
       this.pvRasterBuf !== null &&
       this.pvRasterValuesRef === pv.values &&
+      this.pvRasterVelRef === pv.velocity_kms &&
       this.pvRasterCmapRef === cmapName &&
       this.pvRasterBuf.cacheKey === pvCacheKey;
 
     if (!pvCacheHit) {
-      this.pvRasterBuf = ensureRasterBuffer(this.pvRasterBuf, pv.n_pos, pv.n_vel);
+      this.pvRasterBuf = ensureRasterBuffer(this.pvRasterBuf, nPos, rasterH);
       if (this.pvRasterBuf) {
         const img = this.pvRasterBuf.imageData;
         const data = img.data;
+        const pvLo = Number.isFinite(pv.vmin) ? pv.vmin : 0;
+        const pvHi =
+          Number.isFinite(pv.vmax) && pv.vmax > pvLo
+            ? pv.vmax
+            : pvLo + Math.max(1e-38, Math.abs(pvLo) * 1e-6);
         const sctx = prepareStretchContext(
           pv.values,
-          Math.max(0, pv.vmin),
-          Math.max(pv.vmax, pv.vmin + 1e-6),
+          pvLo,
+          pvHi,
           this.stretch,
           false,
           false,
@@ -2692,14 +2826,36 @@ export class Observatory2DInspector {
           const idx = Math.max(0, Math.min(255, Math.round(t * 255))) * 4;
           return [rgbaTable[idx], rgbaTable[idx + 1], rgbaTable[idx + 2]];
         }, 1);
-        const nPos = pv.n_pos;
-        const nVel = pv.n_vel;
-        for (let iv = 0; iv < nVel; iv++) {
-          // Higher velocity at top of PV diagram
-          const drawRowOff = (nVel - 1 - iv) * nPos;
-          const valRowOff = iv * nPos;
+        const lastIdx = finiteOrder.length - 1;
+        let hiCursor = lastIdx;
+        for (let r = 0; r < rasterH; r++) {
+          // Higher velocity at top of PV diagram (r = 0 -> vMax, r = rasterH - 1 -> vMin)
+          const vTarget = rasterH === 1 ? vMax : vMax - (r / (rasterH - 1)) * vSpan;
+          while (hiCursor > 0 && velAxis[finiteOrder[hiCursor - 1]] >= vTarget) {
+            hiCursor--;
+          }
+          let c0 = finiteOrder[0];
+          let c1 = c0;
+          let alpha = 0;
+          if (vTarget >= velAxis[finiteOrder[lastIdx]]) {
+            c0 = finiteOrder[lastIdx];
+            c1 = c0;
+          } else if (vTarget > velAxis[finiteOrder[0]]) {
+            const loIdx = Math.max(0, hiCursor - 1);
+            c0 = finiteOrder[loIdx];
+            c1 = finiteOrder[hiCursor];
+            const v0 = velAxis[c0];
+            const v1 = velAxis[c1];
+            alpha = v1 > v0 ? Math.max(0, Math.min(1, (vTarget - v0) / (v1 - v0))) : 0;
+          }
+          const drawRowOff = r * nPos;
+          const rowOff0 = c0 * nPos;
+          const rowOff1 = c1 * nPos;
+          const direct = c0 === c1 || alpha === 0;
           for (let ip = 0; ip < nPos; ip++) {
-            const val = pv.values[valRowOff + ip];
+            const val = direct
+              ? pv.values[rowOff0 + ip]
+              : pv.values[rowOff0 + ip] * (1 - alpha) + pv.values[rowOff1 + ip] * alpha;
             const t = evalStretchValue(sctx, val);
             const lutIdx = t <= 0 ? 0 : t >= 1 ? 255 : (t * 255 + 0.5) | 0;
             const l = lutIdx * 3;
@@ -2713,6 +2869,7 @@ export class Observatory2DInspector {
         this.pvRasterBuf.ctx.putImageData(img, 0, 0);
         this.pvRasterBuf.cacheKey = pvCacheKey;
         this.pvRasterValuesRef = pv.values;
+        this.pvRasterVelRef = pv.velocity_kms;
         this.pvRasterCmapRef = cmapName;
       }
     }
@@ -2725,9 +2882,6 @@ export class Observatory2DInspector {
     const xMin = pv.offset_kpc[0] ?? -1;
     const xMax = pv.offset_kpc[pv.offset_kpc.length - 1] ?? 1;
     const xSpan = Math.max(xMax - xMin, 1e-6);
-    const vMin = Math.min(...pv.velocity_kms);
-    const vMax = Math.max(...pv.velocity_kms);
-    const vSpan = Math.max(vMax - vMin, 1e-6);
 
     const xOf = (kpc: number) => padL + ((kpc - xMin) / xSpan) * plotW;
     const yOf = (vel: number) => padT + (1 - (vel - vMin) / vSpan) * plotH;
@@ -2839,9 +2993,15 @@ export class Observatory2DInspector {
     this.exportFitsAbort = exportCtrl;
     try {
       const payloadVals = new Array<number | null>(map.width * map.height);
-      for (let i = 0; i < payloadVals.length; i++) {
-        const v = map.values[i];
-        payloadVals[i] = v !== null && v !== undefined && Number.isFinite(v) ? v : null;
+      for (let iy = 0; iy < map.height; iy++) {
+        const srcRow = map.yUp ? iy : map.height - 1 - iy;
+        const dstBase = iy * map.width;
+        const srcBase = srcRow * map.width;
+        for (let ix = 0; ix < map.width; ix++) {
+          const v = map.values[srcBase + ix];
+          payloadVals[dstBase + ix] =
+            v !== null && v !== undefined && Number.isFinite(v) ? v : null;
+        }
       }
 
       const res = await fetch(`${API_BASE}/api/export/fits-2d`, {
@@ -2907,22 +3067,27 @@ export class Observatory2DInspector {
 
   private toDs9Regions(): Ds9Region[] {
     return this.regions.map((r): Ds9Region => {
+      const meta = {
+        ...(r.label ? { label: r.label } : {}),
+        ...(r.color ? { color: r.color } : {}),
+        ...(r.exclude ? { exclude: true } : {}),
+      };
       if (r.kind === 'circle') {
-        return { kind: 'circle', cx: r.cx - 0.5, cy: r.cy - 0.5, r: r.r };
+        return { kind: 'circle', cx: r.cx - 0.5, cy: r.cy - 0.5, r: r.r, ...meta };
       }
       if (r.kind === 'annulus') {
-        return { kind: 'annulus', cx: r.cx - 0.5, cy: r.cy - 0.5, r_inner: r.r_inner, r_outer: r.r_outer };
+        return { kind: 'annulus', cx: r.cx - 0.5, cy: r.cy - 0.5, r_inner: r.r_inner, r_outer: r.r_outer, ...meta };
       }
       if (r.kind === 'box') {
-        return { kind: 'box', cx: r.cx - 0.5, cy: r.cy - 0.5, width: r.width, height: r.height, angle_deg: r.angle_deg };
+        return { kind: 'box', cx: r.cx - 0.5, cy: r.cy - 0.5, width: r.width, height: r.height, angle_deg: r.angle_deg, ...meta };
       }
       if (r.kind === 'ellipse') {
-        return { kind: 'ellipse', cx: r.cx - 0.5, cy: r.cy - 0.5, rx: r.rx, ry: r.ry, angle_deg: r.angle_deg };
+        return { kind: 'ellipse', cx: r.cx - 0.5, cy: r.cy - 0.5, rx: r.rx, ry: r.ry, angle_deg: r.angle_deg, ...meta };
       }
       if (r.kind === 'polygon') {
-        return { kind: 'polygon', vertices: r.vertices.map(([vx, vy]) => [vx - 0.5, vy - 0.5]) };
+        return { kind: 'polygon', vertices: r.vertices.map(([vx, vy]) => [vx - 0.5, vy - 0.5]), ...meta };
       }
-      return { kind: 'slit', x0: r.x0 - 0.5, y0: r.y0 - 0.5, x1: r.x1 - 0.5, y1: r.y1 - 0.5, width_px: r.width_px };
+      return { kind: 'slit', x0: r.x0 - 0.5, y0: r.y0 - 0.5, x1: r.x1 - 0.5, y1: r.y1 - 0.5, width_px: r.width_px, ...meta };
     });
   }
 
@@ -3008,8 +3173,19 @@ export class Observatory2DInspector {
     return arcsec / arcsecPerPx;
   }
 
+  private ds9ItemLengthToArcsec(
+    value: number,
+    unit: Ds9LengthUnit | undefined,
+    frame: Ds9RegionFrame,
+  ): number | null {
+    const resolvedUnit = unit ?? (frame === 'fk5' || frame === 'icrs' ? 'deg' : 'px');
+    if (resolvedUnit === 'px') return null;
+    return resolvedUnit === 'arcsec' ? value : resolvedUnit === 'arcmin' ? value * 60 : value * 3600;
+  }
+
   private fromDs9RegionItem(item: Ds9RegionItem, wcs?: WcsParams): Region2D | null {
     const frame: Ds9RegionFrame = item.frame ?? 'image';
+    const isSky = frame === 'fk5' || frame === 'icrs';
     const meta: Region2DMeta = {
       ...(item.text ? { label: item.text } : {}),
       ...(item.color ? { color: item.color } : {}),
@@ -3018,8 +3194,29 @@ export class Observatory2DInspector {
 
     if (item.shape === 'circle') {
       const pt = this.ds9ItemCoordToRegionPx(item.x, item.y, frame, wcs);
+      if (!pt) return null;
+      const rArcsec = this.ds9ItemLengthToArcsec(item.radius, item.unit, frame);
+      if (isSky && wcs && rArcsec !== null) {
+        if (rArcsec <= 0) return null;
+        const jac = computeLocalSkyJacobian(wcs, pt[0] - 0.5, pt[1] - 0.5);
+        const inv = jac ? invert2x2(jac) : null;
+        if (!inv) return null;
+        const t = transformEllipse2x2(inv, rArcsec, rArcsec, 0);
+        if (t.isCircular) {
+          return { kind: 'circle', cx: pt[0], cy: pt[1], r: 0.5 * (t.rx + t.ry), ...meta };
+        }
+        return {
+          kind: 'ellipse',
+          cx: pt[0],
+          cy: pt[1],
+          rx: t.rx,
+          ry: t.ry,
+          angle_deg: t.angleDeg,
+          ...meta,
+        };
+      }
       const r = this.ds9ItemLengthToPx(item.radius, item.unit, frame, wcs);
-      if (!pt || r === null || r <= 0) return null;
+      if (r === null || r <= 0) return null;
       return { kind: 'circle', cx: pt[0], cy: pt[1], r, ...meta };
     }
     if (item.shape === 'annulus') {
@@ -3031,16 +3228,68 @@ export class Observatory2DInspector {
     }
     if (item.shape === 'box') {
       const pt = this.ds9ItemCoordToRegionPx(item.x, item.y, frame, wcs);
+      if (!pt) return null;
+      const wArcsec = this.ds9ItemLengthToArcsec(item.width, item.unit, frame);
+      const hArcsec = this.ds9ItemLengthToArcsec(item.height, item.unit, frame);
+      if (isSky && wcs && wArcsec !== null && hArcsec !== null) {
+        if (wArcsec <= 0 || hArcsec <= 0) return null;
+        const jac = computeLocalSkyJacobian(wcs, pt[0] - 0.5, pt[1] - 0.5);
+        const inv = jac ? invert2x2(jac) : null;
+        if (!inv) return null;
+        const t = transformBox2x2(inv, wArcsec, hArcsec, item.angleDeg);
+        if (t.isBox) {
+          return {
+            kind: 'box',
+            cx: pt[0],
+            cy: pt[1],
+            width: t.width,
+            height: t.height,
+            angle_deg: t.angleDeg,
+            ...meta,
+          };
+        }
+        const [ux, uy] = t.u;
+        const [vx, vy] = t.v;
+        return {
+          kind: 'polygon',
+          vertices: [
+            [pt[0] - ux - vx, pt[1] - uy - vy],
+            [pt[0] + ux - vx, pt[1] + uy - vy],
+            [pt[0] + ux + vx, pt[1] + uy + vy],
+            [pt[0] - ux + vx, pt[1] - uy + vy],
+          ],
+          ...meta,
+        };
+      }
       const w = this.ds9ItemLengthToPx(item.width, item.unit, frame, wcs);
       const h = this.ds9ItemLengthToPx(item.height, item.unit, frame, wcs);
-      if (!pt || w === null || h === null || w <= 0 || h <= 0) return null;
+      if (w === null || h === null || w <= 0 || h <= 0) return null;
       return { kind: 'box', cx: pt[0], cy: pt[1], width: w, height: h, angle_deg: item.angleDeg, ...meta };
     }
     if (item.shape === 'ellipse') {
       const pt = this.ds9ItemCoordToRegionPx(item.x, item.y, frame, wcs);
+      if (!pt) return null;
+      const rxArcsec = this.ds9ItemLengthToArcsec(item.rx, item.unit, frame);
+      const ryArcsec = this.ds9ItemLengthToArcsec(item.ry, item.unit, frame);
+      if (isSky && wcs && rxArcsec !== null && ryArcsec !== null) {
+        if (rxArcsec <= 0 || ryArcsec <= 0) return null;
+        const jac = computeLocalSkyJacobian(wcs, pt[0] - 0.5, pt[1] - 0.5);
+        const inv = jac ? invert2x2(jac) : null;
+        if (!inv) return null;
+        const t = transformEllipse2x2(inv, rxArcsec, ryArcsec, item.angleDeg);
+        return {
+          kind: 'ellipse',
+          cx: pt[0],
+          cy: pt[1],
+          rx: t.rx,
+          ry: t.ry,
+          angle_deg: t.angleDeg,
+          ...meta,
+        };
+      }
       const rx = this.ds9ItemLengthToPx(item.rx, item.unit, frame, wcs);
       const ry = this.ds9ItemLengthToPx(item.ry, item.unit, frame, wcs);
-      if (!pt || rx === null || ry === null || rx <= 0 || ry <= 0) return null;
+      if (rx === null || ry === null || rx <= 0 || ry <= 0) return null;
       return { kind: 'ellipse', cx: pt[0], cy: pt[1], rx, ry, angle_deg: item.angleDeg, ...meta };
     }
     if (item.shape === 'polygon') {
@@ -3170,6 +3419,8 @@ export class Observatory2DInspector {
     }
     if (active && active.kind === 'slit' && this.opts.enablePvSlit) {
       void this.fetchPvSlice(active);
+    } else if (this.hasActiveOrPendingPv()) {
+      this.clearPvState({ hidePanel: true });
     }
     if (opts?.notify !== false) {
       this.opts.onNotify?.('Imported DS9 .reg regions', `${imported.length} region(s) (${resolvedFrame})`);

@@ -755,14 +755,14 @@ export class LocalDataBrowserModal {
     void this.browseDirectory(openOpts?.initialDir);
   }
 
-  public close(): void {
+  public close(opts?: { silent?: boolean }): void {
     if (!this.isOpenFlag) return;
     this.isOpenFlag = false;
     this.fetchAbort?.abort();
     this.fetchAbort = null;
     this.el.classList.remove('open');
     this.el.setAttribute('aria-hidden', 'true');
-    this.focusTrap.deactivate();
+    this.focusTrap.deactivate({ restoreFocus: !opts?.silent });
     document.removeEventListener('keydown', this.onKeyDown, true);
   }
 

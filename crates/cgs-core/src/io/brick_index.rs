@@ -14,10 +14,19 @@ use std::path::Path;
 
 /// Binary magic header for `.cgs-idx` spatial brick sidecar files.
 pub const CGS_IDX_MAGIC: &[u8; 4] = b"CGSI";
-/// Binary format version for `.cgs-idx` sidecars.
-pub const CGS_IDX_VERSION: u32 = 1;
+/// Legacy binary format version (no shard fingerprint table).
+pub const CGS_IDX_VERSION_V1: u32 = 1;
+/// Binary format version for `.cgs-idx` sidecars (includes shard size/mtime fingerprints).
+pub const CGS_IDX_VERSION: u32 = 2;
 /// Maximum quantized integer coordinate per axis for 63-bit Morton encoding (`2^21 - 1`).
 pub const MORTON3_MAX_COORD: u32 = (1 << 21) - 1;
+
+/// Per-shard file metadata fingerprint stored in `.cgs-idx` v2 for staleness detection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShardFingerprint {
+    pub size_bytes: u64,
+    pub mtime_ns: u64,
+}
 
 #[inline]
 fn split_by_3(a: u32) -> u64 {
@@ -146,6 +155,10 @@ pub struct BrickDirectory {
     pub total_cells: u64,
     pub shard_count: u32,
     pub bricks: Vec<SpatialBrick>,
+    /// Optional per-shard `(size_bytes, mtime_ns)` fingerprints (`.cgs-idx` v2) used to detect
+    /// modified or replaced snapshot shards before trusting cached brick offsets.
+    #[serde(default)]
+    pub shard_fingerprints: Vec<ShardFingerprint>,
 }
 
 impl BrickDirectory {
@@ -167,7 +180,72 @@ impl BrickDirectory {
             total_cells,
             shard_count,
             bricks,
+            shard_fingerprints: Vec::new(),
         }
+    }
+
+    /// Attach per-shard `(size_bytes, mtime_ns)` fingerprints for staleness validation.
+    pub fn with_shard_fingerprints(mut self, fingerprints: Vec<ShardFingerprint>) -> Self {
+        self.shard_fingerprints = fingerprints;
+        self
+    }
+
+    /// Validate structural and geometric invariants of this brick directory.
+    pub fn validate(&self) -> Result<(), IoError> {
+        for axis in 0..3 {
+            let lo = self.domain_min[axis];
+            let hi = self.domain_max[axis];
+            if !lo.is_finite() || !hi.is_finite() {
+                return Err(IoError::InvalidIndex(format!(
+                    "non-finite domain bounds on axis {axis}: [{lo}, {hi}]"
+                )));
+            }
+            if lo > hi {
+                return Err(IoError::InvalidIndex(format!(
+                    "inverted domain bounds on axis {axis}: {lo} > {hi}"
+                )));
+            }
+        }
+        if !self.shard_fingerprints.is_empty()
+            && self.shard_fingerprints.len() != self.shard_count as usize
+        {
+            return Err(IoError::InvalidIndex(format!(
+                "shard_fingerprints length {} does not match shard_count {}",
+                self.shard_fingerprints.len(),
+                self.shard_count
+            )));
+        }
+        let mut cell_sum = 0u64;
+        for (idx, b) in self.bricks.iter().enumerate() {
+            if b.shard_idx >= self.shard_count {
+                return Err(IoError::InvalidIndex(format!(
+                    "brick {idx} shard_idx {} out of range (shard_count={})",
+                    b.shard_idx, self.shard_count
+                )));
+            }
+            for axis in 0..3 {
+                let lo = b.bbox_min[axis];
+                let hi = b.bbox_max[axis];
+                if !lo.is_finite() || !hi.is_finite() {
+                    return Err(IoError::InvalidIndex(format!(
+                        "brick {idx} has non-finite bbox on axis {axis}: [{lo}, {hi}]"
+                    )));
+                }
+                if lo > hi {
+                    return Err(IoError::InvalidIndex(format!(
+                        "brick {idx} has inverted bbox on axis {axis}: {lo} > {hi}"
+                    )));
+                }
+            }
+            cell_sum = cell_sum.saturating_add(b.cell_count as u64);
+        }
+        if cell_sum != self.total_cells {
+            return Err(IoError::InvalidIndex(format!(
+                "total_cells header ({}) disagrees with sum of brick cell_counts ({cell_sum})",
+                self.total_cells
+            )));
+        }
+        Ok(())
     }
 
     /// Number of indexed spatial bricks.
@@ -266,12 +344,100 @@ impl BrickDirectory {
         (shard_ids, hits)
     }
 
+    /// Return all spatial bricks overlapping an axis-aligned box `[xmin, ymin, zmin, xmax, ymax, zmax]`,
+    /// handling periodic wrapping when `box_size` is `Some(L)` with `L > 0` (including wrapped
+    /// intervals where `min > max`).
+    pub fn query_frustum_aabb_periodic(
+        &self,
+        bbox: [f64; 6],
+        box_size: Option<f64>,
+    ) -> Vec<&SpatialBrick> {
+        if !bbox.iter().all(|v| v.is_finite()) {
+            return Vec::new();
+        }
+        let periodic = box_size.filter(|l| l.is_finite() && *l > 0.0);
+        let Some(l) = periodic else {
+            if bbox[0] > bbox[3] || bbox[1] > bbox[4] || bbox[2] > bbox[5] {
+                return Vec::new();
+            }
+            return self.query_frustum_aabb(
+                [bbox[0] as f32, bbox[1] as f32, bbox[2] as f32],
+                [bbox[3] as f32, bbox[4] as f32, bbox[5] as f32],
+            );
+        };
+
+        let axis_overlaps = |b_lo: f64, b_hi: f64, q_lo: f64, q_hi: f64| -> bool {
+            let span = if q_lo <= q_hi {
+                q_hi - q_lo
+            } else {
+                (q_hi - q_lo).rem_euclid(l)
+            };
+            if span >= l {
+                return true;
+            }
+            let lo_w = q_lo.rem_euclid(l);
+            let hi_w = lo_w + span;
+            let b_lo_w = b_lo.rem_euclid(l);
+            let b_span = (b_hi - b_lo).max(0.0);
+            if b_span >= l {
+                return true;
+            }
+            let b_hi_w = b_lo_w + b_span;
+            for shift in [-l, 0.0, l] {
+                if b_lo_w <= hi_w + shift && b_hi_w >= lo_w + shift {
+                    return true;
+                }
+            }
+            false
+        };
+
+        self.bricks
+            .iter()
+            .filter(|b| {
+                (0..3).all(|axis| {
+                    axis_overlaps(
+                        b.bbox_min[axis] as f64,
+                        b.bbox_max[axis] as f64,
+                        bbox[axis],
+                        bbox[axis + 3],
+                    )
+                })
+            })
+            .collect()
+    }
+
+    /// Query matching bricks and sorted unique shard indices intersecting a bounding box
+    /// `[xmin, ymin, zmin, xmax, ymax, zmax]` with optional periodic `box_size_kpc`.
+    pub fn query_shards_for_bbox(
+        &self,
+        bbox: [f64; 6],
+        box_size_kpc: Option<f64>,
+    ) -> (Vec<u32>, Vec<SpatialBrick>) {
+        let hits: Vec<SpatialBrick> = self
+            .query_frustum_aabb_periodic(bbox, box_size_kpc)
+            .into_iter()
+            .copied()
+            .collect();
+        let mut shard_ids: Vec<u32> = hits.iter().map(|b| b.shard_idx).collect();
+        shard_ids.sort_unstable();
+        shard_ids.dedup();
+        (shard_ids, hits)
+    }
+
     /// Serialize this brick directory into the compact little-endian `.cgs-idx` binary format.
     pub fn to_bytes(&self) -> Result<Vec<u8>, IoError> {
         let brick_count = u32::try_from(self.bricks.len()).map_err(|_| {
             IoError::InvalidIndex("brick count exceeds u32::MAX for .cgs-idx format".into())
         })?;
-        let mut buf = Vec::with_capacity(48 + self.bricks.len() * 48);
+        let fp_count = u32::try_from(self.shard_fingerprints.len()).map_err(|_| {
+            IoError::InvalidIndex("shard fingerprint count exceeds u32::MAX".into())
+        })?;
+        let extra = if self.version >= CGS_IDX_VERSION {
+            4 + self.shard_fingerprints.len() * 16
+        } else {
+            0
+        };
+        let mut buf = Vec::with_capacity(48 + self.bricks.len() * 48 + extra);
 
         buf.write_all(CGS_IDX_MAGIC)?;
         buf.write_u32::<LittleEndian>(self.version)?;
@@ -295,6 +461,14 @@ impl BrickDirectory {
             }
             for &v in &b.bbox_max {
                 buf.write_f32::<LittleEndian>(v)?;
+            }
+        }
+
+        if self.version >= CGS_IDX_VERSION {
+            buf.write_u32::<LittleEndian>(fp_count)?;
+            for fp in &self.shard_fingerprints {
+                buf.write_u64::<LittleEndian>(fp.size_bytes)?;
+                buf.write_u64::<LittleEndian>(fp.mtime_ns)?;
             }
         }
 
@@ -337,9 +511,9 @@ impl BrickDirectory {
         }
 
         let version = reader.read_u32::<LittleEndian>()?;
-        if version != CGS_IDX_VERSION {
+        if version != CGS_IDX_VERSION_V1 && version != CGS_IDX_VERSION {
             return Err(IoError::InvalidIndex(format!(
-                "unsupported .cgs-idx version {version} (expected {CGS_IDX_VERSION})"
+                "unsupported .cgs-idx version {version} (expected {CGS_IDX_VERSION_V1} or {CGS_IDX_VERSION})"
             )));
         }
 
@@ -387,14 +561,38 @@ impl BrickDirectory {
             });
         }
 
-        Ok(Self {
+        let shard_fingerprints = if version >= CGS_IDX_VERSION {
+            let fp_count = reader.read_u32::<LittleEndian>()? as usize;
+            if fp_count != 0 && fp_count != shard_count as usize {
+                return Err(IoError::InvalidIndex(format!(
+                    "shard_fingerprints count {fp_count} does not match shard_count {shard_count}"
+                )));
+            }
+            let mut fps = Vec::with_capacity(fp_count.min(4096));
+            for _ in 0..fp_count {
+                let size_bytes = reader.read_u64::<LittleEndian>()?;
+                let mtime_ns = reader.read_u64::<LittleEndian>()?;
+                fps.push(ShardFingerprint {
+                    size_bytes,
+                    mtime_ns,
+                });
+            }
+            fps
+        } else {
+            Vec::new()
+        };
+
+        let dir = Self {
             version,
             domain_min,
             domain_max,
             total_cells,
             shard_count,
             bricks,
-        })
+            shard_fingerprints,
+        };
+        dir.validate()?;
+        Ok(dir)
     }
 }
 
@@ -560,5 +758,102 @@ mod tests {
         let truncated = make_header(1_000_000);
         let err = BrickDirectory::from_bytes(&truncated).unwrap_err();
         assert!(matches!(err, IoError::Io(_)), "got {err:?}");
+    }
+
+    #[test]
+    fn test_brick_directory_rejects_corrupt_bounds_and_shard_idx() {
+        let valid_brick = SpatialBrick {
+            key: 0,
+            shard_idx: 0,
+            cell_offset: 0,
+            cell_count: 100,
+            bbox_min: [0.0, 0.0, 0.0],
+            bbox_max: [10.0, 10.0, 10.0],
+        };
+
+        // NaN domain
+        let mut dir = BrickDirectory::new([f32::NAN, 0.0, 0.0], [10.0; 3], 1, vec![valid_brick]);
+        let bytes = dir.to_bytes().unwrap();
+        assert!(matches!(BrickDirectory::from_bytes(&bytes), Err(IoError::InvalidIndex(_))));
+
+        // Inverted domain
+        dir = BrickDirectory::new([20.0, 0.0, 0.0], [10.0, 10.0, 10.0], 1, vec![valid_brick]);
+        let bytes = dir.to_bytes().unwrap();
+        assert!(matches!(BrickDirectory::from_bytes(&bytes), Err(IoError::InvalidIndex(_))));
+
+        // Inverted brick bbox
+        let mut bad_brick = valid_brick;
+        bad_brick.bbox_min = [5.0, 0.0, 0.0];
+        bad_brick.bbox_max = [2.0, 10.0, 10.0];
+        dir = BrickDirectory::new([0.0; 3], [10.0; 3], 1, vec![bad_brick]);
+        let bytes = dir.to_bytes().unwrap();
+        assert!(matches!(BrickDirectory::from_bytes(&bytes), Err(IoError::InvalidIndex(_))));
+
+        // Non-finite brick bbox
+        bad_brick = valid_brick;
+        bad_brick.bbox_max[1] = f32::INFINITY;
+        dir = BrickDirectory::new([0.0; 3], [10.0; 3], 1, vec![bad_brick]);
+        let bytes = dir.to_bytes().unwrap();
+        assert!(matches!(BrickDirectory::from_bytes(&bytes), Err(IoError::InvalidIndex(_))));
+
+        // Out-of-range shard_idx
+        bad_brick = valid_brick;
+        bad_brick.shard_idx = 2;
+        dir = BrickDirectory::new([0.0; 3], [10.0; 3], 2, vec![bad_brick]);
+        let bytes = dir.to_bytes().unwrap();
+        assert!(matches!(BrickDirectory::from_bytes(&bytes), Err(IoError::InvalidIndex(_))));
+
+        // Valid v2 with shard fingerprints roundtrips cleanly
+        let ok = BrickDirectory::new([0.0; 3], [10.0; 3], 1, vec![valid_brick])
+            .with_shard_fingerprints(vec![ShardFingerprint {
+                size_bytes: 4096,
+                mtime_ns: 1_700_000_000_000_000_000,
+            }]);
+        let bytes = ok.to_bytes().unwrap();
+        let decoded = BrickDirectory::from_bytes(&bytes).unwrap();
+        assert_eq!(decoded, ok);
+    }
+
+    #[test]
+    fn test_brick_directory_periodic_wrapped_bbox_query() {
+        let dmin = [0.0, 0.0, 0.0];
+        let dmax = [100.0, 100.0, 100.0];
+        let bricks = vec![
+            SpatialBrick {
+                key: morton3_from_pos([2.0, 50.0, 50.0], dmin, dmax),
+                shard_idx: 0,
+                cell_offset: 0,
+                cell_count: 10,
+                bbox_min: [0.0, 40.0, 40.0],
+                bbox_max: [6.0, 60.0, 60.0],
+            },
+            SpatialBrick {
+                key: morton3_from_pos([50.0, 50.0, 50.0], dmin, dmax),
+                shard_idx: 1,
+                cell_offset: 0,
+                cell_count: 10,
+                bbox_min: [40.0, 40.0, 40.0],
+                bbox_max: [60.0, 60.0, 60.0],
+            },
+            SpatialBrick {
+                key: morton3_from_pos([98.0, 50.0, 50.0], dmin, dmax),
+                shard_idx: 2,
+                cell_offset: 0,
+                cell_count: 10,
+                bbox_min: [94.0, 40.0, 40.0],
+                bbox_max: [100.0, 60.0, 60.0],
+            },
+        ];
+        let dir = BrickDirectory::new(dmin, dmax, 3, bricks);
+
+        // Wrapped periodic bbox [95, 0, 0, 5, 100, 100] with L=100 hits shards 0 and 2, skips shard 1
+        let (shards, hits) = dir.query_shards_for_bbox([95.0, 0.0, 0.0, 5.0, 100.0, 100.0], Some(100.0));
+        assert_eq!(shards, vec![0, 2]);
+        assert_eq!(hits.len(), 2);
+
+        // Non-periodic inverted bbox returns empty
+        let (np_shards, np_hits) = dir.query_shards_for_bbox([95.0, 0.0, 0.0, 5.0, 100.0, 100.0], None);
+        assert!(np_shards.is_empty());
+        assert!(np_hits.is_empty());
     }
 }

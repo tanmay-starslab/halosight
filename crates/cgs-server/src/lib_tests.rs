@@ -3338,6 +3338,193 @@ use std::io::Read;
         assert_eq!(raw.len(), 24 * 24 * 4);
     }
 
+    #[tokio::test]
+    async fn test_api_local_viz_superres_client_abort_cancels_worker() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-superres-abort-{}",
+            std::process::id()
+        ));
+        let state = AppState::new("ui/dist", &tmp_cache);
+        let snap = GasSnapshot::generate_synthetic_cgm(512, 7777);
+        let _ = state.load_snapshot_blocking(snap, "abort-test-cgm".to_string());
+
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let done = Arc::new(tokio::sync::Notify::new());
+        let render_reached = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (tx, rx) = std::sync::mpsc::channel();
+        *state.superres_test_gate.lock().unwrap() = Some(routes_volume::SuperresTestGate {
+            entered_before_render: Arc::clone(&entered),
+            release_rx: std::sync::Mutex::new(Some(rx)),
+            worker_done: Arc::clone(&done),
+            render_reached: Arc::clone(&render_reached),
+        });
+
+        let app = build_router(state.clone());
+        let req_handle = tokio::spawn(async move {
+            let _ = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/local-viz/superres")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "eye_kpc": [0.0, 0.0, 260.0],
+                                "target_kpc": [0.0, 0.0, 0.0],
+                                "width": 64,
+                                "height": 64,
+                                "stride": 1,
+                                "field": "nH",
+                                "client_id": "tab-abort"
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await;
+        });
+
+        // Wait until the blocking worker is parked right before render_voronoi_frame.
+        entered.notified().await;
+        // Abort the HTTP handler future (simulating client TCP disconnect / fetch abort).
+        req_handle.abort();
+        let _ = req_handle.await;
+        // Release the worker and verify it sees the CancelSuperresOnDrop token and exits without rendering.
+        let _ = tx.send(());
+        tokio::time::timeout(Duration::from_secs(5), done.notified())
+            .await
+            .expect("aborted superres worker must exit promptly");
+        assert!(
+            !render_reached.load(Ordering::SeqCst),
+            "client-aborted superres worker must cancel before rendering"
+        );
+    }
+
+    #[tokio::test]
+    async fn test_api_local_viz_superres_validation_400_412_and_cache_invalidation() {
+        let tmp_cache = std::env::temp_dir().join(format!(
+            "cgs-server-superres-valid-{}",
+            std::process::id()
+        ));
+        let state = AppState::new("ui/dist", &tmp_cache);
+        let app = build_router(state.clone());
+
+        let seq0 = state.current_superres_seq();
+        // 1. Invalid half_extent_kpc <= 0 returns 400 and does NOT advance superres_seq.
+        let resp_bad_ext = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/local-viz/superres")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "half_extent_kpc": -5.0,
+                            "demo_voronoi": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_bad_ext.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(state.current_superres_seq(), seq0);
+
+        // 2. width == 0 returns 400 and does NOT advance superres_seq.
+        let resp_bad_w = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/local-viz/superres")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "width": 0,
+                            "demo_voronoi": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_bad_w.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(state.current_superres_seq(), seq0);
+
+        // 3. Unloaded snapshot (412) does NOT advance superres_seq.
+        let resp_412 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/local-viz/superres")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "width": 32,
+                            "height": 32,
+                            "stride": 2,
+                            "field": "nH"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_412.status(), StatusCode::PRECONDITION_FAILED);
+        assert_eq!(state.current_superres_seq(), seq0);
+
+        // 4. Load snapshot, run a superres request to populate voronoi_index_cache,
+        //    verify newer seq in cache is preserved, and verify snapshot replacement clears cache.
+        let snap1 = GasSnapshot::generate_synthetic_cgm(256, 1001);
+        let _ = state.load_snapshot_blocking(snap1, "snap-1".to_string());
+        let resp_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/local-viz/superres")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "eye_kpc": [0.0, 0.0, 260.0],
+                            "target_kpc": [0.0, 0.0, 0.0],
+                            "width": 32,
+                            "height": 32,
+                            "stride": 2,
+                            "field": "Bmag",
+                            "client_id": "tab-a"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_ok.status(), StatusCode::OK);
+        assert!(
+            state.voronoi_index_cache.read().unwrap().is_some(),
+            "voronoi_index_cache should be populated for local snapshot"
+        );
+
+        // Per-client stream isolation: tab-a and tab-b get independent tokens.
+        let tok_a = state.superres_stream_token("tab-a:local");
+        let tok_b = state.superres_stream_token("tab-b:local");
+        assert!(!Arc::ptr_eq(&tok_a, &tok_b));
+
+        // Replacing the snapshot must clear voronoi_index_cache.
+        let snap2 = GasSnapshot::generate_synthetic_cgm(256, 2002);
+        let _ = state.load_snapshot_blocking(snap2, "snap-2".to_string());
+        assert!(
+            state.voronoi_index_cache.read().unwrap().is_none(),
+            "replacing snapshot must clear voronoi_index_cache"
+        );
+    }
+
     fn build_test_fits_cube_3d(
         nx: usize,
         ny: usize,
@@ -3842,6 +4029,7 @@ use std::io::Read;
             ("eagle", SimCodeKind::Eagle),
             ("swift", SimCodeKind::Swift),
             ("ramses", SimCodeKind::RamsesAmr),
+            ("gadget4", SimCodeKind::Gadget4),
         ] {
             let h5_path = tmp_dir.join(format!("{flavor}.hdf5"));
             let status = std::process::Command::new(&python)
@@ -3872,6 +4060,134 @@ use std::io::Read;
             let parsed: SimulationInspectResponse = serde_json::from_slice(&body).unwrap();
             assert_eq!(parsed.manifest.sim_code, want, "flavor {flavor}");
         }
+
+        // EnzoGrid /api/simulation/inspect: cosmological, non-cosmological, and standalone Grid HDF5
+        let enzo_cosmo_dir = tmp_dir.join("DD0046");
+        std::fs::create_dir_all(&enzo_cosmo_dir).unwrap();
+        std::fs::write(
+            enzo_cosmo_dir.join("DD0046"),
+            "ComovingCoordinates = 1\n\
+             CosmologyCurrentRedshift = 1.0 # z=1\n\
+             CosmologyHubbleConstantNow = 0.7 // little h\n\
+             CosmologyComovingBoxSize = 14.0\n\
+             TopGridDimensions = 64 64 64 # root grid\n\
+             InitialTime = 5.5\n\
+             InitialCycleNumber = 42\n",
+        )
+        .unwrap();
+        std::fs::write(enzo_cosmo_dir.join("DD0046.hierarchy"), "Grid = 1\n").unwrap();
+        let req_cosmo = serde_json::json!({ "path": enzo_cosmo_dir.to_string_lossy() });
+        let resp_cosmo = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/simulation/inspect")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(req_cosmo.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_cosmo.status(), StatusCode::OK);
+        let parsed_cosmo: SimulationInspectResponse = serde_json::from_slice(
+            &resp_cosmo.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(parsed_cosmo.manifest.sim_code, SimCodeKind::EnzoGrid);
+        assert_eq!(parsed_cosmo.manifest.redshift, Some(1.0));
+        assert_eq!(parsed_cosmo.hubble, Some(0.7));
+        assert_eq!(parsed_cosmo.root_grid_size, Some([64, 64, 64]));
+        assert_eq!(parsed_cosmo.cycle, Some(42));
+        let bx_cosmo = parsed_cosmo.manifest.box_size_kpc.expect("cosmological enzo box_size_kpc");
+        assert!((bx_cosmo - 10_000.0).abs() < 1e-6, "got {bx_cosmo}");
+        assert!(parsed_cosmo.warnings.is_empty(), "{:?}", parsed_cosmo.warnings);
+
+        let enzo_noncosmo_dir = tmp_dir.join("DD0002");
+        std::fs::create_dir_all(&enzo_noncosmo_dir).unwrap();
+        let len_cm = 80.0 * cgs_core::universal_import::KPC_CM;
+        std::fs::write(
+            enzo_noncosmo_dir.join("DD0002"),
+            format!(
+                "ComovingCoordinates = 0 # isolated box\n\
+                 CosmologyComovingBoxSize = 999.0 # stale value must be ignored\n\
+                 LengthUnits = {len_cm:.12e} // 80 kpc\n\
+                 DomainLeftEdge = -0.5 -0.5 -0.5\n\
+                 DomainRightEdge = 0.5 0.5 0.5\n\
+                 TopGridDimensions = 16 16 16\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(enzo_noncosmo_dir.join("DD0002.hierarchy"), "Grid = 1\n").unwrap();
+        let req_noncosmo = serde_json::json!({ "path": enzo_noncosmo_dir.to_string_lossy() });
+        let resp_noncosmo = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/simulation/inspect")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(req_noncosmo.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_noncosmo.status(), StatusCode::OK);
+        let parsed_noncosmo: SimulationInspectResponse = serde_json::from_slice(
+            &resp_noncosmo.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(parsed_noncosmo.manifest.sim_code, SimCodeKind::EnzoGrid);
+        assert_eq!(parsed_noncosmo.manifest.redshift, None);
+        assert_eq!(parsed_noncosmo.hubble, None);
+        let bx_nc = parsed_noncosmo
+            .manifest
+            .box_size_kpc
+            .expect("non-cosmological enzo box_size_kpc from LengthUnits");
+        assert!((bx_nc - 80.0).abs() < 1e-6, "got {bx_nc}");
+        assert!(parsed_noncosmo.warnings.is_empty(), "{:?}", parsed_noncosmo.warnings);
+
+        let enzo_grid_h5 = tmp_dir.join("enzo_grid_only.hdf5");
+        let enzo_h5_script = r#"
+import sys, h5py, numpy as np
+with h5py.File(sys.argv[1], "w") as f:
+    g = f.create_group("Grid00000001")
+    g.create_dataset("Density", data=np.ones((8, 8, 8), dtype="<f8"))
+    g.create_dataset("Temperature", data=np.full((8, 8, 8), 1e5, dtype="<f8"))
+"#;
+        let st_eh5 = std::process::Command::new(&python)
+            .args(["-c", enzo_h5_script, enzo_grid_h5.to_str().unwrap()])
+            .status()
+            .expect("create standalone Enzo grid hdf5");
+        assert!(st_eh5.success());
+        let req_eh5 = serde_json::json!({ "path": enzo_grid_h5.to_string_lossy() });
+        let resp_eh5 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/simulation/inspect")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(req_eh5.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_eh5.status(), StatusCode::OK);
+        let parsed_eh5: SimulationInspectResponse = serde_json::from_slice(
+            &resp_eh5.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(parsed_eh5.manifest.sim_code, SimCodeKind::EnzoGrid);
+        assert_eq!(parsed_eh5.manifest.part_types.gas, 512);
+        assert_eq!(parsed_eh5.manifest.box_size_kpc, None);
+        assert_eq!(parsed_eh5.manifest.redshift, None);
+        assert_eq!(parsed_eh5.hubble, None);
+        assert!(
+            parsed_eh5.warnings.is_empty(),
+            "standalone Enzo Grid HDF5 must not emit Gadget/PartType0 warnings: {:?}",
+            parsed_eh5.warnings
+        );
 
         // Slimmed cutouts use TNG GFM_* field names; inspect must detect FIRE-2/SIMBA from
         // CutoutInfo.Selection["source"] and Header SimulationName, without matching "campfire".
@@ -4641,7 +4957,7 @@ with h5py.File(path, "w") as f:
             serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
         assert_eq!(data.model, "c23-fg20");
         assert!(data.provenance.contains("c23.01"));
-        assert_eq!(data.lines.len(), 10);
+        assert_eq!(data.lines.len(), 12);
 
         let bad_resp = app
             .oneshot(
@@ -4923,6 +5239,7 @@ with h5py.File(path, "w") as f:
         assert!(resp_m.headers().get("x-cgs-z2").is_some());
 
         let resp_g = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .uri("/api/local-viz/gas/L0/nH.u8.gz?n=16&stretch=asinh")
@@ -4941,6 +5258,183 @@ with h5py.File(path, "w") as f:
         );
         assert!(resp_g.headers().get("x-cgs-z1").is_some());
         assert!(resp_g.headers().get("x-cgs-z2").is_some());
+
+        // Cross-level local-viz z1/z2 consistency under zscale stretch (L0, L1, and manifest_v2.json must match)
+        let resp_lv_m = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/local-viz/manifest_v2.json?n=16&stretch=zscale")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let resp_lv_l0 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/local-viz/gas/L0/nH.u8.gz?n=16&stretch=zscale")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let resp_lv_l1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/local-viz/gas/L1/nH.u8.gz?n=16&stretch=zscale")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_lv_m.status(), StatusCode::OK);
+        assert_eq!(resp_lv_l0.status(), StatusCode::OK);
+        assert_eq!(resp_lv_l1.status(), StatusCode::OK);
+        assert_eq!(resp_lv_m.headers().get("x-cgs-z1"), resp_lv_l0.headers().get("x-cgs-z1"));
+        assert_eq!(resp_lv_m.headers().get("x-cgs-z2"), resp_lv_l0.headers().get("x-cgs-z2"));
+        assert_eq!(resp_lv_l0.headers().get("x-cgs-z1"), resp_lv_l1.headers().get("x-cgs-z1"));
+        assert_eq!(resp_lv_l0.headers().get("x-cgs-z2"), resp_lv_l1.headers().get("x-cgs-z2"));
+
+        // Linear velocity fields ignore non-manifest stretch and must report x-cgs-stretch: manifest
+        let resp_ml_vx = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/volume/multilevel?object_id=cgm-488530&field=vx&resolution=16&encoding=u8&stretch=zscale")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_ml_vx.status(), StatusCode::OK);
+        assert_eq!(
+            resp_ml_vx
+                .headers()
+                .get("x-cgs-stretch")
+                .and_then(|v| v.to_str().ok()),
+            Some("manifest")
+        );
+
+        let resp_lv_vx = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/local-viz/gas/L0/vx.u8.gz?n=16&stretch=zscale")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_lv_vx.status(), StatusCode::OK);
+        assert_eq!(
+            resp_lv_vx
+                .headers()
+                .get("x-cgs-stretch")
+                .and_then(|v| v.to_str().ok()),
+            Some("manifest")
+        );
+
+        // Linear SbLine emissivity cube (< 1e-6) must quantize across 1..=255 rather than collapsing to 0/1
+        let resp_sb = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/volume?object_id=cgm-488530&field=SB_Ha_6563&resolution=16&encoding=u8")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_sb.status(), StatusCode::OK);
+        let sb_bytes = axum::body::to_bytes(resp_sb.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let max_u8 = sb_bytes.iter().copied().max().unwrap_or(0);
+        let distinct: std::collections::HashSet<u8> = sb_bytes.iter().copied().filter(|&b| b > 0).collect();
+        assert!(
+            max_u8 == 255 && distinct.len() >= 10,
+            "SB_Ha_6563 u8 cube must span 1..=255 (max_u8={max_u8}, distinct={})",
+            distinct.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn test_r19_volume_sb_headers_and_emissivities_overflow() {
+        let app = build_router(AppState::new(
+            "ui/dist",
+            "/tmp/cgs-server-test-cache-r19-emission",
+        ));
+
+        // 1. POST /api/volume/voxelize for SB_Ha_6563 at z=0.5 with model=c23-fg20
+        //    must report c17-fg11 honestly, include x-cgs-eps-ref=-25, and emit x-cgs-uvb-warning.
+        let req_body = serde_json::json!({
+            "object_id": "cgm-488530",
+            "field": "SB_Ha_6563",
+            "resolution": 16,
+            "redshift": 0.5,
+            "model": "c23-fg20",
+            "encoding": "f32"
+        });
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/volume/voxelize")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(req_body.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get("x-cgs-ionization-model")
+                .and_then(|v| v.to_str().ok()),
+            Some("c17-fg11")
+        );
+        assert_eq!(
+            resp.headers()
+                .get("x-cgs-eps-ref")
+                .and_then(|v| v.to_str().ok()),
+            Some("-25")
+        );
+        let warn = resp
+            .headers()
+            .get("x-cgs-uvb-warning")
+            .and_then(|v| v.to_str().ok())
+            .expect("binary SbLine volume response must include x-cgs-uvb-warning header");
+        assert!(warn.contains("c23-fg20") && warn.contains("FG11"), "warn={warn}");
+
+        // 2. GET /api/cloudy/emissivities with huge finite path_kpc=1e290 and model=c23-fg20
+        //    must return 12 canonical lines with finite log_sb (never JSON null).
+        let resp_em = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/cloudy/emissivities?log_nh=-2&log_t=5&log_z=-0.5&path_kpc=1e290&z=0&model=c23-fg20")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_em.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp_em.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let lines = json["lines"].as_array().expect("lines array");
+        assert_eq!(lines.len(), 12);
+        assert!(lines.iter().any(|l| l["id"] == "OVI_1032"));
+        for l in lines {
+            assert!(
+                l["log_sb"].as_f64().is_some_and(|v| v.is_finite()),
+                "log_sb must be finite JSON number for {:?}",
+                l["id"]
+            );
+        }
     }
 
     #[tokio::test]
@@ -5649,6 +6143,7 @@ with h5py.File(path, "w") as f:
 
         // Also verify /api/ray/cast accepts ?model=c23
         let resp_alias = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -5666,6 +6161,91 @@ with h5py.File(path, "w") as f:
         .unwrap();
         assert_eq!(json_alias["model"], "c23-fg20");
         assert_eq!(json_alias["model_label"], "CLOUDY c23.01 / FG20");
+        assert_eq!(
+            json_alias["provenance"]["cloudy_table"],
+            cgs_core::ionization::CLOUDY_C23_FG20_PROVENANCE
+        );
+
+        // Verify /api/ray/cast?model=c23-fg20 at z=4.0 emits c23.01 in LutBoundaryClamped summary
+        let mut clamped_ray = ray_payload.clone();
+        clamped_ray["ray"]["redshift"] = serde_json::json!(4.0);
+        let resp_clamped = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ray/cast?model=c23-fg20")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(clamped_ray.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_clamped.status(), StatusCode::OK);
+        let json_clamped: serde_json::Value = serde_json::from_slice(
+            &resp_clamped.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            json_clamped["provenance"]["cloudy_table"],
+            cgs_core::ionization::CLOUDY_C23_FG20_PROVENANCE
+        );
+        let lut_summary = json_clamped["anomalies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["kind"] == "LutBoundaryClamped")
+            .and_then(|a| a["summary"].as_str())
+            .expect("expected LutBoundaryClamped anomaly at z=4.0");
+        assert!(
+            lut_summary.contains("c23.01"),
+            "expected c23.01 in LutBoundaryClamped summary, got: {lut_summary}"
+        );
+        assert!(
+            !lut_summary.contains("c17.03"),
+            "c23-fg20 LutBoundaryClamped summary must not cite c17.03: {lut_summary}"
+        );
+
+        // Verify /api/raycast/compound?model=c23-fg20 also reports c23 provenance and c23.01 summary
+        let compound_payload = serde_json::json!({
+            "origin_kpc": ray_payload["ray"]["origin_kpc"],
+            "direction": ray_payload["ray"]["direction"],
+            "total_length_kpc": 200.0,
+            "z_start": 3.5,
+            "include_spectra": false,
+            "include_samples": false,
+        });
+        let resp_comp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/raycast/compound?model=c23-fg20")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(compound_payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_comp.status(), StatusCode::OK);
+        let json_comp: serde_json::Value = serde_json::from_slice(
+            &resp_comp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            json_comp["provenance"]["cloudy_table"],
+            cgs_core::ionization::CLOUDY_C23_FG20_PROVENANCE
+        );
+        let comp_lut = json_comp["anomalies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["kind"] == "LutBoundaryClamped")
+            .and_then(|a| a["summary"].as_str())
+            .expect("expected LutBoundaryClamped anomaly for compound ray at z=3.5..3.6");
+        assert!(
+            comp_lut.contains("c23.01"),
+            "expected c23.01 in compound LutBoundaryClamped summary, got: {comp_lut}"
+        );
     }
 
     #[tokio::test]
@@ -7215,6 +7795,72 @@ with h5py.File(path, "w") as f:
         assert!(probe_body["sep_python"]["name"].is_string());
     }
 
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_eazy_sextractor_engines_reflects_managed_sed_env_dynamically() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-eazy-managed-env-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let envs_root = tmp.join("envs");
+        let _ = std::fs::create_dir_all(&envs_root);
+
+        let mut state = AppState::new("ui/dist", tmp.join("cache"));
+        state.envs = std::sync::Arc::new(crate::envs::EnvsManager::new(
+            Some(envs_root.clone()),
+            crate::envs::bundled_groups(),
+        ));
+        let app = build_router(state);
+
+        // Install a mock managed `sed` environment python after AppState creation
+        // and verify `/api/toolkits/eazy-sextractor/engines` picks it up without staleness.
+        let env_dir_name = "0123456789abcdef-fedcba9876543210";
+        let sed_bin = envs_root
+            .join("envs")
+            .join("sed")
+            .join(env_dir_name)
+            .join("venv")
+            .join("bin");
+        std::fs::create_dir_all(&sed_bin).unwrap();
+        std::fs::write(
+            envs_root.join("envs").join("sed").join("current"),
+            format!("{env_dir_name}\n"),
+        )
+        .unwrap();
+        let fake_py = sed_bin.join("python");
+        std::fs::write(
+            &fake_py,
+            "#!/bin/sh\ncase \"$2\" in\n  *\"import eazy\"*) echo \"0.8.7-managed\" ;;\n  *\"import sep\"*) echo \"1.4.1-managed\" ;;\n  *) exit 1 ;;\nesac\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_py, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/toolkits/eazy-sextractor/engines")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["eazy_py"]["available"].as_bool(), Some(true));
+        assert_eq!(body["eazy_py"]["version_hint"].as_str(), Some("0.8.7-managed"));
+        assert_eq!(body["sep_python"]["available"].as_bool(), Some(true));
+        assert_eq!(body["sep_python"]["version_hint"].as_str(), Some("1.4.1-managed"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
     #[tokio::test]
     async fn test_bagpipes_run_seeds_from_preset_and_rejects_out_of_range() {
         let post = |body: serde_json::Value| {
@@ -7381,6 +8027,7 @@ with h5py.File(path, "w") as f:
             "observed_counts_per_s_kev": [1.0, 2.0, 3.0]
         });
         let resp_bad = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -7392,6 +8039,39 @@ with h5py.File(path, "w") as f:
             .await
             .unwrap();
         assert_eq!(resp_bad.status(), StatusCode::BAD_REQUEST);
+
+        // Valid custom observed_counts_per_s_kev fitting with chi2 and galaxy_cluster preset
+        let obs_rates: Vec<f64> = (0..60).map(|i| 0.5 / (0.3 + 0.15 * i as f64)).collect();
+        let custom_payload = serde_json::json!({
+            "preset": "galaxy_cluster",
+            "instrument": "xrism_resolve",
+            "statistic": "chi2",
+            "exposure_ks": 80.0,
+            "num_bins": 60,
+            "run_fit": true,
+            "observed_counts_per_s_kev": obs_rates
+        });
+        let resp_custom = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/xspec/run")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(custom_payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_custom.status(), StatusCode::OK);
+        let body_custom = resp_custom.into_body().collect().await.unwrap().to_bytes();
+        let jc: serde_json::Value = serde_json::from_slice(&body_custom).unwrap();
+        assert_eq!(jc["preset"], "galaxy_cluster");
+        assert_eq!(jc["statistic"], "chi2");
+        assert_eq!(jc["spectrum"].as_array().unwrap().len(), 60);
+        // Inactive power-law gamma must not be perturbed on galaxy_cluster
+        assert!((jc["fitted_params"]["pl_gamma"].as_f64().unwrap() - 1.8).abs() < 1e-12);
+        assert!(jc["xspec_xcm"].as_str().unwrap().contains("abund angr"));
+        assert!(jc["xspec_xcm"].as_str().unwrap().contains("xsect bcmc"));
     }
 
     #[tokio::test]
@@ -7789,6 +8469,41 @@ with h5py.File(path, "w") as f:
         assert!(j_eng.get("radmc3d_cli_path").is_none());
     }
 
+    #[test]
+    fn test_skirt_detect_local_rt_engines_honors_env_overrides_without_freezing() {
+        static SKIRT_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _guard = SKIRT_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = crate::test_temp::TestTempDir::new("skirt-exe-probe");
+        let fake_skirt = dir.path().join("skirt");
+        let fake_radmc = dir.path().join("radmc3d");
+        std::fs::write(&fake_skirt, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::write(&fake_radmc, "#!/bin/sh\nexit 0\n").unwrap();
+
+        let prev_skirt = std::env::var_os("SKIRT_EXE");
+        let prev_radmc = std::env::var_os("RADMC3D_EXE");
+
+        std::env::remove_var("SKIRT_EXE");
+        std::env::remove_var("RADMC3D_EXE");
+        let baseline = cgs_core::skirt_toolkit::detect_local_rt_engines();
+        assert_eq!(baseline.active_engine, "native_rust");
+
+        std::env::set_var("SKIRT_EXE", &fake_skirt);
+        std::env::set_var("RADMC3D_EXE", &fake_radmc);
+        let both_detected = cgs_core::skirt_toolkit::detect_local_rt_engines();
+        assert!(both_detected.skirt_cli_detected);
+        assert!(both_detected.radmc3d_cli_detected);
+        assert_eq!(both_detected.dual_engine_mode, "native_plus_local_cli");
+
+        match prev_skirt {
+            Some(v) => std::env::set_var("SKIRT_EXE", v),
+            None => std::env::remove_var("SKIRT_EXE"),
+        }
+        match prev_radmc {
+            Some(v) => std::env::set_var("RADMC3D_EXE", v),
+            None => std::env::remove_var("RADMC3D_EXE"),
+        }
+    }
+
     #[tokio::test]
     async fn test_vpfit_toolkit_run_endpoint() {
         let state = AppState::new(PathBuf::from("nonexistent_ui"), std::env::temp_dir());
@@ -7840,6 +8555,34 @@ with h5py.File(path, "w") as f:
             .as_f64()
             .unwrap();
         assert!(b_hi > b_civ);
+
+        // 1b. Preset-only request inherits hires_metal_cloud defaults (z_sys=2.15, R=45000, snr=45)
+        let resp_hires = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/vpfit/run")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "preset": "hires_metal_cloud"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_hires.status(), StatusCode::OK);
+        let j_hires: serde_json::Value = serde_json::from_slice(
+            &resp_hires.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(j_hires["preset"], "hires_metal_cloud");
+        assert!((j_hires["z_sys"].as_f64().unwrap() - 2.150).abs() < 1e-9);
+        assert!((j_hires["resolving_power"].as_f64().unwrap() - 45_000.0).abs() < 1e-9);
+        assert!((j_hires["snr"].as_f64().unwrap() - 45.0).abs() < 1e-9);
 
         // 2. Reject unsupported ion with 400
         let resp_bad = app
@@ -7898,6 +8641,12 @@ with h5py.File(path, "w") as f:
             .as_str()
             .unwrap()
             .contains("run_voigtfit.py"));
+        // Verify Python VoigtFit detection matches cgs_core::detect_local_voigtfit_bridge()
+        let expected_vf = cgs_core::voigtfit_toolkit::detect_local_voigtfit_bridge();
+        assert_eq!(
+            j["voigtfit"]["available"].as_bool().unwrap(),
+            expected_vf.python_voigtfit_available
+        );
         // Verify no raw host filesystem paths are leaked in executable_path
         for key in ["vpfit", "voigtfit"] {
             if let Some(p) = j[key]["executable_path"].as_str() {
@@ -8181,8 +8930,11 @@ with h5py.File(path, "w") as f:
         let raw_status = cgs_core::cloudy_toolkit::CloudyExternalBridgeStatus {
             available: true,
             binary_path: Some("/home/researcher/cloudy/c23.01/source/cloudy.exe".to_string()),
-            engine_mode: "Native Rust, CLOUDY detected".to_string(),
+            engine_mode: "Analytical Preview (CLOUDY detected)".to_string(),
             install_hint: "hint".to_string(),
+            upstream_executed: false,
+            upstream_version: None,
+            upstream_note: None,
         };
         let redacted = crate::redact_cloudy_bridge_status(raw_status);
         assert!(redacted.available);
@@ -8212,6 +8964,118 @@ with h5py.File(path, "w") as f:
             run_json["external_bridge"]["binary_path"].is_null(),
             "POST /api/toolkits/cloudy/run must redact external_bridge.binary_path"
         );
+    }
+
+    #[tokio::test]
+    async fn test_cloudy_exe_status_detection_and_prefer_upstream_execution() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+
+            struct EnvRestore(Option<std::ffi::OsString>);
+            impl Drop for EnvRestore {
+                fn drop(&mut self) {
+                    if let Some(ref old) = self.0 {
+                        std::env::set_var("CLOUDY_EXE", old);
+                    } else {
+                        std::env::remove_var("CLOUDY_EXE");
+                    }
+                }
+            }
+
+            struct DirCleanup(std::path::PathBuf);
+            impl Drop for DirCleanup {
+                fn drop(&mut self) {
+                    let _ = std::fs::remove_dir_all(&self.0);
+                }
+            }
+            let tmp_path = std::env::temp_dir().join(format!(
+                "cgs_cloudy_mock_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&tmp_path);
+            std::fs::create_dir_all(&tmp_path).unwrap();
+            let _dir_cleanup = DirCleanup(tmp_path.clone());
+            let mock_bin = tmp_path.join("cloudy");
+            std::fs::write(
+                &mock_bin,
+                "#!/usr/bin/env bash\nset -euo pipefail\ncat > halosight_cloudy.ovr <<'EOF'\n#depth\tTe\tHtot\thden\teden\n1.0e18\t14500.0\t1.0e-25\t1.0e-3\t1.08e-3\n2.0e18\t15500.0\t1.0e-25\t1.0e-3\t1.12e-3\nEOF\ncat > halosight_cloudy.cool <<'EOF'\n#depth\tTemp\tHtot\tCtot\n1.0e18\t14500.0\t2.0e-29\t5.0e-29\nEOF\n",
+            )
+            .unwrap();
+            let mut perms = std::fs::metadata(&mock_bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&mock_bin, perms).unwrap();
+
+            let _restore = EnvRestore(std::env::var_os("CLOUDY_EXE"));
+            std::env::set_var("CLOUDY_EXE", &mock_bin);
+
+            let app = build_router(AppState::new(
+                "ui/dist",
+                "/tmp/cgs-server-test-cache-cloudy-exe-e2e",
+            ));
+
+            // 1. /api/toolkits/cloudy/status immediately reflects CLOUDY_EXE (no stale 60s cache)
+            //    and redacts binary_path
+            let st_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("GET")
+                        .uri("/api/toolkits/cloudy/status")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(st_resp.status(), StatusCode::OK);
+            let st_json: serde_json::Value = serde_json::from_slice(
+                &st_resp.into_body().collect().await.unwrap().to_bytes(),
+            )
+            .unwrap();
+            assert_eq!(st_json["available"].as_bool(), Some(true));
+            assert!(st_json["binary_path"].is_null());
+
+            // 2. /api/toolkits/cloudy/run with prefer_upstream=true executes mock CLOUDY and parses outputs
+            let run_resp = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/toolkits/cloudy/run")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            serde_json::json!({
+                                "sed": "fg11",
+                                "log_nh": -3.0,
+                                "prefer_upstream": true
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(run_resp.status(), StatusCode::OK);
+            let run_json: serde_json::Value = serde_json::from_slice(
+                &run_resp.into_body().collect().await.unwrap().to_bytes(),
+            )
+            .unwrap();
+            assert_eq!(run_json["external_bridge"]["available"].as_bool(), Some(true));
+            assert_eq!(
+                run_json["external_bridge"]["upstream_executed"].as_bool(),
+                Some(true)
+            );
+            assert!(run_json["external_bridge"]["binary_path"].is_null());
+            let log_t_eq = run_json["log_t_eq"].as_f64().unwrap();
+            assert!(
+                (log_t_eq - 15000.0_f64.log10()).abs() < 1e-3,
+                "expected log_t_eq from mock .ovr (~4.176), got {log_t_eq}"
+            );
+            let xe = run_json["electron_fraction_eval"].as_f64().unwrap();
+            assert!(
+                (xe - 1.10).abs() < 1e-3,
+                "expected electron_fraction_eval from mock .ovr (~1.10), got {xe}"
+            );
+        }
     }
 
     #[tokio::test]
@@ -8346,9 +9210,101 @@ with h5py.File(path, "w") as f:
         assert_eq!(status_json["native_available"], true);
         assert_eq!(status_json["external_engine"], "pcigale");
         assert_eq!(status_json["mode"], "dual_engine");
+        assert_eq!(status_json["env_group"], "cigale");
         assert!(status_json["external_available"].is_boolean());
         if let Some(bin) = status_json["external_binary"].as_str() {
             assert!(!bin.contains('/') && !bin.contains('\\'));
+        }
+    }
+
+    #[tokio::test]
+    async fn test_axum_cigale_toolkit_models_validation_and_upstream() {
+        let state = AppState::new("ui/dist", "/tmp/cgs-server-test-cache-cigale-ext");
+        let app = build_router(state);
+
+        // 1. Draine & Li (2014) + Fritz (2006) AGN produces finite positive M_dust and canonical ini
+        let payload = serde_json::json!({
+            "preset": "type2_obscured_agn",
+            "dust_model": "draine_li2014",
+            "agn_model": "fritz2006",
+            "av_mag": 2.1,
+            "frac_agn": 0.45,
+            "viewing_angle_deg": 75.0,
+            "num_points": 180
+        });
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/cigale/run")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let m_dust = json["summary"]["m_dust_msun"]
+            .as_f64()
+            .expect("dl2014 must report finite m_dust_msun");
+        assert!(m_dust > 0.0 && m_dust.is_finite());
+        let ini = json["pcigale_ini"].as_str().unwrap();
+        assert!(ini.contains("[[dl2014]]"));
+        assert!(ini.contains("[[fritz2006]]"));
+        assert!(json["summary"]["energy_balance_rel_err"].as_f64().unwrap() < 1e-3);
+
+        // 2. Reject invalid preset and invalid agn_model with 400 Bad Request
+        for bad_body in [
+            serde_json::json!({ "preset": "nonexistent_galaxy" }),
+            serde_json::json!({ "agn_model": "unknown_torus" }),
+        ] {
+            let bad_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/toolkits/cigale/run")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(bad_body.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST, "payload={bad_body}");
+        }
+
+        // 3. POST /api/toolkits/cigale/upstream with a JSON object payload returns honest structured JSON
+        let up_resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/toolkits/cigale/upstream")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "pcigale_ini": ini,
+                            "redshift": 0.80,
+                            "uploaded_rows": []
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let up_bytes = up_resp.into_body().collect().await.unwrap().to_bytes();
+        let up_json: serde_json::Value = serde_json::from_slice(&up_bytes).unwrap();
+        assert_eq!(up_json["toolkit"], "cigale");
+        let mode = up_json["engine_mode"].as_str().unwrap_or("");
+        assert!(
+            matches!(mode, "upstream" | "analytical_preview"),
+            "unexpected engine_mode: {up_json}"
+        );
+        if up_json["ok"] == false {
+            assert_eq!(mode, "analytical_preview");
         }
     }
 
@@ -8845,7 +9801,7 @@ with h5py.File(path, "w") as f:
         let mut state = AppState::new(&ui_dir, &cache_dir);
         state.portals_dir = portals_dir;
 
-        // Pre-populate HF disk cache for /api/hf/cgm/catalog.json
+        // Pre-populate HF disk cache for /api/hf/cgm/catalog.json and a binary /api/hf/cgm/sample.bin
         let hf_path = state
             .cache
             .safe_path(cgs_core::atlas::AtlasScale::Cgm, "catalog.json")
@@ -8853,6 +9809,14 @@ with h5py.File(path, "w") as f:
         state
             .cache
             .write_path_atomic(&hf_path, br#"{"objects":[]}"#)
+            .unwrap();
+        let hf_bin_path = state
+            .cache
+            .safe_path(cgs_core::atlas::AtlasScale::Cgm, "sample.bin")
+            .unwrap();
+        state
+            .cache
+            .write_path_atomic(&hf_bin_path, b"BIN_DATA")
             .unwrap();
 
         let app = build_router(state);
@@ -8963,7 +9927,8 @@ with h5py.File(path, "w") as f:
         );
         assert!(portal_js.headers().get(header::ETAG).is_some());
 
-        // 3. /api/hf/cgm/catalog.json -> Cache-Control: public, max-age=86400
+        // 3. /api/hf/cgm/catalog.json -> Cache-Control: no-cache + ETag + 304;
+        //    binary /api/hf/cgm/sample.bin -> Cache-Control: public, max-age=86400 + ETag
         let hf_resp = app
             .clone()
             .oneshot(
@@ -8980,8 +9945,46 @@ with h5py.File(path, "w") as f:
                 .headers()
                 .get(header::CACHE_CONTROL)
                 .and_then(|v| v.to_str().ok()),
+            Some("no-cache")
+        );
+        let hf_etag = hf_resp
+            .headers()
+            .get(header::ETAG)
+            .and_then(|v| v.to_str().ok())
+            .expect("HF JSON response must include ETag")
+            .to_string();
+        let hf_304 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/hf/cgm/catalog.json")
+                    .header(header::IF_NONE_MATCH, &hf_etag)
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hf_304.status(), StatusCode::NOT_MODIFIED);
+
+        let hf_bin_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/hf/cgm/sample.bin")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(hf_bin_resp.status(), StatusCode::OK);
+        assert_eq!(
+            hf_bin_resp
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
             Some("public, max-age=86400")
         );
+        assert!(hf_bin_resp.headers().get(header::ETAG).is_some());
 
         // 4. All 5 immutable preset/metadata endpoints -> Cache-Control + ETag + 304
         for uri in [
@@ -9538,10 +10541,17 @@ with h5py.File(path, "w") as f:
             .expect("Set-Cookie header")
             .to_string();
         let cookie_pair = set_cookie.split(';').next().unwrap().trim().to_string();
-        assert_eq!(cookie_pair, "cgs_token=tok-r6-live");
+        assert!(
+            cookie_pair.starts_with("cgs_token=cgs_embed_"),
+            "embed handoff must mint a scoped session cookie, got {cookie_pair}"
+        );
+        assert!(
+            !cookie_pair.contains("tok-r6-live"),
+            "embed handoff must never mint raw CGS_AUTH_TOKEN, got {cookie_pair}"
+        );
 
-        // WebSocket upgrade request to /ws/live carrying ONLY Cookie: cgs_token=tok-r6-live
-        // must NOT be rejected with 401.
+        // WebSocket upgrade request to /ws/live carrying ONLY the scoped embed Cookie
+        // must NOT be rejected with 401 when CGS_LIVE_TOKEN matches CGS_AUTH_TOKEN.
         let ws_ok = app
             .clone()
             .oneshot(
@@ -9587,6 +10597,7 @@ with h5py.File(path, "w") as f:
             .with_live_token("separate-live-tok");
         let split_app = build_router(split_state);
         let ws_split_rejected = split_app
+            .clone()
             .oneshot(
                 Request::builder()
                     .uri("/ws/live")
@@ -9601,18 +10612,91 @@ with h5py.File(path, "w") as f:
             .await
             .unwrap();
         assert_eq!(ws_split_rejected.status(), StatusCode::UNAUTHORIZED);
+
+        // Distinct live_token MUST succeed on /ws/live via ?token= and Authorization: Bearer
+        // without deadlocking against auth_token_middleware.
+        let ws_split_query_ok = split_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/ws/live?token=separate-live-tok")
+                    .header(header::CONNECTION, "upgrade")
+                    .header(header::UPGRADE, "websocket")
+                    .header("sec-websocket-version", "13")
+                    .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_ne!(
+            ws_split_query_ok.status(),
+            StatusCode::UNAUTHORIZED,
+            "/ws/live?token=separate-live-tok must pass both auth_token_middleware and ws_live_handler"
+        );
+
+        let ws_split_bearer_ok = split_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/ws/live")
+                    .header(header::AUTHORIZATION, "Bearer separate-live-tok")
+                    .header(header::CONNECTION, "upgrade")
+                    .header(header::UPGRADE, "websocket")
+                    .header("sec-websocket-version", "13")
+                    .header("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ==")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_ne!(
+            ws_split_bearer_ok.status(),
+            StatusCode::UNAUTHORIZED,
+            "/ws/live with Bearer separate-live-tok must pass both auth_token_middleware and ws_live_handler"
+        );
+
+        // Distinct live_token must still NOT authorize regular /api/* routes.
+        let api_with_live_tok = split_app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/health")
+                    .header(header::AUTHORIZATION, "Bearer separate-live-tok")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(api_with_live_tok.status(), StatusCode::UNAUTHORIZED);
     }
 
-    /// Issue #1697: `/auth/embed` behind HTTPS proxies (`X-Forwarded-Proto: https` or
-    /// `Forwarded: proto=https`) must emit `SameSite=None; Secure`, reject un-mintable
-    /// cookie-unsafe tokens with 500, and `CorsLayer` must emit `Access-Control-Allow-Credentials: true`
-    /// with explicit methods/headers for `CGS_CORS_ORIGINS`.
+    #[test]
+    fn generate_embed_auth_ticket_returns_unique_64_hex() {
+        let t1 = generate_embed_auth_ticket().expect("embed ticket 1");
+        let t2 = generate_embed_auth_ticket().expect("embed ticket 2");
+        assert_eq!(t1.len(), 64);
+        assert_eq!(t2.len(), 64);
+        assert!(t1.chars().all(|c| c.is_ascii_hexdigit()));
+        assert!(t2.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_ne!(t1, t2);
+    }
+
+    /// Issue #1697 & #1770: `/auth/embed` behind TRUSTED HTTPS proxies (`X-Forwarded-Proto: https` or
+    /// `Forwarded: proto=https` from a configured `CGS_TRUSTED_PROXIES` peer) must emit
+    /// `SameSite=None; Secure` with a scoped/expiring session token (never the raw `CGS_AUTH_TOKEN`),
+    /// ignore forwarded headers from untrusted peers, and `CorsLayer` must emit
+    /// `Access-Control-Allow-Credentials: true` with explicit methods/headers for `CGS_CORS_ORIGINS`.
     #[tokio::test]
     async fn auth_embed_https_cookie_attributes_and_cors_allow_credentials() {
         let tmp_cache = crate::test_temp::unique_test_dir("cgs_https_cookie_cors");
-        let state = AppState::new("ui/dist", &tmp_cache).with_auth_token("https-cookie-tok");
+        let state = AppState::new("ui/dist", &tmp_cache)
+            .with_auth_token("https-cookie-tok")
+            .with_trusted_proxies(parse_trusted_proxies_env("127.0.0.1,10.0.0.0/8"));
         let extra = parse_cors_origins_env("https://jupyter.example.org");
         let app = build_router_with_cors_origins(state, extra);
+
+        let trusted_peer = axum::extract::ConnectInfo(std::net::SocketAddr::from(([10, 0, 0, 5], 44321)));
+        let untrusted_peer = axum::extract::ConnectInfo(std::net::SocketAddr::from(([203, 0, 113, 9], 44321)));
 
         // Helper to mint a fresh embed ticket.
         let mint_ticket = |app: Router| async move {
@@ -9636,51 +10720,63 @@ with h5py.File(path, "w") as f:
             json["ticket"].as_str().unwrap().to_string()
         };
 
-        // 1. X-Forwarded-Proto: https -> HttpOnly; SameSite=None; Secure
+        // 1. X-Forwarded-Proto: https from TRUSTED proxy -> HttpOnly; SameSite=None; Secure; scoped session
         let t1 = mint_ticket(app.clone()).await;
-        let r1 = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(format!("/auth/embed?ticket={t1}&next=%2F"))
-                    .header("x-forwarded-proto", "https")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
+        let mut req1 = Request::builder()
+            .uri(format!("/auth/embed?ticket={t1}&next=%2F"))
+            .header("x-forwarded-proto", "https")
+            .body(Body::empty())
             .unwrap();
+        req1.extensions_mut().insert(trusted_peer);
+        let r1 = app.clone().oneshot(req1).await.unwrap();
         assert_eq!(r1.status(), StatusCode::SEE_OTHER);
         let sc1 = r1
             .headers()
             .get(header::SET_COOKIE)
             .and_then(|v| v.to_str().ok())
-            .expect("Set-Cookie over X-Forwarded-Proto: https");
-        assert!(sc1.contains("cgs_token=https-cookie-tok"), "got {sc1}");
+            .expect("Set-Cookie over trusted X-Forwarded-Proto: https");
+        assert!(sc1.contains("cgs_token=cgs_embed_"), "expected scoped embed token, got {sc1}");
+        assert!(!sc1.contains("https-cookie-tok"), "must never expose raw CGS_AUTH_TOKEN, got {sc1}");
+        assert!(sc1.contains("Max-Age="), "expected expiring Max-Age, got {sc1}");
         assert!(sc1.contains("HttpOnly"), "got {sc1}");
         assert!(sc1.contains("SameSite=None"), "got {sc1}");
         assert!(sc1.contains("Secure"), "got {sc1}");
 
-        // 2. RFC 7239 Forwarded: for=10.0.0.1;proto=https -> HttpOnly; SameSite=None; Secure
+        // 2. RFC 7239 Forwarded: for=10.0.0.1;proto=https from TRUSTED proxy -> HttpOnly; SameSite=None; Secure
         let t2 = mint_ticket(app.clone()).await;
-        let r2 = app
-            .clone()
-            .oneshot(
-                Request::builder()
-                    .uri(format!("/auth/embed?ticket={t2}&next=%2F"))
-                    .header(header::FORWARDED, "for=10.0.0.1;proto=https")
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
+        let mut req2 = Request::builder()
+            .uri(format!("/auth/embed?ticket={t2}&next=%2F"))
+            .header(header::FORWARDED, "for=10.0.0.1;proto=https")
+            .body(Body::empty())
             .unwrap();
+        req2.extensions_mut().insert(trusted_peer);
+        let r2 = app.clone().oneshot(req2).await.unwrap();
         assert_eq!(r2.status(), StatusCode::SEE_OTHER);
         let sc2 = r2
             .headers()
             .get(header::SET_COOKIE)
             .and_then(|v| v.to_str().ok())
-            .expect("Set-Cookie over Forwarded: proto=https");
+            .expect("Set-Cookie over trusted Forwarded: proto=https");
         assert!(sc2.contains("SameSite=None"), "got {sc2}");
         assert!(sc2.contains("Secure"), "got {sc2}");
+
+        // 2b. X-Forwarded-Proto: https from UNTRUSTED peer is IGNORED -> SameSite=Lax without Secure
+        let t2b = mint_ticket(app.clone()).await;
+        let mut req2b = Request::builder()
+            .uri(format!("/auth/embed?ticket={t2b}&next=%2F"))
+            .header("x-forwarded-proto", "https")
+            .body(Body::empty())
+            .unwrap();
+        req2b.extensions_mut().insert(untrusted_peer);
+        let r2b = app.clone().oneshot(req2b).await.unwrap();
+        assert_eq!(r2b.status(), StatusCode::SEE_OTHER);
+        let sc2b = r2b
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .expect("Set-Cookie over untrusted peer");
+        assert!(sc2b.contains("SameSite=Lax"), "untrusted X-Forwarded-Proto must be ignored, got {sc2b}");
+        assert!(!sc2b.contains("Secure"), "untrusted X-Forwarded-Proto must not set Secure, got {sc2b}");
 
         // 3. CORS preflight & GET from CGS_CORS_ORIGINS emit Access-Control-Allow-Credentials: true
         let preflight = app
@@ -9743,7 +10839,9 @@ with h5py.File(path, "w") as f:
             Some("true")
         );
 
-        // 4. Cookie-unsafe auth token fails loudly with 500 instead of silently omitting Set-Cookie.
+        // 4. Even when the server's raw auth token contains cookie-unsafe characters (`bad;token`),
+        //    `/auth/embed` mints a clean, scoped hex session token instead of putting the raw
+        //    `CGS_AUTH_TOKEN` into the cookie.
         let unsafe_state = AppState::new("ui/dist", &tmp_cache).with_auth_token("bad;token");
         let unsafe_app = build_router(unsafe_state);
         let t_unsafe = unsafe_app
@@ -9773,7 +10871,15 @@ with h5py.File(path, "w") as f:
             )
             .await
             .unwrap();
-        assert_eq!(r_unsafe.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        assert_eq!(r_unsafe.status(), StatusCode::SEE_OTHER);
+        let sc_unsafe = r_unsafe
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .expect("Set-Cookie for scoped embed session");
+        assert!(sc_unsafe.contains("cgs_token=cgs_embed_"), "got {sc_unsafe}");
+        assert!(!sc_unsafe.contains("bad;token"), "got {sc_unsafe}");
+        assert!(build_cgs_token_cookie("bad;token", false, false, None).is_none());
 
         // 5. constant_time_eq correctness across equal, different, shorter, longer, and empty inputs.
         assert!(live_rpc::constant_time_eq(b"secret", b"secret"));
@@ -9866,9 +10972,23 @@ with h5py.File(path, "w") as f:
             .get(header::SET_COOKIE)
             .and_then(|v| v.to_str().ok())
             .expect("Set-Cookie header should be minted on embed ticket redeem");
-        assert!(set_cookie.contains("cgs_token=s3cret-embed-tok"));
+        assert!(
+            set_cookie.contains("cgs_token=cgs_embed_"),
+            "embed cookie must be a scoped session token, got {set_cookie}"
+        );
+        assert!(
+            !set_cookie.contains("s3cret-embed-tok"),
+            "embed cookie must never contain raw CGS_AUTH_TOKEN, got {set_cookie}"
+        );
+        assert!(set_cookie.contains("Max-Age="));
         assert!(set_cookie.contains("HttpOnly"));
         assert!(set_cookie.contains("SameSite=Lax"));
+        let embed_cookie_pair = set_cookie
+            .split(';')
+            .next()
+            .expect("cookie pair")
+            .trim()
+            .to_string();
 
         // 4. Replaying the exact same ticket fails with 401 (single-use!)
         let replay = app
@@ -9883,19 +11003,48 @@ with h5py.File(path, "w") as f:
             .unwrap();
         assert_eq!(replay.status(), StatusCode::UNAUTHORIZED);
 
-        // 5. Subsequent API call using the minted cgs_token cookie succeeds
+        // 5. Subsequent normal API call using the minted embed session cookie succeeds
         let health = app
             .clone()
             .oneshot(
                 Request::builder()
                     .uri("/api/health")
-                    .header(header::COOKIE, "cgs_token=s3cret-embed-tok")
+                    .header(header::COOKIE, &embed_cookie_pair)
                     .body(Body::empty())
                     .unwrap(),
             )
             .await
             .unwrap();
         assert_eq!(health.status(), StatusCode::OK);
+
+        // 5b. Privileged filesystem/cluster/terminal/auth routes reject the embed session cookie with 403
+        for privileged in [
+            "/api/fs/list",
+            "/api/cluster/status",
+            "/api/remote/status",
+            "/api/terminal/status",
+            "/api/notebook/status",
+            "/api/backends/status",
+            "/api/envs",
+            "/api/workers",
+        ] {
+            let blocked = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(privileged)
+                        .header(header::COOKIE, &embed_cookie_pair)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(
+                blocked.status(),
+                StatusCode::FORBIDDEN,
+                "embed session must be forbidden on {privileged}"
+            );
+        }
 
         // 6. Open-redirect attempts in `next` are sanitized to `/`
         let minted2 = app
@@ -10107,6 +11256,787 @@ with h5py.File(path, "w") as f:
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test]
+    async fn app_state_without_ui_dir_returns_404_at_root() {
+        let tmp_cache = crate::test_temp::unique_test_dir("cgs_without_ui_dir");
+        let token = "test-desktop-tok";
+        let state = AppState::without_ui_dir(&tmp_cache)
+            .with_desktop_launch_token(token);
+        assert!(state.ui_dir.is_none());
+        let app = build_router(state);
+
+        // Unauthenticated GET / returns 404 Not Found rather than serving any static ui_dir fallback.
+        let unauth_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .header("host", "127.0.0.1:8790")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_resp.status(), StatusCode::NOT_FOUND);
+
+        // Authenticated GET / returns 404 Not Found (no static ui_dir mounted).
+        let auth_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .header("host", "127.0.0.1:8790")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(auth_resp.status(), StatusCode::NOT_FOUND);
+
+        // /docs and /docs/ still serve the documentation portal on the UI-less embedded server
+        // and inject cgs-workbench-available=0 so standalone pop-out windows never link to 404 /.
+        for uri in ["/docs", "/docs/"] {
+            let docs_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(uri)
+                        .header("host", "127.0.0.1:8790")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(docs_resp.status(), StatusCode::OK, "GET {uri} must succeed");
+            let body = axum::body::to_bytes(docs_resp.into_body(), 1024 * 512)
+                .await
+                .unwrap();
+            let html = String::from_utf8(body.to_vec()).unwrap();
+            assert!(
+                html.contains(r#"<meta name="cgs-workbench-available" content="0">"#),
+                "GET {uri} on UI-less server must mark workbench unavailable"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn trigger_shutdown_closes_active_ws_live_and_unblocks_graceful_shutdown() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let tmp_cache = crate::test_temp::unique_test_dir("cgs_ws_shutdown");
+        let token = "shutdown-test-token";
+        let state = AppState::without_ui_dir(&tmp_cache)
+            .with_desktop_launch_token(token)
+            .with_live_token(token);
+        let state_for_shutdown = state.clone();
+        let router = build_router(state);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+
+        let server_task = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                let _ = stop_rx.wait_for(|&stopped| stopped).await;
+            })
+            .await
+            .unwrap();
+        });
+
+        let mut ws = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "GET /ws/live?token={token} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: tauri://localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            addr.port()
+        );
+        ws.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = [0u8; 2048];
+        let n = ws.read(&mut buf).await.unwrap();
+        let head = String::from_utf8_lossy(&buf[..n]);
+        assert!(head.starts_with("HTTP/1.1 101"), "expected 101, got: {head}");
+
+        let started = std::time::Instant::now();
+        state_for_shutdown.trigger_shutdown();
+        let _ = stop_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .expect("graceful shutdown must complete promptly with open /ws/live socket")
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        drop(ws);
+    }
+
+    #[test]
+    fn r11_trusted_proxy_and_is_request_https_fail_closed() {
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert("x-forwarded-proto", HeaderValue::from_static("https"));
+        let peer_private: std::net::IpAddr = "10.1.2.3".parse().unwrap();
+        let peer_public: std::net::IpAddr = "203.0.113.5".parse().unwrap();
+        let peer_v4_mapped_v6: std::net::IpAddr = "::ffff:10.1.2.3".parse().unwrap();
+
+        // Empty trusted proxies -> X-Forwarded-Proto is ignored.
+        assert!(!is_request_https(&hdrs, Some("http"), Some(peer_private), &[]));
+        assert!(!is_request_https(&hdrs, None, None, &[]));
+        // Direct HTTPS URI scheme is always trusted.
+        assert!(is_request_https(&HeaderMap::new(), Some("https"), None, &[]));
+
+        let trusted = parse_trusted_proxies_env("10.0.0.0/8, ::1");
+        assert!(is_request_https(&hdrs, Some("http"), Some(peer_private), &trusted));
+        assert!(is_request_https(&hdrs, Some("http"), Some(peer_v4_mapped_v6), &trusted));
+        assert!(!is_request_https(&hdrs, Some("http"), Some(peer_public), &trusted));
+        assert!(!is_request_https(&hdrs, Some("http"), None, &trusted));
+
+        let mut fwd_hdrs = HeaderMap::new();
+        fwd_hdrs.insert(header::FORWARDED, HeaderValue::from_static("for=1.2.3.4;proto=https"));
+        assert!(is_request_https(&fwd_hdrs, None, Some(peer_private), &trusted));
+        assert!(!is_request_https(&fwd_hdrs, None, Some(peer_public), &trusted));
+    }
+
+    #[test]
+    fn r11_validate_non_loopback_auth_fails_closed_by_default() {
+        assert!(validate_non_loopback_auth("127.0.0.1:8790", None, false).unwrap().is_none());
+        assert!(validate_non_loopback_auth("[::1]:8790", None, false).unwrap().is_none());
+        assert!(validate_non_loopback_auth("[0:0:0:0:0:0:0:1]:8790", None, false)
+            .unwrap()
+            .is_none());
+        assert!(validate_non_loopback_auth("0.0.0.0:8790", Some("secret"), false)
+            .unwrap()
+            .is_none());
+
+        let err = validate_non_loopback_auth("0.0.0.0:8790", None, false)
+            .expect_err("non-loopback without CGS_AUTH_TOKEN must fail closed");
+        assert!(err.contains("0.0.0.0:8790"));
+        assert!(err.contains("CGS_AUTH_TOKEN"));
+        assert!(err.contains("CGS_ALLOW_UNAUTHENTICATED_REMOTE=1"));
+
+        assert!(validate_non_loopback_auth("[::]:8790", Some("  "), false).is_err());
+
+        // Explicit opt-in yields a warning instead of an error.
+        let warn = validate_non_loopback_auth("0.0.0.0:8790", None, true)
+            .expect("explicit opt-in must succeed")
+            .expect("explicit opt-in must still emit warning");
+        assert!(warn.contains("CGS_AUTH_TOKEN"));
+    }
+
+    #[tokio::test]
+    async fn r11_toolkit_engine_used_middleware_bounds_response_buffering() {
+        use axum::response::IntoResponse;
+
+        // Under cap -> splices engine_used cleanly.
+        let small = (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/json")],
+            r#"{"ok":true}"#,
+        )
+            .into_response();
+        let spliced = apply_toolkit_engine_used_with_limit(small, 64).await;
+        assert_eq!(spliced.status(), StatusCode::OK);
+        let bytes = axum::body::to_bytes(spliced.into_body(), 1024).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(json["engine_used"], TOOLKIT_ENGINE_USED_BUILTIN);
+        assert_eq!(json["ok"], true);
+
+        // Over cap with Content-Length header -> rejected immediately with 500 JSON.
+        let big_payload = format!(r#"{{"pad":"{}"}}"#, "x".repeat(200));
+        let mut over_cl = (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/json")],
+            big_payload.clone(),
+        )
+            .into_response();
+        over_cl.headers_mut().insert(
+            header::CONTENT_LENGTH,
+            HeaderValue::from_str(&big_payload.len().to_string()).unwrap(),
+        );
+        let rej_cl = apply_toolkit_engine_used_with_limit(over_cl, 64).await;
+        assert_eq!(rej_cl.status(), StatusCode::INTERNAL_SERVER_ERROR);
+
+        // Over cap without Content-Length header (chunked/streamed) -> bounded by to_bytes -> 500 JSON.
+        let mut over_no_cl = (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, "application/json")],
+            big_payload,
+        )
+            .into_response();
+        over_no_cl.headers_mut().remove(header::CONTENT_LENGTH);
+        let rej_no_cl = apply_toolkit_engine_used_with_limit(over_no_cl, 64).await;
+        assert_eq!(rej_no_cl.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    }
+
+    #[tokio::test]
+    async fn r11_request_timeout_middleware_returns_408_on_slow_handler() {
+        let tmp_cache = crate::test_temp::unique_test_dir("cgs_r11_timeout");
+        let state = AppState::new("ui/dist", &tmp_cache)
+            .with_http_request_timeout(Some(Duration::from_millis(40)));
+        let slow_router = Router::new()
+            .route(
+                "/api/slow-test",
+                get(|| async {
+                    tokio::time::sleep(Duration::from_millis(250)).await;
+                    "ok"
+                }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                state,
+                request_timeout_middleware,
+            ));
+
+        let resp = slow_router
+            .oneshot(
+                Request::builder()
+                    .uri("/api/slow-test")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::REQUEST_TIMEOUT);
+        let body = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert!(json["error"].as_str().unwrap_or("").contains("timed out"));
+    }
+
+    #[tokio::test]
+    async fn r31_request_timeout_middleware_exempts_movie_finish_and_mp4() {
+        let tmp_cache = crate::test_temp::unique_test_dir("cgs_r31_movie_timeout");
+        let state = AppState::new("ui/dist", &tmp_cache)
+            .with_http_request_timeout(Some(Duration::from_millis(30)));
+        let router = Router::new()
+            .route(
+                "/api/movie/finish",
+                axum::routing::post(|| async {
+                    tokio::time::sleep(Duration::from_millis(90)).await;
+                    "finished"
+                }),
+            )
+            .route(
+                "/api/movie/mp4",
+                get(|| async {
+                    tokio::time::sleep(Duration::from_millis(90)).await;
+                    "mp4-bytes"
+                }),
+            )
+            .layer(axum::middleware::from_fn_with_state(
+                state,
+                request_timeout_middleware,
+            ));
+
+        let finish_resp = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/movie/finish")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(finish_resp.status(), StatusCode::OK);
+
+        let mp4_resp = router
+            .oneshot(
+                Request::builder()
+                    .uri("/api/movie/mp4?job=testjob12")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(mp4_resp.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn r11_expired_embed_session_cookie_is_rejected_with_401() {
+        let tmp_cache = crate::test_temp::unique_test_dir("cgs_r11_expired_embed");
+        let state = AppState::new("ui/dist", &tmp_cache).with_auth_token("root-tok");
+        {
+            let mut guard = state.embed_sessions.lock().unwrap();
+            guard.insert(
+                "cgs_embed_expired_session_test".to_string(),
+                Instant::now() - Duration::from_secs(5),
+            );
+        }
+        let app = build_router(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/health")
+                    .header(header::COOKIE, "cgs_token=cgs_embed_expired_session_test")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn r33_derived_cache_key_separates_subvolume_crops_and_multishard_updates() {
+        let tmp_dir = crate::test_temp::TestTempDir::new("cgs_r33_derived_crops");
+        let cache_root = tmp_dir.path().join("cache");
+        let snap_file = tmp_dir.path().join("same_snapshot.hdf5");
+        std::fs::write(&snap_file, b"FAKE_HDF5_CONTENT_FOR_DERIVED_CACHE_TEST").unwrap();
+
+        let state = AppState::new("ui/dist", &cache_root);
+        let app = build_router(state.clone());
+
+        // Crop A: center [0,0,0], box 400 kpc, dense core
+        let mut snap_a = GasSnapshot::load_preset("cgm", Some(1200)).unwrap();
+        snap_a.meta.center_kpc = [0.0, 0.0, 0.0];
+        snap_a.meta.box_size_kpc = 400.0;
+        state.load_snapshot_blocking(snap_a, snap_file.to_string_lossy().into_owned());
+
+        let radial_body = serde_json::json!({ "n_bins": 12 }).to_string();
+        let req_radial = |body: &str| {
+            Request::builder()
+                .method("POST")
+                .uri("/api/analysis/radial-profiles")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+
+        let r_a1 = app.clone().oneshot(req_radial(&radial_body)).await.unwrap();
+        assert_eq!(r_a1.status(), StatusCode::OK);
+        assert_eq!(r_a1.headers().get("x-cgs-derived-cache").unwrap(), "MISS");
+        let body_a1 = axum::body::to_bytes(r_a1.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+
+        // Same crop again -> HIT
+        let r_a2 = app.clone().oneshot(req_radial(&radial_body)).await.unwrap();
+        assert_eq!(r_a2.status(), StatusCode::OK);
+        assert_eq!(r_a2.headers().get("x-cgs-derived-cache").unwrap(), "HIT");
+
+        // Also populate local-viz derived cache for Crop A
+        let lv_a = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/local-viz/gas/L0/nH.u8.gz?n=16")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(lv_a.status(), StatusCode::OK);
+        assert_eq!(lv_a.headers().get("x-cgs-cache").unwrap(), "MISS");
+        let lv_a_bytes = axum::body::to_bytes(lv_a.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+
+        // Crop B: SAME file path, EQUAL box_size_kpc & cell count, different center_kpc & distinct spatial/density structure
+        let mut snap_b = GasSnapshot::load_preset("cgm", Some(1200)).unwrap();
+        snap_b.meta.center_kpc = [250.0, -120.0, 80.0];
+        snap_b.meta.box_size_kpc = 400.0;
+        for (i, nh) in snap_b.nh_cm3.iter_mut().enumerate() {
+            if i % 2 == 0 {
+                *nh *= 25.0;
+            }
+        }
+        for x in &mut snap_b.x_kpc {
+            *x = -*x;
+        }
+        state.load_snapshot_blocking(snap_b, snap_file.to_string_lossy().into_owned());
+
+        // Radial profiles MUST MISS and produce distinct output (not Crop A's cached profile!)
+        let r_b = app.clone().oneshot(req_radial(&radial_body)).await.unwrap();
+        assert_eq!(r_b.status(), StatusCode::OK);
+        assert_eq!(
+            r_b.headers().get("x-cgs-derived-cache").unwrap(),
+            "MISS",
+            "re-opening same file at a different center_kpc must not hit Crop A's derived cache"
+        );
+        let body_b = axum::body::to_bytes(r_b.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert_ne!(body_a1, body_b);
+
+        // Local-viz MUST MISS (not DISK-HIT Crop A) and return distinct cube bytes
+        let lv_b = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/local-viz/gas/L0/nH.u8.gz?n=16")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(lv_b.status(), StatusCode::OK);
+        assert_eq!(
+            lv_b.headers().get("x-cgs-cache").unwrap(),
+            "MISS",
+            "local-viz must not DISK-HIT Crop A for a different center_kpc crop"
+        );
+        let lv_b_bytes = axum::body::to_bytes(lv_b.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        assert_ne!(lv_a_bytes, lv_b_bytes);
+
+        // Multi-shard snapdir invalidation: modifying shard 1 must invalidate keys built from both
+        // the `snapdir_000` directory path AND the `snap_000.0.hdf5` shard-0 path.
+        let snapdir = tmp_dir.path().join("snapdir_000");
+        std::fs::create_dir_all(&snapdir).unwrap();
+        let shard0 = snapdir.join("snap_000.0.hdf5");
+        let shard1 = snapdir.join("snap_000.1.hdf5");
+        std::fs::write(&shard0, b"SHARD_ZERO_V1").unwrap();
+        std::fs::write(&shard1, b"SHARD_ONE__V1").unwrap();
+
+        let snap_multi = GasSnapshot::load_preset("cgm", Some(256)).unwrap();
+        let idx_multi = SpatialIndex::build(&snap_multi);
+        let loaded_dir = LoadedSnapshot {
+            snapshot: snap_multi.clone(),
+            index: SpatialIndex::build(&snap_multi),
+            source: snapdir.to_string_lossy().into_owned(),
+            version: 1,
+        };
+        let loaded_s0 = LoadedSnapshot {
+            snapshot: snap_multi,
+            index: idx_multi,
+            source: shard0.to_string_lossy().into_owned(),
+            version: 1,
+        };
+
+        let key_dir_before = AppState::derived_cache_key_for_snapshot(&loaded_dir, "q=test");
+        let key_s0_before = AppState::derived_cache_key_for_snapshot(&loaded_s0, "q=test");
+
+        // Mutate shard 1 in-place (same byte length, bumped mtime)
+        std::fs::write(&shard1, b"SHARD_ONE__V2").unwrap();
+        let bumped = std::time::SystemTime::now() + Duration::from_secs(10);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&shard1)
+            .unwrap()
+            .set_modified(bumped)
+            .unwrap();
+
+        let key_dir_after = AppState::derived_cache_key_for_snapshot(&loaded_dir, "q=test");
+        let key_s0_after = AppState::derived_cache_key_for_snapshot(&loaded_s0, "q=test");
+        assert_ne!(
+            key_dir_before.digest_hex(),
+            key_dir_after.digest_hex(),
+            "snapdir derived key must invalidate when shard 1 changes"
+        );
+        assert_ne!(
+            key_s0_before.digest_hex(),
+            key_s0_after.digest_hex(),
+            "shard-0 derived key must invalidate when sibling shard 1 changes"
+        );
+    }
+
+    #[tokio::test]
+    async fn r33_cache_clear_quota_isolation_and_perf_telemetry_buckets() {
+        let tmp_dir = crate::test_temp::TestTempDir::new("cgs_r33_cache_coord");
+        let cache_root = tmp_dir.path().join("cache");
+        let mut state = AppState::new("ui/dist", &cache_root);
+        // Set explicit custom budgets to verify telemetry does not hardcode defaults
+        state.cache = Arc::new(DiskCache::new(&cache_root).with_max_bytes(128 * 1024 * 1024));
+        state.derived_cache = Arc::new(DerivedDiskCache::new(&cache_root).with_max_mb(64));
+        state.snap_cache = Some(Arc::new(
+            DerivedDiskCache::in_dir(cache_root.join("snapcache")).with_max_mb(256),
+        ));
+
+        // Populate all three caches
+        let hf_file = cache_root.join("hf/test/a.bin");
+        state.cache.write_path_atomic(&hf_file, &[1u8; 2048]).unwrap();
+        let dk = DerivedCacheKey::from_parts("snap.h5", 10, 1, "derived-1");
+        state.derived_cache.put(&dk, &[2u8; 2048]).unwrap();
+        let sk = DerivedCacheKey::from_parts("snap.h5", 10, 1, "snap-1");
+        state
+            .snap_cache
+            .as_ref()
+            .unwrap()
+            .put(&sk, &[3u8; 2048])
+            .unwrap();
+
+        // 1. Unrelated DiskCache::prune_now with small quota must NOT truncate derived/ or snapcache/
+        state.cache.set_max_bytes(512);
+        let rep = state.cache.prune_now();
+        assert_eq!(rep.lru_removed, 1);
+        assert!(!hf_file.exists());
+        assert!(
+            state.derived_cache.get(&dk).is_some(),
+            "DiskCache::prune_now must not delete derived_cache entries"
+        );
+        assert!(
+            state.snap_cache.as_ref().unwrap().get(&sk).is_some(),
+            "DiskCache::prune_now must not delete snap_cache entries"
+        );
+
+        // Restore a clean quota for telemetry assertion
+        state.cache.set_max_bytes(128 * 1024 * 1024);
+        let app = build_router(state.clone());
+
+        // 2. /api/perf/telemetry reports actual max_mb for all three disk caches + evictions
+        let perf_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/api/perf/telemetry")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(perf_resp.status(), StatusCode::OK);
+        let perf_bytes = axum::body::to_bytes(perf_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let perf_json: serde_json::Value = serde_json::from_slice(&perf_bytes).unwrap();
+        let caches = perf_json["caches"].as_array().unwrap();
+        let derived_bucket = caches
+            .iter()
+            .find(|b| b["name"] == "Derived Disk LRU")
+            .expect("Derived Disk LRU bucket");
+        assert_eq!(derived_bucket["max_mb"].as_f64(), Some(64.0));
+        let atlas_bucket = caches
+            .iter()
+            .find(|b| b["name"] == "Atlas SSD Proxy Cache")
+            .expect("Atlas SSD Proxy Cache bucket");
+        assert_eq!(atlas_bucket["max_mb"].as_f64(), Some(128.0));
+        assert!(
+            atlas_bucket["evictions"].as_u64().unwrap_or(0) >= 1,
+            "Atlas SSD Proxy Cache must report non-zero evictions after prune_now"
+        );
+        let snap_bucket = caches
+            .iter()
+            .find(|b| b["name"] == "HDF5 Bridge Snapshot Cache")
+            .expect("HDF5 Bridge Snapshot Cache bucket");
+        assert_eq!(snap_bucket["max_mb"].as_f64(), Some(256.0));
+        assert_eq!(snap_bucket["entries"].as_u64(), Some(1));
+
+        // 3. POST /api/cache/clear clears derived_cache (and its lru_lock) + snap_cache cleanly
+        state.cache.write_path_atomic(&hf_file, &[1u8; 2048]).unwrap();
+        let clear_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/cache/clear")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(clear_resp.status(), StatusCode::OK);
+        let clear_bytes = axum::body::to_bytes(clear_resp.into_body(), 65536)
+            .await
+            .unwrap();
+        let clear_json: serde_json::Value = serde_json::from_slice(&clear_bytes).unwrap();
+        assert_eq!(clear_json["cleared_files"].as_u64(), Some(3));
+        assert_eq!(state.derived_cache.stats().entry_count, 0);
+        assert_eq!(
+            state.derived_cache.lru_len(),
+            0,
+            "POST /api/cache/clear must clear derived_cache.lru_lock"
+        );
+        assert_eq!(state.snap_cache.as_ref().unwrap().stats().entry_count, 0);
+        assert_eq!(
+            state.snap_cache.as_ref().unwrap().lru_len(),
+            0,
+            "POST /api/cache/clear must clear snap_cache.lru_lock"
+        );
+    }
+
+    #[tokio::test]
+    async fn root_query_token_handoff_sets_cookie_and_docker_remote_bind_cors_flow() {
+        let tmp_cache = crate::test_temp::unique_test_dir("cgs_r32_token_handoff");
+        let ui_dir = tmp_cache.join("ui");
+        std::fs::create_dir_all(&ui_dir).unwrap();
+        std::fs::write(ui_dir.join("index.html"), "<!doctype html><html></html>").unwrap();
+
+        let token = "hpc-session-tok-42";
+
+        // 1. Non-loopback bind (0.0.0.0:8790) WITHOUT CGS_CORS_ALLOW_LOCALHOST or CGS_CORS_ORIGINS:
+        //    - GET /?token=<valid> still exchanges into an HttpOnly cookie + 303 redirect to /.
+        //    - GET /?workspace=spectra&token=<valid> preserves non-token query parameters.
+        //    - Wrong token on GET /?token=wrong returns 401 without Set-Cookie.
+        //    - Browser POST from Origin: http://127.0.0.1:8790 is rejected with 403.
+        let mut state_no_cors = AppState::new(&ui_dir, &tmp_cache).with_auth_token(token);
+        state_no_cors.notebook.set_bind_addr("0.0.0.0:8790");
+        state_no_cors.trusted_proxies = Arc::new(parse_trusted_proxies_env("127.0.0.1"));
+        let app_no_cors = build_router(state_no_cors);
+
+        let handoff = app_no_cors
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/?token={token}"))
+                    .header(header::HOST, "127.0.0.1:8790")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(handoff.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            handoff
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("/")
+        );
+        assert_eq!(
+            handoff
+                .headers()
+                .get(header::CACHE_CONTROL)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        assert_eq!(
+            handoff
+                .headers()
+                .get(header::REFERRER_POLICY)
+                .and_then(|v| v.to_str().ok()),
+            Some("no-referrer")
+        );
+        let set_cookie = handoff
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .expect("GET /?token=<valid> must set cgs_token cookie");
+        assert!(set_cookie.starts_with(&format!("cgs_token={token};")));
+        assert!(set_cookie.contains("HttpOnly"));
+        assert!(set_cookie.contains("SameSite=Lax"));
+        assert!(!set_cookie.contains("Secure"));
+
+        // Preserves extra query parameters when stripping token
+        let handoff_with_extra = app_no_cors
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/?workspace=spectra&token={token}"))
+                    .header(header::HOST, "127.0.0.1:8790")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(handoff_with_extra.status(), StatusCode::SEE_OTHER);
+        assert_eq!(
+            handoff_with_extra
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some("/?workspace=spectra")
+        );
+
+        // Over trusted HTTPS reverse proxy, cookie carries Secure
+        let mut https_req = Request::builder()
+            .uri(format!("/?token={token}"))
+            .header(header::HOST, "halosight.example.org")
+            .header("x-forwarded-proto", "https")
+            .body(Body::empty())
+            .unwrap();
+        https_req
+            .extensions_mut()
+            .insert(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+                [127, 0, 0, 1],
+                54321,
+            ))));
+        let https_handoff = app_no_cors.clone().oneshot(https_req).await.unwrap();
+        assert_eq!(https_handoff.status(), StatusCode::SEE_OTHER);
+        let https_cookie = https_handoff
+            .headers()
+            .get(header::SET_COOKIE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap();
+        assert!(https_cookie.contains("; Secure"));
+
+        // Wrong token on GET /?token=wrong must return 401 without Set-Cookie
+        let wrong = app_no_cors
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/?token=wrong-token")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrong.status(), StatusCode::UNAUTHORIZED);
+        assert!(wrong.headers().get(header::SET_COOKIE).is_none());
+
+        // /api/* still strictly rejects ?token=
+        let api_qtok = app_no_cors
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/health?token={token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(api_qtok.status(), StatusCode::UNAUTHORIZED);
+
+        // Browser POST from http://127.0.0.1:8790 against 0.0.0.0:8790 without CORS opt-in -> 403
+        let post_blocked = app_no_cors
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/cache/clear")
+                    .header(header::HOST, "127.0.0.1:8790")
+                    .header(header::ORIGIN, "http://127.0.0.1:8790")
+                    .header(header::COOKIE, format!("cgs_token={token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(post_blocked.status(), StatusCode::FORBIDDEN);
+
+        // 2. With CGS_CORS_ALLOW_LOCALHOST=1 on 0.0.0.0:8790, cookie-authed POST succeeds
+        let state_allow_local = AppState::new(&ui_dir, &tmp_cache)
+            .with_auth_token(token)
+            .with_allow_localhost_cors_remote(true);
+        state_allow_local.notebook.set_bind_addr("0.0.0.0:8790");
+        let app_allow_local = build_router(state_allow_local);
+        let post_ok_local = app_allow_local
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/cache/clear")
+                    .header(header::HOST, "127.0.0.1:8790")
+                    .header(header::ORIGIN, "http://127.0.0.1:8790")
+                    .header(header::COOKIE, format!("cgs_token={token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(post_ok_local.status(), StatusCode::OK);
+
+        // 3. With explicit CGS_CORS_ORIGINS on 0.0.0.0:8790, cookie-authed POST succeeds
+        let state_explicit_cors = AppState::new(&ui_dir, &tmp_cache).with_auth_token(token);
+        state_explicit_cors.notebook.set_bind_addr("0.0.0.0:8790");
+        let app_explicit_cors = build_router_with_cors_origins(
+            state_explicit_cors,
+            parse_cors_origins_env("http://127.0.0.1:8790"),
+        );
+        let post_ok_explicit = app_explicit_cors
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/cache/clear")
+                    .header(header::HOST, "127.0.0.1:8790")
+                    .header(header::ORIGIN, "http://127.0.0.1:8790")
+                    .header(header::COOKIE, format!("cgs_token={token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(post_ok_explicit.status(), StatusCode::OK);
+
+        let _ = std::fs::remove_dir_all(&tmp_cache);
+    }
 
 
 

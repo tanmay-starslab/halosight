@@ -406,6 +406,8 @@ def test_b2_phys_02_aodm_unbiased_on_pure_noise_and_pianist_upper_limit():
     )
     assert aodm["summary"]["is_detection_3sigma"] is False
     assert aodm["summary"]["v_90_kms"] == 0.0
+    assert 0.0 <= aodm["summary"]["log_n_aodm_err"] <= 2.0
+    assert aodm["summary"]["log_n_aodm"] == aodm["summary"]["log_n_3sigma_upper"]
     # Signed tau_a must include negative values for F > 1
     assert min(aodm["tau_a"]) < 0.0
 
@@ -787,6 +789,30 @@ def test_real_linetools_line_id_measures_ew_aodm_and_handoff():
     assert cli_out["engine_package"] == "linetools"
 
 
+def test_line_id_exported_script_handles_single_row_dict_and_relativistic_vel():
+    wave = np.linspace(1485.0, 1495.0, 61)
+    z_abs = 0.226
+    obs_w = 1215.6701 * (1.0 + z_abs)
+    vel = 299792.458 * ((wave / obs_w) ** 2 - 1.0) / ((wave / obs_w) ** 2 + 1.0)
+    flux = np.exp(-0.9 * np.exp(-((vel / 25.0) ** 2)))
+    err = np.full_like(wave, 0.03)
+    res = usw.handle_run_step(
+        {
+            "step": "line_id",
+            "wave_a": wave.tolist(),
+            "flux": flux.tolist(),
+            "err": err.tolist(),
+            "z_abs": z_abs,
+            "linelist": "ISM",
+            "velocity_tol_kms": 150.0,
+        }
+    )
+    script = res["python_script"]
+    assert "isinstance(avail, dict)" in script
+    assert "for row in rows:" in script
+    compile(script, "line_id_export.py", "exec")
+
+
 def test_real_trident_and_salsa_on_real_lightray_hdf5(tmp_path: Path):
     yt = pytest.importorskip("yt")
     trident = pytest.importorskip("trident")
@@ -887,3 +913,115 @@ def test_real_trident_and_salsa_on_real_lightray_hdf5(tmp_path: Path):
     assert sa_out["absorbers"][0]["log_n"] >= 12.0
     assert sa_out["handoff_absorbers"]["schema"] == "halosight.salsa_absorbers.v1"
     assert "log_n" in sa_out["handoff_absorbers"]["csv"]
+
+
+def test_r14_aodm_symmetric_profile_percentiles_zero_half_pixel_bias():
+    rest_wave_a = 1215.6701
+    for dv, half_n in [(2.5, 80), (18.0, 15)]:
+        vel = np.arange(-half_n, half_n + 1, dtype=float) * dv
+        wave = rest_wave_a * (1.0 + vel / usw.C_KMS)
+        tau = 1.2 * np.exp(-0.5 * (vel / 20.0) ** 2)
+        flux = np.exp(-tau)
+        err = np.full_like(wave, 0.01)
+        cont = np.ones_like(wave)
+
+        out = usw.handle_run_step(
+            {
+                "step": "aodm",
+                "wave_a": wave.tolist(),
+                "flux": flux.tolist(),
+                "err": err.tolist(),
+                "continuum": cont.tolist(),
+                "z_abs": 0.0,
+                "ion_name": "H I 1215.67",
+                "rest_wave_a": rest_wave_a,
+                "f_osc": 0.4164,
+                "v_min_kms": -150.0,
+                "v_max_kms": 150.0,
+            }
+        )
+        summary = out["summary"]
+        assert abs(summary["v_50_kms"]) < 1e-6, f"dv={dv}: expected v_50=0, got {summary['v_50_kms']}"
+        assert (
+            abs(summary["v_05_kms"] + summary["v_95_kms"]) < 1e-6
+        ), f"dv={dv}: expected v_05 + v_95 = 0, got {summary['v_05_kms']}, {summary['v_95_kms']}"
+
+
+def test_r14_aodm_executes_installed_rbcodes_upstream_and_exports_v3_script(monkeypatch):
+    import types
+
+    rest_wave_a = 1031.9261
+    z_abs = 0.226
+    obs_c = rest_wave_a * (1.0 + z_abs)
+    vel = np.linspace(-300.0, 300.0, 241)
+    wave = obs_c * (1.0 + vel / usw.C_KMS)
+    flux = np.exp(-0.9 * np.exp(-0.5 * (vel / 25.0) ** 2))
+    err = np.full_like(wave, 0.02)
+    cont = np.ones_like(wave)
+
+    class FakeRbSpec:
+        def __init__(self, w, f, e):
+            self.flux_slice = np.asarray(f, dtype=float)
+            self.error_slice = np.asarray(e, dtype=float)
+
+        @classmethod
+        def from_data(cls, w, f, e):
+            return cls(w, f, e)
+
+        def shift_spec(self, z):
+            self.z = z
+
+        def slice_spec(self, lam, vmin, vmax, use_vel=True):
+            self.trans_wave = float(lam)
+
+        def compute_EW(self, lam, vmin=-150.0, vmax=150.0, SNR=True):
+            self.W = 0.195
+            self.W_e = 0.011
+            self.logN = 14.35
+            self.logN_e = 0.03
+            self.vel_centroid = -1.5
+            self.v90 = 84.0
+            self.fval = 0.13254
+            self.trans_wave = float(lam)
+
+    rb_mod = types.ModuleType("rbcodes")
+    rb_mod.__version__ = "3.1.0-mock"
+    guis_mod = types.ModuleType("rbcodes.GUIs")
+    rb_spec_mod = types.ModuleType("rbcodes.GUIs.rb_spec")
+    rb_spec_mod.rb_spec = FakeRbSpec
+
+    monkeypatch.setitem(sys.modules, "rbcodes", rb_mod)
+    monkeypatch.setitem(sys.modules, "rbcodes.GUIs", guis_mod)
+    monkeypatch.setitem(sys.modules, "rbcodes.GUIs.rb_spec", rb_spec_mod)
+    monkeypatch.setattr(
+        usw,
+        "_probe_module",
+        lambda mod, dist: (True, "3.1.0-mock") if mod == "rbcodes" else (False, None),
+    )
+
+    out = usw.handle_run_step(
+        {
+            "step": "aodm",
+            "wave_a": wave.tolist(),
+            "flux": flux.tolist(),
+            "err": err.tolist(),
+            "continuum": cont.tolist(),
+            "z_abs": z_abs,
+            "ion_name": "O VI 1031.93",
+            "rest_wave_a": rest_wave_a,
+            "f_osc": 0.13254,
+            "v_min_kms": -150.0,
+            "v_max_kms": 150.0,
+        }
+    )
+    assert out["engine_mode"] == "upstream"
+    assert out["engine_package"] == "rbcodes"
+    assert out["engine_version"] == "3.1.0-mock"
+    assert out["provenance_label"] == "Native Upstream"
+    assert out["summary"]["ew_rest_ma"] == 195.0
+    assert out["summary"]["log_n_aodm"] == 14.35
+    assert "from rbcodes.GUIs.rb_spec import rb_spec" in out["python_script"]
+    assert "Legendre=" in out["python_script"]
+    assert "f0=" not in out["python_script"]
+    assert "from rbcodes.IGM" not in out["python_script"]
+

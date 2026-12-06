@@ -9,8 +9,25 @@ import { UI_SANS } from '../utils/typography';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
-import { bindRovingTablist } from '../lib/rovingTablist';
-import { setDetectedOnlyBadge } from '../lib/engineLabel';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import {
+  TOOLKIT_UPLOAD_WITH_HDF5_ACCEPT,
+  exportToolkitCsv,
+  exportToolkitJson,
+  formatEngineProvenance,
+  parseUploadedToolkitFile,
+  triggerToolkitEnvInstall,
+  type EngineProvenanceMode,
+  type UploadedToolkitDataset,
+} from '../lib/toolkitRealTools';
+import {
+  extractPhotometryPointsFromDataset,
+  isManagedEnvReady,
+  probeUpstreamSedPackage,
+  runUpstreamSedEngine,
+  type SedPhotometryInputPoint,
+  type UpstreamSedExecutionResult,
+} from '../lib/sedSpectraRealTools';
 export type BagpipesTabId = 'joint' | 'sfh' | 'script';
 export type BagpipesPresetId =
   | 'quiescent_z1'
@@ -292,6 +309,13 @@ export class BagpipesToolkitModal {
   private params: PresetDefaults = { ...BAGPIPES_PRESET_DEFAULTS.quiescent_z1 };
 
   private data: BagpipesRunResult | null = null;
+  private engineStatus: BagpipesEngineStatus | null = null;
+  private sedEnvReady = false;
+  private activeEngineMode: EngineProvenanceMode = 'analytical_preview';
+  private upstreamResult: UpstreamSedExecutionResult | null = null;
+  private uploadedDataset: UploadedToolkitDataset | null = null;
+  private uploadedPoints: SedPhotometryInputPoint[] | null = null;
+  private installBusy = false;
   private engineStatusLoaded = false;
   private fetchTimer: number | null = null;
   private reqSeq = 0;
@@ -301,6 +325,7 @@ export class BagpipesToolkitModal {
 
   private statusEl!: HTMLElement;
   private engineMetaEl!: HTMLElement;
+  private engineBadgeEl: HTMLElement | null = null;
   private kpiStripEl!: HTMLElement;
   private posteriorTableBodyEl!: HTMLElement;
   private photTableBodyEl!: HTMLElement;
@@ -371,7 +396,7 @@ export class BagpipesToolkitModal {
 
   close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;
     this.openFlag = false;
     this.reqSeq++;
@@ -437,6 +462,7 @@ export class BagpipesToolkitModal {
             <span class="sps-header-icon" aria-hidden="true">${iconSvg('jwst-prism', 14)}</span>
             <h2 class="sps-title">${formatMathHtml('Bagpipes Spectro-Photometric Galaxy Studio')}</h2>
             <span class="sps-status mono" data-slot="status" aria-live="polite">Ready</span>
+            <span class="sps-card-meta mono" data-slot="engine-badge" data-tooltip="${PREVIEW_MODEL_TOOLTIP}">Analytical Preview</span>
           </div>
           <div class="sps-header-controls">
             <label class="sps-select-wrap">
@@ -448,8 +474,12 @@ export class BagpipesToolkitModal {
                 <option value="jwst_highz_z6">JWST High-z LBG (z = 6.20)</option>
               </select>
             </label>
-            ${this.opts.onRunUpstream ? '<button type="button" class="sps-btn" data-action="run-upstream" data-tooltip="Hand off photometry and redshift to the real upstream BAGPIPES Python runner in the managed sed env">Run Upstream</button>' : ''}
+            <button type="button" class="sps-btn" data-action="install-env" style="display:none;" data-tooltip="Install managed Python uv environment 'sed' with Bagpipes and FSPS">Install Managed Env (sed)</button>
+            <button type="button" class="sps-btn" data-action="run-upstream" style="display:none;" data-tooltip="Execute real upstream BAGPIPES Python fitting in the managed sed env">Run Upstream</button>
+            ${this.opts.onRunUpstream ? '<button type="button" class="sps-btn" data-action="handoff-workbench" data-tooltip="Open photometry and redshift in Upstream SED Workbench">SED Lab</button>' : ''}
             <button type="button" class="sps-btn" data-action="export-python">run_bagpipes.py</button>
+            <button type="button" class="sps-btn" data-action="export-csv">CSV</button>
+            <button type="button" class="sps-btn" data-action="export-json">JSON</button>
             <button type="button" class="sps-btn" data-action="export-bibtex">BibTeX</button>
             <button type="button" class="sps-close-btn" data-action="close" aria-label="Close Bagpipes Studio">
               ${iconSvg('close', 14)}
@@ -458,13 +488,13 @@ export class BagpipesToolkitModal {
         </header>
 
         <nav class="sps-tabs" role="tablist" aria-label="Bagpipes Studio Views">
-          <button type="button" class="sps-tab-btn active" role="tab" aria-selected="true" data-tab="joint">
+          <button type="button" class="sps-tab-btn active" role="tab" tabindex="0" aria-selected="true" data-tab="joint">
             ${formatMathHtml('1. Joint Spectrum & Photometry')}
           </button>
-          <button type="button" class="sps-tab-btn" role="tab" aria-selected="false" data-tab="sfh">
+          <button type="button" class="sps-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="sfh">
             ${formatMathHtml('2. SFH & Posterior')}
           </button>
-          <button type="button" class="sps-tab-btn" role="tab" aria-selected="false" data-tab="script">
+          <button type="button" class="sps-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="script">
             ${formatMathHtml('3. Canonical run_bagpipes.py')}
           </button>
         </nav>
@@ -593,6 +623,18 @@ export class BagpipesToolkitModal {
                 <span>Nebular Emission</span>
               </label>
             </div>
+
+            <div class="sps-slider-row" style="margin-top:8px;">
+              <div class="sps-slider-head">
+                <span>User Photometry / SED Data</span>
+              </div>
+              <input id="bagpipes-upload-input" type="file" accept="${TOOLKIT_UPLOAD_WITH_HDF5_ACCEPT}" data-input="upload-file" style="display:none;" aria-label="Upload user photometry or spectrum file" />
+              <div style="display:flex;gap:6px;margin-top:4px;">
+                <button type="button" class="sps-btn" data-action="upload-file" style="flex:1;">Upload CSV / FITS / HDF5</button>
+                <button type="button" class="sps-btn" data-action="clear-upload" style="display:none;">Clear</button>
+              </div>
+              <div class="sps-card-meta mono" data-role="upload-status" style="margin-top:4px;white-space:normal;">No user dataset loaded</div>
+            </div>
           </aside>
 
           <main class="sps-main">
@@ -606,7 +648,7 @@ export class BagpipesToolkitModal {
                     <span class="sps-card-meta mono" data-slot="spec-meta">3400 to 7200 Å</span>
                   </div>
                   <div class="sps-canvas-wrap">
-                    <canvas data-canvas="spectrum"></canvas>
+                    <canvas role="img" data-canvas="spectrum" aria-label="Bagpipes spectrum plot"></canvas>
                   </div>
                 </div>
                 <div class="sps-canvas-card">
@@ -615,7 +657,7 @@ export class BagpipesToolkitModal {
                     <span class="sps-card-meta mono" data-slot="phot-meta">12 Bands (u to F444W)</span>
                   </div>
                   <div class="sps-canvas-wrap">
-                    <canvas data-canvas="photometry"></canvas>
+                    <canvas role="img" data-canvas="photometry" aria-label="Bagpipes photometry plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -650,7 +692,7 @@ export class BagpipesToolkitModal {
                   <span class="sps-card-meta mono" data-slot="sfh-meta">--</span>
                 </div>
                 <div class="sps-canvas-wrap">
-                  <canvas data-canvas="sfh"></canvas>
+                  <canvas role="img" data-canvas="sfh" aria-label="Bagpipes star formation history plot"></canvas>
                 </div>
               </div>
 
@@ -698,6 +740,8 @@ export class BagpipesToolkitModal {
 
     this.statusEl = this.el.querySelector('[data-slot="status"]')!;
     this.engineMetaEl = this.el.querySelector('[data-slot="engine-meta"]')!;
+    this.engineBadgeEl = this.el.querySelector('[data-slot="engine-badge"]');
+    this.renderEngineBadge();
     this.kpiStripEl = this.el.querySelector('[data-slot="kpi-strip"]')!;
     this.posteriorTableBodyEl = this.el.querySelector('[data-slot="posterior-tbody"]')!;
     this.photTableBodyEl = this.el.querySelector('[data-slot="phot-tbody"]')!;
@@ -726,9 +770,15 @@ export class BagpipesToolkitModal {
         case 'close':
           this.close();
           break;
+        case 'install-env':
+          void this.installManagedEnv();
+          break;
         case 'run-upstream':
+          void this.runUpstreamModel();
+          break;
+        case 'handoff-workbench':
           if (this.opts.onRunUpstream) {
-            const pts = (this.data?.photometry ?? []).map((p) => ({
+            const pts = this.uploadedPoints ?? (this.data?.photometry ?? []).map((p) => ({
               label: p.band,
               wave_um: p.lambda_eff_um,
               flux_ujy: p.flux_obs_ujy,
@@ -738,8 +788,23 @@ export class BagpipesToolkitModal {
             this.opts.onRunUpstream({ redshift: this.params.redshift, points: pts });
           }
           break;
+        case 'upload-file':
+          this.el.querySelector<HTMLInputElement>('[data-input="upload-file"]')?.click();
+          break;
+        case 'clear-upload':
+          this.uploadedDataset = null;
+          this.uploadedPoints = null;
+          this.syncUploadUi();
+          this.redrawActiveTab();
+          break;
         case 'export-python':
           this.downloadTextFile('run_bagpipes.py', this.data?.python_script ?? '', 'text/x-python');
+          break;
+        case 'export-csv':
+          this.exportCsv();
+          break;
+        case 'export-json':
+          this.exportJson();
           break;
         case 'copy-python':
           void this.copyScript();
@@ -784,6 +849,13 @@ export class BagpipesToolkitModal {
     nebCheck.addEventListener('change', () => {
       this.params.includeNebular = nebCheck.checked;
       this.scheduleRun();
+    });
+
+    const uploadInput = this.el.querySelector<HTMLInputElement>('[data-input="upload-file"]');
+    uploadInput?.addEventListener('change', () => {
+      const file = uploadInput.files?.[0];
+      uploadInput.value = '';
+      if (file) void this.handleFileUpload(file);
     });
 
     this.el.querySelectorAll<HTMLInputElement>('input[data-slider]').forEach((input) => {
@@ -859,11 +931,7 @@ export class BagpipesToolkitModal {
   }
 
   private syncTabButtons(): void {
-    this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
-      const active = btn.dataset.tab === this.activeTab;
-      btn.classList.toggle('active', active);
-      btn.setAttribute('aria-selected', String(active));
-    });
+    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]')), (btn) => btn.dataset.tab === this.activeTab);
     this.el.querySelectorAll<HTMLElement>('[data-panel]').forEach((panel) => {
       panel.classList.toggle('active', panel.dataset.panel === this.activeTab);
     });
@@ -877,30 +945,224 @@ export class BagpipesToolkitModal {
     }, 90);
   }
 
+  private currentProvenance() {
+    const installed = Boolean(this.engineStatus?.external_available || this.sedEnvReady);
+    return formatEngineProvenance({
+      toolkitName: 'Bagpipes',
+      packageLabel: 'bagpipes',
+      envGroup: 'sed',
+      activeMode: this.activeEngineMode,
+      upstreamInstalled: installed,
+      upstreamVersion: this.upstreamResult?.engine_version ?? this.engineStatus?.external_version ?? null,
+    });
+  }
+
+  private renderEngineBadge(): void {
+    const prov = this.currentProvenance();
+    const tooltip = prov.isUpstream
+      ? prov.tooltip
+      : `${PREVIEW_MODEL_TOOLTIP} ${this.engineStatus?.note ?? ''}`.trim();
+    if (this.engineBadgeEl) {
+      this.engineBadgeEl.textContent = prov.badgeText;
+      this.engineBadgeEl.dataset.tooltip = tooltip;
+    }
+    if (this.engineMetaEl) {
+      this.engineMetaEl.textContent = prov.badgeText;
+      this.engineMetaEl.dataset.tooltip = tooltip;
+    }
+    const installBtn = this.el.querySelector<HTMLButtonElement>('[data-action="install-env"]');
+    if (installBtn) {
+      installBtn.style.display = prov.installVisible ? 'inline-block' : 'none';
+      installBtn.textContent = prov.installLabel;
+      installBtn.disabled = this.installBusy;
+    }
+    const upstreamBtn = this.el.querySelector<HTMLButtonElement>('[data-action="run-upstream"]');
+    if (upstreamBtn) {
+      upstreamBtn.style.display = prov.upstreamInstalled ? 'inline-block' : 'none';
+    }
+  }
+
+  private async handleFileUpload(file: File): Promise<void> {
+    try {
+      const ds = await parseUploadedToolkitFile(file);
+      this.uploadedDataset = ds;
+      this.uploadedPoints = extractPhotometryPointsFromDataset(ds);
+      this.syncUploadUi();
+      this.statusEl.textContent = `Loaded ${ds.summary}`;
+      this.opts.onNotify?.('Loaded user photometry', ds.summary);
+      this.redrawActiveTab();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.statusEl.textContent = `Upload failed: ${msg}`;
+      this.opts.onNotify?.('Upload failed', msg);
+    }
+  }
+
+  private syncUploadUi(): void {
+    const st = this.el.querySelector<HTMLElement>('[data-role="upload-status"]');
+    const clr = this.el.querySelector<HTMLButtonElement>('[data-action="clear-upload"]');
+    if (st) {
+      if (this.uploadedDataset) {
+        const ptInfo = this.uploadedPoints ? ` (${this.uploadedPoints.length} SED pts mapped)` : '';
+        st.textContent = `${this.uploadedDataset.summary}${ptInfo}`;
+      } else {
+        st.textContent = 'No user dataset loaded';
+      }
+    }
+    if (clr) clr.style.display = this.uploadedDataset ? 'inline-block' : 'none';
+  }
+
+  private async installManagedEnv(): Promise<void> {
+    if (this.installBusy) return;
+    this.installBusy = true;
+    this.renderEngineBadge();
+    const res = await triggerToolkitEnvInstall({
+      envGroup: 'sed',
+      backendId: 'bagpipes',
+      onProgress: (txt) => {
+        this.statusEl.textContent = `Installing sed env: ${txt.slice(0, 64)}`;
+      },
+    });
+    this.installBusy = false;
+    if (res.ok) {
+      this.engineStatusLoaded = false;
+      this.opts.onNotify?.('Managed env installed', 'bagpipes ready in sed env');
+      await this.loadEngineStatus();
+    } else {
+      this.statusEl.textContent = `Install failed: ${res.error ?? 'Unknown error'}`;
+      this.renderEngineBadge();
+    }
+  }
+
+  private async runUpstreamModel(): Promise<void> {
+    const pts =
+      this.uploadedPoints ??
+      (this.data?.photometry ?? [])
+        .filter((p) => p.flux_obs_ujy > 0)
+        .map((p) => ({
+          label: p.band,
+          wave_um: p.lambda_eff_um,
+          flux_ujy: p.flux_obs_ujy,
+          err_ujy: Math.max(p.flux_err_ujy, 1e-4),
+        }));
+    if (pts.length === 0) {
+      this.statusEl.textContent = 'Run preview or upload photometry before executing upstream Bagpipes.';
+      return;
+    }
+    this.statusEl.textContent = 'Running real upstream Bagpipes in managed sed env...';
+    const zLo = Math.max(0.01, Number((this.params.redshift - 0.5).toFixed(2)));
+    const zHi = Number((this.params.redshift + 0.5).toFixed(2));
+    const res = await runUpstreamSedEngine({
+      engine: 'bagpipes',
+      sampler: 'auto',
+      dataKind: 'photometry',
+      points: pts,
+      priors: {
+        z: [zLo, zHi],
+        log_mstar: [7.0, 12.5],
+        av_mag: [0.0, 4.0],
+        log_age_gyr: [-1.5, 1.1],
+        log_z_zsun: [-2.0, 0.4],
+      },
+      sfhModel: this.params.sfhKind === 'delayed_tau' ? 'delayed' : 'exponential',
+      dustLaw: this.params.dustLaw,
+    });
+    if (res.ok && res.engine_mode === 'upstream') {
+      this.upstreamResult = res;
+      this.activeEngineMode = 'upstream';
+      this.renderEngineBadge();
+      if (res.reproducible_script) {
+        this.scriptCodeEl.textContent = res.reproducible_script;
+      }
+      const bf = res.best_fit;
+      this.statusEl.textContent = `Upstream Bagpipes v${res.engine_version ?? ''} (${res.sampler_used}): z=${bf?.z.toFixed(3) ?? '--'}, chi2=${res.chi2.toFixed(2)}`;
+      this.redrawActiveTab();
+      this.opts.onNotify?.(
+        `Upstream Bagpipes v${res.engine_version ?? ''}`,
+        `Reduced chi2 = ${res.reduced_chi2.toFixed(2)}`,
+      );
+    } else {
+      this.activeEngineMode = 'analytical_preview';
+      this.renderEngineBadge();
+      this.statusEl.textContent = res.fallback_reason ?? res.error ?? 'Upstream Bagpipes unavailable; Analytical Preview active';
+      this.opts.onNotify?.('Analytical Preview active', this.statusEl.textContent);
+    }
+  }
+
+  private exportJson(): void {
+    if (!this.data) return;
+    const prov = this.currentProvenance();
+    exportToolkitJson(
+      `bagpipes_${this.preset}_z${this.params.redshift.toFixed(2)}.json`,
+      {
+        toolkit: 'bagpipes',
+        engine_mode: prov.mode,
+        engine_label: prov.badgeText,
+        env_group: 'sed',
+        upstream_version: this.upstreamResult?.engine_version ?? this.engineStatus?.external_version ?? null,
+        uploaded_file: this.uploadedDataset?.filename ?? null,
+        uploaded_rows: this.uploadedDataset?.rowCount ?? 0,
+      },
+      this.params,
+      {
+        analytical_preview: this.data,
+        upstream: this.upstreamResult,
+      },
+    );
+    this.opts.onNotify?.('Exported Bagpipes JSON', prov.badgeText);
+  }
+
+  private exportCsv(): void {
+    if (!this.data) return;
+    exportToolkitCsv(
+      `bagpipes_${this.preset}_photometry.csv`,
+      ['band', 'lambda_eff_um', 'flux_obs_ujy', 'flux_err_ujy', 'flux_model_ujy', 'residual_sigma'],
+      this.data.photometry.map((p) => [
+        p.band,
+        p.lambda_eff_um,
+        p.flux_obs_ujy,
+        p.flux_err_ujy,
+        p.flux_model_ujy,
+        p.residual_sigma,
+      ]),
+    );
+    this.opts.onNotify?.('Exported Bagpipes CSV', `${this.data.photometry.length} bands`);
+  }
+
   private async loadEngineStatus(): Promise<void> {
     const seq = ++this.statusSeq;
     this.statusAbortController?.abort();
     const controller = new AbortController();
     this.statusAbortController = controller;
     try {
-      const resp = await fetch(`${API_BASE}/api/toolkits/bagpipes/status`, {
-        signal: controller.signal,
-      });
-      if (!resp.ok) return;
-      const status = (await resp.json()) as BagpipesEngineStatus;
+      const [resp, sedPkg, envReady] = await Promise.all([
+        fetch(`${API_BASE}/api/toolkits/bagpipes/status`, {
+          signal: controller.signal,
+        }),
+        probeUpstreamSedPackage('bagpipes', { signal: controller.signal }),
+        isManagedEnvReady('sed', { signal: controller.signal }),
+      ]);
       if (seq !== this.statusSeq || !this.openFlag || controller.signal.aborted) return;
-      this.engineStatusLoaded = true;
-      if (status.external_available && status.external_version) {
-        setDetectedOnlyBadge(this.engineMetaEl, `Bagpipes ${status.external_version}`);
-      } else {
-        this.engineMetaEl.textContent = 'Preview model';
-        this.engineMetaEl.dataset.tooltip = `${PREVIEW_MODEL_TOOLTIP} ${status.note}`;
+      if (resp.ok) {
+        const status = (await resp.json()) as BagpipesEngineStatus;
+        if (seq !== this.statusSeq || !this.openFlag || controller.signal.aborted) return;
+        this.engineStatus = status;
       }
+      if (sedPkg?.installed && this.engineStatus) {
+        this.engineStatus = {
+          ...this.engineStatus,
+          external_available: true,
+          external_version: sedPkg.version ?? this.engineStatus.external_version,
+        };
+      }
+      this.sedEnvReady = envReady || Boolean(sedPkg?.installed);
+      this.engineStatusLoaded = true;
+      this.renderEngineBadge();
     } catch (err) {
       if (isAbortError(err) || controller.signal.aborted || seq !== this.statusSeq || !this.openFlag) {
         return;
       }
-      this.engineMetaEl.textContent = 'Preview model';
+      this.renderEngineBadge();
     } finally {
       if (this.statusAbortController === controller) {
         this.statusAbortController = null;
@@ -948,6 +1210,8 @@ export class BagpipesToolkitModal {
       const res = (await resp.json()) as BagpipesRunResult;
       if (seq !== this.reqSeq || !this.openFlag || controller.signal.aborted) return;
       this.data = res;
+      this.activeEngineMode = 'analytical_preview';
+      this.renderEngineBadge();
       const clamped = res.clamped ?? [];
       this.statusEl.textContent = clamped.length ? `${res.summary.quenching_state}, inputs clamped` : res.summary.quenching_state;
       if (clamped.length) this.statusEl.dataset.tooltip = `Clamped to the model range: ${clamped.join(', ')}`;
@@ -1194,6 +1458,18 @@ export class BagpipesToolkitModal {
     for (const p of phot) {
       yMax = Math.max(yMax, p.flux_model_ujy, p.flux_obs_ujy + p.flux_err_ujy);
     }
+    if (this.uploadedPoints) {
+      for (const up of this.uploadedPoints) {
+        yMax = Math.max(yMax, up.flux_ujy + up.err_ujy);
+      }
+    }
+    if (this.upstreamResult?.engine_mode === 'upstream') {
+      for (const sp of this.upstreamResult.sed_curve) {
+        if (sp.wave_um >= 0.25 && sp.wave_um <= 5.5) {
+          yMax = Math.max(yMax, sp.model_ujy);
+        }
+      }
+    }
     yMax = Math.max(yMax * 1.15, 1e-3);
 
     const sx = (um: number) => pad.l + ((Math.log10(Math.max(um, 0.2)) - logXMin) / (logXMax - logXMin)) * pw;
@@ -1239,6 +1515,45 @@ export class BagpipesToolkitModal {
       ctx.beginPath();
       ctx.arc(x, yObs, 3.8, 0, Math.PI * 2);
       ctx.fill();
+    }
+
+    // Upstream Bagpipes SED curve overlay when executed
+    if (this.upstreamResult?.engine_mode === 'upstream' && this.upstreamResult.sed_curve.length > 1) {
+      ctx.strokeStyle = '#34d399';
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      let started = false;
+      for (const sp of this.upstreamResult.sed_curve) {
+        if (sp.wave_um < 0.25 || sp.wave_um > 5.5) continue;
+        const x = sx(sp.wave_um);
+        const y = sy(sp.model_ujy);
+        if (!started) {
+          ctx.moveTo(x, y);
+          started = true;
+        } else {
+          ctx.lineTo(x, y);
+        }
+      }
+      ctx.stroke();
+    }
+
+    // Uploaded user photometry overlay
+    if (this.uploadedPoints && this.uploadedPoints.length > 0) {
+      ctx.fillStyle = '#34d399';
+      ctx.strokeStyle = '#10b981';
+      ctx.lineWidth = 1.4;
+      for (const up of this.uploadedPoints) {
+        if (up.wave_um < 0.2 || up.wave_um > 6.0) continue;
+        const x = sx(up.wave_um);
+        const y = sy(up.flux_ujy);
+        ctx.beginPath();
+        ctx.moveTo(x, sy(up.flux_ujy + up.err_ujy));
+        ctx.lineTo(x, sy(Math.max(0, up.flux_ujy - up.err_ujy)));
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.rect(x - 3, y - 3, 6, 6);
+        ctx.fill();
+      }
     }
 
     ctx.strokeStyle = pal.axis;

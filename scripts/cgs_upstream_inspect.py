@@ -22,6 +22,7 @@ Security:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib
 import importlib.metadata
 import importlib.util
@@ -48,9 +49,8 @@ UPSTREAM_MODULE_TO_TOOLKIT: dict[str, str] = {
     # 4. pynbody-tangos
     "pynbody": "pynbody-tangos",
     "tangos": "pynbody-tangos",
-    # 5. rockstar
+    # 5. rockstar (Consistent-Trees / ROCKSTAR Python analysis via ytree)
     "ytree": "rockstar",
-    "rockstar": "rockstar",
     # 6. bagpipes
     "bagpipes": "bagpipes",
     # 7. pyneb
@@ -69,6 +69,7 @@ UPSTREAM_MODULE_TO_TOOLKIT: dict[str, str] = {
     "despotic": "radex",
     "spectralradex": "radex",
     "pyradex": "radex",
+    "pythonradex": "radex",
     # 12. phoebe
     "phoebe": "phoebe",
     # 13. skirt
@@ -120,6 +121,7 @@ UPSTREAM_MODULE_TO_TOOLKIT: dict[str, str] = {
     "gizmo_analysis": "gizmo-fire",
     "halo_analysis": "gizmo-fire",
     "fire_studio": "gizmo-fire",
+    "firestudio": "gizmo-fire",
     # 30. msaexp
     "msaexp": "msaexp",
     # 31. linetools
@@ -754,14 +756,15 @@ def _confine_kwarg_value(
             )
         if allowed_roots and (trimmed == "~" or trimmed.startswith(("~/", "/"))):
             expanded = Path(trimmed).expanduser()
+            resolved = expanded.resolve(strict=False)
+            if not _is_within_roots(resolved, allowed_roots):
+                raise ValidationError(
+                    "Path argument in kwargs is outside allowed user data roots",
+                    code="path_not_confined",
+                )
             if expanded.exists():
-                resolved = expanded.resolve()
-                if not _is_within_roots(resolved, allowed_roots):
-                    raise ValidationError(
-                        "Path argument in kwargs is outside allowed user data roots",
-                        code="path_not_confined",
-                    )
                 return str(resolved)
+            return str(resolved)
     return val
 
 
@@ -854,6 +857,7 @@ def run_upstream(
 
     print(
         f"[halosight] invoking {norm_module}.{'.'.join(symbol_parts)} (toolkit={toolkit_id})",
+        file=sys.stderr,
         flush=True,
     )
     try:
@@ -916,6 +920,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     parser = build_arg_parser()
     args = parser.parse_args(argv)
+    real_stdout = sys.stdout
 
     try:
         if args.mode == "allowlist":
@@ -925,33 +930,35 @@ def main(argv: list[str] | None = None) -> int:
                 "toolkit_count": len(set(UPSTREAM_MODULE_TO_TOOLKIT.values())),
                 "modules": sorted(ALLOWED_UPSTREAM_MODULES),
             }
-            print(json.dumps(payload, allow_nan=False))
+            print(json.dumps(payload, allow_nan=False), file=real_stdout)
             return 0
 
         if not args.module:
             raise ValidationError("--module is required")
 
         if args.mode == "inspect":
-            payload = inspect_upstream(
-                module=args.module,
-                symbol=args.symbol,
-                max_symbols=args.max_symbols,
-            )
-            print(json.dumps(payload, allow_nan=False))
+            with contextlib.redirect_stdout(sys.stderr):
+                payload = inspect_upstream(
+                    module=args.module,
+                    symbol=args.symbol,
+                    max_symbols=args.max_symbols,
+                )
+            print(json.dumps(payload, allow_nan=False), file=real_stdout)
             return 0
 
         if args.mode == "run":
             method = args.method or args.symbol
             if not method:
                 raise ValidationError("--method is required in run mode")
-            payload = run_upstream(
-                module=args.module,
-                method=method,
-                kwargs_json=args.kwargs_json,
-                dataset_path=args.dataset_path,
-                output_dir=args.output_dir,
-            )
-            print(json.dumps(payload, allow_nan=False))
+            with contextlib.redirect_stdout(sys.stderr):
+                payload = run_upstream(
+                    module=args.module,
+                    method=method,
+                    kwargs_json=args.kwargs_json,
+                    dataset_path=args.dataset_path,
+                    output_dir=args.output_dir,
+                )
+            print(json.dumps(payload, allow_nan=False), file=real_stdout)
             return 0
 
         raise ValidationError(f"Unknown mode: {args.mode}")

@@ -333,7 +333,7 @@ export type InstrumentPreset =
   | 'XRISM_RESOLVE';
 export type LsfMode = 'instrument' | 'gaussian' | 'none';
 export type VelocityFrame = 'rest' | 'observed';
-export type IonizationTableId = 'hm12' | 'fg20' | 'cie';
+export type IonizationTableId = 'fg11' | 'fg20' | 'cie';
 export type ContinuumOrder = 1 | 2 | 3 | 4;
 export type CosmologyPreset = 'planck18' | 'wmap9' | 'tng';
 
@@ -1052,6 +1052,53 @@ export function getAiKeyStorageMode(provider: AiProviderId): AiKeyStorageMode {
   return 'session';
 }
 
+export type EffectiveAiKeyStorageMode = 'device' | 'session' | 'memory' | 'none';
+
+/**
+ * Report where a provider's active API key is actually persisted:
+ * `'device'` (`localStorage`), `'session'` (`sessionStorage`), `'memory'` (in-memory only),
+ * or `'none'` when no key is configured.
+ */
+export function getEffectiveAiKeyStorageMode(provider: AiProviderId): EffectiveAiKeyStorageMode {
+  const activeKey = getAiProviderApiKey(provider);
+  if (!activeKey) return 'none';
+
+  const providerKey = memoryProviderKeys[provider];
+  if (providerKey && providerKey.length > 0) {
+    const mode = getAiKeyStorageMode(provider);
+    if (mode === 'device') {
+      try {
+        if (localStorage.getItem(`${AI_PROVIDER_DEVICE_KEY_PREFIX}${provider}`)) {
+          return 'device';
+        }
+      } catch {
+        // localStorage unavailable
+      }
+      return 'memory';
+    }
+    try {
+      if (sessionStorage.getItem(`${AI_PROVIDER_SESSION_KEY_PREFIX}${provider}`)) {
+        return 'session';
+      }
+    } catch {
+      // sessionStorage unavailable
+    }
+    return 'memory';
+  }
+
+  // Legacy global fallback (`memoryAiApiKey`)
+  if (isAiSessionStorageOptIn()) {
+    try {
+      if (sessionStorage.getItem(AI_SESSION_KEY_STORAGE)) {
+        return 'session';
+      }
+    } catch {
+      // sessionStorage unavailable
+    }
+  }
+  return 'memory';
+}
+
 function hydrateProviderKeyOnce(provider: AiProviderId): void {
   if (providerKeyHydrated.has(provider)) return;
   providerKeyHydrated.add(provider);
@@ -1079,22 +1126,34 @@ function hydrateProviderKeyOnce(provider: AiProviderId): void {
 export function setAiKeyStorageMode(provider: AiProviderId, mode: AiKeyStorageMode): void {
   hydrateProviderKeyOnce(provider);
   const existing = memoryProviderKeys[provider] ?? '';
-  try {
-    if (mode === 'device') {
+  if (mode === 'device') {
+    try {
       localStorage.setItem(`${AI_PROVIDER_KEY_MODE_PREFIX}${provider}`, 'device');
-      sessionStorage.removeItem(`${AI_PROVIDER_SESSION_KEY_PREFIX}${provider}`);
       if (existing) {
         localStorage.setItem(`${AI_PROVIDER_DEVICE_KEY_PREFIX}${provider}`, existing);
       }
-    } else {
+    } catch {
+      // localStorage unavailable
+    }
+    try {
+      sessionStorage.removeItem(`${AI_PROVIDER_SESSION_KEY_PREFIX}${provider}`);
+    } catch {
+      // sessionStorage unavailable
+    }
+  } else {
+    try {
       localStorage.removeItem(`${AI_PROVIDER_KEY_MODE_PREFIX}${provider}`);
       localStorage.removeItem(`${AI_PROVIDER_DEVICE_KEY_PREFIX}${provider}`);
+    } catch {
+      // localStorage unavailable
+    }
+    try {
       if (existing) {
         sessionStorage.setItem(`${AI_PROVIDER_SESSION_KEY_PREFIX}${provider}`, existing);
       }
+    } catch {
+      // sessionStorage unavailable
     }
-  } catch {
-    // storage unavailable
   }
 }
 
@@ -1122,26 +1181,38 @@ export function setAiProviderApiKey(
   } else {
     delete memoryProviderKeys[provider];
   }
-  try {
-    if (effectiveMode === 'device') {
+  if (effectiveMode === 'device') {
+    try {
       localStorage.setItem(`${AI_PROVIDER_KEY_MODE_PREFIX}${provider}`, 'device');
-      sessionStorage.removeItem(`${AI_PROVIDER_SESSION_KEY_PREFIX}${provider}`);
       if (cleaned) {
         localStorage.setItem(`${AI_PROVIDER_DEVICE_KEY_PREFIX}${provider}`, cleaned);
       } else {
         localStorage.removeItem(`${AI_PROVIDER_DEVICE_KEY_PREFIX}${provider}`);
       }
-    } else {
+    } catch {
+      // localStorage unavailable
+    }
+    try {
+      sessionStorage.removeItem(`${AI_PROVIDER_SESSION_KEY_PREFIX}${provider}`);
+    } catch {
+      // sessionStorage unavailable
+    }
+  } else {
+    try {
       localStorage.removeItem(`${AI_PROVIDER_KEY_MODE_PREFIX}${provider}`);
       localStorage.removeItem(`${AI_PROVIDER_DEVICE_KEY_PREFIX}${provider}`);
+    } catch {
+      // localStorage unavailable
+    }
+    try {
       if (cleaned) {
         sessionStorage.setItem(`${AI_PROVIDER_SESSION_KEY_PREFIX}${provider}`, cleaned);
       } else {
         sessionStorage.removeItem(`${AI_PROVIDER_SESSION_KEY_PREFIX}${provider}`);
       }
+    } catch {
+      // sessionStorage unavailable
     }
-  } catch {
-    // storage unavailable
   }
   return cleaned.length > 0;
 }
@@ -1151,9 +1222,13 @@ export function clearAiProviderApiKey(provider: AiProviderId): void {
   providerKeyHydrated.add(provider);
   try {
     sessionStorage.removeItem(`${AI_PROVIDER_SESSION_KEY_PREFIX}${provider}`);
+  } catch {
+    // sessionStorage unavailable
+  }
+  try {
     localStorage.removeItem(`${AI_PROVIDER_DEVICE_KEY_PREFIX}${provider}`);
   } catch {
-    // storage unavailable
+    // localStorage unavailable
   }
   if (provider === 'openrouter' || provider === getActiveAiProviderSafe()) {
     clearAiSessionApiKey();
@@ -1340,8 +1415,11 @@ function isValidVelocityFrame(v: unknown): v is VelocityFrame {
   return v === 'rest' || v === 'observed';
 }
 
-function isValidIonizationTable(v: unknown): v is IonizationTableId {
-  return v === 'hm12' || v === 'fg20' || v === 'cie';
+function normalizeIonizationTable(v: unknown): IonizationTableId | null {
+  if (v === 'fg11' || v === 'fg20' || v === 'cie') return v;
+  // Migrate legacy persisted 'hm12' setting (which always backed c17-fg11) to 'fg11'.
+  if (v === 'hm12') return 'fg11';
+  return null;
 }
 
 function normalizeContinuumOrder(v: unknown): ContinuumOrder {
@@ -1629,7 +1707,7 @@ export function getDefaultSettings(): StudioSettings {
     defaultInstrument: 'COS_G130M',
     lsfMode: 'instrument',
     velocityFrame: 'rest',
-    ionizationTable: 'hm12',
+    ionizationTable: 'fg11',
     continuumOrder: 2,
     cosmologyPreset: 'planck18',
 
@@ -1766,7 +1844,8 @@ export function sanitizeSettingsPatch(
   if (isValidInstrument(raw.defaultInstrument)) out.defaultInstrument = raw.defaultInstrument;
   if (isValidLsfMode(raw.lsfMode)) out.lsfMode = raw.lsfMode;
   if (isValidVelocityFrame(raw.velocityFrame)) out.velocityFrame = raw.velocityFrame;
-  if (isValidIonizationTable(raw.ionizationTable)) out.ionizationTable = raw.ionizationTable;
+  const normIonTable = normalizeIonizationTable(raw.ionizationTable);
+  if (normIonTable) out.ionizationTable = normIonTable;
   if (typeof raw.continuumOrder === 'number' && Number.isFinite(raw.continuumOrder)) {
     out.continuumOrder = normalizeContinuumOrder(raw.continuumOrder);
   }

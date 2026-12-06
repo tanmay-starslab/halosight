@@ -15,10 +15,14 @@
 //! - Pure-Rust round-trip validator (`inspect_fits_header` and `read_fits_f32_pixels`) verifying
 //!   block alignment, header syntax, WCS cards, and payload integrity.
 
+use crate::emissivity::surface_brightness_cgs;
 use crate::ionization::{ion_number_density, IonId};
 use crate::snapshot::{GasSnapshot, SimFormat};
-use crate::volume::{evaluate_cell_field, evaluate_cell_linear_snapshot, VolumeField};
-use crate::xray::{cell_volume_kpc3, xray_cooling_soft_cgs, ARCMIN2_PER_SR, KPC_TO_CM, XRAY_T_MIN_K};
+use crate::volume::{evaluate_cell_linear_snapshot, VolumeField};
+use crate::xray::{
+    cell_volume_kpc3, xray_cooling_hard_cgs, xray_cooling_soft_cgs, ARCMIN2_PER_SR, KPC_TO_CM,
+    XRAY_T_MIN_K,
+};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 
@@ -78,7 +82,7 @@ impl Default for FitsWcsMetadata {
         Self {
             object: "CGS-Snapshot".to_string(),
             origin: FITS_DEFAULT_ORIGIN.to_string(),
-            bunit: "dimensionless".to_string(),
+            bunit: String::new(),
             ctype: [
                 "X-KPC".to_string(),
                 "Y-KPC".to_string(),
@@ -625,8 +629,13 @@ fn build_hdu_bytes(
     } else {
         meta.origin.trim()
     };
-    // An empty BUNIT is the FITS spelling of a dimensionless quantity.
-    let bunit_str = meta.bunit.trim();
+    // An empty BUNIT is the FITS spelling of a dimensionless quantity; astropy rejects 'dimensionless'.
+    let bunit_trimmed = meta.bunit.trim();
+    let bunit_str = if bunit_trimmed.eq_ignore_ascii_case("dimensionless") {
+        ""
+    } else {
+        bunit_trimmed
+    };
 
     cards.push(card_string("OBJECT", object_str, "Target astrophysical object"));
     cards.push(card_string("ORIGIN", origin_str, "FITS file originator"));
@@ -673,7 +682,7 @@ fn build_hdu_bytes(
         cards.push(card_string(CTYPE_KW[i], ct, CTYPE_COMMENT[i]));
         cards.push(card_float(CRPIX_KW[i], crpix, CRPIX_COMMENT[i]));
         cards.push(card_float(CRVAL_KW[i], crval, CRVAL_COMMENT[i]));
-        if valid_cd.is_none() || i >= 2 {
+        if valid_cd.is_none() {
             cards.push(card_float(CDELT_KW[i], cdelt, CDELT_COMMENT[i]));
         }
         cards.push(card_string(CUNIT_KW[i], cu, CUNIT_COMMENT[i]));
@@ -683,6 +692,14 @@ fn build_hdu_bytes(
         cards.push(card_float("CD1_2", cd12, "WCS linear transformation matrix (1,2)"));
         cards.push(card_float("CD2_1", cd21, "WCS linear transformation matrix (2,1)"));
         cards.push(card_float("CD2_2", cd22, "WCS linear transformation matrix (2,2)"));
+        if naxis >= 3 {
+            let cd33 = if meta.cdelt[2].is_finite() && meta.cdelt[2] != 0.0 {
+                meta.cdelt[2]
+            } else {
+                1.0
+            };
+            cards.push(card_float("CD3_3", cd33, "WCS linear transformation matrix (3,3)"));
+        }
     }
 
     if let Some(z) = meta.redshift.filter(|v| v.is_finite()) {
@@ -959,46 +976,25 @@ pub fn inspect_fits_header(bytes: &[u8]) -> Result<FitsHeaderSummary, String> {
                     }
                 }
                 "REDSHIFT" => {
-                    redshift = parse_fits_scalar_token(rhs)
-                        .parse::<f64>()
-                        .ok()
-                        .filter(|v| v.is_finite());
+                    redshift = parse_fits_f64_token(rhs);
                 }
                 "DATAMIN" => {
-                    datamin = parse_fits_scalar_token(rhs)
-                        .parse::<f64>()
-                        .ok()
-                        .filter(|v| v.is_finite());
+                    datamin = parse_fits_f64_token(rhs);
                 }
                 "DATAMAX" => {
-                    datamax = parse_fits_scalar_token(rhs)
-                        .parse::<f64>()
-                        .ok()
-                        .filter(|v| v.is_finite());
+                    datamax = parse_fits_f64_token(rhs);
                 }
                 "CD1_1" => {
-                    cd11 = parse_fits_scalar_token(rhs)
-                        .parse::<f64>()
-                        .ok()
-                        .filter(|v| v.is_finite());
+                    cd11 = parse_fits_f64_token(rhs);
                 }
                 "CD1_2" => {
-                    cd12 = parse_fits_scalar_token(rhs)
-                        .parse::<f64>()
-                        .ok()
-                        .filter(|v| v.is_finite());
+                    cd12 = parse_fits_f64_token(rhs);
                 }
                 "CD2_1" => {
-                    cd21 = parse_fits_scalar_token(rhs)
-                        .parse::<f64>()
-                        .ok()
-                        .filter(|v| v.is_finite());
+                    cd21 = parse_fits_f64_token(rhs);
                 }
                 "CD2_2" => {
-                    cd22 = parse_fits_scalar_token(rhs)
-                        .parse::<f64>()
-                        .ok()
-                        .filter(|v| v.is_finite());
+                    cd22 = parse_fits_f64_token(rhs);
                 }
                 _ => {
                     if let Some(rest) = kw.strip_prefix("NAXIS") {
@@ -1021,26 +1017,20 @@ pub fn inspect_fits_header(bytes: &[u8]) -> Result<FitsHeaderSummary, String> {
                         }
                     } else if let Some(rest) = kw.strip_prefix("CRPIX") {
                         if let Ok(idx) = rest.parse::<usize>() {
-                            if let Ok(v) = parse_fits_scalar_token(rhs).parse::<f64>() {
-                                if v.is_finite() {
-                                    crpix_map.push((idx, v));
-                                }
+                            if let Some(v) = parse_fits_f64_token(rhs) {
+                                crpix_map.push((idx, v));
                             }
                         }
                     } else if let Some(rest) = kw.strip_prefix("CRVAL") {
                         if let Ok(idx) = rest.parse::<usize>() {
-                            if let Ok(v) = parse_fits_scalar_token(rhs).parse::<f64>() {
-                                if v.is_finite() {
-                                    crval_map.push((idx, v));
-                                }
+                            if let Some(v) = parse_fits_f64_token(rhs) {
+                                crval_map.push((idx, v));
                             }
                         }
                     } else if let Some(rest) = kw.strip_prefix("CDELT") {
                         if let Ok(idx) = rest.parse::<usize>() {
-                            if let Ok(v) = parse_fits_scalar_token(rhs).parse::<f64>() {
-                                if v.is_finite() {
-                                    cdelt_map.push((idx, v));
-                                }
+                            if let Some(v) = parse_fits_f64_token(rhs) {
+                                cdelt_map.push((idx, v));
                             }
                         }
                     }
@@ -1193,8 +1183,23 @@ pub fn inspect_fits_header(bytes: &[u8]) -> Result<FitsHeaderSummary, String> {
     })
 }
 
+/// Parse a FITS floating-point scalar token, normalizing legacy Fortran `'D'`/`'d'` exponents.
+fn parse_fits_f64_token(rhs: &str) -> Option<f64> {
+    let tok = parse_fits_scalar_token(rhs);
+    if tok.is_empty() {
+        return None;
+    }
+    if let Ok(v) = tok.parse::<f64>() {
+        return v.is_finite().then_some(v);
+    }
+    tok.replace(['D', 'd'], "E")
+        .parse::<f64>()
+        .ok()
+        .filter(|v| v.is_finite())
+}
+
 /// Round-trip decode helper: validate the Primary HDU header and decode big-endian `BITPIX = -32`
-/// pixels back into a `Vec<f32>`.
+/// pixels back into a `Vec<f32>`, applying non-trivial `BSCALE`/`BZERO` if present.
 pub fn read_fits_f32_pixels(bytes: &[u8]) -> Result<(FitsHeaderSummary, Vec<f32>), String> {
     let summary = inspect_fits_header(bytes)?;
     if summary.bitpix != -32 {
@@ -1203,6 +1208,26 @@ pub fn read_fits_f32_pixels(bytes: &[u8]) -> Result<(FitsHeaderSummary, Vec<f32>
             summary.bitpix
         ));
     }
+    let mut bscale = 1.0_f64;
+    let mut bzero = 0.0_f64;
+    let hdr_bytes = &bytes[..summary.data_offset_bytes];
+    for card_raw in hdr_bytes.as_chunks::<FITS_CARD_BYTES>().0 {
+        if let Ok(card) = std::str::from_utf8(card_raw) {
+            if &card[8..10] == "= " {
+                let kw = card[..8].trim();
+                if kw == "BSCALE" {
+                    if let Some(v) = parse_fits_f64_token(&card[10..]) {
+                        bscale = v;
+                    }
+                } else if kw == "BZERO" {
+                    if let Some(v) = parse_fits_f64_token(&card[10..]) {
+                        bzero = v;
+                    }
+                }
+            }
+        }
+    }
+    let scale_identity = (bscale - 1.0).abs() <= f64::EPSILON && bzero == 0.0;
     let start = summary.data_offset_bytes;
     let count = summary.expected_pixel_count;
     let payload_bytes = count
@@ -1214,7 +1239,12 @@ pub fn read_fits_f32_pixels(bytes: &[u8]) -> Result<(FitsHeaderSummary, Vec<f32>
         .ok_or_else(|| "Unexpected EOF decoding FITS f32 payload".to_string())?;
     let mut pixels = Vec::with_capacity(count);
     for &chunk in payload.as_chunks::<4>().0 {
-        pixels.push(f32::from_be_bytes(chunk));
+        let v = f32::from_be_bytes(chunk);
+        if scale_identity || !v.is_finite() {
+            pixels.push(v);
+        } else {
+            pixels.push(((v as f64) * bscale + bzero) as f32);
+        }
     }
     Ok((summary, pixels))
 }
@@ -1268,6 +1298,8 @@ pub enum Fits2DField {
     Metallicity,
     Ion(IonId),
     Xray,
+    XrayHard,
+    SbLine(usize),
     Derived(VolumeField),
 }
 
@@ -1283,12 +1315,14 @@ impl Fits2DField {
             "nh" | "lognh" | "density" => Some(Self::NH),
             "t" | "temp" | "temperature" | "logt" => Some(Self::Temp),
             "z" | "metallicity" | "logz" => Some(Self::Metallicity),
-            "xray" | "xraysoft" | "xraysoftsb" | "sxsoft" => Some(Self::Xray),
+            "xray" | "xraysb" | "xraysoft" | "xraysoftsb" | "sxsoft" => Some(Self::Xray),
+            "xrayhard" | "xrayhardsb" | "sxhard" => Some(Self::XrayHard),
             _ => match VolumeField::from_name(trimmed) {
                 Some(VolumeField::Ion(ion)) => Some(Self::Ion(ion)),
                 Some(VolumeField::NH) => Some(Self::NH),
                 Some(VolumeField::T) => Some(Self::Temp),
                 Some(VolumeField::Z) => Some(Self::Metallicity),
+                Some(VolumeField::SbLine(idx)) => Some(Self::SbLine(idx)),
                 Some(VolumeField::StarsGri) => None,
                 Some(other) => Some(Self::Derived(other)),
                 None => None,
@@ -1303,6 +1337,8 @@ impl Fits2DField {
             Self::Metallicity => "Z".to_string(),
             Self::Ion(ion) => ion.spec().name.to_string(),
             Self::Xray => "Xray".to_string(),
+            Self::XrayHard => "XrayHard".to_string(),
+            Self::SbLine(idx) => VolumeField::SbLine(idx).canonical_name(),
             Self::Derived(vf) => vf.canonical_name(),
         }
     }
@@ -1312,13 +1348,41 @@ impl Fits2DField {
             Self::NH | Self::Ion(_) => "cm^-2",
             Self::Temp => "K",
             Self::Metallicity => "Zsun",
-            Self::Xray => "erg s^-1 cm^-2 arcmin^-2",
-            Self::Derived(vf) => vf.units(),
+            Self::Xray | Self::XrayHard => "erg s^-1 cm^-2 arcmin^-2",
+            Self::SbLine(_) => "erg s^-1 cm^-2 arcsec^-2",
+            Self::Derived(vf) => match vf {
+                VolumeField::NH | VolumeField::Ion(_) | VolumeField::H2 => "cm^-2",
+                VolumeField::T => "K",
+                VolumeField::Z => "Zsun",
+                VolumeField::ComptonY | VolumeField::Mach => "",
+                VolumeField::Sfr => "Msun yr^-1 kpc^-2",
+                VolumeField::SbLine(_) => "erg s^-1 cm^-2 arcsec^-2",
+                VolumeField::Ksz => "cm^-2 km/s",
+                other => other.units(),
+            },
         }
     }
 
     fn is_weighted_average(self) -> bool {
-        matches!(self, Self::Temp | Self::Metallicity | Self::Derived(_))
+        match self {
+            Self::NH | Self::Ion(_) | Self::Xray | Self::XrayHard | Self::SbLine(_) => false,
+            Self::Temp | Self::Metallicity => true,
+            Self::Derived(vf) => !(vf.is_extensive_density() || matches!(vf, VolumeField::Ksz)),
+        }
+    }
+
+    fn is_log10_weighted(self) -> bool {
+        matches!(
+            self,
+            Self::Derived(
+                VolumeField::Pth
+                    | VolumeField::K
+                    | VolumeField::EM
+                    | VolumeField::Tcool
+                    | VolumeField::Bmag
+                    | VolumeField::PlasmaBeta
+            )
+        )
     }
 }
 
@@ -1330,10 +1394,12 @@ pub const fn fits_simcode_label(fmt: SimFormat) -> &'static str {
         SimFormat::GizmoFire => "GIZMO/FIRE",
         SimFormat::Simba => "SIMBA",
         SimFormat::Eagle => "EAGLE",
+        SimFormat::Swift => "SWIFT",
         SimFormat::AthenaPP => "Athena++",
         SimFormat::Ramses => "RAMSES",
         SimFormat::Enzo => "Enzo",
         SimFormat::YtGeneric => "yt",
+        SimFormat::FitsCube => "FITS",
         SimFormat::CgsBinary => "CGS1",
         SimFormat::NumpyNpz => "NumPy-NPZ",
         SimFormat::Synthetic => "CGS-Synthetic",
@@ -1392,6 +1458,7 @@ pub fn project_snapshot_2d_fits_field(
     let inv_pix_y = 1.0 / pix_y;
     let inv_pix_area = 1.0 / (pix_x * pix_y);
     let weighted = field.is_weighted_average();
+    let log_weighted = field.is_log10_weighted();
     let sb_prefactor =
         1.0 / (4.0 * std::f64::consts::PI * (1.0 + safe_z).powi(4) * ARCMIN2_PER_SR);
     const INV_4PI_3: f64 = 3.0 / (4.0 * std::f64::consts::PI);
@@ -1414,9 +1481,14 @@ pub fn project_snapshot_2d_fits_field(
                 )
             },
             |(mut num, mut den, mut scratch), i| {
-                let dx = snapshot.x_kpc[i] as f64 - center_kpc[0];
-                let dy = snapshot.y_kpc[i] as f64 - center_kpc[1];
-                let dz = snapshot.z_kpc[i] as f64 - center_kpc[2];
+                let [dx, dy, dz] = snapshot.delta_kpc(
+                    [
+                        snapshot.x_kpc[i] as f64,
+                        snapshot.y_kpc[i] as f64,
+                        snapshot.z_kpc[i] as f64,
+                    ],
+                    center_kpc,
+                );
                 if !dx.is_finite() || !dy.is_finite() || !dz.is_finite() {
                     return (num, den, scratch);
                 }
@@ -1458,9 +1530,12 @@ pub fn project_snapshot_2d_fits_field(
                 let nh_raw = snapshot.nh_cm3[i] as f64;
                 let temp_raw = snapshot.temp_k[i] as f64;
                 let z_raw = snapshot.metallicity_zsun[i] as f64;
-                let nh = if nh_raw.is_finite() { nh_raw.max(0.0) } else { 0.0 };
-                let temp_k = if temp_raw.is_finite() { temp_raw.max(0.0) } else { 0.0 };
-                let z_met = if z_raw.is_finite() { z_raw.max(0.0) } else { 0.0 };
+                let nh_valid = nh_raw.is_finite();
+                let temp_valid = temp_raw.is_finite();
+                let z_valid = z_raw.is_finite();
+                let nh = if nh_valid { nh_raw.max(0.0) } else { 0.0 };
+                let temp_k = if temp_valid { temp_raw.max(0.0) } else { 0.0 };
+                let z_met = if z_valid { z_raw.max(0.0) } else { 0.0 };
                 let mass_raw = snapshot.mass_msun[i] as f64;
                 let safe_w = if mass_raw.is_finite() {
                     mass_raw.max(1e-12)
@@ -1474,7 +1549,17 @@ pub fn project_snapshot_2d_fits_field(
                     Fits2DField::Metallicity => (z_met * safe_w, safe_w),
                     Fits2DField::Ion(ion) => {
                         let n_ion = if ion == IonId::HI {
-                            nh * snapshot.neutral_fraction(i)
+                            if let Some(x) = snapshot.snapshot_x_hi(i) {
+                                nh * x
+                            } else {
+                                ion_number_density(
+                                    IonId::HI,
+                                    nh.max(1e-12),
+                                    temp_k.max(10.0),
+                                    z_met.max(1e-6),
+                                    safe_z,
+                                )
+                            }
                         } else {
                             // tracked element fractions as on the in-app map and ray (#1448)
                             ion_number_density(ion, nh, temp_k, z_met, safe_z)
@@ -1482,39 +1567,93 @@ pub fn project_snapshot_2d_fits_field(
                         };
                         (n_ion.max(0.0) * (vol_kpc3 * KPC_TO_CM), 0.0)
                     }
-                    Fits2DField::Xray => {
-                        if temp_k >= XRAY_T_MIN_K {
+                    Fits2DField::Xray | Fits2DField::XrayHard => {
+                        if nh_valid && temp_valid && z_valid && temp_k >= XRAY_T_MIN_K {
                             let ne = snapshot.electron_density(i);
-                            let eps = ne * nh * xray_cooling_soft_cgs(temp_k, z_met);
-                            (eps * (vol_kpc3 * KPC_TO_CM) * sb_prefactor, 0.0)
+                            if ne.is_finite() {
+                                let cool = if matches!(field, Fits2DField::XrayHard) {
+                                    xray_cooling_hard_cgs(temp_k, z_met)
+                                } else {
+                                    xray_cooling_soft_cgs(temp_k, z_met)
+                                };
+                                let eps = ne * nh * cool;
+                                (eps * (vol_kpc3 * KPC_TO_CM) * sb_prefactor, 0.0)
+                            } else {
+                                (0.0, 0.0)
+                            }
                         } else {
                             (0.0, 0.0)
                         }
                     }
-                    Fits2DField::Derived(VolumeField::K) => {
-                        // Same n_e as the 3D volume and the X-ray maps; log10 like evaluate_cell_field.
-                        let k = evaluate_cell_linear_snapshot(VolumeField::K, snapshot, i, safe_z);
-                        if k.is_finite() && k > 0.0 {
-                            (k.log10() * safe_w, safe_w)
+                    Fits2DField::SbLine(line_idx) => {
+                        if nh_valid && temp_valid && z_valid {
+                            let eps = crate::emissivity::emissivity_cgs(
+                                line_idx,
+                                nh.max(1e-12).log10(),
+                                z_met.max(1e-6).log10(),
+                                temp_k.max(10.0).log10(),
+                            )
+                            .max(0.0);
+                            (
+                                crate::emissivity::surface_brightness_cgs(
+                                    eps * (vol_kpc3 * KPC_TO_CM),
+                                    safe_z,
+                                ),
+                                0.0,
+                            )
+                        } else {
+                            (0.0, 0.0)
+                        }
+                    }
+                    Fits2DField::Derived(VolumeField::Ksz) => {
+                        let v_los = match axis {
+                            FitsProjectionAxis::Z => snapshot.vz_kms[i] as f64,
+                            FitsProjectionAxis::Y => snapshot.vy_kms[i] as f64,
+                            FitsProjectionAxis::X => snapshot.vx_kms[i] as f64,
+                        };
+                        let ne = snapshot.electron_density(i);
+                        if ne.is_finite() && v_los.is_finite() {
+                            (ne * v_los * (vol_kpc3 * KPC_TO_CM), 0.0)
                         } else {
                             return (num, den, scratch);
                         }
                     }
-                    Fits2DField::Derived(vf) => {
-                        let vx = snapshot.vx_kms[i] as f64;
-                        let vy = snapshot.vy_kms[i] as f64;
-                        let vz = snapshot.vz_kms[i] as f64;
-                        let val = evaluate_cell_field(
-                            vf,
-                            nh,
-                            temp_k,
-                            z_met,
-                            if vx.is_finite() { vx } else { 0.0 },
-                            if vy.is_finite() { vy } else { 0.0 },
-                            if vz.is_finite() { vz } else { 0.0 },
+                    Fits2DField::Derived(VolumeField::ComptonY) => {
+                        let y_per_kpc = evaluate_cell_linear_snapshot(
+                            VolumeField::ComptonY,
+                            snapshot,
+                            i,
                             safe_z,
                         );
-                        (val * safe_w, safe_w)
+                        (y_per_kpc * vol_kpc3, 0.0)
+                    }
+                    Fits2DField::Derived(
+                        vf @ (VolumeField::NH | VolumeField::Ion(_) | VolumeField::H2),
+                    ) => {
+                        let n_dens = evaluate_cell_linear_snapshot(vf, snapshot, i, safe_z);
+                        (n_dens * (vol_kpc3 * KPC_TO_CM), 0.0)
+                    }
+                    Fits2DField::Derived(VolumeField::Sfr) => {
+                        let sfr_dens =
+                            evaluate_cell_linear_snapshot(VolumeField::Sfr, snapshot, i, safe_z);
+                        (sfr_dens * vol_kpc3, 0.0)
+                    }
+                    Fits2DField::Derived(VolumeField::SbLine(line_idx)) => {
+                        let eps = evaluate_cell_linear_snapshot(
+                            VolumeField::SbLine(line_idx),
+                            snapshot,
+                            i,
+                            safe_z,
+                        );
+                        (surface_brightness_cgs(eps * (vol_kpc3 * KPC_TO_CM), safe_z), 0.0)
+                    }
+                    Fits2DField::Derived(vf) => {
+                        let val = evaluate_cell_linear_snapshot(vf, snapshot, i, safe_z);
+                        if val.is_finite() {
+                            (val * safe_w, safe_w)
+                        } else {
+                            return (num, den, scratch);
+                        }
                     }
                 };
 
@@ -1610,7 +1749,20 @@ pub fn project_snapshot_2d_fits_field(
     if weighted {
         for p in 0..n_pix {
             let d = den_grid[p];
-            let v = if d > 1e-30 { num_grid[p] / d } else { 0.0 };
+            let v = if d > 1e-30 {
+                let mean = num_grid[p] / d;
+                if log_weighted {
+                    if mean > 0.0 && mean.is_finite() {
+                        mean.log10()
+                    } else {
+                        0.0
+                    }
+                } else {
+                    mean
+                }
+            } else {
+                0.0
+            };
             let f = v as f32;
             out.push(if f.is_finite() { f } else { 0.0 });
         }
@@ -2202,5 +2354,693 @@ mod tests {
         assert!(hdr_str.contains("CD2_2   ="), "{hdr_str}");
         assert!(!hdr_str.contains("CDELT1  ="), "CDELT1 must not accompany CDi_j");
         assert!(!hdr_str.contains("CDELT2  ="), "CDELT2 must not accompany CDi_j");
+    }
+
+    #[test]
+    fn test_fits_export_3d_cd3_3_fortran_d_and_bscale_bzero() {
+        // 1. 3D cube with CD matrix emits CD3_3 instead of mixing CD1_1..CD2_2 with CDELT3
+        let mut meta = FitsWcsMetadata::sky_tan_2d(
+            "Cube3D",
+            "FLUX",
+            "Jy",
+            2,
+            2,
+            180.0,
+            0.0,
+            0.001,
+            0.1,
+        );
+        meta.ctype[2] = "VELO-LSR".to_string();
+        meta.cunit[2] = "km/s".to_string();
+        meta.cdelt[2] = 5.0;
+        meta.cd = Some([-0.001, 0.0, 0.0, 0.001]);
+        let bytes = write_fits_3d(&[1.0_f32; 8], 2, 2, 2, &meta).unwrap();
+        let summary = inspect_fits_header(&bytes).unwrap();
+        let hdr_str = std::str::from_utf8(&bytes[..summary.data_offset_bytes]).unwrap();
+        assert!(hdr_str.contains("CD3_3   ="), "3D CD export must emit CD3_3: {hdr_str}");
+        assert!(!hdr_str.contains("CDELT3  ="), "3D CD export must not mix CDELT3 with CDi_j");
+
+        // 2. Fortran 'D' exponent in inspect_fits_header + BSCALE/BZERO in read_fits_f32_pixels
+        let mut raw = Vec::new();
+        let cards = [
+            "SIMPLE  =                    T",
+            "BITPIX  =                  -32",
+            "NAXIS   =                    2",
+            "NAXIS1  =                    2",
+            "NAXIS2  =                    1",
+            "CRVAL1  =             1.5D+02",
+            "BSCALE  =             2.0D+00",
+            "BZERO   =             1.0D+01",
+            "END",
+        ];
+        for c in cards {
+            let mut card = [b' '; FITS_CARD_BYTES];
+            card[..c.len()].copy_from_slice(c.as_bytes());
+            raw.extend_from_slice(&card);
+        }
+        raw.resize(FITS_BLOCK_BYTES, b' ');
+        raw.extend_from_slice(&3.0_f32.to_be_bytes());
+        raw.extend_from_slice(&f32::NAN.to_be_bytes());
+        raw.resize(FITS_BLOCK_BYTES * 2, 0u8);
+
+        let (sum2, pix) = read_fits_f32_pixels(&raw).unwrap();
+        assert!((sum2.crval[0] - 150.0).abs() < 1e-9, "Fortran 1.5D+02 must parse as 150.0");
+        assert!((pix[0] - 16.0).abs() < 1e-6, "BSCALE=2, BZERO=10 on 3.0 must give 16.0, got {}", pix[0]);
+        assert!(pix[1].is_nan(), "NaN must stay NaN under BSCALE/BZERO");
+    }
+
+    #[test]
+    fn test_fits_dimensionless_bunit_normalized_to_empty_and_default_empty() {
+        let def = FitsWcsMetadata::default();
+        assert_eq!(def.bunit, "");
+        assert_eq!(Fits2DField::Derived(VolumeField::Mach).bunit(), "");
+        assert_eq!(Fits2DField::Derived(VolumeField::ComptonY).bunit(), "");
+
+        // Passing literal "dimensionless" (any case) must serialize as BUNIT = '' (Astropy compliant).
+        let mut meta_2d = FitsWcsMetadata::physical_kpc_2d(
+            "TestObj",
+            "Mach",
+            "Dimensionless",
+            "CGS",
+            4,
+            4,
+            10.0,
+            10.0,
+            [0.0, 0.0],
+            ["X-KPC", "Y-KPC"],
+            0.0,
+        );
+        let bytes_2d = write_fits_2d(&[1.5_f32; 16], 4, 4, &meta_2d).unwrap();
+        let hdr_2d = inspect_fits_header(&bytes_2d).unwrap();
+        assert_eq!(hdr_2d.bunit, "");
+        let hdr_2d_str = std::str::from_utf8(&bytes_2d[..hdr_2d.data_offset_bytes]).unwrap();
+        assert!(!hdr_2d_str.to_ascii_lowercase().contains("dimensionless"));
+
+        meta_2d.bunit = "dimensionless".to_string();
+        let bytes_3d = write_fits_3d(&[2.0_f32; 8], 2, 2, 2, &meta_2d).unwrap();
+        let hdr_3d = inspect_fits_header(&bytes_3d).unwrap();
+        assert_eq!(hdr_3d.bunit, "");
+        let hdr_3d_str = std::str::from_utf8(&bytes_3d[..hdr_3d.data_offset_bytes]).unwrap();
+        assert!(!hdr_3d_str.to_ascii_lowercase().contains("dimensionless"));
+    }
+
+    #[test]
+    fn test_fits_image_extension_cards_and_payload_roundtrip() {
+        let meta = FitsWcsMetadata::physical_kpc_2d(
+            "ExtHost",
+            "OVI",
+            "cm^-2",
+            "CGS",
+            4,
+            3,
+            20.0,
+            15.0,
+            [0.0, 0.0],
+            ["X-KPC", "Y-KPC"],
+            0.1,
+        );
+        let primary_data: Vec<f32> = (0..12).map(|i| i as f32).collect();
+        let ext_data: Vec<f32> = (0..12).map(|i| (i as f32) * 0.5 + 10.0).collect();
+
+        let mut combined = write_fits_2d(&primary_data, 4, 3, &meta).unwrap();
+        let ext = write_fits_image_extension_2d(&ext_data, 4, 3, "VARIANCE", &meta).unwrap();
+        assert_eq!(ext.len() % FITS_BLOCK_BYTES, 0);
+
+        let ext_hdr = std::str::from_utf8(&ext[..FITS_BLOCK_BYTES]).unwrap();
+        assert!(ext_hdr.starts_with("XTENSION= 'IMAGE   '"), "{ext_hdr}");
+        assert!(ext_hdr.contains("BITPIX  =                  -32"), "{ext_hdr}");
+        assert!(ext_hdr.contains("NAXIS   =                    2"), "{ext_hdr}");
+        assert!(ext_hdr.contains("NAXIS1  =                    4"), "{ext_hdr}");
+        assert!(ext_hdr.contains("NAXIS2  =                    3"), "{ext_hdr}");
+        assert!(ext_hdr.contains("PCOUNT  =                    0"), "{ext_hdr}");
+        assert!(ext_hdr.contains("GCOUNT  =                    1"), "{ext_hdr}");
+        assert!(ext_hdr.contains("EXTNAME = 'VARIANCE'"), "{ext_hdr}");
+
+        // Decode big-endian f32 payload directly from extension data block.
+        let ext_data_start = FITS_BLOCK_BYTES;
+        let (chunks, rem) = ext[ext_data_start..ext_data_start + 12 * 4].as_chunks::<4>();
+        assert!(rem.is_empty());
+        let decoded_ext: Vec<f32> = chunks.iter().map(|b| f32::from_be_bytes(*b)).collect();
+        assert_eq!(decoded_ext, ext_data);
+
+        combined.extend_from_slice(&ext);
+        assert_eq!(combined.len() % FITS_BLOCK_BYTES, 0);
+        let primary = inspect_fits_header(&combined).unwrap();
+        assert!(primary.extend);
+        assert_eq!(primary.axes, vec![4, 3]);
+    }
+
+    struct SlabCellSpec {
+        nh: f32,
+        temp_k: f32,
+        z_zsun: f32,
+        vel: [f32; 3],
+        b_ug: [f32; 3],
+        ne_cm3: f32,
+        x_hi: f32,
+        sfr: f32,
+        pos: [f32; 3],
+        periodic: bool,
+        box_size_kpc: f64,
+    }
+
+    fn make_uniform_slab_snapshot(spec: &SlabCellSpec) -> GasSnapshot {
+        let vol_kpc3 = 1000.0_f64;
+        let mass_msun = (spec.nh as f64)
+            * vol_kpc3
+            * crate::xray::KPC_TO_CM.powi(3)
+            * 1.67262192369e-24
+            / (0.76 * crate::cosmology::MSUN_G);
+        GasSnapshot {
+            meta: crate::snapshot::SnapshotMeta {
+                name: "r31-fits-test".to_string(),
+                format: SimFormat::Synthetic,
+                num_cells: 1,
+                redshift: 0.2,
+                box_size_kpc: spec.box_size_kpc,
+                periodic: spec.periodic,
+                center_kpc: [0.0; 3],
+                rvir_kpc: 100.0,
+                eeos_reconstructed_cells: 0,
+                eeos_cold_fraction: 0.0,
+                xhat: [1.0, 0.0, 0.0],
+                yhat: [0.0, 1.0, 0.0],
+                lhat: [0.0, 0.0, 1.0],
+                cosmology: None,
+                vsys_kms: None,
+                file_to_local_basis: None,
+                sanitized_counts: Default::default(),
+            },
+            x_kpc: vec![spec.pos[0]],
+            y_kpc: vec![spec.pos[1]],
+            z_kpc: vec![spec.pos[2]],
+            vx_kms: vec![spec.vel[0]],
+            vy_kms: vec![spec.vel[1]],
+            vz_kms: vec![spec.vel[2]],
+            nh_cm3: vec![spec.nh],
+            temp_k: vec![spec.temp_k],
+            metallicity_zsun: vec![spec.z_zsun],
+            hsml_kpc: vec![6.0],
+            mass_msun: vec![mass_msun as f32],
+            x_hi: vec![spec.x_hi],
+            bx_ug: vec![spec.b_ug[0]],
+            by_ug: vec![spec.b_ug[1]],
+            bz_ug: vec![spec.b_ug[2]],
+            ne_cm3: vec![spec.ne_cm3],
+            sfr_msun_yr: vec![spec.sfr],
+            dust_msun: Vec::new(),
+            stars: None,
+            black_holes: None,
+            element_abundances: None,
+        }
+    }
+
+    #[test]
+    fn test_project_2d_fits_derived_fields_snapshot_arrays_axis_and_periodic_wrap() {
+        let base_spec = SlabCellSpec {
+            nh: 0.25,
+            temp_k: 2.0e6,
+            z_zsun: 0.8,
+            vel: [120.0, -80.0, 40.0],
+            b_ug: [3.0, 4.0, 0.0], // |B| = 5.0 uG
+            ne_cm3: 0.15,
+            x_hi: 0.4,
+            sfr: 2.5,
+            pos: [0.0, 0.0, 0.0],
+            periodic: false,
+            box_size_kpc: 100.0,
+        };
+        let snap = make_uniform_slab_snapshot(&base_spec);
+
+        let nx = 16;
+        let ny = 16;
+        let half = 20.0;
+        let mid = (ny / 2) * nx + (nx / 2);
+
+        // 1. Bmag must reflect snapshot bx/by/bz (log10(5.0) ≈ 0.699), NOT hardcoded -6.0.
+        let bmag_map = project_snapshot_2d_fits_field(
+            &snap,
+            Fits2DField::Derived(VolumeField::Bmag),
+            FitsProjectionAxis::Z,
+            nx,
+            ny,
+            half,
+            [0.0; 3],
+            0.2,
+        );
+        assert!(
+            (bmag_map[mid] as f64 - 5.0_f64.log10()).abs() < 1e-4,
+            "Expected log10(5 uG), got {}",
+            bmag_map[mid]
+        );
+        assert_eq!(Fits2DField::Derived(VolumeField::Bmag).bunit(), "log10(uG)");
+
+        // 2. PlasmaBeta must respond to snapshot B-field & ne_cm3.
+        let beta_map = project_snapshot_2d_fits_field(
+            &snap,
+            Fits2DField::Derived(VolumeField::PlasmaBeta),
+            FitsProjectionAxis::Z,
+            nx,
+            ny,
+            half,
+            [0.0; 3],
+            0.2,
+        );
+        let beta_expected = evaluate_cell_linear_snapshot(VolumeField::PlasmaBeta, &snap, 0, 0.2);
+        assert!(
+            (beta_map[mid] as f64 - beta_expected.log10()).abs() < 1e-4,
+            "Expected PlasmaBeta {}, got {}",
+            beta_expected.log10(),
+            beta_map[mid]
+        );
+
+        // 3. Ksz must be column-integrated and axis-aware (X -> vx=120, Y -> vy=-80, Z -> vz=40).
+        let ksz_x = project_snapshot_2d_fits_field(
+            &snap,
+            Fits2DField::Derived(VolumeField::Ksz),
+            FitsProjectionAxis::X,
+            nx,
+            ny,
+            half,
+            [0.0; 3],
+            0.2,
+        );
+        let ksz_y = project_snapshot_2d_fits_field(
+            &snap,
+            Fits2DField::Derived(VolumeField::Ksz),
+            FitsProjectionAxis::Y,
+            nx,
+            ny,
+            half,
+            [0.0; 3],
+            0.2,
+        );
+        let ksz_z = project_snapshot_2d_fits_field(
+            &snap,
+            Fits2DField::Derived(VolumeField::Ksz),
+            FitsProjectionAxis::Z,
+            nx,
+            ny,
+            half,
+            [0.0; 3],
+            0.2,
+        );
+        assert!(ksz_x[mid] > 0.0);
+        assert!(ksz_y[mid] < 0.0);
+        assert!(ksz_z[mid] > 0.0);
+        assert!(((ksz_x[mid] / ksz_z[mid]) as f64 - (120.0 / 40.0)).abs() < 1e-4);
+        assert!(((ksz_y[mid] / ksz_z[mid]) as f64 - (-80.0 / 40.0)).abs() < 1e-4);
+        assert_eq!(Fits2DField::Derived(VolumeField::Ksz).bunit(), "cm^-2 km/s");
+
+        // 4. Extensive fields: ComptonY, H2, Sfr, SbLine must be column-integrated with 2D BUNITs.
+        let y_map = project_snapshot_2d_fits_field(
+            &snap,
+            Fits2DField::Derived(VolumeField::ComptonY),
+            FitsProjectionAxis::Z,
+            nx,
+            ny,
+            half,
+            [0.0; 3],
+            0.2,
+        );
+        // H2 forms in cool gas (T <= 3e4 K) and must honor snapshot.x_hi.
+        let cool_snap_hi = make_uniform_slab_snapshot(&SlabCellSpec {
+            temp_k: 1.0e4,
+            ne_cm3: 0.05,
+            x_hi: 0.85,
+            ..base_spec
+        });
+        let cool_snap_lo = make_uniform_slab_snapshot(&SlabCellSpec {
+            temp_k: 1.0e4,
+            ne_cm3: 0.05,
+            x_hi: 0.10,
+            ..base_spec
+        });
+        let h2_map = project_snapshot_2d_fits_field(
+            &cool_snap_hi,
+            Fits2DField::Derived(VolumeField::H2),
+            FitsProjectionAxis::Z,
+            nx,
+            ny,
+            half,
+            [0.0; 3],
+            0.2,
+        );
+        let h2_map_lo = project_snapshot_2d_fits_field(
+            &cool_snap_lo,
+            Fits2DField::Derived(VolumeField::H2),
+            FitsProjectionAxis::Z,
+            nx,
+            ny,
+            half,
+            [0.0; 3],
+            0.2,
+        );
+        let sfr_map = project_snapshot_2d_fits_field(
+            &snap,
+            Fits2DField::Derived(VolumeField::Sfr),
+            FitsProjectionAxis::Z,
+            nx,
+            ny,
+            half,
+            [0.0; 3],
+            0.2,
+        );
+        let sb_map = project_snapshot_2d_fits_field(
+            &cool_snap_hi,
+            Fits2DField::Derived(VolumeField::SbLine(0)),
+            FitsProjectionAxis::Z,
+            nx,
+            ny,
+            half,
+            [0.0; 3],
+            0.2,
+        );
+        assert!(y_map[mid] > 0.0 && y_map.iter().all(|v| v.is_finite()));
+        assert!(h2_map[mid] > 0.0 && h2_map.iter().all(|v| v.is_finite()));
+        assert!(
+            h2_map[mid] > h2_map_lo[mid] * 4.0,
+            "H2 must honor snapshot.x_hi: hi={} vs lo={}",
+            h2_map[mid],
+            h2_map_lo[mid]
+        );
+        assert!(sfr_map[mid] > 0.0 && sfr_map.iter().all(|v| v.is_finite()));
+        assert!(sb_map[mid] > 0.0 && sb_map.iter().all(|v| v.is_finite()));
+        // Total SFR surface density summed over pixels * pix_area must conserve cell sfr_msun_yr = 2.5.
+        let pix_area = (2.0 * half / nx as f64).powi(2);
+        let total_sfr: f64 = sfr_map.iter().map(|&v| v as f64).sum::<f64>() * pix_area;
+        assert!(
+            (total_sfr - 2.5).abs() < 0.05,
+            "Expected conserved SFR = 2.5 Msun/yr, got {total_sfr}"
+        );
+        assert_eq!(Fits2DField::Derived(VolumeField::ComptonY).bunit(), "");
+        assert_eq!(Fits2DField::Derived(VolumeField::H2).bunit(), "cm^-2");
+        assert_eq!(
+            Fits2DField::Derived(VolumeField::Sfr).bunit(),
+            "Msun yr^-1 kpc^-2"
+        );
+        assert_eq!(
+            Fits2DField::Derived(VolumeField::SbLine(0)).bunit(),
+            "erg s^-1 cm^-2 arcsec^-2"
+        );
+
+        // 5. Remaining Derived + top-level variants: Xray, Metallicity, Pth, EM, Tcool, Mach, Vx.
+        let xray_map = project_snapshot_2d_fits_field(
+            &snap,
+            Fits2DField::Xray,
+            FitsProjectionAxis::X,
+            nx,
+            ny,
+            half,
+            [0.0; 3],
+            0.2,
+        );
+        let z_map = project_snapshot_2d_fits_field(
+            &snap,
+            Fits2DField::Metallicity,
+            FitsProjectionAxis::X,
+            nx,
+            ny,
+            half,
+            [0.0; 3],
+            0.2,
+        );
+        let pth_map = project_snapshot_2d_fits_field(
+            &snap,
+            Fits2DField::Derived(VolumeField::Pth),
+            FitsProjectionAxis::Z,
+            nx,
+            ny,
+            half,
+            [0.0; 3],
+            0.2,
+        );
+        let em_map = project_snapshot_2d_fits_field(
+            &snap,
+            Fits2DField::Derived(VolumeField::EM),
+            FitsProjectionAxis::Z,
+            nx,
+            ny,
+            half,
+            [0.0; 3],
+            0.2,
+        );
+        let tcool_map = project_snapshot_2d_fits_field(
+            &snap,
+            Fits2DField::Derived(VolumeField::Tcool),
+            FitsProjectionAxis::Z,
+            nx,
+            ny,
+            half,
+            [0.0; 3],
+            0.2,
+        );
+        let mach_map = project_snapshot_2d_fits_field(
+            &snap,
+            Fits2DField::Derived(VolumeField::Mach),
+            FitsProjectionAxis::Z,
+            nx,
+            ny,
+            half,
+            [0.0; 3],
+            0.2,
+        );
+        let vx_map = project_snapshot_2d_fits_field(
+            &snap,
+            Fits2DField::Derived(VolumeField::Vx),
+            FitsProjectionAxis::Z,
+            nx,
+            ny,
+            half,
+            [0.0; 3],
+            0.2,
+        );
+        assert!(xray_map[mid] > 0.0);
+        assert!((z_map[mid] - 0.8).abs() < 1e-4);
+        let pth_exp = evaluate_cell_linear_snapshot(VolumeField::Pth, &snap, 0, 0.2).log10();
+        let em_exp = evaluate_cell_linear_snapshot(VolumeField::EM, &snap, 0, 0.2).log10();
+        let tc_exp = evaluate_cell_linear_snapshot(VolumeField::Tcool, &snap, 0, 0.2).log10();
+        let mach_exp = evaluate_cell_linear_snapshot(VolumeField::Mach, &snap, 0, 0.2);
+        assert!((pth_map[mid] as f64 - pth_exp).abs() < 1e-4);
+        assert!((em_map[mid] as f64 - em_exp).abs() < 1e-4);
+        assert!((tcool_map[mid] as f64 - tc_exp).abs() < 1e-4);
+        assert!((mach_map[mid] as f64 - mach_exp).abs() < 1e-4);
+        assert!((vx_map[mid] - 120.0).abs() < 1e-3);
+
+        // 6. Periodic wrapping: cell at x = 99.0 in a periodic box of L = 100.0 wraps to dx = -1.0 around center [0,0,0].
+        let periodic_snap = make_uniform_slab_snapshot(&SlabCellSpec {
+            pos: [99.0, 0.0, 0.0],
+            periodic: true,
+            ..base_spec
+        });
+        let wrapped = project_snapshot_2d_fits_field(
+            &periodic_snap,
+            Fits2DField::NH,
+            FitsProjectionAxis::Z,
+            nx,
+            ny,
+            half,
+            [0.0; 3],
+            0.2,
+        );
+        assert!(
+            wrapped.iter().any(|&v| v > 0.0),
+            "Periodic cell at x=99.0 must wrap to dx=-1.0 inside [-20, 20]"
+        );
+
+        let mut non_periodic_snap = periodic_snap;
+        non_periodic_snap.meta.periodic = false;
+        let unwrapped = project_snapshot_2d_fits_field(
+            &non_periodic_snap,
+            Fits2DField::NH,
+            FitsProjectionAxis::Z,
+            nx,
+            ny,
+            half,
+            [0.0; 3],
+            0.2,
+        );
+        assert!(
+            unwrapped.iter().all(|&v| v == 0.0),
+            "Non-periodic cell at x=99.0 must stay outside [-20, 20]"
+        );
+    }
+
+    #[test]
+    fn fits_2d_xray_soft_hard_and_sb_line_slab_tolman_periodic_and_nan_skipping() {
+        // 1. Parser, layer_name, and BUNIT contracts
+        let f_soft = Fits2DField::from_name("xray_soft").unwrap();
+        let f_hard = Fits2DField::from_name("xray_hard").unwrap();
+        let f_ovii = Fits2DField::from_name("SB_OVII").unwrap();
+        assert_eq!(f_soft, Fits2DField::Xray);
+        assert_eq!(f_hard, Fits2DField::XrayHard);
+        assert!(matches!(f_ovii, Fits2DField::SbLine(_)));
+        assert_eq!(f_soft.bunit(), "erg s^-1 cm^-2 arcmin^-2");
+        assert_eq!(f_hard.bunit(), "erg s^-1 cm^-2 arcmin^-2");
+        assert_eq!(f_ovii.bunit(), "erg s^-1 cm^-2 arcsec^-2");
+        assert_eq!(f_hard.layer_name(), "XrayHard");
+        assert!(f_ovii.layer_name().starts_with("SB_OVII"));
+
+        // 2. Closed-form uniform slab at z = 0 and z = 0.5 ((1+z)^-4 Tolman dimming)
+        let mut snap = GasSnapshot::generate_synthetic_icm(20 * 20 * 8, 42);
+        let nx_cell = 20usize;
+        let nz_cell = 8usize;
+        let half_xy = 50.0_f64;
+        let half_z = 40.0_f64;
+        let dx_c = 2.0 * half_xy / nx_cell as f64;
+        let dz_c = 2.0 * half_z / nz_cell as f64;
+        let vol_c = dx_c * dx_c * dz_c;
+        let nh_val = 1.0e-3_f64;
+        let ne_val = 1.16e-3_f64;
+        let temp_val = 3.5e7_f64;
+        let z_val = 0.5_f64;
+        let mass_c = (nh_val * crate::xray::M_P_G / crate::xray::X_HYDROGEN)
+            * (vol_c * crate::xray::KPC3_TO_CM3)
+            / crate::xray::MSUN_G;
+        let mut idx = 0usize;
+        for ix in 0..nx_cell {
+            for iy in 0..nx_cell {
+                for iz in 0..nz_cell {
+                    snap.x_kpc[idx] = (-half_xy + (ix as f64 + 0.5) * dx_c) as f32;
+                    snap.y_kpc[idx] = (-half_xy + (iy as f64 + 0.5) * dx_c) as f32;
+                    snap.z_kpc[idx] = (-half_z + (iz as f64 + 0.5) * dz_c) as f32;
+                    snap.nh_cm3[idx] = nh_val as f32;
+                    snap.ne_cm3[idx] = ne_val as f32;
+                    snap.temp_k[idx] = temp_val as f32;
+                    snap.metallicity_zsun[idx] = z_val as f32;
+                    snap.mass_msun[idx] = mass_c as f32;
+                    snap.hsml_kpc[idx] = (1.5 * dx_c) as f32;
+                    idx += 1;
+                }
+            }
+        }
+        let n_pix = 32usize;
+        let mid = 16 * n_pix + 16;
+        let length_cm = (2.0 * half_z) * KPC_TO_CM;
+
+        for z_obs in [0.0_f64, 0.5_f64] {
+            let tolman = (1.0 + z_obs).powi(-4);
+            let xray_pref = tolman / (4.0 * std::f64::consts::PI * ARCMIN2_PER_SR);
+
+            let soft_map = project_snapshot_2d_fits_field(
+                &snap,
+                Fits2DField::Xray,
+                FitsProjectionAxis::Z,
+                n_pix,
+                n_pix,
+                half_xy,
+                [0.0, 0.0, 0.0],
+                z_obs,
+            );
+            let expect_soft = ne_val * nh_val * xray_cooling_soft_cgs(temp_val, z_val) * length_cm * xray_pref;
+            let got_soft = soft_map[mid] as f64;
+            assert!(
+                ((got_soft - expect_soft) / expect_soft).abs() < 0.03,
+                "Xray soft z={z_obs}: got={got_soft:.4e} expect={expect_soft:.4e}"
+            );
+
+            let hard_map = project_snapshot_2d_fits_field(
+                &snap,
+                Fits2DField::XrayHard,
+                FitsProjectionAxis::Z,
+                n_pix,
+                n_pix,
+                half_xy,
+                [0.0, 0.0, 0.0],
+                z_obs,
+            );
+            let expect_hard = ne_val * nh_val * xray_cooling_hard_cgs(temp_val, z_val) * length_cm * xray_pref;
+            let got_hard = hard_map[mid] as f64;
+            assert!(
+                ((got_hard - expect_hard) / expect_hard).abs() < 0.03,
+                "Xray hard z={z_obs}: got={got_hard:.4e} expect={expect_hard:.4e}"
+            );
+        }
+
+        // SB_<line> at warm CGM temperature (10^6.3 K for OVII) must export surface brightness (not emissivity)
+        let mut warm_snap = snap.clone();
+        warm_snap.temp_k.fill(2.0e6);
+        let Fits2DField::SbLine(ovii_idx) = f_ovii else { panic!() };
+        let sb_z0 = project_snapshot_2d_fits_field(
+            &warm_snap,
+            f_ovii,
+            FitsProjectionAxis::Z,
+            n_pix,
+            n_pix,
+            half_xy,
+            [0.0, 0.0, 0.0],
+            0.0,
+        );
+        let sb_z05 = project_snapshot_2d_fits_field(
+            &warm_snap,
+            f_ovii,
+            FitsProjectionAxis::Z,
+            n_pix,
+            n_pix,
+            half_xy,
+            [0.0, 0.0, 0.0],
+            0.5,
+        );
+        let eps_ovii = crate::emissivity::emissivity_cgs(
+            ovii_idx,
+            nh_val.log10(),
+            z_val.log10(),
+            2.0e6_f64.log10(),
+        );
+        let expect_sb_z0 = crate::emissivity::surface_brightness_cgs(eps_ovii * length_cm, 0.0);
+        let got_sb_z0 = sb_z0[mid] as f64;
+        assert!(got_sb_z0 > 0.0, "SB_OVII must not underflow f32, got {got_sb_z0}");
+        assert!(
+            ((got_sb_z0 - expect_sb_z0) / expect_sb_z0).abs() < 0.03,
+            "SB_OVII z=0: got={got_sb_z0:.4e} expect={expect_sb_z0:.4e}"
+        );
+        let ratio_tolman = (sb_z0[mid] as f64) / (sb_z05[mid] as f64);
+        let expect_tolman = 1.5_f64.powi(4);
+        assert!(
+            ((ratio_tolman - expect_tolman) / expect_tolman).abs() < 1e-4,
+            "SB_OVII Tolman ratio: got={ratio_tolman:.5} expect={expect_tolman:.5}"
+        );
+
+        // 3. Periodic seam invariance for Xray and SB_OVII
+        let box_l = 120.0_f64;
+        let shift_periodic = |base: &GasSnapshot, center: [f64; 3]| {
+            let mut s = base.clone();
+            s.meta.periodic = true;
+            s.meta.box_size_kpc = box_l;
+            s.meta.center_kpc = center;
+            for i in 0..s.len() {
+                s.x_kpc[i] = (s.x_kpc[i] as f64 + center[0]).rem_euclid(box_l) as f32;
+                s.y_kpc[i] = (s.y_kpc[i] as f64 + center[1]).rem_euclid(box_l) as f32;
+                s.z_kpc[i] = (s.z_kpc[i] as f64 + center[2]).rem_euclid(box_l) as f32;
+            }
+            s
+        };
+        let p_center = [60.0, 60.0, 60.0];
+        let p_seam = [2.0, 118.0, 2.0];
+        let s_c = shift_periodic(&snap, p_center);
+        let s_s = shift_periodic(&snap, p_seam);
+        let m_c = project_snapshot_2d_fits_field(&s_c, Fits2DField::Xray, FitsProjectionAxis::Z, 16, 16, 40.0, p_center, 0.1);
+        let m_s = project_snapshot_2d_fits_field(&s_s, Fits2DField::Xray, FitsProjectionAxis::Z, 16, 16, 40.0, p_seam, 0.1);
+        for (p, (&a, &b)) in m_c.iter().zip(&m_s).enumerate() {
+            assert!(((a - b) as f64).abs() <= 1e-4 * (a as f64).abs().max(1e-30), "periodic Xray pixel {p}: {a} vs {b}");
+        }
+
+        // 4. NaN metallicity/temp/nh cells must be skipped in Fits2DField::Xray (no Z=0 bremsstrahlung leak)
+        let mut nan_snap = snap.clone();
+        nan_snap.metallicity_zsun.fill(f32::NAN);
+        let nan_z_map = project_snapshot_2d_fits_field(
+            &nan_snap,
+            Fits2DField::Xray,
+            FitsProjectionAxis::Z,
+            16,
+            16,
+            half_xy,
+            [0.0, 0.0, 0.0],
+            0.0,
+        );
+        assert!(
+            nan_z_map.iter().all(|&v| v == 0.0),
+            "cells with NaN metallicity must be skipped in Fits2DField::Xray"
+        );
     }
 }

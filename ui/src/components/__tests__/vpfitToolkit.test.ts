@@ -70,4 +70,65 @@ describe('VpfitToolkitModal registration, Dual-Engine wiring, and UI invariants'
       assert.ok(!/\$[^$]+\$/.test(stripped), `Raw LaTeX found in fillText: ${call}`);
     }
   });
+
+  it('supports Wave 3F user spectrum upload, honest provenance, 1-click cgm env install, upstream run, and CSV/JSON export', () => {
+    const modalSrc = src('components/VpfitToolkitModal.ts');
+    assert.ok(modalSrc.includes('TOOLKIT_UPLOAD_ACCEPT'), 'missing TOOLKIT_UPLOAD_ACCEPT');
+    assert.ok(modalSrc.includes('parseUploadedToolkitFile'), 'missing parseUploadedToolkitFile');
+    assert.ok(modalSrc.includes('type="file"'), 'missing file input');
+    assert.ok(modalSrc.includes('observed_spectra'), 'missing observed_spectra upload wiring');
+    assert.ok(modalSrc.includes('formatEngineProvenance'), 'missing formatEngineProvenance');
+    assert.ok(modalSrc.includes('triggerToolkitEnvInstall'), 'missing triggerToolkitEnvInstall');
+    assert.ok(modalSrc.includes('Analytical Preview'), 'missing Analytical Preview label');
+    assert.ok(modalSrc.includes('Real Upstream'), 'missing Real Upstream prefix');
+    assert.ok(modalSrc.includes('/api/upstream-spec/run-step'), 'missing upstream voigt_fit step wiring');
+    assert.ok(modalSrc.includes('exportToolkitCsv'), 'missing CSV export');
+    assert.ok(modalSrc.includes('exportToolkitJson'), 'missing JSON export');
+  });
+
+  it('aligns registry/modal vpfit.f26 filename, avoids conda-forge vpfit, and enforces R13 modal invariants', () => {
+    const toolkitSpec = getToolkitById('vpfit');
+    assert.ok(toolkitSpec, 'vpfit missing from toolkitRegistry');
+    assert.equal(toolkitSpec.canonicalDeckFilename, 'vpfit.f26');
+    assert.ok(!toolkitSpec.installCmd.includes('conda-forge vpfit'));
+    assert.ok(!toolkitSpec.nativeEngineLabel.includes('AOD'));
+
+    const paletteSrc = src('components/CommandPalette.ts');
+    assert.ok(!paletteSrc.includes('vpfit_fort.26'), 'CommandPalette must use vpfit.f26');
+
+    const modalSrc = src('components/VpfitToolkitModal.ts');
+    // Preset hydration omits z_sys/resolving_power/snr so backend supplies preset defaults
+    assert.match(
+      modalSrc,
+      /const payload: Record<string, unknown> = \{\s*preset: this\.presetId,\s*\};\s*if \(!hydrateFromPreset\)/,
+      'hydrateFromPreset=true must omit z_sys/resolving_power/snr from payload',
+    );
+    // Monotonic component IDs (not components.length + 1)
+    assert.ok(modalSrc.includes('nextComponentId()'), 'missing monotonic nextComponentId()');
+    assert.ok(!modalSrc.includes('`c${idx}`'), 'must not use components.length + 1 for component IDs');
+    // Canvas clipping, stepped observed flux, DOM sync on clamped inputs, and ResizeObserver cleanup
+    assert.ok(modalSrc.includes('ctx.clip()'), 'missing per-panel ctx.clip()');
+    assert.ok(modalSrc.includes('new ResizeObserver('), 'missing ResizeObserver');
+    assert.ok(modalSrc.includes('this.detachResizeObserver()'), 'missing ResizeObserver cleanup');
+    assert.ok(modalSrc.includes('this.zInputEl.value = String(this.zSys)'), 'missing DOM sync on clamped z');
+  });
+
+  it('generates monotonic unique component IDs after deleting a middle component and adding a new one', () => {
+    // Simulate deleting c3 from 7 components (c1..c7) and adding a component using the same logic
+    const ids = ['c1', 'c2', 'c4', 'c5', 'c6', 'c7'];
+    let nextCompSeq = 1;
+    const nextComponentId = () => {
+      let maxId = nextCompSeq - 1;
+      for (const id of ids) {
+        const m = /^c(\d+)$/i.exec(id.trim());
+        if (m) maxId = Math.max(maxId, Number(m[1]));
+      }
+      const assigned = maxId + 1;
+      nextCompSeq = assigned + 1;
+      return `c${assigned}`;
+    };
+    const added = nextComponentId();
+    assert.equal(added, 'c8');
+    assert.ok(!ids.includes(added), 'Newly added component ID must not collide with existing IDs');
+  });
 });

@@ -154,6 +154,14 @@ impl LiveCapabilities {
     }
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LiveSightlineState {
+    pub impact_b_kpc: Option<f64>,
+    pub azimuth_deg: Option<f64>,
+    pub inclination_deg: Option<f64>,
+    pub sightline_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LiveSessionState {
     pub sequence: u64,
@@ -164,6 +172,8 @@ pub struct LiveSessionState {
     pub projection: String,
     pub camera: LiveCameraState,
     pub depth_bounds: LiveProjectionBounds,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sightline: Option<LiveSightlineState>,
     pub capabilities: LiveCapabilities,
     pub connected_clients: usize,
 }
@@ -179,6 +189,7 @@ impl Default for LiveSessionState {
             projection: "perspective".to_string(),
             camera: LiveCameraState::default(),
             depth_bounds: LiveProjectionBounds::default(),
+            sightline: None,
             capabilities: LiveCapabilities::with_auth(false),
             connected_clients: 0,
         }
@@ -196,6 +207,8 @@ pub struct LiveRpcHub {
     /// Optional explicit token override (primarily for deterministic unit tests).
     /// When `None`, reads `CGS_LIVE_TOKEN` from the process environment.
     token_override: Option<String>,
+    /// Server shutdown cancellation token used to close active `/ws/live` sockets cleanly.
+    shutdown_token: tokio_util::sync::CancellationToken,
 }
 
 impl Default for LiveRpcHub {
@@ -213,7 +226,18 @@ impl LiveRpcHub {
             connected_clients: Arc::new(AtomicUsize::new(0)),
             render_semaphore: Arc::new(Semaphore::new(MAX_CONCURRENT_LIVE_RENDERS)),
             token_override: None,
+            shutdown_token: tokio_util::sync::CancellationToken::new(),
         }
+    }
+
+    /// Signal all active `/ws/live` WebSocket handlers to close cleanly.
+    pub fn shutdown(&self) {
+        self.shutdown_token.cancel();
+    }
+
+    /// Return a clone of the shutdown cancellation token.
+    pub fn shutdown_token(&self) -> tokio_util::sync::CancellationToken {
+        self.shutdown_token.clone()
     }
 
     pub fn with_token(mut self, token: impl Into<String>) -> Self {
@@ -267,13 +291,18 @@ impl LiveRpcHub {
     }
 
     pub fn snapshot_state(&self) -> LiveSessionState {
+        self.snapshot_state_with_auth(false)
+    }
+
+    pub fn snapshot_state_with_auth(&self, server_auth_enabled: bool) -> LiveSessionState {
         let mut s = self
             .state
             .read()
             .map(|g| g.clone())
             .unwrap_or_default();
         s.connected_clients = self.connected_count();
-        s.capabilities = LiveCapabilities::with_auth(self.active_token().is_some());
+        s.capabilities =
+            LiveCapabilities::with_auth(server_auth_enabled || self.active_token().is_some());
         s
     }
 
@@ -377,7 +406,22 @@ pub async fn ws_live_handler(
     ws: Result<WebSocketUpgrade, WebSocketUpgradeRejection>,
 ) -> Response {
     let expected = state.live_rpc.active_token();
-    if !verify_live_token(expected.as_deref(), query.token.as_deref(), &headers) {
+    let live_matches_auth = match (
+        expected.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        state
+            .auth_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+    ) {
+        (Some(live_tok), Some(auth_tok)) => {
+            constant_time_eq(live_tok.as_bytes(), auth_tok.as_bytes())
+        }
+        _ => false,
+    };
+    let live_authed = verify_live_token(expected.as_deref(), query.token.as_deref(), &headers)
+        || (live_matches_auth && state.verify_embed_session_cookie(&headers));
+    if !live_authed {
         return (
             StatusCode::UNAUTHORIZED,
             Json(serde_json::json!({
@@ -534,6 +578,11 @@ async fn handle_ws_live_with_timeouts(
     send_timeout: Duration,
 ) {
     let mut rx = state.live_rpc.subscribe();
+    let shutdown_token = state.live_rpc.shutdown_token();
+    let mut shutdown_rx = state.subscribe_shutdown();
+    if *shutdown_rx.borrow() || shutdown_token.is_cancelled() {
+        return;
+    }
     let control = Arc::new(LiveStreamControl::new());
     let active_handle_slot: Arc<Mutex<Option<tokio::task::AbortHandle>>> =
         Arc::new(Mutex::new(None));
@@ -545,7 +594,9 @@ async fn handle_ws_live_with_timeouts(
     let mut active_render: Option<ActiveLiveRender> = None;
 
     // Send initial hello / state snapshot notification upon connect
-    let initial = state.live_rpc.snapshot_state();
+    let initial = state
+        .live_rpc
+        .snapshot_state_with_auth(state.is_auth_enabled());
     let hello = serde_json::json!({
         "jsonrpc": "2.0",
         "method": "connected",
@@ -568,6 +619,24 @@ async fn handle_ws_live_with_timeouts(
 
     loop {
         tokio::select! {
+            _ = shutdown_token.cancelled() => {
+                let _ = send_ws_message(
+                    &mut socket,
+                    Message::Close(None),
+                    Duration::from_millis(250),
+                )
+                .await;
+                break;
+            }
+            _ = AppState::wait_for_shutdown(&mut shutdown_rx) => {
+                let _ = send_ws_message(
+                    &mut socket,
+                    Message::Close(None),
+                    Duration::from_millis(250),
+                )
+                .await;
+                break;
+            }
             _ = ping_interval.tick() => {
                 if tokio::time::Instant::now().saturating_duration_since(last_activity) >= idle_timeout {
                     break;
@@ -764,7 +833,9 @@ async fn handle_ws_live_with_timeouts(
                     }
                     Err(broadcast::error::RecvError::Lagged(_)) => {
                         // Resync lagged client with latest state
-                        let snap = state.live_rpc.snapshot_state();
+                        let snap = state
+                            .live_rpc
+                            .snapshot_state_with_auth(state.is_auth_enabled());
                         let resync = serde_json::json!({
                             "jsonrpc": "2.0",
                             "method": "state_updated",
@@ -792,11 +863,20 @@ async fn handle_ws_live_with_timeouts(
     }
 }
 
+/// Deserialize a present JSON `"id"` field (including explicit `"id": null`) as `Some(val)`,
+/// while an omitted `"id"` field uses `#[serde(default)]` and becomes `None` (notification).
+fn deserialize_present_id<'de, D>(deserializer: D) -> Result<Option<serde_json::Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    serde_json::Value::deserialize(deserializer).map(Some)
+}
+
 #[derive(Debug, Deserialize)]
 struct JsonRpcRequest {
     #[serde(default)]
     jsonrpc: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_present_id")]
     id: Option<serde_json::Value>,
     method: String,
     #[serde(default)]
@@ -946,6 +1026,7 @@ pub async fn dispatch_jsonrpc_message(state: &AppState, raw: &str) -> Option<Str
     let is_notification = req.id.is_none();
     let id = req.id.unwrap_or(serde_json::Value::Null);
     let hub = &state.live_rpc;
+    let effective_auth_enabled = state.is_auth_enabled() || hub.active_token().is_some();
 
     let response = match req.method.as_str() {
         "ping" => rpc_ok(
@@ -958,7 +1039,7 @@ pub async fn dispatch_jsonrpc_message(state: &AppState, raw: &str) -> Option<Str
         ),
 
         "get_state" => {
-            let snap = hub.snapshot_state();
+            let snap = hub.snapshot_state_with_auth(state.is_auth_enabled());
             rpc_ok(id, serde_json::to_value(snap).unwrap_or_default())
         }
 
@@ -982,12 +1063,16 @@ pub async fn dispatch_jsonrpc_message(state: &AppState, raw: &str) -> Option<Str
             let mut guard = match hub.state.write() {
                 Ok(g) => g,
                 Err(_) => {
-                    return Some(rpc_err(
-                        id,
-                        RPC_ERR_INTERNAL,
-                        "Live session lock poisoned",
-                        None,
-                    ));
+                    return if is_notification {
+                        None
+                    } else {
+                        Some(rpc_err(
+                            id,
+                            RPC_ERR_INTERNAL,
+                            "Live session lock poisoned",
+                            None,
+                        ))
+                    };
                 }
             };
 
@@ -1026,22 +1111,30 @@ pub async fn dispatch_jsonrpc_message(state: &AppState, raw: &str) -> Option<Str
             let start_raw = params.start_dist.unwrap_or(guard.depth_bounds.start_dist);
             let max_raw = params.dist_max.unwrap_or(guard.depth_bounds.dist_max);
             if !start_raw.is_finite() || !max_raw.is_finite() {
-                return Some(rpc_err(
-                    id,
-                    RPC_ERR_INVALID_PARAMS,
-                    "start_dist and dist_max must be finite numbers",
-                    None,
-                ));
+                return if is_notification {
+                    None
+                } else {
+                    Some(rpc_err(
+                        id,
+                        RPC_ERR_INVALID_PARAMS,
+                        "start_dist and dist_max must be finite numbers",
+                        None,
+                    ))
+                };
             }
             let start_dist = start_raw.clamp(0.0, 1.0);
             let dist_max = max_raw.clamp(0.0, 1.0);
             if dist_max < start_dist {
-                return Some(rpc_err(
-                    id,
-                    RPC_ERR_INVALID_PARAMS,
-                    "dist_max must be >= start_dist",
-                    None,
-                ));
+                return if is_notification {
+                    None
+                } else {
+                    Some(rpc_err(
+                        id,
+                        RPC_ERR_INVALID_PARAMS,
+                        "dist_max must be >= start_dist",
+                        None,
+                    ))
+                };
             }
 
             guard.depth_bounds = LiveProjectionBounds {
@@ -1057,7 +1150,7 @@ pub async fn dispatch_jsonrpc_message(state: &AppState, raw: &str) -> Option<Str
             drop(guard);
 
             updated.connected_clients = hub.connected_count();
-            updated.capabilities = LiveCapabilities::with_auth(hub.active_token().is_some());
+            updated.capabilities = LiveCapabilities::with_auth(effective_auth_enabled);
             hub.broadcast_state_update("projection_bounds", &updated);
 
             rpc_ok(
@@ -1205,12 +1298,16 @@ pub async fn dispatch_jsonrpc_message(state: &AppState, raw: &str) -> Option<Str
             let mut guard = match hub.state.write() {
                 Ok(g) => g,
                 Err(_) => {
-                    return Some(rpc_err(
-                        id,
-                        RPC_ERR_INTERNAL,
-                        "Live session lock poisoned",
-                        None,
-                    ));
+                    return if is_notification {
+                        None
+                    } else {
+                        Some(rpc_err(
+                            id,
+                            RPC_ERR_INTERNAL,
+                            "Live session lock poisoned",
+                            None,
+                        ))
+                    };
                 }
             };
 
@@ -1261,7 +1358,7 @@ pub async fn dispatch_jsonrpc_message(state: &AppState, raw: &str) -> Option<Str
             drop(guard);
 
             updated.connected_clients = hub.connected_count();
-            updated.capabilities = LiveCapabilities::with_auth(hub.active_token().is_some());
+            updated.capabilities = LiveCapabilities::with_auth(effective_auth_enabled);
             hub.broadcast_state_update("camera", &updated);
 
             rpc_ok(
@@ -1354,12 +1451,16 @@ pub async fn dispatch_jsonrpc_message(state: &AppState, raw: &str) -> Option<Str
             let mut guard = match hub.state.write() {
                 Ok(g) => g,
                 Err(_) => {
-                    return Some(rpc_err(
-                        id,
-                        RPC_ERR_INTERNAL,
-                        "Live session lock poisoned",
-                        None,
-                    ));
+                    return if is_notification {
+                        None
+                    } else {
+                        Some(rpc_err(
+                            id,
+                            RPC_ERR_INTERNAL,
+                            "Live session lock poisoned",
+                            None,
+                        ))
+                    };
                 }
             };
 
@@ -1402,10 +1503,8 @@ pub async fn dispatch_jsonrpc_message(state: &AppState, raw: &str) -> Option<Str
             drop(guard);
 
             updated.connected_clients = hub.connected_count();
-            updated.capabilities = LiveCapabilities::with_auth(hub.active_token().is_some());
-            if req.method == "set_field" {
-                hub.broadcast_state_update("field", &updated);
-            }
+            updated.capabilities = LiveCapabilities::with_auth(effective_auth_enabled);
+            hub.broadcast_state_update("field", &updated);
 
             rpc_ok(id, serde_json::to_value(updated).unwrap_or_default())
         }
@@ -1484,35 +1583,99 @@ pub async fn dispatch_jsonrpc_message(state: &AppState, raw: &str) -> Option<Str
         }
 
         "set_sightline" => {
-            let impact_b_kpc = req
-                .params
-                .get("impact_b_kpc")
-                .and_then(|v| v.as_f64())
-                .filter(|v| v.is_finite() && *v >= 0.0);
-            let azimuth_deg = req
-                .params
-                .get("azimuth_deg")
-                .and_then(|v| v.as_f64())
-                .filter(|v| v.is_finite());
-            let inclination_deg = req
-                .params
-                .get("inclination_deg")
-                .and_then(|v| v.as_f64())
-                .filter(|v| v.is_finite());
-            let sightline_id = match req.params.get("sightline_id").and_then(|v| v.as_str()) {
-                Some(raw) => match validate_bounded_str("sightline_id", raw) {
-                    Ok(s) if !s.is_empty() => Some(s),
-                    Ok(_) => None,
-                    Err(msg) => {
+            let impact_b_kpc = match req.params.get("impact_b_kpc") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(v) => match v.as_f64() {
+                    Some(n) if n.is_finite() && n >= 0.0 => Some(n),
+                    _ => {
                         return if is_notification {
                             None
                         } else {
-                            Some(rpc_err(id, RPC_ERR_INVALID_PARAMS, msg, None))
+                            Some(rpc_err(
+                                id,
+                                RPC_ERR_INVALID_PARAMS,
+                                "impact_b_kpc must be a non-negative finite number",
+                                None,
+                            ))
                         };
                     }
                 },
-                None => None,
             };
+            let azimuth_deg = match req.params.get("azimuth_deg") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(v) => match v.as_f64() {
+                    Some(n) if n.is_finite() => Some(n),
+                    _ => {
+                        return if is_notification {
+                            None
+                        } else {
+                            Some(rpc_err(
+                                id,
+                                RPC_ERR_INVALID_PARAMS,
+                                "azimuth_deg must be a finite number",
+                                None,
+                            ))
+                        };
+                    }
+                },
+            };
+            let inclination_deg = match req.params.get("inclination_deg") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(v) => match v.as_f64() {
+                    Some(n) if n.is_finite() => Some(n),
+                    _ => {
+                        return if is_notification {
+                            None
+                        } else {
+                            Some(rpc_err(
+                                id,
+                                RPC_ERR_INVALID_PARAMS,
+                                "inclination_deg must be a finite number",
+                                None,
+                            ))
+                        };
+                    }
+                },
+            };
+            let sightline_id = match req.params.get("sightline_id") {
+                None | Some(serde_json::Value::Null) => None,
+                Some(v) => match v.as_str() {
+                    Some(raw) => match validate_bounded_str("sightline_id", raw) {
+                        Ok(s) if !s.is_empty() => Some(s),
+                        Ok(_) => None,
+                        Err(msg) => {
+                            return if is_notification {
+                                None
+                            } else {
+                                Some(rpc_err(id, RPC_ERR_INVALID_PARAMS, msg, None))
+                            };
+                        }
+                    },
+                    None => {
+                        return if is_notification {
+                            None
+                        } else {
+                            Some(rpc_err(
+                                id,
+                                RPC_ERR_INVALID_PARAMS,
+                                "sightline_id must be a string",
+                                None,
+                            ))
+                        };
+                    }
+                },
+            };
+
+            if let Ok(mut guard) = hub.state.write() {
+                guard.sightline = Some(LiveSightlineState {
+                    impact_b_kpc,
+                    azimuth_deg,
+                    inclination_deg,
+                    sightline_id: sightline_id.map(str::to_string),
+                });
+                guard.sequence = guard.sequence.saturating_add(1);
+            }
+
             let notification = serde_json::json!({
                 "jsonrpc": "2.0",
                 "method": "set_sightline",
@@ -1762,7 +1925,9 @@ fn validate_live_projection_job(
         }
     };
 
-    let snap_state = state.live_rpc.snapshot_state();
+    let snap_state = state
+        .live_rpc
+        .snapshot_state_with_auth(state.is_auth_enabled());
     let field_name = params
         .field
         .as_deref()
@@ -2003,60 +2168,108 @@ fn validate_get_frame_job(
 ) -> Result<PendingGetFrame, Option<String>> {
     let is_notification = req.id.is_none();
     let id = req.id.unwrap_or(serde_json::Value::Null);
-    let params: GetFrameParams = match serde_json::from_value(req.params) {
-        Ok(p) => p,
-        Err(_) => GetFrameParams {
+    let err_out = |code: i32, msg: String, data: Option<serde_json::Value>| -> Option<String> {
+        if is_notification {
+            None
+        } else {
+            Some(rpc_err(id.clone(), code, msg, data))
+        }
+    };
+
+    let params: GetFrameParams = if req.params.is_null() {
+        GetFrameParams {
             components: None,
             nx: None,
             ny: None,
             field: None,
             sequence: None,
             include_data: true,
-        },
+        }
+    } else {
+        serde_json::from_value(req.params).map_err(|e| {
+            err_out(
+                RPC_ERR_INVALID_PARAMS,
+                format!("Invalid params for get_frame: {e}"),
+                None,
+            )
+        })?
     };
 
-    let snap_state = state.live_rpc.snapshot_state();
-    if let Some(req_seq) = params.sequence {
-        if req_seq == u64::MAX {
-            return Err(if is_notification {
-                None
-            } else {
-                Some(rpc_err(
-                    id,
-                    RPC_ERR_INVALID_PARAMS,
-                    "sequence must be less than u64::MAX",
-                    None,
-                ))
-            });
+    let nx = match params.nx {
+        Some(n) if (4..=256).contains(&n) => n,
+        Some(n) => {
+            return Err(err_out(
+                RPC_ERR_INVALID_PARAMS,
+                format!("nx must be between 4 and 256 (got {n})"),
+                None,
+            ));
         }
-        if req_seq < snap_state.sequence {
-            return Err(if is_notification {
-                None
-            } else {
-                Some(rpc_err(
-                    id,
-                    RPC_ERR_SUPERSEDED,
-                    "Superseded",
-                    Some(serde_json::json!({
-                        "status": "Superseded",
-                        "requested_sequence": req_seq,
-                        "current_sequence": snap_state.sequence,
-                    })),
-                ))
-            });
+        None => 32,
+    };
+    let ny = match params.ny {
+        Some(n) if (4..=256).contains(&n) => n,
+        Some(n) => {
+            return Err(err_out(
+                RPC_ERR_INVALID_PARAMS,
+                format!("ny must be between 4 and 256 (got {n})"),
+                None,
+            ));
         }
-    }
+        None => 32,
+    };
 
-    let nx = params.nx.unwrap_or(32).clamp(4, 256);
-    let ny = params.ny.unwrap_or(32).clamp(4, 256);
-    let field_name = params
+    let snap_state = state
+        .live_rpc
+        .snapshot_state_with_auth(state.is_auth_enabled());
+    let vol_field = match params
         .field
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or(&snap_state.field)
-        .to_string();
-    let vol_field = VolumeField::from_name(&field_name).unwrap_or(VolumeField::NH);
+    {
+        Some(explicit) => VolumeField::from_name(explicit).ok_or_else(|| {
+            err_out(
+                RPC_ERR_INVALID_PARAMS,
+                format!("Unsupported volume field '{explicit}'"),
+                None,
+            )
+        })?,
+        None => VolumeField::from_name(&snap_state.field).unwrap_or(VolumeField::NH),
+    };
+
+    if let Some(req_seq) = params.sequence {
+        if req_seq == u64::MAX {
+            return Err(err_out(
+                RPC_ERR_INVALID_PARAMS,
+                "sequence must be less than u64::MAX".to_string(),
+                None,
+            ));
+        }
+        if req_seq < snap_state.sequence {
+            return Err(err_out(
+                RPC_ERR_SUPERSEDED,
+                "Superseded".to_string(),
+                Some(serde_json::json!({
+                    "status": "Superseded",
+                    "requested_sequence": req_seq,
+                    "current_sequence": snap_state.sequence,
+                })),
+            ));
+        }
+        if control.has_client_seq.load(Ordering::Acquire) {
+            let prev = control.latest_client_seq.load(Ordering::Acquire);
+            if req_seq <= prev {
+                return Err(if is_notification {
+                    None
+                } else {
+                    Some(rpc_superseded_seq(id, req_seq, prev))
+                });
+            }
+        }
+        control.latest_client_seq.store(req_seq, Ordering::Release);
+        control.has_client_seq.store(true, Ordering::Release);
+    }
+
     let components = params
         .components
         .unwrap_or_else(|| vec!["value".to_string(), "weight".to_string()]);
@@ -3663,6 +3876,244 @@ mod tests {
             "stalled /ws/live client must release ClientGuard on idle timeout"
         );
 
+        server.abort();
+    }
+
+    fn test_app_state() -> AppState {
+        let tmp = crate::test_temp::unique_test_dir("cgs_live_rpc_r16");
+        AppState::new(tmp.join("ui"), tmp.join("cache"))
+    }
+
+    #[tokio::test]
+    async fn test_get_frame_strict_validation_and_interleaved_seq_supersede() {
+        let state = test_app_state();
+        let control = LiveStreamControl::new();
+
+        // Malformed params (nx as string) -> -32602
+        let bad_params_req = JsonRpcRequest {
+            jsonrpc: Some("2.0".to_string()),
+            id: Some(serde_json::json!(1)),
+            method: "get_frame".to_string(),
+            params: serde_json::json!({ "nx": "not-a-number" }),
+        };
+        let err = validate_get_frame_job(&state, bad_params_req, &control)
+            .err()
+            .flatten()
+            .expect("malformed get_frame params must return error");
+        let parsed: serde_json::Value = serde_json::from_str(&err).unwrap();
+        assert_eq!(parsed["error"]["code"], RPC_ERR_INVALID_PARAMS);
+
+        // Out-of-range nx -> -32602
+        let oob_req = JsonRpcRequest {
+            jsonrpc: Some("2.0".to_string()),
+            id: Some(serde_json::json!(2)),
+            method: "get_frame".to_string(),
+            params: serde_json::json!({ "nx": 9999 }),
+        };
+        let err = validate_get_frame_job(&state, oob_req, &control)
+            .err()
+            .flatten()
+            .expect("out-of-range nx must return error");
+        let parsed: serde_json::Value = serde_json::from_str(&err).unwrap();
+        assert_eq!(parsed["error"]["code"], RPC_ERR_INVALID_PARAMS);
+
+        // Unknown field -> -32602
+        let bad_field_req = JsonRpcRequest {
+            jsonrpc: Some("2.0".to_string()),
+            id: Some(serde_json::json!(3)),
+            method: "get_frame".to_string(),
+            params: serde_json::json!({ "field": "nonexistent_field_xyz" }),
+        };
+        let err = validate_get_frame_job(&state, bad_field_req, &control)
+            .err()
+            .flatten()
+            .expect("unknown field must return error");
+        let parsed: serde_json::Value = serde_json::from_str(&err).unwrap();
+        assert_eq!(parsed["error"]["code"], RPC_ERR_INVALID_PARAMS);
+
+        // Interleaved stream_projection(seq=10) followed by get_frame(sequence=2) -> Superseded
+        let sp_req = JsonRpcRequest {
+            jsonrpc: Some("2.0".to_string()),
+            id: Some(serde_json::json!(10)),
+            method: "stream_projection".to_string(),
+            params: serde_json::json!({ "seq": 10, "field": "nH", "resolution": 32 }),
+        };
+        let sp_job = validate_live_projection_job(&state, sp_req, &control).unwrap();
+        assert_eq!(sp_job.seq, 10);
+
+        let stale_gf_req = JsonRpcRequest {
+            jsonrpc: Some("2.0".to_string()),
+            id: Some(serde_json::json!(11)),
+            method: "get_frame".to_string(),
+            params: serde_json::json!({ "sequence": 2, "nx": 16, "ny": 16, "field": "nH" }),
+        };
+        let err = validate_get_frame_job(&state, stale_gf_req, &control)
+            .err()
+            .flatten()
+            .expect("stale get_frame after stream_projection(seq=10) must be Superseded");
+        let parsed: serde_json::Value = serde_json::from_str(&err).unwrap();
+        assert_eq!(parsed["error"]["code"], RPC_ERR_SUPERSEDED);
+        assert_eq!(parsed["error"]["data"]["requested_sequence"], 2);
+        assert_eq!(parsed["error"]["data"]["current_sequence"], 10);
+    }
+
+    #[tokio::test]
+    async fn test_jsonrpc_id_null_vs_notification_suppression_and_set_sightline() {
+        let state = test_app_state();
+
+        // Explicit `"id": null` is a valid JSON-RPC 2.0 request and MUST receive a reply with `"id": null`.
+        let id_null_reply = dispatch_jsonrpc_message(
+            &state,
+            r#"{"jsonrpc":"2.0","id":null,"method":"ping","params":{}}"#,
+        )
+        .await
+        .expect("explicit id: null must receive a reply");
+        let parsed: serde_json::Value = serde_json::from_str(&id_null_reply).unwrap();
+        assert!(parsed.get("id").is_some() && parsed["id"].is_null());
+        assert_eq!(parsed["result"]["status"], "ok");
+
+        // Notification (omitted `id`) MUST suppress error replies even on invalid set_projection_bounds.
+        let notif_inverted = dispatch_jsonrpc_message(
+            &state,
+            r#"{"jsonrpc":"2.0","method":"set_projection_bounds","params":{"start_dist":0.8,"dist_max":0.2}}"#,
+        )
+        .await;
+        assert!(
+            notif_inverted.is_none(),
+            "notification with inverted bounds must not emit an error reply"
+        );
+
+        // Negative impact_b_kpc in set_sightline must return -32602.
+        let neg_sl = dispatch_jsonrpc_message(
+            &state,
+            r#"{"jsonrpc":"2.0","id":7,"method":"set_sightline","params":{"impact_b_kpc":-12.5}}"#,
+        )
+        .await
+        .expect("set_sightline with id must reply");
+        let neg_parsed: serde_json::Value = serde_json::from_str(&neg_sl).unwrap();
+        assert_eq!(neg_parsed["error"]["code"], RPC_ERR_INVALID_PARAMS);
+
+        // Valid set_sightline must persist into LiveSessionState for get_state / resync.
+        let ok_sl = dispatch_jsonrpc_message(
+            &state,
+            r#"{"jsonrpc":"2.0","id":8,"method":"set_sightline","params":{"impact_b_kpc":42.0,"azimuth_deg":15.0,"inclination_deg":60.0,"sightline_id":"sl-1"}}"#,
+        )
+        .await
+        .unwrap();
+        let ok_parsed: serde_json::Value = serde_json::from_str(&ok_sl).unwrap();
+        assert_eq!(ok_parsed["result"]["status"], "ok");
+
+        let snap = state.live_rpc.snapshot_state();
+        let sl = snap.sightline.expect("sightline must be persisted in LiveSessionState");
+        assert_eq!(sl.impact_b_kpc, Some(42.0));
+        assert_eq!(sl.sightline_id.as_deref(), Some("sl-1"));
+    }
+
+    #[tokio::test]
+    async fn test_sync_ui_state_broadcasts_and_auth_enabled_reflects_server_auth() {
+        let state = test_app_state().with_auth_token("server-only-auth-tok");
+        let mut rx = state.live_rpc.subscribe();
+
+        let reply = dispatch_jsonrpc_message(
+            &state,
+            r#"{"jsonrpc":"2.0","id":1,"method":"sync_ui_state","params":{"scale":"ICM","field":"T","object_id":"icm-001"}}"#,
+        )
+        .await
+        .unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&reply).unwrap();
+        assert_eq!(
+            parsed["result"]["capabilities"]["auth_enabled"], true,
+            "capabilities.auth_enabled must reflect server CGS_AUTH_TOKEN even when CGS_LIVE_TOKEN is unset"
+        );
+
+        let bcast = rx.try_recv().expect("sync_ui_state must broadcast state_updated");
+        let bcast_json: serde_json::Value = serde_json::from_str(&bcast).unwrap();
+        assert_eq!(bcast_json["method"], "state_updated");
+        assert_eq!(bcast_json["params"]["change"], "field");
+        assert_eq!(bcast_json["params"]["state"]["field"], "T");
+        assert_eq!(bcast_json["params"]["state"]["object_id"], "icm-001");
+    }
+
+    #[tokio::test]
+    async fn test_ws_live_shutdown_cancellation_and_16_client_503_cap_and_lagged_resync() {
+        use futures_util::StreamExt;
+        use tokio_tungstenite::connect_async;
+
+        let state = test_app_state();
+        let app = crate::build_router(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // Open MAX_LIVE_CLIENTS (16) live WebSocket connections.
+        let ws_url = format!("ws://{addr}/ws/live");
+        let mut sockets = Vec::with_capacity(MAX_LIVE_CLIENTS);
+        for _ in 0..MAX_LIVE_CLIENTS {
+            let (mut ws, resp) = connect_async(&ws_url).await.expect("WS connect within cap");
+            assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
+            // Consume initial "connected" message so handler loop is active.
+            let first = tokio::time::timeout(Duration::from_secs(2), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            assert!(first.is_text());
+            sockets.push(ws);
+        }
+
+        // 17th connection must be rejected with HTTP 503 Service Unavailable.
+        let err = connect_async(&ws_url)
+            .await
+            .expect_err("17th /ws/live client must be rejected");
+        match err {
+            tokio_tungstenite::tungstenite::Error::Http(resp) => {
+                assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+            }
+            other => panic!("expected HTTP 503 rejection, got {other:?}"),
+        }
+
+        // Trigger RecvError::Lagged on socket 0 by broadcasting > 128 state updates while not reading.
+        let snap = state.live_rpc.snapshot_state();
+        for _ in 0..160 {
+            state.live_rpc.broadcast_state_update("field", &snap);
+        }
+        let mut saw_resync = false;
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while tokio::time::Instant::now() < deadline {
+            match tokio::time::timeout(Duration::from_millis(250), sockets[0].next()).await {
+                Ok(Some(Ok(tokio_tungstenite::tungstenite::Message::Text(txt)))) => {
+                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(txt.as_str()) {
+                        if v["params"]["change"] == "resync" {
+                            saw_resync = true;
+                            break;
+                        }
+                    }
+                }
+                _ => break,
+            }
+        }
+        assert!(saw_resync, "lagged /ws/live client must receive a change='resync' frame");
+
+        // Trigger server shutdown cancellation and verify active socket closes cleanly.
+        state.live_rpc.shutdown();
+        let closed_promptly = tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(item) = sockets[1].next().await {
+                match item {
+                    Ok(tokio_tungstenite::tungstenite::Message::Close(_)) | Err(_) => return true,
+                    _ => continue,
+                }
+            }
+            true
+        })
+        .await;
+        assert!(
+            matches!(closed_promptly, Ok(true)),
+            "active /ws/live socket must close promptly on LiveRpcHub::shutdown()"
+        );
+
+        drop(sockets);
         server.abort();
     }
 }

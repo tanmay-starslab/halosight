@@ -31,6 +31,7 @@ pub mod dm_halos_api;
 pub mod dsps_toolkit_api;
 pub mod dust_pol_api;
 pub mod emcee_dynesty_api;
+pub mod wave3d_realtools_api;
 pub mod enzo_grackle_api;
 pub mod exoplanet_api;
 pub mod fits_export_api;
@@ -274,6 +275,98 @@ pub struct LoadedSnapshot {
     pub version: u64,
 }
 
+/// Fast O(1) deterministic SHA-256 fingerprint of an active `GasSnapshot`'s subvolume geometry,
+/// frame orientation, cell/star counts, and evenly-spaced particle samples.
+fn snapshot_content_fingerprint(snap: &GasSnapshot) -> String {
+    #[inline]
+    fn push_f64(buf: &mut Vec<u8>, v: f64) {
+        let norm = if v == 0.0 { 0.0 } else { v };
+        buf.extend_from_slice(&norm.to_bits().to_le_bytes());
+    }
+    #[inline]
+    fn push_f32(buf: &mut Vec<u8>, v: f32) {
+        let norm = if v == 0.0 { 0.0 } else { v };
+        buf.extend_from_slice(&norm.to_bits().to_le_bytes());
+    }
+
+    let mut buf = Vec::with_capacity(1024);
+    buf.extend_from_slice(b"cgs-snap-fp-v1\0");
+    buf.extend_from_slice(snap.meta.name.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(&(snap.len() as u64).to_le_bytes());
+    let num_stars = snap.stars.as_ref().map_or(0usize, |s| s.len());
+    buf.extend_from_slice(&(num_stars as u64).to_le_bytes());
+    push_f64(&mut buf, snap.meta.box_size_kpc);
+    for c in snap.meta.center_kpc {
+        push_f64(&mut buf, c);
+    }
+    push_f64(&mut buf, snap.meta.rvir_kpc);
+    push_f64(&mut buf, snap.meta.redshift);
+    for vec3 in [snap.meta.xhat, snap.meta.yhat, snap.meta.lhat] {
+        for c in vec3 {
+            push_f64(&mut buf, c);
+        }
+    }
+    if let Some(basis) = snap.meta.file_to_local_basis {
+        buf.push(1);
+        for row in basis {
+            for c in row {
+                push_f64(&mut buf, c);
+            }
+        }
+    } else {
+        buf.push(0);
+    }
+    if let Some(vsys) = snap.meta.vsys_kms {
+        buf.push(1);
+        for c in vsys {
+            push_f64(&mut buf, c);
+        }
+    } else {
+        buf.push(0);
+    }
+
+    let n = snap.len();
+    if n > 0 {
+        const SAMPLES: usize = 16;
+        let count = n.min(SAMPLES);
+        for k in 0..count {
+            let idx = if count == 1 {
+                0
+            } else {
+                (k * (n - 1)) / (count - 1)
+            };
+            push_f32(&mut buf, snap.x_kpc[idx]);
+            push_f32(&mut buf, snap.y_kpc[idx]);
+            push_f32(&mut buf, snap.z_kpc[idx]);
+            push_f32(&mut buf, snap.nh_cm3[idx]);
+            push_f32(&mut buf, snap.temp_k[idx]);
+            push_f32(&mut buf, snap.metallicity_zsun[idx]);
+        }
+    }
+
+    if let Some(ref stars) = snap.stars {
+        let ns = stars.len();
+        if ns > 0 {
+            const STAR_SAMPLES: usize = 8;
+            let count = ns.min(STAR_SAMPLES);
+            for k in 0..count {
+                let idx = if count == 1 {
+                    0
+                } else {
+                    (k * (ns - 1)) / (count - 1)
+                };
+                push_f32(&mut buf, stars.x_kpc[idx]);
+                push_f32(&mut buf, stars.y_kpc[idx]);
+                push_f32(&mut buf, stars.z_kpc[idx]);
+                push_f32(&mut buf, stars.hsml_kpc[idx]);
+            }
+        }
+    }
+
+    cgs_core::derived_cache::sha256_hex(&buf)
+}
+
 const NONE_F64_SENTINEL: u64 = u64::MAX;
 
 #[derive(Debug)]
@@ -440,6 +533,7 @@ pub struct CachedTelemetryStats {
 
 pub struct CachedVoronoiIndex {
     pub snapshot_version: u64,
+    pub seq: u64,
     pub target_kpc: [f64; 3],
     pub half_extent_kpc: Option<f64>,
     pub index: Arc<LocalVoronoiIndex>,
@@ -452,6 +546,9 @@ pub struct AppState {
     /// Stellar 16-NN smoothing lengths deferred by the last HDF5 open (see `star_hsml`).
     pub star_hsml: Arc<star_hsml::DeferredStarHsml>,
     pub superres_seq: Arc<AtomicU64>,
+    pub superres_streams: Arc<Mutex<HashMap<String, Arc<AtomicU64>>>>,
+    /// Per-server semaphore bounding concurrent blocking Voronoi super-resolution workers.
+    pub superres_render_sem: Arc<tokio::sync::Semaphore>,
     pub voronoi_index_cache: Arc<RwLock<Option<CachedVoronoiIndex>>>,
     pub svo_cache: Arc<RwLock<svo_api::SvoCache>>,
     pub svo_inflight: svo_api::SvoInflightMap,
@@ -469,6 +566,7 @@ pub struct AppState {
     pub telemetry_cache: Arc<RwLock<Option<CachedTelemetryStats>>>,
     pub registry: Arc<AtlasRegistry>,
     pub catalog_store: Arc<RwLock<cgs_core::catalog::JoinedCatalogStore>>,
+    pub catalog_mutation_lock: Arc<tokio::sync::Mutex<()>>,
     pub active_history: Arc<RwLock<Option<cgs_core::merger_tree::AssemblyHistory>>>,
     pub active_ifu: Arc<RwLock<Option<Arc<cgs_core::io::ifu::IfuCube>>>>,
     pub active_ifu_gen: Arc<AtomicU64>,
@@ -508,10 +606,31 @@ pub struct AppState {
     pub fits_2d_export_sem: Arc<tokio::sync::Semaphore>,
     /// When set (`CGS_AUTH_TOKEN`, used by remote workers), every API/WS/portal route requires it.
     pub auth_token: Option<String>,
+    /// Optional Hugging Face Hub Bearer token (`HF_TOKEN` or `HUGGINGFACE_HUB_TOKEN`) sent only
+    /// on initial requests to `https://huggingface.co/...` (never forwarded on CDN redirects).
+    pub hf_token: Option<String>,
     /// Short-lived, single-use browser authentication handoff tickets minted via
     /// `POST /api/auth/embed-ticket` and redeemed via `GET /auth/embed`.
     pub embed_auth_tickets: Arc<Mutex<HashMap<String, Instant>>>,
-    pub ui_dir: PathBuf,
+    /// Scoped, expiring session tokens minted on `GET /auth/embed` redemption.
+    /// Never contains the raw `CGS_AUTH_TOKEN` and cannot invoke privileged host/cluster routes.
+    pub embed_sessions: Arc<Mutex<HashMap<String, Instant>>>,
+    /// Explicit allowlist of trusted reverse-proxy IPs/CIDRs (`CGS_TRUSTED_PROXIES`).
+    /// Empty by default (fail-closed): `X-Forwarded-Proto` / `Forwarded` are ignored unless
+    /// the peer IP matches an entry here.
+    pub trusted_proxies: Arc<Vec<TrustedProxyNet>>,
+    /// Explicit opt-in (`CGS_CORS_ALLOW_LOCALHOST=1`) to permit `http://localhost[:port]` /
+    /// loopback origins with credentials on non-loopback (remote) server binds.
+    pub allow_localhost_cors_remote: bool,
+    /// Optional global HTTP request timeout (`CGS_HTTP_REQUEST_TIMEOUT_SECS`, default 300s; `0` disables).
+    /// WebSocket upgrade requests are excluded.
+    pub http_request_timeout: Option<Duration>,
+    /// Optional global per-peer HTTP token-bucket rate limiter (`CGS_HTTP_RATE_LIMIT_RPS` /
+    /// `CGS_HTTP_RATE_LIMIT_BURST`; `0` disables).
+    pub http_rate_limit: Option<Arc<HttpRateLimiter>>,
+    /// Server-wide graceful shutdown broadcast channel for WebSocket/PTY handlers.
+    pub shutdown_tx: Arc<tokio::sync::watch::Sender<bool>>,
+    pub ui_dir: Option<PathBuf>,
     pub portals_dir: PathBuf,
     pub docs_dir: PathBuf,
     /// Optional local directory containing `.cgs-pack` (`CGSPACK1`) offline volume packfiles
@@ -540,6 +659,10 @@ pub struct AppState {
     /// cancellation in `ray_cast_handler` without wall-clock races.
     #[cfg(test)]
     pub(crate) ray_cast_test_gate: Arc<Mutex<Option<routes_spectra::RayCastTestGate>>>,
+    /// Test-only one-shot synchronization gate for deterministically testing client-abort
+    /// cancellation in `local_viz_superres_handler` without wall-clock races.
+    #[cfg(test)]
+    pub(crate) superres_test_gate: Arc<Mutex<Option<routes_volume::SuperresTestGate>>>,
     /// Test-only RAII cleanup guards for any `test_temp::unique_test_dir` paths passed into
     /// `AppState::new`, so server tests never leak unique directories in `/tmp`.
     #[cfg(test)]
@@ -548,10 +671,22 @@ pub struct AppState {
 
 impl AppState {
     pub fn new(ui_dir: impl Into<PathBuf>, cache_dir: impl Into<PathBuf>) -> Self {
-        let ui_dir_buf: PathBuf = ui_dir.into();
-        let cache_dir_buf: PathBuf = cache_dir.into();
+        Self::new_inner(Some(ui_dir.into()), cache_dir.into())
+    }
+
+    /// Construct an `AppState` that never mounts or serves a static `ui_dir` fallback
+    /// (used by the Tauri desktop app, where the UI is served from `tauri://localhost`).
+    pub fn without_ui_dir(cache_dir: impl Into<PathBuf>) -> Self {
+        Self::new_inner(None, cache_dir.into())
+    }
+
+    fn new_inner(ui_dir_buf: Option<PathBuf>, cache_dir_buf: PathBuf) -> Self {
         #[cfg(test)]
-        let test_temp_guards = test_temp::guards_for_paths(&[&ui_dir_buf, &cache_dir_buf]);
+        let test_temp_guards = match ui_dir_buf.as_ref() {
+            Some(ui) => test_temp::guards_for_paths(&[ui, &cache_dir_buf]),
+            None => test_temp::guards_for_paths(&[&cache_dir_buf]),
+        };
+        let (shutdown_tx, _) = tokio::sync::watch::channel(false);
         let http_client = reqwest::Client::builder()
             .user_agent(format!("halosight/{ENGINE_VERSION}"))
             .redirect(reqwest::redirect::Policy::none())
@@ -569,6 +704,17 @@ impl AppState {
             .ok()
             .map(|t| t.trim().to_string())
             .filter(|t| !t.is_empty());
+        let hf_token = std::env::var("HF_TOKEN")
+            .ok()
+            .or_else(|| std::env::var("HUGGINGFACE_HUB_TOKEN").ok())
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+        let trusted_proxies = std::env::var("CGS_TRUSTED_PROXIES")
+            .map(|raw| parse_trusted_proxies_env(&raw))
+            .unwrap_or_default();
+        let allow_localhost_cors_remote = env_flag_truthy("CGS_CORS_ALLOW_LOCALHOST");
+        let http_request_timeout = parse_http_request_timeout_env();
+        let http_rate_limit = parse_http_rate_limit_env().map(Arc::new);
         let pack_dir = std::env::var("CGS_PACK_DIR")
             .ok()
             .map(|p| p.trim().to_string())
@@ -585,6 +731,10 @@ impl AppState {
             snapshot_version: Arc::new(AtomicU64::new(1)),
             star_hsml: Arc::default(),
             superres_seq: Arc::new(AtomicU64::new(0)),
+            superres_streams: Arc::new(Mutex::new(HashMap::new())),
+            superres_render_sem: Arc::new(tokio::sync::Semaphore::new(
+                routes_volume::MAX_CONCURRENT_SUPERRES_RENDERS,
+            )),
             voronoi_index_cache: Arc::new(RwLock::new(None)),
             svo_cache: Arc::new(RwLock::new(svo_api::SvoCache::default())),
             svo_inflight: Arc::new(Mutex::new(HashMap::new())),
@@ -608,6 +758,7 @@ impl AppState {
             telemetry_cache: Arc::new(RwLock::new(None)),
             registry: Arc::new(AtlasRegistry::new()),
             catalog_store: Arc::new(RwLock::new(cgs_core::catalog::JoinedCatalogStore::new())),
+            catalog_mutation_lock: Arc::new(tokio::sync::Mutex::new(())),
             active_history: Arc::new(RwLock::new(None)),
             active_ifu: Arc::new(RwLock::new(None)),
             active_ifu_gen: Arc::new(AtomicU64::new(0)),
@@ -642,7 +793,14 @@ impl AppState {
             envs: Arc::new(envs::EnvsManager::from_env()),
             fits_2d_export_sem: Arc::new(tokio::sync::Semaphore::new(2)),
             auth_token,
+            hf_token,
             embed_auth_tickets: Arc::new(Mutex::new(HashMap::new())),
+            embed_sessions: Arc::new(Mutex::new(HashMap::new())),
+            trusted_proxies: Arc::new(trusted_proxies),
+            allow_localhost_cors_remote,
+            http_request_timeout,
+            http_rate_limit,
+            shutdown_tx: Arc::new(shutdown_tx),
             ui_dir: ui_dir_buf,
             portals_dir: PathBuf::from("portals"),
             docs_dir: default_docs_dir(),
@@ -668,27 +826,58 @@ impl AppState {
             #[cfg(test)]
             ray_cast_test_gate: Arc::new(Mutex::new(None)),
             #[cfg(test)]
+            superres_test_gate: Arc::new(Mutex::new(None)),
+            #[cfg(test)]
             _test_temp_guards: test_temp_guards,
         }
     }
 
-    /// Build a persistent derived-cache key incorporating local source file `size` & `mtime_ns`
-    /// when `loaded.source` points to a file on disk, or deterministic snapshot metadata otherwise.
+    /// Build a persistent derived-cache key incorporating local source file/shard `size` &
+    /// `mtime_ns` (across all shards of multi-file snapshots and `snapdir` directories) plus
+    /// a deterministic fingerprint of the active subvolume/crop, orientation frame, and cell
+    /// budget so different crops or modified shards never collide or serve stale results.
     pub fn derived_cache_key_for_snapshot(
         loaded: &LoadedSnapshot,
         query_params: &str,
     ) -> DerivedCacheKey {
+        let snap_fp = snapshot_content_fingerprint(&loaded.snapshot);
+        let full_query = format!("{query_params}|snap_fp={snap_fp}");
         let src_path = std::path::Path::new(&loaded.source);
-        if src_path.is_file() {
-            if let Ok(key) = DerivedCacheKey::from_path(src_path, query_params) {
-                return key;
+        if src_path.exists() {
+            if let Ok(shard_set) = cgs_core::io::multifile::resolve_snapshot_shards(src_path) {
+                if !shard_set.shards.is_empty() {
+                    if let Ok(key) =
+                        DerivedCacheKey::from_paths(&shard_set.shards, full_query.as_str())
+                    {
+                        return key;
+                    }
+                }
+            }
+            if src_path.is_file() {
+                if let Ok(key) = DerivedCacheKey::from_path(src_path, full_query.as_str()) {
+                    return key;
+                }
+            } else if src_path.is_dir() {
+                if let Ok(entries) = std::fs::read_dir(src_path) {
+                    let mut files: Vec<PathBuf> = entries
+                        .flatten()
+                        .map(|e| e.path())
+                        .filter(|p| p.is_file())
+                        .collect();
+                    files.sort();
+                    if !files.is_empty() {
+                        if let Ok(key) = DerivedCacheKey::from_paths(&files, full_query.as_str()) {
+                            return key;
+                        }
+                    }
+                }
             }
         }
         DerivedCacheKey::from_parts(
             format!("{}|{}", loaded.source, loaded.snapshot.meta.name),
             loaded.snapshot.len() as u64,
             0,
-            query_params,
+            full_query,
         )
     }
 
@@ -703,6 +892,29 @@ impl AppState {
         self.superres_seq.load(Ordering::SeqCst)
     }
 
+    /// Return the per-stream cancellation counter for `stream_key`, preventing unrelated
+    /// clients, tabs, `demo_voronoi`, or `object_id` requests from cancelling each other.
+    pub fn superres_stream_token(&self, stream_key: &str) -> Arc<AtomicU64> {
+        const MAX_SUPERRES_STREAMS: usize = 256;
+        let Ok(mut guard) = self.superres_streams.lock() else {
+            return Arc::new(AtomicU64::new(0));
+        };
+        if let Some(tok) = guard.get(stream_key) {
+            return Arc::clone(tok);
+        }
+        if guard.len() >= MAX_SUPERRES_STREAMS {
+            guard.retain(|_, v| Arc::strong_count(v) > 1);
+            if guard.len() >= MAX_SUPERRES_STREAMS {
+                if let Some(evict_key) = guard.keys().next().cloned() {
+                    guard.remove(&evict_key);
+                }
+            }
+        }
+        let tok = Arc::new(AtomicU64::new(0));
+        guard.insert(stream_key.to_string(), Arc::clone(&tok));
+        tok
+    }
+
     pub fn with_disk_cache(mut self, cache: DiskCache) -> Self {
         let derived_root = cache.root().to_path_buf();
         self.cache = Arc::new(cache);
@@ -714,6 +926,30 @@ impl AppState {
     pub fn with_circuit_breaker(mut self, cb: cache::CircuitBreakerRegistry) -> Self {
         self.circuit_breaker = cb;
         self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_hf_token(mut self, token: impl Into<String>) -> Self {
+        let trimmed = token.into().trim().to_string();
+        self.hf_token = (!trimmed.is_empty()).then_some(trimmed);
+        self
+    }
+
+    /// Subscribe to server-wide graceful shutdown notifications.
+    pub fn subscribe_shutdown(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
+    }
+
+    /// Signal all active WebSocket/PTY handlers and terminal sessions to shut down promptly.
+    pub fn trigger_shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+        self.terminal.shutdown_all_sessions();
+    }
+
+    /// Await the server-wide shutdown signal without holding a `!Send` `watch::Ref` guard across
+    /// caller `.await` points inside `tokio::select!` arms.
+    pub(crate) async fn wait_for_shutdown(rx: &mut tokio::sync::watch::Receiver<bool>) {
+        let _ = rx.wait_for(|&stopped| stopped).await;
     }
 
     /// Configure an explicit `/ws/live` bearer token override (in addition to `CGS_LIVE_TOKEN`).
@@ -783,6 +1019,87 @@ impl AppState {
     pub fn with_terminal_enabled(mut self, enabled: bool) -> Self {
         self.terminal = self.terminal.with_enabled_override(enabled);
         self
+    }
+
+    /// Configure explicit trusted reverse-proxy IPs/CIDRs whose `X-Forwarded-Proto` / `Forwarded`
+    /// headers are honored when determining HTTPS.
+    pub fn with_trusted_proxies(mut self, proxies: Vec<TrustedProxyNet>) -> Self {
+        self.trusted_proxies = Arc::new(proxies);
+        self
+    }
+
+    /// Opt in (or out) of allowing `http://localhost[:port]` / loopback CORS origins on remote binds.
+    pub fn with_allow_localhost_cors_remote(mut self, allow: bool) -> Self {
+        self.allow_localhost_cors_remote = allow;
+        self
+    }
+
+    /// Override the global HTTP request timeout (`None` disables the timeout layer).
+    pub fn with_http_request_timeout(mut self, timeout: Option<Duration>) -> Self {
+        self.http_request_timeout = timeout;
+        self
+    }
+
+    /// Override the global per-peer HTTP rate limiter (`requests_per_sec`, `burst`).
+    pub fn with_http_rate_limit(mut self, requests_per_sec: f64, burst: f64) -> Self {
+        self.http_rate_limit = Some(Arc::new(HttpRateLimiter::new(requests_per_sec, burst)));
+        self
+    }
+
+    /// Disable the global HTTP rate limiter (useful for high-volume benchmark/fuzz harnesses).
+    pub fn without_http_rate_limit(mut self) -> Self {
+        self.http_rate_limit = None;
+        self
+    }
+
+    /// Returns `true` when `CGS_AUTH_TOKEN` is configured and non-empty.
+    pub fn is_auth_enabled(&self) -> bool {
+        self.auth_token
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|t| !t.is_empty())
+    }
+
+    /// Check whether any `cgs_token` cookie in `headers` matches an active (non-expired)
+    /// embed session token using constant-time comparison.
+    pub(crate) fn verify_embed_session_cookie(&self, headers: &axum::http::HeaderMap) -> bool {
+        let now = Instant::now();
+        let mut guard = self
+            .embed_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, exp| *exp > now);
+        if guard.is_empty() {
+            return false;
+        }
+        for cookie_hdr in headers.get_all(axum::http::header::COOKIE) {
+            let Ok(raw) = cookie_hdr.to_str() else {
+                continue;
+            };
+            for pair in raw.split(';') {
+                if let Some(val) = pair.trim().strip_prefix("cgs_token=") {
+                    let val = val.trim();
+                    if !val.is_empty()
+                        && guard
+                            .keys()
+                            .any(|tok| live_rpc::constant_time_eq(val.as_bytes(), tok.as_bytes()))
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Returns `true` if the request carries either a valid root `CGS_AUTH_TOKEN` (Bearer/cookie)
+    /// or a valid, non-expired embed session cookie (or when auth is disabled).
+    pub(crate) fn is_request_authenticated(&self, headers: &axum::http::HeaderMap) -> bool {
+        if !self.is_auth_enabled() {
+            return true;
+        }
+        verify_auth_token(self.auth_token.as_deref(), None, headers)
+            || self.verify_embed_session_cookie(headers)
     }
 
     /// Invalidate the cached `/api/stats` response so the next poll re-scans the cache directory.
@@ -1142,6 +1459,9 @@ impl AppState {
         if let Ok(mut inflight) = self.local_viz_prewarming.lock() {
             inflight.clear();
         }
+        if let Ok(mut voronoi) = self.voronoi_index_cache.write() {
+            *voronoi = None;
+        }
     }
 
     pub fn load_snapshot_blocking(
@@ -1368,6 +1688,210 @@ impl AppState {
     }
 }
 
+/// Parse a boolean environment flag (`1`, `true`, `yes`, `on`).
+fn env_flag_truthy(name: &str) -> bool {
+    std::env::var(name)
+        .ok()
+        .map(|v| v.trim().to_ascii_lowercase())
+        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes" | "on"))
+}
+
+/// Default global HTTP request timeout (300 seconds; `CGS_HTTP_REQUEST_TIMEOUT_SECS=0` disables).
+pub const DEFAULT_HTTP_REQUEST_TIMEOUT_SECS: u64 = 300;
+/// Default global per-peer HTTP rate limit (refill rate in requests/sec; `0` disables).
+pub const DEFAULT_HTTP_RATE_LIMIT_RPS: f64 = 300.0;
+/// Default global per-peer HTTP rate limit burst capacity.
+pub const DEFAULT_HTTP_RATE_LIMIT_BURST: f64 = 1200.0;
+/// Maximum number of distinct peer keys tracked in the global HTTP rate limiter map.
+const MAX_RATE_LIMIT_TRACKED_KEYS: usize = 8192;
+
+fn parse_http_request_timeout_env() -> Option<Duration> {
+    match std::env::var("CGS_HTTP_REQUEST_TIMEOUT_SECS") {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed == "0" || trimmed.eq_ignore_ascii_case("off") || trimmed.eq_ignore_ascii_case("none") {
+                None
+            } else {
+                trimmed
+                    .parse::<u64>()
+                    .ok()
+                    .filter(|&s| s > 0)
+                    .map(Duration::from_secs)
+                    .or(Some(Duration::from_secs(DEFAULT_HTTP_REQUEST_TIMEOUT_SECS)))
+            }
+        }
+        Err(_) => Some(Duration::from_secs(DEFAULT_HTTP_REQUEST_TIMEOUT_SECS)),
+    }
+}
+
+fn parse_http_rate_limit_env() -> Option<HttpRateLimiter> {
+    let rps = match std::env::var("CGS_HTTP_RATE_LIMIT_RPS") {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed == "0" || trimmed.eq_ignore_ascii_case("off") || trimmed.eq_ignore_ascii_case("none") {
+                return None;
+            }
+            trimmed
+                .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite() && *v > 0.0)
+                .unwrap_or(DEFAULT_HTTP_RATE_LIMIT_RPS)
+        }
+        Err(_) => DEFAULT_HTTP_RATE_LIMIT_RPS,
+    };
+    let burst = std::env::var("CGS_HTTP_RATE_LIMIT_BURST")
+        .ok()
+        .and_then(|raw| raw.trim().parse::<f64>().ok())
+        .filter(|v| v.is_finite() && *v >= 1.0)
+        .unwrap_or_else(|| (rps * 4.0).max(DEFAULT_HTTP_RATE_LIMIT_BURST));
+    Some(HttpRateLimiter::new(rps, burst))
+}
+
+/// Trusted reverse-proxy IP address or CIDR block (`CGS_TRUSTED_PROXIES`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrustedProxyNet {
+    V4 { network: u32, mask: u32 },
+    V6 { network: u128, mask: u128 },
+}
+
+impl TrustedProxyNet {
+    /// Parse a single IP (`127.0.0.1`, `::1`) or CIDR (`10.0.0.0/8`, `fc00::/7`).
+    pub fn parse(raw: &str) -> Option<Self> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let (ip_str, prefix_opt) = match trimmed.split_once('/') {
+            Some((ip, p)) => (ip.trim(), Some(p.trim())),
+            None => (trimmed, None),
+        };
+        let ip: std::net::IpAddr = ip_str.parse().ok()?;
+        match ip {
+            std::net::IpAddr::V4(v4) => {
+                let prefix = match prefix_opt {
+                    Some(p) => p.parse::<u32>().ok()?,
+                    None => 32,
+                };
+                if prefix > 32 {
+                    return None;
+                }
+                let mask = if prefix == 0 {
+                    0u32
+                } else {
+                    u32::MAX << (32 - prefix)
+                };
+                let network = u32::from(v4) & mask;
+                Some(Self::V4 { network, mask })
+            }
+            std::net::IpAddr::V6(v6) => {
+                let prefix = match prefix_opt {
+                    Some(p) => p.parse::<u32>().ok()?,
+                    None => 128,
+                };
+                if prefix > 128 {
+                    return None;
+                }
+                let mask = if prefix == 0 {
+                    0u128
+                } else {
+                    u128::MAX << (128 - prefix)
+                };
+                let network = u128::from(v6) & mask;
+                Some(Self::V6 { network, mask })
+            }
+        }
+    }
+
+    /// Returns `true` iff `ip` falls within this trusted proxy network.
+    pub fn matches(&self, ip: std::net::IpAddr) -> bool {
+        match (*self, ip) {
+            (Self::V4 { network, mask }, std::net::IpAddr::V4(v4)) => {
+                (u32::from(v4) & mask) == network
+            }
+            (Self::V4 { network, mask }, std::net::IpAddr::V6(v6)) => v6
+                .to_ipv4_mapped()
+                .is_some_and(|v4| (u32::from(v4) & mask) == network),
+            (Self::V6 { network, mask }, std::net::IpAddr::V6(v6)) => {
+                (u128::from(v6) & mask) == network
+            }
+            (Self::V6 { .. }, std::net::IpAddr::V4(_)) => false,
+        }
+    }
+}
+
+/// Parse comma-separated trusted reverse-proxy IPs/CIDRs from `CGS_TRUSTED_PROXIES`.
+pub fn parse_trusted_proxies_env(raw: &str) -> Vec<TrustedProxyNet> {
+    raw.split(',')
+        .filter_map(TrustedProxyNet::parse)
+        .collect()
+}
+
+/// Returns `true` iff `peer_ip` matches at least one configured trusted reverse proxy.
+pub fn is_trusted_proxy_ip(peer_ip: std::net::IpAddr, trusted_proxies: &[TrustedProxyNet]) -> bool {
+    trusted_proxies.iter().any(|net| net.matches(peer_ip))
+}
+
+#[derive(Debug, Clone)]
+struct TokenBucket {
+    tokens: f64,
+    last_refill: Instant,
+}
+
+/// Bounded per-peer token-bucket HTTP rate limiter.
+#[derive(Debug)]
+pub struct HttpRateLimiter {
+    refill_per_sec: f64,
+    burst: f64,
+    buckets: Mutex<HashMap<std::net::IpAddr, TokenBucket>>,
+}
+
+impl HttpRateLimiter {
+    pub fn new(refill_per_sec: f64, burst: f64) -> Self {
+        Self {
+            refill_per_sec: refill_per_sec.max(0.01),
+            burst: burst.max(1.0),
+            buckets: Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Attempt to consume one request token for `peer`. Returns `Ok(())` if allowed,
+    /// or `Err(retry_after_secs)` if the bucket is exhausted.
+    pub fn check(&self, peer: std::net::IpAddr) -> Result<(), u64> {
+        let now = Instant::now();
+        let mut guard = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= MAX_RATE_LIMIT_TRACKED_KEYS && !guard.contains_key(&peer) {
+            let stale_cutoff = Duration::from_secs(60);
+            guard.retain(|_, b| now.saturating_duration_since(b.last_refill) < stale_cutoff);
+            if guard.len() >= MAX_RATE_LIMIT_TRACKED_KEYS {
+                if let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, b)| b.last_refill)
+                    .map(|(k, _)| *k)
+                {
+                    guard.remove(&oldest_key);
+                }
+            }
+        }
+        let bucket = guard.entry(peer).or_insert_with(|| TokenBucket {
+            tokens: self.burst,
+            last_refill: now,
+        });
+        let elapsed = now.saturating_duration_since(bucket.last_refill).as_secs_f64();
+        if elapsed > 0.0 {
+            bucket.tokens = (bucket.tokens + elapsed * self.refill_per_sec).min(self.burst);
+            bucket.last_refill = now;
+        }
+        if bucket.tokens >= 1.0 {
+            bucket.tokens -= 1.0;
+            Ok(())
+        } else {
+            let needed = 1.0 - bucket.tokens;
+            let retry_secs = (needed / self.refill_per_sec).ceil().max(1.0) as u64;
+            Err(retry_secs)
+        }
+    }
+}
+
 /// Parse comma-separated extra CORS origins from `CGS_CORS_ORIGINS`.
 pub fn parse_cors_origins_env(raw: &str) -> Vec<String> {
     raw.split(',')
@@ -1381,10 +1905,17 @@ fn is_valid_numeric_port(port: &str) -> bool {
 }
 
 /// Strict CORS origin predicate: permits loopback (`http://localhost[:port]`,
-/// `http://<loopback IP>[:port]`, e.g. `127.0.0.2` or `[::1]`), Tauri desktop origins
-/// (`tauri://localhost`, `https://tauri.localhost`, and Windows Tauri v2 `http://tauri.localhost`),
-/// and explicit entries configured via `CGS_CORS_ORIGINS`. Rejects arbitrary third-party websites.
-pub fn is_cors_origin_allowed(origin: &str, extra_origins: &[String]) -> bool {
+/// `http://<loopback IP>[:port]`, e.g. `127.0.0.2` or `[::1]`) when `allow_loopback_origins` is
+/// `true`, Tauri desktop origins (`tauri://localhost`, `https://tauri.localhost`, and Windows
+/// Tauri v2 `http://tauri.localhost`), and explicit entries configured via `CGS_CORS_ORIGINS`.
+/// Rejects arbitrary third-party websites, and on non-loopback (remote) servers restricts default
+/// `localhost` origins unless explicitly opted in (`CGS_CORS_ALLOW_LOCALHOST=1` or listed in
+/// `CGS_CORS_ORIGINS`).
+pub fn is_cors_origin_allowed_for_bind(
+    origin: &str,
+    extra_origins: &[String],
+    allow_loopback_origins: bool,
+) -> bool {
     let trimmed = origin.trim();
     if trimmed.is_empty() || trimmed.bytes().any(|b| b.is_ascii_whitespace()) {
         return false;
@@ -1392,21 +1923,32 @@ pub fn is_cors_origin_allowed(origin: &str, extra_origins: &[String]) -> bool {
     let normalized = trimmed.trim_end_matches('/').to_ascii_lowercase();
     if matches!(
         normalized.as_str(),
-        "http://localhost" | "tauri://localhost" | "http://tauri.localhost" | "https://tauri.localhost"
+        "tauri://localhost" | "http://tauri.localhost" | "https://tauri.localhost"
     ) {
         return true;
     }
-    if let Some(port) = normalized.strip_prefix("http://localhost:") {
-        return is_valid_numeric_port(port);
-    }
-    if let Some(authority) = normalized.strip_prefix("http://") {
-        if let Some(host) = parse_authority_host(authority) {
-            if is_loopback_ip_host(&host) {
-                return true;
+    if allow_loopback_origins {
+        if normalized == "http://localhost" {
+            return true;
+        }
+        if let Some(port) = normalized.strip_prefix("http://localhost:") {
+            return is_valid_numeric_port(port);
+        }
+        if let Some(authority) = normalized.strip_prefix("http://") {
+            if let Some(host) = parse_authority_host(authority) {
+                if is_loopback_ip_host(&host) {
+                    return true;
+                }
             }
         }
     }
     extra_origins.iter().any(|allowed| allowed == &normalized)
+}
+
+/// Strict CORS origin predicate (loopback-bind default; see [`is_cors_origin_allowed_for_bind`]
+/// for bind-aware enforcement on remote servers).
+pub fn is_cors_origin_allowed(origin: &str, extra_origins: &[String]) -> bool {
+    is_cors_origin_allowed_for_bind(origin, extra_origins, true)
 }
 
 /// Parse and validate the host part of an `authority` (`host[:port]` or `[v6][:port]`),
@@ -1456,13 +1998,16 @@ fn is_loopback_ip_host(host: &str) -> bool {
 ///    A request without `Host` is let through: browsers always send it, so only
 ///    non-browser clients (CLI, tests) omit it. Non-loopback binds skip rule 2 because
 ///    they are reached by arbitrary hostnames and already refuse notebook execution.
-pub fn is_request_host_origin_allowed(
+pub fn is_request_host_origin_allowed_with_policy(
     host: Option<&str>,
     origin: Option<&str>,
     loopback_bind: bool,
     extra_origins: &[String],
+    allow_loopback_origins: bool,
 ) -> bool {
-    if origin.is_some_and(|o| !is_cors_origin_allowed(o, extra_origins)) {
+    if origin.is_some_and(|o| {
+        !is_cors_origin_allowed_for_bind(o, extra_origins, allow_loopback_origins)
+    }) {
         return false;
     }
     let Some(host) = host.filter(|_| loopback_bind) else {
@@ -1478,6 +2023,21 @@ pub fn is_request_host_origin_allowed(
             parse_authority_host(authority.split('/').next().unwrap_or_default())
                 .is_some_and(|allowed_host| allowed_host == host)
         })
+}
+
+pub fn is_request_host_origin_allowed(
+    host: Option<&str>,
+    origin: Option<&str>,
+    loopback_bind: bool,
+    extra_origins: &[String],
+) -> bool {
+    is_request_host_origin_allowed_with_policy(
+        host,
+        origin,
+        loopback_bind,
+        extra_origins,
+        loopback_bind,
+    )
 }
 
 async fn host_origin_guard(
@@ -1498,9 +2058,16 @@ async fn host_origin_guard(
                 .map(|v: &HeaderValue| v.to_str().unwrap_or("\0"))
         };
         let loopback = jupyter_bridge::is_loopback_bind_addr(&state.notebook.bind_addr());
+        let allow_loopback_origins = loopback || state.allow_localhost_cors_remote;
         let host = header(axum::http::header::HOST);
         let origin = header(axum::http::header::ORIGIN);
-        is_request_host_origin_allowed(host, origin, loopback, &extra_origins)
+        is_request_host_origin_allowed_with_policy(
+            host,
+            origin,
+            loopback,
+            &extra_origins,
+            allow_loopback_origins,
+        )
     };
     if allowed {
         return next.run(req).await;
@@ -1518,7 +2085,6 @@ async fn host_origin_guard(
 /// Build the complete Axum router with explicit extra CORS origin allowlist entries.
 pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String>) -> Router {
     let ui_dir = state.ui_dir.clone();
-    let index_html = ui_dir.join("index.html");
     let extra_origins_arc: Arc<Vec<String>> = Arc::new(
         extra_origins
             .into_iter()
@@ -1730,6 +2296,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/toolkits/rockstar/status",
             get(rockstar_toolkit_api::rockstar_toolkit_status_handler),
+        )
+        .route(
+            "/api/toolkits/rockstar/upstream",
+            post(rockstar_toolkit_api::rockstar_toolkit_upstream_handler),
         )
         .route("/api/kinematics/cog", get(routes_spectra::kinematics_cog_handler))
         .route("/api/kinematics/xcorr", post(routes_spectra::kinematics_xcorr_handler))
@@ -1952,6 +2522,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/toolkits/athena/status",
             get(athena_toolkit_api::athena_status_handler),
         )
+        .route(
+            "/api/toolkits/athena/upstream",
+            post(athena_toolkit_api::athena_upstream_handler),
+        )
         // Prospector Dual-Engine SED Studio (Johnson et al. 2021)
         .route("/api/toolkits/prospector/run", post(prospector_run_handler))
         .route(
@@ -1971,6 +2545,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/toolkits/radex/status",
             get(radex_toolkit_api::radex_status_handler),
         )
+        .route(
+            "/api/toolkits/radex/upload",
+            post(radex_toolkit_api::radex_upload_handler),
+        )
         // External Astronomy Toolkits: PHOEBE Eclipsing Binary Studio
         .route(
             "/api/toolkits/phoebe/status",
@@ -1979,6 +2557,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/toolkits/phoebe/run",
             post(phoebe_toolkit_api::phoebe_run_handler),
+        )
+        .route(
+            "/api/toolkits/phoebe/upload",
+            post(phoebe_toolkit_api::phoebe_upload_handler),
         )
         // SKIRT / RADMC-3D 3D Dust Radiative Transfer Studio
         .route("/api/toolkits/skirt/run", post(skirt_toolkit_run_handler))
@@ -2043,6 +2625,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .route(
             "/api/toolkits/mesa/run",
             post(mesa_toolkit_api::mesa_run_handler),
+        )
+        .route(
+            "/api/toolkits/mesa/upload",
+            post(mesa_toolkit_api::mesa_upload_handler),
         )
         // External Astronomy Toolkits: halotools / halomod HOD & Galaxy-Halo Clustering Studio
         .route(
@@ -2252,6 +2838,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             post(upstream_runner::upstream_job_cancel_handler),
         )
         .route(
+            "/api/upstream/jobs/{id}/artifacts/{filename}",
+            get(upstream_runner::upstream_job_artifact_handler),
+        )
+        .route(
             "/api/upstream/inspect",
             get(upstream_runner::upstream_inspect_handler),
         )
@@ -2451,10 +3041,22 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/mcmc-sim/upstream-run",
             post(emcee_dynesty_api::mcmc_sim_upstream_run_handler),
         )
+        .route(
+            "/api/wave3d/inspect-upload",
+            post(wave3d_realtools_api::wave3d_inspect_upload_handler),
+        )
+        .route(
+            "/api/wave3d/upstream-run",
+            post(wave3d_realtools_api::wave3d_upstream_run_handler),
+        )
         .route("/api/camels/analyze", post(camels_api::camels_analyze_handler))
         .route("/api/camels/export", post(camels_api::camels_export_handler));
 
     let guard_state = (state.clone(), Arc::clone(&extra_origins_arc));
+    let cors_state = state.clone();
+    let auth_state = state.clone();
+    let timeout_state = state.clone();
+    let rate_limit_state = state.clone();
     let api = routes_labs::mount_science_lab_routes(core_routes, state.fits_2d_export_sem.clone())
         .layer(axum::middleware::from_fn(toolkit_engine_used_middleware))
         .layer(axum::middleware::from_fn_with_state(
@@ -2465,17 +3067,17 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             state.clone(),
             perf_api::latency_tracking_middleware,
         ))
-        .layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            auth_token_middleware,
-        ))
         .with_state(state);
 
-    let router = if ui_dir.exists() {
+    let router = if let Some(ui_dir) = ui_dir.filter(|dir| dir.exists()) {
+        let index_html = ui_dir.join("index.html");
         let static_service = ServeDir::new(&ui_dir).not_found_service(ServeFile::new(index_html));
         let static_router = Router::new()
             .fallback_service(static_service)
-            .layer(axum::middleware::from_fn(static_ui_cache_headers_middleware));
+            .layer(axum::middleware::from_fn(static_ui_cache_headers_middleware))
+            .layer(axum::middleware::from_fn(
+                reject_unmatched_api_ws_fallback_middleware,
+            ));
         api.fallback_service(static_router)
     } else {
         api
@@ -2514,6 +3116,7 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         axum::http::HeaderName::from_static("x-cgs-height"),
         axum::http::HeaderName::from_static("x-cgs-hi"),
         axum::http::HeaderName::from_static("x-cgs-hi-source"),
+        axum::http::HeaderName::from_static("x-cgs-eps-ref"),
         axum::http::HeaderName::from_static("x-cgs-ionization-model"),
         axum::http::HeaderName::from_static("x-cgs-level-ranges"),
         axum::http::HeaderName::from_static("x-cgs-levels"),
@@ -2549,6 +3152,7 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         axum::http::HeaderName::from_static("x-cgs-stretch"),
         axum::http::HeaderName::from_static("x-cgs-stride"),
         axum::http::HeaderName::from_static("x-cgs-units"),
+        axum::http::HeaderName::from_static("x-cgs-uvb-warning"),
         axum::http::HeaderName::from_static("x-cgs-voxel-size-kpc"),
         axum::http::HeaderName::from_static("x-cgs-voxel-size-pc"),
         axum::http::HeaderName::from_static("x-cgs-vram-bytes"),
@@ -2559,9 +3163,12 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
     let cors = CorsLayer::new()
         .allow_origin(AllowOrigin::predicate(
             move |origin: &HeaderValue, _parts: &axum::http::request::Parts| {
-                origin
-                    .to_str()
-                    .is_ok_and(|o| is_cors_origin_allowed(o, &extra_origins_arc))
+                let loopback =
+                    jupyter_bridge::is_loopback_bind_addr(&cors_state.notebook.bind_addr());
+                let allow_loopback_origins = loopback || cors_state.allow_localhost_cors_remote;
+                origin.to_str().is_ok_and(|o| {
+                    is_cors_origin_allowed_for_bind(o, &extra_origins_arc, allow_loopback_origins)
+                })
             },
         ))
         .allow_methods(AllowMethods::list([
@@ -2577,16 +3184,127 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
         .expose_headers(ExposeHeaders::list(exposed_headers))
         .allow_credentials(true);
 
+    // Layer order (innermost -> outermost):
+    //   auth_token_middleware -> normalize_api_error_response_middleware ->
+    //   request_timeout_middleware -> CompressionLayer -> http_rate_limit_middleware ->
+    //   CorsLayer -> host_origin_guard
+    //
+    // Critically:
+    // - `auth_token_middleware` wraps BOTH matched routes and `static_router` fallback so
+    //   unmatched `/api/*` and `/ws/*` paths never bypass authentication or return `200 index.html`.
+    // - `host_origin_guard` sits OUTSIDE `CorsLayer` so preflight `OPTIONS` requests from
+    //   disallowed origins or hosts are rejected before CORS processing.
     router
+        .layer(axum::middleware::from_fn_with_state(
+            auth_state,
+            auth_token_middleware,
+        ))
         .layer(axum::middleware::from_fn(
             normalize_api_error_response_middleware,
         ))
         .layer(axum::middleware::from_fn_with_state(
+            timeout_state,
+            request_timeout_middleware,
+        ))
+        .layer(CompressionLayer::new().compress_when(CgsCompressionPredicate::default()))
+        .layer(axum::middleware::from_fn_with_state(
+            rate_limit_state,
+            http_rate_limit_middleware,
+        ))
+        .layer(cors)
+        .layer(axum::middleware::from_fn_with_state(
             guard_state,
             host_origin_guard,
         ))
-        .layer(CompressionLayer::new().compress_when(CgsCompressionPredicate::default()))
-        .layer(cors)
+}
+
+/// Never allow unmatched `/api/*`, `/ws*`, or `/live*` requests to fall back to the SPA
+/// `index.html` (`200 OK`) when `ui_dir` exists; return a clean `404 Not Found` JSON error.
+async fn reject_unmatched_api_ws_fallback_middleware(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if is_protected_api_or_ws_path(req.uri().path()) {
+        return (
+            axum::http::StatusCode::NOT_FOUND,
+            axum::Json(serde_json::json!({ "error": "Not Found" })),
+        )
+            .into_response();
+    }
+    next.run(req).await
+}
+
+/// Global configurable HTTP request timeout middleware (skips WebSocket upgrades and long movie encode/download routes).
+async fn request_timeout_middleware(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let Some(timeout) = state.http_request_timeout else {
+        return next.run(req).await;
+    };
+    let path = req.uri().path();
+    let is_ws = req
+        .headers()
+        .get(axum::http::header::UPGRADE)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("websocket"))
+        || path_matches_segment(path, "/ws")
+        || path == "/api/terminal/pty";
+    // `POST /api/remote/connect` has its own bounded `QUEUE_TIMEOUT_SECS` (1800s) and
+    // explicit cancellation via `POST /api/remote/disconnect`; do not abort it at 300s.
+    let is_long_running_connect =
+        req.method() == axum::http::Method::POST && path == "/api/remote/connect";
+    // Movie encode runs up to FFMPEG_TIMEOUT (1800s) and multi-GB 4K MP4 downloads stream via ReaderStream.
+    let is_movie_long_op = path == "/api/movie/finish" || path == "/api/movie/mp4";
+    if is_ws || is_long_running_connect || is_movie_long_op {
+        return next.run(req).await;
+    }
+    match tokio::time::timeout(timeout, next.run(req)).await {
+        Ok(resp) => resp,
+        Err(_) => (
+            axum::http::StatusCode::REQUEST_TIMEOUT,
+            axum::Json(serde_json::json!({
+                "error": format!("Request timed out after {}s", timeout.as_secs())
+            })),
+        )
+            .into_response(),
+    }
+}
+
+/// Global configurable per-peer HTTP rate-limiting middleware.
+async fn http_rate_limit_middleware(
+    axum::extract::State(state): axum::extract::State<AppState>,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let Some(limiter) = state.http_rate_limit.as_ref() else {
+        return next.run(req).await;
+    };
+    let peer_ip = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|ci| ci.0.ip())
+        .unwrap_or(std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST));
+    match limiter.check(peer_ip) {
+        Ok(()) => next.run(req).await,
+        Err(retry_after) => {
+            let mut resp = (
+                axum::http::StatusCode::TOO_MANY_REQUESTS,
+                axum::Json(serde_json::json!({
+                    "error": "Too Many Requests: HTTP rate limit exceeded"
+                })),
+            )
+                .into_response();
+            if let Ok(val) = HeaderValue::from_str(&retry_after.to_string()) {
+                resp.headers_mut().insert(axum::http::header::RETRY_AFTER, val);
+            }
+            resp
+        }
+    }
 }
 
 /// Sanitize plain-text Axum extractor rejections (e.g. `JsonRejection`, `QueryRejection`,
@@ -2643,23 +3361,16 @@ fn sanitize_plain_text_api_error(status: axum::http::StatusCode, raw: &str) -> S
 /// computes in `cgs-core` (docs/TOOLKIT_UPSTREAM_MATRIX.md).
 pub const TOOLKIT_ENGINE_USED_BUILTIN: &str = "builtin_rust";
 
-/// Add `engine_used` to `POST /api/toolkits/<slug>/run` JSON object responses that lack it, so
-/// every toolkit run reports which engine produced the numbers.
-async fn toolkit_engine_used_middleware(
-    req: axum::extract::Request,
-    next: axum::middleware::Next,
+/// Maximum response body size buffered by `toolkit_engine_used_middleware` (16 MiB).
+pub const MAX_TOOLKIT_ENGINE_USED_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+/// Splice `"engine_used":"builtin_rust"` into a 2xx JSON toolkit response using a bounded byte cap.
+pub(crate) async fn apply_toolkit_engine_used_with_limit(
+    resp: axum::response::Response,
+    max_bytes: usize,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    let is_run = req.method() == axum::http::Method::POST && {
-        let path = req.uri().path();
-        // Split prefix: scripts/tests/test_upstream_toolkit_contracts.py treats quoted toolkit paths here as routes.
-        path.strip_prefix("/api/")
-            .and_then(|rest| rest.strip_prefix("toolkits/"))
-            .and_then(|rest| rest.strip_suffix("/run"))
-            .is_some_and(|slug| !slug.is_empty() && !slug.contains('/'))
-    };
-    let resp = next.run(req).await;
-    if !is_run || !resp.status().is_success() {
+    if !resp.status().is_success() {
         return resp;
     }
     let is_json = resp
@@ -2676,13 +3387,33 @@ async fn toolkit_engine_used_middleware(
     if !is_json {
         return resp;
     }
+    if let Some(cl) = resp
+        .headers()
+        .get(axum::http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.trim().parse::<usize>().ok())
+    {
+        if cl > max_bytes {
+            return (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(serde_json::json!({
+                    "error": format!(
+                        "Toolkit response body ({cl} bytes) exceeds maximum allowed limit ({max_bytes} bytes)"
+                    )
+                })),
+            )
+                .into_response();
+        }
+    }
     let (mut parts, body) = resp.into_parts();
-    let bytes = match axum::body::to_bytes(body, usize::MAX).await {
+    let bytes = match axum::body::to_bytes(body, max_bytes).await {
         Ok(b) => b,
         Err(e) => {
             return (
                 axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                axum::Json(serde_json::json!({ "error": format!("Toolkit response read failed: {e}") })),
+                axum::Json(serde_json::json!({
+                    "error": format!("Toolkit response read failed (limit {max_bytes} bytes): {e}")
+                })),
             )
                 .into_response();
         }
@@ -2694,6 +3425,27 @@ async fn toolkit_engine_used_middleware(
         }
         None => axum::response::Response::from_parts(parts, axum::body::Body::from(bytes)),
     }
+}
+
+/// Add `engine_used` to `POST /api/toolkits/<slug>/run` JSON object responses that lack it, so
+/// every toolkit run reports which engine produced the numbers.
+async fn toolkit_engine_used_middleware(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let is_run = req.method() == axum::http::Method::POST && {
+        let path = req.uri().path();
+        // Split prefix: scripts/tests/test_upstream_toolkit_contracts.py treats quoted toolkit paths here as routes.
+        path.strip_prefix("/api/")
+            .and_then(|rest| rest.strip_prefix("toolkits/"))
+            .and_then(|rest| rest.strip_suffix("/run"))
+            .is_some_and(|slug| !slug.is_empty() && !slug.contains('/'))
+    };
+    let resp = next.run(req).await;
+    if !is_run {
+        return resp;
+    }
+    apply_toolkit_engine_used_with_limit(resp, MAX_TOOLKIT_ENGINE_USED_BODY_BYTES).await
 }
 
 /// Return `body` with `"engine_used":"builtin_rust"` spliced in as the first key when `body` is a
@@ -2899,6 +3651,7 @@ async fn serve_docs_file(
     docs_dir: &std::path::Path,
     rel: &str,
     inject_base_href: bool,
+    workbench_available: bool,
 ) -> axum::response::Response {
     use axum::http::{header, StatusCode};
     use axum::response::IntoResponse;
@@ -2947,16 +3700,27 @@ async fn serve_docs_file(
     };
 
     let content_type = docs_content_type_for_path(&final_target);
-    if inject_base_href && content_type.starts_with("text/html") {
-        if let Ok(html) = String::from_utf8(bytes.clone()) {
-            if !html.contains("<base ") {
-                if let Some(pos) = html.find("<head>") {
-                    let insert_at = pos + "<head>".len();
-                    let mut rewritten = String::with_capacity(html.len() + 32);
-                    rewritten.push_str(&html[..insert_at]);
-                    rewritten.push_str("\n  <base href=\"/docs/\">");
-                    rewritten.push_str(&html[insert_at..]);
-                    bytes = rewritten.into_bytes();
+    if content_type.starts_with("text/html") {
+        let needs_base = inject_base_href;
+        let needs_workbench_meta = !workbench_available;
+        if needs_base || needs_workbench_meta {
+            if let Ok(html) = String::from_utf8(bytes.clone()) {
+                let mut injection = String::new();
+                if needs_base && !html.contains("<base ") {
+                    injection.push_str("\n  <base href=\"/docs/\">");
+                }
+                if needs_workbench_meta && !html.contains("cgs-workbench-available") {
+                    injection.push_str("\n  <meta name=\"cgs-workbench-available\" content=\"0\">");
+                }
+                if !injection.is_empty() {
+                    if let Some(pos) = html.find("<head>") {
+                        let insert_at = pos + "<head>".len();
+                        let mut rewritten = String::with_capacity(html.len() + injection.len());
+                        rewritten.push_str(&html[..insert_at]);
+                        rewritten.push_str(&injection);
+                        rewritten.push_str(&html[insert_at..]);
+                        bytes = rewritten.into_bytes();
+                    }
                 }
             }
         }
@@ -2982,13 +3746,13 @@ async fn serve_docs_file(
 async fn docs_index_no_slash_handler(
     axum::extract::State(state): axum::extract::State<AppState>,
 ) -> axum::response::Response {
-    serve_docs_file(&state.docs_dir, "index.html", true).await
+    serve_docs_file(&state.docs_dir, "index.html", true, state.ui_dir.is_some()).await
 }
 
 async fn docs_index_handler(
     axum::extract::State(state): axum::extract::State<AppState>,
 ) -> axum::response::Response {
-    serve_docs_file(&state.docs_dir, "index.html", false).await
+    serve_docs_file(&state.docs_dir, "index.html", false, state.ui_dir.is_some()).await
 }
 
 async fn docs_asset_handler(
@@ -2997,9 +3761,9 @@ async fn docs_asset_handler(
 ) -> axum::response::Response {
     let trimmed = path.trim_start_matches('/');
     if trimmed.is_empty() {
-        return serve_docs_file(&state.docs_dir, "index.html", false).await;
+        return serve_docs_file(&state.docs_dir, "index.html", false, state.ui_dir.is_some()).await;
     }
-    serve_docs_file(&state.docs_dir, trimmed, false).await
+    serve_docs_file(&state.docs_dir, trimmed, false, state.ui_dir.is_some()).await
 }
 
 /// Attach `Cache-Control` headers to `ui/dist` static assets served via `ServeDir`:
@@ -3225,10 +3989,20 @@ fn allows_query_token_auth(path: &str, headers: &axum::http::HeaderMap) -> bool 
 }
 
 /// Detect whether the client-facing request arrived over HTTPS (direct scheme or reverse-proxy
-/// `X-Forwarded-Proto: https` / RFC 7239 `Forwarded: proto=https`).
-fn is_request_https(headers: &axum::http::HeaderMap, uri_scheme: Option<&str>) -> bool {
+/// `X-Forwarded-Proto: https` / RFC 7239 `Forwarded: proto=https` ONLY when `peer_ip` matches
+/// an explicit `CGS_TRUSTED_PROXIES` entry).
+pub(crate) fn is_request_https(
+    headers: &axum::http::HeaderMap,
+    uri_scheme: Option<&str>,
+    peer_ip: Option<std::net::IpAddr>,
+    trusted_proxies: &[TrustedProxyNet],
+) -> bool {
     if uri_scheme.is_some_and(|s| s.eq_ignore_ascii_case("https")) {
         return true;
+    }
+    let trusted_peer = peer_ip.is_some_and(|ip| is_trusted_proxy_ip(ip, trusted_proxies));
+    if !trusted_peer {
+        return false;
     }
     if let Some(xfp) = headers
         .get("x-forwarded-proto")
@@ -3264,7 +4038,7 @@ fn is_request_https(headers: &axum::http::HeaderMap, uri_scheme: Option<&str>) -
 
 /// Build the `Set-Cookie` header for `cgs_token`.
 ///
-/// Over HTTPS (direct TLS or behind an HTTPS reverse proxy), sets `; Secure` and uses
+/// Over HTTPS (direct TLS or behind a trusted HTTPS reverse proxy), sets `; Secure` and uses
 /// `SameSite=None; Secure` for cross-site `/auth/embed` iframes so JupyterLab embeds receive
 /// the session cookie. Over plain HTTP (local dev), keeps `SameSite=Lax` without `Secure`
 /// because browsers reject `SameSite=None` without `Secure`.
@@ -3272,6 +4046,7 @@ fn build_cgs_token_cookie(
     token: &str,
     is_https: bool,
     cross_site_embed: bool,
+    max_age_secs: Option<u64>,
 ) -> Option<HeaderValue> {
     let safe_cookie_val = !token
         .bytes()
@@ -3279,12 +4054,65 @@ fn build_cgs_token_cookie(
     if !safe_cookie_val || token.is_empty() {
         return None;
     }
+    let max_age_attr = max_age_secs
+        .map(|s| format!("; Max-Age={s}"))
+        .unwrap_or_default();
     let cookie = match (is_https, cross_site_embed) {
-        (true, true) => format!("cgs_token={token}; Path=/; HttpOnly; SameSite=None; Secure"),
-        (true, false) => format!("cgs_token={token}; Path=/; HttpOnly; SameSite=Lax; Secure"),
-        (false, _) => format!("cgs_token={token}; Path=/; HttpOnly; SameSite=Lax"),
+        (true, true) => {
+            format!("cgs_token={token}; Path=/{max_age_attr}; HttpOnly; SameSite=None; Secure")
+        }
+        (true, false) => {
+            format!("cgs_token={token}; Path=/{max_age_attr}; HttpOnly; SameSite=Lax; Secure")
+        }
+        (false, _) => format!("cgs_token={token}; Path=/{max_age_attr}; HttpOnly; SameSite=Lax"),
     };
     HeaderValue::from_str(&cookie).ok()
+}
+
+pub(crate) fn path_matches_segment(path: &str, prefix: &str) -> bool {
+    path == prefix
+        || path
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Returns `true` for any API, WebSocket, or Live RPC path (matched or unmatched) that must
+/// pass authentication and must never fall back to the SPA `index.html`.
+pub(crate) fn is_protected_api_or_ws_path(path: &str) -> bool {
+    path_matches_segment(path, "/api")
+        || path_matches_segment(path, "/ws")
+        || path_matches_segment(path, "/live")
+}
+
+/// Privileged host/filesystem/cluster/exec/admin routes that scoped `/auth/embed` session
+/// cookies are forbidden from invoking (they require the full root `CGS_AUTH_TOKEN`).
+pub(crate) fn is_embed_session_forbidden_path(path: &str) -> bool {
+    [
+        "/api/auth",
+        "/api/fs",
+        "/api/cluster",
+        "/api/remote",
+        "/api/terminal",
+        "/api/notebook",
+        "/api/backends",
+        "/api/envs",
+        "/api/workers",
+        "/api/upstream",
+        "/api/upstream-spec",
+        "/api/upstream-rt",
+        "/api/upstream-dynamics",
+        "/api/upstream-sed",
+        "/api/yt-workbench",
+        "/api/labs",
+        "/api/cache",
+        "/api/orchestrator",
+        "/api/ai",
+        "/api/samp",
+        "/api/vo/samp",
+        "/api/vo/temp",
+    ]
+    .iter()
+    .any(|prefix| path_matches_segment(path, prefix))
 }
 
 /// Downgrade `public` Cache-Control directives to `private` so token-protected responses
@@ -3311,9 +4139,25 @@ fn rewrite_public_cache_control_to_private(raw: &str) -> Option<String> {
     }
 }
 
+fn strip_token_query_param(raw_query: Option<&str>) -> Option<String> {
+    let q = raw_query?;
+    let kept: Vec<&str> = q
+        .split('&')
+        .filter(|part| !part.is_empty() && !part.starts_with("token=") && *part != "token")
+        .collect();
+    if kept.is_empty() {
+        None
+    } else {
+        Some(kept.join("&"))
+    }
+}
+
 /// Reject API/WS requests lacking `CGS_AUTH_TOKEN` (Bearer header, `cgs_token` cookie,
-/// or `?token=` for WebSockets). Public static UI, `/docs/*`, and `/portals/*` read-only
-/// assets stay unauthenticated so cross-site desktop WKWebView iframes can load cleanly.
+/// or `?token=` for WebSockets). Public static UI, `/docs/*`, and `/portals/*` bundled
+/// read-only assets stay unauthenticated so cross-site desktop WKWebView iframes can load cleanly.
+/// Opening `GET /?token=<token>` validates the token, sets an `HttpOnly` `cgs_token` cookie,
+/// and redirects (`303 See Other`) to `/` without the secret in the URL.
+/// Unmatched `/api/*`, `/ws*`, and `/live*` paths are intercepted here before any static SPA fallback.
 async fn auth_token_middleware(
     axum::extract::State(state): axum::extract::State<AppState>,
     req: axum::extract::Request,
@@ -3321,21 +4165,103 @@ async fn auth_token_middleware(
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
     // `/auth/embed` performs its own constant-time single-use ticket verification before minting
-    // the `HttpOnly` `cgs_token` cookie, so browsers can redeem a ticket without already holding it.
-    // Static documentation under `/docs` and read-only static portal UI assets under `/portals`
-    // are public like the static UI bundle (required for cross-site macOS WKWebView iframes where
-    // ITP blocks third-party `SameSite=Lax` cookies on subresources). All `/api/*`, `/ws*`, and
-    // `/live*` endpoints remain strictly authenticated.
-    let req_path = req.uri().path();
-    if req_path == "/auth/embed"
-        || req_path == "/docs"
-        || req_path.starts_with("/docs/")
-        || req_path == "/portals"
-        || req_path.starts_with("/portals/")
+    // a scoped, expiring `HttpOnly` `cgs_token` embed session cookie. Static UI assets, `/docs/*`,
+    // and bundled `/portals/*` assets stay public (remote `/portals/*` fallback writes are gated
+    // inside `portals_asset_handler` when `CGS_AUTH_TOKEN` is set). All `/api*`, `/ws*`, and
+    // `/live*` paths — matched or unmatched — are strictly authenticated here.
+    let req_path = req.uri().path().to_string();
+    let peer_ip = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|ci| ci.0.ip());
+    let req_is_https = is_request_https(
+        req.headers(),
+        req.uri().scheme_str(),
+        peer_ip,
+        &state.trusted_proxies,
+    );
+    let auth_enabled = state.is_auth_enabled();
+
+    if req.method() == axum::http::Method::GET
+        && req_path == "/"
+        && auth_enabled
+        && req
+            .uri()
+            .query()
+            .is_some_and(|q| q.split('&').any(|p| p == "token" || p.starts_with("token=")))
     {
+        let presented = axum::extract::Query::<AuthTokenQuery>::try_from_uri(req.uri())
+            .ok()
+            .and_then(|q| q.0.token);
+        let qtok = presented
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let expected = state
+            .auth_token
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let matches = matches!(
+            (qtok, expected),
+            (Some(tok), Some(exp)) if live_rpc::constant_time_eq(tok.as_bytes(), exp.as_bytes())
+        );
+        if !matches {
+            let mut resp = (
+                axum::http::StatusCode::UNAUTHORIZED,
+                axum::Json(serde_json::json!({
+                    "error": "Unauthorized: invalid authentication token"
+                })),
+            )
+                .into_response();
+            resp.headers_mut().insert(
+                axum::http::header::CACHE_CONTROL,
+                HeaderValue::from_static("no-store"),
+            );
+            return resp;
+        }
+        let Some(cookie_val) =
+            build_cgs_token_cookie(qtok.unwrap_or_default(), req_is_https, false, None)
+        else {
+            let mut resp = (
+                axum::http::StatusCode::BAD_REQUEST,
+                axum::Json(serde_json::json!({
+                    "error": "CGS_AUTH_TOKEN contains characters invalid in HTTP cookies; use /auth/embed or Authorization: Bearer"
+                })),
+            )
+                .into_response();
+            resp.headers_mut().insert(
+                axum::http::header::CACHE_CONTROL,
+                HeaderValue::from_static("no-store"),
+            );
+            return resp;
+        };
+        let next_loc = match strip_token_query_param(req.uri().query()) {
+            Some(q) => format!("/?{q}"),
+            None => "/".to_string(),
+        };
+        let location_val =
+            HeaderValue::from_str(&next_loc).unwrap_or_else(|_| HeaderValue::from_static("/"));
+        let mut resp = (axum::http::StatusCode::SEE_OTHER, "").into_response();
+        resp.headers_mut()
+            .insert(axum::http::header::LOCATION, location_val);
+        resp.headers_mut().insert(
+            axum::http::header::CACHE_CONTROL,
+            HeaderValue::from_static("no-store"),
+        );
+        resp.headers_mut().insert(
+            axum::http::header::REFERRER_POLICY,
+            HeaderValue::from_static("no-referrer"),
+        );
+        resp.headers_mut()
+            .append(axum::http::header::SET_COOKIE, cookie_val);
+        return resp;
+    }
+
+    if !is_protected_api_or_ws_path(&req_path) {
         return next.run(req).await;
     }
-    let query_allowed = allows_query_token_auth(req_path, req.headers());
+    let query_allowed = allows_query_token_auth(&req_path, req.headers());
     let query = if query_allowed {
         axum::extract::Query::<AuthTokenQuery>::try_from_uri(req.uri())
             .ok()
@@ -3343,13 +4269,28 @@ async fn auth_token_middleware(
     } else {
         None
     };
-    let req_is_https = is_request_https(req.headers(), req.uri().scheme_str());
-    let auth_enabled = state
-        .auth_token
-        .as_deref()
-        .map(str::trim)
-        .is_some_and(|t| !t.is_empty());
-    if verify_auth_token(state.auth_token.as_deref(), query.as_deref(), req.headers()) {
+    let root_authed = verify_auth_token(state.auth_token.as_deref(), query.as_deref(), req.headers());
+    let embed_authed =
+        !root_authed && auth_enabled && state.verify_embed_session_cookie(req.headers());
+    // When `/ws/live` has a distinct `CGS_LIVE_TOKEN`, allow requests carrying that live token
+    // through `auth_token_middleware` so `ws_live_handler` can enforce it without deadlocking
+    // against `CGS_AUTH_TOKEN`. When `CGS_LIVE_TOKEN` is unset, `state.auth_token` still gates `/ws/live`.
+    let live_ws_authed = !root_authed
+        && !embed_authed
+        && req_path == "/ws/live"
+        && state.live_rpc.active_token().as_deref().is_some_and(|live_tok| {
+            live_rpc::verify_live_token(Some(live_tok), query.as_deref(), req.headers())
+        });
+    if embed_authed && is_embed_session_forbidden_path(&req_path) {
+        return (
+            axum::http::StatusCode::FORBIDDEN,
+            axum::Json(serde_json::json!({
+                "error": "Forbidden: embed session tokens cannot access privileged host, filesystem, or cluster routes"
+            })),
+        )
+            .into_response();
+    }
+    if root_authed || embed_authed || live_ws_authed {
         let mut resp = next.run(req).await;
         if auth_enabled {
             if let Some(new_cc) = resp
@@ -3363,18 +4304,22 @@ async fn auth_token_middleware(
                         .insert(axum::http::header::CACHE_CONTROL, val);
                 }
             }
-            if let Some(qtok) = query.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
-                let matches_expected = state
-                    .auth_token
-                    .as_deref()
-                    .map(str::trim)
-                    .is_some_and(|expected| {
-                        live_rpc::constant_time_eq(qtok.as_bytes(), expected.as_bytes())
-                    });
-                if matches_expected {
-                    if let Some(cookie_val) = build_cgs_token_cookie(qtok, req_is_https, false) {
-                        resp.headers_mut()
-                            .append(axum::http::header::SET_COOKIE, cookie_val);
+            if root_authed {
+                if let Some(qtok) = query.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    let matches_expected = state
+                        .auth_token
+                        .as_deref()
+                        .map(str::trim)
+                        .is_some_and(|expected| {
+                            live_rpc::constant_time_eq(qtok.as_bytes(), expected.as_bytes())
+                        });
+                    if matches_expected {
+                        if let Some(cookie_val) =
+                            build_cgs_token_cookie(qtok, req_is_https, false, None)
+                        {
+                            resp.headers_mut()
+                                .append(axum::http::header::SET_COOKIE, cookie_val);
+                        }
                     }
                 }
             }
@@ -3392,6 +4337,9 @@ async fn auth_token_middleware(
 
 const EMBED_AUTH_TICKET_TTL: Duration = Duration::from_secs(60);
 const MAX_PENDING_EMBED_AUTH_TICKETS: usize = 128;
+const EMBED_SESSION_TTL: Duration = Duration::from_secs(3600);
+const MAX_ACTIVE_EMBED_SESSIONS: usize = 256;
+const EMBED_SESSION_PREFIX: &str = "cgs_embed_";
 
 #[derive(Debug, serde::Deserialize)]
 struct EmbedRedeemQuery {
@@ -3401,10 +4349,8 @@ struct EmbedRedeemQuery {
 
 fn generate_embed_auth_ticket() -> Result<String, String> {
     let mut buf = [0u8; 32];
-    let mut urandom = std::fs::File::open("/dev/urandom")
-        .map_err(|e| format!("failed opening /dev/urandom for embed ticket: {e}"))?;
-    std::io::Read::read_exact(&mut urandom, &mut buf)
-        .map_err(|e| format!("failed reading embed ticket from /dev/urandom: {e}"))?;
+    getrandom::fill(&mut buf)
+        .map_err(|e| format!("failed generating cryptographically random embed ticket: {e}"))?;
     Ok(buf.iter().map(|b| format!("{b:02x}")).collect())
 }
 
@@ -3496,13 +4442,15 @@ async fn auth_embed_ticket_handler(
     resp
 }
 
-/// Redeem a single-use embed handoff ticket, mint the `HttpOnly` `cgs_token` cookie
-/// (`SameSite=None; Secure` behind HTTPS proxies for cross-site JupyterLab embeds, or
-/// `SameSite=Lax` over plain HTTP), and redirect to the requested local workbench path (`next`).
+/// Redeem a single-use embed handoff ticket, mint a scoped, expiring `HttpOnly` `cgs_token`
+/// session cookie (never exposing the raw `CGS_AUTH_TOKEN`; `SameSite=None; Secure` behind
+/// trusted HTTPS proxies for cross-site JupyterLab embeds, or `SameSite=Lax` over plain HTTP),
+/// and redirect to the requested local workbench path (`next`).
 async fn auth_embed_redeem_handler(
     axum::extract::State(state): axum::extract::State<AppState>,
     headers: axum::http::HeaderMap,
     uri: axum::http::Uri,
+    extensions: axum::http::Extensions,
     axum::extract::Query(query): axum::extract::Query<EmbedRedeemQuery>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
@@ -3510,15 +4458,12 @@ async fn auth_embed_redeem_handler(
     let next_target = sanitize_embed_next(query.next.as_deref());
     let location_val =
         HeaderValue::from_str(&next_target).unwrap_or_else(|_| HeaderValue::from_static("/"));
-    let req_is_https = is_request_https(&headers, uri.scheme_str());
+    let peer_ip = extensions
+        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+        .map(|ci| ci.0.ip());
+    let req_is_https = is_request_https(&headers, uri.scheme_str(), peer_ip, &state.trusted_proxies);
 
-    let expected_token = state
-        .auth_token
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-
-    let Some(token) = expected_token else {
+    if !state.is_auth_enabled() {
         let mut resp = (axum::http::StatusCode::SEE_OTHER, "").into_response();
         resp.headers_mut()
             .insert(axum::http::header::LOCATION, location_val);
@@ -3531,7 +4476,7 @@ async fn auth_embed_redeem_handler(
             HeaderValue::from_static("no-referrer"),
         );
         return resp;
-    };
+    }
 
     let Some(presented) = query
         .ticket
@@ -3576,11 +4521,44 @@ async fn auth_embed_redeem_handler(
             .into_response();
     }
 
-    let Some(cookie_val) = build_cgs_token_cookie(token, req_is_https, true) else {
+    let session_secret = match generate_embed_auth_ticket() {
+        Ok(raw) => format!("{EMBED_SESSION_PREFIX}{raw}"),
+        Err(err) => {
+            return (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(serde_json::json!({ "error": err })),
+            )
+                .into_response();
+        }
+    };
+    {
+        let mut guard = state
+            .embed_sessions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        guard.retain(|_, exp| *exp > now);
+        if guard.len() >= MAX_ACTIVE_EMBED_SESSIONS {
+            if let Some(oldest_key) = guard
+                .iter()
+                .min_by_key(|(_, exp)| *exp)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&oldest_key);
+            }
+        }
+        guard.insert(session_secret.clone(), now + EMBED_SESSION_TTL);
+    }
+
+    let Some(cookie_val) = build_cgs_token_cookie(
+        &session_secret,
+        req_is_https,
+        true,
+        Some(EMBED_SESSION_TTL.as_secs()),
+    ) else {
         return (
             axum::http::StatusCode::INTERNAL_SERVER_ERROR,
             axum::Json(serde_json::json!({
-                "error": "Server auth token contains characters that cannot be encoded in an HTTP cookie"
+                "error": "Failed to encode embed session cookie"
             })),
         )
             .into_response();
@@ -3605,12 +4583,23 @@ async fn auth_embed_redeem_handler(
 const TOOLKIT_STATUS_CACHE_TTL: Duration = Duration::from_secs(60);
 const TOOLKIT_STATUS_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
-static GALFIT_STATUS_CACHE: OnceLock<
-    tokio::sync::Mutex<Option<(Instant, cgs_core::ExternalMorphologyBridgeStatus)>>,
-> = OnceLock::new();
-static CLOUDY_STATUS_CACHE: OnceLock<
-    tokio::sync::Mutex<Option<(Instant, cgs_core::cloudy_toolkit::CloudyExternalBridgeStatus)>>,
-> = OnceLock::new();
+type GalfitStatusCacheEntry = (
+    Option<String>,
+    Instant,
+    cgs_core::ExternalMorphologyBridgeStatus,
+);
+
+type CloudyStatusCacheKey = (Option<std::ffi::OsString>, Option<std::ffi::OsString>);
+type CloudyStatusCacheEntry = (
+    CloudyStatusCacheKey,
+    Instant,
+    cgs_core::cloudy_toolkit::CloudyExternalBridgeStatus,
+);
+
+static GALFIT_STATUS_CACHE: OnceLock<tokio::sync::Mutex<Option<GalfitStatusCacheEntry>>> =
+    OnceLock::new();
+static CLOUDY_STATUS_CACHE: OnceLock<tokio::sync::Mutex<Option<CloudyStatusCacheEntry>>> =
+    OnceLock::new();
 static SKIRT_STATUS_CACHE: OnceLock<
     tokio::sync::Mutex<Option<(Instant, cgs_core::skirt_toolkit::SkirtExternalEngineStatus)>>,
 > = OnceLock::new();
@@ -3673,8 +4662,11 @@ fn fallback_cloudy_status() -> cgs_core::cloudy_toolkit::CloudyExternalBridgeSta
     cgs_core::cloudy_toolkit::CloudyExternalBridgeStatus {
         available: false,
         binary_path: None,
-        engine_mode: "Native Rust Engine".to_string(),
-        install_hint: "Install CLOUDY c23.01 (https://gitlab.nublado.org/cloudy/cloudy) or set CLOUDY_EXE to enable local bridge runs.".to_string(),
+        engine_mode: "Analytical Preview".to_string(),
+        install_hint: "Install CLOUDY c23.01 (mamba install -c conda-forge cloudy or https://gitlab.nublado.org/cloudy/cloudy) or set CLOUDY_EXE to enable local runs.".to_string(),
+        upstream_executed: false,
+        upstream_version: None,
+        upstream_note: None,
     }
 }
 
@@ -3748,16 +4740,15 @@ pub fn toolkit_status_subpath(slug: &str) -> &'static str {
     }
 }
 
-/// Invoke an API route on the in-process Axum router without binding a TCP port.
-///
-/// Used by `cgs-cli` for generic `cgs toolkit <slug>` and offline workflow commands so CLI
-/// execution shares identical validation, serialization, and route parity with `cgs-server`.
-pub async fn invoke_local_api_json(
+/// Invoke an API route on the in-process Axum router without binding a TCP port, returning raw
+/// status code, Content-Type header, and response bytes.
+pub async fn invoke_local_api_raw(
     state: AppState,
     method: &str,
     uri: &str,
-    body: Option<serde_json::Value>,
-) -> Result<(u16, serde_json::Value), String> {
+    content_type: Option<&str>,
+    body: Vec<u8>,
+) -> Result<(u16, String, Vec<u8>), String> {
     use axum::body::Body;
     use axum::http::{header, Request};
     use http_body_util::BodyExt;
@@ -3773,13 +4764,13 @@ pub async fn invoke_local_api_json(
     if let Some(bearer) = auth_header {
         req_builder = req_builder.header(header::AUTHORIZATION, bearer);
     }
-    let req_body = if let Some(val) = body {
-        req_builder = req_builder.header(header::CONTENT_TYPE, "application/json");
-        let bytes =
-            serde_json::to_vec(&val).map_err(|e| format!("Failed to serialize JSON body: {e}"))?;
-        Body::from(bytes)
-    } else {
+    if let Some(ctype) = content_type {
+        req_builder = req_builder.header(header::CONTENT_TYPE, ctype);
+    }
+    let req_body = if body.is_empty() {
         Body::empty()
+    } else {
+        Body::from(body)
     };
     let req = req_builder
         .body(req_body)
@@ -3789,12 +4780,50 @@ pub async fn invoke_local_api_json(
         .await
         .map_err(|e| format!("Local API dispatch error: {e}"))?;
     let status = resp.status().as_u16();
+    let resp_ctype = resp
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_string();
     let raw_bytes = resp
         .into_body()
         .collect()
         .await
         .map_err(|e| format!("Failed to read local API response body: {e}"))?
         .to_bytes();
+    Ok((status, resp_ctype, raw_bytes.to_vec()))
+}
+
+/// Invoke an API route with a JSON request body on the in-process Axum router, returning raw
+/// status code, Content-Type header, and response bytes (e.g., FITS or ZIP exports).
+pub async fn invoke_local_api_bytes(
+    state: AppState,
+    method: &str,
+    uri: &str,
+    body: Option<serde_json::Value>,
+) -> Result<(u16, String, Vec<u8>), String> {
+    let (ctype, bytes) = if let Some(val) = body {
+        let vec =
+            serde_json::to_vec(&val).map_err(|e| format!("Failed to serialize JSON body: {e}"))?;
+        (Some("application/json"), vec)
+    } else {
+        (None, Vec::new())
+    };
+    invoke_local_api_raw(state, method, uri, ctype, bytes).await
+}
+
+/// Invoke an API route on the in-process Axum router without binding a TCP port.
+///
+/// Used by `cgs-cli` for generic `cgs toolkit <slug>` and offline workflow commands so CLI
+/// execution shares identical validation, serialization, and route parity with `cgs-server`.
+pub async fn invoke_local_api_json(
+    state: AppState,
+    method: &str,
+    uri: &str,
+    body: Option<serde_json::Value>,
+) -> Result<(u16, serde_json::Value), String> {
+    let (status, _, raw_bytes) = invoke_local_api_bytes(state, method, uri, body).await?;
     if raw_bytes.is_empty() {
         return Ok((status, serde_json::json!({})));
     }
@@ -3876,19 +4905,55 @@ pub(crate) fn write_bound_port_file(path: &std::path::Path, port: u16) -> Result
     Ok(())
 }
 
+/// Validate whether `serve()` may bind `bind_addr` with the given `auth_token`.
+///
+/// Non-loopback binds without `CGS_AUTH_TOKEN` fail closed unless `allow_unauthenticated_remote`
+/// (`CGS_ALLOW_UNAUTHENTICATED_REMOTE=1`) is explicitly set.
+pub(crate) fn validate_non_loopback_auth(
+    bind_addr: &str,
+    auth_token: Option<&str>,
+    allow_unauthenticated_remote: bool,
+) -> Result<Option<String>, String> {
+    let Some(warning) = non_loopback_unauthenticated_warning(bind_addr, auth_token) else {
+        return Ok(None);
+    };
+    if allow_unauthenticated_remote {
+        return Ok(Some(warning));
+    }
+    Err(format!(
+        "Refusing to bind non-loopback address {bind_addr} without CGS_AUTH_TOKEN. Set CGS_AUTH_TOKEN before exposing beyond loopback, or set CGS_ALLOW_UNAUTHENTICATED_REMOTE=1 to explicitly opt in."
+    ))
+}
+
 /// Start the HTTP/WS server on `bind_addr`.
 pub async fn serve(bind_addr: &str, state: AppState) -> Result<(), std::io::Error> {
+    let allow_unauth_remote = env_flag_truthy("CGS_ALLOW_UNAUTHENTICATED_REMOTE");
+    if let Err(err) = validate_non_loopback_auth(
+        bind_addr,
+        state.auth_token.as_deref(),
+        allow_unauth_remote,
+    ) {
+        return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, err));
+    }
     routes_simulation::prewarm_bridge_inspect_daemon();
     let listener = tokio::net::TcpListener::bind(bind_addr).await?;
     let local_addr = listener.local_addr()?;
     let actual_bind = local_addr.to_string();
-    state.notebook.set_bind_addr(&actual_bind);
-    if let Some(warning) =
-        non_loopback_unauthenticated_warning(&actual_bind, state.auth_token.as_deref())
-    {
-        tracing::warn!("{warning}");
-        eprintln!("WARNING: {warning}");
+    match validate_non_loopback_auth(
+        &actual_bind,
+        state.auth_token.as_deref(),
+        allow_unauth_remote,
+    ) {
+        Ok(Some(warning)) => {
+            tracing::warn!("{warning}");
+            eprintln!("WARNING: {warning}");
+        }
+        Ok(None) => {}
+        Err(err) => {
+            return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, err));
+        }
     }
+    state.notebook.set_bind_addr(&actual_bind);
     let router = build_router(state);
     if let Some(port_file) = std::env::var_os("CGS_PORT_FILE").filter(|v| !v.is_empty()) {
         write_bound_port_file(std::path::Path::new(&port_file), local_addr.port())?;
@@ -3903,13 +4968,20 @@ pub async fn serve(bind_addr: &str, state: AppState) -> Result<(), std::io::Erro
 
 /// Handler for `POST /api/toolkits/eazy-sextractor/run`.
 async fn eazy_sextractor_run_handler(
+    axum::extract::State(state): axum::extract::State<AppState>,
     axum::Json(req): axum::Json<cgs_core::eazy_sextractor_toolkit::EazySextractorRequest>,
 ) -> Result<
     axum::Json<cgs_core::eazy_sextractor_toolkit::EazySextractorResponse>,
     (axum::http::StatusCode, axum::Json<serde_json::Value>),
 > {
+    let (python_exe, _) = state
+        .envs
+        .toolkit_python("eazy-sextractor", resolve_python_executable);
     let resp = tokio::task::spawn_blocking(move || {
-        cgs_core::eazy_sextractor_toolkit::run_eazy_sextractor_toolkit(&req)
+        cgs_core::eazy_sextractor_toolkit::run_eazy_sextractor_toolkit_with_python(
+            &req,
+            Some(python_exe.as_str()),
+        )
     })
     .await
     .map_err(|e| {
@@ -3921,15 +4993,21 @@ async fn eazy_sextractor_run_handler(
     Ok(axum::Json(resp))
 }
 
-/// Handler for `GET /api/toolkits/eazy-sextractor/engines`.
+/// Handler for `GET /api/toolkits/eazy-sextractor/engines` (and `/status`).
 async fn eazy_sextractor_engines_handler(
+    axum::extract::State(state): axum::extract::State<AppState>,
 ) -> Result<
     axum::Json<cgs_core::eazy_sextractor_toolkit::ExternalEngineProbe>,
     (axum::http::StatusCode, axum::Json<serde_json::Value>),
 > {
-    let probe = tokio::task::spawn_blocking(
-        cgs_core::eazy_sextractor_toolkit::detect_external_engines,
-    )
+    let (python_exe, _) = state
+        .envs
+        .toolkit_python("eazy-sextractor", resolve_python_executable);
+    let probe = tokio::task::spawn_blocking(move || {
+        cgs_core::eazy_sextractor_toolkit::detect_external_engines_with_python(Some(
+            python_exe.as_str(),
+        ))
+    })
     .await
     .map_err(|e| {
         (
@@ -3989,10 +5067,21 @@ async fn bagpipes_run_handler(
     axum::Json<cgs_core::BagpipesRunResult>,
     (axum::http::StatusCode, axum::Json<serde_json::Value>),
 > {
-    let preset_id = raw_payload.get("preset_id").and_then(|v| v.as_str()).unwrap_or("quiescent_z1");
+    let Some(override_map) = raw_payload.as_object() else {
+        return Err((
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({
+                "error": "Invalid Bagpipes request: expected a JSON object"
+            })),
+        ));
+    };
+    let preset_id = override_map
+        .get("preset_id")
+        .and_then(|v| v.as_str())
+        .unwrap_or("quiescent_z1");
     let mut base = serde_json::to_value(cgs_core::BagpipesRunRequest::preset(preset_id))
         .unwrap_or_else(|_| serde_json::json!({}));
-    if let (Some(base_map), Some(override_map)) = (base.as_object_mut(), raw_payload.as_object()) {
+    if let Some(base_map) = base.as_object_mut() {
         for (k, v) in override_map {
             if !v.is_null() {
                 base_map.insert(k.clone(), v.clone());
@@ -4023,16 +5112,24 @@ async fn bagpipes_run_handler(
 }
 
 /// GET `/api/toolkits/bagpipes/status` — Detect optional local Python `bagpipes` engine bridge.
-async fn bagpipes_status_handler() -> axum::Json<cgs_core::BagpipesEngineStatus> {
-    let mut status = tokio::task::spawn_blocking(cgs_core::detect_local_bagpipes_engine)
-        .await
-        .unwrap_or_else(|_| cgs_core::BagpipesEngineStatus {
-            active_engine: "native_rust".to_string(),
-            external_available: false,
-            external_version: None,
-            python_executable: None,
-            note: "Native Rust engine active.".to_string(),
-        });
+async fn bagpipes_status_handler(
+    axum::extract::State(state): axum::extract::State<AppState>,
+) -> axum::Json<cgs_core::BagpipesEngineStatus> {
+    let managed_py = state
+        .envs
+        .managed_python_for_toolkit("bagpipes")
+        .map(|(_, p)| p.to_string_lossy().into_owned());
+    let mut status = tokio::task::spawn_blocking(move || {
+        cgs_core::detect_local_bagpipes_engine_with_python(managed_py.as_deref())
+    })
+    .await
+    .unwrap_or_else(|_| cgs_core::BagpipesEngineStatus {
+        active_engine: "native_rust".to_string(),
+        external_available: false,
+        external_version: None,
+        python_executable: None,
+        note: "Native Rust engine active.".to_string(),
+    });
     status.python_executable = None;
     axum::Json(status)
 }
@@ -4047,7 +5144,15 @@ async fn prospector_run_handler(
     axum::Json<cgs_core::ProspectorRunResponse>,
     (axum::http::StatusCode, axum::Json<serde_json::Value>),
 > {
-    let mut base = if let Some(preset_name) = raw_payload.get("preset").and_then(|v| v.as_str()) {
+    let Some(override_map) = raw_payload.as_object() else {
+        return Err((
+            axum::http::StatusCode::BAD_REQUEST,
+            axum::Json(serde_json::json!({
+                "error": "Invalid Prospector request: expected a JSON object"
+            })),
+        ));
+    };
+    let mut base = if let Some(preset_name) = override_map.get("preset").and_then(|v| v.as_str()) {
         serde_json::to_value(cgs_core::ProspectorRunRequest::from_preset(preset_name))
             .unwrap_or_else(|_| serde_json::json!({}))
     } else {
@@ -4055,7 +5160,7 @@ async fn prospector_run_handler(
             .unwrap_or_else(|_| serde_json::json!({}))
     };
 
-    if let (Some(base_map), Some(override_map)) = (base.as_object_mut(), raw_payload.as_object()) {
+    if let Some(base_map) = base.as_object_mut() {
         for (k, v) in override_map {
             if !v.is_null() {
                 base_map.insert(k.clone(), v.clone());
@@ -4089,18 +5194,26 @@ async fn prospector_run_handler(
 }
 
 /// Detect whether local external Prospector (`prospect`, `fsps`, `dynesty`) packages are available.
-async fn prospector_bridge_handler() -> Result<
+async fn prospector_bridge_handler(
+    axum::extract::State(state): axum::extract::State<AppState>,
+) -> Result<
     axum::Json<cgs_core::ProspectorBridgeStatus>,
     (axum::http::StatusCode, axum::Json<serde_json::Value>),
 > {
-    let status = tokio::task::spawn_blocking(cgs_core::detect_prospector_bridge)
-        .await
-        .map_err(|err| {
-            (
-                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-                axum::Json(serde_json::json!({ "error": format!("Prospector bridge probe failed: {err}") })),
-            )
-        })?;
+    let managed_py = state
+        .envs
+        .managed_python_for_toolkit("prospector")
+        .map(|(_, p)| p.to_string_lossy().into_owned());
+    let status = tokio::task::spawn_blocking(move || {
+        cgs_core::detect_prospector_bridge_with_python(managed_py.as_deref())
+    })
+    .await
+    .map_err(|err| {
+        (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            axum::Json(serde_json::json!({ "error": format!("Prospector bridge probe failed: {err}") })),
+        )
+    })?;
     Ok(axum::Json(status))
 }
 
@@ -4126,13 +5239,51 @@ pub async fn galfit_toolkit_run_handler(
 
 /// `GET /api/toolkits/galfit/status` — Detect local external GALFIT / `statmorph`
 /// availability for the Dual-Engine bridge (read-only, zero user-controlled arguments).
-pub async fn galfit_toolkit_status_handler() -> impl axum::response::IntoResponse {
-    cached_toolkit_status_response(
-        &GALFIT_STATUS_CACHE,
-        cgs_core::detect_external_galfit_bridge,
-        fallback_galfit_status,
+/// Uses the managed `sed` uv environment when installed and invalidates the cache
+/// immediately when the managed `sed` interpreter path changes.
+pub async fn galfit_toolkit_status_handler(
+    axum::extract::State(state): axum::extract::State<AppState>,
+) -> impl axum::response::IntoResponse {
+    use axum::response::IntoResponse;
+    let managed_py = state
+        .envs
+        .managed_python_for_toolkit("galfit")
+        .map(|(_, p)| p.to_string_lossy().into_owned());
+    let cache_key = managed_py
+        .clone()
+        .or_else(|| std::env::var("CGS_PYTHON").ok().filter(|s| !s.trim().is_empty()));
+    let mutex = GALFIT_STATUS_CACHE.get_or_init(|| tokio::sync::Mutex::new(None));
+    let mut guard = mutex.lock().await;
+    if let Some((ref cached_key, cached_at, ref status)) = *guard {
+        if *cached_key == cache_key && cached_at.elapsed() < TOOLKIT_STATUS_CACHE_TTL {
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(
+                axum::http::header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=60"),
+            );
+            return (axum::http::StatusCode::OK, headers, axum::Json(status.clone()))
+                .into_response();
+        }
+    }
+    let py_for_probe = managed_py;
+    let status = match tokio::time::timeout(
+        TOOLKIT_STATUS_PROBE_TIMEOUT,
+        tokio::task::spawn_blocking(move || {
+            cgs_core::detect_external_galfit_bridge_with_python(py_for_probe.as_deref())
+        }),
     )
     .await
+    {
+        Ok(Ok(detected)) => detected,
+        _ => fallback_galfit_status(),
+    };
+    *guard = Some((cache_key, Instant::now(), status.clone()));
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        axum::http::header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=60"),
+    );
+    (axum::http::StatusCode::OK, headers, axum::Json(status)).into_response()
 }
 
 async fn xspec_toolkit_run_handler(
@@ -4178,7 +5329,7 @@ const VPFIT_BRIDGE_CACHE_TTL: Duration = Duration::from_secs(60);
 const VPFIT_BRIDGE_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
 static VPFIT_BRIDGE_CACHE: std::sync::OnceLock<
-    tokio::sync::Mutex<Option<(std::time::Instant, cgs_core::VpfitBridgeStatus)>>,
+    tokio::sync::Mutex<Option<(String, std::time::Instant, cgs_core::VpfitBridgeStatus)>>,
 > = std::sync::OnceLock::new();
 
 async fn vpfit_toolkit_run_handler(
@@ -4255,12 +5406,23 @@ fn fallback_vpfit_bridge_status() -> cgs_core::VpfitBridgeStatus {
     }
 }
 
-fn detect_vpfit_bridge_status() -> cgs_core::VpfitBridgeStatus {
-    let vpfit_cmd = find_executable_in_path(&["vpfit", "vpfit12", "rdgen"]);
-    let voigtfit_cmd = find_executable_in_path(&["VoigtFit", "voigtfit"]);
+fn detect_vpfit_bridge_status(preferred_python: Option<&str>) -> cgs_core::VpfitBridgeStatus {
+    let vpfit_cmd = find_executable_in_path(&["vpfit", "vpfit12"]);
+    let vf_bridge =
+        cgs_core::voigtfit_toolkit::detect_local_voigtfit_bridge_with_python(preferred_python);
+    let voigtfit_available = vf_bridge.python_voigtfit_available;
+    let voigtfit_cmd = if voigtfit_available {
+        Some(
+            vf_bridge
+                .python_voigtfit_version
+                .map(|v| format!("python3 (VoigtFit {v})"))
+                .unwrap_or_else(|| "python3".to_string()),
+        )
+    } else {
+        None
+    };
 
     let vpfit_available = vpfit_cmd.is_some();
-    let voigtfit_available = voigtfit_cmd.is_some();
     let recommended_mode = if vpfit_available || voigtfit_available {
         "dual_engine_bridge"
     } else {
@@ -4292,7 +5454,14 @@ fn detect_vpfit_bridge_status() -> cgs_core::VpfitBridgeStatus {
     }
 }
 
-async fn vpfit_toolkit_bridge_handler() -> impl axum::response::IntoResponse {
+async fn vpfit_toolkit_bridge_handler(
+    axum::extract::State(state): axum::extract::State<AppState>,
+) -> impl axum::response::IntoResponse {
+    let managed_py = state
+        .envs
+        .managed_python_for_toolkit("voigtfit")
+        .map(|(_, p)| p.to_string_lossy().into_owned());
+    let cache_key = cgs_core::python_env_cache_key(managed_py.as_deref());
     let cache = VPFIT_BRIDGE_CACHE.get_or_init(|| tokio::sync::Mutex::new(None));
     let mut guard = cache.lock().await;
     let mut headers = axum::http::HeaderMap::new();
@@ -4300,21 +5469,21 @@ async fn vpfit_toolkit_bridge_handler() -> impl axum::response::IntoResponse {
         axum::http::header::CACHE_CONTROL,
         HeaderValue::from_static("public, max-age=60"),
     );
-    if let Some((cached_at, ref status)) = *guard {
-        if cached_at.elapsed() < VPFIT_BRIDGE_CACHE_TTL {
+    if let Some((ref cached_key, cached_at, ref status)) = *guard {
+        if *cached_key == cache_key && cached_at.elapsed() < VPFIT_BRIDGE_CACHE_TTL {
             return (axum::http::StatusCode::OK, headers, axum::Json(status.clone()));
         }
     }
     let status = match tokio::time::timeout(
         VPFIT_BRIDGE_PROBE_TIMEOUT,
-        tokio::task::spawn_blocking(detect_vpfit_bridge_status),
+        tokio::task::spawn_blocking(move || detect_vpfit_bridge_status(managed_py.as_deref())),
     )
     .await
     {
         Ok(Ok(detected)) => detected,
         _ => fallback_vpfit_bridge_status(),
     };
-    *guard = Some((std::time::Instant::now(), status.clone()));
+    *guard = Some((cache_key, std::time::Instant::now(), status.clone()));
     (axum::http::StatusCode::OK, headers, axum::Json(status))
 }
 
@@ -4326,37 +5495,234 @@ fn redact_cloudy_bridge_status(
     status
 }
 
+/// Execute a detected local CLOUDY binary on `resp.cloudy_in_deck` inside a bounded
+/// temporary directory and fold any parsed `.ovr`/`.cool` outputs into `resp`.
+async fn try_execute_local_cloudy_bridge(
+    bin_path: &str,
+    resp: &mut cgs_core::cloudy_toolkit::CloudyToolkitResponse,
+) {
+    struct TempDirGuard(std::path::PathBuf);
+    impl Drop for TempDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    static CLOUDY_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let seq = CLOUDY_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let tmp_path = std::env::temp_dir().join(format!(
+        "halosight_cloudy_run_{}_{}",
+        std::process::id(),
+        seq
+    ));
+    if let Err(e) = std::fs::create_dir_all(&tmp_path) {
+        resp.external_bridge.upstream_note = Some(format!(
+            "Could not create temp workspace for local CLOUDY ({e}); showing Analytical Preview."
+        ));
+        return;
+    }
+    let tmp_dir = TempDirGuard(tmp_path);
+
+    let deck_path = tmp_dir.0.join("halosight_cloudy.in");
+    if let Err(e) = tokio::fs::write(&deck_path, &resp.cloudy_in_deck).await {
+        resp.external_bridge.upstream_note = Some(format!(
+            "Could not write halosight_cloudy.in ({e}); showing Analytical Preview."
+        ));
+        return;
+    }
+
+    let mut cmd = tokio::process::Command::new(bin_path);
+    cmd.args(["-r", "halosight_cloudy"])
+        .current_dir(&tmp_dir.0)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+
+    let output = match tokio::time::timeout(Duration::from_secs(30), cmd.output()).await {
+        Ok(Ok(out)) => out,
+        Ok(Err(e)) => {
+            resp.external_bridge.upstream_note = Some(format!(
+                "Failed to spawn local CLOUDY binary ({e}); showing Analytical Preview."
+            ));
+            return;
+        }
+        Err(_) => {
+            resp.external_bridge.upstream_note = Some(
+                "Local CLOUDY run timed out after 30 s; showing Analytical Preview.".to_string(),
+            );
+            return;
+        }
+    };
+
+    if !output.status.success() {
+        resp.external_bridge.upstream_note = Some(format!(
+            "Local CLOUDY exited with status {}; showing Analytical Preview.",
+            output
+                .status
+                .code()
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "signal".to_string())
+        ));
+        return;
+    }
+
+    let mut parsed_any = false;
+    let ovr_path = tmp_dir.0.join("halosight_cloudy.ovr");
+    if let Ok(ovr_text) = tokio::fs::read_to_string(&ovr_path).await {
+        let mut te_sum = 0.0_f64;
+        let mut ne_sum = 0.0_f64;
+        let mut nh_sum = 0.0_f64;
+        let mut n_rows = 0_usize;
+        for line in ovr_text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let cols: Vec<&str> = trimmed.split('\t').collect();
+            if cols.len() >= 5 {
+                if let (Ok(te), Ok(nh), Ok(ne)) = (
+                    cols[1].trim().parse::<f64>(),
+                    cols[3].trim().parse::<f64>(),
+                    cols[4].trim().parse::<f64>(),
+                ) {
+                    if te.is_finite() && te > 0.0 && ne.is_finite() && ne >= 0.0 {
+                        te_sum += te;
+                        ne_sum += ne;
+                        if nh.is_finite() && nh > 0.0 {
+                            nh_sum += nh;
+                        }
+                        n_rows += 1;
+                    }
+                }
+            }
+        }
+        if n_rows > 0 {
+            let te_mean = te_sum / (n_rows as f64);
+            resp.log_t_eq = Some(te_mean.log10());
+            if nh_sum > 0.0 {
+                resp.electron_fraction_eval = (ne_sum / nh_sum).clamp(1.0e-4, 1.5);
+            }
+            parsed_any = true;
+        }
+    }
+
+    let cool_path = tmp_dir.0.join("halosight_cloudy.cool");
+    if let Ok(cool_text) = tokio::fs::read_to_string(&cool_path).await {
+        let mut net_sum = 0.0_f64;
+        let mut n_rows = 0_usize;
+        let n_h_sq = 10_f64.powf(2.0 * resp.log_nh).max(1.0e-30);
+        for line in cool_text.lines() {
+            let trimmed = line.trim();
+            if trimmed.is_empty() || trimmed.starts_with('#') {
+                continue;
+            }
+            let cols: Vec<&str> = trimmed.split('\t').collect();
+            if cols.len() >= 4 {
+                if let (Ok(htot), Ok(ctot)) = (
+                    cols[2].trim().parse::<f64>(),
+                    cols[3].trim().parse::<f64>(),
+                ) {
+                    if htot.is_finite() && ctot.is_finite() {
+                        net_sum += (ctot - htot) / n_h_sq;
+                        n_rows += 1;
+                    }
+                }
+            }
+        }
+        if n_rows > 0 {
+            resp.lambda_net_eval = net_sum / (n_rows as f64);
+            parsed_any = true;
+        }
+    }
+
+    if parsed_any {
+        resp.external_bridge.upstream_executed = true;
+        resp.external_bridge.engine_mode = "Upstream CLOUDY".to_string();
+        resp.external_bridge.upstream_version = Some("local".to_string());
+        resp.external_bridge.upstream_note = Some(
+            "Executed local CLOUDY binary on halosight_cloudy.in and parsed equilibrium outputs."
+                .to_string(),
+        );
+    } else {
+        resp.external_bridge.upstream_note = Some(
+            "Local CLOUDY exited 0 without parseable .ovr/.cool outputs; showing Analytical Preview."
+                .to_string(),
+        );
+    }
+}
+
 /// Run the CLOUDY Photoionization & Cooling Studio (`POST /api/toolkits/cloudy/run`).
 async fn cloudy_toolkit_run_handler(
     axum::Json(req): axum::Json<cgs_core::cloudy_toolkit::CloudyToolkitRequest>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse;
-    match tokio::task::spawn_blocking(move || {
-        let mut resp = cgs_core::cloudy_toolkit::run_cloudy_toolkit(&req);
-        resp.external_bridge = redact_cloudy_bridge_status(resp.external_bridge);
-        resp
+    let prefer_upstream = req.prefer_upstream;
+    let mut resp = match tokio::task::spawn_blocking(move || {
+        cgs_core::cloudy_toolkit::run_cloudy_toolkit(&req)
     })
     .await
     {
-        Ok(resp) => (axum::http::StatusCode::OK, axum::Json(resp)).into_response(),
-        Err(e) => (
-            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
-            axum::Json(serde_json::json!({
-                "error": format!("CLOUDY toolkit worker failed: {e}")
-            })),
-        )
-            .into_response(),
+        Ok(resp) => resp,
+        Err(e) => {
+            return (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                axum::Json(serde_json::json!({
+                    "error": format!("CLOUDY toolkit worker failed: {e}")
+                })),
+            )
+                .into_response();
+        }
+    };
+
+    if prefer_upstream {
+        if let Some(bin_path) = resp.external_bridge.binary_path.clone() {
+            try_execute_local_cloudy_bridge(&bin_path, &mut resp).await;
+        } else {
+            resp.external_bridge.upstream_note = Some(
+                "No local CLOUDY binary detected on CLOUDY_EXE or PATH; showing Analytical Preview."
+                    .to_string(),
+            );
+        }
     }
+    resp.external_bridge = redact_cloudy_bridge_status(resp.external_bridge);
+    (axum::http::StatusCode::OK, axum::Json(resp)).into_response()
 }
 
 /// Report local external CLOUDY engine bridge status (`GET /api/toolkits/cloudy/status`).
 async fn cloudy_toolkit_status_handler() -> axum::response::Response {
-    cached_toolkit_status_response(
-        &CLOUDY_STATUS_CACHE,
-        || redact_cloudy_bridge_status(cgs_core::cloudy_toolkit::detect_local_cloudy_bridge()),
-        fallback_cloudy_status,
+    use axum::response::IntoResponse;
+    let env_key: CloudyStatusCacheKey = (std::env::var_os("CLOUDY_EXE"), std::env::var_os("PATH"));
+    let mutex = CLOUDY_STATUS_CACHE.get_or_init(|| tokio::sync::Mutex::new(None));
+    let mut guard = mutex.lock().await;
+    if let Some((ref cached_key, cached_at, ref status)) = *guard {
+        if *cached_key == env_key && cached_at.elapsed() < TOOLKIT_STATUS_CACHE_TTL {
+            let mut headers = axum::http::HeaderMap::new();
+            headers.insert(
+                axum::http::header::CACHE_CONTROL,
+                HeaderValue::from_static("public, max-age=60"),
+            );
+            return (axum::http::StatusCode::OK, headers, axum::Json(status.clone()))
+                .into_response();
+        }
+    }
+    let status = match tokio::time::timeout(
+        TOOLKIT_STATUS_PROBE_TIMEOUT,
+        tokio::task::spawn_blocking(|| {
+            redact_cloudy_bridge_status(cgs_core::cloudy_toolkit::detect_local_cloudy_bridge())
+        }),
     )
     .await
+    {
+        Ok(Ok(detected)) => detected,
+        _ => fallback_cloudy_status(),
+    };
+    *guard = Some((env_key, Instant::now(), status.clone()));
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        axum::http::header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=60"),
+    );
+    (axum::http::StatusCode::OK, headers, axum::Json(status)).into_response()
 }
 
 #[derive(Debug, serde::Deserialize, Default)]
@@ -4549,55 +5915,61 @@ pub struct CigaleEngineStatus {
     pub external_version: Option<String>,
     pub export_format: String,
     pub mode: String,
+    #[serde(default)]
+    pub env_group: Option<String>,
 }
 
-async fn detect_local_pcigale() -> CigaleEngineStatus {
+async fn probe_pcigale_cli_version(python_exe: &str) -> Option<String> {
+    let py_path = std::path::Path::new(python_exe);
+    let candidate = py_path.parent()?.join("pcigale");
+    if !candidate.is_file() {
+        return None;
+    }
+    let probed = crate::pyneb_toolkit_api::run_bounded_command(
+        &candidate,
+        &["--version"],
+        std::time::Duration::from_secs(2),
+        crate::pyneb_toolkit_api::TOOLKIT_PROBE_MAX_STDOUT_BYTES,
+        8 * 1024,
+    )
+    .await
+    .ok()?;
+    if !probed.status.success() {
+        return None;
+    }
+    let combined = if !probed.stdout.is_empty() {
+        String::from_utf8_lossy(&probed.stdout).into_owned()
+    } else {
+        String::from_utf8_lossy(&probed.stderr).into_owned()
+    };
+    combined
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .map(|l| l.chars().take(120).collect())
+}
+
+/// `GET /api/toolkits/cigale/status` — Report Dual-Engine availability (Analytical Preview + optional `pcigale`
+/// in the exact Python interpreter that `POST /api/toolkits/cigale/upstream` executes).
+pub async fn cigale_toolkit_status_handler(
+    axum::extract::State(state): axum::extract::State<AppState>,
+) -> axum::Json<CigaleEngineStatus> {
+    let probe = cosmo_igm_upstream::probe_managed_packages(&state, "cigale", &["pcigale"]).await;
     let mut external_available = false;
-    let mut external_version: Option<String> = None;
-
-    if let Some(path_var) = std::env::var_os("PATH") {
-        let mut checked = 0usize;
-        for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join("pcigale");
-            if !candidate.is_file() {
-                continue;
-            }
-            checked += 1;
-            if checked > 16 {
-                break;
-            }
-            let probed = crate::pyneb_toolkit_api::run_bounded_command(
-                &candidate,
-                &["--version"],
-                std::time::Duration::from_secs(2),
-                crate::pyneb_toolkit_api::TOOLKIT_PROBE_MAX_STDOUT_BYTES,
-                8 * 1024,
-            )
-            .await;
-
-            if let Ok(output) = probed {
-                if output.status.success() {
-                    external_available = true;
-                    let combined = if !output.stdout.is_empty() {
-                        String::from_utf8_lossy(&output.stdout).into_owned()
-                    } else {
-                        String::from_utf8_lossy(&output.stderr).into_owned()
-                    };
-                    if let Some(line) = combined
-                        .lines()
-                        .map(str::trim)
-                        .find(|l| !l.is_empty())
-                    {
-                        let bounded: String = line.chars().take(120).collect();
-                        external_version = Some(bounded);
-                    }
-                    break;
-                }
+    let mut external_version = probe.packages.get("pcigale").cloned().flatten();
+    if external_version.is_some() {
+        external_available = true;
+        if external_version.as_deref() == Some("installed") {
+            let (python_exe, _) = state
+                .envs
+                .toolkit_python("cigale", crate::resolve_python_executable);
+            if let Some(cli_ver) = probe_pcigale_cli_version(&python_exe).await {
+                external_version = Some(cli_ver);
             }
         }
     }
 
-    CigaleEngineStatus {
+    axum::Json(CigaleEngineStatus {
         toolkit: "cigale".to_string(),
         native_engine: "cgs-core::cigale_toolkit".to_string(),
         native_available: true,
@@ -4612,23 +5984,8 @@ async fn detect_local_pcigale() -> CigaleEngineStatus {
         external_version,
         export_format: "pcigale.ini".to_string(),
         mode: "dual_engine".to_string(),
-    }
-}
-
-/// `GET /api/toolkits/cigale/status` — Report Dual-Engine availability (Analytical Preview + optional local `pcigale`).
-pub async fn cigale_toolkit_status_handler(
-    axum::extract::State(state): axum::extract::State<AppState>,
-) -> axum::Json<CigaleEngineStatus> {
-    let mut status = detect_local_pcigale().await;
-    if !status.external_available {
-        let probe = cosmo_igm_upstream::probe_managed_packages(&state, "cigale", &["pcigale"]).await;
-        if let Some(ver) = probe.packages.get("pcigale").cloned().flatten() {
-            status.external_available = true;
-            status.external_binary = Some("pcigale".to_string());
-            status.external_version = Some(ver);
-        }
-    }
-    axum::Json(status)
+        env_group: probe.env_group.map(str::to_string),
+    })
 }
 
 
@@ -4818,7 +6175,7 @@ pub(crate) mod test_temp {
         f.set_len(17 * 1024 * 1024).unwrap();
         drop(f);
 
-        let resp = crate::serve_docs_file(dir.path(), "huge.bin", false).await;
+        let resp = crate::serve_docs_file(dir.path(), "huge.bin", false, true).await;
         assert_eq!(resp.status(), axum::http::StatusCode::PAYLOAD_TOO_LARGE);
     }
 
@@ -4873,7 +6230,7 @@ pub mod ppxf_toolkit_api {
     use std::path::PathBuf;
     use std::process::Stdio;
     use std::time::Duration;
-    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::io::AsyncWriteExt;
     use tokio::process::Command;
 
     use crate::{resolve_python_executable, AppState};
@@ -4991,6 +6348,7 @@ pub mod ppxf_toolkit_api {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true);
+        crate::security::prepare_isolated_subprocess(&mut cmd);
 
         let mut child = cmd.spawn().map_err(|e| {
             (
@@ -4998,51 +6356,61 @@ pub mod ppxf_toolkit_api {
                 format!("failed to spawn upstream ppxf worker: {e}"),
             )
         })?;
+        let mut pg_guard = crate::security::ChildProcessGroupGuard::new(child.id());
 
-        if let Some(mut stdin) = child.stdin.take() {
-            stdin
-                .write_all(stdin_json.as_bytes())
-                .await
-                .map_err(|e| {
-                    (
-                        StatusCode::BAD_GATEWAY,
-                        format!("failed to write upstream ppxf stdin: {e}"),
-                    )
-                })?;
-        }
-
-        let mut stdout_pipe = child.stdout.take();
-        let mut stderr_pipe = child.stderr.take();
+        let stdin_pipe = child.stdin.take();
+        let stdout_pipe = child.stdout.take();
+        let stderr_pipe = child.stderr.take();
         let wait_res = tokio::time::timeout(Duration::from_secs(UPSTREAM_PPXF_TIMEOUT_SECS), async {
-            let mut out_buf = Vec::new();
-            let mut err_buf = Vec::new();
+            let write_fut = async {
+                if let Some(mut stdin) = stdin_pipe {
+                    let _ = stdin.write_all(stdin_json.as_bytes()).await;
+                    let _ = stdin.shutdown().await;
+                }
+            };
             let read_out = async {
-                if let Some(ref mut s) = stdout_pipe {
-                    let mut limited = s.take((MAX_WORKER_STDOUT_BYTES + 1) as u64);
-                    let _ = limited.read_to_end(&mut out_buf).await;
+                match stdout_pipe {
+                    Some(s) => crate::upstream_runner::read_bounded_and_drain(
+                        s,
+                        MAX_WORKER_STDOUT_BYTES,
+                    )
+                    .await
+                    .unwrap_or_else(|_| (Vec::new(), false)),
+                    None => (Vec::new(), false),
                 }
             };
             let read_err = async {
-                if let Some(ref mut s) = stderr_pipe {
-                    let mut limited = s.take(64 * 1024);
-                    let _ = limited.read_to_end(&mut err_buf).await;
+                match stderr_pipe {
+                    Some(s) => crate::upstream_runner::read_bounded_and_drain(s, 64 * 1024)
+                        .await
+                        .map(|(b, _)| b)
+                        .unwrap_or_default(),
+                    None => Vec::new(),
                 }
             };
-            tokio::join!(read_out, read_err);
-            let status = child.wait().await;
-            (status, out_buf, err_buf)
+            let (_, (out_buf, out_truncated), err_buf, status) =
+                tokio::join!(write_fut, read_out, read_err, child.wait());
+            (status, out_buf, out_truncated, err_buf)
         })
         .await;
 
-        let (status, out_buf, err_buf) = match wait_res {
-            Ok((Ok(status), out_buf, err_buf)) => (status, out_buf, err_buf),
-            Ok((Err(e), _, _)) => {
+        let (status, out_buf, out_truncated, err_buf) = match wait_res {
+            Ok((Ok(status), out_buf, out_truncated, err_buf)) => {
+                pg_guard.disarm();
+                (status, out_buf, out_truncated, err_buf)
+            }
+            Ok((Err(e), _, _, _)) => {
+                pg_guard.disarm();
                 return Err((
                     StatusCode::BAD_GATEWAY,
                     format!("upstream ppxf worker wait failed: {e}"),
                 ));
             }
             Err(_) => {
+                pg_guard.kill_now();
+                let _ = child.start_kill();
+                let _ = tokio::time::timeout(Duration::from_millis(300), child.wait()).await;
+                pg_guard.disarm();
                 return Err((
                     StatusCode::GATEWAY_TIMEOUT,
                     "upstream ppxf worker timed out".to_string(),
@@ -5050,7 +6418,7 @@ pub mod ppxf_toolkit_api {
             }
         };
 
-        if out_buf.len() > MAX_WORKER_STDOUT_BYTES {
+        if out_truncated || out_buf.len() > MAX_WORKER_STDOUT_BYTES {
             return Err((
                 StatusCode::BAD_GATEWAY,
                 "upstream ppxf worker output exceeded 8 MiB".to_string(),
@@ -5102,6 +6470,8 @@ pub mod ppxf_toolkit_api {
             engine_label: parsed.engine_label,
             upstream_version: parsed.upstream_version,
             env_group: env_group.map(str::to_string),
+            fallback_reason: None,
+            warnings: Vec::new(),
             preset_id: prepared.preset.id().to_string(),
             preset_label: prepared.preset.label().to_string(),
             velscale_kms: parsed.velscale_kms,
@@ -5183,7 +6553,17 @@ pub mod ppxf_toolkit_api {
             }
         };
 
-        let want_upstream = match prepared.engine_mode.as_str() {
+        let effective_mode = if prepared.engine_mode == "auto" {
+            match state.backends.mode_for("ppxf") {
+                crate::backends_api::BackendExecutionMode::Upstream => "upstream",
+                crate::backends_api::BackendExecutionMode::Preview => "preview",
+                crate::backends_api::BackendExecutionMode::Auto => "auto",
+            }
+        } else {
+            prepared.engine_mode.as_str()
+        };
+
+        let want_upstream = match effective_mode {
             "upstream" => true,
             "preview" => false,
             _ => {
@@ -5201,22 +6581,32 @@ pub mod ppxf_toolkit_api {
             }
         };
 
+        let mut fallback_reason: Option<String> = None;
         if want_upstream {
             match run_upstream_ppxf_worker(&state, &prepared).await {
                 Ok(result) => return (StatusCode::OK, Json(result)).into_response(),
                 Err((code, msg)) => {
-                    if prepared.engine_mode == "upstream" {
+                    if effective_mode == "upstream" {
                         return (code, Json(serde_json::json!({ "error": msg }))).into_response();
                     }
                     tracing::warn!(
                         "upstream ppxf execution failed in auto mode, falling back to Analytical Preview: {msg}"
                     );
+                    fallback_reason = Some(msg);
                 }
             }
         }
 
         match tokio::task::spawn_blocking(move || run_ppxf_fit(&req)).await {
-            Ok(Ok(result)) => (StatusCode::OK, Json(result)).into_response(),
+            Ok(Ok(mut result)) => {
+                if let Some(reason) = fallback_reason {
+                    result.warnings.push(format!(
+                        "Upstream pPXF execution failed ({reason}); showing Analytical Preview instead."
+                    ));
+                    result.fallback_reason = Some(reason);
+                }
+                (StatusCode::OK, Json(result)).into_response()
+            }
             Ok(Err(msg)) => (
                 StatusCode::BAD_REQUEST,
                 Json(serde_json::json!({ "error": msg })),
@@ -5314,6 +6704,87 @@ pub mod ppxf_toolkit_api {
                 .as_str()
                 .unwrap()
                 .contains("Analytical Preview"));
+
+            let _ = std::fs::remove_dir_all(&tmp);
+        }
+
+        #[tokio::test]
+        async fn r13_backends_mode_override_honored_by_dual_engine_toolkits() {
+            let tmp = std::env::temp_dir().join(format!(
+                "cgs-r13-mode-override-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::create_dir_all(&tmp);
+            let state = AppState::new(tmp.clone(), tmp.clone());
+            let app = build_router(state.clone());
+
+            for tk in ["ppxf", "rebound", "lenstronomy", "grizli"] {
+                let mode_resp = app
+                    .clone()
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri("/api/backends/mode")
+                            .header(header::CONTENT_TYPE, "application/json")
+                            .body(Body::from(
+                                serde_json::json!({ "toolkit": tk, "mode": "preview" }).to_string(),
+                            ))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(mode_resp.status(), StatusCode::OK);
+            }
+
+            let ppxf_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/toolkits/ppxf/run")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(r#"{"preset":"star_forming_spiral","snr":40.0}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(ppxf_resp.status(), StatusCode::OK);
+            let ppxf_bytes = ppxf_resp.into_body().collect().await.unwrap().to_bytes();
+            let ppxf_json: serde_json::Value = serde_json::from_slice(&ppxf_bytes).unwrap();
+            assert_eq!(ppxf_json["engine_mode"], "analytical_preview");
+
+            let reb_resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/toolkits/rebound/run")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(r#"{"preset":"kozai_lidov_triple","n_samples":32}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(reb_resp.status(), StatusCode::OK);
+            let reb_bytes = reb_resp.into_body().collect().await.unwrap().to_bytes();
+            let reb_json: serde_json::Value = serde_json::from_slice(&reb_bytes).unwrap();
+            assert_eq!(reb_json["execution_mode"], "analytical_preview");
+
+            let lens_resp = app
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/toolkits/lenstronomy/run")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(r#"{"preset":"rxj1131_quad","grid_size":32}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(lens_resp.status(), StatusCode::OK);
+            let lens_bytes = lens_resp.into_body().collect().await.unwrap().to_bytes();
+            let lens_json: serde_json::Value = serde_json::from_slice(&lens_bytes).unwrap();
+            assert_eq!(lens_json["engine_mode"], "analytical_preview");
 
             let _ = std::fs::remove_dir_all(&tmp);
         }

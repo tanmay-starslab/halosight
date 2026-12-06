@@ -18,6 +18,7 @@ function ensureSpectraInspectorStyles(): Promise<boolean> {
   return spectraInspectorCssPromise;
 }
 import { consumeEscapeEvent, hasOpenModalOverlay } from '../lib/modalOverlayGuard';
+import { isTrustedViewportKeydownMessage, isTrustedViewportRayMessage } from '../lib/mainLifecycleGuards';
 import {
   API_BASE,
   castLocalSimulationSurvey,
@@ -94,11 +95,10 @@ import {
   type PinnedComparisonRef,
 } from '../state/comparison';
 import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
-import { syncSwipePillIndicator } from '../lib/swipePill';
+import { disconnectSwipePillIndicator, syncSwipePillIndicator } from '../lib/swipePill';
 import {
   computeKinematics,
   getIonAtomicLine,
-  snrPerPixel,
 } from '../lib/kinematics';
 import {
   formatObservatoryWindow,
@@ -140,7 +140,12 @@ import type {
   StudioState,
 } from '../types';
 import { uisfx } from '../utils/uisfx';
-import { bandResolvingPower, reconvolveServerSpectrum, serverIonIndex } from '../lib/lsf';
+import {
+  bandResolvingPower,
+  continuumPixelSnr,
+  reconvolveServerSpectrum,
+  serverIonIndex,
+} from '../lib/lsf';
 import { copyTextWithFeedback, downloadTextFile } from '../lib/exportUtils';
 import {
   fitCacheKey,
@@ -182,6 +187,7 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 import { formatHostedImpactKpc } from '../lib/hostedVizCube';
 import { gateControl } from '../lib/controlGate';
 import {
+  cosTableCovers,
   effectiveUvLsf,
   rayLabels,
   scaleHasDisk,
@@ -254,6 +260,7 @@ export interface EmissionScaleConditions {
   logZ: number;
   pathKpc: number;
   redshift?: number;
+  model?: CloudyModelId;
 }
 
 const EMISSION_SCALE_CONDITIONS: Record<ScaleId, EmissionScaleConditions> = {
@@ -296,6 +303,10 @@ export interface CloudyEmissivitiesResult {
   logZ: number;
   pathKpc: number;
   redshift: number;
+  model?: string;
+  modelLabel?: string;
+  uvbRedshiftClampedToZ0?: boolean;
+  uvbWarning?: string;
   linesById: Map<string, CloudyEmissionLineResult>;
   linesByShort: Map<string, CloudyEmissionLineResult>;
 }
@@ -369,6 +380,13 @@ export function parseCloudyEmissivitiesPayload(
 
   const parsedLogZ = Number(obj.log_z_sun ?? obj.log_z);
   const parsedRedshift = Number(obj.redshift ?? obj.z);
+  const parsedModel = typeof obj.model === 'string' && obj.model.trim() ? obj.model.trim() : cond.model;
+  const parsedModelLabel =
+    typeof obj.model_label === 'string' && obj.model_label.trim() ? obj.model_label.trim() : undefined;
+  const uvbRedshiftClampedToZ0 =
+    typeof obj.uvb_redshift_clamped_to_z0 === 'boolean' ? obj.uvb_redshift_clamped_to_z0 : undefined;
+  const uvbWarning =
+    typeof obj.uvb_warning === 'string' && obj.uvb_warning.trim() ? obj.uvb_warning.trim() : undefined;
   return {
     logNh: Number.isFinite(Number(obj.log_nh)) ? Number(obj.log_nh) : cond.logNh,
     logT: Number.isFinite(Number(obj.log_t)) ? Number(obj.log_t) : cond.logT,
@@ -378,6 +396,10 @@ export function parseCloudyEmissivitiesPayload(
       Number.isFinite(parsedRedshift) && parsedRedshift >= 0
         ? parsedRedshift
         : normalizeEmissionRedshift(cond.redshift),
+    model: parsedModel,
+    modelLabel: parsedModelLabel,
+    uvbRedshiftClampedToZ0,
+    uvbWarning,
     linesById,
     linesByShort,
   };
@@ -385,7 +407,8 @@ export function parseCloudyEmissivitiesPayload(
 
 export function getEmissionConditionsCacheKey(cond: EmissionScaleConditions): string {
   const z = normalizeEmissionRedshift(cond.redshift);
-  return `${cond.logNh}|${cond.logT}|${cond.logZ}|${cond.pathKpc}|${z}`;
+  const modelKey = cond.model ?? 'c17-fg11';
+  return `${cond.logNh}|${cond.logT}|${cond.logZ}|${cond.pathKpc}|${z}|${modelKey}`;
 }
 
 export function buildCloudyEmissivitiesUrl(cond: EmissionScaleConditions): string {
@@ -397,6 +420,9 @@ export function buildCloudyEmissivitiesUrl(cond: EmissionScaleConditions): strin
     path_kpc: String(cond.pathKpc),
     z: String(z),
   });
+  if (cond.model) {
+    qs.set('model', cond.model);
+  }
   return `${API_BASE}/api/cloudy/emissivities?${qs.toString()}`;
 }
 
@@ -563,6 +589,8 @@ export interface SpectraPaneOptions {
   deferInitialCast?: boolean;
   /** Effective LSF label and the frame-toggle reason (null when it applies), for the status bar. */
   onControlStatus?: (s: { lsfLabel: string; frameReason: string | null }) => void;
+  /** Optional verifier ensuring `postMessage` events originate from the active 3D viewport iframe. */
+  isTrustedViewportMessage?: (ev: MessageEvent) => boolean;
 }
 
 interface GridLayout {
@@ -672,8 +700,8 @@ function formatCaliperEw(ewMa: number): string {
 }
 
 function interpolateFluxAtVelocity(
-  vel: Float32Array,
-  flux: Float32Array,
+  vel: ArrayLike<number>,
+  flux: ArrayLike<number>,
   vTarget: number,
   ascending: boolean,
 ): number {
@@ -700,13 +728,11 @@ function interpolateFluxAtVelocity(
   return getF(lo) + frac * (getF(hi) - getF(lo));
 }
 
-/** Per-pixel S/N on the spectrum's grid; the S/N control is per resolution element at the band's R. */
+/** Per-pixel S/N on the spectrum's grid; uses spec.fluxErr when present (e.g. COS LSF FWHM), else R. */
 function pixelSnrFor(spec: IonSpectrum, snrRes: number): number {
   const c = store.get().spectraControls;
   const R = spec.band === 'UV' ? c.rUV : spec.band === 'EUV' ? c.rEUV : c.rXray;
-  const v = spec.velocity;
-  const dv = v.length > 1 ? Math.abs(v[1] - v[0]) : 0;
-  return snrPerPixel(snrRes, dv, R);
+  return continuumPixelSnr(spec, snrRes, R);
 }
 
 function computeWindowedKinematicsForIon(
@@ -733,9 +759,36 @@ function computeWindowedKinematicsForIon(
     return { ewMa: 0, ewErrMa: 0, logNAod: 0, saturated: false, dv90Kms: 0, vCentroidKms: 0 };
   }
 
-  const ascending = vel[n - 1] >= vel[0];
-  const domainMin = ascending ? vel[0] : vel[n - 1];
-  const domainMax = ascending ? vel[n - 1] : vel[0];
+  // Filter non-finite velocities BEFORE detecting descending/non-monotonic order
+  const pairs: Array<[number, number]> = [];
+  for (let i = 0; i < n; i++) {
+    const vi = Number(vel[i]);
+    if (!Number.isFinite(vi)) continue;
+    const fiRaw = Number(fluxSource[i]);
+    pairs.push([vi, Number.isFinite(fiRaw) ? fiRaw : 1.0]);
+  }
+  const m = pairs.length;
+  if (m < 2) {
+    return { ewMa: 0, ewErrMa: 0, logNAod: 0, saturated: false, dv90Kms: 0, vCentroidKms: 0 };
+  }
+  let isAsc = true;
+  let isDesc = true;
+  for (let i = 1; i < m; i++) {
+    if (pairs[i][0] < pairs[i - 1][0]) isAsc = false;
+    if (pairs[i][0] > pairs[i - 1][0]) isDesc = false;
+  }
+  if (!isAsc) {
+    if (isDesc) {
+      pairs.reverse();
+    } else {
+      pairs.sort((a, b) => a[0] - b[0]);
+    }
+  }
+  const vAsc = pairs.map((p) => p[0]);
+  const fAsc = pairs.map((p) => p[1]);
+
+  const domainMin = vAsc[0];
+  const domainMax = vAsc[m - 1];
   const clampLo = Math.max(domainMin, vLo);
   const clampHi = Math.min(domainMax, vHi);
   if (!(clampHi > clampLo)) {
@@ -743,19 +796,18 @@ function computeWindowedKinematicsForIon(
   }
 
   const vSlice: number[] = [clampLo];
-  const fSlice: number[] = [interpolateFluxAtVelocity(vel, fluxSource, clampLo, ascending)];
+  const fSlice: number[] = [interpolateFluxAtVelocity(vAsc, fAsc, clampLo, true)];
 
-  for (let i = 0; i < n; i++) {
-    const srcIdx = ascending ? i : n - 1 - i;
-    const vi = vel[srcIdx];
+  for (let i = 0; i < m; i++) {
+    const vi = vAsc[i];
     if (vi > clampLo && vi < clampHi) {
       vSlice.push(vi);
-      fSlice.push(fluxSource[srcIdx]);
+      fSlice.push(fAsc[i]);
     }
   }
 
   vSlice.push(clampHi);
-  fSlice.push(interpolateFluxAtVelocity(vel, fluxSource, clampHi, ascending));
+  fSlice.push(interpolateFluxAtVelocity(vAsc, fAsc, clampHi, true));
 
   const atom = getIonAtomicLine(spec.ionId || spec.label, spec.wavelengthA);
   const kin = computeKinematics(vSlice, fSlice, atom.lambda0A, atom.fOsc, pixelSnrFor(spec, snr));
@@ -1359,6 +1411,11 @@ export class SpectraPane {
   private anomaliesDerived = false;
   private lastProvenance = 'THOR / CLOUDY c17.03 (HF SSD)';
   private activeHosted: HostedSightlineMeta | null = null;
+  private pendingHostedSelection: {
+    objectId: string;
+    target: { sid?: string; index?: number };
+    opts?: { dispatchEvent?: boolean };
+  } | null = null;
   private lastLosProfile: LosProfileSample[] | null = null;
   private sourceBadgeEl!: HTMLElement;
   private provenanceBadgeEl!: HTMLElement;
@@ -1414,6 +1471,9 @@ export class SpectraPane {
   private destroyed = false;
   private resizeRafId: number | null = null;
   private analysisResizeRafId: number | null = null;
+  private viewSwipePillRafId: number | null = null;
+  private sightlineFinderRafId: number | null = null;
+  private viewTablistEl: HTMLElement | null = null;
   private snapHostedBtn!: HTMLButtonElement;
   private comparePinBtn!: HTMLButtonElement;
   private compareClearBtn!: HTMLButtonElement;
@@ -1439,6 +1499,7 @@ export class SpectraPane {
   private externalSalsaMode: 'spectra_only' | 'cutout_and_spectra' | null = null;
   private lastControlStatus: { lsfLabel: string; frameReason: string | null } | null = null;
   private onControlStatus?: SpectraPaneOptions['onControlStatus'];
+  private isTrustedViewportMessage?: SpectraPaneOptions['isTrustedViewportMessage'];
   private lastProvenanceCapsule: SightlineProvenanceCapsule | null = null;
   private lastServerSource: string | null = null;
   private lastServerSynthetic = false;
@@ -1539,6 +1600,7 @@ export class SpectraPane {
     this.onOpenExplainer = opts?.onOpenExplainer;
     this.onClearSalsaSightlines = opts?.onClearSalsaSightlines;
     this.onControlStatus = opts?.onControlStatus;
+    this.isTrustedViewportMessage = opts?.isTrustedViewportMessage;
     this.el = document.createElement('div');
     this.el.className = 'spectra-root';
     this.onWindowMessageBound = (ev: MessageEvent) => this.handleWindowMessage(ev);
@@ -1615,7 +1677,7 @@ export class SpectraPane {
     const initIonTable = settingsStore.get().ionizationTable;
     if (initIonTable === 'fg20') {
       this.setSelectedCloudyModel('c23-fg20');
-    } else if (initIonTable === 'hm12') {
+    } else if (initIonTable === 'fg11') {
       this.setSelectedCloudyModel('c17-fg11');
     }
     this.unsubSettings = settingsStore.subscribe((settings, changed) => {
@@ -1642,7 +1704,7 @@ export class SpectraPane {
         const mapped =
           settings.ionizationTable === 'fg20'
             ? 'c23-fg20'
-            : settings.ionizationTable === 'hm12'
+            : settings.ionizationTable === 'fg11'
               ? 'c17-fg11'
               : null;
         if (mapped && this.setSelectedCloudyModel(mapped)) {
@@ -1732,6 +1794,9 @@ export class SpectraPane {
           this.syncSalsaBanner();
         }
         this.activeHosted = null;
+        if (this.pendingHostedSelection && this.pendingHostedSelection.objectId !== state.activeObject.id) {
+          this.pendingHostedSelection = null;
+        }
         this.localSurveyAbort?.abort();
         this.localSurveyAbort = null;
         this.localSurveyBusy = false;
@@ -1766,6 +1831,10 @@ export class SpectraPane {
       if (changed.has('colorblindSafe')) {
         this.syncInspector();
         this.draw();
+      }
+
+      if (changed.has('cloudyModel')) {
+        this.syncEmissionSbStrip(state);
       }
 
       if (reconvolve && !needsCast) {
@@ -2684,9 +2753,37 @@ export class SpectraPane {
     }
   }
 
+  private isTrustedRayMessage(ev: MessageEvent): boolean {
+    if (typeof window === 'undefined' || typeof document === 'undefined') return false;
+    const hostOrigin = window.location?.origin ?? '';
+    const frames =
+      typeof document.querySelectorAll === 'function'
+        ? Array.from(
+            document.querySelectorAll<HTMLIFrameElement>(
+              'iframe.local3d-iframe, iframe.unified3d-iframe',
+            ),
+          )
+        : [];
+    for (const frame of frames) {
+      const iframeSrc = frame.getAttribute?.('src') ?? frame.src;
+      if (isTrustedViewportKeydownMessage(ev, frame.contentWindow, hostOrigin, iframeSrc, API_BASE)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
   private handleWindowMessage(ev: MessageEvent): void {
     const msg = ev.data;
     if (!msg || typeof msg !== 'object' || msg.type !== 'cgs-ray-selected') return;
+    if (
+      !isTrustedViewportRayMessage(ev, {
+        isTrustedViewportMessage: this.isTrustedViewportMessage ?? ((m) => this.isTrustedRayMessage(m)),
+        apiBase: API_BASE,
+      })
+    ) {
+      return;
+    }
 
     const rawSid =
       typeof msg.sid === 'string' && msg.sid.trim().length > 0
@@ -2752,11 +2849,48 @@ export class SpectraPane {
     this.stepSightline(rawDelta < 0 ? -1 : 1);
   }
 
+  clearPendingHostedSightline(): void {
+    this.pendingHostedSelection = null;
+  }
+
+  getActiveHostedSightlineIndex(): number | undefined {
+    const sid = store.getSelectedSightlineId();
+    if (!sid || !this.activeHosted) return undefined;
+    if (this.activeHosted.sid === sid && Number.isFinite(this.activeHosted.sightlineIndex)) {
+      return Math.trunc(this.activeHosted.sightlineIndex);
+    }
+    const idx = this.activeHosted.entryIds.indexOf(sid);
+    return idx >= 0 ? idx : undefined;
+  }
+
+  private flushPendingHostedSelection(objectId: string): void {
+    const pending = this.pendingHostedSelection;
+    if (!pending || pending.objectId !== objectId) return;
+    if (!this.activeHosted || this.activeHosted.entryIds.length === 0) return;
+    this.pendingHostedSelection = null;
+    this.selectHostedSightline(pending.target, pending.opts);
+  }
+
   selectHostedSightline(
     target: { sid?: string; index?: number },
     opts?: { dispatchEvent?: boolean },
   ): void {
-    if (!this.activeHosted || this.activeHosted.entryIds.length === 0) return;
+    if (!this.activeHosted || this.activeHosted.entryIds.length === 0) {
+      const hasIndex = typeof target.index === 'number' && Number.isFinite(target.index);
+      const hasSid = typeof target.sid === 'string' && target.sid.trim().length > 0;
+      if (hasIndex || hasSid) {
+        this.pendingHostedSelection = {
+          objectId: store.get().activeObject.id,
+          target: {
+            ...(hasIndex ? { index: Math.trunc(target.index as number) } : {}),
+            ...(hasSid ? { sid: (target.sid as string).trim() } : {}),
+          },
+          opts: opts ? { ...opts } : undefined,
+        };
+      }
+      return;
+    }
+    this.pendingHostedSelection = null;
     const ids = this.activeHosted.entryIds;
     const n = ids.length;
     let nextIdx = -1;
@@ -3592,10 +3726,10 @@ export class SpectraPane {
                 <div class="spectra-popover-section">
                   <div class="field-group-label">Spectrograph</div>
                   <div class="obs-popover-row">
-                    <select class="obs-select" data-spectra-uv-lsf aria-label="UV line spread function" data-tip-title="UV Line Spread Function" data-tip="Tabulated STScI COS LSFs (lifetime position 4) with non-Gaussian wings, applied to lines at 900–2150 Å.">
+                    <select class="obs-select" data-spectra-uv-lsf aria-label="UV line spread function" data-tip-title="UV Line Spread Function" data-tip="Tabulated STScI COS LP4 LSFs with non-Gaussian wings (G130M/1291: 1134–1430 Å, detector gap 1274–1310 Å; G160M/1611: 1420–1782 Å, detector gap 1580–1617 Å). Lines outside the active grating's observed wavelength range fall back to Gaussian R.">
                       <option value="">Gaussian R</option>
-                      <option value="cos_g130m_lp4">HST/COS G130M</option>
-                      <option value="cos_g160m_lp4">HST/COS G160M</option>
+                      <option value="cos_g130m_lp4">HST/COS G130M (1134–1430 Å; gap 1274–1310 Å)</option>
+                      <option value="cos_g160m_lp4">HST/COS G160M (1420–1782 Å; gap 1580–1617 Å)</option>
                     </select>
                   </div>
                   <div class="spectra-sliders-grid">
@@ -3805,7 +3939,9 @@ export class SpectraPane {
           tabindex="0"
           role="application"
           aria-label="Absorption spectra velocity canvas. Use Left and Right arrow keys to probe velocity, Shift plus Arrows for fine steps, Enter to inspect ion."
+          aria-describedby="cgs-spectra-canvas-summary"
         ></canvas>
+        <p id="cgs-spectra-canvas-summary" class="sr-only" data-slot="canvas-summary">Synthetic multi-ion absorption spectrum plotting normalized flux against rest-frame velocity.</p>
         <div class="spectra-retry-bar" data-spectra-retry-bar role="alert" hidden>
           <span data-slot="spectra-retry-msg">Unable to refresh sightline spectra.</span>
           <button type="button" class="mini-pill-btn" data-spectra-retry>Retry</button>
@@ -3894,7 +4030,8 @@ export class SpectraPane {
             <span class="spectra-xcorr-popover-title" data-slot="xcorr-pop-title">ξ(Δv) OVI vs HI</span>
             <span class="spectra-xcorr-status" data-slot="xcorr-pop-status">Aligned</span>
           </div>
-          <canvas class="spectra-xcorr-canvas" data-slot="xcorr-canvas" width="524" height="196"></canvas>
+          <canvas class="spectra-xcorr-canvas" data-slot="xcorr-canvas" width="524" height="196" role="img" aria-label="Velocity cross-correlation sparkline" aria-describedby="cgs-spectra-xcorr-summary"></canvas>
+          <p id="cgs-spectra-xcorr-summary" class="sr-only">Cross-correlation function ξ(Δv) showing velocity alignment between ion absorption profiles.</p>
           <div class="spectra-xcorr-popover-meta" data-slot="xcorr-pop-meta"></div>
         </div>
         <div class="glass-pill spectra-hover-readout mono" data-slot="hover-readout"></div>
@@ -4459,7 +4596,7 @@ export class SpectraPane {
     const scale: ScaleId = st.activeObject?.scale ?? 'CGM';
     const baseCond = EMISSION_SCALE_CONDITIONS[scale] ?? EMISSION_SCALE_CONDITIONS.CGM;
     const redshift = resolveEmissionRedshift(st.activeObject?.redshift, getObservatoryState().zObs);
-    const cond: EmissionScaleConditions = { ...baseCond, redshift };
+    const cond: EmissionScaleConditions = { ...baseCond, redshift, model: st.cloudyModel };
     const cached = cloudyEmissivitiesCache.get(getEmissionConditionsCacheKey(cond)) ?? null;
 
     this.renderEmissionSbStrip(cond, cached);
@@ -4548,8 +4685,13 @@ export class SpectraPane {
     this.syncFinderControlsUi();
     this.recomputeSightlineFinder();
     void this.ensureFinderCatalogLoaded();
-    requestAnimationFrame(() => {
-      if (this.sightlineFinderOpen) {
+    if (this.sightlineFinderRafId !== null) {
+      cancelAnimationFrame(this.sightlineFinderRafId);
+      this.sightlineFinderRafId = null;
+    }
+    this.sightlineFinderRafId = requestAnimationFrame(() => {
+      this.sightlineFinderRafId = null;
+      if (!this.destroyed && this.sightlineFinderOpen) {
         this.sightlineFinderPopover.focus({ preventScroll: true });
       }
     });
@@ -5377,14 +5519,14 @@ export class SpectraPane {
     const wasHidden = this.inspectorEl.hidden;
     if (this.viewMode === 'analysis' || !this.selectedIonId) {
       this.inspectorEl.hidden = true;
-      if (!wasHidden) requestAnimationFrame(() => this.resize());
+      if (!wasHidden) this.scheduleResize();
       return;
     }
     const visible = this.getVisibleSpectra();
     const spec = visible.find((s) => s.ionId === this.selectedIonId);
     if (!spec) {
       this.inspectorEl.hidden = true;
-      if (!wasHidden) requestAnimationFrame(() => this.resize());
+      if (!wasHidden) this.scheduleResize();
       return;
     }
 
@@ -5550,7 +5692,7 @@ export class SpectraPane {
     });
 
     if (wasHidden) {
-      requestAnimationFrame(() => this.resize());
+      this.scheduleResize();
     }
   }
 
@@ -5832,14 +5974,22 @@ export class SpectraPane {
       void this.copyCaliperLatexTable();
     });
 
-    const viewTablistEl = this.el.querySelector<HTMLElement>('[data-slot="spectra-view-tablist"]');
+    this.viewTablistEl = this.el.querySelector<HTMLElement>('[data-slot="spectra-view-tablist"]');
     const syncViewSwipePill = () => {
-      const activeViewBtn = viewTablistEl?.querySelector<HTMLButtonElement>(`[data-view="${this.viewMode}"]`);
-      syncSwipePillIndicator(viewTablistEl, activeViewBtn);
+      if (this.destroyed) return;
+      const activeViewBtn = this.viewTablistEl?.querySelector<HTMLButtonElement>(`[data-view="${this.viewMode}"]`);
+      syncSwipePillIndicator(this.viewTablistEl, activeViewBtn);
     };
-    bindRovingTablist(viewTablistEl, '[data-view]');
+    bindRovingTablist(this.viewTablistEl, '[data-view]');
     if (typeof requestAnimationFrame === 'function') {
-      requestAnimationFrame(syncViewSwipePill);
+      if (this.viewSwipePillRafId !== null) {
+        cancelAnimationFrame(this.viewSwipePillRafId);
+        this.viewSwipePillRafId = null;
+      }
+      this.viewSwipePillRafId = requestAnimationFrame(() => {
+        this.viewSwipePillRafId = null;
+        syncViewSwipePill();
+      });
     } else {
       syncViewSwipePill();
     }
@@ -6724,6 +6874,7 @@ export class SpectraPane {
       const firstEntry = res.entries[0] ?? null;
       if (firstEntry) {
         this.activeHosted = this.buildLocalSurveyHostedMeta(firstEntry, 0);
+        this.flushPendingHostedSelection(obj.id);
       }
 
       window.dispatchEvent(
@@ -7066,11 +7217,25 @@ export class SpectraPane {
   private fitInputFor(spec: IonSpectrum, st: StudioState): FitInput {
     const c = st.spectraControls;
     const bypass = settingsStore.get().lsfMode === 'none';
-    // Only server rays are degraded with the tabulated COS LSF (hosted rays use the Gaussian R).
+    // Only server rays are degraded with the tabulated COS LSF (hosted rays use the Gaussian R),
+    // and only when the line's observed wavelength falls inside the chosen grating's table.
+    const zObs = getObservatoryState().zObs || st.activeObject.redshift || 0;
+    const activeUvLsf = this.castUvLsf(st);
     const cos =
-      !bypass && this.lastSource === 'rust-local' && spec.wavelengthA >= 900 && spec.wavelengthA <= 2150 &&
-      (c.bandFilter === 'ALL' || c.bandFilter === 'UV') ? this.castUvLsf(st) ?? null : null;
-    return { spec, resolvingPower: bypass ? 0 : bandResolvingPower(spec.band, c), lsf: cos, snr: c.snr };
+      !bypass &&
+      this.lastSource === 'rust-local' &&
+      activeUvLsf &&
+      cosTableCovers(activeUvLsf, spec.wavelengthA * (1 + zObs)) &&
+      (c.bandFilter === 'ALL' || c.bandFilter === 'UV')
+        ? activeUvLsf
+        : null;
+    return {
+      spec,
+      resolvingPower: bypass ? 0 : bandResolvingPower(spec.band, c),
+      lsf: cos,
+      snr: c.snr,
+      redshift: zObs,
+    };
   }
 
   /** Match fits to the shown spectra; queue the missing ones and flush the whole queue after 200 ms. */
@@ -7192,9 +7357,11 @@ export class SpectraPane {
   }
 
   private scheduleCast(): void {
+    if (this.destroyed) return;
     if (this.pendingFrame) cancelAnimationFrame(this.pendingFrame);
     this.pendingFrame = requestAnimationFrame(() => {
       this.pendingFrame = 0;
+      if (this.destroyed) return;
       void this.castRay();
     });
   }
@@ -7480,6 +7647,7 @@ export class SpectraPane {
         rayEndpoints,
         model: this.getSelectedCloudyModel(),
         bypassLsf: settingsStore.get().lsfMode === 'none',
+        zObs: getObservatoryState().zObs || st.activeObject.redshift || 0,
         signal: ctrl.signal,
       });
       if (ctrl.signal.aborted) return;
@@ -7531,6 +7699,9 @@ export class SpectraPane {
         this.recomputeSightlineFinder();
       } else if (this.sightlineFinderOpen) {
         this.renderSightlineFinderRows();
+      }
+      if (this.activeHosted && this.activeHosted.entryIds.length > 0) {
+        this.flushPendingHostedSelection(st.activeObject.id);
       }
       this.lastLosProfile =
         res.source === 'rust-local' && Array.isArray(res.losProfile) && res.losProfile.length > 0
@@ -7710,6 +7881,7 @@ export class SpectraPane {
   }
 
   resize(): void {
+    if (this.destroyed) return;
     if (this.viewMode === 'analysis') {
       this.analysisView?.resize();
       return;
@@ -8581,6 +8753,15 @@ export class SpectraPane {
       cancelAnimationFrame(this.analysisResizeRafId);
       this.analysisResizeRafId = null;
     }
+    if (this.viewSwipePillRafId !== null) {
+      cancelAnimationFrame(this.viewSwipePillRafId);
+      this.viewSwipePillRafId = null;
+    }
+    if (this.sightlineFinderRafId !== null) {
+      cancelAnimationFrame(this.sightlineFinderRafId);
+      this.sightlineFinderRafId = null;
+    }
+    disconnectSwipePillIndicator(this.viewTablistEl);
     this.abortCtrl?.abort();
     this.abortCtrl = null;
     this.localSurveyAbort?.abort();

@@ -30,8 +30,71 @@ use cgs_core::{
 };
 use cgs_core::sph_deposit::Deposition;
 use serde::{Deserialize, Serialize};
-use std::sync::{atomic::Ordering, Arc, OnceLock};
+use std::sync::{
+    atomic::{AtomicU64, Ordering},
+    Arc, OnceLock,
+};
 use std::time::Instant;
+
+/// Maximum concurrent blocking Voronoi super-resolution workers per server instance.
+pub(crate) const MAX_CONCURRENT_SUPERRES_RENDERS: usize = 4;
+
+/// RAII cancellation guard attached to `local_viz_superres_handler`: if Hyper/Axum drops the
+/// handler future on client disconnect, bumps the stream cancellation token past `seq`
+/// (without clobbering any newer request already in flight) so the blocking/Rayon worker aborts.
+struct CancelSuperresOnDrop {
+    token: Arc<AtomicU64>,
+    seq: u64,
+    armed: bool,
+}
+
+impl CancelSuperresOnDrop {
+    fn new(token: Arc<AtomicU64>, seq: u64) -> Self {
+        Self {
+            token,
+            seq,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for CancelSuperresOnDrop {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.token.compare_exchange(
+                self.seq,
+                self.seq.saturating_add(1),
+                Ordering::SeqCst,
+                Ordering::Relaxed,
+            );
+        }
+    }
+}
+
+/// Test-only one-shot synchronization gate allowing client-abort tests to pause the blocking
+/// superres worker before `render_voronoi_frame`, drop the handler future deterministically,
+/// and assert the worker aborts without running the frame render.
+#[cfg(test)]
+pub(crate) struct SuperresTestGate {
+    pub entered_before_render: Arc<tokio::sync::Notify>,
+    pub release_rx: std::sync::Mutex<Option<std::sync::mpsc::Receiver<()>>>,
+    pub worker_done: Arc<tokio::sync::Notify>,
+    pub render_reached: Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(test)]
+struct SuperresNotifyOnDrop(Arc<tokio::sync::Notify>);
+
+#[cfg(test)]
+impl Drop for SuperresNotifyOnDrop {
+    fn drop(&mut self) {
+        self.0.notify_one();
+    }
+}
 
 #[derive(Debug, Deserialize)]
 pub struct VolumeApiRequest {
@@ -252,13 +315,36 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
             .into_response();
     };
 
+    let stretch_mode = req
+        .stretch
+        .as_deref()
+        .and_then(StretchMode::from_name)
+        .unwrap_or(StretchMode::Manifest);
+    let requested_res = req.resolution.clamp(16, 256);
+
     // Optional remote HF volume fetch when explicitly requested.
-    // Hosted HF cubes use fast deposition and are precomputed with CLOUDY c17.03 / FG11,
-    // so only serve them when the requested model matches (or for non-ion fields).
+    // Hosted HF cubes are precomputed LE f32 cubes with fast deposition, manifest stretch,
+    // default full-box halo-centered geometry (center [0,0,0], default half_width/box_size/redshift),
+    // and CLOUDY c17.03 / FG11 for ion fields. Bypassing any of these parameters falls back to local voxelization.
     let hosted_cube_matches_model =
         !matches!(field, VolumeField::Ion(_)) || model == IonizationModel::Cloudy17Fg11;
-    if req.remote_hf.unwrap_or(false) && deposition == Deposition::Fast && hosted_cube_matches_model {
-        if let Some(oid) = req.object_id.as_deref().filter(|s| !s.trim().is_empty()) {
+    let is_default_geometry = req.center_kpc.iter().all(|v| v.abs() <= 1e-9)
+        && req.half_width_kpc.is_none()
+        && req.box_size.is_none()
+        && req.redshift.is_none();
+    if req.remote_hf.unwrap_or(false)
+        && deposition == Deposition::Fast
+        && hosted_cube_matches_model
+        && encoding == "f32"
+        && stretch_mode == StretchMode::Manifest
+        && is_default_geometry
+    {
+        if let Some(oid) = req
+            .object_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.contains('/') && !s.contains('\\') && !s.contains(".."))
+        {
             let rel = format!("volumes/{oid}_{}.bin", req.field);
             if let Some(bytes) = try_fetch_remote_hf_bytes(
                 &state,
@@ -268,17 +354,92 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
             )
             .await
             {
-                let mut headers = HeaderMap::new();
-                headers.insert(
-                    header::CONTENT_TYPE,
-                    HeaderValue::from_static("application/octet-stream"),
-                );
-                headers.insert("x-cgs-source", HeaderValue::from_static("hf-remote"));
-                headers.insert(
-                    "x-cgs-ionization-model",
-                    HeaderValue::from_static(IonizationModel::Cloudy17Fg11.id()),
-                );
-                return (StatusCode::OK, headers, bytes).into_response();
+                let expected_bytes = requested_res
+                    .checked_mul(requested_res)
+                    .and_then(|n2| n2.checked_mul(requested_res))
+                    .and_then(|n3| n3.checked_mul(4));
+                if expected_bytes == Some(bytes.len()) {
+                    let mut min_val = f32::INFINITY;
+                    let mut max_val = f32::NEG_INFINITY;
+                    for &chunk in bytes.as_chunks::<4>().0 {
+                        let v = f32::from_le_bytes(chunk);
+                        if v.is_finite() {
+                            if v < min_val {
+                                min_val = v;
+                            }
+                            if v > max_val {
+                                max_val = v;
+                            }
+                        }
+                    }
+                    if !min_val.is_finite() || !max_val.is_finite() {
+                        min_val = 0.0;
+                        max_val = 1.0;
+                    }
+                    let inferred_scale = req
+                        .scale
+                        .as_deref()
+                        .map(|s| s.trim().to_ascii_uppercase())
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or_else(|| {
+                            let low = oid.to_ascii_lowercase();
+                            if low.starts_with("ism") {
+                                "ISM".to_string()
+                            } else if low.starts_with("icm") || low.contains("cluster") {
+                                "ICM".to_string()
+                            } else if low.starts_with("igm") || low.contains("web") {
+                                "IGM".to_string()
+                            } else {
+                                "CGM".to_string()
+                            }
+                        });
+                    let box_size_kpc = match inferred_scale.as_str() {
+                        "ISM" => 1.0_f64,
+                        "ICM" => 3600.0_f64,
+                        "IGM" => 25_000.0_f64,
+                        _ => 550.0_f64,
+                    };
+
+                    let mut headers = HeaderMap::new();
+                    headers.insert(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_static("application/octet-stream"),
+                    );
+                    headers.insert("x-cgs-dtype", HeaderValue::from_static("f32"));
+                    headers.insert("x-cgs-stretch", HeaderValue::from_static("manifest"));
+                    headers.insert("x-cgs-deposition", HeaderValue::from_static("fast"));
+                    headers.insert("x-cgs-source", HeaderValue::from_static("hf-remote"));
+                    insert_ionization_headers(&mut headers, IonizationModel::Cloudy17Fg11, "cloudy_table");
+                    let _ = HeaderValue::from_str(&requested_res.to_string())
+                        .map(|v| headers.insert("x-cgs-resolution", v));
+                    let _ = HeaderValue::from_str(&min_val.to_string())
+                        .map(|v| headers.insert("x-cgs-min", v));
+                    let _ = HeaderValue::from_str(&max_val.to_string())
+                        .map(|v| headers.insert("x-cgs-max", v));
+                    let _ = HeaderValue::from_str(&format!("{min_val:.6}"))
+                        .map(|v| headers.insert("x-cgs-z1", v));
+                    let _ = HeaderValue::from_str(&format!("{max_val:.6}"))
+                        .map(|v| headers.insert("x-cgs-z2", v));
+                    let _ = HeaderValue::from_str(field.units())
+                        .map(|v| headers.insert("x-cgs-units", v));
+                    let _ = HeaderValue::from_str(&format!("{box_size_kpc:.6}"))
+                        .map(|v| headers.insert("x-cgs-box-size-kpc", v));
+                    let _ = HeaderValue::from_str(oid)
+                        .map(|v| headers.insert("x-cgs-object-id", v));
+                    if let Some(sc) = req.scale.as_deref().filter(|s| !s.trim().is_empty()) {
+                        let _ = HeaderValue::from_str(sc.trim())
+                            .map(|v| headers.insert("x-cgs-scale", v));
+                    }
+                    if let Some(spec) = field.emission_line_spec() {
+                        let _ = HeaderValue::from_str(spec.id)
+                            .map(|v| headers.insert("x-cgs-line-id", v));
+                        let _ = HeaderValue::from_str(&spec.sb_min.to_string())
+                            .map(|v| headers.insert("x-cgs-sb-min", v));
+                        let _ = HeaderValue::from_str(&spec.sb_max.to_string())
+                            .map(|v| headers.insert("x-cgs-sb-max", v));
+                    }
+                    return (StatusCode::OK, headers, bytes).into_response();
+                }
             }
         }
     }
@@ -308,17 +469,12 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
     let vreq = VolumeRequest {
         center_kpc: req.center_kpc,
         half_width_kpc,
-        resolution: req.resolution.clamp(16, 256),
+        resolution: requested_res,
         field,
         redshift: req.redshift,
         model,
     };
     let hi_source = loaded.snapshot.hi_source();
-    let stretch_mode = req
-        .stretch
-        .as_deref()
-        .and_then(StretchMode::from_name)
-        .unwrap_or(StretchMode::Manifest);
     let counters = state.counters.clone();
 
     let permit = match try_acquire_volume_permit(&state) {
@@ -392,6 +548,11 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
 
     if encoding == "json" {
         let mut headers = HeaderMap::new();
+        let effective_model = if matches!(cube.field, VolumeField::SbLine(_)) {
+            IonizationModel::Cloudy17Fg11
+        } else {
+            model
+        };
         headers.insert(
             "x-cgs-stretch",
             HeaderValue::from_static(stretch_mode.as_str()),
@@ -399,11 +560,19 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
         headers.insert("x-cgs-deposition", HeaderValue::from_static(deposition.name()));
         let _ = HeaderValue::from_str(&format!("{z1:.6}")).map(|v| headers.insert("x-cgs-z1", v));
         let _ = HeaderValue::from_str(&format!("{z2:.6}")).map(|v| headers.insert("x-cgs-z2", v));
-        insert_ionization_headers(&mut headers, model, hi_source);
+        insert_ionization_headers(&mut headers, effective_model, hi_source);
+        if let Some(ref warn) = cube.uvb_warning {
+            let _ = HeaderValue::from_str(warn).map(|v| headers.insert("x-cgs-uvb-warning", v));
+        }
         return (StatusCode::OK, headers, Json(cube)).into_response();
     }
 
     let mut headers = HeaderMap::new();
+    let effective_model = if matches!(cube.field, VolumeField::SbLine(_)) {
+        IonizationModel::Cloudy17Fg11
+    } else {
+        model
+    };
     headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/octet-stream"),
@@ -427,7 +596,10 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
         .map(|v| headers.insert("x-cgs-active-cells", v));
     let _ = HeaderValue::from_str(&source).map(|v| headers.insert("x-cgs-source", v));
     headers.insert("x-cgs-deposition", HeaderValue::from_static(deposition.name()));
-    insert_ionization_headers(&mut headers, model, hi_source);
+    insert_ionization_headers(&mut headers, effective_model, hi_source);
+    if let Some(ref warn) = cube.uvb_warning {
+        let _ = HeaderValue::from_str(warn).map(|v| headers.insert("x-cgs-uvb-warning", v));
+    }
     let _ = HeaderValue::from_str(&format!("{box_size_kpc:.6}"))
         .map(|v| headers.insert("x-cgs-box-size-kpc", v));
     if let Some(oid) = object_id_tag.as_deref().filter(|s| !s.trim().is_empty()) {
@@ -442,6 +614,13 @@ async fn execute_volume_request(state: AppState, req: VolumeApiRequest) -> Respo
             .map(|v| headers.insert("x-cgs-sb-min", v));
         let _ = HeaderValue::from_str(&spec.sb_max.to_string())
             .map(|v| headers.insert("x-cgs-sb-max", v));
+        if encoding != "u8" {
+            let _ = HeaderValue::from_str(&format!(
+                "{}",
+                cgs_core::volume::EMISSIVITY_F32_REF_DEX
+            ))
+            .map(|v| headers.insert("x-cgs-eps-ref", v));
+        }
     }
 
     let dtype = if encoding == "u8" { "u8" } else { "f32" };
@@ -1017,14 +1196,26 @@ async fn execute_multilevel_volume_request(
         model,
     };
     let hi_source = loaded.snapshot.hi_source();
+    let effective_z = req.redshift.unwrap_or(loaded.snapshot.meta.redshift);
+    let effective_ml_model = if matches!(field, VolumeField::SbLine(_)) {
+        IonizationModel::Cloudy17Fg11
+    } else {
+        model
+    };
+    let ml_uvb_warning = if matches!(field, VolumeField::SbLine(_)) {
+        cgs_core::emissivity::sb_line_warning(effective_z, model)
+    } else {
+        None
+    };
     let stretch_mode = req
         .stretch
         .as_deref()
         .and_then(StretchMode::from_name)
         .unwrap_or(StretchMode::Manifest);
-    // `voxelize_multilevel_with_stretch` uses manifest/fixed-log quantization for `StarsGri`,
-    // so report `manifest` rather than echoing an unapplied stretch mode.
-    let effective_stretch = if field == VolumeField::StarsGri {
+    // `voxelize_multilevel_with_stretch` uses manifest/fixed quantization for `StarsGri`
+    // and linear velocity components (`vx`/`vy`/`vz`/`Ksz`), so report `manifest` rather
+    // than echoing an unapplied stretch mode.
+    let effective_stretch = if field == VolumeField::StarsGri || field.is_linear_velocity() {
         StretchMode::Manifest
     } else {
         stretch_mode
@@ -1079,7 +1270,10 @@ async fn execute_multilevel_volume_request(
             HeaderValue::from_str(&format!("{:.6}", mv.lo)).map(|v| headers.insert("x-cgs-z1", v));
         let _ =
             HeaderValue::from_str(&format!("{:.6}", mv.hi)).map(|v| headers.insert("x-cgs-z2", v));
-        insert_ionization_headers(&mut headers, model, hi_source);
+        insert_ionization_headers(&mut headers, effective_ml_model, hi_source);
+        if let Some(ref warn) = ml_uvb_warning {
+            let _ = HeaderValue::from_str(warn).map(|v| headers.insert("x-cgs-uvb-warning", v));
+        }
         return (StatusCode::OK, headers, Json(mv)).into_response();
     }
 
@@ -1120,7 +1314,10 @@ async fn execute_multilevel_volume_request(
     let _ = HeaderValue::from_str(&format!("{:.3}", mv.elapsed_ms))
         .map(|v| headers.insert("x-cgs-elapsed-ms", v));
     let _ = HeaderValue::from_str(&source).map(|v| headers.insert("x-cgs-source", v));
-    insert_ionization_headers(&mut headers, model, hi_source);
+    insert_ionization_headers(&mut headers, effective_ml_model, hi_source);
+    if let Some(ref warn) = ml_uvb_warning {
+        let _ = HeaderValue::from_str(warn).map(|v| headers.insert("x-cgs-uvb-warning", v));
+    }
     let _ = HeaderValue::from_str(&format!("{box_size_kpc:.6}"))
         .map(|v| headers.insert("x-cgs-box-size-kpc", v));
 
@@ -1357,6 +1554,9 @@ pub struct LocalVizSuperresRequest {
     pub suite: Option<String>,
     #[serde(default)]
     pub box_size: Option<f64>,
+    /// Optional client/tab identifier scoping camera-drag cancellation to a single viewer stream.
+    #[serde(default)]
+    pub client_id: Option<String>,
 }
 
 /// Compact JSON response for `POST /api/local-viz/superres` with base64 little-endian `f32` plane.
@@ -1434,14 +1634,66 @@ pub(crate) async fn local_viz_superres_handler(
             .into_response();
     }
 
-    let seq = state.next_superres_seq();
-    let cancel_token = Arc::clone(&state.superres_seq);
+    if req.width == 0 || req.height == 0 || req.stride == 0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "width, height, and stride must all be positive integers (>= 1)"
+            })),
+        )
+            .into_response();
+    }
+    if req.fov_deg <= 0.0 || req.fov_deg >= 180.0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "fov_deg must be in (0, 180)"
+            })),
+        )
+            .into_response();
+    }
+    if req.ortho && req.ortho_half_height_kpc <= 0.0 {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "ortho_half_height_kpc must be positive when ortho is true"
+            })),
+        )
+            .into_response();
+    }
+    if req.depth_start_frac < 0.0
+        || req.depth_start_frac > 1.0
+        || req.depth_end_frac < 0.0
+        || req.depth_end_frac > 1.0
+        || req.depth_end_frac < req.depth_start_frac
+    {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "depth_start_frac and depth_end_frac must satisfy 0.0 <= depth_start_frac <= depth_end_frac <= 1.0"
+            })),
+        )
+            .into_response();
+    }
+    if let Some(h) = req.half_extent_kpc {
+        if !h.is_finite() || h <= 0.0 {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": "half_extent_kpc must be a finite positive number when provided"
+                })),
+            )
+                .into_response();
+        }
+    }
 
-    let has_object_id = req
+    let trimmed_object_id = req
         .object_id
         .as_deref()
         .map(str::trim)
-        .is_some_and(|s| !s.is_empty());
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let has_object_id = trimmed_object_id.is_some();
 
     let loaded = if req.demo_voronoi {
         match tokio::task::spawn_blocking(demo_voronoi_benchmark_snapshot).await {
@@ -1459,7 +1711,7 @@ pub(crate) async fn local_viz_superres_handler(
     } else if has_object_id {
         match resolve_snapshot_for_request(
             &state,
-            req.object_id,
+            trimmed_object_id.clone(),
             req.scale,
             req.suite,
             req.box_size,
@@ -1484,9 +1736,9 @@ pub(crate) async fn local_viz_superres_handler(
     let width = req.width.clamp(1, 2048);
     let height = req.height.clamp(1, 2048);
     let stride = req.stride.clamp(1, 16);
-    let depth_start = req.depth_start_frac.clamp(0.0, 1.0);
-    let depth_end = req.depth_end_frac.clamp(depth_start, 1.0);
-    let half_extent = req.half_extent_kpc.filter(|h| h.is_finite() && *h > 0.0);
+    let depth_start = req.depth_start_frac;
+    let depth_end = req.depth_end_frac;
+    let half_extent = req.half_extent_kpc;
 
     let cam = VoronoiCamera {
         eye_kpc: req.eye_kpc,
@@ -1502,6 +1754,45 @@ pub(crate) async fn local_viz_superres_handler(
         field: voronoi_field,
     };
 
+    // Allocate sequence & per-stream cancellation token ONLY after request validation and
+    // snapshot resolution succeed so 400/412/bad-object_id errors never cancel active renders.
+    let client_scope = req
+        .client_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            req_headers
+                .get("x-cgs-client-id")
+                .and_then(|v| v.to_str().ok())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or("default");
+    let target_scope = if req.demo_voronoi {
+        "demo".to_string()
+    } else if let Some(ref oid) = trimmed_object_id {
+        format!("obj:{oid}")
+    } else {
+        "local".to_string()
+    };
+    let stream_key = format!("{client_scope}:{target_scope}");
+    let seq = state.next_superres_seq();
+    let cancel_token = state.superres_stream_token(&stream_key);
+    cancel_token.fetch_max(seq, Ordering::SeqCst);
+    let mut drop_guard = CancelSuperresOnDrop::new(Arc::clone(&cancel_token), seq);
+
+    let Ok(render_permit) = Arc::clone(&state.superres_render_sem).acquire_owned().await else {
+        drop_guard.disarm();
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "error": "Voronoi super-resolution worker pool unavailable"
+            })),
+        )
+            .into_response();
+    };
+
     let is_demo_origin = req.demo_voronoi
         && half_extent.is_none()
         && cam.target_kpc[0].abs() < 1e-6
@@ -1514,8 +1805,18 @@ pub(crate) async fn local_viz_superres_handler(
         None
     };
     let index_cache = Arc::clone(&state.voronoi_index_cache);
+    let snapshot_version_ref = Arc::clone(&state.snapshot_version);
     let cancel_for_worker = Arc::clone(&cancel_token);
+    #[cfg(test)]
+    let test_gate = state.superres_test_gate.lock().ok().and_then(|mut g| g.take());
+
     let render_res = tokio::task::spawn_blocking(move || {
+        let _permit = render_permit;
+        #[cfg(test)]
+        let _gate_done = test_gate
+            .as_ref()
+            .map(|g| SuperresNotifyOnDrop(Arc::clone(&g.worker_done)));
+
         if cancel_for_worker.load(Ordering::Relaxed) > seq {
             return None;
         }
@@ -1543,19 +1844,31 @@ pub(crate) async fn local_viz_superres_handler(
             None
         };
         let built_idx: Option<Arc<LocalVoronoiIndex>> = if cached_idx.is_none() {
-            let idx = Arc::new(LocalVoronoiIndex::build(
+            let idx = Arc::new(LocalVoronoiIndex::build_cancellable(
                 &loaded.snapshot,
                 cam.target_kpc,
                 half_extent,
-            ));
+                Some(&cancel_for_worker),
+                seq,
+            )?);
             if let Some(ver) = snap_ver {
                 if let Ok(mut guard) = index_cache.write() {
-                    *guard = Some(CachedVoronoiIndex {
-                        snapshot_version: ver,
-                        target_kpc: cam.target_kpc,
-                        half_extent_kpc: half_extent,
-                        index: Arc::clone(&idx),
-                    });
+                    if cancel_for_worker.load(Ordering::Relaxed) > seq {
+                        return None;
+                    }
+                    let same_ver = snapshot_version_ref.load(Ordering::SeqCst) == ver;
+                    let newer_already_cached = guard
+                        .as_ref()
+                        .is_some_and(|e| e.snapshot_version == ver && e.seq >= seq);
+                    if same_ver && !newer_already_cached {
+                        *guard = Some(CachedVoronoiIndex {
+                            snapshot_version: ver,
+                            seq,
+                            target_kpc: cam.target_kpc,
+                            half_extent_kpc: half_extent,
+                            index: Arc::clone(&idx),
+                        });
+                    }
                 }
             }
             Some(idx)
@@ -1563,8 +1876,21 @@ pub(crate) async fn local_viz_superres_handler(
             None
         };
         let local_index: &LocalVoronoiIndex = cached_idx.as_deref().or(built_idx.as_deref())?;
+        #[cfg(test)]
+        if let Some(ref gate) = test_gate {
+            gate.entered_before_render.notify_one();
+            if let Ok(mut rx_slot) = gate.release_rx.lock() {
+                if let Some(rx) = rx_slot.take() {
+                    let _ = rx.recv();
+                }
+            }
+        }
         if cancel_for_worker.load(Ordering::Relaxed) > seq {
             return None;
+        }
+        #[cfg(test)]
+        if let Some(ref gate) = test_gate {
+            gate.render_reached.store(true, Ordering::SeqCst);
         }
         let frame = render_voronoi_frame(
             local_index,
@@ -1620,6 +1946,7 @@ pub(crate) async fn local_viz_superres_handler(
     })
     .await;
 
+    drop_guard.disarm();
     match render_res {
         Ok(Some((payload, raw_bytes))) => {
             let mut headers = HeaderMap::new();
@@ -2307,5 +2634,134 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resp_ok.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn remote_hf_shortcut_respects_encoding_geometry_resolution_and_emits_headers() {
+        let dir = crate::test_temp::TestTempDir::new("cgs-r13-remote-hf");
+        let state = AppState::new("ui/dist", dir.path());
+
+        // Pre-populate cached remote HF volume cube (16^3 LE f32) for cgm-488530/nH
+        let cache_path = state
+            .cache
+            .safe_path(cgs_core::atlas::AtlasScale::Cgm, "volumes/cgm-488530_nH.bin")
+            .expect("safe_path for volumes/cgm-488530_nH.bin");
+        std::fs::create_dir_all(cache_path.parent().unwrap()).unwrap();
+        let n = 16usize;
+        let count = n * n * n;
+        let mut raw_bytes = Vec::with_capacity(count * 4);
+        for i in 0..count {
+            let val = -5.5_f32 + (i as f32 / (count - 1) as f32) * 4.5_f32;
+            raw_bytes.extend_from_slice(&val.to_le_bytes());
+        }
+        std::fs::write(&cache_path, &raw_bytes).unwrap();
+
+        let app = build_router(state);
+
+        // 1. Default geometry + f32 + resolution=16 + remote_hf=true serves cached bytes with full x-cgs-* headers
+        let resp_hit = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/volume")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "object_id": "cgm-488530",
+                            "scale": "CGM",
+                            "field": "nH",
+                            "resolution": 16,
+                            "encoding": "f32",
+                            "remote_hf": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_hit.status(), StatusCode::OK);
+        assert_eq!(
+            resp_hit.headers().get("x-cgs-source").and_then(|v| v.to_str().ok()),
+            Some("hf-remote")
+        );
+        assert_eq!(
+            resp_hit.headers().get("x-cgs-dtype").and_then(|v| v.to_str().ok()),
+            Some("f32")
+        );
+        assert_eq!(
+            resp_hit.headers().get("x-cgs-resolution").and_then(|v| v.to_str().ok()),
+            Some("16")
+        );
+        assert!(resp_hit.headers().get("x-cgs-min").is_some());
+        assert!(resp_hit.headers().get("x-cgs-max").is_some());
+        assert!(resp_hit.headers().get("x-cgs-box-size-kpc").is_some());
+        let hit_bytes = resp_hit.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(hit_bytes.as_ref(), raw_bytes.as_slice());
+
+        // 2. encoding: "json" must NOT return raw binary bytes
+        let resp_json = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/volume")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(
+                        serde_json::json!({
+                            "object_id": "cgm-488530",
+                            "scale": "CGM",
+                            "field": "nH",
+                            "resolution": 16,
+                            "encoding": "json",
+                            "remote_hf": true
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_json.status(), StatusCode::OK);
+        assert_ne!(
+            resp_json.headers().get("x-cgs-source").and_then(|v| v.to_str().ok()),
+            Some("hf-remote")
+        );
+        let ct = resp_json
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        assert!(ct.contains("application/json"), "expected json content-type, got {ct}");
+
+        // 3. Non-default geometry, resolution, redshift, stretch, or u8 encoding bypasses hf-remote shortcut
+        for payload in [
+            serde_json::json!({"object_id":"cgm-488530","scale":"CGM","field":"nH","resolution":16,"encoding":"u8","remote_hf":true}),
+            serde_json::json!({"object_id":"cgm-488530","scale":"CGM","field":"nH","resolution":16,"center_kpc":[10.0,0.0,0.0],"remote_hf":true}),
+            serde_json::json!({"object_id":"cgm-488530","scale":"CGM","field":"nH","resolution":16,"half_width_kpc":50.0,"remote_hf":true}),
+            serde_json::json!({"object_id":"cgm-488530","scale":"CGM","field":"nH","resolution":16,"redshift":0.5,"remote_hf":true}),
+            serde_json::json!({"object_id":"cgm-488530","scale":"CGM","field":"nH","resolution":32,"remote_hf":true}),
+            serde_json::json!({"object_id":"cgm-488530","scale":"CGM","field":"nH","resolution":16,"stretch":"zscale","remote_hf":true}),
+        ] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/volume")
+                        .header(header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(payload.to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "payload={payload}");
+            assert_ne!(
+                resp.headers().get("x-cgs-source").and_then(|v| v.to_str().ok()),
+                Some("hf-remote"),
+                "remote_hf shortcut must not trigger for {payload}"
+            );
+        }
     }
 }

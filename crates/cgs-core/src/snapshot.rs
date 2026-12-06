@@ -12,7 +12,7 @@ use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs::File;
-use std::io::{BufReader, Read, Write};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
@@ -89,10 +89,14 @@ pub enum SimFormat {
     Enzo,
     /// Any other code read through yt by the bridge (FLASH, Gadget binary, AMReX, Tipsy, ...).
     YtGeneric,
+    /// 3D FITS data cube (observational/synthetic grid cube, never eEOS-clamped).
+    FitsCube,
+    /// SWIFT cosmological / idealized SPH snapshot (EAGLE/COLIBRE/FLAMINGO).
+    Swift,
 }
 
 impl SimFormat {
-    fn from_code_id(id: u32) -> Self {
+    pub fn from_code_id(id: u32) -> Self {
         match id {
             0 => Self::ArepoTng,
             1 => Self::Gadget4,
@@ -105,6 +109,8 @@ impl SimFormat {
             8 => Self::NumpyNpz,
             10 => Self::Enzo,
             11 => Self::YtGeneric,
+            12 => Self::FitsCube,
+            13 => Self::Swift,
             _ => Self::Synthetic,
         }
     }
@@ -123,6 +129,8 @@ impl SimFormat {
             Self::Synthetic => 9,
             Self::Enzo => 10,
             Self::YtGeneric => 11,
+            Self::FitsCube => 12,
+            Self::Swift => 13,
         }
     }
 
@@ -143,11 +151,12 @@ impl SimFormat {
             | Self::Gadget4
             | Self::Simba
             | Self::Eagle
+            | Self::Swift
             | Self::CgsBinary
             | Self::NumpyNpz
             | Self::Synthetic => true,
-            // yt-read data carries no SFR, and the code may not use an eEOS: never clamp.
-            Self::AthenaPP | Self::Ramses | Self::Enzo | Self::YtGeneric => false,
+            // yt-read data and FITS cubes carry no eEOS: never clamp.
+            Self::AthenaPP | Self::Ramses | Self::Enzo | Self::YtGeneric | Self::FitsCube => false,
             Self::GizmoFire => false,
         }
     }
@@ -171,7 +180,10 @@ impl SimFormat {
     ///   in metal-rich gas (e.g. `~0.024 cm^-3` at `Z = 1.5 Z_sun`).
     pub fn eeos_sf_nh_floor_cm3(self, metallicity_zsun: f64) -> f64 {
         let base = EEOS_SF_NH_FLOOR_CM3 as f64;
-        if matches!(self, Self::Eagle) && metallicity_zsun.is_finite() && metallicity_zsun > 0.0 {
+        if matches!(self, Self::Eagle | Self::Swift)
+            && metallicity_zsun.is_finite()
+            && metallicity_zsun > 0.0
+        {
             let z_mass_frac = (metallicity_zsun * Z_SOLAR_MASS_FRAC).max(1.0e-6);
             let eagle_thresh = (0.1 * (z_mass_frac / 0.002).powf(-0.64)).min(10.0);
             (0.85 * eagle_thresh).clamp(1.0e-3, base)
@@ -425,6 +437,23 @@ pub fn neutral_hydrogen_fraction(x_hi: f64, nh_cm3: f64, temp_k: f64, z_zsun: f6
         redshift.max(0.0),
     )
     .clamp(0.0, 1.0)
+}
+
+/// Lightweight metadata extracted from a `CGS1` v1–v4 header (and optional star/BH/cosmology
+/// offsets via `Seek`) without allocating or reading bulk particle arrays.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cgs1HeaderSummary {
+    pub version: u32,
+    pub num_cells: u64,
+    pub redshift: f64,
+    pub box_size_kpc: f64,
+    pub center_kpc: [f64; 3],
+    pub rvir_kpc: f64,
+    pub format: SimFormat,
+    pub flags: u32,
+    pub num_stars: u64,
+    pub num_bh: u64,
+    pub cosmology: Option<crate::cosmology::FlatLcdmCosmology>,
 }
 
 /// Optional SoA per-cell elemental mass fractions `[C, N, O, Ne, Mg, Si, Fe]` (CGS1 v4).
@@ -988,7 +1017,7 @@ impl GasSnapshot {
     #[inline]
     fn electron_density_from_neutral_fraction(&self, i: usize, x_hi: f64) -> f64 {
         let nh = (self.nh_cm3[i] as f64).max(0.0);
-        nh * (1.0 - x_hi).max(1.0e-4) * 1.16
+        nh * (1.0 - x_hi).max(1.0e-4) * crate::profiles::NE_OVER_NH_IONIZED
     }
 
     /// Physical magnetic field vector `[Bx, By, Bz]` [uG] for cell `i` (`[0, 0, 0]` if absent).
@@ -1533,26 +1562,6 @@ impl GasSnapshot {
 
         let mut sanitized_counts = BTreeMap::<String, usize>::new();
 
-        let read_vec_raw = |reader: &mut R, n: usize| -> Result<Vec<f32>, SnapshotError> {
-            let _total_bytes = n.checked_mul(4).ok_or_else(|| {
-                SnapshotError::InvalidFormat(format!("CGS1 vector length overflow: {n}"))
-            })?;
-            const CHUNK_ELEMS: usize = 16_384; // 64 KiB
-            let mut out = Vec::with_capacity(n.min(65_536));
-            let mut buf = vec![0u8; n.min(CHUNK_ELEMS) * 4];
-            let mut remaining = n;
-            while remaining > 0 {
-                let take = remaining.min(CHUNK_ELEMS);
-                let byte_len = take * 4;
-                reader.read_exact(&mut buf[..byte_len])?;
-                for chunk in buf[..byte_len].as_chunks::<4>().0 {
-                    out.push(f32::from_le_bytes(*chunk));
-                }
-                remaining -= take;
-            }
-            Ok(out)
-        };
-
         // Fused decode + sanitize in 64 KiB L1-resident chunks, eliminating a second full-RAM
         // pass over all particle arrays while recording per-field replacement counts in `meta`.
         let mut read_vec = |reader: &mut R,
@@ -1627,15 +1636,15 @@ impl GasSnapshot {
         let element_abundances =
             if version >= 4 && (flags & CGS1_FLAG_ELEMENT_ABUNDANCES != 0) {
                 Some(ElementAbundances {
-                    c_frac: read_vec_raw(&mut r, num_cells)?,
-                    n_frac: read_vec_raw(&mut r, num_cells)?,
-                    o_frac: read_vec_raw(&mut r, num_cells)?,
-                    ne_frac: read_vec_raw(&mut r, num_cells)?,
-                    mg_frac: read_vec_raw(&mut r, num_cells)?,
-                    si_frac: read_vec_raw(&mut r, num_cells)?,
-                    fe_frac: read_vec_raw(&mut r, num_cells)?,
+                    c_frac: read_vec(&mut r, num_cells, "element_abundances.c_frac", Unit)?,
+                    n_frac: read_vec(&mut r, num_cells, "element_abundances.n_frac", Unit)?,
+                    o_frac: read_vec(&mut r, num_cells, "element_abundances.o_frac", Unit)?,
+                    ne_frac: read_vec(&mut r, num_cells, "element_abundances.ne_frac", Unit)?,
+                    mg_frac: read_vec(&mut r, num_cells, "element_abundances.mg_frac", Unit)?,
+                    si_frac: read_vec(&mut r, num_cells, "element_abundances.si_frac", Unit)?,
+                    fe_frac: read_vec(&mut r, num_cells, "element_abundances.fe_frac", Unit)?,
                     h_frac: if flags & CGS1_FLAG_H_MASS_FRACTION != 0 {
-                        read_vec_raw(&mut r, num_cells)?
+                        read_vec(&mut r, num_cells, "element_abundances.h_frac", Unit)?
                     } else {
                         Vec::new()
                     },
@@ -1765,15 +1774,7 @@ impl GasSnapshot {
             let h0 = r.read_f64::<LittleEndian>()?;
             let om = r.read_f64::<LittleEndian>()?;
             let ol = r.read_f64::<LittleEndian>()?;
-            if h0.is_finite() && h0 > 0.0 && om.is_finite() && ol.is_finite() {
-                Some(crate::cosmology::FlatLcdmCosmology {
-                    h0_kms_mpc: h0,
-                    omega_m: om,
-                    omega_l: ol,
-                })
-            } else {
-                None
-            }
+            crate::cosmology::FlatLcdmCosmology::from_h0_om_ol(h0, om, ol)
         } else {
             None
         };
@@ -1918,6 +1919,18 @@ impl GasSnapshot {
                 ),
             ]);
         }
+        if let Some(el) = &mut self.element_abundances {
+            jobs.extend([
+                ("element_abundances.c_frac", &mut el.c_frac[..], Unit),
+                ("element_abundances.n_frac", &mut el.n_frac, Unit),
+                ("element_abundances.o_frac", &mut el.o_frac, Unit),
+                ("element_abundances.ne_frac", &mut el.ne_frac, Unit),
+                ("element_abundances.mg_frac", &mut el.mg_frac, Unit),
+                ("element_abundances.si_frac", &mut el.si_frac, Unit),
+                ("element_abundances.fe_frac", &mut el.fe_frac, Unit),
+                ("element_abundances.h_frac", &mut el.h_frac, Unit),
+            ]);
+        }
         let counts: Vec<(&'static str, usize)> = jobs
             .into_par_iter()
             .filter_map(|(name, slice, rule)| {
@@ -1932,6 +1945,157 @@ impl GasSnapshot {
                 .entry(name.to_string())
                 .or_insert(0) += count;
         }
+    }
+
+    /// Read only header + seek-indexed star/BH/cosmology counts from a `CGS1` v1–v4 file
+    /// without allocating or decoding bulk particle arrays.
+    pub fn inspect_cgs1_header(path: &Path) -> Result<Cgs1HeaderSummary, SnapshotError> {
+        let file = File::open(path)?;
+        let mut r = BufReader::new(file);
+        let mut magic = [0u8; 4];
+        r.read_exact(&mut magic)?;
+        if &magic != CGS1_MAGIC {
+            return Err(SnapshotError::InvalidFormat(format!(
+                "expected magic CGS1, got {:?}",
+                magic
+            )));
+        }
+        let version = r.read_u32::<LittleEndian>()?;
+        if !(1..=4).contains(&version) {
+            return Err(SnapshotError::InvalidFormat(format!(
+                "unsupported CGS1 version {version}"
+            )));
+        }
+        let num_cells = r.read_u64::<LittleEndian>()?;
+        if num_cells > MAX_CGS1_CELLS as u64 {
+            return Err(SnapshotError::InvalidFormat(format!(
+                "CGS1 num_cells {num_cells} exceeds maximum allowed ({MAX_CGS1_CELLS})"
+            )));
+        }
+        let redshift = r.read_f64::<LittleEndian>()?;
+        let box_size_kpc = r.read_f64::<LittleEndian>()?;
+        let cx = r.read_f64::<LittleEndian>()?;
+        let cy = r.read_f64::<LittleEndian>()?;
+        let cz = r.read_f64::<LittleEndian>()?;
+        let rvir_kpc = r.read_f64::<LittleEndian>()?;
+        if !redshift.is_finite()
+            || !box_size_kpc.is_finite()
+            || !cx.is_finite()
+            || !cy.is_finite()
+            || !cz.is_finite()
+            || !rvir_kpc.is_finite()
+        {
+            return Err(SnapshotError::InvalidFormat(
+                "CGS1 header contains non-finite f64 field".to_string(),
+            ));
+        }
+        let code_id = r.read_u32::<LittleEndian>()?;
+        let flags = if version >= 3 {
+            r.read_u32::<LittleEndian>()?
+        } else {
+            0u32
+        };
+
+        let mut num_stars = 0u64;
+        let mut num_bh = 0u64;
+        let mut cosmology = None;
+
+        if version >= 2 {
+            let mut gas_arrays = 12u64;
+            if version >= 3 {
+                if flags & CGS1_FLAG_BFIELD != 0 {
+                    gas_arrays += 3;
+                }
+                if flags & CGS1_FLAG_NE != 0 {
+                    gas_arrays += 1;
+                }
+                if flags & CGS1_FLAG_SFR != 0 {
+                    gas_arrays += 1;
+                }
+                if flags & CGS1_FLAG_DUST != 0 {
+                    gas_arrays += 1;
+                }
+                if version >= 4 && (flags & CGS1_FLAG_ELEMENT_ABUNDANCES != 0) {
+                    gas_arrays += 7;
+                    if flags & CGS1_FLAG_H_MASS_FRACTION != 0 {
+                        gas_arrays += 1;
+                    }
+                }
+            }
+            let skip_gas_and_basis = num_cells
+                .checked_mul(gas_arrays * 4)
+                .and_then(|b| b.checked_add(9 * 8))
+                .and_then(|b| i64::try_from(b).ok())
+                .ok_or_else(|| {
+                    SnapshotError::InvalidFormat("CGS1 gas payload offset overflow".to_string())
+                })?;
+            r.seek(SeekFrom::Current(skip_gas_and_basis))?;
+
+            num_stars = r.read_u64::<LittleEndian>()?;
+            if num_stars > MAX_CGS1_STARS as u64 {
+                return Err(SnapshotError::InvalidFormat(format!(
+                    "CGS1 num_stars {num_stars} exceeds maximum allowed ({MAX_CGS1_STARS})"
+                )));
+            }
+
+            let need_bh = version >= 3 && (flags & CGS1_FLAG_BLACK_HOLES != 0);
+            let need_cosmo = version >= 4 && (flags & CGS1_FLAG_COSMOLOGY != 0);
+            if need_bh || need_cosmo {
+                let star_arrays = if version >= 3 && (flags & CGS1_FLAG_STAR_KINEMATICS != 0) {
+                    13u64
+                } else {
+                    7u64
+                };
+                let skip_stars = num_stars
+                    .checked_mul(star_arrays * 4)
+                    .and_then(|b| i64::try_from(b).ok())
+                    .ok_or_else(|| {
+                        SnapshotError::InvalidFormat("CGS1 star payload offset overflow".to_string())
+                    })?;
+                if skip_stars > 0 {
+                    r.seek(SeekFrom::Current(skip_stars))?;
+                }
+                if need_bh {
+                    num_bh = r.read_u64::<LittleEndian>()?;
+                    if num_bh > MAX_CGS1_BHS as u64 {
+                        return Err(SnapshotError::InvalidFormat(format!(
+                            "CGS1 num_bh {num_bh} exceeds maximum allowed ({MAX_CGS1_BHS})"
+                        )));
+                    }
+                    if need_cosmo && num_bh > 0 {
+                        let skip_bh = num_bh
+                            .checked_mul(11 * 4)
+                            .and_then(|b| i64::try_from(b).ok())
+                            .ok_or_else(|| {
+                                SnapshotError::InvalidFormat(
+                                    "CGS1 BH payload offset overflow".to_string(),
+                                )
+                            })?;
+                        r.seek(SeekFrom::Current(skip_bh))?;
+                    }
+                }
+                if need_cosmo {
+                    let h0 = r.read_f64::<LittleEndian>()?;
+                    let om = r.read_f64::<LittleEndian>()?;
+                    let ol = r.read_f64::<LittleEndian>()?;
+                    cosmology = crate::cosmology::FlatLcdmCosmology::from_h0_om_ol(h0, om, ol);
+                }
+            }
+        }
+
+        Ok(Cgs1HeaderSummary {
+            version,
+            num_cells,
+            redshift,
+            box_size_kpc,
+            center_kpc: [cx, cy, cz],
+            rvir_kpc,
+            format: SimFormat::from_code_id(code_id),
+            flags,
+            num_stars,
+            num_bh,
+            cosmology,
+        })
     }
 
     pub fn load_cgs1_file(path: &Path) -> Result<Self, SnapshotError> {
@@ -2002,12 +2166,12 @@ impl GasSnapshot {
             read_npy(&["y_kpc", "y"])?,
             read_npy(&["z_kpc", "z"])?,
         ) {
-            if y.data.len() != x.data.len() || z.data.len() != x.data.len() {
+            let nx = ensure_1d_npy_shape(&x, "x_kpc")?;
+            let ny = ensure_1d_npy_shape(&y, "y_kpc")?;
+            let nz = ensure_1d_npy_shape(&z, "z_kpc")?;
+            if ny != nx || nz != nx {
                 return Err(SnapshotError::InvalidFormat(format!(
-                    "NPZ coordinate column lengths mismatch: x={}, y={}, z={}",
-                    x.data.len(),
-                    y.data.len(),
-                    z.data.len()
+                    "NPZ coordinate column lengths mismatch: x={nx}, y={ny}, z={nz}"
                 )));
             }
             (x.data, y.data, z.data)
@@ -2030,12 +2194,12 @@ impl GasSnapshot {
             read_npy(&["vy_kms", "vy"])?,
             read_npy(&["vz_kms", "vz"])?,
         ) {
-            if vx.data.len() != n || vy.data.len() != n || vz.data.len() != n {
+            let nvx = ensure_1d_npy_shape(&vx, "vx_kms")?;
+            let nvy = ensure_1d_npy_shape(&vy, "vy_kms")?;
+            let nvz = ensure_1d_npy_shape(&vz, "vz_kms")?;
+            if nvx != n || nvy != n || nvz != n {
                 return Err(SnapshotError::InvalidFormat(format!(
-                    "NPZ velocity column lengths ({}, {}, {}) do not match x_kpc length {n}",
-                    vx.data.len(),
-                    vy.data.len(),
-                    vz.data.len()
+                    "NPZ velocity column lengths ({nvx}, {nvy}, {nvz}) do not match x_kpc length {n}"
                 )));
             }
             (vx.data, vy.data, vz.data)
@@ -2063,10 +2227,10 @@ impl GasSnapshot {
          -> Result<Vec<f32>, SnapshotError> {
             match read_npy(names)? {
                 Some(col) => {
-                    if col.data.len() != n {
+                    let col_n = ensure_1d_npy_shape(&col, label)?;
+                    if col_n != n {
                         return Err(SnapshotError::InvalidFormat(format!(
-                            "NPZ column '{label}' length {} does not match x_kpc length {n}",
-                            col.data.len()
+                            "NPZ column '{label}' length {col_n} does not match x_kpc length {n}"
                         )));
                     }
                     Ok(col.data)
@@ -2983,8 +3147,49 @@ fn split_vec3_npy(arr: &ParsedNpyArray, label: &str) -> Result<Vec3Columns, Snap
     }
 }
 
-/// Minimal pure-Rust `.npy` v1/v2/v3 parser supporting `<f4`, `>f4`, `<f8`, `>f8`, `<i4`, `>i4`,
-/// `<i8`, `>i8` dtypes and Fortran/C memory order.
+fn ensure_1d_npy_shape(arr: &ParsedNpyArray, label: &str) -> Result<usize, SnapshotError> {
+    match arr.shape.as_slice() {
+        [n] | [n, 1] => Ok(*n),
+        _ => Err(SnapshotError::InvalidFormat(format!(
+            "NPZ column '{label}' must be 1D (N,) or (N, 1), got shape {:?}",
+            arr.shape
+        ))),
+    }
+}
+
+fn header_descr(header_str: &str) -> Result<&str, SnapshotError> {
+    let key_pos = header_str
+        .find("'descr'")
+        .or_else(|| header_str.find("\"descr\""))
+        .ok_or_else(|| {
+            SnapshotError::InvalidFormat(format!("Missing 'descr' in NPY header: {header_str}"))
+        })?;
+    let rest = &header_str[key_pos + 7..];
+    let colon = rest.find(':').ok_or_else(|| {
+        SnapshotError::InvalidFormat(format!("Malformed 'descr' in NPY header: {header_str}"))
+    })?;
+    let after_colon = rest[colon + 1..].trim_start();
+    let quote = after_colon
+        .as_bytes()
+        .first()
+        .copied()
+        .filter(|&b| b == b'\'' || b == b'"')
+        .ok_or_else(|| {
+            SnapshotError::InvalidFormat(format!(
+                "Unsupported non-scalar or structured NPY 'descr' in header: {header_str}"
+            ))
+        })?;
+    let inner = &after_colon[1..];
+    let end = inner.find(quote as char).ok_or_else(|| {
+        SnapshotError::InvalidFormat(format!(
+            "Unterminated 'descr' string in NPY header: {header_str}"
+        ))
+    })?;
+    Ok(&inner[..end])
+}
+
+/// Minimal pure-Rust `.npy` v1/v2/v3 parser supporting `<f4`, `>f4`, `=f4`, `<f8`, `>f8`, `=f8`,
+/// `<i4`, `>i4`, `=i4`, `<i8`, `>i8`, `=i8` dtypes and Fortran/C memory order.
 fn parse_npy_array(bytes: &[u8]) -> Result<ParsedNpyArray, SnapshotError> {
     if bytes.len() < 10 || &bytes[0..6] != b"\x93NUMPY" {
         return Err(SnapshotError::InvalidFormat("Invalid NPY magic".into()));
@@ -3012,63 +3217,8 @@ fn parse_npy_array(bytes: &[u8]) -> Result<ParsedNpyArray, SnapshotError> {
         .map_err(|e| SnapshotError::InvalidFormat(e.to_string()))?;
     let fortran_order = header_is_fortran_order(header_str);
     let shape = header_shape(header_str)?;
+    let descr = header_descr(header_str)?;
     let payload = &bytes[data_offset..];
-
-    let has_dtype = |toks: &[&str]| toks.iter().any(|t| header_str.contains(t));
-
-    let data = if has_dtype(&["'<f4'", "\"<f4\"", "'f4'", "\"f4\""]) {
-        let mut out = Vec::with_capacity(payload.len() / 4);
-        for c in payload.as_chunks::<4>().0 {
-            out.push(f32::from_le_bytes(*c));
-        }
-        out
-    } else if has_dtype(&["'>f4'", "\">f4\""]) {
-        let mut out = Vec::with_capacity(payload.len() / 4);
-        for c in payload.as_chunks::<4>().0 {
-            out.push(f32::from_be_bytes(*c));
-        }
-        out
-    } else if has_dtype(&["'<f8'", "\"<f8\"", "'f8'", "\"f8\""]) {
-        let mut out = Vec::with_capacity(payload.len() / 8);
-        for c in payload.as_chunks::<8>().0 {
-            out.push(f64::from_le_bytes(*c) as f32);
-        }
-        out
-    } else if has_dtype(&["'>f8'", "\">f8\""]) {
-        let mut out = Vec::with_capacity(payload.len() / 8);
-        for c in payload.as_chunks::<8>().0 {
-            out.push(f64::from_be_bytes(*c) as f32);
-        }
-        out
-    } else if has_dtype(&["'<i4'", "\"<i4\"", "'i4'", "\"i4\""]) {
-        let mut out = Vec::with_capacity(payload.len() / 4);
-        for c in payload.as_chunks::<4>().0 {
-            out.push(i32::from_le_bytes(*c) as f32);
-        }
-        out
-    } else if has_dtype(&["'>i4'", "\">i4\""]) {
-        let mut out = Vec::with_capacity(payload.len() / 4);
-        for c in payload.as_chunks::<4>().0 {
-            out.push(i32::from_be_bytes(*c) as f32);
-        }
-        out
-    } else if has_dtype(&["'<i8'", "\"<i8\"", "'i8'", "\"i8\""]) {
-        let mut out = Vec::with_capacity(payload.len() / 8);
-        for c in payload.as_chunks::<8>().0 {
-            out.push(i64::from_le_bytes(*c) as f32);
-        }
-        out
-    } else if has_dtype(&["'>i8'", "\">i8\""]) {
-        let mut out = Vec::with_capacity(payload.len() / 8);
-        for c in payload.as_chunks::<8>().0 {
-            out.push(i64::from_be_bytes(*c) as f32);
-        }
-        out
-    } else {
-        return Err(SnapshotError::InvalidFormat(format!(
-            "Unsupported NPY dtype in header: {header_str}"
-        )));
-    };
 
     let expected_len = shape
         .iter()
@@ -3076,11 +3226,114 @@ fn parse_npy_array(bytes: &[u8]) -> Result<ParsedNpyArray, SnapshotError> {
         .ok_or_else(|| {
             SnapshotError::InvalidFormat(format!("Overflow computing NPY shape {shape:?}"))
         })?;
-    if data.len() != expected_len {
+
+    enum NpyDtype {
+        LeF32,
+        BeF32,
+        NeF32,
+        LeF64,
+        BeF64,
+        NeF64,
+        LeI32,
+        BeI32,
+        NeI32,
+        LeI64,
+        BeI64,
+        NeI64,
+    }
+    let (dtype, elem_size) = match descr {
+        "<f4" => (NpyDtype::LeF32, 4usize),
+        ">f4" => (NpyDtype::BeF32, 4usize),
+        "f4" | "=f4" => (NpyDtype::NeF32, 4usize),
+        "<f8" => (NpyDtype::LeF64, 8usize),
+        ">f8" => (NpyDtype::BeF64, 8usize),
+        "f8" | "=f8" => (NpyDtype::NeF64, 8usize),
+        "<i4" => (NpyDtype::LeI32, 4usize),
+        ">i4" => (NpyDtype::BeI32, 4usize),
+        "i4" | "=i4" => (NpyDtype::NeI32, 4usize),
+        "<i8" => (NpyDtype::LeI64, 8usize),
+        ">i8" => (NpyDtype::BeI64, 8usize),
+        "i8" | "=i8" => (NpyDtype::NeI64, 8usize),
+        _ => {
+            return Err(SnapshotError::InvalidFormat(format!(
+                "Unsupported NPY dtype '{descr}' in header: {header_str}"
+            )));
+        }
+    };
+    let expected_bytes = expected_len.checked_mul(elem_size).ok_or_else(|| {
+        SnapshotError::InvalidFormat(format!(
+            "Overflow computing NPY payload size for shape {shape:?}"
+        ))
+    })?;
+    if payload.len() != expected_bytes {
         return Err(SnapshotError::InvalidFormat(format!(
-            "NPY payload length {} does not match header shape {shape:?} (expected {expected_len})",
-            data.len()
+            "NPY payload size {} bytes does not match shape {shape:?} * {elem_size} bytes (expected {expected_bytes})",
+            payload.len()
         )));
+    }
+
+    let mut data = Vec::with_capacity(expected_len);
+    match dtype {
+        NpyDtype::LeF32 => {
+            for c in payload.as_chunks::<4>().0 {
+                data.push(f32::from_le_bytes(*c));
+            }
+        }
+        NpyDtype::BeF32 => {
+            for c in payload.as_chunks::<4>().0 {
+                data.push(f32::from_be_bytes(*c));
+            }
+        }
+        NpyDtype::NeF32 => {
+            for c in payload.as_chunks::<4>().0 {
+                data.push(f32::from_ne_bytes(*c));
+            }
+        }
+        NpyDtype::LeF64 => {
+            for c in payload.as_chunks::<8>().0 {
+                data.push(f64::from_le_bytes(*c) as f32);
+            }
+        }
+        NpyDtype::BeF64 => {
+            for c in payload.as_chunks::<8>().0 {
+                data.push(f64::from_be_bytes(*c) as f32);
+            }
+        }
+        NpyDtype::NeF64 => {
+            for c in payload.as_chunks::<8>().0 {
+                data.push(f64::from_ne_bytes(*c) as f32);
+            }
+        }
+        NpyDtype::LeI32 => {
+            for c in payload.as_chunks::<4>().0 {
+                data.push(i32::from_le_bytes(*c) as f32);
+            }
+        }
+        NpyDtype::BeI32 => {
+            for c in payload.as_chunks::<4>().0 {
+                data.push(i32::from_be_bytes(*c) as f32);
+            }
+        }
+        NpyDtype::NeI32 => {
+            for c in payload.as_chunks::<4>().0 {
+                data.push(i32::from_ne_bytes(*c) as f32);
+            }
+        }
+        NpyDtype::LeI64 => {
+            for c in payload.as_chunks::<8>().0 {
+                data.push(i64::from_le_bytes(*c) as f32);
+            }
+        }
+        NpyDtype::BeI64 => {
+            for c in payload.as_chunks::<8>().0 {
+                data.push(i64::from_be_bytes(*c) as f32);
+            }
+        }
+        NpyDtype::NeI64 => {
+            for c in payload.as_chunks::<8>().0 {
+                data.push(i64::from_ne_bytes(*c) as f32);
+            }
+        }
     }
 
     Ok(ParsedNpyArray {
@@ -3317,7 +3570,7 @@ mod tests {
         // Verify graceful n_e fallback when ne_cm3 is empty
         let expected_ne = (dec_v1.nh_cm3[5] as f64)
             * (1.0 - (dec_v1.x_hi[5] as f64).clamp(0.0, 1.0)).max(1e-4)
-            * 1.16;
+            * crate::profiles::NE_OVER_NH_IONIZED;
         assert!((dec_v1.electron_density(5) - expected_ne).abs() < 1e-12);
 
         // 2. Construct a legacy CGS1 v2 stream (with disk frame + 7-column stars) and decode it
@@ -4307,5 +4560,332 @@ mod tests {
         let cs = snap.effective_center_kpc();
         assert!(cs.iter().all(|v| v.is_finite()));
         assert!((cs[0] - 13.0).abs() < 1e-6 && (cs[1] + 5.0).abs() < 1e-6 && (cs[2] - 3.0).abs() < 1e-6);
+    }
+
+    fn build_npy_bytes_with_version(
+        major: u8,
+        raw_descr_expr: &str,
+        fortran_order: bool,
+        shape: &str,
+        raw_payload: &[u8],
+    ) -> Vec<u8> {
+        let f_str = if fortran_order { "True" } else { "False" };
+        let mut hdr = format!(
+            "{{'descr': {raw_descr_expr}, 'fortran_order': {f_str}, 'shape': {shape}, }}"
+        );
+        let prefix_len = if major == 1 { 10 } else { 12 };
+        while !(prefix_len + hdr.len() + 1).is_multiple_of(16) {
+            hdr.push(' ');
+        }
+        hdr.push('\n');
+        let mut out = Vec::with_capacity(prefix_len + hdr.len() + raw_payload.len());
+        out.extend_from_slice(b"\x93NUMPY");
+        out.push(major);
+        out.push(0);
+        if major == 1 {
+            out.extend_from_slice(&(hdr.len() as u16).to_le_bytes());
+        } else {
+            out.extend_from_slice(&(hdr.len() as u32).to_le_bytes());
+        }
+        out.extend_from_slice(hdr.as_bytes());
+        out.extend_from_slice(raw_payload);
+        out
+    }
+
+    #[test]
+    fn test_parse_npy_v2_v3_native_endian_and_rejections() {
+        // <f8
+        let mut p_lf8 = Vec::new();
+        for v in [1.25_f64, -3.5] {
+            p_lf8.extend_from_slice(&v.to_le_bytes());
+        }
+        assert_eq!(
+            parse_npy_f32(&build_npy_bytes("<f8", false, "(2,)", &p_lf8)).unwrap(),
+            vec![1.25, -3.5]
+        );
+
+        // <i4
+        let mut p_li4 = Vec::new();
+        for v in [-7_i32, 99] {
+            p_li4.extend_from_slice(&v.to_le_bytes());
+        }
+        assert_eq!(
+            parse_npy_f32(&build_npy_bytes("<i4", false, "(2,)", &p_li4)).unwrap(),
+            vec![-7.0, 99.0]
+        );
+
+        // Native-endian =f4 / =f8 / =i4 / =i8
+        let mut p_nef4 = Vec::new();
+        for v in [2.5_f32, -4.0] {
+            p_nef4.extend_from_slice(&v.to_ne_bytes());
+        }
+        assert_eq!(
+            parse_npy_f32(&build_npy_bytes("=f4", false, "(2,)", &p_nef4)).unwrap(),
+            vec![2.5, -4.0]
+        );
+        let mut p_nei8 = Vec::new();
+        for v in [7_i64, -8] {
+            p_nei8.extend_from_slice(&v.to_ne_bytes());
+        }
+        assert_eq!(
+            parse_npy_f32(&build_npy_bytes("=i8", false, "(2,)", &p_nei8)).unwrap(),
+            vec![7.0, -8.0]
+        );
+
+        // NPY v2 and v3 headers
+        assert_eq!(
+            parse_npy_f32(&build_npy_bytes_with_version(2, "'<f4'", false, "(2,)", &p_nef4))
+                .unwrap(),
+            vec![2.5, -4.0]
+        );
+        assert_eq!(
+            parse_npy_f32(&build_npy_bytes_with_version(3, "'<i4'", false, "(2,)", &p_li4))
+                .unwrap(),
+            vec![-7.0, 99.0]
+        );
+
+        // Reject |O (object/pickle), <f2, <c8
+        for bad_descr in ["'|O'", "'<f2'", "'<c8'"] {
+            let bytes = build_npy_bytes_with_version(1, bad_descr, false, "(1,)", &[0u8; 8]);
+            assert!(
+                parse_npy_array(&bytes).is_err(),
+                "must reject NPY dtype {bad_descr}"
+            );
+        }
+
+        // Reject structured dtypes even when containing '<f4' or 'f4' substrings
+        for structured in ["[('f4', '<f8')]", "[('x', '<f4'), ('y', '<f4')]"] {
+            let bytes = build_npy_bytes_with_version(1, structured, false, "(1,)", &[0u8; 8]);
+            assert!(
+                parse_npy_array(&bytes).is_err(),
+                "must reject structured NPY dtype {structured}"
+            );
+        }
+
+        // Reject trailing remainder payload bytes (expected 8 bytes + 1..3 trailing bytes)
+        let mut with_tail = p_nef4.clone();
+        with_tail.push(0xAA);
+        assert!(
+            parse_npy_array(&build_npy_bytes("<f4", false, "(2,)", &with_tail)).is_err(),
+            "must reject 1 trailing remainder byte"
+        );
+        with_tail.extend_from_slice(&[0xBB, 0xCC]);
+        assert!(
+            parse_npy_array(&build_npy_bytes("<f4", false, "(2,)", &with_tail)).is_err(),
+            "must reject 3 trailing remainder bytes"
+        );
+    }
+
+    #[test]
+    fn test_load_npz_rejects_2d_scalar_and_coordinate_columns_and_supports_load_from_path() {
+        use std::io::Write as _;
+
+        let dir = std::env::temp_dir().join(format!(
+            "cgs_npz_shape_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let write_npz = |name: &str, entries: &[(&str, Vec<u8>)]| -> PathBuf {
+            let path = dir.join(name);
+            let f = File::create(&path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            for (ename, data) in entries {
+                zw.start_file(*ename, opts).unwrap();
+                zw.write_all(data).unwrap();
+            }
+            zw.finish().unwrap();
+            path
+        };
+
+        let f32_bytes = |vals: &[f32]| -> Vec<u8> {
+            vals.iter().flat_map(|v| v.to_le_bytes()).collect()
+        };
+
+        // 2D (2, 3) x_kpc must be rejected
+        let bad_x = write_npz(
+            "bad_x_2d.npz",
+            &[
+                (
+                    "x_kpc.npy",
+                    build_npy_bytes("<f4", false, "(2, 3)", &f32_bytes(&[1.0; 6])),
+                ),
+                (
+                    "y_kpc.npy",
+                    build_npy_bytes("<f4", false, "(6,)", &f32_bytes(&[2.0; 6])),
+                ),
+                (
+                    "z_kpc.npy",
+                    build_npy_bytes("<f4", false, "(6,)", &f32_bytes(&[3.0; 6])),
+                ),
+            ],
+        );
+        assert!(GasSnapshot::load_npz_file(&bad_x).is_err());
+
+        // 2D (2, 3) scalar nh_cm3 must be rejected
+        let bad_nh = write_npz(
+            "bad_nh_2d.npz",
+            &[
+                (
+                    "x_kpc.npy",
+                    build_npy_bytes("<f4", false, "(6,)", &f32_bytes(&[1.0; 6])),
+                ),
+                (
+                    "y_kpc.npy",
+                    build_npy_bytes("<f4", false, "(6,)", &f32_bytes(&[2.0; 6])),
+                ),
+                (
+                    "z_kpc.npy",
+                    build_npy_bytes("<f4", false, "(6,)", &f32_bytes(&[3.0; 6])),
+                ),
+                (
+                    "nh_cm3.npy",
+                    build_npy_bytes("<f4", false, "(2, 3)", &f32_bytes(&[0.01; 6])),
+                ),
+            ],
+        );
+        assert!(GasSnapshot::load_npz_file(&bad_nh).is_err());
+
+        // Valid .npz and CGS1 .bin round-trip through GasSnapshot::load_from_path
+        let good_npz = write_npz(
+            "valid.npz",
+            &[
+                (
+                    "x_kpc.npy",
+                    build_npy_bytes("<f4", false, "(3,)", &f32_bytes(&[1.0, 2.0, 3.0])),
+                ),
+                (
+                    "y_kpc.npy",
+                    build_npy_bytes("<f4", false, "(3,)", &f32_bytes(&[0.0, 1.0, -1.0])),
+                ),
+                (
+                    "z_kpc.npy",
+                    build_npy_bytes("<f4", false, "(3,)", &f32_bytes(&[0.5, -0.5, 0.0])),
+                ),
+                (
+                    "nh_cm3.npy",
+                    build_npy_bytes("<f4", false, "(3,)", &f32_bytes(&[0.01, 0.02, 0.03])),
+                ),
+                (
+                    "temp_k.npy",
+                    build_npy_bytes("<f4", false, "(3,)", &f32_bytes(&[1e4, 2e4, 3e4])),
+                ),
+            ],
+        );
+        let loaded_npz = GasSnapshot::load_from_path(&good_npz).unwrap();
+        assert_eq!(loaded_npz.len(), 3);
+        assert_eq!(loaded_npz.meta.format, SimFormat::NumpyNpz);
+
+        let bin_path = dir.join("valid_cgs1.bin");
+        std::fs::write(&bin_path, loaded_npz.to_cgs1_bytes().unwrap()).unwrap();
+        let loaded_bin = GasSnapshot::load_from_path(&bin_path).unwrap();
+        assert_eq!(loaded_bin.len(), 3);
+        assert_eq!(loaded_bin.meta.format, SimFormat::NumpyNpz);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_cgs1_v4_element_abundances_sanitization_and_invalid_cosmology() {
+        let mut snap = GasSnapshot::load_preset("demo-cgm", Some(4)).unwrap();
+        snap.element_abundances = Some(ElementAbundances {
+            c_frac: vec![f32::NAN, 0.01, -0.5, 1.5],
+            n_frac: vec![0.001, f32::INFINITY, 0.002, 0.003],
+            o_frac: vec![0.005; 4],
+            ne_frac: vec![0.001; 4],
+            mg_frac: vec![0.0005; 4],
+            si_frac: vec![0.0005; 4],
+            fe_frac: vec![0.001; 4],
+            h_frac: vec![0.75, -0.2, 1.4, f32::NEG_INFINITY],
+        });
+        // Negative omega_m in serialized CGS1 v4 trailer must be rejected on read
+        snap.meta.cosmology = Some(crate::cosmology::FlatLcdmCosmology {
+            h0_kms_mpc: 67.74,
+            omega_m: -0.3,
+            omega_l: 1.3,
+        });
+
+        let bytes = snap.to_cgs1_bytes().unwrap();
+        let rt = GasSnapshot::from_cgs1_bytes(&bytes, "poisoned".into()).unwrap();
+        assert_eq!(
+            rt.meta.cosmology, None,
+            "negative omega_m must be rejected by read_cgs1"
+        );
+        let el = rt.element_abundances.as_ref().unwrap();
+        assert_eq!(el.c_frac, vec![0.0, 0.01, 0.0, 1.0]);
+        assert_eq!(el.n_frac, vec![0.001, 0.0, 0.002, 0.003]);
+        assert_eq!(el.h_frac, vec![0.75, 0.0, 1.0, 0.0]);
+        assert_eq!(rt.meta.sanitized_counts.get("element_abundances.c_frac"), Some(&3));
+        assert_eq!(rt.meta.sanitized_counts.get("element_abundances.n_frac"), Some(&1));
+        assert_eq!(rt.meta.sanitized_counts.get("element_abundances.h_frac"), Some(&3));
+
+        // Direct sanitize_particles() also sanitizes element_abundances and updates sanitized_counts
+        let mut direct = snap.clone();
+        direct.meta.sanitized_counts.clear();
+        direct.sanitize_particles();
+        let direct_el = direct.element_abundances.as_ref().unwrap();
+        assert_eq!(direct_el.c_frac, vec![0.0, 0.01, 0.0, 1.0]);
+        assert_eq!(direct_el.h_frac, vec![0.75, 0.0, 1.0, 0.0]);
+        assert_eq!(
+            direct.meta.sanitized_counts.get("element_abundances.c_frac"),
+            Some(&3)
+        );
+        assert_eq!(
+            direct.meta.sanitized_counts.get("element_abundances.h_frac"),
+            Some(&3)
+        );
+    }
+
+    #[test]
+    fn r23_read_cgs1_rejects_malformed_cosmology_trailers() {
+        let base = GasSnapshot::load_preset("demo-cgm", Some(16)).unwrap();
+
+        // Valid flat cosmology round-trips intact.
+        let mut valid = base.clone();
+        valid.meta.cosmology = crate::cosmology::FlatLcdmCosmology::from_header(0.702, 0.272, 0.728);
+        let mut buf = Vec::new();
+        valid.write_cgs1(&mut buf).unwrap();
+        let decoded = GasSnapshot::read_cgs1(buf.as_slice(), "valid".into()).unwrap();
+        assert_eq!(decoded.meta.cosmology, valid.meta.cosmology);
+
+        // Malformed trailers (zeroed, negative, non-flat, out-of-range H0) must decode to None.
+        let bad_cases = [
+            crate::cosmology::FlatLcdmCosmology { h0_kms_mpc: 70.0, omega_m: 0.0, omega_l: 0.0 },
+            crate::cosmology::FlatLcdmCosmology { h0_kms_mpc: 70.0, omega_m: -0.3, omega_l: 1.3 },
+            crate::cosmology::FlatLcdmCosmology { h0_kms_mpc: 70.0, omega_m: 0.3, omega_l: 0.5 },
+            crate::cosmology::FlatLcdmCosmology { h0_kms_mpc: 250.0, omega_m: 0.3, omega_l: 0.7 },
+        ];
+        for bad in bad_cases {
+            let mut s = base.clone();
+            s.meta.cosmology = Some(bad);
+            let mut bytes = Vec::new();
+            s.write_cgs1(&mut bytes).unwrap();
+            let rt = GasSnapshot::read_cgs1(bytes.as_slice(), "bad".into()).unwrap();
+            assert_eq!(
+                rt.meta.cosmology, None,
+                "malformed CGS1 cosmology trailer {bad:?} must be rejected to None"
+            );
+        }
+    }
+
+    #[test]
+    fn sim_format_swift_code_id_and_eeos_floor_match_eagle() {
+        assert_eq!(SimFormat::Swift.to_code_id(), 13);
+        assert_eq!(SimFormat::from_code_id(13), SimFormat::Swift);
+        assert!(SimFormat::Swift.uses_eeos());
+        assert!(!SimFormat::Swift.is_cartesian_grid());
+        for z in [0.1, 1.0, 1.5, 3.0] {
+            assert_eq!(
+                SimFormat::Swift.eeos_sf_nh_floor_cm3(z),
+                SimFormat::Eagle.eeos_sf_nh_floor_cm3(z)
+            );
+        }
+        assert!(SimFormat::Swift.eeos_sf_nh_floor_cm3(1.5) < EEOS_SF_NH_FLOOR_CM3 as f64);
     }
 }

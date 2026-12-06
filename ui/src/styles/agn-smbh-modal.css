@@ -4,8 +4,7 @@
    ========================================================================== */
 
 .agn-backdrop {
-  align-items: center;
-  padding: 12px;
+  z-index: var(--z-modal);
 }
 
 .agn-card {
@@ -253,7 +252,7 @@
 
 .agn-slider-field input[type='range'] {
   width: 100%;
-  height: 16px;
+  height: 24px;
   accent-color: var(--gold);
   cursor: pointer;
 }

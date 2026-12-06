@@ -3,7 +3,8 @@ import '../styles/help-modal.css';
 import {
   API_BASE,
   checkForUpdates,
-  desktopUpdateCheck,
+  type DesktopUpdateProgress,
+  desktopUpdateCheckDetailed,
   desktopUpdateInstall,
   isTauriRuntime,
   pickInstallerAsset,
@@ -11,7 +12,7 @@ import {
 import { APP_VERSION } from '../data/catalog';
 import { getBrandLogoOption, getBrandLogoSrcSet, settingsStore } from '../state/settings';
 import { store } from '../state/store';
-import type { HelpTabId, UpdateCheckResult } from '../types';
+import type { HelpTabId } from '../types';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 
@@ -272,6 +273,7 @@ export function renderHelpShortcutsHtml(): string {
 
 export class HelpModal {
   private _focusTrap: ModalFocusTrap | null = null;
+  private _updateFocusTrap: ModalFocusTrap | null = null;
   private _unsubStore: (() => void) | null = null;
   readonly el: HTMLElement;
   readonly updateEl: HTMLElement;
@@ -284,6 +286,9 @@ export class HelpModal {
   private cacheClearBtn!: HTMLButtonElement;
 
   private statsReqId = 0;
+  private updateReqId = 0;
+  private installInFlight = false;
+  private disposed = false;
   private lastStats: CacheStatsPayload | null = null;
   private clearState: 'idle' | 'confirm' | 'clearing' = 'idle';
   private clearConfirmTimer: number | null = null;
@@ -302,11 +307,20 @@ export class HelpModal {
     this.renderUpdate();
 
     this._unsubStore = store.subscribe((state, changed) => {
+      if (changed.has('helpModalOpen') && !state.helpModalOpen) {
+        this._focusTrap?.deactivate({ restoreFocus: !state.updateModalOpen });
+      }
+      if (changed.has('updateModalOpen') && !state.updateModalOpen) {
+        this._updateFocusTrap?.deactivate({ restoreFocus: !state.helpModalOpen });
+      }
       if (changed.has('helpModalOpen') || changed.has('helpTab')) {
         this.el.classList.toggle('open', state.helpModalOpen);
         this.el.setAttribute('aria-hidden', String(!state.helpModalOpen));
         if (state.helpModalOpen) {
           this.renderActiveTab(state.helpTab);
+          (this._focusTrap ??= new ModalFocusTrap(this.el, {
+            onEscape: () => this.close(),
+          })).activate();
           if (changed.has('helpModalOpen') && !this.openingFromMethod) {
             this.resetClearConfirm();
             void this.refreshCacheStats();
@@ -319,7 +333,12 @@ export class HelpModal {
         this.updateEl.classList.toggle('open', state.updateModalOpen);
         this.updateEl.setAttribute('aria-hidden', String(!state.updateModalOpen));
         if (state.updateModalOpen) {
+          (this._updateFocusTrap ??= new ModalFocusTrap(this.updateEl, {
+            onEscape: () => this.closeUpdate(),
+          })).activate();
           void this.runUpdateCheck();
+        } else if (!this.installInFlight) {
+          this.updateReqId += 1;
         }
       }
     });
@@ -329,32 +348,48 @@ export class HelpModal {
       this.el.classList.add('open');
       this.el.setAttribute('aria-hidden', 'false');
       this.renderActiveTab(initial.helpTab);
+      (this._focusTrap ??= new ModalFocusTrap(this.el, {
+        onEscape: () => this.close(),
+      })).activate();
       this.resetClearConfirm();
       void this.refreshCacheStats();
     }
     if (initial.updateModalOpen) {
       this.updateEl.classList.add('open');
       this.updateEl.setAttribute('aria-hidden', 'false');
+      (this._updateFocusTrap ??= new ModalFocusTrap(this.updateEl, {
+        onEscape: () => this.closeUpdate(),
+      })).activate();
       void this.runUpdateCheck();
     }
   }
 
   open(tab?: HelpTabId): void {
-    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.openingFromMethod = true;
     try {
       store.openHelp(tab ?? store.get().helpTab);
     } finally {
       this.openingFromMethod = false;
     }
+    if (store.get().helpModalOpen) {
+      this.el.setAttribute('aria-hidden', 'false');
+      (this._focusTrap ??= new ModalFocusTrap(this.el, {
+        onEscape: () => this.close(),
+      })).activate();
+    }
     this.resetClearConfirm();
     void this.refreshCacheStats();
   }
 
-  close(): void {
-    this._focusTrap?.deactivate();
+  close(opts?: { silent?: boolean }): void {
+    this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     this.resetClearConfirm();
     store.patch({ helpModalOpen: false });
+  }
+
+  private closeUpdate(): void {
+    this._updateFocusTrap?.deactivate();
+    store.patch({ updateModalOpen: false });
   }
 
   private renderHelp(): void {
@@ -464,12 +499,12 @@ export class HelpModal {
     this.el.addEventListener('click', (e) => {
       if (e.target === this.el) {
         uisfx.play('popover-close');
-        store.patch({ helpModalOpen: false });
+        this.close();
       }
     });
     this.el.querySelector('[data-action="close-help"]')?.addEventListener('click', () => {
       uisfx.play('popover-close');
-      store.patch({ helpModalOpen: false });
+      this.close();
     });
   }
 
@@ -806,7 +841,7 @@ export class HelpModal {
       case 'hdf5':
         return `
           <h3>Local HDF5 Directory Browser &amp; Snapshot Loading</h3>
-          <p>Load your own simulation snapshots directly into the native Rust KD-tree engine via <strong>File → Open Local HDF5 Snapshot…</strong>, the left-rail <strong>HDF5</strong> button, or by dragging an <code>.hdf5</code> / <code>.h5</code> file onto the window.</p>
+          <p>Load your own simulation snapshots directly into the native Rust KD-tree engine via <strong>File → Open Simulation / Snapshot…</strong> (<kbd>${formatShortcutLabel('Mod+O')}</kbd>) or by dragging an <code>.hdf5</code> / <code>.h5</code> file onto the window.</p>
           <ul>
             <li><strong>Built-In HDF5 Directory Browser:</strong> Navigate your local workstation or cluster directories directly inside the modal via the Rust server (<code>GET /api/fs/list</code>), jump with quick folder shortcut pills (<code>Home</code>, <code>Scratch</code>, parent <code>↑</code>), inspect file sizes, and click any highlighted <code>.hdf5</code> / <code>.h5</code> snapshot to open it immediately.</li>
             <li><strong>Supported Formats:</strong> <strong>IllustrisTNG / Arepo</strong>, <strong>FIRE-2 / GIZMO</strong>, <strong>EAGLE / GADGET</strong>, <strong>SIMBA</strong>, <strong>Auriga</strong>, <strong>Enzo / FOGGIE</strong>, and <strong>Athena++</strong>.</li>
@@ -874,34 +909,62 @@ export class HelpModal {
     this.updateEl.addEventListener('click', (e) => {
       if (e.target === this.updateEl) {
         uisfx.play('popover-close');
-        store.patch({ updateModalOpen: false });
+        this.closeUpdate();
       }
     });
     this.updateEl.querySelector('[data-action="close-update"]')?.addEventListener('click', () => {
       uisfx.play('popover-close');
-      store.patch({ updateModalOpen: false });
+      this.closeUpdate();
     });
   }
 
   private async runUpdateCheck(): Promise<void> {
+    if (this.disposed || this.installInFlight) return;
+    const reqId = ++this.updateReqId;
     this.updateBodyEl.innerHTML = `<div class="mono" style="font-size:11.5px;color:var(--text-secondary);">Checking release status…</div>`;
-    const [res, desk]: [UpdateCheckResult, Awaited<ReturnType<typeof desktopUpdateCheck>>] =
-      await Promise.all([checkForUpdates(), desktopUpdateCheck()]);
+    const [res, deskOutcome] = await Promise.all([checkForUpdates(), desktopUpdateCheckDetailed()]);
+    if (
+      this.disposed ||
+      reqId !== this.updateReqId ||
+      !store.get().updateModalOpen ||
+      this.installInFlight
+    ) {
+      return;
+    }
+
+    const desk = deskOutcome.status;
+    const deskError = deskOutcome.error;
+
     // Signed in-app install only when the shell has an updater key and its manifest offers a newer build.
     const canInstall = Boolean(desk?.enabled && desk.available);
     if (canInstall && desk?.version) {
       res.latest_version = desk.version;
       res.update_available = true;
     }
+    if (!res.notes.trim() && desk?.notes?.trim()) {
+      res.notes = desk.notes.trim();
+    }
+
+    const hasDeskError = Boolean(deskError);
+    const signedUpToDate = Boolean(desk?.enabled && !desk.available && !hasDeskError);
+    const checkUnverified =
+      !res.update_available &&
+      !signedUpToDate &&
+      (hasDeskError || res.status === 'offline' || res.status === 'releases_page');
+
     const statusLine = res.update_available
       ? `Update available: v${res.latest_version} (current: v${res.current_version})`
-      : res.status === 'offline'
-        ? `Running v${res.current_version} (offline preview — visit Releases to check manually)`
-        : `You are up to date on v${res.current_version}`;
+      : hasDeskError
+        ? `Could not verify signed update on v${res.current_version} — visit Releases to check manually`
+        : res.status === 'offline' && !signedUpToDate
+          ? `Running v${res.current_version} (offline preview — visit Releases to check manually)`
+          : checkUnverified
+            ? `Could not check GitHub Releases from v${res.current_version} — visit Releases to check manually`
+            : `You are up to date on v${res.current_version}`;
 
     const badgeClass = res.update_available
       ? 'update-dot update-dot-available'
-      : res.status === 'offline'
+      : checkUnverified
         ? 'update-dot update-dot-offline'
         : 'update-dot update-dot-ok';
 
@@ -943,38 +1006,92 @@ export class HelpModal {
       <div data-slot="update-error" class="mono" role="alert" style="font-size:11.5px;color:var(--text-secondary);margin-top:8px;" hidden></div>
     `;
 
+    const initialErrorText = deskError ? `Signed in-app update check failed: ${deskError}` : '';
+    const errEl = this.updateBodyEl.querySelector<HTMLElement>('[data-slot="update-error"]');
+    if (errEl && initialErrorText) {
+      errEl.hidden = false;
+      errEl.textContent = initialErrorText;
+    }
+
     const installBtn = this.updateBodyEl.querySelector<HTMLButtonElement>('[data-action="install-update"]');
+    const recheckBtn = this.updateBodyEl.querySelector<HTMLButtonElement>('[data-action="recheck-update"]');
     installBtn?.addEventListener('click', () => {
+      if (this.disposed || this.installInFlight || reqId !== this.updateReqId) return;
       uisfx.play('click');
+      this.installInFlight = true;
       installBtn.disabled = true;
       installBtn.textContent = 'Installing…';
-      desktopUpdateInstall().catch((err: unknown) => {
-        installBtn.disabled = false;
-        installBtn.textContent = 'Install and restart';
-        const errEl = this.updateBodyEl.querySelector<HTMLElement>('[data-slot="update-error"]');
-        if (!errEl) return;
-        errEl.hidden = false;
-        errEl.innerHTML = `Install failed: ${escapeHtml(String(err))}. <a style="color:var(--accent-text);" href="${escapeHtml(primaryHref)}" target="_blank" rel="noopener noreferrer">${escapeHtml(primaryLabel)}</a>`;
-      });
+      if (recheckBtn) recheckBtn.disabled = true;
+      const preErrEl = this.updateBodyEl.querySelector<HTMLElement>('[data-slot="update-error"]');
+      if (preErrEl) {
+        preErrEl.hidden = !initialErrorText;
+        preErrEl.textContent = initialErrorText;
+      }
+      void desktopUpdateInstall(desk?.version ?? undefined, (progress: DesktopUpdateProgress) => {
+        if (this.disposed || reqId !== this.updateReqId || !installBtn.isConnected) return;
+        if (progress.stage === 'restarting') {
+          installBtn.textContent = 'Restarting…';
+        } else if (progress.stage === 'installing') {
+          installBtn.textContent = 'Installing…';
+        } else if (progress.total_bytes && progress.total_bytes > 0) {
+          const pct = Math.min(100, Math.round((progress.downloaded_bytes / progress.total_bytes) * 100));
+          installBtn.textContent = `Downloading… ${pct}%`;
+        } else if (progress.downloaded_bytes > 0) {
+          const mb = progress.downloaded_bytes / (1024 * 1024);
+          installBtn.textContent =
+            mb >= 0.1
+              ? `Downloading… ${mb.toFixed(1)} MB`
+              : `Downloading… ${Math.max(1, Math.round(progress.downloaded_bytes / 1024))} KB`;
+        } else {
+          installBtn.textContent = 'Downloading…';
+        }
+      })
+        .then(() => {
+          this.installInFlight = false;
+          if (this.disposed || reqId !== this.updateReqId || !installBtn.isConnected) return;
+          installBtn.disabled = false;
+          installBtn.textContent = 'Install and restart';
+          if (recheckBtn && recheckBtn.isConnected) recheckBtn.disabled = false;
+        })
+        .catch((err: unknown) => {
+          this.installInFlight = false;
+          if (this.disposed || reqId !== this.updateReqId || !installBtn.isConnected) return;
+          installBtn.disabled = false;
+          installBtn.textContent = 'Install and restart';
+          if (recheckBtn && recheckBtn.isConnected) recheckBtn.disabled = false;
+          const activeErrEl = this.updateBodyEl.querySelector<HTMLElement>('[data-slot="update-error"]');
+          if (!activeErrEl) return;
+          activeErrEl.hidden = false;
+          activeErrEl.innerHTML = `Install failed: ${escapeHtml(String(err))}. <a style="color:var(--accent-text);" href="${escapeHtml(primaryHref)}" target="_blank" rel="noopener noreferrer">${escapeHtml(primaryLabel)}</a>`;
+        });
     });
 
-    this.updateBodyEl.querySelector('[data-action="recheck-update"]')?.addEventListener('click', () => {
+    recheckBtn?.addEventListener('click', () => {
+      if (this.disposed || this.installInFlight) return;
       uisfx.play('click');
       void this.runUpdateCheck();
     });
 
     this.updateBodyEl.querySelector('[data-action="dismiss-update"]')?.addEventListener('click', () => {
       uisfx.play('popover-close');
-      store.patch({ updateModalOpen: false });
+      this.closeUpdate();
     });
   }
 
   destroy(): void {
-    this.close();
+    this.disposed = true;
+    this.installInFlight = false;
+    this.updateReqId += 1;
+    this.statsReqId += 1;
     this._focusTrap?.destroy();
     this._focusTrap = null;
+    this._updateFocusTrap?.destroy();
+    this._updateFocusTrap = null;
+    this.resetClearConfirm();
     this._unsubStore?.();
     this._unsubStore = null;
+    store.patch({ helpModalOpen: false, updateModalOpen: false });
     this.el.remove();
+    this.updateEl.remove();
   }
 }

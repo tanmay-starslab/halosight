@@ -23,7 +23,7 @@ use cgs_core::{
     ENGINE_VERSION,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -597,6 +597,12 @@ fn walk_dir_stats(dir: &std::path::Path) -> (u64, u64) {
             if ft.is_dir() {
                 stack.push(entry.path());
             } else if ft.is_file() {
+                let path = entry.path();
+                if cgs_core::atlas::is_temp_cache_file(&path)
+                    || cgs_core::atlas::is_cache_meta_sidecar(&path)
+                {
+                    continue;
+                }
                 files += 1;
                 if let Ok(meta) = entry.metadata() {
                     bytes += meta.len();
@@ -703,115 +709,47 @@ pub struct CacheClearResponse {
     pub freed_mb: f64,
 }
 
-/// Safely remove only regular cached files (and empty subdirectories strictly inside `cache_root`),
-/// never traversing symlinks or escaping `cache_root`, and keeping `cache_root` itself intact.
+/// Safely remove only unpinned regular cached files (and empty subdirectories strictly inside
+/// `cache_root`), never traversing symlinks, skipping active `.tmp`/`.part` files, and keeping
+/// `cache_root` itself intact.
 pub fn clear_cache_dir_safely(cache_root: &std::path::Path) -> CacheClearResponse {
-    if !cache_root.is_dir() {
-        return CacheClearResponse {
-            cleared_files: 0,
-            freed_mb: 0.0,
-        };
-    }
-
-    // Refuse symlinks at root or dangerously shallow paths (e.g., `/`).
-    let Ok(root_meta) = std::fs::symlink_metadata(cache_root) else {
-        return CacheClearResponse {
-            cleared_files: 0,
-            freed_mb: 0.0,
-        };
-    };
-    if root_meta.file_type().is_symlink() {
-        return CacheClearResponse {
-            cleared_files: 0,
-            freed_mb: 0.0,
-        };
-    }
-    let Ok(canonical_root) = std::fs::canonicalize(cache_root) else {
-        return CacheClearResponse {
-            cleared_files: 0,
-            freed_mb: 0.0,
-        };
-    };
-    if canonical_root.parent().is_none() || canonical_root.components().count() < 2 {
-        return CacheClearResponse {
-            cleared_files: 0,
-            freed_mb: 0.0,
-        };
-    }
-
-    let mut cleared_files = 0_u64;
-    let mut freed_bytes = 0_u64;
-    let mut dirs_to_visit = Vec::new();
-    let mut subdirs_postorder = Vec::new();
-
-    for sub in cgs_core::atlas::DISK_CACHE_SUBDIRS {
-        let sub_path = canonical_root.join(sub);
-        let Ok(meta) = std::fs::symlink_metadata(&sub_path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            continue;
-        }
-        subdirs_postorder.push(sub_path.clone());
-        dirs_to_visit.push(sub_path);
-    }
-
-    while let Some(cur) = dirs_to_visit.pop() {
-        let Ok(entries) = std::fs::read_dir(&cur) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            // Never follow or delete symlinks or symlink targets.
-            if ft.is_symlink() {
-                continue;
-            }
-            let path = entry.path();
-            if !path.starts_with(&canonical_root) {
-                continue;
-            }
-            if ft.is_dir() {
-                subdirs_postorder.push(path.clone());
-                dirs_to_visit.push(path);
-            } else if ft.is_file() {
-                let len = entry.metadata().map(|m| m.len()).unwrap_or(0);
-                if std::fs::remove_file(&path).is_ok() {
-                    cleared_files += 1;
-                    freed_bytes += len;
-                }
-            }
-        }
-    }
-
-    // Remove now-empty subdirectories strictly beneath `canonical_root` (deepest first).
-    for dir in subdirs_postorder.into_iter().rev() {
-        if dir != canonical_root && dir.starts_with(&canonical_root) {
-            let _ = std::fs::remove_dir(&dir);
-        }
-    }
-
-    let freed_mb = (freed_bytes as f64) / (1024.0 * 1024.0);
+    let (cleared_files, freed_bytes) = cgs_core::atlas::DiskCache::new(cache_root).clear_unpinned();
     CacheClearResponse {
         cleared_files,
-        freed_mb,
+        freed_mb: (freed_bytes as f64) / (1024.0 * 1024.0),
     }
 }
 
 pub(crate) async fn cache_clear_handler(State(state): State<AppState>) -> Json<CacheClearResponse> {
-    let cache_root = state.cache.root().to_path_buf();
-    let res = tokio::task::spawn_blocking(move || clear_cache_dir_safely(&cache_root))
-        .await
-        .unwrap_or(CacheClearResponse {
-            cleared_files: 0,
-            freed_mb: 0.0,
-        });
+    let cache = std::sync::Arc::clone(&state.cache);
+    let derived_cache = std::sync::Arc::clone(&state.derived_cache);
+    let snap_cache = state.snap_cache.clone();
+    let (cleared_files, freed_bytes) = tokio::task::spawn_blocking(move || {
+        let (own_files, own_bytes) = cache.clear_unpinned_owned();
+        let (der_files, der_bytes) = derived_cache.clear_with_stats().unwrap_or((0, 0));
+        let (snap_files, snap_bytes) = snap_cache
+            .as_ref()
+            .and_then(|sc| sc.clear_with_stats().ok())
+            .unwrap_or((0, 0));
+        (
+            own_files
+                .saturating_add(der_files)
+                .saturating_add(snap_files),
+            own_bytes
+                .saturating_add(der_bytes)
+                .saturating_add(snap_bytes),
+        )
+    })
+    .await
+    .unwrap_or((0, 0));
     state.invalidate_stats_cache();
     if let Ok(mut guard) = state.telemetry_cache.write() {
         *guard = None;
     }
-    Json(res)
+    Json(CacheClearResponse {
+        cleared_files,
+        freed_mb: (freed_bytes as f64) / (1024.0 * 1024.0),
+    })
 }
 
 #[derive(Debug, Deserialize)]
@@ -827,103 +765,15 @@ pub(crate) struct CacheQuotaResponse {
     pub(crate) remaining_mb: f64,
 }
 
-/// Evict oldest-modified files beneath `cache_root` until total disk usage is `<= max_bytes`.
-/// Never follows or deletes symlinks, and refuses shallow roots.
+/// Evict oldest-modified unpinned files beneath `cache_root` until total disk usage is
+/// `<= max_bytes`. Never follows or deletes symlinks, skips active `.tmp`/`.part` files,
+/// and refuses shallow roots.
+#[cfg(test)]
 pub(crate) fn enforce_cache_quota_safely(
     cache_root: &std::path::Path,
     max_bytes: u64,
 ) -> (u64, u64, u64) {
-    let Ok(root_meta) = std::fs::symlink_metadata(cache_root) else {
-        return (0, 0, 0);
-    };
-    if root_meta.file_type().is_symlink() {
-        return (0, 0, 0);
-    }
-    let Ok(canonical_root) = std::fs::canonicalize(cache_root) else {
-        return (0, 0, 0);
-    };
-    if canonical_root.parent().is_none() || canonical_root.components().count() < 2 {
-        return (0, 0, 0);
-    }
-
-    let mut files: Vec<(PathBuf, u64, std::time::SystemTime)> = Vec::new();
-    let mut dirs_to_visit = Vec::new();
-    let mut subdirs_postorder = Vec::new();
-    let mut total_bytes = 0_u64;
-
-    for sub in cgs_core::atlas::DISK_CACHE_SUBDIRS {
-        let sub_path = canonical_root.join(sub);
-        let Ok(meta) = std::fs::symlink_metadata(&sub_path) else {
-            continue;
-        };
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            continue;
-        }
-        subdirs_postorder.push(sub_path.clone());
-        dirs_to_visit.push(sub_path);
-    }
-
-    while let Some(cur) = dirs_to_visit.pop() {
-        let Ok(entries) = std::fs::read_dir(&cur) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let Ok(ft) = entry.file_type() else {
-                continue;
-            };
-            if ft.is_symlink() {
-                continue;
-            }
-            let path = entry.path();
-            if !path.starts_with(&canonical_root) {
-                continue;
-            }
-            if ft.is_dir() {
-                subdirs_postorder.push(path.clone());
-                dirs_to_visit.push(path);
-            } else if ft.is_file() {
-                let Ok(meta) = entry.metadata() else {
-                    continue;
-                };
-                let len = meta.len();
-                let mtime = meta
-                    .modified()
-                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH);
-                total_bytes = total_bytes.saturating_add(len);
-                files.push((path, len, mtime));
-            }
-        }
-    }
-
-    if total_bytes <= max_bytes {
-        return (0, 0, total_bytes);
-    }
-
-    // Oldest-modified first (LRU-like eviction by mtime), but HDF5 bridge snapshot cache entries
-    // go before anything else: they rebuild from local files, downloaded cutouts may not.
-    let snapcache = canonical_root.join("snapcache");
-    files.sort_by_key(|(path, _, mtime)| (!path.starts_with(&snapcache), *mtime));
-
-    let mut evicted_files = 0_u64;
-    let mut freed_bytes = 0_u64;
-    for (path, len, _) in files {
-        if total_bytes <= max_bytes {
-            break;
-        }
-        if std::fs::remove_file(&path).is_ok() {
-            evicted_files += 1;
-            freed_bytes = freed_bytes.saturating_add(len);
-            total_bytes = total_bytes.saturating_sub(len);
-        }
-    }
-
-    for dir in subdirs_postorder.into_iter().rev() {
-        if dir != canonical_root && dir.starts_with(&canonical_root) {
-            let _ = std::fs::remove_dir(&dir);
-        }
-    }
-
-    (evicted_files, freed_bytes, total_bytes)
+    cgs_core::atlas::DiskCache::new(cache_root).enforce_quota(max_bytes)
 }
 
 pub(crate) async fn cache_quota_handler(
@@ -932,11 +782,58 @@ pub(crate) async fn cache_quota_handler(
 ) -> Json<CacheQuotaResponse> {
     let quota_mb = req.quota_mb.clamp(256, 4096);
     let max_bytes = quota_mb.saturating_mul(1024 * 1024);
-    let cache_root = state.cache.root().to_path_buf();
-    let (evicted_files, freed_bytes, remaining_bytes) =
-        tokio::task::spawn_blocking(move || enforce_cache_quota_safely(&cache_root, max_bytes))
-            .await
-            .unwrap_or((0, 0, 0));
+    let cache = std::sync::Arc::clone(&state.cache);
+    let derived_cache = std::sync::Arc::clone(&state.derived_cache);
+    let snap_cache = state.snap_cache.clone();
+    let (evicted_files, freed_bytes, remaining_bytes) = tokio::task::spawn_blocking(move || {
+        cache.set_max_bytes(max_bytes);
+        let (_, _, owned_bytes) = cache.enforce_quota_owned(u64::MAX);
+        let derived_bytes = derived_cache.stats().total_bytes;
+        let snap_bytes = snap_cache
+            .as_ref()
+            .map_or(0, |sc| sc.stats().total_bytes);
+
+        let total_before = owned_bytes
+            .saturating_add(derived_bytes)
+            .saturating_add(snap_bytes);
+        if total_before <= max_bytes {
+            return (0, 0, total_before);
+        }
+
+        // Coordinated global quota eviction: evict snap_cache first (through DerivedDiskCache so
+        // lru_lock and eviction counters stay consistent), then derived_cache, then DiskCache
+        // owned subdirs.
+        let (e_snap, f_snap, rem_snap) = if let Some(ref sc) = snap_cache {
+            let snap_target = max_bytes.saturating_sub(owned_bytes.saturating_add(derived_bytes));
+            sc.prune_to_bytes(snap_target)
+        } else {
+            (0, 0, 0)
+        };
+
+        let (e_der, f_der, rem_der) =
+            if owned_bytes.saturating_add(derived_bytes).saturating_add(rem_snap) > max_bytes {
+                let der_target = max_bytes.saturating_sub(owned_bytes.saturating_add(rem_snap));
+                derived_cache.prune_to_bytes(der_target)
+            } else {
+                (0, 0, derived_bytes)
+            };
+
+        let (e_own, f_own, rem_own) =
+            if owned_bytes.saturating_add(rem_der).saturating_add(rem_snap) > max_bytes {
+                let own_target = max_bytes.saturating_sub(rem_der.saturating_add(rem_snap));
+                cache.enforce_quota_owned(own_target)
+            } else {
+                (0, 0, owned_bytes)
+            };
+
+        (
+            e_snap.saturating_add(e_der).saturating_add(e_own),
+            f_snap.saturating_add(f_der).saturating_add(f_own),
+            rem_snap.saturating_add(rem_der).saturating_add(rem_own),
+        )
+    })
+    .await
+    .unwrap_or((0, 0, 0));
     if evicted_files > 0 {
         state.invalidate_stats_cache();
         if let Ok(mut guard) = state.telemetry_cache.write() {
@@ -1004,6 +901,10 @@ async fn handle_ws_telemetry_with_timeouts(
     idle_timeout: Duration,
     send_timeout: Duration,
 ) {
+    let mut shutdown_rx = state.subscribe_shutdown();
+    if *shutdown_rx.borrow() {
+        return;
+    }
     let mut interval = tokio::time::interval(push_interval);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut last_activity = tokio::time::Instant::now();
@@ -1015,6 +916,15 @@ async fn handle_ws_telemetry_with_timeouts(
 
     loop {
         tokio::select! {
+            _ = AppState::wait_for_shutdown(&mut shutdown_rx) => {
+                let _ = send_telemetry_ws_message(
+                    &mut socket,
+                    Message::Close(None),
+                    Duration::from_millis(250),
+                )
+                .await;
+                break;
+            }
             _ = ping_interval.tick() => {
                 if tokio::time::Instant::now().saturating_duration_since(last_activity) >= idle_timeout {
                     break;
@@ -1295,7 +1205,7 @@ fn parse_dot_hdf5_shard(file_name: &str) -> Option<(String, u32, &'static str)> 
 }
 
 /// Fast peek inside a child directory to detect `snapdir_*` / multi-file HDF5 shard folders
-/// without opening any HDF5 files or stalling on massive non-simulation directories.
+/// without opening any HDF5 files, aligned with `resolve_directory_shards` in `cgs-core`.
 fn peek_snapshot_dir(dir_path: &std::path::Path, dir_name: &str) -> Option<(usize, u64)> {
     if matches!(
         dir_name,
@@ -1303,48 +1213,62 @@ fn peek_snapshot_dir(dir_path: &std::path::Path, dir_name: &str) -> Option<(usiz
     ) {
         return None;
     }
+    let dir_canonical = std::fs::canonicalize(dir_path).ok();
     let rd = std::fs::read_dir(dir_path).ok()?;
-    let mut groups: HashMap<(String, &'static str), Vec<(u32, PathBuf)>> = HashMap::new();
-    let mut scanned = 0usize;
+    let mut groups: BTreeMap<String, Vec<(u32, PathBuf)>> = BTreeMap::new();
 
     for item in rd {
-        scanned += 1;
-        if scanned > 4096 {
-            break;
-        }
         let Ok(ent) = item else { continue };
         let fname_os = ent.file_name();
         let fname = fname_os.to_string_lossy();
-        if let Some((prefix, idx, ext)) = parse_dot_hdf5_shard(&fname) {
-            groups
-                .entry((prefix, ext))
-                .or_default()
-                .push((idx, ent.path()));
+        if fname.is_empty() || fname.starts_with('.') {
+            continue;
+        }
+        let ep = ent.path();
+        let Ok(sym_meta) = std::fs::symlink_metadata(&ep) else {
+            continue;
+        };
+        if sym_meta.file_type().is_symlink() {
+            let Some(root) = dir_canonical.as_deref() else {
+                continue;
+            };
+            let Ok(resolved) = std::fs::canonicalize(&ep) else {
+                continue;
+            };
+            if !resolved.starts_with(root) || !resolved.is_file() {
+                continue;
+            }
+        } else if !sym_meta.is_file() {
+            continue;
+        }
+        if let Some((prefix, idx, _ext)) = parse_dot_hdf5_shard(&fname) {
+            groups.entry(prefix).or_default().push((idx, ep));
         }
     }
 
-    let best = groups.into_values().max_by_key(|v| v.len())?;
-    let count = best.len();
-    let looks_like_snapdir = dir_name
-        .get(..7)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("snapdir"));
-    if count >= 2 || (looks_like_snapdir && count >= 1) {
-        let total_bytes = if count <= 32 {
-            best.iter()
-                .filter_map(|(_, p)| std::fs::metadata(p).ok().map(|m| m.len()))
-                .sum()
-        } else {
-            let first_len = best
-                .iter()
-                .min_by_key(|(idx, _)| *idx)
-                .and_then(|(_, p)| std::fs::metadata(p).ok().map(|m| m.len()))
-                .unwrap_or(0);
-            first_len.saturating_mul(count as u64)
-        };
-        Some((count, total_bytes))
-    } else {
-        None
+    // Largest group with >= 2 shards; ties go to the lexicographically first prefix (BTreeMap order + strict `>`).
+    let mut best: Option<Vec<(u32, PathBuf)>> = None;
+    for (_prefix, entries) in groups {
+        if entries.len() < 2 || best.as_ref().is_some_and(|cur| entries.len() <= cur.len()) {
+            continue;
+        }
+        best = Some(entries);
     }
+    let best = best?;
+    let count = best.len();
+    let total_bytes = if count <= 32 {
+        best.iter()
+            .filter_map(|(_, p)| std::fs::metadata(p).ok().map(|m| m.len()))
+            .sum()
+    } else {
+        let first_len = best
+            .iter()
+            .min_by(|(ia, pa), (ib, pb)| ia.cmp(ib).then_with(|| pa.cmp(pb)))
+            .and_then(|(_, p)| std::fs::metadata(p).ok().map(|m| m.len()))
+            .unwrap_or(0);
+        first_len.saturating_mul(count as u64)
+    };
+    Some((count, total_bytes))
 }
 
 fn collect_fs_shortcuts(home_dir: Option<&std::path::Path>) -> Vec<FsShortcut> {
@@ -1438,9 +1362,8 @@ pub(crate) fn list_local_fs_dir_with_roots(
     let mut entries = Vec::with_capacity(64);
     // Collect dot-indexed HDF5 shard candidates in this directory to collapse >=2 siblings
     // (e.g. snapshot_600.0.hdf5 .. snapshot_600.679.hdf5 -> 1 collapsed entry)
-    type ShardGroupKey = (String, &'static str);
     type ShardItem = (u32, String, String, u64);
-    let mut shard_groups: HashMap<ShardGroupKey, Vec<ShardItem>> = HashMap::new();
+    let mut shard_groups: BTreeMap<String, Vec<ShardItem>> = BTreeMap::new();
 
     for item in read_dir {
         let Ok(entry) = item else {
@@ -1523,8 +1446,8 @@ pub(crate) fn list_local_fs_dir_with_roots(
         let is_hdf5 = fmt_badge == Some("hdf5");
         // Group numbered HDF5 shard files so 2..680 shards collapse into a single entry
         if is_hdf5 {
-            if let Some((prefix, idx, ext)) = parse_dot_hdf5_shard(&name) {
-                shard_groups.entry((prefix, ext)).or_default().push((
+            if let Some((prefix, idx, _ext)) = parse_dot_hdf5_shard(&name) {
+                shard_groups.entry(prefix).or_default().push((
                     idx,
                     name,
                     resolved_path.to_string_lossy().into_owned(),
@@ -1548,7 +1471,7 @@ pub(crate) fn list_local_fs_dir_with_roots(
     }
 
     for (_group_key, mut shards) in shard_groups {
-        shards.sort_by_key(|(idx, _, _, _)| *idx);
+        shards.sort_by(|(ia, na, _, _), (ib, nb, _, _)| ia.cmp(ib).then_with(|| na.cmp(nb)));
         let count = shards.len();
         let total_bytes: u64 = shards.iter().map(|(_, _, _, sz)| *sz).sum();
         let (_, first_name, first_path, _) = shards.remove(0);
@@ -1802,6 +1725,16 @@ mod bounded_http_tests {
         .await;
         assert!(!oversized.update_available);
         assert_eq!(oversized.status, "releases_page");
+
+        // 3. Non-2xx (e.g. 403 rate limit / unconfigured endpoint) falls back to releases_page
+        let missing_route = check_update_from_url(
+            &state,
+            &format!("http://{addr}/releases/nonexistent"),
+            1024,
+        )
+        .await;
+        assert!(!missing_route.update_available);
+        assert_eq!(missing_route.status, "releases_page");
 
         handle.abort();
         let _ = std::fs::remove_dir_all(&tmp_dir);
@@ -2197,5 +2130,121 @@ mod bounded_http_tests {
             parse_dot_hdf5_shard("snapshot_099.0.H5"),
             Some(("snapshot_099".to_string(), 0, "h5"))
         );
+    }
+
+    #[test]
+    fn peek_snapshot_dir_deterministic_tie_break_dotfile_symlink_and_single_shard_snapdir() {
+        let base = std::env::temp_dir().join(format!(
+            "cgs-r33-peek-snapdir-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let tie_dir = base.join("snapdir_tie");
+        let single_dir = base.join("snapdir_single");
+        let outside_dir = base.join("outside");
+        std::fs::create_dir_all(&tie_dir).unwrap();
+        std::fs::create_dir_all(&single_dir).unwrap();
+        std::fs::create_dir_all(&outside_dir).unwrap();
+
+        // Two equal-size groups: "alpha" (2 x 100B, mixed .hdf5/.h5) vs "zeta" (2 x 500B).
+        // Deterministic BTreeMap tie-breaking must always pick "alpha" (200B total).
+        std::fs::write(tie_dir.join("alpha.0.hdf5"), vec![0u8; 100]).unwrap();
+        std::fs::write(tie_dir.join("alpha.1.h5"), vec![0u8; 100]).unwrap();
+        std::fs::write(tie_dir.join("zeta.0.hdf5"), vec![0u8; 500]).unwrap();
+        std::fs::write(tie_dir.join("zeta.1.hdf5"), vec![0u8; 500]).unwrap();
+        // Dotfiles must be ignored even if they form a larger group.
+        for i in 0..4 {
+            std::fs::write(tie_dir.join(format!(".hidden.{i}.hdf5")), vec![0u8; 64]).unwrap();
+        }
+        #[cfg(unix)]
+        {
+            let ext = outside_dir.join("ext.hdf5");
+            std::fs::write(&ext, vec![0u8; 999]).unwrap();
+            std::os::unix::fs::symlink(&ext, tie_dir.join("zeta.2.hdf5")).unwrap();
+        }
+
+        let peeked = peek_snapshot_dir(&tie_dir, "snapdir_tie")
+            .expect("should detect multi-file snapshot dir");
+        assert_eq!(peeked, (2, 200));
+
+        // A 1-file snapdir_* must NOT be tagged as hdf5-multifile.
+        std::fs::write(single_dir.join("snap_001.0.hdf5"), vec![0u8; 128]).unwrap();
+        assert_eq!(
+            peek_snapshot_dir(&single_dir, "snapdir_single"),
+            None,
+            "1-file snapdir_* must not be classified as hdf5-multifile"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn cache_clear_and_quota_handlers_honor_pins_tmp_files_and_update_disk_cache_max_bytes() {
+        use axum::{body::Body, http::Request};
+        use http_body_util::BodyExt;
+        use tower::ServiceExt;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-r16-sys-cache-handlers-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cache_dir = tmp.join("cache");
+        let hf_dir = cache_dir.join("hf");
+        std::fs::create_dir_all(&hf_dir).unwrap();
+
+        let state = AppState::new(tmp.join("ui"), &cache_dir);
+        let pinned_path = hf_dir.join("pinned.bin");
+        let unpinned_path = hf_dir.join("unpinned.bin");
+        let active_tmp = hf_dir.join(".inflight.bin.123.0.tmp");
+        std::fs::write(&pinned_path, vec![b'P'; 1024]).unwrap();
+        std::fs::write(&unpinned_path, vec![b'U'; 2048]).unwrap();
+        std::fs::write(&active_tmp, vec![b'T'; 512]).unwrap();
+
+        let pin = state.cache.pin_path(&pinned_path);
+        let app = crate::build_router(state.clone());
+
+        // 1. POST /api/cache/clear deletes unpinned, preserves pinned + active .tmp
+        let resp_clear = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/cache/clear")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_clear.status(), StatusCode::OK);
+        let clear_json: CacheClearResponse =
+            serde_json::from_slice(&resp_clear.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(clear_json.cleared_files, 1);
+        assert!(!unpinned_path.exists());
+        assert!(pinned_path.exists());
+        assert!(active_tmp.exists());
+
+        // 2. POST /api/cache/quota updates state.cache.max_bytes()
+        let resp_quota = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/cache/quota")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(r#"{"quota_mb":512}"#))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_quota.status(), StatusCode::OK);
+        assert_eq!(state.cache.max_bytes(), 512 * 1024 * 1024);
+
+        drop(pin);
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

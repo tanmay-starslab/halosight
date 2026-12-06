@@ -1,6 +1,6 @@
 import '../styles/project-bundle-modal.css';
 import { API_BASE } from '../api/client';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import { APP_VERSION, CATALOG_OBJECTS, ensureFullCatalogLoaded, isFullCatalogLoaded } from '../data/catalog';
 import {
   buildLocalFallbackQuery,
@@ -10,6 +10,7 @@ import {
   isValidFieldId,
   isValidThemeMode,
   isValidUiMode,
+  MAX_PROJECT_BUNDLE_BYTES,
   type ProjectActiveLabSpec,
   type ProjectDatasetSpec,
   type ProjectReproducibilityCard,
@@ -62,7 +63,7 @@ export type ProjectBundleTabId = 'save-restore' | 'templates' | 'reproducibility
 
 export interface ProjectBundleModalOptions {
   captureCurrentBundle: () => CgsProjectBundle;
-  applyProjectBundle: (bundle: CgsProjectBundle, opts?: { openLab?: boolean }) => void;
+  applyProjectBundle: (bundle: CgsProjectBundle, opts?: { openLab?: boolean }) => void | Promise<void>;
   captureWorkspaceSession?: () => WorkspaceSessionBundleV1;
   applyWorkspaceSession?: (
     session: WorkspaceSessionBundleV1,
@@ -349,7 +350,9 @@ export class ProjectBundleModal {
       viewport: nextViewport,
       notes: nextNotes,
       tags: nextTags,
+      fingerprint: '',
     }).bundle;
+    this.latestReport = null;
     this.syncDraftInputs();
     this.renderLiveSummary();
     if (this.openFlag) {
@@ -402,13 +405,13 @@ export class ProjectBundleModal {
         </header>
 
         <nav class="pb-tabs" role="tablist" aria-label="Project Bundler sections">
-          <button type="button" class="pb-tab-btn active" role="tab" data-pb-tab="save-restore" aria-selected="true">
+          <button type="button" class="pb-tab-btn active" role="tab" tabindex="0" data-pb-tab="save-restore" aria-selected="true">
             1. Save, Restore &amp; Deep Link
           </button>
-          <button type="button" class="pb-tab-btn" role="tab" data-pb-tab="templates" aria-selected="false">
+          <button type="button" class="pb-tab-btn" role="tab" tabindex="-1" data-pb-tab="templates" aria-selected="false">
             2. Starter Templates &amp; Recent Projects
           </button>
-          <button type="button" class="pb-tab-btn" role="tab" data-pb-tab="reproducibility" aria-selected="false">
+          <button type="button" class="pb-tab-btn" role="tab" tabindex="-1" data-pb-tab="reproducibility" aria-selected="false">
             3. JOSS / ApJ Reproducibility Card
           </button>
         </nav>
@@ -760,11 +763,7 @@ export class ProjectBundleModal {
   }
 
   private syncTabUi(): void {
-    this.el.querySelectorAll<HTMLButtonElement>('[data-pb-tab]').forEach((btn) => {
-      const active = btn.dataset.pbTab === this.activeTab;
-      btn.classList.toggle('active', active);
-      btn.setAttribute('aria-selected', String(active));
-    });
+    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-pb-tab]')), (btn) => btn.dataset.pbTab === this.activeTab);
     this.el.querySelectorAll<HTMLElement>('[data-pb-pane]').forEach((pane) => {
       pane.hidden = pane.dataset.pbPane !== this.activeTab;
     });
@@ -1046,12 +1045,27 @@ export class ProjectBundleModal {
       await this.handleImportWorkspaceSessionFile(file);
       return;
     }
+    if (file.size > MAX_PROJECT_BUNDLE_BYTES) {
+      const msg = `Project bundle exceeds maximum allowed size of ${Math.round(MAX_PROJECT_BUNDLE_BYTES / (1024 * 1024))} MiB (${file.size} bytes).`;
+      this.setStatus('error', `Rejected "${file.name}": ${msg}`);
+      uisfx.play('click');
+      this.opts.onNotify?.('Project bundle rejected', msg);
+      return;
+    }
     const gen = this.invalidateDraftRequests();
     const ctrl = new AbortController();
     this.draftAbortCtrl = ctrl;
     try {
       const text = await file.text();
       if (ctrl.signal.aborted || gen !== this.draftGeneration) return;
+      const textBytes = new TextEncoder().encode(text).byteLength;
+      if (textBytes > MAX_PROJECT_BUNDLE_BYTES) {
+        const msg = `Project bundle exceeds maximum allowed size of ${Math.round(MAX_PROJECT_BUNDLE_BYTES / (1024 * 1024))} MiB (${textBytes} bytes).`;
+        this.setStatus('error', `Rejected "${file.name}": ${msg}`);
+        uisfx.play('click');
+        this.opts.onNotify?.('Project bundle rejected', msg);
+        return;
+      }
       if (isWorkspaceSessionCandidate(file.name, text)) {
         await this.importWorkspaceSessionText(file.name, text, gen);
         return;
@@ -1079,8 +1093,8 @@ export class ProjectBundleModal {
         this.opts.onNotify?.('Project bundle validation failed', errDetail);
         return;
       }
-      const normalizedBundle = sanitizeProjectBundle(report.normalized).bundle;
-      this.latestReport = { ...report, normalized: normalizedBundle };
+      const normalizedBundle = report.normalized;
+      this.latestReport = report;
       this.draftBundle = normalizedBundle;
       this.syncDraftInputs();
       this.renderLiveSummary();
@@ -1103,7 +1117,7 @@ export class ProjectBundleModal {
         );
       }
 
-      this.opts.applyProjectBundle(normalizedBundle, { openLab: false });
+      await this.opts.applyProjectBundle(normalizedBundle, { openLab: false });
       uisfx.play('select');
       this.opts.onNotify?.('Restored project bundle', normalizedBundle.title);
     } catch (err) {

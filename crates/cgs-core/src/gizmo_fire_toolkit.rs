@@ -36,13 +36,13 @@ use std::time::{Duration, Instant};
 // ============================================================================
 
 /// Gravitational constant in kpc (km/s)^2 / M_sun.
-pub const G_KPC_KMS2_MSUN: f64 = 4.3009172706e-6;
+pub const G_KPC_KMS2_MSUN: f64 = crate::cosmology::G_KPC_KMS2_MSUN;
 /// Planck18 Hubble constant H0 in km/s/Mpc.
-pub const PLANCK18_H0: f64 = 67.4;
+pub const PLANCK18_H0: f64 = crate::cosmology::PLANCK18_H0_KMS_MPC;
 /// Planck18 matter density parameter Omega_m0.
-pub const PLANCK18_OMEGA_M: f64 = 0.315;
+pub const PLANCK18_OMEGA_M: f64 = crate::cosmology::PLANCK18_OMEGA_M;
 /// Planck18 dark energy density parameter Omega_L0.
-pub const PLANCK18_OMEGA_L: f64 = 0.685;
+pub const PLANCK18_OMEGA_L: f64 = crate::cosmology::PLANCK18_OMEGA_L;
 /// Seconds per year.
 const SEC_PER_YR: f64 = 3.15576e7;
 /// Core-collapse supernova energy in erg.
@@ -59,8 +59,15 @@ pub const FIDUCIAL_PSTAR_OVER_MSTAR_KMS: f64 = 3000.0;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const STATUS_CACHE_TTL: Duration = Duration::from_secs(60);
 
-static BRIDGE_STATUS_CACHE: OnceLock<Mutex<Option<(Instant, GizmoFireBridgeStatus)>>> =
-    OnceLock::new();
+#[derive(Debug, Clone)]
+struct CachedBridgeEntry {
+    cached_at: Instant,
+    python_exe: String,
+    isolate_managed: bool,
+    status: GizmoFireBridgeStatus,
+}
+
+static BRIDGE_STATUS_CACHE: OnceLock<Mutex<Option<CachedBridgeEntry>>> = OnceLock::new();
 
 // ============================================================================
 // Presets & Request / Response Types
@@ -99,6 +106,17 @@ impl GizmoFirePreset {
             }
             _ => None,
         }
+    }
+
+    /// Return all 5 calibrated FIRE-2 preset specifications.
+    pub fn all() -> [Self; 5] {
+        [
+            Self::M12iLatteMw,
+            Self::M12fBurstyZ2,
+            Self::M11qDwarfStarburst,
+            Self::M10qIsolatedDwarf,
+            Self::M13a1MassiveGroup,
+        ]
     }
 
     pub fn spec(self) -> GizmoFirePresetSpec {
@@ -309,6 +327,11 @@ pub struct GizmoFireSummary {
 pub struct GizmoFireResult {
     pub toolkit_id: String,
     pub engine_mode: String,
+    pub engine_used: String,
+    pub upstream_executed: bool,
+    pub upstream_version: Option<String>,
+    pub env_group: Option<String>,
+    pub warnings: Vec<String>,
     pub config: GizmoFireResolvedConfig,
     pub summary: GizmoFireSummary,
     pub sfh_timeline: Vec<GizmoSfhPoint>,
@@ -329,10 +352,13 @@ pub struct GizmoFireBridgeStatus {
     pub python_version: Option<String>,
     pub gizmo_analysis_available: bool,
     pub gizmo_analysis_version: Option<String>,
+    pub halo_analysis_available: bool,
+    pub halo_analysis_version: Option<String>,
     pub fire_studio_available: bool,
     pub fire_studio_version: Option<String>,
     pub h5py_available: bool,
     pub external_bridge_ready: bool,
+    pub env_group: Option<String>,
     pub install_command: String,
 }
 
@@ -1021,7 +1047,12 @@ pub fn run_gizmo_fire_toolkit(req: &GizmoFireRequest) -> Result<GizmoFireResult,
 
     Ok(GizmoFireResult {
         toolkit_id: "gizmo-fire".to_string(),
-        engine_mode: "native_rust".to_string(),
+        engine_mode: "analytical_preview".to_string(),
+        engine_used: "builtin_rust".to_string(),
+        upstream_executed: false,
+        upstream_version: None,
+        env_group: None,
+        warnings: Vec::new(),
         config,
         summary,
         sfh_timeline,
@@ -1031,6 +1062,11 @@ pub fn run_gizmo_fire_toolkit(req: &GizmoFireRequest) -> Result<GizmoFireResult,
         run_fire_studio_py,
         bibtex,
     })
+}
+
+/// Return specifications for all 5 calibrated FIRE-2 / GIZMO halo presets.
+pub fn gizmo_fire_presets() -> Vec<GizmoFirePresetSpec> {
+    GizmoFirePreset::all().into_iter().map(GizmoFirePreset::spec).collect()
 }
 
 // ============================================================================
@@ -1124,12 +1160,16 @@ pub fn generate_fire_studio_script(
 """
 HaloSight Dual-Engine Export: FIRE_studio Multiphase Gas & Star Rendering
 Halo: {halo} | z = {z:.3} | R_vir = {rvir:.1} kpc | CR Feedback: {cr}
-Requires: pip install fire_studio
+Requires: pip install gizmo-analysis halo-analysis firestudio h5py
 """
 
 import os
-from fire_studio.studios.gas_studio import GasStudio
-from fire_studio.studios.star_studio import StarStudio
+try:
+    from firestudio.studios.gas_studio import GasStudio
+    from firestudio.studios.star_studio import StarStudio
+except ImportError:
+    from fire_studio.studios.gas_studio import GasStudio
+    from fire_studio.studios.star_studio import StarStudio
 
 SIMULATION_DIR = "./{halo}"
 OUTPUT_DIR = "./fire_studio_outputs_{halo}"
@@ -1231,11 +1271,60 @@ pub fn gizmo_fire_bibtex() -> String {
 struct PyBridgeProbeJson {
     python_version: Option<String>,
     gizmo_analysis: Option<String>,
+    halo_analysis: Option<String>,
     fire_studio: Option<String>,
     h5py: Option<String>,
 }
 
-fn native_only_bridge_status() -> GizmoFireBridgeStatus {
+const GIZMO_INSTALL_CMD: &str = "pip install gizmo-analysis halo-analysis firestudio h5py";
+
+/// Resolve Python executable from environment variables using HaloSight precedence:
+/// `CGS_PYTHON` -> `CGS_PYTHON_ENV` -> `VIRTUAL_ENV` -> `CONDA_PREFIX` -> `"python3"`.
+pub fn resolve_python_executable_from_env_vars(
+    cgs_python: Option<&str>,
+    cgs_python_env: Option<&str>,
+    virtual_env: Option<&str>,
+    conda_prefix: Option<&str>,
+) -> String {
+    if let Some(py) = cgs_python.map(str::trim).filter(|s| !s.is_empty()) {
+        return py.to_string();
+    }
+    for env_root in [cgs_python_env, virtual_env, conda_prefix]
+        .into_iter()
+        .flatten()
+    {
+        let trimmed = env_root.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let base = std::path::Path::new(trimmed);
+        if base.is_file() {
+            return base.to_string_lossy().into_owned();
+        }
+        for rel in ["bin/python3", "bin/python", "Scripts/python.exe"] {
+            let candidate = base.join(rel);
+            if candidate.is_file() {
+                return candidate.to_string_lossy().into_owned();
+            }
+        }
+    }
+    "python3".to_string()
+}
+
+fn resolve_python_from_process_env() -> String {
+    let cgs_py = std::env::var("CGS_PYTHON").ok();
+    let cgs_py_env = std::env::var("CGS_PYTHON_ENV").ok();
+    let venv = std::env::var("VIRTUAL_ENV").ok();
+    let conda = std::env::var("CONDA_PREFIX").ok();
+    resolve_python_executable_from_env_vars(
+        cgs_py.as_deref(),
+        cgs_py_env.as_deref(),
+        venv.as_deref(),
+        conda.as_deref(),
+    )
+}
+
+fn native_only_bridge_status(env_group: Option<&str>) -> GizmoFireBridgeStatus {
     GizmoFireBridgeStatus {
         toolkit_id: "gizmo-fire".to_string(),
         native_engine: "cgs-core::gizmo_fire_toolkit (Rust)".to_string(),
@@ -1244,32 +1333,61 @@ fn native_only_bridge_status() -> GizmoFireBridgeStatus {
         python_version: None,
         gizmo_analysis_available: false,
         gizmo_analysis_version: None,
+        halo_analysis_available: false,
+        halo_analysis_version: None,
         fire_studio_available: false,
         fire_studio_version: None,
         h5py_available: false,
         external_bridge_ready: false,
-        install_command: "pip install gizmo_analysis fire_studio h5py".to_string(),
+        env_group: env_group.map(str::to_string),
+        install_command: GIZMO_INSTALL_CMD.to_string(),
     }
 }
 
-fn run_bounded_python_probe(timeout: Duration) -> Option<PyBridgeProbeJson> {
+fn run_bounded_python_probe_with_exe(
+    python_exe: &str,
+    isolate_managed: bool,
+    timeout: Duration,
+) -> Option<PyBridgeProbeJson> {
     const PROBE_SCRIPT: &str = r#"import importlib.metadata as md, importlib.util as iu, json, platform
-def pkg_ver(name):
-    if iu.find_spec(name) is None:
+def pkg_ver(import_names, dist_names):
+    found = False
+    for name in import_names:
+        try:
+            if iu.find_spec(name) is not None:
+                found = True
+                break
+        except Exception:
+            continue
+    if not found:
         return None
-    try:
-        return md.version(name)
-    except Exception:
-        return "installed"
+    for dist in dist_names:
+        try:
+            return md.version(dist)
+        except Exception:
+            continue
+    return "installed"
 print(json.dumps({
     "python_version": platform.python_version(),
-    "gizmo_analysis": pkg_ver("gizmo_analysis"),
-    "fire_studio": pkg_ver("fire_studio"),
-    "h5py": pkg_ver("h5py"),
+    "gizmo_analysis": pkg_ver(("gizmo_analysis",), ("gizmo-analysis", "gizmo_analysis")),
+    "halo_analysis": pkg_ver(("halo_analysis",), ("halo-analysis", "halo_analysis")),
+    "fire_studio": pkg_ver(("firestudio", "fire_studio"), ("firestudio", "fire-studio", "fire_studio")),
+    "h5py": pkg_ver(("h5py",), ("h5py",)),
 }))"#;
 
-    let mut cmd = Command::new("python3");
+    let mut cmd = Command::new(python_exe);
     cmd.args(["-I", "-c", PROBE_SCRIPT]);
+    if isolate_managed {
+        for var in [
+            "PYTHONPATH",
+            "PYTHONHOME",
+            "PYTHONSTARTUP",
+            "PYTHONUSERBASE",
+        ] {
+            cmd.env_remove(var);
+        }
+        cmd.env("PYTHONNOUSERSITE", "1");
+    }
     let output = crate::subprocess_probe::run_bounded_command_timeout(
         &mut cmd,
         timeout,
@@ -1283,25 +1401,51 @@ print(json.dumps({
     serde_json::from_slice::<PyBridgeProbeJson>(&output.stdout).ok()
 }
 
-/// Detect local `gizmo_analysis` / `fire_studio` Python availability with a 60 s TTL cache
-/// and strict <= 3 s bounded subprocess timeout. Never exposes `sys.executable` or host paths.
-pub fn detect_gizmo_fire_bridge() -> GizmoFireBridgeStatus {
+/// Detect local `gizmo_analysis` / `halo_analysis` / `firestudio` (`fire_studio`) Python
+/// availability using an explicit Python executable (or `CGS_PYTHON` / `CGS_PYTHON_ENV` /
+/// `VIRTUAL_ENV` / `CONDA_PREFIX` / `python3`), with optional isolation, 60 s TTL cache keyed by
+/// `(python_exe, isolate_managed)`, and `?refresh=1` cache bypass. Never exposes `sys.executable`
+/// or host paths.
+pub fn detect_gizmo_fire_bridge_with_python(
+    python_exe: Option<&str>,
+    isolate_managed: bool,
+    env_group: Option<&str>,
+    refresh: bool,
+) -> GizmoFireBridgeStatus {
+    let resolved_py = python_exe
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(resolve_python_from_process_env);
+
     let cache = BRIDGE_STATUS_CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = cache.lock() {
-        if let Some((cached_at, ref status)) = *guard {
-            if cached_at.elapsed() < STATUS_CACHE_TTL {
-                return status.clone();
+    if !refresh {
+        if let Ok(guard) = cache.lock() {
+            if let Some(ref entry) = *guard {
+                if entry.cached_at.elapsed() < STATUS_CACHE_TTL
+                    && entry.python_exe == resolved_py
+                    && entry.isolate_managed == isolate_managed
+                {
+                    let mut out = entry.status.clone();
+                    if env_group.is_some() {
+                        out.env_group = env_group.map(str::to_string);
+                    }
+                    return out;
+                }
             }
         }
     }
 
-    let status = match run_bounded_python_probe(PROBE_TIMEOUT) {
+    let status = match run_bounded_python_probe_with_exe(&resolved_py, isolate_managed, PROBE_TIMEOUT)
+    {
         Some(p) => {
             let py_ver = sanitize_version_string(p.python_version);
             let gizmo_ver = sanitize_version_string(p.gizmo_analysis);
+            let halo_ver = sanitize_version_string(p.halo_analysis);
             let studio_ver = sanitize_version_string(p.fire_studio);
             let h5py_avail = p.h5py.is_some();
             let gizmo_avail = gizmo_ver.is_some();
+            let halo_avail = halo_ver.is_some();
             let studio_avail = studio_ver.is_some();
             GizmoFireBridgeStatus {
                 toolkit_id: "gizmo-fire".to_string(),
@@ -1311,20 +1455,35 @@ pub fn detect_gizmo_fire_bridge() -> GizmoFireBridgeStatus {
                 python_version: py_ver,
                 gizmo_analysis_available: gizmo_avail,
                 gizmo_analysis_version: gizmo_ver,
+                halo_analysis_available: halo_avail,
+                halo_analysis_version: halo_ver,
                 fire_studio_available: studio_avail,
                 fire_studio_version: studio_ver,
                 h5py_available: h5py_avail,
                 external_bridge_ready: gizmo_avail && studio_avail,
-                install_command: "pip install gizmo_analysis fire_studio h5py".to_string(),
+                env_group: env_group.map(str::to_string),
+                install_command: GIZMO_INSTALL_CMD.to_string(),
             }
         }
-        None => native_only_bridge_status(),
+        None => native_only_bridge_status(env_group),
     };
 
     if let Ok(mut guard) = cache.lock() {
-        *guard = Some((Instant::now(), status.clone()));
+        *guard = Some(CachedBridgeEntry {
+            cached_at: Instant::now(),
+            python_exe: resolved_py,
+            isolate_managed,
+            status: status.clone(),
+        });
     }
     status
+}
+
+/// Detect local `gizmo_analysis` / `firestudio` Python availability with a 60 s TTL cache
+/// and strict <= 3 s bounded subprocess timeout. Respects `CGS_PYTHON`, `CGS_PYTHON_ENV`,
+/// `VIRTUAL_ENV`, and `CONDA_PREFIX`, and never exposes `sys.executable` or host paths.
+pub fn detect_gizmo_fire_bridge() -> GizmoFireBridgeStatus {
+    detect_gizmo_fire_bridge_with_python(None, false, None, false)
 }
 
 // ============================================================================
@@ -1651,5 +1810,197 @@ mod tests {
             let ref_ovi = (ovi_amp * (-0.75 * pt.r_over_rvir).exp()).clamp(0.01, 0.98);
             assert!(rel(pt.f_cov_ovi, ref_ovi) <= 1.0e-12);
         }
+    }
+
+    #[test]
+    fn all_five_presets_including_m10q_isolated_dwarf_succeed_and_scale_physically() {
+        let presets = gizmo_fire_presets();
+        assert_eq!(presets.len(), 5);
+        let mut by_id = std::collections::BTreeMap::new();
+        for p in &presets {
+            let res = run_gizmo_fire_toolkit(&GizmoFireRequest {
+                preset: Some(p.id.to_string()),
+                ..Default::default()
+            })
+            .unwrap_or_else(|e| panic!("preset '{}' failed: {e}", p.id));
+            assert_eq!(res.engine_mode, "analytical_preview");
+            assert_eq!(res.engine_used, "builtin_rust");
+            assert!(!res.upstream_executed);
+            assert!(res.summary.r_vir_kpc.is_finite() && res.summary.r_vir_kpc > 0.0);
+            assert!(res.summary.v_vir_kms.is_finite() && res.summary.v_vir_kms > 0.0);
+            assert!(res.summary.eta_m_025rvir.is_finite() && res.summary.eta_m_025rvir > 0.0);
+            assert!(res.summary.eta_e_025rvir > 0.0 && res.summary.eta_e_025rvir <= 1.0);
+            assert!(res.summary.eta_z_025rvir > 0.0 && res.summary.eta_z_025rvir <= 1.0);
+            assert!(res.summary.t_dep_gyr.is_finite() && res.summary.t_dep_gyr > 0.0);
+            by_id.insert(p.id, res);
+        }
+
+        // Specific m10q_isolated_dwarf checks: ultra-faint/low-mass dwarf has high burstiness & eta_M
+        let m10q = &by_id["m10q_isolated_dwarf"];
+        let m12i = &by_id["m12i_latte_mw"];
+        assert!(
+            m10q.summary.eta_m_025rvir > 10.0 * m12i.summary.eta_m_025rvir,
+            "m10q eta_M ({}) should vastly exceed m12i eta_M ({})",
+            m10q.summary.eta_m_025rvir,
+            m12i.summary.eta_m_025rvir
+        );
+        assert!(
+            m10q.summary.measured_sigma_sfr_dex > m12i.summary.measured_sigma_sfr_dex,
+            "m10q SFH burstiness ({}) should exceed m12i ({})",
+            m10q.summary.measured_sigma_sfr_dex,
+            m12i.summary.measured_sigma_sfr_dex
+        );
+    }
+
+    #[test]
+    fn exported_python_scripts_pass_python_ast_parse() {
+        use std::io::Write;
+        let py = resolve_python_from_process_env();
+        let probe_ok = Command::new(&py)
+            .args(["-I", "-c", "import ast"])
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !probe_ok {
+            return;
+        }
+
+        for preset in gizmo_fire_presets() {
+            let res = run_gizmo_fire_toolkit(&GizmoFireRequest {
+                preset: Some(preset.id.to_string()),
+                halo_id: Some(format!("{}\"; os.system('evil') #", preset.halo_id)),
+                ..Default::default()
+            })
+            .unwrap();
+
+            for (kind, script) in [
+                ("run_gizmo_analysis_py", &res.run_gizmo_analysis_py),
+                ("run_fire_studio_py", &res.run_fire_studio_py),
+            ] {
+                let mut child = Command::new(&py)
+                    .args(["-I", "-c", "import ast, sys; ast.parse(sys.stdin.read())"])
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .expect("spawn python ast.parse");
+                child
+                    .stdin
+                    .as_mut()
+                    .unwrap()
+                    .write_all(script.as_bytes())
+                    .unwrap();
+                let out = child.wait_with_output().unwrap();
+                assert!(
+                    out.status.success(),
+                    "{kind} for preset {} failed ast.parse: {}",
+                    preset.id,
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn resolve_python_executable_respects_env_precedence() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-gf-py-resolve-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let venv_dir = tmp.join("venv");
+        let conda_dir = tmp.join("conda");
+        let cgs_env_dir = tmp.join("cgs_env");
+        std::fs::create_dir_all(venv_dir.join("bin")).unwrap();
+        std::fs::create_dir_all(conda_dir.join("bin")).unwrap();
+        std::fs::create_dir_all(cgs_env_dir.join("bin")).unwrap();
+        std::fs::write(venv_dir.join("bin/python3"), "").unwrap();
+        std::fs::write(conda_dir.join("bin/python3"), "").unwrap();
+        std::fs::write(cgs_env_dir.join("bin/python3"), "").unwrap();
+
+        assert_eq!(
+            resolve_python_executable_from_env_vars(
+                Some("/custom/cgs_py"),
+                Some(cgs_env_dir.to_str().unwrap()),
+                Some(venv_dir.to_str().unwrap()),
+                Some(conda_dir.to_str().unwrap()),
+            ),
+            "/custom/cgs_py"
+        );
+        assert_eq!(
+            resolve_python_executable_from_env_vars(
+                None,
+                Some(cgs_env_dir.to_str().unwrap()),
+                Some(venv_dir.to_str().unwrap()),
+                Some(conda_dir.to_str().unwrap()),
+            ),
+            cgs_env_dir.join("bin/python3").to_string_lossy()
+        );
+        assert_eq!(
+            resolve_python_executable_from_env_vars(
+                None,
+                None,
+                Some(venv_dir.to_str().unwrap()),
+                Some(conda_dir.to_str().unwrap()),
+            ),
+            venv_dir.join("bin/python3").to_string_lossy()
+        );
+        assert_eq!(
+            resolve_python_executable_from_env_vars(
+                None,
+                None,
+                None,
+                Some(conda_dir.to_str().unwrap()),
+            ),
+            conda_dir.join("bin/python3").to_string_lossy()
+        );
+        assert_eq!(
+            resolve_python_executable_from_env_vars(None, None, None, None),
+            "python3"
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bridge_probe_respects_python_override_and_refresh_bypass() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-gf-bridge-probe-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let fake_py = tmp.join("fake_python.sh");
+        let counter_file = tmp.join("calls.txt");
+
+        let script = format!(
+            "#!/usr/bin/env sh\necho 1 >> \"{}\"\ncount=$(wc -l < \"{}\")\necho '{{\"python_version\":\"3.12.9\",\"gizmo_analysis\":\"1.1\",\"halo_analysis\":\"1.1\",\"fire_studio\":\"2.1.'$count'\",\"h5py\":\"3.16.0\"}}'\n",
+            counter_file.display(),
+            counter_file.display(),
+        );
+        std::fs::write(&fake_py, script).unwrap();
+        std::fs::set_permissions(&fake_py, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let py_str = fake_py.to_str().unwrap();
+        let s1 = detect_gizmo_fire_bridge_with_python(Some(py_str), true, Some("cgm"), true);
+        assert!(s1.external_bridge_ready);
+        assert_eq!(s1.gizmo_analysis_version.as_deref(), Some("1.1"));
+        assert_eq!(s1.halo_analysis_version.as_deref(), Some("1.1"));
+        assert_eq!(s1.fire_studio_version.as_deref(), Some("2.1.1"));
+        assert_eq!(s1.env_group.as_deref(), Some("cgm"));
+
+        // Cached within 60s TTL for the same (python, isolate_managed)
+        let s2 = detect_gizmo_fire_bridge_with_python(Some(py_str), true, Some("cgm"), false);
+        assert_eq!(s2.fire_studio_version.as_deref(), Some("2.1.1"));
+
+        // refresh=true bypasses cache and re-runs the probe
+        let s3 = detect_gizmo_fire_bridge_with_python(Some(py_str), true, Some("cgm"), true);
+        assert_eq!(s3.fire_studio_version.as_deref(), Some("2.1.2"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

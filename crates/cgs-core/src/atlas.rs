@@ -8,8 +8,8 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::fs;
-use std::io;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{
     atomic::{AtomicU64, Ordering},
@@ -40,6 +40,23 @@ pub const DISK_CACHE_SUBDIRS: &[&str] = &[
     "portals-fallback",
     "derived",
     "snapcache",
+    "tng",
+    "tng-spectra",
+    "obs_archive",
+    "tap",
+    "zoom_multifile",
+];
+
+/// Subdirectories directly owned and pruned by [`DiskCache`] (excluding `"derived"` and
+/// `"snapcache"`, which are managed by their own [`crate::derived_cache::DerivedDiskCache`]
+/// instances with independent LRU maps and budgets).
+pub const DISK_CACHE_OWNED_SUBDIRS: &[&str] = &[
+    "hf",
+    "ism",
+    "cgm",
+    "icm",
+    "igm",
+    "portals-fallback",
     "tng",
     "tng-spectra",
     "obs_archive",
@@ -98,8 +115,12 @@ pub struct AtlasEntry {
     pub spatial_range: String,
     pub min_scale_kpc: f64,
     pub max_scale_kpc: f64,
+    #[serde(default)]
+    pub default_object_id: String,
     pub hf_repo_id: String,
     pub hf_base_url: String,
+    #[serde(default)]
+    pub hf_shard_repos: Vec<String>,
     pub portal_url: String,
     pub simulations: Vec<String>,
 }
@@ -129,10 +150,19 @@ impl AtlasRegistry {
                     spatial_range: "31 AU – 1 kpc".into(),
                     min_scale_kpc: 1.5e-7,
                     max_scale_kpc: 1.0,
-                    hf_repo_id: "tanmay-starslab/multiphase-ism".into(),
-                    hf_base_url: "https://huggingface.co/datasets/tanmay-starslab/multiphase-ism/resolve/main".into(),
-                    portal_url: "https://tanmay-starslab.github.io/multiphase-ism/".into(),
-                    simulations: vec!["TIGRESS".into(), "SILCC".into(), "STARFORGE".into()],
+                    default_object_id: "RTML_50pc".into(),
+                    hf_repo_id: "tanmay-starslab/ism-atlas-3d".into(),
+                    hf_base_url: "https://huggingface.co/datasets/tanmay-starslab/ism-atlas-3d/resolve/main".into(),
+                    hf_shard_repos: vec!["tanmay-starslab/ism-atlas-3d".into()],
+                    portal_url: "https://ism.tanmaysingh.uk/".into(),
+                    simulations: vec![
+                        "RTML-Athena++".into(),
+                        "Gronke-Oh / Cholla Cloud Crushing".into(),
+                        "McCourt-Gronke Thermal Instability Mist".into(),
+                        "STARFORGE / SILCC GMC & H II Bubble".into(),
+                        "TIGRESS / PRFM Clustered-SN Superbubble".into(),
+                        "TIGRESS-ISM".into(),
+                    ],
                 },
                 AtlasEntry {
                     scale: AtlasScale::Cgm,
@@ -143,15 +173,41 @@ impl AtlasRegistry {
                     spatial_range: "12 pc – 400 kpc".into(),
                     min_scale_kpc: 0.012,
                     max_scale_kpc: 400.0,
-                    hf_repo_id: "tanmay-starslab/cgm-atlas".into(),
-                    hf_base_url: "https://huggingface.co/datasets/tanmay-starslab/cgm-atlas/resolve/main".into(),
-                    portal_url: "https://tanmay-starslab.github.io/cgm-atlas/".into(),
+                    default_object_id: "488530".into(),
+                    hf_repo_id: "tanmay-starslab/tng50-sub488530-viz".into(),
+                    hf_base_url: "https://huggingface.co/datasets/tanmay-starslab/tng50-sub488530-viz/resolve/main".into(),
+                    hf_shard_repos: vec![
+                        "tanmay-starslab/tng50-sub488530-viz".into(),
+                        "tanmay-starslab/tng50-mwm31-web-0".into(),
+                        "tanmay-starslab/tng50-mwm31-web-1".into(),
+                        "tanmay-starslab/tng50-mwm31-web-2".into(),
+                        "tanmay-starslab/tng50-mwm31-web-3".into(),
+                        "tanmay-starslab/fire2-core-web-0".into(),
+                        "tanmay-starslab/fire2-core-web-1".into(),
+                        "tanmay-starslab/fire2-core-web-2".into(),
+                        "tanmay-starslab/fire2-core-web-3".into(),
+                        "tanmay-starslab/auriga-z0-web-0".into(),
+                        "tanmay-starslab/simba-z0-web-0".into(),
+                        "tanmay-starslab/tng-illustris-z0-web-0".into(),
+                        "tanmay-starslab/public-sims-web-0".into(),
+                    ],
+                    portal_url: "https://galaxies.tanmaysingh.uk/".into(),
                     simulations: vec![
                         "TNG50-1".into(),
+                        "TNG100-1".into(),
+                        "TNG300-1".into(),
+                        "Illustris-1".into(),
                         "FIRE-2".into(),
-                        "EAGLE".into(),
-                        "SIMBA".into(),
-                        "FOGGIE".into(),
+                        "Auriga".into(),
+                        "SIMBA-100".into(),
+                        "SIMBA-25".into(),
+                        "AGORA-AREPO".into(),
+                        "CAMELS-Astrid".into(),
+                        "CAMELS-CROCODILE".into(),
+                        "CAMELS-GZ28".into(),
+                        "CAMELS-IllustrisTNG".into(),
+                        "CAMELS-SIMBA".into(),
+                        "CAMELS-Swift-EAGLE".into(),
                     ],
                 },
                 AtlasEntry {
@@ -163,10 +219,21 @@ impl AtlasRegistry {
                     spatial_range: "15 kpc – 4 Mpc".into(),
                     min_scale_kpc: 15.0,
                     max_scale_kpc: 4_000.0,
-                    hf_repo_id: "tanmay-starslab/icm-atlas".into(),
-                    hf_base_url: "https://huggingface.co/datasets/tanmay-starslab/icm-atlas/resolve/main".into(),
-                    portal_url: "https://tanmay-starslab.github.io/icm-atlas/".into(),
-                    simulations: vec!["TNG-Cluster".into(), "TNG300-1".into(), "Magneticum".into()],
+                    default_object_id: "tngc_h14258311".into(),
+                    hf_repo_id: "tanmay-starslab/icm-atlas-web-0".into(),
+                    hf_base_url: "https://huggingface.co/datasets/tanmay-starslab/icm-atlas-web-0/resolve/main".into(),
+                    hf_shard_repos: vec![
+                        "tanmay-starslab/icm-atlas-web-0".into(),
+                        "tanmay-starslab/icm-atlas-web-1".into(),
+                        "tanmay-starslab/icm-atlas-3d-0".into(),
+                        "tanmay-starslab/icm-atlas-3d-1".into(),
+                    ],
+                    portal_url: "https://icm.tanmaysingh.uk/".into(),
+                    simulations: vec![
+                        "TNG-Cluster".into(),
+                        "TNG300-1".into(),
+                        "SIMBA-100".into(),
+                    ],
                 },
                 AtlasEntry {
                     scale: AtlasScale::Igm,
@@ -177,10 +244,19 @@ impl AtlasRegistry {
                     spatial_range: "25 kpc – 303 Mpc".into(),
                     min_scale_kpc: 25.0,
                     max_scale_kpc: 303_000.0,
-                    hf_repo_id: "tanmay-starslab/igm-atlas".into(),
-                    hf_base_url: "https://huggingface.co/datasets/tanmay-starslab/igm-atlas/resolve/main".into(),
-                    portal_url: "https://tanmay-starslab.github.io/igm-atlas/".into(),
-                    simulations: vec!["TNG300-1".into(), "TNG100-1".into(), "TNG50-1".into(), "CAMELS".into()],
+                    default_object_id: "simba100_cosmic_web".into(),
+                    hf_repo_id: "tanmay-starslab/igm-atlas-data".into(),
+                    hf_base_url: "https://huggingface.co/datasets/tanmay-starslab/igm-atlas-data/resolve/main".into(),
+                    hf_shard_repos: vec!["tanmay-starslab/igm-atlas-data".into()],
+                    portal_url: "https://igm.tanmaysingh.uk/".into(),
+                    simulations: vec![
+                        "SIMBA-100".into(),
+                        "CAMELS-IllustrisTNG-L50n512".into(),
+                        "TNG50-1".into(),
+                        "TNG100-1".into(),
+                        "TNG300-1".into(),
+                        "Illustris-1".into(),
+                    ],
                 },
             ],
         }
@@ -239,10 +315,95 @@ fn default_max_bytes_from_env() -> u64 {
         .saturating_mul(1024 * 1024)
 }
 
-fn is_temp_cache_file(path: &Path) -> bool {
+pub const ORPHAN_TMP_MAX_AGE: Duration = Duration::from_secs(3600);
+
+pub fn is_temp_cache_file(path: &Path) -> bool {
     path.file_name()
         .and_then(|n| n.to_str())
-        .is_some_and(|name| name.ends_with(".tmp") || name.ends_with(".cgs-tmp"))
+        .is_some_and(|name| {
+            name.ends_with(".tmp")
+                || name.ends_with(".cgs-tmp")
+                || name.ends_with(".part")
+                || name.ends_with(".part.meta")
+        })
+}
+
+pub fn is_cache_meta_sidecar(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name.starts_with('.') && name.ends_with(".cgs-meta.json"))
+}
+
+pub fn cache_meta_sidecar_path(path: &Path) -> Option<PathBuf> {
+    if is_temp_cache_file(path) || is_cache_meta_sidecar(path) {
+        return None;
+    }
+    let file_name = path.file_name()?.to_str()?;
+    Some(path.with_file_name(format!(".{file_name}.cgs-meta.json")))
+}
+
+fn sidecar_owner_path(sidecar: &Path) -> Option<PathBuf> {
+    let name = sidecar.file_name()?.to_str()?;
+    let stripped = name.strip_prefix('.')?.strip_suffix(".cgs-meta.json")?;
+    if stripped.is_empty() {
+        return None;
+    }
+    Some(sidecar.with_file_name(stripped))
+}
+
+fn validate_walkable_cache_root(cache_root: &Path) -> Option<PathBuf> {
+    if !cache_root.is_dir() {
+        return None;
+    }
+    let root_meta = fs::symlink_metadata(cache_root).ok()?;
+    if root_meta.file_type().is_symlink() {
+        return None;
+    }
+    let canonical_root = fs::canonicalize(cache_root).ok()?;
+    if canonical_root.parent().is_none() || canonical_root.components().count() < 2 {
+        return None;
+    }
+    Some(canonical_root)
+}
+
+/// Canonicalize the deepest existing ancestor of `path` and re-attach any non-existent
+/// trailing components (stripping `.` components). Ensures consistent path equality across
+/// relative roots, symlinked parent directories, and canonicalized paths passed from callers.
+fn canonicalize_best_effort(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    };
+
+    let mut cleaned = PathBuf::new();
+    for comp in abs.components() {
+        if comp != Component::CurDir {
+            cleaned.push(comp.as_os_str());
+        }
+    }
+
+    if let Ok(canon) = fs::canonicalize(&cleaned) {
+        return canon;
+    }
+
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let mut cur = cleaned.as_path();
+    while let Some(parent) = cur.parent() {
+        if let Some(name) = cur.file_name() {
+            tail.push(name.to_os_string());
+        }
+        if let Ok(mut canon) = fs::canonicalize(parent) {
+            for seg in tail.into_iter().rev() {
+                canon.push(seg);
+            }
+            return canon;
+        }
+        cur = parent;
+    }
+    cleaned
 }
 
 /// RAII guard pinning a cache path against concurrent TTL/LRU pruning until dropped.
@@ -273,12 +434,13 @@ impl Drop for DiskCachePinGuard {
 #[derive(Debug, Clone)]
 pub struct DiskCache {
     root: PathBuf,
-    max_bytes: u64,
+    max_bytes: Arc<AtomicU64>,
     json_ttl: Duration,
     binary_ttl: Duration,
     prune_interval: Duration,
     last_prune: Arc<Mutex<Option<Instant>>>,
     bytes_written_since_prune: Arc<AtomicU64>,
+    evictions: Arc<AtomicU64>,
     pinned: Arc<Mutex<HashMap<PathBuf, usize>>>,
 }
 
@@ -286,12 +448,13 @@ impl DiskCache {
     pub fn new(root: impl Into<PathBuf>) -> Self {
         Self {
             root: root.into(),
-            max_bytes: default_max_bytes_from_env(),
+            max_bytes: Arc::new(AtomicU64::new(default_max_bytes_from_env())),
             json_ttl: DEFAULT_DISK_CACHE_JSON_TTL,
             binary_ttl: DEFAULT_DISK_CACHE_BINARY_TTL,
             prune_interval: DEFAULT_DISK_CACHE_PRUNE_INTERVAL,
             last_prune: Arc::new(Mutex::new(None)),
             bytes_written_since_prune: Arc::new(AtomicU64::new(0)),
+            evictions: Arc::new(AtomicU64::new(0)),
             pinned: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -305,10 +468,51 @@ impl DiskCache {
             .fetch_add(bytes, Ordering::Relaxed);
     }
 
+    fn normalize_cache_key(&self, path: &Path) -> PathBuf {
+        if let Ok(rel) = path.strip_prefix(&self.root) {
+            let mut out = canonicalize_best_effort(&self.root);
+            for comp in rel.components() {
+                if comp != Component::CurDir {
+                    out.push(comp.as_os_str());
+                }
+            }
+            return out;
+        }
+        canonicalize_best_effort(path)
+    }
+
+    fn has_symlink_component_under_root(&self, path: &Path) -> bool {
+        let (mut cur, rel): (PathBuf, PathBuf) = if let Ok(r) = path.strip_prefix(&self.root) {
+            (self.root.clone(), r.to_path_buf())
+        } else {
+            let canon_root = canonicalize_best_effort(&self.root);
+            match path.strip_prefix(&canon_root) {
+                Ok(r) => (canon_root, r.to_path_buf()),
+                // Fail closed: any path outside `self.root` / `canon_root` must be refused.
+                Err(_) => return true,
+            }
+        };
+        for comp in rel.components() {
+            match comp {
+                Component::Normal(seg) => {
+                    cur.push(seg);
+                    if let Ok(meta) = fs::symlink_metadata(&cur) {
+                        if meta.file_type().is_symlink() {
+                            return true;
+                        }
+                    }
+                }
+                Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => return true,
+            }
+        }
+        false
+    }
+
     /// Pin `path` so concurrent TTL/LRU prune sweeps will not delete it until the returned
     /// guard is dropped.
     pub fn pin_path(&self, path: &Path) -> DiskCachePinGuard {
-        let key = path.to_path_buf();
+        let key = self.normalize_cache_key(path);
         let mut map = self
             .pinned
             .lock()
@@ -321,7 +525,7 @@ impl DiskCache {
     }
 
     pub fn with_max_bytes(mut self, max_bytes: u64) -> Self {
-        self.max_bytes = max_bytes;
+        self.max_bytes = Arc::new(AtomicU64::new(max_bytes));
         self
     }
 
@@ -341,7 +545,37 @@ impl DiskCache {
     }
 
     pub fn max_bytes(&self) -> u64 {
-        self.max_bytes
+        self.max_bytes.load(Ordering::Relaxed)
+    }
+
+    pub fn set_max_bytes(&self, max_bytes: u64) {
+        self.max_bytes.store(max_bytes, Ordering::Relaxed);
+    }
+
+    pub fn evictions(&self) -> u64 {
+        self.evictions.load(Ordering::Relaxed)
+    }
+
+    fn snapshot_pinned_paths(&self, canonical_root: Option<&Path>) -> Option<HashSet<PathBuf>> {
+        let map = self
+            .pinned
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if map.is_empty() {
+            return None;
+        }
+        let mut set = HashSet::with_capacity(map.len() * 2);
+        for p in map.keys() {
+            set.insert(p.clone());
+            if let Some(canon_root) = canonical_root {
+                if let Ok(rel) = p.strip_prefix(&self.root) {
+                    set.insert(canon_root.join(rel));
+                } else if let Ok(rel) = p.strip_prefix(canon_root) {
+                    set.insert(self.root.join(rel));
+                }
+            }
+        }
+        Some(set)
     }
 
     pub fn json_ttl(&self) -> Duration {
@@ -371,24 +605,58 @@ impl DiskCache {
 
     /// Compute a safe cache file path under `self.root` for `(scale, rel_path)`.
     pub fn safe_path(&self, scale: AtlasScale, rel_path: &str) -> Option<PathBuf> {
+        if rel_path.is_empty() || rel_path.contains(['\\', '\0']) {
+            return None;
+        }
         let mut out = self.root.join(scale.slug());
+        let mut pushed_normal = false;
         for comp in Path::new(rel_path).components() {
             match comp {
-                Component::Normal(seg) => out.push(seg),
+                Component::Normal(seg) => {
+                    if seg.is_empty() {
+                        return None;
+                    }
+                    out.push(seg);
+                    pushed_normal = true;
+                }
                 Component::CurDir => {}
                 Component::ParentDir | Component::RootDir | Component::Prefix(_) => return None,
             }
+        }
+        if !pushed_normal {
+            return None;
         }
         Some(out)
     }
 
     /// Read any cached file under `path` along with its `Fresh` / `Stale` TTL classification.
+    ///
+    /// Pins `path` against concurrent pruning, refuses symlinks (via `symlink_metadata` and
+    /// `O_NOFOLLOW` on Unix), and reads both metadata and bytes from the single opened file
+    /// descriptor to eliminate metadata/read TOCTOU races.
     pub fn read_path_checked(&self, path: &Path) -> Option<DiskCacheRead> {
-        let meta = fs::metadata(path).ok()?;
+        let _pin = self.pin_path(path);
+        if self.has_symlink_component_under_root(path) {
+            return None;
+        }
+        let pre_meta = fs::symlink_metadata(path).ok()?;
+        if pre_meta.file_type().is_symlink() || !pre_meta.is_file() {
+            return None;
+        }
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.custom_flags(libc::O_NOFOLLOW);
+        }
+        let mut file = opts.open(path).ok()?;
+        let meta = file.metadata().ok()?;
         if !meta.is_file() {
             return None;
         }
-        let bytes = fs::read(path).ok()?;
+        let mut bytes = Vec::with_capacity(meta.len().min(64 * 1024 * 1024) as usize);
+        file.read_to_end(&mut bytes).ok()?;
         let ttl = self.ttl_for_path(path);
         let age = meta
             .modified()
@@ -410,30 +678,83 @@ impl DiskCache {
     }
 
     pub fn read_cached(&self, scale: AtlasScale, rel_path: &str) -> Option<Vec<u8>> {
-        let path = self.safe_path(scale, rel_path)?;
-        fs::read(path).ok()
+        self.read_cached_checked(scale, rel_path).map(|r| r.bytes)
     }
 
     /// Atomically write `bytes` to `path` via a unique sibling temp file (`<name>.<pid>.<counter>.tmp`)
     /// + `fs::rename`, then trigger a throttled LRU byte-quota prune sweep.
     pub fn write_path_atomic(&self, path: &Path, bytes: &[u8]) -> io::Result<()> {
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)?;
+        let _pin = self.pin_path(path);
+        if self.has_symlink_component_under_root(path) {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "Refusing symlink in DiskCache write path",
+            ));
         }
-        let seq = DISK_CACHE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        if let Ok(meta) = fs::symlink_metadata(path) {
+            if meta.file_type().is_symlink() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "Refusing symlink at DiskCache destination",
+                ));
+            }
+        }
+
         let file_name = path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("cache");
-        let tmp_name = format!(".{file_name}.{}.{seq}.tmp", std::process::id());
-        let tmp_path = path.with_file_name(tmp_name);
 
-        if let Err(err) = fs::write(&tmp_path, bytes) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(err);
+        // Retry parent creation + temp-file write/rename on NotFound to survive the narrow
+        // window where a concurrent prune sweep removed an empty ancestor directory.
+        let mut last_err: Option<io::Error> = None;
+        for attempt in 0..8 {
+            if let Some(parent) = path.parent() {
+                if let Err(err) = fs::create_dir_all(parent) {
+                    if err.kind() == io::ErrorKind::NotFound && attempt < 7 {
+                        last_err = Some(err);
+                        continue;
+                    }
+                    return Err(err);
+                }
+            }
+            let seq = DISK_CACHE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+            let tmp_name = format!(".{file_name}.{}.{seq}.tmp", std::process::id());
+            let tmp_path = path.with_file_name(tmp_name);
+
+            let write_res = (|| -> io::Result<()> {
+                let mut opts = OpenOptions::new();
+                opts.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.custom_flags(libc::O_NOFOLLOW);
+                }
+                let mut file = opts.open(&tmp_path)?;
+                file.write_all(bytes)?;
+                file.flush()?;
+                Ok(())
+            })();
+            if let Err(err) = write_res {
+                let _ = fs::remove_file(&tmp_path);
+                if err.kind() == io::ErrorKind::NotFound && attempt < 7 {
+                    last_err = Some(err);
+                    continue;
+                }
+                return Err(err);
+            }
+            if let Err(err) = fs::rename(&tmp_path, path) {
+                let _ = fs::remove_file(&tmp_path);
+                if err.kind() == io::ErrorKind::NotFound && attempt < 7 {
+                    last_err = Some(err);
+                    continue;
+                }
+                return Err(err);
+            }
+            last_err = None;
+            break;
         }
-        if let Err(err) = fs::rename(&tmp_path, path) {
-            let _ = fs::remove_file(&tmp_path);
+        if let Some(err) = last_err {
             return Err(err);
         }
 
@@ -464,10 +785,13 @@ impl DiskCache {
     pub fn prune_if_due_excluding(&self, protected: Option<&Path>) -> Option<DiskPruneReport> {
         let now = Instant::now();
         let written = self.bytes_written_since_prune.load(Ordering::Relaxed);
-        let byte_threshold = (self.max_bytes / 8).max(1);
+        let byte_threshold = (self.max_bytes() / 8).max(1);
         let bytes_exceeded = written >= byte_threshold;
         {
-            let mut guard = self.last_prune.lock().ok()?;
+            let mut guard = self
+                .last_prune
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
             if let Some(prev) = *guard {
                 if !bytes_exceeded && now.saturating_duration_since(prev) < self.prune_interval {
                     return None;
@@ -498,7 +822,8 @@ impl DiskCache {
     pub fn prune_at_excluding(&self, now: SystemTime, protected: Option<&Path>) -> DiskPruneReport {
         self.bytes_written_since_prune.store(0, Ordering::Relaxed);
         let mut report = DiskPruneReport::default();
-        if !self.root.is_dir() {
+        let walk_root = canonicalize_best_effort(&self.root);
+        if !walk_root.is_dir() {
             return report;
         }
 
@@ -512,14 +837,22 @@ impl DiskCache {
             if map.is_empty() {
                 None
             } else {
-                Some(map.keys().cloned().collect())
+                Some(map.keys().map(|k| self.normalize_cache_key(k)).collect())
             }
         };
+        let protected_norm = protected.map(|ex| self.normalize_cache_key(ex));
         let is_protected = |p: &Path| {
-            protected.is_some_and(|ex| ex == p)
+            protected_norm.as_deref().is_some_and(|ex| ex == p)
                 || pinned_paths.as_ref().is_some_and(|set| set.contains(p))
         };
-        const ORPHAN_TMP_MAX_AGE: Duration = Duration::from_secs(3600);
+        let is_protected_dir = |dir: &Path| {
+            protected_norm
+                .as_deref()
+                .is_some_and(|ex| ex.starts_with(dir))
+                || pinned_paths
+                    .as_ref()
+                    .is_some_and(|set| set.iter().any(|pin| pin.starts_with(dir)))
+        };
 
         struct Candidate {
             path: PathBuf,
@@ -532,8 +865,8 @@ impl DiskCache {
         let mut dirs: Vec<PathBuf> = Vec::new();
         let mut live: Vec<Candidate> = Vec::new();
 
-        for sub in DISK_CACHE_SUBDIRS {
-            let sub_path = self.root.join(sub);
+        for sub in DISK_CACHE_OWNED_SUBDIRS {
+            let sub_path = walk_root.join(sub);
             let Ok(meta) = fs::symlink_metadata(&sub_path) else {
                 continue;
             };
@@ -576,11 +909,24 @@ impl DiskCache {
                     continue;
                 }
 
+                if is_cache_meta_sidecar(&path) {
+                    if let Some(owner) = sidecar_owner_path(&path) {
+                        if !owner.exists() && !is_protected(&owner) && age > ORPHAN_TMP_MAX_AGE {
+                            let _ = fs::remove_file(&path);
+                        }
+                    }
+                    continue;
+                }
+
                 let ttl = self.ttl_for_path(&path);
                 if age > ttl && !is_protected(&path) {
                     if fs::remove_file(&path).is_ok() {
+                        if let Some(sidecar) = cache_meta_sidecar_path(&path) {
+                            let _ = fs::remove_file(&sidecar);
+                        }
                         report.expired_removed += 1;
                         report.bytes_freed = report.bytes_freed.saturating_add(size);
+                        self.evictions.fetch_add(1, Ordering::Relaxed);
                     }
                     continue;
                 }
@@ -597,8 +943,9 @@ impl DiskCache {
         }
 
         let mut total_bytes: u64 = live.iter().map(|c| c.size).sum();
+        let max_bytes = self.max_bytes();
 
-        if total_bytes > self.max_bytes {
+        if total_bytes > max_bytes {
             live.sort_by(|a, b| {
                 a.lru_time
                     .cmp(&b.lru_time)
@@ -606,31 +953,309 @@ impl DiskCache {
                     .then_with(|| a.path.cmp(&b.path))
             });
             for cand in live {
-                if total_bytes <= self.max_bytes {
+                if total_bytes <= max_bytes {
                     break;
                 }
                 if is_protected(&cand.path) {
                     continue;
                 }
                 if fs::remove_file(&cand.path).is_ok() {
+                    if let Some(sidecar) = cache_meta_sidecar_path(&cand.path) {
+                        let _ = fs::remove_file(&sidecar);
+                    }
                     total_bytes = total_bytes.saturating_sub(cand.size);
                     report.lru_removed += 1;
                     report.bytes_freed = report.bytes_freed.saturating_add(cand.size);
+                    self.evictions.fetch_add(1, Ordering::Relaxed);
                 }
             }
         }
 
-        // Remove empty child subdirectories deepest-first (never removing self.root);
-        // depth keys are computed once per directory instead of per comparison.
+        // Remove empty child subdirectories deepest-first (never removing walk_root or any
+        // ancestor of a pinned/protected path). Re-snapshot active pins right before rmdir so
+        // concurrent writers that pinned a path during the walk are also protected.
+        let fresh_pinned: Option<HashSet<PathBuf>> = {
+            let map = self
+                .pinned
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if map.is_empty() {
+                None
+            } else {
+                Some(map.keys().map(|k| self.normalize_cache_key(k)).collect())
+            }
+        };
+        let is_protected_dir_now = |dir: &Path| {
+            is_protected_dir(dir)
+                || fresh_pinned
+                    .as_ref()
+                    .is_some_and(|set| set.iter().any(|pin| pin.starts_with(dir)))
+        };
         dirs.sort_by_cached_key(|d| std::cmp::Reverse(d.components().count()));
         for dir in dirs {
-            if dir != self.root {
+            if dir != walk_root && !is_protected_dir_now(&dir) {
                 let _ = fs::remove_dir(&dir);
             }
         }
 
         report.remaining_bytes = total_bytes;
         report
+    }
+
+    /// Safely remove unpinned regular cached files (and empty subdirectories strictly inside
+    /// `self.root`), skipping symlinks, active temp/partial download files, and pinned paths.
+    pub fn clear_unpinned(&self) -> (u64, u64) {
+        self.clear_unpinned_in(DISK_CACHE_SUBDIRS)
+    }
+
+    /// Like [`Self::clear_unpinned`], scoped strictly to [`DISK_CACHE_OWNED_SUBDIRS`] so
+    /// `"derived"` and `"snapcache"` can be cleared through their own [`crate::derived_cache::DerivedDiskCache`]
+    /// instances without desynchronizing in-memory LRU maps.
+    pub fn clear_unpinned_owned(&self) -> (u64, u64) {
+        self.clear_unpinned_in(DISK_CACHE_OWNED_SUBDIRS)
+    }
+
+    fn clear_unpinned_in(&self, subdirs: &[&str]) -> (u64, u64) {
+        let Some(canonical_root) = validate_walkable_cache_root(&self.root) else {
+            return (0, 0);
+        };
+        let pinned_paths = self.snapshot_pinned_paths(Some(&canonical_root));
+        let is_pinned = |p: &Path| pinned_paths.as_ref().is_some_and(|set| set.contains(p));
+        let now = SystemTime::now();
+
+        let mut cleared_files = 0_u64;
+        let mut freed_bytes = 0_u64;
+        let mut dirs_to_visit = Vec::new();
+        let mut subdirs_postorder = Vec::new();
+
+        for sub in subdirs {
+            let sub_path = canonical_root.join(sub);
+            let Ok(meta) = fs::symlink_metadata(&sub_path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                continue;
+            }
+            subdirs_postorder.push(sub_path.clone());
+            dirs_to_visit.push(sub_path);
+        }
+
+        while let Some(cur) = dirs_to_visit.pop() {
+            let Ok(entries) = fs::read_dir(&cur) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() {
+                    continue;
+                }
+                let path = entry.path();
+                if !path.starts_with(&canonical_root) {
+                    continue;
+                }
+                if ft.is_dir() {
+                    subdirs_postorder.push(path.clone());
+                    dirs_to_visit.push(path);
+                } else if ft.is_file() {
+                    let meta = match entry.metadata() {
+                        Ok(m) => m,
+                        Err(_) => continue,
+                    };
+                    let age = meta
+                        .modified()
+                        .ok()
+                        .and_then(|mtime| now.duration_since(mtime).ok())
+                        .unwrap_or(Duration::ZERO);
+                    if is_temp_cache_file(&path) {
+                        if age > ORPHAN_TMP_MAX_AGE {
+                            let _ = fs::remove_file(&path);
+                        }
+                        continue;
+                    }
+                    if is_cache_meta_sidecar(&path) {
+                        if let Some(owner) = sidecar_owner_path(&path) {
+                            if !is_pinned(&owner) {
+                                let _ = fs::remove_file(&path);
+                            }
+                        }
+                        continue;
+                    }
+                    if is_pinned(&path) {
+                        continue;
+                    }
+                    let len = meta.len();
+                    if fs::remove_file(&path).is_ok() {
+                        if let Some(sidecar) = cache_meta_sidecar_path(&path) {
+                            let _ = fs::remove_file(&sidecar);
+                        }
+                        cleared_files += 1;
+                        freed_bytes += len;
+                    }
+                }
+            }
+        }
+
+        self.remove_empty_unprotected_dirs(
+            &canonical_root,
+            subdirs_postorder,
+            pinned_paths.as_ref(),
+        );
+
+        (cleared_files, freed_bytes)
+    }
+
+    fn remove_empty_unprotected_dirs(
+        &self,
+        canonical_root: &Path,
+        mut dirs: Vec<PathBuf>,
+        initial_pinned: Option<&HashSet<PathBuf>>,
+    ) {
+        let fresh_pinned = self.snapshot_pinned_paths(Some(canonical_root));
+        let is_protected_dir = |dir: &Path| {
+            initial_pinned.is_some_and(|set| set.iter().any(|pin| pin.starts_with(dir)))
+                || fresh_pinned
+                    .as_ref()
+                    .is_some_and(|set| set.iter().any(|pin| pin.starts_with(dir)))
+        };
+        dirs.sort_by_cached_key(|d| std::cmp::Reverse(d.components().count()));
+        for dir in dirs {
+            if dir != canonical_root && dir.starts_with(canonical_root) && !is_protected_dir(&dir) {
+                let _ = fs::remove_dir(&dir);
+            }
+        }
+    }
+
+    /// Update `max_bytes` and evict least-recently-used unpinned files beneath `self.root` until
+    /// total disk usage is `<= max_bytes`, skipping symlinks and active temp/partial files.
+    pub fn enforce_quota(&self, max_bytes: u64) -> (u64, u64, u64) {
+        self.set_max_bytes(max_bytes);
+        self.enforce_quota_in(max_bytes, DISK_CACHE_SUBDIRS)
+    }
+
+    /// Evict least-recently-used unpinned files strictly under [`DISK_CACHE_OWNED_SUBDIRS`]
+    /// until their total usage is `<= target_bytes`, without mutating `self.max_bytes`.
+    pub fn enforce_quota_owned(&self, target_bytes: u64) -> (u64, u64, u64) {
+        self.enforce_quota_in(target_bytes, DISK_CACHE_OWNED_SUBDIRS)
+    }
+
+    fn enforce_quota_in(&self, max_bytes: u64, subdirs: &[&str]) -> (u64, u64, u64) {
+        let Some(canonical_root) = validate_walkable_cache_root(&self.root) else {
+            return (0, 0, 0);
+        };
+        let pinned_paths = self.snapshot_pinned_paths(Some(&canonical_root));
+        let is_pinned = |p: &Path| pinned_paths.as_ref().is_some_and(|set| set.contains(p));
+        let now = SystemTime::now();
+
+        let mut files: Vec<(PathBuf, u64, SystemTime, SystemTime)> = Vec::new();
+        let mut dirs_to_visit = Vec::new();
+        let mut subdirs_postorder = Vec::new();
+        let mut total_bytes = 0_u64;
+
+        for sub in subdirs {
+            let sub_path = canonical_root.join(sub);
+            let Ok(meta) = fs::symlink_metadata(&sub_path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                continue;
+            }
+            subdirs_postorder.push(sub_path.clone());
+            dirs_to_visit.push(sub_path);
+        }
+
+        while let Some(cur) = dirs_to_visit.pop() {
+            let Ok(entries) = fs::read_dir(&cur) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let Ok(ft) = entry.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() {
+                    continue;
+                }
+                let path = entry.path();
+                if !path.starts_with(&canonical_root) {
+                    continue;
+                }
+                if ft.is_dir() {
+                    subdirs_postorder.push(path.clone());
+                    dirs_to_visit.push(path);
+                } else if ft.is_file() {
+                    let Ok(meta) = entry.metadata() else {
+                        continue;
+                    };
+                    let age = meta
+                        .modified()
+                        .ok()
+                        .and_then(|mtime| now.duration_since(mtime).ok())
+                        .unwrap_or(Duration::ZERO);
+                    if is_temp_cache_file(&path) {
+                        if age > ORPHAN_TMP_MAX_AGE {
+                            let _ = fs::remove_file(&path);
+                        }
+                        continue;
+                    }
+                    if is_cache_meta_sidecar(&path) {
+                        if let Some(owner) = sidecar_owner_path(&path) {
+                            if !owner.exists() && !is_pinned(&owner) && age > ORPHAN_TMP_MAX_AGE {
+                                let _ = fs::remove_file(&path);
+                            }
+                        }
+                        continue;
+                    }
+                    let len = meta.len();
+                    let mtime = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
+                    let atime = meta.accessed().unwrap_or(mtime);
+                    let lru_time = if atime > mtime { atime } else { mtime };
+                    total_bytes = total_bytes.saturating_add(len);
+                    files.push((path, len, lru_time, mtime));
+                }
+            }
+        }
+
+        if total_bytes <= max_bytes {
+            return (0, 0, total_bytes);
+        }
+
+        let snapcache = canonical_root.join("snapcache");
+        files.sort_by(|a, b| {
+            (!a.0.starts_with(&snapcache))
+                .cmp(&(!b.0.starts_with(&snapcache)))
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.3.cmp(&b.3))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+
+        let mut evicted_files = 0_u64;
+        let mut freed_bytes = 0_u64;
+        for (path, len, _, _) in files {
+            if total_bytes <= max_bytes {
+                break;
+            }
+            if is_pinned(&path) {
+                continue;
+            }
+            if fs::remove_file(&path).is_ok() {
+                if let Some(sidecar) = cache_meta_sidecar_path(&path) {
+                    let _ = fs::remove_file(&sidecar);
+                }
+                evicted_files += 1;
+                freed_bytes = freed_bytes.saturating_add(len);
+                total_bytes = total_bytes.saturating_sub(len);
+                self.evictions.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+
+        self.remove_empty_unprotected_dirs(
+            &canonical_root,
+            subdirs_postorder,
+            pinned_paths.as_ref(),
+        );
+
+        (evicted_files, freed_bytes, total_bytes)
     }
 }
 
@@ -647,7 +1272,157 @@ mod tests {
         let (entry, rel, url) = reg.resolve_hf_url("cgm/catalog.json").unwrap();
         assert_eq!(entry.object_count, 507);
         assert_eq!(rel, "catalog.json");
-        assert!(url.starts_with("https://huggingface.co/datasets/tanmay-starslab/cgm-atlas"));
+        assert!(url.starts_with("https://huggingface.co/datasets/tanmay-starslab/tng50-sub488530-viz/resolve/main"));
+
+        let (_, _, ism_url) = reg.resolve_hf_url("ism/RTML_50pc/catalog.json").unwrap();
+        assert_eq!(
+            ism_url,
+            "https://huggingface.co/datasets/tanmay-starslab/ism-atlas-3d/resolve/main/RTML_50pc/catalog.json"
+        );
+        let (_, _, icm_url) = reg.resolve_hf_url("icm/tngc_h14258311/catalog.json").unwrap();
+        assert_eq!(
+            icm_url,
+            "https://huggingface.co/datasets/tanmay-starslab/icm-atlas-web-0/resolve/main/tngc_h14258311/catalog.json"
+        );
+        let (_, _, igm_url) = reg.resolve_hf_url("igm/simba100_cosmic_web/viz/manifest_v2.json").unwrap();
+        assert_eq!(
+            igm_url,
+            "https://huggingface.co/datasets/tanmay-starslab/igm-atlas-data/resolve/main/simba100_cosmic_web/viz/manifest_v2.json"
+        );
+    }
+
+    #[test]
+    fn test_atlas_registry_matches_portals_and_catalog_901() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("workspace root");
+        let cat901_path = repo_root.join("ui/src/data/catalog_901.json");
+        let cat901_raw = fs::read_to_string(&cat901_path)
+            .unwrap_or_else(|e| panic!("failed to read {}: {e}", cat901_path.display()));
+        let cat901: Vec<serde_json::Value> = serde_json::from_str(&cat901_raw).unwrap();
+
+        let extract_hf_repo = |url: &str| -> Option<String> {
+            let marker = "huggingface.co/datasets/";
+            let start = url.find(marker)? + marker.len();
+            let rest = &url[start..];
+            let end = rest.find("/resolve/main")?;
+            Some(rest[..end].to_string())
+        };
+
+        let reg = AtlasRegistry::new();
+        for entry in &reg.atlases {
+            let scale_upper = entry.scale.slug().to_ascii_uppercase();
+            let scale_items: Vec<&serde_json::Value> = cat901
+                .iter()
+                .filter(|v| v.get("scale").and_then(|s| s.as_str()) == Some(scale_upper.as_str()))
+                .collect();
+
+            // 1. Object count parity
+            assert_eq!(
+                entry.object_count,
+                scale_items.len(),
+                "{scale_upper}: object_count drifted from catalog_901.json"
+            );
+
+            // 2. Simulation suites parity (no phantom suites, no omitted active suites)
+            let expected_suites: HashSet<String> = scale_items
+                .iter()
+                .filter_map(|v| v.get("suite").and_then(|s| s.as_str()).map(String::from))
+                .collect();
+            let actual_suites: HashSet<String> = entry.simulations.iter().cloned().collect();
+            assert_eq!(
+                actual_suites, expected_suites,
+                "{scale_upper}: AtlasRegistry::simulations drifted from catalog_901.json"
+            );
+
+            // 3. Portal index.html canonical URL, default object, and bundled catalog.json
+            let portal_dir = repo_root.join("portals").join(entry.slug.as_str());
+            assert!(
+                portal_dir.join("data/catalog.json").is_file(),
+                "missing bundled portals/{}/data/catalog.json",
+                entry.slug
+            );
+            let html = fs::read_to_string(portal_dir.join("index.html")).unwrap();
+            let canonical_needle = format!(r#"<link rel="canonical" href="{}""#, entry.portal_url);
+            assert!(
+                html.contains(&canonical_needle),
+                "{scale_upper}: portal_url {:?} not found as canonical link in portals/{}/index.html",
+                entry.portal_url,
+                entry.slug
+            );
+            assert!(
+                !entry.portal_url.contains("github.io"),
+                "{scale_upper}: portal_url must not use 301-downgraded github.io URL"
+            );
+
+            // Extract `const DATA = {...};` from portal index.html
+            let data_marker = "const DATA = ";
+            let data_start = html
+                .find(data_marker)
+                .expect("const DATA = not found in portal index.html")
+                + data_marker.len();
+            let data_end = html[data_start..]
+                .find(";\n")
+                .map(|i| data_start + i)
+                .expect("const DATA terminator not found");
+            let portal_data: serde_json::Value =
+                serde_json::from_str(&html[data_start..data_end]).unwrap();
+            let portal_default = portal_data
+                .pointer("/galaxies/default")
+                .and_then(|v| {
+                    v.as_str()
+                        .map(String::from)
+                        .or_else(|| v.as_u64().map(|n| n.to_string()))
+                        .or_else(|| v.as_i64().map(|n| n.to_string()))
+                })
+                .expect("portal galaxies.default missing");
+            assert_eq!(
+                entry.default_object_id, portal_default,
+                "{scale_upper}: default_object_id drifted from portals/{}/index.html",
+                entry.slug
+            );
+
+            // 4. HF repo parity across catalog_901.json and portal index.html
+            let mut expected_repos: HashSet<String> = HashSet::new();
+            for item in &scale_items {
+                for key in ["baseUrl", "vizUrl"] {
+                    if let Some(u) = item.get(key).and_then(|v| v.as_str()) {
+                        if let Some(repo) = extract_hf_repo(u) {
+                            expected_repos.insert(repo);
+                        }
+                    }
+                }
+            }
+            if let Some(ds) = portal_data.pointer("/viz/dataset").and_then(|v| v.as_str()) {
+                expected_repos.insert(ds.to_string());
+            }
+            for ptr in ["/viz/base", "/galaxies/base", "/galaxies/viz_base"] {
+                if let Some(u) = portal_data.pointer(ptr).and_then(|v| v.as_str()) {
+                    if let Some(repo) = extract_hf_repo(u) {
+                        expected_repos.insert(repo);
+                    }
+                }
+            }
+            let actual_repos: HashSet<String> = entry.hf_shard_repos.iter().cloned().collect();
+            assert_eq!(
+                actual_repos, expected_repos,
+                "{scale_upper}: hf_shard_repos drifted from catalog_901.json / portals/{}/index.html",
+                entry.slug
+            );
+            assert!(
+                actual_repos.contains(&entry.hf_repo_id),
+                "{scale_upper}: primary hf_repo_id {} must be in hf_shard_repos",
+                entry.hf_repo_id
+            );
+            assert_eq!(
+                entry.hf_base_url,
+                format!(
+                    "https://huggingface.co/datasets/{}/resolve/main",
+                    entry.hf_repo_id
+                )
+            );
+        }
     }
 
     #[test]
@@ -998,5 +1773,351 @@ mod tests {
         assert!(dir.is_dir(), "cache root must never be removed");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_disk_cache_safe_path_edge_cases() {
+        let cache = DiskCache::new("/tmp/cgs-test-cache");
+        for bad in [
+            "",
+            ".",
+            "./",
+            "./.",
+            "/",
+            "/etc/passwd",
+            "../../etc/passwd",
+            "a/../../b",
+            "a\\..\\b",
+            "foo\\bar.bin",
+            "a\0b.bin",
+        ] {
+            assert!(
+                cache.safe_path(AtlasScale::Cgm, bad).is_none(),
+                "safe_path must reject {bad:?}"
+            );
+        }
+        assert_eq!(
+            cache.safe_path(AtlasScale::Cgm, "./catalog.json"),
+            Some(PathBuf::from("/tmp/cgs-test-cache/cgm/catalog.json"))
+        );
+        assert_eq!(
+            cache.safe_path(AtlasScale::Icm, "clusters/halo_0.bin"),
+            Some(PathBuf::from("/tmp/cgs-test-cache/icm/clusters/halo_0.bin"))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_disk_cache_read_refuses_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!(
+            "cgs-diskcache-symlink-{}-{}",
+            std::process::id(),
+            DISK_CACHE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let outside = dir.join("outside_secret.txt");
+        let cgm_dir = dir.join("cache/cgm");
+        fs::create_dir_all(&cgm_dir).unwrap();
+        fs::write(&outside, b"top-secret").unwrap();
+
+        // 1. Direct file symlink inside cache dir
+        let file_link = cgm_dir.join("evil.bin");
+        symlink(&outside, &file_link).unwrap();
+
+        // 2. Symlinked subdirectory inside cache dir
+        let outside_dir = dir.join("outside_dir");
+        fs::create_dir_all(&outside_dir).unwrap();
+        fs::write(outside_dir.join("escaped.bin"), b"escaped").unwrap();
+        let dir_link = cgm_dir.join("sub");
+        symlink(&outside_dir, &dir_link).unwrap();
+
+        let cache = DiskCache::new(dir.join("cache"));
+        assert!(cache.read_cached(AtlasScale::Cgm, "evil.bin").is_none());
+        assert!(cache.read_cached_checked(AtlasScale::Cgm, "evil.bin").is_none());
+        assert!(cache.read_cached(AtlasScale::Cgm, "sub/escaped.bin").is_none());
+        assert!(cache
+            .read_cached_checked(AtlasScale::Cgm, "sub/escaped.bin")
+            .is_none());
+        assert!(cache
+            .write_cached(AtlasScale::Cgm, "evil.bin", b"nope")
+            .is_err());
+        assert!(cache
+            .write_cached(AtlasScale::Cgm, "sub/escaped.bin", b"nope")
+            .is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_disk_cache_pin_and_protected_with_symlink_and_relative_root() {
+        use std::os::unix::fs::symlink;
+
+        let base = std::env::temp_dir().join(format!(
+            "cgs-diskcache-canonpin-{}-{}",
+            std::process::id(),
+            DISK_CACHE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let real_root = base.join("real_cache");
+        let link_root = base.join("link_cache");
+        fs::create_dir_all(&real_root).unwrap();
+        symlink(&real_root, &link_root).unwrap();
+
+        // Construct DiskCache with symlinked root; pass canonicalized path (like routes_hosted)
+        let cache = DiskCache::new(&link_root)
+            .with_max_bytes(1)
+            .with_ttls(Duration::from_secs(60), Duration::from_secs(60));
+        let raw_path = cache
+            .write_cached(AtlasScale::Cgm, "pinned.bin", &[7u8; 256])
+            .unwrap();
+        let canon_path = fs::canonicalize(&raw_path).unwrap();
+        assert_ne!(
+            raw_path, canon_path,
+            "test requires distinct symlink vs canonical paths"
+        );
+
+        let future = SystemTime::now() + Duration::from_secs(3600);
+
+        // 1. Canonicalized `protected` path protects against prune_at_excluding
+        let rep_prot = cache.prune_at_excluding(future, Some(&canon_path));
+        assert_eq!(rep_prot.expired_removed, 0);
+        assert_eq!(rep_prot.lru_removed, 0);
+        assert!(canon_path.is_file());
+
+        // 2. Canonicalized `pin_path` protects against prune_at
+        let guard = cache.pin_path(&canon_path);
+        let rep_pin = cache.prune_at(future);
+        assert_eq!(rep_pin.expired_removed, 0);
+        assert_eq!(rep_pin.lru_removed, 0);
+        assert!(canon_path.is_file());
+        drop(guard);
+
+        // 3. Relative root path (e.g. `./...`) also matches canonicalized `protected` and `pin_path`
+        let cwd = std::env::current_dir().unwrap();
+        let rel_dir_name = format!(
+            ".cgs-rel-cache-test-{}-{}",
+            std::process::id(),
+            DISK_CACHE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
+        let rel_root = PathBuf::from(".").join(&rel_dir_name);
+        let abs_rel_root = cwd.join(&rel_dir_name);
+        let _ = fs::remove_dir_all(&abs_rel_root);
+        let rel_cache = DiskCache::new(&rel_root)
+            .with_max_bytes(1)
+            .with_ttls(Duration::from_secs(60), Duration::from_secs(60));
+        let rel_file = rel_cache
+            .write_cached(AtlasScale::Ism, "item.bin", &[5u8; 128])
+            .unwrap();
+        let canon_rel_file = fs::canonicalize(&rel_file).unwrap();
+
+        let rep_rel_prot = rel_cache.prune_at_excluding(future, Some(&canon_rel_file));
+        assert_eq!(rep_rel_prot.expired_removed, 0);
+        assert!(canon_rel_file.is_file());
+
+        let rel_guard = rel_cache.pin_path(&canon_rel_file);
+        let rep_rel_pin = rel_cache.prune_at(future);
+        assert_eq!(rep_rel_pin.expired_removed, 0);
+        assert!(canon_rel_file.is_file());
+        drop(rel_guard);
+
+        let _ = fs::remove_dir_all(&abs_rel_root);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_disk_cache_concurrent_write_read_vs_prune_stress() {
+        let dir = std::env::temp_dir().join(format!(
+            "cgs-diskcache-stress-{}-{}",
+            std::process::id(),
+            DISK_CACHE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let cache = Arc::new(
+            DiskCache::new(&dir)
+                .with_max_bytes(512)
+                .with_ttls(Duration::from_secs(1), Duration::from_secs(1))
+                .with_prune_interval(Duration::from_millis(1)),
+        );
+
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut handles = Vec::new();
+
+        // Pruner thread aggressively sweeps and removes empty nested directories
+        {
+            let c = Arc::clone(&cache);
+            let s = Arc::clone(&stop);
+            handles.push(thread::spawn(move || {
+                while !s.load(Ordering::Relaxed) {
+                    let _ = c.prune_now();
+                }
+            }));
+        }
+
+        // Writers write into nested subdirectories while pruner runs concurrently
+        for w in 0..4 {
+            let c = Arc::clone(&cache);
+            handles.push(thread::spawn(move || {
+                let payload = vec![b'A' + w as u8; 1024];
+                for i in 0..40 {
+                    let rel = format!("nested_{w}/sub_{}/file.bin", i % 5);
+                    c.write_cached(AtlasScale::Cgm, &rel, &payload)
+                        .expect("write_cached must not fail with ENOENT under concurrent prune");
+                    if let Some(read) = c.read_cached_checked(AtlasScale::Cgm, &rel) {
+                        assert_eq!(read.bytes.len(), 1024);
+                        assert!(read.bytes.iter().all(|&b| b == b'A' + w as u8));
+                    }
+                }
+            }));
+        }
+
+        // Wait for writers, then stop pruner
+        let pruner = handles.remove(0);
+        for h in handles {
+            h.join().unwrap();
+        }
+        stop.store(true, Ordering::Relaxed);
+        pruner.join().unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_disk_cache_prune_if_due_recovers_from_poisoned_last_prune() {
+        let dir = std::env::temp_dir().join(format!(
+            "cgs-diskcache-poison-{}-{}",
+            std::process::id(),
+            DISK_CACHE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        let cache = DiskCache::new(&dir).with_max_bytes(100);
+        cache
+            .write_cached(AtlasScale::Cgm, "a.bin", &[1u8; 200])
+            .unwrap();
+
+        // Poison `last_prune` mutex intentionally
+        let lp = Arc::clone(&cache.last_prune);
+        let _ = thread::spawn(move || {
+            let _guard = lp.lock().unwrap();
+            panic!("intentional poison");
+        })
+        .join();
+        assert!(cache.last_prune.is_poisoned());
+
+        // Trigger byte-threshold bypass so prune_if_due_excluding runs immediately
+        cache.record_bytes_written(1024);
+        let rep = cache
+            .prune_if_due_excluding(None)
+            .expect("prune_if_due_excluding must recover from poisoned last_prune mutex");
+        assert!(rep.remaining_bytes <= 100);
+        assert!(cache.evictions() >= 1);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_disk_cache_rejects_out_of_root_read_and_write() {
+        let root = std::env::temp_dir().join(format!(
+            "cgs-diskcache-root-{}-{}",
+            std::process::id(),
+            DISK_CACHE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let outside_dir = std::env::temp_dir().join(format!(
+            "cgs-diskcache-outside-{}-{}",
+            std::process::id(),
+            DISK_CACHE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside_dir);
+        fs::create_dir_all(&root).unwrap();
+        fs::create_dir_all(&outside_dir).unwrap();
+
+        let outside_file = outside_dir.join("secret.bin");
+        fs::write(&outside_file, b"OUTSIDE_SECRET").unwrap();
+
+        let cache = DiskCache::new(&root);
+        assert!(
+            cache.read_path_checked(&outside_file).is_none(),
+            "read_path_checked must fail closed on out-of-root paths"
+        );
+        let write_target = outside_dir.join("escaped.bin");
+        let err = cache
+            .write_path_atomic(&write_target, b"BAD")
+            .expect_err("write_path_atomic must reject out-of-root paths");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(!write_target.exists());
+
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&outside_dir);
+    }
+
+    #[test]
+    fn test_disk_cache_enforce_quota_and_clear_preserve_pinned_parent_dirs() {
+        let root = std::env::temp_dir().join(format!(
+            "cgs-diskcache-pin-dir-{}-{}",
+            std::process::id(),
+            DISK_CACHE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let cache = DiskCache::new(&root);
+
+        let unpinned = root.join("hf/old.bin");
+        let pinned_dir = root.join("hf/pinned_sub/nested");
+        let pinned_future = pinned_dir.join("in_flight.bin");
+        fs::create_dir_all(&pinned_dir).unwrap();
+        fs::write(&unpinned, [1u8; 4096]).unwrap();
+
+        // Pin a not-yet-created path under `pinned_dir` (simulating an in-flight writer)
+        let _pin = cache.pin_path(&pinned_future);
+
+        let (evicted, _, _) = cache.enforce_quota(100);
+        assert_eq!(evicted, 1);
+        assert!(
+            pinned_dir.exists(),
+            "enforce_quota must not remove empty ancestor directory of a pinned path"
+        );
+
+        let _ = cache.clear_unpinned();
+        assert!(
+            pinned_dir.exists(),
+            "clear_unpinned must not remove empty ancestor directory of a pinned path"
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_disk_cache_prune_now_does_not_truncate_derived_or_snapcache() {
+        let root = std::env::temp_dir().join(format!(
+            "cgs-diskcache-owned-prune-{}-{}",
+            std::process::id(),
+            DISK_CACHE_TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let cache = DiskCache::new(&root).with_max_bytes(512);
+
+        let hf_file = root.join("hf/a.bin");
+        let derived_file = root.join("derived/ab/entry.cgsbin");
+        let snap_file = root.join("snapcache/cd/entry.cgsbin");
+        for p in [&hf_file, &derived_file, &snap_file] {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, [7u8; 1024]).unwrap();
+        }
+
+        let rep = cache.prune_now();
+        assert_eq!(rep.lru_removed, 1);
+        assert!(!hf_file.exists(), "owned hf/ file over quota must be pruned");
+        assert!(
+            derived_file.exists(),
+            "DiskCache::prune_now must not delete DerivedDiskCache files in derived/"
+        );
+        assert!(
+            snap_file.exists(),
+            "DiskCache::prune_now must not delete snap_cache files in snapcache/"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

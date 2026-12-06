@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Write a tiny synthetic simulation gas cutout for bridge tests.
 
-Usage: python3 hdf5_fixture.py OUT.hdf5 [tng|fire|simba|eagle|swift|ramses] [N_STARS]
+Usage: python3 hdf5_fixture.py OUT.hdf5 [tng|fire|simba|eagle|swift|ramses|gadget4] [N_STARS]
 
 Cell i (0..63) sits on a 4x4x4 grid. Every field is a closed-form function of i so the Python
 and Rust tests can recompute the expected physical values by hand:
@@ -45,8 +45,8 @@ N_CELLS = 64
 REDSHIFT = 1.0
 HUBBLE = 0.7
 BOX_CKPC_H = 1000.0
-UNIT_LENGTH_CM = 3.085678e21
-UNIT_MASS_G = 2.0 * 1.989e43
+UNIT_LENGTH_CM = 3.0856775814913673e21
+UNIT_MASS_G = 2.0 * 1.988409870698051e43
 UNIT_VEL_CMS = 2.0e5
 FIRE_HELIUM = 0.25  # Metallicity[:, 1]; differs from 1 - 0.76 so per-cell X_H is exercised
 X_H_DEFAULT = 0.76  # bridge fallback when a code stores no per-cell hydrogen fraction (TNG/RAMSES here)
@@ -62,9 +62,9 @@ EAGLE_ELEMENTS = (
     ("Iron", SIMBA_ELEMENTS[8]),
 )
 SIMBA_DUST_CODE = 1e-7
-GIZMO_DEFAULT_UNITS = (3.085678e21, 1.989e43, 1.0e5)  # cm, g, cm/s
+GIZMO_DEFAULT_UNITS = (3.0856775814913673e21, 1.988409870698051e43, 1.0e5)  # cm, g, cm/s
 SWIFT_KERNEL_GAMMA_M4 = math.sqrt(10.0 / 3.0)  # SWIFT src/kernel_hydro.h Cubic spline (M4)
-FLAVORS = ("tng", "fire", "simba", "eagle", "swift", "ramses")
+FLAVORS = ("tng", "fire", "simba", "eagle", "swift", "ramses", "gadget4")
 _M_P_G = 1.67262192369e-24
 _K_B_ERG = 1.380649e-16
 _MSUN_G = 1.98847e33
@@ -268,6 +268,24 @@ def write_fixture(path: str, flavor: str = "tng", n_stars: int = 0) -> None:
             hydro.attrs["unit_t"] = UNIT_LENGTH_CM / UNIT_VEL_CMS
             for key in ("Coordinates", "Density", "InternalEnergy", "Masses", "Metallicity"):
                 pt0.create_dataset(key, data=fields[key].astype(np.float32))
+        elif flavor == "gadget4":
+            # Gadget-4 HDF5 layout: /Parameters + /Config groups, Git_commit + Flag_Sfr on /Header,
+            # SmoothingLength + 1D Metallicity + ElectronAbundance + comoving code-unit MagneticField.
+            hdr.attrs["Git_commit"] = b"deadbeef-gadget4"
+            hdr.attrs["Flag_Sfr"] = 1
+            hdr.attrs["Flag_Metals"] = 1
+            params = f.create_group("Parameters")
+            params.attrs["ComovingIntegrationOn"] = 1
+            params.attrs["UnitLength_in_cm"] = UNIT_LENGTH_CM
+            params.attrs["UnitMass_in_g"] = UNIT_MASS_G
+            params.attrs["UnitVelocity_in_cm_per_s"] = UNIT_VEL_CMS
+            cfg = f.create_group("Config")
+            cfg.attrs["GADGET4_VERSION"] = b"4.0"
+            for key in ("Coordinates", "Density", "InternalEnergy", "ElectronAbundance", "Masses", "Metallicity"):
+                pt0.create_dataset(key, data=fields[key].astype(np.float32))
+            pt0.create_dataset("SmoothingLength", data=np.full(N_CELLS, 5.0, dtype=np.float32))
+            b_code = np.tile(np.array([3.0e-6, 4.0e-6, 0.0], dtype=np.float32), (N_CELLS, 1))
+            pt0.create_dataset("MagneticField", data=b_code)
 
         if n_stars > 0:
             rng = np.random.default_rng(7)
@@ -280,11 +298,140 @@ def write_fixture(path: str, flavor: str = "tng", n_stars: int = 0) -> None:
             pt4.create_dataset("GFM_Metallicity", data=np.full(n_stars, 0.0127, dtype=np.float32))
 
 
+def write_fire2_extended_fixture(path: str, mode: str, n_stars: int = 0) -> None:
+    """Write extended GIZMO/FIRE-2/FIRE-3/STARFORGE fixtures for e2e and server inspect tests."""
+    import os
+    import h5py
+    import numpy as np
+
+    fields = fixture_fields()
+    a_exp = 1.0 / (1.0 + REDSHIFT)
+
+    if mode == "fire_snapdir":
+        # Multi-file snapdir_600: shard 0 has header + 0 gas (or half), shard 1 has gas + stars
+        os.makedirs(path, exist_ok=True)
+        n0 = N_CELLS // 2
+        for s_idx, (lo, hi, has_stars) in enumerate([(0, n0, False), (n0, N_CELLS, n_stars > 0)]):
+            sp = os.path.join(path, f"snapshot_600.{s_idx}.hdf5")
+            ns = n_stars if has_stars else 0
+            with h5py.File(sp, "w") as f:
+                hdr = f.create_group("Header")
+                hdr.attrs["Redshift"] = REDSHIFT
+                hdr.attrs["Time"] = a_exp
+                hdr.attrs["BoxSize"] = BOX_CKPC_H
+                hdr.attrs["HubbleParam"] = HUBBLE
+                hdr.attrs["Omega0"] = 0.3089
+                hdr.attrs["OmegaLambda"] = 0.6911
+                hdr.attrs["Compactify_Version"] = 1
+                hdr.attrs["NumFilesPerSnapshot"] = 2
+                hdr.attrs["NumPart_ThisFile"] = np.array([hi - lo, 0, 0, 0, ns, 0], dtype=np.int32)
+                hdr.attrs["NumPart_Total"] = np.array([N_CELLS, 0, 0, 0, n_stars, 0], dtype=np.uint32)
+                hdr.attrs["NumPart_Total_HighWord"] = np.zeros(6, dtype=np.uint32)
+                hdr.attrs["MassTable"] = np.zeros(6)
+                hdr.attrs["UnitLength_in_cm"] = UNIT_LENGTH_CM
+                hdr.attrs["UnitMass_in_g"] = UNIT_MASS_G
+                hdr.attrs["UnitVelocity_in_cm_per_s"] = UNIT_VEL_CMS
+                pt0 = f.create_group("PartType0")
+                for key in ("Coordinates", "Density", "InternalEnergy", "ElectronAbundance", "Masses"):
+                    pt0.create_dataset(key, data=fields[key][lo:hi].astype(np.float32))
+                met = np.zeros((hi - lo, 11), dtype=np.float32)
+                met[:, 0] = fields["Metallicity"][lo:hi]
+                met[:, 1] = FIRE_HELIUM
+                pt0.create_dataset("Metallicity", data=met)
+                pt0.create_dataset("SmoothingLength", data=np.full(hi - lo, 5.0, dtype=np.float32))
+                if ns > 0:
+                    rng = np.random.default_rng(7)
+                    centre = fields["Coordinates"].mean(axis=0)
+                    pt4 = f.create_group("PartType4")
+                    pt4.create_dataset("Coordinates", data=(centre + rng.normal(0.0, 10.0, (ns, 3))).astype(np.float32))
+                    pt4.create_dataset("Velocities", data=rng.normal(0.0, 20.0, (ns, 3)).astype(np.float32))
+                    pt4.create_dataset("Masses", data=np.full(ns, 1e-5, dtype=np.float32))
+                    pt4.create_dataset("StellarFormationTime", data=np.linspace(0.2, 0.45, ns, dtype=np.float32))
+                    met_s = np.zeros((ns, 11), dtype=np.float32)
+                    met_s[:, 0] = 0.0127
+                    met_s[:, 1] = FIRE_HELIUM
+                    pt4.create_dataset("Metallicity", data=met_s)
+        return
+
+    with h5py.File(path, "w") as f:
+        hdr = f.create_group("Header")
+        hdr.attrs["BoxSize"] = BOX_CKPC_H
+        hdr.attrs["NumFilesPerSnapshot"] = 1
+        hdr.attrs["NumPart_ThisFile"] = np.array([N_CELLS, 0, 0, 0, n_stars, 0], dtype=np.int32)
+        hdr.attrs["NumPart_Total"] = np.array([N_CELLS, 0, 0, 0, n_stars, 0], dtype=np.uint32)
+        hdr.attrs["NumPart_Total_HighWord"] = np.zeros(6, dtype=np.uint32)
+        hdr.attrs["MassTable"] = np.zeros(6)
+        hdr.attrs["HubbleParam"] = HUBBLE
+        hdr.attrs["UnitLength_in_cm"] = UNIT_LENGTH_CM
+        hdr.attrs["UnitMass_in_g"] = UNIT_MASS_G
+        hdr.attrs["UnitVelocity_in_cm_per_s"] = UNIT_VEL_CMS
+
+        if mode == "fire_isolated":
+            hdr.attrs["Redshift"] = 0.0
+            hdr.attrs["Time"] = 0.5
+            hdr.attrs["ComovingIntegrationOn"] = 0
+            hdr.attrs["Compactify_Version"] = 1
+        else:
+            hdr.attrs["Redshift"] = REDSHIFT
+            hdr.attrs["Time"] = a_exp
+            hdr.attrs["Omega0"] = 0.3089
+            hdr.attrs["OmegaLambda"] = 0.6911
+            hdr.attrs["ComovingIntegrationOn"] = 1
+            if mode == "fire_nonmetal":
+                hdr.attrs["Flag_Sfr"] = 1
+            elif mode != "starforge":
+                hdr.attrs["Compactify_Version"] = 1
+
+        pt0 = f.create_group("PartType0")
+        for key in ("Coordinates", "InternalEnergy", "ElectronAbundance", "Masses"):
+            pt0.create_dataset(key, data=fields[key].astype(np.float32))
+        if mode in ("fire_dense", "fire_nonmetal"):
+            # Dense star-forming cold gas: n_H >= 0.5 cm^-3, T ~ 120 K, SFR > 0
+            rho_target_cgs = 1.0 * _M_P_G / (1.0 - 0.0127 - FIRE_HELIUM)
+            rho_code = rho_target_cgs / (UNIT_MASS_G / (UNIT_LENGTH_CM**3) * (HUBBLE**2) / (a_exp**3))
+            pt0.create_dataset("Density", data=np.full(N_CELLS, rho_code, dtype=np.float32))
+            pt0.create_dataset("Temperature", data=np.full(N_CELLS, 120.0, dtype=np.float32))
+            pt0.create_dataset("StarFormationRate", data=np.full(N_CELLS, 1.0, dtype=np.float32))
+        else:
+            pt0.create_dataset("Density", data=fields["Density"].astype(np.float32))
+        pt0.create_dataset("SmoothingLength", data=np.full(N_CELLS, 5.0, dtype=np.float32))
+        if mode == "fire3":
+            met = np.zeros((N_CELLS, 15), dtype=np.float32)
+            met[:, 0] = fields["Metallicity"]
+            met[:, 1] = FIRE_HELIUM
+            met[:, 2:11] = SIMBA_ELEMENTS
+            met[:, 11:15] = 1e-5
+            pt0.create_dataset("Metallicity", data=met)
+        elif mode != "fire_nonmetal":
+            met = np.zeros((N_CELLS, 11), dtype=np.float32)
+            met[:, 0] = fields["Metallicity"]
+            met[:, 1] = FIRE_HELIUM
+            met[:, 2:11] = SIMBA_ELEMENTS
+            pt0.create_dataset("Metallicity", data=met)
+        if mode == "starforge":
+            pt5 = f.create_group("PartType5")
+            pt5.create_dataset("Coordinates", data=np.zeros((2, 3), dtype=np.float32))
+            pt5.create_dataset("ProtoStellarStage", data=np.array([1, 2], dtype=np.int32))
+        if n_stars > 0:
+            rng = np.random.default_rng(7)
+            centre = fields["Coordinates"].mean(axis=0)
+            pt4 = f.create_group("PartType4")
+            pt4.create_dataset("Coordinates", data=(centre + rng.normal(0.0, 10.0, (n_stars, 3))).astype(np.float32))
+            pt4.create_dataset("Velocities", data=rng.normal(0.0, 20.0, (n_stars, 3)).astype(np.float32))
+            pt4.create_dataset("Masses", data=np.full(n_stars, 1e-5, dtype=np.float32))
+            pt4.create_dataset("StellarFormationTime", data=np.linspace(0.1, 0.3, n_stars, dtype=np.float32))
+            met_s = np.zeros((n_stars, 11), dtype=np.float32)
+            met_s[:, 0] = 0.0127
+            met_s[:, 1] = FIRE_HELIUM
+            pt4.create_dataset("Metallicity", data=met_s)
+
+
 if __name__ == "__main__":
     if len(sys.argv) not in (2, 3, 4):
         sys.exit(__doc__)
-    write_fixture(
-        sys.argv[1],
-        sys.argv[2] if len(sys.argv) >= 3 else "tng",
-        int(sys.argv[3]) if len(sys.argv) == 4 else 0,
-    )
+    flavor = sys.argv[2] if len(sys.argv) >= 3 else "tng"
+    n_stars = int(sys.argv[3]) if len(sys.argv) == 4 else 0
+    if flavor in ("fire_snapdir", "fire_dense", "fire_nonmetal", "fire_isolated", "fire3", "starforge"):
+        write_fire2_extended_fixture(sys.argv[1], flavor, n_stars)
+    else:
+        write_fixture(sys.argv[1], flavor, n_stars)

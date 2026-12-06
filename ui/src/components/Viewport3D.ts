@@ -1,11 +1,13 @@
 import {
   API_BASE,
   fetchHostedCatalog,
+  isPreferLocalOfflinePacksEnabled,
   selectHostedSightlineEntry,
   toServerAssetUrl,
   type HostedSightlineEntry,
 } from '../api/coreClient';
 import { resolveViewportExpectedOrigin } from '../lib/mainLifecycleGuards';
+import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { hasHostedVizPack } from '../lib/hostedVizCube';
 import { isIon2DField } from '../lib/fitsWorkspaceSync';
 import { customRaySupport, validateCustomRay, type CustomRayRequest } from '../lib/customRays';
@@ -308,6 +310,61 @@ export type RenderMode = 'clipmap' | 'voronoi' | 'slice';
 export type ProjectionMode = 'persp' | 'ortho';
 export type PartTypeLayer = 'dm' | 'smbh';
 
+export interface ViewportCameraState {
+  position: [number, number, number];
+  target: [number, number, number];
+  up: [number, number, number];
+  fov: number;
+  projection: ProjectionMode;
+  orthoZoom?: number;
+  orthoTop?: number;
+}
+
+export interface ViewportCameraPoseInput {
+  position?: [number, number, number];
+  target?: [number, number, number];
+  up?: [number, number, number];
+  fov?: number;
+  projection?: ProjectionMode;
+  orthoZoom?: number;
+  orthoTop?: number;
+  azimuthDeg?: number;
+  elevationDeg?: number;
+  zoomKpc?: number;
+  distance?: number;
+  autoOrbit?: boolean;
+}
+
+export function sanitizeViewportCameraState(raw: unknown): ViewportCameraState | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  const isVec3 = (v: unknown): v is [number, number, number] =>
+    Array.isArray(v) && v.length === 3 && v.every((x) => typeof x === 'number' && Number.isFinite(x));
+  if (!isVec3(r.position) || !isVec3(r.target) || !isVec3(r.up)) return null;
+  const dx = r.position[0] - r.target[0];
+  const dy = r.position[1] - r.target[1];
+  const dz = r.position[2] - r.target[2];
+  if (Math.hypot(dx, dy, dz) <= 1e-9) return null;
+  if (Math.hypot(r.up[0], r.up[1], r.up[2]) <= 1e-9) return null;
+  const rawFov = Number(r.fov);
+  const fov = Number.isFinite(rawFov) ? Math.max(15, Math.min(90, rawFov)) : 22;
+  const projection: ProjectionMode = r.projection === 'ortho' ? 'ortho' : 'persp';
+  const out: ViewportCameraState = {
+    position: [r.position[0], r.position[1], r.position[2]],
+    target: [r.target[0], r.target[1], r.target[2]],
+    up: [r.up[0], r.up[1], r.up[2]],
+    fov,
+    projection,
+  };
+  if (typeof r.orthoZoom === 'number' && Number.isFinite(r.orthoZoom) && r.orthoZoom > 0) {
+    out.orthoZoom = Math.max(0.05, Math.min(200, r.orthoZoom));
+  }
+  if (typeof r.orthoTop === 'number' && Number.isFinite(r.orthoTop) && r.orthoTop > 0) {
+    out.orthoTop = r.orthoTop;
+  }
+  return out;
+}
+
 export interface DepthBounds {
   startFrac: number;
   endFrac: number;
@@ -424,8 +481,12 @@ export interface AdaptiveLodViewportState {
   wireframeEnabled: boolean;
   progressiveStreaming: boolean;
   refinementMode: 'simulation_driven' | 'origin_pinned';
+  field?: string;
+  maxDepth?: number;
+  brickSize?: number;
   vramBudgetMb: number;
   beerLambertStepRefKpc: number;
+  domainCenterKpc?: [number, number, number];
   domainHalfSizeKpc: number;
   bricks: AdaptiveLodBrick3D[];
   focusHotspot?: {
@@ -714,6 +775,8 @@ export class Viewport3D {
   private pendingDepthBounds: DepthBounds | null = null;
   private pendingProjection: { mode: ProjectionMode; fov?: number } | null = null;
   private pendingFov: number | null = null;
+  private lastKnownCameraPose: ViewportCameraState | null = null;
+  private pendingCameraPose: ViewportCameraPoseInput | null = null;
   private pendingColorbarAutoRange: ColorbarAutoRangeOptions | null = null;
   private pendingRoiMode: boolean | null = null;
   private pendingPartTypeLayers = new Map<PartTypeLayer, boolean>();
@@ -774,10 +837,14 @@ export class Viewport3D {
   private roiListeners = new Set<(roi: RoiSelectionResult) => void>();
   private telemetrySubscribed = false;
   private telemetryConsumerKeys = new Set<string>();
+  private paneVisible = true;
+  private pendingDeferredReload = false;
+  private readonly onNotify?: (msg: string, sub?: string) => void;
   private telemetryListeners = new Set<
     (data: { fps: number; frameMs: number; renderer: string }) => void
   >();
   private fpsGovernor: AdaptiveFpsGovernor;
+  private webGpuProbeSeq = 0;
   private lastTelemetryRenderer = '';
   private disposed = false;
   private captureSeq = 0;
@@ -786,6 +853,7 @@ export class Viewport3D {
     string,
     { resolve: (dataUrl: string | null) => void; timer: number }
   >();
+  private pendingRequests = new Set<() => void>();
   private onMessageBound: (ev: MessageEvent) => void;
   private onHighlightVelocityBound: (ev: Event) => void;
   private onDepthBoundsEventBound: (ev: Event) => void;
@@ -806,7 +874,9 @@ export class Viewport3D {
   private unsubscribe: () => void;
   private unsubSettings: () => void;
 
-  constructor() {
+  constructor(opts?: { onNotify?: (msg: string, sub?: string) => void; deferInitialMount?: boolean }) {
+    this.onNotify = opts?.onNotify;
+    this.paneVisible = !opts?.deferInitialMount;
     const initialSettings = settingsStore.get();
     this.fpsGovernor = new AdaptiveFpsGovernor(
       probeBrowserDeviceCapabilities({
@@ -814,27 +884,14 @@ export class Viewport3D {
         fpsCap: initialSettings.fpsCap,
         powerSaveMode: initialSettings.powerSaveMode,
       }),
+      {
+        emaAlpha: 0.3,
+        downgradeConsecutiveSamples: 4,
+        upgradeConsecutiveSamples: 10,
+        cooldownSamples: 4,
+      },
     );
-    void probeWebGpuAdapter({
-      powerSaveMode: initialSettings.powerSaveMode,
-    }).then((probed) => {
-      if (this.disposed) return;
-      const patch: {
-        hasWebGpu: boolean;
-        webGpuAdapterAvailable: boolean;
-        rendererString?: string;
-      } = {
-        hasWebGpu: probed.hasWebGpu,
-        webGpuAdapterAvailable: probed.webGpuAdapterAvailable,
-      };
-      if (probed.rendererString && !this.lastTelemetryRenderer) {
-        patch.rendererString = probed.rendererString;
-      }
-      const res = this.fpsGovernor.updateProbe(patch);
-      if (res.changed && this.iframeReady) {
-        this.post({ type: 'cgs:set-adaptive-quality', ...res.directive });
-      }
-    });
+    this.reprobeWebGpuAdapter();
     ensureCameraPresetStyles();
     this.el = document.createElement('div');
     this.el.className = 'viewport-root local3d-viewport-root';
@@ -958,8 +1015,10 @@ export class Viewport3D {
     };
     window.addEventListener('cgs:set-splat-render-mode', this.onSplatRenderModeEventBound);
 
-    this.ensureMounted(store.get());
     this.mountCameraPresetPill();
+    if (!opts?.deferInitialMount) {
+      this.ensureMounted(store.get());
+    }
     this.mountRenderStudioTogglePlaceholder();
     if (typeof ResizeObserver !== 'undefined') {
       this.resizeObserver = new ResizeObserver(() => this.updatePresetPillVisibility());
@@ -967,7 +1026,12 @@ export class Viewport3D {
     }
 
     this.unsubscribe = store.subscribe((state, changed) => {
-      if (!this.iframe) return;
+      if (!this.iframe) {
+        if (changed.has('activeField') && state.uiMode !== 'explorer') {
+          this.pendingSpecies = state.activeField;
+        }
+        return;
+      }
 
       if (changed.has('theme')) {
         this.iframe.style.background = state.theme === 'light' ? '#ecece8' : '#05070b';
@@ -1058,8 +1122,12 @@ export class Viewport3D {
         const nextKey = this.objectReloadKey(state.activeObject, state.cloudyModel);
         if (nextKey !== this.mountedKey) {
           this.pendingLocalSurvey = null;
-          this.mountedKey = nextKey;
-          this.scheduleReload();
+          if (!this.paneVisible) {
+            this.pendingDeferredReload = true;
+          } else {
+            this.mountedKey = nextKey;
+            this.scheduleReload();
+          }
         }
       }
 
@@ -1088,6 +1156,9 @@ export class Viewport3D {
         changed.has('fpsCap') ||
         changed.has('powerSaveMode')
       ) {
+        const wantsWebGpuReprobe =
+          changed.has('rendererPreference') &&
+          (_settings.rendererPreference === 'webgpu' || _settings.rendererPreference === 'auto');
         const res = this.fpsGovernor.updatePreferences({
           rendererPreference: _settings.rendererPreference,
           fpsCap: _settings.fpsCap,
@@ -1095,6 +1166,9 @@ export class Viewport3D {
         });
         if (res.changed) {
           this.post({ type: 'cgs:set-adaptive-quality', ...res.directive });
+        }
+        if (wantsWebGpuReprobe) {
+          this.reprobeWebGpuAdapter({ resetDeviceLoss: true });
         }
       }
       if (changed.has('viewportExposure')) {
@@ -1127,6 +1201,9 @@ export class Viewport3D {
         const mode: ProjectionMode =
           _settings.defaultCameraProjection === 'orthographic' ? 'ortho' : 'persp';
         this.pendingProjection = this.iframeReady ? null : { mode };
+        if (this.pendingStudioCamera) {
+          this.pendingStudioCamera = { ...this.pendingStudioCamera, projection: mode };
+        }
         this.post({ type: 'cgs:set-projection', mode });
       }
     });
@@ -1176,6 +1253,8 @@ export class Viewport3D {
       catalog_url: obj.baseUrl ? `${obj.baseUrl}catalog.json` : null,
       galaxy_name: obj.name,
       object_id: obj.id,
+      raw_id: obj.rawId ?? null,
+      prefer_local: isPreferLocalOfflinePacksEnabled() ? '1' : '0',
       scale: obj.scale,
       suite: obj.suite,
       box_size: obj.boxSize,
@@ -1217,7 +1296,11 @@ export class Viewport3D {
 
   private ensureMounted(state: StudioState): void {
     if (this.iframe) return;
+    this.pendingDeferredReload = false;
     this.mountedKey = this.objectReloadKey(state.activeObject, state.cloudyModel);
+    if (state.uiMode !== 'explorer' && !this.pendingSpecies && state.activeField !== 'nH') {
+      this.pendingSpecies = state.activeField;
+    }
     this.syncCloudyGridBadge(state);
     this.activeLoadId += 1;
     this.iframeReady = false;
@@ -1233,7 +1316,16 @@ export class Viewport3D {
     iframe.allow = 'camera; fullscreen; accelerometer; gyroscope';
     iframe.src = this.buildIframeUrl(state, this.activeLoadId);
     this.iframe = iframe;
-    this.el.appendChild(iframe);
+    const renderStudioEl = this.renderStudioPanel?.el ?? this.renderStudioPlaceholderEl;
+    if (
+      renderStudioEl &&
+      renderStudioEl.parentElement === this.el &&
+      typeof this.el.insertBefore === 'function'
+    ) {
+      this.el.insertBefore(iframe, renderStudioEl);
+    } else {
+      this.el.appendChild(iframe);
+    }
   }
 
   private mountCameraPresetPill(): void {
@@ -1329,7 +1421,12 @@ export class Viewport3D {
     brightBtn.innerHTML =
       '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="4.2"/><line x1="12" y1="2.2" x2="12" y2="4.6"/><line x1="12" y1="19.4" x2="12" y2="21.8"/><line x1="4.9" y1="4.9" x2="6.6" y2="6.6"/><line x1="17.4" y1="17.4" x2="19.1" y2="19.1"/><line x1="2.2" y1="12" x2="4.6" y2="12"/><line x1="19.4" y1="12" x2="21.8" y2="12"/><line x1="4.9" y1="19.1" x2="6.6" y2="17.4"/><line x1="17.4" y1="6.6" x2="19.1" y2="4.9"/></svg>';
 
+    const popId = 'cgs-brightness-popover';
+    brightBtn.setAttribute('aria-haspopup', 'dialog');
+    brightBtn.setAttribute('aria-controls', popId);
+
     const pop = document.createElement('div');
+    pop.id = popId;
     pop.className = 'cgs-brightness-popover';
     pop.setAttribute('data-brightness-popover', '');
     pop.setAttribute('role', 'dialog');
@@ -1378,9 +1475,30 @@ export class Viewport3D {
     pop.addEventListener('click', (ev) => ev.stopPropagation());
     pop.addEventListener('keydown', (ev) => {
       if (ev.key === 'Escape') {
+        consumeEscapeEvent(ev);
         ev.stopPropagation();
         this.setBrightnessPopoverOpen(false);
-        brightBtn.focus();
+        brightBtn.focus({ preventScroll: true });
+        return;
+      }
+      if (ev.key === 'Tab') {
+        const focusables = Array.from(
+          pop.querySelectorAll<HTMLElement>('button:not([disabled]), input:not([disabled])'),
+        );
+        if (focusables.length === 0) return;
+        const first = focusables[0];
+        const last = focusables[focusables.length - 1];
+        const active = document.activeElement;
+        if (!pop.contains(active)) {
+          ev.preventDefault();
+          (ev.shiftKey ? last : first).focus({ preventScroll: true });
+        } else if (ev.shiftKey && active === first) {
+          ev.preventDefault();
+          last.focus({ preventScroll: true });
+        } else if (!ev.shiftKey && active === last) {
+          ev.preventDefault();
+          first.focus({ preventScroll: true });
+        }
       }
     });
 
@@ -1433,6 +1551,12 @@ export class Viewport3D {
       this.brightnessBtnEl.setAttribute('aria-expanded', String(open));
     }
     this.syncBrightnessPopoverUI();
+    if (open && this.brightnessPopoverEl) {
+      const firstControl = this.brightnessPopoverEl.querySelector<HTMLElement>(
+        'button:not([disabled]), input:not([disabled])',
+      );
+      firstControl?.focus({ preventScroll: true });
+    }
   }
 
   private syncBrightnessPopoverUI(): void {
@@ -1585,11 +1709,45 @@ export class Viewport3D {
     this.el.removeAttribute('aria-busy');
   }
 
+  private reprobeWebGpuAdapter(opts?: { resetDeviceLoss?: boolean }): void {
+    const seq = ++this.webGpuProbeSeq;
+    if (opts?.resetDeviceLoss) {
+      const cleared = this.fpsGovernor.resetWebGpuDeviceLoss();
+      if (cleared.changed && this.iframeReady) {
+        this.post({ type: 'cgs:set-adaptive-quality', ...cleared.directive });
+      }
+    }
+    const currentSettings = settingsStore.get();
+    void probeWebGpuAdapter({
+      powerSaveMode: currentSettings.powerSaveMode,
+    }).then((probed) => {
+      if (this.disposed || seq !== this.webGpuProbeSeq) return;
+      const patch: {
+        hasWebGpu: boolean;
+        webGpuAdapterAvailable: boolean;
+        webGpuDeviceLost?: boolean;
+        rendererString?: string;
+      } = {
+        hasWebGpu: probed.hasWebGpu,
+        webGpuAdapterAvailable: probed.webGpuAdapterAvailable,
+      };
+      if (opts?.resetDeviceLoss) {
+        patch.webGpuDeviceLost = false;
+      }
+      if (probed.rendererString && !this.lastTelemetryRenderer) {
+        patch.rendererString = probed.rendererString;
+      }
+      const res = this.fpsGovernor.updateProbe(patch);
+      if (res.changed && this.iframeReady) {
+        this.post({ type: 'cgs:set-adaptive-quality', ...res.directive });
+      }
+    });
+  }
+
   private scheduleReload(): void {
     // Advance load generation immediately so any stale postMessage from the outgoing iframe is dropped
     this.activeLoadId += 1;
     const wasReady = this.iframeReady;
-    this.iframeReady = false;
     const targetLoadId = this.activeLoadId;
 
     if (this.reloadTimer !== null) {
@@ -1609,6 +1767,10 @@ export class Viewport3D {
       const { reset: _dropReset, ...persistentCamera } = this.pendingStudioCamera;
       this.pendingStudioCamera = { ...persistentCamera, bookmark: null };
     }
+    this.lastKnownCameraPose = null;
+    this.reprobeWebGpuAdapter({ resetDeviceLoss: true });
+    this.stopHandsFree();
+    this.iframeReady = false;
     this.syncActivePresetUI(null);
     this.updatePresetPillVisibility();
 
@@ -1764,6 +1926,11 @@ export class Viewport3D {
       this.pendingFov = null;
       this.post({ type: 'cgs:set-fov', fov });
     }
+    if (this.pendingCameraPose) {
+      const camPose = this.pendingCameraPose;
+      this.pendingCameraPose = null;
+      this.post({ type: 'cgs:camera', ...camPose });
+    }
     if (this.pendingColorbarAutoRange) {
       const cb = this.pendingColorbarAutoRange;
       this.pendingColorbarAutoRange = null;
@@ -1844,6 +2011,9 @@ export class Viewport3D {
     }
     if (this.telemetrySubscribed) {
       this.post({ type: 'cgs:telemetry-subscribe', enabled: true });
+    }
+    if (!this.paneVisible) {
+      this.post({ type: 'cgs:set-render-paused', paused: true });
     }
     if (this.pendingCaptures.size > 0) {
       for (const reqId of this.pendingCaptures.keys()) {
@@ -2016,7 +2186,13 @@ export class Viewport3D {
         }
         return panel;
       })
-      .catch(() => null)
+      .catch((err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.warn('[Viewport3D] Failed to load RenderStudioPanel:', err);
+        store.updateTelemetry({ lastError: msg });
+        this.onNotify?.('Failed to load 3D Render Studio', msg);
+        return null;
+      })
       .finally(() => {
         this.renderStudioLoading = null;
       });
@@ -2312,14 +2488,17 @@ export class Viewport3D {
     this.post(payload);
   }
 
-  private handleMessage(ev: MessageEvent): void {
-    if (!this.iframe || ev.source !== this.iframe.contentWindow) return;
+  public isTrustedIframeMessage(
+    ev: MessageEvent,
+    expectedWin: Window | null | undefined = this.iframe?.contentWindow,
+  ): boolean {
+    if (!expectedWin || ev.source !== expectedWin) return false;
     const expectedOrigin = this.resolveIframeTargetOrigin();
     if (typeof ev.origin === 'string' && ev.origin.length > 0) {
       if (expectedOrigin && expectedOrigin !== 'null') {
-        if (ev.origin !== expectedOrigin) return;
+        if (ev.origin !== expectedOrigin) return false;
       } else if (ev.origin !== 'null') {
-        return;
+        return false;
       }
     } else if (
       typeof window !== 'undefined' &&
@@ -2328,23 +2507,44 @@ export class Viewport3D {
       expectedOrigin &&
       expectedOrigin !== 'null'
     ) {
-      return;
+      return false;
     }
     const msg = ev.data;
-    if (!msg || typeof msg !== 'object') return;
-
-    // Drop any late message belonging to a superseded load generation
-    if (typeof msg.loadId === 'number' && msg.loadId !== 0 && msg.loadId !== this.activeLoadId) {
-      return;
+    if (
+      msg &&
+      typeof msg === 'object' &&
+      typeof (msg as Record<string, unknown>).loadId === 'number' &&
+      (msg as Record<string, unknown>).loadId !== 0 &&
+      (msg as Record<string, unknown>).loadId !== this.activeLoadId
+    ) {
+      return false;
     }
+    return true;
+  }
+
+  private handleMessage(ev: MessageEvent): void {
+    if (!this.isTrustedIframeMessage(ev)) return;
+    const msg = ev.data;
+    if (!msg || typeof msg !== 'object') return;
 
     if (msg.type === 'cgs-ray-selected') {
       const impactB = Number(msg.impactB);
       const azimuthDeg = Number(msg.azimuthDeg);
       const inclinationDeg = Number(msg.inclinationDeg);
       if (Number.isFinite(impactB) && Number.isFinite(azimuthDeg) && Number.isFinite(inclinationDeg)) {
+        const rawSid =
+          typeof msg.sid === 'string' && msg.sid.trim().length > 0
+            ? msg.sid.trim()
+            : typeof msg.rayId === 'string' && msg.rayId.trim().length > 0
+              ? msg.rayId.trim()
+              : undefined;
         this.ignoreNextRaySync = true;
-        store.updateRay({ impactB, azimuthDeg, inclinationDeg });
+        store.updateRay({
+          impactB,
+          azimuthDeg,
+          inclinationDeg,
+          ...(rawSid ? { rayId: rawSid } : {}),
+        });
       }
     } else if (msg.type === 'cgs-unified3d-ready' || msg.type === 'cgs-local3d-ready') {
       this.iframeReady = true;
@@ -2396,6 +2596,14 @@ export class Viewport3D {
         }
       }
       store.patch({ handsFree: Boolean(msg.active) });
+    } else if (msg.type === 'cgs-step-sightline') {
+      const rawDelta = Number((msg as { delta?: unknown }).delta);
+      const delta: -1 | 1 | null = rawDelta === 1 ? 1 : rawDelta === -1 ? -1 : null;
+      if (delta !== null) {
+        window.dispatchEvent(
+          new CustomEvent<{ delta: -1 | 1 }>('cgs:step-sightline', { detail: { delta } }),
+        );
+      }
     } else if (msg.type === 'cgs-orbit-state') {
       const active = Boolean(msg.active);
       this.renderStudioPanel?.syncExternalState({ autoOrbit: active });
@@ -2474,6 +2682,7 @@ export class Viewport3D {
     } else if (msg.type === 'cgs:telemetry') {
       const fps = Number(msg.fps);
       const frameMs = Number(msg.frameMs);
+      const frameIntervalMs = Number(msg.frameIntervalMs);
       const renderer = typeof msg.renderer === 'string' ? msg.renderer : 'WebGL2';
       let qualityChanged = false;
       const trimmedRenderer = renderer.trim();
@@ -2487,8 +2696,12 @@ export class Viewport3D {
         const probeStep = this.fpsGovernor.updateProbe({ rendererString: trimmedRenderer });
         if (probeStep.changed) qualityChanged = true;
       }
-      if (Number.isFinite(frameMs) && frameMs > 0) {
-        const step = this.fpsGovernor.recordFrame(frameMs);
+      const sampleMs =
+        Number.isFinite(frameIntervalMs) && frameIntervalMs > 0
+          ? frameIntervalMs
+          : frameMs;
+      if (msg.continuous !== false && Number.isFinite(sampleMs) && sampleMs > 0) {
+        const step = this.fpsGovernor.recordFrame(sampleMs);
         if (step.changed) qualityChanged = true;
       }
       if (qualityChanged) {
@@ -2496,7 +2709,7 @@ export class Viewport3D {
       }
       for (const cb of this.telemetryListeners) {
         try {
-          cb({ fps, frameMs, renderer });
+          cb({ fps, frameMs: Number.isFinite(frameMs) && frameMs > 0 ? frameMs : sampleMs, renderer });
         } catch {
           // isolate telemetry listeners
         }
@@ -2647,6 +2860,11 @@ export class Viewport3D {
         this.dopplerRayEnabled = msg.enabled;
       }
       window.dispatchEvent(new CustomEvent(msg.type, { detail: msg }));
+    } else if (msg.type === 'cgs:camera-pose-changed' || msg.type === 'cgs:camera-pose-result') {
+      const parsed = sanitizeViewportCameraState(msg.pose);
+      if (parsed) {
+        this.lastKnownCameraPose = parsed;
+      }
     } else if (msg.type === 'cgs:colorbar-autorange-changed') {
       const lo = Number(msg.lo);
       const hi = Number(msg.hi);
@@ -2891,6 +3109,13 @@ export class Viewport3D {
   setProjection(mode: ProjectionMode, fov?: number): void {
     const next: ProjectionMode = mode === 'ortho' ? 'ortho' : 'persp';
     const nextFov = fov !== undefined && Number.isFinite(fov) ? Math.max(15, Math.min(90, fov)) : undefined;
+    if (this.pendingStudioCamera) {
+      this.pendingStudioCamera = {
+        ...this.pendingStudioCamera,
+        projection: next,
+        ...(nextFov !== undefined ? { fov: nextFov } : {}),
+      };
+    }
     if (!this.iframeReady) {
       this.pendingProjection = { mode: next, fov: nextFov };
       return;
@@ -2901,12 +3126,94 @@ export class Viewport3D {
 
   setFov(fov: number): void {
     const v = Math.max(15, Math.min(90, Number.isFinite(fov) ? fov : 22));
+    if (this.pendingStudioCamera) {
+      this.pendingStudioCamera = { ...this.pendingStudioCamera, fov: v };
+    }
     if (!this.iframeReady) {
       this.pendingFov = v;
       return;
     }
     this.pendingFov = null;
     this.post({ type: 'cgs:set-fov', fov: v });
+  }
+
+  getCameraPose(): ViewportCameraState | null {
+    return this.lastKnownCameraPose
+      ? {
+          ...this.lastKnownCameraPose,
+          position: [...this.lastKnownCameraPose.position],
+          target: [...this.lastKnownCameraPose.target],
+          up: [...this.lastKnownCameraPose.up],
+        }
+      : null;
+  }
+
+  async requestCameraPose(timeoutMs = 2000): Promise<ViewportCameraState | null> {
+    const res = await this.requestViewer('cgs:camera-pose', {}, timeoutMs);
+    const parsed = sanitizeViewportCameraState(res?.pose);
+    if (parsed) this.lastKnownCameraPose = parsed;
+    return parsed ?? this.getCameraPose();
+  }
+
+  applyCameraPose(pose: ViewportCameraPoseInput): void {
+    if (!pose || typeof pose !== 'object') return;
+    const next: ViewportCameraPoseInput = {};
+    const isVec3 = (v: unknown): v is [number, number, number] =>
+      Array.isArray(v) && v.length === 3 && v.every((x) => typeof x === 'number' && Number.isFinite(x));
+    if (isVec3(pose.position)) next.position = [...pose.position];
+    if (isVec3(pose.target)) next.target = [...pose.target];
+    if (isVec3(pose.up)) next.up = [...pose.up];
+    if (typeof pose.fov === 'number' && Number.isFinite(pose.fov)) {
+      next.fov = Math.max(15, Math.min(90, pose.fov));
+    }
+    if (pose.projection === 'persp' || pose.projection === 'ortho') {
+      next.projection = pose.projection;
+    }
+    if (typeof pose.orthoZoom === 'number' && Number.isFinite(pose.orthoZoom) && pose.orthoZoom > 0) {
+      next.orthoZoom = Math.max(0.05, Math.min(200, pose.orthoZoom));
+    }
+    if (typeof pose.orthoTop === 'number' && Number.isFinite(pose.orthoTop) && pose.orthoTop > 0) {
+      next.orthoTop = pose.orthoTop;
+    }
+    if (typeof pose.azimuthDeg === 'number' && Number.isFinite(pose.azimuthDeg)) {
+      next.azimuthDeg = pose.azimuthDeg;
+    }
+    if (typeof pose.elevationDeg === 'number' && Number.isFinite(pose.elevationDeg)) {
+      next.elevationDeg = pose.elevationDeg;
+    }
+    if (typeof pose.zoomKpc === 'number' && Number.isFinite(pose.zoomKpc) && pose.zoomKpc > 0) {
+      next.zoomKpc = pose.zoomKpc;
+    }
+    if (typeof pose.distance === 'number' && Number.isFinite(pose.distance) && pose.distance > 0) {
+      next.distance = pose.distance;
+    }
+    if (typeof pose.autoOrbit === 'boolean') {
+      next.autoOrbit = pose.autoOrbit;
+    }
+    if (Object.keys(next).length === 0) return;
+
+    if (this.pendingStudioCamera) {
+      this.pendingStudioCamera = {
+        ...this.pendingStudioCamera,
+        ...(next.projection ? { projection: next.projection } : {}),
+        ...(next.fov !== undefined ? { fov: next.fov } : {}),
+      };
+    }
+    const fullPose = sanitizeViewportCameraState({
+      ...(this.lastKnownCameraPose ?? {}),
+      ...next,
+      fov: next.fov ?? this.lastKnownCameraPose?.fov ?? 22,
+      projection: next.projection ?? this.lastKnownCameraPose?.projection ?? 'persp',
+    });
+    if (fullPose) {
+      this.lastKnownCameraPose = fullPose;
+    }
+    if (!this.iframeReady) {
+      this.pendingCameraPose = { ...(this.pendingCameraPose ?? {}), ...next };
+      return;
+    }
+    this.pendingCameraPose = null;
+    this.post({ type: 'cgs:camera', ...next });
   }
 
   setColorbarAutoRange(opts: ColorbarAutoRangeOptions): void {
@@ -3022,48 +3329,98 @@ export class Viewport3D {
     });
   }
 
-  /** 88B: the shown gas cube for the offline HTML export (getExportCube in portals/cgm/js/viewer3d.js). */
-  requestExportCube(timeoutMs = 8000): Promise<Record<string, unknown> | null> {
+  private requestIframeResponse(
+    type: string,
+    resultType: string,
+    prefix: string,
+    payload: Record<string, unknown>,
+    extract: (d: Record<string, unknown>) => Record<string, unknown> | null,
+    timeoutMs: number,
+  ): Promise<Record<string, unknown> | null> {
     const win = this.iframe?.contentWindow;
     if (this.disposed || this.destroyed || !win) return Promise.resolve(null);
-    const requestId = `cgs-cube-${++this.captureSeq}-${Date.now()}`;
+    const requestId = `${prefix}-${++this.captureSeq}-${Date.now()}`;
     return new Promise((resolve) => {
-      const done = (cube: Record<string, unknown> | null) => {
+      let settled = false;
+      const done = (result: Record<string, unknown> | null) => {
+        if (settled) return;
+        settled = true;
+        this.pendingRequests.delete(abort);
         window.clearTimeout(timer);
         window.removeEventListener('message', onMsg);
-        resolve(cube);
+        resolve(result);
       };
+      const abort = () => done(null);
       const onMsg = (ev: MessageEvent) => {
-        const d = ev.data as { type?: string; requestId?: string; cube?: unknown } | null;
-        if (ev.source !== win || d?.type !== 'cgs:export-cube-result' || d.requestId !== requestId) return;
-        done(d.cube && typeof d.cube === 'object' ? (d.cube as Record<string, unknown>) : null);
+        const d = ev.data as Record<string, unknown> | null;
+        if (
+          ev.source !== win ||
+          d?.type !== resultType ||
+          d.requestId !== requestId ||
+          !this.isTrustedIframeMessage(ev, win)
+        ) {
+          return;
+        }
+        done(extract(d));
       };
-      const timer = window.setTimeout(() => done(null), timeoutMs);
+      const timer = window.setTimeout(abort, timeoutMs);
+      this.pendingRequests.add(abort);
       window.addEventListener('message', onMsg);
-      this.postRaw({ type: 'cgs:export-cube', requestId });
+      this.postRaw({ ...payload, type, requestId });
     });
+  }
+
+  /** 88B: the shown gas cube for the offline HTML export (getExportCube in portals/cgm/js/viewer3d.js). */
+  requestExportCube(timeoutMs = 8000): Promise<Record<string, unknown> | null> {
+    return this.requestIframeResponse(
+      'cgs:export-cube',
+      'cgs:export-cube-result',
+      'cgs-cube',
+      {},
+      (d) => (d.cube && typeof d.cube === 'object' ? (d.cube as Record<string, unknown>) : null),
+      timeoutMs,
+    );
   }
 
   /** c5 movie: request/response with the 3D iframe; resolves the `<type>-result` message, or null on timeout. */
   requestViewer(type: string, payload: Record<string, unknown> = {}, timeoutMs = 8000): Promise<Record<string, unknown> | null> {
-    const win = this.iframe?.contentWindow;
-    if (this.disposed || this.destroyed || !win) return Promise.resolve(null);
-    const requestId = `cgs-req-${++this.captureSeq}-${Date.now()}`;
-    return new Promise((resolve) => {
-      const done = (data: Record<string, unknown> | null) => {
-        window.clearTimeout(timer);
-        window.removeEventListener('message', onMsg);
-        resolve(data);
-      };
-      const onMsg = (ev: MessageEvent) => {
-        const d = ev.data as Record<string, unknown> | null;
-        if (ev.source !== win || d?.type !== `${type}-result` || d.requestId !== requestId) return;
-        done(d);
-      };
-      const timer = window.setTimeout(() => done(null), timeoutMs);
-      window.addEventListener('message', onMsg);
-      this.postRaw({ ...payload, type, requestId });
-    });
+    return this.requestIframeResponse(type, `${type}-result`, 'cgs-req', payload, (d) => d, timeoutMs);
+  }
+
+  setPaneVisible(visible: boolean): void {
+    const next = Boolean(visible);
+    if (this.paneVisible === next) return;
+    this.paneVisible = next;
+    if (!next) {
+      this.stopHandsFree();
+      if (this.reloadTimer !== null) {
+        window.clearTimeout(this.reloadTimer);
+        this.reloadTimer = null;
+        this.pendingDeferredReload = true;
+      }
+      this.postRaw({ type: 'cgs:set-render-paused', paused: true });
+      return;
+    }
+    if (!this.iframe) {
+      if (!this.disposed && !this.destroyed) {
+        this.ensureMounted(store.get());
+      }
+      return;
+    }
+    if (this.pendingDeferredReload) {
+      this.pendingDeferredReload = false;
+      const latest = store.get();
+      const nextKey = this.objectReloadKey(latest.activeObject, latest.cloudyModel);
+      if (nextKey !== this.mountedKey || !this.iframeReady) {
+        this.mountedKey = nextKey;
+        this.scheduleReload();
+      }
+    }
+    this.postRaw({ type: 'cgs:set-render-paused', paused: false });
+  }
+
+  isPaneVisible(): boolean {
+    return this.paneVisible;
   }
 
   setTelemetrySubscribed(enabled: boolean, consumerKey = 'default'): void {
@@ -3109,7 +3466,13 @@ export class Viewport3D {
         this.handsFreeBridge = bridge;
         return bridge;
       })
-      .catch(() => null)
+      .catch((err: unknown) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        console.warn('[Viewport3D] Failed to load HandsFreeBridge:', err);
+        store.updateTelemetry({ lastError: msg });
+        this.onNotify?.('Failed to load hands-free camera controls', msg);
+        return null;
+      })
       .finally(() => {
         this.handsFreeBridgeLoading = null;
       });
@@ -3126,6 +3489,12 @@ export class Viewport3D {
     });
   }
 
+  isHandsFreeActiveOrOpen(): boolean {
+    if (store.get().handsFree) return true;
+    const st = this.handsFreeBridge?.getState();
+    return Boolean(st && (st.active || st.starting || st.error));
+  }
+
   stopHandsFree(): void {
     if (this.handsFreeBridge) {
       this.handsFreeBridge.stop();
@@ -3133,6 +3502,13 @@ export class Viewport3D {
       void this.handsFreeBridgeLoading.then((bridge) => {
         bridge?.stop();
       });
+    } else {
+      if (this.iframeReady) {
+        this.postRaw({ type: 'cgs-handsfree-stop' });
+      }
+      if (store.get().handsFree) {
+        store.patch({ handsFree: false });
+      }
     }
   }
 
@@ -3214,6 +3590,10 @@ export class Viewport3D {
       entry.resolve(null);
     }
     this.pendingCaptures.clear();
+    for (const abort of [...this.pendingRequests]) {
+      abort();
+    }
+    this.pendingRequests.clear();
     this.telemetryListeners.clear();
     this.rayPickListeners.clear();
     this.roiListeners.clear();

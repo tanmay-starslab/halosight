@@ -8,12 +8,12 @@
 //! Sidecar files (such as `.hdf5.ewah`, `.cgs-idx`, `.txt`) are cleanly ignored, and shards
 //! are strictly sorted numerically (`0, 1, ..., 9, 10, 11`), never lexicographically.
 
-use super::brick_index::{BrickDirectory, SpatialBrick};
+use super::brick_index::{morton3_from_pos, BrickDirectory, ShardFingerprint, SpatialBrick};
 use super::IoError;
 use crate::derived_cache::{DerivedCacheKey, DerivedDiskCache, Sha256Hasher};
 use crate::snapshot::{
-    find_hdf5_bridge_script, resolve_python_executable, GasSnapshot, SimFormat, SnapshotError,
-    SnapshotMeta, StarParticles,
+    find_hdf5_bridge_script, resolve_python_executable, ElementAbundances, GasSnapshot, SimFormat,
+    SnapshotError, SnapshotMeta, StarParticles,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -21,7 +21,8 @@ use std::fs;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::time::Instant;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Instant, UNIX_EPOCH};
 
 /// Default bounded chunk size for out-of-core subvolume streaming (`262,144` cells/chunk).
 pub const DEFAULT_STREAM_CHUNK_CELLS: usize = 262_144;
@@ -76,6 +77,12 @@ pub struct StreamingLoadStats {
     /// Reader label reported by the bridge (e.g. `"yt 4.4.0 (flash_hdf5)"`), shown in dataset info.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reader: Option<String>,
+    /// Achieved downsampling factor (`accepted_cells / cells_loaded`) when strided by `max_cells`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stride_factor: Option<f64>,
+    /// Sampling mode (`"full"`, `"stride"`, or `"blocks"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampling: Option<String>,
 }
 
 /// Result of consulting a `.cgs-idx` Morton brick directory prior to reading bulk shard data.
@@ -110,6 +117,14 @@ pub fn periodic_displacement(pos: [f64; 3], center: [f64; 3], box_size_kpc: f64)
     ]
 }
 
+fn has_cgs1_magic(path: &Path) -> bool {
+    let Ok(mut f) = fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    std::io::Read::read_exact(&mut f, &mut magic).is_ok() && &magic == b"CGS1"
+}
+
 /// Squared minimum-image 3D Euclidean distance between `pos` and `center`.
 #[inline]
 pub fn periodic_dist_sq(pos: [f64; 3], center: [f64; 3], box_size_kpc: f64) -> f64 {
@@ -132,7 +147,8 @@ pub enum FileFormat {
 }
 
 impl FileFormat {
-    /// Detect file format from a path's final extension (case-insensitive).
+    /// Detect file format from a path's final extension (case-insensitive),
+    /// verifying `b"CGS1"` magic bytes for `.bin` files so non-CGS1 binaries are not hijacked.
     pub fn from_path(path: &Path) -> Self {
         let ext = path
             .extension()
@@ -143,7 +159,14 @@ impl FileFormat {
             Some("fits" | "fit" | "fts") => Self::Fits,
             Some("npz") => Self::Npz,
             Some("npy") => Self::Npy,
-            Some("cgs-snap" | "bin") => Self::CgsSnap,
+            Some("cgs-snap") => Self::CgsSnap,
+            Some("bin") => {
+                if has_cgs1_magic(path) {
+                    Self::CgsSnap
+                } else {
+                    Self::Unknown
+                }
+            }
             _ => Self::Unknown,
         }
     }
@@ -386,6 +409,13 @@ pub fn detect_amr_output(path: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Return the Enzo parameter file when `path` resolves to a native Enzo AMR output
+/// (parameter file + sibling `.hierarchy`, `.hierarchy` file + sibling parameter file,
+/// or a directory containing one), excluding RAMSES `info_XXXXX.txt` outputs.
+pub fn detect_enzo_param_file(path: &Path) -> Option<PathBuf> {
+    detect_amr_output(path).filter(|amr| !is_ramses_info_file(amr))
+}
+
 /// Deterministically resolve a single dataset file, multi-file shard, or multi-file directory
 /// (`snapdir_XXX/`) into a numerically ordered `SnapshotShardSet`.
 pub fn resolve_snapshot_shards(path: &Path) -> Result<SnapshotShardSet, IoError> {
@@ -461,46 +491,51 @@ pub fn resolve_snapshot_shards(path: &Path) -> Result<SnapshotShardSet, IoError>
     if format.supports_multifile() {
         if let (Some(parent), Some(fname)) = (path.parent(), path.file_name().and_then(|s| s.to_str()))
         {
-            if let Some(parsed) = parse_hdf5_shard_filename(fname) {
-                let mut siblings: Vec<(u32, PathBuf)> = Vec::new();
-                if let Ok(entries) = fs::read_dir(parent) {
-                    for entry in entries.flatten() {
-                        let ep = entry.path();
-                        if !ep.is_file() {
-                            continue;
-                        }
-                        if let Some(efname) = ep.file_name().and_then(|s| s.to_str()) {
+            if !fname.starts_with('.') {
+                if let Some(parsed) = parse_hdf5_shard_filename(fname) {
+                    let parent_canonical = fs::canonicalize(parent).ok();
+                    let mut siblings: Vec<(u32, PathBuf)> = Vec::new();
+                    if let Ok(entries) = fs::read_dir(parent) {
+                        for entry in entries.flatten() {
+                            let ep = entry.path();
+                            let Some(efname) = ep.file_name().and_then(|s| s.to_str()) else {
+                                continue;
+                            };
+                            if efname.starts_with('.') {
+                                continue;
+                            }
+                            if !is_confined_regular_file(parent_canonical.as_deref(), &ep) {
+                                continue;
+                            }
                             if let Some(other) = parse_hdf5_shard_filename(efname) {
-                                if other.prefix == parsed.prefix
-                                    && other.ext_lower == parsed.ext_lower
-                                {
+                                if other.prefix == parsed.prefix {
                                     siblings.push((other.index, ep));
                                 }
                             }
                         }
                     }
-                }
 
-                siblings.sort_by_key(|(idx, _)| *idx);
-                let indices: Vec<u32> = siblings.iter().map(|(i, _)| *i).collect();
+                    siblings.sort_by(|(ia, pa), (ib, pb)| ia.cmp(ib).then_with(|| pa.cmp(pb)));
+                    let indices: Vec<u32> = siblings.iter().map(|(i, _)| *i).collect();
 
-                // Dot-separated siblings (>= 2) are multi-file shards (e.g. snap.0.hdf5..snap.7.hdf5).
-                let is_valid_group = siblings.len() >= 2;
+                    // Dot-separated siblings (>= 2) are multi-file shards (e.g. snap.0.hdf5..snap.7.hdf5).
+                    let is_valid_group = siblings.len() >= 2;
 
-                if is_valid_group {
-                    let shards: Vec<PathBuf> = siblings.into_iter().map(|(_, p)| p).collect();
-                    let total_bytes = sum_file_bytes(&shards)?;
-                    let is_contiguous = check_contiguous_from_zero(&indices);
-                    return Ok(SnapshotShardSet {
-                        format,
-                        display_name: parsed.prefix,
-                        root_path: parent.to_path_buf(),
-                        shards,
-                        shard_indices: indices,
-                        total_bytes,
-                        is_multifile: true,
-                        is_contiguous_from_zero: is_contiguous,
-                    });
+                    if is_valid_group {
+                        let shards: Vec<PathBuf> = siblings.into_iter().map(|(_, p)| p).collect();
+                        let total_bytes = sum_file_bytes(&shards)?;
+                        let is_contiguous = check_contiguous_from_zero(&indices);
+                        return Ok(SnapshotShardSet {
+                            format,
+                            display_name: parsed.prefix,
+                            root_path: parent.to_path_buf(),
+                            shards,
+                            shard_indices: indices,
+                            total_bytes,
+                            is_multifile: true,
+                            is_contiguous_from_zero: is_contiguous,
+                        });
+                    }
                 }
             }
         }
@@ -623,16 +658,41 @@ fn yt_candidate(path: &Path) -> Result<SnapshotShardSet, IoError> {
     })
 }
 
+/// Returns `true` when `entry_path` is a regular file (or a symlink to a regular file whose
+/// canonical target remains inside `dir_canonical`). Escaping or broken symlinks are rejected.
+fn is_confined_regular_file(dir_canonical: Option<&Path>, entry_path: &Path) -> bool {
+    let Ok(sym_meta) = fs::symlink_metadata(entry_path) else {
+        return false;
+    };
+    if sym_meta.file_type().is_symlink() {
+        let Some(root) = dir_canonical else {
+            return false;
+        };
+        let Ok(resolved) = fs::canonicalize(entry_path) else {
+            return false;
+        };
+        resolved.starts_with(root) && resolved.is_file()
+    } else {
+        sym_meta.is_file()
+    }
+}
+
 fn resolve_directory_shards(dir: &Path) -> Result<SnapshotShardSet, IoError> {
-    // Group candidate HDF5 shards by (prefix, ext)
-    type GroupKey = (String, String);
-    let mut groups: BTreeMap<GroupKey, Vec<(u32, PathBuf)>> = BTreeMap::new();
+    // Group candidate HDF5 shards by prefix (merging mixed `.hdf5`/`.h5` extensions).
+    let mut groups: BTreeMap<String, Vec<(u32, PathBuf)>> = BTreeMap::new();
     let mut standalone_files: Vec<(FileFormat, PathBuf)> = Vec::new();
+    let dir_canonical = fs::canonicalize(dir).ok();
 
     for entry in fs::read_dir(dir)? {
         let entry = entry?;
         let ep = entry.path();
-        if !ep.is_file() {
+        let Some(fname) = ep.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if fname.starts_with('.') {
+            continue;
+        }
+        if !is_confined_regular_file(dir_canonical.as_deref(), &ep) {
             continue;
         }
         let fmt = FileFormat::from_path(&ep);
@@ -640,13 +700,11 @@ fn resolve_directory_shards(dir: &Path) -> Result<SnapshotShardSet, IoError> {
             continue;
         }
         if fmt == FileFormat::Hdf5 {
-            if let Some(fname) = ep.file_name().and_then(|s| s.to_str()) {
-                if let Some(parsed) = parse_hdf5_shard_filename(fname) {
-                    groups
-                        .entry((parsed.prefix, parsed.ext_lower))
-                        .or_default()
-                        .push((parsed.index, ep.clone()));
-                }
+            if let Some(parsed) = parse_hdf5_shard_filename(fname) {
+                groups
+                    .entry(parsed.prefix)
+                    .or_default()
+                    .push((parsed.index, ep.clone()));
             }
         }
         standalone_files.push((fmt, ep));
@@ -655,11 +713,11 @@ fn resolve_directory_shards(dir: &Path) -> Result<SnapshotShardSet, IoError> {
     // Pick the largest group with >= 2 shards; ties go to the lexicographically first prefix
     // (BTreeMap order + strict `>`), which `discover_hdf5_shards` in the bridge mirrors.
     let mut best: Option<(String, Vec<(u32, PathBuf)>)> = None;
-    for ((prefix, _ext), mut entries) in groups {
+    for (prefix, mut entries) in groups {
         if entries.len() < 2 || best.as_ref().is_some_and(|(_, cur)| entries.len() <= cur.len()) {
             continue;
         }
-        entries.sort_by_key(|(idx, _)| *idx);
+        entries.sort_by(|(ia, pa), (ib, pb)| ia.cmp(ib).then_with(|| pa.cmp(pb)));
         best = Some((prefix, entries));
     }
 
@@ -741,6 +799,77 @@ pub fn find_sidecar_index(shard_set: &SnapshotShardSet) -> Option<PathBuf> {
     candidates.into_iter().find(|p| p.is_file())
 }
 
+/// Canonical `.cgs-idx` sidecar path for a resolved snapshot shard set.
+pub fn canonical_sidecar_index_path(shard_set: &SnapshotShardSet) -> PathBuf {
+    if shard_set.root_path.is_dir() {
+        shard_set
+            .root_path
+            .join(format!("{}.cgs-idx", shard_set.display_name))
+    } else {
+        let mut with_appended = shard_set.root_path.as_os_str().to_os_string();
+        with_appended.push(".cgs-idx");
+        PathBuf::from(with_appended)
+    }
+}
+
+/// Collect `(size_bytes, mtime_ns)` fingerprints for every shard in `shard_set`.
+pub fn collect_shard_fingerprints(
+    shard_set: &SnapshotShardSet,
+) -> Result<Vec<ShardFingerprint>, IoError> {
+    let mut fps = Vec::with_capacity(shard_set.shards.len());
+    for shard in &shard_set.shards {
+        let meta = fs::metadata(shard)?;
+        let mtime_ns = meta
+            .modified()?
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos().min(u64::MAX as u128) as u64)
+            .unwrap_or(0);
+        fps.push(ShardFingerprint {
+            size_bytes: meta.len(),
+            mtime_ns,
+        });
+    }
+    Ok(fps)
+}
+
+/// Load and validate a `.cgs-idx` sidecar against the live `shard_set` (rejecting corrupt,
+/// shard-count-mismatched, or stale sidecars whose shard sizes/mtimes changed).
+fn load_validated_sidecar_index(shard_set: &SnapshotShardSet) -> Option<(PathBuf, BrickDirectory)> {
+    let index_path = find_sidecar_index(shard_set)?;
+    let dir = BrickDirectory::read_from_file(&index_path).ok()?;
+    if dir.shard_count as usize != shard_set.shards.len() {
+        return None;
+    }
+    if dir.bricks.is_empty() && dir.total_cells > 0 {
+        return None;
+    }
+    let live_fps = collect_shard_fingerprints(shard_set).ok()?;
+    if !dir.shard_fingerprints.is_empty() {
+        if dir.shard_fingerprints != live_fps {
+            return None;
+        }
+    } else {
+        // Legacy v1 sidecar without embedded shard fingerprints: reject if any shard was modified
+        // after the sidecar file was written.
+        let idx_mtime = fs::metadata(&index_path).ok()?.modified().ok()?;
+        let idx_mtime_ns = idx_mtime
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos().min(u64::MAX as u128) as u64)
+            .unwrap_or(0);
+        if live_fps.iter().any(|fp| fp.mtime_ns > idx_mtime_ns) {
+            return None;
+        }
+    }
+    Some((index_path, dir))
+}
+
+/// Only apply periodic wrapping when an explicit positive finite `box_size_kpc` is known.
+/// Inferring periodicity from the gas AABB mis-wraps non-periodic cosmological zoom-ins and
+/// cutouts whose gas extent happens to be roughly cubic.
+fn explicit_periodic_box(box_size_kpc: Option<f64>) -> Option<f64> {
+    box_size_kpc.filter(|l| l.is_finite() && *l > 0.0)
+}
+
 /// Consult a `.cgs-idx` Morton brick directory (if present alongside `shard_set`) to determine
 /// which shards and contiguous brick ranges intersect the requested spherical subvolume.
 pub fn plan_brick_index_culling(
@@ -751,24 +880,12 @@ pub fn plan_brick_index_culling(
     let clean = filter.sanitized();
     let radius = clean.radius_kpc?;
     let center = clean.center_kpc?;
-    let index_path = find_sidecar_index(shard_set)?;
-    let dir = BrickDirectory::read_from_file(&index_path).ok()?;
-
-    // Infer periodic box extent from a cubic BrickDirectory domain when caller did not supply one.
-    let inferred_box = box_size_kpc.or_else(|| {
-        let sx = (dir.domain_max[0] - dir.domain_min[0]) as f64;
-        let sy = (dir.domain_max[1] - dir.domain_min[1]) as f64;
-        let sz = (dir.domain_max[2] - dir.domain_min[2]) as f64;
-        if sx > 0.0 && (sx - sy).abs() <= 1e-2 * sx.max(1.0) && (sx - sz).abs() <= 1e-2 * sx.max(1.0) {
-            Some(sx)
-        } else {
-            None
-        }
-    });
+    let (index_path, dir) = load_validated_sidecar_index(shard_set)?;
+    let periodic_box = explicit_periodic_box(box_size_kpc);
 
     let (selected_shards, matching_bricks) =
-        dir.query_shards_for_sphere(center, radius, inferred_box);
-    let total_shards = shard_set.shards.len().max(dir.shard_count as usize);
+        dir.query_shards_for_sphere(center, radius, periodic_box);
+    let total_shards = shard_set.shards.len();
     let skipped_shards = total_shards.saturating_sub(selected_shards.len());
 
     Some(BrickCullPlan {
@@ -780,12 +897,290 @@ pub fn plan_brick_index_culling(
     })
 }
 
+/// Consult a `.cgs-idx` Morton brick directory (if present alongside `shard_set`) to determine
+/// which shards and contiguous brick ranges intersect the requested axis-aligned bounding box
+/// `[xmin, ymin, zmin, xmax, ymax, zmax]` (supporting periodic wrapped intervals when
+/// `box_size_kpc` is explicitly provided).
+pub fn plan_brick_index_culling_for_bbox(
+    shard_set: &SnapshotShardSet,
+    bbox: [f64; 6],
+    box_size_kpc: Option<f64>,
+) -> Option<BrickCullPlan> {
+    if !bbox.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    let (index_path, dir) = load_validated_sidecar_index(shard_set)?;
+    let periodic_box = explicit_periodic_box(box_size_kpc);
+    if periodic_box.is_none() && (bbox[0] > bbox[3] || bbox[1] > bbox[4] || bbox[2] > bbox[5]) {
+        return None;
+    }
+    let (selected_shards, matching_bricks) = dir.query_shards_for_bbox(bbox, periodic_box);
+    let total_shards = shard_set.shards.len();
+    let skipped_shards = total_shards.saturating_sub(selected_shards.len());
+
+    Some(BrickCullPlan {
+        index_path,
+        total_shards,
+        selected_shards,
+        skipped_shards,
+        matching_bricks,
+    })
+}
+
+/// Build a `BrickDirectory` (with embedded shard fingerprints) from an in-memory `GasSnapshot`.
+pub fn build_brick_directory_from_snapshot(
+    snap: &GasSnapshot,
+    shard_set: &SnapshotShardSet,
+    brick_cells: usize,
+) -> Result<BrickDirectory, IoError> {
+    let chunk_size = brick_cells.max(1);
+    let n = snap.len();
+    if n == 0 {
+        return Err(IoError::InvalidIndex(
+            "cannot build .cgs-idx for an empty snapshot".into(),
+        ));
+    }
+    let mut domain_min = [f32::INFINITY; 3];
+    let mut domain_max = [f32::NEG_INFINITY; 3];
+    for i in 0..n {
+        let p = [snap.x_kpc[i], snap.y_kpc[i], snap.z_kpc[i]];
+        if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
+            continue;
+        }
+        for a in 0..3 {
+            domain_min[a] = domain_min[a].min(p[a]);
+            domain_max[a] = domain_max[a].max(p[a]);
+        }
+    }
+    if !domain_min.iter().all(|v| v.is_finite()) || !domain_max.iter().all(|v| v.is_finite()) {
+        return Err(IoError::InvalidIndex(
+            "snapshot contains no finite gas coordinates".into(),
+        ));
+    }
+    let mut bricks = Vec::new();
+    let mut start = 0usize;
+    while start < n {
+        let end = (start + chunk_size).min(n);
+        let mut bmin = [f32::INFINITY; 3];
+        let mut bmax = [f32::NEG_INFINITY; 3];
+        for i in start..end {
+            let p = [snap.x_kpc[i], snap.y_kpc[i], snap.z_kpc[i]];
+            if !p[0].is_finite() || !p[1].is_finite() || !p[2].is_finite() {
+                continue;
+            }
+            for a in 0..3 {
+                bmin[a] = bmin[a].min(p[a]);
+                bmax[a] = bmax[a].max(p[a]);
+            }
+        }
+        if bmin.iter().all(|v| v.is_finite()) && bmax.iter().all(|v| v.is_finite()) {
+            let center = [
+                0.5 * (bmin[0] + bmax[0]),
+                0.5 * (bmin[1] + bmax[1]),
+                0.5 * (bmin[2] + bmax[2]),
+            ];
+            bricks.push(SpatialBrick {
+                key: morton3_from_pos(center, domain_min, domain_max),
+                shard_idx: 0,
+                cell_offset: start as u64,
+                cell_count: (end - start) as u32,
+                bbox_min: bmin,
+                bbox_max: bmax,
+            });
+        }
+        start = end;
+    }
+    let fps = collect_shard_fingerprints(shard_set)?;
+    let shard_count = u32::try_from(shard_set.shards.len())
+        .map_err(|_| IoError::InvalidIndex("shard_count exceeds u32::MAX".into()))?;
+    let dir = BrickDirectory::new(domain_min, domain_max, shard_count, bricks)
+        .with_shard_fingerprints(fps);
+    dir.validate()?;
+    Ok(dir)
+}
+
+/// Write a `BrickDirectory` atomically to the canonical `.cgs-idx` sidecar path for `shard_set`.
+pub fn write_sidecar_index_for_shard_set(
+    shard_set: &SnapshotShardSet,
+    dir: &BrickDirectory,
+) -> Result<PathBuf, IoError> {
+    dir.validate()?;
+    let target = canonical_sidecar_index_path(shard_set);
+    let tmp = target.with_extension(format!(
+        "cgs-idx.tmp.{}",
+        std::process::id()
+    ));
+    dir.write_to_file(&tmp)?;
+    fs::rename(&tmp, &target)?;
+    Ok(target)
+}
+
+/// Build and atomically write a `.cgs-idx` spatial brick sidecar for an HDF5 (single or multi-shard),
+/// `.cgs-snap`, or `.npz` snapshot.
+pub fn build_sidecar_index(
+    path: &Path,
+    brick_cells: usize,
+) -> Result<(PathBuf, BrickDirectory), SnapshotError> {
+    let shard_set = resolve_snapshot_shards(path)
+        .map_err(|e| SnapshotError::InvalidFormat(e.to_string()))?;
+    if let Some(reason) = shard_set.incomplete_reason() {
+        return Err(SnapshotError::InvalidFormat(reason));
+    }
+    let chunk_size = brick_cells.max(1);
+    match shard_set.format {
+        FileFormat::Hdf5 => {
+            let bridge_script = find_hdf5_bridge_script().ok_or_else(|| {
+                SnapshotError::Hdf5Bridge(
+                    "Could not locate scripts/hdf5_mmap_bridge.py; set CGS_HDF5_BRIDGE env var"
+                        .into(),
+                )
+            })?;
+            let target = canonical_sidecar_index_path(&shard_set);
+            let tmp = target.with_extension(format!("cgs-idx.tmp.{}", std::process::id()));
+            let python = resolve_python_executable();
+            let mut cmd = Command::new(&python);
+            cmd.arg(&bridge_script)
+                .arg("--build-index")
+                .arg(&tmp)
+                .arg("--brick-cells")
+                .arg(chunk_size.to_string())
+                .arg("--")
+                .arg(path);
+            let output = cmd.output().map_err(|e| {
+                let _ = fs::remove_file(&tmp);
+                SnapshotError::Hdf5Bridge(format!("Failed to launch {python} HDF5 bridge: {e}"))
+            })?;
+            if !output.status.success() {
+                let _ = fs::remove_file(&tmp);
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                return Err(SnapshotError::Hdf5Bridge(stderr.trim().to_string()));
+            }
+            let dir = BrickDirectory::read_from_file(&tmp).map_err(|e| {
+                let _ = fs::remove_file(&tmp);
+                SnapshotError::InvalidFormat(e.to_string())
+            })?;
+            fs::rename(&tmp, &target).map_err(|e| {
+                let _ = fs::remove_file(&tmp);
+                SnapshotError::Io(e)
+            })?;
+            Ok((target, dir))
+        }
+        FileFormat::CgsSnap => {
+            let snap = GasSnapshot::load_cgs1_file(&shard_set.shards[0])?;
+            let dir = build_brick_directory_from_snapshot(&snap, &shard_set, chunk_size)
+                .map_err(|e| SnapshotError::InvalidFormat(e.to_string()))?;
+            let target = write_sidecar_index_for_shard_set(&shard_set, &dir)
+                .map_err(|e| SnapshotError::InvalidFormat(e.to_string()))?;
+            Ok((target, dir))
+        }
+        FileFormat::Npz => {
+            let snap = GasSnapshot::load_npz_file(&shard_set.shards[0])?;
+            let dir = build_brick_directory_from_snapshot(&snap, &shard_set, chunk_size)
+                .map_err(|e| SnapshotError::InvalidFormat(e.to_string()))?;
+            let target = write_sidecar_index_for_shard_set(&shard_set, &dir)
+                .map_err(|e| SnapshotError::InvalidFormat(e.to_string()))?;
+            Ok((target, dir))
+        }
+        other => Err(SnapshotError::UnsupportedExtension(format!("{other:?}"))),
+    }
+}
+
+/// Borrowed slice view over one chunk of per-cell [`ElementAbundances`] columns.
+#[derive(Debug, Clone, Copy)]
+pub struct ElementAbundancesChunk<'a> {
+    pub c_frac: &'a [f32],
+    pub n_frac: &'a [f32],
+    pub o_frac: &'a [f32],
+    pub ne_frac: &'a [f32],
+    pub mg_frac: &'a [f32],
+    pub si_frac: &'a [f32],
+    pub fe_frac: &'a [f32],
+    pub h_frac: Option<&'a [f32]>,
+}
+
+struct BboxGeometry {
+    center: [f64; 3],
+    half: [f64; 3],
+    span: [f64; 3],
+}
+
+fn bbox_center_and_half_extent(
+    bbox: [f64; 6],
+    box_size_kpc: f64,
+) -> Result<BboxGeometry, SnapshotError> {
+    if !bbox.iter().all(|v| v.is_finite()) {
+        return Err(SnapshotError::InvalidFormat(
+            "bbox contains non-finite coordinate".into(),
+        ));
+    }
+    let periodic = box_size_kpc.is_finite() && box_size_kpc > 0.0;
+    let mut center = [0.0f64; 3];
+    let mut half = [0.0f64; 3];
+    let mut span = [0.0f64; 3];
+    for a in 0..3 {
+        let lo = bbox[a];
+        let hi = bbox[a + 3];
+        if !periodic && lo > hi {
+            return Err(SnapshotError::InvalidFormat(format!(
+                "invalid non-periodic bbox on axis {a}: min ({lo}) > max ({hi})"
+            )));
+        }
+        let s = if lo <= hi {
+            hi - lo
+        } else {
+            (hi - lo).rem_euclid(box_size_kpc)
+        };
+        span[a] = s;
+        half[a] = 0.5 * s;
+        let c = lo + 0.5 * s;
+        center[a] = if periodic { c.rem_euclid(box_size_kpc) } else { c };
+    }
+    Ok(BboxGeometry { center, half, span })
+}
+
+#[inline]
+fn point_in_bbox(
+    pos: [f64; 3],
+    bbox: [f64; 6],
+    bbox_center: [f64; 3],
+    bbox_half: [f64; 3],
+    bbox_span: [f64; 3],
+    box_size_kpc: f64,
+) -> bool {
+    if !pos.iter().all(|v| v.is_finite()) {
+        return false;
+    }
+    if box_size_kpc.is_finite() && box_size_kpc > 0.0 {
+        for a in 0..3 {
+            if bbox_span[a] >= box_size_kpc {
+                continue;
+            }
+            let d = periodic_delta(pos[a] - bbox_center[a], box_size_kpc);
+            if !d.is_finite() || d.abs() > bbox_half[a] {
+                return false;
+            }
+        }
+        true
+    } else {
+        pos[0] >= bbox[0]
+            && pos[0] <= bbox[3]
+            && pos[1] >= bbox[1]
+            && pos[1] <= bbox[4]
+            && pos[2] >= bbox[2]
+            && pos[2] <= bbox[5]
+    }
+}
+
 /// Bounded-RAM streaming SoA accumulator that ingests fixed-size chunks, applies optional
-/// periodic spherical radius cropping, and deterministically compacts when `max_cells` is exceeded.
+/// periodic spherical radius or bbox cropping, and deterministically compacts when `max_cells` is exceeded.
 #[derive(Debug, Clone)]
 pub struct SubvolumeChunkAccumulator {
     center_kpc: [f64; 3],
     radius_sq_kpc: Option<f64>,
+    bbox_kpc: Option<[f64; 6]>,
+    bbox_center_kpc: [f64; 3],
+    bbox_half_kpc: [f64; 3],
+    bbox_span_kpc: [f64; 3],
     box_size_kpc: f64,
     max_cells: Option<usize>,
     effective_stride: usize,
@@ -811,14 +1206,7 @@ pub struct SubvolumeChunkAccumulator {
     ne_cm3: Vec<f32>,
     sfr_msun_yr: Vec<f32>,
     dust_msun: Vec<f32>,
-    el_c: Vec<f32>,
-    el_n: Vec<f32>,
-    el_o: Vec<f32>,
-    el_ne: Vec<f32>,
-    el_mg: Vec<f32>,
-    el_si: Vec<f32>,
-    el_fe: Vec<f32>,
-    el_h: Vec<f32>,
+    elem_abund: ElementAbundances,
 }
 
 impl SubvolumeChunkAccumulator {
@@ -832,6 +1220,10 @@ impl SubvolumeChunkAccumulator {
         Self {
             center_kpc: clean.center_kpc.unwrap_or([0.0, 0.0, 0.0]),
             radius_sq_kpc: clean.radius_kpc.map(|r| r * r),
+            bbox_kpc: None,
+            bbox_center_kpc: [0.0, 0.0, 0.0],
+            bbox_half_kpc: [0.0, 0.0, 0.0],
+            bbox_span_kpc: [0.0, 0.0, 0.0],
             box_size_kpc: if box_size_kpc.is_finite() && box_size_kpc > 0.0 {
                 box_size_kpc
             } else {
@@ -861,15 +1253,19 @@ impl SubvolumeChunkAccumulator {
             ne_cm3: Vec::new(),
             sfr_msun_yr: Vec::new(),
             dust_msun: Vec::new(),
-            el_c: Vec::new(),
-            el_n: Vec::new(),
-            el_o: Vec::new(),
-            el_ne: Vec::new(),
-            el_mg: Vec::new(),
-            el_si: Vec::new(),
-            el_fe: Vec::new(),
-            el_h: Vec::new(),
+            elem_abund: ElementAbundances::default(),
         }
+    }
+
+    /// Attach an axis-aligned bounding-box crop `[xmin, ymin, zmin, xmax, ymax, zmax]` (kpc),
+    /// supporting periodic wrap intervals (`min > max`) when `box_size_kpc > 0`.
+    pub fn with_bbox(mut self, bbox: [f64; 6]) -> Result<Self, SnapshotError> {
+        let geom = bbox_center_and_half_extent(bbox, self.box_size_kpc)?;
+        self.bbox_kpc = Some(bbox);
+        self.bbox_center_kpc = geom.center;
+        self.bbox_half_kpc = geom.half;
+        self.bbox_span_kpc = geom.span;
+        Ok(self)
     }
 
     /// Number of currently retained cells in the accumulator.
@@ -895,14 +1291,8 @@ impl SubvolumeChunkAccumulator {
         let has_ne = self.ne_cm3.len() == len;
         let has_sfr = self.sfr_msun_yr.len() == len;
         let has_dust = self.dust_msun.len() == len;
-        let has_el = self.el_c.len() == len
-            && self.el_n.len() == len
-            && self.el_o.len() == len
-            && self.el_ne.len() == len
-            && self.el_mg.len() == len
-            && self.el_si.len() == len
-            && self.el_fe.len() == len;
-        let has_el_h = has_el && self.el_h.len() == len;
+        let has_elem = self.elem_abund.is_valid_for(len);
+        let has_elem_h = has_elem && self.elem_abund.h_frac.len() == len;
         let mut read_idx = 0usize;
         while read_idx < len {
             self.x_kpc[write_idx] = self.x_kpc[read_idx];
@@ -931,16 +1321,16 @@ impl SubvolumeChunkAccumulator {
             if has_dust {
                 self.dust_msun[write_idx] = self.dust_msun[read_idx];
             }
-            if has_el {
-                self.el_c[write_idx] = self.el_c[read_idx];
-                self.el_n[write_idx] = self.el_n[read_idx];
-                self.el_o[write_idx] = self.el_o[read_idx];
-                self.el_ne[write_idx] = self.el_ne[read_idx];
-                self.el_mg[write_idx] = self.el_mg[read_idx];
-                self.el_si[write_idx] = self.el_si[read_idx];
-                self.el_fe[write_idx] = self.el_fe[read_idx];
-                if has_el_h {
-                    self.el_h[write_idx] = self.el_h[read_idx];
+            if has_elem {
+                self.elem_abund.c_frac[write_idx] = self.elem_abund.c_frac[read_idx];
+                self.elem_abund.n_frac[write_idx] = self.elem_abund.n_frac[read_idx];
+                self.elem_abund.o_frac[write_idx] = self.elem_abund.o_frac[read_idx];
+                self.elem_abund.ne_frac[write_idx] = self.elem_abund.ne_frac[read_idx];
+                self.elem_abund.mg_frac[write_idx] = self.elem_abund.mg_frac[read_idx];
+                self.elem_abund.si_frac[write_idx] = self.elem_abund.si_frac[read_idx];
+                self.elem_abund.fe_frac[write_idx] = self.elem_abund.fe_frac[read_idx];
+                if has_elem_h {
+                    self.elem_abund.h_frac[write_idx] = self.elem_abund.h_frac[read_idx];
                 }
             }
             write_idx += 1;
@@ -972,16 +1362,16 @@ impl SubvolumeChunkAccumulator {
         if has_dust {
             self.dust_msun.truncate(write_idx);
         }
-        if has_el {
-            self.el_c.truncate(write_idx);
-            self.el_n.truncate(write_idx);
-            self.el_o.truncate(write_idx);
-            self.el_ne.truncate(write_idx);
-            self.el_mg.truncate(write_idx);
-            self.el_si.truncate(write_idx);
-            self.el_fe.truncate(write_idx);
-            if has_el_h {
-                self.el_h.truncate(write_idx);
+        if has_elem {
+            self.elem_abund.c_frac.truncate(write_idx);
+            self.elem_abund.n_frac.truncate(write_idx);
+            self.elem_abund.o_frac.truncate(write_idx);
+            self.elem_abund.ne_frac.truncate(write_idx);
+            self.elem_abund.mg_frac.truncate(write_idx);
+            self.elem_abund.si_frac.truncate(write_idx);
+            self.elem_abund.fe_frac.truncate(write_idx);
+            if has_elem_h {
+                self.elem_abund.h_frac.truncate(write_idx);
             }
         }
         self.strided_by_budget = true;
@@ -1005,8 +1395,8 @@ impl SubvolumeChunkAccumulator {
         mass: &[f32],
         x_hi: &[f32],
     ) {
-        self.push_chunk_ext(
-            x, y, z, vx, vy, vz, nh, temp, z_met, hsml, mass, x_hi, None, None, None, None,
+        self.push_chunk_full(
+            x, y, z, vx, vy, vz, nh, temp, z_met, hsml, mass, x_hi, None, None, None, None, None,
         );
     }
 
@@ -1032,14 +1422,29 @@ impl SubvolumeChunkAccumulator {
         dust_msun: Option<&[f32]>,
     ) {
         self.push_chunk_full(
-            x, y, z, vx, vy, vz, nh, temp, z_met, hsml, mass, x_hi, bfield, ne_cm3, sfr_msun_yr,
-            dust_msun, None,
+            x,
+            y,
+            z,
+            vx,
+            vy,
+            vz,
+            nh,
+            temp,
+            z_met,
+            hsml,
+            mass,
+            x_hi,
+            bfield,
+            ne_cm3,
+            sfr_msun_yr,
+            dust_msun,
+            None,
         );
     }
 
-    /// Ingest one bounded chunk of gas cells including optional CGS1 v3/v4 multi-physics and
-    /// tracked elemental abundance slices `(C, N, O, Ne, Mg, Si, Fe, optional H)`.
-    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    /// Ingest one bounded chunk of gas cells including optional CGS1 v3 multi-physics columns
+    /// and CGS1 v4 tracked elemental mass fractions.
+    #[allow(clippy::too_many_arguments)]
     pub fn push_chunk_full(
         &mut self,
         x: &[f32],
@@ -1058,27 +1463,44 @@ impl SubvolumeChunkAccumulator {
         ne_cm3: Option<&[f32]>,
         sfr_msun_yr: Option<&[f32]>,
         dust_msun: Option<&[f32]>,
-        elements: Option<(&[f32], &[f32], &[f32], &[f32], &[f32], &[f32], &[f32], Option<&[f32]>)>,
+        element_abundances: Option<ElementAbundancesChunk<'_>>,
     ) {
         let n = x.len();
         self.raw_cells_scanned = self.raw_cells_scanned.saturating_add(n);
-        let shift_coords = self.radius_sq_kpc.is_some()
-            || self.center_kpc != [0.0, 0.0, 0.0];
+        let shift_center = if self.radius_sq_kpc.is_some() || self.center_kpc != [0.0, 0.0, 0.0] {
+            Some(self.center_kpc)
+        } else if self.bbox_kpc.is_some() {
+            Some(self.bbox_center_kpc)
+        } else {
+            None
+        };
 
         for i in 0..n {
-            let (ox, oy, oz) = if shift_coords {
-                let [dx, dy, dz] = periodic_displacement(
-                    [x[i] as f64, y[i] as f64, z[i] as f64],
-                    self.center_kpc,
+            let pos = [x[i] as f64, y[i] as f64, z[i] as f64];
+            if let Some(bbox) = self.bbox_kpc {
+                if !point_in_bbox(
+                    pos,
+                    bbox,
+                    self.bbox_center_kpc,
+                    self.bbox_half_kpc,
+                    self.bbox_span_kpc,
                     self.box_size_kpc,
-                );
-                if let Some(r2) = self.radius_sq_kpc {
-                    let dist2 = dx * dx + dy * dy + dz * dz;
-                    if !dist2.is_finite() || dist2 > r2 {
-                        self.cropped_by_radius = true;
-                        continue;
-                    }
+                ) {
+                    self.cropped_by_radius = true;
+                    continue;
                 }
+            }
+            if let Some(r2) = self.radius_sq_kpc {
+                let [dx, dy, dz] =
+                    periodic_displacement(pos, self.center_kpc, self.box_size_kpc);
+                let dist2 = dx * dx + dy * dy + dz * dz;
+                if !dist2.is_finite() || dist2 > r2 {
+                    self.cropped_by_radius = true;
+                    continue;
+                }
+            }
+            let (ox, oy, oz) = if let Some(ref_center) = shift_center {
+                let [dx, dy, dz] = periodic_displacement(pos, ref_center, self.box_size_kpc);
                 (dx as f32, dy as f32, dz as f32)
             } else {
                 (x[i], y[i], z[i])
@@ -1117,16 +1539,16 @@ impl SubvolumeChunkAccumulator {
             if let Some(dust) = dust_msun {
                 self.dust_msun.push(dust[i]);
             }
-            if let Some((c, n_el, o, ne_el, mg, si, fe, h_opt)) = elements {
-                self.el_c.push(c[i]);
-                self.el_n.push(n_el[i]);
-                self.el_o.push(o[i]);
-                self.el_ne.push(ne_el[i]);
-                self.el_mg.push(mg[i]);
-                self.el_si.push(si[i]);
-                self.el_fe.push(fe[i]);
-                if let Some(h) = h_opt {
-                    self.el_h.push(h[i]);
+            if let Some(el) = element_abundances {
+                self.elem_abund.c_frac.push(el.c_frac[i]);
+                self.elem_abund.n_frac.push(el.n_frac[i]);
+                self.elem_abund.o_frac.push(el.o_frac[i]);
+                self.elem_abund.ne_frac.push(el.ne_frac[i]);
+                self.elem_abund.mg_frac.push(el.mg_frac[i]);
+                self.elem_abund.si_frac.push(el.si_frac[i]);
+                self.elem_abund.fe_frac.push(el.fe_frac[i]);
+                if let Some(h) = el.h_frac {
+                    self.elem_abund.h_frac.push(h[i]);
                 }
             }
 
@@ -1198,17 +1620,17 @@ impl SubvolumeChunkAccumulator {
                 if self.dust_msun.len() > budget {
                     self.dust_msun.truncate(budget);
                 }
-                if self.el_c.len() > budget {
-                    self.el_c.truncate(budget);
-                    self.el_n.truncate(budget);
-                    self.el_o.truncate(budget);
-                    self.el_ne.truncate(budget);
-                    self.el_mg.truncate(budget);
-                    self.el_si.truncate(budget);
-                    self.el_fe.truncate(budget);
-                    if self.el_h.len() > budget {
-                        self.el_h.truncate(budget);
-                    }
+                if self.elem_abund.c_frac.len() > budget {
+                    self.elem_abund.c_frac.truncate(budget);
+                    self.elem_abund.n_frac.truncate(budget);
+                    self.elem_abund.o_frac.truncate(budget);
+                    self.elem_abund.ne_frac.truncate(budget);
+                    self.elem_abund.mg_frac.truncate(budget);
+                    self.elem_abund.si_frac.truncate(budget);
+                    self.elem_abund.fe_frac.truncate(budget);
+                }
+                if self.elem_abund.h_frac.len() > budget {
+                    self.elem_abund.h_frac.truncate(budget);
                 }
                 self.strided_by_budget = true;
             }
@@ -1222,14 +1644,28 @@ impl SubvolumeChunkAccumulator {
             meta.rvir_kpc = r.max(1.0);
             // A spherical crop is not a periodic domain; never tile it.
             meta.periodic = false;
+        } else if self.bbox_kpc.is_some() {
+            let max_span = self.bbox_span_kpc[0]
+                .max(self.bbox_span_kpc[1])
+                .max(self.bbox_span_kpc[2]);
+            meta.box_size_kpc = max_span.max(1.0);
+            meta.rvir_kpc = (0.35 * meta.box_size_kpc).max(1.0);
+            meta.periodic = false;
+            meta.center_kpc = self.bbox_center_kpc;
         }
         if self.center_kpc != [0.0, 0.0, 0.0] {
             meta.center_kpc = self.center_kpc;
         }
 
+        let shift_center = if self.radius_sq_kpc.is_some() || self.center_kpc != [0.0, 0.0, 0.0] {
+            Some(self.center_kpc)
+        } else if self.bbox_kpc.is_some() {
+            Some(self.bbox_center_kpc)
+        } else {
+            None
+        };
+
         let filtered_stars = stars.and_then(|st| {
-            let shift_coords = self.radius_sq_kpc.is_some()
-                || self.center_kpc != [0.0, 0.0, 0.0];
             let has_kin = st.has_kinematics();
             let mut sx = Vec::new();
             let mut sy = Vec::new();
@@ -1245,22 +1681,39 @@ impl SubvolumeChunkAccumulator {
             let mut sage = Vec::new();
             let mut smet = Vec::new();
             for i in 0..st.len() {
-                let (ox, oy, oz) = if shift_coords {
-                    let [dx, dy, dz] = periodic_displacement(
-                        [st.x_kpc[i] as f64, st.y_kpc[i] as f64, st.z_kpc[i] as f64],
-                        self.center_kpc,
+                let pos = [st.x_kpc[i] as f64, st.y_kpc[i] as f64, st.z_kpc[i] as f64];
+                if !pos.iter().all(|v| v.is_finite()) {
+                    continue;
+                }
+                if let Some(bbox) = self.bbox_kpc {
+                    if !point_in_bbox(
+                        pos,
+                        bbox,
+                        self.bbox_center_kpc,
+                        self.bbox_half_kpc,
+                        self.bbox_span_kpc,
                         self.box_size_kpc,
-                    );
-                    if let Some(r2) = self.radius_sq_kpc {
-                        let dist2 = dx * dx + dy * dy + dz * dz;
-                        if !dist2.is_finite() || dist2 > r2 {
-                            continue;
-                        }
+                    ) {
+                        continue;
                     }
+                }
+                if let Some(r2) = self.radius_sq_kpc {
+                    let [dx, dy, dz] =
+                        periodic_displacement(pos, self.center_kpc, self.box_size_kpc);
+                    let dist2 = dx * dx + dy * dy + dz * dz;
+                    if !dist2.is_finite() || dist2 > r2 {
+                        continue;
+                    }
+                }
+                let (ox, oy, oz) = if let Some(ref_center) = shift_center {
+                    let [dx, dy, dz] = periodic_displacement(pos, ref_center, self.box_size_kpc);
                     (dx as f32, dy as f32, dz as f32)
                 } else {
                     (st.x_kpc[i], st.y_kpc[i], st.z_kpc[i])
                 };
+                if !ox.is_finite() || !oy.is_finite() || !oz.is_finite() {
+                    continue;
+                }
                 sx.push(ox);
                 sy.push(oy);
                 sz.push(oz);
@@ -1275,6 +1728,47 @@ impl SubvolumeChunkAccumulator {
                     smass.push(st.mass_msun[i]);
                     sage.push(st.age_gyr[i]);
                     smet.push(st.metallicity_zsun[i]);
+                }
+            }
+            if let Some(budget) = self.max_cells {
+                if sx.len() > budget {
+                    let step = sx.len().div_ceil(budget).max(2);
+                    let mut w = 0usize;
+                    let mut r = 0usize;
+                    while r < sx.len() && w < budget {
+                        sx[w] = sx[r];
+                        sy[w] = sy[r];
+                        sz[w] = sz[r];
+                        sh[w] = sh[r];
+                        slg[w] = slg[r];
+                        slr[w] = slr[r];
+                        sli[w] = sli[r];
+                        if has_kin {
+                            svx[w] = svx[r];
+                            svy[w] = svy[r];
+                            svz[w] = svz[r];
+                            smass[w] = smass[r];
+                            sage[w] = sage[r];
+                            smet[w] = smet[r];
+                        }
+                        w += 1;
+                        r += step;
+                    }
+                    sx.truncate(w);
+                    sy.truncate(w);
+                    sz.truncate(w);
+                    sh.truncate(w);
+                    slg.truncate(w);
+                    slr.truncate(w);
+                    sli.truncate(w);
+                    if has_kin {
+                        svx.truncate(w);
+                        svy.truncate(w);
+                        svz.truncate(w);
+                        smass.truncate(w);
+                        sage.truncate(w);
+                        smet.truncate(w);
+                    }
                 }
             }
             if sx.is_empty() {
@@ -1299,26 +1793,41 @@ impl SubvolumeChunkAccumulator {
         });
 
         let filtered_bhs = black_holes.and_then(|bh| {
-            let shift_coords = self.radius_sq_kpc.is_some()
-                || self.center_kpc != [0.0, 0.0, 0.0];
             let mut out = crate::snapshot::BlackHoleParticles::default();
             for i in 0..bh.len() {
-                let (ox, oy, oz) = if shift_coords {
-                    let [dx, dy, dz] = periodic_displacement(
-                        [bh.x_kpc[i] as f64, bh.y_kpc[i] as f64, bh.z_kpc[i] as f64],
-                        self.center_kpc,
+                let pos = [bh.x_kpc[i] as f64, bh.y_kpc[i] as f64, bh.z_kpc[i] as f64];
+                if !pos.iter().all(|v| v.is_finite()) {
+                    continue;
+                }
+                if let Some(bbox) = self.bbox_kpc {
+                    if !point_in_bbox(
+                        pos,
+                        bbox,
+                        self.bbox_center_kpc,
+                        self.bbox_half_kpc,
+                        self.bbox_span_kpc,
                         self.box_size_kpc,
-                    );
-                    if let Some(r2) = self.radius_sq_kpc {
-                        let dist2 = dx * dx + dy * dy + dz * dz;
-                        if !dist2.is_finite() || dist2 > r2 {
-                            continue;
-                        }
+                    ) {
+                        continue;
                     }
+                }
+                if let Some(r2) = self.radius_sq_kpc {
+                    let [dx, dy, dz] =
+                        periodic_displacement(pos, self.center_kpc, self.box_size_kpc);
+                    let dist2 = dx * dx + dy * dy + dz * dz;
+                    if !dist2.is_finite() || dist2 > r2 {
+                        continue;
+                    }
+                }
+                let (ox, oy, oz) = if let Some(ref_center) = shift_center {
+                    let [dx, dy, dz] = periodic_displacement(pos, ref_center, self.box_size_kpc);
                     (dx as f32, dy as f32, dz as f32)
                 } else {
                     (bh.x_kpc[i], bh.y_kpc[i], bh.z_kpc[i])
                 };
+                if !ox.is_finite() || !oy.is_finite() || !oz.is_finite() {
+                    continue;
+                }
                 out.x_kpc.push(ox);
                 out.y_kpc.push(oy);
                 out.z_kpc.push(oz);
@@ -1331,32 +1840,44 @@ impl SubvolumeChunkAccumulator {
                 out.cum_egy_kin.push(bh.cum_egy_kin[i]);
                 out.eddington_ratio.push(bh.eddington_ratio[i]);
             }
+            if let Some(budget) = self.max_cells {
+                if out.x_kpc.len() > budget {
+                    let step = out.x_kpc.len().div_ceil(budget).max(2);
+                    let mut w = 0usize;
+                    let mut r = 0usize;
+                    while r < out.x_kpc.len() && w < budget {
+                        out.x_kpc[w] = out.x_kpc[r];
+                        out.y_kpc[w] = out.y_kpc[r];
+                        out.z_kpc[w] = out.z_kpc[r];
+                        out.vx_kms[w] = out.vx_kms[r];
+                        out.vy_kms[w] = out.vy_kms[r];
+                        out.vz_kms[w] = out.vz_kms[r];
+                        out.mass_msun[w] = out.mass_msun[r];
+                        out.mdot_msun_yr[w] = out.mdot_msun_yr[r];
+                        out.cum_egy_therm[w] = out.cum_egy_therm[r];
+                        out.cum_egy_kin[w] = out.cum_egy_kin[r];
+                        out.eddington_ratio[w] = out.eddington_ratio[r];
+                        w += 1;
+                        r += step;
+                    }
+                    out.x_kpc.truncate(w);
+                    out.y_kpc.truncate(w);
+                    out.z_kpc.truncate(w);
+                    out.vx_kms.truncate(w);
+                    out.vy_kms.truncate(w);
+                    out.vz_kms.truncate(w);
+                    out.mass_msun.truncate(w);
+                    out.mdot_msun_yr.truncate(w);
+                    out.cum_egy_therm.truncate(w);
+                    out.cum_egy_kin.truncate(w);
+                    out.eddington_ratio.truncate(w);
+                }
+            }
             if out.is_empty() { None } else { Some(out) }
         });
 
-        let element_abundances = if self.el_c.len() == cells_loaded
-            && self.el_n.len() == cells_loaded
-            && self.el_o.len() == cells_loaded
-            && self.el_ne.len() == cells_loaded
-            && self.el_mg.len() == cells_loaded
-            && self.el_si.len() == cells_loaded
-            && self.el_fe.len() == cells_loaded
-            && cells_loaded > 0
-        {
-            Some(crate::snapshot::ElementAbundances {
-                c_frac: self.el_c,
-                n_frac: self.el_n,
-                o_frac: self.el_o,
-                ne_frac: self.el_ne,
-                mg_frac: self.el_mg,
-                si_frac: self.el_si,
-                fe_frac: self.el_fe,
-                h_frac: if self.el_h.len() == cells_loaded {
-                    self.el_h
-                } else {
-                    Vec::new()
-                },
-            })
+        let element_abundances = if self.elem_abund.is_valid_for(cells_loaded) {
+            Some(self.elem_abund)
         } else {
             None
         };
@@ -1387,6 +1908,26 @@ impl SubvolumeChunkAccumulator {
         };
         apply_eeos_unless_grid_code(&mut snap);
 
+        let stride_factor = if self.strided_by_budget && cells_loaded > 0 {
+            Some((self.seen_accepted as f64 / cells_loaded as f64).max(1.0))
+        } else {
+            None
+        };
+        let sampling = Some(
+            if self.strided_by_budget {
+                "stride"
+            } else {
+                "full"
+            }
+            .to_string(),
+        );
+        let mut unit_warnings = Vec::new();
+        if let Some(sf) = stride_factor {
+            unit_warnings.push(format!(
+                "Subsampled by max_cells budget (stride_factor={sf:.2}x); extensive totals (mass, SFR, dust) reflect the loaded subset"
+            ));
+        }
+
         let stats = StreamingLoadStats {
             shards_total,
             shards_read,
@@ -1396,8 +1937,10 @@ impl SubvolumeChunkAccumulator {
             cropped_by_radius: self.cropped_by_radius,
             strided_by_budget: self.strided_by_budget,
             elapsed_ms,
-            unit_warnings: Vec::new(),
+            unit_warnings,
             reader: None,
+            stride_factor,
+            sampling,
         };
         (snap, stats)
     }
@@ -1409,37 +1952,42 @@ pub fn filter_snapshot_subvolume(
     snap: &GasSnapshot,
     filter: &SubvolumeFilter,
 ) -> (GasSnapshot, StreamingLoadStats) {
+    filter_snapshot_subvolume_with_bbox(snap, filter, None)
+        .expect("None bbox cannot fail validation")
+}
+
+/// Apply a [`SubvolumeFilter`] and optional axis-aligned bounding box `[xmin, ymin, zmin, xmax, ymax, zmax]`
+/// to an in-memory [`GasSnapshot`] in bounded chunks, preserving `element_abundances`, handling
+/// periodic box wrapping, and enforcing `max_cells` across gas, stars, and black holes.
+pub fn filter_snapshot_subvolume_with_bbox(
+    snap: &GasSnapshot,
+    filter: &SubvolumeFilter,
+    bbox: Option<[f64; 6]>,
+) -> Result<(GasSnapshot, StreamingLoadStats), SnapshotError> {
     let t0 = Instant::now();
     let clean = filter.sanitized();
-    let mut acc = SubvolumeChunkAccumulator::new(&clean, snap.meta.box_size_kpc);
+    let effective_box = if bbox.is_some() && !snap.meta.periodic {
+        0.0
+    } else {
+        snap.meta.box_size_kpc
+    };
+    let mut acc = SubvolumeChunkAccumulator::new(&clean, effective_box);
+    if let Some(b) = bbox {
+        acc = acc.with_bbox(b)?;
+    }
     let n = snap.len();
     let has_b = snap.has_bfield();
     let has_ne = snap.has_ne();
     let has_sfr = snap.has_sfr();
     let has_dust = snap.has_dust();
-    let el_ref = snap
+    let elem = snap
         .element_abundances
         .as_ref()
         .filter(|e| e.is_valid_for(n));
+    let has_elem_h = elem.is_some_and(|e| e.h_frac.len() == n);
     let mut start = 0usize;
     while start < n {
         let end = (start + DEFAULT_STREAM_CHUNK_CELLS).min(n);
-        let el_chunk = el_ref.map(|e| {
-            (
-                &e.c_frac[start..end],
-                &e.n_frac[start..end],
-                &e.o_frac[start..end],
-                &e.ne_frac[start..end],
-                &e.mg_frac[start..end],
-                &e.si_frac[start..end],
-                &e.fe_frac[start..end],
-                if e.h_frac.len() == n {
-                    Some(&e.h_frac[start..end])
-                } else {
-                    None
-                },
-            )
-        });
         acc.push_chunk_full(
             &snap.x_kpc[start..end],
             &snap.y_kpc[start..end],
@@ -1465,12 +2013,25 @@ pub fn filter_snapshot_subvolume(
             if has_ne { Some(&snap.ne_cm3[start..end]) } else { None },
             if has_sfr { Some(&snap.sfr_msun_yr[start..end]) } else { None },
             if has_dust { Some(&snap.dust_msun[start..end]) } else { None },
-            el_chunk,
+            elem.map(|e| ElementAbundancesChunk {
+                c_frac: &e.c_frac[start..end],
+                n_frac: &e.n_frac[start..end],
+                o_frac: &e.o_frac[start..end],
+                ne_frac: &e.ne_frac[start..end],
+                mg_frac: &e.mg_frac[start..end],
+                si_frac: &e.si_frac[start..end],
+                fe_frac: &e.fe_frac[start..end],
+                h_frac: if has_elem_h {
+                    Some(&e.h_frac[start..end])
+                } else {
+                    None
+                },
+            }),
         );
         start = end;
     }
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
-    acc.finish_with_bhs(
+    Ok(acc.finish_with_bhs(
         snap.meta.clone(),
         snap.stars.clone(),
         snap.black_holes.clone(),
@@ -1478,7 +2039,7 @@ pub fn filter_snapshot_subvolume(
         1,
         0,
         elapsed_ms,
-    )
+    ))
 }
 
 fn empty_snapshot_for_skipped_subvolume(
@@ -1618,7 +2179,7 @@ fn parse_bridge_streaming_stats(stderr: &str) -> Option<StreamingLoadStats> {
         }
     }
     // The flat split above cannot read string arrays or strings containing commas/colons, so
-    // extract structured fields (`unit_warnings`, `reader`) from real JSON.
+    // extract structured fields (`unit_warnings`, `reader`, `stride_factor`, `sampling`) from real JSON.
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(json_str) {
         stats.unit_warnings = v
             .get("unit_warnings")
@@ -1630,7 +2191,21 @@ fn parse_bridge_streaming_stats(stderr: &str) -> Option<StreamingLoadStats> {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_string);
-        if stats.reader.is_some() || !stats.unit_warnings.is_empty() {
+        stats.stride_factor = v
+            .get("stride_factor")
+            .and_then(|f| f.as_f64())
+            .filter(|f| f.is_finite() && *f >= 1.0);
+        stats.sampling = v
+            .get("sampling")
+            .and_then(|s| s.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        if stats.reader.is_some()
+            || !stats.unit_warnings.is_empty()
+            || stats.stride_factor.is_some()
+            || stats.sampling.is_some()
+        {
             parsed_any = true;
         }
     }
@@ -1669,9 +2244,21 @@ fn bridge_cache_key(
     let mut h = Sha256Hasher::new();
     h.update(SNAP_CACHE_LAYOUT.as_bytes());
     h.update(&[0]);
-    for arg in argv {
+    let mut arg_idx = 0usize;
+    while arg_idx < argv.len() {
+        let arg = &argv[arg_idx];
         h.update(&[0]);
         h.update(arg.to_string_lossy().as_bytes());
+        if arg == BRICK_RANGES_FILE_ARG {
+            if let Some(file_arg) = argv.get(arg_idx + 1) {
+                let contents = fs::read(Path::new(file_arg)).ok()?;
+                h.update(&[0]);
+                h.update(&contents);
+                arg_idx += 2;
+                continue;
+            }
+        }
+        arg_idx += 1;
     }
     h.update(&[0, 1]);
     h.update(&fs::read(bridge_script).ok()?);
@@ -1902,7 +2489,7 @@ pub fn load_hdf5_subvolume_cached(
     filter: &SubvolumeFilter,
     cache: Option<&DerivedDiskCache>,
 ) -> Result<(GasSnapshot, StreamingLoadStats), SnapshotError> {
-    load_hdf5_subvolume_impl(path, filter, cache, None, None, run_oneshot_bridge)
+    load_hdf5_subvolume_impl(path, filter, None, cache, None, None, run_oneshot_bridge)
         .map(|(snap, stats, _)| (snap, stats))
 }
 
@@ -1945,6 +2532,7 @@ pub fn load_hdf5_subvolume_deferring_star_hsml_with_runner(
     let (snap, stats, slot) = load_hdf5_subvolume_impl(
         path,
         filter,
+        None,
         cache,
         Some(star_coords_npy),
         bridge_script_override,
@@ -2005,12 +2593,20 @@ fn run_oneshot_bridge(mut cmd: Command) -> Result<(Vec<u8>, String), SnapshotErr
 fn load_hdf5_subvolume_impl(
     path: &Path,
     filter: &SubvolumeFilter,
+    bbox: Option<[f64; 6]>,
     cache: Option<&DerivedDiskCache>,
     defer_star_hsml: Option<&Path>,
     bridge_script_override: Option<&Path>,
     run: impl FnOnce(Command) -> Result<(Vec<u8>, String), SnapshotError>,
 ) -> Result<(GasSnapshot, StreamingLoadStats, Option<DerivedCacheKey>), SnapshotError> {
     let t0 = Instant::now();
+    if let Some(b) = bbox {
+        if !b.iter().all(|v| v.is_finite()) {
+            return Err(SnapshotError::InvalidFormat(
+                "bbox contains non-finite coordinate".into(),
+            ));
+        }
+    }
     let shard_set = resolve_snapshot_shards(path)
         .map_err(|e| SnapshotError::InvalidFormat(e.to_string()))?;
     if !matches!(shard_set.format, FileFormat::Hdf5 | FileFormat::AmrYt) {
@@ -2025,9 +2621,13 @@ fn load_hdf5_subvolume_impl(
 
     let clean = filter.sanitized();
     let shards_total = shard_set.shards.len();
-    let cull_plan = plan_brick_index_culling(&shard_set, &clean, None);
+    let cull_plan = if let Some(b) = bbox {
+        plan_brick_index_culling_for_bbox(&shard_set, b, None)
+    } else {
+        plan_brick_index_culling(&shard_set, &clean, None)
+    };
 
-    // If a .cgs-idx Morton index proves zero bricks intersect the requested sphere, skip ALL shards immediately!
+    // If a .cgs-idx Morton index proves zero bricks intersect the requested subvolume, skip ALL shards immediately!
     if let Some(plan) = &cull_plan {
         if plan.matching_bricks.is_empty() {
             let snap = empty_snapshot_for_skipped_subvolume(
@@ -2046,6 +2646,8 @@ fn load_hdf5_subvolume_impl(
                 elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
                 unit_warnings: Vec::new(),
                 reader: None,
+                stride_factor: None,
+                sampling: Some("full".to_string()),
             };
             return Ok((snap, stats, None));
         }
@@ -2061,20 +2663,20 @@ fn load_hdf5_subvolume_impl(
     };
 
     let python = resolve_python_executable();
-    let mut cmd = subvolume_bridge_command(
+    let (mut cmd, _brick_ranges_guard) = subvolume_bridge_command(
         &python,
         &bridge_script,
         path,
         &clean,
-        cull_plan.as_ref(),
-        shards_total,
+        bbox,
+        cull_plan.as_ref().map(|p| (p, shards_total)),
         defer_star_hsml,
     );
 
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let (mut snap, stderr_text, star_hsml_slot) =
         bridge_snapshot_via_cache_slot(cache, cmd, &shard_set, &bridge_script, run)?;
-    snap.meta.cosmology = bridge_header_cosmology(&stderr_text);
+    snap.meta.cosmology = bridge_header_cosmology(&stderr_text).or(snap.meta.cosmology);
     apply_eeos_unless_grid_code(&mut snap);
 
     let elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -2089,16 +2691,19 @@ fn load_hdf5_subvolume_impl(
             shards_skipped: shards_total.saturating_sub(shards_read),
             raw_cells_scanned: snap.len(),
             cells_loaded: snap.len(),
-            cropped_by_radius: clean.radius_kpc.is_some(),
+            cropped_by_radius: clean.radius_kpc.is_some() || bbox.is_some(),
             strided_by_budget: false,
             elapsed_ms,
             unit_warnings: Vec::new(),
             reader: None,
+            stride_factor: None,
+            sampling: Some("full".to_string()),
         }
     });
     stats.shards_total = shards_total;
     stats.shards_skipped = shards_total.saturating_sub(stats.shards_read);
     stats.cells_loaded = snap.len();
+    stats.cropped_by_radius |= bbox.is_some();
     stats.elapsed_ms = elapsed_ms;
 
     Ok((snap, stats, star_hsml_slot))
@@ -2117,15 +2722,32 @@ pub fn load_multifile_subvolume(
     path: &Path,
     filter: &SubvolumeFilter,
 ) -> Result<(GasSnapshot, StreamingLoadStats), SnapshotError> {
+    load_multifile_subvolume_with_bbox(path, filter, None)
+}
+
+/// Generalized multi-file / single-file subvolume loader with optional bounding box `[xmin,ymin,zmin,xmax,ymax,zmax]`.
+pub fn load_multifile_subvolume_with_bbox(
+    path: &Path,
+    filter: &SubvolumeFilter,
+    bbox: Option<[f64; 6]>,
+) -> Result<(GasSnapshot, StreamingLoadStats), SnapshotError> {
     let t0 = Instant::now();
     let shard_set = resolve_snapshot_shards(path)
         .map_err(|e| SnapshotError::InvalidFormat(e.to_string()))?;
 
     match shard_set.format {
-        FileFormat::Hdf5 | FileFormat::AmrYt => load_hdf5_subvolume(path, filter),
+        FileFormat::Hdf5 | FileFormat::AmrYt => {
+            load_hdf5_subvolume_impl(path, filter, bbox, None, None, None, run_oneshot_bridge)
+                .map(|(snap, stats, _)| (snap, stats))
+        }
         FileFormat::CgsSnap => {
             let clean = filter.sanitized();
-            if let Some(plan) = plan_brick_index_culling(&shard_set, &clean, None) {
+            let cull_plan = if let Some(b) = bbox {
+                plan_brick_index_culling_for_bbox(&shard_set, b, None)
+            } else {
+                plan_brick_index_culling(&shard_set, &clean, None)
+            };
+            if let Some(plan) = cull_plan {
                 if plan.matching_bricks.is_empty() {
                     let snap = empty_snapshot_for_skipped_subvolume(
                         shard_set.display_name.clone(),
@@ -2143,24 +2765,153 @@ pub fn load_multifile_subvolume(
                         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
                         unit_warnings: Vec::new(),
                         reader: None,
+                        stride_factor: None,
+                        sampling: Some("full".to_string()),
                     };
                     return Ok((snap, stats));
                 }
             }
             let raw = GasSnapshot::load_cgs1_file(&shard_set.shards[0])?;
-            let (snap, mut stats) = filter_snapshot_subvolume(&raw, &clean);
+            let (snap, mut stats) = filter_snapshot_subvolume_with_bbox(&raw, &clean, bbox)?;
             stats.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             Ok((snap, stats))
         }
         FileFormat::Npz => {
             let clean = filter.sanitized();
+            let cull_plan = if let Some(b) = bbox {
+                plan_brick_index_culling_for_bbox(&shard_set, b, None)
+            } else {
+                plan_brick_index_culling(&shard_set, &clean, None)
+            };
+            if let Some(plan) = cull_plan {
+                if plan.matching_bricks.is_empty() {
+                    let snap = empty_snapshot_for_skipped_subvolume(
+                        shard_set.display_name.clone(),
+                        &clean,
+                        SimFormat::NumpyNpz,
+                    );
+                    let stats = StreamingLoadStats {
+                        shards_total: shard_set.shards.len(),
+                        shards_read: 0,
+                        shards_skipped: shard_set.shards.len(),
+                        raw_cells_scanned: 0,
+                        cells_loaded: 0,
+                        cropped_by_radius: true,
+                        strided_by_budget: false,
+                        elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+                        unit_warnings: Vec::new(),
+                        reader: None,
+                        stride_factor: None,
+                        sampling: Some("full".to_string()),
+                    };
+                    return Ok((snap, stats));
+                }
+            }
             let (raw, defaulted) = GasSnapshot::load_npz_file_reporting(&shard_set.shards[0])?;
-            let (snap, mut stats) = filter_snapshot_subvolume(&raw, &clean);
-            stats.unit_warnings = defaulted;
+            let (snap, mut stats) = filter_snapshot_subvolume_with_bbox(&raw, &clean, bbox)?;
+            stats.unit_warnings.extend(defaulted);
             stats.elapsed_ms = t0.elapsed().as_secs_f64() * 1000.0;
             Ok((snap, stats))
         }
         other => Err(SnapshotError::UnsupportedExtension(format!("{other:?}"))),
+    }
+}
+
+/// Maximum byte length of an inline `--brick-ranges` CLI argument before spilling to a
+/// temporary manifest file (`--brick-ranges-file`) to stay well below Linux `MAX_ARG_STRLEN` (128 KiB).
+pub const MAX_INLINE_BRICK_RANGES_BYTES: usize = 32 * 1024;
+const BRICK_RANGES_FILE_ARG: &str = "--brick-ranges-file";
+
+/// RAII guard for a temporary `--brick-ranges-file` manifest written when a brick list is too
+/// large for inline OS argv. Removed automatically on drop.
+#[derive(Debug)]
+pub struct TempBrickRangesFile {
+    path: PathBuf,
+}
+
+impl TempBrickRangesFile {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempBrickRangesFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn format_merged_brick_ranges(bricks: &[SpatialBrick]) -> String {
+    let mut by_shard: BTreeMap<u32, Vec<(u64, u64)>> = BTreeMap::new();
+    for b in bricks {
+        if b.cell_count > 0 {
+            let start = b.cell_offset;
+            let end = b.cell_offset.saturating_add(b.cell_count as u64);
+            by_shard.entry(b.shard_idx).or_default().push((start, end));
+        }
+    }
+    let mut parts = Vec::new();
+    for (shard_idx, mut spans) in by_shard {
+        spans.sort_unstable();
+        let mut merged: Vec<(u64, u64)> = Vec::new();
+        for (s0, s1) in spans {
+            if let Some(last) = merged.last_mut() {
+                if s0 <= last.1 {
+                    last.1 = last.1.max(s1);
+                    continue;
+                }
+            }
+            merged.push((s0, s1));
+        }
+        for (s0, s1) in merged {
+            parts.push(format!("{shard_idx}:{s0}:{}", s1 - s0));
+        }
+    }
+    parts.join(",")
+}
+
+/// Attach `--shards` and `--brick-ranges` / `--brick-ranges-file` arguments from a `BrickCullPlan`
+/// to `cmd`. Spills large brick lists (> 32 KiB) into a temporary manifest file so OS `MAX_ARG_STRLEN`
+/// is never exceeded. Keep the returned guard alive until `cmd` finishes executing.
+pub fn attach_brick_cull_args(
+    cmd: &mut Command,
+    plan: &BrickCullPlan,
+    shards_total: usize,
+) -> Option<TempBrickRangesFile> {
+    if !plan.selected_shards.is_empty() && plan.selected_shards.len() < shards_total {
+        let list = plan
+            .selected_shards
+            .iter()
+            .map(|s| s.to_string())
+            .collect::<Vec<_>>()
+            .join(",");
+        cmd.arg("--shards").arg(list);
+    }
+    if plan.matching_bricks.is_empty() {
+        return None;
+    }
+    let ranges = format_merged_brick_ranges(&plan.matching_bricks);
+    if ranges.is_empty() {
+        return None;
+    }
+    if ranges.len() <= MAX_INLINE_BRICK_RANGES_BYTES {
+        cmd.arg("--brick-ranges").arg(ranges);
+        return None;
+    }
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+    let path = std::env::temp_dir().join(format!(
+        "cgs_brick_ranges_{}_{}.txt",
+        std::process::id(),
+        seq
+    ));
+    if fs::write(&path, ranges.as_bytes()).is_ok() {
+        cmd.arg(BRICK_RANGES_FILE_ARG).arg(&path);
+        Some(TempBrickRangesFile { path })
+    } else {
+        // Fallback if temp dir is unwritable
+        cmd.arg("--brick-ranges").arg(ranges);
+        None
     }
 }
 
@@ -2171,10 +2922,10 @@ fn subvolume_bridge_command(
     bridge_script: &Path,
     path: &Path,
     clean: &SubvolumeFilter,
-    cull_plan: Option<&BrickCullPlan>,
-    shards_total: usize,
+    bbox: Option<[f64; 6]>,
+    cull: Option<(&BrickCullPlan, usize)>,
     defer_star_hsml: Option<&Path>,
-) -> Command {
+) -> (Command, Option<TempBrickRangesFile>) {
     let mut cmd = Command::new(python);
     cmd.arg(bridge_script).arg("--emit-stats");
 
@@ -2184,34 +2935,19 @@ fn subvolume_bridge_command(
     if let Some(r) = clean.radius_kpc {
         cmd.arg("--radius").arg(format!("{r}"));
     }
+    if let Some([x0, y0, z0, x1, y1, z1]) = bbox {
+        cmd.arg("--bbox")
+            .arg(format!("{x0},{y0},{z0},{x1},{y1},{z1}"));
+    }
     if let Some(cap) = clean.max_cells {
         cmd.arg("--max-cells").arg(cap.to_string());
     }
-    if let Some(plan) = cull_plan {
-        if !plan.selected_shards.is_empty() && plan.selected_shards.len() < shards_total {
-            let list = plan
-                .selected_shards
-                .iter()
-                .map(|s| s.to_string())
-                .collect::<Vec<_>>()
-                .join(",");
-            cmd.arg("--shards").arg(list);
-        }
-        if !plan.matching_bricks.is_empty() {
-            let ranges = plan
-                .matching_bricks
-                .iter()
-                .map(|b| format!("{}:{}:{}", b.shard_idx, b.cell_offset, b.cell_count))
-                .collect::<Vec<_>>()
-                .join(",");
-            cmd.arg("--brick-ranges").arg(ranges);
-        }
-    }
+    let guard = cull.and_then(|(plan, shards_total)| attach_brick_cull_args(&mut cmd, plan, shards_total));
     if let Some(npy) = defer_star_hsml {
         cmd.arg("--defer-star-hsml").arg(npy);
     }
     cmd.arg("--").arg(path);
-    cmd
+    (cmd, guard)
 }
 
 #[cfg(test)]
@@ -2282,13 +3018,13 @@ mod tests {
             radius_kpc: Some(50.0),
             max_cells: Some(1000),
         };
-        let cmd = subvolume_bridge_command(
+        let (cmd, _guard) = subvolume_bridge_command(
             "python3",
             Path::new("bridge.py"),
             Path::new("--inspect"),
             &filter,
             None,
-            1,
+            None,
             Some(Path::new("stars.npy")),
         );
         let args: Vec<_> = cmd
@@ -2309,6 +3045,7 @@ mod tests {
             (SimFormat::GizmoFire, false),
             (SimFormat::Simba, true),
             (SimFormat::Eagle, true),
+            (SimFormat::Swift, true),
             (SimFormat::Ramses, false),
             (SimFormat::AthenaPP, false),
             (SimFormat::Enzo, false),
@@ -3094,6 +3831,7 @@ mod tests {
             &filter,
             None,
             None,
+            None,
             Some(&stub),
             run_oneshot_bridge,
         )
@@ -3103,5 +3841,541 @@ mod tests {
         assert!(!stats.strided_by_budget);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_sidecar_index_staleness_and_shard_count_checks() {
+        let dir = make_temp_dir("sidecar_stale_check");
+        for i in 0..2u32 {
+            let p = dir.join(format!("snap_010.{i}.hdf5"));
+            let mut f = fs::File::create(&p).unwrap();
+            f.write_all(super::super::HDF5_SIGNATURE).unwrap();
+            f.write_all(&[i as u8; 32]).unwrap();
+        }
+        let shard_set = resolve_snapshot_shards(&dir).unwrap();
+        let fps = collect_shard_fingerprints(&shard_set).unwrap();
+
+        let dmin = [0.0, 0.0, 0.0];
+        let dmax = [100.0, 100.0, 100.0];
+        let bricks = vec![
+            SpatialBrick {
+                key: morton3_from_pos([10.0, 10.0, 10.0], dmin, dmax),
+                shard_idx: 0,
+                cell_offset: 0,
+                cell_count: 50,
+                bbox_min: [0.0, 0.0, 0.0],
+                bbox_max: [20.0, 20.0, 20.0],
+            },
+            SpatialBrick {
+                key: morton3_from_pos([90.0, 90.0, 90.0], dmin, dmax),
+                shard_idx: 1,
+                cell_offset: 0,
+                cell_count: 50,
+                bbox_min: [80.0, 80.0, 80.0],
+                bbox_max: [100.0, 100.0, 100.0],
+            },
+        ];
+        let bdir = BrickDirectory::new(dmin, dmax, 2, bricks.clone()).with_shard_fingerprints(fps);
+        write_sidecar_index_for_shard_set(&shard_set, &bdir).unwrap();
+
+        let filter = SubvolumeFilter {
+            center_kpc: Some([10.0, 10.0, 10.0]),
+            radius_kpc: Some(15.0),
+            max_cells: None,
+        };
+        // Fresh sidecar is accepted
+        let plan = plan_brick_index_culling(&shard_set, &filter, Some(100.0))
+            .expect("fresh sidecar should be accepted");
+        assert_eq!(plan.selected_shards, vec![0]);
+
+        // Modify shard 1 (size changes) -> stale sidecar must be ignored!
+        let mut f1 = fs::OpenOptions::new()
+            .append(true)
+            .open(&shard_set.shards[1])
+            .unwrap();
+        f1.write_all(&[99u8; 64]).unwrap();
+        drop(f1);
+        assert!(
+            plan_brick_index_culling(&shard_set, &filter, Some(100.0)).is_none(),
+            "modified shard must invalidate .cgs-idx sidecar"
+        );
+
+        // Rebuild with wrong shard_count (3 vs 2) -> must be ignored!
+        let bad_count = BrickDirectory::new(dmin, dmax, 3, bricks);
+        bad_count
+            .write_to_file(&canonical_sidecar_index_path(&shard_set))
+            .unwrap();
+        assert!(
+            plan_brick_index_culling(&shard_set, &filter, Some(100.0)).is_none(),
+            "shard_count mismatch must invalidate .cgs-idx sidecar"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_subvolume_bridge_command_spills_large_brick_list_to_file() {
+        // 12,000 non-contiguous bricks -> inline string would be >200 KiB (exceeds Linux MAX_ARG_STRLEN 128 KiB)
+        let bricks: Vec<SpatialBrick> = (0..12_000u64)
+            .map(|i| SpatialBrick {
+                key: i,
+                shard_idx: (i % 16) as u32,
+                cell_offset: i * 100,
+                cell_count: 50,
+                bbox_min: [0.0; 3],
+                bbox_max: [1.0; 3],
+            })
+            .collect();
+        let plan = BrickCullPlan {
+            index_path: PathBuf::from("dummy.cgs-idx"),
+            total_shards: 32,
+            selected_shards: (0..16).collect(),
+            skipped_shards: 16,
+            matching_bricks: bricks,
+        };
+        let filter = SubvolumeFilter {
+            center_kpc: Some([0.5, 0.5, 0.5]),
+            radius_kpc: Some(10.0),
+            max_cells: None,
+        };
+        let (cmd, guard) = subvolume_bridge_command(
+            "python3",
+            Path::new("bridge.py"),
+            Path::new("snap.hdf5"),
+            &filter,
+            None,
+            Some((&plan, 32)),
+            None,
+        );
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        for arg in &args {
+            assert!(
+                arg.len() <= MAX_INLINE_BRICK_RANGES_BYTES,
+                "single argv element exceeded MAX_INLINE_BRICK_RANGES_BYTES ({} bytes)",
+                arg.len()
+            );
+        }
+        assert!(
+            args.iter().any(|a| a == "--brick-ranges-file"),
+            "expected --brick-ranges-file in args: {:?}",
+            args
+        );
+        assert!(!args.iter().any(|a| a == "--brick-ranges"));
+
+        let guard = guard.expect("expected TempBrickRangesFile guard");
+        let manifest_path = guard.path().to_path_buf();
+        let contents = fs::read_to_string(&manifest_path).unwrap();
+        assert_eq!(contents.split(',').count(), 12_000);
+        drop(guard);
+        assert!(
+            !manifest_path.exists(),
+            "TempBrickRangesFile must clean up on drop"
+        );
+    }
+
+    #[test]
+    fn test_subvolume_accumulator_preserves_elements_budgets_stars_bhs_and_reports_stride() {
+        let n = 500usize;
+        let mut snap = GasSnapshot::generate_synthetic_cgm(n, 42);
+        snap.element_abundances = Some(ElementAbundances {
+            c_frac: (0..n).map(|i| 0.001 + i as f32 * 1e-6).collect(),
+            n_frac: (0..n).map(|i| 0.002 + i as f32 * 1e-6).collect(),
+            o_frac: (0..n).map(|i| 0.006 + i as f32 * 1e-6).collect(),
+            ne_frac: (0..n).map(|i| 0.0015 + i as f32 * 1e-6).collect(),
+            mg_frac: (0..n).map(|i| 0.0007 + i as f32 * 1e-6).collect(),
+            si_frac: (0..n).map(|i| 0.0008 + i as f32 * 1e-6).collect(),
+            fe_frac: (0..n).map(|i| 0.0012 + i as f32 * 1e-6).collect(),
+            h_frac: (0..n).map(|i| 0.74 + i as f32 * 1e-6).collect(),
+        });
+        snap.stars = Some(StarParticles {
+            x_kpc: (0..300)
+                .map(|i| if i == 5 { f32::NAN } else { i as f32 * 0.1 })
+                .collect(),
+            y_kpc: vec![0.0; 300],
+            z_kpc: vec![0.0; 300],
+            hsml_kpc: vec![0.5; 300],
+            lum_g: vec![1.0; 300],
+            lum_r: vec![1.0; 300],
+            lum_i: vec![1.0; 300],
+            vx_kms: vec![0.0; 300],
+            vy_kms: vec![0.0; 300],
+            vz_kms: vec![0.0; 300],
+            mass_msun: vec![1e5; 300],
+            age_gyr: vec![2.0; 300],
+            metallicity_zsun: vec![0.5; 300],
+        });
+        snap.black_holes = Some(crate::snapshot::BlackHoleParticles {
+            x_kpc: (0..250)
+                .map(|i| if i == 3 { f32::NAN } else { i as f32 * 0.2 })
+                .collect(),
+            y_kpc: vec![0.0; 250],
+            z_kpc: vec![0.0; 250],
+            vx_kms: vec![0.0; 250],
+            vy_kms: vec![0.0; 250],
+            vz_kms: vec![0.0; 250],
+            mass_msun: vec![1e7; 250],
+            mdot_msun_yr: vec![1e-3; 250],
+            cum_egy_therm: vec![0.0; 250],
+            cum_egy_kin: vec![0.0; 250],
+            eddington_ratio: vec![0.05; 250],
+        });
+
+        let filter = SubvolumeFilter {
+            center_kpc: None,
+            radius_kpc: None,
+            max_cells: Some(100),
+        };
+        let (out, stats) = filter_snapshot_subvolume(&snap, &filter);
+        assert!(out.len() <= 100 && !out.is_empty());
+
+        // Element abundances survive with matching length and H fraction
+        let el = out
+            .element_abundances
+            .as_ref()
+            .expect("element_abundances must be preserved");
+        assert!(el.is_valid_for(out.len()));
+        assert_eq!(el.h_frac.len(), out.len());
+        assert!((el.c_frac[0] - 0.001).abs() < 1e-6);
+        assert!((el.h_frac[0] - 0.74).abs() < 1e-6);
+
+        // Stars and BHs respect max_cells and filter NaNs even when radius_kpc is None
+        let st = out.stars.as_ref().expect("stars should be present");
+        assert!(st.len() <= 100);
+        assert!(st.x_kpc.iter().all(|v| v.is_finite()));
+
+        let bh = out.black_holes.as_ref().expect("BHs should be present");
+        assert!(bh.len() <= 100);
+        assert!(bh.x_kpc.iter().all(|v| v.is_finite()));
+
+        // StreamingLoadStats reports achieved stride_factor and warning
+        assert!(stats.strided_by_budget);
+        let sf = stats.stride_factor.expect("stride_factor must be reported");
+        assert!(sf >= 5.0, "expected stride_factor >= 5.0, got {sf}");
+        assert_eq!(stats.sampling.as_deref(), Some("stride"));
+        assert!(stats.unit_warnings.iter().any(|w| w.contains("stride_factor")));
+    }
+
+    #[test]
+    fn test_filter_snapshot_periodic_wrapped_bbox_and_non_periodic_rejection() {
+        let mut snap = GasSnapshot::generate_synthetic_cgm(3, 9);
+        snap.meta.periodic = true;
+        snap.meta.box_size_kpc = 100.0;
+        snap.x_kpc = vec![2.0, 50.0, 97.0];
+        snap.y_kpc = vec![10.0, 10.0, 10.0];
+        snap.z_kpc = vec![10.0, 10.0, 10.0];
+
+        let (cropped, stats) = filter_snapshot_subvolume_with_bbox(
+            &snap,
+            &SubvolumeFilter::default(),
+            Some([95.0, 0.0, 0.0, 5.0, 100.0, 100.0]),
+        )
+        .unwrap();
+        assert_eq!(cropped.len(), 2, "wrapped periodic bbox [95, 5] must keep x=2 and x=97");
+        assert!(stats.cropped_by_radius);
+
+        // Non-periodic inverted bbox must be rejected
+        snap.meta.periodic = false;
+        let err = filter_snapshot_subvolume_with_bbox(
+            &snap,
+            &SubvolumeFilter::default(),
+            Some([95.0, 0.0, 0.0, 5.0, 100.0, 100.0]),
+        );
+        assert!(err.is_err(), "non-periodic xmin > xmax must return Err");
+    }
+
+    #[test]
+    fn test_build_sidecar_index_cgs1_roundtrip_and_bbox_cull() {
+        let dir = make_temp_dir("build_cgs1_idx");
+        let snap = GasSnapshot::generate_synthetic_cgm(64, 123);
+        let cgs_path = dir.join("halo.cgs-snap");
+        fs::write(&cgs_path, snap.to_cgs1_bytes().unwrap()).unwrap();
+
+        let (idx_path, bdir) = build_sidecar_index(&cgs_path, 16).unwrap();
+        assert!(idx_path.is_file());
+        assert_eq!(bdir.total_cells, 64);
+        assert_eq!(bdir.shard_count, 1);
+        assert_eq!(bdir.shard_fingerprints.len(), 1);
+        assert_eq!(bdir.len(), 4);
+
+        let shard_set = resolve_snapshot_shards(&cgs_path).unwrap();
+        let plan = plan_brick_index_culling_for_bbox(
+            &shard_set,
+            [-500.0, -500.0, -500.0, 500.0, 500.0, 500.0],
+            None,
+        )
+        .expect("fresh .cgs-idx should be used for bbox culling");
+        assert_eq!(plan.selected_shards, vec![0]);
+        assert!(!plan.matching_bricks.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_file_format_from_path_requires_cgs1_magic_for_bin() {
+        let dir = make_temp_dir("bin_magic");
+        let non_cgs1 = dir.join("tipsy_or_raw.bin");
+        fs::write(&non_cgs1, b"\x00\x01\x02\x03not_cgs1_binary_payload").unwrap();
+        assert_eq!(FileFormat::from_path(&non_cgs1), FileFormat::Unknown);
+        let shard_set = resolve_snapshot_shards(&non_cgs1).unwrap();
+        assert_eq!(shard_set.format, FileFormat::AmrYt);
+
+        let snap = GasSnapshot::generate_synthetic_cgm(8, 77);
+        let valid_cgs1 = dir.join("valid_cgs1.bin");
+        fs::write(&valid_cgs1, snap.to_cgs1_bytes().unwrap()).unwrap();
+        assert_eq!(FileFormat::from_path(&valid_cgs1), FileFormat::CgsSnap);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_build_sidecar_index_npz_roundtrip_and_bbox_cull() {
+        use std::io::Write as _;
+
+        let dir = make_temp_dir("build_npz_idx");
+        let snap = GasSnapshot::generate_synthetic_cgm(64, 321);
+        let npz_path = dir.join("halo.npz");
+
+        let make_npy_f32 = |vals: &[f32]| -> Vec<u8> {
+            let mut hdr = format!(
+                "{{'descr': '<f4', 'fortran_order': False, 'shape': ({},), }}",
+                vals.len()
+            );
+            while !(10 + hdr.len() + 1).is_multiple_of(16) {
+                hdr.push(' ');
+            }
+            hdr.push('\n');
+            let mut out = Vec::with_capacity(10 + hdr.len() + vals.len() * 4);
+            out.extend_from_slice(b"\x93NUMPY\x01\x00");
+            out.extend_from_slice(&(hdr.len() as u16).to_le_bytes());
+            out.extend_from_slice(hdr.as_bytes());
+            for v in vals {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            out
+        };
+
+        {
+            let f = std::fs::File::create(&npz_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            for (name, data) in [
+                ("x_kpc.npy", make_npy_f32(&snap.x_kpc)),
+                ("y_kpc.npy", make_npy_f32(&snap.y_kpc)),
+                ("z_kpc.npy", make_npy_f32(&snap.z_kpc)),
+                ("nh_cm3.npy", make_npy_f32(&snap.nh_cm3)),
+                ("temp_k.npy", make_npy_f32(&snap.temp_k)),
+            ] {
+                zw.start_file(name, opts).unwrap();
+                zw.write_all(&data).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+
+        let (idx_path, bdir) = build_sidecar_index(&npz_path, 16).unwrap();
+        assert!(idx_path.is_file());
+        assert_eq!(bdir.total_cells, 64);
+        assert_eq!(bdir.shard_count, 1);
+        assert_eq!(bdir.len(), 4);
+
+        let shard_set = resolve_snapshot_shards(&npz_path).unwrap();
+        let plan = plan_brick_index_culling_for_bbox(
+            &shard_set,
+            [-500.0, -500.0, -500.0, 500.0, 500.0, 500.0],
+            None,
+        )
+        .expect("fresh .cgs-idx should be used for .npz bbox culling");
+        assert_eq!(plan.selected_shards, vec![0]);
+        assert!(!plan.matching_bricks.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_resolve_snapshot_shards_swift_virtual_and_numbered_shards() {
+        let dir = make_temp_dir("swift_virtual_shards");
+        let virtual_master = dir.join("flamingo_0077.hdf5");
+        let shard0 = dir.join("flamingo_0077.0.hdf5");
+        let shard1 = dir.join("flamingo_0077.1.hdf5");
+        let shard2 = dir.join("flamingo_0077.2.hdf5");
+        for p in [&virtual_master, &shard0, &shard1, &shard2] {
+            let mut f = fs::File::create(p).unwrap();
+            f.write_all(crate::io::HDF5_SIGNATURE).unwrap();
+            f.write_all(&[0u8; 64]).unwrap();
+        }
+
+        let dir_set = resolve_snapshot_shards(&dir).unwrap();
+        assert_eq!(dir_set.format, FileFormat::Hdf5);
+        assert!(dir_set.is_multifile);
+        assert_eq!(dir_set.display_name, "flamingo_0077");
+        assert_eq!(dir_set.shard_indices, vec![0, 1, 2]);
+        assert_eq!(dir_set.shards, vec![shard0.clone(), shard1.clone(), shard2.clone()]);
+        assert!(dir_set.incomplete_reason().is_none());
+
+        let shard_set = resolve_snapshot_shards(&shard0).unwrap();
+        assert_eq!(shard_set.shards, dir_set.shards);
+        assert_eq!(shard_set.shard_indices, vec![0, 1, 2]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn subvolume_bridge_command_forwards_bbox_when_provided() {
+        let filter = SubvolumeFilter::default();
+        let (cmd, _guard) = subvolume_bridge_command(
+            "python3",
+            Path::new("bridge.py"),
+            Path::new("snap.hdf5"),
+            &filter,
+            Some([70.0, 0.0, 0.0, 10.0, 80.0, 80.0]),
+            None,
+            None,
+        );
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let pos = args.iter().position(|a| a == "--bbox").expect("--bbox flag");
+        assert_eq!(args[pos + 1], "70,0,0,10,80,80");
+        assert_eq!(&args[args.len() - 2..], ["--", "snap.hdf5"]);
+    }
+
+    #[test]
+    fn test_plan_brick_index_culling_rejects_inverted_bbox_on_non_periodic_cubic_sidecar() {
+        let dir = make_temp_dir("cubic_nonperiodic_sidecar");
+        for i in 0..2u32 {
+            let p = dir.join(format!("zoom_010.{i}.hdf5"));
+            let mut f = fs::File::create(&p).unwrap();
+            f.write_all(super::super::HDF5_SIGNATURE).unwrap();
+            f.write_all(&[i as u8; 32]).unwrap();
+        }
+        let shard_set = resolve_snapshot_shards(&dir).unwrap();
+        let fps = collect_shard_fingerprints(&shard_set).unwrap();
+
+        // Cubic domain [0, 100]^3 — looks cubic, but box_size_kpc is None (non-periodic zoom/cutout).
+        let dmin = [0.0, 0.0, 0.0];
+        let dmax = [100.0, 100.0, 100.0];
+        let bricks = vec![
+            SpatialBrick {
+                key: morton3_from_pos([5.0, 50.0, 50.0], dmin, dmax),
+                shard_idx: 0,
+                cell_offset: 0,
+                cell_count: 50,
+                bbox_min: [0.0, 40.0, 40.0],
+                bbox_max: [10.0, 60.0, 60.0],
+            },
+            SpatialBrick {
+                key: morton3_from_pos([95.0, 50.0, 50.0], dmin, dmax),
+                shard_idx: 1,
+                cell_offset: 0,
+                cell_count: 50,
+                bbox_min: [90.0, 40.0, 40.0],
+                bbox_max: [100.0, 60.0, 60.0],
+            },
+        ];
+        let bdir = BrickDirectory::new(dmin, dmax, 2, bricks).with_shard_fingerprints(fps);
+        write_sidecar_index_for_shard_set(&shard_set, &bdir).unwrap();
+
+        // Inverted min > max bbox must be rejected when box_size_kpc is None.
+        assert!(
+            plan_brick_index_culling_for_bbox(
+                &shard_set,
+                [92.0, 40.0, 40.0, 8.0, 60.0, 60.0],
+                None,
+            )
+            .is_none(),
+            "non-periodic cubic sidecar must reject inverted min > max bbox"
+        );
+
+        // With explicit periodic box_size_kpc = Some(100.0), the wrapped bbox matches both shards.
+        let periodic_plan = plan_brick_index_culling_for_bbox(
+            &shard_set,
+            [92.0, 40.0, 40.0, 8.0, 60.0, 60.0],
+            Some(100.0),
+        )
+        .expect("explicit periodic box should accept wrapped bbox");
+        assert_eq!(periodic_plan.selected_shards, vec![0, 1]);
+
+        // Spherical query near x=2 with radius 5 must NOT wrap to x=95 when box_size_kpc is None.
+        let sphere_filter = SubvolumeFilter {
+            center_kpc: Some([2.0, 50.0, 50.0]),
+            radius_kpc: Some(5.0),
+            max_cells: None,
+        };
+        let non_periodic_sphere = plan_brick_index_culling(&shard_set, &sphere_filter, None)
+            .expect("non-periodic sphere query should succeed");
+        assert_eq!(non_periodic_sphere.selected_shards, vec![0]);
+
+        let periodic_sphere = plan_brick_index_culling(&shard_set, &sphere_filter, Some(100.0))
+            .expect("periodic sphere query should wrap to shard 1");
+        assert_eq!(periodic_sphere.selected_shards, vec![0, 1]);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_resolve_shards_skips_dotfiles_merges_mixed_ext_and_confines_symlinks() {
+        let dir = make_temp_dir("dotfile_mixed_ext_symlink");
+        let outside = make_temp_dir("outside_symlink_target");
+        let write_h5 = |p: &Path| {
+            let mut f = fs::File::create(p).unwrap();
+            f.write_all(crate::io::HDF5_SIGNATURE).unwrap();
+            f.write_all(&[0u8; 32]).unwrap();
+        };
+
+        let s0 = dir.join("snap_050.0.hdf5");
+        let s1 = dir.join("snap_050.1.h5");
+        write_h5(&s0);
+        write_h5(&s1);
+        // Dotfiles that must be ignored by both directory and sibling-file resolution
+        write_h5(&dir.join(".hidden.0.hdf5"));
+        write_h5(&dir.join(".hidden.1.hdf5"));
+        write_h5(&dir.join("._snap_050.2.hdf5"));
+
+        #[cfg(unix)]
+        {
+            let ext_target = outside.join("secret.hdf5");
+            write_h5(&ext_target);
+            std::os::unix::fs::symlink(&ext_target, dir.join("snap_050.2.hdf5")).unwrap();
+        }
+
+        let dir_set = resolve_snapshot_shards(&dir).unwrap();
+        assert!(dir_set.is_multifile);
+        assert_eq!(dir_set.display_name, "snap_050");
+        assert_eq!(dir_set.shard_indices, vec![0, 1]);
+        assert_eq!(dir_set.shards, vec![s0.clone(), s1.clone()]);
+
+        let file_set = resolve_snapshot_shards(&s0).unwrap();
+        assert_eq!(file_set.shards, dir_set.shards);
+        assert_eq!(file_set.shard_indices, vec![0, 1]);
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&outside);
+    }
+
+    #[test]
+    fn test_subvolume_bridge_command_emits_bbox_arg() {
+        let filter = SubvolumeFilter::default();
+        let (cmd, _guard) = subvolume_bridge_command(
+            "python3",
+            Path::new("bridge.py"),
+            Path::new("snap_001.0.hdf5"),
+            &filter,
+            Some([1.0, 2.0, 3.0, 10.0, 20.0, 30.0]),
+            None,
+            None,
+        );
+        let args: Vec<String> = cmd
+            .get_args()
+            .map(|a| a.to_string_lossy().into_owned())
+            .collect();
+        let bbox_pos = args
+            .iter()
+            .position(|a| a == "--bbox")
+            .expect("--bbox flag must be emitted");
+        assert_eq!(args[bbox_pos + 1], "1,2,3,10,20,30");
     }
 }

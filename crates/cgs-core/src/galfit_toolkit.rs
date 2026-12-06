@@ -1478,6 +1478,24 @@ fn sample_bilinear(image: &[f64], width: usize, height: usize, x: f64, y: f64) -
     Some(top * (1.0 - fy) + bot * fy)
 }
 
+/// Classify galaxy morphology using the Lotz+04/08 Gini–M20 boundaries (matching the UI
+/// Gini–M20 diagram: merger boundary `G > -0.14 * M20 + 0.33` or `A > 0.35`, and Early-Type
+/// E/S0 boundary `G >= 0.14 * M20 + 0.80` for `M20 <= -1.67`, or `C >= 3.5`).
+pub fn classify_lotz08_morphology(
+    concentration_c: f64,
+    gini: f64,
+    m20: f64,
+    is_merger: bool,
+) -> String {
+    if is_merger {
+        "Merger / Disturbed".to_string()
+    } else if concentration_c >= 3.5 || (m20 <= -1.67 && gini >= 0.14 * m20 + 0.80) {
+        "Early-Type (E/S0)".to_string()
+    } else {
+        "Late-Type (Disk / Spiral)".to_string()
+    }
+}
+
 /// Compute exact non-parametric `statmorph` diagnostics on a 2D image cutout
 /// (sky-subtracted internally using border median or caller-supplied `sky_level`).
 pub fn compute_statmorph_diagnostics(
@@ -1649,14 +1667,16 @@ pub fn compute_statmorph_diagnostics(
     let r80_px = r80_raw.max(r20_px * 1.01);
     let concentration_c = 5.0 * (r80_px / r20_px).log10();
 
-    // 4. Asymmetry A = min_{x_a, y_a} sum |I - I_180| / sum |I| within 1.5 r_P
+    // 4. Asymmetry A = min_{x_a, y_a} sum |I - I_180| / sum |I| within 1.5 r_P, minus sky A_bkg
+    // (Conselice+00/03; Rodriguez-Gomez+19 Eq. 10).
     // Bound loops tightly to the circular chord on each row [ax - dx_max .. ax + dx_max].
-    let eval_asym = |ax: f64, ay: f64| -> f64 {
+    let eval_asym_parts = |ax: f64, ay: f64| -> (f64, f64, usize) {
         if width == 0 || height == 0 {
-            return 0.0;
+            return (0.0, 0.0, 0);
         }
         let mut num = 0.0;
         let mut den = 0.0;
+        let mut cnt = 0usize;
         let w_max_f = (width - 1) as f64;
         let y_lo = (ay - r_ap).floor().clamp(0.0, (height - 1) as f64) as usize;
         let y_hi = (ay + r_ap).ceil().clamp(0.0, (height - 1) as f64) as usize;
@@ -1679,15 +1699,70 @@ pub fn compute_statmorph_diagnostics(
                     if let Some(f180) = sample_bilinear(&sub, width, height, rx, ry) {
                         num += (f - f180).abs();
                         den += f.abs();
+                        cnt += 1;
                     }
                 }
             }
         }
+        (num, den, cnt)
+    };
+
+    let eval_asym = |ax: f64, ay: f64| -> f64 {
+        let (num, den, _) = eval_asym_parts(ax, ay);
         if den > 1e-12 {
             num / den
         } else {
             0.0
         }
+    };
+
+    // Estimate per-pixel sky-patch asymmetry A_bkg from pixels outside 1.5 r_P (or outer 2-px border)
+    let a_bkg_per_pix = if width >= 4 && height >= 4 {
+        let mut bkg_sum = 0.0;
+        let mut bkg_cnt = 0usize;
+        for y in 0..height {
+            let dy = y as f64 - cy;
+            let dy2 = dy * dy;
+            let ry = height - 1 - y;
+            let rdy = ry as f64 - cy;
+            let rdy2 = rdy * rdy;
+            let row = y * width;
+            let rrow = ry * width;
+            for x in 0..width {
+                let dx = x as f64 - cx;
+                if dx * dx + dy2 > r_ap2 {
+                    let rx = width - 1 - x;
+                    let rdx = rx as f64 - cx;
+                    if rdx * rdx + rdy2 > r_ap2 {
+                        bkg_sum += (sub[row + x] - sub[rrow + rx]).abs();
+                        bkg_cnt += 1;
+                    }
+                }
+            }
+        }
+        if bkg_cnt < 16 {
+            bkg_sum = 0.0;
+            bkg_cnt = 0;
+            for y in 0..height {
+                let ry = height - 1 - y;
+                let row = y * width;
+                let rrow = ry * width;
+                for x in 0..width {
+                    if x < 2 || x + 2 >= width || y < 2 || y + 2 >= height {
+                        let rx = width - 1 - x;
+                        bkg_sum += (sub[row + x] - sub[rrow + rx]).abs();
+                        bkg_cnt += 1;
+                    }
+                }
+            }
+        }
+        if bkg_cnt > 0 {
+            bkg_sum / (bkg_cnt as f64)
+        } else {
+            0.0
+        }
+    } else {
+        0.0
     };
 
     // Coarse-to-fine 2D search around (cx, cy) for minimum asymmetry center
@@ -1718,13 +1793,22 @@ pub fn compute_statmorph_diagnostics(
             }
         }
     }
-    let asymmetry_a = if best_a < 1e-10 { 0.0 } else { best_a };
+    let (asym_num, asym_den, asym_cnt) = eval_asym_parts(best_ax, best_ay);
+    let asym_corr = if asym_den > 1e-12 {
+        ((asym_num - a_bkg_per_pix * (asym_cnt as f64)) / asym_den).max(0.0)
+    } else {
+        0.0
+    };
+    let asymmetry_a = if asym_corr < 1e-10 { 0.0 } else { asym_corr };
 
-    // 5. Smoothness / Clumpiness S = sum max(I - I_smooth, 0) / sum |I| in annulus [0.25 r_P, 1.5 r_P]
+    // 5. Smoothness / Clumpiness S = (sum max(I - I_smooth, 0) - S_bkg) / sum |I| in annulus [0.25 r_P, 1.5 r_P]
+    // (Conselice+03; Rodriguez-Gomez+19 Eq. 11).
     // Use an O(W*H) edge-clamped 2D summed-area table instead of O(W*H*B^2) nested boxcar loops.
     let box_half = ((0.25 * r_petrosian) * 0.5).round().clamp(1.0, 8.0) as usize;
     let mut smooth_num = 0.0;
     let mut smooth_den = 0.0;
+    let mut smooth_cnt = 0usize;
+    let mut s_bkg_per_pix = 0.0;
     if width > 0 && height > 0 {
         let pw = width + 2 * box_half;
         let ph = height + 2 * box_half;
@@ -1774,22 +1858,97 @@ pub fn compute_statmorph_diagnostics(
                     let f = sub[row + x];
                     smooth_num += (f - smoothed).max(0.0);
                     smooth_den += f.abs();
+                    smooth_cnt += 1;
                 }
             }
         }
+
+        // Estimate per-pixel sky smoothness S_bkg outside 1.5 r_P (or outer 2-px border)
+        let mut s_bkg_sum = 0.0;
+        let mut s_bkg_cnt = 0usize;
+        for y in 0..height {
+            let dy = y as f64 - cy;
+            let dy2 = dy * dy;
+            let y0 = y * sat_w;
+            let y1 = (y + side) * sat_w;
+            let row = y * width;
+            for x in 0..width {
+                let dx = x as f64 - cx;
+                if dx * dx + dy2 > r_ap2 {
+                    let x0 = x;
+                    let x1 = x + side;
+                    let acc = sat[y1 + x1] - sat[y0 + x1] - sat[y1 + x0] + sat[y0 + x0];
+                    let smoothed = acc * inv_cnt;
+                    let f = sub[row + x];
+                    s_bkg_sum += (f - smoothed).max(0.0);
+                    s_bkg_cnt += 1;
+                }
+            }
+        }
+        if s_bkg_cnt < 16 && width >= 4 && height >= 4 {
+            s_bkg_sum = 0.0;
+            s_bkg_cnt = 0;
+            for y in 0..height {
+                let y0 = y * sat_w;
+                let y1 = (y + side) * sat_w;
+                let row = y * width;
+                for x in 0..width {
+                    if x < 2 || x + 2 >= width || y < 2 || y + 2 >= height {
+                        let x0 = x;
+                        let x1 = x + side;
+                        let acc = sat[y1 + x1] - sat[y0 + x1] - sat[y1 + x0] + sat[y0 + x0];
+                        let smoothed = acc * inv_cnt;
+                        let f = sub[row + x];
+                        s_bkg_sum += (f - smoothed).max(0.0);
+                        s_bkg_cnt += 1;
+                    }
+                }
+            }
+        }
+        if s_bkg_cnt > 0 {
+            s_bkg_per_pix = s_bkg_sum / (s_bkg_cnt as f64);
+        }
     }
     let smoothness_s = if smooth_den > 1e-12 {
-        (smooth_num / smooth_den).clamp(0.0, 2.0)
+        ((smooth_num - s_bkg_per_pix * (smooth_cnt as f64)) / smooth_den).clamp(0.0, 2.0)
     } else {
         0.0
     };
 
-    // 6. Gini segmentation map (pixels within 1.5 r_P above surface brightness at r_P)
-    // Query [0.85 r_P, 1.15 r_P] directly from the r^2-sorted prefix sums (zero image scan).
-    let rp_lo_idx = pix_r2_f.partition_point(|&(r2, _)| r2 < (0.85 * r_petrosian).powi(2));
-    let rp_hi_idx = pix_r2_f.partition_point(|&(r2, _)| r2 <= (1.15 * r_petrosian).powi(2));
-    let ann_rp_cnt = rp_hi_idx.saturating_sub(rp_lo_idx);
-    let ann_rp_sum = prefix_f[rp_hi_idx] - prefix_f[rp_lo_idx];
+    // 6. Gini segmentation map (Lotz+04/08: smooth with sigma = r_P / 5 to define the Petrosian
+    // surface brightness contour mu(r_P), then evaluate Gini and M_20 on the unsmoothed fluxes).
+    let seg_sigma = (r_petrosian / 5.0).max(0.5);
+    let seg_fwhm = seg_sigma * 2.0 * (2.0_f64 * 2.0_f64.ln()).sqrt();
+    let seg_kernel = build_gaussian_psf_1d(seg_fwhm);
+    let mut seg_tmp = vec![0.0_f64; npix];
+    let mut smoothed_sub = vec![0.0_f64; npix];
+    if width > 0 && height > 0 {
+        convolve_gaussian_psf_into(&sub, width, height, &seg_kernel, &mut seg_tmp, &mut smoothed_sub);
+    }
+
+    let r_lo_rp2 = (0.85 * r_petrosian).powi(2);
+    let r_hi_rp2 = (1.15 * r_petrosian).powi(2);
+    let mut ann_rp_sum = 0.0;
+    let mut ann_rp_cnt = 0usize;
+    if width > 0 && height > 0 {
+        let y_lo = (cy - 1.15 * r_petrosian).floor().clamp(0.0, (height - 1) as f64) as usize;
+        let y_hi = (cy + 1.15 * r_petrosian).ceil().clamp(0.0, (height - 1) as f64) as usize;
+        let x_lo = (cx - 1.15 * r_petrosian).floor().clamp(0.0, (width - 1) as f64) as usize;
+        let x_hi = (cx + 1.15 * r_petrosian).ceil().clamp(0.0, (width - 1) as f64) as usize;
+        for y in y_lo..=y_hi {
+            let dy = y as f64 - cy;
+            let dy2 = dy * dy;
+            let row = y * width;
+            for x in x_lo..=x_hi {
+                let dx = x as f64 - cx;
+                let r2 = dx * dx + dy2;
+                if r2 >= r_lo_rp2 && r2 <= r_hi_rp2 {
+                    ann_rp_sum += smoothed_sub[row + x];
+                    ann_rp_cnt += 1;
+                }
+            }
+        }
+    }
     let mu_rp = if ann_rp_cnt > 0 {
         (ann_rp_sum / (ann_rp_cnt as f64)).max(0.0)
     } else {
@@ -1812,7 +1971,7 @@ pub fn compute_statmorph_diagnostics(
             for x in x_lo..=x_hi {
                 let dx = x as f64 - cx;
                 let f = sub[row + x];
-                if dx * dx + dy2 <= r_ap2 && f >= mu_rp && f > 0.0 {
+                if dx * dx + dy2 <= r_ap2 && smoothed_sub[row + x] >= mu_rp && f > 0.0 {
                     seg_pixels.push((f, x as f64, y as f64));
                 }
             }
@@ -1903,13 +2062,7 @@ pub fn compute_statmorph_diagnostics(
 
     let s_g_m20 = gini + 0.14 * m20 - 0.33;
     let is_merger = s_g_m20 > 0.0 || asymmetry_a > 0.35;
-    let morph_class = if is_merger {
-        "Merger / Disturbed".to_string()
-    } else if concentration_c >= 3.5 || (gini >= 0.54 && m20 <= -1.75) {
-        "Early-Type (E/S0)".to_string()
-    } else {
-        "Late-Type (Disk / Spiral)".to_string()
-    };
+    let morph_class = classify_lotz08_morphology(concentration_c, gini, m20, is_merger);
 
     StatmorphDiagnostics {
         centroid_x: cx,
@@ -2226,52 +2379,105 @@ pub struct ExternalMorphologyBridgeStatus {
     pub install_hint: String,
 }
 
+fn is_executable_file(path: &std::path::Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        (meta.permissions().mode() & 0o111) != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
+}
+
 fn has_executable_in_path(name: &str) -> bool {
     let Some(path_var) = std::env::var_os("PATH") else {
         return false;
     };
     for dir in std::env::split_paths(&path_var) {
-        if dir.join(name).is_file() {
+        if is_executable_file(&dir.join(name)) {
             return true;
         }
     }
     false
 }
 
-/// Detect whether local `galfit` or Python `statmorph` binaries are installed on `PATH`
-/// (read-only, zero user-controlled arguments, bounded timeout, 60 s TTL cache, path-free).
-pub fn detect_external_galfit_bridge() -> ExternalMorphologyBridgeStatus {
-    const PROBE_CACHE_TTL: std::time::Duration = std::time::Duration::from_secs(60);
-    const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
-    static CACHE: std::sync::OnceLock<
-        std::sync::Mutex<Option<(std::time::Instant, ExternalMorphologyBridgeStatus)>>,
-    > = std::sync::OnceLock::new();
+fn path_free_exe_label(path: &std::path::Path) -> String {
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("python3")
+        .to_string()
+}
 
-    let lock = CACHE.get_or_init(|| std::sync::Mutex::new(None));
-    if let Ok(guard) = lock.lock() {
-        if let Some((ts, ref cached)) = *guard {
-            if ts.elapsed() < PROBE_CACHE_TTL {
-                return cached.clone();
+fn resolve_python_executable(python_override: Option<&str>) -> Option<(std::path::PathBuf, String)> {
+    // 1. Explicit caller override (e.g. managed `sed` uv environment from cgs-server)
+    if let Some(raw) = python_override.map(str::trim).filter(|s| !s.is_empty()) {
+        let p = std::path::PathBuf::from(raw);
+        if is_executable_file(&p) {
+            return Some((p.clone(), path_free_exe_label(&p)));
+        }
+    }
+    // 2. CGS_PYTHON override
+    if let Ok(raw) = std::env::var("CGS_PYTHON") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            let p = std::path::PathBuf::from(trimmed);
+            if is_executable_file(&p) {
+                return Some((p.clone(), path_free_exe_label(&p)));
             }
         }
     }
+    // 3. Active virtual environment / conda prefix
+    for env_var in ["VIRTUAL_ENV", "CONDA_PREFIX"] {
+        if let Ok(root) = std::env::var(env_var) {
+            let root = root.trim();
+            if root.is_empty() {
+                continue;
+            }
+            for rel in ["bin/python3", "bin/python", "Scripts/python.exe"] {
+                let cand = std::path::Path::new(root).join(rel);
+                if is_executable_file(&cand) {
+                    return Some((cand.clone(), path_free_exe_label(&cand)));
+                }
+            }
+        }
+    }
+    // 4. Bare python3 / python on PATH
+    for name in ["python3", "python"] {
+        if has_executable_in_path(name) {
+            return Some((std::path::PathBuf::from(name), name.to_string()));
+        }
+    }
+    None
+}
+
+/// Detect whether local `galfit` or Python `statmorph` binaries are installed using an optional
+/// explicit Python interpreter (e.g. managed `sed` uv env), `CGS_PYTHON`, `VIRTUAL_ENV`,
+/// `CONDA_PREFIX`, or `PATH` (read-only, zero user-controlled arguments, bounded timeout, path-free).
+pub fn detect_external_galfit_bridge_with_python(
+    python_override: Option<&str>,
+) -> ExternalMorphologyBridgeStatus {
+    const PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
 
     // Never leak raw host filesystem paths (e.g. /usr/bin/python3 or /home/<user>/...);
     // return only bare executable names matching the path-free discovery contract.
     let galfit_available = has_executable_in_path("galfit");
     let galfit_path = galfit_available.then(|| "galfit".to_string());
-    let python_name = if has_executable_in_path("python3") {
-        Some("python3")
-    } else if has_executable_in_path("python") {
-        Some("python")
-    } else {
-        None
-    };
-    let python_path = python_name.map(str::to_string);
+    let resolved_py = resolve_python_executable(python_override);
+    let python_path = resolved_py.as_ref().map(|(_, label)| label.clone());
 
-    let statmorph_available = python_name
-        .map(|py| {
-            let mut cmd = std::process::Command::new(py);
+    let statmorph_available = resolved_py
+        .as_ref()
+        .map(|(py_exec, _)| {
+            let mut cmd = std::process::Command::new(py_exec);
             cmd.args([
                 "-c",
                 "import importlib.util, sys; sys.exit(0 if importlib.util.find_spec('statmorph') else 1)",
@@ -2288,7 +2494,7 @@ pub fn detect_external_galfit_bridge() -> ExternalMorphologyBridgeStatus {
         "native_rust".to_string()
     };
 
-    let status = ExternalMorphologyBridgeStatus {
+    ExternalMorphologyBridgeStatus {
         engine_mode,
         native_engine: "HaloSight Rust 2D Sersic LM + CAS/Gini-M20".to_string(),
         galfit_available,
@@ -2296,12 +2502,14 @@ pub fn detect_external_galfit_bridge() -> ExternalMorphologyBridgeStatus {
         statmorph_available,
         python_path,
         install_hint: "pip install statmorph photutils astropy  |  galfit: https://users.obs.carnegiescience.edu/peng/work/galfit/galfit.html".to_string(),
-    };
-
-    if let Ok(mut guard) = lock.lock() {
-        *guard = Some((std::time::Instant::now(), status.clone()));
     }
-    status
+}
+
+/// Detect whether local `galfit` or Python `statmorph` binaries are installed
+/// (checks `CGS_PYTHON`, `VIRTUAL_ENV`, `CONDA_PREFIX`, and `PATH`; uncached so server-level
+/// caching / managed-env refreshes are never shadowed by a stale private TTL).
+pub fn detect_external_galfit_bridge() -> ExternalMorphologyBridgeStatus {
+    detect_external_galfit_bridge_with_python(None)
 }
 
 fn validate_sersic_guess(c: &SersicComponent) -> Result<(), String> {
@@ -3161,12 +3369,17 @@ mod tests {
         let bh = ((0.25 * r_p) * 0.5).round().clamp(1.0, 8.0) as isize;
         let mut s_num = 0.0;
         let mut s_den = 0.0;
+        let mut s_cnt = 0usize;
+        let mut s_bkg_sum = 0.0;
+        let mut s_bkg_cnt = 0usize;
         for y in 0..48 {
             let dy = y as f64 - diag.centroid_y;
             for x in 0..48 {
                 let dx = x as f64 - diag.centroid_x;
                 let dist = (dx * dx + dy * dy).sqrt();
-                if dist >= r_in && dist <= r_ap {
+                let in_ann = dist >= r_in && dist <= r_ap;
+                let in_bkg = dist > r_ap;
+                if in_ann || in_bkg {
                     let mut acc = 0.0;
                     let mut cnt = 0usize;
                     for ky in -bh..=bh {
@@ -3178,18 +3391,165 @@ mod tests {
                         }
                     }
                     let f = sub[y * 48 + x];
-                    s_num += (f - acc / cnt as f64).max(0.0);
-                    s_den += f.abs();
+                    let pos = (f - acc / cnt as f64).max(0.0);
+                    if in_ann {
+                        s_num += pos;
+                        s_den += f.abs();
+                        s_cnt += 1;
+                    } else {
+                        s_bkg_sum += pos;
+                        s_bkg_cnt += 1;
+                    }
                 }
             }
         }
-        let s_ref = (s_num / s_den).clamp(0.0, 2.0);
+        let s_bkg_per_pix = if s_bkg_cnt > 0 {
+            s_bkg_sum / (s_bkg_cnt as f64)
+        } else {
+            0.0
+        };
+        let s_ref = ((s_num - s_bkg_per_pix * (s_cnt as f64)) / s_den).clamp(0.0, 2.0);
         assert!(
             (diag.smoothness_s - s_ref).abs() < 1e-11,
             "SAT smoothness mismatch: got={}, ref={}",
             diag.smoothness_s,
             s_ref
         );
+    }
+
+    #[test]
+    fn morph_class_matches_lotz08_gini_m20_boundary() {
+        // Point (G=0.51, M20=-2.2, C=3.2) sits above G = 0.14 * (-2.2) + 0.80 = 0.492 in E/S0
+        assert_eq!(
+            classify_lotz08_morphology(3.2, 0.51, -2.2, false),
+            "Early-Type (E/S0)"
+        );
+        // Point (G=0.45, M20=-2.2, C=3.0) sits below 0.492 -> Disk / Spiral
+        assert_eq!(
+            classify_lotz08_morphology(3.0, 0.45, -2.2, false),
+            "Late-Type (Disk / Spiral)"
+        );
+        // Point with M20 > -1.67 is not E/S0 via Gini-M20 alone (even if G >= 0.14*M20+0.80)
+        assert_eq!(
+            classify_lotz08_morphology(3.0, 0.60, -1.5, false),
+            "Late-Type (Disk / Spiral)"
+        );
+        // High concentration C >= 3.5 -> Early-Type
+        assert_eq!(
+            classify_lotz08_morphology(3.6, 0.42, -1.5, false),
+            "Early-Type (E/S0)"
+        );
+        // Merger takes precedence
+        assert_eq!(
+            classify_lotz08_morphology(4.0, 0.65, -1.0, true),
+            "Merger / Disturbed"
+        );
+    }
+
+    #[test]
+    fn asymmetry_and_smoothness_subtract_sky_background_on_noisy_disk() {
+        // Build a symmetric exponential disk with substantial Gaussian-like sky noise
+        let w = 64usize;
+        let h = 64usize;
+        let spec = GalfitModelSpec {
+            sersic: SersicComponent {
+                x0: 31.5,
+                y0: 31.5,
+                m_tot: 15.2,
+                r_e: 6.0,
+                n: 1.0,
+                q: 0.8,
+                pa_deg: 25.0,
+            },
+            exp_disk: None,
+            sky_level: 10.0,
+            mag_zeropoint: DEFAULT_MAG_ZEROPOINT,
+            psf_fwhm_px: 2.0,
+        };
+        let clean = render_galfit_model(&spec, w, h);
+        let peak = clean.iter().copied().fold(0.0_f64, f64::max) - spec.sky_level;
+        // Add deterministic zero-mean noise (sigma ~ peak / 25 -> SNR ~ 25)
+        let sigma = peak / 25.0;
+        let mut noisy = clean.clone();
+        let mut seed: u64 = 0x51a7_c0de_1234_5678;
+        for px in &mut noisy {
+            // Box-Muller via splitmix64
+            let mut next_u = || -> f64 {
+                seed = seed.wrapping_add(0x9e3779b97f4a7c15);
+                let mut z = seed;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58476d1ce4e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d049bb133111eb);
+                z ^= z >> 31;
+                ((z >> 11) as f64 + 0.5) / ((1u64 << 53) as f64)
+            };
+            let u1 = next_u().max(1e-12);
+            let u2 = next_u();
+            let g = (-2.0 * u1.ln()).sqrt() * (2.0 * std::f64::consts::PI * u2).cos();
+            *px += sigma * g;
+        }
+        let diag = compute_statmorph_diagnostics(&noisy, w, h, Some(spec.sky_level));
+        assert!(
+            diag.asymmetry_a.is_finite() && diag.asymmetry_a >= 0.0 && diag.asymmetry_a < 0.25,
+            "sky-subtracted A on noisy symmetric disk should stay small, got {}",
+            diag.asymmetry_a
+        );
+        assert!(
+            diag.smoothness_s.is_finite() && diag.smoothness_s >= 0.0 && diag.smoothness_s < 0.25,
+            "sky-subtracted S on noisy smooth disk should stay small, got {}",
+            diag.smoothness_s
+        );
+    }
+
+    #[test]
+    fn detect_external_galfit_bridge_honors_python_override_and_executable_bits() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-galfit-bridge-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // 1. Non-executable file must NOT be treated as executable
+        let non_exec = tmp.join("fake_python_noexec");
+        std::fs::write(&non_exec, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&non_exec, std::fs::Permissions::from_mode(0o644)).unwrap();
+            assert!(!is_executable_file(&non_exec));
+        }
+
+        // 2. Executable script returning exit 0 simulates a managed `sed` env with statmorph
+        let exec_ok = tmp.join("managed_py_ok");
+        std::fs::write(&exec_ok, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&exec_ok, std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(is_executable_file(&exec_ok));
+            let st = detect_external_galfit_bridge_with_python(Some(exec_ok.to_str().unwrap()));
+            assert!(st.statmorph_available);
+            assert_eq!(st.engine_mode, "dual_engine");
+            // Path-free contract: must not leak directory path
+            assert_eq!(st.python_path.as_deref(), Some("managed_py_ok"));
+            assert!(!st.python_path.as_deref().unwrap().contains('/'));
+        }
+
+        // 3. Executable script returning exit 1 simulates Python without statmorph (and no stale cache!)
+        let exec_miss = tmp.join("managed_py_miss");
+        std::fs::write(&exec_miss, "#!/bin/sh\nexit 1\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&exec_miss, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let st = detect_external_galfit_bridge_with_python(Some(exec_miss.to_str().unwrap()));
+            assert!(!st.statmorph_available);
+            assert_eq!(st.python_path.as_deref(), Some("managed_py_miss"));
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

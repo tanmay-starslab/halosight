@@ -5,11 +5,18 @@ import { triggerBlobDownload } from '../lib/exportUtils';
 import { canInstallBackend, installBackendPackage, installFailureLine } from '../lib/backendInstall';
 import { ManagedEnvsSection } from './ManagedEnvsSection';
 import { renderShellGlassIcon } from '../icons/shellGlassIcons';
-import { API_BASE, syncServerCacheQuota } from '../api/client';
+import { API_BASE, getClientCacheBytes, syncServerCacheQuota } from '../api/client';
+import {
+  cancelDesktopOpenRouterOAuthListener,
+  isTauriRuntime,
+} from '../api/coreClient';
 import {
   buildOpenRouterAuthUrl,
   createPkcePair,
   detectLocalAiProviders,
+  generateOAuthState,
+  runDesktopOpenRouterOAuth,
+  storeOAuthState,
   storePkceVerifier,
   type DetectedAiProviders,
 } from '../lib/aiAuth';
@@ -31,6 +38,7 @@ import {
   getAiKeyStorageMode,
   getAiModelCapabilities,
   getAiProviderApiKey,
+  getEffectiveAiKeyStorageMode,
   isAiSessionStorageOptIn,
   sanitizeBaseUrl,
   setAiKeyStorageMode,
@@ -450,6 +458,7 @@ export class SettingsModal {
   private aiTestAbort: AbortController | null = null;
   private aiKeyVisible = false;
   private detectAbort: AbortController | null = null;
+  private desktopOAuthListenerId: string | null = null;
   private lastDetected: DetectedAiProviders | null = null;
   private lastDiscoverySummary: AiAuthDiscoverySummary | null = null;
   private detectError: string | null = null;
@@ -528,6 +537,7 @@ export class SettingsModal {
     this.abortAiTestProbe();
     this.resetAiKeyInputState();
     this.abortDetectProbe();
+    this.abortDesktopOAuth();
     this.disarmResetButtons();
     if (!opts.silent) {
       uisfx.play('popover-close');
@@ -1346,7 +1356,7 @@ export class SettingsModal {
                   </div>
                 </div>
 
-                <div class="settings-row" data-search-row data-search-keywords="ionization table hm12 fg20 cie cloudy uvb">
+                <div class="settings-row" data-search-row data-search-keywords="ionization table fg11 hm12 fg20 cie cloudy uvb">
                   <div class="settings-row-text">
                     <div class="settings-row-title">Ionization Table Default</div>
                     <div class="settings-row-sub">Ion-fraction table for spectra and the CLOUDY toolkit background.</div>
@@ -1354,7 +1364,7 @@ export class SettingsModal {
                   <div class="segmented settings-seg" role="group" aria-label="Ionization table">
                     ${IONIZATION_TABLE_OPTIONS.map(
                       (o) =>
-                        `<button type="button" class="segmented-btn${o.value === 'hm12' ? ' active' : ''}" data-setting-seg="ionizationTable" data-value="${o.value}" data-tooltip="${escapeHtml(o.tip)}">${o.label}</button>`,
+                        `<button type="button" class="segmented-btn${o.value === 'fg11' ? ' active' : ''}" data-setting-seg="ionizationTable" data-value="${o.value}" data-tooltip="${escapeHtml(o.tip)}">${o.label}</button>`,
                     ).join('')}
                   </div>
                 </div>
@@ -2771,7 +2781,15 @@ export class SettingsModal {
       if (statusEl && statusEl.textContent?.startsWith('Probing ')) {
         statusEl.textContent = '';
       }
+      this.renderAuthDiscoverySummary?.(false);
     }
+  }
+
+  private abortDesktopOAuth(): void {
+    const listenerId = this.desktopOAuthListenerId;
+    if (!listenerId) return;
+    this.desktopOAuthListenerId = null;
+    void cancelDesktopOpenRouterOAuthListener(listenerId);
   }
 
   private resetAiKeyInputState(): void {
@@ -2874,9 +2892,9 @@ export class SettingsModal {
 
   private syncKeyBadges(): void {
     const hasTng = Boolean(getTngSessionApiKey());
-    const clearTngBtn = this.el.querySelector<HTMLButtonElement>('[data-action="clear-tng-key"]');
+    const clearTngBtn = this.el?.querySelector?.<HTMLButtonElement>('[data-action="clear-tng-key"]');
     if (clearTngBtn) clearTngBtn.hidden = !hasTng;
-    const tngRemember = this.el.querySelector<HTMLInputElement>('[data-slot="tng-remember-session"]');
+    const tngRemember = this.el?.querySelector?.<HTMLInputElement>('[data-slot="tng-remember-session"]');
     if (tngRemember) tngRemember.checked = isTngRememberSessionEnabled();
 
     const settings = settingsStore.get();
@@ -2884,8 +2902,9 @@ export class SettingsModal {
     const activeDef = AI_PROVIDER_DEFAULTS[activeProvider];
     const hasAi = Boolean(getAiProviderApiKey(activeProvider));
     const mode = getAiKeyStorageMode(activeProvider);
+    const serverEnvAllowed = this.lastDetected?.server_env_allowed !== false;
 
-    const aiBadge = this.el.querySelector<HTMLElement>('[data-slot="ai-key-badge"]');
+    const aiBadge = this.el?.querySelector?.<HTMLElement>('[data-slot="ai-key-badge"]');
     if (aiBadge) {
       if (!activeDef.requiresKey && !hasAi) {
         aiBadge.textContent = 'Local (No Key)';
@@ -2896,19 +2915,19 @@ export class SettingsModal {
         aiBadge.classList.add('is-on');
         aiBadge.classList.remove('is-off');
       } else if (settings.aiUseServerEnv) {
-        aiBadge.textContent = 'Server Env';
-        aiBadge.classList.add('is-on');
-        aiBadge.classList.remove('is-off');
+        aiBadge.textContent = serverEnvAllowed ? 'Server Env' : 'Env Locked';
+        aiBadge.classList.toggle('is-on', serverEnvAllowed);
+        aiBadge.classList.toggle('is-off', !serverEnvAllowed);
       } else {
         aiBadge.textContent = 'No Key';
         aiBadge.classList.remove('is-on');
         aiBadge.classList.add('is-off');
       }
     }
-    const clearAiBtn = this.el.querySelector<HTMLButtonElement>('[data-action="clear-ai-key"]');
+    const clearAiBtn = this.el?.querySelector?.<HTMLButtonElement>('[data-action="clear-ai-key"]');
     if (clearAiBtn) clearAiBtn.hidden = !hasAi;
 
-    this.el.querySelectorAll<HTMLButtonElement>('[data-ai-key-mode]').forEach((btn) => {
+    this.el?.querySelectorAll?.<HTMLButtonElement>('[data-ai-key-mode]')?.forEach((btn) => {
       const isActive = btn.dataset.aiKeyMode === mode;
       btn.classList.toggle('active', isActive);
       btn.setAttribute('aria-pressed', String(isActive));
@@ -2919,22 +2938,29 @@ export class SettingsModal {
       const def = AI_PROVIDER_DEFAULTS[p];
       const pHasKey = Boolean(getAiProviderApiKey(p));
       const pMode = getAiKeyStorageMode(p);
-      const dot = this.el.querySelector<HTMLElement>(`[data-ai-provider-dot="${p}"]`);
+      const pServerEnv =
+        def.requiresKey &&
+        !pHasKey &&
+        p === activeProvider &&
+        Boolean(settings.aiUseServerEnv);
+      const dot = this.el?.querySelector?.<HTMLElement>(`[data-ai-provider-dot="${p}"]`);
       if (dot) {
-        dot.classList.toggle('is-ready', pHasKey || !def.requiresKey);
+        dot.classList.toggle('is-ready', pHasKey || !def.requiresKey || (pServerEnv && serverEnvAllowed));
       }
-      const statusEl = this.el.querySelector<HTMLElement>(`[data-ai-provider-status="${p}"]`);
+      const statusEl = this.el?.querySelector?.<HTMLElement>(`[data-ai-provider-status="${p}"]`);
       if (statusEl) {
         if (!def.requiresKey && !pHasKey) {
           statusEl.textContent = 'Local';
         } else if (pHasKey) {
           statusEl.textContent = pMode === 'device' ? 'Device key' : 'Session key';
+        } else if (pServerEnv) {
+          statusEl.textContent = serverEnvAllowed ? 'Server env' : 'Env locked';
         } else {
           statusEl.textContent = 'No key';
         }
       }
     }
-    this.renderAuthDiscoverySummary(this.detectAbort !== null);
+    this.renderAuthDiscoverySummary?.(this.detectAbort !== null);
   }
 
   private syncAiProvidersUI(settings: StudioSettings): void {
@@ -3822,6 +3848,12 @@ export class SettingsModal {
       switchBtn.classList.toggle('is-checked', preferLocal);
     }
 
+    const browserCacheEl = this.el.querySelector<HTMLElement>('[data-diag="offline-browser-cache"]');
+    if (browserCacheEl) {
+      const cacheBytes = status ? status.browserMemoryCacheBytes : getClientCacheBytes();
+      browserCacheEl.textContent = `In-memory catalog and sightline metadata cache: ${formatByteCount(cacheBytes)}`;
+    }
+
     if (status) {
       const badgeEl = this.el.querySelector<HTMLElement>('[data-diag="offline-connectivity-badge"]');
       if (badgeEl) {
@@ -3832,10 +3864,6 @@ export class SettingsModal {
       const summaryEl = this.el.querySelector<HTMLElement>('[data-diag="offline-cache-summary"]');
       if (summaryEl) {
         summaryEl.textContent = status.summaryLine;
-      }
-      const browserCacheEl = this.el.querySelector<HTMLElement>('[data-diag="offline-browser-cache"]');
-      if (browserCacheEl) {
-        browserCacheEl.textContent = `In-memory catalog and sightline metadata cache: ${formatByteCount(status.browserMemoryCacheBytes)}`;
       }
       const tiersEl = this.el.querySelector<HTMLElement>('[data-slot="offline-pack-tiers"]');
       if (tiersEl) {
@@ -4001,16 +4029,25 @@ export class SettingsModal {
     try {
       const detected = await detectLocalAiProviders(API_BASE, fetch, controller.signal);
       if (controller.signal.aborted) return;
+      if (this.detectAbort === controller) {
+        this.detectAbort = null;
+        if (detectBtn) detectBtn.disabled = false;
+      }
       this.lastDetected = detected;
       this.detectError = null;
       this.renderDetectedBadges(detected);
+      this.syncKeyBadges();
     } catch {
       if (controller.signal.aborted) return;
+      if (this.detectAbort === controller) {
+        this.detectAbort = null;
+        if (detectBtn) detectBtn.disabled = false;
+      }
       this.lastDetected = null;
       this.detectError = 'Local provider detection unavailable (server offline).';
       this.resetDetectedBadgesOffline();
       if (statusEl) statusEl.textContent = this.detectError;
-      this.renderAuthDiscoverySummary?.(false);
+      this.syncKeyBadges();
     } finally {
       if (this.detectAbort === controller) {
         this.detectAbort = null;
@@ -4042,12 +4079,15 @@ export class SettingsModal {
     if (!slot) return;
     const settings = settingsStore.get();
     const openRouterKey = getAiProviderApiKey('openrouter');
+    const openRouterStorageMode = openRouterKey
+      ? getEffectiveAiKeyStorageMode('openrouter')
+      : 'none';
     const summary = buildAiAuthDiscoverySummary(this.lastDetected, {
       activeProvider: settings.aiProvider,
       hasOpenRouterSessionKey: Boolean(openRouterKey),
+      openRouterStorageMode,
       sessionStorageOptIn:
-        isAiSessionStorageOptIn() ||
-        (Boolean(openRouterKey) && getAiKeyStorageMode('openrouter') === 'session'),
+        openRouterStorageMode === 'session' || isAiSessionStorageOptIn(),
       hasActiveProviderKey: Boolean(getAiProviderApiKey(settings.aiProvider)),
       useServerEnv: Boolean(settings.aiUseServerEnv),
       probing,
@@ -4066,6 +4106,7 @@ export class SettingsModal {
       pill.classList.toggle('is-off', !active);
     };
 
+    const serverEnvAllowed = detected.server_env_allowed !== false;
     const envActiveNames: string[] = [];
     if (detected.env_keys.anthropic) envActiveNames.push('Anthropic');
     if (detected.env_keys.openai) envActiveNames.push('OpenAI');
@@ -4075,8 +4116,12 @@ export class SettingsModal {
 
     updateBadge(
       'env',
-      envActiveNames.length > 0 ? `Env (${envActiveNames.join(', ')})` : 'Env (None)',
-      envActiveNames.length > 0,
+      envActiveNames.length > 0
+        ? serverEnvAllowed
+          ? `Env (${envActiveNames.join(', ')})`
+          : `Env Locked (${envActiveNames.join(', ')})`
+        : 'Env (None)',
+      envActiveNames.length > 0 && serverEnvAllowed,
     );
 
     const ollamaCount = detected.ollama.models.length;
@@ -4107,7 +4152,13 @@ export class SettingsModal {
     const statusEl = this.el.querySelector<HTMLElement>('[data-slot="ai-detect-status"]');
     if (statusEl) {
       const summaryParts: string[] = [];
-      if (envActiveNames.length > 0) summaryParts.push(`Env keys: ${envActiveNames.join(', ')}`);
+      if (envActiveNames.length > 0) {
+        summaryParts.push(
+          serverEnvAllowed
+            ? `Env keys: ${envActiveNames.join(', ')}`
+            : `Env keys locked (${envActiveNames.join(', ')}; set CGS_AI_ALLOW_SERVER_ENV=1 or CGS_AUTH_TOKEN)`,
+        );
+      }
       if (detected.ollama.reachable) {
         summaryParts.push(
           ollamaCount > 0
@@ -4131,15 +4182,43 @@ export class SettingsModal {
   private async startOpenRouterOAuth(): Promise<void> {
     const statusEl = this.el.querySelector<HTMLElement>('[data-slot="ai-detect-status"]');
     try {
+      if (isTauriRuntime()) {
+        const result = await runDesktopOpenRouterOAuth({
+          apiBase: API_BASE,
+          onNotify: this.opts.onNotify,
+          onStatus: (msg) => {
+            if (statusEl) statusEl.textContent = msg;
+          },
+          onListenerStarted: (id) => {
+            this.desktopOAuthListenerId = id;
+          },
+        });
+        this.desktopOAuthListenerId = null;
+        if (result.status === 'completed') {
+          if (statusEl) statusEl.textContent = 'Signed in with OpenRouter.';
+          this.syncKeyBadges();
+        } else if (result.status === 'failed' && statusEl) {
+          statusEl.textContent = result.error;
+        }
+        return;
+      }
+
       const { verifier, challenge } = await createPkcePair(64);
-      storePkceVerifier(verifier);
+      const state = generateOAuthState();
       const callbackUrl = `${window.location.origin}${window.location.pathname}`;
-      const authUrl = buildOpenRouterAuthUrl(callbackUrl, challenge);
+      const authUrl = buildOpenRouterAuthUrl(callbackUrl, challenge, state);
+      storePkceVerifier(verifier);
+      storeOAuthState(state);
       if (statusEl) statusEl.textContent = 'Redirecting to OpenRouter OAuth PKCE sign-in...';
       window.location.assign(authUrl);
-    } catch {
-      if (statusEl) statusEl.textContent = 'Could not initialize OpenRouter OAuth PKCE flow.';
-      this.opts.onNotify?.('OpenRouter OAuth unavailable', 'Web Crypto API is required for PKCE');
+    } catch (err) {
+      this.desktopOAuthListenerId = null;
+      const detail =
+        err instanceof Error && err.message
+          ? err.message
+          : 'Could not initialize OpenRouter OAuth PKCE flow.';
+      if (statusEl) statusEl.textContent = detail;
+      this.opts.onNotify?.('OpenRouter OAuth unavailable', detail);
     }
   }
 

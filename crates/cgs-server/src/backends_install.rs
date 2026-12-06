@@ -261,8 +261,11 @@ pub async fn backends_install_handler(
             Ok(code) => json!({ "t": "done", "ok": *code == Some(0), "code": code, "error": null }),
             Err(err) => json!({ "t": "done", "ok": false, "code": null, "error": err }),
         };
-        // New packages change the probe result.
+        // New packages change the probe result across backends, Powderday, and upstream RT caches.
         *backends.probe_cache.lock().await = None;
+        cgs_core::powderday_toolkit::invalidate_powderday_bridge_cache();
+        crate::upstream_rt_api::invalidate_status_cache().await;
+        crate::rockstar_toolkit_api::invalidate_status_cache().await;
         let _ = line_tx.send(format!("{done}\n"));
         drop(line_tx);
         let _ = forward.await;

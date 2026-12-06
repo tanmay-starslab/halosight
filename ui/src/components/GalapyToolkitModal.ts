@@ -8,8 +8,24 @@ import { UI_SANS, UI_MONO } from '../utils/typography';
 import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
-import { bindRovingTablist } from '../lib/rovingTablist';
-import { setDetectedOnlyBadge } from '../lib/engineLabel';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
+import {
+  TOOLKIT_UPLOAD_WITH_HDF5_ACCEPT,
+  exportToolkitCsv,
+  exportToolkitJson,
+  formatEngineProvenance,
+  parseUploadedToolkitFile,
+  triggerToolkitEnvInstall,
+  type EngineProvenanceMode,
+  type UploadedToolkitDataset,
+} from '../lib/toolkitRealTools';
+import {
+  extractPhotometryPointsFromDataset,
+  probeUpstreamSedPackage,
+  runUpstreamSedEngine,
+  type SedPhotometryInputPoint,
+  type UpstreamSedExecutionResult,
+} from '../lib/sedSpectraRealTools';
 export type GalapySfhKind = 'in_situ' | 'delayed_exponential' | 'log_normal';
 
 export interface GalapyToolkitRequest {
@@ -883,6 +899,12 @@ export class GalapyToolkitModal {
   private sedMode: SedDisplayMode = 'fnu_obs';
   private req: GalapyToolkitRequest = defaultGalapyRequest();
   private result: GalapyToolkitResult | null = null;
+  private bridgeStatus: GalapyBridgeStatus | null = null;
+  private activeEngineMode: EngineProvenanceMode = 'analytical_preview';
+  private upstreamResult: UpstreamSedExecutionResult | null = null;
+  private uploadedDataset: UploadedToolkitDataset | null = null;
+  private uploadedPoints: SedPhotometryInputPoint[] | null = null;
+  private installBusy = false;
   private runController: AbortController | null = null;
   private statusController: AbortController | null = null;
   private runRequestGen = 0;
@@ -924,14 +946,16 @@ export class GalapyToolkitModal {
           <div style="display:flex;align-items:center;gap:10px;min-width:0;"><span aria-hidden="true" style="flex-shrink:0;display:inline-flex;">${getToolkitGlassIcon('galapy', 30)}</span><div class="gp-tk-title-wrap">
             <div class="gp-tk-title-row">
               <h2 class="gp-tk-title" id="gp-tk-heading">GalaPy Panchromatic SED Studio</h2>
-              <span class="gp-tk-badge" data-slot="engine-badge" data-tooltip="Built-in analytical Rust SED preview; Run does not execute Python galapy">Native Rust Preview</span>
+              <span class="gp-tk-badge" data-slot="engine-badge" data-tooltip="Built-in analytical Rust SED preview; Run does not execute Python galapy">Analytical Preview</span>
             </div>
             <p class="gp-tk-subtitle">UV-to-radio galaxy SED synthesis with two-component Charlot &amp; Fall dust attenuation, energy-balanced MBB + PAH re-emission, and radio continuum</p>
           </div></div>
           <div class="gp-tk-header-actions">
+            <button type="button" class="gp-tk-btn" data-action="install-env" hidden data-tooltip="Install Python galapy-fit package via HaloSight backend installer">Install galapy</button>
+            <button type="button" class="gp-tk-btn" data-action="run-upstream" hidden data-tooltip="Execute real upstream GalaPy Python SED fitting">Run Upstream</button>
             ${
               this.options.onRunUpstream
-                ? `<button type="button" class="gp-tk-btn" data-action="run-upstream" data-tooltip="Hand off photometry and redshift to the real upstream GalaPy Python runner">Run Upstream</button>`
+                ? `<button type="button" class="gp-tk-btn" data-action="sed-lab" data-tooltip="Hand off photometry and redshift to the Upstream SED Workbench">SED Lab</button>`
                 : ''
             }
             ${
@@ -1063,6 +1087,16 @@ export class GalapyToolkitModal {
                 <span>Include Madau IGM Ly&alpha; Attenuation</span>
               </label>
             </div>
+
+            <div class="gp-tk-section">
+              <h3 class="gp-tk-section-title">User Photometry / SED Data</h3>
+              <input id="gp-upload-input" type="file" accept="${TOOLKIT_UPLOAD_WITH_HDF5_ACCEPT}" data-input="upload-file" hidden aria-label="Upload user photometry or spectrum file" />
+              <div style="display:flex;gap:6px;">
+                <button type="button" class="gp-tk-btn" data-action="upload-file" style="flex:1;">Upload CSV / FITS / HDF5</button>
+                <button type="button" class="gp-tk-btn" data-action="clear-upload" hidden>Clear</button>
+              </div>
+              <div class="gp-tk-hint" data-slot="upload-status">No user dataset loaded</div>
+            </div>
           </aside>
 
           <section class="gp-tk-main">
@@ -1070,10 +1104,10 @@ export class GalapyToolkitModal {
 
             <div class="gp-tk-tabs">
               <div class="gp-tk-tablist" role="tablist" aria-label="GalaPy output views">
-                <button type="button" class="gp-tk-tab" role="tab" data-tab="sed" aria-selected="true">Panchromatic SED</button>
-                <button type="button" class="gp-tk-tab" role="tab" data-tab="sfh" aria-selected="false">SFH &amp; Energy Balance</button>
-                <button type="button" class="gp-tk-tab" role="tab" data-tab="photometry" aria-selected="false">Photometry (25 Bands)</button>
-                <button type="button" class="gp-tk-tab" role="tab" data-tab="export" aria-selected="false">Python &amp; BibTeX</button>
+                <button type="button" class="gp-tk-tab" role="tab" tabindex="0" data-tab="sed" aria-selected="true">Panchromatic SED</button>
+                <button type="button" class="gp-tk-tab" role="tab" tabindex="-1" data-tab="sfh" aria-selected="false">SFH &amp; Energy Balance</button>
+                <button type="button" class="gp-tk-tab" role="tab" tabindex="-1" data-tab="photometry" aria-selected="false">Photometry (25 Bands)</button>
+                <button type="button" class="gp-tk-tab" role="tab" tabindex="-1" data-tab="export" aria-selected="false">Python &amp; BibTeX</button>
               </div>
               <div class="gp-tk-header-actions">
                 <button type="button" class="gp-tk-btn" data-action="toggle-sed-mode" data-tooltip="Switch between observed flux density (mJy) and rest-frame luminosity">Observed F&nu; (mJy)</button>
@@ -1101,10 +1135,20 @@ export class GalapyToolkitModal {
     const closeBtn = this.backdrop.querySelector<HTMLButtonElement>('[data-action="close"]');
     closeBtn?.addEventListener('click', () => this.close());
 
+    const installBtn = this.backdrop.querySelector<HTMLButtonElement>('[data-action="install-env"]');
+    installBtn?.addEventListener('click', () => {
+      void this.installGalapyBackend();
+    });
+
     const runUpstreamBtn = this.backdrop.querySelector<HTMLButtonElement>('[data-action="run-upstream"]');
     runUpstreamBtn?.addEventListener('click', () => {
+      void this.runUpstreamModel();
+    });
+
+    const sedLabBtn = this.backdrop.querySelector<HTMLButtonElement>('[data-action="sed-lab"]');
+    sedLabBtn?.addEventListener('click', () => {
       if (!this.options.onRunUpstream) return;
-      const pts = (this.result?.photometry ?? [])
+      const pts = this.uploadedPoints ?? (this.result?.photometry ?? [])
         .filter((p) => p.fnu_mjy > 0)
         .map((p) => ({
           label: p.band,
@@ -1114,6 +1158,23 @@ export class GalapyToolkitModal {
         }));
       this.close();
       this.options.onRunUpstream({ redshift: this.req.redshift, points: pts });
+    });
+
+    const uploadInput = this.backdrop.querySelector<HTMLInputElement>('[data-input="upload-file"]');
+    this.backdrop.querySelector<HTMLButtonElement>('[data-action="upload-file"]')?.addEventListener('click', () => {
+      if (!uploadInput) return;
+      uploadInput.value = '';
+      uploadInput.click();
+    });
+    uploadInput?.addEventListener('change', () => {
+      const file = uploadInput.files?.[0];
+      if (file) void this.handleFileUpload(file);
+    });
+    this.backdrop.querySelector<HTMLButtonElement>('[data-action="clear-upload"]')?.addEventListener('click', () => {
+      this.uploadedDataset = null;
+      this.uploadedPoints = null;
+      this.syncUploadUi();
+      this.renderActivePanel();
     });
 
     const popOutBtn = this.backdrop.querySelector<HTMLButtonElement>('[data-action="popout"]');
@@ -1153,9 +1214,7 @@ export class GalapyToolkitModal {
         const nextTab = btn.dataset.tab as ActiveTab;
         if (!nextTab || nextTab === this.activeTab) return;
         this.activeTab = nextTab;
-        this.backdrop.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((b) => {
-          b.setAttribute('aria-selected', String(b.dataset.tab === nextTab));
-        });
+        syncRovingTablistState(Array.from(this.backdrop.querySelectorAll<HTMLButtonElement>('[data-tab]')), (b) => b.dataset.tab === nextTab);
         this.renderActivePanel();
       });
     });
@@ -1361,9 +1420,9 @@ export class GalapyToolkitModal {
       this._bindRovingTablists();
   }
 
-  public close(): void {
+  public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.isOpen) return;
     this.isOpen = false;
     this.backdrop.classList.remove('open');
@@ -1383,6 +1442,145 @@ export class GalapyToolkitModal {
     this.backdrop.remove();
   }
 
+  private currentProvenance() {
+    return formatEngineProvenance({
+      toolkitName: 'GalaPy',
+      packageLabel: 'galapy',
+      envGroup: null,
+      activeMode: this.activeEngineMode,
+      upstreamInstalled: Boolean(this.bridgeStatus?.python_galapy_available),
+      upstreamVersion: this.upstreamResult?.engine_version ?? this.bridgeStatus?.python_galapy_version ?? null,
+    });
+  }
+
+  private renderEngineBadge(): void {
+    const prov = this.currentProvenance();
+    const badge = this.backdrop.querySelector<HTMLElement>('[data-slot="engine-badge"]');
+    if (badge) {
+      badge.textContent = prov.badgeText;
+      if (badge.dataset) badge.dataset.tooltip = prov.tooltip;
+    }
+    const installBtn = this.backdrop.querySelector<HTMLButtonElement>('[data-action="install-env"]');
+    if (installBtn) {
+      installBtn.hidden = !prov.installVisible;
+      installBtn.textContent = prov.installLabel;
+      installBtn.disabled = this.installBusy;
+    }
+    const upstreamBtn = this.backdrop.querySelector<HTMLButtonElement>('[data-action="run-upstream"]');
+    if (upstreamBtn) {
+      upstreamBtn.hidden = !prov.upstreamInstalled;
+    }
+  }
+
+  private syncUploadUi(): void {
+    const st = this.backdrop.querySelector<HTMLElement>('[data-slot="upload-status"]');
+    const clr = this.backdrop.querySelector<HTMLButtonElement>('[data-action="clear-upload"]');
+    if (st) {
+      if (this.uploadedDataset) {
+        const ptInfo = this.uploadedPoints ? ` (${this.uploadedPoints.length} SED pts mapped)` : '';
+        st.textContent = `${this.uploadedDataset.summary}${ptInfo}`;
+      } else {
+        st.textContent = 'No user dataset loaded';
+      }
+    }
+    if (clr) clr.hidden = !this.uploadedDataset;
+  }
+
+  private async handleFileUpload(file: File): Promise<void> {
+    const statusEl = this.backdrop.querySelector<HTMLElement>('[data-slot="status-text"]');
+    try {
+      const ds = await parseUploadedToolkitFile(file);
+      this.uploadedDataset = ds;
+      this.uploadedPoints = extractPhotometryPointsFromDataset(ds);
+      this.syncUploadUi();
+      if (statusEl) statusEl.textContent = `Loaded ${ds.summary}`;
+      this.renderActivePanel();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.showErrorBanner(`Upload failed: ${msg}`);
+    }
+  }
+
+  private async installGalapyBackend(): Promise<void> {
+    if (this.installBusy) return;
+    this.installBusy = true;
+    this.renderEngineBadge();
+    const statusEl = this.backdrop.querySelector<HTMLElement>('[data-slot="status-text"]');
+    const res = await triggerToolkitEnvInstall({
+      envGroup: null,
+      backendId: 'galapy',
+      onProgress: (txt) => {
+        if (statusEl) statusEl.textContent = `Installing galapy-fit: ${txt.slice(0, 64)}`;
+      },
+    });
+    this.installBusy = false;
+    if (res.ok) {
+      if (statusEl) statusEl.textContent = 'Installed galapy-fit. Re-probing GalaPy bridge...';
+      await this.fetchStatus();
+    } else {
+      this.showErrorBanner(`Install failed: ${res.error ?? 'Unknown error'}`);
+      this.renderEngineBadge();
+    }
+  }
+
+  private async runUpstreamModel(): Promise<void> {
+    const statusEl = this.backdrop.querySelector<HTMLElement>('[data-slot="status-text"]');
+    const pts =
+      this.uploadedPoints ??
+      (this.result?.photometry ?? [])
+        .filter((p) => p.fnu_mjy > 0)
+        .map((p) => ({
+          label: p.band,
+          wave_um: p.lambda_eff_um,
+          flux_ujy: p.fnu_mjy * 1e3,
+          err_ujy: Math.max(p.fnu_mjy * 1e3 * 0.08, 1e-4),
+        }));
+    if (pts.length === 0) {
+      if (statusEl) statusEl.textContent = 'Run preview or upload photometry before running upstream GalaPy.';
+      return;
+    }
+    if (statusEl) statusEl.textContent = 'Running real upstream GalaPy Python engine...';
+    const zLo = Math.max(0.01, Number((this.req.redshift - 0.5).toFixed(2)));
+    const zHi = Number((this.req.redshift + 0.5).toFixed(2));
+    const sfhModel =
+      this.req.sfh_kind === 'in_situ'
+        ? 'in_situ'
+        : this.req.sfh_kind === 'delayed_exponential'
+          ? 'delayed'
+          : 'exponential';
+    const res = await runUpstreamSedEngine({
+      engine: 'galapy',
+      sampler: 'auto',
+      dataKind: 'photometry',
+      points: pts,
+      priors: {
+        z: [zLo, zHi],
+        log_mstar: [7.0, 12.5],
+        av_mag: [0.0, 4.0],
+        log_age_gyr: [-1.5, 1.1],
+        log_z_zsun: [-2.0, 0.4],
+      },
+      sfhModel,
+      dustLaw: 'cf00',
+    });
+    if (res.ok && res.engine_mode === 'upstream') {
+      this.upstreamResult = res;
+      this.activeEngineMode = 'upstream';
+      this.renderEngineBadge();
+      const bf = res.best_fit;
+      if (statusEl) {
+        statusEl.textContent = `Upstream GalaPy v${res.engine_version ?? ''} (${res.sampler_used}): z=${bf?.z.toFixed(3) ?? '--'}, chi2=${res.chi2.toFixed(2)}`;
+      }
+      this.renderActivePanel();
+    } else {
+      this.activeEngineMode = 'analytical_preview';
+      this.renderEngineBadge();
+      if (statusEl) {
+        statusEl.textContent = res.fallback_reason ?? res.error ?? 'Upstream GalaPy unavailable; Analytical Preview active';
+      }
+    }
+  }
+
   private async fetchStatus(): Promise<void> {
     this.statusController?.abort();
     const controller = new AbortController();
@@ -1390,25 +1588,23 @@ export class GalapyToolkitModal {
     const gen = ++this.statusRequestGen;
 
     try {
-      const resp = await fetch(`${API_BASE}/api/toolkits/galapy/status`, {
-        signal: controller.signal,
-      });
+      const [resp, sedPkg] = await Promise.all([
+        fetch(`${API_BASE}/api/toolkits/galapy/status`, {
+          signal: controller.signal,
+        }),
+        probeUpstreamSedPackage('galapy', { signal: controller.signal }),
+      ]);
       if (!resp.ok || gen !== this.statusRequestGen) return;
       const data = (await resp.json()) as GalapyBridgeStatus;
       if (gen !== this.statusRequestGen) return;
-
-      const badge = this.backdrop.querySelector<HTMLElement>('[data-slot="engine-badge"]');
-      if (badge) {
-        if (data.python_galapy_available) {
-          setDetectedOnlyBadge(badge, `galapy ${data.python_galapy_version ?? ''}`);
-        } else {
-          badge.textContent = 'Native Rust Preview';
-          badge.dataset.tooltip =
-            'Built-in analytical Rust SED preview; Run does not execute Python galapy';
-        }
+      if (sedPkg?.installed) {
+        data.python_galapy_available = true;
+        data.python_galapy_version = sedPkg.version ?? data.python_galapy_version;
       }
+      this.bridgeStatus = data;
+      this.renderEngineBadge();
       const bridgeEl = this.backdrop.querySelector<HTMLElement>('[data-slot="bridge-text"]');
-      if (bridgeEl) {
+      if (bridgeEl && data.probe_notes) {
         bridgeEl.textContent = data.probe_notes;
       }
     } catch {
@@ -1441,6 +1637,8 @@ export class GalapyToolkitModal {
       if (gen !== this.runRequestGen) return;
       this.clearErrorBanner();
       this.result = payload;
+      this.activeEngineMode = 'analytical_preview';
+      this.renderEngineBadge();
       this.renderKpis();
       this.renderActivePanel();
       if (statusEl) {
@@ -1485,7 +1683,7 @@ export class GalapyToolkitModal {
     if (!panel || !this.result) return;
 
     if (this.activeTab === 'sed') {
-      panel.innerHTML = `<div class="gp-tk-canvas-box"><canvas class="gp-tk-canvas" data-canvas="sed"></canvas></div>`;
+      panel.innerHTML = `<div class="gp-tk-canvas-box"><canvas role="img" class="gp-tk-canvas" data-canvas="sed" aria-label="Galapy SED plot"></canvas></div>`;
       const canvas = panel.querySelector<HTMLCanvasElement>('[data-canvas="sed"]');
       const box = panel.querySelector<HTMLElement>('.gp-tk-canvas-box');
       if (canvas && box) {
@@ -1516,7 +1714,7 @@ export class GalapyToolkitModal {
             <span class="gp-tk-subtitle">T_BC,eff = ${escapeHtml(fmtGalapyFinite(s.t_dust_bc_eff_k, 1))} K | T_ISM,eff = ${escapeHtml(fmtGalapyFinite(s.t_dust_ism_eff_k, 1))} K | MW Age = ${escapeHtml(fmtGalapyFinite(s.mass_weighted_age_gyr, 2))} Gyr</span>
           </div>
         </div>
-        <div class="gp-tk-canvas-box"><canvas class="gp-tk-canvas" data-canvas="sfh"></canvas></div>
+        <div class="gp-tk-canvas-box"><canvas role="img" class="gp-tk-canvas" data-canvas="sfh" aria-label="Galapy star formation history plot"></canvas></div>
       `;
       const canvas = panel.querySelector<HTMLCanvasElement>('[data-canvas="sfh"]');
       const box = panel.querySelector<HTMLElement>('.gp-tk-canvas-box');
@@ -1758,6 +1956,17 @@ export class GalapyToolkitModal {
         ctx.arc(toX(lx), toY(ly), 3.3, 0, Math.PI * 2);
         ctx.fill();
       }
+      if (this.uploadedPoints && this.uploadedPoints.length > 0) {
+        ctx.fillStyle = isLight ? '#059669' : '#34d399';
+        for (const up of this.uploadedPoints) {
+          const fMjy = up.flux_ujy * 1e-3;
+          if (fMjy <= 0) continue;
+          const lx = Math.log10(up.wave_um);
+          const ly = Math.log10(fMjy);
+          if (lx < xMin || lx > xMax || ly < yMin || ly > yMax) continue;
+          ctx.fillRect(toX(lx) - 3, toY(ly) - 3, 6, 6);
+        }
+      }
     }
 
     // Axes border
@@ -1873,20 +2082,41 @@ export class GalapyToolkitModal {
 
   private exportCsv(): void {
     if (!this.result) return;
-    const header = 'band,facility,regime,lambda_eff_um,fnu_mjy,ab_mag,dominant_component';
-    const lines = this.result.photometry.map((b) =>
-      [b.band, b.facility, b.regime, b.lambda_eff_um, b.fnu_mjy, b.ab_mag, b.dominant_component].join(','),
+    exportToolkitCsv(
+      `galapy_${this.result.preset_id}_photometry.csv`,
+      ['band', 'facility', 'regime', 'lambda_eff_um', 'fnu_mjy', 'ab_mag', 'dominant_component'],
+      this.result.photometry.map((b) => [
+        b.band,
+        b.facility,
+        b.regime,
+        b.lambda_eff_um,
+        b.fnu_mjy,
+        b.ab_mag,
+        b.dominant_component,
+      ]),
     );
-    const blob = new Blob([[header, ...lines].join('\n')], { type: 'text/csv;charset=utf-8' });
-    triggerBlobDownload(blob, `galapy_${this.result.preset_id}_photometry.csv`);
   }
 
   private exportJson(): void {
     if (!this.result) return;
-    const blob = new Blob([JSON.stringify(this.result, null, 2)], {
-      type: 'application/json;charset=utf-8',
-    });
-    triggerBlobDownload(blob, `galapy_${this.result.preset_id}_sed.json`);
+    const prov = this.currentProvenance();
+    exportToolkitJson(
+      `galapy_${this.result.preset_id}_sed.json`,
+      {
+        toolkit: 'galapy',
+        engine_mode: prov.mode,
+        engine_label: prov.badgeText,
+        env_group: null,
+        upstream_version: this.upstreamResult?.engine_version ?? this.bridgeStatus?.python_galapy_version ?? null,
+        uploaded_file: this.uploadedDataset?.filename ?? null,
+        uploaded_rows: this.uploadedDataset?.rowCount ?? 0,
+      },
+      this.req,
+      {
+        analytical_preview: this.result,
+        upstream: this.upstreamResult,
+      },
+    );
   }
 
   private exportPython(): void {

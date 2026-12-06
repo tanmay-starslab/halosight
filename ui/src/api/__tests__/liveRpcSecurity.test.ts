@@ -1,13 +1,16 @@
 import assert from 'node:assert/strict';
 import { afterEach, describe, it } from 'node:test';
-import { resolveLiveWsUrl } from '../liveRpc';
+import { initLiveRpcSync, LiveRpcClient, liveRpcClient, resolveLiveWsUrl } from '../liveRpc';
+import { configureEmbeddedServer, getDesktopBackendError, initDesktopBackend } from '../client';
 import { store } from '../../state/store';
 import { buildWorkflowShareUrl } from '../../state/workflowEngine';
 
 const originalWindow = (globalThis as Record<string, unknown>).window;
 const originalDocument = (globalThis as Record<string, unknown>).document;
+const originalWebSocket = (globalThis as Record<string, unknown>).WebSocket;
 
 afterEach(() => {
+  configureEmbeddedServer('', '');
   if (originalWindow === undefined) {
     delete (globalThis as Record<string, unknown>).window;
   } else {
@@ -17,6 +20,11 @@ afterEach(() => {
     delete (globalThis as Record<string, unknown>).document;
   } else {
     (globalThis as Record<string, unknown>).document = originalDocument;
+  }
+  if (originalWebSocket === undefined) {
+    delete (globalThis as Record<string, unknown>).WebSocket;
+  } else {
+    (globalThis as Record<string, unknown>).WebSocket = originalWebSocket;
   }
 });
 
@@ -101,5 +109,279 @@ describe('live_token and OAuth code URL scrubbing', () => {
     assert.equal(parsed.searchParams.get('workflow'), 'precision-cosmology-triad');
     assert.equal(parsed.searchParams.get('step'), '3');
     assert.equal(parsed.searchParams.get('mode'), 'research');
+  });
+
+  it('LiveRpcClient picks up rotated desktop token on reconnect instead of pinning stale token', () => {
+    const scheduled: Array<() => void> = [];
+    const openedUrls: string[] = [];
+    const removedKeys: string[] = [];
+    const dispatchedEvents: string[] = [];
+    let currentTimerId = 1;
+
+    const mockWindow = {
+      location: {
+        href: 'tauri://localhost/',
+        protocol: 'tauri:',
+        host: 'localhost',
+        origin: 'tauri://localhost',
+        pathname: '/',
+        search: '',
+        hash: '',
+      },
+      localStorage: {
+        getItem: (k: string) => (k === 'cgs_live_token' ? 'stale-storage-tok' : null),
+        setItem: () => undefined,
+        removeItem: (k: string) => {
+          removedKeys.push(k);
+        },
+      },
+      setTimeout: (fn: () => void) => {
+        scheduled.push(fn);
+        return currentTimerId++;
+      },
+      clearTimeout: () => undefined,
+      dispatchEvent: (ev: Event) => {
+        dispatchedEvents.push(ev.type);
+        return true;
+      },
+    };
+    (globalThis as Record<string, unknown>).window = mockWindow;
+
+    class MockWebSocket {
+      static CONNECTING = 0;
+      static OPEN = 1;
+      static CLOSING = 2;
+      static CLOSED = 3;
+      readyState = MockWebSocket.CONNECTING;
+      listeners = new Map<string, Array<(ev: unknown) => void>>();
+      constructor(public url: string) {
+        openedUrls.push(url);
+      }
+      addEventListener(type: string, cb: (ev: unknown) => void) {
+        const list = this.listeners.get(type) ?? [];
+        list.push(cb);
+        this.listeners.set(type, list);
+      }
+      emit(type: string, ev: unknown = {}) {
+        for (const cb of this.listeners.get(type) ?? []) cb(ev);
+      }
+      close() {
+        this.readyState = MockWebSocket.CLOSED;
+      }
+      send() {}
+    }
+
+    const instances: MockWebSocket[] = [];
+    class TrackedMockWebSocket extends MockWebSocket {
+      constructor(url: string) {
+        super(url);
+        instances.push(this);
+      }
+    }
+    (globalThis as Record<string, unknown>).WebSocket = TrackedMockWebSocket;
+
+    configureEmbeddedServer('http://127.0.0.1:51877', 'tok-v1');
+    const client = new LiveRpcClient();
+    client.connect('tok-v1');
+    assert.equal(openedUrls[0], 'ws://127.0.0.1:51877/ws/live?token=tok-v1');
+
+    // Simulate desktop token rotation + 401 close before open
+    configureEmbeddedServer('http://127.0.0.1:51877', 'tok-v2');
+    instances[0].emit('close');
+    assert.ok(removedKeys.includes('cgs_live_token'));
+    assert.equal(scheduled.length, 1);
+
+    // Reconnect attempt must use rotated tok-v2, not pinned tok-v1
+    scheduled.shift()!();
+    assert.equal(openedUrls[1], 'ws://127.0.0.1:51877/ws/live?token=tok-v2');
+
+    // Repeated handshake failures must cap out and stop scheduling infinite retries
+    for (let i = 1; i < 6; i++) {
+      instances[instances.length - 1].emit('close');
+      if (scheduled.length > 0) {
+        scheduled.shift()!();
+      }
+    }
+    assert.equal(scheduled.length, 0, 'reconnect loop must stop after consecutive handshake failures');
+    assert.ok(dispatchedEvents.includes('cgs:live-auth-failed'));
+    client.disconnect();
+  });
+
+  it('skips WebSocket connection and ws://localhost fallback when desktop backend startup fails', async () => {
+    let wsOpened = 0;
+    let reconnectsScheduled = 0;
+
+    (globalThis as Record<string, unknown>).window = {
+      location: {
+        href: 'tauri://localhost/',
+        protocol: 'tauri:',
+        hostname: 'localhost',
+        host: 'localhost',
+        origin: 'tauri://localhost',
+        pathname: '/',
+        search: '',
+        hash: '',
+      },
+      localStorage: { getItem: () => null },
+      setTimeout: () => {
+        reconnectsScheduled += 1;
+        return 1;
+      },
+      clearTimeout: () => undefined,
+      __TAURI__: {
+        core: {
+          invoke: async () => {
+            throw new Error('failed to bind embedded server on 127.0.0.1:0');
+          },
+        },
+      },
+    };
+    (globalThis as Record<string, unknown>).WebSocket = class {
+      constructor() {
+        wsOpened += 1;
+      }
+    };
+
+    const cfg = await initDesktopBackend();
+    assert.equal(cfg, null);
+    assert.ok(getDesktopBackendError());
+    assert.equal(resolveLiveWsUrl(), '');
+
+    const client = new LiveRpcClient();
+    client.connect();
+    const stopSync = initLiveRpcSync();
+    stopSync();
+    assert.equal(wsOpened, 0, 'failed desktop backend must not open ws://localhost/ws/live');
+    assert.equal(reconnectsScheduled, 0, 'failed desktop backend must not schedule WS reconnects');
+  });
+
+  it('suppresses sync_ui_state echo while applying server-pushed field updates', () => {
+    const sentPayloads: Array<Record<string, unknown>> = [];
+    const prevState = store.get();
+    const prevScale = prevState.activeScale;
+    const prevObject = prevState.activeObject;
+    const prevField = prevState.activeField;
+
+    const mockWindow = {
+      location: {
+        href: 'tauri://localhost/',
+        protocol: 'tauri:',
+        host: 'localhost',
+        origin: 'tauri://localhost',
+        pathname: '/',
+        search: '',
+        hash: '',
+      },
+      localStorage: { getItem: () => null, setItem: () => undefined, removeItem: () => undefined },
+      setTimeout: () => 1,
+      clearTimeout: () => undefined,
+      dispatchEvent: () => true,
+    };
+    (globalThis as Record<string, unknown>).window = mockWindow;
+    (globalThis as Record<string, unknown>).document = {
+      querySelector: () => null,
+      documentElement: {
+        classList: { add: () => undefined, remove: () => undefined },
+        setAttribute: () => undefined,
+        dataset: {},
+      },
+    };
+
+    const sockets: Array<{
+      readyState: number;
+      emit: (type: string, ev?: unknown) => void;
+    }> = [];
+    class MockWebSocket {
+      static CONNECTING = 0;
+      static OPEN = 1;
+      static CLOSING = 2;
+      static CLOSED = 3;
+      readyState = MockWebSocket.CONNECTING;
+      listeners = new Map<string, Array<(ev: unknown) => void>>();
+      constructor() {
+        sockets.push(this);
+      }
+      addEventListener(type: string, cb: (ev: unknown) => void) {
+        const list = this.listeners.get(type) ?? [];
+        list.push(cb);
+        this.listeners.set(type, list);
+      }
+      emit(type: string, ev: unknown = {}) {
+        for (const cb of this.listeners.get(type) ?? []) cb(ev);
+      }
+      send(raw: string) {
+        sentPayloads.push(JSON.parse(raw) as Record<string, unknown>);
+      }
+      close() {
+        this.readyState = MockWebSocket.CLOSED;
+      }
+    }
+    (globalThis as Record<string, unknown>).WebSocket = MockWebSocket;
+
+    configureEmbeddedServer('http://127.0.0.1:51888', 'tok-echo');
+    const stop = initLiveRpcSync('tok-echo');
+    try {
+      const sock = sockets[0];
+      sock.readyState = MockWebSocket.OPEN;
+      sock.emit('open');
+      // Clear initial handshake sync_ui_state push
+      sentPayloads.length = 0;
+
+      const remoteScale = prevScale === 'CGM' ? 'ICM' : 'CGM';
+      const remoteField = prevField === 'T' ? 'Z' : 'T';
+      sock.emit('message', {
+        data: JSON.stringify({
+          jsonrpc: '2.0',
+          method: 'state_updated',
+          params: {
+            change: 'field',
+            state: {
+              sequence: 2,
+              scale: remoteScale,
+              halo: prevObject.id,
+              object_id: prevObject.id,
+              field: remoteField,
+              projection: 'perspective',
+              camera: {
+                projection: 'perspective',
+                fov: 45,
+                azimuth: 0,
+                elevation: 0,
+                distance: 1,
+                start_dist: 0,
+                dist_max: 1,
+              },
+              depth_bounds: { start_dist: 0, dist_max: 1 },
+              capabilities: {
+                projection_bounds_supported: true,
+                roi_bundle_supported: true,
+                ions_supported: 0,
+                auth_enabled: true,
+                protocol: '2.0',
+                engine: 'rust',
+                version: '0.8.2',
+              },
+              connected_clients: 1,
+            },
+          },
+        }),
+      });
+
+      assert.equal(store.get().activeScale, remoteScale);
+      assert.equal(store.get().activeField, remoteField);
+      assert.equal(sentPayloads.length, 0, 'server-pushed field update must not echo sync_ui_state');
+
+      // Local user change still pushes sync_ui_state
+      const localField = remoteField === 'T' ? 'nH' : 'T';
+      store.patch({ activeField: localField });
+      assert.equal(sentPayloads.length, 1);
+      assert.equal(sentPayloads[0].method, 'sync_ui_state');
+      assert.equal((sentPayloads[0].params as Record<string, unknown>).field, localField);
+    } finally {
+      stop();
+      liveRpcClient.disconnect();
+      store.patch({ activeScale: prevScale, activeField: prevField });
+      store.selectObject(prevObject);
+    }
   });
 });

@@ -23,6 +23,7 @@ import {
   type WindowSyncState,
 } from '../FloatingWindowManager';
 import { store } from '../../state/store';
+import { workspaceRouter } from '../../state/workspaceRouter';
 
 const src = (rel: string) => readFileSync(resolve(process.cwd(), 'src', rel), 'utf8');
 
@@ -347,7 +348,7 @@ function installFakeDom(viewport: ViewportBounds = { width: 1440, height: 900 })
   const fakeWin = {
     innerWidth: viewport.width,
     innerHeight: viewport.height,
-    location: { href: 'http://localhost:5173/' },
+    location: { href: 'http://localhost:5173/', search: '' },
     addEventListener: (type: string, fn: (ev: unknown) => void) => {
       const arr = winListeners.get(type) ?? [];
       arr.push(fn);
@@ -808,21 +809,372 @@ describe('FloatingWindowManager interactive lifecycle, stacking, dock, sync, and
     companion.dispose();
   });
 
-  it('builds valid pop-out URLs for toolkit and generic floating windows', () => {
+  it('builds valid pop-out URLs and strips sensitive/stale query params for toolkit and generic windows', () => {
+    const dirtyBase =
+      'http://localhost:5173/?live_token=secret&code=abc&token=tok1&lab=voigt-lab&preset=p1&workflow=w1&step=2&workspace=fits&ws=studio&tab=cgm&popout=1&window=old&toolkit=pyneb&tk=vpfit&keep=yes';
+    const strippedKeys = [
+      'live_token',
+      'code',
+      'token',
+      'lab',
+      'preset',
+      'workflow',
+      'step',
+      'workspace',
+      'ws',
+      'tab',
+      'popout',
+      'window',
+      'toolkit',
+      'tk',
+    ];
+
     const tkUrl = buildPopOutUrl(
       { windowId: 'toolkit-cloudy', toolkitId: 'cloudy', syncState: { objectId: 'tng50-0', theme: 'dark' } },
-      'http://localhost:5173/?workspace=cgm',
+      dirtyBase,
     );
-    assert.ok(tkUrl.includes('toolkit=cloudy'));
-    assert.ok(tkUrl.includes('theme=dark'));
-    assert.ok(tkUrl.includes('obj=tng50-0'));
+    const tkParsed = new URL(tkUrl);
+    assert.equal(tkParsed.searchParams.get('toolkit'), 'cloudy');
+    assert.equal(tkParsed.searchParams.get('theme'), 'dark');
+    assert.equal(tkParsed.searchParams.get('obj'), 'tng50-0');
+    assert.equal(tkParsed.searchParams.get('keep'), 'yes');
+    for (const key of strippedKeys) {
+      if (key === 'toolkit') continue;
+      assert.equal(tkParsed.searchParams.get(key), null, `toolkit pop-out URL must strip ${key}`);
+    }
 
     const genericUrl = buildPopOutUrl(
       { windowId: 'custom-1' },
-      'http://localhost:5173/',
+      dirtyBase,
     );
-    assert.ok(genericUrl.includes('popout=1'));
-    assert.ok(genericUrl.includes('window=custom-1'));
+    const genericParsed = new URL(genericUrl);
+    assert.equal(genericParsed.searchParams.get('popout'), '1');
+    assert.equal(genericParsed.searchParams.get('window'), 'custom-1');
+    assert.equal(genericParsed.searchParams.get('keep'), 'yes');
+    for (const key of strippedKeys) {
+      if (key === 'popout' || key === 'window') continue;
+      assert.equal(genericParsed.searchParams.get(key), null, `generic pop-out URL must strip ${key}`);
+    }
+  });
+
+  it('detects blocked pop-ups cleanly without closing floating window or setting poppedOut=true', () => {
+    const events: Array<{ id: string; popup: Window | null; opened?: boolean }> = [];
+    const blockedMgr = new FloatingWindowManager({
+      broadcastChannelFactory: bus.create,
+      windowOpener: () => null,
+      syncStore: false,
+    });
+    const handle = blockedMgr.openWindow({
+      id: 'blocked-pop',
+      title: 'Blocked Popout',
+      toolkitId: 'cloudy',
+      onPopOut: (id, popup, opened) => events.push({ id, popup, opened }),
+    });
+
+    const ret = blockedMgr.popOutWindow(handle.id, { closeFloatingOnSuccess: true });
+    assert.equal(ret, null);
+    assert.ok(blockedMgr.getWindow('blocked-pop') !== null, 'blocked popup must leave floating window open');
+    assert.equal(handle.getSnapshot()?.poppedOut, false, 'blocked popup must keep poppedOut=false');
+    assert.deepEqual(events, [{ id: 'blocked-pop', popup: null, opened: false }]);
+    blockedMgr.dispose();
+  });
+
+  it('defers un-maximizing until drag threshold so dblclick on maximized titlebar restores geometry', () => {
+    const h = mgr.openWindow({
+      id: 'dblclick-max',
+      title: 'DblClick Maximize',
+      x: 160,
+      y: 120,
+      width: 480,
+      height: 340,
+    });
+    const titlebar = (h.el as unknown as FakeElement).querySelector('.cgs-fw-titlebar')!;
+
+    assert.equal(h.toggleMaximize(), true);
+    assert.equal(h.getSnapshot()!.maximized, true);
+
+    // Single click (pointerdown -> pointerup without >=4px drag) must keep window maximized
+    titlebar.dispatch('pointerdown', { button: 0, clientX: 240, clientY: 60 });
+    dom.win.dispatch('pointermove', { clientX: 242, clientY: 61 });
+    dom.win.dispatch('pointerup', {});
+    assert.equal(h.getSnapshot()!.maximized, true, 'tiny jitter below drag threshold must not un-maximize');
+
+    // Double-click sequence (pointerdown/pointerup x2 + dblclick) restores exact pre-maximize rect
+    titlebar.dispatch('pointerdown', { button: 0, clientX: 240, clientY: 60 });
+    dom.win.dispatch('pointerup', {});
+    titlebar.dispatch('pointerdown', { button: 0, clientX: 240, clientY: 60 });
+    dom.win.dispatch('pointerup', {});
+    titlebar.dispatch('dblclick', { button: 0, clientX: 240, clientY: 60 });
+
+    const restored = h.getSnapshot()!;
+    assert.equal(restored.maximized, false, 'dblclick on maximized titlebar must restore window');
+    assert.deepEqual(restored.rect, { x: 160, y: 120, width: 480, height: 340 });
+
+    // Dragging >=4px from maximized state un-maximizes smoothly and moves window
+    assert.equal(h.toggleMaximize(), true);
+    titlebar.dispatch('pointerdown', { button: 0, clientX: 300, clientY: 60 });
+    dom.win.dispatch('pointermove', { clientX: 320, clientY: 95 });
+    dom.win.dispatch('pointerup', {});
+    const afterDrag = h.getSnapshot()!;
+    assert.equal(afterDrag.maximized, false);
+    assert.equal(afterDrag.rect.width, 480);
+    assert.equal(afterDrag.rect.height, 340);
+    assert.ok(afterDrag.rect.y > 48);
+  });
+
+  it('clamps non-maximized windows and recomputes maximized windows on viewport resize', () => {
+    let vp: ViewportBounds = { width: 1280, height: 800, topInset: 48, bottomInset: 56, sideInset: 12 };
+    const resizeMgr = new FloatingWindowManager({
+      broadcastChannelFactory: bus.create,
+      getViewport: () => vp,
+      syncStore: false,
+    });
+    const norm = resizeMgr.openWindow({
+      id: 'resize-norm',
+      title: 'Normal',
+      x: 700,
+      y: 400,
+      width: 500,
+      height: 360,
+    });
+    const maxWin = resizeMgr.openWindow({
+      id: 'resize-max',
+      title: 'Maximized',
+      x: 100,
+      y: 100,
+      width: 400,
+      height: 300,
+    });
+    maxWin.toggleMaximize();
+
+    vp = { width: 800, height: 600, topInset: 48, bottomInset: 56, sideInset: 12 };
+    dom.win.dispatch('resize');
+
+    const normSnap = norm.getSnapshot()!;
+    assert.ok(normSnap.rect.x + normSnap.rect.width <= 800 - 12, 'normal window clamped horizontally');
+    assert.ok(normSnap.rect.y <= 600 - 56 - 40, 'normal window titlebar stays above bottom dock');
+
+    const maxSnap = maxWin.getSnapshot()!;
+    assert.equal(maxSnap.maximized, true);
+    assert.deepEqual(maxSnap.rect, { x: 12, y: 48, width: 800 - 24, height: 600 - 48 - 56 });
+    resizeMgr.dispose();
+  });
+
+  it('omits pop-out button when no toolkitId/popOutUrl is given and handles popout-closed lifecycle', () => {
+    const genericWin = mgr.openWindow({ id: 'generic-win', title: 'Generic' });
+    assert.equal(
+      (genericWin.el as unknown as FakeElement).querySelector('[data-action="pop-out"]'),
+      null,
+      'non-toolkit windows without popOutUrl must omit the broken pop-out button',
+    );
+
+    const docsWin = mgr.openWindow({
+      id: 'docs-pop',
+      title: 'Docs',
+      popOutUrl: '/docs/?theme=dark',
+    });
+    assert.ok(
+      (docsWin.el as unknown as FakeElement).querySelector('[data-action="pop-out"]'),
+      'windows with popOutUrl must retain pop-out button',
+    );
+
+    const fakePopup = { closed: false };
+    const hostMgr = new FloatingWindowManager({
+      broadcastChannelFactory: bus.create,
+      windowOpener: () => fakePopup as unknown as Window,
+      syncStore: false,
+    });
+    const companionMgr = new FloatingWindowManager({
+      broadcastChannelFactory: bus.create,
+      syncStore: false,
+    });
+    hostMgr.startSync();
+    companionMgr.startSync();
+
+    const tkWin = hostMgr.openWindow({
+      id: 'toolkit-cloudy',
+      title: 'CLOUDY',
+      toolkitId: 'cloudy',
+    });
+    assert.ok(
+      (tkWin.el as unknown as FakeElement).querySelector('[data-action="pop-out"]'),
+      'toolkit windows must retain pop-out button',
+    );
+
+    hostMgr.popOutWindow(tkWin.id);
+    assert.equal(tkWin.getSnapshot()!.poppedOut, true);
+
+    // Popout emits 'popout-closed' on pagehide when running ?toolkit=cloudy
+    dom.win.location.search = '?toolkit=cloudy';
+    companionMgr.stopSync();
+    companionMgr.startSync();
+    dom.win.dispatch('pagehide');
+    assert.equal(tkWin.getSnapshot()!.poppedOut, false, 'popout-closed message must reset poppedOut to false');
+
+    // Also clears poppedOut when popupRef.closed becomes true (non-noopener case)
+    hostMgr.popOutWindow(tkWin.id);
+    assert.equal(tkWin.getSnapshot()!.poppedOut, true);
+    fakePopup.closed = true;
+    assert.equal(tkWin.getSnapshot()!.poppedOut, false, 'closed popupRef must reset poppedOut to false');
+
+    hostMgr.dispose();
+    companionMgr.dispose();
+  });
+
+  it('sanitizes incoming sightline, applies scale alongside objectId, hydrates full catalog, and prevents cross-channel echo', async () => {
+    const prevState = store.get();
+    const wsSent: unknown[] = [];
+    workspaceRouter.connectChannel(() => ({
+      onmessage: null,
+      postMessage: (msg: unknown) => wsSent.push(msg),
+      close: () => {},
+    }));
+
+    const primary = new FloatingWindowManager({
+      broadcastChannelFactory: bus.create,
+      syncStore: true,
+    });
+    const companion = new FloatingWindowManager({
+      broadcastChannelFactory: bus.create,
+      syncStore: false,
+    });
+    const companionReceived: WindowSyncMessage[] = [];
+    companion.onSyncMessage((_st, msg) => companionReceived.push(msg));
+    primary.startSync();
+    companion.startSync();
+
+    // 1. Reject NaN / Infinity sightline values and clamp out-of-range values
+    const beforeRay = { ...store.get().ray };
+    companion.broadcastSyncState({
+      sightline: { impactB: Number.NaN, azimuthDeg: Number.POSITIVE_INFINITY, inclinationDeg: 60 },
+    });
+    assert.deepEqual(store.get().ray, beforeRay, 'NaN/Infinity sightline must be rejected');
+
+    companion.broadcastSyncState({
+      sightline: { impactB: 9.5, azimuthDeg: -45, inclinationDeg: 250 },
+    });
+    assert.deepEqual(store.get().ray, {
+      impactB: 0.95,
+      azimuthDeg: 315,
+      inclinationDeg: 180,
+    });
+
+    // 2. Apply scale independently alongside objectId + hydrate non-seed catalog object
+    wsSent.length = 0;
+    companion.broadcastSyncState({
+      objectId: 'cgm-510273',
+      scale: 'ICM',
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(store.get().activeObject.id, 'cgm-510273', 'non-seed catalog object must hydrate');
+    assert.equal(store.get().activeScale, 'ICM', 'scale must apply even when objectId differs');
+
+    // 3. No cross-channel echo: incoming halosight-window-sync must not echo to cgs-workspace-sync,
+    // and workspaceRouter remote sync must not echo to halosight-window-sync
+    const echoedStateSyncs = wsSent.filter(
+      (m) => (m as { kind?: string })?.kind === 'state-sync',
+    );
+    assert.equal(echoedStateSyncs.length, 0, 'window sync must not echo via workspaceRouter');
+
+    // 4. Local nativeSnapshot syncs and sanitizes over halosight-window-sync
+    companion.broadcastSyncState({
+      objectId: 'local-hdf5-halo-99',
+      nativeSnapshot: {
+        id: 'local-hdf5-halo-99',
+        name: '  Local\x00 HDF5 Halo 99  ',
+        scale: 'CGM',
+        suite: 'Local HDF5',
+        redshift: 0.42,
+        massLabel: '10^12 Msun',
+        boxSize: 250,
+        unit: 'kpc',
+        cells: 64,
+        hdf5Path: '/data/\x07snap_099.hdf5',
+      },
+    });
+    const hydratedSnap = store.get().nativeSnapshots.find((o) => o.id === 'local-hdf5-halo-99');
+    assert.ok(hydratedSnap, 'local nativeSnapshot must be inserted into store.nativeSnapshots');
+    assert.equal(hydratedSnap.name, 'Local HDF5 Halo 99');
+    assert.equal(hydratedSnap.hdf5Path, '/data/snap_099.hdf5');
+    assert.equal(store.get().activeObject.id, 'local-hdf5-halo-99', 'activeObject must switch to synced local HDF5 snapshot');
+
+    const beforeCount = companionReceived.length;
+    workspaceRouter.runWithRemoteSyncSuppression(() => {
+      store.patch({ theme: store.get().theme === 'dark' ? 'light' : 'dark' });
+    });
+    assert.equal(
+      companionReceived.length,
+      beforeCount,
+      'workspaceRouter remote sync must not echo out on halosight-window-sync',
+    );
+
+    workspaceRouter.disconnectChannel();
+    primary.dispose();
+    companion.dispose();
+    store.selectObject(prevState.activeObject);
+    store.patch({
+      nativeSnapshots: prevState.nativeSnapshots,
+      activeScale: prevState.activeScale,
+      ray: prevState.ray,
+      theme: prevState.theme,
+      colorblindSafe: prevState.colorblindSafe,
+    });
+    store.updateTransfer({ colormap: prevState.transfer.colormap });
+  });
+
+  it('yields Escape to open .menu-dropdown.open and aria-modal="false" drawers before closing floating windows', () => {
+    mgr.openWindow({ id: 'esc-precedence', title: 'Escape Test' });
+
+    // Open TopHeader menu dropdown
+    const menuDd = new FakeElement('div');
+    menuDd.classList.add('menu-dropdown', 'open');
+    dom.body.appendChild(menuDd);
+    const ev1 = dom.doc.dispatch('keydown', { key: 'Escape' });
+    assert.equal(ev1.defaultPrevented, false, 'must not consume Escape while .menu-dropdown.open is visible');
+    assert.equal(mgr.listWindows().length, 1);
+    menuDd.remove();
+
+    // Open aria-modal="false" drawer (AskChatDrawer / TerminalDrawer / NotebookConsoleDrawer)
+    const drawer = new FakeElement('aside');
+    drawer.classList.add('ask-drawer', 'open');
+    drawer.setAttribute('role', 'dialog');
+    drawer.setAttribute('aria-modal', 'false');
+    dom.body.appendChild(drawer);
+    const ev2 = dom.doc.dispatch('keydown', { key: 'Escape' });
+    assert.equal(ev2.defaultPrevented, false, 'must not consume Escape while non-modal drawer is open');
+    assert.equal(mgr.listWindows().length, 1);
+
+    // Hidden aria-modal="false" drawer does not block Escape
+    drawer.hidden = true;
+    const ev3 = dom.doc.dispatch('keydown', { key: 'Escape' });
+    assert.equal(ev3.defaultPrevented, true);
+    assert.equal(mgr.listWindows().length, 0);
+    drawer.remove();
+  });
+
+  it('preserves focus and node identity on dock Tile button across renderDock() updates', () => {
+    const w1 = mgr.openWindow({ id: 'dock-f1', title: 'One' });
+    const w2 = mgr.openWindow({ id: 'dock-f2', title: 'Two' });
+    const dock = dom.doc.querySelector('.cgs-fw-dock')!;
+    const tileBtn = dock.querySelector('[data-action="tile-all-windows"]')!;
+    assert.ok(tileBtn);
+    tileBtn.focus();
+    assert.equal(dom.doc.activeElement, tileBtn);
+
+    tileBtn.dispatch('click');
+    const tileBtnAfter = dock.querySelector('[data-action="tile-all-windows"]')!;
+    assert.equal(tileBtnAfter, tileBtn, 'Tile button DOM node must be reused across renderDock()');
+    assert.equal(dom.doc.activeElement, tileBtn, 'Tile button focus must remain intact');
+
+    // Minimize a non-focused third window while tileBtn is focused -> pill inserted before tileBtn without blurring it
+    const w3 = mgr.openWindow({ id: 'dock-f3', title: 'Three' });
+    tileBtn.focus();
+    w1.minimize();
+    assert.equal(dock.querySelector('[data-action="tile-all-windows"]'), tileBtn);
+    assert.equal(dom.doc.activeElement, tileBtn);
+    w1.close();
+    w2.close();
+    w3.close();
   });
 });
 

@@ -11,6 +11,7 @@ import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist } from '../lib/rovingTablist';
 import { LabView } from './LabView';
+import { Wave3dRealToolsBar } from '../lib/wave3dRealTools';
 type TempDiagId = 'oiii4363_5007' | 'nii5755_6584';
 type DensityDiagId = 'sii6716_6731' | 'oii3729_3726' | 'ariv4711_4740';
 type PynebPresetId = 'orion' | 'izw18' | 'ngc7027' | 'm101_ngc5471';
@@ -524,6 +525,7 @@ export class PynebToolkitModal {
   private activeTab: PynebTabId = 'lab';
   /** Shared lab view running upstream PyNeb on the user's file; built once, kept across tab switches. */
   private labView: LabView | null = null;
+  private realToolsBar: Wave3dRealToolsBar | null = null;
   private req: PynebRequest = { ...PYNEB_PRESETS.orion.req };
   private data: PynebResponse | null = null;
   private engineStatus: PynebExternalEngineStatus | null = null;
@@ -594,6 +596,7 @@ export class PynebToolkitModal {
     if (!this.engineStatus) {
       void this.fetchEngineStatus();
     }
+    void this.realToolsBar?.refreshEnvStatus();
     if (!this.data && !this.loading) {
       void this.runCalculation();
     } else {
@@ -602,9 +605,9 @@ export class PynebToolkitModal {
       this._bindRovingTablists();
   }
 
-  close(_opts?: { silent?: boolean }): void {
+  close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     this.openFlag = false;
     document.removeEventListener('keydown', this.handleKeyDown);
     this.el.classList.remove('open');
@@ -635,6 +638,8 @@ export class PynebToolkitModal {
     this.unsubscribeTheme = undefined;
     this.labView?.destroy();
     this.labView = null;
+    this.realToolsBar?.dispose();
+    this.realToolsBar = null;
     this.el.remove();
   }
 
@@ -646,10 +651,11 @@ export class PynebToolkitModal {
             ${iconSvg('jwst-prism', 18)}
             <h2 style="margin:0;font-size:15px;font-weight:700;">PyNeb Nebular Diagnostics Studio</h2>
             <span style="font-size:11px;color:var(--text-secondary,#94a3b8);">Luridiana et al. 2015</span>
-            <span class="pyneb-engine-badge" data-pyneb-engine-badge aria-live="polite">Engine: Pending</span>
+            <span class="pyneb-engine-badge" data-pyneb-engine-badge aria-live="polite">Analytical Preview</span>
           </div>
           <button type="button" class="modal-close" data-pyneb-close aria-label="Close">&times;</button>
         </div>
+        <div data-pyneb-realtools-slot></div>
         <div class="pyneb-tabbar" data-pyneb-tabbar></div>
         <div class="pyneb-layout">
           <aside class="pyneb-sidebar" data-pyneb-sidebar></aside>
@@ -659,6 +665,108 @@ export class PynebToolkitModal {
     `;
 
     this.el.querySelector('[data-pyneb-close]')?.addEventListener('click', () => this.close());
+    const rtSlot = this.el.querySelector<HTMLElement>('[data-pyneb-realtools-slot]');
+    if (rtSlot) {
+      this.realToolsBar = new Wave3dRealToolsBar({
+        toolkit: 'pyneb',
+        envGroup: 'cgm',
+        upstreamLabel: 'PyNeb',
+        acceptExtensions: ['.csv', '.tsv', '.txt', '.dat', '.ecsv', '.json'],
+        uploadHint: 'Emission-Line Flux CSV / JSON',
+        getParams: () => ({
+          preset: this.req.preset,
+          primary_temp_diag: this.req.primary_temp_diag,
+          primary_density_diag: this.req.primary_density_diag,
+          o3_4363_5007: this.req.ratio_o3_4363_5007,
+          s2_6731_6716: this.req.ratio_s2_6716_6731 > 0 ? 1 / this.req.ratio_s2_6716_6731 : 0.85,
+          ratio_n2_5755_6584: this.req.ratio_n2_5755_6584,
+          ratio_o2_3729_3726: this.req.ratio_o2_3729_3726,
+          ratio_ar4_4711_4740: this.req.ratio_ar4_4711_4740,
+        }),
+        getScriptExport: () =>
+          this.data ? { filename: 'run_pyneb.py', content: this.data.run_pyneb_py } : null,
+        getJsonExport: (_prov, _upload, upstreamResult) => {
+          if (upstreamResult?.result) {
+            return {
+              filename: `pyneb_upstream_${this.req.preset}.json`,
+              data: {
+                upstream_result: upstreamResult.result,
+                analytical_preview: this.data,
+              },
+            };
+          }
+          return this.data
+            ? { filename: `pyneb_${this.req.preset}.json`, data: this.data }
+            : null;
+        },
+        getCsvExport: (_upload, upstreamResult) => {
+          if (upstreamResult?.engine_mode === 'upstream' && upstreamResult.result) {
+            const r = upstreamResult.result;
+            return {
+              filename: `pyneb_upstream_${this.req.preset}.csv`,
+              headers: [
+                'input_source',
+                'temp_diagnostic',
+                'dens_diagnostic',
+                'te_k',
+                'ne_cm3',
+                'emissivity_oiii_5007',
+                'emissivity_oiii_4363',
+                'emissivity_sii_6716',
+                'emissivity_sii_6731',
+              ],
+              rows: [[
+                String(r.input_source ?? 'parameters'),
+                String(r.temp_diagnostic ?? '[OIII] 4363/5007'),
+                String(r.dens_diagnostic ?? '[SII] 6731/6716'),
+                Number(r.te_k ?? 0),
+                Number(r.ne_cm3 ?? 0),
+                Number(r.emissivity_oiii_5007 ?? 0),
+                Number(r.emissivity_oiii_4363 ?? 0),
+                Number(r.emissivity_sii_6716 ?? 0),
+                Number(r.emissivity_sii_6731 ?? 0),
+              ]],
+            };
+          }
+          if (!this.data) return null;
+          return {
+            filename: `pyneb_abundances_${this.req.preset}.csv`,
+            headers: [
+              'ion',
+              'line_label',
+              'flux_over_hb',
+              'te_used_k',
+              'ne_used_cm3',
+              'emissivity_ratio',
+              'abundance_x_over_h',
+              'log12_x_over_h',
+            ],
+            rows: this.data.ionic_abundances.map((row) => [
+              row.ion,
+              row.line_label,
+              row.flux_over_hb,
+              row.te_used_k,
+              row.ne_used_cm3,
+              row.emissivity_ratio,
+              row.abundance_x_over_h,
+              row.log12_x_over_h,
+            ]),
+          };
+        },
+        onStatusChanged: (mode, label) => {
+          const badge = this.el.querySelector<HTMLElement>('[data-pyneb-engine-badge]');
+          if (!badge) return;
+          if (mode === 'upstream') {
+            badge.textContent = label;
+            badge.classList.remove('is-fallback');
+          } else {
+            this.syncEngineBadge();
+          }
+        },
+        onNotify: (msg, sub) => this.onNotify?.(msg, sub),
+      });
+      rtSlot.appendChild(this.realToolsBar.el);
+    }
     this.renderSidebar();
     this.renderMain();
   }
@@ -780,10 +888,21 @@ export class PynebToolkitModal {
 
     host.querySelectorAll('[data-pyneb-num]').forEach((el) => {
       el.addEventListener('change', (e) => {
+        const input = e.target as HTMLInputElement;
         const key = el.getAttribute('data-pyneb-num') as keyof PynebRequest;
-        const parsed = Number.parseFloat((e.target as HTMLInputElement).value);
-        if (Number.isFinite(parsed) && parsed >= 0) {
+        const parsed = Number.parseFloat(input.value);
+        const isRatio = typeof key === 'string' && key.startsWith('ratio_');
+        const valid = Number.isFinite(parsed) && (isRatio ? parsed > 0 : parsed >= 0);
+        if (valid) {
+          input.setCustomValidity?.('');
           (this.req as unknown as Record<string, number>)[key] = parsed;
+        } else {
+          input.setCustomValidity?.(
+            isRatio
+              ? 'Diagnostic line ratio must be a positive number (> 0).'
+              : 'Line flux must be a non-negative number (>= 0).',
+          );
+          input.reportValidity?.();
         }
       });
     });
@@ -793,6 +912,13 @@ export class PynebToolkitModal {
     });
   }
 
+  private syncRunButton(): void {
+    const runBtn = this.el.querySelector<HTMLButtonElement>('[data-pyneb-run]');
+    if (runBtn) {
+      runBtn.textContent = this.loading ? 'Solving...' : 'Solve Diagnostics';
+    }
+  }
+
   private syncEngineBadge(): boolean {
     const badge = this.el.querySelector<HTMLElement>('[data-pyneb-engine-badge]');
     const d = this.data;
@@ -800,6 +926,11 @@ export class PynebToolkitModal {
       d && this.req.engine_mode === 'external_pyneb' && d.engine_used !== 'external_pyneb',
     );
     if (!badge) return fellBack;
+    if (this.realToolsBar?.getEngineMode() === 'upstream') {
+      badge.textContent = 'Upstream (PyNeb)';
+      badge.classList.remove('is-fallback');
+      return fellBack;
+    }
 
     if (d) {
       const label = formatPynebEngineLabel(d.engine_used);
@@ -872,7 +1003,7 @@ export class PynebToolkitModal {
 
       tabBody = `
         <div class="pyneb-canvas-wrap">
-          <canvas class="pyneb-canvas" data-pyneb-canvas></canvas>
+          <canvas role="img" class="pyneb-canvas" data-pyneb-canvas aria-label="Pyneb diagnostic plot"></canvas>
           <div class="pyneb-hover-readout" data-pyneb-hover>Hover plot to inspect (log<sub>10</sub> n<sub>e</sub>, T<sub>e</sub>)</div>
         </div>
         <table class="pyneb-table">
@@ -955,13 +1086,16 @@ export class PynebToolkitModal {
 
     const tabs = `
       <div class="pyneb-tabs" role="tablist">
-        <button type="button" role="tab" aria-selected="${lab ? 'true' : 'false'}" class="pyneb-tab-btn ${lab ? 'active' : ''}" data-pyneb-tab="lab" data-tooltip="Runs PyNeb itself on your line file">Your data</button>
-        <button type="button" role="tab" aria-selected="${this.activeTab === 'diagnostics' ? 'true' : 'false'}" class="pyneb-tab-btn ${this.activeTab === 'diagnostics' ? 'active' : ''}" data-pyneb-tab="diagnostics">T<sub>e</sub> vs n<sub>e</sub> Contours</button>
-        <button type="button" role="tab" aria-selected="${this.activeTab === 'abundances' ? 'true' : 'false'}" class="pyneb-tab-btn ${this.activeTab === 'abundances' ? 'active' : ''}" data-pyneb-tab="abundances">Ionic Abundances</button>
-        <button type="button" role="tab" aria-selected="${this.activeTab === 'script' ? 'true' : 'false'}" class="pyneb-tab-btn ${this.activeTab === 'script' ? 'active' : ''}" data-pyneb-tab="script">run_pyneb.py &amp; BibTeX</button>
+        <button type="button" role="tab" aria-selected="${lab ? 'true' : 'false'}" tabindex="${lab ? '0' : '-1'}" class="pyneb-tab-btn ${lab ? 'active' : ''}" data-pyneb-tab="lab" data-tooltip="Runs PyNeb itself on your line file">Your data</button>
+        <button type="button" role="tab" aria-selected="${this.activeTab === 'diagnostics' ? 'true' : 'false'}" tabindex="${this.activeTab === 'diagnostics' ? '0' : '-1'}" class="pyneb-tab-btn ${this.activeTab === 'diagnostics' ? 'active' : ''}" data-pyneb-tab="diagnostics">T<sub>e</sub> vs n<sub>e</sub> Contours</button>
+        <button type="button" role="tab" aria-selected="${this.activeTab === 'abundances' ? 'true' : 'false'}" tabindex="${this.activeTab === 'abundances' ? '0' : '-1'}" class="pyneb-tab-btn ${this.activeTab === 'abundances' ? 'active' : ''}" data-pyneb-tab="abundances">Ionic Abundances</button>
+        <button type="button" role="tab" aria-selected="${this.activeTab === 'script' ? 'true' : 'false'}" tabindex="${this.activeTab === 'script' ? '0' : '-1'}" class="pyneb-tab-btn ${this.activeTab === 'script' ? 'active' : ''}" data-pyneb-tab="script">run_pyneb.py &amp; BibTeX</button>
       </div>`;
 
     const tabbar = this.el.querySelector('[data-pyneb-tabbar]');
+    const wasTabFocused = Boolean(
+      tabbar && document.activeElement && tabbar.contains(document.activeElement),
+    );
     if (tabbar) tabbar.innerHTML = tabs; // one tab bar above both layouts, so tabs never move
     host.innerHTML = lab ? '<div data-pyneb-lab-host></div>' : `
       <div class="pyneb-kpi-row">
@@ -993,6 +1127,10 @@ export class PynebToolkitModal {
         this.renderMain();
       });
     });
+    this._bindRovingTablists();
+    if (wasTabFocused) {
+      tabbar?.querySelector<HTMLElement>('[role="tab"][aria-selected="true"]')?.focus();
+    }
 
     if (lab) {
       if (!this.labView) {
@@ -1251,7 +1389,14 @@ export class PynebToolkitModal {
       const parsed = (await resp.json()) as PynebExternalEngineStatus;
       if (gen !== this.statusRequestGen || controller.signal.aborted || !this.openFlag) return;
       this.engineStatus = parsed;
-      this.renderSidebar();
+      const extOpt = this.el.querySelector<HTMLOptionElement>('#pyneb-engine option[value="external_pyneb"]');
+      if (extOpt) {
+        extOpt.textContent = parsed.available
+          ? `Local PyNeb (${parsed.pyneb_version ?? 'detected'})`
+          : 'Local PyNeb (auto-fallback to Rust)';
+      } else {
+        this.renderSidebar();
+      }
     } catch {
       // Status probe is optional or was aborted; native Rust solver remains active.
     } finally {
@@ -1271,7 +1416,7 @@ export class PynebToolkitModal {
 
     this.loading = true;
     this.errorMsg = null;
-    this.renderSidebar();
+    this.syncRunButton();
 
     try {
       const resp = await fetch(`${API_BASE}/api/toolkits/pyneb/run`, {
@@ -1282,7 +1427,16 @@ export class PynebToolkitModal {
       });
       if (gen !== this.runRequestGen || controller.signal.aborted || !this.openFlag) return;
       if (!resp.ok) {
-        throw new Error(`HTTP ${resp.status}`);
+        let errDetail = `HTTP ${resp.status}`;
+        try {
+          const errJson = (await resp.json()) as { error?: string };
+          if (typeof errJson?.error === 'string' && errJson.error.trim().length > 0) {
+            errDetail = errJson.error.trim();
+          }
+        } catch {
+          // non-JSON error body; keep HTTP status fallback
+        }
+        throw new Error(errDetail);
       }
       const parsed = (await resp.json()) as PynebResponse;
       if (gen !== this.runRequestGen || controller.signal.aborted || !this.openFlag) return;
@@ -1304,7 +1458,7 @@ export class PynebToolkitModal {
       if (gen === this.runRequestGen) {
         this.loading = false;
         if (this.openFlag) {
-          this.renderSidebar();
+          this.syncRunButton();
           this.renderMain();
         }
       }

@@ -15,24 +15,29 @@
 
 import '../styles/floating-windows.css';
 import { API_BASE } from '../api/coreClient';
-import { CATALOG_OBJECTS } from '../data/catalog';
+import { CATALOG_OBJECTS, ensureFullCatalogLoaded } from '../data/catalog';
 import {
   fetchBackendsStatus,
   getCachedBackendsStatus,
   resolveToolkitBackendProvenance,
   subscribeBackendsStatus,
 } from '../lib/backendProvenance';
-import { consumeEscapeEvent, hasOpenModalOverlay } from '../lib/modalOverlayGuard';
+import {
+  consumeEscapeEvent,
+  hasOpenMenuOrNonModalDrawer,
+  hasOpenModalOverlay,
+} from '../lib/modalOverlayGuard';
 import { generateCanonicalDeckPreview, getToolkitById } from '../lib/toolkitRegistry';
 import { settingsStore } from '../state/settings';
-import { store } from '../state/store';
-import type { ColormapId, RayGeometry, ScaleId, ThemeMode } from '../types';
-import { escapeHtml } from '../utils/mathFormat';
+import { isValidScale, store } from '../state/store';
+import { sanitizeNativeSnapshot, workspaceRouter } from '../state/workspaceRouter';
+import type { ColormapId, CosmicObject, RayGeometry, ScaleId, ThemeMode } from '../types';
 import { safeFixed } from '../utils/safeFormat';
 
 export const WINDOW_SYNC_CHANNEL = 'halosight-window-sync' as const;
 export const BASE_FLOATING_Z_INDEX = 120;
 const MAX_FLOATING_Z_INDEX_SPAN = 50;
+const DRAG_UNMAXIMIZE_THRESHOLD_PX = 4;
 export const MIN_WINDOW_WIDTH = 300;
 export const MIN_WINDOW_HEIGHT = 200;
 export const DEFAULT_WINDOW_WIDTH = 560;
@@ -81,6 +86,7 @@ export interface ViewportBounds {
 
 export interface WindowSyncState {
   objectId: string;
+  nativeSnapshot?: CosmicObject;
   objectName?: string;
   scale?: ScaleId;
   redshift?: number;
@@ -513,6 +519,23 @@ export function computeCascadeRect(
   return clampWindowRect({ x, y, width, height }, vp);
 }
 
+const STRIPPED_POPOUT_QUERY_PARAMS = [
+  'live_token',
+  'code',
+  'token',
+  'lab',
+  'preset',
+  'workflow',
+  'step',
+  'workspace',
+  'ws',
+  'tab',
+  'popout',
+  'window',
+  'toolkit',
+  'tk',
+] as const;
+
 /**
  * Build a synchronized companion window URL for `window.open`.
  */
@@ -542,9 +565,10 @@ export function buildPopOutUrl(
   }
   try {
     const url = new URL(baseHref);
+    for (const key of STRIPPED_POPOUT_QUERY_PARAMS) {
+      url.searchParams.delete(key);
+    }
     if (opts.toolkitId) {
-      url.searchParams.delete('workspace');
-      url.searchParams.delete('ws');
       url.searchParams.set('toolkit', opts.toolkitId.trim().toLowerCase());
     } else {
       url.searchParams.set('popout', '1');
@@ -559,7 +583,7 @@ export function buildPopOutUrl(
     return url.toString();
   } catch {
     const query = opts.toolkitId
-      ? `toolkit=${encodeURIComponent(opts.toolkitId)}`
+      ? `toolkit=${encodeURIComponent(opts.toolkitId.trim().toLowerCase())}`
       : `popout=1&window=${encodeURIComponent(opts.windowId)}`;
     return `?${query}`;
   }
@@ -567,8 +591,10 @@ export function buildPopOutUrl(
 
 function captureStoreSyncState(): WindowSyncState {
   const st = store.get();
+  const activeIsNative = st.nativeSnapshots.some((o) => o.id === st.activeObject.id);
   return {
     objectId: st.activeObject.id,
+    ...(activeIsNative ? { nativeSnapshot: { ...st.activeObject } } : {}),
     objectName: st.activeObject.name,
     scale: st.activeScale,
     redshift: st.activeObject.redshift,
@@ -579,30 +605,94 @@ function captureStoreSyncState(): WindowSyncState {
   };
 }
 
-function applyIncomingSyncStateToStore(state: Partial<WindowSyncState>): void {
+function sanitizeSightline(raw: Partial<RayGeometry> | undefined): RayGeometry | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const impactB = Number(raw.impactB);
+  const azimuthDeg = Number(raw.azimuthDeg);
+  const inclinationDeg = Number(raw.inclinationDeg);
+  if (!Number.isFinite(impactB) || !Number.isFinite(azimuthDeg) || !Number.isFinite(inclinationDeg)) {
+    return null;
+  }
+  return {
+    impactB: Math.max(0, Math.min(0.95, impactB)),
+    azimuthDeg: ((azimuthDeg % 360) + 360) % 360,
+    inclinationDeg: Math.max(0, Math.min(180, inclinationDeg)),
+  };
+}
+
+function applyIncomingSyncStateToStore(
+  state: Partial<WindowSyncState>,
+  opts?: {
+    applyWithGuard?: (fn: () => void) => void;
+    isStaleObjectSync?: () => boolean;
+  },
+): void {
+  const applyScaleIfNeeded = () => {
+    const cur = store.get();
+    if (state.scale && isValidScale(state.scale) && state.scale !== cur.activeScale) {
+      store.patch({ activeScale: state.scale });
+    }
+  };
+
+  const cleanSnapshot = state.nativeSnapshot ? sanitizeNativeSnapshot(state.nativeSnapshot) : undefined;
+  if (cleanSnapshot) {
+    const existing = store
+      .get()
+      .nativeSnapshots.filter((o) => o.id !== cleanSnapshot.id);
+    store.patch({ nativeSnapshots: [{ ...cleanSnapshot }, ...existing] });
+  }
+
   const current = store.get();
-  if (state.objectId && state.objectId !== current.activeObject.id) {
+  const targetId = state.objectId || cleanSnapshot?.id;
+  if (targetId && targetId !== current.activeObject.id) {
     const allObjs = [...current.nativeSnapshots, ...CATALOG_OBJECTS];
-    const match = allObjs.find((o) => o.id === state.objectId);
+    const match = allObjs.find((o) => o.id === targetId);
     if (match) {
       store.selectObject(match);
+      applyScaleIfNeeded();
+    } else {
+      applyScaleIfNeeded();
+      void ensureFullCatalogLoaded()
+        .then(() => {
+          if (opts?.isStaleObjectSync?.()) return;
+          const late =
+            store.get().nativeSnapshots.find((o) => o.id === targetId) ??
+            CATALOG_OBJECTS.find((o) => o.id === targetId);
+          if (!late) return;
+          const run = () => {
+            if (store.get().activeObject.id !== late.id) {
+              store.selectObject(late);
+            }
+            applyScaleIfNeeded();
+          };
+          if (opts?.applyWithGuard) {
+            opts.applyWithGuard(run);
+          } else {
+            run();
+          }
+        })
+        .catch(() => {
+          // Ignore catalog hydration errors on remote sync
+        });
     }
-  } else if (state.scale && state.scale !== current.activeScale) {
-    store.patch({ activeScale: state.scale });
+  } else {
+    applyScaleIfNeeded();
   }
-  if (state.sightline) {
-    const r = state.sightline;
+
+  const cleanRay = sanitizeSightline(state.sightline);
+  if (cleanRay) {
+    const latest = store.get();
     if (
-      r.impactB !== current.ray.impactB ||
-      r.azimuthDeg !== current.ray.azimuthDeg ||
-      r.inclinationDeg !== current.ray.inclinationDeg
+      cleanRay.impactB !== latest.ray.impactB ||
+      cleanRay.azimuthDeg !== latest.ray.azimuthDeg ||
+      cleanRay.inclinationDeg !== latest.ray.inclinationDeg
     ) {
       store.patch({
         ray: {
-          ...current.ray,
-          impactB: r.impactB,
-          azimuthDeg: r.azimuthDeg,
-          inclinationDeg: r.inclinationDeg,
+          ...latest.ray,
+          impactB: cleanRay.impactB,
+          azimuthDeg: cleanRay.azimuthDeg,
+          inclinationDeg: cleanRay.inclinationDeg,
         },
       });
     }
@@ -610,14 +700,14 @@ function applyIncomingSyncStateToStore(state: Partial<WindowSyncState>): void {
   if (
     state.colormap &&
     VALID_COLORMAPS.has(state.colormap) &&
-    state.colormap !== current.transfer.colormap
+    state.colormap !== store.get().transfer.colormap
   ) {
     store.updateTransfer({ colormap: state.colormap });
   }
-  if (state.theme && (state.theme === 'dark' || state.theme === 'light') && state.theme !== current.theme) {
+  if (state.theme && (state.theme === 'dark' || state.theme === 'light') && state.theme !== store.get().theme) {
     store.patch({ theme: state.theme });
   }
-  if (typeof state.colorblindSafe === 'boolean' && state.colorblindSafe !== current.colorblindSafe) {
+  if (typeof state.colorblindSafe === 'boolean' && state.colorblindSafe !== store.get().colorblindSafe) {
     store.patch({ colorblindSafe: state.colorblindSafe });
   }
 }
@@ -660,9 +750,15 @@ export class FloatingWindowManager {
 
   private layerEl: HTMLElement | null = null;
   private dockEl: HTMLElement | null = null;
+  private dockPillEls = new Map<string, HTMLButtonElement>();
+  private dockTileBtn: HTMLButtonElement | null = null;
   private channel: BroadcastChannelLike | null = null;
   private unsubStore: (() => void) | null = null;
+  private pagehideHandler: (() => void) | null = null;
+  private popoutClosedSent = false;
   private applyingRemoteSync = false;
+  private syncObjectSeq = 0;
+  private disposed = false;
   private topZIndex = BASE_FLOATING_Z_INDEX;
   private focusedId: string | null = null;
   private idSeq = 0;
@@ -712,11 +808,26 @@ export class FloatingWindowManager {
     this.shouldSyncStore = opts.syncStore !== false;
   }
 
+  isApplyingRemoteSync(): boolean {
+    return this.applyingRemoteSync || workspaceRouter.isApplyingRemoteSync();
+  }
+
+  private runWithRemoteSyncGuard(fn: () => void): void {
+    this.applyingRemoteSync = true;
+    try {
+      workspaceRouter.runWithRemoteSyncSuppression(fn);
+    } finally {
+      this.applyingRemoteSync = false;
+    }
+  }
+
   /**
    * Initialize BroadcastChannel('halosight-window-sync') and store subscription.
    * Safe to call multiple times (idempotent).
    */
   startSync(): void {
+    this.disposed = false;
+    this.popoutClosedSent = false;
     if (!this.channel) {
       const ch = this.broadcastChannelFactory(WINDOW_SYNC_CHANNEL);
       if (ch) {
@@ -737,12 +848,30 @@ export class FloatingWindowManager {
       }
     }
 
+    if (
+      !this.pagehideHandler &&
+      typeof window !== 'undefined' &&
+      typeof window.addEventListener === 'function'
+    ) {
+      this.pagehideHandler = () => {
+        if (this.popoutClosedSent) return;
+        const closedWindowId = this.resolveCurrentPopoutWindowId();
+        if (closedWindowId) {
+          this.popoutClosedSent = true;
+          this.notifyPopoutClosed(closedWindowId);
+        }
+      };
+      window.addEventListener('pagehide', this.pagehideHandler);
+      window.addEventListener('beforeunload', this.pagehideHandler);
+    }
+
     if (this.shouldSyncStore && !this.unsubStore) {
       this.unsubStore = store.subscribe((_state, changed) => {
-        if (this.applyingRemoteSync) return;
+        if (this.applyingRemoteSync || workspaceRouter.isApplyingRemoteSync()) return;
         if (
           changed.has('activeObject') ||
           changed.has('activeScale') ||
+          changed.has('nativeSnapshots') ||
           changed.has('ray') ||
           changed.has('transfer') ||
           changed.has('theme') ||
@@ -754,10 +883,54 @@ export class FloatingWindowManager {
     }
   }
 
+  private resolveCurrentPopoutWindowId(): string | null {
+    if (typeof window === 'undefined' || !window.location?.search) return null;
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const winParam = params.get('window')?.trim();
+      if (winParam) {
+        return normalizeWindowId(winParam);
+      }
+      const tk = (params.get('toolkit') ?? params.get('tk'))?.trim().toLowerCase();
+      if (tk) {
+        return normalizeWindowId(`toolkit-${tk}`);
+      }
+    } catch {
+      // Ignore malformed search parameters
+    }
+    return null;
+  }
+
+  notifyPopoutClosed(windowId: string): boolean {
+    const cleanId = normalizeWindowId(windowId);
+    if (!cleanId || !this.channel) return false;
+    try {
+      this.channel.postMessage({
+        channel: WINDOW_SYNC_CHANNEL,
+        senderId: this.senderId,
+        ts: Date.now(),
+        kind: 'popout-closed',
+        windowId: cleanId,
+      } satisfies WindowSyncMessage);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   /**
    * Stop BroadcastChannel and store sync subscriptions.
    */
   stopSync(): void {
+    if (
+      this.pagehideHandler &&
+      typeof window !== 'undefined' &&
+      typeof window.removeEventListener === 'function'
+    ) {
+      window.removeEventListener('pagehide', this.pagehideHandler);
+      window.removeEventListener('beforeunload', this.pagehideHandler);
+      this.pagehideHandler = null;
+    }
     if (this.unsubStore) {
       this.unsubStore();
       this.unsubStore = null;
@@ -782,10 +955,25 @@ export class FloatingWindowManager {
       this.startSync();
     }
     if (!this.channel) return false;
+    const captured = captureStoreSyncState();
     const state: WindowSyncState = {
-      ...captureStoreSyncState(),
+      ...captured,
       ...(partial ?? {}),
     };
+    if (partial?.nativeSnapshot && !partial.objectId) {
+      state.objectId = partial.nativeSnapshot.id;
+    }
+    if (partial?.objectId && partial.objectId !== captured.objectId && !partial.nativeSnapshot) {
+      delete state.nativeSnapshot;
+    }
+    if (state.nativeSnapshot !== undefined) {
+      const cleanSnapshot = sanitizeNativeSnapshot(state.nativeSnapshot);
+      if (cleanSnapshot) {
+        state.nativeSnapshot = cleanSnapshot;
+      } else {
+        delete state.nativeSnapshot;
+      }
+    }
     const msg: WindowSyncMessage = {
       channel: WINDOW_SYNC_CHANNEL,
       senderId: this.senderId,
@@ -838,14 +1026,43 @@ export class FloatingWindowManager {
       return;
     }
 
+    if (msg.kind === 'popout-closed') {
+      const targetId = typeof msg.windowId === 'string' ? normalizeWindowId(msg.windowId) : null;
+      if (targetId) {
+        const directWin = this.windows.get(targetId);
+        const toolkitKey = targetId.startsWith('toolkit-') ? targetId.slice('toolkit-'.length) : null;
+        if (directWin) {
+          directWin.poppedOut = false;
+          directWin.popupRef = null;
+        } else if (toolkitKey) {
+          for (const win of this.windows.values()) {
+            if (win.toolkitId === toolkitKey) {
+              win.poppedOut = false;
+              win.popupRef = null;
+            }
+          }
+        }
+      }
+      const typedMsg = msg as WindowSyncMessage;
+      for (const listener of this.syncListeners) {
+        try {
+          listener(msg.state ?? {}, typedMsg);
+        } catch {
+          // Isolate listener failures
+        }
+      }
+      return;
+    }
+
     if ((msg.kind === 'sync' || msg.kind === 'ack') && msg.state && typeof msg.state === 'object') {
       if (this.shouldSyncStore) {
-        this.applyingRemoteSync = true;
-        try {
-          applyIncomingSyncStateToStore(msg.state);
-        } finally {
-          this.applyingRemoteSync = false;
-        }
+        const objSeq = ++this.syncObjectSeq;
+        this.runWithRemoteSyncGuard(() => {
+          applyIncomingSyncStateToStore(msg.state!, {
+            applyWithGuard: (fn) => this.runWithRemoteSyncGuard(fn),
+            isStaleObjectSync: () => this.disposed || objSeq !== this.syncObjectSeq,
+          });
+        });
       }
       const typedMsg = msg as WindowSyncMessage;
       for (const listener of this.syncListeners) {
@@ -904,39 +1121,77 @@ export class FloatingWindowManager {
     if (minimized.length === 0 && visibleCount < 2) {
       this.dockEl.hidden = true;
       this.dockEl.innerHTML = '';
+      this.dockPillEls.clear();
+      this.dockTileBtn = null;
       return;
     }
 
     this.dockEl.hidden = false;
-    this.dockEl.innerHTML = '';
 
-    for (const win of minimized) {
-      const pill = document.createElement('button');
-      pill.type = 'button';
-      pill.className = 'cgs-fw-dock-pill';
-      pill.dataset.action = 'restore-window';
-      pill.dataset.windowId = win.id;
-      pill.setAttribute('aria-label', `Restore ${win.title} window`);
-      pill.setAttribute('data-tooltip', `Restore ${win.title}`);
-      pill.textContent = win.title;
-      pill.addEventListener('click', () => {
-        this.restoreWindow(win.id);
-      });
-      this.dockEl.appendChild(pill);
+    const minimizedIds = new Set(minimized.map((w) => w.id));
+    for (const [id, pill] of this.dockPillEls.entries()) {
+      if (!minimizedIds.has(id)) {
+        pill.remove();
+        this.dockPillEls.delete(id);
+      }
     }
 
     if (visibleCount >= 2) {
-      const tileBtn = document.createElement('button');
-      tileBtn.type = 'button';
-      tileBtn.className = 'cgs-fw-dock-action';
-      tileBtn.dataset.action = 'tile-all-windows';
-      tileBtn.setAttribute('aria-label', 'Tile all open floating windows');
-      tileBtn.setAttribute('data-tooltip', 'Tile all open floating windows side-by-side');
-      tileBtn.textContent = visibleCount === 2 ? 'Tile Left / Right' : 'Tile 2x2 Grid';
-      tileBtn.addEventListener('click', () => {
-        this.tileAll('auto');
-      });
-      this.dockEl.appendChild(tileBtn);
+      if (!this.dockTileBtn) {
+        const tileBtn = document.createElement('button');
+        tileBtn.type = 'button';
+        tileBtn.className = 'cgs-fw-dock-action';
+        tileBtn.dataset.action = 'tile-all-windows';
+        tileBtn.setAttribute('aria-label', 'Tile all open floating windows');
+        tileBtn.setAttribute('data-tooltip', 'Tile all open floating windows side-by-side');
+        tileBtn.addEventListener('click', () => {
+          this.tileAll('auto');
+        });
+        this.dockTileBtn = tileBtn;
+      }
+      const nextTileLabel = visibleCount === 2 ? 'Tile Left / Right' : 'Tile 2x2 Grid';
+      if (this.dockTileBtn.textContent !== nextTileLabel) {
+        this.dockTileBtn.textContent = nextTileLabel;
+      }
+      if (this.dockTileBtn.parentNode !== this.dockEl) {
+        this.dockEl.appendChild(this.dockTileBtn);
+      }
+    } else if (this.dockTileBtn) {
+      this.dockTileBtn.remove();
+      this.dockTileBtn = null;
+    }
+
+    for (const win of minimized) {
+      let pill = this.dockPillEls.get(win.id);
+      if (!pill) {
+        pill = document.createElement('button');
+        pill.type = 'button';
+        pill.className = 'cgs-fw-dock-pill';
+        pill.dataset.action = 'restore-window';
+        pill.dataset.windowId = win.id;
+        pill.addEventListener('click', () => {
+          this.restoreWindow(win.id);
+        });
+        this.dockPillEls.set(win.id, pill);
+      }
+      const ariaLabel = `Restore ${win.title} window`;
+      if (pill.getAttribute('aria-label') !== ariaLabel) {
+        pill.setAttribute('aria-label', ariaLabel);
+      }
+      const tooltip = `Restore ${win.title}`;
+      if (pill.getAttribute('data-tooltip') !== tooltip) {
+        pill.setAttribute('data-tooltip', tooltip);
+      }
+      if (pill.textContent !== win.title) {
+        pill.textContent = win.title;
+      }
+      if (pill.parentNode !== this.dockEl) {
+        if (this.dockTileBtn && this.dockTileBtn.parentNode === this.dockEl && typeof this.dockEl.insertBefore === 'function') {
+          this.dockEl.insertBefore(pill, this.dockTileBtn);
+        } else {
+          this.dockEl.appendChild(pill);
+        }
+      }
     }
   }
 
@@ -1039,13 +1294,16 @@ export class FloatingWindowManager {
     const snapLeftBtn = makeCtrlBtn('snap-left', 'snap-left', 'Snap Left Half', 'Snap Left Half (Alt+Left)');
     const snapRightBtn = makeCtrlBtn('snap-right', 'snap-right', 'Snap Right Half', 'Snap Right Half (Alt+Right)');
     const tileGridBtn = makeCtrlBtn('tile-grid', 'tile-grid', 'Tile 2x2 Grid', 'Tile all windows into 2x2 Grid');
-    const popOutBtn = makeCtrlBtn(
-      'pop-out',
-      'popout',
-      `Pop out ${options.title} to separate window`,
-      'Pop out to synchronized companion browser window',
-      'is-popout',
-    );
+    const canPopOut = Boolean(options.toolkitId || options.popOutUrl);
+    const popOutBtn = canPopOut
+      ? makeCtrlBtn(
+          'pop-out',
+          'popout',
+          `Pop out ${options.title} to separate window`,
+          'Pop out to synchronized companion browser window',
+          'is-popout',
+        )
+      : null;
     const minBtn = makeCtrlBtn('minimize', 'minimize', `Minimize ${options.title}`, 'Minimize to dock pill');
     const maxBtn = makeCtrlBtn('maximize', 'maximize', `Maximize ${options.title}`, 'Maximize or restore window');
     const closeBtn = makeCtrlBtn(
@@ -1059,7 +1317,9 @@ export class FloatingWindowManager {
     controlsEl.appendChild(snapLeftBtn);
     controlsEl.appendChild(snapRightBtn);
     controlsEl.appendChild(tileGridBtn);
-    controlsEl.appendChild(popOutBtn);
+    if (popOutBtn) {
+      controlsEl.appendChild(popOutBtn);
+    }
     controlsEl.appendChild(minBtn);
     controlsEl.appendChild(maxBtn);
     controlsEl.appendChild(closeBtn);
@@ -1197,7 +1457,7 @@ export class FloatingWindowManager {
     snapLeftBtn.addEventListener('click', () => this.snapWindow(id, 'left'));
     snapRightBtn.addEventListener('click', () => this.snapWindow(id, 'right'));
     tileGridBtn.addEventListener('click', () => this.tileAll('grid-2x2'));
-    popOutBtn.addEventListener('click', () => this.popOutWindow(id));
+    popOutBtn?.addEventListener('click', () => this.popOutWindow(id));
     minBtn.addEventListener('click', () => this.minimizeWindow(id));
     maxBtn.addEventListener('click', () => this.toggleMaximize(id));
     closeBtn.addEventListener('click', () => this.closeWindow(id));
@@ -1295,6 +1555,8 @@ export class FloatingWindowManager {
     if (win.anchorNode && win.anchorNode.parentNode) {
       win.anchorNode.parentNode.insertBefore(win.floatedEl, win.anchorNode);
       win.anchorNode.parentNode.removeChild(win.anchorNode);
+    } else if (win.floatedEl.parentNode === win.bodyEl) {
+      win.bodyEl.removeChild(win.floatedEl);
     }
     win.floatedEl = undefined;
     win.anchorNode = undefined;
@@ -1526,7 +1788,10 @@ export class FloatingWindowManager {
     const width = Math.max(640, Math.round(opts.width ?? Math.max(win.rect.width, 960)));
     const height = Math.max(480, Math.round(opts.height ?? Math.max(win.rect.height, 720)));
     const target = `halosight-popout-${win.toolkitId ?? win.id}`;
-    const features = `popup=yes,noopener,width=${width},height=${height},resizable=yes,scrollbars=yes`;
+    // Omit `noopener` from features so popup blockers returning `null` are
+    // distinguishable from opened windows and `popupRef.closed` works; sever
+    // `popup.opener = null` immediately after opening (matching WorkspaceRouter).
+    const features = `popup=yes,width=${width},height=${height},resizable=yes,scrollbars=yes`;
 
     let opened = false;
     let popup: Window | null = null;
@@ -1536,11 +1801,18 @@ export class FloatingWindowManager {
     ) {
       try {
         popup = this.windowOpener(url, target, features);
-        // Per the HTML spec, `window.open(..., '...,noopener,...')` always returns
-        // `null` even when the popup opens successfully, so a non-throwing call
-        // must be treated as opened rather than gating on a non-null Window handle.
-        opened = true;
+        if (popup) {
+          try {
+            popup.opener = null;
+          } catch {
+            // Ignore restricted opener setter errors
+          }
+          opened = true;
+        } else {
+          opened = false;
+        }
       } catch {
+        popup = null;
         opened = false;
       }
     }
@@ -1615,8 +1887,8 @@ export class FloatingWindowManager {
    */
   handleEscape(ev?: KeyboardEvent): boolean {
     if (ev?.defaultPrevented) return false;
-    // Yield to any exclusive modal backdrop or modal dialog open above floating windows
-    if (hasOpenModalOverlay()) {
+    // Yield to any exclusive modal backdrop, modal dialog, open menu dropdown, or non-modal drawer
+    if (hasOpenModalOverlay() || hasOpenMenuOrNonModalDrawer()) {
       return false;
     }
 
@@ -1662,6 +1934,7 @@ export class FloatingWindowManager {
    * Fully dispose manager resources, DOM layers, global listeners, and BroadcastChannel.
    */
   dispose(): void {
+    this.disposed = true;
     this.closeAll();
     this.stopSync();
     if (this.keydownBound && typeof document !== 'undefined') {
@@ -1672,6 +1945,8 @@ export class FloatingWindowManager {
       window.removeEventListener('resize', this.onViewportResize);
       this.resizeBound = false;
     }
+    this.dockPillEls.clear();
+    this.dockTileBtn = null;
     if (this.layerEl) {
       if (typeof this.layerEl.remove === 'function') this.layerEl.remove();
       this.layerEl = null;
@@ -1730,34 +2005,43 @@ export class FloatingWindowManager {
 
   private beginDrag(win: InternalFloatingWindow, startX: number, startY: number): void {
     this.detachActiveInteraction();
-    if (win.maximized) {
-      // Un-maximize smoothly when user drags titlebar
-      win.maximized = false;
-      win.el.classList.remove('is-maximized');
-      win.rect = clampWindowRect(
-        {
-          x: Math.round(startX - win.restoreRect.width / 2),
-          y: win.rect.y,
-          width: win.restoreRect.width,
-          height: win.restoreRect.height,
-        },
-        this.getViewport(),
-        win.minWidth,
-        win.minHeight,
-      );
-      this.syncMaximizeButton(win);
-      this.applyWindowGeometry(win);
+    let pendingUnmaximize = win.maximized;
+    let startRect = { ...win.rect };
+    if (!pendingUnmaximize) {
+      win.el.classList.add('is-dragging');
     }
-
-    const startRect = { ...win.rect };
-    win.el.classList.add('is-dragging');
     const usePointer = this.usesPointerEvents();
 
     const onMove = (ev: MouseEvent | PointerEvent) => {
+      const dx = ev.clientX - startX;
+      const dy = ev.clientY - startY;
+      if (pendingUnmaximize) {
+        if (Math.hypot(dx, dy) < DRAG_UNMAXIMIZE_THRESHOLD_PX) {
+          return;
+        }
+        pendingUnmaximize = false;
+        win.maximized = false;
+        win.el.classList.remove('is-maximized');
+        win.el.classList.add('is-dragging');
+        win.rect = clampWindowRect(
+          {
+            x: Math.round(startX - win.restoreRect.width / 2),
+            y: win.rect.y,
+            width: win.restoreRect.width,
+            height: win.restoreRect.height,
+          },
+          this.getViewport(),
+          win.minWidth,
+          win.minHeight,
+        );
+        startRect = { ...win.rect };
+        this.syncMaximizeButton(win);
+        this.applyWindowGeometry(win);
+      }
       win.rect = computeDragRect(
         startRect,
-        ev.clientX - startX,
-        ev.clientY - startY,
+        dx,
+        dy,
         this.getViewport(),
         win.minWidth,
         win.minHeight,
@@ -1864,6 +2148,10 @@ export class FloatingWindowManager {
   }
 
   private toSnapshot(w: InternalFloatingWindow): FloatingWindowSnapshot {
+    if (w.poppedOut && w.popupRef && w.popupRef.closed === true) {
+      w.poppedOut = false;
+      w.popupRef = null;
+    }
     return {
       id: w.id,
       title: w.title,
@@ -1927,6 +2215,72 @@ export function openFloatingToolkitWindow(
   const container = document.createElement('div');
   container.className = 'cgs-fw-toolkit-card';
 
+  const metaEl = document.createElement('div');
+  metaEl.className = 'cgs-fw-toolkit-meta';
+
+  const haloKv = document.createElement('div');
+  haloKv.className = 'cgs-fw-toolkit-kv';
+  const haloLabel = document.createElement('span');
+  haloLabel.className = 'cgs-fw-toolkit-kv-label';
+  haloLabel.textContent = 'Active Halo';
+  const haloValueEl = document.createElement('span');
+  haloValueEl.className = 'cgs-fw-toolkit-kv-value';
+  haloValueEl.dataset.slot = 'fw-halo';
+  haloKv.appendChild(haloLabel);
+  haloKv.appendChild(haloValueEl);
+
+  const sightlineKv = document.createElement('div');
+  sightlineKv.className = 'cgs-fw-toolkit-kv';
+  const sightlineLabel = document.createElement('span');
+  sightlineLabel.className = 'cgs-fw-toolkit-kv-label';
+  sightlineLabel.textContent = 'Sightline & Colormap';
+  const sightlineValueEl = document.createElement('span');
+  sightlineValueEl.className = 'cgs-fw-toolkit-kv-value';
+  sightlineValueEl.dataset.slot = 'fw-sightline';
+  sightlineKv.appendChild(sightlineLabel);
+  sightlineKv.appendChild(sightlineValueEl);
+
+  metaEl.appendChild(haloKv);
+  metaEl.appendChild(sightlineKv);
+
+  const preEl = document.createElement('pre');
+  preEl.className = 'cgs-fw-toolkit-pre';
+  preEl.dataset.slot = 'fw-deck';
+
+  const footerEl = document.createElement('div');
+  footerEl.className = 'cgs-fw-toolkit-footer';
+
+  const syncBadge = document.createElement('span');
+  syncBadge.className = 'cgs-fw-badge';
+  const syncDot = document.createElement('span');
+  syncDot.className = 'cgs-fw-sync-dot';
+  syncDot.setAttribute('aria-hidden', 'true');
+  syncBadge.appendChild(syncDot);
+  if (typeof document.createTextNode === 'function') {
+    syncBadge.appendChild(document.createTextNode('Live Synced'));
+  } else {
+    syncBadge.textContent = 'Live Synced';
+  }
+
+  const engineBadge = document.createElement('span');
+  engineBadge.className = 'cgs-fw-badge';
+  engineBadge.textContent = spec.nativeEngineLabel;
+
+  const provBtn = document.createElement('button');
+  provBtn.type = 'button';
+  provBtn.dataset.action = 'open-backend-settings';
+  provBtn.dataset.toolkitId = spec.id;
+  provBtn.setAttribute('data-action', 'open-backend-settings');
+  provBtn.setAttribute('data-toolkit-id', spec.id);
+
+  footerEl.appendChild(syncBadge);
+  footerEl.appendChild(engineBadge);
+  footerEl.appendChild(provBtn);
+
+  container.appendChild(metaEl);
+  container.appendChild(preEl);
+  container.appendChild(footerEl);
+
   const renderContent = () => {
     const st = store.get();
     const obj = st.activeObject;
@@ -1947,32 +2301,19 @@ export function openFloatingToolkitWindow(
     );
     const provClass = prov.kind === 'native' ? 'is-native' : 'is-preview';
 
-    container.innerHTML = `
-      <div class="cgs-fw-toolkit-meta">
-        <div class="cgs-fw-toolkit-kv">
-          <span class="cgs-fw-toolkit-kv-label">Active Halo</span>
-          <span class="cgs-fw-toolkit-kv-value">${escapeHtml(obj.name)} (z = ${safeFixed(obj.redshift, 2)})</span>
-        </div>
-        <div class="cgs-fw-toolkit-kv">
-          <span class="cgs-fw-toolkit-kv-label">Sightline &amp; Colormap</span>
-          <span class="cgs-fw-toolkit-kv-value">b = ${safeFixed(ray.impactB, 1)} ${escapeHtml(obj.unit)}, ${escapeHtml(st.transfer.colormap)}</span>
-        </div>
-      </div>
-      <pre class="cgs-fw-toolkit-pre">${escapeHtml(deck)}</pre>
-      <div class="cgs-fw-toolkit-footer">
-        <span class="cgs-fw-badge"><span class="cgs-fw-sync-dot" aria-hidden="true"></span>Live Synced</span>
-        <span class="cgs-fw-badge">${escapeHtml(spec.nativeEngineLabel)}</span>
-        <button
-          type="button"
-          class="cgs-fw-provenance-pill ${provClass}"
-          data-action="open-backend-settings"
-          data-toolkit-id="${escapeHtml(spec.id)}"
-          data-provenance="${prov.kind}"
-          aria-label="${escapeHtml(spec.name)} backend provenance: ${escapeHtml(prov.label)}. Open Settings Scientific Backends"
-          data-tooltip="${escapeHtml(prov.tooltip)}"
-        >${escapeHtml(prov.label)}</button>
-      </div>
-    `;
+    haloValueEl.textContent = `${obj.name} (z = ${safeFixed(obj.redshift, 2)})`;
+    sightlineValueEl.textContent = `b = ${safeFixed(ray.impactB, 1)} ${obj.unit}, ${st.transfer.colormap}`;
+    preEl.textContent = deck;
+
+    provBtn.className = `cgs-fw-provenance-pill ${provClass}`;
+    provBtn.dataset.provenance = prov.kind;
+    provBtn.setAttribute('data-provenance', prov.kind);
+    provBtn.setAttribute(
+      'aria-label',
+      `${spec.name} backend provenance: ${prov.label}. Open Settings Scientific Backends`,
+    );
+    provBtn.setAttribute('data-tooltip', prov.tooltip);
+    provBtn.textContent = prov.label;
   };
 
   container.addEventListener('click', (e) => {

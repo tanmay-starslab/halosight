@@ -37,7 +37,8 @@ void main() {
   o = vec4(clamp(col, 0.0, 1.0), 1.0);
 }`;
 
-const EXTRA_STUDIO_LUTS = {
+export const EXTRA_STUDIO_LUTS = {
+  plasma: [[13, 8, 135], [126, 3, 168], [204, 71, 120], [248, 149, 64], [240, 249, 33]],
   turbo: [[48, 18, 59], [40, 187, 236], [162, 252, 60], [251, 128, 34], [122, 4, 3]],
   "ice-fire": [[6, 24, 56], [29, 120, 200], [229, 238, 245], [235, 122, 40], [110, 16, 8]],
 };
@@ -72,7 +73,20 @@ export function attachRenderStudioParity(ctx) {
     getOrbitDeg,
     setOrbitDeg,
     getMode,
+    setMode,
+    applyTfMode,
+    invalidateTfBaked,
+    fieldTf,
+    getSpecies,
     render,
+    getCamera,
+    getControls,
+    getPerspCam,
+    getOrthoCam,
+    getDiskBasis,
+    getStageEl,
+    syncNearPlane,
+    adaptiveCtl = null,
   } = ctx;
 
   // 1. Add uClipMin/uClipMax and uStarCrisp/uStarBloom uniforms & shader patches
@@ -255,15 +269,18 @@ export function attachRenderStudioParity(ctx) {
     render();
   }
 
+  let postFxCanvas = null;
   function compositePostFxToCanvas(sourceCanvas) {
     if (!sourceCanvas || sourceCanvas.width <= 0 || sourceCanvas.height <= 0) return sourceCanvas;
     const vignette = Number.isFinite(+studioPostFx.vignette) ? Math.max(0.0, Math.min(1.0, +studioPostFx.vignette)) : 0;
     if (vignette <= 0.005) return sourceCanvas;
-    const out = document.createElement("canvas");
-    out.width = sourceCanvas.width;
-    out.height = sourceCanvas.height;
+    if (!postFxCanvas) postFxCanvas = document.createElement("canvas");
+    const out = postFxCanvas;
+    if (out.width !== sourceCanvas.width) out.width = sourceCanvas.width;
+    if (out.height !== sourceCanvas.height) out.height = sourceCanvas.height;
     const c2d = out.getContext("2d");
     if (!c2d) return sourceCanvas;
+    c2d.clearRect(0, 0, out.width, out.height);
     c2d.drawImage(sourceCanvas, 0, 0, out.width, out.height);
     const cx = out.width * 0.5, cy = out.height * 0.5;
     const rOuter = Math.hypot(cx, cy);
@@ -296,7 +313,15 @@ export function attachRenderStudioParity(ctx) {
     if (!studioTf2d?.enabled || !U) return false;
     if (U.uTFOn) U.uTFOn.value = 1;
     if (U.uTF2D) U.uTF2D.value = 1;
-    if (U.uTFWin && U.uWin?.value) U.uTFWin.value.set(U.uWin.value.x, U.uWin.value.y);
+    const sp = getSpecies?.();
+    const volS = sp && typeof fieldTf === "function" ? fieldTf(sp, "volume") : null;
+    if (U.uTFWin) {
+      if (volS && Number.isFinite(+volS.lo) && Number.isFinite(+volS.hi)) {
+        U.uTFWin.value.set(+volS.lo, +volS.hi);
+      } else if (U.uWin?.value) {
+        U.uTFWin.value.set(U.uWin.value.x, U.uWin.value.y);
+      }
+    }
     if (U.uGradMax) U.uGradMax.value = studioTf2d.gradMax;
     if (U.uShade) U.uShade.value = studioTf2d.shade;
     if (U.uTFW) U.uTFW.value = 0;
@@ -316,9 +341,14 @@ export function attachRenderStudioParity(ctx) {
         studioTf2dTex = null;
         studioTf2dPrevTex = null;
       }
-      if (U?.uTFOn) U.uTFOn.value = 0;
-      if (U?.uTF2D) U.uTF2D.value = 0;
-      if (U?.uShade) U.uShade.value = 0;
+      invalidateTfBaked?.();
+      if (typeof applyTfMode === "function") {
+        applyTfMode();
+      } else {
+        if (U?.uTFOn) U.uTFOn.value = 0;
+        if (U?.uTF2D) U.uTF2D.value = 0;
+        if (U?.uShade) U.uShade.value = 0;
+      }
       render();
       return { enabled: false, presetId: null };
     }
@@ -362,6 +392,9 @@ export function attachRenderStudioParity(ctx) {
       width: w,
       height: h,
     };
+    if (getMode?.() !== "volume" && typeof setMode === "function") {
+      setMode("volume");
+    }
     applyStudioTf2dUniforms();
     render();
     return { enabled: true, presetId: studioTf2d.presetId, width: w, height: h };
@@ -369,8 +402,8 @@ export function attachRenderStudioParity(ctx) {
 
   function buildStudioLutBytes(cmapId, gammaVal, scaleMode, isoEnabled, isoThreshold) {
     const out = new Uint8Array(256 * 4);
-    const stops = EXTRA_STUDIO_LUTS[cmapId];
-    const base = stops ? null : lut(cmapId === "ice-fire" ? "tng_ice" : cmapId, 256);
+    const base = typeof lut === "function" ? lut(cmapId, 256) : null;
+    if (!base || base.length < 256 * 4) return out;
     const g = Math.max(0.25, Math.min(3.5, Number(gammaVal) || 1.0));
     const isLin = scaleMode === "linear";
     const isoOn = Boolean(isoEnabled);
@@ -379,18 +412,8 @@ export function attachRenderStudioParity(ctx) {
       let t = i / 255;
       if (isLin) t = Math.pow(t, 0.72);
       t = Math.max(0, Math.min(1, Math.pow(t, 1 / g)));
-      let r = 0, gr = 0, b = 0;
-      if (stops) {
-        const pos = t * (stops.length - 1);
-        const idx = Math.min(stops.length - 2, Math.floor(pos));
-        const frac = pos - idx;
-        r = stops[idx][0] + (stops[idx + 1][0] - stops[idx][0]) * frac;
-        gr = stops[idx][1] + (stops[idx + 1][1] - stops[idx][1]) * frac;
-        b = stops[idx][2] + (stops[idx + 1][2] - stops[idx][2]) * frac;
-      } else {
-        const src = Math.min(255, Math.round(t * 255)) * 4;
-        r = base[src]; gr = base[src + 1]; b = base[src + 2];
-      }
+      const src = Math.min(255, Math.round(t * 255)) * 4;
+      let r = base[src], gr = base[src + 1], b = base[src + 2];
       if (isoOn) {
         const dist = (i / 255) - isoT;
         const band = Math.exp(-(dist * dist) / (2 * 0.032 * 0.032));
@@ -492,9 +515,85 @@ export function attachRenderStudioParity(ctx) {
     }
     if (typeof cam.projection === "string") setProjectionMode(cam.projection === "ortho" ? "ortho" : "persp");
     if (Number.isFinite(+cam.fov)) setFov(+cam.fov);
+    const activeCam = typeof getCamera === "function" ? getCamera() : null;
+    const ctrl = typeof getControls === "function" ? getControls() : null;
+    const oCam = typeof getOrthoCam === "function" ? getOrthoCam() : null;
+    if (activeCam && ctrl && T) {
+      let moved = false;
+      if (Array.isArray(cam.target) && cam.target.length === 3 && cam.target.every(x => Number.isFinite(+x))) {
+        ctrl.target.set(+cam.target[0], +cam.target[1], +cam.target[2]);
+        moved = true;
+      }
+      if (Array.isArray(cam.position) && cam.position.length === 3 && cam.position.every(x => Number.isFinite(+x))) {
+        activeCam.position.set(+cam.position[0], +cam.position[1], +cam.position[2]);
+        moved = true;
+      } else if (
+        Number.isFinite(+cam.azimuthDeg) ||
+        Number.isFinite(+cam.elevationDeg) ||
+        Number.isFinite(+cam.zoomKpc) ||
+        Number.isFinite(+cam.distance)
+      ) {
+        const basis = typeof getDiskBasis === "function" ? getDiskBasis() : null;
+        const Lv = basis?.Lv || new T.Vector3(0, 0, 1);
+        const Xv = basis?.Xv || new T.Vector3(1, 0, 0);
+        const Yv = basis?.Yv || new T.Vector3(0, 1, 0);
+        const curOff = activeCam.position.clone().sub(ctrl.target);
+        const curDist = Math.max(1e-3, curOff.length());
+        const az = Number.isFinite(+cam.azimuthDeg) ? (+cam.azimuthDeg * Math.PI) / 180 : Math.atan2(curOff.dot(Yv), curOff.dot(Xv));
+        const el = Number.isFinite(+cam.elevationDeg)
+          ? (Math.max(-89, Math.min(89, +cam.elevationDeg)) * Math.PI) / 180
+          : Math.asin(Math.max(-1, Math.min(1, curOff.dot(Lv) / curDist)));
+        const cosE = Math.cos(el);
+        const dir = Lv.clone().multiplyScalar(Math.sin(el))
+          .addScaledVector(Xv, cosE * Math.cos(az))
+          .addScaledVector(Yv, cosE * Math.sin(az)).normalize();
+        const fovRad = ((Number.isFinite(+cam.fov) ? +cam.fov : (activeCam.fov || 22)) * Math.PI) / 360;
+        const targetDist = Number.isFinite(+cam.distance) && +cam.distance > 0
+          ? +cam.distance
+          : Number.isFinite(+cam.zoomKpc) && +cam.zoomKpc > 0 && !activeCam.isOrthographicCamera
+            ? +cam.zoomKpc / Math.max(1e-4, Math.tan(fovRad))
+            : curDist;
+        activeCam.position.copy(ctrl.target).addScaledVector(dir, targetDist);
+        const u = Lv.clone().addScaledVector(dir, -Lv.dot(dir));
+        activeCam.up.copy(u.lengthSq() > 1e-8 ? u.normalize() : Yv.clone());
+        if (activeCam.isOrthographicCamera && Number.isFinite(+cam.zoomKpc) && +cam.zoomKpc > 0 && Number.isFinite(activeCam.top)) {
+          const minZ = Number.isFinite(ctrl.minZoom) && ctrl.minZoom > 0 ? ctrl.minZoom : 0.05;
+          const maxZ = Number.isFinite(ctrl.maxZoom) && ctrl.maxZoom > 0 ? ctrl.maxZoom : 200;
+          activeCam.zoom = Math.max(minZ, Math.min(maxZ, Math.abs(activeCam.top) / +cam.zoomKpc));
+        }
+        moved = true;
+      }
+      if (Array.isArray(cam.up) && cam.up.length === 3 && cam.up.every(x => Number.isFinite(+x))) {
+        const upVec = new T.Vector3(+cam.up[0], +cam.up[1], +cam.up[2]);
+        if (upVec.lengthSq() > 1e-8) {
+          activeCam.up.copy(upVec.normalize());
+          moved = true;
+        }
+      }
+      if (oCam && Number.isFinite(+cam.orthoTop) && +cam.orthoTop > 0) {
+        const stEl = typeof getStageEl === "function" ? getStageEl() : null;
+        const aspect = (stEl?.clientWidth || 600) / Math.max(stEl?.clientHeight || 400, 1);
+        const hv = +cam.orthoTop;
+        oCam.top = hv; oCam.bottom = -hv; oCam.left = -hv * aspect; oCam.right = hv * aspect;
+        moved = true;
+      }
+      if (oCam && Number.isFinite(+cam.orthoZoom) && +cam.orthoZoom > 0) {
+        const minZ = Number.isFinite(ctrl.minZoom) && ctrl.minZoom > 0 ? ctrl.minZoom : 0.05;
+        const maxZ = Number.isFinite(ctrl.maxZoom) && ctrl.maxZoom > 0 ? ctrl.maxZoom : 200;
+        oCam.zoom = Math.max(minZ, Math.min(maxZ, +cam.orthoZoom));
+        moved = true;
+      }
+      if (moved) {
+        oCam?.updateProjectionMatrix?.();
+        if (typeof syncNearPlane === "function") syncNearPlane();
+        activeCam.lookAt(ctrl.target);
+        ctrl.update();
+      }
+    }
     render();
   }
 
+  let customLutSpecies = null;
   function applyRenderStudio(state = {}) {
     if (!state || typeof state !== "object") return;
     if (state.volume && typeof state.volume === "object") {
@@ -505,23 +604,29 @@ export function attachRenderStudioParity(ctx) {
         if (Number.isFinite(+v.densityFloor)) tfPatch.lo = +v.densityFloor;
         if (Number.isFinite(+v.densityCeiling)) tfPatch.hi = +v.densityCeiling;
       }
-      if (typeof v.colormap === "string" && CMAPS.includes(v.colormap)) tfPatch.cmap = v.colormap;
+      const resolvedCmap = typeof v.colormap === "string" ? v.colormap : "inferno";
+      if (typeof v.colormap === "string" && Array.isArray(CMAPS) && CMAPS.includes(v.colormap)) tfPatch.cmap = v.colormap;
       if (Object.keys(tfPatch).length > 0) setTransfer(tfPatch);
       if (v.quality === "draft") studioQualitySpv = 0.65;
       else if (v.quality === "ultra") studioQualitySpv = 2.2;
       else if (v.quality === "balanced") studioQualitySpv = null;
-      if (studioQualitySpv !== null && U?.uSpv) U.uSpv.value = studioQualitySpv;
+      if (studioQualitySpv !== null && U?.uSpv) {
+        U.uSpv.value = adaptiveCtl ? adaptiveCtl.clampExactSpv(studioQualitySpv) : studioQualitySpv;
+      }
       if (RM?.lutTex?.image?.data && typeof lut === "function") {
         const curLast = getLastCmap ? getLastCmap() : null;
-        const needsCustomLut =
-          (typeof v.colormap === "string" && v.colormap !== "inferno") ||
+        const hasCustomTransform =
           Math.abs((v.gamma ?? 1.0) - 1.0) > 1e-3 ||
           (v.scaleMode ?? "log") !== "log" ||
           Boolean(v.isoEnabled) ||
+          !(Array.isArray(CMAPS) && CMAPS.includes(resolvedCmap));
+        const needsCustomLut =
+          hasCustomTransform ||
+          resolvedCmap !== "inferno" ||
           curLast === "__studio_custom__";
         if (needsCustomLut) {
           const lutBytes = buildStudioLutBytes(
-            typeof v.colormap === "string" ? v.colormap : "inferno",
+            resolvedCmap,
             v.gamma ?? 1.0,
             v.scaleMode ?? "log",
             v.isoEnabled ?? false,
@@ -529,7 +634,8 @@ export function attachRenderStudioParity(ctx) {
           );
           RM.lutTex.image.data.set(lutBytes);
           RM.lutTex.needsUpdate = true;
-          setLastCmap?.("__studio_custom__");
+          setLastCmap?.(hasCustomTransform ? "__studio_custom__" : resolvedCmap);
+          customLutSpecies = hasCustomTransform ? (ctx.getSpecies?.() ?? null) : null;
         }
       }
       if (studioTf2d?.enabled) applyStudioTf2dUniforms();
@@ -579,8 +685,14 @@ export function attachRenderStudioParity(ctx) {
     setPostFx,
     setClipPlanes,
     setTransferFunction2D,
+    isStudioTf2dActive: () => Boolean(studioTf2d?.enabled),
+    applyStudioTf2dUniforms,
+    getStudioTf2dPresetId: () => (studioTf2d?.enabled ? studioTf2d.presetId : null),
+    buildStudioLutBytes,
     setStudioOverlays,
     compositePostFxToCanvas,
+    blitMat,
+    getPostFxState: () => ({ ...studioPostFx }),
     setStars: setStarsCompat,
     hasShaderPostFx,
     renderWithPostFx,
@@ -589,6 +701,7 @@ export function attachRenderStudioParity(ctx) {
     setMovieQualitySuspend: on => { movieQualitySuspend = !!on; },
     applyTurntableSweep,
     disposeParity,
+    getCustomLutSpecies: () => (getLastCmap?.() === "__studio_custom__" ? customLutSpecies : null),
   };
 }
 
@@ -596,6 +709,130 @@ export function attachRenderStudioParity(ctx) {
  * Shared viewer3d parity methods (getExportCube, getCameraPose, renderMovieFrame, endMovie,
  * availableCompareFields, captureCompareFrames) for hosted ICM, IGM, and ISM viewers.
  */
+export function buildExportCube({
+  maxN = 128,
+  manifest,
+  species,
+  mode,
+  isVel,
+  fld,
+  TEX,
+  keyOf,
+  half,
+  half2,
+  mask0,
+  fieldTf,
+  lab,
+  VOL,
+  boxScale = 1,
+  lut,
+  RM,
+  lastCmap,
+  customLutSpecies = null,
+  projMode = "persp",
+  hVis,
+  camera,
+  controls,
+  perspCam,
+  orthoCam,
+  curFov,
+  toDisk,
+  galaxy,
+}) {
+  const k = species;
+  if (!manifest || !k || mode === "emission" || isVel(k) || !fld(k)) {
+    return { error: "No gas cube for this view" };
+  }
+  const fovDeg = Number.isFinite(+perspCam?.fov) && +perspCam.fov > 0
+    ? +perspCam.fov
+    : (Number.isFinite(+curFov) && +curFov > 0 ? +curFov : 45);
+  const tanHalf = Math.max(Math.tan(fovDeg * Math.PI / 360), 1e-4);
+  const hv = projMode === "ortho"
+    ? (typeof hVis === "function"
+        ? Math.max(1e-4, hVis())
+        : Math.max(1e-4, (orthoCam?.top || 100) / Math.max(orthoCam?.zoom || 1, 1e-4)))
+    : camera.position.distanceTo(controls.target) * tanHalf;
+  const orthoAspect = orthoCam && orthoCam.top > 0 && Number.isFinite(orthoCam.right)
+    ? orthoCam.right / orthoCam.top
+    : 1;
+  const aspect = Math.max(1, perspCam?.aspect || orthoAspect || 1);
+  const seen = hv * aspect;
+  const L = (seen <= half("L1") ? ["L1", "L0"] : ["L0", "L1"]).find(l => {
+    const it = TEX.get(keyOf("gas", k, l));
+    const m = (manifest?.levels?.[l]?.n || 256) >> 1;
+    return it?.sub && it.sub.length === m * m * m;
+  });
+  if (!L) return { error: "The cube is still loading" };
+  const it = TEX.get(keyOf("gas", k, L));
+  const src = it.sub;
+  let data = src;
+  let n = Math.round(Math.cbrt(src.length));
+  while (n > maxN) {
+    data = half2(data, n);
+    n >>= 1;
+  }
+  if (data === src) data = src.slice();
+  const f = fld(k);
+  const s = fieldTf(k, "volume");
+  const fullN = it.n || manifest?.levels?.[L]?.n || 2 * n;
+  const rawMask = L === "L0" ? (typeof mask0 === "function" ? mask0() : 0) : 0;
+  const mask = Number.isFinite(rawMask) && rawMask > 0 && rawMask < 1e8 ? rawMask : 0;
+  const isCustomLut =
+    lastCmap === "__studio_custom__" &&
+    RM?.lutTex?.image?.data?.length === 1024 &&
+    (!customLutSpecies || customLutSpecies === k);
+  let exportPos = toDisk(camera.position);
+  const exportTarget = toDisk(controls.target);
+  if (projMode === "ortho") {
+    const dx = exportPos[0] - exportTarget[0];
+    const dy = exportPos[1] - exportTarget[1];
+    const dz = exportPos[2] - exportTarget[2];
+    const len = Math.hypot(dx, dy, dz);
+    const dMatch = hv / tanHalf;
+    if (len > 1e-8) {
+      const scaleDist = dMatch / len;
+      exportPos = [
+        exportTarget[0] + dx * scaleDist,
+        exportTarget[1] + dy * scaleDist,
+        exportTarget[2] + dz * scaleDist,
+      ];
+    } else {
+      exportPos = [exportTarget[0], exportTarget[1], exportTarget[2] + dMatch];
+    }
+  }
+  return {
+    n,
+    half: half(L),
+    level: L,
+    data,
+    stride: Math.max(1, Math.round(fullN / n)),
+    mask,
+    field: k,
+    label: lab(k),
+    units: f.units || "",
+    vmin: f.vmin,
+    vmax: f.vmax,
+    lo: +s.lo,
+    hi: +s.hi,
+    opacity: +s.opacity,
+    volK: VOL.k / (boxScale || 1),
+    volGain: VOL.gain,
+    cmap: isCustomLut ? `${s.cmap} (custom)` : s.cmap,
+    lut: isCustomLut ? RM.lutTex.image.data.slice() : lut(s.cmap),
+    camera: {
+      pos: exportPos,
+      target: exportTarget,
+      up: toDisk(camera.up),
+      fov: fovDeg,
+    },
+    galaxy: {
+      sim: galaxy?.sim || "",
+      id: galaxy?.id ?? "",
+      z: galaxy?.z ?? null,
+    },
+  };
+}
+
 export function createViewerParityMethods(ctx) {
   const {
     RM,
@@ -691,6 +928,8 @@ export function createViewerParityMethods(ctx) {
     setCmpCapturing,
     emission,
     studioParity,
+    getCamera,
+    onMovieActiveChange,
   } = ctx;
 
   function compareUnitFamily(key, isEmis) {
@@ -1015,12 +1254,22 @@ export function createViewerParityMethods(ctx) {
   }
 
   function getCameraPose() {
+    const proj = getProjMode();
+    const activeCam = typeof getCamera === "function"
+      ? getCamera()
+      : (proj === "ortho" && orthoCam ? orthoCam : camera);
     return {
-      position: camera.position.toArray(),
+      position: activeCam.position.toArray(),
       target: controls.target.toArray(),
-      up: camera.up.toArray(),
+      up: activeCam.up.toArray(),
       fov: getCurFov(),
-      projection: getProjMode(),
+      projection: proj,
+      ...(proj === "ortho"
+        ? {
+            orthoZoom: Number(orthoCam?.zoom) || 1,
+            ...(Number.isFinite(orthoCam?.top) ? { orthoTop: orthoCam.top } : {}),
+          }
+        : {}),
     };
   }
 
@@ -1044,6 +1293,7 @@ export function createViewerParityMethods(ctx) {
     const apply = () => {
       if (getSpinRaf()) { cancelAnimationFrame(getSpinRaf()); clearSpinRaf(); }
       studioParity?.setMovieQualitySuspend?.(true);
+      onMovieActiveChange?.(true);
       setMovieH(h);
       renderer.setPixelRatio(1);
       renderer.setSize(w, h, false);
@@ -1102,6 +1352,7 @@ export function createViewerParityMethods(ctx) {
     movieGen++;
     setMovieH(0);
     studioParity?.setMovieQualitySuspend?.(false);
+    onMovieActiveChange?.(false);
     if (!movieSaved || getDisposed()) {
       movieSaved = null;
       return;
@@ -1120,65 +1371,41 @@ export function createViewerParityMethods(ctx) {
   }
 
   function getExportCube(maxN = 128) {
-    const manifest = getManifest();
-    const k = getSpecies();
-    const curMode = getMode();
-    if (!manifest || !k || curMode === "emission" || isVel(k) || !fld(k)) {
-      return { error: "No gas cube for this view" };
-    }
-    const seen = camera.position.distanceTo(controls.target) * Math.tan(perspCam.fov * Math.PI / 360) * Math.max(1, perspCam.aspect || 1);
-    const L = (seen <= half("L1") ? ["L1", "L0"] : ["L0", "L1"]).find(l => {
-      const it = TEX.get(keyOf("gas", k, l));
-      const m = (manifest?.levels?.[l]?.n || 256) >> 1;
-      return it?.sub && it.sub.length === m * m * m;
-    });
-    if (!L) return { error: "The cube is still loading" };
-    const it = TEX.get(keyOf("gas", k, L));
-    const src = it.sub;
-    let data = src;
-    let n = Math.round(Math.cbrt(src.length));
-    while (n > maxN) {
-      data = half2(data, n);
-      n >>= 1;
-    }
-    if (data === src) data = src.slice();
-    const f = fld(k);
-    const s = fieldTf(k, "volume");
+    const projMode = typeof getProjMode === "function" ? getProjMode() : "persp";
+    const activeCam = typeof getCamera === "function"
+      ? getCamera()
+      : (projMode === "ortho" && orthoCam ? orthoCam : camera);
     const gm = getGalaxyMeta ? getGalaxyMeta() : {};
-    const fullN = it.n || manifest?.levels?.[L]?.n || 2 * n;
-    const rawMask = L === "L0" ? mask0() : 0;
-    const mask = Number.isFinite(rawMask) && rawMask > 0 && rawMask < 1e8 ? rawMask : 0;
-    return {
-      n,
-      half: half(L),
-      level: L,
-      data,
-      stride: Math.max(1, Math.round(fullN / n)),
-      mask,
-      field: k,
-      label: lab(k),
-      units: f.units || "",
-      vmin: f.vmin,
-      vmax: f.vmax,
-      lo: +s.lo,
-      hi: +s.hi,
-      opacity: +s.opacity,
-      volK: VOL.k / (getBoxScale?.() || 1),
-      volGain: VOL.gain,
-      cmap: s.cmap,
-      lut: lut(s.cmap),
-      camera: {
-        pos: toDisk(camera.position),
-        target: toDisk(controls.target),
-        up: toDisk(camera.up),
-        fov: perspCam.fov,
-      },
-      galaxy: {
-        sim: gm.sim || "",
-        id: gm.id ?? "",
-        z: gm.z ?? null,
-      },
-    };
+    return buildExportCube({
+      maxN,
+      manifest: getManifest(),
+      species: getSpecies(),
+      mode: getMode(),
+      isVel,
+      fld,
+      TEX,
+      keyOf,
+      half,
+      half2,
+      mask0,
+      fieldTf,
+      lab,
+      VOL,
+      boxScale: getBoxScale?.() || 1,
+      lut,
+      RM,
+      lastCmap: getLastCmap?.() ?? null,
+      customLutSpecies: studioParity?.getCustomLutSpecies?.() ?? null,
+      projMode,
+      hVis,
+      camera: activeCam,
+      controls,
+      perspCam,
+      orthoCam,
+      curFov: getCurFov?.(),
+      toDisk,
+      galaxy: { sim: gm.sim || "", id: gm.id ?? "", z: gm.z ?? null },
+    });
   }
 
   return {
