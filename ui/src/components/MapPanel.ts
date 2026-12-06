@@ -30,7 +30,7 @@ interface FieldMapResponse {
   half_extent_kpc: number;
   p5: number;
   p99: number;
-  values: Array<number | null>;
+  values: ArrayLike<number | null>;
   /** CLOUDY grid used for ion fields, e.g. `c23-fg20`. */
   model?: string;
   /** `snapshot_x_HI` when H I comes from the snapshot's own neutral fraction. */

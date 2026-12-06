@@ -1158,7 +1158,8 @@ button {
   transition: flex-basis 160ms var(--ease-crisp), flex-grow 160ms var(--ease-crisp);
 }
 
-.split-workspace.is-dragging iframe {
+.split-workspace.is-dragging iframe,
+.cgs-dnd-active iframe {
   pointer-events: none;
 }
 
@@ -4144,6 +4145,7 @@ input[type='range']::-webkit-slider-thumb:hover {
 .settings-row.is-dependent-off .settings-row-text,
 [aria-disabled='true'].segmented-btn,
 [aria-disabled='true'].settings-switch,
+[aria-disabled='true'].settings-text-input,
 .menu-option[aria-disabled='true'],
 .sb-icon-btn[aria-disabled='true'],
 .terminal-preset-btn[aria-disabled='true'] {

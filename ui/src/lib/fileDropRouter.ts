@@ -16,6 +16,7 @@ export type DroppedFileCategory =
   | 'spectrum-table'
   | 'ds9-region'
   | 'numpy-volume'
+  | 'universal-importer'
   | 'unknown';
 
 export type DroppedFileLoader =
@@ -105,7 +106,7 @@ export function classifyDroppedFile(filenameOrPath: string): DroppedFileRoute {
     ext === '.hdf5' ||
     ext === '.h5' ||
     ext === '.cgs-snap' ||
-    /(?:^|[\\/])snapdir[_-][^\\/]*$/i.test(filenameOrPath.trim())
+    /(?:^|[\\/])(?:snapdir[_-][^\\/]*|output_\d+[^\\/]*)$/i.test(filenameOrPath.trim())
   ) {
     return {
       category: 'hdf5',
@@ -154,6 +155,34 @@ export function classifyDroppedFile(filenameOrPath: string): DroppedFileRoute {
     };
   }
 
+  const universalImporterExts = new Set([
+    '.tipsy',
+    '.std',
+    '.enzo',
+    '.ipac',
+    '.tbl',
+    '.tab',
+    '.arrow',
+    '.ipc',
+    '.cgsarrow',
+    '.hierarchy',
+    '.ramses',
+    '.hydro',
+  ]);
+  const isRamsesInfoTxt = /^info_.*\.txt$/i.test(filename);
+  const isEnzoParam = /^(?:dd|rd)\d+$/i.test(filename);
+  if (universalImporterExts.has(ext) || isRamsesInfoTxt || isEnzoParam) {
+    return {
+      category: 'universal-importer',
+      targetWorkspace: 'cgm',
+      loader: 'universal-importer',
+      label: 'Simulation / Table Import',
+      filename,
+      extension: ext,
+      supported: true,
+    };
+  }
+
   return {
     category: 'unknown',
     targetWorkspace: 'cgm',
@@ -163,6 +192,143 @@ export function classifyDroppedFile(filenameOrPath: string): DroppedFileRoute {
     extension: ext,
     supported: false,
   };
+}
+
+export interface DroppedFileEntry<T = string> {
+  item: T;
+  name: string;
+  route: DroppedFileRoute;
+}
+
+export interface MultiFileDropPlan<T = string> {
+  routes: DroppedFileEntry<T>[];
+  unsupported: DroppedFileEntry<T>[];
+  collapsedShardGroups: number;
+}
+
+export interface BrowserDropItemLike {
+  kind?: string;
+  webkitGetAsEntry?: () => { isDirectory?: boolean; isFile?: boolean; name?: string } | null;
+}
+
+export interface BrowserDropFileLike {
+  name: string;
+  size: number;
+  type?: string;
+}
+
+/**
+ * Parse `<prefix>.<digits>.(hdf5|h5)` so multi-shard snapshot drops collapse to one load.
+ */
+export function parseHdf5ShardName(
+  filenameOrPath: string,
+): { groupKey: string; shardIndex: number } | null {
+  const base = basenameOfPath(filenameOrPath).trim();
+  const match = base.match(/^(.+)\.(\d+)\.(hdf5|h5)$/i);
+  if (!match) return null;
+  const shardIndex = Number.parseInt(match[2], 10);
+  if (!Number.isFinite(shardIndex)) return null;
+  return {
+    groupKey: `${match[1].toLowerCase()}.${match[3].toLowerCase()}`,
+    shardIndex,
+  };
+}
+
+const CATEGORY_LOAD_PRIORITY: Record<DroppedFileCategory, number> = {
+  fits: 0,
+  hdf5: 1,
+  'numpy-volume': 1,
+  'universal-importer': 2,
+  'spectrum-table': 3,
+  'ds9-region': 4,
+  unknown: 5,
+};
+
+/**
+ * Route a batch of dropped files: collapses multi-shard HDF5 siblings to their lowest-index
+ * shard and orders compatible companion files (e.g. `.fits` before `.reg`) deterministically.
+ */
+export function planMultiFileDrop<T>(
+  items: readonly T[],
+  getName: (item: T) => string,
+): MultiFileDropPlan<T> {
+  const supported: DroppedFileEntry<T>[] = [];
+  const unsupported: DroppedFileEntry<T>[] = [];
+
+  for (const item of items) {
+    const name = getName(item);
+    if (typeof name !== 'string' || name.trim().length === 0) continue;
+    const route = classifyDroppedFile(name);
+    const entry: DroppedFileEntry<T> = { item, name, route };
+    if (route.supported) {
+      supported.push(entry);
+    } else {
+      unsupported.push(entry);
+    }
+  }
+
+  // Collapse multi-shard HDF5 drops (e.g. snap_099.0.hdf5 + snap_099.1.hdf5) to the lowest shard index.
+  const shardGroups = new Map<string, Array<{ entry: DroppedFileEntry<T>; shardIndex: number; order: number }>>();
+  const deduped: Array<{ entry: DroppedFileEntry<T>; order: number }> = [];
+
+  supported.forEach((entry, order) => {
+    if (entry.route.category === 'hdf5') {
+      const shard = parseHdf5ShardName(entry.name);
+      if (shard) {
+        const list = shardGroups.get(shard.groupKey) ?? [];
+        list.push({ entry, shardIndex: shard.shardIndex, order });
+        shardGroups.set(shard.groupKey, list);
+        return;
+      }
+    }
+    deduped.push({ entry, order });
+  });
+
+  let collapsedShardGroups = 0;
+  for (const group of shardGroups.values()) {
+    group.sort((a, b) => a.shardIndex - b.shardIndex || a.order - b.order);
+    if (group.length > 1) collapsedShardGroups += 1;
+    deduped.push({ entry: group[0].entry, order: group[0].order });
+  }
+
+  deduped.sort((a, b) => {
+    const pa = CATEGORY_LOAD_PRIORITY[a.entry.route.category];
+    const pb = CATEGORY_LOAD_PRIORITY[b.entry.route.category];
+    return pa - pb || a.order - b.order;
+  });
+
+  return {
+    routes: deduped.map((d) => d.entry),
+    unsupported,
+    collapsedShardGroups,
+  };
+}
+
+/**
+ * Detect a dropped directory in browser DnD via `webkitGetAsEntry()?.isDirectory`,
+ * falling back to 0-byte extensionless `File` heuristics when `items` is unavailable.
+ */
+export function isBrowserDirectoryEntry(
+  file: BrowserDropFileLike,
+  item?: BrowserDropItemLike | null,
+): boolean {
+  if (item && typeof item.webkitGetAsEntry === 'function') {
+    try {
+      const entry = item.webkitGetAsEntry();
+      if (entry && typeof entry.isDirectory === 'boolean') {
+        return entry.isDirectory;
+      }
+    } catch {
+      // fall through to 0-byte heuristic
+    }
+  }
+  const ext = extractFileExtension(file.name);
+  return file.size === 0 && (file.type ?? '') === '' && ext === '';
+}
+
+export function getFolderDropRejectionMessage(folderName: string): string {
+  const label = basenameOfPath(folderName).trim() || 'folder';
+  return `Folder "${label}" cannot be uploaded directly in the browser (0-byte directory entry). Open it by local path in Open Simulation or use the desktop app.`;
 }
 
 export function isSupportedDroppedFile(filenameOrPath: string): boolean {
@@ -546,12 +712,21 @@ export function parseSpectrumTableText(text: string, filename: string): ParsedSp
         ? line.split(',')
         : line.split(/\s+/);
     if (parts.length < 2) continue;
-    const x = Number(parts[0].trim());
-    const y = Number(parts[1].trim());
+    const rawX = parts[0].trim();
+    const rawY = parts[1].trim();
+    if (rawX === '' || rawY === '') {
+      if (xs.length === 0) {
+        if (rawX) xLabel = rawX;
+        if (rawY) yLabel = rawY;
+      }
+      continue;
+    }
+    const x = Number(rawX);
+    const y = Number(rawY);
     if (!Number.isFinite(x) || !Number.isFinite(y)) {
       if (xs.length === 0) {
-        xLabel = parts[0].trim() || xLabel;
-        yLabel = parts[1].trim() || yLabel;
+        xLabel = rawX || xLabel;
+        yLabel = rawY || yLabel;
       }
       continue;
     }

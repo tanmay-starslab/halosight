@@ -184,16 +184,43 @@ describe('volumeDecodeCore', () => {
     assert.equal(sumUint32(lv.histogram), 8);
   });
 
-  it('handles all-NaN f32 cubes safely with finite [0, 1] fallback range', () => {
+  it('handles all-NaN f32 cubes safely with finite [0, 1] fallback range and empty histogram', () => {
     const raw = new Float32Array(8).fill(Number.NaN);
     const res = decodeVolumeBufferCore(raw.buffer);
     const lv = res.levels[0];
     assert.equal(lv.finiteCount, 0);
     assert.equal(lv.minVal, 0);
     assert.equal(lv.maxVal, 1);
+    assert.equal(sumUint32(lv.histogram), 0);
     for (let i = 0; i < lv.data.length; i++) {
       assert.equal(lv.data[i], 0);
     }
+  });
+
+  it('excludes non-finite voxels from histogram[0] in non-emission f32 cubes', () => {
+    // 2^3 = 8 voxels: 3 non-finite (NaN, +Inf, -Inf), 1 at minVal (-4), 4 at maxVal (+4)
+    const raw = new Float32Array([
+      Number.NaN,
+      Number.POSITIVE_INFINITY,
+      Number.NEGATIVE_INFINITY,
+      -4.0,
+      4.0,
+      4.0,
+      4.0,
+      4.0,
+    ]);
+    const res = decodeVolumeBufferCore(raw.buffer, {
+      isEmission: false,
+      packUint8: true,
+      histogramBins: 8,
+    });
+    const lv = res.levels[0];
+    assert.equal(lv.finiteCount, 5);
+    assert.equal(lv.minVal, -4.0);
+    assert.equal(lv.maxVal, 4.0);
+    assert.equal(lv.histogram[0], 1, 'histogram[0] must only count finite minVal voxels, not NaN/Inf');
+    assert.equal(lv.histogram[7], 4);
+    assert.equal(sumUint32(lv.histogram), 5);
   });
 
   it('unpacks SVO ghost-apron quantized bricks with occupancy count and normalized voxels', () => {
@@ -260,6 +287,16 @@ describe('volumeDecodeCore', () => {
     const header = buildCgs3Header({ dim: 4, dtype: 'u8', minVal: 0, maxVal: 1 });
     const truncated = concatBuffers(header, new Uint8Array(12).buffer);
     assert.throws(() => decodeVolumeBufferCore(truncated), /Invalid u8 volume buffer length/);
+
+    // Oversized / trailing bytes on raw u8 payload (2^3 + 3 = 11 bytes) rejected
+    assert.throws(
+      () => decodeVolumeBufferCore(new Uint8Array(11).buffer, { encoding: 'u8' }),
+      /Invalid u8 volume buffer length/,
+    );
+
+    // Oversized / trailing bytes on CGS3 u8 payload (64 + 5 = 69 bytes) rejected
+    const trailingCgs3 = concatBuffers(header, new Uint8Array(69).buffer);
+    assert.throws(() => decodeVolumeBufferCore(trailingCgs3), /Invalid u8 volume buffer length/);
   });
 
   it('validates levelCount, histogramBins, CGS3 cubic dimensions, and SVO paddedDim/truncation', () => {
@@ -314,17 +351,40 @@ describe('volumeDecodeCore', () => {
       /Invalid SVO brick paddedDim/,
     );
 
-    // SVO brick: truncated buffer counts zero-padded voxels in histogram[0] and floors histogramBins
+    // SVO brick: truncated or oversized buffers are rejected instead of silently zero-padding
     const shortSvo = new Uint8Array([255, 255, 255]); // 3 of 8 voxels for paddedDim=2
-    const decodedShort = decodeSvoBrickBufferCore(shortSvo.buffer, {
+    assert.throws(
+      () =>
+        decodeSvoBrickBufferCore(shortSvo.buffer, {
+          paddedDim: 2,
+          minVal: 0,
+          maxVal: 1,
+          histogramBins: 8.9,
+        }),
+      /Invalid SVO brick buffer length/,
+    );
+    const oversizedSvo = new Uint8Array(10).fill(255); // 10 > 8 voxels for paddedDim=2
+    assert.throws(
+      () =>
+        decodeSvoBrickBufferCore(oversizedSvo.buffer, {
+          paddedDim: 2,
+          minVal: 0,
+          maxVal: 1,
+        }),
+      /Invalid SVO brick buffer length/,
+    );
+
+    // Valid-length SVO brick still floors fractional histogramBins safely
+    const exactSvo = new Uint8Array([0, 0, 0, 0, 0, 255, 255, 255]);
+    const decodedExact = decodeSvoBrickBufferCore(exactSvo.buffer, {
       paddedDim: 2,
       minVal: 0,
       maxVal: 1,
       histogramBins: 8.9,
     });
-    assert.equal(decodedShort.histogram.length, 8);
-    assert.equal(decodedShort.histogram[0], 5); // 5 zero-padded voxels
-    assert.equal(decodedShort.histogram[7], 3); // 3 full voxels
-    assert.equal(sumUint32(decodedShort.histogram), 8);
+    assert.equal(decodedExact.histogram.length, 8);
+    assert.equal(decodedExact.histogram[0], 5);
+    assert.equal(decodedExact.histogram[7], 3);
+    assert.equal(sumUint32(decodedExact.histogram), 8);
   });
 });

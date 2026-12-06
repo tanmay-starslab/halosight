@@ -45,6 +45,7 @@ export const GITHUB_REPO_URL = 'https://github.com/tanmay-starslab/halosight';
 
 const ASK_ICON_SVG = renderShellGlassIcon('ask-ai', 18);
 const SIDEBAR_ICON_SVG = renderShellGlassIcon('sidebar-toggle', 20);
+const SETTINGS_ICON_SVG = renderShellGlassIcon('settings-gear', 16);
 const OBJECT_GALAXY_ICON_SVG = renderShellGlassIcon('object-galaxy', 18, 'crumb-icon');
 const SEARCH_PALETTE_ICON_SVG = renderShellGlassIcon('search-palette', 18, 'crumb-search-icon');
 const SPLIT_VIEW_ICON_SVG =
@@ -162,6 +163,10 @@ function ensureTopHeaderStyles(): void {
       gap: 5px;
       padding: 0 8px;
     }
+    .header-explorer-settings {
+      display: none;
+      gap: 5px;
+    }
     .header-split-toggle {
       display: inline-flex;
       align-items: center;
@@ -252,7 +257,8 @@ function ensureTopHeaderStyles(): void {
     }
     @media (max-width: 1100px) {
       .header-macro-label,
-      .header-split-label {
+      .header-split-label,
+      .header-settings-label {
         display: none;
       }
       .header-split-toggle {
@@ -658,6 +664,20 @@ export class TopHeader {
             data-tip-shortcut="Shift+E"
           >Research</button>
         </div>
+
+        <button
+          type="button"
+          class="header-pill-btn header-explorer-settings"
+          data-cmd="open-settings"
+          data-slot="explorer-settings"
+          aria-label="Settings"
+          data-tip-title="Settings"
+          data-tip="Configure appearance, accents, audio, and compute preferences."
+          data-tip-shortcut="⌘,"
+        >
+          ${SETTINGS_ICON_SVG}
+          <span class="header-settings-label">Settings</span>
+        </button>
 
         <button
           type="button"

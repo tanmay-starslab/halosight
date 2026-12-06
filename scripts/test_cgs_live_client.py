@@ -571,6 +571,28 @@ class TestCgsClientV2(unittest.TestCase):
         self.assertEqual(res_idem["ok"], True)
         self.assertEqual(fake_conn_idem.request.call_count, 2)
 
+    def test_binary_payload_decoding_and_negotiation(self) -> None:
+        from pathlib import Path
+        from scripts._cgs_http_common import BINARY_MIME
+
+        fixture = Path(__file__).resolve().parents[1] / "crates/cgs-server/tests/fixtures/binary_payload"
+        raw_bin = (fixture / "payload.bin").read_bytes()
+        expected = json.loads((fixture / "payload.json").read_text(encoding="utf-8"))
+
+        bin_resp = mock.MagicMock()
+        bin_resp.status = 200
+        bin_resp.read.return_value = raw_bin
+        bin_resp.getheader.side_effect = lambda k, d=None: BINARY_MIME if k.lower() == "content-type" else d
+        fake_conn = mock.MagicMock()
+        fake_conn.getresponse.return_value = bin_resp
+
+        c = CgsClient("http://127.0.0.1:8790")
+        with mock.patch("http.client.HTTPConnection", return_value=fake_conn):
+            res = c.maps_panel_grid({"panels": ["T", "density"]}, binary=True)
+        self.assertEqual(dict(res), expected)
+        sent_headers = fake_conn.request.call_args.kwargs["headers"]
+        self.assertTrue(sent_headers["Accept"].startswith(BINARY_MIME))
+
 
 if __name__ == "__main__":
     unittest.main()

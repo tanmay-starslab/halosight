@@ -18,6 +18,7 @@ import { iconSvg } from './IconSprite';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { escapeHtml } from '../utils/mathFormat';
 import { formatShortcutLabel } from '../lib/shortcutKeys';
+import { SHORTCUT_GROUPS, shortcutExplorerNote, shortcutScope } from './ShortcutsModal';
 const BIBTEX_ALL = `@article{Nelson2019TNG,
   author  = {{Nelson}, D. and {Springel}, V. and {Pillepich}, A. and {Rodriguez-Gomez}, V. and {Torrey}, P. and {Genel}, S. and {Vogelsberger}, M. and {Pakmor}, R. and {Marinacci}, F. and {Weinberger}, R. and {Kelley}, L. and {Lovell}, M. and {Diemer}, B. and {Hernquist}, L.},
   title   = "{The IllustrisTNG simulations: public data release}",
@@ -231,6 +232,42 @@ function extractScaleBreakdown(
     return a.key.localeCompare(b.key);
   });
   return entries;
+}
+
+export function renderHelpShortcutsHtml(): string {
+  const groupsHtml = SHORTCUT_GROUPS.map((group) => {
+    const rowsHtml = group.items
+      .map((item) => {
+        const keysHtml = item.keys
+          .map((k) => `<kbd>${escapeHtml(formatShortcutLabel(k))}</kbd>`)
+          .join(' / ');
+        const notes = [shortcutScope(group, item), shortcutExplorerNote(group, item)].filter(Boolean);
+        const notesHtml = notes.length
+          ? notes.map((n) => `<span class="help-shortcut-tag">${escapeHtml(n)}</span>`).join(' ')
+          : '<span class="help-shortcut-tag is-global">All tabs</span>';
+        return `<tr><td>${keysHtml}</td><td>${escapeHtml(item.description)}</td><td>${notesHtml}</td></tr>`;
+      })
+      .join('');
+    return `
+      <section class="help-shortcut-group" data-help-shortcuts-group="${group.id}">
+        <h4 class="help-shortcut-group-title">${escapeHtml(group.title)}${
+          group.scope ? ` <span class="shortcuts-scope">${escapeHtml(group.scope)}</span>` : ''
+        }</h4>
+        <table class="help-table">
+          <thead><tr><th>Key</th><th>Action</th><th>Scope / Mode</th></tr></thead>
+          <tbody>${rowsHtml}</tbody>
+        </table>
+      </section>
+    `;
+  }).join('');
+
+  return `
+    <h3>Keyboard Shortcuts &amp; Shareable Deep-Link URLs</h3>
+    <p class="help-shortcuts-note">
+      Mirrors the <kbd>?</kbd> reference. Shortcuts marked <strong>Research mode only</strong> are blocked while Explorer mode is active.
+    </p>
+    ${groupsHtml}
+  `;
 }
 
 export class HelpModal {
@@ -690,7 +727,7 @@ export class HelpModal {
       case 'quickstart':
         return `
           <h3>Quick Start</h3>
-          <p><strong>HaloSight</strong> is a desktop &amp; browser astrophysical workstation spanning 10 orders of magnitude in physical scale — from <strong>31 AU</strong> molecular filaments to <strong>303 Mpc</strong> cosmic web volumes.</p>
+          <p><strong>HaloSight</strong> is a desktop &amp; browser astrophysical workstation spanning 12 orders of magnitude in physical scale — from <strong>31 AU</strong> molecular filaments to <strong>303 Mpc</strong> cosmic web volumes.</p>
           <ul>
             <li><strong>Select a Cosmic Scale &amp; Object:</strong> Use the left Object Rail (toggleable with <kbd>\\</kbd>) or press <kbd>${formatShortcutLabel('Mod+K')}</kbd> to fuzzy-search all <strong>901 catalog objects</strong> immediately. Pin favorite halos with the star icon (<code>★</code>) and filter them via the <strong>Saved</strong> pill.</li>
             <li><strong>Explore in 3D:</strong> Left-drag to orbit, Right-drag or Shift+Left-drag to pan, Scroll/pinch to zoom, Click inside the cube to re-aim the 3D sightline beam, Double-click to zoom into a sub-volume at higher LOD.</li>
@@ -778,25 +815,7 @@ export class HelpModal {
         `;
       case 'shortcuts':
         return `
-          <h3>Keyboard Shortcuts &amp; Shareable Deep-Link URLs</h3>
-          <table class="help-table">
-            <thead><tr><th>Key</th><th>Action</th></tr></thead>
-            <tbody>
-              <tr><td><kbd>${formatShortcutLabel('Mod+K')}</kbd></td><td>Open Command Palette (fuzzy search objects, fields, lines)</td></tr>
-              <tr><td><kbd>\\</kbd> / <kbd>${formatShortcutLabel('Mod+B')}</kbd></td><td>Toggle Left Object Rail sidebar</td></tr>
-              <tr><td><kbd>Alt+1</kbd> / <kbd>Alt+2</kbd> / <kbd>Alt+3</kbd></td><td>Switch Layout: Split 3D + Spectra / 3D Focus / Spectra Focus</td></tr>
-              <tr><td><kbd>1</kbd> / <kbd>2</kbd> / <kbd>3</kbd> / <kbd>0</kbd></td><td>3D Camera Presets: Face-on / Edge-on / Isometric / Reset</td></tr>
-              <tr><td><kbd>[</kbd> / <kbd>]</kbd> / <kbd>←</kbd> / <kbd>→</kbd></td><td>Step to previous / next hosted sightline in the Spectra scrubber (inside the focused 3D view, arrows orbit the camera)</td></tr>
-              <tr><td><kbd>Space</kbd></td><td>Re-cast 16-Ion Sightline Ray</td></tr>
-              <tr><td><kbd>L</kbd></td><td>Copy shareable deep-link URL for active scale, object, layout, and theme</td></tr>
-              <tr><td><kbd>O</kbd></td><td>Toggle Hands-Free 3D Auto-Orbit</td></tr>
-              <tr><td><kbd>H</kbd></td><td>Toggle Hands-Free Webcam Head &amp; Hand Tracking</td></tr>
-              <tr><td><kbd>R</kbd></td><td>Re-center 3D Camera &amp; reset zoom</td></tr>
-              <tr><td><kbd>T</kbd></td><td>Toggle dark/light theme</td></tr>
-              <tr><td><kbd>Tab</kbd> / <kbd>⇧Tab</kbd></td><td>Keyboard navigation with focus rings (focus trapped inside open modals)</td></tr>
-              <tr><td><kbd>Esc</kbd></td><td>Close open modal, menu, or popover and restore focus to trigger</td></tr>
-            </tbody>
-          </table>
+          ${renderHelpShortcutsHtml()}
           <div class="help-deeplink-box">
             <div class="help-deeplink-row">
               <strong>Shareable Deep-Link URL &amp; State Persistence</strong>

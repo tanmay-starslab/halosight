@@ -910,12 +910,22 @@ describe('RenderStudioPanel follows the shared 3D control rules (portals/shared/
       assert.notEqual(el.querySelector('[data-rs-cam-bookmark="iso"]')!.disabled, true, 'iso is an axis view, not a halo view');
       assert.equal(fov.min, '15');
 
+      const infernoTip = el.querySelector('[data-rs-cmap="inferno"]')!.getAttribute('data-tooltip');
       panel.applyView3dRules({
-        rules: view3dControlRules({ ...facts, scale: 'CGM', hostR200cKpc: 200, projection: 'persp', starsOn: true }),
+        rules: view3dControlRules({ ...facts, colorblindSafe: true }),
+        view: { ...view, cmap: 'cividis' },
+      });
+      expect('[data-rs-cmap="inferno"]', 'Colorblind-Safe Palette is on (Settings)');
+      expect('[data-rs-cmap="viridis"]', 'Colorblind-Safe Palette is on (Settings)');
+
+      panel.applyView3dRules({
+        rules: view3dControlRules({ ...facts, scale: 'CGM', hostR200cKpc: 200, projection: 'persp', starsOn: true, colorblindSafe: false }),
         view: { ...view, projection: 'persp' },
       });
       assert.equal(fov.disabled, false);
       assert.equal(fov.getAttribute('data-tooltip'), fovTip);
+      assert.equal(el.querySelector('[data-rs-cmap="inferno"]')!.disabled, false);
+      assert.equal(el.querySelector('[data-rs-cmap="inferno"]')!.getAttribute('data-tooltip'), infernoTip);
       assert.equal(el.querySelector('[data-rs-toggle-ctrl="ov-virial"]')!.disabled, false);
       assert.equal(el.querySelector('[data-rs-control="stars-bright"]')!.disabled, false);
     } finally {

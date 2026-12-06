@@ -607,6 +607,10 @@ function ensureMacroRecorderStyles(): void {
       font-family: var(--font-mono);
       font-size: 11.5px;
     }
+    .mrm-param-input[aria-invalid='true'] {
+      border-color: #ef4444;
+      box-shadow: 0 0 0 2px rgba(239, 68, 68, 0.22);
+    }
     .mrm-right {
       display: flex;
       flex-direction: column;
@@ -857,6 +861,40 @@ function ensureMacroRecorderStyles(): void {
     }
   `;
   document.head.appendChild(style);
+}
+
+export function parseMacroParamInputValue(
+  raw: string,
+  kind: MacroParam['kind'],
+): { ok: true; value: string | number | boolean } | { ok: false; error: string } {
+  const trimmed = raw.trim();
+  if (kind === 'integer') {
+    if (!/^[+-]?\d+$/.test(trimmed)) {
+      return { ok: false, error: 'Expected a whole integer' };
+    }
+    const n = Number(trimmed);
+    if (!Number.isSafeInteger(n)) {
+      return { ok: false, error: 'Integer out of safe range' };
+    }
+    return { ok: true, value: n };
+  }
+  if (kind === 'float') {
+    if (!trimmed) {
+      return { ok: false, error: 'Expected a finite number' };
+    }
+    const n = Number(trimmed);
+    if (!Number.isFinite(n)) {
+      return { ok: false, error: 'Expected a finite number' };
+    }
+    return { ok: true, value: n };
+  }
+  if (kind === 'boolean') {
+    const low = trimmed.toLowerCase();
+    if (low === 'true' || low === '1') return { ok: true, value: true };
+    if (low === 'false' || low === '0') return { ok: true, value: false };
+    return { ok: false, error: 'Expected true or false' };
+  }
+  return { ok: true, value: raw };
 }
 
 export class MacroRecorderModal {
@@ -1394,21 +1432,24 @@ export class MacroRecorderModal {
         const name = inp.dataset.paramName!;
         const kind = (inp.dataset.paramKind ?? 'string') as MacroParam['kind'];
         const existing = lifted.find((p) => p.name === name);
-        let parsedVal: string | number | boolean = inp.value;
-        if (kind === 'integer') {
-          const n = Number.parseInt(inp.value, 10);
-          parsedVal = Number.isFinite(n) ? n : 0;
-        } else if (kind === 'float') {
-          const n = Number.parseFloat(inp.value);
-          parsedVal = Number.isFinite(n) ? n : 0;
-        } else if (kind === 'boolean') {
-          parsedVal = inp.value.trim().toLowerCase() === 'true';
+        const priorVal = macroStore.get().paramOverrides[name]?.value ?? existing?.value ?? '';
+        const parsed = parseMacroParamInputValue(inp.value, kind);
+        if (!parsed.ok) {
+          inp.setAttribute('aria-invalid', 'true');
+          inp.value = String(priorVal);
+          this.statusEl.textContent = `Invalid ${kind} for "${name}": ${parsed.error}`;
+          this.opts.onNotify?.(
+            `Invalid parameter "${name}"`,
+            `${parsed.error}; kept previous value (${String(priorVal)})`,
+          );
+          return;
         }
+        inp.removeAttribute('aria-invalid');
         macroStore.setParamOverride({
           name,
           label: existing?.label ?? name,
           kind,
-          value: parsedVal,
+          value: parsed.value,
           unit: existing?.unit ?? null,
           description: existing?.description ?? '',
         });

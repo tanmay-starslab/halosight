@@ -40,7 +40,9 @@
       "../portals": "portals",
       "../docs-site": "docs-site",
       "../toolkits": "toolkits",
-      "../scripts": "scripts"
+      "../scripts": "scripts",
+      "../THIRD_PARTY_LICENSES.md": "THIRD_PARTY_LICENSES.md",
+      "../LICENSE": "LICENSE"
     },
     "icon": [
       "icons/32x32.png",

@@ -2768,7 +2768,32 @@ vec3 starAt(vec3 p, int l) {`)
     setOrbit: on => setOrbit(on), getFullOrbit: () => fullOrbit, getOrbitDeg: () => orbitDeg, setOrbitDeg: v => { orbitDeg = v; },
     getMode: () => mode, render,
   });
-  Object.assign(viewer, {getSceneSnapshot, applySceneSnapshot, getDeepLink: writeCamUrl, copyCamLink,
+  function getFieldLegend(k = species, m = mode) {
+    if (!manifest || (!k && m !== "emission")) return null;
+    if (m === "emission") {
+      const s = fieldTf(k, m);
+      return { species: k || species || "nH", mode: m, cmap: s.cmap, lo: s.lo, hi: s.hi, isLog: true, units: "erg s^-1 cm^-2 arcsec^-2", words: null };
+    }
+    if (!k) return null;
+    if (isVel(k)) {
+      if (!VELI) return null;
+      const v = velView(k), s = fieldTf(k, m);
+      return { species: k, mode: m, cmap: s.cmap, lo: s.lo, hi: s.hi, isLog: false, units: VELI.units || "km/s", signed: Boolean(v?.signed), words: v?.words ?? null };
+    }
+    const f = fld(k);
+    if (!f?.cubes) return null;
+    const s = fieldTf(k, m);
+    const integ = m === "integral";
+    const units = integ ? (weighted(k) ? (f.units || "") : (f.proj?.units || "cm^-2")) : (f.units || "");
+    let lo = s.lo, hi = s.hi;
+    if (k === species && m === mode && tfOn() && tfs[species]?.win) {
+      lo = tfs[species].win[0];
+      hi = tfs[species].win[1];
+    }
+    return { species: k, mode: m, cmap: s.cmap, lo, hi, isLog: true, units, words: null };
+  }
+
+  Object.assign(viewer, {getSceneSnapshot, applySceneSnapshot, getFieldLegend, getDeepLink: writeCamUrl, copyCamLink,
     ...studioParity,
     exportPNG, exportSVG, exportPDF, exportHTML, exportJSON,
     selectHalo: (h, o) => haloOverlay.selectHalo(h, o), clearHalo: () => haloOverlay.clearSelection(),

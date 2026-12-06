@@ -582,7 +582,7 @@ const SURVEY_TOGGLES = [
 
 const MODULE_TOGGLES = [
   { id: 'radial', label: 'Radial Profiles (Voit+15 / Mazzotta+04)' },
-  { id: 'voronoi', label: 'Voronoi Render (Byrohl+25)' },
+  { id: 'voronoi', label: 'Voronoi Ray-Stepping (Nelson+26)' },
   { id: 'radio', label: 'Radio Faraday (Burn 1966)' },
   { id: 'shocks', label: 'Mach Shocks (Kang+07)' },
   { id: 'rps', label: 'Ram Pressure (Gunn & Gott 1972)' },
@@ -597,6 +597,7 @@ export class VoInteropModal {
   private openerEl: HTMLElement | null = null;
   private activeTab: VoInteropTabId = 'votable';
   private votableKind: VoTableKind = 'components';
+  private macroOutputPath: string | null = null;
   private lastVotable: VotableJsonEnvelope | null = null;
   private lastSampStatus: SampStatusPayload | null = null;
   private lastSessionBundle: SessionBundleResponse | null = null;
@@ -665,6 +666,38 @@ export class VoInteropModal {
     this.updateSubtitle();
     this.setTab(tab);
     void this.refreshAll();
+  }
+
+  /** Apply recorded macro parameters (kind, output_path, broadcast_samp) and refresh preview. */
+  applyMacroParams(params: {
+    kind?: string;
+    outputPath?: string;
+    broadcastSamp?: boolean;
+  }): void {
+    if (typeof params.kind === 'string' && params.kind.trim()) {
+      const k = params.kind.trim().toLowerCase();
+      if (k === 'components' || k === 'absorber_summary' || k === 'radial_profiles' || k === 'catalog') {
+        this.votableKind = k;
+        this.el.querySelectorAll<HTMLButtonElement>('[data-vot-kind]').forEach((b) => {
+          b.classList.toggle('active', b.dataset.votKind === k);
+        });
+      }
+    }
+    this.macroOutputPath =
+      typeof params.outputPath === 'string' && params.outputPath.trim()
+        ? params.outputPath.trim()
+        : null;
+    if (this.openState) {
+      void this.fetchVotablePreview();
+      if (params.broadcastSamp) {
+        this.setFooterStatus(
+          `SAMP broadcast queued for ${this.macroOutputPath ?? `${this.votableKind}.vot`}`,
+          'ok',
+        );
+      } else if (this.macroOutputPath) {
+        this.setFooterStatus(`VOTable target: ${this.macroOutputPath}`, 'ok');
+      }
+    }
   }
 
   close(opts?: { silent?: boolean }): void {
@@ -1068,6 +1101,7 @@ export class VoInteropModal {
     const dropzone = this.el.querySelector<HTMLElement>('[data-session-dropzone]')!;
     dropzone.addEventListener('dragover', (e) => {
       e.preventDefault();
+      e.stopPropagation();
       dropzone.classList.add('dragover');
     });
     dropzone.addEventListener('dragleave', () => {
@@ -1075,6 +1109,7 @@ export class VoInteropModal {
     });
     dropzone.addEventListener('drop', (e) => {
       e.preventDefault();
+      e.stopPropagation();
       dropzone.classList.remove('dragover');
       const f = e.dataTransfer?.files?.[0];
       if (f) void this.restoreFromFile(f);
@@ -1286,17 +1321,19 @@ export class VoInteropModal {
 
   private async downloadVotable(): Promise<void> {
     if (this.lastVotable?.xml) {
+      const outName = this.macroOutputPath || this.lastVotable.filename;
       const blob = new Blob([this.lastVotable.xml], { type: 'application/x-votable+xml;charset=utf-8' });
-      triggerDownload(blob, this.lastVotable.filename);
+      triggerDownload(blob, outName);
       uisfx.play('select');
-      this.setFooterStatus(`Downloaded IVOA VOTable 1.4 (${this.lastVotable.filename})`, 'ok');
-      this.opts.onNotify?.('Exported IVOA VOTable 1.4', this.lastVotable.filename);
+      this.setFooterStatus(`Downloaded IVOA VOTable 1.4 (${outName})`, 'ok');
+      this.opts.onNotify?.('Exported IVOA VOTable 1.4', outName);
       return;
     }
     await this.fetchVotablePreview();
     if (this.lastVotable?.xml) {
+      const outName = this.macroOutputPath || this.lastVotable.filename;
       const blob = new Blob([this.lastVotable.xml], { type: 'application/x-votable+xml;charset=utf-8' });
-      triggerDownload(blob, this.lastVotable.filename);
+      triggerDownload(blob, outName);
     }
   }
 

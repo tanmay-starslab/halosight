@@ -313,6 +313,50 @@ export class ProjectBundleModal {
     }
   }
 
+  /** Apply recorded macro BibTeX/reproducibility parameters and re-validate with server. */
+  applyMacroParams(params: {
+    suite?: string;
+    scale?: string;
+    cloudyModel?: string;
+    activeOverlays?: string[];
+  }): void {
+    const nextDataset = { ...this.draftBundle.dataset };
+    if (typeof params.suite === 'string' && params.suite.trim()) {
+      nextDataset.simulation_code = params.suite.trim();
+    }
+    const sc =
+      typeof params.scale === 'string' && params.scale.trim()
+        ? params.scale.trim().toUpperCase()
+        : '';
+    const nextViewport = { ...this.draftBundle.viewport };
+    const nextNotes = [
+      this.draftBundle.notes?.trim() || '',
+      sc ? `Scale=${sc}` : '',
+      params.cloudyModel ? `CLOUDY=${params.cloudyModel}` : '',
+      params.activeOverlays && params.activeOverlays.length > 0
+        ? `Overlays=${params.activeOverlays.join(',')}`
+        : '',
+    ]
+      .filter(Boolean)
+      .join(' | ');
+    const nextTags = [...this.draftBundle.tags];
+    if (sc && !nextTags.includes(sc)) {
+      nextTags.push(sc);
+    }
+    this.draftBundle = sanitizeProjectBundle({
+      ...this.draftBundle,
+      dataset: nextDataset,
+      viewport: nextViewport,
+      notes: nextNotes,
+      tags: nextTags,
+    }).bundle;
+    this.syncDraftInputs();
+    this.renderLiveSummary();
+    if (this.openFlag) {
+      void this.validateDraftWithServer();
+    }
+  }
+
   close(opts?: { silent?: boolean }): void {
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.openFlag) return;

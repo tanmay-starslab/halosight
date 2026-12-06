@@ -494,6 +494,7 @@ use std::io::Read;
             "length_kpc": 480.0
         });
         let resp = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -512,6 +513,35 @@ use std::io::Read;
         assert_eq!(v["attribution"]["velocity_kms"].as_array().unwrap().len(), 4096);
         let default_seed = cgs_core::SynthesisConfig::default().noise_seed;
         assert_eq!(v["noise_seed"], default_seed.to_string());
+
+        // /api/ray/cast must reject zero-width attribution windows just like /api/spectrum.
+        let mut zero_win = cast.clone();
+        zero_win["attribution"] = serde_json::json!({
+            "ion": "HI",
+            "v_lo_kms": 0.0,
+            "v_hi_kms": 0.0
+        });
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ray/cast")
+                    .header("content-type", "application/json")
+                    .body(Body::from(zero_win.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let err: serde_json::Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert!(
+            err["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("non-empty window"),
+            "unexpected error payload: {err}"
+        );
     }
 
     #[tokio::test]
@@ -1299,6 +1329,75 @@ use std::io::Read;
     }
 
     #[tokio::test]
+    async fn test_fs_read_endpoint() {
+        let tmp_root = std::env::temp_dir().join(format!(
+            "cgs-server-test-fs-read-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_root);
+        std::fs::create_dir_all(&tmp_root).unwrap();
+
+        let csv_path = tmp_root.join("spec.csv");
+        let reg_path = tmp_root.join("regions.reg");
+        let secret_path = tmp_root.join("secret.txt");
+        let csv_content = "vel_kms,flux\n-100,1.0\n0,0.4\n100,1.0\n";
+        let reg_content = "# Region file format: DS9 version 4.1\nfk5\ncircle(10.0,20.0,5\")\n";
+        std::fs::write(&csv_path, csv_content).unwrap();
+        std::fs::write(&reg_path, reg_content).unwrap();
+        std::fs::write(&secret_path, "do-not-read").unwrap();
+
+        let state = AppState::new("ui/dist", "/tmp/cgs-server-test-cache-fs-read");
+        let app = build_router(state);
+
+        // 1. Valid .csv and .reg files inside allowed roots return 200 with content
+        let uri_csv = format!("/api/fs/read?path={}", csv_path.to_string_lossy());
+        let resp_csv = app
+            .clone()
+            .oneshot(Request::builder().uri(&uri_csv).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp_csv.status(), StatusCode::OK);
+        let body_csv = resp_csv.into_body().collect().await.unwrap().to_bytes();
+        let parsed_csv: routes_system::FsReadResponse = serde_json::from_slice(&body_csv).unwrap();
+        assert_eq!(parsed_csv.filename, "spec.csv");
+        assert_eq!(parsed_csv.content, csv_content);
+
+        let uri_reg = format!("/api/fs/read?path={}", reg_path.to_string_lossy());
+        let resp_reg = app
+            .clone()
+            .oneshot(Request::builder().uri(&uri_reg).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp_reg.status(), StatusCode::OK);
+        let body_reg = resp_reg.into_body().collect().await.unwrap().to_bytes();
+        let parsed_reg: routes_system::FsReadResponse = serde_json::from_slice(&body_reg).unwrap();
+        assert_eq!(parsed_reg.filename, "regions.reg");
+        assert_eq!(parsed_reg.content, reg_content);
+
+        // 2. Unsupported extension (.txt) and path traversal are rejected with 400
+        let uri_txt = format!("/api/fs/read?path={}", secret_path.to_string_lossy());
+        let resp_txt = app
+            .clone()
+            .oneshot(Request::builder().uri(&uri_txt).body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(resp_txt.status(), StatusCode::BAD_REQUEST);
+
+        let resp_trav = app
+            .oneshot(
+                Request::builder()
+                    .uri("/api/fs/read?path=/tmp/../etc/passwd.csv")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_trav.status(), StatusCode::BAD_REQUEST);
+
+        let _ = std::fs::remove_dir_all(&tmp_root);
+    }
+
+    #[tokio::test]
     async fn test_shared_portal_js_fallback() {
         // 1. Synthetic portals directory: verify `/portals/icm/js/raymarch.js` falls back to
         //    `portals/shared/js/raymarch.js` while portal-local override in `cgm` takes precedence.
@@ -1604,8 +1703,8 @@ use std::io::Read;
                 "application/octet-stream",
             ),
             (
-                "/portals/learn/how-a-spectrum-is-made/media/music_dayone.m4a",
-                "audio/mp4",
+                "/portals/learn/how-a-spectrum-is-made/media/music.json",
+                "application/json",
             ),
         ] {
             let resp = app
@@ -9329,6 +9428,36 @@ use std::io::Read;
             assert_eq!(esc.status(), StatusCode::FORBIDDEN);
         }
     }
+
+    #[test]
+    fn non_loopback_unauthenticated_warning_matches_bind_and_token() {
+        assert!(non_loopback_unauthenticated_warning("127.0.0.1:8790", None).is_none());
+        assert!(non_loopback_unauthenticated_warning("[::1]:8790", None).is_none());
+        assert!(non_loopback_unauthenticated_warning("localhost:8790", Some("")).is_none());
+
+        let warn = non_loopback_unauthenticated_warning("0.0.0.0:8790", None)
+            .expect("0.0.0.0 without CGS_AUTH_TOKEN must warn");
+        assert!(warn.contains("0.0.0.0:8790"));
+        assert!(warn.contains("CGS_AUTH_TOKEN"));
+
+        assert!(non_loopback_unauthenticated_warning("[::]:8790", Some("   ")).is_some());
+        assert!(non_loopback_unauthenticated_warning("0.0.0.0:8790", Some("secret")).is_none());
+    }
+
+    #[test]
+    fn write_bound_port_file_writes_atomic_0600_port() {
+        let tmp_dir = crate::test_temp::unique_test_dir("cgs_port_file_test");
+        let port_file = tmp_dir.join("nested").join("server.port");
+        write_bound_port_file(&port_file, 41234).expect("write_bound_port_file succeeds");
+        assert_eq!(std::fs::read_to_string(&port_file).unwrap(), "41234\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&port_file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
 
 
 

@@ -112,10 +112,12 @@ ENGINE_METADATA: Dict[str, Dict[str, str]] = {
         "format": "toml_config",
         "install_hint": "Install THOR radiative transfer package and ensure `thor` is importable or on PATH.",
         "bibtex": (
-            "@article{Byrohl2025,\n"
-            "  author = {Byrohl, C. and Nelson, D.},\n"
-            "  title = {THOR: Radiative Transfer and Volumetric Analysis in Cosmological Simulations},\n"
-            "  journal = {MNRAS}, year = {2025}\n"
+            "@article{Byrohl2026,\n"
+            "  author = {Byrohl, Chris and Nelson, Dylan},\n"
+            "  title = {THOR: A GPU-accelerated and MPI-parallel radiative transfer code},\n"
+            "  journal = {A\\&A}, year = {2026},\n"
+            "  doi = {10.1051/0004-6361/202556517},\n"
+            "  eprint = {2507.11603}\n"
             "}"
         ),
     },
@@ -127,9 +129,10 @@ ENGINE_METADATA: Dict[str, Dict[str, str]] = {
         "install_hint": "Install SMART radiative transfer toolkit (`pip install smart-rt` or add `smart` to PYTHONPATH).",
         "bibtex": (
             "@article{Varnava2024,\n"
-            "  author = {Varnava, C. and Efstathiou, A.},\n"
-            "  title = {SMART: Spectral Modeling of Active Regions and Tori},\n"
-            "  journal = {MNRAS}, year = {2024}\n"
+            "  author = {Varnava, Charalambia and Efstathiou, Andreas},\n"
+            "  title = {SMART: spectral energy distributions Markov chain analysis with radiative transfer models},\n"
+            "  journal = {MNRAS}, volume = {531}, pages = {2304--2329}, year = {2024},\n"
+            "  doi = {10.1093/mnras/stae1141}\n"
             "}"
         ),
     },

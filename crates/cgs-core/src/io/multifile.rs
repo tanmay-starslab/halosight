@@ -1521,7 +1521,7 @@ fn star_hsml_cache_key(key: &DerivedCacheKey) -> DerivedCacheKey {
 
 /// Little-endian f32 smoothing lengths [kpc], sanitised as `GasSnapshot::read_cgs1` sanitises the
 /// star block (`sanitize_positive(&mut stars.hsml_kpc, 1.0e-3)`); `None` on a length mismatch.
-fn decode_star_hsml(bytes: &[u8], num_stars: usize) -> Option<Vec<f32>> {
+pub fn decode_star_hsml(bytes: &[u8], num_stars: usize) -> Option<Vec<f32>> {
     (bytes.len() == num_stars * 4).then(|| {
         bytes
             .as_chunks::<4>()
@@ -1666,7 +1666,8 @@ pub fn load_hdf5_subvolume_cached(
     filter: &SubvolumeFilter,
     cache: Option<&DerivedDiskCache>,
 ) -> Result<(GasSnapshot, StreamingLoadStats), SnapshotError> {
-    load_hdf5_subvolume_impl(path, filter, cache, None).map(|(snap, stats, _)| (snap, stats))
+    load_hdf5_subvolume_impl(path, filter, cache, None, None, run_oneshot_bridge)
+        .map(|(snap, stats, _)| (snap, stats))
 }
 
 /// Placeholder stellar smoothing length [kpc] the bridge writes while the 16-NN values are deferred.
@@ -1684,9 +1685,35 @@ pub fn load_hdf5_subvolume_deferring_star_hsml(
     cache: Option<&DerivedDiskCache>,
     star_coords_npy: &Path,
 ) -> Result<(GasSnapshot, StreamingLoadStats, bool, Option<DerivedCacheKey>), SnapshotError> {
+    load_hdf5_subvolume_deferring_star_hsml_with_runner(
+        path,
+        filter,
+        cache,
+        star_coords_npy,
+        None,
+        run_oneshot_bridge,
+    )
+}
+
+/// [`load_hdf5_subvolume_deferring_star_hsml`] with a custom bridge runner (e.g. persistent worker)
+/// invoked only on a snapshot-cache miss.
+pub fn load_hdf5_subvolume_deferring_star_hsml_with_runner(
+    path: &Path,
+    filter: &SubvolumeFilter,
+    cache: Option<&DerivedDiskCache>,
+    star_coords_npy: &Path,
+    bridge_script_override: Option<&Path>,
+    run: impl FnOnce(Command) -> Result<(Vec<u8>, String), SnapshotError>,
+) -> Result<(GasSnapshot, StreamingLoadStats, bool, Option<DerivedCacheKey>), SnapshotError> {
     let _ = fs::remove_file(star_coords_npy);
-    let (snap, stats, slot) =
-        load_hdf5_subvolume_impl(path, filter, cache, Some(star_coords_npy))?;
+    let (snap, stats, slot) = load_hdf5_subvolume_impl(
+        path,
+        filter,
+        cache,
+        Some(star_coords_npy),
+        bridge_script_override,
+        run,
+    )?;
     // The bridge writes the coordinates file only when it deferred the stellar kNN.
     let deferred = star_coords_npy.is_file();
     Ok((snap, stats, deferred, slot.filter(|_| deferred)))
@@ -1727,11 +1754,25 @@ pub fn compute_deferred_star_hsml(
     })
 }
 
+fn run_oneshot_bridge(mut cmd: Command) -> Result<(Vec<u8>, String), SnapshotError> {
+    let program = cmd.get_program().to_string_lossy().into_owned();
+    let output = cmd.output().map_err(|e| {
+        SnapshotError::Hdf5Bridge(format!("Failed to launch {program} HDF5 bridge: {e}"))
+    })?;
+    let stderr_text = String::from_utf8_lossy(&output.stderr).into_owned();
+    if !output.status.success() {
+        return Err(SnapshotError::Hdf5Bridge(stderr_text.trim().to_string()));
+    }
+    Ok((output.stdout, stderr_text))
+}
+
 fn load_hdf5_subvolume_impl(
     path: &Path,
     filter: &SubvolumeFilter,
     cache: Option<&DerivedDiskCache>,
     defer_star_hsml: Option<&Path>,
+    bridge_script_override: Option<&Path>,
+    run: impl FnOnce(Command) -> Result<(Vec<u8>, String), SnapshotError>,
 ) -> Result<(GasSnapshot, StreamingLoadStats, Option<DerivedCacheKey>), SnapshotError> {
     let t0 = Instant::now();
     let shard_set = resolve_snapshot_shards(path)
@@ -1773,11 +1814,14 @@ fn load_hdf5_subvolume_impl(
         }
     }
 
-    let bridge_script = find_hdf5_bridge_script().ok_or_else(|| {
-        SnapshotError::Hdf5Bridge(
-            "Could not locate scripts/hdf5_mmap_bridge.py; set CGS_HDF5_BRIDGE env var".into(),
-        )
-    })?;
+    let bridge_script = match bridge_script_override {
+        Some(p) => p.to_path_buf(),
+        None => find_hdf5_bridge_script().ok_or_else(|| {
+            SnapshotError::Hdf5Bridge(
+                "Could not locate scripts/hdf5_mmap_bridge.py; set CGS_HDF5_BRIDGE env var".into(),
+            )
+        })?,
+    };
 
     let python = resolve_python_executable();
     let mut cmd = subvolume_bridge_command(
@@ -1792,16 +1836,7 @@ fn load_hdf5_subvolume_impl(
 
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
     let (mut snap, stderr_text, star_hsml_slot) =
-        bridge_snapshot_via_cache_slot(cache, cmd, &shard_set, &bridge_script, |mut cmd| {
-            let output = cmd.output().map_err(|e| {
-                SnapshotError::Hdf5Bridge(format!("Failed to launch {python} HDF5 bridge: {e}"))
-            })?;
-            let stderr_text = String::from_utf8_lossy(&output.stderr).into_owned();
-            if !output.status.success() {
-                return Err(SnapshotError::Hdf5Bridge(stderr_text.trim().to_string()));
-            }
-            Ok((output.stdout, stderr_text))
-        })?;
+        bridge_snapshot_via_cache_slot(cache, cmd, &shard_set, &bridge_script, run)?;
     snap.meta.cosmology = bridge_header_cosmology(&stderr_text);
     apply_eeos_unless_grid_code(&mut snap);
 

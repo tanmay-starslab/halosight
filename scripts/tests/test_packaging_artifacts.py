@@ -3,8 +3,10 @@
 
 from __future__ import annotations
 
+import json
 import os
 import re
+import shutil
 import subprocess
 import unittest
 from pathlib import Path
@@ -26,17 +28,18 @@ class TestPackagingArtifacts(unittest.TestCase):
         from_lines = re.findall(r"(?im)^FROM\s+.+$", text)
         self.assertGreaterEqual(len(from_lines), 3, "Dockerfile must have >= 3 stages (UI, Rust, runtime)")
         self.assertRegex(text, r"(?im)^FROM\s+node:22\S*\s+AS\s+ui-builder\b")
-        self.assertRegex(text, r"(?im)^FROM\s+rust:\S+\s+AS\s+rust-builder\b")
+        self.assertRegex(text, r"(?im)^FROM\s+rust:\d+\.\d+\.\d+-bookworm\s+AS\s+rust-builder\b")
         self.assertRegex(text, r"(?im)^FROM\s+debian:\S*-slim\s+AS\s+runtime\b")
 
         self.assertIn("npm run build", text)
         self.assertIn("scripts/cgs_backends_probe.py", text)
-        self.assertIn("cargo build --release --bin cgs-server", text)
+        self.assertIn("Cargo.lock", text)
+        self.assertIn("cargo build --locked --release --bin cgs-server", text)
         self.assertIn("/app/ui/dist", text)
         self.assertIn("/app/portals", text)
         self.assertIn("/app/scripts", text)
         self.assertIn("python3", text)
-        self.assertIn('pip install --no-cache-dir numpy h5py scipy "yt>=4.3,<5"', text)
+        self.assertRegex(text, r"pip install --no-cache-dir numpy==\S+ h5py==\S+ scipy==\S+ yt==\S+")
         self.assertIn("CGS_UI_DIR", text)
         self.assertIn("CGS_PORTALS_DIR", text)
         self.assertIn("CGS_SCRIPTS_DIR", text)
@@ -70,9 +73,12 @@ class TestPackagingArtifacts(unittest.TestCase):
         text = def_path.read_text(encoding="utf-8")
 
         self.assertIn("Bootstrap: docker", text)
+        self.assertRegex(text, r"(?m)^From:\s*rust:\d+\.\d+\.\d+-bookworm$")
+        self.assertIn("Cargo.lock /build/Cargo.lock", text)
+        self.assertIn("cargo build --locked --release --bin cgs-server", text)
         self.assertIn("scripts/cgs_backends_probe.py", text)
         self.assertIn("/opt/halosight/scripts", text)
-        self.assertIn('pip install --no-cache-dir numpy h5py scipy "yt>=4.3,<5"', text)
+        self.assertRegex(text, r"pip install --no-cache-dir numpy==\S+ h5py==\S+ scipy==\S+ yt==\S+")
         self.assertIn("CGS_SCRIPTS_DIR", text)
         self.assertIn("CGS_HDF5_BRIDGE", text)
         for section in ("%labels", "%help", "%files", "%post", "%environment", "%runscript", "%test"):
@@ -286,6 +292,99 @@ class TestPackagingArtifacts(unittest.TestCase):
 
         self.assertTrue((ROOT / "python" / "cgs_client" / "cgs_client" / "__init__.py").is_file())
         self.assertTrue((ROOT / "python" / "cgs_client" / "cgs_client" / "client.py").is_file())
+
+    def test_lockfiles_pinned_toolchain_and_dmg_shellcheck(self) -> None:
+        gitignore = (ROOT / ".gitignore").read_text(encoding="utf-8")
+        self.assertNotIn("Cargo.lock", gitignore.splitlines())
+        self.assertTrue((ROOT / "Cargo.lock").is_file(), "Missing root Cargo.lock")
+        self.assertTrue((ROOT / "src-tauri" / "Cargo.lock").is_file(), "Missing src-tauri/Cargo.lock")
+
+        tc_file = ROOT / "rust-toolchain.toml"
+        self.assertTrue(tc_file.is_file(), "Missing rust-toolchain.toml")
+        tc_match = re.search(r'(?m)^channel\s*=\s*"(\d+\.\d+\.\d+)"', tc_file.read_text(encoding="utf-8"))
+        self.assertIsNotNone(tc_match, "rust-toolchain.toml must pin an exact semver channel")
+        pinned_rust = tc_match.group(1)
+
+        dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn(f"rust:{pinned_rust}-bookworm", dockerfile)
+        def_text = (ROOT / "packaging" / "halosight.def").read_text(encoding="utf-8")
+        self.assertIn(f"From: rust:{pinned_rust}-bookworm", def_text)
+
+        for wf_name in ("ci.yml", "release.yml"):
+            wf = (ROOT / ".github" / "workflows" / wf_name).read_text(encoding="utf-8")
+            self.assertNotIn("dtolnay/rust-toolchain@stable", wf)
+            self.assertIn(f"toolchain: {pinned_rust}", wf)
+            self.assertIn("--locked", wf)
+
+        dmg_script = ROOT / "scripts" / "build-macos-dmg.sh"
+        self.assertIn("--locked", dmg_script.read_text(encoding="utf-8"))
+        syntax = subprocess.run(["bash", "-n", str(dmg_script)], capture_output=True, text=True, check=False)
+        self.assertEqual(syntax.returncode, 0, syntax.stderr)
+        shellcheck = shutil.which("shellcheck")
+        if shellcheck is not None:
+            sc_res = subprocess.run(
+                [shellcheck, str(dmg_script), str(ROOT / "scripts" / "halosight-hpc")],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(sc_res.returncode, 0, f"shellcheck failed:\n{sc_res.stdout}\n{sc_res.stderr}")
+
+    def test_third_party_licenses_bundled_and_portal_links_local(self) -> None:
+        notices_path = ROOT / "THIRD_PARTY_LICENSES.md"
+        self.assertTrue(notices_path.is_file(), "Missing root THIRD_PARTY_LICENSES.md")
+        notices = notices_path.read_text(encoding="utf-8")
+        for token in ("KaTeX", "Three.js", "uisfx", "OFL", "xterm", "uv"):
+            self.assertIn(token, notices, f"THIRD_PARTY_LICENSES.md missing '{token}' notice")
+
+        three_lic = ROOT / "portals" / "learn" / "how-a-spectrum-is-made" / "vendor" / "three" / "LICENSE"
+        self.assertTrue(three_lic.is_file(), "Missing MIT LICENSE alongside vendored Three.js")
+
+        tauri_conf = json.loads((ROOT / "src-tauri" / "tauri.conf.json").read_text(encoding="utf-8"))
+        resources = tauri_conf.get("bundle", {}).get("resources", {})
+        if isinstance(resources, dict):
+            self.assertIn("../THIRD_PARTY_LICENSES.md", resources)
+        else:
+            self.assertIn("../THIRD_PARTY_LICENSES.md", resources)
+
+        dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn("THIRD_PARTY_LICENSES.md", dockerfile)
+        halosight_def = (ROOT / "packaging" / "halosight.def").read_text(encoding="utf-8")
+        self.assertIn("THIRD_PARTY_LICENSES.md", halosight_def)
+
+        # No portal HTML or JS may link to external THIRD_PARTY_LICENSES outside tanmay-starslab/halosight
+        bad_links: list[str] = []
+        for path in (ROOT / "portals").rglob("*"):
+            if path.suffix not in (".html", ".js") or not path.is_file():
+                continue
+            text = path.read_text(encoding="utf-8", errors="replace")
+            for url in re.findall(r"https?://[^\s\"'<>`]+THIRD_PARTY_LICENSES[^\s\"'<>`]*", text):
+                if not url.startswith("https://github.com/tanmay-starslab/halosight/"):
+                    bad_links.append(f"{path.relative_to(ROOT)}: {url}")
+        self.assertEqual(bad_links, [], f"Cross-repo THIRD_PARTY_LICENSES links found: {bad_links}")
+
+    def test_story_media_has_no_proprietary_audio_and_npm_licenses_permissive(self) -> None:
+        media_dir = ROOT / "portals" / "learn" / "how-a-spectrum-is-made" / "media"
+        m4a_files = sorted(p.name for p in media_dir.glob("*.m4a"))
+        self.assertEqual(m4a_files, [], f"Unexpected .m4a audio files in media/: {m4a_files}")
+
+        music_json = json.loads((media_dir / "music.json").read_text(encoding="utf-8"))
+        music_lic = (media_dir / "MUSIC_LICENSE.txt").read_text(encoding="utf-8")
+        allowed_spdx = {"CC0-1.0", "CC-BY-4.0"}
+        for track in music_json.get("tracks", []):
+            spdx = track.get("license")
+            self.assertIn(spdx, allowed_spdx, f"Track {track.get('id')} missing open SPDX license")
+            self.assertIn(spdx, music_lic, f"MUSIC_LICENSE.txt missing {spdx}")
+            self.assertNotIn(".m4a", track.get("file", ""))
+
+        lock = json.loads((ROOT / "ui" / "package-lock.json").read_text(encoding="utf-8"))
+        approved = {"MIT", "ISC", "BSD-3-Clause", "BSD-2-Clause", "Apache-2.0"}
+        bad_npm = [
+            (pkg, info.get("license"))
+            for pkg, info in lock.get("packages", {}).items()
+            if pkg and info.get("license") not in approved
+        ]
+        self.assertEqual(bad_npm, [], f"Unapproved npm package licenses: {bad_npm}")
 
 
 if __name__ == "__main__":

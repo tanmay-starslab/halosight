@@ -88,7 +88,7 @@ import {
   prepareStretchContext,
   type StretchContext,
 } from './Observatory2DInspector';
-import { BINARY_ACCEPT, readPayload } from '../api/binaryPayload';
+import { BINARY_ACCEPT, isNumericArray, readPayload } from '../api/binaryPayload';
 
 function axisGlassIcon(axis: Map2DAxisId): RenderGlassIconName {
   if (axis === 'xz') return 'map-axis-xz';
@@ -306,7 +306,7 @@ interface BackendFieldMapResponse {
   half_extent_kpc?: number;
   p5?: number;
   p99?: number;
-  values: Array<number | null>;
+  values: ArrayLike<number | null>;
 }
 
 let fitsWorkspaceStylesInjected = false;
@@ -1379,6 +1379,35 @@ export class FitsWorkspace {
     }
   }
 
+  /** Apply recorded macro FITS export parameters (kind, output_path, field). */
+  applyMacroExportConfig(params: {
+    kind?: string;
+    outputPath?: string;
+    field?: string | null;
+  }): void {
+    if (typeof params.field === 'string' && params.field.trim()) {
+      const f = params.field.trim();
+      if (f in MAP_2D_FIELD_BY_ID) {
+        this.syncCtrl.setField(f as Map2DFieldId);
+        this.needsRefresh = true;
+      }
+    }
+    if (typeof params.kind === 'string' && params.kind.trim()) {
+      const k = params.kind.trim().toLowerCase();
+      if (k === 'density_weighted' || k === 'column') {
+        this.ytModePinnedByUser = true;
+        this.ytMode = k as Volume2DDisplayMode;
+      }
+    }
+    if (typeof params.outputPath === 'string' && params.outputPath.trim()) {
+      this.el.dataset.macroOutputPath = params.outputPath.trim();
+    }
+    this.syncToolbarUi();
+    if (this.active && this.needsRefresh && !this.loadedFits) {
+      this.refreshFromActiveObject();
+    }
+  }
+
   isActive(): boolean {
     return this.active;
   }
@@ -1701,6 +1730,17 @@ export class FitsWorkspace {
     }
   }
 
+  loadDs9RegionsText(text: string, label: string): boolean {
+    if (this.destroyed) return false;
+    const imported = this.inspector.importDs9Text(text, { notify: false });
+    if (!imported) {
+      this.opts.onNotify?.('No valid DS9 regions found', label);
+      return false;
+    }
+    this.opts.onNotify?.('Imported DS9 Regions', label);
+    return true;
+  }
+
   async loadDs9RegionsFile(file: File): Promise<boolean> {
     if (this.destroyed) return false;
     const loadGen = (this.ds9LoadGen = (this.ds9LoadGen ?? 0) + 1);
@@ -1712,13 +1752,7 @@ export class FitsWorkspace {
       }
       const text = await file.text();
       if (this.destroyed || loadGen !== this.ds9LoadGen) return false;
-      const imported = this.inspector.importDs9Text(text, { notify: false });
-      if (!imported) {
-        this.opts.onNotify?.('No valid DS9 regions found', file.name);
-        return false;
-      }
-      this.opts.onNotify?.('Imported DS9 Regions', file.name);
-      return true;
+      return this.loadDs9RegionsText(text, file.name);
     } catch (err) {
       if (this.destroyed || loadGen !== this.ds9LoadGen) return false;
       const msg = err instanceof Error ? err.message : String(err);
@@ -1963,7 +1997,7 @@ export class FitsWorkspace {
         h <= 0 ||
         w > 4096 ||
         h > 4096 ||
-        !Array.isArray(resp.values) ||
+        !isNumericArray(resp.values) ||
         resp.values.length < w * h
       ) {
         throw new Error('Invalid backend 2D map payload');

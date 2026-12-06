@@ -139,12 +139,24 @@ def test_runscript_rejects_bad_ports(port, tmp_path):
     assert res.returncode == 2
 
 
-def test_runscript_generates_token_off_loopback(tmp_path):
+def test_runscript_allows_port_zero_with_port_file(tmp_path):
+    res = _runscript(["--port", "0"], env={"CGS_PORT_FILE": str(tmp_path / "port")}, tmp_path=tmp_path)
+    assert res.returncode == 0, res.stderr
+    assert "BIND=127.0.0.1:0\n" in res.stdout
+
+
+def test_runscript_generates_token_off_loopback_to_0600_file(tmp_path):
     res = _runscript(["--bind", "0.0.0.0", "--port", "18805"], tmp_path=tmp_path)
     assert res.returncode == 0, res.stderr
     token = re.search(r"^TOKEN=([0-9a-f]+)$", res.stdout, re.M).group(1)
     assert len(token) == 48
-    assert f"http://127.0.0.1:18805/?token={token}" in res.stderr
+    assert "token=" not in res.stderr
+    assert token not in res.stderr
+    url_file = Path(re.search(r"written to (\S+)", res.stderr).group(1))
+    assert url_file.is_file()
+    assert (url_file.stat().st_mode & 0o777) == 0o600
+    assert url_file.read_text(encoding="utf-8").strip() == f"http://127.0.0.1:18805/?token={token}"
+
     kept = _runscript(["--bind", "0.0.0.0"], {"CGS_AUTH_TOKEN": "mine"}, tmp_path)
     assert "TOKEN=mine\n" in kept.stdout and "token=" not in kept.stderr
 
@@ -159,7 +171,7 @@ def test_def_label_matches_workspace_version_and_tests_runtime():
 
 @pytest.mark.parametrize("text", [DEF, (ROOT / "Dockerfile").read_text(encoding="utf-8")])
 def test_images_ship_scipy_yt_and_docs(text):
-    assert re.search(r'pip install --no-cache-dir numpy h5py scipy "yt>=4\.3,<5"', text)
+    assert re.search(r"pip install --no-cache-dir numpy==[\d.]+ h5py==[\d.]+ scipy==[\d.]+ yt==[\d.]+", text)
     assert "CGS_DOCS_DIR" in text and "docs-site" in text
     assert "/opt/halosight/venv/bin/python" in text
 
@@ -195,13 +207,75 @@ def test_launcher_rejects_out_of_range_ports(flag, port):
     assert "1 to 65535" in res.stderr
 
 
-def test_launcher_token_off_loopback():
+def test_launcher_token_off_loopback_not_printed_in_dry_run():
     res = _launch("--bind", "0.0.0.0", "--port", "18806")
     assert res.returncode == 0, res.stderr
-    token = re.search(r"CGS_AUTH_TOKEN=([0-9a-f]{48}) ", res.stdout).group(1)
-    assert f"http://127.0.0.1:18806/?token={token}" in res.stdout
+    assert "CGS_AUTH_TOKEN=<redacted>" in res.stdout
+    assert "?token=" not in res.stdout
+    assert not re.search(r"[0-9a-f]{48}", res.stdout)
     kept = _launch("--bind", "0.0.0.0", "--port", "18806", env={"CGS_AUTH_TOKEN": "mine"})
-    assert "CGS_AUTH_TOKEN=mine " in kept.stdout and "?token=mine" in kept.stdout
+    assert "CGS_AUTH_TOKEN=<redacted>" in kept.stdout and "mine" not in kept.stdout
+
+
+def test_launcher_auto_port_and_0600_url_file(tmp_path):
+    stub = tmp_path / "stub_cgs_server.py"
+    stub_state = tmp_path / "stub_env.txt"
+    stub.write_text(
+        "#!/usr/bin/env python3\n"
+        "import os, pathlib, socket\n"
+        "bind = os.environ['CGS_BIND']\n"
+        "assert bind.endswith(':0'), f'expected :0 bind, got {bind}'\n"
+        "with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:\n"
+        "    s.bind(('127.0.0.1', 0))\n"
+        "    port = s.getsockname()[1]\n"
+        "    port_file = pathlib.Path(os.environ['CGS_PORT_FILE'])\n"
+        "    tmp = port_file.with_suffix('.tmp')\n"
+        "    tmp.write_text(f'{port}\\n')\n"
+        "    tmp.replace(port_file)\n"
+        "pathlib.Path(os.environ['STUB_OUT']).write_text(f\"{port}\\n{os.environ['CGS_AUTH_TOKEN']}\\n\")\n",
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+    home = tmp_path / "home"
+    cache = tmp_path / "cache"
+    env = os.environ.copy()
+    env.pop("CGS_AUTH_TOKEN", None)
+    env["HOME"] = str(home)
+    env["SLURM_JOB_ID"] = "424242"
+    env["SLURMD_NODENAME"] = "c042"
+    env["STUB_OUT"] = str(stub_state)
+
+    res = subprocess.run(
+        [
+            str(LAUNCHER),
+            "--binary",
+            str(stub),
+            "--bind",
+            "0.0.0.0",
+            "--cache-dir",
+            str(cache),
+            "--login-host",
+            "login",
+            "--user",
+            "u",
+        ],
+        capture_output=True,
+        text=True,
+        env=env,
+        timeout=15,
+    )
+    assert res.returncode == 0, res.stderr
+    bound_port, tok = stub_state.read_text(encoding="utf-8").splitlines()
+    assert len(tok) == 48
+    assert f"ssh -N -L {bound_port}:c042:{bound_port} u@login" in res.stdout
+    assert tok not in res.stdout and tok not in res.stderr
+    assert "?token=" not in res.stdout and "?token=" not in res.stderr
+
+    url_file = home / ".halosight" / "session-424242.url"
+    assert url_file.is_file()
+    assert (url_file.parent.stat().st_mode & 0o777) == 0o700
+    assert (url_file.stat().st_mode & 0o777) == 0o600
+    assert url_file.read_text(encoding="utf-8").strip() == f"http://127.0.0.1:{bound_port}/?token={tok}"
 
 
 def test_launcher_ipv6_apptainer_args_reach_runscript(tmp_path):

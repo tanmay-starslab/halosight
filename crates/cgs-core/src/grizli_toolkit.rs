@@ -10,8 +10,9 @@
 //! - **Dispersers**: JWST NIRISS `GR150R`/`GR150C`, NIRCam LW WFSS `F356W`/`F444W`,
 //!   HST WFC3/IR `G102`/`G141`.
 //! - **Beams**: Sérsic + PSF continuum and line morphologies rotated into each PA, dispersed
-//!   through a smooth placeholder sensitivity curve (not the GRISMCONF tables), plus a
-//!   neighbour contamination trace that is subtracted with its exact model.
+//!   through tabulated GRISMCONF +1st-order sensitivity curves (`npirzkal/GRISM_WFC3`,
+//!   `GRISM_NIRISS`, `GRISM_NIRCAM`), plus a neighbour contamination trace that is
+//!   subtracted with its exact model.
 //! - **Redshift fit**: NNLS template fit on a coarse grid plus zoom passes around the
 //!   `chi^2` minimum; `p(z)` quantiles from the trapezoid CDF; grizli's Tanaka et al. (2018)
 //!   risk (`fitting._loss`, gamma = 0.15).
@@ -39,6 +40,206 @@ const MAX_ZOOM_PASSES: usize = 3;
 /// Loss width of grizli `fitting._loss(dz, gamma=0.15)` (Tanaka et al. 2018, arXiv:1704.05988).
 const RISK_GAMMA: f64 = 0.15;
 const BRIDGE_CACHE_TTL: Duration = Duration::from_secs(60);
+/// Effective 1D dispersion-axis Gaussian sigma per unit half-light radius `R_e` in pixels.
+/// A circular Gaussian has `sigma / R_e = 1 / sqrt(2 ln 2) = 0.8493` and a face-on exponential
+/// disk (`n = 1`) has 1D projected `FWHM / 2.35482 / R_e = 0.6361`; averaging over galaxy
+/// inclination/axis ratio (`b/a ~ 0.68`) and PA yields an effective dispersion-axis width of
+/// `0.45 * R_e` (see also van Dokkum et al. 2011; Brammer et al. 2012, ApJS 200, 13, §3.2).
+const MORPH_BROADENING_SIGMA_PER_RE: f64 = 0.45;
+/// 2D-to-1D Horne variance normalization factor: for a compact spatial profile (`sum_y p_y = 1`,
+/// FWHM ~ 3 px), `sum_y p_y^2 ~ 0.22`, so setting `pix_var_base = (noise_scale)^2 * 0.22` makes
+/// the 1D optimally extracted continuum noise at peak sensitivity (`sens = 1`) equal to
+/// `base_noise_flam_1e19 * sqrt(3600 / exposure_s)` per single PA.
+const PIXEL_VAR_PROFILE_NORM: f64 = 0.22;
+
+// Tabulated normalized +1st-order sensitivity curves sampled directly from the official STScI /
+// GRISMCONF FITS calibration files used by grizli:
+// - HST WFC3/IR G102 & G141: `npirzkal/GRISM_WFC3` commit `5b2801e8`,
+//   `IR/WFC3.IR.G102.1st.sens.2.fits` (peak 1.034e16 e-/s / [erg/s/cm^2/A]) and
+//   `IR/WFC3.IR.G141.1st.sens.2.fits` (peak 1.650e16), Kuntschner et al. (2011, WFC3 ISR 2011-05).
+// - JWST NIRCam LW WFSS F356W & F444W: `npirzkal/GRISM_NIRCAM` commit `f893ff0e`,
+//   `V13/NIRCam.F356W.R.A.1st.sensitivity.fits` (peak 1.227e17) and
+//   `V13/NIRCam.F444W.R.A.1st.sensitivity.fits` (peak 1.336e17), Greene et al. (2017, JATIS 3,
+//   035001) & Sun et al. (2023, ApJ 953, 53).
+// - JWST NIRISS GR150R/C: `npirzkal/GRISM_NIRISS` commit `3f3b1325`, composite upper envelope of
+//   `V3/NIRISS.GR150R.{F090W,F115W,F150W,F200W}.p1.etc.sens.fits` (peak 9.407e16; GR150C shares
+//   the identical V3 ETC sensitivity table), Willott et al. (2022, PASP 134, 025002).
+const SENS_WFC3_G102: &[(f64, f64)] = &[
+    (0.8000, 0.1628),
+    (0.8125, 0.2024),
+    (0.8250, 0.2497),
+    (0.8375, 0.3043),
+    (0.8500, 0.3531),
+    (0.8625, 0.3764),
+    (0.8750, 0.4325),
+    (0.8875, 0.4813),
+    (0.9000, 0.5273),
+    (0.9125, 0.5628),
+    (0.9250, 0.6167),
+    (0.9375, 0.6493),
+    (0.9500, 0.6919),
+    (0.9625, 0.7305),
+    (0.9750, 0.7630),
+    (0.9875, 0.7864),
+    (1.0000, 0.8205),
+    (1.0125, 0.8421),
+    (1.0250, 0.8760),
+    (1.0375, 0.9116),
+    (1.0500, 0.9246),
+    (1.0625, 0.9338),
+    (1.0750, 0.9639),
+    (1.0875, 0.9800),
+    (1.1000, 0.9900),
+    (1.1125, 0.9969),
+    (1.1250, 0.9984),
+    (1.1375, 0.9448),
+    (1.1500, 0.3514),
+];
+
+const SENS_WFC3_G141: &[(f64, f64)] = &[
+    (1.0750, 0.0969),
+    (1.0973, 0.2960),
+    (1.1196, 0.4701),
+    (1.1420, 0.5199),
+    (1.1643, 0.5492),
+    (1.1866, 0.6100),
+    (1.2089, 0.6538),
+    (1.2312, 0.6920),
+    (1.2536, 0.7226),
+    (1.2759, 0.7532),
+    (1.2982, 0.7900),
+    (1.3205, 0.8310),
+    (1.3429, 0.8605),
+    (1.3652, 0.8822),
+    (1.3875, 0.8827),
+    (1.4098, 0.9151),
+    (1.4321, 0.9430),
+    (1.4545, 0.9543),
+    (1.4768, 0.9529),
+    (1.4991, 0.9765),
+    (1.5214, 0.9883),
+    (1.5437, 0.9889),
+    (1.5661, 0.9854),
+    (1.5884, 0.9992),
+    (1.6107, 0.9909),
+    (1.6330, 0.9638),
+    (1.6554, 0.9277),
+    (1.6777, 0.5020),
+    (1.7000, 0.1578),
+];
+
+const SENS_NIRCAM_F356W: &[(f64, f64)] = &[
+    (3.1350, 0.2314),
+    (3.1652, 0.4993),
+    (3.1954, 0.5834),
+    (3.2255, 0.6048),
+    (3.2557, 0.6319),
+    (3.2859, 0.6630),
+    (3.3161, 0.6900),
+    (3.3462, 0.7175),
+    (3.3764, 0.7428),
+    (3.4066, 0.7703),
+    (3.4368, 0.7989),
+    (3.4670, 0.8155),
+    (3.4971, 0.8297),
+    (3.5273, 0.8415),
+    (3.5575, 0.8597),
+    (3.5877, 0.8811),
+    (3.6179, 0.9072),
+    (3.6480, 0.9199),
+    (3.6782, 0.9407),
+    (3.7084, 0.9567),
+    (3.7386, 0.9689),
+    (3.7687, 0.9750),
+    (3.7989, 0.9799),
+    (3.8291, 0.9922),
+    (3.8593, 0.9999),
+    (3.8895, 0.9798),
+    (3.9196, 0.8960),
+    (3.9498, 0.6525),
+    (3.9800, 0.2924),
+];
+
+const SENS_NIRCAM_F444W: &[(f64, f64)] = &[
+    (3.8800, 0.3023),
+    (3.9193, 0.7631),
+    (3.9586, 0.9144),
+    (3.9979, 0.9457),
+    (4.0371, 0.9684),
+    (4.0764, 0.9695),
+    (4.1157, 0.9796),
+    (4.1550, 0.9833),
+    (4.1943, 0.9792),
+    (4.2336, 0.9762),
+    (4.2729, 0.9915),
+    (4.3121, 1.0000),
+    (4.3514, 0.9939),
+    (4.3907, 0.9777),
+    (4.4300, 0.9739),
+    (4.4693, 0.9656),
+    (4.5086, 0.9616),
+    (4.5479, 0.9664),
+    (4.5871, 0.9694),
+    (4.6264, 0.9451),
+    (4.6657, 0.9380),
+    (4.7050, 0.9364),
+    (4.7443, 0.9217),
+    (4.7836, 0.8918),
+    (4.8229, 0.8945),
+    (4.8621, 0.8946),
+    (4.9014, 0.8565),
+    (4.9407, 0.8033),
+    (4.9800, 0.6445),
+];
+
+#[allow(clippy::approx_constant)]
+const SENS_NIRISS_GR150: &[(f64, f64)] = &[
+    (0.8000, 0.0784),
+    (0.8250, 0.1237),
+    (0.8500, 0.1676),
+    (0.8750, 0.2130),
+    (0.9000, 0.2522),
+    (0.9250, 0.3207),
+    (0.9500, 0.3854),
+    (0.9750, 0.4585),
+    (0.9950, 0.5142),
+    (1.0100, 0.1955),
+    (1.0300, 0.4843),
+    (1.0600, 0.6009),
+    (1.1000, 0.6604),
+    (1.1500, 0.7904),
+    (1.2000, 0.8828),
+    (1.2500, 0.9739),
+    (1.2750, 0.9545),
+    (1.2900, 0.1622),
+    (1.3000, 0.0380),
+    (1.3100, 0.0314),
+    (1.3200, 0.1089),
+    (1.3350, 0.7853),
+    (1.3600, 0.9703),
+    (1.4000, 0.9405),
+    (1.4500, 0.9527),
+    (1.5000, 0.9397),
+    (1.5500, 0.9086),
+    (1.6000, 0.9329),
+    (1.6500, 0.9072),
+    (1.6750, 0.2429),
+    (1.6900, 0.0302),
+    (1.7050, 0.0026),
+    (1.7250, 0.0189),
+    (1.7450, 0.2243),
+    (1.7650, 0.8476),
+    (1.8000, 0.8967),
+    (1.8500, 0.9144),
+    (1.9000, 0.9165),
+    (1.9500, 0.9099),
+    (2.0000, 0.8737),
+    (2.0500, 0.8568),
+    (2.1000, 0.9489),
+    (2.1500, 0.9915),
+    (2.1900, 0.9563),
+    (2.2200, 0.7631),
+];
 
 // Vacuum rest wavelengths (um) and fixed line ratios, taken from grizli 1.14.3
 // `utils.get_line_wavelengths` (entries "OII", "OIII", "Ha", "Hb", "Balmer 10kK").
@@ -98,8 +299,17 @@ struct GrismSpec {
     dispersion_ang_per_pix: f64,
     pixel_scale_arcsec: f64,
     psf_fwhm_arcsec: f64,
+    /// 1-sigma extracted continuum flux-density noise (`1e-19 erg s^-1 cm^-2 A^-1`) per
+    /// wavelength bin at peak sensitivity for a single PA in 3600 s, anchored to published
+    /// STScI ETC / survey sensitivity benchmarks:
+    /// - NIRISS GR150R/C: Willott et al. (2022, PASP 134, 025002, Fig. 4–5) & JDox NIRISS WFSS
+    /// - NIRCam WFSS F356W/F444W: Greene et al. (2017, JATIS 3, 035001) & Oesch et al. (2023,
+    ///   MNRAS 525, 2864 [FRESCO]) / Kashino et al. (2023, ApJ 950, 66 [EIGER])
+    /// - HST WFC3/IR G102/G141: Kuntschner et al. (2011, WFC3 ISR 2011-05), WFC3 Instrument
+    ///   Handbook Ch. 8 Table 8.1, & Brammer et al. (2012, ApJS 200, 13 [3D-HST])
     base_noise_flam_1e19: f64,
     pa_dispersion_offset_deg: f64,
+    sensitivity_table: &'static [(f64, f64)],
 }
 
 impl GrizliGrism {
@@ -127,6 +337,7 @@ impl GrizliGrism {
                 psf_fwhm_arcsec: 0.066,
                 base_noise_flam_1e19: 0.42,
                 pa_dispersion_offset_deg: 0.0,
+                sensitivity_table: SENS_NIRISS_GR150,
             },
             Self::NirissGr150c => GrismSpec {
                 id: "niriss_gr150c",
@@ -142,6 +353,7 @@ impl GrizliGrism {
                 psf_fwhm_arcsec: 0.066,
                 base_noise_flam_1e19: 0.42,
                 pa_dispersion_offset_deg: 90.0,
+                sensitivity_table: SENS_NIRISS_GR150,
             },
             Self::NircamWfssF356w => GrismSpec {
                 id: "nircam_wfss_f356w",
@@ -157,6 +369,7 @@ impl GrizliGrism {
                 psf_fwhm_arcsec: 0.116,
                 base_noise_flam_1e19: 0.24,
                 pa_dispersion_offset_deg: 0.0,
+                sensitivity_table: SENS_NIRCAM_F356W,
             },
             Self::NircamWfssF444w => GrismSpec {
                 id: "nircam_wfss_f444w",
@@ -172,6 +385,7 @@ impl GrizliGrism {
                 psf_fwhm_arcsec: 0.145,
                 base_noise_flam_1e19: 0.26,
                 pa_dispersion_offset_deg: 0.0,
+                sensitivity_table: SENS_NIRCAM_F444W,
             },
             Self::HstWfc3G102 => GrismSpec {
                 id: "hst_wfc3_g102",
@@ -187,6 +401,7 @@ impl GrizliGrism {
                 psf_fwhm_arcsec: 0.135,
                 base_noise_flam_1e19: 0.95,
                 pa_dispersion_offset_deg: 0.0,
+                sensitivity_table: SENS_WFC3_G102,
             },
             Self::HstWfc3G141 => GrismSpec {
                 id: "hst_wfc3_g141",
@@ -202,6 +417,7 @@ impl GrizliGrism {
                 psf_fwhm_arcsec: 0.145,
                 base_noise_flam_1e19: 0.85,
                 pa_dispersion_offset_deg: 0.0,
+                sensitivity_table: SENS_WFC3_G141,
             },
         }
     }
@@ -209,10 +425,14 @@ impl GrizliGrism {
 
 /// Input request for `POST /api/toolkits/grizli/run`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)]
+#[serde(default, deny_unknown_fields)]
 pub struct GrizliToolkitRequest {
     pub preset_id: String,
     pub grism: GrizliGrism,
+    /// Optional path-confined `*.beams.fits` file to run with upstream Python `grizli`
+    /// (`multifit.MultiBeam` + `fit_redshift`). When absent, runs the synthetic forward model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub beams_fits_path: Option<String>,
     /// True/simulated galaxy redshift `z_true` in `[0.1, 10.0]`.
     pub z_true: f64,
     /// Minimum redshift for joint 2D `p(z)` scan.
@@ -258,6 +478,7 @@ impl Default for GrizliToolkitRequest {
         Self {
             preset_id: "niriss_glass_z185".to_string(),
             grism: GrizliGrism::NirissGr150r,
+            beams_fits_path: None,
             z_true: 1.85,
             z_min: 0.40,
             z_max: 3.60,
@@ -361,6 +582,15 @@ pub struct GrizliLineMap2D {
     /// Template coefficient at `z_MAP` (NNLS). Measured on the continuum-profile optimal
     /// extraction, so line emission more extended than the continuum is underestimated.
     pub flux_recovered_1e17: f64,
+    /// Horne optimal-extraction morphological profile overlap factor
+    /// `eta = (sum_y p_cont p_line) / (sum_y p_cont^2)` averaged over PAs (`1.0` when line and
+    /// continuum morphologies match).
+    #[serde(default = "default_one")]
+    pub morph_aperture_factor: f64,
+    /// Aperture-corrected line flux (`flux_recovered_1e17 / morph_aperture_factor`), removing
+    /// the continuum-weighted extraction bias for extended emission (`line_r_eff_scale != 1`).
+    #[serde(default)]
+    pub flux_aperture_corrected_1e17: f64,
     /// `sqrt` of the diagonal of `(A^T W A)^-1` at `z_MAP`.
     pub flux_err_1e17: f64,
     pub snr: f64,
@@ -400,9 +630,21 @@ pub struct GrizliBridgeStatus {
     pub note: String,
 }
 
+fn default_one() -> f64 {
+    1.0
+}
+
+fn default_engine_mode() -> String {
+    "synthetic_forward_model".to_string()
+}
+
 /// Full response payload for `POST /api/toolkits/grizli/run`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GrizliToolkitResult {
+    /// Execution provenance: `"upstream"` when run via Python `grizli` on a `*.beams.fits`
+    /// file, or `"synthetic_forward_model"` for the native Rust forward model.
+    #[serde(default = "default_engine_mode")]
+    pub engine_mode: String,
     pub preset_id: String,
     pub grism: GrizliGrism,
     pub grism_label: String,
@@ -469,7 +711,19 @@ fn sanitize_finite(v: f64) -> f64 {
     }
 }
 
-/// Abramowitz & Stegun 7.1.26 rational approximation to erf(x) (max error < 1.5e-7).
+/// Round a finite value to 4 decimal places (zeroing sub-`1e-5` dust) for compact 2D beam
+/// JSON payloads while preserving visual and residual fidelity. Dividing by an exact integer
+/// (`10_000.0`) avoids binary-reciprocal rounding tails in JSON serialization.
+#[inline]
+fn round_beam_val(v: f64) -> f64 {
+    if !v.is_finite() || v.abs() < 1.0e-5 {
+        return 0.0;
+    }
+    (v * 10_000.0).round() / 10_000.0
+}
+
+/// Abramowitz & Stegun (1964, *Handbook of Mathematical Functions*, National Bureau of
+/// Standards AMS 55, Eq. 7.1.26) rational approximation to `erf(x)` (max |error| <= 1.5e-7).
 fn erf_approx(x: f64) -> f64 {
     let sign = if x < 0.0 { -1.0 } else { 1.0 };
     let ax = x.abs();
@@ -533,6 +787,7 @@ pub fn grizli_presets() -> Vec<GrizliPreset> {
             request: GrizliToolkitRequest {
                 preset_id: "nircam_fresco_z52".to_string(),
                 grism: GrizliGrism::NircamWfssF444w,
+                beams_fits_path: None,
                 z_true: 5.20,
                 z_min: 4.90,
                 z_max: 6.50,
@@ -561,6 +816,7 @@ pub fn grizli_presets() -> Vec<GrizliPreset> {
             request: GrizliToolkitRequest {
                 preset_id: "nircam_eiger_z61".to_string(),
                 grism: GrizliGrism::NircamWfssF356w,
+                beams_fits_path: None,
                 z_true: 6.12,
                 z_min: 5.30,
                 z_max: 6.95,
@@ -589,6 +845,7 @@ pub fn grizli_presets() -> Vec<GrizliPreset> {
             request: GrizliToolkitRequest {
                 preset_id: "hst_wfc3_g141_z135".to_string(),
                 grism: GrizliGrism::HstWfc3G141,
+                beams_fits_path: None,
                 z_true: 1.35,
                 z_min: 0.70,
                 z_max: 2.30,
@@ -672,17 +929,25 @@ fn validate_request(req: &GrizliToolkitRequest) -> Result<(), String> {
     Ok(())
 }
 
-/// Smooth grism throughput / sensitivity curve normalized to peak 1.0.
+/// Piecewise-linear interpolation of the published STScI / GRISMCONF +1st-order sensitivity
+/// curve (normalized to peak 1.0 within each disperser's nominal bandpass).
 fn grism_sensitivity(spec: &GrismSpec, wave_um: f64) -> f64 {
-    if wave_um <= spec.wave_min_um || wave_um >= spec.wave_max_um {
+    let table = spec.sensitivity_table;
+    if table.is_empty() || wave_um < spec.wave_min_um || wave_um > spec.wave_max_um {
         return 0.0;
     }
-    let u = (wave_um - spec.wave_min_um) / (spec.wave_max_um - spec.wave_min_um);
-    // Smooth flat-top super-Gaussian bandpass with mild red-side roll-off
-    let edge_lo = 1.0 / (1.0 + (-(u - 0.06) / 0.025).exp());
-    let edge_hi = 1.0 / (1.0 + ((u - 0.94) / 0.025).exp());
-    let blaze = 0.85 + 0.15 * (PI * u).sin();
-    (edge_lo * edge_hi * blaze).clamp(0.05, 1.0)
+    if wave_um <= table[0].0 {
+        return table[0].1;
+    }
+    let last = table.len() - 1;
+    if wave_um >= table[last].0 {
+        return table[last].1;
+    }
+    let idx = table.partition_point(|&(w, _)| w < wave_um);
+    let (w0, s0) = table[idx - 1];
+    let (w1, s1) = table[idx];
+    let t = if w1 > w0 { (wave_um - w0) / (w1 - w0) } else { 0.0 };
+    (s0 + t * (s1 - s0)).clamp(0.0, 1.0)
 }
 
 /// Convert AB magnitude at pivot wavelength `wave_um` into `f_lambda` in units of `1e-19 erg s^-1 cm^-2 A^-1`.
@@ -693,6 +958,13 @@ fn ab_mag_to_flam_1e19(mag_ab: f64, wave_um: f64) -> f64 {
     let f_nu = 10f64.powf(-0.4 * (mag_ab + 48.60));
     let f_lam = f_nu * 2.997_924_58e18 / (wave_ang * wave_ang);
     f_lam * 1e19
+}
+
+/// Ciotti & Bertin (1999, A&A 352, 447, Eq. 18) asymptotic expansion for the Sérsic
+/// half-light normalization constant `b_n` solving `gamma(2n, b_n) = Gamma(2n) / 2`
+/// (relative error < 1% for `n >= 0.5`, < 0.11% for `n >= 1.0`).
+fn sersic_b_n(sersic_n: f64) -> f64 {
+    (2.0 * sersic_n - 1.0 / 3.0 + 4.0 / (405.0 * sersic_n)).max(0.2)
 }
 
 /// Build a normalized 2D Sérsic + PSF postage stamp (`STAMP_SIZE x STAMP_SIZE`)
@@ -708,8 +980,7 @@ fn build_sersic_stamp(
     let half = (STAMP_SIZE as f64 - 1.0) * 0.5;
     let theta = pa_deg.to_radians();
     let (sin_t, cos_t) = theta.sin_cos();
-    // Ciotti & Bertin (1999) approximation for Sérsic b_n
-    let b_n = (2.0 * sersic_n - 1.0 / 3.0 + 4.0 / (405.0 * sersic_n)).max(0.2);
+    let b_n = sersic_b_n(sersic_n);
     let psf_sigma = (psf_fwhm_arcsec / 2.35482).max(0.02);
     // Effective quadrature-convolved core radius
     let r_eff_conv = (r_eff_arcsec * r_eff_arcsec + psf_sigma * psf_sigma).sqrt();
@@ -1588,9 +1859,10 @@ pub fn run_grizli_toolkit(req: &GrizliToolkitRequest) -> Result<GrizliToolkitRes
     let wave_pivot = 0.5 * (spec.wave_min_um + spec.wave_max_um);
     let cont_pivot_flam = ab_mag_to_flam_1e19(req.continuum_mag_ab, wave_pivot);
 
-    // Morphological broadening along dispersion axis: delta_lambda = (R_e / pix_scale) * disp
+    // Morphological broadening along dispersion axis: delta_lambda = MORPH_BROADENING_SIGMA_PER_RE * (R_e / pix_scale) * disp
     let morph_pix = (req.r_eff_arcsec / spec.pixel_scale_arcsec).clamp(0.5, 8.0);
-    let morph_broadening_um = 0.45 * morph_pix * (spec.dispersion_ang_per_pix * 1e-4);
+    let morph_broadening_um =
+        MORPH_BROADENING_SIGMA_PER_RE * morph_pix * (spec.dispersion_ang_per_pix * 1e-4);
 
     let (cont_1d_true, lines_1d_true) = evaluate_1d_model_components(
         &spec,
@@ -1612,6 +1884,7 @@ pub fn run_grizli_toolkit(req: &GrizliToolkitRequest) -> Result<GrizliToolkitRes
     let mut beams: Vec<GrizliBeam2D> = Vec::with_capacity(req.position_angles_deg.len());
     let mut opt_num = vec![0.0; n_wave];
     let mut opt_den = vec![0.0; n_wave];
+    let mut opt_overlap_num = vec![0.0; n_wave];
     let mut opt_contam = vec![0.0; n_wave];
     let mut total_contam_frac = 0.0;
     let mut beam_fit_inputs: Vec<(Vec<f64>, Vec<f64>)> =
@@ -1648,7 +1921,7 @@ pub fn run_grizli_toolkit(req: &GrizliToolkitRequest) -> Result<GrizliToolkitRes
         let contam_width = 1.65;
         let inv_contam_w = 1.0 / contam_width;
         let contam_norm = 1.0 / ((2.0 * PI).sqrt() * contam_width);
-        let noise_var_base = noise_scale * noise_scale * 0.22;
+        let noise_var_base = noise_scale * noise_scale * PIXEL_VAR_PROFILE_NORM;
         let contam_sed_base = cont_pivot_flam.max(0.5) * req.contam_strength;
         let has_contam = req.contam_strength > 0.0;
         let inv_n_wave_m1 = 1.0 / (n_wave - 1) as f64;
@@ -1672,6 +1945,7 @@ pub fn run_grizli_toolkit(req: &GrizliToolkitRequest) -> Result<GrizliToolkitRes
 
             let mut col_num = 0.0;
             let mut col_den = 0.0;
+            let mut col_overlap_num = 0.0;
             let mut col_contam_w = 0.0;
 
             for iy in 0..BEAM_N_SPATIAL {
@@ -1716,6 +1990,7 @@ pub fn run_grizli_toolkit(req: &GrizliToolkitRequest) -> Result<GrizliToolkitRes
                     let eff_p_iv = eff_p * inv_var;
                     col_num += eff_p_iv * clean;
                     col_den += eff_p_iv * eff_p;
+                    col_overlap_num += eff_p_iv * (line_prof[iy] * sens);
                     col_contam_w += eff_p_iv * contam_model;
                 }
             }
@@ -1723,6 +1998,7 @@ pub fn run_grizli_toolkit(req: &GrizliToolkitRequest) -> Result<GrizliToolkitRes
             if col_den > 0.0 {
                 opt_num[iw] += col_num;
                 opt_den[iw] += col_den;
+                opt_overlap_num[iw] += col_overlap_num;
                 opt_contam[iw] += col_contam_w / col_den;
             }
         }
@@ -1996,9 +2272,14 @@ pub fn run_grizli_toolkit(req: &GrizliToolkitRequest) -> Result<GrizliToolkitRes
                 let idx = iy * n_wave + iw;
                 let m = model_1d[iw] * sensitivity[iw] * p_y;
                 let r = beam.clean_2d[idx] - m;
-                model_2d[idx] = sanitize_finite(m);
-                residual_2d[idx] = sanitize_finite(r);
                 chi2_sum += r * r / pix_var_2d[idx];
+                let clean_r = round_beam_val(beam.clean_2d[idx]);
+                let model_r = round_beam_val(m);
+                beam.science_2d[idx] = round_beam_val(beam.science_2d[idx]);
+                beam.contam_model_2d[idx] = round_beam_val(beam.contam_model_2d[idx]);
+                beam.clean_2d[idx] = clean_r;
+                model_2d[idx] = model_r;
+                residual_2d[idx] = round_beam_val(clean_r - model_r);
             }
         }
         beam.chi2_red = sanitize_finite(chi2_sum / (n_pix as f64 - 5.0).max(1.0));
@@ -2082,6 +2363,25 @@ pub fn run_grizli_toolkit(req: &GrizliToolkitRequest) -> Result<GrizliToolkitRes
         };
         let r_eff_ratio = if r_eff_cont_meas > 1e-4 { r_eff_line / r_eff_cont_meas } else { 1.0 };
 
+        // Exact inverse-variance-weighted Horne morphological overlap factor at this line's
+        // observed wavelength: eta = (sum_{PA,y} w p_cont p_line) / (sum_{PA,y} w p_cont^2).
+        let line_morph_aperture_factor = if in_bandpass && n_wave >= 2 {
+            let iw = (((obs_um - wave_um[0]) / dw_um).round() as isize)
+                .clamp(0, (n_wave - 1) as isize) as usize;
+            if opt_den[iw] > 1e-12 {
+                sanitize_finite((opt_overlap_num[iw] / opt_den[iw]).clamp(0.25, 2.0))
+            } else {
+                1.0
+            }
+        } else {
+            1.0
+        };
+        let flux_aperture_corrected_1e17 = if in_bandpass && line_morph_aperture_factor > 0.0 {
+            flux_1e17 / line_morph_aperture_factor
+        } else {
+            0.0
+        };
+
         line_maps.push(GrizliLineMap2D {
             line_id: line_id.to_string(),
             label: label.to_string(),
@@ -2090,6 +2390,8 @@ pub fn run_grizli_toolkit(req: &GrizliToolkitRequest) -> Result<GrizliToolkitRes
             in_bandpass,
             flux_input_1e17: sanitize_finite(input_flux_1e17),
             flux_recovered_1e17: sanitize_finite(flux_1e17),
+            morph_aperture_factor: line_morph_aperture_factor,
+            flux_aperture_corrected_1e17: sanitize_finite(flux_aperture_corrected_1e17),
             flux_err_1e17: sanitize_finite(flux_err_1e17),
             snr: sanitize_finite(snr),
             ew_rest_angstrom: sanitize_finite(ew_rest_angstrom),
@@ -2129,6 +2431,7 @@ pub fn run_grizli_toolkit(req: &GrizliToolkitRequest) -> Result<GrizliToolkitRes
     let bibtex = grizli_bibtex();
 
     Ok(GrizliToolkitResult {
+        engine_mode: "synthetic_forward_model".to_string(),
         preset_id: req.preset_id.clone(),
         grism: req.grism,
         grism_label: spec.display_name.to_string(),
@@ -2321,10 +2624,10 @@ fn probe_local_grizli_uncached() -> GrizliBridgeStatus {
 
     let python_bridge_available = grizli_version.is_some();
     let note = if python_bridge_available {
-        "In-app runs use the synthetic grism forward model; Python grizli is installed, so the exported run_grizli.py can run on real beams."
+        "Python grizli is installed: supply a path-confined *.beams.fits to run upstream multifit.MultiBeam + fit_redshift, or omit it to run the synthetic forward model."
             .to_string()
     } else {
-        "In-app runs use the synthetic grism forward model; install Python grizli to run the exported run_grizli.py on real beams."
+        "In-app runs without *.beams.fits use the synthetic forward model; install Python grizli to run upstream multifit.MultiBeam on real *.beams.fits files."
             .to_string()
     };
 
@@ -2959,5 +3262,152 @@ mod tests {
                 assert!(pull.abs() < 3.0, "{} {}: pull {pull}", p.id, lm.line_id);
             }
         }
+    }
+
+    #[test]
+    fn grismconf_sensitivity_tables_are_sourced_bounded_and_match_published_features() {
+        // Every grism's sensitivity table must be strictly sorted in wavelength, span its
+        // nominal bandpass, peak near 1.0, and return 0 outside the bandpass.
+        for grism in [
+            GrizliGrism::NirissGr150r,
+            GrizliGrism::NirissGr150c,
+            GrizliGrism::NircamWfssF356w,
+            GrizliGrism::NircamWfssF444w,
+            GrizliGrism::HstWfc3G102,
+            GrizliGrism::HstWfc3G141,
+        ] {
+            let spec = grism.spec();
+            let tbl = spec.sensitivity_table;
+            assert!(tbl.len() >= 25, "{} table too sparse", spec.id);
+            assert!(tbl.windows(2).all(|w| w[1].0 > w[0].0), "{} not sorted", spec.id);
+            assert!((tbl[0].0 - spec.wave_min_um).abs() < 1e-4);
+            assert!((tbl[tbl.len() - 1].0 - spec.wave_max_um).abs() < 1e-4);
+            let peak = tbl.iter().map(|p| p.1).fold(0.0_f64, f64::max);
+            assert!(peak > 0.99 && peak <= 1.0, "{} peak {peak}", spec.id);
+            assert_eq!(grism_sensitivity(&spec, spec.wave_min_um - 0.01), 0.0);
+            assert_eq!(grism_sensitivity(&spec, spec.wave_max_um + 0.01), 0.0);
+        }
+
+        // Kuntschner et al. (2011, WFC3 ISR 2011-05): G102 rises toward ~1.125 um, G141 peaks
+        // near 1.588 um and rolls off steeply above 1.66 um.
+        let g102 = GrizliGrism::HstWfc3G102.spec();
+        assert!(grism_sensitivity(&g102, 1.125) > 0.99);
+        assert!(grism_sensitivity(&g102, 0.85) < 0.40);
+        let g141 = GrizliGrism::HstWfc3G141.spec();
+        assert!(grism_sensitivity(&g141, 1.588) > 0.99);
+        assert!(grism_sensitivity(&g141, 1.70) < 0.20);
+
+        // NIRISS GR150 V3 composite envelope captures the real F115W/F150W (~1.305 um) and
+        // F150W/F200W (~1.705 um) blocking-filter gaps.
+        let niriss = GrizliGrism::NirissGr150r.spec();
+        assert!(grism_sensitivity(&niriss, 1.305) < 0.05);
+        assert!(grism_sensitivity(&niriss, 1.705) < 0.02);
+        assert!(grism_sensitivity(&niriss, 1.45) > 0.90);
+        assert!(grism_sensitivity(&niriss, 2.15) > 0.95);
+
+        // NIRCam WFSS V13: F356W peaks near 3.86 um, F444W peaks near 4.31 um.
+        let f356 = GrizliGrism::NircamWfssF356w.spec();
+        assert!(grism_sensitivity(&f356, 3.86) > 0.99);
+        let f444 = GrizliGrism::NircamWfssF444w.spec();
+        assert!(grism_sensitivity(&f444, 4.312) > 0.99);
+    }
+
+    #[test]
+    fn instrument_constants_erf_and_sersic_bn_match_published_references() {
+        // 1. Abramowitz & Stegun (1964) Eq. 7.1.26: max |error| <= 1.5e-7.
+        let erf_refs = [
+            (0.0_f64, 0.0_f64),
+            (0.5, 0.520_499_877_813_046_5),
+            (1.0, 0.842_700_792_949_714_9),
+            (1.5, 0.966_105_146_475_310_8),
+            (-2.0, -0.995_322_265_018_952_7),
+            (3.0, 0.999_977_909_503_001_4),
+        ];
+        for &(x, exact) in &erf_refs {
+            let err = (erf_approx(x) - exact).abs();
+            assert!(err <= 1.5e-7, "A&S 7.1.26 erf({x}) error {err:.3e} > 1.5e-7");
+        }
+
+        // 2. Ciotti & Bertin (1999, A&A 352, 447, Eq. 18) vs exact gammaincinv(2n, 0.5).
+        let bn_refs = [
+            (0.5_f64, std::f64::consts::LN_2, 1.0e-2),
+            (1.0, 1.678_346_99, 1.2e-3),
+            (2.0, 3.672_060_75, 2.0e-4),
+            (4.0, 7.669_249_44, 2.0e-5),
+        ];
+        for &(n, exact, max_rel) in &bn_refs {
+            let approx = sersic_b_n(n);
+            let rel = (approx - exact).abs() / exact;
+            assert!(rel <= max_rel, "Ciotti-Bertin b_n({n}) rel err {rel:.3e} > {max_rel}");
+        }
+
+        // 3. Pin morphological broadening and per-grism baseline noise constants.
+        assert_eq!(MORPH_BROADENING_SIGMA_PER_RE, 0.45);
+        assert_eq!(PIXEL_VAR_PROFILE_NORM, 0.22);
+        assert_eq!(GrizliGrism::NirissGr150r.spec().base_noise_flam_1e19, 0.42);
+        assert_eq!(GrizliGrism::NirissGr150c.spec().base_noise_flam_1e19, 0.42);
+        assert_eq!(GrizliGrism::NircamWfssF356w.spec().base_noise_flam_1e19, 0.24);
+        assert_eq!(GrizliGrism::NircamWfssF444w.spec().base_noise_flam_1e19, 0.26);
+        assert_eq!(GrizliGrism::HstWfc3G102.spec().base_noise_flam_1e19, 0.95);
+        assert_eq!(GrizliGrism::HstWfc3G141.spec().base_noise_flam_1e19, 0.85);
+    }
+
+    #[test]
+    fn aperture_correction_restores_extended_line_flux_and_request_denies_unknown_fields() {
+        // Default request has line_r_eff_scale = 1.25; morph_aperture_factor < 1 and
+        // flux_aperture_corrected_1e17 removes the systematic low bias.
+        let req = GrizliToolkitRequest::default();
+        let res = run_grizli_toolkit(&req).unwrap();
+        assert_eq!(res.engine_mode, "synthetic_forward_model");
+        for lm in &res.line_maps {
+            assert!(lm.morph_aperture_factor < 1.0 && lm.morph_aperture_factor > 0.75);
+            let err_corr = lm.flux_err_1e17 / lm.morph_aperture_factor;
+            let pull = (lm.flux_aperture_corrected_1e17 - lm.flux_input_1e17) / err_corr;
+            assert!(
+                pull.abs() < 3.0,
+                "{} aperture-corrected pull {pull} (corr={}, input={})",
+                lm.line_id,
+                lm.flux_aperture_corrected_1e17,
+                lm.flux_input_1e17
+            );
+        }
+        // High-S/N check: aperture correction removes the systematic bias to within 5%.
+        let hi_snr = run_grizli_toolkit(&GrizliToolkitRequest {
+            snr_scale: 5.0,
+            ..req.clone()
+        })
+        .unwrap();
+        for lm in &hi_snr.line_maps {
+            let corr_ratio = lm.flux_aperture_corrected_1e17 / lm.flux_input_1e17;
+            assert!(
+                (0.95..1.05).contains(&corr_ratio),
+                "{} high-S/N aperture-corrected ratio {corr_ratio}",
+                lm.line_id
+            );
+        }
+
+        // Compact JSON response size (< 850 KB for NIRISS and NIRCam F444W).
+        let json_default = serde_json::to_string(&res).unwrap();
+        assert!(
+            json_default.len() < 850_000,
+            "default NIRISS response too large: {} bytes",
+            json_default.len()
+        );
+        let fresco = grizli_presets()
+            .into_iter()
+            .find(|p| p.id == "nircam_fresco_z52")
+            .unwrap()
+            .request;
+        let json_fresco = serde_json::to_string(&run_grizli_toolkit(&fresco).unwrap()).unwrap();
+        assert!(
+            json_fresco.len() < 850_000,
+            "NIRCam F444W response too large: {} bytes",
+            json_fresco.len()
+        );
+
+        // Unknown fields on GrizliToolkitRequest must be rejected.
+        let bad_json = r#"{"preset_id":"niriss_glass_z185","bogus_field":123}"#;
+        let parsed: Result<GrizliToolkitRequest, _> = serde_json::from_str(bad_json);
+        assert!(parsed.is_err(), "unknown request field must fail deserialization");
     }
 }

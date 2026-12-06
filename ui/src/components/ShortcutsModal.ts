@@ -4,6 +4,7 @@ import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { uisfx } from '../utils/uisfx';
 import { iconSvg } from './IconSprite';
 import { formatShortcutLabel } from '../lib/shortcutKeys';
+import { isShortcutLabelResearchOnly } from '../lib/controlRules';
 
 import { escapeHtml } from '../utils/mathFormat';
 export interface ShortcutItem {
@@ -28,8 +29,17 @@ export const CGM_SHORTCUT_SCOPE = '3D View and Spectra only';
 /** portals/unified3d keyboard camera steps: only while the 3D iframe has focus (there ← → orbit instead of stepping sightlines). */
 export const IN_3D_VIEW_SCOPE = 'While the 3D view has focus';
 
+export const RESEARCH_ONLY_SHORTCUT_NOTE = 'Research mode only';
+
 export function shortcutScope(group: ShortcutGroup, item: ShortcutItem): string {
   return item.scope ?? group.scope ?? '';
+}
+
+/** Non-empty note when Explorer mode blocks this shortcut item (via controlRules.isResearchOnlyShortcut). */
+export function shortcutExplorerNote(group: ShortcutGroup, item: ShortcutItem): string {
+  // Keys scoped to the focused 3D iframe (camera arrows/+/-) act inside the 3D view, not via handleGlobalShortcut.
+  if (shortcutScope(group, item) === IN_3D_VIEW_SCOPE) return '';
+  return item.keys.some((k) => isShortcutLabelResearchOnly(k)) ? RESEARCH_ONLY_SHORTCUT_NOTE : '';
 }
 
 export interface ShortcutsModalOptions {
@@ -335,16 +345,17 @@ export class ShortcutsModal {
           }</h3>
           <ul class="shortcuts-list">
             ${group.items
-              .map(
-                (item) => `
+              .map((item) => {
+                const notes = [item.scope, shortcutExplorerNote(group, item)].filter((n): n is string => Boolean(n));
+                return `
                   <li class="shortcuts-row" data-shortcut-row>
                     <span class="shortcuts-desc">${escapeHtml(item.description)}${
-                      item.scope ? ` <span class="shortcuts-scope">${escapeHtml(item.scope)}</span>` : ''
+                      notes.map((n) => ` <span class="shortcuts-scope">${escapeHtml(n)}</span>`).join('')
                     }</span>
                     <span class="shortcuts-keys">${renderKeyCaps(item.keys)}</span>
                   </li>
-                `,
-              )
+                `;
+              })
               .join('')}
           </ul>
         </section>

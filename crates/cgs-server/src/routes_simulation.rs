@@ -18,7 +18,7 @@ use cgs_core::{
         inspect_path_fast,
         multifile::{
             apply_eeos_unless_grid_code, bridge_header_cosmology, bridge_snapshot_via_cache_slot,
-            load_hdf5_subvolume_deferring_star_hsml, load_multifile_subvolume,
+            load_hdf5_subvolume_deferring_star_hsml_with_runner, load_multifile_subvolume,
             resolve_snapshot_shards, FileFormat, SnapshotShardSet, StreamingLoadStats,
             SubvolumeFilter,
         },
@@ -222,7 +222,7 @@ pub(crate) fn resolve_python_executable() -> String {
         .unwrap_or_else(|| "python3".to_string())
 }
 
-fn locate_hdf5_bridge_script() -> Option<PathBuf> {
+pub(crate) fn locate_hdf5_bridge_script() -> Option<PathBuf> {
     if let Ok(env_path) = std::env::var("CGS_HDF5_BRIDGE") {
         let p = PathBuf::from(env_path);
         if p.exists() {
@@ -236,9 +236,7 @@ fn locate_hdf5_bridge_script() -> Option<PathBuf> {
 const INSPECT_DAEMON_TIMEOUT: Duration = Duration::from_secs(30);
 const INSPECT_MAX_STDOUT_BYTES: usize = 16 * 1024 * 1024;
 const BRIDGE_ONESHOT_TIMEOUT: Duration = Duration::from_secs(30);
-const BRIDGE_LOAD_TIMEOUT: Duration = Duration::from_secs(120);
 const BRIDGE_MAX_STDERR_BYTES: usize = 1024 * 1024;
-const BRIDGE_LOAD_MAX_STDOUT_BYTES: usize = 512 * 1024 * 1024;
 
 /// Read a single `\n`-terminated line from `reader` without allowing memory growth past `max_bytes`.
 fn read_bounded_line<R: std::io::BufRead>(
@@ -321,11 +319,13 @@ fn run_command_bounded_with_timeout(
     max_stderr_bytes: usize,
     label: &str,
 ) -> Result<BoundedCommandOutput, String> {
+    crate::security::prepare_isolated_std_subprocess(&mut cmd);
     cmd.stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped());
     let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to launch {label}: {e}"))?;
+    let mut pg_guard = crate::security::ChildProcessGroupGuard::new(Some(child.id()));
     let stdout_pipe = child
         .stdout
         .take()
@@ -349,6 +349,7 @@ fn run_command_bounded_with_timeout(
             Ok(Some(status)) => break status,
             Ok(None) => {
                 if stdout_exceeded.load(Ordering::Acquire) {
+                    pg_guard.kill_now();
                     let _ = child.kill();
                     let _ = child.wait();
                     let _ = stdout_handle.join();
@@ -358,6 +359,7 @@ fn run_command_bounded_with_timeout(
                     ));
                 }
                 if started.elapsed() >= timeout {
+                    pg_guard.kill_now();
                     let _ = child.kill();
                     let _ = child.wait();
                     let _ = stdout_handle.join();
@@ -370,6 +372,7 @@ fn run_command_bounded_with_timeout(
                 std::thread::sleep(Duration::from_millis(10));
             }
             Err(e) => {
+                pg_guard.kill_now();
                 let _ = child.kill();
                 let _ = child.wait();
                 let _ = stdout_handle.join();
@@ -378,6 +381,7 @@ fn run_command_bounded_with_timeout(
             }
         }
     };
+    pg_guard.disarm();
 
     let stdout = stdout_handle.join().unwrap_or_default();
     let stderr = stderr_handle.join().unwrap_or_default();
@@ -396,6 +400,7 @@ fn run_command_bounded_with_timeout(
 
 struct InspectDaemon {
     child: Arc<Mutex<std::process::Child>>,
+    pg_guard: Arc<crate::security::ChildProcessGroupGuard>,
     stdin: std::io::BufWriter<std::process::ChildStdin>,
     stdout: std::io::BufReader<std::process::ChildStdout>,
 }
@@ -414,14 +419,17 @@ enum InspectDaemonError {
 impl InspectDaemon {
     fn spawn(bridge: &std::path::Path) -> Result<Self, String> {
         let python = resolve_python_executable();
-        let mut child = std::process::Command::new(&python)
-            .arg(bridge)
+        let mut cmd = std::process::Command::new(&python);
+        cmd.arg(bridge)
             .arg("--inspect-daemon")
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        crate::security::prepare_isolated_std_subprocess(&mut cmd);
+        let mut child = cmd
             .spawn()
             .map_err(|e| format!("Failed to spawn {python} inspect daemon: {e}"))?;
+        let pg_guard = Arc::new(crate::security::ChildProcessGroupGuard::new(Some(child.id())));
         let stdin = child
             .stdin
             .take()
@@ -432,6 +440,7 @@ impl InspectDaemon {
             .ok_or_else(|| "Inspect daemon stdout unavailable".to_string())?;
         Ok(Self {
             child: Arc::new(Mutex::new(child)),
+            pg_guard,
             stdin: std::io::BufWriter::new(stdin),
             stdout: std::io::BufReader::new(stdout),
         })
@@ -460,6 +469,7 @@ impl InspectDaemon {
         let done_watchdog = Arc::clone(&done);
         let timed_out_watchdog = Arc::clone(&timed_out);
         let child_watchdog = Arc::clone(&self.child);
+        let pg_guard_watchdog = Arc::clone(&self.pg_guard);
         let watchdog = std::thread::spawn(move || {
             let (lock, cvar) = &*done_watchdog;
             let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -468,6 +478,7 @@ impl InspectDaemon {
                 .unwrap_or_else(|e| e.into_inner());
             if !*guard && wait_res.timed_out() {
                 timed_out_watchdog.store(true, Ordering::Release);
+                pg_guard_watchdog.kill_now();
                 if let Ok(mut child) = child_watchdog.lock() {
                     let _ = child.kill();
                 }
@@ -494,6 +505,7 @@ impl InspectDaemon {
         let line = match line_res {
             Ok(l) => l,
             Err(err) => {
+                self.pg_guard.kill_now();
                 if let Ok(mut child) = self.child.lock() {
                     let _ = child.kill();
                 }
@@ -525,6 +537,7 @@ impl InspectDaemon {
 
 impl Drop for InspectDaemon {
     fn drop(&mut self) {
+        self.pg_guard.kill_now();
         if let Ok(mut child) = self.child.lock() {
             let _ = child.kill();
             let _ = child.wait();
@@ -807,19 +820,33 @@ fn load_hdf5_via_bridge_generalized(
     snap_cache: Option<&cgs_core::derived_cache::DerivedDiskCache>,
     star_coords_npy: &std::path::Path,
 ) -> Result<(GasSnapshot, StreamingLoadStats, Option<DerivedCacheKey>), String> {
+    let bridge = locate_hdf5_bridge_script().ok_or_else(|| {
+        "Could not locate scripts/hdf5_mmap_bridge.py; set CGS_HDF5_BRIDGE".to_string()
+    })?;
     if bbox.is_none() {
-        return load_hdf5_subvolume_deferring_star_hsml(path, subvolume, snap_cache, star_coords_npy)
-            .map(|(snap, stats, _, slot)| (snap, stats, slot))
-            .map_err(|e| e.to_string());
+        return load_hdf5_subvolume_deferring_star_hsml_with_runner(
+            path,
+            subvolume,
+            snap_cache,
+            star_coords_npy,
+            Some(&bridge),
+            |cmd| {
+                crate::bridge_worker::run_load_command_via_worker(&bridge, &cmd)
+                    .map_err(cgs_core::snapshot::SnapshotError::Hdf5Bridge)
+            },
+        )
+        .map(|(snap, stats, _, slot)| (snap, stats, slot))
+        .map_err(|e| match e {
+            cgs_core::snapshot::SnapshotError::Hdf5Bridge(msg) => msg,
+            other => other.to_string(),
+        });
     }
     let shards_total = shard_set.shards.len();
 
     let t0 = Instant::now();
-    let bridge = locate_hdf5_bridge_script().ok_or_else(|| {
-        "Could not locate scripts/hdf5_mmap_bridge.py; set CGS_HDF5_BRIDGE".to_string()
-    })?;
     let clean = subvolume.sanitized();
     let mut cmd = std::process::Command::new(resolve_python_executable());
+    crate::security::prepare_isolated_std_subprocess(&mut cmd);
     cmd.arg(&bridge).arg("--emit-stats");
     if let Some(cap) = clean.max_cells {
         cmd.arg("--max-cells").arg(cap.to_string());
@@ -837,26 +864,16 @@ fn load_hdf5_via_bridge_generalized(
     cmd.arg("--defer-star-hsml").arg(star_coords_npy);
     cmd.arg("--").arg(path);
     let _ = std::fs::remove_file(star_coords_npy);
-    let (mut snap, stderr_text, star_hsml_slot) = bridge_snapshot_via_cache_slot(snap_cache, cmd, shard_set, &bridge, |cmd| {
-        let output = run_command_bounded_with_timeout(
-            cmd,
-            BRIDGE_LOAD_TIMEOUT,
-            BRIDGE_LOAD_MAX_STDOUT_BYTES,
-            BRIDGE_MAX_STDERR_BYTES,
-            "python3 HDF5 bridge",
-        )
-        .map_err(cgs_core::snapshot::SnapshotError::Hdf5Bridge)?;
-        let stderr_text = String::from_utf8_lossy(&output.stderr).into_owned();
-        if !output.status.success() {
-            return Err(cgs_core::snapshot::SnapshotError::Hdf5Bridge(stderr_text.trim().to_string()));
-        }
-        Ok((output.stdout, stderr_text))
-    })
-    // Keep the bridge's own message, as before the cache existed.
-    .map_err(|e| match e {
-        cgs_core::snapshot::SnapshotError::Hdf5Bridge(msg) => msg,
-        other => other.to_string(),
-    })?;
+    let (mut snap, stderr_text, star_hsml_slot) =
+        bridge_snapshot_via_cache_slot(snap_cache, cmd, shard_set, &bridge, |cmd| {
+            crate::bridge_worker::run_load_command_via_worker(&bridge, &cmd)
+                .map_err(cgs_core::snapshot::SnapshotError::Hdf5Bridge)
+        })
+        // Keep the bridge's own message, as before the cache existed.
+        .map_err(|e| match e {
+            cgs_core::snapshot::SnapshotError::Hdf5Bridge(msg) => msg,
+            other => other.to_string(),
+        })?;
     snap.meta.cosmology = bridge_header_cosmology(&stderr_text);
     apply_eeos_unless_grid_code(&mut snap);
 
@@ -2147,6 +2164,64 @@ mod bridge_guard_tests {
             err.contains("exceeded 256 byte limit"),
             "unexpected error: {err}"
         );
+
+        // Secret env scrubbing & process-group descendant termination
+        const TEST_KEY: &str = "CGS_R5_SIM_SECRET_TOKEN";
+        assert!(crate::terminal_api::should_redact_env_key(TEST_KEY));
+        std::env::set_var(TEST_KEY, "sim-bridge-secret");
+        let mut env_cmd = std::process::Command::new("sh");
+        env_cmd.arg("-c").arg(
+            "printf '%s|%s|%s' \"${CGS_R5_SIM_SECRET_TOKEN:-unset}\" \"${CGS_AUTH_TOKEN:-unset}\" \"${ANTHROPIC_API_KEY:-unset}\"",
+        );
+        let env_out = run_command_bounded_with_timeout(
+            env_cmd,
+            Duration::from_secs(5),
+            1024,
+            1024,
+            "test-env",
+        )
+        .expect("env check should succeed");
+        std::env::remove_var(TEST_KEY);
+        assert_eq!(
+            String::from_utf8_lossy(&env_out.stdout),
+            "unset|unset|unset"
+        );
+
+        let tmp = crate::test_temp::unique_test_dir("cgs-sim-pg-kill");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let pid_file = tmp.join("grandchild.pid");
+        let mut pg_cmd = std::process::Command::new("sh");
+        pg_cmd.arg("-c").arg(format!(
+            "sleep 30 & echo $! > '{}'; wait",
+            pid_file.to_string_lossy()
+        ));
+        let err = run_command_bounded_with_timeout(
+            pg_cmd,
+            Duration::from_millis(250),
+            1024,
+            1024,
+            "test-pg-kill",
+        )
+        .err()
+        .expect("sleeping process tree must time out");
+        assert!(err.contains("timed out"), "unexpected error: {err}");
+        if let Ok(raw_pid) = std::fs::read_to_string(&pid_file) {
+            if let Ok(gpid) = raw_pid.trim().parse::<i32>() {
+                extern "C" {
+                    fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
+                }
+                let mut alive = true;
+                for _ in 0..20 {
+                    if unsafe { kill(gpid, 0) } != 0 {
+                        alive = false;
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(25));
+                }
+                assert!(!alive, "grandchild pid {gpid} must be terminated on timeout");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[cfg(unix)]
