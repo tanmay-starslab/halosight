@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -301,4 +302,85 @@ def test_manuscript_references_all_generated_artifacts() -> None:
     # Quick smoke run must not overwrite paper/ac_astro3dgs/figures consumed by manuscript.tex
     assert "generate_ac_paper_figures.py --out-dir paper/ac_astro3dgs/figures" not in readme_md
     assert "--out-dir /tmp/halosight_ac_smoke_figures" in readme_md
+
+
+def test_readme_cli_invocations_parse_cleanly() -> None:
+    """Every benchmark_astro_3dgs.py / generate_ac_paper_figures.py command in README must parse cleanly."""
+    readme_path = SCRIPTS_DIR.parent / "paper" / "ac_astro3dgs" / "README.md"
+    readme_md = readme_path.read_text(encoding="utf-8")
+
+    # Join shell line continuations and split chained commands on '&&'
+    normalized = readme_md.replace("\\\n", " ")
+    bench_cmds = 0
+    fig_cmds = 0
+    for block in re.findall(r"```bash\n(.*?)```", normalized, flags=re.DOTALL):
+        for stmt in block.split("&&"):
+            tokens = shlex.split(stmt.strip())
+            if len(tokens) >= 2 and tokens[0] in ("python3", "python"):
+                script = tokens[1]
+                argv = tokens[2:]
+                if script == "scripts/benchmark_astro_3dgs.py":
+                    parsed = bench.parse_args(argv)
+                    assert parsed.grid_size >= 1
+                    bench_cmds += 1
+                elif script == "scripts/generate_ac_paper_figures.py":
+                    gen.parse_args(argv)
+                    fig_cmds += 1
+
+    assert bench_cmds >= 2
+    assert fig_cmds >= 3
+
+
+def test_latex_escape_single_pass_and_hdf5_table_caption(tmp_path: Path) -> None:
+    assert gen._latex_escape(r"a\b_c{d}") == r"a\textbackslash{}b\_c\{d\}"
+    assert gen._latex_escape("100% & $1 #2 ~ ^") == r"100\% \& \$1 \#2 \textasciitilde{} \textasciicircum{}"
+
+    report = bench.run_benchmark(
+        counts=(300,),
+        ratios=(1.0, 4.0),
+        grid_size=40,
+        fov_kpc=55.5,
+        seed=19,
+    )
+    report["config"]["mode"] = "hdf5"
+    report["snapshot"] = {
+        "path": r"/data/snap_600\sub_01.hdf5",
+        "sim_code": "FIRE-2 / GIZMO",
+    }
+    tex = gen.render_latex_table(report)
+    assert r"snap\_600\textbackslash{}sub\_01.hdf5" in tex
+    assert "seed 19" in tex
+    assert r"40$\times$40 projection over 55.5~kpc FOV" in tex
+
+
+def test_fig2_single_1x_ratio_limits_and_dynamic_xticks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    captured_axes: list[tuple[Any, Any]] = []
+    orig_subplots = gen.plt.subplots
+
+    def _spy_subplots(*args: Any, **kwargs: Any) -> Any:
+        fig, axes = orig_subplots(*args, **kwargs)
+        if hasattr(axes, "__len__") and len(axes) == 2:
+            captured_axes.append((axes[0], axes[1]))
+        return fig, axes
+
+    monkeypatch.setattr(gen.plt, "subplots", _spy_subplots)
+
+    # 1x-only report: psnr_db is None for every row -> ax_psnr x-limits must still be strictly increasing
+    report_1x = bench.run_benchmark(counts=(300,), ratios=(1.0,), grid_size=24, seed=5)
+    gen.configure_publication_style()
+    gen.generate_fig2_psnr_vs_prefix_budget(report_1x, tmp_path / "only_1x")
+    ax_psnr_1x, ax_mb_1x = captured_axes[-1]
+    x_lo, x_hi = ax_psnr_1x.get_xlim()
+    assert x_lo < x_hi
+    assert list(ax_mb_1x.get_xticks()) == pytest.approx([1.0])
+
+    # Custom non-default ratios: ax_mb x-ticks must derive from report ratios (not hardcoded 4x/16x/64x)
+    report_custom = bench.run_benchmark(counts=(300,), ratios=(1.0, 2.0, 8.0), grid_size=24, seed=5)
+    gen.generate_fig2_psnr_vs_prefix_budget(report_custom, tmp_path / "custom")
+    ax_psnr_c, ax_mb_c = captured_axes[-1]
+    cx_lo, cx_hi = ax_psnr_c.get_xlim()
+    assert cx_lo < cx_hi
+    assert list(ax_mb_c.get_xticks()) == pytest.approx([1.0 / 8.0, 1.0 / 2.0, 1.0])
 

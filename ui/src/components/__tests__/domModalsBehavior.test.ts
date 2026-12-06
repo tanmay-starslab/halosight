@@ -8,6 +8,7 @@ import { SettingsModal } from '../SettingsModal';
 import { LabsHubModal } from '../LabsHubModal';
 import { ScaleLadderModal } from '../ScaleLadderModal';
 import { WorkflowWorkbenchModal } from '../WorkflowWorkbenchModal';
+import { workflowEngine } from '../../state/workflowEngine';
 import { GalapyToolkitModal } from '../GalapyToolkitModal';
 import { BlindFinderModal } from '../BlindFinderModal';
 import { ProjectBundleModal } from '../ProjectBundleModal';
@@ -500,6 +501,133 @@ describe('Interactive Modal & Drawer DOM behavior (happy-dom)', () => {
         blindFinder.destroy();
         projectBundle.destroy();
         g.fetch = origFetch;
+      }
+    });
+  });
+
+  it('WorkflowWorkbenchModal preserves category tab focus and roving tabindex on ArrowRight/ArrowLeft/Home/End, enforces role="listitem", and exercises copy/reset/resume flows', async () => {
+    await withDom(async ({ window, document }) => {
+      const copied: string[] = [];
+      const launched: string[] = [];
+      const notices: Array<{ msg: string; sub?: string }> = [];
+      workflowEngine.closeActiveWorkflow();
+      workflowEngine.resetWorkflowProgress('cgm-absorber-paper');
+
+      const workbench = new WorkflowWorkbenchModal({
+        getContext: () => ({
+          objectId: 'tng50-488530',
+          objectName: 'TNG50-1 #488530',
+          scale: 'CGM',
+          suite: 'IllustrisTNG',
+          redshift: 0.2,
+          bKpc: 45,
+          activeField: 'nH',
+          apiBase: 'http://127.0.0.1:8795',
+        }),
+        onLaunchWorkflowStep: (wf, stepIdx) => launched.push(`${wf.id}:${stepIdx}`),
+        onCopyText: async (text) => {
+          copied.push(text);
+          return true;
+        },
+        onNotify: (msg, sub) => notices.push({ msg, sub }),
+      });
+      document.body.appendChild(workbench.el);
+
+      try {
+        workbench.open();
+        assert.equal(workbench.isOpen(), true);
+
+        // 1. Category tablist roving tabindex + DOM preservation on ArrowRight / ArrowLeft / End / Home
+        const getTabs = () =>
+          Array.from(workbench.el.querySelectorAll<HTMLButtonElement>('[role="tablist"] [role="tab"]'));
+        const initialTabs = getTabs();
+        assert.equal(initialTabs.length, 5);
+        assert.equal(initialTabs[0].getAttribute('tabindex'), '0');
+        assert.equal(initialTabs[1].getAttribute('tabindex'), '-1');
+
+        const allTab = initialTabs[0];
+        const cgmTab = initialTabs[1];
+        const cosmoTab = initialTabs[4];
+        allTab.focus();
+        allTab.dispatchEvent(
+          new window.KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }) as unknown as Event,
+        );
+
+        assert.strictEqual(getTabs()[1], cgmTab, 'tab DOM nodes must be updated in-place, not recreated');
+        assert.strictEqual(document.activeElement, cgmTab, 'focus must stay on newly selected category tab');
+        assert.equal(cgmTab.getAttribute('aria-selected'), 'true');
+        assert.equal(cgmTab.getAttribute('tabindex'), '0');
+        assert.equal(allTab.getAttribute('tabindex'), '-1');
+        assert.equal(
+          getTabs().filter((t) => t.getAttribute('tabindex') === '0').length,
+          1,
+          'exactly one tab must have tabindex="0"',
+        );
+        assert.equal(workbench.el.querySelectorAll('[data-wf-card]').length, 4);
+
+        cgmTab.dispatchEvent(
+          new window.KeyboardEvent('keydown', { key: 'End', bubbles: true, cancelable: true }) as unknown as Event,
+        );
+        assert.strictEqual(document.activeElement, cosmoTab);
+        assert.equal(cosmoTab.getAttribute('aria-selected'), 'true');
+        assert.equal(workbench.el.querySelectorAll('[data-wf-card]').length, 2);
+
+        cosmoTab.dispatchEvent(
+          new window.KeyboardEvent('keydown', { key: 'Home', bubbles: true, cancelable: true }) as unknown as Event,
+        );
+        assert.strictEqual(document.activeElement, allTab);
+        assert.equal(workbench.el.querySelectorAll('[data-wf-card]').length, 10);
+
+        // 2. role="list" containers contain role="listitem" children matching steps
+        const flowLists = Array.from(workbench.el.querySelectorAll<HTMLElement>('.wf-flow-diagram[role="list"]'));
+        assert.equal(flowLists.length, 10);
+        for (const listEl of flowLists) {
+          const directNonItem = Array.from(listEl.children).filter(
+            (child) => child.getAttribute('role') !== 'listitem',
+          );
+          assert.equal(directNonItem.length, 0, 'all children of role="list" must have role="listitem"');
+          assert.ok(listEl.querySelectorAll('[role="listitem"]').length >= 3);
+        }
+
+        // 3. copy-link and copy-python actions
+        const copyLinkBtn = workbench.el.querySelector<HTMLButtonElement>(
+          '[data-wf-id="cgm-absorber-paper"][data-wf-action="copy-link"]',
+        );
+        assert.ok(copyLinkBtn);
+        copyLinkBtn.click();
+        await new Promise((r) => setTimeout(r, 0));
+        assert.ok(copied.some((c) => c.includes('workflow=cgm-absorber-paper')));
+
+        const copyPyBtn = workbench.el.querySelector<HTMLButtonElement>(
+          '[data-wf-id="cgm-absorber-paper"][data-wf-action="copy-python"]',
+        );
+        assert.ok(copyPyBtn);
+        copyPyBtn.click();
+        await new Promise((r) => setTimeout(r, 0));
+        const pyScript = copied.find((c) => c.includes('from cgs_client import CgsClient'));
+        assert.ok(pyScript, 'copy-python must export script importing CgsClient');
+        assert.equal(pyScript.includes('StudioClient'), false);
+
+        // 4. resume-active and reset progress
+        workflowEngine.startWorkflow('cgm-absorber-paper', 1);
+        workflowEngine.markStepCompleted('cgm-absorber-paper', 'cast-spectra');
+        const resumeBtn = workbench.el.querySelector<HTMLButtonElement>('[data-action="resume-active"]');
+        assert.ok(resumeBtn, 'resume-active pill must appear when a workflow is active');
+        resumeBtn.click();
+        assert.equal(launched.includes('cgm-absorber-paper:1'), true);
+        assert.equal(workbench.isOpen(), false);
+
+        workbench.open();
+        const resetBtn = workbench.el.querySelector<HTMLButtonElement>(
+          '[data-wf-id="cgm-absorber-paper"][data-wf-action="reset"]',
+        );
+        assert.ok(resetBtn);
+        resetBtn.click();
+        assert.equal(workflowEngine.getCompletedCount('cgm-absorber-paper'), 0);
+        assert.ok(notices.some((n) => n.msg === 'Reset workflow progress'));
+      } finally {
+        workflowEngine.closeActiveWorkflow();
+        workbench.destroy();
       }
     });
   });

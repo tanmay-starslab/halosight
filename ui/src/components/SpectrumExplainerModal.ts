@@ -150,6 +150,18 @@ function ensureExplainerModalStyles(): void {
       min-width: 0;
     }
 
+    .explainer-sr-status {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      padding: 0;
+      margin: -1px;
+      overflow: hidden;
+      clip: rect(0, 0, 0, 0);
+      white-space: nowrap;
+      border: 0;
+    }
+
     .explainer-beam-badge {
       width: 24px;
       height: 24px;
@@ -289,6 +301,7 @@ export class SpectrumExplainerModal {
   private fullscreenBtnEl!: HTMLButtonElement;
   private closeBtnEl!: HTMLButtonElement;
   private frameEl!: HTMLIFrameElement;
+  private statusEl!: HTMLElement;
 
   private openState = false;
   private fullscreenState = false;
@@ -332,10 +345,11 @@ export class SpectrumExplainerModal {
       >
         <div class="explainer-header">
           <div class="explainer-title-group">
-            <span class="explainer-beam-badge" aria-hidden="true" role="status" aria-live="polite">
+            <span class="explainer-beam-badge" aria-hidden="true">
               ${iconSvg('explainer', 14)}
             </span>
             <h2 id="cgs-explainer-title" class="explainer-title">How an Absorption Spectrum Is Made</h2>
+            <span class="explainer-sr-status" role="status" aria-live="polite" data-explainer-status></span>
           </div>
 
           <div class="explainer-header-actions">
@@ -375,6 +389,7 @@ export class SpectrumExplainerModal {
     this.fullscreenBtnEl = this.el.querySelector<HTMLButtonElement>('[data-explainer-fullscreen]')!;
     this.closeBtnEl = this.el.querySelector<HTMLButtonElement>('[data-explainer-close]')!;
     this.frameEl = this.el.querySelector<HTMLIFrameElement>('[data-explainer-frame]')!;
+    this.statusEl = this.el.querySelector<HTMLElement>('[data-explainer-status]')!;
   }
 
   private bindEvents(): void {
@@ -470,6 +485,11 @@ export class SpectrumExplainerModal {
     this.fullscreenBtnEl.innerHTML = this.fullscreenState
       ? `${iconSvg('exit-fullscreen', 13)}<span>Exit Full Screen</span>`
       : `${iconSvg('fullscreen', 13)}<span>Full Screen</span>`;
+    if (this.statusEl) {
+      this.statusEl.textContent = this.fullscreenState
+        ? 'Spectrum explainer entered full screen.'
+        : 'Spectrum explainer exited full screen.';
+    }
   }
 
   private handleNativeFullscreenChange(): void {
@@ -584,6 +604,9 @@ export class SpectrumExplainerModal {
     if (this.frameEl.getAttribute('src') !== url) {
       this.frameEl.src = url;
     }
+    if (this.statusEl) {
+      this.statusEl.textContent = `Loaded spectrum explainer story (${storyCase}).`;
+    }
   }
 
   private focusTrap: ModalFocusTrap | null = null;
@@ -672,7 +695,9 @@ export class SpectrumExplainerModal {
   }
 
   dispose(): void {
+    this.close({ silent: true });
     this.focusTrap?.destroy();
+    this.focusTrap = null;
     document.removeEventListener('keydown', this.onKeyDownBound, true);
     document.removeEventListener('fullscreenchange', this.onFullscreenChangeBound);
     window.removeEventListener('message', this.onWindowMessageBound);
@@ -759,11 +784,6 @@ export class SpectrumExplainerModal {
   }
 
   destroy(): void {
-    this.close({ silent: true });
-    this.unsubscribeStore?.();
-    this.unsubscribeStore = null;
-    this.unsubscribeSettings?.();
-    this.unsubscribeSettings = null;
-    this.el.remove();
+    this.dispose();
   }
 }

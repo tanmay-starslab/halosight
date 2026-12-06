@@ -288,6 +288,25 @@ export class WorkflowWorkbenchModal {
       'cosmology-scale': SCIENCE_WORKFLOWS.filter((w) => w.category === 'cosmology-scale').length,
     };
 
+    const existingTabs = Array.from(
+      this.filterBarEl.querySelectorAll<HTMLButtonElement>('[data-wf-cat]'),
+    );
+    if (existingTabs.length === WORKFLOW_CATEGORIES.length) {
+      for (const btn of existingTabs) {
+        const catId = btn.dataset.wfCat as WorkflowCategoryId;
+        const active = catId === this.activeCategory;
+        btn.classList.toggle('active', active);
+        btn.setAttribute('aria-selected', active ? 'true' : 'false');
+        btn.tabIndex = active ? 0 : -1;
+        btn.setAttribute('tabindex', active ? '0' : '-1');
+        const countEl = btn.querySelector<HTMLElement>('.wf-filter-count');
+        if (countEl && catId in counts) {
+          countEl.textContent = String(counts[catId]);
+        }
+      }
+      return;
+    }
+
     this.filterBarEl.innerHTML = WORKFLOW_CATEGORIES.map((cat) => {
       const active = cat.id === this.activeCategory;
       return `
@@ -296,6 +315,7 @@ export class WorkflowWorkbenchModal {
           class="wf-filter-pill${active ? ' active' : ''}"
           role="tab" tabindex="${active ? '0' : '-1'}"
           aria-selected="${active ? 'true' : 'false'}"
+          tabindex="${active ? '0' : '-1'}"
           data-wf-cat="${cat.id}"
         >
           <span>${escapeHtml(cat.label)}</span>
@@ -372,20 +392,22 @@ export class WorkflowWorkbenchModal {
               .join(' ');
 
             return `
-              <button
-                type="button"
-                class="${nodeCls}"
-                data-wf-id="${escapeHtml(wf.id)}"
-                data-wf-step-launch="${idx}"
-                data-tooltip="Jump to Step ${idx + 1}: ${escapeHtml(step.title.replace(/\$/g, ''))} — ${escapeHtml(step.description.replace(/\$/g, ''))}"
-              >
-                <span class="wf-step-idx mono">${completed ? CHECK_ICON_SVG : idx + 1}</span>
-                <span class="wf-step-meta">
-                  <span class="wf-step-label">${formatMathHtml(step.shortLabel)}</span>
-                  <span class="wf-step-badge mono">${formatMathHtml(step.labBadge)}</span>
-                </span>
-              </button>
-              ${idx < wf.steps.length - 1 ? CHEVRON_ARROW_SVG : ''}
+              <span class="wf-flow-item" role="listitem">
+                <button
+                  type="button"
+                  class="${nodeCls}"
+                  data-wf-id="${escapeHtml(wf.id)}"
+                  data-wf-step-launch="${idx}"
+                  data-tooltip="Jump to Step ${idx + 1}: ${escapeHtml(step.title.replace(/\$/g, ''))} — ${escapeHtml(step.description.replace(/\$/g, ''))}"
+                >
+                  <span class="wf-step-idx mono">${completed ? CHECK_ICON_SVG : idx + 1}</span>
+                  <span class="wf-step-meta">
+                    <span class="wf-step-label">${formatMathHtml(step.shortLabel)}</span>
+                    <span class="wf-step-badge mono">${formatMathHtml(step.labBadge)}</span>
+                  </span>
+                </button>
+                ${idx < wf.steps.length - 1 ? CHEVRON_ARROW_SVG : ''}
+              </span>
             `;
           })
           .join('');
