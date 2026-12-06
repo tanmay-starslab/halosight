@@ -49,9 +49,9 @@ pub const UPSTREAM_EXEC_BACKENDS: &[&str] = &[
     "phoebe",
     "rebound",
     "cloudy",
-    "cloudy",
     "pyneb",
     "powderday",
+    "radmc3d",
     "radex",
     "agama",
     "gala",
@@ -108,6 +108,7 @@ pub const KNOWN_BACKEND_IDS: &[&str] = &[
     "galapy",
     "powderday",
     "skirt",
+    "radmc3d",
     "radex",
     "galfit",
     "statmorph",
@@ -530,6 +531,7 @@ fn canonical_import_name(id: &str) -> &'static str {
         "prospector" => "prospect",
         "cigale" => "pcigale",
         "skirt" => "pts",
+        "radmc3d" => "radmc3dPy",
         "radex" => "spectralradex",
         "eazy-sextractor" => "eazy",
         "mesa" => "mesa_reader",
@@ -553,6 +555,7 @@ fn canonical_pip_package(id: &str) -> &'static str {
         "cigale" => "pcigale",
         "galapy" => "galapy-fit",
         "skirt" => "skirt-pts",
+        "radmc3d" => "radmc3dPy",
         "radex" => "spectralradex",
         "eazy-sextractor" => "eazy",
         "mesa" => "mesa_reader",
@@ -631,27 +634,39 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
             } else {
                 pip_override.to_string()
             };
-            let (install_cmd, upgrade_cmd, mamba_cmd) = if *id == "powderday" {
-                (
+            let is_binary = matches!(
+                *id,
+                "cloudy" | "vpfit" | "skirt" | "radmc3d" | "galfit" | "xspec" | "rockstar" | "rascas"
+            );
+            let (install_cmd, upgrade_cmd, mamba_cmd) = match *id {
+                "powderday" => (
                     "pip install git+https://github.com/dnarayanan/powderday.git fsps hyperion"
                         .to_string(),
                     "pip install --upgrade git+https://github.com/dnarayanan/powderday.git fsps hyperion"
                         .to_string(),
                     "pip install git+https://github.com/dnarayanan/powderday.git fsps hyperion"
                         .to_string(),
-                )
-            } else if *id == "rascas" {
-                (
+                ),
+                "skirt" => (
+                    "mamba install -c conda-forge skirt".to_string(),
+                    "mamba update -c conda-forge skirt".to_string(),
+                    "mamba install -c conda-forge skirt".to_string(),
+                ),
+                "radmc3d" => (
+                    "mamba install -c conda-forge radmc3d".to_string(),
+                    "mamba update -c conda-forge radmc3d".to_string(),
+                    "mamba install -c conda-forge radmc3d".to_string(),
+                ),
+                "rascas" => (
                     "No pip package: build RASCAS from source".to_string(),
                     format!("pip install --upgrade {pip_package}"),
                     format!("mamba install -c conda-forge {pip_package}"),
-                )
-            } else {
-                (
+                ),
+                _ => (
                     format!("pip install {pip_package}"),
                     format!("pip install --upgrade {pip_package}"),
                     format!("mamba install -c conda-forge {pip_package}"),
-                )
+                ),
             };
             BackendPackageStatus {
                 id: (*id).to_string(),
@@ -659,22 +674,20 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
                     "yt" | "trident" => "trident-yt".to_string(),
                     "gala" | "galpy" => "galpy-gala".to_string(),
                     "emcee" | "dynesty" => "emcee-dynesty".to_string(),
+                    "radmc3d" => "skirt".to_string(),
                     "astropy" | "scipy" => "core".to_string(),
                     other => other.to_string(),
                 },
                 name: (*id).to_string(),
                 category: "Astrophysics".to_string(),
-                kind: if matches!(
-                    *id,
-                    "cloudy" | "vpfit" | "skirt" | "galfit" | "xspec" | "rockstar" | "rascas"
-                ) {
+                kind: if is_binary {
                     "binary".to_string()
                 } else {
                     "python".to_string()
                 },
                 import_name,
                 pip_package: pip_package.clone(),
-                binary_name: None,
+                binary_name: if is_binary { Some((*id).to_string()) } else { None },
                 binary_path: None,
                 installed: false,
                 version: None,

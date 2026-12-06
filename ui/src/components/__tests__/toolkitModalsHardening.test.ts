@@ -179,8 +179,8 @@ describe('Wave 48E Toolkit Modals — Race Guards, Leak Cleanup, and WCAG 2.2 A1
       );
       assert.match(
         src,
-        /document\.activeElement/,
-        `${file} must capture document.activeElement before opening`,
+        /document\.activeElement|new ModalFocusTrap/,
+        `${file} must capture document.activeElement (directly or via ModalFocusTrap) before opening`,
       );
       assert.match(
         src,
