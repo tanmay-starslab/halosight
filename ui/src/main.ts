@@ -117,6 +117,8 @@ import {
 import { NavigationHistory, type NavHistoryEntry } from './state/history';
 import { macroStore, type MacroStep } from './state/macroStore';
 import { ModalManager } from './state/modalManager';
+import { createLazyBgActivityController } from './lib/bgActivityLazy';
+import { createToastController } from './lib/toastController';
 import { consumeEscapeEvent, isInteractiveSpaceTarget } from './lib/modalOverlayGuard';
 import { settingsStore } from './state/settings';
 import { parseWorkspaceHash, store } from './state/store';
@@ -463,66 +465,6 @@ async function copyTextReliable(text: string): Promise<boolean> {
   }
 }
 
-function createToastController(root: HTMLElement): (message: string, sub?: string) => void {
-  const toastEl = document.createElement('div');
-  toastEl.className = 'cgs-toast';
-  toastEl.setAttribute('role', 'status');
-  toastEl.setAttribute('aria-live', 'polite');
-  toastEl.setAttribute('aria-atomic', 'true');
-  root.appendChild(toastEl);
-
-  let hideTimer: number | null = null;
-  let toastCssLoaded = false;
-  let toastCssPromise: Promise<void> | null = null;
-  let toastSeq = 0;
-
-  const showNow = (seq: number, message: string, sub?: string) => {
-    if (seq !== toastSeq) return;
-    toastEl.innerHTML = '';
-    const dot = document.createElement('span');
-    dot.className = 'cgs-toast-dot';
-    dot.setAttribute('aria-hidden', 'true');
-    const mainSpan = document.createElement('span');
-    mainSpan.className = 'cgs-toast-text';
-    mainSpan.textContent = message;
-    toastEl.append(dot, mainSpan);
-    if (sub) {
-      const subSpan = document.createElement('span');
-      subSpan.className = 'cgs-toast-sub mono';
-      subSpan.textContent = sub;
-      toastEl.appendChild(subSpan);
-    }
-
-    toastEl.classList.add('visible');
-    if (hideTimer !== null) window.clearTimeout(hideTimer);
-    hideTimer = window.setTimeout(() => {
-      toastEl.classList.remove('visible');
-      hideTimer = null;
-    }, 2400);
-  };
-
-  return (message: string, sub?: string) => {
-    const seq = ++toastSeq;
-    if (toastCssLoaded) {
-      showNow(seq, message, sub);
-      return;
-    }
-    if (!toastCssPromise) {
-      toastCssPromise = import('./styles/cgs-toast.css')
-        .then(() => {
-          toastCssLoaded = true;
-          toastCssPromise = null;
-        })
-        .catch(() => {
-          toastCssLoaded = false;
-          toastCssPromise = null;
-        });
-    }
-    void toastCssPromise.then(() => {
-      showNow(seq, message, sub);
-    });
-  };
-}
 
 interface TauriDragPayload {
   paths?: string[];
@@ -936,6 +878,7 @@ function bootstrap(): () => void {
   let toggleTerminalDrawer = (): void => {};
   let openLyaMcrt = (): void => {};
   let openPerfProfiler = (): void => {};
+  let togglePerfHud = (): void => {};
   let openArchiveCollector = (): void => {};
   let openMacroRecorder = (_tab?: MacroPreviewTabId): void => {};
   let toggleMacroRecording = (): void => {};
@@ -1131,7 +1074,9 @@ function bootstrap(): () => void {
     onOpenShortcuts: () => toggleShortcutsModal(),
   });
 
-  const showToast = createToastController(root);
+  const showToast = createToastController(root, {
+    loadCss: () => import('./styles/cgs-toast.css'),
+  });
   const modalManager = new ModalManager();
 
   // Complete any pending OpenRouter OAuth PKCE redirect only when OAuth callback params are present.
@@ -1302,6 +1247,8 @@ function bootstrap(): () => void {
       store.patch({ paletteOpen: true });
     },
     onOpenMacroRecorder: () => openMacroRecorder('ipynb'),
+    onOpenPerfProfiler: () => openPerfProfiler(),
+    onTogglePerfHud: () => togglePerfHud(),
   });
   statusBarRef = statusBar;
   const spectraStatus = spectra.getControlStatus();
@@ -1312,32 +1259,17 @@ function bootstrap(): () => void {
     }),
   );
   viewport.setTelemetrySubscribed(true, 'status-bar');
-  let bgActivityDrawerLoaded = false;
-  let bgActivityDrawerLoading = false;
-  let bgActivityDrawerEl: HTMLElement | undefined;
-  const ensureBgActivityDrawer = () => {
-    if (bgActivityDrawerLoaded || bgActivityDrawerLoading) return;
-    bgActivityDrawerLoading = true;
-    void import('./components/BackgroundActivityDrawer')
-      .then(({ BackgroundActivityDrawer }) => {
-        const drawer = new BackgroundActivityDrawer(activityStore);
-        drawer.attachTrigger(statusBar.getActivityTriggerEl());
-        root.appendChild(drawer.el);
-        bgActivityDrawerEl = drawer.el;
-        bgActivityDrawerLoaded = true;
-      })
-      .catch((err: unknown) => {
-        bgActivityDrawerLoading = false;
-        const msg = err instanceof Error ? err.message : String(err);
-        showToast('Failed to load background activity drawer', msg);
-      });
-  };
-  const unsubBgActivityLazy = activityStore.subscribe((snap) => {
-    if (snap.isOpen) {
-      unsubBgActivityLazy();
-      ensureBgActivityDrawer();
-    }
+  const bgActivityController = createLazyBgActivityController({
+    store: activityStore,
+    root,
+    loadDrawer: () => import('./components/BackgroundActivityDrawer'),
+    getTriggerEl: () => statusBar.getActivityTriggerEl(),
+    onError: (err) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      showToast('Failed to load background activity drawer', msg);
+    },
   });
+  disposers.push(() => bgActivityController.dispose());
   mountIconSprite();
   const lazyModalBase = {
     modalManager,
@@ -2258,6 +2190,10 @@ function bootstrap(): () => void {
   );
   let perfHudInstance: import('./components/PerfHud').PerfHud | null = null;
   let perfHudPromise: Promise<import('./components/PerfHud').PerfHud> | null = null;
+  let perfProfilerOpen = false;
+  const syncPerfButtonState = () => {
+    statusBar.setPerfActive(Boolean(perfHudInstance?.isVisible() || perfProfilerOpen));
+  };
   const perfProfilerModal = createLazyModal(
     'perfProfiler',
     () => import('./components/PerfProfilerModal'),
@@ -2265,6 +2201,14 @@ function bootstrap(): () => void {
       new m.PerfProfilerModal({
         onToggleCompactHud: () => togglePerfHud(),
         onNotify: (msg, sub) => showToast(msg, sub),
+        onOpen: () => {
+          perfProfilerOpen = true;
+          syncPerfButtonState();
+        },
+        onClose: () => {
+          perfProfilerOpen = false;
+          syncPerfButtonState();
+        },
       }),
     lazyModalBase,
   );
@@ -3753,7 +3697,7 @@ function bootstrap(): () => void {
   modalManager.register({
     id: 'bgActivity',
     get el() {
-      return bgActivityDrawerEl;
+      return bgActivityController.getDrawerEl();
     },
     nonExclusive: true,
     suppressShortcuts: false,
@@ -4576,10 +4520,7 @@ function bootstrap(): () => void {
         );
         inst.onVisibilityChange((visible) => {
           viewport.setTelemetrySubscribed(visible, 'perf-hud');
-          if (perfToggleBtn) {
-            perfToggleBtn.classList.toggle('active', visible);
-            perfToggleBtn.setAttribute('aria-pressed', String(visible));
-          }
+          syncPerfButtonState();
           if (visible) {
             void pollServerTelemetryForHud();
             if (perfTelemetryTimer === null) {
@@ -4605,7 +4546,7 @@ function bootstrap(): () => void {
     return perfHudPromise;
   };
 
-  const togglePerfHud = () => {
+  togglePerfHud = () => {
     if (perfHudInstance) {
       const next = perfHudInstance.toggle();
       uisfx.play(next ? 'toggle-on' : 'toggle-off');
@@ -5422,33 +5363,6 @@ function bootstrap(): () => void {
     } else {
       headerRight.appendChild(exportBtn);
     }
-  }
-
-  // Inject subtle Perf HUD toggle button into StatusBar right group
-  let perfToggleBtn: HTMLButtonElement | null = null;
-  const statusRightGroup = statusBar.el.querySelector<HTMLElement>('.status-group-right');
-  if (statusRightGroup && !statusRightGroup.querySelector('[data-toggle-perf-hud]')) {
-    const sep = document.createElement('span');
-    sep.className = 'status-sep sb-sep';
-    sep.setAttribute('aria-hidden', 'true');
-    perfToggleBtn = document.createElement('button');
-    perfToggleBtn.type = 'button';
-    perfToggleBtn.className = 'status-link-btn status-perf-btn mono';
-    perfToggleBtn.setAttribute('data-toggle-perf-hud', '');
-    perfToggleBtn.setAttribute('data-open-perf-profiler', '');
-    perfToggleBtn.setAttribute('aria-pressed', 'false');
-    perfToggleBtn.dataset.tipTitle = 'Performance & Memory Profiler Studio';
-    perfToggleBtn.dataset.tip =
-      'Click to open Performance & Memory Profiler Studio (Shift+Click toggles compact GPU/FPS HUD).';
-    perfToggleBtn.textContent = 'Perf';
-    perfToggleBtn.addEventListener('click', (e) => {
-      if (e.shiftKey) {
-        togglePerfHud();
-      } else {
-        openPerfProfiler();
-      }
-    });
-    statusRightGroup.append(sep, perfToggleBtn);
   }
 
   let perfTelemetryTimer: number | null = null;
