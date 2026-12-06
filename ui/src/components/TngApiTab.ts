@@ -672,8 +672,8 @@ export class TngApiTab {
   private async refreshSalsaMetadata(): Promise<void> {
     try {
       const [catalog, cache] = await Promise.all([
-        fetchTngSpectraCatalog().catch(() => FALLBACK_SALSA_CATALOG),
-        fetchTngSpectraCache().catch(() => null),
+        fetchTngSpectraCatalog({ maxRetries: 2 }).catch(() => FALLBACK_SALSA_CATALOG),
+        fetchTngSpectraCache({ maxRetries: 2 }).catch(() => null),
       ]);
       this.salsaCatalog = catalog;
       if (catalog.has_server_key) {
@@ -3065,6 +3065,7 @@ export class TngApiTab {
           local_path: localPath,
         },
         this.getSessionApiKey(),
+        { maxRetries: 2 },
       );
       const firstLine = payload.lines[0];
       const summaryBit = firstLine
@@ -3135,6 +3136,7 @@ export class TngApiTab {
             local_path: localPath,
           },
           this.getSessionApiKey(),
+          { maxRetries: 2 },
         );
         sightlines = slRes.sightlines;
         if (matchEpoch === this.sightlineMatchEpoch) {
@@ -3169,6 +3171,7 @@ export class TngApiTab {
           local_path: localPath,
         },
         this.getSessionApiKey(),
+        { maxRetries: 2 },
       );
       this.setSalsaStatus(
         `Matched ${sightlines.length} SALSA rays | Pinned Ray #${payload.ray_index ?? '?'} (${instrument} ${ion})`,
@@ -3394,6 +3397,7 @@ export class TngApiTab {
       const res = await fetchTngSpectraFiles(
         { sim, include_integrals: true, source: 'auto' },
         this.getSessionApiKey(),
+        { maxRetries: 2 },
       );
       this.renderSalsaHostedFiles(
         res.files,

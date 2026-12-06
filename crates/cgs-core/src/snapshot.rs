@@ -1947,6 +1947,33 @@ impl GasSnapshot {
         }
     }
 
+    /// Sanitize only `element_abundances` mass fractions into `[0, 1]` and record replacement counts.
+    pub fn sanitize_element_abundances(&mut self) {
+        let Some(el) = &mut self.element_abundances else {
+            return;
+        };
+        let rule = SanitizeRule::Unit;
+        for (name, slice) in [
+            ("element_abundances.c_frac", &mut el.c_frac[..]),
+            ("element_abundances.n_frac", &mut el.n_frac[..]),
+            ("element_abundances.o_frac", &mut el.o_frac[..]),
+            ("element_abundances.ne_frac", &mut el.ne_frac[..]),
+            ("element_abundances.mg_frac", &mut el.mg_frac[..]),
+            ("element_abundances.si_frac", &mut el.si_frac[..]),
+            ("element_abundances.fe_frac", &mut el.fe_frac[..]),
+            ("element_abundances.h_frac", &mut el.h_frac[..]),
+        ] {
+            let replaced = rule.apply_slice(slice);
+            if replaced > 0 {
+                *self
+                    .meta
+                    .sanitized_counts
+                    .entry(name.to_string())
+                    .or_insert(0) += replaced;
+            }
+        }
+    }
+
     /// Read only header + seek-indexed star/BH/cosmology counts from a `CGS1` v1–v4 file
     /// without allocating or decoding bulk particle arrays.
     pub fn inspect_cgs1_header(path: &Path) -> Result<Cgs1HeaderSummary, SnapshotError> {
@@ -4560,6 +4587,38 @@ mod tests {
         let cs = snap.effective_center_kpc();
         assert!(cs.iter().all(|v| v.is_finite()));
         assert!((cs[0] - 13.0).abs() < 1e-6 && (cs[1] + 5.0).abs() < 1e-6 && (cs[2] - 3.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn cgs1_read_and_sanitize_particles_clean_element_abundances_nans() {
+        let mut raw = GasSnapshot::load_preset("demo-cgm", Some(4)).unwrap();
+        raw.element_abundances = Some(ElementAbundances {
+            c_frac: vec![f32::NAN, 0.003, -0.1, 0.002],
+            n_frac: vec![0.001, f32::INFINITY, 0.001, 1.5],
+            o_frac: vec![0.005; 4],
+            ne_frac: vec![0.001; 4],
+            mg_frac: vec![0.001; 4],
+            si_frac: vec![0.001; 4],
+            fe_frac: vec![0.001; 4],
+            h_frac: vec![f32::NAN, 0.76, 0.76, 0.76],
+        });
+
+        let bytes = raw.to_cgs1_bytes().expect("encode cgs1 v4");
+        let decoded = GasSnapshot::read_cgs1(&bytes[..], "elem-nan".into()).expect("decode cgs1 v4");
+        let mut separate = raw.clone();
+        separate.sanitize_particles();
+
+        for s in [&decoded, &separate] {
+            let el = s.element_abundances.as_ref().unwrap();
+            assert_eq!(el.c_frac[0], 0.0);
+            assert_eq!(el.c_frac[2], 0.0);
+            assert_eq!(el.n_frac[1], 0.0);
+            assert_eq!(el.n_frac[3], 1.0);
+            assert_eq!(el.h_frac[0], 0.0);
+            assert_eq!(s.meta.sanitized_counts.get("element_abundances.c_frac"), Some(&2));
+            assert_eq!(s.meta.sanitized_counts.get("element_abundances.n_frac"), Some(&2));
+            assert_eq!(s.meta.sanitized_counts.get("element_abundances.h_frac"), Some(&1));
+        }
     }
 
     fn build_npy_bytes_with_version(

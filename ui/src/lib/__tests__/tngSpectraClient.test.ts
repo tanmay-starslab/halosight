@@ -15,7 +15,9 @@ import {
   fetchTngSightlines,
   fetchTngSpectraCache,
   fetchTngSpectraCatalog,
+  fetchTngSpectraFiles,
   fetchTngSpectrum,
+  fetchWithRetryBackoff,
   filterConfigsForSimulation,
   filterIntegralFieldsForSimulation,
   filterSalsaHostedFiles,
@@ -1202,5 +1204,61 @@ describe('PR #459 follow-up: stale SALSA local path and matched sightline invali
       keyChangeBody.includes('this.salsaLocalPathSelection !== null'),
       'syncSalsaSelectionState must guard salsaLocalPathInput clearing on salsaLocalPathSelection !== null',
     );
+  });
+
+  it('classifies 401, 429, 500, and 502 in parseJsonOrThrow and retries 500 / Retry-After 429', async () => {
+    for (const [status, pattern] of [
+      [401, /tng-project\.org\/users\/profile/],
+      [429, /Rate limit reached/],
+      [500, /Transient upstream server error/],
+      [502, /Transient upstream gateway error/],
+    ] as const) {
+      await assert.rejects(
+        () =>
+          fetchTngSpectraFiles(
+            { sim: 'TNG50-1' },
+            'test-key',
+            {
+              apiBase: 'http://127.0.0.1:19150',
+              fetchImpl: async () =>
+                new Response(JSON.stringify({ error: `Backend ${status}` }), {
+                  status,
+                  headers: { 'Content-Type': 'application/json' },
+                }),
+            },
+          ),
+        pattern,
+      );
+    }
+
+    let calls = 0;
+    const t0 = Date.now();
+    const res = await fetchWithRetryBackoff(
+      'http://127.0.0.1:19150/api/tng/spectra/files?sim=TNG50-1',
+      { method: 'GET' },
+      {
+        maxRetries: 2,
+        retryDelayMs: 1,
+        fetchImpl: async () => {
+          calls += 1;
+          if (calls === 1) {
+            return new Response('rate limit', {
+              status: 429,
+              headers: { 'Retry-After': '0.02' },
+            });
+          }
+          if (calls === 2) {
+            return new Response('server error', { status: 500 });
+          }
+          return new Response(JSON.stringify({ ok: true }), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        },
+      },
+    );
+    assert.equal(res.status, 200);
+    assert.equal(calls, 3);
+    assert.ok(Date.now() - t0 >= 15, 'Retry-After header must delay backoff');
   });
 });

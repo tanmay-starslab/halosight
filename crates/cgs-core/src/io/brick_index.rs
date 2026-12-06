@@ -124,21 +124,33 @@ impl SpatialBrick {
             let c = center[axis];
             let lo = self.bbox_min[axis];
             let hi = self.bbox_max[axis];
-            let axis_dist = |shift: f32| -> f32 {
-                let s_lo = lo + shift;
-                let s_hi = hi + shift;
-                if c < s_lo {
-                    s_lo - c
-                } else if c > s_hi {
-                    c - s_hi
-                } else {
-                    0.0
-                }
-            };
             let d = if let Some(l) = periodic {
-                axis_dist(0.0).min(axis_dist(l)).min(axis_dist(-l))
+                let b_span = (hi - lo).max(0.0);
+                if b_span >= l {
+                    0.0
+                } else {
+                    let c_w = c.rem_euclid(l);
+                    let b_lo_w = lo.rem_euclid(l);
+                    let b_hi_w = b_lo_w + b_span;
+                    let axis_dist = |shift: f32| -> f32 {
+                        let s_lo = b_lo_w + shift;
+                        let s_hi = b_hi_w + shift;
+                        if c_w < s_lo {
+                            s_lo - c_w
+                        } else if c_w > s_hi {
+                            c_w - s_hi
+                        } else {
+                            0.0
+                        }
+                    };
+                    axis_dist(0.0).min(axis_dist(l)).min(axis_dist(-l))
+                }
+            } else if c < lo {
+                lo - c
+            } else if c > hi {
+                c - hi
             } else {
-                axis_dist(0.0)
+                0.0
             };
             dist2 += d * d;
         }
@@ -324,15 +336,20 @@ impl BrickDirectory {
         radius_kpc: f64,
         box_size_kpc: Option<f64>,
     ) -> (Vec<u32>, Vec<SpatialBrick>) {
+        let periodic64 = box_size_kpc.filter(|l| l.is_finite() && *l > 0.0);
+        let wrap_axis = |v: f64| -> f32 {
+            match periodic64 {
+                Some(l) => v.rem_euclid(l) as f32,
+                None => v as f32,
+            }
+        };
         let c32 = [
-            center_kpc[0] as f32,
-            center_kpc[1] as f32,
-            center_kpc[2] as f32,
+            wrap_axis(center_kpc[0]),
+            wrap_axis(center_kpc[1]),
+            wrap_axis(center_kpc[2]),
         ];
         let r32 = radius_kpc.max(0.0) as f32;
-        let box32 = box_size_kpc
-            .filter(|l| l.is_finite() && *l > 0.0)
-            .map(|l| l as f32);
+        let box32 = periodic64.map(|l| l as f32);
         let hits: Vec<SpatialBrick> = self
             .query_sphere_periodic(c32, r32, box32)
             .into_iter()
@@ -855,5 +872,44 @@ mod tests {
         let (np_shards, np_hits) = dir.query_shards_for_bbox([95.0, 0.0, 0.0, 5.0, 100.0, 100.0], None);
         assert!(np_shards.is_empty());
         assert!(np_hits.is_empty());
+    }
+
+    #[test]
+    fn test_brick_directory_periodic_sphere_above_1_5_box_and_below_neg_0_5_box() {
+        let dmin = [0.0, 0.0, 0.0];
+        let dmax = [100.0, 100.0, 100.0];
+        let bricks = vec![
+            SpatialBrick {
+                key: morton3_from_pos([2.0, 50.0, 50.0], dmin, dmax),
+                shard_idx: 0,
+                cell_offset: 0,
+                cell_count: 10,
+                bbox_min: [0.0, 40.0, 40.0],
+                bbox_max: [6.0, 60.0, 60.0],
+            },
+            SpatialBrick {
+                key: morton3_from_pos([98.0, 50.0, 50.0], dmin, dmax),
+                shard_idx: 1,
+                cell_offset: 0,
+                cell_count: 10,
+                bbox_min: [94.0, 40.0, 40.0],
+                bbox_max: [100.0, 60.0, 60.0],
+            },
+        ];
+        let dir = BrickDirectory::new(dmin, dmax, 2, bricks);
+
+        // Center at 2.0 * L + 1.0 (> 1.5 * L) wraps to x = 1.0, radius 4.0 hits both shards 0 and 1
+        let (shards_hi, hits_hi) = dir.query_shards_for_sphere([201.0, 50.0, 50.0], 4.0, Some(100.0));
+        assert_eq!(shards_hi, vec![0, 1]);
+        assert_eq!(hits_hi.len(), 2);
+
+        // Center at 1.6 * L = 160.0 wraps to x = 60.0 -> far from [0,6] and [94,100]
+        let (shards_mid, _) = dir.query_shards_for_sphere([160.0, 50.0, 50.0], 4.0, Some(100.0));
+        assert!(shards_mid.is_empty());
+
+        // Center at -0.99 * L = -99.0 (< -0.5 * L) wraps to x = 1.0 -> hits both shards
+        let (shards_lo, hits_lo) = dir.query_shards_for_sphere([-99.0, 50.0, 50.0], 4.0, Some(100.0));
+        assert_eq!(shards_lo, vec![0, 1]);
+        assert_eq!(hits_lo.len(), 2);
     }
 }
