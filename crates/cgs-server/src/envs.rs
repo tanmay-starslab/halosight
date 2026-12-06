@@ -191,6 +191,7 @@ const TOOLKIT_GROUPS: &[(&str, &str)] = &[
     ("halotools", "dyn"),
     ("halomod", "dyn"),
     ("hmf", "dyn"),
+    ("phoebe", "dyn"),
     ("jax", "jax"),
     ("galax", "jax"),
     ("halox", "jax"),

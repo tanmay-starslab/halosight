@@ -47,7 +47,7 @@ installed and are not verified.
 | linetools | linetools 0.3.2 | native Rust | spec line_id | upstream (0.3.2) |
 | mesa | not installed | native Rust | none | - |
 | msaexp | msaexp 0.9.20 | native Rust | sed msaexp | upstream (0.9.20) |
-| phoebe | phoebe 2.5.4 | native Rust | none | - |
+| phoebe | phoebe 2.5.4 | upstream (2.5.4) / analytical_preview | none | - |
 | pianistpy | pianistpy 1.0.2 | native Rust | none | - |
 | powderday | not installed | native Rust | rt powderday | builtin_preview |
 | ppxf | ppxf 9.6.2 | upstream (9.6.2) / analytical_preview | sed ppxf | upstream (9.6.2)<br>builtin_preview |
