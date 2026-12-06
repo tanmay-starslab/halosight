@@ -54,7 +54,7 @@ SED_WORKER = SCRIPTS_DIR / "upstream_sed_worker.py"
 BACKENDS_PROBE = SCRIPTS_DIR / "cgs_backends_probe.py"
 UPSTREAM_INSPECT = SCRIPTS_DIR / "cgs_upstream_inspect.py"
 
-VALID_ENGINE_MODES = {"upstream", "builtin_preview"}
+VALID_ENGINE_MODES = {"upstream", "builtin_preview", "analytical_preview"}
 
 
 # ---------------------------------------------------------------------------
