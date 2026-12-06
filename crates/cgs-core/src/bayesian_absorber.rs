@@ -788,24 +788,66 @@ struct ParsedObs {
     is_carbon: bool,
 }
 
+/// Validate absorber redshift lies within the embedded CLOUDY UVB grid `[0.0, 3.0]`.
+fn validate_redshift(redshift: f64) -> Result<f64, String> {
+    if !redshift.is_finite() || !(0.0..=3.0).contains(&redshift) {
+        return Err(format!(
+            "Invalid redshift ({redshift}): must be finite and within [0.0, 3.0]"
+        ));
+    }
+    Ok(redshift)
+}
+
+/// Validate a `[lo, hi]` prior interval and intersect it with `[min_v, max_v]`.
+fn validate_prior_pair(
+    name: &str,
+    pair: [f64; 2],
+    min_v: f64,
+    max_v: f64,
+) -> Result<(f64, f64), String> {
+    if !pair[0].is_finite() || !pair[1].is_finite() {
+        return Err(format!("Invalid {name} prior bounds: values must be finite"));
+    }
+    if pair[1] <= pair[0] + 0.05 {
+        return Err(format!(
+            "Invalid {name} prior [{:.4}, {:.4}]: upper bound must exceed lower bound by more than 0.05",
+            pair[0], pair[1]
+        ));
+    }
+    let a = pair[0].max(min_v);
+    let b = pair[1].min(max_v);
+    if b <= a + 0.05 {
+        return Err(format!(
+            "Invalid {name} prior [{:.4}, {:.4}]: intersection with valid domain [{:.4}, {:.4}] is narrower than 0.05",
+            pair[0], pair[1], min_v, max_v
+        ));
+    }
+    Ok((a, b))
+}
+
 impl ParsedObs {
     fn from_constraint(c: &IonConstraint) -> Result<Self, String> {
         let ion = IonId::from_name(&c.ion)
             .ok_or_else(|| format!("Unknown ion '{}' in observations", c.ion))?;
-        if !c.log_n.is_finite() {
-            return Err(format!("Non-finite log N for ion '{}'", c.ion));
+        if !c.log_n.is_finite() || !(6.0..=24.0).contains(&c.log_n) {
+            return Err(format!(
+                "Invalid log N ({}) for ion '{}': must be finite and within [6.0, 24.0]",
+                c.log_n, c.ion
+            ));
         }
-        let sigma = if c.sigma.is_finite() && c.sigma > 0.0 {
-            c.sigma.clamp(0.01, 2.0)
-        } else {
-            0.10
-        };
+        if !c.sigma.is_finite() || c.sigma <= 0.0 {
+            return Err(format!(
+                "Invalid uncertainty sigma ({}) for ion '{}': must be finite and > 0",
+                c.sigma, c.ion
+            ));
+        }
+        let sigma = c.sigma.clamp(0.01, 2.0);
         let sig = sigma.max(0.01);
         let spec = ion.spec();
         let is_carbon = matches!(ion, IonId::CII | IonId::CIII | IonId::CIV);
         Ok(Self {
             ion,
-            log_n: c.log_n.clamp(6.0, 24.0),
+            log_n: c.log_n,
             sigma,
             inv_sigma: 1.0 / sig,
             inv_sqrt2_sigma: 1.0 / (SQRT_2 * sig),
@@ -849,25 +891,18 @@ impl ForwardModel {
         model_kind: AbsorberModelKind,
         fit_c_alpha: bool,
         priors: &PriorBounds,
-    ) -> Self {
-        let clamp_pair = |pair: [f64; 2], min_v: f64, max_v: f64| -> (f64, f64) {
-            let a = pair[0].clamp(min_v, max_v);
-            let b = pair[1].clamp(min_v, max_v);
-            if b > a + 0.05 {
-                (a, b)
-            } else {
-                (min_v, max_v)
-            }
-        };
-
-        let (nh_lo, nh_hi) = clamp_pair(priors.log_nh, NH_MIN, NH_MAX);
-        let (z_lo, z_hi) = clamp_pair(priors.log_z, Z_MIN, Z_MAX);
-        let (t_lo, t_hi) = clamp_pair(priors.log_t, T_MIN, T_MAX);
-        let (nhi_lo, nhi_hi) = clamp_pair(priors.log_n_hi, 10.0, 22.5);
-        let (ca_lo, ca_hi) = clamp_pair(priors.c_alpha_dex, -1.5, 1.5);
-        let (tw_lo, tw_hi) = clamp_pair(priors.log_t_warm, 4.5, 6.8);
-        let (nhw_lo, nhw_hi) = clamp_pair(priors.log_nh_col_warm, 15.5, 22.5);
-        let (nhc_lo, nhc_hi) = clamp_pair(priors.log_nh_col_cie, 15.0, 23.0);
+    ) -> Result<Self, String> {
+        let redshift = validate_redshift(redshift)?;
+        let (nh_lo, nh_hi) = validate_prior_pair("log_nh", priors.log_nh, NH_MIN, NH_MAX)?;
+        let (z_lo, z_hi) = validate_prior_pair("log_z", priors.log_z, Z_MIN, Z_MAX)?;
+        let (t_lo, t_hi) = validate_prior_pair("log_t", priors.log_t, T_MIN, T_MAX)?;
+        let (nhi_lo, nhi_hi) = validate_prior_pair("log_n_hi", priors.log_n_hi, 10.0, 22.5)?;
+        let (ca_lo, ca_hi) = validate_prior_pair("c_alpha_dex", priors.c_alpha_dex, -1.5, 1.5)?;
+        let (tw_lo, tw_hi) = validate_prior_pair("log_t_warm", priors.log_t_warm, 4.5, 6.8)?;
+        let (nhw_lo, nhw_hi) =
+            validate_prior_pair("log_nh_col_warm", priors.log_nh_col_warm, 15.5, 22.5)?;
+        let (nhc_lo, nhc_hi) =
+            validate_prior_pair("log_nh_col_cie", priors.log_nh_col_cie, 15.0, 23.0)?;
 
         let mut params = Vec::new();
         match model_kind {
@@ -1013,19 +1048,25 @@ impl ForwardModel {
             }
         }
 
-        let redshift_clamped = redshift.clamp(0.0, 3.0);
-        let ion_ids: Vec<IonId> = obs.iter().map(|o| o.ion).collect();
-        let lut = FixedRedshiftCloudyLut::new(redshift_clamped, cloudy_model, &ion_ids);
+        if model_kind == AbsorberModelKind::TwoPhasePieCie && params[4].hi <= params[2].lo + 0.25 {
+            return Err(format!(
+                "Infeasible TwoPhasePieCie temperature priors: log_t_warm upper bound ({:.3}) must exceed log_t lower bound ({:.3}) + 0.25",
+                params[4].hi, params[2].lo
+            ));
+        }
 
-        Self {
+        let ion_ids: Vec<IonId> = obs.iter().map(|o| o.ion).collect();
+        let lut = FixedRedshiftCloudyLut::new(redshift, cloudy_model, &ion_ids);
+
+        Ok(Self {
             obs,
-            redshift: redshift_clamped,
+            redshift,
             cloudy_model,
             lut,
             model_kind,
             fit_c_alpha,
             params,
-        }
+        })
     }
 
     #[inline]
@@ -1115,8 +1156,9 @@ impl ForwardModel {
                 let log_t = theta[1];
                 let log_n_h = theta[2];
                 let c_alpha = if self.fit_c_alpha { theta[3] } else { 0.0 };
-                // Evaluate at high density (log n_H = 0.0) where photoionization is negligible -> pure CIE
-                let log_f_ion = self.lut.log10_ion_fraction_clamped(o.ion, 0.0, log_z, log_t);
+                // Evaluate at the high-density coronal/CIE limit (log n_H = NH_MAX = 4.0)
+                // where residual UVB photoionization is negligible across all grid redshifts.
+                let log_f_ion = self.lut.log10_ion_fraction_clamped(o.ion, NH_MAX, log_z, log_t);
                 let ca_shift = if o.is_carbon { c_alpha } else { 0.0 };
                 let log_n = log_n_h
                     + o.log10_solar_abund
@@ -1191,7 +1233,8 @@ impl ForwardModel {
                 let log_n_h = theta[2];
                 let c_alpha = if self.fit_c_alpha { theta[3] } else { 0.0 };
                 for o in &self.obs {
-                    let log_f_ion = self.lut.log10_ion_fraction_clamped(o.ion, 0.0, log_z, log_t);
+                    let log_f_ion =
+                        self.lut.log10_ion_fraction_clamped(o.ion, NH_MAX, log_z, log_t);
                     let pred = log_n_h
                         + o.log10_solar_abund
                         + if o.scales_with_z { log_z } else { 0.0 }
@@ -1233,14 +1276,11 @@ impl ForwardModel {
                 let log_z = theta[0];
                 let log_t = theta[1];
                 let log_n_h = theta[2];
-                let lf_hi = self.lut.log10_ion_fraction_clamped(IonId::HI, 0.0, log_z, log_t);
+                let lf_hi = self.lut.log10_ion_fraction_clamped(IonId::HI, NH_MAX, log_z, log_t);
                 let log_n_hi = log_n_h + lf_hi;
-                // Reference diffuse CGM density log n_H = -4.0 for nominal scale estimate
-                let nominal_lnh = -4.0;
-                let log_u = log10_ionization_param(nominal_lnh, self.redshift, self.cloudy_model);
-                let log_l_kpc = log_n_h - nominal_lnh - LOG10_CM_PER_KPC;
-                let log_p_kb = 2.3_f64.log10() + nominal_lnh + log_t;
-                (log_u, log_l_kpc, log_p_kb, log_n_hi)
+                // Pure CIE is density-independent: log U, log L_cloud, and log (P/k_B) are
+                // physically unconstrained (N/A) rather than fabricated from a nominal n_H.
+                (f64::NAN, f64::NAN, f64::NAN, log_n_hi)
             }
         }
     }
@@ -1249,7 +1289,7 @@ impl ForwardModel {
     fn sample_prior(&self, rng: &mut Rng64) -> Vec<f64> {
         let d = self.dim();
         let mut x = vec![0.0; d];
-        for _ in 0..64 {
+        for _ in 0..512 {
             for (j, p) in self.params.iter().enumerate() {
                 x[j] = p.lo + (p.hi - p.lo) * rng.next_f64();
             }
@@ -1257,9 +1297,12 @@ impl ForwardModel {
                 return x;
             }
         }
-        // Guaranteed fallback for two-phase ordering
+        // Guaranteed fallback for two-phase ordering when uniform rejection misses
         if self.model_kind == AbsorberModelKind::TwoPhasePieCie && x[4] <= x[2] + 0.25 {
-            x[4] = (x[2] + 0.35).min(self.params[4].hi);
+            let max_t1 = (self.params[4].hi - 0.30).clamp(self.params[2].lo, self.params[2].hi);
+            x[2] = x[2].min(max_t1);
+            let min_t2 = (x[2] + 0.26).clamp(self.params[4].lo, self.params[4].hi);
+            x[4] = min_t2 + (self.params[4].hi - min_t2) * rng.next_f64();
         }
         x
     }
@@ -1410,6 +1453,7 @@ fn run_goodman_weare(
     for w in 0..nw {
         let spread = if w < (nw * 85) / 100 { 0.04 } else { 0.14 };
         let mut x = map_init.clone();
+        let mut found = false;
         for _attempt in 0..64 {
             for j in 0..d {
                 let width = (model.params[j].hi - model.params[j].lo) * spread;
@@ -1417,8 +1461,12 @@ fn run_goodman_weare(
                     .clamp(model.params[j].lo + 1e-6, model.params[j].hi - 1e-6);
             }
             if model.in_prior(&x) {
+                found = true;
                 break;
             }
+        }
+        if !found {
+            x.copy_from_slice(&map_init);
         }
         let lp = model.log_posterior(&x);
         walkers.push(x);
@@ -1561,25 +1609,80 @@ pub fn nested_sample_box<F>(
 where
     F: Fn(&[f64]) -> f64 + Sync,
 {
+    nested_sample_box_with_live(bounds, in_domain, log_l, n_live, max_iter, tol_remaining, seed).0
+}
+
+fn nested_sample_box_with_live<F>(
+    bounds: &[(f64, f64)],
+    in_domain: impl Fn(&[f64]) -> bool + Sync,
+    log_l: F,
+    n_live: usize,
+    max_iter: usize,
+    tol_remaining: f64,
+    seed: u64,
+) -> (GenericNestedOutput, Vec<Vec<f64>>)
+where
+    F: Fn(&[f64]) -> f64 + Sync,
+{
     let d = bounds.len();
     let nl = n_live.clamp(32, 600);
     let mut rng = Rng64::from_seed(seed);
 
-    // Draw initial live points uniformly from prior box into a single flat [nl * d] buffer
+    // Draw initial live points uniformly from prior box into a single flat [nl * d] buffer,
+    // strictly enforcing `in_domain` via rejection sampling + in-domain jitter fallback.
     let mut live_x = vec![0.0_f64; nl * d];
+    let mut valid_indices: Vec<usize> = Vec::with_capacity(nl);
+    let mut cand_init = vec![0.0_f64; d];
     for i in 0..nl {
-        let slice = &mut live_x[i * d..(i + 1) * d];
-        for _attempt in 0..64 {
+        let mut found = false;
+        for _attempt in 0..4096 {
             for j in 0..d {
-                slice[j] = bounds[j].0 + (bounds[j].1 - bounds[j].0) * rng.next_f64();
+                cand_init[j] = bounds[j].0 + (bounds[j].1 - bounds[j].0) * rng.next_f64();
             }
-            if in_domain(slice) {
+            if in_domain(&cand_init) {
+                live_x[i * d..(i + 1) * d].copy_from_slice(&cand_init);
+                valid_indices.push(i);
+                found = true;
                 break;
             }
         }
+        if !found && !valid_indices.is_empty() {
+            // Seed from a previously found valid live point and jitter inside `in_domain`.
+            let src_idx = valid_indices[rng.next_usize(valid_indices.len())];
+            let mut cur = live_x[src_idx * d..(src_idx + 1) * d].to_vec();
+            for _step in 0..32 {
+                let mut inside = true;
+                for j in 0..d {
+                    let w = (bounds[j].1 - bounds[j].0) * 0.05;
+                    cand_init[j] = cur[j] + rng.next_normal() * w;
+                    if !cand_init[j].is_finite()
+                        || cand_init[j] < bounds[j].0
+                        || cand_init[j] > bounds[j].1
+                    {
+                        inside = false;
+                        break;
+                    }
+                }
+                if inside && in_domain(&cand_init) {
+                    cur.copy_from_slice(&cand_init);
+                }
+            }
+            live_x[i * d..(i + 1) * d].copy_from_slice(&cur);
+            valid_indices.push(i);
+        }
     }
 
-    let mut live_l: Vec<f64> = live_x.par_chunks_exact(d).map(&log_l).collect();
+    // Defense-in-depth: never let an out-of-domain point contribute finite likelihood.
+    let mut live_l: Vec<f64> = live_x
+        .par_chunks_exact(d)
+        .map(|pt| {
+            if in_domain(pt) {
+                log_l(pt)
+            } else {
+                f64::NEG_INFINITY
+            }
+        })
+        .collect();
 
     let mut ln_z = f64::NEG_INFINITY;
     let mut h_info = 0.0_f64;
@@ -1636,13 +1739,21 @@ where
             recompute_moments(&live_x, &mut ref_mean, &mut sum_x, &mut sum_x2);
         }
 
-        // Find worst live point
+        // Find worst live point, breaking likelihood ties uniformly at random via reservoir sampling
+        // so all points on a likelihood plateau rotate instead of always replacing index 0.
         let mut worst_idx = 0usize;
         let mut worst_l = live_l[0];
+        let mut tie_count = 1usize;
         for (i, &lv) in live_l.iter().enumerate().skip(1) {
             if lv < worst_l {
                 worst_l = lv;
                 worst_idx = i;
+                tie_count = 1;
+            } else if lv == worst_l {
+                tie_count += 1;
+                if rng.next_usize(tie_count) == 0 {
+                    worst_idx = i;
+                }
             }
         }
 
@@ -1679,8 +1790,9 @@ where
             std_dev[j] = var.sqrt().max(box_w * 1e-4);
         }
 
-        // Replace worst live point with a new point strictly satisfying L(theta) > worst_l
-        // using Differential-Evolution + coordinate-scaled Metropolis random walk seeded from a survivor
+        // Replace worst live point with a new point satisfying L(theta) >= worst_l
+        // (non-strict inequality allows free mixing across flat/censored likelihood plateaus
+        // instead of collapsing live points onto exact duplicates of `copy_idx`).
         let mut copy_idx = rng.next_usize(nl);
         if copy_idx == worst_idx {
             copy_idx = (copy_idx + 1) % nl;
@@ -1720,7 +1832,7 @@ where
             }
             if inside && in_domain(&cand) {
                 let cl = log_l(&cand);
-                if cl > worst_l {
+                if !cl.is_nan() && cl >= worst_l {
                     cur_x.copy_from_slice(&cand);
                     cur_l = cl;
                     accepted += 1;
@@ -1776,14 +1888,18 @@ where
     }
 
     let ln_z_err = (h_info.max(0.05) / (nl as f64)).sqrt();
+    let final_live: Vec<Vec<f64>> = live_x.chunks_exact(d).map(|c| c.to_vec()).collect();
 
-    GenericNestedOutput {
-        ln_z,
-        ln_z_err,
-        information_h: h_info,
-        log_l_max,
-        n_iterations: n_iter,
-    }
+    (
+        GenericNestedOutput {
+            ln_z,
+            ln_z_err,
+            information_h: h_info,
+            log_l_max,
+            n_iterations: n_iter,
+        },
+        final_live,
+    )
 }
 
 /// Interpret Bayes factor $|\Delta \ln \mathcal{Z}|$ on the Kass & Raftery (1995) / Trotta (2008)
@@ -1814,7 +1930,7 @@ fn evaluate_nested_model(
     priors: &PriorBounds,
     n_live: usize,
     seed: u64,
-) -> NestedEvidenceResult {
+) -> Result<NestedEvidenceResult, String> {
     let fwd = ForwardModel::new(
         obs.to_vec(),
         redshift,
@@ -1822,19 +1938,19 @@ fn evaluate_nested_model(
         model_kind,
         fit_c_alpha,
         priors,
-    );
+    )?;
     let bounds: Vec<(f64, f64)> = fwd.params.iter().map(|p| (p.lo, p.hi)).collect();
     let max_iter = (n_live * 28).clamp(800, 7500);
     let out = nested_sample_box(
         &bounds,
         |theta| fwd.in_prior(theta),
-        |theta| fwd.log_likelihood(theta),
+        |theta| fwd.log_posterior(theta),
         n_live,
         max_iter,
         0.02,
         seed,
     );
-    NestedEvidenceResult {
+    Ok(NestedEvidenceResult {
         model_id: model_id.to_string(),
         model_label: model_label.to_string(),
         cloudy_model: cloudy_model.id().to_string(),
@@ -1849,7 +1965,7 @@ fn evaluate_nested_model(
         delta_ln_z: 0.0,
         posterior_prob: 0.0,
         jeffreys_verdict: String::new(),
-    }
+    })
 }
 
 // ============================================================================
@@ -1914,34 +2030,37 @@ fn integrated_autocorr_time(walker_series: &[Vec<f64>]) -> f64 {
         return 1.0;
     }
     let n = walker_series[0].len();
-    let max_lag = (n / 3).min(80);
-    let mut avg_rho = vec![0.0_f64; max_lag + 1];
-    let mut valid_chains = 0usize;
+    let max_lag = (n / 3).min(500);
+    let mut chain_stats: Vec<(&[f64], f64, f64)> = Vec::with_capacity(walker_series.len());
 
     for ch in walker_series {
-        let mu = ch.iter().sum::<f64>() / (n as f64);
-        let var = ch.iter().map(|&v| (v - mu) * (v - mu)).sum::<f64>() / (n as f64);
+        if ch.len() < n {
+            continue;
+        }
+        let mu = ch[..n].iter().sum::<f64>() / (n as f64);
+        let var = ch[..n].iter().map(|&v| (v - mu) * (v - mu)).sum::<f64>() / (n as f64);
         if var <= 1e-15 {
             continue;
         }
-        valid_chains += 1;
-        for lag in 0..=max_lag {
-            let mut cov = 0.0;
+        chain_stats.push((&ch[..n], mu, 1.0 / var));
+    }
+    if chain_stats.is_empty() {
+        return 1.0;
+    }
+
+    let inv_valid = 1.0 / (chain_stats.len() as f64);
+    let mut tau = 1.0_f64;
+    for lag in 1..=max_lag {
+        let count = (n - lag) as f64;
+        let mut rho_sum = 0.0_f64;
+        for &(ch, mu, inv_var) in &chain_stats {
+            let mut cov = 0.0_f64;
             for t in 0..(n - lag) {
                 cov += (ch[t] - mu) * (ch[t + lag] - mu);
             }
-            cov /= (n - lag) as f64;
-            avg_rho[lag] += cov / var;
+            rho_sum += (cov / count) * inv_var;
         }
-    }
-    if valid_chains == 0 {
-        return 1.0;
-    }
-    for r in &mut avg_rho {
-        *r /= valid_chains as f64;
-    }
-    let mut tau = 1.0_f64;
-    for (lag, &rho) in avg_rho.iter().enumerate().skip(1) {
+        let rho = rho_sum * inv_valid;
         if rho <= 0.0 {
             break;
         }
@@ -2247,11 +2366,7 @@ pub fn infer_absorber(req: &BayesianInferRequest) -> Result<BayesianInferResult,
         .collect::<Result<Vec<_>, _>>()?;
 
     let cloudy_model: IonizationModel = req.cloudy_model.parse()?;
-    let redshift = if req.redshift.is_finite() {
-        req.redshift.clamp(0.0, 3.0)
-    } else {
-        0.2
-    };
+    let redshift = validate_redshift(req.redshift)?;
     let n_walkers = (req.n_walkers.clamp(16, 128) / 2) * 2;
     let n_burn = req.n_burn.clamp(40, 2000);
     let n_steps = req.n_steps.clamp(80, 4000);
@@ -2270,7 +2385,7 @@ pub fn infer_absorber(req: &BayesianInferRequest) -> Result<BayesianInferResult,
         req.model_kind,
         req.fit_c_alpha,
         &req.priors,
-    );
+    )?;
 
     let ens = run_goodman_weare(&fwd, n_walkers, n_burn, n_steps, req.seed);
     let n_samples = ens.n_samples();
@@ -2456,7 +2571,9 @@ pub fn infer_absorber(req: &BayesianInferRequest) -> Result<BayesianInferResult,
             ));
         }
         AbsorberModelKind::PureCie => {
-            // Add derived log N_HI into the 4x4 Corner Plot
+            // Add derived log N_HI into the 4x4 Corner Plot.
+            // Density-dependent quantities (log U, log L_cloud, log P/k_B) are omitted
+            // because pure collisional ionization equilibrium does not constrain n_H.
             corner_cols.push(log_nh_or_hi_flat.clone());
             corner_walker_series.push(log_nh_or_hi_chains.clone());
             parameters.push(build_parameter_posterior(
@@ -2468,26 +2585,6 @@ pub fn infer_absorber(req: &BayesianInferRequest) -> Result<BayesianInferResult,
                 &log_nh_or_hi_flat,
                 &log_nh_or_hi_chains,
                 map_derived.3,
-            ));
-            extra_derived.push(build_parameter_posterior(
-                "log_l_kpc",
-                "log L_nom",
-                "\\log(L_{\\rm nom}/\\mathrm{kpc})",
-                "kpc",
-                true,
-                &log_l_flat,
-                &log_l_chains,
-                map_derived.1,
-            ));
-            extra_derived.push(build_parameter_posterior(
-                "log_p_kb",
-                "log (P/k_B)",
-                "\\log(P/k_{\\rm B})",
-                "K cm^-3",
-                true,
-                &log_p_flat,
-                &log_p_chains,
-                map_derived.2,
             ));
         }
     }
@@ -2706,7 +2803,7 @@ pub fn infer_absorber(req: &BayesianInferRequest) -> Result<BayesianInferResult,
         Some(finalize_model_comparison(
             &system_name,
             redshift,
-            vec![m1, m2],
+            vec![m1?, m2?],
             t0.elapsed().as_secs_f64() * 1000.0,
         ))
     } else {
@@ -2762,11 +2859,7 @@ pub fn compare_absorber_models(req: &ModelCompareRequest) -> Result<ModelCompari
         .iter()
         .map(ParsedObs::from_constraint)
         .collect::<Result<Vec<_>, _>>()?;
-    let redshift = if req.redshift.is_finite() {
-        req.redshift.clamp(0.0, 3.0)
-    } else {
-        0.2
-    };
+    let redshift = validate_redshift(req.redshift)?;
     let n_live = req.n_live.clamp(48, 400);
     let system_name = req
         .system_name
@@ -2823,7 +2916,7 @@ pub fn compare_absorber_models(req: &ModelCompareRequest) -> Result<ModelCompari
                 sd,
             )
         })
-        .collect();
+        .collect::<Result<Vec<_>, _>>()?;
 
     Ok(finalize_model_comparison(
         &system_name,
@@ -3267,6 +3360,41 @@ pub fn builtin_absorber_presets() -> Vec<AbsorberPreset> {
     ]
 }
 
+/// Escape special LaTeX characters in free-text metadata (e.g., `system_name`).
+fn escape_latex(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\textbackslash{}"),
+            '{' => out.push_str("\\{"),
+            '}' => out.push_str("\\}"),
+            '$' => out.push_str("\\$"),
+            '%' => out.push_str("\\%"),
+            '&' => out.push_str("\\&"),
+            '#' => out.push_str("\\#"),
+            '_' => out.push_str("\\_"),
+            '^' => out.push_str("\\textasciicircum{}"),
+            '~' => out.push_str("\\textasciitilde{}"),
+            '\r' | '\n' => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Escape quotes and strip newlines for quoted CSV comment header metadata values.
+fn escape_csv_header_value(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 4);
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\"\""),
+            '\r' | '\n' => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 /// Format publication-ready ApJ `deluxetable*` LaTeX summary of Bayesian absorber inference.
 pub fn format_bayesian_apj_latex(res: &BayesianInferResult) -> String {
     let mut out = String::with_capacity(2048);
@@ -3275,9 +3403,9 @@ pub fn format_bayesian_apj_latex(res: &BayesianInferResult) -> String {
     let _ = writeln!(
         out,
         "\\tablecaption{{Bayesian CLOUDY Photoionization Inference for {} ($z = {:.3}$, {})}}",
-        res.system_name.replace('_', "\\_"),
+        escape_latex(&res.system_name),
         res.redshift,
-        res.cloudy_model_label
+        escape_latex(&res.cloudy_model_label)
     );
     out.push_str("\\tablehead{\n");
     out.push_str(
@@ -3355,10 +3483,10 @@ pub fn format_bayesian_csv(res: &BayesianInferResult) -> String {
     let _ = writeln!(
         out,
         "# HaloSight Wave 43B Bayesian Absorber Inference\n# system=\"{}\", z={:.4}, model=\"{}\", cloudy=\"{}\", walkers={}, steps={}, acceptance={:.4}, max_r_hat={:.4}",
-        res.system_name,
+        escape_csv_header_value(&res.system_name),
         res.redshift,
-        res.model_label,
-        res.cloudy_model_label,
+        escape_csv_header_value(&res.model_label),
+        escape_csv_header_value(&res.cloudy_model_label),
         res.diagnostics.n_walkers,
         res.diagnostics.n_steps,
         res.diagnostics.acceptance_fraction,
@@ -3804,7 +3932,8 @@ mod tests {
             AbsorberModelKind::TwoPhasePieCie,
             true,
             &priors,
-        );
+        )
+        .expect("valid two-phase model");
 
         // Start away from true_nh1 on j=0 (so j=0 accepts a step) and right at the upper
         // prior boundary on j=1 (so j=1 rejects both -delta and +delta).
@@ -3887,7 +4016,8 @@ mod tests {
                 AbsorberModelKind::SinglePhasePie,
                 false,
                 &priors,
-            ),
+            )
+            .expect("valid single-phase model"),
             model_2p,
             ForwardModel::new(
                 parsed_obs,
@@ -3896,7 +4026,8 @@ mod tests {
                 AbsorberModelKind::PureCie,
                 false,
                 &priors,
-            ),
+            )
+            .expect("valid pure-cie model"),
         ];
 
         for model in &models {
@@ -3980,7 +4111,8 @@ mod tests {
             AbsorberModelKind::SinglePhasePie,
             false,
             &priors,
-        );
+        )
+        .expect("valid single-phase model");
 
         let r1 = run_goodman_weare(&model, 16, 15, 25, 2026);
         let r2 = run_goodman_weare(&model, 16, 15, 25, 2026);
@@ -4084,7 +4216,8 @@ mod tests {
                 kind,
                 false,
                 &priors,
-            );
+            )
+            .expect("valid forward model");
             let fast_ll = fwd.log_likelihood(&theta);
             let ref_ll: f64 = fwd
                 .obs
@@ -4166,7 +4299,8 @@ mod tests {
                 kind,
                 fit_ca,
                 &priors,
-            );
+            )
+            .expect("valid forward model");
             let got = model.log_likelihood(theta);
             let expected: f64 = model
                 .obs
@@ -4263,5 +4397,383 @@ mod tests {
         let latex = format_bayesian_apj_latex(&res);
         assert!(latex.contains("\\begin{deluxetable*}{lccccc}"));
         assert!(latex.contains("\\end{deluxetable*}"));
+    }
+
+    #[test]
+    fn test_nested_sample_box_plateau_does_not_collapse_live_points() {
+        // 1. Constant likelihood plateau: live points must mix freely instead of collapsing
+        // onto exact duplicates of `copy_idx`.
+        let (out, live) = nested_sample_box_with_live(
+            &[(0.0, 1.0), (0.0, 1.0)],
+            |_| true,
+            |_| -10.0,
+            64,
+            400,
+            1e-3,
+            16991,
+        );
+        assert!(
+            (out.ln_z - (-10.0)).abs() < 0.05,
+            "constant plateau ln_z mismatch: {}",
+            out.ln_z
+        );
+        assert!(
+            out.information_h < 0.05,
+            "constant plateau H should be ~0, got {}",
+            out.information_h
+        );
+        // Count unique live points (rounded to 1e-9 to catch exact clones)
+        let mut unique = std::collections::HashSet::new();
+        for pt in &live {
+            unique.insert(((pt[0] * 1e9) as i64, (pt[1] * 1e9) as i64));
+        }
+        assert!(
+            unique.len() >= 58,
+            "live points collapsed on constant plateau: only {}/{} unique",
+            unique.len(),
+            live.len()
+        );
+        let mean0 = live.iter().map(|p| p[0]).sum::<f64>() / (live.len() as f64);
+        let std0 = (live.iter().map(|p| (p[0] - mean0).powi(2)).sum::<f64>() / (live.len() as f64))
+            .sqrt();
+        assert!(
+            std0 > 0.12,
+            "live-point spread collapsed on constant plateau: std0={std0}"
+        );
+
+        // 2. TwoPhasePieCie with comfortably satisfied upper limits only (plateau at ln L = 0.0).
+        let obs = vec![
+            ParsedObs::from_constraint(&IonConstraint {
+                ion: "CII".into(),
+                log_n: 21.0,
+                sigma: 0.15,
+                flag: ObsCensorFlag::UpperLimit,
+            })
+            .unwrap(),
+            ParsedObs::from_constraint(&IonConstraint {
+                ion: "OVI".into(),
+                log_n: 21.0,
+                sigma: 0.15,
+                flag: ObsCensorFlag::UpperLimit,
+            })
+            .unwrap(),
+        ];
+        let fwd = ForwardModel::new(
+            obs,
+            0.25,
+            IonizationModel::Cloudy23Fg20,
+            AbsorberModelKind::TwoPhasePieCie,
+            false,
+            &PriorBounds::default(),
+        )
+        .expect("valid two-phase model");
+        let bounds: Vec<(f64, f64)> = fwd.params.iter().map(|p| (p.lo, p.hi)).collect();
+        let (out2, live2) = nested_sample_box_with_live(
+            &bounds,
+            |theta| fwd.in_prior(theta),
+            |theta| fwd.log_posterior(theta),
+            48,
+            300,
+            1e-2,
+            16992,
+        );
+        assert!(out2.ln_z.is_finite());
+        let mut unique2 = std::collections::HashSet::new();
+        for pt in &live2 {
+            assert!(
+                fwd.in_prior(pt),
+                "TwoPhasePieCie live point violated in_prior: {pt:?}"
+            );
+            unique2.insert((
+                (pt[0] * 1e7) as i64,
+                (pt[2] * 1e7) as i64,
+                (pt[4] * 1e7) as i64,
+            ));
+        }
+        assert!(
+            unique2.len() >= 42,
+            "TwoPhasePieCie upper-limit plateau collapsed live points: {}/{} unique",
+            unique2.len(),
+            live2.len()
+        );
+    }
+
+    #[test]
+    fn test_nested_sample_box_enforces_narrow_domain_without_oob_points() {
+        // Domain x[1] > x[0] + 0.85 on [0, 1]^2 has area 0.5 * 0.15^2 = 0.01125 (~1.1%).
+        // With 64 retries, ~48% of initial points would be out-of-domain; with rejection +
+        // in-domain jitter fallback, 100% must lie strictly inside `in_domain`.
+        let in_dom = |x: &[f64]| x[1] > x[0] + 0.85;
+        let (out, live) = nested_sample_box_with_live(
+            &[(0.0, 1.0), (0.0, 1.0)],
+            in_dom,
+            |x| if in_dom(x) { -2.0 } else { 100.0 },
+            48,
+            250,
+            1e-2,
+            16993,
+        );
+        for pt in &live {
+            assert!(in_dom(pt), "OOB live point retained: {pt:?}");
+        }
+        assert!(
+            (out.ln_z - (-2.0)).abs() < 0.1,
+            "OOB point contaminated ln_z: got {}",
+            out.ln_z
+        );
+
+        // Infeasible TwoPhasePieCie priors must be rejected up front.
+        let bad_priors = PriorBounds {
+            log_t: [4.6, 5.2],
+            log_t_warm: [4.5, 4.7],
+            ..Default::default()
+        };
+        let obs = vec![ParsedObs::from_constraint(&IonConstraint {
+            ion: "HI".into(),
+            log_n: 15.0,
+            sigma: 0.1,
+            flag: ObsCensorFlag::Detection,
+        })
+        .unwrap()];
+        let err = ForwardModel::new(
+            obs,
+            0.2,
+            IonizationModel::Cloudy23Fg20,
+            AbsorberModelKind::TwoPhasePieCie,
+            false,
+            &bad_priors,
+        )
+        .expect_err("infeasible two-phase temperature priors must error");
+        assert!(err.contains("Infeasible TwoPhasePieCie"), "err={err}");
+    }
+
+    #[test]
+    fn test_pure_cie_uvb_independence_and_no_fabricated_nominal_lnh() {
+        let obs = vec![
+            IonConstraint {
+                ion: "HI".into(),
+                log_n: 14.5,
+                sigma: 0.15,
+                flag: ObsCensorFlag::Detection,
+            },
+            IonConstraint {
+                ion: "OVI".into(),
+                log_n: 14.4,
+                sigma: 0.12,
+                flag: ObsCensorFlag::Detection,
+            },
+        ];
+        let parsed: Vec<ParsedObs> = obs
+            .iter()
+            .map(|c| ParsedObs::from_constraint(c).unwrap())
+            .collect();
+        let priors = PriorBounds::default();
+
+        // Compare PureCie HI and OVI predictions at z = 0.0 vs z = 2.0 at log T = 4.2 and 5.4.
+        let fwd_z0 = ForwardModel::new(
+            parsed.clone(),
+            0.0,
+            IonizationModel::Cloudy23Fg20,
+            AbsorberModelKind::PureCie,
+            false,
+            &priors,
+        )
+        .expect("z=0 PureCie");
+        let fwd_z2 = ForwardModel::new(
+            parsed,
+            2.0,
+            IonizationModel::Cloudy23Fg20,
+            AbsorberModelKind::PureCie,
+            false,
+            &priors,
+        )
+        .expect("z=2 PureCie");
+
+        for &log_t in &[4.2, 5.4] {
+            let theta = [-0.5, log_t, 19.0];
+            for (o0, o2) in fwd_z0.obs.iter().zip(fwd_z2.obs.iter()) {
+                let (p0, _, _) = fwd_z0.predict_ion_components(&theta, o0);
+                let (p2, _, _) = fwd_z2.predict_ion_components(&theta, o2);
+                assert!(
+                    (p0 - p2).abs() < 0.05,
+                    "PureCie {:?} at log T={log_t} showed UVB redshift dependence: z=0 -> {p0}, z=2 -> {p2}",
+                    o0.ion
+                );
+            }
+        }
+
+        // derived_physics must not fabricate nominal_lnh = -4.0 for PureCie.
+        let (log_u, log_l, log_p, log_nhi) = fwd_z0.derived_physics(&[-0.5, 5.4, 19.0]);
+        assert!(log_u.is_nan(), "PureCie log_u should be NaN (N/A)");
+        assert!(log_l.is_nan(), "PureCie log_l_kpc should be NaN (N/A)");
+        assert!(log_p.is_nan(), "PureCie log_p_kb should be NaN (N/A)");
+        assert!(log_nhi.is_finite(), "PureCie log_n_hi should be finite");
+
+        // Full infer_absorber with PureCie must omit log_u, log_l_kpc, log_p_kb from outputs.
+        let req = BayesianInferRequest {
+            observations: obs,
+            redshift: 0.2,
+            cloudy_model: "c23-fg20".into(),
+            model_kind: AbsorberModelKind::PureCie,
+            fit_c_alpha: false,
+            priors,
+            n_walkers: 16,
+            n_burn: 40,
+            n_steps: 80,
+            seed: 16994,
+            compute_evidence: false,
+            n_live: 48,
+            system_name: Some("Pure CIE Test".into()),
+        };
+        let res = infer_absorber(&req).expect("PureCie inference succeeds");
+        for p in res.parameters.iter().chain(res.extra_derived.iter()) {
+            assert!(
+                !matches!(p.key.as_str(), "log_u" | "log_l_kpc" | "log_p_kb"),
+                "PureCie must not report fabricated density-dependent parameter '{}'",
+                p.key
+            );
+        }
+        assert!(
+            res.parameters.iter().any(|p| p.key == "log_n_hi"),
+            "PureCie should still report derived log_n_hi"
+        );
+    }
+
+    #[test]
+    fn test_validation_rejects_invalid_redshift_sigma_logn_and_priors() {
+        let base_obs = vec![IonConstraint {
+            ion: "HI".into(),
+            log_n: 15.0,
+            sigma: 0.1,
+            flag: ObsCensorFlag::Detection,
+        }];
+        let base_req = || BayesianInferRequest {
+            observations: base_obs.clone(),
+            redshift: 0.2,
+            cloudy_model: "c23-fg20".into(),
+            model_kind: AbsorberModelKind::SinglePhasePie,
+            fit_c_alpha: false,
+            priors: PriorBounds::default(),
+            n_walkers: 16,
+            n_burn: 40,
+            n_steps: 80,
+            seed: 16995,
+            compute_evidence: false,
+            n_live: 48,
+            system_name: None,
+        };
+
+        // Invalid redshifts
+        for bad_z in [-0.5, 3.5, f64::NAN, f64::INFINITY] {
+            let mut r = base_req();
+            r.redshift = bad_z;
+            assert!(infer_absorber(&r).is_err(), "redshift={bad_z} should fail");
+
+            let cmp = ModelCompareRequest {
+                observations: base_obs.clone(),
+                redshift: bad_z,
+                fit_c_alpha: false,
+                priors: PriorBounds::default(),
+                n_live: 48,
+                seed: 16995,
+                system_name: None,
+            };
+            assert!(
+                compare_absorber_models(&cmp).is_err(),
+                "compare redshift={bad_z} should fail"
+            );
+        }
+
+        // Invalid sigma and log_n
+        for bad_sigma in [0.0, -0.1, f64::NAN, f64::INFINITY] {
+            let mut r = base_req();
+            r.observations[0].sigma = bad_sigma;
+            assert!(infer_absorber(&r).is_err(), "sigma={bad_sigma} should fail");
+        }
+        for bad_log_n in [5.5, 24.5, f64::NAN, f64::NEG_INFINITY] {
+            let mut r = base_req();
+            r.observations[0].log_n = bad_log_n;
+            assert!(infer_absorber(&r).is_err(), "log_n={bad_log_n} should fail");
+        }
+
+        // Invalid PriorBounds: inverted, narrow, NaN, out-of-domain
+        let mut r_inv = base_req();
+        r_inv.priors.log_nh = [0.0, -3.0];
+        assert!(infer_absorber(&r_inv).is_err());
+
+        let mut r_narrow = base_req();
+        r_narrow.priors.log_z = [-1.0, -0.98];
+        assert!(infer_absorber(&r_narrow).is_err());
+
+        let mut r_nan = base_req();
+        r_nan.priors.log_t = [f64::NAN, 5.0];
+        assert!(infer_absorber(&r_nan).is_err());
+
+        let mut r_oob = base_req();
+        r_oob.priors.log_nh = [10.0, 20.0];
+        assert!(infer_absorber(&r_oob).is_err());
+    }
+
+    #[test]
+    fn test_latex_and_csv_escape_special_characters_in_system_name() {
+        let presets = builtin_absorber_presets();
+        let req = BayesianInferRequest {
+            system_name: Some("J1234_56 & 100% $cost #1 {a} \\ \"quoted\"\ninjected,row".into()),
+            redshift: presets[0].redshift,
+            model_kind: AbsorberModelKind::SinglePhasePie,
+            cloudy_model: "c23-fg20".into(),
+            observations: presets[0].observations.clone(),
+            n_walkers: 16,
+            n_burn: 40,
+            n_steps: 80,
+            seed: 16996,
+            compute_evidence: false,
+            n_live: 48,
+            fit_c_alpha: false,
+            priors: PriorBounds::default(),
+        };
+        let res = infer_absorber(&req).expect("inference with special system_name");
+        let latex = format_bayesian_apj_latex(&res);
+        assert!(latex.contains("J1234\\_56 \\& 100\\% \\$cost \\#1 \\{a\\} \\textbackslash{}"));
+        let caption_line = latex
+            .lines()
+            .find(|l| l.starts_with("\\tablecaption{"))
+            .expect("tablecaption line");
+        assert!(!caption_line.contains("injected\n"));
+
+        let csv = format_bayesian_csv(&res);
+        assert!(csv.contains("\"\"quoted\"\" injected,row"));
+        // Newline in system_name must not create an un-commented data row
+        assert_eq!(
+            csv.lines().filter(|l| !l.starts_with('#')).count(),
+            1 + res.scatter_samples.len()
+        );
+    }
+
+    #[test]
+    fn test_integrated_autocorr_time_does_not_clip_slow_ar1_chain() {
+        // Synthetic AR(1) process x_t = phi * x_{t-1} + eps_t with phi = 0.992 has
+        // theoretical tau_int = (1 + phi) / (1 - phi) = 249.
+        // Previously capping max_lag = 80 strictly bounded tau_int <= 161 regardless of n_steps.
+        let phi = 0.992_f64;
+        let sigma_eps = (1.0 - phi * phi).sqrt();
+        let n_steps = 4000usize;
+        let n_walkers = 16usize;
+        let mut rng = Rng64::from_seed(16997);
+        let mut chains = Vec::with_capacity(n_walkers);
+        for _ in 0..n_walkers {
+            let mut ch = Vec::with_capacity(n_steps);
+            let mut x = rng.next_normal();
+            for _ in 0..n_steps {
+                x = phi * x + sigma_eps * rng.next_normal();
+                ch.push(x);
+            }
+            chains.push(ch);
+        }
+        let tau = integrated_autocorr_time(&chains);
+        assert!(
+            tau > 165.0 && tau < 320.0,
+            "AR(1) phi=0.992 tau_int should exceed old 161 cap, got {tau}"
+        );
     }
 }
