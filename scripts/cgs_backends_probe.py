@@ -39,6 +39,7 @@ class BackendSpec:
     env_var: str | None = None
     dist_names: tuple[str, ...] = ()
     alt_import_names: tuple[str, ...] = ()
+    allow_python_fallback: bool = False
     min_version: str = "0.1.0"
     supported_extensions: tuple[str, ...] = (".fits", ".hdf5", ".h5", ".dat", ".csv")
 
@@ -316,6 +317,7 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         kind="binary",
         binary_names=("skirt",),
         env_var="SKIRT_EXE",
+        allow_python_fallback=True,
         min_version="9.0",
         supported_extensions=(".fits", ".hdf5", ".h5", ".dat", ".csv"),
     ),
@@ -333,6 +335,7 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         binary_names=("radmc3d",),
         env_var="RADMC3D_EXE",
         dist_names=("radmc3dPy", "radmc3dpy"),
+        allow_python_fallback=True,
         min_version="2.0",
         supported_extensions=(".fits", ".hdf5", ".h5", ".dat", ".csv"),
     ),
@@ -498,6 +501,7 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         mamba_cmd="mamba install -c conda-forge heasoft",
         kind="binary",
         binary_names=("xspec",),
+        allow_python_fallback=True,
         min_version="12.13",
         supported_extensions=(".fits", ".dat", ".csv"),
     ),
@@ -601,11 +605,12 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         name="SMART",
         category="Cosmology & Exoplanets",
         import_name="smart",
-        pip_package="smart-astro",
+        pip_package="smart",
         install_cmd="No pip package: install SMART from https://github.com/ch-var/SMART (not distributed on PyPI)",
         upgrade_cmd="No pip package: update SMART from https://github.com/ch-var/SMART",
         mamba_cmd="No pip package: install SMART from https://github.com/ch-var/SMART",
-        dist_names=("smart-astro", "smart"),
+        dist_names=("smart", "SMART"),
+        alt_import_names=("SMART",),
         min_version="1.0.0",
         supported_extensions=(".fits", ".dat", ".csv"),
     ),
@@ -876,7 +881,7 @@ def probe_spec(spec: BackendSpec) -> dict[str, Any]:
                     binary_path = found
                     version = _probe_binary_version(found) or "installed"
                     break
-        if not installed and spec.import_name:
+        if not installed and spec.allow_python_fallback and spec.import_name:
             try:
                 if importlib.util.find_spec(spec.import_name) is not None:
                     installed = True
