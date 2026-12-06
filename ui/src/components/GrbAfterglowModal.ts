@@ -11,7 +11,7 @@ import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS, UI_MONO } from '../utils/typography';
 import { getPlotTheme } from '../utils/plotTheme';
 import { fmtSci } from '../utils/safeFormat';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 export type GrbTabId = 'lightcurves' | 'sed' | 'closure' | 'benchmarks';
 export type GrbPresetId =
   | 'grb170817a_gw'
@@ -436,16 +436,16 @@ export class GrbAfterglowModal {
         </div>
 
         <div class="grb-tabs" role="tablist" aria-label="GRB Afterglow Observatory Views">
-          <button class="grb-tab-btn active" type="button" role="tab" aria-selected="true" data-tab="lightcurves">
+          <button class="grb-tab-btn active" type="button" role="tab" tabindex="0" aria-selected="true" data-tab="lightcurves">
             1. Multi-Band Light Curves &amp; Off-Axis Jet
           </button>
-          <button class="grb-tab-btn" type="button" role="tab" aria-selected="false" data-tab="sed">
+          <button class="grb-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" data-tab="sed">
             2. Broadband Synchrotron + SSC SED
           </button>
-          <button class="grb-tab-btn" type="button" role="tab" aria-selected="false" data-tab="closure">
+          <button class="grb-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" data-tab="closure">
             3. Closure Relations (&#945;-&#946;) &amp; Amati Plane
           </button>
-          <button class="grb-tab-btn" type="button" role="tab" aria-selected="false" data-tab="benchmarks">
+          <button class="grb-tab-btn" type="button" role="tab" tabindex="-1" aria-selected="false" data-tab="benchmarks">
             4. GRB Benchmarks &amp; Relativistic Budget
           </button>
         </div>
@@ -594,7 +594,7 @@ export class GrbAfterglowModal {
                     <span class="grb-badge mono" data-badge="lc-badge">Off-Axis Peak</span>
                   </div>
                   <div class="grb-canvas-wrap grb-tall-wrap">
-                    <canvas class="grb-canvas" data-canvas="lightcurves"></canvas>
+                    <canvas role="img" class="grb-canvas" data-canvas="lightcurves" aria-label="Grb Afterglow lightcurves plot"></canvas>
                   </div>
                 </div>
                 <div class="grb-canvas-card">
@@ -603,7 +603,7 @@ export class GrbAfterglowModal {
                     <span class="grb-badge mono" data-badge="jet-badge">Gaussian Core</span>
                   </div>
                   <div class="grb-canvas-wrap grb-tall-wrap">
-                    <canvas class="grb-canvas" data-canvas="jet"></canvas>
+                    <canvas role="img" class="grb-canvas" data-canvas="jet" aria-label="Grb Afterglow jet plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -618,7 +618,7 @@ export class GrbAfterglowModal {
                     <span class="grb-badge mono" data-badge="sed-badge">t = 155 d</span>
                   </div>
                   <div class="grb-canvas-wrap grb-tall-wrap">
-                    <canvas class="grb-canvas" data-canvas="sed"></canvas>
+                    <canvas role="img" class="grb-canvas" data-canvas="sed" aria-label="Grb Afterglow SED plot"></canvas>
                   </div>
                 </div>
                 <div class="grb-canvas-card">
@@ -627,7 +627,7 @@ export class GrbAfterglowModal {
                     <span class="grb-badge mono" data-badge="nu-badge">Slow Cooling</span>
                   </div>
                   <div class="grb-canvas-wrap grb-tall-wrap">
-                    <canvas class="grb-canvas" data-canvas="nu"></canvas>
+                    <canvas role="img" class="grb-canvas" data-canvas="nu" aria-label="Grb Afterglow nu plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -642,7 +642,7 @@ export class GrbAfterglowModal {
                     <span class="grb-badge mono" data-badge="closure-badge">F<sub>&#957;</sub> ~ t<sup>-&#945;</sup> &#957;<sup>-&#946;</sup></span>
                   </div>
                   <div class="grb-canvas-wrap grb-tall-wrap">
-                    <canvas class="grb-canvas" data-canvas="closure"></canvas>
+                    <canvas role="img" class="grb-canvas" data-canvas="closure" aria-label="Grb Afterglow closure plot"></canvas>
                   </div>
                 </div>
                 <div class="grb-canvas-card">
@@ -651,7 +651,7 @@ export class GrbAfterglowModal {
                     <span class="grb-badge mono" data-badge="amati-badge">14 Landmark GRBs</span>
                   </div>
                   <div class="grb-canvas-wrap grb-tall-wrap">
-                    <canvas class="grb-canvas" data-canvas="amati"></canvas>
+                    <canvas role="img" class="grb-canvas" data-canvas="amati" aria-label="Grb Afterglow amati plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -931,11 +931,7 @@ export class GrbAfterglowModal {
 
   private setActiveTab(tab: GrbTabId): void {
     this.activeTab = tab;
-    this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
-      const active = btn.dataset.tab === tab;
-      btn.classList.toggle('active', active);
-      btn.setAttribute('aria-selected', String(active));
-    });
+    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]')), (btn) => btn.dataset.tab === tab);
     this.el.querySelectorAll<HTMLElement>('[data-panel]').forEach((panel) => {
       panel.classList.toggle('active', panel.dataset.panel === tab);
     });

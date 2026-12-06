@@ -49,9 +49,8 @@ UPSTREAM_MODULE_TO_TOOLKIT: dict[str, str] = {
     # 4. pynbody-tangos
     "pynbody": "pynbody-tangos",
     "tangos": "pynbody-tangos",
-    # 5. rockstar
+    # 5. rockstar (Consistent-Trees / ROCKSTAR Python analysis via ytree)
     "ytree": "rockstar",
-    "rockstar": "rockstar",
     # 6. bagpipes
     "bagpipes": "bagpipes",
     # 7. pyneb
@@ -122,6 +121,7 @@ UPSTREAM_MODULE_TO_TOOLKIT: dict[str, str] = {
     "gizmo_analysis": "gizmo-fire",
     "halo_analysis": "gizmo-fire",
     "fire_studio": "gizmo-fire",
+    "firestudio": "gizmo-fire",
     # 30. msaexp
     "msaexp": "msaexp",
     # 31. linetools

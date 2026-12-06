@@ -3,9 +3,11 @@ import { hashSeed } from '../utils/sharedHelpers';
 import {
   API_BASE,
   fetchHostedCatalog,
+  fetchLocalPackfileVolumeCube,
   fetchVolumeCube,
   hostedEntryInclinationDeg,
   hostedSelectionRay,
+  isPreferLocalOfflinePacksEnabled,
   selectHostedSightlineEntry,
   formatPhysicalLength,
   getCanonicalUnit,
@@ -55,7 +57,7 @@ import {
   disposeVolume2DProjection,
   projectVolume2DOffThread,
 } from '../workers/volume2dProjectionClient';
-import { syncSwipePillIndicator } from '../lib/swipePill';
+import { disconnectSwipePillIndicator, syncSwipePillIndicator } from '../lib/swipePill';
 import { gateControl } from '../lib/controlGate';
 import { FIELDS } from '../data/catalog';
 import {
@@ -535,7 +537,7 @@ function ensureFitsWorkspaceStyles(): void {
     }
     .cgs-fits-slice-slider {
       width: 78px;
-      height: 4px;
+      height: 24px;
       accent-color: var(--accent, #38bdf8);
       cursor: pointer;
     }
@@ -1272,6 +1274,7 @@ export class FitsWorkspace {
   }
 
   private syncToolbarUi(): void {
+    if (this.destroyed) return;
     const snap = this.syncCtrl.getSnapshot();
     const obj = store.get().activeObject;
     const isSynced = this.syncCtrl.isLiveSynced();
@@ -1827,8 +1830,14 @@ export class FitsWorkspace {
     signal: AbortSignal,
   ): Promise<VolumeCube> {
     const model = store.get().cloudyModel;
+    const hostedPack = hasHostedVizPack(obj);
+    const preferLocal = isPreferLocalOfflinePacksEnabled();
     const cacheKey =
-      !hasHostedVizPack(obj) && isIon2DField(field) ? `${obj.id}:${field}:${model}` : `${obj.id}:${field}`;
+      !hasHostedVizPack(obj) && isIon2DField(field)
+        ? `${obj.id}:${field}:${model}`
+        : hostedPack
+          ? `${obj.id}:${field}:${preferLocal ? 'local' : 'hosted'}`
+          : `${obj.id}:${field}`;
     const cached = this.volumeCubeCache.get(cacheKey);
     if (cached) {
       // Refresh LRU insertion order
@@ -1836,19 +1845,36 @@ export class FitsWorkspace {
       this.volumeCubeCache.set(cacheKey, cached);
       return cached;
     }
-    // Catalog objects: the object's own hosted viz pack (the cubes the 3D View renders).
-    const cube = hasHostedVizPack(obj)
-      ? await fetchHostedGasCube(obj, field, signal)
-      : await fetchVolumeCube({
+    // Check local CGSPACK1 archives first when Prefer Local Offline Packs is enabled,
+    // falling back to the object's hosted viz pack (tng50-viz/2) or fetchVolumeCube.
+    let cube: VolumeCube | null = null;
+    if (hostedPack) {
+      if (preferLocal) {
+        cube = await fetchLocalPackfileVolumeCube({
           engineMode: 'hf-cloud',
           object: obj,
           field,
           center: [0, 0, 0],
           halfExtent: Math.max(1e-9, obj.boxSize * 0.5),
           lodLevel: 4,
-          model,
           signal,
         });
+      }
+      if (!cube) {
+        cube = await fetchHostedGasCube(obj, field, signal);
+      }
+    } else {
+      cube = await fetchVolumeCube({
+        engineMode: 'hf-cloud',
+        object: obj,
+        field,
+        center: [0, 0, 0],
+        halfExtent: Math.max(1e-9, obj.boxSize * 0.5),
+        lodLevel: 4,
+        model,
+        signal,
+      });
+    }
     if (cube.source !== 'synthetic') {
       this.volumeCubeCache.set(cacheKey, cube);
       while (this.volumeCubeCache.size > 3) {
@@ -2823,6 +2849,7 @@ export class FitsWorkspace {
     this.fetchAbort = null;
     this.detachCanvas?.();
     this.ro?.disconnect();
+    disconnectSwipePillIndicator(this.axisGroupEl);
     this.unsubStore?.();
     this.inspector.destroy();
   }

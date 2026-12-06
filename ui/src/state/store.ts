@@ -126,16 +126,77 @@ export function parseWorkspaceHash(
     }
   }
 
+  const rawCam = (params.get('cam') ?? '').trim();
+  if (rawCam) {
+    const parts = rawCam.split(',').map((x) => x.trim());
+    if (parts.length === 6 && !parts.some((x) => x === '')) {
+      const nums = parts.map(Number);
+      if (nums.every(Number.isFinite) && Math.hypot(nums[3], nums[4], nums[5]) >= 1e-6) {
+        (out as PersistedWorkspaceCameraFields).cam = rawCam;
+      }
+    }
+  }
+  const rawPv = (params.get('pv') ?? '').trim();
+  if (rawPv) {
+    const parts = rawPv.split(',').map((x) => x.trim());
+    if (parts.length === 3 && !parts.some((x) => x === '') && parts.map(Number).every(Number.isFinite)) {
+      (out as PersistedWorkspaceCameraFields).pv = rawPv;
+    }
+  }
+  const rawProj = (params.get('proj') ?? '').trim().toLowerCase();
+  if (rawProj === 'ortho' || rawProj === 'persp') {
+    (out as PersistedWorkspaceCameraFields).proj = rawProj;
+  }
+  const rawFov = Number(params.get('fov'));
+  if (params.get('fov') !== null && Number.isFinite(rawFov) && rawFov >= 15 && rawFov <= 90) {
+    (out as PersistedWorkspaceCameraFields).fov = Math.round(rawFov);
+  }
+  const rawOz = Number(params.get('oz'));
+  if (params.get('oz') !== null && Number.isFinite(rawOz) && rawOz >= 0.05 && rawOz <= 200) {
+    (out as PersistedWorkspaceCameraFields).oz = Number(rawOz.toFixed(4));
+  }
+  const rawOt = Number(params.get('ot'));
+  if (params.get('ot') !== null && Number.isFinite(rawOt) && rawOt > 0 && rawOt <= 1e7) {
+    (out as PersistedWorkspaceCameraFields).ot = Number(rawOt.toFixed(4));
+  }
+
   return out;
 }
 
+export interface PersistedWorkspaceCameraFields {
+  cam?: string;
+  pv?: string;
+  proj?: 'persp' | 'ortho';
+  fov?: number;
+  oz?: number;
+  ot?: number;
+}
+
+export interface ShareableCameraPoseSnapshot {
+  position: [number, number, number];
+  target: [number, number, number];
+  up: [number, number, number];
+  fov: number;
+  projection: 'persp' | 'ortho';
+  orthoZoom?: number;
+  orthoTop?: number;
+}
+
 export function buildWorkspaceHash(
-  ws: Pick<PersistedWorkspaceState, 'scale' | 'objectId' | 'layoutMode' | 'theme'> & {
-    swapPanes?: boolean;
-  },
+  ws: Pick<PersistedWorkspaceState, 'scale' | 'objectId' | 'layoutMode' | 'theme'> &
+    PersistedWorkspaceCameraFields & {
+      swapPanes?: boolean;
+    },
 ): string {
-  const base = `#scale=${encodeURIComponent(ws.scale)}&obj=${encodeURIComponent(ws.objectId)}&layout=${encodeURIComponent(ws.layoutMode)}&theme=${encodeURIComponent(ws.theme)}`;
-  return ws.swapPanes ? `${base}&swap=1` : base;
+  let hash = `#scale=${encodeURIComponent(ws.scale)}&obj=${encodeURIComponent(ws.objectId)}&layout=${encodeURIComponent(ws.layoutMode)}&theme=${encodeURIComponent(ws.theme)}`;
+  if (ws.swapPanes) hash += '&swap=1';
+  if (ws.cam) hash += `&cam=${encodeURIComponent(ws.cam)}`;
+  if (ws.pv) hash += `&pv=${encodeURIComponent(ws.pv)}`;
+  if (ws.proj) hash += `&proj=${encodeURIComponent(ws.proj)}`;
+  if (typeof ws.fov === 'number' && Number.isFinite(ws.fov)) hash += `&fov=${Math.round(ws.fov)}`;
+  if (typeof ws.oz === 'number' && Number.isFinite(ws.oz)) hash += `&oz=${Number(ws.oz.toFixed(4))}`;
+  if (typeof ws.ot === 'number' && Number.isFinite(ws.ot)) hash += `&ot=${Number(ws.ot.toFixed(4))}`;
+  return hash;
 }
 
 function readQueryUiMode(): UiMode | undefined {
@@ -601,6 +662,12 @@ export class StudioStore {
     return () => this.listeners.delete(listener);
   }
 
+  private shareableCameraProvider: (() => ShareableCameraPoseSnapshot | null) | null = null;
+
+  setShareableCameraProvider(provider: (() => ShareableCameraPoseSnapshot | null) | null): void {
+    this.shareableCameraProvider = provider;
+  }
+
   getShareableHash(): string {
     return buildWorkspaceHash({
       scale: this.state.activeScale,
@@ -613,12 +680,56 @@ export class StudioStore {
 
   getShareableUrl(): string {
     const hash = this.getShareableHash();
-    if (typeof window === 'undefined') return `?mode=${encodeURIComponent(this.state.uiMode)}${hash}`;
+    const camPose = this.shareableCameraProvider?.() ?? null;
+    const r2 = (x: number) => {
+      const v = Math.round(x * 100) / 100;
+      return Object.is(v, -0) ? 0 : v;
+    };
+    const r1 = (x: number) => {
+      const v = Math.round(x * 10) / 10;
+      return Object.is(v, -0) ? 0 : v;
+    };
+    const applyCameraParams = (sp: URLSearchParams) => {
+      if (!camPose) return;
+      sp.set('cam', [...camPose.position, ...camPose.up].map(r2).join(','));
+      if (Math.hypot(camPose.target[0], camPose.target[1], camPose.target[2]) > 0.5) {
+        sp.set('pv', camPose.target.map(r1).join(','));
+      } else {
+        sp.delete('pv');
+      }
+      if (camPose.projection === 'ortho') {
+        sp.set('proj', 'ortho');
+        if (typeof camPose.orthoZoom === 'number' && Number.isFinite(camPose.orthoZoom) && Math.abs(camPose.orthoZoom - 1) > 1e-4) {
+          sp.set('oz', String(Number(camPose.orthoZoom.toFixed(4))));
+        } else {
+          sp.delete('oz');
+        }
+        if (typeof camPose.orthoTop === 'number' && Number.isFinite(camPose.orthoTop) && camPose.orthoTop > 0) {
+          sp.set('ot', String(Number(camPose.orthoTop.toFixed(4))));
+        }
+      } else {
+        sp.delete('proj');
+        sp.delete('oz');
+        sp.delete('ot');
+      }
+      if (Number.isFinite(camPose.fov) && Math.round(camPose.fov) !== 22) {
+        sp.set('fov', String(Math.round(camPose.fov)));
+      } else {
+        sp.delete('fov');
+      }
+    };
+    if (typeof window === 'undefined') {
+      const sp = new URLSearchParams();
+      sp.set('mode', this.state.uiMode);
+      applyCameraParams(sp);
+      return `?${sp.toString()}${hash}`;
+    }
     try {
       const url = new URL(window.location.href);
       url.searchParams.delete('live_token');
       url.searchParams.delete('code');
       url.searchParams.set('mode', this.state.uiMode);
+      applyCameraParams(url.searchParams);
       url.hash = hash;
       return url.toString();
     } catch {
@@ -630,6 +741,7 @@ export class StudioStore {
       sp.delete('live_token');
       sp.delete('code');
       sp.set('mode', this.state.uiMode);
+      applyCameraParams(sp);
       return `${base}?${sp.toString()}${hash}`;
     }
   }
@@ -910,6 +1022,7 @@ export class StudioStore {
       // Saved is a cross-scale view: picking a saved object of another scale stays in it.
       suiteFilter: scaleChanged && !keepSaved ? 'ALL' : this.state.suiteFilter,
       searchQuery: scaleChanged && !keepSaved ? '' : this.state.searchQuery,
+      sortBy: scaleChanged && !keepSaved ? 'default' : this.state.sortBy,
       ray: nextRay,
       spectraControls: nextSpectraControls,
       zoomCenter: [0, 0, 0],

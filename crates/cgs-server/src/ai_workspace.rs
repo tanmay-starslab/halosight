@@ -801,7 +801,7 @@ pub fn build_tools_manifest() -> AiToolsManifest {
                 category: "environments".into(),
                 method: "GET".into(),
                 endpoint: "/api/envs".into(),
-                description: "Inspect app-managed uv Python environments (cgm, sed, dyn, jax), lock hashes, installed package versions, and self-test status.".into(),
+                description: "Inspect app-managed uv Python environments (cgm, sed, dyn, jax, ppxf, radex, cigale), lock hashes, installed package versions, and self-test status.".into(),
                 read_only: true,
                 requires_confirmation: false,
                 executable: true,
@@ -819,7 +819,7 @@ pub fn build_tools_manifest() -> AiToolsManifest {
                 category: "environments".into(),
                 method: "POST".into(),
                 endpoint: "/api/envs/{group}/{action}".into(),
-                description: "Install, update, repair, or remove a managed uv toolkit environment group (cgm, sed, dyn, jax).".into(),
+                description: "Install, update, repair, or remove a managed uv toolkit environment group (cgm, sed, dyn, jax, ppxf, radex, cigale).".into(),
                 read_only: false,
                 requires_confirmation: true,
                 executable: true,
@@ -827,7 +827,7 @@ pub fn build_tools_manifest() -> AiToolsManifest {
                     "type": "object",
                     "additionalProperties": false,
                     "properties": {
-                        "group": { "type": "string", "pattern": "^[a-z0-9_-]+$", "description": "Managed environment group ID (e.g., cgm, sed, dyn, jax)." },
+                        "group": { "type": "string", "pattern": "^[a-z0-9_-]+$", "description": "Managed environment group ID (cgm, sed, dyn, jax, ppxf, radex, cigale)." },
                         "action": { "type": "string", "enum": ["install", "update", "repair", "remove"], "description": "Environment lifecycle action." }
                     },
                     "required": ["group", "action"]
@@ -911,6 +911,58 @@ pub fn build_tools_manifest() -> AiToolsManifest {
                         "job_id": { "type": "string", "pattern": "^lab-[a-z0-9_-]+$", "description": "Lab job ID to cancel." }
                     },
                     "required": ["job_id"]
+                }),
+            },
+            AiToolSpec {
+                name: "toolkit_status".into(),
+                title: "Dual-Engine Toolkit Status".into(),
+                category: "toolkits".into(),
+                method: "GET".into(),
+                endpoint: "/api/toolkits/{toolkit_id}/status".into(),
+                description: "Check dual-engine toolkit availability via GET /api/toolkits/{toolkit_id}/status (or /bridge, /engines for toolkits mounted on those subpaths) across all 46 canonical toolkits.".into(),
+                read_only: true,
+                requires_confirmation: false,
+                executable: true,
+                input_schema: json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "toolkit_id": {
+                            "type": "string",
+                            "enum": crate::CANONICAL_TOOLKIT_SLUGS,
+                            "pattern": "^[a-z0-9_-]+$",
+                            "description": "Canonical dual-engine toolkit slug (one of the 46 mounted toolkits)."
+                        }
+                    },
+                    "required": ["toolkit_id"]
+                }),
+            },
+            AiToolSpec {
+                name: "toolkit_run".into(),
+                title: "Run Dual-Engine Toolkit".into(),
+                category: "toolkits".into(),
+                method: "POST".into(),
+                endpoint: "/api/toolkits/{toolkit_id}/run".into(),
+                description: "Run any of the 46 canonical dual-engine astrophysics toolkits via POST /api/toolkits/{toolkit_id}/run.".into(),
+                read_only: false,
+                requires_confirmation: true,
+                executable: true,
+                input_schema: json!({
+                    "type": "object",
+                    "additionalProperties": false,
+                    "properties": {
+                        "toolkit_id": {
+                            "type": "string",
+                            "enum": crate::CANONICAL_TOOLKIT_SLUGS,
+                            "pattern": "^[a-z0-9_-]+$",
+                            "description": "Canonical dual-engine toolkit slug (one of the 46 mounted toolkits)."
+                        },
+                        "payload": {
+                            "type": "object",
+                            "description": "JSON request payload forwarded to the toolkit endpoint."
+                        }
+                    },
+                    "required": ["toolkit_id"]
                 }),
             },
         ],
@@ -1332,7 +1384,9 @@ fn tool_allowlist_parent_key(tool: &str) -> Option<&'static str> {
     match tool.trim().to_ascii_lowercase().as_str() {
         "tng_spectra_catalog" => Some("tng_spectra"),
         "survey_catalog" | "obs_crossmatch" => Some("survey"),
-        "export_citations" | "save_artifact" => Some("export"),
+        "export_citations" | "save_artifact" | "spectrum_export" | "export_fits_2d"
+        | "export_fits_cube" => Some("export"),
+        "maps_render" | "maps_fits" => Some("field_map"),
         "list_artifacts" => Some("raycast"),
         _ => None,
     }
@@ -1389,6 +1443,8 @@ pub struct RunAutomationRequest {
     pub allowed_tools: Option<ToolAllowlistInput>,
     #[serde(default)]
     pub confirmed: bool,
+    #[serde(default)]
+    pub task_id: Option<String>,
     #[serde(default = "default_true")]
     pub register_artifact: bool,
     #[serde(default)]
@@ -1401,6 +1457,7 @@ impl Default for RunAutomationRequest {
             tool_policy: ToolExecutionPolicy::AutoReadonly,
             allowed_tools: None,
             confirmed: false,
+            task_id: None,
             register_artifact: true,
             artifact_name: None,
         }
@@ -2642,7 +2699,7 @@ impl AiWorkspaceState {
         env_override: Option<HashMap<String, String>>,
     ) -> Self {
         let mut proxy_builder = reqwest::Client::builder()
-            .user_agent("cosmic-gas-studio-test")
+            .user_agent("halosight-test")
             .redirect(reqwest::redirect::Policy::none())
             .timeout(timeout);
         if !allow_loopback_for_all {
@@ -2652,9 +2709,9 @@ impl AiWorkspaceState {
             .build()
             .expect("failed to build SSRF-safe AI workspace test proxy client");
         let loopback_proxy_client =
-            build_loopback_proxy_client("cosmic-gas-studio-test", timeout);
+            build_loopback_proxy_client("halosight-test", timeout);
         let loopback_probe_client =
-            build_loopback_probe_client("cosmic-gas-studio-test").map_err(|e| e.to_string());
+            build_loopback_probe_client("halosight-test").map_err(|e| e.to_string());
         let server_env_limiter =
             ServerEnvLimiter::from_env_or_override(env_override.as_ref());
 
@@ -3402,6 +3459,182 @@ pub async fn openrouter_pkce_exchange_handler(
     .into_response()
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OpenRouterLoopbackCallback {
+    pub code: Option<String>,
+    pub state: Option<String>,
+    pub error: Option<String>,
+    pub error_description: Option<String>,
+}
+
+pub struct OpenRouterLoopbackCancel {
+    cancel_tx: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl OpenRouterLoopbackCancel {
+    pub fn cancel(&mut self) {
+        if let Some(tx) = self.cancel_tx.take() {
+            let _ = tx.send(());
+        }
+    }
+}
+
+impl Drop for OpenRouterLoopbackCancel {
+    fn drop(&mut self) {
+        self.cancel();
+    }
+}
+
+pub struct OpenRouterLoopbackWaiter {
+    result_rx: tokio::sync::oneshot::Receiver<Result<OpenRouterLoopbackCallback, String>>,
+}
+
+impl OpenRouterLoopbackWaiter {
+    pub async fn wait(self) -> Result<OpenRouterLoopbackCallback, String> {
+        self.result_rx
+            .await
+            .map_err(|_| "OpenRouter OAuth loopback listener terminated unexpectedly".to_string())?
+    }
+}
+
+pub struct OpenRouterLoopbackStarted {
+    pub callback_url: String,
+    pub waiter: OpenRouterLoopbackWaiter,
+    pub cancel: OpenRouterLoopbackCancel,
+}
+
+fn non_empty_query_param(params: &HashMap<String, String>, key: &str) -> Option<String> {
+    params
+        .get(key)
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Bind an ephemeral loopback HTTP server (`127.0.0.1:0`) to receive a single
+/// OpenRouter OAuth PKCE redirect on `GET /oauth/openrouter/callback`.
+/// Used by the Tauri desktop shell so the system browser handles sign-in and
+/// returns the authorization code without navigating the app WebView away.
+pub async fn start_openrouter_oauth_loopback(
+    timeout: Duration,
+) -> Result<OpenRouterLoopbackStarted, String> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .map_err(|err| format!("Failed to bind OAuth loopback listener on 127.0.0.1:0: {err}"))?;
+    let port = listener
+        .local_addr()
+        .map_err(|err| format!("Failed to inspect OAuth loopback address: {err}"))?
+        .port();
+    let callback_url = format!("http://127.0.0.1:{port}/oauth/openrouter/callback");
+
+    let (result_tx, result_rx) =
+        tokio::sync::oneshot::channel::<Result<OpenRouterLoopbackCallback, String>>();
+    let result_slot = Arc::new(Mutex::new(Some(result_tx)));
+    let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
+    let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+    let shutdown_slot = Arc::new(Mutex::new(Some(shutdown_tx)));
+
+    let handler_result_slot = Arc::clone(&result_slot);
+    let handler_shutdown_slot = Arc::clone(&shutdown_slot);
+
+    let app = axum::Router::new().route(
+        "/oauth/openrouter/callback",
+        axum::routing::get(move |Query(params): Query<HashMap<String, String>>| {
+            let result_slot = Arc::clone(&handler_result_slot);
+            let shutdown_slot = Arc::clone(&handler_shutdown_slot);
+            async move {
+                let callback = OpenRouterLoopbackCallback {
+                    code: non_empty_query_param(&params, "code"),
+                    state: non_empty_query_param(&params, "state"),
+                    error: non_empty_query_param(&params, "error"),
+                    error_description: non_empty_query_param(&params, "error_description"),
+                };
+                let is_error = callback.error.is_some() || callback.code.is_none();
+                if let Ok(mut guard) = result_slot.lock() {
+                    if let Some(tx) = guard.take() {
+                        let _ = tx.send(Ok(callback));
+                    }
+                }
+                if let Ok(mut guard) = shutdown_slot.lock() {
+                    if let Some(tx) = guard.take() {
+                        let _ = tx.send(());
+                    }
+                }
+                let heading = if is_error {
+                    "OpenRouter sign-in was not completed"
+                } else {
+                    "OpenRouter sign-in received"
+                };
+                let detail = if is_error {
+                    "You may close this browser tab and return to HaloSight to retry."
+                } else {
+                    "You may close this browser tab and return to HaloSight."
+                };
+                let html = format!(
+                    "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><title>HaloSight OpenRouter Sign-In</title><style>body{{font-family:system-ui,-apple-system,sans-serif;background:#111418;color:#f3f4f6;display:flex;min-height:100vh;align-items:center;justify-content:center;margin:0}}.card{{max-width:420px;padding:24px 28px;border-radius:12px;border:1px solid #2b313a;background:#191d24}}h1{{font-size:18px;margin:0 0 8px}}p{{font-size:14px;color:#cbd5e1;margin:0;line-height:1.5}}</style></head><body><div class=\"card\"><h1>{heading}</h1><p>{detail}</p></div></body></html>"
+                );
+                (
+                    StatusCode::OK,
+                    [
+                        ("content-type", "text/html; charset=utf-8"),
+                        ("cache-control", "no-store"),
+                        ("content-security-policy", "default-src 'none'; style-src 'unsafe-inline'"),
+                        ("connection", "close"),
+                    ],
+                    html,
+                )
+            }
+        }),
+    );
+
+    let ctrl_result_slot = Arc::clone(&result_slot);
+    let ctrl_shutdown_slot = Arc::clone(&shutdown_slot);
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = cancel_rx => {
+                if let Ok(mut guard) = ctrl_result_slot.lock() {
+                    if let Some(tx) = guard.take() {
+                        let _ = tx.send(Err("OpenRouter OAuth sign-in cancelled".to_string()));
+                    }
+                }
+                if let Ok(mut guard) = ctrl_shutdown_slot.lock() {
+                    if let Some(tx) = guard.take() {
+                        let _ = tx.send(());
+                    }
+                }
+            }
+            _ = tokio::time::sleep(timeout) => {
+                if let Ok(mut guard) = ctrl_result_slot.lock() {
+                    if let Some(tx) = guard.take() {
+                        let _ = tx.send(Err("OpenRouter OAuth sign-in timed out waiting for browser callback".to_string()));
+                    }
+                }
+                if let Ok(mut guard) = ctrl_shutdown_slot.lock() {
+                    if let Some(tx) = guard.take() {
+                        let _ = tx.send(());
+                    }
+                }
+            }
+        }
+    });
+
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app)
+            .with_graceful_shutdown(async move {
+                let _ = shutdown_rx.await;
+            })
+            .await;
+    });
+
+    Ok(OpenRouterLoopbackStarted {
+        callback_url,
+        waiter: OpenRouterLoopbackWaiter { result_rx },
+        cancel: OpenRouterLoopbackCancel {
+            cancel_tx: Some(cancel_tx),
+        },
+    })
+}
+
 fn extract_server_env_client_key(
     state: &AppState,
     extensions: &Extensions,
@@ -3995,6 +4228,16 @@ const EXECUTABLE_TOOLS: &[ExecutableToolMeta] = &[
         read_only: false,
         requires_confirmation: true,
     },
+    ExecutableToolMeta {
+        name: "toolkit_status",
+        read_only: true,
+        requires_confirmation: false,
+    },
+    ExecutableToolMeta {
+        name: "toolkit_run",
+        read_only: false,
+        requires_confirmation: true,
+    },
 ];
 
 fn lookup_executable_tool(name: &str) -> Option<ExecutableToolMeta> {
@@ -4019,6 +4262,18 @@ pub fn resolve_live_dag_tool(tool: &str) -> Option<&'static str> {
 /// List all supported live local DAG tool names.
 pub fn live_dag_tool_names() -> Vec<&'static str> {
     EXECUTABLE_TOOLS.iter().map(|m| m.name).collect()
+}
+
+/// Returns `true` when executing `tool` as a live local DAG node requires an explicit
+/// human approval gate (matching `AutoReadonly` policy for mutating or confirmation-gated tools).
+pub fn live_dag_tool_requires_confirmation(tool: &str) -> bool {
+    let Some(canonical) = resolve_live_dag_tool(tool) else {
+        return true;
+    };
+    let Some(meta) = lookup_executable_tool(canonical) else {
+        return true;
+    };
+    meta.requires_confirmation || matches!(meta.name, "save_artifact")
 }
 
 /// Resolve an automation or skill tool identifier to its canonical executable
@@ -4936,6 +5191,100 @@ pub async fn execute_scientific_tool(
                 decode_handler_response(resp).await
             }
         }
+        "toolkit_status" => {
+            let toolkit_id = args
+                .get("toolkit_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if !crate::CANONICAL_TOOLKIT_SLUGS.contains(&toolkit_id) {
+                (
+                    StatusCode::BAD_REQUEST,
+                    json!({
+                        "error": format!(
+                            "Unknown toolkit_id '{toolkit_id}'; expected one of the {} canonical toolkit slugs",
+                            crate::CANONICAL_TOOLKIT_SLUGS.len()
+                        )
+                    }),
+                )
+            } else {
+                let subpath = crate::toolkit_status_subpath(toolkit_id);
+                let uri = format!("/api/toolkits/{toolkit_id}/{subpath}");
+                match Box::pin(crate::invoke_local_api_bytes(
+                    state.clone(),
+                    "GET",
+                    &uri,
+                    None,
+                ))
+                .await
+                {
+                    Ok((code, _, raw)) => {
+                        let st = StatusCode::from_u16(code)
+                            .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+                        let val = serde_json::from_slice::<Value>(&raw).unwrap_or_else(|_| {
+                            json!({ "raw": String::from_utf8_lossy(&raw).into_owned() })
+                        });
+                        (st, val)
+                    }
+                    Err(msg) => (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        json!({ "error": msg }),
+                    ),
+                }
+            }
+        }
+        "toolkit_run" => {
+            let toolkit_id = args
+                .get("toolkit_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .unwrap_or("");
+            if !crate::CANONICAL_TOOLKIT_SLUGS.contains(&toolkit_id) {
+                (
+                    StatusCode::BAD_REQUEST,
+                    json!({
+                        "error": format!(
+                            "Unknown toolkit_id '{toolkit_id}'; expected one of the {} canonical toolkit slugs",
+                            crate::CANONICAL_TOOLKIT_SLUGS.len()
+                        )
+                    }),
+                )
+            } else {
+                let payload_opt = match args.get("payload") {
+                    None | Some(Value::Null) => Ok(json!({})),
+                    Some(v) if v.is_object() => Ok(v.clone()),
+                    Some(_) => Err("toolkit_run 'payload' must be a JSON object"),
+                };
+                match payload_opt {
+                    Err(msg) => (StatusCode::BAD_REQUEST, json!({ "error": msg })),
+                    Ok(payload) => {
+                        let uri = format!("/api/toolkits/{toolkit_id}/run");
+                        match Box::pin(crate::invoke_local_api_bytes(
+                            state.clone(),
+                            "POST",
+                            &uri,
+                            Some(payload),
+                        ))
+                        .await
+                        {
+                            Ok((code, _, raw)) => {
+                                let st = StatusCode::from_u16(code)
+                                    .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+                                let val =
+                                    serde_json::from_slice::<Value>(&raw).unwrap_or_else(|_| {
+                                        json!({ "raw": String::from_utf8_lossy(&raw).into_owned() })
+                                    });
+                                (st, val)
+                            }
+                            Err(msg) => (
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                json!({ "error": msg }),
+                            ),
+                        }
+                    }
+                }
+            }
+        }
         _ => (
             StatusCode::BAD_REQUEST,
             json!({ "error": format!("Unsupported tool '{tool}'") }),
@@ -5596,33 +5945,100 @@ pub async fn automations_run_handler(
         }
     }
 
-    // Create tracked task for this automation run.
+    // Create tracked task for this automation run or attach to pre-registered task_id.
     let ts_start = now_ms();
     let started = Instant::now();
     let run_id = state.ai_workspace.alloc_id("run");
-    let task_id = state.ai_workspace.alloc_id("task");
     let total_steps = resolved_steps.len();
 
-    let initial_task = AiTask {
-        id: task_id.clone(),
-        title: format!("Automation: {}", automation.name),
-        status: AiTaskStatus::Running,
-        progress: 10,
-        skill_id: None,
-        automation_id: Some(automation.id.clone()),
-        summary: format!(
+    let (task_id, cancel_flag): (String, Arc<AtomicBool>) = if let Some(existing_id) = req
+        .task_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let existing_flag = state
+            .ai_workspace
+            .inner
+            .cancel_flags
+            .read()
+            .ok()
+            .and_then(|flags| flags.get(existing_id).cloned());
+        let Ok(mut guard) = state.ai_workspace.inner.tasks.write() else {
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "Task store lock poisoned");
+        };
+        let Some(task) = guard.iter_mut().find(|t| t.id == existing_id) else {
+            return json_error(
+                StatusCode::NOT_FOUND,
+                format!("Unknown task_id: {existing_id}"),
+            );
+        };
+        let already_cancelled = existing_flag
+            .as_ref()
+            .is_some_and(|f| f.load(Ordering::SeqCst))
+            || task.status == AiTaskStatus::Cancelled;
+        if already_cancelled {
+            task.status = AiTaskStatus::Cancelled;
+            task.updated_at_ms = ts_start;
+            let cancelled_task = task.clone();
+            return (
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "ok": false,
+                    "automation_id": automation.id,
+                    "cancelled": true,
+                    "task": cancelled_task,
+                    "error": format!("Task '{existing_id}' has been cancelled"),
+                })),
+            )
+                .into_response();
+        }
+        task.status = AiTaskStatus::Running;
+        task.progress = 10;
+        task.automation_id = Some(automation.id.clone());
+        task.summary = format!(
             "Running {} step(s) for automation '{}'",
             total_steps, automation.name
-        ),
-        tool_trace: Vec::new(),
-        created_at_ms: ts_start,
-        updated_at_ms: ts_start,
+        );
+        task.updated_at_ms = ts_start;
+        let flag = existing_flag.unwrap_or_else(|| {
+            let f = Arc::new(AtomicBool::new(false));
+            if let Ok(mut flags) = state.ai_workspace.inner.cancel_flags.write() {
+                flags.insert(existing_id.to_string(), f.clone());
+            }
+            f
+        });
+        (existing_id.to_string(), flag)
+    } else {
+        let new_id = state.ai_workspace.alloc_id("task");
+        let initial_task = AiTask {
+            id: new_id.clone(),
+            title: format!("Automation: {}", automation.name),
+            status: AiTaskStatus::Running,
+            progress: 10,
+            skill_id: None,
+            automation_id: Some(automation.id.clone()),
+            summary: format!(
+                "Running {} step(s) for automation '{}'",
+                total_steps, automation.name
+            ),
+            tool_trace: Vec::new(),
+            created_at_ms: ts_start,
+            updated_at_ms: ts_start,
+        };
+        let flag = Arc::new(AtomicBool::new(false));
+        state
+            .ai_workspace
+            .inner
+            .insert_task(initial_task, flag.clone());
+        (new_id, flag)
     };
-    let cancel_flag = Arc::new(AtomicBool::new(false));
-    state
-        .ai_workspace
-        .inner
-        .insert_task(initial_task, cancel_flag.clone());
+
+    let _disconnect_guard = AgentTaskDisconnectGuard {
+        state: state.clone(),
+        task_id: task_id.clone(),
+        cancel_flag: cancel_flag.clone(),
+    };
 
     let is_cancelled = || -> bool {
         if cancel_flag.load(Ordering::SeqCst) {
@@ -6051,6 +6467,10 @@ pub struct AgentPlanAndRunRequest {
     pub max_steps: Option<usize>,
     #[serde(default)]
     pub task_id: Option<String>,
+    #[serde(default)]
+    pub task_title: Option<String>,
+    #[serde(default)]
+    pub skill_id: Option<String>,
     #[serde(default = "default_true")]
     pub register_artifact: bool,
     #[serde(default)]
@@ -6087,6 +6507,8 @@ impl fmt::Debug for AgentPlanAndRunRequest {
             .field("confirmed_tool", &self.confirmed_tool)
             .field("max_steps", &self.max_steps)
             .field("task_id", &self.task_id)
+            .field("task_title", &self.task_title)
+            .field("skill_id", &self.skill_id)
             .field("register_artifact", &self.register_artifact)
             .field("artifact_name", &self.artifact_name)
             .field("provider", &self.provider)
@@ -7459,12 +7881,25 @@ pub async fn agent_plan_and_run_handler(
     } else {
         let new_id = state.ai_workspace.alloc_id("task");
         let short_goal: String = goal.chars().take(72).collect();
+        let resolved_title = req
+            .task_title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("Agent: {short_goal}"));
+        let resolved_skill_id = req
+            .skill_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
         let initial_task = AiTask {
             id: new_id.clone(),
-            title: format!("Agent: {short_goal}"),
+            title: resolved_title,
             status: AiTaskStatus::Running,
             progress: 10,
-            skill_id: None,
+            skill_id: resolved_skill_id,
             automation_id: None,
             summary: format!("Planning autonomous science workflow ({max_steps} max steps)"),
             tool_trace: Vec::new(),
@@ -9960,7 +10395,90 @@ mod tests {
             validate_openrouter_exchange_url("http://127.0.0.1:18443/api/v1/auth/keys", false)
                 .is_err()
         );
-        assert!(build_loopback_probe_client("cosmic-gas-studio-test").is_ok());
+        assert!(build_loopback_probe_client("halosight-test").is_ok());
+    }
+
+    #[tokio::test]
+    async fn openrouter_oauth_loopback_listener_handles_callback_error_cancel_and_timeout() {
+        let client = reqwest::Client::new();
+
+        // 1. Happy path: ignores unrelated /favicon.ico, captures code + state on /oauth/openrouter/callback
+        let started = start_openrouter_oauth_loopback(Duration::from_secs(10))
+            .await
+            .expect("loopback listener should bind");
+        assert!(started.callback_url.starts_with("http://127.0.0.1:"));
+        assert!(started.callback_url.ends_with("/oauth/openrouter/callback"));
+
+        let favicon_url = started
+            .callback_url
+            .replace("/oauth/openrouter/callback", "/favicon.ico");
+        let fav_resp = client.get(&favicon_url).send().await.unwrap();
+        assert_eq!(fav_resp.status(), StatusCode::NOT_FOUND);
+
+        let cb_resp = client
+            .get(format!(
+                "{}?code=or_code_123&state=csrf_nonce_abc",
+                started.callback_url
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(cb_resp.status(), StatusCode::OK);
+        assert_eq!(
+            cb_resp.headers().get("cache-control").and_then(|v| v.to_str().ok()),
+            Some("no-store")
+        );
+        let html = cb_resp.text().await.unwrap();
+        assert!(html.contains("OpenRouter sign-in received"));
+        assert!(!html.contains("or_code_123"));
+
+        let result = started.waiter.wait().await.unwrap();
+        assert_eq!(result.code.as_deref(), Some("or_code_123"));
+        assert_eq!(result.state.as_deref(), Some("csrf_nonce_abc"));
+        assert_eq!(result.error, None);
+        drop(started.cancel);
+
+        // 2. Error callback path: captures error and error_description without reflecting HTML
+        let started_err = start_openrouter_oauth_loopback(Duration::from_secs(10))
+            .await
+            .expect("loopback listener should bind");
+        let err_resp = client
+            .get(format!(
+                "{}?error=access_denied&error_description=%3Cscript%3Ealert(1)%3C%2Fscript%3E&state=s2",
+                started_err.callback_url
+            ))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(err_resp.status(), StatusCode::OK);
+        let err_html = err_resp.text().await.unwrap();
+        assert!(err_html.contains("OpenRouter sign-in was not completed"));
+        assert!(!err_html.contains("<script>"));
+
+        let err_result = started_err.waiter.wait().await.unwrap();
+        assert_eq!(err_result.error.as_deref(), Some("access_denied"));
+        assert_eq!(
+            err_result.error_description.as_deref(),
+            Some("<script>alert(1)</script>")
+        );
+        assert_eq!(err_result.state.as_deref(), Some("s2"));
+        drop(started_err.cancel);
+
+        // 3. Explicit cancellation path
+        let mut started_cancel = start_openrouter_oauth_loopback(Duration::from_secs(10))
+            .await
+            .expect("loopback listener should bind");
+        started_cancel.cancel.cancel();
+        let cancelled = started_cancel.waiter.wait().await;
+        assert!(cancelled.is_err());
+
+        // 4. Timeout path
+        let started_timeout = start_openrouter_oauth_loopback(Duration::from_millis(25))
+            .await
+            .expect("loopback listener should bind");
+        let timed_out = started_timeout.waiter.wait().await;
+        assert!(timed_out.is_err());
+        drop(started_timeout.cancel);
     }
 
 
@@ -11344,6 +11862,151 @@ mod tests {
         let history = auto["run_history"].as_array().unwrap();
         assert_eq!(history.len(), MAX_AUTOMATION_RUN_HISTORY);
         assert_eq!(history.last().unwrap()["run_id"], last_run_id);
+    }
+
+    #[tokio::test]
+    async fn automations_run_supports_pre_registered_task_id_and_cancellation() {
+        let app = test_app_with_workspace(AiWorkspaceState::new(temp_skills_dir("auto-task-cancel")));
+
+        let save = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/automations")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "id": "auto-cancel-probe",
+                            "name": "Cancel Probe",
+                            "trigger": "manual_pipeline",
+                            "enabled": true,
+                            "require_confirmation": false,
+                            "steps": [{ "kind": "tool", "target": "list_artifacts", "args": {} }]
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(save.status(), StatusCode::CREATED);
+
+        // 1. Pre-registered task_id that gets cancelled aborts automation before step execution.
+        let t1_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/tasks")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "title": "Automation: Cancel Probe" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(t1_res.status(), StatusCode::CREATED);
+        let t1_id = read_json(t1_res).await["task"]["id"].as_str().unwrap().to_string();
+
+        let cancel_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri(format!("/api/ai/tasks/{t1_id}/cancel"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(cancel_res.status(), StatusCode::OK);
+
+        let run_cancelled = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/automations/auto-cancel-probe/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "tool_policy": "auto_readonly", "task_id": t1_id }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(run_cancelled.status(), StatusCode::CONFLICT);
+        let run_cancelled_body = read_json(run_cancelled).await;
+        assert_eq!(run_cancelled_body["cancelled"], true);
+
+        // 2. Active pre-registered task_id runs and completes to 100%.
+        let t2_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/tasks")
+                    .header("content-type", "application/json")
+                    .body(Body::from(json!({ "title": "Automation: Cancel Probe" }).to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let t2_id = read_json(t2_res).await["task"]["id"].as_str().unwrap().to_string();
+
+        let run_ok = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/automations/auto-cancel-probe/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({ "tool_policy": "auto_readonly", "task_id": t2_id }).to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(run_ok.status(), StatusCode::OK);
+        let run_ok_body = read_json(run_ok).await;
+        assert_eq!(run_ok_body["task"]["id"], t2_id);
+        assert_eq!(run_ok_body["task"]["status"], "completed");
+        assert_eq!(run_ok_body["task"]["progress"], 100);
+    }
+
+    #[tokio::test]
+    async fn agent_plan_and_run_records_custom_task_title_and_skill_id() {
+        let app = test_app_with_workspace(AiWorkspaceState::new(temp_skills_dir("agent-skill-meta")));
+        load_demo_snapshot(&app).await;
+        let resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/agent/plan-and-run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "goal": "Query IllustrisTNG SALSA spectra catalog and export citations",
+                            "tool_policy": "auto_readonly",
+                            "max_steps": 2,
+                            "task_title": "Skill: TNG SALSA Compare",
+                            "skill_id": "tng-salsa-compare"
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = read_json(resp).await;
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["task"]["title"], "Skill: TNG SALSA Compare");
+        assert_eq!(body["task"]["skill_id"], "tng-salsa-compare");
+        assert_eq!(body["task"]["status"], "completed");
+        assert_eq!(body["task"]["progress"], 100);
     }
 
     #[tokio::test]
@@ -13490,7 +14153,7 @@ mod tests {
                 .unwrap();
             assert_eq!(resp.status(), StatusCode::OK, "read-only tool {ro_tool} failed");
         }
-        for gated_tool in ["envs_action", "labs_run", "labs_job_cancel"] {
+        for gated_tool in ["envs_action", "labs_run", "labs_job_cancel", "toolkit_run"] {
             let resp = app
                 .clone()
                 .oneshot(
@@ -13512,5 +14175,158 @@ mod tests {
                 "mutating tool {gated_tool} must require confirmation"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn cycle2_parity_ai_tools_exposes_all_46_toolkits_and_all_7_env_groups() {
+        let app = test_app_with_workspace(AiWorkspaceState::new(temp_skills_dir("cycle2-parity")));
+
+        // 1. GET /api/ai/tools lists toolkit_status, toolkit_run (all 46 slugs) and all 7 env groups
+        let manifest_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/api/ai/tools")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(manifest_resp.status(), StatusCode::OK);
+        let manifest = read_json(manifest_resp).await;
+        let tools = manifest["tools"].as_array().expect("tools array");
+
+        let find_tool = |name: &str| {
+            tools
+                .iter()
+                .find(|t| t["name"].as_str() == Some(name))
+                .unwrap_or_else(|| panic!("missing tool {name} in /api/ai/tools"))
+        };
+
+        for env_tool in ["envs_status", "envs_action"] {
+            let desc = find_tool(env_tool)["description"].as_str().unwrap_or("");
+            for group in ["cgm", "sed", "dyn", "jax", "ppxf", "radex", "cigale"] {
+                assert!(
+                    desc.contains(group),
+                    "{env_tool} description must mention bundled env group '{group}': {desc}"
+                );
+            }
+        }
+        let group_prop_desc = find_tool("envs_action")["input_schema"]["properties"]["group"]
+            ["description"]
+            .as_str()
+            .unwrap_or("");
+        for group in ["cgm", "sed", "dyn", "jax", "ppxf", "radex", "cigale"] {
+            assert!(
+                group_prop_desc.contains(group),
+                "envs_action group property must mention '{group}': {group_prop_desc}"
+            );
+        }
+
+        for tk_tool in ["toolkit_status", "toolkit_run"] {
+            let spec = find_tool(tk_tool);
+            assert_eq!(spec["executable"], true);
+            let enum_vals: Vec<&str> = spec["input_schema"]["properties"]["toolkit_id"]["enum"]
+                .as_array()
+                .expect("toolkit_id enum array")
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+            assert_eq!(enum_vals.len(), crate::CANONICAL_TOOLKIT_SLUGS.len());
+            assert_eq!(enum_vals, crate::CANONICAL_TOOLKIT_SLUGS);
+            assert_eq!(resolve_live_dag_tool(tk_tool), Some(tk_tool));
+        }
+
+        // 2. toolkit_status executes across /status, /bridge, and /engines subpaths
+        for slug in ["cloudy", "prospector", "skirt"] {
+            let resp = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/ai/execute")
+                        .header("content-type", "application/json")
+                        .body(Body::from(
+                            json!({
+                                "tool": "toolkit_status",
+                                "arguments": { "toolkit_id": slug }
+                            })
+                            .to_string(),
+                        ))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "toolkit_status failed for {slug}");
+            let body = read_json(resp).await;
+            assert_eq!(body["ok"], true);
+        }
+
+        // 3. toolkit_status rejects unknown toolkit_id with 400
+        let bad_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/execute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "tool": "toolkit_status",
+                            "arguments": { "toolkit_id": "nonexistent_slug" }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        // 4. toolkit_run succeeds when confirmed=true and rejects non-object payload
+        let run_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/execute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "tool": "toolkit_run",
+                            "confirmed": true,
+                            "arguments": { "toolkit_id": "cloudy", "payload": {} }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(run_resp.status(), StatusCode::OK);
+        let run_body = read_json(run_resp).await;
+        assert_eq!(run_body["ok"], true);
+
+        let bad_payload_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ai/execute")
+                    .header("content-type", "application/json")
+                    .body(Body::from(
+                        json!({
+                            "tool": "toolkit_run",
+                            "confirmed": true,
+                            "arguments": { "toolkit_id": "cloudy", "payload": [1, 2, 3] }
+                        })
+                        .to_string(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_payload_resp.status(), StatusCode::BAD_REQUEST);
     }
 }

@@ -18,6 +18,7 @@ export type UpstreamSedEngineId =
 
 export type UpstreamSedSamplerId = 'auto' | 'emcee' | 'dynesty' | 'nautilus' | 'builtin_affine_mcmc';
 export type UpstreamSedDataKind = 'photometry' | 'spectrum_1d';
+export type UpstreamSedGratingId = 'prism' | 'g140m' | 'g235m' | 'g395m';
 
 export interface UpstreamSedPackageStatus {
   name: string;
@@ -77,6 +78,7 @@ export interface UpstreamSedRunRequest {
   seed: number;
   sfh_model?: string;
   dust_law?: string;
+  grating?: UpstreamSedGratingId;
   ssp_file?: string;
   force_analytical_preview?: boolean;
 }
@@ -509,6 +511,10 @@ export class UpstreamSedWorkbenchModal {
     return this.isOpen;
   }
 
+  public isModalOpen(): boolean {
+    return this.isOpen;
+  }
+
   public open(options?: { skipAutoRun?: boolean }): void {
     if (this.isOpen) return;
     this.isOpen = true;
@@ -573,12 +579,12 @@ export class UpstreamSedWorkbenchModal {
     this.renderBody();
   }
 
-  public close(): void {
+  public close(opts?: { silent?: boolean }): void {
     if (!this.isOpen) return;
     this.isOpen = false;
     this.abortPendingRequests();
     this.teardownResizeObservers();
-    this.focusTrap.deactivate();
+    this.focusTrap.deactivate({ restoreFocus: !opts?.silent });
     this.el.style.display = 'none';
     this.el.setAttribute('aria-hidden', 'true');
   }
@@ -830,6 +836,8 @@ export class UpstreamSedWorkbenchModal {
     const res = this.result;
     const zQuantile = res?.posterior_summary.find((q) => q.name === 'z');
     const zDecimals = zQuantile ? posteriorQuantileDecimals(zQuantile) : 3;
+    const fmtNullable = (v: number | null | undefined, digits: number, suffix = ''): string =>
+      v !== null && v !== undefined && Number.isFinite(v) ? `${v.toFixed(digits)}${suffix}` : 'n/a';
     const kpiHtml = res
       ? `<div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(135px,1fr));gap:10px;margin-bottom:14px;">
           <div class="used-kpi" style="padding:10px 12px;border-radius:10px;background:var(--bg-elevated,#1a2232);border:1px solid var(--border-subtle,rgba(148,163,184,0.2));">
@@ -838,15 +846,15 @@ export class UpstreamSedWorkbenchModal {
           </div>
           ${res.best_fit.log_mstar === null ? '' : `          <div class="used-kpi" style="padding:10px 12px;border-radius:10px;background:var(--bg-elevated,#1a2232);border:1px solid var(--border-subtle,rgba(148,163,184,0.2));">
             <div style="font-size:11px;color:var(--text-secondary,#94a3b8);">Stellar Mass</div>
-            <div style="font-size:18px;font-weight:700;font-family:${UI_MONO};">${res.best_fit.log_mstar!.toFixed(2)} dex</div>
+            <div style="font-size:18px;font-weight:700;font-family:${UI_MONO};">${fmtNullable(res.best_fit.log_mstar, 2, ' dex')}</div>
           </div>
           <div class="used-kpi" style="padding:10px 12px;border-radius:10px;background:var(--bg-elevated,#1a2232);border:1px solid var(--border-subtle,rgba(148,163,184,0.2));">
             <div style="font-size:11px;color:var(--text-secondary,#94a3b8);">Dust Attenuation</div>
-            <div style="font-size:18px;font-weight:700;font-family:${UI_MONO};">${res.best_fit.av_mag!.toFixed(2)} mag</div>
+            <div style="font-size:18px;font-weight:700;font-family:${UI_MONO};">${fmtNullable(res.best_fit.av_mag, 2, ' mag')}</div>
           </div>
           <div class="used-kpi" style="padding:10px 12px;border-radius:10px;background:var(--bg-elevated,#1a2232);border:1px solid var(--border-subtle,rgba(148,163,184,0.2));">
             <div style="font-size:11px;color:var(--text-secondary,#94a3b8);">SFR / UV Mag</div>
-            <div style="font-size:16px;font-weight:700;font-family:${UI_MONO};">${res.best_fit.sfr_msun_yr!.toFixed(1)} | ${res.best_fit.m_uv!.toFixed(1)}</div>
+            <div style="font-size:16px;font-weight:700;font-family:${UI_MONO};">${fmtNullable(res.best_fit.sfr_msun_yr, 1)} | ${fmtNullable(res.best_fit.m_uv, 1)}</div>
           </div>`}
           <div class="used-kpi" style="padding:10px 12px;border-radius:10px;background:var(--bg-elevated,#1a2232);border:1px solid var(--border-subtle,rgba(148,163,184,0.2));">
             <div style="font-size:11px;color:var(--text-secondary,#94a3b8);">Fit Quality χ²/dof</div>
@@ -905,6 +913,8 @@ export class UpstreamSedWorkbenchModal {
             <div style="display:flex;gap:6px;margin-bottom:8px;">
               <input id="used-file-path-input" type="text" value="${escapeHtml(this.filePathInputValue)}" placeholder="/path/to/jades_phot.csv or x1d.fits" aria-label="Local photometry or JWST 1D FITS path" style="flex:1;padding:6px 8px;border-radius:8px;border:1px solid var(--border-subtle,rgba(148,163,184,0.28));background:var(--bg-elevated,#0f1522);color:var(--text-primary,#eef2fa);font-family:${UI_MONO};font-size:11.5px;" />
               <button type="button" id="used-load-file-btn" data-tooltip="Load path-confined local FITS, CSV, or TSV photometry or 1D spectrum" style="padding:6px 10px;border-radius:8px;border:1px solid var(--accent,#38bdf8);background:rgba(56,189,248,0.16);color:var(--text-primary,#eef2fa);font-size:12px;font-weight:600;cursor:pointer;">${this.loadingFile ? 'Loading...' : 'Load'}</button>
+              <label for="used-upload-file" data-tooltip="Upload CSV, TSV, or DAT photometry or 1D spectrum from your computer" style="padding:6px 10px;border-radius:8px;border:1px solid rgba(56,189,248,0.4);background:rgba(14,165,233,0.16);color:#bae6fd;font-size:12px;font-weight:600;cursor:pointer;display:inline-flex;align-items:center;">Upload</label>
+              <input id="used-upload-file" type="file" accept=".csv,.tsv,.txt,.dat" style="display:none;" />
             </div>
             <div style="display:flex;flex-wrap:wrap;gap:6px;margin-bottom:6px;">
               <button type="button" class="used-preset-btn" data-preset="jades_z7" data-tooltip="Load JWST JADES z=7.3 NIRCam + MIRI photometry preset" style="padding:4px 8px;border-radius:7px;border:1px solid var(--border-subtle,rgba(148,163,184,0.25));background:var(--bg-elevated,#1a2232);color:var(--text-primary,#eef2fa);font-size:11px;cursor:pointer;">JADES z=7.3 Phot</button>
@@ -934,6 +944,14 @@ export class UpstreamSedWorkbenchModal {
                   <option value="Salim" ${this.req.dust_law === 'Salim' ? 'selected' : ''}>Salim</option>
                   <option value="Cardelli" ${this.req.dust_law === 'Cardelli' ? 'selected' : ''}>Cardelli</option>
                   <option value="CF00" ${this.req.dust_law === 'CF00' ? 'selected' : ''}>Charlot-Fall</option>
+                </select>
+              </label>
+              <label style="font-size:11px;color:var(--text-secondary,#94a3b8);display:flex;flex-direction:column;gap:3px;grid-column:1 / -1;">NIRSpec Grating (msaexp 1D)
+                <select id="used-grating-select" data-tooltip="JWST NIRSpec disperser passed to upstream msaexp spectrum.fit_redshift" style="padding:5px 7px;border-radius:8px;border:1px solid var(--border-subtle,rgba(148,163,184,0.28));background:var(--bg-elevated,#1a2232);color:var(--text-primary,#eef2fa);font-size:11.5px;">
+                  <option value="prism" ${(this.req.grating ?? 'prism') === 'prism' ? 'selected' : ''}>PRISM/CLEAR</option>
+                  <option value="g140m" ${this.req.grating === 'g140m' ? 'selected' : ''}>G140M</option>
+                  <option value="g235m" ${this.req.grating === 'g235m' ? 'selected' : ''}>G235M</option>
+                  <option value="g395m" ${this.req.grating === 'g395m' ? 'selected' : ''}>G395M</option>
                 </select>
               </label>
             </div>
@@ -972,7 +990,7 @@ export class UpstreamSedWorkbenchModal {
                 <span style="font-size:12.5px;font-weight:600;">Best-Fit SED &amp; Normalized Residuals</span>
                 <span style="font-size:11px;color:var(--text-secondary,#94a3b8);font-family:${UI_MONO};">${res ? `${res.n_points} pts | ${res.sampler_used}` : 'Ready'}</span>
               </div>
-              <canvas id="used-sed-canvas" style="width:100%;height:310px;display:block;"></canvas>
+              <canvas role="img" id="used-sed-canvas" style="width:100%;height:310px;display:block;" aria-label="Upstream Sed Workbench used SED plot"></canvas>
             </div>
 
             <div style="background:var(--bg-elevated,#161d2b);border:1px solid var(--border-subtle,rgba(148,163,184,0.2));border-radius:12px;padding:12px;display:flex;flex-direction:column;gap:6px;">
@@ -980,7 +998,7 @@ export class UpstreamSedWorkbenchModal {
                 <span style="font-size:12.5px;font-weight:600;">2D Posterior Corner Marginals</span>
                 <span style="font-size:11px;color:var(--text-secondary,#94a3b8);font-family:${UI_MONO};">${res ? (res.log_evidence === null ? 'χ² grid' : `${res.n_samples} draws | ln Z = ${res.log_evidence.toFixed(1)}`) : ''}</span>
               </div>
-              <canvas id="used-corner-canvas" style="width:100%;height:310px;display:block;"></canvas>
+              <canvas role="img" id="used-corner-canvas" style="width:100%;height:310px;display:block;" aria-label="Upstream Sed Workbench used corner posterior plot"></canvas>
             </div>
           </div>
 
@@ -1029,6 +1047,38 @@ export class UpstreamSedWorkbenchModal {
     this.drawCornerCanvas();
   }
 
+  private parseUploadedTable(text: string): PhotometryPoint[] {
+    const out: PhotometryPoint[] = [];
+    const lines = text.split(/\r?\n/);
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line || line.startsWith('#')) continue;
+      const cols = line.split(/[,\t\s]+/).filter(Boolean);
+      if (cols.length < 2) continue;
+      const c0 = Number(cols[0]);
+      const c1 = Number(cols[1]);
+      if (Number.isFinite(c0) && Number.isFinite(c1) && c0 > 0) {
+        const err = cols.length >= 3 && Number.isFinite(Number(cols[2])) && Number(cols[2]) > 0
+          ? Number(cols[2])
+          : Math.max(Math.abs(c1) * 0.1, 1e-4);
+        const label = cols.length >= 4 ? cols[3] : `pt_${out.length + 1}`;
+        out.push({ label, wave_um: c0, flux_ujy: c1, err_ujy: err });
+      } else if (cols.length >= 3) {
+        // Handle label, wave_um, flux_ujy[, err_ujy]
+        const w = Number(cols[1]);
+        const f = Number(cols[2]);
+        if (Number.isFinite(w) && Number.isFinite(f) && w > 0) {
+          const err = cols.length >= 4 && Number.isFinite(Number(cols[3])) && Number(cols[3]) > 0
+            ? Number(cols[3])
+            : Math.max(Math.abs(f) * 0.1, 1e-4);
+          out.push({ label: cols[0], wave_um: w, flux_ujy: f, err_ujy: err });
+        }
+      }
+      if (out.length >= 4096) break;
+    }
+    return out;
+  }
+
   private bindEvents(card: HTMLDivElement): void {
     card.querySelector('#used-close-btn')?.addEventListener('click', () => this.close());
     card.querySelector('#used-popout-btn')?.addEventListener('click', () => {
@@ -1062,6 +1112,24 @@ export class UpstreamSedWorkbenchModal {
     card.querySelector('#used-load-file-btn')?.addEventListener('click', () => {
       this.filePathInputValue = pathInput?.value ?? this.filePathInputValue;
       void this.loadLocalPhotometry(this.filePathInputValue);
+    });
+    const uploadInp = card.querySelector('#used-upload-file') as HTMLInputElement | null;
+    uploadInp?.addEventListener('change', () => {
+      const file = uploadInp.files?.[0];
+      if (!file) return;
+      void file.text().then((text) => {
+        const parsed = this.parseUploadedTable(text);
+        if (parsed.length < 2) {
+          this.errorMessage = `Uploaded file '${file.name}' must contain at least 2 valid (wave_um, flux_ujy[, err_ujy]) rows.`;
+          this.renderBody();
+          return;
+        }
+        this.errorMessage = null;
+        this.req.points = parsed;
+        this.req.data_kind = parsed.length >= 25 ? 'spectrum_1d' : 'photometry';
+        this.loadedFileNote = `Uploaded ${file.name} (${parsed.length} ${this.req.data_kind === 'spectrum_1d' ? 'channels' : 'bands'})`;
+        this.renderBody();
+      });
     });
 
     card.querySelectorAll<HTMLButtonElement>('.used-preset-btn').forEach((btn) => {
@@ -1107,6 +1175,10 @@ export class UpstreamSedWorkbenchModal {
     const dustSel = card.querySelector('#used-dust-select') as HTMLSelectElement | null;
     dustSel?.addEventListener('change', () => {
       this.req.dust_law = dustSel.value;
+    });
+    const gratingSel = card.querySelector('#used-grating-select') as HTMLSelectElement | null;
+    gratingSel?.addEventListener('change', () => {
+      this.req.grating = gratingSel.value as UpstreamSedGratingId;
     });
     const sspInp = card.querySelector('#used-ssp-file-input') as HTMLInputElement | null;
     sspInp?.addEventListener('input', () => {

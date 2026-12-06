@@ -1316,7 +1316,11 @@ fn populate_amr_text_inspect(
                     continue;
                 };
                 let key = k.trim().to_ascii_lowercase();
-                let val_str = v.split_whitespace().next().unwrap_or("");
+                let val_str = v
+                    .split_whitespace()
+                    .next()
+                    .unwrap_or("")
+                    .replace(['D', 'd'], "e");
                 match key.as_str() {
                     "aexp" => aexp = val_str.parse::<f64>().ok().filter(|x| x.is_finite() && *x > 0.0),
                     "h0" => {
@@ -1534,6 +1538,15 @@ fn inspect_simulation_blocking(
     raw_path: &str,
     cache_root: &std::path::Path,
 ) -> Result<SimulationInspectResponse, String> {
+    let roots = crate::security::allowed_data_roots(Some(cache_root), true);
+    inspect_simulation_blocking_with_roots(raw_path, cache_root, &roots)
+}
+
+fn inspect_simulation_blocking_with_roots(
+    raw_path: &str,
+    cache_root: &std::path::Path,
+    allowed_roots: &[PathBuf],
+) -> Result<SimulationInspectResponse, String> {
     let t0 = Instant::now();
     let trimmed = raw_path.trim();
     if trimmed.is_empty() {
@@ -1541,12 +1554,12 @@ fn inspect_simulation_blocking(
     }
     let path = match crate::tng_api::resolve_logical_tng_cutout_path(cache_root, trimmed) {
         Some(p) => p,
-        None => {
-            let roots = crate::security::allowed_data_roots(Some(cache_root), true);
-            crate::security::validate_confined_local_path(trimmed, &roots, true)?
-        }
+        None => crate::security::validate_confined_local_path(trimmed, allowed_roots, true)?,
     };
     let mut manifest = inspect_path_fast(&path).map_err(|e| e.to_string())?;
+    if manifest.format == FileFormat::AmrYt {
+        crate::security::confine_amr_targets(&path, allowed_roots)?;
+    }
 
     let mut hubble: Option<f64> = None;
     let mut is_cutout = false;
@@ -1745,7 +1758,7 @@ fn inspect_simulation_blocking(
                     schema_refs.extend(bh_prefixed.iter().map(String::as_str));
                     let group_refs: Vec<&str> = top_groups.iter().map(String::as_str).collect();
                     let attr_refs: Vec<&str> = header_attrs.iter().map(String::as_str).collect();
-                    let provenance_refs: Vec<&str> = ["cutout_source", "simulation_name"]
+                    let provenance_refs: Vec<&str> = ["cutout_source", "simulation_name", "code_name"]
                         .into_iter()
                         .filter_map(|k| bridge_json.get(k).and_then(|v| v.as_str()))
                         .filter(|s| !s.is_empty())
@@ -1799,8 +1812,8 @@ fn inspect_simulation_blocking(
                 }
             }
         }
-        FileFormat::Npz | FileFormat::Npy => {
-            if let Ok(bridge_json) = run_bridge_inspect(&path, true) {
+        FileFormat::Npz | FileFormat::Npy => match run_bridge_inspect(&path, true) {
+            Ok(bridge_json) => {
                 arrays = bridge_json.get("arrays").cloned();
                 if let Some(arr) = bridge_json.get("gas_fields").and_then(|v| v.as_array()) {
                     gas_fields = arr
@@ -1813,8 +1826,67 @@ fn inspect_simulation_blocking(
                     part_counts.insert("PartType0".to_string(), gas);
                 }
             }
+            Err(err) => {
+                warnings.push(format!("NPZ/NPY header inspection failed: {err}"));
+            }
+        },
+        FileFormat::CgsSnap => {
+            match cgs_core::GasSnapshot::inspect_cgs1_header(&manifest.shards[0]) {
+                Ok(hdr) => {
+                    hubble = hdr.cosmology.map(|c| c.h0_kms_mpc / 100.0);
+                    part_counts.insert("PartType0".to_string(), hdr.num_cells);
+                    if hdr.num_stars > 0 {
+                        part_counts.insert("PartType4".to_string(), hdr.num_stars);
+                        star_fields = vec![
+                            "x_kpc".into(),
+                            "y_kpc".into(),
+                            "z_kpc".into(),
+                            "hsml_kpc".into(),
+                            "lum_g".into(),
+                            "lum_r".into(),
+                            "lum_i".into(),
+                        ];
+                        if hdr.version >= 3
+                            && (hdr.flags & cgs_core::snapshot::CGS1_FLAG_STAR_KINEMATICS != 0)
+                        {
+                            star_fields.extend([
+                                "vx_kms".into(),
+                                "vy_kms".into(),
+                                "vz_kms".into(),
+                                "mass_msun".into(),
+                                "age_gyr".into(),
+                                "metallicity_zsun".into(),
+                            ]);
+                        }
+                    }
+                    if hdr.num_bh > 0 {
+                        part_counts.insert("PartType5".to_string(), hdr.num_bh);
+                        bh_fields = vec![
+                            "x_kpc".into(),
+                            "y_kpc".into(),
+                            "z_kpc".into(),
+                            "vx_kms".into(),
+                            "vy_kms".into(),
+                            "vz_kms".into(),
+                            "mass_msun".into(),
+                            "mdot_msun_yr".into(),
+                            "cum_egy_therm".into(),
+                            "cum_egy_kin".into(),
+                            "eddington_ratio".into(),
+                        ];
+                    }
+                    gas_fields = manifest
+                        .fields
+                        .iter()
+                        .flat_map(|f| f.source_path.split(',').map(|s| s.trim().to_string()))
+                        .collect();
+                }
+                Err(err) => {
+                    warnings.push(format!("CGS1 header inspection failed: {err}"));
+                }
+            }
         }
-        FileFormat::CgsSnap | FileFormat::Unknown => {}
+        FileFormat::Unknown => {}
     }
 
     manifest.inspect_ms = t0.elapsed().as_secs_f64() * 1000.0;
@@ -1873,6 +1945,17 @@ fn open_simulation_blocking(
     target: String,
     subvolume: SubvolumeFilter,
     bbox: Option<[f64; 6]>,
+) -> Result<SimulationOpenResponse, String> {
+    let roots = crate::security::allowed_data_roots(Some(state.cache.root()), true);
+    open_simulation_blocking_with_roots(state, target, subvolume, bbox, &roots)
+}
+
+fn open_simulation_blocking_with_roots(
+    state: &AppState,
+    target: String,
+    subvolume: SubvolumeFilter,
+    bbox: Option<[f64; 6]>,
+    allowed_roots: &[PathBuf],
 ) -> Result<SimulationOpenResponse, String> {
     let clean = target.trim().to_string();
     if clean.is_empty() {
@@ -1934,12 +2017,12 @@ fn open_simulation_blocking(
     //     otherwise confining local paths to allowed data roots and rejecting traversal/leading '-')
     let path = match crate::tng_api::resolve_logical_tng_cutout_path(state.cache.root(), &clean) {
         Some(p) => p,
-        None => {
-            let roots = crate::security::allowed_data_roots(Some(state.cache.root()), true);
-            crate::security::validate_confined_local_path(&clean, &roots, true)?
-        }
+        None => crate::security::validate_confined_local_path(&clean, allowed_roots, true)?,
     };
     let shard_set = resolve_snapshot_shards(&path).map_err(|e| e.to_string())?;
+    if shard_set.format == FileFormat::AmrYt {
+        crate::security::confine_amr_targets(&path, allowed_roots)?;
+    }
     // Checked here, not only in load_hdf5_subvolume, because the bbox path goes to the bridge.
     if let Some(reason) = shard_set.incomplete_reason() {
         return Err(reason);
@@ -3162,6 +3245,95 @@ if "--inspect-daemon" in sys.argv:
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn test_ramses_inspect_fortran_d_exponents_and_inner_symlink_confinement() {
+        let base = crate::test_temp::unique_test_dir("cgs-ramses-inspect-d");
+        let _ = std::fs::remove_dir_all(&base);
+        let allowed = base.join("allowed");
+        let outside = base.join("outside");
+        let out_dir = allowed.join("output_00080");
+        let cache_dir = allowed.join("cache");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let allowed_c = std::fs::canonicalize(&allowed).unwrap();
+        let roots = vec![allowed_c.clone()];
+
+        let info_path = out_dir.join("info_00080.txt");
+        let unit_l_cm = 100.0 * cgs_core::universal_import::KPC_CM;
+        let unit_l_d = format!("{unit_l_cm:.15e}").replace('e', "D");
+        std::fs::write(
+            &info_path,
+            format!(
+                "ncpu        =            1\n\
+                 ndim        =            3\n\
+                 levelmin    =            6\n\
+                 levelmax    =           12\n\
+                 boxlen      =  1.000000000000000D+00\n\
+                 time        =  1.500000000000000d+01\n\
+                 aexp        =  5.000000000000000D-01\n\
+                 H0          =  7.000000000000000d+01\n\
+                 unit_l      =  {unit_l_d}\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(out_dir.join("amr_00080.out00001"), b"dummy").unwrap();
+        std::fs::write(out_dir.join("hydro_00080.out00001"), b"dummy").unwrap();
+
+        let resp = inspect_simulation_blocking_with_roots(
+            out_dir.to_str().unwrap(),
+            &cache_dir,
+            &roots,
+        )
+        .expect("Fortran D/d exponents must parse in populate_amr_text_inspect");
+        assert!((resp.manifest.redshift.unwrap() - 1.0).abs() < 1e-6);
+        assert!((resp.hubble.unwrap() - 0.7).abs() < 1e-6);
+        assert!((resp.manifest.box_size_kpc.unwrap() - 100.0).abs() < 1e-3);
+        assert!((resp.time_code.unwrap() - 15.0).abs() < 1e-6);
+
+        // Symlinked hydro_file_descriptor.txt escaping allowed_roots must be rejected before reading.
+        std::fs::write(outside.join("secret_desc.txt"), "variable # 1: secret_col\n").unwrap();
+        std::os::unix::fs::symlink(
+            outside.join("secret_desc.txt"),
+            out_dir.join("hydro_file_descriptor.txt"),
+        )
+        .unwrap();
+        let err_inspect = inspect_simulation_blocking_with_roots(
+            out_dir.to_str().unwrap(),
+            &cache_dir,
+            &roots,
+        )
+        .unwrap_err();
+        assert!(err_inspect.contains("outside allowed data roots"), "{err_inspect}");
+
+        let state = AppState::new(allowed_c.join("ui"), cache_dir.clone());
+        let err_open = open_simulation_blocking_with_roots(
+            &state,
+            out_dir.to_string_lossy().into_owned(),
+            SubvolumeFilter::default(),
+            None,
+            &roots,
+        )
+        .unwrap_err();
+        assert!(err_open.contains("outside allowed data roots"), "{err_open}");
+
+        // Symlinked info_00080.txt pointing outside allowed_roots must also be rejected.
+        std::fs::remove_file(out_dir.join("hydro_file_descriptor.txt")).unwrap();
+        std::fs::remove_file(&info_path).unwrap();
+        std::fs::write(outside.join("outside_info.txt"), "ncpu = 1\n").unwrap();
+        std::os::unix::fs::symlink(outside.join("outside_info.txt"), &info_path).unwrap();
+        let err_info = inspect_simulation_blocking_with_roots(
+            out_dir.to_str().unwrap(),
+            &cache_dir,
+            &roots,
+        )
+        .unwrap_err();
+        assert!(err_info.contains("outside allowed data roots"), "{err_info}");
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[test]
     fn test_map_sim_code_label_and_field_alias_table_for_gizmo_and_starforge() {
         assert_eq!(
@@ -3278,6 +3450,173 @@ with h5py.File(sf_path, "w") as f:
         let sf_resp = inspect_simulation_blocking(sf_path.to_str().unwrap(), &tmp_dir)
             .expect("inspect STARFORGE hdf5");
         assert_eq!(sf_resp.manifest.sim_code, SimCodeKind::GizmoStarforge);
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_api_simulation_inspect_and_open_cgs1_npz_and_npy() {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use http_body_util::BodyExt;
+        use std::io::Write as _;
+        use tower::ServiceExt;
+
+        let tmp_dir = crate::test_temp::unique_test_dir("cgs-sim-cgs1-npz-npy");
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let state = AppState::new("nonexistent-ui-dir", tmp_dir.clone());
+        let app = crate::build_router(state.clone());
+
+        let mut snap = cgs_core::GasSnapshot::load_preset("demo-cgm", Some(16)).unwrap();
+        let n = snap.len();
+        snap.meta.format = cgs_core::snapshot::SimFormat::ArepoTng;
+        snap.meta.redshift = 0.5;
+        snap.meta.box_size_kpc = 300.0;
+        snap.meta.cosmology =
+            cgs_core::cosmology::FlatLcdmCosmology::from_header(0.6774, 0.3089, 0.6911);
+        snap.ne_cm3 = vec![0.01; n];
+        snap.sfr_msun_yr = vec![0.2; n];
+        snap.black_holes = Some(cgs_core::snapshot::BlackHoleParticles {
+            x_kpc: vec![0.0],
+            y_kpc: vec![0.0],
+            z_kpc: vec![0.0],
+            vx_kms: vec![0.0],
+            vy_kms: vec![0.0],
+            vz_kms: vec![0.0],
+            mass_msun: vec![1e7],
+            mdot_msun_yr: vec![0.01],
+            cum_egy_therm: vec![1.0],
+            cum_egy_kin: vec![0.5],
+            eddington_ratio: vec![0.02],
+        });
+
+        let cgs_path = tmp_dir.join("halo.cgs-snap");
+        std::fs::write(&cgs_path, snap.to_cgs1_bytes().unwrap()).unwrap();
+
+        let post_api = |uri: &'static str, body: serde_json::Value| {
+            let app = app.clone();
+            async move {
+                let resp = app
+                    .oneshot(
+                        Request::builder()
+                            .method("POST")
+                            .uri(uri)
+                            .header("content-type", "application/json")
+                            .body(Body::from(body.to_string()))
+                            .unwrap(),
+                    )
+                    .await
+                    .unwrap();
+                let st = resp.status();
+                let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+                let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                (st, json)
+            }
+        };
+
+        // 1. /api/simulation/inspect on .cgs-snap reads CGS1 header, counts, cosmology, and fields
+        let (st, cgs_insp) = post_api(
+            "/api/simulation/inspect",
+            serde_json::json!({ "path": cgs_path.to_string_lossy() }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{cgs_insp}");
+        assert_eq!(cgs_insp["sim_code"].as_str(), Some("ArepoTng"));
+        assert_eq!(cgs_insp["part_types"]["gas"].as_u64(), Some(n as u64));
+        assert!(cgs_insp["part_types"]["stars"].as_u64().unwrap_or(0) > 0);
+        assert_eq!(cgs_insp["part_types"]["bh"].as_u64(), Some(1));
+        assert_eq!(cgs_insp["redshift"].as_f64(), Some(0.5));
+        assert_eq!(cgs_insp["box_size_kpc"].as_f64(), Some(300.0));
+        assert!((cgs_insp["hubble"].as_f64().unwrap() - 0.6774).abs() < 1e-6);
+        let cgs_gas_fields: Vec<&str> = cgs_insp["gas_fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(cgs_gas_fields.contains(&"ne_cm3"));
+        assert!(cgs_gas_fields.contains(&"sfr_msun_yr"));
+
+        // 2. Build .npz & .npy fixtures and test inspect + open
+        let make_npy_f32 = |vals: &[f32]| -> Vec<u8> {
+            let mut hdr = format!(
+                "{{'descr': '<f4', 'fortran_order': False, 'shape': ({},), }}",
+                vals.len()
+            );
+            while !(10 + hdr.len() + 1).is_multiple_of(16) {
+                hdr.push(' ');
+            }
+            hdr.push('\n');
+            let mut out = Vec::with_capacity(10 + hdr.len() + vals.len() * 4);
+            out.extend_from_slice(b"\x93NUMPY\x01\x00");
+            out.extend_from_slice(&(hdr.len() as u16).to_le_bytes());
+            out.extend_from_slice(hdr.as_bytes());
+            for v in vals {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            out
+        };
+
+        let npz_path = tmp_dir.join("halo.npz");
+        {
+            let f = std::fs::File::create(&npz_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            for (name, data) in [
+                ("x_kpc.npy", make_npy_f32(&snap.x_kpc)),
+                ("y_kpc.npy", make_npy_f32(&snap.y_kpc)),
+                ("z_kpc.npy", make_npy_f32(&snap.z_kpc)),
+                ("nh_cm3.npy", make_npy_f32(&snap.nh_cm3)),
+                ("temp_k.npy", make_npy_f32(&snap.temp_k)),
+            ] {
+                zw.start_file(name, opts).unwrap();
+                zw.write_all(&data).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        let npy_path = tmp_dir.join("density.npy");
+        std::fs::write(&npy_path, make_npy_f32(&snap.nh_cm3)).unwrap();
+
+        let (st, npz_insp) = post_api(
+            "/api/simulation/inspect",
+            serde_json::json!({ "path": npz_path.to_string_lossy() }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{npz_insp}");
+        assert_eq!(npz_insp["format"].as_str(), Some("Npz"));
+        assert_eq!(npz_insp["sim_code"].as_str(), Some("NumpyNpz"));
+
+        let (st, npz_open) = post_api(
+            "/api/simulation/open",
+            serde_json::json!({ "path": npz_path.to_string_lossy() }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{npz_open}");
+        assert_eq!(npz_open["format"].as_str(), Some("npz"));
+        assert_eq!(npz_open["meta"]["num_cells"].as_u64(), Some(n as u64));
+
+        let (st, npy_insp) = post_api(
+            "/api/simulation/inspect",
+            serde_json::json!({ "path": npy_path.to_string_lossy() }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{npy_insp}");
+        assert_eq!(npy_insp["format"].as_str(), Some("Npy"));
+
+        let (st, npy_open) = post_api(
+            "/api/simulation/open",
+            serde_json::json!({ "path": npy_path.to_string_lossy() }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{npy_open}");
+        assert!(
+            npy_open["error"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Standalone .npy"),
+            "{npy_open}"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
     }

@@ -1,6 +1,6 @@
 import '../styles/palette-card-shell.css';
 import '../styles/command-palette.css';
-import { toServerAssetUrl } from '../api/coreClient';
+import { isTauriRuntime, toServerAssetUrl } from '../api/coreClient';
 import {
   CATALOG_OBJECTS,
   EMISSION_LINES_12,
@@ -2288,7 +2288,11 @@ export class CommandPalette {
         if (this.extraActions.onOpenDocs) {
           this.extraActions.onOpenDocs();
         } else {
-          window.open(toServerAssetUrl('/docs/'), '_blank', 'noopener,noreferrer');
+          window.open(
+            toServerAssetUrl(isTauriRuntime() ? '/docs/?desktop=1' : '/docs/'),
+            '_blank',
+            'noopener,noreferrer',
+          );
         }
       },
     );
@@ -2445,7 +2449,7 @@ export class CommandPalette {
     this.resultsEl.innerHTML = '';
     if (this.filtered.length === 0) {
       this.input.removeAttribute('aria-activedescendant');
-      this.resultsEl.innerHTML = `<div class="palette-empty">No results</div>`;
+      this.resultsEl.innerHTML = `<div role="presentation" class="palette-empty">No results</div>`;
       return;
     }
 
@@ -2456,6 +2460,7 @@ export class CommandPalette {
         lastGroup = item.group;
         const header = document.createElement('div');
         header.className = 'palette-group-title';
+        header.setAttribute('role', 'presentation');
         header.textContent = item.group;
         frag.appendChild(header);
       }

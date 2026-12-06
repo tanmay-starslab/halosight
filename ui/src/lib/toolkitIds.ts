@@ -7,7 +7,7 @@
 export const BUILTIN_TOOLKIT_IDS: readonly string[] = [
   'prospector',
   'cloudy',
-  'trident',
+  'trident-yt',
   'galfit',
   'voigtfit',
   'vpfit',
@@ -60,10 +60,10 @@ export const TOOLKIT_ID_ALIASES: Record<string, string> = {
   'prospector-toolkit': 'prospector',
   'cloudy-toolkit': 'cloudy',
   'cloudy-studio': 'cloudy',
-  'trident-toolkit': 'trident',
-  'trident-yt': 'trident',
-  tridentyt: 'trident',
-  'trident-yt-toolkit': 'trident',
+  trident: 'trident-yt',
+  'trident-toolkit': 'trident-yt',
+  tridentyt: 'trident-yt',
+  'trident-yt-toolkit': 'trident-yt',
   'galfit-toolkit': 'galfit',
   statmorph: 'galfit',
   'galfit-statmorph': 'galfit',
@@ -201,6 +201,13 @@ export function registerKnownToolkitId(id: string): void {
 
 export function unregisterKnownToolkitId(id: string): void {
   knownToolkitIds.delete(id);
+}
+
+export function resetKnownToolkitIds(): void {
+  knownToolkitIds.clear();
+  for (const id of BUILTIN_TOOLKIT_IDS) {
+    knownToolkitIds.add(id);
+  }
 }
 
 export function normalizeToolkitId(raw: string | null | undefined): string | null {

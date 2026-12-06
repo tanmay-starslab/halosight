@@ -566,7 +566,7 @@ function clamp(v: number, lo: number, hi: number): number {
   return Math.max(lo, Math.min(hi, v));
 }
 
-function sanitizeLoadedState(raw: unknown): RenderStudioState {
+export function sanitizeLoadedState(raw: unknown): RenderStudioState {
   const base = createDefaultRenderStudioState();
   if (!raw || typeof raw !== 'object') return base;
   const obj = raw as Record<string, unknown>;
@@ -616,7 +616,7 @@ function sanitizeLoadedState(raw: unknown): RenderStudioState {
     if (typeof c.autoOrbit === 'boolean') base.camera.autoOrbit = c.autoOrbit;
     base.camera.orbitSpeed = clamp(Number(c.orbitSpeed ?? base.camera.orbitSpeed), 0, 45);
     if (typeof c.orbitReverse === 'boolean') base.camera.orbitReverse = c.orbitReverse;
-    base.camera.fov = clamp(Number(c.fov ?? base.camera.fov), 20, 90);
+    base.camera.fov = clamp(Number(c.fov ?? base.camera.fov), 15, 90);
     if (c.projection === 'persp' || c.projection === 'ortho') base.camera.projection = c.projection;
     if (typeof c.bookmark === 'string' && CAMERA_BOOKMARKS.some((b) => b.id === c.bookmark)) {
       base.camera.bookmark = c.bookmark as StudioCameraBookmark;
@@ -1026,7 +1026,7 @@ function ensureRenderStudioStyles(): void {
   margin: 0;
   accent-color: var(--gold);
   cursor: pointer;
-  height: 18px;
+  height: 24px;
 }
 .cgs-rs-val {
   font-family: var(--font-mono);
@@ -1045,8 +1045,8 @@ function ensureRenderStudioStyles(): void {
 .cgs-rs-switch {
   appearance: none;
   position: relative;
-  width: 34px;
-  height: 19px;
+  width: 36px;
+  height: 24px;
   border-radius: 999px;
   border: 1px solid rgba(255, 255, 255, 0.22);
   background: rgba(255, 255, 255, 0.12);
@@ -1057,10 +1057,10 @@ function ensureRenderStudioStyles(): void {
 .cgs-rs-switch::after {
   content: '';
   position: absolute;
-  top: 2px;
-  left: 2px;
-  width: 13px;
-  height: 13px;
+  top: 3px;
+  left: 3px;
+  width: 16px;
+  height: 16px;
   border-radius: 50%;
   background: #f4f4f5;
   transition: transform 140ms ease;
@@ -1070,7 +1070,7 @@ function ensureRenderStudioStyles(): void {
   border-color: #e5bc66;
 }
 .cgs-rs-switch[aria-checked="true"]::after {
-  transform: translateX(15px);
+  transform: translateX(12px);
   background: #ffffff;
 }
 [data-theme="light"] .cgs-rs-switch {
@@ -1506,29 +1506,45 @@ function ensureRenderStudioStyles(): void {
 .cgs-rs-tf-handle {
   position: absolute;
   top: 50%;
-  width: 14px;
+  width: 24px;
   height: 28px;
   padding: 0;
   margin: 0;
   transform: translate(-50%, -50%);
   border-radius: 6px;
-  border: 1.5px solid var(--cgs-accent, #7db2f0);
-  background: rgba(18, 22, 30, 0.92);
-  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
+  border: none;
+  background: transparent;
+  box-shadow: none;
   cursor: grab;
   touch-action: none;
   z-index: 2;
 }
+.cgs-rs-tf-handle::before {
+  content: '';
+  position: absolute;
+  left: 5px;
+  top: 0;
+  width: 14px;
+  height: 28px;
+  box-sizing: border-box;
+  border-radius: 6px;
+  border: 1.5px solid var(--cgs-accent, #7db2f0);
+  background: rgba(18, 22, 30, 0.92);
+  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.45);
+}
 .cgs-rs-tf-handle:active,
 .cgs-rs-tf-handle.is-dragging {
   cursor: grabbing;
+}
+.cgs-rs-tf-handle:active::before,
+.cgs-rs-tf-handle.is-dragging::before {
   background: var(--cgs-accent, #7db2f0);
 }
 .cgs-rs-tf-handle:focus-visible {
   outline: 2px solid var(--cgs-accent, #7db2f0);
   outline-offset: 2px;
 }
-:root[data-theme="light"] .cgs-rs-tf-handle {
+:root[data-theme="light"] .cgs-rs-tf-handle::before {
   background: rgba(255, 255, 255, 0.96);
   box-shadow: 0 2px 6px rgba(15, 23, 42, 0.2);
 }
@@ -1775,6 +1791,8 @@ export class RenderStudioPanel {
   private keyStatusEl!: HTMLElement;
   private movieBusy = false;
   private movieCancel = false;
+  private movieAbort: AbortController | null = null;
+  private disposed = false;
   private tfHistCanvas: HTMLCanvasElement | null = null;
   private tfHistBandEl: HTMLElement | null = null;
   private tfMinHandleEl: HTMLButtonElement | null = null;
@@ -2124,6 +2142,10 @@ export class RenderStudioPanel {
   }
 
   dispose(): void {
+    this.disposed = true;
+    this.movieCancel = true;
+    this.movieAbort?.abort();
+    this.movieAbort = null;
     this.el.remove();
   }
 
@@ -3271,6 +3293,11 @@ export class RenderStudioPanel {
 
   private async addCameraKey(): Promise<void> {
     const res = this.host.requestViewer ? await this.host.requestViewer('cgs:camera-pose') : null;
+    const rawPose = res?.pose as { projection?: unknown } | undefined;
+    if (rawPose && rawPose.projection === 'ortho') {
+      this.keyStatusEl.textContent = 'Switch the 3D view to perspective before adding camera path keys';
+      return;
+    }
     const pose = parseCameraPose(res?.pose);
     if (!pose) {
       this.keyStatusEl.textContent = 'The 3D view is not ready';
@@ -3802,6 +3829,7 @@ export class RenderStudioPanel {
   private async renderMovie(btn: HTMLButtonElement, status: HTMLElement, w: number, h: number, fps: number): Promise<void> {
     if (this.movieBusy) {
       this.movieCancel = true;
+      this.movieAbort?.abort();
       return;
     }
     const viewer = this.host.requestViewer?.bind(this.host);
@@ -3816,64 +3844,89 @@ export class RenderStudioPanel {
     }
     this.movieBusy = true;
     this.movieCancel = false;
+    const abort = new AbortController();
+    this.movieAbort = abort;
     btn.textContent = 'Cancel';
-    const n = frameCount(keys, fps);
+    const safeFps = Number.isFinite(fps) && fps > 0 ? fps : 30;
+    const n = frameCount(keys, safeFps);
     const dropped = new Set<string>();
     const job = `movie-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    let jobUploaded = false;
+    let apiBase = '';
     const errorOf = async (res: Response) => {
       const body = (await res.json().catch(() => null)) as { error?: string } | null;
       return body?.error || `HTTP ${res.status}`;
+    };
+    const cleanupServerJob = async () => {
+      if (!jobUploaded) return;
+      jobUploaded = false;
+      await fetch(`${apiBase}/api/movie/job?job=${job}`, { method: 'DELETE' }).catch(() => {});
     };
     try {
       const [{ API_BASE }, { triggerBlobDownload }] = await Promise.all([
         import('../api/coreClient'),
         import('../lib/exportUtils'),
       ]);
+      apiBase = API_BASE;
       for (let i = 0; i < n; i++) {
         if (this.movieCancel) throw new Error('cancelled');
-        const r = await viewer('cgs:movie-frame', { pose: poseAtFrame(keys, fps, i), width: w, height: h }, 120000);
+        const r = await viewer('cgs:movie-frame', { pose: poseAtFrame(keys, safeFps, i), width: w, height: h }, 120000);
+        if (this.movieCancel) throw new Error('cancelled');
         if (!r) throw new Error('the 3D view did not answer');
         if (typeof r.error === 'string') throw new Error(r.error);
         if (!(r.png instanceof ArrayBuffer)) throw new Error('no frame data');
         if (Array.isArray(r.dropped)) for (const L of r.dropped) dropped.add(String(L));
+        jobUploaded = true;
         const res = await fetch(`${API_BASE}/api/movie/frame?job=${job}&index=${i}`, {
           method: 'POST',
           headers: { 'Content-Type': 'image/png' },
+          signal: abort.signal,
           body: r.png,
         });
         if (!res.ok) throw new Error(await errorOf(res));
         status.textContent = `Frame ${i + 1} of ${n}`;
       }
+      if (this.movieCancel) throw new Error('cancelled');
       status.textContent = 'Encoding';
       const fin = await fetch(`${API_BASE}/api/movie/finish`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ job, fps }),
+        signal: abort.signal,
+        body: JSON.stringify({ job, fps: safeFps }),
       });
       if (!fin.ok) throw new Error(await errorOf(fin));
       const out = (await fin.json()) as { dir: string; frames: number; ffmpeg: boolean; mp4: boolean; error?: string | null };
       if (out.frames !== n) throw new Error(`the server holds ${out.frames} of ${n} frames`);
       const budget = dropped.size ? `; GPU budget skipped ${[...dropped].join(', ')}` : '';
       if (out.mp4) {
-        const mp4 = await fetch(`${API_BASE}/api/movie/mp4?job=${job}`);
+        const mp4 = await fetch(`${API_BASE}/api/movie/mp4?job=${job}`, { signal: abort.signal });
         if (!mp4.ok) throw new Error(await errorOf(mp4));
         triggerBlobDownload(await mp4.blob(), `halosight-${job}.mp4`, 5000);
-        status.textContent = `Saved MP4, ${out.frames} PNG frames in ${out.dir}${budget}`;
+        await cleanupServerJob();
+        status.textContent = `Saved MP4, ${out.frames} frames${budget}`;
       } else if (!out.ffmpeg) {
         status.textContent = `${out.frames} PNG frames in ${out.dir} (no ffmpeg for MP4)${budget}`;
       } else {
         status.textContent = `${out.frames} PNG frames in ${out.dir}; ffmpeg failed: ${out.error ?? 'unknown'}${budget}`;
       }
     } catch (err) {
-      status.textContent = `Movie stopped: ${err instanceof Error ? err.message : String(err)}`;
+      await cleanupServerJob();
+      const msg = this.movieCancel && err instanceof Error && err.name === 'AbortError'
+        ? 'cancelled'
+        : (err instanceof Error ? err.message : String(err));
+      status.textContent = `Movie stopped: ${msg}`;
     } finally {
-      await viewer('cgs:movie-end', {}, 5000);
+      if (this.movieAbort === abort) {
+        this.movieAbort = null;
+      }
+      await viewer('cgs:movie-end', {}, 5000).catch(() => {});
       this.movieBusy = false;
       btn.textContent = 'Render Movie';
     }
   }
 
   private async exportOfflineHtml(btn: HTMLButtonElement, status: HTMLElement): Promise<void> {
+    if (this.disposed) return;
     if (!this.host.requestExportCube) {
       status.textContent = 'Not available in this view';
       return;
@@ -3883,18 +3936,26 @@ export class RenderStudioPanel {
     try {
       const [{ parseExportCube, buildOfflineVolumeHtml, offlineVolumeFilename }, { triggerBlobDownload }] =
         await Promise.all([import('../lib/offlineVolumeHtml'), import('../lib/exportUtils')]);
-      const cube = parseExportCube(await this.host.requestExportCube());
+      if (this.disposed) return;
+      const rawCube = await this.host.requestExportCube();
+      if (this.disposed) return;
+      const cube = parseExportCube(rawCube);
       if (typeof cube === 'string') {
         status.textContent = cube;
         return;
       }
       const name = offlineVolumeFilename(cube);
-      triggerBlobDownload(new Blob([buildOfflineVolumeHtml(cube)], { type: 'text/html;charset=utf-8' }), name, 5000);
+      const html = buildOfflineVolumeHtml(cube);
+      if (this.disposed) return;
+      triggerBlobDownload(new Blob([html], { type: 'text/html;charset=utf-8' }), name, 5000);
       status.textContent = `Saved ${name}`;
     } catch (err) {
+      if (this.disposed) return;
       status.textContent = `Export failed: ${err instanceof Error ? err.message : String(err)}`;
     } finally {
-      btn.disabled = false;
+      if (!this.disposed) {
+        btn.disabled = false;
+      }
     }
   }
 

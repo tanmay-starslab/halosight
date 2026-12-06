@@ -15,6 +15,7 @@
 import {
   AI_PROVIDER_DEFAULTS,
   type AiProviderId,
+  type EffectiveAiKeyStorageMode,
   type StudioSettings,
 } from '../state/settingsStore';
 import type { DetectedAiProviders } from './aiAuth';
@@ -100,13 +101,14 @@ export interface DetectedCliStatusItem {
 
 export interface OAuthSignInStatus {
   connected: boolean;
-  storageMode: 'session' | 'memory' | 'none';
+  storageMode: EffectiveAiKeyStorageMode;
   label: string;
 }
 
 export interface AiAuthDiscoveryContext {
   activeProvider: AiProviderId;
   hasOpenRouterSessionKey: boolean;
+  openRouterStorageMode?: EffectiveAiKeyStorageMode;
   sessionStorageOptIn: boolean;
   hasActiveProviderKey?: boolean;
   useServerEnv?: boolean;
@@ -171,37 +173,54 @@ export function buildAiAuthDiscoverySummary(
 
   const oauthStorageMode: OAuthSignInStatus['storageMode'] = !ctx.hasOpenRouterSessionKey
     ? 'none'
-    : ctx.sessionStorageOptIn
-      ? 'session'
-      : 'memory';
+    : ctx.openRouterStorageMode && ctx.openRouterStorageMode !== 'none'
+      ? ctx.openRouterStorageMode
+      : ctx.sessionStorageOptIn
+        ? 'session'
+        : 'memory';
+
+  const oauthLabel =
+    oauthStorageMode === 'none'
+      ? 'Not Signed In'
+      : oauthStorageMode === 'device'
+        ? 'Saved Key (Device)'
+        : oauthStorageMode === 'session'
+          ? 'OAuth / Session Key (Tab)'
+          : 'OAuth / Session Key (Memory)';
 
   const oauthStatus: OAuthSignInStatus = {
     connected: ctx.hasOpenRouterSessionKey,
     storageMode: oauthStorageMode,
-    label: !ctx.hasOpenRouterSessionKey
-      ? 'Not Signed In'
-      : ctx.sessionStorageOptIn
-        ? 'OAuth / Session Key (Tab)'
-        : 'OAuth / Session Key (Memory)',
+    label: oauthLabel,
   };
 
   const candidates: DetectedProviderCandidate[] = [];
 
-  // 1. OpenRouter OAuth / Session Sign-In
+  // 1. OpenRouter OAuth / Session / Device Sign-In
   if (ctx.hasOpenRouterSessionKey) {
+    const statusLabel =
+      oauthStorageMode === 'device'
+        ? 'Device Ready'
+        : oauthStorageMode === 'session'
+          ? 'Session Ready'
+          : 'Memory Ready';
+    const detail =
+      oauthStorageMode === 'device'
+        ? 'Active OpenRouter credential remembered on this device (localStorage)'
+        : oauthStorageMode === 'session'
+          ? 'Active OpenRouter OAuth/session credential stored in tab sessionStorage'
+          : 'Active OpenRouter OAuth/session credential held in memory only';
     candidates.push({
       id: 'oauth-openrouter',
       providerId: 'openrouter',
       label: 'OpenRouter Sign-In',
-      statusLabel: ctx.sessionStorageOptIn ? 'Session Ready' : 'Memory Ready',
+      statusLabel,
       sourceKind: 'oauth_session',
       ready: true,
       oneClickSelectable: true,
       recommendedModel: AI_PROVIDER_DEFAULTS.openrouter.modelId,
       recommendedBaseUrl: AI_PROVIDER_DEFAULTS.openrouter.baseUrl,
-      detail: ctx.sessionStorageOptIn
-        ? 'Active OpenRouter OAuth/session credential stored in tab sessionStorage'
-        : 'Active OpenRouter OAuth/session credential held in memory only',
+      detail,
       isActive: ctx.activeProvider === 'openrouter' && !ctx.useServerEnv,
     });
   }
@@ -420,9 +439,10 @@ export function renderDetectedAuthSummaryHtml(summary: AiAuthDiscoverySummary): 
       ? `${summary.readyCount} Ready`
       : 'Manual Setup';
 
-  const rowsHtml =
+  const listSectionHtml =
     summary.candidates.length > 0
-      ? summary.candidates
+      ? `<div class="settings-auth-discovery-list" role="list" aria-label="Ready zero-friction AI providers">
+        ${summary.candidates
           .map((cand) => {
             const statusPillClass = cand.ready ? 'is-on' : 'is-off';
             const actionHtml =
@@ -447,7 +467,8 @@ export function renderDetectedAuthSummaryHtml(summary: AiAuthDiscoverySummary): 
               </div>
             `;
           })
-          .join('')
+          .join('')}
+      </div>`
       : `<div class="settings-auth-discovery-empty">${escapeHtml(summary.subline)}</div>`;
 
   return `
@@ -460,9 +481,7 @@ export function renderDetectedAuthSummaryHtml(summary: AiAuthDiscoverySummary): 
         <span class="settings-auth-discovery-oauth" data-slot="ai-oauth-status-label">OAuth: ${escapeHtml(summary.oauthStatus.label)}</span>
       </div>
       <div class="settings-auth-discovery-headline">${escapeHtml(summary.headline)}</div>
-      <div class="settings-auth-discovery-list" role="list" aria-label="Ready zero-friction AI providers">
-        ${rowsHtml}
-      </div>
+      ${listSectionHtml}
     </div>
   `;
 }

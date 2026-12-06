@@ -18,6 +18,7 @@ Contract:
 from __future__ import annotations
 
 import argparse
+import contextlib
 import csv
 import importlib
 import importlib.metadata
@@ -74,7 +75,8 @@ def probe_package(import_name: str, dist_name: str) -> dict[str, Any]:
         return {"name": import_name, "installed": installed, "version": version}
 
     try:
-        mod = importlib.import_module(import_name)
+        with contextlib.redirect_stdout(sys.stderr):
+            mod = importlib.import_module(import_name)
         installed = True
         if version is None:
             v = getattr(mod, "__version__", None)
@@ -101,6 +103,19 @@ def _safe_float(val: Any, default: float) -> float:
         return f if math.isfinite(f) else default
     except Exception:
         return default
+
+
+def _sanitize_json(obj: Any) -> Any:
+    """Recursively replace non-finite floats so strict JSON serialization always succeeds."""
+    if isinstance(obj, bool):
+        return obj
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _sanitize_json(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json(v) for v in obj]
+    return obj
 
 
 def _safe_int(val: Any, default: int, lo: int, hi: int) -> int:
@@ -343,6 +358,27 @@ def _load_uploaded_table(file_path: str, max_rows: int = 2048) -> tuple[list[str
     return _read_tabular_rows(file_path, max_rows=max_rows)
 
 
+def _cartesian_to_cylindrical_ic(
+    xk: float, yk: float, vxk: float, vyk: float
+) -> tuple[float, float, float, float]:
+    """Convert Galactocentric Cartesian (x, y, vx, vy) to cylindrical (R, phi_deg, vR, vT).
+
+    Preserves transverse velocity on the R=0 polar axis by aligning azimuth with (vx, vy).
+    """
+    r_raw = math.hypot(xk, yk)
+    if r_raw <= 1e-6:
+        rk = 1e-4
+        phi_deg = math.degrees(math.atan2(vyk, vxk)) if (vxk != 0.0 or vyk != 0.0) else 0.0
+        vr_kms = math.hypot(vxk, vyk)
+        vt_kms = 0.0
+    else:
+        rk = r_raw
+        phi_deg = math.degrees(math.atan2(yk, xk))
+        vr_kms = (xk * vxk + yk * vyk) / r_raw
+        vt_kms = (xk * vyk - yk * vxk) / r_raw
+    return rk, phi_deg, vr_kms, vt_kms
+
+
 def _run_galpy(params: dict[str, Any], file_path: str | None) -> dict[str, Any]:
     import numpy as np  # type: ignore
     from galpy.orbit import Orbit  # type: ignore
@@ -352,8 +388,12 @@ def _run_galpy(params: dict[str, Any], file_path: str | None) -> dict[str, Any]:
     vo = _safe_float(params.get("vo_kms"), 220.0)
     t_max_gyr = max(0.05, min(10.0, _safe_float(params.get("t_max_gyr"), 1.0)))
     n_steps = _safe_int(params.get("n_steps"), 256, 32, 2000)
-    include_bar = bool(params.get("include_bar", False))
-    bar_omega = _safe_float(params.get("bar_omega_kms_kpc"), 41.0)
+    pot_cfg = params.get("potential") if isinstance(params.get("potential"), dict) else {}
+    include_bar = bool(pot_cfg.get("include_bar", params.get("include_bar", False)))
+    bar_omega = _safe_float(
+        pot_cfg.get("bar_pattern_speed_kms_kpc", params.get("bar_omega_kms_kpc")),
+        41.0,
+    )
 
     ic = params.get("ic") if isinstance(params.get("ic"), dict) else {}
     r_kpc = _safe_float(ic.get("r_kpc", params.get("r_kpc")), 8.2)
@@ -368,11 +408,7 @@ def _run_galpy(params: dict[str, Any], file_path: str | None) -> dict[str, Any]:
         yk = _safe_float(ic.get("y_kpc"), 0.0)
         vxk = _safe_float(ic.get("vx_kms"), 0.0)
         vyk = _safe_float(ic.get("vy_kms"), 232.24)
-        rk = max(0.1, math.hypot(xk, yk))
-        r_kpc = rk
-        phi_deg = math.degrees(math.atan2(yk, xk))
-        vr_kms = (xk * vxk + yk * vyk) / rk
-        vt_kms = (xk * vyk - yk * vxk) / rk
+        r_kpc, phi_deg, vr_kms, vt_kms = _cartesian_to_cylindrical_ic(xk, yk, vxk, vyk)
 
     uploaded_orbits = 0
     source = "parameters"
@@ -392,7 +428,7 @@ def _run_galpy(params: dict[str, Any], file_path: str | None) -> dict[str, Any]:
             c_vy = _find_col(cols, ["vy_kms", "vy"])
 
             if c_r:
-                r_kpc = max(0.1, _safe_float(row0.get(c_r), r_kpc))
+                r_kpc = max(1e-4, _safe_float(row0.get(c_r), r_kpc))
                 if c_vr:
                     vr_kms = _safe_float(row0.get(c_vr), vr_kms)
                 if c_vt:
@@ -404,11 +440,7 @@ def _run_galpy(params: dict[str, Any], file_path: str | None) -> dict[str, Any]:
                 yk = _safe_float(row0.get(c_y), 0.0)
                 vxk = _safe_float(row0.get(c_vx), 0.0) if c_vx else 0.0
                 vyk = _safe_float(row0.get(c_vy), 220.0) if c_vy else 220.0
-                rk = max(0.1, math.hypot(xk, yk))
-                r_kpc = rk
-                phi_deg = math.degrees(math.atan2(yk, xk))
-                vr_kms = (xk * vxk + yk * vyk) / rk
-                vt_kms = (xk * vyk - yk * vxk) / rk
+                r_kpc, phi_deg, vr_kms, vt_kms = _cartesian_to_cylindrical_ic(xk, yk, vxk, vyk)
             if c_z:
                 z_kpc = _safe_float(row0.get(c_z), z_kpc)
             if c_vz:
@@ -417,12 +449,76 @@ def _run_galpy(params: dict[str, Any], file_path: str | None) -> dict[str, Any]:
             source = "uploaded_table"
 
     pot: Any = MWPotential2014
+    axi_pot: Any = MWPotential2014
     pot_label = "MWPotential2014"
-    if include_bar:
+    if pot_cfg:
+        try:
+            import astropy.units as u  # type: ignore
+            from galpy.potential import (  # type: ignore
+                HernquistPotential,
+                MiyamotoNagaiPotential,
+                NFWPotential,
+                SoftenedNeedleBarPotential,
+                TriaxialNFWPotential,
+            )
+
+            bulge_m = max(0.0, _safe_float(pot_cfg.get("bulge_mass_1e10"), 0.5)) * 1.0e10 * u.Msun
+            bulge_a = max(0.05, _safe_float(pot_cfg.get("bulge_a_kpc"), 0.6)) * u.kpc
+            disk_m = max(0.0, _safe_float(pot_cfg.get("disk_mass_1e10"), 6.8)) * 1.0e10 * u.Msun
+            disk_a = max(0.1, _safe_float(pot_cfg.get("disk_a_kpc"), 3.0)) * u.kpc
+            disk_b = max(0.02, _safe_float(pot_cfg.get("disk_b_kpc"), 0.28)) * u.kpc
+            halo_m = max(0.0, _safe_float(pot_cfg.get("halo_mass_1e10"), 44.14)) * 1.0e10 * u.Msun
+            halo_rs = max(1.0, _safe_float(pot_cfg.get("halo_rs_kpc"), 16.0)) * u.kpc
+            halo_qy = _safe_float(pot_cfg.get("halo_qy"), 1.0)
+            halo_qz = _safe_float(pot_cfg.get("halo_qz"), 1.0)
+
+            bulge_pot = HernquistPotential(amp=2.0 * bulge_m, a=bulge_a, ro=ro, vo=vo)
+            disk_pot = MiyamotoNagaiPotential(amp=disk_m, a=disk_a, b=disk_b, ro=ro, vo=vo)
+            axi_pot = [bulge_pot, disk_pot, NFWPotential(amp=halo_m, a=halo_rs, ro=ro, vo=vo)]
+            if abs(halo_qy - 1.0) > 1e-6 or abs(halo_qz - 1.0) > 1e-6:
+                halo_pot = TriaxialNFWPotential(
+                    amp=halo_m, a=halo_rs, b=halo_qy, c=halo_qz, ro=ro, vo=vo
+                )
+                pot_label = f"CustomMW+TriaxialNFW(qy={halo_qy:.2f},qz={halo_qz:.2f})"
+            else:
+                halo_pot = axi_pot[2]
+                pot_label = "CustomMWPotential"
+            pot = [bulge_pot, disk_pot, halo_pot]
+            if include_bar:
+                bar_m = max(0.0, _safe_float(pot_cfg.get("bar_mass_1e10"), 1.0)) * 1.0e10 * u.Msun
+                bar_a = max(0.2, _safe_float(pot_cfg.get("bar_a_kpc"), 3.5)) * u.kpc
+                bar_b = max(0.1, _safe_float(pot_cfg.get("bar_b_kpc"), 1.0)) * u.kpc
+                bar_c = max(0.05, _safe_float(pot_cfg.get("bar_c_kpc"), 0.4)) * u.kpc
+                bar_pa = _safe_float(pot_cfg.get("bar_angle_deg"), 25.0) * u.deg
+                pot.append(
+                    SoftenedNeedleBarPotential(
+                        amp=bar_m,
+                        a=bar_a,
+                        b=bar_b,
+                        c=bar_c,
+                        omegab=bar_omega * (u.km / u.s / u.kpc),
+                        pa=bar_pa,
+                        ro=ro,
+                        vo=vo,
+                    )
+                )
+                pot_label = f"{pot_label}+SoftenedNeedleBar({bar_omega:.1f} km/s/kpc)"
+        except Exception:
+            pot = MWPotential2014
+            axi_pot = MWPotential2014
+            pot_label = "MWPotential2014"
+            if include_bar:
+                omegab_nat = bar_omega / (vo / ro)
+                pot = [*MWPotential2014, DehnenBarPotential(omegab=omegab_nat)]
+                pot_label = f"MWPotential2014+DehnenBar({bar_omega:.1f} km/s/kpc)"
+    elif include_bar:
         # Bar pattern speed in galpy natural units: omegab = bar_omega / (vo / ro)
         omegab_nat = bar_omega / (vo / ro)
         pot = [*MWPotential2014, DehnenBarPotential(omegab=omegab_nat)]
         pot_label = f"MWPotential2014+DehnenBar({bar_omega:.1f} km/s/kpc)"
+
+    integrator_req = str(params.get("integrator", "leapfrog")).strip().lower()
+    galpy_method = "rk4_c" if integrator_req == "rk4" else "leapfrog"
 
     o = Orbit(
         [r_kpc / ro, vr_kms / vo, vt_kms / vo, z_kpc / ro, vz_kms / vo, math.radians(phi_deg)],
@@ -432,7 +528,7 @@ def _run_galpy(params: dict[str, Any], file_path: str | None) -> dict[str, Any]:
     # 1 Gyr in galpy natural time units (ro / vo)
     t_unit_gyr = (ro * 3.08567758e16) / (vo * 3.15576e16)
     ts = np.linspace(0.0, t_max_gyr / t_unit_gyr, n_steps)
-    o.integrate(ts, pot)
+    o.integrate(ts, pot, method=galpy_method)
 
     r_arr = np.asarray(o.R(ts, use_physical=True), dtype=float)
     z_arr = np.asarray(o.z(ts, use_physical=True), dtype=float)
@@ -444,9 +540,8 @@ def _run_galpy(params: dict[str, Any], file_path: str | None) -> dict[str, Any]:
     ecc = (r_apo - r_peri) / (r_apo + r_peri) if (r_apo + r_peri) > 0 else 0.0
     energy = float(o.E(pot=pot, use_physical=True))
     lz = float(o.Lz(use_physical=True))
-    vc_r0 = float(vcirc(MWPotential2014, r_kpc / ro, ro=ro, vo=vo, use_physical=True))
+    vc_r0 = float(vcirc(axi_pot, r_kpc / ro, ro=ro, vo=vo, use_physical=True))
 
-    gala_probe = probe_package("gala", "gala")
     sample_idx = np.linspace(0, n_steps - 1, min(32, n_steps), dtype=int)
     orbit_samples = [
         {
@@ -459,10 +554,18 @@ def _run_galpy(params: dict[str, Any], file_path: str | None) -> dict[str, Any]:
         for i in sample_idx
     ]
     return {
-        "engine": "galpy+gala" if gala_probe["installed"] else "galpy",
+        "engine": "galpy",
         "potential": pot_label,
         "input_source": source,
         "uploaded_rows": uploaded_orbits,
+        "initial_cylindrical": {
+            "r_kpc": round(r_kpc, 5),
+            "phi_deg": round(phi_deg, 5),
+            "vr_kms": round(vr_kms, 5),
+            "vt_kms": round(vt_kms, 5),
+            "z_kpc": round(z_kpc, 5),
+            "vz_kms": round(vz_kms, 5),
+        },
         "r_peri_kpc": round(r_peri, 4),
         "r_apo_kpc": round(r_apo, 4),
         "z_max_kpc": round(z_max, 4),
@@ -481,6 +584,9 @@ def _run_pyneb(params: dict[str, Any], file_path: str | None) -> dict[str, Any]:
     s2_ratio = _safe_float(params.get("s2_6731_6716"), 0.85)
     n2_ratio = _safe_float(params.get("ratio_n2_5755_6584"), 0.015)
     o2_ratio = _safe_float(params.get("ratio_o2_3729_3726"), 1.0)
+    ar4_ratio = _safe_float(
+        params.get("ratio_ar4_4711_4740", params.get("ar4_4711_4740")), 1.15
+    )
     temp_diag_id = str(params.get("primary_temp_diag") or "oiii4363_5007")
     dens_diag_id = str(params.get("primary_density_diag") or "sii6716_6731")
     source = "parameters"
@@ -496,6 +602,9 @@ def _run_pyneb(params: dict[str, Any], file_path: str | None) -> dict[str, Any]:
             c_s2_inv = _find_col(cols, ["s2_6716_6731", "sii_6716_6731"])
             c_n2 = _find_col(cols, ["n2_5755_6584", "nii_5755_6584", "ratio_n2_5755_6584"])
             c_o2 = _find_col(cols, ["o2_3729_3726", "oii_3729_3726", "ratio_o2_3729_3726"])
+            c_o2_inv = _find_col(cols, ["o2_3726_3729", "oii_3726_3729"])
+            c_ar4 = _find_col(cols, ["ar4_4711_4740", "ariv_4711_4740", "ratio_ar4_4711_4740"])
+            c_ar4_inv = _find_col(cols, ["ar4_4740_4711", "ariv_4740_4711"])
             if c_o3:
                 o3_ratio = max(1e-5, _safe_float(rows[0].get(c_o3), o3_ratio))
             if c_s2:
@@ -506,12 +615,38 @@ def _run_pyneb(params: dict[str, Any], file_path: str | None) -> dict[str, Any]:
             if c_n2:
                 n2_ratio = max(1e-5, _safe_float(rows[0].get(c_n2), n2_ratio))
             if c_o2:
-                o2_ratio = max(0.2, _safe_float(rows[0].get(c_o2), o2_ratio))
+                o2_ratio = max(0.1, _safe_float(rows[0].get(c_o2), o2_ratio))
+            elif c_o2_inv:
+                inv_o2 = max(0.1, _safe_float(rows[0].get(c_o2_inv), 1.0))
+                o2_ratio = 1.0 / inv_o2
+            if c_ar4:
+                ar4_ratio = max(0.05, _safe_float(rows[0].get(c_ar4), ar4_ratio))
+            elif c_ar4_inv:
+                inv_ar4 = max(0.05, _safe_float(rows[0].get(c_ar4_inv), 1.0 / max(ar4_ratio, 0.05)))
+                ar4_ratio = 1.0 / inv_ar4
 
-    t_diag_name = "[NII] 5755/6584" if temp_diag_id == "nii5755_6584" else "[OIII] 4363/5007"
-    t_val = n2_ratio if temp_diag_id == "nii5755_6584" else o3_ratio
-    d_diag_name = "[OII] 3729/3726" if dens_diag_id == "oii3729_3726" else "[SII] 6731/6716"
-    d_val = o2_ratio if dens_diag_id == "oii3729_3726" else s2_ratio
+    if temp_diag_id == "nii5755_6584":
+        t_diag_name = "[NII] 5755/6584"
+        t_val = max(1e-5, n2_ratio)
+        t_in_key = "n2_5755_6584_in"
+    else:
+        t_diag_name = "[OIII] 4363/5007"
+        t_val = max(1e-5, o3_ratio)
+        t_in_key = "o3_4363_5007_in"
+
+    # PyNeb's canonical density keys in pn.diags_dict are 6731/6716, 3726/3729, and 4740/4711.
+    if dens_diag_id == "oii3729_3726":
+        d_diag_name = "[OII] 3726/3729"
+        d_val = 1.0 / max(o2_ratio, 1e-6)
+        d_in_key = "o2_3726_3729_in"
+    elif dens_diag_id == "ariv4711_4740":
+        d_diag_name = "[ArIV] 4740/4711"
+        d_val = 1.0 / max(ar4_ratio, 1e-6)
+        d_in_key = "ar4_4740_4711_in"
+    else:
+        d_diag_name = "[SII] 6731/6716"
+        d_val = max(1e-6, s2_ratio)
+        d_in_key = "s2_6731_6716_in"
 
     diags = pn.Diagnostics()
     tem, den = diags.getCrossTemDen(t_diag_name, d_diag_name, t_val, d_val)
@@ -525,14 +660,16 @@ def _run_pyneb(params: dict[str, Any], file_path: str | None) -> dict[str, Any]:
     em_6716 = float(s2.getEmissivity(tem=tem_f, den=den_f, wave=6716))
     em_6731 = float(s2.getEmissivity(tem=tem_f, den=den_f, wave=6731))
 
-    return {
+    result: dict[str, Any] = {
         "engine": "pyneb",
         "input_source": source,
         "uploaded_rows": uploaded_rows,
         "temp_diagnostic": t_diag_name,
         "dens_diagnostic": d_diag_name,
-        "o3_4363_5007_in": round(o3_ratio, 6),
-        "s2_6731_6716_in": round(s2_ratio, 6),
+        "temp_ratio_in": round(t_val, 6),
+        "dens_ratio_in": round(d_val, 6),
+        t_in_key: round(t_val, 6),
+        d_in_key: round(d_val, 6),
         "te_k": round(tem_f, 2),
         "ne_cm3": round(den_f, 3),
         "emissivity_oiii_5007": em_5007,
@@ -540,6 +677,19 @@ def _run_pyneb(params: dict[str, Any], file_path: str | None) -> dict[str, Any]:
         "emissivity_sii_6716": em_6716,
         "emissivity_sii_6731": em_6731,
     }
+    if temp_diag_id == "nii5755_6584":
+        n2 = pn.Atom("N", 2)
+        result["emissivity_nii_5755"] = float(n2.getEmissivity(tem=tem_f, den=den_f, wave=5755))
+        result["emissivity_nii_6584"] = float(n2.getEmissivity(tem=tem_f, den=den_f, wave=6584))
+    if dens_diag_id == "oii3729_3726":
+        o2 = pn.Atom("O", 2)
+        result["emissivity_oii_3726"] = float(o2.getEmissivity(tem=tem_f, den=den_f, wave=3726))
+        result["emissivity_oii_3729"] = float(o2.getEmissivity(tem=tem_f, den=den_f, wave=3729))
+    elif dens_diag_id == "ariv4711_4740":
+        ar4 = pn.Atom("Ar", 4)
+        result["emissivity_ariv_4711"] = float(ar4.getEmissivity(tem=tem_f, den=den_f, wave=4711))
+        result["emissivity_ariv_4740"] = float(ar4.getEmissivity(tem=tem_f, den=den_f, wave=4740))
+    return result
 
 
 _LINETOOLS_WAVE_COLS = [
@@ -980,7 +1130,184 @@ def _run_pynbody(params: dict[str, Any], file_path: str | None) -> dict[str, Any
     }
 
 
+_TRIDENT_ION_CATALOG: dict[str, dict[str, Any]] = {
+    "H I": {
+        "element": "H",
+        "ion_state": "I",
+        "field": "H_p0_number_density",
+        "line": "H I 1216",
+        "rest_wave_a": 1215.6701,
+        "f_osc": 0.4164,
+        "gamma": 6.265e8,
+        "log_t_peak": 4.15,
+        "sigma_log_t": 0.45,
+        "solar_abund_dex": 0.0,
+        "max_ion_frac": 0.035,
+        "custom_line": False,
+    },
+    "Mg II": {
+        "element": "Mg",
+        "ion_state": "II",
+        "field": "Mg_p1_number_density",
+        "line": "Mg II 2796",
+        "rest_wave_a": 2796.3543,
+        "f_osc": 0.6155,
+        "gamma": 2.625e8,
+        "log_t_peak": 4.20,
+        "sigma_log_t": 0.30,
+        "solar_abund_dex": -4.40,
+        "max_ion_frac": 0.55,
+        "custom_line": True,
+    },
+    "Si II": {
+        "element": "Si",
+        "ion_state": "II",
+        "field": "Si_p1_number_density",
+        "line": "Si II 1260",
+        "rest_wave_a": 1260.4221,
+        "f_osc": 1.180,
+        "gamma": 2.95e9,
+        "log_t_peak": 4.20,
+        "sigma_log_t": 0.32,
+        "solar_abund_dex": -4.49,
+        "max_ion_frac": 0.60,
+        "custom_line": False,
+    },
+    "Si III": {
+        "element": "Si",
+        "ion_state": "III",
+        "field": "Si_p2_number_density",
+        "line": "Si III 1206",
+        "rest_wave_a": 1206.500,
+        "f_osc": 1.630,
+        "gamma": 2.48e9,
+        "log_t_peak": 4.55,
+        "sigma_log_t": 0.32,
+        "solar_abund_dex": -4.49,
+        "max_ion_frac": 0.50,
+        "custom_line": False,
+    },
+    "C IV": {
+        "element": "C",
+        "ion_state": "IV",
+        "field": "C_p3_number_density",
+        "line": "C IV 1548",
+        "rest_wave_a": 1548.204,
+        "f_osc": 0.1899,
+        "gamma": 2.643e8,
+        "log_t_peak": 5.05,
+        "sigma_log_t": 0.32,
+        "solar_abund_dex": -3.57,
+        "max_ion_frac": 0.32,
+        "custom_line": False,
+    },
+    "O VI": {
+        "element": "O",
+        "ion_state": "VI",
+        "field": "O_p5_number_density",
+        "line": "O VI 1032",
+        "rest_wave_a": 1031.9261,
+        "f_osc": 0.1325,
+        "gamma": 4.149e8,
+        "log_t_peak": 5.48,
+        "sigma_log_t": 0.28,
+        "solar_abund_dex": -3.31,
+        "max_ion_frac": 0.22,
+        "custom_line": False,
+    },
+    "Ne VIII": {
+        "element": "Ne",
+        "ion_state": "VIII",
+        "field": "Ne_p7_number_density",
+        "line": "Ne VIII 770",
+        "rest_wave_a": 770.409,
+        "f_osc": 0.1030,
+        "gamma": 5.790e8,
+        "log_t_peak": 5.82,
+        "sigma_log_t": 0.28,
+        "solar_abund_dex": -4.07,
+        "max_ion_frac": 0.24,
+        "custom_line": False,
+    },
+    "O VII": {
+        "element": "O",
+        "ion_state": "VII",
+        "field": "O_p6_number_density",
+        "line": "O VII 21.6",
+        "rest_wave_a": 21.6019,
+        "f_osc": 0.696,
+        "gamma": 3.310e12,
+        "log_t_peak": 6.15,
+        "sigma_log_t": 0.38,
+        "solar_abund_dex": -3.31,
+        "max_ion_frac": 0.78,
+        "custom_line": True,
+    },
+    "O VIII": {
+        "element": "O",
+        "ion_state": "VIII",
+        "field": "O_p7_number_density",
+        "line": "O VIII 18.97",
+        "rest_wave_a": 18.9689,
+        "f_osc": 0.416,
+        "gamma": 2.570e12,
+        "log_t_peak": 6.42,
+        "sigma_log_t": 0.35,
+        "solar_abund_dex": -3.31,
+        "max_ion_frac": 0.45,
+        "custom_line": True,
+    },
+}
+
+_TRIDENT_INSTRUMENTS: dict[str, tuple[float, float]] = {
+    # (dlambda_angstrom, lsf_fwhm_kms)
+    "COS-G130M": (0.00997, 16.7),
+    "COS-G160M": (0.01223, 15.8),
+    "HIRES": (0.025, 6.7),
+    "UVES": (0.022, 6.0),
+    "MUSE": (1.25, 100.0),
+    "X-IFU": (0.015, 120.0),
+}
+
+
+def _resolve_trident_ion(name: str) -> tuple[str, dict[str, Any]] | None:
+    norm = str(name).strip().lower().replace("_", " ")
+    compact = norm.replace(" ", "")
+    for key, meta in _TRIDENT_ION_CATALOG.items():
+        if key.lower() == norm or key.lower().replace(" ", "") == compact:
+            return key, meta
+    return None
+
+
+def _attach_uniform_grid_ion_fields(
+    data: dict[str, Any],
+    dens_3d: Any,
+    temp_3d: Any,
+    metallicity_zsun: float,
+    ion_keys: list[str],
+) -> None:
+    import numpy as np  # type: ignore
+
+    zeros = np.zeros_like(dens_3d, dtype=float)
+    data.setdefault("velocity_x", (zeros, "cm/s"))
+    data.setdefault("velocity_y", (zeros, "cm/s"))
+    data.setdefault("velocity_z", (zeros, "cm/s"))
+    data.setdefault("metallicity", (np.full_like(dens_3d, metallicity_zsun, dtype=float), "Zsun"))
+    n_h = np.maximum(dens_3d / 1.6726219e-24, 1e-18)
+    log_t = np.log10(np.maximum(temp_3d, 10.0))
+    for key in ion_keys:
+        meta = _TRIDENT_ION_CATALOG.get(key)
+        if not meta:
+            continue
+        dt = (log_t - meta["log_t_peak"]) / meta["sigma_log_t"]
+        ion_f = meta["max_ion_frac"] * np.exp(-0.5 * dt * dt)
+        z_scale = 1.0 if key == "H I" else metallicity_zsun
+        n_ion = np.maximum(n_h * (10.0 ** meta["solar_abund_dex"]) * z_scale * ion_f, 1e-24)
+        data[meta["field"]] = (n_ion, "1/cm**3")
+
+
 def _run_trident_yt(params: dict[str, Any], file_path: str | None) -> dict[str, Any]:
+    import tempfile
     import numpy as np  # type: ignore
     import yt  # type: ignore
 
@@ -989,6 +1316,21 @@ def _run_trident_yt(params: dict[str, Any], file_path: str | None) -> dict[str, 
     ds = None
     ray_start = params.get("ray_start")
     ray_end = params.get("ray_end")
+    redshift = max(0.0, min(10.0, _safe_float(params.get("redshift"), 0.2)))
+    snr = max(1.0, min(500.0, _safe_float(params.get("snr"), 20.0)))
+    instrument = str(params.get("instrument") or "COS-G130M")
+    dlambda_a, lsf_fwhm_kms = _TRIDENT_INSTRUMENTS.get(instrument, (0.015, 16.7))
+
+    raw_ions = params.get("ions")
+    resolved_ions: list[tuple[str, dict[str, Any]]] = []
+    if isinstance(raw_ions, list):
+        for item in raw_ions[:8]:
+            hit = _resolve_trident_ion(str(item))
+            if hit and all(hit[0] != existing[0] for existing in resolved_ions):
+                resolved_ions.append(hit)
+    if not resolved_ions:
+        resolved_ions = [("H I", _TRIDENT_ION_CATALOG["H I"])]
+    ion_keys = [k for k, _ in resolved_ions]
     uploaded_rows = 0
 
     if file_path and os.path.isfile(file_path):
@@ -1015,8 +1357,10 @@ def _run_trident_yt(params: dict[str, Any], file_path: str | None) -> dict[str, 
                 temp_3d = np.broadcast_to(temp_vals[:, None, None], (n_cells, 2, 2)).copy()
                 box_kpc = _safe_float(params.get("box_kpc"), 300.0)
                 bbox = np.array([[-0.5 * box_kpc, 0.5 * box_kpc], [-5.0, 5.0], [-5.0, 5.0]])
+                data = {"density": (dens_3d, "g/cm**3"), "temperature": (temp_3d, "K")}
+                _attach_uniform_grid_ion_fields(data, dens_3d, temp_3d, 0.3, ion_keys)
                 ds = yt.load_uniform_grid(
-                    {"density": (dens_3d, "g/cm**3"), "temperature": (temp_3d, "K")},
+                    data,
                     dens_3d.shape,
                     length_unit="kpc",
                     bbox=bbox,
@@ -1037,6 +1381,7 @@ def _run_trident_yt(params: dict[str, Any], file_path: str | None) -> dict[str, 
             "density": (dens_g_cm3, "g/cm**3"),
             "temperature": (temp_k, "K"),
         }
+        _attach_uniform_grid_ion_fields(data, dens_g_cm3, temp_k, 0.3, ion_keys)
         bbox = np.array([[-0.5 * box_kpc, 0.5 * box_kpc]] * 3)
         ds = yt.load_uniform_grid(data, dens_g_cm3.shape, length_unit="kpc", bbox=bbox)
 
@@ -1058,7 +1403,9 @@ def _run_trident_yt(params: dict[str, Any], file_path: str | None) -> dict[str, 
         p1 = left + np.array([max(0.0, min(1.0, _safe_float(v, 0.9))) for v in ray_end]) * width
         ray = ds.ray(p0, p1)
     else:
-        ray = ds.ray(ds.domain_left_edge, ds.domain_right_edge)
+        p0 = ds.domain_left_edge
+        p1 = ds.domain_right_edge
+        ray = ds.ray(p0, p1)
 
     if ("gas", "dl") in ds.derived_field_list:
         dl_cm = np.asarray(ray[("gas", "dl")].in_units("cm"), dtype=float)
@@ -1071,32 +1418,184 @@ def _run_trident_yt(params: dict[str, Any], file_path: str | None) -> dict[str, 
     dens = np.asarray(ray[("gas", "density")].in_units("g/cm**3"), dtype=float) if ("gas", "density") in ds.derived_field_list else None
     temp = np.asarray(ray[("gas", "temperature")].in_units("K"), dtype=float) if ("gas", "temperature") in ds.derived_field_list else None
 
-    mean_temp = float(np.mean(temp)) if temp is not None and len(temp) > 0 else None
-    col_dens = (
-        float(np.sum((dens / 1.6726219e-24) * dl_cm))
-        if (dens is not None and dl_cm is not None and len(dens) > 0)
-        else None
-    )
-    ray_len_kpc = float(np.linalg.norm((ray.end_point - ray.start_point).in_units("kpc").value))
+    if temp is not None and len(temp) > 0:
+        finite_temp = temp[np.isfinite(temp)]
+        mean_temp_raw = float(np.mean(finite_temp)) if finite_temp.size > 0 else None
+        mean_temp = mean_temp_raw if (mean_temp_raw is not None and math.isfinite(mean_temp_raw)) else None
+    else:
+        mean_temp = None
+    if dens is not None and dl_cm is not None and len(dens) > 0:
+        col_arr = (dens / 1.6726219e-24) * dl_cm
+        finite_col = col_arr[np.isfinite(col_arr)]
+        col_dens_raw = float(np.sum(finite_col)) if finite_col.size > 0 else None
+        col_dens = col_dens_raw if (col_dens_raw is not None and math.isfinite(col_dens_raw)) else None
+    else:
+        col_dens = None
+    ray_len_kpc = _safe_float(np.linalg.norm((ray.end_point - ray.start_point).in_units("kpc").value), 0.0)
     try:
-        ray_n_cells = int(len(ray["t"]))
+        ray_t_vals = np.asarray(ray["t"], dtype=float)
+        ray_n_cells = int(len(ray_t_vals))
     except Exception:
+        ray_t_vals = None
         ray_n_cells = int(len(dens)) if dens is not None else 0
-    trident_probe = probe_package("trident", "trident")
 
-    return {
-        "engine": "yt+trident" if trident_probe["installed"] else "yt",
+    ray_profile: list[dict[str, float]] = []
+    if dens is not None and temp is not None and len(dens) > 0:
+        n_pts = len(dens)
+        step = max(1, n_pts // 128)
+        for i in range(0, n_pts, step):
+            frac = _safe_float(ray_t_vals[i], i / max(1, n_pts - 1)) if (ray_t_vals is not None and i < len(ray_t_vals)) else (i / max(1, n_pts - 1))
+            l_kpc = _safe_float((frac - 0.5) * ray_len_kpc, 0.0)
+            nh_val = max(_safe_float(dens[i], 1e-42) / 1.6726219e-24, 1e-18)
+            t_val = max(_safe_float(temp[i], 10.0), 10.0)
+            ray_profile.append({
+                "l_kpc": round(l_kpc, 3),
+                "log_nh_cm3": round(math.log10(nh_val), 4),
+                "log_t_k": round(math.log10(t_val), 4),
+            })
+
+    trident_probe = probe_package("trident", "trident")
+    trident_executed = False
+    trident_spectrum: dict[str, Any] | None = None
+    trident_warning: str | None = None
+
+    if trident_probe["installed"]:
+        try:
+            import trident  # type: ignore
+
+            primary_ion_name, primary_meta = resolved_ions[0]
+            ldb = trident.LineDatabase("lines.txt")
+            for _k, meta in resolved_ions:
+                if meta["custom_line"]:
+                    ldb.add_line(
+                        meta["element"],
+                        meta["ion_state"],
+                        meta["rest_wave_a"],
+                        meta["gamma"],
+                        meta["f_osc"],
+                        field=meta["field"],
+                        identifier=meta["line"],
+                    )
+
+            field_name = primary_meta["field"]
+            field_tuple = ("gas", field_name)
+            stream_tuple = ("stream", field_name)
+            if field_tuple not in ds.derived_field_list and stream_tuple in ds.field_list:
+                def _make_alias(st: tuple[str, str]):
+                    def _alias(field: Any, data: Any) -> Any:
+                        return data[st]
+                    return _alias
+                ds.add_field(
+                    field_tuple,
+                    function=_make_alias(stream_tuple),
+                    sampling_type="cell",
+                    units="cm**-3",
+                )
+            if field_tuple not in ds.derived_field_list and field_tuple not in ds.field_list:
+                # Only invoke add_ion_fields if an ionization table file is configured on disk.
+                ion_table = None
+                try:
+                    cfg_tbl = trident.config.tri_cfg.get("Trident", "ion_table_filepath", fallback=None)
+                    if cfg_tbl and os.path.isfile(cfg_tbl):
+                        ion_table = cfg_tbl
+                except Exception:
+                    ion_table = None
+                if ion_table is not None:
+                    trident.add_ion_fields(ds, ions=[primary_ion_name], ionization_table=ion_table, ftype="gas")
+
+            if field_tuple in ds.derived_field_list or field_tuple in ds.field_list:
+                c_kms = 299792.458
+                rest_wave = float(primary_meta["rest_wave_a"])
+                obs_wave = rest_wave * (1.0 + redshift)
+                w_lo = max(1.0, obs_wave * (1.0 - 450.0 / c_kms))
+                w_hi = obs_wave * (1.0 + 450.0 / c_kms)
+                # Ensure bounded, well-sampled pixel grid (80..600 bins) for responsive real-time synthesis
+                span_a = max(1e-4, w_hi - w_lo)
+                eff_dlambda = max(min(dlambda_a, span_a / 80.0), span_a / 600.0)
+                if w_hi <= w_lo + 4.0 * eff_dlambda:
+                    w_hi = w_lo + 20.0 * eff_dlambda
+
+                with tempfile.TemporaryDirectory() as tmpdir:
+                    ray_h5 = str(Path(tmpdir) / "trident_ray.h5")
+                    req_fields = [("gas", "density"), ("gas", "temperature"), field_tuple]
+                    tray = trident.make_simple_ray(
+                        ds,
+                        start_position=p0,
+                        end_position=p1,
+                        data_filename=ray_h5,
+                        fields=req_fields,
+                        ftype="gas",
+                        redshift=redshift,
+                    )
+                    sg = trident.SpectrumGenerator(
+                        lambda_min=w_lo,
+                        lambda_max=w_hi,
+                        dlambda=eff_dlambda,
+                        line_database=ldb,
+                    )
+                    sg.make_spectrum(tray, lines=[primary_meta["line"]], ly_continuum=False)
+                    sigma_pix = max(1, int(round((obs_wave * lsf_fwhm_kms / c_kms) / (2.354820045 * eff_dlambda))))
+                    sg.apply_lsf(function="gaussian", width=sigma_pix)
+                    flux_conv = np.asarray(sg.flux_field, dtype=float).copy()
+                    sg.add_gaussian_noise(snr)
+                    wave_arr = np.asarray(sg.lambda_field, dtype=float)
+                    flux_noisy = np.asarray(sg.flux_field, dtype=float)
+                    tau_arr = np.asarray(sg.tau_field, dtype=float)
+                    vel_arr = c_kms * (wave_arr - obs_wave) / obs_wave
+                    ew_raw = (
+                        float(np.trapezoid(np.maximum(0.0, 1.0 - np.where(np.isfinite(flux_conv), flux_conv, 1.0)), wave_arr) / (1.0 + redshift) * 1000.0)
+                        if hasattr(np, "trapezoid")
+                        else float(np.trapz(np.maximum(0.0, 1.0 - np.where(np.isfinite(flux_conv), flux_conv, 1.0)), wave_arr) / (1.0 + redshift) * 1000.0)
+                    )
+                    ew_rest_ma = _safe_float(ew_raw, 0.0)
+                    finite_tau = tau_arr[np.isfinite(tau_arr)]
+                    max_tau = float(np.max(finite_tau)) if finite_tau.size else 0.0
+                    trident_spectrum = {
+                        "ion": primary_ion_name,
+                        "trident_line": primary_meta["line"],
+                        "rest_wave_angstrom": _safe_float(rest_wave, 0.0),
+                        "obs_wave_angstrom": round(_safe_float(obs_wave, 0.0), 4),
+                        "instrument": instrument,
+                        "lsf_fwhm_kms": _safe_float(lsf_fwhm_kms, 0.0),
+                        "lsf_sigma_bins": sigma_pix,
+                        "snr": _safe_float(snr, 0.0),
+                        "ew_rest_ma": round(ew_rest_ma, 3),
+                        "max_tau": round(_safe_float(max_tau, 0.0), 5),
+                        "n_pixels": int(wave_arr.size),
+                        "velocity_kms": [round(_safe_float(v, 0.0), 2) for v in vel_arr],
+                        "wavelength_a": [round(_safe_float(w, 0.0), 4) for w in wave_arr],
+                        "flux_convolved": [round(float(f), 5) for f in np.where(np.isfinite(flux_conv), flux_conv, 1.0)],
+                        "flux_noisy": [round(float(f), 5) for f in np.where(np.isfinite(flux_noisy), flux_noisy, 1.0)],
+                        "tau": [round(float(t), 5) for t in np.where(np.isfinite(tau_arr), tau_arr, 0.0)],
+                    }
+                    trident_executed = True
+            else:
+                trident_warning = (
+                    f"Dataset lacks field '{primary_meta['field']}' and no local Trident ionization table "
+                    f"was configured; executed yt ray extraction only."
+                )
+        except Exception as exc:
+            trident_warning = f"Trident spectrum synthesis skipped ({exc}); executed yt ray extraction only."
+
+    result_payload: dict[str, Any] = {
+        "engine": "yt+trident" if trident_executed else "yt",
         "input_source": source,
         "uploaded_rows": uploaded_rows,
         "yt_version": getattr(yt, "__version__", None),
         "trident_installed": trident_probe["installed"],
+        "trident_executed": trident_executed,
         "trident_version": trident_probe["version"],
         "domain_dimensions": [int(d) for d in ds.domain_dimensions],
         "ray_n_cells": ray_n_cells,
         "ray_length_kpc": round(ray_len_kpc, 3),
-        "mean_temperature_k": round(mean_temp, 2) if mean_temp is not None else None,
-        "log10_h_col_dens_cm2": round(math.log10(col_dens), 4) if (col_dens is not None and col_dens > 0) else None,
+        "mean_temperature_k": round(mean_temp, 2) if (mean_temp is not None and math.isfinite(mean_temp)) else None,
+        "log10_h_col_dens_cm2": round(math.log10(col_dens), 4) if (col_dens is not None and math.isfinite(col_dens) and col_dens > 0) else None,
+        "ray_samples": ray_profile,
+        "spectrum": trident_spectrum,
     }
+    if trident_warning:
+        result_payload["trident_warning"] = trident_warning
+    return result_payload
 
 
 RUNNERS = {
@@ -1129,7 +1628,8 @@ def run_upstream(toolkit: str, payload: dict[str, Any]) -> dict[str, Any]:
     file_path_str = str(file_path) if isinstance(file_path, str) and file_path else None
 
     try:
-        res = RUNNERS[toolkit](params, file_path_str)
+        with contextlib.redirect_stdout(sys.stderr):
+            res = RUNNERS[toolkit](params, file_path_str)
         return {
             "engine_mode": "upstream",
             "upstream_available": True,
@@ -1155,26 +1655,28 @@ def main() -> int:
     parser.add_argument("--toolkit", choices=sorted(TOOLKIT_SPECS.keys()), required=True)
     args = parser.parse_args()
 
+    real_stdout = sys.stdout
     raw = sys.stdin.read().strip()
     payload = json.loads(raw) if raw else {}
     if not isinstance(payload, dict):
         payload = {}
 
-    if args.mode == "probe":
-        env_group, probes, available = probe_toolkit(args.toolkit)
-        out = {
-            "toolkit": args.toolkit,
-            "env_group": env_group,
-            "upstream_available": available,
-            "packages": probes,
-        }
-    elif args.mode == "inspect":
-        out = inspect_upload(payload)
-    else:
-        out = run_upstream(args.toolkit, payload)
+    with contextlib.redirect_stdout(sys.stderr):
+        if args.mode == "probe":
+            env_group, probes, available = probe_toolkit(args.toolkit)
+            out = {
+                "toolkit": args.toolkit,
+                "env_group": env_group,
+                "upstream_available": available,
+                "packages": probes,
+            }
+        elif args.mode == "inspect":
+            out = inspect_upload(payload)
+        else:
+            out = run_upstream(args.toolkit, payload)
 
-    sys.stdout.write(json.dumps(out))
-    sys.stdout.flush()
+    real_stdout.write(json.dumps(_sanitize_json(out), allow_nan=False))
+    real_stdout.flush()
     return 0
 
 

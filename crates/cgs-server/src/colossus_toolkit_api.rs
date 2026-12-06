@@ -4,7 +4,7 @@
 //!   halo mass function, Diemer & Joyce (2019) concentration-mass relation, NFW/Einasto/DK14
 //!   density profiles with splashback radius R_sp, and exports `run_colossus.py` + BibTeX.
 
-use crate::cosmo_igm_upstream::probe_managed_packages;
+use crate::cosmo_igm_upstream::{probe_managed_packages, run_upstream_cosmo_igm_worker_value};
 use crate::AppState;
 use axum::{
     extract::State,
@@ -13,7 +13,8 @@ use axum::{
     Json,
 };
 use cgs_core::colossus_toolkit::{
-    run_colossus_toolkit, ColossusToolkitRequest, ColossusToolkitResponse,
+    run_colossus_toolkit, ColossusToolkitRequest, ColossusToolkitResponse, ConcentrationPoint,
+    HmfPoint, PowerSpectrumPoint, ProfilePoint,
 };
 
 /// `GET /api/toolkits/colossus/status`
@@ -49,25 +50,154 @@ pub async fn colossus_status_handler(State(state): State<AppState>) -> Response 
 }
 
 /// `POST /api/toolkits/colossus/run`
-pub async fn colossus_run_handler(Json(req): Json<ColossusToolkitRequest>) -> Response {
+pub async fn colossus_run_handler(
+    State(state): State<AppState>,
+    Json(raw): Json<serde_json::Value>,
+) -> Response {
+    if !raw.is_object() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "colossus request body must be a JSON object" })),
+        )
+            .into_response();
+    }
+    let prefer_upstream = raw
+        .get("prefer_upstream")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false)
+        || raw
+            .get("engine_mode")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("upstream"));
+    let uploaded_rows = raw.get("uploaded_rows").cloned();
+
+    let req = match serde_json::from_value::<ColossusToolkitRequest>(raw) {
+        Ok(req) => req,
+        Err(e) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": format!("invalid colossus request payload: {e}") })),
+            )
+                .into_response();
+        }
+    };
+
+    let req_clone = req.clone();
     let res = tokio::task::spawn_blocking(move || -> Result<ColossusToolkitResponse, String> {
-        run_colossus_toolkit(&req)
+        run_colossus_toolkit(&req_clone)
     })
     .await;
 
-    match res {
-        Ok(Ok(payload)) => (StatusCode::OK, Json(payload)).into_response(),
-        Ok(Err(msg)) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": msg })),
-        )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": format!("COLOSSUS toolkit worker failed: {e}") })),
-        )
-            .into_response(),
+    let mut payload = match res {
+        Ok(Ok(payload)) => payload,
+        Ok(Err(msg)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("COLOSSUS toolkit worker failed: {e}") })),
+            )
+                .into_response();
+        }
+    };
+
+    if prefer_upstream {
+        if let Ok(mut upstream_req) = serde_json::to_value(&req) {
+            if let (Some(obj), Some(rows)) = (upstream_req.as_object_mut(), uploaded_rows) {
+                obj.insert("uploaded_rows".to_string(), rows);
+            }
+            let (status, val) =
+                run_upstream_cosmo_igm_worker_value(&state, "colossus", upstream_req).await;
+            if status == StatusCode::OK
+                && val.get("ok").and_then(|v| v.as_bool()) == Some(true)
+                && val.get("engine_mode").and_then(|v| v.as_str()) == Some("upstream")
+            {
+                let ver = val
+                    .get("version")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("installed");
+                if let Some(summary) = val.get("summary") {
+                    if let Some(v) = summary.get("growth_factor_d").and_then(|x| x.as_f64()) {
+                        payload.growth_factor_d = v;
+                    }
+                    if let Some(v) = summary.get("growth_rate_f").and_then(|x| x.as_f64()) {
+                        payload.growth_rate_f = v;
+                    }
+                    if let Some(v) = summary.get("target_nu").and_then(|x| x.as_f64()) {
+                        payload.target_nu = v;
+                    }
+                    if let Some(v) = summary.get("target_c200c").and_then(|x| x.as_f64()) {
+                        payload.target_c200c = v;
+                    }
+                    if let Some(v) = summary.get("target_c200m").and_then(|x| x.as_f64()) {
+                        payload.target_c200m = v;
+                    }
+                    if let Some(v) = summary.get("target_r200c_kpc_h").and_then(|x| x.as_f64()) {
+                        payload.target_r200c_kpc_h = v;
+                    }
+                    if let Some(v) = summary.get("target_r200m_kpc_h").and_then(|x| x.as_f64()) {
+                        payload.target_r200m_kpc_h = v;
+                    }
+                    if let Some(v) = summary.get("target_rs_kpc_h").and_then(|x| x.as_f64()) {
+                        payload.target_rs_kpc_h = v;
+                    }
+                    if let Some(v) = summary.get("target_r_sp_kpc_h").and_then(|x| x.as_f64()) {
+                        payload.target_r_sp_kpc_h = v;
+                    }
+                    if let Some(v) = summary.get("r_sp_over_r200m").and_then(|x| x.as_f64()) {
+                        payload.r_sp_over_r200m = v;
+                    }
+                    if let Some(v) = summary.get("r_steep_over_r200m").and_then(|x| x.as_f64()) {
+                        payload.r_steep_over_r200m = v;
+                    }
+                    if let Some(v) = summary.get("min_dk14_slope").and_then(|x| x.as_f64()) {
+                        payload.min_dk14_slope = v;
+                    }
+                }
+                if let Some(ps) = val
+                    .get("power_spectrum")
+                    .and_then(|v| serde_json::from_value::<Vec<PowerSpectrumPoint>>(v.clone()).ok())
+                {
+                    if !ps.is_empty() {
+                        payload.power_spectrum = ps;
+                    }
+                }
+                if let Some(hmf) = val
+                    .get("hmf_curve")
+                    .and_then(|v| serde_json::from_value::<Vec<HmfPoint>>(v.clone()).ok())
+                {
+                    if !hmf.is_empty() {
+                        payload.hmf_curve = hmf;
+                    }
+                }
+                if let Some(conc) = val
+                    .get("concentration_curve")
+                    .and_then(|v| serde_json::from_value::<Vec<ConcentrationPoint>>(v.clone()).ok())
+                {
+                    if !conc.is_empty() {
+                        payload.concentration_curve = conc;
+                    }
+                }
+                if let Some(prof) = val
+                    .get("profile_curve")
+                    .and_then(|v| serde_json::from_value::<Vec<ProfilePoint>>(v.clone()).ok())
+                {
+                    if !prof.is_empty() {
+                        payload.profile_curve = prof;
+                    }
+                }
+                payload.engine_mode = "upstream".to_string();
+                payload.engine_used = format!("upstream_colossus ({ver})");
+            }
+        }
     }
+
+    (StatusCode::OK, Json(payload)).into_response()
 }
 
 #[cfg(test)]
@@ -155,6 +285,96 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("colossus"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn api_toolkits_colossus_variants_validation_and_prefer_upstream() {
+        let tmp = crate::test_temp::unique_test_dir("cgs-colossus-variants");
+        let state = AppState::new(tmp.clone(), tmp.join("ui"));
+        let app = build_router(state);
+
+        // 1. Variants: despali16 + dutton14 + 200c + include_bao=false + cosmology_name sanitization
+        let body_a = serde_json::json!({
+            "cosmology_name": "custom / ../bad!name",
+            "omega_m": 0.2865,
+            "omega_b": 0.04628,
+            "h": 0.6932,
+            "sigma8": 0.82,
+            "n_s": 0.9608,
+            "redshift": 0.5,
+            "log10_halo_mass": 13.5,
+            "gamma_accretion": 2.0,
+            "mdef": "200c",
+            "hmf_model": "despali16",
+            "conc_model": "dutton14",
+            "include_bao": false,
+            "grid_points": 32,
+            "prefer_upstream": true
+        });
+        let req_a = Request::builder()
+            .method("POST")
+            .uri("/api/toolkits/colossus/run")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body_a.to_string()))
+            .unwrap();
+        let resp_a = app.clone().oneshot(req_a).await.unwrap();
+        assert_eq!(resp_a.status(), StatusCode::OK);
+        let val_a: serde_json::Value =
+            serde_json::from_slice(&resp_a.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(val_a["cosmology_name"], "custom..badname");
+        assert_eq!(val_a["mdef"], "200c");
+        assert_eq!(val_a["hmf_model"], "despali16");
+        assert_eq!(val_a["conc_model"], "dutton14");
+        assert_eq!(val_a["power_spectrum"].as_array().unwrap().len(), 32);
+        assert!(val_a["engine_mode"] == "analytical_preview" || val_a["engine_mode"] == "upstream");
+        // include_bao: false -> pk_z == pk_no_wiggle_z
+        let p0 = &val_a["power_spectrum"][12];
+        assert!(
+            (p0["pk_z"].as_f64().unwrap() - p0["pk_no_wiggle_z"].as_f64().unwrap()).abs() < 1e-12
+        );
+
+        // 2. ishiyama21 + vir + empty cosmology_name -> planck18 fallback
+        let body_b = serde_json::json!({
+            "cosmology_name": "!!!",
+            "mdef": "vir",
+            "hmf_model": "tinker08",
+            "conc_model": "ishiyama21",
+            "grid_points": 24
+        });
+        let req_b = Request::builder()
+            .method("POST")
+            .uri("/api/toolkits/colossus/run")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body_b.to_string()))
+            .unwrap();
+        let resp_b = app.clone().oneshot(req_b).await.unwrap();
+        assert_eq!(resp_b.status(), StatusCode::OK);
+        let val_b: serde_json::Value =
+            serde_json::from_slice(&resp_b.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(val_b["cosmology_name"], "planck18");
+        assert_eq!(val_b["mdef"], "vir");
+        assert_eq!(val_b["conc_model"], "ishiyama21");
+        assert_eq!(val_b["hmf_curve"].as_array().unwrap().len(), 24);
+
+        // 3. Invalid model enum & non-object payload -> 400
+        for bad_body in ["[1, 2, 3]", r#"{"mdef":"500c"}"#, r#"{"omega_m":"nan"}"#] {
+            let bad_req = Request::builder()
+                .method("POST")
+                .uri("/api/toolkits/colossus/run")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(bad_body))
+                .unwrap();
+            let bad_resp = app.clone().oneshot(bad_req).await.unwrap();
+            assert_eq!(
+                bad_resp.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 for {bad_body}"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

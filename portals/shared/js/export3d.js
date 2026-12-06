@@ -20,7 +20,55 @@ const SUB = Array.from({length: ACC_N}, (_, i) =>
 
 const escXml = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&apos;"})[c]);
 const escHtml = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"})[c]);
+const LATEX_ESC_MAP = {
+  "\\": "\\textbackslash{}",
+  "#": "\\#",
+  "$": "\\$",
+  "%": "\\%",
+  "&": "\\&",
+  "_": "\\_",
+  "{": "\\{",
+  "}": "\\}",
+  "^": "\\textasciicircum{}",
+  "~": "\\textasciitilde{}",
+};
+export const escLatex = s => String(s ?? "").replace(/[\\#$%&_{}^~]/g, c => LATEX_ESC_MAP[c] || c);
 const r2 = x => { const v = Math.round((+x || 0) * 100) / 100; return Object.is(v, -0) ? 0 : v; };
+
+function decodePngDataUrl(dataUrl) {
+  if (typeof dataUrl !== "string") return null;
+  const prefix = "data:image/png;base64,";
+  if (!dataUrl.startsWith(prefix)) return null;
+  if (typeof atob !== "function") return null;
+  const bin = atob(dataUrl.slice(prefix.length));
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes.length >= 33 ? bytes : null;
+}
+
+function getStageBackdrop(viewer, oldBg) {
+  const pfx = typeof viewer?.getPostFxState === "function" ? viewer.getPostFxState() : null;
+  if (pfx?.backdrop === "paper-light") {
+    return { hex: "#f4f3ee", rgb: [244, 243, 238], vec: [244 / 255, 243 / 255, 238 / 255] };
+  }
+  if (pfx?.backdrop === "pure-black") {
+    return { hex: "#000000", rgb: [0, 0, 0], vec: [0, 0, 0] };
+  }
+  if (pfx?.backdrop === "deep-space") {
+    return { hex: BG_HEX, rgb: BG_RGB, vec: [BG_RGB[0] / 255, BG_RGB[1] / 255, BG_RGB[2] / 255] };
+  }
+  if (oldBg && (oldBg.r > 0.5 || oldBg.g > 0.5 || oldBg.b > 0.5)) {
+    const r = Math.round(oldBg.r * 255);
+    const g = Math.round(oldBg.g * 255);
+    const b = Math.round(oldBg.b * 255);
+    return {
+      hex: `#${r.toString(16).padStart(2, "0")}${g.toString(16).padStart(2, "0")}${b.toString(16).padStart(2, "0")}`,
+      rgb: [r, g, b],
+      vec: [oldBg.r, oldBg.g, oldBg.b],
+    };
+  }
+  return { hex: BG_HEX, rgb: BG_RGB, vec: [BG_RGB[0] / 255, BG_RGB[1] / 255, BG_RGB[2] / 255] };
+}
 
 function triggerDownload(blob, filename) {
   if (typeof document === "undefined") return;
@@ -163,10 +211,26 @@ export function layoutCMText(str) {
           i += 2;
           continue;
         }
+        if ("#$%&{}".includes(text[i + 1] || "")) {
+          const lit = text[i + 1];
+          const [adv, d] = lookupGlyph("r", lit);
+          if (d) glyphs.push({d, x: cursorX, y: yOff, scale, adv});
+          cursorX += adv * scale;
+          i += 2;
+          continue;
+        }
         let j = i + 1;
         while (j < text.length && /[a-zA-Z]/.test(text[j])) j++;
         const cmd = text.slice(i + 1, j);
         i = j;
+        if (cmd === "textbackslash" || cmd === "textasciicircum" || cmd === "textasciitilde") {
+          if (text[i] === "{" && text[i + 1] === "}") i += 2;
+          const lit = cmd === "textbackslash" ? "\\" : cmd === "textasciicircum" ? "^" : "~";
+          const [adv, d] = lookupGlyph("r", lit);
+          if (d) glyphs.push({d, x: cursorX, y: yOff, scale, adv});
+          cursorX += adv * scale;
+          continue;
+        }
         if (cmd === "mathrm" || cmd === "rm" || cmd === "text" || cmd === "texttt") {
           const [grp, nextI] = readGroup(text, i);
           emitSeq(grp, inMath, true, scale, yOff);
@@ -441,7 +505,7 @@ export function sceneMeta(viewer) {
 }
 
 export function formatGalaxyHeaderLines(m) {
-  const line1 = `${m.sim} (Snap ${m.snapshot})    ${m.noun} ${m.galId}    $z = ${Number(m.z).toFixed(2)}$`;
+  const line1 = `${escLatex(m.sim)} (Snap ${m.snapshot})    ${escLatex(m.noun)} ${escLatex(m.galId)}    $z = ${Number(m.z).toFixed(2)}$`;
   const props = [];
   if (m.logMstar !== null && Number.isFinite(+m.logMstar)) {
     props.push(`$\\log_{10}(M_{*}/\\mathrm{M}_{\\odot}) = ${(+m.logMstar).toFixed(2)}$`);
@@ -467,10 +531,22 @@ export function buildDeepLink(viewer) {
   if (typeof viewer.getDeepLink === "function") return viewer.getDeepLink();
   const snap = typeof viewer.getSceneSnapshot === "function" ? viewer.getSceneSnapshot() : {};
   const loc = typeof location !== "undefined" ? location : {origin: "https://galaxies.tanmaysingh.uk", pathname: "/tng50/", search: "", hash: ""};
-  const parts = String(loc.search || "").replace(/^\?/, "").split("&").filter(x => x && !/^(cam|pv|tf)=/.test(x));
+  const parts = String(loc.search || "").replace(/^\?/, "").split("&").filter(x => x && !/^(cam|pv|tf|proj|fov|oz|ot)=/.test(x));
   if (snap.camera) {
     const c = snap.camera.position || [0, 0, 520], u = snap.camera.up || [0, 1, 0];
     parts.push("cam=" + [...c, ...u].map(r2).join(","));
+    if (snap.camera.projection === "ortho") {
+      parts.push("proj=ortho");
+      if (Number.isFinite(+snap.camera.orthoZoom) && Math.abs(+snap.camera.orthoZoom - 1) > 1e-4) {
+        parts.push("oz=" + (+(+snap.camera.orthoZoom).toFixed(4)));
+      }
+      if (Number.isFinite(+snap.camera.orthoTop) && +snap.camera.orthoTop > 0) {
+        parts.push("ot=" + (+(+snap.camera.orthoTop).toFixed(4)));
+      }
+    }
+    if (Number.isFinite(+snap.camera.fov) && Math.round(+snap.camera.fov) !== 22) {
+      parts.push("fov=" + Math.round(+snap.camera.fov));
+    }
   }
   if (snap.pivot && Math.hypot(snap.pivot[0], snap.pivot[1], snap.pivot[2]) > 0.5) {
     parts.push("pv=" + snap.pivot.map(x => Math.round(x * 10) / 10).join(","));
@@ -481,6 +557,39 @@ export function buildDeepLink(viewer) {
   const q = parts.join("&");
   const hash = loc.hash || "#tab=3d";
   return `${loc.origin || ""}${loc.pathname || "/tng50/"}${q ? "?" + q : ""}${hash.includes("tab=3d") ? hash : (hash ? hash + "&tab=3d" : "#tab=3d")}`;
+}
+
+function isOrthoCamera(cam) {
+  return Boolean(cam && (cam.isOrthographicCamera || !Number.isFinite(cam.fov)));
+}
+
+function getCameraViewHeightKpc(cam, target, fallbackSnapCam) {
+  const tgt = target || {x: 0, y: 0, z: 0};
+  const tx = Array.isArray(tgt) ? (tgt[0] || 0) : (tgt.x || 0);
+  const ty = Array.isArray(tgt) ? (tgt[1] || 0) : (tgt.y || 0);
+  const tz = Array.isArray(tgt) ? (tgt[2] || 0) : (tgt.z || 0);
+  const pos = cam?.position || fallbackSnapCam?.position;
+  const px = Array.isArray(pos) ? (pos[0] || 0) : (pos?.x ?? 0);
+  const py = Array.isArray(pos) ? (pos[1] || 0) : (pos?.y ?? 0);
+  const pz = Array.isArray(pos) ? (pos[2] || 0) : (pos?.z ?? 520);
+  const d = Math.hypot(px - tx, py - ty, pz - tz);
+  if (isOrthoCamera(cam)) {
+    const top = Number(cam.top);
+    const bottom = Number(cam.bottom);
+    const zoom = Math.max(1e-6, Number(cam.zoom) || 1);
+    const span = Number.isFinite(top) && Number.isFinite(bottom) && Math.abs(top - bottom) > 1e-12
+      ? Math.abs(top - bottom)
+      : 200;
+    return {d, fovH: span / zoom, isOrtho: true, fovDeg: null};
+  }
+  if (!cam && fallbackSnapCam?.projection === "ortho" && Number.isFinite(+fallbackSnapCam.orthoTop)) {
+    const zoom = Math.max(1e-6, Number(fallbackSnapCam.orthoZoom) || 1);
+    return {d, fovH: (2 * Math.abs(+fallbackSnapCam.orthoTop)) / zoom, isOrtho: true, fovDeg: null};
+  }
+  const fovDeg = Number.isFinite(cam?.fov) && cam.fov > 0
+    ? cam.fov
+    : (Number.isFinite(+fallbackSnapCam?.fov) && +fallbackSnapCam.fov > 0 ? +fallbackSnapCam.fov : 22);
+  return {d, fovH: 2 * d * Math.tan((fovDeg * Math.PI) / 360), isOrtho: false, fovDeg};
 }
 
 export function getFieldTexInfo(species, mode, weight = "nH", emisLine = "Ha_6563") {
@@ -569,19 +678,19 @@ export function buildLatexCaption(viewer) {
   const info = getLegendInfo(viewer);
   const fTex = getFieldTexInfo(m.species, m.mode, m.snap.weight || "nH", viewer.emissionLine || m.snap.emissionLine || "Ha_6563");
   const cam = m.snap.camera || {position: [0, 0, 520], target: [0, 0, 0]};
-  const dist = Math.round(Math.hypot(
-    (cam.position?.[0] || 0) - (cam.target?.[0] || 0),
-    (cam.position?.[1] || 0) - (cam.target?.[1] || 0),
-    (cam.position?.[2] || 0) - (cam.target?.[2] || 0)
-  ));
-  const fovKpc = +(2 * dist * Math.tan((viewer.camera?.fov || 22) * Math.PI / 360)).toFixed(1);
+  const {fovH} = viewer.camera
+    ? getCameraViewHeightKpc(viewer.camera, viewer.controls?.target ?? cam.target, cam)
+    : (typeof viewer.hVis === "function"
+      ? {fovH: 2 * viewer.hVis()}
+      : getCameraViewHeightKpc(null, cam.target, cam));
+  const fovKpc = +fovH.toFixed(1);
   const fovStr = fovKpc < 2 ? `${Math.round(fovKpc * 1000)}\\,\\mathrm{pc}` : `${Math.round(fovKpc)}\\,\\mathrm{kpc}`;
   const starsNote = viewer.stars ? `, composited with $g, r, i$ asinh stellar light${m.snap.layers?.dust !== false ? ` and 3D ${m.dustLawName} dust attenuation` : ""}` : "";
-  const sel = m.snap.selectedSightline ? `, with sightline \\texttt{${String(m.snap.selectedSightline).replace(/_/g, "\\_")}} highlighted` : "";
+  const sel = m.snap.selectedSightline ? `, with sightline \\texttt{${escLatex(m.snap.selectedSightline)}} highlighted` : "";
   const massTex = (m.logMstar !== null && m.logM200c !== null)
     ? `$\\log_{10}(M_*/\\mathrm{M_\\odot}) = ${(+m.logMstar).toFixed(2)}$, $\\log_{10}(M_{200\\mathrm{c}}/\\mathrm{M_\\odot}) = ${(+m.logM200c).toFixed(2)}$, `
     : "";
-  return `\\caption{Three-dimensional ${m.mode === "volume" ? "ray-marched volume rendering" : "projected integral map"} of ${fTex.desc} (${info.lo} to ${info.hi}) across the circumgalactic medium of ${m.sim} (Snap ${m.snapshot}) ${m.nounLower} ${m.galId} at $z = ${Number(m.z).toFixed(2)}$ (${massTex}$R_{200\\mathrm{c}} = ${Math.round(m.R200c)}\\,\\mathrm{kpc}$, field of view ${fovStr}${starsNote}${sel}).}`;
+  return `\\caption{Three-dimensional ${m.mode === "volume" ? "ray-marched volume rendering" : "projected integral map"} of ${fTex.desc} (${info.lo} to ${info.hi}) across the circumgalactic medium of ${escLatex(m.sim)} (Snap ${m.snapshot}) ${escLatex(m.nounLower)} ${escLatex(m.galId)} at $z = ${Number(m.z).toFixed(2)}$ (${massTex}$R_{200\\mathrm{c}} = ${Math.round(m.R200c)}\\,\\mathrm{kpc}$, field of view ${fovStr}${starsNote}${sel}).}`;
 }
 
 export function buildFigureVisualCaption(viewer) {
@@ -589,19 +698,18 @@ export function buildFigureVisualCaption(viewer) {
   const info = getLegendInfo(viewer);
   const fTex = getFieldTexInfo(m.species, m.mode, m.snap.weight || "nH", viewer.emissionLine || m.snap.emissionLine || "Ha_6563");
   const cam = m.snap.camera || {position: [0, 0, 520], target: [0, 0, 0]};
-  const dist = Math.hypot(
-    (cam.position?.[0] || 0) - (cam.target?.[0] || 0),
-    (cam.position?.[1] || 0) - (cam.target?.[1] || 0),
-    (cam.position?.[2] || 0) - (cam.target?.[2] || 0)
-  );
-  const fovKpc = 2 * dist * Math.tan((viewer.camera?.fov || 22) * Math.PI / 360);
+  const {fovH: fovKpc} = viewer.camera
+    ? getCameraViewHeightKpc(viewer.camera, viewer.controls?.target ?? cam.target, cam)
+    : (typeof viewer.hVis === "function"
+      ? {fovH: 2 * viewer.hVis()}
+      : getCameraViewHeightKpc(null, cam.target, cam));
   const fovStr = fovKpc < 2 ? `${Math.round(fovKpc * 1000)} pc` : `${Math.round(fovKpc)} kpc`;
   const starsNote = viewer.stars ? `, with $g, r, i$ stellar composite${m.snap.layers?.dust !== false ? ` and 3D dust (${m.dustLawShort})` : ""}` : "";
-  const sel = m.snap.selectedSightline ? `; selected ray ${m.snap.selectedSightline}` : "";
+  const sel = m.snap.selectedSightline ? `; selected ray ${escLatex(m.snap.selectedSightline)}` : "";
   const massNote = (m.logMstar !== null && m.logM200c !== null)
     ? `, $\\log_{10}(M_{*}/\\mathrm{M}_{\\odot}) = ${(+m.logMstar).toFixed(2)}$, $\\log_{10}(M_{200\\mathrm{c}}/\\mathrm{M}_{\\odot}) = ${(+m.logM200c).toFixed(2)}$`
     : "";
-  return `Figure: ${m.sim} (Snap ${m.snapshot}) ${m.nounLower} ${m.galId} ($z = ${Number(m.z).toFixed(2)}$${massNote}, $R_{200\\mathrm{c}} = ${Math.round(m.R200c)}$ kpc). ${m.mode === "volume" ? "Ray-marched 3D volume render" : "Projected 3D map"} of ${fTex.math} over [${info.lo}, ${info.hi}] across a ${fovStr} field of view${starsNote}${sel}.`;
+  return `Figure: ${escLatex(m.sim)} (Snap ${m.snapshot}) ${escLatex(m.nounLower)} ${escLatex(m.galId)} ($z = ${Number(m.z).toFixed(2)}$${massNote}, $R_{200\\mathrm{c}} = ${Math.round(m.R200c)}$ kpc). ${m.mode === "volume" ? "Ray-marched 3D volume render" : "Projected 3D map"} of ${fTex.math} over [${info.lo}, ${info.hi}] across a ${fovStr} field of view${starsNote}${sel}.`;
 }
 
 export function buildLatexFigureBlock(viewer, pdfFilename) {
@@ -695,9 +803,7 @@ export function getLegendInfo(viewer) {
 export function getScaleInfo(viewer, widthPx, heightPx) {
   const cam = viewer.camera;
   const tgt = viewer.controls?.target || {x: 0, y: 0, z: 0};
-  const d = cam?.position ? cam.position.distanceTo(tgt) : 520;
-  const fovDeg = cam?.fov || 22;
-  const fovH = 2 * d * Math.tan((fovDeg * Math.PI) / 360);
+  const {d, fovH} = getCameraViewHeightKpc(cam, tgt);
   const aspect = (widthPx || 600) / Math.max(1, heightPx || 600);
   const fovW = fovH * aspect;
   const pxPerKpc = (heightPx || 600) / Math.max(1e-12, fovH);
@@ -766,53 +872,159 @@ export function projectVisibleSightlines(viewer, width, height) {
   const cam = viewer.camera;
   const app = viewer.app || (typeof window !== "undefined" ? window.tngApp : null);
   if (!T || !cam || !app || typeof app.entries !== "function") return [];
-  cam.updateMatrixWorld(true);
-  cam.updateProjectionMatrix();
 
-  const snap = typeof viewer.getSceneSnapshot === "function" ? viewer.getSceneSnapshot() : {};
-  const linesMode = snap.linesMode || "selected";
-  const selId = snap.selectedSightline || app.getState?.()?.id || null;
-  if (linesMode === "none") return [];
+  const isOrtho = isOrthoCamera(cam);
+  const oldAspect = cam.aspect;
+  const oldLeft = cam.left;
+  const oldRight = cam.right;
+  const targetAspect = (Number(width) || 0) / Math.max(1, Number(height) || 1);
 
-  const all = app.entries() || [];
-  const hasEnds = e => !!e && Array.isArray(e.p0) && Array.isArray(e.p1) && e.p0.length === 3 && e.p1.length === 3;
-  const filtered = all.filter(hasEnds).filter(e =>
-    linesMode === "all" ||
-    (linesMode === "showcase" && (e.star || +e.n_showcase_ions >= 1 || e.source === "generated")) ||
-    (linesMode === "selected" && e.id === selId)
-  );
+  try {
+    if (width > 0 && height > 0) {
+      if (isOrtho) {
+        const oHalf = Math.abs((cam.top ?? 100) - (cam.bottom ?? -100)) * 0.5 || 100;
+        cam.left = -oHalf * targetAspect;
+        cam.right = oHalf * targetAspect;
+      } else {
+        cam.aspect = targetAspect;
+      }
+    }
+    cam.updateMatrixWorld(true);
+    cam.updateProjectionMatrix();
 
-  const v = new T.Vector3();
-  const projectPt = pt => {
-    v.set(pt[0], pt[1], pt[2]).applyMatrix4(cam.matrixWorldInverse);
-    if (v.z > -cam.near) return null;
-    v.applyMatrix4(cam.projectionMatrix);
-    return [((v.x + 1) / 2) * width, ((1 - v.y) / 2) * height];
-  };
+    const snap = typeof viewer.getSceneSnapshot === "function" ? viewer.getSceneSnapshot() : {};
+    const linesMode = snap.linesMode || "selected";
+    const selId = snap.selectedSightline || app.getState?.()?.id || null;
+    if (linesMode === "none") return [];
 
-  const out = [];
-  for (const e of filtered) {
-    const a = projectPt(e.p0), b = projectPt(e.p1);
-    if (!a || !b) continue;
-    const kind = e.orientation === "custom" || e.kind === "endpoints" ? "custom" : e.source === "generated" ? "generated" : "library";
-    const color = e.id === selId ? "#e9eef4" : kind === "custom" ? "#f39a5c" : kind === "generated" ? "#7db2f0" : "#8d97a6";
-    out.push({
-      id: e.id,
-      selected: e.id === selId,
-      kind,
-      color,
-      x1: +a[0].toFixed(2),
-      y1: +a[1].toFixed(2),
-      x2: +b[0].toFixed(2),
-      y2: +b[1].toFixed(2),
-      b_kpc: e.b_kpc ?? null,
-      orientation: e.orientation || kind,
-      azimuth_deg: e.azimuth_deg ?? null,
-      logN: e.logN || {}
+    const all = app.entries() || [];
+    const hasEnds = e => !!e && Array.isArray(e.p0) && Array.isArray(e.p1) && e.p0.length === 3 && e.p1.length === 3;
+    const filtered = all.filter(hasEnds).filter(e =>
+      linesMode === "all" ||
+      (linesMode === "showcase" && (e.star || +e.n_showcase_ions >= 1 || e.source === "generated")) ||
+      (linesMode === "selected" && e.id === selId)
+    );
+
+    const v0 = new T.Vector3();
+    const v1 = new T.Vector3();
+    const zNear = -Math.max(cam.near || 1e-4, 1e-4);
+    const clipAndProject = (p0, p1) => {
+      v0.set(p0[0], p0[1], p0[2]).applyMatrix4(cam.matrixWorldInverse);
+      v1.set(p1[0], p1[1], p1[2]).applyMatrix4(cam.matrixWorldInverse);
+      if (!isOrtho) {
+        if (v0.z > zNear && v1.z > zNear) return null;
+        if (v0.z > zNear) {
+          const t = (zNear - v0.z) / (v1.z - v0.z);
+          v0.lerp(v1, t);
+        } else if (v1.z > zNear) {
+          const t = (zNear - v1.z) / (v0.z - v1.z);
+          v1.lerp(v0, t);
+        }
+      }
+      v0.applyMatrix4(cam.projectionMatrix);
+      v1.applyMatrix4(cam.projectionMatrix);
+      return [
+        [((v0.x + 1) / 2) * width, ((1 - v0.y) / 2) * height],
+        [((v1.x + 1) / 2) * width, ((1 - v1.y) / 2) * height],
+      ];
+    };
+
+    const out = [];
+    for (const e of filtered) {
+      const seg = clipAndProject(e.p0, e.p1);
+      if (!seg) continue;
+      const [a, b] = seg;
+      const kind = e.orientation === "custom" || e.kind === "endpoints" ? "custom" : e.source === "generated" ? "generated" : "library";
+      const color = e.id === selId ? "#e9eef4" : kind === "custom" ? "#f39a5c" : kind === "generated" ? "#7db2f0" : "#8d97a6";
+      out.push({
+        id: e.id,
+        selected: e.id === selId,
+        kind,
+        color,
+        x1: +a[0].toFixed(2),
+        y1: +a[1].toFixed(2),
+        x2: +b[0].toFixed(2),
+        y2: +b[1].toFixed(2),
+        b_kpc: e.b_kpc ?? null,
+        orientation: e.orientation || kind,
+        azimuth_deg: e.azimuth_deg ?? null,
+        logN: e.logN || {}
+      });
+    }
+    out.sort((a, b) => (a.selected ? 1 : 0) - (b.selected ? 1 : 0));
+    return out;
+  } finally {
+    if (isOrtho) {
+      cam.left = oldLeft;
+      cam.right = oldRight;
+    } else {
+      cam.aspect = oldAspect;
+    }
+    cam.updateProjectionMatrix();
+  }
+}
+
+/* ---- Composite active WebGPU / Astro-3DGS overlays aspect-preservingly ---- */
+function compositeActiveStageOverlays(targetCanvas, viewer) {
+  if (!targetCanvas || targetCanvas.width <= 0 || targetCanvas.height <= 0) return targetCanvas;
+  const stageEl = viewer?.el?.closest?.("#v3d-stage") || viewer?.el?.parentElement || null;
+  if (!stageEl || typeof stageEl.querySelector !== "function") return targetCanvas;
+  const candidates = [];
+  const wgpu = stageEl.querySelector("#v3d-webgpu-canvas");
+  if (wgpu && !wgpu.hidden && wgpu.style?.display !== "none" && Number(wgpu.width) > 0 && Number(wgpu.height) > 0) {
+    const op = Number.parseFloat(wgpu.style?.opacity || "");
+    candidates.push({
+      el: wgpu,
+      blend: wgpu.style?.mixBlendMode || "screen",
+      alpha: Number.isFinite(op) ? Math.max(0, Math.min(1, op)) : 0.42,
     });
   }
-  out.sort((a, b) => (a.selected ? 1 : 0) - (b.selected ? 1 : 0));
-  return out;
+  const splat = stageEl.querySelector("#v3d-astro-splat-canvas");
+  if (
+    splat &&
+    !splat.hidden &&
+    splat.style?.display !== "none" &&
+    splat.dataset?.splatActive !== "false" &&
+    Number(splat.width) > 0 &&
+    Number(splat.height) > 0
+  ) {
+    const op = Number.parseFloat(splat.style?.opacity || "");
+    candidates.push({
+      el: splat,
+      blend: splat.style?.mixBlendMode || "",
+      alpha: Number.isFinite(op) ? Math.max(0, Math.min(1, op)) : 1.0,
+    });
+  }
+  if (candidates.length === 0) return targetCanvas;
+  const ctx = targetCanvas.getContext("2d");
+  if (!ctx) return targetCanvas;
+  const dstW = targetCanvas.width, dstH = targetCanvas.height;
+  const dstAspect = dstW / Math.max(1, dstH);
+  for (const item of candidates) {
+    const src = item.el;
+    const srcW = Number(src.width), srcH = Number(src.height);
+    const srcAspect = srcW / Math.max(1, srcH);
+    try {
+      ctx.save();
+      if (item.blend && item.blend !== "normal") ctx.globalCompositeOperation = item.blend;
+      ctx.globalAlpha = item.alpha;
+      if (Math.abs(srcAspect - dstAspect) < 1e-3) {
+        ctx.drawImage(src, 0, 0, dstW, dstH);
+      } else if (srcAspect > dstAspect) {
+        // Wider source: match vertical FOV and center-crop horizontally
+        const cropW = srcH * dstAspect;
+        const sx = (srcW - cropW) * 0.5;
+        ctx.drawImage(src, sx, 0, cropW, srcH, 0, 0, dstW, dstH);
+      } else {
+        // Taller source: match vertical FOV and center-place horizontally
+        const drawW = dstH * srcAspect;
+        const dx = (dstW - drawW) * 0.5;
+        ctx.drawImage(src, 0, 0, srcW, srcH, dx, 0, drawW, dstH);
+      }
+      ctx.restore();
+    } catch { /* ignore unready overlay */ }
+  }
+  return targetCanvas;
 }
 
 /* ---- Exact 8-frame Sub-Pixel Accumulated High-DPI Renderer ---- */
@@ -821,9 +1033,17 @@ export async function renderHighDPI(viewer, opts = {}) {
   const maxDim = scale >= 4 ? 2400 : scale >= 2 ? 1600 : 1024;
   const baseW = viewer.el?.clientWidth || viewer.canvas?.clientWidth || 680;
   const baseH = viewer.el?.clientHeight || viewer.canvas?.clientHeight || 680;
-  const aspect = baseW / Math.max(1, baseH);
-  let W = Math.round(baseW * scale);
-  let H = Math.round(baseH * scale);
+  const explicitAspect = Number.isFinite(+opts.aspect) && +opts.aspect > 0 ? +opts.aspect : null;
+  const aspect = explicitAspect ?? (baseW / Math.max(1, baseH));
+  let W, H;
+  if (explicitAspect !== null) {
+    const baseDim = Math.max(baseW, baseH);
+    if (aspect >= 1) { H = Math.round(baseDim * scale); W = Math.max(1, Math.round(H * aspect)); }
+    else { W = Math.round(baseDim * scale); H = Math.max(1, Math.round(W / aspect)); }
+  } else {
+    W = Math.round(baseW * scale);
+    H = Math.round(baseH * scale);
+  }
   if (Math.max(W, H) > maxDim) {
     if (W >= H) { W = maxDim; H = Math.max(1, Math.round(maxDim / aspect)); }
     else { H = maxDim; W = Math.max(1, Math.round(maxDim * aspect)); }
@@ -831,6 +1051,7 @@ export async function renderHighDPI(viewer, opts = {}) {
 
   const transparent = opts.background === "transparent";
   const includeSceneLines = opts.sceneLines !== false;
+  const backdrop = getStageBackdrop(viewer, null);
 
   const T = viewer.THREE;
   const renderer = viewer.renderer;
@@ -839,24 +1060,49 @@ export async function renderHighDPI(viewer, opts = {}) {
     const cv = document.createElement("canvas");
     cv.width = W; cv.height = H;
     const ctx = cv.getContext("2d");
-    if (!transparent) { ctx.fillStyle = BG_HEX; ctx.fillRect(0, 0, W, H); }
-    if (viewer.canvas) { try { ctx.drawImage(viewer.canvas, 0, 0, W, H); } catch { /* ignore */ } }
-    const finalCv = typeof viewer.compositePostFxToCanvas === "function" ? viewer.compositePostFxToCanvas(cv) : cv;
+    if (!ctx) return {canvas: cv, width: W, height: H, scale};
+    if (!transparent) { ctx.fillStyle = backdrop.hex; ctx.fillRect(0, 0, W, H); }
+    if (viewer.canvas) {
+      try {
+        const srcW = viewer.canvas.width || W, srcH = viewer.canvas.height || H;
+        const srcAspect = srcW / Math.max(1, srcH);
+        if (Math.abs(srcAspect - aspect) < 1e-3) {
+          ctx.drawImage(viewer.canvas, 0, 0, W, H);
+        } else if (srcAspect > aspect) {
+          const cropW = srcH * aspect;
+          ctx.drawImage(viewer.canvas, (srcW - cropW) * 0.5, 0, cropW, srcH, 0, 0, W, H);
+        } else {
+          const drawW = H * srcAspect;
+          ctx.drawImage(viewer.canvas, 0, 0, srcW, srcH, (W - drawW) * 0.5, 0, drawW, H);
+        }
+      } catch { /* ignore */ }
+    }
+    const postCv = typeof viewer.compositePostFxToCanvas === "function" ? viewer.compositePostFxToCanvas(cv) : cv;
+    const finalCv = compositeActiveStageOverlays(postCv, viewer);
     return {canvas: finalCv, width: W, height: H, scale};
   }
 
   if (typeof viewer.drawNow === "function") viewer.drawNow();
 
   const cam = viewer.camera;
+  const isOrtho = isOrthoCamera(cam);
   const oldAspect = cam.aspect;
+  const oldLeft = cam.left;
+  const oldRight = cam.right;
   const oldPxAng = U.uPxAng.value;
   const oldSpv = U.uSpv.value;
   const oldExact = U.uExact.value;
   const oldSubX = U.uSub.value.x, oldSubY = U.uSub.value.y;
   const oldAccW = U.uAccW.value;
+  const oldFrame = U.uFrame ? U.uFrame.value : undefined;
   const oldBg = U.uBg.value.clone();
+  const activeBackdrop = getStageBackdrop(viewer, oldBg);
   const prevTarget = renderer.getRenderTarget();
   const prevAutoClear = renderer.autoClear;
+  const prevClearColor = typeof renderer.getClearColor === "function" && T.Color
+    ? renderer.getClearColor(new T.Color())
+    : null;
+  const prevClearAlpha = typeof renderer.getClearAlpha === "function" ? renderer.getClearAlpha() : 1;
 
   const accType = renderer.extensions?.has?.("EXT_color_buffer_float") || renderer.extensions?.has?.("EXT_color_buffer_half_float")
     ? T.HalfFloatType : T.UnsignedByteType;
@@ -864,79 +1110,130 @@ export async function renderHighDPI(viewer, opts = {}) {
 
   const render8Pass = bgVec => {
     const rt = new T.WebGLRenderTarget(W, H, rtOpts);
-    U.uBg.value.set(bgVec[0], bgVec[1], bgVec[2]);
-    U.uExact.value = 1;
-    const dT = cam.position.distanceTo(viewer.controls?.target || new T.Vector3());
-    const hVis = dT * Math.tan((cam.fov * Math.PI) / 360);
-    U.uSpv.value = hVis < 30 ? 2.0 : 1.0;
-    U.uPxAng.value = (2 * Math.tan((cam.fov * Math.PI) / 360)) / Math.max(H, 1);
-
-    renderer.setRenderTarget(rt);
-    renderer.setClearColor(new T.Color(bgVec[0], bgVec[1], bgVec[2]), 1);
-    renderer.clear(true, false, false);
-    renderer.autoClear = false;
-    for (let k = 0; k < ACC_N; k++) {
-      const [sx, sy] = SUB[k];
-      U.uSub.value.set((2 * sx) / W, (2 * sy) / H);
-      U.uAccW.value = 1 / (k + 1);
-      U.uFrame.value = (k + 1) % 1024;
-      renderer.render(viewer.volScene, cam);
-    }
-    if (includeSceneLines && viewer.scene) {
-      const guidesWas = viewer.scene.children[0]?.visible;
-      const linesWas = viewer.scene.children[1]?.visible;
-      const selWas = viewer.scene.children[2]?.visible;
-      if (opts.guides === false && viewer.scene.children[0]) viewer.scene.children[0].visible = false;
-      if (opts.sightlines === false) {
-        if (viewer.scene.children[1]) viewer.scene.children[1].visible = false;
-        if (viewer.scene.children[2]) viewer.scene.children[2].visible = false;
-      }
-      renderer.render(viewer.scene, cam);
-      if (viewer.scene.children[0] && guidesWas !== undefined) viewer.scene.children[0].visible = guidesWas;
-      if (viewer.scene.children[1] && linesWas !== undefined) viewer.scene.children[1].visible = linesWas;
-      if (viewer.scene.children[2] && selWas !== undefined) viewer.scene.children[2].visible = selWas;
-    }
-
-    const readRT = new T.WebGLRenderTarget(W, H, {type: T.UnsignedByteType, format: T.RGBAFormat, depthBuffer: false, stencilBuffer: false});
+    const readRT = new T.WebGLRenderTarget(W, H, {type: T.UnsignedByteType, format: T.RGBAFormat, depthBuffer: true, stencilBuffer: false});
     const blitSc = new T.Scene(), blitCm = new T.OrthographicCamera(-1, 1, 1, -1, 0, 1);
-    const blitMt = new T.ShaderMaterial({
-      uniforms: {uTex: {value: rt.texture}},
-      depthTest: false, depthWrite: false,
-      vertexShader: `out vec2 vUv; void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`,
-      fragmentShader: `uniform sampler2D uTex; in vec2 vUv; out vec4 o; void main() { o = vec4(texture(uTex, vUv).rgb, 1.0); }`,
-      glslVersion: T.GLSL3
-    });
+    const viewerBlitMat = viewer.blitMat || (typeof viewer.getBlitMaterial === "function" ? viewer.getBlitMaterial() : null);
+    const useViewerBlit = Boolean(viewerBlitMat && viewerBlitMat.uniforms?.uTex);
+    const blitMt = useViewerBlit
+      ? viewerBlitMat
+      : new T.ShaderMaterial({
+          uniforms: {uTex: {value: rt.texture}},
+          depthTest: false, depthWrite: false,
+          vertexShader: `out vec2 vUv; void main() { vUv = uv; gl_Position = vec4(position.xy, 0.0, 1.0); }`,
+          fragmentShader: `uniform sampler2D uTex; in vec2 vUv; out vec4 o; void main() { o = vec4(texture(uTex, vUv).rgb, 1.0); }`,
+          glslVersion: T.GLSL3
+        });
+    const prevBlitTex = useViewerBlit ? blitMt.uniforms.uTex.value : null;
+    const prevBlitTexelX = useViewerBlit ? blitMt.uniforms.uTexel?.value?.x : undefined;
+    const prevBlitTexelY = useViewerBlit ? blitMt.uniforms.uTexel?.value?.y : undefined;
     const quad = new T.Mesh(new T.PlaneGeometry(2, 2), blitMt);
     blitSc.add(quad);
-    renderer.setRenderTarget(readRT);
-    renderer.autoClear = true;
-    renderer.render(blitSc, blitCm);
 
-    const pixels = new Uint8Array(W * H * 4);
-    renderer.readRenderTargetPixels(readRT, 0, 0, W, H, pixels);
+    try {
+      U.uBg.value.set(bgVec[0], bgVec[1], bgVec[2]);
+      U.uExact.value = 1;
+      const {fovH} = getCameraViewHeightKpc(cam, viewer.controls?.target || new T.Vector3());
+      const hVis = fovH * 0.5;
+      U.uSpv.value = hVis < 30 ? 2.0 : 1.0;
+      U.uPxAng.value = isOrtho
+        ? fovH / Math.max(H, 1)
+        : (2 * Math.tan(((Number.isFinite(cam.fov) ? cam.fov : 22) * Math.PI) / 360)) / Math.max(H, 1);
 
-    quad.geometry.dispose();
-    blitMt.dispose();
-    readRT.dispose();
-    rt.dispose();
-    return pixels;
+      renderer.setRenderTarget(rt);
+      renderer.setClearColor(new T.Color(bgVec[0], bgVec[1], bgVec[2]), 1);
+      renderer.clear(true, false, false);
+      renderer.autoClear = false;
+      for (let k = 0; k < ACC_N; k++) {
+        const [sx, sy] = SUB[k];
+        U.uSub.value.set((2 * sx) / W, (2 * sy) / H);
+        U.uAccW.value = 1 / (k + 1);
+        if (U.uFrame) U.uFrame.value = (k + 1) % 1024;
+        renderer.render(viewer.volScene, cam);
+      }
+
+      if (useViewerBlit) {
+        blitMt.uniforms.uTex.value = rt.texture;
+        if (blitMt.uniforms.uTexel?.value?.set) {
+          blitMt.uniforms.uTexel.value.set(1 / Math.max(1, W), 1 / Math.max(1, H));
+        }
+      }
+      renderer.setRenderTarget(readRT);
+      renderer.autoClear = true;
+      renderer.render(blitSc, blitCm);
+
+      if (includeSceneLines && viewer.scene) {
+        const guidesWas = viewer.scene.children[0]?.visible;
+        const linesWas = viewer.scene.children[1]?.visible;
+        const selWas = viewer.scene.children[2]?.visible;
+        if (opts.guides === false && viewer.scene.children[0]) viewer.scene.children[0].visible = false;
+        if (opts.sightlines === false) {
+          if (viewer.scene.children[1]) viewer.scene.children[1].visible = false;
+          if (viewer.scene.children[2]) viewer.scene.children[2].visible = false;
+        }
+        try {
+          renderer.autoClear = false;
+          renderer.clearDepth?.();
+          renderer.render(viewer.scene, cam);
+        } finally {
+          if (viewer.scene.children[0] && guidesWas !== undefined) viewer.scene.children[0].visible = guidesWas;
+          if (viewer.scene.children[1] && linesWas !== undefined) viewer.scene.children[1].visible = linesWas;
+          if (viewer.scene.children[2] && selWas !== undefined) viewer.scene.children[2].visible = selWas;
+        }
+      }
+
+      const pixels = new Uint8Array(W * H * 4);
+      renderer.readRenderTargetPixels(readRT, 0, 0, W, H, pixels);
+      return pixels;
+    } finally {
+      if (useViewerBlit) {
+        blitMt.uniforms.uTex.value = prevBlitTex;
+        if (blitMt.uniforms.uTexel?.value?.set && prevBlitTexelX !== undefined && prevBlitTexelY !== undefined) {
+          blitMt.uniforms.uTexel.value.set(prevBlitTexelX, prevBlitTexelY);
+        }
+      } else {
+        blitMt.dispose?.();
+      }
+      quad.geometry?.dispose?.();
+      readRT.dispose?.();
+      rt.dispose?.();
+    }
   };
 
   let outPixels;
   try {
-    cam.aspect = W / H;
+    if (isOrtho) {
+      const oHalf = Math.abs((cam.top ?? 100) - (cam.bottom ?? -100)) * 0.5 || 100;
+      cam.left = -oHalf * (W / H);
+      cam.right = oHalf * (W / H);
+    } else {
+      cam.aspect = W / H;
+    }
     cam.updateProjectionMatrix();
 
     if (!transparent) {
-      outPixels = render8Pass([BG_RGB[0] / 255, BG_RGB[1] / 255, BG_RGB[2] / 255]);
+      outPixels = render8Pass(activeBackdrop.vec);
     } else {
       const pxBlack = render8Pass([0, 0, 0]);
       const pxWhite = render8Pass([1, 1, 1]);
+      const viewerBlitMat = viewer.blitMat || (typeof viewer.getBlitMaterial === "function" ? viewer.getBlitMaterial() : null);
+      const evalBlitScalar = (x) => {
+        const u = viewerBlitMat?.uniforms;
+        if (!u) return x;
+        let c = x * (Number.isFinite(+u.uExposure?.value) ? +u.uExposure.value : 1);
+        const tm = u.uToneMode?.value ?? 0;
+        if (tm === 2) c = Math.max(0, Math.min(1, (c * (2.51 * c + 0.03)) / (c * (2.43 * c + 0.59) + 0.14)));
+        else if (tm === 1) c = c / (1 + c);
+        c = (c - 0.5) * (Number.isFinite(+u.uContrast?.value) ? +u.uContrast.value : 1) + 0.5;
+        return Math.max(0, Math.min(1, c));
+      };
+      const bgB = evalBlitScalar(0);
+      const bgW = evalBlitScalar(1);
+      const bgSpan = Math.max(1e-3, bgW - bgB);
       outPixels = new Uint8Array(W * H * 4);
       for (let i = 0; i < pxBlack.length; i += 4) {
         const rb = pxBlack[i] / 255, gb = pxBlack[i + 1] / 255, bb = pxBlack[i + 2] / 255;
         const rw = pxWhite[i] / 255, gw = pxWhite[i + 1] / 255, bw = pxWhite[i + 2] / 255;
-        const trans = Math.max(0, Math.min(1, ((rw - rb) + (gw - gb) + (bw - bb)) / 3));
+        const trans = Math.max(0, Math.min(1, (((rw - rb) + (gw - gb) + (bw - bb)) / 3) / bgSpan));
         const alpha = Math.max(0, Math.min(1, 1 - trans));
         const lum = Math.max(rb, gb, bb);
         const aFinal = Math.max(alpha, lum);
@@ -951,17 +1248,27 @@ export async function renderHighDPI(viewer, opts = {}) {
       }
     }
   } finally {
-    cam.aspect = oldAspect;
+    if (isOrtho) {
+      cam.left = oldLeft;
+      cam.right = oldRight;
+    } else {
+      cam.aspect = oldAspect;
+    }
     cam.updateProjectionMatrix();
     U.uPxAng.value = oldPxAng;
     U.uSpv.value = oldSpv;
     U.uExact.value = oldExact;
     U.uSub.value.set(oldSubX, oldSubY);
     U.uAccW.value = oldAccW;
+    if (U.uFrame && oldFrame !== undefined) U.uFrame.value = oldFrame;
     U.uBg.value.copy(oldBg);
     renderer.setRenderTarget(prevTarget);
     renderer.autoClear = prevAutoClear;
-    renderer.setClearColor(new T.Color(BG_HEX), 1);
+    if (prevClearColor && typeof renderer.setClearColor === "function") {
+      renderer.setClearColor(prevClearColor, prevClearAlpha);
+    } else {
+      renderer.setClearColor(oldBg, 1);
+    }
     if (typeof viewer.drawNow === "function") viewer.drawNow();
   }
 
@@ -969,6 +1276,7 @@ export async function renderHighDPI(viewer, opts = {}) {
   cv.width = W;
   cv.height = H;
   const ctx = cv.getContext("2d");
+  if (!ctx) return {canvas: cv, width: W, height: H, scale};
   const imgData = ctx.createImageData(W, H);
   const dst = imgData.data;
   const rowBytes = W * 4;
@@ -978,7 +1286,8 @@ export async function renderHighDPI(viewer, opts = {}) {
     dst.set(outPixels.subarray(srcOff, srcOff + rowBytes), dstOff);
   }
   ctx.putImageData(imgData, 0, 0);
-  const finalCv = typeof viewer.compositePostFxToCanvas === "function" ? viewer.compositePostFxToCanvas(cv) : cv;
+  const postCv = typeof viewer.compositePostFxToCanvas === "function" ? viewer.compositePostFxToCanvas(cv) : cv;
+  const finalCv = compositeActiveStageOverlays(postCv, viewer);
   return {canvas: finalCv, width: W, height: H, scale};
 }
 
@@ -1011,10 +1320,10 @@ export function getPubLayout(viewer, opts = {}) {
 
 /* ---- 1. exportPNG: 400 DPI Publication PNG Figure (or clean stage-only PNG when opts.rawStage) ---- */
 export async function exportPNG(viewer, opts = {}) {
-  const volRender = await renderHighDPI(viewer, opts);
+  const L = getPubLayout(viewer, opts);
+  const volRender = await renderHighDPI(viewer, {aspect: L.fw / L.fh, ...opts});
   const dpi = Number(opts.dpi) || 400;
   const scaleFactor = dpi / 72; // 400 / 72 = 5.5556 px per pt
-  const L = getPubLayout(viewer, opts);
   const W = Math.round(L.PW * scaleFactor);
   const H = Math.round(L.PH * scaleFactor);
 
@@ -1022,6 +1331,7 @@ export async function exportPNG(viewer, opts = {}) {
   figCanvas.width = W;
   figCanvas.height = H;
   const ctx = figCanvas.getContext("2d");
+  if (!ctx) throw new Error("2D canvas context unavailable for PNG export");
 
   const darkTheme = opts.background === "dark";
   const transparent = opts.background === "transparent";
@@ -1029,6 +1339,7 @@ export async function exportPNG(viewer, opts = {}) {
   const ink = darkTheme ? "#e9eef4" : "#111111";
   const muted = darkTheme ? "#b3bdc9" : "#2b2b2b";
   const spineCol = darkTheme ? "#b3bdc9" : "#111111";
+  const stageBg = getStageBackdrop(viewer, viewer?.uniforms?.uBg?.value || null);
 
   if (!transparent) {
     ctx.fillStyle = pageBg;
@@ -1040,8 +1351,10 @@ export async function exportPNG(viewer, opts = {}) {
 
   // Draw the 3D stage image inside the plot box
   ctx.save();
-  ctx.fillStyle = BG_HEX;
-  ctx.fillRect(fx, fy, fw, fh);
+  if (!transparent) {
+    ctx.fillStyle = stageBg.hex;
+    ctx.fillRect(fx, fy, fw, fh);
+  }
   try { ctx.drawImage(volRender.canvas, fx, fy, fw, fh); } catch { /* headless fallback */ }
   ctx.restore();
 
@@ -1231,14 +1544,15 @@ export async function exportPNG(viewer, opts = {}) {
 
 /* ---- 2. exportSVG: Publication Vector SVG with Computer Modern vector glyphs & vertical colorbar ---- */
 export async function exportSVG(viewer, opts = {}) {
-  const volRender = await renderHighDPI(viewer, {...opts, sceneLines: false});
+  const L = getPubLayout(viewer, opts);
+  const volRender = await renderHighDPI(viewer, {aspect: L.fw / L.fh, ...opts, sceneLines: false});
   const pngDataUrl = volRender.canvas.toDataURL("image/png");
   const m = sceneMeta(viewer);
   const leg = getLegendInfo(viewer);
-  const L = getPubLayout(viewer, opts);
   const sc = getScaleInfo(viewer, L.fw, L.fh);
   const lines = opts.sightlines === false ? [] : projectVisibleSightlines(viewer, L.fw, L.fh);
   const latex = buildLatexCaption(viewer);
+  const stageBg = getStageBackdrop(viewer, viewer?.uniforms?.uBg?.value || null);
 
   const darkTheme = opts.background === "dark";
   const transparent = opts.background === "transparent";
@@ -1361,8 +1675,8 @@ export async function exportSVG(viewer, opts = {}) {
   ${transparent ? "" : `<rect x="0" y="0" width="${L.PW}" height="${L.PH}" fill="${pageBg}"/>`}
   ${stampSvg}
   <g clip-path="url(#stage-clip)">
-    <rect x="${fx}" y="${fy}" width="${fw}" height="${fh}" fill="${BG_HEX}"/>
-    <image href="${pngDataUrl}" x="${fx}" y="${fy}" width="${fw}" height="${fh}" preserveAspectRatio="xMidYMid slice"/>
+    ${transparent ? "" : `<rect x="${fx}" y="${fy}" width="${fw}" height="${fh}" fill="${stageBg.hex}"/>`}
+    <image href="${pngDataUrl}" x="${fx}" y="${fy}" width="${fw}" height="${fh}" preserveAspectRatio="xMidYMid meet"/>
     ${guideSvg}
     ${linesSvg}
     ${scaleSvg}
@@ -1425,21 +1739,23 @@ async function deflateBytes(uint8) {
 }
 
 export async function exportPDF(viewer, opts = {}) {
-  const {canvas, width: W, height: H} = await renderHighDPI(viewer, opts);
+  const L = getPubLayout(viewer, opts);
+  const {canvas, width: W, height: H} = await renderHighDPI(viewer, {aspect: L.fw / L.fh, ...opts});
   const ctx = canvas.getContext("2d");
+  if (!ctx) throw new Error("2D canvas context unavailable for PDF export");
+  const stageBg = getStageBackdrop(viewer, viewer?.uniforms?.uBg?.value || null);
   const rgba = ctx.getImageData(0, 0, W, H).data;
   const rgb = new Uint8Array(W * H * 3);
   for (let i = 0, j = 0; i < rgba.length; i += 4, j += 3) {
     const a = rgba[i + 3] / 255;
-    rgb[j] = Math.round(rgba[i] * a + BG_RGB[0] * (1 - a));
-    rgb[j + 1] = Math.round(rgba[i + 1] * a + BG_RGB[1] * (1 - a));
-    rgb[j + 2] = Math.round(rgba[i + 2] * a + BG_RGB[2] * (1 - a));
+    rgb[j] = Math.round(rgba[i] * a + stageBg.rgb[0] * (1 - a));
+    rgb[j + 1] = Math.round(rgba[i + 1] * a + stageBg.rgb[1] * (1 - a));
+    rgb[j + 2] = Math.round(rgba[i + 2] * a + stageBg.rgb[2] * (1 - a));
   }
   const compressedImg = await deflateBytes(rgb);
 
   const m = sceneMeta(viewer);
   const leg = getLegendInfo(viewer);
-  const L = getPubLayout(viewer, opts);
   const sc = getScaleInfo(viewer, L.fw, L.fh);
 
   const PW = L.PW, PH = L.PH;
@@ -1642,7 +1958,12 @@ export async function exportSpectraPublication(spectraCanvas, meta = {}, fmt = "
   const cw = spectraCanvas.width || 800, ch = spectraCanvas.height || 600;
   const fx = 52, fw = 466, fh = +(fw * (ch / Math.max(1, cw))).toFixed(1);
   const topPad = 32, botPad = 42;
-  const capText = meta.caption || `Figure: ${meta.sim || "TNG50-1"} ${meta.noun || "subhalo"} ${meta.galId || ""} (${meta.sightlineId || "sightline"}). Absorption spectra across [${meta.vLo ?? -400}, ${meta.vHi ?? 400}] km s$^{-1}$ relative to $V_{\\mathrm{sys}}$.`;
+  const simTex = escLatex(meta.sim || "TNG50-1");
+  const nounTex = escLatex(meta.noun || "Subhalo");
+  const galTex = escLatex(meta.galId || "");
+  const rayTex = escLatex(meta.sightlineId || "sightline");
+  const hdrTitle = `${simTex}    ${nounTex} ${galTex}    Sightline ${escLatex(meta.sightlineId || "")}`;
+  const capText = meta.caption || `Figure: ${simTex} ${escLatex(meta.noun || "subhalo")} ${galTex} (${rayTex}). Absorption spectra across [${meta.vLo ?? -400}, ${meta.vHi ?? 400}] km s$^{-1}$ relative to $V_{\\mathrm{sys}}$.`;
   const capLines = wrapCMText(capText, 9.8, 464);
   const capSpace = capLines.length * 14.0 + 14;
   const PH = +(topPad + fh + botPad + capSpace).toFixed(1);
@@ -1654,9 +1975,10 @@ export async function exportSpectraPublication(spectraCanvas, meta = {}, fmt = "
     const cv = document.createElement("canvas");
     cv.width = W; cv.height = H;
     const ctx = cv.getContext("2d");
+    if (!ctx) throw new Error("2D canvas context unavailable for spectra PNG export");
     ctx.fillStyle = "#ffffff";
     ctx.fillRect(0, 0, W, H);
-    drawCMCanvas(ctx, `${meta.sim || "TNG50-1"}    ${meta.noun || "Subhalo"} ${meta.galId || ""}    Sightline ${meta.sightlineId || ""}`, (fx + fw / 2) * s, (topPad - 10) * s, 11.2 * s, {align: "center", color: "#111111"});
+    drawCMCanvas(ctx, hdrTitle, (fx + fw / 2) * s, (topPad - 10) * s, 11.2 * s, {align: "center", color: "#111111"});
     ctx.drawImage(spectraCanvas, fx * s, topPad * s, fw * s, fh * s);
     ctx.strokeStyle = "#111111";
     ctx.lineWidth = 1.05 * s;
@@ -1669,12 +1991,21 @@ export async function exportSpectraPublication(spectraCanvas, meta = {}, fmt = "
       cy += 14.0 * s;
     }
     const rawBlob = await new Promise(res => cv.toBlob(res, "image/png"));
-    const arr = new Uint8Array(await rawBlob.arrayBuffer());
-    return new Blob([injectPngDpi(arr, 400)], {type: "image/png"});
+    if (rawBlob) {
+      const arr = new Uint8Array(await rawBlob.arrayBuffer());
+      return new Blob([injectPngDpi(arr, 400)], {type: "image/png"});
+    }
+    const dataUrl = typeof cv.toDataURL === "function" ? cv.toDataURL("image/png") : "";
+    const bytes = decodePngDataUrl(dataUrl);
+    if (bytes) {
+      return new Blob([injectPngDpi(bytes, 400)], {type: "image/png"});
+    }
+    throw new Error("Spectra PNG encoding failed");
   }
 
   // Vector PDF 1.4 with Computer Modern axes & centered caption
   const ctx = spectraCanvas.getContext("2d");
+  if (!ctx) throw new Error("2D canvas context unavailable for spectra PDF export");
   const rgba = ctx.getImageData(0, 0, cw, ch).data;
   const rgb = new Uint8Array(cw * ch * 3);
   for (let i = 0, j = 0; i < rgba.length; i += 4, j += 3) {
@@ -1688,7 +2019,7 @@ export async function exportSpectraPublication(spectraCanvas, meta = {}, fmt = "
   const cmds = ["1 1 1 rg", `0 0 ${PW} ${PH} re f`];
   cmds.push("q", `${fw} 0 0 ${fh} ${fx} ${fy} cm`, "/Im0 Do", "Q");
   cmds.push("0.067 0.067 0.067 RG", "1.05 w", `${fx} ${fy} ${fw} ${fh} re S`);
-  drawCMPdf(cmds, `${meta.sim || "TNG50-1"}    ${meta.noun || "Subhalo"} ${meta.galId || ""}    Sightline ${meta.sightlineId || ""}`, fx + fw / 2, fy + fh + 10, 11.2, {align: "center", rgb: [0.07, 0.07, 0.07]});
+  drawCMPdf(cmds, hdrTitle, fx + fw / 2, fy + fh + 10, 11.2, {align: "center", rgb: [0.07, 0.07, 0.07]});
   drawCMPdf(cmds, "$V_{\\mathrm{LOS}} - V_{\\mathrm{sys}}\\ [\\mathrm{km\\,s^{-1}}]$", fx + fw / 2, fy - 28, 12.0, {align: "center", rgb: [0.07, 0.07, 0.07]});
   drawCMPdf(cmds, "Normalized flux", fx - 32, fy + fh / 2, 12.0, {align: "center", rgb: [0.07, 0.07, 0.07], rotateDeg: 90});
   let cy = fy - botPad - 4;

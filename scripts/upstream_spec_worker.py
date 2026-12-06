@@ -1641,12 +1641,12 @@ def _step_aodm(payload: Dict[str, Any]) -> Dict[str, Any]:
     # line-match, fval, and non-detection guards as crates/cgs-core/src/rbcodes_toolkit.rs.
     if rb_ok:
         try:
-            from rbcodes.GUIs.rb_spec import rb_spec  # type: ignore
-
             norm_full_flux = flux / np.maximum(cont, 1e-30)
             norm_full_err = err / np.maximum(cont, 1e-30)
             half_w = max(abs(v_min), abs(v_max), 200.0) + 100.0
             with contextlib.redirect_stdout(io.StringIO()):
+                from rbcodes.GUIs.rb_spec import rb_spec  # type: ignore
+
                 sp = rb_spec.from_data(wave, norm_full_flux, norm_full_err)
                 sp.shift_spec(float(z_abs))
                 sp.slice_spec(float(rest_wave_a), -float(half_w), float(half_w), use_vel=True)
@@ -2119,7 +2119,8 @@ def _step_trident_ray(payload: Dict[str, Any]) -> Dict[str, Any]:
                 sg.make_spectrum(ray, lines=[trident_ion_query], ly_continuum=False)
                 width_pix = 0
                 if fwhm_kms > 0.5:
-                    width_pix = max(1, int(round((obs_wave * fwhm_kms / C_KMS) / dlambda_a)))
+                    # trident.LSF(function="gaussian", width=...) passes width as sigma to astropy Gaussian1DKernel
+                    width_pix = max(1, int(round((obs_wave * fwhm_kms / C_KMS) / (2.354820045 * dlambda_a))))
                     sg.apply_lsf(function="gaussian", width=width_pix)
                 if snr_val is not None:
                     sg.add_gaussian_noise(snr_val)
@@ -2765,20 +2766,22 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     group.add_argument("--run-step", action="store_true", help="Run a spectroscopy pipeline step")
     args = parser.parse_args(argv)
 
+    real_stdout = sys.stdout
     try:
-        if args.status:
-            out = handle_status()
-        else:
-            raw_stdin = sys.stdin.read()
-            payload = json.loads(raw_stdin) if raw_stdin.strip() else {}
-            if not isinstance(payload, dict):
-                raise ValueError("Worker stdin payload must be a JSON object")
-            if args.load_spectrum:
-                out = handle_load_spectrum(payload)
+        with contextlib.redirect_stdout(sys.stderr):
+            if args.status:
+                out = handle_status()
             else:
-                out = handle_run_step(payload)
-        sys.stdout.write(json.dumps(out, allow_nan=False))
-        sys.stdout.flush()
+                raw_stdin = sys.stdin.read()
+                payload = json.loads(raw_stdin) if raw_stdin.strip() else {}
+                if not isinstance(payload, dict):
+                    raise ValueError("Worker stdin payload must be a JSON object")
+                if args.load_spectrum:
+                    out = handle_load_spectrum(payload)
+                else:
+                    out = handle_run_step(payload)
+        real_stdout.write(json.dumps(out, allow_nan=False))
+        real_stdout.flush()
         return 0
     except Exception as exc:
         sys.stderr.write(f"{type(exc).__name__}: {exc}\n")

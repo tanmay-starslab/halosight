@@ -631,5 +631,33 @@ describe('Issue #1748 — Portal dedup, ICM/IGM/ISM viewer3d parity & local3d St
     assert.ok(sent.some((m) => m.type === 'cgs:movie-end-result' && m.requestId === 'req-end'));
     assert.ok(calls.some((c) => c[0] === 'stars' && (c[1] as any).gasMix === 0.72), 'toggling gas off/on restores parked gasMix');
     assert.equal(bridge.handleStudioMessage({ type: 'cgs-unknown-message' }), false);
+
+    // Verify transfer list [buf] and temporary out canvas cleanup
+    const transferSent: Array<{ msg: any; transfer?: unknown[] }> = [];
+    const tempCanvas = {
+      width: 64,
+      height: 64,
+      toBlob: (cb: (b: Blob) => void) => cb(new Blob([new Uint8Array([137, 80, 78, 71])], { type: 'image/png' })),
+    };
+    const tBridge = createStudioHostBridge({
+      getViewer: () => ({
+        ...fakeViewer,
+        canvas: { width: 32, height: 32 },
+        renderMovieFrame: async (_pose: unknown, w: number, h: number) => ({
+          canvas: Object.assign(tempCanvas, { width: w, height: h }),
+          dropped: [],
+        }),
+      }),
+      getStageEl: () => null,
+      postToParent: (p: any, transfer?: unknown[]) => transferSent.push({ msg: p, transfer }),
+      isCancelled: () => false,
+    });
+    await tBridge.renderMovieFrameToParent({ requestId: 'req-xfer', pose: {}, width: 128, height: 72 });
+    const xferEntry = transferSent.find((e) => e.msg.requestId === 'req-xfer');
+    assert.ok(xferEntry, 'must post movie frame result');
+    assert.equal(xferEntry!.transfer?.length, 1);
+    assert.equal(xferEntry!.transfer![0], xferEntry!.msg.png, 'must transfer PNG ArrayBuffer');
+    assert.equal(tempCanvas.width, 0, 'temporary movie canvas width must be cleared after toBlob');
+    assert.equal(tempCanvas.height, 0, 'temporary movie canvas height must be cleared after toBlob');
   });
 });

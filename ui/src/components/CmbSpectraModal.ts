@@ -10,7 +10,7 @@ import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
 import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS } from '../utils/typography';
 import { getPlotTheme, type PlotTheme } from '../utils/plotTheme';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 export type CmbTabId = 'tt' | 'pol' | 'bb_lens' | 'scorecard';
 export type CmbPresetId =
   | 'planck18_lcdm'
@@ -439,16 +439,16 @@ export class CmbSpectraModal {
         </header>
 
         <nav class="cmb-tabs" role="tablist" aria-label="CMB Spectra Analysis Views">
-          <button type="button" class="cmb-tab-btn active" role="tab" aria-selected="true" data-tab="tt">
+          <button type="button" class="cmb-tab-btn active" role="tab" tabindex="0" aria-selected="true" data-tab="tt">
             1. Temperature TT &amp; Acoustic Peaks
           </button>
-          <button type="button" class="cmb-tab-btn" role="tab" aria-selected="false" data-tab="pol">
+          <button type="button" class="cmb-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="pol">
             2. Polarization TE &amp; EE Reionization
           </button>
-          <button type="button" class="cmb-tab-btn" role="tab" aria-selected="false" data-tab="bb_lens">
+          <button type="button" class="cmb-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="bb_lens">
             3. Inflationary B-Modes &amp; CMB Lensing
           </button>
-          <button type="button" class="cmb-tab-btn" role="tab" aria-selected="false" data-tab="scorecard">
+          <button type="button" class="cmb-tab-btn" role="tab" tabindex="-1" aria-selected="false" data-tab="scorecard">
             4. Parameter Diagnostics &amp; Survey Scorecard
           </button>
         </nav>
@@ -576,7 +576,7 @@ export class CmbSpectraModal {
                     <span class="cmb-badge mono" data-slot="badge-tt">Planck18 | ACT DR6 | SPT-3G</span>
                   </div>
                   <div class="cmb-canvas-wrap cmb-tall-wrap">
-                    <canvas class="cmb-canvas" data-canvas="tt"></canvas>
+                    <canvas role="img" class="cmb-canvas" data-canvas="tt" aria-label="Cmb Spectra tt plot"></canvas>
                   </div>
                 </div>
 
@@ -586,7 +586,7 @@ export class CmbSpectraModal {
                     <span class="cmb-badge mono" data-slot="badge-resid">Δ<i>D</i><sub>ℓ</sub> / <i>D</i><sub>ℓ,P18</sub> (%)</span>
                   </div>
                   <div class="cmb-canvas-wrap cmb-tall-wrap">
-                    <canvas class="cmb-canvas" data-canvas="resid"></canvas>
+                    <canvas role="img" class="cmb-canvas" data-canvas="resid" aria-label="Cmb Spectra residuals plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -601,7 +601,7 @@ export class CmbSpectraModal {
                     <span class="cmb-badge mono" data-slot="badge-te">Out-of-Phase Acoustic Sign</span>
                   </div>
                   <div class="cmb-canvas-wrap cmb-tall-wrap">
-                    <canvas class="cmb-canvas" data-canvas="te"></canvas>
+                    <canvas role="img" class="cmb-canvas" data-canvas="te" aria-label="Cmb Spectra te plot"></canvas>
                   </div>
                 </div>
 
@@ -611,7 +611,7 @@ export class CmbSpectraModal {
                     <span class="cmb-badge mono" data-slot="badge-ee">Low-ℓ Bump ∝ <i>τ</i><sub>e</sub><sup>2</sup></span>
                   </div>
                   <div class="cmb-canvas-wrap cmb-tall-wrap">
-                    <canvas class="cmb-canvas" data-canvas="ee"></canvas>
+                    <canvas role="img" class="cmb-canvas" data-canvas="ee" aria-label="Cmb Spectra ee plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -626,7 +626,7 @@ export class CmbSpectraModal {
                     <span class="cmb-badge mono" data-slot="badge-bb">BK18 | LiteBIRD | CMB-S4</span>
                   </div>
                   <div class="cmb-canvas-wrap cmb-tall-wrap">
-                    <canvas class="cmb-canvas" data-canvas="bb"></canvas>
+                    <canvas role="img" class="cmb-canvas" data-canvas="bb" aria-label="Cmb Spectra bb plot"></canvas>
                   </div>
                 </div>
 
@@ -636,7 +636,7 @@ export class CmbSpectraModal {
                     <span class="cmb-badge mono" data-slot="badge-lens">Planck18 | ACT DR6 | Σ<i>m</i><sub>ν</sub></span>
                   </div>
                   <div class="cmb-canvas-wrap cmb-tall-wrap">
-                    <canvas class="cmb-canvas" data-canvas="lens"></canvas>
+                    <canvas role="img" class="cmb-canvas" data-canvas="lens" aria-label="Cmb Spectra lens plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -862,11 +862,7 @@ export class CmbSpectraModal {
   }
 
   private syncTabButtons(): void {
-    this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
-      const isAct = btn.dataset.tab === this.activeTab;
-      btn.classList.toggle('active', isAct);
-      btn.setAttribute('aria-selected', isAct ? 'true' : 'false');
-    });
+    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]')), (btn) => btn.dataset.tab === this.activeTab);
     this.el.querySelectorAll<HTMLElement>('[data-panel]').forEach((panel) => {
       panel.classList.toggle('active', panel.dataset.panel === this.activeTab);
     });

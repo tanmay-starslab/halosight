@@ -534,3 +534,88 @@ fn cli_two_point_raycast_fits_exports_and_envs_labs_contract() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn thor_cli_subflags_status_python_preset_line_infall_and_errors() {
+    let st = cgs(&["thor", "--status", "--json"]);
+    assert_eq!(code(&st), 0, "{}", text(&st.stderr));
+    let st_json: serde_json::Value = serde_json::from_slice(&st.stdout).expect("thor status json");
+    assert_eq!(st_json["toolkit_id"], "thor");
+    assert_eq!(st_json["native_available"], true);
+
+    let py = cgs(&["thor", "--python"]);
+    assert_eq!(code(&py), 0, "{}", text(&py.stderr));
+    assert!(text(&py.stdout).contains("THOR_CONFIG"));
+
+    let preset = cgs(&["thor", "--preset", "mgii_galactic_wind", "--photons", "200", "--json"]);
+    assert_eq!(code(&preset), 0, "{}", text(&preset.stderr));
+    let preset_json: serde_json::Value = serde_json::from_slice(&preset.stdout).expect("preset json");
+    assert_eq!(preset_json["preset_id"], "mgii_galactic_wind");
+    assert_eq!(preset_json["line"], "mgii");
+
+    let custom = cgs(&[
+        "thor",
+        "--line",
+        "civ",
+        "--v-exp",
+        "-150",
+        "--no-core-skipping",
+        "--photons",
+        "200",
+        "--json",
+    ]);
+    assert_eq!(code(&custom), 0, "{}", text(&custom.stderr));
+    let custom_json: serde_json::Value = serde_json::from_slice(&custom.stdout).expect("custom json");
+    assert_eq!(custom_json["line"], "civ");
+    assert_eq!(custom_json["request"]["core_skipping"], false);
+    assert!((custom_json["request"]["v_exp_kms"].as_f64().unwrap() - (-150.0)).abs() < 1e-6);
+
+    let bad = cgs(&["thor", "--line", "not_a_real_line"]);
+    assert_ne!(code(&bad), 0, "invalid --line must fail");
+}
+
+#[test]
+fn powderday_cli_subflags_status_and_invalid_preset() {
+    // 1. --status --json
+    let st_out = cgs(&["powderday", "--status", "--json"]);
+    assert_eq!(code(&st_out), 0, "{}", text(&st_out.stderr));
+    let st_json: serde_json::Value =
+        serde_json::from_slice(&st_out.stdout).expect("powderday status json");
+    assert_eq!(st_json["native_available"], true);
+    assert!(st_json["install_command"]
+        .as_str()
+        .unwrap_or("")
+        .contains("powderday"));
+
+    // 2. Full sub-flag parameterization
+    let run_out = cgs(&[
+        "powderday",
+        "--preset",
+        "tng50_starburst_z2",
+        "--log10-mstar",
+        "10.7",
+        "--sfr",
+        "85.0",
+        "--metallicity",
+        "0.8",
+        "--dtm",
+        "0.42",
+        "--inclination",
+        "60.0",
+        "--dust-law",
+        "calzetti",
+        "--firefly-snr",
+        "35.0",
+        "--json",
+    ]);
+    assert_eq!(code(&run_out), 0, "{}", text(&run_out.stderr));
+    let run_json: serde_json::Value =
+        serde_json::from_slice(&run_out.stdout).expect("powderday run json");
+    assert_eq!(run_json["preset_id"], "tng50_starburst_z2");
+    assert_eq!(run_json["dust_law"], "calzetti");
+    assert!((run_json["inclination_deg"].as_f64().unwrap() - 60.0).abs() < 1e-6);
+
+    // 3. Invalid preset returns non-zero exit code
+    let bad_out = cgs(&["powderday", "--preset", "nonexistent_preset_xyz", "--json"]);
+    assert_ne!(code(&bad_out), 0, "expected invalid preset to fail");
+}

@@ -649,7 +649,7 @@
 .tng-preset-pill {
   display: inline-flex;
   align-items: center;
-  height: 23px;
+  height: 24px;
   padding: 0 8px;
   border-radius: 999px;
   border: 1px solid var(--border-hairline);
@@ -727,7 +727,7 @@
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  height: 23px;
+  min-height: 24px;
   padding: 0 5px 0 8px;
   border-radius: 999px;
   border: 1px solid var(--accent-border);
@@ -742,6 +742,7 @@
   appearance: none;
   display: inline-flex;
   align-items: center;
+  min-height: 24px;
   gap: 4px;
   padding: 0;
   border: none;

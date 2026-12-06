@@ -44,6 +44,7 @@ pub enum SimCodeKind {
     RamsesAmr,
     FitsCube,
     NumpyNpz,
+    CgsBinary,
     GenericHdf5,
     /// Opened by `yt.load` in the bridge; the code is only known once yt reads it.
     YtGeneric,
@@ -65,6 +66,7 @@ impl SimCodeKind {
             Self::RamsesAmr => "RAMSES AMR",
             Self::FitsCube => "FITS Data Cube",
             Self::NumpyNpz => "NumPy Archive (NPZ/NPY)",
+            Self::CgsBinary => "CGS1 Binary",
             Self::GenericHdf5 => "Generic HDF5",
             Self::YtGeneric => "Read via yt",
         }
@@ -116,6 +118,7 @@ impl SimCodeKind {
         // two groups alone must not match SWIFT).
         if has_prov_word("swift")
             || (has_group("Units") && has_group("Cosmology") && has_field("SmoothingLengths"))
+            || (has_field("Densities") && has_field("SmoothingLengths"))
             || has_field("InternalEnergies")
             || has_field("MetalMassFractions")
             || has_field("SmoothedMetalMassFractions")
@@ -175,6 +178,16 @@ impl SimCodeKind {
                     || has_field("Dust_Temperature")))
         {
             return Self::GizmoStarforge;
+        }
+
+        // Explicit Gadget-4 layout: Parameters or Config top-level groups (after FIRE provenance /
+        // Compactify_Version, AREPO/TNG GFM_*, and STARFORGE, and before generic SmoothingLength
+        // + Metallicity / Git_commit heuristics).
+        if has_group("PartType0")
+            && (has_group("Parameters") || has_group("Config"))
+            && !has_group("hydro")
+        {
+            return Self::Gadget4;
         }
 
         // GIZMO / FIRE-2: SmoothingLength + Metallicity (or FIRE-specific header attrs)
@@ -465,8 +478,6 @@ impl FieldAliasTable {
             vec![
                 "PartType0/ElectronAbundance",
                 "ElectronAbundance",
-                "PartType0/ElectronNumberDensities",
-                "ElectronNumberDensities",
                 "ElectronFraction",
                 "ne",
                 "xe",
@@ -910,6 +921,26 @@ mod tests {
             ),
             SimCodeKind::RamsesAmr
         );
+
+        // Explicit Gadget-4 with Parameters + Config + SmoothingLength + Metallicity + Git_commit + Flag_Sfr
+        // must classify as Gadget4 (NOT GizmoFire or ArepoTng).
+        assert_eq!(
+            SimCodeKind::detect_from_hdf5_schema(
+                &[
+                    "Coordinates",
+                    "Density",
+                    "InternalEnergy",
+                    "Masses",
+                    "SmoothingLength",
+                    "Metallicity",
+                    "MagneticField",
+                    "Potential",
+                ],
+                &["Config", "Header", "Parameters", "PartType0", "PartType1"],
+                &["BoxSize", "Flag_Sfr", "Flag_Metals", "Git_commit", "HubbleParam"],
+            ),
+            SimCodeKind::Gadget4
+        );
     }
 
     #[test]
@@ -1117,5 +1148,43 @@ mod tests {
             assert!(!aliases.contains(&"PartType0/ElementAbundance/Hydrogen"));
             assert!(!aliases.contains(&"ElementAbundance/Hydrogen"));
         }
+    }
+
+    #[test]
+    fn test_swift_excludes_dimensional_electron_number_densities_from_abundance() {
+        let swift_fields = [
+            "PartType0/Coordinates",
+            "PartType0/Densities",
+            "PartType0/Temperatures",
+            "PartType0/SmoothingLengths",
+            "PartType0/ElectronNumberDensities",
+            "ElectronNumberDensities",
+        ];
+        for table in [FieldAliasTable::new(), FieldAliasTable::for_code(SimCodeKind::Swift)] {
+            let resolved = table.resolve_all(&swift_fields);
+            assert_eq!(resolved.electron_abundance, None);
+            let aliases = table.aliases_for(CanonicalField::ElectronAbundance);
+            assert!(!aliases.contains(&"PartType0/ElectronNumberDensities"));
+            assert!(!aliases.contains(&"ElectronNumberDensities"));
+        }
+
+        // SWIFT detection without Cosmology group using Densities + SmoothingLengths or Code provenance
+        assert_eq!(
+            SimCodeKind::detect_from_hdf5_schema(
+                &["Coordinates", "Densities", "Temperatures", "SmoothingLengths"],
+                &["Header", "PartType0"],
+                &[],
+            ),
+            SimCodeKind::Swift
+        );
+        assert_eq!(
+            SimCodeKind::detect_from_hdf5_schema_with_provenance(
+                &["Coordinates", "Densities", "Temperatures"],
+                &["Header", "Code", "PartType0"],
+                &[],
+                &["SWIFT"],
+            ),
+            SimCodeKind::Swift
+        );
     }
 }

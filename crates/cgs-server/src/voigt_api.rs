@@ -202,7 +202,7 @@ pub async fn voigt_parse_spectrum_handler(Json(req): Json<ParseSpectrumApiReques
                         let norm = normalize_continuum_nodes(
                             &demo.vel_kms,
                             &demo.flux_raw,
-                            &demo.flux_err,
+                            &demo.flux_err_raw,
                             nodes,
                         );
                         demo.continuum = norm.continuum;

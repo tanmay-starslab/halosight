@@ -93,6 +93,13 @@ export class WorkflowStepper {
           this.options.onLaunchStep(wf, step, st.currentStepIndex);
         }
       } else if (action === 'done-next') {
+        if (actionBtn.disabled || actionBtn.getAttribute('aria-disabled') === 'true') return;
+        const st = workflowEngine.getState();
+        const isLast = st.currentStepIndex >= wf.steps.length - 1;
+        const curStep = wf.steps[st.currentStepIndex];
+        const curDone = curStep ? workflowEngine.isStepCompleted(wf.id, curStep.id) : false;
+        const allDone = workflowEngine.getCompletedCount(wf.id) >= wf.steps.length;
+        if (isLast && curDone && allDone) return;
         uisfx.play('select');
         const res = workflowEngine.markCurrentDoneAndNext();
         if (res.nextStep) {
@@ -149,28 +156,30 @@ export class WorkflowStepper {
           .join(' ');
         const cleanTitle = step.title.replace(/\$/g, '');
         return `
-          <button
-            type="button"
-            class="${cls}"
-            data-stepper-index="${idx}"
-            aria-current="${active ? 'step' : 'false'}"
-            aria-label="Step ${idx + 1}: ${escapeHtml(cleanTitle)}"
-            data-tooltip="Step ${idx + 1}: ${escapeHtml(cleanTitle)} (${escapeHtml(step.labBadge)})"
-          >
-            <span class="wf-stepper-num mono">${done ? CHECK_MINI_SVG : idx + 1}</span>
-            ${active ? `<span class="wf-stepper-step-name">${formatMathHtml(step.shortLabel)}</span>` : ''}
-          </button>
-          ${idx < wf.steps.length - 1 ? '<span class="wf-stepper-conn" aria-hidden="true"></span>' : ''}
+          <span class="wf-stepper-item" role="listitem">
+            <button
+              type="button"
+              class="${cls}"
+              data-stepper-index="${idx}"
+              aria-current="${active ? 'step' : 'false'}"
+              aria-label="Step ${idx + 1}: ${escapeHtml(cleanTitle)}"
+              data-tooltip="Step ${idx + 1}: ${escapeHtml(cleanTitle)} (${escapeHtml(step.labBadge)})"
+            >
+              <span class="wf-stepper-num mono">${done ? CHECK_MINI_SVG : idx + 1}</span>
+              ${active ? `<span class="wf-stepper-step-name">${formatMathHtml(step.shortLabel)}</span>` : ''}
+            </button>
+            ${idx < wf.steps.length - 1 ? '<span class="wf-stepper-conn" aria-hidden="true"></span>' : ''}
+          </span>
         `;
       })
       .join('');
 
-    const doneNextLabel =
-      isLast && curDone && allDone
-        ? 'Completed ✓'
-        : isLast
-          ? 'Mark Done ✓'
-          : 'Mark Done & Next →';
+    const completedState = isLast && curDone && allDone;
+    const doneNextLabel = completedState
+      ? 'Completed ✓'
+      : isLast
+        ? 'Mark Done ✓'
+        : 'Mark Done & Next →';
 
     this.el.innerHTML = `
       <div class="wf-stepper-inner">
@@ -206,6 +215,7 @@ export class WorkflowStepper {
             type="button"
             class="wf-stepper-btn wf-stepper-btn-primary${isLast && allDone ? ' is-complete' : ''}"
             data-stepper-action="done-next"
+            ${completedState ? 'disabled aria-disabled="true"' : ''}
           >
             <span>${escapeHtml(doneNextLabel)}</span>
           </button>

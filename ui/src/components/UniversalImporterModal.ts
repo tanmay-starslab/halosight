@@ -367,9 +367,12 @@ export class UniversalImporterModal {
   private statusEl!: HTMLElement;
   private presetSelectEl!: HTMLSelectElement;
   private lengthUnitEl!: HTMLSelectElement;
+  private massUnitEl!: HTMLSelectElement;
+  private velocityUnitEl!: HTMLSelectElement;
   private densityUnitEl!: HTMLSelectElement;
   private thermalUnitEl!: HTMLSelectElement;
   private metUnitEl!: HTMLSelectElement;
+  private bfieldUnitEl!: HTMLSelectElement;
   private scaleFactorEl!: HTMLInputElement;
   private hubbleEl!: HTMLInputElement;
   private comovingAEl!: HTMLInputElement;
@@ -528,6 +531,25 @@ export class UniversalImporterModal {
               </label>
 
               <label class="uimp-field">
+                <span>Mass Unit</span>
+                <select class="uimp-select" data-slot="mass-unit">
+                  <option value="msun">M☉</option>
+                  <option value="msun1e10">10¹⁰ M☉</option>
+                  <option value="gram">g</option>
+                  <option value="code_unit">Code Unit (U_M)</option>
+                </select>
+              </label>
+
+              <label class="uimp-field">
+                <span>Velocity Unit</span>
+                <select class="uimp-select" data-slot="velocity-unit">
+                  <option value="km_per_s">km s⁻¹</option>
+                  <option value="cm_per_s">cm s⁻¹</option>
+                  <option value="code_unit">Code Unit (U_v)</option>
+                </select>
+              </label>
+
+              <label class="uimp-field">
                 <span>Density Unit</span>
                 <select class="uimp-select" data-slot="density-unit">
                   <option value="nh_cm3">nₕ [cm⁻³]</option>
@@ -555,6 +577,15 @@ export class UniversalImporterModal {
                   <option value="z_solar">Z / Z☉</option>
                   <option value="mass_fraction">Mass Fraction</option>
                   <option value="log_z_solar">log₁₀(Z / Z☉)</option>
+                </select>
+              </label>
+
+              <label class="uimp-field">
+                <span>B-Field Unit</span>
+                <select class="uimp-select" data-slot="bfield-unit">
+                  <option value="micro_gauss">μG</option>
+                  <option value="gauss">G</option>
+                  <option value="code_unit">Code Unit</option>
                 </select>
               </label>
 
@@ -597,7 +628,7 @@ export class UniversalImporterModal {
             <div class="uimp-kpi-strip" data-slot="kpi-strip"></div>
 
             <div class="uimp-hist-box">
-              <canvas class="uimp-hist-canvas" data-slot="hist-canvas"></canvas>
+              <canvas role="img" class="uimp-hist-canvas" data-slot="hist-canvas" aria-label="Universal Importer histogram plot"></canvas>
             </div>
 
             <div class="uimp-meta-box" data-slot="meta-box"></div>
@@ -625,9 +656,12 @@ export class UniversalImporterModal {
     this.statusEl = this.el.querySelector('[data-slot="status"]')!;
     this.presetSelectEl = this.el.querySelector('[data-slot="unit-preset"]')!;
     this.lengthUnitEl = this.el.querySelector('[data-slot="length-unit"]')!;
+    this.massUnitEl = this.el.querySelector('[data-slot="mass-unit"]')!;
+    this.velocityUnitEl = this.el.querySelector('[data-slot="velocity-unit"]')!;
     this.densityUnitEl = this.el.querySelector('[data-slot="density-unit"]')!;
     this.thermalUnitEl = this.el.querySelector('[data-slot="thermal-unit"]')!;
     this.metUnitEl = this.el.querySelector('[data-slot="met-unit"]')!;
+    this.bfieldUnitEl = this.el.querySelector('[data-slot="bfield-unit"]')!;
     this.scaleFactorEl = this.el.querySelector('[data-slot="scale-a"]')!;
     this.hubbleEl = this.el.querySelector('[data-slot="hubble-h"]')!;
     this.comovingAEl = this.el.querySelector('[data-slot="comoving-a"]')!;
@@ -720,9 +754,12 @@ export class UniversalImporterModal {
       this.currentUnits = {
         ...this.currentUnits,
         length_unit: this.lengthUnitEl.value as UnitConversionSpec['length_unit'],
+        mass_unit: this.massUnitEl.value as UnitConversionSpec['mass_unit'],
+        velocity_unit: this.velocityUnitEl.value as UnitConversionSpec['velocity_unit'],
         density_unit: this.densityUnitEl.value as UnitConversionSpec['density_unit'],
         thermal_unit: this.thermalUnitEl.value as UnitConversionSpec['thermal_unit'],
         metallicity_unit: this.metUnitEl.value as UnitConversionSpec['metallicity_unit'],
+        bfield_unit: this.bfieldUnitEl.value as UnitConversionSpec['bfield_unit'],
         scale_factor_a: Math.max(0.01, Number(this.scaleFactorEl.value) || 1.0),
         hubble_h: Math.max(0.1, Number(this.hubbleEl.value) || 0.6774),
         comoving_a_scaling: this.comovingAEl.checked,
@@ -733,9 +770,12 @@ export class UniversalImporterModal {
 
     for (const el of [
       this.lengthUnitEl,
+      this.massUnitEl,
+      this.velocityUnitEl,
       this.densityUnitEl,
       this.thermalUnitEl,
       this.metUnitEl,
+      this.bfieldUnitEl,
       this.scaleFactorEl,
       this.hubbleEl,
       this.comovingAEl,
@@ -887,17 +927,20 @@ export class UniversalImporterModal {
     for (const el of [
       this.presetSelectEl,
       this.lengthUnitEl,
+      this.massUnitEl,
+      this.velocityUnitEl,
       this.densityUnitEl,
       this.thermalUnitEl,
       this.metUnitEl,
+      this.bfieldUnitEl,
       this.scaleFactorEl,
       this.hubbleEl,
       this.comovingAEl,
       this.littleHEl,
     ]) {
-      el.disabled = locked;
+      if (el) el.disabled = locked;
     }
-    this.unitsNoteEl.hidden = !locked;
+    if (this.unitsNoteEl) this.unitsNoteEl.hidden = !locked;
   }
 
   private buildSourceBody(source: ActiveSourcePayload = this.activeSource): Record<string, unknown> {
@@ -976,9 +1019,12 @@ export class UniversalImporterModal {
   private syncUnitInputsFromSpec(u: UnitConversionSpec): void {
     this.presetSelectEl.value = u.preset;
     this.lengthUnitEl.value = u.length_unit;
+    if (this.massUnitEl && u.mass_unit) this.massUnitEl.value = u.mass_unit;
+    if (this.velocityUnitEl && u.velocity_unit) this.velocityUnitEl.value = u.velocity_unit;
     this.densityUnitEl.value = u.density_unit;
     this.thermalUnitEl.value = u.thermal_unit;
     this.metUnitEl.value = u.metallicity_unit;
+    if (this.bfieldUnitEl && u.bfield_unit) this.bfieldUnitEl.value = u.bfield_unit;
     this.scaleFactorEl.value = u.scale_factor_a.toFixed(3);
     this.hubbleEl.value = u.hubble_h.toFixed(4);
     this.comovingAEl.checked = u.comoving_a_scaling;
@@ -1089,12 +1135,22 @@ export class UniversalImporterModal {
       .slice(0, 2)
       .map((ev) => `<span class="uimp-ev-chip">${escapeHtml(ev)}</span>`)
       .join('');
+    const notesHtml =
+      rep.notes && rep.notes.length > 0
+        ? `<div class="uimp-notes-list">${rep.notes
+            .map((note) => {
+              const isWarn = /^warning:/i.test(note.trim());
+              return `<div class="uimp-note-item${isWarn ? ' is-warning' : ''}">${escapeHtml(note)}</div>`;
+            })
+            .join('')}</div>`
+        : '';
     this.metaBoxEl.innerHTML = `
       <div class="uimp-bbox-line">
         <span class="uimp-bbox-label">Bounding Box [kpc]</span>
         <span class="mono">[${escapeHtml(bmin)}] to [${escapeHtml(bmax)}]</span>
       </div>
       <div class="uimp-ev-row">${evidenceHtml}</div>
+      ${notesHtml}
     `;
 
     if (d.warnings.length === 0) {

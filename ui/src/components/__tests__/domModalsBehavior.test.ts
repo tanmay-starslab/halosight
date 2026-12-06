@@ -8,6 +8,7 @@ import { SettingsModal } from '../SettingsModal';
 import { LabsHubModal } from '../LabsHubModal';
 import { ScaleLadderModal } from '../ScaleLadderModal';
 import { WorkflowWorkbenchModal } from '../WorkflowWorkbenchModal';
+import { workflowEngine } from '../../state/workflowEngine';
 import { GalapyToolkitModal } from '../GalapyToolkitModal';
 import { BlindFinderModal } from '../BlindFinderModal';
 import { ProjectBundleModal } from '../ProjectBundleModal';
@@ -259,10 +260,14 @@ describe('Interactive Modal & Drawer DOM behavior (happy-dom)', () => {
   });
 
   it('ScaleLadderModal scrubs scales and launches ExoplanetSpecModal, and WorkflowWorkbenchModal filters 10 workflows', async () => {
-    await withDom(({ document }) => {
+    await withDom(({ window, document }) => {
       const launchedLabs: string[] = [];
+      const jumpedScales: string[] = [];
+      const notifications: Array<{ msg: string; sub?: string }> = [];
       const ladder = new ScaleLadderModal({
         onLaunchLab: (action) => launchedLabs.push(action),
+        onJumpScale: (scale) => jumpedScales.push(scale),
+        onNotify: (msg, sub) => notifications.push({ msg, sub }),
       });
       document.body.appendChild(ladder.el);
 
@@ -285,17 +290,81 @@ describe('Interactive Modal & Drawer DOM behavior (happy-dom)', () => {
       try {
         ladder.open();
         assert.equal(ladder.isOpen(), true);
-        const rungs = ladder.el.querySelectorAll('[data-rung-id]');
-        assert.ok(rungs.length >= 6);
+        const rungs = Array.from(ladder.el.querySelectorAll<HTMLButtonElement>('[data-rung-id]'));
+        assert.equal(rungs.length, 8);
+        for (const r of rungs) {
+          assert.equal(r.getAttribute('role'), 'tab');
+          assert.ok(r.getAttribute('tabindex') === '0' || r.getAttribute('tabindex') === '-1');
+        }
 
+        // ArrowRight / ArrowLeft / Home / End roving tablist navigation on .sl-nodes-bar
+        const cgmTab = ladder.el.querySelector<HTMLButtonElement>('button[data-rung-id="cgm"]')!;
+        const icmTab = ladder.el.querySelector<HTMLButtonElement>('button[data-rung-id="icm"]')!;
+        const exoTab = ladder.el.querySelector<HTMLButtonElement>('button[data-rung-id="exoplanets"]')!;
+        const webTab = ladder.el.querySelector<HTMLButtonElement>('button[data-rung-id="cosmicweb"]')!;
+        assert.equal(cgmTab.getAttribute('aria-selected'), 'true');
+        assert.equal(cgmTab.tabIndex, 0);
+
+        cgmTab.focus();
+        cgmTab.dispatchEvent(
+          new window.KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }) as unknown as Event,
+        );
+        assert.equal(document.activeElement, icmTab);
+        assert.equal(icmTab.getAttribute('aria-selected'), 'true');
+        assert.equal(icmTab.tabIndex, 0);
+        assert.equal(cgmTab.tabIndex, -1);
+
+        icmTab.dispatchEvent(
+          new window.KeyboardEvent('keydown', { key: 'ArrowLeft', bubbles: true, cancelable: true }) as unknown as Event,
+        );
+        assert.equal(document.activeElement, cgmTab);
+
+        cgmTab.dispatchEvent(
+          new window.KeyboardEvent('keydown', { key: 'End', bubbles: true, cancelable: true }) as unknown as Event,
+        );
+        assert.equal(document.activeElement, webTab);
+        assert.equal(webTab.getAttribute('aria-selected'), 'true');
+
+        webTab.dispatchEvent(
+          new window.KeyboardEvent('keydown', { key: 'Home', bubbles: true, cancelable: true }) as unknown as Event,
+        );
+        assert.equal(document.activeElement, exoTab);
+        assert.equal(exoTab.getAttribute('aria-selected'), 'true');
+
+        // Scrubbing within the same rung must NOT rebuild detailColEl (avoids aria-live spam)
+        const detailCol = ladder.el.querySelector<HTMLElement>('[data-slot="detail-col"]')!;
+        const detailChildBefore = detailCol.firstElementChild;
         const primaryBefore = ladder.el.querySelector('[data-slot="readout-primary"]')?.textContent ?? '';
         const scrubber = ladder.el.querySelector<HTMLInputElement>('input[data-slot="scrubber"]');
         assert.ok(scrubber);
+        scrubber.value = '-8.5';
+        scrubber.dispatchEvent(new Event('input', { bubbles: true }));
+        assert.equal(
+          detailCol.firstElementChild,
+          detailChildBefore,
+          'Scrubbing within the same rung must not rebuild detailColEl',
+        );
+
+        // Scrubbing into a different rung updates readout and detailColEl
         scrubber.value = '-3.5';
         scrubber.dispatchEvent(new Event('input', { bubbles: true }));
         const primaryAfter = ladder.el.querySelector('[data-slot="readout-primary"]')?.textContent ?? '';
         assert.notEqual(primaryAfter, primaryBefore);
+        assert.notEqual(detailCol.firstElementChild, detailChildBefore);
 
+        // Jumping to a 3D workbench scale fires onJumpScale and onNotify
+        const cgmRung = ladder.el.querySelector<HTMLButtonElement>('button[data-rung-id="cgm"]')!;
+        cgmRung.click();
+        const jumpBtn = ladder.el.querySelector<HTMLButtonElement>('button[data-jump-scale="CGM"]');
+        assert.ok(jumpBtn);
+        jumpBtn.click();
+        assert.deepEqual(jumpedScales, ['CGM']);
+        assert.equal(notifications.length, 1);
+        assert.match(notifications[0].msg, /CGM/);
+        assert.equal(ladder.isOpen(), false);
+
+        // Re-open, select exoplanets, and launch ExoplanetSpecModal
+        ladder.open();
         const exoRung = ladder.el.querySelector<HTMLButtonElement>('button[data-rung-id="exoplanets"]');
         assert.ok(exoRung);
         exoRung.click();
@@ -318,6 +387,54 @@ describe('Interactive Modal & Drawer DOM behavior (happy-dom)', () => {
       } finally {
         ladder.destroy();
         workbench.destroy();
+      }
+    });
+  });
+
+  it('ScaleLadderModal skips continuous requestAnimationFrame loop when prefers-reduced-motion: reduce is active', async () => {
+    await withDom(({ window, document }) => {
+      const origMatchMedia = window.matchMedia.bind(window);
+      const origRaf = globalThis.requestAnimationFrame;
+      const queuedCbs: FrameRequestCallback[] = [];
+      (window as unknown as { matchMedia: (q: string) => MediaQueryList }).matchMedia = ((q: string) => ({
+        matches: q.includes('prefers-reduced-motion'),
+        media: q,
+        onchange: null,
+        addListener: () => {},
+        removeListener: () => {},
+        addEventListener: () => {},
+        removeEventListener: () => {},
+        dispatchEvent: () => false,
+      })) as unknown as (q: string) => MediaQueryList;
+      globalThis.requestAnimationFrame = ((cb: FrameRequestCallback) => {
+        queuedCbs.push(cb);
+        return queuedCbs.length;
+      }) as typeof requestAnimationFrame;
+
+      const ladder = new ScaleLadderModal({ onLaunchLab: () => {} });
+      document.body.appendChild(ladder.el);
+      try {
+        ladder.open();
+        assert.equal(
+          (ladder as unknown as { rafId: number | null }).rafId,
+          null,
+          'Reduced-motion mode must not schedule a continuous ScaleLadderModal RAF handle',
+        );
+        // Drain any one-shot focus-trap RAF and verify no animation loop re-queues RAF frames
+        const initialCount = queuedCbs.length;
+        for (let i = 0; i < initialCount; i++) {
+          queuedCbs[i](16);
+        }
+        assert.equal(
+          queuedCbs.length,
+          initialCount,
+          'Reduced-motion mode must not reschedule animation RAF frames',
+        );
+        ladder.close();
+      } finally {
+        ladder.destroy();
+        (window as unknown as { matchMedia: typeof window.matchMedia }).matchMedia = origMatchMedia;
+        globalThis.requestAnimationFrame = origRaf;
       }
     });
   });
@@ -384,6 +501,147 @@ describe('Interactive Modal & Drawer DOM behavior (happy-dom)', () => {
         blindFinder.destroy();
         projectBundle.destroy();
         g.fetch = origFetch;
+      }
+    });
+  });
+
+  it('WorkflowWorkbenchModal preserves category tab focus and roving tabindex on ArrowRight/ArrowLeft/Home/End, enforces role="listitem", and exercises copy/reset/resume flows', async () => {
+    await withDom(async ({ window, document }) => {
+      const copied: string[] = [];
+      const launched: string[] = [];
+      const notices: Array<{ msg: string; sub?: string }> = [];
+      workflowEngine.closeActiveWorkflow();
+      workflowEngine.resetWorkflowProgress('cgm-absorber-paper');
+
+      const workbench = new WorkflowWorkbenchModal({
+        getContext: () => ({
+          objectId: 'tng50-488530',
+          objectName: 'TNG50-1 #488530',
+          scale: 'CGM',
+          suite: 'IllustrisTNG',
+          redshift: 0.2,
+          bKpc: 45,
+          activeField: 'nH',
+          apiBase: 'http://127.0.0.1:8795',
+        }),
+        onLaunchWorkflowStep: (wf, stepIdx) => launched.push(`${wf.id}:${stepIdx}`),
+        onCopyText: async (text) => {
+          copied.push(text);
+          return true;
+        },
+        onNotify: (msg, sub) => notices.push({ msg, sub }),
+      });
+      document.body.appendChild(workbench.el);
+
+      try {
+        assert.equal(workbench.el.getAttribute('aria-hidden'), 'true');
+        workbench.open();
+        await new Promise((r) => setTimeout(r, 25));
+        assert.equal(workbench.isOpen(), true);
+        assert.equal(workbench.el.getAttribute('aria-hidden'), 'false');
+        assert.ok(
+          workbench.el.contains(document.activeElement),
+          'WorkflowWorkbenchModal.open() must focus an element inside the dialog after rendering',
+        );
+
+        // 1. Category tablist roving tabindex + DOM preservation on ArrowRight / ArrowLeft / End / Home
+        const getTabs = () =>
+          Array.from(workbench.el.querySelectorAll<HTMLButtonElement>('[role="tablist"] [role="tab"]'));
+        const initialTabs = getTabs();
+        assert.equal(initialTabs.length, 5);
+        assert.equal(initialTabs[0].getAttribute('tabindex'), '0');
+        assert.equal(initialTabs[1].getAttribute('tabindex'), '-1');
+
+        const allTab = initialTabs[0];
+        const cgmTab = initialTabs[1];
+        const cosmoTab = initialTabs[4];
+        allTab.focus();
+        allTab.dispatchEvent(
+          new window.KeyboardEvent('keydown', { key: 'ArrowRight', bubbles: true, cancelable: true }) as unknown as Event,
+        );
+
+        assert.strictEqual(getTabs()[1], cgmTab, 'tab DOM nodes must be updated in-place, not recreated');
+        assert.strictEqual(document.activeElement, cgmTab, 'focus must stay on newly selected category tab');
+        assert.equal(cgmTab.getAttribute('aria-selected'), 'true');
+        assert.equal(cgmTab.getAttribute('tabindex'), '0');
+        assert.equal(allTab.getAttribute('tabindex'), '-1');
+        assert.equal(
+          getTabs().filter((t) => t.getAttribute('tabindex') === '0').length,
+          1,
+          'exactly one tab must have tabindex="0"',
+        );
+        assert.equal(workbench.el.querySelectorAll('[data-wf-card]').length, 4);
+
+        cgmTab.dispatchEvent(
+          new window.KeyboardEvent('keydown', { key: 'End', bubbles: true, cancelable: true }) as unknown as Event,
+        );
+        assert.strictEqual(document.activeElement, cosmoTab);
+        assert.equal(cosmoTab.getAttribute('aria-selected'), 'true');
+        assert.equal(workbench.el.querySelectorAll('[data-wf-card]').length, 2);
+
+        cosmoTab.dispatchEvent(
+          new window.KeyboardEvent('keydown', { key: 'Home', bubbles: true, cancelable: true }) as unknown as Event,
+        );
+        assert.strictEqual(document.activeElement, allTab);
+        assert.equal(workbench.el.querySelectorAll('[data-wf-card]').length, 10);
+
+        // 2. role="list" containers contain role="listitem" children matching steps
+        const flowLists = Array.from(workbench.el.querySelectorAll<HTMLElement>('.wf-flow-diagram[role="list"]'));
+        assert.equal(flowLists.length, 10);
+        for (const listEl of flowLists) {
+          const directNonItem = Array.from(listEl.children).filter(
+            (child) => child.getAttribute('role') !== 'listitem',
+          );
+          assert.equal(directNonItem.length, 0, 'all children of role="list" must have role="listitem"');
+          assert.ok(listEl.querySelectorAll('[role="listitem"]').length >= 3);
+        }
+
+        // 3. copy-link and copy-python actions
+        const copyLinkBtn = workbench.el.querySelector<HTMLButtonElement>(
+          '[data-wf-id="cgm-absorber-paper"][data-wf-action="copy-link"]',
+        );
+        assert.ok(copyLinkBtn);
+        copyLinkBtn.click();
+        await new Promise((r) => setTimeout(r, 0));
+        assert.ok(copied.some((c) => c.includes('workflow=cgm-absorber-paper')));
+
+        const copyPyBtn = workbench.el.querySelector<HTMLButtonElement>(
+          '[data-wf-id="cgm-absorber-paper"][data-wf-action="copy-python"]',
+        );
+        assert.ok(copyPyBtn);
+        copyPyBtn.click();
+        await new Promise((r) => setTimeout(r, 0));
+        const pyScript = copied.find((c) => c.includes('from cgs_client import CgsClient'));
+        assert.ok(pyScript, 'copy-python must export script importing CgsClient');
+        assert.equal(pyScript.includes('StudioClient'), false);
+
+        // 4. resume-active and reset progress
+        workflowEngine.startWorkflow('cgm-absorber-paper', 1);
+        workflowEngine.markStepCompleted('cgm-absorber-paper', 'cast-spectra');
+        const resumeBtn = workbench.el.querySelector<HTMLButtonElement>('[data-action="resume-active"]');
+        assert.ok(resumeBtn, 'resume-active pill must appear when a workflow is active');
+        resumeBtn.click();
+        assert.equal(launched.includes('cgm-absorber-paper:1'), true);
+        assert.equal(workbench.isOpen(), false);
+
+        workbench.open();
+        const resetBtn = workbench.el.querySelector<HTMLButtonElement>(
+          '[data-wf-id="cgm-absorber-paper"][data-wf-action="reset"]',
+        );
+        assert.ok(resetBtn);
+        resetBtn.click();
+        assert.equal(workflowEngine.getCompletedCount('cgm-absorber-paper'), 0);
+        assert.ok(notices.some((n) => n.msg === 'Reset workflow progress'));
+
+        // 5. Escape closes WorkflowWorkbenchModal standalone and restores aria-hidden="true"
+        document.dispatchEvent(
+          new window.KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }) as unknown as Event,
+        );
+        assert.equal(workbench.isOpen(), false);
+        assert.equal(workbench.el.getAttribute('aria-hidden'), 'true');
+      } finally {
+        workflowEngine.closeActiveWorkflow();
+        workbench.destroy();
       }
     });
   });

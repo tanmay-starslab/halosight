@@ -636,16 +636,16 @@ export class RadialProfilesPanel {
 
       <div class="rp-grid" data-rp-grid>
         <div class="rp-card">
-          <canvas class="rp-canvas" data-rp-canvas="density-temp" aria-label="Electron Density and Temperature Radial Profile"></canvas>
+          <canvas role="img" class="rp-canvas" data-rp-canvas="density-temp" aria-label="Electron Density and Temperature Radial Profile"></canvas>
         </div>
         <div class="rp-card">
-          <canvas class="rp-canvas" data-rp-canvas="entropy" aria-label="Adiabatic Entropy K(r) Radial Profile"></canvas>
+          <canvas role="img" class="rp-canvas" data-rp-canvas="entropy" aria-label="Adiabatic Entropy K(r) Radial Profile"></canvas>
         </div>
         <div class="rp-card">
-          <canvas class="rp-canvas" data-rp-canvas="precipitation" aria-label="Precipitation Ratio t_cool over t_ff Radial Profile"></canvas>
+          <canvas role="img" class="rp-canvas" data-rp-canvas="precipitation" aria-label="Precipitation Ratio t_cool over t_ff Radial Profile"></canvas>
         </div>
         <div class="rp-card">
-          <canvas class="rp-canvas" data-rp-canvas="mdot" aria-label="Multi-Phase Radial Mass Flux Mdot Profile"></canvas>
+          <canvas role="img" class="rp-canvas" data-rp-canvas="mdot" aria-label="Multi-Phase Radial Mass Flux Mdot Profile"></canvas>
         </div>
         <div class="rp-tooltip" data-rp-tooltip aria-hidden="true"></div>
       </div>

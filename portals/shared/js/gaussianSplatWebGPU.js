@@ -1797,7 +1797,7 @@ export async function createAstroSplatBackend(options = {}) {
     // If the original canvas has not been locked to a WebGPU context yet,
     // acquire WebGL2 directly on it.
     if (!webgpuContextAcquired && activeCanvas && typeof activeCanvas.getContext === "function") {
-      const directGl = activeCanvas.getContext("webgl2");
+      const directGl = activeCanvas.getContext("webgl2", { preserveDrawingBuffer: true });
       if (directGl) return directGl;
     }
 
@@ -1806,7 +1806,7 @@ export async function createAstroSplatBackend(options = {}) {
     // Provision a fresh fallback canvas and swap it into the DOM if attached.
     const candidate = createFallbackCanvasCandidate(activeCanvas);
     if (candidate && typeof candidate.getContext === "function") {
-      const fallbackGl = candidate.getContext("webgl2");
+      const fallbackGl = candidate.getContext("webgl2", { preserveDrawingBuffer: true });
       if (fallbackGl) {
         if (
           activeCanvas &&
@@ -1823,7 +1823,7 @@ export async function createAstroSplatBackend(options = {}) {
 
     // Final fallback for non-DOM/mock canvases that may permit dual contexts
     if (webgpuContextAcquired && activeCanvas && typeof activeCanvas.getContext === "function") {
-      return activeCanvas.getContext("webgl2");
+      return activeCanvas.getContext("webgl2", { preserveDrawingBuffer: true });
     }
 
     return null;

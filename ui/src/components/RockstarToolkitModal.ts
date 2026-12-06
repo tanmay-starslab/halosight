@@ -9,13 +9,13 @@ import { UI_SANS } from '../utils/typography';
 import { formatFinite } from '../utils/safeFormat';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import {
   TOOLKIT_UPLOAD_ACCEPT,
   exportToolkitCsv,
   exportToolkitJson,
   exportToolkitScript,
-  extractNumericPairs,
+  findMatchingColumn,
   formatEngineProvenance,
   parseUploadedToolkitFile,
   probeToolkitEnvReady,
@@ -133,6 +133,7 @@ interface RockstarEngineStatus {
   pynbody_version: string | null;
   external_bridge_ready: boolean;
   engine_mode: string;
+  env_group?: string | null;
   install_command: string;
 }
 
@@ -181,6 +182,192 @@ export const DEFAULT_ROCKSTAR_PARAMS: RockstarToolkitParams = {
   mah_snapshots: 28,
   seed: 42013,
 };
+
+export const ROCKSTAR_PRESETS: readonly { id: string; params: RockstarToolkitParams }[] = [
+  { id: 'mw_lstar', params: { ...DEFAULT_ROCKSTAR_PARAMS } },
+  {
+    id: 'major_merger',
+    params: {
+      ...DEFAULT_ROCKSTAR_PARAMS,
+      title: 'Major Merger 6D Phase-Space Separation',
+      preset_id: 'major_merger',
+      log_host_mass: 12.20,
+      redshift: 0.5,
+      concentration: 7.5,
+      target_spin: 0.058,
+      n_subhalos: 10,
+      n_particles: 1800,
+      include_major_merger: true,
+      seed: 20131,
+    },
+  },
+  {
+    id: 'coma_cluster',
+    params: {
+      ...DEFAULT_ROCKSTAR_PARAMS,
+      title: 'Coma-like Rich Cluster Substructure',
+      preset_id: 'coma_cluster',
+      log_host_mass: 14.90,
+      redshift: 0.02,
+      concentration: 5.2,
+      target_spin: 0.032,
+      n_subhalos: 18,
+      n_particles: 2000,
+      include_major_merger: false,
+      seed: 88042,
+    },
+  },
+  {
+    id: 'dwarf_satellite',
+    params: {
+      ...DEFAULT_ROCKSTAR_PARAMS,
+      title: 'Classical Dwarf Halo & Sub-subhalos',
+      preset_id: 'dwarf_satellite',
+      log_host_mass: 10.48,
+      redshift: 0.0,
+      concentration: 14.8,
+      target_spin: 0.041,
+      n_subhalos: 8,
+      n_particles: 1400,
+      include_major_merger: false,
+      seed: 10480,
+    },
+  },
+  {
+    id: 'highz_proto',
+    params: {
+      ...DEFAULT_ROCKSTAR_PARAMS,
+      title: 'z = 2.5 Protocluster Core Merger Tree',
+      preset_id: 'highz_proto',
+      log_host_mass: 12.70,
+      redshift: 2.5,
+      concentration: 4.2,
+      target_spin: 0.049,
+      n_subhalos: 14,
+      n_particles: 1800,
+      include_major_merger: true,
+      seed: 25009,
+    },
+  },
+];
+
+export interface UploadedShmfPoint {
+  readonly logMu: number;
+  readonly logCount: number;
+}
+
+/**
+ * Extract (log10(m_sub / M_host), log10 N(> m_sub / M_host)) points from an
+ * uploaded SHMF table or halo catalog (including RockstarToolkitModal exportCsv()).
+ */
+export function extractUploadedShmfPoints(
+  dataset: UploadedToolkitDataset | null | undefined,
+  hostMassMsun: number,
+): UploadedShmfPoint[] {
+  if (!dataset || dataset.rows.length === 0) return [];
+
+  const xShmfCol = findMatchingColumn(dataset, ['log_mu', 'log10_mu', 'mu']);
+  const yShmfCol = findMatchingColumn(dataset, ['cumulative_count', 'n_gt', 'count']);
+  if (xShmfCol && yShmfCol) {
+    const out: UploadedShmfPoint[] = [];
+    const isLogX = xShmfCol.toLowerCase().includes('log');
+    const isLogY = yShmfCol.toLowerCase().includes('log');
+    for (const row of dataset.rows) {
+      const xr = row[xShmfCol];
+      const yr = row[yShmfCol];
+      if (typeof xr !== 'number' || !Number.isFinite(xr) || typeof yr !== 'number' || !Number.isFinite(yr)) {
+        continue;
+      }
+      const logMu = isLogX ? xr : xr > 0 ? Math.log10(xr) : Number.NaN;
+      const logCount = isLogY ? yr : yr > 0 ? Math.log10(yr) : Number.NaN;
+      if (Number.isFinite(logMu) && Number.isFinite(logCount)) {
+        out.push({ logMu, logCount });
+      }
+    }
+    return out;
+  }
+
+  const mCol = findMatchingColumn(dataset, [
+    'm_sub',
+    'log_m_sub',
+    'm_vir_msun',
+    'log_m_vir',
+    'm_vir',
+    'm_200c_msun',
+    'm200c_msun',
+    'mass',
+  ]);
+  if (!mCol) return [];
+
+  const isLogMass = mCol.toLowerCase().includes('log');
+  const isSubCol = findMatchingColumn(dataset, ['is_subhalo']);
+  const parentCol = findMatchingColumn(dataset, ['parent_id']);
+
+  const toLinearMass = (raw: unknown): number | null => {
+    if (typeof raw !== 'number' || !Number.isFinite(raw)) return null;
+    if (isLogMass) return 10 ** raw;
+    return raw > 0 ? raw : null;
+  };
+
+  let uploadedHostMass = 0;
+  const subMasses: number[] = [];
+  const allMasses: number[] = [];
+
+  for (const row of dataset.rows) {
+    const mLin = toLinearMass(row[mCol]);
+    if (mLin === null) continue;
+    allMasses.push(mLin);
+
+    let isHostRow = false;
+    let isSubRow = true;
+    if (isSubCol) {
+      const flag: unknown = row[isSubCol];
+      if (flag === false || flag === 0 || (typeof flag === 'string' && /^(false|0|no)$/i.test(flag.trim()))) {
+        isHostRow = true;
+        isSubRow = false;
+      }
+    } else if (parentCol && row[parentCol] === null && mCol.toLowerCase() !== 'm_sub' && mCol.toLowerCase() !== 'log_m_sub') {
+      isHostRow = true;
+      isSubRow = false;
+    }
+
+    if (isHostRow) {
+      uploadedHostMass = Math.max(uploadedHostMass, mLin);
+    } else if (isSubRow) {
+      subMasses.push(mLin);
+    }
+  }
+
+  let resolvedHostMass =
+    uploadedHostMass > 0
+      ? uploadedHostMass
+      : Number.isFinite(hostMassMsun) && hostMassMsun > 0
+        ? hostMassMsun
+        : 0;
+  if (resolvedHostMass <= 0 && allMasses.length > 0) {
+    resolvedHostMass = Math.max(...allMasses);
+  }
+  if (resolvedHostMass <= 0 || subMasses.length === 0) return [];
+
+  const sortedLogMus = subMasses
+    .map((m) => Math.log10(m / resolvedHostMass))
+    .filter((lm) => Number.isFinite(lm))
+    .sort((a, b) => a - b);
+
+  return sortedLogMus.map((logMu, idx) => ({
+    logMu,
+    logCount: Math.log10(sortedLogMus.length - idx),
+  }));
+}
+
+function encodeBytesBase64(bytes: Uint8Array): string {
+  const chunkSize = 0x8000;
+  let binary = '';
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
 
 export function resolveAppliedPresetParams(
   presets: readonly { id: string; params: RockstarToolkitParams }[],
@@ -290,6 +477,44 @@ function injectRockstarToolkitStyles(): void {
       color: #f8fafc;
     }
     .rockstar-tk-btn.primary:hover { background: #075985; }
+    .rockstar-tk-btn[aria-pressed="true"],
+    .rockstar-tk-btn.is-active {
+      background: rgba(56, 189, 248, 0.20);
+      border-color: #38bdf8;
+      color: #e0f2fe;
+    }
+    .rockstar-tk-upstream-panel {
+      background: rgba(15, 23, 42, 0.78);
+      border: 1px solid rgba(56, 189, 248, 0.34);
+      border-radius: 10px;
+      padding: 10px 12px;
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      font-size: 12px;
+    }
+    .rockstar-tk-upstream-panel[hidden] { display: none; }
+    .rockstar-tk-upstream-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      font-weight: 600;
+      color: #e2e8f0;
+    }
+    .rockstar-tk-upstream-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+      gap: 6px;
+    }
+    .rockstar-tk-upstream-item {
+      background: rgba(30, 41, 59, 0.72);
+      border: 1px solid rgba(148, 163, 184, 0.2);
+      border-radius: 7px;
+      padding: 5px 8px;
+    }
+    .rockstar-tk-upstream-k { font-size: 10.5px; color: #94a3b8; }
+    .rockstar-tk-upstream-v { font-size: 12px; font-weight: 600; color: #f8fafc; font-variant-numeric: tabular-nums; }
     .rockstar-tk-btn:focus-visible,
     .rockstar-tk-tab:focus-visible,
     .rockstar-tk-input:focus-visible,
@@ -513,6 +738,24 @@ function injectRockstarToolkitStyles(): void {
     [data-theme='light'] .rockstar-tk-btn.primary:hover {
       background: #075985;
     }
+    [data-theme='light'] .rockstar-tk-btn[aria-pressed="true"],
+    [data-theme='light'] .rockstar-tk-btn.is-active {
+      background: rgba(7, 89, 133, 0.14);
+      border-color: #075985;
+      color: #075985;
+    }
+    [data-theme='light'] .rockstar-tk-upstream-panel {
+      background: var(--bg-surface-2, rgba(233, 233, 226, 0.94));
+      border-color: rgba(7, 89, 133, 0.36);
+      color: var(--text-primary, #111318);
+    }
+    [data-theme='light'] .rockstar-tk-upstream-head { color: var(--text-primary, #111318); }
+    [data-theme='light'] .rockstar-tk-upstream-item {
+      background: var(--bg-input, #ffffff);
+      border-color: var(--border-hairline, rgba(17, 19, 24, 0.13));
+    }
+    [data-theme='light'] .rockstar-tk-upstream-k { color: var(--text-muted, #4b515e); }
+    [data-theme='light'] .rockstar-tk-upstream-v { color: var(--text-primary, #111318); }
     [data-theme='light'] .rockstar-tk-sidebar {
       background: var(--bg-surface, rgba(250, 250, 247, 0.96));
       border-right-color: var(--border-hairline, rgba(17, 19, 24, 0.13));
@@ -583,7 +826,11 @@ export class RockstarToolkitModal {
     if (typeof this.el?.querySelectorAll !== 'function') return;
     this._rovingTablistCleanups = Array.from(
       this.el.querySelectorAll<HTMLElement>('[role="tablist"]'),
-    ).map((tl) => bindRovingTablist(tl));
+    ).map((tl) => {
+      const tabs = Array.from(tl.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+      syncRovingTablistState(tabs, (b) => b.dataset.tab === this.activeTab);
+      return bindRovingTablist(tl);
+    });
   }
   private _unbindRovingTablists(): void {
     if (Array.isArray(this._rovingTablistCleanups)) {
@@ -603,6 +850,7 @@ export class RockstarToolkitModal {
   private upstreamVersion: string | null = null;
   private upstreamResult: Record<string, unknown> | null = null;
   private uploadedDataset: UploadedToolkitDataset | null = null;
+  private uploadedRawBase64: string | null = null;
   private installBusy = false;
   private activeTab: RockstarTab = 'phase';
   private activeExport: ExportKind = 'cfg';
@@ -636,8 +884,9 @@ export class RockstarToolkitModal {
     this.ensureDom();
     if (!this.backdrop) return;
 
+    const active = document.activeElement;
     this.previouslyFocused =
-      document.activeElement instanceof HTMLElement ? document.activeElement : null;
+      active instanceof HTMLElement && active !== document.body ? active : null;
     this.isOpenFlag = true;
     this.backdrop.classList.add('is-open');
     this.backdrop.setAttribute('aria-hidden', 'false');
@@ -645,6 +894,7 @@ export class RockstarToolkitModal {
     if (this.keydownHandler) {
       document.addEventListener('keydown', this.keydownHandler);
     }
+    this._bindRovingTablists();
     const dialog = this.backdrop.querySelector<HTMLElement>('.rockstar-tk-modal') ?? this.backdrop;
     if (!dialog.hasAttribute('tabindex')) dialog.setAttribute('tabindex', '-1');
     const firstFocusable = dialog.querySelector<HTMLElement>(
@@ -655,7 +905,10 @@ export class RockstarToolkitModal {
 
     let applyPresetId: string | undefined;
     if (openOpts?.presetId) {
-      const existing = resolveAppliedPresetParams(this.result?.presets ?? [], openOpts.presetId);
+      const existing = resolveAppliedPresetParams(
+        this.result?.presets ?? ROCKSTAR_PRESETS,
+        openOpts.presetId,
+      );
       if (existing) {
         this.params = existing;
         this.syncControlsFromParams();
@@ -666,12 +919,11 @@ export class RockstarToolkitModal {
 
     void this.fetchStatus();
     await this.runSolve(applyPresetId);
-      this._bindRovingTablists();
   }
 
-  public close(): void {
+  public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     this.abortCtrl?.abort();
     this.abortCtrl = null;
     this.statusAbortCtrl?.abort();
@@ -723,8 +975,8 @@ export class RockstarToolkitModal {
           </div>
           <div class="rockstar-tk-actions">
             <span class="rockstar-tk-engine-badge" data-slot="engine" role="status" aria-live="polite">Analytical Preview</span>
-            <button type="button" class="rockstar-tk-btn" data-action="install-env" style="display:none;" data-tooltip="Install managed dyn environment with halotools for halo/SHMF cross-checks">Install Managed Env (dyn)</button>
-            <button type="button" class="rockstar-tk-btn" data-action="run-upstream" style="display:none;" data-tooltip="Run upstream halo/merger-tree verification in managed env">Run Upstream</button>
+            <button type="button" class="rockstar-tk-btn" data-action="install-env" style="display:none;" data-tooltip="Install managed cgm environment (ytree, pynbody) for real upstream halo analysis">Install Managed Env (cgm)</button>
+            <button type="button" class="rockstar-tk-btn" data-action="run-upstream" style="display:none;" data-tooltip="Run real upstream halo and merger-tree analysis in managed cgm env">Run Upstream</button>
             <button type="button" class="rockstar-tk-btn" data-action="export-csv" data-tooltip="Export halo and subhalo catalog as CSV">Export CSV</button>
             <button type="button" class="rockstar-tk-btn" data-action="export-json" data-tooltip="Export full halo catalog and engine provenance as JSON">Export JSON</button>
             <button type="button" class="rockstar-tk-btn" data-action="popout" aria-label="Pop out ROCKSTAR Studio in a new window">
@@ -870,28 +1122,30 @@ export class RockstarToolkitModal {
               </div>
             </section>
 
+            <section class="rockstar-tk-upstream-panel" data-slot="upstream-panel" hidden></section>
+
             <div class="rockstar-tk-tabs" role="tablist" aria-label="ROCKSTAR visualization views">
-              <button type="button" class="rockstar-tk-tab" role="tab" id="rockstar-tab-phase" aria-controls="rockstar-panel-phase" aria-selected="true" data-tab="phase">6D Phase-Space Map</button>
-              <button type="button" class="rockstar-tk-tab" role="tab" id="rockstar-tab-shmf" aria-controls="rockstar-panel-shmf" aria-selected="false" data-tab="shmf">Subhalo Mass Function</button>
-              <button type="button" class="rockstar-tk-tab" role="tab" id="rockstar-tab-mah" aria-controls="rockstar-panel-mah" aria-selected="false" data-tab="mah">Consistent-Trees MAH</button>
-              <button type="button" class="rockstar-tk-tab" role="tab" id="rockstar-tab-catalog" aria-controls="rockstar-panel-catalog" aria-selected="false" data-tab="catalog">Catalog &amp; Exporters</button>
+              <button type="button" class="rockstar-tk-tab" role="tab" id="rockstar-tab-phase" aria-controls="rockstar-panel-phase" aria-selected="true" tabindex="0" data-tab="phase">6D Phase-Space Map</button>
+              <button type="button" class="rockstar-tk-tab" role="tab" id="rockstar-tab-shmf" aria-controls="rockstar-panel-shmf" aria-selected="false" tabindex="-1" data-tab="shmf">Subhalo Mass Function</button>
+              <button type="button" class="rockstar-tk-tab" role="tab" id="rockstar-tab-mah" aria-controls="rockstar-panel-mah" aria-selected="false" tabindex="-1" data-tab="mah">Consistent-Trees MAH</button>
+              <button type="button" class="rockstar-tk-tab" role="tab" id="rockstar-tab-catalog" aria-controls="rockstar-panel-catalog" aria-selected="false" tabindex="-1" data-tab="catalog">Catalog &amp; Exporters</button>
             </div>
 
             <section id="rockstar-panel-phase" class="rockstar-tk-panel is-active" role="tabpanel" aria-labelledby="rockstar-tab-phase" data-panel="phase">
               <div class="rockstar-tk-canvas-wrap">
-                <canvas class="rockstar-tk-canvas" data-canvas="phase" width="840" height="340" aria-label="2D spatial and radial phase-space halo map"></canvas>
+                <canvas role="img" class="rockstar-tk-canvas" data-canvas="phase" width="840" height="340" aria-label="2D spatial and radial phase-space halo map"></canvas>
               </div>
             </section>
 
             <section id="rockstar-panel-shmf" class="rockstar-tk-panel" role="tabpanel" aria-labelledby="rockstar-tab-shmf" data-panel="shmf">
               <div class="rockstar-tk-canvas-wrap">
-                <canvas class="rockstar-tk-canvas" data-canvas="shmf" width="840" height="340" aria-label="Subhalo mass function cumulative distribution"></canvas>
+                <canvas role="img" class="rockstar-tk-canvas" data-canvas="shmf" width="840" height="340" aria-label="Subhalo mass function cumulative distribution"></canvas>
               </div>
             </section>
 
             <section id="rockstar-panel-mah" class="rockstar-tk-panel" role="tabpanel" aria-labelledby="rockstar-tab-mah" data-panel="mah">
               <div class="rockstar-tk-canvas-wrap">
-                <canvas class="rockstar-tk-canvas" data-canvas="mah" width="840" height="340" aria-label="Consistent-Trees main-progenitor mass accretion history"></canvas>
+                <canvas role="img" class="rockstar-tk-canvas" data-canvas="mah" width="840" height="340" aria-label="Consistent-Trees main-progenitor mass accretion history"></canvas>
               </div>
             </section>
 
@@ -916,10 +1170,10 @@ export class RockstarToolkitModal {
 
               <div class="rockstar-tk-export-bar">
                 <div class="rockstar-tk-actions">
-                  <button type="button" class="rockstar-tk-btn" data-export-tab="cfg">rockstar.cfg</button>
-                  <button type="button" class="rockstar-tk-btn" data-export-tab="sh">run_rockstar.sh</button>
-                  <button type="button" class="rockstar-tk-btn" data-export-tab="py">Python (ytree)</button>
-                  <button type="button" class="rockstar-tk-btn" data-export-tab="bib">BibTeX</button>
+                  <button type="button" class="rockstar-tk-btn is-active" aria-pressed="true" data-export-tab="cfg">rockstar.cfg</button>
+                  <button type="button" class="rockstar-tk-btn" aria-pressed="false" data-export-tab="sh">run_rockstar.sh</button>
+                  <button type="button" class="rockstar-tk-btn" aria-pressed="false" data-export-tab="py">Python (ytree)</button>
+                  <button type="button" class="rockstar-tk-btn" aria-pressed="false" data-export-tab="bib">BibTeX</button>
                 </div>
                 <div class="rockstar-tk-actions">
                   <button type="button" class="rockstar-tk-btn" data-action="copy-export">Copy</button>
@@ -969,8 +1223,9 @@ export class RockstarToolkitModal {
     });
     backdrop.querySelector('[data-action="clear-upload"]')?.addEventListener('click', () => {
       this.uploadedDataset = null;
+      this.uploadedRawBase64 = null;
       this.syncUploadUi();
-      this.renderActiveVisual();
+      this.renderResult();
     });
     backdrop.querySelector('[data-action="popout"]')?.addEventListener('click', () => this.openPopout());
     backdrop.querySelector('[data-action="copy-export"]')?.addEventListener('click', () => {
@@ -1013,7 +1268,7 @@ export class RockstarToolkitModal {
     const presetSel = root.querySelector<HTMLSelectElement>('[data-ctrl="preset"]');
     presetSel?.addEventListener('change', () => {
       const pid = presetSel.value;
-      const found = this.result?.presets.find((p) => p.id === pid);
+      const found = (this.result?.presets ?? ROCKSTAR_PRESETS).find((p) => p.id === pid);
       if (found) {
         this.params = { ...found.params };
         this.syncControlsFromParams();
@@ -1099,9 +1354,8 @@ export class RockstarToolkitModal {
   private switchTab(tab: RockstarTab): void {
     this.activeTab = tab;
     if (!this.backdrop) return;
-    this.backdrop.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
-      btn.setAttribute('aria-selected', String(btn.dataset.tab === tab));
-    });
+    const tabs = Array.from(this.backdrop.querySelectorAll<HTMLButtonElement>('[data-tab]'));
+    syncRovingTablistState(tabs, (btn) => btn.dataset.tab === tab);
     this.backdrop.querySelectorAll<HTMLElement>('[data-panel]').forEach((panel) => {
       panel.classList.toggle('is-active', panel.dataset.panel === tab);
     });
@@ -1129,17 +1383,21 @@ export class RockstarToolkitModal {
     const s = this.status;
     const pkgLabel = s?.rockstar_available
       ? 'rockstar'
-      : s?.ytree_available
-        ? 'ytree'
-        : s?.halotools_available || this.envReady
-          ? 'halotools'
-          : 'rockstar / halotools';
+      : s?.ytree_available && s?.pynbody_available
+        ? 'ytree + pynbody'
+        : s?.ytree_available
+          ? 'ytree'
+          : s?.pynbody_available
+            ? 'pynbody'
+            : this.envReady
+              ? 'ytree + pynbody'
+              : 'rockstar / ytree';
     const upstreamInstalled = Boolean(s?.external_bridge_ready || this.envReady);
-    const ver = this.upstreamVersion ?? s?.ytree_version ?? s?.halotools_version ?? null;
+    const ver = this.upstreamVersion ?? s?.ytree_version ?? s?.pynbody_version ?? null;
     return formatEngineProvenance({
       toolkitName: 'ROCKSTAR',
       packageLabel: pkgLabel,
-      envGroup: 'dyn',
+      envGroup: 'cgm',
       activeMode: this.activeEngineMode,
       upstreamInstalled,
       upstreamVersion: ver,
@@ -1171,13 +1429,69 @@ export class RockstarToolkitModal {
     const statusLine = this.backdrop?.querySelector<HTMLElement>('[data-slot="status-line"]');
     try {
       const ds = await parseUploadedToolkitFile(file);
+      const rawBytes = new Uint8Array(await file.arrayBuffer());
+      const rawB64 = rawBytes.length <= 12 * 1024 * 1024 ? encodeBytesBase64(rawBytes) : null;
+
+      if (ds.format === 'hdf5') {
+        let inspectOk = false;
+        let inspectJson: Record<string, unknown> = {};
+        try {
+          const resp = await fetch(
+            `${API_BASE}/api/toolkit-upload/inspect?toolkit=rockstar&filename=${encodeURIComponent(file.name)}`,
+            {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/octet-stream' },
+              body: rawBytes,
+            },
+          );
+          if (resp.ok) {
+            inspectJson = (await resp.json()) as Record<string, unknown>;
+            inspectOk = true;
+          }
+        } catch {
+          inspectOk = false;
+        }
+        const h5pyOk = inspectJson.h5py_available === true;
+        const h5Groups = Array.isArray(inspectJson.h5_groups) ? inspectJson.h5_groups : [];
+        const h5Datasets = Array.isArray(inspectJson.h5_datasets) ? inspectJson.h5_datasets : [];
+        if (inspectOk && h5pyOk && (h5Datasets.length > 0 || h5Groups.length > 0)) {
+          const summaryText = typeof inspectJson.summary === 'string'
+            ? `${file.name}: ${inspectJson.summary}`
+            : ds.summary;
+          this.uploadedDataset = { ...ds, summary: summaryText };
+          this.uploadedRawBase64 = rawB64;
+          this.syncUploadUi();
+          if (statusLine) {
+            statusLine.innerHTML = `<span>Inspected ${escapeHtml(summaryText)}</span><span>Behroozi et al. (2013a,b)</span>`;
+          }
+          this.opts.onNotify?.('Inspected HDF5 dataset', summaryText);
+          this.renderResult();
+          return;
+        }
+        this.uploadedDataset = null;
+        this.uploadedRawBase64 = null;
+        this.syncUploadUi();
+        const rejectMsg = 'HDF5 binary tables require server h5py (managed cgm env) and cannot be plotted client-side with 0 rows; upload CSV/TSV/JSON/FITS or install the cgm env.';
+        if (st) st.textContent = `Upload error: ${rejectMsg}`;
+        if (statusLine) {
+          statusLine.innerHTML = `<span>${escapeHtml(rejectMsg)}</span><span>Behroozi et al. (2013a,b)</span>`;
+        }
+        this.opts.onNotify?.('HDF5 table inspection unavailable', rejectMsg);
+        return;
+      }
+
+      if (ds.rowCount === 0) {
+        throw new Error(`Uploaded file ${file.name} contains 0 data rows`);
+      }
+
       this.uploadedDataset = ds;
+      this.uploadedRawBase64 = rawB64;
       this.syncUploadUi();
       if (statusLine) {
         statusLine.innerHTML = `<span>Loaded ${escapeHtml(ds.summary)}</span><span>Behroozi et al. (2013a,b)</span>`;
       }
       this.opts.onNotify?.('Loaded user dataset', ds.summary);
-      this.renderActiveVisual();
+      await this.runSolve();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (st) st.textContent = `Upload error: ${msg}`;
@@ -1199,17 +1513,17 @@ export class RockstarToolkitModal {
     const statusLine = this.backdrop?.querySelector<HTMLElement>('[data-slot="status-line"]');
     if (btn) btn.disabled = true;
     const res = await triggerToolkitEnvInstall({
-      envGroup: 'dyn',
+      envGroup: 'cgm',
       onProgress: (txt) => {
         if (statusLine) {
-          statusLine.innerHTML = `<span>Installing dyn env: ${escapeHtml(txt.slice(0, 72))}</span><span>Managed uv env</span>`;
+          statusLine.innerHTML = `<span>Installing cgm env: ${escapeHtml(txt.slice(0, 72))}</span><span>Managed uv env</span>`;
         }
       },
     });
     this.installBusy = false;
     if (btn) btn.disabled = false;
     if (res.ok) {
-      this.opts.onNotify?.('Managed dyn environment ready', 'halotools installed for halo cross-checks');
+      this.opts.onNotify?.('Managed cgm environment ready', 'ytree and pynbody installed for halo/merger-tree analysis');
       await this.fetchStatus();
     } else {
       if (statusLine) {
@@ -1219,59 +1533,117 @@ export class RockstarToolkitModal {
     }
   }
 
+  private renderUpstreamPanel(): void {
+    const panel = this.backdrop?.querySelector<HTMLElement>('[data-slot="upstream-panel"]');
+    if (!panel) return;
+    const up = this.upstreamResult;
+    if (!up) {
+      panel.hidden = true;
+      panel.innerHTML = '';
+      return;
+    }
+
+    const mode = up.engine_mode === 'upstream' ? 'upstream' : 'analytical_preview';
+    const pkg = typeof up.package === 'string' && up.package ? up.package : 'rockstar / ytree';
+    const ver = typeof up.version === 'string' && up.version ? ` v${up.version}` : '';
+    const heading = mode === 'upstream'
+      ? `Real Upstream Execution (${pkg}${ver})`
+      : 'Analytical Preview (Upstream Unavailable)';
+    const summaryObj =
+      up.summary && typeof up.summary === 'object' && !Array.isArray(up.summary)
+        ? (up.summary as Record<string, unknown>)
+        : {};
+    const entries = Object.entries(summaryObj).filter(([, v]) =>
+      typeof v === 'number' || typeof v === 'string' || typeof v === 'boolean',
+    );
+    const itemsHtml = entries
+      .slice(0, 10)
+      .map(([k, v]) => {
+        const valText =
+          typeof v === 'number'
+            ? Math.abs(v) >= 1e5 || (Math.abs(v) > 0 && Math.abs(v) < 1e-3)
+              ? v.toExponential(3)
+              : formatFinite(v, 3)
+            : String(v);
+        return `<div class="rockstar-tk-upstream-item"><div class="rockstar-tk-upstream-k">${escapeHtml(k)}</div><div class="rockstar-tk-upstream-v">${escapeHtml(valText)}</div></div>`;
+      })
+      .join('');
+    const errText = typeof up.error === 'string' && up.error ? `<div style="color:#fca5a5;">${escapeHtml(up.error)}</div>` : '';
+    const warnList = Array.isArray(up.warnings)
+      ? up.warnings.filter((w): w is string => typeof w === 'string' && w.length > 0)
+      : [];
+    const warnHtml = warnList.length > 0
+      ? `<div style="font-size:11px;color:#fbbf24;">${escapeHtml(warnList.join('; '))}</div>`
+      : '';
+
+    panel.hidden = false;
+    panel.innerHTML = `
+      <div class="rockstar-tk-upstream-head" role="status" aria-live="polite">
+        <span>${escapeHtml(heading)}</span>
+        <span style="font-size:11px;opacity:0.85;">${escapeHtml(mode === 'upstream' ? 'Managed cgm env' : 'Built-in Rust fallback')}</span>
+      </div>
+      ${itemsHtml ? `<div class="rockstar-tk-upstream-grid">${itemsHtml}</div>` : ''}
+      ${errText}
+      ${warnHtml}
+    `;
+  }
+
   private async runUpstreamModel(): Promise<void> {
     const statusLine = this.backdrop?.querySelector<HTMLElement>('[data-slot="status-line"]');
     if (statusLine) {
-      statusLine.innerHTML = '<span>Running upstream halo verification...</span><span>Managed env</span>';
+      statusLine.innerHTML = '<span>Running upstream ROCKSTAR / ytree / pynbody analysis...</span><span>Managed cgm env</span>';
     }
     try {
-      if (this.status?.halotools_available || this.envReady) {
-        const resp = await fetch(`${API_BASE}/api/toolkits/halotools/upstream`, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            preset: 'planck18_z0',
-            redshift: this.params.redshift,
-            log_m_min: Math.max(9.0, this.params.log_host_mass - 3.0),
-            log_m_max: Math.min(16.0, this.params.log_host_mass + 0.5),
-            uploaded_rows: this.uploadedDataset?.rows.slice(0, 250) ?? [],
-          }),
-        });
-        const data = (await resp.json()) as {
-          ok?: boolean;
-          engine_mode?: string;
-          package?: string;
-          version?: string | null;
-          error?: string;
-        };
-        this.upstreamResult = data as Record<string, unknown>;
-        if (resp.ok && data.ok && data.engine_mode === 'upstream') {
-          this.activeEngineMode = 'upstream';
-          this.upstreamVersion = data.version ?? this.status?.halotools_version ?? null;
-          this.renderEngineBadge();
-          if (statusLine) {
-            statusLine.innerHTML = `<span>Upstream ${escapeHtml(data.package ?? 'halotools')} v${escapeHtml(data.version ?? '')} completed</span><span>Behroozi et al. (2013a,b)</span>`;
-          }
-          return;
-        }
+      const body: Record<string, unknown> = {
+        params: this.params,
+        uploaded_rows: this.uploadedDataset?.rows.slice(0, 250) ?? [],
+      };
+      if (this.uploadedRawBase64 && this.uploadedDataset) {
+        body.filename = this.uploadedDataset.filename;
+        body.content_base64 = this.uploadedRawBase64;
       }
 
-      const mod = this.status?.ytree_available ? 'ytree' : 'rockstar';
-      const resp = await fetch(`${API_BASE}/api/upstream/inspect?module=${encodeURIComponent(mod)}`);
-      const data = (await resp.json()) as { ok?: boolean; installed?: boolean; version?: string | null; error?: string };
+      const resp = await fetch(`${API_BASE}/api/toolkits/rockstar/upstream`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      const data = (await resp.json()) as {
+        ok?: boolean;
+        engine_mode?: string;
+        package?: string;
+        version?: string | null;
+        error?: string;
+      };
       this.upstreamResult = data as Record<string, unknown>;
+      if (resp.ok && data.ok && data.engine_mode === 'upstream') {
+        this.activeEngineMode = 'upstream';
+        this.upstreamVersion = data.version ?? this.status?.ytree_version ?? this.status?.pynbody_version ?? null;
+        this.renderEngineBadge();
+        this.renderUpstreamPanel();
+        if (statusLine) {
+          const verTag = data.version ? ` v${data.version}` : '';
+          statusLine.innerHTML = `<span>Upstream ${escapeHtml(data.package ?? 'ytree')}${escapeHtml(verTag)} completed</span><span>Behroozi et al. (2013a,b)</span>`;
+        }
+        return;
+      }
+
       this.activeEngineMode = 'analytical_preview';
-      if (data.version) this.upstreamVersion = data.version;
       this.renderEngineBadge();
+      this.renderUpstreamPanel();
       if (statusLine) {
-        const msg = resp.ok && data.ok && data.installed
-          ? `Analytical Preview active (${mod}${data.version ? ` v${data.version}` : ''} verified)`
-          : (data.error ?? `Analytical Preview active (${mod} not installed)`);
+        const msg = data.error ?? 'Analytical Preview active (upstream cgm env / rockstar not installed)';
         statusLine.innerHTML = `<span>${escapeHtml(msg)}</span><span>Behroozi et al. (2013a,b)</span>`;
       }
     } catch (err) {
+      this.upstreamResult = {
+        ok: false,
+        engine_mode: 'analytical_preview',
+        error: err instanceof Error ? err.message : String(err),
+      };
       this.activeEngineMode = 'analytical_preview';
       this.renderEngineBadge();
+      this.renderUpstreamPanel();
       if (statusLine) {
         statusLine.innerHTML = `<span>Upstream unavailable: ${escapeHtml(err instanceof Error ? err.message : String(err))}</span><span>Analytical Preview</span>`;
       }
@@ -1327,8 +1699,8 @@ export class RockstarToolkitModal {
         toolkit: 'rockstar',
         engine_mode: prov.mode,
         engine_label: prov.badgeText,
-        env_group: 'dyn',
-        upstream_version: this.upstreamVersion ?? this.status?.ytree_version ?? this.status?.halotools_version ?? null,
+        env_group: 'cgm',
+        upstream_version: this.upstreamVersion ?? this.status?.ytree_version ?? this.status?.pynbody_version ?? null,
         uploaded_file: this.uploadedDataset?.filename ?? null,
         uploaded_rows: this.uploadedDataset?.rowCount ?? 0,
       },
@@ -1348,7 +1720,7 @@ export class RockstarToolkitModal {
     try {
       const [resp, envReady] = await Promise.all([
         fetch(`${API_BASE}/api/toolkits/rockstar/status`, { signal: ctrl.signal }),
-        probeToolkitEnvReady('dyn', { signal: ctrl.signal }),
+        probeToolkitEnvReady('cgm', { signal: ctrl.signal }),
       ]);
       if (ctrl.signal.aborted) return;
       this.envReady = envReady;
@@ -1373,10 +1745,14 @@ export class RockstarToolkitModal {
     }
 
     try {
+      const runBody: Record<string, unknown> = { ...this.params };
+      if (this.uploadedDataset && this.uploadedDataset.rows.length > 0) {
+        runBody.uploaded_rows = this.uploadedDataset.rows.slice(0, 250);
+      }
       const resp = await fetch(`${API_BASE}/api/toolkits/rockstar/run`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(this.params),
+        body: JSON.stringify(runBody),
         signal: ctrl.signal,
       });
       if (!resp.ok) {
@@ -1396,7 +1772,10 @@ export class RockstarToolkitModal {
       this.result = data;
       this.params = { ...data.params };
       this.activeEngineMode = 'analytical_preview';
+      this.upstreamResult = null;
+      this.upstreamVersion = null;
       this.renderEngineBadge();
+      this.renderUpstreamPanel();
       this.syncControlsFromParams();
       this.renderResult();
     } catch (err) {
@@ -1434,10 +1813,10 @@ export class RockstarToolkitModal {
       `${r.trees_summary.major_merger_count} major | ${r.trees_summary.phantom_steps_repaired} repaired`,
     );
 
-    // Populate halo catalog table
+    // Populate halo catalog table (including uploaded catalog rows when present)
     const tbody = this.backdrop.querySelector<HTMLElement>('[data-slot="catalog-rows"]');
     if (tbody) {
-      tbody.innerHTML = r.halos
+      const nativeRows = r.halos
         .slice(0, 24)
         .map((halo) => {
           const role = halo.is_subhalo ? `Subhalo #${halo.id} (host ${halo.parent_id ?? 0})` : `Host #${halo.id}`;
@@ -1453,6 +1832,45 @@ export class RockstarToolkitModal {
           </tr>`;
         })
         .join('');
+
+      let uploadedRowsHtml = '';
+      if (this.uploadedDataset && this.uploadedDataset.rows.length > 0) {
+        const ds = this.uploadedDataset;
+        const mCol = findMatchingColumn(ds, ['log_m_vir', 'm_vir_msun', 'm_sub', 'log_m_sub', 'm_vir', 'mass']);
+        const npCol = findMatchingColumn(ds, ['n_particles', 'np']);
+        const rCol = findMatchingColumn(ds, ['r_vir_kpc', 'r_vir']);
+        const vCol = findMatchingColumn(ds, ['v_max_kms', 'v_max']);
+        const cCol = findMatchingColumn(ds, ['c_vir']);
+        const sCol = findMatchingColumn(ds, ['spin_bullock', 'spin']);
+        const bfCol = findMatchingColumn(ds, ['bound_fraction']);
+        uploadedRowsHtml = ds.rows
+          .slice(0, 12)
+          .map((row, idx) => {
+            const rawM = mCol ? row[mCol] : null;
+            const logM =
+              typeof rawM === 'number' && Number.isFinite(rawM)
+                ? (mCol?.toLowerCase().includes('log') ? rawM : rawM > 0 ? Math.log10(rawM) : Number.NaN)
+                : Number.NaN;
+            const npVal = npCol && typeof row[npCol] === 'number' ? String(Math.round(row[npCol] as number)) : '--';
+            const rVal = rCol && typeof row[rCol] === 'number' ? formatFinite(row[rCol] as number, 1) : '--';
+            const vVal = vCol && typeof row[vCol] === 'number' ? formatFinite(row[vCol] as number, 1) : '--';
+            const cVal = cCol && typeof row[cCol] === 'number' ? formatFinite(row[cCol] as number, 1) : '--';
+            const sVal = sCol && typeof row[sCol] === 'number' ? formatFinite(row[sCol] as number, 3) : '--';
+            const bfVal = bfCol && typeof row[bfCol] === 'number' ? `${formatFinite((row[bfCol] as number) * 100, 0)}%` : '--';
+            return `<tr>
+              <td>${escapeHtml(`Uploaded #${idx + 1}`)}</td>
+              <td>${escapeHtml(npVal)}</td>
+              <td>${escapeHtml(formatFinite(logM, 2))}</td>
+              <td>${escapeHtml(rVal)}</td>
+              <td>${escapeHtml(vVal)}</td>
+              <td>${escapeHtml(cVal)}</td>
+              <td>${escapeHtml(sVal)}</td>
+              <td>${escapeHtml(bfVal)}</td>
+            </tr>`;
+          })
+          .join('');
+      }
+      tbody.innerHTML = `${nativeRows}${uploadedRowsHtml}`;
     }
 
     this.renderExportPreview();
@@ -1547,12 +1965,38 @@ export class RockstarToolkitModal {
       ctx.stroke();
     }
 
+    // Overlay uploaded spatial coordinates if present
+    let hasUploadedSpatial = false;
+    if (this.uploadedDataset && this.uploadedDataset.rows.length > 0) {
+      const xCol = findMatchingColumn(this.uploadedDataset, ['x_kpc', 'x']);
+      const yCol = findMatchingColumn(this.uploadedDataset, ['y_kpc', 'y']);
+      if (xCol && yCol) {
+        ctx.fillStyle = '#f97316';
+        for (const row of this.uploadedDataset.rows) {
+          const xv = row[xCol];
+          const yv = row[yCol];
+          if (typeof xv !== 'number' || !Number.isFinite(xv) || typeof yv !== 'number' || !Number.isFinite(yv)) continue;
+          const px = cx + xv * scaleXY;
+          const py = cy - yv * scaleXY;
+          if (px < pad || px > pad + boxSize || py < pad || py > pad + boxSize) continue;
+          hasUploadedSpatial = true;
+          ctx.beginPath();
+          ctx.arc(px, py, 3.2, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+    }
+
     ctx.fillStyle = '#e2e8f0';
     ctx.font = `600 12px ${UI_SANS}`;
     ctx.fillText('2D Spatial Cloud (Rvir / R200c / R500c)', pad, 22);
     ctx.fillStyle = '#94a3b8';
     ctx.font = `11px ${UI_SANS}`;
     ctx.fillText(`Box span: ±${(1.35 * rVir).toFixed(0)} kpc`, pad, h - 12);
+    if (hasUploadedSpatial) {
+      ctx.fillStyle = '#f97316';
+      ctx.fillText('Orange: Uploaded', pad + 6, pad + 14);
+    }
 
     // Right panel: 6D Radial Phase-Space (r / R_vir vs v_r / V_max)
     const rx0 = Math.floor(w / 2) + 28;
@@ -1590,6 +2034,28 @@ export class RockstarToolkitModal {
       ctx.fillRect(px - 1.4, py - 1.4, 2.8, 2.8);
     }
 
+    // Overlay uploaded radial phase-space coordinates if present
+    let hasUploadedRadial = false;
+    if (this.uploadedDataset && this.uploadedDataset.rows.length > 0) {
+      const rCol = findMatchingColumn(this.uploadedDataset, ['r_kpc', 'dist_from_host_kpc', 'r']);
+      const vCol = findMatchingColumn(this.uploadedDataset, ['v_rad_kms', 'vel_offset_kms', 'v_los_kms', 'v_rad']);
+      if (rCol && vCol) {
+        ctx.fillStyle = '#f97316';
+        for (const row of this.uploadedDataset.rows) {
+          const rv = row[rCol];
+          const vv = row[vCol];
+          if (typeof rv !== 'number' || !Number.isFinite(rv) || typeof vv !== 'number' || !Number.isFinite(vv)) continue;
+          const u = (rv / rVir) / 1.6;
+          const v = vv / (2.4 * vMax);
+          if (u < 0 || u > 1 || v < -1 || v > 1) continue;
+          hasUploadedRadial = true;
+          ctx.beginPath();
+          ctx.arc(rx0 + u * rw, yZero - v * (rh / 2), 3.2, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+    }
+
     ctx.fillStyle = '#e2e8f0';
     ctx.font = `600 12px ${UI_SANS}`;
     ctx.fillText('Radial Phase-Space (r / Rvir vs vr / Vmax)', rx0, 22);
@@ -1599,6 +2065,10 @@ export class RockstarToolkitModal {
     ctx.fillText('+2.4', rx0 - 26, ry0 + 10);
     ctx.fillText('0', rx0 - 14, yZero + 4);
     ctx.fillText('\u22122.4', rx0 - 26, ry0 + rh - 2);
+    if (hasUploadedRadial) {
+      ctx.fillStyle = '#f97316';
+      ctx.fillText('Orange: Uploaded', rx0 + 8, ry0 + 14);
+    }
   }
 
   private drawShmfCanvas(): void {
@@ -1679,22 +2149,19 @@ export class RockstarToolkitModal {
       ctx.fill();
     }
 
-    if (this.uploadedDataset && this.uploadedDataset.rows.length > 0) {
-      const pairs = extractNumericPairs(
-        this.uploadedDataset,
-        ['log_mu', 'log10_mu', 'mu', 'm_sub'],
-        ['cumulative_count', 'n_gt', 'count', 'dn_dlog_mu'],
-      );
-      if (pairs) {
-        ctx.fillStyle = '#f97316';
-        for (let i = 0; i < pairs.xs.length; i += 1) {
-          const xv = pairs.xCol.toLowerCase().includes('log') || pairs.xs[i] <= 0 ? pairs.xs[i] : Math.log10(pairs.xs[i]);
-          const yv = pairs.ys[i] > 0 && !pairs.yCol.toLowerCase().includes('log') ? Math.log10(pairs.ys[i]) : pairs.ys[i];
-          if (xv < xMin || xv > xMax || yv < yMin || yv > yMax) continue;
-          ctx.beginPath();
-          ctx.arc(toX(xv), toY(yv), 4.0, 0, Math.PI * 2);
-          ctx.fill();
-        }
+    const uploadedShmf = extractUploadedShmfPoints(
+      this.uploadedDataset,
+      this.result.host_halo.m_vir_msun,
+    );
+    let plottedUploadedShmf = 0;
+    if (uploadedShmf.length > 0) {
+      ctx.fillStyle = '#f97316';
+      for (const pt of uploadedShmf) {
+        if (pt.logMu < xMin || pt.logMu > xMax || pt.logCount < yMin || pt.logCount > yMax) continue;
+        plottedUploadedShmf += 1;
+        ctx.beginPath();
+        ctx.arc(toX(pt.logMu), toY(pt.logCount), 4.0, 0, Math.PI * 2);
+        ctx.fill();
       }
     }
 
@@ -1716,6 +2183,10 @@ export class RockstarToolkitModal {
     ctx.fillText('Solid: ROCKSTAR 6D', padL + pw - 140, padT + 18);
     ctx.fillStyle = '#94a3b8';
     ctx.fillText('Dashed: Springel+08', padL + pw - 140, padT + 34);
+    if (plottedUploadedShmf > 0) {
+      ctx.fillStyle = '#f97316';
+      ctx.fillText('Orange: Uploaded Catalog', padL + pw - 140, padT + 50);
+    }
   }
 
   private drawMahCanvas(): void {
@@ -1796,6 +2267,28 @@ export class RockstarToolkitModal {
     ctx.stroke();
     ctx.setLineDash([]);
 
+    // Overlay uploaded MAH track if redshift and halo mass columns exist
+    let hasUploadedMah = false;
+    if (this.uploadedDataset && this.uploadedDataset.rows.length > 0) {
+      const zCol = findMatchingColumn(this.uploadedDataset, ['redshift', 'z']);
+      const mCol = findMatchingColumn(this.uploadedDataset, ['log_m_vir', 'm_vir_msun', 'm_vir', 'mass']);
+      if (zCol && mCol) {
+        const isLogM = mCol.toLowerCase().includes('log');
+        ctx.fillStyle = '#f97316';
+        for (const row of this.uploadedDataset.rows) {
+          const zv = row[zCol];
+          const mv = row[mCol];
+          if (typeof zv !== 'number' || !Number.isFinite(zv) || typeof mv !== 'number' || !Number.isFinite(mv)) continue;
+          const lm = isLogM ? mv : mv > 0 ? Math.log10(mv) : Number.NaN;
+          if (!Number.isFinite(lm) || zv < zMin || zv > zMax || lm < mMin || lm > mMax) continue;
+          hasUploadedMah = true;
+          ctx.beginPath();
+          ctx.arc(toX(zv), toY(lm), 4.0, 0, Math.PI * 2);
+          ctx.fill();
+        }
+      }
+    }
+
     ctx.fillStyle = '#e2e8f0';
     ctx.font = `600 12px ${UI_SANS}`;
     ctx.fillText(
@@ -1808,7 +2301,11 @@ export class RockstarToolkitModal {
     ctx.fillText(`Redshift z (${formatFinite(zMax, 1)} to ${formatFinite(zMin, 1)})`, padL + pw / 2 - 58, h - 12);
     ctx.fillText('log₁₀ Mvir', 8, padT + 14);
     ctx.fillStyle = '#f97316';
-    ctx.fillText('Orange dots: Major Mergers (ratio >= 1:4)', padL + 10, padT + 18);
+    ctx.fillText(
+      hasUploadedMah ? 'Orange: Major Mergers & Uploaded Track' : 'Orange dots: Major Mergers (ratio >= 1:4)',
+      padL + 10,
+      padT + 18,
+    );
   }
 
   private currentExportText(): { filename: string; content: string } {
@@ -1826,6 +2323,11 @@ export class RockstarToolkitModal {
   }
 
   private renderExportPreview(): void {
+    this.backdrop?.querySelectorAll<HTMLButtonElement>('[data-export-tab]').forEach((btn) => {
+      const active = btn.dataset.exportTab === this.activeExport;
+      btn.setAttribute('aria-pressed', String(active));
+      btn.classList.toggle('is-active', active);
+    });
     const pre = this.backdrop?.querySelector<HTMLElement>('[data-slot="export-preview"]');
     if (!pre) return;
     pre.textContent = this.currentExportText().content;

@@ -8,7 +8,9 @@
 use std::collections::BTreeMap;
 
 use cgs_core::colossus_toolkit::{
-    c200c_dutton14, f_sigma_tinker08, planck18_sigma8_and_growth, splashback_ratio_r_sp_over_r200m,
+    c200c_diemer19, c200c_dutton14, c200c_ishiyama21, f_sigma_despali16, f_sigma_tinker08,
+    planck18_sigma8_and_growth, run_colossus_toolkit, splashback_ratio_r_sp_over_r200m,
+    ColossusToolkitRequest,
 };
 use cgs_core::cos_lsf::CosLsf;
 use cgs_core::cosmology::{FlatLcdmCosmology, C_KMS};
@@ -688,6 +690,55 @@ fn golden_18_astropy_planck18_rho_crit_z0() {
     assert_rel_close("Astropy rho_crit(z=0) [Msun/kpc^3]", rho_crit, 125.92886, 1.0e-4);
 }
 
+#[test]
+fn golden_18b_non_planck18_and_bryan_norman98_virial_benchmarks() {
+    // Non-Planck18 flat LCDM reference checks: CONCORDANCE_H70, TNG/Planck15, and EdS (H0=70).
+    let tng = FlatLcdmCosmology::from_header(0.6774, 0.3089, 0.6911).unwrap();
+    let eds = FlatLcdmCosmology {
+        h0_kms_mpc: 70.0,
+        omega_m: 1.0,
+        omega_l: 0.0,
+    };
+
+    // CONCORDANCE_H70 (H0=70, Om=0.3, Ol=0.7)
+    let h70 = FlatLcdmCosmology::CONCORDANCE_H70;
+    assert_rel_close("H70 D_L(z=1)", h70.luminosity_distance_mpc(1.0), 6607.6576, 1.0e-4);
+    assert_rel_close("H70 age(z=0)", h70.cosmic_age_gyr(0.0), 13.46698, 1.0e-4);
+    assert_rel_close("H70 rho_crit(z=0)", h70.rho_crit_msun_kpc3(0.0), 135.99295, 1.0e-4);
+
+    // TNG / Planck 2015 (H0=67.74, Om=0.3089, Ol=0.6911)
+    assert_rel_close("TNG D_L(z=1)", tng.luminosity_distance_mpc(1.0), 6792.4219, 1.0e-4);
+    assert_rel_close("TNG age(z=0)", tng.cosmic_age_gyr(0.0), 13.80272, 1.0e-4);
+    assert_rel_close("TNG rho_crit(z=0)", tng.rho_crit_msun_kpc3(0.0), 127.35344, 1.0e-4);
+
+    // Bryan & Norman (1998) Delta_vir, R_vir, T_200c, T_vir across cosmologies and redshifts
+    let m12 = 1.0e12;
+    let p18 = FlatLcdmCosmology::PLANCK18;
+    assert_rel_close("Planck18 BN Delta_vir(z=0)", p18.bryan_norman_delta_vir(0.0), 103.2237, 1.0e-4);
+    assert_rel_close("Planck18 BN Delta_vir(z=1)", p18.bryan_norman_delta_vir(1.0), 158.3687, 1.0e-4);
+    assert_rel_close("Planck18 R_vir(1e12, z=0)", p18.r_vir_bryan_norman_kpc(m12, 0.0), 263.8371, 1.0e-4);
+    assert_rel_close("Planck18 T_200c(1e12, z=0)", p18.t200c_k(m12, 0.0), 726_293.2, 1.0e-4);
+    assert_rel_close("Planck18 T_vir(1e12, z=0)", p18.t_vir_bryan_norman_k(m12, 0.0), 582_588.4, 1.0e-4);
+
+    assert_rel_close("H70 BN Delta_vir(z=0)", h70.bryan_norman_delta_vir(0.0), 101.1429, 1.0e-4);
+    assert_rel_close("TNG BN Delta_vir(z=0)", tng.bryan_norman_delta_vir(0.0), 102.3555, 1.0e-4);
+    assert_rel_close("TNG R_vir(1e12, z=1)", tng.r_vir_bryan_norman_kpc(m12, 1.0), 155.4293, 1.0e-4);
+    assert_rel_close("TNG T_vir(1e12, z=1)", tng.t_vir_bryan_norman_k(m12, 1.0), 988_927.8, 1.0e-4);
+
+    // Einstein-de Sitter exact analytic limit: Delta_vir(z) = 18 * pi^2 at all redshifts
+    let eighteen_pi2 = 18.0 * std::f64::consts::PI * std::f64::consts::PI;
+    for z in [0.0, 0.5, 1.0, 2.0, 6.0] {
+        assert_rel_close(
+            &format!("EdS BN Delta_vir(z={z}) == 18*pi^2"),
+            eds.bryan_norman_delta_vir(z),
+            eighteen_pi2,
+            1.0e-12,
+        );
+    }
+    assert_rel_close("EdS R_vir(1e12, z=0)", eds.r_vir_bryan_norman_kpc(m12, 0.0), 214.5891, 1.0e-4);
+    assert_rel_close("EdS T_vir(1e12, z=0)", eds.t_vir_bryan_norman_k(m12, 0.0), 716_291.9, 1.0e-4);
+}
+
 // ============================================================================
 // 5. Colossus (Diemer 2018; Tinker+08; Dutton+14; More+15)
 // ============================================================================
@@ -727,6 +778,57 @@ fn golden_22_colossus_more15_splashback_ratio() {
         splashback_ratio_r_sp_over_r200m(4.0, 0.3153),
         0.86017,
         5.0e-3,
+    );
+}
+
+#[test]
+fn golden_22b_colossus_despali16_dj19_ishiyama21_and_hmf_pk_parity() {
+    // Despali et al. (2016) Table 2 exact formula at Delta_m = Delta_vir (x = 0 => A=0.3292, a=0.7665, p=0.2488)
+    let f_vir = f_sigma_despali16(1.0, 1.686, 330.0, 330.0);
+    assert_rel_close("Despali16 f(sigma=1.0, vir)", f_vir, 0.237875, 1.0e-4);
+
+    // At 200m with Planck18 Om0=0.3153 (Delta_vir_m ~ 327.0 => x = log10(200/327) = -0.2135)
+    let f_200m = f_sigma_despali16(1.0, 1.686, 200.0, 327.0);
+    assert!(f_200m > 0.20 && f_200m < 0.32, "Despali16 200m f(1.0) out of range: {f_200m}");
+
+    // Diemer & Joyce (2019) and Ishiyama et al. (2021) concentration-mass benchmarks
+    // At nu=1.0, n_eff=-2.2, alpha_eff=0.529 (Planck18 z=0): c200c should lie in physical ~[5.5, 9.0]
+    let c_dj19_mw = c200c_diemer19(0.75, -2.35, 0.5293);
+    let c_dj19_cl = c200c_diemer19(1.80, -1.85, 0.5293);
+    let c_dj19_up = c200c_diemer19(5.00, -1.40, 0.90);
+    assert!(c_dj19_mw > c_dj19_cl && c_dj19_mw > 7.0 && c_dj19_mw < 12.0, "DJ19 MW c={c_dj19_mw}");
+    assert!(c_dj19_cl > 3.5 && c_dj19_cl < 6.5, "DJ19 cluster c={c_dj19_cl}");
+    assert!(c_dj19_up > c_dj19_cl * 0.7, "DJ19 high-nu upturn c={c_dj19_up}");
+
+    let c_ish_mw = c200c_ishiyama21(0.75, -2.35, 0.5293);
+    let c_ish_cl = c200c_ishiyama21(1.80, -1.85, 0.5293);
+    assert!(c_ish_mw > c_ish_cl && c_ish_mw > 6.5 && c_ish_mw < 11.5, "Ishiyama21 MW c={c_ish_mw}");
+    assert!(c_ish_cl > 3.2 && c_ish_cl < 6.2, "Ishiyama21 cluster c={c_ish_cl}");
+
+    // Full Planck18 run: check P(k) peak & turnover, HMF dn/dlnM decline, and smooth n(>M) tail
+    let res = run_colossus_toolkit(&ColossusToolkitRequest {
+        grid_points: 64,
+        ..ColossusToolkitRequest::default()
+    })
+    .expect("Planck18 colossus run");
+    let pk_peak = res
+        .power_spectrum
+        .iter()
+        .max_by(|a, b| a.pk_z.total_cmp(&b.pk_z))
+        .expect("non-empty P(k)");
+    assert!(
+        pk_peak.k_h_mpc > 0.01 && pk_peak.k_h_mpc < 0.04 && pk_peak.pk_z > 1.5e4 && pk_peak.pk_z < 5.0e4,
+        "Planck18 P(k) peak k={}, Pk={}",
+        pk_peak.k_h_mpc,
+        pk_peak.pk_z
+    );
+    let hmf_10 = res.hmf_curve.first().unwrap().dn_dlnm_tinker08;
+    let hmf_155 = res.hmf_curve.last().unwrap().dn_dlnm_tinker08;
+    assert!(hmf_10 > 0.1 && hmf_10 < 10.0, "dn/dlnM(10^10)={hmf_10}");
+    assert!(hmf_155 > 1e-12 && hmf_155 < 1e-6, "dn/dlnM(10^15.5)={hmf_155}");
+    assert!(
+        res.hmf_curve.last().unwrap().n_gt_m_primary > 1e-12,
+        "n(>10^15.5) must reflect integrated high-mass tail"
     );
 }
 

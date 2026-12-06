@@ -58,7 +58,8 @@ const MAX_PRESET_ID_LEN: usize = 64;
 const PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 const BRIDGE_CACHE_TTL: Duration = Duration::from_secs(60);
 
-static BRIDGE_CACHE: OnceLock<Mutex<Option<(Instant, VoigtfitBridgeStatus)>>> = OnceLock::new();
+static BRIDGE_CACHE: OnceLock<Mutex<Option<(String, Instant, VoigtfitBridgeStatus)>>> =
+    OnceLock::new();
 
 /// LSF convolution kernel mode.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -2854,21 +2855,27 @@ fn voigtfit_probe_interpreters(cgs_python: Option<String>) -> Vec<String> {
         .collect()
 }
 
-/// Safe, cached, bounded-timeout probe for optional local Python `VoigtFit` package.
+/// Safe, cached, bounded-timeout probe for optional local Python `VoigtFit` package using an
+/// optional preferred Python interpreter (e.g. managed `cgm` uv env), `CGS_PYTHON`,
+/// `CGS_PYTHON_ENV`, `VIRTUAL_ENV`, `CONDA_PREFIX`, or `PATH`.
 /// Never leaks raw host filesystem paths.
-pub fn detect_local_voigtfit_bridge() -> VoigtfitBridgeStatus {
+pub fn detect_local_voigtfit_bridge_with_python(
+    preferred_python: Option<&str>,
+) -> VoigtfitBridgeStatus {
+    let cache_key = crate::subprocess_probe::python_env_cache_key(preferred_python);
     let cache = BRIDGE_CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(guard) = cache.lock() {
-        if let Some((ts, ref cached)) = *guard {
-            if ts.elapsed() < BRIDGE_CACHE_TTL {
+        if let Some((ref cached_key, ts, ref cached)) = *guard {
+            if *cached_key == cache_key && ts.elapsed() < BRIDGE_CACHE_TTL {
                 return cached.clone();
             }
         }
     }
 
     let mut python_version: Option<String> = None;
-    for py in voigtfit_probe_interpreters(std::env::var("CGS_PYTHON").ok()) {
+    for (py, isolate) in crate::subprocess_probe::resolve_python_candidates(preferred_python) {
         let mut cmd = Command::new(py);
+        crate::subprocess_probe::apply_isolated_python_env(&mut cmd, isolate);
         cmd.args([
             "-c",
             "import VoigtFit; print(getattr(VoigtFit, '__version__', 'installed'))",
@@ -2910,9 +2917,15 @@ pub fn detect_local_voigtfit_bridge() -> VoigtfitBridgeStatus {
     };
 
     if let Ok(mut guard) = cache.lock() {
-        *guard = Some((Instant::now(), status.clone()));
+        *guard = Some((cache_key, Instant::now(), status.clone()));
     }
     status
+}
+
+/// Safe, cached, bounded-timeout probe for optional local Python `VoigtFit` package.
+/// Never leaks raw host filesystem paths.
+pub fn detect_local_voigtfit_bridge() -> VoigtfitBridgeStatus {
+    detect_local_voigtfit_bridge_with_python(None)
 }
 
 /// Run the VoigtFit synthesizer + Levenberg-Marquardt fitter.

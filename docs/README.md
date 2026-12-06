@@ -7,15 +7,21 @@ Find the right guide by what you want to do.
 | If You Want To... | Start Here |
 | :--- | :--- |
 | Install, browse all 901 objects, cast sightlines, and learn keyboard shortcuts | **[docs/GUIDE.md](GUIDE.md)** |
-| Deploy via Docker, Apptainer/Slurm HPC (Sol, Perlmutter, Frontera), or `pip install` | **[docs/DEPLOYMENT.md](DEPLOYMENT.md)** |
-| Cite simulations, verify CLOUDY c17.03 LUT accuracy, or review physical limits | **[USEOFDATA.md](../USEOFDATA.md)** and **[CITATION.cff](../CITATION.cff)** |
+| Deploy via Docker, Apptainer/Slurm HPC (Sol, Perlmutter, Frontera), reverse proxy, or `pip install` | **[docs/DEPLOYMENT.md](DEPLOYMENT.md)** |
+| Cite simulations, verify CLOUDY `c17.03` (FG11) / `c23.01` (FG20) LUT accuracy, or review physical limits | **[USEOFDATA.md](../USEOFDATA.md)** and **[CITATION.cff](../CITATION.cff)** |
+| See which 46 Dual-Engine Toolkits execute upstream packages vs. native Rust | **[docs/TOOLKIT_UPSTREAM_MATRIX.md](TOOLKIT_UPSTREAM_MATRIX.md)** |
+| Understand `fast` vs. mass-conservative `exact_cubic` / `exact_wendland` SPH deposition | **[docs/SPH_DEPOSITION.md](SPH_DEPOSITION.md)** |
+| Review SALSA almanac catalog parity and TNG Web API subhalo search fields | **[docs/SALSA_PARITY.md](SALSA_PARITY.md)** |
 | See what the spectra are validated against (THOR, SALSA, atomic data) | **[docs/VALIDATION_THOR_SALSA.md](VALIDATION_THOR_SALSA.md)** |
 | Compare HaloSight spectra with published SALSA spectra, sightline by sightline | **[docs/VALIDATION_SALSA_SPECTRA.md](VALIDATION_SALSA_SPECTRA.md)** |
+| Run the `#[ignore]`d real-data validation suite on ASU Sol | **[docs/VALIDATION_SOL_REAL_DATA.md](VALIDATION_SOL_REAL_DATA.md)** |
 | Call REST endpoints, script `/ws/live` from Python/Jupyter, or run `cgs-cli` | **[docs/API.md](API.md)** |
 | Understand crate layout, invariants (C1–C6), binary wire formats, and ADRs | **[ARCHITECTURE.md](../ARCHITECTURE.md)** |
 | Run a 2-minute live conference or referee demonstration | **[DEMO.md](../DEMO.md)** |
 | Run or extend the 69-step Playwright visual regression &amp; a11y suite | **[docs/QA.md](QA.md)** |
 | Fix macOS Gatekeeper, HDF5 bridge, WebGL2, cache, or port issues | **[docs/TROUBLESHOOTING.md](TROUBLESHOOTING.md)** |
+| Review release history (`v0.8.0` narrative notes, `v0.8.1`/`v0.8.2` changelog, licenses) | **[docs/V0_8_0_RELEASE_NOTES.md](V0_8_0_RELEASE_NOTES.md)**, **[CHANGELOG.md](../CHANGELOG.md)**, and **[THIRD_PARTY_LICENSES.md](../THIRD_PARTY_LICENSES.md)** |
+| Browse the flat documentation index | **[docs/DOCUMENTATION.md](DOCUMENTATION.md)** |
 | Contribute code, build desktop installers, or check PR invariants | **[CONTRIBUTING.md](../CONTRIBUTING.md)** and **[Makefile](../Makefile)** |
 | Inspect offline SVG brand tokens, icons, and paired architecture diagrams | **[assets/brand/README.md](../assets/brand/README.md)** |
 

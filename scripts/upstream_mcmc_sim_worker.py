@@ -25,6 +25,8 @@ import importlib.util
 import io
 import json
 import math
+import os
+import re
 import shutil
 import sys
 from pathlib import Path
@@ -40,6 +42,7 @@ TOOLKIT_ENV_GROUPS: dict[str, str | None] = {
     "eazy-sextractor": "sed",
     "swift": "cgm",
     "enzo-grackle": "cgm",
+    "gizmo-fire": "cgm",
 }
 
 TOOLKIT_PACKAGES: dict[str, list[tuple[str, str]]] = {
@@ -54,6 +57,12 @@ TOOLKIT_PACKAGES: dict[str, list[tuple[str, str]]] = {
     "enzo-grackle": [
         ("pygrackle", "gracklepy"),
         ("yt", "yt"),
+        ("h5py", "h5py"),
+    ],
+    "gizmo-fire": [
+        ("gizmo_analysis", "gizmo-analysis"),
+        ("halo_analysis", "halo-analysis"),
+        ("firestudio", "firestudio"),
         ("h5py", "h5py"),
     ],
 }
@@ -102,6 +111,8 @@ def probe_toolkit(toolkit: str) -> dict[str, Any]:
         avail = any(p["installed"] and p["name"] in ("swiftsimio", "h5py") for p in pkgs)
     elif toolkit == "enzo-grackle":
         avail = any(p["installed"] and p["name"] in ("pygrackle", "yt") for p in pkgs)
+    elif toolkit == "gizmo-fire":
+        avail = any(p["installed"] and p["name"] == "gizmo_analysis" for p in pkgs)
     else:
         avail = False
     return {
@@ -280,6 +291,48 @@ def _inspect_hdf5(path: Path) -> dict[str, Any]:
     }
 
 
+def _inspect_enzo_param(path: Path, max_rows: int) -> dict[str, Any]:
+    raw = path.read_text(encoding="utf-8", errors="replace")
+    header_cards: dict[str, str] = {}
+    warnings: list[str] = []
+    for line in raw.splitlines():
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        # Strip C/C++ style // inline comments and trailing # comments
+        no_comment = stripped.split("//", 1)[0].split("#", 1)[0].strip()
+        if "=" not in no_comment:
+            continue
+        key, val = no_comment.split("=", 1)
+        key = key.strip()
+        val = val.strip()
+        if not key:
+            continue
+        header_cards[key] = val
+
+    if "LW_background_J21" in header_cards and "LWbackground_intensity" not in header_cards:
+        header_cards["LWbackground_intensity"] = header_cards["LW_background_J21"]
+        warnings.append(
+            "Converted legacy LW_background_J21 parameter to canonical Enzo/Grackle key LWbackground_intensity."
+        )
+
+    preview_rows = [
+        {"parameter": k, "value": v}
+        for k, v in list(header_cards.items())[:max_rows]
+    ]
+    if not header_cards:
+        warnings.append("No key = value Enzo/Grackle parameters found in .param file.")
+
+    return {
+        "format": "enzo_param",
+        "columns": ["parameter", "value"],
+        "row_count": len(header_cards),
+        "header_cards": header_cards,
+        "preview_rows": preview_rows,
+        "warnings": warnings,
+    }
+
+
 def inspect_file(path: Path, filename: str, max_rows: int = MAX_PREVIEW_ROWS) -> dict[str, Any]:
     ext = Path(filename).suffix.lower()
     size = path.stat().st_size
@@ -287,6 +340,8 @@ def inspect_file(path: Path, filename: str, max_rows: int = MAX_PREVIEW_ROWS) ->
         info = _inspect_fits(path, max_rows)
     elif ext in (".hdf5", ".h5"):
         info = _inspect_hdf5(path)
+    elif ext == ".param":
+        info = _inspect_enzo_param(path, max_rows)
     elif ext == ".json":
         obj = json.loads(path.read_text(encoding="utf-8", errors="replace"))
         keys = list(obj.keys())[:32] if isinstance(obj, dict) else []
@@ -305,9 +360,87 @@ def inspect_file(path: Path, filename: str, max_rows: int = MAX_PREVIEW_ROWS) ->
     return info
 
 
+def _tokenize_col(name: str) -> list[str]:
+    return [tok for tok in re.split(r"[^a-z0-9]+", name.lower()) if tok]
+
+
+def _pick_xy_columns(cols: list[str]) -> tuple[str | None, str | None, str | None]:
+    """Select (x, y, yerr) columns using exact/token-boundary matches before multi-char
+    substrings, never reusing an already-picked column index."""
+    if not cols:
+        return None, None, None
+    lower = [c.lower().strip() for c in cols]
+    tokens = [_tokenize_col(c) for c in cols]
+    used: set[int] = set()
+
+    def pick(candidates: tuple[str, ...], fallback_idx: int | None) -> str | None:
+        # Tier 1: exact column name match
+        for cand in candidates:
+            for i, name in enumerate(lower):
+                if i not in used and name == cand:
+                    used.add(i)
+                    return cols[i]
+        # Tier 2: token-boundary match (e.g. "v" in "v_circ", "err" in "flux_err")
+        for cand in candidates:
+            for i, toks in enumerate(tokens):
+                if i not in used and cand in toks:
+                    used.add(i)
+                    return cols[i]
+        # Tier 3: multi-character substring match only (never single-letter substrings)
+        for cand in candidates:
+            if len(cand) < 3:
+                continue
+            for i, name in enumerate(lower):
+                if i not in used and cand in name:
+                    used.add(i)
+                    return cols[i]
+        if fallback_idx is not None:
+            if fallback_idx < len(cols) and fallback_idx not in used:
+                used.add(fallback_idx)
+                return cols[fallback_idx]
+            for i in range(len(cols)):
+                if i not in used:
+                    used.add(i)
+                    return cols[i]
+        return None
+
+    x_col = pick(
+        ("x", "time", "t", "phase", "radius", "r", "kpc", "wavelength", "wave", "lambda", "lam", "mag", "m_r", "logm"),
+        0,
+    )
+    y_col = pick(
+        ("y", "rv", "v_circ", "vcirc", "vel", "v", "flux", "phi", "log_phi", "val"),
+        1,
+    )
+    e_col = pick(
+        ("yerr", "y_err", "err", "sigma", "unc", "e_y", "e_flux", "e_rv", "e_v"),
+        2 if len(cols) >= 3 else None,
+    )
+    return x_col, y_col, e_col
+
+
+def _build_xy_vectors(
+    xs_raw: list[Any], ys_raw: list[Any], es_raw: list[Any] | None
+) -> tuple[list[float], list[float], list[float]]:
+    out_x: list[float] = []
+    out_y: list[float] = []
+    out_e: list[float] = []
+    n = min(len(xs_raw), len(ys_raw), MAX_FIT_POINTS)
+    for idx in range(n):
+        x = _safe_float(xs_raw[idx])
+        y = _safe_float(ys_raw[idx])
+        e = _safe_float(es_raw[idx]) if (es_raw is not None and idx < len(es_raw)) else None
+        if x is not None and y is not None:
+            out_x.append(x)
+            out_y.append(y)
+            out_e.append(abs(e) if (e is not None and abs(e) > 0) else max(0.05 * abs(y), 1e-3))
+    return out_x, out_y, out_e
+
+
 def _load_xy_table(path: Path, filename: str) -> tuple[list[float], list[float], list[float], list[str]]:
-    """Load (x, y, yerr) numeric vectors from CSV/TSV/ASCII/ECSV/FITS."""
+    """Load (x, y, yerr) numeric vectors from CSV/TSV/ASCII/ECSV/FITS/HDF5/JSON."""
     ext = Path(filename).suffix.lower()
+
     if ext in (".fits", ".fit") and importlib.util.find_spec("astropy") is not None:
         from astropy.io import fits  # type: ignore
 
@@ -316,19 +449,100 @@ def _load_xy_table(path: Path, filename: str) -> tuple[list[float], list[float],
                 if getattr(hdu, "data", None) is not None and hasattr(hdu, "columns") and hdu.columns is not None:
                     cols = [c.name for c in hdu.columns]
                     if len(cols) >= 2:
-                        xs = [_safe_float(v) for v in hdu.data[cols[0]][:MAX_FIT_POINTS]]
-                        ys = [_safe_float(v) for v in hdu.data[cols[1]][:MAX_FIT_POINTS]]
-                        if len(cols) >= 3:
-                            es = [_safe_float(v) for v in hdu.data[cols[2]][:MAX_FIT_POINTS]]
-                        else:
-                            es = [None] * len(xs)
-                        out_x, out_y, out_e = [], [], []
-                        for x, y, e in zip(xs, ys, es):
-                            if x is not None and y is not None:
-                                out_x.append(x)
-                                out_y.append(y)
-                                out_e.append(abs(e) if (e is not None and abs(e) > 0) else max(0.05 * abs(y), 1e-3))
-                        return out_x, out_y, out_e, cols[:3]
+                        x_col, y_col, e_col = _pick_xy_columns(cols)
+                        if x_col and y_col:
+                            xs_raw = list(hdu.data[x_col][:MAX_FIT_POINTS])
+                            ys_raw = list(hdu.data[y_col][:MAX_FIT_POINTS])
+                            es_raw = list(hdu.data[e_col][:MAX_FIT_POINTS]) if e_col else None
+                            out_x, out_y, out_e = _build_xy_vectors(xs_raw, ys_raw, es_raw)
+                            used = [c for c in (x_col, y_col, e_col) if c]
+                            return out_x, out_y, out_e, used
+        return [], [], [], []
+
+    if ext in (".hdf5", ".h5"):
+        if importlib.util.find_spec("h5py") is None:
+            return [], [], [], []
+        try:
+            import h5py  # type: ignore
+
+            with h5py.File(path, "r") as f:
+                containers: list[Any] = [f]
+                for key in list(f.keys())[:32]:
+                    obj = f[key]
+                    if isinstance(obj, h5py.Group):
+                        containers.append(obj)
+                for container in containers:
+                    ds_1d: dict[str, Any] = {}
+                    for key in list(container.keys())[:64]:
+                        item = container[key]
+                        if (
+                            isinstance(item, h5py.Dataset)
+                            and len(item.shape) == 1
+                            and item.shape[0] >= 4
+                            and item.dtype.kind in ("i", "u", "f")
+                        ):
+                            ds_1d[str(key)] = item
+                    if len(ds_1d) >= 2:
+                        cols = list(ds_1d.keys())
+                        x_col, y_col, e_col = _pick_xy_columns(cols)
+                        if x_col and y_col:
+                            xs_raw = ds_1d[x_col][:MAX_FIT_POINTS].tolist()
+                            ys_raw = ds_1d[y_col][:MAX_FIT_POINTS].tolist()
+                            es_raw = ds_1d[e_col][:MAX_FIT_POINTS].tolist() if e_col else None
+                            out_x, out_y, out_e = _build_xy_vectors(xs_raw, ys_raw, es_raw)
+                            used = [c for c in (x_col, y_col, e_col) if c]
+                            return out_x, out_y, out_e, used
+        except Exception:
+            return [], [], [], []
+        return [], [], [], []
+
+    if ext == ".json":
+        try:
+            obj = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+        except Exception:
+            return [], [], [], []
+        if isinstance(obj, dict):
+            vec_cols = [
+                k for k, v in obj.items()
+                if isinstance(v, list) and len(v) >= 4
+            ]
+            if len(vec_cols) >= 2:
+                x_col, y_col, e_col = _pick_xy_columns(vec_cols)
+                if x_col and y_col:
+                    out_x, out_y, out_e = _build_xy_vectors(
+                        obj[x_col], obj[y_col], obj[e_col] if e_col else None
+                    )
+                    used = [c for c in (x_col, y_col, e_col) if c]
+                    return out_x, out_y, out_e, used
+        elif isinstance(obj, list) and len(obj) >= 4:
+            if isinstance(obj[0], dict):
+                cols = list(obj[0].keys())
+                if len(cols) >= 2:
+                    x_col, y_col, e_col = _pick_xy_columns(cols)
+                    if x_col and y_col:
+                        xs_raw = [r.get(x_col) for r in obj[:MAX_FIT_POINTS] if isinstance(r, dict)]
+                        ys_raw = [r.get(y_col) for r in obj[:MAX_FIT_POINTS] if isinstance(r, dict)]
+                        es_raw = (
+                            [r.get(e_col) for r in obj[:MAX_FIT_POINTS] if isinstance(r, dict)]
+                            if e_col
+                            else None
+                        )
+                        out_x, out_y, out_e = _build_xy_vectors(xs_raw, ys_raw, es_raw)
+                        used = [c for c in (x_col, y_col, e_col) if c]
+                        return out_x, out_y, out_e, used
+            elif isinstance(obj[0], (list, tuple)) and len(obj[0]) >= 2:
+                xs_raw = [r[0] for r in obj[:MAX_FIT_POINTS] if isinstance(r, (list, tuple)) and len(r) >= 2]
+                ys_raw = [r[1] for r in obj[:MAX_FIT_POINTS] if isinstance(r, (list, tuple)) and len(r) >= 2]
+                has_e = all(isinstance(r, (list, tuple)) and len(r) >= 3 for r in obj[:min(len(obj), 8)])
+                es_raw = (
+                    [r[2] for r in obj[:MAX_FIT_POINTS] if isinstance(r, (list, tuple)) and len(r) >= 3]
+                    if has_e
+                    else None
+                )
+                out_x, out_y, out_e = _build_xy_vectors(xs_raw, ys_raw, es_raw)
+                used = ["col_0", "col_1", "col_2"] if has_e else ["col_0", "col_1"]
+                return out_x, out_y, out_e, used
+        return [], [], [], []
 
     info = _inspect_tabular_text(path, max_rows=MAX_FIT_POINTS)
     cols = info["columns"]
@@ -336,30 +550,139 @@ def _load_xy_table(path: Path, filename: str) -> tuple[list[float], list[float],
     if len(cols) < 2 or not rows:
         return [], [], [], cols
 
-    # Prefer named x/y/yerr columns when present
-    lower = [c.lower() for c in cols]
-    def pick(candidates: tuple[str, ...], fallback_idx: int) -> str | None:
-        for cand in candidates:
-            for i, name in enumerate(lower):
-                if name == cand or cand in name:
-                    return cols[i]
-        return cols[fallback_idx] if fallback_idx < len(cols) else None
+    x_col, y_col, e_col = _pick_xy_columns(cols)
+    if not x_col or not y_col:
+        return [], [], [], cols
 
-    x_col = pick(("x", "time", "t", "r", "radius", "wave", "mag", "logm"), 0)
-    y_col = pick(("y", "rv", "vel", "v", "flux", "phi", "val"), 1)
-    e_col = pick(("yerr", "err", "sigma", "unc", "e_"), 2)
-
-    out_x, out_y, out_e = [], [], []
-    for r in rows:
-        x = _safe_float(r.get(x_col or ""))
-        y = _safe_float(r.get(y_col or ""))
-        e = _safe_float(r.get(e_col or "")) if e_col else None
-        if x is not None and y is not None:
-            out_x.append(x)
-            out_y.append(y)
-            out_e.append(abs(e) if (e is not None and abs(e) > 0) else max(0.05 * abs(y), 1e-3))
+    xs_raw = [r.get(x_col) for r in rows]
+    ys_raw = [r.get(y_col) for r in rows]
+    es_raw = [r.get(e_col) for r in rows] if e_col else None
+    out_x, out_y, out_e = _build_xy_vectors(xs_raw, ys_raw, es_raw)
     used = [c for c in (x_col, y_col, e_col) if c]
     return out_x, out_y, out_e, used
+
+
+_ASTRO_MODEL_SPECS: dict[str, dict[str, Any]] = {
+    "exoplanet_rv": {
+        "param_names": ["k_amp", "period_d", "phase_rad"],
+        "param_symbols": ["K", "P", "phi0"],
+        "param_units": ["m/s", "d", "rad"],
+        "bounds": [(10.0, 140.0), (3.4, 5.2), (0.1, 2.6)],
+        "truth": [56.5, 4.23, 1.15],
+        "x_range": (0.2, 16.5),
+        "base_sigma": 9.5,
+        "default_n_data": 24,
+        "columns": ["time_d", "rv_ms", "rv_err_ms"],
+    },
+    "galaxy_rotation": {
+        "param_names": ["log10_m200", "c200", "v_disk"],
+        "param_symbols": ["log M200", "c200", "v_disk"],
+        "param_units": ["Msun", "", "km/s"],
+        "bounds": [(10.8, 12.8), (4.5, 18.5), (60.0, 210.0)],
+        "truth": [11.85, 10.5, 135.0],
+        "x_range": (1.0, 28.0),
+        "base_sigma": 11.5,
+        "default_n_data": 22,
+        "columns": ["r_kpc", "v_circ_kms", "v_err_kms"],
+    },
+    "schechter_lf": {
+        "param_names": ["log10_phi_star", "m_star", "alpha"],
+        "param_symbols": ["log phi*", "M*", "alpha"],
+        "param_units": ["Mpc^-3", "mag", ""],
+        "bounds": [(-3.5, -1.6), (-22.0, -19.8), (-1.75, -0.65)],
+        "truth": [-2.55, -20.85, -1.25],
+        "x_range": (-22.6, -17.2),
+        "base_sigma": 0.16,
+        "default_n_data": 20,
+        "columns": ["M_r_mag", "log10_phi", "log10_phi_err"],
+    },
+    "powerlaw_sed": {
+        "param_names": ["alpha_pl", "t_dust_k", "log10_a_dust"],
+        "param_symbols": ["alpha_PL", "T_dust", "log A_dust"],
+        "param_units": ["", "K", ""],
+        "bounds": [(-2.0, 0.2), (18.0, 58.0), (-0.8, 1.6)],
+        "truth": [-0.85, 34.0, 0.45],
+        "x_range": (-0.5, 2.5),
+        "base_sigma": 0.14,
+        "default_n_data": 24,
+        "columns": ["log10_lambda_um", "log10_nuFnu", "log10_nuFnu_err"],
+    },
+}
+
+
+def _normalize_astro_model(raw: Any) -> str | None:
+    if not isinstance(raw, str):
+        return None
+    key = raw.strip().lower().replace("-", "_")
+    aliases = {
+        "exoplanet_rv": "exoplanet_rv",
+        "rv": "exoplanet_rv",
+        "kepler": "exoplanet_rv",
+        "galaxy_rotation": "galaxy_rotation",
+        "rotation_curve": "galaxy_rotation",
+        "nfw_rotation": "galaxy_rotation",
+        "schechter_lf": "schechter_lf",
+        "schechter": "schechter_lf",
+        "luminosity_function": "schechter_lf",
+        "powerlaw_sed": "powerlaw_sed",
+        "sed": "powerlaw_sed",
+        "power_law_sed": "powerlaw_sed",
+    }
+    return aliases.get(key)
+
+
+def _eval_astro_model(model: str, x: Any, theta: Any) -> Any:
+    import numpy as np  # type: ignore
+
+    if model == "exoplanet_rv":
+        k_amp, period, phase = float(theta[0]), max(float(theta[1]), 0.2), float(theta[2])
+        return k_amp * np.sin(2.0 * np.pi * x / period + phase)
+    if model == "galaxy_rotation":
+        r_kpc = np.maximum(x, 0.2)
+        m200 = 10.0 ** float(theta[0])
+        c200 = max(float(theta[1]), 1.0)
+        v_disk = max(float(theta[2]), 0.0)
+        g_const = 4.30091727003628e-6
+        rho_crit = 125.9219022645529
+        r200 = max((3.0 * m200 / (4.0 * np.pi * 200.0 * rho_crit)) ** (1.0 / 3.0), 1.0)
+        u = np.maximum(r_kpc / r200, 1e-4)
+        cu = c200 * u
+        f_c = max(math.log(1.0 + c200) - c200 / (1.0 + c200), 1e-9)
+        f_cu = np.log1p(cu) - cu / (1.0 + cu)
+        v_nfw_sq = np.maximum((g_const * m200 / r_kpc) * (f_cu / f_c), 0.0)
+        y = r_kpc / 3.2
+        s = np.sqrt(1.0 + 0.55 * y * y)
+        disk_shape = (y / (s * np.sqrt(s))) * 1.48
+        return np.sqrt(v_nfw_sq + (v_disk * disk_shape) ** 2)
+    if model == "schechter_lf":
+        log_phi_star, m_star, alpha = float(theta[0]), float(theta[1]), float(theta[2])
+        dm = 0.4 * (m_star - x)
+        l_ratio = np.power(10.0, np.clip(dm, -6.0, 2.5))
+        return math.log10(0.4 * math.log(10.0)) + log_phi_star + dm * (alpha + 1.0) - l_ratio / math.log(10.0)
+    if model == "powerlaw_sed":
+        alpha_pl = float(theta[0])
+        t_dust = max(float(theta[1]), 5.0)
+        log_a_dust = float(theta[2])
+        lam_um = np.power(10.0, x)
+        pl = 1.2 * np.power(lam_um, alpha_pl)
+        exponent = np.clip(14387.76877 / (lam_um * t_dust), 1e-3, 180.0)
+        bb = np.power(100.0 / lam_um, 4.8) / np.maximum(np.expm1(exponent), 1e-30)
+        dust = (10.0 ** log_a_dust) * 0.85 * bb
+        return np.log10(np.maximum(pl + dust, 1e-12))
+    raise ValueError(f"Unknown astrophysical model: {model}")
+
+
+def _weighted_quantiles_16_50_84(samples_1d: Any, weights: Any) -> list[float]:
+    import numpy as np  # type: ignore
+
+    order = np.argsort(samples_1d)
+    vals = samples_1d[order]
+    w = np.maximum(weights[order], 0.0)
+    total = float(np.sum(w))
+    if total <= 0.0 or not math.isfinite(total):
+        return np.percentile(samples_1d, [16, 50, 84]).tolist()
+    cdf = np.cumsum(w) / total
+    return [float(np.interp(q, cdf, vals)) for q in (0.16, 0.50, 0.84)]
 
 
 def run_emcee_dynesty(file_path: Path | None, filename: str | None, params: dict[str, Any]) -> dict[str, Any]:
@@ -378,31 +701,6 @@ def run_emcee_dynesty(file_path: Path | None, filename: str | None, params: dict
 
     import numpy as np  # type: ignore
 
-    if file_path is not None and filename:
-        xs, ys, es, used_cols = _load_xy_table(file_path, filename)
-        if len(xs) < 4:
-            return {
-                "engine_mode": "analytical_preview",
-                "upstream_available": True,
-                "env_group": "cgm",
-                "packages": probe["packages"],
-                "warnings": [f"Uploaded file '{filename}' has fewer than 4 valid numeric (x, y) rows."],
-                "result": None,
-            }
-        x = np.asarray(xs, dtype=float)
-        y = np.asarray(ys, dtype=float)
-        yerr = np.asarray(es, dtype=float)
-        data_source = f"uploaded:{filename}"
-    else:
-        return {
-            "engine_mode": "analytical_preview",
-            "upstream_available": True,
-            "env_group": "cgm",
-            "packages": probe["packages"],
-            "warnings": ["Upload a CSV/TSV/FITS dataset to run upstream emcee/dynesty on user data."],
-            "result": None,
-        }
-
     seed = int(params.get("seed", 42))
     rng = np.random.default_rng(seed)
     n_walkers = max(12, min(64, int(params.get("n_walkers", 24))))
@@ -410,52 +708,137 @@ def run_emcee_dynesty(file_path: Path | None, filename: str | None, params: dict
         n_walkers += 1
     n_steps = max(80, min(600, int(params.get("n_steps", 200))))
     burn_frac = max(0.1, min(0.6, float(params.get("burn_in_frac", 0.3))))
+    stretch_a = max(1.1, min(4.0, float(params.get("stretch_a", 2.0))))
+    dynamic_nested = bool(params.get("dynamic_nested", False))
 
-    # Fit a general linear model y = m * x + b + jitter_logf on user (x, y, yerr)
-    # using real upstream emcee and/or dynesty
-    w = 1.0 / np.maximum(yerr, 1e-6) ** 2
-    x_mean = float(np.sum(w * x) / np.sum(w))
-    y_mean = float(np.sum(w * y) / np.sum(w))
-    denom = float(np.sum(w * (x - x_mean) ** 2))
-    m0 = float(np.sum(w * (x - x_mean) * (y - y_mean)) / denom) if denom > 0 else 0.0
-    b0 = y_mean - m0 * x_mean
-    scale_m = max(abs(m0) * 5.0, float(np.ptp(y) / max(np.ptp(x), 1e-6)) * 3.0, 1.0)
-    scale_b = max(abs(b0) * 5.0, float(np.std(y)) * 5.0, 1.0)
+    requested_model = _normalize_astro_model(params.get("model") or params.get("preset"))
+
+    if file_path is not None and filename:
+        xs, ys, es, used_cols = _load_xy_table(file_path, filename)
+        if len(xs) < 4:
+            ext = Path(filename).suffix.lower()
+            hint = ""
+            if ext in (".hdf5", ".h5"):
+                hint = " Ensure the HDF5 file contains at least two matching 1D numeric datasets (and h5py is installed)."
+            elif ext == ".json":
+                hint = " Ensure the JSON file is a dict of numeric arrays or list of numeric rows."
+            return {
+                "engine_mode": "analytical_preview",
+                "upstream_available": True,
+                "env_group": "cgm",
+                "packages": probe["packages"],
+                "warnings": [
+                    f"Uploaded file '{filename}' has fewer than 4 valid numeric (x, y) rows.{hint}"
+                ],
+                "result": None,
+            }
+        x = np.asarray(xs, dtype=float)
+        y = np.asarray(ys, dtype=float)
+        yerr = np.asarray(es, dtype=float)
+        data_source = f"uploaded:{filename}"
+        active_model = requested_model if requested_model is not None else "linear_y_eq_mx_plus_b"
+    else:
+        active_model = requested_model or "exoplanet_rv"
+        spec = _ASTRO_MODEL_SPECS[active_model]
+        n_data = max(8, min(120, int(params.get("n_data", spec["default_n_data"]))))
+        noise_scale = max(0.1, min(5.0, float(params.get("noise_scale", 1.0))))
+        x_min, x_max = spec["x_range"]
+        x = np.linspace(x_min, x_max, n_data)
+        y_true = _eval_astro_model(active_model, x, spec["truth"])
+        yerr = np.maximum(spec["base_sigma"] * noise_scale * (0.85 + 0.30 * rng.uniform(size=n_data)), 1e-4)
+        y = y_true + yerr * rng.normal(size=n_data)
+        used_cols = list(spec["columns"])
+        data_source = f"preset:{active_model}"
+
+    # Gaussian log-normalization term (required for unbiased dynesty logZ evidence)
+    log_norm_sum = -0.5 * float(np.sum(np.log(2.0 * np.pi * yerr ** 2)))
+
+    if active_model in _ASTRO_MODEL_SPECS:
+        spec = _ASTRO_MODEL_SPECS[active_model]
+        param_names: list[str] = list(spec["param_names"])
+        param_symbols: list[str] = list(spec["param_symbols"])
+        param_units: list[str] = list(spec["param_units"])
+        bounds: list[tuple[float, float]] = list(spec["bounds"])
+        ndim = len(param_names)
+        center = np.asarray(spec["truth"], dtype=float)
+        half_span = np.asarray([(hi - lo) * 0.5 for lo, hi in bounds], dtype=float)
+
+        def eval_model_vec(theta: Any) -> Any:
+            return _eval_astro_model(active_model, x, theta)
+    else:
+        param_names = ["slope_m", "intercept_b"]
+        param_symbols = ["m", "b"]
+        param_units = ["", ""]
+        w = 1.0 / np.maximum(yerr, 1e-6) ** 2
+        x_mean = float(np.sum(w * x) / np.sum(w))
+        y_mean = float(np.sum(w * y) / np.sum(w))
+        denom = float(np.sum(w * (x - x_mean) ** 2))
+        m0 = float(np.sum(w * (x - x_mean) * (y - y_mean)) / denom) if denom > 0 else 0.0
+        b0 = y_mean - m0 * x_mean
+        scale_m = max(abs(m0) * 5.0, float(np.ptp(y) / max(np.ptp(x), 1e-6)) * 3.0, 1.0)
+        scale_b = max(abs(b0) * 5.0, float(np.std(y)) * 5.0, 1.0)
+        bounds = [(m0 - scale_m, m0 + scale_m), (b0 - scale_b, b0 + scale_b)]
+        ndim = 2
+        center = np.asarray([m0, b0], dtype=float)
+        half_span = np.asarray([scale_m, scale_b], dtype=float)
+
+        def eval_model_vec(theta: Any) -> Any:
+            return float(theta[0]) * x + float(theta[1])
+
+    def log_likelihood(theta: Any) -> float:
+        model_y = eval_model_vec(theta)
+        if not np.all(np.isfinite(model_y)):
+            return -np.inf
+        chi2 = float(np.sum(((y - model_y) / yerr) ** 2))
+        return log_norm_sum - 0.5 * chi2
 
     def log_prob(theta: Any) -> float:
-        m, b = float(theta[0]), float(theta[1])
-        if abs(m - m0) > scale_m or abs(b - b0) > scale_b:
-            return -np.inf
-        model = m * x + b
-        return -0.5 * float(np.sum(((y - model) / yerr) ** 2))
+        for i, (lo, hi) in enumerate(bounds):
+            val = float(theta[i])
+            if not math.isfinite(val) or val < lo or val > hi:
+                return -np.inf
+        return log_likelihood(theta)
 
     result: dict[str, Any] = {
         "data_source": data_source,
         "columns_used": used_cols,
         "n_points": int(len(x)),
-        "model": "linear_y_eq_mx_plus_b",
-        "param_names": ["slope_m", "intercept_b"],
+        "model": active_model,
+        "param_names": param_names,
+        "param_symbols": param_symbols,
+        "param_units": param_units,
     }
+
+    best_theta = center.copy()
 
     if has_emcee:
         import emcee  # type: ignore
 
-        p0 = np.column_stack([
-            m0 + rng.normal(0.0, max(scale_m * 1e-3, 1e-4), size=n_walkers),
-            b0 + rng.normal(0.0, max(scale_b * 1e-3, 1e-4), size=n_walkers),
-        ])
-        sampler = emcee.EnsembleSampler(n_walkers, 2, log_prob)
+        p0 = np.empty((n_walkers, ndim), dtype=float)
+        for d, (lo, hi) in enumerate(bounds):
+            jitter = max(half_span[d] * 1e-2, 1e-4)
+            p0[:, d] = np.clip(center[d] + rng.normal(0.0, jitter, size=n_walkers), lo + 1e-6, hi - 1e-6)
+        sampler = emcee.EnsembleSampler(
+            n_walkers,
+            ndim,
+            log_prob,
+            moves=emcee.moves.StretchMove(a=stretch_a),
+        )
         sampler.run_mcmc(p0, n_steps, progress=False)
         burn = int(n_steps * burn_frac)
         flat = sampler.get_chain(discard=burn, flat=True)
-        q_m = np.percentile(flat[:, 0], [16, 50, 84]).tolist()
-        q_b = np.percentile(flat[:, 1], [16, 50, 84]).tolist()
+        quantiles = {
+            pname: np.percentile(flat[:, idx], [16, 50, 84]).tolist()
+            for idx, pname in enumerate(param_names)
+        }
+        best_theta = np.asarray([quantiles[pname][1] for pname in param_names], dtype=float)
         result["emcee"] = {
             "version": next((p["version"] for p in probe["packages"] if p["name"] == "emcee"), None),
             "n_walkers": n_walkers,
             "n_steps": n_steps,
+            "stretch_a": stretch_a,
             "mean_acceptance_fraction": float(np.mean(sampler.acceptance_fraction)),
-            "quantiles": {"slope_m": q_m, "intercept_b": q_b},
+            "quantiles": quantiles,
             "n_samples": int(flat.shape[0]),
         }
 
@@ -466,23 +849,60 @@ def run_emcee_dynesty(file_path: Path | None, filename: str | None, params: dict
         dlogz = max(0.05, min(2.0, float(params.get("dlogz_tol", 0.25))))
 
         def prior_transform(u: Any) -> Any:
-            return np.array([
-                m0 + (2.0 * u[0] - 1.0) * scale_m,
-                b0 + (2.0 * u[1] - 1.0) * scale_b,
-            ])
+            return np.array([lo + u[i] * (hi - lo) for i, (lo, hi) in enumerate(bounds)], dtype=float)
 
-        dsampler = dynesty.NestedSampler(
-            log_prob, prior_transform, ndim=2, nlive=n_live, rstate=rng
-        )
-        dsampler.run_nested(dlogz=dlogz, print_progress=False)
+        if dynamic_nested:
+            dsampler = dynesty.DynamicNestedSampler(
+                log_likelihood, prior_transform, ndim=ndim, rstate=rng
+            )
+            dsampler.run_nested(nlive_init=n_live, dlogz_init=dlogz, print_progress=False)
+        else:
+            dsampler = dynesty.NestedSampler(
+                log_likelihood, prior_transform, ndim=ndim, nlive=n_live, rstate=rng
+            )
+            dsampler.run_nested(dlogz=dlogz, print_progress=False)
         dres = dsampler.results
+        try:
+            weights = dres.importance_weights()
+        except Exception:
+            weights = np.exp(dres.logwt - dres.logz[-1])
+        d_quantiles = {
+            pname: _weighted_quantiles_16_50_84(dres.samples[:, idx], weights)
+            for idx, pname in enumerate(param_names)
+        }
+        if not has_emcee:
+            best_theta = np.asarray([d_quantiles[pname][1] for pname in param_names], dtype=float)
         result["dynesty"] = {
             "version": next((p["version"] for p in probe["packages"] if p["name"] == "dynesty"), None),
             "n_live": n_live,
+            "dynamic_nested": dynamic_nested,
             "logz": float(dres.logz[-1]),
             "logzerr": float(dres.logzerr[-1]),
             "n_iter": int(dres.niter),
+            "quantiles": d_quantiles,
         }
+
+    # Compute reduced chi-squared and predictive curve from upstream median parameters
+    y_pred_data = eval_model_vec(best_theta)
+    dof = max(1, int(len(x)) - ndim)
+    reduced_chi2 = float(np.sum(((y - y_pred_data) / yerr) ** 2)) / float(dof)
+    result["reduced_chi2"] = reduced_chi2
+
+    # Compact data & predictive series for UI model-fit plotting
+    stride = max(1, len(x) // 200)
+    result["data"] = [
+        {"x": float(x[i]), "y_obs": float(y[i]), "y_err": float(yerr[i])}
+        for i in range(0, len(x), stride)
+    ]
+    x_grid = np.linspace(float(np.min(x)), float(np.max(x)), 64)
+    if active_model in _ASTRO_MODEL_SPECS:
+        y_grid = _eval_astro_model(active_model, x_grid, best_theta)
+    else:
+        y_grid = float(best_theta[0]) * x_grid + float(best_theta[1])
+    result["predictive"] = [
+        {"x": float(x_grid[i]), "y_median": float(y_grid[i])}
+        for i in range(len(x_grid))
+    ]
 
     return {
         "engine_mode": "upstream",
@@ -828,17 +1248,259 @@ def run_galfit(file_path: Path | None, filename: str | None, params: dict[str, A
     }
 
 
+def _parse_photometry_bands(file_path: Path) -> list[dict[str, Any]]:
+    """Parse a photometry table (CSV/TSV/DAT/ECSV/CAT) into EAZY PhotometryBand rows."""
+    raw = file_path.read_text(encoding="utf-8", errors="replace")
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip() and not ln.lstrip().startswith("#")]
+    if len(lines) < 2:
+        return []
+
+    first = lines[0]
+    if "," in first:
+        rows = list(csv.reader(lines))
+    elif "\t" in first:
+        rows = list(csv.reader(lines, delimiter="\t"))
+    else:
+        rows = [ln.split() for ln in lines]
+    if len(rows) < 2:
+        return []
+
+    headers = [h.strip().lower() for h in rows[0]]
+
+    def _find_col(candidates: tuple[str, ...]) -> int | None:
+        for cand in candidates:
+            if cand in headers:
+                return headers.index(cand)
+        for idx, h in enumerate(headers):
+            for cand in candidates:
+                if cand in h:
+                    return idx
+        return None
+
+    band_col = _find_col(("band", "filter", "filter_name", "name"))
+    lam_col = _find_col(("lambda_um", "wavelength_um", "lambda", "wavelength", "lam_um", "wave"))
+    flux_col = _find_col(("flux_ujy", "fnu_ujy", "flux", "fnu", "f_nu"))
+    err_col = _find_col(("flux_err_ujy", "flux_err", "fnu_err", "ferr", "err", "sigma"))
+
+    if lam_col is None or flux_col is None:
+        return []
+
+    bands: list[dict[str, Any]] = []
+    for idx, r in enumerate(rows[1:]):
+        if len(bands) >= 64:
+            break
+        if max(lam_col, flux_col) >= len(r):
+            continue
+        lam = _safe_float(r[lam_col])
+        flux = _safe_float(r[flux_col])
+        if lam is None or flux is None or lam <= 0:
+            continue
+        # Convert Angstroms to microns if clearly in Angstroms (> 100)
+        if lam > 100.0:
+            lam = lam * 1e-4
+        err = None
+        if err_col is not None and err_col < len(r):
+            err = _safe_float(r[err_col])
+        if err is None or err <= 0:
+            err = max(abs(flux) * 0.05, 1e-3)
+        band_name = (
+            r[band_col].strip()
+            if band_col is not None and band_col < len(r) and r[band_col].strip()
+            else f"B{idx + 1}"
+        )
+        bands.append({
+            "band": band_name,
+            "lambda_um": float(lam),
+            "flux_ujy": float(flux),
+            "flux_err_ujy": float(err),
+        })
+    return bands
+
+
+def _run_eazy_photoz_upstream(
+    bands: list[dict[str, Any]],
+    filename: str,
+    params: dict[str, Any],
+) -> tuple[dict[str, Any] | None, list[str]]:
+    """Attempt real upstream `eazy` photo-z execution on parsed broadband photometry."""
+    import tempfile
+    import numpy as np  # type: ignore
+
+    try:
+        import eazy  # type: ignore
+        from eazy import photoz as eazy_photoz  # type: ignore
+    except Exception as exc:
+        return None, [f"Failed to import upstream eazy: {exc}"]
+
+    if len(bands) < 2:
+        return None, ["Need at least 2 valid photometric bands (lambda_um, flux_ujy) to run upstream eazy."]
+
+    z_min = max(0.0, min(14.0, float(params.get("z_min", 0.0))))
+    z_max = max(z_min + 0.5, min(15.0, float(params.get("z_max", 12.0))))
+    z_step = max(0.01, min(0.25, float(params.get("z_step", 0.05))))
+    sys_err = max(0.0, min(0.5, float(params.get("sys_err", 0.03))))
+    apply_prior = bool(params.get("apply_prior", False))
+
+    # Locate bundled eazy data directory (templates/FILTER.RES)
+    data_path_fn = getattr(eazy, "utils", None)
+    eazy_data_dir = None
+    if data_path_fn is not None and hasattr(data_path_fn, "path_to_eazy_data"):
+        try:
+            cand = Path(data_path_fn.path_to_eazy_data())
+            if cand.exists():
+                eazy_data_dir = cand
+        except Exception:
+            eazy_data_dir = None
+
+    with tempfile.TemporaryDirectory(prefix="cgs-eazy-") as td:
+        td_path = Path(td)
+        # Build minimal top-hat filter response file matching the uploaded bands
+        filter_res = td_path / "FILTER.RES.custom"
+        res_lines: list[str] = []
+        trans_lines: list[str] = []
+        cat_cols = ["id"]
+        cat_vals = ["1"]
+        for i, b in enumerate(bands, start=1):
+            lam_a = b["lambda_um"] * 1e4
+            dl = max(lam_a * 0.1, 200.0)
+            res_lines.append(f"4 {b['band']} lambda_c={lam_a:.1f}")
+            res_lines.append(f"1 {lam_a - dl:.2f} 0.0")
+            res_lines.append(f"2 {lam_a - 0.5 * dl:.2f} 1.0")
+            res_lines.append(f"3 {lam_a + 0.5 * dl:.2f} 1.0")
+            res_lines.append(f"4 {lam_a + dl:.2f} 0.0")
+            fcol = f"f_{i}"
+            ecol = f"e_{i}"
+            trans_lines.append(f"{fcol} F{i}")
+            trans_lines.append(f"{ecol} E{i}")
+            cat_cols.extend([fcol, ecol])
+            cat_vals.extend([f"{b['flux_ujy']:.6g}", f"{b['flux_err_ujy']:.6g}"])
+        filter_res.write_text("\n".join(res_lines) + "\n", encoding="utf-8")
+        trans_file = td_path / "zphot.translate"
+        trans_file.write_text("\n".join(trans_lines) + "\n", encoding="utf-8")
+        cat_file = td_path / "catalog.dat"
+        cat_file.write_text(
+            "# " + " ".join(cat_cols) + "\n" + " ".join(cat_vals) + "\n",
+            encoding="utf-8",
+        )
+
+        # Prefer installed eazy templates if present; otherwise report missing templates honestly
+        templates_file = None
+        if eazy_data_dir is not None:
+            for cand_name in (
+                "templates/corr_sfhz_13.param",
+                "templates/fsps_full/tweak_fsps_QSF_12_v3.param",
+                "templates/eazy_v1.3.spectra.param",
+            ):
+                p = eazy_data_dir / cand_name
+                if p.exists():
+                    templates_file = str(p)
+                    break
+
+        if templates_file is None:
+            return None, [
+                "Upstream eazy package is installed but EAZY template files were not found in eazy data path; parsed photometry bands returned for Analytical Preview."
+            ]
+
+        ez_params = {
+            "CATALOG_FILE": str(cat_file),
+            "FILTERS_RES": str(filter_res),
+            "TEMPLATES_FILE": templates_file,
+            "Z_MIN": z_min,
+            "Z_MAX": z_max,
+            "Z_STEP": z_step,
+            "Z_STEP_TYPE": 0,
+            "SYS_ERR": sys_err,
+            "APPLY_PRIOR": "y" if apply_prior else "n",
+            "MAIN_OUTPUT_FILE": str(td_path / "photz"),
+            "PRIOR_ABZP": 23.9,
+        }
+        try:
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                pz = eazy_photoz.PhotoZ(
+                    param_file=None,
+                    translate_file=str(trans_file),
+                    zeropoint_file=None,
+                    params=ez_params,
+                    load_prior=apply_prior,
+                    load_products=False,
+                )
+                pz.fit_catalog(idx=np.array([0]), verbose=False)
+                zgrid = np.asarray(pz.zgrid, dtype=np.float64)
+                lnp = np.asarray(pz.lnp[0], dtype=np.float64)
+                lnp = lnp - np.nanmax(lnp)
+                prob = np.exp(np.clip(lnp, -700.0, 0.0))
+                area = float(np.trapezoid(prob, zgrid)) if hasattr(np, "trapezoid") else float(np.trapz(prob, zgrid))
+                if area > 0 and math.isfinite(area):
+                    prob = prob / area
+                dz = np.diff(zgrid, prepend=zgrid[0])
+                cdf = np.cumsum(prob * dz)
+                if cdf[-1] > 0:
+                    cdf = cdf / cdf[-1]
+                peak_idx = int(np.argmax(prob))
+                z_peak = float(zgrid[peak_idx])
+                z_16 = float(np.interp(0.16, cdf, zgrid))
+                z_med = float(np.interp(0.50, cdf, zgrid))
+                z_84 = float(np.interp(0.84, cdf, zgrid))
+                odds_mask = np.abs(zgrid - z_peak) <= 0.1 * (1.0 + z_peak)
+                odds = float(np.sum(prob[odds_mask] * dz[odds_mask]))
+                odds = max(0.0, min(1.0, odds))
+                chi2_val = float(pz.chi2_best[0]) if hasattr(pz, "chi2_best") else 1.0
+                dof = max(1, len(bands) - 1)
+                chi2_red = chi2_val / dof
+                fmodel = np.asarray(pz.fmodel[0], dtype=np.float64) if hasattr(pz, "fmodel") else None
+        except Exception as exc:
+            return None, [f"Upstream eazy execution failed ({exc}); parsed photometry bands returned for Analytical Preview."]
+
+        pz_curve = [
+            {
+                "z": float(zgrid[i]),
+                "p_z": float(prob[i]),
+                "cdf": float(cdf[i]),
+                "chi2": float(pz.chi2_fit[0, i]) if hasattr(pz, "chi2_fit") else 0.0,
+            }
+            for i in range(len(zgrid))
+        ]
+        band_fits = []
+        for i, b in enumerate(bands):
+            mod_f = float(fmodel[i]) if (fmodel is not None and i < len(fmodel) and math.isfinite(float(fmodel[i]))) else b["flux_ujy"]
+            band_fits.append({
+                "band": b["band"],
+                "lambda_um": b["lambda_um"],
+                "flux_obs_ujy": b["flux_ujy"],
+                "flux_err_ujy": b["flux_err_ujy"],
+                "flux_model_ujy": mod_f,
+            })
+
+        return {
+            "mode": "eazy_photoz",
+            "filename": filename,
+            "z_peak": z_peak,
+            "z_med": z_med,
+            "z_16": z_16,
+            "z_84": z_84,
+            "odds": odds,
+            "chi2_red": chi2_red,
+            "pz_integral": 1.0,
+            "pz_curve": pz_curve,
+            "band_fits": band_fits,
+            "bands": bands,
+        }, []
+
+
 def run_eazy_sextractor(file_path: Path | None, filename: str | None, params: dict[str, Any]) -> dict[str, Any]:
     probe = probe_toolkit("eazy-sextractor")
     has_sep = any(p["name"] == "sep" and p["installed"] for p in probe["packages"])
+    has_eazy = any(p["name"] == "eazy" and p["installed"] for p in probe["packages"])
     has_astropy = any(p["name"] == "astropy" and p["installed"] for p in probe["packages"])
-    if not has_sep:
+    upstream_any = has_sep or has_eazy
+
+    if not upstream_any:
         return {
             "engine_mode": "analytical_preview",
             "upstream_available": False,
             "env_group": "sed",
             "packages": probe["packages"],
-            "warnings": ["sep/eazy not installed in managed sed environment."],
+            "warnings": ["eazy/sep not installed in managed sed environment."],
             "result": None,
         }
     if file_path is None or not filename:
@@ -847,20 +1509,67 @@ def run_eazy_sextractor(file_path: Path | None, filename: str | None, params: di
             "upstream_available": True,
             "env_group": "sed",
             "packages": probe["packages"],
-            "warnings": ["Upload a 2D FITS image to run upstream SEP source extraction."],
+            "warnings": [
+                "Upload a 2D FITS image (for upstream SEP extraction) or a photometry catalog CSV/DAT (for upstream EAZY photo-z)."
+            ],
             "result": None,
         }
 
     ext = Path(filename).suffix.lower()
-    if ext not in (".fits", ".fit") or not has_astropy:
+    if ext not in (".fits", ".fit"):
         info = inspect_file(file_path, filename)
+        parsed_bands = _parse_photometry_bands(file_path)
+        if has_eazy and len(parsed_bands) >= 2:
+            eazy_res, eazy_warnings = _run_eazy_photoz_upstream(parsed_bands, filename, params)
+            if eazy_res is not None:
+                return {
+                    "engine_mode": "upstream",
+                    "upstream_available": True,
+                    "env_group": "sed",
+                    "packages": probe["packages"],
+                    "warnings": eazy_warnings,
+                    "result": eazy_res,
+                }
+            return {
+                "engine_mode": "analytical_preview",
+                "upstream_available": True,
+                "env_group": "sed",
+                "packages": probe["packages"],
+                "warnings": eazy_warnings,
+                "result": {
+                    "mode": "catalog_bands",
+                    "filename": filename,
+                    "bands": parsed_bands,
+                    "catalog_inspection": info,
+                },
+            }
+        warn_msg = (
+            "Parsed photometry catalog; install eazy in the managed sed env for upstream photo-z or run Analytical Preview."
+            if not has_eazy
+            else "Catalog inspected; need >= 2 bands with wavelength (lambda_um) and flux (flux_ujy) columns for upstream EAZY."
+        )
         return {
             "engine_mode": "analytical_preview",
             "upstream_available": True,
             "env_group": "sed",
             "packages": probe["packages"],
-            "warnings": ["Catalog inspected; upload a 2D FITS image for upstream SEP extraction or use exported zphot.param with eazy."],
-            "result": {"catalog_inspection": info},
+            "warnings": [warn_msg],
+            "result": {
+                "mode": "catalog_bands",
+                "filename": filename,
+                "bands": parsed_bands,
+                "catalog_inspection": info,
+            },
+        }
+
+    if not has_sep or not has_astropy:
+        return {
+            "engine_mode": "analytical_preview",
+            "upstream_available": upstream_any,
+            "env_group": "sed",
+            "packages": probe["packages"],
+            "warnings": ["sep and astropy are required in the managed sed environment for 2D FITS source extraction."],
+            "result": None,
         }
 
     import numpy as np  # type: ignore
@@ -885,23 +1594,117 @@ def run_eazy_sextractor(file_path: Path | None, filename: str | None, params: di
 
     img = np.nan_to_num(img, nan=0.0, posinf=0.0, neginf=0.0)
     bw = max(8, min(128, int(params.get("back_size", 32))))
-    thresh = max(0.5, min(20.0, float(params.get("detect_thresh", 2.5))))
+    fw = max(1, min(7, int(params.get("back_filtersize", 3))))
+    thresh = max(0.5, min(25.0, float(params.get("detect_thresh", 2.5))))
     minarea = max(1, min(200, int(params.get("min_area", 5))))
-    bkg = sep.Background(img, bw=bw, bh=bw)
+    deblend_mincont = max(0.0, min(1.0, float(params.get("deblend_mincont", 0.005))))
+    kron_k = max(1.0, min(5.0, float(params.get("kron_k", 2.5))))
+    kron_min_radius = max(1.0, min(6.0, float(params.get("kron_min_radius", 3.5))))
+    mag_zeropoint = max(-50.0, min(50.0, float(params.get("mag_zeropoint", 28.08))))
+    gain = max(0.01, min(1e6, float(params.get("gain", 2.0))))
+
+    bkg = sep.Background(img, bw=bw, bh=bw, fw=fw, fh=fw)
+    rms_2d = bkg.rms()
     data_sub = img - bkg
-    objects = sep.extract(data_sub, thresh, err=bkg.globalrms, minarea=minarea)
+    extracted = sep.extract(
+        data_sub,
+        thresh,
+        err=rms_2d,
+        minarea=minarea,
+        deblend_cont=deblend_mincont,
+        segmentation_map=True,
+    )
+    if isinstance(extracted, tuple):
+        objects, _segmap = extracted
+    else:
+        objects = extracted
+
+    n_obj = len(objects)
+    if n_obj > 0:
+        x_arr = objects["x"]
+        y_arr = objects["y"]
+        a_arr = np.maximum(objects["a"], 1e-3)
+        b_arr = np.maximum(objects["b"], 1e-3)
+        theta_arr = objects["theta"]
+        kronrad, krflag = sep.kron_radius(data_sub, x_arr, y_arr, a_arr, b_arr, theta_arr, 6.0)
+        kron_eff = np.maximum(kronrad, kron_min_radius / kron_k)
+        flux_auto, fluxerr_auto, auto_flag = sep.sum_ellipse(
+            data_sub,
+            x_arr,
+            y_arr,
+            a_arr,
+            b_arr,
+            theta_arr,
+            kron_k * kron_eff,
+            subpix=5,
+            err=rms_2d,
+            gain=gain,
+        )
+        r_half, _ = sep.flux_radius(
+            data_sub,
+            x_arr,
+            y_arr,
+            6.0 * a_arr,
+            0.5,
+            normflux=flux_auto,
+            subpix=5,
+        )
+    else:
+        kron_eff = np.array([], dtype=np.float64)
+        krflag = np.array([], dtype=np.int32)
+        flux_auto = np.array([], dtype=np.float64)
+        fluxerr_auto = np.array([], dtype=np.float64)
+        auto_flag = np.array([], dtype=np.int32)
+        r_half = np.array([], dtype=np.float64)
+
+    global_rms = max(float(bkg.globalrms), 1e-9)
     top = []
-    for i in range(min(50, len(objects))):
+    # Sort by descending flux_auto (matching Rust catalog ordering)
+    order = np.argsort(-flux_auto) if n_obj > 0 else []
+    for rank, idx in enumerate(order[:100], start=1):
+        i = int(idx)
         o = objects[i]
+        a_val = float(max(o["a"], 1e-3))
+        b_val = float(max(o["b"], 1e-3))
+        theta_deg = float(math.degrees(float(o["theta"])))
+        ellip = float(max(0.0, min(1.0, 1.0 - b_val / max(a_val, 1e-6))))
+        kr = float(kron_eff[i])
+        fa = float(flux_auto[i])
+        fe = float(fluxerr_auto[i])
+        mag = float(mag_zeropoint - 2.5 * math.log10(max(fa, 1e-6)))
+        r50 = float(r_half[i]) if math.isfinite(float(r_half[i])) else a_val
+        peak_val = float(o["peak"])
+        obj_flag = int(o["flag"]) if "flag" in objects.dtype.names else 0
+        comb_flag = int(obj_flag | int(krflag[i]) | int(auto_flag[i]))
         top.append({
-            "id": i + 1,
+            "id": rank,
             "x": float(o["x"]),
             "y": float(o["y"]),
+            "a": a_val,
+            "b": b_val,
+            "a_px": a_val,
+            "b_px": b_val,
+            "theta_deg": theta_deg,
+            "ellipticity": ellip,
+            "kron_radius": kr,
+            "kron_a_px": float(kron_k * kr * a_val),
+            "kron_b_px": float(kron_k * kr * b_val),
             "flux": float(o["flux"]),
-            "peak": float(o["peak"]),
-            "a": float(o["a"]),
-            "b": float(o["b"]),
+            "flux_auto": fa,
+            "fluxerr_auto": fe,
+            "mag_auto": mag,
+            "half_light_radius_px": r50,
+            "peak": peak_val,
+            "peak_snr": float(peak_val / global_rms),
+            "deblended": bool(obj_flag & 2),
+            "flags": comb_flag,
         })
+
+    # Compact downsampled preview of background-subtracted image for modal 2D overlay
+    h_img, w_img = int(img.shape[0]), int(img.shape[1])
+    step_y = max(1, math.ceil(h_img / 128))
+    step_x = max(1, math.ceil(w_img / 128))
+    preview_sub = data_sub[::step_y, ::step_x]
     return {
         "engine_mode": "upstream",
         "upstream_available": True,
@@ -909,19 +1712,31 @@ def run_eazy_sextractor(file_path: Path | None, filename: str | None, params: di
         "packages": probe["packages"],
         "warnings": [],
         "result": {
+            "mode": "sep_extract",
             "filename": filename,
-            "shape": [int(img.shape[0]), int(img.shape[1])],
+            "shape": [h_img, w_img],
+            "width": w_img,
+            "height": h_img,
+            "back_size": bw,
+            "deblend_mincont": deblend_mincont,
+            "kron_k": kron_k,
             "global_back": float(bkg.globalback),
             "global_rms": float(bkg.globalrms),
-            "n_sources": int(len(objects)),
+            "n_sources": n_obj,
+            "n_deblended": int(sum(1 for s in top if s["deblended"])),
             "sources": top,
+            "preview_width": int(preview_sub.shape[1]),
+            "preview_height": int(preview_sub.shape[0]),
+            "preview_sub_image": [round(float(v), 4) for v in preview_sub.ravel()],
         },
     }
 
 
 def run_swift(file_path: Path | None, filename: str | None, params: dict[str, Any]) -> dict[str, Any]:
     probe = probe_toolkit("swift")
-    has_swift = any(p["name"] == "swiftsimio" and p["installed"] for p in probe["packages"])
+    swift_pkg = next((p for p in probe["packages"] if p["name"] == "swiftsimio"), None)
+    has_swift = bool(swift_pkg and swift_pkg["installed"])
+    upstream_version = swift_pkg.get("version") if swift_pkg else None
     if not has_swift:
         return {
             "engine_mode": "analytical_preview",
@@ -937,31 +1752,271 @@ def run_swift(file_path: Path | None, filename: str | None, params: dict[str, An
             "upstream_available": True,
             "env_group": "cgm",
             "packages": probe["packages"],
-            "warnings": ["Upload a SWIFT HDF5 snapshot to inspect metadata via upstream swiftsimio."],
+            "warnings": [
+                "Upload a SWIFT HDF5 snapshot (.hdf5/.h5) to inspect particles and metadata via upstream swiftsimio."
+            ],
             "result": None,
         }
 
+    ext = Path(filename).suffix.lower()
+    try:
+        head = file_path.read_bytes()[:8]
+    except OSError as exc:
+        return {
+            "engine_mode": "analytical_preview",
+            "upstream_available": True,
+            "env_group": "cgm",
+            "packages": probe["packages"],
+            "warnings": [f"Could not read uploaded file '{filename}': {exc}"],
+            "result": None,
+        }
+    if ext not in (".hdf5", ".h5") or head != b"\x89HDF\r\n\x1a\n":
+        return {
+            "engine_mode": "analytical_preview",
+            "upstream_available": True,
+            "env_group": "cgm",
+            "packages": probe["packages"],
+            "warnings": [
+                f"'{filename}' is not a SWIFT HDF5 snapshot (.hdf5/.h5); swiftsimio.load() requires HDF5 input. Using Analytical Preview."
+            ],
+            "result": None,
+        }
+
+    import numpy as np  # type: ignore
     import swiftsimio as sw  # type: ignore
 
     data = sw.load(str(file_path))
     meta = data.metadata
+    warnings: list[str] = []
+
+    raw_box = getattr(meta, "boxsize", None)
+    boxsize_mpc: list[float] = []
+    if raw_box is not None:
+        if hasattr(raw_box, "to"):
+            try:
+                raw_box = raw_box.to("Mpc")
+            except Exception:
+                pass
+        box_vals = getattr(raw_box, "value", raw_box)
+        try:
+            for v in box_vals:
+                fv = _safe_float(v)
+                if fv is not None:
+                    boxsize_mpc.append(fv)
+        except TypeError:
+            fv = _safe_float(box_vals)
+            if fv is not None:
+                boxsize_mpc.append(fv)
+
+    n_gas = int(getattr(meta, "n_gas", 0) or 0)
+    n_dm = int(getattr(meta, "n_dark_matter", 0) or 0)
+    n_stars = int(getattr(meta, "n_stars", 0) or 0)
+    n_bh = int(getattr(meta, "n_black_holes", 0) or 0)
+
+    def _sum_mass_msun(part_attr: str) -> float | None:
+        part = getattr(data, part_attr, None)
+        if part is None:
+            return None
+        masses = getattr(part, "masses", None)
+        if masses is None:
+            return None
+        try:
+            m_msun = masses.to("Msun") if hasattr(masses, "to") else masses
+            arr = np.asarray(getattr(m_msun, "value", m_msun), dtype=np.float64)
+            if arr.size == 0:
+                return None
+            total = float(np.nansum(arr))
+            return total if math.isfinite(total) and total >= 0.0 else None
+        except Exception:
+            return None
+
+    gas_mass_total = _sum_mass_msun("gas") if n_gas > 0 or hasattr(data, "gas") else None
+    dm_mass_total = _sum_mass_msun("dark_matter") if n_dm > 0 or hasattr(data, "dark_matter") else None
+    star_mass_total = _sum_mass_msun("stars") if n_stars > 0 or hasattr(data, "stars") else None
+
+    f_gas_global = None
+    f_star_global = None
+    f_baryon_global = None
+    if gas_mass_total is not None or star_mass_total is not None:
+        m_g = gas_mass_total or 0.0
+        m_s = star_mass_total or 0.0
+        m_d = dm_mass_total or 0.0
+        m_tot = m_g + m_s + m_d
+        if m_tot > 0.0:
+            f_gas_global = m_g / m_tot
+            f_star_global = m_s / m_tot
+            f_baryon_global = (m_g + m_s) / m_tot
+
+    # Bounded gas-phase diagnostics & 36x32 phase histogram when PartType0 densities/temperatures exist
+    median_log_nh_cm3 = None
+    median_log_t_k = None
+    hot_gas_fraction = None
+    cool_gas_fraction = None
+    phase_histogram: list[float] | None = None
+
+    gas_part = getattr(data, "gas", None)
+    if gas_part is not None and hasattr(gas_part, "densities") and hasattr(gas_part, "temperatures"):
+        try:
+            dens = gas_part.densities.to("g/cm**3") if hasattr(gas_part.densities, "to") else gas_part.densities
+            temps = gas_part.temperatures.to("K") if hasattr(gas_part.temperatures, "to") else gas_part.temperatures
+            mh_g = 1.6735575e-24
+            try:
+                import unyt  # type: ignore
+
+                mh_g = float(unyt.mh.to("g").value)
+            except Exception:
+                pass
+            nh_arr = np.asarray(getattr(dens, "value", dens), dtype=np.float64) / mh_g
+            t_arr = np.asarray(getattr(temps, "value", temps), dtype=np.float64)
+            if hasattr(gas_part, "masses"):
+                m_obj = gas_part.masses.to("Msun") if hasattr(gas_part.masses, "to") else gas_part.masses
+                w_arr = np.asarray(getattr(m_obj, "value", m_obj), dtype=np.float64)
+            else:
+                w_arr = np.ones_like(nh_arr, dtype=np.float64)
+
+            valid = np.isfinite(nh_arr) & (nh_arr > 0.0) & np.isfinite(t_arr) & (t_arr > 0.0) & np.isfinite(w_arr) & (w_arr > 0.0)
+            if np.any(valid):
+                log_nh = np.log10(nh_arr[valid])
+                log_t = np.log10(t_arr[valid])
+                weights = w_arr[valid]
+                w_sum = float(np.sum(weights))
+                median_log_nh_cm3 = _safe_float(np.median(log_nh))
+                median_log_t_k = _safe_float(np.median(log_t))
+                if w_sum > 0.0:
+                    hot_gas_fraction = float(np.sum(weights[t_arr[valid] >= 1.0e5]) / w_sum)
+                    cool_gas_fraction = float(np.sum(weights[t_arr[valid] < 1.0e5]) / w_sum)
+                # 36x32 row-major (iy * 36 + ix) matching SwiftToolkitModal.drawPhaseCanvas
+                hist2d, _, _ = np.histogram2d(
+                    np.clip(log_t, 1.5, 9.0),
+                    np.clip(log_nh, -7.0, 3.0),
+                    bins=(32, 36),
+                    range=[[1.5, 9.0], [-7.0, 3.0]],
+                    weights=weights,
+                )
+                h_sum = float(np.sum(hist2d))
+                if h_sum > 0.0:
+                    hist2d = hist2d / h_sum
+                    phase_histogram = [round(float(v), 6) for v in hist2d.ravel()]
+        except Exception as exc:
+            warnings.append(f"Gas phase-space particle summary skipped: {exc}")
+
+    # Optional SOAP spherical overdensity diagnostics if a SOAP catalog is uploaded
+    n_halos = 0
+    median_f_gas_500c = None
+    median_f_star_500c = None
+    median_f_baryon_500c = None
+    so500 = getattr(data, "spherical_overdensity_500_crit", None)
+    if so500 is not None and hasattr(so500, "total_mass"):
+        try:
+            m500 = so500.total_mass.to("Msun") if hasattr(so500.total_mass, "to") else so500.total_mass
+            m500_arr = np.asarray(getattr(m500, "value", m500), dtype=np.float64)
+            pos = np.isfinite(m500_arr) & (m500_arr > 0.0)
+            n_halos = int(np.sum(pos))
+            if n_halos > 0 and hasattr(so500, "gas_mass") and hasattr(so500, "stellar_mass"):
+                mg = so500.gas_mass.to("Msun") if hasattr(so500.gas_mass, "to") else so500.gas_mass
+                ms = so500.stellar_mass.to("Msun") if hasattr(so500.stellar_mass, "to") else so500.stellar_mass
+                mg_arr = np.asarray(getattr(mg, "value", mg), dtype=np.float64)[pos]
+                ms_arr = np.asarray(getattr(ms, "value", ms), dtype=np.float64)[pos]
+                mt_arr = m500_arr[pos]
+                median_f_gas_500c = _safe_float(np.median(mg_arr / mt_arr))
+                median_f_star_500c = _safe_float(np.median(ms_arr / mt_arr))
+                median_f_baryon_500c = _safe_float(np.median((mg_arr + ms_arr) / mt_arr))
+        except Exception as exc:
+            warnings.append(f"SOAP SO/500_crit summary skipped: {exc}")
+
     return {
         "engine_mode": "upstream",
         "upstream_available": True,
+        "upstream_version": upstream_version,
         "env_group": "cgm",
         "packages": probe["packages"],
-        "warnings": [],
+        "warnings": warnings,
         "result": {
+            "engine": "swiftsimio",
+            "upstream_version": upstream_version,
+            "input_source": "uploaded_hdf5",
             "filename": filename,
             "redshift": _safe_float(getattr(meta, "redshift", None)),
             "scale_factor": _safe_float(getattr(meta, "scale_factor", None)),
-            "boxsize_mpc": [float(v) for v in getattr(meta, "boxsize", [])] if hasattr(meta, "boxsize") else [],
-            "n_gas": int(getattr(meta, "n_gas", 0)),
-            "n_dark_matter": int(getattr(meta, "n_dark_matter", 0)),
-            "n_stars": int(getattr(meta, "n_stars", 0)),
-            "n_black_holes": int(getattr(meta, "n_black_holes", 0)),
+            "boxsize_mpc": boxsize_mpc,
+            "n_gas": n_gas,
+            "n_dark_matter": n_dm,
+            "n_stars": n_stars,
+            "n_black_holes": n_bh,
+            "gas_mass_total_msun": gas_mass_total,
+            "dm_mass_total_msun": dm_mass_total,
+            "stellar_mass_total_msun": star_mass_total,
+            "f_gas_global": f_gas_global,
+            "f_star_global": f_star_global,
+            "f_baryon_global": f_baryon_global,
+            "median_log_nh_cm3": median_log_nh_cm3,
+            "median_log_t_k": median_log_t_k,
+            "hot_gas_fraction": hot_gas_fraction,
+            "cool_gas_fraction": cool_gas_fraction,
+            "phase_histogram": phase_histogram,
+            "n_halos": n_halos,
+            "median_f_gas_500c": median_f_gas_500c,
+            "median_f_star_500c": median_f_star_500c,
+            "median_f_baryon_500c": median_f_baryon_500c,
         },
     }
+
+
+def _resolve_grackle_data_file(params: dict[str, Any], pygrackle_mod: Any) -> Path | None:
+    requested = str(params.get("grackle_data_file") or "").strip()
+    candidates: list[Path] = []
+    if requested:
+        candidates.append(Path(requested))
+    env_file = os.environ.get("GRACKLE_DATA_FILE", "").strip()
+    if env_file:
+        candidates.append(Path(env_file))
+    env_dir = os.environ.get("GRACKLE_INPUT_DATA_DIR", "").strip()
+    if env_dir:
+        candidates.append(Path(env_dir) / (requested or "CloudyData_UVB=HM2012.h5"))
+    mod_file = getattr(pygrackle_mod, "__file__", None)
+    if mod_file:
+        pkg_dir = Path(mod_file).resolve().parent
+        data_name = requested or "CloudyData_UVB=HM2012.h5"
+        candidates.extend([
+            pkg_dir / "input" / data_name,
+            pkg_dir.parent / "input" / data_name,
+            pkg_dir / "data" / data_name,
+        ])
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                return cand
+        except OSError:
+            continue
+    return None
+
+
+def _merge_enzo_param_cards(params: dict[str, Any], cards: dict[str, str]) -> dict[str, Any]:
+    merged = dict(params)
+    if "redshift" not in merged and "CosmologyFinalRedshift" in cards:
+        val = _safe_float(cards["CosmologyFinalRedshift"])
+        if val is not None:
+            merged["redshift"] = val
+    if "primordial_chemistry" not in merged and "primordial_chemistry" in cards:
+        val = _safe_float(cards["primordial_chemistry"])
+        if val is not None:
+            merged["primordial_chemistry"] = int(val)
+    if "metal_cooling" not in merged and "metal_cooling" in cards:
+        val = _safe_float(cards["metal_cooling"])
+        if val is not None:
+            merged["metal_cooling"] = bool(int(val))
+    if "uv_background" not in merged and "UVbackground" in cards:
+        val = _safe_float(cards["UVbackground"])
+        if val is not None:
+            merged["uv_background"] = bool(int(val))
+    if "j21_lw" not in merged:
+        lw_raw = cards.get("LWbackground_intensity", cards.get("LW_background_J21"))
+        val = _safe_float(lw_raw)
+        if val is not None:
+            merged["j21_lw"] = val
+    if "grackle_data_file" not in merged and "grackle_data_file" in cards:
+        merged["grackle_data_file"] = cards["grackle_data_file"]
+    return merged
 
 
 def run_enzo_grackle(file_path: Path | None, filename: str | None, params: dict[str, Any]) -> dict[str, Any]:
@@ -978,56 +2033,307 @@ def run_enzo_grackle(file_path: Path | None, filename: str | None, params: dict[
             "result": None,
         }
 
+    ext = Path(filename).suffix.lower() if filename else ""
+    effective_params = dict(params)
+    extra_warnings: list[str] = []
+    if file_path is not None and ext == ".param":
+        param_info = _inspect_enzo_param(file_path, MAX_PREVIEW_ROWS)
+        effective_params = _merge_enzo_param_cards(effective_params, param_info.get("header_cards", {}))
+        extra_warnings.extend(param_info.get("warnings", []))
+
     if has_grackle:
-        from pygrackle import chemistry_data  # type: ignore
+        try:
+            import numpy as np  # type: ignore
+            import pygrackle  # type: ignore
+            from pygrackle import chemistry_data, setup_fluid_container  # type: ignore
+            from pygrackle.utilities.physical_constants import mass_hydrogen_cgs, sec_per_Myr  # type: ignore
 
-        chem = chemistry_data()
-        chem.use_grackle = 1
-        chem.with_radiative_cooling = 1
-        chem.primordial_chemistry = int(params.get("primordial_chemistry", 2))
-        chem.metal_cooling = 1 if params.get("metal_cooling", False) else 0
-        chem.UVbackground = 1 if params.get("uv_background", False) else 0
-        return {
-            "engine_mode": "upstream",
-            "upstream_available": True,
-            "env_group": "cgm",
-            "packages": probe["packages"],
-            "warnings": [],
-            "result": {
-                "filename": filename,
-                "primordial_chemistry": int(chem.primordial_chemistry),
-                "metal_cooling": bool(chem.metal_cooling),
-                "uv_background": bool(chem.UVbackground),
-                "grackle_initialized": True,
-            },
-        }
+            chem = chemistry_data()
+            chem.use_grackle = 1
+            chem.with_radiative_cooling = 1
+            chem_mode = int(effective_params.get("primordial_chemistry", 2))
+            if chem_mode not in (1, 2, 3):
+                chem_mode = 2
+            chem.primordial_chemistry = chem_mode
+            chem.metal_cooling = 1 if effective_params.get("metal_cooling", False) else 0
+            chem.UVbackground = 1 if effective_params.get("uv_background", False) else 0
+            chem.LWbackground_intensity = float(effective_params.get("j21_lw", 0.0) or 0.0)
+            chem.H2_self_shielding = 3
 
-    # yt fallback for Enzo AMR HDF5 inspection
+            data_file = _resolve_grackle_data_file(effective_params, pygrackle)
+            if data_file is not None:
+                chem.grackle_data_file = str(data_file)
+            elif chem.UVbackground or chem.metal_cooling:
+                raise FileNotFoundError(
+                    "CloudyData_UVB=HM2012.h5 data file not found; set GRACKLE_DATA_FILE or GRACKLE_INPUT_DATA_DIR."
+                )
+
+            redshift = max(0.0, float(effective_params.get("redshift", 20.0) or 0.0))
+            chem.comoving_coordinates = 0
+            chem.a_units = 1.0
+            chem.a_value = 1.0 / (1.0 + redshift)
+            chem.density_units = mass_hydrogen_cgs
+            chem.length_units = 3.08567758e21
+            chem.time_units = sec_per_Myr
+            chem.set_velocity_units()
+            init_rc = chem.initialize()
+            if init_rc is not None and int(init_rc) == 0:
+                raise RuntimeError("pygrackle chemistry_data.initialize() returned 0")
+
+            log10_nh = float(effective_params.get("log10_nh_cm3", 3.0) or 0.0)
+            nh_ref = 10.0 ** max(-6.0, min(8.0, log10_nh))
+            log10_z = float(effective_params.get("log10_z_solar", -6.0) or -6.0)
+            z_solar = 10.0 ** log10_z if (chem.metal_cooling and log10_z > -5.9) else 0.0
+            solar_z_frac = float(getattr(chem, "SolarMetalFractionByMass", 0.01295))
+
+            temp_grid = np.logspace(1.0, 8.0, 32)
+            fc = setup_fluid_container(
+                chem,
+                density=np.full_like(temp_grid, nh_ref * mass_hydrogen_cgs / 0.76),
+                temperature=temp_grid,
+                metal_mass_fraction=z_solar * solar_z_frac,
+                converge=True,
+            )
+            fc.calculate_cooling_time()
+            fc.calculate_temperature()
+            fc.calculate_mean_molecular_weight()
+
+            t_cool_arr = np.asarray(fc["cooling_time"], dtype=float) * float(chem.time_units) / float(sec_per_Myr)
+            mu_arr = np.asarray(fc["mean_molecular_weight"], dtype=float)
+            data_name = Path(str(getattr(chem, "grackle_data_file", ""))).name or None
+            return {
+                "engine_mode": "upstream",
+                "upstream_available": True,
+                "env_group": "cgm",
+                "packages": probe["packages"],
+                "warnings": extra_warnings,
+                "result": {
+                    "engine": "pygrackle",
+                    "filename": filename,
+                    "primordial_chemistry": int(chem.primordial_chemistry),
+                    "metal_cooling": bool(chem.metal_cooling),
+                    "uv_background": bool(chem.UVbackground),
+                    "j21_lw": float(getattr(chem, "LWbackground_intensity", 0.0)),
+                    "h2_self_shielding": int(getattr(chem, "H2_self_shielding", 3)),
+                    "grackle_initialized": True,
+                    "grackle_data_file": data_name,
+                    "median_mu": _safe_float(float(np.median(mu_arr))),
+                    "min_cooling_time_myr": _safe_float(float(np.min(np.abs(t_cool_arr)))),
+                    "cooling_curve": [
+                        {
+                            "temperature_k": _safe_float(float(temp_grid[i])),
+                            "cooling_time_myr": _safe_float(float(t_cool_arr[i])),
+                            "mu": _safe_float(float(mu_arr[i])),
+                        }
+                        for i in range(len(temp_grid))
+                    ],
+                },
+            }
+        except Exception as exc:
+            extra_warnings.append(f"pygrackle initialization/cooling failed ({exc}); using Analytical Preview.")
+
+    # yt fallback for Enzo AMR HDF5 inspection (never pass .param/.csv to yt.load)
     if has_yt and file_path is not None and filename:
-        import yt  # type: ignore
+        if ext in (".hdf5", ".h5"):
+            try:
+                import yt  # type: ignore
 
-        ds = yt.load(str(file_path))
-        return {
-            "engine_mode": "upstream",
-            "upstream_available": True,
-            "env_group": "cgm",
-            "packages": probe["packages"],
-            "warnings": [],
-            "result": {
-                "filename": filename,
-                "current_redshift": _safe_float(getattr(ds, "current_redshift", None)),
-                "domain_dimensions": [int(x) for x in getattr(ds, "domain_dimensions", [])],
-                "field_count": int(len(getattr(ds, "field_list", []))),
-            },
-        }
+                ds = yt.load(str(file_path))
+                return {
+                    "engine_mode": "upstream",
+                    "upstream_available": True,
+                    "env_group": "cgm",
+                    "packages": probe["packages"],
+                    "warnings": extra_warnings,
+                    "result": {
+                        "engine": "yt",
+                        "filename": filename,
+                        "current_redshift": _safe_float(getattr(ds, "current_redshift", None)),
+                        "domain_dimensions": [int(x) for x in getattr(ds, "domain_dimensions", [])],
+                        "field_count": int(len(getattr(ds, "field_list", []))),
+                    },
+                }
+            except Exception as exc:
+                extra_warnings.append(f"yt.load() failed for '{filename}' ({exc}); using Analytical Preview.")
+        else:
+            extra_warnings.append(
+                f"yt.load() requires an HDF5 (.h5/.hdf5) Enzo/Grackle dataset; '{filename}' ({ext or 'file'}) is inspected for Analytical Preview."
+            )
+
+    if not extra_warnings:
+        extra_warnings.append(
+            "yt is available; upload an Enzo HDF5 (.h5/.hdf5) dataset or install gracklepy for upstream cooling runs."
+        )
 
     return {
         "engine_mode": "analytical_preview",
         "upstream_available": True,
         "env_group": "cgm",
         "packages": probe["packages"],
-        "warnings": ["yt is available; upload an Enzo dataset or install gracklepy for upstream cooling runs."],
+        "warnings": extra_warnings,
         "result": None,
+    }
+
+
+def run_gizmo_fire(file_path: Path | None, filename: str | None, params: dict[str, Any]) -> dict[str, Any]:
+    probe = probe_toolkit("gizmo-fire")
+    gizmo_pkg = next((p for p in probe["packages"] if p["name"] == "gizmo_analysis" and p["installed"]), None)
+    if gizmo_pkg is None:
+        return {
+            "engine_mode": "analytical_preview",
+            "upstream_available": False,
+            "env_group": "cgm",
+            "packages": probe["packages"],
+            "warnings": ["gizmo_analysis is not installed in the managed cgm environment."],
+            "result": None,
+        }
+    if file_path is None or not filename:
+        return {
+            "engine_mode": "analytical_preview",
+            "upstream_available": True,
+            "env_group": "cgm",
+            "packages": probe["packages"],
+            "warnings": ["Upload a GIZMO / FIRE-2 HDF5 snapshot to analyze particles via upstream gizmo_analysis."],
+            "result": None,
+        }
+
+    ext = Path(filename).suffix.lower()
+    if ext not in (".hdf5", ".h5"):
+        return {
+            "engine_mode": "analytical_preview",
+            "upstream_available": True,
+            "env_group": "cgm",
+            "packages": probe["packages"],
+            "warnings": [
+                f"Uploaded file {filename!r} is not an HDF5 snapshot (.hdf5/.h5); using Analytical Preview."
+            ],
+            "result": None,
+        }
+
+    import tempfile
+    import numpy as np  # type: ignore
+    import gizmo_analysis as gizmo  # type: ignore
+
+    with tempfile.TemporaryDirectory(prefix="cgs-gizmo-snap-") as tmp_dir:
+        snap_link = Path(tmp_dir) / "snapshot_000.hdf5"
+        try:
+            snap_link.symlink_to(file_path)
+        except OSError:
+            shutil.copy2(file_path, snap_link)
+
+        header = gizmo.io.Read.read_header(
+            simulation_directory=tmp_dir,
+            snapshot_directory=".",
+            snapshot_value_kind="index",
+            snapshot_value=0,
+            verbose=False,
+        )
+
+        try:
+            part = gizmo.io.Read.read_snapshots(
+                species=["gas", "star"],
+                snapshot_value_kind="index",
+                snapshot_values=0,
+                simulation_directory=tmp_dir,
+                snapshot_directory=".",
+                assign_hosts=True,
+                verbose=False,
+            )
+        except Exception:
+            part = gizmo.io.Read.read_snapshots(
+                species=["gas", "star"],
+                snapshot_value_kind="index",
+                snapshot_values=0,
+                simulation_directory=tmp_dir,
+                snapshot_directory=".",
+                assign_hosts=False,
+                verbose=False,
+            )
+
+    redshift = _safe_float(header.get("redshift"))
+    box_size = _safe_float(header.get("box.length"))
+    hubble_param = _safe_float(header.get("hubble"))
+    p_nums = header.get("particle.numbers.total")
+    n_gas = int(p_nums[0]) if p_nums is not None and len(p_nums) > 0 else 0
+    n_star = int(p_nums[4]) if p_nums is not None and len(p_nums) > 4 else 0
+
+    r_vir_kpc = float(params.get("r_vir_kpc") or 200.0)
+    r_vir_kpc = max(10.0, min(1000.0, r_vir_kpc))
+
+    # Compute center from star median position (else gas median position)
+    center = np.zeros(3, dtype=np.float64)
+    if "star" in part and "position" in part["star"] and len(part["star"]["position"]) > 0:
+        center = np.median(np.asarray(part["star"]["position"], dtype=np.float64), axis=0)
+    elif "gas" in part and "position" in part["gas"] and len(part["gas"]["position"]) > 0:
+        center = np.median(np.asarray(part["gas"]["position"], dtype=np.float64), axis=0)
+
+    sfr_10myr = None
+    sfr_100myr = None
+    stellar_mass_msun = None
+    if "star" in part and "mass" in part["star"] and len(part["star"]["mass"]) > 0:
+        smass = np.asarray(part["star"]["mass"], dtype=np.float64)
+        stellar_mass_msun = _safe_float(np.sum(smass))
+        try:
+            ages_gyr = np.asarray(part["star"].prop("age"), dtype=np.float64)
+            sfr_10myr = _safe_float(np.sum(smass[ages_gyr <= 0.01]) / 1.0e7)
+            sfr_100myr = _safe_float(np.sum(smass[ages_gyr <= 0.10]) / 1.0e8)
+        except Exception:
+            pass
+
+    mdot_out_025 = None
+    v_out_95_025 = None
+    eta_m_025 = None
+    eta_z_025 = None
+    gas_mass_msun = None
+    if "gas" in part and "position" in part["gas"] and len(part["gas"]["position"]) > 0:
+        gpos = np.asarray(part["gas"]["position"], dtype=np.float64) - center
+        gvel = np.asarray(part["gas"]["velocity"], dtype=np.float64)
+        gmass = np.asarray(part["gas"]["mass"], dtype=np.float64)
+        gas_mass_msun = _safe_float(np.sum(gmass))
+        gr = np.linalg.norm(gpos, axis=1)
+        safe_r = np.where(gr > 1e-9, gr, 1.0)
+        gvr = np.sum(gpos * gvel, axis=1) / safe_r
+        shell = (gr >= 0.20 * r_vir_kpc) & (gr <= 0.30 * r_vir_kpc) & (gvr > 0.0)
+        dr_kpc = 0.10 * r_vir_kpc
+        kms_per_kpc_to_yr_inv = 1.0227e-9
+        if np.any(shell):
+            mdot_val = float(np.sum(gmass[shell] * gvr[shell] / dr_kpc) * kms_per_kpc_to_yr_inv)
+            mdot_out_025 = _safe_float(mdot_val)
+            v_out_95_025 = _safe_float(np.percentile(gvr[shell], 95.0))
+            if sfr_10myr is not None and sfr_10myr > 1e-6:
+                eta_m_025 = _safe_float(mdot_val / sfr_10myr)
+                try:
+                    gz = np.asarray(part["gas"].prop("massfraction.metals"), dtype=np.float64)
+                    mdot_z = float(
+                        np.sum(gmass[shell] * gz[shell] * gvr[shell] / dr_kpc) * kms_per_kpc_to_yr_inv
+                    )
+                    eta_z_025 = _safe_float(min(1.0, max(0.0, mdot_z / (0.032 * sfr_10myr))))
+                except Exception:
+                    pass
+
+    return {
+        "engine_mode": "upstream",
+        "upstream_available": True,
+        "env_group": "cgm",
+        "packages": probe["packages"],
+        "warnings": [],
+        "result": {
+            "filename": filename,
+            "gizmo_analysis_version": gizmo_pkg.get("version"),
+            "redshift": redshift,
+            "box_size_kpc_h": box_size,
+            "hubble_param": hubble_param,
+            "n_gas": n_gas,
+            "n_star": n_star,
+            "gas_mass_msun": gas_mass_msun,
+            "stellar_mass_msun": stellar_mass_msun,
+            "sfr_10myr_msun_yr": sfr_10myr,
+            "sfr_100myr_msun_yr": sfr_100myr,
+            "mdot_out_025rvir_msun_yr": mdot_out_025,
+            "v_out_95_025rvir_kms": v_out_95_025,
+            "eta_m_025rvir": eta_m_025,
+            "eta_z_025rvir": eta_z_025,
+        },
     }
 
 
@@ -1077,6 +2383,7 @@ def main() -> int:
         "eazy-sextractor": run_eazy_sextractor,
         "swift": run_swift,
         "enzo-grackle": run_enzo_grackle,
+        "gizmo-fire": run_gizmo_fire,
     }
     try:
         with contextlib.redirect_stdout(sys.stderr):

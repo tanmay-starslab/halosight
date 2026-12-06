@@ -461,7 +461,7 @@
   [data-theme="light"] #v3d-stage .v3d-save-pop .v3s-dl .v3c-btn.pri {
     background: var(--cgs-gold);
     border-color: var(--cgs-gold);
-    color: #fff;
+    color: #18181b;
   }
 
   /* Hands-Free native stage pill & guide/options overlays: Calm Graphite, zero blue fill & Light/Dark parity */
@@ -493,7 +493,7 @@
   #v3d-stage .v3d-ho input[type="range"] {
     -webkit-appearance: none !important;
     appearance: none !important;
-    height: 20px !important;
+    height: 24px !important;
     background: transparent !important;
     accent-color: var(--cgs-gold) !important;
   }
@@ -2318,6 +2318,17 @@
     transition-duration: 0.001ms !important;
     animation-duration: 0.001ms !important;
   }
+  .sr-only {
+    position: absolute !important;
+    width: 1px !important;
+    height: 1px !important;
+    padding: 0 !important;
+    margin: -1px !important;
+    overflow: hidden !important;
+    clip: rect(0, 0, 0, 0) !important;
+    white-space: nowrap !important;
+    border: 0 !important;
+  }
 
   /* ===== Wave 50A: Calm Full-Bleed Explorer Mode 3D Stage ===== */
   [data-ui-mode="explorer"] #v3d-left-rail,
@@ -2347,8 +2358,82 @@
 </head>
 <body data-tab="3d">
 <div id="unified3d-shell">
+  <!-- Compact Liquid-Glass Vertical Left Tool Rail (placed before stage to match left-to-right Tab order) -->
+  <div id="v3d-left-rail" class="v3d-left-rail" role="toolbar" aria-label="3D viewport quick controls">
+    <button type="button" class="v3d-pill-btn" id="pill-controls" aria-expanded="false" aria-controls="v3d-controls-drawer" aria-label="3D Controls (Render, Field, Overlays &amp; Camera)" data-tip-title="Open Full 3D Controls" data-tip="Toggle the slim tabbed 3D Controls drawer (Render, Field, Overlays, Camera)." data-tip-placement="right">
+      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+        <path d="M2 4h12M2 8h12M2 12h12"/>
+        <circle cx="5.5" cy="4" r="1.4" fill="currentColor"/>
+        <circle cx="10.5" cy="8" r="1.4" fill="currentColor"/>
+        <circle cx="6.5" cy="12" r="1.4" fill="currentColor"/>
+      </svg>
+      <span>Controls</span>
+    </button>
+    <span class="v3d-pill-sep" aria-hidden="true"></span>
+    <button type="button" class="v3d-pill-btn" id="pill-field-cycle" aria-label="Cycle Active 3D Field" data-tip-title="Cycle Active Field" data-tip="Step through available gas and ion fields without opening Controls." data-tip-placement="right">
+      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M8 2.2 13.5 5.4 8 8.6 2.5 5.4 8 2.2Z"/>
+        <path d="M2.5 8.2 8 11.4l5.5-3.2"/>
+        <path d="M2.5 10.9 8 14.1l5.5-3.2"/>
+      </svg>
+      <span>Cycle Field</span>
+    </button>
+    <button type="button" class="v3d-pill-btn" id="pill-gpu-toggle" aria-pressed="false" aria-label="Toggle WebGPU / WebGL2 Renderer" data-tip-title="GPU Backend (WebGL2 / WebGPU)" data-tip="Switch between WebGL2 raymarching and WebGPU HDR compute." data-tip-placement="right">
+      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <rect x="4" y="4" width="8" height="8" rx="1.5"/>
+        <path d="M6.5 6.5h3v3h-3zM6 1.8v2.2M10 1.8v2.2M6 12v2.2M10 12v2.2M1.8 6h2.2M1.8 10h2.2M12 6h2.2M12 10h2.2"/>
+      </svg>
+      <span>GPU Backend</span>
+    </button>
+    <button type="button" class="v3d-pill-btn" id="pill-compare-toggle" aria-pressed="false" aria-label="Toggle Split-Curtain Field Comparator" data-tip-title="Compare Split Curtain" data-tip="Toggle live split-curtain comparison between Field A and Field B." data-tip-placement="right">
+      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <rect x="2.2" y="3" width="11.6" height="10" rx="1.6"/>
+        <path d="M8 1.8v12.4"/>
+        <path d="M5.6 8H4.2M11.8 8h-1.4"/>
+      </svg>
+      <span>Compare Split</span>
+    </button>
+    <button type="button" class="v3d-pill-btn" id="pill-overlays-toggle" aria-pressed="false" aria-label="Toggle 3D Sightlines Overlay" data-tip-title="Sightlines &amp; Overlays" data-tip="Show or hide 3D sightlines on the galaxy volume." data-tip-placement="right">
+      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M1.8 8s2.4-4 6.2-4 6.2 4 6.2 4-2.4 4-6.2 4-6.2-4-6.2-4Z"/>
+        <circle cx="8" cy="8" r="1.8"/>
+      </svg>
+      <span>Sightlines Overlay</span>
+    </button>
+    <span class="v3d-pill-sep" aria-hidden="true"></span>
+    <button type="button" class="v3d-pill-btn" id="pill-recenter" aria-label="Re-center 3D Camera (R)" data-tip-title="Pick Ray / Re-center Camera" data-tip="Click to re-center 3D camera, or Shift+Click anywhere on the volume to aim a new sightline ray." data-tip-physics="Shift+Click aims (b [kpc], PA°)" data-tip-shortcut="R" data-tip-placement="right">
+      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+        <circle cx="8" cy="8" r="4.5"/>
+        <path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2"/>
+      </svg>
+      <span>Re-center</span>
+    </button>
+    <button type="button" class="v3d-pill-btn" id="pill-roi-mode" data-v3d-roi-mode aria-pressed="false" aria-label="3D ROI Probe: 2D/3D Histogram &amp; n×n Sightline Bundle (B)" data-tip-title="3D ROI Probe &amp; Ray Bundle" data-tip="Drag a region on the 3D canvas (or Alt+Drag) for pixel histograms and an n×n 16-ion covering fraction bundle." data-tip-shortcut="B" data-tip-placement="right">
+      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <rect x="2.5" y="2.5" width="11" height="11" rx="1.5" stroke-dasharray="2.6 2.2"/>
+        <path d="M8 5.5v5M5.5 8h5"/>
+      </svg>
+      <span>ROI Probe</span>
+    </button>
+    <button type="button" class="v3d-pill-btn" id="pill-two-point" aria-pressed="false" aria-label="Two-point ray: click two points to cast a sightline" data-tip-title="Two-Point Ray" data-tip="Click two points in 3D (or type the endpoints) to cast a new sightline and compute its spectra. Esc stops picking." data-tip-placement="right">
+      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="3.5" cy="12.5" r="1.8"/>
+        <circle cx="12.5" cy="3.5" r="1.8"/>
+        <path d="M4.8 11.2l6.4-6.4" stroke-dasharray="2 1.6"/>
+      </svg>
+      <span>Two-Point Ray</span>
+    </button>
+    <button type="button" class="v3d-pill-btn" id="pill-handsfree" aria-pressed="false" aria-label="Hands-Free Head &amp; Hand Tracking (H)" data-tip-title="Hands-Free Head &amp; Hand Control" data-tip="Steer 3D parallax and pinch-zoom via webcam face/hand tracking." data-tip-shortcut="H" data-tip-placement="right">
+      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M5.5 8.5V3.6a1.1 1.1 0 0 1 2.2 0V7.5M7.7 7V2.6a1.1 1.1 0 0 1 2.2 0V7.3M9.9 7.3V3.6a1.1 1.1 0 0 1 2.2 0v5.6c0 3-1.9 5.3-4.6 5.3-2 0-3.1-1-4.2-2.7L2 9.4a1.1 1.1 0 0 1 1.8-1.2l1.7 1.7"/>
+      </svg>
+      <span>Hands-Free</span>
+    </button>
+  </div>
+
   <div id="v3d-stage">
-    <div id="v3d-root"></div>
+    <div id="v3d-root" role="region" aria-label="Interactive 3D astrophysical volume viewport" aria-describedby="v3d-canvas-summary"></div>
+    <p id="v3d-canvas-summary" class="sr-only">Interactive 3D WebGL astrophysical gas and star particle viewport. Use Arrow keys to orbit, Shift plus Arrow keys to pan, plus or minus to zoom, and R to reset the camera.</p>
     <!-- Wave 99E: Live Astro-3DGS Overlay Canvas (hidden & inactive in default volume-raymarch mode) -->
     <canvas id="v3d-astro-splat-canvas" aria-hidden="true" hidden data-splat-active="false"></canvas>
     <div id="v3d-splat-boundary-badge" data-v3d-splat-boundary-badge role="status" aria-live="polite" hidden>
@@ -2479,7 +2564,7 @@
         <button type="button" class="v3d-render-btn active" data-v3d-gpu-mode="webgl2" aria-pressed="true" data-tooltip="WebGL2 multi-level raymarcher">WebGL2</button>
         <button type="button" class="v3d-render-btn" data-v3d-gpu-mode="webgpu" aria-pressed="false" data-tooltip="WebGPU WGSL 3D compute raymarcher with rgba16float HDR &amp; live histogram">WebGPU Compute</button>
       </div>
-      <canvas id="v3d-webgpu-hist" width="240" height="36" hidden aria-label="WebGPU 64-bin transfer-function histogram" style="display:none;width:100%;height:36px;border-radius:6px;margin-top:6px;background:rgba(0,0,0,0.28);"></canvas>
+      <canvas id="v3d-webgpu-hist" role="img" width="240" height="36" hidden aria-label="WebGPU 64-bin transfer-function histogram" style="display:none;width:100%;height:36px;border-radius:6px;margin-top:6px;background:rgba(0,0,0,0.28);"></canvas>
     </section>
       <div id="v3d-controls"></div>
     </div>
@@ -2487,79 +2572,6 @@
 
   <!-- Polite Frosted-Glass Toast -->
   <div id="v3d-toast" role="status" aria-live="polite"></div>
-
-  <!-- Compact Liquid-Glass Vertical Left Tool Rail -->
-  <div id="v3d-left-rail" class="v3d-left-rail" role="toolbar" aria-label="3D viewport quick controls">
-    <button type="button" class="v3d-pill-btn" id="pill-controls" aria-expanded="false" aria-controls="v3d-controls-drawer" aria-label="3D Controls (Render, Field, Overlays &amp; Camera)" data-tip-title="Open Full 3D Controls" data-tip="Toggle the slim tabbed 3D Controls drawer (Render, Field, Overlays, Camera)." data-tip-placement="right">
-      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
-        <path d="M2 4h12M2 8h12M2 12h12"/>
-        <circle cx="5.5" cy="4" r="1.4" fill="currentColor"/>
-        <circle cx="10.5" cy="8" r="1.4" fill="currentColor"/>
-        <circle cx="6.5" cy="12" r="1.4" fill="currentColor"/>
-      </svg>
-      <span>Controls</span>
-    </button>
-    <span class="v3d-pill-sep" aria-hidden="true"></span>
-    <button type="button" class="v3d-pill-btn" id="pill-field-cycle" aria-label="Cycle Active 3D Field" data-tip-title="Cycle Active Field" data-tip="Step through available gas and ion fields without opening Controls." data-tip-placement="right">
-      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <path d="M8 2.2 13.5 5.4 8 8.6 2.5 5.4 8 2.2Z"/>
-        <path d="M2.5 8.2 8 11.4l5.5-3.2"/>
-        <path d="M2.5 10.9 8 14.1l5.5-3.2"/>
-      </svg>
-      <span>Cycle Field</span>
-    </button>
-    <button type="button" class="v3d-pill-btn" id="pill-gpu-toggle" aria-pressed="false" aria-label="Toggle WebGPU / WebGL2 Renderer" data-tip-title="GPU Backend (WebGL2 / WebGPU)" data-tip="Switch between WebGL2 raymarching and WebGPU HDR compute." data-tip-placement="right">
-      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <rect x="4" y="4" width="8" height="8" rx="1.5"/>
-        <path d="M6.5 6.5h3v3h-3zM6 1.8v2.2M10 1.8v2.2M6 12v2.2M10 12v2.2M1.8 6h2.2M1.8 10h2.2M12 6h2.2M12 10h2.2"/>
-      </svg>
-      <span>GPU Backend</span>
-    </button>
-    <button type="button" class="v3d-pill-btn" id="pill-compare-toggle" aria-pressed="false" aria-label="Toggle Split-Curtain Field Comparator" data-tip-title="Compare Split Curtain" data-tip="Toggle live split-curtain comparison between Field A and Field B." data-tip-placement="right">
-      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <rect x="2.2" y="3" width="11.6" height="10" rx="1.6"/>
-        <path d="M8 1.8v12.4"/>
-        <path d="M5.6 8H4.2M11.8 8h-1.4"/>
-      </svg>
-      <span>Compare Split</span>
-    </button>
-    <button type="button" class="v3d-pill-btn" id="pill-overlays-toggle" aria-pressed="false" aria-label="Toggle 3D Sightlines Overlay" data-tip-title="Sightlines &amp; Overlays" data-tip="Show or hide 3D sightlines on the galaxy volume." data-tip-placement="right">
-      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.45" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <path d="M1.8 8s2.4-4 6.2-4 6.2 4 6.2 4-2.4 4-6.2 4-6.2-4-6.2-4Z"/>
-        <circle cx="8" cy="8" r="1.8"/>
-      </svg>
-      <span>Sightlines Overlay</span>
-    </button>
-    <span class="v3d-pill-sep" aria-hidden="true"></span>
-    <button type="button" class="v3d-pill-btn" id="pill-recenter" aria-label="Re-center 3D Camera (R)" data-tip-title="Pick Ray / Re-center Camera" data-tip="Click to re-center 3D camera, or Shift+Click anywhere on the volume to aim a new sightline ray." data-tip-physics="Shift+Click aims (b [kpc], PA°)" data-tip-shortcut="R" data-tip-placement="right">
-      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
-        <circle cx="8" cy="8" r="4.5"/>
-        <path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2"/>
-      </svg>
-      <span>Re-center</span>
-    </button>
-    <button type="button" class="v3d-pill-btn" id="pill-roi-mode" data-v3d-roi-mode aria-pressed="false" aria-label="3D ROI Probe: 2D/3D Histogram &amp; n×n Sightline Bundle (B)" data-tip-title="3D ROI Probe &amp; Ray Bundle" data-tip="Drag a region on the 3D canvas (or Alt+Drag) for pixel histograms and an n×n 16-ion covering fraction bundle." data-tip-shortcut="B" data-tip-placement="right">
-      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <rect x="2.5" y="2.5" width="11" height="11" rx="1.5" stroke-dasharray="2.6 2.2"/>
-        <path d="M8 5.5v5M5.5 8h5"/>
-      </svg>
-      <span>ROI Probe</span>
-    </button>
-    <button type="button" class="v3d-pill-btn" id="pill-two-point" aria-pressed="false" aria-label="Two-point ray: click two points to cast a sightline" data-tip-title="Two-Point Ray" data-tip="Click two points in 3D (or type the endpoints) to cast a new sightline and compute its spectra. Esc stops picking." data-tip-placement="right">
-      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <circle cx="3.5" cy="12.5" r="1.8"/>
-        <circle cx="12.5" cy="3.5" r="1.8"/>
-        <path d="M4.8 11.2l6.4-6.4" stroke-dasharray="2 1.6"/>
-      </svg>
-      <span>Two-Point Ray</span>
-    </button>
-    <button type="button" class="v3d-pill-btn" id="pill-handsfree" aria-pressed="false" aria-label="Hands-Free Head &amp; Hand Tracking (H)" data-tip-title="Hands-Free Head &amp; Hand Control" data-tip="Steer 3D parallax and pinch-zoom via webcam face/hand tracking." data-tip-shortcut="H" data-tip-placement="right">
-      <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <path d="M5.5 8.5V3.6a1.1 1.1 0 0 1 2.2 0V7.5M7.7 7V2.6a1.1 1.1 0 0 1 2.2 0V7.3M9.9 7.3V3.6a1.1 1.1 0 0 1 2.2 0v5.6c0 3-1.9 5.3-4.6 5.3-2 0-3.1-1-4.2-2.7L2 9.4a1.1 1.1 0 0 1 1.8-1.2l1.7 1.7"/>
-      </svg>
-      <span>Hands-Free</span>
-    </button>
-  </div>
 </div>
 
 <script type="module">
@@ -2568,7 +2580,7 @@ import { COLORBLIND_CMAP_REASON, view3dControlRules, firstExplorerField, gateCon
 import { sfx } from "/portals/cgm/js/uisound.js";
 import { lut as colormapLut } from "/portals/shared/js/colormaps.js";
 import { createAstroSplatStageController } from "/portals/shared/js/astroSplatStageController.js";
-import { createTelemetryTracker } from "/portals/shared/js/studioHostBridge.js";
+import { createTelemetryTracker, compositeStageOverlays } from "/portals/shared/js/studioHostBridge.js";
 import * as svoZoom from "/portals/shared/js/svo_zoom_ladder.js";
 import { attachPicker as attachTwoPointPickerUi, customId as customRayId } from "/portals/shared/js/picker.js";
 import {
@@ -2690,12 +2702,17 @@ function resolveParentTargetOrigin() {
   return null;
 }
 
-function postToParent(payload) {
+function postToParent(payload, transfer) {
   if (cancelled) return;
   if (window.parent && window.parent !== window) {
     const targetOrigin = resolveParentTargetOrigin();
     if (!targetOrigin) return;
-    window.parent.postMessage({ ...payload, loadId }, targetOrigin);
+    const msg = { ...payload, loadId };
+    if (Array.isArray(transfer) && transfer.length > 0) {
+      window.parent.postMessage(msg, targetOrigin, transfer);
+    } else {
+      window.parent.postMessage(msg, targetOrigin);
+    }
   }
 }
 
@@ -5117,6 +5134,9 @@ function syncParcelWebGL(triggerRender) {
 let slowParcelRender = false;
 function isReducedMotion() {
   try {
+    if (document.documentElement.getAttribute("data-reduced-motion") === "true") {
+      return true;
+    }
     return Boolean(window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches);
   } catch {
     return false;
@@ -5729,6 +5749,7 @@ let resizeWebGpuOverlayHook = null;
 let attachWebGpuViewerHook = null;
 let scheduleWebGpuRenderHook = null;
 let applyAdaptiveQualityWebGpuHook = null;
+let getWebGpuControllerHook = null;
 let adaptiveQualityReceived = false;
 
 function disposeSvoWireframe3D() {
@@ -5919,11 +5940,24 @@ async function runSvoZoom3D(msg) {
       dir.normalize();
       ctl.target.set(tgt[0], tgt[1], tgt[2]);
       if (cam.isOrthographicCamera) {
-        cam.zoom = Math.max(1e-3, (cam.top - cam.bottom) / 2 / step.zoom_scale_kpc);
+        const halfH = Math.abs((cam.top - cam.bottom) * 0.5) || 100;
+        const nextZoom = Math.max(1e-3, halfH / step.zoom_scale_kpc);
+        if (Number.isFinite(ctl.maxZoom) && nextZoom > ctl.maxZoom) ctl.maxZoom = nextZoom * 1.25;
+        if (Number.isFinite(ctl.minZoom) && nextZoom < ctl.minZoom) ctl.minZoom = Math.max(1e-4, nextZoom * 0.8);
+        cam.zoom = nextZoom;
         cam.updateProjectionMatrix();
       } else {
         const d = svoZoom.cameraDistanceForScale(step.zoom_scale_kpc, cam.fov);
-        cam.position.set(tgt[0] + dir.x * d, tgt[1] + dir.y * d, tgt[2] + dir.z * d);
+        if (Number.isFinite(d) && d > 0) {
+          if (Number.isFinite(ctl.minDistance) && d < ctl.minDistance) {
+            ctl.minDistance = Math.max(1e-4, d * 0.8);
+          }
+          if (Number.isFinite(ctl.maxDistance) && d > ctl.maxDistance) {
+            ctl.maxDistance = d * 1.25;
+          }
+          cam.position.set(tgt[0] + dir.x * d, tgt[1] + dir.y * d, tgt[2] + dir.z * d);
+          syncPerspectiveNearPlane(cam, ctl.target);
+        }
       }
       ctl.update?.();
       const bricks = svoZoom.stepToLodBricks(step);
@@ -5946,7 +5980,10 @@ async function runSvoZoom3D(msg) {
       await nextFrame();
     },
   });
-  if (!result.aborted) status("done", { total: plan.steps.length, targetSource: plan.target_source });
+  if (!result.aborted) {
+    status("done", { total: plan.steps.length, targetSource: plan.target_source });
+    emitCameraPoseChanged(v);
+  }
 }
 
 const adaptiveQualityState = {
@@ -7570,13 +7607,65 @@ function normalizeCameraPreset(raw) {
 
 function captureHomeCameraPose(v) {
   if (!v?.camera || !v?.controls) return;
+  const cam = v.camera;
+  const ctl = v.controls;
+  const dist = Math.max(1e-3, cam.position.distanceTo(ctl.target));
+  const fov = Number.isFinite(Number(v.fov))
+    ? Number(v.fov)
+    : Number.isFinite(Number(cam.fov))
+      ? Number(cam.fov)
+      : 22;
+  const orthoHalf = cam.isOrthographicCamera && Number.isFinite(cam.top) && Number.isFinite(cam.bottom)
+    ? Math.max(1e-4, Math.abs((cam.top - cam.bottom) * 0.5))
+    : Math.max(1e-4, dist * Math.tan((fov * Math.PI) / 360));
+  if (!cam.isOrthographicCamera && Number.isFinite(cam.near) && cam.near > 0 && cam.__baseNear === undefined) {
+    cam.__baseNear = cam.near;
+  }
   homeCameraPose = {
-    pos: v.camera.position.clone(),
-    target: v.controls.target.clone(),
-    up: v.camera.up.clone().normalize(),
-    dist: Math.max(1e-3, v.camera.position.distanceTo(v.controls.target)),
-    zoom: Number.isFinite(v.camera.zoom) && v.camera.zoom > 0 ? v.camera.zoom : 1,
+    pos: cam.position.clone(),
+    target: ctl.target.clone(),
+    up: cam.up.clone().normalize(),
+    dist,
+    zoom: Number.isFinite(cam.zoom) && cam.zoom > 0 ? cam.zoom : 1,
+    fov,
+    orthoHalfHeight: orthoHalf,
+    minDistance: Number.isFinite(ctl.minDistance) && ctl.minDistance > 0 ? ctl.minDistance : null,
+    maxDistance: Number.isFinite(ctl.maxDistance) && ctl.maxDistance > 0 ? ctl.maxDistance : null,
+    minZoom: Number.isFinite(ctl.minZoom) && ctl.minZoom > 0 ? ctl.minZoom : null,
+    maxZoom: Number.isFinite(ctl.maxZoom) && ctl.maxZoom > 0 ? ctl.maxZoom : null,
   };
+}
+
+function getPerspectiveDistanceBounds(controls, baseDist) {
+  const minDist = Number.isFinite(controls?.minDistance) && controls.minDistance > 0
+    ? controls.minDistance
+    : Math.max(1e-3, baseDist * 0.01);
+  const maxDist = Number.isFinite(controls?.maxDistance) && controls.maxDistance > minDist
+    ? controls.maxDistance
+    : Math.max(minDist * 10, baseDist * 10);
+  return { minDist, maxDist };
+}
+
+function syncPerspectiveNearPlane(cam, target) {
+  if (!cam || cam.isOrthographicCamera || !cam.position) return;
+  const tgt = target || { x: 0, y: 0, z: 0 };
+  const dist = Math.hypot(cam.position.x - tgt.x, cam.position.y - tgt.y, cam.position.z - tgt.z);
+  if (!Number.isFinite(dist) || dist <= 0) return;
+  if (cam.__baseNear === undefined && Number.isFinite(cam.near) && cam.near > 0) {
+    cam.__baseNear = cam.near;
+  }
+  const baseNear = Number.isFinite(cam.__baseNear) && cam.__baseNear > 0 ? cam.__baseNear : 0.5;
+  const farLimit = Math.max(1e-4, (Number.isFinite(cam.far) && cam.far > 0 ? cam.far : 20000) * 1e-4);
+  const desiredNear = Math.min(baseNear, Math.max(1e-4, Math.min(farLimit, dist * 1e-3)));
+  if (Math.abs((cam.near || 0) - desiredNear) > Math.max(1e-6, desiredNear * 0.05)) {
+    cam.near = desiredNear;
+    cam.updateProjectionMatrix?.();
+  }
+}
+
+function emitCameraPoseChanged(v = viewer) {
+  const pose = v?.getCameraPose?.();
+  if (pose) postToParent({ type: "cgs:camera-pose-changed", pose });
 }
 
 function cancelCameraPresetAnimation({ clearActive = false } = {}) {
@@ -7655,7 +7744,8 @@ function applyCameraPreset(rawPreset, { silent = false } = {}) {
 
   const c0 = controls.target.clone();
   const baseDist = homeCameraPose ? homeCameraPose.dist : Math.max(110, camera.position.distanceTo(c0));
-  const curDist = clampNum(camera.position.distanceTo(c0), baseDist * 0.14, baseDist * 9.0);
+  const { minDist, maxDist } = getPerspectiveDistanceBounds(controls, baseDist);
+  const curDist = clampNum(camera.position.distanceTo(c0), minDist, maxDist);
   const minZoom = Number.isFinite(controls.minZoom) && controls.minZoom > 0 ? controls.minZoom : 0.12;
   const maxZoom = Number.isFinite(controls.maxZoom) && controls.maxZoom > 0 ? controls.maxZoom : 16;
   const baseZoom = homeCameraPose && Number.isFinite(homeCameraPose.zoom) && homeCameraPose.zoom > 0
@@ -7736,7 +7826,19 @@ function applyCameraPreset(rawPreset, { silent = false } = {}) {
     targetUp = upFor(dir);
     targetZoom = clampNum(baseZoom / 1.46, minZoom, maxZoom);
   } else {
-    // 'reset': default home view + default zoom
+    // 'reset': default home view + default zoom + default frustum/FOV/limits
+    if (homeCameraPose) {
+      if (Number.isFinite(homeCameraPose.minDistance)) controls.minDistance = homeCameraPose.minDistance;
+      if (Number.isFinite(homeCameraPose.maxDistance)) controls.maxDistance = homeCameraPose.maxDistance;
+      if (Number.isFinite(homeCameraPose.minZoom)) controls.minZoom = homeCameraPose.minZoom;
+      if (Number.isFinite(homeCameraPose.maxZoom)) controls.maxZoom = homeCameraPose.maxZoom;
+      if (Number.isFinite(homeCameraPose.fov) && typeof viewer.setFov === "function") {
+        viewer.setFov(homeCameraPose.fov);
+      } else if (Number.isFinite(homeCameraPose.fov) && !camera.isOrthographicCamera) {
+        camera.fov = homeCameraPose.fov;
+        camera.updateProjectionMatrix?.();
+      }
+    }
     targetPos = homeCameraPose ? homeCameraPose.pos.clone() : camera.position.clone();
     targetCtr = homeCameraPose ? homeCameraPose.target.clone() : new T.Vector3(0, 0, 0);
     targetUp = homeCameraPose ? homeCameraPose.up.clone() : upFor(targetPos.clone().normalize());
@@ -7761,6 +7863,10 @@ function applyCameraPreset(rawPreset, { silent = false } = {}) {
   const d0 = off0.lengthSq() > 1e-8 ? off0.clone().normalize() : Lv.clone();
   const d1 = off1.lengthSq() > 1e-8 ? off1.clone().normalize() : Lv.clone();
 
+  const orthoTop0 = camera.isOrthographicCamera && Number.isFinite(camera.top) ? camera.top : null;
+  const targetOrthoHalf = preset === "reset" && homeCameraPose?.orthoHalfHeight
+    ? homeCameraPose.orthoHalfHeight
+    : orthoTop0;
   const dur = isReducedMotion() ? 0 : 320;
   const tStart = performance.now();
   const curTarget = new T.Vector3();
@@ -7780,8 +7886,18 @@ function applyCameraPreset(rawPreset, { silent = false } = {}) {
     if (curUp.lengthSq() < 1e-6) curUp.copy(upFor(dir));
     camera.up.copy(curUp.normalize());
     if (camera.isOrthographicCamera) {
+      if (orthoTop0 !== null && targetOrthoHalf !== null) {
+        const aspect = (stageEl?.clientWidth || 600) / Math.max(1, stageEl?.clientHeight || 400);
+        const hv = orthoTop0 + (targetOrthoHalf - orthoTop0) * ease;
+        camera.top = hv;
+        camera.bottom = -hv;
+        camera.left = -hv * aspect;
+        camera.right = hv * aspect;
+      }
       camera.zoom = clampNum(curZoom + (targetZoom - curZoom) * ease, minZoom, maxZoom);
       camera.updateProjectionMatrix();
+    } else {
+      syncPerspectiveNearPlane(camera, controls.target);
     }
     camera.lookAt(controls.target);
     controls.update();
@@ -7795,6 +7911,7 @@ function applyCameraPreset(rawPreset, { silent = false } = {}) {
     if (done) {
       // Trigger an exact settle draw so progressive accumulation starts crisply
       viewer.render?.();
+      emitCameraPoseChanged(viewer);
       if (currentRenderMode !== "clipmap") {
         scheduleSuperresRender(SUPERRES_SETTLE_MS);
       }
@@ -7898,17 +8015,20 @@ function applyCameraStep(step) {
       camera.zoom = clampNum(curZoom / factor, minZoom, maxZoom);
       camera.updateProjectionMatrix();
     } else {
-      const nextDist = clampNum(off.length() * factor, baseDist * 0.14, baseDist * 9.0);
+      const { minDist, maxDist } = getPerspectiveDistanceBounds(controls, baseDist);
+      const nextDist = clampNum(off.length() * factor, minDist, maxDist);
       if (off.lengthSq() > 1e-8) {
         off.normalize().multiplyScalar(nextDist);
         camera.position.copy(controls.target).add(off);
       }
+      syncPerspectiveNearPlane(camera, controls.target);
     }
   }
 
   camera.lookAt(controls.target);
   controls.update();
   viewer.render?.();
+  emitCameraPoseChanged(viewer);
   if (parcelState.active || parcelState.emphasis > 0.005) {
     updateParcelOverlayDOM();
   }
@@ -8579,7 +8699,7 @@ document.getElementById("pill-two-point")?.addEventListener("click", (e) => {
   setDrawerTab("overlays");
   viewer?.hooks?.togglePick?.();
   syncTwoPointPill();
-  requestAnimationFrame(() => document.querySelector(".pk-two-point")?.scrollIntoView({ block: "start", behavior: "smooth" }));
+  requestAnimationFrame(() => document.querySelector(".pk-two-point")?.scrollIntoView({ block: "start", behavior: isReducedMotion() ? "auto" : "smooth" }));
 });
 function syncTwoPointPill() {
   const on = Boolean(viewer?.picking);
@@ -8828,6 +8948,14 @@ window.addEventListener("keydown", (e) => {
     return;
   }
 
+  const isArrowWidgetTarget = Boolean(
+    target &&
+      typeof target.closest === "function" &&
+      target.closest(
+        '[role="tablist"], [role="tab"], [role="radiogroup"], [role="radio"], [role="menu"], [role="menubar"], [role="menuitem"], [role="listbox"], [role="option"], [role="combobox"], [role="slider"], [role="spinbutton"], [role="tree"], [role="grid"]',
+      ),
+  );
+
   if (!e.shiftKey && lower === "h") {
     e.preventDefault();
     sfx("press");
@@ -8835,7 +8963,7 @@ window.addEventListener("keydown", (e) => {
   } else if (!e.shiftKey && lower === "b") {
     e.preventDefault();
     setRoiMode(!roiMode);
-  } else if (target !== cmpSwipeHandle) {
+  } else if (target !== cmpSwipeHandle && !isArrowWidgetTarget) {
     // WCAG 2.2 SC 2.5.7 (Dragging Movements): non-drag keyboard orbit/pan/zoom stepping
     let step = null;
     if (key === "ArrowLeft") {
@@ -8952,10 +9080,19 @@ async function renderMovieFrameToParent(msg) {
     const w = Math.round(Number(msg.width)), h = Math.round(Number(msg.height));
     if (!(w >= 16 && h >= 16 && w <= 3840 && h <= 2160)) throw new Error("Frame size must be within 3840x2160");
     const { canvas: out, dropped } = await viewer.renderMovieFrame(msg.pose, w, h);
-    const blob = await new Promise((resolve, reject) => {
-      out.toBlob((b) => (b ? resolve(b) : reject(new Error("PNG encoding failed"))), "image/png");
-    });
-    postToParent({ type: "cgs:movie-frame-result", requestId, png: await blob.arrayBuffer(), width: w, height: h, dropped });
+    let buf;
+    try {
+      const blob = await new Promise((resolve, reject) => {
+        out.toBlob((b) => (b ? resolve(b) : reject(new Error("PNG encoding failed"))), "image/png");
+      });
+      buf = await blob.arrayBuffer();
+    } finally {
+      if (out && out !== viewer?.canvas) {
+        out.width = 0;
+        out.height = 0;
+      }
+    }
+    postToParent({ type: "cgs:movie-frame-result", requestId, png: buf, width: w, height: h, dropped }, [buf]);
   } catch (err) {
     postToParent({ type: "cgs:movie-frame-result", requestId, error: String(err?.message || err) });
   }
@@ -8977,40 +9114,21 @@ function capture3dFrameToParent(requestId) {
       return;
     }
     try {
-      // With preserveDrawingBuffer:true on the WebGL2 renderer, the live canvas already holds
-      // the latest rendered frame; avoid re-invoking viewer.drawNow() unless the frame is blank
-      // so capture completes in ~15 ms without triggering a redundant raymarch pass.
-      const bakedCanvas = () =>
+      viewer?.drawNow?.();
+      const baked =
         typeof viewer?.compositePostFxToCanvas === "function"
           ? viewer.compositePostFxToCanvas(canvas)
           : canvas;
-      let capCanvas = bakedCanvas();
-      let dataUrl = capCanvas.toDataURL("image/png");
-      if ((!dataUrl || dataUrl.length < 4096) && viewer?.drawNow) {
-        viewer.drawNow();
-        capCanvas = bakedCanvas();
-        dataUrl = capCanvas.toDataURL("image/png");
-      }
-      if (
-        currentRenderMode !== "clipmap" &&
-        voronoiOverlayCanvas &&
-        voronoiOverlayCanvas.classList.contains("visible") &&
-        voronoiOverlayCanvas.width > 0 &&
-        voronoiOverlayCanvas.height > 0
-      ) {
-        const comp = document.createElement("canvas");
-        comp.width = capCanvas.width;
-        comp.height = capCanvas.height;
-        const cctx = comp.getContext("2d");
-        if (cctx) {
-          cctx.drawImage(capCanvas, 0, 0, comp.width, comp.height);
-          cctx.save();
-          cctx.globalAlpha = getActiveVoronoiOpacity();
-          cctx.drawImage(voronoiOverlayCanvas, 0, 0, comp.width, comp.height);
-          cctx.restore();
-          dataUrl = comp.toDataURL("image/png");
-        }
-      }
+      const capCanvas = compositeStageOverlays(baked, {
+        stageEl,
+        webgpuCtrl: getWebGpuControllerHook?.(),
+        webgpuActive: activeGpuMode === "webgpu",
+        astroSplatCtrl: astroSplatStageController,
+        voronoiCanvas: voronoiOverlayCanvas,
+        voronoiOpacity: getActiveVoronoiOpacity(),
+        includeVoronoi: currentRenderMode !== "clipmap",
+      });
+      const dataUrl = capCanvas.toDataURL("image/png");
       const uWin = viewer?.uniforms?.uWin?.value;
       const fieldRange =
         uWin && Number.isFinite(uWin.x) && Number.isFinite(uWin.y) && uWin.y > uWin.x
@@ -9209,6 +9327,7 @@ function disposeStage() {
   svoZoomSeq++;
   svoZoomAbort?.abort();
   try {
+    getWebGpuControllerHook = null;
     disposeWebGpuHook?.();
   } catch {
     // ignore WebGPU disposal error during navigation
@@ -9224,7 +9343,189 @@ function disposeStage() {
 window.addEventListener("pagehide", disposeStage);
 window.addEventListener("beforeunload", disposeStage);
 
-app.loadHostedCatalog().finally(() => {
+function isPreferLocalPacksEnabled() {
+  const param = qs.get("prefer_local");
+  if (param === "0" || param === "false") return false;
+  if (param === "1" || param === "true") return true;
+  try {
+    const raw = localStorage.getItem("cgs.offline.preferLocalPacks");
+    if (raw !== null && raw !== "") {
+      const norm = String(raw).trim().toLowerCase();
+      if (norm === "false" || norm === "0" || norm === "off") return false;
+      if (norm === "true" || norm === "1" || norm === "on") return true;
+    }
+  } catch {
+    // Fall back to offline-first default
+  }
+  return true;
+}
+
+function buildPackfileCandidateIds() {
+  const out = [];
+  const push = (val) => {
+    const t = typeof val === "string" ? val.trim() : "";
+    if (t && !out.includes(t)) out.push(t);
+  };
+  const objId = qs.get("object_id") || "";
+  const rawId = qs.get("raw_id") || "";
+  const suite = (qs.get("suite") || "").trim();
+  const stripped = objId.replace(/^(ism|cgm|icm|igm)-/i, "");
+  push(objId);
+  push(rawId);
+  const snaps = [];
+  for (const cand of [rawId, stripped, objId]) {
+    const t = (cand || "").trim();
+    if (t && !snaps.includes(t)) snaps.push(t);
+  }
+  if (suite) {
+    for (const s of snaps) {
+      push(`${suite}/${s}`);
+      push(`${suite}:${s}`);
+      push(`${suite}_${s}`);
+    }
+  }
+  if (objId.includes("/")) {
+    const idx = objId.indexOf("/");
+    const sim = objId.slice(0, idx), snap = objId.slice(idx + 1);
+    push(`${sim}:${snap}`);
+    push(`${sim}_${snap}`);
+  } else if (objId.includes(":")) {
+    const idx = objId.indexOf(":");
+    const sim = objId.slice(0, idx), snap = objId.slice(idx + 1);
+    push(`${sim}/${snap}`);
+    push(`${sim}_${snap}`);
+  }
+  return out;
+}
+
+async function discoverLocalPackfileForObject() {
+  if (mode !== "hosted" || !isPreferLocalPacksEnabled()) return null;
+  const candidateIds = buildPackfileCandidateIds();
+  if (!candidateIds.length) return null;
+  const objPriority = new Map();
+  candidateIds.forEach((id, i) => objPriority.set(id, i));
+  const collectEntries = (statusPayload, out) => {
+    if (!statusPayload?.offline_ready || !Array.isArray(statusPayload.files)) return [];
+    const truncated = [];
+    for (const file of statusPayload.files) {
+      if (!file || file.valid === false) continue;
+      if (Array.isArray(file.entries)) {
+        for (const e of file.entries) {
+          const prio = objPriority.get(e.object_id);
+          if (prio !== undefined) {
+            out.push({ ...e, pack: file.filename, objPriority: prio });
+          }
+        }
+      }
+      if (file.entries_truncated === true || (typeof file.entry_count === "number" && file.entry_count > (Array.isArray(file.entries) ? file.entries.length : 0))) {
+        truncated.push(file);
+      }
+    }
+    return truncated;
+  };
+  const ac = new AbortController();
+  const timer = setTimeout(() => ac.abort(), 1500);
+  try {
+    const res = await fetch("/api/packfile/status", { signal: ac.signal, credentials: "same-origin" });
+    if (!res.ok) return null;
+    const status = await res.json();
+    const matched = [];
+    const truncated = collectEntries(status, matched);
+    if (!matched.length && truncated.length > 0) {
+      const filtered = await Promise.all(
+        candidateIds.map(async (cid) => {
+          try {
+            const r = await fetch(`/api/packfile/status?object_id=${encodeURIComponent(cid)}`, { signal: ac.signal, credentials: "same-origin" });
+            return r.ok ? await r.json() : null;
+          } catch {
+            return null;
+          }
+        }),
+      );
+      for (const p of filtered) collectEntries(p, matched);
+    }
+    return matched.length ? { entries: matched } : null;
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+function buildPackfileFallbackManifest(packSource) {
+  const halfBox = Math.max(1, Number(qs.get("box_size") || 400) * 0.5 || 200);
+  const levels = {};
+  const gasLevels = [];
+  const fields = {};
+  const FIELD_BOUNDS = {
+    nH: [-6.0, 0.5], density: [-6.0, 0.5], T: [3.5, 8.2], Z: [-3.0, 0.5],
+    HI: [-9.0, -1.5], MgII: [-12.0, -6.0], CIV: [-11.5, -6.5], OVI: [-11.0, -6.2],
+    NeVIII: [-11.8, -7.0], OVII: [-10.5, -5.8], OVIII: [-10.8, -6.0],
+  };
+  for (const e of packSource.entries) {
+    if (!Array.isArray(e.dims) || e.dims.length !== 3 || e.dims[0] !== e.dims[1] || e.dims[1] !== e.dims[2]) continue;
+    const lvlIdx = Number(e.level) || 0;
+    if (lvlIdx < 0 || lvlIdx > 4) continue;
+    const lk = `L${lvlIdx}`;
+    const n = e.dims[0];
+    const half_kpc = halfBox / Math.pow(4, lvlIdx);
+    if (!levels[lk]) {
+      levels[lk] = { half_kpc, n, voxel_kpc: (2 * half_kpc) / n, r_mask_kpc: lvlIdx === 0 ? half_kpc : null };
+      gasLevels.push(lk);
+    }
+    const fk = e.field === "density" ? "nH" : e.field;
+    if (fk === "stars" || fk === "gri" || fk === "rgba") continue;
+    const [vmin, vmax] = FIELD_BOUNDS[fk] || [-6.0, 0.5];
+    if (!fields[fk]) {
+      fields[fk] = { label: fk, units: "", kind: fk === "T" || fk === "Z" ? "mass_weighted" : "density", encoding: "log10-u8", vmin, vmax, cmap: "inferno", proj: { kind: "column", vmin: vmin - 1, vmax: vmax + 1 }, vol_window: [vmin, vmax], cubes: {} };
+    }
+    fields[fk].cubes[lk] = { vmin, vmax, raw_bytes: n * n * n, gz: { path: `gas/${lk}/${fk}.u8.gz` } };
+  }
+  gasLevels.sort();
+  if (!gasLevels.length || !Object.keys(fields).length) return null;
+  return {
+    schema: "tng50-viz/2",
+    created: new Date().toISOString(),
+    generator: { name: "cgspack1-local" },
+    galaxy: {
+      subhalo_id: app.config.galaxy.subhalo_id,
+      TNG_H: 0.6774,
+      R200c_kpc: app.config.galaxy.R200c_kpc,
+      center_kpc: [0, 0, 0],
+      Lhat: app.config.galaxy.Lhat,
+      xhat: app.config.galaxy.xhat,
+      yhat: app.config.galaxy.yhat,
+    },
+    frame: { name: "box", rows: [[1, 0, 0], [0, 1, 0], [0, 0, 1]] },
+    order: "x-fastest",
+    kernel: { name: "cgspack" },
+    encoding: { type: "log10-u8", empty: 0, q_min: 1, q_max: 255 },
+    formats: { gz: { ext: ".u8.gz" } },
+    levels,
+    gas: { levels: gasLevels, fields },
+    stars: { levels: [], bands: ["i", "r", "g"], display: { Q: 8, mu0: 21.5, balance: [1, 1, 1] }, cubes: {} },
+  };
+}
+
+Promise.allSettled([app.loadHostedCatalog(), discoverLocalPackfileForObject()]).then(async ([, packResult]) => {
+  if (cancelled) return;
+  const packSource = packResult.status === "fulfilled" ? packResult.value : null;
+  if (packSource) {
+    globalThis.__CGS_PACKFILE_SOURCE__ = packSource;
+  } else {
+    delete globalThis.__CGS_PACKFILE_SOURCE__;
+  }
+  let fallbackManifest = null;
+  if (packSource && mode === "hosted" && app.config.viz?.manifest_url) {
+    try {
+      const probeAc = new AbortController();
+      const probeTimer = setTimeout(() => probeAc.abort(), 3000);
+      const r = await fetch(app.config.viz.manifest_url, { signal: probeAc.signal }).finally(() => clearTimeout(probeTimer));
+      if (!r.ok) fallbackManifest = buildPackfileFallbackManifest(packSource);
+    } catch {
+      fallbackManifest = buildPackfileFallbackManifest(packSource);
+    }
+  }
   if (cancelled) return;
   const isEmbeddedStudio = Boolean(window.parent && window.parent !== window);
   if (isEmbeddedStudio) {
@@ -9233,6 +9534,7 @@ app.loadHostedCatalog().finally(() => {
   mount(root, app, {
     controls,
     viz: app.config.viz,
+    ...(fallbackManifest ? { manifest: fallbackManifest } : {}),
     species: qs.get("species") || "nH",
     suppressLodHud: isEmbeddedStudio,
   }).then((v) => {
@@ -9256,6 +9558,12 @@ app.loadHostedCatalog().finally(() => {
       v.select?.(app.selectedId);
     }
     window.__unified3dViewer = v;
+    const glCanvas = root?.querySelector?.("canvas");
+    if (glCanvas) {
+      glCanvas.setAttribute("role", "img");
+      glCanvas.setAttribute("aria-label", "3D astrophysical galaxy volume and sightline WebGL canvas");
+      glCanvas.setAttribute("aria-describedby", "v3d-canvas-summary");
+    }
     captureHomeCameraPose(v);
     attachRayPicker();
     bindViewerObservers();
@@ -9284,6 +9592,11 @@ app.loadHostedCatalog().finally(() => {
       scheduleSuperresRender(0);
     }
     attachCanvasRoiSelector(v);
+    v.controls?.addEventListener?.("end", () => {
+      syncPerspectiveNearPlane(v.camera, v.controls.target);
+      emitCameraPoseChanged(v);
+    });
+    emitCameraPoseChanged(v);
     if (v.hooks) {
       v.hooks.onDraw = (renderMs) => {
         recordTelemetryFrame(renderMs);
@@ -9309,6 +9622,7 @@ app.loadHostedCatalog().finally(() => {
         scheduleWebGpuRenderHook?.();
         astroSplatStageController.scheduleRender();
         postToParent({ type: "cgs:projection-changed", mode: info.mode, fov: info.fov });
+        emitCameraPoseChanged(v);
       };
       v.hooks.onColorbarAutoRangeChanged = (info) => {
         if (voronoiInspectorAvailable && currentRenderMode !== "clipmap" && superresLastFrame) {
@@ -9587,6 +9901,8 @@ window.addEventListener("message", (ev) => {
       applyCameraPreset("reset", { silent: true });
     } else if (typeof msg.bookmark === "string" && msg.bookmark) {
       applyCameraPreset(msg.bookmark, { silent: true });
+    } else {
+      emitCameraPoseChanged(viewer);
     }
   } else if (msg.type === "cgs:postfx" || msg.type === "cgs-unified3d-postfx") {
     viewer?.setPostFx?.(msg);
@@ -9612,7 +9928,10 @@ window.addEventListener("message", (ev) => {
     }
     if (Number.isFinite(Number(msg.fov))) viewer?.setFov?.(Number(msg.fov));
   } else if (msg.type === "cgs:set-fov") {
-    if (Number.isFinite(Number(msg.fov))) viewer?.setFov?.(Number(msg.fov));
+    if (Number.isFinite(Number(msg.fov))) {
+      viewer?.setFov?.(Number(msg.fov));
+      emitCameraPoseChanged(viewer);
+    }
   } else if (msg.type === "cgs:colorbar-autorange") {
     viewer?.setColorbarAutoRange?.({
       auto: msg.auto,
@@ -9734,14 +10053,23 @@ window.addEventListener("message", (ev) => {
       telemetryTracker.notifyUnpaused();
     }
   } else if (msg.type === "cgs-export-png") {
-    const canvas = viewer?.canvas;
-    if (canvas) {
+    const canvas = viewer?.canvas || stageEl?.querySelector("canvas") || null;
+    if (canvas && canvas.width > 0 && canvas.height > 0) {
       try {
-        viewer.drawNow?.();
-        const exportSrc =
-          typeof viewer.compositePostFxToCanvas === "function"
+        viewer?.drawNow?.();
+        const baked =
+          typeof viewer?.compositePostFxToCanvas === "function"
             ? viewer.compositePostFxToCanvas(canvas)
             : canvas;
+        const exportSrc = compositeStageOverlays(baked, {
+          stageEl,
+          webgpuCtrl: getWebGpuControllerHook?.(),
+          webgpuActive: activeGpuMode === "webgpu",
+          astroSplatCtrl: astroSplatStageController,
+          voronoiCanvas: voronoiOverlayCanvas,
+          voronoiOpacity: getActiveVoronoiOpacity(),
+          includeVoronoi: currentRenderMode !== "clipmap",
+        });
         const a = document.createElement("a");
         a.href = exportSrc.toDataURL("image/png");
         a.download = `halosight-3d-${Date.now()}.png`;
@@ -9857,7 +10185,7 @@ window.addEventListener("message", (ev) => {
     const params = msg.params || {};
     const keys = [
       "mode", "viz_base", "manifest_url", "catalog_url", "galaxy_name",
-      "n", "object_id", "scale", "suite", "box_size", "r200c", "redshift", "species"
+      "n", "object_id", "raw_id", "prefer_local", "scale", "suite", "box_size", "r200c", "redshift", "mstar", "m200c", "species"
     ];
     for (const k of keys) {
       if (params[k] !== undefined && params[k] !== null && String(params[k]).length > 0) {
@@ -10219,6 +10547,7 @@ var webgpuUsable = false;
     astroSplatStageController.scheduleRender();
   };
   applyAdaptiveQualityWebGpuHook = (q) => webgpuCtrl.setAdaptiveQuality(q);
+  getWebGpuControllerHook = () => webgpuCtrl;
   if (adaptiveQualityReceived) {
     webgpuCtrl.setAdaptiveQuality(adaptiveQualityState);
   }

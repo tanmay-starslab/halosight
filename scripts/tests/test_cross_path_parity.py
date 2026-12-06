@@ -166,8 +166,10 @@ def test_swift_smoothed_element_mass_fractions_populated(tmp_path: Path) -> None
         elems = np.tile(np.array([0.74, 0.24, 0.0021, 0.0007, 0.0052, 0.0011, 0.0006, 0.00065, 0.0013]), (3, 1))
         p0.create_dataset("SmoothedElementMassFractions", data=elems)
 
-    _meta, arrays, _stars, _stats = bridge.load_parttype0_multifile(str(p))
+    _meta, arrays, _stars, stats = bridge.load_parttype0_multifile(str(p))
     assert "elem_c_frac" in arrays
+    np.testing.assert_allclose(arrays["z_zsun"], 1.0, rtol=1e-6)
+    assert not any("Metallicity not found" in w for w in stats["unit_warnings"])
     np.testing.assert_allclose(arrays["elem_c_frac"], 0.0021, rtol=1e-6)
     np.testing.assert_allclose(arrays["elem_o_frac"], 0.0052, rtol=1e-6)
     np.testing.assert_allclose(arrays["elem_fe_frac"], 0.0013, rtol=1e-6)
@@ -217,6 +219,75 @@ def test_multishard_header_only_shard0_inspect_and_primary_only_cli(tmp_path: Pa
     prim = json.loads(proc.stdout)
     assert prim["shard_count"] == 1
     assert prim["gas_fields"] == []
+
+
+def test_gadget4_parameters_cosmology_and_cgs1_flag_cosmology_trailer(tmp_path: Path) -> None:
+    """Gadget-4 /Parameters Omega0/OmegaLambda must reach stats and CGS1_FLAG_COSMOLOGY trailer."""
+    import io
+    import struct
+
+    p = tmp_path / "gadget4_cosmo.hdf5"
+    with h5py.File(p, "w") as f:
+        hdr = f.create_group("Header")
+        hdr.attrs["Redshift"] = 0.5
+        hdr.attrs["Time"] = 1.0 / 1.5
+        hdr.attrs["BoxSize"] = 25000.0
+        hdr.attrs["NumFilesPerSnapshot"] = 1
+        hdr.attrs["NumPart_ThisFile"] = np.array([3, 0, 0, 0, 0, 0], dtype=np.int64)
+        hdr.attrs["NumPart_Total"] = np.array([3, 0, 0, 0, 0, 0], dtype=np.int64)
+        params = f.create_group("Parameters")
+        params.attrs["HubbleParam"] = 0.702
+        params.attrs["Omega0"] = 0.272
+        params.attrs["OmegaLambda"] = 0.728
+        params.attrs["ComovingIntegrationOn"] = 1
+        params.attrs["UnitLength_in_cm"] = 3.0856775814913673e21
+        params.attrs["UnitMass_in_g"] = 1.988409870698051e43
+        params.attrs["UnitVelocity_in_cm_per_s"] = 1.0e5
+        p0 = f.create_group("PartType0")
+        p0.create_dataset("Coordinates", data=np.array([[10.0, 10.0, 10.0], [11.0, 10.0, 10.0], [10.0, 11.0, 10.0]]))
+        p0.create_dataset("Velocities", data=np.zeros((3, 3)))
+        p0.create_dataset("Density", data=np.full(3, 1.0e-5))
+        p0.create_dataset("InternalEnergy", data=np.full(3, 1.0e3))
+        p0.create_dataset("Masses", data=np.full(3, 1.0e-4))
+        p0.create_dataset("SmoothingLength", data=np.full(3, 1.0))
+
+    meta, arrays, stars, stats = bridge.load_parttype0_multifile(str(p))
+    assert stats["comoving"] is True
+    assert stats["hubble"] == pytest.approx(0.702)
+    assert stats["omega_m"] == pytest.approx(0.272)
+    assert stats["omega_lambda"] == pytest.approx(0.728)
+    assert meta["cosmology"] == pytest.approx((70.2, 0.272, 0.728))
+
+    buf = io.BytesIO()
+    bridge.write_cgs1(buf, meta, arrays, stars)
+    raw = buf.getvalue()
+    magic, version, num_cells, _z, _box, _cx, _cy, _cz, _rvir, _code, flags = struct.unpack_from(
+        "<4sIQddddddII", raw, 0
+    )
+    assert magic == b"CGS1"
+    assert version == 4
+    assert num_cells == 3
+    assert flags & bridge.CGS1_FLAG_COSMOLOGY
+    assert flags & bridge.CGS1_FLAG_VSYS
+    assert flags & bridge.CGS1_FLAG_FILE_BASIS
+    # Trailing layout: cosmology (<3d, 24B) + vsys (<3d, 24B) + file_to_local_basis (<9d, 72B) = 120B
+    h0_c, om_c, ol_c = struct.unpack_from("<3d", raw, len(raw) - 120)
+    assert (h0_c, om_c, ol_c) == pytest.approx((70.2, 0.272, 0.728))
+
+    # Invalid/NaN Omega0/OmegaLambda must return None instead of fabricating 0.3/0.7
+    p_bad = tmp_path / "bad_omega.hdf5"
+    with h5py.File(p_bad, "w") as f:
+        hdr = f.create_group("Header")
+        hdr.attrs["Redshift"] = 0.0
+        hdr.attrs["Time"] = 1.0
+        hdr.attrs["HubbleParam"] = 0.7
+        hdr.attrs["Omega0"] = float("nan")
+        hdr.attrs["OmegaLambda"] = "not-a-number"
+        hdr.attrs["BoxSize"] = 1000.0
+    with h5py.File(p_bad, "r") as rf:
+        _z, _a, _h, _box, om, ol = bridge._extract_cosmology_and_box(rf, "GADGET4")
+        assert om is None
+        assert ol is None
 
 
 def test_multishard_fire2_star_fields_in_later_shard_discovered(tmp_path: Path) -> None:

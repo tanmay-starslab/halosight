@@ -468,7 +468,7 @@ export class SubstructureLabModal {
               <span class="sub-panel-readout mono" data-slot="shmf-readout">Aquarius / ELVIS / TNG50</span>
             </div>
             <div class="sub-canvas-wrap">
-              <canvas class="sub-canvas" data-slot="shmf-canvas"></canvas>
+              <canvas role="img" class="sub-canvas" data-slot="shmf-canvas" aria-label="Substructure Lab shmf plot"></canvas>
             </div>
           </section>
 
@@ -485,7 +485,7 @@ export class SubstructureLabModal {
               <span class="sub-tbtf-badge mono" data-slot="tbtf-badge">Failures: --</span>
             </div>
             <div class="sub-canvas-wrap">
-              <canvas class="sub-canvas" data-slot="tbtf-canvas"></canvas>
+              <canvas role="img" class="sub-canvas" data-slot="tbtf-canvas" aria-label="Substructure Lab tbtf plot"></canvas>
             </div>
           </section>
 
@@ -503,7 +503,7 @@ export class SubstructureLabModal {
               <span class="sub-panel-readout mono" data-slot="plane-readout">Drag to rotate 3D plane</span>
             </div>
             <div class="sub-canvas-wrap">
-              <canvas class="sub-canvas sub-canvas-grab" data-slot="plane-canvas"></canvas>
+              <canvas role="img" class="sub-canvas sub-canvas-grab" data-slot="plane-canvas" aria-label="Substructure Lab plane plot"></canvas>
             </div>
           </section>
 
@@ -520,7 +520,7 @@ export class SubstructureLabModal {
               <span class="sub-panel-readout mono" data-slot="radial-readout">Disk stripping &amp; quenching</span>
             </div>
             <div class="sub-canvas-wrap" data-slot="radial-canvas-wrap">
-              <canvas class="sub-canvas" data-slot="radial-canvas"></canvas>
+              <canvas role="img" class="sub-canvas" data-slot="radial-canvas" aria-label="Substructure Lab radial profile plot"></canvas>
             </div>
             <div class="sub-table-scroll" data-slot="sat-table-wrap" hidden>
               <table class="sub-sat-table">
@@ -737,6 +737,9 @@ export class SubstructureLabModal {
 
   close(opts: { silent?: boolean } = {}): void {
     this._focusTrap?.deactivate({ restoreFocus: !opts?.silent });
+    this.reqSeq += 1;
+    this.abortCtrl?.abort();
+    this.abortCtrl = null;
     if (!this.openState) return;
     this.openState = false;
     this.el.classList.remove('open');
@@ -842,7 +845,8 @@ export class SubstructureLabModal {
 
   private async fetchAnalysis(): Promise<void> {
     this.abortCtrl?.abort();
-    this.abortCtrl = new AbortController();
+    const ctrl = new AbortController();
+    this.abortCtrl = ctrl;
     const seq = ++this.reqSeq;
     this.statusEl.textContent = 'Running Rayon MC…';
 
@@ -850,27 +854,31 @@ export class SubstructureLabModal {
       const resp = await fetch(`${API_BASE}/api/substructure/analyze`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        signal: this.abortCtrl.signal,
+        signal: ctrl.signal,
         body: JSON.stringify({
           preset: this.preset,
           physics_mode: this.physicsMode,
           n_mc: 1000,
         }),
       });
+      if (seq !== this.reqSeq || !this.openState || ctrl.signal.aborted) return;
       if (!resp.ok) {
         const text = await resp.text();
         throw new Error(`HTTP ${resp.status}: ${text}`);
       }
       const payload = (await resp.json()) as SubstructureAnalyzeResponse;
-      if (seq !== this.reqSeq) return;
+      if (seq !== this.reqSeq || !this.openState || ctrl.signal.aborted) return;
       this.data = payload;
       this.statusEl.textContent = `${payload.elapsed_ms.toFixed(1)} ms | N=${payload.shmf.n_total_subhalos}`;
       this.renderKpis();
       this.renderSatelliteTable();
       this.syncRadialOrTable();
-      requestAnimationFrame(() => this.redrawAll());
+      requestAnimationFrame(() => {
+        if (this.openState) this.redrawAll();
+      });
     } catch (err) {
-      if ((err as Error)?.name === 'AbortError') return;
+      if (ctrl.signal.aborted || (err as Error)?.name === 'AbortError') return;
+      if (seq !== this.reqSeq || !this.openState) return;
       const msg = err instanceof Error ? err.message : String(err);
       this.statusEl.textContent = 'Error';
       this.opts.onNotify?.('Substructure Lab error', msg);

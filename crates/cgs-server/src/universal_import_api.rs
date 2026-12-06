@@ -26,7 +26,7 @@ use cgs_core::universal_import::{
     import_formats_catalog, inspect_parsed_dataset, is_default_native_mapping,
     is_native_snapshot_path, load_demo_raw_dataset, load_native_snapshot_direct,
     parse_dataset_bytes, parse_dataset_path_with_options, resolve_units_for_mapping,
-    suggest_schema_mapping, ImportDiagnostics, ParsedRawDataset, SchemaMapping,
+    suggest_schema_mapping, DatasetFormat, ImportDiagnostics, ParsedRawDataset, SchemaMapping,
     UnitConversionSpec, UniversalImportError,
 };
 use serde::{Deserialize, Serialize};
@@ -93,6 +93,103 @@ fn is_extensionless_enzo_param_name(path: &Path) -> bool {
         && (bytes[0].eq_ignore_ascii_case(&b'R') || bytes[0].eq_ignore_ascii_case(&b'D'))
         && bytes[1].eq_ignore_ascii_case(&b'D')
         && bytes[2..].iter().all(u8::is_ascii_digit)
+}
+
+fn is_supported_amryt_snapshot_dir(dir: &Path) -> bool {
+    if cgs_core::io::multifile::detect_amr_output(dir).is_some() {
+        return true;
+    }
+    if dir.join("Header").is_file() && dir.join("Level_0").is_dir() {
+        return true;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let ep = entry.path();
+        if !ep.is_file() {
+            continue;
+        }
+        let ext = ep.extension().and_then(|s| s.to_str()).unwrap_or("");
+        if ext.eq_ignore_ascii_case("athdf") {
+            return true;
+        }
+        if cgs_core::universal_import::is_numeric_shard_extension(ext)
+            && cgs_core::universal_import::is_gadget2_binary_file(&ep)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn verify_dir_tree_within_roots(
+    root: &Path,
+    allowed_roots: &[PathBuf],
+) -> Result<(), UniversalImportError> {
+    const MAX_ENTRIES: usize = 4096;
+    let mut visited = 0usize;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let entries = std::fs::read_dir(&dir).map_err(|e| {
+            UniversalImportError::InvalidFormat(format!(
+                "Cannot inspect snapshot directory '{}': {e}",
+                sanitized_file_label(&dir)
+            ))
+        })?;
+        for entry in entries.flatten() {
+            visited += 1;
+            if visited > MAX_ENTRIES {
+                return Ok(());
+            }
+            let ep = entry.path();
+            let canon = std::fs::canonicalize(&ep).map_err(|e| {
+                UniversalImportError::InvalidFormat(format!(
+                    "Cannot access snapshot entry '{}': {e}",
+                    sanitized_file_label(&ep)
+                ))
+            })?;
+            if !crate::security::is_within_allowed_roots(&canon, allowed_roots) {
+                return Err(UniversalImportError::InvalidFormat(format!(
+                    "Snapshot entry '{}' is outside allowed data roots",
+                    sanitized_file_label(&ep)
+                )));
+            }
+            if canon.is_dir() {
+                stack.push(canon);
+            }
+        }
+    }
+    Ok(())
+}
+
+fn verify_numeric_siblings_within_roots(
+    canonical: &Path,
+    allowed_roots: &[PathBuf],
+) -> Result<(), UniversalImportError> {
+    let Some(parent) = canonical.parent() else {
+        return Ok(());
+    };
+    let Some(stem) = canonical.file_stem().and_then(|s| s.to_str()) else {
+        return Ok(());
+    };
+    let prefix = format!("{stem}.");
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return Ok(());
+    };
+    for entry in entries.flatten() {
+        let ep = entry.path();
+        let Some(name) = ep.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        let Some(suffix) = name.strip_prefix(&prefix) else {
+            continue;
+        };
+        if cgs_core::universal_import::is_numeric_shard_extension(suffix) {
+            validate_confined_regular_file(&ep, "Snapshot shard", allowed_roots)?;
+        }
+    }
+    Ok(())
 }
 
 fn validate_confined_regular_file(
@@ -281,8 +378,9 @@ pub(crate) fn validate_import_path_with_roots(
         ))
     })?;
     if meta.is_dir() {
-        // Accept multi-file HDF5 shard directories (e.g. `snapdir_099/`) or native Enzo/RAMSES AMR
-        // directories only when every resolved file is a regular file confined within `allowed_roots`.
+        // Accept multi-file HDF5 shard directories (`snapdir_099/`) or supported AmrYt snapshot
+        // directories (multi-file Gadget binaries, AMReX, RAMSES `output_00080/`, Enzo `DD0046/`)
+        // only when every resolved shard/entry is confined within `allowed_roots`.
         let shard_set = cgs_core::io::resolve_snapshot_shards(&canonical).map_err(|_| {
             UniversalImportError::InvalidFormat(format!(
                 "Import path '{}' must be a regular file or valid multi-file snapshot directory",
@@ -298,11 +396,17 @@ pub(crate) fn validate_import_path_with_roots(
         if shard_set.format == cgs_core::io::FileFormat::AmrYt {
             if let Some(amr_file) = cgs_core::io::detect_amr_output(&canonical) {
                 validate_confined_amr_output(&amr_file, Some(&canonical), allowed_roots)?;
+                crate::security::confine_amr_targets(&canonical, allowed_roots)
+                    .map_err(UniversalImportError::InvalidFormat)?;
+                return Ok(canonical);
+            }
+            if is_supported_amryt_snapshot_dir(&canonical) {
+                verify_dir_tree_within_roots(&canonical, allowed_roots)?;
                 return Ok(canonical);
             }
         }
         return Err(UniversalImportError::InvalidFormat(format!(
-            "Import directory '{}' must contain HDF5 snapshot shards or a supported AMR output",
+            "Import directory '{}' must contain HDF5 snapshot shards or a supported AMR/multi-file snapshot",
             sanitized_file_label(&canonical)
         )));
     }
@@ -315,11 +419,16 @@ pub(crate) fn validate_import_path_with_roots(
 
     let native_enzo_param = cgs_core::io::detect_enzo_param_file(&canonical);
     let ext = canonical.extension().and_then(|s| s.to_str()).unwrap_or("");
-    if !ALLOWED_IMPORT_EXTS
+    let is_ext_allowed = ALLOWED_IMPORT_EXTS
         .iter()
-        .any(|allowed| ext.eq_ignore_ascii_case(allowed))
+        .any(|allowed| ext.eq_ignore_ascii_case(allowed));
+    let is_gadget_bin = (ext.is_empty()
+        || cgs_core::universal_import::is_numeric_shard_extension(ext))
+        && cgs_core::universal_import::is_gadget2_binary_file(&canonical);
+    if !is_ext_allowed
         && !is_extensionless_enzo_param_name(&canonical)
         && native_enzo_param.is_none()
+        && !is_gadget_bin
     {
         let ext_desc = if ext.is_empty() {
             "(none)".to_string()
@@ -331,15 +440,28 @@ pub(crate) fn validate_import_path_with_roots(
             sanitized_file_label(&canonical)
         )));
     }
+    if is_gadget_bin && cgs_core::universal_import::is_numeric_shard_extension(ext) {
+        verify_numeric_siblings_within_roots(&canonical, allowed_roots)?;
+    }
 
     if let Some(amr_file) = native_enzo_param {
         validate_confined_amr_output(&amr_file, None, allowed_roots)?;
     }
 
     // Streamed native snapshots (`.hdf5`, `.h5`, `.athdf`, `.cgs-snap`, `.npz`, CGS1 `.bin`,
-    // and native Enzo parameter / `.hierarchy` files) are read with bounded `max_cells` subvolume
-    // filtering rather than `fs::read` into RAM.
-    if !is_native_snapshot_path(&canonical) && meta.len() > MAX_IMPORT_FILE_BYTES {
+    // native RAMSES `info_<digits>.txt`, and native Enzo parameter / `.hierarchy` files) are read
+    // with bounded `max_cells` subvolume filtering rather than `fs::read` into RAM.
+    let is_native = is_native_snapshot_path(&canonical);
+    if is_native
+        && canonical
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("txt"))
+    {
+        crate::security::confine_amr_targets(&canonical, allowed_roots)
+            .map_err(UniversalImportError::InvalidFormat)?;
+    }
+    if !is_native && meta.len() > MAX_IMPORT_FILE_BYTES {
         return Err(UniversalImportError::InvalidFormat(format!(
             "Import file '{}' exceeds maximum allowed size ({MAX_IMPORT_FILE_BYTES} bytes)",
             sanitized_file_label(&canonical)
@@ -630,7 +752,33 @@ fn load_blocking(
         && req.content_base64.as_deref().map(str::trim).is_none_or(str::is_empty)
         && req.content_text.as_deref().map(str::trim).is_none_or(str::is_empty);
 
-    let (mut snapshot, diagnostics, source) = if is_direct_path_only {
+    let finalize_raw_load =
+        |raw: ParsedRawDataset,
+         source: String,
+         mapping_opt: Option<SchemaMapping>,
+         units_opt: Option<&UnitConversionSpec>,
+         dataset_name_opt: Option<&str>|
+         -> Result<(GasSnapshot, ImportDiagnostics, String, bool), UniversalImportError> {
+            let mapping = mapping_opt.unwrap_or_else(|| {
+                let col_names: Vec<String> = raw.columns.keys().cloned().collect();
+                suggest_schema_mapping(&col_names)
+            });
+            check_required_mapping_for_load(&raw, &mapping)?;
+            let units = resolve_units_for_mapping(&raw, &mapping, units_opt);
+            let (snap, mut diag) =
+                convert_to_gas_snapshot(&raw, &mapping, &units, dataset_name_opt)?;
+            diag.warnings
+                .extend(ignored_units_override_warning(&raw, units_opt));
+            // Tabular catalogs (ECSV, CSV/TSV/IPAC) supply explicit physical/catalog
+            // temperatures and must not be overwritten by AREPO sub-grid eEOS clamping.
+            let apply_eeos = !matches!(
+                raw.detection.format,
+                DatasetFormat::AstropyEcsv | DatasetFormat::TabularCsvTsv | DatasetFormat::Unknown
+            );
+            Ok((snap, diag, source, apply_eeos))
+        };
+
+    let (mut snapshot, diagnostics, source, apply_eeos) = if is_direct_path_only {
         if let Some(p) = req.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             let allowed_roots = crate::security::allowed_data_roots(None, true);
             let canonical = validate_import_path_with_roots(p, &allowed_roots)?;
@@ -659,7 +807,7 @@ fn load_blocking(
                         );
                     }
                 }
-                (snap, diag, sanitized_file_label(&canonical))
+                (snap, diag, sanitized_file_label(&canonical), true)
             } else {
                 let (raw, source) = resolve_raw_dataset_with_roots(
                     None,
@@ -670,17 +818,13 @@ fn load_blocking(
                     req.max_cells,
                     &allowed_roots,
                 )?;
-                let mapping = req.mapping.unwrap_or_else(|| {
-                    let col_names: Vec<String> = raw.columns.keys().cloned().collect();
-                    suggest_schema_mapping(&col_names)
-                });
-                check_required_mapping_for_load(&raw, &mapping)?;
-                let units = resolve_units_for_mapping(&raw, &mapping, req.units.as_ref());
-                let (snap, mut diag) =
-                    convert_to_gas_snapshot(&raw, &mapping, &units, req.dataset_name.as_deref())?;
-                diag.warnings
-                    .extend(ignored_units_override_warning(&raw, req.units.as_ref()));
-                (snap, diag, source)
+                finalize_raw_load(
+                    raw,
+                    source,
+                    req.mapping,
+                    req.units.as_ref(),
+                    req.dataset_name.as_deref(),
+                )?
             }
         } else {
             return Err(UniversalImportError::InvalidFormat(
@@ -696,19 +840,17 @@ fn load_blocking(
             req.content_base64.as_deref(),
             req.max_cells,
         )?;
-        let mapping = req.mapping.unwrap_or_else(|| {
-            let col_names: Vec<String> = raw.columns.keys().cloned().collect();
-            suggest_schema_mapping(&col_names)
-        });
-        check_required_mapping_for_load(&raw, &mapping)?;
-        let units = resolve_units_for_mapping(&raw, &mapping, req.units.as_ref());
-        let (snap, mut diag) =
-            convert_to_gas_snapshot(&raw, &mapping, &units, req.dataset_name.as_deref())?;
-        diag.warnings
-            .extend(ignored_units_override_warning(&raw, req.units.as_ref()));
-        (snap, diag, source)
+        finalize_raw_load(
+            raw,
+            source,
+            req.mapping,
+            req.units.as_ref(),
+            req.dataset_name.as_deref(),
+        )?
     };
-    apply_eeos_unless_grid_code(&mut snapshot);
+    if apply_eeos {
+        apply_eeos_unless_grid_code(&mut snapshot);
+    }
 
     bail_if_cancelled(cancelled)?;
     let index = cgs_core::raycast::SpatialIndex::build(&snapshot);
@@ -1362,6 +1504,23 @@ mod tests {
         assert!(super::decode_base64_payload("aGk*").is_err());
     }
 
+    fn encode_test_base64(bytes: &[u8]) -> String {
+        const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+            let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
+            for k in 0..4 {
+                if k <= chunk.len() {
+                    out.push(T[((n >> (18 - 6 * k)) & 63) as usize] as char);
+                } else {
+                    out.push('=');
+                }
+            }
+        }
+        out
+    }
+
     #[tokio::test]
     async fn test_base64_upload_inspect_and_load_and_required_mapping() {
         let state = AppState::new(
@@ -1370,22 +1529,7 @@ mod tests {
         );
         let app = build_router(state.clone());
         let csv = "x,y,z,n_H,T_K\n1,2,3,0.01,15000\n4,5,6,0.02,450000\n";
-        let b64 = {
-            const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-            let mut out = String::new();
-            for chunk in csv.as_bytes().chunks(3) {
-                let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
-                let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
-                for k in 0..4 {
-                    if k <= chunk.len() {
-                        out.push(T[((n >> (18 - 6 * k)) & 63) as usize] as char);
-                    } else {
-                        out.push('=');
-                    }
-                }
-            }
-            out
-        };
+        let b64 = encode_test_base64(csv.as_bytes());
         let (st, json) = post_json(
             &app,
             "/api/import/inspect",
@@ -1686,6 +1830,95 @@ mod tests {
         let _ = std::fs::remove_dir_all(&base);
     }
 
+    #[test]
+    fn test_validate_import_path_accepts_gadget_binary_shards_dir_and_extensionless() {
+        let base = std::env::temp_dir().join(format!("cgs-r22-gadget-bin-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let allowed = base.join("allowed");
+        let outside = base.join("outside");
+        let multi_dir = allowed.join("gadget_multi");
+        let empty_dir = allowed.join("not_a_snapshot_dir");
+        std::fs::create_dir_all(&multi_dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::create_dir_all(&empty_dir).unwrap();
+        std::fs::write(empty_dir.join("notes.txt"), "not a snapshot").unwrap();
+        let roots = vec![std::fs::canonicalize(&allowed).unwrap()];
+
+        // Minimal valid 264-byte Gadget-2 Type-1 header block (LE 256 ... 256)
+        let mut gadget_hdr = Vec::with_capacity(264);
+        gadget_hdr.extend_from_slice(&256u32.to_le_bytes());
+        gadget_hdr.extend_from_slice(&[0u8; 256]);
+        gadget_hdr.extend_from_slice(&256u32.to_le_bytes());
+
+        let shard0 = multi_dir.join("snapshot_000.0");
+        let shard1 = multi_dir.join("snapshot_000.1");
+        let single_extless = allowed.join("snapshot_050");
+        let arbitrary_extless = allowed.join("README");
+        std::fs::write(&shard0, &gadget_hdr).unwrap();
+        std::fs::write(&shard1, &gadget_hdr).unwrap();
+        std::fs::write(&single_extless, &gadget_hdr).unwrap();
+        std::fs::write(&arbitrary_extless, b"plain text readme").unwrap();
+
+        assert!(
+            super::validate_import_path_with_roots(&shard0.to_string_lossy(), &roots).is_ok(),
+            "multi-file Gadget binary shard .0 must be accepted"
+        );
+        assert!(
+            super::validate_import_path_with_roots(&multi_dir.to_string_lossy(), &roots).is_ok(),
+            "multi-file Gadget binary directory must be accepted"
+        );
+        assert!(
+            super::validate_import_path_with_roots(&single_extless.to_string_lossy(), &roots).is_ok(),
+            "extensionless Gadget binary file must be accepted"
+        );
+        assert!(
+            cgs_core::universal_import::is_native_snapshot_path(&shard0),
+            "multi-file Gadget shard .0 must route through native snapshot loader"
+        );
+        assert!(
+            cgs_core::universal_import::is_native_snapshot_path(&multi_dir),
+            "multi-file Gadget directory must route through native snapshot loader"
+        );
+        assert!(
+            super::validate_import_path_with_roots(&arbitrary_extless.to_string_lossy(), &roots).is_err(),
+            "arbitrary extensionless file must still be rejected"
+        );
+        assert!(
+            super::validate_import_path_with_roots(&empty_dir.to_string_lossy(), &roots).is_err(),
+            "non-snapshot directory must still be rejected"
+        );
+
+        #[cfg(unix)]
+        {
+            let outside_shard = outside.join("secret.bin");
+            std::fs::write(&outside_shard, &gadget_hdr).unwrap();
+            let escape_dir = allowed.join("escape_gadget_dir");
+            std::fs::create_dir_all(&escape_dir).unwrap();
+            std::fs::write(escape_dir.join("snapshot_000.0"), &gadget_hdr).unwrap();
+            std::os::unix::fs::symlink(&outside_shard, escape_dir.join("snapshot_000.1")).unwrap();
+            let err_shard = super::validate_import_path_with_roots(
+                &escape_dir.join("snapshot_000.0").to_string_lossy(),
+                &roots,
+            )
+            .unwrap_err();
+            assert!(
+                err_shard.to_string().contains("outside allowed data roots"),
+                "{err_shard}"
+            );
+            let err_dir = super::validate_import_path_with_roots(
+                &escape_dir.to_string_lossy(),
+                &roots,
+            )
+            .unwrap_err();
+            assert!(
+                err_dir.to_string().contains("outside allowed data roots"),
+                "{err_dir}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
     #[tokio::test]
     async fn test_columnar_export_returns_conflict_when_unloaded_unless_demo_flag() {
         let state = AppState::new(
@@ -1710,6 +1943,373 @@ mod tests {
         assert_eq!(resp_demo.status(), StatusCode::OK);
         let bytes = resp_demo.into_body().collect().await.unwrap().to_bytes();
         assert!(bytes.starts_with(b"CGSARROW"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_validate_import_path_accepts_confined_amr_dir_and_rejects_symlink_escape() {
+        let base = std::env::temp_dir().join(format!("cgs-uimp-amr-dir-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let allowed = base.join("allowed");
+        let outside = base.join("outside");
+        let out_dir = allowed.join("output_00080");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let allowed_c = std::fs::canonicalize(&allowed).unwrap();
+        let roots = vec![allowed_c];
+
+        let info_path = out_dir.join("info_00080.txt");
+        std::fs::write(
+            &info_path,
+            "ncpu = 1\nndim = 3\nlevelmin = 3\nlevelmax = 3\nboxlen = 1.0\n\
+             unit_l = 1e21\nunit_d = 1e-24\nunit_t = 1e14\n",
+        )
+        .unwrap();
+        std::fs::write(out_dir.join("amr_00080.out00001"), b"amr").unwrap();
+        std::fs::write(out_dir.join("hydro_00080.out00001"), b"hydro").unwrap();
+
+        assert!(super::validate_import_path_with_roots(&out_dir.to_string_lossy(), &roots).is_ok());
+        assert!(super::validate_import_path_with_roots(&info_path.to_string_lossy(), &roots).is_ok());
+
+        // Symlink inside output_00080/ pointing outside allowed_roots must be rejected.
+        std::fs::write(outside.join("secret.txt"), "secret").unwrap();
+        std::os::unix::fs::symlink(
+            outside.join("secret.txt"),
+            out_dir.join("hydro_file_descriptor.txt"),
+        )
+        .unwrap();
+        let err_dir =
+            super::validate_import_path_with_roots(&out_dir.to_string_lossy(), &roots).unwrap_err();
+        assert!(err_dir.to_string().contains("outside allowed data roots"), "{err_dir}");
+        let err_info =
+            super::validate_import_path_with_roots(&info_path.to_string_lossy(), &roots).unwrap_err();
+        assert!(err_info.to_string().contains("outside allowed data roots"), "{err_info}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn test_api_import_load_tipsy_ecsv_ipac_and_no_eeos_clamp_on_tabular() {
+        let state = AppState::new(
+            "nonexistent-ui-dir",
+            crate::test_temp::unique_test_dir("cgs-r24-import-api"),
+        );
+        let app = build_router(state.clone());
+
+        // 1. /api/import/load on tipsy_changa and astropy_ecsv demos
+        for demo_id in ["tipsy_changa", "astropy_ecsv"] {
+            let (st, json) = post_json(
+                &app,
+                "/api/import/load",
+                serde_json::json!({ "demo_id": demo_id }).to_string(),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "load failed for {demo_id}: {json}");
+            assert!(json["meta"]["num_cells"].as_u64().unwrap() >= 1_500);
+        }
+
+        // 2. /api/import/load on uploaded .ecsv with SFR > 0 and n_H >= 0.085 must NOT clamp temp_k
+        let ecsv_hot_sf = "\
+# %ECSV 1.0
+# ---
+# datatype:
+# - {name: x, unit: kpc, datatype: float64}
+# - {name: y, unit: kpc, datatype: float64}
+# - {name: z, unit: kpc, datatype: float64}
+# - {name: n_H, unit: cm**-3, datatype: float64}
+# - {name: T_K, unit: K, datatype: float64}
+# - {name: sfr_msun_yr, unit: Msun/yr, datatype: float64}
+x,y,z,n_H,T_K,sfr_msun_yr
+-5.0,4.0,3.0,1.2,1.5e6,2.5
+";
+        let (st_ecsv, json_ecsv) = post_json(
+            &app,
+            "/api/import/load",
+            serde_json::json!({
+                "filename": "hot_sf.ecsv",
+                "content_text": ecsv_hot_sf,
+                "mapping": {
+                    "x": "x",
+                    "y": "y",
+                    "z": "z",
+                    "density": "n_H",
+                    "temperature": "T_K",
+                    "star_formation_rate": "sfr_msun_yr"
+                }
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(st_ecsv, StatusCode::OK, "{json_ecsv}");
+        {
+            let guard = state.loaded.read().unwrap();
+            let snap = &guard.as_ref().unwrap().snapshot;
+            assert!(
+                (snap.temp_k[0] - 1.5e6_f32).abs() < 10.0,
+                "ECSV with SFR > 0 and n_H > 0.085 must not be eEOS-clamped, got {}",
+                snap.temp_k[0]
+            );
+        }
+
+        // 3. /api/import/load on uploaded .csv with SFR > 0 and n_H >= 0.085 must NOT clamp temp_k
+        let csv_hot_sf = "x,y,z,n_H,T_K,sfr\n-5.0,4.0,3.0,0.9,8.5e5,1.5\n";
+        let (st_csv, json_csv) = post_json(
+            &app,
+            "/api/import/load",
+            serde_json::json!({
+                "filename": "hot_sf.csv",
+                "content_text": csv_hot_sf,
+                "mapping": {
+                    "x": "x",
+                    "y": "y",
+                    "z": "z",
+                    "density": "n_H",
+                    "temperature": "T_K",
+                    "star_formation_rate": "sfr"
+                }
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(st_csv, StatusCode::OK, "{json_csv}");
+        {
+            let guard = state.loaded.read().unwrap();
+            let snap = &guard.as_ref().unwrap().snapshot;
+            assert!(
+                (snap.temp_k[0] - 8.5e5_f32).abs() < 10.0,
+                "CSV with SFR > 0 and n_H > 0.085 must not be eEOS-clamped, got {}",
+                snap.temp_k[0]
+            );
+        }
+
+        // 4. /api/import/load on uploaded .ipac table
+        let ipac_payload = "\
+\\ IRSA table
+|   x   |   y   |   z   |    n_H    |   T_K   |
+|double |double |double |  double   | double  |
+|  kpc  |  kpc  |  kpc  | g cm**-3  |   eV    |
+| null  | null  | null  |   null    |  null   |
+ -2.0    3.0     4.0     2.203e-24   2.0
+";
+        let (st_ipac, json_ipac) = post_json(
+            &app,
+            "/api/import/load",
+            serde_json::json!({
+                "filename": "clouds.ipac",
+                "content_text": ipac_payload
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(st_ipac, StatusCode::OK, "{json_ipac}");
+        assert_eq!(json_ipac["meta"]["num_cells"].as_u64(), Some(1));
+
+        // 5. /api/import/load on uploaded base64 .tipsy binary
+        let (_fname, tipsy_bytes) =
+            cgs_core::universal_import::generate_demo_fixture_bytes("tipsy_changa").unwrap();
+        let tipsy_b64 = encode_test_base64(&tipsy_bytes);
+        let (st_tipsy, json_tipsy) = post_json(
+            &app,
+            "/api/import/load",
+            serde_json::json!({
+                "filename": "uploaded.tipsy",
+                "content_base64": tipsy_b64
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(st_tipsy, StatusCode::OK, "{json_tipsy}");
+        assert_eq!(json_tipsy["meta"]["num_cells"].as_u64(), Some(1_800));
+
+        // 6. validate_import_path_with_roots accepts .tipsy, .std, .ecsv, and .ipac
+        let dir = std::env::temp_dir().join(format!("cgs-r24-roots-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let roots = vec![std::fs::canonicalize(&dir).unwrap()];
+        for (name, content) in [
+            ("snap.tipsy", tipsy_bytes.as_slice()),
+            ("snap.std", tipsy_bytes.as_slice()),
+            ("clouds.ecsv", ecsv_hot_sf.as_bytes()),
+            ("clouds.ipac", ipac_payload.as_bytes()),
+        ] {
+            let p = dir.join(name);
+            std::fs::write(&p, content).unwrap();
+            assert!(
+                super::validate_import_path_with_roots(&p.to_string_lossy(), &roots).is_ok(),
+                "{name} must be accepted by validate_import_path_with_roots"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn test_api_import_inspect_and_load_npz_cgs1_bin_and_remapped_cgs_snap() {
+        use std::io::Write as _;
+
+        let state = AppState::new(
+            "nonexistent-ui-dir",
+            crate::test_temp::unique_test_dir("cgs-r24-import-api-npz"),
+        );
+        let app = build_router(state.clone());
+
+        let dir = std::env::temp_dir().join(format!("cgs-r24-import-api-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let mut snap = cgs_core::GasSnapshot::load_preset("demo-cgm", Some(64)).unwrap();
+        let n = snap.len();
+        snap.meta.format = cgs_core::snapshot::SimFormat::CgsBinary;
+        snap.meta.periodic = true;
+        snap.meta.cosmology =
+            cgs_core::cosmology::FlatLcdmCosmology::from_header(0.6774, 0.3089, 0.6911);
+        snap.meta.xhat = [0.0, 1.0, 0.0];
+        snap.meta.yhat = [0.0, 0.0, 1.0];
+        snap.meta.lhat = [1.0, 0.0, 0.0];
+        snap.meta.vsys_kms = Some([15.0, -7.5, 3.25]);
+        snap.meta.file_to_local_basis = Some([
+            [0.8, 0.6, 0.0],
+            [-0.6, 0.8, 0.0],
+            [0.0, 0.0, 1.0],
+        ]);
+        snap.nh_cm3 = vec![1.0e-3; n];
+        snap.ne_cm3 = vec![0.025; n];
+        snap.sfr_msun_yr = vec![0.12; n];
+        snap.dust_msun = vec![42.0; n];
+        snap.black_holes = Some(cgs_core::snapshot::BlackHoleParticles {
+            x_kpc: vec![0.5],
+            y_kpc: vec![-0.5],
+            z_kpc: vec![0.25],
+            vx_kms: vec![5.0],
+            vy_kms: vec![-3.0],
+            vz_kms: vec![1.0],
+            mass_msun: vec![2.5e6],
+            mdot_msun_yr: vec![0.01],
+            cum_egy_therm: vec![1.0],
+            cum_egy_kin: vec![0.5],
+            eddington_ratio: vec![0.03],
+        });
+        snap.element_abundances = Some(cgs_core::snapshot::ElementAbundances {
+            c_frac: vec![2.0e-3; n],
+            n_frac: vec![6.0e-4; n],
+            o_frac: vec![5.0e-3; n],
+            ne_frac: vec![1.1e-3; n],
+            mg_frac: vec![6.5e-4; n],
+            si_frac: vec![6.2e-4; n],
+            fe_frac: vec![1.0e-3; n],
+            h_frac: vec![0.75; n],
+        });
+
+        let cgs_path = dir.join("rich.cgs-snap");
+        let bin_path = dir.join("rich_cgs1.bin");
+        let cgs_bytes = snap.to_cgs1_bytes().unwrap();
+        std::fs::write(&cgs_path, &cgs_bytes).unwrap();
+        std::fs::write(&bin_path, &cgs_bytes).unwrap();
+
+        // 1. /api/import/inspect and /api/import/load on CGS1 .bin
+        let (st, bin_insp) = post_json(
+            &app,
+            "/api/import/inspect",
+            serde_json::json!({ "path": bin_path.to_string_lossy() }).to_string(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{bin_insp}");
+        assert_eq!(bin_insp["row_count"].as_u64(), Some(n as u64));
+
+        let (st, bin_load) = post_json(
+            &app,
+            "/api/import/load",
+            serde_json::json!({ "path": bin_path.to_string_lossy() }).to_string(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{bin_load}");
+        assert_eq!(bin_load["meta"]["num_cells"].as_u64(), Some(n as u64));
+
+        // 2. /api/import/load on .cgs-snap with non-default mapping (electron_abundance = "ne_cm3", vx = "vy_kms")
+        let mut mapping = bin_insp["suggested_mapping"].clone();
+        mapping["electron_abundance"] = serde_json::json!("ne_cm3");
+        mapping["vx"] = serde_json::json!("vy_kms");
+        let (st, remap_load) = post_json(
+            &app,
+            "/api/import/load",
+            serde_json::json!({
+                "path": cgs_path.to_string_lossy(),
+                "mapping": mapping
+            })
+            .to_string(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{remap_load}");
+        {
+            let guard = state.loaded.read().unwrap();
+            let loaded = &guard.as_ref().unwrap().snapshot;
+            assert_eq!(loaded.meta.format, cgs_core::snapshot::SimFormat::CgsBinary);
+            assert_eq!(loaded.meta.cosmology, snap.meta.cosmology);
+            assert_eq!(loaded.meta.xhat, snap.meta.xhat);
+            assert_eq!(loaded.meta.yhat, snap.meta.yhat);
+            assert_eq!(loaded.meta.lhat, snap.meta.lhat);
+            assert_eq!(loaded.meta.vsys_kms, snap.meta.vsys_kms);
+            assert_eq!(loaded.meta.file_to_local_basis, snap.meta.file_to_local_basis);
+            assert!((loaded.ne_cm3[0] - 0.025).abs() < 1e-6, "ne_cm3 corrupted: {}", loaded.ne_cm3[0]);
+            assert!((loaded.dust_msun[0] - 42.0).abs() < 1e-5);
+            assert_eq!(loaded.black_holes.as_ref().map(|b| b.len()), Some(1));
+            assert!(loaded.element_abundances.as_ref().is_some_and(|e| e.len() == n));
+        }
+
+        // 3. /api/import/inspect and /api/import/load on .npz
+        let make_npy_f32 = |vals: &[f32]| -> Vec<u8> {
+            let mut hdr = format!(
+                "{{'descr': '<f4', 'fortran_order': False, 'shape': ({},), }}",
+                vals.len()
+            );
+            while !(10 + hdr.len() + 1).is_multiple_of(16) {
+                hdr.push(' ');
+            }
+            hdr.push('\n');
+            let mut out = Vec::with_capacity(10 + hdr.len() + vals.len() * 4);
+            out.extend_from_slice(b"\x93NUMPY\x01\x00");
+            out.extend_from_slice(&(hdr.len() as u16).to_le_bytes());
+            out.extend_from_slice(hdr.as_bytes());
+            for v in vals {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+            out
+        };
+        let npz_path = dir.join("import_test.npz");
+        {
+            let f = std::fs::File::create(&npz_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            for (name, data) in [
+                ("x_kpc.npy", make_npy_f32(&snap.x_kpc)),
+                ("y_kpc.npy", make_npy_f32(&snap.y_kpc)),
+                ("z_kpc.npy", make_npy_f32(&snap.z_kpc)),
+                ("nh_cm3.npy", make_npy_f32(&snap.nh_cm3)),
+                ("temp_k.npy", make_npy_f32(&snap.temp_k)),
+            ] {
+                zw.start_file(name, opts).unwrap();
+                zw.write_all(&data).unwrap();
+            }
+            zw.finish().unwrap();
+        }
+        let (st, npz_insp) = post_json(
+            &app,
+            "/api/import/inspect",
+            serde_json::json!({ "path": npz_path.to_string_lossy() }).to_string(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{npz_insp}");
+        assert_eq!(npz_insp["row_count"].as_u64(), Some(n as u64));
+
+        let (st, npz_load) = post_json(
+            &app,
+            "/api/import/load",
+            serde_json::json!({ "path": npz_path.to_string_lossy() }).to_string(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{npz_load}");
+        assert_eq!(npz_load["meta"]["num_cells"].as_u64(), Some(n as u64));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

@@ -2499,7 +2499,7 @@ function answerLocally(question: string, ctx: AskStudioContext): AskReplyBlock {
             'TIGRESS three-phase MHD galactic patches and STARFORGE giant molecular clouds resolving supernova superbubbles, H II regions, and cold neutral/molecular filaments.',
         },
         {
-          label: 'CGM (12 pc to 400 kpc, 507 galaxies, 9 suites)',
+          label: 'CGM (12 pc to 400 kpc, 507 galaxies, 15 suites)',
           detail:
             'TNG50-1 Milky Way/M31 analogues (THOR spectra), FIRE-2 Latte/Elvis/Core zoom-ins (Trident HM2012), SIMBA, EAGLE, Auriga, CAMELS, and AGORA multiphase halos.',
         },

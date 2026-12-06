@@ -2,29 +2,34 @@ import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { describe, it } from 'node:test';
+import { withDom } from '../../test/domHarness';
 import {
   AGENT_DASHBOARD_TABPANEL_ID,
   AGENT_DASHBOARD_TABS,
+  AgentDashboardModal,
   EXECUTABLE_TOOL_PRESETS,
   TRIGGER_LABELS,
   agentDashboardTabId,
   buildAgentPlanAndRunPayload,
   buildAiProxyRequestPayload,
+  buildAllowedExecuteToolsList,
   buildAutomationRunRequestPayload,
   buildMcpBridgeConfig,
+  computeGoalRunnerReadiness,
   filterAgentManifest,
   formatAgentStepChain,
   formatAutomationLastRun,
   formatByteSize,
   hasDetectedEnvKeyForProvider,
   normalizeSettingsBaseUrlForProxy,
+  resolveExecutableToolForTask,
   validateAgentAutomationExecution,
   validateAgentTaskExecution,
   type AiSkill,
   type AiToolsManifest,
 } from '../AgentDashboardModal';
 import { resolveFocusTrapTarget } from '../LabsHubModal';
-import { getDefaultAiToolAllowlist } from '../../state/settingsStore';
+import { getDefaultAiToolAllowlist, settingsStore } from '../../state/settingsStore';
 
 const readSrc = (rel: string) => readFileSync(resolve(process.cwd(), 'src', rel), 'utf8');
 
@@ -221,7 +226,7 @@ describe('AgentDashboardModal (Orca-Style AI Science Workspace)', () => {
     // Copied MCP manifest excludes disabled tools
     const manifest: AiToolsManifest = {
       schema_version: '2025-03-26',
-      server: 'cosmic-gas-studio/test',
+      server: 'halosight/test',
       mcp_compatible: true,
       tools: [
         {
@@ -351,6 +356,27 @@ describe('AgentDashboardModal (Orca-Style AI Science Workspace)', () => {
     assert.equal(hasDetectedEnvKeyForProvider(detected, 'openai'), false);
     assert.equal(hasDetectedEnvKeyForProvider(detected, 'gemini'), true);
     assert.equal(hasDetectedEnvKeyForProvider(detected, 'ollama'), false);
+    assert.equal(
+      hasDetectedEnvKeyForProvider({ ...detected, server_env_allowed: false }, 'anthropic'),
+      false,
+      'must return false when server_env_allowed is false',
+    );
+
+    // When server_env_allowed is false, env keys must not be treated as usable
+    const lockedDetected = { ...detected, server_env_allowed: false };
+    assert.equal(hasDetectedEnvKeyForProvider(lockedDetected, 'anthropic'), false);
+    assert.equal(hasDetectedEnvKeyForProvider(lockedDetected, 'gemini'), false);
+
+    const lockedReadiness = computeGoalRunnerReadiness({
+      provider: 'anthropic',
+      formApiKey: '',
+      sessionApiKey: '',
+      settingsProvider: 'anthropic',
+      useServerEnv: true,
+      detectedProviders: lockedDetected,
+    });
+    assert.equal(lockedReadiness.mode, 'missing_server_key');
+    assert.match(lockedReadiness.label, /locked/i);
 
     // 6. Verify AgentDashboardModal wires getAiSessionApiKey, settingsStore, detectLocalAiProviders, and use_server_env
     const code = readSrc('components/AgentDashboardModal.ts');
@@ -612,5 +638,385 @@ describe('AgentDashboardModal (Orca-Style AI Science Workspace)', () => {
     assert.equal(haikuAgent.reasoning_effort, undefined);
     assert.equal(haikuAgent.temperature, 0.4);
     assert.equal(haikuAgent.max_tokens, 1024);
+  });
+
+  it('DOM/fetch: Tasks form and Skills Run execute real backend runs (not 15% stubs) and handle 409 confirmation', async () => {
+    await withDom(async ({ window, document }) => {
+      const prevFormData = (globalThis as Record<string, unknown>).FormData;
+      (globalThis as Record<string, unknown>).FormData = (window as unknown as { FormData: unknown }).FormData;
+      const calls: Array<{ url: string; method: string; body?: Record<string, unknown> }> = [];
+      const tasks: Array<Record<string, unknown>> = [];
+      const skills: AiSkill[] = [
+        {
+          id: 'cgm-absorber-census',
+          title: 'CGM Absorber Census',
+          description: 'Multi-tool census',
+          source: 'builtin',
+          tools: ['survey_catalog', 'raycast', 'export_citations'],
+          body: '# Census',
+        },
+      ];
+
+      const fetchImpl: typeof fetch = async (input, init) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        const body =
+          typeof init?.body === 'string'
+            ? (JSON.parse(init.body) as Record<string, unknown>)
+            : undefined;
+        calls.push({ url, method, body });
+
+        if (url.endsWith('/api/ai/tasks') && method === 'GET') {
+          return new Response(JSON.stringify({ tasks }), { status: 200 });
+        }
+        if (url.endsWith('/api/ai/artifacts')) {
+          return new Response(JSON.stringify({ artifacts: [] }), { status: 200 });
+        }
+        if (url.endsWith('/api/ai/skills')) {
+          return new Response(JSON.stringify({ skills }), { status: 200 });
+        }
+        if (url.endsWith('/api/ai/automations')) {
+          return new Response(JSON.stringify({ automations: [] }), { status: 200 });
+        }
+        if (url.endsWith('/api/ai/tools')) {
+          return new Response(JSON.stringify({ schema_version: '1', server: 'test', mcp_compatible: true, tools: [] }), { status: 200 });
+        }
+        if (url.endsWith('/api/ai/providers/detect')) {
+          return new Response(
+            JSON.stringify({
+              source: 'env',
+              server_env_allowed: false,
+              env_keys: { anthropic: true, openai: false, gemini: false, openrouter: false, tng: false },
+              local_clis: [],
+              ollama: { reachable: false, models: [] },
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.endsWith('/api/workers')) {
+          return new Response(
+            JSON.stringify({
+              workers: [
+                { id: 'w-1', name: 'ray-worker', role: 'ray', kind: 'python_science', workdir: '/tmp/w1', status: 'running', heartbeat_ms: 1, heartbeat_age_ms: 100, created_at_ms: 1, command_preview: 'py', stdout_tail: [], artifacts: [], messages: [] },
+              ],
+            }),
+            { status: 200 },
+          );
+        }
+        if (url.endsWith('/api/orchestrator/dags') || url.endsWith('/api/cluster/status')) {
+          return new Response(JSON.stringify({ dags: [], active_jobs: [] }), { status: 200 });
+        }
+        if (url.endsWith('/api/ai/execute') && method === 'POST') {
+          if (body?.tool === 'survey_catalog' && !body?.confirmed) {
+            return new Response(
+              JSON.stringify({ ok: false, requires_confirmation: true, error: 'Confirm survey_catalog' }),
+              { status: 409 },
+            );
+          }
+          const created = {
+            id: `task-${tasks.length + 1}`,
+            title: String(body?.task_title ?? 'Executed'),
+            status: 'completed',
+            progress: 100,
+            skill_id: body?.skill_id ?? null,
+            summary: 'Completed 100%',
+            tool_trace: [{ tool: String(body?.tool), status: 'completed', summary: 'ok', timestamp_ms: 1 }],
+            created_at_ms: 1,
+            updated_at_ms: 2,
+          };
+          tasks.push(created);
+          return new Response(JSON.stringify({ ok: true, task: created, result: { ok: true } }), { status: 200 });
+        }
+        if (url.endsWith('/api/ai/agent/plan-and-run') && method === 'POST') {
+          const created = {
+            id: `task-${tasks.length + 1}`,
+            title: String(body?.task_title ?? 'Skill Run'),
+            status: 'completed',
+            progress: 100,
+            skill_id: body?.skill_id ?? null,
+            summary: 'Completed multi-tool skill',
+            tool_trace: [{ tool: 'survey_catalog', status: 'completed', summary: 'ok', timestamp_ms: 1 }],
+            created_at_ms: 1,
+            updated_at_ms: 2,
+          };
+          tasks.push(created);
+          return new Response(
+            JSON.stringify({
+              ok: true,
+              mode: 'offline_planner',
+              status: 'completed',
+              goal: body?.goal,
+              policy: 'auto_readonly',
+              max_steps: 3,
+              steps_executed: 3,
+              latency_ms: 10,
+              synthesis: 'Done',
+              task: created,
+              steps: [],
+              artifacts: [],
+            }),
+            { status: 200 },
+          );
+        }
+        return new Response(JSON.stringify({}), { status: 200 });
+      };
+
+      const modal = new AgentDashboardModal({
+        apiBase: 'http://127.0.0.1:8790',
+        fetchImpl,
+        getToolAllowlist: () => getDefaultAiToolAllowlist(),
+      });
+      document.body.appendChild(modal.el);
+      try {
+        modal.open('tasks');
+        await new Promise((r) => setTimeout(r, 20));
+
+        // Workers count badge must sync in background even before visiting Workers tab (Finding 4)
+        const workersTabCount = modal.el.querySelector('[data-agent-tab="workers"] .agent-ws-nav-count');
+        assert.equal(workersTabCount?.textContent, '1');
+
+        // 1. Submit Tasks form -> dispatches POST /api/ai/execute (never POST /api/ai/tasks stub)
+        const form = modal.el.querySelector<HTMLFormElement>('[data-task-create-form]')!;
+        const titleInput = form.querySelector<HTMLInputElement>('input[name="title"]')!;
+        const toolSelect = form.querySelector<HTMLSelectElement>('select[name="tool"]')!;
+        titleInput.value = 'Cast sightline at 50 kpc';
+        toolSelect.value = 'raycast';
+        form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+        await new Promise((r) => setTimeout(r, 20));
+
+        assert.equal(
+          calls.some((c) => c.url.endsWith('/api/ai/tasks') && c.method === 'POST'),
+          false,
+          'Tasks form must not create passive 15% /api/ai/tasks stub',
+        );
+        const execCall = calls.find((c) => c.url.endsWith('/api/ai/execute') && c.method === 'POST');
+        assert.ok(execCall, 'Tasks form must dispatch POST /api/ai/execute');
+        assert.equal(execCall.body?.tool, 'raycast');
+        assert.equal(execCall.body?.task_title, 'Cast sightline at 50 kpc');
+        assert.ok(modal.el.textContent?.includes('Progress 100%'));
+
+        // 2. Confirmation-gated tool returns 409 -> renders [data-task-confirm-run] and completes on confirm
+        const form2 = modal.el.querySelector<HTMLFormElement>('[data-task-create-form]')!;
+        form2.querySelector<HTMLInputElement>('input[name="title"]')!.value = 'Survey census';
+        form2.querySelector<HTMLSelectElement>('select[name="tool"]')!.value = 'survey_catalog';
+        form2.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+        await new Promise((r) => setTimeout(r, 20));
+
+        const confirmBtn = modal.el.querySelector<HTMLButtonElement>('[data-task-confirm-run]');
+        assert.ok(confirmBtn, '409 requires_confirmation must show Confirm and Run button');
+        confirmBtn.click();
+        await new Promise((r) => setTimeout(r, 20));
+        assert.ok(
+          calls.some(
+            (c) =>
+              c.url.endsWith('/api/ai/execute') &&
+              c.body?.tool === 'survey_catalog' &&
+              c.body?.confirmed === true,
+          ),
+        );
+
+        // 3. Skills tab: builtin multi-tool skill is enabled and Run calls plan-and-run
+        modal.setTab('skills');
+        const runSkillBtn = modal.el.querySelector<HTMLButtonElement>('[data-run-skill="cgm-absorber-census"]')!;
+        assert.equal(runSkillBtn.disabled, false, 'builtin skill tools must normalize through allowlist');
+        runSkillBtn.click();
+        await new Promise((r) => setTimeout(r, 20));
+
+        const skillPlanCall = calls.find((c) => c.url.endsWith('/api/ai/agent/plan-and-run'));
+        assert.ok(skillPlanCall, 'multi-tool skill Run must dispatch plan-and-run');
+        assert.equal(skillPlanCall.body?.skill_id, 'cgm-absorber-census');
+        assert.equal(skillPlanCall.body?.task_title, 'Skill: CGM Absorber Census');
+      } finally {
+        modal.destroy();
+        (globalThis as Record<string, unknown>).FormData = prevFormData;
+      }
+    });
+  });
+
+  it('DOM/fetch: enforces Quick Tool allowlist, sends allowed_tools, cancels Automation & Quick Tool server-side, and blocks locked server env', async () => {
+    await withDom(async ({ window, document }) => {
+      const prevFormData = (globalThis as Record<string, unknown>).FormData;
+      (globalThis as Record<string, unknown>).FormData = (window as unknown as { FormData: unknown }).FormData;
+      const calls: Array<{ url: string; method: string; body?: Record<string, unknown> }> = [];
+      let allowExport = false;
+      let resolveAutoRun!: (res: Response) => void;
+      let resolveExecRun!: (res: Response) => void;
+      let taskSeq = 0;
+
+      const fetchImpl: typeof fetch = (input, init) => {
+        const url = String(input);
+        const method = init?.method ?? 'GET';
+        const body =
+          typeof init?.body === 'string'
+            ? (JSON.parse(init.body) as Record<string, unknown>)
+            : undefined;
+        calls.push({ url, method, body });
+
+        if (url.endsWith('/api/ai/tasks') && method === 'POST') {
+          taskSeq += 1;
+          return Promise.resolve(
+            new Response(JSON.stringify({ task: { id: `task-reg-${taskSeq}`, status: 'running' } }), { status: 201 }),
+          );
+        }
+        if (url.endsWith('/api/ai/tasks') && method === 'GET') {
+          return Promise.resolve(new Response(JSON.stringify({ tasks: [] }), { status: 200 }));
+        }
+        if (url.endsWith('/api/ai/artifacts') || url.endsWith('/api/ai/skills')) {
+          return Promise.resolve(new Response(JSON.stringify({ artifacts: [], skills: [] }), { status: 200 }));
+        }
+        if (url.endsWith('/api/ai/tools')) {
+          return Promise.resolve(
+            new Response(JSON.stringify({ schema_version: '1', server: 'test', mcp_compatible: true, tools: [] }), { status: 200 }),
+          );
+        }
+        if (url.endsWith('/api/ai/automations') && method === 'GET') {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                automations: [
+                  {
+                    id: 'auto-1',
+                    name: 'Snapshot Census',
+                    trigger: 'manual_pipeline',
+                    enabled: true,
+                    require_confirmation: false,
+                    description: 'Test auto',
+                    steps: [{ kind: 'tool', target: 'tng_spectra_catalog' }],
+                    updated_at_ms: 1,
+                  },
+                ],
+              }),
+              { status: 200 },
+            ),
+          );
+        }
+        if (url.endsWith('/api/ai/providers/detect')) {
+          return Promise.resolve(
+            new Response(
+              JSON.stringify({
+                source: 'env',
+                server_env_allowed: false,
+                env_keys: { anthropic: true, openai: true, gemini: true, openrouter: true, tng: true },
+                local_clis: [],
+                ollama: { reachable: false, models: [] },
+              }),
+              { status: 200 },
+            ),
+          );
+        }
+        if (url.endsWith('/api/orchestrator/dags') || url.endsWith('/api/cluster/status') || url.endsWith('/api/workers')) {
+          return Promise.resolve(new Response(JSON.stringify({ dags: [], active_jobs: [], workers: [] }), { status: 200 }));
+        }
+        if (url.endsWith('/api/ai/automations/auto-1/run')) {
+          return new Promise<Response>((resolve) => {
+            resolveAutoRun = resolve;
+          });
+        }
+        if (url.endsWith('/api/ai/execute')) {
+          return new Promise<Response>((resolve) => {
+            resolveExecRun = resolve;
+          });
+        }
+        if (url.includes('/cancel') && method === 'POST') {
+          return Promise.resolve(new Response(JSON.stringify({ ok: true }), { status: 200 }));
+        }
+        if (url.endsWith('/api/ai/proxy')) {
+          return Promise.resolve(new Response(JSON.stringify({ content: 'ok', latency_ms: 5 }), { status: 200 }));
+        }
+        return Promise.resolve(new Response(JSON.stringify({}), { status: 200 }));
+      };
+
+      const prevProvider = settingsStore.get().aiProvider;
+      const prevUseEnv = settingsStore.get().aiUseServerEnv;
+      settingsStore.update({ aiProvider: 'anthropic', aiUseServerEnv: true });
+
+      const modal = new AgentDashboardModal({
+        apiBase: 'http://127.0.0.1:8790',
+        fetchImpl,
+        getToolAllowlist: () => ({ ...getDefaultAiToolAllowlist(), export: allowExport }),
+      });
+      document.body.appendChild(modal.el);
+      try {
+        modal.open('tools');
+        await new Promise((r) => setTimeout(r, 20));
+
+        // 1. Locked server_env_allowed: false disables use_server_env and never sends use_server_env: true
+        const envCheckbox = modal.el.querySelector<HTMLInputElement>('input[name="use_server_env"]')!;
+        assert.equal(envCheckbox.checked, false);
+        assert.equal(envCheckbox.disabled, true);
+        const proxyForm = modal.el.querySelectorAll<HTMLFormElement>('form')[0];
+        proxyForm.querySelector<HTMLInputElement>('input[name="api_key"]')!.value = 'sk-user';
+        proxyForm.querySelector<HTMLTextAreaElement>('textarea[name="prompt"]')!.value = 'Check O VI';
+        proxyForm.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+        await new Promise((r) => setTimeout(r, 15));
+        const proxyCall = calls.find((c) => c.url.endsWith('/api/ai/proxy'));
+        assert.ok(proxyCall);
+        assert.equal(proxyCall.body?.use_server_env, undefined);
+
+        // 2. Quick Tool runner blocks disallowed tool ('save_artifact' when export: false)
+        const runner = modal.el.querySelector<HTMLFormElement>('[data-tool-runner]')!;
+        const toolSel = runner.querySelector<HTMLSelectElement>('select[name="tool"]')!;
+        toolSel.value = 'save_artifact';
+        runner.querySelector<HTMLTextAreaElement>('textarea[name="arguments"]')!.value = '{"name":"x.md","content":"hi"}';
+        runner.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+        await new Promise((r) => setTimeout(r, 15));
+        assert.equal(
+          calls.some((c) => c.url.endsWith('/api/ai/execute')),
+          false,
+          'disallowed tool must be blocked before calling /api/ai/execute',
+        );
+
+        // 3. Allowed Quick Tool sends allowed_tools + task_id and Cancel sends /api/ai/tasks/{id}/cancel
+        allowExport = true;
+        toolSel.value = 'raycast';
+        runner.querySelector<HTMLTextAreaElement>('textarea[name="arguments"]')!.value = '{"impact_kpc":50}';
+        runner.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+        await new Promise((r) => setTimeout(r, 15));
+
+        const execReq = calls.find((c) => c.url.endsWith('/api/ai/execute'));
+        assert.ok(execReq);
+        assert.ok(Array.isArray(execReq.body?.allowed_tools));
+        assert.ok((execReq.body?.allowed_tools as string[]).includes('raycast'));
+        const execTaskId = String(execReq.body?.task_id);
+        assert.ok(execTaskId.startsWith('task-reg-'));
+
+        const execCancelBtn = modal.el.querySelector<HTMLButtonElement>('[data-exec-cancel-btn]')!;
+        execCancelBtn.click();
+        await new Promise((r) => setTimeout(r, 15));
+        assert.ok(
+          calls.some((c) => c.url.endsWith(`/api/ai/tasks/${execTaskId}/cancel`) && c.method === 'POST'),
+          'Quick Tool Cancel must call POST /api/ai/tasks/{id}/cancel',
+        );
+        resolveExecRun(new Response(JSON.stringify({ ok: false }), { status: 499 }));
+
+        // 4. Automation Run passes task_id and Cancel calls /api/ai/tasks/{id}/cancel
+        modal.setTab('automations');
+        modal.el.querySelector<HTMLButtonElement>('[data-run-auto="auto-1"]')!.click();
+        await new Promise((r) => setTimeout(r, 15));
+
+        const autoReq = calls.find((c) => c.url.endsWith('/api/ai/automations/auto-1/run'));
+        assert.ok(autoReq);
+        const autoTaskId = String(autoReq.body?.task_id);
+        assert.ok(autoTaskId.startsWith('task-reg-'));
+
+        modal.el.querySelector<HTMLButtonElement>('[data-cancel-auto="auto-1"]')!.click();
+        await new Promise((r) => setTimeout(r, 15));
+        assert.ok(
+          calls.some((c) => c.url.endsWith(`/api/ai/tasks/${autoTaskId}/cancel`) && c.method === 'POST'),
+          'Automation Cancel must call POST /api/ai/tasks/{id}/cancel',
+        );
+        resolveAutoRun(new Response(JSON.stringify({ ok: false }), { status: 499 }));
+
+        // Pure helper sanity assertions
+        assert.equal(resolveExecutableToolForTask('tng_spectra')?.tool, 'tng_spectra_catalog');
+        assert.equal(resolveExecutableToolForTask('slurm'), null);
+        assert.ok(buildAllowedExecuteToolsList({ ...getDefaultAiToolAllowlist(), export: false }).includes('raycast'));
+        assert.equal(buildAllowedExecuteToolsList({ ...getDefaultAiToolAllowlist(), export: false }).includes('save_artifact'), false);
+      } finally {
+        modal.destroy();
+        settingsStore.update({ aiProvider: prevProvider, aiUseServerEnv: prevUseEnv });
+        (globalThis as Record<string, unknown>).FormData = prevFormData;
+      }
+    });
   });
 });

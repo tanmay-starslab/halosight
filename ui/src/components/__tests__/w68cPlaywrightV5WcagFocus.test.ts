@@ -134,17 +134,16 @@ describe('Wave 68C Playwright v5 WCAG 2.2 AA contrast fixes', () => {
 });
 
 describe('Wave 68C LabsHubModal Escape focus restoration', () => {
-  it('restores focus to opener before launching any lab, mission, or toolkit', () => {
+  it('suppresses opener focus restoration on modal/floating handoffs while restoring focus on normal Escape/close', () => {
     const src = readSrc('components/LabsHubModal.ts');
+    const handoffMatches = src.match(/this\.close\(\{\s*silent:\s*true,\s*restoreFocus:\s*false\s*\}\)/g) ?? [];
     assert.ok(
-      !src.includes('restoreFocus: false'),
-      'LabsHubModal must not suppress focus restoration before launching async labs/toolkits',
+      handoffMatches.length >= 6,
+      `Expected all 6 handoff paths (openBackendSettings, 2x float-toolkit, open-toolkit, lab card, mission card) to pass restoreFocus: false; found ${handoffMatches.length}`,
     );
-    const restoreTrueMatches = src.match(/this\.close\(\{\s*silent:\s*true,\s*restoreFocus:\s*true\s*\}\)/g) ?? [];
-    assert.equal(
-      restoreTrueMatches.length,
-      3,
-      'Expected all 3 launch paths (toolkits, lab cards, mission cards) to restore focus before invoking launcher',
+    assert.ok(
+      src.includes('resolveLabsHubRestoreFocusTarget('),
+      'Normal Escape/close dismissal must still resolve a safe visible restore-focus target',
     );
   });
 

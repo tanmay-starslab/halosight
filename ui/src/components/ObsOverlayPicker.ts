@@ -176,7 +176,7 @@ function ensureObsOverlayStyles(): void {
       margin-right: 2px;
     }
     .obs-sub-pill {
-      height: 20px;
+      height: 24px;
       padding: 0 7px;
       border-radius: 5px;
       font-size: 10.5px;

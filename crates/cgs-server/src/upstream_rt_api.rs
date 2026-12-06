@@ -145,6 +145,8 @@ pub struct GenerateDeckRequest {
     pub dust_to_gas_ratio: f64,
     #[serde(default = "default_inclination_deg")]
     pub inclination_deg: f64,
+    #[serde(default)]
+    pub line: Option<String>,
 }
 
 impl Default for GenerateDeckRequest {
@@ -167,6 +169,7 @@ impl Default for GenerateDeckRequest {
             tau_dust: default_tau_dust(),
             dust_to_gas_ratio: default_dust_to_gas_ratio(),
             inclination_deg: default_inclination_deg(),
+            line: None,
         }
     }
 }
@@ -276,6 +279,8 @@ pub struct RunRtRequest {
     #[serde(default)]
     pub observed_spectrum_text: Option<String>,
     #[serde(default)]
+    pub smart_params: Option<serde_json::Value>,
+    #[serde(default)]
     pub params: GenerateDeckRequest,
 }
 
@@ -379,6 +384,11 @@ fn status_cache() -> &'static Mutex<Option<StatusCacheEntry>> {
     CACHE.get_or_init(|| Mutex::new(None))
 }
 
+/// Clear the cached `GET /api/upstream-rt/status` probe (e.g. after `/api/backends/install`).
+pub async fn invalidate_status_cache() {
+    *status_cache().lock().await = None;
+}
+
 fn validate_finite_range(name: &str, val: f64, lo: f64, hi: f64) -> Result<(), String> {
     if !val.is_finite() {
         return Err(format!("Parameter '{name}' must be finite"));
@@ -435,7 +445,8 @@ pub fn validate_deck_params(req: &GenerateDeckRequest) -> Result<GenerateDeckReq
     validate_finite_range("log_hden", clean.log_hden, -8.0, 12.0)?;
     validate_finite_range("log_u", clean.log_u, -6.0, 2.0)?;
     validate_finite_range("log_z_solar", clean.log_z_solar, -4.0, 1.5)?;
-    validate_finite_range("log_nh_stop", clean.log_nh_stop, 14.0, 25.0)?;
+    let log_nh_min = if clean.engine == "thor" { 10.0 } else { 14.0 };
+    validate_finite_range("log_nh_stop", clean.log_nh_stop, log_nh_min, 25.0)?;
     validate_finite_range("temperature_k", clean.temperature_k, 10.0, 1.0e8)?;
     validate_finite_range(
         "electron_density_cm3",
@@ -451,10 +462,26 @@ pub fn validate_deck_params(req: &GenerateDeckRequest) -> Result<GenerateDeckReq
             clean.n_photons
         ));
     }
-    validate_finite_range("v_exp_kms", clean.v_exp_kms, 0.0, 3000.0)?;
+    let v_exp_min = if clean.engine == "thor" { -1000.0 } else { 0.0 };
+    validate_finite_range("v_exp_kms", clean.v_exp_kms, v_exp_min, 3000.0)?;
     validate_finite_range("tau_dust", clean.tau_dust, 0.0, 50.0)?;
     validate_finite_range("dust_to_gas_ratio", clean.dust_to_gas_ratio, 1.0e-5, 0.2)?;
     validate_finite_range("inclination_deg", clean.inclination_deg, 0.0, 90.0)?;
+    if let Some(ref line) = clean.line {
+        let trimmed = line.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > 32
+            || !trimmed
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'/'))
+        {
+            return Err(
+                "Parameter 'line' must be 1-32 ASCII alphanumeric, '_', '-', or '/' characters"
+                    .to_string(),
+            );
+        }
+        clean.line = Some(trimmed.to_string());
+    }
 
     Ok(clean)
 }
@@ -506,7 +533,7 @@ async fn read_bounded<R: AsyncRead + Unpin>(
 }
 
 /// `python` is the interpreter and its managed env group (`None`: the default interpreter).
-async fn invoke_rt_worker(
+pub(crate) async fn invoke_rt_worker(
     (python, group): (&str, Option<&str>),
     subcommand: &str,
     stdin_json: Option<&[u8]>,
@@ -541,6 +568,31 @@ async fn invoke_rt_worker(
         .stderr(Stdio::piped())
         .kill_on_drop(true);
     crate::security::prepare_isolated_subprocess(&mut cmd);
+    cmd.env_clear();
+    for var in [
+        "PATH",
+        "HOME",
+        "USER",
+        "TMPDIR",
+        "TEMP",
+        "TMP",
+        "LANG",
+        "LC_ALL",
+        "VIRTUAL_ENV",
+        "CONDA_PREFIX",
+        "PYTHONPATH",
+        "PYTHONHOME",
+        "CLOUDY_DATA_PATH",
+        "LD_LIBRARY_PATH",
+        "DYLD_LIBRARY_PATH",
+        "SYSTEMROOT",
+        "WINDIR",
+    ] {
+        if let Some(val) = std::env::var_os(var) {
+            cmd.env(var, val);
+        }
+    }
+    cmd.env("MPLBACKEND", "Agg");
     crate::envs::isolate_managed_python(&mut cmd, group);
 
     let mut child = cmd.spawn().map_err(|e| {
@@ -638,7 +690,7 @@ async fn invoke_rt_worker(
 fn read_confined_input_file(raw_path: &str, cache_dir: &Path) -> Result<String, (StatusCode, String)> {
     let roots = security::allowed_data_roots(Some(cache_dir), true);
     let canonical = security::validate_confined_local_path(raw_path, &roots, true)
-        .map_err(|e| (StatusCode::BAD_REQUEST, e))?;
+        .map_err(|e| (StatusCode::FORBIDDEN, e))?;
 
     let label = security::sanitized_path_label(&canonical);
     let ext = canonical
@@ -1069,6 +1121,7 @@ pub async fn upstream_rt_run_handler(
         "deck_text": final_deck,
         "observed_lines": req.observed_lines,
         "observed_spectrum_text": req.observed_spectrum_text,
+        "smart_params": req.smart_params,
         "params": validated_params,
     });
 
@@ -1221,8 +1274,11 @@ mod tests {
         assert_eq!(deck.engine, "cloudy");
         assert_eq!(deck.filename, "cloudy.in");
         assert!(deck.deck_text.contains("hden -2.500 log"));
-        assert!(deck.deck_text.contains("ionization parameter -1.800 log"));
-        assert!(deck.deck_text.contains("table HM12 redshift 0.500"));
+        assert!(
+            !deck.deck_text.contains("ionization parameter"),
+            "HM12 deck must not emit conflicting ionization parameter card"
+        );
+        assert!(deck.deck_text.contains("table HM12 redshift 0.500 factor="));
 
         // 3. POST /api/upstream-rt/generate-deck rejects shell injection in model_name
         let bad_req = serde_json::json!({
@@ -1301,7 +1357,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
 
         // 3. Upload observed lines CSV via /api/upstream-rt/upload-input
         let upload_req = serde_json::json!({
@@ -1336,6 +1392,7 @@ mod tests {
             "params": { "engine": "radmc3d", "inclination_deg": 35.0 }
         });
         let resp = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -1359,5 +1416,87 @@ mod tests {
             .unwrap_or("")
             .contains("Analytical Preview"));
         assert!(!r3d_res.engine_steps.is_empty());
+
+        // 5. Run smart engine with smart_params forwarding
+        let smart_req = serde_json::json!({
+            "engine": "smart",
+            "prefer_upstream": false,
+            "smart_params": {
+                "preset_id": "ceers_obscured_agn",
+                "redshift": 2.4,
+                "n_walkers": 16,
+                "n_steps": 320,
+                "seed": 42,
+                "initial_params": {
+                    "log10_m_star": 10.65,
+                    "log10_sfr": 2.05,
+                    "f_agn": 0.42,
+                    "tau_v": 5.2,
+                    "inclination_deg": 72.0
+                }
+            },
+            "params": { "engine": "smart", "model_name": "ceers_obscured_agn", "redshift": 2.4 }
+        });
+        let smart_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/upstream-rt/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&smart_req).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(smart_resp.status(), StatusCode::OK);
+        let smart_body = axum::body::to_bytes(smart_resp.into_body(), 2 * 1024 * 1024)
+            .await
+            .unwrap();
+        let smart_res: RunRtResponse = serde_json::from_slice(&smart_body).unwrap();
+        assert_eq!(smart_res.engine, "smart");
+        assert_eq!(smart_res.engine_mode, "builtin_preview");
+        assert!(smart_res.deck_text.contains("preset_id: ceers_obscured_agn"));
+        assert!(smart_res.deck_text.contains("n_walkers: 16"));
+
+        // 6. Run cloudy engine on /api/upstream-rt/run and verify non-conflicting HM12 deck & provenance
+        let cloudy_req = serde_json::json!({
+            "engine": "cloudy",
+            "prefer_upstream": false,
+            "params": {
+                "engine": "cloudy",
+                "radiation_field": "hm12",
+                "model_name": "cgm_hm12_check",
+                "redshift": 0.5,
+                "log_hden": -3.0,
+                "log_z_solar": -0.5
+            }
+        });
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/upstream-rt/run")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&cloudy_req).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = axum::body::to_bytes(resp.into_body(), 2 * 1024 * 1024)
+            .await
+            .unwrap();
+        let cl_res: RunRtResponse = serde_json::from_slice(&body).unwrap();
+        assert_eq!(cl_res.engine, "cloudy");
+        assert_eq!(cl_res.engine_mode, "builtin_preview");
+        assert!(cl_res.deck_text.contains("table HM12 redshift 0.500"));
+        assert!(
+            !cl_res.deck_text.contains("ionization parameter"),
+            "HM12 deck from /api/upstream-rt/run must not emit conflicting ionization parameter card:\n{}",
+            cl_res.deck_text
+        );
+        assert!(!cl_res.cooling_curve.is_empty());
+        assert!(!cl_res.line_ratios.is_empty());
     }
 }

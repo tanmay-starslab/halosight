@@ -888,7 +888,7 @@ pub fn voxelize_cube_raw_with(
     deposition: Deposition,
 ) -> VolumeCube {
     let t0 = Instant::now();
-    let n = req.resolution.clamp(16, 256);
+    let n = req.resolution.clamp(8, 256);
     let hw = req.half_width_kpc.max(1e-3);
     let z_red = req.redshift.unwrap_or(snapshot.meta.redshift);
     let raw = match deposition {
@@ -991,7 +991,7 @@ pub fn voxelize_cube_with(
 
 /// Estimate the exact 3D `(cell, voxel)` quadrature evaluation count for a [`VolumeRequest`].
 pub fn estimate_exact_cube_evals(snapshot: &GasSnapshot, req: &VolumeRequest) -> u64 {
-    let n = req.resolution.clamp(16, 256);
+    let n = req.resolution.clamp(8, 256);
     let hw = req.half_width_kpc.max(1e-3);
     let inv_dx = n as f64 / (2.0 * hw);
     let lo = [
@@ -1575,7 +1575,7 @@ fn deposit_gas_level(
     );
 
     let n_max = (n - 1) as isize;
-    let nc = (n / 4).max(16);
+    let nc = (n / 4).max(16).min(n);
     let nc_max = (nc - 1) as isize;
     let coarse_scale = nc as f64 / n as f64;
     let coarse_v_vox_kpc3 = v_vox_kpc3 / (coarse_scale * coarse_scale * coarse_scale);
@@ -4979,5 +4979,60 @@ mod tests {
         let taken = mv.take_concatenated_bytes();
         assert_eq!(taken, expected);
         assert!(mv.levels.iter().all(|l| l.data.is_empty()));
+    }
+
+    #[test]
+    fn test_ramses_cartesian_grid_deposition_full_cell_coverage() {
+        use crate::universal_import::{
+            convert_to_gas_snapshot, inspect_parsed_dataset, parse_ramses_dataset, DEFAULT_XH,
+            KPC_CM, M_PROTON_G,
+        };
+
+        let unit_l = 10.0 * KPC_CM;
+        let target_nh = 0.25_f64;
+        let unit_d = target_nh * M_PROTON_G / DEFAULT_XH;
+        let unit_t = unit_l / 1.0e7;
+        let mut payload = format!(
+            "ncpu = 1\nndim = 3\nlevelmin = 1\nlevelmax = 1\nboxlen = 1.0\n\
+             aexp = 1.0\nH0 = 1.0\nunit_l = {unit_l:.12e}\nunit_d = {unit_d:.12e}\nunit_t = {unit_t:.12e}\n\
+             # HYDRO_TABLE\nx,y,z,rho,P,dx\n"
+        );
+        // Uniform 2x2x2 grid covering [-0.5, 0.5]^3 (centered at 0) with cell width dx = 0.5 (= 5 kpc).
+        for ix in [0, 1] {
+            for iy in [0, 1] {
+                for iz in [0, 1] {
+                    let x = -0.25 + 0.5 * ix as f64;
+                    let y = -0.25 + 0.5 * iy as f64;
+                    let z = -0.25 + 0.5 * iz as f64;
+                    payload.push_str(&format!("{x},{y},{z},1.0,1.0,0.5\n"));
+                }
+            }
+        }
+        let raw = parse_ramses_dataset(&payload, "ramses_grid").unwrap();
+        let rep = inspect_parsed_dataset(&raw, None, None).unwrap();
+        let (snap, _) =
+            convert_to_gas_snapshot(&raw, &rep.suggested_mapping, &rep.suggested_units, None)
+                .unwrap();
+
+        let index = crate::raycast::SpatialIndex::build(&snap);
+        let level = deposit_gas_level_cartesian_grid(
+            &snap,
+            &index,
+            [0.0, 0.0, 0.0],
+            5.0,
+            8,
+            VolumeField::NH,
+            0.0,
+            1, // non-root level skips radial mask so every voxel in [-5, 5]^3 is tested
+            crate::ionization::IonizationModel::default(),
+        );
+        let expected_log_nh = target_nh.log10() as f32;
+        assert_eq!(level.data.len(), 8 * 8 * 8);
+        for (idx, &v) in level.data.iter().enumerate() {
+            assert!(
+                v.is_finite() && (v - expected_log_nh).abs() < 1e-3,
+                "voxel {idx} expected log10(nH)={expected_log_nh} with zero cell-gap shrinkage, got {v}"
+            );
+        }
     }
 }

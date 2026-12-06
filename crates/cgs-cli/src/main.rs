@@ -1219,7 +1219,7 @@ struct EnvsArgs {
 
 #[derive(Subcommand)]
 enum EnvsSubcommand {
-    /// Show status of all bundled managed uv environments (cgm, sed, dyn, jax).
+    /// Show status of all bundled managed uv environments (cgm, sed, dyn, jax, ppxf, radex, cigale).
     Status {
         /// Include disk size computation for python and cache directories.
         #[arg(long, default_value_t = false)]
@@ -2453,6 +2453,7 @@ fn allowed_toolkit_payload_keys(slug: &str) -> Option<&'static [&'static str]> {
             "agn_alpha_ox",
             "constant_temperature_log",
             "t_grid_points",
+            "prefer_upstream",
         ]),
         "colossus" => Some(&[
             "cosmology_name",
@@ -8531,6 +8532,52 @@ mod tests {
         assert_eq!(run_body["fit_stats"]["converged"], true);
     }
 
+    #[tokio::test]
+    async fn test_cli_toolkit_galpy_gala_execution() {
+        assert!(Cli::try_parse_from(["cgs", "toolkit", "galpy-gala", "--status", "--json"]).is_ok());
+        assert!(Cli::try_parse_from([
+            "cgs",
+            "toolkit",
+            "galpy-gala",
+            "--payload",
+            "{\"preset_id\":\"pal5_bar\",\"integrator\":\"rk4\",\"t_total_gyr\":1.0,\"n_steps\":200}",
+            "--json"
+        ])
+        .is_ok());
+
+        let parsed = parse_toolkit_payload(Some(
+            "{\"preset_id\":\"pal5_bar\",\"integrator\":\"rk4\",\"t_total_gyr\":1.0,\"n_steps\":200,\"potential\":{\"include_bar\":true,\"bar_pattern_speed_kms_kpc\":40.0},\"stream\":{\"enabled\":true,\"progenitor_mass_msun\":50000.0,\"n_particles\":20,\"seed\":77}}",
+        ))
+        .expect("valid galpy-gala payload");
+        validate_toolkit_payload_keys("galpy-gala", &parsed).expect("allowed galpy-gala keys");
+
+        let state = local_app_state();
+        let (status_code, status_body) =
+            invoke_local_api_json(state.clone(), "GET", "/api/toolkits/galpy-gala/status", None)
+                .await
+                .expect("galpy-gala status call");
+        assert_eq!(status_code, 200);
+        assert_eq!(status_body["native_available"], true);
+        assert!(status_body.get("python_executable").is_none());
+
+        let (run_code, run_body) = invoke_local_api_json(
+            state,
+            "POST",
+            "/api/toolkits/galpy-gala/run",
+            Some(parsed),
+        )
+        .await
+        .expect("galpy-gala run call");
+        assert_eq!(run_code, 200);
+        assert_eq!(run_body["preset_id"], "pal5_bar");
+        assert_eq!(run_body["integrator"], "rk4");
+        assert_eq!(run_body["stream_particles"].as_array().unwrap().len(), 20);
+        assert!(run_body["run_galpy_gala_py"]
+            .as_str()
+            .unwrap()
+            .contains("v_rot = V0 - np.cross(omega_vec.value, X0.value)"));
+    }
+
     #[test]
     fn test_ai_tools_manifest_branding_and_property_descriptions() {
         let manifest = cgs_server::ai_workspace::build_tools_manifest();
@@ -8539,7 +8586,7 @@ mod tests {
             "Expected halosight/ branding, got {}",
             manifest.server
         );
-        assert_eq!(manifest.tools.len(), 23);
+        assert_eq!(manifest.tools.len(), 25);
         for tool in &manifest.tools {
             let props = tool
                 .input_schema
@@ -8674,11 +8721,38 @@ mod tests {
         );
 
         let (backends_code, backends_body) =
-            invoke_local_api_json(state, "GET", "/api/backends/status", None)
+            invoke_local_api_json(state.clone(), "GET", "/api/backends/status", None)
                 .await
                 .expect("backends status invoke");
         assert_eq!(backends_code, 200);
         assert!(backends_body.get("packages").and_then(|v| v.as_array()).is_some());
+
+        let (tyt_status_code, tyt_status_body) =
+            invoke_local_api_json(state.clone(), "GET", "/api/toolkits/trident-yt/status", None)
+                .await
+                .expect("trident-yt status invoke");
+        assert_eq!(tyt_status_code, 200);
+        assert_eq!(tyt_status_body["native_available"], true);
+
+        let (tyt_run_code, tyt_run_body) = invoke_local_api_json(
+            state,
+            "POST",
+            "/api/toolkits/trident-yt/run",
+            Some(serde_json::json!({
+                "sim_code": "IllustrisTNG",
+                "instrument": "COS-G130M",
+                "redshift": 0.1,
+                "ions": ["H I", "Mg II"]
+            })),
+        )
+        .await
+        .expect("trident-yt run invoke");
+        assert_eq!(tyt_run_code, 200);
+        assert_eq!(tyt_run_body["sim_meta"]["code"], "IllustrisTNG");
+        assert!(tyt_run_body["run_yt_trident_py"]
+            .as_str()
+            .unwrap()
+            .contains("ds.domain_width"));
     }
 
     #[tokio::test]
@@ -9111,5 +9185,25 @@ mod tests {
         let res = cgs_core::galax_toolkit::run_galax_toolkit(&req).expect("run galax");
         assert!((res.initial.x_kpc - (-12.5)).abs() < 1e-12);
         assert!(res.orbit.len() >= 10);
+    }
+
+    #[test]
+    fn test_envs_status_help_mentions_all_seven_bundled_groups() {
+        use clap::CommandFactory;
+        let cmd = Cli::command();
+        let envs_cmd = cmd.find_subcommand("envs").expect("envs subcommand");
+        let status_cmd = envs_cmd
+            .find_subcommand("status")
+            .expect("envs status subcommand");
+        let about = status_cmd
+            .get_about()
+            .map(|s| s.to_string())
+            .unwrap_or_default();
+        for group in ["cgm", "sed", "dyn", "jax", "ppxf", "radex", "cigale"] {
+            assert!(
+                about.contains(group),
+                "cgs envs status help must mention bundled group '{group}': {about}"
+            );
+        }
     }
 }

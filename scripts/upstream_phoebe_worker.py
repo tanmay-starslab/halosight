@@ -1,0 +1,264 @@
+#!/usr/bin/env python3
+"""Upstream PHOEBE 2.4+/2.5+ worker for HaloSight's Eclipsing Binary Studio.
+
+Reads a JSON payload on stdin containing the validated HaloSight PHOEBE run
+configuration, Roche geometry summary, and phase grid, executes a real
+upstream `phoebe` Bundle (`phoebe.default_binary`, `b.add_dataset('lc'/'rv')`,
+`b.run_compute`), and emits JSON on stdout with synthesized normalized light
+curves, primary/secondary radial velocities, and eclipse depth diagnostics.
+"""
+
+from __future__ import annotations
+
+import argparse
+import contextlib
+import json
+import math
+import sys
+from typing import Any
+
+
+PASSBAND_MAP = {
+    "johnson_v": "Johnson:V",
+    "johnson_b": "Johnson:B",
+    "tess": "TESS:T",
+    "kepler": "Kepler:mean",
+    "sloan_g": "SDSS:g",
+    "sloan_r": "SDSS:r",
+}
+
+
+def _finite_float(val: Any, default: float = 0.0) -> float:
+    try:
+        f = float(val)
+        return f if math.isfinite(f) else default
+    except (TypeError, ValueError):
+        return default
+
+
+def _sanitize_json(obj: Any) -> Any:
+    """Recursively replace non-finite floats so strict JSON serialization always succeeds."""
+    if isinstance(obj, bool):
+        return obj
+    if isinstance(obj, float):
+        return obj if math.isfinite(obj) else None
+    if isinstance(obj, dict):
+        return {k: _sanitize_json(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_sanitize_json(v) for v in obj]
+    return obj
+
+
+def _cyclic_dist(a: float, b: float) -> float:
+    dp = abs(a - b)
+    return min(dp, abs(1.0 - dp))
+
+
+def _set_if_present(bundle: Any, qualifier: str, value: Any, **kwargs: Any) -> None:
+    try:
+        bundle.set_value(qualifier, value=value, **kwargs)
+    except Exception:
+        pass
+
+
+def run_upstream_phoebe(payload: dict[str, Any]) -> dict[str, Any]:
+    with contextlib.redirect_stdout(sys.stderr):
+        return _run_upstream_phoebe_inner(payload)
+
+
+def _run_upstream_phoebe_inner(payload: dict[str, Any]) -> dict[str, Any]:
+    import numpy as np
+    import phoebe
+
+    cfg = payload["config"]
+    roche = payload["roche"]
+    derived = payload["derived"]
+    phases = [float(p) for p in payload["phases"]]
+    if len(phases) < 3:
+        raise ValueError("PHOEBE worker requires at least 3 phase points")
+
+    morphology = str(cfg.get("morphology", "detached"))
+    passband_key = str(cfg.get("passband", "kepler"))
+    passband_name = PASSBAND_MAP.get(passband_key, "Johnson:V")
+
+    period_days = float(cfg["period_days"])
+    q = float(cfg["mass_ratio_q"])
+    sma_rsun = float(derived["semi_major_axis_rsun"])
+    incl_deg = float(cfg["inclination_deg"])
+    ecc = float(cfg["eccentricity"])
+    omega_deg = float(cfg["omega_deg"])
+    gamma_kms = float(cfg["gamma_kms"])
+    teff1_k = float(cfg["teff1_k"])
+    teff2_k = float(cfg["teff2_k"])
+    r1_rsun = float(roche["r1_eff_rsun"])
+    r2_rsun = float(roche["r2_eff_rsun"])
+    fillout_factor = float(roche["fillout_factor"])
+    ld1_u1 = float(cfg["ld1_u1"])
+    ld1_u2 = float(cfg["ld1_u2"])
+    ld2_u1 = float(cfg["ld2_u1"])
+    ld2_u2 = float(cfg["ld2_u2"])
+    albedo1 = float(cfg["albedo1"])
+    albedo2 = float(cfg["albedo2"])
+    third_light = float(cfg["third_light"])
+    include_ellipsoidal = bool(cfg.get("include_ellipsoidal", True))
+    include_reflection = bool(cfg.get("include_reflection", True))
+
+    # Suppress verbose PHOEBE progress output so stdout remains pure JSON
+    if hasattr(phoebe, "logger"):
+        try:
+            phoebe.logger(clevel="ERROR")
+        except Exception:
+            pass
+    if hasattr(phoebe, "progressbars_off"):
+        try:
+            phoebe.progressbars_off()
+        except Exception:
+            pass
+
+    if morphology == "contact":
+        b = phoebe.default_binary(contact_binary=True)
+        b.flip_constraint("fillout_factor@contact_envelope", solve_for="requiv@primary")
+    else:
+        b = phoebe.default_binary()
+        if morphology == "semi_detached":
+            b.add_constraint("semidetached", "secondary")
+
+    # Orbital parameters
+    b.set_value("period@binary", period_days)
+    b.set_value("q@binary", q)
+    b.set_value("sma@binary", sma_rsun)
+    b.set_value("incl@binary", incl_deg)
+    if morphology != "contact":
+        b.set_value("ecc@binary", ecc)
+        b.set_value("per0@binary", omega_deg)
+    b.set_value("vgamma@system", gamma_kms)
+
+    # Component parameters
+    b.set_value("teff@primary", teff1_k)
+    b.set_value("teff@secondary", teff2_k)
+    if morphology == "detached":
+        b.set_value("requiv@primary", r1_rsun)
+        b.set_value("requiv@secondary", r2_rsun)
+    elif morphology == "semi_detached":
+        b.set_value("requiv@primary", r1_rsun)
+    elif morphology == "contact":
+        b.set_value("fillout_factor@contact_envelope", fillout_factor)
+
+    _set_if_present(b, "irrad_frac_refl_bol@primary", albedo1)
+    _set_if_present(b, "irrad_frac_refl_bol@secondary", albedo2)
+
+    times = np.asarray(phases, dtype=float) * period_days
+    try:
+        b.add_dataset("lc", compute_times=times, passband=passband_name, dataset="lc01")
+    except Exception:
+        b.add_dataset("lc", compute_times=times, passband="Johnson:V", dataset="lc01")
+
+    b.add_dataset("rv", compute_times=times, dataset="rv01")
+
+    # Configure atmosphere & limb darkening for deterministic offline synthesis
+    _set_if_present(b, "atm@primary", "blackbody")
+    _set_if_present(b, "atm@secondary", "blackbody")
+    _set_if_present(b, "ntriangles@primary", 600)
+    _set_if_present(b, "ntriangles@secondary", 600)
+    _set_if_present(b, "l3_mode@lc01", "fraction")
+    _set_if_present(b, "l3_frac@lc01", third_light)
+    _set_if_present(b, "ld_mode@primary@lc01", "manual")
+    _set_if_present(b, "ld_func@primary@lc01", "quadratic")
+    _set_if_present(b, "ld_coeffs@primary@lc01", [ld1_u1, ld1_u2])
+    _set_if_present(b, "ld_mode@secondary@lc01", "manual")
+    _set_if_present(b, "ld_func@secondary@lc01", "quadratic")
+    _set_if_present(b, "ld_coeffs@secondary@lc01", [ld2_u1, ld2_u2])
+    _set_if_present(b, "ld_mode_bol@primary", "manual")
+    _set_if_present(b, "ld_mode_bol@secondary", "manual")
+
+    if morphology != "contact" and not include_ellipsoidal:
+        _set_if_present(b, "distortion_method@primary", "sphere")
+        _set_if_present(b, "distortion_method@secondary", "sphere")
+
+    irrad_method = "horvat" if include_reflection else "none"
+    b.run_compute(irrad_method=irrad_method, model="halosight_model")
+
+    fluxes_raw = np.asarray(b.get_value("fluxes@lc01@halosight_model"), dtype=float)
+    rv1_arr = np.asarray(b.get_value("rvs@primary@rv01@halosight_model"), dtype=float)
+    rv2_arr = np.asarray(b.get_value("rvs@secondary@rv01@halosight_model"), dtype=float)
+
+    if len(fluxes_raw) != len(phases) or len(rv1_arr) != len(phases) or len(rv2_arr) != len(phases):
+        raise RuntimeError("PHOEBE model output length mismatch with requested phase grid")
+
+    # Normalize light curve using out-of-eclipse points (top quartile median)
+    finite_flux = fluxes_raw[np.isfinite(fluxes_raw) & (fluxes_raw > 0.0)]
+    if finite_flux.size == 0:
+        raise RuntimeError("PHOEBE returned non-finite or non-positive fluxes")
+    q75 = float(np.percentile(finite_flux, 75))
+    ooe_flux = finite_flux[finite_flux >= q75 * 0.995]
+    norm_flux = float(np.median(ooe_flux)) if ooe_flux.size > 0 else float(np.max(finite_flux))
+    norm_flux = max(norm_flux, 1e-12)
+
+    flux_norm_list = [
+        max(_finite_float(f, norm_flux) / norm_flux, 1e-6)
+        for f in fluxes_raw
+    ]
+    delta_mag_list = [-2.5 * math.log10(f) for f in flux_norm_list]
+
+    # Eclipse depth diagnostics using the same non-overlapping windows as cgs-core
+    sec_phase = float(derived.get("secondary_eclipse_phase", 0.5))
+    sec_wrapped = sec_phase - 1.0 if sec_phase > 0.5 else sec_phase
+    conj_sep = min(sec_phase, 1.0 - sec_phase)
+    depth_window = min(0.15, 0.45 * conj_sep)
+
+    pri_candidates = [
+        f for ph, f in zip(phases, flux_norm_list) if _cyclic_dist(ph, 0.0) <= depth_window
+    ]
+    sec_candidates = [
+        f for ph, f in zip(phases, flux_norm_list) if _cyclic_dist(ph, sec_wrapped) <= depth_window
+    ]
+    pri_min = min(pri_candidates) if pri_candidates else 1.0
+    sec_min = min(sec_candidates) if sec_candidates else 1.0
+
+    primary_depth = _finite_float(max(0.0, 1.0 - pri_min), 0.0)
+    secondary_depth = _finite_float(max(0.0, 1.0 - sec_min), 0.0)
+    primary_mag = _finite_float(-2.5 * math.log10(max(pri_min, 1e-6)), 0.0)
+    secondary_mag = _finite_float(-2.5 * math.log10(max(sec_min, 1e-6)), 0.0)
+
+    version = str(getattr(phoebe, "__version__", "unknown"))
+    return {
+        "engine_mode": "upstream_phoebe",
+        "engine_used": "upstream_phoebe",
+        "engine_label": f"Upstream PHOEBE {version} (Python)",
+        "upstream_version": version,
+        "flux_norm": flux_norm_list,
+        "delta_mag": delta_mag_list,
+        "rv1_kms": [_finite_float(v, 0.0) for v in rv1_arr],
+        "rv2_kms": [_finite_float(v, 0.0) for v in rv2_arr],
+        "primary_eclipse_depth": primary_depth,
+        "secondary_eclipse_depth": secondary_depth,
+        "primary_eclipse_mag": primary_mag,
+        "secondary_eclipse_mag": secondary_mag,
+    }
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="HaloSight upstream PHOEBE worker")
+    parser.add_argument("--mode", choices=["run"], default="run")
+    args = parser.parse_args()
+
+    real_stdout = sys.stdout
+    raw = sys.stdin.read()
+    if not raw.strip():
+        sys.stderr.write("Empty stdin payload\n")
+        return 2
+    payload = json.loads(raw)
+
+    if args.mode == "run":
+        with contextlib.redirect_stdout(sys.stderr):
+            result = run_upstream_phoebe(payload)
+        real_stdout.write(json.dumps(_sanitize_json(result), allow_nan=False))
+        real_stdout.flush()
+        return 0
+
+    sys.stderr.write(f"Unsupported mode: {args.mode}\n")
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

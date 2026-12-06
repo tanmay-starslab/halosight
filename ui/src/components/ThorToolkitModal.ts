@@ -9,6 +9,7 @@ import { uisfx } from '../utils/uisfx';
 import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 import {
   TOOLKIT_UPLOAD_ACCEPT,
   exportToolkitJson,
@@ -212,11 +213,13 @@ export class ThorToolkitModal {
   private presets: ThorPreset[] = [];
   private runAbortController: AbortController | null = null;
   private statusAbortController: AbortController | null = null;
+  private upstreamAbortController: AbortController | null = null;
   private errorMsg: string | null = null;
   private activeDiagTab: 'summary' | 'voronoi' | 'script' = 'summary';
   private resizeObservers: ResizeObserver[] = [];
   private keydownHandler: ((e: KeyboardEvent) => void) | null = null;
   private themeObserver: MutationObserver | null = null;
+  private tablistCleanup: (() => void) | null = null;
   private previouslyFocused: HTMLElement | null = null;
 
   constructor(opts: ThorToolkitModalOptions = {}) {
@@ -227,11 +230,15 @@ export class ThorToolkitModal {
 
   public open(options?: { popout?: boolean; presetId?: string | null }): void {
     this.isPopout = Boolean(options?.popout);
-    this.previouslyFocused = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const active = document.activeElement;
+    this.previouslyFocused =
+      active instanceof HTMLElement && active !== document.body && active !== document.documentElement
+        ? active
+        : null;
     this.el.hidden = false;
-    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.el.setAttribute('aria-hidden', 'false');
     this.el.classList.toggle('thor-modal-popout', this.isPopout);
+    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.isOpen = true;
     uisfx.play('popover-open');
     const closeBtn = this.el.querySelector<HTMLElement>('[data-thor-close]');
@@ -240,29 +247,55 @@ export class ThorToolkitModal {
     if (options?.presetId) {
       this.applyPreset(options.presetId);
     } else {
+      this.syncInputsToDom();
       void this.runSimulation();
     }
   }
 
-  public close(opts?: { silent?: boolean }): void {
-    this.focusTrap?.deactivate();
-    if (!this.isOpen) return;
-    this.el.hidden = true;
-    this.el.setAttribute('aria-hidden', 'true');
-    this.isOpen = false;
-    if (!opts?.silent) uisfx.play('popover-close');
-    if (this.previouslyFocused && document.contains(this.previouslyFocused)) {
-      this.previouslyFocused.focus();
-    }
-    this.previouslyFocused = null;
+  public isModalOpen(): boolean {
+    return this.isOpen;
   }
 
-  public destroy(): void {
-    this.focusTrap?.destroy();
+  public close(opts?: { silent?: boolean }): void {
     this.runAbortController?.abort();
     this.runAbortController = null;
     this.statusAbortController?.abort();
     this.statusAbortController = null;
+    this.upstreamAbortController?.abort();
+    this.upstreamAbortController = null;
+    if (!this.isOpen) {
+      this.focusTrap?.deactivate({ restoreFocus: false });
+      return;
+    }
+    this.el.hidden = true;
+    this.el.setAttribute('aria-hidden', 'true');
+    this.isOpen = false;
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
+    if (!opts?.silent) uisfx.play('popover-close');
+    const prev = this.previouslyFocused;
+    this.previouslyFocused = null;
+    if (
+      !opts?.silent &&
+      prev &&
+      prev !== document.body &&
+      prev !== document.documentElement &&
+      document.contains(prev) &&
+      document.activeElement !== prev
+    ) {
+      prev.focus();
+    }
+  }
+
+  public destroy(): void {
+    this.focusTrap?.destroy();
+    this.tablistCleanup?.();
+    this.tablistCleanup = null;
+    this.runAbortController?.abort();
+    this.runAbortController = null;
+    this.statusAbortController?.abort();
+    this.statusAbortController = null;
+    this.upstreamAbortController?.abort();
+    this.upstreamAbortController = null;
     for (const ro of this.resizeObservers) {
       ro.disconnect();
     }
@@ -718,17 +751,17 @@ export class ThorToolkitModal {
             <div class="thor-field">
               <label class="thor-field-row" for="thor-col-density">
                 <span>Column Density log₁₀(N / cm⁻²)</span>
-                <span class="thor-field-val" data-thor-val="log10_column_density_cm2">19.20</span>
+                <span class="thor-field-val" data-thor-val="log10_column_density_cm2">20.00</span>
               </label>
-              <input id="thor-col-density" type="range" class="thor-range" min="12.0" max="21.5" step="0.1" value="19.2" data-thor-input="log10_column_density_cm2" aria-label="Column density log10 N" />
+              <input id="thor-col-density" type="range" class="thor-range" min="12.0" max="21.5" step="0.1" value="20.0" data-thor-input="log10_column_density_cm2" aria-label="Column density log10 N" />
             </div>
 
             <div class="thor-field">
               <label class="thor-field-row" for="thor-v-exp">
                 <span>Radial Velocity v_exp (km/s)</span>
-                <span class="thor-field-val" data-thor-val="v_exp_kms">+200</span>
+                <span class="thor-field-val" data-thor-val="v_exp_kms">+150</span>
               </label>
-              <input id="thor-v-exp" type="range" class="thor-range" min="-600" max="600" step="10" value="200" data-thor-input="v_exp_kms" aria-label="Radial velocity v_exp in km/s" />
+              <input id="thor-v-exp" type="range" class="thor-range" min="-600" max="600" step="10" value="150" data-thor-input="v_exp_kms" aria-label="Radial velocity v_exp in km/s" />
             </div>
 
             <div class="thor-field">
@@ -745,6 +778,38 @@ export class ThorToolkitModal {
                 <span class="thor-field-val" data-thor-val="r_outer_kpc">100</span>
               </label>
               <input id="thor-r-outer" type="range" class="thor-range" min="20" max="300" step="5" value="100" data-thor-input="r_outer_kpc" aria-label="Halo outer radius R_vir in kpc" />
+            </div>
+
+            <div class="thor-field">
+              <label class="thor-field-row" for="thor-temperature">
+                <span>Gas Temperature T (K)</span>
+                <span class="thor-field-val" data-thor-val="temperature_k">10000</span>
+              </label>
+              <input id="thor-temperature" type="number" class="thor-input" min="100" max="10000000" step="500" value="10000" data-thor-input="temperature_k" aria-label="Gas temperature in Kelvin" />
+            </div>
+
+            <div class="thor-field">
+              <label class="thor-field-row" for="thor-v-turb">
+                <span>Turbulent Velocity v_turb (km/s)</span>
+                <span class="thor-field-val" data-thor-val="v_turb_kms">15</span>
+              </label>
+              <input id="thor-v-turb" type="range" class="thor-range" min="0" max="300" step="5" value="15" data-thor-input="v_turb_kms" aria-label="Turbulent velocity v_turb in km/s" />
+            </div>
+
+            <div class="thor-field">
+              <label class="thor-field-row" for="thor-redshift">
+                <span>Redshift z</span>
+                <span class="thor-field-val" data-thor-val="redshift">2.00</span>
+              </label>
+              <input id="thor-redshift" type="range" class="thor-range" min="0" max="12" step="0.1" value="2.0" data-thor-input="redshift" aria-label="Source redshift z" />
+            </div>
+
+            <div class="thor-field">
+              <label class="thor-field-row" for="thor-intrinsic-fwhm">
+                <span>Intrinsic Line FWHM (km/s)</span>
+                <span class="thor-field-val" data-thor-val="intrinsic_fwhm_kms">120</span>
+              </label>
+              <input id="thor-intrinsic-fwhm" type="range" class="thor-range" min="10" max="600" step="10" value="120" data-thor-input="intrinsic_fwhm_kms" aria-label="Intrinsic line FWHM in km/s" />
             </div>
 
             <div class="thor-field">
@@ -794,24 +859,24 @@ export class ThorToolkitModal {
               <div class="thor-panel">
                 <h3 class="thor-panel-title">Emergent Resonant Spectrum</h3>
                 <div class="thor-canvas-wrap" data-thor-spec-wrap>
-                  <canvas data-thor-spec-canvas></canvas>
+                  <canvas role="img" data-thor-spec-canvas aria-label="Emergent Resonant Spectrum"></canvas>
                 </div>
               </div>
               <div class="thor-panel">
                 <h3 class="thor-panel-title">Radial Surface Brightness Profile SB(r)</h3>
                 <div class="thor-canvas-wrap" data-thor-sb-wrap>
-                  <canvas data-thor-sb-canvas></canvas>
+                  <canvas role="img" data-thor-sb-canvas aria-label="Thor diagnostic plot"></canvas>
                 </div>
               </div>
             </section>
 
             <section class="thor-panel">
-              <div class="thor-tabs">
-                <button type="button" class="thor-tab active" data-thor-tab="summary">Scattering &amp; Escape Diagnostics</button>
-                <button type="button" class="thor-tab" data-thor-tab="voronoi">Voronoi Mesh Shells</button>
-                <button type="button" class="thor-tab" data-thor-tab="script">Python &amp; BibTeX</button>
+              <div class="thor-tabs" role="tablist" aria-label="THOR diagnostics" data-thor-tablist>
+                <button type="button" class="thor-tab active" role="tab" id="thor-tab-summary" aria-selected="true" aria-controls="thor-tabpanel-body" tabindex="0" data-thor-tab="summary">Scattering &amp; Escape Diagnostics</button>
+                <button type="button" class="thor-tab" role="tab" id="thor-tab-voronoi" aria-selected="false" aria-controls="thor-tabpanel-body" tabindex="-1" data-thor-tab="voronoi">Voronoi Mesh Shells</button>
+                <button type="button" class="thor-tab" role="tab" id="thor-tab-script" aria-selected="false" aria-controls="thor-tabpanel-body" tabindex="-1" data-thor-tab="script">Python &amp; BibTeX</button>
               </div>
-              <div data-thor-tab-body></div>
+              <div id="thor-tabpanel-body" role="tabpanel" aria-labelledby="thor-tab-summary" tabindex="0" data-thor-tab-body></div>
             </section>
           </main>
         </div>
@@ -874,14 +939,17 @@ export class ThorToolkitModal {
       el.addEventListener('change', () => this.readInputsFromDom());
     });
 
-    overlay.querySelectorAll<HTMLButtonElement>('[data-thor-tab]').forEach((btn) => {
+    const tablistEl = overlay.querySelector<HTMLElement>('[data-thor-tablist]');
+    const tabBtns = Array.from(overlay.querySelectorAll<HTMLButtonElement>('[data-thor-tab]'));
+    this.tablistCleanup = bindRovingTablist(tablistEl, '[data-thor-tab]');
+    tabBtns.forEach((btn) => {
       btn.addEventListener('click', () => {
         const tab = btn.dataset.thorTab as 'summary' | 'voronoi' | 'script' | undefined;
         if (!tab) return;
         this.activeDiagTab = tab;
-        overlay.querySelectorAll('[data-thor-tab]').forEach((t) => {
-          t.classList.toggle('active', t === btn);
-        });
+        syncRovingTablistState(tabBtns, (t) => t === btn);
+        const panel = overlay.querySelector<HTMLElement>('[data-thor-tab-body]');
+        if (panel && btn.id) panel.setAttribute('aria-labelledby', btn.id);
         this.renderDiagTab();
       });
     });
@@ -957,6 +1025,7 @@ export class ThorToolkitModal {
       attributes: true,
       attributeFilter: ['data-theme'],
     });
+    this.syncInputsToDom();
   }
 
   private applyPreset(presetId: string): void {
@@ -993,6 +1062,10 @@ export class ThorToolkitModal {
     setVal('v_exp_kms', String(this.req.v_exp_kms));
     setVal('tau_dust', String(this.req.tau_dust));
     setVal('r_outer_kpc', String(this.req.r_outer_kpc));
+    setVal('temperature_k', String(this.req.temperature_k));
+    setVal('v_turb_kms', String(this.req.v_turb_kms));
+    setVal('redshift', String(this.req.redshift));
+    setVal('intrinsic_fwhm_kms', String(this.req.intrinsic_fwhm_kms));
     setVal('n_voronoi_cells', String(this.req.n_voronoi_cells));
     setVal('n_photons', String(this.req.n_photons));
     setVal('seed', String(this.req.seed));
@@ -1009,7 +1082,8 @@ export class ThorToolkitModal {
     if (!this.el) return;
     const num = (key: string, fallback: number): number => {
       const el = this.el?.querySelector<HTMLInputElement>(`[data-thor-input="${key}"]`);
-      const v = el ? Number(el.value) : fallback;
+      if (!el || el.value.trim() === '') return fallback;
+      const v = Number(el.value);
       return Number.isFinite(v) ? v : fallback;
     };
     const lineEl = this.el.querySelector<HTMLSelectElement>('[data-thor-input="line"]');
@@ -1018,17 +1092,25 @@ export class ThorToolkitModal {
 
     this.req = {
       ...this.req,
+      preset_id: 'custom',
       line: (lineEl?.value as ThorResonantLine) || 'lya',
       velocity_profile: (vpEl?.value as ThorVelocityProfile) || 'constant_shell',
       log10_column_density_cm2: num('log10_column_density_cm2', this.req.log10_column_density_cm2),
       v_exp_kms: num('v_exp_kms', this.req.v_exp_kms),
       tau_dust: num('tau_dust', this.req.tau_dust),
       r_outer_kpc: num('r_outer_kpc', this.req.r_outer_kpc),
+      temperature_k: Math.min(1e7, Math.max(100, num('temperature_k', this.req.temperature_k))),
+      v_turb_kms: Math.min(300, Math.max(0, num('v_turb_kms', this.req.v_turb_kms))),
+      redshift: Math.min(12, Math.max(0, num('redshift', this.req.redshift))),
+      intrinsic_fwhm_kms: Math.min(1000, Math.max(10, num('intrinsic_fwhm_kms', this.req.intrinsic_fwhm_kms))),
       n_voronoi_cells: Math.round(num('n_voronoi_cells', this.req.n_voronoi_cells)),
       n_photons: Math.round(num('n_photons', this.req.n_photons)),
       seed: Math.max(0, Math.round(num('seed', this.req.seed))),
       core_skipping: csEl ? csEl.checked : true,
     };
+    this.el.querySelectorAll<HTMLButtonElement>('[data-thor-preset]').forEach((btn) => {
+      btn.classList.remove('active');
+    });
     this.updateSliderReadouts();
   }
 
@@ -1042,6 +1124,10 @@ export class ThorToolkitModal {
     setTxt('v_exp_kms', `${this.req.v_exp_kms >= 0 ? '+' : ''}${this.req.v_exp_kms.toFixed(0)}`);
     setTxt('tau_dust', this.req.tau_dust.toFixed(2));
     setTxt('r_outer_kpc', this.req.r_outer_kpc.toFixed(0));
+    setTxt('temperature_k', this.req.temperature_k.toFixed(0));
+    setTxt('v_turb_kms', this.req.v_turb_kms.toFixed(0));
+    setTxt('redshift', this.req.redshift.toFixed(2));
+    setTxt('intrinsic_fwhm_kms', this.req.intrinsic_fwhm_kms.toFixed(0));
     setTxt('n_voronoi_cells', String(this.req.n_voronoi_cells));
     setTxt('n_photons', String(this.req.n_photons));
   }
@@ -1093,17 +1179,27 @@ export class ThorToolkitModal {
       const ds = await parseUploadedToolkitFile(file);
       this.uploadedDataset = ds;
       const meta = ds.metadata;
-      if (typeof meta.log10_column_density_cm2 === 'number') {
-        this.req.log10_column_density_cm2 = meta.log10_column_density_cm2;
+      const clamp = (v: number, lo: number, hi: number) => Math.min(hi, Math.max(lo, v));
+      if (typeof meta.log10_column_density_cm2 === 'number' && Number.isFinite(meta.log10_column_density_cm2)) {
+        this.req.log10_column_density_cm2 = clamp(meta.log10_column_density_cm2, 10.0, 22.5);
       }
-      if (typeof meta.v_exp_kms === 'number') {
-        this.req.v_exp_kms = meta.v_exp_kms;
+      if (typeof meta.v_exp_kms === 'number' && Number.isFinite(meta.v_exp_kms)) {
+        this.req.v_exp_kms = clamp(meta.v_exp_kms, -1000, 1000);
       }
-      if (typeof meta.tau_dust === 'number') {
-        this.req.tau_dust = meta.tau_dust;
+      if (typeof meta.tau_dust === 'number' && Number.isFinite(meta.tau_dust)) {
+        this.req.tau_dust = clamp(meta.tau_dust, 0, 20);
       }
-      if (typeof meta.redshift === 'number') {
-        this.req.redshift = meta.redshift;
+      const metaZ =
+        typeof meta.redshift === 'number' && Number.isFinite(meta.redshift)
+          ? meta.redshift
+          : typeof meta.z === 'number' && Number.isFinite(meta.z)
+            ? meta.z
+            : null;
+      if (metaZ !== null) {
+        this.req.redshift = clamp(metaZ, 0, 12);
+      }
+      if (typeof meta.temperature_k === 'number' && Number.isFinite(meta.temperature_k)) {
+        this.req.temperature_k = clamp(meta.temperature_k, 100, 1e7);
       }
       const pairs = extractNumericPairs(
         ds,
@@ -1111,9 +1207,20 @@ export class ThorToolkitModal {
         ['flux_normalized', 'flux', 'intensity', 'sb_normalized'],
       );
       if (pairs && pairs.xs.length >= 2) {
-        const maxY = Math.max(...pairs.ys.map((v) => Math.abs(v)), 1e-12);
-        const normYs = maxY > 1.5 ? pairs.ys.map((v) => v / maxY) : pairs.ys;
-        this.uploadedSpectrumOverlay = { xs: pairs.xs, ys: normYs };
+        const isWavelengthCol = /wave|lam/i.test(pairs.xCol);
+        const restLam =
+          this.req.line === 'mgii' ? 2796.352 : this.req.line === 'civ' ? 1548.204 : 1215.6701;
+        const cKms = 299792.458;
+        const convertedXs = isWavelengthCol
+          ? pairs.xs.map((lam) => {
+              const lamRest =
+                this.req.redshift > 0.05 && lam > restLam * 1.15 ? lam / (1 + this.req.redshift) : lam;
+              return (cKms * (lamRest - restLam)) / restLam;
+            })
+          : pairs.xs;
+        const maxY = Math.max(...pairs.ys.map((v) => Math.abs(v)));
+        const normYs = maxY > 0 ? pairs.ys.map((v) => v / maxY) : pairs.ys;
+        this.uploadedSpectrumOverlay = { xs: convertedXs, ys: normYs };
       } else {
         this.uploadedSpectrumOverlay = null;
       }
@@ -1154,16 +1261,23 @@ export class ThorToolkitModal {
   }
 
   private async runUpstreamThor(): Promise<void> {
+    this.upstreamAbortController?.abort();
+    const ctrl = new AbortController();
+    this.upstreamAbortController = ctrl;
+    this.errorMsg = null;
+    this.renderError();
     try {
       const resp = await fetch(`${API_BASE}/api/upstream-rt/run`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: ctrl.signal,
         body: JSON.stringify({
           engine: 'thor',
-          mode: 'upstream',
+          prefer_upstream: true,
           params: {
             engine: 'thor',
             model_name: this.req.preset_id,
+            line: this.req.line,
             log_nh_stop: this.req.log10_column_density_cm2,
             temperature_k: this.req.temperature_k,
             redshift: this.req.redshift,
@@ -1174,6 +1288,7 @@ export class ThorToolkitModal {
         }),
       });
       const out = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
+      if (ctrl.signal.aborted || !this.isOpen) return;
       if (resp.ok && out.engine_mode === 'upstream') {
         this.upstreamResult = out;
         this.activeEngineMode = 'upstream';
@@ -1181,9 +1296,22 @@ export class ThorToolkitModal {
         this.opts.onNotify?.('Real Upstream THOR completed', 'Executed via upstream RT worker');
         return;
       }
-    } catch {
-      // Fall through to honest Analytical Preview
+      const detail =
+        typeof out.error === 'string' && out.error.trim()
+          ? out.error.trim()
+          : typeof out.provenance_note === 'string' && out.provenance_note.trim()
+            ? out.provenance_note.trim()
+            : `Upstream THOR execution unavailable (HTTP ${resp.status}); showing Analytical Preview.`;
+      this.errorMsg = detail;
+      this.renderError();
+      this.opts.onNotify?.('THOR Upstream Unavailable', detail);
+    } catch (err) {
+      if (ctrl.signal.aborted || !this.isOpen) return;
+      const msg = err instanceof Error ? err.message : String(err);
+      this.errorMsg = `Upstream THOR request failed: ${msg}`;
+      this.renderError();
     }
+    if (!this.isOpen) return;
     this.activeEngineMode = 'analytical_preview';
     this.renderEngineBadge();
   }
@@ -1197,7 +1325,7 @@ export class ThorToolkitModal {
         fetch(`${API_BASE}/api/toolkits/thor/status`, { signal: ctrl.signal }),
         fetch(`${API_BASE}/api/upstream-rt/status`, { signal: ctrl.signal }).catch(() => null),
       ]);
-      if (ctrl.signal.aborted) return;
+      if (ctrl.signal.aborted || !this.isOpen) return;
       if (resp.ok) {
         this.status = (await resp.json()) as ThorBridgeStatus;
       }
@@ -1205,6 +1333,7 @@ export class ThorToolkitModal {
         const rt = (await rtResp.json().catch(() => null)) as {
           engines?: Array<{ id: string; available: boolean; version?: string | null }>;
         } | null;
+        if (ctrl.signal.aborted || !this.isOpen) return;
         const thorEng = rt?.engines?.find((e) => e.id === 'thor');
         if (thorEng) {
           this.rtUpstreamAvailable = thorEng.available;
@@ -1213,6 +1342,7 @@ export class ThorToolkitModal {
       }
       this.renderEngineBadge();
     } catch {
+      if (ctrl.signal.aborted || !this.isOpen) return;
       // Status badge stays on Analytical Preview
       this.renderEngineBadge();
     }
@@ -1242,7 +1372,7 @@ export class ThorToolkitModal {
         throw new Error(errPayload.error || `HTTP ${resp.status}`);
       }
       const data = (await resp.json()) as ThorToolkitResult;
-      if (this.runAbortController !== controller) return;
+      if (this.runAbortController !== controller || controller.signal.aborted || !this.isOpen) return;
       this.result = data;
       if (Array.isArray(data.presets) && data.presets.length > 0) {
         this.presets = data.presets;
@@ -1252,7 +1382,7 @@ export class ThorToolkitModal {
       this.drawSpectrumCanvas();
       this.drawSbCanvas();
     } catch (err) {
-      if (controller.signal.aborted) return;
+      if (controller.signal.aborted || !this.isOpen) return;
       this.errorMsg = err instanceof Error ? err.message : 'Failed to run THOR MCRT simulation';
       this.renderError();
     } finally {
@@ -1391,8 +1521,8 @@ export class ThorToolkitModal {
       `;
     } else {
       body.innerHTML = `
-        <pre class="thor-code">${escapeHtml(this.result.run_thor_py)}</pre>
-        <pre class="thor-code" style="margin-top:8px;">${escapeHtml(this.result.bibtex)}</pre>
+        <pre class="thor-code" tabindex="0">${escapeHtml(this.result.run_thor_py)}</pre>
+        <pre class="thor-code" tabindex="0" style="margin-top:8px;">${escapeHtml(this.result.bibtex)}</pre>
       `;
     }
   }
@@ -1554,6 +1684,10 @@ export class ThorToolkitModal {
     ctx.fillText('Emergent', padL + 8, padT + 14);
     ctx.fillStyle = pal.secondary;
     ctx.fillText('Intrinsic (dashed)', padL + 78, padT + 14);
+    if (this.uploadedSpectrumOverlay && this.uploadedSpectrumOverlay.xs.length > 0) {
+      ctx.fillStyle = pal.accent;
+      ctx.fillText('Uploaded', padL + 206, padT + 14);
+    }
   }
 
   private drawSbCanvas(): void {

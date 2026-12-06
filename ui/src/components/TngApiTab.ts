@@ -793,7 +793,7 @@ export class TngApiTab {
         <button
           type="button"
           class="tng-mode-btn is-active"
-          role="tab"
+          role="tab" tabindex="0"
           aria-selected="true"
           data-tng-mode="cutout_only"
           data-mode-alias="cutout-only"
@@ -801,7 +801,7 @@ export class TngApiTab {
         <button
           type="button"
           class="tng-mode-btn"
-          role="tab"
+          role="tab" tabindex="-1"
           aria-selected="false"
           data-tng-mode="spectra_only"
           data-mode-alias="spectra-only"
@@ -809,7 +809,7 @@ export class TngApiTab {
         <button
           type="button"
           class="tng-mode-btn"
-          role="tab"
+          role="tab" tabindex="-1"
           aria-selected="false"
           data-tng-mode="cutout_and_spectra"
           data-mode-alias="both"

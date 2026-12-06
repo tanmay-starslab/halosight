@@ -201,8 +201,8 @@ pub use atlas::{
 };
 pub use bagpipes_toolkit::{
     bagpipes_bibtex, calzetti_k_lambda, cosmic_age_gyr as bagpipes_cosmic_age_gyr,
-    detect_local_bagpipes_engine, dust_attenuation_ratio as bagpipes_dust_attenuation_ratio,
-    generate_bagpipes_python_script,
+    detect_local_bagpipes_engine, detect_local_bagpipes_engine_with_python,
+    dust_attenuation_ratio as bagpipes_dust_attenuation_ratio, generate_bagpipes_python_script,
     luminosity_distance_mpc as bagpipes_luminosity_distance_mpc,
     redshift_from_cosmic_age as bagpipes_redshift_from_cosmic_age, run_bagpipes_studio,
     BagpipesDustLaw, BagpipesEngineStatus, BagpipesPhotometryPoint, BagpipesPosteriorParam,
@@ -707,11 +707,12 @@ pub use raycast::{
 };
 pub use regions::{
     compute_auto_contour_levels, compute_region_stats, compute_region_stats_f32,
-    decimate_minmax_envelope, extract_iso_contours, extract_pv_slice, format_ds9_regions,
-    parse_ds9_regions, planck18_angular_diameter_distance_mpc, smooth_grid_gaussian,
-    wcs_kpc_per_arcsec, wcs_kpc_per_arcsec_or_distance, wcs_scale_info, DecimatedProfile,
-    Ds9RegionFile, IsoContourLevel, PvSliceResult, PvSlit, RadialProfilePoint, Region2D,
-    RegionStats, WcsScaleInfo,
+    decimate_minmax_envelope, extract_iso_contours, extract_pv_slice,
+    extract_pv_slice_with_distance, format_ds9_regions, format_ds9_regions_with_meta,
+    parse_ds9_regions, planck18_angular_diameter_distance_mpc, slit_position_angle_deg,
+    smooth_grid_gaussian, wcs_kpc_per_arcsec, wcs_kpc_per_arcsec_or_distance, wcs_scale_info,
+    DecimatedProfile, Ds9RegionFile, Ds9RegionMeta, IsoContourLevel, PvSliceResult, PvSlit,
+    RadialProfilePoint, Region2D, RegionStats, WcsScaleInfo,
 };
 pub use roi::{
     cast_ion_bundle_from_snapshot, compute_bundle_summary, compute_histogram_from_values,
@@ -831,15 +832,19 @@ pub use athena_toolkit::{
     ATHENA_PLUTO_BIBTEX,
 };
 pub use phoebe_toolkit::{
-    detect_phoebe_bridge, eggleton_roche_radius, generate_run_phoebe_py,
-    limb_darkened_obscured_fraction, phoebe_bibtex, roche_potential, run_phoebe_toolkit,
+    compute_observed_comparison, detect_phoebe_bridge, detect_phoebe_bridge_with_python,
+    eggleton_roche_radius, generate_run_phoebe_py, limb_darkened_obscured_fraction,
+    parse_observed_phoebe_table, phoebe_bibtex, roche_potential, run_phoebe_toolkit,
     sanitize_identifier as sanitize_phoebe_identifier, solve_kepler_equation, solve_x_l1,
-    solve_x_l2, BinaryMorphology, PhoebeBridgeStatus, PhoebeDerivedMetrics, PhoebeLightCurvePoint,
-    PhoebePassband, PhoebeRocheGeometry, PhoebeRunRequest, PhoebeRunResponse, PhoebeRvPoint,
-    RocheContourPoint,
+    solve_x_l2, solve_x_l3, validate_and_clamp_request as validate_phoebe_request,
+    BinaryMorphology, ObservedLcPoint, ObservedLcResidual, ObservedRvPoint, ObservedRvResidual,
+    ParsedObservedPhoebeData, PhoebeBridgeStatus, PhoebeDerivedMetrics, PhoebeLightCurvePoint,
+    PhoebeObservedComparison, PhoebePassband, PhoebeRocheGeometry, PhoebeRunRequest,
+    PhoebeRunResponse, PhoebeRvPoint, RocheContourPoint,
 };
 pub use prospector_toolkit::{
-    compute_sfh_bins, detect_prospector_bridge, generate_run_prospector_py, kriek_conroy_tau,
+    compute_sfh_bins, detect_prospector_bridge, detect_prospector_bridge_with_python,
+    generate_run_prospector_py, kriek_conroy_tau,
     prospector_age_of_universe_gyr, prospector_luminosity_distance_mpc, run_prospector_studio,
     ObservedPhotometryPoint, ProspectorBridgeStatus, ProspectorDerivedProperties,
     ProspectorPhotometryBand, ProspectorPosteriorParam, ProspectorRunRequest,
@@ -1029,12 +1034,13 @@ pub use mesa_toolkit::{
 };
 pub use gizmo_fire_toolkit::{
     compute_fire2_loading_factors, compute_virial_properties, detect_gizmo_fire_bridge,
-    evaluate_ks_point, generate_fire_studio_script, generate_gizmo_analysis_script,
-    gizmo_fire_bibtex, nfw_escape_velocity_kms as gizmo_nfw_escape_velocity_kms,
-    run_gizmo_fire_toolkit, sanitize_identifier as gizmo_sanitize_identifier,
-    GizmoFireBridgeStatus, GizmoFirePreset, GizmoFirePresetSpec, GizmoFireRequest,
-    GizmoFireResolvedConfig, GizmoFireResult, GizmoFireSummary, GizmoKsPoint,
-    GizmoRadialProfilePoint, GizmoSfhPoint,
+    detect_gizmo_fire_bridge_with_python, evaluate_ks_point, generate_fire_studio_script,
+    generate_gizmo_analysis_script, gizmo_fire_bibtex, gizmo_fire_presets,
+    nfw_escape_velocity_kms as gizmo_nfw_escape_velocity_kms,
+    resolve_python_executable_from_env_vars, run_gizmo_fire_toolkit,
+    sanitize_identifier as gizmo_sanitize_identifier, GizmoFireBridgeStatus, GizmoFirePreset,
+    GizmoFirePresetSpec, GizmoFireRequest, GizmoFireResolvedConfig, GizmoFireResult,
+    GizmoFireSummary, GizmoKsPoint, GizmoRadialProfilePoint, GizmoSfhPoint,
 };
 pub use trident_yt_toolkit::{
     canonical_bibtex as trident_yt_bibtex, generate_salsa_catalog_script,
@@ -1044,10 +1050,10 @@ pub use trident_yt_toolkit::{
     TridentYtRequest, TridentYtResult, YtPlotConfig, YtPlotType,
 };
 pub use halotools_toolkit::{
-    canonical_bibtex as halotools_bibtex, generate_halotools_script, run_halotools_toolkit,
-    validate_request as validate_halotools_request, HaloModelFamily, HalotoolsRequest,
-    HalotoolsResult, HalotoolsSummary, HodMassPoint, HodPresetMeta, HodSurveyPreset,
-    PowerSpectrumPoint, ProjectedCorrPoint,
+    canonical_bibtex as halotools_bibtex, generate_halotools_script, halotools_preset_request,
+    run_halotools_toolkit, validate_request as validate_halotools_request, HaloModelFamily,
+    HalotoolsRequest, HalotoolsResult, HalotoolsSummary, HodMassPoint, HodPresetMeta,
+    HodSurveyPreset, PowerSpectrumPoint, ProjectedCorrPoint,
 };
 pub use vo_interop::{
     absorber_summary_rows_from_spectra, build_absorber_summary_votable,
@@ -1095,6 +1101,7 @@ pub use skirt_toolkit::{
     SkirtInclinationPoint, SkirtPresetSpec, SkirtSedPoint, SkirtToolkitRequest,
     SkirtToolkitResponse, SKIRT_RADMC3D_BIBTEX,
 };
+pub use subprocess_probe::python_env_cache_key;
 pub use vpfit_toolkit::{
     builtin_vpfit_presets, evaluate_vpfit_studio, format_voigtfit_py, format_vpfit_f26,
     lookup_vpfit_ion, recover_thermal_turbulent, supported_vpfit_ions, synthesize_ion_flux,

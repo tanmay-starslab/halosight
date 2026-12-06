@@ -36,7 +36,11 @@ class BackendSpec:
     mamba_cmd: str
     kind: str = "python"  # "python" | "binary"
     binary_names: tuple[str, ...] = ()
+    env_var: str | None = None
+    env_vars: tuple[str, ...] = ()
     dist_names: tuple[str, ...] = ()
+    alt_import_names: tuple[str, ...] = ()
+    allow_python_fallback: bool = False
     min_version: str = "0.1.0"
     supported_extensions: tuple[str, ...] = (".fits", ".hdf5", ".h5", ".dat", ".csv")
 
@@ -134,6 +138,7 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         mamba_cmd="mamba install -c conda-forge cloudy",
         kind="binary",
         binary_names=("cloudy", "cloudy.exe"),
+        env_vars=("CLOUDY_EXE",),
         min_version="23.01",
         supported_extensions=(".dat", ".csv", ".txt"),
     ),
@@ -183,12 +188,13 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         toolkit_id="rascas",
         name="RASCAS",
         category="CGM & Spectroscopy",
+        kind="binary",
         import_name="rascas",
         pip_package="rascas",
         install_cmd="No pip package: build RASCAS from source",
         upgrade_cmd="No pip package: build RASCAS from source",
         mamba_cmd="No pip package: build RASCAS from source",
-        binary_names=("rascas",),
+        binary_names=("RASCAS", "rascas", "colt"),
         min_version="1.0.0",
         supported_extensions=(".fits", ".hdf5", ".h5", ".dat", ".csv"),
     ),
@@ -294,9 +300,9 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         category="Galaxy, ISM & Stars",
         import_name="powderday",
         pip_package="powderday",
-        install_cmd="pip install git+https://github.com/dnarayanan/powderday.git",
-        upgrade_cmd="pip install --upgrade git+https://github.com/dnarayanan/powderday.git",
-        mamba_cmd="pip install git+https://github.com/dnarayanan/powderday.git",
+        install_cmd="pip install git+https://github.com/dnarayanan/powderday.git fsps hyperion",
+        upgrade_cmd="pip install --upgrade git+https://github.com/dnarayanan/powderday.git fsps hyperion",
+        mamba_cmd="pip install git+https://github.com/dnarayanan/powderday.git fsps hyperion",
         min_version="0.2.0",
         supported_extensions=(".hdf5", ".h5", ".fits", ".dat", ".csv"),
     ),
@@ -312,7 +318,27 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         mamba_cmd="mamba install -c conda-forge skirt",
         kind="binary",
         binary_names=("skirt",),
+        env_var="SKIRT_EXE",
+        allow_python_fallback=True,
         min_version="9.0",
+        supported_extensions=(".fits", ".hdf5", ".h5", ".dat", ".csv"),
+    ),
+    BackendSpec(
+        id="radmc3d",
+        toolkit_id="skirt",
+        name="RADMC-3D",
+        category="Galaxy, ISM & Stars",
+        import_name="radmc3dPy",
+        pip_package="radmc3dPy",
+        install_cmd="mamba install -c conda-forge radmc3d",
+        upgrade_cmd="mamba update -c conda-forge radmc3d",
+        mamba_cmd="mamba install -c conda-forge radmc3d",
+        kind="binary",
+        binary_names=("radmc3d",),
+        env_var="RADMC3D_EXE",
+        dist_names=("radmc3dPy", "radmc3dpy"),
+        allow_python_fallback=True,
+        min_version="2.0",
         supported_extensions=(".fits", ".hdf5", ".h5", ".dat", ".csv"),
     ),
     BackendSpec(
@@ -371,6 +397,20 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         dist_names=("eazy", "eazy-py"),
         min_version="0.6.0",
         supported_extensions=(".fits", ".dat", ".csv"),
+    ),
+    BackendSpec(
+        id="sep",
+        toolkit_id="eazy-sextractor",
+        name="SEP (Source Extractor)",
+        category="Galaxy, ISM & Stars",
+        import_name="sep",
+        pip_package="sep",
+        install_cmd="pip install sep",
+        upgrade_cmd="pip install --upgrade sep",
+        mamba_cmd="mamba install -c conda-forge sep",
+        dist_names=("sep", "sep-pjw"),
+        min_version="1.2.0",
+        supported_extensions=(".fits", ".fit", ".csv"),
     ),
     BackendSpec(
         id="mesa",
@@ -463,6 +503,7 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         mamba_cmd="mamba install -c conda-forge heasoft",
         kind="binary",
         binary_names=("xspec",),
+        allow_python_fallback=True,
         min_version="12.13",
         supported_extensions=(".fits", ".dat", ".csv"),
     ),
@@ -529,6 +570,8 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         install_cmd="pip install camb classy",
         upgrade_cmd="pip install --upgrade camb classy",
         mamba_cmd="mamba install -c conda-forge camb classy",
+        dist_names=("camb", "classy"),
+        alt_import_names=("classy",),
         min_version="1.5.0",
         supported_extensions=(".dat", ".csv", ".hdf5"),
     ),
@@ -539,10 +582,23 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         category="Cosmology & Exoplanets",
         import_name="halotools",
         pip_package="halotools",
-        install_cmd="pip install halotools",
-        upgrade_cmd="pip install --upgrade halotools",
-        mamba_cmd="mamba install -c conda-forge halotools",
+        install_cmd="pip install halotools halomod",
+        upgrade_cmd="pip install --upgrade halotools halomod",
+        mamba_cmd="mamba install -c conda-forge halotools halomod",
         min_version="0.8.0",
+        supported_extensions=(".hdf5", ".h5", ".dat", ".csv"),
+    ),
+    BackendSpec(
+        id="halomod",
+        toolkit_id="halotools",
+        name="halomod",
+        category="Cosmology & Exoplanets",
+        import_name="halomod",
+        pip_package="halomod",
+        install_cmd="pip install halotools halomod",
+        upgrade_cmd="pip install --upgrade halotools halomod",
+        mamba_cmd="mamba install -c conda-forge halomod",
+        min_version="2.0.0",
         supported_extensions=(".hdf5", ".h5", ".dat", ".csv"),
     ),
     BackendSpec(
@@ -564,11 +620,12 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         name="SMART",
         category="Cosmology & Exoplanets",
         import_name="smart",
-        pip_package="smart-astro",
-        install_cmd="pip install smart-astro",
-        upgrade_cmd="pip install --upgrade smart-astro",
-        mamba_cmd="pip install smart-astro",
-        dist_names=("smart-astro", "smart"),
+        pip_package="smart",
+        install_cmd="No pip package: install SMART from https://github.com/ch-var/SMART (not distributed on PyPI)",
+        upgrade_cmd="No pip package: update SMART from https://github.com/ch-var/SMART",
+        mamba_cmd="No pip package: install SMART from https://github.com/ch-var/SMART",
+        dist_names=("smart", "SMART"),
+        alt_import_names=("SMART",),
         min_version="1.0.0",
         supported_extensions=(".fits", ".dat", ".csv"),
     ),
@@ -578,11 +635,14 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         name="THOR",
         category="Cosmology & Exoplanets",
         import_name="thor",
-        pip_package="thor-orbit",
-        install_cmd="No pip package: install THOR from its source release",
-        upgrade_cmd="No pip package: install THOR from its source release",
-        mamba_cmd="No pip package: install THOR from its source release",
-        dist_names=("thor-orbit", "thor"),
+        pip_package="thor",
+        install_cmd="No pip package: build THOR from source (https://github.com/cbyrohl/thor)",
+        upgrade_cmd="No pip package: build THOR from source (https://github.com/cbyrohl/thor)",
+        mamba_cmd="No pip package: build THOR from source (https://github.com/cbyrohl/thor)",
+        kind="binary",
+        binary_names=("thor",),
+        env_var="THOR_EXE",
+        dist_names=("thor",),
         min_version="1.0.0",
         supported_extensions=(".fits", ".hdf5", ".h5", ".dat", ".csv"),
     ),
@@ -611,7 +671,7 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         upgrade_cmd="No pip package: copy vis/python/athena_read.py from https://github.com/PrincetonUniversity/athena",
         mamba_cmd="No pip package: copy vis/python/athena_read.py from https://github.com/PrincetonUniversity/athena",
         min_version="0.1.0",
-        supported_extensions=(".hdf5", ".h5", ".dat", ".csv"),
+        supported_extensions=(".athdf", ".hdf5", ".h5", ".dat", ".csv"),
     ),
     BackendSpec(
         id="enzo-grackle",
@@ -623,6 +683,7 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         install_cmd="Build pygrackle from https://github.com/grackle-project/grackle (needs the Grackle C library)",
         upgrade_cmd="Build pygrackle from https://github.com/grackle-project/grackle (needs the Grackle C library)",
         mamba_cmd="mamba install -c conda-forge grackle",
+        dist_names=("gracklepy", "pygrackle"),
         min_version="3.2.0",
         supported_extensions=(".hdf5", ".h5", ".dat", ".csv"),
     ),
@@ -676,8 +737,22 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         upgrade_cmd="mamba update -c conda-forge rockstar",
         mamba_cmd="mamba install -c conda-forge rockstar",
         kind="binary",
-        binary_names=("rockstar",),
+        binary_names=("rockstar", "rockstar-galaxies"),
         min_version="0.99.9",
+        supported_extensions=(".hdf5", ".h5", ".dat", ".csv"),
+    ),
+    BackendSpec(
+        id="ytree",
+        toolkit_id="rockstar",
+        name="ytree",
+        category="Data & Compute",
+        import_name="ytree",
+        pip_package="ytree",
+        install_cmd="pip install ytree",
+        upgrade_cmd="pip install --upgrade ytree",
+        mamba_cmd="mamba install -c conda-forge ytree",
+        kind="python",
+        min_version="3.0.0",
         supported_extensions=(".hdf5", ".h5", ".dat", ".csv"),
     ),
     BackendSpec(
@@ -820,14 +895,25 @@ def probe_spec(spec: BackendSpec) -> dict[str, Any]:
     binary_path: str | None = None
 
     if spec.kind == "binary":
-        for bin_name in spec.binary_names or (spec.id,):
-            found = shutil.which(bin_name)
-            if found:
-                installed = True
-                binary_path = found
-                version = _probe_binary_version(found) or "installed"
-                break
-        if not installed and spec.import_name:
+        env_candidates = tuple(v for v in ((spec.env_var,) if spec.env_var else ()) + spec.env_vars if v)
+        for env_var in env_candidates:
+            env_val = os.environ.get(env_var, "").strip()
+            if env_val:
+                resolved = env_val if os.path.isfile(env_val) else shutil.which(env_val)
+                if resolved:
+                    installed = True
+                    binary_path = resolved
+                    version = _probe_binary_version(resolved) or "installed"
+                    break
+        if not installed:
+            for bin_name in spec.binary_names or (spec.id,):
+                found = shutil.which(bin_name)
+                if found:
+                    installed = True
+                    binary_path = found
+                    version = _probe_binary_version(found) or "installed"
+                    break
+        if not installed and spec.allow_python_fallback and spec.import_name:
             try:
                 if importlib.util.find_spec(spec.import_name) is not None:
                     installed = True
@@ -835,10 +921,16 @@ def probe_spec(spec: BackendSpec) -> dict[str, Any]:
             except Exception:
                 pass
     else:
-        try:
-            found_spec = importlib.util.find_spec(spec.import_name)
-        except Exception:
-            found_spec = None
+        found_spec = None
+        for mod_name in (spec.import_name, *spec.alt_import_names):
+            if not mod_name:
+                continue
+            try:
+                found_spec = importlib.util.find_spec(mod_name)
+            except Exception:
+                found_spec = None
+            if found_spec is not None:
+                break
         if found_spec is not None:
             installed = True
             version = _lookup_dist_version(spec) or "installed"

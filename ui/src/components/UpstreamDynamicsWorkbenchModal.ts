@@ -16,7 +16,6 @@ import { API_BASE } from '../api/client';
 import { getLabGlassIcon } from '../icons/labGlassIcons';
 import { triggerBlobDownload } from '../lib/exportUtils';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
-import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { UI_MONO, UI_SANS } from '../utils/typography';
 import { uisfx } from '../utils/uisfx';
@@ -121,6 +120,8 @@ export interface UpstreamDynamicsRunRequest {
   seed: number;
   cosmology: CosmologySpec;
   observed_rotation_curve?: ObservedRotationPoint[];
+  n_walkers?: number;
+  n_live?: number;
 }
 
 export interface PotentialProfilePoint {
@@ -461,7 +462,7 @@ export class UpstreamDynamicsWorkbenchModal {
   private activeTab: DynamicsCanvasTabId = 'orbit';
   private orbitProjection: 'xy' | 'rz' = 'xy';
   private icPathInputValue = '';
-  private icFrameValue: 'auto' | 'cartesian' | 'icrs' = 'auto';
+  private icFrameValue: 'auto' | 'cartesian' | 'icrs' | 'rotation_curve' = 'auto';
   private icLoadSummary = 'Using 3 built-in Milky Way benchmark orbits';
   private isRunning = false;
   private isLoadingIc = false;
@@ -469,9 +470,10 @@ export class UpstreamDynamicsWorkbenchModal {
   private runReqId = 0;
   private icAbort: AbortController | null = null;
   private icReqId = 0;
+  private statusAbort: AbortController | null = null;
+  private statusReqId = 0;
   private errorBanner: string | null = null;
   private resizeObserver: ResizeObserver | null = null;
-  private boundKeyHandler: ((e: KeyboardEvent) => void) | null = null;
 
   constructor(opts: UpstreamDynamicsWorkbenchOptions = {}) {
     this.opts = opts;
@@ -492,7 +494,7 @@ export class UpstreamDynamicsWorkbenchModal {
     if (this.overlay) {
       this.overlay.style.display = 'flex';
       this.overlay.setAttribute('aria-hidden', 'false');
-      (this.focusTrap ??= new ModalFocusTrap(this.overlay)).activate();
+      (this.focusTrap ??= new ModalFocusTrap(this.overlay, { onEscape: () => this.close() })).activate();
       uisfx.play('popover-open');
     }
     if (!this.statusData) {
@@ -522,8 +524,19 @@ export class UpstreamDynamicsWorkbenchModal {
     });
   }
 
-  public close(): void {
-    this.focusTrap?.deactivate();
+  public close(opts?: { silent?: boolean }): void {
+    this.runReqId += 1;
+    this.runAbort?.abort();
+    this.runAbort = null;
+    this.icReqId += 1;
+    this.icAbort?.abort();
+    this.icAbort = null;
+    this.statusReqId += 1;
+    this.statusAbort?.abort();
+    this.statusAbort = null;
+    this.isRunning = false;
+    this.isLoadingIc = false;
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (this.overlay) {
       this.overlay.style.display = 'none';
       this.overlay.setAttribute('aria-hidden', 'true');
@@ -544,13 +557,11 @@ export class UpstreamDynamicsWorkbenchModal {
     this.runAbort = null;
     this.icAbort?.abort();
     this.icAbort = null;
+    this.statusAbort?.abort();
+    this.statusAbort = null;
     if (this.resizeObserver) {
       this.resizeObserver.disconnect();
       this.resizeObserver = null;
-    }
-    if (this.boundKeyHandler) {
-      window.removeEventListener('keydown', this.boundKeyHandler);
-      this.boundKeyHandler = null;
     }
     if (this.overlay) {
       this.overlay.remove();
@@ -602,45 +613,26 @@ export class UpstreamDynamicsWorkbenchModal {
     document.body.appendChild(overlay);
     this.overlay = overlay;
 
-    this.boundKeyHandler = (e: KeyboardEvent) => {
-      if (!this.isOpen()) return;
-      if (e.key === 'Escape') {
-        consumeEscapeEvent(e);
-        this.close();
-        return;
-      }
-      if (e.key === 'Tab' && this.overlay) {
-        const focusables = Array.from(
-          this.overlay.querySelectorAll<HTMLElement>(
-            'button:not([disabled]), input:not([disabled]), select:not([disabled]), [tabindex]:not([tabindex="-1"])',
-          ),
-        );
-        if (focusables.length === 0) return;
-        const first = focusables[0];
-        const last = focusables[focusables.length - 1];
-        const active = document.activeElement as HTMLElement | null;
-        if (e.shiftKey && (!active || active === first || !this.overlay.contains(active))) {
-          e.preventDefault();
-          last.focus();
-        } else if (!e.shiftKey && (!active || active === last || !this.overlay.contains(active))) {
-          e.preventDefault();
-          first.focus();
-        }
-      }
-    };
-    window.addEventListener('keydown', this.boundKeyHandler);
-
     this.renderShell();
   }
 
   private async fetchStatus(): Promise<void> {
+    this.statusAbort?.abort();
+    const ctrl = new AbortController();
+    this.statusAbort = ctrl;
+    const reqId = ++this.statusReqId;
     try {
-      const resp = await fetch(`${API_BASE}/api/upstream-dynamics/status`);
+      const resp = await fetch(`${API_BASE}/api/upstream-dynamics/status`, { signal: ctrl.signal });
+      if (ctrl.signal.aborted || reqId !== this.statusReqId || !this.isOpen()) return;
       if (!resp.ok) return;
-      this.statusData = (await resp.json()) as UpstreamDynamicsStatusResponse;
+      const data = (await resp.json()) as UpstreamDynamicsStatusResponse;
+      if (ctrl.signal.aborted || reqId !== this.statusReqId || !this.isOpen()) return;
+      this.statusData = data;
       this.renderShell();
     } catch {
       // Non-fatal: status strip shows unavailable state
+    } finally {
+      if (this.statusAbort === ctrl) this.statusAbort = null;
     }
   }
 
@@ -668,7 +660,7 @@ export class UpstreamDynamicsWorkbenchModal {
         signal: ctrl.signal,
       });
       const data = await resp.json();
-      if (ctrl.signal.aborted || reqId !== this.icReqId) return false;
+      if (ctrl.signal.aborted || reqId !== this.icReqId || !this.isOpen()) return false;
       if (!resp.ok) {
         throw new Error(data.error || `HTTP ${resp.status}`);
       }
@@ -692,14 +684,14 @@ export class UpstreamDynamicsWorkbenchModal {
       this.opts.onNotify?.('Initial conditions loaded', this.icLoadSummary);
       ok = true;
     } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') return false;
-      if (reqId !== this.icReqId) return false;
+      if (ctrl.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) return false;
+      if (reqId !== this.icReqId || !this.isOpen()) return false;
       this.errorBanner = err instanceof Error ? err.message : String(err);
     } finally {
       if (reqId === this.icReqId) {
         if (this.icAbort === ctrl) this.icAbort = null;
         this.isLoadingIc = false;
-        this.renderShell();
+        if (this.isOpen()) this.renderShell();
       }
     }
     return ok;
@@ -781,7 +773,7 @@ export class UpstreamDynamicsWorkbenchModal {
         signal: ctrl.signal,
       });
       const data = await resp.json();
-      if (ctrl.signal.aborted || reqId !== this.runReqId) return;
+      if (ctrl.signal.aborted || reqId !== this.runReqId || !this.isOpen()) return;
       if (!resp.ok) {
         throw new Error(data.error || `HTTP ${resp.status}`);
       }
@@ -796,15 +788,17 @@ export class UpstreamDynamicsWorkbenchModal {
         this.activeTab = 'orbit';
       }
     } catch (err) {
-      if (err instanceof DOMException && err.name === 'AbortError') return;
-      if (reqId !== this.runReqId) return;
+      if (ctrl.signal.aborted || (err instanceof DOMException && err.name === 'AbortError')) return;
+      if (reqId !== this.runReqId || !this.isOpen()) return;
       this.errorBanner = err instanceof Error ? err.message : String(err);
     } finally {
       if (reqId === this.runReqId) {
         if (this.runAbort === ctrl) this.runAbort = null;
         this.isRunning = false;
-        this.renderShell();
-        this.renderCanvas();
+        if (this.isOpen()) {
+          this.renderShell();
+          this.renderCanvas();
+        }
       }
     }
   }
@@ -845,6 +839,7 @@ export class UpstreamDynamicsWorkbenchModal {
       { id: 'stream', label: 'Tidal Stream', tip: 'Generate leading/trailing Lagrange-point stream' },
       { id: 'potential', label: 'Potential', tip: 'Decompose multi-component rotation curve Vc(R)' },
       { id: 'hmf', label: 'HMF / c(M)', tip: 'Compute Halo Mass Function & concentration-mass relation' },
+      { id: 'fit', label: 'Fit Vc(R)', tip: 'Fit halo potential parameters to rotation curve via emcee / dynesty' },
     ];
     const workflowButtons = workflows
       .map((wf) => {
@@ -969,7 +964,7 @@ export class UpstreamDynamicsWorkbenchModal {
         ? `<pre style="flex:1;margin:0;padding:14px;border-radius:12px;background:#070c16;border:1px solid rgba(148,163,184,0.2);color:#e2e8f0;font-family:${UI_MONO};font-size:12px;line-height:1.55;overflow:auto;white-space:pre-wrap;">${escapeHtml(this.resultData?.reproducible_script ?? '# Run a workflow to generate the reproducible upstream Python script.')}</pre>`
         : `
       <div id="udw-canvas-wrap" style="position:relative;flex:1;min-height:320px;border-radius:12px;background:#070c16;border:1px solid rgba(148,163,184,0.2);overflow:hidden;">
-        <canvas id="udw-canvas" style="width:100%;height:100%;display:block;"></canvas>
+        <canvas role="img" id="udw-canvas" style="width:100%;height:100%;display:block;" aria-label="Upstream Dynamics Workbench udw plot"></canvas>
         ${
           this.activeTab === 'orbit'
             ? `<div style="position:absolute;top:10px;right:10px;display:flex;gap:6px;">
@@ -1031,6 +1026,7 @@ export class UpstreamDynamicsWorkbenchModal {
                 <option value="auto" ${this.icFrameValue === 'auto' ? 'selected' : ''}>Auto</option>
                 <option value="cartesian" ${this.icFrameValue === 'cartesian' ? 'selected' : ''}>Cartesian</option>
                 <option value="icrs" ${this.icFrameValue === 'icrs' ? 'selected' : ''}>ICRS</option>
+                <option value="rotation_curve" ${this.icFrameValue === 'rotation_curve' ? 'selected' : ''}>Rotation Curve</option>
               </select>
             </div>
             <div style="display:flex;gap:6px;">
@@ -1057,6 +1053,16 @@ export class UpstreamDynamicsWorkbenchModal {
                     </label>`
                   : ''
               }
+              ${
+                this.requestState.workflow === 'fit'
+                  ? `<label style="display:flex;flex-direction:column;gap:2px;color:#cbd5e1;">MCMC Walkers (emcee)
+                      <input type="number" id="udw-nwalkers" step="4" min="8" max="128" value="${this.requestState.n_walkers ?? 24}" style="padding:5px 7px;border-radius:6px;background:#090f1a;color:#f8fafc;border:1px solid rgba(148,163,184,0.28);font-family:${UI_MONO};" />
+                    </label>
+                    <label style="display:flex;flex-direction:column;gap:2px;color:#cbd5e1;">Live Points (dynesty)
+                      <input type="number" id="udw-nlive" step="10" min="40" max="250" value="${this.requestState.n_live ?? 80}" style="padding:5px 7px;border-radius:6px;background:#090f1a;color:#f8fafc;border:1px solid rgba(148,163,184,0.28);font-family:${UI_MONO};" />
+                    </label>`
+                  : ''
+              }
             </div>
 
             <button type="button" id="udw-run" ${this.isRunning ? 'disabled' : ''} style="padding:10px 14px;border-radius:10px;font-size:13px;font-weight:700;background:linear-gradient(135deg,#0284c7,#2563eb);color:#ffffff;border:1px solid rgba(125,211,252,0.5);cursor:pointer;box-shadow:0 8px 22px rgba(2,132,199,0.34);">${this.isRunning ? 'Computing Dynamics...' : 'Run Dynamics Workbench'}</button>
@@ -1076,6 +1082,18 @@ export class UpstreamDynamicsWorkbenchModal {
           </div>
 
           ${kpiHtml}
+          ${
+            this.resultData?.fit_result
+              ? `<div id="udw-fit-summary" style="padding:8px 12px;border-radius:10px;background:rgba(16,185,129,0.12);border:1px solid rgba(52,211,153,0.35);color:#d1fae5;font-size:12px;font-family:${UI_MONO};">
+                  <strong>Posterior Fit (${escapeHtml(String(this.resultData.fit_result.sampler ?? this.resultData.engine_used))}):</strong>
+                  ${Object.entries(this.resultData.fit_result)
+                    .filter(([k, v]) => k !== 'sampler' && (typeof v === 'number' || typeof v === 'string'))
+                    .slice(0, 6)
+                    .map(([k, v]) => `${escapeHtml(k)}=${typeof v === 'number' ? Number(v).toPrecision(4) : escapeHtml(String(v))}`)
+                    .join(' | ')}
+                </div>`
+              : ''
+          }
           ${stageContent}
         </main>
       </div>
@@ -1214,7 +1232,7 @@ export class UpstreamDynamicsWorkbenchModal {
     });
     const icFrame = panel.querySelector('#udw-ic-frame') as HTMLSelectElement | null;
     icFrame?.addEventListener('change', () => {
-      this.icFrameValue = icFrame.value as 'auto' | 'cartesian' | 'icrs';
+      this.icFrameValue = icFrame.value as 'auto' | 'cartesian' | 'icrs' | 'rotation_curve';
     });
 
     panel.querySelector('#udw-load-ic')?.addEventListener('click', () => {
@@ -1252,6 +1270,20 @@ export class UpstreamDynamicsWorkbenchModal {
       const v = Number(progMass.value);
       if (Number.isFinite(v) && v >= 1e2 && v <= 1e11) {
         this.requestState.progenitor_mass_msun = v;
+      }
+    });
+    const nWalkers = panel.querySelector('#udw-nwalkers') as HTMLInputElement | null;
+    nWalkers?.addEventListener('change', () => {
+      const v = Math.round(Number(nWalkers.value));
+      if (Number.isFinite(v) && v >= 8 && v <= 128) {
+        this.requestState.n_walkers = v;
+      }
+    });
+    const nLive = panel.querySelector('#udw-nlive') as HTMLInputElement | null;
+    nLive?.addEventListener('change', () => {
+      const v = Math.round(Number(nLive.value));
+      if (Number.isFinite(v) && v >= 40 && v <= 250) {
+        this.requestState.n_live = v;
       }
     });
 

@@ -87,7 +87,7 @@ ENGINE_METADATA: Dict[str, Dict[str, str]] = {
         "kind": "python",
         "deck_filename": "radmc3d.inp",
         "format": "radmc3d_inp",
-        "install_hint": "Install radmc3dPy (`pip install radmc3dPy`) and optionally build `radmc3d` (PATH or RADMC3D_EXE).",
+        "install_hint": "Install radmc3d + radmc3dPy via conda-forge (`mamba install -c conda-forge radmc3d`) or build from source (PATH or RADMC3D_EXE).",
         "bibtex": (
             "@misc{Dullemond2012radmc3d,\n"
             "  author = {Dullemond, C. P. and Juhasz, A. and Pohl, A. and Sereshti, F. and Shetty, R. and Peters, T. and Commercon, B. and Flock, M.},\n"
@@ -116,7 +116,7 @@ ENGINE_METADATA: Dict[str, Dict[str, str]] = {
         "kind": "python",
         "deck_filename": "parameters_model.py",
         "format": "python_config",
-        "install_hint": "Install with: pip install git+https://github.com/dnarayanan/powderday.git hyperion",
+        "install_hint": "Install with: pip install git+https://github.com/dnarayanan/powderday.git fsps hyperion",
         "bibtex": (
             "@article{Narayanan2021,\n"
             "  author = {Narayanan, D. and Turk, M. J. and Robitaille, T. and others},\n"
@@ -127,10 +127,10 @@ ENGINE_METADATA: Dict[str, Dict[str, str]] = {
     },
     "thor": {
         "name": "THOR Ly-alpha Radiative Transfer",
-        "kind": "python",
+        "kind": "binary",
         "deck_filename": "thor_config.toml",
         "format": "toml_config",
-        "install_hint": "Install THOR radiative transfer package and ensure `thor` is importable or on PATH.",
+        "install_hint": "Build THOR from source (https://github.com/cbyrohl/thor) and set THOR_EXE or place `thor` on PATH.",
         "bibtex": (
             "@article{Byrohl2026,\n"
             "  author = {Byrohl, Chris and Nelson, Dylan},\n"
@@ -146,7 +146,7 @@ ENGINE_METADATA: Dict[str, Dict[str, str]] = {
         "kind": "python",
         "deck_filename": "smart_config.yaml",
         "format": "yaml_config",
-        "install_hint": "Download SMART v1.0 archive from https://github.com/ch-var/SMART (not distributed on PyPI).",
+        "install_hint": "No pip package: install SMART from https://github.com/ch-var/SMART (not distributed on PyPI).",
         "bibtex": (
             "@article{Varnava2024,\n"
             "  author = {Varnava, Charalambia and Efstathiou, Andreas},\n"
@@ -230,22 +230,23 @@ def probe_status() -> Dict[str, Any]:
     else:
         radmc_ver = None
 
-    rascas_ok, rascas_full, rascas_base = _find_binary(("rascas", "RASCAS"), env_var="RASCAS_EXE")
+    rascas_ok, rascas_full, rascas_base = _find_binary(("rascas", "RASCAS", "colt"), env_var="RASCAS_EXE")
     rascas_ver = "installed" if rascas_ok else None
 
     pyneb_ok, pyneb_ver = _pkg_version("pyneb", ("PyNeb",))
     hyperion_ok, hyperion_ver = _pkg_version("hyperion", ("Hyperion",))
     powderday_ok, powderday_ver = _pkg_version("powderday", ("powderday",))
-    pd_avail = bool(powderday_ok or hyperion_ok)
-    pd_ver = powderday_ver or hyperion_ver
+    pd_avail = bool(powderday_ok)
+    pd_ver = (
+        f"{powderday_ver} + hyperion {hyperion_ver}"
+        if (powderday_ok and hyperion_ok and hyperion_ver)
+        else powderday_ver
+    )
 
-    thor_ok, thor_ver = _pkg_version("thor", ("thor",))
-    if not thor_ok:
-        t_bin_ok, _, t_bin_base = _find_binary(("thor",), env_var="THOR_EXE")
-        if t_bin_ok:
-            thor_ok = True
-            thor_ver = f"binary:{t_bin_base}"
-    smart_ok, smart_ver = _pkg_version("smart", ("smart",))
+    t_bin_ok, _, t_bin_base = _find_binary(("thor",), env_var="THOR_EXE")
+    thor_ok = bool(t_bin_ok)
+    thor_ver = f"binary:{t_bin_base}" if t_bin_ok else None
+    smart_ok, smart_ver = _pkg_version("smart", ("smart", "SMART"))
 
     astropy_ok, astropy_ver = _pkg_version("astropy", ("astropy",))
     scipy_ok, scipy_ver = _pkg_version("scipy", ("scipy",))
@@ -299,7 +300,7 @@ def probe_status() -> Dict[str, Any]:
             "available": rascas_ok,
             "version": rascas_ver,
             "executable": rascas_base,
-            "default_mode": "builtin_preview",  # run() has no RASCAS execution path yet
+            "default_mode": "upstream" if rascas_ok else "builtin_preview",
             "install_hint": ENGINE_METADATA["rascas"]["install_hint"],
             "deck_filename": ENGINE_METADATA["rascas"]["deck_filename"],
         },
@@ -310,17 +311,17 @@ def probe_status() -> Dict[str, Any]:
             "available": pd_avail,
             "version": pd_ver,
             "executable": Path(sys.executable).name if pd_avail else None,
-            "default_mode": "builtin_preview",  # run() has no Powderday execution path yet
+            "default_mode": "upstream" if pd_avail else "builtin_preview",
             "install_hint": ENGINE_METADATA["powderday"]["install_hint"],
             "deck_filename": ENGINE_METADATA["powderday"]["deck_filename"],
         },
         {
             "id": "thor",
             "name": ENGINE_METADATA["thor"]["name"],
-            "kind": "python",
+            "kind": "binary",
             "available": thor_ok,
             "version": thor_ver,
-            "executable": Path(sys.executable).name if thor_ok else None,
+            "executable": t_bin_base if t_bin_ok else None,
             "default_mode": "builtin_preview",  # run() has no THOR execution path yet
             "install_hint": ENGINE_METADATA["thor"]["install_hint"],
             "deck_filename": ENGINE_METADATA["thor"]["deck_filename"],
@@ -332,7 +333,7 @@ def probe_status() -> Dict[str, Any]:
             "available": smart_ok,
             "version": smart_ver,
             "executable": Path(sys.executable).name if smart_ok else None,
-            "default_mode": "builtin_preview",  # run() has no SMART execution path yet
+            "default_mode": "upstream" if smart_ok else "builtin_preview",
             "install_hint": ENGINE_METADATA["smart"]["install_hint"],
             "deck_filename": ENGINE_METADATA["smart"]["deck_filename"],
         },
@@ -418,21 +419,43 @@ def validate_params(payload: Dict[str, Any]) -> Dict[str, Any]:
             "Parameter 'model_name' must be 1-48 characters matching [A-Za-z0-9_-] (zero shell metacharacters)"
         )
 
+    raw_line = payload.get("line")
+    line_map = {
+        "lya": "HI-Lya",
+        "hi-lya": "HI-Lya",
+        "mgii": "MgII-2796/2803",
+        "mgii-2796/2803": "MgII-2796/2803",
+        "civ": "CIV-1548/1551",
+        "civ-1548/1551": "CIV-1548/1551",
+    }
+    if raw_line is None or str(raw_line).strip() == "":
+        thor_line = "HI-Lya"
+    else:
+        key = str(raw_line).strip().lower()
+        if key not in line_map:
+            raise ValueError(
+                f"Unsupported line '{raw_line}'; expected one of lya, mgii, civ, HI-Lya, MgII-2796/2803, CIV-1548/1551"
+            )
+        thor_line = line_map[key]
+
+    log_nh_min = 10.0 if engine == "thor" else 14.0
+
     return {
         "engine": engine,
         "cloudy_version": cloudy_version,
         "radiation_field": radiation_field,
         "model_name": model_name,
+        "line": thor_line,
         "log_hden": _finite_float(payload, "log_hden", -2.0, -8.0, 12.0),
         "log_u": _finite_float(payload, "log_u", -2.0, -6.0, 2.0),
         "log_z_solar": _finite_float(payload, "log_z_solar", -0.5, -4.0, 1.5),
-        "log_nh_stop": _finite_float(payload, "log_nh_stop", 19.5, 14.0, 25.0),
+        "log_nh_stop": _finite_float(payload, "log_nh_stop", 19.5, log_nh_min, 25.0),
         "temperature_k": _finite_float(payload, "temperature_k", 10000.0, 10.0, 1.0e8),
         "electron_density_cm3": _finite_float(payload, "electron_density_cm3", 100.0, 1.0e-4, 1.0e8),
         "redshift": _finite_float(payload, "redshift", 0.5, 0.0, 15.0),
         "bb_temp_k": _finite_float(payload, "bb_temp_k", 40000.0, 2000.0, 1.0e6),
         "n_photons": _bounded_int(payload, "n_photons", 50000, 100, 10_000_000),
-        "v_exp_kms": _finite_float(payload, "v_exp_kms", 150.0, 0.0, 3000.0),
+        "v_exp_kms": _finite_float(payload, "v_exp_kms", 150.0, -1000.0, 3000.0),
         "tau_dust": _finite_float(payload, "tau_dust", 0.2, 0.0, 50.0),
         "dust_to_gas_ratio": _finite_float(payload, "dust_to_gas_ratio", 0.01, 1.0e-5, 0.2),
         "inclination_deg": _finite_float(payload, "inclination_deg", 45.0, 0.0, 90.0),
@@ -478,10 +501,12 @@ def _build_reproducible_script(eng: str, p: Dict[str, Any], deck_text: str) -> s
             "subprocess.run(['rascas', 'params_RASCAS.cfg'], check=True)\n"
         )
     if eng == "powderday":
+        master_text = _build_powderday_parameters_master(p)
         return (
             "#!/usr/bin/env python3\n"
             f'"""Launch Powderday / Hyperion RT for {name}."""\n'
             "import subprocess, pathlib\n\n"
+            f"pathlib.Path('parameters_master.py').write_text({master_text!r}, encoding='utf-8')\n"
             f"pathlib.Path('parameters_model.py').write_text({deck_text!r}, encoding='utf-8')\n"
             "subprocess.run(['pd_front_end.py', '.', 'parameters_master', 'parameters_model'], check=True)\n"
         )
@@ -565,7 +590,16 @@ def generate_deck(payload: Dict[str, Any]) -> Dict[str, Any]:
         ver = p["cloudy_version"]
         rf = p["radiation_field"]
         if rf == "hm12":
-            rad_lines = [f"table HM12 redshift {p['redshift']:.3f}"]
+            # CLOUDY `table HM12` already sets continuum intensity; emitting a separate
+            # `ionization parameter` card causes CLOUDY to abort with a two-intensity conflict.
+            if "log_u" in payload and payload["log_u"] is not None:
+                z_c = min(max(p["redshift"], 0.0), 6.0)
+                log_ngamma = -5.45 + 1.15 * min(z_c, 2.0) - 0.35 * max(z_c - 2.0, 0.0)
+                baseline_u = log_ngamma - p["log_hden"]
+                scale = 10.0 ** (p["log_u"] - baseline_u)
+                rad_lines = [f"table HM12 redshift {p['redshift']:.3f} factor={scale:.4e}"]
+            else:
+                rad_lines = [f"table HM12 redshift {p['redshift']:.3f}"]
         elif rf == "fg20":
             # Distinct Faucher-Giguere (2020) UVB SED shape (Ryd, log f_nu) with
             # redshift-dependent He II 4 Ryd break; normalized by ionization parameter.
@@ -589,7 +623,10 @@ def generate_deck(payload: Dict[str, Any]) -> Dict[str, Any]:
             f"# HaloSight Phase B3 Reproducible CLOUDY {ver} Input Deck",
             f'title "{name}"',
             f"hden {p['log_hden']:.3f} log",
-            f"ionization parameter {p['log_u']:.3f} log",
+        ]
+        if rf != "hm12":
+            deck_lines.append(f"ionization parameter {p['log_u']:.3f} log")
+        deck_lines.extend([
             f"metals {p['log_z_solar']:.3f} log",
             *rad_lines,
             cmb_line,
@@ -602,7 +639,7 @@ def generate_deck(payload: Dict[str, Any]) -> Dict[str, Any]:
             f'save element hydrogen "{name}.hyd" last',
             f'save element oxygen "{name}.oxy" last',
             f'save line list "{name}.lin" "LineList_HII.dat" last no hash',
-        ]
+        ])
         deck_text = "\n".join(deck_lines) + "\n"
 
     elif eng == "pyneb":
@@ -648,30 +685,31 @@ def generate_deck(payload: Dict[str, Any]) -> Dict[str, Any]:
     elif eng == "rascas":
         nh_lin = 10.0 ** p["log_nh_stop"]
         deck_text = (
-            f"# HaloSight Phase B3 Reproducible RASCAS Parameter File ({name})\n"
-            "[rascas]\n"
+            f"! HaloSight Phase B3 Reproducible RASCAS Parameter File ({name})\n"
+            "[RASCAS]\n"
             f"  DomDumpDir        = ./{name}_domain/\n"
             f"  PhotonICFile      = ./{name}_photons.ic\n"
             f"  fileout           = ./{name}_rascas.res\n"
-            f"  nbundle           = 100\n"
+            f"  nbundle           = {p['n_photons']}\n"
             f"  verbose           = T\n\n"
             "[gas_composition]\n"
             f"  nscatterer        = 1\n"
             f"  scatterer_names   = HI-1216\n"
             f"  atomic_data_dir   = ./atomic_data/\n"
             f"  dust_model        = SMC\n"
-            f"  tau_dust          = {p['tau_dust']:.4f}\n"
+            f"  tau_dust_target   = {p['tau_dust']:.4f}\n"
+            f"  log_nhi_cm2       = {p['log_nh_stop']:.3f}\n"
             f"  column_density_HI = {nh_lin:.4e}\n"
             f"  temperature_K     = {p['temperature_k']:.2f}\n"
             f"  v_exp_kms         = {p['v_exp_kms']:.2f}\n\n"
             "[PhotonsFromStars]\n"
             f"  nPhotonPackets    = {p['n_photons']}\n"
-            f"  redshift          = {p['redshift']:.4f}\n"
             f"  spec_type         = Gauss\n"
             f"  spec_gauss_l0_ang = 1215.67\n"
             f"  spec_gauss_sigma  = 100.0\n\n"
             "[mock]\n"
             f"  nDirections       = 12\n"
+            f"  redshift          = {p['redshift']:.4f}\n"
             f"  inclination_deg   = {p['inclination_deg']:.2f}\n"
         )
 
@@ -711,7 +749,7 @@ def generate_deck(payload: Dict[str, Any]) -> Dict[str, Any]:
             f"log_nh_stop = {p['log_nh_stop']:.3f}\n"
             f"temperature_k = {p['temperature_k']:.2f}\n\n"
             "[radiative_transfer]\n"
-            'line = "HI-Lya"\n'
+            f'line = "{p["line"]}"\n'
             f"n_photons = {p['n_photons']}\n"
             f"v_exp_kms = {p['v_exp_kms']:.2f}\n"
             f"tau_dust = {p['tau_dust']:.4f}\n\n"
@@ -721,21 +759,39 @@ def generate_deck(payload: Dict[str, Any]) -> Dict[str, Any]:
         )
 
     else:  # smart
+        smart_p = payload.get("smart_params") if isinstance(payload.get("smart_params"), dict) else {}
+        init_p = smart_p.get("initial_params") if isinstance(smart_p.get("initial_params"), dict) else {}
+        preset_id = str(smart_p.get("preset_id") or name)
+        z_val = float(smart_p.get("redshift", p["redshift"]))
+        n_walkers = int(smart_p.get("n_walkers", 16))
+        n_steps = int(smart_p.get("n_steps", 320))
+        seed = int(smart_p.get("seed", 42))
+        tau_v = float(init_p.get("tau_v", p["tau_dust"]))
+        inc_deg = float(init_p.get("inclination_deg", p["inclination_deg"]))
+        log_mstar = float(init_p.get("log10_m_star", 10.65))
+        log_sfr = float(init_p.get("log10_sfr", 2.05))
+        f_agn = float(init_p.get("f_agn", 0.42))
+        phot_list = smart_p.get("photometry") if isinstance(smart_p.get("photometry"), list) else []
         deck_text = (
-            f"# HaloSight Phase B3 Reproducible SMART Config ({name})\n"
+            f"# HaloSight Reproducible SMART RT-SED Config ({preset_id})\n"
             f"model_name: {name}\n"
-            f"redshift: {p['redshift']:.4f}\n"
-            f"radiation_field: {p['radiation_field']}\n"
-            f"inclination_deg: {p['inclination_deg']:.2f}\n"
-            f"log_u: {p['log_u']:.3f}\n"
-            f"log_z_solar: {p['log_z_solar']:.3f}\n"
-            f"tau_dust: {p['tau_dust']:.4f}\n"
-            f"dust_to_gas_ratio: {p['dust_to_gas_ratio']:.5f}\n"
-            f"temperature_k: {p['temperature_k']:.2f}\n"
+            f"preset_id: {preset_id}\n"
+            f"redshift: {z_val:.4f}\n"
+            f"initial_params:\n"
+            f"  log10_m_star: {log_mstar:.4f}\n"
+            f"  log10_sfr: {log_sfr:.4f}\n"
+            f"  f_agn: {f_agn:.4f}\n"
+            f"  tau_v: {tau_v:.4f}\n"
+            f"  inclination_deg: {inc_deg:.2f}\n"
+            f"mcmc:\n"
+            f"  n_walkers: {n_walkers}\n"
+            f"  n_steps: {n_steps}\n"
+            f"  seed: {seed}\n"
+            f"n_photometry_bands: {len(phot_list)}\n"
             "wavelength_grid_um:\n"
-            "  min: 0.1\n"
-            "  max: 1000.0\n"
-            "  n_points: 100\n"
+            "  min: 0.09\n"
+            "  max: 2500.0\n"
+            "  n_points: 160\n"
         )
 
     repro_script = _build_reproducible_script(eng, p, deck_text)
@@ -888,22 +944,43 @@ def _compute_emergent_spectrum(p: Dict[str, Any]) -> Tuple[List[Dict[str, Any]],
     """Compute emergent spectrum appropriate for the selected RT engine."""
     eng = p["engine"]
     if eng in ("rascas", "thor"):
-        # Neufeld / expanding-shell Ly-alpha double-peaked emergent profile in velocity space (km/s)
-        v_exp = max(10.0, p["v_exp_kms"])
+        # Neufeld / expanding-or-infalling-shell Ly-alpha double-peaked emergent profile in velocity space (km/s)
+        v_exp_signed = float(p["v_exp_kms"])
+        v_abs = abs(v_exp_signed)
         tau_d = p["tau_dust"]
         f_esc = math.exp(-0.55 * tau_d * (1.0 + 0.08 * max(0.0, p["log_nh_stop"] - 18.0)))
         f_esc = max(0.01, min(0.99, f_esc))
-        v_red = 1.65 * v_exp + 45.0
-        v_blue = -0.85 * v_exp - 35.0
-        sig_red = 0.55 * v_exp + 38.0
-        sig_blue = 0.45 * v_exp + 32.0
-        blue_amp = 0.42 * math.exp(-v_exp / 240.0)
+        v_base = 80.0 + 25.0 * max(0.0, p["log_nh_stop"] - 18.0)
+        if v_abs < 1.0e-6:
+            # Static halo: symmetric double-peaked emergent profile
+            v_red = v_base
+            v_blue = -v_base
+            sig_red = 42.0
+            sig_blue = 42.0
+            red_amp = 1.0
+            blue_amp = 1.0
+        elif v_exp_signed > 0.0:
+            # Expanding outflow: red-peak dominated
+            v_red = 1.65 * v_abs + 45.0
+            v_blue = -0.85 * v_abs - 35.0
+            sig_red = 0.55 * v_abs + 38.0
+            sig_blue = 0.45 * v_abs + 32.0
+            red_amp = 1.0
+            blue_amp = math.exp(-v_abs / 220.0)
+        else:
+            # Cold accretion inflow: blue-peak dominated (mirrored)
+            v_blue = -(1.65 * v_abs + 45.0)
+            v_red = 0.85 * v_abs + 35.0
+            sig_blue = 0.55 * v_abs + 38.0
+            sig_red = 0.45 * v_abs + 32.0
+            blue_amp = 1.0
+            red_amp = math.exp(-v_abs / 220.0)
         rows = []
         for i in range(61):
             v = -900.0 + i * 30.0
             f_int = math.exp(-0.5 * (v / 110.0) ** 2)
             f_em = f_esc * (
-                math.exp(-0.5 * ((v - v_red) / sig_red) ** 2)
+                red_amp * math.exp(-0.5 * ((v - v_red) / sig_red) ** 2)
                 + blue_amp * math.exp(-0.5 * ((v - v_blue) / sig_blue) ** 2)
             )
             rows.append(
@@ -949,6 +1026,152 @@ def _compute_emergent_spectrum(p: Dict[str, Any]) -> Tuple[List[Dict[str, Any]],
     return rows, f_esc
 
 
+_CLOUDY_LINE_WAVE_RE = re.compile(r"([0-9]+(?:\.[0-9]+)?)\s*([AaMmUu]|um|A)?\s*$")
+
+
+def _parse_cloudy_line_wavelength_aa(label: str) -> float:
+    """Extract approximate wavelength in Angstroms from a CLOUDY line label (e.g. 'O  3 5006.84A')."""
+    m = _CLOUDY_LINE_WAVE_RE.search(label.strip())
+    if not m:
+        return 0.0
+    val = float(m.group(1))
+    unit = (m.group(2) or "A").lower()
+    if unit in ("m", "u", "um"):
+        return val * 1.0e4
+    return val
+
+
+def _cloudy_coolant_split(parts: List[str], t_k: float, ctot: float) -> Tuple[float, float]:
+    """Decompose CLOUDY total cooling into H+He vs metals from `.cool` coolant columns when present."""
+    h_he_frac = 0.0
+    metal_frac = 0.0
+    idx = 4
+    while idx + 1 < len(parts):
+        label = parts[idx].strip()
+        try:
+            frac = float(parts[idx + 1].strip())
+        except ValueError:
+            idx += 1
+            continue
+        if math.isfinite(frac) and frac > 0.0:
+            low = label.lower()
+            is_h_he = (
+                low.startswith("h ")
+                or low.startswith("h1")
+                or low.startswith("h2")
+                or low.startswith("he")
+                or low.startswith("hfb")
+                or low.startswith("h-")
+                or low.startswith("ff")
+                or low.startswith("comp")
+                or low.startswith("free")
+                or low == "h"
+            )
+            if is_h_he:
+                h_he_frac += frac
+            else:
+                metal_frac += frac
+        idx += 2
+
+    total_parsed = h_he_frac + metal_frac
+    if total_parsed > 0.0:
+        h_he_val = max(ctot * (h_he_frac / total_parsed), 1.0e-30)
+        metal_val = max(ctot * (metal_frac / total_parsed), 1.0e-30)
+        return h_he_val, metal_val
+
+    # Temperature-dependent physical fallback only when coolant breakdown columns are absent
+    log_t = math.log10(max(t_k, 100.0))
+    if log_t < 4.35 or log_t > 6.6:
+        h_he_w = 0.78
+    elif 4.7 <= log_t <= 5.8:
+        h_he_w = 0.25
+    else:
+        h_he_w = 0.50
+    return max(ctot * h_he_w, 1.0e-30), max(ctot * (1.0 - h_he_w), 1.0e-30)
+
+
+def _parse_cloudy_cool_file(cool_file: Path) -> List[Dict[str, Any]]:
+    rows: List[Dict[str, Any]] = []
+    for line in cool_file.read_text(encoding="utf-8", errors="replace").splitlines():
+        if not line.strip() or line.startswith("#"):
+            continue
+        parts = line.split("\t")
+        if len(parts) >= 4:
+            try:
+                t_k = float(parts[1])
+                htot = max(float(parts[2]), 1.0e-30)
+                ctot = max(float(parts[3]), 1.0e-30)
+                if t_k > 0 and math.isfinite(t_k):
+                    c_h_he, c_metals = _cloudy_coolant_split(parts, t_k, ctot)
+                    rows.append(
+                        {
+                            "log_t_k": round(math.log10(t_k), 4),
+                            "log_lambda_total": round(math.log10(ctot), 4),
+                            "log_lambda_h_he": round(math.log10(c_h_he), 4),
+                            "log_lambda_metals": round(math.log10(c_metals), 4),
+                            "log_heating": round(math.log10(htot), 4),
+                        }
+                    )
+            except ValueError:
+                continue
+    return rows
+
+
+def _parse_cloudy_line_list_file(lin_file: Path) -> List[Dict[str, Any]]:
+    """Parse CLOUDY `save line list ... last no hash` tab-separated output into `line_ratios`."""
+    lines = [
+        ln for ln in lin_file.read_text(encoding="utf-8", errors="replace").splitlines() if ln.strip()
+    ]
+    if len(lines) < 2:
+        return []
+    header_line = lines[0].lstrip("#").strip()
+    headers = [h.strip() for h in header_line.split("\t") if h.strip()]
+    data_line = None
+    for ln in reversed(lines[1:]):
+        if not ln.lstrip().startswith("#"):
+            data_line = ln
+            break
+    if data_line is None:
+        return []
+    vals_raw = [v.strip() for v in data_line.split("\t") if v.strip()]
+    if len(headers) < 2 or len(vals_raw) < 2:
+        return []
+
+    # First column is typically depth/iteration label; remaining columns are line fluxes.
+    parsed_pairs: List[Tuple[str, float, float]] = []
+    start_idx = 1 if headers[0].lower().startswith(("depth", "iter", "#depth")) else 0
+    for lbl, val_s in zip(headers[start_idx:], vals_raw[start_idx:]):
+        try:
+            flux = float(val_s)
+        except ValueError:
+            continue
+        if not math.isfinite(flux) or flux <= 0.0:
+            continue
+        wave_aa = _parse_cloudy_line_wavelength_aa(lbl)
+        parsed_pairs.append((lbl, wave_aa, flux))
+
+    if not parsed_pairs:
+        return []
+
+    hb_flux = next(
+        (fl for lbl, w, fl in parsed_pairs if (4855.0 <= w <= 4868.0) or "4861" in lbl),
+        parsed_pairs[0][2],
+    )
+    hb_flux = max(hb_flux, 1.0e-30)
+    rows: List[Dict[str, Any]] = []
+    for lbl, wave_aa, flux in parsed_pairs:
+        rows.append(
+            {
+                "line_id": lbl,
+                "wavelength_aa": round(wave_aa, 2),
+                "flux_over_hb": round(flux / hb_flux, 5),
+                "emissivity_erg_cm3_s": float(f"{flux:.4e}"),
+                "optical_depth": 0.0,
+            }
+        )
+    return rows
+
+
 def _parse_cloudy_outputs(tmp: Path, model_prefix: str = "model") -> Dict[str, Any]:
     """Parse real CLOUDY output files using pyCloudy.CloudyModel when installed, else direct parsers."""
     out: Dict[str, Any] = {
@@ -961,6 +1184,15 @@ def _parse_cloudy_outputs(tmp: Path, model_prefix: str = "model") -> Dict[str, A
         "parser": "direct",
         "pycloudy_version": None,
     }
+
+    # Prefer direct `.cool` parsing for accurate per-coolant H+He vs metals breakdown when available
+    preferred_cool = tmp / f"{model_prefix}.cool"
+    cool_candidates = [preferred_cool] if preferred_cool.is_file() else sorted(tmp.glob("*.cool"))
+    for cool_file in cool_candidates:
+        parsed_cool = _parse_cloudy_cool_file(cool_file)
+        if parsed_cool:
+            out["cooling_curve"] = parsed_cool
+            break
 
     # 1. Try pyCloudy.CloudyModel first when pyCloudy is installed
     try:
@@ -977,16 +1209,17 @@ def _parse_cloudy_outputs(tmp: Path, model_prefix: str = "model") -> Dict[str, A
             ne_arr = [float(v) for v in cm.ne if math.isfinite(float(v)) and float(v) > 0]
             if ne_arr:
                 out["ne_cm3"] = sum(ne_arr) / len(ne_arr)
-        if hasattr(cm, "te") and hasattr(cm, "cool") and hasattr(cm, "heat"):
+        if not out["cooling_curve"] and hasattr(cm, "te") and hasattr(cm, "cool") and hasattr(cm, "heat"):
             for t_v, c_v, h_v in zip(cm.te, cm.cool, cm.heat):
                 t_k, ctot, htot = float(t_v), max(float(c_v), 1.0e-30), max(float(h_v), 1.0e-30)
                 if t_k > 0 and math.isfinite(t_k):
+                    c_h_he, c_metals = _cloudy_coolant_split([], t_k, ctot)
                     out["cooling_curve"].append(
                         {
                             "log_t_k": round(math.log10(t_k), 4),
                             "log_lambda_total": round(math.log10(ctot), 4),
-                            "log_lambda_h_he": round(math.log10(ctot * 0.55), 4),
-                            "log_lambda_metals": round(math.log10(ctot * 0.45), 4),
+                            "log_lambda_h_he": round(math.log10(c_h_he), 4),
+                            "log_lambda_metals": round(math.log10(c_metals), 4),
                             "log_heating": round(math.log10(htot), 4),
                         }
                     )
@@ -1008,6 +1241,36 @@ def _parse_cloudy_outputs(tmp: Path, model_prefix: str = "model") -> Dict[str, A
                         )
                 except Exception:
                     continue
+        if hasattr(cm, "emis_labels") and getattr(cm, "emis_labels", None):
+            try:
+                emis_pairs: List[Tuple[str, float, float]] = []
+                for lbl in list(cm.emis_labels):
+                    val = None
+                    if hasattr(cm, "get_emis_vol"):
+                        val = float(cm.get_emis_vol(lbl))
+                    elif hasattr(cm, "get_emis"):
+                        arr = [float(x) for x in cm.get_emis(lbl) if math.isfinite(float(x))]
+                        val = sum(arr) / len(arr) if arr else None
+                    if val is not None and math.isfinite(val) and val > 0.0:
+                        emis_pairs.append((str(lbl), _parse_cloudy_line_wavelength_aa(str(lbl)), val))
+                if emis_pairs:
+                    hb_v = next(
+                        (v for l, w, v in emis_pairs if (4855.0 <= w <= 4868.0) or "4861" in l),
+                        emis_pairs[0][2],
+                    )
+                    hb_v = max(hb_v, 1.0e-30)
+                    out["line_ratios"] = [
+                        {
+                            "line_id": l,
+                            "wavelength_aa": round(w, 2),
+                            "flux_over_hb": round(v / hb_v, 5),
+                            "emissivity_erg_cm3_s": float(f"{v:.4e}"),
+                            "optical_depth": 0.0,
+                        }
+                        for l, w, v in emis_pairs
+                    ]
+            except Exception:
+                pass
         if hasattr(cm, "get_cont_x") and hasattr(cm, "get_cont_y"):
             try:
                 xs = [float(v) for v in cm.get_cont_x(unit="mu")]
@@ -1037,34 +1300,57 @@ def _parse_cloudy_outputs(tmp: Path, model_prefix: str = "model") -> Dict[str, A
         pass
 
     # 2. Direct file parsers fill any products not yet populated by pyCloudy
-    if not out["cooling_curve"]:
-        for cool_file in sorted(tmp.glob("*.cool")):
-            for line in cool_file.read_text(encoding="utf-8", errors="replace").splitlines():
-                if not line.strip() or line.startswith("#"):
-                    continue
-                parts = line.split("\t")
-                if len(parts) >= 4:
-                    try:
-                        t_k = float(parts[1])
-                        htot = max(float(parts[2]), 1.0e-30)
-                        ctot = max(float(parts[3]), 1.0e-30)
-                        if t_k > 0:
-                            out["cooling_curve"].append(
-                                {
-                                    "log_t_k": round(math.log10(t_k), 4),
-                                    "log_lambda_total": round(math.log10(ctot), 4),
-                                    "log_lambda_h_he": round(math.log10(ctot * 0.55), 4),
-                                    "log_lambda_metals": round(math.log10(ctot * 0.45), 4),
-                                    "log_heating": round(math.log10(htot), 4),
-                                }
-                            )
-                    except ValueError:
-                        continue
-            if out["cooling_curve"]:
+    if not out["line_ratios"]:
+        preferred_lin = tmp / f"{model_prefix}.lin"
+        lin_candidates = [preferred_lin] if preferred_lin.is_file() else sorted(tmp.glob("*.lin"))
+        for lin_file in lin_candidates:
+            parsed_lines = _parse_cloudy_line_list_file(lin_file)
+            if parsed_lines:
+                out["line_ratios"] = parsed_lines
                 break
 
+    if not out["ionization_fractions"]:
+        ion_rows: List[Dict[str, Any]] = []
+        for ext, elem, stages in (
+            (".hyd", "H", ((1, "I"), (2, "II"))),
+            (".oxy", "O", ((3, "III"), (6, "VI"))),
+        ):
+            pref = tmp / f"{model_prefix}{ext}"
+            cands = [pref] if pref.is_file() else sorted(tmp.glob(f"*{ext}"))
+            for fpath in cands:
+                stage_vals: Dict[str, List[float]] = {roman: [] for _, roman in stages}
+                for line in fpath.read_text(encoding="utf-8", errors="replace").splitlines():
+                    if not line.strip() or line.startswith("#"):
+                        continue
+                    parts = line.split("\t")
+                    for col_idx, roman in stages:
+                        if col_idx < len(parts):
+                            try:
+                                v = float(parts[col_idx])
+                                if math.isfinite(v):
+                                    stage_vals[roman].append(max(0.0, min(1.0, v)))
+                            except ValueError:
+                                pass
+                for _, roman in stages:
+                    vals = stage_vals[roman]
+                    if vals:
+                        ion_rows.append(
+                            {
+                                "species": f"{elem} {roman}",
+                                "stage": roman,
+                                "fraction": round(sum(vals) / len(vals), 5),
+                                "log_column_cm2": 0.0,
+                            }
+                        )
+                if ion_rows:
+                    break
+        if ion_rows:
+            out["ionization_fractions"] = ion_rows
+
     if out["t_eq"] is None or out["ne_cm3"] is None:
-        for ovr_file in sorted(tmp.glob("*.ovr")):
+        preferred_ovr = tmp / f"{model_prefix}.ovr"
+        ovr_candidates = [preferred_ovr] if preferred_ovr.is_file() else sorted(tmp.glob("*.ovr"))
+        for ovr_file in ovr_candidates:
             tes, nes = [], []
             for line in ovr_file.read_text(encoding="utf-8", errors="replace").splitlines():
                 if not line.strip() or line.startswith("#"):
@@ -1085,7 +1371,9 @@ def _parse_cloudy_outputs(tmp: Path, model_prefix: str = "model") -> Dict[str, A
                 break
 
     if not out["emergent_spectrum"]:
-        for con_file in sorted(tmp.glob("*.con")):
+        preferred_con = tmp / f"{model_prefix}.con"
+        con_candidates = [preferred_con] if preferred_con.is_file() else sorted(tmp.glob("*.con"))
+        for con_file in con_candidates:
             pairs = []
             for line in con_file.read_text(encoding="utf-8", errors="replace").splitlines():
                 if not line.strip() or line.startswith("#"):
@@ -1153,14 +1441,17 @@ def _run_isolated_subprocess(
         return None
 
 
-def _try_run_real_cloudy(deck_text: str, cloudy_path: str) -> Optional[Tuple[str, Dict[str, Any], str]]:
+def _try_run_real_cloudy(
+    deck_text: str, cloudy_path: str, model_prefix: str = "model"
+) -> Optional[Tuple[str, Dict[str, Any], str]]:
     """Execute real CLOUDY binary inside an isolated TemporaryDirectory and parse outputs (via pyCloudy if installed)."""
+    safe_prefix = re.sub(r"[^A-Za-z0-9_.-]+", "_", model_prefix or "model").strip("._") or "model"
     with tempfile.TemporaryDirectory(prefix="halosight_cloudy_") as tmpdir:
         tmp = Path(tmpdir)
-        in_file = tmp / "model.in"
+        in_file = tmp / f"{safe_prefix}.in"
         in_file.write_text(deck_text, encoding="utf-8")
         res = _run_isolated_subprocess(
-            [cloudy_path, "-r", "model"],
+            [cloudy_path, "-r", safe_prefix],
             cwd=tmpdir,
             timeout=UPSTREAM_EXEC_TIMEOUT_SECS,
         )
@@ -1171,7 +1462,7 @@ def _try_run_real_cloudy(deck_text: str, cloudy_path: str) -> Optional[Tuple[str
         if returncode != 0:
             return None
 
-        parsed = _parse_cloudy_outputs(tmp, model_prefix="model")
+        parsed = _parse_cloudy_outputs(tmp, model_prefix=safe_prefix)
         ver = _probe_binary_version(cloudy_path, ["-v"]) or "cloudy"
         if parsed.get("pycloudy_version"):
             ver = f"{ver} (pyCloudy {parsed['pycloudy_version']})"
@@ -1252,6 +1543,26 @@ def _try_run_real_pyneb(
     j_3729 = float(o2.getEmissivity(te, ne, wave=3729))
 
     denom = max(j_hb, 1.0e-35)
+    # When no observed lines are supplied, apply solar-relative metallicity (log_z_solar)
+    # and ionization-parameter (log_u) ionic-fraction weighting to the metal lines relative to H-beta.
+    if not from_observed:
+        z_scale = 10.0 ** float(p.get("log_z_solar", 0.0))
+        log_u = float(p.get("log_u", -2.5))
+        # High-ionization (O III) rises with log U while low-ionization (O II, N II, S II) decreases.
+        f_high = 1.0 / (1.0 + 10.0 ** (-(log_u + 2.8)))
+        f_low = max(0.05, 1.0 - f_high)
+        # Solar number-density abundance proxies (Asplund+09) scaled by metallicity & ionic fraction.
+        o_ab = 4.9e-4 * z_scale
+        n_ab = 6.8e-5 * z_scale
+        s_ab = 1.3e-5 * z_scale
+        j_3726 *= o_ab * f_low
+        j_3729 *= o_ab * f_low
+        j_4363 *= o_ab * f_high
+        j_5007 *= o_ab * f_high
+        j_5755 *= n_ab * f_low
+        j_6584 *= n_ab * f_low
+        j_6716 *= s_ab * f_low
+        j_6731 *= s_ab * f_low
     raw_lines = [
         ("[O II] 3726", 3726.03, j_3726, 0.01),
         ("[O II] 3729", 3728.82, j_3729, 0.01),
@@ -1288,6 +1599,132 @@ def _try_run_real_pyneb(
     return str(ver), rows, msg, diag_info
 
 
+def _build_powderday_parameters_master(p: Dict[str, Any]) -> str:
+    """Build a canonical Powderday parameters_master.py paired with parameters_model.py."""
+    z = float(p.get("redshift", 0.5))
+    dgr = float(p.get("dust_to_gas_ratio", 0.01))
+    n_phot = int(p.get("n_photons", 50000))
+    return (
+        "# Generated by HaloSight Upstream RT Workbench (Powderday master parameters)\n"
+        "SED = True\n"
+        "IMAGING = False\n"
+        "add_neb_emission = True\n"
+        "add_agb_dust_model = True\n"
+        f"dust_to_gas_ratio = {dgr:.6g}\n"
+        f"n_photons_initial = {n_phot}\n"
+        f"n_photons_imaging = {n_phot}\n"
+        f"n_photons_raytracing_sources = {n_phot}\n"
+        f"n_photons_raytracing_dust = {n_phot}\n"
+        f"TCMB = {2.7255 * (1.0 + max(0.0, z)):.4f}\n"
+    )
+
+
+def _normalize_powderday_sed_rows(
+    wavelengths_um: Any, fluxes: Any
+) -> List[Dict[str, Any]]:
+    """Convert wavelength [um] and SED flux/luminosity arrays into emergent_spectrum rows."""
+    pairs: List[Tuple[float, float]] = []
+    for lam_raw, flux_raw in zip(wavelengths_um, fluxes):
+        lam = float(lam_raw)
+        val = max(float(flux_raw), 0.0)
+        if lam > 0.0 and math.isfinite(lam) and math.isfinite(val):
+            pairs.append((lam, val))
+    if not pairs:
+        return []
+    peak = max((v for _, v in pairs), default=1.0) or 1.0
+    return [
+        {
+            "coord": round(lam, 5),
+            "coord_unit": "um",
+            "flux_intrinsic": round(val / peak, 6),
+            "flux_emergent": round(val / peak, 6),
+        }
+        for lam, val in pairs
+    ]
+
+
+def _try_run_real_powderday(
+    p: Dict[str, Any],
+    deck_text: str,
+    observed_spectrum_text: Optional[str] = None,
+) -> Optional[Tuple[str, List[Dict[str, Any]], str, Dict[str, Any]]]:
+    """Run real upstream Powderday / Hyperion when installed and executable."""
+    powderday_ok, powderday_ver = _pkg_version("powderday", ("powderday",))
+    if not powderday_ok:
+        return None
+
+    with tempfile.TemporaryDirectory(prefix="halosight_powderday_") as tmpdir:
+        tmp = Path(tmpdir)
+        master_path = tmp / "parameters_master.py"
+        model_path = tmp / "parameters_model.py"
+        master_path.write_text(_build_powderday_parameters_master(p), encoding="utf-8")
+        model_path.write_text(deck_text, encoding="utf-8")
+
+        # Case A: Direct Python callable exposed by powderday (e.g., run_sed / sed_gen)
+        try:
+            pd_mod = importlib.import_module("powderday")
+            ver = str(getattr(pd_mod, "__version__", powderday_ver or "installed"))
+            run_fn = getattr(pd_mod, "run_sed", None)
+            if callable(run_fn):
+                res = run_fn(
+                    str(tmp),
+                    master_file="parameters_master",
+                    model_file="parameters_model",
+                    params=p,
+                )
+                if isinstance(res, dict) and "wavelength_um" in res and "flux" in res:
+                    rows = _normalize_powderday_sed_rows(res["wavelength_um"], res["flux"])
+                    if rows:
+                        diag = {
+                            "n_sed_points": len(rows),
+                            "dust_to_gas_ratio": p["dust_to_gas_ratio"],
+                            "inclination_deg": p["inclination_deg"],
+                            "redshift": p["redshift"],
+                        }
+                        return ver, rows, f"Powderday {ver} produced {len(rows)} SED points.", diag
+        except Exception:
+            pass
+
+        # Case B: Invoke pd_front_end.py CLI when available on PATH and parse rtout.sed via hyperion
+        pd_cli_ok, pd_cli_full, _ = _find_binary(("pd_front_end.py",), env_var="POWDERDAY_EXE")
+        if pd_cli_ok and pd_cli_full:
+            try:
+                proc = subprocess.run(
+                    [sys.executable, pd_cli_full, ".", "parameters_master", "parameters_model"],
+                    cwd=str(tmp),
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    timeout=18.0,
+                    check=False,
+                    text=True,
+                )
+                sed_files = sorted(tmp.glob("*.sed")) + sorted(tmp.glob("rtout*.rtout"))
+                if proc.returncode == 0 and sed_files:
+                    hyp_ok, _ = _pkg_version("hyperion", ("Hyperion",))
+                    if hyp_ok:
+                        hyp_model = importlib.import_module("hyperion.model")
+                        mo = hyp_model.ModelOutput(str(sed_files[0]))
+                        sed_obj = mo.get_sed(inclination=0, aperture=-1)
+                        rows = _normalize_powderday_sed_rows(
+                            getattr(sed_obj, "wav", []), getattr(sed_obj, "val", [])
+                        )
+                        if rows:
+                            ver = str(powderday_ver or "installed")
+                            diag = {
+                                "n_sed_points": len(rows),
+                                "dust_to_gas_ratio": p["dust_to_gas_ratio"],
+                                "inclination_deg": p["inclination_deg"],
+                                "redshift": p["redshift"],
+                            }
+                            tail = (proc.stdout + "\n" + proc.stderr).strip()[-400:]
+                            return ver, rows, tail or f"pd_front_end.py produced {len(rows)} SED points.", diag
+            except Exception:
+                pass
+
+    return None
+
+
 def _parse_radmc3d_spectrum_rows(spec_arr: Any) -> List[Dict[str, Any]]:
     """Normalize radmc3dPy.analyze.readSpectrum array (shape [N, 2]: lam_um, f_nu) to emergent_spectrum rows."""
     pairs = []
@@ -1310,6 +1747,64 @@ def _parse_radmc3d_spectrum_rows(spec_arr: Any) -> List[Dict[str, Any]]:
         }
         for lam, val in pairs
     ]
+
+
+def _write_minimal_radmc3d_inputs(tmp: Path, p: Dict[str, Any]) -> None:
+    """Write minimal self-contained Cartesian RADMC-3D input files when radmc3dPy is unavailable."""
+    n_lam = 24
+    lam_min, lam_max = 0.1, 1000.0
+    step = (math.log(lam_max) - math.log(lam_min)) / (n_lam - 1)
+    lambdas = [math.exp(math.log(lam_min) + i * step) for i in range(n_lam)]
+
+    (tmp / "wavelength_micron.inp").write_text(
+        f"{n_lam}\n" + "".join(f"{val:.6e}\n" for val in lambdas),
+        encoding="utf-8",
+    )
+
+    nx = ny = nz = 4
+    half_cm = 4.0 * 3.08567758e21
+    edges = [(-half_cm + 2.0 * half_cm * i / nx) for i in range(nx + 1)]
+    grid_lines = [
+        "1\n",
+        "0\n",
+        "0\n",
+        "0\n",
+        "1 1 1\n",
+        f"{nx} {ny} {nz}\n",
+    ]
+    for _axis in range(3):
+        grid_lines.extend(f"{e:.6e}\n" for e in edges)
+    (tmp / "amr_grid.inp").write_text("".join(grid_lines), encoding="utf-8")
+
+    n_cells = nx * ny * nz
+    rho0 = 1.0e-25
+    (tmp / "dust_density.inp").write_text(
+        f"1\n{n_cells}\n1\n" + "".join(f"{rho0:.6e}\n" for _ in range(n_cells)),
+        encoding="utf-8",
+    )
+
+    t_star = max(float(p.get("t_eff_k", 5800.0)), 1500.0)
+    (tmp / "stars.inp").write_text(
+        f"2\n1 {n_lam}\n"
+        "6.96e10 1.98847e33 0.0 0.0 0.0\n"
+        + "".join(f"{val:.6e}\n" for val in lambdas)
+        + f"{-t_star:.1f}\n",
+        encoding="utf-8",
+    )
+
+    (tmp / "dustopac.inp").write_text(
+        "2\n1\n============================================================================\n"
+        "1\n0\nhalosight\n----------------------------------------------------------------------------\n",
+        encoding="utf-8",
+    )
+
+    opac_lines = ["3\n", f"{n_lam}\n"]
+    for val in lambdas:
+        k_ext = 3.2e4 * (0.55 / max(val, 0.05)) ** 1.15
+        k_abs = max(k_ext * 0.5, 1e-6)
+        k_sca = max(k_ext * 0.5, 1e-6)
+        opac_lines.append(f"{val:.6e} {k_abs:.6e} {k_sca:.6e} 0.4500\n")
+    (tmp / "dustkappa_halosight.inp").write_text("".join(opac_lines), encoding="utf-8")
 
 
 def _try_run_real_radmc3d(
@@ -1342,7 +1837,7 @@ def _try_run_real_radmc3d(
                     f"Parsed {len(rows)} wavelength points from user spectrum.out via radmc3dPy {ver}.",
                 )
 
-        # Case B: radmc3d binary is available -> run real radmc3d MCRT + SED in isolated TemporaryDirectory
+        # Case B: radmc3d binary is available -> run real radmc3d mctherm + sed in isolated TemporaryDirectory
         if radmc_bin_ok and radmc_bin_full:
             (tmp / "radmc3d.inp").write_text(deck_text, encoding="utf-8")
             if radmc_py_ok:
@@ -1355,6 +1850,17 @@ def _try_run_real_radmc3d(
                     radmc3dPy.setup.problemSetupDust("ppdisk", binary=False)
                 finally:
                     os.chdir(old_cwd)
+            else:
+                _write_minimal_radmc3d_inputs(tmp, p)
+
+            therm_res = _run_isolated_subprocess(
+                [radmc_bin_full, "mctherm"],
+                cwd=tmpdir,
+                timeout=UPSTREAM_EXEC_TIMEOUT_SECS,
+            )
+            if therm_res is None or therm_res[0] != 0:
+                return None
+
             res = _run_isolated_subprocess(
                 [radmc_bin_full, "sed", "incl", f"{p['inclination_deg']:.1f}"],
                 cwd=tmpdir,
@@ -1363,7 +1869,7 @@ def _try_run_real_radmc3d(
             if res is None:
                 return None
             returncode, proc_stdout, proc_stderr = res
-            stdout_tail = (proc_stdout + "\n" + proc_stderr)[-4096:]
+            stdout_tail = (therm_res[1] + "\n" + proc_stdout + "\n" + proc_stderr)[-4096:]
             spec_file = tmp / "spectrum.out"
             if returncode == 0 and spec_file.is_file():
                 if radmc_py_ok:
@@ -1386,6 +1892,89 @@ def _try_run_real_radmc3d(
                     ver = f"radmc3d + radmc3dPy {radmc_py_ver}" if radmc_py_ok else "radmc3d"
                     return ver, rows, stdout_tail
 
+    return None
+
+
+def _parse_rascas_velocity_spectrum(text: str) -> Tuple[List[Dict[str, Any]], Optional[float]]:
+    """Parse velocity-space emergent spectrum rows (and optional f_esc) from RASCAS/COLT output."""
+    pts: List[Tuple[float, float, Optional[float]]] = []
+    f_esc_found: Optional[float] = None
+    for raw in text.splitlines():
+        ln = raw.strip()
+        if not ln:
+            continue
+        if ln.startswith(("#", "!")):
+            m = re.search(r"f_esc\s*[:=]\s*([0-9]*\.?[0-9]+(?:[eE][+-]?[0-9]+)?)", ln, re.IGNORECASE)
+            if m:
+                try:
+                    val = float(m.group(1))
+                    if 0.0 < val <= 1.0:
+                        f_esc_found = val
+                except ValueError:
+                    pass
+            continue
+        parts = ln.replace(",", " ").split()
+        if len(parts) >= 2:
+            try:
+                v_kms = float(parts[0])
+                f_em = float(parts[1])
+                f_int = float(parts[2]) if len(parts) >= 3 else None
+                if math.isfinite(v_kms) and math.isfinite(f_em):
+                    pts.append((v_kms, max(0.0, f_em), max(0.0, f_int) if f_int is not None and math.isfinite(f_int) else None))
+            except ValueError:
+                continue
+    if len(pts) < 5:
+        return [], f_esc_found
+    peak = max((p[1] for p in pts), default=1.0) or 1.0
+    rows = [
+        {
+            "coord": round(v, 2),
+            "coord_unit": "km/s",
+            "flux_intrinsic": round((fi / peak) if fi is not None else math.exp(-0.5 * (v / 110.0) ** 2), 5),
+            "flux_emergent": round(fe / peak, 5),
+        }
+        for v, fe, fi in pts
+    ]
+    return rows, f_esc_found
+
+
+def _try_run_real_rascas(
+    p: Dict[str, Any],
+    deck_text: str,
+) -> Optional[Tuple[str, List[Dict[str, Any]], Optional[float], str]]:
+    """Execute a local RASCAS / COLT binary in an isolated TemporaryDirectory with params_RASCAS.cfg."""
+    rascas_ok, rascas_full, rascas_base = _find_binary(("rascas", "RASCAS", "colt"), env_var="RASCAS_EXE")
+    if not rascas_ok or not rascas_full:
+        return None
+    with tempfile.TemporaryDirectory(prefix="halosight_rascas_") as tmpdir:
+        tmp = Path(tmpdir)
+        cfg_file = tmp / "params_RASCAS.cfg"
+        cfg_file.write_text(deck_text, encoding="utf-8")
+        res = _run_isolated_subprocess(
+            [rascas_full, str(cfg_file)],
+            cwd=tmpdir,
+            timeout=UPSTREAM_EXEC_TIMEOUT_SECS,
+        )
+        if res is None:
+            return None
+        returncode, proc_stdout, proc_stderr = res
+        stdout_tail = (proc_stdout + "\n" + proc_stderr)[-4096:]
+        if returncode != 0:
+            return None
+        for candidate in (
+            tmp / "rascas_spectrum.dat",
+            tmp / f"{p['model_name']}_rascas.res",
+            tmp / "rascas_result.dat",
+        ):
+            if candidate.is_file():
+                rows, f_esc_val = _parse_rascas_velocity_spectrum(
+                    candidate.read_text(encoding="utf-8", errors="replace")
+                )
+                if rows:
+                    return f"binary:{rascas_base or 'rascas'}", rows, f_esc_val, stdout_tail
+        rows, f_esc_val = _parse_rascas_velocity_spectrum(proc_stdout)
+        if rows:
+            return f"binary:{rascas_base or 'rascas'}", rows, f_esc_val, stdout_tail
     return None
 
 
@@ -1456,6 +2045,98 @@ def handle_upload_input(payload: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
+def _run_upstream_smart(
+    params: Dict[str, Any],
+    smart_params: Optional[Dict[str, Any]],
+    deck_text: str,
+) -> Optional[Tuple[str, List[Dict[str, Any]], str, Dict[str, Any]]]:
+    """Invoke locally installed ch-var/SMART package on validated SED/MCMC parameters."""
+    smart_mod = None
+    smart_ver = "installed"
+    for mod_name in ("SMART", "smart"):
+        ok, ver = _pkg_version(mod_name, ("smart", "SMART"))
+        if ok:
+            try:
+                smart_mod = importlib.import_module(mod_name)
+                smart_ver = str(getattr(smart_mod, "__version__", None) or ver or "installed")
+                break
+            except Exception:
+                smart_mod = None
+    if smart_mod is None:
+        return None
+
+    cfg: Dict[str, Any] = {
+        "preset_id": (smart_params or {}).get("preset_id") or params.get("model_name", "smart_run"),
+        "redshift": float((smart_params or {}).get("redshift", params.get("redshift", 2.4))),
+        "initial_params": (smart_params or {}).get("initial_params") or {},
+        "photometry": (smart_params or {}).get("photometry") or [],
+        "n_walkers": int((smart_params or {}).get("n_walkers", 16)),
+        "n_steps": int((smart_params or {}).get("n_steps", 320)),
+        "burn_in_frac": float((smart_params or {}).get("burn_in_frac", 0.35)),
+        "seed": int((smart_params or {}).get("seed", 42)),
+        "deck_text": deck_text,
+    }
+
+    raw_out: Any = None
+    for fn_name in ("run_sed_fit", "run_fit", "fit_sed", "fit", "run"):
+        fn = getattr(smart_mod, fn_name, None)
+        if callable(fn):
+            raw_out = fn(cfg)
+            break
+    if raw_out is None:
+        return None
+
+    spectrum_pts: List[Dict[str, Any]] = []
+    if isinstance(raw_out, dict):
+        raw_spec = raw_out.get("sed_curve") or raw_out.get("emergent_spectrum") or raw_out.get("spectrum")
+        if isinstance(raw_spec, list):
+            for pt in raw_spec[:512]:
+                if not isinstance(pt, dict):
+                    continue
+                coord = pt.get("wavelength_obs_um", pt.get("wavelength_um", pt.get("coord")))
+                flux_em = pt.get("total_ujy", pt.get("flux_emergent", pt.get("flux_ujy")))
+                flux_in = pt.get("flux_intrinsic", flux_em)
+                if coord is None or flux_em is None:
+                    continue
+                cf = float(coord)
+                ef = float(flux_em)
+                inf = float(flux_in) if flux_in is not None else ef
+                if math.isfinite(cf) and math.isfinite(ef) and math.isfinite(inf):
+                    spectrum_pts.append(
+                        {
+                            "coord": cf,
+                            "coord_unit": "um",
+                            "flux_intrinsic": inf,
+                            "flux_emergent": ef,
+                        }
+                    )
+
+    if not spectrum_pts:
+        return None
+
+    diag: Dict[str, Any] = {
+        "engine": "smart",
+        "upstream_version": smart_ver,
+        "preset_id": cfg["preset_id"],
+        "redshift": cfg["redshift"],
+        "n_walkers": cfg["n_walkers"],
+        "n_steps": cfg["n_steps"],
+        "n_photometry_bands": len(cfg["photometry"]),
+        "n_sed_points": len(spectrum_pts),
+    }
+    if isinstance(raw_out, dict):
+        if isinstance(raw_out.get("best_fit"), dict):
+            diag["best_fit"] = raw_out["best_fit"]
+        if isinstance(raw_out.get("diagnostics"), dict):
+            diag["upstream_diagnostics"] = raw_out["diagnostics"]
+
+    stdout_tail = (
+        f"Executed upstream SMART ({smart_ver}) for preset={cfg['preset_id']} "
+        f"at z={cfg['redshift']:.4f} ({len(spectrum_pts)} SED points)."
+    )
+    return smart_ver, spectrum_pts, stdout_tail, diag
+
+
 def run_pipeline(payload: Dict[str, Any]) -> Dict[str, Any]:
     """Run upstream RT/photoionization engine or deterministic analytical preview."""
     t0 = time.monotonic()
@@ -1473,7 +2154,11 @@ def run_pipeline(payload: Dict[str, Any]) -> Dict[str, Any]:
         else None
     )
 
-    deck_bundle = generate_deck(p)
+    smart_params = payload.get("smart_params") if isinstance(payload.get("smart_params"), dict) else None
+    deck_input = dict(p)
+    if smart_params is not None:
+        deck_input["smart_params"] = smart_params
+    deck_bundle = generate_deck(deck_input)
     deck_text = payload.get("deck_text")
     custom_deck_provided = isinstance(deck_text, str) and bool(deck_text.strip())
     if custom_deck_provided:
@@ -1527,24 +2212,46 @@ def run_pipeline(payload: Dict[str, Any]) -> Dict[str, Any]:
         if eng == "cloudy":
             c_ok, c_full, _ = _find_binary(("cloudy.exe", "cloudy"), env_var="CLOUDY_EXE")
             if c_ok and c_full:
-                res = _try_run_real_cloudy(deck_text, c_full)
+                res = _try_run_real_cloudy(deck_text, c_full, model_prefix=p["model_name"])
                 if res is not None:
                     upstream_version, parsed_out, stdout_tail = res
+                    parsed_any = False
                     if parsed_out.get("cooling_curve"):
                         cooling_curve = parsed_out["cooling_curve"]
                         _set_step("cooling_curve", "cloudy", upstream_version)
+                        parsed_any = True
                     if parsed_out.get("ionization_fractions"):
                         ionization_fractions = parsed_out["ionization_fractions"]
                         _set_step("ionization_fractions", "cloudy", upstream_version)
+                        parsed_any = True
+                    if parsed_out.get("line_ratios"):
+                        line_ratios = parsed_out["line_ratios"]
+                        _set_step("line_ratios", "cloudy", upstream_version)
+                        parsed_any = True
                     if parsed_out.get("emergent_spectrum"):
                         emergent_spectrum = parsed_out["emergent_spectrum"]
                         _set_step("emergent_spectrum", "cloudy", upstream_version)
-                    if parsed_out.get("t_eq"):
+                        parsed_any = True
+                    if parsed_out.get("t_eq") is not None:
                         t_eq = float(parsed_out["t_eq"])
-                    if parsed_out.get("ne_cm3"):
+                        parsed_any = True
+                    if parsed_out.get("ne_cm3") is not None:
                         ne_cm3 = float(parsed_out["ne_cm3"])
-                    engine_mode = "upstream"
-                    provenance_note = f"Executed local CLOUDY binary ({upstream_version}) on validated deck."
+                        parsed_any = True
+                    if parsed_out.get("cooling_curve"):
+                        target_log_t = math.log10(max(t_eq, 100.0))
+                        best_row = min(
+                            cooling_curve,
+                            key=lambda r: abs(float(r["log_t_k"]) - target_log_t),
+                        )
+                    if parsed_any:
+                        engine_mode = "upstream"
+                        provenance_note = f"Executed local CLOUDY binary ({upstream_version}) on validated deck."
+                    else:
+                        provenance_note = (
+                            f"Local CLOUDY binary ({upstream_version}) exited without parseable output files; "
+                            "showing Analytical Preview (HaloSight built-in)."
+                        )
         elif eng == "pyneb":
             res_pn = _try_run_real_pyneb(p, observed_lines=observed_lines)
             if res_pn is not None:
@@ -1575,7 +2282,74 @@ def run_pipeline(payload: Dict[str, Any]) -> Dict[str, Any]:
                         f"Detected radmc3dPy ({radmc_py_ver}) without radmc3d binary or uploaded spectrum.out; "
                         "validated radmc3d.inp and executed Analytical Preview (HaloSight built-in)."
                     )
-        elif eng in ("rascas", "powderday", "thor", "smart"):
+        elif eng == "rascas":
+            res_rascas = _try_run_real_rascas(p, deck_text)
+            if res_rascas is not None:
+                upstream_version, rascas_spec, rascas_fesc, stdout_tail = res_rascas
+                emergent_spectrum = rascas_spec
+                if rascas_fesc is not None:
+                    f_esc = rascas_fesc
+                _set_step("emergent_spectrum", "rascas", upstream_version)
+                engine_mode = "upstream"
+                provenance_note = f"Executed local RASCAS/COLT ({upstream_version}) on params_RASCAS.cfg."
+            else:
+                st = probe_status()
+                eng_st = next((e for e in st["engines"] if e["id"] == "rascas"), None)
+                if eng_st and eng_st["available"]:
+                    upstream_version = eng_st.get("version") or "installed"
+                    provenance_note = (
+                        f"Detected local {ENGINE_METADATA[eng]['name']} ({upstream_version}); "
+                        "local binary returned no emergent spectrum without AMR domain dump; "
+                        "computed Analytical Preview (HaloSight built-in)."
+                    )
+        elif eng == "powderday":
+            res_pd = _try_run_real_powderday(p, deck_text, observed_spectrum_text=observed_spectrum_text)
+            if res_pd is not None:
+                upstream_version, pd_spec, stdout_tail, pd_diag = res_pd
+                emergent_spectrum = pd_spec
+                diagnostics = pd_diag
+                _set_step("emergent_spectrum", "powderday", upstream_version)
+                engine_mode = "upstream"
+                provenance_note = (
+                    f"Executed local Powderday ({upstream_version}) radiative transfer on validated "
+                    "parameters_master.py and parameters_model.py."
+                )
+            else:
+                pd_ok, pd_ver = _pkg_version("powderday", ("powderday",))
+                if pd_ok:
+                    upstream_version = pd_ver or "installed"
+                    provenance_note = (
+                        f"Detected local Powderday ({upstream_version}) without a runnable hydro snapshot / SED output; "
+                        "validated parameters_master.py + parameters_model.py and computed Analytical Preview (HaloSight built-in)."
+                    )
+        elif eng == "smart":
+            smart_res = None
+            smart_err: Optional[str] = None
+            try:
+                smart_res = _run_upstream_smart(p, smart_params, deck_text)
+            except Exception as exc:
+                smart_err = str(exc)
+            if smart_res is not None:
+                upstream_version, smart_spec, stdout_tail, diagnostics = smart_res
+                emergent_spectrum = smart_spec
+                _set_step("emergent_spectrum", "smart", upstream_version)
+                engine_mode = "upstream"
+                provenance_note = f"Executed local SMART ({upstream_version}) on validated SED/MCMC parameters."
+            else:
+                st = probe_status()
+                eng_st = next((e for e in st["engines"] if e["id"] == "smart"), None)
+                if eng_st and eng_st["available"]:
+                    upstream_version = eng_st.get("version") or "installed"
+                    reason = (
+                        f"upstream call raised: {smart_err}"
+                        if smart_err
+                        else "no compatible callable SED-fit entrypoint found in installed SMART module"
+                    )
+                    provenance_note = (
+                        f"Detected local SMART ({upstream_version}) but {reason}; "
+                        "fell back to Analytical Preview (HaloSight built-in)."
+                    )
+        elif eng == "thor":
             st = probe_status()
             eng_st = next((e for e in st["engines"] if e["id"] == eng), None)
             if eng_st and eng_st["available"]:

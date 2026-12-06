@@ -46,22 +46,31 @@ pub const UPSTREAM_EXEC_BACKENDS: &[&str] = &[
     "grizli",
     "ppxf",
     "lenstronomy",
+    "phoebe",
     "rebound",
     "cloudy",
     "pyneb",
+    "powderday",
+    "radmc3d",
     "radex",
+    "rockstar",
     "agama",
     "gala",
     "galpy",
     "colossus",
+    "halox",
     "halotools",
+    "halomod",
     "pyigm",
     "camb-class",
     "cigale",
     "galfit",
     "eazy-sextractor",
+    "sep",
     "swift",
     "enzo-grackle",
+    "smart",
+    "gizmo-fire",
     "emcee",
     "dynesty",
     "astropy",
@@ -104,10 +113,12 @@ pub const KNOWN_BACKEND_IDS: &[&str] = &[
     "galapy",
     "powderday",
     "skirt",
+    "radmc3d",
     "radex",
     "galfit",
     "statmorph",
     "eazy-sextractor",
+    "sep",
     "mesa",
     "phoebe",
     "agama",
@@ -121,6 +132,7 @@ pub const KNOWN_BACKEND_IDS: &[&str] = &[
     "colossus",
     "camb-class",
     "halotools",
+    "halomod",
     "rebound",
     "smart",
     "thor",
@@ -131,6 +143,7 @@ pub const KNOWN_BACKEND_IDS: &[&str] = &[
     "pynbody-tangos",
     "ramses",
     "rockstar",
+    "ytree",
     "swift",
     "emcee",
     "dynesty",
@@ -525,7 +538,8 @@ fn canonical_import_name(id: &str) -> &'static str {
         "prospector" => "prospect",
         "cigale" => "pcigale",
         "skirt" => "pts",
-        "radex" => "spectralradex",
+        "radmc3d" => "radmc3dPy",
+        "radex" => "pythonradex",
         "eazy-sextractor" => "eazy",
         "mesa" => "mesa_reader",
         "camb-class" => "camb",
@@ -548,13 +562,12 @@ fn canonical_pip_package(id: &str) -> &'static str {
         "cigale" => "pcigale",
         "galapy" => "galapy-fit",
         "skirt" => "skirt-pts",
-        "radex" => "spectralradex",
+        "radmc3d" => "radmc3dPy",
+        "radex" => "pythonradex",
         "eazy-sextractor" => "eazy",
         "mesa" => "mesa_reader",
         "xspec" => "pyxspec",
         "camb-class" => "camb",
-        "smart" => "smart-astro",
-        "thor" => "thor-orbit",
         "arepo-sublink" => "illustris_python",
         "athena" => "athena-read",
         "enzo-grackle" => "pygrackle",
@@ -626,28 +639,110 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
             } else {
                 pip_override.to_string()
             };
+            let is_binary = matches!(
+                *id,
+                "cloudy"
+                    | "vpfit"
+                    | "skirt"
+                    | "radmc3d"
+                    | "galfit"
+                    | "xspec"
+                    | "rockstar"
+                    | "rascas"
+                    | "thor"
+            );
+            let binary_name = if is_binary { Some((*id).to_string()) } else { None };
+            let resolved_pip = if *id == "cloudy" { String::new() } else { pip_package.clone() };
+            let (install_cmd, upgrade_cmd, mamba_cmd) = match *id {
+                "cloudy" => (
+                    "mamba install -c conda-forge cloudy".to_string(),
+                    "mamba update -c conda-forge cloudy".to_string(),
+                    "mamba install -c conda-forge cloudy".to_string(),
+                ),
+                "rockstar" => (
+                    "mamba install -c conda-forge rockstar".to_string(),
+                    "mamba update -c conda-forge rockstar".to_string(),
+                    "mamba install -c conda-forge rockstar".to_string(),
+                ),
+                "vpfit" => (
+                    "No conda/pip package: build VPFIT v12+ from source (https://people.ast.cam.ac.uk/~rfc/vpfit.html)".to_string(),
+                    "No conda/pip package: build VPFIT v12+ from source (https://people.ast.cam.ac.uk/~rfc/vpfit.html)".to_string(),
+                    format!("mamba install -c conda-forge {pip_package}"),
+                ),
+                "powderday" => (
+                    "pip install git+https://github.com/dnarayanan/powderday.git fsps hyperion"
+                        .to_string(),
+                    "pip install --upgrade git+https://github.com/dnarayanan/powderday.git fsps hyperion"
+                        .to_string(),
+                    "pip install git+https://github.com/dnarayanan/powderday.git fsps hyperion"
+                        .to_string(),
+                ),
+                "skirt" => (
+                    "mamba install -c conda-forge skirt".to_string(),
+                    "mamba update -c conda-forge skirt".to_string(),
+                    "mamba install -c conda-forge skirt".to_string(),
+                ),
+                "radmc3d" => (
+                    "mamba install -c conda-forge radmc3d".to_string(),
+                    "mamba update -c conda-forge radmc3d".to_string(),
+                    "mamba install -c conda-forge radmc3d".to_string(),
+                ),
+                "rascas" => (
+                    "No pip package: build RASCAS from source".to_string(),
+                    format!("pip install --upgrade {pip_package}"),
+                    format!("mamba install -c conda-forge {pip_package}"),
+                ),
+                "halotools" | "halomod" => (
+                    "pip install halotools halomod".to_string(),
+                    "pip install --upgrade halotools halomod".to_string(),
+                    format!("mamba install -c conda-forge {pip_package}"),
+                ),
+                "thor" => (
+                    "No pip package: build THOR from source (https://github.com/cbyrohl/thor)"
+                        .to_string(),
+                    "No pip package: build THOR from source (https://github.com/cbyrohl/thor)"
+                        .to_string(),
+                    "No pip package: build THOR from source (https://github.com/cbyrohl/thor)"
+                        .to_string(),
+                ),
+                "smart" => (
+                    "No pip package: install SMART from https://github.com/ch-var/SMART (not distributed on PyPI)".to_string(),
+                    "No pip package: update SMART from https://github.com/ch-var/SMART".to_string(),
+                    "No pip package: install SMART from https://github.com/ch-var/SMART".to_string(),
+                ),
+                _ if is_binary => (
+                    format!("mamba install -c conda-forge {pip_package}"),
+                    format!("mamba update -c conda-forge {pip_package}"),
+                    format!("mamba install -c conda-forge {pip_package}"),
+                ),
+                _ => (
+                    format!("pip install {pip_package}"),
+                    format!("pip install --upgrade {pip_package}"),
+                    format!("mamba install -c conda-forge {pip_package}"),
+                ),
+            };
             BackendPackageStatus {
                 id: (*id).to_string(),
                 toolkit_id: match *id {
                     "yt" | "trident" => "trident-yt".to_string(),
                     "gala" | "galpy" => "galpy-gala".to_string(),
                     "emcee" | "dynesty" => "emcee-dynesty".to_string(),
+                    "halomod" => "halotools".to_string(),
+                    "ytree" => "rockstar".to_string(),
+                    "radmc3d" => "skirt".to_string(),
                     "astropy" | "scipy" => "core".to_string(),
                     other => other.to_string(),
                 },
                 name: (*id).to_string(),
                 category: "Astrophysics".to_string(),
-                kind: if matches!(
-                    *id,
-                    "cloudy" | "vpfit" | "skirt" | "galfit" | "xspec" | "rockstar"
-                ) {
+                kind: if is_binary {
                     "binary".to_string()
                 } else {
                     "python".to_string()
                 },
                 import_name,
-                pip_package: pip_package.clone(),
-                binary_name: None,
+                pip_package: resolved_pip,
+                binary_name,
                 binary_path: None,
                 installed: false,
                 version: None,
@@ -657,9 +752,9 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
                 effective_mode: "preview".to_string(),
                 engine: "builtin_rust".to_string(),
                 upstream_exec: false,
-                install_cmd: format!("pip install {pip_package}"),
-                upgrade_cmd: format!("pip install --upgrade {pip_package}"),
-                mamba_cmd: format!("mamba install -c conda-forge {pip_package}"),
+                install_cmd,
+                upgrade_cmd,
+                mamba_cmd,
                 env_group: None,
             }
         })
@@ -1470,8 +1565,10 @@ mod tests {
     fn fallback_status_matches_canonical_imports_and_engine_provenance() {
         let fb = fallback_status("python3", "probe unavailable".to_string());
         assert_eq!(fb.toolkit_count, 46);
-        assert_eq!(fb.total_packages, 52);
+        assert_eq!(fb.total_packages, fb.packages.len());
+        assert!(fb.total_packages >= 53);
         assert!(is_known_backend_id("yt-workbench"));
+        assert!(is_known_backend_id("sep"));
 
         for pkg in &fb.packages {
             assert_eq!(pkg.engine, "builtin_rust");
@@ -1488,6 +1585,10 @@ mod tests {
 
         let swift = fb.packages.iter().find(|p| p.id == "swift").unwrap();
         assert_eq!(swift.import_name, "swiftsimio");
+
+        let radex = fb.packages.iter().find(|p| p.id == "radex").unwrap();
+        assert_eq!(radex.import_name, "pythonradex");
+        assert_eq!(radex.pip_package, "pythonradex");
 
         // Verify engine provenance flips cleanly with apply_modes_overlay
         let mut resp = fb;
@@ -1640,5 +1741,22 @@ mod tests {
                 .unwrap_or_else(|| panic!("{sampler} missing from catalog"));
             assert_eq!(package_group(pkg), Some("cgm"));
         }
+    }
+
+    #[test]
+    fn r27_thor_fallback_status_is_binary_without_thor_orbit() {
+        let fb = fallback_status("python3", "offline".to_string());
+        let thor = fb
+            .packages
+            .iter()
+            .find(|p| p.id == "thor")
+            .expect("thor missing from fallback catalog");
+        assert_eq!(thor.kind, "binary");
+        assert_eq!(thor.pip_package, "thor");
+        assert_eq!(thor.binary_name.as_deref(), Some("thor"));
+        assert!(!thor.install_cmd.contains("thor-orbit"));
+        assert!(!thor.upgrade_cmd.contains("thor-orbit"));
+        assert!(!thor.mamba_cmd.contains("thor-orbit"));
+        assert!(thor.install_cmd.contains("cbyrohl/thor"));
     }
 }

@@ -2,7 +2,6 @@ import { API_BASE } from '../api/client';
 import { downloadTextFile } from '../lib/exportUtils';
 import { copyTextToClipboard } from '../lib/kinematics';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
-import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { escapeHtml } from '../utils/mathFormat';
 import { safeFixed } from '../utils/safeFormat';
 import { UI_MONO, UI_SANS } from '../utils/typography';
@@ -666,7 +665,6 @@ export class UpstreamRtWorkbenchModal {
   private statusRequestGen = 0;
   private deckRequestGen = 0;
   private runRequestGen = 0;
-  private keydownHandler: ((e: KeyboardEvent) => void) | null = null;
 
   constructor(options: UpstreamRtWorkbenchModalOptions = {}) {
     this.options = options;
@@ -700,35 +698,7 @@ export class UpstreamRtWorkbenchModal {
     if (!this.el.isConnected) {
       document.body.appendChild(this.el);
     }
-    (this.focusTrap ??= new ModalFocusTrap(this.el)).activate();
-
-    if (!this.keydownHandler) {
-      this.keydownHandler = (e: KeyboardEvent) => {
-        if (e.key === 'Escape') {
-          consumeEscapeEvent(e);
-          this.close();
-          return;
-        }
-        if (e.key === 'Tab') {
-          const focusables = Array.from(
-            this.el.querySelectorAll<HTMLElement>(
-              'button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])',
-            ),
-          );
-          if (focusables.length === 0) return;
-          const first = focusables[0];
-          const last = focusables[focusables.length - 1];
-          if (e.shiftKey && document.activeElement === first) {
-            e.preventDefault();
-            last.focus();
-          } else if (!e.shiftKey && document.activeElement === last) {
-            e.preventDefault();
-            first.focus();
-          }
-        }
-      };
-      window.addEventListener('keydown', this.keydownHandler);
-    }
+    (this.focusTrap ??= new ModalFocusTrap(this.el, { onEscape: () => this.close() })).activate();
 
     this.render();
     void this.fetchStatus(false);
@@ -736,19 +706,15 @@ export class UpstreamRtWorkbenchModal {
       this._bindRovingTablists();
   }
 
-  public close(_opts?: { silent?: boolean }): void {
+  public close(opts?: { silent?: boolean }): void {
     this._unbindRovingTablists();
-    this.focusTrap?.deactivate();
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     this.modalOpen = false;
     this.busy = false;
     this.el.setAttribute('aria-hidden', 'true');
     this.statusAbortController?.abort();
     this.deckAbortController?.abort();
     this.runAbortController?.abort();
-    if (this.keydownHandler) {
-      window.removeEventListener('keydown', this.keydownHandler);
-      this.keydownHandler = null;
-    }
     this.el.style.display = 'none';
   }
 
@@ -967,7 +933,7 @@ export class UpstreamRtWorkbenchModal {
         <div class="urt-header-left">
           <div>
             <h2 id="urt-modal-title" class="urt-title">Upstream Photoionization &amp; RT Workbench</h2>
-            <div class="urt-subtitle">CLOUDY | PyNeb | RASCAS | Powderday | THOR | SMART</div>
+            <div class="urt-subtitle">CLOUDY | PyNeb | RADMC-3D | RASCAS | Powderday | THOR | SMART</div>
           </div>
           <span class="${badgeClass}" data-tooltip="${escapeHtml(this.lastRun?.provenance_note ?? 'Execution provenance badge')}">${badgeLabel}</span>
         </div>
@@ -1034,6 +1000,7 @@ export class UpstreamRtWorkbenchModal {
               </label>
               <label class="urt-field">CLOUDY Version
                 <select id="urt-cloudy-ver">
+                  <option value="c25"${this.params.cloudy_version === 'c25' ? ' selected' : ''}>c25</option>
                   <option value="c23"${this.params.cloudy_version === 'c23' ? ' selected' : ''}>c23</option>
                   <option value="c17"${this.params.cloudy_version === 'c17' ? ' selected' : ''}>c17</option>
                 </select>
@@ -1083,10 +1050,10 @@ export class UpstreamRtWorkbenchModal {
             <div class="urt-step-label">Step 4: Diagnostics, Cooling &amp; Emergent Spectrum</div>
             ${kpisHtml}
             <div class="urt-tabs" role="tablist" aria-label="RT diagnostic views">
-              <button type="button" class="urt-tab" role="tab" data-tab="cooling" aria-selected="${this.activeTab === 'cooling'}">Cooling &amp; Heating</button>
-              <button type="button" class="urt-tab" role="tab" data-tab="lines" aria-selected="${this.activeTab === 'lines'}">Ionization &amp; Lines</button>
-              <button type="button" class="urt-tab" role="tab" data-tab="spectrum" aria-selected="${this.activeTab === 'spectrum'}">Emergent Spectrum</button>
-              <button type="button" class="urt-tab" role="tab" data-tab="script" aria-selected="${this.activeTab === 'script'}">Reproducible Script</button>
+              <button type="button" class="urt-tab" role="tab" tabindex="${(this.activeTab === 'cooling') ? '0' : '-1'}" data-tab="cooling" aria-selected="${this.activeTab === 'cooling'}">Cooling &amp; Heating</button>
+              <button type="button" class="urt-tab" role="tab" tabindex="${(this.activeTab === 'lines') ? '0' : '-1'}" data-tab="lines" aria-selected="${this.activeTab === 'lines'}">Ionization &amp; Lines</button>
+              <button type="button" class="urt-tab" role="tab" tabindex="${(this.activeTab === 'spectrum') ? '0' : '-1'}" data-tab="spectrum" aria-selected="${this.activeTab === 'spectrum'}">Emergent Spectrum</button>
+              <button type="button" class="urt-tab" role="tab" tabindex="${(this.activeTab === 'script') ? '0' : '-1'}" data-tab="script" aria-selected="${this.activeTab === 'script'}">Reproducible Script</button>
             </div>
             ${tabContentHtml}
           </div>
@@ -1125,7 +1092,7 @@ export class UpstreamRtWorkbenchModal {
           </div>
         `
         : '';
-    return `<canvas id="urt-canvas" class="urt-canvas"></canvas>${tableHtml}`;
+    return `<canvas role="img" id="urt-canvas" class="urt-canvas" aria-label="Upstream Rt Workbench urt plot"></canvas>${tableHtml}`;
   }
 
   private readParamsFromDom(dialog: Element): void {

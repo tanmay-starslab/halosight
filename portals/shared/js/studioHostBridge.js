@@ -1,6 +1,122 @@
 // Shared Render Studio, offline movie, cube export, frame capture, and telemetry
 // postMessage bridge for hosted 3D iframe shells (portals/local3d/index.html).
 
+export function compositeStageOverlays(baseCanvas, opts = {}) {
+  if (!baseCanvas || baseCanvas.width <= 0 || baseCanvas.height <= 0) return baseCanvas;
+  const {
+    stageEl = null,
+    webgpuCtrl = null,
+    webgpuActive = undefined,
+    astroSplatCtrl = null,
+    voronoiCanvas = null,
+    voronoiOpacity = 0.85,
+    includeVoronoi = true,
+  } = opts;
+
+  const isVisibleCanvas = (el) => {
+    if (!el || el === baseCanvas) return false;
+    if (el.hidden) return false;
+    if (el.style?.display === "none") return false;
+    return Number(el.width) > 0 && Number(el.height) > 0;
+  };
+
+  const wgpuModeActive = webgpuActive !== undefined
+    ? Boolean(webgpuActive)
+    : webgpuCtrl
+      ? webgpuCtrl.getMode?.() === "webgpu"
+      : undefined;
+  const wgpuCanvas = wgpuModeActive !== false
+    ? (webgpuCtrl?.getCanvas?.() || stageEl?.querySelector?.("#v3d-webgpu-canvas") || null)
+    : null;
+  const wgpuVisible = (wgpuModeActive !== undefined ? wgpuModeActive : true) && isVisibleCanvas(wgpuCanvas);
+
+  const splatActive = astroSplatCtrl ? Boolean(astroSplatCtrl.isActive?.()) : undefined;
+  const splatCanvas = splatActive !== false
+    ? (astroSplatCtrl?.getCanvas?.() || stageEl?.querySelector?.("#v3d-astro-splat-canvas") || null)
+    : null;
+  const splatVisible =
+    (splatActive !== undefined
+      ? splatActive
+      : splatCanvas?.dataset?.splatActive !== "false") &&
+    isVisibleCanvas(splatCanvas);
+
+  const vCanvas = includeVoronoi
+    ? (voronoiCanvas || stageEl?.querySelector?.("#v3d-voronoi-overlay") || null)
+    : null;
+  const voronoiVisible = Boolean(
+    vCanvas &&
+    vCanvas !== baseCanvas &&
+    !vCanvas.hidden &&
+    vCanvas.style?.display !== "none" &&
+    (vCanvas.classList ? vCanvas.classList.contains("visible") : true) &&
+    Number(vCanvas.width) > 0 &&
+    Number(vCanvas.height) > 0
+  );
+
+  if (!wgpuVisible && !splatVisible && !voronoiVisible) {
+    return baseCanvas;
+  }
+
+  if (wgpuVisible) {
+    try { webgpuCtrl?.renderNow?.(); } catch { /* ignore */ }
+  }
+  if (splatVisible) {
+    try { astroSplatCtrl?.renderNow?.(); } catch { /* ignore */ }
+  }
+
+  const comp = typeof document !== "undefined" ? document.createElement("canvas") : null;
+  if (!comp) return baseCanvas;
+  comp.width = baseCanvas.width;
+  comp.height = baseCanvas.height;
+  const cctx = comp.getContext?.("2d");
+  if (!cctx) return baseCanvas;
+
+  try {
+    cctx.drawImage(baseCanvas, 0, 0, comp.width, comp.height);
+  } catch {
+    return baseCanvas;
+  }
+
+  if (wgpuVisible) {
+    try {
+      cctx.save();
+      const blend = wgpuCanvas.style?.mixBlendMode;
+      cctx.globalCompositeOperation = blend && blend !== "normal" ? blend : "screen";
+      const op = Number.parseFloat(wgpuCanvas.style?.opacity || "");
+      cctx.globalAlpha = Number.isFinite(op) ? Math.max(0, Math.min(1, op)) : 0.42;
+      cctx.drawImage(wgpuCanvas, 0, 0, comp.width, comp.height);
+      cctx.restore();
+    } catch { /* ignore unready WebGPU canvas */ }
+  }
+
+  if (splatVisible) {
+    try {
+      cctx.save();
+      const blend = splatCanvas.style?.mixBlendMode;
+      if (blend && blend !== "normal") {
+        cctx.globalCompositeOperation = blend;
+      }
+      const op = Number.parseFloat(splatCanvas.style?.opacity || "");
+      if (Number.isFinite(op)) {
+        cctx.globalAlpha = Math.max(0, Math.min(1, op));
+      }
+      cctx.drawImage(splatCanvas, 0, 0, comp.width, comp.height);
+      cctx.restore();
+    } catch { /* ignore unready Astro-3DGS canvas */ }
+  }
+
+  if (voronoiVisible) {
+    try {
+      cctx.save();
+      cctx.globalAlpha = Number.isFinite(voronoiOpacity) ? Math.max(0, Math.min(1, voronoiOpacity)) : 0.85;
+      cctx.drawImage(vCanvas, 0, 0, comp.width, comp.height);
+      cctx.restore();
+    } catch { /* ignore unready Voronoi overlay */ }
+  }
+
+  return comp;
+}
+
 export function createTelemetryTracker(opts = {}) {
   const emitIntervalMs =
     Number.isFinite(Number(opts.emitIntervalMs)) && Number(opts.emitIntervalMs) > 0
@@ -154,6 +270,9 @@ export function createStudioHostBridge(opts = {}) {
     postToParent = () => {},
     isCancelled = () => false,
     beforeCapture = null,
+    getWebGpuController = null,
+    getAstroSplatController = null,
+    getVoronoiOpacity = null,
     onCameraPreset = null,
     onAdaptiveQuality = null,
     exportPrefix = "halosight-3d",
@@ -367,17 +486,29 @@ export function createStudioHostBridge(opts = {}) {
         throw new Error("Frame size must be within 3840x2160");
       }
       const { canvas: out, dropped } = await viewer.renderMovieFrame(msg.pose, w, h);
-      const blob = await new Promise((resolve, reject) => {
-        out.toBlob((b) => (b ? resolve(b) : reject(new Error("PNG encoding failed"))), "image/png");
-      });
-      postToParent({
-        type: "cgs:movie-frame-result",
-        requestId,
-        png: await blob.arrayBuffer(),
-        width: w,
-        height: h,
-        dropped,
-      });
+      let buf;
+      try {
+        const blob = await new Promise((resolve, reject) => {
+          out.toBlob((b) => (b ? resolve(b) : reject(new Error("PNG encoding failed"))), "image/png");
+        });
+        buf = await blob.arrayBuffer();
+      } finally {
+        if (out && out !== viewer?.canvas) {
+          out.width = 0;
+          out.height = 0;
+        }
+      }
+      postToParent(
+        {
+          type: "cgs:movie-frame-result",
+          requestId,
+          png: buf,
+          width: w,
+          height: h,
+          dropped,
+        },
+        [buf],
+      );
     } catch (err) {
       postToParent({
         type: "cgs:movie-frame-result",
@@ -405,17 +536,19 @@ export function createStudioHostBridge(opts = {}) {
         return;
       }
       try {
-        const bakedCanvas = () =>
+        viewer?.drawNow?.();
+        const baked =
           typeof viewer?.compositePostFxToCanvas === "function"
             ? viewer.compositePostFxToCanvas(canvas)
             : canvas;
-        let capCanvas = bakedCanvas();
+        const vOp = typeof getVoronoiOpacity === "function" ? getVoronoiOpacity() : 0.85;
+        const capCanvas = compositeStageOverlays(baked, {
+          stageEl,
+          webgpuCtrl: typeof getWebGpuController === "function" ? getWebGpuController() : null,
+          astroSplatCtrl: typeof getAstroSplatController === "function" ? getAstroSplatController() : null,
+          voronoiOpacity: vOp,
+        });
         let dataUrl = capCanvas.toDataURL("image/png");
-        if ((!dataUrl || dataUrl.length < 4096) && viewer?.drawNow) {
-          viewer.drawNow();
-          capCanvas = bakedCanvas();
-          dataUrl = capCanvas.toDataURL("image/png");
-        }
         if (typeof beforeCapture === "function") {
           const override = beforeCapture(capCanvas, dataUrl);
           if (typeof override === "string" && override.length > 0) dataUrl = override;
@@ -454,6 +587,23 @@ export function createStudioHostBridge(opts = {}) {
       : null;
   }
 
+  function syncPerspectiveNearPlane(cam, target) {
+    if (!cam || cam.isOrthographicCamera || !cam.position) return;
+    const tgt = target || { x: 0, y: 0, z: 0 };
+    const dist = Math.hypot(cam.position.x - tgt.x, cam.position.y - tgt.y, cam.position.z - tgt.z);
+    if (!Number.isFinite(dist) || dist <= 0) return;
+    if (cam.__baseNear === undefined && Number.isFinite(cam.near) && cam.near > 0) {
+      cam.__baseNear = cam.near;
+    }
+    const baseNear = Number.isFinite(cam.__baseNear) && cam.__baseNear > 0 ? cam.__baseNear : 0.5;
+    const farLimit = Math.max(1e-4, (Number.isFinite(cam.far) && cam.far > 0 ? cam.far : 20000) * 1e-4);
+    const desiredNear = Math.min(baseNear, Math.max(1e-4, Math.min(farLimit, dist * 1e-3)));
+    if (Math.abs((cam.near || 0) - desiredNear) > Math.max(1e-6, desiredNear * 0.05)) {
+      cam.near = desiredNear;
+      cam.updateProjectionMatrix?.();
+    }
+  }
+
   function applyStudioCameraPreset(rawPreset) {
     const viewer = getViewer();
     if (!viewer) return false;
@@ -482,6 +632,9 @@ export function createStudioHostBridge(opts = {}) {
     else dir.normalize();
     let dist = cam.position.distanceTo(c0);
     let up = cam.up.clone().normalize();
+    const orthoBaseTop = Number.isFinite(cam.top) && cam.top > 0 ? cam.top : h0 * 0.5;
+    const minZoom = Number.isFinite(ctrl.minZoom) && ctrl.minZoom > 0 ? ctrl.minZoom : 0.05;
+    const maxZoom = Number.isFinite(ctrl.maxZoom) && ctrl.maxZoom > 0 ? ctrl.maxZoom : 200;
     if (p === "iso") {
       const elev = (35.264 * Math.PI) / 180;
       const az = (45 * Math.PI) / 180;
@@ -491,20 +644,115 @@ export function createStudioHostBridge(opts = {}) {
       up = Lv.clone().addScaledVector(dir, -Lv.dot(dir));
       up = up.lengthSq() > 1e-8 ? up.normalize() : Yv.clone();
     } else if (p === "zoom-core") {
-      dist = Math.max(20, (viewer.manifest?.levels?.L2?.half_kpc || h0 * 0.0625) * 2.2);
+      const coreHalf = viewer.manifest?.levels?.L2?.half_kpc || h0 * 0.0625;
+      dist = Math.max(ctrl.minDistance || 0.4, coreHalf * 2.2);
+      if (cam.isOrthographicCamera) {
+        cam.zoom = Math.max(minZoom, Math.min(maxZoom, orthoBaseTop / Math.max(1e-4, coreHalf * 0.85)));
+        cam.updateProjectionMatrix?.();
+      }
     } else if (p === "virial-r200c") {
-      dist = Math.max(40, r200c * 2.4);
+      dist = Math.max(ctrl.minDistance || 0.4, r200c * 2.4);
+      if (cam.isOrthographicCamera) {
+        cam.zoom = Math.max(minZoom, Math.min(maxZoom, orthoBaseTop / Math.max(1e-4, r200c * 1.1)));
+        cam.updateProjectionMatrix?.();
+      }
     } else if (p === "wide-halo") {
-      dist = Math.max(80, h0 * 2.6);
+      dist = Math.max(ctrl.minDistance || 0.4, h0 * 2.6);
+      if (cam.isOrthographicCamera) {
+        cam.zoom = Math.max(minZoom, Math.min(maxZoom, orthoBaseTop / Math.max(1e-4, h0 * 1.3)));
+        cam.updateProjectionMatrix?.();
+      }
     } else {
       return false;
     }
     cam.position.copy(c0).addScaledVector(dir, dist);
     cam.up.copy(up);
+    syncPerspectiveNearPlane(cam, c0);
     cam.lookAt(c0);
     ctrl.update();
     viewer.render?.();
     postToParent({ type: "cgs:camera-preset-applied", preset: p });
+    postToParent({ type: "cgs:camera-pose-changed", pose: viewer.getCameraPose?.() });
+    return true;
+  }
+
+  function applyStudioCameraStep(step) {
+    const viewer = getViewer();
+    if (!step || !viewer || !viewer.THREE || !viewer.camera || !viewer.controls) return false;
+    const T = viewer.THREE;
+    const cam = viewer.camera;
+    const ctrl = viewer.controls;
+    const kind = step.kind;
+    if (kind !== "orbit" && kind !== "pan" && kind !== "zoom") return false;
+    const clampNum = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+    const off = cam.position.clone().sub(ctrl.target);
+
+    if (kind === "orbit") {
+      const dAz = ((Number(step.dAzimuthDeg) || 0) * Math.PI) / 180;
+      const dEl = ((Number(step.dElevationDeg) || 0) * Math.PI) / 180;
+      const r = off.length();
+      if (r > 1e-8) {
+        const upAxis = cam.up.lengthSq() > 1e-8 ? cam.up.clone().normalize() : new T.Vector3(0, 1, 0);
+        if (dAz !== 0) off.applyAxisAngle(upAxis, -dAz);
+        if (dEl !== 0) {
+          const offDir = off.clone().multiplyScalar(1 / r);
+          const polar = Math.acos(clampNum(offDir.dot(upAxis), -1, 1));
+          const nextPolar = clampNum(polar - dEl, 0.02, Math.PI - 0.02);
+          const actualEl = polar - nextPolar;
+          if (Math.abs(actualEl) > 1e-8) {
+            const elevAxis = new T.Vector3().crossVectors(off, upAxis);
+            if (elevAxis.lengthSq() < 1e-8) {
+              elevAxis.crossVectors(
+                upAxis,
+                Math.abs(upAxis.x) < 0.9 ? new T.Vector3(1, 0, 0) : new T.Vector3(0, 0, 1),
+              );
+            }
+            elevAxis.normalize();
+            off.applyAxisAngle(elevAxis, actualEl);
+          }
+        }
+        cam.position.copy(ctrl.target).add(off);
+      }
+    } else if (kind === "pan") {
+      const dx = Number(step.dx) || 0;
+      const dy = Number(step.dy) || 0;
+      const dist = Math.max(1e-3, off.length());
+      cam.updateMatrixWorld?.();
+      let right = new T.Vector3(1, 0, 0);
+      let up = new T.Vector3(0, 1, 0);
+      if (cam.matrixWorld?.elements) {
+        const e = cam.matrixWorld.elements;
+        right.set(e[0], e[1], e[2]).normalize();
+        up.set(e[4], e[5], e[6]).normalize();
+      }
+      const delta = right.multiplyScalar(dx * dist).addScaledVector(up, dy * dist);
+      cam.position.addScaledVector(delta, 1);
+      ctrl.target.addScaledVector(delta, 1);
+    } else if (kind === "zoom") {
+      const factor = Number(step.factor);
+      if (!Number.isFinite(factor) || factor <= 0) return false;
+      if (cam.isOrthographicCamera) {
+        const minZoom = Number.isFinite(ctrl.minZoom) && ctrl.minZoom > 0 ? ctrl.minZoom : 0.05;
+        const maxZoom = Number.isFinite(ctrl.maxZoom) && ctrl.maxZoom > 0 ? ctrl.maxZoom : 200;
+        const curZoom = Number.isFinite(cam.zoom) && cam.zoom > 0 ? cam.zoom : 1;
+        cam.zoom = clampNum(curZoom / factor, minZoom, maxZoom);
+        cam.updateProjectionMatrix?.();
+      } else {
+        const minDist = Number.isFinite(ctrl.minDistance) && ctrl.minDistance > 0 ? ctrl.minDistance : 0.1;
+        const maxDist = Number.isFinite(ctrl.maxDistance) && ctrl.maxDistance > minDist ? ctrl.maxDistance : 1e6;
+        const nextDist = clampNum(off.length() * factor, minDist, maxDist);
+        if (off.lengthSq() > 1e-8) {
+          off.normalize().multiplyScalar(nextDist);
+          cam.position.copy(ctrl.target).addScaledVector(off, 1);
+        }
+        syncPerspectiveNearPlane(cam, ctrl.target);
+      }
+    }
+
+    cam.lookAt(ctrl.target);
+    ctrl.update();
+    viewer.render?.();
+    postToParent({ type: "cgs:camera-pose-changed", pose: viewer.getCameraPose?.() });
     return true;
   }
 
@@ -545,6 +793,9 @@ export function createStudioHostBridge(opts = {}) {
       if (onCameraPreset) onCameraPreset(msg.preset, msg);
       else applyStudioCameraPreset(msg.preset);
       return true;
+    }
+    if (msg.type === "cgs:camera-step") {
+      return applyStudioCameraStep(msg);
     }
     if (msg.type === "cgs:set-species" && typeof msg.species === "string") {
       const sp = msg.species.trim();
@@ -746,14 +997,22 @@ export function createStudioHostBridge(opts = {}) {
       return true;
     }
     if (msg.type === "cgs-export-png") {
-      const canvas = viewer?.canvas;
-      if (canvas) {
+      const stageEl = getStageEl();
+      const canvas = viewer?.canvas || stageEl?.querySelector?.("canvas") || null;
+      if (canvas && canvas.width > 0 && canvas.height > 0) {
         try {
-          viewer.drawNow?.();
-          const exportSrc =
-            typeof viewer.compositePostFxToCanvas === "function"
+          viewer?.drawNow?.();
+          const baked =
+            typeof viewer?.compositePostFxToCanvas === "function"
               ? viewer.compositePostFxToCanvas(canvas)
               : canvas;
+          const vOp = typeof getVoronoiOpacity === "function" ? getVoronoiOpacity() : 0.85;
+          const exportSrc = compositeStageOverlays(baked, {
+            stageEl,
+            webgpuCtrl: typeof getWebGpuController === "function" ? getWebGpuController() : null,
+            astroSplatCtrl: typeof getAstroSplatController === "function" ? getAstroSplatController() : null,
+            voronoiOpacity: vOp,
+          });
           const a = document.createElement("a");
           a.href = exportSrc.toDataURL("image/png");
           a.download = `${exportPrefix}-${Date.now()}.png`;
