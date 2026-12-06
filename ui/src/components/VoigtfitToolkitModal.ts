@@ -21,6 +21,23 @@ export interface VoigtfitComponentInput {
   tie_kinematics: boolean;
 }
 
+export interface VoigtfitObservedLine {
+  line_tag: string;
+  vel_kms: number[];
+  flux: number[];
+  err: number[];
+}
+
+export interface VoigtfitLineSpec {
+  line_tag: string;
+  ion: string;
+  label: string;
+  lambda_rest_a: number;
+  f_osc: number;
+  gamma_s: number;
+  atomic_mass_amu: number;
+}
+
 export interface VoigtfitToolkitRequest {
   preset_id: string;
   z_sys: number;
@@ -35,6 +52,7 @@ export interface VoigtfitToolkitRequest {
   fit_temperature: boolean;
   max_iter: number;
   seed: number;
+  observed_lines?: VoigtfitObservedLine[];
 }
 
 export interface VoigtfitIonComponentResult {
@@ -117,6 +135,35 @@ export interface VoigtfitBridgeStatus {
   workflow_note: string;
 }
 
+export interface VoigtfitUpstreamIonComparison {
+  component_index: number;
+  ion: string;
+  native_v_kms: number;
+  upstream_v_kms: number;
+  delta_v_kms: number;
+  native_b_total_kms: number;
+  upstream_b_total_kms: number;
+  delta_b_kms: number;
+  native_log_n: number;
+  upstream_log_n: number;
+  upstream_log_n_err: number;
+  delta_log_n: number;
+}
+
+export interface VoigtfitUpstreamComparison {
+  python_voigtfit_version: string;
+  runtime_ms: number;
+  upstream_chi2: number;
+  upstream_reduced_chi2: number;
+  upstream_dof: number;
+  native_reduced_chi2: number;
+  max_abs_delta_v_kms: number;
+  max_abs_delta_log_n: number;
+  max_abs_delta_b_kms: number;
+  upstream_total_log_n_by_ion: Record<string, number>;
+  rows: VoigtfitUpstreamIonComparison[];
+}
+
 export interface VoigtfitToolkitResult {
   engine: string;
   preset_id: string;
@@ -130,6 +177,8 @@ export interface VoigtfitToolkitResult {
   csv_table: string;
   run_voigtfit_py: string;
   bibtex: string;
+  supported_lines?: VoigtfitLineSpec[];
+  upstream_comparison?: VoigtfitUpstreamComparison;
 }
 
 export interface VoigtfitToolkitModalOptions {
@@ -318,6 +367,177 @@ export function defaultVoigtfitRequest(presetId: VoigtfitPresetId = 'dla_z25'): 
   return structuredClone(src.request);
 }
 
+const C_KMS = 299792.458;
+
+/** Fallback mirror of canonical Morton (2003) supported lines before first API response. */
+export const DEFAULT_VOIGTFIT_LINES: VoigtfitLineSpec[] = [
+  { line_tag: 'HI_1215', ion: 'HI', label: 'H I 1215.67', lambda_rest_a: 1215.6701, f_osc: 0.4164, gamma_s: 6.265e8, atomic_mass_amu: 1.008 },
+  { line_tag: 'HI_1025', ion: 'HI', label: 'H I 1025.72', lambda_rest_a: 1025.7223, f_osc: 0.07912, gamma_s: 1.897e8, atomic_mass_amu: 1.008 },
+  { line_tag: 'FeII_1608', ion: 'FeII', label: 'Fe II 1608.45', lambda_rest_a: 1608.4511, f_osc: 0.0577, gamma_s: 2.74e8, atomic_mass_amu: 55.845 },
+  { line_tag: 'FeII_2344', ion: 'FeII', label: 'Fe II 2344.21', lambda_rest_a: 2344.2139, f_osc: 0.114, gamma_s: 2.68e8, atomic_mass_amu: 55.845 },
+  { line_tag: 'FeII_2382', ion: 'FeII', label: 'Fe II 2382.77', lambda_rest_a: 2382.7652, f_osc: 0.320, gamma_s: 3.13e8, atomic_mass_amu: 55.845 },
+  { line_tag: 'FeII_2600', ion: 'FeII', label: 'Fe II 2600.17', lambda_rest_a: 2600.1729, f_osc: 0.2394, gamma_s: 2.70e8, atomic_mass_amu: 55.845 },
+  { line_tag: 'SiII_1260', ion: 'SiII', label: 'Si II 1260.42', lambda_rest_a: 1260.4221, f_osc: 1.18, gamma_s: 2.95e9, atomic_mass_amu: 28.085 },
+  { line_tag: 'SiII_1526', ion: 'SiII', label: 'Si II 1526.71', lambda_rest_a: 1526.7070, f_osc: 0.133, gamma_s: 1.13e9, atomic_mass_amu: 28.085 },
+  { line_tag: 'SiII_1808', ion: 'SiII', label: 'Si II 1808.01', lambda_rest_a: 1808.0129, f_osc: 0.00208, gamma_s: 2.38e6, atomic_mass_amu: 28.085 },
+  { line_tag: 'CIV_1548', ion: 'CIV', label: 'C IV 1548.20', lambda_rest_a: 1548.2040, f_osc: 0.1899, gamma_s: 2.643e8, atomic_mass_amu: 12.011 },
+  { line_tag: 'CIV_1550', ion: 'CIV', label: 'C IV 1550.78', lambda_rest_a: 1550.7810, f_osc: 0.09475, gamma_s: 2.628e8, atomic_mass_amu: 12.011 },
+  { line_tag: 'MgII_2796', ion: 'MgII', label: 'Mg II 2796.35', lambda_rest_a: 2796.3543, f_osc: 0.6155, gamma_s: 2.625e8, atomic_mass_amu: 24.305 },
+  { line_tag: 'MgII_2803', ion: 'MgII', label: 'Mg II 2803.53', lambda_rest_a: 2803.5315, f_osc: 0.3058, gamma_s: 2.595e8, atomic_mass_amu: 24.305 },
+  { line_tag: 'SiIV_1393', ion: 'SiIV', label: 'Si IV 1393.76', lambda_rest_a: 1393.7602, f_osc: 0.513, gamma_s: 8.80e8, atomic_mass_amu: 28.085 },
+  { line_tag: 'SiIV_1402', ion: 'SiIV', label: 'Si IV 1402.77', lambda_rest_a: 1402.7729, f_osc: 0.254, gamma_s: 8.62e8, atomic_mass_amu: 28.085 },
+  { line_tag: 'OVI_1031', ion: 'OVI', label: 'O VI 1031.93', lambda_rest_a: 1031.9261, f_osc: 0.1325, gamma_s: 4.149e8, atomic_mass_amu: 15.999 },
+  { line_tag: 'OVI_1037', ion: 'OVI', label: 'O VI 1037.62', lambda_rest_a: 1037.6167, f_osc: 0.06580, gamma_s: 4.076e8, atomic_mass_amu: 15.999 },
+  { line_tag: 'ZnII_2026', ion: 'ZnII', label: 'Zn II 2026.14', lambda_rest_a: 2026.1370, f_osc: 0.501, gamma_s: 4.07e8, atomic_mass_amu: 65.38 },
+  { line_tag: 'CrII_2056', ion: 'CrII', label: 'Cr II 2056.26', lambda_rest_a: 2056.2569, f_osc: 0.103, gamma_s: 4.07e8, atomic_mass_amu: 51.996 },
+  { line_tag: 'OI_1302', ion: 'OI', label: 'O I 1302.17', lambda_rest_a: 1302.1685, f_osc: 0.0480, gamma_s: 5.65e8, atomic_mass_amu: 15.999 },
+];
+
+/** Resample sorted `(x, flux, err)` onto a uniform monotonic velocity grid (`40..=1200` pixels). */
+function resampleUniformVelocityWindow(
+  velIn: number[],
+  fluxIn: number[],
+  errIn: number[],
+  nTarget: number,
+): { vel_kms: number[]; flux: number[]; err: number[] } | null {
+  if (velIn.length < 2) return null;
+  const n = Math.max(40, Math.min(1200, Math.round(nTarget)));
+  const vMin = velIn[0];
+  const vMax = velIn[velIn.length - 1];
+  if (!(vMax > vMin)) return null;
+  const dv = (vMax - vMin) / (n - 1);
+  const vel_kms: number[] = new Array(n);
+  const flux: number[] = new Array(n);
+  const err: number[] = new Array(n);
+  let j = 0;
+  for (let i = 0; i < n; i++) {
+    const v = vMin + i * dv;
+    vel_kms[i] = v;
+    while (j + 2 < velIn.length && velIn[j + 1] < v) j++;
+    const x0 = velIn[j];
+    const x1 = velIn[j + 1];
+    const t = x1 > x0 ? Math.max(0, Math.min(1, (v - x0) / (x1 - x0))) : 0;
+    flux[i] = fluxIn[j] * (1 - t) + fluxIn[j + 1] * t;
+    err[i] = Math.max(1e-4, errIn[j] * (1 - t) + errIn[j + 1] * t);
+  }
+  return { vel_kms, flux, err };
+}
+
+/**
+ * Extract uniform observed velocity windows for `lineTags` from an array of `(axis, flux, err)`.
+ * If `axis` values are strictly positive wavelengths (> 300 A), converts each transition via
+ * `v = c * (lambda / (lambda_rest * (1 + z_sys)) - 1)`. Otherwise treats `axis` as velocity [km/s]
+ * for the first selected line.
+ */
+export function buildVoigtfitObservedLinesFromArrays(
+  axis: number[],
+  flux: number[],
+  err: number[],
+  lineTags: string[],
+  supportedLines: VoigtfitLineSpec[],
+  zSys: number,
+  vHalfKms: number,
+): { observed: VoigtfitObservedLine[]; matchedTags: string[]; isWavelength: boolean } {
+  const pts: Array<[number, number, number]> = [];
+  const len = Math.min(axis.length, flux.length);
+  for (let i = 0; i < len; i++) {
+    const x = axis[i];
+    const f = flux[i];
+    const e = i < err.length && Number.isFinite(err[i]) && err[i] > 0 ? err[i] : 0.04;
+    if (Number.isFinite(x) && Number.isFinite(f)) {
+      pts.push([x, f, e]);
+    }
+  }
+  pts.sort((a, b) => a[0] - b[0]);
+  if (pts.length < 10) {
+    return { observed: [], matchedTags: [], isWavelength: false };
+  }
+  const xMin = pts[0][0];
+  const xMax = pts[pts.length - 1][0];
+  const isWavelength = xMin > 300 && xMax > 300;
+  const specByTag = new Map(supportedLines.map((l) => [l.line_tag.toLowerCase(), l]));
+  const observed: VoigtfitObservedLine[] = [];
+  const matchedTags: string[] = [];
+
+  if (isWavelength) {
+    for (const tag of lineTags) {
+      const spec = specByTag.get(tag.toLowerCase());
+      if (!spec) continue;
+      const lamCen = spec.lambda_rest_a * (1 + zSys);
+      const halfSpan = Math.max(30, vHalfKms);
+      const vSlice: number[] = [];
+      const fSlice: number[] = [];
+      const eSlice: number[] = [];
+      for (const [lam, f, e] of pts) {
+        const v = C_KMS * (lam / lamCen - 1);
+        if (v >= -halfSpan && v <= halfSpan) {
+          vSlice.push(v);
+          fSlice.push(f);
+          eSlice.push(e);
+        }
+      }
+      if (vSlice.length >= 10) {
+        const resampled = resampleUniformVelocityWindow(
+          vSlice,
+          fSlice,
+          eSlice,
+          Math.max(40, Math.min(1200, vSlice.length)),
+        );
+        if (resampled) {
+          observed.push({ line_tag: spec.line_tag, ...resampled });
+          matchedTags.push(spec.line_tag);
+        }
+      }
+    }
+  } else if (lineTags.length > 0) {
+    const vSlice = pts.map((p) => p[0]);
+    const fSlice = pts.map((p) => p[1]);
+    const eSlice = pts.map((p) => p[2]);
+    const resampled = resampleUniformVelocityWindow(
+      vSlice,
+      fSlice,
+      eSlice,
+      Math.max(40, Math.min(1200, vSlice.length)),
+    );
+    if (resampled) {
+      observed.push({ line_tag: lineTags[0], ...resampled });
+      matchedTags.push(lineTags[0]);
+    }
+  }
+  return { observed, matchedTags, isWavelength };
+}
+
+/** Parse whitespace/comma/tab-delimited 2- or 3-column observed spectrum into `observed_lines`. */
+export function parseVoigtfitObservedLines(
+  text: string,
+  lineTags: string[],
+  supportedLines: VoigtfitLineSpec[],
+  zSys: number,
+  vHalfKms: number,
+): { observed: VoigtfitObservedLine[]; matchedTags: string[]; isWavelength: boolean } {
+  const axis: number[] = [];
+  const flux: number[] = [];
+  const err: number[] = [];
+  for (const rawLine of text.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#') || line.startsWith(';')) continue;
+    const cols = line.split(/[\s,;]+/).map(Number);
+    if (cols.length < 2 || !Number.isFinite(cols[0]) || !Number.isFinite(cols[1])) continue;
+    axis.push(cols[0]);
+    flux.push(cols[1]);
+    err.push(cols.length >= 3 && Number.isFinite(cols[2]) && cols[2] > 0 ? cols[2] : 0.04);
+  }
+  return buildVoigtfitObservedLinesFromArrays(
+    axis,
+    flux,
+    err,
+    lineTags,
+    supportedLines,
+    zSys,
+    vHalfKms,
+  );
+}
+
 export function fmtFinite(val: number | undefined | null, digits = 2): string {
   if (typeof val !== 'number' || !Number.isFinite(val)) return '--';
   const rounded = Object.is(val, -0) ? 0 : val;
@@ -354,7 +574,7 @@ function ensureStyles(): void {
 }
 .vf-tk-dialog {
   width: min(1320px, 96vw);
-  height: min(900px, 92vh);
+  height: min(900px, 92dvh);
   background: var(--bg-panel, #11182c);
   color: var(--text-primary, #f1f5f9);
   border: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.24));
@@ -366,7 +586,7 @@ function ensureStyles(): void {
 }
 .vf-tk-backdrop.popout .vf-tk-dialog {
   width: 100vw;
-  height: var(--vh, 100vh);
+  height: var(--vh, 100dvh);
   border-radius: 0;
   border: none;
 }
@@ -374,8 +594,9 @@ function ensureStyles(): void {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  padding: 14px 18px;
+  flex-wrap: wrap;
+  gap: 10px 12px;
+  padding: 12px 16px;
   border-bottom: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.2));
   background: var(--bg-elevated, rgba(15, 23, 42, 0.72));
 }
@@ -472,6 +693,69 @@ function ensureStyles(): void {
     border-bottom: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.2));
     overflow-y: visible;
   }
+  .vf-tk-kpis {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+@media (max-width: 600px) {
+  .vf-tk-backdrop {
+    padding: 0;
+  }
+  .vf-tk-dialog {
+    width: 100vw;
+    height: 100dvh;
+    border-radius: 0;
+  }
+  .vf-tk-header-actions {
+    flex-wrap: wrap;
+  }
+}
+.vf-tk-line-picker {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+.vf-tk-line-chip {
+  border: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.28));
+  background: transparent;
+  color: var(--text-secondary, #cbd5e1);
+  border-radius: 999px;
+  padding: 2px 8px;
+  font-size: 0.72rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+.vf-tk-line-chip[aria-pressed="true"] {
+  background: rgba(56, 189, 248, 0.22);
+  border-color: #38bdf8;
+  color: #e0f2fe;
+}
+.vf-tk-obs-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+.vf-tk-obs-status {
+  font-size: 0.74rem;
+  color: var(--text-secondary, #cbd5e1);
+}
+.vf-tk-upstream-card {
+  background: var(--bg-card, rgba(15, 23, 42, 0.6));
+  border: 1px solid rgba(16, 185, 129, 0.36);
+  border-radius: 10px;
+  padding: 10px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex-shrink: 0;
+}
+.vf-tk-upstream-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  font-size: 0.76rem;
+  color: var(--text-secondary, #cbd5e1);
 }
 .vf-tk-section {
   background: var(--bg-card, rgba(15, 23, 42, 0.55));
@@ -620,7 +904,8 @@ function ensureStyles(): void {
 .vf-tk-table-wrap {
   /* A shrinkable flex child with overflow collapses to its border (2px) in the results column. */
   flex-shrink: 0;
-  overflow-x: auto;
+  max-height: 360px;
+  overflow: auto;
   border: 1px solid var(--border-subtle, rgba(148, 163, 184, 0.2));
   border-radius: 10px;
 }
@@ -737,10 +1022,15 @@ function ensureStyles(): void {
   border-color: #0369a1;
   color: #0c4a6e;
 }
-[data-theme="light"] .vf-tk-line-pill[aria-pressed="true"] {
+[data-theme="light"] .vf-tk-line-pill[aria-pressed="true"],
+[data-theme="light"] .vf-tk-line-chip[aria-pressed="true"] {
   background: #e0f2fe;
   border-color: #0369a1;
   color: #0c4a6e;
+}
+[data-theme="light"] .vf-tk-upstream-card {
+  background: #f0fdf4;
+  border-color: #6ee7b7;
 }
 [data-theme="light"] .vf-tk-canvas-card {
   background: #ffffff;
@@ -790,6 +1080,9 @@ export class VoigtfitToolkitModal {
   private isPopout = false;
   private req: VoigtfitToolkitRequest = defaultVoigtfitRequest('dla_z25');
   private lastResult: VoigtfitToolkitResult | null = null;
+  private supportedLines: VoigtfitLineSpec[] = [...DEFAULT_VOIGTFIT_LINES];
+  private observedSourceLabel: string | null = null;
+  private pythonVoigtfitAvailable = false;
   private selectedLineIdx = 0;
   private exportTab: ExportTab = 'latex';
   private runController: AbortController | null = null;
@@ -935,6 +1228,20 @@ export class VoigtfitToolkitModal {
                 <span>Joint thermal + turbulent b decomposition</span>
               </label>
               <button type="button" id="vf-run-btn" class="vf-tk-btn primary" data-tooltip="Synthesize profiles and run Levenberg-Marquardt minimization">Run VoigtFit</button>
+              <button type="button" id="vf-run-upstream" class="vf-tk-btn" disabled data-tooltip="Run local Python VoigtFit on the same data and compare against the native Rust fit">Compare Upstream VoigtFit</button>
+            </section>
+            <section class="vf-tk-section">
+              <h3 class="vf-tk-section-title">Observed Spectrum</h3>
+              <div class="vf-tk-obs-row">
+                <input id="vf-upload-input" type="file" accept=".dat,.txt,.csv,.tsv,.fits,.fit,.fits.gz" hidden />
+                <button type="button" id="vf-upload-btn" class="vf-tk-btn" data-tooltip="Upload a 1D ASCII, CSV, TSV, or FITS spectrum into observed_lines">Upload Spectrum</button>
+                <button type="button" id="vf-clear-obs" class="vf-tk-btn" style="display:none;" data-tooltip="Clear uploaded observed data and revert to synthetic mock spectra">Clear Observed</button>
+              </div>
+              <div id="vf-obs-status" class="vf-tk-obs-status">Mock spectrum (seeded)</div>
+            </section>
+            <section class="vf-tk-section">
+              <h3 class="vf-tk-section-title">Transitions</h3>
+              <div id="vf-line-picker" class="vf-tk-line-picker" aria-label="Transition line picker"></div>
             </section>
             <section class="vf-tk-section">
               <div class="vf-tk-comp-head">
@@ -999,6 +1306,28 @@ export class VoigtfitToolkitModal {
               </table>
             </section>
 
+            <section id="vf-upstream-card" class="vf-tk-upstream-card" style="display:none;" aria-label="Native versus upstream Python VoigtFit comparison">
+              <div class="vf-tk-comp-head">
+                <h3 class="vf-tk-section-title">Native Rust vs Upstream Python VoigtFit</h3>
+                <span id="vf-upstream-badge" class="vf-tk-badge bridge-ready"></span>
+              </div>
+              <div id="vf-upstream-meta" class="vf-tk-upstream-meta"></div>
+              <div class="vf-tk-table-wrap">
+                <table class="vf-tk-table">
+                  <thead>
+                    <tr>
+                      <th>Comp</th>
+                      <th>Ion</th>
+                      <th>v Native / Up (&Delta;v)</th>
+                      <th>b<sub>tot</sub> Native / Up (&Delta;b)</th>
+                      <th>log<sub>10</sub> N Native / Up (&Delta;log N)</th>
+                    </tr>
+                  </thead>
+                  <tbody id="vf-upstream-tbody"></tbody>
+                </table>
+              </div>
+            </section>
+
             <section class="vf-tk-section">
               <div class="vf-tk-tabs">
                 <div class="vf-tk-tablist" role="tablist" aria-label="VoigtFit export formats">
@@ -1037,6 +1366,7 @@ export class VoigtfitToolkitModal {
       const val = (e.target as HTMLSelectElement).value as VoigtfitPresetId;
       if (val in PRESET_MAP) {
         this.req = defaultVoigtfitRequest(val);
+        this.observedSourceLabel = null;
         this.selectedLineIdx = 0;
         this.syncControlsFromRequest();
         void this.runFit();
@@ -1046,6 +1376,30 @@ export class VoigtfitToolkitModal {
     backdrop.querySelector('#vf-run-btn')?.addEventListener('click', () => {
       uisfx.play('click');
       this.readInputsIntoRequest();
+      void this.runFit();
+    });
+
+    backdrop.querySelector('#vf-run-upstream')?.addEventListener('click', () => {
+      uisfx.play('click');
+      this.readInputsIntoRequest();
+      void this.runFit(true);
+    });
+
+    const uploadInput = backdrop.querySelector<HTMLInputElement>('#vf-upload-input');
+    backdrop.querySelector('#vf-upload-btn')?.addEventListener('click', () => {
+      uploadInput?.click();
+    });
+    uploadInput?.addEventListener('change', () => {
+      const file = uploadInput.files?.[0];
+      if (file) {
+        void this.handleObservedFileUpload(file);
+        uploadInput.value = '';
+      }
+    });
+    backdrop.querySelector('#vf-clear-obs')?.addEventListener('click', () => {
+      delete this.req.observed_lines;
+      this.observedSourceLabel = null;
+      this.syncObservedStatus();
       void this.runFit();
     });
 
@@ -1131,7 +1485,182 @@ export class VoigtfitToolkitModal {
     const tChk = this.q<HTMLInputElement>('#vf-fit-temp');
     if (tChk) tChk.checked = this.req.fit_temperature;
 
+    this.syncObservedStatus();
+    this.renderLinePicker();
     this.renderComponentEditors();
+  }
+
+  private syncObservedStatus(): void {
+    const status = this.q<HTMLDivElement>('#vf-obs-status');
+    const clearBtn = this.q<HTMLButtonElement>('#vf-clear-obs');
+    const obsCount = this.req.observed_lines?.length ?? 0;
+    if (status) {
+      status.textContent =
+        obsCount > 0
+          ? `Observed: ${this.observedSourceLabel ?? 'spectrum'} (${obsCount} line${obsCount === 1 ? '' : 's'})`
+          : 'Mock spectrum (seeded)';
+    }
+    if (clearBtn) {
+      clearBtn.style.display = obsCount > 0 ? 'inline-flex' : 'none';
+    }
+  }
+
+  private renderLinePicker(): void {
+    const picker = this.q<HTMLDivElement>('#vf-line-picker');
+    if (!picker) return;
+    const selected = new Set(this.req.line_tags.map((t) => t.toLowerCase()));
+    picker.innerHTML = this.supportedLines
+      .map((l) => {
+        const active = selected.has(l.line_tag.toLowerCase());
+        return `<button type="button" class="vf-tk-line-chip" aria-pressed="${active ? 'true' : 'false'}" data-vf-pick="${escapeHtml(l.line_tag)}" data-tooltip="${escapeHtml(l.label)} (${l.lambda_rest_a.toFixed(2)} A, f=${l.f_osc})">${escapeHtml(l.line_tag.replace('_', ' '))}</button>`;
+      })
+      .join('');
+    picker.querySelectorAll<HTMLButtonElement>('[data-vf-pick]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const tag = btn.dataset.vfPick;
+        if (!tag) return;
+        this.toggleLineTag(tag);
+      });
+    });
+  }
+
+  private toggleLineTag(tag: string): void {
+    this.readInputsIntoRequest();
+    const idx = this.req.line_tags.findIndex((t) => t.toLowerCase() === tag.toLowerCase());
+    if (idx >= 0) {
+      if (this.req.line_tags.length <= 1) return;
+      this.req.line_tags.splice(idx, 1);
+      if (this.req.observed_lines) {
+        this.req.observed_lines = this.req.observed_lines.filter(
+          (o) => o.line_tag.toLowerCase() !== tag.toLowerCase(),
+        );
+        if (this.req.observed_lines.length === 0) {
+          delete this.req.observed_lines;
+          this.observedSourceLabel = null;
+        }
+      }
+    } else {
+      if (this.req.line_tags.length >= 10) return;
+      this.req.line_tags.push(tag);
+      // Adding a line invalidates partial observed_lines unless all tags are covered
+      if (this.req.observed_lines && this.req.observed_lines.length > 0) {
+        delete this.req.observed_lines;
+        this.observedSourceLabel = null;
+      }
+    }
+    // Sync component log_n_by_ion keys with active ions from selected line_tags
+    const specByTag = new Map(this.supportedLines.map((l) => [l.line_tag.toLowerCase(), l]));
+    const activeIons = new Set<string>();
+    for (const t of this.req.line_tags) {
+      const spec = specByTag.get(t.toLowerCase());
+      if (spec) activeIons.add(spec.ion);
+    }
+    for (const comp of this.req.components) {
+      for (const ion of activeIons) {
+        if (!(ion in comp.log_n_by_ion)) {
+          comp.log_n_by_ion[ion] = ion === 'HI' ? 14.5 : 13.5;
+        }
+      }
+      for (const existing of Object.keys(comp.log_n_by_ion)) {
+        if (!activeIons.has(existing)) {
+          delete comp.log_n_by_ion[existing];
+        }
+      }
+    }
+    this.req.preset_id = 'custom';
+    this.selectedLineIdx = 0;
+    this.syncControlsFromRequest();
+    void this.runFit();
+  }
+
+  private async handleObservedFileUpload(file: File): Promise<void> {
+    this.readInputsIntoRequest();
+    const errBox = this.q<HTMLDivElement>('#vf-error');
+    if (errBox) errBox.style.display = 'none';
+    try {
+      const lower = file.name.toLowerCase();
+      let parsed: { observed: VoigtfitObservedLine[]; matchedTags: string[]; isWavelength: boolean };
+      if (lower.endsWith('.fits') || lower.endsWith('.fit') || lower.endsWith('.fits.gz')) {
+        const buf = await file.arrayBuffer();
+        const bytes = new Uint8Array(buf);
+        let bin = '';
+        for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+        const res = await fetch(`${API_BASE}/api/voigt/import`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            filename: file.name,
+            fits_base64: btoa(bin),
+            redshift: this.req.z_sys,
+          }),
+        });
+        const payload = await res.json();
+        if (!res.ok) {
+          throw new Error(String(payload?.error ?? `FITS import failed (${res.status})`));
+        }
+        const axis: number[] = Array.isArray(payload.wavelength_a)
+          ? payload.wavelength_a
+          : Array.isArray(payload.vel_kms)
+            ? payload.vel_kms
+            : [];
+        const flux: number[] = Array.isArray(payload.flux_norm)
+          ? payload.flux_norm
+          : Array.isArray(payload.flux_raw)
+            ? payload.flux_raw
+            : [];
+        const err: number[] = Array.isArray(payload.flux_err) ? payload.flux_err : [];
+        parsed = buildVoigtfitObservedLinesFromArrays(
+          axis,
+          flux,
+          err,
+          this.req.line_tags,
+          this.supportedLines,
+          this.req.z_sys,
+          this.req.v_half_kms,
+        );
+      } else {
+        const text = await file.text();
+        parsed = parseVoigtfitObservedLines(
+          text,
+          this.req.line_tags,
+          this.supportedLines,
+          this.req.z_sys,
+          this.req.v_half_kms,
+        );
+      }
+      if (parsed.observed.length === 0) {
+        throw new Error(
+          `No selected transitions matched ${file.name} at z_sys = ${this.req.z_sys}. Check redshift or transition selection.`,
+        );
+      }
+      // Restrict line_tags and component ions to matched transitions so observed_lines covers all line_tags
+      this.req.line_tags = parsed.matchedTags;
+      this.req.observed_lines = parsed.observed;
+      const specByTag = new Map(this.supportedLines.map((l) => [l.line_tag.toLowerCase(), l]));
+      const activeIons = new Set<string>();
+      for (const t of this.req.line_tags) {
+        const spec = specByTag.get(t.toLowerCase());
+        if (spec) activeIons.add(spec.ion);
+      }
+      for (const comp of this.req.components) {
+        for (const ion of activeIons) {
+          if (!(ion in comp.log_n_by_ion)) comp.log_n_by_ion[ion] = ion === 'HI' ? 14.5 : 13.5;
+        }
+        for (const existing of Object.keys(comp.log_n_by_ion)) {
+          if (!activeIons.has(existing)) delete comp.log_n_by_ion[existing];
+        }
+      }
+      this.req.preset_id = 'custom';
+      this.observedSourceLabel = file.name;
+      this.selectedLineIdx = 0;
+      this.syncControlsFromRequest();
+      void this.runFit();
+    } catch (err) {
+      if (errBox) {
+        errBox.textContent = `Spectrum upload failed: ${(err as Error)?.message ?? 'parse error'}`;
+        errBox.style.display = 'block';
+      }
+    }
   }
 
   private renderComponentEditors(): void {
@@ -1238,6 +1767,17 @@ export class VoigtfitToolkitModal {
       const data = (await res.json()) as VoigtfitBridgeStatus;
       if (gen !== this.statusRequestGen) return;
       const badge = this.q<HTMLSpanElement>('#vf-tk-bridge-badge');
+      this.pythonVoigtfitAvailable = Boolean(data.python_voigtfit_available);
+      const upBtn = this.q<HTMLButtonElement>('#vf-run-upstream');
+      if (upBtn) {
+        upBtn.disabled = !this.pythonVoigtfitAvailable;
+        upBtn.setAttribute(
+          'data-tooltip',
+          this.pythonVoigtfitAvailable
+            ? `Run local Python VoigtFit ${data.python_voigtfit_version ?? ''} on the exact same data and compare`
+            : 'Python VoigtFit is not detected locally (pip install VoigtFit)',
+        );
+      }
       if (badge) {
         if (data.python_voigtfit_available) {
           badge.classList.add('bridge-ready');
@@ -1252,7 +1792,7 @@ export class VoigtfitToolkitModal {
     }
   }
 
-  private async runFit(): Promise<void> {
+  private async runFit(withUpstream = false): Promise<void> {
     if (this.runController) this.runController.abort();
     const ctrl = new AbortController();
     this.runController = ctrl;
@@ -1260,9 +1800,17 @@ export class VoigtfitToolkitModal {
 
     const errBox = this.q<HTMLDivElement>('#vf-error');
     if (errBox) errBox.style.display = 'none';
+    const upBtn = this.q<HTMLButtonElement>('#vf-run-upstream');
+    if (withUpstream && upBtn) {
+      upBtn.disabled = true;
+      upBtn.textContent = 'Running Python VoigtFit...';
+    }
 
     try {
-      const res = await fetch(`${API_BASE}/api/toolkits/voigtfit/run`, {
+      const endpoint = withUpstream
+        ? `${API_BASE}/api/toolkits/voigtfit/upstream`
+        : `${API_BASE}/api/toolkits/voigtfit/run`;
+      const res = await fetch(endpoint, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(this.req),
@@ -1278,6 +1826,10 @@ export class VoigtfitToolkitModal {
         return;
       }
       this.lastResult = payload as VoigtfitToolkitResult;
+      if (Array.isArray(this.lastResult.supported_lines) && this.lastResult.supported_lines.length > 0) {
+        this.supportedLines = this.lastResult.supported_lines;
+        this.renderLinePicker();
+      }
       if (this.selectedLineIdx >= this.lastResult.lines.length) {
         this.selectedLineIdx = 0;
       }
@@ -1287,6 +1839,11 @@ export class VoigtfitToolkitModal {
       if (errBox) {
         errBox.textContent = `VoigtFit error: ${(err as Error)?.message ?? 'network failure'}`;
         errBox.style.display = 'block';
+      }
+    } finally {
+      if (withUpstream && upBtn && gen === this.runRequestGen) {
+        upBtn.disabled = !this.pythonVoigtfitAvailable;
+        upBtn.textContent = 'Compare Upstream VoigtFit';
       }
     }
   }
@@ -1364,7 +1921,7 @@ export class VoigtfitToolkitModal {
               <td>${pm(c, 'v_kms', c.v_kms, c.v_err_kms)}</td>
               <td>${fmtFinite(c.z_comp, 6)}</td>
               <td>${pm(c, 'log_t_k', c.log_t_k, c.log_t_err_k, c.log_t_fixed === true)}</td>
-              <td>${fmtFinite(c.b_turb_kms, 2)}</td>
+              <td>${pm(c, 'b_turb_kms', c.b_turb_kms, c.b_turb_err_kms)}</td>
               <td>${escapeHtml(ion.ion)}</td>
               <td>${fmtFinite(ion.b_thermal_kms, 2)}</td>
               <td>${fmtFinite(ion.b_total_kms, 2)}</td>
@@ -1374,6 +1931,41 @@ export class VoigtfitToolkitModal {
         }
       }
       tbody.innerHTML = rows.join('');
+    }
+
+    const upCard = this.q<HTMLElement>('#vf-upstream-card');
+    if (upCard) {
+      const cmp = res.upstream_comparison;
+      if (!cmp) {
+        upCard.style.display = 'none';
+      } else {
+        upCard.style.display = 'flex';
+        setText('#vf-upstream-badge', `VoigtFit ${cmp.python_voigtfit_version} (${cmp.runtime_ms} ms)`);
+        const meta = this.q<HTMLDivElement>('#vf-upstream-meta');
+        if (meta) {
+          meta.innerHTML = [
+            `<span>&chi;<sup>2</sup><sub>&nu;</sub>: Native ${fmtFinite(cmp.native_reduced_chi2, 3)} / Upstream ${fmtFinite(cmp.upstream_reduced_chi2, 3)} (dof ${cmp.upstream_dof})</span>`,
+            `<span>max |&Delta;v| = ${fmtFinite(cmp.max_abs_delta_v_kms, 3)} km s<sup>-1</sup></span>`,
+            `<span>max |&Delta;b| = ${fmtFinite(cmp.max_abs_delta_b_kms, 3)} km s<sup>-1</sup></span>`,
+            `<span>max |&Delta;log N| = ${fmtFinite(cmp.max_abs_delta_log_n, 4)} dex</span>`,
+          ].join('');
+        }
+        const upBody = this.q<HTMLTableSectionElement>('#vf-upstream-tbody');
+        if (upBody) {
+          upBody.innerHTML = cmp.rows
+            .map(
+              (r) => `
+              <tr>
+                <td>C${r.component_index + 1}</td>
+                <td>${escapeHtml(r.ion)}</td>
+                <td>${fmtFinite(r.native_v_kms, 2)} / ${fmtFinite(r.upstream_v_kms, 2)} (${fmtFinite(r.delta_v_kms, 2)})</td>
+                <td>${fmtFinite(r.native_b_total_kms, 2)} / ${fmtFinite(r.upstream_b_total_kms, 2)} (${fmtFinite(r.delta_b_kms, 2)})</td>
+                <td>${fmtFinite(r.native_log_n, 3)} / ${fmtFinite(r.upstream_log_n, 3)} (${fmtFinite(r.delta_log_n, 4)})</td>
+              </tr>`,
+            )
+            .join('');
+        }
+      }
     }
 
     this.renderExportPane();

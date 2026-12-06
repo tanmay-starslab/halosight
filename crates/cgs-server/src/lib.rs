@@ -2139,6 +2139,10 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/toolkits/voigtfit/run",
             post(voigtfit_toolkit_api::voigtfit_run_handler),
         )
+        .route(
+            "/api/toolkits/voigtfit/upstream",
+            post(voigtfit_toolkit_api::voigtfit_upstream_handler),
+        )
         // Dual-Engine RASCAS / COLT Cosmological Resonant-Line MCRT & Mock MUSE/KCWI IFU Studio
         .route(
             "/api/toolkits/rascas/status",
