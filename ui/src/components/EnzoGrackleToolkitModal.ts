@@ -10,6 +10,7 @@ import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS } from '../utils/typography';
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
+import { McmcSimRealToolsBar } from '../lib/mcmcSimRealTools';
 export type EnzoGracklePresetId =
   | 'pop3_minihalo'
   | 'dcbh_lw_halo'
@@ -383,6 +384,7 @@ export class EnzoGrackleToolkitModal {
   private canvas!: HTMLCanvasElement;
   private statusEl!: HTMLElement;
   private engineEl!: HTMLElement;
+  private realToolsBar: McmcSimRealToolsBar | null = null;
   private kpiEl!: HTMLElement;
   private speciesBodyEl!: HTMLElement;
   private amrBodyEl!: HTMLElement;
@@ -438,6 +440,7 @@ export class EnzoGrackleToolkitModal {
     if (!this.engineChecked) {
       void this.checkEngineStatus();
     }
+    void this.realToolsBar?.refreshEnvStatus();
     if (!this.data || shouldApplyPreset) {
       void this.runModel();
     } else {
@@ -473,6 +476,8 @@ export class EnzoGrackleToolkitModal {
     this.resizeObserver = null;
     this.unsubscribeStore?.();
     this.unsubscribeStore = null;
+    this.realToolsBar?.dispose();
+    this.realToolsBar = null;
     this.el.remove();
   }
 
@@ -552,6 +557,7 @@ export class EnzoGrackleToolkitModal {
             <button type="button" class="enzo-close" data-action="close" aria-label="Close Enzo and Grackle Studio">&times;</button>
           </div>
         </header>
+        <div data-enzo-realtools-slot></div>
 
         <div class="enzo-body">
           <aside class="enzo-controls" aria-label="Enzo and Grackle Simulation Parameters">
@@ -749,6 +755,62 @@ export class EnzoGrackleToolkitModal {
     this.amrBodyEl = this.el.querySelector('[data-role="amr-body"]') as HTMLElement;
     this.exportPreEl = this.el.querySelector('[data-role="export-pre"]') as HTMLPreElement;
     this.tabButtons = Array.from(this.el.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
+
+    const rtSlot = this.el.querySelector<HTMLElement>('[data-enzo-realtools-slot]');
+    if (rtSlot) {
+      this.realToolsBar = new McmcSimRealToolsBar({
+        toolkit: 'enzo-grackle',
+        envGroup: 'cgm',
+        upstreamLabel: 'gracklepy / yt',
+        acceptExtensions: ['.hdf5', '.h5', '.csv', '.tsv', '.txt', '.dat', '.param', '.json'],
+        uploadHint: 'HDF5 / CSV / enzo.param',
+        extraNote: 'yt installs via cgm env; pygrackle installs via pip install gracklepy.',
+        getParams: () => ({
+          preset: this.params.preset,
+          run_name: this.params.runName,
+          redshift: this.params.redshift,
+          log10_z_solar: this.params.log10ZSolar,
+          log10_nh_cm3: this.params.log10NhCm3,
+          temperature_k: this.params.temperatureK,
+          j21_lw: this.params.j21Lw,
+          uv_background: this.params.uvBackground,
+          primordial_chemistry: this.params.primordialChemistry,
+          metal_cooling: this.params.metalCooling,
+          box_size_mpc_h: this.params.boxSizeMpcH,
+          max_amr_level: this.params.maxAmrLevel,
+        }),
+        getScriptExport: () =>
+          this.data
+            ? { filename: 'run_grackle.py', content: this.data.run_grackle_py }
+            : null,
+        getJsonExport: () =>
+          this.data
+            ? { filename: `enzo_grackle_${this.params.runName}.json`, data: this.data }
+            : null,
+        getCsvExport: () => {
+          if (!this.data) return null;
+          return {
+            filename: `enzo_grackle_cooling_${this.params.runName}.csv`,
+            headers: ['temperature_k', 'log10_t_k', 'lambda_h_he_atomic', 'lambda_h2', 'lambda_compton', 'lambda_metals', 'lambda_total', 'lambda_net', 't_cool_myr', 'x_h2', 'x_e'],
+            rows: this.data.cooling_curve.map((pt) => [
+              pt.temperature_k,
+              pt.log10_t_k,
+              pt.lambda_h_he_atomic,
+              pt.lambda_h2,
+              pt.lambda_compton,
+              pt.lambda_metals,
+              pt.lambda_total,
+              pt.lambda_net,
+              pt.t_cool_myr,
+              pt.x_h2,
+              pt.x_e,
+            ]),
+          };
+        },
+        onNotify: (msg, detail) => this.opts.onNotify?.(msg, detail),
+      });
+      rtSlot.appendChild(this.realToolsBar.el);
+    }
 
     this.syncInputsFromParams();
   }
