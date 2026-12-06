@@ -8,17 +8,37 @@
 //!   emergent double-peaked spectra, radial surface brightness `SB(r)`, and canonical Python/BibTeX exports.
 
 use axum::{
+    extract::{Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     Json,
 };
 use cgs_core::thor_toolkit::{
-    detect_local_thor_bridge, resolve_thor_request_json, run_thor_toolkit, ThorToolkitResult,
+    detect_local_thor_bridge_with_options, resolve_thor_request_json, run_thor_toolkit,
+    ThorToolkitResult,
 };
+use serde::Deserialize;
+
+use crate::AppState;
+
+#[derive(Debug, Deserialize, Default)]
+pub struct ThorStatusQuery {
+    #[serde(default)]
+    pub refresh: Option<bool>,
+}
 
 /// `GET /api/toolkits/thor/status`
-pub async fn thor_status_handler() -> Response {
-    let res = tokio::task::spawn_blocking(detect_local_thor_bridge).await;
+pub async fn thor_status_handler(
+    State(state): State<AppState>,
+    Query(query): Query<ThorStatusQuery>,
+) -> Response {
+    let _ = &state.envs;
+    let py_exe = crate::backends_api::resolve_python_executable();
+    let force_refresh = query.refresh.unwrap_or(false);
+    let res = tokio::task::spawn_blocking(move || {
+        detect_local_thor_bridge_with_options(Some(&py_exe), force_refresh)
+    })
+    .await;
     match res {
         Ok(status) => (StatusCode::OK, Json(status)).into_response(),
         Err(e) => (
@@ -161,10 +181,10 @@ mod tests {
         // 3. GET /api/toolkits/thor/status returns native + optional bridge status
         let status_req = Request::builder()
             .method("GET")
-            .uri("/api/toolkits/thor/status")
+            .uri("/api/toolkits/thor/status?refresh=true")
             .body(Body::empty())
             .unwrap();
-        let status_resp = app.oneshot(status_req).await.unwrap();
+        let status_resp = app.clone().oneshot(status_req).await.unwrap();
         assert_eq!(status_resp.status(), StatusCode::OK);
         let status_bytes = status_resp.into_body().collect().await.unwrap().to_bytes();
         let status_val: serde_json::Value = serde_json::from_slice(&status_bytes).unwrap();
@@ -174,6 +194,16 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("thor"));
+
+        // 4. Non-object JSON payload must return 400 BAD_REQUEST
+        let non_obj_req = Request::builder()
+            .method("POST")
+            .uri("/api/toolkits/thor/run")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from("[1, 2, 3]"))
+            .unwrap();
+        let non_obj_resp = app.oneshot(non_obj_req).await.unwrap();
+        assert_eq!(non_obj_resp.status(), StatusCode::BAD_REQUEST);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
