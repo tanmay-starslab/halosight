@@ -1,7 +1,6 @@
 /* ===== Wave 37A: Radio Synchrotron, Stokes Q/U & HI 21 cm Observatory ===== */
 .ro-backdrop {
-  align-items: center;
-  padding: 14px;
+  z-index: var(--z-modal);
 }
 
 .ro-card {

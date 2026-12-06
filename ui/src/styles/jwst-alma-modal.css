@@ -1,7 +1,6 @@
 /* ===== Wave 41A: JWST NIRSpec/MIRI & ALMA Nebular / SED Observatory ===== */
 .ja-backdrop {
-  align-items: center;
-  padding: 12px;
+  z-index: var(--z-modal);
 }
 
 .ja-card {

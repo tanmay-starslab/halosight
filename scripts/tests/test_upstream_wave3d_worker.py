@@ -109,3 +109,97 @@ def test_pyneb_and_yt_uploaded_tables_when_installed():
             assert out["result"]["input_source"] == "uploaded_sightline_table"
             assert out["result"]["uploaded_rows"] == 3
             assert out["result"]["mean_temperature_k"] > 1.0e5
+
+
+def test_linetools_upload_parser_supports_halosight_dat_json_and_rejects_bad_columns():
+    import importlib.util
+    import pytest
+
+    spec = importlib.util.spec_from_file_location("upstream_wave3d_worker", str(WORKER))
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    with tempfile.TemporaryDirectory() as tmp:
+        # 1. HaloSight VPFIT/linetools .dat format with lambda_obs_A + continuum
+        dat_path = Path(tmp) / "sightline.dat"
+        lines = ["lambda_obs_A flux error continuum"]
+        for i in range(25):
+            w = 1485.0 + i * 0.1
+            lines.append(f"{w:.4f} {1.8 if i != 12 else 0.9:.4f} 0.06 2.0")
+        dat_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        w, f, s, src = mod._load_linetools_uploaded_arrays(str(dat_path))
+        assert src == "uploaded_ascii"
+        assert len(w) == 25
+        assert abs(float(f[12]) - 0.45) < 1e-6  # continuum-normalized 0.9 / 2.0
+        assert abs(float(s[0]) - 0.03) < 1e-6
+
+        # 2. JSON spectrum dict (ObservedSpectrum1D shape)
+        json_path = Path(tmp) / "spec.json"
+        json_path.write_text(
+            json.dumps({
+                "wavelength_obs_a": [1485.0 + i * 0.1 for i in range(15)],
+                "flux": [1.0] * 15,
+                "error": [0.02] * 15,
+            }),
+            encoding="utf-8",
+        )
+        wj, fj, sj, srcj = mod._load_linetools_uploaded_arrays(str(json_path))
+        assert srcj == "uploaded_json"
+        assert len(wj) == 15
+
+        # 3. Unparseable columns must raise ValueError instead of silently falling back
+        bad_path = Path(tmp) / "bad.csv"
+        bad_path.write_text("foo,bar\n1,2\n3,4\n5,6\n7,8\n9,10\n", encoding="utf-8")
+        with pytest.raises(ValueError, match="lacks recognizable wavelength/flux columns"):
+            mod._load_linetools_uploaded_arrays(str(bad_path))
+
+        # 4. Preset synthesis covers full v_window_kms even for optical NaI 5891 at z=0
+        w_na, f_na, _ = mod._synthesize_linetools_preset_spectrum(
+            transitions_meta=[("NaI 5891", 5891.5833, 0.641, "NaI")],
+            z_abs=0.0,
+            v_window_kms=1500.0,
+            resolving_power=40000.0,
+            snr=30.0,
+            seed=1,
+            components=[],
+        )
+        assert float(w_na[-1] - w_na[0]) > 55.0  # +/-1500 km/s at 5891 A is ~59 A (> 30 A)
+        assert all(w_na[i] > w_na[i - 1] for i in range(1, len(w_na)))
+
+
+def test_linetools_upstream_execution_when_installed():
+    import pytest
+
+    pytest.importorskip("linetools")
+    with tempfile.TemporaryDirectory() as tmp:
+        dat_path = Path(tmp) / "halosight_spec.dat"
+        z_abs = 0.226
+        w0 = 1215.6701 * (1.0 + z_abs)
+        rows = ["lambda_obs_A flux error"]
+        for i in range(121):
+            v = -300.0 + i * 5.0
+            beta = v / 299792.458
+            w = w0 * ((1.0 + beta) / (1.0 - beta)) ** 0.5
+            tau = 1.1 * (2.718281828 ** (-((v / 28.0) ** 2)))
+            rows.append(f"{w:.5f} {2.718281828 ** (-tau):.5f} 0.03")
+        dat_path.write_text("\n".join(rows) + "\n", encoding="utf-8")
+
+        out = _run_worker(
+            "run",
+            "linetools",
+            {
+                "file_path": str(dat_path),
+                "params": {
+                    "preset_id": "cos_halos_lstar",
+                    "z_abs": z_abs,
+                    "v_min_kms": -120.0,
+                    "v_max_kms": 120.0,
+                    "transitions": ["HI 1215"],
+                },
+            },
+        )
+        assert out["engine_mode"] == "upstream"
+        assert out["result"]["input_source"] == "uploaded_ascii"
+        assert len(out["result"]["transitions"]) == 1
+        assert out["result"]["rest_ew_angstrom"] > 0.1

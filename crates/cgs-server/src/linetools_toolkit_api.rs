@@ -7,14 +7,17 @@
 //!   absorption system builder, and canonical `run_linetools.py` + BibTeX exports.
 
 use axum::{
+    extract::State,
     http::StatusCode,
     response::{IntoResponse, Response},
     Json,
 };
 use cgs_core::linetools_toolkit::{
-    detect_local_linetools_bridge, linetools_presets, run_linetools_toolkit,
+    linetools_presets, probe_linetools_bridge_candidates, run_linetools_toolkit,
     LinetoolsToolkitRequest, LinetoolsToolkitResult,
 };
+
+use crate::{resolve_python_executable, AppState};
 
 fn merge_json_objects(base: &mut serde_json::Value, overlay: serde_json::Value) {
     match (base, overlay) {
@@ -41,16 +44,32 @@ fn resolve_linetools_request(raw: serde_json::Value) -> Result<LinetoolsToolkitR
     if !raw.is_object() {
         return Err("linetools request body must be a JSON object".to_string());
     }
-    let base_req = raw
-        .get("preset_id")
-        .and_then(|v| v.as_str())
-        .and_then(|id| {
-            linetools_presets()
-                .into_iter()
-                .find(|p| p.id == id)
-                .map(|p| p.request)
-        })
-        .unwrap_or_default();
+    let presets = linetools_presets();
+    let has_custom_input = raw
+        .get("spectrum")
+        .is_some_and(|v| !v.is_null())
+        || raw
+            .get("synthetic_components")
+            .is_some_and(|v| !v.is_null());
+
+    let base_req = if let Some(preset_val) = raw.get("preset_id") {
+        let Some(id) = preset_val.as_str() else {
+            return Err("preset_id must be a string".to_string());
+        };
+        if let Some(found) = presets.iter().find(|p| p.id == id) {
+            found.request.clone()
+        } else if has_custom_input {
+            LinetoolsToolkitRequest::default()
+        } else {
+            let valid: Vec<&str> = presets.iter().map(|p| p.id.as_str()).collect();
+            return Err(format!(
+                "unknown linetools preset_id '{id}'; expected one of: {} (or supply spectrum / synthetic_components)",
+                valid.join(", ")
+            ));
+        }
+    } else {
+        LinetoolsToolkitRequest::default()
+    };
     let mut merged = serde_json::to_value(base_req)
         .map_err(|e| format!("failed to serialize linetools preset base: {e}"))?;
     merge_json_objects(&mut merged, raw);
@@ -59,8 +78,21 @@ fn resolve_linetools_request(raw: serde_json::Value) -> Result<LinetoolsToolkitR
 }
 
 /// `GET /api/toolkits/linetools/status`
-pub async fn linetools_status_handler() -> Response {
-    let res = tokio::task::spawn_blocking(detect_local_linetools_bridge).await;
+pub async fn linetools_status_handler(State(state): State<AppState>) -> Response {
+    let (managed_py, group) = state
+        .envs
+        .toolkit_python("linetools", resolve_python_executable);
+    let res = tokio::task::spawn_blocking(move || {
+        let mut owned: Vec<(String, bool)> = Vec::new();
+        if group.is_some() {
+            owned.push((managed_py, true));
+        }
+        owned.push(("python3".to_string(), false));
+        owned.push(("python".to_string(), false));
+        let refs: Vec<(&str, bool)> = owned.iter().map(|(s, iso)| (s.as_str(), *iso)).collect();
+        probe_linetools_bridge_candidates(&refs)
+    })
+    .await;
     match res {
         Ok(status) => (StatusCode::OK, Json(status)).into_response(),
         Err(e) => (
@@ -185,6 +217,7 @@ mod tests {
             serde_json::json!({ "v_int_min_kms": 100.0, "v_int_max_kms": -100.0 }),
             serde_json::json!({ "transitions": ["FAKE 9999"] }),
             serde_json::json!({ "preset_id": "bad\"\"\"\nimport os" }),
+            serde_json::json!({ "preset_id": "bogus" }),
         ] {
             let bad_req = Request::builder()
                 .method("POST")
@@ -195,6 +228,53 @@ mod tests {
             let bad_resp = app.clone().oneshot(bad_req).await.unwrap();
             assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
         }
+
+        // 2b. Custom ObservedSpectrum1D + catalog_query / wavelength filters over HTTP
+        let z_obs = 0.2_f64;
+        let w0 = 1031.9261_f64;
+        let n_pix = 61usize;
+        let mut wave = Vec::with_capacity(n_pix);
+        let mut flux = Vec::with_capacity(n_pix);
+        let err = vec![0.03_f64; n_pix];
+        for i in 0..n_pix {
+            let v = -200.0 + (i as f64) * (400.0 / ((n_pix - 1) as f64));
+            let beta = v / 299_792.458;
+            let w = w0 * (1.0 + z_obs) * ((1.0 + beta) / (1.0 - beta)).sqrt();
+            wave.push(w);
+            flux.push((-0.8 * (-(v / 25.0).powi(2)).exp()).exp());
+        }
+        let custom_spec_body = serde_json::json!({
+            "preset_id": "custom",
+            "z_abs": z_obs,
+            "transitions": ["OVI 1031"],
+            "v_window_kms": 200.0,
+            "v_int_min_kms": -100.0,
+            "v_int_max_kms": 100.0,
+            "catalog_query": "OVI",
+            "catalog_lambda_min_a": 1000.0,
+            "catalog_lambda_max_a": 1050.0,
+            "spectrum": {
+                "wavelength_obs_a": wave,
+                "flux": flux,
+                "error": err,
+            }
+        });
+        let spec_req = Request::builder()
+            .method("POST")
+            .uri("/api/toolkits/linetools/run")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(custom_spec_body.to_string()))
+            .unwrap();
+        let spec_resp = app.clone().oneshot(spec_req).await.unwrap();
+        assert_eq!(spec_resp.status(), StatusCode::OK);
+        let spec_bytes = spec_resp.into_body().collect().await.unwrap().to_bytes();
+        let spec_val: serde_json::Value = serde_json::from_slice(&spec_bytes).unwrap();
+        assert_eq!(spec_val["used_custom_spectrum"], true);
+        assert_eq!(spec_val["analyses"].as_array().unwrap().len(), 1);
+        assert_eq!(spec_val["analyses"][0]["flag"], "detected");
+        let cat = spec_val["catalog_matches"].as_array().unwrap();
+        assert_eq!(cat.len(), 2);
+        assert!(cat.iter().all(|c| c["ion_key"] == "OVI"));
 
         // 3. GET /api/toolkits/linetools/status returns native readiness without host paths
         let status_req = Request::builder()
