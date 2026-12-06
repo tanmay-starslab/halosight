@@ -43,6 +43,7 @@ interface UnitConversionSpec {
   mu: number;
   hydrogen_mass_fraction: number;
   solar_metallicity: number;
+  hsml_kernel_gamma?: number;
 }
 
 interface SchemaMapping {
@@ -293,8 +294,9 @@ const FALLBACK_DEMOS: DemoFixtureInfo[] = [
 export const MAX_UPLOAD_BYTES = 32 * 1024 * 1024;
 const UPLOAD_TOO_LARGE_MSG = `File is larger than ${MAX_UPLOAD_BYTES / (1024 * 1024)} MB. Enter its path instead.`;
 /** Native snapshots are read on the server from a local path, never uploaded. */
-const NATIVE_PATH_EXTS = ['.hdf5', '.h5', '.npz', '.npy', '.cgs-snap'];
-const BINARY_UPLOAD_EXTS = ['.tipsy', '.std', '.bin', '.arrow', '.ipc', '.cgsarrow'];
+const NATIVE_PATH_EXTS = ['.hdf5', '.h5', '.athdf', '.npz', '.npy', '.cgs-snap'];
+const BINARY_UPLOAD_EXTS = ['.tipsy', '.std', '.bin', '.snap', '.arrow', '.ipc', '.cgsarrow'];
+const COLUMNAR_EXTS = ['.arrow', '.ipc', '.cgsarrow'];
 const TEXT_UPLOAD_EXTS = ['.txt', '.enzo', '.ecsv', '.csv', '.tsv', '.tab', '.ipac', '.tbl', '.dat', '.json'];
 
 async function responseError(resp: Response): Promise<string> {
@@ -379,6 +381,7 @@ export class UniversalImporterModal {
   private warningsEl!: HTMLElement;
   private loadBtnEl!: HTMLButtonElement;
   private resetBtnEl!: HTMLButtonElement;
+  private exportArrowBtnEl!: HTMLButtonElement;
   private unitsNoteEl!: HTMLElement;
 
   constructor(private callbacks: UniversalImporterModalCallbacks = {}) {
@@ -606,6 +609,7 @@ export class UniversalImporterModal {
         <div class="uimp-footer">
           <div class="uimp-status" data-slot="status" role="status" aria-live="polite">Ready to inspect multi-code simulation snapshots.</div>
           <div class="uimp-footer-actions">
+            <button type="button" class="uimp-btn uimp-btn-secondary" data-action="export-columnar" title="Export active loaded snapshot as CGSARROW Arrow IPC stream">Export Arrow IPC</button>
             <button type="button" class="uimp-btn uimp-btn-secondary" data-action="reset-map">Reset Auto-Map</button>
             <button type="button" class="uimp-btn uimp-btn-primary" data-action="load-studio">Load into 3D Studio</button>
           </div>
@@ -635,6 +639,7 @@ export class UniversalImporterModal {
     this.warningsEl = this.el.querySelector('[data-slot="warnings-box"]')!;
     this.loadBtnEl = this.el.querySelector('[data-action="load-studio"]')!;
     this.resetBtnEl = this.el.querySelector('[data-action="reset-map"]')!;
+    this.exportArrowBtnEl = this.el.querySelector('[data-action="export-columnar"]')!;
     this.unitsNoteEl = this.el.querySelector('[data-slot="units-note"]')!;
 
     this.renderDemoPills(FALLBACK_DEMOS);
@@ -739,6 +744,11 @@ export class UniversalImporterModal {
       el.addEventListener('change', onUnitFieldChange);
     }
 
+    this.exportArrowBtnEl.addEventListener('click', () => {
+      uisfx.play('click');
+      void this.exportColumnarArrow();
+    });
+
     this.resetBtnEl.addEventListener('click', () => {
       uisfx.play('click');
       void this.runInspect(false);
@@ -831,6 +841,9 @@ export class UniversalImporterModal {
         const buf = await file.arrayBuffer();
         const b64 = uint8ToBase64(new Uint8Array(buf));
         this.activeSource = { kind: 'binary', filename: file.name, content_base64: b64 };
+        if (COLUMNAR_EXTS.some((ext) => lower.endsWith(ext))) {
+          void this.inspectColumnarMetadata(b64, file.name);
+        }
       } else {
         const text = await file.text();
         this.activeSource = { kind: 'text', filename: file.name, content_text: text };
@@ -1344,6 +1357,79 @@ export class UniversalImporterModal {
         this.loadBtnEl.disabled = !this.hasValidReportForActiveSource() || this.busy;
         this.loadBtnEl.textContent = 'Load into 3D Studio';
       }
+    }
+  }
+
+  private async inspectColumnarMetadata(contentBase64: string, filename: string): Promise<void> {
+    try {
+      const resp = await fetch(`${API_BASE}/api/import/columnar/inspect`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ content_base64: contentBase64, sample_rows: 4 }),
+      });
+      if (!resp.ok) return;
+      const info = (await resp.json()) as {
+        row_count?: number;
+        col_count?: number;
+        batch_count?: number;
+        compression_ratio_vs_csv?: number;
+      };
+      if (typeof info.row_count === 'number' && typeof info.col_count === 'number') {
+        const ratio =
+          typeof info.compression_ratio_vs_csv === 'number'
+            ? ` (${info.compression_ratio_vs_csv.toFixed(1)}x smaller than CSV)`
+            : '';
+        this.setStatus(
+          `Arrow IPC ${filename}: ${info.row_count.toLocaleString()} rows × ${info.col_count} cols across ${info.batch_count ?? 1} batch(es)${ratio}`,
+          false,
+        );
+      }
+    } catch {
+      // Non-fatal; standard /api/import/inspect still runs.
+    }
+  }
+
+  private async exportColumnarArrow(): Promise<void> {
+    if (this.exportArrowBtnEl.disabled) return;
+    this.exportArrowBtnEl.disabled = true;
+    this.exportArrowBtnEl.textContent = 'Exporting Arrow...';
+    this.setStatus('Exporting active loaded snapshot to Arrow IPC (.arrow)...', false);
+
+    try {
+      const resp = await fetch(`${API_BASE}/api/import/columnar/export`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ include_stars: true }),
+      });
+      if (!resp.ok) {
+        const msg = await responseError(resp);
+        throw new Error(msg);
+      }
+      const blob = await resp.blob();
+      const rows = resp.headers.get('x-cgs-columnar-rows') ?? '?';
+      const cols = resp.headers.get('x-cgs-columnar-cols') ?? '?';
+      const batches = resp.headers.get('x-cgs-columnar-batches') ?? '1';
+      const disp = resp.headers.get('content-disposition') ?? '';
+      const nameMatch = disp.match(/filename="([^"]+)"/i);
+      const downloadName = nameMatch?.[1] || 'halosight_snapshot.arrow';
+
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = downloadName;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+
+      const summary = `Exported ${downloadName} (${rows} rows × ${cols} cols, ${batches} batch(es))`;
+      this.setStatus(summary, false);
+      this.callbacks.onNotify?.('Exported Arrow IPC Snapshot', summary);
+    } catch (err) {
+      this.setStatus(`Arrow export failed: ${err instanceof Error ? err.message : String(err)}`, true);
+    } finally {
+      this.exportArrowBtnEl.disabled = false;
+      this.exportArrowBtnEl.textContent = 'Export Arrow IPC';
     }
   }
 
