@@ -82,190 +82,50 @@ pub struct VoigtfitLineSpec {
     pub atomic_mass_amu: f64,
 }
 
-/// Canonical QSO / CGM / DLA / sub-DLA atomic transition database (Morton 2003; Cashman+2017).
+/// Mapping from VoigtFit line tag (Krogager 2018 convention) to canonical `voigt_fit::LINE_ID_CATALOG` ID.
+const VOIGTFIT_TO_CATALOG_IDS: &[(&str, &str)] = &[
+    ("HI_1215", "HI_1216"),
+    ("HI_1025", "HI_1026"),
+    ("FeII_1608", "FeII_1608"),
+    ("FeII_2344", "FeII_2344"),
+    ("FeII_2382", "FeII_2383"),
+    ("FeII_2600", "FeII_2600"),
+    ("SiII_1260", "SiII_1260"),
+    ("SiII_1526", "SiII_1527"),
+    ("SiII_1808", "SiII_1808"),
+    ("CIV_1548", "CIV_1548"),
+    ("CIV_1550", "CIV_1551"),
+    ("MgII_2796", "MgII_2796"),
+    ("MgII_2803", "MgII_2803"),
+    ("SiIV_1393", "SiIV_1394"),
+    ("SiIV_1402", "SiIV_1403"),
+    ("OVI_1031", "OVI_1032"),
+    ("OVI_1037", "OVI_1038"),
+    ("ZnII_2026", "ZnII_2026"),
+    ("CrII_2056", "CrII_2056"),
+    ("OI_1302", "OI_1302"),
+];
+
+/// Canonical QSO / CGM / DLA / sub-DLA atomic transition database, sourced directly from
+/// `crate::voigt_fit::LINE_ID_CATALOG` (Morton 2003, ApJS, 149, 205, Table 2) so the
+/// VoigtFit toolkit and Voigt Lab fitter share a single atomic-data table.
 pub fn supported_voigtfit_lines() -> Vec<VoigtfitLineSpec> {
-    vec![
-        VoigtfitLineSpec {
-            line_tag: "HI_1215".to_string(),
-            ion: "HI".to_string(),
-            label: "H I 1215.67".to_string(),
-            lambda_rest_a: 1215.6701,
-            f_osc: 0.4164,
-            gamma_s: 6.265e8,
-            atomic_mass_amu: 1.00794,
-        },
-        VoigtfitLineSpec {
-            line_tag: "HI_1025".to_string(),
-            ion: "HI".to_string(),
-            label: "H I 1025.72".to_string(),
-            lambda_rest_a: 1025.7223,
-            f_osc: 0.07912,
-            gamma_s: 1.897e8,
-            atomic_mass_amu: 1.00794,
-        },
-        VoigtfitLineSpec {
-            line_tag: "FeII_1608".to_string(),
-            ion: "FeII".to_string(),
-            label: "Fe II 1608.45".to_string(),
-            lambda_rest_a: 1608.4511,
-            f_osc: 0.0577,
-            gamma_s: 2.77e8,
-            atomic_mass_amu: 55.845,
-        },
-        VoigtfitLineSpec {
-            line_tag: "FeII_2344".to_string(),
-            ion: "FeII".to_string(),
-            label: "Fe II 2344.21".to_string(),
-            lambda_rest_a: 2344.2139,
-            f_osc: 0.114,
-            gamma_s: 2.68e8,
-            atomic_mass_amu: 55.845,
-        },
-        VoigtfitLineSpec {
-            line_tag: "FeII_2382".to_string(),
-            ion: "FeII".to_string(),
-            label: "Fe II 2382.77".to_string(),
-            lambda_rest_a: 2382.7652,
-            f_osc: 0.320,
-            gamma_s: 3.13e8,
-            atomic_mass_amu: 55.845,
-        },
-        VoigtfitLineSpec {
-            line_tag: "FeII_2600".to_string(),
-            ion: "FeII".to_string(),
-            label: "Fe II 2600.17".to_string(),
-            lambda_rest_a: 2600.1729,
-            f_osc: 0.239,
-            gamma_s: 2.70e8,
-            atomic_mass_amu: 55.845,
-        },
-        VoigtfitLineSpec {
-            line_tag: "SiII_1260".to_string(),
-            ion: "SiII".to_string(),
-            label: "Si II 1260.42".to_string(),
-            lambda_rest_a: 1260.4221,
-            f_osc: 1.22,
-            gamma_s: 2.57e9,
-            atomic_mass_amu: 28.0855,
-        },
-        VoigtfitLineSpec {
-            line_tag: "SiII_1526".to_string(),
-            ion: "SiII".to_string(),
-            label: "Si II 1526.71".to_string(),
-            lambda_rest_a: 1526.7070,
-            f_osc: 0.133,
-            gamma_s: 1.96e9,
-            atomic_mass_amu: 28.0855,
-        },
-        VoigtfitLineSpec {
-            line_tag: "SiII_1808".to_string(),
-            ion: "SiII".to_string(),
-            label: "Si II 1808.01".to_string(),
-            lambda_rest_a: 1808.0129,
-            f_osc: 0.00208,
-            gamma_s: 2.54e6,
-            atomic_mass_amu: 28.0855,
-        },
-        VoigtfitLineSpec {
-            line_tag: "CIV_1548".to_string(),
-            ion: "CIV".to_string(),
-            label: "C IV 1548.20".to_string(),
-            lambda_rest_a: 1548.2041,
-            f_osc: 0.1899,
-            gamma_s: 2.643e8,
-            atomic_mass_amu: 12.0107,
-        },
-        VoigtfitLineSpec {
-            line_tag: "CIV_1550".to_string(),
-            ion: "CIV".to_string(),
-            label: "C IV 1550.78".to_string(),
-            lambda_rest_a: 1550.7812,
-            f_osc: 0.09475,
-            gamma_s: 2.628e8,
-            atomic_mass_amu: 12.0107,
-        },
-        VoigtfitLineSpec {
-            line_tag: "MgII_2796".to_string(),
-            ion: "MgII".to_string(),
-            label: "Mg II 2796.35".to_string(),
-            lambda_rest_a: 2796.3543,
-            f_osc: 0.6155,
-            gamma_s: 2.625e8,
-            atomic_mass_amu: 24.305,
-        },
-        VoigtfitLineSpec {
-            line_tag: "MgII_2803".to_string(),
-            ion: "MgII".to_string(),
-            label: "Mg II 2803.53".to_string(),
-            lambda_rest_a: 2803.5315,
-            f_osc: 0.3058,
-            gamma_s: 2.595e8,
-            atomic_mass_amu: 24.305,
-        },
-        VoigtfitLineSpec {
-            line_tag: "SiIV_1393".to_string(),
-            ion: "SiIV".to_string(),
-            label: "Si IV 1393.76".to_string(),
-            lambda_rest_a: 1393.7602,
-            f_osc: 0.513,
-            gamma_s: 8.80e8,
-            atomic_mass_amu: 28.0855,
-        },
-        VoigtfitLineSpec {
-            line_tag: "SiIV_1402".to_string(),
-            ion: "SiIV".to_string(),
-            label: "Si IV 1402.77".to_string(),
-            lambda_rest_a: 1402.7729,
-            f_osc: 0.254,
-            gamma_s: 8.63e8,
-            atomic_mass_amu: 28.0855,
-        },
-        VoigtfitLineSpec {
-            line_tag: "OVI_1031".to_string(),
-            ion: "OVI".to_string(),
-            label: "O VI 1031.93".to_string(),
-            lambda_rest_a: 1031.9261,
-            f_osc: 0.1325,
-            gamma_s: 4.17e8,
-            atomic_mass_amu: 15.9994,
-        },
-        VoigtfitLineSpec {
-            line_tag: "OVI_1037".to_string(),
-            ion: "OVI".to_string(),
-            label: "O VI 1037.62".to_string(),
-            lambda_rest_a: 1037.6167,
-            f_osc: 0.0658,
-            gamma_s: 4.09e8,
-            atomic_mass_amu: 15.9994,
-        },
-        VoigtfitLineSpec {
-            line_tag: "ZnII_2026".to_string(),
-            ion: "ZnII".to_string(),
-            label: "Zn II 2026.14".to_string(),
-            lambda_rest_a: 2026.1370,
-            f_osc: 0.501,
-            gamma_s: 4.07e8,
-            atomic_mass_amu: 65.38,
-        },
-        VoigtfitLineSpec {
-            line_tag: "CrII_2056".to_string(),
-            ion: "CrII".to_string(),
-            label: "Cr II 2056.26".to_string(),
-            lambda_rest_a: 2056.2569,
-            f_osc: 0.103,
-            gamma_s: 2.68e8,
-            atomic_mass_amu: 51.9961,
-        },
-        VoigtfitLineSpec {
-            line_tag: "OI_1302".to_string(),
-            ion: "OI".to_string(),
-            label: "O I 1302.17".to_string(),
-            lambda_rest_a: 1302.1685,
-            f_osc: 0.0480,
-            gamma_s: 5.65e8,
-            atomic_mass_amu: 15.9994,
-        },
-    ]
+    VOIGTFIT_TO_CATALOG_IDS
+        .iter()
+        .map(|&(line_tag, catalog_id)| {
+            let entry = crate::voigt_fit::lookup_line(catalog_id)
+                .unwrap_or_else(|| panic!("missing canonical line {catalog_id} in LINE_ID_CATALOG"));
+            VoigtfitLineSpec {
+                line_tag: line_tag.to_string(),
+                ion: entry.ion.replace(' ', ""),
+                label: format!("{} {:.2}", entry.ion, entry.lambda_rest_a),
+                lambda_rest_a: entry.lambda_rest_a,
+                f_osc: entry.f_osc,
+                gamma_s: entry.gamma_s,
+                atomic_mass_amu: entry.mass_amu,
+            }
+        })
+        .collect()
 }
 
 fn find_line_spec(tag: &str) -> Option<VoigtfitLineSpec> {
@@ -3938,6 +3798,50 @@ mod tests {
                 (up - native).abs() < 0.02,
                 "{ion}: upstream {up} vs native {native}"
             );
+        }
+    }
+
+    /// Pin all 20 VoigtFit transitions against Morton (2003, ApJS, 149, 205, Table 2) and verify
+    /// exact sharing with `crate::voigt_fit::LINE_ID_CATALOG`.
+    #[test]
+    fn morton_2003_atomic_data_pinned_and_shared() {
+        // Expected (line_tag, catalog_id, lambda_vac [A], f_osc, Gamma [s^-1]) from
+        // Morton, D. C. (2003), ApJS, 149, 205, Table 2 ("Resonance lines by Element").
+        let expected: &[(&str, &str, f64, f64, f64)] = &[
+            ("HI_1215", "HI_1216", 1215.6701, 0.4164, 6.265e8),
+            ("HI_1025", "HI_1026", 1025.7223, 0.07912, 1.897e8),
+            ("FeII_1608", "FeII_1608", 1608.4511, 0.0577, 2.74e8),
+            ("FeII_2344", "FeII_2344", 2344.2139, 0.114, 2.68e8),
+            ("FeII_2382", "FeII_2383", 2382.7652, 0.320, 3.13e8),
+            ("FeII_2600", "FeII_2600", 2600.1729, 0.2394, 2.70e8),
+            ("SiII_1260", "SiII_1260", 1260.4221, 1.18, 2.95e9),
+            ("SiII_1526", "SiII_1527", 1526.7070, 0.133, 1.13e9),
+            ("SiII_1808", "SiII_1808", 1808.0129, 0.00208, 2.38e6),
+            ("CIV_1548", "CIV_1548", 1548.2040, 0.1899, 2.643e8),
+            ("CIV_1550", "CIV_1551", 1550.7810, 0.09475, 2.628e8),
+            ("MgII_2796", "MgII_2796", 2796.3543, 0.6155, 2.625e8),
+            ("MgII_2803", "MgII_2803", 2803.5315, 0.3058, 2.595e8),
+            ("SiIV_1393", "SiIV_1394", 1393.7602, 0.513, 8.80e8),
+            ("SiIV_1402", "SiIV_1403", 1402.7729, 0.254, 8.62e8),
+            ("OVI_1031", "OVI_1032", 1031.9261, 0.1325, 4.149e8),
+            ("OVI_1037", "OVI_1038", 1037.6167, 0.06580, 4.076e8),
+            ("ZnII_2026", "ZnII_2026", 2026.1370, 0.501, 4.07e8),
+            ("CrII_2056", "CrII_2056", 2056.2569, 0.103, 4.07e8),
+            ("OI_1302", "OI_1302", 1302.1685, 0.0480, 5.65e8),
+        ];
+        let lines = supported_voigtfit_lines();
+        assert_eq!(lines.len(), expected.len());
+        for (line, &(tag, cat_id, lam, f_osc, gamma)) in lines.iter().zip(expected.iter()) {
+            assert_eq!(line.line_tag, tag);
+            assert_eq!(line.lambda_rest_a, lam, "{tag} lambda_rest_a");
+            assert_eq!(line.f_osc, f_osc, "{tag} f_osc");
+            assert_eq!(line.gamma_s, gamma, "{tag} gamma_s");
+            let cat = crate::voigt_fit::lookup_line(cat_id)
+                .unwrap_or_else(|| panic!("{cat_id} missing from LINE_ID_CATALOG"));
+            assert_eq!(line.lambda_rest_a, cat.lambda_rest_a, "{tag} vs {cat_id} lambda");
+            assert_eq!(line.f_osc, cat.f_osc, "{tag} vs {cat_id} f_osc");
+            assert_eq!(line.gamma_s, cat.gamma_s, "{tag} vs {cat_id} gamma");
+            assert_eq!(line.atomic_mass_amu, cat.mass_amu, "{tag} vs {cat_id} mass");
         }
     }
 }
