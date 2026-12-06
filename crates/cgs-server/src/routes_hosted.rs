@@ -1697,8 +1697,19 @@ pub(crate) async fn portals_asset_handler(
         }
     }
 
-    // 2. Fallback: check local SSD cache, then fetch optional large asset from upstream with single-flight coalescing
+    // 2. Fallback: check local SSD cache, then fetch optional large asset from upstream with single-flight coalescing.
+    //    When `CGS_AUTH_TOKEN` is configured, never perform outbound HTTPS fetches or write into
+    //    `<cache_dir>/portals-fallback` on behalf of unauthenticated requests.
     if let Some(upstream_url) = resolve_portal_fallback_url(portal, inside) {
+        if state.is_auth_enabled() && !state.is_request_authenticated(&req_headers) {
+            return (
+                StatusCode::UNAUTHORIZED,
+                axum::Json(serde_json::json!({
+                    "error": "Unauthorized: remote portal fallback fetch requires authentication when CGS_AUTH_TOKEN is set"
+                })),
+            )
+                .into_response();
+        }
         let fallback_root = state.cache.root().join("portals-fallback");
         if let Some(cache_path) = safe_join_relative(&fallback_root, &effective_rel) {
             let reject_html = expects_non_html_fallback_asset(inside);

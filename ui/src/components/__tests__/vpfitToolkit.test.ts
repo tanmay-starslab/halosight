@@ -70,4 +70,19 @@ describe('VpfitToolkitModal registration, Dual-Engine wiring, and UI invariants'
       assert.ok(!/\$[^$]+\$/.test(stripped), `Raw LaTeX found in fillText: ${call}`);
     }
   });
+
+  it('supports Wave 3F user spectrum upload, honest provenance, 1-click cgm env install, upstream run, and CSV/JSON export', () => {
+    const modalSrc = src('components/VpfitToolkitModal.ts');
+    assert.ok(modalSrc.includes('TOOLKIT_UPLOAD_ACCEPT'), 'missing TOOLKIT_UPLOAD_ACCEPT');
+    assert.ok(modalSrc.includes('parseUploadedToolkitFile'), 'missing parseUploadedToolkitFile');
+    assert.ok(modalSrc.includes('type="file"'), 'missing file input');
+    assert.ok(modalSrc.includes('observed_spectra'), 'missing observed_spectra upload wiring');
+    assert.ok(modalSrc.includes('formatEngineProvenance'), 'missing formatEngineProvenance');
+    assert.ok(modalSrc.includes('triggerToolkitEnvInstall'), 'missing triggerToolkitEnvInstall');
+    assert.ok(modalSrc.includes('Analytical Preview'), 'missing Analytical Preview label');
+    assert.ok(modalSrc.includes('Real Upstream'), 'missing Real Upstream prefix');
+    assert.ok(modalSrc.includes('/api/upstream-spec/run-step'), 'missing upstream voigt_fit step wiring');
+    assert.ok(modalSrc.includes('exportToolkitCsv'), 'missing CSV export');
+    assert.ok(modalSrc.includes('exportToolkitJson'), 'missing JSON export');
+  });
 });

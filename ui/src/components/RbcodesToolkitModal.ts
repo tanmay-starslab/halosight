@@ -10,6 +10,17 @@ import { UI_SANS } from '../utils/typography';
 
 import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { bindRovingTablist } from '../lib/rovingTablist';
+import { fetchEnvs } from '../lib/managedEnvs';
+import {
+  TOOLKIT_UPLOAD_ACCEPT,
+  exportToolkitJson,
+  extractNumericTriplets,
+  formatEngineProvenance,
+  parseUploadedToolkitFile,
+  triggerToolkitEnvInstall,
+  type EngineProvenanceMode,
+  type UploadedToolkitDataset,
+} from '../lib/toolkitRealTools';
 export type RbcodesContinuumBasis = 'legendre' | 'chebyshev';
 export type RbcodesInstrumentId = 'cos' | 'hires' | 'uves' | 'muse' | 'jwst';
 
@@ -38,6 +49,11 @@ export interface RbcodesToolkitRequest {
   snr: number;
   seed: number;
   components: RbcodesAbsorberComponent[];
+  custom_spectrum?: {
+    wavelength_obs_a: number[];
+    flux: number[];
+    error: number[];
+  } | null;
   prefer_python_bridge: boolean;
 }
 
@@ -764,6 +780,11 @@ export class RbcodesToolkitModal {
   private request: RbcodesToolkitRequest = defaultRbcodesRequest();
   private lastResult: RbcodesToolkitResponse | null = null;
   private bridgeStatus: RbcodesBridgeStatus | null = null;
+  private cgmEnvReady = false;
+  private activeEngineMode: EngineProvenanceMode = 'analytical_preview';
+  private upstreamResult: Record<string, unknown> | null = null;
+  private uploadedDataset: UploadedToolkitDataset | null = null;
+  private installBusy = false;
 
   private runAbortController: AbortController | null = null;
   private statusAbortController: AbortController | null = null;
@@ -881,7 +902,9 @@ export class RbcodesToolkitModal {
             </div>
           </div>
           <div class="rbc-tk-header-actions">
-            <span class="rbc-tk-badge" id="rbc-bridge-badge">Analytical Preview (Rust)</span>
+            <span class="rbc-tk-badge" id="rbc-bridge-badge">Analytical Preview</span>
+            <button type="button" class="rbc-tk-btn" id="rbc-install-env-btn" data-action="install-env" data-tooltip="Install managed cgm Python environment with rbcodes" style="display:none;">Install Managed Env (cgm)</button>
+            <button type="button" class="rbc-tk-btn" id="rbc-run-upstream-btn" data-action="run-upstream" data-tooltip="Execute with real upstream Python rbcodes package" style="display:none;">Run Upstream</button>
             <button type="button" class="rbc-tk-icon-btn" id="rbc-popout-btn" data-tooltip="Open rbcodes in dedicated window">Pop Out</button>
             <button type="button" class="rbc-tk-icon-btn" id="rbc-close-btn" data-tooltip="Close rbcodes toolkit (Esc)" aria-label="Close">Close</button>
           </div>
@@ -974,6 +997,16 @@ export class RbcodesToolkitModal {
               <button type="button" class="rbc-tk-btn" id="rbc-json-btn" data-tooltip="Download full analysis JSON">Export JSON</button>
               <button type="button" class="rbc-tk-btn" id="rbc-py-btn" data-tooltip="Download reproducible run_rbcodes.py">Export Python</button>
               <button type="button" class="rbc-tk-btn" id="rbc-bib-btn" data-tooltip="Copy BibTeX citations">Copy BibTeX</button>
+            </div>
+
+            <div class="rbc-tk-section">
+              <div class="rbc-tk-section-title">User Spectrum Data</div>
+              <input id="rbc-upload-input" type="file" accept="${TOOLKIT_UPLOAD_ACCEPT}" data-input="upload-file" style="display:none;" />
+              <div style="display:flex;gap:6px;">
+                <button type="button" class="rbc-tk-btn" id="rbc-upload-btn" data-action="upload-file" style="flex:1;" data-tooltip="Upload 1D spectrum CSV, TSV, JSON, FITS, or HDF5">Upload CSV / FITS / JSON / HDF5</button>
+                <button type="button" class="rbc-tk-btn" id="rbc-clear-upload-btn" data-action="clear-upload" style="display:none;">Clear</button>
+              </div>
+              <div class="rbc-tk-label" id="rbc-upload-status" data-role="upload-status">No user spectrum loaded</div>
             </div>
           </aside>
 
@@ -1104,6 +1137,38 @@ export class RbcodesToolkitModal {
 
     this.q<HTMLButtonElement>('#rbc-run-btn')?.addEventListener('click', () => {
       this.readInputsIntoRequest();
+      this.request.prefer_python_bridge = false;
+      this.activeEngineMode = 'analytical_preview';
+      this.renderEngineBadge();
+      void this.runAnalysis();
+    });
+
+    this.q<HTMLButtonElement>('#rbc-install-env-btn')?.addEventListener('click', () => {
+      void this.installManagedEnv();
+    });
+
+    this.q<HTMLButtonElement>('#rbc-run-upstream-btn')?.addEventListener('click', () => {
+      this.readInputsIntoRequest();
+      void this.runUpstreamRbcodes();
+    });
+
+    this.q<HTMLButtonElement>('#rbc-upload-btn')?.addEventListener('click', () => {
+      const inp = this.q<HTMLInputElement>('#rbc-upload-input');
+      if (inp) {
+        inp.value = '';
+        inp.click();
+      }
+    });
+
+    this.q<HTMLInputElement>('#rbc-upload-input')?.addEventListener('change', (ev) => {
+      const file = (ev.target as HTMLInputElement).files?.[0];
+      if (file) void this.handleUploadedFile(file);
+    });
+
+    this.q<HTMLButtonElement>('#rbc-clear-upload-btn')?.addEventListener('click', () => {
+      this.uploadedDataset = null;
+      this.request.custom_spectrum = null;
+      this.syncUploadUi();
       void this.runAnalysis();
     });
 
@@ -1113,7 +1178,7 @@ export class RbcodesToolkitModal {
     });
 
     this.q<HTMLButtonElement>('#rbc-install-cgm-btn')?.addEventListener('click', () => {
-      void this.installManagedCgmEnv();
+      void this.installManagedEnv();
     });
 
     this.q<HTMLButtonElement>('#rbc-csv-btn')?.addEventListener('click', () => {
@@ -1128,9 +1193,23 @@ export class RbcodesToolkitModal {
 
     this.q<HTMLButtonElement>('#rbc-json-btn')?.addEventListener('click', () => {
       if (!this.lastResult) return;
-      triggerBlobDownload(
-        new Blob([JSON.stringify(this.lastResult, null, 2)], { type: 'application/json' }),
+      const prov = this.currentProvenance();
+      exportToolkitJson(
         `rbcodes_${this.lastResult.preset_id}.json`,
+        {
+          toolkit: 'rbcodes',
+          engine_mode: prov.mode,
+          engine_label: prov.badgeText,
+          env_group: 'cgm',
+          upstream_version: this.bridgeStatus?.rbcodes_version ?? null,
+          uploaded_file: this.uploadedDataset?.filename ?? null,
+          uploaded_rows: this.uploadedDataset?.rowCount ?? 0,
+        },
+        this.request,
+        {
+          analytical_preview: this.lastResult,
+          upstream: this.upstreamResult,
+        },
       );
       this.opts.onNotify?.('Exported JSON', `rbcodes_${this.lastResult.preset_id}.json`);
     });
@@ -1229,57 +1308,6 @@ export class RbcodesToolkitModal {
     if (pyToggle) this.request.prefer_python_bridge = pyToggle.checked;
   }
 
-  private async installManagedCgmEnv(): Promise<void> {
-    const btn = this.q<HTMLButtonElement>('#rbc-install-cgm-btn');
-    if (btn) {
-      btn.disabled = true;
-      btn.textContent = 'Installing cgm env...';
-    }
-    try {
-      const resp = await fetch(`${API_BASE}/api/envs/install`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ group: 'cgm' }),
-      });
-      if (resp.ok) {
-        this.opts.onNotify?.('Managed Env Install Started', 'Installing cgm environment (rbcodes, linetools, astropy).');
-        void this.fetchBridgeStatus();
-      } else {
-        this.setError(`Could not start cgm environment install (HTTP ${resp.status}).`);
-      }
-    } catch (err) {
-      this.setError(`Install request failed: ${(err as Error)?.message ?? String(err)}`);
-    } finally {
-      if (btn) {
-        btn.disabled = false;
-        btn.textContent = 'Install rbcodes Env';
-      }
-    }
-  }
-
-  private updateBridgeBadge(): void {
-    const badge = this.q<HTMLElement>('#rbc-bridge-badge');
-    if (!badge) return;
-    const engineUsed = this.lastResult?.engine_used;
-    const ver = this.bridgeStatus?.rbcodes_version ?? '';
-    if (engineUsed === 'python_rbcodes_bridge') {
-      badge.classList.add('bridge-ready');
-      badge.textContent = `Upstream Python rbcodes ${ver}`.trim();
-      badge.setAttribute('data-tooltip', 'Measured via local upstream Python rbcodes bridge.');
-    } else {
-      badge.classList.remove('bridge-ready');
-      badge.textContent = 'Analytical Preview (Rust)';
-      const tip = this.bridgeStatus?.python_bridge_available
-        ? 'Running Rust Analytical Preview; enable "Use Python rbcodes bridge" to run upstream rbcodes.'
-        : (this.bridgeStatus?.notes ?? 'Running Rust Analytical Preview (install rongmon/rbcodes for upstream Python execution).');
-      badge.setAttribute('data-tooltip', tip);
-    }
-    const installRow = this.q<HTMLElement>('#rbc-install-row');
-    if (installRow && this.bridgeStatus) {
-      installRow.classList.toggle('hidden', Boolean(this.bridgeStatus.python_bridge_available));
-    }
-  }
-
   private setError(msg: string | null): void {
     const el = this.q<HTMLElement>('#rbc-error');
     if (!el) return;
@@ -1292,6 +1320,157 @@ export class RbcodesToolkitModal {
     }
   }
 
+  private currentProvenance() {
+    const installed = Boolean(this.bridgeStatus?.rbcodes_installed || this.cgmEnvReady);
+    return formatEngineProvenance({
+      toolkitName: 'rbcodes',
+      packageLabel: 'rbcodes',
+      envGroup: 'cgm',
+      activeMode: this.activeEngineMode,
+      upstreamInstalled: installed,
+      upstreamVersion: this.bridgeStatus?.rbcodes_version ?? null,
+      upstreamPrefix: 'Real Upstream',
+    });
+  }
+
+  private renderEngineBadge(): void {
+    const prov = this.currentProvenance();
+    const badge = this.q<HTMLElement>('#rbc-bridge-badge');
+    if (badge) {
+      badge.classList.toggle('bridge-ready', prov.isUpstream);
+      badge.textContent = prov.badgeText;
+      badge.setAttribute('data-tooltip', prov.tooltip);
+    }
+    const installBtn = this.q<HTMLButtonElement>('#rbc-install-env-btn');
+    if (installBtn) {
+      installBtn.style.display = prov.installVisible ? 'inline-block' : 'none';
+      installBtn.textContent = prov.installLabel;
+    }
+    const runUpstreamBtn = this.q<HTMLButtonElement>('#rbc-run-upstream-btn');
+    if (runUpstreamBtn) {
+      runUpstreamBtn.style.display = prov.upstreamInstalled ? 'inline-block' : 'none';
+    }
+  }
+
+  private syncUploadUi(): void {
+    const st = this.q<HTMLElement>('#rbc-upload-status');
+    const clr = this.q<HTMLButtonElement>('#rbc-clear-upload-btn');
+    if (st) {
+      st.textContent = this.uploadedDataset ? this.uploadedDataset.summary : 'No user spectrum loaded';
+    }
+    if (clr) {
+      clr.style.display = this.uploadedDataset ? 'inline-block' : 'none';
+    }
+  }
+
+  private async handleUploadedFile(file: File): Promise<void> {
+    this.setError(null);
+    try {
+      const ds = await parseUploadedToolkitFile(file);
+      this.uploadedDataset = ds;
+      const tri = extractNumericTriplets(
+        ds,
+        ['wave_a', 'wavelength', 'wave', 'lambda', 'vel', 'velocity'],
+        ['flux', 'norm_flux', 'normalized_flux', 'value'],
+        ['err', 'error', 'flux_err', 'sigma'],
+      );
+      if (tri && tri.xs.length >= 10) {
+        const isVel = tri.xCol.toLowerCase().includes('vel');
+        const cKms = 299792.458;
+        const obsCenter = this.request.rest_wavelength_a * (1 + this.request.z_abs);
+        const waveA = isVel
+          ? tri.xs.map((v) => obsCenter * (1 + v / cKms))
+          : tri.xs;
+        this.request.custom_spectrum = {
+          wavelength_obs_a: waveA,
+          flux: tri.ys,
+          error: tri.errs,
+        };
+      }
+      this.syncUploadUi();
+      this.opts.onNotify?.('Loaded user spectrum', ds.summary);
+      if (this.request.custom_spectrum) {
+        await this.runAnalysis();
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      this.setError(`Upload failed: ${msg}`);
+    }
+  }
+
+  private async installManagedEnv(): Promise<void> {
+    if (this.installBusy) return;
+    this.installBusy = true;
+    const btn = this.q<HTMLButtonElement>('#rbc-install-env-btn');
+    if (btn) btn.disabled = true;
+    const res = await triggerToolkitEnvInstall({
+      envGroup: 'cgm',
+      backendId: 'rbcodes',
+      onProgress: (line) => {
+        const st = this.q<HTMLElement>('#rbc-upload-status');
+        if (st) st.textContent = `Installing cgm env: ${line.slice(0, 72)}`;
+      },
+    });
+    this.installBusy = false;
+    if (btn) btn.disabled = false;
+    if (res.ok) {
+      this.opts.onNotify?.('Installed cgm environment', 'Re-probing rbcodes...');
+      await this.fetchBridgeStatus();
+      this.syncUploadUi();
+    } else {
+      this.setError(`Managed env install failed: ${res.error ?? 'Unknown error'}`);
+      this.syncUploadUi();
+    }
+  }
+
+  private async runUpstreamRbcodes(): Promise<void> {
+    this.setError(null);
+    this.request.prefer_python_bridge = true;
+    await this.runAnalysis();
+    if (this.lastResult?.engine_used === 'python_rbcodes_bridge') {
+      this.activeEngineMode = 'upstream';
+      this.upstreamResult = {
+        engine_used: this.lastResult.engine_used,
+        measurements: this.lastResult.measurements,
+      };
+      this.renderEngineBadge();
+      return;
+    }
+    if (this.lastResult) {
+      try {
+        const resp = await fetch(`${API_BASE}/api/upstream-spec/run-step`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            step: 'aodm',
+            wave_a: this.lastResult.wavelength_obs_a,
+            flux: this.lastResult.raw_flux,
+            err: this.lastResult.raw_error,
+            continuum: this.lastResult.continuum_flux,
+            z_abs: this.lastResult.z_abs,
+            rest_wave_a: this.lastResult.rest_wavelength_a,
+            f_osc: this.lastResult.f_osc,
+            gamma_s_inv: this.lastResult.gamma_s_inv,
+            v_min_kms: this.request.v_min_kms,
+            v_max_kms: this.request.v_max_kms,
+          }),
+        });
+        const out = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
+        if (resp.ok && out.engine_mode === 'upstream') {
+          this.upstreamResult = out;
+          this.activeEngineMode = 'upstream';
+          this.renderEngineBadge();
+          this.opts.onNotify?.('Real Upstream rbcodes completed', 'AODM measured in managed cgm env');
+          return;
+        }
+      } catch {
+        // Fall through to honest Analytical Preview
+      }
+    }
+    this.activeEngineMode = 'analytical_preview';
+    this.renderEngineBadge();
+  }
+
   private async fetchBridgeStatus(): Promise<void> {
     this.statusAbortController?.abort();
     const ctrl = new AbortController();
@@ -1299,14 +1478,22 @@ export class RbcodesToolkitModal {
     const gen = ++this.statusRequestGen;
 
     try {
-      const resp = await fetch(`${API_BASE}/api/toolkits/rbcodes/status`, { signal: ctrl.signal });
-      if (!resp.ok || gen !== this.statusRequestGen) return;
-      const status = (await resp.json()) as RbcodesBridgeStatus;
+      const [resp, envs] = await Promise.all([
+        fetch(`${API_BASE}/api/toolkits/rbcodes/status`, { signal: ctrl.signal }),
+        fetchEnvs(false, { signal: ctrl.signal }).catch(() => null),
+      ]);
       if (gen !== this.statusRequestGen) return;
-      this.bridgeStatus = status;
-      this.updateBridgeBadge();
+      if (envs) {
+        const cgm = envs.groups.find((g) => g.id === 'cgm');
+        this.cgmEnvReady = cgm?.state === 'ready';
+      }
+      if (resp.ok) {
+        this.bridgeStatus = (await resp.json()) as RbcodesBridgeStatus;
+      }
+      this.renderEngineBadge();
     } catch {
       // Ignore abort or offline probe errors
+      this.renderEngineBadge();
     }
   }
 
@@ -1333,6 +1520,8 @@ export class RbcodesToolkitModal {
       const data = (await resp.json()) as RbcodesToolkitResponse;
       if (gen !== this.runRequestGen) return;
       this.lastResult = data;
+      this.activeEngineMode = data.engine_used === 'python_rbcodes_bridge' ? 'upstream' : 'analytical_preview';
+      this.renderEngineBadge();
       this.renderResult(data);
     } catch (err) {
       if ((err as Error)?.name === 'AbortError') return;
@@ -1341,7 +1530,8 @@ export class RbcodesToolkitModal {
   }
 
   private renderResult(res: RbcodesToolkitResponse): void {
-    this.updateBridgeBadge();
+    this.activeEngineMode = res.engine_used === 'python_rbcodes_bridge' ? 'upstream' : 'analytical_preview';
+    this.renderEngineBadge();
     const m = res.measurements;
     const c = res.continuum;
 

@@ -286,9 +286,9 @@ describe('RbcodesToolkitModal configuration, registration, and UI invariants', (
         assert.ok(popoutBtn?.classList.contains('hidden'), 'popout button should be hidden when isPopout=true');
 
         // 2. Even when status reports python_bridge_available=true, initial run used native_rust_rbcodes
-        //    so badge must honestly show Analytical Preview (Rust)
+        //    so badge must honestly show Analytical Preview
         const badge = document.querySelector<HTMLElement>('#rbc-bridge-badge');
-        assert.equal(badge?.textContent, 'Analytical Preview (Rust)');
+        assert.match(badge?.textContent ?? '', /Analytical Preview/);
         assert.ok(!badge?.classList.contains('bridge-ready'));
 
         // 3. Toggling #rbc-prefer-python sends prefer_python_bridge: true and updates badge on upstream result
@@ -300,7 +300,7 @@ describe('RbcodesToolkitModal configuration, registration, and UI invariants', (
         await new Promise((r) => setTimeout(r, 20));
         const lastRun = [...fetchCalls].reverse().find((c) => c.url.includes('/api/toolkits/rbcodes/run'));
         assert.equal(lastRun?.body?.prefer_python_bridge, true);
-        assert.match(badge?.textContent ?? '', /Upstream Python rbcodes/);
+        assert.match(badge?.textContent ?? '', /Real Upstream/);
         assert.ok(badge?.classList.contains('bridge-ready'));
 
         // 4. Clamped #rbc-order syncs back to DOM input on run button click
@@ -327,5 +327,20 @@ describe('RbcodesToolkitModal configuration, registration, and UI invariants', (
         globalThis.fetch = origFetch;
       }
     });
+  });
+
+  it('supports Wave 3F user spectrum upload, honest provenance, 1-click cgm env install, upstream run, and CSV/JSON export', () => {
+    const modalSrc = src('components/RbcodesToolkitModal.ts');
+    assert.match(modalSrc, /TOOLKIT_UPLOAD_ACCEPT/);
+    assert.match(modalSrc, /parseUploadedToolkitFile/);
+    assert.match(modalSrc, /type="file"/);
+    assert.match(modalSrc, /custom_spectrum/);
+    assert.match(modalSrc, /formatEngineProvenance/);
+    assert.match(modalSrc, /triggerToolkitEnvInstall/);
+    assert.match(modalSrc, /Analytical Preview/);
+    assert.match(modalSrc, /Real Upstream/);
+    assert.match(modalSrc, /\/api\/upstream-spec\/run-step/);
+    assert.match(modalSrc, /exportToolkitJson/);
+    assert.match(modalSrc, /#rbc-csv-btn/);
   });
 });
