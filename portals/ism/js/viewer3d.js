@@ -743,12 +743,18 @@ async function create(app, opts = {}) {
   let STAR_L = ["S0", "S1", "S2", "S3", "S4"].filter(L => manifest?.levels?.[L]); if (!STAR_L.length) STAR_L = manifest?.stars?.levels?.length ? STAR_L_DEF : [];
   const hasStars = !!(manifest?.stars && (!Array.isArray(manifest.stars.levels) || manifest.stars.levels.length > 0));
   const nCube = manifest ? (manifest.levels.L1?.n || manifest.levels.L0?.n || 256) : 256;
+  /* Wavelength-dependent A_lambda/A_V at SDSS (i, r, g) = (0.748, 0.617, 0.469) um; pinned to ui/src/data/catalog.ts (#1604):
+     - skirt:    Jones+17 (A&A 602, A46) / Camps & Baes 2020 THEMIS 3-band WebGL effective approx + HG scattering
+     - temet:    Cardelli+89 (ApJ 345, 245, R_V=3.1) via Schlegel+98 (ApJ 500, 525, Table 6) + HG scattering
+     - calzetti: Calzetti+00 (ApJ 533, 682, Eq. 4, R_V=4.05); effective attenuation curve (scat=0 avoids double-counting)
+     - cardelli: Cardelli+89 (R_V=3.1) via Schlegel+98 Table 6 (pure extinction, scat=0)
+     - pei:      Pei (1992, ApJ 395, 130, Eq. 20 & Table 4 MW, R_V=3.08), xi(lambda)/xi(0.55 um) */
   const DUST_LAWS = {
     skirt:    {vec: [0.58, 0.78, 1.15], scat: 0.45, label: "SKIRT (THEMIS + HG scattering)"},
-    temet:    {vec: [0.68, 0.89, 1.17], scat: 0.25, label: "Temet MW (Cardelli+89 + scattering)"},
-    calzetti: {vec: [0.73, 0.89, 1.16], scat: 0.15, label: "Calzetti+00 starburst"},
-    cardelli: {vec: [0.66, 0.88, 1.22], scat: 0.00, label: "Cardelli+89 Milky Way"},
-    pei:      {vec: [0.65, 0.84, 1.19], scat: 0.00, label: "FIRE Studio (Pei+92)"}
+    temet:    {vec: [0.673, 0.887, 1.224], scat: 0.25, label: "Temet MW (Cardelli+89 + scattering)"},
+    calzetti: {vec: [0.694, 0.880, 1.176], scat: 0.00, label: "Calzetti+00 starburst"},
+    cardelli: {vec: [0.673, 0.887, 1.224], scat: 0.00, label: "Cardelli+89 Milky Way"},
+    pei:      {vec: [0.658, 0.863, 1.202], scat: 0.00, label: "FIRE Studio (Pei+92)"}
   };
   const RM = makeMaterial(T, {n: nCube}), U = RM.uniforms;
   RM.uniforms.uDust = {value: 1.0};
