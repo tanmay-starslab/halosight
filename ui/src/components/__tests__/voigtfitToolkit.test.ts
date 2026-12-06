@@ -45,7 +45,7 @@ describe('VoigtfitToolkitModal configuration, registration, icon, and UI invaria
     assert.equal(cgm.z_sys, 0.13);
     assert.equal(cgm.lsf_mode, 'cos_g160m_lp4');
     for (const lam of [1548.204, 1550.781, 1393.76]) {
-      const obs = lam * (1 + cgm.z_sys);
+      const obs: number = lam * (1 + cgm.z_sys);
       assert.ok(obs >= 1420 && obs <= 1782, `${lam} A lands at ${obs.toFixed(1)} A`);
     }
   });
