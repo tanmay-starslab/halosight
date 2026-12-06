@@ -1,4 +1,4 @@
-//! Dual-Engine VoigtFit QSO / CGM / DLA Multi-Component Absorption Fitter
+//! VoigtFit QSO / CGM / DLA Multi-Component Absorption Fitter
 //! (Krogager 2018, arXiv:1803.01187, `jkrogager/VoigtFit`).
 //!
 //! Provides a self-contained, physically authentic native Rust multi-component,
@@ -625,7 +625,7 @@ pub struct VoigtfitFitSummary {
     pub delta_v90_pw97: bool,
 }
 
-/// Dual-Engine bridge status for `GET /api/toolkits/voigtfit/status`.
+/// Local bridge status for `GET /api/toolkits/voigtfit/status`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VoigtfitBridgeStatus {
     pub toolkit: String,
@@ -638,7 +638,41 @@ pub struct VoigtfitBridgeStatus {
     pub workflow_note: String,
 }
 
-/// Complete response payload for `POST /api/toolkits/voigtfit/run`.
+/// Per-ion parameter comparison between the native Rust engine and upstream Python `VoigtFit`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VoigtfitUpstreamIonComparison {
+    pub component_index: usize,
+    pub ion: String,
+    pub native_v_kms: f64,
+    pub upstream_v_kms: f64,
+    pub delta_v_kms: f64,
+    pub native_b_total_kms: f64,
+    pub upstream_b_total_kms: f64,
+    pub delta_b_kms: f64,
+    pub native_log_n: f64,
+    pub upstream_log_n: f64,
+    pub upstream_log_n_err: f64,
+    pub delta_log_n: f64,
+}
+
+/// Result of running upstream Python `VoigtFit` on the exact same data, LSF kernels,
+/// atomic data, and tied-kinematics model as the native Rust fit.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VoigtfitUpstreamComparison {
+    pub python_voigtfit_version: String,
+    pub runtime_ms: u64,
+    pub upstream_chi2: f64,
+    pub upstream_reduced_chi2: f64,
+    pub upstream_dof: usize,
+    pub native_reduced_chi2: f64,
+    pub max_abs_delta_v_kms: f64,
+    pub max_abs_delta_log_n: f64,
+    pub max_abs_delta_b_kms: f64,
+    pub upstream_total_log_n_by_ion: BTreeMap<String, f64>,
+    pub rows: Vec<VoigtfitUpstreamIonComparison>,
+}
+
+/// Complete response payload for `POST /api/toolkits/voigtfit/run` and `/upstream`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VoigtfitToolkitResult {
     pub engine: String,
@@ -654,6 +688,8 @@ pub struct VoigtfitToolkitResult {
     pub run_voigtfit_py: String,
     pub bibtex: String,
     pub supported_lines: Vec<VoigtfitLineSpec>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_comparison: Option<VoigtfitUpstreamComparison>,
 }
 
 /// Thermal Doppler parameter `b_th = sqrt(2 k_B T / m_ion)` in `km/s`.
@@ -2510,7 +2546,7 @@ pub fn format_voigtfit_latex_table(
     summary: &VoigtfitFitSummary,
 ) -> String {
     let mut out = String::new();
-    out.push_str("% VoigtFit Multi-Component Absorber Table (HaloSight Dual-Engine)\n");
+    out.push_str("% VoigtFit Multi-Component Absorber Table (HaloSight Native Rust Engine)\n");
     out.push_str("\\begin{table*}\n");
     out.push_str("\\centering\n");
     out.push_str(&format!(
@@ -2609,6 +2645,43 @@ pub fn format_voigtfit_csv_table(components: &[VoigtfitComponentResult]) -> Stri
     out
 }
 
+/// Thermal broadening constant `2 k_B / m_u` in `(km/s)^2 / K` for `VoigtFit` `tie_b` expressions.
+const TWO_KB_OVER_AMU_KMS2_PER_K: f64 = (2.0 * K_B_ERG_K / AMU_G) / (CM_PER_KM * CM_PER_KM);
+
+/// Shared `VoigtFit` Python script preamble used by both `voigtfit_toolkit` and `vpfit_toolkit`.
+pub(crate) fn write_voigtfit_script_header(
+    out: &mut String,
+    docstring: &str,
+    z_sys: f64,
+    resolving_power: f64,
+    dataset_name: &str,
+) {
+    out.push_str("#!/usr/bin/env python3\n");
+    out.push_str(&format!("\"\"\"{docstring}\"\"\"\n\n"));
+    out.push_str("import numpy as np\n");
+    out.push_str("import VoigtFit\n\n");
+    out.push_str(&format!("c_kms = {C_KMS}\n"));
+    out.push_str(&format!("z_sys = {z_sys:.6}\n"));
+    out.push_str(&format!("resolving_power = {resolving_power:.1}\n"));
+    out.push_str(&format!(
+        "res_kms = {:.3}  # c / R for R = {:.0}\n",
+        C_KMS / resolving_power,
+        resolving_power
+    ));
+    out.push_str("dataset = VoigtFit.DataSet(z_sys)\n");
+    out.push_str(&format!("dataset.set_name('{dataset_name}')\n\n"));
+}
+
+/// Format an `lmfit` expression tying an ion's Doppler `b` to component `comp_idx`'s
+/// `(b_turb_c, logT_c)` static variables via `b^2 = b_turb^2 + (2 k_B / m_ion) * 10**logT`.
+pub(crate) fn voigtfit_thermal_b_expr(comp_idx: usize, atomic_mass_amu: f64) -> String {
+    let mass = atomic_mass_amu.max(1.0);
+    format!(
+        "sqrt(b_turb_{comp_idx}**2 + {:.9} * 10**logT_{comp_idx} / {mass:.4})",
+        TWO_KB_OVER_AMU_KMS2_PER_K
+    )
+}
+
 /// Format canonical `jkrogager/VoigtFit` Python script for local full-covariance reproduction.
 ///
 /// The script carries the spectra the native fit used (one `add_data` chunk per line, mapped to
@@ -2618,6 +2691,8 @@ pub fn format_voigtfit_csv_table(components: &[VoigtfitComponentResult]) -> Stri
 /// native kernel as an HST-format LSF file (VoigtFit applies such kernels per data pixel, with
 /// the same correlation orientation as the native fit). Flux and error are written to 1e-6.
 /// Each line's rest wavelength, f and gamma are set to the native values after `add_line`.
+/// Component velocities are tied via `tie_z` and Doppler `b` values are tied across ions via
+/// `dataset.static_variables` (`b_turb_c`, `logT_c`) + `tie_b`.
 /// shortcut: if two line windows overlap in observed wavelength, VoigtFit models every
 /// registered line in the shared region while the native fit models only each window's own
 /// transition; the presets do not overlap, merge such chunks if custom line sets need it.
@@ -2639,22 +2714,17 @@ fn format_voigtfit_python_script(
             .join(",\n      ")
     };
     let mut out = String::new();
-    out.push_str("#!/usr/bin/env python3\n");
-    out.push_str(&format!(
-        "\"\"\"HaloSight Dual-Engine VoigtFit export (preset: {}, z_sys = {:.5}).\"\"\"\n\n",
+    let doc = format!(
+        "HaloSight VoigtFit export (preset: {}, z_sys = {:.5}).",
         req.preset_id, req.z_sys
-    ));
-    out.push_str("import numpy as np\n");
-    out.push_str("import VoigtFit\n\n");
-    out.push_str(&format!("c_kms = {C_KMS}\n"));
-    out.push_str(&format!("z_sys = {:.6}\n", req.z_sys));
-    out.push_str(&format!(
-        "res_kms = {:.3}  # c / R for R = {:.0}\n",
-        C_KMS / req.resolving_power,
-        req.resolving_power
-    ));
-    out.push_str("dataset = VoigtFit.DataSet(z_sys)\n");
-    out.push_str("dataset.set_name('halosight_voigtfit')\n\n");
+    );
+    write_voigtfit_script_header(
+        &mut out,
+        &doc,
+        req.z_sys,
+        req.resolving_power,
+        "halosight_voigtfit",
+    );
     out.push_str("# Spectra fitted natively, one chunk per line:\n");
     out.push_str(
         "# (tag, rest wavelength [A], f, gamma [1/s], velspan [km/s], velocity [km/s], flux, 1-sigma error)\n",
@@ -2700,14 +2770,25 @@ fn format_voigtfit_python_script(
         "    dataset.add_data(wl, np.asarray(f), res, err=np.asarray(e), normalized=True)\n",
     );
     out.push_str("    dataset.add_line(tag, velspan=velspan)\n");
-    // VoigtFit's own line list differs (C IV 1548.187 vs 1548.2041 A moves components by 3 km/s,
-    // Zn II 2026 f = 0.63 vs 0.501), so the script runs on the native atomic data.
+    // VoigtFit's own line list differs (C IV 1548.187 vs 1548.2040 A moves components by 3.3 km/s,
+    // Zn II 2026 f = 0.63 vs 0.501), so the script runs on the shared Morton (2003) atomic data.
     out.push_str("    line = dataset.lines[tag]\n");
     out.push_str("    line.l0, line.f, line.gam = lam0, fosc, gam\n");
-    out.push_str("\n# Add multi-component tied-kinematics structure:\n");
+    out.push_str("\n# Add multi-component tied-kinematics structure (tied v and thermal+turbulent b):\n");
     // VoigtFit numbers components per ion (z0_FeII, z1_FeII, ...), in the order they are added.
     let mut per_ion_count: BTreeMap<&str, usize> = BTreeMap::new();
     for c in components {
+        if c.tie_kinematics && !c.ions.is_empty() {
+            let vary_t = if c.log_t_fixed { "False" } else { "True" };
+            out.push_str(&format!(
+                "dataset.static_variables.add('b_turb_{}', value={:.4}, min=0.5, max=150.0, vary=True)\n",
+                c.index, c.b_turb_kms
+            ));
+            out.push_str(&format!(
+                "dataset.static_variables.add('logT_{}', value={:.4}, min=2.0, max=7.0, vary={vary_t})\n",
+                c.index, c.log_t_k
+            ));
+        }
         let mut anchor: Option<(&str, usize)> = None;
         for ion in &c.ions {
             let slot = per_ion_count.entry(ion.ion.as_str()).or_insert(0);
@@ -2720,9 +2801,17 @@ fn format_voigtfit_python_script(
                     String::new()
                 }
             };
+            let tie_b = if c.tie_kinematics {
+                format!(
+                    ", tie_b='{}'",
+                    voigtfit_thermal_b_expr(c.index, ion.atomic_mass_amu)
+                )
+            } else {
+                String::new()
+            };
             out.push_str(&format!(
-                "dataset.add_component_velocity('{}', {:.2}, {:.2}, {:.2}{})  # logT={:.2}, b_turb={:.2}\n",
-                ion.ion, c.v_kms, ion.b_total_kms, ion.log_n, tie_z, c.log_t_k, c.b_turb_kms
+                "dataset.add_component_velocity('{}', {:.4}, {:.4}, {:.4}{}{})  # logT={:.2}, b_turb={:.2}\n",
+                ion.ion, c.v_kms, ion.b_total_kms, ion.log_n, tie_z, tie_b, c.log_t_k, c.b_turb_kms
             ));
         }
     }
@@ -2821,7 +2910,7 @@ pub fn detect_local_voigtfit_bridge() -> VoigtfitBridgeStatus {
     status
 }
 
-/// Run the Dual-Engine VoigtFit synthesizer + Levenberg-Marquardt fitter.
+/// Run the VoigtFit synthesizer + Levenberg-Marquardt fitter.
 pub fn run_voigtfit_toolkit(req: &VoigtfitToolkitRequest) -> Result<VoigtfitToolkitResult, String> {
     let line_specs = validate_voigtfit_request(req)?;
 
@@ -3187,6 +3276,207 @@ pub fn run_voigtfit_toolkit(req: &VoigtfitToolkitRequest) -> Result<VoigtfitTool
         run_voigtfit_py,
         bibtex: voigtfit_bibtex(),
         supported_lines: supported_voigtfit_lines(),
+        upstream_comparison: None,
+    })
+}
+
+/// Run upstream Python `VoigtFit` on the exact spectra, LSF kernels, atomic data, and tied
+/// component model from a native [`VoigtfitToolkitResult`], returning a per-ion comparison.
+pub fn run_upstream_voigtfit_comparison(
+    res: &VoigtfitToolkitResult,
+) -> Result<VoigtfitUpstreamComparison, String> {
+    const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(60);
+    const MAX_STDOUT: usize = 512 * 1024;
+    const MAX_STDERR: usize = 128 * 1024;
+
+    let mut chosen_py: Option<(String, String)> = None;
+    for py in voigtfit_probe_interpreters(std::env::var("CGS_PYTHON").ok()) {
+        let mut probe = Command::new(&py);
+        probe.args([
+            "-c",
+            "import VoigtFit; print(getattr(VoigtFit, '__version__', 'installed'))",
+        ]);
+        if let Ok(out) = crate::subprocess_probe::run_bounded_command_timeout(
+            &mut probe,
+            PROBE_TIMEOUT,
+            crate::subprocess_probe::DEFAULT_PROBE_MAX_STDOUT_BYTES,
+            crate::subprocess_probe::DEFAULT_PROBE_MAX_STDERR_BYTES,
+        ) {
+            if out.status.success() {
+                let ver = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                let clean_ver = if !ver.is_empty()
+                    && ver.len() <= 48
+                    && !ver.contains('/')
+                    && !ver.contains('\\')
+                {
+                    ver
+                } else {
+                    "installed".to_string()
+                };
+                chosen_py = Some((py, clean_ver));
+                break;
+            }
+        }
+    }
+    let Some((py_bin, py_version)) = chosen_py else {
+        return Err(
+            "Python VoigtFit is not installed in the configured Python environment (pip install VoigtFit)."
+                .to_string(),
+        );
+    };
+
+    let work_dir = std::env::temp_dir().join(format!(
+        "cgs-voigtfit-upstream-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&work_dir)
+        .map_err(|e| format!("failed to create upstream working directory: {e}"))?;
+
+    struct DirGuard(std::path::PathBuf);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let _guard = DirGuard(work_dir.clone());
+
+    let mut script = res
+        .run_voigtfit_py
+        .replace("dataset.fit(verbose=True)", "dataset.fit(verbose=False)")
+        .replace("dataset.print_total()\n", "")
+        .replace("dataset.plot_fit(filename='voigtfit_bestfit.pdf')\n", "");
+    script.push_str(
+        r#"
+import json
+_out = {
+    "chi2": float(chi2),
+    "reduced_chi2": float(getattr(popt, "redchi", float("nan"))),
+    "dof": int(getattr(popt, "nfree", 0)),
+    "pars": {k: {"value": float(p.value), "stderr": float(p.stderr) if p.stderr is not None else 0.0} for k, p in dataset.best_fit.items()},
+}
+print("HALOSIGHT_VOIGTFIT_JSON:" + json.dumps(_out))
+"#,
+    );
+    let script_path = work_dir.join("run_voigtfit_upstream.py");
+    std::fs::write(&script_path, script)
+        .map_err(|e| format!("failed to write upstream VoigtFit script: {e}"))?;
+
+    let t0 = Instant::now();
+    let mut cmd = Command::new(&py_bin);
+    cmd.arg(&script_path)
+        .current_dir(&work_dir)
+        .env("MPLBACKEND", "Agg");
+    let output = crate::subprocess_probe::run_bounded_command_timeout(
+        &mut cmd,
+        UPSTREAM_TIMEOUT,
+        MAX_STDOUT,
+        MAX_STDERR,
+    )
+    .map_err(|e| format!("upstream VoigtFit execution failed: {e:?}"))?;
+    let runtime_ms = t0.elapsed().as_millis() as u64;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let tail: String = stderr.chars().rev().take(400).collect::<String>().chars().rev().collect();
+        return Err(format!("upstream VoigtFit exited with error: {}", tail.trim()));
+    }
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let json_line = stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("HALOSIGHT_VOIGTFIT_JSON:"))
+        .ok_or_else(|| "upstream VoigtFit did not emit structured fit output".to_string())?;
+    let parsed: serde_json::Value = serde_json::from_str(json_line)
+        .map_err(|e| format!("failed to parse upstream VoigtFit JSON: {e}"))?;
+
+    let upstream_chi2 = parsed["chi2"].as_f64().unwrap_or(f64::NAN);
+    let upstream_reduced_chi2 = parsed["reduced_chi2"].as_f64().unwrap_or(f64::NAN);
+    let upstream_dof = parsed["dof"].as_u64().unwrap_or(0) as usize;
+    let pars = parsed["pars"]
+        .as_object()
+        .ok_or_else(|| "upstream VoigtFit JSON missing 'pars' map".to_string())?;
+
+    let mut per_ion_count: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut rows = Vec::new();
+    let mut max_dv = 0.0_f64;
+    let mut max_dn = 0.0_f64;
+    let mut max_db = 0.0_f64;
+    let mut up_total_lin: BTreeMap<String, f64> = BTreeMap::new();
+
+    for c in &res.components {
+        for ion in &c.ions {
+            let slot = per_ion_count.entry(ion.ion.as_str()).or_insert(0);
+            let ion_idx = *slot;
+            *slot += 1;
+
+            let z_key = format!("z{ion_idx}_{}", ion.ion);
+            let b_key = format!("b{ion_idx}_{}", ion.ion);
+            let n_key = format!("logN{ion_idx}_{}", ion.ion);
+
+            let up_z = pars
+                .get(&z_key)
+                .and_then(|v| v["value"].as_f64())
+                .unwrap_or(c.z_comp);
+            let up_v = C_KMS * (up_z - res.z_sys) / (1.0 + res.z_sys);
+            let up_b = pars
+                .get(&b_key)
+                .and_then(|v| v["value"].as_f64())
+                .unwrap_or(ion.b_total_kms);
+            let up_n = pars
+                .get(&n_key)
+                .and_then(|v| v["value"].as_f64())
+                .unwrap_or(ion.log_n);
+            let up_n_err = pars
+                .get(&n_key)
+                .and_then(|v| v["stderr"].as_f64())
+                .unwrap_or(0.0);
+
+            let dv = up_v - c.v_kms;
+            let db = up_b - ion.b_total_kms;
+            let dn = up_n - ion.log_n;
+            max_dv = max_dv.max(dv.abs());
+            max_db = max_db.max(db.abs());
+            max_dn = max_dn.max(dn.abs());
+            *up_total_lin.entry(ion.ion.clone()).or_insert(0.0) += 10.0_f64.powf(up_n);
+
+            rows.push(VoigtfitUpstreamIonComparison {
+                component_index: c.index,
+                ion: ion.ion.clone(),
+                native_v_kms: c.v_kms,
+                upstream_v_kms: up_v,
+                delta_v_kms: dv,
+                native_b_total_kms: ion.b_total_kms,
+                upstream_b_total_kms: up_b,
+                delta_b_kms: db,
+                native_log_n: ion.log_n,
+                upstream_log_n: up_n,
+                upstream_log_n_err: up_n_err,
+                delta_log_n: dn,
+            });
+        }
+    }
+
+    let upstream_total_log_n_by_ion = up_total_lin
+        .into_iter()
+        .map(|(ion, lin)| (ion, lin.max(1.0).log10()))
+        .collect();
+
+    Ok(VoigtfitUpstreamComparison {
+        python_voigtfit_version: py_version,
+        runtime_ms,
+        upstream_chi2,
+        upstream_reduced_chi2,
+        upstream_dof,
+        native_reduced_chi2: res.summary.reduced_chi2,
+        max_abs_delta_v_kms: max_dv,
+        max_abs_delta_log_n: max_dn,
+        max_abs_delta_b_kms: max_db,
+        upstream_total_log_n_by_ion,
+        rows,
     })
 }
 
@@ -4461,6 +4751,69 @@ mod tests {
             assert!(
                 n >= 40.0 && (0.55..1.35).contains(&robust_sd) && cov68 >= 0.55,
                 "{ion} pull calibration failed: n={n} robust_sd={robust_sd:.3} cov68={cov68:.3}"
+            );
+        }
+    }
+
+    #[test]
+    fn export_ties_b_thermally_and_omits_dual_engine_labels() {
+        let res = run_voigtfit_toolkit(&no_fit("cgm_civ_siiv")).unwrap();
+        assert!(
+            !res.latex_table.contains("Dual-Engine"),
+            "LaTeX table must not say Dual-Engine"
+        );
+        assert!(
+            !res.run_voigtfit_py.contains("Dual-Engine"),
+            "Python export docstring must not say Dual-Engine"
+        );
+        assert!(
+            res.run_voigtfit_py.contains("dataset.static_variables.add('b_turb_0'"),
+            "export must declare b_turb_0 static variable"
+        );
+        assert!(
+            res.run_voigtfit_py.contains("dataset.static_variables.add('logT_0'"),
+            "export must declare logT_0 static variable"
+        );
+        assert!(
+            res.run_voigtfit_py.contains("tie_b='sqrt(b_turb_0**2 +"),
+            "export must tie ion b values thermally via tie_b"
+        );
+    }
+
+    #[test]
+    fn upstream_comparison_reproduces_dla_and_full_cgm_with_hi() {
+        if !detect_local_voigtfit_bridge().python_voigtfit_available {
+            return;
+        }
+        let dla = run_voigtfit_toolkit(&preset_request("dla_z25")).unwrap();
+        let cmp_dla = run_upstream_voigtfit_comparison(&dla).expect("DLA upstream comparison");
+        assert!(cmp_dla.upstream_chi2.is_finite() && cmp_dla.upstream_dof > 0);
+        assert!(
+            cmp_dla.max_abs_delta_log_n < 0.02,
+            "DLA max |delta log N| = {:.4}",
+            cmp_dla.max_abs_delta_log_n
+        );
+        assert!(
+            cmp_dla.max_abs_delta_v_kms < 0.5,
+            "DLA max |delta v| = {:.3}",
+            cmp_dla.max_abs_delta_v_kms
+        );
+
+        // Full cgm_civ_siiv INCLUDING H I: thermal b-tying keeps saturated H I aligned!
+        let cgm = run_voigtfit_toolkit(&preset_request("cgm_civ_siiv")).unwrap();
+        let cmp_cgm = run_upstream_voigtfit_comparison(&cgm).expect("CGM upstream comparison");
+        assert!(cmp_cgm.upstream_chi2.is_finite() && cmp_cgm.rows.len() == 9);
+        assert!(
+            cmp_cgm.max_abs_delta_v_kms < 1.5,
+            "CGM max |delta v| = {:.3}",
+            cmp_cgm.max_abs_delta_v_kms
+        );
+        for (ion, native) in &cgm.summary.total_log_n_by_ion {
+            let up = cmp_cgm.upstream_total_log_n_by_ion[ion];
+            eprintln!("CGM {ion}: native={native:.4} upstream={up:.4}");
+            assert!(
+                (up - native).abs() < 0.15,
+                "CGM {ion} total logN mismatch: native={native} upstream={up}"
             );
         }
     }
