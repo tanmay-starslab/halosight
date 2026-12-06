@@ -304,23 +304,23 @@ pub mod cosmo_igm_upstream {
         )
     }
 
-    /// Execute the real upstream Python worker for one of the Wave 3a toolkits.
-    pub async fn run_upstream_cosmo_igm_worker(
+    /// Execute the real upstream Python worker for one of the Wave 3a toolkits,
+    /// returning `(StatusCode, serde_json::Value)` for callers that inspect or merge the JSON.
+    pub async fn run_upstream_cosmo_igm_worker_value(
         state: &AppState,
         toolkit_id: &str,
         payload: Value,
-    ) -> Response {
+    ) -> (StatusCode, Value) {
         if !payload.is_object() {
             return (
                 StatusCode::BAD_REQUEST,
-                Json(json!({
+                json!({
                     "ok": false,
                     "toolkit": toolkit_id,
                     "engine_mode": "analytical_preview",
                     "error": "Upstream request body must be a JSON object"
-                })),
-            )
-                .into_response();
+                }),
+            );
         }
 
         let script = match locate_worker_script() {
@@ -328,14 +328,13 @@ pub mod cosmo_igm_upstream {
             Err(msg) => {
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({
+                    json!({
                         "ok": false,
                         "toolkit": toolkit_id,
                         "engine_mode": "analytical_preview",
                         "error": msg
-                    })),
-                )
-                    .into_response();
+                    }),
+                );
             }
         };
 
@@ -360,14 +359,13 @@ pub mod cosmo_igm_upstream {
             Err(e) => {
                 return (
                     StatusCode::INTERNAL_SERVER_ERROR,
-                    Json(json!({
+                    json!({
                         "ok": false,
                         "toolkit": toolkit_id,
                         "engine_mode": "analytical_preview",
                         "error": format!("Failed to spawn upstream worker for {toolkit_id}: {e}")
-                    })),
-                )
-                    .into_response();
+                    }),
+                );
             }
         };
         let mut pg_guard = crate::security::ChildProcessGroupGuard::new(child.id());
@@ -419,14 +417,13 @@ pub mod cosmo_igm_upstream {
                     pg_guard.disarm();
                     return (
                         StatusCode::INTERNAL_SERVER_ERROR,
-                        Json(json!({
+                        json!({
                             "ok": false,
                             "toolkit": toolkit_id,
                             "engine_mode": "analytical_preview",
                             "error": format!("Upstream worker I/O error: {e}")
-                        })),
-                    )
-                        .into_response();
+                        }),
+                    );
                 }
                 Err(_) => {
                     pg_guard.kill_now();
@@ -435,28 +432,26 @@ pub mod cosmo_igm_upstream {
                     pg_guard.disarm();
                     return (
                         StatusCode::GATEWAY_TIMEOUT,
-                        Json(json!({
+                        json!({
                             "ok": false,
                             "toolkit": toolkit_id,
                             "engine_mode": "analytical_preview",
                             "error": format!("Upstream {toolkit_id} worker timed out after {}s", WORKER_TIMEOUT.as_secs())
-                        })),
-                    )
-                        .into_response();
+                        }),
+                    );
                 }
             };
 
         if out_truncated || out_buf.len() > MAX_WORKER_STDOUT_BYTES {
             return (
                 StatusCode::BAD_GATEWAY,
-                Json(json!({
+                json!({
                     "ok": false,
                     "toolkit": toolkit_id,
                     "engine_mode": "analytical_preview",
                     "error": "Upstream worker output exceeded 8 MiB limit"
-                })),
-            )
-                .into_response();
+                }),
+            );
         }
 
         let output = std::process::Output {
@@ -476,22 +471,21 @@ pub mod cosmo_igm_upstream {
                         },
                     );
                 }
-                return (StatusCode::OK, Json(val)).into_response();
+                return (StatusCode::OK, val);
             }
             return (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({
+                json!({
                     "ok": false,
                     "toolkit": toolkit_id,
                     "engine_mode": "analytical_preview",
                     "error": "Upstream worker returned malformed JSON"
-                })),
-            )
-                .into_response();
+                }),
+            );
         }
 
         if let Some(val) = parsed {
-            return (StatusCode::BAD_REQUEST, Json(val)).into_response();
+            return (StatusCode::BAD_REQUEST, val);
         }
 
         let stderr_tail = String::from_utf8_lossy(&output.stderr);
@@ -505,14 +499,23 @@ pub mod cosmo_igm_upstream {
         };
         (
             StatusCode::BAD_REQUEST,
-            Json(json!({
+            json!({
                 "ok": false,
                 "toolkit": toolkit_id,
                 "engine_mode": "analytical_preview",
                 "error": err_msg
-            })),
+            }),
         )
-            .into_response()
+    }
+
+    /// Execute the real upstream Python worker for one of the Wave 3a toolkits.
+    pub async fn run_upstream_cosmo_igm_worker(
+        state: &AppState,
+        toolkit_id: &str,
+        payload: Value,
+    ) -> Response {
+        let (status, val) = run_upstream_cosmo_igm_worker_value(state, toolkit_id, payload).await;
+        (status, Json(val)).into_response()
     }
 
     /// `POST /api/toolkits/colossus/upstream`

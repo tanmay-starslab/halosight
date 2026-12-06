@@ -393,6 +393,13 @@ pub fn detect_amr_output(path: &Path) -> Option<PathBuf> {
     }
 }
 
+/// Return the Enzo parameter file when `path` resolves to a native Enzo AMR output
+/// (parameter file + sibling `.hierarchy`, `.hierarchy` file + sibling parameter file,
+/// or a directory containing one), excluding RAMSES `info_XXXXX.txt` outputs.
+pub fn detect_enzo_param_file(path: &Path) -> Option<PathBuf> {
+    detect_amr_output(path).filter(|amr| !is_ramses_info_file(amr))
+}
+
 /// Deterministically resolve a single dataset file, multi-file shard, or multi-file directory
 /// (`snapdir_XXX/`) into a numerically ordered `SnapshotShardSet`.
 pub fn resolve_snapshot_shards(path: &Path) -> Result<SnapshotShardSet, IoError> {

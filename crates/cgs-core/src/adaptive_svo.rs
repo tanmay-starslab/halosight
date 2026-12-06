@@ -1740,68 +1740,82 @@ impl AdaptiveSvo {
 
         let mut total_non_empty = 0usize;
         let mut frustum_visible_nodes = 0usize;
-        let mut coarse: Vec<(&SvoNode, f64, bool)> = Vec::new();
-        let mut fine: Vec<(&SvoNode, f64, bool, bool)> = Vec::new();
-
         for node in &self.nodes {
             if node.empty {
                 continue;
             }
             total_non_empty += 1;
-            if !camera.intersects_aabb(node.center_kpc, node.half_size_kpc) {
-                continue;
+            if camera.intersects_aabb(node.center_kpc, node.half_size_kpc) {
+                frustum_visible_nodes += 1;
             }
-            frustum_visible_nodes += 1;
+        }
 
-            let dist_to_target =
-                aabb_point_distance(node.center_kpc, node.half_size_kpc, req.target_kpc);
-            let local_desired_depth = if dist_to_target <= zoom_scale_kpc * 1.25 {
-                target_lod_depth
-            } else {
-                let falloff = (dist_to_target / zoom_scale_kpc).log2().floor().max(0.0) as u8;
-                target_lod_depth.saturating_sub(falloff).max(1)
-            };
+        let mut coarse: Vec<(&SvoNode, f64, bool)> = Vec::new();
+        let mut fine: Vec<(&SvoNode, f64, bool, bool)> = Vec::new();
 
-            let is_coarse_fallback = node.depth <= 1;
-            let is_lod_cut_candidate = node.depth >= 2
-                && node.depth <= local_desired_depth
-                && (node.is_leaf || node.depth == local_desired_depth);
+        // Top-down octree LOD cut from root so parent-child `local_desired_depth` transitions
+        // never drop a visible octant subtree.
+        if !self.nodes.is_empty() {
+            let mut stack: Vec<u32> = Vec::with_capacity(64);
+            stack.push(0);
+            while let Some(node_id) = stack.pop() {
+                let Some(node) = self.nodes.get(node_id as usize) else {
+                    continue;
+                };
+                if node.empty || !camera.intersects_aabb(node.center_kpc, node.half_size_kpc) {
+                    continue;
+                }
 
-            if !is_coarse_fallback && !is_lod_cut_candidate {
-                continue;
-            }
+                let dist_to_target =
+                    aabb_point_distance(node.center_kpc, node.half_size_kpc, req.target_kpc);
+                let local_desired_depth = if dist_to_target <= zoom_scale_kpc * 1.25 {
+                    target_lod_depth
+                } else {
+                    let falloff = (dist_to_target / zoom_scale_kpc).log2().floor().max(0.0) as u8;
+                    target_lod_depth.saturating_sub(falloff).max(1)
+                };
 
-            let target_focus_w = 1.0 / (1.0 + (dist_to_target / zoom_scale_kpc).powi(2));
-            let physics_w = 1.0
-                + (node.gradient_score.max(0.0) as f64) * 2.0
-                + (node.density_excess_dex.max(0.0) as f64) * 0.75
-                + (node.filament_score.max(0.0) as f64) * 1.5;
-            let screen_area = camera.projected_screen_area(node.center_kpc, node.half_size_kpc);
-            let cam_dist = camera
-                .distance_to(node.center_kpc)
-                .max(node.half_size_kpc * 0.25);
-            let hits_ray = req
-                .sightline
-                .map(|r| r.intersects_aabb(node.center_kpc, node.half_size_kpc))
-                .unwrap_or(false);
-            let ray_mult = if hits_ray { boost } else { 1.0 };
-            let depth_match_bonus = if node.depth == local_desired_depth {
-                1.5
-            } else {
-                1.0
-            };
-            let priority = (screen_area / cam_dist)
-                * physics_w
-                * (0.25 + 4.0 * target_focus_w)
-                * depth_match_bonus
-                * ray_mult;
+                let target_focus_w = 1.0 / (1.0 + (dist_to_target / zoom_scale_kpc).powi(2));
+                let physics_w = 1.0
+                    + (node.gradient_score.max(0.0) as f64) * 2.0
+                    + (node.density_excess_dex.max(0.0) as f64) * 0.75
+                    + (node.filament_score.max(0.0) as f64) * 1.5;
+                let screen_area = camera.projected_screen_area(node.center_kpc, node.half_size_kpc);
+                let cam_dist = camera
+                    .distance_to(node.center_kpc)
+                    .max(node.half_size_kpc * 0.25);
+                let hits_ray = req
+                    .sightline
+                    .map(|r| r.intersects_aabb(node.center_kpc, node.half_size_kpc))
+                    .unwrap_or(false);
+                let ray_mult = if hits_ray { boost } else { 1.0 };
+                let depth_match_bonus = if node.depth == local_desired_depth {
+                    1.5
+                } else {
+                    1.0
+                };
+                let priority = (screen_area / cam_dist)
+                    * physics_w
+                    * (0.25 + 4.0 * target_focus_w)
+                    * depth_match_bonus
+                    * ray_mult;
 
-            if is_coarse_fallback {
-                coarse.push((node, priority, hits_ray));
-            } else {
-                let contains_target =
-                    point_in_aabb(req.target_kpc, node.center_kpc, node.half_size_kpc);
-                fine.push((node, priority, hits_ray, contains_target));
+                if node.depth <= 1 {
+                    coarse.push((node, priority, hits_ray));
+                    if !node.is_leaf && (node.depth == 0 || local_desired_depth >= 2) {
+                        for cid in node.children.into_iter().flatten() {
+                            stack.push(cid);
+                        }
+                    }
+                } else if node.is_leaf || node.depth >= local_desired_depth {
+                    let contains_target =
+                        point_in_aabb(req.target_kpc, node.center_kpc, node.half_size_kpc);
+                    fine.push((node, priority, hits_ray, contains_target));
+                } else {
+                    for cid in node.children.into_iter().flatten() {
+                        stack.push(cid);
+                    }
+                }
             }
         }
 
@@ -2782,9 +2796,12 @@ fn build_node_recursive(
         let mut max_mach = 0.0_f32;
         let mut finite_count = 0usize;
 
+        let empty_threshold = cfg.effective_empty_log_threshold();
+
         // `overlap` below the root includes the one-voxel ghost-apron margin; compute touching
         // counts and local statistics inline without allocating a temporary `touching_cells` Vec.
-        let mut accum_cell = |c: &PreparedCell| {
+        let mut accum_cell = |c: &PreparedCell| -> bool {
+            let mut above_threshold = false;
             if c.log_val.is_finite() {
                 finite_count += 1;
                 if c.log_val < min_val {
@@ -2794,6 +2811,9 @@ fn build_node_recursive(
                     max_val = c.log_val;
                 }
                 sum_val += c.log_val as f64;
+                if cfg.field.is_linear_velocity() || c.log_val > empty_threshold {
+                    above_threshold = true;
+                }
             }
             if c.h_kpc < h_min {
                 h_min = c.h_kpc;
@@ -2813,18 +2833,36 @@ fn build_node_recursive(
             if c.mach_proxy > max_mach {
                 max_mach = c.mach_proxy;
             }
+            above_threshold
         };
 
         let touching_count: usize = if !contained.is_empty() {
+            let mut any_above_threshold = false;
             for &cid in contained {
-                accum_cell(&cells[cid as usize]);
+                if accum_cell(&cells[cid as usize]) {
+                    any_above_threshold = true;
+                }
+            }
+            // If contained cells alone look empty/sub-threshold, check touching overlap cells
+            // whose smoothing spheres reach into this node so dense neighbors are never skipped.
+            let mut overlap_touching = 0usize;
+            if !any_above_threshold {
+                for &cid in &overlap {
+                    let c = &cells[cid as usize];
+                    if is_touching(c) {
+                        overlap_touching += 1;
+                        accum_cell(c);
+                    }
+                }
             }
             if depth == 0 {
                 overlap.len()
             } else if contained.len() >= 2 {
                 // Every contained cell is within `half_size_kpc <= half_size_kpc + h_kpc`, so
                 // `touching_count >= contained.len() >= 2`.
-                contained.len()
+                contained.len().max(overlap_touching)
+            } else if overlap_touching > 0 {
+                overlap_touching
             } else {
                 // `contained.len() == 1`: we only need to know whether `touching_count >= 2`.
                 let mut count = 0usize;
@@ -2855,7 +2893,6 @@ fn build_node_recursive(
             count
         };
 
-        let empty_threshold = cfg.effective_empty_log_threshold();
         let empty = touching_count == 0
             || finite_count == 0
             || (!cfg.field.is_linear_velocity() && max_val <= empty_threshold);
@@ -4949,5 +4986,211 @@ mod tests {
                 assert!(slice.max_val > slice.min_val);
             }
         }
+    }
+
+    #[test]
+    fn plan_igm_to_galaxy_zoom_does_not_drop_octants_across_depth_transitions() {
+        // Build a well-populated snapshot across [-200, 200]^3 so depth 2..4 nodes exist.
+        let snap = GasSnapshot::generate_for_object(
+            "native-tng50-472",
+            Some("CGM"),
+            Some("TNG50-1"),
+            Some(400.0),
+            6000,
+        );
+        let cfg = AdaptiveSvoConfig {
+            field: VolumeField::NH,
+            refinement_mode: RefinementMode::SimulationDriven,
+            max_depth: 4,
+            brick_size: 8,
+            h_alpha: 1.5,
+            grad_threshold: 0.15,
+            vram_budget_mb: 512.0,
+            ..Default::default()
+        };
+        let svo = AdaptiveSvo::build(&snap, cfg);
+
+        // Target offset near a depth-2 boundary so parent P at depth=2 has dist <= 1.25*zoom_scale
+        // (local_desired_depth = 4) while a far child C at depth=3 has local_desired_depth = 2.
+        let zoom_scale_kpc = 25.0;
+        let target_kpc = [35.0, 35.0, 35.0];
+        let mut req = IgmZoomRequest::new(target_kpc, zoom_scale_kpc);
+        req.vram_budget_mb = Some(512.0);
+        let plan = svo.plan_igm_to_galaxy_zoom(&req);
+        assert!(
+            plan.target_lod_depth >= 3,
+            "expected deep target_lod_depth, got {}",
+            plan.target_lod_depth
+        );
+
+        let camera = req.effective_camera();
+        let fine_nodes: Vec<&SvoNode> = plan
+            .selected
+            .iter()
+            .filter(|s| s.tier == "fine_target")
+            .filter_map(|s| svo.nodes.get(s.node_id as usize))
+            .collect();
+        assert!(!fine_nodes.is_empty(), "expected fine_target bricks");
+
+        // Every visible non-empty depth-2 node whose depth-1 parent had local_desired_depth >= 2
+        // must be covered (either selected itself or every visible non-empty child covered by fine_nodes).
+        let covered_by_fine = |pt: [f64; 3]| -> bool {
+            fine_nodes
+                .iter()
+                .any(|n| point_in_aabb(pt, n.center_kpc, n.half_size_kpc))
+        };
+
+        for node in &svo.nodes {
+            if node.empty || !node.is_leaf || node.depth < 2 {
+                continue;
+            }
+            if !camera.intersects_aabb(node.center_kpc, node.half_size_kpc) {
+                continue;
+            }
+            // Check whether this leaf's depth-1 ancestor was zoomed into (local_desired_depth >= 2).
+            let d1_dist = aabb_point_distance(
+                [
+                    if node.center_kpc[0] >= svo.domain_center_kpc[0] {
+                        svo.domain_center_kpc[0] + svo.domain_half_size_kpc * 0.5
+                    } else {
+                        svo.domain_center_kpc[0] - svo.domain_half_size_kpc * 0.5
+                    },
+                    if node.center_kpc[1] >= svo.domain_center_kpc[1] {
+                        svo.domain_center_kpc[1] + svo.domain_half_size_kpc * 0.5
+                    } else {
+                        svo.domain_center_kpc[1] - svo.domain_half_size_kpc * 0.5
+                    },
+                    if node.center_kpc[2] >= svo.domain_center_kpc[2] {
+                        svo.domain_center_kpc[2] + svo.domain_half_size_kpc * 0.5
+                    } else {
+                        svo.domain_center_kpc[2] - svo.domain_half_size_kpc * 0.5
+                    },
+                ],
+                svo.domain_half_size_kpc * 0.5,
+                target_kpc,
+            );
+            let d1_desired = if d1_dist <= zoom_scale_kpc * 1.25 {
+                plan.target_lod_depth
+            } else {
+                let falloff = (d1_dist / zoom_scale_kpc).log2().floor().max(0.0) as u8;
+                plan.target_lod_depth.saturating_sub(falloff).max(1)
+            };
+            if d1_desired >= 2 {
+                assert!(
+                    covered_by_fine(node.center_kpc),
+                    "visible non-empty leaf node_id={} depth={} center={:?} was dropped by LOD cut",
+                    node.id,
+                    node.depth,
+                    node.center_kpc
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn build_node_recursive_marks_subthreshold_contained_cell_with_dense_overlap_non_empty() {
+        // Construct a minimal snapshot on [-100, 100]^3 with:
+        // - Cell 0 at (20, 20, 20): sub-threshold density (nH = 1e-12, log10 = -12 <= empty_threshold -8.5)
+        // - Cell 1 at (-5, 20, 20): dense neighbor (nH = 1e-1, log10 = -1) with large h_kpc = 40
+        //   whose smoothing sphere overlaps the [+x, +y, +z] octant containing Cell 0.
+        // - Anchor corners at (-100, -100, -100) and (100, 100, 100) to fix domain bounds.
+        let mut snap = GasSnapshot::load_preset("demo-cgm", Some(4)).unwrap();
+        // Truncate/overwrite to 4 deterministic cells on [-100, 100]^3
+        snap.x_kpc = vec![20.0, -5.0, -100.0, 100.0];
+        snap.y_kpc = vec![20.0, 20.0, -100.0, 100.0];
+        snap.z_kpc = vec![20.0, 20.0, -100.0, 100.0];
+        snap.vx_kms = vec![0.0; 4];
+        snap.vy_kms = vec![0.0; 4];
+        snap.vz_kms = vec![0.0; 4];
+        snap.nh_cm3 = vec![1e-12, 1e-1, 1e-12, 1e-12];
+        snap.temp_k = vec![1e4; 4];
+        snap.metallicity_zsun = vec![0.1, 1.0, 0.1, 0.1];
+        snap.mass_msun = vec![1e2, 1e6, 1e2, 1e2];
+        snap.hsml_kpc = vec![5.0, 40.0, 2.0, 2.0];
+        snap.x_hi = vec![0.1; 4];
+        snap.meta.box_size_kpc = 200.0;
+        snap.meta.center_kpc = [0.0, 0.0, 0.0];
+
+        let cfg = AdaptiveSvoConfig {
+            field: VolumeField::NH,
+            max_depth: 2,
+            brick_size: 8,
+            ..Default::default()
+        };
+        let svo = AdaptiveSvo::build(&snap, cfg);
+
+        // Locate the leaf covering (20, 20, 20): it must NOT be classified as empty.
+        let leaf = svo
+            .nodes
+            .iter()
+            .find(|n| n.is_leaf && point_in_aabb([20.0, 20.0, 20.0], n.center_kpc, n.half_size_kpc))
+            .expect("leaf covering (20,20,20)");
+        assert!(
+            !leaf.empty,
+            "node with sub-threshold contained cell overlapped by dense neighbor must not be empty"
+        );
+
+        // Ray through (15, 20, z) inside the [+x, +y, +z] octant must match dense baseline
+        let ray = SightlineRay {
+            origin_kpc: [15.0, 20.0, -90.0],
+            direction: [0.0, 0.0, 1.0],
+        };
+        let kappa = 1e-21;
+        let svo_ray = svo.raymarch_svo(ray, kappa, 4);
+        let dense_ray = svo.raymarch_dense_baseline(ray, kappa, 0.5);
+        assert!(
+            svo_ray.optical_depth > 0.0,
+            "raymarch_svo must not skip overlapped non-empty octant"
+        );
+        assert!(
+            (svo_ray.optical_depth - dense_ray.optical_depth).abs()
+                <= 0.20 * dense_ray.optical_depth.max(1e-6),
+            "svo tau={} vs dense tau={}",
+            svo_ray.optical_depth,
+            dense_ray.optical_depth
+        );
+    }
+
+    #[test]
+    fn adaptive_svo_handles_nonzero_domain_center_kpc() {
+        let mut snap = GasSnapshot::generate_for_object(
+            "native-tng50-472",
+            Some("CGM"),
+            Some("TNG50-1"),
+            Some(200.0),
+            1200,
+        );
+        // Shift all coordinates to an uncentered [0, 200]^3 box (center = [100, 100, 100])
+        for i in 0..snap.len() {
+            snap.x_kpc[i] += 100.0;
+            snap.y_kpc[i] += 100.0;
+            snap.z_kpc[i] += 100.0;
+        }
+        snap.meta.center_kpc = [100.0, 100.0, 100.0];
+
+        let cfg = AdaptiveSvoConfig {
+            field: VolumeField::NH,
+            max_depth: 3,
+            brick_size: 8,
+            ..Default::default()
+        };
+        let svo = AdaptiveSvo::build(&snap, cfg);
+        for (axis, &center) in svo.domain_center_kpc.iter().enumerate() {
+            assert!(
+                (center - 100.0).abs() < 15.0,
+                "expected domain_center_kpc[{axis}] near 100, got {center}",
+            );
+        }
+        assert!(svo.nodes.iter().any(|n| n.is_leaf && !n.empty));
+        let ray = SightlineRay {
+            origin_kpc: [
+                svo.domain_center_kpc[0],
+                svo.domain_center_kpc[1],
+                svo.domain_center_kpc[2] - svo.domain_half_size_kpc * 1.2,
+            ],
+            direction: [0.0, 0.0, 1.0],
+        };
+        let res = svo.raymarch_svo(ray, 1e-21, 4);
+        assert!(res.optical_depth > 0.0);
     }
 }
