@@ -2067,7 +2067,7 @@ mod tests {
         let pinned_dir = root.join("hf/pinned_sub/nested");
         let pinned_future = pinned_dir.join("in_flight.bin");
         fs::create_dir_all(&pinned_dir).unwrap();
-        fs::write(&unpinned, &[1u8; 4096]).unwrap();
+        fs::write(&unpinned, [1u8; 4096]).unwrap();
 
         // Pin a not-yet-created path under `pinned_dir` (simulating an in-flight writer)
         let _pin = cache.pin_path(&pinned_future);
@@ -2103,7 +2103,7 @@ mod tests {
         let snap_file = root.join("snapcache/cd/entry.cgsbin");
         for p in [&hf_file, &derived_file, &snap_file] {
             fs::create_dir_all(p.parent().unwrap()).unwrap();
-            fs::write(p, &[7u8; 1024]).unwrap();
+            fs::write(p, [7u8; 1024]).unwrap();
         }
 
         let rep = cache.prune_now();
