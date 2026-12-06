@@ -15,7 +15,7 @@ use crate::{
     pyneb_toolkit_api::TOOLKIT_PROBE_MAX_STDOUT_BYTES,
     resolve_python_executable,
     security::{
-        allowed_data_roots, is_within_allowed_roots, sanitized_path_label,
+        allowed_data_roots, is_sensitive_home_path, is_within_allowed_roots, sanitized_path_label,
         validate_confined_local_path,
     },
     AppState,
@@ -1288,101 +1288,148 @@ pub async fn yt_workbench_status_handler(
     (StatusCode::OK, Json(status)).into_response()
 }
 
+/// Returns `true` if `canon` has a scientific dataset/table file extension or yt naming pattern
+/// permitted in `/api/yt-workbench/browse` listings (consistent with `browse_upstream_dir`).
+fn is_allowed_yt_browse_file(canon: &Path, name: &str) -> bool {
+    let lower_name = name.to_ascii_lowercase();
+    if lower_name.ends_with(".fits.gz")
+        || lower_name.ends_with(".fit.gz")
+        || lower_name.contains("_hdf5_plt_cnt_")
+        || lower_name.contains("_hdf5_chk_")
+        || (name.len() >= 4
+            && (name.starts_with("DD") || name.starts_with("RD"))
+            && name[2..].chars().all(|c| c.is_ascii_digit()))
+    {
+        return true;
+    }
+    canon
+        .extension()
+        .and_then(|s| s.to_str())
+        .is_some_and(|raw_ext| {
+            crate::upstream_runner::BROWSE_FILE_EXTENSIONS
+                .iter()
+                .any(|allowed| raw_ext.eq_ignore_ascii_case(allowed))
+        })
+}
+
 /// `GET /api/yt-workbench/browse`
 pub async fn yt_workbench_browse_handler(
     State(state): State<AppState>,
     Query(q): Query<BrowseQuery>,
 ) -> Response {
+    let (allowed, reason) = state.notebook.execution_policy();
+    if !allowed {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({ "error": reason, "code": "EXECUTION_DISABLED" })),
+        )
+            .into_response();
+    }
+
     let cache_root = state.cache.root().to_path_buf();
     let requested_path = q.path.clone();
 
-    let browse_result = tokio::task::spawn_blocking(move || -> Result<YtBrowseResponse, String> {
-        let roots = allowed_data_roots(Some(&cache_root), true);
-        let target_dir = match requested_path
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            Some(raw) => validate_confined_local_path(raw, &roots, true)?,
-            None => roots
-                .first()
-                .cloned()
-                .ok_or_else(|| "No allowed data roots configured".to_string())?,
-        };
+    let browse_result =
+        tokio::task::spawn_blocking(move || -> Result<YtBrowseResponse, (StatusCode, String)> {
+            let roots = allowed_data_roots(Some(&cache_root), true);
+            let target_dir = match requested_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                Some(raw) => validate_confined_local_path(raw, &roots, true)
+                    .map_err(|msg| (StatusCode::BAD_REQUEST, msg))?,
+                None => roots.first().cloned().ok_or_else(|| {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        "No allowed data roots configured".to_string(),
+                    )
+                })?,
+            };
 
-        if !target_dir.is_dir() {
-            let label = sanitized_path_label(&target_dir);
-            return Err(format!("'{label}' is not a directory"));
-        }
+            if is_sensitive_home_path(&target_dir) {
+                let label = sanitized_path_label(&target_dir);
+                return Err((
+                    StatusCode::FORBIDDEN,
+                    format!("Access denied: '{label}' is in a restricted sensitive location"),
+                ));
+            }
 
-        let mut entries = Vec::new();
-        if let Ok(rd) = std::fs::read_dir(&target_dir) {
-            for entry in rd.flatten().take(250) {
-                let p = entry.path();
-                let name = entry.file_name().to_string_lossy().into_owned();
-                if name.starts_with('.') {
-                    continue;
-                }
-                let sym_meta = match std::fs::symlink_metadata(&p) {
-                    Ok(m) => m,
-                    Err(_) => continue,
-                };
-                if sym_meta.file_type().is_symlink() {
-                    // Never traverse or expose symlinks escaping allowed data roots
-                    match std::fs::canonicalize(&p) {
-                        Ok(canon) if is_within_allowed_roots(&canon, &roots) => {}
-                        _ => continue,
+            if !target_dir.is_dir() {
+                let label = sanitized_path_label(&target_dir);
+                return Err((StatusCode::BAD_REQUEST, format!("'{label}' is not a directory")));
+            }
+
+            let mut entries = Vec::new();
+            if let Ok(rd) = std::fs::read_dir(&target_dir) {
+                for entry in rd.flatten() {
+                    if entries.len() >= 250 {
+                        break;
                     }
+                    let p = entry.path();
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    if name.starts_with('.') {
+                        continue;
+                    }
+                    // Resolve symlinks and enforce root confinement + sensitive-path exclusion on every entry
+                    let canon = match std::fs::canonicalize(&p) {
+                        Ok(c) if is_within_allowed_roots(&c, &roots) => c,
+                        _ => continue,
+                    };
+                    if is_sensitive_home_path(&canon) {
+                        continue;
+                    }
+                    let meta = match std::fs::metadata(&canon) {
+                        Ok(m) => m,
+                        Err(_) => continue,
+                    };
+                    let hint = detect_yt_dataset_hint_confined(&canon, Some(&roots));
+                    if meta.is_file()
+                        && hint.is_none()
+                        && !is_allowed_yt_browse_file(&canon, &name)
+                    {
+                        continue;
+                    }
+                    entries.push(YtBrowseEntry {
+                        name,
+                        path: canon.to_string_lossy().into_owned(),
+                        is_dir: meta.is_dir(),
+                        size_bytes: if meta.is_file() { meta.len() } else { 0 },
+                        yt_dataset_hint: hint,
+                    });
                 }
-                let meta = match std::fs::metadata(&p) {
-                    Ok(m) => m,
-                    Err(_) => continue,
-                };
-                let hint = detect_yt_dataset_hint_confined(&p, Some(&roots));
-                entries.push(YtBrowseEntry {
-                    name,
-                    path: p.to_string_lossy().into_owned(),
-                    is_dir: meta.is_dir(),
-                    size_bytes: if meta.is_file() { meta.len() } else { 0 },
-                    yt_dataset_hint: hint,
-                });
             }
-        }
-        entries.sort_by(|a, b| {
-            b.yt_dataset_hint
-                .is_some()
-                .cmp(&a.yt_dataset_hint.is_some())
-                .then_with(|| b.is_dir.cmp(&a.is_dir))
-                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
-        });
+            entries.sort_by(|a, b| {
+                b.yt_dataset_hint
+                    .is_some()
+                    .cmp(&a.yt_dataset_hint.is_some())
+                    .then_with(|| b.is_dir.cmp(&a.is_dir))
+                    .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+            });
 
-        let parent_path = target_dir.parent().and_then(|parent| {
-            if roots.iter().any(|r| parent.starts_with(r)) {
-                Some(parent.to_string_lossy().into_owned())
-            } else {
-                None
-            }
-        });
+            let parent_path = target_dir
+                .parent()
+                .and_then(|parent| std::fs::canonicalize(parent).ok())
+                .filter(|parent| {
+                    is_within_allowed_roots(parent, &roots) && !is_sensitive_home_path(parent)
+                })
+                .map(|parent| parent.to_string_lossy().into_owned());
 
-        Ok(YtBrowseResponse {
-            current_path: target_dir.to_string_lossy().into_owned(),
-            parent_path,
-            roots: roots
-                .iter()
-                .map(|r| r.to_string_lossy().into_owned())
-                .collect(),
-            entries,
+            Ok(YtBrowseResponse {
+                current_path: target_dir.to_string_lossy().into_owned(),
+                parent_path,
+                roots: roots
+                    .iter()
+                    .map(|r| r.to_string_lossy().into_owned())
+                    .collect(),
+                entries,
+            })
         })
-    })
-    .await;
+        .await;
 
     match browse_result {
         Ok(Ok(resp)) => (StatusCode::OK, Json(resp)).into_response(),
-        Ok(Err(msg)) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": msg })),
-        )
-            .into_response(),
+        Ok(Err((status, msg))) => (status, Json(serde_json::json!({ "error": msg }))).into_response(),
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": format!("Directory browse task failed: {e}") })),
@@ -1453,6 +1500,16 @@ pub async fn yt_workbench_load_handler(
                 .into_response();
         }
     };
+    if is_sensitive_home_path(&canonical) {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "Access denied: path is in a restricted sensitive location",
+                "code": "PATH_CONFINEMENT"
+            })),
+        )
+            .into_response();
+    }
 
     let allowed_root_strs: Vec<String> = roots
         .iter()
@@ -1507,6 +1564,16 @@ pub async fn yt_workbench_execute_handler(
     if let Some(raw_path) = req.path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         match validate_confined_local_path(raw_path, &roots, true) {
             Ok(p) => {
+                if is_sensitive_home_path(&p) {
+                    return (
+                        StatusCode::FORBIDDEN,
+                        Json(serde_json::json!({
+                            "error": "Access denied: path is in a restricted sensitive location",
+                            "code": "PATH_CONFINEMENT"
+                        })),
+                    )
+                        .into_response();
+                }
                 req.path = Some(p.to_string_lossy().into_owned());
             }
             Err(msg) => {
@@ -1884,6 +1951,54 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&allowed);
         let _ = std::fs::remove_dir_all(&outside);
+    }
+
+    #[tokio::test]
+    async fn browse_filters_non_scientific_files_and_keeps_datasets_and_dirs() {
+        let (tmp, state) = make_temp_state();
+        std::fs::create_dir_all(tmp.join("subdir")).unwrap();
+        std::fs::write(tmp.join("snapshot_001.hdf5"), b"fake-hdf5").unwrap();
+        std::fs::write(tmp.join("sedov_hdf5_plt_cnt_0001"), b"fake-flash").unwrap();
+        std::fs::write(tmp.join("DD0001"), b"fake-enzo").unwrap();
+        std::fs::write(tmp.join("spectrum.fits.gz"), b"fake-fits").unwrap();
+        std::fs::write(tmp.join("secrets.pem"), b"PRIVATE KEY").unwrap();
+        std::fs::write(tmp.join("id_rsa"), b"SSH KEY").unwrap();
+        std::fs::write(tmp.join("notes.pdf"), b"%PDF").unwrap();
+
+        let app = build_router(state);
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/yt-workbench/browse?path={}", tmp.display()))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let names: Vec<&str> = body["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|e| e["name"].as_str())
+            .collect();
+
+        assert!(names.contains(&"subdir"), "directories must be listed: {names:?}");
+        assert!(names.contains(&"snapshot_001.hdf5"), "HDF5 must be listed: {names:?}");
+        assert!(
+            names.contains(&"sedov_hdf5_plt_cnt_0001"),
+            "FLASH dataset must be listed: {names:?}"
+        );
+        assert!(names.contains(&"DD0001"), "Enzo entrypoint must be listed: {names:?}");
+        assert!(names.contains(&"spectrum.fits.gz"), "FITS.gz must be listed: {names:?}");
+        assert!(!names.contains(&"secrets.pem"), "non-scientific .pem must be filtered: {names:?}");
+        assert!(!names.contains(&"id_rsa"), "extensionless non-dataset file must be filtered: {names:?}");
+        assert!(!names.contains(&"notes.pdf"), "non-scientific .pdf must be filtered: {names:?}");
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

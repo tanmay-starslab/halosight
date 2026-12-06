@@ -60,6 +60,7 @@ pub const UPSTREAM_EXEC_BACKENDS: &[&str] = &[
     "colossus",
     "halox",
     "halotools",
+    "halomod",
     "pyigm",
     "camb-class",
     "cigale",
@@ -131,6 +132,7 @@ pub const KNOWN_BACKEND_IDS: &[&str] = &[
     "colossus",
     "camb-class",
     "halotools",
+    "halomod",
     "rebound",
     "smart",
     "thor",
@@ -649,7 +651,14 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
                     | "rascas"
                     | "thor"
             );
+            let binary_name = if is_binary { Some((*id).to_string()) } else { None };
+            let resolved_pip = if *id == "cloudy" { String::new() } else { pip_package.clone() };
             let (install_cmd, upgrade_cmd, mamba_cmd) = match *id {
+                "cloudy" => (
+                    "mamba install -c conda-forge cloudy".to_string(),
+                    "mamba update -c conda-forge cloudy".to_string(),
+                    "mamba install -c conda-forge cloudy".to_string(),
+                ),
                 "rockstar" => (
                     "mamba install -c conda-forge rockstar".to_string(),
                     "mamba update -c conda-forge rockstar".to_string(),
@@ -683,6 +692,11 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
                     format!("pip install --upgrade {pip_package}"),
                     format!("mamba install -c conda-forge {pip_package}"),
                 ),
+                "halotools" | "halomod" => (
+                    "pip install halotools halomod".to_string(),
+                    "pip install --upgrade halotools halomod".to_string(),
+                    format!("mamba install -c conda-forge {pip_package}"),
+                ),
                 "thor" => (
                     "No pip package: build THOR from source (https://github.com/cbyrohl/thor)"
                         .to_string(),
@@ -713,6 +727,7 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
                     "yt" | "trident" => "trident-yt".to_string(),
                     "gala" | "galpy" => "galpy-gala".to_string(),
                     "emcee" | "dynesty" => "emcee-dynesty".to_string(),
+                    "halomod" => "halotools".to_string(),
                     "ytree" => "rockstar".to_string(),
                     "radmc3d" => "skirt".to_string(),
                     "astropy" | "scipy" => "core".to_string(),
@@ -726,8 +741,8 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
                     "python".to_string()
                 },
                 import_name,
-                pip_package: pip_package.clone(),
-                binary_name: if is_binary { Some((*id).to_string()) } else { None },
+                pip_package: resolved_pip,
+                binary_name,
                 binary_path: None,
                 installed: false,
                 version: None,

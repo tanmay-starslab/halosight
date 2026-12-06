@@ -138,11 +138,10 @@ describe('Wave 48E Toolkit Modals — Race Guards, Leak Cleanup, and WCAG 2.2 A1
       assert.ok(src.includes('Escape'), `${file} is missing Escape key dismissal (WCAG 2.1.1)`);
     }
 
-    // All 8 newly-wired Escape modals detach their keydown listener cleanly
+    // All newly-wired Escape modals detach their keydown listener cleanly (or delegate to ModalFocusTrap onEscape)
     const newlyWiredEscapeModals = [
       'BagpipesToolkitModal.ts',
       'CigaleToolkitModal.ts',
-      'HalotoolsToolkitModal.ts',
       'MesaToolkitModal.ts',
       'PpxfToolkitModal.ts',
       'ProspectorToolkitModal.ts',
@@ -162,6 +161,8 @@ describe('Wave 48E Toolkit Modals — Race Guards, Leak Cleanup, and WCAG 2.2 A1
         `${file} must detach handleKeyDown on close/destroy`,
       );
     }
+    const htSrc = readComponent('HalotoolsToolkitModal.ts');
+    assert.match(htSrc, /new ModalFocusTrap\(this\.el,\s*\{[\s\S]*?onEscape:/);
   });
 
   it('Finding #8: TimeSeriesStudioModal and all 26 toolkit modals synchronize aria-hidden and save/restore focus (WCAG 2.4.3 / 4.1.2)', () => {

@@ -2453,6 +2453,7 @@ fn allowed_toolkit_payload_keys(slug: &str) -> Option<&'static [&'static str]> {
             "agn_alpha_ox",
             "constant_temperature_log",
             "t_grid_points",
+            "prefer_upstream",
         ]),
         "colossus" => Some(&[
             "cosmology_name",

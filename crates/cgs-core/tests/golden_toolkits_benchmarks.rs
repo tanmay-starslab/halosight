@@ -1710,11 +1710,80 @@ fn toolkit_26_athena_sod_shock_tube_parity_and_sedov_scaling() {
 }
 
 // ============================================================================
-// 27. ENZO / GRACKLE — 9-Species Conservation, Jeans Scaling & AMR Resolution
+// ============================================================================
+// 27. HALOTOOLS / HALOMOD — Zheng+07 HOD, 1h+2h P_gg(k) & w_p(r_p) Scaling
 // ============================================================================
 
 #[test]
-fn toolkit_27_enzo_grackle_presets_conservation_cooling_and_amr() {
+fn toolkit_27_halotools_presets_hod_clustering_and_scaling() {
+    use cgs_core::halotools_toolkit::{
+        halotools_preset_request, run_halotools_toolkit, HaloModelFamily, HodSurveyPreset,
+    };
+
+    for preset in HodSurveyPreset::ALL {
+        let req = halotools_preset_request(preset);
+        let res = run_halotools_toolkit(&req)
+            .unwrap_or_else(|e| panic!("halotools preset '{preset:?}' failed: {e}"));
+
+        assert_finite("n_gal_h3_mpc3", res.summary.n_gal_h3_mpc3);
+        assert_finite("b_gal", res.summary.b_gal);
+        assert_finite("f_sat", res.summary.f_sat);
+        assert_finite("r0_mpc_h", res.summary.r0_mpc_h);
+        assert_finite("k_cross_h_mpc", res.summary.k_cross_h_mpc);
+        assert!(res.summary.n_gal_h3_mpc3 > 0.0);
+        assert!((0.0..=1.0).contains(&res.summary.f_sat));
+        assert!(res.summary.b_gal > 0.5);
+        assert_rel_close(
+            "halotools n_cen + n_sat == n_gal",
+            res.summary.n_cen_h3_mpc3 + res.summary.n_sat_h3_mpc3,
+            res.summary.n_gal_h3_mpc3,
+            1e-9,
+        );
+        assert!(!res.hod_curve.is_empty());
+        assert!(!res.power_spectrum.is_empty());
+        assert!(!res.projected_corr.is_empty());
+        assert!(res.run_halotools_py.contains("TracerHaloModel"));
+        assert!(res.bibtex.contains("Hearin2017Halotools"));
+    }
+
+    // Higher sigma_8 increases linear growth / power amplitude & reduces halo rarity bias at fixed M_min
+    let mut req_lo = halotools_preset_request(HodSurveyPreset::BossCmass);
+    req_lo.sigma_8 = 0.72;
+    let mut req_hi = req_lo.clone();
+    req_hi.sigma_8 = 0.90;
+    let r_lo = run_halotools_toolkit(&req_lo).expect("halotools low sigma8");
+    let r_hi = run_halotools_toolkit(&req_hi).expect("halotools high sigma8");
+    assert!(r_hi.power_spectrum[0].p_lin > r_lo.power_spectrum[0].p_lin);
+
+    // Higher sat_conc_ratio concentrates satellites, boosting 1-halo P_gg(k) at high k (k ~ 10 h/Mpc)
+    let mut req_c_lo = halotools_preset_request(HodSurveyPreset::SdssMr21);
+    req_c_lo.sat_conc_ratio = 0.5;
+    let mut req_c_hi = req_c_lo.clone();
+    req_c_hi.sat_conc_ratio = 2.0;
+    let r_c_lo = run_halotools_toolkit(&req_c_lo).expect("halotools low sat_conc_ratio");
+    let r_c_hi = run_halotools_toolkit(&req_c_hi).expect("halotools high sat_conc_ratio");
+    let p1h_lo = r_c_lo.power_spectrum.iter().rev().nth(8).unwrap().p_1h;
+    let p1h_hi = r_c_hi.power_spectrum.iter().rev().nth(8).unwrap().p_1h;
+    assert!(
+        p1h_hi > p1h_lo,
+        "Higher sat_conc_ratio must raise small-scale 1-halo P(k): lo={p1h_lo}, hi={p1h_hi}"
+    );
+
+    // ShethTormen variant succeeds with valid finite curves
+    let mut req_st = halotools_preset_request(HodSurveyPreset::DesiElg);
+    req_st.halo_model = HaloModelFamily::ShethTormen;
+    req_st.modulate_with_cen = false;
+    let r_st = run_halotools_toolkit(&req_st).expect("halotools ShethTormen");
+    assert!(r_st.run_halotools_py.contains("hmf_model=\"SMT\""));
+    assert!(r_st.run_halotools_py.contains("MODULATE_WITH_CEN = False"));
+}
+
+// ============================================================================
+// 28. ENZO / GRACKLE — 9-Species Conservation, Jeans Scaling & AMR Resolution
+// ============================================================================
+
+#[test]
+fn toolkit_28_enzo_grackle_presets_conservation_cooling_and_amr() {
     use cgs_core::enzo_grackle_toolkit::{
         jeans_mass_and_length, run_enzo_grackle_toolkit, solve_primordial_9species,
         EnzoGracklePreset,

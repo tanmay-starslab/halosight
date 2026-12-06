@@ -37,6 +37,7 @@ class BackendSpec:
     kind: str = "python"  # "python" | "binary"
     binary_names: tuple[str, ...] = ()
     env_var: str | None = None
+    env_vars: tuple[str, ...] = ()
     dist_names: tuple[str, ...] = ()
     alt_import_names: tuple[str, ...] = ()
     allow_python_fallback: bool = False
@@ -137,6 +138,7 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         mamba_cmd="mamba install -c conda-forge cloudy",
         kind="binary",
         binary_names=("cloudy", "cloudy.exe"),
+        env_vars=("CLOUDY_EXE",),
         min_version="23.01",
         supported_extensions=(".dat", ".csv", ".txt"),
     ),
@@ -580,10 +582,23 @@ BACKEND_CATALOG: tuple[BackendSpec, ...] = (
         category="Cosmology & Exoplanets",
         import_name="halotools",
         pip_package="halotools",
-        install_cmd="pip install halotools",
-        upgrade_cmd="pip install --upgrade halotools",
-        mamba_cmd="mamba install -c conda-forge halotools",
+        install_cmd="pip install halotools halomod",
+        upgrade_cmd="pip install --upgrade halotools halomod",
+        mamba_cmd="mamba install -c conda-forge halotools halomod",
         min_version="0.8.0",
+        supported_extensions=(".hdf5", ".h5", ".dat", ".csv"),
+    ),
+    BackendSpec(
+        id="halomod",
+        toolkit_id="halotools",
+        name="halomod",
+        category="Cosmology & Exoplanets",
+        import_name="halomod",
+        pip_package="halomod",
+        install_cmd="pip install halotools halomod",
+        upgrade_cmd="pip install --upgrade halotools halomod",
+        mamba_cmd="mamba install -c conda-forge halomod",
+        min_version="2.0.0",
         supported_extensions=(".hdf5", ".h5", ".dat", ".csv"),
     ),
     BackendSpec(
@@ -880,14 +895,16 @@ def probe_spec(spec: BackendSpec) -> dict[str, Any]:
     binary_path: str | None = None
 
     if spec.kind == "binary":
-        if spec.env_var:
-            override = os.environ.get(spec.env_var, "").strip()
-            if override:
-                resolved = override if os.path.isfile(override) else shutil.which(override)
+        env_candidates = tuple(v for v in ((spec.env_var,) if spec.env_var else ()) + spec.env_vars if v)
+        for env_var in env_candidates:
+            env_val = os.environ.get(env_var, "").strip()
+            if env_val:
+                resolved = env_val if os.path.isfile(env_val) else shutil.which(env_val)
                 if resolved:
                     installed = True
                     binary_path = resolved
                     version = _probe_binary_version(resolved) or "installed"
+                    break
         if not installed:
             for bin_name in spec.binary_names or (spec.id,):
                 found = shutil.which(bin_name)
