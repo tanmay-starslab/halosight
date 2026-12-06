@@ -231,6 +231,19 @@ for n in ast.walk(tree):
                         assigned.add(elt.id)
 for req in ("wave_a", "flux", "err", "continuum"):
     assert req in assigned, f"missing top-level assignment for {req}"
+# Provide minimal numpy fallback when running in a bare Node CI container without numpy
+try:
+    import numpy  # noqa: F401
+except ImportError:
+    np_stub = types.ModuleType("numpy")
+    class _Arr(list):
+        @property
+        def size(self): return len(self)
+        def copy(self): return _Arr(self)
+        def __truediv__(self, other): return _Arr([a / b for a, b in zip(self, other)])
+    np_stub.array = lambda xs, dtype=None: _Arr(xs)
+    np_stub.maximum = lambda xs, v: _Arr([max(x, v) for x in xs])
+    sys.modules["numpy"] = np_stub
 # Execute with a stub VoigtFit module to verify zero NameError
 stub = types.ModuleType("VoigtFit")
 class _DS:
