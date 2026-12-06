@@ -2178,6 +2178,8 @@ fn format_py_float_array(vals: &[f64], decimals: usize) -> String {
     out
 }
 
+type VoigtComponentParams = (f64, f64, f64, f64);
+
 /// Synthesize a unified wavelength interval containing two or more overlapping transitions
 /// so overlapping slices (e.g. S II 1259 + Si II 1260 in `dla_metal_rich`) share a single
 /// smooth, physically blended wavelength grid without sawtooth interleaving.
@@ -2185,12 +2187,13 @@ fn synthesize_unified_wavelength_interval(
     w_lo: f64,
     w_hi: f64,
     transitions: &[&AtomicTransition],
-    z_abs: f64,
-    resolving_power: f64,
-    snr: f64,
-    seed: u64,
+    req: &LinetoolsToolkitRequest,
     components: &[SyntheticAbsComponent],
 ) -> Vec<(f64, f64, f64)> {
+    let z_abs = req.z_abs;
+    let resolving_power = req.resolving_power;
+    let snr = req.snr;
+    let seed = req.seed;
     let w_mid = 0.5 * (w_lo + w_hi);
     let fwhm_kms = C_KMS / resolving_power;
     let sigma_lsf_kms = fwhm_kms / 2.354_820_045;
@@ -2205,7 +2208,7 @@ fn synthesize_unified_wavelength_interval(
     let n_padded = n_pix + 2 * half_kernel;
 
     // Precompute active Voigt components per overlapping transition
-    let mut line_comps: Vec<(&AtomicTransition, Vec<(f64, f64, f64, f64)>)> =
+    let mut line_comps: Vec<(&AtomicTransition, Vec<VoigtComponentParams>)> =
         Vec::with_capacity(transitions.len());
     for &t in transitions {
         let lambda_cm = t.lambda_rest_a * 1e-8;
@@ -2389,10 +2392,7 @@ pub fn generate_linetools_python_script(
                     lo,
                     hi,
                     &trans_refs,
-                    req.z_abs,
-                    req.resolving_power,
-                    req.snr,
-                    req.seed,
+                    req,
                     &components,
                 );
                 for (w, f, e) in unified {

@@ -779,7 +779,6 @@ def _synthesize_linetools_preset_spectrum(
 
 def _run_linetools(params: dict[str, Any], file_path: str | None) -> dict[str, Any]:
     import astropy.units as u  # type: ignore
-    import numpy as np  # type: ignore
     from linetools.lists.linelist import LineList  # type: ignore
     from linetools.spectra.xspectrum1d import XSpectrum1D  # type: ignore
     from linetools.spectralline import AbsLine  # type: ignore
