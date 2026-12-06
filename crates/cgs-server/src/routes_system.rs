@@ -722,10 +722,26 @@ pub fn clear_cache_dir_safely(cache_root: &std::path::Path) -> CacheClearRespons
 
 pub(crate) async fn cache_clear_handler(State(state): State<AppState>) -> Json<CacheClearResponse> {
     let cache = std::sync::Arc::clone(&state.cache);
-    let (cleared_files, freed_bytes) =
-        tokio::task::spawn_blocking(move || cache.clear_unpinned())
-            .await
+    let derived_cache = std::sync::Arc::clone(&state.derived_cache);
+    let snap_cache = state.snap_cache.clone();
+    let (cleared_files, freed_bytes) = tokio::task::spawn_blocking(move || {
+        let (own_files, own_bytes) = cache.clear_unpinned_owned();
+        let (der_files, der_bytes) = derived_cache.clear_with_stats().unwrap_or((0, 0));
+        let (snap_files, snap_bytes) = snap_cache
+            .as_ref()
+            .and_then(|sc| sc.clear_with_stats().ok())
             .unwrap_or((0, 0));
+        (
+            own_files
+                .saturating_add(der_files)
+                .saturating_add(snap_files),
+            own_bytes
+                .saturating_add(der_bytes)
+                .saturating_add(snap_bytes),
+        )
+    })
+    .await
+    .unwrap_or((0, 0));
     state.invalidate_stats_cache();
     if let Ok(mut guard) = state.telemetry_cache.write() {
         *guard = None;
@@ -767,10 +783,57 @@ pub(crate) async fn cache_quota_handler(
     let quota_mb = req.quota_mb.clamp(256, 4096);
     let max_bytes = quota_mb.saturating_mul(1024 * 1024);
     let cache = std::sync::Arc::clone(&state.cache);
-    let (evicted_files, freed_bytes, remaining_bytes) =
-        tokio::task::spawn_blocking(move || cache.enforce_quota(max_bytes))
-            .await
-            .unwrap_or((0, 0, 0));
+    let derived_cache = std::sync::Arc::clone(&state.derived_cache);
+    let snap_cache = state.snap_cache.clone();
+    let (evicted_files, freed_bytes, remaining_bytes) = tokio::task::spawn_blocking(move || {
+        cache.set_max_bytes(max_bytes);
+        let (_, _, owned_bytes) = cache.enforce_quota_owned(u64::MAX);
+        let derived_bytes = derived_cache.stats().total_bytes;
+        let snap_bytes = snap_cache
+            .as_ref()
+            .map_or(0, |sc| sc.stats().total_bytes);
+
+        let total_before = owned_bytes
+            .saturating_add(derived_bytes)
+            .saturating_add(snap_bytes);
+        if total_before <= max_bytes {
+            return (0, 0, total_before);
+        }
+
+        // Coordinated global quota eviction: evict snap_cache first (through DerivedDiskCache so
+        // lru_lock and eviction counters stay consistent), then derived_cache, then DiskCache
+        // owned subdirs.
+        let (e_snap, f_snap, rem_snap) = if let Some(ref sc) = snap_cache {
+            let snap_target = max_bytes.saturating_sub(owned_bytes.saturating_add(derived_bytes));
+            sc.prune_to_bytes(snap_target)
+        } else {
+            (0, 0, 0)
+        };
+
+        let (e_der, f_der, rem_der) =
+            if owned_bytes.saturating_add(derived_bytes).saturating_add(rem_snap) > max_bytes {
+                let der_target = max_bytes.saturating_sub(owned_bytes.saturating_add(rem_snap));
+                derived_cache.prune_to_bytes(der_target)
+            } else {
+                (0, 0, derived_bytes)
+            };
+
+        let (e_own, f_own, rem_own) =
+            if owned_bytes.saturating_add(rem_der).saturating_add(rem_snap) > max_bytes {
+                let own_target = max_bytes.saturating_sub(rem_der.saturating_add(rem_snap));
+                cache.enforce_quota_owned(own_target)
+            } else {
+                (0, 0, owned_bytes)
+            };
+
+        (
+            e_snap.saturating_add(e_der).saturating_add(e_own),
+            f_snap.saturating_add(f_der).saturating_add(f_own),
+            rem_snap.saturating_add(rem_der).saturating_add(rem_own),
+        )
+    })
+    .await
+    .unwrap_or((0, 0, 0));
     if evicted_files > 0 {
         state.invalidate_stats_cache();
         if let Ok(mut guard) = state.telemetry_cache.write() {

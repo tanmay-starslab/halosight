@@ -123,6 +123,119 @@ class TestPackagingArtifacts(unittest.TestCase):
         # The desktop ships the archive inside the bundled toolkits/ folder.
         self.assertIn('scripts/fetch_uv.sh --archive "${{ matrix.arch }}" toolkits/envs', release)
 
+    def test_fetch_uv_sh_cli_paths_and_checksum_verification(self) -> None:
+        import hashlib
+        import io
+        import tarfile
+        import tempfile
+
+        script_src = ROOT / "scripts" / "fetch_uv.sh"
+        with tempfile.TemporaryDirectory() as td:
+            tmp = Path(td)
+            (tmp / "scripts").mkdir()
+            (tmp / "toolkits" / "envs").mkdir(parents=True)
+            (tmp / "bin").mkdir()
+            script = tmp / "scripts" / "fetch_uv.sh"
+            shutil.copy2(script_src, script)
+
+            # Build a fake uv-x86_64-unknown-linux-musl.tar.gz payload
+            tar_bytes_io = io.BytesIO()
+            with tarfile.open(fileobj=tar_bytes_io, mode="w:gz") as tf:
+                payload = b"#!/usr/bin/env sh\necho uv 0.99.0\n"
+                info = tarfile.TarInfo("uv-x86_64-unknown-linux-musl/uv")
+                info.size = len(payload)
+                info.mode = 0o755
+                tf.addfile(info, io.BytesIO(payload))
+            tar_bytes = tar_bytes_io.getvalue()
+            good_sha = hashlib.sha256(tar_bytes).hexdigest()
+            src_tar = tmp / "good.tar.gz"
+            src_tar.write_bytes(tar_bytes)
+
+            pins = tmp / "toolkits" / "envs" / "uv-pins.txt"
+            pins.write_text(f"0.99.0\n{good_sha}  uv-x86_64-unknown-linux-musl.tar.gz\n", encoding="utf-8")
+
+            curl_log = tmp / "curl.log"
+            fake_curl = tmp / "bin" / "curl"
+            fake_curl.write_text(
+                "#!/usr/bin/env bash\n"
+                'out=""\n'
+                'url=""\n'
+                'while [ "$#" -gt 0 ]; do\n'
+                '  case "$1" in\n'
+                '    -o) out="$2"; shift 2 ;;\n'
+                '    http*) url="$1"; shift ;;\n'
+                '    *) shift ;;\n'
+                '  esac\n'
+                'done\n'
+                'echo "$url" >> "$FAKE_CURL_LOG"\n'
+                'cp "$FAKE_CURL_PAYLOAD" "$out"\n',
+                encoding="utf-8",
+            )
+            fake_curl.chmod(0o755)
+
+            env = os.environ.copy()
+            env["PATH"] = f"{tmp / 'bin'}:{env['PATH']}"
+            env["FAKE_CURL_LOG"] = str(curl_log)
+            env["FAKE_CURL_PAYLOAD"] = str(src_tar)
+
+            # 1. Valid --archive with -linux-gnu mapped to -linux-musl
+            arch_dest = tmp / "arch_dest"
+            r_arch = subprocess.run(
+                [str(script), "--archive", "x86_64-unknown-linux-gnu", str(arch_dest)],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_arch.returncode, 0, r_arch.stderr)
+            self.assertTrue((arch_dest / "uv-x86_64-unknown-linux-musl.tar.gz").is_file())
+            self.assertIn("uv-x86_64-unknown-linux-musl.tar.gz", curl_log.read_text(encoding="utf-8"))
+
+            # 2. Valid --install extracts executable uv binary
+            inst_dest = tmp / "inst_dest"
+            r_inst = subprocess.run(
+                [str(script), "--install", "x86_64-unknown-linux-gnu", str(inst_dest)],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_inst.returncode, 0, r_inst.stderr)
+            self.assertTrue(os.access(inst_dest / "uv", os.X_OK))
+
+            # 3. Unknown mode fails with exit code 2
+            r_mode = subprocess.run(
+                [str(script), "--bogus", "x86_64-unknown-linux-gnu", str(inst_dest)],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_mode.returncode, 2)
+
+            # 4. Unpinned target fails with exit code 2
+            r_unpinned = subprocess.run(
+                [str(script), "--archive", "riscv64-unknown-linux-gnu", str(arch_dest)],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(r_unpinned.returncode, 2)
+
+            # 5. SHA-256 mismatch fails non-zero
+            bad_tar = tmp / "bad.tar.gz"
+            bad_tar.write_bytes(b"corrupted-payload")
+            env["FAKE_CURL_PAYLOAD"] = str(bad_tar)
+            r_bad_sha = subprocess.run(
+                [str(script), "--archive", "x86_64-unknown-linux-gnu", str(tmp / "bad_dest")],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(r_bad_sha.returncode, 0)
+
     def test_halosight_hpc_launcher_executable_help_and_dry_run(self) -> None:
         script = ROOT / "scripts" / "halosight-hpc"
         self.assertTrue(script.is_file(), "Missing scripts/halosight-hpc")
