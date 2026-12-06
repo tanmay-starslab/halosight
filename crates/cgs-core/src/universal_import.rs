@@ -127,7 +127,7 @@ impl DatasetFormat {
 
     pub fn sim_format(self) -> SimFormat {
         match self {
-            Self::SwiftHdf5 => SimFormat::Eagle,
+            Self::SwiftHdf5 => SimFormat::Swift,
             Self::Gadget4Arepo => SimFormat::Gadget4,
             Self::RamsesAmr => SimFormat::Ramses,
             Self::EnzoAmr => SimFormat::Enzo,
@@ -2846,6 +2846,36 @@ pub fn parse_gadget_swift_json(
     let cobj = val.get("Cosmology").unwrap_or(hdr);
     let has_cosmo_group = val.get("Cosmology").is_some_and(|v| v.is_object());
     // Units live in SWIFT `Units`, the Header, or (GADGET-4) the `Parameters` group.
+    let json_scalar_f64 = |v: &serde_json::Value| -> Option<f64> {
+        v.as_f64()
+            .filter(|x| x.is_finite())
+            .or_else(|| {
+                v.as_array()
+                    .and_then(|arr| arr.first())
+                    .and_then(|x| x.as_f64())
+                    .filter(|x| x.is_finite())
+            })
+    };
+    let json_box_f64 = |v: &serde_json::Value| -> Option<f64> {
+        v.as_f64().filter(|x| x.is_finite()).or_else(|| {
+            let arr = v.as_array()?;
+            if arr.len() == 1 {
+                arr[0].as_f64().filter(|x| x.is_finite())
+            } else if arr.len() == 3 {
+                let mut max_v = 0.0_f64;
+                for elem in arr {
+                    let x = elem.as_f64()?;
+                    if !x.is_finite() || x <= 0.0 {
+                        return None;
+                    }
+                    max_v = max_v.max(x);
+                }
+                (max_v > 0.0).then_some(max_v)
+            } else {
+                None
+            }
+        })
+    };
     let parse_positive_unit = |keys: &[&str]| -> Result<Option<f64>, UniversalImportError> {
         for g in ["Units", "Header", "Parameters"] {
             let Some(obj) = val.get(g).and_then(|v| v.as_object()) else {
@@ -2853,7 +2883,7 @@ pub fn parse_gadget_swift_json(
             };
             for k in keys {
                 if let Some(raw_v) = obj.get(*k) {
-                    let parsed = raw_v.as_f64().filter(|x| x.is_finite() && *x > 0.0);
+                    let parsed = json_scalar_f64(raw_v).filter(|x| *x > 0.0);
                     return match parsed {
                         Some(v) => Ok(Some(v)),
                         None => Err(UniversalImportError::InvalidFormat(format!(
@@ -2866,7 +2896,8 @@ pub fn parse_gadget_swift_json(
         Ok(None)
     };
     let flag_attr = |v: &serde_json::Value| -> Option<bool> {
-        v.as_bool().or_else(|| v.as_f64().map(|x| x != 0.0))
+        v.as_bool()
+            .or_else(|| json_scalar_f64(v).map(|x| x != 0.0))
     };
 
     if let Some(ul) = parse_positive_unit(&["UnitLength_in_cm", "Unit length in cgs (U_L)"])? {
@@ -2875,9 +2906,12 @@ pub fn parse_gadget_swift_json(
     if let Some(um) = parse_positive_unit(&["UnitMass_in_g", "Unit mass in cgs (U_M)"])? {
         units.unit_mass_g = um;
     }
+    if let Some(ut) = parse_positive_unit(&["Unit time in cgs (U_t)"])? {
+        units.unit_time_s = Some(ut);
+    }
     if let Some(uv) = parse_positive_unit(&["UnitVelocity_in_cm_per_s", "Unit velocity in cgs (U_V)"])? {
         units.unit_velocity_cms = uv;
-    } else if let Some(ut) = parse_positive_unit(&["Unit time in cgs (U_t)"])? {
+    } else if let Some(ut) = units.unit_time_s {
         // SWIFT writes no velocity unit: U_V = U_L / U_t.
         units.unit_velocity_cms = units.unit_length_cm / ut;
     }
@@ -2911,7 +2945,7 @@ pub fn parse_gadget_swift_json(
         .or_else(|| cobj.get("h"))
         .or_else(|| hdr.get("HubbleParam"))
         .or_else(|| params.get("HubbleParam"))
-        .and_then(|v| v.as_f64());
+        .and_then(json_scalar_f64);
     if let Some(h) = header_h {
         units.hubble_h = h;
     }
@@ -2919,7 +2953,7 @@ pub fn parse_gadget_swift_json(
     let explicit_redshift = cobj
         .get("Redshift")
         .or_else(|| hdr.get("Redshift"))
-        .and_then(|v| v.as_f64());
+        .and_then(json_scalar_f64);
 
     let comoving_flag = hdr
         .get("ComovingIntegrationOn")
@@ -2933,12 +2967,12 @@ pub fn parse_gadget_swift_json(
         .get("Omega0")
         .or_else(|| params.get("Omega0"))
         .or_else(|| cobj.get("Omega_m"))
-        .and_then(|v| v.as_f64());
+        .and_then(json_scalar_f64);
     let header_omega_l = hdr
         .get("OmegaLambda")
         .or_else(|| params.get("OmegaLambda"))
         .or_else(|| cobj.get("Omega_lambda"))
-        .and_then(|v| v.as_f64());
+        .and_then(json_scalar_f64);
 
     let mut notes = Vec::new();
     let comoving = if let Some(flag) = comoving_flag {
@@ -2971,7 +3005,7 @@ pub fn parse_gadget_swift_json(
         let hydro = val.get("HydroScheme").and_then(|v| v.as_object());
         let explicit_gamma = hydro
             .and_then(|hs| hs.get("Kernel gamma"))
-            .and_then(|v| v.as_f64())
+            .and_then(json_scalar_f64)
             .filter(|g| g.is_finite() && *g > 1.0);
         let named_gamma = hydro
             .and_then(|hs| hs.get("Kernel function"))
@@ -3001,7 +3035,7 @@ pub fn parse_gadget_swift_json(
             .or_else(|| hdr.get("Scale-factor"))
             .or_else(|| hdr.get("ScaleFactor"))
             .or_else(|| hdr.get("Time"))
-            .and_then(|v| v.as_f64())
+            .and_then(json_scalar_f64)
             .filter(|a| a.is_finite() && *a > 0.0)
         {
             units.scale_factor_a = a;
@@ -3099,6 +3133,8 @@ pub fn parse_gadget_swift_json(
                 BFieldUnit::CodeUnit => "code_bfield",
             };
             column_units.insert(k.clone(), b_hint.into());
+        } else if kl.contains("starformation") {
+            column_units.insert(k.clone(), if is_swift { "U_M / U_t" } else { "Msun/yr" }.into());
         }
     }
 
@@ -3107,7 +3143,7 @@ pub fn parse_gadget_swift_json(
 
     let box_hint = hdr
         .get("BoxSize")
-        .and_then(|v| v.as_f64())
+        .and_then(json_box_f64)
         .map(|b| units.length_to_kpc(b));
 
     let dataset_name = val
@@ -4553,6 +4589,7 @@ struct HoistedUnitFactors {
     mu_c1: f64,
     metallicity_is_log: bool,
     metallicity_scale: f64,
+    sfr_scale: f64,
     bfield_scale: f64,
 }
 
@@ -4672,6 +4709,17 @@ impl HoistedUnitFactors {
             }
         };
 
+        let sfr_scale = if matches!(u.preset, UnitPreset::Swift) {
+            let ut_s = u
+                .unit_time_s
+                .filter(|t| t.is_finite() && *t > 0.0)
+                .unwrap_or_else(|| u.safe_unit_length_cm() / u.effective_unit_velocity_cms());
+            let time_yr = (ut_s / crate::reionization::YR_TO_S).max(1.0e-30);
+            mass_base / time_yr
+        } else {
+            1.0
+        };
+
         Self {
             length_scale,
             hsml_scale,
@@ -4685,6 +4733,7 @@ impl HoistedUnitFactors {
             mu_c1: 4.0 * xh,
             metallicity_is_log,
             metallicity_scale,
+            sfr_scale,
             bfield_scale,
         }
     }
@@ -5066,6 +5115,7 @@ pub fn convert_to_gas_snapshot(
             let sfr = sfr_col
                 .get(i)
                 .copied()
+                .map(|v| v * hoisted.sfr_scale)
                 .and_then(positive_finite_f32)
                 .unwrap_or(0.0);
             sfr_msun_yr.push(sfr);
@@ -5536,7 +5586,7 @@ pub fn is_default_native_mapping(mapping: &SchemaMapping) -> bool {
 
 fn dataset_format_for_sim(sim: SimFormat) -> DatasetFormat {
     match sim {
-        SimFormat::Eagle => DatasetFormat::SwiftHdf5,
+        SimFormat::Swift => DatasetFormat::SwiftHdf5,
         SimFormat::Ramses => DatasetFormat::RamsesAmr,
         SimFormat::Enzo => DatasetFormat::EnzoAmr,
         _ => DatasetFormat::Gadget4Arepo,
@@ -7183,7 +7233,9 @@ x,y,z,vx,vy,vz,rho,T,mass,Z
             convert_to_gas_snapshot(&raw, &rep.suggested_mapping, &rep.suggested_units, None)
                 .unwrap();
         assert!(snap.has_sfr());
-        assert_eq!(snap.sfr_msun_yr, vec![0.0, 0.0, 0.0, 0.25]);
+        assert_eq!(&snap.sfr_msun_yr[..3], &[0.0, 0.0, 0.0]);
+        let expected_sfr = 0.25 * 1.0e10 / ((MPC_CM / 1.0e5) / crate::reionization::YR_TO_S);
+        assert_rel_close(snap.sfr_msun_yr[3] as f64, expected_sfr, 1e-5, "SWIFT StarFormationRates U_M/U_t");
         // Force dense n_H > 0.1 cm^-3 so only the genuinely active SF cell (index 3) clamps.
         snap.nh_cm3.copy_from_slice(&[0.5, 0.5, 0.5, 0.5]);
         let clamped = snap.apply_eeos_cold_phase();
@@ -8594,6 +8646,112 @@ label,x,y,z,n_H,T_K
         let hoisted = HoistedUnitFactors::from_spec(&bad_spec);
         assert!(hoisted.length_scale.is_finite() && hoisted.length_scale > 0.0);
         assert!(hoisted.mass_scale.is_finite() && hoisted.mass_scale > 0.0);
+    }
+
+    #[test]
+    fn test_swift_json_boxsize_array_sfr_units_and_non_cosmological_detection() {
+        let gyr_s = 1.0e9 * crate::reionization::YR_TO_S;
+        // 1. 3-element BoxSize array, 1-element Cosmology arrays, U_t = 1 Gyr, StarFormationRates in U_M / U_t
+        let payload = serde_json::json!({
+            "code": "SWIFT",
+            "Header": {
+                "BoxSize": [25.0, 25.0, 25.0],
+                "Redshift": [1.0],
+                "Cosmological run": [1]
+            },
+            "Units": {
+                "Unit length in cgs (U_L)": [MPC_CM],
+                "Unit mass in cgs (U_M)": [1.0e10 * MSUN_G],
+                "Unit time in cgs (U_t)": [gyr_s]
+            },
+            "Cosmology": {
+                "h": [0.6777],
+                "Omega_m": [0.307],
+                "Omega_lambda": [0.693],
+                "Scale-factor": [0.5]
+            },
+            "PartType0": {
+                "Coordinates": [[0.1, 0.2, 0.3], [0.2, 0.2, 0.3]],
+                "Velocities": [[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+                "Densities": [1.0e-5, 2.0e-5],
+                "Temperatures": [1.0e4, 2.0e4],
+                "Masses": [1.0e-4, 1.0e-4],
+                "SmoothingLengths": [0.002, 0.002],
+                "SmoothedMetalMassFractions": [0.0127, 0.0127],
+                "StarFormationRates": [1.0, -0.5]
+            }
+        })
+        .to_string();
+
+        let det = detect_dataset_format(Some("snap.json"), payload.as_bytes());
+        assert_eq!(det.format, DatasetFormat::SwiftHdf5);
+        assert_eq!(DatasetFormat::SwiftHdf5.sim_format(), SimFormat::Swift);
+        assert_eq!(dataset_format_for_sim(SimFormat::Swift), DatasetFormat::SwiftHdf5);
+
+        let raw = parse_gadget_swift_json(&payload, "snap.json").unwrap();
+        assert_eq!(raw.detection.format, DatasetFormat::SwiftHdf5);
+        assert!(raw.periodic_hint, "3-element BoxSize must enable periodic_hint");
+        assert_rel_close(
+            raw.box_size_kpc_hint.unwrap(),
+            25.0 * 1000.0 * 0.5,
+            1e-9,
+            "SWIFT 3-element BoxSize in kpc",
+        );
+        assert_eq!(raw.inferred_units.unit_time_s, Some(gyr_s));
+
+        let rep = inspect_parsed_dataset(&raw, None, None).unwrap();
+        let (snap, diag) =
+            convert_to_gas_snapshot(&raw, &rep.suggested_mapping, &rep.suggested_units, None)
+                .unwrap();
+        assert_eq!(snap.meta.format, SimFormat::Swift);
+        assert_eq!(diag.format_id, "swift_hdf5");
+        assert!(snap.meta.periodic);
+        assert_rel_close(snap.meta.box_size_kpc, 12_500.0, 1e-6, "SWIFT periodic box_size_kpc");
+        // U_M = 1e10 Msun, U_t = 1 Gyr => 1 code unit = 10 Msun/yr; negative -> 0.0
+        assert_rel_close(snap.sfr_msun_yr[0] as f64, 10.0, 1e-5, "SWIFT SFR U_M/U_t");
+        assert_eq!(snap.sfr_msun_yr[1], 0.0);
+
+        // 2. Non-cosmological "code": "SWIFT" omitting Cosmology group
+        let non_cosmo_payload = serde_json::json!({
+            "code": "SWIFT",
+            "Header": {
+                "BoxSize": [10.0, 10.0, 10.0],
+                "Redshift": 0.0,
+                "Cosmological run": 0
+            },
+            "PartType0": {
+                "Coordinates": [[0.01, 0.0, 0.0], [0.02, 0.0, 0.0]],
+                "Densities": [1.0e-5, 2.0e-5],
+                "InternalEnergies": [100.0, 200.0],
+                "Masses": [1.0e-4, 1.0e-4],
+                "SmoothingLengths": [0.002, 0.002],
+                "SmoothedMetalMassFractions": [0.0127, 0.0127]
+            }
+        })
+        .to_string();
+
+        let det_nc = detect_dataset_format(Some("idealized.json"), non_cosmo_payload.as_bytes());
+        assert_eq!(det_nc.format, DatasetFormat::SwiftHdf5);
+        let raw_nc = parse_gadget_swift_json(&non_cosmo_payload, "idealized.json").unwrap();
+        assert_eq!(raw_nc.detection.format, DatasetFormat::SwiftHdf5);
+        assert!(!raw_nc.inferred_units.comoving_a_scaling);
+        assert!(!raw_nc.inferred_units.little_h_scaling);
+        assert_rel_close(
+            raw_nc.inferred_units.hsml_kernel_gamma,
+            SWIFT_DEFAULT_KERNEL_GAMMA,
+            1e-9,
+            "non-cosmological SWIFT kernel gamma",
+        );
+        let rep_nc = inspect_parsed_dataset(&raw_nc, None, None).unwrap();
+        let (snap_nc, _) = convert_to_gas_snapshot(
+            &raw_nc,
+            &rep_nc.suggested_mapping,
+            &rep_nc.suggested_units,
+            None,
+        )
+        .unwrap();
+        assert_eq!(snap_nc.meta.format, SimFormat::Swift);
+        assert_rel_close(snap_nc.meta.box_size_kpc, 10_000.0, 1e-6, "non-cosmo SWIFT BoxSize");
     }
 
     #[test]

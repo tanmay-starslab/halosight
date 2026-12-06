@@ -248,6 +248,7 @@ with h5py.File(swift_path, "w") as f:
     p0.create_dataset("Masses", data=np.array([1.0e-5, 2.0e-5, 3.0e-5, 4.0e-5], dtype=np.float64))
     p0.create_dataset("SmoothingLengths", data=np.array([0.004, 0.004, 0.004, 0.004], dtype=np.float64))
     p0.create_dataset("SmoothedMetalMassFractions", data=np.full(4, 0.0127, dtype=np.float64))
+    p0.create_dataset("StarFormationRates", data=np.array([0.25, -0.5, 0.0, 1.0], dtype=np.float64))
     elems = np.tile(np.array([0.75, 0.24, 0.002, 0.0006, 0.005, 0.0012, 0.0006, 0.00065, 0.0012], dtype=np.float64), (4, 1))
     p0.create_dataset("SmoothedElementMassFractions", data=elems)
 
@@ -341,7 +342,8 @@ with h5py.File(eagle_path, "w") as f:
             "InternalEnergies": [100.0, 200.0, 300.0, 400.0],
             "Masses": [1.0e-5, 2.0e-5, 3.0e-5, 4.0e-5],
             "SmoothingLengths": [0.004, 0.004, 0.004, 0.004],
-            "SmoothedMetalMassFractions": [0.0127, 0.0127, 0.0127, 0.0127]
+            "SmoothedMetalMassFractions": [0.0127, 0.0127, 0.0127, 0.0127],
+            "StarFormationRates": [0.25, -0.5, 0.0, 1.0]
         }
     });
     let raw_swift = parse_gadget_swift_json(&swift_json.to_string(), "swift_parity.json")
@@ -358,14 +360,20 @@ with h5py.File(eagle_path, "w") as f:
         mass: Some("PartType0/Masses".into()),
         metallicity: Some("PartType0/SmoothedMetalMassFractions".into()),
         hsml: Some("PartType0/SmoothingLengths".into()),
+        star_formation_rate: Some("PartType0/StarFormationRates".into()),
         ..Default::default()
     };
     let mut swift_units: UnitConversionSpec = raw_swift.inferred_units.clone();
     swift_units.hydrogen_mass_fraction = 0.75; // matches SmoothedElementMassFractions[:, 0]
+    swift_units.mu = swift_units.mu_from_electron_abundance(1.16);
     let (rust_swift, _) =
         convert_to_gas_snapshot(&raw_swift, &swift_map, &swift_units, Some("swift_parity"))
             .expect("convert SWIFT");
 
+    assert_eq!(py_swift.meta.format, cgs_core::SimFormat::Swift);
+    assert_eq!(rust_swift.meta.format, cgs_core::SimFormat::Swift);
+    assert!((raw_swift.box_size_kpc_hint.unwrap() - 500.0).abs() < 1e-6);
+    assert!((rust_swift.meta.box_size_kpc - 500.0).abs() < 1e-4);
     assert_eq!(rust_swift.len(), py_swift.len());
     for i in 0..py_swift.len() {
         let rel_m = ((rust_swift.mass_msun[i] - py_swift.mass_msun[i]) / py_swift.mass_msun[i]).abs();
@@ -374,6 +382,16 @@ with h5py.File(eagle_path, "w") as f:
         assert!(rel_h < 1e-5, "SWIFT hsml support mismatch at {i}: rust={} py={}", rust_swift.hsml_kpc[i], py_swift.hsml_kpc[i]);
         let rel_nh = ((rust_swift.nh_cm3[i] - py_swift.nh_cm3[i]) / py_swift.nh_cm3[i]).abs();
         assert!(rel_nh < 1e-5, "SWIFT n_H mismatch at {i}: rust={} py={}", rust_swift.nh_cm3[i], py_swift.nh_cm3[i]);
+        let rel_t = ((rust_swift.temp_k[i] - py_swift.temp_k[i]) / py_swift.temp_k[i]).abs();
+        assert!(rel_t < 1e-5, "SWIFT temp mismatch at {i}: rust={} py={}", rust_swift.temp_k[i], py_swift.temp_k[i]);
+        let rel_z = ((rust_swift.metallicity_zsun[i] - py_swift.metallicity_zsun[i]) / py_swift.metallicity_zsun[i]).abs();
+        assert!(rel_z < 1e-5, "SWIFT metallicity mismatch at {i}: rust={} py={}", rust_swift.metallicity_zsun[i], py_swift.metallicity_zsun[i]);
+        if py_swift.sfr_msun_yr[i] == 0.0 {
+            assert_eq!(rust_swift.sfr_msun_yr[i], 0.0, "SWIFT zero/negative SFR mismatch at {i}");
+        } else {
+            let rel_sfr = ((rust_swift.sfr_msun_yr[i] - py_swift.sfr_msun_yr[i]) / py_swift.sfr_msun_yr[i]).abs();
+            assert!(rel_sfr < 1e-4, "SWIFT SFR mismatch at {i}: rust={} py={}", rust_swift.sfr_msun_yr[i], py_swift.sfr_msun_yr[i]);
+        }
         assert_eq!(rust_swift.x_hi[i], py_swift.x_hi[i], "SWIFT missing x_hi parity");
     }
 

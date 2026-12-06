@@ -69,7 +69,10 @@ export interface McmcSimRealToolsConfig {
   uploadHint: string;
   extraNote?: string;
   getParams: () => Record<string, unknown>;
-  getScriptExport: (upload: UploadedDatasetInspection | null) => { filename: string; content: string } | null;
+  getScriptExport: (
+    upload: UploadedDatasetInspection | null,
+    upstreamResult?: UpstreamRunResponse | null,
+  ) => { filename: string; content: string } | null;
   getJsonExport: (
     provenance: ProvenanceMetadata,
     upload: UploadedDatasetInspection | null,
@@ -222,6 +225,7 @@ export async function inspectUploadedFile(
   file: File,
   apiBase: string = API_BASE,
   fetchImpl: typeof fetch = fetch,
+  signal?: AbortSignal,
 ): Promise<UploadedDatasetInspection> {
   if (file.size > MAX_CLIENT_UPLOAD_BYTES) {
     throw new Error(`File "${file.name}" exceeds the 12 MiB upload limit.`);
@@ -237,6 +241,7 @@ export async function inspectUploadedFile(
       content_base64: contentBase64,
       max_rows: 8,
     }),
+    signal,
   });
   const payload = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
   if (!resp.ok) {
@@ -269,6 +274,7 @@ export async function runUpstreamMcmcSim(
   params: Record<string, unknown>,
   apiBase: string = API_BASE,
   fetchImpl: typeof fetch = fetch,
+  signal?: AbortSignal,
 ): Promise<UpstreamRunResponse> {
   const body: Record<string, unknown> = { toolkit, params };
   if (upload) {
@@ -279,6 +285,7 @@ export async function runUpstreamMcmcSim(
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
+    signal,
   });
   const payload = (await resp.json().catch(() => ({}))) as Record<string, unknown>;
   if (!resp.ok) {
@@ -425,6 +432,11 @@ export class McmcSimRealToolsBar {
   private upload: UploadedDatasetInspection | null = null;
   private lastUpstream: UpstreamRunResponse | null = null;
   private abortController: AbortController | null = null;
+  private uploadAbortController: AbortController | null = null;
+  private upstreamAbortController: AbortController | null = null;
+  private uploadGeneration = 0;
+  private upstreamGeneration = 0;
+  private disposed = false;
 
   private badgeEl!: HTMLSpanElement;
   private envMetaEl!: HTMLSpanElement;
@@ -492,16 +504,38 @@ export class McmcSimRealToolsBar {
         this.activeOpId = this.envGroupState.op.id;
       }
     } catch {
+      if (this.disposed) return;
       // Server offline or static build; stay honestly in Analytical Preview
       this.envGroupState = null;
       this.uvAvailable = false;
     }
-    this.renderState();
+    if (!this.disposed) {
+      this.renderState();
+    }
+  }
+
+  public setAnalyticalPreviewMode(): void {
+    if (this.disposed) return;
+    this.upstreamGeneration += 1;
+    this.upstreamAbortController?.abort();
+    this.upstreamAbortController = null;
+    if (this.engineMode !== 'analytical_preview' || this.lastUpstream !== null) {
+      this.lastUpstream = null;
+      this.engineMode = 'analytical_preview';
+      this.renderState();
+    }
   }
 
   public dispose(): void {
+    this.disposed = true;
+    this.uploadGeneration += 1;
+    this.upstreamGeneration += 1;
     this.abortController?.abort();
     this.abortController = null;
+    this.uploadAbortController?.abort();
+    this.uploadAbortController = null;
+    this.upstreamAbortController?.abort();
+    this.upstreamAbortController = null;
   }
 
   private buildDom(): void {
@@ -554,6 +588,12 @@ export class McmcSimRealToolsBar {
     });
 
     this.clearUploadBtn.addEventListener('click', () => {
+      this.uploadGeneration += 1;
+      this.upstreamGeneration += 1;
+      this.uploadAbortController?.abort();
+      this.uploadAbortController = null;
+      this.upstreamAbortController?.abort();
+      this.upstreamAbortController = null;
       this.upload = null;
       this.lastUpstream = null;
       this.engineMode = 'analytical_preview';
@@ -575,7 +615,7 @@ export class McmcSimRealToolsBar {
     });
 
     this.exportPyBtn.addEventListener('click', () => {
-      const exp = this.cfg.getScriptExport(this.upload);
+      const exp = this.cfg.getScriptExport(this.upload, this.lastUpstream);
       if (!exp) {
         this.cfg.onNotify?.('No script ready to export yet.');
         return;
@@ -621,24 +661,41 @@ export class McmcSimRealToolsBar {
   }
 
   private async handleFileSelected(file: File): Promise<void> {
+    if (this.disposed) return;
     const extErr = validateUploadExtension(file.name, this.cfg.acceptExtensions);
     if (extErr) {
       this.showSummary(`Upload rejected: ${extErr}`);
       return;
     }
+    this.uploadAbortController?.abort();
+    const controller = new AbortController();
+    this.uploadAbortController = controller;
+    const gen = ++this.uploadGeneration;
     this.uploadBtn.disabled = true;
     this.showSummary(`Inspecting ${file.name}...`);
     try {
-      const inspected = await inspectUploadedFile(this.cfg.toolkit, file);
+      const inspected = await inspectUploadedFile(
+        this.cfg.toolkit,
+        file,
+        API_BASE,
+        fetch,
+        controller.signal,
+      );
+      if (this.disposed || gen !== this.uploadGeneration) return;
       this.upload = inspected;
       this.cfg.onUploadChanged?.(inspected);
       this.renderState();
       this.cfg.onNotify?.(`Loaded ${inspected.filename}`, formatUploadSummary(inspected));
     } catch (err) {
+      if (this.disposed || gen !== this.uploadGeneration || (err as { name?: string } | null)?.name === 'AbortError') {
+        return;
+      }
       const msg = err instanceof Error ? err.message : String(err);
       this.showSummary(`Upload failed: ${msg}`);
     } finally {
-      this.uploadBtn.disabled = false;
+      if (!this.disposed && gen === this.uploadGeneration) {
+        this.uploadBtn.disabled = false;
+      }
     }
   }
 
@@ -673,10 +730,23 @@ export class McmcSimRealToolsBar {
   }
 
   private async handleRunUpstream(): Promise<void> {
+    if (this.disposed) return;
+    this.upstreamAbortController?.abort();
+    const controller = new AbortController();
+    this.upstreamAbortController = controller;
+    const gen = ++this.upstreamGeneration;
     this.runUpstreamBtn.disabled = true;
     this.showSummary(`Running real upstream ${this.cfg.upstreamLabel} in managed ${this.cfg.envGroup} env...`);
     try {
-      const res = await runUpstreamMcmcSim(this.cfg.toolkit, this.upload, this.cfg.getParams());
+      const res = await runUpstreamMcmcSim(
+        this.cfg.toolkit,
+        this.upload,
+        this.cfg.getParams(),
+        API_BASE,
+        fetch,
+        controller.signal,
+      );
+      if (this.disposed || gen !== this.upstreamGeneration) return;
       this.lastUpstream = res;
       this.engineMode = res.engine_mode;
       this.cfg.onUpstreamResult?.(res);
@@ -687,12 +757,17 @@ export class McmcSimRealToolsBar {
         this.showSummary(`Analytical Preview active: ${res.warnings.join(' | ')}`);
       }
     } catch (err) {
+      if (this.disposed || gen !== this.upstreamGeneration || (err as { name?: string } | null)?.name === 'AbortError') {
+        return;
+      }
       this.engineMode = 'analytical_preview';
       this.renderState();
       const msg = err instanceof Error ? err.message : String(err);
       this.showSummary(`Upstream run unavailable (using Analytical Preview): ${msg}`);
     } finally {
-      this.runUpstreamBtn.disabled = false;
+      if (!this.disposed && gen === this.upstreamGeneration) {
+        this.runUpstreamBtn.disabled = false;
+      }
     }
   }
 
