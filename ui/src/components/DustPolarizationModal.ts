@@ -618,7 +618,7 @@ export class DustPolarizationModal {
                     <span class="dustpol-readout mono" data-slot="hover-readout">${formatMathHtml('Hover map to inspect $(I, Q, U, p, \\theta_B, N_H, B_{\\rm LOS})$')}</span>
                   </div>
                   <div class="dustpol-canvas-wrap dustpol-map-main-wrap">
-                    <canvas class="dustpol-canvas" data-canvas="main-map"></canvas>
+                    <canvas role="img" class="dustpol-canvas" data-canvas="main-map" aria-label="Dust Polarization diagnostic 2D spatial map plot"></canvas>
                   </div>
                 </div>
                 <div class="dustpol-qu-col">
@@ -628,7 +628,7 @@ export class DustPolarizationModal {
                       <span class="dustpol-sub-badge mono" data-slot="q-badge"></span>
                     </div>
                     <div class="dustpol-canvas-wrap dustpol-map-sub-wrap">
-                      <canvas class="dustpol-canvas" data-canvas="stokes-q"></canvas>
+                      <canvas role="img" class="dustpol-canvas" data-canvas="stokes-q" aria-label="Dust Polarization stokes q plot"></canvas>
                     </div>
                   </div>
                   <div class="dustpol-panel-card">
@@ -637,7 +637,7 @@ export class DustPolarizationModal {
                       <span class="dustpol-sub-badge mono" data-slot="u-badge"></span>
                     </div>
                     <div class="dustpol-canvas-wrap dustpol-map-sub-wrap">
-                      <canvas class="dustpol-canvas" data-canvas="stokes-u"></canvas>
+                      <canvas role="img" class="dustpol-canvas" data-canvas="stokes-u" aria-label="Dust Polarization stokes u plot"></canvas>
                     </div>
                   </div>
                 </div>
@@ -652,7 +652,7 @@ export class DustPolarizationModal {
                     <span class="dustpol-card-title">${formatMathHtml('Histogram of Relative Orientations $\\xi(N_H)$ (Soler+13 / Planck XXXV)')}</span>
                   </div>
                   <div class="dustpol-canvas-wrap dustpol-plot-med-wrap">
-                    <canvas class="dustpol-canvas" data-canvas="hro-xi"></canvas>
+                    <canvas role="img" class="dustpol-canvas" data-canvas="hro-xi" aria-label="Dust Polarization hro xi plot"></canvas>
                   </div>
                 </div>
                 <div class="dustpol-panel-card">
@@ -660,7 +660,7 @@ export class DustPolarizationModal {
                     <span class="dustpol-card-title">${formatMathHtml('RAT Depolarization $p(N_H) \\propto N_H^{-\\alpha_p}$ & Field Tangling')}</span>
                   </div>
                   <div class="dustpol-canvas-wrap dustpol-plot-med-wrap">
-                    <canvas class="dustpol-canvas" data-canvas="rat-depol"></canvas>
+                    <canvas role="img" class="dustpol-canvas" data-canvas="rat-depol" aria-label="Dust Polarization rat depol plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -669,7 +669,7 @@ export class DustPolarizationModal {
                   <span class="dustpol-card-title">${formatMathHtml('Relative Orientation PDF $P(\\phi)$: Diffuse Striations vs. Dense Filament')}</span>
                 </div>
                 <div class="dustpol-canvas-wrap dustpol-plot-short-wrap">
-                  <canvas class="dustpol-canvas" data-canvas="hro-hist"></canvas>
+                  <canvas role="img" class="dustpol-canvas" data-canvas="hro-hist" aria-label="Dust Polarization hro histogram plot"></canvas>
                 </div>
               </div>
             </section>
@@ -682,7 +682,7 @@ export class DustPolarizationModal {
                     <span class="dustpol-card-title">${formatMathHtml('Magnetic Field Strength: $B_{\\rm DCF}$ vs. $B_{\\rm ST21}$ vs. True $|B_{\\rm 3D}|$')}</span>
                   </div>
                   <div class="dustpol-canvas-wrap dustpol-plot-med-wrap">
-                    <canvas class="dustpol-canvas" data-canvas="dcf-comp"></canvas>
+                    <canvas role="img" class="dustpol-canvas" data-canvas="dcf-comp" aria-label="Dust Polarization dcf comp plot"></canvas>
                   </div>
                 </div>
                 <div class="dustpol-panel-card">
@@ -690,7 +690,7 @@ export class DustPolarizationModal {
                     <span class="dustpol-card-title">${formatMathHtml('Estimator Accuracy Ratio $B_{\\rm est} / |B_{\\rm true}|$ vs. Density Shell')}</span>
                   </div>
                   <div class="dustpol-canvas-wrap dustpol-plot-med-wrap">
-                    <canvas class="dustpol-canvas" data-canvas="dcf-ratio"></canvas>
+                    <canvas role="img" class="dustpol-canvas" data-canvas="dcf-ratio" aria-label="Dust Polarization dcf ratio plot"></canvas>
                   </div>
                 </div>
               </div>
@@ -721,7 +721,7 @@ export class DustPolarizationModal {
                   <span class="dustpol-card-title">${formatMathHtml('Zeeman $|B_{\\rm LOS}|$ vs. $n_H$ Crutcher (2012) Scaling ($B_{\\max} \\propto n_H^{0.65}$ above $n_0 = 300\\,\\mathrm{cm}^{-3}$)')}</span>
                 </div>
                 <div class="dustpol-canvas-wrap dustpol-plot-zeeman-wrap">
-                  <canvas class="dustpol-canvas" data-canvas="zeeman-plane"></canvas>
+                  <canvas role="img" class="dustpol-canvas" data-canvas="zeeman-plane" aria-label="Dust Polarization zeeman plane plot"></canvas>
                 </div>
               </div>
               <div class="dustpol-table-wrap">
