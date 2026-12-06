@@ -53,6 +53,7 @@ pub const UPSTREAM_EXEC_BACKENDS: &[&str] = &[
     "powderday",
     "radmc3d",
     "radex",
+    "rockstar",
     "agama",
     "gala",
     "galpy",
@@ -141,6 +142,7 @@ pub const KNOWN_BACKEND_IDS: &[&str] = &[
     "pynbody-tangos",
     "ramses",
     "rockstar",
+    "ytree",
     "swift",
     "emcee",
     "dynesty",
@@ -650,6 +652,16 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
                     | "thor"
             );
             let (install_cmd, upgrade_cmd, mamba_cmd) = match *id {
+                "rockstar" => (
+                    "mamba install -c conda-forge rockstar".to_string(),
+                    "mamba update -c conda-forge rockstar".to_string(),
+                    "mamba install -c conda-forge rockstar".to_string(),
+                ),
+                "vpfit" => (
+                    "No conda/pip package: build VPFIT v12+ from source (https://people.ast.cam.ac.uk/~rfc/vpfit.html)".to_string(),
+                    "No conda/pip package: build VPFIT v12+ from source (https://people.ast.cam.ac.uk/~rfc/vpfit.html)".to_string(),
+                    format!("mamba install -c conda-forge {pip_package}"),
+                ),
                 "powderday" => (
                     "pip install git+https://github.com/dnarayanan/powderday.git fsps hyperion"
                         .to_string(),
@@ -691,6 +703,11 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
                     "No pip package: update SMART from https://github.com/ch-var/SMART".to_string(),
                     "No pip package: install SMART from https://github.com/ch-var/SMART".to_string(),
                 ),
+                _ if is_binary => (
+                    format!("mamba install -c conda-forge {pip_package}"),
+                    format!("mamba update -c conda-forge {pip_package}"),
+                    format!("mamba install -c conda-forge {pip_package}"),
+                ),
                 _ => (
                     format!("pip install {pip_package}"),
                     format!("pip install --upgrade {pip_package}"),
@@ -704,6 +721,7 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
                     "gala" | "galpy" => "galpy-gala".to_string(),
                     "emcee" | "dynesty" => "emcee-dynesty".to_string(),
                     "halomod" => "halotools".to_string(),
+                    "ytree" => "rockstar".to_string(),
                     "radmc3d" => "skirt".to_string(),
                     "astropy" | "scipy" => "core".to_string(),
                     other => other.to_string(),

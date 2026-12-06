@@ -5,12 +5,14 @@ import './styles/glass-icons.css';
 import {
   API_BASE,
   checkBackendHealth,
+  externalHttpsUrl,
   formatPhysicalLength,
   getDesktopBackendError,
   getPhysicalRayBounds,
   initDesktopBackend,
   installDesktopLinkRouting,
   isTauriRuntime,
+  openExternalHttpsUrl,
   openNativeSnapshot,
   readLocalTextFile,
   toServerAssetUrl,
@@ -933,6 +935,9 @@ function bootstrap(): () => void {
   const openDocsPortal = (): void => {
     const theme = store.get().theme === 'light' ? 'light' : 'dark';
     const docsUrl = toServerAssetUrl(`/docs/?theme=${theme}`);
+    const popOutDocsUrl = isTauriRuntime()
+      ? toServerAssetUrl(`/docs/?theme=${theme}&desktop=1`)
+      : docsUrl;
     void ensureFloatingWindowManager()
       .then(({ floatingWindowManager }) => {
         const frame = document.createElement('iframe');
@@ -953,11 +958,11 @@ function bootstrap(): () => void {
           minWidth: 520,
           minHeight: 380,
           flushBody: true,
-          popOutUrl: docsUrl,
+          popOutUrl: popOutDocsUrl,
         });
       })
       .catch(() => {
-        window.open(docsUrl, '_blank', 'noopener,noreferrer');
+        window.open(popOutDocsUrl, '_blank', 'noopener,noreferrer');
       });
   };
 
@@ -2611,7 +2616,11 @@ function bootstrap(): () => void {
       redshift: obj.redshift,
       bKpc,
       activeField: st.renderMode === 'emission' ? `SB_${st.activeEmissionLine}` : st.activeField,
-      apiBase: API_BASE,
+      apiBase:
+        API_BASE ||
+        (typeof window !== 'undefined' && window.location?.origin && window.location.origin !== 'null'
+          ? window.location.origin
+          : 'http://127.0.0.1:8790'),
     };
   };
 
@@ -6775,6 +6784,7 @@ function bootstrap(): () => void {
     const data = ev.data as
       | {
           type?: unknown;
+          url?: unknown;
           key?: unknown;
           code?: unknown;
           metaKey?: unknown;
@@ -6785,7 +6795,7 @@ function bootstrap(): () => void {
       | null
       | undefined;
     if (!data || typeof data !== 'object') return;
-    if (data.type === 'cgs-close-docs-portal') {
+    if (data.type === 'cgs-close-docs-portal' || data.type === 'cgs-open-external-url') {
       let trustedDocsOrigin = ev.origin === window.location.origin;
       if (!trustedDocsOrigin && API_BASE) {
         try {
@@ -6794,7 +6804,8 @@ function bootstrap(): () => void {
           trustedDocsOrigin = false;
         }
       }
-      if (trustedDocsOrigin) {
+      if (!trustedDocsOrigin) return;
+      if (data.type === 'cgs-close-docs-portal') {
         void ensureFloatingWindowManager()
           .then(({ floatingWindowManager }) => {
             floatingWindowManager.closeWindow('docs-portal');
@@ -6802,6 +6813,17 @@ function bootstrap(): () => void {
           .catch((err: unknown) => {
             console.warn('[main] Failed to close docs portal floating window:', err);
           });
+      } else if (typeof data.url === 'string') {
+        const safeHref = externalHttpsUrl(data.url, window.location.href);
+        if (safeHref) {
+          if (isTauriRuntime()) {
+            void openExternalHttpsUrl(safeHref).catch((err: unknown) => {
+              console.warn('[main] Failed to open external docs URL:', err);
+            });
+          } else {
+            window.open(safeHref, '_blank', 'noopener,noreferrer');
+          }
+        }
       }
       return;
     }

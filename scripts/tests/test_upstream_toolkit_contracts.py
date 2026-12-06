@@ -346,9 +346,11 @@ def test_backends_upstream_exec_list_matches_matrix() -> None:
         "eazy-sextractor",
         "swift",
         "enzo-grackle",
+        "rockstar",
     }
     assert (REPO_ROOT / "scripts/upstream_rebound_worker.py").is_file()
     assert (REPO_ROOT / "scripts/upstream_grizli_worker.py").is_file()
+    assert (REPO_ROOT / "scripts/upstream_rockstar_worker.py").is_file()
     cosmo_src = (REPO_ROOT / "scripts/upstream_cosmo_igm_worker.py").read_text(encoding="utf-8")
     for tid in ("colossus", "halotools", "pyigm", "camb-class", "cigale"):
         assert f'"{tid}"' in cosmo_src, f"{tid} missing from upstream_cosmo_igm_worker.py"

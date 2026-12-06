@@ -12,6 +12,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 use tauri::menu::{Menu, MenuBuilder, MenuItemBuilder, PredefinedMenuItem, SubmenuBuilder};
 use tauri::{Emitter, Manager, RunEvent};
+use tauri_plugin_opener::OpenerExt;
 use tauri_plugin_updater::UpdaterExt;
 
 fn build_native_menu(app: &tauri::App) -> tauri::Result<Menu<tauri::Wry>> {
@@ -904,7 +905,6 @@ fn is_app_origin(url: &tauri::Url, server_port: Option<u16>, dev: bool) -> bool 
 }
 
 /// Port of the running embedded server; `None` until setup has started it.
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn embedded_server_port<R: tauri::Runtime, M: Manager<R>>(manager: &M) -> Option<u16> {
     let state = manager.try_state::<EmbeddedServerState>()?;
     let guard = state.status.lock().ok()?;
@@ -912,6 +912,39 @@ fn embedded_server_port<R: tauri::Runtime, M: Manager<R>>(manager: &M) -> Option
         EmbeddedServerStatus::Ready(c) => Some(c.port),
         EmbeddedServerStatus::Starting | EmbeddedServerStatus::Failed(_) => None,
     }
+}
+
+fn is_desktop_or_server_origin(url: &tauri::Url, server_port: Option<u16>, dev: bool) -> bool {
+    match (url.scheme(), url.host_str()) {
+        ("tauri", Some("localhost")) => true,
+        ("http", Some("tauri.localhost")) => true,
+        ("http", Some("127.0.0.1")) => server_port.is_some() && url.port() == server_port,
+        ("http", Some("localhost")) => dev && url.port() == Some(5173),
+        _ => false,
+    }
+}
+
+/// Route external `https://` navigations triggered inside pop-out windows (such as `/docs/`) or
+/// `/docs` views to the system browser instead of navigating the desktop WebView off-origin.
+fn should_open_external_url_from_navigation(
+    webview_label: &str,
+    current_url: Option<&tauri::Url>,
+    target_url: &tauri::Url,
+    server_port: Option<u16>,
+    dev: bool,
+) -> bool {
+    if target_url.scheme() != "https"
+        || !target_url.username().is_empty()
+        || target_url.password().is_some()
+        || is_desktop_or_server_origin(target_url, server_port, dev)
+    {
+        return false;
+    }
+    let in_popout_window = webview_label != "main";
+    let in_docs_view = current_url.is_some_and(|u| {
+        is_desktop_or_server_origin(u, server_port, dev) && u.path().starts_with("/docs")
+    });
+    in_popout_window || in_docs_view
 }
 
 fn main() {
@@ -933,7 +966,26 @@ fn main() {
             in_flight: Arc::new(AtomicBool::new(false)),
         })
         .plugin(tauri_plugin_updater::Builder::new().build())
-        .plugin(tauri_plugin_opener::init());
+        .plugin(tauri_plugin_opener::init())
+        .plugin(
+            tauri::plugin::Builder::<tauri::Wry, ()>::new("halosight-external-links")
+                .on_navigation(|webview, url| {
+                    let current = webview.url().ok();
+                    let port = embedded_server_port(webview);
+                    if should_open_external_url_from_navigation(
+                        webview.label(),
+                        current.as_ref(),
+                        url,
+                        port,
+                        cfg!(debug_assertions),
+                    ) {
+                        let _ = webview.opener().open_url(url.as_str(), None::<&str>);
+                        return false;
+                    }
+                    true
+                })
+                .build(),
+        );
 
     // Grant the camera only, and only while the webview shows the app's own pages (it can still navigate to
     // external sites, e.g. the OpenRouter OAuth page). Linux: WebKitGTK has no prompt and denies unhandled
@@ -1342,6 +1394,63 @@ mod tests {
         assert!(!allowed("https://127.0.0.1:49152/"));
         assert!(!allowed("file:///etc/passwd"));
         assert!(!allowed("javascript:alert(1)"));
+    }
+
+    #[test]
+    fn test_external_navigation_routing_for_popout_and_docs_views() {
+        let arxiv = tauri::Url::parse("https://arxiv.org/abs/2510.19904").unwrap();
+        let docs = tauri::Url::parse("http://127.0.0.1:49152/docs/?desktop=1").unwrap();
+        let app_root = tauri::Url::parse("tauri://localhost/").unwrap();
+        let evil_creds = tauri::Url::parse("https://user:pass@arxiv.org/abs/2510.19904").unwrap();
+        let plain_http = tauri::Url::parse("http://arxiv.org/abs/2510.19904").unwrap();
+
+        // Pop-out /docs window navigates external https links via opener plugin
+        assert!(should_open_external_url_from_navigation(
+            "main-created-1",
+            Some(&docs),
+            &arxiv,
+            Some(49152),
+            false,
+        ));
+        // Even if current_url is /docs inside any window, https external links route out
+        assert!(should_open_external_url_from_navigation(
+            "main",
+            Some(&docs),
+            &arxiv,
+            Some(49152),
+            false,
+        ));
+        // Main workbench window leaves direct external navigations untouched (uses JS opener)
+        assert!(!should_open_external_url_from_navigation(
+            "main",
+            Some(&app_root),
+            &arxiv,
+            Some(49152),
+            false,
+        ));
+        // App & embedded server URLs remain in-app
+        assert!(!should_open_external_url_from_navigation(
+            "main-created-1",
+            Some(&docs),
+            &docs,
+            Some(49152),
+            false,
+        ));
+        // Credentialed HTTPS and non-HTTPS URLs are not forwarded
+        assert!(!should_open_external_url_from_navigation(
+            "main-created-1",
+            Some(&docs),
+            &evil_creds,
+            Some(49152),
+            false,
+        ));
+        assert!(!should_open_external_url_from_navigation(
+            "main-created-1",
+            Some(&docs),
+            &plain_http,
+            Some(49152),
+            false,
+        ));
     }
 
     #[test]
