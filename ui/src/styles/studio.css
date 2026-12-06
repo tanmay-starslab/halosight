@@ -326,6 +326,7 @@ button {
 .header-ws-slot {
   display: inline-flex;
   align-items: center;
+  flex-shrink: 0;
   min-width: 0;
 }
 
