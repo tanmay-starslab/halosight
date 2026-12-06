@@ -8,7 +8,7 @@ import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { sampleRgb, type RgbStop } from '../utils/colorScale';
 import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS, UI_MONO } from '../utils/typography';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 export type FrbTabId = 'macquart' | 'halo' | 'partition' | 'catalog';
 
 interface MacquartCurvePoint {
@@ -865,16 +865,16 @@ export class FrbTomographyModal {
           </div>
           <div class="frb-header-right">
             <div class="frb-tabs" role="tablist" aria-label="FRB Tomography Lab Views">
-              <button type="button" class="frb-tab-btn active" role="tab" data-tab="macquart"
+              <button type="button" class="frb-tab-btn active" role="tab" tabindex="0" data-tab="macquart"
                 data-tip-title="Macquart Relation"
                 data-tip="Extragalactic DM vs redshift with exact Planck18 cosmic dispersion PDF scatter bands.">1. Macquart</button>
-              <button type="button" class="frb-tab-btn" role="tab" data-tab="halo"
+              <button type="button" class="frb-tab-btn" role="tab" tabindex="-1" data-tab="halo"
                 data-tip-title="CGM Halo Excess and Feedback"
                 data-tip="Ray-traced active snapshot DM(halo)(ρ/R₂₀₀) vs No-Feedback, mNFW, TNG, FIRE-2, and SIMBA-Jet.">2. CGM Halo</button>
-              <button type="button" class="frb-tab-btn" role="tab" data-tab="partition"
+              <button type="button" class="frb-tab-btn" role="tab" tabindex="-1" data-tab="partition"
                 data-tip-title="Cosmic Baryon Partition"
                 data-tip="2D Bayesian posterior over (f_IGM, f_CGM) with FLIMFLAM DR1 and Connor+25 constraints.">3. Baryon Partition</button>
-              <button type="button" class="frb-tab-btn" role="tab" data-tab="catalog"
+              <button type="button" class="frb-tab-btn" role="tab" tabindex="-1" data-tab="catalog"
                 data-tip-title="Localized FRBs and RM / Scattering"
                 data-tip="Filterable benchmark catalog with Faraday RM vs DM, turbulent scattering vs frequency, and CSV/LaTeX/BibTeX export.">4. Catalog &amp; RM</button>
             </div>
@@ -994,7 +994,7 @@ export class FrbTomographyModal {
                   <div class="frb-legend" data-slot="macquart-legend"></div>
                 </div>
                 <div class="frb-canvas-wrap">
-                  <canvas class="frb-canvas" data-canvas="macquart"></canvas>
+                  <canvas role="img" class="frb-canvas" data-canvas="macquart" aria-label="Frb Tomography macquart plot"></canvas>
                 </div>
               </div>
               <div class="frb-col">
@@ -1004,7 +1004,7 @@ export class FrbTomographyModal {
                     <span class="frb-mono" data-slot="pdf-norm-pill">∫ P(Δ) dΔ = 1.0000</span>
                   </div>
                   <div class="frb-canvas-wrap">
-                    <canvas class="frb-canvas" data-canvas="pdf"></canvas>
+                    <canvas role="img" class="frb-canvas" data-canvas="pdf" aria-label="Frb Tomography pdf plot"></canvas>
                   </div>
                 </div>
                 <div class="frb-panel" style="flex:1 1 44%;">
@@ -1029,7 +1029,7 @@ export class FrbTomographyModal {
                   <div class="frb-legend" data-slot="halo-legend"></div>
                 </div>
                 <div class="frb-canvas-wrap">
-                  <canvas class="frb-canvas" data-canvas="halo"></canvas>
+                  <canvas role="img" class="frb-canvas" data-canvas="halo" aria-label="Frb Tomography halo plot"></canvas>
                 </div>
               </div>
               <div class="frb-col">
@@ -1079,7 +1079,7 @@ export class FrbTomographyModal {
                   </div>
                 </div>
                 <div class="frb-canvas-wrap">
-                  <canvas class="frb-canvas" data-canvas="posterior"></canvas>
+                  <canvas role="img" class="frb-canvas" data-canvas="posterior" aria-label="Frb Tomography posterior plot"></canvas>
                 </div>
               </div>
               <div class="frb-col">
@@ -1088,7 +1088,7 @@ export class FrbTomographyModal {
                     <span class="frb-panel-title">Missing-Baryons Cosmic Census (Planck18)</span>
                   </div>
                   <div class="frb-canvas-wrap">
-                    <canvas class="frb-canvas" data-canvas="budget"></canvas>
+                    <canvas role="img" class="frb-canvas" data-canvas="budget" aria-label="Frb Tomography budget plot"></canvas>
                   </div>
                 </div>
                 <div class="frb-panel" style="flex:1 1 46%;">
@@ -1112,7 +1112,7 @@ export class FrbTomographyModal {
                   <span class="frb-mono">${formatMathHtml('$|B_\\parallel| = 1.23\\,\\mathrm{RM}/\\mathrm{DM}$')} [μG]</span>
                 </div>
                 <div class="frb-canvas-wrap">
-                  <canvas class="frb-canvas" data-canvas="rmdm"></canvas>
+                  <canvas role="img" class="frb-canvas" data-canvas="rmdm" aria-label="Frb Tomography rmdm plot"></canvas>
                 </div>
               </div>
               <div class="frb-panel">
@@ -1121,7 +1121,7 @@ export class FrbTomographyModal {
                   <span class="frb-mono">0.3 to 3.0 GHz</span>
                 </div>
                 <div class="frb-canvas-wrap">
-                  <canvas class="frb-canvas" data-canvas="scattering"></canvas>
+                  <canvas role="img" class="frb-canvas" data-canvas="scattering" aria-label="Frb Tomography scattering plot"></canvas>
                 </div>
               </div>
             </div>
@@ -1288,11 +1288,7 @@ export class FrbTomographyModal {
   }
 
   private syncTabVisibility(): void {
-    this.el.querySelectorAll<HTMLButtonElement>('.frb-tab-btn').forEach((btn) => {
-      const active = btn.dataset.tab === this.activeTab;
-      btn.classList.toggle('active', active);
-      btn.setAttribute('aria-selected', String(active));
-    });
+    syncRovingTablistState(Array.from(this.el.querySelectorAll<HTMLButtonElement>('.frb-tab-btn')), (btn) => btn.dataset.tab === this.activeTab);
     this.el.querySelectorAll<HTMLElement>('[data-subbar]').forEach((bar) => {
       bar.classList.toggle('frb-hidden', bar.dataset.subbar !== this.activeTab);
     });

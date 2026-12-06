@@ -364,8 +364,8 @@ export class EmceeDynestyToolkitModal {
     void this.runInference();
   }
 
-  public close(): void {
-    this.focusTrap?.deactivate();
+  public close(opts?: { silent?: boolean }): void {
+    this.focusTrap?.deactivate({ restoreFocus: !opts?.silent });
     if (!this.isOpen) return;
     this.isOpen = false;
     this.cancelPendingWork();
@@ -602,15 +602,15 @@ export class EmceeDynestyToolkitModal {
 
           <div class="emcee-dynesty-panels">
             <div id="ed-panel-corner" role="tabpanel" aria-labelledby="ed-tab-corner" data-panel="corner">
-              <canvas class="studio-canvas" data-canvas="corner" width="680" height="440"></canvas>
+              <canvas role="img" class="studio-canvas" data-canvas="corner" width="680" height="440" aria-label="Emcee Dynesty corner posterior plot"></canvas>
               <div class="param-table-wrap" data-role="param-table"></div>
             </div>
             <div id="ed-panel-fit" role="tabpanel" aria-labelledby="ed-tab-fit" data-panel="fit" hidden>
-              <canvas class="studio-canvas" data-canvas="fit" width="680" height="440"></canvas>
+              <canvas role="img" class="studio-canvas" data-canvas="fit" width="680" height="440" aria-label="Emcee Dynesty fit plot"></canvas>
               <div class="evidence-banner" data-role="evidence-banner"></div>
             </div>
             <div id="ed-panel-diagnostics" role="tabpanel" aria-labelledby="ed-tab-diagnostics" data-panel="diagnostics" hidden>
-              <canvas class="studio-canvas" data-canvas="diagnostics" width="680" height="440"></canvas>
+              <canvas role="img" class="studio-canvas" data-canvas="diagnostics" width="680" height="440" aria-label="Emcee Dynesty diagnostics plot"></canvas>
             </div>
             <div id="ed-panel-export" role="tabpanel" aria-labelledby="ed-tab-export" data-panel="export" hidden>
               <div class="export-toolbar">

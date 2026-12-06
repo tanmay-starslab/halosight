@@ -1119,6 +1119,14 @@ async fn stream_response_to_disk_cache_with_resume(
                 requested_offset
             }
             _ => {
+                let root_cleanup = cache.root().to_path_buf();
+                let dest_cleanup = dest.to_path_buf();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let (p, pm) = part_paths_for_dest(&dest_cleanup);
+                    remove_confined_if_exists(&root_cleanup, &p);
+                    remove_confined_if_exists(&root_cleanup, &pm);
+                })
+                .await;
                 return Err(BodyError::Read(
                     "Upstream 206 Partial Content returned unexpected Content-Range".into(),
                 ));
@@ -5642,6 +5650,229 @@ mod tests {
         assert_eq!(fin_bytes, b"HEAD_TAIL");
 
         slow_srv.abort();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn test_invalid_206_content_range_cleans_stale_part_and_recovers() {
+        use axum::{routing::get, Router};
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use tokio::io::AsyncReadExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "cgs-invalid-206-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let cache_dir = root.join("cache");
+        let state = AppState::new("ui/dist", &cache_dir);
+
+        // Seed a stale `.part` file so the first request sends `Range: bytes=4-`
+        let dest = cache_dir.join("hf/repo/resolve/main/cube.bin");
+        let (part_path, part_meta_path) = part_paths_for_dest(&dest);
+        std::fs::create_dir_all(dest.parent().unwrap()).unwrap();
+        std::fs::write(&part_path, b"PART").unwrap();
+        std::fs::write(&part_meta_path, b"{}").unwrap();
+
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let saw_range_on_second = Arc::new(AtomicUsize::new(0));
+        let attempts_c = Arc::clone(&attempts);
+        let saw_range_c = Arc::clone(&saw_range_on_second);
+        let mock = Router::new().route(
+            "/cube.bin",
+            get(move |headers: axum::http::HeaderMap| {
+                let att = Arc::clone(&attempts_c);
+                let saw = Arc::clone(&saw_range_c);
+                async move {
+                    let n = att.fetch_add(1, Ordering::SeqCst);
+                    if n == 0 {
+                        // Upstream returns 206 with mismatched Content-Range start (bytes 0-3/10 instead of 4-...)
+                        (
+                            StatusCode::PARTIAL_CONTENT,
+                            [(axum::http::header::CONTENT_RANGE, "bytes 0-3/10")],
+                            "PART",
+                        )
+                            .into_response()
+                    } else {
+                        if headers.contains_key(axum::http::header::RANGE) {
+                            saw.fetch_add(1, Ordering::SeqCst);
+                        }
+                        (StatusCode::OK, "CLEAN_FULL_PAYLOAD").into_response()
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock).await;
+        });
+
+        let url = format!("http://{addr}/cube.bin");
+        let first = fetch_and_cache_to_disk_with_opts(&state, &url, &dest, None, false, true).await;
+        assert!(
+            first.is_err(),
+            "first request with mismatched 206 Content-Range must fail"
+        );
+        assert!(
+            !part_path.exists(),
+            "stale .part file must be removed on invalid 206 Content-Range"
+        );
+        assert!(
+            !part_meta_path.exists(),
+            "stale .part.meta file must be removed on invalid 206 Content-Range"
+        );
+
+        let (mut file, hdr) =
+            fetch_and_cache_to_disk_with_opts(&state, &url, &dest, None, false, true)
+                .await
+                .expect("retry after invalid 206 must recover cleanly from byte 0");
+        assert_eq!(hdr, "MISS");
+        assert_eq!(
+            saw_range_on_second.load(Ordering::SeqCst),
+            0,
+            "retry must not send stale Range header"
+        );
+        let mut out = Vec::new();
+        file.read_to_end(&mut out).await.unwrap();
+        assert_eq!(out, b"CLEAN_FULL_PAYLOAD");
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[tokio::test]
+    async fn test_hf_cache_upstream_miss_hit_prefer_local_and_etag_revalidation() {
+        use axum::{routing::get, Router};
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use tokio::io::AsyncReadExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "cgs-hf-cache-flow-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let cache_dir = root.join("cache");
+        let state = AppState::new("ui/dist", &cache_dir)
+            .with_disk_cache(
+                cgs_core::atlas::DiskCache::new(&cache_dir)
+                    .with_ttls(Duration::from_secs(60), Duration::from_secs(60)),
+            )
+            .with_hf_token("hf_secret_test_token");
+
+        let upstream_hits = Arc::new(AtomicUsize::new(0));
+        let reval_304_hits = Arc::new(AtomicUsize::new(0));
+        let auth_leaked = Arc::new(AtomicUsize::new(0));
+        let hits_c = Arc::clone(&upstream_hits);
+        let r304_c = Arc::clone(&reval_304_hits);
+        let leak_c = Arc::clone(&auth_leaked);
+
+        let mock = Router::new().route(
+            "/catalog.json",
+            get(move |headers: axum::http::HeaderMap| {
+                let h = Arc::clone(&hits_c);
+                let r = Arc::clone(&r304_c);
+                let l = Arc::clone(&leak_c);
+                async move {
+                    h.fetch_add(1, Ordering::SeqCst);
+                    if headers.contains_key(axum::http::header::AUTHORIZATION) {
+                        // Localhost mock is not huggingface.co, so hf_token must NOT be forwarded!
+                        l.fetch_add(1, Ordering::SeqCst);
+                    }
+                    if headers
+                        .get(axum::http::header::IF_NONE_MATCH)
+                        .and_then(|v| v.to_str().ok())
+                        == Some("\"etag-v1\"")
+                    {
+                        r.fetch_add(1, Ordering::SeqCst);
+                        return (
+                            StatusCode::NOT_MODIFIED,
+                            [(axum::http::header::ETAG, "\"etag-v1\"")],
+                        )
+                            .into_response();
+                    }
+                    (
+                        StatusCode::OK,
+                        [(axum::http::header::ETAG, "\"etag-v1\"")],
+                        r#"{"items":[1,2,3]}"#,
+                    )
+                        .into_response()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock).await;
+        });
+
+        let url = format!("http://{addr}/catalog.json");
+        let dest = cache_dir.join("hf/test/catalog.json");
+
+        // 1. Cold fetch -> MISS
+        let (mut f1, hdr1) =
+            fetch_and_cache_to_disk_with_opts(&state, &url, &dest, None, false, false)
+                .await
+                .unwrap();
+        assert_eq!(hdr1, "MISS");
+        let mut b1 = Vec::new();
+        f1.read_to_end(&mut b1).await.unwrap();
+        assert_eq!(b1, br#"{"items":[1,2,3]}"#);
+        assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            auth_leaked.load(Ordering::SeqCst),
+            0,
+            "hf_token must never be forwarded to non-huggingface.co hosts"
+        );
+
+        // 2. Warm fetch -> HIT without contacting upstream
+        let (_, hdr2) =
+            fetch_and_cache_to_disk_with_opts(&state, &url, &dest, None, false, false)
+                .await
+                .unwrap();
+        assert_eq!(hdr2, "HIT");
+        assert_eq!(upstream_hits.load(Ordering::SeqCst), 1);
+
+        // 3. Age the cached file past TTL -> with prefer_local=true, serves STALE offline without upstream
+        let stale_time = std::time::SystemTime::now() - Duration::from_secs(300);
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&dest)
+            .unwrap()
+            .set_modified(stale_time)
+            .unwrap();
+        let (_, hdr3) =
+            fetch_and_cache_to_disk_with_opts(&state, &url, &dest, None, true, false)
+                .await
+                .unwrap();
+        assert_eq!(hdr3, "STALE");
+        assert_eq!(
+            upstream_hits.load(Ordering::SeqCst),
+            1,
+            "prefer_local must serve stale cached file without hitting upstream"
+        );
+
+        // 4. With prefer_local=false, revalidates via If-None-Match -> 304 -> HIT (refreshed)
+        let (_, hdr4) =
+            fetch_and_cache_to_disk_with_opts(&state, &url, &dest, None, false, false)
+                .await
+                .unwrap();
+        assert_eq!(hdr4, "HIT");
+        assert_eq!(reval_304_hits.load(Ordering::SeqCst), 1);
+
+        srv.abort();
         let _ = std::fs::remove_dir_all(&root);
     }
 }
