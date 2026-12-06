@@ -6,6 +6,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import unittest
 from pathlib import Path
@@ -27,17 +28,18 @@ class TestPackagingArtifacts(unittest.TestCase):
         from_lines = re.findall(r"(?im)^FROM\s+.+$", text)
         self.assertGreaterEqual(len(from_lines), 3, "Dockerfile must have >= 3 stages (UI, Rust, runtime)")
         self.assertRegex(text, r"(?im)^FROM\s+node:22\S*\s+AS\s+ui-builder\b")
-        self.assertRegex(text, r"(?im)^FROM\s+rust:\S+\s+AS\s+rust-builder\b")
+        self.assertRegex(text, r"(?im)^FROM\s+rust:\d+\.\d+\.\d+-bookworm\s+AS\s+rust-builder\b")
         self.assertRegex(text, r"(?im)^FROM\s+debian:\S*-slim\s+AS\s+runtime\b")
 
         self.assertIn("npm run build", text)
         self.assertIn("scripts/cgs_backends_probe.py", text)
-        self.assertIn("cargo build --release --bin cgs-server", text)
+        self.assertIn("Cargo.lock", text)
+        self.assertIn("cargo build --locked --release --bin cgs-server", text)
         self.assertIn("/app/ui/dist", text)
         self.assertIn("/app/portals", text)
         self.assertIn("/app/scripts", text)
         self.assertIn("python3", text)
-        self.assertIn('pip install --no-cache-dir numpy h5py scipy "yt>=4.3,<5"', text)
+        self.assertRegex(text, r"pip install --no-cache-dir numpy==\S+ h5py==\S+ scipy==\S+ yt==\S+")
         self.assertIn("CGS_UI_DIR", text)
         self.assertIn("CGS_PORTALS_DIR", text)
         self.assertIn("CGS_SCRIPTS_DIR", text)
@@ -71,9 +73,12 @@ class TestPackagingArtifacts(unittest.TestCase):
         text = def_path.read_text(encoding="utf-8")
 
         self.assertIn("Bootstrap: docker", text)
+        self.assertRegex(text, r"(?m)^From:\s*rust:\d+\.\d+\.\d+-bookworm$")
+        self.assertIn("Cargo.lock /build/Cargo.lock", text)
+        self.assertIn("cargo build --locked --release --bin cgs-server", text)
         self.assertIn("scripts/cgs_backends_probe.py", text)
         self.assertIn("/opt/halosight/scripts", text)
-        self.assertIn('pip install --no-cache-dir numpy h5py scipy "yt>=4.3,<5"', text)
+        self.assertRegex(text, r"pip install --no-cache-dir numpy==\S+ h5py==\S+ scipy==\S+ yt==\S+")
         self.assertIn("CGS_SCRIPTS_DIR", text)
         self.assertIn("CGS_HDF5_BRIDGE", text)
         for section in ("%labels", "%help", "%files", "%post", "%environment", "%runscript", "%test"):
@@ -287,6 +292,43 @@ class TestPackagingArtifacts(unittest.TestCase):
 
         self.assertTrue((ROOT / "python" / "cgs_client" / "cgs_client" / "__init__.py").is_file())
         self.assertTrue((ROOT / "python" / "cgs_client" / "cgs_client" / "client.py").is_file())
+
+    def test_lockfiles_pinned_toolchain_and_dmg_shellcheck(self) -> None:
+        gitignore = (ROOT / ".gitignore").read_text(encoding="utf-8")
+        self.assertNotIn("Cargo.lock", gitignore.splitlines())
+        self.assertTrue((ROOT / "Cargo.lock").is_file(), "Missing root Cargo.lock")
+        self.assertTrue((ROOT / "src-tauri" / "Cargo.lock").is_file(), "Missing src-tauri/Cargo.lock")
+
+        tc_file = ROOT / "rust-toolchain.toml"
+        self.assertTrue(tc_file.is_file(), "Missing rust-toolchain.toml")
+        tc_match = re.search(r'(?m)^channel\s*=\s*"(\d+\.\d+\.\d+)"', tc_file.read_text(encoding="utf-8"))
+        self.assertIsNotNone(tc_match, "rust-toolchain.toml must pin an exact semver channel")
+        pinned_rust = tc_match.group(1)
+
+        dockerfile = (ROOT / "Dockerfile").read_text(encoding="utf-8")
+        self.assertIn(f"rust:{pinned_rust}-bookworm", dockerfile)
+        def_text = (ROOT / "packaging" / "halosight.def").read_text(encoding="utf-8")
+        self.assertIn(f"From: rust:{pinned_rust}-bookworm", def_text)
+
+        for wf_name in ("ci.yml", "release.yml"):
+            wf = (ROOT / ".github" / "workflows" / wf_name).read_text(encoding="utf-8")
+            self.assertNotIn("dtolnay/rust-toolchain@stable", wf)
+            self.assertIn(f"toolchain: {pinned_rust}", wf)
+            self.assertIn("--locked", wf)
+
+        dmg_script = ROOT / "scripts" / "build-macos-dmg.sh"
+        self.assertIn("--locked", dmg_script.read_text(encoding="utf-8"))
+        syntax = subprocess.run(["bash", "-n", str(dmg_script)], capture_output=True, text=True, check=False)
+        self.assertEqual(syntax.returncode, 0, syntax.stderr)
+        shellcheck = shutil.which("shellcheck")
+        if shellcheck is not None:
+            sc_res = subprocess.run(
+                [shellcheck, str(dmg_script), str(ROOT / "scripts" / "halosight-hpc")],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(sc_res.returncode, 0, f"shellcheck failed:\n{sc_res.stdout}\n{sc_res.stderr}")
 
     def test_third_party_licenses_bundled_and_portal_links_local(self) -> None:
         notices_path = ROOT / "THIRD_PARTY_LICENSES.md"

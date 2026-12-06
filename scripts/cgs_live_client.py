@@ -62,6 +62,8 @@ MAX_NOTIFICATIONS = 1000
 
 try:
     from _cgs_http_common import (
+        BINARY_ACCEPT,
+        BINARY_MIME,
         _IDEMPOTENT_HTTP_METHODS,
         _TASK_ID_RE,
         _TOOLKIT_SLUG_RE,
@@ -71,6 +73,7 @@ try:
         _resolve_ssl_context,
         _validate_no_crlf,
         _validate_timeout,
+        decode_binary_payload,
         validate_base_url,
         validate_task_id,
         validate_toolkit_id,
@@ -78,6 +81,8 @@ try:
 except ImportError:
     try:
         from scripts._cgs_http_common import (
+            BINARY_ACCEPT,
+            BINARY_MIME,
             _IDEMPOTENT_HTTP_METHODS,
             _TASK_ID_RE,
             _TOOLKIT_SLUG_RE,
@@ -87,6 +92,7 @@ except ImportError:
             _resolve_ssl_context,
             _validate_no_crlf,
             _validate_timeout,
+            decode_binary_payload,
             validate_base_url,
             validate_task_id,
             validate_toolkit_id,
@@ -97,6 +103,8 @@ except ImportError:
             sys.path.insert(0, _script_dir)
         try:
             from _cgs_http_common import (
+                BINARY_ACCEPT,
+                BINARY_MIME,
                 _IDEMPOTENT_HTTP_METHODS,
                 _TASK_ID_RE,
                 _TOOLKIT_SLUG_RE,
@@ -106,16 +114,22 @@ except ImportError:
                 _resolve_ssl_context,
                 _validate_no_crlf,
                 _validate_timeout,
+                decode_binary_payload,
                 validate_base_url,
                 validate_task_id,
                 validate_toolkit_id,
             )
         except ImportError:
             # Standalone single-file fallback when copied without sibling `_cgs_http_common.py`.
+            BINARY_MIME = "application/x-cgs-bin"
+            BINARY_ACCEPT = f"{BINARY_MIME}, application/json;q=0.9"
             _TOOLKIT_SLUG_RE = re.compile(r"^[a-z0-9_-]+$")
             _TASK_ID_RE = re.compile(r"^[A-Za-z0-9._-]+$")
             _TRANSIENT_HTTP_STATUSES = frozenset({429, 502, 503, 504})
             _IDEMPOTENT_HTTP_METHODS = frozenset({"GET", "HEAD", "OPTIONS", "PUT", "DELETE"})
+
+            def decode_binary_payload(raw: bytes) -> Any:
+                raise RuntimeError("CGSBIN01 decoder requires scripts/_cgs_http_common.py")
 
             def _is_retryable_request(method: str, headers: Any = None) -> bool:
                 if method.upper() in _IDEMPOTENT_HTTP_METHODS:
@@ -859,12 +873,13 @@ class HaloSightLiveClient:
         *,
         extra_headers: dict[str, str] | None = None,
         title: str | None = None,
+        binary: bool = False,
     ) -> CgsResult:
         _validate_no_crlf(path, "path")
         if self.token is not None:
             _validate_no_crlf(self.token, "token")
         full_path = f"{self._base_path}{path}" if self._base_path else path
-        headers = {"Accept": "application/json"}
+        headers = {"Accept": BINARY_ACCEPT if binary else "application/json"}
         if self.token:
             headers["Authorization"] = f"Bearer {self.token}"
         if extra_headers:
@@ -905,10 +920,14 @@ class HaloSightLiveClient:
                     raise RuntimeError(
                         f"{method} {full_path} returned HTTP {resp.status}: {raw.decode('utf-8', 'replace')}"
                     )
+                ct = (resp.getheader("Content-Type") or "").split(";")[0].strip().lower()
                 try:
-                    text = raw.decode("utf-8")
-                    parsed = json.loads(text) if text.strip() else {}
-                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    if ct == BINARY_MIME:
+                        parsed = decode_binary_payload(raw)
+                    else:
+                        text = raw.decode("utf-8")
+                        parsed = json.loads(text) if text.strip() else {}
+                except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
                     raise RuntimeError(
                         f"{method} {full_path} returned non-JSON HTTP {resp.status} response: {exc}"
                     ) from exc
@@ -1031,6 +1050,7 @@ class HaloSightLiveClient:
         impact_b_kpc: float | None = None,
         azimuth_deg: float = 0.0,
         inclination_deg: float = 45.0,
+        binary: bool = False,
         **kwargs: Any,
     ) -> CgsResult:
         """Cast a 3D sightline via `POST /api/ray/cast` using `RayCastApiRequest` schema."""
@@ -1075,20 +1095,33 @@ class HaloSightLiveClient:
             ray["hubble_flow"] = bool(hubble_flow)
 
         payload: dict[str, Any] = {"ray": ray, **kwargs}
-        return self._http_json("POST", "/api/ray/cast", payload, title="Sightline Ray Cast")
+        return self._http_json(
+            "POST",
+            "/api/ray/cast",
+            payload,
+            title="Sightline Ray Cast",
+            **({"binary": True} if binary else {}),
+        )
 
-    def spectrum(self, payload: dict[str, Any] | None = None) -> CgsResult:
+    def spectrum(self, payload: dict[str, Any] | None = None, *, binary: bool = False) -> CgsResult:
+        opts: dict[str, Any] = {"binary": True} if binary else {}
         if payload is None:
-            return self._http_json("GET", "/api/spectrum", title="16-Ion Absorption Spectrum")
-        return self._http_json("POST", "/api/spectrum", payload, title="16-Ion Absorption Spectrum")
+            return self._http_json("GET", "/api/spectrum", title="16-Ion Absorption Spectrum", **opts)
+        return self._http_json("POST", "/api/spectrum", payload, title="16-Ion Absorption Spectrum", **opts)
 
     def roi_histogram(self, payload: dict[str, Any]) -> CgsResult:
         """Call `POST /api/roi/histogram` for 3D ROI cell distributions."""
         return self._http_json("POST", "/api/roi/histogram", payload, title="3D ROI Histogram")
 
-    def ray_bundle(self, payload: dict[str, Any]) -> CgsResult:
+    def ray_bundle(self, payload: dict[str, Any], *, binary: bool = False) -> CgsResult:
         """Call `POST /api/ray/bundle` for n x n 16-ion sightline bundles."""
-        return self._http_json("POST", "/api/ray/bundle", payload, title="16-Ion Ray Bundle")
+        return self._http_json(
+            "POST",
+            "/api/ray/bundle",
+            payload,
+            title="16-Ion Ray Bundle",
+            **({"binary": True} if binary else {}),
+        )
 
     # ------------------------------------------------------------------
     # Waves 28B–42A Full-Observatory Typed API Methods
@@ -1202,6 +1235,7 @@ class HaloSightLiveClient:
         preset: str | None = None,
         nx: int | None = None,
         ny: int | None = None,
+        binary: bool = False,
         **kwargs: Any,
     ) -> CgsResult:
         """Call `POST /api/projections/map` for X-Ray SB, Compton-y, FRB DM & Faraday RM maps."""
@@ -1228,7 +1262,11 @@ class HaloSightLiveClient:
             }
         )
         return self._http_json(
-            "POST", "/api/projections/map", payload, title="Multi-Messenger Maps"
+            "POST",
+            "/api/projections/map",
+            payload,
+            title="Multi-Messenger Maps",
+            **({"binary": True} if binary else {}),
         )
 
     def xray_microcalorimeter(
@@ -1626,20 +1664,36 @@ class HaloSightLiveClient:
                 body["preset_id"] = alias_preset
         return self._http_json("POST", "/api/jwst-nebular/analyze", body, title="JWST Nebular Analysis")
 
-    def maps_render(self, payload: dict[str, Any] | None = None, **kwargs: Any) -> CgsResult:
+    def maps_render(
+        self, payload: dict[str, Any] | None = None, *, binary: bool = False, **kwargs: Any
+    ) -> CgsResult:
         """Render a 2D temet-style field map (`POST /api/maps/render`)."""
         body = {**(payload or {}), **kwargs}
-        return self._http_json("POST", "/api/maps/render", body, title="2D Field Map")
+        return self._http_json(
+            "POST",
+            "/api/maps/render",
+            body,
+            title="2D Field Map",
+            **({"binary": True} if binary else {}),
+        )
 
     def maps_fits(self, payload: dict[str, Any] | None = None, **kwargs: Any) -> bytes:
         """Render a 2D field map as raw FITS/WCS bytes (`POST /api/maps/fits`)."""
         body = {**(payload or {}), **kwargs}
         return self._http_bytes("POST", "/api/maps/fits", body, accept="application/fits")
 
-    def maps_panel_grid(self, payload: dict[str, Any] | None = None, **kwargs: Any) -> CgsResult:
+    def maps_panel_grid(
+        self, payload: dict[str, Any] | None = None, *, binary: bool = False, **kwargs: Any
+    ) -> CgsResult:
         """Render a synchronized multi-panel 2D field map grid (`POST /api/maps/panel-grid`)."""
         body = {**(payload or {}), **kwargs}
-        return self._http_json("POST", "/api/maps/panel-grid", body, title="2D Map Panel Grid")
+        return self._http_json(
+            "POST",
+            "/api/maps/panel-grid",
+            body,
+            title="2D Map Panel Grid",
+            **({"binary": True} if binary else {}),
+        )
 
     # ------------------------------------------------------------------
     # Waves 59B-65B Science Labs & Standard FITS Exporters

@@ -156,11 +156,16 @@ function decodeSingleLevelF32(
   } else {
     for (let i = 0; i < n; i++) {
       const v = src[i];
-      const norm = Number.isFinite(v) ? Math.max(0, Math.min(1, (v - minVal) * invSpan)) : 0;
-      out[i] = norm;
-      const bin = Math.min(lastBin, Math.floor(norm * histBins));
-      histogram[bin]++;
-      if (packedU8) packedU8[i] = Math.round(norm * 255);
+      if (Number.isFinite(v)) {
+        const norm = Math.max(0, Math.min(1, (v - minVal) * invSpan));
+        out[i] = norm;
+        const bin = Math.min(lastBin, Math.floor(norm * histBins));
+        histogram[bin]++;
+        if (packedU8) packedU8[i] = Math.round(norm * 255);
+      } else {
+        out[i] = 0;
+        if (packedU8) packedU8[i] = 0;
+      }
     }
   }
 
@@ -263,7 +268,7 @@ export function decodeVolumeBufferCore(
     const perLevel = Math.floor(payloadBytes / levelCount);
     cubeDim = cgs3 ? cgs3.dimX : Math.round(Math.cbrt(perLevel));
     const expectedPerLevel = cubeDim * cubeDim * cubeDim;
-    if (cubeDim < 2 || cubeDim > MAX_VOLUME_DIM || expectedPerLevel * levelCount > payloadBytes) {
+    if (cubeDim < 2 || cubeDim > MAX_VOLUME_DIM || expectedPerLevel * levelCount !== payloadBytes) {
       throw new Error(
         `Invalid u8 volume buffer length (${payloadBytes} bytes for ${levelCount} level(s))`,
       );
@@ -340,14 +345,18 @@ export function decodeSvoBrickBufferCore(
     : 16;
 
   const src = new Uint8Array(buffer);
-  const count = Math.min(src.length, expected);
+  if (src.length !== expected) {
+    throw new Error(
+      `Invalid SVO brick buffer length (${src.length} bytes); expected ${expected} bytes for paddedDim=${paddedDim}`,
+    );
+  }
   const normalizedF32 = new Float32Array(new ArrayBuffer(expected * 4));
   const quantizedU8 = new Uint8Array(new ArrayBuffer(expected));
   const histogram = new Uint32Array(new ArrayBuffer(histBins * 4));
 
   const lastBin = histBins - 1;
   let nonEmptyVoxels = 0;
-  for (let i = 0; i < count; i++) {
+  for (let i = 0; i < expected; i++) {
     const b = src[i];
     quantizedU8[i] = b;
     const norm = b / 255;
@@ -355,9 +364,6 @@ export function decodeSvoBrickBufferCore(
     if (b > 0) nonEmptyVoxels++;
     const bin = Math.min(lastBin, Math.floor(norm * histBins));
     histogram[bin]++;
-  }
-  if (count < expected) {
-    histogram[0] += expected - count;
   }
 
   return {

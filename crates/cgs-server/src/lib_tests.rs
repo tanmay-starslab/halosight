@@ -494,6 +494,7 @@ use std::io::Read;
             "length_kpc": 480.0
         });
         let resp = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -512,6 +513,35 @@ use std::io::Read;
         assert_eq!(v["attribution"]["velocity_kms"].as_array().unwrap().len(), 4096);
         let default_seed = cgs_core::SynthesisConfig::default().noise_seed;
         assert_eq!(v["noise_seed"], default_seed.to_string());
+
+        // /api/ray/cast must reject zero-width attribution windows just like /api/spectrum.
+        let mut zero_win = cast.clone();
+        zero_win["attribution"] = serde_json::json!({
+            "ion": "HI",
+            "v_lo_kms": 0.0,
+            "v_hi_kms": 0.0
+        });
+        let resp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ray/cast")
+                    .header("content-type", "application/json")
+                    .body(Body::from(zero_win.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let err: serde_json::Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert!(
+            err["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("non-empty window"),
+            "unexpected error payload: {err}"
+        );
     }
 
     #[tokio::test]
@@ -9398,6 +9428,36 @@ use std::io::Read;
             assert_eq!(esc.status(), StatusCode::FORBIDDEN);
         }
     }
+
+    #[test]
+    fn non_loopback_unauthenticated_warning_matches_bind_and_token() {
+        assert!(non_loopback_unauthenticated_warning("127.0.0.1:8790", None).is_none());
+        assert!(non_loopback_unauthenticated_warning("[::1]:8790", None).is_none());
+        assert!(non_loopback_unauthenticated_warning("localhost:8790", Some("")).is_none());
+
+        let warn = non_loopback_unauthenticated_warning("0.0.0.0:8790", None)
+            .expect("0.0.0.0 without CGS_AUTH_TOKEN must warn");
+        assert!(warn.contains("0.0.0.0:8790"));
+        assert!(warn.contains("CGS_AUTH_TOKEN"));
+
+        assert!(non_loopback_unauthenticated_warning("[::]:8790", Some("   ")).is_some());
+        assert!(non_loopback_unauthenticated_warning("0.0.0.0:8790", Some("secret")).is_none());
+    }
+
+    #[test]
+    fn write_bound_port_file_writes_atomic_0600_port() {
+        let tmp_dir = crate::test_temp::unique_test_dir("cgs_port_file_test");
+        let port_file = tmp_dir.join("nested").join("server.port");
+        write_bound_port_file(&port_file, 41234).expect("write_bound_port_file succeeds");
+        assert_eq!(std::fs::read_to_string(&port_file).unwrap(), "41234\n");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&port_file).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+    }
+
 
 
 

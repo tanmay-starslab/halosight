@@ -8,11 +8,13 @@ import {
   AI_TOOL_ORDER,
   filterAllowedAiTools,
   findBlockedAiTools,
+  getAiModelCapabilities,
   getAiSessionApiKey,
   isAiToolAllowed,
   settingsStore,
   type AiProviderId,
   type AiProviderRuntimeConfig,
+  type AiReasoningEffort,
   type AiToolId,
   type StudioSettings,
 } from '../state/settingsStore';
@@ -207,6 +209,9 @@ export interface AgentPlanAndRunInput {
   sessionApiKey?: string;
   settingsProvider?: string;
   useServerEnv?: boolean;
+  reasoningEffort?: AiReasoningEffort;
+  temperature?: number;
+  maxOutputTokens?: number;
 }
 
 export interface AgentPlanAndRunPayload {
@@ -222,6 +227,9 @@ export interface AgentPlanAndRunPayload {
   base_url?: string;
   api_key?: string;
   use_server_env?: boolean;
+  reasoning_effort?: AiReasoningEffort;
+  temperature?: number;
+  max_tokens?: number;
 }
 
 /**
@@ -270,6 +278,20 @@ export function buildAgentPlanAndRunPayload(
         payload.api_key = resolvedKey;
       } else if (useEnv) {
         payload.use_server_env = true;
+      }
+      const caps = getAiModelCapabilities(provider, payload.model ?? '');
+      if (caps.supportsEffort && input.reasoningEffort) {
+        payload.reasoning_effort = input.reasoningEffort;
+      }
+      if (
+        caps.fixedTemperature === null &&
+        typeof input.temperature === 'number' &&
+        Number.isFinite(input.temperature)
+      ) {
+        payload.temperature = input.temperature;
+      }
+      if (typeof input.maxOutputTokens === 'number' && Number.isFinite(input.maxOutputTokens)) {
+        payload.max_tokens = Math.round(input.maxOutputTokens);
       }
     }
   }
@@ -582,6 +604,9 @@ export interface AiProxyRequestInput {
   settingsProvider?: string;
   useServerEnv?: boolean;
   prompt: string;
+  reasoningEffort?: AiReasoningEffort;
+  temperature?: number;
+  maxOutputTokens?: number;
 }
 
 export interface AiProxyRequestPayload {
@@ -591,6 +616,9 @@ export interface AiProxyRequestPayload {
   api_key?: string;
   use_server_env?: boolean;
   messages: Array<{ role: 'user'; content: string }>;
+  reasoning_effort?: AiReasoningEffort;
+  temperature?: number;
+  max_tokens?: number;
 }
 
 /**
@@ -616,14 +644,30 @@ export function buildAiProxyRequestPayload(input: AiProxyRequestInput): AiProxyR
   }
 
   const trimmedEndpoint = input.endpointUrl?.trim() ?? '';
-  return {
+  const trimmedModel = input.model.trim();
+  const caps = getAiModelCapabilities(input.provider, trimmedModel);
+  const payload: AiProxyRequestPayload = {
     provider: input.provider,
-    model: input.model.trim(),
+    model: trimmedModel,
     ...(trimmedEndpoint ? { endpoint_url: trimmedEndpoint } : {}),
     ...(resolvedApiKey ? { api_key: resolvedApiKey } : {}),
     ...(useServerEnv ? { use_server_env: true } : {}),
     messages: [{ role: 'user', content: input.prompt }],
   };
+  if (caps.supportsEffort && input.reasoningEffort) {
+    payload.reasoning_effort = input.reasoningEffort;
+  }
+  if (
+    caps.fixedTemperature === null &&
+    typeof input.temperature === 'number' &&
+    Number.isFinite(input.temperature)
+  ) {
+    payload.temperature = input.temperature;
+  }
+  if (typeof input.maxOutputTokens === 'number' && Number.isFinite(input.maxOutputTokens)) {
+    payload.max_tokens = Math.round(input.maxOutputTokens);
+  }
+  return payload;
 }
 
 export interface AiExecutionLogEntry {
@@ -1804,6 +1848,7 @@ export class AgentDashboardModal {
       this.activeAgentTaskId = resolvedTaskId ?? null;
 
       const settings = settingsStore.get();
+      const profile = settings.aiProfiles[this.provider as AiProviderId];
       const payload = buildAgentPlanAndRunPayload({
         goal: this.agentGoal,
         policy: this.agentPolicy,
@@ -1819,6 +1864,9 @@ export class AgentDashboardModal {
         sessionApiKey: getAiSessionApiKey() ?? '',
         settingsProvider: settings.aiProvider,
         useServerEnv: this.useServerEnv,
+        reasoningEffort: profile?.reasoningEffort,
+        temperature: profile?.temperature,
+        maxOutputTokens: profile?.maxOutputTokens,
       });
 
       const res = await this.fetchImpl(this.apiUrl('/api/ai/agent/plan-and-run'), {
@@ -2951,15 +2999,20 @@ export class AgentDashboardModal {
     this.renderBody();
 
     try {
+      const settings = settingsStore.get();
+      const profile = settings.aiProfiles[this.provider as AiProviderId];
       const payload = buildAiProxyRequestPayload({
         provider: this.provider,
         model: this.model,
         endpointUrl: this.endpointUrl,
         formApiKey: this.sessionApiKey,
         sessionApiKey: getAiSessionApiKey(),
-        settingsProvider: settingsStore.get().aiProvider,
+        settingsProvider: settings.aiProvider,
         useServerEnv: this.useServerEnv,
         prompt: this.proxyPrompt,
+        reasoningEffort: profile?.reasoningEffort,
+        temperature: profile?.temperature,
+        maxOutputTokens: profile?.maxOutputTokens,
       });
       const res = await this.fetchImpl(this.apiUrl('/api/ai/proxy'), {
         method: 'POST',

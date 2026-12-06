@@ -44,6 +44,8 @@ MAX_RESPONSE_BYTES = 8 * 1024 * 1024  # 8 MiB cap on HTTP response reads
 
 try:
     from _cgs_http_common import (
+        BINARY_ACCEPT,
+        BINARY_MIME,
         _TASK_ID_RE,
         _TOOLKIT_SLUG_RE,
         _TRANSIENT_HTTP_STATUSES,
@@ -52,6 +54,7 @@ try:
         _resolve_ssl_context,
         _validate_no_crlf,
         _validate_timeout,
+        decode_binary_payload,
         validate_base_url,
         validate_task_id,
         validate_toolkit_id,
@@ -59,6 +62,8 @@ try:
 except ImportError:
     try:
         from scripts._cgs_http_common import (
+            BINARY_ACCEPT,
+            BINARY_MIME,
             _TASK_ID_RE,
             _TOOLKIT_SLUG_RE,
             _TRANSIENT_HTTP_STATUSES,
@@ -67,6 +72,7 @@ except ImportError:
             _resolve_ssl_context,
             _validate_no_crlf,
             _validate_timeout,
+            decode_binary_payload,
             validate_base_url,
             validate_task_id,
             validate_toolkit_id,
@@ -76,6 +82,8 @@ except ImportError:
         if _script_dir not in sys.path:
             sys.path.insert(0, _script_dir)
         from _cgs_http_common import (
+            BINARY_ACCEPT,
+            BINARY_MIME,
             _TASK_ID_RE,
             _TOOLKIT_SLUG_RE,
             _TRANSIENT_HTTP_STATUSES,
@@ -84,6 +92,7 @@ except ImportError:
             _resolve_ssl_context,
             _validate_no_crlf,
             _validate_timeout,
+            decode_binary_payload,
             validate_base_url,
             validate_task_id,
             validate_toolkit_id,
@@ -1277,6 +1286,14 @@ def default_http_request(
             with opener.open(req, timeout=validated_timeout) as resp:
                 raw_bytes = _read_bounded(resp, MAX_RESPONSE_BYTES)
                 content_type = (resp.headers.get("Content-Type") or "").lower()
+                if content_type.split(";")[0].strip() == BINARY_MIME:
+                    try:
+                        body = decode_binary_payload(raw_bytes)
+                    except (UnicodeDecodeError, json.JSONDecodeError, ValueError) as exc:
+                        raise RuntimeError(
+                            f"Invalid {BINARY_MIME} HTTP {resp.status} response from HaloSight at {url}: {exc}"
+                        ) from exc
+                    return int(resp.status), body if isinstance(body, dict) else {"result": body}
                 if "application/fits" in content_type or "application/octet-stream" in content_type:
                     return int(resp.status), {
                         "ok": True,
@@ -1413,6 +1430,7 @@ class CgsMcpServer:
         ca_bundle: Optional[str] = None,
         max_retries: Optional[int] = None,
         retry_backoff_s: float = 0.25,
+        binary: Optional[bool] = None,
     ) -> None:
         raw_url = base_url if base_url is not None else os.environ.get("CGS_URL", "http://127.0.0.1:8790")
         self.base_url = validate_base_url(raw_url)
@@ -1433,6 +1451,10 @@ class CgsMcpServer:
             except ValueError:
                 self.timeout_s = 60.0
         self._ssl_context = _resolve_ssl_context(ssl_context, ca_bundle)
+        if binary is not None:
+            self.binary = bool(binary)
+        else:
+            self.binary = os.environ.get("CGS_MCP_BINARY", "").strip().lower() in ("1", "true", "yes")
         if max_retries is not None:
             if isinstance(max_retries, bool) or not isinstance(max_retries, int) or max_retries < 0:
                 raise ValueError(f"max_retries must be a non-negative integer, got {max_retries!r}")
@@ -1492,7 +1514,7 @@ class CgsMcpServer:
             self.user_tools = _load_opt_in_user_tools(raw_user_mod)
 
     def _headers(self) -> Dict[str, str]:
-        headers = {"Accept": "application/json"}
+        headers = {"Accept": BINARY_ACCEPT if self.binary else "application/json"}
         token = self.auth_token.strip()
         if token:
             headers["Authorization"] = f"Bearer {token}"

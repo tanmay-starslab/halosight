@@ -1737,15 +1737,24 @@ class CgsClient:
         self,
         payload: dict[str, Any] | None = None,
         *,
+        binary: bool = False,
         deposition: str | None = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
-        """Render a synchronized multi-panel 2D field map grid (`POST /api/maps/panel-grid`)."""
+        """Render a synchronized multi-panel 2D field map grid (`POST /api/maps/panel-grid`).
+
+        ``binary=True`` fetches panel pixel arrays as lossless raw floats (`application/x-cgs-bin`).
+        """
         body: dict[str, Any] = dict(payload) if payload is not None else {}
         body.update(kwargs)
         if deposition is not None:
             body["deposition"] = deposition
-        return self._request_json("POST", "/api/maps/panel-grid", body)
+        return self._request_json(
+            "POST",
+            "/api/maps/panel-grid",
+            body,
+            **({"binary": True} if binary else {}),
+        )
 
     def projections_map(
         self,

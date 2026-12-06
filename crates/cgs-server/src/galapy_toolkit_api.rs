@@ -1,11 +1,11 @@
-//! Axum HTTP handlers for the Dual-Engine GalaPy Panchromatic UV-to-Radio SED
+//! Axum HTTP handlers for the GalaPy-Inspired Panchromatic UV-to-Radio SED
 //! Modeling & Dust Attenuation Studio (Ronconi et al. 2024; Charlot & Fall 2000):
-//! - `GET /api/toolkits/galapy/status`: Dual-Engine local bridge probe reporting native
-//!   Rust engine readiness and optional local Python `galapy` / `astropy` availability.
-//! - `POST /api/toolkits/galapy/run`: Synthesizes panchromatic UV-to-radio SEDs with
-//!   in-situ/delayed-exponential/log-normal SFHs, two-component birth-cloud + diffuse ISM
-//!   dust attenuation, energy-balanced MBB + PAH dust re-emission, free-free + synchrotron
-//!   radio continuum, and 25-band UV-to-radio photometry.
+//! - `GET /api/toolkits/galapy/status`: Local Python `galapy` / `astropy` detection probe
+//!   (honoring `CGS_PYTHON` before `PATH`) and native Rust analytical preview readiness.
+//! - `POST /api/toolkits/galapy/run`: Synthesizes panchromatic UV-to-radio SEDs using the
+//!   native Rust analytical preview engine (in-situ/delayed-exponential/log-normal SFHs,
+//!   two-component birth-cloud + diffuse ISM dust attenuation, energy-balanced MBB + PAH
+//!   dust re-emission, free-free + synchrotron radio continuum, and 25-band photometry).
 
 use axum::{
     http::StatusCode,
@@ -210,6 +210,14 @@ mod tests {
         let status_val: serde_json::Value = serde_json::from_slice(&status_bytes).unwrap();
         assert_eq!(status_val["native_available"], true);
         assert_eq!(status_val["toolkit"], "galapy");
+        assert!(
+            !status_val["active_engine"]
+                .as_str()
+                .unwrap()
+                .to_ascii_lowercase()
+                .contains("dual-engine"),
+            "status active_engine must not claim Dual-Engine"
+        );
         assert!(status_val["install_command"]
             .as_str()
             .unwrap()

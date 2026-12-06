@@ -1,23 +1,37 @@
-//! Axum HTTP handlers for the Dual-Engine DSPS/Diffstar Differentiable SPS Studio:
-//! - `GET /api/toolkits/dsps/status`: Dual-Engine local bridge probe reporting native
-//!   Rust engine readiness and optional local Python/JAX `dsps` / `diffstar` availability.
-//! - `POST /api/toolkits/dsps/run`: Evaluates differentiable Diffstar main-sequence + quenching
-//!   SFH(t), SSP spectral library convolution across Z(t), Calzetti/Charlot-Fall dust attenuation,
-//!   rest+observed-frame AB magnitudes across JWST/HST/SDSS/LSST filters, exact analytic parameter
-//!   gradients d(SED)/d(lgm_crit, t_quench, A_V), and canonical `run_dsps.py` + BibTeX.
+//! Axum HTTP handlers for the DSPS/Diffstar Differentiable SPS Studio:
+//! - `GET /api/toolkits/dsps/status`: Local bridge probe reporting native Rust analytical
+//!   preview engine readiness and optional local Python/JAX `dsps` / `diffstar` availability
+//!   (respecting `CGS_PYTHON` and HaloSight's managed `jax` environment).
+//! - `POST /api/toolkits/dsps/run`: Seeds defaults from `preset_id` via `curated_dsps_presets()`
+//!   (overlaying explicitly supplied fields) and evaluates the native Rust analytical preview
+//!   Diffstar SFH(t), two-blackbody SSP convolution, Calzetti/Charlot-Fall dust attenuation,
+//!   Madau (1995) IGM transmission, rest+observed-frame AB magnitudes across JWST/HST/SDSS/LSST
+//!   filters, exact analytic parameter gradients d(SED)/d(lgm_crit, t_quench, A_V), and canonical
+//!   `run_dsps.py` + BibTeX.
 
+use crate::AppState;
 use axum::{
+    extract::State,
     http::StatusCode,
     response::{IntoResponse, Response},
     Json,
 };
 use cgs_core::dsps_toolkit::{
-    detect_local_dsps_bridge, run_dsps_toolkit, DspsToolkitRequest, DspsToolkitResult,
+    detect_local_dsps_bridge_with_python, resolve_dsps_request_from_json, run_dsps_toolkit,
+    DspsToolkitResult,
 };
 
 /// `GET /api/toolkits/dsps/status`
-pub async fn dsps_status_handler() -> Response {
-    let res = tokio::task::spawn_blocking(detect_local_dsps_bridge).await;
+pub async fn dsps_status_handler(State(state): State<AppState>) -> Response {
+    let managed_py = state
+        .envs
+        .managed_python_for_toolkit("dsps")
+        .map(|(_, p)| p.to_string_lossy().into_owned());
+    let isolate_managed = managed_py.is_some();
+    let res = tokio::task::spawn_blocking(move || {
+        detect_local_dsps_bridge_with_python(managed_py.as_deref(), isolate_managed)
+    })
+    .await;
     match res {
         Ok(status) => (StatusCode::OK, Json(status)).into_response(),
         Err(e) => (
@@ -29,7 +43,17 @@ pub async fn dsps_status_handler() -> Response {
 }
 
 /// `POST /api/toolkits/dsps/run`
-pub async fn dsps_run_handler(Json(req): Json<DspsToolkitRequest>) -> Response {
+pub async fn dsps_run_handler(Json(raw): Json<serde_json::Value>) -> Response {
+    let req = match resolve_dsps_request_from_json(raw) {
+        Ok(r) => r,
+        Err(msg) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response();
+        }
+    };
     let res = tokio::task::spawn_blocking(move || -> Result<DspsToolkitResult, String> {
         run_dsps_toolkit(&req)
     })
@@ -146,6 +170,57 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("dsps"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn api_toolkits_dsps_run_seeds_preset_id_defaults() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-dsps-preset-api-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let state = AppState::new(tmp.clone(), tmp.join("ui"));
+        let app = build_router(state);
+
+        // Posting only preset_id must seed defaults from curated_dsps_presets()
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/toolkits/dsps/run")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({ "preset_id": "highz_jwst_z6" }).to_string(),
+            ))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        let val: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(val["engine_mode"], "native_analytical_preview");
+        assert_eq!(val["preset_id"], "highz_jwst_z6");
+        assert_eq!(val["redshift"], 6.0);
+        assert_eq!(val["lgm_halo"], 11.2);
+        assert_eq!(val["lg_z_solar"], -1.1);
+
+        // Explicit fields overlay the preset defaults
+        let req2 = Request::builder()
+            .method("POST")
+            .uri("/api/toolkits/dsps/run")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({ "preset_id": "highz_jwst_z6", "a_v": 1.25 }).to_string(),
+            ))
+            .unwrap();
+        let resp2 = app.oneshot(req2).await.unwrap();
+        assert_eq!(resp2.status(), StatusCode::OK);
+        let bytes2 = resp2.into_body().collect().await.unwrap().to_bytes();
+        let val2: serde_json::Value = serde_json::from_slice(&bytes2).unwrap();
+        assert_eq!(val2["redshift"], 6.0);
+        assert_eq!(val2["a_v"], 1.25);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

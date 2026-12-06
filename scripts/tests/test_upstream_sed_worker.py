@@ -216,6 +216,10 @@ def test_run_generates_provenance_posterior_corner_and_script(engine: str) -> No
     assert len(data["corner_marginals"]["pairs_2d"]) == 6
     assert data["reproducible_script"].strip()
     assert "@" in data["bibtex"]
+    if engine == "dsps":
+        assert "10.1093/mnras/stad456" in data["bibtex"]
+        assert "volume  = {521}" in data["bibtex"]
+        assert "pages   = {1741-1756}" in data["bibtex"]
 
 
 @pytest.mark.parametrize("sampler", ["emcee", "dynesty"])
@@ -581,3 +585,18 @@ def test_grizli_export_targets_grizli_1_14_3_api_and_is_marked_export_only() -> 
         args = [None] * (npos + (1 if "self" in sig.parameters else 0))
         sig.bind(*args, **{k: None for k in kw})  # raises TypeError on a bad keyword
     assert grizli.__version__
+
+
+def test_galapy_provenance_is_builtin_preview_and_bibtex_has_doi() -> None:
+    rc, out, err = _run_worker(
+        "run",
+        {"engine": "galapy", "sampler": "builtin_affine_mcmc", "n_walkers": 10, "n_steps": 40, "seed": 5},
+    )
+    assert rc == 0, err
+    data = json.loads(out)
+    assert data["engine"] == "galapy"
+    assert data["engine_mode"] == "builtin_preview"
+    assert "10.1051/0004-6361/202346978" in data["bibtex"]
+    assert "Ronconi2024galapy" in data["bibtex"]
+    assert "from galapy.Galaxy import GXY" in data["reproducible_script"]
+
