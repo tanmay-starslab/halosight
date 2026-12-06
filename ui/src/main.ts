@@ -2983,9 +2983,14 @@ function bootstrap(): () => void {
         return true;
       case 'colossus':
       case 'colossus-toolkit':
-      case 'colossus-studio':
-        openColossusToolkit({ presetId: presetId ?? undefined });
+      case 'colossus-studio': {
+        const params = new URLSearchParams(window.location.search);
+        openColossusToolkit({
+          presetId: presetId ?? undefined,
+          popout: params.get('popout') === '1',
+        });
         return true;
+      }
       case 'pynbody':
       case 'tangos':
       case 'pynbody-tangos':
