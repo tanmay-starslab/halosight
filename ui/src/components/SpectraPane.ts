@@ -678,8 +678,8 @@ function formatCaliperEw(ewMa: number): string {
 }
 
 function interpolateFluxAtVelocity(
-  vel: Float32Array,
-  flux: Float32Array,
+  vel: ArrayLike<number>,
+  flux: ArrayLike<number>,
   vTarget: number,
   ascending: boolean,
 ): number {
@@ -737,9 +737,36 @@ function computeWindowedKinematicsForIon(
     return { ewMa: 0, ewErrMa: 0, logNAod: 0, saturated: false, dv90Kms: 0, vCentroidKms: 0 };
   }
 
-  const ascending = vel[n - 1] >= vel[0];
-  const domainMin = ascending ? vel[0] : vel[n - 1];
-  const domainMax = ascending ? vel[n - 1] : vel[0];
+  // Filter non-finite velocities BEFORE detecting descending/non-monotonic order
+  const pairs: Array<[number, number]> = [];
+  for (let i = 0; i < n; i++) {
+    const vi = Number(vel[i]);
+    if (!Number.isFinite(vi)) continue;
+    const fiRaw = Number(fluxSource[i]);
+    pairs.push([vi, Number.isFinite(fiRaw) ? fiRaw : 1.0]);
+  }
+  const m = pairs.length;
+  if (m < 2) {
+    return { ewMa: 0, ewErrMa: 0, logNAod: 0, saturated: false, dv90Kms: 0, vCentroidKms: 0 };
+  }
+  let isAsc = true;
+  let isDesc = true;
+  for (let i = 1; i < m; i++) {
+    if (pairs[i][0] < pairs[i - 1][0]) isAsc = false;
+    if (pairs[i][0] > pairs[i - 1][0]) isDesc = false;
+  }
+  if (!isAsc) {
+    if (isDesc) {
+      pairs.reverse();
+    } else {
+      pairs.sort((a, b) => a[0] - b[0]);
+    }
+  }
+  const vAsc = pairs.map((p) => p[0]);
+  const fAsc = pairs.map((p) => p[1]);
+
+  const domainMin = vAsc[0];
+  const domainMax = vAsc[m - 1];
   const clampLo = Math.max(domainMin, vLo);
   const clampHi = Math.min(domainMax, vHi);
   if (!(clampHi > clampLo)) {
@@ -747,19 +774,18 @@ function computeWindowedKinematicsForIon(
   }
 
   const vSlice: number[] = [clampLo];
-  const fSlice: number[] = [interpolateFluxAtVelocity(vel, fluxSource, clampLo, ascending)];
+  const fSlice: number[] = [interpolateFluxAtVelocity(vAsc, fAsc, clampLo, true)];
 
-  for (let i = 0; i < n; i++) {
-    const srcIdx = ascending ? i : n - 1 - i;
-    const vi = vel[srcIdx];
+  for (let i = 0; i < m; i++) {
+    const vi = vAsc[i];
     if (vi > clampLo && vi < clampHi) {
       vSlice.push(vi);
-      fSlice.push(fluxSource[srcIdx]);
+      fSlice.push(fAsc[i]);
     }
   }
 
   vSlice.push(clampHi);
-  fSlice.push(interpolateFluxAtVelocity(vel, fluxSource, clampHi, ascending));
+  fSlice.push(interpolateFluxAtVelocity(vAsc, fAsc, clampHi, true));
 
   const atom = getIonAtomicLine(spec.ionId || spec.label, spec.wavelengthA);
   const kin = computeKinematics(vSlice, fSlice, atom.lambda0A, atom.fOsc, pixelSnrFor(spec, snr));

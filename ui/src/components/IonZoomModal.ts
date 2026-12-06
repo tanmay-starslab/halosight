@@ -16,6 +16,7 @@ import {
   computeSembachSavageKinematics,
   drawContinuumOverlay,
   fitLegendreContinuum,
+  resolveContinuumFluxErr,
   suggestContinuumWindows,
   type ContinuumFitResult,
   type ContinuumWindow,
@@ -2329,17 +2330,44 @@ function sampleFluxAtVelocity(
   return fArr[lo] + (fArr[hi] - fArr[lo]) * t;
 }
 
-function sliceSpectrumWindow(
+export function sliceSpectrumWindow(
   vArr: ArrayLike<number>,
   fArr: ArrayLike<number>,
   vMin: number,
   vMax: number,
 ): { vSlice: number[]; fSlice: number[] } {
-  const n = Math.min(vArr.length, fArr.length);
+  const rawN = Math.min(vArr.length, fArr.length);
+  if (rawN < 2 || !Number.isFinite(vMin) || !Number.isFinite(vMax)) {
+    return { vSlice: [], fSlice: [] };
+  }
+
+  // Filter non-finite velocities BEFORE detecting descending/non-monotonic order
+  const pairs: Array<[number, number]> = [];
+  for (let i = 0; i < rawN; i++) {
+    const vi = Number(vArr[i]);
+    if (!Number.isFinite(vi)) continue;
+    const fiRaw = Number(fArr[i]);
+    pairs.push([vi, Number.isFinite(fiRaw) ? fiRaw : 1.0]);
+  }
+  const n = pairs.length;
   if (n < 2) return { vSlice: [], fSlice: [] };
-  const isDesc = vArr[n - 1] < vArr[0];
-  const vAsc = isDesc ? Array.from({ length: n }, (_, i) => vArr[n - 1 - i]) : vArr;
-  const fAsc = isDesc ? Array.from({ length: n }, (_, i) => fArr[n - 1 - i]) : fArr;
+
+  let ascending = true;
+  let descending = true;
+  for (let i = 1; i < n; i++) {
+    if (pairs[i][0] < pairs[i - 1][0]) ascending = false;
+    if (pairs[i][0] > pairs[i - 1][0]) descending = false;
+  }
+  if (!ascending) {
+    if (descending) {
+      pairs.reverse();
+    } else {
+      pairs.sort((a, b) => a[0] - b[0]);
+    }
+  }
+
+  const vAsc = pairs.map((p) => p[0]);
+  const fAsc = pairs.map((p) => p[1]);
 
   const lo = Math.max(vAsc[0], Math.min(vAsc[n - 1], Math.min(vMin, vMax)));
   const hi = Math.max(vAsc[0], Math.min(vAsc[n - 1], Math.max(vMin, vMax)));
@@ -4458,13 +4486,9 @@ export class IonZoomModal {
       this.continuumFit = null;
       return;
     }
-    const { spec, state } = this.context;
+    const { spec } = this.context;
     const obs = spec.noisy.length === spec.velocity.length ? spec.noisy : spec.intrinsic;
-    const snr = Number.isFinite(state.spectraControls.snr) && state.spectraControls.snr > 0
-      ? state.spectraControls.snr
-      : 25;
-    const sigma = 1.0 / snr;
-    const fluxErr = new Float64Array(obs.length).fill(sigma);
+    const fluxErr = resolveContinuumFluxErr(obs.length, spec.fluxErr, this.pixelSnr(this.activeR));
     this.continuumFit = fitLegendreContinuum(
       spec.velocity,
       obs,
@@ -4527,11 +4551,13 @@ export class IonZoomModal {
     const { spec } = this.context;
     const atom = getAtomicParams(spec);
     const atomLine = getIonAtomicLine(spec.ionId || spec.label, atom.lam0A);
-    const fluxSource = this.getActiveFluxSource(spec);
-    const contRelErr =
-      this.continuumFit && (this.continuumMode || this.continuumApplied)
-        ? this.continuumFit.continuumRelErr
-        : null;
+    const hasContFit = Boolean(
+      this.continuumFit &&
+        (this.continuumMode || this.continuumApplied) &&
+        this.continuumFit.normalizedFlux.length === spec.velocity.length,
+    );
+    const contRelErr = hasContFit ? this.continuumFit!.continuumRelErr : null;
+    const fluxSource = hasContFit ? this.continuumFit!.normalizedFlux : this.getActiveFluxSource(spec);
     const pixSnr = this.pixelSnr(this.activeR);
     const ss = computeSembachSavageKinematics(
       spec.velocity,
@@ -4563,12 +4589,14 @@ export class IonZoomModal {
     const { spec } = this.context;
     const atom = getAtomicParams(spec);
     const atomLine = getIonAtomicLine(spec.ionId || spec.label, atom.lam0A);
-    const fluxSource = this.getActiveFluxSource(spec);
     const [vMin, vMax] = this.caliperWindow;
-    const contRelErr =
-      this.continuumFit && (this.continuumMode || this.continuumApplied)
-        ? this.continuumFit.continuumRelErr
-        : null;
+    const hasContFit = Boolean(
+      this.continuumFit &&
+        (this.continuumMode || this.continuumApplied) &&
+        this.continuumFit.normalizedFlux.length === spec.velocity.length,
+    );
+    const contRelErr = hasContFit ? this.continuumFit!.continuumRelErr : null;
+    const fluxSource = hasContFit ? this.continuumFit!.normalizedFlux : this.getActiveFluxSource(spec);
     const pixSnr = this.pixelSnr(this.activeR);
     const ss = computeSembachSavageKinematics(
       spec.velocity,
