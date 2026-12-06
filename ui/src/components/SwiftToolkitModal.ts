@@ -10,6 +10,7 @@ import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist } from '../lib/rovingTablist';
 import { setDetectedOnlyBadge } from '../lib/engineLabel';
+import { McmcSimRealToolsBar } from '../lib/mcmcSimRealTools';
 export type SwiftPresetId =
   | 'eagle_xl'
   | 'colibre'
@@ -675,6 +676,7 @@ export class SwiftToolkitModal {
   private runDebounceTimer: ReturnType<typeof setTimeout> | null = null;
   private previouslyFocused: HTMLElement | null = null;
   private keydownHandler: ((e: KeyboardEvent) => void) | null = null;
+  private realToolsBar: McmcSimRealToolsBar | null = null;
 
   constructor(opts: SwiftToolkitModalOptions = {}) {
     this.opts = opts;
@@ -718,6 +720,7 @@ export class SwiftToolkitModal {
     (firstFocusable ?? dialog).focus();
 
     void this.fetchBridgeStatus();
+    void this.realToolsBar?.refreshEnvStatus();
     void this.runModel();
       this._bindRovingTablists();
   }
@@ -749,6 +752,8 @@ export class SwiftToolkitModal {
       window.removeEventListener('keydown', this.keydownHandler);
       this.keydownHandler = null;
     }
+    this.realToolsBar?.dispose();
+    this.realToolsBar = null;
     if (this.backdrop) {
       this.backdrop.remove();
       this.backdrop = null;
@@ -800,6 +805,7 @@ export class SwiftToolkitModal {
             <button type="button" class="swt-btn" data-swt-action="close" aria-label="Close SWIFT studio">Close</button>
           </div>
         </header>
+        <div data-swt-realtools-slot></div>
         <div class="swt-body">
           <aside class="swt-sidebar" aria-label="SWIFT simulation controls">
             <section class="swt-section">
@@ -938,6 +944,43 @@ export class SwiftToolkitModal {
         this.close();
       }
     });
+
+    const rtSlot = backdrop.querySelector<HTMLElement>('[data-swt-realtools-slot]');
+    if (rtSlot) {
+      this.realToolsBar = new McmcSimRealToolsBar({
+        toolkit: 'swift',
+        envGroup: 'cgm',
+        upstreamLabel: 'swiftsimio',
+        acceptExtensions: ['.hdf5', '.h5', '.csv', '.tsv', '.txt', '.dat', '.fits', '.fit'],
+        uploadHint: 'HDF5 Snapshot / Catalog CSV',
+        getParams: () => ({ ...this.req }),
+        getScriptExport: () =>
+          this.lastResult
+            ? { filename: 'run_swiftsimio.py', content: this.lastResult.run_swiftsimio_py }
+            : null,
+        getJsonExport: () =>
+          this.lastResult
+            ? { filename: `swift_${this.req.preset}.json`, data: this.lastResult }
+            : null,
+        getCsvExport: () => {
+          if (!this.lastResult) return null;
+          return {
+            filename: `swift_baryon_fraction_${this.req.preset}.csv`,
+            headers: ['log_m500c_msun', 'f_gas', 'f_star', 'f_baryon', 'f_gas_obs_fiducial', 'f_baryon_cosmic_ratio'],
+            rows: this.lastResult.baryon_fraction_curve.map((pt) => [
+              pt.log_m500c_msun,
+              pt.f_gas,
+              pt.f_star,
+              pt.f_baryon,
+              pt.f_gas_obs_fiducial,
+              pt.f_baryon_cosmic_ratio,
+            ]),
+          };
+        },
+        onNotify: (msg, detail) => this.opts.onNotify?.(msg, detail),
+      });
+      rtSlot.appendChild(this.realToolsBar.el);
+    }
 
     backdrop.querySelector('[data-swt-action="close"]')?.addEventListener('click', () => {
       this.close();
