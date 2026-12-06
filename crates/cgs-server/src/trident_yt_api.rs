@@ -6,20 +6,24 @@
 //!   and canonical `run_yt_trident.py` + `run_salsa_catalog.py` Python script generators.
 
 use crate::api_helpers::probe_python_with_timeout;
+use crate::backends_api::resolve_python_executable;
+use crate::AppState;
 use axum::{
+    extract::State,
     http::StatusCode,
     response::{IntoResponse, Response},
     Json,
 };
 use cgs_core::trident_yt_toolkit::{run_trident_yt_toolkit, TridentYtRequest, TridentYtResult};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 const STATUS_CACHE_TTL: Duration = Duration::from_secs(60);
 
-static STATUS_CACHE: OnceLock<tokio::sync::Mutex<Option<(Instant, TridentYtEngineStatus)>>> =
+static STATUS_CACHE: OnceLock<tokio::sync::Mutex<HashMap<String, (Instant, TridentYtEngineStatus)>>> =
     OnceLock::new();
 
 /// Dual-Engine availability report for the yt / Trident / SALSA toolkit.
@@ -83,9 +87,16 @@ fn sanitize_executable_label(raw: &str) -> String {
     }
 }
 
-/// Safely probe local Python environment for optional `yt`, `trident`, and `salsa` packages
+/// Safely probe a specific Python interpreter for optional `yt`, `trident`, and `salsa` packages
 /// with a strict subprocess timeout so hung interpreters cannot exhaust Tokio threads.
-pub async fn detect_local_engine_status_async() -> TridentYtEngineStatus {
+///
+/// When `isolated` is `true` (managed `uv` virtualenv), `-I` is passed; when `false` (host
+/// Python, `CGS_PYTHON`, `VIRTUAL_ENV`, or `CONDA_PREFIX`), `-I` is omitted so user
+/// site-packages remain discoverable.
+pub async fn detect_local_engine_status_for_python_async(
+    python_exe: &str,
+    isolated: bool,
+) -> TridentYtEngineStatus {
     const PROBE_CODE: &str = r#"import importlib.metadata as md, importlib.util as iu, json, sys
 def pkg_ver(name):
     if iu.find_spec(name) is None:
@@ -96,8 +107,14 @@ def pkg_ver(name):
         return "installed"
 print(json.dumps({"python": sys.executable, "yt": pkg_ver("yt"), "trident": pkg_ver("trident"), "salsa": pkg_ver("salsa")}))"#;
 
+    let args: &[&str] = if isolated {
+        &["-I", "-c", PROBE_CODE]
+    } else {
+        &["-c", PROBE_CODE]
+    };
+
     let probe: Option<PyProbeOutput> =
-        probe_python_with_timeout("python3", &["-I", "-c", PROBE_CODE], PROBE_TIMEOUT).await;
+        probe_python_with_timeout(python_exe, args, PROBE_TIMEOUT).await;
 
     match probe {
         Some(p) => {
@@ -115,24 +132,36 @@ print(json.dumps({"python": sys.executable, "yt": pkg_ver("yt"), "trident": pkg_
                 salsa_available,
                 salsa_version: p.salsa,
                 external_bridge_ready: yt_available && trident_available,
-                install_command: "pip install yt trident salsa".to_string(),
+                install_command: "pip install yt trident astro-salsa".to_string(),
             }
         }
         None => fallback_native_only_status(),
     }
 }
 
+/// Safely probe the resolved local Python environment for optional `yt`, `trident`, and `salsa`.
+pub async fn detect_local_engine_status_async() -> TridentYtEngineStatus {
+    let python_exe = resolve_python_executable();
+    detect_local_engine_status_for_python_async(&python_exe, false).await
+}
+
 /// `GET /api/toolkits/trident-yt/status`
-pub async fn trident_yt_status_handler() -> Response {
-    let cache = STATUS_CACHE.get_or_init(|| tokio::sync::Mutex::new(None));
+pub async fn trident_yt_status_handler(State(state): State<AppState>) -> Response {
+    let (python_exe, managed_group) = state
+        .envs
+        .toolkit_python("trident-yt", resolve_python_executable);
+    let isolated = managed_group.is_some();
+    let cache_key = format!("{python_exe}|{}", if isolated { "managed" } else { "host" });
+
+    let cache = STATUS_CACHE.get_or_init(|| tokio::sync::Mutex::new(HashMap::new()));
     let mut guard = cache.lock().await;
-    if let Some((cached_at, ref status)) = *guard {
+    if let Some((cached_at, status)) = guard.get(&cache_key) {
         if cached_at.elapsed() < STATUS_CACHE_TTL {
             return (StatusCode::OK, Json(status.clone())).into_response();
         }
     }
-    let status = detect_local_engine_status_async().await;
-    *guard = Some((Instant::now(), status.clone()));
+    let status = detect_local_engine_status_for_python_async(&python_exe, isolated).await;
+    guard.insert(cache_key, (Instant::now(), status.clone()));
     (StatusCode::OK, Json(status)).into_response()
 }
 
@@ -324,6 +353,58 @@ mod tests {
                 !exe.contains('/') && !exe.contains('\\'),
                 "python_executable must not leak raw host filesystem paths: {exe}"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn status_probe_respects_custom_python_interpreter_without_isolated_flag() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let tmp = std::env::temp_dir().join(format!(
+                "cgs-trident-py-probe-{}",
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&tmp).unwrap();
+            let fake_py = tmp.join("fake_cgm_python");
+            // Verify host-mode probe does NOT pass -I (which would strip user site-packages)
+            let script = r#"#!/bin/sh
+for arg in "$@"; do
+  if [ "$arg" = "-I" ]; then
+    echo '{"python":"/custom/bin/fake_cgm_python","yt":null,"trident":null,"salsa":null}'
+    exit 0
+  fi
+done
+echo '{"python":"/custom/bin/fake_cgm_python","yt":"4.4.0","trident":"1.4.2","salsa":"0.2.0"}'
+"#;
+            std::fs::write(&fake_py, script).unwrap();
+            let mut perms = std::fs::metadata(&fake_py).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&fake_py, perms).unwrap();
+
+            let host_status =
+                super::detect_local_engine_status_for_python_async(fake_py.to_str().unwrap(), false)
+                    .await;
+            assert!(host_status.yt_available);
+            assert!(host_status.trident_available);
+            assert!(host_status.salsa_available);
+            assert!(host_status.external_bridge_ready);
+            assert_eq!(host_status.yt_version.as_deref(), Some("4.4.0"));
+            assert_eq!(host_status.trident_version.as_deref(), Some("1.4.2"));
+            assert_eq!(
+                host_status.python_executable.as_deref(),
+                Some("fake_cgm_python")
+            );
+
+            let iso_status =
+                super::detect_local_engine_status_for_python_async(fake_py.to_str().unwrap(), true)
+                    .await;
+            assert!(!iso_status.external_bridge_ready);
+
+            let _ = std::fs::remove_dir_all(&tmp);
         }
     }
 }

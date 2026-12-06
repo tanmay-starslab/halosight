@@ -149,18 +149,20 @@ export class WorkflowStepper {
           .join(' ');
         const cleanTitle = step.title.replace(/\$/g, '');
         return `
-          <button
-            type="button"
-            class="${cls}"
-            data-stepper-index="${idx}"
-            aria-current="${active ? 'step' : 'false'}"
-            aria-label="Step ${idx + 1}: ${escapeHtml(cleanTitle)}"
-            data-tooltip="Step ${idx + 1}: ${escapeHtml(cleanTitle)} (${escapeHtml(step.labBadge)})"
-          >
-            <span class="wf-stepper-num mono">${done ? CHECK_MINI_SVG : idx + 1}</span>
-            ${active ? `<span class="wf-stepper-step-name">${formatMathHtml(step.shortLabel)}</span>` : ''}
-          </button>
-          ${idx < wf.steps.length - 1 ? '<span class="wf-stepper-conn" aria-hidden="true"></span>' : ''}
+          <span class="wf-stepper-item" role="listitem">
+            <button
+              type="button"
+              class="${cls}"
+              data-stepper-index="${idx}"
+              aria-current="${active ? 'step' : 'false'}"
+              aria-label="Step ${idx + 1}: ${escapeHtml(cleanTitle)}"
+              data-tooltip="Step ${idx + 1}: ${escapeHtml(cleanTitle)} (${escapeHtml(step.labBadge)})"
+            >
+              <span class="wf-stepper-num mono">${done ? CHECK_MINI_SVG : idx + 1}</span>
+              ${active ? `<span class="wf-stepper-step-name">${formatMathHtml(step.shortLabel)}</span>` : ''}
+            </button>
+            ${idx < wf.steps.length - 1 ? '<span class="wf-stepper-conn" aria-hidden="true"></span>' : ''}
+          </span>
         `;
       })
       .join('');
