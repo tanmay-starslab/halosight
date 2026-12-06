@@ -5,7 +5,7 @@
   top: 34px;
   left: 0;
   min-width: 244px;
-  max-height: calc(100vh - 56px);
+  max-height: calc(var(--vh, 100vh) - 56px);
   overflow-y: auto;
   padding: 5px;
   background: var(--bg-glass-strong);

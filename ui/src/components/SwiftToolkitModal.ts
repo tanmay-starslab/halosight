@@ -310,7 +310,7 @@ function injectStyles(): void {
 }
 .swt-backdrop.swt-popout .swt-dialog {
   width: 100vw;
-  height: 100vh;
+  height: var(--vh, 100vh);
   border-radius: 0;
   border: none;
   box-shadow: none;

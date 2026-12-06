@@ -6,8 +6,8 @@
 
 .mm-studio-card {
   width: min(1240px, calc(100vw - 28px));
-  height: min(820px, calc(100vh - 28px));
-  max-height: calc(100vh - 28px);
+  height: min(820px, calc(var(--vh, 100vh) - 28px));
+  max-height: calc(var(--vh, 100vh) - 28px);
   background: var(--bg-glass-strong);
   backdrop-filter: var(--glass-blur);
   -webkit-backdrop-filter: var(--glass-blur);

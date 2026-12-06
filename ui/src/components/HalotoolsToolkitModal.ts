@@ -256,7 +256,7 @@ function injectStyles(): void {
 }
 .ht-backdrop.ht-popout .ht-dialog {
   width: 100vw;
-  height: 100vh;
+  height: var(--vh, 100vh);
   border-radius: 0;
   border: none;
 }
