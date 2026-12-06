@@ -53,9 +53,9 @@ const P_GRAV_COEFF: f64 =
     (0.5 * std::f64::consts::PI * G_CGS * MSUN_PER_PC2_TO_CGS * MSUN_PER_PC2_TO_CGS) / K_B_ERG;
 /// Precomputed hydrostatic CNM density coefficient $n_{\rm CNM,hydro}/\Sigma_{\rm gas}^2$ ($T_{\rm CNM}=100\,\mathrm{K}$).
 const N_CNM_HYDRO_COEFF: f64 = P_GRAV_COEFF / (1.1 * 100.0);
-/// Precomputed cell volume conversion coefficient $(M_\odot \cdot X_{\rm H}) / (m_p \cdot \mathrm{kpc}^3)$.
-const CELL_VOL_KPC3_COEFF: f64 =
-    (MSUN_G * HYDROGEN_MASS_FRAC) / (PROTON_MASS_G * KPC_CM * KPC_CM * KPC_CM);
+/// Precomputed cell volume conversion coefficient $M_\odot / (m_p \cdot \mathrm{kpc}^3)$ (multiplied by per-cell $X_{\rm H}$).
+const CELL_VOL_KPC3_PER_XH: f64 =
+    MSUN_G / (PROTON_MASS_G * KPC_CM * KPC_CM * KPC_CM);
 const FOUR_THIRDS_PI: f64 = (4.0 / 3.0) * std::f64::consts::PI;
 const THREE_OVER_FOUR_PI: f64 = 3.0 / (4.0 * std::f64::consts::PI);
 const INV_PI: f64 = 1.0 / std::f64::consts::PI;
@@ -218,7 +218,12 @@ pub fn cell_sfr_density_msun_yr_kpc3(snap: &GasSnapshot, cid: usize) -> f64 {
     if sfr <= 0.0 {
         return 0.0;
     }
-    let vol_kpc3 = cell_volume_kpc3(snap.mass_msun[cid], snap.nh_cm3[cid], snap.hsml_kpc[cid]);
+    let vol_kpc3 = cell_volume_kpc3(
+        snap.mass_msun[cid],
+        snap.nh_cm3[cid],
+        snap.hsml_kpc[cid],
+        snap.cell_x_h(cid),
+    );
     (sfr / vol_kpc3.max(1e-12)).max(0.0)
 }
 
@@ -243,11 +248,11 @@ pub fn cell_sfr_msun_yr(snap: &GasSnapshot, cid: usize) -> f64 {
 }
 
 #[inline]
-fn cell_volume_kpc3(mass_msun: f32, nh_cm3: f32, hsml_kpc: f32) -> f64 {
+fn cell_volume_kpc3(mass_msun: f32, nh_cm3: f32, hsml_kpc: f32, x_h: f64) -> f64 {
     let m = mass_msun as f64;
     let nh = nh_cm3 as f64;
     if m > 0.0 && m.is_finite() && nh > 0.0 && nh.is_finite() {
-        let vol_kpc3 = (m / nh.max(1e-16)) * CELL_VOL_KPC3_COEFF;
+        let vol_kpc3 = (m / nh.max(1e-16)) * (CELL_VOL_KPC3_PER_XH * x_h);
         if vol_kpc3.is_finite() && vol_kpc3 > 0.0 {
             return vol_kpc3;
         }
@@ -655,7 +660,12 @@ pub fn compute_hih2_and_ks(snap: &GasSnapshot, req: &HiH2Request) -> HiH2Result 
                     None => (0.0, 1.0),
                 };
                 // Local cell column estimate Sigma_cell = rho * (2 * R_cell) [Msun/pc^2] blended with pixel surface density
-                let vol_kpc3 = cell_volume_kpc3(snap.mass_msun[i], snap.nh_cm3[i], snap.hsml_kpc[i]);
+                let vol_kpc3 = cell_volume_kpc3(
+                    snap.mass_msun[i],
+                    snap.nh_cm3[i],
+                    snap.hsml_kpc[i],
+                    snap.cell_x_h(i),
+                );
                 let r_cell_pc = ((vol_kpc3 * THREE_OVER_FOUR_PI).cbrt() * 1000.0).max(1.0);
                 let sigma_cell = (m * INV_PI) / (r_cell_pc * r_cell_pc);
                 let sigma_eff = sigma_pix.max(sigma_cell);
@@ -1079,7 +1089,7 @@ mod tests {
             assert!((k13_opt - k13_ref).abs() <= 1.0e-12);
 
             let vol_ref = ((1.0e5 * MSUN_G) / rho_cgs) / (KPC_CM * KPC_CM * KPC_CM);
-            let vol_opt = cell_volume_kpc3(1.0e5_f32, nh as f32, 0.5_f32);
+            let vol_opt = cell_volume_kpc3(1.0e5_f32, nh as f32, 0.5_f32, HYDROGEN_MASS_FRAC);
             let rel_vol = (vol_opt - vol_ref).abs() / vol_ref;
             assert!(rel_vol <= 1.0e-6, "cell_volume parity (f32 input): rel={rel_vol:e}");
         }
