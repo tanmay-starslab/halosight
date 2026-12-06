@@ -1,6 +1,6 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1140 270" width="1140" height="270" role="img" aria-labelledby="pipe-title pipe-desc">
   <title id="pipe-title">HaloSight Radiative-Transfer Physics Pipeline</title>
-  <desc id="pipe-desc">Six-stage pure-Rust pipeline from simulation snapshot or cutout through exact SALSA Voronoi bisector ray-stepping, 4D CLOUDY c17.03 ionization LUT, FP64 Weideman Voigt synthesis, LSF convolution and photon noise, to observational kinematics and Curve of Growth.</desc>
+  <desc id="pipe-desc">Six-stage pure-Rust pipeline from simulation snapshot or cutout through exact SALSA Voronoi bisector ray-stepping, 4D CLOUDY c17.03 and c23.01 ionization LUTs, FP64 Weideman Voigt synthesis, Gaussian and COS LSF convolution and photon noise, to observational kinematics and Curve of Growth.</desc>
   <defs>
     <marker id="pipe-arrow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto">
       <path d="M 0 1.2 L 9 5 L 0 8.8 z" fill="#d9a441"/>
@@ -45,9 +45,9 @@
     <text x="12" y="22" fill="#d9a441" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="600">STAGE 03</text>
     <text x="12" y="42" fill="#f5efe6" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="13" font-weight="600">4D CLOUDY LUT</text>
     <line x1="12" y1="52" x2="148" y2="52" stroke="#2a2a30" stroke-width="1"/>
-    <text x="12" y="72" fill="#a1a1aa" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10">CLOUDY c17.03</text>
+    <text x="12" y="72" fill="#a1a1aa" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10">c17.03 / c23.01</text>
     <text x="12" y="88" fill="#a1a1aa" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10">f_ion(n_H, T, Z, z)</text>
-    <text x="12" y="108" fill="#8e8e98" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5">FG11 UVB + GASS10</text>
+    <text x="12" y="108" fill="#8e8e98" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5">FG11 / FG20 + GASS10</text>
     <text x="12" y="122" fill="#d9a441" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5">&lt; 0.02 dex vs FP32</text>
   </g>
 
@@ -69,7 +69,7 @@
     <text x="12" y="22" fill="#d9a441" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10" font-weight="600">STAGE 05</text>
     <text x="12" y="42" fill="#f5efe6" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', sans-serif" font-size="13" font-weight="600">LSF + Noise</text>
     <line x1="12" y1="52" x2="148" y2="52" stroke="#2a2a30" stroke-width="1"/>
-    <text x="12" y="72" fill="#a1a1aa" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10">Gaussian LSF R</text>
+    <text x="12" y="72" fill="#a1a1aa" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10">Gaussian + COS LSF</text>
     <text x="12" y="88" fill="#a1a1aa" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="10">R = 300..150,000</text>
     <text x="12" y="108" fill="#8e8e98" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5">Seeded SplitMix64</text>
     <text x="12" y="122" fill="#d9a441" font-family="ui-monospace, 'SF Mono', Menlo, Consolas, monospace" font-size="9.5">COS | HIRES | XRISM</text>
