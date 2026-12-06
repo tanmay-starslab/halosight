@@ -13,6 +13,7 @@ import { ModalFocusTrap } from '../lib/modalFocusTrap';
 import { consumeEscapeEvent } from '../lib/modalOverlayGuard';
 import { bindRovingTablist } from '../lib/rovingTablist';
 import { setDetectedOnlyBadge } from '../lib/engineLabel';
+import { Wave3dRealToolsBar } from '../lib/wave3dRealTools';
 export { formatFinite };
 export type SimulationFormat = 'tipsy' | 'gadget' | 'ramses' | 'arepo';
 export type AlignmentMode = 'face_on' | 'edge_on' | 'principal_axes';
@@ -689,6 +690,7 @@ export class PynbodyToolkitModal {
   private fetchTimer: ReturnType<typeof setTimeout> | null = null;
   private requestGen = 0;
   private previouslyFocused: HTMLElement | null = null;
+  private realToolsBar: Wave3dRealToolsBar | null = null;
   private readonly keydownHandler = (e: KeyboardEvent): void => {
     if (!e.defaultPrevented && this.isOpen && e.key === 'Escape' && !this.isPopout) {
       consumeEscapeEvent(e);
@@ -746,6 +748,7 @@ export class PynbodyToolkitModal {
       this.pendingPresetId = null;
     }
     void this.fetchBridgeStatus();
+    void this.realToolsBar?.refreshEnvStatus();
     void this.runModel();
       this._bindRovingTablists();
   }
@@ -781,6 +784,8 @@ export class PynbodyToolkitModal {
     this.focusTrap?.destroy();
     this.close();
     document.removeEventListener('keydown', this.keydownHandler);
+    this.realToolsBar?.dispose();
+    this.realToolsBar = null;
     this.el.remove();
     this.backdrop = null;
   }
@@ -797,7 +802,7 @@ export class PynbodyToolkitModal {
         <header class="pynbody-tk-header">
           <div class="pynbody-tk-title-wrap">
             <h2 id="pynbody-tk-title" class="pynbody-tk-title">pynbody / Tangos Halo &amp; Disk Profiler</h2>
-            <span class="pynbody-tk-engine-badge" data-slot="engine" aria-live="polite">Rust Native Engine</span>
+            <span class="pynbody-tk-engine-badge" data-slot="engine" aria-live="polite">Analytical Preview</span>
           </div>
           <div class="pynbody-tk-actions">
             <button type="button" class="pynbody-tk-btn" data-action="export-py">Export Python Script</button>
@@ -808,6 +813,7 @@ export class PynbodyToolkitModal {
             </button>
           </div>
         </header>
+        <div data-pynbody-realtools-slot></div>
 
         <div class="pynbody-tk-body">
           <aside class="pynbody-tk-sidebar" aria-label="Simulation Halo and Disk Controls">
@@ -1028,6 +1034,86 @@ export class PynbodyToolkitModal {
     });
 
     backdrop.querySelector('[data-action="close"]')?.addEventListener('click', () => this.close());
+    const rtSlot = backdrop.querySelector<HTMLElement>('[data-pynbody-realtools-slot]');
+    if (rtSlot) {
+      this.realToolsBar = new Wave3dRealToolsBar({
+        toolkit: 'pynbody',
+        envGroup: 'cgm',
+        upstreamLabel: 'pynbody + tangos',
+        acceptExtensions: ['.hdf5', '.h5', '.std', '.tipsy', '.csv', '.tsv', '.txt', '.dat', '.json'],
+        uploadHint: 'HDF5 / Tipsy / Particle CSV',
+        getParams: () => ({
+          preset: this.activePresetId,
+          alignment: this.params.alignment,
+          n_bins: 16,
+          log10_m200: this.params.log_m200_msun,
+          concentration: this.params.concentration,
+          r200_kpc: this.lastResponse?.r200_kpc ?? 200.0,
+        }),
+        getScriptExport: () =>
+          this.lastResponse
+            ? { filename: 'run_pynbody_tangos.py', content: this.lastResponse.run_pynbody_tangos_py }
+            : null,
+        getJsonExport: (_prov, _upload, upstreamResult) =>
+          this.lastResponse || upstreamResult?.result
+            ? { filename: `pynbody_${this.activePresetId}.json`, data: this.lastResponse }
+            : null,
+        getCsvExport: (_upload, upstreamResult) => {
+          const bins = upstreamResult?.engine_mode === 'upstream'
+            ? (upstreamResult.result?.profile_bins as Array<Record<string, unknown>> | undefined)
+            : undefined;
+          if (Array.isArray(bins) && bins.length > 0) {
+            return {
+              filename: `pynbody_upstream_profile_${this.activePresetId}.csv`,
+              headers: ['r_kpc', 'density_msun_kpc3', 'mass_enc_msun'],
+              rows: bins.map((pt) => [
+                Number(pt.r_kpc ?? 0),
+                Number(pt.density_msun_kpc3 ?? 0),
+                Number(pt.mass_enc_msun ?? 0),
+              ]),
+            };
+          }
+          if (!this.lastResponse) return null;
+          return {
+            filename: `pynbody_profile_${this.activePresetId}.csv`,
+            headers: [
+              'r_kpc',
+              'rho_dm_msun_kpc3',
+              'sigma_star_msun_kpc2',
+              'sigma_gas_msun_kpc2',
+              'v_circ_kms',
+              'v_dm_kms',
+              'v_disk_kms',
+              'v_gas_kms',
+              'toomre_q_eff',
+            ],
+            rows: this.lastResponse.radial_profile.map((pt) => [
+              pt.r_kpc,
+              pt.rho_dm_msun_kpc3,
+              pt.sigma_star_msun_kpc2,
+              pt.sigma_gas_msun_kpc2,
+              pt.v_circ_kms,
+              pt.v_dm_kms,
+              pt.v_disk_kms,
+              pt.v_gas_kms,
+              pt.toomre_q_eff,
+            ]),
+          };
+        },
+        onStatusChanged: (mode, label) => {
+          const badge = backdrop.querySelector<HTMLElement>('[data-slot="engine"]');
+          if (!badge) return;
+          if (mode === 'upstream') {
+            badge.classList.add('bridge-ready');
+            badge.textContent = label;
+          } else {
+            this.renderEngineBadge();
+          }
+        },
+        onNotify: (msg, detail) => this.opts.onNotify?.(msg, detail),
+      });
+      rtSlot.appendChild(this.realToolsBar.el);
+    }
     backdrop.querySelector('[data-action="export-py"]')?.addEventListener('click', () => this.exportPython());
     backdrop.querySelector('[data-action="copy-bibtex"]')?.addEventListener('click', () => this.copyBibtex());
     backdrop.querySelector('[data-action="popout"]')?.addEventListener('click', () => this.openPopoutWindow());
@@ -1173,14 +1259,20 @@ export class PynbodyToolkitModal {
 
   private renderEngineBadge(): void {
     const badge = this.backdrop?.querySelector<HTMLElement>('[data-slot="engine"]');
-    if (!badge || !this.bridgeStatus) return;
-    if (this.bridgeStatus.external_bridge_ready) {
+    if (!badge) return;
+    if (this.realToolsBar?.getEngineMode() === 'upstream') {
+      return;
+    }
+    if (this.bridgeStatus?.external_bridge_ready) {
       badge.classList.add('bridge-ready');
       setDetectedOnlyBadge(badge, `pynbody ${this.bridgeStatus.pynbody_version ?? ''}, tangos ${this.bridgeStatus.tangos_version ?? ''}`);
+      badge.textContent = `Analytical Preview (pynbody ${this.bridgeStatus.pynbody_version ?? ''} detected)`.replace(/\s+/g, ' ');
     } else {
       badge.classList.remove('bridge-ready');
-      badge.textContent = 'Rust Native Engine (Python export ready)';
-      badge.dataset.tooltip = `Install local bridge: ${this.bridgeStatus.install_command}`;
+      badge.textContent = 'Analytical Preview (Python export ready)';
+      if (this.bridgeStatus?.install_command) {
+        badge.dataset.tooltip = `Install local bridge: ${this.bridgeStatus.install_command}`;
+      }
     }
   }
 

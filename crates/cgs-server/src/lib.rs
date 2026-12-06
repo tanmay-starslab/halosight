@@ -31,6 +31,7 @@ pub mod dm_halos_api;
 pub mod dsps_toolkit_api;
 pub mod dust_pol_api;
 pub mod emcee_dynesty_api;
+pub mod wave3d_realtools_api;
 pub mod enzo_grackle_api;
 pub mod exoplanet_api;
 pub mod fits_export_api;
@@ -2856,6 +2857,14 @@ pub fn build_router_with_cors_origins(state: AppState, extra_origins: Vec<String
             "/api/mcmc-sim/upstream-run",
             post(emcee_dynesty_api::mcmc_sim_upstream_run_handler),
         )
+        .route(
+            "/api/wave3d/inspect-upload",
+            post(wave3d_realtools_api::wave3d_inspect_upload_handler),
+        )
+        .route(
+            "/api/wave3d/upstream-run",
+            post(wave3d_realtools_api::wave3d_upstream_run_handler),
+        )
         .route("/api/camels/analyze", post(camels_api::camels_analyze_handler))
         .route("/api/camels/export", post(camels_api::camels_export_handler));
 
@@ -4985,11 +4994,21 @@ fn fallback_vpfit_bridge_status() -> cgs_core::VpfitBridgeStatus {
 }
 
 fn detect_vpfit_bridge_status() -> cgs_core::VpfitBridgeStatus {
-    let vpfit_cmd = find_executable_in_path(&["vpfit", "vpfit12", "rdgen"]);
-    let voigtfit_cmd = find_executable_in_path(&["VoigtFit", "voigtfit"]);
+    let vpfit_cmd = find_executable_in_path(&["vpfit", "vpfit12"]);
+    let vf_bridge = cgs_core::voigtfit_toolkit::detect_local_voigtfit_bridge();
+    let voigtfit_available = vf_bridge.python_voigtfit_available;
+    let voigtfit_cmd = if voigtfit_available {
+        Some(
+            vf_bridge
+                .python_voigtfit_version
+                .map(|v| format!("python3 (VoigtFit {v})"))
+                .unwrap_or_else(|| "python3".to_string()),
+        )
+    } else {
+        None
+    };
 
     let vpfit_available = vpfit_cmd.is_some();
-    let voigtfit_available = voigtfit_cmd.is_some();
     let recommended_mode = if vpfit_available || voigtfit_available {
         "dual_engine_bridge"
     } else {
