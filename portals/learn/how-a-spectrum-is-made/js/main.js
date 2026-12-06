@@ -30,6 +30,7 @@ import {gateCards} from "./ui/picker.js";
 import {copyLookup, copyFlags, attachCases} from "./copy/derive.js";
 import {loadStoryData, loadEntryData} from "./engine.js";
 import {cellCentre} from "./spectrum/link.js";
+import {installUnifiedTooltip} from "../../../js/unifiedTooltip.js";
 
 const Q = new URLSearchParams(location.search);
 const $ = id => document.getElementById(id);
@@ -90,6 +91,7 @@ function fail(err) {
 }
 
 async function boot() {
+  installUnifiedTooltip();
   const t0 = performance.now();
   const entry = parseEntry(location);
   const reducedMQ = matchMedia("(prefers-reduced-motion: reduce)");

@@ -174,14 +174,17 @@ async fn run_command_bounded_bytes(
     max_stdout_bytes: usize,
     max_stderr_bytes: usize,
 ) -> Result<Vec<u8>, String> {
-    let mut child = tokio::process::Command::new(program)
-        .args(args)
+    let mut cmd = tokio::process::Command::new(program);
+    cmd.args(args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
-        .kill_on_drop(true)
+        .kill_on_drop(true);
+    crate::security::prepare_isolated_subprocess(&mut cmd);
+    let mut child = cmd
         .spawn()
         .map_err(|e| format!("Failed to launch {program} tng_catalog_bridge.py: {e}"))?;
+    let mut pg_guard = crate::security::ChildProcessGroupGuard::new(child.id());
 
     let stdout = child
         .stdout
@@ -208,8 +211,12 @@ async fn run_command_bounded_bytes(
 
     let (status, stdout_bytes, stdout_truncated, stderr_bytes) =
         match tokio::time::timeout(timeout, run_fut).await {
-            Ok(inner) => inner?,
+            Ok(inner) => {
+                pg_guard.disarm();
+                inner?
+            }
             Err(_) => {
+                pg_guard.kill_now();
                 let _ = child.kill().await;
                 let _ = child.wait().await;
                 return Err(format!(
@@ -362,10 +369,7 @@ fn inspect_catalog_blocking(
             return inspect_csv_file(&canonical);
         }
         let mut val = run_catalog_bridge(
-            &[
-                "--inspect".to_string(),
-                canonical.to_string_lossy().into_owned(),
-            ],
+            &[format!("--inspect={}", canonical.to_string_lossy())],
             catalog_bridge_stdout_limit_bytes(None),
         )?;
         redact_inspect_path(&mut val, &canonical);
@@ -402,7 +406,7 @@ fn inspect_catalog_blocking(
             inspect_csv_file(&p)
         } else {
             run_catalog_bridge(
-                &["--inspect".to_string(), p.to_string_lossy().into_owned()],
+                &[format!("--inspect={}", p.to_string_lossy())],
                 catalog_bridge_stdout_limit_bytes(None),
             )
             .map(|mut v| {
@@ -438,25 +442,31 @@ fn inspect_catalog_blocking(
     }))
 }
 
+fn build_extract_bridge_args(
+    path: &Path,
+    snapshot: Option<i32>,
+    group: Option<&str>,
+    max_rows: usize,
+) -> Vec<String> {
+    let mut args = Vec::with_capacity(4);
+    args.push(format!("--extract={}", path.to_string_lossy()));
+    args.push(format!("--max-rows={max_rows}"));
+    if let Some(snap) = snapshot {
+        args.push(format!("--snapshot={snap}"));
+    }
+    if let Some(grp) = group.map(str::trim).filter(|s| !s.is_empty()) {
+        args.push(format!("--group={grp}"));
+    }
+    args
+}
+
 fn load_single_hdf5_table(
     path: &Path,
     snapshot: Option<i32>,
     group: Option<&str>,
     max_rows: usize,
 ) -> Result<CatalogTable, String> {
-    let mut args = Vec::with_capacity(8);
-    args.push("--extract".to_string());
-    args.push(path.to_string_lossy().into_owned());
-    args.push("--max-rows".to_string());
-    args.push(max_rows.to_string());
-    if let Some(snap) = snapshot {
-        args.push("--snapshot".to_string());
-        args.push(snap.to_string());
-    }
-    if let Some(grp) = group.map(str::trim).filter(|s| !s.is_empty()) {
-        args.push("--group".to_string());
-        args.push(grp.to_string());
-    }
+    let args = build_extract_bridge_args(path, snapshot, group, max_rows);
 
     // Deserialize directly from raw bridge stdout bytes into BridgeExtractPayload
     // without building an intermediate serde_json::Value DOM tree.
@@ -1191,5 +1201,85 @@ mod tests {
         assert!(is_csv_path(Path::new("catalog.TSV")));
         assert!(is_csv_path(Path::new("catalog.TAB")));
         assert!(!is_csv_path(Path::new("catalog.h5")));
+    }
+
+    #[test]
+    fn build_extract_bridge_args_binds_values_with_equals_against_option_injection() {
+        let args = build_extract_bridge_args(
+            Path::new("/data/-evil.hdf5"),
+            Some(99),
+            Some("--generate-demo-tng-bundle"),
+            1000,
+        );
+        assert_eq!(
+            args,
+            vec![
+                "--extract=/data/-evil.hdf5",
+                "--max-rows=1000",
+                "--snapshot=99",
+                "--group=--generate-demo-tng-bundle",
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_command_bounded_bytes_scrubs_secrets_and_kills_process_group_on_timeout() {
+        // Verify child does not inherit server secrets set in the parent process
+        const TEST_KEY: &str = "CGS_R5_CATALOG_API_KEY";
+        assert!(crate::terminal_api::should_redact_env_key(TEST_KEY));
+        std::env::set_var(TEST_KEY, "catalog-bridge-secret");
+        let out = run_command_bounded_bytes(
+            "sh",
+            &[
+                "-c".to_string(),
+                "printf '%s|%s|%s' \"${CGS_R5_CATALOG_API_KEY:-unset}\" \"${CGS_AUTH_TOKEN:-unset}\" \"${ANTHROPIC_API_KEY:-unset}\""
+                    .to_string(),
+            ],
+            std::time::Duration::from_secs(5),
+            1024,
+            1024,
+        )
+        .await
+        .expect("env probe should succeed");
+        std::env::remove_var(TEST_KEY);
+        assert_eq!(String::from_utf8_lossy(&out), "unset|unset|unset");
+
+        // Verify timeout kills forked grandchild in the isolated process group
+        let tmp = crate::test_temp::unique_test_dir("cgs-cat-pg-kill");
+        std::fs::create_dir_all(&tmp).unwrap();
+        let pid_file = tmp.join("grandchild.pid");
+        let script = format!(
+            "sleep 30 & echo $! > '{}'; wait",
+            pid_file.to_string_lossy()
+        );
+        let err = run_command_bounded_bytes(
+            "sh",
+            &["-c".to_string(), script],
+            std::time::Duration::from_millis(250),
+            1024,
+            1024,
+        )
+        .await
+        .expect_err("sleeping bridge must time out");
+        assert!(err.contains("timed out"), "unexpected err: {err}");
+
+        if let Ok(raw_pid) = std::fs::read_to_string(&pid_file) {
+            if let Ok(gpid) = raw_pid.trim().parse::<i32>() {
+                extern "C" {
+                    fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
+                }
+                let mut alive = true;
+                for _ in 0..20 {
+                    if unsafe { kill(gpid, 0) } != 0 {
+                        alive = false;
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+                assert!(!alive, "grandchild pid {gpid} must be terminated on timeout");
+            }
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

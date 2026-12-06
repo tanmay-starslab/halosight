@@ -20,10 +20,21 @@ import {
   effectiveRendererPreference,
   headerViewTooltips,
   isResearchOnlyShortcut,
+  isShortcutLabelResearchOnly,
   scaleHasHostHalo,
   settingsControlRules,
+  shortcutLabelToKeyLike,
   terminalPresetState,
 } from '../controlRules';
+import {
+  CGM_SHORTCUT_SCOPE,
+  IN_3D_VIEW_SCOPE,
+  RESEARCH_ONLY_SHORTCUT_NOTE,
+  SHORTCUT_GROUPS,
+  shortcutExplorerNote,
+  shortcutScope,
+} from '../../components/ShortcutsModal';
+import { renderHelpShortcutsHtml } from '../../components/HelpModal';
 import { primaryShortcutAction, type PrimaryShortcutContext, type ShortcutKeyLike } from '../shortcutKeys';
 import { classifyDeviceTier, clampFpsCapToTier } from '../adaptiveFpsGovernor';
 
@@ -246,6 +257,42 @@ describe('controlRules: Explorer blocks Research shortcuts', () => {
 
   it('blocked Alt chords are prevented so Alt+Left does not navigate the browser back', () => {
     assert.match(readUi('main.ts'), /isResearchOnlyShortcut\(e, primaryAction, [\s\S]{0,200}if \(primaryAction \|\| e\.altKey\) e\.preventDefault\(\);/);
+  });
+
+  it('HelpModal reads SHORTCUT_GROUPS and marks tab scopes and Explorer-blocked shortcuts from isResearchOnlyShortcut', () => {
+    const helpSrc = readUi('components/HelpModal.ts');
+    assert.match(helpSrc, /from '\.\/ShortcutsModal'/);
+    assert.ok(!helpSrc.includes('<td><kbd>Space</kbd></td>'), 'HelpModal must not duplicate the shortcut table');
+
+    const html = renderHelpShortcutsHtml();
+    assert.ok(html.includes(CGM_SHORTCUT_SCOPE));
+    assert.ok(html.includes(IN_3D_VIEW_SCOPE));
+    assert.ok(html.includes(RESEARCH_ONLY_SHORTCUT_NOTE));
+
+    // Every SHORTCUT_GROUPS row appears in HelpModal with accurate scope and Explorer-blocked status.
+    const rowRe = /<tr><td>[\s\S]*?<\/td><td>([\s\S]*?)<\/td><td>([\s\S]*?)<\/td><\/tr>/g;
+    const rows = [...html.matchAll(rowRe)];
+    const expectedItems = SHORTCUT_GROUPS.flatMap((group) => group.items.map((item) => ({ group, item })));
+    assert.equal(rows.length, expectedItems.length);
+
+    for (let i = 0; i < expectedItems.length; i++) {
+      const { group, item } = expectedItems[i];
+      const cells = rows[i][2];
+      const scope = shortcutScope(group, item);
+      const blocked = shortcutExplorerNote(group, item);
+      if (scope) assert.ok(cells.includes(scope), `${item.description} missing scope ${scope}`);
+      if (blocked) assert.ok(cells.includes(RESEARCH_ONLY_SHORTCUT_NOTE), `${item.description} must be marked Research-only`);
+      else assert.ok(!cells.includes(RESEARCH_ONLY_SHORTCUT_NOTE), `${item.description} must not be marked Research-only`);
+    }
+
+    // Spot-check key Explorer-blocked vs Explorer-safe labels against shortcutLabelToKeyLike.
+    assert.equal(isShortcutLabelResearchOnly('Mod+J'), true);
+    assert.equal(isShortcutLabelResearchOnly('A'), true);
+    assert.equal(isShortcutLabelResearchOnly('Alt+1'), true);
+    assert.equal(isShortcutLabelResearchOnly('Mod+K'), false);
+    assert.equal(isShortcutLabelResearchOnly('Shift+E'), false);
+    assert.equal(isShortcutLabelResearchOnly('Alt+B'), false);
+    assert.equal(shortcutLabelToKeyLike('Click Ion'), null);
   });
 
   it('the guard runs before every shortcut branch in handleGlobalShortcut', () => {
