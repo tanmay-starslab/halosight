@@ -1137,10 +1137,10 @@ impl LocalVoronoiIndex {
                 } else {
                     let mut best_i = usize::MAX;
                     let mut best_d2 = f64::INFINITY;
-                    for i in 0..n {
-                        let lx = coords_kpc[i][0] - target_kpc[0];
-                        let ly = coords_kpc[i][1] - target_kpc[1];
-                        let lz = coords_kpc[i][2] - target_kpc[2];
+                    for (i, c) in coords_kpc.iter().enumerate().take(n) {
+                        let lx = c[0] - target_kpc[0];
+                        let ly = c[1] - target_kpc[1];
+                        let lz = c[2] - target_kpc[2];
                         if !coords_finite_f32(lx, ly, lz) {
                             continue;
                         }
