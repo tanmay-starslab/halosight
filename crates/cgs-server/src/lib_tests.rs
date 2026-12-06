@@ -6014,6 +6014,7 @@ with h5py.File(path, "w") as f:
 
         // Also verify /api/ray/cast accepts ?model=c23
         let resp_alias = app
+            .clone()
             .oneshot(
                 Request::builder()
                     .method("POST")
@@ -6031,6 +6032,91 @@ with h5py.File(path, "w") as f:
         .unwrap();
         assert_eq!(json_alias["model"], "c23-fg20");
         assert_eq!(json_alias["model_label"], "CLOUDY c23.01 / FG20");
+        assert_eq!(
+            json_alias["provenance"]["cloudy_table"],
+            cgs_core::ionization::CLOUDY_C23_FG20_PROVENANCE
+        );
+
+        // Verify /api/ray/cast?model=c23-fg20 at z=4.0 emits c23.01 in LutBoundaryClamped summary
+        let mut clamped_ray = ray_payload.clone();
+        clamped_ray["ray"]["redshift"] = serde_json::json!(4.0);
+        let resp_clamped = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/ray/cast?model=c23-fg20")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(clamped_ray.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_clamped.status(), StatusCode::OK);
+        let json_clamped: serde_json::Value = serde_json::from_slice(
+            &resp_clamped.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            json_clamped["provenance"]["cloudy_table"],
+            cgs_core::ionization::CLOUDY_C23_FG20_PROVENANCE
+        );
+        let lut_summary = json_clamped["anomalies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["kind"] == "LutBoundaryClamped")
+            .and_then(|a| a["summary"].as_str())
+            .expect("expected LutBoundaryClamped anomaly at z=4.0");
+        assert!(
+            lut_summary.contains("c23.01"),
+            "expected c23.01 in LutBoundaryClamped summary, got: {lut_summary}"
+        );
+        assert!(
+            !lut_summary.contains("c17.03"),
+            "c23-fg20 LutBoundaryClamped summary must not cite c17.03: {lut_summary}"
+        );
+
+        // Verify /api/raycast/compound?model=c23-fg20 also reports c23 provenance and c23.01 summary
+        let compound_payload = serde_json::json!({
+            "origin_kpc": ray_payload["ray"]["origin_kpc"],
+            "direction": ray_payload["ray"]["direction"],
+            "total_length_kpc": 200.0,
+            "z_start": 3.5,
+            "include_spectra": false,
+            "include_samples": false,
+        });
+        let resp_comp = app
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/raycast/compound?model=c23-fg20")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .body(Body::from(compound_payload.to_string()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp_comp.status(), StatusCode::OK);
+        let json_comp: serde_json::Value = serde_json::from_slice(
+            &resp_comp.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(
+            json_comp["provenance"]["cloudy_table"],
+            cgs_core::ionization::CLOUDY_C23_FG20_PROVENANCE
+        );
+        let comp_lut = json_comp["anomalies"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["kind"] == "LutBoundaryClamped")
+            .and_then(|a| a["summary"].as_str())
+            .expect("expected LutBoundaryClamped anomaly for compound ray at z=3.5..3.6");
+        assert!(
+            comp_lut.contains("c23.01"),
+            "expected c23.01 in compound LutBoundaryClamped summary, got: {comp_lut}"
+        );
     }
 
     #[tokio::test]
