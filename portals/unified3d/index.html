@@ -3158,7 +3158,7 @@ const { mount } = await import(viewerModulePath);
 
 function buildLocalManifestUrl() {
   const mp = new URLSearchParams();
-  for (const k of ["n", "object_id", "scale", "suite", "box_size"]) {
+  for (const k of ["n", "object_id", "scale", "suite", "box_size", "model"]) {
     const v = qs.get(k);
     if (v) mp.set(k, v);
   }

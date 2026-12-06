@@ -319,6 +319,8 @@ export interface UpdateCheckResult {
   status: string;
 }
 
+export type CloudyModelId = 'c17-fg11' | 'c23-fg20';
+
 export interface VolumeCube {
   dim: number;
   data: Float32Array<ArrayBuffer>;
@@ -334,6 +336,10 @@ export interface VolumeCube {
   isPhysicalEmission?: boolean;
   sbMin?: number;
   sbMax?: number;
+  /** CLOUDY ionization grid ID used to compute ion fields (`c17-fg11` or `c23-fg20`). */
+  ionizationModel?: string;
+  /** H I source (`snapshot_x_HI` or `cloudy_table`) reported by the server. */
+  hiSource?: string;
 }
 
 export interface MultiLevelVolume {
@@ -401,6 +407,7 @@ export interface StudioState {
   renderMode: RenderMode;
   activeField: FieldId;
   activeEmissionLine: EmissionLineId;
+  cloudyModel: CloudyModelId;
   layers: LayerState;
   transfer: TransferState;
   autoOrbit: boolean;
