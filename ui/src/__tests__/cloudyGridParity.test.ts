@@ -8,8 +8,10 @@ import {
   formatIon2DProvenanceTag,
   isIon2DField,
 } from '../lib/fitsWorkspaceSync';
-import { fetchVolumeCube } from '../api/coreClient';
+import { clearClientDatasetCache, fetchVolumeCube } from '../api/coreClient';
+import { computeVolumeSlice2D } from '../lib/volume2dProjection';
 import { CATALOG_OBJECTS } from '../data/catalog';
+import { FIELD_MAP } from '../data/catalog';
 
 const uiSrc = (rel: string) => readFileSync(resolve(process.cwd(), 'src', rel), 'utf8');
 const repoFile = (rel: string) => readFileSync(resolve(process.cwd(), '..', rel), 'utf8');
@@ -159,5 +161,201 @@ describe('CLOUDY ionization grid parity across 2D Maps, 3D View, and coreClient 
 
     const u3d = repoFile('portals/unified3d/index.html');
     assert.match(u3d, /for \(const k of \["n", "object_id", "scale", "suite", "box_size", "model"\]\)/);
+  });
+
+  it('decodes non-zero f32, f64, u8, u16, bytes RGBA, non-cubic, dim=2, sim/snap aliases, closest LOD, and >128-entry packs cleanly', async () => {
+    const origFetch = globalThis.fetch;
+    const tngObj = {
+      ...CATALOG_OBJECTS[2],
+      id: 'cgm-488530',
+      rawId: '488530',
+      suite: 'TNG50-1',
+    };
+
+    try {
+      // 1. Non-zero f32 non-cubic [3, 2, 2] via sim/snap alias + closest LOD selection + no double-scaling
+      clearClientDatasetCache();
+      const f32Vals = Array.from({ length: 12 }, (_, i) => -4.5 + i * 0.35);
+      const f32Buf = new Float32Array(f32Vals).buffer;
+      let requestedPackUrl = '';
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/api/packfile/status')) {
+          return new Response(
+            JSON.stringify({
+              offline_ready: true,
+              files: [
+                {
+                  filename: 'tng_alias.cgs-pack',
+                  valid: true,
+                  entry_count: 2,
+                  entries: [
+                    { object_id: 'TNG50-1/488530', level: 0, field: 'T', dims: [2, 2, 2], dtype: 'f32' },
+                    { object_id: 'TNG50-1/488530', level: 3, field: 'T', dims: [3, 2, 2], dtype: 'f32' },
+                  ],
+                },
+              ],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        if (url.includes('/api/packfile/entry')) {
+          requestedPackUrl = url;
+          return new Response(f32Buf, {
+            status: 200,
+            headers: {
+              'content-type': 'application/octet-stream',
+              'x-cgs-pack-dims': '3x2x2',
+              'x-cgs-pack-dtype': 'f32',
+            },
+          });
+        }
+        return new Response('not found', { status: 404 });
+      }) as typeof fetch;
+
+      const f32Cube = await fetchVolumeCube({
+        engineMode: 'hf-cloud',
+        object: tngObj,
+        field: 'T',
+        center: [0, 0, 0],
+        halfExtent: 100,
+        lodLevel: 4, // absent: closest to 4 is level=3 (over level=0)
+      });
+      assert.match(requestedPackUrl, /object_id=TNG50-1%2F488530/);
+      assert.match(requestedPackUrl, /lod=3/);
+      assert.deepEqual(f32Cube.dims, [3, 2, 2]);
+      assert.equal(f32Cube.lodLevel, 3);
+      const f32Slice = computeVolumeSlice2D(f32Cube.data, 3, 2, 2, 'xy', 1, [f32Cube.minVal, f32Cube.maxVal]);
+      for (let i = 0; i < 6; i++) {
+        assert.ok(
+          Math.abs(f32Slice.values[i] - f32Vals[6 + i]) < 1e-4,
+          `f32 slice mismatch at ${i}: got ${f32Slice.values[i]}, expected ${f32Vals[6 + i]}`,
+        );
+      }
+
+      // 2. Non-zero f64 dim=2 [2, 2, 2]
+      clearClientDatasetCache();
+      const f64Vals = [-5.0, -4.0, -3.0, -2.0, -1.0, 0.0, 1.0, 2.0];
+      const f64Buf = new Float64Array(f64Vals).buffer;
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        const url = String(input);
+        if (url.includes('/api/packfile/status')) {
+          return new Response(
+            JSON.stringify({
+              offline_ready: true,
+              files: [
+                {
+                  filename: 'f64.cgs-pack',
+                  valid: true,
+                  entry_count: 1,
+                  entries: [{ object_id: tngObj.id, level: 2, field: 'nH', dims: [2, 2, 2], dtype: 'f64' }],
+                },
+              ],
+            }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          );
+        }
+        return new Response(f64Buf, {
+          status: 200,
+          headers: {
+            'content-type': 'application/octet-stream',
+            'x-cgs-pack-dims': '2x2x2',
+            'x-cgs-pack-dtype': 'f64',
+          },
+        });
+      }) as typeof fetch;
+
+      const f64Cube = await fetchVolumeCube({
+        engineMode: 'hf-cloud',
+        object: tngObj,
+        field: 'nH',
+        center: [0, 0, 0],
+        halfExtent: 100,
+        lodLevel: 2,
+      });
+      assert.equal(f64Cube.dim, 2);
+      const f64Slice = computeVolumeSlice2D(f64Cube.data, 2, 2, 2, 'xy', 1, [f64Cube.minVal, f64Cube.maxVal]);
+      for (let i = 0; i < 4; i++) {
+        assert.ok(Math.abs(f64Slice.values[i] - f64Vals[4 + i]) < 1e-5);
+      }
+
+      // 3. u8, u16, and bytes RGBA packs + >128-entry truncated manifest probing
+      for (const mode of ['u8', 'u16', 'bytes'] as const) {
+        clearClientDatasetCache();
+        let payloadBuf: ArrayBuffer;
+        if (mode === 'u8') {
+          payloadBuf = new Uint8Array([0, 255, 128, 64, 255, 0, 128, 192]).buffer;
+        } else if (mode === 'u16') {
+          payloadBuf = new Uint16Array([0, 65535, 32768, 16384, 65535, 0, 32768, 49152]).buffer;
+        } else {
+          // 4-channel RGBA (2x2x2x4 = 32 bytes)
+          const rgba = new Uint8Array(8 * 4);
+          for (let i = 0; i < 8; i++) {
+            const v = i === 4 ? 255 : 100;
+            rgba[i * 4 + 0] = v;
+            rgba[i * 4 + 1] = v;
+            rgba[i * 4 + 2] = v;
+            rgba[i * 4 + 3] = 255;
+          }
+          payloadBuf = rgba.buffer;
+        }
+        let probedEntry = false;
+        globalThis.fetch = (async (input: RequestInfo | URL) => {
+          const url = String(input);
+          if (url.includes('/api/packfile/status')) {
+            return new Response(
+              JSON.stringify({
+                offline_ready: true,
+                files: [
+                  {
+                    filename: 'big_150.cgs-pack',
+                    valid: true,
+                    entry_count: 150,
+                    entries_truncated: true,
+                    // First 128 entries do NOT include tngObj
+                    entries: [{ object_id: 'other-halo', level: 0, field: 'nH', dims: [2, 2, 2], dtype: mode }],
+                  },
+                ],
+              }),
+              { status: 200, headers: { 'content-type': 'application/json' } },
+            );
+          }
+          if (url.includes('/api/packfile/entry') && url.includes(`object_id=${encodeURIComponent(tngObj.id)}`)) {
+            probedEntry = true;
+            return new Response(payloadBuf, {
+              status: 200,
+              headers: {
+                'content-type': 'application/octet-stream',
+                'x-cgs-pack-dims': '2x2x2',
+                'x-cgs-pack-dtype': mode,
+              },
+            });
+          }
+          return new Response('not found', { status: 404 });
+        }) as typeof fetch;
+
+        const cube = await fetchVolumeCube({
+          engineMode: 'hf-cloud',
+          object: tngObj,
+          field: 'nH',
+          center: [0, 0, 0],
+          halfExtent: 100,
+          lodLevel: 2,
+        });
+        assert.equal(probedEntry, true, `must probe truncated >128-entry packfile for ${mode}`);
+        assert.equal(cube.source, 'hf-cloud');
+        const nhMeta = FIELD_MAP.nH;
+        const sl = computeVolumeSlice2D(cube.data, 2, 2, 2, 'xy', 1, [cube.minVal, cube.maxVal]);
+        if (mode === 'u8' || mode === 'u16') {
+          assert.ok(Math.abs(sl.values[0] - nhMeta.logMax) < 1e-4);
+          assert.ok(Math.abs(sl.values[1] - nhMeta.logMin) < 1e-4);
+        } else {
+          assert.ok(Math.abs(sl.values[0] - nhMeta.logMax) < 1e-4);
+        }
+      }
+    } finally {
+      clearClientDatasetCache();
+      globalThis.fetch = origFetch;
+    }
   });
 });

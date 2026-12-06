@@ -10507,6 +10507,94 @@ with h5py.File(path, "w") as f:
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test]
+    async fn app_state_without_ui_dir_returns_404_at_root() {
+        let tmp_cache = crate::test_temp::unique_test_dir("cgs_without_ui_dir");
+        let token = "test-desktop-tok";
+        let state = AppState::without_ui_dir(&tmp_cache)
+            .with_desktop_launch_token(token);
+        assert!(state.ui_dir.is_none());
+        let app = build_router(state);
+
+        // Unauthenticated GET / returns 404 Not Found rather than serving any static ui_dir fallback.
+        let unauth_resp = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .header("host", "127.0.0.1:8790")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth_resp.status(), StatusCode::NOT_FOUND);
+
+        // Authenticated GET / returns 404 Not Found (no static ui_dir mounted).
+        let auth_resp = app
+            .oneshot(
+                Request::builder()
+                    .uri("/")
+                    .header("host", "127.0.0.1:8790")
+                    .header("authorization", format!("Bearer {token}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(auth_resp.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn trigger_shutdown_closes_active_ws_live_and_unblocks_graceful_shutdown() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let tmp_cache = crate::test_temp::unique_test_dir("cgs_ws_shutdown");
+        let token = "shutdown-test-token";
+        let state = AppState::without_ui_dir(&tmp_cache)
+            .with_desktop_launch_token(token)
+            .with_live_token(token);
+        let state_for_shutdown = state.clone();
+        let router = build_router(state);
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (stop_tx, mut stop_rx) = tokio::sync::watch::channel(false);
+
+        let server_task = tokio::spawn(async move {
+            axum::serve(
+                listener,
+                router.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+            )
+            .with_graceful_shutdown(async move {
+                let _ = stop_rx.wait_for(|&stopped| stopped).await;
+            })
+            .await
+            .unwrap();
+        });
+
+        let mut ws = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "GET /ws/live?token={token} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nOrigin: tauri://localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n",
+            addr.port()
+        );
+        ws.write_all(req.as_bytes()).await.unwrap();
+        let mut buf = [0u8; 2048];
+        let n = ws.read(&mut buf).await.unwrap();
+        let head = String::from_utf8_lossy(&buf[..n]);
+        assert!(head.starts_with("HTTP/1.1 101"), "expected 101, got: {head}");
+
+        let started = std::time::Instant::now();
+        state_for_shutdown.trigger_shutdown();
+        let _ = stop_tx.send(true);
+        tokio::time::timeout(Duration::from_secs(2), server_task)
+            .await
+            .expect("graceful shutdown must complete promptly with open /ws/live socket")
+            .unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        drop(ws);
+    }
+
     #[test]
     fn r11_trusted_proxy_and_is_request_https_fail_closed() {
         let mut hdrs = HeaderMap::new();
@@ -10661,8 +10749,6 @@ with h5py.File(path, "w") as f:
             .unwrap();
         assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     }
-
-
 
 
 

@@ -391,6 +391,25 @@ def test_cli_demo_verify_particles_and_cube(
     assert math.isclose(cube_out["header"]["total_weight"], 1.0e4 * (40.0**3), rel_tol=1e-14)
 
 
+def test_splats_from_particles_rejects_non_integer_phases() -> None:
+    pos = np.array([[0.0, 0.0, 0.0], [1.0, 1.0, 1.0]])
+    for bad_phases in (
+        np.array([1.7, 0.0]),
+        1.7,
+        np.array([float("nan"), 0.0]),
+        np.array([True, False]),
+    ):
+        with pytest.raises(bsp.SplatFormatError):
+            bsp.splats_from_particles(
+                positions_kpc=pos,
+                smoothing_h_kpc=1.0,
+                masses_msun=1.0e7,
+                temps_k=1.0e5,
+                metallicities_zsun=0.3,
+                phases=bad_phases,
+            )
+
+
 # ---------------------------------------------------------------------------
 # 5. Permutation Invariance, f32 Bounds, Zero-Splat & Rust <-> Python Parity
 # ---------------------------------------------------------------------------
