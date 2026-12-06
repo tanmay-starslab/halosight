@@ -67,10 +67,10 @@ def test_make_check_runs_every_ci_command() -> None:
     ci = _read(".github/workflows/ci.yml")
     check = re.search(r"(?ms)^check:\n(.*?)(?:\n\S|\Z)", _read("Makefile")).group(1)
     for cmd in (
-        "clippy --workspace --all-targets -- -D warnings",
-        "test --workspace",
-        "clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings",
-        "test --manifest-path src-tauri/Cargo.toml",
+        "clippy --locked --workspace --all-targets -- -D warnings",
+        "test --locked --workspace",
+        "clippy --locked --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings",
+        "test --locked --manifest-path src-tauri/Cargo.toml",
         "scripts/audit_ui_invariants.py",
         "-m pytest -q scripts/tests python/cgs_client/tests scripts/test_cgs_live_client.py",
         "scripts/benchmark_astro_3dgs.py --counts 2000 --ratios 1 4 16 --grid-size 64",

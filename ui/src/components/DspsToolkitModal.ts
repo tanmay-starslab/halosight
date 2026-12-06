@@ -1,6 +1,6 @@
 import { API_BASE } from '../api/client';
 import { getToolkitGlassIcon } from '../icons/toolkitGlassIcons';
-import { triggerBlobDownload } from '../lib/exportUtils';
+import { copyTextToClipboard, triggerBlobDownload } from '../lib/exportUtils';
 import { workspaceRouter } from '../state/workspaceRouter';
 import { observeElementResize, prepareHiDpiCanvas } from '../utils/canvasHiDpi';
 import { drawMathText } from '../utils/mathFormat';
@@ -114,6 +114,7 @@ export interface DspsBridgeStatus {
 }
 
 export interface DspsToolkitResult {
+  engine_mode?: string;
   preset_id: string;
   redshift: number;
   lgm_halo: number;
@@ -726,11 +727,11 @@ export class DspsToolkitModal {
             ${iconSvg}
             <div>
               <h2 class="dsps-title">DSPS / Diffstar Differentiable SPS Studio</h2>
-              <p class="dsps-subtitle">Parametric Diffstar SFH(t), SSP convolution, Calzetti / Charlot-Fall dust, AB photometry, and analytic gradients</p>
+              <p class="dsps-subtitle">Native analytical preview: Diffstar SFH(t), two-blackbody SSP convolution, Calzetti / Charlot-Fall dust, AB photometry, and analytic gradients</p>
             </div>
           </div>
           <div class="dsps-header-actions">
-            <span class="dsps-badge" data-dsps-bridge data-tooltip="Dual-Engine status: Rust native autodiff solver plus optional local Python JAX dsps bridge" role="status" aria-live="polite">Rust Native Engine</span>
+            <span class="dsps-badge" data-dsps-bridge data-tooltip="Native Rust analytical preview solver (optional local Python JAX dsps/diffstar probed for exported run_dsps.py)" role="status" aria-live="polite">Native Rust Preview</span>
             <button type="button" class="dsps-btn" data-dsps-popout data-tooltip="Open DSPS Diffstar studio in a dedicated pop-out window">Pop Out</button>
             <button type="button" class="dsps-btn" data-dsps-close data-tooltip="Close DSPS Diffstar studio">Close</button>
           </div>
@@ -757,6 +758,10 @@ export class DspsToolkitModal {
             <div class="dsps-field">
               <div class="dsps-field-row"><label for="dsps-lgm-crit">Critical Mass log₁₀(M_crit / M☉)</label><span class="dsps-val" data-val="lgm_crit">11.80</span></div>
               <input id="dsps-lgm-crit" class="dsps-range" type="range" data-param="lgm_crit" min="10.5" max="13.2" step="0.05" value="11.8" />
+            </div>
+            <div class="dsps-field">
+              <div class="dsps-field-row"><label for="dsps-lg-eps-ms">Peak Efficiency log₁₀(ε_ms)</label><span class="dsps-val" data-val="lg_eps_ms">-0.60</span></div>
+              <input id="dsps-lg-eps-ms" class="dsps-range" type="range" data-param="lg_eps_ms" min="-2.0" max="0.0" step="0.05" value="-0.60" />
             </div>
             <div class="dsps-field">
               <div class="dsps-field-row"><label for="dsps-t-quench">Quenching Time t_quench (Gyr)</label><span class="dsps-val" data-val="t_quench_gyr">15.00</span></div>
@@ -797,6 +802,14 @@ export class DspsToolkitModal {
                 <option value="lsst">LSST Rubin ugrizy</option>
               </select>
             </div>
+            <div class="dsps-field">
+              <div class="dsps-field-row"><label for="dsps-n-time">Time Grid Steps (n_time)</label><span class="dsps-val" data-val="n_time">80</span></div>
+              <input id="dsps-n-time" class="dsps-range" type="range" data-param="n_time" min="32" max="160" step="8" value="80" />
+            </div>
+            <div class="dsps-field">
+              <div class="dsps-field-row"><label for="dsps-n-wave">Wavelength Bins (n_wave)</label><span class="dsps-val" data-val="n_wave">180</span></div>
+              <input id="dsps-n-wave" class="dsps-range" type="range" data-param="n_wave" min="96" max="320" step="16" value="180" />
+            </div>
 
             <button type="button" class="dsps-btn dsps-btn-primary" data-dsps-run data-tooltip="Evaluate Diffstar SFH, SSP SED, photometry, and analytic gradients">Run DSPS Forward Model</button>
             <div class="dsps-export-row">
@@ -810,9 +823,9 @@ export class DspsToolkitModal {
           <section class="dsps-main">
             <div class="dsps-kpi-grid" data-dsps-kpis></div>
             <div class="dsps-tabs" role="tablist">
-              <button type="button" class="dsps-tab active" role="tab" data-dsps-tab="sfh" data-tooltip="Diffstar main-sequence vs quenched star formation history and metallicity evolution">SFH(t) &amp; Z(t)</button>
-              <button type="button" class="dsps-tab" role="tab" data-dsps-tab="sed" data-tooltip="Intrinsic vs dust-attenuated broadband SED with survey AB photometry markers">Broadband SED &amp; Photometry</button>
-              <button type="button" class="dsps-tab" role="tab" data-dsps-tab="gradients" data-tooltip="Analytic forward-mode gradients mirroring JAX autodiff">Gradient Sensitivities</button>
+              <button type="button" class="dsps-tab active" role="tab" aria-selected="true" data-dsps-tab="sfh" data-tooltip="Diffstar main-sequence vs quenched star formation history and metallicity evolution">SFH(t) &amp; Z(t)</button>
+              <button type="button" class="dsps-tab" role="tab" aria-selected="false" data-dsps-tab="sed" data-tooltip="Intrinsic vs dust-attenuated broadband SED with survey AB photometry markers">Broadband SED &amp; Photometry</button>
+              <button type="button" class="dsps-tab" role="tab" aria-selected="false" data-dsps-tab="gradients" data-tooltip="Analytic forward-mode gradients mirroring JAX autodiff">Gradient Sensitivities</button>
             </div>
             <div class="dsps-canvas-wrap">
               <canvas class="dsps-canvas" data-dsps-canvas></canvas>
@@ -872,9 +885,11 @@ export class DspsToolkitModal {
         const key = input.dataset.param as keyof DspsToolkitRequest;
         const val = Number(input.value);
         if (!Number.isFinite(val)) return;
-        (this.state as unknown as Record<string, unknown>)[key] = val;
+        const isInt = key === 'n_time' || key === 'n_wave';
+        const stored = isInt ? Math.round(val) : val;
+        (this.state as unknown as Record<string, unknown>)[key] = stored;
         const label = overlay.querySelector(`[data-val="${key}"]`);
-        if (label) label.textContent = val.toFixed(2);
+        if (label) label.textContent = isInt ? String(stored) : stored.toFixed(2);
       });
       input.addEventListener('change', () => {
         void this.runModel();
@@ -898,7 +913,9 @@ export class DspsToolkitModal {
         const next = (tab.dataset.dspsTab as DspsTabId) || 'sfh';
         this.activeTab = next;
         overlay.querySelectorAll<HTMLButtonElement>('[data-dsps-tab]').forEach((b) => {
-          b.classList.toggle('active', b.dataset.dspsTab === next);
+          const isSelected = b.dataset.dspsTab === next;
+          b.classList.toggle('active', isSelected);
+          b.setAttribute('aria-selected', isSelected ? 'true' : 'false');
         });
         this.drawActiveChart();
       });
@@ -924,8 +941,15 @@ export class DspsToolkitModal {
             `run_dsps_${this.lastResult.preset_id}.py`,
           );
         } else if (mode === 'bibtex') {
-          void navigator.clipboard?.writeText(this.lastResult.bibtex);
-          this.setStatus('Copied DSPS (Hearin+23) and Diffstar (Alarcon+23) BibTeX to clipboard.');
+          const bibtex = this.lastResult.bibtex;
+          void copyTextToClipboard(bibtex).then((ok) => {
+            if (this.destroyed) return;
+            if (ok) {
+              this.setStatus('Copied DSPS (Hearin+23) and Diffstar (Alarcon+23) BibTeX to clipboard.');
+            } else {
+              this.setStatus('Clipboard unavailable: unable to copy DSPS/Diffstar BibTeX.', true);
+            }
+          });
         }
       });
     });
@@ -951,18 +975,22 @@ export class DspsToolkitModal {
       'redshift',
       'lgm_halo',
       'lgm_crit',
+      'lg_eps_ms',
       't_quench_gyr',
       'dt_quench_gyr',
       'lg_q_drop',
       'lg_z_solar',
       'a_v',
+      'n_time',
+      'n_wave',
     ];
     for (const key of numericKeys) {
       const val = Number(this.state[key]);
+      const isInt = key === 'n_time' || key === 'n_wave';
       const input = this.overlay.querySelector<HTMLInputElement>(`[data-param="${key}"]`);
-      if (input) input.value = String(val);
+      if (input) input.value = String(isInt ? Math.round(val) : val);
       const label = this.overlay.querySelector(`[data-val="${key}"]`);
-      if (label) label.textContent = val.toFixed(2);
+      if (label) label.textContent = isInt ? String(Math.round(val)) : val.toFixed(2);
     }
     const dustSel = this.overlay.querySelector<HTMLSelectElement>('[data-select="dust_law"]');
     if (dustSel) dustSel.value = this.state.dust_law;
@@ -995,7 +1023,7 @@ export class DspsToolkitModal {
         if (this.bridgeStatus.external_bridge_ready) {
           setDetectedOnlyBadge(badge, `dsps ${this.bridgeStatus.dsps_version ?? ''}`);
         } else {
-          badge.textContent = 'Rust Native Autodiff';
+          badge.textContent = 'Native Rust Preview';
         }
       }
     } catch {

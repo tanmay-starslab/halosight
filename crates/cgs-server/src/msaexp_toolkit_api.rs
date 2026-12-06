@@ -12,9 +12,15 @@ use axum::{
     Json,
 };
 use cgs_core::msaexp_toolkit::{
-    detect_local_msaexp_bridge, run_msaexp_toolkit, try_msaexp_preset_request,
-    MsaexpToolkitRequest, MsaexpToolkitResult,
+    detect_local_msaexp_bridge, parse_jwst_csv_spectrum, parse_jwst_fits_spectrum,
+    run_msaexp_toolkit, try_msaexp_preset_request, MsaexpToolkitRequest, MsaexpToolkitResult,
 };
+use cgs_core::voigt_fit::decode_base64;
+
+/// Maximum base64-encoded upload size (~16 MiB raw FITS / `.fits.gz`).
+const MAX_MSAEXP_UPLOAD_B64_BYTES: usize = 22 * 1024 * 1024;
+/// Maximum CSV/ASCII spectrum text size (16 MiB).
+const MAX_MSAEXP_CSV_BYTES: usize = 16 * 1024 * 1024;
 
 fn merge_json_objects(base: &mut serde_json::Value, overlay: serde_json::Value) {
     match (base, overlay) {
@@ -37,10 +43,44 @@ fn merge_json_objects(base: &mut serde_json::Value, overlay: serde_json::Value) 
     }
 }
 
-fn resolve_msaexp_request(raw: serde_json::Value) -> Result<MsaexpToolkitRequest, String> {
+struct ParsedMsaexpUpload {
+    req: MsaexpToolkitRequest,
+    fits_base64: Option<String>,
+    csv_text: Option<String>,
+}
+
+fn resolve_msaexp_request(mut raw: serde_json::Value) -> Result<ParsedMsaexpUpload, String> {
     if !raw.is_object() {
         return Err("msaexp request body must be a JSON object".to_string());
     }
+    let (fits_base64, csv_text, explicit_preset) = if let Some(map) = raw.as_object_mut() {
+        let fits_b64 = map
+            .remove("fits_base64")
+            .and_then(|v| v.as_str().map(|s| s.to_string()))
+            .filter(|s| !s.trim().is_empty());
+        let csv = map
+            .remove("csv_text")
+            .and_then(|v| v.as_str().map(|s| s.to_string()))
+            .filter(|s| !s.trim().is_empty());
+        // Ignore optional display filename field
+        map.remove("filename");
+        let has_preset = map.contains_key("preset_id");
+        (fits_b64, csv, has_preset)
+    } else {
+        (None, None, false)
+    };
+
+    if let Some(ref b64) = fits_base64 {
+        if b64.len() > MAX_MSAEXP_UPLOAD_B64_BYTES {
+            return Err("uploaded FITS file exceeds 16 MiB limit".to_string());
+        }
+    }
+    if let Some(ref csv) = csv_text {
+        if csv.len() > MAX_MSAEXP_CSV_BYTES {
+            return Err("uploaded CSV spectrum exceeds 16 MiB limit".to_string());
+        }
+    }
+
     let base_req = raw
         .get("preset_id")
         .and_then(|v| v.as_str())
@@ -49,8 +89,16 @@ fn resolve_msaexp_request(raw: serde_json::Value) -> Result<MsaexpToolkitRequest
     let mut merged = serde_json::to_value(base_req)
         .map_err(|e| format!("failed to serialize msaexp preset base: {e}"))?;
     merge_json_objects(&mut merged, raw);
-    serde_json::from_value::<MsaexpToolkitRequest>(merged)
-        .map_err(|e| format!("invalid msaexp request payload: {e}"))
+    let mut req = serde_json::from_value::<MsaexpToolkitRequest>(merged)
+        .map_err(|e| format!("invalid msaexp request payload: {e}"))?;
+    if (fits_base64.is_some() || csv_text.is_some()) && !explicit_preset {
+        req.preset_id = "custom".to_string();
+    }
+    Ok(ParsedMsaexpUpload {
+        req,
+        fits_base64,
+        csv_text,
+    })
 }
 
 /// `GET /api/toolkits/msaexp/status`
@@ -68,8 +116,8 @@ pub async fn msaexp_status_handler() -> Response {
 
 /// `POST /api/toolkits/msaexp/run`
 pub async fn msaexp_run_handler(Json(raw): Json<serde_json::Value>) -> Response {
-    let req = match resolve_msaexp_request(raw) {
-        Ok(req) => req,
+    let parsed = match resolve_msaexp_request(raw) {
+        Ok(parsed) => parsed,
         Err(msg) => {
             return (
                 StatusCode::BAD_REQUEST,
@@ -79,6 +127,19 @@ pub async fn msaexp_run_handler(Json(raw): Json<serde_json::Value>) -> Response 
         }
     };
     let res = tokio::task::spawn_blocking(move || -> Result<MsaexpToolkitResult, String> {
+        let mut req = parsed.req;
+        if let Some(ref b64) = parsed.fits_base64 {
+            let bytes = decode_base64(b64)?;
+            let (w, f, e) = parse_jwst_fits_spectrum(&bytes)?;
+            req.custom_wave_um = Some(w);
+            req.custom_flux_ujy = Some(f);
+            req.custom_err_ujy = Some(e);
+        } else if let Some(ref csv) = parsed.csv_text {
+            let (w, f, e) = parse_jwst_csv_spectrum(csv)?;
+            req.custom_wave_um = Some(w);
+            req.custom_flux_ujy = Some(f);
+            req.custom_err_ujy = Some(e);
+        }
         run_msaexp_toolkit(&req)
     })
     .await;
@@ -155,8 +216,8 @@ mod tests {
         assert!((z_spec - 2.55).abs() < 0.03, "unexpected z_spec={z_spec}");
         assert!(val["spectrum"].as_array().unwrap().len() >= 100);
         assert!(val["pz_curve"].as_array().unwrap().len() >= 50);
-        // 10 lines: [SII] is fitted as the 6716/6731 doublet.
-        assert_eq!(val["lines"].as_array().unwrap().len(), 10);
+        // Extended msaexp line catalog (32 vacuum rest-frame nebular lines including [SII] 6716/6731).
+        assert_eq!(val["lines"].as_array().unwrap().len(), 32);
         assert_eq!(val["balmer"]["available"], true);
         assert!(val["balmer"]["ebv_err_mag"].as_f64().unwrap() > 0.0);
         assert_eq!(val["z_quality"], "ok");
@@ -183,6 +244,34 @@ mod tests {
         assert_eq!(po_val["preset_id"], "ceers_z2_balmer");
         assert_eq!(po_val["grating_label"], "G235M/F170LP");
         assert!((po_val["z_spec"].as_f64().unwrap() - 2.55).abs() < 0.05);
+
+        // 1c. CSV upload via csv_text field runs custom spectrum fitting
+        let mut csv_buf = String::from("wave_um,flux_ujy,err_ujy\n");
+        for i in 0..40 {
+            csv_buf.push_str(&format!("{:.4},{:.4},{:.4}\n", 1.70 + (i as f64) * 0.03, 0.9, 0.05));
+        }
+        let csv_req = Request::builder()
+            .method("POST")
+            .uri("/api/toolkits/msaexp/run")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({
+                    "grating": "g235m_f170lp",
+                    "z_min": 1.5,
+                    "z_max": 3.5,
+                    "csv_text": csv_buf,
+                    "filename": "custom_spec.csv"
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let csv_resp = app.clone().oneshot(csv_req).await.unwrap();
+        assert_eq!(csv_resp.status(), StatusCode::OK);
+        let csv_bytes = csv_resp.into_body().collect().await.unwrap().to_bytes();
+        let csv_val: serde_json::Value = serde_json::from_slice(&csv_bytes).unwrap();
+        assert_eq!(csv_val["preset_id"], "custom");
+        assert_eq!(csv_val["spectrum"].as_array().unwrap().len(), 40);
+        assert_eq!(csv_val["trace_2d"]["synthetic_from_1d"], true);
 
         // 2. Invalid requests return 400 BAD_REQUEST
         for invalid_body in [
