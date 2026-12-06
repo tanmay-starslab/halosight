@@ -61,7 +61,7 @@ function injectLabStyles(): void {
     .lab-btn { min-height: 28px; padding: 4px 12px; border-radius: 6px; border: 1px solid var(--border-subtle, rgba(148,163,184,0.3)); background: var(--bg-elevated, rgba(30,41,59,0.6)); color: var(--text-primary, #f8fafc); font-size: 12px; font-weight: 600; cursor: pointer; }
     .lab-btn:disabled { opacity: 0.55; cursor: default; }
     .lab-btn-primary { background: #0369a1; border-color: #0369a1; color: #ffffff; }
-    .lab-btn:focus-visible, .lab-field input:focus-visible, .lab-field select:focus-visible { outline: 2px solid var(--accent-primary, #38bdf8); outline-offset: 2px; }
+    .lab-btn:focus-visible, .lab-field input:focus-visible, .lab-field select:focus-visible { outline: 2px solid var(--accent-primary-text, #38bdf8); outline-offset: 2px; }
     .lab-actions { display: flex; gap: 8px; flex-wrap: wrap; }
     .lab-results { display: flex; flex-direction: column; gap: 12px; min-width: 0; }
     .lab-card { padding: 10px 12px; border-radius: 8px; background: var(--bg-surface, rgba(15,23,42,0.5)); border: 1px solid var(--border-subtle, rgba(148,163,184,0.2)); min-width: 0; }
@@ -75,7 +75,7 @@ function injectLabStyles(): void {
     .lab-empty { color: var(--text-secondary, #94a3b8); padding: 24px 8px; text-align: center; }
     .lab-drawer { padding: 10px 12px; border-radius: 8px; background: var(--bg-surface, rgba(15,23,42,0.5)); border: 1px solid var(--border-subtle, rgba(148,163,184,0.2)); display: flex; flex-direction: column; gap: 8px; }
     .lab-progress { height: 6px; border-radius: 3px; background: var(--border-subtle, rgba(148,163,184,0.2)); overflow: hidden; }
-    .lab-progress > div { height: 100%; background: var(--accent-primary, #38bdf8); transition: width 0.3s; }
+    .lab-progress > div { height: 100%; background: var(--accent-primary-text, #38bdf8); transition: width 0.3s; }
     .lab-progress[data-indeterminate="1"] > div { width: 30%; animation: lab-indet 1.2s linear infinite; }
     @keyframes lab-indet { from { margin-left: -30%; } to { margin-left: 100%; } }
     @media (prefers-reduced-motion: reduce) { .lab-progress[data-indeterminate="1"] > div { animation: none; width: 100%; opacity: 0.5; } }

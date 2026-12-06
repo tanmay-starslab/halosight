@@ -321,6 +321,8 @@ pub fn trident_lightray_to_raycast(
         total_nh_cm2,
         multi_messenger,
         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        truncated: false,
+        warnings: Vec::new(),
     })
 }
 

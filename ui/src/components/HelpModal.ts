@@ -9,7 +9,7 @@ import {
   pickInstallerAsset,
 } from '../api/client';
 import { APP_VERSION } from '../data/catalog';
-import { getBrandLogoOption, settingsStore } from '../state/settings';
+import { getBrandLogoOption, getBrandLogoSrcSet, settingsStore } from '../state/settings';
 import { store } from '../state/store';
 import type { HelpTabId, UpdateCheckResult } from '../types';
 import { uisfx } from '../utils/uisfx';
@@ -363,7 +363,7 @@ export class HelpModal {
       <div class="help-card" role="dialog" aria-modal="true" aria-labelledby="cgs-help-title" tabindex="-1">
         <div class="help-header">
           <div class="help-brand">
-            <span class="brand-logo"><img class="brand-logo-img" src="${logoOpt.faviconSrc}" alt="HaloSight (${logoOpt.label})" width="22" height="22" decoding="async" /></span>
+            <span class="brand-logo"><img class="brand-logo-img" src="${logoOpt.faviconSrc}" srcset="${getBrandLogoSrcSet(logoOpt)}" alt="HaloSight (${logoOpt.label})" width="22" height="22" decoding="async" /></span>
             <div>
               <div id="cgs-help-title" class="help-title">HaloSight <span class="mono" style="font-weight:400;color:var(--text-muted);font-size:11.5px;">v${APP_VERSION}</span></div>
               <div class="help-subtitle">Multi-Scale Astrophysical Gas Visualizer &amp; Synthetic Voigt Spectrograph</div>
@@ -856,7 +856,7 @@ export class HelpModal {
       <div class="palette-card" style="width:min(460px, calc(100vw - 32px));padding:18px;gap:14px;" role="dialog" aria-modal="true" aria-label="Check for Updates" aria-labelledby="cgs-update-title" tabindex="-1">
         <div style="display:flex;align-items:center;justify-content:space-between;">
           <div style="display:flex;align-items:center;gap:9px;">
-            <span class="brand-logo"><img class="brand-logo-img" src="${logoOpt.faviconSrc}" alt="HaloSight (${logoOpt.label})" width="22" height="22" decoding="async" /></span>
+            <span class="brand-logo"><img class="brand-logo-img" src="${logoOpt.faviconSrc}" srcset="${getBrandLogoSrcSet(logoOpt)}" alt="HaloSight (${logoOpt.label})" width="22" height="22" decoding="async" /></span>
             <div>
               <div id="cgs-update-title" style="font-size:14px;font-weight:600;color:var(--text-primary);">Software Update</div>
               <div class="mono" style="font-size:11px;color:var(--text-muted);">HaloSight v${APP_VERSION}</div>

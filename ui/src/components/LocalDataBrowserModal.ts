@@ -357,7 +357,7 @@ function ensureStyles(): void {
     .ldb-crumb-btn:focus-visible,
     .ldb-entry-row:focus-visible,
     .ldb-input:focus-visible {
-      outline: 2px solid var(--accent-primary, #38bdf8);
+      outline: 2px solid var(--accent-primary-text, #38bdf8);
       outline-offset: 2px;
     }
     .ldb-toolbar {
@@ -401,7 +401,7 @@ function ensureStyles(): void {
     .ldb-root-pill.active,
     .ldb-filter-pill.active {
       background: rgba(56, 189, 248, 0.18);
-      border-color: var(--accent-primary, #38bdf8);
+      border-color: var(--accent-primary-text, #38bdf8);
       color: var(--text-primary, #f8fafc);
     }
     .ldb-nav-row {
@@ -451,7 +451,7 @@ function ensureStyles(): void {
     }
     .ldb-btn-primary {
       background: var(--accent-primary, #0284c7);
-      border-color: var(--accent-primary, #38bdf8);
+      border-color: var(--accent-primary, #0284c7);
       color: #ffffff;
     }
     .ldb-btn-primary:hover:not(:disabled) {
@@ -460,7 +460,7 @@ function ensureStyles(): void {
     }
     .ldb-btn-recommended {
       background: rgba(56, 189, 248, 0.16);
-      border-color: var(--accent-primary, #38bdf8);
+      border-color: var(--accent-primary-text, #38bdf8);
       color: var(--text-primary, #f8fafc);
     }
     .ldb-crumbs {
@@ -583,7 +583,7 @@ function ensureStyles(): void {
     }
     .ldb-entry-row.selected {
       background: rgba(56, 189, 248, 0.14);
-      border-color: var(--accent-primary, #38bdf8);
+      border-color: var(--accent-primary-text, #38bdf8);
     }
     .ldb-entry-icon {
       width: 18px;
@@ -595,7 +595,7 @@ function ensureStyles(): void {
       flex-shrink: 0;
     }
     .ldb-entry-row.selected .ldb-entry-icon {
-      color: var(--accent-primary, #38bdf8);
+      color: var(--accent-primary-text, #38bdf8);
     }
     .ldb-entry-name {
       overflow: hidden;
