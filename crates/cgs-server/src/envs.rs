@@ -162,6 +162,7 @@ const TOOLKIT_GROUPS: &[(&str, &str)] = &[
     ("osyris", "cgm"),
     ("ramses", "cgm"),
     ("pymses", "cgm"),
+    ("swift", "cgm"),
     ("swiftsimio", "cgm"),
     ("pynbody", "cgm"),
     ("pynbody-tangos", "cgm"),
