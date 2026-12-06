@@ -170,6 +170,8 @@ export async function fetchHostedGasCube(obj: CosmicObject, fieldKey: string, si
     maxVal: spec.vmax,
     latencyMs: performance.now() - t0,
     source: 'hf-cloud',
+    // Hosted tng50-viz/2 packs on Hugging Face are precomputed with CLOUDY c17.03 / FG11.
+    ionizationModel: 'c17-fg11',
   };
   hostedCubeFrame.set(cube, rows);
   return cube;

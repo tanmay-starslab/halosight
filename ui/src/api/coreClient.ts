@@ -7,6 +7,7 @@ import { getIonAtomicLine, snrPerPixel } from '../lib/kinematics';
 import { BINARY_ACCEPT, isNumericArray, readPayload } from './binaryPayload';
 
 import type {
+  CloudyModelId,
   CosmicObject,
   EmissionLineId,
   EngineMode,
@@ -663,9 +664,11 @@ export async function fetchVolumeCube(params: {
   center: [number, number, number];
   halfExtent: number;
   lodLevel: number;
+  /** Selected CLOUDY ionization grid (`c17-fg11` default or `c23-fg20`) for ion fields. */
+  model?: CloudyModelId;
   signal?: AbortSignal;
 }): Promise<VolumeCube> {
-  const { engineMode, object, field, renderMode, emissionLine, center, halfExtent, lodLevel, signal } = params;
+  const { engineMode, object, field, renderMode, emissionLine, center, halfExtent, lodLevel, model, signal } = params;
   const dim = lodLevel >= 4 ? 72 : 64;
   const t0 = performance.now();
   const isEmission = renderMode === 'emission';
@@ -712,6 +715,7 @@ export async function fetchVolumeCube(params: {
               field: rustField,
               redshift: object.redshift,
               encoding: 'f32',
+              ...(model ? { model } : {}),
             })
           : undefined,
       signal,
@@ -734,6 +738,11 @@ export async function fetchVolumeCube(params: {
               res.headers.get('x-cgs-latency-ms') ??
               (performance.now() - t0),
           );
+          const headerModel = res.headers.get('x-cgs-ionization-model')?.trim() || undefined;
+          // Hosted HF cubes (/api/hf/volume) are precomputed with CLOUDY c17.03 / FG11.
+          const ionizationModel =
+            headerModel ?? (engineMode === 'rust-local' ? model : 'c17-fg11');
+          const hiSource = res.headers.get('x-cgs-hi-source')?.trim() || undefined;
           if (isEmission) {
             const sbMin = Number(res.headers.get('x-cgs-sb-min') ?? lineSpec.sb_min);
             const sbMax = Number(res.headers.get('x-cgs-sb-max') ?? lineSpec.sb_max);
@@ -752,6 +761,8 @@ export async function fetchVolumeCube(params: {
               isPhysicalEmission: true,
               sbMin,
               sbMax,
+              ionizationModel,
+              hiSource,
             };
           }
           const meta = FIELD_MAP[field];
@@ -768,6 +779,8 @@ export async function fetchVolumeCube(params: {
             latencyMs,
             source: engineMode,
             isPhysicalEmission: false,
+            ionizationModel,
+            hiSource,
           };
         }
       }
