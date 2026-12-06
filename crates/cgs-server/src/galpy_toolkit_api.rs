@@ -5,18 +5,50 @@
 //!   (+ optional triaxial halo & rotating bar), computes Staeckel-fudge actions `(J_R, L_z, J_z)`,
 //!   Fardal+15 mock tidal stream spray, and canonical `run_galpy_gala.py` + BibTeX exports.
 
+use crate::{backends_api::BackendExecutionMode, resolve_python_executable, AppState};
 use axum::{
+    extract::State,
     http::StatusCode,
     response::{IntoResponse, Response},
     Json,
 };
 use cgs_core::galpy_toolkit::{
-    detect_local_galpy_bridge, run_galpy_toolkit, GalpyToolkitRequest, GalpyToolkitResult,
+    probe_galpy_bridge_candidates, run_galpy_toolkit, GalpyToolkitRequest, GalpyToolkitResult,
 };
 
+fn galpy_probe_candidates(state: &AppState) -> Vec<(String, bool)> {
+    let (resolved_py, group) = state
+        .envs
+        .toolkit_python("galpy-gala", resolve_python_executable);
+    let mut owned: Vec<(String, bool)> = Vec::new();
+    if group.is_some() {
+        // Managed `dyn` env is active: probe only that isolated venv so the status badge
+        // accurately reflects what `Wave3dRealToolsBar` / `dyn` will execute.
+        owned.push((resolved_py, true));
+    } else {
+        if !resolved_py.is_empty() {
+            owned.push((resolved_py, false));
+        }
+        for fallback in ["python3", "python"] {
+            if !owned.iter().any(|(p, _)| p == fallback) {
+                owned.push((fallback.to_string(), false));
+            }
+        }
+    }
+    owned
+}
+
 /// `GET /api/toolkits/galpy-gala/status`
-pub async fn galpy_status_handler() -> Response {
-    let res = tokio::task::spawn_blocking(detect_local_galpy_bridge).await;
+pub async fn galpy_status_handler(State(state): State<AppState>) -> Response {
+    let candidates = galpy_probe_candidates(&state);
+    let res = tokio::task::spawn_blocking(move || {
+        let refs: Vec<(&str, bool)> = candidates
+            .iter()
+            .map(|(p, iso)| (p.as_str(), *iso))
+            .collect();
+        probe_galpy_bridge_candidates(&refs)
+    })
+    .await;
     match res {
         Ok(status) => (StatusCode::OK, Json(status)).into_response(),
         Err(e) => (
@@ -28,7 +60,49 @@ pub async fn galpy_status_handler() -> Response {
 }
 
 /// `POST /api/toolkits/galpy-gala/run`
-pub async fn galpy_run_handler(Json(req): Json<GalpyToolkitRequest>) -> Response {
+pub async fn galpy_run_handler(
+    State(state): State<AppState>,
+    Json(req): Json<GalpyToolkitRequest>,
+) -> Response {
+    let mode = match state.backends.mode_for("galpy-gala") {
+        BackendExecutionMode::Auto => match state.backends.mode_for("galpy") {
+            BackendExecutionMode::Auto => state.backends.mode_for("gala"),
+            other => other,
+        },
+        other => other,
+    };
+
+    if mode == BackendExecutionMode::Upstream {
+        let candidates = galpy_probe_candidates(&state);
+        let probe = tokio::task::spawn_blocking(move || {
+            let refs: Vec<(&str, bool)> = candidates
+                .iter()
+                .map(|(p, iso)| (p.as_str(), *iso))
+                .collect();
+            probe_galpy_bridge_candidates(&refs)
+        })
+        .await;
+        match probe {
+            Ok(status) if !status.external_bridge_ready => {
+                return (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(serde_json::json!({
+                        "error": "Backend execution mode for galpy-gala is set to 'upstream', but neither galpy nor gala is installed in the managed 'dyn' environment. Install the 'dyn' environment or switch mode to 'auto' or 'preview'."
+                    })),
+                )
+                    .into_response();
+            }
+            Err(e) => {
+                return (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": format!("galpy/gala bridge probe failed: {e}") })),
+                )
+                    .into_response();
+            }
+            Ok(_) => {}
+        }
+    }
+
     let res = tokio::task::spawn_blocking(move || -> Result<GalpyToolkitResult, String> {
         run_galpy_toolkit(&req)
     })
@@ -157,6 +231,141 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("galpy"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn api_toolkits_galpy_gala_status_uses_managed_dyn_env_and_respects_backend_mode() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+
+        if std::env::var_os("CGS_PYTHON")
+            .is_some_and(|v| !v.to_string_lossy().trim().is_empty())
+        {
+            return; // CGS_PYTHON overrides managed env routing by design
+        }
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-galpy-dyn-env-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let envs_root = tmp.join("envs_root");
+        let env_ready_name = "0123456789abcdef-fedcba9876543210";
+        let venv_bin = envs_root
+            .join("envs")
+            .join("dyn")
+            .join(env_ready_name)
+            .join("venv")
+            .join("bin");
+        std::fs::create_dir_all(&venv_bin).unwrap();
+        let fake_py = venv_bin.join("python");
+        std::fs::write(
+            &fake_py,
+            "#!/bin/sh\necho '{\"python_version\":\"3.12.7\",\"galpy\":\"1.10.2\",\"gala\":\"1.9.1\",\"astropy\":\"6.1.4\"}'\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&fake_py).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fake_py, perms).unwrap();
+        std::fs::write(
+            envs_root.join("envs").join("dyn").join("current"),
+            format!("{env_ready_name}\n"),
+        )
+        .unwrap();
+
+        let mut state = AppState::new(tmp.clone(), tmp.join("ui"));
+        state.envs = Arc::new(crate::envs::EnvsManager::new(
+            Some(envs_root.clone()),
+            crate::envs::bundled_groups(),
+        ));
+        let app = build_router(state);
+
+        // 1. Status endpoint resolves managed `dyn` interpreter and reports detected versions
+        let status_req = Request::builder()
+            .method("GET")
+            .uri("/api/toolkits/galpy-gala/status")
+            .body(Body::empty())
+            .unwrap();
+        let status_resp = app.clone().oneshot(status_req).await.unwrap();
+        assert_eq!(status_resp.status(), StatusCode::OK);
+        let status_bytes = status_resp.into_body().collect().await.unwrap().to_bytes();
+        let status_val: serde_json::Value = serde_json::from_slice(&status_bytes).unwrap();
+        assert_eq!(status_val["galpy_available"], true);
+        assert_eq!(status_val["galpy_version"], "1.10.2");
+        assert_eq!(status_val["gala_available"], true);
+        assert_eq!(status_val["gala_version"], "1.9.1");
+        assert_eq!(status_val["external_bridge_ready"], true);
+        assert!(status_val.get("python_executable").is_none());
+
+        // 2. When `dyn` env lacks galpy/gala and backend mode is forced to `upstream`, run returns 503
+        let env_empty_name = "1111111111111111-2222222222222222";
+        let empty_bin = envs_root
+            .join("envs")
+            .join("dyn")
+            .join(env_empty_name)
+            .join("venv")
+            .join("bin");
+        std::fs::create_dir_all(&empty_bin).unwrap();
+        let empty_py = empty_bin.join("python");
+        std::fs::write(
+            &empty_py,
+            "#!/bin/sh\necho '{\"python_version\":\"3.12.7\",\"galpy\":null,\"gala\":null,\"astropy\":null}'\n",
+        )
+        .unwrap();
+        let mut perms2 = std::fs::metadata(&empty_py).unwrap().permissions();
+        perms2.set_mode(0o755);
+        std::fs::set_permissions(&empty_py, perms2).unwrap();
+        std::fs::write(
+            envs_root.join("envs").join("dyn").join("current"),
+            format!("{env_empty_name}\n"),
+        )
+        .unwrap();
+
+        let mode_req = Request::builder()
+            .method("POST")
+            .uri("/api/backends/mode")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({ "id": "galpy-gala", "mode": "upstream" }).to_string(),
+            ))
+            .unwrap();
+        let mode_resp = app.clone().oneshot(mode_req).await.unwrap();
+        assert_eq!(mode_resp.status(), StatusCode::OK);
+
+        let run_req = Request::builder()
+            .method("POST")
+            .uri("/api/toolkits/galpy-gala/run")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        let run_resp = app.clone().oneshot(run_req).await.unwrap();
+        assert_eq!(run_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        // Switching mode back to `preview` allows native Rust execution to succeed
+        let preview_mode_req = Request::builder()
+            .method("POST")
+            .uri("/api/backends/mode")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({ "id": "galpy-gala", "mode": "preview" }).to_string(),
+            ))
+            .unwrap();
+        let preview_mode_resp = app.clone().oneshot(preview_mode_req).await.unwrap();
+        assert_eq!(preview_mode_resp.status(), StatusCode::OK);
+
+        let preview_run_req = Request::builder()
+            .method("POST")
+            .uri("/api/toolkits/galpy-gala/run")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from("{}"))
+            .unwrap();
+        let preview_run_resp = app.oneshot(preview_run_req).await.unwrap();
+        assert_eq!(preview_run_resp.status(), StatusCode::OK);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -343,6 +343,27 @@ def _load_uploaded_table(file_path: str, max_rows: int = 2048) -> tuple[list[str
     return _read_tabular_rows(file_path, max_rows=max_rows)
 
 
+def _cartesian_to_cylindrical_ic(
+    xk: float, yk: float, vxk: float, vyk: float
+) -> tuple[float, float, float, float]:
+    """Convert Galactocentric Cartesian (x, y, vx, vy) to cylindrical (R, phi_deg, vR, vT).
+
+    Preserves transverse velocity on the R=0 polar axis by aligning azimuth with (vx, vy).
+    """
+    r_raw = math.hypot(xk, yk)
+    if r_raw <= 1e-6:
+        rk = 1e-4
+        phi_deg = math.degrees(math.atan2(vyk, vxk)) if (vxk != 0.0 or vyk != 0.0) else 0.0
+        vr_kms = math.hypot(vxk, vyk)
+        vt_kms = 0.0
+    else:
+        rk = r_raw
+        phi_deg = math.degrees(math.atan2(yk, xk))
+        vr_kms = (xk * vxk + yk * vyk) / r_raw
+        vt_kms = (xk * vyk - yk * vxk) / r_raw
+    return rk, phi_deg, vr_kms, vt_kms
+
+
 def _run_galpy(params: dict[str, Any], file_path: str | None) -> dict[str, Any]:
     import numpy as np  # type: ignore
     from galpy.orbit import Orbit  # type: ignore
@@ -352,8 +373,12 @@ def _run_galpy(params: dict[str, Any], file_path: str | None) -> dict[str, Any]:
     vo = _safe_float(params.get("vo_kms"), 220.0)
     t_max_gyr = max(0.05, min(10.0, _safe_float(params.get("t_max_gyr"), 1.0)))
     n_steps = _safe_int(params.get("n_steps"), 256, 32, 2000)
-    include_bar = bool(params.get("include_bar", False))
-    bar_omega = _safe_float(params.get("bar_omega_kms_kpc"), 41.0)
+    pot_cfg = params.get("potential") if isinstance(params.get("potential"), dict) else {}
+    include_bar = bool(pot_cfg.get("include_bar", params.get("include_bar", False)))
+    bar_omega = _safe_float(
+        pot_cfg.get("bar_pattern_speed_kms_kpc", params.get("bar_omega_kms_kpc")),
+        41.0,
+    )
 
     ic = params.get("ic") if isinstance(params.get("ic"), dict) else {}
     r_kpc = _safe_float(ic.get("r_kpc", params.get("r_kpc")), 8.2)
@@ -368,11 +393,7 @@ def _run_galpy(params: dict[str, Any], file_path: str | None) -> dict[str, Any]:
         yk = _safe_float(ic.get("y_kpc"), 0.0)
         vxk = _safe_float(ic.get("vx_kms"), 0.0)
         vyk = _safe_float(ic.get("vy_kms"), 232.24)
-        rk = max(0.1, math.hypot(xk, yk))
-        r_kpc = rk
-        phi_deg = math.degrees(math.atan2(yk, xk))
-        vr_kms = (xk * vxk + yk * vyk) / rk
-        vt_kms = (xk * vyk - yk * vxk) / rk
+        r_kpc, phi_deg, vr_kms, vt_kms = _cartesian_to_cylindrical_ic(xk, yk, vxk, vyk)
 
     uploaded_orbits = 0
     source = "parameters"
@@ -392,7 +413,7 @@ def _run_galpy(params: dict[str, Any], file_path: str | None) -> dict[str, Any]:
             c_vy = _find_col(cols, ["vy_kms", "vy"])
 
             if c_r:
-                r_kpc = max(0.1, _safe_float(row0.get(c_r), r_kpc))
+                r_kpc = max(1e-4, _safe_float(row0.get(c_r), r_kpc))
                 if c_vr:
                     vr_kms = _safe_float(row0.get(c_vr), vr_kms)
                 if c_vt:
@@ -404,11 +425,7 @@ def _run_galpy(params: dict[str, Any], file_path: str | None) -> dict[str, Any]:
                 yk = _safe_float(row0.get(c_y), 0.0)
                 vxk = _safe_float(row0.get(c_vx), 0.0) if c_vx else 0.0
                 vyk = _safe_float(row0.get(c_vy), 220.0) if c_vy else 220.0
-                rk = max(0.1, math.hypot(xk, yk))
-                r_kpc = rk
-                phi_deg = math.degrees(math.atan2(yk, xk))
-                vr_kms = (xk * vxk + yk * vyk) / rk
-                vt_kms = (xk * vyk - yk * vxk) / rk
+                r_kpc, phi_deg, vr_kms, vt_kms = _cartesian_to_cylindrical_ic(xk, yk, vxk, vyk)
             if c_z:
                 z_kpc = _safe_float(row0.get(c_z), z_kpc)
             if c_vz:
@@ -417,12 +434,76 @@ def _run_galpy(params: dict[str, Any], file_path: str | None) -> dict[str, Any]:
             source = "uploaded_table"
 
     pot: Any = MWPotential2014
+    axi_pot: Any = MWPotential2014
     pot_label = "MWPotential2014"
-    if include_bar:
+    if pot_cfg:
+        try:
+            import astropy.units as u  # type: ignore
+            from galpy.potential import (  # type: ignore
+                HernquistPotential,
+                MiyamotoNagaiPotential,
+                NFWPotential,
+                SoftenedNeedleBarPotential,
+                TriaxialNFWPotential,
+            )
+
+            bulge_m = max(0.0, _safe_float(pot_cfg.get("bulge_mass_1e10"), 0.5)) * 1.0e10 * u.Msun
+            bulge_a = max(0.05, _safe_float(pot_cfg.get("bulge_a_kpc"), 0.6)) * u.kpc
+            disk_m = max(0.0, _safe_float(pot_cfg.get("disk_mass_1e10"), 6.8)) * 1.0e10 * u.Msun
+            disk_a = max(0.1, _safe_float(pot_cfg.get("disk_a_kpc"), 3.0)) * u.kpc
+            disk_b = max(0.02, _safe_float(pot_cfg.get("disk_b_kpc"), 0.28)) * u.kpc
+            halo_m = max(0.0, _safe_float(pot_cfg.get("halo_mass_1e10"), 44.14)) * 1.0e10 * u.Msun
+            halo_rs = max(1.0, _safe_float(pot_cfg.get("halo_rs_kpc"), 16.0)) * u.kpc
+            halo_qy = _safe_float(pot_cfg.get("halo_qy"), 1.0)
+            halo_qz = _safe_float(pot_cfg.get("halo_qz"), 1.0)
+
+            bulge_pot = HernquistPotential(amp=2.0 * bulge_m, a=bulge_a, ro=ro, vo=vo)
+            disk_pot = MiyamotoNagaiPotential(amp=disk_m, a=disk_a, b=disk_b, ro=ro, vo=vo)
+            axi_pot = [bulge_pot, disk_pot, NFWPotential(amp=halo_m, a=halo_rs, ro=ro, vo=vo)]
+            if abs(halo_qy - 1.0) > 1e-6 or abs(halo_qz - 1.0) > 1e-6:
+                halo_pot = TriaxialNFWPotential(
+                    amp=halo_m, a=halo_rs, b=halo_qy, c=halo_qz, ro=ro, vo=vo
+                )
+                pot_label = f"CustomMW+TriaxialNFW(qy={halo_qy:.2f},qz={halo_qz:.2f})"
+            else:
+                halo_pot = axi_pot[2]
+                pot_label = "CustomMWPotential"
+            pot = [bulge_pot, disk_pot, halo_pot]
+            if include_bar:
+                bar_m = max(0.0, _safe_float(pot_cfg.get("bar_mass_1e10"), 1.0)) * 1.0e10 * u.Msun
+                bar_a = max(0.2, _safe_float(pot_cfg.get("bar_a_kpc"), 3.5)) * u.kpc
+                bar_b = max(0.1, _safe_float(pot_cfg.get("bar_b_kpc"), 1.0)) * u.kpc
+                bar_c = max(0.05, _safe_float(pot_cfg.get("bar_c_kpc"), 0.4)) * u.kpc
+                bar_pa = _safe_float(pot_cfg.get("bar_angle_deg"), 25.0) * u.deg
+                pot.append(
+                    SoftenedNeedleBarPotential(
+                        amp=bar_m,
+                        a=bar_a,
+                        b=bar_b,
+                        c=bar_c,
+                        omegab=bar_omega * (u.km / u.s / u.kpc),
+                        pa=bar_pa,
+                        ro=ro,
+                        vo=vo,
+                    )
+                )
+                pot_label = f"{pot_label}+SoftenedNeedleBar({bar_omega:.1f} km/s/kpc)"
+        except Exception:
+            pot = MWPotential2014
+            axi_pot = MWPotential2014
+            pot_label = "MWPotential2014"
+            if include_bar:
+                omegab_nat = bar_omega / (vo / ro)
+                pot = [*MWPotential2014, DehnenBarPotential(omegab=omegab_nat)]
+                pot_label = f"MWPotential2014+DehnenBar({bar_omega:.1f} km/s/kpc)"
+    elif include_bar:
         # Bar pattern speed in galpy natural units: omegab = bar_omega / (vo / ro)
         omegab_nat = bar_omega / (vo / ro)
         pot = [*MWPotential2014, DehnenBarPotential(omegab=omegab_nat)]
         pot_label = f"MWPotential2014+DehnenBar({bar_omega:.1f} km/s/kpc)"
+
+    integrator_req = str(params.get("integrator", "leapfrog")).strip().lower()
+    galpy_method = "rk4_c" if integrator_req == "rk4" else "leapfrog"
 
     o = Orbit(
         [r_kpc / ro, vr_kms / vo, vt_kms / vo, z_kpc / ro, vz_kms / vo, math.radians(phi_deg)],
@@ -432,7 +513,7 @@ def _run_galpy(params: dict[str, Any], file_path: str | None) -> dict[str, Any]:
     # 1 Gyr in galpy natural time units (ro / vo)
     t_unit_gyr = (ro * 3.08567758e16) / (vo * 3.15576e16)
     ts = np.linspace(0.0, t_max_gyr / t_unit_gyr, n_steps)
-    o.integrate(ts, pot)
+    o.integrate(ts, pot, method=galpy_method)
 
     r_arr = np.asarray(o.R(ts, use_physical=True), dtype=float)
     z_arr = np.asarray(o.z(ts, use_physical=True), dtype=float)
@@ -444,9 +525,8 @@ def _run_galpy(params: dict[str, Any], file_path: str | None) -> dict[str, Any]:
     ecc = (r_apo - r_peri) / (r_apo + r_peri) if (r_apo + r_peri) > 0 else 0.0
     energy = float(o.E(pot=pot, use_physical=True))
     lz = float(o.Lz(use_physical=True))
-    vc_r0 = float(vcirc(MWPotential2014, r_kpc / ro, ro=ro, vo=vo, use_physical=True))
+    vc_r0 = float(vcirc(axi_pot, r_kpc / ro, ro=ro, vo=vo, use_physical=True))
 
-    gala_probe = probe_package("gala", "gala")
     sample_idx = np.linspace(0, n_steps - 1, min(32, n_steps), dtype=int)
     orbit_samples = [
         {
@@ -459,10 +539,18 @@ def _run_galpy(params: dict[str, Any], file_path: str | None) -> dict[str, Any]:
         for i in sample_idx
     ]
     return {
-        "engine": "galpy+gala" if gala_probe["installed"] else "galpy",
+        "engine": "galpy",
         "potential": pot_label,
         "input_source": source,
         "uploaded_rows": uploaded_orbits,
+        "initial_cylindrical": {
+            "r_kpc": round(r_kpc, 5),
+            "phi_deg": round(phi_deg, 5),
+            "vr_kms": round(vr_kms, 5),
+            "vt_kms": round(vt_kms, 5),
+            "z_kpc": round(z_kpc, 5),
+            "vz_kms": round(vz_kms, 5),
+        },
         "r_peri_kpc": round(r_peri, 4),
         "r_apo_kpc": round(r_apo, 4),
         "z_max_kpc": round(z_max, 4),

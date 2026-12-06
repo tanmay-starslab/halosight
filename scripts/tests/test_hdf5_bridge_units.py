@@ -970,6 +970,78 @@ def test_fire3_extended_15_col_metallicity():
         np.testing.assert_allclose(arrays["elem_fe_frac"], 1.2e-3, rtol=1e-5)
 
 
+def test_write_cgs1_v4_elements_cosmology_periodic_vsys_and_basis():
+    import io
+    import struct
+
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "v4_cosmo.hdf5")
+        hdr = {
+            "BoxSize": 250.0,
+            "Redshift": 0.25,
+            "Time": 0.8,
+            "HubbleParam": 0.6774,
+            "Omega0": 0.3089,
+            "OmegaLambda": 0.6911,
+            "ComovingIntegrationOn": 1,
+            "Compactify_Version": 1,
+            "UnitLength_in_cm": KPC_CM,
+            "UnitMass_in_g": br.UNIT_MASS_G,
+            "UnitVelocity_in_cm_per_s": 1.0e5,
+        }
+        pt0 = _gas(n=6, coord=20.0)
+        met11 = np.zeros((6, 11), dtype=np.float32)
+        met11[:, 0] = 0.0127
+        met11[:, 1] = 0.24
+        met11[:, 2] = 2.1e-3
+        met11[:, 3] = 6.5e-4
+        met11[:, 4] = 5.4e-3
+        met11[:, 5] = 1.2e-3
+        met11[:, 6] = 6.8e-4
+        met11[:, 7] = 6.4e-4
+        met11[:, 10] = 1.1e-3
+        pt0["Metallicity"] = met11
+        _write(p, hdr, pt0=pt0)
+
+        meta, arrays, stars, _stats = br.load_parttype0_multifile(p)
+        meta["periodic"] = True
+        meta["vsys_kms"] = (12.5, -6.25, 3.75)
+        meta["file_to_local_basis"] = (
+            (0.8, 0.6, 0.0),
+            (-0.6, 0.8, 0.0),
+            (0.0, 0.0, 1.0),
+        )
+        assert "cosmology" in meta
+        buf = io.BytesIO()
+        br.write_cgs1(buf, meta, arrays, stars=stars)
+        raw = buf.getvalue()
+
+        magic, version, num_cells, redshift, box_kpc, _cx, _cy, _cz, _rvir, _code, flags = (
+            struct.unpack_from("<4sIQddddddII", raw, 0)
+        )
+        assert magic == b"CGS1"
+        assert version == 4
+        assert num_cells == 6
+        assert abs(redshift - 0.25) < 1e-9
+        assert abs(box_kpc - meta["box_size_kpc"]) < 1e-6
+        assert flags & br.CGS1_FLAG_ELEMENT_ABUNDANCES
+        assert flags & br.CGS1_FLAG_H_MASS_FRACTION
+        assert flags & br.CGS1_FLAG_PERIODIC
+        assert flags & br.CGS1_FLAG_COSMOLOGY
+        assert flags & br.CGS1_FLAG_VSYS
+        assert flags & br.CGS1_FLAG_FILE_BASIS
+
+        # Verify v4 trailer (3x f64 cosmology + 3x f64 vsys + 9x f64 basis = 120 bytes)
+        h0, om, ol = struct.unpack_from("<3d", raw, len(raw) - 120)
+        assert abs(h0 - 67.74) < 1e-9
+        assert abs(om - 0.3089) < 1e-9
+        assert abs(ol - 0.6911) < 1e-9
+        vx, vy, vz = struct.unpack_from("<3d", raw, len(raw) - 96)
+        assert (vx, vy, vz) == (12.5, -6.25, 3.75)
+        basis = struct.unpack_from("<9d", raw, len(raw) - 72)
+        assert basis == (0.8, 0.6, 0.0, -0.6, 0.8, 0.0, 0.0, 0.0, 1.0)
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

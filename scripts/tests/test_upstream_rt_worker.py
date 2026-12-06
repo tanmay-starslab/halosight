@@ -120,6 +120,64 @@ def test_run_pipeline_rascas_emergent_spectrum_is_velocity_space() -> None:
     )
     assert res["engine"] == "rascas"
     assert res["emergent_spectrum"][0]["coord_unit"] == "km/s"
+    assert res["deck_text"].startswith("!")
+    assert "nbundle" in res["deck_text"]
+
+
+def test_run_pipeline_rascas_static_and_inflow_symmetry() -> None:
+    static_res = worker.run_pipeline(
+        {
+            "engine": "rascas",
+            "prefer_upstream": False,
+            "params": {"engine": "rascas", "v_exp_kms": 0.0, "tau_dust": 0.2},
+        }
+    )
+    spec = static_res["emergent_spectrum"]
+    blue_sum = sum(r["flux_emergent"] for r in spec if r["coord"] < 0)
+    red_sum = sum(r["flux_emergent"] for r in spec if r["coord"] > 0)
+    assert blue_sum == pytest.approx(red_sum, rel=1e-4)
+
+    inflow_res = worker.run_pipeline(
+        {
+            "engine": "rascas",
+            "prefer_upstream": False,
+            "params": {"engine": "rascas", "v_exp_kms": -150.0, "tau_dust": 0.2},
+        }
+    )
+    in_spec = inflow_res["emergent_spectrum"]
+    in_blue = sum(r["flux_emergent"] for r in in_spec if r["coord"] < 0)
+    in_red = sum(r["flux_emergent"] for r in in_spec if r["coord"] > 0)
+    assert in_blue > in_red
+
+
+def test_run_pipeline_rascas_executes_local_binary_via_env(tmp_path: Path, monkeypatch) -> None:
+    fake_bin = tmp_path / "fake_rascas.sh"
+    fake_bin.write_text(
+        "#!/bin/sh\n"
+        "cat <<'EOF' > rascas_spectrum.dat\n"
+        "! f_esc = 0.62\n"
+        "-300.0 0.1\n"
+        "-150.0 0.3\n"
+        "0.0 0.2\n"
+        "150.0 0.9\n"
+        "300.0 0.25\n"
+        "EOF\n"
+        "exit 0\n",
+        encoding="utf-8",
+    )
+    fake_bin.chmod(0o755)
+    monkeypatch.setenv("RASCAS_EXE", str(fake_bin))
+
+    res = worker.run_pipeline(
+        {
+            "engine": "rascas",
+            "prefer_upstream": True,
+            "params": {"engine": "rascas", "v_exp_kms": 150.0, "tau_dust": 0.2},
+        }
+    )
+    assert res["engine_mode"] == "upstream"
+    assert res["summary"]["escape_fraction"] == pytest.approx(0.62, rel=1e-3)
+    assert len(res["emergent_spectrum"]) == 5
 
 
 def test_cli_status_and_generate_deck_roundtrip() -> None:
@@ -203,7 +261,7 @@ def test_run_pipeline_reproducible_script_embeds_submitted_custom_deck() -> None
 
 
 def test_probe_status_never_claims_upstream_for_engines_without_a_run_path(monkeypatch) -> None:
-    """RASCAS, Powderday, and THOR have no execution path in run_pipeline(), so an installed
+    """Powderday and THOR have no execution path in run_pipeline(), so an installed
     package must not advertise upstream as the default mode (89C honest labelling)."""
     monkeypatch.setattr(worker, "_pkg_version", lambda *_a, **_k: (True, "9.9.9"))
     monkeypatch.setattr(worker, "_find_binary", lambda *_a, **_k: (True, "/opt/bin/x", "x"))
@@ -213,7 +271,7 @@ def test_probe_status_never_claims_upstream_for_engines_without_a_run_path(monke
         "cloudy": "upstream",
         "pyneb": "upstream",
         "radmc3d": "upstream",
-        "rascas": "builtin_preview",
+        "rascas": "upstream",
         "powderday": "builtin_preview",
         "thor": "builtin_preview",
         "smart": "upstream",

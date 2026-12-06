@@ -831,12 +831,15 @@ pub use athena_toolkit::{
     ATHENA_PLUTO_BIBTEX,
 };
 pub use phoebe_toolkit::{
-    detect_phoebe_bridge, eggleton_roche_radius, generate_run_phoebe_py,
-    limb_darkened_obscured_fraction, phoebe_bibtex, roche_potential, run_phoebe_toolkit,
+    compute_observed_comparison, detect_phoebe_bridge, detect_phoebe_bridge_with_python,
+    eggleton_roche_radius, generate_run_phoebe_py, limb_darkened_obscured_fraction,
+    parse_observed_phoebe_table, phoebe_bibtex, roche_potential, run_phoebe_toolkit,
     sanitize_identifier as sanitize_phoebe_identifier, solve_kepler_equation, solve_x_l1,
-    solve_x_l2, BinaryMorphology, PhoebeBridgeStatus, PhoebeDerivedMetrics, PhoebeLightCurvePoint,
-    PhoebePassband, PhoebeRocheGeometry, PhoebeRunRequest, PhoebeRunResponse, PhoebeRvPoint,
-    RocheContourPoint,
+    solve_x_l2, solve_x_l3, validate_and_clamp_request as validate_phoebe_request,
+    BinaryMorphology, ObservedLcPoint, ObservedLcResidual, ObservedRvPoint, ObservedRvResidual,
+    ParsedObservedPhoebeData, PhoebeBridgeStatus, PhoebeDerivedMetrics, PhoebeLightCurvePoint,
+    PhoebeObservedComparison, PhoebePassband, PhoebeRocheGeometry, PhoebeRunRequest,
+    PhoebeRunResponse, PhoebeRvPoint, RocheContourPoint,
 };
 pub use prospector_toolkit::{
     compute_sfh_bins, detect_prospector_bridge, generate_run_prospector_py, kriek_conroy_tau,

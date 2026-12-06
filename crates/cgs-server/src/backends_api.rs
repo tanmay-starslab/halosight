@@ -46,7 +46,9 @@ pub const UPSTREAM_EXEC_BACKENDS: &[&str] = &[
     "grizli",
     "ppxf",
     "lenstronomy",
+    "phoebe",
     "rebound",
+    "cloudy",
     "cloudy",
     "pyneb",
     "radex",
@@ -642,7 +644,7 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
                 category: "Astrophysics".to_string(),
                 kind: if matches!(
                     *id,
-                    "cloudy" | "vpfit" | "skirt" | "galfit" | "xspec" | "rockstar"
+                    "cloudy" | "vpfit" | "skirt" | "galfit" | "xspec" | "rockstar" | "rascas"
                 ) {
                     "binary".to_string()
                 } else {
@@ -660,10 +662,10 @@ fn fallback_status(py_bin: &str, err_msg: String) -> BackendsStatusResponse {
                 effective_mode: "preview".to_string(),
                 engine: "builtin_rust".to_string(),
                 upstream_exec: false,
-                install_cmd: if *id == "smart" {
-                    "No pip package: install SMART from https://github.com/ch-var/SMART (not distributed on PyPI)".to_string()
-                } else {
-                    format!("pip install {pip_package}")
+                install_cmd: match *id {
+                    "smart" => "No pip package: install SMART from https://github.com/ch-var/SMART (not distributed on PyPI)".to_string(),
+                    "rascas" => "No pip package: build RASCAS from source".to_string(),
+                    _ => format!("pip install {pip_package}"),
                 },
                 upgrade_cmd: if *id == "smart" {
                     "No pip package: update SMART from https://github.com/ch-var/SMART".to_string()
