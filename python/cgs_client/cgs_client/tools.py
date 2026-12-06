@@ -981,6 +981,7 @@ def load_user_tools_module(
     if not raw_modules:
         return registry
 
+    importlib.invalidate_caches()
     for raw_mod in raw_modules:
         mod_name = _validate_module_name(raw_mod)
         mod = importlib.import_module(mod_name)
