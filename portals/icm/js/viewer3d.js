@@ -1368,7 +1368,7 @@ vec3 starAt(vec3 p, int l) {`)
     for (const [key, it] of [...TEX]) if (!it.tex.image?.data) TEX.delete(key);
     for (const sl of [...SLOT.gas, ...SLOT.w]) U[sl].value = RM.empty1; for (const sl of [...SLOT.stars, ...SLOT.vel]) U[sl].value = RM.empty4;
     U.uGasHave.value.set(0, 0, 0); U.uWHave.value.set(0, 0, 0); U.uStarHave.value.set(0, 0, 0); U.uVelHave.value.set(0, 0, 0); FADE.clear();
-    lastCmap = null; calibrated = ""; accK = 0;
+    lastCmap = null; lastCmapSpecies = null; calibrated = ""; accK = 0;
     if (!manifest || !species) { say(""); render(); return; }
     bindAll(); applyTf();
     ensure().then(() => { bindAll(); say(""); }).catch(x => { if (x instanceof HostError) hostMessage(x); else say(`Could not restore the 3D view: ${x.message}`, true); }); };
@@ -1505,7 +1505,7 @@ vec3 starAt(vec3 p, int l) {`)
     q("#v3-lo").value = s.lo; q("#v3-hi").value = s.hi; q("#v3-op").value = s.opacity; q("#v3-cmap").value = s.cmap;
     q("#v3-lo-o").textContent = (+s.lo).toFixed(1); q("#v3-hi-o").textContent = (+s.hi).toFixed(1); q("#v3-op-o").textContent = (+s.opacity).toFixed(2);
     q("#v3-op").disabled = mode !== "volume"; fillRanges(); syncTfCard(); }
-  let lastCmap = null;
+  let lastCmap = null, lastCmapSpecies = null;
   function applyTf() { if (!manifest || !species) return; const s = fieldTf(species);
     U.uWin.value.set(s.lo, s.hi); U.uOpacity.value = +s.opacity; U.uMode.value = mode === "volume" ? 1 : mode === "emission" ? 2 : 0;
     U.uKind.value = mode === "emission" ? 0 : (weighted(species) ? 1 : 0);
@@ -1516,7 +1516,9 @@ vec3 starAt(vec3 p, int l) {`)
     const v = velView(species); U.uVq.value = v ? v.q : 0;
     if (v) { const f = fld(boundW); U.uKind.value = 0; U.uFadeDex.value = fadeDex(boundW); U.uVolGain.value = 1;   // gain 1: the velocity LUT is already light; 1.8 clipped its hues toward white
       if (mode === "volume") U.uWWin.value.set(...f.vol_window); else { const lo = winDef[boundW]?.lo ?? f.proj.vmin; U.uWWin.value.set(lo, Math.max(lo + 1, winDef[boundW]?.hi ?? f.proj.vmax)); } }
+    if (species !== lastCmapSpecies && lastCmap === "__studio_custom__") lastCmap = null;
     if (s.cmap !== lastCmap && (lastCmap !== "__studio_custom__" || !!v)) { RM.lutTex.image.data.set(lut(s.cmap)); RM.lutTex.needsUpdate = true; lastCmap = s.cmap; }
+    lastCmapSpecies = species;
     applyTfMode(); legend(); aria(); render(); }
   /* ---- tf3d: transfer-function volume mode ----
      uTF = tf.js buildTF(state, colour map, state.win) (256 values x 64 gradient rows); the other uniforms from tfUniforms.
