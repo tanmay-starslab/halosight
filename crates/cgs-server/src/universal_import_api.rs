@@ -830,6 +830,11 @@ mod tests {
         let json_csv: serde_json::Value = serde_json::from_slice(&body_csv).unwrap();
         assert_json_all_finite(&json_csv, "load.custom_csv");
         assert_eq!(json_csv["diagnostics"]["num_gas_cells"].as_u64(), Some(2));
+        let guard = state.loaded.read().unwrap();
+        let loaded_csv = &guard.as_ref().unwrap().snapshot;
+        assert_eq!(loaded_csv.z_kpc.as_slice(), &[-5.0_f32, 8.0_f32]);
+        assert!((loaded_csv.metallicity_zsun[0] - 0.6_f32).abs() < 1e-6);
+        assert!((loaded_csv.metallicity_zsun[1] - 0.2_f32).abs() < 1e-6);
     }
 
     #[tokio::test]

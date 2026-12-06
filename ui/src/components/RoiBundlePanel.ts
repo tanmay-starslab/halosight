@@ -147,7 +147,7 @@ function ensureRoiPanelStyles(): void {
       right: 16px;
       bottom: 44px;
       width: min(468px, calc(100vw - 32px));
-      max-height: min(560px, calc(100vh - 96px));
+      max-height: min(560px, calc(var(--vh, 100vh) - 96px));
       display: flex;
       flex-direction: column;
       border-radius: 14px;

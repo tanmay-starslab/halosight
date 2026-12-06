@@ -861,8 +861,8 @@ function ensureZoomStyles(): void {
     }
     .ion-zoom-card {
       width: min(1040px, calc(100vw - 32px));
-      height: min(760px, calc(100vh - 32px));
-      max-height: calc(100vh - 32px);
+      height: min(760px, calc(var(--vh, 100vh) - 32px));
+      max-height: calc(var(--vh, 100vh) - 32px);
       display: flex;
       flex-direction: column;
       border-radius: 15px;

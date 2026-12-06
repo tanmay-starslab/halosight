@@ -392,8 +392,8 @@ export class PpxfToolkitModal {
       }
       .ppxf-full-window .ppxf-dialog {
         width: 100vw;
-        height: 100vh;
-        max-height: 100vh;
+        height: var(--vh, 100vh);
+        max-height: var(--vh, 100vh);
         border-radius: 0;
         border: none;
       }
@@ -586,7 +586,7 @@ export class PpxfToolkitModal {
         position: relative;
       }
       .ppxf-full-window .ppxf-canvas-wrap {
-        height: calc(100vh - 280px);
+        height: calc(var(--vh, 100vh) - 280px);
         min-height: 380px;
       }
       .ppxf-canvas {
