@@ -103,6 +103,7 @@ export class LabView {
   private installLog = '';
   private loadError: string | null = null;
   private renderedArtifactsFor: string | null = null;
+  private resultsRenderSeq = 0;
   private objectUrls: string[] = [];
   private destroyed = false;
   /** Kept across re-renders so figures and tables are not fetched again on every option change. */
@@ -176,8 +177,11 @@ export class LabView {
   }
 
   private scheduleSave(): void {
+    if (this.destroyed) return;
     if (this.saveTimer) clearTimeout(this.saveTimer);
     this.saveTimer = setTimeout(() => {
+      this.saveTimer = null;
+      if (this.destroyed) return;
       const first = Object.values(this.session.inputs)[0];
       Object.assign(this.session, { title: first?.name ?? this.session.title ?? 'Untitled' });
       void labApi.saveSession(this.sid, this.session).catch(() => undefined);
@@ -189,17 +193,32 @@ export class LabView {
     }, 400);
   }
 
+  private revokeObjectUrls(): void {
+    for (const url of this.objectUrls) {
+      URL.revokeObjectURL(url);
+    }
+    this.objectUrls = [];
+  }
+
   destroy(): void {
     this.destroyed = true;
-    if (this.pollTimer) clearTimeout(this.pollTimer);
-    if (this.saveTimer) clearTimeout(this.saveTimer);
-    this.objectUrls.forEach((u) => URL.revokeObjectURL(u));
+    this.resultsRenderSeq += 1;
+    if (this.pollTimer) {
+      clearTimeout(this.pollTimer);
+      this.pollTimer = null;
+    }
+    if (this.saveTimer) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = null;
+    }
+    this.revokeObjectUrls();
     this.el.remove();
   }
 
   // ------------------------------------------------------------ rendering
 
   private render(): void {
+    if (this.destroyed) return;
     const focused = (document.activeElement as HTMLElement | null)?.dataset?.labOpt;
     this.renderInner();
     if (focused) this.el.querySelector<HTMLElement>(`[data-lab-opt="${CSS.escape(focused)}"]`)?.focus();
@@ -345,19 +364,25 @@ export class LabView {
   }
 
   private async renderResults(): Promise<void> {
+    if (this.destroyed) return;
     const host = this.resultsEl;
     const jv = this.jobView;
     const shown = jv?.artifacts.filter((a) => a.type === 'table' || a.type === 'figure') ?? [];
     if (!jv || shown.length === 0) {
+      this.resultsRenderSeq += 1;
       this.renderedArtifactsFor = null;
+      this.revokeObjectUrls();
       host.innerHTML = `<div class="lab-card lab-empty">${jv && !TERMINAL_STATUSES.includes(jv.job.status) ? 'Running' : 'Results appear here'}</div>`;
       return;
     }
     const key = `${jv.job.job_id}:${shown.length}`;
     if (this.renderedArtifactsFor === key) return;
     this.renderedArtifactsFor = key;
+    const seq = ++this.resultsRenderSeq;
+    this.revokeObjectUrls();
     host.innerHTML = '';
     for (const a of shown) {
+      if (this.destroyed || seq !== this.resultsRenderSeq) return;
       const card = document.createElement('div');
       card.className = `lab-card ${a.type === 'figure' ? 'lab-figure' : ''}`;
       card.dataset.labArtifact = a.type;
@@ -365,13 +390,16 @@ export class LabView {
       host.appendChild(card);
       try {
         const blob = await labApi.fileBlob(jv.job.job_id, a.path);
+        if (this.destroyed || seq !== this.resultsRenderSeq) return;
         const body = card.lastElementChild as HTMLElement;
         if (a.type === 'figure') {
           const url = URL.createObjectURL(blob);
           this.objectUrls.push(url);
           body.outerHTML = `<img src="${url}" alt="${escapeHtml(a.label.replace(/\$/g, ''))}" />`;
         } else {
-          const table = JSON.parse(await blob.text()) as LabTable;
+          const text = await blob.text();
+          if (this.destroyed || seq !== this.resultsRenderSeq) return;
+          const table = JSON.parse(text) as LabTable;
           body.outerHTML = this.tableHtml(table);
           const btn = document.createElement('button');
           btn.type = 'button';
@@ -385,6 +413,7 @@ export class LabView {
           card.querySelector('.lab-card-head')?.appendChild(btn);
         }
       } catch (e) {
+        if (this.destroyed || seq !== this.resultsRenderSeq) return;
         (card.lastElementChild as HTMLElement).textContent = `Could not load: ${e instanceof Error ? e.message : String(e)}`;
       }
     }
@@ -507,6 +536,7 @@ export class LabView {
     try {
       this.jobView = await labApi.job(jobId);
     } catch {
+      if (this.destroyed) return;
       this.jobView = null;
       this.render();
       return;
