@@ -1195,3 +1195,35 @@ export function drawMathText(
   ctx.restore();
   return drawnW;
 }
+
+const PRETTY_SUP: Record<string, string> = {
+  '0': '\u2070',
+  '1': '\u00b9',
+  '2': '\u00b2',
+  '3': '\u00b3',
+  '4': '\u2074',
+  '5': '\u2075',
+  '6': '\u2076',
+  '7': '\u2077',
+  '8': '\u2078',
+  '9': '\u2079',
+  '-': '\u207b',
+};
+
+/** Formats raw manifest unit strings (e.g. `cm^-2`, `uG`, `Zsun`) into Unicode text for plain DOM labels. */
+export function formatPrettyUnits(raw: string): string {
+  const s = String(raw || '').trim();
+  if (!s) return '';
+  return s
+    .replace(/uG\b/g, 'μG')
+    .replace(/Zsun\b/g, `Z${SUN}`)
+    .replace(/Msun\b/g, `M${SUN}`)
+    .replace(/Lsun\b/g, `L${SUN}`)
+    .replace(/K\^1\/2/g, 'K¹ᐟ²')
+    .replace(/\^(-?\d+)/g, (_, exp: string) =>
+      exp
+        .split('')
+        .map((ch) => PRETTY_SUP[ch] ?? ch)
+        .join(''),
+    );
+}

@@ -2934,6 +2934,31 @@ void main() {
   Object.assign(viewer, {setPivot: p => (p === "galaxy" ? recentre() : p === "ray" ? pivotToRay() : Array.isArray(p) && p.length === 3 && p.every(Number.isFinite) ? pivotTo(p, "api") : false),
     recentre, pickPivot: (x, y) => pickPivot(x, y)});
 
+  function getFieldLegend(k = species, m = mode) {
+    if (!manifest || (!k && m !== "emission")) return null;
+    if (m === "emission") {
+      const s = fieldTf(k, m);
+      return { species: k || species || "nH", mode: m, cmap: s.cmap, lo: s.lo, hi: s.hi, isLog: true, units: "erg s^-1 cm^-2 arcsec^-2", words: null };
+    }
+    if (!k) return null;
+    if (isVel(k)) {
+      if (!VELI) return null;
+      const v = velView(k), s = fieldTf(k, m);
+      return { species: k, mode: m, cmap: s.cmap, lo: s.lo, hi: s.hi, isLog: false, units: VELI.units || "km/s", signed: Boolean(v?.signed), words: v?.words ?? null };
+    }
+    const f = fld(k);
+    if (!f?.cubes) return null;
+    const s = fieldTf(k, m);
+    const integ = m === "integral";
+    const units = integ ? (weighted(k) ? (f.units || "") : (f.proj?.units || "cm^-2")) : (f.units || "");
+    let lo = s.lo, hi = s.hi;
+    if (k === species && m === mode && tfOn() && tfs[species]?.win) {
+      lo = tfs[species].win[0];
+      hi = tfs[species].win[1];
+    }
+    return { species: k, mode: m, cmap: s.cmap, lo, hi, isLog: true, units, words: null };
+  }
+
   /* ---- 3D save, publication export & camera deep-link ---- */
   function getSceneSnapshot() {
     const tr = species ? {...fieldTf(species)} : null;
@@ -3805,7 +3830,7 @@ void main() {
     render();
   }
 
-  Object.assign(viewer, {getSceneSnapshot, applySceneSnapshot, getDeepLink: writeCamUrl, copyCamLink,
+  Object.assign(viewer, {getSceneSnapshot, applySceneSnapshot, getFieldLegend, getDeepLink: writeCamUrl, copyCamLink,
     applyRenderStudio, setCameraControls, setPostFx, setClipPlanes, setTransferFunction2D, setStudioOverlays, setOrbit, compositePostFxToCanvas,
     setAdaptiveQuality, getAdaptiveQuality: () => (adaptiveQualitySnapshot ? { ...adaptiveQualitySnapshot } : null),
     exportPNG, exportSVG, exportPDF, exportHTML, exportJSON,
