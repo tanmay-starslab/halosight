@@ -11,7 +11,7 @@ import { setupHiDpiCanvas } from '../utils/canvasHiDpi';
 import { downloadTextFile } from '../lib/exportUtils';
 import { UI_SANS } from '../utils/typography';
 import { getPlotTheme } from '../utils/plotTheme';
-import { bindRovingTablist } from '../lib/rovingTablist';
+import { bindRovingTablist, syncRovingTablistState } from '../lib/rovingTablist';
 export type XrismSzTabId = 'spectrum' | 'sz_maps' | 'hydrostatic' | 'benchmarks';
 export type XrismPresetId =
   | 'perseus'
@@ -323,6 +323,7 @@ export class XrismSzModal {
   private zFeSolar = 0.65;
   private tauW = 2.2;
   private exposureKs = 100;
+  private editedParams = new Set<'kt' | 'sigma' | 'vbulk' | 'zfe' | 'tauw'>();
 
   private showComponents = true;
   private showOpticallyThin = true;
@@ -387,9 +388,10 @@ export class XrismSzModal {
       this.needsRefresh = false;
       void this.refreshAll(!this.benchmarks);
     } else {
+      this.renderKpis();
       requestAnimationFrame(() => this.redrawActiveTab());
     }
-      this._bindRovingTablists();
+    this._bindRovingTablists();
   }
 
   close(opts?: { silent?: boolean }): void {
@@ -406,6 +408,7 @@ export class XrismSzModal {
   }
 
   dispose(): void {
+    this._unbindRovingTablists();
     this._focusTrap?.destroy();
     this._focusTrap = null;
     this.openFlag = false;
@@ -465,16 +468,16 @@ export class XrismSzModal {
         </header>
 
         <nav class="xrism-tabs" role="tablist" aria-label="XRISM and SZ analysis views">
-          <button type="button" class="xrism-tab-btn active" role="tab" aria-selected="true" data-tab="spectrum">
+          <button type="button" id="xrism-tab-spectrum" class="xrism-tab-btn active" role="tab" aria-selected="true" aria-controls="xrism-panel-spectrum" tabindex="0" data-tab="spectrum">
             <span>1. ${formatMathHtml('XRISM Resolve Fe-K (6.5–7.1 keV)')}</span>
           </button>
-          <button type="button" class="xrism-tab-btn" role="tab" aria-selected="false" data-tab="sz_maps">
+          <button type="button" id="xrism-tab-sz_maps" class="xrism-tab-btn" role="tab" aria-selected="false" aria-controls="xrism-panel-sz_maps" tabindex="-1" data-tab="sz_maps">
             <span>2. ${formatMathHtml('Compton-y tSZ & kSZ Maps')}</span>
           </button>
-          <button type="button" class="xrism-tab-btn" role="tab" aria-selected="false" data-tab="hydrostatic">
+          <button type="button" id="xrism-tab-hydrostatic" class="xrism-tab-btn" role="tab" aria-selected="false" aria-controls="xrism-panel-hydrostatic" tabindex="-1" data-tab="hydrostatic">
             <span>3. ${formatMathHtml('Hydrostatic Bias $b_{\\rm HSE}(r)$ & $P_{\\rm NT}/P_{\\rm tot}$')}</span>
           </button>
-          <button type="button" class="xrism-tab-btn" role="tab" aria-selected="false" data-tab="benchmarks">
+          <button type="button" id="xrism-tab-benchmarks" class="xrism-tab-btn" role="tab" aria-selected="false" aria-controls="xrism-panel-benchmarks" tabindex="-1" data-tab="benchmarks">
             <span>4. ${formatMathHtml('$Y_{500}$–$M_{500}$ & $L_X$–$T_X$ Benchmarks')}</span>
           </button>
         </nav>
@@ -563,7 +566,7 @@ export class XrismSzModal {
             <div class="xrism-kpi-strip" data-slot="kpi-strip"></div>
 
             <!-- Tab 1: XRISM Resolve Fe-K Microcalorimeter -->
-            <section class="xrism-panel active" data-panel="spectrum">
+            <section id="xrism-panel-spectrum" class="xrism-panel active" role="tabpanel" aria-labelledby="xrism-tab-spectrum" data-panel="spectrum">
               <div class="xrism-canvas-wrap xrism-spec-wrap">
                 <canvas class="xrism-canvas" data-canvas="spectrum"></canvas>
               </div>
@@ -587,7 +590,7 @@ export class XrismSzModal {
             </section>
 
             <!-- Tab 2: Compton-y tSZ & kSZ Maps -->
-            <section class="xrism-panel" data-panel="sz_maps">
+            <section id="xrism-panel-sz_maps" class="xrism-panel" role="tabpanel" aria-labelledby="xrism-tab-sz_maps" data-panel="sz_maps">
               <div class="xrism-grid-2">
                 <div class="xrism-canvas-card">
                   <div class="xrism-card-title">${formatMathHtml('Thermal SZ Compton-$y$ Map ($\\log_{10} y$)')}</div>
@@ -611,7 +614,7 @@ export class XrismSzModal {
             </section>
 
             <!-- Tab 3: Hydrostatic Mass Bias & P_NT/P_tot -->
-            <section class="xrism-panel" data-panel="hydrostatic">
+            <section id="xrism-panel-hydrostatic" class="xrism-panel" role="tabpanel" aria-labelledby="xrism-tab-hydrostatic" data-panel="hydrostatic">
               <div class="xrism-grid-2 xrism-grid-tall">
                 <div class="xrism-canvas-card">
                   <div class="xrism-card-title">${formatMathHtml('Enclosed Mass $M_{\\rm true}(r)$ vs Hydrostatic $M_{\\rm HSE}(r)$')}</div>
@@ -629,7 +632,7 @@ export class XrismSzModal {
             </section>
 
             <!-- Tab 4: Y500-M500 & Lx-Tx Benchmarks -->
-            <section class="xrism-panel" data-panel="benchmarks">
+            <section id="xrism-panel-benchmarks" class="xrism-panel" role="tabpanel" aria-labelledby="xrism-tab-benchmarks" data-panel="benchmarks">
               <div class="xrism-grid-2">
                 <div class="xrism-canvas-card">
                   <div class="xrism-card-title">${formatMathHtml('$Y_{500}$–$M_{500}$ Scaling (Planck / ACT / SPT / XRISM)')}</div>
@@ -722,11 +725,26 @@ export class XrismSzModal {
       });
     };
 
-    bindSlider('sigma', (v) => (this.sigmaTurbKms = v));
-    bindSlider('kt', (v) => (this.ktKev = v));
-    bindSlider('zfe', (v) => (this.zFeSolar = v));
-    bindSlider('tauw', (v) => (this.tauW = v));
-    bindSlider('vbulk', (v) => (this.vBulkKms = v));
+    bindSlider('sigma', (v) => {
+      this.sigmaTurbKms = v;
+      this.editedParams.add('sigma');
+    });
+    bindSlider('kt', (v) => {
+      this.ktKev = v;
+      this.editedParams.add('kt');
+    });
+    bindSlider('zfe', (v) => {
+      this.zFeSolar = v;
+      this.editedParams.add('zfe');
+    });
+    bindSlider('tauw', (v) => {
+      this.tauW = v;
+      this.editedParams.add('tauw');
+    });
+    bindSlider('vbulk', (v) => {
+      this.vBulkKms = v;
+      this.editedParams.add('vbulk');
+    });
     bindSlider('exp', (v) => (this.exposureKs = v));
 
     const bindToggle = (name: string, setter: (checked: boolean) => void) => {
@@ -755,6 +773,7 @@ export class XrismSzModal {
 
   private applyPresetDefaults(preset: XrismPresetId): void {
     this.preset = preset;
+    this.editedParams.clear();
     const d = PRESET_DEFAULTS[preset];
     this.ktKev = d.kt;
     this.sigmaTurbKms = d.sigma;
@@ -762,6 +781,11 @@ export class XrismSzModal {
     this.zFeSolar = d.zfe;
     this.tauW = d.tauw;
 
+    this.syncSliderInputs();
+    this.syncSliderReadouts();
+  }
+
+  private syncSliderInputs(): void {
     const setInput = (param: string, val: number) => {
       const el = this.el.querySelector<HTMLInputElement>(`[data-param="${param}"]`);
       if (el) el.value = String(val);
@@ -771,7 +795,6 @@ export class XrismSzModal {
     setInput('zfe', this.zFeSolar);
     setInput('tauw', this.tauW);
     setInput('vbulk', this.vBulkKms);
-    this.syncSliderReadouts();
   }
 
   private syncSliderReadouts(): void {
@@ -789,11 +812,8 @@ export class XrismSzModal {
   }
 
   private syncTabButtons(): void {
-    this.el.querySelectorAll<HTMLButtonElement>('[data-tab]').forEach((btn) => {
-      const isAct = btn.dataset.tab === this.activeTab;
-      btn.classList.toggle('active', isAct);
-      btn.setAttribute('aria-selected', String(isAct));
-    });
+    const tabs = Array.from(this.el.querySelectorAll<HTMLButtonElement>('[data-tab]'));
+    syncRovingTablistState(tabs, (btn) => btn.dataset.tab === this.activeTab);
     this.el.querySelectorAll<HTMLElement>('[data-panel]').forEach((panel) => {
       panel.classList.toggle('active', panel.dataset.panel === this.activeTab);
     });
@@ -808,27 +828,31 @@ export class XrismSzModal {
   }
 
   private buildSpectrumPayload(): Record<string, unknown> {
-    return {
+    const isSnap = this.preset === 'active_snapshot';
+    const payload: Record<string, unknown> = {
       preset: this.preset,
-      kt_kev: this.ktKev,
-      sigma_turb_kms: this.sigmaTurbKms,
-      v_bulk_kms: this.vBulkKms,
-      z_fe_solar: this.zFeSolar,
-      tau_w: this.tauW,
       exposure_ks: this.exposureKs,
       fwhm_lsf_ev: 5.0,
     };
+    if (!isSnap || this.editedParams.has('kt')) payload.kt_kev = this.ktKev;
+    if (!isSnap || this.editedParams.has('sigma')) payload.sigma_turb_kms = this.sigmaTurbKms;
+    if (!isSnap || this.editedParams.has('vbulk')) payload.v_bulk_kms = this.vBulkKms;
+    if (!isSnap || this.editedParams.has('zfe')) payload.z_fe_solar = this.zFeSolar;
+    if (!isSnap || this.editedParams.has('tauw')) payload.tau_w = this.tauW;
+    return payload;
   }
 
   private buildSzPayload(): Record<string, unknown> {
-    return {
+    const isSnap = this.preset === 'active_snapshot';
+    const payload: Record<string, unknown> = {
       preset: this.preset,
-      kt_kev: this.ktKev,
-      sigma_turb_kms: this.sigmaTurbKms,
-      v_bulk_kms: this.vBulkKms,
       map_size: 80,
       n_radial_bins: 36,
     };
+    if (!isSnap || this.editedParams.has('kt')) payload.kt_kev = this.ktKev;
+    if (!isSnap || this.editedParams.has('sigma')) payload.sigma_turb_kms = this.sigmaTurbKms;
+    if (!isSnap || this.editedParams.has('vbulk')) payload.v_bulk_kms = this.vBulkKms;
+    return payload;
   }
 
   private async refreshAll(includeBenchmarks: boolean): Promise<void> {
@@ -875,6 +899,21 @@ export class XrismSzModal {
       this.specData = spec;
       this.szData = sz;
       this.benchmarks = bench;
+      if (this.preset === 'active_snapshot') {
+        if (!this.editedParams.has('kt') && Number.isFinite(spec.kt_kev)) this.ktKev = spec.kt_kev;
+        if (!this.editedParams.has('sigma') && Number.isFinite(spec.sigma_turb_kms)) {
+          this.sigmaTurbKms = spec.sigma_turb_kms;
+        }
+        if (!this.editedParams.has('vbulk') && Number.isFinite(spec.v_bulk_kms)) {
+          this.vBulkKms = spec.v_bulk_kms;
+        }
+        if (!this.editedParams.has('zfe') && Number.isFinite(spec.z_fe_solar)) {
+          this.zFeSolar = spec.z_fe_solar;
+        }
+        if (!this.editedParams.has('tauw') && Number.isFinite(spec.tau_w)) this.tauW = spec.tau_w;
+        this.syncSliderInputs();
+        this.syncSliderReadouts();
+      }
       this.loading = false;
       this.statusEl.textContent = `Resolve 5 eV | ${(spec.elapsed_ms + sz.elapsed_ms).toFixed(1)} ms`;
 
@@ -1428,7 +1467,11 @@ export class XrismSzModal {
     ctx.save();
     ctx.translate(15, mainTop + mainH / 2);
     ctx.rotate(-Math.PI / 2);
-    drawMathText(ctx, 'Counts / eV bin', 0, 0, {
+    const yAxisLabel =
+      Number.isFinite(s.bin_width_ev) && Math.abs(s.bin_width_ev - 1.0) >= 0.05
+        ? `Counts / ${s.bin_width_ev.toFixed(1)} eV bin`
+        : 'Counts / eV bin';
+    drawMathText(ctx, yAxisLabel, 0, 0, {
       size: 11,
       weight: 500,
       color: th.textSec,
@@ -1618,7 +1661,12 @@ export class XrismSzModal {
       }
     }
 
-    // Analytical beta-model dashed curve
+    // Analytical beta-model dashed curve & model profiles clipped to plot area
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(padL, padT, plotW, plotH);
+    ctx.clip();
+
     ctx.save();
     ctx.setLineDash([4, 3]);
     ctx.strokeStyle = th.textMuted;
@@ -1656,6 +1704,7 @@ export class XrismSzModal {
       else ctx.lineTo(x, y);
     });
     ctx.stroke();
+    ctx.restore();
 
     ctx.strokeStyle = th.border;
     ctx.strokeRect(padL, padT, plotW, plotH);
@@ -1769,7 +1818,12 @@ export class XrismSzModal {
       ctx.stroke();
     }
 
-    // Shaded hydrostatic bias gap between M_true and M_HSE
+    // Shaded hydrostatic bias gap & mass profiles clipped to plot area
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(padL, padT, plotW, plotH);
+    ctx.clip();
+
     ctx.beginPath();
     bins.forEach((b, i) => {
       const x = toX(b.r_over_r500);
@@ -1809,6 +1863,7 @@ export class XrismSzModal {
       else ctx.lineTo(x, y);
     });
     ctx.stroke();
+    ctx.restore();
 
     // R_500 vertical reference
     const x500 = toX(1.0);
@@ -1935,7 +1990,12 @@ export class XrismSzModal {
       }
     }
 
-    // 1 - b(r) curve
+    // 1 - b(r) and P_NT / P_tot (r) curves clipped to plot area
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(padL, padT, plotW, plotH);
+    ctx.clip();
+
     ctx.strokeStyle = th.emerald;
     ctx.lineWidth = 2.3;
     ctx.beginPath();
@@ -1958,6 +2018,7 @@ export class XrismSzModal {
       else ctx.lineTo(x, y);
     });
     ctx.stroke();
+    ctx.restore();
 
     ctx.strokeStyle = th.border;
     ctx.strokeRect(padL, padT, plotW, plotH);
@@ -2070,7 +2131,12 @@ export class XrismSzModal {
       ctx.stroke();
     }
 
-    // Planck self-similar band
+    // Planck self-similar band, survey points, and active model star clipped to plot area
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(padL, padT, plotW, plotH);
+    ctx.clip();
+
     const band = bm.ym_planck_band;
     if (band.length > 1) {
       ctx.beginPath();
@@ -2141,6 +2207,7 @@ export class XrismSzModal {
         color: th.accent,
       });
     }
+    ctx.restore();
 
     ctx.strokeStyle = th.border;
     ctx.strokeRect(padL, padT, plotW, plotH);
@@ -2227,6 +2294,12 @@ export class XrismSzModal {
       ctx.stroke();
     }
 
+    // REXCESS band, survey points, and active model star clipped to plot area
+    ctx.save();
+    ctx.beginPath();
+    ctx.rect(padL, padT, plotW, plotH);
+    ctx.clip();
+
     const band = bm.lxt_rexcess_erosita_band;
     if (band.length > 1) {
       ctx.beginPath();
@@ -2295,6 +2368,7 @@ export class XrismSzModal {
         color: th.accent,
       });
     }
+    ctx.restore();
 
     ctx.strokeStyle = th.border;
     ctx.strokeRect(padL, padT, plotW, plotH);
