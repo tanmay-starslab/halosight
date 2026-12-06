@@ -1099,7 +1099,7 @@ mod tests {
         };
         let diag = flag_sightline_anomalies_with_model(
             &snap,
-            &[clamped.clone()],
+            std::slice::from_ref(&clamped),
             &[],
             None,
             Some(0.5),
