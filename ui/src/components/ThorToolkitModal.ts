@@ -219,6 +219,7 @@ export class ThorToolkitModal {
   private keydownHandler: ((e: KeyboardEvent) => void) | null = null;
   private themeObserver: MutationObserver | null = null;
   private tablistCleanup: (() => void) | null = null;
+  private previouslyFocused: HTMLElement | null = null;
 
   constructor(opts: ThorToolkitModalOptions = {}) {
     this.opts = opts;
@@ -228,6 +229,11 @@ export class ThorToolkitModal {
 
   public open(options?: { popout?: boolean; presetId?: string | null }): void {
     this.isPopout = Boolean(options?.popout);
+    const active = document.activeElement;
+    this.previouslyFocused =
+      active instanceof HTMLElement && active !== document.body && active !== document.documentElement
+        ? active
+        : null;
     this.el.hidden = false;
     this.el.setAttribute('aria-hidden', 'false');
     this.el.classList.toggle('thor-modal-popout', this.isPopout);
@@ -255,6 +261,17 @@ export class ThorToolkitModal {
     this.isOpen = false;
     this.focusTrap?.deactivate();
     if (!opts?.silent) uisfx.play('popover-close');
+    const prev = this.previouslyFocused;
+    this.previouslyFocused = null;
+    if (
+      prev &&
+      prev !== document.body &&
+      prev !== document.documentElement &&
+      document.contains(prev) &&
+      document.activeElement !== prev
+    ) {
+      prev.focus();
+    }
   }
 
   public destroy(): void {
