@@ -534,6 +534,10 @@ async fn handle_ws_live_with_timeouts(
     send_timeout: Duration,
 ) {
     let mut rx = state.live_rpc.subscribe();
+    let mut shutdown_rx = state.subscribe_shutdown();
+    if *shutdown_rx.borrow() {
+        return;
+    }
     let control = Arc::new(LiveStreamControl::new());
     let active_handle_slot: Arc<Mutex<Option<tokio::task::AbortHandle>>> =
         Arc::new(Mutex::new(None));
@@ -568,6 +572,15 @@ async fn handle_ws_live_with_timeouts(
 
     loop {
         tokio::select! {
+            _ = AppState::wait_for_shutdown(&mut shutdown_rx) => {
+                let _ = send_ws_message(
+                    &mut socket,
+                    Message::Close(None),
+                    Duration::from_millis(250),
+                )
+                .await;
+                break;
+            }
             _ = ping_interval.tick() => {
                 if tokio::time::Instant::now().saturating_duration_since(last_activity) >= idle_timeout {
                     break;
