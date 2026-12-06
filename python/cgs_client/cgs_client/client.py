@@ -2245,12 +2245,12 @@ class CgsClient:
     def orchestrator_create_dag(
         self,
         *,
-        template_id: Optional[str] = None,
-        name: Optional[str] = None,
-        description: Optional[str] = None,
-        execution_mode: Optional[str] = None,
-        nodes: Optional[list[dict[str, Any]]] = None,
-        edges: Optional[list[dict[str, Any]]] = None,
+        template_id: str | None = None,
+        name: str | None = None,
+        description: str | None = None,
+        execution_mode: str | None = None,
+        nodes: list[dict[str, Any]] | None = None,
+        edges: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
         """Create and validate a workflow DAG (`POST /api/orchestrator/dags`)."""
         body: dict[str, Any] = {}
@@ -2278,8 +2278,8 @@ class CgsClient:
         node_id: str,
         *,
         approved: bool,
-        note: Optional[str] = None,
-        decided_by: Optional[str] = None,
+        note: str | None = None,
+        decided_by: str | None = None,
         auto_resume: bool = True,
     ) -> dict[str, Any]:
         """Approve or reject a gated DAG node (`POST /api/orchestrator/dags/{id}/nodes/{node_id}/approve`)."""
@@ -2299,7 +2299,7 @@ class CgsClient:
         dag_id: str,
         node_id: str,
         *,
-        params: Optional[dict[str, Any]] = None,
+        params: dict[str, Any] | None = None,
         auto_resume: bool = True,
     ) -> dict[str, Any]:
         """Retry a failed/rejected DAG node (`POST /api/orchestrator/dags/{id}/nodes/{node_id}/retry`)."""
