@@ -70,6 +70,7 @@ export interface OptionalPackServerPayload {
   total_mb?: number;
   total_bytes?: number;
   total_size_bytes?: number;
+  scan_truncated?: boolean;
   cache_dir?: string | null;
   pack_dir?: string | null;
 }
@@ -263,7 +264,7 @@ export function buildOfflinePacksStatusSummary(opts: {
     });
   };
 
-  const hasDetectedPreviewPack = (() => {
+  const hasDetectedPreviewPack = ((): boolean | 'unknown' | null => {
     if (opts.packStatus?.pack_dir_configured === false) return null;
     const list = Array.isArray(opts.packStatus?.files)
       ? opts.packStatus.files
@@ -271,7 +272,8 @@ export function buildOfflinePacksStatusSummary(opts: {
         ? opts.packStatus.packs
         : null;
     if (!list) return null;
-    return list.some((entry) => {
+    let sawTruncated = opts.packStatus?.scan_truncated === true;
+    const found = list.some((entry) => {
       if (typeof entry === 'string') return entry.toLowerCase().includes('preview');
       if (entry && typeof entry === 'object') {
         const rec = entry as {
@@ -279,15 +281,26 @@ export function buildOfflinePacksStatusSummary(opts: {
           valid?: unknown;
           entry_count?: unknown;
           entries?: unknown;
+          entries_truncated?: unknown;
         };
         if (rec.valid === false || rec.entry_count === 0) return false;
+        const recTruncated =
+          rec.entries_truncated === true ||
+          (typeof rec.entry_count === 'number' &&
+            rec.entry_count > (Array.isArray(rec.entries) ? rec.entries.length : 0));
+        if (recTruncated) {
+          sawTruncated = true;
+        }
         if (Array.isArray(rec.entries) && rec.entries.length > 0) {
-          return hasPreviewEntry(rec.entries);
+          if (hasPreviewEntry(rec.entries)) return true;
+          return false;
         }
         return typeof rec.filename === 'string' && rec.filename.toLowerCase().includes('preview');
       }
       return false;
     });
+    if (found) return true;
+    return sawTruncated ? 'unknown' : false;
   })();
 
   const previewPackReady: boolean | null =
@@ -295,11 +308,13 @@ export function buildOfflinePacksStatusSummary(opts: {
       ? opts.packStatus.preview_pack_ready
       : opts.packStatus?.pack_dir_configured === false
         ? null
-        : hasDetectedPreviewPack !== null
-          ? hasDetectedPreviewPack
-          : typeof opts.packStatus?.offline_ready === 'boolean'
-            ? opts.packStatus.offline_ready
-            : null;
+        : hasDetectedPreviewPack === 'unknown'
+          ? null
+          : hasDetectedPreviewPack !== null
+            ? hasDetectedPreviewPack
+            : typeof opts.packStatus?.offline_ready === 'boolean'
+              ? opts.packStatus.offline_ready
+              : null;
 
   const rawDir = opts.packStatus?.pack_dir ?? opts.packStatus?.cache_dir;
   const cacheDir = typeof rawDir === 'string' && rawDir.trim().length > 0 ? rawDir.trim() : null;
@@ -399,13 +414,83 @@ export async function probeOfflinePacksStatus(
     safeFetchJson<OptionalPackServerPayload>('/api/packfile/status'),
   ]);
 
-  return buildOfflinePacksStatusSummary({
+  let summary = buildOfflinePacksStatusSummary({
     telemetry,
     packStatus,
     browserOnline,
     preferLocalPacks,
     browserMemoryCacheBytes: getClientCacheBytes(),
   });
+
+  // When a packfile's TOC summary was truncated at the default 128-entry cap and no
+  // level=0 <=64^3 preview entry appeared in the prefix, paginate boundedly so
+  // previewPackReady reflects entries sorted past index 128 accurately.
+  if (summary.previewPackReady === null && packStatus && Array.isArray(packStatus.files)) {
+    const hasTruncatedFile = packStatus.files.some((item) => {
+      if (!item || typeof item !== 'object') return false;
+      const rec = item as { valid?: unknown; entries_truncated?: unknown; entry_count?: unknown; entries?: unknown };
+      if (rec.valid === false) return false;
+      return (
+        rec.entries_truncated === true ||
+        (typeof rec.entry_count === 'number' &&
+          rec.entry_count > (Array.isArray(rec.entries) ? rec.entries.length : 0))
+      );
+    });
+    if (hasTruncatedFile) {
+      const PAGE_SIZE = 128;
+      const MAX_PAGES = 8;
+      let mergedFiles = packStatus.files.map((item) =>
+        item && typeof item === 'object' ? { ...(item as Record<string, unknown>) } : item,
+      );
+      for (let page = 1; page <= MAX_PAGES; page++) {
+        const offset = page * PAGE_SIZE;
+        const pagePayload = await safeFetchJson<OptionalPackServerPayload>(
+          `/api/packfile/status?offset=${offset}&limit=${PAGE_SIZE}`,
+        );
+        if (!pagePayload || !Array.isArray(pagePayload.files) || pagePayload.files.length === 0) {
+          break;
+        }
+        let anyMoreTruncated = false;
+        for (const pageItem of pagePayload.files) {
+          if (!pageItem || typeof pageItem !== 'object') continue;
+          const pRec = pageItem as {
+            filename?: unknown;
+            valid?: unknown;
+            entries?: unknown;
+            entries_truncated?: unknown;
+          };
+          if (pRec.valid === false) continue;
+          if (pRec.entries_truncated === true) anyMoreTruncated = true;
+          if (Array.isArray(pRec.entries) && pRec.entries.length > 0 && typeof pRec.filename === 'string') {
+            const target = mergedFiles.find(
+              (m) => m && typeof m === 'object' && (m as { filename?: unknown }).filename === pRec.filename,
+            ) as { entries?: unknown[]; entries_truncated?: boolean } | undefined;
+            if (target) {
+              const existing = Array.isArray(target.entries) ? target.entries : [];
+              target.entries = existing.concat(pRec.entries);
+              target.entries_truncated = pRec.entries_truncated === true;
+            }
+          }
+        }
+        const mergedStatus: OptionalPackServerPayload = {
+          ...packStatus,
+          files: mergedFiles,
+        };
+        summary = buildOfflinePacksStatusSummary({
+          telemetry,
+          packStatus: mergedStatus,
+          browserOnline,
+          preferLocalPacks,
+          browserMemoryCacheBytes: getClientCacheBytes(),
+        });
+        if (summary.previewPackReady !== null || !anyMoreTruncated) {
+          break;
+        }
+      }
+    }
+  }
+
+  return summary;
 }
 
 /**

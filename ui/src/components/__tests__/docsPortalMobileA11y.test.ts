@@ -272,6 +272,11 @@ describe('Issue #1741: /docs portal mobile layout, off-screen sidebar inertness,
     const tocLink = new FakeEl('a');
     tocLink.classList.add('toc-link');
     tocLink.setAttribute('href', '#overview');
+    const skipLink = new FakeEl('a');
+    skipLink.classList.add('skip-link');
+    skipLink.setAttribute('href', '#main-content');
+    const mainContent = new FakeEl('main', 'main-content');
+    mainContent.setAttribute('tabindex', '-1');
     const overviewSec = new FakeEl('section', 'overview');
 
     const byId = new Map<string, FakeEl>([
@@ -282,6 +287,7 @@ describe('Issue #1741: /docs portal mobile layout, off-screen sidebar inertness,
       ['theme-toggle-label', themeLabel],
       ['docs-search', searchInput],
       ['search-results', resultsEl],
+      ['main-content', mainContent],
       ['overview', overviewSec],
     ]);
 
@@ -294,7 +300,7 @@ describe('Issue #1741: /docs portal mobile layout, off-screen sidebar inertness,
       body: new FakeEl('body'),
       getElementById: (id: string) => byId.get(id) ?? null,
       querySelector: () => null,
-      querySelectorAll: (sel: string) => (sel === 'a[href^="#"]' ? [tocLink] : []),
+      querySelectorAll: (sel: string) => (sel === 'a[href^="#"]' ? [skipLink, tocLink] : []),
       createElement: (tag: string) => new FakeEl(tag),
       addEventListener: (type: string, fn: Listener) => {
         const list = docListeners.get(type) ?? [];
@@ -353,13 +359,19 @@ describe('Issue #1741: /docs portal mobile layout, off-screen sidebar inertness,
     assert.equal(menuBtn.getAttribute('aria-expanded'), 'false');
     assert.equal(menuBtn.focused, true);
 
-    // 4. Open again, then click TOC link -> closes and restores inert
+    // 4. Open again, then click TOC link -> closes, restores inert, and transfers focus to #overview
     menuBtn.dispatch('click');
     assert.equal(sidebar.inert, false);
     tocLink.dispatch('click', { preventDefault: () => {} });
     assert.equal(sidebar.classList.contains('is-open'), false);
     assert.equal(sidebar.inert, true);
     assert.equal(sidebar.getAttribute('aria-hidden'), 'true');
+    assert.equal(overviewSec.getAttribute('tabindex'), '-1');
+    assert.equal(overviewSec.focused, true);
+
+    // 4b. Clicking #main-content skip link transfers focus to #main-content
+    skipLink.dispatch('click', { preventDefault: () => {} });
+    assert.equal(mainContent.focused, true);
 
     // 5. Resize to desktop (> 900px) -> inert cleared, aria-hidden removed
     isMobile = false;

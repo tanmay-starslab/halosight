@@ -125,7 +125,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Cast a 3D sightline ray across the active halo and inspect synthetic 16-ion UV/EUV/X-ray Voigt profiles.',
         expectedOutput: 'Normalized multi-ion absorption profiles and column densities log N',
-        pythonSnippet: `ray = client.cast_ray(object_id=OBJECT_ID, impact_kpc=IMPACT_KPC, resolving_power=18000, snr=25)\nprint("Step 1 [Sightline Spectrum]:", len(ray.get("ions", [])), "ions synthesized")`,
+        pythonSnippet: `ray = client.cast_ray(object_id=OBJECT_ID, origin_kpc=[-200.0, IMPACT_KPC, 0.0], direction=[1.0, 0.0, 0.0], length_kpc=400.0, redshift=REDSHIFT, resolving_power=18000, snr=25)\nprint("Step 1 [Sightline Spectrum]:", len(ray.get("spectra", [])), "ions synthesized")`,
       },
       {
         id: 'blind-finder',
@@ -136,7 +136,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Run sigma-clipped continuum fitting, matched-filter line search, doublet redshift ranking, and BIC Voigt deblending.',
         expectedOutput: 'Detected absorber list (z_abs, log N, b_D, BIC delta)',
-        pythonSnippet: `blind = client.post("/api/spectra/blind-find", {"preset": "cos_ovi_civ", "auto_deblend_top": True})\nprint("Step 2 [Blind Finder]:", len(blind.get("components", [])), "Voigt components recovered")`,
+        pythonSnippet: `blind = api_post("/api/spectra/blind-find", {"preset": "cos_ovi_civ", "auto_deblend_top": True})\nprint("Step 2 [Blind Finder]:", len(blind.get("components", [])), "Voigt components recovered")`,
       },
       {
         id: 'bayesian-cloudy',
@@ -147,7 +147,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Sample CLOUDY c17.03 / c23.01 photoionization posteriors for [Z/H], log nₕ, and UVB slope with upper/lower limits.',
         expectedOutput: 'Corner posterior quantiles for [Z/H], log nₕ, and Bayes factor',
-        pythonSnippet: `mcmc = client.post("/api/cloudy/bayesian-mcmc", {"object_id": OBJECT_ID, "redshift": REDSHIFT, "n_walkers": 32, "n_steps": 400})\nprint("Step 3 [CLOUDY MCMC]: [Z/H] =", mcmc.get("summary", {}).get("log_z_median"))`,
+        pythonSnippet: `mcmc = api_post("/api/bayesian/infer", {"observations": [{"ion": "HI", "log_n": 15.2, "sigma": 0.15}, {"ion": "CIV", "log_n": 13.8, "sigma": 0.12}, {"ion": "OVI", "log_n": 14.3, "sigma": 0.10}], "redshift": REDSHIFT, "n_walkers": 32, "n_steps": 400})\nlog_z = next((p.get("median") for p in mcmc.get("parameters", []) if p.get("key") == "log_z"), None)\nprint("Step 3 [CLOUDY MCMC]: [Z/H] =", log_z)`,
       },
       {
         id: 'vo-bibtex',
@@ -158,7 +158,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Export UCD1+ VOTable 1.4 XML, broadcast over SAMP to TOPCAT/Aladin, and copy session-grounded AAS Methods BibTeX.',
         expectedOutput: 'VOTable 1.4 XML, .cgs.json bundle, and verified ADS BibTeX entries',
-        pythonSnippet: `vo = client.post("/api/vo/votable", {"object_id": OBJECT_ID, "include_bibtex": True})\nprint("Step 4 [IVOA & BibTeX]: exported", len(str(vo)), "bytes")`,
+        pythonSnippet: `vo = api_post("/api/vo/votable", {"object_id": OBJECT_ID, "response_format": "json"})\nprint("Step 4 [IVOA & BibTeX]: exported", len(vo.get("xml", "")), "bytes")`,
       },
     ],
   },
@@ -184,7 +184,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Inspect SWIFT, Gadget-4, AREPO, RAMSES, Enzo, ChaNGa, or Astropy ECSV snapshots with automatic unit validation.',
         expectedOutput: 'Validated particle/cell schema and physical unit conversion table',
-        pythonSnippet: `schema = client.get("/api/import/formats")\nprint("Step 1 [Universal Importer]: supported formats =", len(schema.get("formats", [])))`,
+        pythonSnippet: `schema = api_get("/api/import/formats")\nprint("Step 1 [Universal Importer]: supported formats =", len(schema.get("formats", [])))`,
       },
       {
         id: 'adaptive-lod',
@@ -195,7 +195,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Build a simulation-driven Sparse Voxel Octree with 18^3 ghost-apron bricks, empty-space skipping, and off-center hotspot refinement.',
         expectedOutput: 'SVO level histogram, VRAM savings factor, and refined off-center bricks',
-        pythonSnippet: `svo = client.post("/api/volume/svo-manifest", {"max_depth": 4, "brick_size": 16, "slice_res": 64})\nprint("Step 2 [Adaptive SVO]: active bricks =", svo.get("active_bricks"))`,
+        pythonSnippet: `svo = api_post("/api/volume/svo-manifest", {"max_depth": 4, "brick_size": 16, "slice_res": 64})\nprint("Step 2 [Adaptive SVO]: active bricks =", svo.get("active_bricks"))`,
       },
       {
         id: 'perf-profiler',
@@ -206,7 +206,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Benchmark Morton BVH ray-cast p50/p95 latency, RSS footprint, cache hit rates, and streaming HDF5 chunk stride.',
         expectedOutput: 'Latency waterfall, RSS budget check, and optimal HDF5 streaming plan',
-        pythonSnippet: `perf = client.get("/api/perf/telemetry")\nprint("Step 3 [Perf Profiler]: tracked requests =", perf.get("total_tracked_requests"))`,
+        pythonSnippet: `perf = api_get("/api/perf/telemetry")\nprint("Step 3 [Perf Profiler]: tracked requests =", perf.get("total_tracked_requests"))`,
       },
     ],
   },
@@ -232,7 +232,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Fit NFW, Einasto, Read+16 Core-NFW, and Burkert profiles against rotation curves and check the Radial Acceleration Relation.',
         expectedOutput: 'Best-fit halo concentration c_200, inner slope alpha_in, and RAR residual',
-        pythonSnippet: `dm = client.post("/api/dm-halos/analyze", {"profile": "core_nfw"})\nprint("Step 1 [DM Halo & SPARC RAR]: best BIC =", dm.get("bic"))`,
+        pythonSnippet: `dm = api_post("/api/dm-halos/analyze", {"profile": "core_nfw"})\nprint("Step 1 [DM Halo & SPARC RAR]: best BIC =", dm.get("bic"))`,
       },
       {
         id: 'substructure-planes',
@@ -243,7 +243,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Measure the subhalo mass function (SHMF), Too-Big-to-Fail V_max kinematics, and Monte Carlo 3D satellite-plane flattening p-value.',
         expectedOutput: 'SHMF slope, TBTF satellite count, and inertia-tensor c/a p-value',
-        pythonSnippet: `sub = client.post("/api/substructure/analyze", {"n_mc": 500})\nprint("Step 2 [Substructure Lab]: plane c/a =", sub.get("plane_c_over_a"))`,
+        pythonSnippet: `sub = api_post("/api/substructure/analyze", {"n_mc": 500})\nprint("Step 2 [Substructure Lab]: plane c/a =", sub.get("plane_c_over_a"))`,
       },
       {
         id: 'chem-evo-budget',
@@ -254,7 +254,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Evolve CCSN, SN Ia, and AGB yields along [alpha/Fe] vs [Fe/H] and account for disk, ISM, and CGM missing metals.',
         expectedOutput: 'Yield tracks, [alpha/Fe] knee location, and Peeples+14 CGM metal fraction',
-        pythonSnippet: `chem = client.post("/api/chem/evolve", {"sfe_gyr": 0.4})\nprint("Step 3 [Chemical Evolution]: CGM metal fraction =", chem.get("cgm_metal_fraction"))`,
+        pythonSnippet: `chem = api_post("/api/chem/evolve", {"sfe_gyr": 0.4})\nprint("Step 3 [Chemical Evolution]: CGM metal fraction =", chem.get("cgm_metal_fraction"))`,
       },
     ],
   },
@@ -280,7 +280,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Compare Lyα forest 1D power spectrum P₁D(k) to DESI/eBOSS and inspect 21 cm EoR foreground wedge & ionized bubbles.',
         expectedOutput: 'IGM thermal state (T_0, gamma), tau_eff(z), and 21 cm power spectrum',
-        pythonSnippet: `igm = client.post("/api/igm/lya-p1d", {"redshift": max(2.4, REDSHIFT)})\nprint("Step 1 [IGM & 21 cm EoR]: tau_eff =", igm.get("tau_eff"))`,
+        pythonSnippet: `igm = api_post("/api/igm/lya-p1d", {"redshift": max(2.4, REDSHIFT)})\nprint("Step 1 [IGM & 21 cm EoR]: tau_eff =", igm.get("tau_eff"))`,
       },
       {
         id: 'lya-mcrt',
@@ -291,7 +291,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Run Monte Carlo Lyα resonant scattering for double-peak separation, blue/red peak ratio, and LyC escape fraction.',
         expectedOutput: 'Emergent Lyα spectrum, Δv(peak), and predicted f(esc)(LyC)',
-        pythonSnippet: `lya = client.post("/api/lya-mcrt/run", {"log_nhi": 19.2, "v_exp_kms": 120.0})\nprint("Step 2 [Lya MCRT]: delta_v_peak =", lya.get("delta_v_peak_kms"), "km/s")`,
+        pythonSnippet: `lya = api_post("/api/lya-mcrt/run-shell", {"log_nhi": 19.2, "v_exp_kms": 120.0})\nprint("Step 2 [Lya MCRT]: delta_v_peak =", lya.get("delta_v_peak_kms"), "km/s")`,
       },
       {
         id: 'frb-tomography',
@@ -302,7 +302,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Decompose DM_cosmic(z) and CGM DM_halo(ρ/R₂₀₀) to constrain f_IGM and f_CGM missing-baryon posteriors.',
         expectedOutput: 'Macquart DM-z relation, halo DM excess, and (f_IGM, f_CGM) posterior',
-        pythonSnippet: `frb = client.post("/api/frb/macquart", {"redshift": max(0.3, REDSHIFT), "impact_kpc": IMPACT_KPC})\nprint("Step 3 [FRB Tomography]: DM_cosmic =", frb.get("dm_cosmic_pc_cm3"), "pc cm^-3")`,
+        pythonSnippet: `frb = api_post("/api/frb/macquart", {"redshift": max(0.3, REDSHIFT), "impact_kpc": IMPACT_KPC})\nprint("Step 3 [FRB Tomography]: DM_cosmic =", frb.get("dm_cosmic_pc_cm3"), "pc cm^-3")`,
       },
     ],
   },
@@ -328,7 +328,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Synthesize 5 eV XRISM Resolve Fe XXV/XXVI triplets, tSZ/kSZ Compton-y maps, and radial hydrostatic mass bias 1 - b(r).',
         expectedOutput: 'Turbulent velocity σᵥ, Compton-y profile, and 1 − b(r) curve',
-        pythonSnippet: `icm = client.post("/api/xrism/spectrum", {})\nprint("Step 1 [XRISM Fe-K & SZ]: sigma_v =", icm.get("sigma_v_kms"), "km/s")`,
+        pythonSnippet: `icm = api_post("/api/xrism/spectrum", {})\nprint("Step 1 [XRISM Fe-K & SZ]: sigma_v =", icm.get("sigma_v_kms"), "km/s")`,
       },
       {
         id: 'agn-smbh',
@@ -339,7 +339,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Model Shakura-Sunyaev + clumpy torus SEDs, DRW/ICCF broad-line reverberation lags, and Bondi jet quenching.',
         expectedOutput: 'AGN bolometric SED, BLR lag τ(cent), and M(BH) scaling position',
-        pythonSnippet: `agn = client.post("/api/agn/sed", {"log_mbh": 9.1})\nprint("Step 2 [AGN Reverberation]: tau_BLR =", agn.get("blr_lag_days"), "days")`,
+        pythonSnippet: `agn = api_post("/api/agn/sed", {"log_mbh": 9.1})\nprint("Step 2 [AGN Reverberation]: tau_BLR =", agn.get("blr_lag_days"), "days")`,
       },
       {
         id: 'gw-smbh',
@@ -350,7 +350,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Compute PhenomA characteristic strain h_c(f) against LISA & NANOGrav 15-yr PTA, Final-Parsec hardening, and recoil kick.',
         expectedOutput: 'GW strain SNR, coalescence timescale, and host CGM recoil offset',
-        pythonSnippet: `gw = client.post("/api/gw/analyze", {"log_mtot": 9.2, "mass_ratio": 0.35, "redshift": max(0.15, REDSHIFT)})\nprint("Step 3 [GW SMBH Merger]: SNR =", gw.get("snr"))`,
+        pythonSnippet: `gw = api_post("/api/gw/analyze", {"log_mtot": 9.2, "mass_ratio": 0.35, "redshift": max(0.15, REDSHIFT)})\nprint("Step 3 [GW SMBH Merger]: SNR =", gw.get("snr"))`,
       },
     ],
   },
@@ -376,7 +376,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Inspect PartType5 protostars, bipolar jets, Chabrier/Kroupa IMF, column density N-PDF, and virial parameter alpha_vir.',
         expectedOutput: 'Protostellar IMF slope, SFE(t), and magnetized cloud virial state',
-        pythonSnippet: `gmc = client.post("/api/starforge/analyze", {"cloud_mass_msun": 2e4})\nprint("Step 1 [STARFORGE GMC]: SFE =", gmc.get("sfe_pct"), "%")`,
+        pythonSnippet: `gmc = api_post("/api/starforge/analyze", {"cloud_mass_msun": 2e4})\nprint("Step 1 [STARFORGE GMC]: SFE =", gmc.get("sfe_pct"), "%")`,
       },
       {
         id: 'mhd-topology',
@@ -387,7 +387,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Visualize Cabral-Leedom LIC magnetic drapery, Helmholtz solenoidal/compressive turbulence E_K(k)/E_B(k), and RM-CLEAN.',
         expectedOutput: 'Plasma beta, Alfven Mach number, and Faraday depth dispersion spectrum',
-        pythonSnippet: `mhd = client.post("/api/mhd/analyze", {})\nprint("Step 2 [MHD LIC & RM]: mean plasma beta =", mhd.get("plasma_beta"))`,
+        pythonSnippet: `mhd = api_post("/api/mhd/analyze", {})\nprint("Step 2 [MHD LIC & RM]: mean plasma beta =", mhd.get("plasma_beta"))`,
       },
       {
         id: 'multiphase-outflows',
@@ -398,7 +398,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Measure mass, energy, and metal loading factors (eta_M, eta_E, eta_Z), Bernoulli escape vs fountain, and P-Cygni profiles.',
         expectedOutput: 'Phase-resolved loading factors and synthetic down-the-barrel absorption',
-        pythonSnippet: `wind = client.post("/api/outflows/analyze", {})\nprint("Step 3 [Galactic Outflows]: eta_M =", wind.get("eta_m"))`,
+        pythonSnippet: `wind = api_post("/api/outflows/analyze", {})\nprint("Step 3 [Galactic Outflows]: eta_M =", wind.get("eta_m"))`,
       },
     ],
   },
@@ -424,7 +424,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Explore turbulent magnetized molecular cloud collapse, protostellar outflow momentum feedback, and IMF emergence.',
         expectedOutput: 'Protostellar mass distribution, cloud virial state, and jet energetics',
-        pythonSnippet: `gmc = client.post("/api/starforge/analyze", {"cloud_mass_msun": 2e4})\nprint("Step 1 [STARFORGE GMC]: SFE =", gmc.get("sfe_pct"), "%")`,
+        pythonSnippet: `gmc = api_post("/api/starforge/analyze", {"cloud_mass_msun": 2e4})\nprint("Step 1 [STARFORGE GMC]: SFE =", gmc.get("sfe_pct"), "%")`,
       },
       {
         id: 'cradle-protodisk',
@@ -435,7 +435,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Synthesize 1.25 mm ALMA continuum rings, Toomre Q stability, CO/H₂O snowlines, and planet-carved Kanagawa gap depths.',
         expectedOutput: 'Synthetic ALMA continuum map, radial optical depth profile, and gap masses',
-        pythonSnippet: `disk = client.post("/api/proto-disk/synthesize", {"preset": "hd163296", "grid_size": 64, "n_radial": 96})\nprint("Step 2 [ALMA DSHARP]: disk mass =", disk.get("disk_mass_msun"), "Msun")`,
+        pythonSnippet: `disk = api_post("/api/proto-disk/synthesize", {"preset": "hd163296", "grid_size": 64, "n_radial": 96})\nprint("Step 2 [ALMA DSHARP]: disk mass =", disk.get("disk_mass_msun"), "Msun")`,
       },
       {
         id: 'cradle-exoplanet',
@@ -446,7 +446,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Simulate JWST NIRSpec/MIRI transmission & secondary eclipse spectra with H₂O, CO₂, CH₄, SO₂, and cloud-deck degeneracies.',
         expectedOutput: 'Transit depth spectrum (ppm), atmospheric scale height H, and species sigma',
-        pythonSnippet: `exo = client.post("/api/exoplanet/analyze", {"preset": "wasp39b", "instrument": "nirspec_prism"})\nprint("Step 3 [JWST Exoplanet]: scale height =", exo.get("scale_height_km"), "km")`,
+        pythonSnippet: `exo = api_post("/api/exoplanet/analyze", {"preset": "wasp39b", "instrument": "nirspec_prism"})\nprint("Step 3 [JWST Exoplanet]: scale height =", exo.get("scale_height_km"), "km")`,
       },
       {
         id: 'cradle-project-bundle',
@@ -457,7 +457,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Package the active viewport, dataset, lab presets, and SHA-256 integrity fingerprint into a shareable .cgsproj.json project bundle.',
         expectedOutput: 'Verified .cgsproj.json bundle, deep-link URL, and publication Methods card',
-        pythonSnippet: `tpls = client.get("/api/project/templates")\nprint("Step 4 [Project Bundle]: starter templates available =", tpls.get("count"))`,
+        pythonSnippet: `tpls = api_get("/api/project/templates")\nprint("Step 4 [Project Bundle]: starter templates available =", tpls.get("count"))`,
       },
     ],
   },
@@ -483,7 +483,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Integrate Tolman-Oppenheimer-Volkoff M–R sequences across SLy4/APR4/DD2 EoS models and compare against NICER & GW170817 tidal limits.',
         expectedOutput: 'Maximum mass M_TOV, canonical radius R_1.4, and tidal deformability Λ_1.4',
-        pythonSnippet: `ns = client.post("/api/neutron-star/analyze", {"eos_preset": "sly4", "target_mass_msun": 1.4})\nprint("Step 1 [Neutron Star TOV]: M_TOV =", ns.get("m_tov_msun"), "Msun, R_1.4 =", ns.get("r_14_km"), "km")`,
+        pythonSnippet: `ns = api_post("/api/neutron-star/analyze", {"eos_preset": "sly4", "target_mass_msun": 1.4})\nprint("Step 1 [Neutron Star TOV]: M_TOV =", ns.get("m_tov_msun"), "Msun, R_1.4 =", ns.get("r_14_km"), "km")`,
       },
       {
         id: 'mm-kilonova-transients',
@@ -494,7 +494,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Model blue + red lanthanide kilonova bolometric light curves, multi-band AB magnitudes, and supernova remnant ISM feedback.',
         expectedOutput: 'Multi-band kilonova light curve, peak luminosity, and ejecta velocity',
-        pythonSnippet: `kn = client.post("/api/transients/lightcurve", {"kind": "kilonova", "n_points": 64})\nprint("Step 2 [GW170817 Kilonova]: lightcurve points =", len(kn.get("points", [])))`,
+        pythonSnippet: `kn = api_post("/api/transients/lightcurve", {"kind": "kilonova", "n_points": 64})\nprint("Step 2 [GW170817 Kilonova]: lightcurve points =", len(kn.get("points", [])))`,
       },
       {
         id: 'mm-xray-binary',
@@ -505,7 +505,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Ray-trace relativistic Kerr Fe Kα diskline red wings, broadband diskbb + nthComp X-ray SEDs, and hardness-intensity hysteresis.',
         expectedOutput: 'Kerr r_ISCO/r_g, radiative efficiency η, Fe Kα EW, and spectral state',
-        pythonSnippet: `xrb = client.post("/api/xray-binary/analyze", {"preset": "cygnus_x1"})\nprint("Step 3 [BHXRB Fe K-alpha]: r_ISCO =", xrb.get("r_isco_rg"), "r_g, EW =", xrb.get("fe_ew_ev"), "eV")`,
+        pythonSnippet: `xrb = api_post("/api/xray-binary/analyze", {"preset": "cygnus_x1"})\nprint("Step 3 [BHXRB Fe K-alpha]: r_ISCO =", xrb.get("r_isco_rg"), "r_g, EW =", xrb.get("fe_ew_ev"), "eV")`,
       },
       {
         id: 'mm-gw-smbh',
@@ -516,7 +516,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Evaluate PhenomA inspiral-merger-ringdown strain h_c(f) across LISA and PTA bands together with gravitational recoil kicks.',
         expectedOutput: 'Characteristic strain curve, LISA/PTA SNR, and final-spin recoil velocity',
-        pythonSnippet: `gw = client.post("/api/gw/analyze", {"log_mtot": 7.0, "mass_ratio": 0.5, "redshift": 1.0})\nprint("Step 4 [GW SMBH Mergers]: SNR =", gw.get("snr"))`,
+        pythonSnippet: `gw = api_post("/api/gw/analyze", {"log_mtot": 7.0, "mass_ratio": 0.5, "redshift": 1.0})\nprint("Step 4 [GW SMBH Mergers]: SNR =", gw.get("snr"))`,
       },
     ],
   },
@@ -542,7 +542,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Compute acoustic peak geometry (100θ_*, ℓ_A, ℓ_D), primordial tensor B-modes, and lensing φφ power against Planck, ACT, SPT & BK18.',
         expectedOutput: 'D(ℓ) TT/TE/EE/BB spectra, sound horizon rₛ★, and acoustic multipole scale',
-        pythonSnippet: `cmb = client.post("/api/cmb/analyze", {"preset": "planck18_lcdm"})\nprint("Step 1 [CMB Spectra]: 100*theta_* =", cmb.get("geometry", {}).get("hundred_theta_star"))`,
+        pythonSnippet: `cmb = api_post("/api/cmb/analyze", {"preset": "planck18_lcdm"})\nprint("Step 1 [CMB Spectra]: 100*theta_* =", cmb.get("geometry", {}).get("hundred_theta_star"))`,
       },
       {
         id: 'cosmo-reionization',
@@ -553,7 +553,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Evolve neutral fraction x_HI(z), Thomson optical depth τ_e, z = 8–14 JWST UV luminosity functions, and the global 21 cm spin-temperature trough.',
         expectedOutput: 'Reionization history x_HI(z), τ_e constraint, and z = 8–14 UVLF fits',
-        pythonSnippet: `eor = client.post("/api/reionization/analyze", {"preset": "fiducial_jwst_planck"})\nprint("Step 2 [Reionization]: tau_e =", eor.get("tau_e"))`,
+        pythonSnippet: `eor = api_post("/api/reionization/analyze", {"preset": "fiducial_jwst_planck"})\nprint("Step 2 [Reionization]: tau_e =", eor.get("tau_e"))`,
       },
       {
         id: 'cosmo-lss-bao',
@@ -564,7 +564,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Evaluate linear and baryonic-feedback matter power spectra P(k), 150 Mpc BAO correlation peaks, Kaiser/FoG RSD, and Tinker+10 halo mass functions.',
         expectedOutput: 'Sound horizon r_d, P(k) suppression ratio, ξ(r) BAO peak, and fσ_8(z)',
-        pythonSnippet: `lss = client.post("/api/lss/analyze", {"preset": "planck18_tng300", "n_k": 96, "rsd_grid_size": 48})\nprint("Step 3 [LSS & DESI BAO]: r_d =", lss.get("r_d_mpc"), "Mpc")`,
+        pythonSnippet: `lss = api_post("/api/lss/analyze", {"preset": "planck18_tng300", "n_k": 96, "rsd_grid_size": 48})\nprint("Step 3 [LSS & DESI BAO]: r_d =", lss.get("r_d_mpc"), "Mpc")`,
       },
       {
         id: 'cosmo-frb-baryons',
@@ -575,7 +575,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Close the low-z cosmic baryon census using localized FRB dispersion measures DM_cosmic(z) and foreground halo intersections.',
         expectedOutput: 'Macquart DM(z) curve, IGM/CGM baryon partition, and Ω_b consistency',
-        pythonSnippet: `frb = client.post("/api/frb/macquart", {"redshift": 0.5, "impact_kpc": IMPACT_KPC})\nprint("Step 4 [FRB Tomography]: DM_cosmic =", frb.get("dm_cosmic_pc_cm3"), "pc cm^-3")`,
+        pythonSnippet: `frb = api_post("/api/frb/macquart", {"redshift": 0.5, "impact_kpc": IMPACT_KPC})\nprint("Step 4 [FRB Tomography]: DM_cosmic =", frb.get("dm_cosmic_pc_cm3"), "pc cm^-3")`,
       },
     ],
   },
@@ -601,7 +601,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Track dark-matter halo accretion, star formation history, CGM cooling vs outflows, and <1% baryon closure across 90 cosmological epochs.',
         expectedOutput: 'M(vir)(z), M★(z), SFR(z), SHMR trajectory, and baryon closure diagnostics',
-        pythonSnippet: `evo = client.post("/api/cosmo-evo/analyze", {"preset": "fire2_m12i_mw"})\nprint("Step 1 [Halo Assembly]: max baryon closure err =", evo.get("max_baryon_conservation_err"))`,
+        pythonSnippet: `evo = api_post("/api/cosmo-evo/analyze", {"preset": "fire2_m12i_mw"})\nprint("Step 1 [Halo Assembly]: max baryon closure err =", evo.get("max_baryon_conservation_err"))`,
       },
       {
         id: 'mw-galactic-dynamics',
@@ -612,7 +612,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Integrate 4th-order symplectic 3D orbits and Fardal+15 particle-spray tidal streams (GD-1, Palomar 5, Sgr, GSE) with action-angle (E, L_z) diagnostics.',
         expectedOutput: 'r_peri, r_apo, eccentricity e, symplectic energy drift, and tidal stream map',
-        pythonSnippet: `orb = client.post("/api/galactic-dynamics/integrate", {"preset": "gd1_stream"})\nprint("Step 2 [MW Orbits]: e =", orb.get("diagnostics", {}).get("eccentricity"))`,
+        pythonSnippet: `orb = api_post("/api/galactic-dynamics/integrate", {"preset": "gd1_stream"})\nprint("Step 2 [MW Orbits]: e =", orb.get("diagnostics", {}).get("eccentricity"))`,
       },
       {
         id: 'mw-stellar-evo',
@@ -623,7 +623,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Fit Gaia DR3 cluster color-magnitude diagrams with MIST-calibrated isochrones and probe Kepler red-giant Δν, ν_max, and ΔΠ₁ period spacings.',
         expectedOutput: 'Cluster turnoff mass, evolutionary tracks, and asteroseismic PSD',
-        pythonSnippet: `stel = client.post("/api/stellar-evo/analyze", {"preset": "m67"})\nprint("Step 3 [Gaia DR3 CMD]: turnoff mass =", stel.get("turnoff_mass_msun"), "Msun")`,
+        pythonSnippet: `stel = api_post("/api/stellar-evo/analyze", {"preset": "m67"})\nprint("Step 3 [Gaia DR3 CMD]: turnoff mass =", stel.get("turnoff_mass_msun"), "Msun")`,
       },
       {
         id: 'mw-scale-ladder',
@@ -634,7 +634,7 @@ export const SCIENCE_WORKFLOWS: readonly ScienceWorkflowDef[] = [
         description:
           'Zoom seamlessly across 18 orders of magnitude from exoplanet atmospheres (10⁻⁹ pc) to the 1 Gpc (10⁹ pc) cosmic web and inspect how Milky Way scales anchor the ladder.',
         expectedOutput: 'Interactive logarithmic scale comparator (km, AU, pc, kpc, Mpc, Gpc)',
-        pythonSnippet: `health = client.get("/api/health")\nprint("Step 4 [Scale Ladder]: HaloSight status =", health.get("status", "ok"))`,
+        pythonSnippet: `health = client.health()\nprint("Step 4 [Scale Ladder]: HaloSight status =", health.get("status", "ok"))`,
       },
     ],
   },
@@ -710,7 +710,7 @@ export function syncWorkflowUrl(workflowId: string | null, stepIndex = 0): void 
       url.searchParams.delete('workflow');
       url.searchParams.delete('step');
     }
-    window.history.replaceState(null, '', url.toString());
+    window.history.replaceState(window.history.state, '', url.toString());
   } catch {
     // Ignore history API restrictions in sandboxed/file origins
   }
@@ -733,12 +733,12 @@ export function exportWorkflowPython(
   const stepBlocks = wf.steps
     .map((step, idx) => {
       return [
-        `    # -------------------------------------------------------------------------`,
-        `    # Step ${idx + 1}/${wf.steps.length}: ${step.title} (${step.labBadge})`,
-        `    # Goal: ${step.description}`,
-        `    # Expected output: ${step.expectedOutput}`,
-        `    # -------------------------------------------------------------------------`,
-        ...step.pythonSnippet.split('\n').map((line) => `    ${line}`),
+        `        # ---------------------------------------------------------------------`,
+        `        # Step ${idx + 1}/${wf.steps.length}: ${step.title} (${step.labBadge})`,
+        `        # Goal: ${step.description}`,
+        `        # Expected output: ${step.expectedOutput}`,
+        `        # ---------------------------------------------------------------------`,
+        ...step.pythonSnippet.split('\n').map((line) => `        ${line}`),
       ].join('\n');
     })
     .join('\n\n');
@@ -754,7 +754,11 @@ export function exportWorkflowPython(
     `Share URL : ${buildWorkflowShareUrl(wf.id, 0)}`,
     `"""`,
     ``,
-    `from cgs_client import StudioClient`,
+    `import json`,
+    `import urllib.request`,
+    `from typing import Any`,
+    ``,
+    `from cgs_client import CgsClient`,
     ``,
     `API_BASE = ${JSON.stringify(apiBase)}`,
     `OBJECT_ID = ${JSON.stringify(objectId)}`,
@@ -764,13 +768,43 @@ export function exportWorkflowPython(
     `ACTIVE_FIELD = ${JSON.stringify(activeField)}`,
     ``,
     ``,
+    `def _api_request(`,
+    `    client: CgsClient,`,
+    `    method: str,`,
+    `    path: str,`,
+    `    payload: dict[str, Any] | None = None,`,
+    `) -> dict[str, Any]:`,
+    `    headers = {"Accept": "application/json"}`,
+    `    data = None`,
+    `    if payload is not None:`,
+    `        headers["Content-Type"] = "application/json"`,
+    `        data = json.dumps(payload).encode("utf-8")`,
+    `    if client.token:`,
+    `        headers["Authorization"] = f"Bearer {client.token}"`,
+    `    req = urllib.request.Request(`,
+    `        f"{client.base_url}{path}",`,
+    `        data=data,`,
+    `        headers=headers,`,
+    `        method=method,`,
+    `    )`,
+    `    with urllib.request.urlopen(req, timeout=client.timeout) as resp:`,
+    `        raw = resp.read().decode("utf-8")`,
+    `        return json.loads(raw) if raw else {}`,
+    ``,
+    ``,
     `def run_workflow() -> None:`,
-    `    client = StudioClient(base_url=API_BASE)`,
-    `    print(f"Running workflow '${wf.id}' on {OBJECT_ID} (scale={SCALE}, z={REDSHIFT:.3f})")`,
+    `    with CgsClient(base_url=API_BASE) as client:`,
+    `        def api_get(path: str) -> dict[str, Any]:`,
+    `            return _api_request(client, "GET", path)`,
+    ``,
+    `        def api_post(path: str, payload: dict[str, Any]) -> dict[str, Any]:`,
+    `            return _api_request(client, "POST", path, payload)`,
+    ``,
+    `        print(f"Running workflow '${wf.id}' on {OBJECT_ID} (scale={SCALE}, z={REDSHIFT:.3f})")`,
     ``,
     stepBlocks,
     ``,
-    `    print("Workflow '${wf.id}' finished cleanly.")`,
+    `        print("Workflow '${wf.id}' finished cleanly.")`,
     ``,
     ``,
     `if __name__ == "__main__":`,
@@ -1014,9 +1048,18 @@ export class WorkflowEngine {
   ): { workflow: ScienceWorkflowDef; stepIndex: number; explicitStep: boolean } | null {
     const parsed = parseWorkflowUrlParams(searchStr, hashStr);
     if (!parsed) return null;
-    const wf = this.startWorkflow(parsed.workflowId, parsed.stepIndex);
+    const stepArg = parsed.explicitStep
+      ? parsed.stepIndex
+      : this.state.activeWorkflowId === parsed.workflowId
+        ? this.state.currentStepIndex
+        : undefined;
+    const wf = this.startWorkflow(parsed.workflowId, stepArg);
     if (!wf) return null;
-    return { workflow: wf, stepIndex: parsed.stepIndex, explicitStep: parsed.explicitStep };
+    return {
+      workflow: wf,
+      stepIndex: this.state.currentStepIndex,
+      explicitStep: parsed.explicitStep,
+    };
   }
 }
 

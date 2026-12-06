@@ -285,3 +285,114 @@ def test_galpy_cartesian_ic_bar_and_uploaded_csv_honest_engine():
             ic_cyl = out_csv["result"]["initial_cylindrical"]
             assert abs(ic_cyl["vr_kms"] - 51.66677) < 1e-2
             assert abs(ic_cyl["vt_kms"] - 208.75954) < 1e-2
+
+
+def test_trident_yt_real_spectrum_synthesis_and_honest_engine_reporting():
+    probe_yt = _run_worker("probe", "trident-yt", {})
+    if not probe_yt["upstream_available"]:
+        return
+    trident_installed = any(
+        p["name"] == "trident" and p["installed"] for p in probe_yt["packages"]
+    )
+
+    # 1. Default H I + custom Mg II 2796 (missing from Trident default lines.txt)
+    out_mg = _run_worker(
+        "run",
+        "trident-yt",
+        {
+            "params": {
+                "ions": ["Mg II", "H I"],
+                "instrument": "HIRES",
+                "redshift": 0.2,
+                "snr": 25.0,
+                "box_kpc": 300.0,
+            }
+        },
+    )
+    assert out_mg["engine_mode"] == "upstream"
+    res = out_mg["result"]
+    assert len(res["ray_samples"]) >= 2
+    if trident_installed:
+        assert res["trident_executed"] is True
+        assert res["engine"] == "yt+trident"
+        spec = res["spectrum"]
+        assert spec is not None
+        assert spec["trident_line"] == "Mg II 2796"
+        assert spec["n_pixels"] >= 50
+        assert len(spec["velocity_kms"]) == spec["n_pixels"]
+        assert len(spec["flux_convolved"]) == spec["n_pixels"]
+        assert len(spec["flux_noisy"]) == spec["n_pixels"]
+        assert spec["lsf_sigma_bins"] >= 1
+    else:
+        assert res["trident_executed"] is False
+        assert res["engine"] == "yt"
+
+    # 2. Soft X-ray O VII 21.6 (also absent from Trident default lines.txt)
+    out_ovii = _run_worker(
+        "run",
+        "trident-yt",
+        {
+            "params": {
+                "ions": ["O VII"],
+                "instrument": "X-IFU",
+                "redshift": 0.05,
+                "snr": 15.0,
+                "log_t_k": 6.15,
+            }
+        },
+    )
+    assert out_ovii["engine_mode"] == "upstream"
+    res_o = out_ovii["result"]
+    if trident_installed:
+        assert res_o["trident_executed"] is True
+        assert res_o["engine"] == "yt+trident"
+        assert res_o["spectrum"]["trident_line"] == "O VII 21.6"
+        assert res_o["spectrum"]["n_pixels"] >= 50
+    else:
+        assert res_o["engine"] == "yt"
+
+    # 3. Uploaded yt HDF5 LightRay/dataset round-trip (if yt+h5py can save a small ray)
+    if trident_installed:
+        import numpy as np  # type: ignore
+        import yt  # type: ignore
+        import trident  # type: ignore
+
+        yt.set_log_level(40)
+        with tempfile.TemporaryDirectory() as tmp:
+            ray_h5 = Path(tmp) / "test_ray.h5"
+            n = 8
+            arr = np.full((n, n, n), 1e-27)
+            ds = yt.load_uniform_grid(
+                {
+                    "density": (arr, "g/cm**3"),
+                    "temperature": (np.full((n, n, n), 1e4), "K"),
+                    "velocity_x": (np.zeros((n, n, n)), "cm/s"),
+                    "velocity_y": (np.zeros((n, n, n)), "cm/s"),
+                    "velocity_z": (np.zeros((n, n, n)), "cm/s"),
+                    "H_p0_number_density": (np.full((n, n, n), 1e-4), "1/cm**3"),
+                },
+                (n, n, n),
+                length_unit="kpc",
+            )
+            ds.add_field(
+                ("gas", "H_p0_number_density"),
+                function=lambda field, data: data[("stream", "H_p0_number_density")],
+                sampling_type="cell",
+                units="cm**-3",
+            )
+            trident.make_simple_ray(
+                ds,
+                start_position=ds.domain_left_edge + np.array([0.1, 0.5, 0.5]) * ds.domain_width,
+                end_position=ds.domain_left_edge + np.array([0.9, 0.5, 0.5]) * ds.domain_width,
+                data_filename=str(ray_h5),
+                fields=[("gas", "density"), ("gas", "temperature"), ("gas", "H_p0_number_density")],
+                ftype="gas",
+            )
+            out_h5 = _run_worker(
+                "run",
+                "trident-yt",
+                {"file_path": str(ray_h5), "params": {"ions": ["H I"], "redshift": 0.0}},
+            )
+            assert out_h5["engine_mode"] == "upstream"
+            assert out_h5["result"]["input_source"] == "uploaded_hdf5_dataset"
+            assert out_h5["result"]["engine"] in ("yt", "yt+trident")

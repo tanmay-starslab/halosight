@@ -272,6 +272,7 @@ export function renderHelpShortcutsHtml(): string {
 
 export class HelpModal {
   private _focusTrap: ModalFocusTrap | null = null;
+  private _updateFocusTrap: ModalFocusTrap | null = null;
   private _unsubStore: (() => void) | null = null;
   readonly el: HTMLElement;
   readonly updateEl: HTMLElement;
@@ -305,11 +306,20 @@ export class HelpModal {
     this.renderUpdate();
 
     this._unsubStore = store.subscribe((state, changed) => {
+      if (changed.has('helpModalOpen') && !state.helpModalOpen) {
+        this._focusTrap?.deactivate({ restoreFocus: !state.updateModalOpen });
+      }
+      if (changed.has('updateModalOpen') && !state.updateModalOpen) {
+        this._updateFocusTrap?.deactivate({ restoreFocus: !state.helpModalOpen });
+      }
       if (changed.has('helpModalOpen') || changed.has('helpTab')) {
         this.el.classList.toggle('open', state.helpModalOpen);
         this.el.setAttribute('aria-hidden', String(!state.helpModalOpen));
         if (state.helpModalOpen) {
           this.renderActiveTab(state.helpTab);
+          (this._focusTrap ??= new ModalFocusTrap(this.el, {
+            onEscape: () => this.close(),
+          })).activate();
           if (changed.has('helpModalOpen') && !this.openingFromMethod) {
             this.resetClearConfirm();
             void this.refreshCacheStats();
@@ -322,6 +332,9 @@ export class HelpModal {
         this.updateEl.classList.toggle('open', state.updateModalOpen);
         this.updateEl.setAttribute('aria-hidden', String(!state.updateModalOpen));
         if (state.updateModalOpen) {
+          (this._updateFocusTrap ??= new ModalFocusTrap(this.updateEl, {
+            onEscape: () => this.closeUpdate(),
+          })).activate();
           void this.runUpdateCheck();
         } else if (!this.installInFlight) {
           this.updateReqId += 1;
@@ -334,23 +347,34 @@ export class HelpModal {
       this.el.classList.add('open');
       this.el.setAttribute('aria-hidden', 'false');
       this.renderActiveTab(initial.helpTab);
+      (this._focusTrap ??= new ModalFocusTrap(this.el, {
+        onEscape: () => this.close(),
+      })).activate();
       this.resetClearConfirm();
       void this.refreshCacheStats();
     }
     if (initial.updateModalOpen) {
       this.updateEl.classList.add('open');
       this.updateEl.setAttribute('aria-hidden', 'false');
+      (this._updateFocusTrap ??= new ModalFocusTrap(this.updateEl, {
+        onEscape: () => this.closeUpdate(),
+      })).activate();
       void this.runUpdateCheck();
     }
   }
 
   open(tab?: HelpTabId): void {
-    (this._focusTrap ??= new ModalFocusTrap(this.el)).activate();
     this.openingFromMethod = true;
     try {
       store.openHelp(tab ?? store.get().helpTab);
     } finally {
       this.openingFromMethod = false;
+    }
+    if (store.get().helpModalOpen) {
+      this.el.setAttribute('aria-hidden', 'false');
+      (this._focusTrap ??= new ModalFocusTrap(this.el, {
+        onEscape: () => this.close(),
+      })).activate();
     }
     this.resetClearConfirm();
     void this.refreshCacheStats();
@@ -360,6 +384,11 @@ export class HelpModal {
     this._focusTrap?.deactivate();
     this.resetClearConfirm();
     store.patch({ helpModalOpen: false });
+  }
+
+  private closeUpdate(): void {
+    this._updateFocusTrap?.deactivate();
+    store.patch({ updateModalOpen: false });
   }
 
   private renderHelp(): void {
@@ -469,12 +498,12 @@ export class HelpModal {
     this.el.addEventListener('click', (e) => {
       if (e.target === this.el) {
         uisfx.play('popover-close');
-        store.patch({ helpModalOpen: false });
+        this.close();
       }
     });
     this.el.querySelector('[data-action="close-help"]')?.addEventListener('click', () => {
       uisfx.play('popover-close');
-      store.patch({ helpModalOpen: false });
+      this.close();
     });
   }
 
@@ -811,7 +840,7 @@ export class HelpModal {
       case 'hdf5':
         return `
           <h3>Local HDF5 Directory Browser &amp; Snapshot Loading</h3>
-          <p>Load your own simulation snapshots directly into the native Rust KD-tree engine via <strong>File → Open Local HDF5 Snapshot…</strong>, the left-rail <strong>HDF5</strong> button, or by dragging an <code>.hdf5</code> / <code>.h5</code> file onto the window.</p>
+          <p>Load your own simulation snapshots directly into the native Rust KD-tree engine via <strong>File → Open Simulation / Snapshot…</strong> (<kbd>${formatShortcutLabel('Mod+O')}</kbd>) or by dragging an <code>.hdf5</code> / <code>.h5</code> file onto the window.</p>
           <ul>
             <li><strong>Built-In HDF5 Directory Browser:</strong> Navigate your local workstation or cluster directories directly inside the modal via the Rust server (<code>GET /api/fs/list</code>), jump with quick folder shortcut pills (<code>Home</code>, <code>Scratch</code>, parent <code>↑</code>), inspect file sizes, and click any highlighted <code>.hdf5</code> / <code>.h5</code> snapshot to open it immediately.</li>
             <li><strong>Supported Formats:</strong> <strong>IllustrisTNG / Arepo</strong>, <strong>FIRE-2 / GIZMO</strong>, <strong>EAGLE / GADGET</strong>, <strong>SIMBA</strong>, <strong>Auriga</strong>, <strong>Enzo / FOGGIE</strong>, and <strong>Athena++</strong>.</li>
@@ -879,12 +908,12 @@ export class HelpModal {
     this.updateEl.addEventListener('click', (e) => {
       if (e.target === this.updateEl) {
         uisfx.play('popover-close');
-        store.patch({ updateModalOpen: false });
+        this.closeUpdate();
       }
     });
     this.updateEl.querySelector('[data-action="close-update"]')?.addEventListener('click', () => {
       uisfx.play('popover-close');
-      store.patch({ updateModalOpen: false });
+      this.closeUpdate();
     });
   }
 
@@ -1023,7 +1052,7 @@ export class HelpModal {
 
     this.updateBodyEl.querySelector('[data-action="dismiss-update"]')?.addEventListener('click', () => {
       uisfx.play('popover-close');
-      store.patch({ updateModalOpen: false });
+      this.closeUpdate();
     });
   }
 
@@ -1032,11 +1061,14 @@ export class HelpModal {
     this.installInFlight = false;
     this.updateReqId += 1;
     this.statsReqId += 1;
-    this.close();
     this._focusTrap?.destroy();
     this._focusTrap = null;
+    this._updateFocusTrap?.destroy();
+    this._updateFocusTrap = null;
+    this.resetClearConfirm();
     this._unsubStore?.();
     this._unsubStore = null;
+    store.patch({ helpModalOpen: false, updateModalOpen: false });
     this.el.remove();
     this.updateEl.remove();
   }

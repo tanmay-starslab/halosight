@@ -137,10 +137,134 @@ function decodeOffThread(blobs, n, kind) {
   } catch { dBroken = true; return decodeAtlas(blobs, n, kind); }
 }
 
-/* {manifest, base, fallbackBase, cache=true, stallMs} -> {load(kind, key, level) -> {data, n, bytes, format, base, ms, decodeMs}, prune()} */
-export function makeLoader({manifest, base, fallbackBase = null, cache = true, stallMs = STALL_MS}) {
+/* {manifest, base, fallbackBase, cache=true, stallMs, packfile} -> {load(kind, key, level) -> {data, n, bytes, format, base, ms, decodeMs}, prune()} */
+export function makeLoader({manifest, base, fallbackBase = null, cache = true, stallMs = STALL_MS, packfile = null}) {
   const useCache = cache && typeof globalThis.caches !== "undefined";
   let fallbackDead = false;      // FE-15: the fallback base answered 404 for every file once: not deployed, skip it
+  const packfileSource = packfile ?? globalThis.__CGS_PACKFILE_SOURCE__ ?? null;
+
+  function findPackfileEntry(kind, key, level) {
+    if (!packfileSource || !Array.isArray(packfileSource.entries) || packfileSource.entries.length === 0) return null;
+    const lvlNum = Number.parseInt(String(level || "").replace(/^[LS]/i, ""), 10);
+    if (!Number.isInteger(lvlNum) || lvlNum < 0) return null;
+    const candidateFields = kind === "stars"
+      ? ["stars", "gri", "rgba"]
+      : key === "nH"
+        ? ["nH", "density"]
+        : key
+          ? [key]
+          : [];
+    if (candidateFields.length === 0) return null;
+    let best = null;
+    for (const entry of packfileSource.entries) {
+      if (!entry || entry.level !== lvlNum) continue;
+      const fieldIdx = candidateFields.indexOf(entry.field);
+      if (fieldIdx < 0) continue;
+      if (!Array.isArray(entry.dims) || entry.dims.length !== 3) continue;
+      const [nx, ny, nz] = entry.dims;
+      if (!Number.isInteger(nx) || nx < 1 || nx !== ny || ny !== nz) continue;
+      const objIdx = typeof entry.objPriority === "number" ? entry.objPriority : 0;
+      if (!best || fieldIdx < best.fieldIdx || (fieldIdx === best.fieldIdx && objIdx < best.objIdx)) {
+        best = { ...entry, n: nx, fieldIdx, objIdx };
+      }
+    }
+    return best;
+  }
+
+  function decodePackfileEntryBytes(buf, entry, kind, cubeMeta, fieldMeta) {
+    const n = entry.n;
+    const count = n * n * n;
+    const dtype = String(entry.dtype || "u8").toLowerCase();
+    if (kind === "stars") {
+      if (buf.byteLength < count * 4) return null;
+      return new Uint8Array(buf, 0, count * 4);
+    }
+    if (dtype === "u8" || dtype === "bytes") {
+      if (buf.byteLength < count) return null;
+      return new Uint8Array(buf, 0, count);
+    }
+    if (dtype === "u16") {
+      if (buf.byteLength < count * 2) return null;
+      const dv = new DataView(buf);
+      const out = new Uint8Array(count);
+      for (let i = 0; i < count; i++) {
+        const v = dv.getUint16(i * 2, true);
+        out[i] = v === 0 ? 0 : Math.max(1, Math.min(255, 1 + Math.round((v / 65535) * 254)));
+      }
+      return out;
+    }
+    if (dtype === "f32" || dtype === "f64") {
+      const elemBytes = dtype === "f64" ? 8 : 4;
+      if (buf.byteLength < count * elemBytes) return null;
+      const dv = new DataView(buf);
+      const readAt = dtype === "f64" ? (i) => dv.getFloat64(i * 8, true) : (i) => dv.getFloat32(i * 4, true);
+      let vmin = Number.isFinite(cubeMeta?.vmin) ? cubeMeta.vmin : Number.isFinite(fieldMeta?.vmin) ? fieldMeta.vmin : Infinity;
+      let vmax = Number.isFinite(cubeMeta?.vmax) ? cubeMeta.vmax : Number.isFinite(fieldMeta?.vmax) ? fieldMeta.vmax : -Infinity;
+      if (!(vmax > vmin)) {
+        vmin = Infinity;
+        vmax = -Infinity;
+        for (let i = 0; i < count; i++) {
+          const val = readAt(i);
+          if (Number.isFinite(val)) {
+            if (val < vmin) vmin = val;
+            if (val > vmax) vmax = val;
+          }
+        }
+      }
+      const out = new Uint8Array(count);
+      if (!(vmax > vmin)) {
+        for (let i = 0; i < count; i++) {
+          out[i] = Number.isFinite(readAt(i)) ? 128 : 0;
+        }
+        return out;
+      }
+      const invSpan = 254 / (vmax - vmin);
+      for (let i = 0; i < count; i++) {
+        const val = readAt(i);
+        if (!Number.isFinite(val)) {
+          out[i] = 0;
+        } else {
+          const q = 1 + Math.round((val - vmin) * invSpan);
+          out[i] = q < 1 ? 1 : q > 255 ? 255 : q;
+        }
+      }
+      return out;
+    }
+    return null;
+  }
+
+  async function tryLoadFromPackfile(kind, key, level, cube, prio, signal) {
+    const match = findPackfileEntry(kind, key, level);
+    if (!match) return null;
+    const t0 = performance.now();
+    const params = new URLSearchParams({
+      pack: match.pack,
+      object_id: match.object_id,
+      field: match.field,
+      lod: String(match.level),
+    });
+    const entryUrl = `/api/packfile/entry?${params.toString()}`;
+    const blob = await netFetch(entryUrl, {
+      prio,
+      parent: signal,
+      stallMs,
+      init: { credentials: "same-origin" },
+    });
+    const buf = await blob.arrayBuffer();
+    if (signal?.aborted) throw Object.assign(new Error("packfile: cancelled"), { cancelled: true });
+    const fieldMeta = kind === "stars" ? null : manifest?.gas?.fields?.[key];
+    const data = decodePackfileEntryBytes(buf, match, kind, cube, fieldMeta);
+    if (!data) return null;
+    return {
+      data,
+      n: match.n,
+      format: "cgspack",
+      fetchMs: performance.now() - t0,
+      decodeMs: 0,
+      bytes: buf.byteLength,
+      base: "/api/packfile/entry",
+    };
+  }
   const cacheOpen = () => caches.open(CACHE);
   async function cacheGet(url) { if (!useCache) return null; try { const hit = await (await cacheOpen()).match(url); return hit ? await hit.blob() : null; } catch { return null; } }
   function cachePut(url, blob) {   // FE-04: not awaited, never on the first-display path
@@ -214,6 +338,15 @@ export function makeLoader({manifest, base, fallbackBase = null, cache = true, s
     const signal = opts.signal || null;
     if (signal?.aborted) throw Object.assign(new Error("fetch cancelled"), {cancelled: true});
     const cube = cubeRef(manifest, kind, key, level), n = manifest.levels[level].n, t0 = performance.now();
+    try {
+      const packHit = await tryLoadFromPackfile(kind, key, level, cube, opts.prio ?? 1, signal);
+      if (packHit) {
+        return { ...packHit, kind, key, level, ms: performance.now() - t0 };
+      }
+    } catch (packErr) {
+      if (packErr?.cancelled || signal?.aborted) throw Object.assign(new Error("fetch cancelled"), {cancelled: true});
+      // Fall through to hosted/cached assets if local CGSPACK1 entry is unavailable
+    }
     let r = null, err = null;
     try { r = await fromBase(cube, n, kind, base, opts.onBytes, opts.prio ?? 1, signal); r.base = base; }
     catch (x) {                                              // 4: retry once on the fallback base
