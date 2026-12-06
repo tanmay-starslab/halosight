@@ -50,7 +50,7 @@ def _install_fake_pyigm(monkeypatch: pytest.MonkeyPatch) -> None:
         def calculate_lox(self, z: float, logNmin: float, logNmax: float = 22.0) -> float:
             grid = np.linspace(logNmin, logNmax, 41)
             lf = self.evaluate(grid, z)
-            trapz = getattr(np, "trapezoid", np.trapz)
+            trapz = getattr(np, "trapezoid", None) or getattr(np, "trapz")
             return float(trapz(math.log(10.0) * (10.0 ** (lf + grid)), grid))
 
     fnmodel_mod.FNModel = FakeFNModel  # type: ignore[attr-defined]

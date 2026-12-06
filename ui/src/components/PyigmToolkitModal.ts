@@ -991,7 +991,7 @@ export class PyigmToolkitModal {
     const gammaInput = this.overlay.querySelector<HTMLInputElement>('[data-input="gamma_z"]');
     if (gammaInput) {
       gammaInput.disabled = this.req.cddf_model === 'inoue2014';
-      gammaInput.title =
+      gammaInput.dataset.tooltip =
         this.req.cddf_model === 'inoue2014'
           ? 'Inoue+14 uses fixed literature redshift-evolution laws (Inoue et al. 2014 Table 1)'
           : '';

@@ -431,7 +431,7 @@ def run_pyigm(req: dict[str, Any]) -> dict[str, Any]:
         fn_active = None
         upstream_model_label = "DoublePowerLaw (pyigm cosmology)"
 
-    trapz = getattr(np, "trapezoid", np.trapz)
+    trapz = getattr(np, "trapezoid", None) or getattr(np, "trapz")
     ln10 = math.log(10.0)
     sigma_ll = 6.30e-18
     omega_hi_prefactor_1e3 = (

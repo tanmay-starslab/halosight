@@ -1021,7 +1021,7 @@ def integrate_lox(eval_fn, log_lo, log_hi, n_steps=64):
     """Integrate l(X) = integral f(N_HI, X) dN_HI over [log_lo, log_hi]."""
     grid = np.linspace(log_lo, log_hi, n_steps + 1)
     integrand = np.log(10.0) * (10.0 ** (eval_fn(grid) + grid))
-    trapz = getattr(np, "trapezoid", np.trapz)
+    trapz = getattr(np, "trapezoid", None) or getattr(np, "trapz")
     return float(trapz(integrand, grid))
 
 
