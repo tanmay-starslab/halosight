@@ -529,4 +529,201 @@ def test_f09_compute_image_metrics_zero_peak_reference_does_not_raise() -> None:
     assert np.isfinite(metrics["projected_flux_rel_err"])
 
 
+def test_cli_center_flags_and_input_validation(tmp_path: Path) -> None:
+    args_center = bench.parse_args(
+        [
+            "--hdf5",
+            "/tmp/snap_600.hdf5",
+            "--ratios",
+            "1",
+            "4",
+            "16",
+            "64",
+            "--center",
+            "--json-out",
+            str(tmp_path / "out.json"),
+        ]
+    )
+    assert args_center.center is True
+
+    args_no_center = bench.parse_args(["--hdf5", "/tmp/snap_600.hdf5", "--no-center"])
+    assert args_no_center.center is False
+
+    args_default = bench.parse_args(["--hdf5", "/tmp/snap_600.hdf5"])
+    assert args_default.center is True
+
+    for bad_argv in (
+        ["--grid-size", "0"],
+        ["--grid-size", "-4"],
+        ["--fov-kpc", "0"],
+        ["--fov-kpc", "-10"],
+        ["--warmup", "-1"],
+        ["--repeats", "0"],
+        ["--ratios", "0.5"],
+        ["--counts", "0"],
+    ):
+        with pytest.raises(SystemExit) as exc_info:
+            bench.parse_args(bad_argv)
+        assert exc_info.value.code == 2
+
+    ens = bench.generate_multiphase_galaxy(64, seed=3)
+    rot = bench.make_camera_rotation()
+    with pytest.raises(ValueError, match="grid_size"):
+        bench.project_gaussians_2d(
+            ens.positions_kpc, ens.weights_msun, ens.covariances_kpc2, rot, grid_size=0
+        )
+    with pytest.raises(ValueError, match="fov_kpc"):
+        bench.project_gaussians_2d(
+            ens.positions_kpc, ens.weights_msun, ens.covariances_kpc2, rot, fov_kpc=0.0
+        )
+    with pytest.raises(ValueError, match="grid_size"):
+        bench.run_benchmark(counts=(64,), ratios=(1.0,), grid_size=0)
+    with pytest.raises(ValueError, match="fov_kpc"):
+        bench.run_benchmark(counts=(64,), ratios=(1.0,), fov_kpc=-5.0)
+
+
+def test_environment_provenance_and_warmup_repeat_determinism(tmp_path: Path) -> None:
+    report_warm = bench.run_benchmark(
+        counts=(400,),
+        ratios=(1.0, 4.0),
+        grid_size=32,
+        seed=17,
+        warmup=1,
+        repeats=3,
+    )
+    report_cold = bench.run_benchmark(
+        counts=(400,),
+        ratios=(1.0, 4.0),
+        grid_size=32,
+        seed=17,
+        warmup=0,
+        repeats=1,
+    )
+
+    for rep in (report_warm, report_cold):
+        env = rep["environment"]
+        for key in (
+            "platform",
+            "system",
+            "machine",
+            "processor",
+            "cpu_model",
+            "cpu_count",
+            "python_version",
+            "numpy_version",
+            "omp_num_threads",
+            "openblas_num_threads",
+            "mkl_num_threads",
+        ):
+            assert key in env
+        assert env["python_version"]
+        assert env["numpy_version"]
+        # Must serialize cleanly with allow_nan=False
+        json.dumps(rep, allow_nan=False)
+
+    assert report_warm["config"]["warmup"] == 1
+    assert report_warm["config"]["repeats"] == 3
+    for row_a, row_b in zip(report_warm["results"], report_cold["results"]):
+        assert row_a["n_splats"] == row_b["n_splats"]
+        assert row_a["achieved_ratio"] == row_b["achieved_ratio"]
+        assert row_a["moments"] == row_b["moments"]
+        assert row_a["cgssplt1_moments"] == row_b["cgssplt1_moments"]
+        assert row_a["projection_2d"] == row_b["projection_2d"]
+        assert row_a["memory"] == row_b["memory"]
+
+    md = bench.render_markdown_report(report_warm)
+    assert "**Environment:**" in md
+    assert "warmup=1" in md
+    assert "repeats=3" in md
+
+    # HDF5 mode also records environment and respects center flag
+    snap = tmp_path / "mock_fire2_env.hdf5"
+    _write_mock_fire2_gizmo_hdf5(snap, n_particles=256, seed=5)
+    hdf5_centered = bench.run_hdf5_benchmark(snap, ratios=(1.0, 4.0), grid_size=24, center=True)
+    hdf5_uncentered = bench.run_hdf5_benchmark(snap, ratios=(1.0, 4.0), grid_size=24, center=False)
+    assert "environment" in hdf5_centered
+    assert hdf5_centered["config"]["center"] is True
+    assert hdf5_uncentered["config"]["center"] is False
+    json.dumps(hdf5_centered, allow_nan=False)
+
+
+def test_markdown_preserves_fractional_target_ratios() -> None:
+    report = bench.run_benchmark(
+        counts=(300,),
+        ratios=(1.0, 1.5, 2.25),
+        grid_size=24,
+        seed=13,
+    )
+    md = bench.render_markdown_report(report)
+    assert "| 300 | 1x |" in md
+    assert "| 300 | 1.5x |" in md
+    assert "| 300 | 2.25x |" in md
+
+
+def test_sub_micro_kpc_scale_parity_with_cgs_core_and_wire_roundtrip() -> None:
+    import build_astro_splat_pack as pack_mod
+
+    assert bench.MIN_SIGMA_KPC == pytest.approx(pack_mod.MIN_SCALE_KPC, rel=0.0, abs=0.0)
+    assert bench.MIN_SIGMA_KPC == 1.0e-12
+    assert bench.MIN_VARIANCE_KPC2 == 1.0e-24
+
+    # Sub-1e-6 kpc scales (1e-9 kpc) must not be clamped up to 1e-6 kpc
+    rng = np.random.default_rng(7)
+    n = 32
+    pos = rng.normal(0.0, 1.0e-7, size=(n, 3))
+    weights = np.full(n, 1.0e3, dtype=np.float64)
+    sigma = 1.0e-9
+    cov = np.broadcast_to(np.eye(3) * (sigma ** 2), (n, 3, 3)).copy()
+    rt_pos, rt_w, rt_cov = bench.roundtrip_cgssplt1_quantization(pos, weights, cov)
+    rt_sigmas = np.sqrt(np.linalg.eigvalsh(rt_cov))
+    np.testing.assert_allclose(rt_sigmas, sigma, rtol=1.0e-5)
+
+    # Cross-verify roundtrip_cgssplt1_quantization against build_astro_splat_pack wire codec
+    ensemble = bench.generate_multiphase_galaxy(2000, seed=42)
+    orig = bench.compute_global_moments(
+        ensemble.positions_kpc, ensemble.weights_msun, ensemble.covariances_kpc2
+    )
+    lod = bench.merge_octree_lod(ensemble, target_ratio=16.0)
+    rt_pos, rt_w, rt_cov = bench.roundtrip_cgssplt1_quantization(
+        lod.positions_kpc, lod.weights_msun, lod.covariances_kpc2
+    )
+    rt_moments = bench.compute_global_moments(rt_pos, rt_w, rt_cov)
+
+    cov_sym = 0.5 * (lod.covariances_kpc2 + np.swapaxes(lod.covariances_kpc2, 1, 2))
+    eigvals, eigvecs = np.linalg.eigh(cov_sym)
+    neg = np.linalg.det(eigvecs) < 0.0
+    if np.any(neg):
+        eigvecs = eigvecs.copy()
+        eigvecs[neg, :, 0] *= -1.0
+    scales = np.sqrt(np.maximum(eigvals, bench.MIN_VARIANCE_KPC2))
+    quats = bench._rotation_matrices_to_quats(eigvecs)
+
+    splats = [
+        pack_mod.AstroGaussianSplat(
+            position_kpc=(float(lod.positions_kpc[i, 0]), float(lod.positions_kpc[i, 1]), float(lod.positions_kpc[i, 2])),
+            scale_kpc=(float(scales[i, 0]), float(scales[i, 1]), float(scales[i, 2])),
+            quat=(float(quats[i, 0]), float(quats[i, 1]), float(quats[i, 2]), float(quats[i, 3])),
+            weight=float(lod.weights_msun[i]),
+            temperature_k=1.0e4,
+            metallicity_zsun=0.1,
+        )
+        for i in range(lod.count)
+    ]
+    header, raw = pack_mod.write_splat_pack_bytes(splats)
+    decoded_header, decoded_splats = pack_mod.read_splat_pack(raw)
+    assert decoded_header.splat_count == lod.count
+    assert decoded_header.payload_crc32 == header.payload_crc32
+    assert decoded_header.total_weight == pytest.approx(orig.total_mass, rel=1.0e-12)
+
+    wire_pos = np.array([s.position_kpc for s in decoded_splats], dtype=np.float64)
+    wire_w = np.array([s.weight for s in decoded_splats], dtype=np.float64)
+    wire_cov = np.array([s.covariance_3d() for s in decoded_splats], dtype=np.float64)
+    wire_moments = bench.compute_global_moments(wire_pos, wire_w, wire_cov)
+
+    assert wire_moments.total_mass == pytest.approx(rt_moments.total_mass, rel=1.0e-12)
+    np.testing.assert_allclose(wire_moments.center_of_mass, rt_moments.center_of_mass, rtol=1.0e-12, atol=1.0e-12)
+    np.testing.assert_allclose(wire_moments.covariance, rt_moments.covariance, rtol=1.0e-12, atol=1.0e-12)
+
+
+
 
