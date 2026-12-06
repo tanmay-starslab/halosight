@@ -87,6 +87,7 @@ export function buildStandaloneCssText() {
 export async function generateStandaloneTooltipJs() {
   const cssText = buildStandaloneCssText();
   const res = await build({
+    absWorkingDir: uiRoot,
     entryPoints: [entryPath],
     bundle: true,
     write: false,
@@ -106,7 +107,7 @@ export async function generateStandaloneTooltipJs() {
             path: standaloneSettingsPath,
           }));
           pluginBuild.onResolve({ filter: /^\.\.\/styles\/unified-tooltip\.css$/ }, () => ({
-            path: tooltipCssPath,
+            path: 'src/styles/unified-tooltip.css',
             namespace: 'cgs-inline-tooltip-css',
           }));
           pluginBuild.onLoad({ filter: /.*/, namespace: 'cgs-inline-tooltip-css' }, () => ({
