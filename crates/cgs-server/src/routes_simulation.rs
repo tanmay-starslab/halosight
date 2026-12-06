@@ -893,6 +893,7 @@ fn load_hdf5_via_bridge_generalized(
         strided_by_budget: clean.max_cells.is_some(),
         elapsed_ms,
         unit_warnings: Vec::new(),
+        reader: None,
     });
     stats.shards_total = shards_total;
     stats.cells_loaded = snap.len();
@@ -1472,6 +1473,7 @@ fn open_simulation_blocking(
                     strided_by_budget: false,
                     elapsed_ms: 0.0,
                     unit_warnings: Vec::new(),
+                    reader: None,
                 },
             )
         };
@@ -1536,6 +1538,7 @@ fn open_simulation_blocking(
                         strided_by_budget: loaded < raw_voxels,
                         elapsed_ms: t0.elapsed().as_secs_f64() * 1000.0,
                         unit_warnings: Vec::new(),
+                        reader: None,
                     },
                 )
             };
