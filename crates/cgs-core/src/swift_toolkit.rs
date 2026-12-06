@@ -40,7 +40,8 @@ const STATUS_CACHE_TTL_SECS: u64 = 60;
 const PHASE_NX: usize = 36;
 const PHASE_NY: usize = 32;
 
-static BRIDGE_STATUS_CACHE: OnceLock<Mutex<Option<(Instant, SwiftBridgeStatus)>>> = OnceLock::new();
+type BridgeCacheEntry = (Instant, Option<String>, SwiftBridgeStatus);
+static BRIDGE_STATUS_CACHE: OnceLock<Mutex<Option<BridgeCacheEntry>>> = OnceLock::new();
 
 /// Built-in SWIFT simulation suite presets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -343,11 +344,20 @@ pub struct SwiftKpiSummary {
     pub log_rho_star_z0_msun_cmpc3: f64,
     pub gsmf_mstar_knee_log10: f64,
     pub agn_jet_velocity_kms: f64,
+    pub n_gas_particles_r500c: f64,
+    pub gsmf_completeness_log10: f64,
+    pub box_volume_cmpc3: f64,
+}
+
+fn default_engine_mode() -> String {
+    "analytical_preview".to_string()
 }
 
 /// Complete response payload for `POST /api/toolkits/swift/run`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SwiftToolkitResult {
+    #[serde(default = "default_engine_mode")]
+    pub engine_mode: String,
     pub preset: SwiftPresetId,
     pub preset_label: String,
     pub hydro_scheme: String,
@@ -947,6 +957,7 @@ TARGET_LOG_M500C = {log_m500c:.3}
 # Optional explicit (x, y, z) halo center in Mpc; None resolves from SOAP/VELOCIraptor catalog.
 TARGET_HALO_CENTER_MPC = None
 BOX_SIZE_CMPC = {box_cmpc:.2}
+LOG_MGAS_MSUN = {log_mgas:.2}
 REDSHIFT = {z:.4}
 
 
@@ -1024,6 +1035,8 @@ def main():
 
     mask = sw.mask(SNAPSHOT_PATH)
     boxsize = mask.metadata.boxsize
+    boxsize_mpc = [float(v) for v in np.atleast_1d(boxsize.to("Mpc").value)]
+    print(f"Snapshot boxsize (Mpc): {{boxsize_mpc}} (configured {{BOX_SIZE_CMPC:.1f}} cMpc)")
     half_width = unyt.unyt_quantity(2.0, "Mpc").to(boxsize.units)
     if TARGET_HALO_CENTER_MPC is not None:
         center = [unyt.unyt_quantity(float(c), "Mpc").to(boxsize.units) for c in TARGET_HALO_CENTER_MPC]
@@ -1064,19 +1077,20 @@ def main():
     print(f"Projected gas map shape: {{gas_map.shape}}, max={{gas_map.max():.3e}}")
 
     # 4. SOAP / VELOCIraptor halo baryon fraction f_b(<R500c) in Msun units
+    m_min_resolved = 100.0 * (10.0 ** LOG_MGAS_MSUN)
     if m500c_msun is not None and mgas_msun is not None and mstar_msun is not None:
-        m_cut = 10.0 ** (TARGET_LOG_M500C - 0.15)
+        m_cut = max(10.0 ** (TARGET_LOG_M500C - 0.15), m_min_resolved)
         sel = m500c_msun.to("Msun").value > m_cut
         if np.any(sel):
             fb = (mgas_msun.to("Msun").value[sel] + mstar_msun.to("Msun").value[sel]) / np.maximum(
                 m500c_msun.to("Msun").value[sel], 1e-30
             )
             print(
-                f"Median f_b(<R500c) for log10(M500c/Msun)>{{TARGET_LOG_M500C-0.15:.2f}} "
+                f"Median f_b(<R500c) for resolved halos > {{m_cut:.2e}} Msun "
                 f"(N={{int(np.sum(sel))}}): {{np.median(fb):.4f}}"
             )
         else:
-            print(f"No halos found with log10(M500c/Msun) > {{TARGET_LOG_M500C-0.15:.2f}}")
+            print(f"No resolved halos found with M500c > {{m_cut:.2e}} Msun")
 
 
 if __name__ == "__main__":
@@ -1089,6 +1103,7 @@ if __name__ == "__main__":
         cat_id = cat_id,
         log_m500c = req.log_m500c_msun,
         box_cmpc = req.box_size_cmpc,
+        log_mgas = req.log_mgas_msun,
         z = req.redshift,
     )
 }
@@ -1109,6 +1124,7 @@ pub fn generate_swift_params_yml(req: &SwiftToolkitRequest) -> String {
     } else {
         8000.0
     };
+    let mgas_msun = 10.0_f64.powf(req.log_mgas_msun);
 
     format!(
         r#"# HaloSight Dual-Engine Export: SWIFT Parameter File ({preset_label})
@@ -1116,6 +1132,10 @@ pub fn generate_swift_params_yml(req: &SwiftToolkitRequest) -> String {
 
 MetaData:
   run_name: {snap_id}
+
+SimulationBox:
+  box_size_cMpc: {box_cmpc:.2}
+  gas_particle_mass_Msun: {mgas_msun:.4e}
 
 Cosmology:
   h: {h:.4}
@@ -1170,6 +1190,8 @@ Snapshots:
         agn_delta_t_k = agn_delta_t_k,
         agn_coupling = agn_coupling,
         jet_vel_kms = jet_vel_kms,
+        box_cmpc = req.box_size_cmpc,
+        mgas_msun = mgas_msun,
     )
 }
 
@@ -1359,6 +1381,11 @@ pub fn run_swift_toolkit(req: &SwiftToolkitRequest) -> Result<SwiftToolkitResult
         AgnMode::KineticJet => 2000.0 * req.agn_feedback_scale.sqrt(),
     };
 
+    let n_gas_particles_r500c =
+        (target_f_gas * 10.0_f64.powf(req.log_m500c_msun - req.log_mgas_msun)).max(0.0);
+    let gsmf_completeness_log10 = (req.log_mgas_msun + 2.0).clamp(6.0, 12.2);
+    let box_volume_cmpc3 = req.box_size_cmpc.powi(3);
+
     let kpi = SwiftKpiSummary {
         r500c_kpc,
         t500c_kev,
@@ -1372,9 +1399,13 @@ pub fn run_swift_toolkit(req: &SwiftToolkitRequest) -> Result<SwiftToolkitResult
         log_rho_star_z0_msun_cmpc3: rho_star_msun_cmpc3.max(1.0).log10(),
         gsmf_mstar_knee_log10: log_m_knee,
         agn_jet_velocity_kms,
+        n_gas_particles_r500c,
+        gsmf_completeness_log10,
+        box_volume_cmpc3,
     };
 
     Ok(SwiftToolkitResult {
+        engine_mode: default_engine_mode(),
         preset: req.preset,
         preset_label: req.preset.label().to_string(),
         hydro_scheme: req.preset.hydro_scheme().to_string(),
@@ -1417,7 +1448,21 @@ fn fallback_native_bridge_status() -> SwiftBridgeStatus {
         unyt_available: false,
         unyt_version: None,
         external_bridge_ready: false,
-        install_command: "pip install swiftsimio velociraptor unyt".to_string(),
+        install_command: "pip install swiftsimio".to_string(),
+    }
+}
+
+fn apply_python_env_isolation(cmd: &mut Command, isolate_managed: bool) {
+    if isolate_managed {
+        for var in [
+            "PYTHONPATH",
+            "PYTHONHOME",
+            "PYTHONSTARTUP",
+            "PYTHONUSERBASE",
+        ] {
+            cmd.env_remove(var);
+        }
+        cmd.env("PYTHONNOUSERSITE", "1");
     }
 }
 
@@ -1427,8 +1472,18 @@ pub fn run_bounded_probe_command(
     args: &[&str],
     timeout: Duration,
 ) -> Option<String> {
+    run_bounded_probe_command_isolated(program, args, timeout, false)
+}
+
+fn run_bounded_probe_command_isolated(
+    program: &str,
+    args: &[&str],
+    timeout: Duration,
+    isolate_managed: bool,
+) -> Option<String> {
     let mut cmd = Command::new(program);
     cmd.args(args);
+    apply_python_env_isolation(&mut cmd, isolate_managed);
     let output = crate::subprocess_probe::run_bounded_command_timeout(
         &mut cmd,
         timeout,
@@ -1442,14 +1497,53 @@ pub fn run_bounded_probe_command(
     Some(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
-/// Probe local Python for `swiftsimio`, `velociraptor`, and `unyt` (cached 60s, timeout <= 2.5s).
+fn push_env_root_candidates(candidates: &mut Vec<(String, bool)>, env_var: &str) {
+    let Ok(root) = std::env::var(env_var) else {
+        return;
+    };
+    let trimmed = root.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let root_path = std::path::Path::new(trimmed);
+    for rel in ["bin/python3", "bin/python", "Scripts/python.exe"] {
+        let py = root_path.join(rel);
+        if py.is_file() {
+            candidates.push((py.to_string_lossy().into_owned(), false));
+        }
+    }
+}
+
+fn default_env_cache_key() -> String {
+    let cgs_py = std::env::var("CGS_PYTHON").unwrap_or_default();
+    let cgs_env = std::env::var("CGS_PYTHON_ENV").unwrap_or_default();
+    let venv = std::env::var("VIRTUAL_ENV").unwrap_or_default();
+    let conda = std::env::var("CONDA_PREFIX").unwrap_or_default();
+    format!("{cgs_py}|{cgs_env}|{venv}|{conda}")
+}
+
+/// Probe local Python for `swiftsimio`, `velociraptor`, and `unyt` (cached 60s per interpreter/env key,
+/// timeout <= 2.5s), honoring `preferred` (e.g. managed `cgm` env) or `CGS_PYTHON` / active venv.
 /// Strictly NEVER exposes `sys.executable` or any host filesystem paths.
-pub fn detect_swift_bridge_status() -> SwiftBridgeStatus {
+pub fn detect_swift_bridge_status_for_python(
+    preferred: Option<(&str, bool)>,
+    cache_key: Option<&str>,
+    force_refresh: bool,
+) -> SwiftBridgeStatus {
+    let effective_key = Some(
+        cache_key
+            .map(str::to_string)
+            .unwrap_or_else(default_env_cache_key),
+    );
     let cache = BRIDGE_STATUS_CACHE.get_or_init(|| Mutex::new(None));
-    if let Ok(guard) = cache.lock() {
-        if let Some((cached_at, ref status)) = *guard {
-            if cached_at.elapsed() < Duration::from_secs(STATUS_CACHE_TTL_SECS) {
-                return status.clone();
+    if !force_refresh {
+        if let Ok(guard) = cache.lock() {
+            if let Some((cached_at, ref cached_key, ref status)) = *guard {
+                if cached_at.elapsed() < Duration::from_secs(STATUS_CACHE_TTL_SECS)
+                    && cached_key == &effective_key
+                {
+                    return status.clone();
+                }
             }
         }
     }
@@ -1464,13 +1558,60 @@ def pkg_ver(name):
         return "installed"
 print(json.dumps({"swiftsimio": pkg_ver("swiftsimio"), "velociraptor": pkg_ver("velociraptor"), "unyt": pkg_ver("unyt")}))"#;
 
-    let raw = run_bounded_probe_command(
-        "python3",
-        &["-I", "-c", PROBE_CODE],
-        Duration::from_millis(PROBE_TIMEOUT_MS),
-    );
+    let mut candidates: Vec<(String, bool)> = Vec::new();
+    let mut managed_only = false;
+    if let Some((bin, isolate_managed)) = preferred {
+        let trimmed = bin.trim();
+        if !trimmed.is_empty() {
+            candidates.push((trimmed.to_string(), isolate_managed));
+            if isolate_managed {
+                // Managed `cgm` env is installed: probe only that isolated venv so status matches
+                // what `upstream_mcmc_sim_worker.py` executes.
+                managed_only = true;
+            }
+        }
+    }
+    if !managed_only {
+        if let Ok(py) = std::env::var("CGS_PYTHON") {
+            let trimmed = py.trim();
+            if !trimmed.is_empty() {
+                candidates.push((trimmed.to_string(), false));
+            }
+        }
+        push_env_root_candidates(&mut candidates, "CGS_PYTHON_ENV");
+        push_env_root_candidates(&mut candidates, "VIRTUAL_ENV");
+        push_env_root_candidates(&mut candidates, "CONDA_PREFIX");
+        candidates.push(("python3".to_string(), false));
+        candidates.push(("python".to_string(), false));
+    }
 
-    let status = match raw.and_then(|s| serde_json::from_str::<PySwiftProbeOutput>(&s).ok()) {
+    let mut seen: Vec<(String, bool)> = Vec::with_capacity(candidates.len());
+    for entry in candidates {
+        if !seen.iter().any(|s| s == &entry) {
+            seen.push(entry);
+        }
+    }
+
+    let deadline = Instant::now() + Duration::from_millis(PROBE_TIMEOUT_MS);
+    let mut parsed_probe: Option<PySwiftProbeOutput> = None;
+    for (bin, isolate_managed) in &seen {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        let raw = run_bounded_probe_command_isolated(
+            bin,
+            &["-I", "-c", PROBE_CODE],
+            remaining,
+            *isolate_managed,
+        );
+        if let Some(p) = raw.and_then(|s| serde_json::from_str::<PySwiftProbeOutput>(&s).ok()) {
+            parsed_probe = Some(p);
+            break;
+        }
+    }
+
+    let status = match parsed_probe {
         Some(p) => {
             let swiftsimio_version = sanitize_version_string(p.swiftsimio);
             let velociraptor_version = sanitize_version_string(p.velociraptor);
@@ -1489,16 +1630,22 @@ print(json.dumps({"swiftsimio": pkg_ver("swiftsimio"), "velociraptor": pkg_ver("
                 unyt_available,
                 unyt_version,
                 external_bridge_ready: swiftsimio_available && unyt_available,
-                install_command: "pip install swiftsimio velociraptor unyt".to_string(),
+                install_command: "pip install swiftsimio".to_string(),
             }
         }
         None => fallback_native_bridge_status(),
     };
 
     if let Ok(mut guard) = cache.lock() {
-        *guard = Some((Instant::now(), status.clone()));
+        *guard = Some((Instant::now(), effective_key, status.clone()));
     }
     status
+}
+
+/// Probe local Python for `swiftsimio`, `velociraptor`, and `unyt` (cached 60s, timeout <= 2.5s).
+/// Strictly NEVER exposes `sys.executable` or any host filesystem paths.
+pub fn detect_swift_bridge_status() -> SwiftBridgeStatus {
+    detect_swift_bridge_status_for_python(None, None, false)
 }
 
 #[cfg(test)]
@@ -2001,5 +2148,82 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn log_mgas_and_box_size_drive_resolution_kpis_and_exports() {
+        let mut high_res = SwiftToolkitRequest::from_preset(SwiftPresetId::FlamingoL1M8);
+        high_res.log_mgas_msun = 6.5;
+        high_res.box_size_cmpc = 200.0;
+        let res_hi = run_swift_toolkit(&high_res).unwrap();
+
+        let mut low_res = high_res.clone();
+        low_res.log_mgas_msun = 9.0;
+        low_res.box_size_cmpc = 1000.0;
+        let res_lo = run_swift_toolkit(&low_res).unwrap();
+
+        assert!(res_hi.kpi.n_gas_particles_r500c > res_lo.kpi.n_gas_particles_r500c * 100.0);
+        assert!((res_hi.kpi.gsmf_completeness_log10 - 8.5).abs() < 1e-9);
+        assert!((res_lo.kpi.gsmf_completeness_log10 - 11.0).abs() < 1e-9);
+        assert!((res_lo.kpi.box_volume_cmpc3 - 1.0e9).abs() < 1e-3);
+        assert!(res_hi.run_swiftsimio_py.contains("LOG_MGAS_MSUN = 6.50"));
+        assert!(res_hi.run_swiftsimio_py.contains("BOX_SIZE_CMPC = 200.00"));
+        assert!(res_hi.run_swiftsimio_py.contains("m_min_resolved"));
+        assert!(res_hi.swift_params_yml.contains("SimulationBox:"));
+        assert!(res_hi.swift_params_yml.contains("box_size_cMpc: 200.00"));
+        assert!(res_hi.swift_params_yml.contains("gas_particle_mass_Msun:"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bridge_status_honors_preferred_interpreter_cache_key_and_force_refresh() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-swift-probe-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let py = tmp.join("mock_python");
+        std::fs::write(
+            &py,
+            "#!/bin/sh\necho '{\"swiftsimio\":\"12.4.0\",\"velociraptor\":null,\"unyt\":\"3.2.0\"}'\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&py).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&py, perms).unwrap();
+
+        let py_str = py.to_string_lossy().into_owned();
+        let key = format!("swift-core-test-{}", std::process::id());
+        let st1 = detect_swift_bridge_status_for_python(Some((&py_str, true)), Some(&key), true);
+        assert!(st1.python_available);
+        assert!(st1.swiftsimio_available);
+        assert_eq!(st1.swiftsimio_version.as_deref(), Some("12.4.0"));
+        assert!(st1.unyt_available);
+        assert_eq!(st1.unyt_version.as_deref(), Some("3.2.0"));
+        assert!(!st1.velociraptor_available);
+        assert!(st1.external_bridge_ready);
+        assert_eq!(st1.install_command, "pip install swiftsimio");
+
+        // Overwrite script while keeping same cache_key: cached result persists until force_refresh=true
+        std::fs::write(
+            &py,
+            "#!/bin/sh\necho '{\"swiftsimio\":null,\"velociraptor\":null,\"unyt\":\"3.2.0\"}'\n",
+        )
+        .unwrap();
+        let st_cached =
+            detect_swift_bridge_status_for_python(Some((&py_str, true)), Some(&key), false);
+        assert!(st_cached.swiftsimio_available);
+
+        let st_refreshed =
+            detect_swift_bridge_status_for_python(Some((&py_str, true)), Some(&key), true);
+        assert!(!st_refreshed.swiftsimio_available);
+        assert!(!st_refreshed.external_bridge_ready);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

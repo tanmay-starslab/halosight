@@ -385,3 +385,26 @@ def test_cgm_uv_lock_pyigm_version_matches_backend_catalog_min_version() -> None
     assert f"minUpstreamVersion: '{locked_ver}'" in pyigm_block, (
         f"toolkitRegistry.ts pyigm minUpstreamVersion must match uv.lock ({locked_ver})"
     )
+
+
+def test_swift_matrix_route_and_exported_script_syntax() -> None:
+    """Verify swift is wired in toolkit_upstream_matrix.ROUTES and run_swiftsimio.py template parses cleanly."""
+    import ast
+    import toolkit_upstream_matrix as tm
+
+    assert "swift" in tm.ROUTES
+    assert tm.ROUTES["swift"][0][0] == "upstream_mcmc_sim_worker.py"
+    swift_src = (CORE_SRC / "swift_toolkit.rs").read_text(encoding="utf-8")
+    tpl = swift_src.split('r#"#!/usr/bin/env python3', 1)[1].split('"#,\n', 1)[0]
+    rendered = ("#!/usr/bin/env python3" + tpl).format(
+        preset_label="FLAMINGO L1_m8",
+        preset_tag="flamingo_l1_m8",
+        agn_tag="thermal",
+        snap_id="flamingo_L1_m8_0077",
+        cat_id="soap_L1_m8_0077",
+        log_m500c=14.5,
+        box_cmpc=1000.0,
+        log_mgas=8.13,
+        z=0.0,
+    )
+    ast.parse(rendered)
