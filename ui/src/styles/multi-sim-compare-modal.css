@@ -4,7 +4,6 @@
 
 .ms-backdrop {
   z-index: var(--z-modal);
-  padding: 12px;
 }
 
 .ms-card {

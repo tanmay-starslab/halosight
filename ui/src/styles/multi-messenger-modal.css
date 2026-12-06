@@ -1,7 +1,6 @@
 /* ===== Wave 31B: Multi-Messenger & X-Ray Microcalorimeter Studio ===== */
 .mm-studio-backdrop {
-  align-items: center;
-  padding: 14px;
+  z-index: var(--z-modal);
 }
 
 .mm-studio-card {

@@ -258,6 +258,7 @@
   // -------------------------------------------------------------------------
   const searchInput = document.getElementById('docs-search');
   const resultsEl = document.getElementById('search-results');
+  const searchStatus = document.getElementById('search-status');
 
   function normalizeSearchText(str) {
     return (str || '')
@@ -396,14 +397,27 @@
     return scored;
   }
 
+  function closeSearchResults(clearStatus) {
+    if (resultsEl) {
+      resultsEl.hidden = true;
+    }
+    if (searchInput) {
+      searchInput.setAttribute('aria-expanded', 'false');
+      searchInput.removeAttribute('aria-activedescendant');
+    }
+    if (clearStatus && searchStatus) {
+      searchStatus.textContent = '';
+    }
+  }
+
   function runSearch(rawQuery) {
     if (!resultsEl) return;
     const query = rawQuery.trim().toLowerCase();
     if (!query) {
-      resultsEl.hidden = true;
       resultsEl.innerHTML = '';
       currentMatches = [];
       selectedIdx = -1;
+      closeSearchResults(true);
       return;
     }
 
@@ -416,14 +430,22 @@
       resultsEl.innerHTML =
         '<div class="search-meta"><span>No matching documentation sections</span><span>Esc to close</span></div>';
       resultsEl.hidden = false;
+      if (searchInput) {
+        searchInput.setAttribute('aria-expanded', 'true');
+        searchInput.removeAttribute('aria-activedescendant');
+      }
+      if (searchStatus) {
+        searchStatus.textContent = 'No matching documentation sections';
+      }
       return;
     }
 
     const itemsHtml = currentMatches
       .map((item, idx) => {
-        const selectedClass = idx === selectedIdx ? ' is-selected' : '';
+        const selected = idx === selectedIdx;
+        const selectedClass = selected ? ' is-selected' : '';
         return `
-          <button type="button" class="search-result-item${selectedClass}" data-target-id="${escapeHtml(item.id)}" data-idx="${idx}">
+          <button type="button" id="search-result-${idx}" role="option" aria-selected="${selected ? 'true' : 'false'}" class="search-result-item${selectedClass}" data-target-id="${escapeHtml(item.id)}" data-idx="${idx}">
             <div class="search-result-title">
               <span>${highlightTerms(item.title, terms)}</span>
               <span class="search-result-section">${escapeHtml(item.section)}</span>
@@ -440,6 +462,13 @@
       </div>
       ${itemsHtml}`;
     resultsEl.hidden = false;
+    if (searchInput) {
+      searchInput.setAttribute('aria-expanded', 'true');
+      searchInput.setAttribute('aria-activedescendant', `search-result-${selectedIdx}`);
+    }
+    if (searchStatus) {
+      searchStatus.textContent = `${scored.length} result${scored.length === 1 ? '' : 's'} available`;
+    }
 
     resultsEl.querySelectorAll('.search-result-item').forEach((btn) => {
       btn.addEventListener('click', () => {
@@ -452,7 +481,7 @@
   function jumpToTarget(id) {
     const target = document.getElementById(id);
     if (!target) return;
-    if (resultsEl) resultsEl.hidden = true;
+    closeSearchResults(false);
     target.scrollIntoView({ behavior: 'smooth', block: 'start' });
     if (window.history && window.history.replaceState) {
       window.history.replaceState(
@@ -498,8 +527,13 @@
   function updateSelectedResult() {
     if (!resultsEl) return;
     resultsEl.querySelectorAll('.search-result-item').forEach((el, idx) => {
-      el.classList.toggle('is-selected', idx === selectedIdx);
-      if (idx === selectedIdx) {
+      const selected = idx === selectedIdx;
+      el.classList.toggle('is-selected', selected);
+      el.setAttribute('aria-selected', selected ? 'true' : 'false');
+      if (selected) {
+        if (searchInput && el.id) {
+          searchInput.setAttribute('aria-activedescendant', el.id);
+        }
         el.scrollIntoView({ block: 'nearest' });
       }
     });
@@ -509,7 +543,7 @@
     if (!resultsEl || resultsEl.hidden) return;
     const wrap = document.querySelector('.search-wrap');
     if (wrap && !wrap.contains(e.target)) {
-      resultsEl.hidden = true;
+      closeSearchResults(false);
     }
   });
 
