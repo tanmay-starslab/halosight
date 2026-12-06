@@ -213,7 +213,7 @@ fn check_flavor(flavor: &str, format_ok: fn(&SimFormat) -> bool) {
             );
         }
 
-        if matches!(flavor, "fire" | "simba" | "eagle") {
+        if matches!(flavor, "fire" | "simba" | "eagle" | "gadget4") {
             // SmoothingLength = 5 ckpc/h (SIMBA: wins over AGS-Softening = 0.5).
             assert!(
                 rel(snap.hsml_kpc[i], 5.0 * A / H) < 1e-5,
@@ -236,6 +236,24 @@ fn check_flavor(flavor: &str, format_ok: fn(&SimFormat) -> bool) {
                 rel(snap.hsml_kpc[i], want_hsml) < 1e-5,
                 "ramses cell {i}: hsml={} want {want_hsml}",
                 snap.hsml_kpc[i]
+            );
+        } else if flavor == "gadget4" {
+            let b_scale =
+                (H / (A * A)) * (unit_mass_g / UNIT_LENGTH_CM.powi(3)).sqrt() * unit_vel_cms * 1.0e6;
+            assert!(
+                rel(snap.bx_ug[i], 3.0e-6 * b_scale) < 1e-5,
+                "gadget4 cell {i}: bx_ug={}",
+                snap.bx_ug[i]
+            );
+            assert!(
+                rel(snap.by_ug[i], 4.0e-6 * b_scale) < 1e-5,
+                "gadget4 cell {i}: by_ug={}",
+                snap.by_ug[i]
+            );
+            assert!(
+                snap.bz_ug[i].abs() < 1e-12,
+                "gadget4 cell {i}: bz_ug={}",
+                snap.bz_ug[i]
             );
         }
     }
@@ -269,6 +287,12 @@ fn hdf5_bridge_swift_cutout_units_end_to_end() {
 #[test]
 fn hdf5_bridge_ramses_cutout_units_end_to_end() {
     check_flavor("ramses", |f| matches!(f, SimFormat::Ramses));
+}
+
+#[test]
+fn hdf5_bridge_gadget4_cutout_units_end_to_end() {
+    assert!(SimFormat::Gadget4.uses_eeos());
+    check_flavor("gadget4", |f| matches!(f, SimFormat::Gadget4));
 }
 
 /// #1412: the core loader passes `--center x,y,z` as its own argv entry, and a negative first

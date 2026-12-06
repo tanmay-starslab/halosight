@@ -59,7 +59,7 @@ def _expected(flavor: str):
 
 @pytest.mark.parametrize(
     "flavor,code_type",
-    [("tng", 0), ("fire", 2), ("simba", 3), ("eagle", 4), ("swift", 1), ("ramses", 6)],
+    [("tng", 0), ("fire", 2), ("simba", 3), ("eagle", 4), ("swift", 1), ("ramses", 6), ("gadget4", 1)],
 )
 def test_bridge_converts_units(tmp_path: Path, flavor: str, code_type: int) -> None:
     path = tmp_path / f"{flavor}_cutout.hdf5"
@@ -86,13 +86,19 @@ def test_bridge_converts_units(tmp_path: Path, flavor: str, code_type: int) -> N
         np.testing.assert_allclose(
             arrays["ne_cm3"], exp["nh"] * fx.fixture_fields()["ElectronAbundance"], rtol=1e-5
         )
-    if flavor in ("fire", "simba", "eagle"):
+    if flavor in ("fire", "simba", "eagle", "gadget4"):
         # SmoothingLength wins over SIMBA's AGS-Softening (0.5 ckpc/h).
         np.testing.assert_allclose(arrays["hsml_kpc"], 5.0 * exp["a"] / exp["h"], rtol=1e-5)
     elif flavor == "swift":
         np.testing.assert_allclose(
             arrays["hsml_kpc"], 5.0 * exp["a"] * fx.SWIFT_KERNEL_GAMMA_M4, rtol=1e-5
         )
+    if flavor == "gadget4":
+        u_len, u_mass, u_vel = fx.units("gadget4")
+        b_scale = (exp["h"] / (exp["a"] ** 2)) * np.sqrt(u_mass / (u_len**3)) * u_vel * 1.0e6
+        np.testing.assert_allclose(arrays["bx_ug"], 3.0e-6 * b_scale, rtol=1e-5)
+        np.testing.assert_allclose(arrays["by_ug"], 4.0e-6 * b_scale, rtol=1e-5)
+        np.testing.assert_allclose(arrays["bz_ug"], 0.0, atol=1e-12)
     if flavor == "simba":
         # x_HI from NeutralHydrogenAbundance, not GrackleHI (0.5 in the fixture).
         np.testing.assert_allclose(arrays["x_hi"], 0.01 * (1.0 + np.arange(fx.N_CELLS)), rtol=1e-6)

@@ -567,6 +567,190 @@ def test_swift_unit_fallbacks_and_missing_box_size_warn():
         assert meta["box_size_kpc"] <= 1.0
 
 
+def test_gadget4_with_parameters_config_and_smoothing_metallicity_is_not_misclassified_as_fire():
+    # Gadget-4 HDF5 with Parameters, Config, Git_commit, Flag_Sfr, SmoothingLength, 1D Metallicity,
+    # and MagneticField must classify as Gadget-4 (code_type == 1) and apply comoving code-unit
+    # B-field scaling rather than FIRE-2's physical Gauss * 1e6 scaling.
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "g4_mhd.hdf5")
+        a = 0.5
+        h = 0.6774
+        u_m = 1.988409870698051e43
+        u_v = 1.0e5
+        hdr = {
+            "BoxSize": 1000.0,
+            "Redshift": 1.0,
+            "Time": a,
+            "HubbleParam": h,
+            "Omega0": 0.3089,
+            "OmegaLambda": 0.6911,
+            "Flag_Sfr": 1,
+            "Git_commit": b"g4-deadbeef",
+        }
+        params = {
+            "ComovingIntegrationOn": 1,
+            "UnitLength_in_cm": KPC_CM,
+            "UnitMass_in_g": u_m,
+            "UnitVelocity_in_cm_per_s": u_v,
+        }
+        pt0 = _gas(n=4, coord=10.0, u=100.0)
+        pt0["Metallicity"] = np.full(4, 0.0127, dtype=np.float32)
+        pt0["MagneticField"] = np.tile([2.0e-6, 0.0, 0.0], (4, 1))
+        with h5py.File(p, "w") as f:
+            g = f.create_group("Header")
+            for k, v in hdr.items():
+                g.attrs[k] = v
+            pg = f.create_group("Parameters")
+            for k, v in params.items():
+                pg.attrs[k] = v
+            f.create_group("Config").attrs["GADGET4"] = 1
+            pg0 = f.create_group("PartType0")
+            for k, v in pt0.items():
+                pg0.create_dataset(k, data=np.asarray(v))
+
+        meta, arrays, _stars, _stats = br.load_parttype0_multifile(p)
+        assert meta["code_type"] == 1
+        want_b_scale = (h / (a * a)) * np.sqrt(u_m / (KPC_CM**3)) * u_v * 1.0e6
+        np.testing.assert_allclose(arrays["bx_ug"], 2.0e-6 * want_b_scale, rtol=1e-5)
+
+
+def test_negative_and_nan_electron_abundance_sanitized_in_u_to_t_and_ne():
+    with tempfile.TemporaryDirectory() as d:
+        p = os.path.join(d, "bad_xe.hdf5")
+        hdr = {
+            "BoxSize": 100.0,
+            "Redshift": 0.0,
+            "Time": 1.0,
+            "HubbleParam": 0.7,
+            "UnitLength_in_cm": KPC_CM,
+            "UnitMass_in_g": 1.989e43,
+            "UnitVelocity_in_cm_per_s": 1.0e5,
+        }
+        xe_vals = np.array([-0.8, np.nan, -10.0, 1.0], dtype=np.float64)
+        mu_expected = np.array([
+            4.0 / (1.0 + 3.0 * br.XH_DEFAULT + 4.0 * br.XH_DEFAULT * 0.0),
+            4.0 / (1.0 + 3.0 * br.XH_DEFAULT + 4.0 * br.XH_DEFAULT * 1.16),
+            4.0 / (1.0 + 3.0 * br.XH_DEFAULT + 4.0 * br.XH_DEFAULT * 0.0),
+            4.0 / (1.0 + 3.0 * br.XH_DEFAULT + 4.0 * br.XH_DEFAULT * 1.0),
+        ])
+        u_val = 200.0
+        pt0 = _gas(n=4, coord=10.0, u=u_val)
+        pt0["ElectronAbundance"] = xe_vals
+        _write(p, hdr, params={"ComovingIntegrationOn": 0}, pt0=pt0)
+        _, arrays, _ = _load(p)
+        expected_t = br.GAMMA_MINUS_1 * (u_val * 1.0e10) * mu_expected * br.PROTON_MASS_G / br.BOLTZMANN_K_ERG
+        np.testing.assert_allclose(arrays["temp_k"], expected_t, rtol=1e-5)
+        assert np.all(np.isfinite(arrays["ne_cm3"]))
+        assert np.all(arrays["ne_cm3"][:3] == 0.0)
+        assert arrays["ne_cm3"][3] > 0.0
+
+
+def test_scale_factor_and_time_fallback_when_redshift_omitted():
+    with tempfile.TemporaryDirectory() as d:
+        p_time = os.path.join(d, "g4_time_only.hdf5")
+        hdr = {
+            "BoxSize": 100.0,
+            "Time": 0.5,
+            "HubbleParam": 0.7,
+            "Omega0": 0.3,
+            "OmegaLambda": 0.7,
+            "UnitLength_in_cm": KPC_CM,
+            "UnitMass_in_g": 1.989e43,
+            "UnitVelocity_in_cm_per_s": 1.0e5,
+        }
+        _write(p_time, hdr, params={"ComovingIntegrationOn": 1}, pt0=_gas(n=4, coord=10.0))
+        with h5py.File(p_time) as f:
+            u = br._resolve_units_and_cosmology(f, "Gadget-4")
+        np.testing.assert_allclose(u["a"], 0.5, rtol=1e-9)
+        np.testing.assert_allclose(u["z"], 1.0, rtol=1e-9)
+
+        p_cosmo = os.path.join(d, "cosmo_scalefac.hdf5")
+        _write(
+            p_cosmo,
+            {"BoxSize": 100.0, "HubbleParam": 0.7},
+            cosmo={"Cosmological run": 1, "ScaleFactor": 0.4, "h": 0.7},
+            pt0=_gas(n=4, coord=10.0),
+        )
+        with h5py.File(p_cosmo) as f:
+            u2 = br._resolve_units_and_cosmology(f, "Gadget-4")
+        np.testing.assert_allclose(u2["a"], 0.4, rtol=1e-9)
+        np.testing.assert_allclose(u2["z"], 1.5, rtol=1e-9)
+
+
+def test_gadget4_multifile_hdf5_and_parameters_missing_isolated_run():
+    with tempfile.TemporaryDirectory() as d:
+        # 1. Multi-file Gadget-4 HDF5 (NumFilesPerSnapshot=2) where shard 0 has 0 gas particles
+        # and shard 1 holds all 4 gas particles.
+        s0 = os.path.join(d, "snap_050.0.hdf5")
+        s1 = os.path.join(d, "snap_050.1.hdf5")
+        base_hdr = {
+            "BoxSize": 500.0,
+            "Redshift": 1.0,
+            "Time": 0.5,
+            "HubbleParam": 0.7,
+            "Omega0": 0.3,
+            "OmegaLambda": 0.7,
+            "NumFilesPerSnapshot": 2,
+            "NumPart_Total": np.array([4, 0, 0, 0, 0, 0], dtype=np.uint32),
+        }
+        params = {
+            "ComovingIntegrationOn": 1,
+            "UnitLength_in_cm": KPC_CM,
+            "UnitMass_in_g": 1.989e43,
+            "UnitVelocity_in_cm_per_s": 1.0e5,
+        }
+        with h5py.File(s0, "w") as f0:
+            h0 = f0.create_group("Header")
+            for k, v in base_hdr.items():
+                h0.attrs[k] = v
+            h0.attrs["NumPart_ThisFile"] = np.array([0, 0, 0, 0, 0, 0], dtype=np.int32)
+            p0 = f0.create_group("Parameters")
+            for k, v in params.items():
+                p0.attrs[k] = v
+            f0.create_group("Config").attrs["GADGET4"] = 1
+        _write(
+            s1,
+            {**base_hdr, "NumPart_ThisFile": np.array([4, 0, 0, 0, 0, 0], dtype=np.int32)},
+            params=params,
+            pt0=_gas(n=4, coord=10.0, u=150.0),
+        )
+        meta, arrays, _stars, stats = br.load_parttype0_multifile(s0)
+        assert meta["code_type"] == 1
+        assert meta["num_cells"] == 4
+        assert stats["shards_total"] == 2
+        assert len(arrays["x_kpc"]) == 4
+
+        # Removing shard 1 must report header expectation vs found shards cleanly
+        os.remove(s1)
+        insp = br.inspect_path(s0)
+        assert insp["num_files_header"] == 2
+        assert insp["shard_count"] == 1
+
+        # 2. Parameters-missing isolated Gadget-4 run (Omega0 = 0, Time > 0)
+        p_iso = os.path.join(d, "g4_noparams_iso.hdf5")
+        _write(
+            p_iso,
+            {
+                "BoxSize": 200.0,
+                "Redshift": 0.0,
+                "Time": 0.35,
+                "HubbleParam": 0.7,
+                "Omega0": 0.0,
+                "OmegaLambda": 0.0,
+                "UnitLength_in_cm": KPC_CM,
+                "UnitMass_in_g": 1.989e43,
+                "UnitVelocity_in_cm_per_s": 1.0e5,
+            },
+            params=None,
+            pt0=_gas(n=4, coord=10.0, u=100.0),
+        )
+        meta_iso, arr_iso, stats_iso = _load(p_iso)
+        assert stats_iso["comoving"] is False
+        np.testing.assert_allclose(br.inspect_path(p_iso)["box_size_kpc"], 200.0, rtol=1e-6)
+        np.testing.assert_allclose(np.ptp(arr_iso["x_kpc"]), 3e-3, rtol=1e-3)
+        np.testing.assert_allclose(arr_iso["mass_msun"], 1e-4 * 1.989e43 / br.MSUN_G, rtol=1e-5)
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):
