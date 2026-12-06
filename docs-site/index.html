@@ -676,8 +676,8 @@ annulus(150.1191,2.2058,15",25") # color=yellow text={Background}
 
           <h3 id="dual-engine-toolkits">46 Dual-Engine Toolkits</h3>
           <p>
-            Every toolkit implements a uniform HTTP contract (<code>GET /api/toolkits/&lt;slug&gt;/status</code> and
-            <code>POST /api/toolkits/&lt;slug&gt;/run</code>). Run computes with the pure-Rust kernel in <code>cgs-core</code>
+            Every toolkit implements a uniform HTTP contract across <strong>107 <code>/api/toolkits/*</code> routes</strong>
+            (<code>GET /api/toolkits/&lt;slug&gt;/status</code>, <code>POST /api/toolkits/&lt;slug&gt;/run</code>, plus alias, upstream, and upload routes). Run computes with the pure-Rust kernel in <code>cgs-core</code>
             and reports it in <code>engine_used</code> (and <code>engine_mode</code> where applicable). Each run also returns
             a reproducible upstream script; <code>pyneb</code>, <code>rbcodes</code>, <code>lenstronomy</code>,
             <code>ppxf</code>, <code>radex</code>, and <code>phoebe</code> can hand the run itself to the upstream package on
@@ -842,7 +842,7 @@ cgs orchestrator</code></pre>
 
           <h3 id="python-sdk">Python SDK (<code>cgs_client</code>) &amp; JupyterLab Widget</h3>
           <p>
-            <code>cgs_client</code> is a zero-dependency Python 3.9+ client supporting REST, <code>/ws/live</code> JSON-RPC 2.0,
+            <code>CgsClient</code> (<code>cgs_client</code>) is a zero-dependency Python 3.9+ client with <strong>97 public methods</strong> supporting REST, <code>/ws/live</code> JSON-RPC 2.0,
             NumPy 3D volume push, <code>yt</code>/Trident LightRay streaming, interactive JupyterLab widgets, and all 46 Dual-Engine Toolkits.
           </p>
           <div class="code-block" data-lang="bash">
