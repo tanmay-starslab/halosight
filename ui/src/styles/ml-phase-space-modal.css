@@ -133,7 +133,7 @@
 }
 
 .mlps-btn-xs {
-  height: 22px;
+  height: 24px;
   padding: 0 8px;
   font-size: 10.5px;
 }
@@ -476,7 +476,7 @@
 }
 
 .mlps-btn-3d {
-  height: 22px;
+  height: 24px;
   padding: 0 8px;
   border-radius: 5px;
   border: 1px solid var(--border-strong);

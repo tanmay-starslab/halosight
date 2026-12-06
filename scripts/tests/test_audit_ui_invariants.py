@@ -136,6 +136,84 @@ def test_portal_exports_invariant_flags_missing_export(tmp_path: Path) -> None:
     assert "multiMessengerList" in violations[0]
 
 
+def test_target_size_closes_select_input_ts_style_and_portal_blind_spots(tmp_path: Path) -> None:
+    tree = _tree(
+        tmp_path,
+        {
+            "ui/src/styles/controls.css": (
+                ".filter-select { height: 21px; }\n"
+                ".inline-input { height: 22px; }\n"
+                "input[type='range'] { height: 14px; }\n"
+                ".tg input { height: 17px; }\n"
+            ),
+            "ui/src/components/Modal.ts": (
+                "style.textContent = `\n"
+                "  .seg button { height: 19px; }\n"
+                "  .ok-select { height: 24px; }\n"
+                "`;\n"
+            ),
+            "portals/cgm/css/page.css": (
+                "#more-below { height: 20px; }\n"
+                ".pbtn svg { height: 14px; }\n"
+            ),
+        },
+    )
+    _, violations = audit.check_target_size(tree)
+    assert len(violations) == 4, violations
+    joined = "\n".join(violations)
+    assert ".filter-select" in joined
+    assert ".inline-input" in joined
+    assert ".seg button" in joined
+    assert "#more-below" in joined
+
+
+def test_contrast_closes_css_var_rgba_and_ts_style_blind_spots(tmp_path: Path) -> None:
+    tree = _tree(
+        tmp_path,
+        {
+            "ui/src/styles/studio.css": (
+                ":root, [data-theme='dark'] { --gold: #dca843; --bg-elevated: #2a2a2a; }\n"
+                "[data-theme='light'] { --gold: #855505; --bg-elevated: #f4f4f4; }\n"
+            ),
+            "ui/src/styles/theme.css": (
+                ".bad-light-gold { background: var(--gold); color: #090a0d; }\n"
+                ".ok-light-gold { background: var(--gold); color: #090a0d; }\n"
+                "[data-theme='light'] .ok-light-gold { color: #ffffff; }\n"
+                ".bad-rgba { color: rgb(255, 255, 255); background: rgba(2, 132, 199, 1); }\n"
+            ),
+            "ui/src/components/InlineModal.ts": (
+                "style.textContent = `\n"
+                "  .bad-ts-btn { background: #0284c7; color: #ffffff; }\n"
+                "  .ok-ts-btn { background: #0369a1; color: #ffffff; }\n"
+                "`;\n"
+                "const html = '<span style=\"color:#ffffff;background:#0284c7\">bad</span>';\n"
+            ),
+        },
+    )
+    _, violations = audit.check_hex_text_contrast(tree)
+    joined = "\n".join(violations)
+    assert ".bad-light-gold" in joined
+    assert ".bad-rgba" in joined
+    assert ".bad-ts-btn" in joined
+    assert "inline style" in joined
+    assert ".ok-light-gold" not in joined
+    assert ".ok-ts-btn" not in joined
+
+
+def test_modal_parity_flags_missing_dynamic_import_target(tmp_path: Path) -> None:
+    tree = _tree(
+        tmp_path,
+        {
+            "ui/src/lib/lazyModal.ts": "export function createLazyModal() { modalManager.register({}); }\n",
+            "ui/src/main.ts": (
+                "createLazyModal('missing', () => import('./components/DoesNotExistModal'), (m) => new m.M());\n"
+            ),
+        },
+    )
+    _, violations = audit.check_modal_registration_parity(tree)
+    assert any("DoesNotExistModal.ts does not exist" in v for v in violations), violations
+
+
 def test_learn_surface_scanned_for_raw_title_and_pseudo_tooltips(tmp_path: Path) -> None:
     tree = _tree(
         tmp_path,
