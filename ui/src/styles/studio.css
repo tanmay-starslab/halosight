@@ -978,8 +978,9 @@ button {
 
 .rail-active-metrics {
   display: grid;
-  grid-template-columns: minmax(0, 0.95fr) minmax(0, 0.72fr) minmax(0, 1.33fr);
-  gap: 6px;
+  grid-template-columns: minmax(0, auto) auto minmax(0, 1fr);
+  column-gap: 8px;
+  row-gap: 4px;
 }
 
 .rail-metric {
@@ -1001,8 +1002,17 @@ button {
   font-weight: 500;
   color: var(--text-secondary);
   font-variant-numeric: tabular-nums;
-  /* Wrap long suite names and masses (TNG-Cluster, M200c) instead of cutting them off. */
+  /* Wrap long masses (M200c) instead of cutting them off. */
   overflow-wrap: anywhere;
+}
+
+/* Keep suite identifiers (e.g. SIMBA-100, TNG-Cluster) and redshift values on one unbroken line. */
+.rail-active-metrics .rail-metric:nth-child(1) .rail-metric-val,
+.rail-active-metrics .rail-metric:nth-child(2) .rail-metric-val {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  overflow-wrap: normal;
 }
 
 .rail-object-list.scale-enter {
@@ -3986,6 +3996,38 @@ input[type='range']::-webkit-slider-thumb:hover {
   .status-bar [data-action='open-credits'],
   .status-bar [data-sep='credits'],
   .status-bar .status-sep:has(+ [data-action='open-credits']) {
+    display: none;
+  }
+}
+
+/* Narrow phones (e.g. 390px): preserve full unclipped workspace label by hiding secondary left readouts and GitHub link */
+@media (max-width: 560px) {
+  .status-bar {
+    grid-template-columns: auto minmax(0, 1fr) auto;
+    padding: 0 6px;
+    gap: 4px;
+  }
+
+  .status-bar .status-group {
+    gap: 4px;
+  }
+
+  .status-bar .status-group-left {
+    flex: 0 0 auto;
+    overflow: visible;
+  }
+
+  .status-bar .status-zone-left > [data-slot='workspace-ctx'] ~ * {
+    display: none;
+  }
+
+  .status-bar .sb-icon-btn,
+  .status-bar .sb-activity-btn {
+    padding: 0 4px;
+  }
+
+  .status-bar [data-action='open-github'],
+  .status-bar .status-sep:has(+ [data-action='open-github']) {
     display: none;
   }
 }
