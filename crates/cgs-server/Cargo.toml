@@ -42,7 +42,7 @@ getrandom = "0.3"
 libc = "0.2"
 
 [dev-dependencies]
-tokio-tungstenite = "0.29"
+tokio-tungstenite = "0.30"
 futures-util = "0.3"
 # Correctly rounded float parsing, so tests can compare JSON responses bit for bit
 # (the default parser is best-effort and can be off by one ulp).
