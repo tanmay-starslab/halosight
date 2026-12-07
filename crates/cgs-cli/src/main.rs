@@ -2199,7 +2199,9 @@ const UPSTREAM_TOOLKIT_SLUGS: &[&str] = &[
     "halotools",
     "prospector",
     "pyigm",
+    "pynbody-tangos",
     "rockstar",
+    "trident-yt",
     "voigtfit",
 ];
 
@@ -3098,6 +3100,8 @@ fn allowed_toolkit_payload_keys(slug: &str) -> Option<&'static [&'static str]> {
             "tangos_db_name",
             "n_tree_steps",
             "major_merger_z",
+            "prefer_upstream",
+            "engine_mode",
         ]),
         "pyneb" => Some(&[
             "preset",
@@ -3302,6 +3306,8 @@ fn allowed_toolkit_payload_keys(slug: &str) -> Option<&'static [&'static str]> {
             "ions",
             "plot",
             "salsa",
+            "prefer_upstream",
+            "engine_mode",
         ]),
         "voigtfit" => Some(&[
             "preset_id",

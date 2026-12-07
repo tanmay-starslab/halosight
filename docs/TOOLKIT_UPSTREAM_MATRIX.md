@@ -8,7 +8,7 @@ error on this host), pyigm, pyxspec and sherpa (no distribution); rbcodes came f
 Two surfaces run a toolkit:
 
 - **Toolkit endpoint** (`/api/toolkits/<id>/run` and siblings, the toolkit window): native Rust in `crates/cgs-core`.
-  26 toolkits (`bagpipes`, `camb-class`, `colossus`, `dsps`, `eazy-sextractor`, `emcee-dynesty`, `galapy`, `galax`, `galpy-gala`, `grizli`, `halotools`, `halox`, `lenstronomy`, `linetools`, `msaexp`, `phoebe`, `pianistpy`, `ppxf`, `prospector`, `pyigm`, `pyneb`, `radex`, `rbcodes`, `rebound`, `rockstar`, and `voigtfit`) can hand the computation to the uv-managed upstream package directly.
+  28 toolkits (`bagpipes`, `camb-class`, `colossus`, `dsps`, `eazy-sextractor`, `emcee-dynesty`, `galapy`, `galax`, `galpy-gala`, `grizli`, `halotools`, `halox`, `lenstronomy`, `linetools`, `msaexp`, `phoebe`, `pianistpy`, `ppxf`, `prospector`, `pyigm`, `pynbody-tangos`, `pyneb`, `radex`, `rbcodes`, `rebound`, `rockstar`, `trident-yt`, and `voigtfit`) can hand the computation to the uv-managed upstream package directly.
 - **Workbench route** (`scripts/upstream_*_worker.py`, the Upstream workbenches): calls the upstream
   package when it is importable and reports `engine_mode` (`upstream` or `builtin_preview`).
 
@@ -53,7 +53,7 @@ installed and are not verified.
 | ppxf | ppxf 9.6.2 | upstream (9.6.2) / analytical_preview | sed ppxf | upstream (9.6.2)<br>builtin_preview |
 | prospector | astro-prospector 1.4.1 | native Rust or upstream (when backend mode is `Upstream`, JSON `prefer_upstream=true` / `engine_mode="upstream"`, or `/upstream`) | sed prospector | builtin_preview |
 | pyigm | not installed | native Rust or upstream (JSON `prefer_upstream=true` / `engine_mode="upstream"`, or `/upstream`) | cosmo_igm pyigm | analytical_preview |
-| pynbody-tangos | pynbody 2.8.0 | native Rust | wave3d pynbody | analytical_preview |
+| pynbody-tangos | pynbody 2.8.0 | native Rust or upstream (when backend mode is `Upstream`, JSON `prefer_upstream=true` / `engine_mode="upstream"`, or `/upstream`) | wave3d pynbody | analytical_preview |
 | pyneb | PyNeb 1.1.32 | native Rust or upstream (observed `external_pyneb`) | rt pyneb | upstream (1.1.32) |
 | radex | pythonradex 3.0.2 | upstream (3.0.2) / analytical_preview | none | - |
 | ramses | not installed | native Rust | none | - |
@@ -65,7 +65,7 @@ installed and are not verified.
 | smart | not installed | native Rust | rt smart | builtin_preview |
 | swift | not installed | native Rust | mcmc-sim swift | analytical_preview |
 | thor | not installed | native Rust | rt thor | builtin_preview |
-| trident-yt | yt 4.4.4, trident 1.4.2 | native Rust | spec trident_ray | upstream (1.4.2) |
+| trident-yt | yt 4.4.4, trident 1.4.2 | native Rust or upstream (when backend mode is `Upstream`, JSON `prefer_upstream=true` / `engine_mode="upstream"`, or `/upstream`) | spec trident_ray | upstream (1.4.2) |
 | voigtfit | VoigtFit 3.23.2 | native Rust or upstream (when backend mode is `Upstream`, JSON `prefer_upstream=true` / `engine_mode="upstream"`, or `/upstream`) | spec voigt_fit | builtin_preview |
 | vpfit | not installed | native Rust | none | - |
 | xspec | not installed | native Rust | none | - |
@@ -104,9 +104,11 @@ Endpoint upstream conditions:
 - ppxf: `engine_mode="upstream"` via `POST /api/toolkits/ppxf/run` when `ppxf` is installed and `engine_mode` is `auto` or `upstream` (`crates/cgs-server/src/lib.rs`)
 - prospector: `upstream_prospector (<ver>)` via `POST /api/toolkits/prospector/upstream` or `POST /api/toolkits/prospector/run` when backend mode is `Upstream` or JSON `prefer_upstream=true` / `engine_mode="upstream"` (`crates/cgs-server/src/lib.rs`, `scripts/upstream_bagpipes_prospector_worker.py`)
 - pyigm: `upstream_pyigm (<ver>)` via `POST /api/toolkits/pyigm/upstream` or `POST /api/toolkits/pyigm/run` with JSON `prefer_upstream=true` or `engine_mode="upstream"` (`crates/cgs-server/src/pyigm_toolkit_api.rs`)
+- pynbody-tangos: `upstream_pynbody (<ver>)` via `POST /api/toolkits/pynbody-tangos/upstream` or `POST /api/toolkits/pynbody-tangos/run` when backend mode is `Upstream` or JSON `prefer_upstream=true` / `engine_mode="upstream"` (`crates/cgs-server/src/pynbody_toolkit_api.rs`, `scripts/upstream_wave3d_worker.py`)
 - pyneb: `external_pyneb` when PyNeb is installed and mode is `external_pyneb` / `Upstream` (`crates/cgs-server/src/pyneb_toolkit_api.rs`)
 - radex: `engine_used="upstream_pythonradex"` / `engine_mode="upstream"` via `POST /api/toolkits/radex/run` when `pythonradex` is installed and `engine_mode` is `auto` or `upstream` (`crates/cgs-server/src/radex_toolkit_api.rs`)
 - rbcodes: `python_rbcodes_bridge` when `prefer_python_bridge`, Legendre continuum, `rbcodes` is installed and its line list has the requested line within one pixel; its `log N` is used only when `rbcodes`' own `f`-value equals the request `f_osc` and it is a detection (`crates/cgs-core/src/rbcodes_toolkit.rs`)
 - rebound: `execution_mode="upstream"` via `POST /api/toolkits/rebound/run` when `rebound` is installed and `engine_mode` is `auto` or `upstream` (`crates/cgs-server/src/rebound_toolkit_api.rs`)
 - rockstar: `engine_used="upstream"` via `POST /api/toolkits/rockstar/upstream` or `POST /api/toolkits/rockstar/run` when backend mode is `Upstream` or `prefer_upstream=true` (`crates/cgs-server/src/rockstar_toolkit_api.rs`)
+- trident-yt: `upstream_yt` / `upstream_yt+trident (<ver>)` via `POST /api/toolkits/trident-yt/upstream` or `POST /api/toolkits/trident-yt/run` when backend mode is `Upstream` or JSON `prefer_upstream=true` / `engine_mode="upstream"` (`crates/cgs-server/src/trident_yt_api.rs`, `scripts/upstream_wave3d_worker.py`)
 - voigtfit: `upstream_voigtfit (<ver>)` via `POST /api/toolkits/voigtfit/upstream` or `POST /api/toolkits/voigtfit/run` when backend mode is `Upstream` or JSON `prefer_upstream=true` / `engine_mode="upstream"` (`crates/cgs-server/src/voigtfit_toolkit_api.rs`)
