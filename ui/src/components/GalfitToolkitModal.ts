@@ -1224,13 +1224,14 @@ export class GalfitToolkitModal {
       const status = (await res.json()) as ExternalMorphologyBridgeStatus;
       if (controller.signal.aborted || !this.isOpenFlag) return;
       this.bridgeChecked = true;
+      if (this.activeEngineMode === 'upstream') return;
       if (status.engine_mode === 'dual_engine') {
         const parts: string[] = [];
         if (status.galfit_available) parts.push('GALFIT');
         if (status.statmorph_available) parts.push('statmorph');
         setDetectedOnlyBadge(pill, parts.join(', '));
       } else {
-        pill.textContent = 'Native Rust';
+        pill.textContent = 'Analytical Preview';
         pill.dataset.tooltip = status.install_hint;
       }
     } catch {
