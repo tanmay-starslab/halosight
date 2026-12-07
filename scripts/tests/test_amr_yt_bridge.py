@@ -326,7 +326,13 @@ class AmrCellsFromYtTest(unittest.TestCase):
         raw = buf_c.getvalue()
         flags_c = struct.unpack_from("<4sIQddddddII", raw)[10]
         self.assertTrue(flags_c & bridge.CGS1_FLAG_COSMOLOGY)
-        h0, om, ol = struct.unpack_from("<3d", raw, len(raw) - 24)
+        tail_after_cosmo = (
+            (24 if (flags_c & bridge.CGS1_FLAG_VSYS) else 0)
+            + (72 if (flags_c & bridge.CGS1_FLAG_FILE_BASIS) else 0)
+            + (24 if (flags_c & bridge.CGS1_FLAG_PERIODIC_ORIGIN) else 0)
+            + (8 if (flags_c & bridge.CGS1_FLAG_CROP_RADIUS) else 0)
+        )
+        h0, om, ol = struct.unpack_from("<3d", raw, len(raw) - tail_after_cosmo - 24)
         self.assertAlmostEqual(h0, 67.74, places=4)
         self.assertAlmostEqual(om, 0.3089, places=6)
         self.assertAlmostEqual(ol, 0.6911, places=6)
