@@ -6,7 +6,13 @@
 //!   fitting across `z = 0..15`, and returns `z_spec`, `p(z)`, Balmer decrement `E(B-V)`,
 //!   emission-line table, and canonical `run_msaexp.py` + BibTeX exports.
 
+use crate::backends_api::BackendExecutionMode;
+use crate::cosmo_igm_upstream::{
+    prefer_upstream_from_request, probe_managed_packages, run_managed_python_worker_value,
+};
+use crate::AppState;
 use axum::{
+    extract::State,
     http::StatusCode,
     response::{IntoResponse, Response},
     Json,
@@ -14,6 +20,7 @@ use axum::{
 use cgs_core::msaexp_toolkit::{
     detect_local_msaexp_bridge, parse_jwst_csv_spectrum, parse_jwst_fits_spectrum,
     run_msaexp_toolkit, try_msaexp_preset_request, MsaexpToolkitRequest, MsaexpToolkitResult,
+    NirspecGrating,
 };
 use cgs_core::voigt_fit::decode_base64;
 
@@ -62,8 +69,10 @@ fn resolve_msaexp_request(mut raw: serde_json::Value) -> Result<ParsedMsaexpUplo
             .remove("csv_text")
             .and_then(|v| v.as_str().map(|s| s.to_string()))
             .filter(|s| !s.trim().is_empty());
-        // Ignore optional display filename field
+        // Ignore optional display filename and upstream routing control fields
         map.remove("filename");
+        map.remove("prefer_upstream");
+        map.remove("engine_mode");
         let has_preset = map.contains_key("preset_id");
         (fits_b64, csv, has_preset)
     } else {
@@ -101,11 +110,132 @@ fn resolve_msaexp_request(mut raw: serde_json::Value) -> Result<ParsedMsaexpUplo
     })
 }
 
+fn msaexp_grating_worker_key(grating: NirspecGrating) -> &'static str {
+    match grating {
+        NirspecGrating::PrismClear => "prism",
+        NirspecGrating::G140mF100lp => "g140m",
+        NirspecGrating::G235mF170lp => "g235m",
+        NirspecGrating::G395mF290lp => "g395m",
+    }
+}
+
+fn build_msaexp_upstream_payload(
+    req: &MsaexpToolkitRequest,
+    payload: &MsaexpToolkitResult,
+) -> serde_json::Value {
+    let points: Vec<serde_json::Value> = payload
+        .spectrum
+        .iter()
+        .enumerate()
+        .map(|(i, pt)| {
+            serde_json::json!({
+                "label": format!("p{i}"),
+                "wave_um": pt.wave_um,
+                "flux_ujy": pt.flux_ujy,
+                "err_ujy": pt.err_ujy,
+            })
+        })
+        .collect();
+    serde_json::json!({
+        "engine": "msaexp",
+        "data_kind": "spectrum_1d",
+        "grating": msaexp_grating_worker_key(req.grating),
+        "priors": { "z": [req.z_min, req.z_max] },
+        "points": points,
+        "strict_upstream": true,
+    })
+}
+
+fn merge_msaexp_upstream_result(
+    payload: &mut MsaexpToolkitResult,
+    val: &serde_json::Value,
+) -> Option<serde_json::Value> {
+    let ver = val
+        .get("engine_version")
+        .or_else(|| val.get("version"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("installed");
+    let eng_used = format!("upstream_msaexp ({ver})");
+    payload.engine_used = eng_used.clone();
+
+    if let Some(z_best) = val
+        .get("best_fit")
+        .and_then(|bf| bf.get("z"))
+        .and_then(|v| v.as_f64())
+        .filter(|z| z.is_finite())
+    {
+        payload.z_spec = z_best;
+    }
+    if let Some(post) = val
+        .get("posterior_summary")
+        .and_then(|v| v.as_array())
+        .and_then(|arr| arr.first())
+    {
+        if let (Some(p16), Some(p84)) = (
+            post.get("p16").and_then(|v| v.as_f64()),
+            post.get("p84").and_then(|v| v.as_f64()),
+        ) {
+            let half_width = 0.5 * (p84 - p16).abs();
+            if half_width.is_finite() && half_width > 0.0 {
+                payload.z_err = half_width;
+            }
+        }
+    }
+    if let Some(chi2) = val.get("chi2").and_then(|v| v.as_f64()).filter(|v| v.is_finite()) {
+        payload.chi2_min = chi2;
+    }
+    if let Some(rchi2) = val
+        .get("reduced_chi2")
+        .and_then(|v| v.as_f64())
+        .filter(|v| v.is_finite())
+    {
+        payload.reduced_chi2 = rchi2;
+    }
+    if let Some(dof) = val.get("dof").and_then(|v| v.as_u64()) {
+        payload.dof = dof as usize;
+    }
+
+    let mut out_val = serde_json::to_value(&*payload).ok()?;
+    if let Some(obj) = out_val.as_object_mut() {
+        obj.insert("ok".to_string(), serde_json::json!(true));
+        obj.insert("engine_mode".to_string(), serde_json::json!("upstream"));
+        obj.insert("engine_used".to_string(), serde_json::json!(eng_used));
+        obj.insert("upstream_version".to_string(), serde_json::json!(ver));
+        if let Some(note) = val.get("provenance_note") {
+            obj.insert("provenance_note".to_string(), note.clone());
+        }
+        if let Some(eg) = val.get("env_group") {
+            obj.insert("env_group".to_string(), eg.clone());
+        }
+    }
+    Some(out_val)
+}
+
 /// `GET /api/toolkits/msaexp/status`
-pub async fn msaexp_status_handler() -> Response {
+pub async fn msaexp_status_handler(State(state): State<AppState>) -> Response {
+    let managed_probe = probe_managed_packages(&state, "msaexp", &["msaexp", "astropy"]).await;
     let res = tokio::task::spawn_blocking(detect_local_msaexp_bridge).await;
     match res {
-        Ok(status) => (StatusCode::OK, Json(status)).into_response(),
+        Ok(mut status) => {
+            if let Some(ver) = managed_probe
+                .packages
+                .get("msaexp")
+                .and_then(|v| v.as_deref())
+            {
+                status.python_bridge_available = true;
+                status.msaexp_version = Some(ver.to_string());
+            }
+            if status.astropy_version.is_none() {
+                if let Some(ver) = managed_probe
+                    .packages
+                    .get("astropy")
+                    .and_then(|v| v.as_deref())
+                {
+                    status.astropy_version = Some(ver.to_string());
+                }
+            }
+            (StatusCode::OK, Json(status)).into_response()
+        }
         Err(e) => (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({ "error": format!("msaexp bridge probe failed: {e}") })),
@@ -115,7 +245,12 @@ pub async fn msaexp_status_handler() -> Response {
 }
 
 /// `POST /api/toolkits/msaexp/run`
-pub async fn msaexp_run_handler(Json(raw): Json<serde_json::Value>) -> Response {
+pub async fn msaexp_run_handler(
+    State(state): State<AppState>,
+    Json(raw): Json<serde_json::Value>,
+) -> Response {
+    let backend_pref = state.backends.mode_for("msaexp");
+    let prefer_upstream = prefer_upstream_from_request(backend_pref, &raw);
     let parsed = match resolve_msaexp_request(raw) {
         Ok(parsed) => parsed,
         Err(msg) => {
@@ -126,6 +261,7 @@ pub async fn msaexp_run_handler(Json(raw): Json<serde_json::Value>) -> Response 
                 .into_response();
         }
     };
+    let req_for_upstream = parsed.req.clone();
     let res = tokio::task::spawn_blocking(move || -> Result<MsaexpToolkitResult, String> {
         let mut req = parsed.req;
         if let Some(ref b64) = parsed.fits_base64 {
@@ -144,18 +280,69 @@ pub async fn msaexp_run_handler(Json(raw): Json<serde_json::Value>) -> Response 
     })
     .await;
 
-    match res {
-        Ok(Ok(payload)) => (StatusCode::OK, Json(payload)).into_response(),
-        Ok(Err(msg)) => (
-            StatusCode::BAD_REQUEST,
-            Json(serde_json::json!({ "error": msg })),
+    let mut payload = match res {
+        Ok(Ok(payload)) => payload,
+        Ok(Err(msg)) => {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": msg })),
+            )
+                .into_response();
+        }
+        Err(e) => {
+            return (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(serde_json::json!({ "error": format!("msaexp worker failed: {e}") })),
+            )
+                .into_response();
+        }
+    };
+
+    if prefer_upstream {
+        let up_req = build_msaexp_upstream_payload(&req_for_upstream, &payload);
+        let (status, val) = run_managed_python_worker_value(
+            &state,
+            "msaexp",
+            "upstream_sed_worker.py",
+            &["--mode", "run"],
+            up_req,
         )
-            .into_response(),
-        Err(e) => (
-            StatusCode::INTERNAL_SERVER_ERROR,
-            Json(serde_json::json!({ "error": format!("msaexp worker failed: {e}") })),
-        )
-            .into_response(),
+        .await;
+        if status == StatusCode::OK
+            && val.get("engine_mode").and_then(|v| v.as_str()) == Some("upstream")
+        {
+            if let Some(out_val) = merge_msaexp_upstream_result(&mut payload, &val) {
+                return (StatusCode::OK, Json(out_val)).into_response();
+            }
+        } else if backend_pref == BackendExecutionMode::Upstream {
+            let err_msg = val
+                .get("fallback_reason")
+                .or_else(|| val.get("error"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("Backend execution mode for msaexp is set to 'upstream', but upstream msaexp is not installed or could not fit this spectrum.");
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({ "error": err_msg })),
+            )
+                .into_response();
+        }
+    }
+
+    match serde_json::to_value(&payload) {
+        Ok(mut out_val) => {
+            if let Some(obj) = out_val.as_object_mut() {
+                obj.insert(
+                    "engine_mode".to_string(),
+                    serde_json::json!("analytical_preview"),
+                );
+                obj.insert(
+                    "engine_label".to_string(),
+                    serde_json::json!("Analytical Preview"),
+                );
+            }
+            (StatusCode::OK, Json(out_val)).into_response()
+        }
+        Err(_) => (StatusCode::OK, Json(payload)).into_response(),
     }
 }
 
@@ -312,6 +499,78 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("msaexp"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn api_toolkits_msaexp_upstream_routing_and_honest_provenance() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cgs-msaexp-upstream-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let _ = std::fs::create_dir_all(&tmp);
+        let state = AppState::new(tmp.clone(), tmp.join("ui"));
+        let app = build_router(state);
+
+        // 1. Default run reports explicit analytical_preview mode
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/toolkits/msaexp/run")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({ "preset_id": "ceers_z2_balmer" }).to_string(),
+            ))
+            .unwrap();
+        let resp = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let val: serde_json::Value =
+            serde_json::from_slice(&resp.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(val["engine_mode"], "analytical_preview");
+        assert_eq!(val["engine_label"], "Analytical Preview");
+
+        // 2. prefer_upstream=true in Auto mode succeeds cleanly (upstream if installed, else analytical_preview)
+        let req_pref = Request::builder()
+            .method("POST")
+            .uri("/api/toolkits/msaexp/run")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({ "preset_id": "ceers_z2_balmer", "prefer_upstream": true })
+                    .to_string(),
+            ))
+            .unwrap();
+        let resp_pref = app.clone().oneshot(req_pref).await.unwrap();
+        assert_eq!(resp_pref.status(), StatusCode::OK);
+        let val_pref: serde_json::Value =
+            serde_json::from_slice(&resp_pref.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert!(matches!(
+            val_pref["engine_mode"].as_str(),
+            Some("upstream" | "analytical_preview")
+        ));
+
+        // 3. engine_mode="upstream" in Auto mode is accepted and returns valid provenance
+        let req_eng = Request::builder()
+            .method("POST")
+            .uri("/api/toolkits/msaexp/run")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                serde_json::json!({ "preset_id": "ceers_z2_balmer", "engine_mode": "upstream" })
+                    .to_string(),
+            ))
+            .unwrap();
+        let resp_eng = app.oneshot(req_eng).await.unwrap();
+        assert_eq!(resp_eng.status(), StatusCode::OK);
+        let val_eng: serde_json::Value =
+            serde_json::from_slice(&resp_eng.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert!(matches!(
+            val_eng["engine_mode"].as_str(),
+            Some("upstream" | "analytical_preview")
+        ));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
