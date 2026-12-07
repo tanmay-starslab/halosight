@@ -155,3 +155,73 @@ def test_gather_and_resume_reject_shards_run_without_trim(tmp_path, monkeypatch)
     assert str(np.load(old)["trim"]) == g.TRIM
     g.cmd_run(argparse.Namespace(out=str(tmp_path), shard=0, nshards=1, ids=[0]))
     assert calls == [0]  # a tagged shard resumes
+
+
+def test_fg20_photoion_params_and_shielding_modes(monkeypatch):
+    import pytest
+
+    # Synthetic power-law SED J_nu = 1e-21 * (nu/nu_HI)^(-1) over 1..10 Ryd (dense grid for trapz).
+    freq = np.geomspace(0.5, 10.0, 2000)
+    jnu_col = np.where(freq >= 1.0, freq ** (-1.0), 1.0)
+    monkeypatch.setitem(g._FG20_CACHE, "tab", (np.array([0.0]), freq, jnu_col[:, None]))
+
+    gamma, sigma_bar = g.fg20_photoion_params(0.0)
+    # Analytical photon flux for J_nu = 1e-21 * f^-1 on [1, 10] Ryd:
+    # int_1^10 (4*pi*1e-21 / h) * f^-1 d(ln f) = (4*pi*1e-21 / h) * (1 - 1/10)
+    expected_flux = (4.0 * np.pi * 1e-21 / g.H_PLANCK_ERG_S) * 0.9
+    assert abs((gamma / sigma_bar) / expected_flux - 1.0) < 1e-3
+    sig_lo = g.hi_cross_section(np.array([13.6 * 10.0]))[0]
+    sig_hi = g.hi_cross_section(np.array([13.6]))[0]
+    assert sig_lo < sigma_bar < sig_hi
+
+    atten = g.rahmati13_atten(np.array([-8.0, 2.0]), 4.0, 0.0, shielding="fg20-derived")
+    assert abs(atten[0] - 1.0) < 1e-3
+    assert atten[1] < 1e-3
+
+    with pytest.raises(ValueError, match="unknown shielding mode"):
+        g.rahmati13_atten(np.array([-3.0]), 4.0, 0.0, shielding="invalid-mode")
+
+    deck_fg09 = g.make_deck(0.0, -1.0, 0.2, 4.0, shielding="temet-fg09")
+    deck_fg20 = g.make_deck(0.0, -1.0, 0.2, 4.0, shielding="fg20-derived")
+    assert "np." not in deck_fg20 and "float64" not in deck_fg20
+    assert g.TRIM in deck_fg20.splitlines()
+    assert deck_fg20 != deck_fg09  # self-shielding differs at log nH = -1.0
+
+
+def test_gather_resume_and_pack_track_shielding_mode(tmp_path, monkeypatch):
+    import argparse
+    import json
+
+    import h5py
+    import pytest
+
+    shard = tmp_path / "shard_0000.npz"
+    np.savez_compressed(
+        shard, ids=np.array([0]), ions=np.zeros((1, len(g.ELEMENTS), g.MAX_STAGES), np.float32),
+        em=np.zeros((1, len(g.EMISSION_LABELS))), cpu=np.zeros(1, np.float32),
+        trim=np.array(g.TRIM), shielding=np.array("temet-fg09"),
+    )
+    with pytest.raises(SystemExit, match="shielding="):
+        g.cmd_gather(
+            argparse.Namespace(
+                out=str(tmp_path), h5=str(tmp_path / "x.h5"), allow_missing=True, shielding="fg20-derived"
+            )
+        )
+
+    calls = []
+    fake = (np.zeros((len(g.ELEMENTS), g.MAX_STAGES)), np.zeros(len(g.EMISSION_LABELS)), 1.0)
+    monkeypatch.setattr(g, "run_model", lambda mid, wd, shielding=g.DEFAULT_SHIELDING: calls.append((mid, shielding)) or fake)
+    g.cmd_run(argparse.Namespace(out=str(tmp_path), shard=0, nshards=1, ids=[0], shielding="fg20-derived"))
+    assert calls == [(0, "fg20-derived")]
+    assert str(np.load(shard)["shielding"]) == "fg20-derived"
+
+    h5 = tmp_path / "grid.hdf5"
+    with h5py.File(h5, "w") as f:
+        for el, nst in g.ELEMENTS.items():
+            f.create_dataset(el, data=np.full((nst, 1, 1, 1, 2), -3.0, dtype=np.float32))
+        f.attrs["cloudy_trim"] = g.TRIM
+        f.attrs["self_shielding"] = "fg20-derived"
+    g.cmd_pack(argparse.Namespace(h5=str(h5), dest=str(tmp_path)))
+    meta = json.loads((tmp_path / "cloudy_ions_c23_fg20_meta.json").read_text())
+    assert meta["provenance"]["self_shielding"] == "fg20-derived"
+    assert "FG20-derived" in meta["source"]

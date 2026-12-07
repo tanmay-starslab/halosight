@@ -21,11 +21,18 @@ is at q = 0 (O VIII 708, Ne VIII 462, O VI 6) are trim edges, not physics.
   -6.90 and -10.78. Treat q = 0 in high ions as "below about 1e-6 to 1e-7 or trimmed", not as
   "below 1e-12", until the table is regenerated with this deck;
 * UVB attenuated above 1 Ryd by the Rahmati et al. (2013, MNRAS 430, 2427,
-  doi:10.1093/mnras/stt066) self-shielding fit with the fixed FG09 coefficients used by temet
-  ``hydrogen.uvbPhotoionAtten`` (frequency dependence through the Verner et al. 1996 H I
-  cross-section). Checked against temet ``cosmo/hydrogen.py`` at the pinned commit, which keeps
-  the FG09 Gamma_UVB and gray opacity for any UVB and says so in its docstring; the FG20 deck
-  inherits that choice;
+  doi:10.1093/mnras/stt066) self-shielding fit (frequency dependence through the Verner et al.
+  1996 H I cross-section). Two coefficient modes are supported via ``--shielding``:
+  - ``temet-fg09`` (default, used for the currently shipped table): fixed FG09 Gamma_UVB and
+    gray opacity from temet ``cosmo/hydrogen.py`` (``uvbPhotoionAtten`` at the pinned commit),
+    which keeps FG09 coefficients for any UVB. Relative to FG20-derived coefficients, this
+    offsets ``n_H,ssh`` by +0.06 dex at z = 0 and -0.20 to -0.07 dex at z = 0.5-3.
+  - ``fg20-derived`` (opt-in): integrates Gamma_HI(z) and gray cross-section sigma_bar_HI(z)
+    directly from ``fg20_spec_nu.dat`` using Verner et al. (1996) sigma_HI(nu).
+* Redshift-grid interpolation error: linear interpolation of the 4D LUT between the 5 redshift
+  nodes ``[0, 0.5, 1, 2, 3]`` underestimates ``log10 Gamma_HI^FG20(z)`` by up to 0.080 dex
+  (at z = 1.46; up to 0.056 dex at z = 0.22, 0.039 dex at z = 0.74, and 0.012 dex at z = 2.44)
+  because ``log10 Gamma_HI^FG20(z)`` is concave between nodes;
 * ``save last ionization means`` and ``save last lines, emissivity`` (4 pi j, erg s^-1 cm^-3).
   The HDF5 keeps both; ``pack`` embeds only the 16-ion fractions (``cloudy_ions_16_c23_fg20.bin``).
 
@@ -103,6 +110,9 @@ EMISSION_LABELS = [
 
 LOGF_MIN, LOGF_MAX = -12.0, 0.0
 HIGH_FREQ_JNU = -35.0
+H_PLANCK_ERG_S = 6.62607015e-27
+SHIELDING_MODES = ("temet-fg09", "fg20-derived")
+DEFAULT_SHIELDING = "temet-fg09"
 # Keep every ion stage down to 1e-20, well below the LUT floor (see module docstring).
 TRIM = "set trim -20"
 # Recorded in the meta JSON when the HDF5 predates the TRIM line (no 'cloudy_trim' attribute).
@@ -152,13 +162,46 @@ def hi_cross_section(e_ev: np.ndarray) -> np.ndarray:
     return np.where(e_ev >= nuthr, sigma0 * ff, 0.0)
 
 
-def rahmati13_atten(log_nh: np.ndarray, log_t: float, redshift: float) -> np.ndarray:
-    """Rahmati+13 Gamma/Gamma_UVB with fixed FG09 coefficients (temet uvbPhotoionAtten)."""
-    zz = [0, 1, 2, 3, 4, 5, 6, 7, 8, 22]
-    gray = [2.59e-18, 2.37e-18, 2.27e-18, 2.15e-18, 2.02e-18, 1.94e-18, 1.82e-18, 1.71e-18, 1.60e-18, 2.8e-20]
-    gam = [3.99e-14, 3.03e-13, 6e-13, 5.53e-13, 4.31e-13, 3.52e-13, 2.678e-13, 1.81e-13, 9.43e-14, 1e-20]
-    g_z = float(np.interp(redshift, zz, gam))
-    s_z = float(np.interp(redshift, zz, gray))
+def _trapz(y: np.ndarray, x: np.ndarray) -> float:
+    fn = getattr(np, "trapezoid", None) or np.trapz
+    return float(fn(y, x))
+
+
+def fg20_photoion_params(redshift: float) -> tuple[float, float]:
+    """Derive (Gamma_HI [s^-1], sigma_bar_HI [cm^2]) at ``redshift`` from ``fg20_spec_nu.dat``.
+
+    Integrates over nu >= 1 Ryd using ``hi_cross_section`` (Verner et al. 1996) and
+    ``dnu / nu = d(ln nu)``.
+    """
+    load_fg20(redshift)
+    zs, freq, jnu = _FG20_CACHE["tab"]
+    iz = int(np.argmin(np.abs(zs - redshift)))
+    mask = freq >= 1.0
+    f_m = freq[mask].astype(np.float64)
+    j_cgs = np.maximum(jnu[mask, iz].astype(np.float64), 0.0) * 1e-21
+    sig_m = hi_cross_section(13.6 * f_m)
+    ln_f = np.log(f_m)
+    flux_per_ln_nu = 4.0 * np.pi * (j_cgs / H_PLANCK_ERG_S)
+    gamma = _trapz(flux_per_ln_nu * sig_m, ln_f)
+    photon_flux = _trapz(flux_per_ln_nu, ln_f)
+    sigma_bar = gamma / photon_flux if photon_flux > 0.0 else 0.0
+    return gamma, sigma_bar
+
+
+def rahmati13_atten(
+    log_nh: np.ndarray, log_t: float, redshift: float, shielding: str = DEFAULT_SHIELDING
+) -> np.ndarray:
+    """Rahmati+13 Gamma/Gamma_UVB with ``temet-fg09`` (default) or ``fg20-derived`` coefficients."""
+    if shielding == "temet-fg09":
+        zz = [0, 1, 2, 3, 4, 5, 6, 7, 8, 22]
+        gray = [2.59e-18, 2.37e-18, 2.27e-18, 2.15e-18, 2.02e-18, 1.94e-18, 1.82e-18, 1.71e-18, 1.60e-18, 2.8e-20]
+        gam = [3.99e-14, 3.03e-13, 6e-13, 5.53e-13, 4.31e-13, 3.52e-13, 2.678e-13, 1.81e-13, 9.43e-14, 1e-20]
+        g_z = float(np.interp(redshift, zz, gam))
+        s_z = float(np.interp(redshift, zz, gray))
+    elif shielding == "fg20-derived":
+        g_z, s_z = fg20_photoion_params(redshift)
+    else:
+        raise ValueError(f"unknown shielding mode {shielding!r}; expected one of {SHIELDING_MODES}")
     f_bar = 0.167
     n_ssh = (
         6.73e-3 * (s_z / 2.49e-18) ** (-2.0 / 3.0) * (10.0**log_t / 1e4) ** 0.17
@@ -168,12 +211,14 @@ def rahmati13_atten(log_nh: np.ndarray, log_t: float, redshift: float) -> np.nda
     return 0.98 * (1.0 + r**1.64) ** (-2.28) + 0.02 * (1.0 + r) ** (-0.84)
 
 
-def uvb_lines(redshift: float, log_nh: float, log_t: float) -> list[str]:
+def uvb_lines(
+    redshift: float, log_nh: float, log_t: float, shielding: str = DEFAULT_SHIELDING
+) -> list[str]:
     freq, jnu = load_fg20(redshift)
     cs = hi_cross_section(13.6 * freq) / hi_cross_section(np.array([13.6]))[0]
     ind = cs > 0
     jnu = jnu.copy()
-    jnu[ind] += np.log10(rahmati13_atten(log_nh + np.log10(cs[ind]), log_t, redshift))
+    jnu[ind] += np.log10(rahmati13_atten(log_nh + np.log10(cs[ind]), log_t, redshift, shielding=shielding))
     # Python floats: under numpy >= 2, repr(np.float64) is "np.float64(...)", which CLOUDY rejects.
     freq, jnu = freq.tolist(), jnu.tolist()
     out = [f"interpolate (0.0 , {HIGH_FREQ_JNU})", f"continue ({freq[0] * 0.99999!r} , {HIGH_FREQ_JNU})"]
@@ -184,9 +229,11 @@ def uvb_lines(redshift: float, log_nh: float, log_t: float) -> list[str]:
     return out
 
 
-def make_deck(redshift: float, log_nh: float, metal: float, log_t: float) -> str:
+def make_deck(
+    redshift: float, log_nh: float, metal: float, log_t: float, shielding: str = DEFAULT_SHIELDING
+) -> str:
     lines = ["no induced processes", "abundances GASS10", "iterate to convergence", "stop zone 1", "set dr 0", TRIM]
-    lines += uvb_lines(redshift, log_nh, log_t)
+    lines += uvb_lines(redshift, log_nh, log_t, shielding=shielding)
     lines += [f"hden {log_nh} log", f"metals {metal} log", f"constant temperature {log_t} log"]
     lines.append('save last ionization means "ion.txt"')
     lines.append('save last lines, emissivity, "em.txt"')
@@ -232,11 +279,11 @@ def parse_emissivity(text: str) -> np.ndarray:
     return out
 
 
-def run_model(mid: int, workdir: Path) -> tuple[np.ndarray, np.ndarray, float]:
+def run_model(mid: int, workdir: Path, shielding: str = DEFAULT_SHIELDING) -> tuple[np.ndarray, np.ndarray, float]:
     z, nh, metal, t = model_params(mid)
     d = workdir / f"m{mid}"
     d.mkdir(parents=True, exist_ok=True)
-    (d / "m.in").write_text(make_deck(z, nh, metal, t))
+    (d / "m.in").write_text(make_deck(z, nh, metal, t, shielding=shielding))
     t0 = time.time()
     rc = subprocess.run([str(CLOUDY_EXE), "-r", "m"], cwd=d, capture_output=True, timeout=1800)
     dt = time.time() - t0
@@ -254,12 +301,16 @@ def run_model(mid: int, workdir: Path) -> tuple[np.ndarray, np.ndarray, float]:
 def cmd_run(a: argparse.Namespace) -> None:
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
+    shielding = getattr(a, "shielding", DEFAULT_SHIELDING)
     ids = np.arange(a.shard, N_MODELS, a.nshards) if a.ids is None else np.array(a.ids)
     path = out / f"shard_{a.shard:04d}.npz"
     done: dict[int, tuple] = {}
     prev = np.load(path) if path.exists() else None
     if prev is not None and str(prev.get("trim", "")) != TRIM:
         print(f"shard {a.shard}: discarding models run without {TRIM!r}", flush=True)
+        prev = None
+    if prev is not None and str(prev.get("shielding", DEFAULT_SHIELDING)) != shielding:
+        print(f"shard {a.shard}: discarding models run with different shielding mode", flush=True)
         prev = None
     if prev is not None:
         for i, m in enumerate(prev["ids"]):
@@ -274,6 +325,7 @@ def cmd_run(a: argparse.Namespace) -> None:
             ions=np.array([done[k][0] for k in ks], dtype=np.float32).reshape(len(ks), len(ELEMENTS), MAX_STAGES),
             em=np.array([done[k][1] for k in ks], dtype=np.float64).reshape(len(ks), len(EMISSION_LABELS)),
             cpu=np.array([done[k][2] for k in ks], dtype=np.float32), trim=np.array(TRIM),
+            shielding=np.array(shielding),
         )
         os.replace(str(path) + ".tmp.npz", path)
 
@@ -282,7 +334,10 @@ def cmd_run(a: argparse.Namespace) -> None:
             if int(mid) in done:
                 continue
             try:
-                done[int(mid)] = run_model(int(mid), tmp)
+                if shielding == DEFAULT_SHIELDING:
+                    done[int(mid)] = run_model(int(mid), tmp)
+                else:
+                    done[int(mid)] = run_model(int(mid), tmp, shielding=shielding)
             except Exception as exc:  # noqa: BLE001 - record and continue, re-run later
                 failures.append(int(mid))
                 print(f"FAIL {exc}", file=sys.stderr, flush=True)
@@ -299,6 +354,7 @@ def cmd_run(a: argparse.Namespace) -> None:
 def cmd_gather(a: argparse.Namespace) -> None:
     import h5py
 
+    shielding = getattr(a, "shielding", DEFAULT_SHIELDING)
     ions = np.full((N_MODELS, len(ELEMENTS), MAX_STAGES), np.nan, dtype=np.float32)
     em = np.full((N_MODELS, len(EMISSION_LABELS)), np.nan, dtype=np.float64)
     cpu = np.zeros(N_MODELS, dtype=np.float32)
@@ -306,6 +362,9 @@ def cmd_gather(a: argparse.Namespace) -> None:
         d = np.load(p)
         if str(d.get("trim", "")) != TRIM:
             sys.exit(f"{p.name} was run without {TRIM!r}; re-run that shard")
+        shard_shielding = str(d.get("shielding", DEFAULT_SHIELDING))
+        if shard_shielding != shielding:
+            sys.exit(f"{p.name} used shielding={shard_shielding!r}, expected {shielding!r}; re-run that shard")
         ions[d["ids"]] = d["ions"]
         em[d["ids"]] = d["em"]
         cpu[d["ids"]] = d["cpu"]
@@ -334,6 +393,7 @@ def cmd_gather(a: argparse.Namespace) -> None:
         f.attrs["uvb_sha256"] = FG20_SHA256
         f.attrs["deck_reference"] = f"temet cosmo/cloudyGrid.py @ {TEMET_COMMIT}"
         f.attrs["cloudy_trim"] = TRIM
+        f.attrs["self_shielding"] = shielding
         f.attrs["cpu_hours"] = float(cpu.sum() / 3600)
     print(f"wrote {a.h5}")
 
@@ -363,10 +423,16 @@ def cmd_pack(a: argparse.Namespace) -> None:
         cpu_h = float(f.attrs.get("cpu_hours", 0.0))
         exe_sha = str(f.attrs.get("cloudy_exe_sha256", ""))
         trim = str(f.attrs.get("cloudy_trim", TRIM_DEFAULT_NOTE))
+        shielding = str(f.attrs.get("self_shielding", DEFAULT_SHIELDING))
     ion_bytes = ion_lut.tobytes()
     (dest / "cloudy_ions_16_c23_fg20.bin").write_bytes(ion_bytes)
+    shielding_label = (
+        "Rahmati+13 self-shielding (FG20-derived Gamma_HI and sigma_bar_HI)"
+        if shielding == "fg20-derived"
+        else "temet hydrogen.uvbPhotoionAtten self-shielding"
+    )
     meta = {
-        "source": "CLOUDY c23.01 (FG20 UVB, GASS10 solar abundances, temet hydrogen.uvbPhotoionAtten self-shielding)",
+        "source": f"CLOUDY c23.01 (FG20 UVB, GASS10 solar abundances, {shielding_label})",
         "units": "log10(ion_fraction)",
         "encoding": "u8, q = round(255 * (log10 f - logf_min) / (logf_max - logf_min)), q = 0 at or below the floor",
         "logf_min": LOGF_MIN, "logf_max": LOGF_MAX, "shape": list(ion_lut.shape),
@@ -381,6 +447,7 @@ def cmd_pack(a: argparse.Namespace) -> None:
             "uvb_file": "fg20_spec_nu.dat (Faucher-Giguere 2020, MNRAS 493, 1614)", "uvb_sha256": FG20_SHA256,
             "deck_reference": f"temet cosmo/cloudyGrid.py @ {TEMET_COMMIT}", "model_wall_hours": round(cpu_h, 2),
             "cloudy_trim": trim,
+            "self_shielding": shielding,
             "generator": "scripts/cloudy_c23_fg20_grid.py",
         },
     }
@@ -396,21 +463,24 @@ def main() -> None:
     d.add_argument("--lognh", type=float, default=-3.0)
     d.add_argument("--logz", type=float, default=0.0)
     d.add_argument("--logt", type=float, default=5.5)
+    d.add_argument("--shielding", choices=SHIELDING_MODES, default=DEFAULT_SHIELDING)
     r = sub.add_parser("run")
     r.add_argument("--shard", type=int, default=0)
     r.add_argument("--nshards", type=int, default=1)
     r.add_argument("--ids", type=int, nargs="*")
     r.add_argument("--out", required=True)
+    r.add_argument("--shielding", choices=SHIELDING_MODES, default=DEFAULT_SHIELDING)
     g = sub.add_parser("gather")
     g.add_argument("--out", required=True)
     g.add_argument("--h5", required=True)
     g.add_argument("--allow-missing", action="store_true")
+    g.add_argument("--shielding", choices=SHIELDING_MODES, default=DEFAULT_SHIELDING)
     p = sub.add_parser("pack")
     p.add_argument("--h5", required=True)
     p.add_argument("--dest", required=True)
     a = ap.parse_args()
     if a.cmd == "deck":
-        sys.stdout.write(make_deck(a.z, a.lognh, a.logz, a.logt))
+        sys.stdout.write(make_deck(a.z, a.lognh, a.logz, a.logt, shielding=a.shielding))
     elif a.cmd == "run":
         cmd_run(a)
     elif a.cmd == "gather":
