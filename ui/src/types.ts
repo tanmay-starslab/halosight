@@ -401,7 +401,8 @@ export type SightlineAnomalyKind =
   | 'MultiphaseKinematicOffset'
   | 'HighVelocityCloud'
   | 'VoigtPoorFit'
-  | 'LutBoundaryClamped';
+  | 'LutBoundaryClamped'
+  | 'NonFiniteIonDensity';
 
 export interface SightlineAnomalyFlag {
   kind: SightlineAnomalyKind;

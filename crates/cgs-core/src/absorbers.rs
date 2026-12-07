@@ -27,7 +27,15 @@
 //!   are re-joined whatever their velocities;
 //! - cells with zero path length (dl = 0) separate nothing: segments on either side of
 //!   them touch, as the gas they hold is adjacent in space. In SALSA such a cell ends an
-//!   interval whenever its density is below the cut.
+//!   interval whenever its density is below the cut;
+//! - cells with non-finite (`NaN`/`Inf`) ion density, path length, or column product are
+//!   masked with zero column and counted in [`SpiceExtractReport::non_finite_cells_skipped`].
+//!   By default ([`NonFiniteCellPolicy::Bridge`]) they are bridged like zero-path cells so
+//!   a single corrupt cell does not spuriously split a physical cloud (velocity separation
+//!   still applies, and affected absorber columns are lower bounds). Set
+//!   [`NonFiniteCellPolicy::Split`] to keep the split while still reporting the skipped count.
+//!   In SALSA, `NaN < cutoff` is False so a NaN cell stays inside the interval, poisons
+//!   `np.sum(dl * n)` to NaN, and silently drops the entire absorber.
 //!
 //! SALSA's own keyword names `velocity_res` and `absorber_min` are accepted as aliases.
 
@@ -57,6 +65,41 @@ pub struct SpiceConfig {
     /// or a map from ion name to value. Ions left out, or `None`, use [`default_log_n_min`].
     #[serde(alias = "absorber_min")]
     pub log_n_min: Option<LogNMin>,
+    /// How to handle cells with non-finite (`NaN`/`Inf`) ion density, path length, or column
+    /// product. Defaults to [`NonFiniteCellPolicy::Bridge`] (mask with zero column, bridge across
+    /// the bad cell without splitting, and increment `non_finite_cells_skipped`).
+    #[serde(default, skip_serializing_if = "NonFiniteCellPolicy::is_default")]
+    pub non_finite_cells: NonFiniteCellPolicy,
+}
+
+/// Policy for ray cells with non-finite (`NaN`/`Inf`) ion density, path length, or column product.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NonFiniteCellPolicy {
+    /// Mask with zero column and bridge across the bad cell so a single corrupt cell does not
+    /// spuriously split a physical cloud (velocity test still applies; affected absorber columns
+    /// are lower bounds and `non_finite_cells_skipped` is incremented).
+    #[default]
+    Bridge,
+    /// Mask with zero column and do not bridge across the bad cell (preserves the split while
+    /// still reporting `non_finite_cells_skipped`).
+    Split,
+}
+
+impl NonFiniteCellPolicy {
+    fn is_default(&self) -> bool {
+        *self == Self::Bridge
+    }
+}
+
+/// Result of SPICE absorber extraction together with numerical-data provenance.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct SpiceExtractReport {
+    /// Extracted absorbers meeting `log_n_min`.
+    pub absorbers: Vec<Absorber>,
+    /// Number of cell-ion samples skipped due to non-finite (`NaN`/`Inf`) ion density,
+    /// path length, or column product.
+    pub non_finite_cells_skipped: usize,
 }
 
 /// `log_n_min` as sent in a request: `13.0` or `{"SiIII": 12.2, "OVI": 13.5}`.
@@ -73,6 +116,7 @@ impl Default for SpiceConfig {
             frac: 0.8,
             velocity_res_kms: 10.0,
             log_n_min: None,
+            non_finite_cells: NonFiniteCellPolicy::Bridge,
         }
     }
 }
@@ -177,17 +221,27 @@ fn cell_columns(samples: &[RayCellSample], k: usize) -> Vec<f64> {
     cell_columns_and_densities(samples, k).0
 }
 
-fn cell_columns_and_densities(samples: &[RayCellSample], k: usize) -> (Vec<f64>, Vec<f64>) {
+fn cell_columns_and_densities(
+    samples: &[RayCellSample],
+    k: usize,
+) -> (Vec<f64>, Vec<f64>, Vec<bool>, usize) {
     let n = samples.len();
     let mut col = Vec::with_capacity(n);
     let mut dens = Vec::with_capacity(n);
+    let mut non_finite = Vec::with_capacity(n);
+    let mut non_finite_count = 0usize;
     for s in samples {
         let d = s.ion_densities[k];
         let c = d * s.dl_kpc * KPC_TO_CM;
-        col.push(if c.is_finite() && c > 0.0 { c } else { 0.0 });
+        let is_nf = !d.is_finite() || !s.dl_kpc.is_finite() || !c.is_finite();
+        if is_nf {
+            non_finite_count += 1;
+        }
+        non_finite.push(is_nf);
+        col.push(if !is_nf && c > 0.0 { c } else { 0.0 });
         dens.push(d);
     }
-    (col, dens)
+    (col, dens, non_finite, non_finite_count)
 }
 
 /// One segment along the ray: (start, end, N, sum of N v over finite-v cells, N of finite-v cells).
@@ -216,8 +270,9 @@ fn mean_v(s: &Segment) -> Option<f64> {
 /// pass's pieces) are disjoint and sorted. Walk them in ray order and join each segment
 /// to the touching one before it unless their own mean velocities differ by more than
 /// `dv`. Earlier absorbers are compared as whole segments, as in SALSA. Two segments
-/// touch when every cell between them has zero path length (`zero_path`).
-fn combine(old: &[Segment], new: &[Segment], dv: f64, zero_path: &[bool]) -> Vec<Segment> {
+/// touch when every cell between them is marked `bridgeable` (zero path length, or
+/// non-finite under [`NonFiniteCellPolicy::Bridge`]).
+fn combine(old: &[Segment], new: &[Segment], dv: f64, bridgeable: &[bool]) -> Vec<Segment> {
     let mut out: Vec<Segment> = Vec::with_capacity(old.len() + new.len());
     let (mut i, mut j) = (0, 0);
     let mut prev: Option<Segment> = None;
@@ -230,10 +285,12 @@ fn combine(old: &[Segment], new: &[Segment], dv: f64, zero_path: &[bool]) -> Vec
             new[j - 1]
         };
         let join = match (out.last(), prev) {
-            (Some(last), Some(p)) if zero_path[last.1..s.0].iter().all(|&z| z) => match (mean_v(&p), mean_v(&s)) {
-                (Some(va), Some(vb)) => (va - vb).abs() <= dv,
-                _ => true,
-            },
+            (Some(last), Some(p)) if bridgeable[last.1..s.0].iter().all(|&b| b) => {
+                match (mean_v(&p), mean_v(&s)) {
+                    (Some(va), Some(vb)) => (va - vb).abs() <= dv,
+                    _ => true,
+                }
+            }
             _ => false,
         };
         match out.last_mut() {
@@ -295,18 +352,28 @@ fn summarize(samples: &[RayCellSample], col: &[f64], ion: IonId, seg: &Segment) 
     }
 }
 
-/// Extract SPICE absorbers of one ion from ordered ray samples.
-pub fn spice_extract(samples: &[RayCellSample], ion: IonId, cfg: &SpiceConfig) -> Vec<Absorber> {
+/// Extract SPICE absorbers of one ion from ordered ray samples, returning both the
+/// absorber catalog and the count of non-finite (`NaN`/`Inf`) cells skipped.
+pub fn spice_extract_with_report(
+    samples: &[RayCellSample],
+    ion: IonId,
+    cfg: &SpiceConfig,
+) -> SpiceExtractReport {
     let n = samples.len();
     if n == 0 {
-        return Vec::new();
+        return SpiceExtractReport::default();
     }
     let k = ion.index();
-    let (col, dens) = cell_columns_and_densities(samples, k);
+    let (col, dens, non_finite, non_finite_cells_skipped) = cell_columns_and_densities(samples, k);
     let n_min = 10f64.powf(cfg.log_n_min_for(ion));
 
     let mut masked: Vec<bool> = col.iter().map(|&c| c <= 0.0).collect();
-    let zero_path: Vec<bool> = samples.iter().map(|s| s.dl_kpc == 0.0).collect();
+    let bridge_non_finite = cfg.non_finite_cells == NonFiniteCellPolicy::Bridge;
+    let bridgeable: Vec<bool> = samples
+        .iter()
+        .zip(&non_finite)
+        .map(|(s, &nf)| s.dl_kpc == 0.0 || (bridge_non_finite && nf))
+        .collect();
     let mut absorbers: Vec<Segment> = Vec::new();
     // Sort once, densest first; `retain` keeps the order, so each pass is O(n).
     let mut free: Vec<usize> = (0..n).filter(|&i| !masked[i]).collect();
@@ -359,14 +426,47 @@ pub fn spice_extract(samples: &[RayCellSample], ion: IonId, cfg: &SpiceConfig) -
         for &(a, b, ..) in &new {
             masked[a..b].fill(true);
         }
-        absorbers = combine(&absorbers, &new, cfg.velocity_res_kms, &zero_path);
+        absorbers = combine(&absorbers, &new, cfg.velocity_res_kms, &bridgeable);
     }
 
-    absorbers
+    let absorbers = absorbers
         .iter()
         .filter(|m| m.2 >= n_min)
         .map(|m| summarize(samples, &col, ion, m))
-        .collect()
+        .collect();
+    SpiceExtractReport {
+        absorbers,
+        non_finite_cells_skipped,
+    }
+}
+
+/// Extract SPICE absorbers of one ion from ordered ray samples.
+pub fn spice_extract(samples: &[RayCellSample], ion: IonId, cfg: &SpiceConfig) -> Vec<Absorber> {
+    spice_extract_with_report(samples, ion, cfg).absorbers
+}
+
+/// Extract absorbers for several ions in parallel, in the order of `ions`, along with the
+/// total number of non-finite cell-ion samples skipped.
+pub fn spice_extract_ions_with_report(
+    samples: &[RayCellSample],
+    ions: &[IonId],
+    cfg: &SpiceConfig,
+) -> SpiceExtractReport {
+    let reports: Vec<SpiceExtractReport> = ions
+        .par_iter()
+        .map(|&ion| spice_extract_with_report(samples, ion, cfg))
+        .collect();
+    let total_abs: usize = reports.iter().map(|r| r.absorbers.len()).sum();
+    let mut absorbers = Vec::with_capacity(total_abs);
+    let mut non_finite_cells_skipped = 0usize;
+    for r in reports {
+        non_finite_cells_skipped += r.non_finite_cells_skipped;
+        absorbers.extend(r.absorbers);
+    }
+    SpiceExtractReport {
+        absorbers,
+        non_finite_cells_skipped,
+    }
 }
 
 /// Extract absorbers for several ions in parallel, in the order of `ions`.
@@ -375,9 +475,7 @@ pub fn spice_extract_ions(
     ions: &[IonId],
     cfg: &SpiceConfig,
 ) -> Vec<Absorber> {
-    ions.par_iter()
-        .flat_map_iter(|&ion| spice_extract(samples, ion, cfg))
-        .collect()
+    spice_extract_ions_with_report(samples, ions, cfg).absorbers
 }
 
 #[cfg(test)]
@@ -900,5 +998,131 @@ mod tests {
             assert!((a.log_nh - (snh / wnh)).abs() <= 1e-12);
             assert!((a.log_z - (sz / wz)).abs() <= 1e-12);
         }
+    }
+
+    #[test]
+    fn nan_and_inf_ion_density_cells_bridge_without_splitting_and_report_count() {
+        // Issue #1649: cell 45 of a 40..50 slab has real path length (dl = 1 kpc) and a
+        // non-finite ion density. Each half (5 and 4 cells) is below N_min (10^12.5), while
+        // the 9 valid cells together exceed N_min. Under the default Bridge policy, the cloud
+        // is not spuriously split and non_finite_cells_skipped == 1.
+        let c: f64 = 0.5e12;
+        let want = (9.0 * c).log10();
+        assert!(5.0 * c < 10f64.powf(12.5) && want >= 12.5);
+
+        for bad_density in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1e300] {
+            let mut s = ray(&[(40, 50, c / KPC_TO_CM, 25.0)]);
+            s[45].ion_densities[IonId::HI.index()] = bad_density;
+            if bad_density == 1e300 {
+                // Force product d * dl_kpc * KPC_TO_CM to overflow to +Inf.
+                s[45].dl_kpc = 1e10;
+            }
+            let fwd = spice_extract_with_report(&s, IonId::HI, &SpiceConfig::default());
+            assert_eq!(fwd.non_finite_cells_skipped, 1, "bad_density={bad_density}");
+            assert_eq!(ranges(&fwd.absorbers), vec![(40, 50)]);
+            assert!((fwd.absorbers[0].log_n - want).abs() < 1e-12);
+            assert!((fwd.absorbers[0].v_los_kms - 25.0).abs() < 1e-12);
+
+            // Ray-direction invariance under reversal.
+            let rev = spice_extract_with_report(&reversed(&s), IonId::HI, &SpiceConfig::default());
+            assert_eq!(rev.non_finite_cells_skipped, 1);
+            assert_eq!(ranges(&rev.absorbers), vec![(50, 60)]);
+            assert!((rev.absorbers[0].log_n - want).abs() < 1e-12);
+        }
+
+        // Bridged pieces still respect velocity_res_kms: distinct clouds at different
+        // velocities separated by a NaN cell stay separate.
+        let mut s = ray(&[(40, 45, 1e-8, 0.0), (45, 46, 1e-9, 0.0), (46, 51, 1e-8, 200.0)]);
+        s[45].ion_densities[IonId::HI.index()] = f64::NAN;
+        let rep = spice_extract_with_report(&s, IonId::HI, &SpiceConfig::default());
+        assert_eq!(rep.non_finite_cells_skipped, 1);
+        assert_eq!(ranges(&rep.absorbers), vec![(40, 45), (46, 51)]);
+    }
+
+    #[test]
+    fn non_finite_policy_split_preserves_split_and_reports_count() {
+        let c = 0.5e12;
+        let mut s = ray(&[(40, 50, c / KPC_TO_CM, 25.0)]);
+        s[45].ion_densities[IonId::HI.index()] = f64::NAN;
+
+        let split_cfg: SpiceConfig =
+            serde_json::from_str(r#"{"non_finite_cells": "split"}"#).unwrap();
+        assert_eq!(split_cfg.non_finite_cells, NonFiniteCellPolicy::Split);
+        assert!(split_cfg.validate().is_ok());
+
+        // Each half is below N_min, so splitting drops both halves while still reporting the bad cell.
+        let rep = spice_extract_with_report(&s, IonId::HI, &split_cfg);
+        assert_eq!(rep.non_finite_cells_skipped, 1);
+        assert!(rep.absorbers.is_empty());
+
+        // When both halves exceed N_min, Split yields two separate absorbers.
+        let mut s2 = ray(&[(40, 50, 1e-8, 25.0)]);
+        s2[45].ion_densities[IonId::HI.index()] = f64::INFINITY;
+        let rep2 = spice_extract_with_report(&s2, IonId::HI, &split_cfg);
+        assert_eq!(rep2.non_finite_cells_skipped, 1);
+        assert_eq!(ranges(&rep2.absorbers), vec![(40, 45), (46, 50)]);
+
+        // Invalid policy string is rejected by serde.
+        assert!(serde_json::from_str::<SpiceConfig>(r#"{"non_finite_cells": "ignore"}"#).is_err());
+        // Default config omits non_finite_cells from serialized JSON for backward compatibility.
+        let v = serde_json::to_value(SpiceConfig::default()).unwrap();
+        assert!(v.get("non_finite_cells").is_none());
+    }
+
+    #[test]
+    fn non_finite_edge_cases_all_nan_boundaries_empty_gap_and_multi_ion() {
+        // 1. All-NaN ray produces empty absorbers and counts every cell.
+        let mut all_nan = ray(&[(40, 50, 1e-8, 0.0)]);
+        for c in all_nan.iter_mut() {
+            c.ion_densities[IonId::HI.index()] = f64::NAN;
+        }
+        let rep = spice_extract_with_report(&all_nan, IonId::HI, &SpiceConfig::default());
+        assert!(rep.absorbers.is_empty());
+        assert_eq!(rep.non_finite_cells_skipped, all_nan.len());
+
+        // 2. NaN at cloud boundaries never expands sample_start / sample_end.
+        let mut boundary = ray(&[(40, 46, 1e-8, 10.0)]);
+        boundary[39].ion_densities[IonId::HI.index()] = f64::NAN;
+        boundary[46].ion_densities[IonId::HI.index()] = f64::INFINITY;
+        let rep = spice_extract_with_report(&boundary, IonId::HI, &SpiceConfig::default());
+        assert_eq!(rep.non_finite_cells_skipped, 2);
+        assert_eq!(ranges(&rep.absorbers), vec![(40, 46)]);
+
+        // 3. Consecutive NaN cells inside a cloud bridge cleanly.
+        let mut consec = ray(&[(40, 50, 1e-8, 10.0)]);
+        consec[44].ion_densities[IonId::HI.index()] = f64::NAN;
+        consec[45].ion_densities[IonId::HI.index()] = f64::INFINITY;
+        let rep = spice_extract_with_report(&consec, IonId::HI, &SpiceConfig::default());
+        assert_eq!(rep.non_finite_cells_skipped, 2);
+        assert_eq!(ranges(&rep.absorbers), vec![(40, 50)]);
+
+        // 4. NaN adjacent to a genuine finite zero-density cell still separates clouds.
+        let mut with_empty = ray(&[(40, 44, 1e-8, 10.0), (46, 50, 1e-8, 10.0)]);
+        with_empty[44].ion_densities[IonId::HI.index()] = f64::NAN;
+        // cell 45 has finite density 0.0 and dl = 1.0 kpc -> genuine vacuum gap
+        let rep = spice_extract_with_report(&with_empty, IonId::HI, &SpiceConfig::default());
+        assert_eq!(rep.non_finite_cells_skipped, 1);
+        assert_eq!(ranges(&rep.absorbers), vec![(40, 44), (46, 50)]);
+
+        // 5. Negative finite dl is NOT bridged and NOT counted as non-finite (preserves #1647).
+        let mut neg_dl = ray(&[(40, 50, 1e-8, 10.0)]);
+        neg_dl[45].dl_kpc = -1.0;
+        let rep = spice_extract_with_report(&neg_dl, IonId::HI, &SpiceConfig::default());
+        assert_eq!(rep.non_finite_cells_skipped, 0);
+        assert_eq!(ranges(&rep.absorbers), vec![(40, 45), (46, 50)]);
+
+        // 6. Multi-ion report sums non_finite_cells_skipped across all requested ions.
+        let mut multi = ray(&[(40, 46, 1e-8, 10.0)]);
+        multi[42].ion_densities[IonId::HI.index()] = f64::NAN;
+        multi[43].ion_densities[IonId::OVI.index()] = f64::INFINITY;
+        multi[44].ion_densities[IonId::OVI.index()] = f64::NAN;
+        let rep = spice_extract_ions_with_report(
+            &multi,
+            &[IonId::HI, IonId::OVI],
+            &SpiceConfig::default(),
+        );
+        assert_eq!(rep.non_finite_cells_skipped, 3);
+        assert_eq!(rep.absorbers.len(), 1);
+        assert_eq!(rep.absorbers[0].ion, "HI");
     }
 }

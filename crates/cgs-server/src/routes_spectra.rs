@@ -9,10 +9,10 @@ use axum::{
     Json,
 };
 use cgs_core::{
-    absorbers::{spice_extract_ions, Absorber, SpiceConfig},
+    absorbers::{spice_extract_ions_with_report, Absorber, SpiceConfig},
     diagnostics::{
-        flag_compound_ray_anomalies_with_model, flag_sightline_anomalies_with_model, AnomalyFlag,
-        ProvenanceCapsule,
+        flag_compound_ray_anomalies_with_model, flag_sightline_anomalies_with_model,
+        spice_non_finite_anomaly, AnomalyFlag, ProvenanceCapsule,
     },
     emissivity::{evaluate_all_emissivities_at_z_with_model, CloudyEmissivitiesResponse},
     io::fits_writer::{format_spectrum_ascii, write_spectrum_fits_1d, SpectrumExportMeta},
@@ -1713,7 +1713,16 @@ pub(crate) async fn ray_cast_handler(
 
         let mut spectra = spectra;
         trim_unrequested_flux_arrays(&mut spectra, req.include_flux_true, req.include_flux_lsf);
-        let absorbers = spice.map(|cfg| spice_extract_ions(&rc.samples, &ALL_IONS, &cfg));
+        let mut anomalies = diag.anomalies;
+        let absorbers = spice.map(|cfg| {
+            let report = spice_extract_ions_with_report(&rc.samples, &ALL_IONS, &cfg);
+            if let Some(flag) =
+                spice_non_finite_anomaly(report.non_finite_cells_skipped, cfg.non_finite_cells)
+            {
+                anomalies.push(flag);
+            }
+            report.absorbers
+        });
         let snapshot_source = loaded.source.clone();
         let synthetic = loaded.snapshot.meta.format == cgs_core::SimFormat::Synthetic;
         Some(RayCastApiResponse {
@@ -1739,7 +1748,7 @@ pub(crate) async fn ray_cast_handler(
             los_profile: rc.los_profile,
             spectra,
             provenance: Some(diag.provenance),
-            anomalies: diag.anomalies,
+            anomalies,
             multi_messenger: Some(rc.multi_messenger),
             attribution,
             noise_seed: req.synthesis.noise_seed.to_string(),
@@ -2763,7 +2772,16 @@ async fn execute_spectrum_request(
 
         let mut spectra = spectra;
         trim_unrequested_flux_arrays(&mut spectra, include_flux_true, include_flux_lsf);
-        let absorbers = spice.map(|cfg| spice_extract_ions(&rc.samples, &ALL_IONS, &cfg));
+        let mut anomalies = diag.anomalies;
+        let absorbers = spice.map(|cfg| {
+            let report = spice_extract_ions_with_report(&rc.samples, &ALL_IONS, &cfg);
+            if let Some(flag) =
+                spice_non_finite_anomaly(report.non_finite_cells_skipped, cfg.non_finite_cells)
+            {
+                anomalies.push(flag);
+            }
+            report.absorbers
+        });
         let snapshot_source = loaded.source.clone();
         let synthetic = loaded.snapshot.meta.format == cgs_core::SimFormat::Synthetic;
         Some(SpectrumApiResponse {
@@ -2794,7 +2812,7 @@ async fn execute_spectrum_request(
             los_profile: rc.los_profile,
             spectra,
             provenance: Some(diag.provenance),
-            anomalies: diag.anomalies,
+            anomalies,
             multi_messenger: Some(rc.multi_messenger),
             attribution,
             noise_seed: synthesis.noise_seed.to_string(),
