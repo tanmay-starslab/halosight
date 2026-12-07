@@ -406,6 +406,37 @@ fn canonicalize_best_effort(path: &Path) -> PathBuf {
     cleaned
 }
 
+/// Returns `true` when an `io::Error` during `create_dir_all` / `open` / `rename` can be caused
+/// by a concurrent `rmdir` removing an empty ancestor directory.
+fn is_retryable_concurrent_dir_race(err: &io::Error) -> bool {
+    if err.kind() == io::ErrorKind::NotFound {
+        return true;
+    }
+    // On macOS APFS/XNU, concurrent `rmdir` of an ancestor directory during `mkdir`,
+    // `open(O_CREAT)`, or `rename` can surface `EINVAL` (errno 22) when the parent
+    // directory vnode is unlinked mid-operation. Only match genuine OS `EINVAL`
+    // (never custom `InvalidInput` errors from path validation).
+    #[cfg(target_os = "macos")]
+    if err.raw_os_error() == Some(libc::EINVAL) {
+        return true;
+    }
+    // On Windows, concurrent directory removal / handle teardown can transiently
+    // surface `ERROR_ACCESS_DENIED` (5) or `ERROR_DELETE_PENDING` (303).
+    #[cfg(windows)]
+    if matches!(err.raw_os_error(), Some(5 | 303)) {
+        return true;
+    }
+    false
+}
+
+fn backoff_dir_race_retry(attempt: usize) {
+    if attempt < 4 {
+        std::thread::yield_now();
+    } else {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+}
+
 /// RAII guard pinning a cache path against concurrent TTL/LRU pruning until dropped.
 pub struct DiskCachePinGuard {
     pinned: Arc<Mutex<HashMap<PathBuf, usize>>>,
@@ -705,14 +736,17 @@ impl DiskCache {
             .and_then(|s| s.to_str())
             .unwrap_or("cache");
 
-        // Retry parent creation + temp-file write/rename on NotFound to survive the narrow
-        // window where a concurrent prune sweep removed an empty ancestor directory.
+        // Retry parent creation + temp-file write/rename on transient concurrent-rmdir errors
+        // (POSIX `ENOENT`, macOS APFS `EINVAL` on an unlinked parent vnode, Windows delete-pending)
+        // to survive concurrent prune sweeps (including across separate DiskCache instances).
+        const MAX_WRITE_ATTEMPTS: usize = 16;
         let mut last_err: Option<io::Error> = None;
-        for attempt in 0..8 {
+        for attempt in 0..MAX_WRITE_ATTEMPTS {
             if let Some(parent) = path.parent() {
                 if let Err(err) = fs::create_dir_all(parent) {
-                    if err.kind() == io::ErrorKind::NotFound && attempt < 7 {
+                    if is_retryable_concurrent_dir_race(&err) && attempt + 1 < MAX_WRITE_ATTEMPTS {
                         last_err = Some(err);
+                        backoff_dir_race_retry(attempt);
                         continue;
                     }
                     return Err(err);
@@ -737,16 +771,18 @@ impl DiskCache {
             })();
             if let Err(err) = write_res {
                 let _ = fs::remove_file(&tmp_path);
-                if err.kind() == io::ErrorKind::NotFound && attempt < 7 {
+                if is_retryable_concurrent_dir_race(&err) && attempt + 1 < MAX_WRITE_ATTEMPTS {
                     last_err = Some(err);
+                    backoff_dir_race_retry(attempt);
                     continue;
                 }
                 return Err(err);
             }
             if let Err(err) = fs::rename(&tmp_path, path) {
                 let _ = fs::remove_file(&tmp_path);
-                if err.kind() == io::ErrorKind::NotFound && attempt < 7 {
+                if is_retryable_concurrent_dir_race(&err) && attempt + 1 < MAX_WRITE_ATTEMPTS {
                     last_err = Some(err);
+                    backoff_dir_race_retry(attempt);
                     continue;
                 }
                 return Err(err);
@@ -972,28 +1008,25 @@ impl DiskCache {
         }
 
         // Remove empty child subdirectories deepest-first (never removing walk_root or any
-        // ancestor of a pinned/protected path). Re-snapshot active pins right before rmdir so
-        // concurrent writers that pinned a path during the walk are also protected.
-        let fresh_pinned: Option<HashSet<PathBuf>> = {
+        // ancestor of a pinned/protected path). Hold `self.pinned` across each check-and-rmdir
+        // so concurrent `write_path_atomic` calls cannot race `pin_path` + `create_dir_all`/`open`
+        // against `fs::remove_dir` on macOS APFS or POSIX filesystems.
+        dirs.sort_by_cached_key(|d| std::cmp::Reverse(d.components().count()));
+        for dir in dirs {
+            if dir == walk_root || is_protected_dir(&dir) {
+                continue;
+            }
             let map = self
                 .pinned
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner());
-            if map.is_empty() {
-                None
-            } else {
-                Some(map.keys().map(|k| self.normalize_cache_key(k)).collect())
-            }
-        };
-        let is_protected_dir_now = |dir: &Path| {
-            is_protected_dir(dir)
-                || fresh_pinned
-                    .as_ref()
-                    .is_some_and(|set| set.iter().any(|pin| pin.starts_with(dir)))
-        };
-        dirs.sort_by_cached_key(|d| std::cmp::Reverse(d.components().count()));
-        for dir in dirs {
-            if dir != walk_root && !is_protected_dir_now(&dir) {
+            let pinned_under_dir = map.keys().any(|pin| {
+                pin.starts_with(&dir)
+                    || pin
+                        .strip_prefix(&self.root)
+                        .is_ok_and(|rel| walk_root.join(rel).starts_with(&dir))
+            });
+            if !pinned_under_dir {
                 let _ = fs::remove_dir(&dir);
             }
         }
@@ -1112,16 +1145,25 @@ impl DiskCache {
         mut dirs: Vec<PathBuf>,
         initial_pinned: Option<&HashSet<PathBuf>>,
     ) {
-        let fresh_pinned = self.snapshot_pinned_paths(Some(canonical_root));
-        let is_protected_dir = |dir: &Path| {
-            initial_pinned.is_some_and(|set| set.iter().any(|pin| pin.starts_with(dir)))
-                || fresh_pinned
-                    .as_ref()
-                    .is_some_and(|set| set.iter().any(|pin| pin.starts_with(dir)))
-        };
         dirs.sort_by_cached_key(|d| std::cmp::Reverse(d.components().count()));
         for dir in dirs {
-            if dir != canonical_root && dir.starts_with(canonical_root) && !is_protected_dir(&dir) {
+            if dir == canonical_root
+                || !dir.starts_with(canonical_root)
+                || initial_pinned.is_some_and(|set| set.iter().any(|pin| pin.starts_with(&dir)))
+            {
+                continue;
+            }
+            let map = self
+                .pinned
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let pinned_under_dir = map.keys().any(|pin| {
+                pin.starts_with(&dir)
+                    || pin
+                        .strip_prefix(&self.root)
+                        .is_ok_and(|rel| canonical_root.join(rel).starts_with(&dir))
+            });
+            if !pinned_under_dir {
                 let _ = fs::remove_dir(&dir);
             }
         }
@@ -2120,5 +2162,24 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_disk_cache_retryable_dir_race_classification() {
+        assert!(is_retryable_concurrent_dir_race(&io::Error::from(
+            io::ErrorKind::NotFound
+        )));
+        // Custom InvalidInput (e.g. path validation) must never be retried
+        assert!(!is_retryable_concurrent_dir_race(&io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "Unsafe cache path",
+        )));
+        assert!(!is_retryable_concurrent_dir_race(&io::Error::from(
+            io::ErrorKind::PermissionDenied
+        )));
+        #[cfg(target_os = "macos")]
+        assert!(is_retryable_concurrent_dir_race(
+            &io::Error::from_raw_os_error(libc::EINVAL)
+        ));
     }
 }
