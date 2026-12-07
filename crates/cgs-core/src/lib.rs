@@ -839,7 +839,8 @@ pub use athena_toolkit::{
 };
 pub use phoebe_toolkit::{
     compute_observed_comparison, detect_phoebe_bridge, detect_phoebe_bridge_with_python,
-    eggleton_roche_radius, generate_run_phoebe_py, limb_darkened_obscured_fraction,
+    detect_phoebe_bridge_with_python_refresh, eggleton_roche_radius, generate_run_phoebe_py,
+    limb_darkened_obscured_fraction,
     parse_observed_phoebe_table, phoebe_bibtex, roche_potential, run_phoebe_toolkit,
     sanitize_identifier as sanitize_phoebe_identifier, solve_kepler_equation, solve_x_l1,
     solve_x_l2, solve_x_l3, validate_and_clamp_request as validate_phoebe_request,
@@ -939,9 +940,9 @@ pub use xrism_sz::{
     XRISM_RESOLVE_FWHM_EV, XRISM_T_CMB_K,
 };
 pub use snapshot::{
-    BlackHoleParticles, GasSnapshot, SfGasModel, SimFormat, SnapshotError, SnapshotMeta,
-    StarParticles, SIMBA_ISM_NH_THRESHOLD_CM3, SIMBA_ISM_TCOLD_K,
-    CGS1_FLAG_BFIELD, CGS1_FLAG_BLACK_HOLES, CGS1_FLAG_DUST, CGS1_FLAG_NE, CGS1_FLAG_SFR,
+    BlackHoleParticles, GasSnapshot, HiModel, SfGasModel, SimFormat, SnapshotError, SnapshotMeta,
+    StarParticles, SIMBA_ISM_NH_THRESHOLD_CM3, SIMBA_ISM_TCOLD_K, CGS1_FLAG_BFIELD,
+    CGS1_FLAG_BLACK_HOLES, CGS1_FLAG_DUST, CGS1_FLAG_NE, CGS1_FLAG_SFR,
     CGS1_FLAG_STAR_KINEMATICS, CGS1_VERSION_LATEST,
 };
 pub use stretch::{

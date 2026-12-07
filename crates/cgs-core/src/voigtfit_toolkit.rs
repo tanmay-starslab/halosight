@@ -2846,6 +2846,7 @@ pub fn voigtfit_bibtex() -> String {
 
 /// Interpreters the status probe tries, in order: the configured `CGS_PYTHON` (as the other
 /// toolkits honour it), then `python3` and `python` on PATH.
+#[cfg(test)]
 fn voigtfit_probe_interpreters(cgs_python: Option<String>) -> Vec<String> {
     cgs_python
         .map(|p| p.trim().to_string())
@@ -3303,13 +3304,24 @@ pub fn run_voigtfit_toolkit(req: &VoigtfitToolkitRequest) -> Result<VoigtfitTool
 pub fn run_upstream_voigtfit_comparison(
     res: &VoigtfitToolkitResult,
 ) -> Result<VoigtfitUpstreamComparison, String> {
+    run_upstream_voigtfit_comparison_with_python(res, None)
+}
+
+/// Run upstream Python `VoigtFit` using an optional preferred Python interpreter (e.g. the
+/// managed `cgm` uv virtualenv) before falling back to `CGS_PYTHON`, active virtualenvs,
+/// and `PATH`.
+pub fn run_upstream_voigtfit_comparison_with_python(
+    res: &VoigtfitToolkitResult,
+    preferred_python: Option<&str>,
+) -> Result<VoigtfitUpstreamComparison, String> {
     const UPSTREAM_TIMEOUT: Duration = Duration::from_secs(60);
     const MAX_STDOUT: usize = 512 * 1024;
     const MAX_STDERR: usize = 128 * 1024;
 
-    let mut chosen_py: Option<(String, String)> = None;
-    for py in voigtfit_probe_interpreters(std::env::var("CGS_PYTHON").ok()) {
+    let mut chosen_py: Option<(String, bool, String)> = None;
+    for (py, isolate) in crate::subprocess_probe::resolve_python_candidates(preferred_python) {
         let mut probe = Command::new(&py);
+        crate::subprocess_probe::apply_isolated_python_env(&mut probe, isolate);
         probe.args([
             "-c",
             "import VoigtFit; print(getattr(VoigtFit, '__version__', 'installed'))",
@@ -3331,12 +3343,12 @@ pub fn run_upstream_voigtfit_comparison(
                 } else {
                     "installed".to_string()
                 };
-                chosen_py = Some((py, clean_ver));
+                chosen_py = Some((py, isolate, clean_ver));
                 break;
             }
         }
     }
-    let Some((py_bin, py_version)) = chosen_py else {
+    let Some((py_bin, py_isolate, py_version)) = chosen_py else {
         return Err(
             "Python VoigtFit is not installed in the configured Python environment (pip install VoigtFit)."
                 .to_string(),
@@ -3369,14 +3381,26 @@ pub fn run_upstream_voigtfit_comparison(
         .replace("dataset.plot_fit(filename='voigtfit_bestfit.pdf')\n", "");
     script.push_str(
         r#"
-import json
+import json, math
+def _finite(val, default=None):
+    try:
+        f = float(val)
+        return f if math.isfinite(f) else default
+    except Exception:
+        return default
 _out = {
-    "chi2": float(chi2),
-    "reduced_chi2": float(getattr(popt, "redchi", float("nan"))),
+    "chi2": _finite(chi2, 0.0),
+    "reduced_chi2": _finite(getattr(popt, "redchi", None), None),
     "dof": int(getattr(popt, "nfree", 0)),
-    "pars": {k: {"value": float(p.value), "stderr": float(p.stderr) if p.stderr is not None else 0.0} for k, p in dataset.best_fit.items()},
+    "pars": {
+        k: {
+            "value": _finite(p.value, None),
+            "stderr": _finite(p.stderr, 0.0) if p.stderr is not None else 0.0,
+        }
+        for k, p in dataset.best_fit.items()
+    },
 }
-print("HALOSIGHT_VOIGTFIT_JSON:" + json.dumps(_out))
+print("HALOSIGHT_VOIGTFIT_JSON:" + json.dumps(_out, allow_nan=False))
 "#,
     );
     let script_path = work_dir.join("run_voigtfit_upstream.py");
@@ -3385,6 +3409,7 @@ print("HALOSIGHT_VOIGTFIT_JSON:" + json.dumps(_out))
 
     let t0 = Instant::now();
     let mut cmd = Command::new(&py_bin);
+    crate::subprocess_probe::apply_isolated_python_env(&mut cmd, py_isolate);
     cmd.arg(&script_path)
         .current_dir(&work_dir)
         .env("MPLBACKEND", "Agg");

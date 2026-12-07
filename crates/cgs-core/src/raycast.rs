@@ -529,6 +529,9 @@ impl SpatialIndex {
         out: &mut Vec<(usize, f32)>,
     ) {
         out.clear();
+        if self.num_cells == 0 || !point_kpc.iter().all(|v| v.is_finite()) {
+            return;
+        }
         let qty = k.min(self.num_cells);
         let Some(nz) = std::num::NonZeroUsize::new(qty) else {
             return;
@@ -877,13 +880,23 @@ impl SpatialIndex {
     /// - When `spec.step_kpc` is `Some(ds)`, uses explicit fixed-step uniform sampling for
     ///   comparison and benchmarking.
     pub fn cast_ray(&self, snapshot: &GasSnapshot, spec: &RaySpec) -> RayCastResult {
-        self.cast_ray_impl(snapshot, spec, false)
+        self.cast_ray_impl(snapshot, spec, false, crate::snapshot::HiModel::Snapshot)
+    }
+
+    /// Trace a single 3D sightline using an explicit [`crate::snapshot::HiModel`] (`Snapshot` or `Cloudy`).
+    pub fn cast_ray_with_hi_model(
+        &self,
+        snapshot: &GasSnapshot,
+        spec: &RaySpec,
+        hi_model: crate::snapshot::HiModel,
+    ) -> RayCastResult {
+        self.cast_ray_impl(snapshot, spec, false, hi_model)
     }
 
     /// Trace a single 3D sightline, wrapping across periodic box faces when [`verified_periodic_box`]
     /// succeeds (otherwise behaving identically to [`Self::cast_ray`]).
     pub fn cast_ray_periodic(&self, snapshot: &GasSnapshot, spec: &RaySpec) -> RayCastResult {
-        self.cast_ray_impl(snapshot, spec, true)
+        self.cast_ray_impl(snapshot, spec, true, crate::snapshot::HiModel::Snapshot)
     }
 
     fn cast_ray_impl(
@@ -891,6 +904,7 @@ impl SpatialIndex {
         snapshot: &GasSnapshot,
         spec: &RaySpec,
         periodic: bool,
+        hi_model: crate::snapshot::HiModel,
     ) -> RayCastResult {
         let t0 = Instant::now();
         let has_bfield = snapshot.has_bfield();
@@ -990,7 +1004,12 @@ impl SpatialIndex {
                 let vy = snapshot.vy_kms[cell_idx] as f64;
                 let vz = snapshot.vz_kms[cell_idx] as f64;
                 let v_los = vx * dir[0] + vy * dir[1] + vz * dir[2];
-                let ion_densities = snapshot.cell_ion_densities(cell_idx, z_red, cloudy_lut.as_ref());
+                let ion_densities = snapshot.cell_ion_densities_with_hi_model(
+                    cell_idx,
+                    z_red,
+                    cloudy_lut.as_ref(),
+                    hi_model,
+                );
 
                 RayCellSample {
                     s_kpc: s_mid,
@@ -1025,23 +1044,46 @@ impl SpatialIndex {
         let mut cum_mm: Vec<(f64, f64, f64)> = Vec::with_capacity(samples.len());
 
         for sample in &samples {
-            let dl_kpc = sample.dl_kpc;
+            let dl_kpc = if sample.dl_kpc.is_finite() && sample.dl_kpc > 0.0 {
+                sample.dl_kpc
+            } else {
+                0.0
+            };
             let dl_cm = dl_kpc * KPC_TO_CM;
             covered_path_kpc += dl_kpc;
-            total_nh_cm2 += sample.nh_cm3 * dl_cm;
+            if sample.nh_cm3.is_finite() && sample.nh_cm3 > 0.0 {
+                total_nh_cm2 += sample.nh_cm3 * dl_cm;
+            }
             for (i, col) in column_densities_cm2.iter_mut().enumerate() {
-                *col += sample.ion_densities[i] * dl_cm;
+                let n_ion = sample.ion_densities[i];
+                if n_ion.is_finite() && n_ion > 0.0 {
+                    *col += n_ion * dl_cm;
+                }
             }
 
-            let ne_dl = snapshot.electron_density(sample.cell_index) * dl_kpc;
+            let ne = snapshot.electron_density(sample.cell_index);
+            let ne_dl = if ne.is_finite() && ne > 0.0 {
+                ne * dl_kpc
+            } else {
+                0.0
+            };
             dm_acc += ne_dl * dm_kpc_pref;
             if has_bfield {
                 let b = snapshot.b_field_ug(sample.cell_index);
                 let b_par = b[0] * dir[0] + b[1] * dir[1] + b[2] * dir[2];
-                rm_acc += ne_dl * b_par * rm_kpc_pref;
+                if b_par.is_finite() {
+                    rm_acc += ne_dl * b_par * rm_kpc_pref;
+                }
             }
-            y_acc += ne_dl * sample.temp_k.max(0.0) * y_kpc_pref;
-            ksz_b_acc += ne_dl * sample.v_los_kms * ksz_kpc_pref;
+            let temp_pos = if sample.temp_k.is_finite() && sample.temp_k > 0.0 {
+                sample.temp_k
+            } else {
+                0.0
+            };
+            y_acc += ne_dl * temp_pos * y_kpc_pref;
+            if sample.v_los_kms.is_finite() {
+                ksz_b_acc += ne_dl * sample.v_los_kms * ksz_kpc_pref;
+            }
             cum_mm.push((dm_acc, rm_acc, y_acc));
         }
 

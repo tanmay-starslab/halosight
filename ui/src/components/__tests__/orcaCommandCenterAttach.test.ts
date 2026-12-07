@@ -62,6 +62,16 @@ class FakeDomElement {
       cls.forEach((c) => this.classList.set.delete(c));
       this.className = Array.from(this.classList.set).join(' ');
     },
+    toggle: (cls: string, force?: boolean): boolean => {
+      const next = force ?? !this.classList.set.has(cls);
+      if (next) {
+        this.classList.set.add(cls);
+      } else {
+        this.classList.set.delete(cls);
+      }
+      this.className = Array.from(this.classList.set).join(' ');
+      return next;
+    },
     contains: (c: string) =>
       this.classList.set.has(c) || this.className.split(/\s+/).includes(c),
   };
@@ -468,42 +478,44 @@ describe('Wave-75C Astro-Orca Worker & Terminal Command Center Cross-Tab Attach'
       apiBase: 'http://127.0.0.1:8790',
       fetchImpl: mockFetch,
     });
-    body.append(modal.el as unknown as FakeDomElement);
-    modal.open('workers');
-    await modal.getWorkerPanel().refreshAll();
+    try {
+      body.append(modal.el as unknown as FakeDomElement);
+      modal.open('workers');
+      await modal.getWorkerPanel().refreshAll();
 
-    const attachBtn = (modal.el as unknown as FakeDomElement).querySelector(
-      '[data-worker-attach-terminal="worker-1"]',
-    );
-    assert.ok(attachBtn, 'Worker card must render Attach Terminal button');
+      const attachBtn = (modal.el as unknown as FakeDomElement).querySelector(
+        '[data-worker-attach-terminal="worker-1"]',
+      );
+      assert.ok(attachBtn, 'Worker card must render Attach Terminal button');
 
-    // Trigger click on Attach Terminal button
-    attachBtn.click();
-    // Wait for async attach handoff microtasks
-    await new Promise((r) => setTimeout(r, 25));
+      // Trigger click on Attach Terminal button
+      attachBtn.click();
+      // Wait for async attach handoff microtasks
+      await new Promise((r) => setTimeout(r, 25));
 
-    assert.equal(modal.getActiveTab(), 'terminal');
-    assert.equal(createdBodies.length, 1);
-    assert.equal(createdBodies[0].cwd, '/scratch/astro/worker_slots/worker-1');
-    assert.equal(createdBodies[0].label, 'worker: cloudy-grid-slurm');
+      assert.equal(modal.getActiveTab(), 'terminal');
+      assert.equal(createdBodies.length, 1);
+      assert.equal(createdBodies[0].cwd, '/scratch/astro/worker_slots/worker-1');
+      assert.equal(createdBodies[0].label, 'worker: cloudy-grid-slurm');
 
-    const termPanel = modal.getTerminalPanel();
-    assert.ok(termPanel);
-    assert.equal(termPanel.getActiveSession()?.cwd, '/scratch/astro/worker_slots/worker-1');
-    assert.equal(termPanel.getAttachedContext()?.workerId, 'worker-1');
+      const termPanel = modal.getTerminalPanel();
+      assert.ok(termPanel);
+      assert.equal(termPanel.getActiveSession()?.cwd, '/scratch/astro/worker_slots/worker-1');
+      assert.equal(termPanel.getAttachedContext()?.workerId, 'worker-1');
 
-    const termEl = termPanel.el as unknown as FakeDomElement;
-    const workerSnippets = termEl.querySelectorAll('[data-worker-snippet="true"]');
-    assert.ok(workerSnippets.length >= 4, 'Must surface worker quick inspection snippets');
-    const attachedBadge = termEl.querySelector('[data-tw-attached-worker="worker-1"]');
-    assert.ok(attachedBadge, 'Breadcrumb bar must show attached worker badge');
+      const termEl = termPanel.el as unknown as FakeDomElement;
+      const workerSnippets = termEl.querySelectorAll('[data-worker-snippet="true"]');
+      assert.ok(workerSnippets.length >= 4, 'Must surface worker quick inspection snippets');
+      const attachedBadge = termEl.querySelector('[data-tw-attached-worker="worker-1"]');
+      assert.ok(attachedBadge, 'Breadcrumb bar must show attached worker badge');
 
-    // Re-attaching to the same worker reuses the existing session without creating a duplicate
-    const reused = await modal.attachWorkerTerminal(workers[0]);
-    assert.equal(reused?.id, 'term-1');
-    assert.equal(createdBodies.length, 1, 'Must reuse existing terminal session for same workdir');
-
-    modal.destroy();
+      // Re-attaching to the same worker reuses the existing session without creating a duplicate
+      const reused = await modal.attachWorkerTerminal(workers[0]);
+      assert.equal(reused?.id, 'term-1');
+      assert.equal(createdBodies.length, 1, 'Must reuse existing terminal session for same workdir');
+    } finally {
+      modal.destroy();
+    }
   });
 
   it('connects AstroOrcaPanel Slurm DAG node -> View in Workers and Open Slurm Tab with state handoff', async () => {

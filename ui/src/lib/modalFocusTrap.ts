@@ -7,6 +7,7 @@
  */
 import { hasModalRelevantMutation } from './mainLifecycleGuards';
 import { consumeEscapeEvent } from './modalOverlayGuard';
+import { isPtyShellTarget } from './shortcutKeys';
 
 export interface ModalFocusTrapOptions {
   /** Optional Escape handler invoked (after consumeEscapeEvent) when this trap is topmost. */
@@ -155,7 +156,7 @@ export class ModalFocusTrap {
     }
     if (typeof this.container.getAttribute === 'function' && this.container.getAttribute('aria-hidden') === 'true') return;
     if (ev.key === 'Escape' && this.onEscape) {
-      if (ev.defaultPrevented) return;
+      if (ev.defaultPrevented || isPtyShellTarget(ev.target)) return;
       consumeEscapeEvent(ev);
       this.onEscape(ev);
       return;

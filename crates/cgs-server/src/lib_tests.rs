@@ -5956,6 +5956,22 @@ with h5py.File(path, "w") as f:
         let others = |v: &[serde_json::Value]| v.iter().filter(|a| !is_ovi(a)).cloned().collect::<Vec<_>>();
         assert_eq!(others(absorbers), others(&default_absorbers));
 
+        // Opt-in `salsa_compat: true` is accepted and returns valid absorbers.
+        let resp = app
+            .clone()
+            .oneshot(post(serde_json::json!({ "spice": { "salsa_compat": true } })))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let v = json(resp.into_body().collect().await.unwrap().to_bytes());
+        let compat_absorbers = v["absorbers"]
+            .as_array()
+            .expect("absorbers array when spice.salsa_compat is sent");
+        for a in compat_absorbers {
+            let ion = cgs_core::IonId::from_name(a["ion"].as_str().unwrap()).unwrap();
+            assert!(a["log_n"].as_f64().unwrap() > cgs_core::default_log_n_min(ion));
+        }
+
         // An unknown ion name in the map is a 400, not a silently unused entry.
         let resp = app
             .oneshot(post(serde_json::json!({ "spice": { "log_n_min": { "SiIIII": 12.0 } } })))
@@ -6883,6 +6899,23 @@ with h5py.File(path, "w") as f:
         )
         .unwrap();
         assert_eq!(j["n_rays"].as_u64().unwrap(), 32);
+        assert_eq!(j["spice"]["salsa_compat"].as_bool(), Some(false));
+
+        // 4b. Survey absorber catalog also accepts opt-in `salsa_compat: true`.
+        let mut compat_req = req_body.clone();
+        compat_req["spice"]["salsa_compat"] = serde_json::json!(true);
+        let resp_compat = app
+            .clone()
+            .oneshot(post("/api/survey/absorber-catalog", compat_req))
+            .await
+            .unwrap();
+        assert_eq!(resp_compat.status(), StatusCode::OK);
+        let jc: serde_json::Value = serde_json::from_slice(
+            &resp_compat.into_body().collect().await.unwrap().to_bytes(),
+        )
+        .unwrap();
+        assert_eq!(jc["spice"]["salsa_compat"].as_bool(), Some(true));
+        assert_eq!(jc["n_rays"].as_u64().unwrap(), 32);
         let rays = j["rays"].as_array().unwrap();
         let catalog = j["catalog"].as_array().unwrap();
         let summaries = j["ion_summaries"].as_array().unwrap();

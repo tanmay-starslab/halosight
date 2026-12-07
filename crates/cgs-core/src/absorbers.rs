@@ -37,6 +37,13 @@
 //!   In SALSA, `NaN < cutoff` is False so a NaN cell stays inside the interval, poisons
 //!   `np.sum(dl * n)` to NaN, and silently drops the entire absorber.
 //!
+//! Setting [`SpiceConfig::salsa_compat`] to `true` (default `false`) opts into literal
+//! SALSA (`biboyd/SALSA` `5fa2162`, `salsa/absorber_extractor.py`) extraction and merging
+//! semantics: the 0/0 empty-segment re-join in `_sensible_combination`, `sum(n)` cuts in
+//! 0.1% steps of `max(n)`, gas-density × `dl` velocity weights during merging, strict
+//! `log10(N) > log_n_min`, and no `dl = 0` bridging, for direct comparisons with legacy
+//! SALSA catalogs.
+//!
 //! SALSA's own keyword names `velocity_res` and `absorber_min` are accepted as aliases.
 
 use crate::ionization::IonId;
@@ -70,6 +77,11 @@ pub struct SpiceConfig {
     /// the bad cell without splitting, and increment `non_finite_cells_skipped`).
     #[serde(default, skip_serializing_if = "NonFiniteCellPolicy::is_default")]
     pub non_finite_cells: NonFiniteCellPolicy,
+    /// Opt-in compatibility with literal `biboyd/SALSA` (`5fa2162`) SPICE extraction:
+    /// reproduces the 0/0 empty-segment re-join in `_sensible_combination`, `sum(n)` cuts
+    /// stepped in 0.1% of `max(n)`, gas-density × `dl` velocity weights during merging,
+    /// and strict `log10(N) > log_n_min`. Defaults to `false` (physically clean SPICE).
+    pub salsa_compat: bool,
 }
 
 /// Policy for ray cells with non-finite (`NaN`/`Inf`) ion density, path length, or column product.
@@ -117,6 +129,7 @@ impl Default for SpiceConfig {
             velocity_res_kms: 10.0,
             log_n_min: None,
             non_finite_cells: NonFiniteCellPolicy::Bridge,
+            salsa_compat: false,
         }
     }
 }
@@ -352,6 +365,210 @@ fn summarize(samples: &[RayCellSample], col: &[f64], ion: IonId, seg: &Segment) 
     }
 }
 
+/// SALSA `_cloud_method`: step `cut` from 0.999 down by 0.001 until the unmasked
+/// ion number density sum above `cut * max(n)` reaches `frac` of the remaining sum.
+fn salsa_cloud_method(dens: &[f64], masked: &[bool], frac: f64) -> Option<f64> {
+    let mut total = 0.0_f64;
+    let mut max_n = 0.0_f64;
+    for (&d, &m) in dens.iter().zip(masked) {
+        if !m && d.is_finite() && d > 0.0 {
+            total += d;
+            if d > max_n {
+                max_n = d;
+            }
+        }
+    }
+    if total <= 0.0 || max_n <= 0.0 {
+        return None;
+    }
+    let mut cut = 0.999_f64;
+    let mut ratio = 0.001_f64;
+    while ratio < frac && cut > -0.001 {
+        let level = cut * max_n;
+        let part: f64 = dens
+            .iter()
+            .zip(masked)
+            .filter(|&(&d, &m)| !m && d.is_finite() && d > level)
+            .map(|(&d, _)| d)
+            .sum();
+        ratio = part / total;
+        cut -= 0.001;
+    }
+    Some(cut * max_n)
+}
+
+/// SALSA `_identify_intervals`: contiguous runs of cells with `dens[i] >= cutoff`.
+/// Does not bridge `dl == 0` cells (matching SALSA); cleanly includes the final ray cell
+/// if an absorber touches the ray boundary.
+fn salsa_identify_intervals(dens: &[f64], cutoff: f64) -> Vec<(usize, usize)> {
+    let mut intervals = Vec::new();
+    let mut in_absorber = false;
+    let mut start = 0usize;
+    for (i, &raw) in dens.iter().enumerate() {
+        let val = if raw.is_finite() { raw } else { 0.0 };
+        if in_absorber && val < cutoff {
+            in_absorber = false;
+            intervals.push((start, i));
+        } else if !in_absorber && val >= cutoff {
+            in_absorber = true;
+            start = i;
+        }
+    }
+    if in_absorber {
+        intervals.push((start, dens.len()));
+    }
+    intervals
+}
+
+/// SALSA `_sensible_combination` (`biboyd/SALSA` 5fa2162): builds the `points` list
+/// `[curr_b, b_1, e_1, ..., curr_e]` for each enclosing `curr` interval, computes
+/// gas-density × `dl` weighted mean velocities for each sub-interval (producing `NaN`
+/// on empty `0/0` segments between touching earlier absorbers, which never satisfies
+/// `|dv| > velocity_res` and therefore re-joins them).
+fn salsa_sensible_combination(
+    prev: &[(usize, usize)],
+    curr: &[(usize, usize)],
+    samples: &[RayCellSample],
+    gas_col: &[f64],
+    dv: f64,
+) -> Vec<(usize, usize)> {
+    if prev.is_empty() {
+        return curr.to_vec();
+    }
+    let mut new_intervals: Vec<(usize, usize)> = prev.to_vec();
+    for &(curr_b, curr_e) in curr {
+        let overlap: Vec<(usize, usize)> = prev
+            .iter()
+            .copied()
+            .filter(|&(b, e)| curr_b <= b && curr_e >= b && curr_b <= e && curr_e >= e)
+            .collect();
+        if overlap.is_empty() {
+            new_intervals.push((curr_b, curr_e));
+        } else {
+            let mut points = Vec::with_capacity(2 + 2 * overlap.len());
+            points.push(curr_b);
+            for &(b, e) in &overlap {
+                if let Some(pos) = new_intervals.iter().position(|&x| x == (b, e)) {
+                    new_intervals.remove(pos);
+                }
+                points.push(b);
+                points.push(e);
+            }
+            points.push(curr_e);
+
+            let mut avg_v: Vec<(f64, usize, usize)> = Vec::with_capacity(points.len() - 1);
+            for w in points.windows(2) {
+                let (p1, p2) = (w[0], w[1]);
+                let (mut num, mut den) = (0.0_f64, 0.0_f64);
+                if p1 < p2 {
+                    for (s, &wt) in samples[p1..p2].iter().zip(&gas_col[p1..p2]) {
+                        let v = s.v_los_kms;
+                        if v.is_finite() {
+                            num += wt * v;
+                            den += wt;
+                        }
+                    }
+                }
+                let vel = if den > 0.0 { num / den } else { f64::NAN };
+                avg_v.push((vel, p1, p2));
+            }
+
+            let mut start_b = curr_b;
+            let last_pair = avg_v.len() - 2;
+            for k in 0..=last_pair {
+                let (va, _, end_a) = avg_v[k];
+                let (vb, next_b, _) = avg_v[k + 1];
+                if (va - vb).abs() > dv {
+                    if start_b < end_a {
+                        new_intervals.push((start_b, end_a));
+                    }
+                    start_b = next_b;
+                }
+                if k == last_pair && start_b < curr_e {
+                    new_intervals.push((start_b, curr_e));
+                }
+            }
+        }
+    }
+    new_intervals.sort_unstable_by_key(|&(b, _)| b);
+    new_intervals
+}
+
+fn spice_extract_salsa_compat(
+    samples: &[RayCellSample],
+    ion: IonId,
+    cfg: &SpiceConfig,
+) -> SpiceExtractReport {
+    let n = samples.len();
+    let k = ion.index();
+    let (col, dens, _non_finite, non_finite_cells_skipped) = cell_columns_and_densities(samples, k);
+    let gas_col: Vec<f64> = samples
+        .iter()
+        .map(|s| {
+            let g = s.nh_cm3 * s.dl_kpc;
+            if g.is_finite() && g > 0.0 { g } else { 0.0 }
+        })
+        .collect();
+
+    let log_n_min = cfg.log_n_min_for(ion);
+    let n_min = 10f64.powf(log_n_min);
+    let mut masked = vec![false; n];
+    let mut curr_col: f64 = col.iter().sum();
+    let mut intervals: Vec<(usize, usize)> = Vec::new();
+
+    for _ in 0..=n {
+        if curr_col <= n_min {
+            break;
+        }
+        let Some(thresh) = salsa_cloud_method(&dens, &masked, cfg.frac) else {
+            break;
+        };
+        let curr_intervals = salsa_identify_intervals(&dens, thresh);
+        intervals = salsa_sensible_combination(
+            &intervals,
+            &curr_intervals,
+            samples,
+            &gas_col,
+            cfg.velocity_res_kms,
+        );
+        let mut newly_masked = false;
+        for (&raw, m) in dens.iter().zip(masked.iter_mut()) {
+            let d = if raw.is_finite() { raw } else { 0.0 };
+            if d >= thresh {
+                if !*m {
+                    newly_masked = true;
+                }
+                *m = true;
+            }
+        }
+        if !newly_masked {
+            break;
+        }
+        curr_col = col
+            .iter()
+            .zip(&masked)
+            .filter_map(|(&c, &m)| (!m).then_some(c))
+            .sum();
+    }
+
+    let absorbers = intervals
+        .into_iter()
+        .filter_map(|(a, b)| {
+            if a >= b {
+                return None;
+            }
+            let seg = segment(samples, &col, a, b);
+            (seg.2 > 0.0 && seg.2.log10() > log_n_min)
+                .then(|| summarize(samples, &col, ion, &seg))
+        })
+        .collect();
+
+    SpiceExtractReport {
+        absorbers,
+        non_finite_cells_skipped,
+    }
+}
+
 /// Extract SPICE absorbers of one ion from ordered ray samples, returning both the
 /// absorber catalog and the count of non-finite (`NaN`/`Inf`) cells skipped.
 pub fn spice_extract_with_report(
@@ -362,6 +579,9 @@ pub fn spice_extract_with_report(
     let n = samples.len();
     if n == 0 {
         return SpiceExtractReport::default();
+    }
+    if cfg.salsa_compat {
+        return spice_extract_salsa_compat(samples, ion, cfg);
     }
     let k = ion.index();
     let (col, dens, non_finite, non_finite_cells_skipped) = cell_columns_and_densities(samples, k);
@@ -1124,5 +1344,237 @@ mod tests {
         assert_eq!(rep.non_finite_cells_skipped, 3);
         assert_eq!(rep.absorbers.len(), 1);
         assert_eq!(rep.absorbers[0].ion, "HI");
+    }
+
+    #[test]
+    fn salsa_compat_rejoins_touching_earlier_absorbers_via_nan_segment() {
+        // Same 4-cell trace as `earlier_split_survives_a_later_enclosing_cut`:
+        // Default HaloSight SPICE keeps A (39..41) and BC (41..43) split;
+        // opt-in `salsa_compat: true` reproduces SALSA's 0/0 empty-segment re-join -> (39..43).
+        let per_cell = |nn: f64| nn / KPC_TO_CM;
+        let s = ray(&[
+            (39, 40, per_cell(4e12), 0.0),
+            (40, 41, per_cell(2e13), 0.0),
+            (41, 42, per_cell(1e14), 9.0),
+            (42, 43, per_cell(1e15), 18.0),
+        ]);
+        let clean = spice_extract(&s, IonId::HI, &SpiceConfig::default());
+        assert_eq!(ranges(&clean), vec![(39, 41), (41, 43)]);
+
+        let compat_cfg = SpiceConfig {
+            salsa_compat: true,
+            ..Default::default()
+        };
+        let compat = spice_extract(&s, IonId::HI, &compat_cfg);
+        assert_eq!(ranges(&compat), vec![(39, 43)]);
+    }
+
+    #[test]
+    fn salsa_compat_strict_min_gas_density_weights_and_zero_dl_split() {
+        // 1. Strict `log10(N) > absorber_min`: a slab right at log10(N) == 12.5 is kept
+        //    by default SPICE (>=) and dropped by salsa_compat (>).
+        let exact_min = ray(&[(40, 41, 10f64.powf(12.5) / KPC_TO_CM, 0.0)]);
+        assert_eq!(
+            ranges(&spice_extract(&exact_min, IonId::HI, &SpiceConfig::default())),
+            vec![(40, 41)]
+        );
+        let compat_cfg = SpiceConfig {
+            salsa_compat: true,
+            ..Default::default()
+        };
+        assert!(spice_extract(&exact_min, IonId::HI, &compat_cfg).is_empty());
+
+        // 2. Gas-density × dl velocity weights in `_sensible_combination`:
+        //    Two cells in an earlier absorber [41..43] have opposite ion vs gas density weights:
+        //    cell 41 has high gas density (n_H = 1e-1) at v = 0, low HI (1e-8);
+        //    cell 42 has low gas density (n_H = 1e-4) at v = 30, higher HI (1e-7).
+        //    Adjacent cell 40 (cut in pass 2) has v = 5.
+        //    - Ion-column weighted mean of [41..43] ≈ 27.3 km/s -> |5 - 27.3| > 10 -> split.
+        //    - Gas-density weighted mean of [41..43] ≈ 0.03 km/s -> |5 - 0.03| <= 10 -> merged!
+        let mut s = ray(&[
+            (40, 41, 2e-9, 5.0),
+            (41, 42, 1e-7, 0.0),
+            (42, 43, 1e-7, 35.0),
+        ]);
+        s[40].nh_cm3 = 1e-3;
+        s[41].nh_cm3 = 1e-1;
+        s[42].nh_cm3 = 1e-4;
+        let clean = spice_extract(&s, IonId::HI, &SpiceConfig::default());
+        assert_eq!(ranges(&clean), vec![(40, 41), (41, 43)]);
+        let compat = spice_extract(&s, IonId::HI, &compat_cfg);
+        assert_eq!(ranges(&compat), vec![(40, 43)]);
+
+        // 3. Zero-path cell (dl = 0) with zero ion density splits an interval in salsa_compat.
+        let mut z = ray(&[(40, 45, 1e-8, 0.0), (46, 51, 1e-8, 0.0)]);
+        z[45].dl_kpc = 0.0;
+        assert_eq!(
+            ranges(&spice_extract(&z, IonId::HI, &SpiceConfig::default())),
+            vec![(40, 51)]
+        );
+        assert_eq!(
+            ranges(&spice_extract(&z, IonId::HI, &compat_cfg)),
+            vec![(40, 45), (46, 51)]
+        );
+    }
+
+    #[test]
+    fn salsa_compat_golden_parity_against_reference_salsa_5fa2162() {
+        // Golden absorber ranges generated offline from verbatim `biboyd/SALSA` (5fa2162,
+        // `salsa/absorber_extractor.py`) SPICEAbsorberExtractor on deterministic rays with
+        // varying dl_kpc, nh_cm3, multi-tier densities, and uniform/random-walk velocities.
+        let gen_ray = |n: usize, seed: u64, walk: bool| -> Vec<RayCellSample> {
+            let mut state =
+                0x2545_f491_4f6c_dd1d_u64 ^ seed.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+            let mut rnd = || {
+                state = state
+                    .wrapping_mul(6_364_136_223_846_793_005)
+                    .wrapping_add(1_442_695_040_888_963_407);
+                (state >> 11) as f64 / (1u64 << 53) as f64
+            };
+            let mut v = 0.0_f64;
+            let mut s_acc = 0.0_f64;
+            (0..n)
+                .map(|i| {
+                    let empty = i == 0 || i == n - 1 || rnd() < 0.2;
+                    let d = 10f64.powf(-11.0 + 3.5 * rnd());
+                    let dl_kpc = 0.5 + 2.5 * rnd();
+                    let nh_cm3 = 10f64.powf(-4.0 + 2.0 * rnd());
+                    let v_los_kms = if walk {
+                        v += -12.0 + 24.0 * rnd();
+                        v
+                    } else {
+                        -40.0 + 80.0 * rnd()
+                    };
+                    let s_kpc = s_acc + 0.5 * dl_kpc;
+                    s_acc += dl_kpc;
+                    let mut ion_densities = [0.0; NUM_IONS];
+                    ion_densities[IonId::HI.index()] = if empty { 0.0 } else { d };
+                    RayCellSample {
+                        s_kpc,
+                        dl_kpc,
+                        v_los_kms,
+                        nh_cm3,
+                        temp_k: 1e4,
+                        z_zsun: 0.1,
+                        cell_index: i,
+                        ion_densities,
+                    }
+                })
+                .collect()
+        };
+
+        struct GoldenCase {
+            label: &'static str,
+            n: usize,
+            seed: u64,
+            walk: bool,
+            frac: f64,
+            expected: &'static [(usize, usize)],
+        }
+
+        let cases = [
+            GoldenCase {
+                label: "ray1_uniform_f08",
+                n: 40,
+                seed: 101,
+                walk: false,
+                frac: 0.8,
+                expected: &[
+                    (1, 2),
+                    (5, 6),
+                    (8, 14),
+                    (16, 18),
+                    (21, 22),
+                    (23, 24),
+                    (26, 27),
+                    (28, 29),
+                    (31, 32),
+                    (33, 35),
+                ],
+            },
+            GoldenCase {
+                label: "ray1_uniform_f05",
+                n: 40,
+                seed: 101,
+                walk: false,
+                frac: 0.5,
+                expected: &[
+                    (1, 2),
+                    (5, 6),
+                    (8, 14),
+                    (16, 18),
+                    (20, 22),
+                    (23, 24),
+                    (26, 27),
+                    (28, 29),
+                    (31, 32),
+                    (33, 36),
+                ],
+            },
+            GoldenCase {
+                label: "ray2_walk_f08",
+                n: 50,
+                seed: 202,
+                walk: true,
+                frac: 0.8,
+                expected: &[
+                    (1, 2),
+                    (3, 4),
+                    (5, 10),
+                    (11, 14),
+                    (15, 18),
+                    (19, 26),
+                    (27, 30),
+                    (31, 32),
+                    (36, 41),
+                    (48, 49),
+                ],
+            },
+            GoldenCase {
+                label: "ray2_walk_f05",
+                n: 50,
+                seed: 202,
+                walk: true,
+                frac: 0.5,
+                expected: &[
+                    (1, 2),
+                    (3, 4),
+                    (5, 10),
+                    (11, 14),
+                    (15, 18),
+                    (19, 26),
+                    (27, 30),
+                    (31, 32),
+                    (36, 41),
+                    (47, 49),
+                ],
+            },
+        ];
+
+        for c in &cases {
+            let s = gen_ray(c.n, c.seed, c.walk);
+            let cfg = SpiceConfig {
+                frac: c.frac,
+                velocity_res_kms: 10.0,
+                log_n_min: Some(LogNMin::All(12.5)),
+                salsa_compat: true,
+                ..Default::default()
+            };
+            let got = ranges(&spice_extract(&s, IonId::HI, &cfg));
+            assert_eq!(got, c.expected, "golden SALSA 5fa2162 mismatch on {}", c.label);
+        }
+    }
+
+    #[test]
+    fn config_salsa_compat_serde_defaults_and_roundtrip() {
+        let def: SpiceConfig = serde_json::from_str("{}").unwrap();
+        assert!(!def.salsa_compat);
+        let on: SpiceConfig = serde_json::from_str(r#"{"salsa_compat": true}"#).unwrap();
+        assert!(on.salsa_compat);
+        assert!(on.validate().is_ok());
+        let v = serde_json::to_value(&on).unwrap();
+        assert_eq!(v["salsa_compat"], true);
+        let roundtrip: SpiceConfig = serde_json::from_value(v).unwrap();
+        assert_eq!(roundtrip, on);
     }
 }
